@@ -1587,11 +1587,27 @@ def _try_batched_cuda_cv(
         raise _BatchedCVIneligible(reason)
 
     try:
-        dev_raw = None
-        for alias in _ConfigAliases.get("device_type"):
-            if alias in params:
-                dev_raw = params[alias]
-                break
+        # Canonicalize parameter aliases with C++-matching precedence (main name wins, then sorted aliases)
+        # so Python buffer sizing and eligibility checks always agree with C++ Config::Set.
+        canon_params = dict(params)
+        for _key in (
+            "device_type",
+            "boosting",
+            "data_sample_strategy",
+            "objective",
+            "num_class",
+            "eval_at",
+            "metric",
+            "multi_error_top_k",
+            "early_stopping_round",
+            "early_stopping_min_delta",
+            "langevin",
+            "model_shrink_rate",
+        ):
+            if any(a in canon_params for a in _ConfigAliases.get(_key)):
+                canon_params = _choose_param_value(_key, canon_params, None)
+
+        dev_raw = canon_params.get("device_type")
         if dev_raw is not None:
             dev = str(dev_raw).lower()
             if dev != "cuda":
@@ -1609,21 +1625,18 @@ def _try_batched_cuda_cv(
         if has_init_score:
             _reject("Dataset init_score is not supported in batched CUDA CV")
 
-        boosting = None
-        for alias in _ConfigAliases.get("boosting"):
-            if alias in params:
-                boosting = params[alias]
-                break
+        boosting = canon_params.get("boosting")
         if boosting is not None and str(boosting).lower() != "gbdt":
             _reject(f"boosting={boosting!r} (only 'gbdt' is supported)")
 
-        sample_strategy = None
-        for alias in _ConfigAliases.get("data_sample_strategy"):
-            if alias in params:
-                sample_strategy = params[alias]
-                break
+        sample_strategy = canon_params.get("data_sample_strategy")
         if sample_strategy is not None and str(sample_strategy).lower() != "bagging":
             _reject(f"data_sample_strategy={sample_strategy!r} (only 'bagging' is supported)")
+
+        if canon_params.get("langevin"):
+            _reject("langevin=True is not supported in batched CUDA CV")
+        if float(canon_params.get("model_shrink_rate") or 0.0) > 0.0:
+            _reject("model_shrink_rate > 0 is not supported in batched CUDA CV")
 
         for alias in _ConfigAliases.get("pos_bagging_fraction"):
             if alias in params and abs(float(params[alias]) - 1.0) > 1e-12:
@@ -1652,7 +1665,7 @@ def _try_batched_cuda_cv(
             if params.get(alias):
                 _reject("forcedsplits_filename is not supported")
 
-        obj_raw = params.get("objective")
+        obj_raw = canon_params.get("objective")
         obj = "regression" if obj_raw is None else str(obj_raw).lower()
         is_reg = obj in (
             "regression",
@@ -1666,8 +1679,48 @@ def _try_batched_cuda_cv(
         )
         is_focal = obj in ("focal", "binary_focal", "focal_loss")
         is_bin = obj in ("binary", "binary_logloss") or is_focal
-        if not (is_reg or is_bin):
-            _reject(f"objective={obj!r} (only regression L2, binary, and focal are supported)")
+        is_mc = obj in ("multiclass", "softmax")
+        is_rank = obj in (
+            "lambdarank",
+            "rank_xendcg",
+            "xendcg",
+            "xe_ndcg",
+            "xe_ndcg_mart",
+            "xendcg_mart",
+        )
+        if not (is_reg or is_bin or is_mc or is_rank):
+            _reject(f"objective={obj!r} (only regression L2, binary, focal, multiclass, and ranking are supported)")
+
+        num_class = 1
+        if is_mc:
+            nc_raw = canon_params.get("num_class")
+            if nc_raw is None or int(nc_raw) < 2:
+                _reject("multiclass requires num_class >= 2")
+            assert nc_raw is not None
+            num_class = int(nc_raw)
+
+        # Parse eval_at for ranking objectives (single cutoff supported in batched CUDA CV;
+        # unset eval_at defaults to [1,2,3,4,5] in LightGBM/Falcata, which produces 5 metrics).
+        rank_eval_at = 1
+        if is_rank:
+            eval_at_raw = canon_params.get("eval_at")
+            if eval_at_raw is None:
+                _reject(
+                    "ranking batched CUDA CV requires a single eval_at cutoff (e.g. eval_at=[5]); "
+                    "unset eval_at defaults to [1, 2, 3, 4, 5]"
+                )
+            assert eval_at_raw is not None
+            if isinstance(eval_at_raw, str):
+                parts = [int(p.strip()) for p in eval_at_raw.split(",") if p.strip()]
+            elif isinstance(eval_at_raw, (int, np.integer)):
+                parts = [int(eval_at_raw)]
+            else:
+                parts = [int(p) for p in eval_at_raw]
+            if len(parts) != 1:
+                _reject("multiple eval_at positions are not supported in batched CUDA CV")
+            if parts[0] <= 0:
+                _reject(f"eval_at must be positive, got {parts[0]}")
+            rank_eval_at = parts[0]
 
         from .ensemble import (  # noqa: PLC0415
             _ES_MEAN,
@@ -1676,17 +1729,17 @@ def _try_batched_cuda_cv(
             _VALID_METRIC_BINARY_FOCAL,
             _VALID_METRIC_BINARY_LOGLOSS,
             _VALID_METRIC_L2,
+            _VALID_METRIC_MULTI_ERROR,
+            _VALID_METRIC_MULTI_LOGLOSS,
+            _VALID_METRIC_NDCG,
             _VALID_METRIC_RMSE,
+            TimeSeriesSplit,
             _run_ensemble_train_cuda,
         )
         from .imbalance import _POLICY_FOLD_MASK  # noqa: PLC0415
 
         # Validate metrics (including aliases like 'metrics'): single built-in loss matching objective.
-        metric_param = None
-        for alias in _ConfigAliases.get("metric"):
-            if alias in params:
-                metric_param = params[alias]
-                break
+        metric_param = canon_params.get("metric")
         if metric_param is None:
             if is_reg:
                 metric_name = "l2"
@@ -1694,9 +1747,15 @@ def _try_batched_cuda_cv(
             elif is_focal:
                 metric_name = "binary_focal"
                 valid_metric_kind = _VALID_METRIC_BINARY_FOCAL
-            else:
+            elif is_bin:
                 metric_name = "binary_logloss"
                 valid_metric_kind = _VALID_METRIC_BINARY_LOGLOSS
+            elif is_mc:
+                metric_name = "multi_logloss"
+                valid_metric_kind = _VALID_METRIC_MULTI_LOGLOSS
+            else:
+                metric_name = f"ndcg@{rank_eval_at}"
+                valid_metric_kind = _VALID_METRIC_NDCG
         else:
             m_list = [metric_param] if isinstance(metric_param, str) else list(metric_param)
             if len(m_list) != 1:
@@ -1714,14 +1773,41 @@ def _try_batched_cuda_cv(
             elif is_bin and m0 in ("binary_focal", "focal", "focal_loss"):
                 metric_name = "binary_focal"
                 valid_metric_kind = _VALID_METRIC_BINARY_FOCAL
+            elif is_mc and m0 in (
+                "multi_logloss",
+                "multiclass",
+                "softmax",
+                "multiclassova",
+                "multiclass_ova",
+                "ova",
+                "ovr",
+            ):
+                metric_name = "multi_logloss"
+                valid_metric_kind = _VALID_METRIC_MULTI_LOGLOSS
+            elif is_mc and m0 in ("multi_error",):
+                if int(canon_params.get("multi_error_top_k") or 1) != 1:
+                    _reject("multi_error_top_k != 1 is not supported in batched CUDA CV")
+                metric_name = "multi_error"
+                valid_metric_kind = _VALID_METRIC_MULTI_ERROR
+            elif is_rank and m0 in (
+                "ndcg",
+                "lambdarank",
+                "rank_xendcg",
+                "xendcg",
+                "xe_ndcg",
+                "xe_ndcg_mart",
+                "xendcg_mart",
+            ):
+                metric_name = f"ndcg@{rank_eval_at}"
+                valid_metric_kind = _VALID_METRIC_NDCG
             else:
                 _reject(f"metric={m0!r} is not supported for objective={obj!r}")
 
         # Validate callbacks: only optional early_stopping (with min_delta == 0 and min_iterations == 0)
         # is supported in batched path.
-        if float(params.get("early_stopping_min_delta", 0.0) or 0.0) != 0.0:
+        if float(canon_params.get("early_stopping_min_delta") or 0.0) != 0.0:
             _reject("non-zero early_stopping_min_delta is not supported")
-        es_rounds = int(params.get("early_stopping_round", 0) or 0)
+        es_rounds = int(canon_params.get("early_stopping_round") or 0)
         if callbacks:
             for cb in callbacks:
                 if isinstance(cb, callback._EarlyStoppingCallback):
@@ -1740,15 +1826,35 @@ def _try_batched_cuda_cv(
         full_data = train_set.construct()
         if full_data.get_init_score() is not None:
             _reject("Dataset init_score is not supported in batched CUDA CV")
+        if is_rank:
+            q_info = full_data.get_group()
+            if q_info is None or len(q_info) == 0:
+                _reject("ranking objective requires Dataset group/query metadata")
+            if full_data.get_position() is not None:
+                _reject("ranking with position debiasing is not supported in batched CUDA CV")
         num_data = full_data.num_data()
         if num_data <= 0:
             _reject("empty dataset")
 
-        # Build 1-byte fold_ids[num_data] matching _make_n_folds() split logic.
+        # Build 1-byte fold_ids[num_data] (plus optional contiguous [train_start, train_end) ranges for
+        # TimeSeriesSplit / chronological CV where train_idx is a contiguous prefix/rolling window).
         fold_ids: Optional[np.ndarray] = None
+        member_train_starts: Optional[List[int]] = None
+        member_train_ends: Optional[List[int]] = None
         k = nfold
         if folds is not None:
-            if hasattr(folds, "fold_ids"):
+            if isinstance(folds, TimeSeriesSplit):
+                tr_s, tr_e, te_s, te_e = folds.fold_ranges(num_data)
+                k = len(tr_s)
+                if k < 2 or k > 254:
+                    _reject(f"number of TimeSeriesSplit folds {k} outside [2, 254]")
+                fids = np.full(num_data, 255, dtype=np.uint8)
+                for f_idx in range(k):
+                    fids[int(te_s[f_idx]) : int(te_e[f_idx])] = f_idx
+                fold_ids = fids
+                member_train_starts = [int(v) for v in tr_s]
+                member_train_ends = [int(v) for v in tr_e]
+            elif hasattr(folds, "fold_ids"):
                 fold_ids = np.asarray(folds.fold_ids(), dtype=np.uint8)
                 if fold_ids.ndim != 1 or fold_ids.shape[0] != num_data:
                     _reject("folds.fold_ids() length does not match dataset rows")
@@ -1770,14 +1876,21 @@ def _try_batched_cuda_cv(
                 k = len(fold_iter)
                 if k < 2 or k > 255:
                     _reject(f"number of folds {k} outside [2, 255]")
-                # Verify disjoint complete partition where train_idx is the exact unique complement of test_idx.
+                # Accept either:
+                #   (a) a complete disjoint partition where train_idx is the exact unique complement of test_idx, OR
+                #   (b) disjoint validation folds where each train_idx is a contiguous range [tr_start, tr_end)
+                #       disjoint from its own test_idx (e.g. sklearn.model_selection.TimeSeriesSplit).
                 fids = np.full(num_data, 255, dtype=np.uint8)
                 assigned = 0
+                is_complete_partition = True
+                range_starts: List[int] = []
+                range_ends: List[int] = []
+                all_contiguous_ranges = True
                 for f_idx, (tr_idx, te_idx) in enumerate(fold_iter):
                     tr_arr = np.asarray(tr_idx, dtype=np.int64).ravel()
                     te_arr = np.asarray(te_idx, dtype=np.int64).ravel()
-                    if len(tr_arr) == 0 or len(te_arr) == 0 or len(tr_arr) + len(te_arr) != num_data:
-                        _reject("folds must be a complete disjoint partition of the dataset")
+                    if len(tr_arr) == 0 or len(te_arr) == 0:
+                        _reject("folds must have non-empty train and validation indices")
                     if tr_arr.min() < 0 or tr_arr.max() >= num_data or te_arr.min() < 0 or te_arr.max() >= num_data:
                         _reject("fold indices out of bounds")
                     fold_mask = np.zeros(num_data, dtype=np.bool_)
@@ -1786,33 +1899,87 @@ def _try_batched_cuda_cv(
                         _reject("fold contains duplicate validation indices")
                     if np.any(fold_mask[tr_arr]):
                         _reject("fold has overlapping train and validation indices")
-                    fold_mask[tr_arr] = True
-                    if not bool(np.all(fold_mask)):
-                        _reject("fold train indices must be the exact unique complement of validation indices")
                     if np.any(fids[te_arr] != 255):
                         _reject("folds have overlapping validation indices across folds")
                     fids[te_arr] = f_idx
                     assigned += len(te_arr)
-                if assigned != num_data:
-                    _reject("folds do not cover all rows")
-                fold_ids = fids
+
+                    # Check complete complement condition
+                    if len(tr_arr) + len(te_arr) == num_data:
+                        fold_mask[tr_arr] = True
+                        if not bool(np.all(fold_mask)):
+                            is_complete_partition = False
+                    else:
+                        is_complete_partition = False
+
+                    # Check contiguous range condition [tr_min, tr_max + 1)
+                    if all_contiguous_ranges:
+                        tr_sorted = np.sort(tr_arr)
+                        if tr_sorted[-1] - tr_sorted[0] + 1 == len(tr_sorted) and (
+                            len(tr_sorted) <= 1 or bool(np.all(np.diff(tr_sorted) == 1))
+                        ):
+                            range_starts.append(int(tr_sorted[0]))
+                            range_ends.append(int(tr_sorted[-1]) + 1)
+                        else:
+                            all_contiguous_ranges = False
+
+                if is_complete_partition and assigned == num_data:
+                    fold_ids = fids
+                elif all_contiguous_ranges and k <= 254:
+                    fold_ids = fids
+                    member_train_starts = range_starts
+                    member_train_ends = range_ends
+                else:
+                    _reject(
+                        "folds must either have train as the exact complement of disjoint validation folds, "
+                        "or use contiguous training ranges with disjoint validation folds (such as TimeSeriesSplit)"
+                    )
         else:
             if nfold < 2 or nfold > 255:
                 _reject(f"nfold={nfold} outside [2, 255]")
             if nfold > num_data:
                 _reject(f"nfold={nfold} exceeds num_data={num_data}")
-            mode = _C_API_CV_FOLD_STRATIFIED if stratified else _C_API_CV_FOLD_KFOLD
+            if is_rank:
+                q_info = full_data.get_group()
+                if q_info is not None and nfold > len(q_info):
+                    _reject(f"nfold={nfold} exceeds num_queries={len(q_info)}")
+                mode = _C_API_CV_FOLD_GROUP
+                eff_shuffle = False
+            else:
+                mode = _C_API_CV_FOLD_STRATIFIED if stratified else _C_API_CV_FOLD_KFOLD
+                eff_shuffle = shuffle
             fold_ids = _build_fold_ids_from_dataset(
                 full_data=full_data,
                 nfold=nfold,
                 mode=mode,
-                shuffle=shuffle,
+                shuffle=eff_shuffle,
                 seed=seed,
             ).astype(np.uint8, copy=False)
+
+        if is_rank and fold_ids is not None:
+            # Vectorized query integrity check before entering C++ (gives a clean fallback under batched='auto'
+            # if a caller supplied a non-query-aligned splitter such as row-level TimeSeriesSplit).
+            q_sizes = np.asarray(full_data.get_group(), dtype=np.int64)
+            nz = q_sizes > 0
+            q_ends_all = np.cumsum(q_sizes)
+            q_starts = (q_ends_all - q_sizes)[nz]
+            q_ends = q_ends_all[nz]
+            if len(q_starts) > 0:
+                expected_fids = np.repeat(fold_ids[q_starts], q_sizes[nz])
+                if not bool(np.array_equal(fold_ids, expected_fids)):
+                    _reject("ranking folds split a query across multiple folds (use query-aligned folds)")
+                if member_train_starts is not None and member_train_ends is not None:
+                    for ts_i, te_i in zip(member_train_starts, member_train_ends, strict=True):
+                        overlaps = (q_starts < te_i) & (q_ends > ts_i)
+                        contained = (q_starts >= ts_i) & (q_ends <= te_i)
+                        if bool(np.any(overlaps & ~contained)):
+                            _reject(
+                                "ranking time-series train window splits a query (align test_size/gap to query size)"
+                            )
     except _BatchedCVIneligible as exc:
         return None, str(exc)
 
-    base_p = dict(params)
+    base_p = dict(canon_params)
     base_p.pop("early_stopping_round", None)
     base_p.setdefault("device_type", "cuda")
     if base_p.get("objective") is None:
@@ -1854,6 +2021,9 @@ def _try_batched_cuda_cv(
         return_oof=return_oof,
         oof_raw_score=False,
         valid_metric_kind=valid_metric_kind,
+        member_train_starts=member_train_starts,
+        member_train_ends=member_train_ends,
+        num_class=num_class,
     )
 
     vm = res["valid_metrics"]  # shape (completed, k) — exact requested metric (L2, RMSE, logloss, or focal)

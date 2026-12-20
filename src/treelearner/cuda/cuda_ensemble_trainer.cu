@@ -601,6 +601,372 @@ void EnsembleLaunchBreimanBinaryRFLeaves(
   CUDASUCCESS_OR_FATAL(cudaGetLastError());
 }
 
+namespace {
+
+__global__ void EnsembleRangeRowMultKernel(
+    uint8_t* __restrict__ out, const data_size_t num_data,
+    const data_size_t train_start, const data_size_t train_end) {
+  const data_size_t idx = static_cast<data_size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (idx < num_data) {
+    out[idx] = (idx >= train_start && idx < train_end) ? 1u : 0u;
+  }
+}
+
+__global__ void EnsembleMaskExcludedGradKernel(
+    score_t* __restrict__ grads, score_t* __restrict__ hess,
+    const uint8_t* __restrict__ row_mult, const data_size_t first_active_row,
+    const data_size_t num_data) {
+  const data_size_t idx = static_cast<data_size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (idx < num_data && row_mult[idx] == 0u) {
+    grads[idx] = grads[first_active_row];
+    hess[idx] = hess[first_active_row];
+  }
+}
+
+__global__ void EnsembleScaleMultGradKernel(
+    score_t* __restrict__ grads, score_t* __restrict__ hess,
+    const uint8_t* __restrict__ row_mult, const data_size_t first_active_row,
+    const data_size_t num_data) {
+  const data_size_t idx = static_cast<data_size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (idx < num_data) {
+    const uint8_t rm = row_mult[idx];
+    const uint8_t mult = (rm == 0u) ? row_mult[first_active_row] : rm;
+    if (mult > 1u) {
+      const float mf = static_cast<float>(mult);
+      grads[idx] = static_cast<score_t>(grads[idx] * mf);
+      hess[idx] = static_cast<score_t>(hess[idx] * mf);
+    }
+  }
+}
+
+__global__ void EnsembleMulticlassGradKernel(
+    const double* __restrict__ scores,
+    const label_t* __restrict__ labels,
+    const label_t* __restrict__ data_weights,
+    const uint8_t* __restrict__ row_mult,
+    const data_size_t first_active_row,
+    const double factor,
+    const int num_class,
+    const data_size_t num_data,
+    score_t* __restrict__ out_grads,
+    score_t* __restrict__ out_hess) {
+  const data_size_t idx = static_cast<data_size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (idx >= num_data) {
+    return;
+  }
+  const size_t stride = static_cast<size_t>(num_data);
+  const bool excluded = (row_mult != nullptr && row_mult[idx] == 0u);
+  const data_size_t src = excluded ? first_active_row : idx;
+  const uint8_t mult = (row_mult != nullptr) ? row_mult[src] : 1u;
+  const int label = static_cast<int>(labels[src]);
+  const double dw = (data_weights != nullptr) ? static_cast<double>(data_weights[src]) : 1.0;
+  const float mf = (mult > 1u) ? static_cast<float>(mult) : 1.0f;
+
+  // Register fast path for <= 32 classes (avoids double exp() recomputation and global scratch).
+  if (num_class <= 32) {
+    double s_reg[32];
+    double wmax = scores[src];
+    s_reg[0] = wmax;
+    for (int c = 1; c < num_class; ++c) {
+      const double sc = scores[static_cast<size_t>(c) * stride + src];
+      s_reg[c] = sc;
+      if (sc > wmax) {
+        wmax = sc;
+      }
+    }
+    double wsum = 0.0;
+    for (int c = 0; c < num_class; ++c) {
+      const double e = exp(s_reg[c] - wmax);
+      s_reg[c] = e;
+      wsum += e;
+    }
+    const double inv_sum = 1.0 / wsum;
+    for (int c = 0; c < num_class; ++c) {
+      const double p = s_reg[c] * inv_sum;
+      const double g_base = (label == c) ? (p - 1.0) : p;
+      const double h_base = factor * p * (1.0 - p);
+      score_t gv = static_cast<score_t>(data_weights != nullptr ? (g_base * dw) : g_base);
+      score_t hv = static_cast<score_t>(data_weights != nullptr ? (h_base * dw) : h_base);
+      if (mult > 1u) {
+        gv = static_cast<score_t>(gv * mf);
+        hv = static_cast<score_t>(hv * mf);
+      }
+      const size_t dst = static_cast<size_t>(c) * stride + idx;
+      out_grads[dst] = gv;
+      out_hess[dst] = hv;
+    }
+    return;
+  }
+
+  // General exact FP64 softmax for > 32 classes (zero global scratch buffer).
+  double wmax = scores[src];
+  for (int c = 1; c < num_class; ++c) {
+    const double sc = scores[static_cast<size_t>(c) * stride + src];
+    if (sc > wmax) {
+      wmax = sc;
+    }
+  }
+  double wsum = 0.0;
+  for (int c = 0; c < num_class; ++c) {
+    wsum += exp(scores[static_cast<size_t>(c) * stride + src] - wmax);
+  }
+  const double inv_sum = 1.0 / wsum;
+  for (int c = 0; c < num_class; ++c) {
+    const double p = exp(scores[static_cast<size_t>(c) * stride + src] - wmax) * inv_sum;
+    const double g_base = (label == c) ? (p - 1.0) : p;
+    const double h_base = factor * p * (1.0 - p);
+    score_t gv = static_cast<score_t>(data_weights != nullptr ? (g_base * dw) : g_base);
+    score_t hv = static_cast<score_t>(data_weights != nullptr ? (h_base * dw) : h_base);
+    if (mult > 1u) {
+      gv = static_cast<score_t>(gv * mf);
+      hv = static_cast<score_t>(hv * mf);
+    }
+    const size_t dst = static_cast<size_t>(c) * stride + idx;
+    out_grads[dst] = gv;
+    out_hess[dst] = hv;
+  }
+}
+
+__global__ void EnsembleMulticlassValidLossSumKernel(
+    const double* __restrict__ scores,
+    const label_t* __restrict__ labels,
+    const label_t* __restrict__ data_weights,
+    const data_size_t* __restrict__ valid_indices,
+    const data_size_t num_valid,
+    const int num_class,
+    const data_size_t num_data,
+    const int is_error_metric,
+    double* __restrict__ out_sum_loss) {
+  __shared__ double s_sum[kEnsembleBlock / 32];
+  double acc = 0.0;
+  const size_t stride = static_cast<size_t>(num_data);
+  for (data_size_t pos = static_cast<data_size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+       pos < num_valid;
+       pos += static_cast<data_size_t>(gridDim.x) * blockDim.x) {
+    const data_size_t row = valid_indices[pos];
+    const double w = (data_weights != nullptr) ? static_cast<double>(data_weights[row]) : 1.0;
+    const int y = static_cast<int>(labels[row]);
+    if (is_error_metric != 0) {
+      // Match CUDAMultiErrorMetric / MultiErrorMetric exact softmax tie semantics (top_k = 1):
+      // count classes with softmax probability p[c] >= p[y]; error iff count > 1 (ties count as error).
+      if (y < 0 || y >= num_class) {
+        acc += w;
+      } else {
+        double wmax = scores[row];
+        for (int c = 1; c < num_class; ++c) {
+          const double sc = scores[static_cast<size_t>(c) * stride + row];
+          if (sc > wmax) {
+            wmax = sc;
+          }
+        }
+        double wsum = 0.0;
+        for (int c = 0; c < num_class; ++c) {
+          wsum += exp(scores[static_cast<size_t>(c) * stride + row] - wmax);
+        }
+        const double py = exp(scores[static_cast<size_t>(y) * stride + row] - wmax) / wsum;
+        int num_ge = 0;
+        for (int c = 0; c < num_class; ++c) {
+          const double pc = exp(scores[static_cast<size_t>(c) * stride + row] - wmax) / wsum;
+          if (pc >= py) {
+            ++num_ge;
+          }
+        }
+        if (num_ge > 1) {
+          acc += w;
+        }
+      }
+    } else {
+      double wmax = scores[row];
+      for (int c = 1; c < num_class; ++c) {
+        const double sc = scores[static_cast<size_t>(c) * stride + row];
+        if (sc > wmax) {
+          wmax = sc;
+        }
+      }
+      double wsum = 0.0;
+      for (int c = 0; c < num_class; ++c) {
+        wsum += exp(scores[static_cast<size_t>(c) * stride + row] - wmax);
+      }
+      const double py = (y >= 0 && y < num_class)
+                            ? (exp(scores[static_cast<size_t>(y) * stride + row] - wmax) / wsum)
+                            : 0.0;
+      const double py_safe = (py > static_cast<double>(kEpsilon)) ? py : static_cast<double>(kEpsilon);
+      acc += w * (-log(py_safe));
+    }
+  }
+  const int lane = static_cast<int>(threadIdx.x & 31u);
+  const int warp = static_cast<int>(threadIdx.x >> 5);
+  #pragma unroll
+  for (int off = 16; off > 0; off >>= 1) {
+    acc += __shfl_down_sync(0xffffffffu, acc, off);
+  }
+  if (lane == 0) {
+    s_sum[warp] = acc;
+  }
+  __syncthreads();
+  if (warp == 0) {
+    double v = (lane < (kEnsembleBlock / 32)) ? s_sum[lane] : 0.0;
+    #pragma unroll
+    for (int off = 4; off > 0; off >>= 1) {
+      v += __shfl_down_sync(0xffffffffu, v, off);
+    }
+    if (lane == 0) {
+      atomicAdd(out_sum_loss, v);
+    }
+  }
+}
+
+__global__ void EnsembleGatherMulticlassDoubleKernel(
+    const double* __restrict__ src,
+    const data_size_t* __restrict__ indices,
+    const data_size_t num_valid,
+    const int num_class,
+    const data_size_t num_data,
+    double* __restrict__ out_packed) {
+  const data_size_t pos = static_cast<data_size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (pos >= num_valid) {
+    return;
+  }
+  const data_size_t row = indices[pos];
+  const size_t src_stride = static_cast<size_t>(num_data);
+  const size_t dst_stride = static_cast<size_t>(num_valid);
+  for (int c = 0; c < num_class; ++c) {
+    out_packed[static_cast<size_t>(c) * dst_stride + pos] = src[static_cast<size_t>(c) * src_stride + row];
+  }
+}
+
+__global__ void EnsembleScatterMulticlassOOFKernel(
+    const double* __restrict__ src,
+    const data_size_t* __restrict__ indices,
+    const data_size_t num_valid,
+    const int num_class,
+    const data_size_t num_data,
+    const int src_is_packed,
+    const int apply_softmax,
+    double* __restrict__ dst_group) {
+  const data_size_t pos = static_cast<data_size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (pos >= num_valid) {
+    return;
+  }
+  const data_size_t row = indices[pos];
+  const size_t src_stride = static_cast<size_t>(src_is_packed != 0 ? num_valid : num_data);
+  const data_size_t src_col = (src_is_packed != 0) ? pos : row;
+  double* dst_row = dst_group + static_cast<size_t>(row) * static_cast<size_t>(num_class);
+
+  if (apply_softmax == 0) {
+    for (int c = 0; c < num_class; ++c) {
+      dst_row[c] = src[static_cast<size_t>(c) * src_stride + src_col];
+    }
+    return;
+  }
+  double wmax = src[src_col];
+  for (int c = 1; c < num_class; ++c) {
+    const double sc = src[static_cast<size_t>(c) * src_stride + src_col];
+    if (sc > wmax) {
+      wmax = sc;
+    }
+  }
+  double wsum = 0.0;
+  for (int c = 0; c < num_class; ++c) {
+    wsum += exp(src[static_cast<size_t>(c) * src_stride + src_col] - wmax);
+  }
+  const double inv_sum = 1.0 / wsum;
+  for (int c = 0; c < num_class; ++c) {
+    dst_row[c] = exp(src[static_cast<size_t>(c) * src_stride + src_col] - wmax) * inv_sum;
+  }
+}
+
+}  // namespace
+
+void EnsembleLaunchRangeRowMult(
+    uint8_t* out, const data_size_t num_data, const data_size_t train_start, const data_size_t train_end,
+    cudaStream_t stream) {
+  if (num_data <= 0) {
+    return;
+  }
+  const int blocks = CUDABlockCount(num_data, kEnsembleBlock);
+  EnsembleRangeRowMultKernel<<<blocks, kEnsembleBlock, 0, stream>>>(out, num_data, train_start, train_end);
+  CUDASUCCESS_OR_FATAL(cudaGetLastError());
+}
+
+void EnsembleLaunchMaskRowMultGrad(
+    score_t* grads, score_t* hess, const uint8_t* row_mult, const data_size_t first_active_row,
+    const data_size_t num_data, const bool has_mult_gt1, cudaStream_t stream) {
+  if (num_data <= 0 || row_mult == nullptr) {
+    return;
+  }
+  const int blocks = CUDABlockCount(num_data, kEnsembleBlock);
+  EnsembleMaskExcludedGradKernel<<<blocks, kEnsembleBlock, 0, stream>>>(
+      grads, hess, row_mult, first_active_row, num_data);
+  CUDASUCCESS_OR_FATAL(cudaGetLastError());
+  if (has_mult_gt1) {
+    EnsembleScaleMultGradKernel<<<blocks, kEnsembleBlock, 0, stream>>>(
+        grads, hess, row_mult, first_active_row, num_data);
+    CUDASUCCESS_OR_FATAL(cudaGetLastError());
+  }
+}
+
+void EnsembleLaunchMulticlassGradients(
+    const double* scores, const label_t* labels, const label_t* data_weights,
+    const uint8_t* row_mult, const data_size_t first_active_row,
+    const int num_class, const data_size_t num_data,
+    score_t* out_grads, score_t* out_hess, cudaStream_t stream) {
+  if (num_data <= 0 || num_class < 2) {
+    return;
+  }
+  const double factor = static_cast<double>(num_class) / static_cast<double>(num_class - 1);
+  const int blocks = CUDABlockCount(num_data, kEnsembleBlock);
+  EnsembleMulticlassGradKernel<<<blocks, kEnsembleBlock, 0, stream>>>(
+      scores, labels, data_weights, row_mult, first_active_row, factor,
+      num_class, num_data, out_grads, out_hess);
+  CUDASUCCESS_OR_FATAL(cudaGetLastError());
+}
+
+void EnsembleLaunchMulticlassValidLossSum(
+    const double* scores, const label_t* labels, const label_t* data_weights,
+    const data_size_t* valid_indices, const data_size_t num_valid,
+    const int num_class, const data_size_t num_data, const EnsembleValidMetricKind metric_kind,
+    double* out_sum_loss, cudaStream_t stream, const bool zero_output) {
+  if (zero_output) {
+    CUDASUCCESS_OR_FATAL(cudaMemsetAsync(out_sum_loss, 0, sizeof(double), stream));
+  }
+  if (num_valid <= 0 || num_class < 2) {
+    return;
+  }
+  const int blocks = std::min(128, CUDABlockCount(num_valid, kEnsembleBlock));
+  const int is_error = (metric_kind == EnsembleValidMetricKind::kMultiError) ? 1 : 0;
+  EnsembleMulticlassValidLossSumKernel<<<blocks, kEnsembleBlock, 0, stream>>>(
+      scores, labels, data_weights, valid_indices, num_valid,
+      num_class, num_data, is_error, out_sum_loss);
+  CUDASUCCESS_OR_FATAL(cudaGetLastError());
+}
+
+void EnsembleLaunchGatherMulticlassDouble(
+    const double* src, const data_size_t* indices, const data_size_t num_valid,
+    const int num_class, const data_size_t num_data, double* out_packed, cudaStream_t stream) {
+  if (num_valid <= 0 || num_class < 2) {
+    return;
+  }
+  const int blocks = CUDABlockCount(num_valid, kEnsembleBlock);
+  EnsembleGatherMulticlassDoubleKernel<<<blocks, kEnsembleBlock, 0, stream>>>(
+      src, indices, num_valid, num_class, num_data, out_packed);
+  CUDASUCCESS_OR_FATAL(cudaGetLastError());
+}
+
+void EnsembleLaunchScatterMulticlassOOF(
+    const double* src, const data_size_t* indices, const data_size_t num_valid,
+    const int num_class, const data_size_t num_data, const bool src_is_packed, const bool apply_softmax,
+    double* dst_group, cudaStream_t stream) {
+  if (num_valid <= 0 || num_class < 2) {
+    return;
+  }
+  const int blocks = CUDABlockCount(num_valid, kEnsembleBlock);
+  EnsembleScatterMulticlassOOFKernel<<<blocks, kEnsembleBlock, 0, stream>>>(
+      src, indices, num_valid, num_class, num_data,
+      src_is_packed ? 1 : 0, apply_softmax ? 1 : 0, dst_group);
+  CUDASUCCESS_OR_FATAL(cudaGetLastError());
+}
+
 }  // namespace Falcata
 
 #endif  // USE_CUDA

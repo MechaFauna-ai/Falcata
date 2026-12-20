@@ -775,7 +775,8 @@ void BitonicArgSortItemsGlobal(
   const double* scores,
   const int num_queries,
   const data_size_t* cuda_query_boundaries,
-  data_size_t* out_indices);
+  data_size_t* out_indices,
+  cudaStream_t stream = nullptr);
 
 template <typename VAL_T, typename INDEX_T, bool ASCENDING>
 void BitonicArgSortGlobal(const VAL_T* values, INDEX_T* indices, const size_t len);

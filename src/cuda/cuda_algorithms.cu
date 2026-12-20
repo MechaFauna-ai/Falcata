@@ -95,11 +95,14 @@ void BitonicArgSortItemsGlobal(
   const double* scores,
   const int num_queries,
   const data_size_t* cuda_query_boundaries,
-  data_size_t* out_indices) {
+  data_size_t* out_indices,
+  cudaStream_t stream) {
   const int num_blocks = (num_queries + BITONIC_SORT_QUERY_ITEM_BLOCK_SIZE - 1) / BITONIC_SORT_QUERY_ITEM_BLOCK_SIZE;
-  BitonicArgSortItemsGlobalKernel<<<num_blocks, BITONIC_SORT_NUM_ELEMENTS>>>(
+  BitonicArgSortItemsGlobalKernel<<<num_blocks, BITONIC_SORT_NUM_ELEMENTS, 0, stream>>>(
     scores, num_queries, cuda_query_boundaries, out_indices);
-  SynchronizeCUDADevice(__FILE__, __LINE__);
+  if (stream == nullptr) {
+    SynchronizeCUDADevice(__FILE__, __LINE__);
+  }
 }
 
 template <typename T>

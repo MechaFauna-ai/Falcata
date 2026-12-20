@@ -2957,7 +2957,7 @@ int FLC_RecalibratePrior(const double* preds,
   API_END();
 }
 
-int FLC_EnsembleTrainCUDAEx(
+int FLC_EnsembleTrainCUDAEx2(
     DatasetHandle train_data,
     const char* base_parameters,
     int num_members,
@@ -2974,6 +2974,8 @@ int FLC_EnsembleTrainCUDAEx(
     const uint8_t* member_apply_base_row_mult,
     const int* member_early_stopping_rounds,
     const int* member_valid_metric_kinds,
+    const int32_t* member_train_starts,
+    const int32_t* member_train_ends,
     const uint8_t* fold_ids,
     const uint8_t* base_row_mult,
     const uint8_t* base_row_mult_exempt_fold,
@@ -2990,6 +2992,7 @@ int FLC_EnsembleTrainCUDAEx(
     int* out_completed_iterations,
     double* out_valid_metrics,
     double* out_oof_preds,
+    int64_t out_oof_preds_cap,
     double* out_member_train_priors,
     int* out_stats_ints,
     double* out_stats_doubles) {
@@ -3005,8 +3008,8 @@ int FLC_EnsembleTrainCUDAEx(
   CHECK_GT(num_members, 0);
   CHECK_NOTNULL(out_boosters);
   if (valid_metric_kind < static_cast<int>(EnsembleValidMetricKind::kL2) ||
-      valid_metric_kind > static_cast<int>(EnsembleValidMetricKind::kBinaryFocalCalibrated)) {
-    Log::Fatal("FLC_EnsembleTrainCUDAEx invalid valid_metric_kind %d.", valid_metric_kind);
+      valid_metric_kind > static_cast<int>(EnsembleValidMetricKind::kNDCG)) {
+    Log::Fatal("FLC_EnsembleTrainCUDAEx2 invalid valid_metric_kind %d.", valid_metric_kind);
   }
   const Dataset* ds = reinterpret_cast<const Dataset*>(train_data);
   const int num_total_features = ds->num_total_features();
@@ -3050,6 +3053,12 @@ int FLC_EnsembleTrainCUDAEx(
     if (member_valid_metric_kinds != nullptr) {
       sp.valid_metric_kind = member_valid_metric_kinds[k];
     }
+    if (member_train_starts != nullptr) {
+      sp.train_start = static_cast<Falcata::data_size_t>(member_train_starts[k]);
+    }
+    if (member_train_ends != nullptr) {
+      sp.train_end = static_cast<Falcata::data_size_t>(member_train_ends[k]);
+    }
   }
   CUDAEnsembleTrainer trainer(
       ds, base_parameters != nullptr ? std::string(base_parameters) : std::string(),
@@ -3062,6 +3071,12 @@ int FLC_EnsembleTrainCUDAEx(
       static_cast<EnsembleValidMetricKind>(valid_metric_kind),
       eff_oof_groups,
       /*need_valid_metrics=*/out_valid_metrics != nullptr);
+
+  if (out_oof_preds != nullptr && !res.oof_predictions.empty() &&
+      out_oof_preds_cap >= 0 && static_cast<size_t>(out_oof_preds_cap) < res.oof_predictions.size()) {
+    Log::Fatal("FLC_EnsembleTrainCUDAEx2: out_oof_preds_cap=%" PRId64 " is smaller than required OOF size %zu.",
+               out_oof_preds_cap, res.oof_predictions.size());
+  }
 
   // Construct all Booster wrappers before releasing handles into out_boosters so no handle leaks on throw.
   std::vector<std::unique_ptr<Booster>> wrapped(static_cast<size_t>(num_members));
@@ -3109,15 +3124,65 @@ int FLC_EnsembleTrainCUDAEx(
   (void)member_row_stochastic; (void)member_seeds; (void)member_max_iterations;
   (void)member_feature_masks; (void)member_oof_groups; (void)num_oof_groups;
   (void)member_apply_base_row_mult; (void)member_early_stopping_rounds; (void)member_valid_metric_kinds;
+  (void)member_train_starts; (void)member_train_ends;
   (void)fold_ids; (void)base_row_mult; (void)base_row_mult_exempt_fold;
   (void)shared_feature_sampling; (void)num_iterations;
   (void)early_stopping_rounds; (void)early_stopping_mode; (void)return_oof; (void)oof_raw_score;
   (void)valid_metric_kind; (void)out_boosters; (void)out_best_iterations;
   (void)out_global_best_iteration; (void)out_completed_iterations; (void)out_valid_metrics;
-  (void)out_oof_preds; (void)out_member_train_priors; (void)out_stats_ints; (void)out_stats_doubles;
-  Log::Fatal("FLC_EnsembleTrainCUDAEx requires a CUDA build.");
+  (void)out_oof_preds; (void)out_oof_preds_cap; (void)out_member_train_priors; (void)out_stats_ints;
+  (void)out_stats_doubles;
+  Log::Fatal("FLC_EnsembleTrainCUDAEx2 requires a CUDA build.");
 #endif  // USE_CUDA
   API_END();
+}
+
+int FLC_EnsembleTrainCUDAEx(
+    DatasetHandle train_data,
+    const char* base_parameters,
+    int num_members,
+    const char* const* member_param_overrides,
+    const int* member_row_policies,
+    const int* member_fold_ids,
+    const double* member_row_params,
+    const int* member_row_stochastic,
+    const uint32_t* member_seeds,
+    const int* member_max_iterations,
+    const uint8_t* member_feature_masks,
+    const int* member_oof_groups,
+    int num_oof_groups,
+    const uint8_t* member_apply_base_row_mult,
+    const int* member_early_stopping_rounds,
+    const int* member_valid_metric_kinds,
+    const uint8_t* fold_ids,
+    const uint8_t* base_row_mult,
+    const uint8_t* base_row_mult_exempt_fold,
+    int shared_feature_sampling,
+    int num_iterations,
+    int early_stopping_rounds,
+    int early_stopping_mode,
+    int return_oof,
+    int oof_raw_score,
+    int valid_metric_kind,
+    BoosterHandle* out_boosters,
+    int* out_best_iterations,
+    int* out_global_best_iteration,
+    int* out_completed_iterations,
+    double* out_valid_metrics,
+    double* out_oof_preds,
+    double* out_member_train_priors,
+    int* out_stats_ints,
+    double* out_stats_doubles) {
+  return FLC_EnsembleTrainCUDAEx2(
+      train_data, base_parameters, num_members, member_param_overrides, member_row_policies,
+      member_fold_ids, member_row_params, member_row_stochastic, member_seeds,
+      member_max_iterations, member_feature_masks, member_oof_groups, num_oof_groups,
+      member_apply_base_row_mult, member_early_stopping_rounds, member_valid_metric_kinds,
+      nullptr, nullptr, fold_ids, base_row_mult, base_row_mult_exempt_fold,
+      shared_feature_sampling, num_iterations, early_stopping_rounds, early_stopping_mode,
+      return_oof, oof_raw_score, valid_metric_kind, out_boosters, out_best_iterations,
+      out_global_best_iteration, out_completed_iterations, out_valid_metrics, out_oof_preds,
+      /*out_oof_preds_cap=*/-1, out_member_train_priors, out_stats_ints, out_stats_doubles);
 }
 
 int FLC_EnsembleTrainCUDA(
@@ -3263,6 +3328,54 @@ int FLC_BuildFoldIds(int64_t num_data,
                      int32_t* out_fold_ids) {
   API_BEGIN();
   Falcata::BuildFoldIds(num_data, nfold, mode, shuffle, seed, labels, groups, out_fold_ids);
+  API_END();
+}
+
+int FLC_BuildTimeSeriesSplits(int32_t num_data,
+                              int32_t n_splits,
+                              int32_t max_train_size,
+                              int32_t test_size,
+                              int32_t gap,
+                              int32_t* out_train_starts,
+                              int32_t* out_train_ends,
+                              int32_t* out_test_starts,
+                              int32_t* out_test_ends) {
+  API_BEGIN();
+  CHECK_NOTNULL(out_train_starts);
+  CHECK_NOTNULL(out_train_ends);
+  CHECK_NOTNULL(out_test_starts);
+  CHECK_NOTNULL(out_test_ends);
+  if (n_splits < 2) {
+    Log::Fatal("FLC_BuildTimeSeriesSplits: n_splits must be >= 2, got %d.", n_splits);
+  }
+  if (gap < 0) {
+    Log::Fatal("FLC_BuildTimeSeriesSplits: gap must be >= 0, got %d.", gap);
+  }
+  const int64_t n = static_cast<int64_t>(num_data);
+  const int64_t n_folds = static_cast<int64_t>(n_splits) + 1;
+  if (n_folds > n) {
+    Log::Fatal("FLC_BuildTimeSeriesSplits: cannot have number of folds=%" PRId64 " greater than num_data=%" PRId64 ".",
+               n_folds, n);
+  }
+  const int64_t eff_test_size = (test_size > 0) ? static_cast<int64_t>(test_size) : (n / n_folds);
+  const int64_t test_starts_begin = n - static_cast<int64_t>(n_splits) * eff_test_size;
+  if (test_starts_begin - static_cast<int64_t>(gap) <= 0) {
+    Log::Fatal("FLC_BuildTimeSeriesSplits: too many splits=%d for num_data=%" PRId64
+               " with test_size=%" PRId64 " and gap=%d.",
+               n_splits, n, eff_test_size, gap);
+  }
+  for (int32_t i = 0; i < n_splits; ++i) {
+    const int64_t te_s = test_starts_begin + static_cast<int64_t>(i) * eff_test_size;
+    const int64_t te_e = te_s + eff_test_size;
+    const int64_t tr_e = te_s - static_cast<int64_t>(gap);
+    const int64_t tr_s = (max_train_size > 0 && static_cast<int64_t>(max_train_size) < tr_e)
+                             ? (tr_e - static_cast<int64_t>(max_train_size))
+                             : 0;
+    out_train_starts[i] = static_cast<int32_t>(tr_s);
+    out_train_ends[i] = static_cast<int32_t>(tr_e);
+    out_test_starts[i] = static_cast<int32_t>(te_s);
+    out_test_ends[i] = static_cast<int32_t>(te_e);
+  }
   API_END();
 }
 

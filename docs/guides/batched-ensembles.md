@@ -1,10 +1,10 @@
 # Batched GPU Ensembles & All-Folds-at-Once CV
 
-Falcata's batched ensemble engine (`CUDAEnsembleTrainer` via `FLC_EnsembleTrainCUDAEx`, and its OpenMP CPU counterpart `FLC_EnsembleTrainCPUEx`) trains **K independent boosting or forest chains in parallel** while sharing one immutable binned `Dataset`. On GPU, every member reads the same quantized bin matrix in VRAM and executes concurrently on its own non-blocking CUDA stream (preserving `device_tree` and `device_level_graph`, with dynamic slot work-stealing and hot-slot tree-learner reuse across waves). You avoid K-fold dataset repacking, amortize host launch overhead, and saturate wide GPUs across:
+Falcata's batched ensemble engine (`CUDAEnsembleTrainer` via `FLC_EnsembleTrainCUDAEx2` / `FLC_EnsembleTrainCUDAEx`, and its OpenMP CPU counterpart `FLC_EnsembleTrainCPUEx`) trains **K independent boosting or forest chains in parallel** while sharing one immutable binned `Dataset`. On GPU, every member reads the same quantized bin matrix in VRAM and executes concurrently on its own non-blocking CUDA stream (preserving `device_tree` and `device_level_graph`, with dynamic slot work-stealing and hot-slot tree-learner reuse across waves). You avoid K-fold dataset repacking, amortize host launch overhead, and saturate wide GPUs across:
 
 - **Heterogeneous multi-family ensembles** mixing GBDT, Extra-Trees GBDT, GPU-native fast DART, Random Forests (RF), Extremely Randomized Forests (ERT), oblivious trees (`tree_growth="oblivious"`), and sparse/multi-scale oblique trees in a single GPU pass (see also [Diverse Ensembles & AutoML](diverse-ensembles-automl.md))
 - **Seed / bagging ensembles** (`flc.Ensemble` with `flc.Bags`)
-- **All-folds-at-once GPU cross-validation** (`flc.cv(..., batched="auto")`) with in-pass out-of-fold (OOF) predictions, native C++ `KFold`/`StratifiedKFold`/`GroupKFold` (`FLC_BuildFoldIds`, requiring no `scikit-learn`), and per-fold or mean-across-folds early stopping
+- **All-folds-at-once GPU cross-validation** (`flc.cv(..., batched="auto")`) covering regression L2, binary, focal, **multiclass**, and **ranking** (`lambdarank`, `rank_xendcg`), with in-pass out-of-fold (OOF) predictions, native C++ `KFold`/`StratifiedKFold`/`GroupKFold` (`FLC_BuildFoldIds`), native chronological **`TimeSeriesSplit`** (requiring no `scikit-learn`), and per-fold or mean-across-folds early stopping
 - **Batched hyperparameter sweeps** (varying free, shape, and work parameters across members in a single GPU run, including Focal Loss `focal_gamma` / `focal_alpha` sweeps)
 - **Imbalanced ensembles** combining zero-copy `uint8` `row_mult` sampling (`BalancedRUS`, `BalancedROS`, `Bootstrap`, `Subsample`) with exact GPU Tomek Links cleaning and Elkan prior recalibration
 
@@ -88,7 +88,15 @@ report = ens.cost_report()
 
 ## 3. All-Folds-at-Once GPU Cross-Validation
 
-`flc.cv()` uses native C++ `KFold`, `StratifiedKFold`, and `GroupKFold` (`FLC_BuildFoldIds` / `FLC_BuildFoldIdsFromDataset`) without requiring `scikit-learn`, and selects the batched shared-dataset GPU engine when `device_type="cuda"` (or `batched=True`) is specified alongside a supported single-GPU GBDT configuration (regression L2 with `l2`/`rmse`, binary with `binary_logloss`, or focal with `binary_focal`, complete disjoint fold partition, no custom `fobj`/`feval`/`fpreproc`/`init_model`/`eval_train_metric`/`init_score`, and optional `early_stopping` with `min_delta=0`).
+`flc.cv()` uses native C++ `KFold`, `StratifiedKFold`, and `GroupKFold` (`FLC_BuildFoldIds` / `FLC_BuildFoldIdsFromDataset`) plus native `flc.TimeSeriesSplit` without requiring `scikit-learn`, and selects the batched shared-dataset GPU engine when `device_type="cuda"` (or `batched=True`) is specified alongside a supported single-GPU GBDT configuration:
+
+- **Supported objectives & metrics**:
+  - **Regression L2**: `l2` / `rmse`
+  - **Binary / Focal**: `binary_logloss` / `binary_focal`
+  - **Multiclass** (`multiclass` / `softmax`, `num_class >= 2`): `multi_logloss` / `multi_error` (`multi_error_top_k=1`). Returns `(N, C)` probability OOF arrays when `return_oof=True`.
+  - **Ranking** (`lambdarank`, `rank_xendcg` with `Dataset(..., group=...)`, no `position` debiasing, and a single `eval_at` cutoff such as `eval_at=[5]`): `ndcg@k` (maximized during early stopping). Automatically uses query-preserving `GroupKFold` when `folds=None`, and validates query integrity on custom/time-series folds so no query spans train and validation.
+- **Supported fold layouts**: complete disjoint fold partitions (`KFold`, `StratifiedKFold`, `GroupKFold`, or explicit `(train_idx, valid_idx)` tuples) **or** chronological contiguous training ranges with disjoint validation folds (`flc.TimeSeriesSplit` or `sklearn.model_selection.TimeSeriesSplit`).
+- **Exclusions**: custom `fobj`/`feval`/`fpreproc`, `init_model`, `eval_train_metric`, `Dataset.init_score`, and `early_stopping` with non-zero `min_delta` or `min_iterations` fall back to the legacy CV loop under `batched="auto"`.
 
 - When `batched="auto"` and `device_type` is unset (or `"cpu"`), `flc.cv()` stays on the standard CV loop so CPU callers are never moved onto the GPU unexpectedly.
 - When `batched=True`, or when batched-only options (`return_oof=True`, `early_stopping_mode="per_fold"`, or `seeds="per_member"`) are requested on an ineligible configuration, `flc.cv()` raises a `FalcataError` explaining why the batched path could not be used rather than silently discarding requested outputs.
@@ -115,13 +123,37 @@ res = flc.cv(
     batched="auto",                   # "auto" | True | False
 )
 
-oof_preds = res["oof_predictions"]    # exact best-iteration OOF predictions, shape (N,)
+oof_preds = res["oof_predictions"]    # exact best-iteration OOF predictions: (N,) or (N, C) for multiclass
 best_iters = res["best_iterations"]   # per-fold best iterations (when early_stopping_mode="per_fold")
 cvbooster = res["cvbooster"]          # standard CVBooster with K standalone Booster objects
 ```
 
+### Chronological CV with `flc.TimeSeriesSplit`
+
+`flc.TimeSeriesSplit(n_splits=5, *, max_train_size=None, test_size=None, gap=0)` matches `sklearn.model_selection.TimeSeriesSplit` split indices exactly without requiring `scikit-learn`, supports expanding windows (`max_train_size=None`), rolling windows (`max_train_size=W`), and forecast gaps (`gap > 0`), and executes all splits in parallel on one shared GPU `Dataset`:
+
+```python
+ts = flc.TimeSeriesSplit(n_splits=5, max_train_size=10_000, gap=24)
+res = flc.cv(
+    params={
+        "objective": "multiclass",
+        "num_class": 4,
+        "device_type": "cuda",
+        "learning_rate": 0.05,
+        "verbose": -1,
+    },
+    train_set=dtrain,
+    num_boost_round=300,
+    folds=ts,
+    callbacks=[flc.early_stopping(stopping_rounds=30, verbose=False)],
+    return_oof=True,
+)
+# Burn-in and gap rows never appear in any validation window and are marked NaN in res["oof_predictions"]:
+valid_mask = ~np.isnan(res["oof_predictions"][:, 0])
+```
+
 !!! tip "Exact best-iteration OOF snapshots"
-    When `return_oof=True` and early stopping is active (`"mean"` or `"per_fold"`), Falcata snapshots each fold's held-out validation scores on GPU whenever the best metric improves (evaluating the exact requested metric: MSE for `l2`, RMSE for `rmse`, clamped logloss for `binary_logloss`, or focal loss for `binary_focal`). The returned `oof_predictions` match each fold booster evaluated at its `best_iteration`.
+    When `return_oof=True` and early stopping is active (`"mean"` or `"per_fold"`), Falcata snapshots each fold's held-out validation scores on GPU whenever the best metric improves (evaluating the exact requested metric: MSE for `l2`, RMSE for `rmse`, clamped logloss for `binary_logloss`, focal loss for `binary_focal`, softmax logloss for `multi_logloss`, top-1 error for `multi_error`, or `ndcg@k` for ranking). The returned `oof_predictions` match each fold booster evaluated at its `best_iteration` (with `NaN` on rows never assigned to any validation fold, such as `TimeSeriesSplit` burn-in or gap rows).
 
 ---
 

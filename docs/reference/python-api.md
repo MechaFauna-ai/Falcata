@@ -186,7 +186,7 @@ falcata.cv(
 ) -> Dict[str, Any]
 ```
 
-Uses native C++ `KFold`/`StratifiedKFold`/`GroupKFold` (`FLC_BuildFoldIds`) without requiring `scikit-learn`. Returns a dictionary mapping `"<valid|train> <metric>-mean"` and `"<valid|train> <metric>-stdv"` to per-iteration lists, plus `"cvbooster"` (`CVBooster`) when `return_cvbooster=True`, `"oof_predictions"` when `return_oof=True`, and `"best_iterations"` when `early_stopping_mode="per_fold"`. `CVBooster` exposes `.boosters`, `save_model()`, `model_to_string()`, `model_from_string()`, and proxies `Booster` methods across all fold boosters.
+Uses native C++ `KFold`/`StratifiedKFold`/`GroupKFold` (`FLC_BuildFoldIds`) and `TimeSeriesSplit` without requiring `scikit-learn`. Under `batched="auto"` / `batched=True` on CUDA, supports regression L2 (`l2`/`rmse`), binary (`binary_logloss`), focal (`binary_focal`), multiclass (`multi_logloss`/`multi_error`), and ranking (`lambdarank`/`rank_xendcg` with a single `eval_at` cutoff) across both complete fold partitions and chronological contiguous training ranges (`TimeSeriesSplit`). Returns a dictionary mapping `"<valid|train> <metric>-mean"` and `"<valid|train> <metric>-stdv"` to per-iteration lists, plus `"cvbooster"` (`CVBooster`) when `return_cvbooster=True`, `"oof_predictions"` (`(N,)` or `(N, C)` for multiclass, with `NaN` on unvalidated burn-in/gap rows) when `return_oof=True`, and `"best_iterations"` when `early_stopping_mode="per_fold"`. `CVBooster` exposes `.boosters`, `save_model()`, `model_to_string()`, `model_from_string()`, and proxies `Booster` methods across all fold boosters.
 
 ### `falcata.predict_many`
 
@@ -310,7 +310,7 @@ Key methods on `DiverseEnsemble`: `fit(X, y, *, fold_ids=None, alphas=None)`, `s
 
 See [Diverse Ensembles & AutoML](../guides/diverse-ensembles-automl.md).
 
-### `falcata.Ensemble`, `Bags`, `LogUniform`, `GroupKFold` & Selection Helpers
+### `falcata.Ensemble`, `Bags`, `LogUniform`, `GroupKFold`, `TimeSeriesSplit` & Selection Helpers
 
 | Symbol | Signature | Description |
 | --- | --- | --- |
@@ -318,6 +318,7 @@ See [Diverse Ensembles & AutoML](../guides/diverse-ensembles-automl.md).
 | `Bags` | `Bags(k, rows=None, seeds="per_member", base_seed=42, tomek_links=False, tomek_remove="majority", tomek_standardize=True)` | Member generator for `Ensemble`. |
 | `LogUniform` | `LogUniform(low, high)` (`.sample(k, rng)`) | Log-uniform continuous hyperparameter sampler for `Ensemble(overrides=...)`. |
 | `GroupKFold` | `GroupKFold(groups, k=5)` (`.fold_ids()`, `.split(...)`) | Native C++ balanced group cross-validation splitter (`FLC_BuildFoldIds`). |
+| `TimeSeriesSplit` | `TimeSeriesSplit(n_splits=5, *, max_train_size=None, test_size=None, gap=0)` (`.split(...)`, `.fold_ranges(n_samples)`) | Native chronological expanding/rolling-window cross-validation splitter matching `sklearn.model_selection.TimeSeriesSplit` without requiring `scikit-learn`. |
 | `merge_boosters` | `merge_boosters(boosters, *, weights=None, num_iterations=None, use_best_iteration=True, strided_members=False, intercept=0.0) -> Booster` | Merge compatible single-output Boosters into one native `Booster` with optional leaf scaling, strided multi-member output, and scalar intercept folding. |
 | `fit_non_negative_ridge` | `fit_non_negative_ridge(X, y, *, alpha=1.0, fit_intercept=True, simplex=False, sample_weight=None, max_iter=2000, tol=1e-10, num_threads=0)` | Native C++ non-negative L2 ridge solver. |
 | `fit_non_negative_logistic` | `fit_non_negative_logistic(X, y, *, alpha=0.01, fit_intercept=True, simplex=False, sample_weight=None, max_iter=500, tol=1e-8, num_threads=0)` | Native C++ Projected-Newton non-negative L2 logistic solver. |

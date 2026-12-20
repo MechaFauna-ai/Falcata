@@ -17,7 +17,7 @@ Most C API functions return `0` on success and `-1` on failure; call `FLC_GetLas
 - `FLC_SetMaxThreads`, `FLC_GetMaxThreads`
 - `FLC_FreeOwnedBuffer`, `FLC_FreeOwnedDoubleBuffer`, `FLC_ByteBufferGetAt`, `FLC_ByteBufferFree`
 - `FLC_GetSampleCount`, `FLC_SampleIndices`
-- `FLC_BuildFoldIds`, `FLC_BuildFoldIdsFromDataset` — Native C++ `KFold`, `StratifiedKFold`, and `GroupKFold` assignment builders.
+- `FLC_BuildFoldIds`, `FLC_BuildFoldIdsFromDataset`, `FLC_BuildTimeSeriesSplits` — Native C++ `KFold`, `StratifiedKFold`, `GroupKFold`, and chronological `TimeSeriesSplit` assignment builders.
 
 ### Dataset Construction & Management
 
@@ -61,7 +61,7 @@ Most C API functions return `0` on success and `-1` on failure; call `FLC_GetLas
 
 ### Batched Ensembles, AutoML Selection & Imbalanced Learning
 
-- **Batched training**: `FLC_EnsembleTrainCUDA`, `FLC_EnsembleTrainCUDAEx`, `FLC_EnsembleTrainCPU`, `FLC_EnsembleTrainCPUEx`, `FLC_EnsembleClassifyOverride`, `FLC_EnsembleClassifyOverrides`
+- **Batched training**: `FLC_EnsembleTrainCUDA`, `FLC_EnsembleTrainCUDAEx`, `FLC_EnsembleTrainCUDAEx2`, `FLC_EnsembleTrainCPU`, `FLC_EnsembleTrainCPUEx`, `FLC_EnsembleClassifyOverride`, `FLC_EnsembleClassifyOverrides`
 - **Family catalogs & merging**: `FLC_EnsembleDiverseFamilies`, `FLC_EnsembleImbalancedFamilies`, `FLC_EnsembleMergeBoosters`, `FLC_EnsembleMergeBoostersWithIntercept`, `FLC_EnsembleSelectAndMerge`, `FLC_EnsembleAggregatePredictions`
 - **Convex & greedy selectors & thresholding**: `FLC_FitNonNegativeRidge`, `FLC_FitNonNegativeLogistic`, `FLC_FitCaruanaGreedy`, `FLC_SelectEnsembleWeightsCV`, `FLC_OptimizeBinaryThreshold`
 - **Imbalanced learning & `row_mult`**: `FLC_EnsembleImbalanceProfile`, `FLC_BuildRowMult`, `FLC_ComposeRowMult`, `FLC_FindTomekLinks`, `FLC_FindTomekLinksCV`, `FLC_RecalibratePrior`

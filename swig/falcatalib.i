@@ -38,12 +38,14 @@
 %ignore FLC_BoosterPredictForMatAuto;
 %ignore FLC_BuildFoldIds;
 %ignore FLC_BuildFoldIdsFromDataset;
+%ignore FLC_BuildTimeSeriesSplits;
 %ignore FLC_BoosterGetTreesToDataFrameVectorSizes;
 %ignore FLC_BoosterTreesToDataFrameVector;
 %ignore FLC_EnsembleClassifyOverride;
 %ignore FLC_EnsembleClassifyOverrides;
 %ignore FLC_EnsembleTrainCPU;
 %ignore FLC_EnsembleTrainCUDAEx;
+%ignore FLC_EnsembleTrainCUDAEx2;
 %ignore FLC_EnsembleTrainCPUEx;
 %ignore FLC_EnsembleMergeBoostersWithIntercept;
 %ignore FLC_FitNonNegativeRidge;

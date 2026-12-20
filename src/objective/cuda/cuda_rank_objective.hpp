@@ -141,6 +141,9 @@ class CUDALambdarankNDCG: public CUDALambdaRankObjectiveInterface<LambdarankNDCG
 
   ~CUDALambdarankNDCG();
 
+  void LaunchGetGradientsOnStream(const double* score, score_t* gradients, score_t* hessians,
+                                  cudaStream_t stream) const;
+
  private:
   void LaunchGetGradientsKernel(const double* score, score_t* gradients, score_t* hessians) const override;
 
@@ -166,6 +169,9 @@ class CUDARankXENDCG : public CUDALambdaRankObjectiveInterface<RankXENDCG> {
   ~CUDARankXENDCG();
 
   void Init(const Metadata& metadata, data_size_t num_data) override;
+
+  void LaunchGetGradientsOnStream(const double* score, score_t* gradients, score_t* hessians,
+                                  cudaStream_t stream) const;
 
  protected:
   void LaunchGetGradientsKernel(const double* score, score_t* gradients, score_t* hessians) const;
