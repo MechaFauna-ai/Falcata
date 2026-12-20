@@ -1404,8 +1404,8 @@ def build_cells():
         ("r13b-smooth", "dense", {"path_smooth": 5.0}, 25, {}),
         ("r13c-extra", "dense", {"extra_trees": True}, 25, {}),
         ("r13d-catrand", "categorical", {"cat_random_search": 4}, 25, {}),
-        # sparse row data: quantized sparse-mc trains on the dense row-wise bin (dense_rowdata) and takes the complete
-        # device tree; non-quantized it keeps the sparse (CSR) row data, which the batched level construct refuses
+        # sparse row data: quantized sparse-mc trains on the dense row-wise bin (dense_rowdata); non-quantized it keeps
+        # the CSR row data and uses the sparse batched fixed-point construct on the complete device tree
         ("r14a-sparse", "sparse-mc", {"num_leaves": 31, "max_depth": 5, "quant_mode": "none"}, 25, {}),
         # r14b and r15: a feature of more than 256 bins takes the global-memory finder (row 15). r14b's 16-bit rows
         # have no compact view (ScanCompactLayout builds one for 8-bit rows only), so no shape reaches a 16-bit

@@ -103,8 +103,8 @@ ROUTES_EXPECTED = {
     "route/r13b-smooth": [_COMPLETE],
     "route/r13c-extra": [_COMPLETE],
     "route/r13d-catrand": [_COMPLETE],
-    # non-quantized sparse-mc keeps the CSR row data
-    "route/r14a-sparse": [("sparse_layout", "host_two_sync")],
+    # non-quantized sparse-mc keeps CSR row data and uses the sparse batched fixed-point construct
+    "route/r14a-sparse": [_COMPLETE],
     # max_bin 511 without quantization: the global-memory finder refuses (plan row 15; 16-bit rows have no compact
     # view). Stays on nonquant_gt_256_bins / classic until P12 moves row 15 to the host level loop
     "route/r14b-gt256-nonquant": [("nonquant_gt_256_bins", _CLASSIC)],
