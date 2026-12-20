@@ -8243,20 +8243,26 @@ void CUDASingleGPUTreeLearner::UpdateLeafConstraints(
 // so ResetIsConstantHessian resolves them again when that changes.
 void CUDASingleGPUTreeLearner::ResolveQuantBins(bool is_constant_hessian) {
   effective_quant_bins_ = config_->num_grad_quant_bins;
+  // Use the global row count under data-parallel NCCL so every rank resolves the
+  // exact same effective_quant_bins_, histogram width, and global sum bound.
+  const data_size_t guard_rows =
+      (nccl_communicator_ != nullptr && global_num_data_ > 0) ? global_num_data_ : num_data_;
+  const uint64_t raw_cap =
+      (guard_rows > 0) ? ((1ULL << 31) / static_cast<uint64_t>(guard_rows)) : 0ULL;
+  // Reserve 1-bin headroom for error-feedback / stochastic rounding so packed int32
+  // histogram sums stay strictly below 2^31 even at boundary row counts.
+  const uint64_t guard_cap = (raw_cap > 1ULL) ? (raw_cap - 1ULL) : 0ULL;
   if (config_->use_quantized_grad) {
     // The packed histogram accumulates quantized gradients in (at most) 32-bit
-    // halves; the per-bin worst case is num_data * (bins/2). Beyond int32 that
-    // sum is unrepresentable and training silently emits garbage trees (found
-    // empirically: quant_bins=1024 at 5M rows -> constant predictions), so
-    // refuse loudly instead. Ceiling: bins < 2^32 / num_data.
-    // HESSIANS bound the range, not gradients: hessians quantize to the FULL
-    // bin count (gradients only to +/-bins/2), so the worst per-bin sum is
-    // num_data * bins. The old bins/2 bound let e.g. 515k rows x 4096 bins
-    // through and training emitted inf predictions (hessian sums wrapped).
-    const uint64_t worst_per_bin = static_cast<uint64_t>(num_data_) *
+    // halves; HESSIANS bound the range, not gradients: hessians quantize to the
+    // FULL bin count (gradients only to +/-bins/2), so the worst per-bin sum is
+    // guard_rows * bins. Refuse loudly if it can reach 2^31.
+    const uint64_t worst_per_bin = static_cast<uint64_t>(guard_rows) *
         static_cast<uint64_t>(effective_quant_bins_);
     if (worst_per_bin >= (1ULL << 31)) {
-      const int max_bins = static_cast<int>((1ULL << 31) / static_cast<uint64_t>(num_data_));
+      const uint64_t safe_max =
+          (guard_rows > 0) ? (((1ULL << 31) - 1ULL) / static_cast<uint64_t>(guard_rows)) : 0ULL;
+      const int max_bins = static_cast<int>(safe_max);
       if (config_->quant_bins_from_auto && max_bins >= 2) {
         // the bin count was the mode's auto default, not a user choice: pick
         // the finest dataset-safe count instead of refusing (the guard exists
@@ -8265,13 +8271,13 @@ void CUDASingleGPUTreeLearner::ResolveQuantBins(bool is_constant_hessian) {
             "quant_bins auto default %d exceeds the 32-bit histogram range for "
             "%d rows; using the dataset-safe quant_bins=%d instead (set "
             "quant_bins explicitly to override).",
-            effective_quant_bins_, num_data_, max_bins);
+            effective_quant_bins_, guard_rows, max_bins);
         effective_quant_bins_ = max_bins;
       } else {
         Log::Fatal(
             "quant_bins=%d is too large for %d rows: the per-bin gradient sum can "
             "exceed the 32-bit histogram range. Use quant_bins <= %d for this dataset.",
-            effective_quant_bins_, num_data_, max_bins);
+            effective_quant_bins_, guard_rows, max_bins);
       }
     }
   }
@@ -8293,7 +8299,7 @@ void CUDASingleGPUTreeLearner::ResolveQuantBins(bool is_constant_hessian) {
         (1LL << GrowthMaxDepth()) : std::numeric_limits<int64_t>::max();
     const int64_t effective_leaves = std::min<int64_t>(config_->num_leaves, depth_leaf_cap);
     const data_size_t rows_per_leaf = static_cast<data_size_t>(
-        num_data_ / std::max<int64_t>(1, effective_leaves));
+        guard_rows / std::max<int64_t>(1, effective_leaves));
     constexpr data_size_t kSmallLeafRows = 4096;
     // the raise needs BOTH conditions: on small datasets (gate-profile scale)
     // 4-bin stochastic noise acts as regularization and finer bins measurably
@@ -8307,7 +8313,7 @@ void CUDASingleGPUTreeLearner::ResolveQuantBins(bool is_constant_hessian) {
     // mode fixedpoint guards against) -- keep the 4-bin default there. 50:1
     // matches the objective's imbalance-warning threshold.
     bool extreme_imbalance = false;
-    if (config_->objective == std::string("binary")) {
+    if (config_->objective == std::string("binary") && nccl_communicator_ == nullptr) {
       const label_t* labels = train_data_->metadata().label();
       data_size_t pos = 0;
       for (data_size_t i = 0; i < num_data_; ++i) pos += (labels[i] > 0);
@@ -8315,25 +8321,10 @@ void CUDASingleGPUTreeLearner::ResolveQuantBins(bool is_constant_hessian) {
       extreme_imbalance = (minority == 0) ||
           (static_cast<int64_t>(num_data_ - minority) >= 50LL * minority);
     }
-    // Multiclass is excluded for the same reason as extreme binary imbalance,
-    // which it structurally resembles: each per-class tree sees only ~1/k
-    // positives, so the rare-class gradients pin the global-max scale and the
-    // finer bins buy resolution the bulk cannot use. Measured on covtype
-    // (7 classes, 464k rows, ~454 rows/leaf -- squarely inside the raise
-    // window): accuracy .91841 at the 4-bin default vs .91510 raised to 16.
-    // The shapes the raise was built for (year-deep regression, epsilon-deep
-    // binary) are untouched.
     const bool multiclass = config_->num_class > 1;
-    if (num_data_ >= kMinRowsForRaise && rows_per_leaf < kSmallLeafRows &&
+    if (guard_rows >= kMinRowsForRaise && rows_per_leaf < kSmallLeafRows &&
         !extreme_imbalance && !multiclass) {
-      // constant-hessian objectives take the full 64 (fixedpoint's count,
-      // drift-free on year); non-constant ones take 16 -- enough to kill the
-      // drift (epsilon: zero at 16) without the imbalanced-binary quality
-      // loss the gate lattice showed at 64 (unbalance AUC .94 -> .81: coarse
-      // global-max scale + rare-class outliers, the failure mode fixedpoint's
-      // robust scale exists for; stochastic has no robust scale)
       const int target = is_constant_hessian ? 64 : 16;
-      const uint64_t guard_cap = (1ULL << 31) / static_cast<uint64_t>(num_data_) - 1;
       const int raised = static_cast<int>(std::min<uint64_t>(target, guard_cap));
       if (raised > effective_quant_bins_) {
         effective_quant_bins_ = raised;
@@ -8365,7 +8356,8 @@ void CUDASingleGPUTreeLearner::ResolveQuantBins(bool is_constant_hessian) {
   // max_bin 5). It does not fire at all for binary or regression, so nothing
   // it was designed for is lost here.
   fixedpoint_robust_scale_ = fixedpoint_quant_ && FalcataPlan::Get().robust_scale &&
-      effective_quant_bins_ <= kRobustScaleMaxBins && config_->num_class <= 1;
+      effective_quant_bins_ <= kRobustScaleMaxBins && config_->num_class <= 1 &&
+      nccl_communicator_ == nullptr;
   // INTERIM CLAMP (tracked): with NON-constant hessians (binary/multiclass),
   // high quant_bins corrupts training; the threshold is data-dependent
   // (covtype breaks at 2048, imbalanced fraud already at 1024 -- auc .4996;
@@ -8388,13 +8380,16 @@ void CUDASingleGPUTreeLearner::ResolveQuantBins(bool is_constant_hessian) {
   // rewrites the 0 sentinel to the mode default at parse time, so it never
   // reaches here.
   if (config_->deterministic && fixedpoint_quant_ && config_->quant_bins_from_auto) {
-    const uint64_t guard_cap = (1ULL << 31) / static_cast<uint64_t>(num_data_) - 1;
     const int safe_cap = static_cast<int>(std::min<uint64_t>(guard_cap, is_constant_hessian ? 2048 : 256));
     if (safe_cap > effective_quant_bins_) {
       effective_quant_bins_ = safe_cap;
       Log::Info("deterministic=true: quant_bins auto-raised to %d (near-lossless "
                 "fixedpoint resolution for this dataset)", effective_quant_bins_);
     }
+  }
+  if (config_->use_quantized_grad && effective_quant_bins_ < 2) {
+    Log::Fatal("quant_bins=%d is invalid for %d rows (at least 2 quantization bins are required); "
+               "use quant_mode=none for datasets exceeding 1B rows.", effective_quant_bins_, guard_rows);
   }
   if (fixedpoint_quant_) {
     Log::Info("quant_mode=fixedpoint: non-stochastic quant with %d bins", effective_quant_bins_);

@@ -206,11 +206,8 @@ __global__ void CUDADenseBinChunkKernel(const T* __restrict__ in,
   }
   #pragma unroll
   for (int t = 0; t < 2; ++t) {
-    const data_size_t row = row0 + t;
-    if (row < 0 || row >= rows) {
-      continue;
-    }
-    // element index in chunk-aligned output space (row + parity == 2*pair + t)
+    // element index in chunk-aligned output space (row + parity == 2*pair + t);
+    // out-of-range padding slots stay 0 (vals[t] == 0) so the D2H buffer has no uninitialized bytes
     const data_size_t elem = pair * 2 + t;
     if (width == 1) {
       group_out[elem] = static_cast<uint8_t>(vals[t]);
@@ -336,10 +333,6 @@ CUDADenseBinTileKernel(const T* __restrict__ in, int64_t in_stride, int ncol,
     }
     #pragma unroll
     for (int t = 0; t < 2; ++t) {
-      const data_size_t row = pair * 2 - static_cast<data_size_t>(parity) + t;
-      if (row < 0 || row >= rows) {
-        continue;
-      }
       const data_size_t elem = pair * 2 + t;
       if (width == 1) {
         group_out[elem] = static_cast<uint8_t>(vals[t]);
@@ -499,10 +492,6 @@ CUDADenseBinTileI16Kernel(const T* __restrict__ in, int64_t in_stride, int ncol,
     }
     #pragma unroll
     for (int t = 0; t < 2; ++t) {
-      const data_size_t row = row0 + t;
-      if (row < 0 || row >= rows) {
-        continue;
-      }
       const data_size_t elem = pair * 2 + t;
       if (width == 1) {
         group_out[elem] = static_cast<uint8_t>(vals[t]);
@@ -566,15 +555,16 @@ __device__ __forceinline__ void WriteTileF32WarpChunk(
     }
     return;
   }
-  if (row >= 0 && row < rows) {
-    const data_size_t elem = pair_base * 2 + r_base + lane;
+  const data_size_t elem = pair_base * 2 + r_base + lane;
+  if (elem < pairs * 2) {
+    const uint32_t out_val = (row >= 0 && row < rows) ? val : 0u;
     if (width == 1) {
-      group_out[elem] = static_cast<uint8_t>(val);
+      group_out[elem] = static_cast<uint8_t>(out_val);
     } else if (width == 2) {
       reinterpret_cast<uint16_t*>(group_out)[elem] =
-          static_cast<uint16_t>(val);
+          static_cast<uint16_t>(out_val);
     } else {
-      reinterpret_cast<uint32_t*>(group_out)[elem] = val;
+      reinterpret_cast<uint32_t*>(group_out)[elem] = out_val;
     }
   }
 }
