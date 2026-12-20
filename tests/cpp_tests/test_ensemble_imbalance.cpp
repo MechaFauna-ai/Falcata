@@ -70,11 +70,13 @@ TEST(EnsembleImbalance, ProfileUnweightedWeightedAndFlipped) {
 
 TEST(EnsembleImbalance, FamilyCatalogPresets) {
   EXPECT_EQ(Count(Families("fast"), "\"name\""), 5u);
-  EXPECT_EQ(Count(Families("standard"), "\"name\""), 9u);
+  EXPECT_EQ(Count(Families("standard"), "\"name\""), 11u);
   const std::string automl = Families("automl");
-  EXPECT_EQ(Count(automl, "\"name\""), 12u);
+  EXPECT_EQ(Count(automl, "\"name\""), 14u);
   EXPECT_NE(automl.find("\"gbdt_fine_tail\""), std::string::npos);
   EXPECT_NE(automl.find("\"gbdt_tomek_focal\""), std::string::npos);
+  EXPECT_NE(automl.find("\"gbdt_imb_shallow_reg\""), std::string::npos);
+  EXPECT_NE(automl.find("\"gbdt_imb_d2_reg\""), std::string::npos);
   EXPECT_NE(automl.find("\"rf_ros\""), std::string::npos);
   int64_t len = 0;
   EXPECT_NE(FLC_EnsembleImbalancedFamilies("huge", 0, &len, nullptr), 0);
@@ -265,6 +267,43 @@ TEST(EnsembleImbalance, FastGramRidgeCVAndSingleLaunchSelectAndMerge) {
   EXPECT_GT(thr_stats[0], 0.05);
   EXPECT_LT(thr_stats[0], 0.95);
   EXPECT_GT(thr_stats[1], 0.7);
+}
+
+TEST(EnsembleImbalance, RepeatedCVAndSparsePrunedCAPI) {
+  int reps = 0;
+  ASSERT_EQ(FLC_EnsembleAutoNRepeats("fast", 500, 5, &reps), 0);
+  EXPECT_EQ(reps, 1);
+  ASSERT_EQ(FLC_EnsembleAutoNRepeats("standard", 800, 8, &reps), 0);
+  EXPECT_EQ(reps, 3);
+  ASSERT_EQ(FLC_EnsembleAutoNRepeats("standard", 2000, 8, &reps), 0);
+  EXPECT_EQ(reps, 2);
+  ASSERT_EQ(FLC_EnsembleAutoNRepeats("standard", 5000, 8, &reps), 0);
+  EXPECT_EQ(reps, 1);
+  EXPECT_NE(FLC_EnsembleAutoNRepeats("unknown", 500, 5, &reps), 0);
+
+  constexpr int64_t kN = 100;
+  std::vector<double> labels(static_cast<size_t>(kN), 0.0);
+  for (int64_t i = 0; i < kN; i += 5) labels[static_cast<size_t>(i)] = 1.0;
+  std::vector<int32_t> rfids(static_cast<size_t>(kN) * 3, -1);
+  ASSERT_EQ(FLC_EnsembleRepeatedFoldIds(kN, 5, 3, 1, 42u, labels.data(), nullptr, rfids.data()), 0);
+  std::vector<int32_t> fids0(static_cast<size_t>(kN), -1);
+  ASSERT_EQ(FLC_BuildFoldIds(kN, 5, 1, 1, 42u, labels.data(), nullptr, fids0.data()), 0);
+  for (int64_t i = 0; i < kN; ++i) {
+    EXPECT_EQ(rfids[static_cast<size_t>(i)], fids0[static_cast<size_t>(i)]);
+  }
+  EXPECT_NE(FLC_EnsembleRepeatedFoldIds(kN, 5, 0, 1, 42u, labels.data(), nullptr, rfids.data()), 0);
+  EXPECT_NE(FLC_EnsembleRepeatedFoldIds(kN, 5, 2, 1, 42u, nullptr, nullptr, rfids.data()), 0);
+
+  int64_t len = 0;
+  ASSERT_EQ(FLC_EnsembleSparsePrunedFamilies("binary", "standard", 1, 50000, 5, 1000, 500, 50, 0, &len, nullptr), 0);
+  std::string sp_json(static_cast<size_t>(len), '\0');
+  ASSERT_EQ(FLC_EnsembleSparsePrunedFamilies("binary", "standard", 1, 50000, 5, 1000, 500, 50, len, &len,
+                                             sp_json.data()),
+            0);
+  EXPECT_EQ(Count(sp_json, "\"name\""), 2u);
+  EXPECT_NE(sp_json.find("\"gbdt_sparse_pruned\""), std::string::npos);
+  EXPECT_NE(sp_json.find("\"gbdt_imb_sparse_reg\""), std::string::npos);
+  EXPECT_NE(sp_json.find("\"sparse_pruned\":true"), std::string::npos);
 }
 
 }  // namespace
