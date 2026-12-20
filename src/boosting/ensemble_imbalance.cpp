@@ -552,7 +552,8 @@ void ApplySmallNScaling(std::vector<Family>* families,
       }
     }
     const int orig_mdl = (mdl_idx >= 0) ? std::stoi(fam.params[static_cast<size_t>(mdl_idx)].value) : 20;
-    const int mdl_floor = is_linear ? 10 : 2;
+    // Keep linear_tree leaves >= 25 rows so multi-feature leaf OLS never overfits tiny leaves.
+    const int mdl_floor = is_linear ? 25 : 2;
     const int scaled_mdl = static_cast<int>(std::llround(static_cast<double>(orig_mdl) * leaf_scale));
     int new_mdl = std::min(orig_mdl, std::max(mdl_floor, scaled_mdl));
     if (max_mdl > 0 && !is_linear) {
@@ -775,15 +776,15 @@ std::string LinearEnsembleFamiliesJSON(const std::string& task,
   std::vector<Family> f = {
       {"gbdt_linear_d4",
        {Str("boosting", "gbdt"), Bool("linear_tree", true), Int("max_depth", 4), Int("num_leaves", 15),
-        Num("learning_rate", 0.05), Num("linear_lambda", 2.0), Num("feature_fraction", 0.8),
-        Int("min_data_in_leaf", 30), Num("lambda_l2", 2.0)},
+        Num("learning_rate", 0.05), Num("linear_lambda", 10.0), Num("feature_fraction", 0.8),
+        Int("min_data_in_leaf", 35), Num("lambda_l2", 5.0)},
        all, 1.0, false, false, -1, -1},
   };
   if (automl) {
     f.push_back({"gbdt_linear_d6",
                  {Str("boosting", "gbdt"), Bool("linear_tree", true), Int("max_depth", 6), Int("num_leaves", 31),
-                  Num("learning_rate", 0.04), Num("linear_lambda", 5.0), Num("feature_fraction", 0.75),
-                  Int("min_data_in_leaf", 40), Num("lambda_l2", 5.0)},
+                  Num("learning_rate", 0.04), Num("linear_lambda", 20.0), Num("feature_fraction", 0.75),
+                  Int("min_data_in_leaf", 50), Num("lambda_l2", 10.0)},
                  all, 1.0, false, false, -1, -1});
   }
   return SerializeFamiliesJSON(f);

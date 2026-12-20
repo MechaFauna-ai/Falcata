@@ -443,6 +443,7 @@ class _CompressedLinearHybrid:
         sig_scale: float,
         primary_compressed: Optional[Any],
         linear_booster: Optional[Booster] = None,
+        linear_clip_bounds: Optional[Tuple[float, float]] = None,
         log_target_entries: Sequence[Tuple[Any, float, float, float, float]] = (),
         fallback_intercept: float = 0.0,
     ) -> None:
@@ -450,6 +451,7 @@ class _CompressedLinearHybrid:
         self.sig_scale = float(sig_scale)
         self.primary_compressed = primary_compressed
         self.linear_booster = linear_booster
+        self.linear_clip_bounds = linear_clip_bounds
         self.log_target_entries = list(log_target_entries)
         self.fallback_intercept = float(fallback_intercept)
 
@@ -463,6 +465,9 @@ class _CompressedLinearHybrid:
             margin = np.asarray(self.primary_compressed.predict(X, raw_score=True, **kwargs), dtype=np.float64)
         if self.linear_booster is not None:
             m_lin = np.asarray(self.linear_booster.predict(X, raw_score=True, **lin_kw), dtype=np.float64)
+            clip_b = getattr(self, "linear_clip_bounds", None)
+            if clip_b is not None:
+                m_lin = np.clip(m_lin, clip_b[0], clip_b[1])
             margin = m_lin if margin is None else (margin + m_lin)
         for comp_log, w_log, smearing, z_lo, z_hi in log_entries:
             z_hat = np.asarray(comp_log.predict(X, raw_score=True, **kwargs), dtype=np.float64)
@@ -2692,8 +2697,22 @@ class DiverseEnsemble:
                     mem_iters.append(r_sp)
                     mem_es.append(es_sp)
                     mem_grps.append(pos)
+            # Exclude FeaturePool pairwise interaction columns (ratios/products can spike 1000x at b == 0
+            # and cause violent linear-leaf extrapolation) while keeping raw, CatCTR, and group-by features.
+            lin_base_mask = raw_mask.copy() if raw_mask is not None else np.ones(ds_lin.num_feature(), dtype=np.uint8)
+            if (
+                self.feature_pool_ is not None
+                and self.feature_pool_.num_interactions_ > 0
+                and self._n_after_ctr_features is not None
+            ):
+                i_lo = int(self._n_after_ctr_features)
+                i_hi = min(int(ds_lin.num_feature()), i_lo + int(self.feature_pool_.num_interactions_))
+                if i_hi > i_lo:
+                    lin_base_mask[i_lo:i_hi] = 0
             lin_masks = (
-                np.broadcast_to(raw_mask[None, :], (len(mem_ovs), raw_mask.shape[0])) if raw_mask is not None else None
+                np.broadcast_to(lin_base_mask[None, :], (len(mem_ovs), lin_base_mask.shape[0]))
+                if int(lin_base_mask.sum()) < lin_base_mask.shape[0]
+                else None
             )
             res_lin = train_fold_members(
                 train_set=ds_lin,
@@ -3256,6 +3275,27 @@ class DiverseEnsemble:
                                 nl_bsts.append(b)
                                 nl_ws.append(per_f)
                     self.log_target_boosters_ = log_entries
+                    self._linear_clip_bounds_: Optional[Tuple[float, float]] = None
+
+                    def _compute_lin_clip(w_sum: float, bias: float) -> Optional[Tuple[float, float]]:
+                        if (
+                            self.task != "regression"
+                            or w_sum <= 0.0
+                            or self.y_train_ is None
+                            or self.y_train_.size == 0
+                        ):
+                            return None
+                        y_fin = self.y_train_[np.isfinite(self.y_train_)]
+                        if y_fin.size == 0:
+                            return None
+                        y_lo = float(np.min(y_fin))
+                        y_hi = float(np.max(y_fin))
+                        y_span = y_hi - y_lo
+                        if y_span <= 0.0:
+                            return None
+                        return (w_sum * (y_lo - 0.5 * y_span) + bias, w_sum * (y_hi + 0.5 * y_span) + bias)
+
+                    lin_weight_sum = float(sum(lin_ws))
                     if nl_bsts:
                         self.unified_booster_ = merge_boosters(
                             nl_bsts, weights=nl_ws, use_best_iteration=True, strided_members=False, intercept=folded_b
@@ -3267,6 +3307,7 @@ class DiverseEnsemble:
                                 lin_bsts, weights=lin_ws, use_best_iteration=True, strided_members=False, intercept=0.0
                             )
                             _attach_pools(self.linear_booster_)
+                            self._linear_clip_bounds_ = _compute_lin_clip(lin_weight_sum, 0.0)
                             selected_trees += self.linear_booster_.num_trees()
                     elif lin_bsts:
                         if log_entries:
@@ -3279,6 +3320,7 @@ class DiverseEnsemble:
                                 intercept=folded_b,
                             )
                             _attach_pools(self.linear_booster_)
+                            self._linear_clip_bounds_ = _compute_lin_clip(lin_weight_sum, folded_b)
                             selected_trees += self.linear_booster_.num_trees()
                         else:
                             self.unified_booster_ = merge_boosters(
@@ -3508,6 +3550,7 @@ class DiverseEnsemble:
                 sig_scale=sig_scale,
                 primary_compressed=comp_primary,
                 linear_booster=lin_bst,
+                linear_clip_bounds=getattr(self, "_linear_clip_bounds_", None),
                 log_target_entries=comp_log_entries,
                 fallback_intercept=float(getattr(self, "_log_target_only_intercept", 0.0)),
             )
@@ -3553,6 +3596,7 @@ class DiverseEnsemble:
         state.setdefault("groupby_aggs", "auto")
         state.setdefault("feature_pool_", None)
         state.setdefault("feature_pool_applied_", False)
+        state.setdefault("_linear_clip_bounds_", None)
         state.setdefault("_n_after_fp_features", state.get("_n_after_ctr_features"))
         state.setdefault("log_target_boosters_", [])
         state.setdefault("_log_target_params", {})
@@ -3632,6 +3676,9 @@ class DiverseEnsemble:
                     margin_acc = np.asarray(unified.predict(X, raw_score=True, **kwargs), dtype=np.float64)
                 if lin_bst is not None:
                     m2 = np.asarray(lin_bst.predict(X, raw_score=True, **kwargs), dtype=np.float64)
+                    clip_b = getattr(self, "_linear_clip_bounds_", None)
+                    if clip_b is not None:
+                        m2 = np.clip(m2, clip_b[0], clip_b[1])
                     margin_acc = m2 if margin_acc is None else (margin_acc + m2)
                 for log_bst, w_l, smear_l, zlo_l, zhi_l in log_bsts:
                     z_hat = np.asarray(log_bst.predict(X, raw_score=True, **kwargs), dtype=np.float64)

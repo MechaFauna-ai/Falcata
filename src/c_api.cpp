@@ -3711,15 +3711,66 @@ int FLC_EnsembleSelectAndMerge(
   double best_alpha = std::numeric_limits<double>::quiet_NaN();
   int pred_space = 0;  // 0 = raw, 1 = prob
 
+  // Native regression OOF extrapolation guard: for learned/ranked selectors (!bin && method_kind != 1 "mean"),
+  // exclude any candidate family whose OOF predictions explode beyond [y_min - 1.5*span, y_max + 1.5*span]
+  // (e.g. an unstable linear_tree or log1p family) whenever at least one well-behaved family remains.
+  std::vector<size_t> active_cols;
+  std::vector<double> X_active_buf;
+  const double* X_sel = X_raw;
+  int n_sel = n_families;
+  if (!bin && M >= 2 && method_kind != 1) {
+    double y_min = y[0], y_max = y[0];
+    for (int64_t i = 1; i < n_rows; ++i) {
+      if (y[i] < y_min) y_min = y[i];
+      if (y[i] > y_max) y_max = y[i];
+    }
+    const double y_span = y_max - y_min;
+    if (y_span > 0.0) {
+      const double safe_lo = y_min - 1.5 * y_span;
+      const double safe_hi = y_max + 1.5 * y_span;
+      std::vector<uint8_t> is_safe(M, 1);
+      for (int64_t i = 0; i < n_rows; ++i) {
+        const double* row = X_raw + static_cast<size_t>(i) * M;
+        for (size_t j = 0; j < M; ++j) {
+          if (is_safe[j] && (row[j] < safe_lo || row[j] > safe_hi)) {
+            is_safe[j] = 0;
+          }
+        }
+      }
+      for (size_t j = 0; j < M; ++j) {
+        if (is_safe[j]) active_cols.push_back(j);
+      }
+      if (!active_cols.empty() && active_cols.size() < M) {
+        const size_t M_s = active_cols.size();
+        X_active_buf.resize(N * M_s);
+        const int cp_threads = (n_rows >= 4096) ? nthreads : 1;
+        #pragma omp parallel for num_threads(cp_threads) schedule(static)
+        for (int64_t i = 0; i < n_rows; ++i) {
+          const double* src = X_raw + static_cast<size_t>(i) * M;
+          double* dst = X_active_buf.data() + static_cast<size_t>(i) * M_s;
+          for (size_t k = 0; k < M_s; ++k) {
+            dst[k] = src[active_cols[k]];
+          }
+        }
+        X_sel = X_active_buf.data();
+        n_sel = static_cast<int>(M_s);
+      } else {
+        active_cols.clear();
+      }
+    }
+  }
+  const size_t Ms = static_cast<size_t>(n_sel);
+  std::vector<double> w_sel(Ms, 0.0);
+
   const auto compute_single_losses = [&]() -> std::vector<double> {
-    std::vector<double> losses(M, 0.0);
-    const int c_threads = std::min<int>(nthreads, n_families);
+    std::vector<double> losses(Ms, 0.0);
+    const int c_threads = std::min<int>(nthreads, n_sel);
     #pragma omp parallel for num_threads(c_threads) schedule(static)
-    for (int j = 0; j < n_families; ++j) {
+    for (int j = 0; j < n_sel; ++j) {
       double sum_l = 0.0, sum_w = 0.0;
       for (int64_t i = 0; i < n_rows; ++i) {
         const double wi = (sample_weight != nullptr) ? sample_weight[i] : 1.0;
-        const double s = X_raw[static_cast<size_t>(i) * M + static_cast<size_t>(j)];
+        const double s = X_sel[static_cast<size_t>(i) * Ms + static_cast<size_t>(j)];
         if (bin) {
           const double yi = (y[i] > 0.0) ? 1.0 : 0.0;
           const double sp = (s > 0.0) ? (s + std::log1p(std::exp(-s))) : std::log1p(std::exp(s));
@@ -3743,23 +3794,23 @@ int FLC_EnsembleSelectAndMerge(
     // best
     const auto sl = compute_single_losses();
     const size_t best_j = static_cast<size_t>(std::min_element(sl.begin(), sl.end()) - sl.begin());
-    w[best_j] = 1.0;
+    w_sel[best_j] = 1.0;
   } else if (method_kind == 1) {
     // mean
-    std::fill(w.begin(), w.end(), 1.0 / static_cast<double>(M));
+    std::fill(w_sel.begin(), w_sel.end(), 1.0 / static_cast<double>(Ms));
   } else if (method_kind == 2) {
     // prob_mean
-    std::fill(w.begin(), w.end(), 1.0 / static_cast<double>(M));
+    std::fill(w_sel.begin(), w_sel.end(), 1.0 / static_cast<double>(Ms));
     pred_space = 1;
   } else if (method_kind == 3) {
     // top_k
     const auto sl = compute_single_losses();
-    const int k_use = std::max(1, std::min(top_k > 0 ? top_k : 5, n_families));
-    std::vector<size_t> order(M);
+    const int k_use = std::max(1, std::min(top_k > 0 ? top_k : 5, n_sel));
+    std::vector<size_t> order(Ms);
     std::iota(order.begin(), order.end(), 0);
     std::stable_sort(order.begin(), order.end(), [&sl](size_t a, size_t b) { return sl[a] < sl[b]; });
     for (int t = 0; t < k_use; ++t) {
-      w[order[static_cast<size_t>(t)]] = 1.0 / static_cast<double>(k_use);
+      w_sel[order[static_cast<size_t>(t)]] = 1.0 / static_cast<double>(k_use);
     }
   } else if (method_kind >= 4 && method_kind <= 6) {
     // caruana / caruana_auc / caruana_pr_auc
@@ -3772,9 +3823,9 @@ int FLC_EnsembleSelectAndMerge(
       c_metric = bin ? 1 : 0;
     }
     double best_c = 0.0;
-    Falcata::FitCaruanaGreedy(X_raw, y, sample_weight, n_rows, n_families, c_metric,
+    Falcata::FitCaruanaGreedy(X_sel, y, sample_weight, n_rows, n_sel, c_metric,
                               caruana_steps > 0 ? caruana_steps : 50, /*init_top_k=*/0,
-                              num_threads, w.data(), &best_c);
+                              num_threads, w_sel.data(), &best_c);
   } else if (method_kind == 7 || method_kind == 8) {
     // nn_ridge / nn_ridge_simplex
     const bool simplex = (method_kind == 8);
@@ -3782,21 +3833,21 @@ int FLC_EnsembleSelectAndMerge(
     const int a_cnt = (alphas != nullptr && num_alphas > 0) ? num_alphas : 8;
     const bool use_intercept = (fit_intercept != 0) && !(bin && simplex);
     std::vector<double> X_prob, y_bin;
-    const double* X_fit = X_raw;
+    const double* X_fit = X_sel;
     const double* y_fit = y;
     int eval_space = 0;
     if (bin) {
       pred_space = 1;
       eval_space = 1;
-      X_prob.resize(N * M);
+      X_prob.resize(N * Ms);
       y_bin.resize(N);
       const int p_threads = (n_rows >= 4096) ? nthreads : 1;
       #pragma omp parallel for num_threads(p_threads) schedule(static)
       for (int64_t i = 0; i < n_rows; ++i) {
         y_bin[static_cast<size_t>(i)] = (y[i] > 0.0) ? 1.0 : 0.0;
-        const double* src = X_raw + static_cast<size_t>(i) * M;
-        double* dst = X_prob.data() + static_cast<size_t>(i) * M;
-        for (size_t j = 0; j < M; ++j) {
+        const double* src = X_sel + static_cast<size_t>(i) * Ms;
+        double* dst = X_prob.data() + static_cast<size_t>(i) * Ms;
+        for (size_t j = 0; j < Ms; ++j) {
           const double z = src[j];
           dst[j] = (z >= 0.0) ? (1.0 / (1.0 + std::exp(-z))) : (std::exp(z) / (1.0 + std::exp(z)));
         }
@@ -3806,10 +3857,10 @@ int FLC_EnsembleSelectAndMerge(
     }
     double cv_loss = 0.0;
     Falcata::SelectEnsembleWeightsCV(
-        X_fit, y_fit, sample_weight, fold_ids, n_rows, n_families,
+        X_fit, y_fit, sample_weight, fold_ids, n_rows, n_sel,
         simplex ? 1 : 0, eval_space, a_ptr, a_cnt, use_intercept,
         /*max_iter=*/2000, /*tol=*/1e-10, num_threads,
-        w.data(), &intercept, &best_alpha, &cv_loss);
+        w_sel.data(), &intercept, &best_alpha, &cv_loss);
   } else if (method_kind == 9 || method_kind == 10) {
     // nn_logistic (9) / nn_logistic_simplex (10)
     const bool simplex = (method_kind == 10);
@@ -3817,34 +3868,34 @@ int FLC_EnsembleSelectAndMerge(
     const int a_cnt = (alphas != nullptr && num_alphas > 0) ? num_alphas : 7;
     double cv_loss = 0.0;
     Falcata::SelectEnsembleWeightsCV(
-        X_raw, y, sample_weight, fold_ids, n_rows, n_families,
+        X_sel, y, sample_weight, fold_ids, n_rows, n_sel,
         simplex ? 3 : 2, /*eval_space=*/2, a_ptr, a_cnt, fit_intercept != 0,
         /*max_iter=*/500, /*tol=*/1e-8, num_threads,
-        w.data(), &intercept, &best_alpha, &cv_loss);
+        w_sel.data(), &intercept, &best_alpha, &cv_loss);
   } else if (method_kind == 11 || method_kind == 12) {
     // caruana_pr_auc_calibrated (11) / caruana_auc_calibrated (12):
     // Caruana greedy ranking optimization + monotonic 2-D Platt calibration folded directly into (w, intercept).
     const int c_metric = (method_kind == 11) ? 3 : 2;
     double best_c = 0.0;
-    Falcata::FitCaruanaGreedy(X_raw, y, sample_weight, n_rows, n_families, c_metric,
+    Falcata::FitCaruanaGreedy(X_sel, y, sample_weight, n_rows, n_sel, c_metric,
                               caruana_steps > 0 ? caruana_steps : 50, /*init_top_k=*/0,
-                              num_threads, w.data(), &best_c);
+                              num_threads, w_sel.data(), &best_c);
     std::vector<double> z_raw(N, 0.0);
     const int p_threads = (n_rows >= 4096) ? nthreads : 1;
     #pragma omp parallel for num_threads(p_threads) schedule(static)
     for (int64_t i = 0; i < n_rows; ++i) {
-      const double* row = X_raw + static_cast<size_t>(i) * M;
+      const double* row = X_sel + static_cast<size_t>(i) * Ms;
       double acc = 0.0;
-      for (size_t j = 0; j < M; ++j) {
-        if (w[j] != 0.0) acc += row[j] * w[j];
+      for (size_t j = 0; j < Ms; ++j) {
+        if (w_sel[j] != 0.0) acc += row[j] * w_sel[j];
       }
       z_raw[static_cast<size_t>(i)] = acc;
     }
     double platt_scale = 1.0, platt_bias = 0.0;
     Falcata::detail::FitPlattCalibration(z_raw.data(), y, sample_weight, n_rows, num_threads,
                                          &platt_scale, &platt_bias, fit_intercept != 0);
-    for (size_t j = 0; j < M; ++j) {
-      w[j] *= platt_scale;
+    for (size_t j = 0; j < Ms; ++j) {
+      w_sel[j] *= platt_scale;
     }
     intercept = (fit_intercept != 0) ? platt_bias : 0.0;
   } else {
@@ -3854,15 +3905,15 @@ int FLC_EnsembleSelectAndMerge(
     const int caruana_metric = is_auc_blend ? 2 : 3;
     const double* a_ptr = (alphas != nullptr && num_alphas > 0) ? alphas : kDefaultLogisticAlphas;
     const int a_cnt = (alphas != nullptr && num_alphas > 0) ? num_alphas : 7;
-    std::vector<double> w_log(M, 0.0);
+    std::vector<double> w_log(Ms, 0.0);
     double b_log = 0.0, cv_loss = 0.0;
     Falcata::SelectEnsembleWeightsCV(
-        X_raw, y, sample_weight, fold_ids, n_rows, n_families,
+        X_sel, y, sample_weight, fold_ids, n_rows, n_sel,
         /*solver_kind=*/2, /*eval_space=*/2, a_ptr, a_cnt, fit_intercept != 0,
         /*max_iter=*/500, /*tol=*/1e-8, num_threads,
         w_log.data(), &b_log, &best_alpha, &cv_loss);
 
-    std::vector<double> w_rank(M, 0.0);
+    std::vector<double> w_rank(Ms, 0.0);
     double best_c = 0.0;
     Falcata::FitCaruanaGreedy(X_raw, y, sample_weight, n_rows, n_families, caruana_metric,
                               caruana_steps > 0 ? caruana_steps : 50, /*init_top_k=*/0,
@@ -3896,7 +3947,7 @@ int FLC_EnsembleSelectAndMerge(
     const double min_rank_gain = is_auc_blend
         ? std::max(5e-4, 0.05 / std::sqrt(static_cast<double>(std::max<int64_t>(n_rows, 1))))
         : 1e-7;
-    w = w_log;
+    w_sel = w_log;
     intercept = b_log;
 
     static const double kBetas[] = {0.25, 0.50, 0.75, 1.0};
@@ -3923,12 +3974,21 @@ int FLC_EnsembleSelectAndMerge(
         const double req_thresh = (best_neg_rank == base_neg_rank) ? min_rank_gain : 1e-7;
         if (neg_rank < best_neg_rank - req_thresh) {
           best_neg_rank = neg_rank;
-          for (size_t j = 0; j < M; ++j) {
-            w[j] = c_scale * (omb * w_log[j] + beta * w_rank[j]);
+          for (size_t j = 0; j < Ms; ++j) {
+            w_sel[j] = c_scale * (omb * w_log[j] + beta * w_rank[j]);
           }
           intercept = (fit_intercept != 0) ? (c_scale * (omb * b_log + beta * b_rank) + c_bias) : 0.0;
         }
       }
+    }
+  }
+
+  // Scatter active-family weights back into full [0..M) vector (extrapolating families stay strictly 0.0).
+  if (active_cols.empty()) {
+    w = std::move(w_sel);
+  } else {
+    for (size_t k = 0; k < active_cols.size(); ++k) {
+      w[active_cols[k]] = w_sel[k];
     }
   }
 
