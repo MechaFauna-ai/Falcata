@@ -134,6 +134,17 @@ class RF : public GBDT {
     breiman_stats_cached_ = false;
   }
 
+  void SetAllowedFeatures(const std::vector<uint8_t>& allowed_raw_mask) override {
+    // Rewind/drop any speculatively grown forest rounds before installing the new mask.
+    ResetForest(true);
+    GBDT::SetAllowedFeatures(allowed_raw_mask);
+    #ifdef USE_CUDA
+    if (forest_trainer_ != nullptr) {
+      forest_trainer_->SetAllowedFeatures(allowed_raw_mask);
+    }
+    #endif  // USE_CUDA
+  }
+
   void SetRowMult(const uint8_t* row_mult, data_size_t num_data) override {
     if (!models_.empty()) {
       Log::Fatal("Cannot change row_mult on boosting=rf after trees have already been trained");

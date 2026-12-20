@@ -57,6 +57,7 @@
 #include "compressor/lossless_encoding.hpp"
 #include "compressor/quickscorer.hpp"
 #include "io/cv_folds.hpp"
+#include "io/rff_kernel.hpp"
 #ifdef USE_CUDA
 #include "treelearner/cuda/cuda_ensemble_trainer.hpp"
 #endif  // USE_CUDA
@@ -3851,6 +3852,115 @@ int FLC_SelectMulticlassEnsembleWeightsCV(
       X, y, sample_weight, fold_ids, n_rows, n_models, n_classes, simplex != 0,
       alphas, num_alphas, fit_intercept != 0, max_iter, tol, num_threads,
       out_weights, out_class_intercepts, out_best_alpha, out_cv_loss);
+  API_END();
+}
+
+int FLC_FitMulticlassTemperatureCV(
+    const double* logits,
+    const double* y,
+    const double* sample_weight,
+    const uint8_t* fold_ids,
+    int64_t n_rows,
+    int n_classes,
+    double min_temperature,
+    double max_temperature,
+    double min_rel_improve,
+    int max_iter,
+    double tol,
+    int num_threads,
+    double* out_temperature,
+    double* out_raw_cv_loss,
+    double* out_cal_cv_loss,
+    int* out_applied) {
+  API_BEGIN();
+  Falcata::FitMulticlassTemperatureCV(
+      logits, y, sample_weight, fold_ids, n_rows, n_classes,
+      min_temperature, max_temperature, min_rel_improve, max_iter, tol, num_threads,
+      out_temperature, out_raw_cv_loss, out_cal_cv_loss, out_applied);
+  API_END();
+}
+
+int FLC_SelectMulticlassEnsembleWeightsCVCalibrated(
+    const double* X,
+    const double* y,
+    const double* sample_weight,
+    const uint8_t* fold_ids,
+    int64_t n_rows,
+    int n_models,
+    int n_classes,
+    int simplex,
+    const double* alphas,
+    int num_alphas,
+    int fit_intercept,
+    int calibrate_temperature,
+    double min_temperature,
+    double max_temperature,
+    double min_rel_improve,
+    int max_iter,
+    double tol,
+    int num_threads,
+    double* out_weights,
+    double* out_class_intercepts,
+    double* out_best_alpha,
+    double* out_cv_loss,
+    double* out_temperature,
+    int* out_temp_applied) {
+  API_BEGIN();
+  Falcata::SelectMulticlassEnsembleWeightsCVCalibrated(
+      X, y, sample_weight, fold_ids, n_rows, n_models, n_classes, simplex != 0,
+      alphas, num_alphas, fit_intercept != 0, calibrate_temperature != 0,
+      min_temperature, max_temperature, min_rel_improve, max_iter, tol, num_threads,
+      out_weights, out_class_intercepts, out_best_alpha, out_cv_loss,
+      out_temperature, out_temp_applied);
+  API_END();
+}
+
+int FLC_RFFKernelFitCV(
+    const float* X,
+    int64_t n_rows,
+    int32_t n_cols,
+    const double* y,
+    const double* sample_weight,
+    const int32_t* fold_ids,
+    int32_t task,
+    int32_t n_rff,
+    uint64_t seed,
+    int32_t n_lambdas,
+    const double* lambdas,
+    int32_t max_iter,
+    int32_t num_threads,
+    double* out_mu,
+    double* out_inv_sd,
+    double* out_W,
+    double* out_b,
+    double* out_weights,
+    double* out_oof,
+    double* out_best_lambda,
+    double* out_cv_loss) {
+  API_BEGIN();
+  Falcata::RFFKernelFitCV(
+      X, n_rows, n_cols, y, sample_weight, fold_ids, task, n_rff, seed,
+      n_lambdas, lambdas, max_iter, num_threads,
+      out_mu, out_inv_sd, out_W, out_b, out_weights, out_oof,
+      out_best_lambda, out_cv_loss);
+  API_END();
+}
+
+int FLC_RFFKernelPredict(
+    const float* X,
+    int64_t n_rows,
+    int32_t n_cols,
+    int32_t n_rff,
+    const double* mu,
+    const double* inv_sd,
+    const double* W,
+    const double* b,
+    const double* weights,
+    int32_t num_threads,
+    double* out_preds) {
+  API_BEGIN();
+  Falcata::RFFKernelPredict(
+      X, n_rows, n_cols, n_rff, mu, inv_sd, W, b, weights, num_threads, out_preds);
   API_END();
 }
 

@@ -2005,6 +2005,22 @@ void GBDT::PredictContribByMapInRange(const std::unordered_map<int, double>& fea
   }
 }
 
+void GBDT::SetAllowedFeatures(const std::vector<uint8_t>& allowed_raw_mask) {
+  // Discard any speculatively pre-grown rounds built under the previous feature mask.
+  InvalidateGradientBatch();
+  if (tree_learner_ != nullptr) {
+    tree_learner_->SetAllowedFeatures(allowed_raw_mask);
+  }
+#ifdef USE_CUDA
+  if (multiclass_trainer_ != nullptr) {
+    multiclass_trainer_->SetAllowedFeatures(allowed_raw_mask);
+  }
+  if (batch_trainer_ != nullptr) {
+    batch_trainer_->SetAllowedFeatures(allowed_raw_mask);
+  }
+#endif  // USE_CUDA
+}
+
 void GBDT::CopyValidRawScores(int valid_idx, std::vector<double>* out_scores) const {
   CHECK_NOTNULL(out_scores);
   CHECK(valid_idx >= 0 && valid_idx < static_cast<int>(valid_score_updater_.size()));

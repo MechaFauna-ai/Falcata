@@ -65,6 +65,10 @@
 %ignore FLC_IsolationForestLoadFromFile;
 %ignore FLC_IsolationForestLoadFromBuffer;
 %ignore FLC_IsolationForestGetMetadata;
+%ignore FLC_FitMulticlassTemperatureCV;
+%ignore FLC_SelectMulticlassEnsembleWeightsCVCalibrated;
+%ignore FLC_RFFKernelFitCV;
+%ignore FLC_RFFKernelPredict;
 %{
 /* Includes the header in the wrapper code */
 #include "../include/Falcata/export.h"

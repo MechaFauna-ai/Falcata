@@ -257,9 +257,37 @@ When activated (`ens.l2_applied_ == True`), `ens.predict(X)` evaluates `ens.l1_s
 
 ---
 
+## Native Multi-Scale RFF Kernel Candidate & Multiclass Temperature Calibration
+
+### Multi-Scale Random Fourier Feature Kernel (`rff_kernel` / `RFFKernelModel`)
+
+Axis-aligned trees can struggle on smooth continuous physics or engineering functions where kernel methods excel. Falcata provides a native OpenMP C++ multi-scale Random Fourier Feature kernel model (`FLC_RFFKernelFitCV` / `FLC_RFFKernelPredict`, wrapped by `flc.RFFKernelModel`) that standardizes numeric features (clipping test-time outliers to `[-6, +6]` and mapping non-finite values to `0`) and builds `[1, x_std, sqrt(2 / K) * cos(W x_std + b)]` across three RBF bandwidth scales `{0.25, 1.0, 4.0} / D_active`:
+
+- **Regression (`task="regression"`):** Exact fold-complement Cholesky Kernel Ridge over an 8-point log-spaced L2 grid.
+- **Binary (`task="binary"`):** Damped Newton-Cholesky (IRLS) Kernel Logistic Regression with warm-start continuation across L2 strengths.
+- **Opt-in `DiverseEnsemble` candidate:** Pass `rff_kernel=True` (or `rff_kernel="auto"` on `standard`/`automl` tables with `2 <= D_num <= 64`, `na_rate < 0.30`). Default is `rff_kernel=False` to preserve pure-tree `to_booster()` export. When enabled, the CV selector blends `rff_kernel` alongside tree families and prunes it (`ens.rff_weight_ == 0.0`) whenever trees dominate (in which case `to_booster()` still exports a single pure-tree `Booster`).
+
+```python
+ens = flc.DiverseEnsemble(
+    task="regression",
+    preset="standard",
+    rff_kernel=True,          # or "auto"
+    rff_n_features=256,
+).fit(X_train, y_train)
+```
+
+### CV-Gated Multiclass Temperature Calibration (`multiclass_temperature`)
+
+For `task="multiclass"`, `DiverseEnsemble` defaults to `multiclass_temperature="auto"` (native C++ `FLC_SelectMulticlassEnsembleWeightsCVCalibrated` / `FLC_FitMulticlassTemperatureCV`). After selecting non-negative family weights and centered class intercepts, Falcata evaluates the out-of-fold ensemble logits from the per-fold selector weights at the chosen `alpha` and fits a strictly convex 1-D Newton scalar temperature `T in [0.25, 4.0]` (`z_cal = z / T`) across the same CV fold partition.
+
+- Only activates (`ens.multiclass_temperature_applied_ == True`) when CV multiclass logloss improves over `T = 1.0` (`>= 1e-4` relative for `"auto"`, `> 0` for `True`).
+- Folds `1 / T` directly into the compiled family weights and class intercepts — **zero format change**, so `to_booster()` still exports **one flat native multiclass `Booster`** (note: for `nn_logistic_simplex`, the compiled weights then sum to `1 / T`). Set `multiclass_temperature=False` to disable.
+
+---
+
 ## Exporting & Lossless Compression Handoff
 
-Any raw-space `DiverseEnsemble` (with `meta_learner="linear"` or when L2 stacking did not activate) exports directly to a single native `Booster` and plugs straight into `falcata.compress`:
+Any pure-tree raw-space `DiverseEnsemble` (with `meta_learner="linear"`, no active `linear_tree`/`log1p`/`rff_kernel` hybrid components) exports directly to a single native `Booster` and plugs straight into `falcata.compress`:
 
 ```python
 # Option 1: Compress automatically at the end of fit()

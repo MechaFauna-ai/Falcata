@@ -2709,7 +2709,8 @@ inline void SelectMulticlassEnsembleWeightsCV(
     double* out_weights,
     double* out_class_intercepts,
     double* out_best_alpha,
-    double* out_cv_loss) {
+    double* out_cv_loss,
+    double* out_oof_logits = nullptr) {
   CHECK_NOTNULL(X);
   CHECK_NOTNULL(y);
   CHECK_NOTNULL(alphas);
@@ -2794,6 +2795,7 @@ inline void SelectMulticlassEnsembleWeightsCV(
       std::vector<double> X_grp(static_cast<size_t>(n_rows) * row_stride);
       std::vector<int> y_grp(static_cast<size_t>(n_rows));
       std::vector<double> sw_grp(sample_weight != nullptr ? static_cast<size_t>(n_rows) : 0);
+      std::vector<int64_t> grp_to_orig(out_oof_logits != nullptr ? static_cast<size_t>(n_rows) : 0);
       std::vector<int64_t> write_pos(fold_start.begin(), fold_start.begin() + static_cast<ptrdiff_t>(F));
       for (int64_t i = 0; i < n_rows; ++i) {
         const size_t fi = static_cast<size_t>(fold_to_idx[fold_ids[i]]);
@@ -2802,6 +2804,7 @@ inline void SelectMulticlassEnsembleWeightsCV(
                     X_grp.data() + static_cast<size_t>(dst_i) * row_stride);
         y_grp[static_cast<size_t>(dst_i)] = y_cls[static_cast<size_t>(i)];
         if (sample_weight != nullptr) sw_grp[static_cast<size_t>(dst_i)] = sample_weight[i];
+        if (out_oof_logits != nullptr) grp_to_orig[static_cast<size_t>(dst_i)] = i;
       }
 
       std::vector<double> fold_alpha_loss(F * static_cast<size_t>(num_alphas), 0.0);
@@ -2810,8 +2813,10 @@ inline void SelectMulticlassEnsembleWeightsCV(
       std::vector<double> saved_w(F * static_cast<size_t>(num_alphas) * M, 0.0);
       std::vector<double> saved_b(F * static_cast<size_t>(num_alphas) * C, 0.0);
       const int outer_threads = std::min<int>(nthreads, static_cast<int>(F));
+      OMP_INIT_EX();
       #pragma omp parallel for num_threads(outer_threads) schedule(static)
       for (int fi_i = 0; fi_i < static_cast<int>(F); ++fi_i) {
+        OMP_LOOP_EX_BEGIN();
         const size_t fi = static_cast<size_t>(fi_i);
         const int64_t v_start = fold_start[fi];
         const int64_t v_end = fold_start[fi + 1];
@@ -2861,7 +2866,9 @@ inline void SelectMulticlassEnsembleWeightsCV(
           fold_alpha_loss[fi * static_cast<size_t>(num_alphas) + static_cast<size_t>(ai)] = sl;
           fold_alpha_w[fi * static_cast<size_t>(num_alphas) + static_cast<size_t>(ai)] = sw;
         }
+        OMP_LOOP_EX_END();
       }
+      OMP_THROW_EX();
 
       int best_ai = 0;
       bool any_valid_cv = false;
@@ -2895,11 +2902,36 @@ inline void SelectMulticlassEnsembleWeightsCV(
         for (size_t m = 0; m < M; ++m) warm_w[m] += sw_src[m] * inv_solved;
         for (size_t c = 0; c < C; ++c) warm_b[c] += sb_src[c] * inv_solved;
       }
+      std::vector<double> cb_final(C, 0.0);
       detail::FitMulticlassNonNegativeLogisticCore(
           X_grp.data(), y_grp.data(), sample_weight != nullptr ? sw_grp.data() : nullptr,
           n_rows, 0, 0, total_w, n_models, n_classes, chosen_alpha, fit_intercept, simplex,
           eff_max_iter, eff_tol, nthreads, warm_w.data(), warm_b.data(),
-          out_weights, out_class_intercepts);
+          out_weights, fit_intercept ? cb_final.data() : nullptr);
+      if (out_class_intercepts != nullptr) {
+        std::copy_n(cb_final.data(), C, out_class_intercepts);
+      }
+      if (out_oof_logits != nullptr) {
+        for (size_t fi = 0; fi < F; ++fi) {
+          const double* wf = (fold_solved[fi] != 0u)
+                                 ? (saved_w.data() + (fi * static_cast<size_t>(num_alphas) + static_cast<size_t>(best_ai)) * M)
+                                 : out_weights;
+          const double* bf = (fold_solved[fi] != 0u)
+                                 ? (saved_b.data() + (fi * static_cast<size_t>(num_alphas) + static_cast<size_t>(best_ai)) * C)
+                                 : cb_final.data();
+          for (int64_t p = fold_start[fi]; p < fold_start[fi + 1]; ++p) {
+            const double* row = X_grp.data() + static_cast<size_t>(p) * row_stride;
+            double* dst = out_oof_logits + static_cast<size_t>(grp_to_orig[static_cast<size_t>(p)]) * C;
+            for (size_t c = 0; c < C; ++c) {
+              double acc = fit_intercept ? bf[c] : 0.0;
+              for (size_t m = 0; m < M; ++m) {
+                if (wf[m] != 0.0) acc += wf[m] * row[m * C + c];
+              }
+              dst[c] = acc;
+            }
+          }
+        }
+      }
       final_solved = true;
     }
   }
@@ -2925,6 +2957,9 @@ inline void SelectMulticlassEnsembleWeightsCV(
           if (out_weights[m] != 0.0) acc += out_weights[m] * row[m * C + c];
         }
         z[c] = acc;
+        if (out_oof_logits != nullptr) {
+          out_oof_logits[static_cast<size_t>(i) * C + c] = acc;
+        }
         if (acc > max_z) max_z = acc;
       }
       double sum_exp = 0.0;
@@ -2939,6 +2974,468 @@ inline void SelectMulticlassEnsembleWeightsCV(
   }
   if (out_best_alpha != nullptr) *out_best_alpha = chosen_alpha;
   if (out_cv_loss != nullptr) *out_cv_loss = best_cv;
+}
+
+namespace detail {
+
+/*!
+ * \brief Compute weighted multiclass softmax logloss at inverse temperature s = 1/T
+ *        over rows in [0, n_rows) excluding [excl_start, excl_end), or only on [excl_start, excl_end)
+ *        when only_range is true. Shift-invariant (cancellation-free even for large logit offsets).
+ */
+inline double EvalMulticlassTempLoss(const double* logits,
+                                     const int* y_cls,
+                                     const double* sample_weight,
+                                     int64_t n_rows,
+                                     size_t C,
+                                     int64_t range_start,
+                                     int64_t range_end,
+                                     bool only_range,
+                                     double s,
+                                     double* out_w_sum = nullptr) {
+  double loss_sum = 0.0;
+  double w_sum = 0.0;
+  const int64_t lo = only_range ? range_start : 0;
+  const int64_t hi = only_range ? range_end : n_rows;
+  for (int64_t i = lo; i < hi; ++i) {
+    if (!only_range && i >= range_start && i < range_end) continue;
+    const double wi = (sample_weight != nullptr) ? sample_weight[i] : 1.0;
+    if (wi == 0.0) continue;
+    const double* row = logits + static_cast<size_t>(i) * C;
+    double z_max = row[0];
+    for (size_t c = 1; c < C; ++c) {
+      if (row[c] > z_max) z_max = row[c];
+    }
+    // Shift by z_max so d_c <= 0; guard overflow on extreme finite spans (e.g. +1e308 vs -1e308).
+    double sum_exp = 0.0;
+    for (size_t c = 0; c < C; ++c) {
+      const double dc = row[c] - z_max;
+      sum_exp += std::isfinite(dc) ? std::exp(s * dc) : 0.0;
+    }
+    const double dy = row[static_cast<size_t>(y_cls[static_cast<size_t>(i)])] - z_max;
+    if (!std::isfinite(dy) || !std::isfinite(s * dy)) {
+      return std::numeric_limits<double>::infinity();
+    }
+    loss_sum += wi * (std::log(sum_exp) - s * dy);
+    w_sum += wi;
+  }
+  if (out_w_sum != nullptr) *out_w_sum = w_sum;
+  return (w_sum > 0.0) ? (loss_sum / w_sum) : std::numeric_limits<double>::infinity();
+}
+
+/*!
+ * \brief Fit strictly convex 1-D inverse temperature s = 1/T in [s_lo, s_hi] via damped Newton-Raphson.
+ */
+inline double FitMulticlassInvTempCore(const double* logits,
+                                       const int* y_cls,
+                                       const double* sample_weight,
+                                       int64_t n_rows,
+                                       size_t C,
+                                       int64_t excl_start,
+                                       int64_t excl_end,
+                                       double s_lo,
+                                       double s_hi,
+                                       double s_init,
+                                       int max_iter,
+                                       double tol) {
+  double s = std::max(s_lo, std::min(s_hi, s_init));
+  double cur_loss = EvalMulticlassTempLoss(logits, y_cls, sample_weight, n_rows, C,
+                                           excl_start, excl_end, /*only_range=*/false, s);
+  std::vector<double> d_buf(C, 0.0);
+  std::vector<double> p_buf(C, 0.0);
+  for (int it = 0; it < max_iter; ++it) {
+    double grad = 0.0;
+    double hess = 0.0;
+    double w_sum = 0.0;
+    for (int64_t i = 0; i < n_rows; ++i) {
+      if (i >= excl_start && i < excl_end) continue;
+      const double wi = (sample_weight != nullptr) ? sample_weight[i] : 1.0;
+      if (wi == 0.0) continue;
+      const double* row = logits + static_cast<size_t>(i) * C;
+      double z_max = row[0];
+      for (size_t c = 1; c < C; ++c) {
+        if (row[c] > z_max) z_max = row[c];
+      }
+      double sum_exp = 0.0;
+      for (size_t c = 0; c < C; ++c) {
+        const double dc = row[c] - z_max;
+        d_buf[c] = dc;
+        const double ep = std::isfinite(dc) ? std::exp(s * dc) : 0.0;
+        p_buf[c] = ep;
+        sum_exp += ep;
+      }
+      const double inv_se = 1.0 / sum_exp;
+      double mu = 0.0;
+      for (size_t c = 0; c < C; ++c) {
+        const double pc = p_buf[c] * inv_se;
+        p_buf[c] = pc;
+        // Skip zero-probability terms so 0.0 * (-Inf) never produces NaN on extreme logit spans.
+        if (pc > 0.0) {
+          mu += pc * d_buf[c];
+        }
+      }
+      double var = 0.0;
+      for (size_t c = 0; c < C; ++c) {
+        if (p_buf[c] > 0.0) {
+          const double diff = d_buf[c] - mu;
+          var += p_buf[c] * diff * diff;
+        }
+      }
+      const double dy = d_buf[static_cast<size_t>(y_cls[static_cast<size_t>(i)])];
+      if (!std::isfinite(dy)) {
+        return s;
+      }
+      grad += wi * (mu - dy);
+      hess += wi * var;
+      w_sum += wi;
+    }
+    if (!(w_sum > 0.0)) break;
+    grad /= w_sum;
+    hess /= w_sum;
+    if (!std::isfinite(grad) || !std::isfinite(hess)) break;
+    if (std::fabs(grad) <= tol) break;
+    if ((s <= s_lo + 1e-15 && grad >= 0.0) || (s >= s_hi - 1e-15 && grad <= 0.0)) break;
+
+    const double denom = std::max(hess, 1e-8);
+    double step = -grad / denom;
+    // Cap single Newton jump to avoid extreme overshoots before backtracking.
+    if (step > 2.0) step = 2.0;
+    else if (step < -2.0) step = -2.0;
+
+    double alpha = 1.0;
+    bool accepted = false;
+    for (int ls = 0; ls < 25; ++ls) {
+      const double s_try = std::max(s_lo, std::min(s_hi, s + alpha * step));
+      const double ds = s_try - s;
+      if (std::fabs(ds) <= 1e-15) break;
+      const double next_loss = EvalMulticlassTempLoss(logits, y_cls, sample_weight, n_rows, C,
+                                                      excl_start, excl_end, /*only_range=*/false, s_try);
+      if (std::isfinite(next_loss) && next_loss <= cur_loss + 1e-12) {
+        s = s_try;
+        cur_loss = next_loss;
+        accepted = true;
+        if (std::fabs(ds) <= tol) {
+          return s;
+        }
+        break;
+      }
+      alpha *= 0.5;
+    }
+    if (!accepted) break;
+  }
+  return s;
+}
+
+inline void FitMulticlassTempFoldsParallel(const double* logits_grp,
+                                           const int* y_grp,
+                                           const double* sw_grp,
+                                           int64_t n_rows,
+                                           size_t C,
+                                           const std::vector<int64_t>& fold_start,
+                                           const std::vector<double>& fold_w,
+                                           double s_lo,
+                                           double s_hi,
+                                           int max_iter,
+                                           double tol,
+                                           int nthreads,
+                                           std::vector<double>* fold_s,
+                                           std::vector<double>* fold_raw_loss_w,
+                                           std::vector<double>* fold_cal_loss_w,
+                                           std::vector<double>* fold_val_w,
+                                           std::vector<uint8_t>* fold_ok) {
+  const size_t F = fold_w.size();
+  fold_s->assign(F, 1.0);
+  fold_raw_loss_w->assign(F, 0.0);
+  fold_cal_loss_w->assign(F, 0.0);
+  fold_val_w->assign(F, 0.0);
+  fold_ok->assign(F, 0u);
+  const int eff_t = std::min<int>(nthreads, static_cast<int>(F));
+  OMP_INIT_EX();
+  #pragma omp parallel for num_threads(eff_t) schedule(static)
+  for (int fi = 0; fi < static_cast<int>(F); ++fi) {
+    OMP_LOOP_EX_BEGIN();
+    const size_t f = static_cast<size_t>(fi);
+    double tr_w = 0.0;
+    for (size_t fj = 0; fj < F; ++fj) {
+      if (fj != f) tr_w += fold_w[fj];
+    }
+    if (!(tr_w > 0.0) || !(fold_w[f] > 0.0)) continue;
+    const int64_t vs = fold_start[f];
+    const int64_t ve = fold_start[f + 1];
+    const double sf = FitMulticlassInvTempCore(
+        logits_grp, y_grp, sw_grp, n_rows, C, vs, ve, s_lo, s_hi, 1.0, max_iter, tol);
+    double vw_raw = 0.0;
+    double vw_cal = 0.0;
+    const double l_raw = EvalMulticlassTempLoss(logits_grp, y_grp, sw_grp, n_rows, C, vs, ve, true, 1.0, &vw_raw);
+    const double l_cal = EvalMulticlassTempLoss(logits_grp, y_grp, sw_grp, n_rows, C, vs, ve, true, sf, &vw_cal);
+    (*fold_s)[f] = sf;
+    (*fold_raw_loss_w)[f] = l_raw * vw_raw;
+    (*fold_cal_loss_w)[f] = l_cal * vw_cal;
+    (*fold_val_w)[f] = vw_cal;
+    (*fold_ok)[f] = 1u;
+    OMP_LOOP_EX_END();
+  }
+  OMP_THROW_EX();
+}
+
+}  // namespace detail
+
+/*!
+ * \brief Native OpenMP C++ CV-gated multiclass temperature scaling over (n_rows, n_classes) logits.
+ *
+ * Fits scalar temperature T in [min_temperature, max_temperature] such that calibrated logits are
+ * z_cal = z / T. Only activates (out_applied = 1) when CV logloss strictly improves over T = 1.0
+ * by at least min_rel_improve (relative); otherwise returns T = 1.0 and out_applied = 0.
+ */
+inline void FitMulticlassTemperatureCV(const double* logits,
+                                       const double* y,
+                                       const double* sample_weight,
+                                       const uint8_t* fold_ids,
+                                       int64_t n_rows,
+                                       int n_classes,
+                                       double min_temperature,
+                                       double max_temperature,
+                                       double min_rel_improve,
+                                       int max_iter,
+                                       double tol,
+                                       int num_threads,
+                                       double* out_temperature,
+                                       double* out_raw_cv_loss,
+                                       double* out_cal_cv_loss,
+                                       int* out_applied) {
+  CHECK_NOTNULL(logits);
+  CHECK_NOTNULL(y);
+  CHECK_NOTNULL(out_temperature);
+  if (n_rows <= 0 || n_classes < 2) {
+    Log::Fatal("FLC_FitMulticlassTemperatureCV: invalid dims n_rows=%" PRId64 ", n_classes=%d",
+               n_rows, n_classes);
+  }
+  const double eff_min_t = (min_temperature > 0.0) ? min_temperature : 0.25;
+  const double eff_max_t = (max_temperature > 0.0) ? max_temperature : 4.0;
+  if (!std::isfinite(eff_min_t) || !std::isfinite(eff_max_t) || !(eff_min_t > 0.0) || eff_min_t > eff_max_t) {
+    Log::Fatal("FLC_FitMulticlassTemperatureCV: invalid temperature bounds [%g, %g]",
+               min_temperature, max_temperature);
+  }
+  const double eff_min_rel = (min_rel_improve >= 0.0) ? min_rel_improve : 1e-4;
+  if (!std::isfinite(eff_min_rel)) {
+    Log::Fatal("FLC_FitMulticlassTemperatureCV: min_rel_improve must be finite");
+  }
+  const int eff_max_iter = (max_iter > 0) ? max_iter : 50;
+  const double eff_tol = (tol > 0.0) ? tol : 1e-8;
+  const size_t C = static_cast<size_t>(n_classes);
+
+  std::vector<int> y_cls(static_cast<size_t>(n_rows), 0);
+  double total_w = 0.0;
+  for (int64_t i = 0; i < n_rows; ++i) {
+    const double wi = (sample_weight != nullptr) ? sample_weight[i] : 1.0;
+    if (!std::isfinite(wi) || wi < 0.0) {
+      Log::Fatal("FLC_FitMulticlassTemperatureCV: invalid sample_weight[%" PRId64 "]", i);
+    }
+    const double yv = y[i];
+    if (!std::isfinite(yv) || yv < -1e-6 || yv > static_cast<double>(n_classes - 1) + 1e-6 ||
+        std::fabs(yv - std::round(yv)) > 1e-6) {
+      Log::Fatal("FLC_FitMulticlassTemperatureCV: y[%" PRId64 "]=%g must be an integer in [0, %d)",
+                 i, yv, n_classes);
+    }
+    y_cls[static_cast<size_t>(i)] = static_cast<int>(std::llround(yv));
+    const double* row = logits + static_cast<size_t>(i) * C;
+    for (size_t c = 0; c < C; ++c) {
+      if (!std::isfinite(row[c])) {
+        Log::Fatal("FLC_FitMulticlassTemperatureCV: non-finite logits at row %" PRId64, i);
+      }
+    }
+    total_w += wi;
+  }
+  if (!std::isfinite(total_w) || !(total_w > 0.0)) {
+    Log::Fatal("FLC_FitMulticlassTemperatureCV: sum of sample weights must be finite and > 0");
+  }
+
+  const double s_lo = 1.0 / eff_max_t;
+  const double s_hi = 1.0 / eff_min_t;
+  const int nthreads = detail::EffectiveSelectorThreads(num_threads);
+
+  if (fold_ids == nullptr) {
+    // Without CV folds, never activate in-sample temperature scaling under a CV-gated API.
+    const double raw_loss = detail::EvalMulticlassTempLoss(
+        logits, y_cls.data(), sample_weight, n_rows, C, 0, 0, false, 1.0);
+    *out_temperature = 1.0;
+    if (out_raw_cv_loss != nullptr) *out_raw_cv_loss = raw_loss;
+    if (out_cal_cv_loss != nullptr) *out_cal_cv_loss = raw_loss;
+    if (out_applied != nullptr) *out_applied = 0;
+    return;
+  }
+
+  int fold_to_idx[256];
+  std::fill(fold_to_idx, fold_to_idx + 256, -1);
+  std::vector<uint8_t> uniq_folds;
+  for (int64_t i = 0; i < n_rows; ++i) {
+    if (fold_to_idx[fold_ids[i]] < 0) {
+      fold_to_idx[fold_ids[i]] = 0;
+      uniq_folds.push_back(fold_ids[i]);
+    }
+  }
+  std::sort(uniq_folds.begin(), uniq_folds.end());
+  for (size_t fi = 0; fi < uniq_folds.size(); ++fi) fold_to_idx[uniq_folds[fi]] = static_cast<int>(fi);
+  const size_t F = uniq_folds.size();
+  if (F < 2) {
+    const double raw_loss = detail::EvalMulticlassTempLoss(
+        logits, y_cls.data(), sample_weight, n_rows, C, 0, 0, false, 1.0);
+    *out_temperature = 1.0;
+    if (out_raw_cv_loss != nullptr) *out_raw_cv_loss = raw_loss;
+    if (out_cal_cv_loss != nullptr) *out_cal_cv_loss = raw_loss;
+    if (out_applied != nullptr) *out_applied = 0;
+    return;
+  }
+
+  std::vector<int64_t> fold_counts(F, 0);
+  std::vector<double> fold_w(F, 0.0);
+  for (int64_t i = 0; i < n_rows; ++i) {
+    const size_t fi = static_cast<size_t>(fold_to_idx[fold_ids[i]]);
+    ++fold_counts[fi];
+    fold_w[fi] += (sample_weight != nullptr) ? sample_weight[i] : 1.0;
+  }
+  size_t usable = 0;
+  for (size_t fi = 0; fi < F; ++fi) {
+    double tr_w_f = 0.0;
+    for (size_t fj = 0; fj < F; ++fj) {
+      if (fj != fi) tr_w_f += fold_w[fj];
+    }
+    if (fold_w[fi] > 0.0 && tr_w_f > 0.0) ++usable;
+  }
+  if (usable < 2) {
+    const double raw_loss = detail::EvalMulticlassTempLoss(
+        logits, y_cls.data(), sample_weight, n_rows, C, 0, 0, false, 1.0);
+    *out_temperature = 1.0;
+    if (out_raw_cv_loss != nullptr) *out_raw_cv_loss = raw_loss;
+    if (out_cal_cv_loss != nullptr) *out_cal_cv_loss = raw_loss;
+    if (out_applied != nullptr) *out_applied = 0;
+    return;
+  }
+
+  std::vector<int64_t> fold_start(F + 1, 0);
+  for (size_t fi = 0; fi < F; ++fi) fold_start[fi + 1] = fold_start[fi] + fold_counts[fi];
+
+  const size_t max_dbl = std::vector<double>().max_size();
+  if (static_cast<size_t>(n_rows) > max_dbl / C) {
+    Log::Fatal("FLC_FitMulticlassTemperatureCV: logits buffer size (%" PRId64 " x %zu) overflows", n_rows, C);
+  }
+  std::vector<double> logits_grp(static_cast<size_t>(n_rows) * C);
+  std::vector<int> y_grp(static_cast<size_t>(n_rows));
+  std::vector<double> sw_grp(sample_weight != nullptr ? static_cast<size_t>(n_rows) : 0);
+  std::vector<int64_t> write_pos(fold_start.begin(), fold_start.begin() + static_cast<ptrdiff_t>(F));
+  for (int64_t i = 0; i < n_rows; ++i) {
+    const size_t fi = static_cast<size_t>(fold_to_idx[fold_ids[i]]);
+    const int64_t dst_i = write_pos[fi]++;
+    std::copy_n(logits + static_cast<size_t>(i) * C, C, logits_grp.data() + static_cast<size_t>(dst_i) * C);
+    y_grp[static_cast<size_t>(dst_i)] = y_cls[static_cast<size_t>(i)];
+    if (sample_weight != nullptr) sw_grp[static_cast<size_t>(dst_i)] = sample_weight[i];
+  }
+
+  std::vector<double> fold_s, fold_raw_lw, fold_cal_lw, fold_vw;
+  std::vector<uint8_t> fold_ok;
+  detail::FitMulticlassTempFoldsParallel(
+      logits_grp.data(), y_grp.data(), sample_weight != nullptr ? sw_grp.data() : nullptr,
+      n_rows, C, fold_start, fold_w, s_lo, s_hi, eff_max_iter, eff_tol, nthreads,
+      &fold_s, &fold_raw_lw, &fold_cal_lw, &fold_vw, &fold_ok);
+
+  double sum_raw = 0.0, sum_cal = 0.0, sum_vw = 0.0, mean_s = 0.0;
+  int n_ok = 0;
+  for (size_t fi = 0; fi < F; ++fi) {
+    if (fold_ok[fi] == 0u) continue;
+    sum_raw += fold_raw_lw[fi];
+    sum_cal += fold_cal_lw[fi];
+    sum_vw += fold_vw[fi];
+    mean_s += fold_s[fi];
+    ++n_ok;
+  }
+  const double raw_cv = (sum_vw > 0.0) ? (sum_raw / sum_vw) : std::numeric_limits<double>::infinity();
+  const double cal_cv = (sum_vw > 0.0) ? (sum_cal / sum_vw) : std::numeric_limits<double>::infinity();
+  const bool apply = (n_ok >= 2) && std::isfinite(raw_cv) && std::isfinite(cal_cv) &&
+                     (cal_cv < raw_cv) && ((raw_cv - cal_cv) >= eff_min_rel * std::max(raw_cv, 1e-12));
+
+  double out_t = 1.0;
+  if (apply) {
+    const double s_init = mean_s / static_cast<double>(n_ok);
+    const double s_fin = detail::FitMulticlassInvTempCore(
+        logits_grp.data(), y_grp.data(), sample_weight != nullptr ? sw_grp.data() : nullptr,
+        n_rows, C, 0, 0, s_lo, s_hi, s_init, eff_max_iter, eff_tol);
+    out_t = 1.0 / s_fin;
+  }
+  *out_temperature = out_t;
+  if (out_raw_cv_loss != nullptr) *out_raw_cv_loss = raw_cv;
+  if (out_cal_cv_loss != nullptr) *out_cal_cv_loss = cal_cv;
+  if (out_applied != nullptr) *out_applied = apply ? 1 : 0;
+}
+
+/*!
+ * \brief Select multiclass ensemble weights with optional leak-free nested CV temperature calibration.
+ */
+inline void SelectMulticlassEnsembleWeightsCVCalibrated(
+    const double* X,
+    const double* y,
+    const double* sample_weight,
+    const uint8_t* fold_ids,
+    int64_t n_rows,
+    int n_models,
+    int n_classes,
+    bool simplex,
+    const double* alphas,
+    int num_alphas,
+    bool fit_intercept,
+    bool calibrate_temperature,
+    double min_temperature,
+    double max_temperature,
+    double min_rel_improve,
+    int max_iter,
+    double tol,
+    int num_threads,
+    double* out_weights,
+    double* out_class_intercepts,
+    double* out_best_alpha,
+    double* out_cv_loss,
+    double* out_temperature,
+    int* out_temp_applied) {
+  std::vector<double> oof_logits;
+  if (calibrate_temperature) {
+    if (n_rows <= 0 || n_classes < 2) {
+      Log::Fatal("FLC_SelectMulticlassEnsembleWeightsCVCalibrated: invalid dims n_rows=%" PRId64 ", n_classes=%d",
+                 n_rows, n_classes);
+    }
+    const size_t max_dbl = std::vector<double>().max_size();
+    if (static_cast<size_t>(n_rows) > max_dbl / static_cast<size_t>(n_classes)) {
+      Log::Fatal("FLC_SelectMulticlassEnsembleWeightsCVCalibrated: OOF logits size (%" PRId64 " x %d) overflows",
+                 n_rows, n_classes);
+    }
+    oof_logits.resize(static_cast<size_t>(n_rows) * static_cast<size_t>(n_classes), 0.0);
+  }
+  double cv_loss = 0.0;
+  SelectMulticlassEnsembleWeightsCV(
+      X, y, sample_weight, fold_ids, n_rows, n_models, n_classes, simplex,
+      alphas, num_alphas, fit_intercept, max_iter, tol, num_threads,
+      out_weights, out_class_intercepts, out_best_alpha, &cv_loss,
+      calibrate_temperature ? oof_logits.data() : nullptr);
+
+  double temp = 1.0;
+  int applied = 0;
+  if (calibrate_temperature) {
+    double raw_t_cv = cv_loss;
+    double cal_t_cv = cv_loss;
+    FitMulticlassTemperatureCV(
+        oof_logits.data(), y, sample_weight, fold_ids, n_rows, n_classes,
+        min_temperature, max_temperature, min_rel_improve, 50, tol, num_threads,
+        &temp, &raw_t_cv, &cal_t_cv, &applied);
+    if (applied != 0 && std::isfinite(temp) && temp > 0.0) {
+      const double inv_t = 1.0 / temp;
+      for (int m = 0; m < n_models; ++m) out_weights[m] *= inv_t;
+      if (out_class_intercepts != nullptr) {
+        for (int c = 0; c < n_classes; ++c) out_class_intercepts[c] *= inv_t;
+      }
+      cv_loss = cal_t_cv;
+    }
+  }
+  if (out_cv_loss != nullptr) *out_cv_loss = cv_loss;
+  if (out_temperature != nullptr) *out_temperature = temp;
+  if (out_temp_applied != nullptr) *out_temp_applied = applied;
 }
 
 }  // namespace Falcata

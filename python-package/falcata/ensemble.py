@@ -917,16 +917,7 @@ def select_multiclass_ensemble_weights_cv(
     fid_ptr: Any = None
     fid_arr: Optional[np.ndarray] = None
     if fold_ids is not None:
-        fids_raw = np.asarray(fold_ids).ravel()
-        if fids_raw.size != n_rows:
-            raise ValueError(f"fold_ids length ({fids_raw.size}) != X rows ({n_rows})")
-        if int(fids_raw.min()) >= 0 and int(fids_raw.max()) <= 255:
-            fid_arr = np.ascontiguousarray(fids_raw, dtype=np.uint8)
-        else:
-            uniq_f, inv_f = np.unique(fids_raw, return_inverse=True)
-            if uniq_f.size > 256:
-                raise ValueError(f"fold_ids has {uniq_f.size} unique folds, exceeding uint8 limit of 256")
-            fid_arr = np.ascontiguousarray(inv_f, dtype=np.uint8)
+        fid_arr = _validate_fold_ids_uint8(fold_ids, n_rows)
         fid_ptr = fid_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8))
 
     out_w = np.empty(n_models, dtype=np.float64)
@@ -956,6 +947,183 @@ def select_multiclass_ensemble_weights_cv(
         )
     )
     return out_w, out_cb, float(out_alpha.value), float(out_cv_loss.value)
+
+
+def _validate_fold_ids_uint8(fold_ids: Any, n_rows: int) -> np.ndarray:
+    fids_raw = np.asarray(fold_ids).ravel()
+    if fids_raw.size != n_rows:
+        raise ValueError(f"fold_ids length ({fids_raw.size}) != rows ({n_rows})")
+    if np.issubdtype(fids_raw.dtype, np.bool_):
+        raise ValueError("fold_ids must be finite integer fold labels, not bool")
+    if np.issubdtype(fids_raw.dtype, np.floating):
+        if not np.all(np.isfinite(fids_raw)) or not np.all(fids_raw == np.floor(fids_raw)):
+            raise ValueError("fold_ids must contain finite integral values")
+        fids_i64 = fids_raw.astype(np.int64)
+    elif np.issubdtype(fids_raw.dtype, np.integer):
+        fids_i64 = fids_raw.astype(np.int64, copy=False)
+    else:
+        raise ValueError(f"fold_ids must have an integer dtype, got {fids_raw.dtype}")
+    if fids_i64.size > 0 and int(fids_i64.min()) >= 0 and int(fids_i64.max()) <= 255:
+        return np.ascontiguousarray(fids_i64, dtype=np.uint8)
+    uniq_f, inv_f = np.unique(fids_i64, return_inverse=True)
+    if uniq_f.size > 256:
+        raise ValueError(f"fold_ids has {uniq_f.size} unique folds, exceeding uint8 limit of 256")
+    return np.ascontiguousarray(inv_f, dtype=np.uint8)
+
+
+def fit_multiclass_temperature_cv(
+    logits: Any,
+    y: Any,
+    *,
+    sample_weight: Optional[Any] = None,
+    fold_ids: Optional[Any] = None,
+    min_temperature: float = 0.25,
+    max_temperature: float = 4.0,
+    min_rel_improve: float = 1e-4,
+    max_iter: int = 50,
+    tol: float = 1e-8,
+    num_threads: int = 0,
+) -> Dict[str, Any]:
+    """Native OpenMP C++ CV-gated multiclass temperature scaling over ``(N, C)`` logits."""
+    z_arr = np.ascontiguousarray(logits, dtype=np.float64)
+    if z_arr.ndim != 2 or z_arr.shape[0] <= 0 or z_arr.shape[1] < 2:
+        raise ValueError(f"logits must be a 2-D array of shape (N>=1, C>=2), got shape {z_arr.shape}")
+    n_rows, n_classes = z_arr.shape
+    y_arr = np.ascontiguousarray(y, dtype=np.float64).ravel()
+    if y_arr.shape[0] != n_rows:
+        raise ValueError(f"y length ({y_arr.shape[0]}) != logits rows ({n_rows})")
+
+    sw_ptr: Any = None
+    sw_arr: Optional[np.ndarray] = None
+    if sample_weight is not None:
+        sw_arr = np.ascontiguousarray(sample_weight, dtype=np.float64).ravel()
+        if sw_arr.shape[0] != n_rows:
+            raise ValueError(f"sample_weight length ({sw_arr.shape[0]}) != logits rows ({n_rows})")
+        sw_ptr = sw_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_double))
+
+    fid_ptr: Any = None
+    fid_arr: Optional[np.ndarray] = None
+    if fold_ids is not None:
+        fid_arr = _validate_fold_ids_uint8(fold_ids, n_rows)
+        fid_ptr = fid_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8))
+
+    out_temp = ctypes.c_double(1.0)
+    out_raw_cv = ctypes.c_double(0.0)
+    out_cal_cv = ctypes.c_double(0.0)
+    out_applied = ctypes.c_int(0)
+    _safe_call(
+        _LIB.FLC_FitMulticlassTemperatureCV(
+            z_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+            y_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+            sw_ptr,
+            fid_ptr,
+            ctypes.c_int64(n_rows),
+            ctypes.c_int(n_classes),
+            ctypes.c_double(float(min_temperature)),
+            ctypes.c_double(float(max_temperature)),
+            ctypes.c_double(float(min_rel_improve)),
+            ctypes.c_int(int(max_iter)),
+            ctypes.c_double(float(tol)),
+            ctypes.c_int(int(num_threads)),
+            ctypes.byref(out_temp),
+            ctypes.byref(out_raw_cv),
+            ctypes.byref(out_cal_cv),
+            ctypes.byref(out_applied),
+        )
+    )
+    return {
+        "temperature": float(out_temp.value),
+        "raw_cv_loss": float(out_raw_cv.value),
+        "cal_cv_loss": float(out_cal_cv.value),
+        "applied": bool(out_applied.value != 0),
+    }
+
+
+def select_multiclass_ensemble_weights_cv_calibrated(
+    X: Any,
+    y: Any,
+    *,
+    sample_weight: Optional[Any] = None,
+    fold_ids: Optional[Any] = None,
+    simplex: bool = False,
+    alphas: Sequence[float] = (0.0, 1e-5, 1e-4, 1e-3, 1e-2, 1e-1, 1.0),
+    fit_intercept: bool = True,
+    calibrate_temperature: bool = True,
+    min_temperature: float = 0.25,
+    max_temperature: float = 4.0,
+    min_rel_improve: float = 1e-4,
+    max_iter: int = 200,
+    tol: float = 1e-8,
+    num_threads: int = 0,
+) -> Tuple[np.ndarray, np.ndarray, float, float, float, bool]:
+    """Select multiclass ensemble weights with leak-free nested CV temperature calibration."""
+    X_arr = np.ascontiguousarray(X, dtype=np.float64)
+    if X_arr.ndim != 3 or X_arr.shape[0] <= 0 or X_arr.shape[1] <= 0 or X_arr.shape[2] < 2:
+        raise ValueError(f"X must be a 3-D array of shape (N, M, C>=2), got shape {X_arr.shape}")
+    n_rows, n_models, n_classes = X_arr.shape
+    y_arr = np.ascontiguousarray(y, dtype=np.float64).ravel()
+    if y_arr.shape[0] != n_rows:
+        raise ValueError(f"y length ({y_arr.shape[0]}) != X rows ({n_rows})")
+    alpha_arr = np.ascontiguousarray(np.asarray(list(alphas), dtype=np.float64))
+    if alpha_arr.size == 0:
+        raise ValueError("alphas must be non-empty")
+
+    sw_ptr: Any = None
+    sw_arr: Optional[np.ndarray] = None
+    if sample_weight is not None:
+        sw_arr = np.ascontiguousarray(sample_weight, dtype=np.float64).ravel()
+        if sw_arr.shape[0] != n_rows:
+            raise ValueError(f"sample_weight length ({sw_arr.shape[0]}) != X rows ({n_rows})")
+        sw_ptr = sw_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_double))
+
+    fid_ptr: Any = None
+    fid_arr: Optional[np.ndarray] = None
+    if fold_ids is not None:
+        fid_arr = _validate_fold_ids_uint8(fold_ids, n_rows)
+        fid_ptr = fid_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8))
+
+    out_w = np.empty(n_models, dtype=np.float64)
+    out_cb = np.zeros(n_classes, dtype=np.float64)
+    out_alpha = ctypes.c_double(0.0)
+    out_cv_loss = ctypes.c_double(0.0)
+    out_temp = ctypes.c_double(1.0)
+    out_temp_applied = ctypes.c_int(0)
+    _safe_call(
+        _LIB.FLC_SelectMulticlassEnsembleWeightsCVCalibrated(
+            X_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+            y_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+            sw_ptr,
+            fid_ptr,
+            ctypes.c_int64(n_rows),
+            ctypes.c_int(n_models),
+            ctypes.c_int(n_classes),
+            ctypes.c_int(1 if simplex else 0),
+            alpha_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+            ctypes.c_int(int(alpha_arr.size)),
+            ctypes.c_int(1 if fit_intercept else 0),
+            ctypes.c_int(1 if calibrate_temperature else 0),
+            ctypes.c_double(float(min_temperature)),
+            ctypes.c_double(float(max_temperature)),
+            ctypes.c_double(float(min_rel_improve)),
+            ctypes.c_int(int(max_iter)),
+            ctypes.c_double(float(tol)),
+            ctypes.c_int(int(num_threads)),
+            out_w.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+            out_cb.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+            ctypes.byref(out_alpha),
+            ctypes.byref(out_cv_loss),
+            ctypes.byref(out_temp),
+            ctypes.byref(out_temp_applied),
+        )
+    )
+    return (
+        out_w,
+        out_cb,
+        float(out_alpha.value),
+        float(out_cv_loss.value),
+        float(out_temp.value),
+        bool(out_temp_applied.value != 0),
+    )
 
 
 def fit_non_negative_ridge(

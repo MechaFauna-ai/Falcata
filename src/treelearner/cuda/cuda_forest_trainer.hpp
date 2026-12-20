@@ -82,6 +82,9 @@ class CUDAForestTrainer {
    *  takes it too */
   void ResetConfig(const Config* config);
 
+  /*! \brief Propagate feature mask changes from GBDT::SetAllowedFeatures to secondary slots 1..S-1. */
+  void SetAllowedFeatures(const std::vector<uint8_t>& allowed_raw_mask);
+
   /*! \brief Whether the device had less than the reserve free after the last Train (the next group should shrink) */
   bool memory_low() const { return memory_low_; }
 

@@ -1923,6 +1923,112 @@ FALCATA_C_EXPORT int FLC_SelectMulticlassEnsembleWeightsCV(
     double* out_cv_loss);
 
 /*!
+ * \brief Native OpenMP C++ CV-gated multiclass temperature scaling over (n_rows, n_classes) logits.
+ *
+ * Fits scalar temperature ``T`` in ``[min_temperature, max_temperature]`` such that calibrated logits
+ * are ``z_cal = z / T``. Only activates (``*out_applied = 1``) when ``fold_ids`` provides at least
+ * two usable CV folds and CV logloss strictly improves over ``T = 1.0`` by at least ``min_rel_improve``
+ * relative; otherwise returns ``T = 1.0`` and ``*out_applied = 0``.
+ *
+ * \param logits           Row-major float64 logits of shape ``(n_rows, n_classes)``
+ * \param y                Class labels in ``{0, ..., n_classes - 1}`` of length ``n_rows``
+ * \param sample_weight    Optional non-negative sample weights of length ``n_rows`` (may be nullptr)
+ * \param fold_ids         Optional uint8 CV fold IDs of length ``n_rows`` (may be nullptr)
+ * \param n_rows           Number of rows (>= 1)
+ * \param n_classes        Number of classes (>= 2)
+ * \param min_temperature  Lower temperature bound (<= 0 defaults to 0.25)
+ * \param max_temperature  Upper temperature bound (<= 0 defaults to 4.0)
+ * \param min_rel_improve  Minimum relative CV logloss reduction required to activate (< 0 defaults to 1e-4)
+ * \param max_iter         Maximum Newton iterations (<= 0 defaults to 50)
+ * \param tol              Convergence tolerance (<= 0 defaults to 1e-8)
+ * \param num_threads      Number of OpenMP threads (<= 0 uses default)
+ * \param[out] out_temperature  Fitted scalar temperature ``T`` (1.0 when not applied)
+ * \param[out] out_raw_cv_loss  Optional (may be nullptr) uncalibrated CV logloss at ``T = 1.0``
+ * \param[out] out_cal_cv_loss  Optional (may be nullptr) calibrated CV logloss achieved by temperature scaling
+ * \param[out] out_applied      Optional (may be nullptr) 1 if calibration passed the CV gate, 0 otherwise
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_FitMulticlassTemperatureCV(
+    const double* logits,
+    const double* y,
+    const double* sample_weight,
+    const uint8_t* fold_ids,
+    int64_t n_rows,
+    int n_classes,
+    double min_temperature,
+    double max_temperature,
+    double min_rel_improve,
+    int max_iter,
+    double tol,
+    int num_threads,
+    double* out_temperature,
+    double* out_raw_cv_loss,
+    double* out_cal_cv_loss,
+    int* out_applied);
+
+/*!
+ * \brief Select multiclass softmax ensemble weights with optional CV-gated post-hoc temperature calibration.
+ *
+ * When ``calibrate_temperature != 0`` and ``fold_ids`` defines at least two usable folds, evaluates
+ * out-of-fold ensemble logits from per-fold selector weights at the selected ``alpha`` and runs
+ * ``FLC_FitMulticlassTemperatureCV`` (up to 50 1-D Newton iterations) across the same fold partition.
+ * If CV logloss improves by at least ``min_rel_improve``, divides ``out_weights`` and
+ * ``out_class_intercepts`` by the fitted temperature ``T`` in place (note: simplex weights then sum
+ * to ``1 / T``).
+ *
+ * \param X                      Row-major float64 OOF logits of shape ``(n_rows, n_models, n_classes)``
+ * \param y                      Class labels in ``{0, ..., n_classes - 1}`` of length ``n_rows``
+ * \param sample_weight          Optional non-negative sample weights of length ``n_rows`` (may be nullptr)
+ * \param fold_ids               Optional uint8 CV fold IDs of length ``n_rows`` (may be nullptr)
+ * \param n_rows                 Number of rows (>= 1)
+ * \param n_models               Number of candidate models (>= 1)
+ * \param n_classes              Number of classes (>= 2)
+ * \param simplex                Non-zero to constrain uncalibrated weights to the probability simplex
+ * \param alphas                 Array of L2 regularization strengths (>= 0) of length ``num_alphas``
+ * \param num_alphas             Number of entries in ``alphas`` (>= 1)
+ * \param fit_intercept          Non-zero to fit centered per-class intercepts
+ * \param calibrate_temperature  Non-zero to run CV-gated nested temperature calibration
+ * \param min_temperature        Lower temperature bound (<= 0 defaults to 0.25)
+ * \param max_temperature        Upper temperature bound (<= 0 defaults to 4.0)
+ * \param min_rel_improve        Minimum relative CV logloss reduction (< 0 defaults to 1e-4)
+ * \param max_iter               Maximum optimizer iterations (<= 0 defaults to 200)
+ * \param tol                    Convergence tolerance (<= 0 defaults to 1e-8)
+ * \param num_threads            Number of OpenMP threads (<= 0 uses default)
+ * \param[out] out_weights           Output model weights of length ``n_models``
+ * \param[out] out_class_intercepts  Optional (may be nullptr) per-class intercepts of length ``n_classes``
+ * \param[out] out_best_alpha        Optional (may be nullptr) selected L2 regularization strength
+ * \param[out] out_cv_loss           Optional (may be nullptr) CV multiclass logloss (post-calibration if applied)
+ * \param[out] out_temperature       Optional (may be nullptr) fitted temperature ``T`` (1.0 if not applied)
+ * \param[out] out_temp_applied      Optional (may be nullptr) 1 if temperature scaling activated, 0 otherwise
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_SelectMulticlassEnsembleWeightsCVCalibrated(
+    const double* X,
+    const double* y,
+    const double* sample_weight,
+    const uint8_t* fold_ids,
+    int64_t n_rows,
+    int n_models,
+    int n_classes,
+    int simplex,
+    const double* alphas,
+    int num_alphas,
+    int fit_intercept,
+    int calibrate_temperature,
+    double min_temperature,
+    double max_temperature,
+    double min_rel_improve,
+    int max_iter,
+    double tol,
+    int num_threads,
+    double* out_weights,
+    double* out_class_intercepts,
+    double* out_best_alpha,
+    double* out_cv_loss,
+    double* out_temperature,
+    int* out_temp_applied);
+
+/*!
  * \brief Merge K single-output or multiclass GBDT boosters into ONE native Booster with optional per-class bias.
  */
 FALCATA_C_EXPORT int FLC_EnsembleMergeBoostersWithClassIntercepts(
@@ -5715,5 +5821,89 @@ FALCATA_C_EXPORT int FLC_IsolationForestGetMetadata(IsolationForestHandle handle
  * \return 0 when succeed, -1 when failure happens
  */
 FALCATA_C_EXPORT int FLC_IsolationForestFree(IsolationForestHandle handle);
+
+/*!
+ * \brief Fit a native C++ multi-scale Random Fourier Feature Kernel Ridge (regression) or
+ *        Kernel Logistic (binary) model with cross-validated L2 regularization and exact OOF predictions.
+ *
+ * Standardizes numeric columns unsupervised over positive-weight training rows (ignoring non-finite
+ * entries, clipping to ``[-6, +6]``), expands features to ``[1, x_std, sqrt(2 / n_rff) * cos(W x_std + b)]``
+ * across three RBF bandwidth scales ``{0.25, 1.0, 4.0} / D_active``, selects the best L2 regularization
+ * strength across ``fold_ids``, writes out-of-fold predictions, and solves the final full-data weights.
+ *
+ * \param X                Row-major float32 feature matrix of shape ``(n_rows, n_cols)``
+ * \param n_rows           Number of training rows (>= 2)
+ * \param n_cols           Number of numeric columns (>= 1; ``1 + n_cols + n_rff <= 4096``)
+ * \param y                Target vector of length ``n_rows`` (continuous for task=0, binary for task=1)
+ * \param sample_weight    Optional non-negative sample weights of length ``n_rows`` (may be nullptr)
+ * \param fold_ids         CV fold IDs of length ``n_rows`` (at least 2 folds with positive train/val weight)
+ * \param task             0 = regression (Kernel Ridge), 1 = binary classification (Kernel Logistic)
+ * \param n_rff            Number of random Fourier features (in ``[8, 2048]``)
+ * \param seed             Deterministic 64-bit SplitMix64 seed
+ * \param n_lambdas        Number of candidate lambdas in ``lambdas`` (0 uses built-in default grid)
+ * \param lambdas          Optional positive candidate L2 strengths of length ``n_lambdas`` (may be nullptr if ``n_lambdas == 0``)
+ * \param max_iter         Maximum Newton iterations for binary logistic (<= 0 defaults to 20)
+ * \param num_threads      Number of OpenMP threads (<= 0 uses default)
+ * \param[out] out_mu          Output column means of length ``n_cols``
+ * \param[out] out_inv_sd      Output column inverse standard deviations of length ``n_cols``
+ * \param[out] out_W           Output row-major RFF frequency matrix of length ``n_rff * n_cols``
+ * \param[out] out_b           Output RFF phase offsets of length ``n_rff``
+ * \param[out] out_weights     Output final model weights of length ``1 + n_cols + n_rff``
+ * \param[out] out_oof         Output out-of-fold predictions (regression values or binary raw logits) of length ``n_rows``
+ * \param[out] out_best_lambda Optional (may be nullptr) selected L2 regularization strength
+ * \param[out] out_cv_loss     Optional (may be nullptr) CV OOF RMSE (task=0) or binary logloss (task=1)
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_RFFKernelFitCV(
+    const float* X,
+    int64_t n_rows,
+    int32_t n_cols,
+    const double* y,
+    const double* sample_weight,
+    const int32_t* fold_ids,
+    int32_t task,
+    int32_t n_rff,
+    uint64_t seed,
+    int32_t n_lambdas,
+    const double* lambdas,
+    int32_t max_iter,
+    int32_t num_threads,
+    double* out_mu,
+    double* out_inv_sd,
+    double* out_W,
+    double* out_b,
+    double* out_weights,
+    double* out_oof,
+    double* out_best_lambda,
+    double* out_cv_loss);
+
+/*!
+ * \brief Predict raw regression values or binary log-odds with a fitted multi-scale RFFKernel model.
+ *
+ * \param X            Row-major float32 feature matrix of shape ``(n_rows, n_cols)`` (may be nullptr if ``n_rows == 0``)
+ * \param n_rows       Number of rows to predict (>= 0)
+ * \param n_cols       Number of numeric features (>= 1)
+ * \param n_rff        Number of random Fourier features (>= 1)
+ * \param mu           Fitted column means of length ``n_cols``
+ * \param inv_sd       Fitted column inverse standard deviations of length ``n_cols``
+ * \param W            Fitted row-major RFF frequency matrix of length ``n_rff * n_cols``
+ * \param b            Fitted RFF phase offsets of length ``n_rff``
+ * \param weights      Fitted model weights of length ``1 + n_cols + n_rff``
+ * \param num_threads  Number of OpenMP threads (<= 0 uses default)
+ * \param[out] out_preds Output predictions of length ``n_rows`` (may be nullptr if ``n_rows == 0``)
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_RFFKernelPredict(
+    const float* X,
+    int64_t n_rows,
+    int32_t n_cols,
+    int32_t n_rff,
+    const double* mu,
+    const double* inv_sd,
+    const double* W,
+    const double* b,
+    const double* weights,
+    int32_t num_threads,
+    double* out_preds);
 
 #endif  /* FALCATA_INCLUDE_FALCATA_C_API_H_ */

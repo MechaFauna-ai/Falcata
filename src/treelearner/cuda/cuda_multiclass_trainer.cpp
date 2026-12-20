@@ -99,6 +99,9 @@ int CUDAMulticlassTrainer::EnsureSlots(const int wanted) {
       slot->Init(train_data_, is_constant_hessian_);
       slot->PresizeLevelBuffers();
       slot->EnableMulticlassStream();
+      if (slots_[0]->mutable_col_sampler()->has_allowed_features()) {
+        slot->SetAllowedFeatures(slots_[0]->mutable_col_sampler()->allowed_raw_mask());
+      }
       size_t free_after = 0;
       CUDASUCCESS_OR_FATAL(cudaMemGetInfo(&free_after, &total));
       const size_t init_bytes = free_before > free_after ? free_before - free_after : size_t{0};
@@ -128,6 +131,12 @@ void CUDAMulticlassTrainer::ResetConfig(const Config* config) {
   config_ = config;
   for (int slot = 1; slot < num_slots(); ++slot) {
     slots_[slot]->ResetConfig(config);
+  }
+}
+
+void CUDAMulticlassTrainer::SetAllowedFeatures(const std::vector<uint8_t>& allowed_raw_mask) {
+  for (int slot = 1; slot < num_slots(); ++slot) {
+    slots_[slot]->SetAllowedFeatures(allowed_raw_mask);
   }
 }
 
