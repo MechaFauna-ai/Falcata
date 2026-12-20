@@ -811,6 +811,8 @@ set(
       src/compressor/inspect.cpp
       src/compressor/lossless_encoding.cpp
       src/compressor/quickscorer.cpp
+      src/fpga/fpga_ir.cpp
+      src/fpga/fpga_export.cpp
 )
 set(
     FLC_CUDA_SOURCES
@@ -1005,6 +1007,7 @@ set(
     src/c_api_conformal.cpp
     src/c_api_ibug.cpp
     src/c_api_ebm.cpp
+    src/c_api_fpga.cpp
     src/c_api_oblique.cpp
     src/c_api.cpp
     src/compressor/auto_compressor.cpp
@@ -1324,6 +1327,7 @@ if(BUILD_CPP_TEST)
       tests/cpp_tests/test_find_groups.cpp
       tests/cpp_tests/test_flat_forest.cpp
       tests/cpp_tests/test_flat_forest_f32.cpp
+      tests/cpp_tests/test_fpga_export.cpp
       tests/cpp_tests/test_histogram_pool_move.cpp
       tests/cpp_tests/test_host_quantization.cpp
       tests/cpp_tests/test_if_else_linear_tree.cpp

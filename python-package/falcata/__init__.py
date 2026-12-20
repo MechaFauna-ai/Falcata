@@ -66,6 +66,7 @@ from .ensemble import (
     optimize_binary_threshold,
 )
 from .feature_pool import FeaturePool
+from .fpga import export_fpga
 from .ibug import IBUGRegressor
 from .imbalance import (
     BalancedROS,
@@ -207,6 +208,7 @@ __all__ = [
     "QuickScorerModel",
     "available_compressors",
     "compress",
+    "export_fpga",
     "inspect_booster_structure",
     "predict_many",
     "CVBooster",

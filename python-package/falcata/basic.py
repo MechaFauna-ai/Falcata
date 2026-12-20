@@ -7494,6 +7494,36 @@ class Booster:
 
         return _compress(self, method=method, **kwargs)
 
+    def export_fpga(
+        self,
+        out_dir: Union[str, Path],
+        *,
+        target: str = "generic",
+        clock_ns: float = 4.0,
+        input: str = "float32",  # noqa: A002
+        frac_bits: Union[str, int] = "auto",
+        tolerance: float = 1e-6,
+        reload: str = "none",
+        **kwargs: Any,
+    ) -> Dict[str, Any]:
+        """Export this trained Booster to synthesisable Verilog-2001 and a bit-exact C++ reference header.
+
+        See :func:`falcata.fpga.export_fpga` for full parameter documentation.
+        """
+        from .fpga import export_fpga as _export_fpga  # noqa: PLC0415
+
+        return _export_fpga(
+            self,
+            out_dir,
+            target=target,
+            clock_ns=clock_ns,
+            input=input,
+            frac_bits=frac_bits,
+            tolerance=tolerance,
+            reload=reload,
+            **kwargs,
+        )
+
     def dump_model(
         self,
         num_iteration: Optional[int] = None,
