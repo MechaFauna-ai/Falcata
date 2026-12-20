@@ -3719,17 +3719,25 @@ int FLC_EnsembleSelectAndMerge(
   const double* X_sel = X_raw;
   int n_sel = n_families;
   if (!bin && M >= 2 && method_kind != 1) {
-    double y_min = y[0], y_max = y[0];
-    for (int64_t i = 1; i < n_rows; ++i) {
-      if (y[i] < y_min) y_min = y[i];
-      if (y[i] > y_max) y_max = y[i];
+    bool has_pos_w = false;
+    double y_min = 0.0, y_max = 0.0;
+    for (int64_t i = 0; i < n_rows; ++i) {
+      if (sample_weight != nullptr && sample_weight[i] <= 0.0) continue;
+      if (!has_pos_w) {
+        y_min = y_max = y[i];
+        has_pos_w = true;
+      } else {
+        if (y[i] < y_min) y_min = y[i];
+        if (y[i] > y_max) y_max = y[i];
+      }
     }
-    const double y_span = y_max - y_min;
+    const double y_span = has_pos_w ? (y_max - y_min) : 0.0;
     if (y_span > 0.0) {
       const double safe_lo = y_min - 1.5 * y_span;
       const double safe_hi = y_max + 1.5 * y_span;
       std::vector<uint8_t> is_safe(M, 1);
       for (int64_t i = 0; i < n_rows; ++i) {
+        if (sample_weight != nullptr && sample_weight[i] <= 0.0) continue;
         const double* row = X_raw + static_cast<size_t>(i) * M;
         for (size_t j = 0; j < M; ++j) {
           if (is_safe[j] && (row[j] < safe_lo || row[j] > safe_hi)) {
@@ -3915,16 +3923,16 @@ int FLC_EnsembleSelectAndMerge(
 
     std::vector<double> w_rank(Ms, 0.0);
     double best_c = 0.0;
-    Falcata::FitCaruanaGreedy(X_raw, y, sample_weight, n_rows, n_families, caruana_metric,
+    Falcata::FitCaruanaGreedy(X_sel, y, sample_weight, n_rows, n_sel, caruana_metric,
                               caruana_steps > 0 ? caruana_steps : 50, /*init_top_k=*/0,
                               num_threads, w_rank.data(), &best_c);
     std::vector<double> z_log(N, 0.0), z_rank(N, 0.0), z_cand(N, 0.0);
     const int p_threads = (n_rows >= 4096) ? nthreads : 1;
     #pragma omp parallel for num_threads(p_threads) schedule(static)
     for (int64_t i = 0; i < n_rows; ++i) {
-      const double* row = X_raw + static_cast<size_t>(i) * M;
+      const double* row = X_sel + static_cast<size_t>(i) * Ms;
       double al = b_log, ar = 0.0;
-      for (size_t j = 0; j < M; ++j) {
+      for (size_t j = 0; j < Ms; ++j) {
         if (w_log[j] != 0.0) al += row[j] * w_log[j];
         if (w_rank[j] != 0.0) ar += row[j] * w_rank[j];
       }
@@ -3934,7 +3942,7 @@ int FLC_EnsembleSelectAndMerge(
     double rank_scale = 1.0, rank_bias = 0.0;
     Falcata::detail::FitPlattCalibration(z_rank.data(), y, sample_weight, n_rows, num_threads,
                                          &rank_scale, &rank_bias, fit_intercept != 0);
-    for (size_t j = 0; j < M; ++j) w_rank[j] *= rank_scale;
+    for (size_t j = 0; j < Ms; ++j) w_rank[j] *= rank_scale;
     const double b_rank = (fit_intercept != 0) ? rank_bias : 0.0;
     const double base_ll = Falcata::detail::ComputeBinaryLoglossRaw(z_log.data(), y, sample_weight, n_rows);
     std::vector<int64_t> order_buf;

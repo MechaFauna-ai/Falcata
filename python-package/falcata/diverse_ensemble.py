@@ -406,16 +406,14 @@ def _has_alt_regression_objective(sp: "ModelSpec", base_params: Dict[str, Any], 
     return _canonical_reg_obj(canon["objective"]) != _canonical_reg_obj(base_params.get("objective", "regression"))
 
 
-def _validate_log_target_predict_kwargs(kwargs: Dict[str, Any]) -> None:
+def _validate_hybrid_predict_kwargs(kwargs: Dict[str, Any], *, context: str) -> None:
     unsupported = [
         k
         for k in ("pred_leaf", "pred_contrib", "num_iteration", "start_iteration")
         if kwargs.get(k) not in (None, False, 0)
     ]
     if unsupported:
-        raise ValueError(
-            f"predict() options {unsupported} are not supported when log1p-target regression models are active."
-        )
+        raise ValueError(f"predict() options {unsupported} are not supported when {context} are active.")
 
 
 def _parse_bool_param(val: Any) -> bool:
@@ -430,6 +428,9 @@ def _is_linear_spec(sp: "ModelSpec", base_params: Dict[str, Any]) -> bool:
     canon = _canonicalize_params(sp.params)
     if "linear_tree" in canon and canon["linear_tree"] is not None:
         return _parse_bool_param(canon["linear_tree"])
+    canon_base = _canonicalize_params(base_params)
+    if "linear_tree" in canon_base and canon_base["linear_tree"] is not None:
+        return _parse_bool_param(canon_base["linear_tree"])
     return False
 
 
@@ -457,8 +458,13 @@ class _CompressedLinearHybrid:
 
     def predict(self, X: Any, *, raw_score: bool = False, **kwargs: Any) -> np.ndarray:
         log_entries = getattr(self, "log_target_entries", ())
-        if log_entries:
-            _validate_log_target_predict_kwargs(kwargs)
+        if log_entries or self.linear_booster is not None:
+            ctx = (
+                "log1p-target regression models"
+                if log_entries and self.linear_booster is None
+                else "hybrid linear_tree/log1p models"
+            )
+            _validate_hybrid_predict_kwargs(kwargs, context=ctx)
         lin_kw = {k: v for k, v in kwargs.items() if k in ("num_threads", "predict_disable_shape_check")}
         margin: Optional[np.ndarray] = None
         if self.primary_compressed is not None:
@@ -3061,6 +3067,7 @@ class DiverseEnsemble:
         self._compression_spec = None
         self.unified_booster_ = None
         self.linear_booster_ = None
+        self._linear_clip_bounds_: Optional[Tuple[float, float]] = None
         self.selected_uses_oblique_ = False
         self.raw_booster_ = None
         self.oblique_booster_ = None
@@ -3159,11 +3166,12 @@ class DiverseEnsemble:
             self.timings_["compile_s"] = float(time.perf_counter() - t_comp)
             return res
 
-        has_mixed_linear = any(_is_linear_spec(sp, self.base_params) for sp in self.specs_) and any(
-            not _is_linear_spec(sp, self.base_params) for sp in self.specs_
-        )
+        has_linear_spec = any(_is_linear_spec(sp, self.base_params) for sp in self.specs_)
+        has_mixed_linear = has_linear_spec and any(not _is_linear_spec(sp, self.base_params) for sp in self.specs_)
         has_log_target = any(sp.target_transform == "log1p" for sp in self.specs_)
-        needs_split_merge = has_mixed_linear or has_log_target
+        # On regression, always split-merge when any linear_tree spec exists so linear-only
+        # selections also receive the regression clip envelope and hybrid compress() path.
+        needs_split_merge = has_mixed_linear or has_log_target or (self.task == "regression" and has_linear_spec)
 
         if method != "rank_mean":
             # Single-launch native C++ selection + binary threshold optimization + pruned Booster merge!
@@ -3275,7 +3283,7 @@ class DiverseEnsemble:
                                 nl_bsts.append(b)
                                 nl_ws.append(per_f)
                     self.log_target_boosters_ = log_entries
-                    self._linear_clip_bounds_: Optional[Tuple[float, float]] = None
+                    self._linear_clip_bounds_ = None
 
                     def _compute_lin_clip(w_sum: float, bias: float) -> Optional[Tuple[float, float]]:
                         if (
@@ -3310,8 +3318,9 @@ class DiverseEnsemble:
                             self._linear_clip_bounds_ = _compute_lin_clip(lin_weight_sum, 0.0)
                             selected_trees += self.linear_booster_.num_trees()
                     elif lin_bsts:
-                        if log_entries:
-                            # Keep linear trees in linear_booster_ when log1p also survived so compress() skips linear_tree.
+                        if log_entries or self.task == "regression":
+                            # Keep linear trees in linear_booster_ on regression or alongside log1p
+                            # so the regression clip envelope and hybrid compress() path always apply.
                             self.linear_booster_ = merge_boosters(
                                 lin_bsts,
                                 weights=lin_ws,
@@ -3486,9 +3495,9 @@ class DiverseEnsemble:
             )
         if getattr(self, "linear_booster_", None) is not None:
             raise FalcataError(
-                "DiverseEnsemble selected both non-linear and linear_tree Boosters (unified_booster_ + "
-                "linear_booster_), which cannot be merged into one Booster; use DiverseEnsemble.predict(X) "
-                "or set include_linear_trees=False for single-Booster export."
+                "DiverseEnsemble selected linear_tree Boosters (linear_booster_) which apply a regression "
+                "extrapolation clip envelope or are paired with non-linear trees and cannot be collapsed into "
+                "one Booster; use DiverseEnsemble.predict(X) or set include_linear_trees=False for single-Booster export."
             )
         if getattr(self, "log_target_boosters_", None):
             raise FalcataError(
@@ -3536,7 +3545,7 @@ class DiverseEnsemble:
                 l2_top_col_indices=self._l2_top_col_indices,
                 n_surviving=len(self._l2_surviving_indices),
             )
-        elif (lin_bst is not None and self.unified_booster_ is not None) or log_bsts:
+        elif lin_bst is not None or log_bsts:
             comp_primary = (
                 _compress(self.unified_booster_, method=method, **kwargs) if self.unified_booster_ is not None else None
             )
@@ -3669,8 +3678,12 @@ class DiverseEnsemble:
             if unified is None and lin_bst is None and not log_bsts:
                 return self._predict_legacy_raw(X, raw_score=raw_score, sig_scale=sig_scale, **kwargs)
             if lin_bst is not None or log_bsts:
-                if log_bsts:
-                    _validate_log_target_predict_kwargs(kwargs)
+                ctx = (
+                    "log1p-target regression models"
+                    if log_bsts and lin_bst is None
+                    else "hybrid linear_tree/log1p models"
+                )
+                _validate_hybrid_predict_kwargs(kwargs, context=ctx)
                 margin_acc: Optional[np.ndarray] = None
                 if unified is not None:
                     margin_acc = np.asarray(unified.predict(X, raw_score=True, **kwargs), dtype=np.float64)
