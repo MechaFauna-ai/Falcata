@@ -214,8 +214,9 @@ booster = flc.train(params, dtrain, num_boost_round=500)
 ```
 
 - Supported natively on both **CPU** and **CUDA**, and across `Ensemble` / `DiverseEnsemble`.
+- **Quantized gradients & determinism on CUDA**: Fully supports `quant_mode="stochastic"` (`use_quantized_grad=True`), `quant_mode="fixedpoint"`, `quant_train_renew_leaf=True`, and `deterministic=True` (which automatically promotes unset or `"auto"` `quant_mode` to `quant_mode="fixedpoint"` for exact integer histograms, keyed per-level `feature_fraction_bynode`, deterministic exact leaf renewal, and bit-identical run-to-run reproducibility; note that `honest=True` leaf re-estimation uses FP64 atomics on CUDA). Setting `deterministic=True` with explicit `quant_mode="none"` is rejected because the non-quantized oblivious histogram kernel uses floating-point atomics.
 - Saved oblivious trees use standard binary tree representation so they load cleanly in `.txt` and `.falb` (as well as stock LightGBM for standard scalar oblivious trees).
-- **Current constraints**: Not compatible with `linear_tree=True`, `tree_mode="vector_leaf"`, `monotone_constraints`, `interaction_constraints`, `feature_contri`, `post_prune_gamma > 0`, or CUDA `deterministic=True` / `use_quantized_grad=True` (use `quant_mode="none"` on CUDA or `device_type="cpu"`).
+- **Current constraints**: Not compatible with `linear_tree=True`, `tree_mode="vector_leaf"`, `monotone_constraints`, `interaction_constraints`, `feature_contri`, or `post_prune_gamma > 0`.
 
 ---
 

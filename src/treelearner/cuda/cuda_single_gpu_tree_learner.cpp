@@ -591,9 +591,11 @@ void CUDASingleGPUTreeLearner::BeforeTrain() {
     constexpr double kBaggedHessianRidgeQuanta = 1.0;
     const bool hessians_exact = share_state_->is_constant_hessian &&
                                 train_data_->metadata().weights() == nullptr;
-    cuda_best_split_finder_->SetHessianRidgeQuanta(
+    const double hessian_ridge_quanta =
         fixedpoint_quant_ && !hessians_exact ? kFixedpointHessianRidgeQuanta :
-        cuda_data_partition_->use_bagging() ? kBaggedHessianRidgeQuanta : 0.0);
+        cuda_data_partition_->use_bagging() ? kBaggedHessianRidgeQuanta : 0.0;
+    oblivious_hessian_ridge_quanta_ = hessian_ridge_quanta;
+    cuda_best_split_finder_->SetHessianRidgeQuanta(hessian_ridge_quanta);
     if (cuda_data_partition_->use_bagging()) {
       cuda_gradient_discretizer_->SetBagForThisTree(
           cuda_data_partition_->cuda_data_indices(), cuda_data_partition_->root_num_data());
@@ -7227,11 +7229,23 @@ Tree* CUDASingleGPUTreeLearner::Train(const score_t* gradients,
     const data_size_t* used_idx =
         cuda_data_partition_->use_bagging() ? cuda_data_partition_->cuda_data_indices() : nullptr;
     const data_size_t num_used = cuda_data_partition_->root_num_data();
+    ObliviousQuantizedGradInput quant_input;
+    const ObliviousQuantizedGradInput* quant_ptr = nullptr;
+    if (config_->use_quantized_grad && cuda_gradient_discretizer_ != nullptr) {
+      quant_input.packed_gh = reinterpret_cast<const uint32_t*>(
+          cuda_gradient_discretizer_->discretized_gradients_and_hessians());
+      quant_input.grad_scale_ptr = cuda_gradient_discretizer_->grad_scale_ptr();
+      quant_input.hess_scale_ptr = cuda_gradient_discretizer_->hess_scale_ptr();
+      quant_input.num_grad_quant_bins = effective_quant_bins_;
+      quant_input.hessian_ridge_quanta = oblivious_hessian_ridge_quanta_;
+      quant_input.renew_leaf = config_->quant_train_renew_leaf && !honest_for_this_tree;
+      quant_ptr = &quant_input;
+    }
     cuda_oblivious_trainer_->Train(
         train_data_, col_data, config_, &col_sampler_,
         gradients_, hessians_, /*is_constant_hessian=*/(hessians_ == nullptr),
         used_idx, num_used, cuda_oblivious_tree_counter_++,
-        tree.get(), cuda_data_partition_->mutable_cuda_data_index_to_leaf_index(), exec_stream);
+        tree.get(), cuda_data_partition_->mutable_cuda_data_index_to_leaf_index(), exec_stream, quant_ptr);
     // Materialize contiguous per-leaf index windows and sync host leaf_num_data_/leaf_data_start_
     // so downstream RenewTreeOutput (e.g. regression_l1, quantile) and FitByExistingTree see the
     // trained oblivious leaves rather than the unsplit root window.
@@ -8996,11 +9010,23 @@ void CUDASingleGPUTreeLearner::StartTrainAsync(const score_t* gradients, const s
     const data_size_t* used_idx =
         cuda_data_partition_->use_bagging() ? cuda_data_partition_->cuda_data_indices() : nullptr;
     const data_size_t num_used = cuda_data_partition_->root_num_data();
+    ObliviousQuantizedGradInput quant_input;
+    const ObliviousQuantizedGradInput* quant_ptr = nullptr;
+    if (config_->use_quantized_grad && cuda_gradient_discretizer_ != nullptr) {
+      quant_input.packed_gh = reinterpret_cast<const uint32_t*>(
+          cuda_gradient_discretizer_->discretized_gradients_and_hessians());
+      quant_input.grad_scale_ptr = cuda_gradient_discretizer_->grad_scale_ptr();
+      quant_input.hess_scale_ptr = cuda_gradient_discretizer_->hess_scale_ptr();
+      quant_input.num_grad_quant_bins = effective_quant_bins_;
+      quant_input.hessian_ridge_quanta = oblivious_hessian_ridge_quanta_;
+      quant_input.renew_leaf = config_->quant_train_renew_leaf && !honest_for_this_tree;
+      quant_ptr = &quant_input;
+    }
     cuda_oblivious_trainer_->Train(
         train_data_, col_data, config_, &col_sampler_,
         gradients_, hessians_, /*is_constant_hessian=*/(hessians_ == nullptr),
         used_idx, num_used, cuda_oblivious_tree_counter_++,
-        state->tree.get(), cuda_data_partition_->mutable_cuda_data_index_to_leaf_index(), exec_stream);
+        state->tree.get(), cuda_data_partition_->mutable_cuda_data_index_to_leaf_index(), exec_stream, quant_ptr);
     cuda_data_partition_->PartitionFromLeafMap(
         state->tree->num_leaves(), exec_stream, &leaf_num_data_, &leaf_data_start_);
     if (honest_for_this_tree) {

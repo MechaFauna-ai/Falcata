@@ -1387,6 +1387,7 @@ class CUDASingleGPUTreeLearner: public SerialTreeLearner, public NCCLInfo {
   // native GPU oblivious (symmetric) tree trainer (lazily constructed when tree_growth=oblivious)
   std::unique_ptr<CUDAObliviousTreeTrainer> cuda_oblivious_trainer_;
   uint64_t cuda_oblivious_tree_counter_ = 0;
+  double oblivious_hessian_ridge_quanta_ = 0.0;
   // native GPU per-node sparse oblique tree trainer (lazily constructed when split_axis=sparse_oblique)
   std::unique_ptr<CUDASparseObliqueTrainer> cuda_sparse_oblique_trainer_;
   uint64_t cuda_sparse_oblique_tree_counter_ = 0;

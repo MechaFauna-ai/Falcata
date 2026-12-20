@@ -97,7 +97,7 @@ The zoo spans genuinely distinct tree inductive biases natively inside Falcata:
 - **Path-smoothed & bottom-up post-pruned GBDT**: `path_smooth` + `post_prune_gamma`
 - **Categorical random search (`cat_random_search`)**: automatically included when categorical columns are detected (`has_categoricals=True`)
 - **Local-imputation missing-value trees (`missing_value_policy="local_imputation"`)**: automatically appended by the C++ catalog (`gbdt_local_imp`, plus `et_local_imp` in `standard`/`automl`) whenever the input missing rate is `>= 1%` and `missing_value_policy` is not pinned in `base_params`
-- **Oblivious (symmetric) trees (`tree_growth="oblivious"`)**: automatically filtered out if `base_params` enables options oblivious trees disallow (such as `linear_tree`, `monotone_constraints`, `interaction_constraints`, `post_prune_gamma`, or CUDA `deterministic`/`use_quantized_grad`)
+- **Oblivious (symmetric) trees (`tree_growth="oblivious"`)**: automatically filtered out if `base_params` enables options oblivious trees disallow (such as `linear_tree`, `monotone_constraints`, `interaction_constraints`, `post_prune_gamma`, CEGB penalties, or CUDA `deterministic=True` with explicit `quant_mode="none"`)
 - **GPU-native fast DART (`boosting="dart"`)**: dropout-regularized trees
 - **Random Forests & Extremely Randomized Forests (`boosting="rf"`)**: Breiman empirical log-odds binary leaves (`rf_breiman_leaves=True`) with depth capped to unlock batched level-wise GPU growth
 - **Multi-scale sparse oblique trees (`oblique=True`)**: GBDT, Extra-Trees GBDT, DART, and ERT variants trained on `ObliquePool`-augmented features (`include_oblique=True`)
