@@ -434,6 +434,36 @@ Embed directly inside a `Booster` via `booster.set_cat_ctr_pool(ctr)`. See [CatB
 
 ---
 
+## Anomaly Detection
+
+### `falcata.IsolationForest`
+
+```python
+clf = falcata.IsolationForest(
+    n_estimators=300,
+    max_samples=256,
+    max_depth=None,
+    min_samples_leaf=1,
+    split_axis="axis_aligned",  # "axis_aligned" | "sparse_oblique"
+    oblique_num_features=None,
+    contamination="auto",       # "auto" | float in (0, 0.5]
+    device_type="cuda",         # "cuda" | "cpu"
+    gpu_device_id=0,
+    seed=42,
+    num_threads=0,
+)
+clf.fit(X)
+scores = clf.score_anomaly(X, device_type=None)      # (0, 1], higher = more anomalous
+neg = clf.score_samples(X, device_type=None)         # -score_anomaly (scikit-learn convention)
+dec = clf.decision_function(X, device_type=None)     # score_samples - offset_
+preds = clf.predict(X, device_type=None)             # +1 inlier, -1 outlier
+clf.close()
+```
+
+See [GPU-Native Isolation Forests](../guides/advanced-features.md#7-gpu-native-isolation-forests-isolationforest).
+
+---
+
 ## Callbacks
 
 | Callback / Class | Signature | Purpose |

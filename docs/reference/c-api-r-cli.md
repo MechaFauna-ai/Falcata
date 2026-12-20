@@ -71,6 +71,10 @@ Most C API functions return `0` on success and `-1` on failure; call `FLC_GetLas
 - **Oblique projections & missingness summaries**: `FLC_ObliquePoolFit`, `FLC_ObliquePoolFitSupervised`, `FLC_ObliquePoolFitFree`, `FLC_ObliqueTransform`, `FLC_ObliqueTransformCUDA`, `FLC_ComputeMissingSummary`, `FLC_BoosterSetObliquePool`, `FLC_BoosterSetObliquePoolEx`, `FLC_BoosterClearObliquePool`, `FLC_BoosterHasObliquePool`
 - **CatBoost-style CTR pools**: `FLC_CatCTRFitTransform`, `FLC_CatCTRTransform`, `FLC_CatCTRPoolGetInfo`, `FLC_CatCTRPoolFree`, `FLC_CatCTRPoolToString`, `FLC_CatCTRPoolFromString`, `FLC_BoosterSetCatCTRPool`, `FLC_BoosterHasCatCTRPool`
 
+### Isolation Forest
+
+- **Native CPU/CUDA Isolation Forest**: `FLC_IsolationForestFit`, `FLC_IsolationForestScore`, `FLC_IsolationForestComputeOffset`, `FLC_IsolationForestFree`
+
 ### Lossless Forest Compression & Native Compilers
 
 - **Unified Auto-Compressor**: `FLC_CompressAuto`, `FLC_AutoFree`, `FLC_AutoPredictFloat32`, `FLC_AutoPredictFloat64`, `FLC_AutoGetPlanJsonOwned`, `FLC_AutoGetBooster`, `FLC_AutoSerializeOwned`, `FLC_AutoDeserialize`
