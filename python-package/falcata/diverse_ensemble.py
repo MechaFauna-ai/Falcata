@@ -369,11 +369,19 @@ def _specs_from_native_json(raw_json: str) -> List[ModelSpec]:
     return specs
 
 
+def _parse_bool_param(val: Any) -> bool:
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, str):
+        return val.strip().lower() in ("1", "true", "yes", "on")
+    return bool(val)
+
+
 def _is_linear_spec(sp: "ModelSpec", base_params: Dict[str, Any]) -> bool:
     canon = _canonicalize_params(sp.params)
     if "linear_tree" in canon and canon["linear_tree"] is not None:
-        return bool(canon["linear_tree"])
-    return bool(base_params.get("linear_tree", False))
+        return _parse_bool_param(canon["linear_tree"])
+    return False
 
 
 class _CompressedLinearHybrid:
@@ -387,7 +395,8 @@ class _CompressedLinearHybrid:
 
     def predict(self, X: Any, *, raw_score: bool = False, **kwargs: Any) -> np.ndarray:
         m1 = np.asarray(self.primary_compressed.predict(X, raw_score=True, **kwargs), dtype=np.float64)
-        m2 = np.asarray(self.linear_booster.predict(X, raw_score=True, **kwargs), dtype=np.float64)
+        lin_kw = {k: v for k, v in kwargs.items() if k in ("num_threads", "predict_disable_shape_check")}
+        m2 = np.asarray(self.linear_booster.predict(X, raw_score=True, **lin_kw), dtype=np.float64)
         margin = m1 + m2
         return _stable_sigmoid(self.sig_scale * margin) if (self.task == "binary" and not raw_score) else margin
 
@@ -1463,7 +1472,17 @@ class DiverseEnsemble:
             )
             if self.imbalance_applied_:
                 self.specs_.extend(imbalanced_diverse_specs(preset=self.preset))
-            if self.include_linear_trees is not False and not bool(base_params.get("linear_tree", False)):
+            lin_obj = (
+                str(base_params.get("objective", "binary" if self.task == "binary" else "regression")).strip().lower()
+            )
+            lin_compat_ok = not _parse_bool_param(base_params.get("zero_as_missing", False)) and (
+                lin_obj in ("binary", "binary_logloss", "regression", "regression_l2", "l2", "rmse", "l2_root")
+            )
+            if (
+                self.include_linear_trees is not False
+                and not _parse_bool_param(base_params.get("linear_tree", False))
+                and (self.include_linear_trees is True or lin_compat_ok)
+            ):
                 self.specs_.extend(
                     _linear_diverse_specs(
                         task=self.task,
@@ -1700,6 +1719,12 @@ class DiverseEnsemble:
                 self.family_stats_[si] = st_nl[pos]
 
         if linear_indices:
+            for si in linear_indices:
+                sp_lin = self.specs_[si]
+                if sp_lin.oblique or sp_lin.tomek or sp_lin.rows is not None:
+                    raise ValueError(
+                        f"Linear-tree spec {sp_lin.name!r} does not support oblique, tomek, or custom row policies."
+                    )
             lin_ds_params = dict(base_params)
             lin_ds_params["linear_tree"] = True
             ds_lin = Dataset(X_train_unified, label=y_arr, params=lin_ds_params, free_raw_data=False).construct()
@@ -2160,8 +2185,6 @@ class DiverseEnsemble:
                         if (self.task == "binary" and sig_scale != 1.0)
                         else float(res.intercept)
                     )
-                    w_sum_mix = float(np.sum(res.weights))
-                    lin_min_w = 1e-3 * w_sum_mix if w_sum_mix > 0.0 else 0.0
                     nl_bsts: List[Booster] = []
                     nl_ws: List[float] = []
                     lin_bsts: List[Booster] = []
@@ -2171,8 +2194,6 @@ class DiverseEnsemble:
                         if wf == 0.0 or not self.family_boosters_[idx]:
                             continue
                         is_lin_sp = _is_linear_spec(sp, self.base_params)
-                        if is_lin_sp and wf < lin_min_w:
-                            continue
                         per_f = wf / len(self.family_boosters_[idx])
                         if is_lin_sp:
                             for b in self.family_boosters_[idx]:

@@ -2741,15 +2741,18 @@ int FLC_EnsembleTrainFoldMembers(
     const int* member_max_iterations,
     const int* member_early_stopping_rounds,
     const uint8_t* member_feature_masks,
+    int mask_cols,
     const int* member_oof_groups,
     int num_oof_groups,
     const uint8_t* fold_ids,
+    int64_t fold_ids_len,
     int num_iterations,
     int early_stopping_rounds,
     int return_oof,
     BoosterHandle* out_boosters,
     int* out_best_iterations,
     double* out_oof_preds,
+    int64_t oof_capacity,
     int64_t* out_total_trees,
     double* out_train_ms) {
   API_BEGIN();
@@ -2758,6 +2761,14 @@ int FLC_EnsembleTrainFoldMembers(
   CHECK_NOTNULL(out_boosters);
   const Dataset* ds = reinterpret_cast<const Dataset*>(train_data);
   const int num_total_features = ds->num_total_features();
+  if (fold_ids != nullptr && fold_ids_len != static_cast<int64_t>(ds->num_data())) {
+    Log::Fatal("FLC_EnsembleTrainFoldMembers: fold_ids_len (%" PRId64 ") != num_data (%d)",
+               fold_ids_len, ds->num_data());
+  }
+  if (member_feature_masks != nullptr && mask_cols != num_total_features) {
+    Log::Fatal("FLC_EnsembleTrainFoldMembers: mask_cols (%d) != num_total_features (%d)",
+               mask_cols, num_total_features);
+  }
   std::vector<Falcata::FoldMemberSpec> specs(static_cast<size_t>(num_members));
   for (int m = 0; m < num_members; ++m) {
     auto& sp = specs[static_cast<size_t>(m)];
@@ -2778,6 +2789,14 @@ int FLC_EnsembleTrainFoldMembers(
       ds, base_parameters != nullptr ? std::string(base_parameters) : std::string(),
       specs, fold_ids, num_iterations, early_stopping_rounds, return_oof != 0, eff_oof_groups);
 
+  if (out_oof_preds != nullptr && !res.oof_predictions.empty()) {
+    const int64_t req = static_cast<int64_t>(res.oof_predictions.size());
+    if (oof_capacity < req) {
+      Log::Fatal("FLC_EnsembleTrainFoldMembers: oof_capacity (%" PRId64 ") < required (%" PRId64 ")",
+                 oof_capacity, req);
+    }
+    std::memcpy(out_oof_preds, res.oof_predictions.data(), res.oof_predictions.size() * sizeof(double));
+  }
   std::vector<std::unique_ptr<Booster>> wrapped(static_cast<size_t>(num_members));
   for (int m = 0; m < num_members; ++m) {
     wrapped[static_cast<size_t>(m)].reset(new Booster(std::move(res.models[static_cast<size_t>(m)])));
@@ -2786,15 +2805,11 @@ int FLC_EnsembleTrainFoldMembers(
     out_boosters[m] = wrapped[static_cast<size_t>(m)].release();
     if (out_best_iterations != nullptr) out_best_iterations[m] = res.best_iterations[static_cast<size_t>(m)];
   }
-  if (out_oof_preds != nullptr && !res.oof_predictions.empty()) {
-    std::memcpy(out_oof_preds, res.oof_predictions.data(), res.oof_predictions.size() * sizeof(double));
-  }
   if (out_total_trees != nullptr) *out_total_trees = res.total_trees_trained;
   if (out_train_ms != nullptr) *out_train_ms = res.train_ms;
   API_END();
 }
 
->>>>>>> da9a8a4da (Add native C++ CV trainer and linear_tree ensemble family (#902))
 int FLC_EnsembleDiverseFamilies(const char* task,
                                 const char* preset,
                                 int has_categoricals,

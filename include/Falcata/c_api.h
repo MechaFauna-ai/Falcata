@@ -2741,15 +2741,18 @@ FALCATA_C_EXPORT int FLC_EnsembleTrainFoldMembers(
     const int* member_max_iterations,
     const int* member_early_stopping_rounds,
     const uint8_t* member_feature_masks,
+    int mask_cols,
     const int* member_oof_groups,
     int num_oof_groups,
     const uint8_t* fold_ids,
+    int64_t fold_ids_len,
     int num_iterations,
     int early_stopping_rounds,
     int return_oof,
     BoosterHandle* out_boosters,
     int* out_best_iterations,
     double* out_oof_preds,
+    int64_t oof_capacity,
     int64_t* out_total_trees,
     double* out_train_ms);
 

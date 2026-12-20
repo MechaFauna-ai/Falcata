@@ -1681,7 +1681,10 @@ void GBDT::CopyValidRawScores(int valid_idx, std::vector<double>* out_scores) co
   out_scores->resize(static_cast<size_t>(len), 0.0);
   const double* raw = valid_score_updater_[valid_idx]->score();
   #ifdef USE_CUDA
-  if (boosting_on_gpu_) {
+  const bool valid_on_cuda =
+      (config_ != nullptr && config_->device_type == std::string("cuda") &&
+       objective_function_ != nullptr && objective_function_->IsCUDAObjective());
+  if (valid_on_cuda || boosting_on_gpu_) {
     CopyFromCUDADeviceToHost<double>(out_scores->data(), raw, static_cast<size_t>(len), __FILE__, __LINE__);
     return;
   }

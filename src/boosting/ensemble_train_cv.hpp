@@ -85,9 +85,15 @@ inline FoldMemberTrainResult TrainEnsembleFoldMembers(
   // Deduplicate per-fold train and valid Datasets ONCE across all families.
   int max_fid = -1;
   std::vector<uint8_t> fold_used(256, 0u);
+  if (return_oof && fold_ids == nullptr) {
+    Log::Fatal("FLC_EnsembleTrainFoldMembers: return_oof requires non-null fold_ids");
+  }
   if (fold_ids != nullptr) {
     for (int m = 0; m < num_members; ++m) {
       const int fid = specs[static_cast<size_t>(m)].fold_id;
+      if (return_oof && (fid < 0 || fid > 255)) {
+        Log::Fatal("FLC_EnsembleTrainFoldMembers: member %d has invalid fold_id %d for return_oof", m, fid);
+      }
       if (fid >= 0 && fid <= 255) {
         fold_used[static_cast<size_t>(fid)] = 1u;
         max_fid = std::max(max_fid, fid);
@@ -166,9 +172,12 @@ inline FoldMemberTrainResult TrainEnsembleFoldMembers(
       obj->Init(ds_tr->metadata(), ds_tr->num_data());
     }
 
-    // Pick a proper validation metric matching the objective for GPU/CPU early stopping.
+    // Pick a proper validation metric (respect explicit cfg.metric when set, else match objective).
     std::string metric_name = "l2";
-    if (cfg.num_class > 1 || cfg.objective == std::string("multiclass") || cfg.objective == std::string("softmax")) {
+    if (!cfg.metric.empty() && !cfg.metric[0].empty() && cfg.metric[0] != std::string("None")) {
+      metric_name = cfg.metric[0];
+    } else if (cfg.num_class > 1 || cfg.objective == std::string("multiclass") ||
+               cfg.objective == std::string("softmax")) {
       metric_name = "multi_logloss";
     } else if (cfg.objective == std::string("binary") || cfg.objective == std::string("binary_logloss") ||
                cfg.objective == std::string("focal") || cfg.objective == std::string("binary_focal")) {
@@ -176,7 +185,7 @@ inline FoldMemberTrainResult TrainEnsembleFoldMembers(
     }
 
     std::unique_ptr<Boosting> bst(
-        Boosting::CreateBoosting(cfg.boosting, nullptr, cfg.device_type.c_str(), cfg.num_class));
+        Boosting::CreateBoosting(cfg.boosting, nullptr, cfg.device_type.c_str(), cfg.num_gpu));
     std::vector<const Metric*> empty_train_metrics;
     bst->Init(&cfg, ds_tr, obj.get(), empty_train_metrics);
     GBDT* gbdt = dynamic_cast<GBDT*>(bst.get());
@@ -207,9 +216,6 @@ inline FoldMemberTrainResult TrainEnsembleFoldMembers(
 
     for (int iter = 1; iter <= eff_iters; ++iter) {
       const bool finished = bst->TrainOneIter(nullptr, nullptr);
-      if (!finished) {
-        result.total_trees_trained += static_cast<int64_t>(bst->NumModelPerIteration());
-      }
       if (cv_member && eff_es > 0) {
         const auto evals = bst->GetEvalAt(1);
         if (!evals.empty()) {
@@ -233,6 +239,7 @@ inline FoldMemberTrainResult TrainEnsembleFoldMembers(
     }
 
     const int cur_iter = bst->GetCurrentIteration();
+    result.total_trees_trained += static_cast<int64_t>(cur_iter) * static_cast<int64_t>(bst->NumModelPerIteration());
     const int final_best = (eff_es > 0 && best_iter > 0) ? std::min(best_iter, cur_iter) : cur_iter;
     result.best_iterations[static_cast<size_t>(m)] = final_best;
 
