@@ -29,6 +29,7 @@ class CUDADeviceCatCTRPool {
   int32_t num_specs() const { return num_specs_; }
   int32_t num_priors() const { return num_priors_; }
   int32_t num_targets() const { return num_targets_; }
+  bool has_rsfc() const { return has_rsfc_; }
   double global_prior() const { return global_prior_; }
   int64_t Bytes() const { return static_cast<int64_t>(device_buf_.Size()); }
 
@@ -40,6 +41,10 @@ class CUDADeviceCatCTRPool {
   const float* d_table_sums() const { return d_table_sums_; }
   const double* d_priors() const { return d_priors_; }
   const double* d_global_priors() const { return d_global_priors_; }
+  const int64_t* d_rsfc_spec_offsets() const { return d_rsfc_spec_offsets_; }
+  const int32_t* d_rsfc_spec_cols() const { return d_rsfc_spec_cols_; }
+  const int64_t* d_col_bin_offsets() const { return d_col_bin_offsets_; }
+  const double* d_col_bin_edges() const { return d_col_bin_edges_; }
 
  private:
   int device_id_ = -1;
@@ -48,6 +53,7 @@ class CUDADeviceCatCTRPool {
   int32_t num_specs_ = 0;
   int32_t num_priors_ = 0;
   int32_t num_targets_ = 1;
+  bool has_rsfc_ = false;
   double global_prior_ = 0.0;
   CUDAVector<uint8_t> device_buf_;
   const int32_t* d_spec_col0_ = nullptr;
@@ -58,6 +64,10 @@ class CUDADeviceCatCTRPool {
   const float* d_table_sums_ = nullptr;
   const double* d_priors_ = nullptr;
   const double* d_global_priors_ = nullptr;
+  const int64_t* d_rsfc_spec_offsets_ = nullptr;
+  const int32_t* d_rsfc_spec_cols_ = nullptr;
+  const int64_t* d_col_bin_offsets_ = nullptr;
+  const double* d_col_bin_edges_ = nullptr;
 };
 
 /*!

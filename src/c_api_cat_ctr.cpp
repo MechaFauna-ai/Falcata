@@ -88,6 +88,46 @@ int FLC_CatCTRFitTransformMulticlass(const void* data,
   API_END();
 }
 
+int FLC_CatCTRFitTransformV3(const void* data,
+                             int data_type,
+                             int64_t nrow,
+                             int32_t ncol,
+                             int is_row_major,
+                             const int32_t* cat_cols,
+                             int32_t num_cat_cols,
+                             const int32_t* num_cols,
+                             int32_t num_num_cols,
+                             const double* y,
+                             int32_t num_classes,
+                             const double* sample_weight,
+                             const uint8_t* fold_ids,
+                             int max_order,
+                             int max_pairs,
+                             int32_t max_rsfc_specs,
+                             double rsfc_min_gain,
+                             const double* priors,
+                             int num_priors,
+                             int n_perms,
+                             uint64_t seed,
+                             int num_threads,
+                             int out_dtype,
+                             int copy_orig,
+                             void* out_ctr,
+                             int64_t out_ctr_len,
+                             int32_t* out_num_cols,
+                             CatCTRPoolHandle* out_pool) {
+  API_BEGIN();
+  CHECK_NOTNULL(out_pool);
+  *out_pool = nullptr;
+  std::unique_ptr<Falcata::EmbeddedCatCTRPool> pool;
+  Falcata::FitCatCTRPoolAndTransform(
+      data, data_type, nrow, ncol, is_row_major, cat_cols, num_cat_cols, y, sample_weight, fold_ids,
+      max_order, max_pairs, priors, num_priors, n_perms, seed, num_threads, out_dtype, copy_orig,
+      out_ctr, out_ctr_len, out_num_cols, &pool, num_classes, num_cols, num_num_cols, max_rsfc_specs, rsfc_min_gain);
+  *out_pool = reinterpret_cast<CatCTRPoolHandle>(pool.release());
+  API_END();
+}
+
 int FLC_CatCTRTransform(CatCTRPoolHandle pool_handle,
                         const void* data,
                         int data_type,
@@ -128,6 +168,16 @@ int FLC_CatCTRPoolGetNumTargets(CatCTRPoolHandle pool_handle,
   CHECK_NOTNULL(out_num_targets);
   const auto* pool = reinterpret_cast<const Falcata::EmbeddedCatCTRPool*>(pool_handle);
   *out_num_targets = pool->num_targets;
+  API_END();
+}
+
+int FLC_CatCTRPoolGetNumRSFCSpecs(CatCTRPoolHandle pool_handle,
+                                  int32_t* out_num_rsfc_specs) {
+  API_BEGIN();
+  CHECK_NOTNULL(pool_handle);
+  CHECK_NOTNULL(out_num_rsfc_specs);
+  const auto* pool = reinterpret_cast<const Falcata::EmbeddedCatCTRPool*>(pool_handle);
+  *out_num_rsfc_specs = pool->NumRSFCSpecs();
   API_END();
 }
 
