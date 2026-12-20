@@ -214,23 +214,31 @@ def _encode_dataframe_for_ctr(
 
 
 class CatCTRPool:
-    """Native CatBoost-style 1-way and 2-way categorical CTR & combination pool.
+    """Native CatBoost-style 1-way, 2-way, and k-way RSFC categorical/numeric CTR pool.
 
     Parameters
     ----------
-    max_order : int, default=2
-        Maximum categorical combination order (1 for 1-way only, 2 for 1-way + 2-way pairs).
-    max_pairs : int, default=45
-        Maximum number of 2-way pairs to construct when ``max_order >= 2``.
-    priors : sequence of float, default=(1.0, 10.0)
-        Smoothing priors for ``(sum_y + prior * global_prior) / (count + prior)``.
+    max_order : int or str, default=2
+        Maximum categorical combination order: ``"auto"``, ``0`` (RSFC-only categorical hashing with
+        no 1-way/2-way CTR specs; requires ``max_rsfc_specs > 0``), ``1`` (1-way only), or ``2``
+        (1-way + 2-way pairs).
+    max_pairs : int or str, default="auto"
+        Maximum number of 2-way pairs to construct when ``max_order`` allows 2-way pairs.
+    priors : str or sequence of float, default=(1.0, 10.0)
+        Smoothing priors for ``(sum_y + prior * global_prior) / (count + prior)``, or ``"auto"``.
     n_perms : int, default=1
         Number of random permutations for CatBoost Ordered Target Statistics when ``fold_ids`` is ``None``
         (default 1, matching CatBoost's single causal permutation to avoid multi-permutation LOO leakage).
     seed : int, default=0
-        Random seed for OTS permutations.
+        Random seed for OTS permutations and RSFC subset sampling.
     num_threads : int, default=0
         OpenMP thread count (0 uses Falcata default).
+    max_rsfc_specs : int, default=0
+        Maximum number of k-way (``k = 3..5``) Random Subset Feature Compression (RSFC, v3) subsets
+        to retain after 2-fold out-of-sample CV screening. ``0`` disables RSFC.
+    rsfc_min_gain : float, default=0.015
+        Minimum 2-fold out-of-sample CTR validation gain above constituents (super-additive baseline
+        for subsets containing quantile-binned continuous columns) required to retain an RSFC subset.
     """
 
     def __init__(
@@ -247,12 +255,14 @@ class CatCTRPool:
     ) -> None:
         if isinstance(max_order, str):
             if max_order != "auto":
-                raise ValueError(f"max_order must be 'auto', 1 or 2, got {max_order!r}")
+                raise ValueError(f"max_order must be 'auto', 0, 1, or 2, got {max_order!r}")
             self.max_order: Union[int, str] = "auto"
-        elif isinstance(max_order, bool) or max_order not in (1, 2):
-            raise ValueError(f"max_order must be 'auto', 1 or 2, got {max_order!r}")
+        elif isinstance(max_order, bool) or max_order not in (0, 1, 2):
+            raise ValueError(f"max_order must be 'auto', 0, 1, or 2, got {max_order!r}")
         else:
             self.max_order = int(max_order)
+        if self.max_order == 0 and int(max_rsfc_specs) <= 0:
+            raise ValueError("max_order=0 (RSFC-only) requires max_rsfc_specs > 0")
         if isinstance(max_pairs, str):
             if max_pairs != "auto":
                 raise ValueError(f"max_pairs must be 'auto' or an int >= 0, got {max_pairs!r}")
@@ -360,11 +370,38 @@ class CatCTRPool:
     ) -> Any:
         """Fit the native C++ CTR/RSFC pool and return transformed training features.
 
-        When ``fold_ids`` is provided, each row's CTR statistics (and RSFC numeric quantile edges)
-        are computed strictly from the other folds. When ``fold_ids`` is ``None``, training rows
-        receive multi-permutation CatBoost Ordered Target Statistics (strictly causal for multiclass).
-        Set ``num_classes >= 2`` for multiclass targets (exact integer labels in ``[0, num_classes)``)
-        to emit per-class posteriors.
+        When ``fold_ids`` is provided (with at least 2 distinct folds), each row's CTR lookup
+        statistics and RSFC numeric discrete/binned decisions and quantile edges are computed
+        strictly from the other folds; note that supervised 2-way pair ranking (when candidate
+        pairs exceed ``max_pairs``) and RSFC subset screening inspect positive-weight training
+        labels globally before fold-complement statistics are materialized. When ``fold_ids`` is
+        ``None`` (or defines fewer than 2 folds), training rows receive CatBoost Ordered Target
+        Statistics (strictly causal running prior for multiclass; full-data global prior for
+        scalar targets). Set ``num_classes >= 2`` for multiclass targets (exact integer labels in
+        ``[0, num_classes)``) to emit per-class posteriors.
+
+        Parameters
+        ----------
+        X : array-like or pandas.DataFrame
+            Training feature matrix of shape ``(n_samples, n_features)``.
+        y : array-like
+            Training targets of length ``n_samples``.
+        categorical_cols : sequence of int or str, optional
+            Categorical column indices (or names for DataFrames). Auto-detected from pandas
+            ``category`` dtypes when ``X`` is a DataFrame.
+        numeric_cols : sequence of int or str, optional
+            Numeric/discrete column indices (or names for DataFrames) eligible for RSFC k-way
+            subsets when ``max_rsfc_specs > 0``. Defaults to all non-categorical columns.
+        sample_weight : array-like, optional
+            Non-negative sample weights of length ``n_samples``.
+        fold_ids : array-like, optional
+            Integer fold IDs in ``[0, 255]`` for fold-clean out-of-fold CTR and RSFC binning.
+        copy_orig : bool, default=True
+            Whether to return ``[X | ctr_features]`` (``True``) or CTR features only (``False``).
+        dtype : numpy dtype, default=np.float32
+            Output floating-point dtype (``np.float32`` or ``np.float64``).
+        num_classes : int, default=1
+            ``1`` for scalar binary/regression, or ``2..64`` for multiclass posteriors.
         """
         if isinstance(num_classes, bool) or not isinstance(num_classes, (int, np.integer)):
             raise ValueError(f"num_classes must be an int >= 1, got {num_classes!r}")
@@ -396,9 +433,13 @@ class CatCTRPool:
                     raise ValueError("categorical_cols must be provided when X is not a pandas DataFrame.")
                 cat_idx = []
             else:
+                if any(isinstance(c, str) for c in categorical_cols):
+                    raise ValueError("String column names in categorical_cols require a pandas DataFrame input.")
                 cat_idx = [int(c) for c in categorical_cols]
             cat_set = set(cat_idx)
             if numeric_cols is not None:
+                if any(isinstance(c, str) for c in numeric_cols):
+                    raise ValueError("String column names in numeric_cols require a pandas DataFrame input.")
                 num_idx = [int(c) for c in numeric_cols]
             else:
                 num_idx = [j for j in range(X_mat.shape[1]) if j not in cat_set]
@@ -437,9 +478,15 @@ class CatCTRPool:
         cat_ptr = ctypes.c_void_p(int(cat_arr.ctypes.data)) if len(cat_arr) > 0 else ctypes.c_void_p(0)
         num_ptr = ctypes.c_void_p(int(num_arr.ctypes.data)) if len(num_arr) > 0 else ctypes.c_void_p(0)
 
-        c_max_order = 0 if (isinstance(self.max_order, str) and self.max_order == "auto") else int(self.max_order)
+        c_max_order = (
+            0
+            if (isinstance(self.max_order, str) and self.max_order == "auto")
+            else (-1 if int(self.max_order) == 0 else int(self.max_order))
+        )
         c_max_pairs = -1 if (isinstance(self.max_pairs, str) and self.max_pairs == "auto") else int(self.max_pairs)
-        if c_max_pairs >= 0:
+        if c_max_order == -1:
+            alloc_max_pairs = 0
+        elif c_max_pairs >= 0:
             alloc_max_pairs = c_max_pairs
         elif num_classes_int > 1 and c_max_order == 0:
             alloc_max_pairs = 10 if num_classes_int <= 6 else 0
@@ -465,9 +512,10 @@ class CatCTRPool:
             raise ValueError(f"dtype must be float32 or float64, got {dtype!r}")
 
         n_cats = len(cat_arr)
+        n_cats_1w = 0 if c_max_order == -1 else n_cats
         eff_allow_pairs = (c_max_order >= 2) or (c_max_order == 0 and (num_classes_int == 1 or num_classes_int <= 6))
-        n_pairs = min(alloc_max_pairs, n_cats * (n_cats - 1) // 2) if eff_allow_pairs else 0
-        n_specs = n_cats + n_pairs + self.max_rsfc_specs
+        n_pairs = min(alloc_max_pairs, n_cats_1w * (n_cats_1w - 1) // 2) if eff_allow_pairs else 0
+        n_specs = n_cats_1w + n_pairs + self.max_rsfc_specs
         n_ctr = n_specs * (1 + num_classes_int * max_priors_alloc)
         c_copy_orig = 0 if is_df else (1 if copy_orig else 0)
         out_cols = (ncol + n_ctr) if c_copy_orig else n_ctr
@@ -567,11 +615,13 @@ class CatCTRPool:
                 )
             )
         self._handle = new_handle if new_handle.value else None
-        self.categorical_cols_ = [int(c) for c in cat_arr]
         self._refresh_info()
 
         actual_out_cols = int(out_num_cols.value)
         if not self.is_fitted_:
+            self.categorical_cols_ = []
+            self._pandas_categorical = None
+            self._input_columns = None
             if is_df:
                 return X if copy_orig else pd_DataFrame(index=X.index)
             return (
@@ -579,6 +629,7 @@ class CatCTRPool:
                 if copy_orig
                 else np.empty((nrow, 0), dtype=np_out_dtype)
             )
+        self.categorical_cols_ = [int(c) for c in cat_arr]
 
         if actual_out_cols != out_cols:
             out_buf = np.array(out_buf.ravel()[: nrow * actual_out_cols].reshape(nrow, actual_out_cols), copy=True)

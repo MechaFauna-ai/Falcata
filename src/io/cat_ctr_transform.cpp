@@ -87,8 +87,49 @@ inline std::vector<double> ComputeRSFCQuantileEdges(std::vector<double>* fin_val
   return edges;
 }
 
-inline uint32_t EncodeRSFCValWithEdges(double v, const std::vector<double>& edges) {
-  if (edges.empty()) {
+// Classify a numeric column from its finite positive-weight values into either exact small non-negative
+// integer codes (card in [2, 8], values in [0, 1000]) or 4-bin equal-frequency quantile bins.
+inline bool ClassifyAndBinRSFCCol(std::vector<double>* fin_vals,
+                                  size_t n_bins,
+                                  bool* out_is_binned,
+                                  std::vector<double>* out_edges) {
+  *out_is_binned = false;
+  out_edges->clear();
+  if (fin_vals->size() < 32) {
+    *out_is_binned = true;
+    return false;
+  }
+  bool all_small_int = true;
+  for (double v : *fin_vals) {
+    if (v < 0.0 || v > 1000.0 || std::trunc(v) != v) {
+      all_small_int = false;
+      break;
+    }
+  }
+  std::sort(fin_vals->begin(), fin_vals->end());
+  if (fin_vals->front() == fin_vals->back()) {
+    *out_is_binned = true;
+    return false;
+  }
+  if (all_small_int) {
+    size_t n_uniq = 1;
+    for (size_t i = 1; i < fin_vals->size(); ++i) {
+      if ((*fin_vals)[i] != (*fin_vals)[i - 1]) {
+        if (++n_uniq > 8) break;
+      }
+    }
+    if (n_uniq >= 2 && n_uniq <= 8) {
+      *out_is_binned = false;
+      return true;
+    }
+  }
+  *out_is_binned = true;
+  *out_edges = ComputeRSFCQuantileEdges(fin_vals, n_bins);
+  return !out_edges->empty();
+}
+
+inline uint32_t EncodeRSFCValWithEdges(double v, bool is_binned, const std::vector<double>& edges) {
+  if (!is_binned) {
     return EmbeddedCatCTRPool::EncodeCatCode(v);
   }
   if (!std::isfinite(v)) {
@@ -98,12 +139,17 @@ inline uint32_t EncodeRSFCValWithEdges(double v, const std::vector<double>& edge
   if (!std::isfinite(qv)) {
     return 0u;
   }
+  if (edges.empty()) {
+    // Degenerate sparse fold-complement fallback: constant finite bin (never fall back to raw codes).
+    return 1u;
+  }
   const auto it = std::lower_bound(edges.begin(), edges.end(), qv);
   return static_cast<uint32_t>((it - edges.begin()) + 1);
 }
 
 // Evaluate 2-fold out-of-sample CTR validation score in [0, 1] and seen-key support rate
-// for a 64-bit discrete key vector on a subsample. Returns 0.0 on noise (zero null inflation).
+// for a 64-bit discrete key vector on a randomized positive-weight subsample.
+// Returns 0.0 on noise (zero null inflation).
 double ScoreKeyVec2FoldCV(const std::vector<uint64_t>& keys,
                           const std::vector<double>& y_sub,
                           const std::vector<int32_t>& cls_sub,
@@ -118,15 +164,18 @@ double ScoreKeyVec2FoldCV(const std::vector<uint64_t>& keys,
   constexpr double kPrior = 20.0;
 
   double seen_sum = 0.0;
-  auto eval_half = [&](int va_parity) -> double {
+  double r_sum = 0.0;
+  int valid_halves = 0;
+  auto eval_half = [&](int va_parity) -> void {
     std::vector<std::pair<uint64_t, size_t>> tr;
     tr.reserve(n / 2 + 2);
     double tr_w = 0.0;
     std::vector<double> tr_wy(static_cast<size_t>(nt), 0.0);
     for (size_t i = 0; i < n; ++i) {
       if (static_cast<int>(i & 1u) == va_parity) continue;
-      tr.emplace_back(keys[i], i);
       const double wi = w_sub[i];
+      if (!(wi > 0.0)) continue;
+      tr.emplace_back(keys[i], i);
       tr_w += wi;
       if (is_multiclass) {
         tr_wy[static_cast<size_t>(cls_sub[i])] += wi;
@@ -134,14 +183,14 @@ double ScoreKeyVec2FoldCV(const std::vector<uint64_t>& keys,
         tr_wy[0] += wi * y_sub[i];
       }
     }
-    if (!(tr_w > 0.0) || tr.size() < 64) return 0.0;
+    if (!(tr_w > 0.0) || tr.size() < 64) return;
     std::vector<double> gp(static_cast<size_t>(nt), 0.0);
     double sum_gp2 = 0.0;
     for (int32_t t = 0; t < nt; ++t) {
       gp[static_cast<size_t>(t)] = tr_wy[static_cast<size_t>(t)] / tr_w;
       sum_gp2 += gp[static_cast<size_t>(t)] * gp[static_cast<size_t>(t)];
     }
-    if (is_binary_y && (gp[0] <= 1e-6 || gp[0] >= 1.0 - 1e-6)) return 0.0;
+    if (is_binary_y && (gp[0] <= 1e-6 || gp[0] >= 1.0 - 1e-6)) return;
 
     std::sort(tr.begin(), tr.end(),
               [](const std::pair<uint64_t, size_t>& a, const std::pair<uint64_t, size_t>& b) {
@@ -164,12 +213,14 @@ double ScoreKeyVec2FoldCV(const std::vector<uint64_t>& keys,
       while (i < tr.size() && tr[i].first == k) {
         const size_t r = tr[i].second;
         const double wi = w_sub[r];
-        cw += wi;
-        ++raw_c;
-        if (is_multiclass) {
-          acc[static_cast<size_t>(cls_sub[r])] += wi;
-        } else {
-          acc[0] += wi * y_sub[r];
+        if (wi > 0.0) {
+          cw += wi;
+          ++raw_c;
+          if (is_multiclass) {
+            acc[static_cast<size_t>(cls_sub[r])] += wi;
+          } else {
+            acc[0] += wi * y_sub[r];
+          }
         }
         ++i;
       }
@@ -231,17 +282,20 @@ double ScoreKeyVec2FoldCV(const std::vector<uint64_t>& keys,
         loss_null += wi * dn * dn;
       }
     }
-    if (va_tot > 0.0) {
-      seen_sum += va_seen / va_tot;
-    }
-    if (!(loss_null > 1e-12)) return 0.0;
-    return 1.0 - (loss_val / loss_null);
+    if (!(va_tot > 0.0) || !(loss_null > 1e-12)) return;
+    seen_sum += va_seen / va_tot;
+    r_sum += 1.0 - (loss_val / loss_null);
+    ++valid_halves;
   };
 
-  const double r_cv = 0.5 * (eval_half(1) + eval_half(0));
+  eval_half(1);
+  eval_half(0);
+  if (valid_halves == 0) return 0.0;
+  const double inv_h = 1.0 / static_cast<double>(valid_halves);
   if (out_seen_rate != nullptr) {
-    *out_seen_rate = 0.5 * seen_sum;
+    *out_seen_rate = seen_sum * inv_h;
   }
+  const double r_cv = r_sum * inv_h;
   return (r_cv > 0.0) ? std::sqrt(std::min(1.0, r_cv)) : 0.0;
 }
 
@@ -300,8 +354,11 @@ void FitCatCTRPoolAndTransform(const void* data,
   if (!std::isfinite(rsfc_min_gain) || rsfc_min_gain < 0.0) {
     Log::Fatal("FLC_CatCTRFitTransform: rsfc_min_gain (%g) must be finite and >= 0", rsfc_min_gain);
   }
-  if (max_order < 0 || max_order > 2) {
-    Log::Fatal("FLC_CatCTRFitTransform: max_order (%d) must be 0 (auto), 1, or 2", max_order);
+  if (max_order < -1 || max_order > 2) {
+    Log::Fatal("FLC_CatCTRFitTransform: max_order (%d) must be -1 (RSFC-only), 0 (auto), 1, or 2", max_order);
+  }
+  if (max_order == -1 && max_rsfc_specs == 0) {
+    Log::Fatal("FLC_CatCTRFitTransform: max_order == -1 requires max_rsfc_specs > 0");
   }
   if (num_classes < 1 || num_classes > EmbeddedCatCTRPool::kMaxTargets) {
     Log::Fatal("FLC_CatCTRFitTransform: num_classes (%d) must lie in [1, %d]",
@@ -407,9 +464,11 @@ void FitCatCTRPoolAndTransform(const void* data,
   const bool is_rare_binary = (minority_rate > 0.0 && minority_rate < 0.05);
 
   const int eff_max_order =
-      (max_order == 0)
-          ? (is_multiclass ? ((num_classes <= 6) ? 2 : 1) : ((is_rare_binary && n_orig_num >= 10) ? 1 : 2))
-          : max_order;
+      (max_order < 0)
+          ? -1
+          : ((max_order == 0)
+                 ? (is_multiclass ? ((num_classes <= 6) ? 2 : 1) : ((is_rare_binary && n_orig_num >= 10) ? 1 : 2))
+                 : max_order);
   const int eff_max_pairs =
       (max_pairs >= 0) ? max_pairs
                        : (is_multiclass ? ((max_order == 0) ? 10 : 45) : ((max_order == 0 && n_orig_num >= 2) ? 15 : 45));
@@ -500,10 +559,12 @@ void FitCatCTRPoolAndTransform(const void* data,
     OMP_THROW_EX();
   }
 
-  // Build 1-way + 2-way categorical spec list.
+  // Build 1-way + 2-way categorical spec list (skipped when eff_max_order < 0 for RSFC-only categorical hashing).
   std::vector<std::pair<int32_t, int32_t>> spec_local_pairs;
-  for (int32_t ci = 0; ci < C; ++ci) {
-    spec_local_pairs.emplace_back(ci, -1);
+  if (eff_max_order >= 1) {
+    for (int32_t ci = 0; ci < C; ++ci) {
+      spec_local_pairs.emplace_back(ci, -1);
+    }
   }
   if (eff_max_order >= 2 && C >= 2 && eff_max_pairs > 0) {
     std::vector<int32_t> active_cats;
@@ -711,255 +772,279 @@ void FitCatCTRPoolAndTransform(const void* data,
   };
   std::vector<RSFCSpec> selected_rsfc;
   std::vector<std::vector<double>> col_bin_edges_by_raw(static_cast<size_t>(ncol));
+  std::vector<uint8_t> col_is_binned_full(static_cast<size_t>(ncol), 0);
+  std::vector<uint8_t> col_is_num_rsfc(static_cast<size_t>(ncol), 0);
+  for (int32_t rc : clean_nums) {
+    col_is_num_rsfc[static_cast<size_t>(rc)] = 1;
+  }
   constexpr size_t kRSFCBins = 4;
 
   if (max_rsfc_specs > 0 && nrow >= 128 && (C + static_cast<int32_t>(clean_nums.size())) >= 3) {
     constexpr int64_t kMaxRSFCRows = 16384;
-    const int64_t r_step = (nrow + kMaxRSFCRows - 1) / kMaxRSFCRows;
-    const int64_t r_sub = (nrow + r_step - 1) / r_step;
-    std::vector<double> y_sub(static_cast<size_t>(r_sub), 0.0);
-    std::vector<int32_t> cls_sub(is_multiclass ? static_cast<size_t>(r_sub) : 0, 0);
-    std::vector<double> w_sub(static_cast<size_t>(r_sub), 1.0);
-    {
-      int64_t si = 0;
-      for (int64_t r = 0; r < nrow; r += r_step) {
+    // Build a deterministic seeded random subsample of positive-weight rows so periodic/alternating
+    // row orders, adjacent duplicates, and zero-weight rows cannot distort 2-fold CV screening.
+    std::vector<int64_t> pos_rows;
+    pos_rows.reserve(static_cast<size_t>(nrow));
+    for (int64_t r = 0; r < nrow; ++r) {
+      if (sample_weight == nullptr || sample_weight[r] > 0.0) {
+        pos_rows.push_back(r);
+      }
+    }
+    const int64_t n_pos = static_cast<int64_t>(pos_rows.size());
+    const int64_t r_sub = std::min<int64_t>(n_pos, kMaxRSFCRows);
+    if (r_sub >= 128) {
+      uint64_t sub_rng = seed ^ 0x243f6a8885a308d3ULL;
+      for (int64_t i = 0; i < r_sub; ++i) {
+        const int64_t j = i + static_cast<int64_t>(SplitMix64(&sub_rng) % static_cast<uint64_t>(n_pos - i));
+        std::swap(pos_rows[static_cast<size_t>(i)], pos_rows[static_cast<size_t>(j)]);
+      }
+      pos_rows.resize(static_cast<size_t>(r_sub));
+
+      std::vector<double> y_sub(static_cast<size_t>(r_sub), 0.0);
+      std::vector<int32_t> cls_sub(is_multiclass ? static_cast<size_t>(r_sub) : 0, 0);
+      std::vector<double> w_sub(static_cast<size_t>(r_sub), 1.0);
+      for (int64_t si = 0; si < r_sub; ++si) {
+        const int64_t r = pos_rows[static_cast<size_t>(si)];
         y_sub[static_cast<size_t>(si)] = y[r];
         if (is_multiclass) cls_sub[static_cast<size_t>(si)] = y_cls[static_cast<size_t>(r)];
         w_sub[static_cast<size_t>(si)] = (sample_weight != nullptr) ? sample_weight[r] : 1.0;
-        ++si;
       }
-    }
 
-    struct RSFCColCand {
-      int32_t raw_col = -1;
-      std::vector<double> bin_edges;
-      std::vector<uint32_t> sub_codes;
-      double cv_score = 0.0;
-    };
-    std::vector<RSFCColCand> col_cands;
-    // 1) Informative moderate-cardinality categoricals (card in [2, 256]).
-    for (int32_t ci = 0; ci < C; ++ci) {
-      if (col_cards[static_cast<size_t>(ci)] >= 2 && col_cards[static_cast<size_t>(ci)] <= 256) {
-        RSFCColCand cc;
-        cc.raw_col = clean_cats[static_cast<size_t>(ci)];
-        cc.sub_codes.resize(static_cast<size_t>(r_sub));
-        int64_t si = 0;
-        for (int64_t r = 0; r < nrow; r += r_step) {
-          cc.sub_codes[static_cast<size_t>(si++)] = encoded_cols[static_cast<size_t>(ci)][static_cast<size_t>(r)];
-        }
-        col_cands.push_back(std::move(cc));
-      }
-    }
-    // 2) Eligible numeric / binary columns (encoded directly if small non-negative integer card <= 8,
-    //    else quantized into 4 equal-frequency quantile bins).
-    const size_t n_cat_cands = col_cands.size();
-    const size_t n_num_cands = clean_nums.size();
-    std::vector<RSFCColCand> num_cands_tmp(n_num_cands);
-    std::vector<uint8_t> num_cand_ok(n_num_cands, 0);
-    if (n_num_cands > 0) {
-      const int nc_threads = std::min<int>(nthreads, static_cast<int>(n_num_cands));
-      OMP_INIT_EX();
-      #pragma omp parallel for num_threads(nc_threads) schedule(static)
-      for (int64_t ni = 0; ni < static_cast<int64_t>(n_num_cands); ++ni) {
-        OMP_LOOP_EX_BEGIN();
-        const int32_t raw_c = clean_nums[static_cast<size_t>(ni)];
-        std::vector<double> vals(static_cast<size_t>(r_sub));
-        std::vector<double> fin;
-        fin.reserve(static_cast<size_t>(r_sub));
-        bool all_small_int = true;
-        int64_t si = 0;
-        for (int64_t r = 0; r < nrow; r += r_step) {
-          const double v = ReadInputScalar(data, data_type, nrow, ncol, is_row_major, r, raw_c);
-          vals[static_cast<size_t>(si++)] = v;
-          if (std::isfinite(v)) {
-            fin.push_back(v);
-            if (v < 0.0 || v > 1000.0 || std::trunc(v) != v) {
-              all_small_int = false;
-            }
-          }
-        }
-        if (fin.size() < 32) continue;
-        std::sort(fin.begin(), fin.end());
-        if (fin.front() == fin.back()) continue;
-        std::vector<double> uniq = fin;
-        uniq.erase(std::unique(uniq.begin(), uniq.end()), uniq.end());
-        RSFCColCand cc;
-        cc.raw_col = raw_c;
-        if (all_small_int && uniq.size() >= 2 && uniq.size() <= 8) {
-          // Binary 0/1 flags or compact non-negative ordinal codes: keep exact integer codes!
+      struct RSFCColCand {
+        int32_t raw_col = -1;
+        bool is_binned = false;
+        std::vector<double> bin_edges;
+        std::vector<uint32_t> sub_codes;
+        double cv_score = 0.0;
+      };
+      std::vector<RSFCColCand> col_cands;
+      // 1) Informative moderate-cardinality categoricals (card in [2, 256]).
+      for (int32_t ci = 0; ci < C; ++ci) {
+        if (col_cards[static_cast<size_t>(ci)] >= 2 && col_cards[static_cast<size_t>(ci)] <= 256) {
+          RSFCColCand cc;
+          cc.raw_col = clean_cats[static_cast<size_t>(ci)];
+          cc.is_binned = false;
           cc.sub_codes.resize(static_cast<size_t>(r_sub));
-          for (int64_t r = 0; r < r_sub; ++r) {
-            cc.sub_codes[static_cast<size_t>(r)] = EmbeddedCatCTRPool::EncodeCatCode(vals[static_cast<size_t>(r)]);
+          for (int64_t si = 0; si < r_sub; ++si) {
+            cc.sub_codes[static_cast<size_t>(si)] =
+                encoded_cols[static_cast<size_t>(ci)][static_cast<size_t>(pos_rows[static_cast<size_t>(si)])];
           }
-          num_cands_tmp[static_cast<size_t>(ni)] = std::move(cc);
-          num_cand_ok[static_cast<size_t>(ni)] = 1;
-        } else {
-          std::vector<double> edges = ComputeRSFCQuantileEdges(&fin, kRSFCBins);
-          if (!edges.empty()) {
+          col_cands.push_back(std::move(cc));
+        }
+      }
+      // 2) Eligible numeric / binary columns (encoded directly if small non-negative integer card <= 8,
+      //    else quantized into 4 equal-frequency quantile bins).
+      const size_t n_num_cands = clean_nums.size();
+      std::vector<RSFCColCand> num_cands_tmp(n_num_cands);
+      std::vector<uint8_t> num_cand_ok(n_num_cands, 0);
+      if (n_num_cands > 0) {
+        const int nc_threads = std::min<int>(nthreads, static_cast<int>(n_num_cands));
+        OMP_INIT_EX();
+        #pragma omp parallel for num_threads(nc_threads) schedule(static)
+        for (int64_t ni = 0; ni < static_cast<int64_t>(n_num_cands); ++ni) {
+          OMP_LOOP_EX_BEGIN();
+          const int32_t raw_c = clean_nums[static_cast<size_t>(ni)];
+          std::vector<double> vals(static_cast<size_t>(r_sub));
+          std::vector<double> fin;
+          fin.reserve(static_cast<size_t>(r_sub));
+          for (int64_t si = 0; si < r_sub; ++si) {
+            const double v = ReadInputScalar(data, data_type, nrow, ncol, is_row_major,
+                                             pos_rows[static_cast<size_t>(si)], raw_c);
+            vals[static_cast<size_t>(si)] = v;
+            if (std::isfinite(v)) fin.push_back(v);
+          }
+          bool is_binned = false;
+          std::vector<double> edges;
+          if (ClassifyAndBinRSFCCol(&fin, kRSFCBins, &is_binned, &edges)) {
+            RSFCColCand cc;
+            cc.raw_col = raw_c;
+            cc.is_binned = is_binned;
             cc.sub_codes.resize(static_cast<size_t>(r_sub));
-            for (int64_t r = 0; r < r_sub; ++r) {
-              cc.sub_codes[static_cast<size_t>(r)] = EncodeRSFCValWithEdges(vals[static_cast<size_t>(r)], edges);
+            for (int64_t si = 0; si < r_sub; ++si) {
+              cc.sub_codes[static_cast<size_t>(si)] =
+                  EncodeRSFCValWithEdges(vals[static_cast<size_t>(si)], is_binned, edges);
             }
             cc.bin_edges = std::move(edges);
             num_cands_tmp[static_cast<size_t>(ni)] = std::move(cc);
             num_cand_ok[static_cast<size_t>(ni)] = 1;
           }
+          OMP_LOOP_EX_END();
         }
-        OMP_LOOP_EX_END();
-      }
-      OMP_THROW_EX();
-      for (size_t ni = 0; ni < n_num_cands; ++ni) {
-        if (num_cand_ok[ni]) col_cands.push_back(std::move(num_cands_tmp[ni]));
-      }
-    }
-    (void)n_cat_cands;
-
-    // Score each candidate column with 2-fold out-of-sample CTR validation gain.
-    if (col_cands.size() >= 3) {
-      const int sc_threads = std::min<int>(nthreads, static_cast<int>(col_cands.size()));
-      OMP_INIT_EX();
-      #pragma omp parallel for num_threads(sc_threads) schedule(static)
-      for (int64_t ci = 0; ci < static_cast<int64_t>(col_cands.size()); ++ci) {
-        OMP_LOOP_EX_BEGIN();
-        std::vector<uint64_t> kvec(static_cast<size_t>(r_sub));
-        for (int64_t r = 0; r < r_sub; ++r) {
-          kvec[static_cast<size_t>(r)] = static_cast<uint64_t>(col_cands[static_cast<size_t>(ci)].sub_codes[static_cast<size_t>(r)]);
-        }
-        col_cands[static_cast<size_t>(ci)].cv_score =
-            ScoreKeyVec2FoldCV(kvec, y_sub, cls_sub, w_sub, nt, is_multiclass, is_binary_y, nullptr);
-        OMP_LOOP_EX_END();
-      }
-      OMP_THROW_EX();
-
-      std::stable_sort(col_cands.begin(), col_cands.end(), [](const RSFCColCand& a, const RSFCColCand& b) {
-        if (a.cv_score != b.cv_score) return a.cv_score > b.cv_score;
-        return a.raw_col < b.raw_col;
-      });
-      if (col_cands.size() > 24) {
-        col_cands.resize(24);
-      }
-
-      // Generate up to 96 deterministic seeded k-way subsets (k in {3, 4} or {3, 4, 5}).
-      const size_t M = col_cands.size();
-      const int max_k = (nrow >= 5000 && M >= 5) ? 5 : ((M >= 4) ? 4 : 3);
-      std::vector<std::vector<size_t>> subset_pool;
-      subset_pool.reserve(96);
-      uint64_t rng = seed ^ 0x6a09e667f3bcc908ULL;
-      std::vector<size_t> perm_idx(M);
-      std::iota(perm_idx.begin(), perm_idx.end(), 0);
-      for (int attempt = 0; attempt < 256 && subset_pool.size() < 96; ++attempt) {
-        const int k_span = max_k - 3 + 1;
-        const int k_use = 3 + static_cast<int>(SplitMix64(&rng) % static_cast<uint64_t>(k_span));
-        // Bias sampling slightly toward top-ranked columns on half the attempts so strong signals combine cleanly.
-        const size_t pool_m = ((attempt & 1) == 0 && M > 10) ? std::min<size_t>(12, M) : M;
-        for (int j = 0; j < k_use; ++j) {
-          const size_t pick = static_cast<size_t>(j) +
-                              static_cast<size_t>(SplitMix64(&rng) % static_cast<uint64_t>(pool_m - static_cast<size_t>(j)));
-          std::swap(perm_idx[static_cast<size_t>(j)], perm_idx[pick]);
-        }
-        std::vector<size_t> sub(perm_idx.begin(), perm_idx.begin() + k_use);
-        std::sort(sub.begin(), sub.end(), [&](size_t a, size_t b) {
-          return col_cands[a].raw_col < col_cands[b].raw_col;
-        });
-        if (std::find(subset_pool.begin(), subset_pool.end(), sub) == subset_pool.end()) {
-          subset_pool.push_back(std::move(sub));
+        OMP_THROW_EX();
+        for (size_t ni = 0; ni < n_num_cands; ++ni) {
+          if (num_cand_ok[ni]) col_cands.push_back(std::move(num_cands_tmp[ni]));
         }
       }
 
-      // Score all candidate k-way subsets in parallel with 2-fold out-of-sample CTR validation gain.
-      const int64_t n_subs = static_cast<int64_t>(subset_pool.size());
-      std::vector<double> sub_gains(static_cast<size_t>(n_subs), -1.0);
-      if (n_subs > 0) {
-        const int rs_threads = std::min<int>(nthreads, static_cast<int>(n_subs));
+      // Score each candidate column with 2-fold out-of-sample CTR validation gain.
+      if (col_cands.size() >= 3) {
+        const int sc_threads = std::min<int>(nthreads, static_cast<int>(col_cands.size()));
         OMP_INIT_EX();
-        #pragma omp parallel for num_threads(rs_threads) schedule(dynamic, 1)
-        for (int64_t si = 0; si < n_subs; ++si) {
+        #pragma omp parallel for num_threads(sc_threads) schedule(static)
+        for (int64_t ci = 0; ci < static_cast<int64_t>(col_cands.size()); ++ci) {
           OMP_LOOP_EX_BEGIN();
-          const auto& sub = subset_pool[static_cast<size_t>(si)];
-          const size_t k = sub.size();
-          double base_sc = 0.0;
-          for (size_t idx : sub) {
-            if (col_cands[idx].cv_score > base_sc) base_sc = col_cands[idx].cv_score;
-          }
-          std::vector<uint64_t> hkeys(static_cast<size_t>(r_sub));
+          std::vector<uint64_t> kvec(static_cast<size_t>(r_sub));
           for (int64_t r = 0; r < r_sub; ++r) {
-            uint64_t h = EmbeddedCatCTRPool::RSFCInitHash(static_cast<int64_t>(k));
-            for (size_t m = 0; m < k; ++m) {
-              h = EmbeddedCatCTRPool::MixRSFC(h, col_cands[sub[m]].sub_codes[static_cast<size_t>(r)]);
-            }
-            hkeys[static_cast<size_t>(r)] = h;
+            kvec[static_cast<size_t>(r)] =
+                static_cast<uint64_t>(col_cands[static_cast<size_t>(ci)].sub_codes[static_cast<size_t>(r)]);
           }
-          double seen_rate = 0.0;
-          const double sc =
-              ScoreKeyVec2FoldCV(hkeys, y_sub, cls_sub, w_sub, nt, is_multiclass, is_binary_y, &seen_rate);
-          const double gain = sc - base_sc;
-          if (seen_rate >= 0.25 && gain >= rsfc_min_gain) {
-            sub_gains[static_cast<size_t>(si)] = gain;
-          }
+          col_cands[static_cast<size_t>(ci)].cv_score =
+              ScoreKeyVec2FoldCV(kvec, y_sub, cls_sub, w_sub, nt, is_multiclass, is_binary_y, nullptr);
           OMP_LOOP_EX_END();
         }
         OMP_THROW_EX();
 
-        for (int64_t si = 0; si < n_subs; ++si) {
-          if (sub_gains[static_cast<size_t>(si)] >= rsfc_min_gain) {
-            RSFCSpec sp;
-            sp.gain = sub_gains[static_cast<size_t>(si)];
-            for (size_t idx : subset_pool[static_cast<size_t>(si)]) {
-              sp.raw_cols.push_back(col_cands[idx].raw_col);
-            }
-            selected_rsfc.push_back(std::move(sp));
-          }
-        }
-        std::stable_sort(selected_rsfc.begin(), selected_rsfc.end(), [](const RSFCSpec& a, const RSFCSpec& b) {
-          if (a.gain != b.gain) return a.gain > b.gain;
-          return a.raw_cols < b.raw_cols;
+        std::stable_sort(col_cands.begin(), col_cands.end(), [](const RSFCColCand& a, const RSFCColCand& b) {
+          if (a.cv_score != b.cv_score) return a.cv_score > b.cv_score;
+          return a.raw_col < b.raw_col;
         });
-        if (static_cast<int32_t>(selected_rsfc.size()) > max_rsfc_specs) {
-          selected_rsfc.resize(static_cast<size_t>(max_rsfc_specs));
+        if (col_cands.size() > 24) {
+          col_cands.resize(24);
         }
-        std::sort(selected_rsfc.begin(), selected_rsfc.end(),
-                  [](const RSFCSpec& a, const RSFCSpec& b) { return a.raw_cols < b.raw_cols; });
 
-        // Compute full-training-data quantile edges ONLY for binned numeric columns referenced by selected RSFC specs.
-        std::vector<uint8_t> col_needs_bins(static_cast<size_t>(ncol), 0);
-        for (const auto& cc : col_cands) {
-          if (!cc.bin_edges.empty()) {
-            col_needs_bins[static_cast<size_t>(cc.raw_col)] = 1;
+        // Generate up to 96 deterministic seeded k-way subsets (k in {3, 4} or {3, 4, 5}).
+        const size_t M = col_cands.size();
+        const int max_k = (nrow >= 5000 && M >= 5) ? 5 : ((M >= 4) ? 4 : 3);
+        std::vector<std::vector<size_t>> subset_pool;
+        subset_pool.reserve(96);
+        uint64_t rng = seed ^ 0x6a09e667f3bcc908ULL;
+        std::vector<size_t> perm_idx(M);
+        for (int attempt = 0; attempt < 256 && subset_pool.size() < 96; ++attempt) {
+          std::iota(perm_idx.begin(), perm_idx.end(), 0);
+          const int k_span = max_k - 3 + 1;
+          const int k_use = 3 + static_cast<int>(SplitMix64(&rng) % static_cast<uint64_t>(k_span));
+          // Bias sampling toward top-ranked columns on half the attempts so strong signals combine cleanly.
+          const size_t pool_m = ((attempt & 1) == 0 && M > 10) ? std::min<size_t>(12, M) : M;
+          for (int j = 0; j < k_use; ++j) {
+            const size_t pick = static_cast<size_t>(j) +
+                                static_cast<size_t>(SplitMix64(&rng) % static_cast<uint64_t>(pool_m - static_cast<size_t>(j)));
+            std::swap(perm_idx[static_cast<size_t>(j)], perm_idx[pick]);
+          }
+          std::vector<size_t> sub(perm_idx.begin(), perm_idx.begin() + k_use);
+          std::sort(sub.begin(), sub.end(), [&](size_t a, size_t b) {
+            return col_cands[a].raw_col < col_cands[b].raw_col;
+          });
+          if (std::find(subset_pool.begin(), subset_pool.end(), sub) == subset_pool.end()) {
+            subset_pool.push_back(std::move(sub));
           }
         }
-        std::vector<uint8_t> col_used_rsfc(static_cast<size_t>(ncol), 0);
-        for (const auto& sp : selected_rsfc) {
-          for (int32_t rc : sp.raw_cols) col_used_rsfc[static_cast<size_t>(rc)] = 1;
-        }
-        for (int32_t rc = 0; rc < ncol; ++rc) {
-          if (col_needs_bins[static_cast<size_t>(rc)] && col_used_rsfc[static_cast<size_t>(rc)]) {
-            std::vector<double> fin;
-            fin.reserve(static_cast<size_t>(nrow));
-            for (int64_t r = 0; r < nrow; ++r) {
-              const double v = ReadInputScalar(data, data_type, nrow, ncol, is_row_major, r, rc);
-              if (std::isfinite(v)) fin.push_back(v);
+
+        // Score all candidate k-way subsets in parallel with 2-fold out-of-sample CTR validation gain.
+        // Every subset must clear the super-additive independent baseline sqrt(1 - prod(1 - sc_m^2))
+        // so additive combinations (which trees and 1-way/2-way CTR already model cleanly) do not
+        // flood the feature matrix with redundant high-variance cells, while genuine nonlinear/XOR
+        // interactions and multi-way combinatorial conjunctions pass cleanly.
+        const int64_t n_subs = static_cast<int64_t>(subset_pool.size());
+        std::vector<double> sub_gains(static_cast<size_t>(n_subs), -1.0);
+        if (n_subs > 0) {
+          const int rs_threads = std::min<int>(nthreads, static_cast<int>(n_subs));
+          OMP_INIT_EX();
+          #pragma omp parallel for num_threads(rs_threads) schedule(dynamic, 1)
+          for (int64_t si = 0; si < n_subs; ++si) {
+            OMP_LOOP_EX_BEGIN();
+            const auto& sub = subset_pool[static_cast<size_t>(si)];
+            const size_t k = sub.size();
+            double max_sc = 0.0;
+            double prod_rem = 1.0;
+            for (size_t idx : sub) {
+              const double s_m = col_cands[idx].cv_score;
+              if (s_m > max_sc) max_sc = s_m;
+              prod_rem *= (1.0 - std::min(1.0, s_m * s_m));
             }
-            col_bin_edges_by_raw[static_cast<size_t>(rc)] = ComputeRSFCQuantileEdges(&fin, kRSFCBins);
+            const double add_sc = std::sqrt(std::max(0.0, 1.0 - prod_rem));
+            const double base_sc = std::max(max_sc, add_sc);
+            std::vector<uint64_t> hkeys(static_cast<size_t>(r_sub));
+            for (int64_t r = 0; r < r_sub; ++r) {
+              uint64_t h = EmbeddedCatCTRPool::RSFCInitHash(static_cast<int64_t>(k));
+              for (size_t m = 0; m < k; ++m) {
+                h = EmbeddedCatCTRPool::MixRSFC(h, col_cands[sub[m]].sub_codes[static_cast<size_t>(r)]);
+              }
+              hkeys[static_cast<size_t>(r)] = h;
+            }
+            double seen_rate = 0.0;
+            const double sc =
+                ScoreKeyVec2FoldCV(hkeys, y_sub, cls_sub, w_sub, nt, is_multiclass, is_binary_y, &seen_rate);
+            const double gain = sc - base_sc;
+            if (seen_rate >= 0.25 && gain >= rsfc_min_gain) {
+              sub_gains[static_cast<size_t>(si)] = gain;
+            }
+            OMP_LOOP_EX_END();
+          }
+          OMP_THROW_EX();
+
+          for (int64_t si = 0; si < n_subs; ++si) {
+            if (sub_gains[static_cast<size_t>(si)] >= rsfc_min_gain) {
+              RSFCSpec sp;
+              sp.gain = sub_gains[static_cast<size_t>(si)];
+              for (size_t idx : subset_pool[static_cast<size_t>(si)]) {
+                sp.raw_cols.push_back(col_cands[idx].raw_col);
+              }
+              selected_rsfc.push_back(std::move(sp));
+            }
+          }
+          std::stable_sort(selected_rsfc.begin(), selected_rsfc.end(), [](const RSFCSpec& a, const RSFCSpec& b) {
+            if (a.gain != b.gain) return a.gain > b.gain;
+            return a.raw_cols < b.raw_cols;
+          });
+          if (static_cast<int32_t>(selected_rsfc.size()) > max_rsfc_specs) {
+            selected_rsfc.resize(static_cast<size_t>(max_rsfc_specs));
+          }
+          std::sort(selected_rsfc.begin(), selected_rsfc.end(),
+                    [](const RSFCSpec& a, const RSFCSpec& b) { return a.raw_cols < b.raw_cols; });
+
+          // Compute full-training-data discrete/binned classification & quantile edges ONLY for
+          // positive-weight rows of numeric columns referenced by selected RSFC specs.
+          std::vector<uint8_t> col_used_rsfc(static_cast<size_t>(ncol), 0);
+          for (const auto& sp : selected_rsfc) {
+            for (int32_t rc : sp.raw_cols) col_used_rsfc[static_cast<size_t>(rc)] = 1;
+          }
+          for (int32_t rc = 0; rc < ncol; ++rc) {
+            if (col_is_num_rsfc[static_cast<size_t>(rc)] && col_used_rsfc[static_cast<size_t>(rc)]) {
+              std::vector<double> fin;
+              fin.reserve(static_cast<size_t>(nrow));
+              for (int64_t r = 0; r < nrow; ++r) {
+                if (sample_weight != nullptr && !(sample_weight[r] > 0.0)) continue;
+                const double v = ReadInputScalar(data, data_type, nrow, ncol, is_row_major, r, rc);
+                if (std::isfinite(v)) fin.push_back(v);
+              }
+              bool is_binned = false;
+              std::vector<double> edges;
+              ClassifyAndBinRSFCCol(&fin, kRSFCBins, &is_binned, &edges);
+              if (is_binned && !edges.empty()) {
+                col_is_binned_full[static_cast<size_t>(rc)] = 1;
+                col_bin_edges_by_raw[static_cast<size_t>(rc)] = std::move(edges);
+              }
+            }
           }
         }
       }
     }
   }
 
+  auto check_out_capacity = [&](int64_t out_w_i64) {
+    if (out_ctr != nullptr) {
+      if (out_w_i64 > 0 && nrow > std::numeric_limits<int64_t>::max() / out_w_i64) {
+        Log::Fatal("FLC_CatCTRFitTransform: output element count overflows int64");
+      }
+      const int64_t required_elems = nrow * out_w_i64;
+      if (out_ctr_len < required_elems) {
+        Log::Fatal("FLC_CatCTRFitTransform: out_ctr_len (%" PRId64 ") < required elements (%" PRId64 " = %" PRId64
+                   " * %" PRId64 ")",
+                   out_ctr_len, required_elems, nrow, out_w_i64);
+      }
+    }
+  };
+
   const int32_t num_cat_specs = static_cast<int32_t>(spec_local_pairs.size());
   const int32_t num_rsfc_specs = static_cast<int32_t>(selected_rsfc.size());
   const int64_t num_specs_i64 = static_cast<int64_t>(num_cat_specs) + static_cast<int64_t>(num_rsfc_specs);
 
-  // Clean early exit when RSFC-only (num_cat_cols == 0) selected zero subsets.
+  // Clean early exit when RSFC-only (num_cat_cols == 0 or max_order == -1) selected zero subsets.
   if (num_specs_i64 == 0) {
     const int32_t out_w = (copy_orig != 0) ? ncol : 0;
     if (out_num_cols != nullptr) *out_num_cols = out_w;
+    check_out_capacity(static_cast<int64_t>(out_w));
     if (out_ctr != nullptr && copy_orig != 0) {
-      const int64_t req = nrow * static_cast<int64_t>(out_w);
-      if (out_ctr_len < req) {
-        Log::Fatal("FLC_CatCTRFitTransform: out_ctr_len (%" PRId64 ") < required elements (%" PRId64 ")",
-                   out_ctr_len, req);
-      }
       const int cp_threads = (nrow >= 2048) ? nthreads : 1;
       #pragma omp parallel for num_threads(cp_threads) schedule(static)
       for (int64_t i = 0; i < nrow; ++i) {
@@ -997,17 +1082,7 @@ void FitCatCTRPoolAndTransform(const void* data,
   if (out_num_cols != nullptr) {
     *out_num_cols = out_width;
   }
-  if (out_ctr != nullptr) {
-    if (out_width_i64 > 0 && nrow > std::numeric_limits<int64_t>::max() / out_width_i64) {
-      Log::Fatal("FLC_CatCTRFitTransform: output element count overflows int64");
-    }
-    const int64_t required_elems = nrow * out_width_i64;
-    if (out_ctr_len < required_elems) {
-      Log::Fatal("FLC_CatCTRFitTransform: out_ctr_len (%" PRId64 ") < required elements (%" PRId64 " = %" PRId64
-                 " * %d)",
-                 out_ctr_len, required_elems, nrow, out_width);
-    }
-  }
+  check_out_capacity(out_width_i64);
 
   // Optionally copy raw features into out_ctr[0..ncol) once in parallel.
   if (out_ctr != nullptr && copy_orig != 0) {
@@ -1046,7 +1121,11 @@ void FitCatCTRPoolAndTransform(const void* data,
         (!use_fold_oof && out_ctr != nullptr)
             ? (sizeof(int64_t) + sizeof(double) * static_cast<size_t>(nt + 1))
             : size_t(0);
-    const size_t per_thread_bytes = static_cast<size_t>(nrow) * (sizeof(KeyRow) + ots_per_row);
+    const size_t rsfc_oof_per_row =
+        (use_fold_oof && out_ctr != nullptr && num_rsfc_specs > 0)
+            ? (sizeof(double) + sizeof(KeyRow) + sizeof(uint64_t) + sizeof(double) * static_cast<size_t>(nt + 1))
+            : size_t(0);
+    const size_t per_thread_bytes = static_cast<size_t>(nrow) * (sizeof(KeyRow) + ots_per_row + rsfc_oof_per_row);
     constexpr size_t kMaxWorkspaceBytes = size_t(512) << 20;
     const int mem_threads =
         (per_thread_bytes > 0) ? std::max(1, static_cast<int>(kMaxWorkspaceBytes / per_thread_bytes)) : nthreads;
@@ -1057,7 +1136,7 @@ void FitCatCTRPoolAndTransform(const void* data,
       OMP_LOOP_EX_BEGIN();
       const bool is_rsfc = (s >= num_cat_specs);
       std::vector<KeyRow> kr(static_cast<size_t>(nrow));
-      bool rsfc_has_binned_num = false;
+      bool rsfc_has_num_col = false;
 
       if (!is_rsfc) {
         const int32_t la = spec_local_pairs[static_cast<size_t>(s)].first;
@@ -1074,8 +1153,8 @@ void FitCatCTRPoolAndTransform(const void* data,
         const auto& rcols = selected_rsfc[static_cast<size_t>(s - num_cat_specs)].raw_cols;
         const size_t k = rcols.size();
         for (int32_t rc : rcols) {
-          if (!col_bin_edges_by_raw[static_cast<size_t>(rc)].empty()) {
-            rsfc_has_binned_num = true;
+          if (col_is_num_rsfc[static_cast<size_t>(rc)] != 0) {
+            rsfc_has_num_col = true;
             break;
           }
         }
@@ -1084,7 +1163,9 @@ void FitCatCTRPoolAndTransform(const void* data,
           for (size_t m = 0; m < k; ++m) {
             const int32_t rc = rcols[m];
             const double v = ReadInputScalar(data, data_type, nrow, ncol, is_row_major, i, rc);
-            h = EmbeddedCatCTRPool::MixRSFC(h, EncodeRSFCValWithEdges(v, col_bin_edges_by_raw[static_cast<size_t>(rc)]));
+            h = EmbeddedCatCTRPool::MixRSFC(
+                h, EncodeRSFCValWithEdges(v, col_is_binned_full[static_cast<size_t>(rc)] != 0,
+                                          col_bin_edges_by_raw[static_cast<size_t>(rc)]));
           }
           kr[static_cast<size_t>(i)] = KeyRow{h, i};
         }
@@ -1108,7 +1189,7 @@ void FitCatCTRPoolAndTransform(const void* data,
       out_c.reserve(n_uniq);
       out_s.reserve(n_uniq * static_cast<size_t>(nt));
 
-      const bool use_rsfc_fold_comp_oof = (is_rsfc && rsfc_has_binned_num && use_fold_oof && out_ctr != nullptr);
+      const bool use_rsfc_fold_comp_oof = (is_rsfc && rsfc_has_num_col && use_fold_oof && out_ctr != nullptr);
       std::vector<int64_t> row_uid;
       if (!use_fold_oof && out_ctr != nullptr) {
         row_uid.resize(static_cast<size_t>(nrow));
@@ -1121,12 +1202,13 @@ void FitCatCTRPoolAndTransform(const void* data,
       const int64_t col_base =
           static_cast<int64_t>(ctr_col_offset) + static_cast<int64_t>(s) * static_cast<int64_t>(feats_per_spec);
 
-      // Strictly fold-clean OOF for RSFC specs with binned numeric columns:
-      // recompute 4-bin quantile edges on each fold's complement so held-out rows never influence
-      // their own bin thresholds or hash keys.
+      // Strictly fold-clean OOF for RSFC specs referencing any numeric column:
+      // recompute discrete-vs-binned classification AND 4-bin quantile edges on each fold's
+      // positive-weight complement so held-out rows never influence their own encoding or bin edges.
       if (use_rsfc_fold_comp_oof) {
         const auto& rcols = selected_rsfc[static_cast<size_t>(s - num_cat_specs)].raw_cols;
         const size_t k = rcols.size();
+        std::vector<uint8_t> f_is_binned(k, 0);
         std::vector<std::vector<double>> f_edges(k);
         std::vector<double> fin_buf;
         fin_buf.reserve(static_cast<size_t>(nrow));
@@ -1140,16 +1222,20 @@ void FitCatCTRPoolAndTransform(const void* data,
         for (int fi = 0; fi < F; ++fi) {
           for (size_t m = 0; m < k; ++m) {
             const int32_t rc = rcols[m];
-            if (col_bin_edges_by_raw[static_cast<size_t>(rc)].empty()) {
+            if (col_is_num_rsfc[static_cast<size_t>(rc)] == 0) {
+              f_is_binned[m] = 0;
               f_edges[m].clear();
             } else {
               fin_buf.clear();
               for (int64_t r = 0; r < nrow; ++r) {
                 if (fold_to_idx[fold_ids[r]] == fi) continue;
+                if (sample_weight != nullptr && !(sample_weight[r] > 0.0)) continue;
                 const double v = ReadInputScalar(data, data_type, nrow, ncol, is_row_major, r, rc);
                 if (std::isfinite(v)) fin_buf.push_back(v);
               }
-              f_edges[m] = ComputeRSFCQuantileEdges(&fin_buf, kRSFCBins);
+              bool col_binned = false;
+              ClassifyAndBinRSFCCol(&fin_buf, kRSFCBins, &col_binned, &f_edges[m]);
+              f_is_binned[m] = col_binned ? 1 : 0;
             }
           }
           comp_kr.clear();
@@ -1158,7 +1244,7 @@ void FitCatCTRPoolAndTransform(const void* data,
             uint64_t h = EmbeddedCatCTRPool::RSFCInitHash(static_cast<int64_t>(k));
             for (size_t m = 0; m < k; ++m) {
               const double v = ReadInputScalar(data, data_type, nrow, ncol, is_row_major, r, rcols[m]);
-              h = EmbeddedCatCTRPool::MixRSFC(h, EncodeRSFCValWithEdges(v, f_edges[m]));
+              h = EmbeddedCatCTRPool::MixRSFC(h, EncodeRSFCValWithEdges(v, f_is_binned[m] != 0, f_edges[m]));
             }
             comp_kr.push_back(KeyRow{h, r});
           }
@@ -1194,7 +1280,7 @@ void FitCatCTRPoolAndTransform(const void* data,
             uint64_t h = EmbeddedCatCTRPool::RSFCInitHash(static_cast<int64_t>(k));
             for (size_t m = 0; m < k; ++m) {
               const double v = ReadInputScalar(data, data_type, nrow, ncol, is_row_major, r, rcols[m]);
-              h = EmbeddedCatCTRPool::MixRSFC(h, EncodeRSFCValWithEdges(v, f_edges[m]));
+              h = EmbeddedCatCTRPool::MixRSFC(h, EncodeRSFCValWithEdges(v, f_is_binned[m] != 0, f_edges[m]));
             }
             const auto it = std::lower_bound(c_keys.begin(), c_keys.end(), h);
             const bool found = (it != c_keys.end() && *it == h);

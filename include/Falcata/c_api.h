@@ -4410,8 +4410,21 @@ FALCATA_C_EXPORT int FLC_CatCTRTransform(CatCTRPoolHandle pool_handle,
  * \brief Fit a native CatCTRPool v3 supporting 1-way/2-way categorical CTR AND k-way Random Subset
  *        Feature Compression (RSFC) over categorical and quantile-binned numeric columns.
  *
- * When ``num_cat_cols == 0`` and ``max_rsfc_specs > 0``, if no k-way subset exceeds ``rsfc_min_gain``
- * under 2-fold out-of-sample CV screening, ``*out_pool`` is set to ``NULL`` cleanly.
+ * Each selected spec emits ``1 + num_targets * num_priors`` features (``log1p(count)`` plus one smoothed
+ * posterior per ``(target, prior)``). When ``num_cat_cols == 0`` (or ``max_order == -1``) and
+ * ``max_rsfc_specs > 0``, no 1-way/2-way categorical specs are emitted; if RSFC screening retains zero
+ * subsets (or ``nrow < 128``), ``*out_pool`` is set to ``NULL`` cleanly. When ``fold_ids`` is non-NULL
+ * with at least two distinct fold IDs, lookup statistics and RSFC numeric bin decisions/edges are computed
+ * strictly from each fold's complement; with fewer than two distinct fold IDs (or ``fold_ids == NULL``),
+ * training outputs fall back to Ordered Target Statistics (OTS). Note that supervised 2-way pair ranking
+ * (when candidate pairs exceed ``max_pairs``) and RSFC subset screening inspect positive-weight training
+ * labels globally before computing fold-complement statistics.
+ *
+ * Conservative output buffer preallocation width when ``out_ctr`` is non-NULL:
+ * ``(copy_orig ? ncol : 0) + (n_cat_specs + n_pair_specs + max_rsfc_specs) * (1 + num_classes * n_priors_eff)``,
+ * where ``n_cat_specs = (max_order == -1 ? 0 : num_cat_cols)``, ``n_pair_specs <= min(max_pairs_eff,
+ * n_cat_specs * (n_cat_specs - 1) / 2)``, and ``n_priors_eff`` is ``num_priors`` (or 3 for auto scalar,
+ * 1 for auto multiclass, 2 for default ``num_priors == 0``).
  *
  * \param data Input feature matrix (row-major or column-major)
  * \param data_type Data type of ``data`` (``C_API_DTYPE_FLOAT32`` or ``C_API_DTYPE_FLOAT64``)
@@ -4426,13 +4439,13 @@ FALCATA_C_EXPORT int FLC_CatCTRTransform(CatCTRPoolHandle pool_handle,
  * \param num_classes Number of classes (1 for scalar binary/regression, 2..64 for multiclass)
  * \param sample_weight Optional non-negative sample weights of length ``nrow`` (nullable)
  * \param fold_ids Optional uint8 fold IDs of length ``nrow`` for fold-clean OOF CTR and fold-complement RSFC bins (nullable)
- * \param max_order 0 (auto), 1 (1-way only), or 2 (1-way + 2-way categoricals)
- * \param max_pairs Maximum 2-way categorical pairs (< 0 for auto)
- * \param max_rsfc_specs Maximum number of k-way RSFC subsets to retain (0 disables RSFC)
+ * \param max_order -1 (RSFC-only categorical hashing, no 1-way/2-way specs), 0 (auto), 1 (1-way only), or 2 (1-way + 2-way); ignored when ``num_cat_cols == 0``
+ * \param max_pairs Maximum 2-way categorical pairs (< 0 for auto); ignored when ``num_cat_cols == 0`` or ``max_order == -1``
+ * \param max_rsfc_specs Maximum number of k-way RSFC subsets to retain (0 disables RSFC; requires ``nrow >= 128``)
  * \param rsfc_min_gain Minimum 2-fold CV gain above the strongest constituent required to keep an RSFC subset (>= 0)
  * \param priors Optional array of positive smoothing priors (nullable for auto/default)
  * \param num_priors Number of smoothing priors (< 0 for auto, 0 for default {1.0, 10.0})
- * \param n_perms Number of random permutations for Ordered Target Statistics when ``fold_ids`` is NULL (>= 1)
+ * \param n_perms Number of random permutations for Ordered Target Statistics when ``fold_ids`` is NULL or has < 2 folds (>= 1)
  * \param seed Deterministic RNG seed for OTS permutations and RSFC subset sampling
  * \param num_threads Number of OpenMP threads (<= 0 uses default)
  * \param out_dtype Output data type (``C_API_DTYPE_FLOAT32`` or ``C_API_DTYPE_FLOAT64``)
@@ -4440,7 +4453,7 @@ FALCATA_C_EXPORT int FLC_CatCTRTransform(CatCTRPoolHandle pool_handle,
  * \param out_ctr Optional pre-allocated row-major output buffer (nullable for fit-only)
  * \param out_ctr_len Capacity of ``out_ctr`` in elements (must be >= ``nrow * (*out_num_cols)`` when non-null)
  * \param[out] out_num_cols Actual output column width written per row (nullable)
- * \param[out] out_pool Output handle to newly allocated ``CatCTRPoolHandle`` (NULL if 0 specs selected)
+ * \param[out] out_pool Output handle to newly allocated ``CatCTRPoolHandle`` (NULL if 0 specs selected; free with ``FLC_CatCTRPoolFree``)
  * \return 0 when succeed, -1 when failure happens
  */
 FALCATA_C_EXPORT int FLC_CatCTRFitTransformV3(const void* data,
@@ -4506,7 +4519,8 @@ FALCATA_C_EXPORT int FLC_CatCTRPoolGetNumRSFCSpecs(CatCTRPoolHandle pool_handle,
                                                    int32_t* out_num_rsfc_specs);
 
 /*!
- * \brief Free a ``CatCTRPoolHandle`` returned by ``FLC_CatCTRFitTransform`` or ``FLC_CatCTRFitTransformMulticlass``.
+ * \brief Free a ``CatCTRPoolHandle`` returned by ``FLC_CatCTRFitTransform``, ``FLC_CatCTRFitTransformMulticlass``,
+ *        or ``FLC_CatCTRFitTransformV3``.
  * \param pool_handle Pool handle to free (NULL is a no-op)
  * \return 0 when succeed, -1 when failure happens
  */

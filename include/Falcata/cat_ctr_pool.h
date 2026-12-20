@@ -335,8 +335,8 @@ struct EmbeddedCatCTRPool {
         }
       }
       const int64_t tot_rc = rsfc_spec_offsets[static_cast<size_t>(num_specs)];
-      if (tot_rc < 0 || rsfc_spec_cols.size() != static_cast<size_t>(tot_rc)) {
-        Log::Fatal("EmbeddedCatCTRPool: rsfc_spec_cols length must equal rsfc_spec_offsets[num_specs]");
+      if (tot_rc <= 0 || rsfc_spec_cols.size() != static_cast<size_t>(tot_rc)) {
+        Log::Fatal("EmbeddedCatCTRPool: rsfc_spec_cols must be non-empty and match rsfc_spec_offsets[num_specs]");
       }
       if (col_bin_offsets.size() != static_cast<size_t>(num_raw_features) + 1) {
         Log::Fatal("EmbeddedCatCTRPool: col_bin_offsets size must equal num_raw_features + 1");
@@ -723,6 +723,10 @@ struct EmbeddedCatCTRPool {
       if (pool->num_targets < 2) {
         Log::Fatal("EmbeddedCatCTRPool: v2 cat_ctr_pool section requires num_targets >= 2, got %d", pool->num_targets);
       }
+      if (pool->global_priors.size() != static_cast<size_t>(pool->num_targets)) {
+        Log::Fatal("EmbeddedCatCTRPool: v2 global_priors size (%zu) must equal num_targets (%d)",
+                   pool->global_priors.size(), pool->num_targets);
+      }
     } else {
       if (has_gp) {
         Log::Fatal("EmbeddedCatCTRPool: v3 cat_ctr_pool section must not contain scalar global_prior");
@@ -730,6 +734,14 @@ struct EmbeddedCatCTRPool {
       if (!has_nt || !has_gps || !has_roff || !has_rcols || !has_boff || !has_bedg) {
         Log::Fatal("EmbeddedCatCTRPool: missing required v3 fields in cat_ctr_pool section");
       }
+      if (pool->num_targets < 1 || pool->global_priors.size() != static_cast<size_t>(pool->num_targets)) {
+        Log::Fatal("EmbeddedCatCTRPool: v3 global_priors size (%zu) must equal num_targets (%d)",
+                   pool->global_priors.size(), pool->num_targets);
+      }
+      if (pool->rsfc_spec_cols.empty()) {
+        Log::Fatal("EmbeddedCatCTRPool: v3 cat_ctr_pool section requires at least one non-empty RSFC spec");
+      }
+      pool->global_prior = pool->global_priors[0];
     }
     if (!has_raw || !has_specs || !has_priors || !has_c0 || !has_c1 ||
         !has_off || !has_keys || !has_cnt || !has_sum) {

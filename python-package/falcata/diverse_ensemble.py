@@ -1130,7 +1130,7 @@ class DiverseEnsemble:
         promote_binary_cats: bool = True,
         feature_interactions: Union[str, bool] = "auto",
         groupby_aggs: Union[str, bool] = "auto",
-        cat_ctr_rsfc: Union[str, bool] = "auto",
+        cat_ctr_rsfc: Union[str, bool] = False,
     ):
         if task not in ("binary", "regression", "multiclass"):
             raise ValueError(f"task must be 'binary', 'regression', or 'multiclass', got {task!r}")
@@ -2287,6 +2287,15 @@ class DiverseEnsemble:
             (self.cat_ctr_rsfc is True and 2 <= self.num_class_ <= 64)
             or (self.cat_ctr_rsfc == "auto" and 2 < self.num_class_ <= 12)
         )
+        # Skip automatic k-way RSFC on rare-positive high-dimensional mixed tables (matching auto CatCTR's
+        # 1-way guard against rare-cell target-encoding overfitting).
+        rsfc_rare_mixed = (
+            self.task == "binary"
+            and self.minority_rate_ is not None
+            and self.minority_rate_ < 0.05
+            and n_orig_num >= 10
+        )
+        rsfc_discrete_num_cols = sorted(promoted_set)
         use_rsfc = (
             rsfc_task_ok
             and not _is_scipy_spmatrix(X)
@@ -2296,25 +2305,34 @@ class DiverseEnsemble:
                     self.cat_ctr_rsfc == "auto"
                     and self.cat_ctr is not False
                     and self.specs_input is None
+                    and not rsfc_rare_mixed
                     and n_rows >= 250
                     and (self._n_raw_features or 0) <= 250
+                    and (len(cat_indices) + len(rsfc_discrete_num_cols)) >= 3
                 )
             )
         )
         if use_cat_ctr or use_rsfc:
             t_ctr = time.perf_counter()
-            eff_max_rsfc = (12 if self.preset in ("standard", "automl") else 8) if use_rsfc else 0
-            eff_rsfc_gain = max(0.015, 0.45 / float(np.sqrt(max(n_rows, 1)))) if self.cat_ctr_rsfc == "auto" else 0.015
-            eff_cat_cols = ctr_cat_indices if use_cat_ctr else []
-            eff_cat_set = set(eff_cat_cols)
+            eff_max_rsfc = (6 if self.preset in ("standard", "automl") else 4) if use_rsfc else 0
+            eff_rsfc_gain = max(0.025, 0.75 / float(np.sqrt(max(n_rows, 1))))
+            eff_cat_cols = ctr_cat_indices if use_cat_ctr else cat_indices
+            eff_max_order: Union[int, str] = self.cat_ctr_max_order if use_cat_ctr else 0
             if use_rsfc and self._n_raw_features is not None:
-                # Include all remaining raw columns (numeric + any low-card categoricals not in eff_cat_cols;
-                # small non-negative integer codes are kept unbinned natively inside C++ RSFC).
-                rsfc_num_cols = [j for j in range(self._n_raw_features) if j not in eff_cat_set]
+                if self.cat_ctr_rsfc is True:
+                    # Explicit opt-in includes all true numeric + promoted binary columns (quantile-binned
+                    # continuous columns require super-additive CV gain in C++). Unordered multi-level
+                    # categoricals always stay in eff_cat_cols so they are hashed by exact category code.
+                    rsfc_num_cols = [j for j in range(self._n_raw_features) if j not in cat_set]
+                else:
+                    # Auto mode restricts RSFC to unordered categoricals + promoted binary 0/1 flags,
+                    # avoiding coarse 4-bin quantization on continuous features and keeping all-numeric
+                    # saved models backward-compatible with pre-v1.5 loaders.
+                    rsfc_num_cols = rsfc_discrete_num_cols
             else:
                 rsfc_num_cols = []
             ctr_pool = CatCTRPool(
-                max_order=self.cat_ctr_max_order,
+                max_order=eff_max_order,
                 max_pairs=self.cat_ctr_max_pairs,
                 priors=self.cat_ctr_priors,
                 seed=self.seed,
@@ -3661,7 +3679,7 @@ class DiverseEnsemble:
         state.setdefault("_promoted_binary_cat_vocabs", {})
         state.setdefault("feature_interactions", "auto")
         state.setdefault("groupby_aggs", "auto")
-        state.setdefault("cat_ctr_rsfc", "auto")
+        state.setdefault("cat_ctr_rsfc", False)
         state.setdefault("feature_pool_", None)
         state.setdefault("feature_pool_applied_", False)
         state.setdefault("_linear_clip_bounds_", None)

@@ -84,7 +84,7 @@ def test_cat_ctr_v3_rsfc_continuous_quantiles_fold_clean_and_multiclass(device_t
         pytest.skip("CUDA tests run under TASK=cuda")
 
     rng = np.random.default_rng(1502)
-    n = 800
+    n = 1200
     # 4 continuous numerics where sign(x0 * x1 * x2) drives a 3-way non-linear target!
     X = rng.normal(size=(n, 4)).astype(np.float64)
     prod3 = X[:, 0] * X[:, 1] * X[:, 2]
@@ -92,29 +92,64 @@ def test_cat_ctr_v3_rsfc_continuous_quantiles_fold_clean_and_multiclass(device_t
     fids = (np.arange(n) % 4).astype(np.uint8)
 
     pool_a = flc.CatCTRPool(max_rsfc_specs=4, rsfc_min_gain=0.05, priors=(10.0,), seed=7)
-    out_a = pool_a.fit_transform(X, y_reg, categorical_cols=[], fold_ids=fids, copy_orig=False, dtype=np.float32)
+    pool_a.fit_transform(X, y_reg, categorical_cols=[], fold_ids=fids, copy_orig=False, dtype=np.float32)
     assert pool_a.is_fitted_ is True
     assert pool_a.num_rsfc_specs_ >= 1
 
-    # Fold-clean OOF test: perturb fold-0 labels AND fold-0 features (leaving row 0 untouched) -> row 0 OOF is unchanged!
-    X_mut = X.copy()
-    y_mut = y_reg.copy()
-    other_f0 = (fids == 0) & (np.arange(n) != 0)
-    X_mut[other_f0, 0] += 25.0
-    y_mut[other_f0] = 100.0
-    pool_b = flc.CatCTRPool(max_rsfc_specs=4, rsfc_min_gain=0.05, priors=(10.0,), seed=7)
-    out_b = pool_b.fit_transform(X_mut, y_mut, categorical_cols=[], fold_ids=fids, copy_orig=False, dtype=np.float32)
-    assert pool_b.num_specs_ == pool_a.num_specs_
-    # If the exact same spec set was selected, row 0's OOF values must match bit-for-bit!
-    if "rsfc_spec_cols=" in pool_a.to_string():
-        s_a = [ln for ln in pool_a.to_string().splitlines() if ln.startswith("rsfc_spec_cols=")][0]
-        s_b = [ln for ln in pool_b.to_string().splitlines() if ln.startswith("rsfc_spec_cols=")][0]
-        if s_a == s_b:
-            np.testing.assert_allclose(out_a[0], out_b[0], rtol=1e-6, atol=1e-6)
+    # Unconditional fold-clean OOF test on exactly 3 columns (only 1 possible 3-way subset: [0, 1, 2]):
+    # 1) Perturb fold-0 continuous features + labels (leaving row 0 untouched) -> row 0 OOF matches bit-for-bit!
+    #    Use rsfc_min_gain=0.0 so the single 3-column subset (0, 1, 2) is pinned even under huge fold-0 shifts.
+    X3 = X[:, :3].copy()
+    pool_3a = flc.CatCTRPool(max_rsfc_specs=4, rsfc_min_gain=0.0, priors=(10.0,), seed=7)
+    out_3a = pool_3a.fit_transform(X3, y_reg, categorical_cols=[], fold_ids=fids, copy_orig=False, dtype=np.float32)
+    assert pool_3a.num_rsfc_specs_ == 1
+    assert "rsfc_spec_cols=0 1 2\n" in pool_3a.to_string()
 
-    # Exact float64 vs float32 transform parity!
+    X3_mut = X3.copy()
+    y3_mut = y_reg.copy()
+    other_f0 = (fids == 0) & (np.arange(n) != 0)
+    X3_mut[other_f0, 0] += 25.0
+    y3_mut[other_f0] = -3.0 * y3_mut[other_f0]
+    pool_3b = flc.CatCTRPool(max_rsfc_specs=4, rsfc_min_gain=0.0, priors=(10.0,), seed=7)
+    out_3b = pool_3b.fit_transform(
+        X3_mut, y3_mut, categorical_cols=[], fold_ids=fids, copy_orig=False, dtype=np.float32
+    )
+    assert pool_3b.num_rsfc_specs_ == 1
+    assert "rsfc_spec_cols=0 1 2\n" in pool_3b.to_string()
+    np.testing.assert_array_equal(out_3a[0], out_3b[0])
+
+    # 2) Discrete-to-binned transition inside fold 0 (8 distinct integers -> 9th level in fold 0):
+    #    fold-0 complement is identical, so untouched row 0 OOF must remain bit-for-bit identical!
+    X_disc = np.column_stack(
+        [
+            rng.integers(0, 8, size=n).astype(np.float64),
+            rng.integers(0, 2, size=n).astype(np.float64),
+            rng.integers(0, 2, size=n).astype(np.float64),
+        ]
+    )
+    y_disc = (((X_disc[:, 0].astype(int) & 1) ^ X_disc[:, 1].astype(int) ^ X_disc[:, 2].astype(int)) == 1).astype(
+        np.float64
+    )
+    p_da = flc.CatCTRPool(max_rsfc_specs=4, rsfc_min_gain=0.05, priors=(10.0,), seed=11)
+    out_da = p_da.fit_transform(X_disc, y_disc, categorical_cols=[], fold_ids=fids, copy_orig=False, dtype=np.float32)
+    assert p_da.num_rsfc_specs_ == 1
+    X_disc_mut = X_disc.copy()
+    # Introduce a 9th integer level exclusively on another row in fold 0!
+    f0_other_idx = np.where((fids == 0) & (np.arange(n) != 0))[0][0]
+    X_disc_mut[f0_other_idx, 0] = 8.0
+    p_db = flc.CatCTRPool(max_rsfc_specs=4, rsfc_min_gain=0.05, priors=(10.0,), seed=11)
+    out_db = p_db.fit_transform(
+        X_disc_mut, y_disc, categorical_cols=[], fold_ids=fids, copy_orig=False, dtype=np.float32
+    )
+    assert p_db.num_rsfc_specs_ == 1
+    np.testing.assert_array_equal(out_da[0], out_db[0])
+
+    # Exact float64 vs float32 transform parity (including inf/-inf/NaN)!
     X_te = rng.normal(size=(30, 4)).astype(np.float64)
     X_te[0, 1] = np.nan
+    X_te[1, 0] = np.inf
+    X_te[2, 2] = -np.inf
+    X_te[3, 0] = 1e300  # overflows float32 -> inf -> missing code 0 on both float64 & float32!
     np.testing.assert_array_equal(
         pool_a.transform(X_te, copy_orig=False, dtype=np.float32),
         pool_a.transform(X_te.astype(np.float32), copy_orig=False, dtype=np.float32),
@@ -130,7 +165,7 @@ def test_cat_ctr_v3_rsfc_continuous_quantiles_fold_clean_and_multiclass(device_t
             "x2": X[:, 2].astype(np.float32),
         }
     )
-    y_mc = np.where(prod3 > 0.3, 2, np.where(prod3 < -0.3, 0, 1)).astype(np.int32)
+    y_mc = np.where(prod3 > 0.05, 2, np.where(prod3 < -0.05, 0, 1)).astype(np.int32)
     ens = flc.DiverseEnsemble(
         task="multiclass",
         num_class=3,
@@ -146,15 +181,15 @@ def test_cat_ctr_v3_rsfc_continuous_quantiles_fold_clean_and_multiclass(device_t
         base_params={"num_threads": 2} if device_type == "cpu" else {},
         device_type=device_type,
         seed=9,
-    ).fit(df.iloc[:650], y_mc[:650])
+    ).fit(df.iloc[:1000], y_mc[:1000])
     assert ens.cat_ctr_applied_ is True
     assert ens.cat_ctr_pool_ is not None
     assert ens.cat_ctr_pool_.num_rsfc_specs_ >= 1
     bst = ens.to_booster()
-    p_cpu = bst.predict(df.iloc[650:], device="cpu")
-    np.testing.assert_allclose(ens.predict(df.iloc[650:]), p_cpu, rtol=1e-4, atol=1e-4)
+    p_cpu = bst.predict(df.iloc[1000:], device="cpu")
+    np.testing.assert_allclose(ens.predict(df.iloc[1000:]), p_cpu, rtol=1e-4, atol=1e-4)
     if device_type == "cuda":
-        np.testing.assert_allclose(bst.predict(df.iloc[650:], device="cuda"), p_cpu, rtol=1e-4, atol=1e-4)
+        np.testing.assert_allclose(bst.predict(df.iloc[1000:], device="cuda"), p_cpu, rtol=1e-4, atol=1e-4)
 
 
 def test_cat_ctr_v3_pure_noise_returns_unfitted_and_validation_rejects_malformed():
@@ -174,7 +209,7 @@ def test_cat_ctr_v3_pure_noise_returns_unfitted_and_validation_rejects_malformed
     assert "version=1\n" in p_v1.to_string()
     assert p_v1.num_rsfc_specs_ == 0
 
-    # Malformed v3 text (missing rsfc_spec_cols) must raise FalcataError.
+    # Malformed v3 text (missing rsfc_spec_cols, empty global_priors=, or zero RSFC specs) must raise FalcataError.
     bad_v3 = (
         "cat_ctr_pool:\nversion=3\nnum_raw_features=3\nnum_specs=1\nnum_targets=1\n"
         "global_priors=0.5\npriors=10\nspec_col0=-1\nspec_col1=-1\n"
@@ -183,3 +218,161 @@ def test_cat_ctr_v3_pure_noise_returns_unfitted_and_validation_rejects_malformed
     )
     with pytest.raises(flc.basic.FalcataError, match="missing required v3"):
         flc.CatCTRPool.from_string(bad_v3)
+
+    bad_empty_gp = (
+        "cat_ctr_pool:\nversion=3\nnum_raw_features=3\nnum_specs=1\nnum_targets=1\n"
+        "global_priors=\npriors=10\nspec_col0=-1\nspec_col1=-1\n"
+        "rsfc_spec_offsets=0 2\nrsfc_spec_cols=0 1\ncol_bin_offsets=0 0 0 0\ncol_bin_edges=\n"
+        "table_offsets=0 0\ntable_keys=\ntable_counts=\ntable_sums=\nend of cat_ctr_pool\n"
+    )
+    with pytest.raises(flc.basic.FalcataError, match="global_priors size"):
+        flc.CatCTRPool.from_string(bad_empty_gp)
+
+    bad_no_rsfc_v3 = (
+        "cat_ctr_pool:\nversion=3\nnum_raw_features=3\nnum_specs=1\nnum_targets=1\n"
+        "global_priors=0.5\npriors=10\nspec_col0=0\nspec_col1=-1\n"
+        "rsfc_spec_offsets=0 0\nrsfc_spec_cols=\ncol_bin_offsets=0 0 0 0\ncol_bin_edges=\n"
+        "table_offsets=0 0\ntable_keys=\ntable_counts=\ntable_sums=\nend of cat_ctr_pool\n"
+    )
+    with pytest.raises(flc.basic.FalcataError, match="at least one non-empty RSFC spec"):
+        flc.CatCTRPool.from_string(bad_no_rsfc_v3)
+
+    # Verify v2 multiclass pool without RSFC still serializes as version=2 and round-trips cleanly.
+    p_v2 = flc.CatCTRPool(max_order=1, max_rsfc_specs=0)
+    p_v2.fit_transform(X_cat, rng.integers(0, 3, size=200), categorical_cols=[0], num_classes=3)
+    txt_v2 = p_v2.to_string()
+    assert "version=2\n" in txt_v2
+    assert flc.CatCTRPool.from_string(txt_v2).to_string() == txt_v2
+
+    # Unfitted pool clears metadata cleanly.
+    assert p_none.categorical_cols_ == []
+    assert p_none._pandas_categorical is None
+    assert p_none._input_columns is None
+
+
+@pytest.mark.parametrize("device_type", ["cpu", "cuda"])
+def test_cat_ctr_v3_rsfc_ots_zero_weight_cat_vocab_and_3stage_composition(device_type):
+    """Test RSFC-only OTS, zero-weight invariance, unordered pandas category invariance, and full 3-stage composition."""
+    if device_type == "cuda" and os.environ.get("TASK", "") != "cuda":
+        pytest.skip("CUDA tests run under TASK=cuda")
+
+    rng = np.random.default_rng(1504)
+    n = 600
+    # 1) RSFC-only OTS (fold_ids=None) + alternating label resilience + zero-weight row exclusion.
+    X3 = rng.normal(size=(n, 3)).astype(np.float64)
+    y_xor = (X3[:, 0] * X3[:, 1] * X3[:, 2] > 0.0).astype(np.float64)
+    # Sort rows so labels strictly alternate 0, 1, 0, 1, ...
+    pos_idx = np.where(y_xor == 1.0)[0]
+    neg_idx = np.where(y_xor == 0.0)[0]
+    m_pair = min(len(pos_idx), len(neg_idx))
+    alt_idx = np.empty(2 * m_pair, dtype=int)
+    alt_idx[0::2] = neg_idx[:m_pair]
+    alt_idx[1::2] = pos_idx[:m_pair]
+    X_alt = X3[alt_idx]
+    y_alt = y_xor[alt_idx]
+    p_ots = flc.CatCTRPool(max_rsfc_specs=4, rsfc_min_gain=0.05, priors=(10.0,), seed=3)
+    out_ots = p_ots.fit_transform(X_alt, y_alt, categorical_cols=[], fold_ids=None, copy_orig=False)
+    assert p_ots.is_fitted_ is True
+    assert p_ots.num_rsfc_specs_ == 1
+    assert np.all(np.isfinite(out_ots))
+
+    # Zero-weight extreme outlier rows must not alter fitted quantile bin edges!
+    X_zw = np.vstack([X_alt, np.full((80, 3), 1e6)])
+    y_zw = np.concatenate([y_alt, np.ones(80)])
+    w_zw = np.concatenate([np.ones(len(y_alt)), np.zeros(80)])
+    p_zw = flc.CatCTRPool(max_rsfc_specs=4, rsfc_min_gain=0.05, priors=(10.0,), seed=3)
+    p_zw.fit_transform(X_zw, y_zw, categorical_cols=[], sample_weight=w_zw, fold_ids=None, copy_orig=False)
+    edges_a = [ln for ln in p_ots.to_string().splitlines() if ln.startswith("col_bin_edges=")][0]
+    edges_b = [ln for ln in p_zw.to_string().splitlines() if ln.startswith("col_bin_edges=")][0]
+    assert edges_a == edges_b
+
+    # 2) RSFC-only unordered categorical hashing (max_order=0) preserves categorical semantics (no quantile binning)
+    #    even for 10-level unordered categoricals when standard CatCTR is disabled.
+    c0 = rng.integers(0, 10, size=n)
+    c1 = rng.integers(0, 3, size=n)
+    c2 = rng.integers(0, 3, size=n)
+    y_cat = (((c0 % 2) ^ (c1 % 2) ^ (c2 % 2)) == 1).astype(np.float64)
+    cats_a = [f"v{i}" for i in range(10)]
+    cats_b = list(reversed(cats_a))
+    df_a = pd.DataFrame(
+        {
+            "c0": pd.Categorical([f"v{v}" for v in c0], categories=cats_a),
+            "c1": pd.Categorical([f"a{v}" for v in c1]),
+            "c2": pd.Categorical([f"b{v}" for v in c2]),
+        }
+    )
+    df_b = df_a.copy()
+    df_b["c0"] = df_b["c0"].cat.reorder_categories(cats_b)
+    p_ca = flc.CatCTRPool(max_order=0, max_rsfc_specs=4, rsfc_min_gain=0.05, priors=(10.0,), seed=5)
+    p_cb = flc.CatCTRPool(max_order=0, max_rsfc_specs=4, rsfc_min_gain=0.05, priors=(10.0,), seed=5)
+    out_ca = p_ca.fit_transform(df_a, y_cat, fold_ids=(np.arange(n) % 4).astype(np.uint8), copy_orig=False)
+    out_cb = p_cb.fit_transform(df_b, y_cat, fold_ids=(np.arange(n) % 4).astype(np.uint8), copy_orig=False)
+    assert p_ca.num_rsfc_specs_ == 1
+    assert p_ca.num_specs_ == 1  # Zero 1-way/2-way specs!
+    assert "col_bin_edges=\n" in p_ca.to_string()  # Unordered categorical was NOT quantile-binned!
+    np.testing.assert_allclose(out_ca.to_numpy(), out_cb.to_numpy(), rtol=1e-6, atol=1e-6)
+
+    # 3) Full 3-stage pipeline composition: CatCTR v3 (RSFC) + FeaturePool v2 + ObliquePool + linear_tree +
+    #    pickle + lossless compression + CPU/CUDA parity!
+    df_comp = pd.DataFrame(
+        {
+            "b0": rng.integers(0, 2, size=n).astype(np.float32),
+            "b1": rng.integers(0, 2, size=n).astype(np.float32),
+            "b2": rng.integers(0, 2, size=n).astype(np.float32),
+            "x0": X3[:, 0].astype(np.float32),
+            "x1": X3[:, 1].astype(np.float32),
+            "x2": (X3[:, 0] - X3[:, 1] + rng.normal(scale=0.1, size=n)).astype(np.float32),
+        }
+    )
+    y_comp = ((df_comp["b0"].astype(int) ^ df_comp["b1"].astype(int) ^ df_comp["b2"].astype(int)) == 1).astype(
+        np.float32
+    )
+    ens = flc.DiverseEnsemble(
+        task="binary",
+        preset="fast",
+        nfold=3,
+        cat_ctr_rsfc=True,
+        feature_interactions=True,
+        groupby_aggs=False,
+        include_oblique=True,
+        include_linear_trees=True,
+        num_boost_round=15,
+        early_stopping_rounds=0,
+        base_params={"num_threads": 2} if device_type == "cpu" else {},
+        device_type=device_type,
+        seed=17,
+    ).fit(df_comp.iloc[:500], y_comp[:500])
+    assert ens.cat_ctr_applied_ is True
+    assert ens.cat_ctr_pool_ is not None
+    assert ens.cat_ctr_pool_.num_rsfc_specs_ >= 1
+    X_te_df = df_comp.iloc[500:]
+    p_ens = ens.predict(X_te_df)
+    p_ens_pk = pickle.loads(pickle.dumps(ens)).predict(X_te_df)
+    np.testing.assert_allclose(p_ens_pk, p_ens, rtol=1e-5, atol=1e-5)
+
+    # Single-Booster export + lossless compression + CPU/CUDA parity across all 3 embedded pools.
+    ens_bst = flc.DiverseEnsemble(
+        task="binary",
+        preset="fast",
+        nfold=3,
+        cat_ctr_rsfc=True,
+        feature_interactions=True,
+        groupby_aggs=False,
+        include_oblique=True,
+        include_linear_trees=False,
+        num_boost_round=15,
+        early_stopping_rounds=0,
+        base_params={"num_threads": 2} if device_type == "cpu" else {},
+        device_type=device_type,
+        seed=17,
+    ).fit(df_comp.iloc[:500], y_comp[:500])
+    assert ens_bst.cat_ctr_applied_ is True
+    bst = ens_bst.to_booster()
+    p_cpu = bst.predict(X_te_df, device="cpu")
+    np.testing.assert_allclose(ens_bst.predict(X_te_df), p_cpu, rtol=1e-4, atol=1e-4)
+    p_pk = pickle.loads(pickle.dumps(bst)).predict(X_te_df, device="cpu")
+    np.testing.assert_allclose(p_pk, p_cpu, rtol=1e-5, atol=1e-5)
+    bst_c = bst.compress("lossless-encoding")
+    np.testing.assert_allclose(bst_c.predict(X_te_df, device="cpu"), p_cpu, rtol=1e-4, atol=1e-4)
+    if device_type == "cuda":
+        np.testing.assert_allclose(bst.predict(X_te_df, device="cuda"), p_cpu, rtol=1e-4, atol=1e-4)
