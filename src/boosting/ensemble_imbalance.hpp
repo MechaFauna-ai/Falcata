@@ -308,6 +308,22 @@ std::string LinearEnsembleFamiliesJSON(const std::string& task,
                                        double na_rate,
                                        bool force);
 
+/*!
+ * \brief Unified JSON catalog with native small-N adaptive leaf/regularization scaling when
+ *        ``n_rows > 0`` and training fold size ``round(n_rows * (nfold - 1) / nfold) < 5000``.
+ */
+std::string DiverseEnsembleFamiliesAdaptiveJSON(const std::string& task,
+                                                const std::string& preset,
+                                                bool has_categoricals,
+                                                bool include_oblique,
+                                                bool include_imbalanced,
+                                                int64_t n_rows,
+                                                int nfold,
+                                                int64_t min_class_count,
+                                                int default_num_boost_round,
+                                                int default_early_stopping_rounds,
+                                                double na_rate = 0.0);
+
 }  // namespace Falcata
 
 #endif  // FALCATA_SRC_BOOSTING_ENSEMBLE_IMBALANCE_HPP_

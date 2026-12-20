@@ -2757,6 +2757,28 @@ FALCATA_C_EXPORT int FLC_EnsembleTrainFoldMembers(
     double* out_train_ms);
 
 /*!
+ * \brief Return the diverse ensemble family catalog as JSON with native small-N adaptive scaling.
+ *
+ * When ``n_rows > 0`` and training fold size ``round(n_rows * (nfold - 1) / nfold) < 5000``,
+ * scales ``min_data_in_leaf``, sets ``min_sum_hessian_in_leaf=1e-4``, bumps default GBDT boost rounds
+ * and early stopping patience, and appends ``gbdt_small_n_fine``.
+ */
+FALCATA_C_EXPORT int FLC_EnsembleDiverseFamiliesAdaptive(const char* task,
+                                                         const char* preset,
+                                                         int has_categoricals,
+                                                         int include_oblique,
+                                                         int include_imbalanced,
+                                                         double na_rate,
+                                                         int64_t n_rows,
+                                                         int nfold,
+                                                         int64_t min_class_count,
+                                                         int default_num_boost_round,
+                                                         int default_early_stopping_rounds,
+                                                         int64_t buffer_len,
+                                                         int64_t* out_len,
+                                                         char* out_str);
+
+/*!
  * \brief Compose ``num_arrays`` uint8 row-multiplicity vectors via saturating multiplication.
  *
  * Computes ``out[i] = min(255, prod_k arrays[k][i])`` in a single OpenMP pass.

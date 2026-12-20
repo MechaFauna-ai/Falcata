@@ -2822,6 +2822,37 @@ int FLC_EnsembleDiverseFamilies(const char* task,
                                        buffer_len, out_len, out_str);
 }
 
+int FLC_EnsembleDiverseFamiliesAdaptive(const char* task,
+                                        const char* preset,
+                                        int has_categoricals,
+                                        int include_oblique,
+                                        int include_imbalanced,
+                                        double na_rate,
+                                        int64_t n_rows,
+                                        int nfold,
+                                        int64_t min_class_count,
+                                        int default_num_boost_round,
+                                        int default_early_stopping_rounds,
+                                        int64_t buffer_len,
+                                        int64_t* out_len,
+                                        char* out_str) {
+  API_BEGIN();
+  CHECK_NOTNULL(task);
+  CHECK_NOTNULL(preset);
+  CHECK_NOTNULL(out_len);
+  if (!std::isfinite(na_rate) || na_rate < 0.0 || na_rate > 1.0) {
+    Log::Fatal("FLC_EnsembleDiverseFamiliesAdaptive: na_rate must be finite and in [0, 1], got %g", na_rate);
+  }
+  const std::string json = Falcata::DiverseEnsembleFamiliesAdaptiveJSON(
+      task, preset, has_categoricals != 0, include_oblique != 0, include_imbalanced != 0, n_rows, nfold,
+      min_class_count, default_num_boost_round, default_early_stopping_rounds, na_rate);
+  *out_len = static_cast<int64_t>(json.size()) + 1;
+  if (*out_len <= buffer_len && out_str != nullptr) {
+    std::memcpy(out_str, json.c_str(), static_cast<size_t>(*out_len));
+  }
+  API_END();
+}
+
 int FLC_ComposeRowMult(int num_arrays,
                        const uint8_t* const* arrays,
                        int64_t num_data,
