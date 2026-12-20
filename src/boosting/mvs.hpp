@@ -110,23 +110,42 @@ class MVSStrategy : public SampleStrategy {
     const double lambda =
         (config_->mvs_reg >= 0.0) ? config_->mvs_reg : std::max(sum_g2 / std::max(sum_h2, 1e-12), 1e-6);
 
+    const int nthreads = std::max(1, OMP_NUM_THREADS());
+    std::vector<double> tls_min_pos(static_cast<size_t>(nthreads), 1e300);
+    std::vector<double> tls_max(static_cast<size_t>(nthreads), 0.0);
+    #pragma omp parallel num_threads(nthreads)
+    {
+      const int tid = omp_get_thread_num();
+      double local_min_pos = 1e300;
+      double local_max = 0.0;
+      #pragma omp for schedule(static)
+      for (data_size_t i = 0; i < num_data_; ++i) {
+        double w2 = 0.0;
+        for (int k = 0; k < num_planes; ++k) {
+          const size_t idx = static_cast<size_t>(k) * static_cast<size_t>(num_data_) + static_cast<size_t>(i);
+          const double g = static_cast<double>(gradients[idx]);
+          const double h = static_cast<double>(hessians[idx]);
+          w2 += g * g + lambda * h * h;
+        }
+        const double w = std::sqrt(w2);
+        if (w > 0.0 && w < local_min_pos) {
+          local_min_pos = w;
+        }
+        if (w > local_max) {
+          local_max = w;
+        }
+      }
+      tls_min_pos[static_cast<size_t>(tid)] = local_min_pos;
+      tls_max[static_cast<size_t>(tid)] = local_max;
+    }
     double w_min_pos = 1e300;
     double w_max = 0.0;
-    #pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(static) reduction(min:w_min_pos) reduction(max:w_max)
-    for (data_size_t i = 0; i < num_data_; ++i) {
-      double w2 = 0.0;
-      for (int k = 0; k < num_planes; ++k) {
-        const size_t idx = static_cast<size_t>(k) * static_cast<size_t>(num_data_) + static_cast<size_t>(i);
-        const double g = static_cast<double>(gradients[idx]);
-        const double h = static_cast<double>(hessians[idx]);
-        w2 += g * g + lambda * h * h;
+    for (int t = 0; t < nthreads; ++t) {
+      if (tls_min_pos[static_cast<size_t>(t)] < w_min_pos) {
+        w_min_pos = tls_min_pos[static_cast<size_t>(t)];
       }
-      const double w = std::sqrt(w2);
-      if (w > 0.0 && w < w_min_pos) {
-        w_min_pos = w;
-      }
-      if (w > w_max) {
-        w_max = w;
+      if (tls_max[static_cast<size_t>(t)] > w_max) {
+        w_max = tls_max[static_cast<size_t>(t)];
       }
     }
 
@@ -139,7 +158,6 @@ class MVSStrategy : public SampleStrategy {
       const double inv_log_w = static_cast<double>(kMvsHistBins - 1) / (log_max - log_min);
       const double exp_log_min = std::exp(log_min);
 
-      const int nthreads = std::max(1, OMP_NUM_THREADS());
       std::vector<uint64_t> tls_cnt(static_cast<size_t>(nthreads) * static_cast<size_t>(kMvsHistBins + 1), 0);
       std::vector<double> tls_sum(static_cast<size_t>(nthreads) * static_cast<size_t>(kMvsHistBins + 1), 0.0);
 
