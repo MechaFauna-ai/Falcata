@@ -3077,6 +3077,51 @@ int FLC_EnsembleTrainCUDA(
       out_stats_ints, out_stats_doubles);
 }
 
+int FLC_EnsembleMergeBoostersWithClassIntercepts(
+    const BoosterHandle* member_handles,
+    int num_members,
+    const double* weights,
+    const int* num_iterations,
+    int strided_members,
+    const double* class_intercepts,
+    int num_class_intercepts,
+    BoosterHandle* out_booster) {
+  API_BEGIN();
+  using Falcata::GBDT;
+  CHECK_NOTNULL(member_handles);
+  CHECK_GT(num_members, 0);
+  CHECK_NOTNULL(out_booster);
+  if (strided_members != 0 && num_class_intercepts > 0) {
+    Log::Fatal("FLC_EnsembleMergeBoostersWithClassIntercepts: class_intercepts requires strided_members == 0.");
+  }
+  std::vector<const GBDT*> gbdts(static_cast<size_t>(num_members), nullptr);
+  std::vector<double> w(static_cast<size_t>(num_members), 1.0 / static_cast<double>(num_members));
+  std::vector<int> niters;
+  if (num_iterations != nullptr) {
+    niters.assign(num_iterations, num_iterations + num_members);
+  }
+  std::vector<double> cb;
+  if (num_class_intercepts > 0) {
+    CHECK_NOTNULL(class_intercepts);
+    cb.assign(class_intercepts, class_intercepts + num_class_intercepts);
+  }
+  for (int k = 0; k < num_members; ++k) {
+    CHECK_NOTNULL(member_handles[k]);
+    const Booster* b = reinterpret_cast<const Booster*>(member_handles[k]);
+    const GBDT* g = dynamic_cast<const GBDT*>(b->GetBoosting());
+    CHECK_NOTNULL(g);
+    gbdts[static_cast<size_t>(k)] = g;
+    if (weights != nullptr) {
+      w[static_cast<size_t>(k)] = weights[k];
+    }
+  }
+  std::unique_ptr<GBDT> merged =
+      GBDT::BuildMergedEnsemble(gbdts, w, strided_members != 0, niters, 0.0, cb);
+  auto out = std::unique_ptr<Booster>(new Booster(std::move(merged)));
+  *out_booster = out.release();
+  API_END();
+}
+
 int FLC_EnsembleMergeBoostersWithIntercept(
     const BoosterHandle* member_handles,
     int num_members,
@@ -3473,6 +3518,33 @@ int FLC_SelectEnsembleWeightsCV(
       X, y, sample_weight, fold_ids, n_rows, n_models, solver_kind, eval_space,
       alphas, num_alphas, fit_intercept != 0, max_iter, tol, num_threads,
       out_weights, out_intercept, out_best_alpha, out_cv_loss);
+  API_END();
+}
+
+int FLC_SelectMulticlassEnsembleWeightsCV(
+    const double* X,
+    const double* y,
+    const double* sample_weight,
+    const uint8_t* fold_ids,
+    int64_t n_rows,
+    int n_models,
+    int n_classes,
+    int simplex,
+    const double* alphas,
+    int num_alphas,
+    int fit_intercept,
+    int max_iter,
+    double tol,
+    int num_threads,
+    double* out_weights,
+    double* out_class_intercepts,
+    double* out_best_alpha,
+    double* out_cv_loss) {
+  API_BEGIN();
+  Falcata::SelectMulticlassEnsembleWeightsCV(
+      X, y, sample_weight, fold_ids, n_rows, n_models, n_classes, simplex != 0,
+      alphas, num_alphas, fit_intercept != 0, max_iter, tol, num_threads,
+      out_weights, out_class_intercepts, out_best_alpha, out_cv_loss);
   API_END();
 }
 

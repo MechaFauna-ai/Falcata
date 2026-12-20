@@ -2305,6 +2305,558 @@ inline void OptimizeBinaryThreshold(const double* scores,
   if (out_recall != nullptr) *out_recall = best_rec;
 }
 
+namespace detail {
+
+/*!
+ * \brief Core Projected Active-Set Newton multinomial logistic ensemble solver operating over
+ *        rows [0, skip_start) U [skip_end, n_rows) for contiguous (N, M, C) raw logits.
+ */
+inline void FitMulticlassNonNegativeLogisticCore(
+    const double* X,
+    const int* y_cls,
+    const double* sample_weight,
+    int64_t n_rows,
+    int64_t skip_start,
+    int64_t skip_end,
+    double sum_w,
+    int n_models,
+    int n_classes,
+    double alpha,
+    bool fit_intercept,
+    bool simplex,
+    int max_iter,
+    double tol,
+    int nthreads,
+    const double* init_w,
+    const double* init_b,
+    double* out_weights,
+    double* out_class_intercepts) {
+  const size_t M = static_cast<size_t>(n_models);
+  const size_t C = static_cast<size_t>(n_classes);
+  const size_t row_stride = M * C;
+  const double w0_target = 1.0 / static_cast<double>(M);
+  const double alpha_b = std::max(alpha, 1e-4);
+
+  std::vector<double> w(M, w0_target);
+  std::vector<double> b(C, 0.0);
+  if (init_w != nullptr) {
+    for (size_t m = 0; m < M; ++m) w[m] = std::max(0.0, init_w[m]);
+    if (simplex) ProjectSimplex(&w);
+  }
+  if (fit_intercept && init_b != nullptr) {
+    double b_mean = 0.0;
+    for (size_t c = 0; c < C; ++c) {
+      b[c] = init_b[c];
+      b_mean += b[c];
+    }
+    b_mean /= static_cast<double>(C);
+    for (size_t c = 0; c < C; ++c) b[c] -= b_mean;
+  }
+
+  const int eff_threads = (n_rows >= 2048 && nthreads > 1) ? nthreads : 1;
+  const double inv_w = 1.0 / sum_w;
+
+  auto eval_obj = [&](const std::vector<double>& cw, const std::vector<double>& cb) -> double {
+    double sl = 0.0;
+    // MSVC (C2326) rejects a captured local in the clauses of a parallel region
+    // with a reduction inside a lambda; use a lambda-local copy.
+    const int lt = eff_threads;
+    #pragma omp parallel num_threads(lt) reduction(+:sl)
+    {
+      std::vector<double> z(C);
+      #pragma omp for schedule(static)
+      for (int64_t i = 0; i < n_rows; ++i) {
+        if (i >= skip_start && i < skip_end) continue;
+        const double wi = (sample_weight != nullptr) ? sample_weight[i] : 1.0;
+        if (wi == 0.0) continue;
+        const double* row = X + static_cast<size_t>(i) * row_stride;
+        double max_z = -std::numeric_limits<double>::infinity();
+        for (size_t c = 0; c < C; ++c) {
+          double acc = fit_intercept ? cb[c] : 0.0;
+          for (size_t m = 0; m < M; ++m) {
+            if (cw[m] != 0.0) acc += cw[m] * row[m * C + c];
+          }
+          z[c] = acc;
+          if (acc > max_z) max_z = acc;
+        }
+        double sum_exp = 0.0;
+        for (size_t c = 0; c < C; ++c) sum_exp += std::exp(z[c] - max_z);
+        sl += wi * ((max_z - z[static_cast<size_t>(y_cls[i])]) + std::log(sum_exp));
+      }
+    }
+    double loss = sl * inv_w;
+    double reg_w = 0.0;
+    for (size_t m = 0; m < M; ++m) {
+      const double d = cw[m] - w0_target;
+      reg_w += d * d;
+    }
+    loss += 0.5 * alpha * reg_w;
+    if (fit_intercept) {
+      double reg_b = 0.0;
+      for (size_t c = 0; c < C; ++c) reg_b += cb[c] * cb[c];
+      loss += 0.5 * alpha_b * reg_b;
+    }
+    return loss;
+  };
+
+  double cur_obj = eval_obj(w, b);
+  std::vector<std::vector<double>> t_gw(static_cast<size_t>(eff_threads), std::vector<double>(M, 0.0));
+  std::vector<std::vector<double>> t_H(static_cast<size_t>(eff_threads), std::vector<double>(M * M, 0.0));
+  std::vector<std::vector<double>> t_gb(static_cast<size_t>(eff_threads), std::vector<double>(C, 0.0));
+  std::vector<std::vector<double>> t_Hb(static_cast<size_t>(eff_threads), std::vector<double>(C, 0.0));
+  std::vector<double> gw(M), H(M * M), gb(C), Hb(C);
+  std::vector<double> dw(M), db(C), w_try(M), b_try(C);
+
+  for (int it = 0; it < max_iter; ++it) {
+    for (int t = 0; t < eff_threads; ++t) {
+      std::fill(t_gw[static_cast<size_t>(t)].begin(), t_gw[static_cast<size_t>(t)].end(), 0.0);
+      std::fill(t_H[static_cast<size_t>(t)].begin(), t_H[static_cast<size_t>(t)].end(), 0.0);
+      if (fit_intercept) {
+        std::fill(t_gb[static_cast<size_t>(t)].begin(), t_gb[static_cast<size_t>(t)].end(), 0.0);
+        std::fill(t_Hb[static_cast<size_t>(t)].begin(), t_Hb[static_cast<size_t>(t)].end(), 0.0);
+      }
+    }
+    #pragma omp parallel num_threads(eff_threads)
+    {
+      const int tid = omp_get_thread_num();
+      double* lgw = t_gw[static_cast<size_t>(tid)].data();
+      double* lH = t_H[static_cast<size_t>(tid)].data();
+      double* lgb = fit_intercept ? t_gb[static_cast<size_t>(tid)].data() : nullptr;
+      double* lHb = fit_intercept ? t_Hb[static_cast<size_t>(tid)].data() : nullptr;
+      std::vector<double> z(C), p(C), mu(M), dx(M);
+      #pragma omp for schedule(static)
+      for (int64_t i = 0; i < n_rows; ++i) {
+        if (i >= skip_start && i < skip_end) continue;
+        const double wi = (sample_weight != nullptr) ? sample_weight[i] : 1.0;
+        if (wi == 0.0) continue;
+        const double* row = X + static_cast<size_t>(i) * row_stride;
+        double max_z = -std::numeric_limits<double>::infinity();
+        for (size_t c = 0; c < C; ++c) {
+          double acc = fit_intercept ? b[c] : 0.0;
+          for (size_t m = 0; m < M; ++m) {
+            if (w[m] != 0.0) acc += w[m] * row[m * C + c];
+          }
+          z[c] = acc;
+          if (acc > max_z) max_z = acc;
+        }
+        double sum_exp = 0.0;
+        for (size_t c = 0; c < C; ++c) {
+          p[c] = std::exp(z[c] - max_z);
+          sum_exp += p[c];
+        }
+        const double inv_se = 1.0 / sum_exp;
+        for (size_t c = 0; c < C; ++c) p[c] *= inv_se;
+
+        const size_t yc = static_cast<size_t>(y_cls[i]);
+        for (size_t m = 0; m < M; ++m) {
+          const double* rm = row + m * C;
+          double mum = 0.0;
+          for (size_t c = 0; c < C; ++c) mum += p[c] * rm[c];
+          mu[m] = mum;
+          lgw[m] += wi * (mum - rm[yc]);
+        }
+        for (size_t c = 0; c < C; ++c) {
+          const double pc = p[c];
+          if (fit_intercept) {
+            lgb[c] += wi * (pc - (c == yc ? 1.0 : 0.0));
+            lHb[c] += wi * pc * (1.0 - pc);
+          }
+          const double wpc = wi * pc;
+          for (size_t m = 0; m < M; ++m) dx[m] = row[m * C + c] - mu[m];
+          for (size_t m1 = 0; m1 < M; ++m1) {
+            const double v1 = wpc * dx[m1];
+            double* Hm1 = lH + m1 * M;
+            for (size_t m2 = m1; m2 < M; ++m2) {
+              Hm1[m2] += v1 * dx[m2];
+            }
+          }
+        }
+      }
+    }
+
+    std::fill(gw.begin(), gw.end(), 0.0);
+    std::fill(H.begin(), H.end(), 0.0);
+    if (fit_intercept) {
+      std::fill(gb.begin(), gb.end(), 0.0);
+      std::fill(Hb.begin(), Hb.end(), 0.0);
+    }
+    for (int t = 0; t < eff_threads; ++t) {
+      for (size_t m = 0; m < M; ++m) gw[m] += t_gw[static_cast<size_t>(t)][m];
+      for (size_t idx = 0; idx < M * M; ++idx) H[idx] += t_H[static_cast<size_t>(t)][idx];
+      if (fit_intercept) {
+        for (size_t c = 0; c < C; ++c) {
+          gb[c] += t_gb[static_cast<size_t>(t)][c];
+          Hb[c] += t_Hb[static_cast<size_t>(t)][c];
+        }
+      }
+    }
+    for (size_t m = 0; m < M; ++m) {
+      gw[m] = gw[m] * inv_w + alpha * (w[m] - w0_target);
+      for (size_t m2 = m; m2 < M; ++m2) {
+        const double v = H[m * M + m2] * inv_w;
+        H[m * M + m2] = v;
+        H[m2 * M + m] = v;
+      }
+      H[m * M + m] += alpha + 1e-6;
+    }
+    if (fit_intercept) {
+      for (size_t c = 0; c < C; ++c) {
+        gb[c] = gb[c] * inv_w + alpha_b * b[c];
+        Hb[c] = Hb[c] * inv_w + alpha_b + 1e-6;
+      }
+    }
+
+    std::fill(dw.begin(), dw.end(), 0.0);
+    if (!simplex) {
+      std::vector<size_t> free_idx;
+      free_idx.reserve(M);
+      for (size_t m = 0; m < M; ++m) {
+        if (w[m] > 0.0 || gw[m] < 0.0) free_idx.push_back(m);
+      }
+      const size_t F = free_idx.size();
+      if (F > 0) {
+        std::vector<double> Hf(F * F), rhs(F), sol(F);
+        for (size_t a = 0; a < F; ++a) {
+          rhs[a] = -gw[free_idx[a]];
+          for (size_t b_i = 0; b_i < F; ++b_i) {
+            Hf[a * F + b_i] = H[free_idx[a] * M + free_idx[b_i]];
+          }
+        }
+        if (SolveCholeskySPD(Hf, F, rhs, &sol)) {
+          for (size_t a = 0; a < F; ++a) dw[free_idx[a]] = sol[a];
+        } else {
+          for (size_t a = 0; a < F; ++a) dw[free_idx[a]] = -gw[free_idx[a]] / std::max(H[free_idx[a] * M + free_idx[a]], 1e-6);
+        }
+      }
+    } else {
+      double avg_diag = 0.0;
+      for (size_t m = 0; m < M; ++m) avg_diag += H[m * M + m];
+      const double step_diag = 1.0 / std::max(avg_diag / static_cast<double>(M), 1e-6);
+      for (size_t m = 0; m < M; ++m) dw[m] = -gw[m] * step_diag;
+    }
+
+    std::fill(db.begin(), db.end(), 0.0);
+    if (fit_intercept) {
+      double db_mean = 0.0;
+      for (size_t c = 0; c < C; ++c) {
+        db[c] = -gb[c] / Hb[c];
+        db_mean += db[c];
+      }
+      db_mean /= static_cast<double>(C);
+      for (size_t c = 0; c < C; ++c) db[c] -= db_mean;
+    }
+
+    double step = 1.0;
+    bool accepted = false;
+    double max_delta = 0.0;
+    for (int ls = 0; ls < 25; ++ls) {
+      if (simplex) {
+        for (size_t m = 0; m < M; ++m) w_try[m] = w[m] + step * dw[m];
+        ProjectSimplex(&w_try);
+      } else {
+        for (size_t m = 0; m < M; ++m) w_try[m] = std::max(0.0, w[m] + step * dw[m]);
+      }
+      if (fit_intercept) {
+        double bm = 0.0;
+        for (size_t c = 0; c < C; ++c) {
+          b_try[c] = b[c] + step * db[c];
+          bm += b_try[c];
+        }
+        bm /= static_cast<double>(C);
+        for (size_t c = 0; c < C; ++c) b_try[c] -= bm;
+      }
+      const double next_obj = eval_obj(w_try, b_try);
+      if (next_obj <= cur_obj + 1e-12) {
+        max_delta = 0.0;
+        for (size_t m = 0; m < M; ++m) max_delta = std::max(max_delta, std::fabs(w_try[m] - w[m]));
+        if (fit_intercept) {
+          for (size_t c = 0; c < C; ++c) max_delta = std::max(max_delta, std::fabs(b_try[c] - b[c]));
+        }
+        w.swap(w_try);
+        if (fit_intercept) b.swap(b_try);
+        cur_obj = next_obj;
+        accepted = true;
+        break;
+      }
+      step *= 0.5;
+    }
+    if (!accepted || max_delta <= tol) {
+      break;
+    }
+  }
+
+  double w_sum = 0.0;
+  for (size_t m = 0; m < M; ++m) w_sum += w[m];
+  const double prune_thr = std::max(1e-12, 1e-6 * w_sum);
+  double kept_sum = 0.0;
+  for (size_t m = 0; m < M; ++m) {
+    if (w[m] < prune_thr) w[m] = 0.0;
+    kept_sum += w[m];
+  }
+  if (simplex && kept_sum > 0.0) {
+    for (size_t m = 0; m < M; ++m) w[m] /= kept_sum;
+  }
+  for (size_t m = 0; m < M; ++m) out_weights[m] = w[m];
+  if (out_class_intercepts != nullptr) {
+    for (size_t c = 0; c < C; ++c) out_class_intercepts[c] = fit_intercept ? b[c] : 0.0;
+  }
+}
+
+}  // namespace detail
+
+/*!
+ * \brief Native OpenMP C++ CV multiclass softmax ensemble selector over (N, M, C) raw OOF logits.
+ */
+inline void SelectMulticlassEnsembleWeightsCV(
+    const double* X,
+    const double* y,
+    const double* sample_weight,
+    const uint8_t* fold_ids,
+    int64_t n_rows,
+    int n_models,
+    int n_classes,
+    bool simplex,
+    const double* alphas,
+    int num_alphas,
+    bool fit_intercept,
+    int max_iter,
+    double tol,
+    int num_threads,
+    double* out_weights,
+    double* out_class_intercepts,
+    double* out_best_alpha,
+    double* out_cv_loss) {
+  CHECK_NOTNULL(X);
+  CHECK_NOTNULL(y);
+  CHECK_NOTNULL(alphas);
+  CHECK_NOTNULL(out_weights);
+  if (n_rows <= 0 || n_models <= 0 || n_classes < 2 || num_alphas <= 0) {
+    Log::Fatal("FLC_SelectMulticlassEnsembleWeightsCV: invalid dims n_rows=%" PRId64 ", n_models=%d, n_classes=%d, num_alphas=%d",
+               n_rows, n_models, n_classes, num_alphas);
+  }
+  const size_t M = static_cast<size_t>(n_models);
+  const size_t C = static_cast<size_t>(n_classes);
+  const size_t row_stride = M * C;
+  const int nthreads = detail::EffectiveSelectorThreads(num_threads);
+  const int eff_max_iter = (max_iter > 0) ? max_iter : 200;
+  const double eff_tol = (tol > 0.0) ? tol : 1e-8;
+  for (int ai = 0; ai < num_alphas; ++ai) {
+    if (!std::isfinite(alphas[ai]) || alphas[ai] < 0.0) {
+      Log::Fatal("FLC_SelectMulticlassEnsembleWeightsCV: alphas[%d] (%g) must be finite and >= 0", ai, alphas[ai]);
+    }
+  }
+
+  std::vector<int> y_cls(static_cast<size_t>(n_rows), 0);
+  double total_w = 0.0;
+  for (int64_t i = 0; i < n_rows; ++i) {
+    const double wi = (sample_weight != nullptr) ? sample_weight[i] : 1.0;
+    if (!std::isfinite(wi) || wi < 0.0) {
+      Log::Fatal("FLC_SelectMulticlassEnsembleWeightsCV: invalid sample_weight[%" PRId64 "]", i);
+    }
+    const double yv = y[i];
+    if (!std::isfinite(yv) || yv < -1e-6 || yv > static_cast<double>(n_classes - 1) + 1e-6 ||
+        std::fabs(yv - std::round(yv)) > 1e-6) {
+      Log::Fatal("FLC_SelectMulticlassEnsembleWeightsCV: y[%" PRId64 "]=%g must be an integer in [0, %d)",
+                 i, yv, n_classes);
+    }
+    const int yi = static_cast<int>(std::llround(yv));
+    y_cls[static_cast<size_t>(i)] = yi;
+    const double* row = X + static_cast<size_t>(i) * row_stride;
+    for (size_t q = 0; q < row_stride; ++q) {
+      if (!std::isfinite(row[q])) {
+        Log::Fatal("FLC_SelectMulticlassEnsembleWeightsCV: non-finite X at row %" PRId64, i);
+      }
+    }
+    total_w += wi;
+  }
+  if (!std::isfinite(total_w) || !(total_w > 0.0)) {
+    Log::Fatal("FLC_SelectMulticlassEnsembleWeightsCV: sum of sample weights must be finite and > 0");
+  }
+
+  double chosen_alpha = alphas[0];
+  double best_cv = std::numeric_limits<double>::infinity();
+  bool final_solved = false;
+
+  if (fold_ids != nullptr && num_alphas >= 1) {
+    int fold_to_idx[256];
+    std::fill(fold_to_idx, fold_to_idx + 256, -1);
+    std::vector<uint8_t> uniq_folds;
+    for (int64_t i = 0; i < n_rows; ++i) {
+      if (fold_to_idx[fold_ids[i]] < 0) {
+        fold_to_idx[fold_ids[i]] = 0;
+        uniq_folds.push_back(fold_ids[i]);
+      }
+    }
+    std::sort(uniq_folds.begin(), uniq_folds.end());
+    for (size_t fi = 0; fi < uniq_folds.size(); ++fi) fold_to_idx[uniq_folds[fi]] = static_cast<int>(fi);
+
+    if (uniq_folds.size() >= 2) {
+      const size_t F = uniq_folds.size();
+      std::vector<int> alpha_order(static_cast<size_t>(num_alphas));
+      std::iota(alpha_order.begin(), alpha_order.end(), 0);
+      std::stable_sort(alpha_order.begin(), alpha_order.end(),
+                       [alphas](int a, int b) { return alphas[a] > alphas[b]; });
+
+      std::vector<int64_t> fold_counts(F, 0);
+      std::vector<double> fold_w(F, 0.0);
+      for (int64_t i = 0; i < n_rows; ++i) {
+        const size_t fi = static_cast<size_t>(fold_to_idx[fold_ids[i]]);
+        ++fold_counts[fi];
+        fold_w[fi] += (sample_weight != nullptr) ? sample_weight[i] : 1.0;
+      }
+      std::vector<int64_t> fold_start(F + 1, 0);
+      for (size_t fi = 0; fi < F; ++fi) fold_start[fi + 1] = fold_start[fi] + fold_counts[fi];
+
+      std::vector<double> X_grp(static_cast<size_t>(n_rows) * row_stride);
+      std::vector<int> y_grp(static_cast<size_t>(n_rows));
+      std::vector<double> sw_grp(sample_weight != nullptr ? static_cast<size_t>(n_rows) : 0);
+      std::vector<int64_t> write_pos(fold_start.begin(), fold_start.begin() + static_cast<ptrdiff_t>(F));
+      for (int64_t i = 0; i < n_rows; ++i) {
+        const size_t fi = static_cast<size_t>(fold_to_idx[fold_ids[i]]);
+        const int64_t dst_i = write_pos[fi]++;
+        std::copy_n(X + static_cast<size_t>(i) * row_stride, row_stride,
+                    X_grp.data() + static_cast<size_t>(dst_i) * row_stride);
+        y_grp[static_cast<size_t>(dst_i)] = y_cls[static_cast<size_t>(i)];
+        if (sample_weight != nullptr) sw_grp[static_cast<size_t>(dst_i)] = sample_weight[i];
+      }
+
+      std::vector<double> fold_alpha_loss(F * static_cast<size_t>(num_alphas), 0.0);
+      std::vector<double> fold_alpha_w(F * static_cast<size_t>(num_alphas), 0.0);
+      std::vector<uint8_t> fold_solved(F, 0u);
+      std::vector<double> saved_w(F * static_cast<size_t>(num_alphas) * M, 0.0);
+      std::vector<double> saved_b(F * static_cast<size_t>(num_alphas) * C, 0.0);
+      const int outer_threads = std::min<int>(nthreads, static_cast<int>(F));
+      #pragma omp parallel for num_threads(outer_threads) schedule(static)
+      for (int fi_i = 0; fi_i < static_cast<int>(F); ++fi_i) {
+        const size_t fi = static_cast<size_t>(fi_i);
+        const int64_t v_start = fold_start[fi];
+        const int64_t v_end = fold_start[fi + 1];
+        const int64_t n_val = v_end - v_start;
+        double tr_w = 0.0;
+        for (size_t fj = 0; fj < F; ++fj) {
+          if (fj != fi) tr_w += fold_w[fj];
+        }
+        if (!(tr_w > 0.0) || n_val <= 0) continue;
+        fold_solved[fi] = 1u;
+        std::vector<double> w_cur(M, 1.0 / static_cast<double>(M));
+        std::vector<double> b_cur(C, 0.0);
+        std::vector<double> z(C);
+        bool has_warm = false;
+        for (int ord = 0; ord < num_alphas; ++ord) {
+          const int ai = alpha_order[static_cast<size_t>(ord)];
+          detail::FitMulticlassNonNegativeLogisticCore(
+              X_grp.data(), y_grp.data(), sample_weight != nullptr ? sw_grp.data() : nullptr,
+              n_rows, v_start, v_end, tr_w, n_models, n_classes, alphas[ai], fit_intercept, simplex,
+              eff_max_iter, eff_tol, /*nthreads=*/1,
+              has_warm ? w_cur.data() : nullptr, has_warm ? b_cur.data() : nullptr,
+              w_cur.data(), b_cur.data());
+          has_warm = true;
+          std::copy_n(w_cur.data(), M,
+                      saved_w.data() + (fi * static_cast<size_t>(num_alphas) + static_cast<size_t>(ai)) * M);
+          std::copy_n(b_cur.data(), C,
+                      saved_b.data() + (fi * static_cast<size_t>(num_alphas) + static_cast<size_t>(ai)) * C);
+
+          double sl = 0.0, sw = 0.0;
+          for (int64_t p = v_start; p < v_end; ++p) {
+            const double wi = (sample_weight != nullptr) ? sw_grp[static_cast<size_t>(p)] : 1.0;
+            const double* row = X_grp.data() + static_cast<size_t>(p) * row_stride;
+            double max_z = -std::numeric_limits<double>::infinity();
+            for (size_t c = 0; c < C; ++c) {
+              double acc = fit_intercept ? b_cur[c] : 0.0;
+              for (size_t m = 0; m < M; ++m) {
+                if (w_cur[m] != 0.0) acc += w_cur[m] * row[m * C + c];
+              }
+              z[c] = acc;
+              if (acc > max_z) max_z = acc;
+            }
+            double sum_exp = 0.0;
+            for (size_t c = 0; c < C; ++c) sum_exp += std::exp(z[c] - max_z);
+            sl += wi * ((max_z - z[static_cast<size_t>(y_grp[static_cast<size_t>(p)])]) + std::log(sum_exp));
+            sw += wi;
+          }
+          fold_alpha_loss[fi * static_cast<size_t>(num_alphas) + static_cast<size_t>(ai)] = sl;
+          fold_alpha_w[fi * static_cast<size_t>(num_alphas) + static_cast<size_t>(ai)] = sw;
+        }
+      }
+
+      int best_ai = 0;
+      bool any_valid_cv = false;
+      for (int ai = 0; ai < num_alphas; ++ai) {
+        double sl = 0.0, sw = 0.0;
+        for (size_t fi = 0; fi < F; ++fi) {
+          sl += fold_alpha_loss[fi * static_cast<size_t>(num_alphas) + static_cast<size_t>(ai)];
+          sw += fold_alpha_w[fi * static_cast<size_t>(num_alphas) + static_cast<size_t>(ai)];
+        }
+        if (sw > 0.0) {
+          const double loss_a = sl / sw;
+          if (std::isfinite(loss_a) && loss_a < best_cv) {
+            best_cv = loss_a;
+            chosen_alpha = alphas[ai];
+            best_ai = ai;
+            any_valid_cv = true;
+          }
+        }
+      }
+      if (!any_valid_cv) {
+        Log::Fatal("FLC_SelectMulticlassEnsembleWeightsCV: no usable CV folds with positive train and valid weight");
+      }
+      int solved_cnt = 0;
+      for (size_t fi = 0; fi < F; ++fi) solved_cnt += (fold_solved[fi] != 0u) ? 1 : 0;
+      std::vector<double> warm_w(M, 0.0), warm_b(C, 0.0);
+      const double inv_solved = 1.0 / static_cast<double>(std::max(1, solved_cnt));
+      for (size_t fi = 0; fi < F; ++fi) {
+        if (fold_solved[fi] == 0u) continue;
+        const double* sw_src = saved_w.data() + (fi * static_cast<size_t>(num_alphas) + static_cast<size_t>(best_ai)) * M;
+        const double* sb_src = saved_b.data() + (fi * static_cast<size_t>(num_alphas) + static_cast<size_t>(best_ai)) * C;
+        for (size_t m = 0; m < M; ++m) warm_w[m] += sw_src[m] * inv_solved;
+        for (size_t c = 0; c < C; ++c) warm_b[c] += sb_src[c] * inv_solved;
+      }
+      detail::FitMulticlassNonNegativeLogisticCore(
+          X_grp.data(), y_grp.data(), sample_weight != nullptr ? sw_grp.data() : nullptr,
+          n_rows, 0, 0, total_w, n_models, n_classes, chosen_alpha, fit_intercept, simplex,
+          eff_max_iter, eff_tol, nthreads, warm_w.data(), warm_b.data(),
+          out_weights, out_class_intercepts);
+      final_solved = true;
+    }
+  }
+
+  if (!final_solved) {
+    std::vector<double> cb_local(C, 0.0);
+    detail::FitMulticlassNonNegativeLogisticCore(
+        X, y_cls.data(), sample_weight, n_rows, 0, 0, total_w, n_models, n_classes,
+        chosen_alpha, fit_intercept, simplex, eff_max_iter, eff_tol, nthreads,
+        nullptr, nullptr, out_weights, fit_intercept ? cb_local.data() : nullptr);
+    if (out_class_intercepts != nullptr) {
+      std::copy_n(cb_local.data(), C, out_class_intercepts);
+    }
+    double sl = 0.0;
+    std::vector<double> z(C);
+    for (int64_t i = 0; i < n_rows; ++i) {
+      const double wi = (sample_weight != nullptr) ? sample_weight[i] : 1.0;
+      const double* row = X + static_cast<size_t>(i) * row_stride;
+      double max_z = -std::numeric_limits<double>::infinity();
+      for (size_t c = 0; c < C; ++c) {
+        double acc = fit_intercept ? cb_local[c] : 0.0;
+        for (size_t m = 0; m < M; ++m) {
+          if (out_weights[m] != 0.0) acc += out_weights[m] * row[m * C + c];
+        }
+        z[c] = acc;
+        if (acc > max_z) max_z = acc;
+      }
+      double sum_exp = 0.0;
+      for (size_t c = 0; c < C; ++c) sum_exp += std::exp(z[c] - max_z);
+      sl += wi * ((max_z - z[static_cast<size_t>(y_cls[static_cast<size_t>(i)])]) + std::log(sum_exp));
+    }
+    best_cv = sl / total_w;
+  }
+
+  if (!std::isfinite(best_cv)) {
+    Log::Fatal("FLC_SelectMulticlassEnsembleWeightsCV: numerical failure produced non-finite loss");
+  }
+  if (out_best_alpha != nullptr) *out_best_alpha = chosen_alpha;
+  if (out_cv_loss != nullptr) *out_cv_loss = best_cv;
+}
+
 }  // namespace Falcata
 
 #endif  // FALCATA_SRC_BOOSTING_ENSEMBLE_SELECTOR_HPP_

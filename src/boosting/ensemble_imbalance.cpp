@@ -124,8 +124,8 @@ std::vector<Param> ErtDeep(bool is_binary) {
 std::vector<Family> StandardFamilies(const std::string& task, const std::string& preset,
                                      bool has_categoricals, bool include_oblique,
                                      double na_rate = 0.0) {
-  if (task != "binary" && task != "regression") {
-    Log::Fatal("Unknown diverse ensemble task '%s' (expected binary or regression)", task.c_str());
+  if (task != "binary" && task != "regression" && task != "multiclass") {
+    Log::Fatal("Unknown diverse ensemble task '%s' (expected binary, regression or multiclass)", task.c_str());
   }
   const bool standard = preset == "standard" || preset == "automl";
   const bool automl = preset == "automl";
@@ -133,7 +133,120 @@ std::vector<Family> StandardFamilies(const std::string& task, const std::string&
     Log::Fatal("Unknown diverse ensemble preset '%s' (expected fast, standard or automl)", preset.c_str());
   }
   const bool is_binary = (task == "binary");
+  const bool is_multiclass = (task == "multiclass");
   const auto all = RowMultPolicy::kAll;
+
+  if (is_multiclass) {
+    std::vector<Family> f = {
+        {"gbdt_shallow",
+         {Str("boosting", "gbdt"), Int("max_depth", 4), Int("num_leaves", 15), Num("learning_rate", 0.08),
+          Num("feature_fraction", 0.8), Int("min_data_in_leaf", 20), Num("lambda_l2", 1.0)},
+         all, 1.0, false, false, -1, -1},
+        {"gbdt_balanced", GbdtBalanced(), all, 1.0, false, false, -1, -1},
+        {"gbdt_deep",
+         {Str("boosting", "gbdt"), Int("max_depth", 10), Int("num_leaves", 255), Num("learning_rate", 0.03),
+          Num("feature_fraction", 0.65), Int("min_data_in_leaf", 30), Num("lambda_l2", 5.0)},
+         all, 1.0, false, false, -1, -1},
+        {"et_gbdt_med",
+         {Str("boosting", "gbdt"), Bool("extra_trees", true), Int("max_depth", 7), Int("num_leaves", 63),
+          Num("learning_rate", 0.05), Num("feature_fraction", 0.8), Num("feature_fraction_bynode", 0.7),
+          Int("min_data_in_leaf", 15), Num("lambda_l2", 1.0)},
+         all, 1.0, false, false, -1, -1},
+        {"gbdt_path_smooth_pruned",
+         {Str("boosting", "gbdt"), Int("max_depth", 8), Int("num_leaves", 127), Num("learning_rate", 0.04),
+          Num("feature_fraction", 0.7), Num("feature_fraction_bynode", 0.7), Num("path_smoothing", 10.0),
+          Num("post_prune_gamma", 0.5), Int("min_data_in_leaf", 15), Num("lambda_l2", 2.0)},
+         all, 1.0, false, false, -1, -1},
+        {"gbdt_smooth_d5",
+         {Str("boosting", "gbdt"), Int("max_depth", 5), Int("num_leaves", 31), Num("learning_rate", 0.03),
+          Num("feature_fraction", 0.7), Num("bagging_fraction", 0.8), Int("bagging_freq", 1),
+          Num("path_smoothing", 15.0), Int("min_data_in_leaf", 20), Num("lambda_l2", 5.0)},
+         all, 1.0, false, false, -1, -1},
+        {"et_gbdt_deep",
+         {Str("boosting", "gbdt"), Bool("extra_trees", true), Int("max_depth", 10), Int("num_leaves", 255),
+          Num("learning_rate", 0.04), Num("feature_fraction", 0.75), Num("feature_fraction_bynode", 0.6),
+          Int("min_data_in_leaf", 10), Num("lambda_l2", 2.0)},
+         all, 1.0, false, false, -1, -1},
+    };
+    if (standard) {
+      f.push_back({"oblivious_d6",
+                   {Str("boosting", "gbdt"), Str("tree_growth", "oblivious"), Int("max_depth", 6), Int("num_leaves", 64),
+                    Num("learning_rate", 0.08), Num("feature_fraction", 0.75), Int("min_data_in_leaf", 20),
+                    Num("lambda_l2", 5.0)},
+                   all, 1.0, false, false, 180, -1});
+      f.push_back({"gbdt_stumps_d3",
+                   {Str("boosting", "gbdt"), Int("max_depth", 3), Int("num_leaves", 7), Num("learning_rate", 0.1),
+                    Num("feature_fraction", 0.85), Int("min_data_in_leaf", 20), Num("lambda_l2", 0.5)},
+                   all, 1.0, false, false, -1, -1});
+      f.push_back({"gbdt_heavy_reg",
+                   {Str("boosting", "gbdt"), Int("max_depth", 7), Int("num_leaves", 63), Num("learning_rate", 0.03),
+                    Num("feature_fraction", 0.6), Num("bagging_fraction", 0.8), Int("bagging_freq", 1),
+                    Num("lambda_l1", 1.0), Num("lambda_l2", 10.0), Int("min_data_in_leaf", 40)},
+                   all, 1.0, false, false, -1, -1});
+      f.push_back({"gbdt_lr02_leaves127",
+                   {Str("boosting", "gbdt"), Int("max_depth", 8), Int("num_leaves", 127), Num("learning_rate", 0.02),
+                    Num("feature_fraction", 0.7), Num("bagging_fraction", 0.85), Int("bagging_freq", 1),
+                    Int("min_data_in_leaf", 20), Num("lambda_l2", 3.0)},
+                   all, 1.0, false, false, -1, -1});
+      if (has_categoricals) {
+        f.push_back({"gbdt_cat_rand",
+                     {Str("boosting", "gbdt"), Int("cat_random_search", 16), Int("max_depth", 7), Int("num_leaves", 63),
+                      Num("learning_rate", 0.05), Num("feature_fraction", 0.75), Int("min_data_in_leaf", 20),
+                      Num("lambda_l2", 2.0)},
+                     all, 1.0, false, false, -1, -1});
+      }
+    }
+    if (automl) {
+      f.push_back({"oblivious_d8",
+                   {Str("boosting", "gbdt"), Str("tree_growth", "oblivious"), Int("max_depth", 8),
+                    Int("num_leaves", 256), Num("learning_rate", 0.05), Num("feature_fraction", 0.65),
+                    Int("min_data_in_leaf", 25), Num("lambda_l2", 8.0)},
+                   all, 1.0, false, false, 200, -1});
+      f.push_back({"gbdt_wide_leaves255",
+                   {Str("boosting", "gbdt"), Int("max_depth", 11), Int("num_leaves", 255), Num("learning_rate", 0.025),
+                    Num("feature_fraction", 0.55), Num("feature_fraction_bynode", 0.7), Int("min_data_in_leaf", 25),
+                    Num("lambda_l2", 8.0)},
+                   all, 1.0, false, false, -1, -1});
+      f.push_back({"et_gbdt_shallow",
+                   {Str("boosting", "gbdt"), Bool("extra_trees", true), Int("max_depth", 5), Int("num_leaves", 31),
+                    Num("learning_rate", 0.07), Num("feature_fraction", 0.85), Int("min_data_in_leaf", 15),
+                    Num("lambda_l2", 0.5)},
+                   all, 1.0, false, false, -1, -1});
+      f.push_back({"et_gbdt_bagged",
+                   {Str("boosting", "gbdt"), Bool("extra_trees", true), Int("max_depth", 8), Int("num_leaves", 127),
+                    Num("learning_rate", 0.035), Num("bagging_fraction", 0.75), Int("bagging_freq", 1),
+                    Num("feature_fraction", 0.7), Num("path_smoothing", 5.0), Int("min_data_in_leaf", 10),
+                    Num("lambda_l2", 2.0)},
+                   all, 1.0, false, false, -1, -1});
+      if (has_categoricals) {
+        f.push_back({"et_gbdt_cat_rand",
+                     {Str("boosting", "gbdt"), Bool("extra_trees", true), Int("cat_random_search", 24),
+                      Int("max_depth", 8), Int("num_leaves", 127), Num("learning_rate", 0.04),
+                      Num("feature_fraction", 0.75), Int("min_data_in_leaf", 15), Num("lambda_l2", 3.0)},
+                     all, 1.0, false, false, -1, -1});
+      }
+    }
+    if (include_oblique) {
+      f.push_back({"oblique_gbdt",
+                   {Str("boosting", "gbdt"), Int("max_depth", 6), Int("num_leaves", 63), Num("learning_rate", 0.05),
+                    Num("feature_fraction", 0.65), Int("min_data_in_leaf", 20), Num("lambda_l2", 2.0)},
+                   all, 1.0, false, true, -1, -1});
+      if (standard) {
+        f.push_back({"oblique_et_gbdt",
+                     {Str("boosting", "gbdt"), Bool("extra_trees", true), Int("max_depth", 8), Int("num_leaves", 127),
+                      Num("learning_rate", 0.04), Num("feature_fraction", 0.7), Int("min_data_in_leaf", 15),
+                      Num("lambda_l2", 2.0)},
+                     all, 1.0, false, true, -1, -1});
+      }
+      if (automl) {
+        f.push_back({"oblique_gbdt_deep",
+                     {Str("boosting", "gbdt"), Int("max_depth", 9), Int("num_leaves", 255), Num("learning_rate", 0.03),
+                      Num("feature_fraction", 0.55), Int("min_data_in_leaf", 25), Num("lambda_l2", 5.0)},
+                     all, 1.0, false, true, -1, -1});
+      }
+    }
+    return f;
+  }
   std::vector<Family> f = {
       {"gbdt_shallow",
        {Str("boosting", "gbdt"), Int("max_depth", 4), Int("num_leaves", 15), Num("learning_rate", 0.08),

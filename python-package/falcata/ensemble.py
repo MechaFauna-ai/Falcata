@@ -670,24 +670,26 @@ def merge_boosters(
     use_best_iteration: bool = True,
     strided_members: bool = False,
     intercept: float = 0.0,
+    class_intercepts: Optional[Union[Sequence[float], np.ndarray]] = None,
 ) -> Booster:
-    """Merge K single-output boosters (GBDT, DART, RF/ERT) into one Booster.
+    """Merge K single-output or multiclass boosters (GBDT, DART, RF/ERT) into one Booster.
 
     In margin_mean mode (``strided_members=False``), members with ``weight == 0.0`` are pruned
-    (zero trees cloned), RF/``average_output`` members fold ``1 / n_trees`` automatically into
-    their leaf weights, and ``intercept`` is folded into tree 0's leaf values (note: slicing with
-    ``start_iteration > 0`` excludes tree 0 and therefore drops the folded intercept, and per-tree
-    SHAP/contrib output attributes the intercept to tree 0).
+    (zero trees cloned), RF/``average_output`` members fold ``1 / n_iters`` automatically into
+    their leaf weights, and ``intercept`` / ``class_intercepts`` are folded into iteration 0's
+    leaf values.
 
     When ``num_iterations`` is omitted and ``use_best_iteration=True`` (the default), any member with
-    ``best_iteration > 0`` is truncated to its ``best_iteration`` trees so merged predictions match
-    each early-stopped booster's default ``predict()`` output.
+    ``best_iteration > 0`` is truncated to its ``best_iteration`` iterations so merged predictions
+    match each early-stopped booster's default ``predict()`` output.
     """
     k = len(boosters)
     if k == 0:
         raise ValueError("boosters must be non-empty")
-    if strided_members and intercept != 0.0:
-        raise ValueError("Non-zero intercept is only supported when strided_members=False")
+    if strided_members and (intercept != 0.0 or class_intercepts is not None):
+        raise ValueError("Non-zero intercept / class_intercepts is only supported when strided_members=False")
+    if intercept != 0.0 and class_intercepts is not None:
+        raise ValueError("Cannot specify both non-zero scalar intercept and class_intercepts")
     non_empty_cats = [b.pandas_categorical for b in boosters if b.pandas_categorical]
     merged_pandas_categorical: Optional[List[List[Any]]] = None
     if non_empty_cats:
@@ -720,21 +722,113 @@ def merge_boosters(
         niters_ptr = niters_arr
 
     out_handle = ctypes.c_void_p()
-    _safe_call(
-        _LIB.FLC_EnsembleMergeBoostersWithIntercept(
-            handles,
-            ctypes.c_int(k),
-            w_arr,
-            niters_ptr,
-            ctypes.c_int(1 if strided_members else 0),
-            ctypes.c_double(float(intercept)),
-            ctypes.byref(out_handle),
+    if class_intercepts is not None:
+        cb_arr = np.ascontiguousarray(np.asarray(list(class_intercepts), dtype=np.float64))
+        _safe_call(
+            _LIB.FLC_EnsembleMergeBoostersWithClassIntercepts(
+                handles,
+                ctypes.c_int(k),
+                w_arr,
+                niters_ptr,
+                ctypes.c_int(0),
+                cb_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+                ctypes.c_int(int(cb_arr.size)),
+                ctypes.byref(out_handle),
+            )
         )
-    )
+    else:
+        _safe_call(
+            _LIB.FLC_EnsembleMergeBoostersWithIntercept(
+                handles,
+                ctypes.c_int(k),
+                w_arr,
+                niters_ptr,
+                ctypes.c_int(1 if strided_members else 0),
+                ctypes.c_double(float(intercept)),
+                ctypes.byref(out_handle),
+            )
+        )
     merged = Booster._from_handle(out_handle)
     if merged_pandas_categorical is not None:
         merged.pandas_categorical = merged_pandas_categorical
     return merged
+
+
+def select_multiclass_ensemble_weights_cv(
+    X: Any,
+    y: Any,
+    *,
+    simplex: bool = False,
+    alphas: Sequence[float] = (0.0, 1e-5, 1e-4, 1e-3, 1e-2, 1e-1, 1.0),
+    fold_ids: Optional[Any] = None,
+    fit_intercept: bool = True,
+    sample_weight: Optional[Any] = None,
+    max_iter: int = 200,
+    tol: float = 1e-8,
+    num_threads: int = 0,
+) -> Tuple[np.ndarray, np.ndarray, float, float]:
+    """Native OpenMP C++ CV multinomial logistic ensemble selector on an ``(N, M, C)`` raw OOF logit tensor."""
+    X_arr = np.ascontiguousarray(X, dtype=np.float64)
+    if X_arr.ndim != 3 or X_arr.shape[0] <= 0 or X_arr.shape[1] <= 0 or X_arr.shape[2] < 2:
+        raise ValueError(f"X must be a 3-D array of shape (N, M, C>=2), got shape {X_arr.shape}")
+    n_rows, n_models, n_classes = X_arr.shape
+    y_arr = np.ascontiguousarray(y, dtype=np.float64).ravel()
+    if y_arr.shape[0] != n_rows:
+        raise ValueError(f"y length ({y_arr.shape[0]}) != X rows ({n_rows})")
+    alpha_arr = np.ascontiguousarray(np.asarray(list(alphas), dtype=np.float64))
+    if alpha_arr.size == 0:
+        raise ValueError("alphas must be non-empty")
+
+    sw_ptr: Any = None
+    sw_arr: Optional[np.ndarray] = None
+    if sample_weight is not None:
+        sw_arr = np.ascontiguousarray(sample_weight, dtype=np.float64).ravel()
+        if sw_arr.shape[0] != n_rows:
+            raise ValueError(f"sample_weight length ({sw_arr.shape[0]}) != X rows ({n_rows})")
+        sw_ptr = sw_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_double))
+
+    fid_ptr: Any = None
+    fid_arr: Optional[np.ndarray] = None
+    if fold_ids is not None:
+        fids_raw = np.asarray(fold_ids).ravel()
+        if fids_raw.size != n_rows:
+            raise ValueError(f"fold_ids length ({fids_raw.size}) != X rows ({n_rows})")
+        if int(fids_raw.min()) >= 0 and int(fids_raw.max()) <= 255:
+            fid_arr = np.ascontiguousarray(fids_raw, dtype=np.uint8)
+        else:
+            uniq_f, inv_f = np.unique(fids_raw, return_inverse=True)
+            if uniq_f.size > 256:
+                raise ValueError(f"fold_ids has {uniq_f.size} unique folds, exceeding uint8 limit of 256")
+            fid_arr = np.ascontiguousarray(inv_f, dtype=np.uint8)
+        fid_ptr = fid_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8))
+
+    out_w = np.empty(n_models, dtype=np.float64)
+    out_cb = np.zeros(n_classes, dtype=np.float64)
+    out_alpha = ctypes.c_double(0.0)
+    out_cv_loss = ctypes.c_double(0.0)
+    _safe_call(
+        _LIB.FLC_SelectMulticlassEnsembleWeightsCV(
+            X_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+            y_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+            sw_ptr,
+            fid_ptr,
+            ctypes.c_int64(n_rows),
+            ctypes.c_int(n_models),
+            ctypes.c_int(n_classes),
+            ctypes.c_int(1 if simplex else 0),
+            alpha_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+            ctypes.c_int(int(alpha_arr.size)),
+            ctypes.c_int(1 if fit_intercept else 0),
+            ctypes.c_int(int(max_iter)),
+            ctypes.c_double(float(tol)),
+            ctypes.c_int(int(num_threads)),
+            out_w.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+            out_cb.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+            ctypes.byref(out_alpha),
+            ctypes.byref(out_cv_loss),
+        )
+    )
+    return out_w, out_cb, float(out_alpha.value), float(out_cv_loss.value)
 
 
 def fit_non_negative_ridge(

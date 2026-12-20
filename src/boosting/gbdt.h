@@ -604,7 +604,8 @@ class GBDT : public GBDTBase {
   */
   static std::unique_ptr<GBDT> BuildMergedEnsemble(
       const std::vector<const GBDT*>& members, const std::vector<double>& weights, bool strided_members,
-      const std::vector<int>& num_iterations = {}, double intercept = 0.0);
+      const std::vector<int>& num_iterations = {}, double intercept = 0.0,
+      const std::vector<double>& class_intercepts = {});
 
   /*!
   * \brief Calculate feature importances

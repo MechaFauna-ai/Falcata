@@ -31,6 +31,7 @@ from .ensemble import (
     optimize_binary_threshold,
     select_and_merge_ensemble,
     select_ensemble_weights_cv,
+    select_multiclass_ensemble_weights_cv,
     train_fold_members,
 )
 from .imbalance import (
@@ -225,6 +226,14 @@ class _CompressedL2Model:
         return _stable_sigmoid(self.sig_scale * margin) if (self.task == "binary" and not raw_score) else margin
 
 
+def _multiclass_logloss_raw(logits: np.ndarray, y: np.ndarray, sample_weight: Optional[np.ndarray] = None) -> float:
+    z = np.asarray(logits, dtype=np.float64)
+    yi = np.rint(np.asarray(y, dtype=np.float64)).astype(np.int64).ravel()
+    z_max = np.max(z, axis=1, keepdims=True)
+    losses = (z_max[:, 0] - z[np.arange(z.shape[0]), yi]) + np.log(np.sum(np.exp(z - z_max), axis=1))
+    return _weighted_mean(losses, sample_weight)
+
+
 def _eval_oof_loss(
     pred: np.ndarray,
     y: np.ndarray,
@@ -235,6 +244,8 @@ def _eval_oof_loss(
 ) -> float:
     if task == "regression":
         return _rmse(pred, y, sample_weight=sample_weight)
+    if task == "multiclass":
+        return _multiclass_logloss_raw(pred, y, sample_weight=sample_weight)
     if space == "prob":
         return _binary_logloss_prob(pred, y, sample_weight=sample_weight)
     return _binary_logloss_raw(pred, y, sample_weight=sample_weight)
@@ -480,8 +491,8 @@ def default_diverse_specs(
     early_stopping_rounds : int, default=50
         Ensemble default early stopping patience for small-N GBDT patience scaling.
     """
-    if task not in ("binary", "regression"):
-        raise ValueError(f"task must be 'binary' or 'regression', got {task!r}")
+    if task not in ("binary", "regression", "multiclass"):
+        raise ValueError(f"task must be 'binary', 'regression', or 'multiclass', got {task!r}")
     if preset not in ("fast", "standard", "automl"):
         raise ValueError(f"preset must be 'fast', 'standard', or 'automl', got {preset!r}")
     out_len = ctypes.c_int64(0)
@@ -643,8 +654,8 @@ def select_ensemble_weights(
     _, m = X_raw.shape
     if m <= 0:
         raise ValueError("oof_raw must have at least 1 candidate column")
-    if task not in ("binary", "regression"):
-        raise ValueError(f"task must be 'binary' or 'regression', got {task!r}")
+    if task not in ("binary", "regression", "multiclass"):
+        raise ValueError(f"task must be 'binary', 'regression', or 'multiclass', got {task!r}")
 
     sw_arr: Optional[np.ndarray] = None
     if sample_weight is not None:
@@ -851,6 +862,7 @@ class DiverseEnsemble:
         self,
         *,
         task: str = "binary",
+        num_class: Optional[int] = None,
         specs: Optional[Sequence[ModelSpec]] = None,
         preset: str = "standard",
         base_params: Optional[Dict[str, Any]] = None,
@@ -883,8 +895,10 @@ class DiverseEnsemble:
         cat_high_card_threshold: int = 256,
         small_n_scaling: bool = True,
     ):
-        if task not in ("binary", "regression"):
-            raise ValueError(f"task must be 'binary' or 'regression', got {task!r}")
+        if task not in ("binary", "regression", "multiclass"):
+            raise ValueError(f"task must be 'binary', 'regression', or 'multiclass', got {task!r}")
+        if num_class is not None and int(num_class) < 2:
+            raise ValueError(f"num_class must be >= 2 when specified, got {num_class}")
         if imbalance not in ("auto", True, False):
             raise ValueError(f"imbalance must be 'auto', True or False, got {imbalance!r}")
         if imbalance is True and task != "binary":
@@ -930,6 +944,9 @@ class DiverseEnsemble:
         if nfold < 2:
             raise ValueError(f"nfold must be >= 2, got {nfold}")
         self.task = task
+        self.num_class = int(num_class) if num_class is not None else None
+        self.num_class_: int = int(num_class) if num_class is not None else 1
+        self.class_intercepts_: Optional[np.ndarray] = None
         self.specs_input = list(specs) if specs is not None else None
         self.preset = preset
         self.base_params = dict(base_params) if base_params is not None else {}
@@ -1121,7 +1138,10 @@ class DiverseEnsemble:
     ) -> Tuple[Any, Optional[ObliquePool], Optional[List[Any]]]:
         raw_sup = getattr(self, "oblique_supervised_fraction", 0.0)
         n_rows_ob = int(X.shape[0]) if hasattr(X, "shape") else 0
-        sup_frac = (0.5 if n_rows_ob >= 4000 else 0.0) if raw_sup == "auto" else float(raw_sup)
+        if self.task == "multiclass":
+            sup_frac = 0.0
+        else:
+            sup_frac = (0.5 if n_rows_ob >= 4000 else 0.0) if raw_sup == "auto" else float(raw_sup)
         ridge_lam = float(getattr(self, "oblique_ridge_lambda", 10.0))
         if PANDAS_INSTALLED and isinstance(X, pd_DataFrame):
             if preferred_num_cols is not None and len(preferred_num_cols) >= 2:
@@ -1450,6 +1470,94 @@ class DiverseEnsemble:
 
         return boosters_grp, oof_grp, stats_grp
 
+    def _train_multiclass_native(
+        self,
+        spec_indices: List[int],
+        ds_unified: Dataset,
+        fids: np.ndarray,
+        base_params: Dict[str, Any],
+        *,
+        spec_feature_masks: Optional[Dict[int, np.ndarray]] = None,
+    ) -> Tuple[List[List[Booster]], np.ndarray, List[Dict[str, Any]]]:
+        """Train all multiclass families across all CV folds via native C++ ``FLC_EnsembleTrainFoldMembers``."""
+        n_grp = len(spec_indices)
+        n_feat = ds_unified.num_feature()
+        overrides: List[Dict[str, Any]] = []
+        m_fids: List[int] = []
+        m_iters: List[int] = []
+        m_es: List[int] = []
+        m_groups: List[int] = []
+        mask_rows: List[np.ndarray] = []
+        has_masks = spec_feature_masks is not None
+        ones_mask = np.ones(n_feat, dtype=np.uint8) if has_masks else None
+
+        for grp_pos, si in enumerate(spec_indices):
+            sp = self.specs_[si]
+            sp_params = _canonicalize_params(dict(sp.params))
+            sp_iters = self.num_boost_round if sp.num_boost_round is None else int(sp.num_boost_round)
+            sp_es = self.early_stopping_rounds if sp.early_stopping_rounds is None else int(sp.early_stopping_rounds)
+            for fold in range(self.nfold):
+                ov = dict(sp_params)
+                ov.setdefault("seed", self.seed + si * 1009 + fold * 31)
+                overrides.append(ov)
+                m_fids.append(fold)
+                m_iters.append(sp_iters)
+                m_es.append(sp_es)
+                m_groups.append(grp_pos)
+                if has_masks:
+                    assert spec_feature_masks is not None
+                    assert ones_mask is not None
+                    mask_rows.append(spec_feature_masks.get(si, ones_mask))
+
+        t0 = time.perf_counter()
+        out = train_fold_members(
+            train_set=ds_unified,
+            base_params=base_params,
+            member_overrides=overrides,
+            member_fold_ids=m_fids,
+            member_max_iterations=m_iters,
+            member_early_stopping_rounds=m_es,
+            member_oof_groups=m_groups,
+            num_oof_groups=n_grp,
+            fold_ids=fids,
+            num_boost_round=self.num_boost_round,
+            early_stopping_rounds=self.early_stopping_rounds,
+            num_classes=self.num_class_,
+            member_feature_masks=np.vstack(mask_rows) if has_masks else None,
+            return_oof=True,
+        )
+        dt_train = float(time.perf_counter() - t0)
+        all_bsts: List[Booster] = out["boosters"]
+        oof_grp = out["oof_predictions"]
+        assert oof_grp is not None
+
+        boosters_grp: List[List[Booster]] = []
+        stats_grp: List[Dict[str, Any]] = []
+        k_off = 0
+        for si in spec_indices:
+            sp = self.specs_[si]
+            fam_bsts = all_bsts[k_off : k_off + self.nfold]
+            k_off += self.nfold
+            boosters_grp.append(fam_bsts)
+            n_trees_all = sum(b.num_trees() for b in fam_bsts)
+            n_trees_eff = sum(
+                (b.best_iteration * self.num_class_) if b.best_iteration > 0 else b.num_trees() for b in fam_bsts
+            )
+            stats_grp.append(
+                {
+                    "name": sp.name,
+                    "oblique": bool(sp.oblique),
+                    "train_s": float(dt_train / max(1, n_grp)),
+                    "batch_wall_s": float(dt_train),
+                    "oof_predict_s": 0.0,
+                    "trees_trained": int(n_trees_all),
+                    "effective_trees": int(n_trees_eff),
+                    "trees_per_sec": float(n_trees_all / max(dt_train, 1e-9)),
+                    "peak_vram_mb": 0.0,
+                }
+            )
+        return boosters_grp, oof_grp, stats_grp
+
     def fit(
         self,
         X: Any,
@@ -1464,7 +1572,21 @@ class DiverseEnsemble:
         n_rows = y_arr.shape[0]
         self._is_dataframe = PANDAS_INSTALLED and isinstance(X, pd_DataFrame)
         base_params = _canonicalize_params(dict(self.base_params))
-        base_params.setdefault("objective", "binary" if self.task == "binary" else "regression")
+        if self.task == "multiclass":
+            y_int = np.rint(y_arr).astype(np.int64)
+            if y_int.size > 0 and int(y_int.min()) < 0:
+                raise ValueError(f"multiclass labels must be non-negative integers 0..C-1, got min={int(y_int.min())}")
+            inferred_c = (int(y_int.max()) + 1) if y_int.size > 0 else 2
+            self.num_class_ = self.num_class if self.num_class is not None else inferred_c
+            if self.num_class_ < 2:
+                raise ValueError(f"multiclass requires at least 2 classes, got {self.num_class_}")
+            if y_int.size > 0 and int(y_int.max()) >= self.num_class_:
+                raise ValueError(f"multiclass label {int(y_int.max())} out of range for num_class={self.num_class_}")
+            base_params.setdefault("objective", "multiclass")
+            base_params["num_class"] = self.num_class_
+        else:
+            self.num_class_ = 1
+            base_params.setdefault("objective", "binary" if self.task == "binary" else "regression")
         base_params.setdefault("device_type", self.device_type)
         base_params.setdefault("feature_pre_filter", False)
         base_params.setdefault("verbose", -1)
@@ -1499,11 +1621,12 @@ class DiverseEnsemble:
             self.specs_ = list(self.specs_input)
         else:
             catalog_na_rate = 0.0 if "missing_value_policy" in base_params else self.na_rate_
-            min_cls_n = (
-                int(round(profile.minority_rate * n_rows))
-                if (self.task == "binary" and profile is not None and n_rows > 0)
-                else 0
-            )
+            if self.task == "binary" and profile is not None and n_rows > 0:
+                min_cls_n = int(round(profile.minority_rate * n_rows))
+            elif self.task == "multiclass" and n_rows > 0:
+                min_cls_n = int(np.bincount(y_arr.astype(np.int64), minlength=int(self.num_class or 0)).min())
+            else:
+                min_cls_n = 0
             eff_nfold = (
                 int(np.unique(np.asarray(fold_ids).ravel()).size)
                 if (fold_ids is not None and np.asarray(fold_ids).size > 0)
@@ -1534,7 +1657,8 @@ class DiverseEnsemble:
                 lin_obj in ("binary", "binary_logloss", "regression", "regression_l2", "l2", "rmse", "l2_root")
             )
             if (
-                self.include_linear_trees is not False
+                self.task != "multiclass"
+                and self.include_linear_trees is not False
                 and not _parse_bool_param(base_params.get("linear_tree", False))
                 and (self.include_linear_trees is True or lin_compat_ok)
             ):
@@ -1572,18 +1696,19 @@ class DiverseEnsemble:
         ):
             raise ValueError("BalancedRUS / BalancedROS / tomek specs require task='binary'")
 
-        # Build deterministic stratified (binary) or KFold (regression) fold_ids natively in C++.
+        # Build deterministic stratified (binary/multiclass) or KFold (regression) fold_ids natively in C++.
         if fold_ids is None:
             if self.nfold > 255:
                 raise ValueError(f"nfold must be <= 255 for uint8 fold_ids, got {self.nfold}")
-            mode = 1 if self.task == "binary" else 0
+            is_cls = self.task in ("binary", "multiclass")
+            mode = 1 if is_cls else 0
             fids = _build_fold_ids_native(
                 n_rows,
                 self.nfold,
                 mode=mode,
                 shuffle=True,
                 seed=self.seed,
-                labels=y_arr.astype(np.float64) if self.task == "binary" else None,
+                labels=y_arr.astype(np.float64) if is_cls else None,
             ).astype(np.uint8)
         else:
             fids_i64 = np.asarray(fold_ids).ravel()
@@ -1619,7 +1744,11 @@ class DiverseEnsemble:
         oblique_indices = [i for i, sp in enumerate(self.specs_) if sp.oblique]
 
         m_total = len(self.specs_)
-        oof_raw = np.empty((n_rows, m_total), dtype=np.float64)
+        oof_raw = (
+            np.empty((n_rows, m_total, self.num_class_), dtype=np.float64)
+            if self.task == "multiclass"
+            else np.empty((n_rows, m_total), dtype=np.float64)
+        )
         self.family_boosters_ = [[] for _ in range(m_total)]
         self.family_stats_ = [{} for _ in range(m_total)]
         self.oblique_pool_ = None
@@ -1630,10 +1759,10 @@ class DiverseEnsemble:
         self._n_after_ctr_features = self._n_raw_features
         self._unified_feature_space_ = True
 
-        # Fit optional native CatBoost-style 1-way + 2-way fold-clean CTR pool once.
+        # Fit optional native CatBoost-style 1-way + 2-way fold-clean CTR pool once (scalar tasks).
         cat_ctr_fit_s = 0.0
         X_after_ctr: Any = X
-        if self._should_apply_cat_ctr(cat_indices, cat_cards):
+        if self.task != "multiclass" and self._should_apply_cat_ctr(cat_indices, cat_cards):
             t_ctr = time.perf_counter()
             ctr_pool = CatCTRPool(
                 max_order=self.cat_ctr_max_order,
@@ -1757,21 +1886,34 @@ class DiverseEnsemble:
                     ob_mask[self._n_raw_features : n_after_ctr] = 0
                 spec_feature_masks = {i: (ob_mask if sp.oblique else raw_mask) for i, sp in enumerate(self.specs_)}
 
-            tomek_keep, tomek_exempt = self._tomek_keep_mask(X, y_arr, fids)
-            bst_nl, oof_nl, st_nl = self._train_group(
-                non_linear_indices,
-                ds_unified,
-                X_train_unified,
-                fids,
-                base_params,
-                spec_feature_masks=spec_feature_masks,
-                tomek_keep=tomek_keep,
-                tomek_exempt=tomek_exempt,
-            )
-            for pos, si in enumerate(non_linear_indices):
-                self.family_boosters_[si] = bst_nl[pos]
-                oof_raw[:, si] = oof_nl[:, pos]
-                self.family_stats_[si] = st_nl[pos]
+            if self.task == "multiclass":
+                bst_nl, oof_nl, st_nl = self._train_multiclass_native(
+                    non_linear_indices,
+                    ds_unified,
+                    fids,
+                    base_params,
+                    spec_feature_masks=spec_feature_masks,
+                )
+                for pos, si in enumerate(non_linear_indices):
+                    self.family_boosters_[si] = bst_nl[pos]
+                    oof_raw[:, si, :] = oof_nl[:, pos, :]
+                    self.family_stats_[si] = st_nl[pos]
+            else:
+                tomek_keep, tomek_exempt = self._tomek_keep_mask(X, y_arr, fids)
+                bst_nl, oof_nl, st_nl = self._train_group(
+                    non_linear_indices,
+                    ds_unified,
+                    X_train_unified,
+                    fids,
+                    base_params,
+                    spec_feature_masks=spec_feature_masks,
+                    tomek_keep=tomek_keep,
+                    tomek_exempt=tomek_exempt,
+                )
+                for pos, si in enumerate(non_linear_indices):
+                    self.family_boosters_[si] = bst_nl[pos]
+                    oof_raw[:, si] = oof_nl[:, pos]
+                    self.family_stats_[si] = st_nl[pos]
 
         if linear_indices:
             for si in linear_indices:
@@ -1857,9 +1999,8 @@ class DiverseEnsemble:
         self.oof_raw_ = oof_raw
         sig_scale = float(self.base_params.get("sigmoid", 1.0)) if self.task == "binary" else 1.0
         for si in range(m_total):
-            self.family_stats_[si]["oof_metric"] = _eval_oof_loss(
-                oof_raw[:, si] * sig_scale, self.y_train_, task=self.task, space="raw"
-            )
+            fam_oof = oof_raw[:, si, :] if self.task == "multiclass" else (oof_raw[:, si] * sig_scale)
+            self.family_stats_[si]["oof_metric"] = _eval_oof_loss(fam_oof, self.y_train_, task=self.task, space="raw")
         self.total_trees_trained_ = sum(int(st.get("trees_trained", 0)) for st in self.family_stats_)
 
         # 3. Fit selector & compile winning sparse subset into ONE pruned native Booster.
@@ -1874,7 +2015,7 @@ class DiverseEnsemble:
             sel_method = "nn_ridge"
         self.select(method=sel_method, alphas=alphas)
 
-        # 4. Optional native pure-tree L2 residual stacker (CV-gated against L1 OOF loss).
+        # 4. Optional native pure-tree L2 residual stacker (CV-gated against L1 OOF loss, scalar tasks).
         l2_fit_s = 0.0
         canon_obj = (
             str(base_params.get("objective", "binary" if self.task == "binary" else "regression")).strip().lower()
@@ -1882,7 +2023,11 @@ class DiverseEnsemble:
         l2_obj_ok = (
             canon_obj in ("binary", "binary_logloss")
             if self.task == "binary"
-            else canon_obj in ("regression", "regression_l2", "l2", "rmse", "l2_root")
+            else (
+                canon_obj in ("regression", "regression_l2", "l2", "rmse", "l2_root")
+                if self.task == "regression"
+                else False
+            )
         )
         if (
             self.meta_learner in ("gbdt_residual", "auto")
@@ -2160,7 +2305,84 @@ class DiverseEnsemble:
         self._l2_top_col_indices = []
         self._l2_surviving_weights = None
         self._l2_intercept = 0.0
+        self.class_intercepts_ = None
         selected_trees = 0
+
+        if self.task == "multiclass":
+            if method not in ("nn_logistic", "nn_logistic_simplex"):
+                raise ValueError(
+                    f"Multiclass DiverseEnsemble supports selector='nn_logistic' or 'nn_logistic_simplex', got {method!r}"
+                )
+            t0 = time.perf_counter()
+            alpha_grid = tuple(alphas) if alphas is not None else (0.0, 1e-5, 1e-4, 1e-3, 1e-2, 1e-1, 1.0)
+            w_mc, cb_mc, best_alpha_mc, cv_loss_mc = select_multiclass_ensemble_weights_cv(
+                self.oof_raw_,
+                self.y_train_,
+                simplex=(method == "nn_logistic_simplex"),
+                alphas=alpha_grid,
+                fold_ids=self.fold_ids_,
+                fit_intercept=True,
+            )
+            dt_sel = float(time.perf_counter() - t0)
+            res = SelectionResult(
+                method=method,
+                weights=w_mc,
+                intercept=0.0,
+                alpha=best_alpha_mc,
+                oof_metric=cv_loss_mc,
+                prediction_space="raw",
+                n_selected=int(np.sum(w_mc > 0.0)),
+                fit_time_s=dt_sel,
+            )
+            self.selection_ = res
+            self.class_intercepts_ = cb_mc
+
+            t_comp = time.perf_counter()
+            sel_bsts: List[Booster] = []
+            sel_ws: List[float] = []
+            any_oblique = False
+            for idx, sp in enumerate(self.specs_):
+                w_fam = float(w_mc[idx])
+                if w_fam <= 0.0:
+                    continue
+                fold_bsts = self.family_boosters_[idx]
+                if not fold_bsts:
+                    continue
+                w_each = w_fam / float(len(fold_bsts))
+                for b in fold_bsts:
+                    sel_bsts.append(b)
+                    sel_ws.append(w_each)
+                if sp.oblique:
+                    any_oblique = True
+            if not sel_bsts and self.family_boosters_ and self.family_boosters_[0]:
+                sel_bsts = [self.family_boosters_[0][0]]
+                sel_ws = [0.0]
+            self.selected_uses_oblique_ = any_oblique and self.oblique_pool_ is not None
+            self.unified_booster_ = merge_boosters(
+                sel_bsts,
+                weights=sel_ws,
+                use_best_iteration=True,
+                strided_members=False,
+                class_intercepts=cb_mc,
+            )
+            selected_trees += self.unified_booster_.num_trees()
+            na_blocks = int(getattr(self, "na_summary_blocks_", 0))
+            if self.oblique_pool_ is not None or na_blocks > 0:
+                self.unified_booster_.set_oblique_pool(
+                    self.oblique_pool_,
+                    num_raw_features=self._n_after_ctr_features,
+                    raw_col_indices=getattr(self, "_oblique_raw_col_indices", None),
+                    zero_terms=(self.oblique_pool_ is not None and not self.selected_uses_oblique_),
+                    na_summary_blocks=na_blocks,
+                    na_raw_limit=int(self._n_raw_features or 0) if na_blocks > 0 else 0,
+                )
+            if self.selected_uses_oblique_:
+                self.oblique_booster_ = self.unified_booster_
+            else:
+                self.raw_booster_ = self.unified_booster_
+            self.selected_trees_ = int(selected_trees)
+            self.timings_["compile_s"] = float(time.perf_counter() - t_comp)
+            return res
 
         has_mixed_linear = any(_is_linear_spec(sp, self.base_params) for sp in self.specs_) and any(
             not _is_linear_spec(sp, self.base_params) for sp in self.specs_
@@ -2367,10 +2589,21 @@ class DiverseEnsemble:
         self.threshold_stats_ = dict(stats)
         return stats
 
+    def predict_proba(self, X: Any, **kwargs: Any) -> np.ndarray:
+        """Predict class probabilities (``(N, 2)`` for binary, ``(N, C)`` for multiclass)."""
+        if self.task == "multiclass":
+            return self.predict(X, raw_score=False, **kwargs)
+        if self.task == "binary":
+            p = self.predict(X, raw_score=False, **kwargs).ravel()
+            return np.column_stack([1.0 - p, p])
+        raise ValueError("predict_proba() is only valid for task='binary' or task='multiclass'")
+
     def predict_classes(self, X: Any, *, threshold: Optional[float] = None, **kwargs: Any) -> np.ndarray:
-        """Predict binary class labels ``{0, 1}`` using ``threshold`` (default: OOF-optimized ``optimal_threshold_``)."""
+        """Predict class labels (binary thresholded ``{0, 1}`` or multiclass argmax ``0..C-1``)."""
+        if self.task == "multiclass":
+            return np.argmax(self.predict(X, raw_score=False, **kwargs), axis=1).astype(np.int32)
         if self.task != "binary":
-            raise ValueError("predict_classes() is only valid for task='binary'")
+            raise ValueError("predict_classes() is only valid for task='binary' or task='multiclass'")
         probs = self.predict(X, raw_score=False, **kwargs)
         thr = float(self.optimal_threshold_ if threshold is None else threshold)
         return (probs >= thr).astype(np.int32)
