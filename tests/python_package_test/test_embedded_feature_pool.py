@@ -31,7 +31,7 @@ def test_feature_pool_interactions_groupby_oof_unseen_nan_and_roundtrip():
     assert pool.num_input_features_ == 4
     assert pool.num_interactions_ >= 1
     assert pool.num_groupby_ >= 1
-    assert pool.num_generated_features_ == pool.num_interactions_ + 3 * pool.num_groupby_
+    assert pool.num_generated_features_ == pool.num_interactions_ + 5 * pool.num_groupby_
     assert X_aug.shape == (n, 4 + pool.num_generated_features_)
     assert np.all(np.isfinite(X_aug[:, 4:]))
 
@@ -41,23 +41,26 @@ def test_feature_pool_interactions_groupby_oof_unseen_nan_and_roundtrip():
     pool_mut = flc.FeaturePool(max_interactions=0, max_groupby_pairs=4, groupby_prior=5.0)
     gb_a = pool_mut.fit_transform(X, y, numeric_cols=[1], categorical_cols=[0], fold_ids=fids, copy_orig=False)
     gb_b = pool_mut.fit_transform(X_mut, y, numeric_cols=[1], categorical_cols=[0], fold_ids=fids, copy_orig=False)
-    # Columns 0 and 1 are group mean and group std -> strictly invariant to fold-0 values!
-    assert gb_a.shape == (n, 3)
-    assert gb_b.shape == (n, 3)
+    # Columns 0..4 are [mean, std, z_score, x - mean, x / (|mean| + 1e-3)]; mean & std are fold-0 invariant!
+    assert gb_a.shape == (n, 5)
+    assert gb_b.shape == (n, 5)
     np.testing.assert_allclose(gb_a[fids == 0, :2], gb_b[fids == 0, :2], rtol=1e-5, atol=1e-5)
+    np.testing.assert_allclose(gb_a[:, 3], X[:, 1] - gb_a[:, 0], rtol=1e-5, atol=1e-5)
+    np.testing.assert_allclose(gb_a[:, 4], X[:, 1] / (np.abs(gb_a[:, 0]) + 1e-3), rtol=1e-5, atol=1e-4)
 
     # Shifted large-mean variance stability (1e9 + delta): must NOT suffer catastrophic cancellation!
     X_shift = np.column_stack([grp, 1e9 + x0])
     pool_sh = flc.FeaturePool(max_interactions=0, max_groupby_pairs=4, groupby_prior=5.0)
     gb_sh = pool_sh.fit_transform(X_shift, y, numeric_cols=[1], categorical_cols=[0], fold_ids=fids, copy_orig=False)
-    assert gb_sh.shape == (n, 3)
+    assert gb_sh.shape == (n, 5)
     np.testing.assert_allclose(gb_sh[:, 1], gb_a[:, 1], rtol=1e-4, atol=1e-4)
     np.testing.assert_allclose(gb_sh[:, 2], gb_a[:, 2], rtol=1e-4, atol=1e-4)
+    np.testing.assert_allclose(gb_sh[:, 3], gb_a[:, 3], rtol=1e-4, atol=1e-4)
     gb_sh_inf = pool_sh.transform(X_shift[:20], copy_orig=False)
     pool_ref = flc.FeaturePool(max_interactions=0, max_groupby_pairs=4, groupby_prior=5.0)
     pool_ref.fit_transform(X[:, :2], y, numeric_cols=[1], categorical_cols=[0], fold_ids=fids, copy_orig=False)
     gb_ref_inf = pool_ref.transform(X[:20, :2], copy_orig=False)
-    np.testing.assert_allclose(gb_sh_inf[:, 1:], gb_ref_inf[:, 1:], rtol=1e-4, atol=1e-4)
+    np.testing.assert_allclose(gb_sh_inf[:, 1:4], gb_ref_inf[:, 1:4], rtol=1e-4, atol=1e-4)
 
     # Unseen category + NaN + Inf + huge magnitude safety at transform time.
     X_edge = np.array(
@@ -376,3 +379,154 @@ def test_multiclass_diverse_ensemble_3stage_embedded_pipeline(device_type):
     if device_type == "cuda":
         p_gpu = bst.predict(df.iloc[300:], device="cuda")
         np.testing.assert_allclose(p_gpu, p_cpu, rtol=1e-4, atol=1e-4)
+
+
+@pytest.mark.parametrize("device_type", ["cpu", "cuda"])
+def test_feature_pool_v2_nonlinear_ops_pseudo_cat_and_v1_compat(device_type, tmp_path):
+    """Verify PR 14 v2: histogram non-linear screening, ops 4..6, pseudo-cat quantile groupby, and v1 compat."""
+    if device_type == "cuda" and os.environ.get("TASK", "") != "cuda":
+        pytest.skip("CUDA tests run under TASK=cuda")
+
+    rng = np.random.default_rng(1414)
+    n = 600
+    # 1) Non-linear U-shaped product signal where linear Pearson |r| is ~0 (symmetric around 0).
+    u0 = rng.uniform(-3.0, 3.0, size=n)
+    u1 = rng.uniform(-3.0, 3.0, size=n)
+    u2 = rng.normal(size=n)
+    y_nl = (((u0 * u1) ** 2) > 2.5).astype(np.float64)
+    X_nl = np.column_stack([u0, u1, u2]).astype(np.float64)
+    p_nl = flc.FeaturePool(max_interactions=4, max_groupby_pairs=0, min_interaction_gain=0.05)
+    p_nl.fit_transform(X_nl, y_nl, numeric_cols=[0, 1, 2], copy_orig=False)
+    assert p_nl.is_fitted_ is True
+    assert p_nl.num_interactions_ >= 1
+
+    # 2) Explicit verification of v2 ops 4 (signed_ratio), 5 (norm_diff), 6 (log_ratio) on CPU & CUDA!
+    v2_ops_txt = (
+        "feature_pool:\n"
+        "version=2\n"
+        "num_input_features=2\n"
+        "num_interactions=3\n"
+        "num_groupby=0\n"
+        "groupby_prior=5\n"
+        "inter_col0=0 0 0\n"
+        "inter_col1=1 1 1\n"
+        "inter_op=4 5 6\n"
+        "gb_cat_col=\n"
+        "gb_num_col=\n"
+        "gb_global_mean=\n"
+        "gb_global_std=\n"
+        "gb_table_offsets=0\n"
+        "gb_table_keys=\n"
+        "gb_table_mean=\n"
+        "gb_table_std=\n"
+        "gb_bin_offsets=0\n"
+        "gb_bin_edges=\n"
+        "end of feature_pool\n"
+    )
+    p_ops = flc.FeaturePool.from_string(v2_ops_txt)
+    assert p_ops.num_interactions_ == 3
+    X_ops = np.array([[4.0, -2.0], [4.0, 0.0], [-3.0, 5.0], [np.nan, 2.0]], dtype=np.float32)
+    out_ops = p_ops.transform(X_ops, copy_orig=False, dtype=np.float32)
+    # Row 0: a=4, b=-2 -> signed_ratio = 4/(-2.001), norm_diff = 6/(6.001), log_ratio = log1p(4) - (-log1p(2))
+    np.testing.assert_allclose(out_ops[0, 0], 4.0 / -2.001, rtol=1e-5)
+    np.testing.assert_allclose(out_ops[0, 1], 6.0 / 6.001, rtol=1e-5)
+    np.testing.assert_allclose(out_ops[0, 2], np.log1p(4.0) + np.log1p(2.0), rtol=1e-5)
+    # Row 1: b=0.0 -> denom = +1e-3 -> 4000.0
+    np.testing.assert_allclose(out_ops[1, 0], 4000.0, rtol=1e-4)
+    assert np.all(np.isnan(out_ops[3]))
+
+    # Train Booster with v2 ops pool attached and check CPU/CUDA parity!
+    X_op_tr = rng.normal(size=(240, 2)).astype(np.float32)
+    X_op_aug = p_ops.transform(X_op_tr, copy_orig=True, dtype=np.float32)
+    y_op = (X_op_aug[:, 2] + 2.0 * X_op_aug[:, 3] - X_op_aug[:, 4]).astype(np.float32)
+    bst_ops = flc.train(
+        {"objective": "regression", "num_leaves": 15, "verbose": -1, "num_threads": 2},
+        flc.Dataset(X_op_aug, label=y_op),
+        num_boost_round=15,
+    )
+    bst_ops.set_feature_pool(p_ops)
+    pred_ops_cpu = bst_ops.predict(X_ops, device="cpu")
+    if device_type == "cuda":
+        np.testing.assert_allclose(bst_ops.predict(X_ops, device="cuda"), pred_ops_cpu, rtol=1e-4, atol=1e-4)
+
+    # 3) All-numeric pseudo-categorical quantile group-by (0 categorical cols!) + OOF + .falb + CPU/CUDA parity!
+    x0 = rng.uniform(-4.0, 4.0, size=n)
+    x1 = 3.0 * np.sin(x0) + rng.normal(scale=0.3, size=n)
+    x2 = 2.0 * x0 + rng.normal(scale=0.5, size=n)
+    x3 = rng.normal(size=n)
+    X_allnum = np.column_stack([x0, x1, x2, x3]).astype(np.float32)
+    fids = (np.arange(n) % 5).astype(np.uint8)
+    p_pseudo = flc.FeaturePool(max_interactions=0, max_groupby_pairs=4, groupby_prior=5.0)
+    X_ps_aug = p_pseudo.fit_transform(
+        X_allnum, None, numeric_cols=[0, 1, 2, 3], categorical_cols=[], fold_ids=fids, copy_orig=True
+    )
+    assert p_pseudo.is_fitted_ is True
+    assert p_pseudo.num_groupby_ >= 1
+    assert p_pseudo.num_generated_features_ == 5 * p_pseudo.num_groupby_
+    txt_ps = p_pseudo.to_string()
+    assert "version=2" in txt_ps
+    assert "gb_bin_edges=" in txt_ps
+
+    # Verify NaN input rows transform cleanly without Inf/crash and persist through .falb & CPU/CUDA.
+    X_ps_te = X_allnum[:30].copy()
+    X_ps_te[0, 0] = np.nan
+    X_ps_te[1, 1] = np.nan
+    y_ps = (2.0 * x1 - x2 + rng.normal(scale=0.2, size=n)).astype(np.float32)
+    bst_ps = flc.train(
+        {"objective": "regression", "num_leaves": 15, "verbose": -1, "num_threads": 2},
+        flc.Dataset(X_ps_aug, label=y_ps),
+        num_boost_round=15,
+    )
+    bst_ps.set_feature_pool(p_pseudo)
+    falb_ps = str(tmp_path / f"pseudo_v2_{device_type}.falb")
+    bst_ps.save_model(falb_ps)
+    bst_ps_re = flc.Booster(model_file=falb_ps)
+    pred_ps_cpu = bst_ps.predict(X_ps_te, device="cpu")
+    np.testing.assert_allclose(bst_ps_re.predict(X_ps_te, device="cpu"), pred_ps_cpu, rtol=1e-5, atol=1e-5)
+    if device_type == "cuda":
+        np.testing.assert_allclose(bst_ps_re.predict(X_ps_te, device="cuda"), pred_ps_cpu, rtol=1e-4, atol=1e-4)
+
+    # 4) Backward-compatible version=1 FeaturePool deserialization (3 features/groupby, CPU & CUDA parity).
+    v1_txt = (
+        "feature_pool:\n"
+        "version=1\n"
+        "num_input_features=2\n"
+        "num_interactions=1\n"
+        "num_groupby=1\n"
+        "groupby_prior=5\n"
+        "inter_col0=0\n"
+        "inter_col1=1\n"
+        "inter_op=2\n"
+        "gb_cat_col=0\n"
+        "gb_num_col=1\n"
+        "gb_global_mean=1.5\n"
+        "gb_global_std=0.5\n"
+        "gb_table_offsets=0 2\n"
+        "gb_table_keys=1 2\n"
+        "gb_table_mean=1.0 2.0\n"
+        "gb_table_std=0.25 0.5\n"
+        "end of feature_pool\n"
+    )
+    p_v1 = flc.FeaturePool.from_string(v1_txt)
+    assert p_v1.num_interactions_ == 1
+    assert p_v1.num_groupby_ == 1
+    assert p_v1.num_generated_features_ == 4  # 1 interaction + 3 v1 groupby features
+    X_v1 = np.array([[0.0, 1.5], [1.0, 3.0], [9.0, 2.0]], dtype=np.float32)
+    out_v1 = p_v1.transform(X_v1, copy_orig=False, dtype=np.float32)
+    assert out_v1.shape == (3, 4)
+    np.testing.assert_allclose(out_v1[0], [0.0, 1.0, 0.25, (1.5 - 1.0) / (0.25 + 1e-6)], rtol=1e-5)
+    np.testing.assert_allclose(out_v1[1], [3.0, 2.0, 0.5, (3.0 - 2.0) / (0.5 + 1e-6)], rtol=1e-5)
+    np.testing.assert_allclose(out_v1[2], [18.0, 1.5, 0.5, (2.0 - 1.5) / (0.5 + 1e-6)], rtol=1e-5)
+    # Re-serializing a loaded v1 pool keeps version=1!
+    assert "version=1\n" in p_v1.to_string()
+    X_v1_tr = np.column_stack([rng.integers(0, 2, size=120), rng.normal(size=120)]).astype(np.float32)
+    X_v1_aug = p_v1.transform(X_v1_tr, copy_orig=True, dtype=np.float32)
+    bst_v1 = flc.train(
+        {"objective": "regression", "num_leaves": 7, "verbose": -1, "num_threads": 2},
+        flc.Dataset(X_v1_aug, label=X_v1_aug[:, 2] + X_v1_aug[:, 5]),
+        num_boost_round=10,
+    )
+    bst_v1.set_feature_pool(p_v1)
+    p_v1_cpu = bst_v1.predict(X_v1, device="cpu")
+    if device_type == "cuda":
+        np.testing.assert_allclose(bst_v1.predict(X_v1, device="cuda"), p_v1_cpu, rtol=1e-4, atol=1e-4)

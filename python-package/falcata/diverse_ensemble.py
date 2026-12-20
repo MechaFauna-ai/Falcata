@@ -2332,12 +2332,14 @@ class DiverseEnsemble:
             else:
                 fp_num_cols = [j for j in range(self._n_raw_features) if j not in raw_cat_set_fp]
             fp_cat_cols = list(cat_indices)
-            eff_max_inter = 16 if (use_fi and len(fp_num_cols) >= 2) else 0
-            eff_max_gb = 6 if (use_gb and len(fp_cat_cols) >= 1 and len(fp_num_cols) >= 1) else 0
+            is_hi_preset = self.preset in ("standard", "automl")
+            eff_max_inter = (36 if is_hi_preset else 24) if (use_fi and len(fp_num_cols) >= 2) else 0
+            can_gb = (len(fp_cat_cols) >= 1 and len(fp_num_cols) >= 1) or (len(fp_num_cols) >= 3 and n_rows >= 100)
+            eff_max_gb = (12 if is_hi_preset else 8) if (use_gb and can_gb) else 0
             if eff_max_inter > 0 or eff_max_gb > 0:
                 t_fp = time.perf_counter()
                 eff_min_gain = (
-                    max(0.02, 0.5 / float(np.sqrt(max(n_rows, 1)))) if self.feature_interactions == "auto" else 0.02
+                    max(0.015, 0.45 / float(np.sqrt(max(n_rows, 1)))) if self.feature_interactions == "auto" else 0.015
                 )
                 fp_pool = FeaturePool(
                     max_interactions=eff_max_inter,

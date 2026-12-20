@@ -23,28 +23,48 @@
 namespace Falcata {
 
 /*!
- * \brief Native C++/CUDA embedded feature-engineering pool (pairwise numeric interactions +
- *        empirical-Bayes group-by aggregations) attached directly inside a Booster/GBDT.
+ * \brief Native C++/CUDA embedded feature-engineering pool ("Falcata-Prep" v2: pairwise numeric
+ *        interactions + empirical-Bayes relative group-by aggregations with optional pseudo-categorical
+ *        quantile binning) attached directly inside a Booster/GBDT.
  *
  * Pipeline order when composed with CatCTRPool and ObliquePool:
  *   raw[0..P) -> CatCTRPool -> FeaturePool -> ObliquePool -> Trees.
  *
  * Output layout appended after ``num_input_features``:
- *   1. ``num_interactions`` pairwise numeric features (``op`` in {0: a-b, 1: a+b, 2: a*b, 3: a/(|b|+1e-3)}),
+ *   1. ``num_interactions`` pairwise numeric features (``op`` in:
+ *      0: a - b,
+ *      1: a + b,
+ *      2: a * b,
+ *      3: a / (|b| + 1e-3),
+ *      4: a / (b + (b < 0 ? -1e-3 : 1e-3)) [signed ratio, v2],
+ *      5: (a - b) / (|a| + |b| + 1e-3) [normalized diff, v2],
+ *      6: signed_log1p(a) - signed_log1p(b) [log-ratio, v2]),
  *      each clamped to [-1e15, 1e15] with NaN propagated cleanly.
- *   2. ``3 * num_groupby`` empirical-Bayes group-by features per ``(cat_col, num_col)`` spec:
- *      ``[shrunk_mean, shrunk_std, z_score]`` using sorted CSR lookup tables keyed on encoded category codes.
+ *   2. ``gb_features_per_spec * num_groupby`` empirical-Bayes group-by features per ``(cat_col, num_col)`` spec:
+ *      - v1 (``gb_features_per_spec == 3``): ``[shrunk_mean, shrunk_std, z_score]``
+ *      - v2 (``gb_features_per_spec == 5``): ``[shrunk_mean, shrunk_std, z_score, x - shrunk_mean, x / (|shrunk_mean| + 1e-3)]``
+ *      using sorted CSR lookup tables keyed on encoded category codes (or quantile bin codes when
+ *      ``gb_bin_offsets[g] < gb_bin_offsets[g + 1]``).
  */
 struct EmbeddedFeaturePool {
-  static constexpr int kFormatVersion = 1;
+  static constexpr int kFormatVersionV1 = 1;
+  static constexpr int kFormatVersion = 2;
+  static constexpr int32_t kGroupByFeaturesV1 = 3;
+  static constexpr int32_t kGroupByFeaturesV2 = 5;
   static constexpr int32_t kOpDiff = 0;
   static constexpr int32_t kOpSum = 1;
   static constexpr int32_t kOpProd = 2;
   static constexpr int32_t kOpRatio = 3;
+  static constexpr int32_t kOpSignedRatio = 4;
+  static constexpr int32_t kOpNormDiff = 5;
+  static constexpr int32_t kOpLogRatio = 6;
+  static constexpr int32_t kOpMax = kOpLogRatio;
   static constexpr double kRatioEps = 1e-3;
   static constexpr double kZScoreEps = 1e-6;
   static constexpr double kMaxAbsValue = 1e15;
 
+  int32_t format_version = kFormatVersion;
+  int32_t gb_features_per_spec = kGroupByFeaturesV2;
   int32_t num_input_features = 0;
   int32_t num_generated_features = 0;
 
@@ -66,6 +86,13 @@ struct EmbeddedFeaturePool {
   std::vector<double> gb_table_mean;      // [total_entries], empirical-Bayes shrunk group mean
   std::vector<double> gb_table_std;       // [total_entries], empirical-Bayes shrunk group std (>= 0)
 
+  // Optional quantile bin edges per group-by spec for pseudo-categorical numeric columns (v2).
+  // When gb_bin_offsets[g] == gb_bin_offsets[g + 1], gb_cat_col[g] is a true categorical column.
+  // Otherwise, gb_bin_edges[lo..hi) holds strictly ascending split thresholds mapping finite values to
+  // 1-based bin codes [1 .. (hi - lo + 1)], with non-finite values mapped to 0.
+  std::vector<int64_t> gb_bin_offsets;  // [num_groupby + 1]
+  std::vector<double> gb_bin_edges;     // [total_bin_edges]
+
   // Sorted unique referenced input columns for sparse/dense validation.
   std::vector<int32_t> referenced_cols;
 
@@ -86,6 +113,10 @@ struct EmbeddedFeaturePool {
     return v;
   }
 
+  static inline double SignedLog1p(double u) {
+    return (u < 0.0) ? -std::log1p(-u) : std::log1p(u);
+  }
+
   static inline double EvalInteractionOp(double a, double b, int32_t op) {
     if (!std::isfinite(a) || !std::isfinite(b)) {
       return std::numeric_limits<double>::quiet_NaN();
@@ -97,6 +128,15 @@ struct EmbeddedFeaturePool {
       val = a + b;
     } else if (op == kOpProd) {
       val = a * b;
+    } else if (op == kOpRatio) {
+      val = a / (std::fabs(b) + kRatioEps);
+    } else if (op == kOpSignedRatio) {
+      const double denom = b + ((b < 0.0) ? -kRatioEps : kRatioEps);
+      val = a / denom;
+    } else if (op == kOpNormDiff) {
+      val = (a - b) / (std::fabs(a) + std::fabs(b) + kRatioEps);
+    } else if (op == kOpLogRatio) {
+      val = SignedLog1p(a) - SignedLog1p(b);
     } else {
       val = a / (std::fabs(b) + kRatioEps);
     }
@@ -106,8 +146,41 @@ struct EmbeddedFeaturePool {
     return ClampAbs(val);
   }
 
+  inline uint32_t EncodeGroupKey(int32_t g, double v) const {
+    const int64_t blo = gb_bin_offsets[static_cast<size_t>(g)];
+    const int64_t bhi = gb_bin_offsets[static_cast<size_t>(g + 1)];
+    if (blo == bhi) {
+      return EmbeddedCatCTRPool::EncodeCatCode(v);
+    }
+    if (!std::isfinite(v)) {
+      return 0u;
+    }
+    int64_t l = blo;
+    int64_t r = bhi;
+    while (l < r) {
+      const int64_t mid = l + ((r - l) >> 1);
+      if (gb_bin_edges[static_cast<size_t>(mid)] < v) {
+        l = mid + 1;
+      } else {
+        r = mid;
+      }
+    }
+    return static_cast<uint32_t>(l - blo + 1);
+  }
+
+  inline uint32_t EncodeGroupKeyFloat(int32_t g, float v) const {
+    const int64_t blo = gb_bin_offsets[static_cast<size_t>(g)];
+    const int64_t bhi = gb_bin_offsets[static_cast<size_t>(g + 1)];
+    if (blo == bhi) {
+      return EmbeddedCatCTRPool::EncodeCatCodeFloat(v);
+    }
+    return EncodeGroupKey(g, static_cast<double>(v));
+  }
+
   bool operator==(const EmbeddedFeaturePool& other) const {
-    return num_input_features == other.num_input_features &&
+    return format_version == other.format_version &&
+           gb_features_per_spec == other.gb_features_per_spec &&
+           num_input_features == other.num_input_features &&
            num_generated_features == other.num_generated_features &&
            num_interactions == other.num_interactions &&
            inter_col0 == other.inter_col0 &&
@@ -122,7 +195,9 @@ struct EmbeddedFeaturePool {
            gb_table_offsets == other.gb_table_offsets &&
            gb_table_keys == other.gb_table_keys &&
            gb_table_mean == other.gb_table_mean &&
-           gb_table_std == other.gb_table_std;
+           gb_table_std == other.gb_table_std &&
+           gb_bin_offsets == other.gb_bin_offsets &&
+           gb_bin_edges == other.gb_bin_edges;
   }
 
   bool operator!=(const EmbeddedFeaturePool& other) const {
@@ -134,6 +209,10 @@ struct EmbeddedFeaturePool {
   }
 
   void ValidateAndPrepare(int32_t model_num_features_or_neg1) {
+    if (format_version != kFormatVersionV1 && format_version != kFormatVersion) {
+      Log::Fatal("EmbeddedFeaturePool: unsupported format_version %d", format_version);
+    }
+    gb_features_per_spec = (format_version == kFormatVersionV1) ? kGroupByFeaturesV1 : kGroupByFeaturesV2;
     if (num_input_features < 1) {
       Log::Fatal("EmbeddedFeaturePool: num_input_features (%d) must be >= 1", num_input_features);
     }
@@ -147,8 +226,8 @@ struct EmbeddedFeaturePool {
     if (!std::isfinite(groupby_prior) || groupby_prior <= 0.0) {
       Log::Fatal("EmbeddedFeaturePool: groupby_prior (%g) must be finite and > 0", groupby_prior);
     }
-    const int64_t gen_i64 =
-        static_cast<int64_t>(num_interactions) + static_cast<int64_t>(num_groupby) * 3;
+    const int64_t gen_i64 = static_cast<int64_t>(num_interactions) +
+                            static_cast<int64_t>(num_groupby) * static_cast<int64_t>(gb_features_per_spec);
     if (gen_i64 <= 0 || gen_i64 > std::numeric_limits<int32_t>::max()) {
       Log::Fatal("EmbeddedFeaturePool: num_generated_features overflows int32");
     }
@@ -168,6 +247,7 @@ struct EmbeddedFeaturePool {
         inter_op.size() != static_cast<size_t>(num_interactions)) {
       Log::Fatal("EmbeddedFeaturePool: interaction vector sizes must equal num_interactions (%d)", num_interactions);
     }
+    const int32_t max_allowed_op = (format_version == kFormatVersionV1) ? kOpRatio : kOpMax;
     referenced_cols.clear();
     for (int32_t k = 0; k < num_interactions; ++k) {
       const int32_t c0 = inter_col0[static_cast<size_t>(k)];
@@ -177,8 +257,9 @@ struct EmbeddedFeaturePool {
         Log::Fatal("EmbeddedFeaturePool: interaction[%d] cols (%d, %d) out of range [0, %d)",
                    k, c0, c1, num_input_features);
       }
-      if (op < kOpDiff || op > kOpRatio) {
-        Log::Fatal("EmbeddedFeaturePool: interaction[%d] invalid op %d", k, op);
+      if (op < kOpDiff || op > max_allowed_op) {
+        Log::Fatal("EmbeddedFeaturePool: interaction[%d] invalid op %d for format version %d",
+                   k, op, format_version);
       }
       referenced_cols.push_back(c0);
       referenced_cols.push_back(c1);
@@ -196,6 +277,15 @@ struct EmbeddedFeaturePool {
     if (gb_table_offsets[0] != 0) {
       Log::Fatal("EmbeddedFeaturePool: gb_table_offsets[0] must be 0");
     }
+    if (gb_bin_offsets.empty() && gb_bin_edges.empty()) {
+      gb_bin_offsets.assign(static_cast<size_t>(num_groupby) + 1, 0);
+    }
+    if (gb_bin_offsets.size() != static_cast<size_t>(num_groupby) + 1) {
+      Log::Fatal("EmbeddedFeaturePool: gb_bin_offsets size must equal num_groupby + 1");
+    }
+    if (gb_bin_offsets[0] != 0) {
+      Log::Fatal("EmbeddedFeaturePool: gb_bin_offsets[0] must be 0");
+    }
     for (int32_t g = 0; g < num_groupby; ++g) {
       const int32_t cc = gb_cat_col[static_cast<size_t>(g)];
       const int32_t nc = gb_num_col[static_cast<size_t>(g)];
@@ -210,6 +300,9 @@ struct EmbeddedFeaturePool {
       }
       if (gb_table_offsets[static_cast<size_t>(g + 1)] < gb_table_offsets[static_cast<size_t>(g)]) {
         Log::Fatal("EmbeddedFeaturePool: gb_table_offsets must be non-decreasing");
+      }
+      if (gb_bin_offsets[static_cast<size_t>(g + 1)] < gb_bin_offsets[static_cast<size_t>(g)]) {
+        Log::Fatal("EmbeddedFeaturePool: gb_bin_offsets must be non-decreasing");
       }
       referenced_cols.push_back(cc);
       referenced_cols.push_back(nc);
@@ -238,6 +331,26 @@ struct EmbeddedFeaturePool {
         }
       }
     }
+
+    const int64_t total_bins = gb_bin_offsets[static_cast<size_t>(num_groupby)];
+    if (total_bins < 0 || gb_bin_edges.size() != static_cast<size_t>(total_bins)) {
+      Log::Fatal("EmbeddedFeaturePool: gb_bin_edges length must equal gb_bin_offsets[num_groupby]");
+    }
+    if (format_version == kFormatVersionV1 && total_bins > 0) {
+      Log::Fatal("EmbeddedFeaturePool: format version 1 does not support gb_bin_edges");
+    }
+    for (int32_t g = 0; g < num_groupby; ++g) {
+      const int64_t blo = gb_bin_offsets[static_cast<size_t>(g)];
+      const int64_t bhi = gb_bin_offsets[static_cast<size_t>(g + 1)];
+      for (int64_t p = blo; p < bhi; ++p) {
+        if (!std::isfinite(gb_bin_edges[static_cast<size_t>(p)])) {
+          Log::Fatal("EmbeddedFeaturePool: gb_bin_edges[%" PRId64 "] must be finite", p);
+        }
+        if (p > blo && gb_bin_edges[static_cast<size_t>(p)] <= gb_bin_edges[static_cast<size_t>(p - 1)]) {
+          Log::Fatal("EmbeddedFeaturePool: gb_bin_edges must be strictly ascending within spec %d", g);
+        }
+      }
+    }
   }
 
   inline int64_t LookupGroupKey(int32_t g, uint32_t key) const {
@@ -261,21 +374,30 @@ struct EmbeddedFeaturePool {
     for (int32_t k = 0; k < num_interactions; ++k) {
       const double a = in_row[inter_col0[static_cast<size_t>(k)]];
       const double b = in_row[inter_col1[static_cast<size_t>(k)]];
-      out_row[out_idx++] = static_cast<double>(static_cast<float>(EvalInteractionOp(a, b, inter_op[static_cast<size_t>(k)])));
+      out_row[out_idx++] =
+          static_cast<double>(static_cast<float>(EvalInteractionOp(a, b, inter_op[static_cast<size_t>(k)])));
     }
+    const bool emit_rel = (gb_features_per_spec == kGroupByFeaturesV2);
     for (int32_t g = 0; g < num_groupby; ++g) {
-      const uint32_t key = EmbeddedCatCTRPool::EncodeCatCode(in_row[gb_cat_col[static_cast<size_t>(g)]]);
+      const uint32_t key = EncodeGroupKey(g, in_row[gb_cat_col[static_cast<size_t>(g)]]);
       const double x = in_row[gb_num_col[static_cast<size_t>(g)]];
       const int64_t eidx = LookupGroupKey(g, key);
       const double mu =
           (eidx >= 0) ? gb_table_mean[static_cast<size_t>(eidx)] : gb_global_mean[static_cast<size_t>(g)];
       const double sd =
           (eidx >= 0) ? gb_table_std[static_cast<size_t>(eidx)] : gb_global_std[static_cast<size_t>(g)];
-      const double z =
-          std::isfinite(x) ? ClampAbs((x - mu) / (sd + kZScoreEps)) : std::numeric_limits<double>::quiet_NaN();
+      const bool x_fin = std::isfinite(x);
+      const double z = x_fin ? ClampAbs((x - mu) / (sd + kZScoreEps)) : std::numeric_limits<double>::quiet_NaN();
       out_row[out_idx++] = static_cast<double>(static_cast<float>(ClampAbs(mu)));
       out_row[out_idx++] = static_cast<double>(static_cast<float>(ClampAbs(sd)));
       out_row[out_idx++] = static_cast<double>(static_cast<float>(z));
+      if (emit_rel) {
+        const double rdiff = x_fin ? ClampAbs(x - mu) : std::numeric_limits<double>::quiet_NaN();
+        const double rratio =
+            x_fin ? ClampAbs(x / (std::fabs(mu) + kRatioEps)) : std::numeric_limits<double>::quiet_NaN();
+        out_row[out_idx++] = static_cast<double>(static_cast<float>(rdiff));
+        out_row[out_idx++] = static_cast<double>(static_cast<float>(rratio));
+      }
     }
   }
 
@@ -286,19 +408,27 @@ struct EmbeddedFeaturePool {
       const double b = static_cast<double>(in_row[inter_col1[static_cast<size_t>(k)]]);
       out_row[out_idx++] = static_cast<float>(EvalInteractionOp(a, b, inter_op[static_cast<size_t>(k)]));
     }
+    const bool emit_rel = (gb_features_per_spec == kGroupByFeaturesV2);
     for (int32_t g = 0; g < num_groupby; ++g) {
-      const uint32_t key = EmbeddedCatCTRPool::EncodeCatCodeFloat(in_row[gb_cat_col[static_cast<size_t>(g)]]);
+      const uint32_t key = EncodeGroupKeyFloat(g, in_row[gb_cat_col[static_cast<size_t>(g)]]);
       const double x = static_cast<double>(in_row[gb_num_col[static_cast<size_t>(g)]]);
       const int64_t eidx = LookupGroupKey(g, key);
       const double mu =
           (eidx >= 0) ? gb_table_mean[static_cast<size_t>(eidx)] : gb_global_mean[static_cast<size_t>(g)];
       const double sd =
           (eidx >= 0) ? gb_table_std[static_cast<size_t>(eidx)] : gb_global_std[static_cast<size_t>(g)];
-      const double z =
-          std::isfinite(x) ? ClampAbs((x - mu) / (sd + kZScoreEps)) : std::numeric_limits<double>::quiet_NaN();
+      const bool x_fin = std::isfinite(x);
+      const double z = x_fin ? ClampAbs((x - mu) / (sd + kZScoreEps)) : std::numeric_limits<double>::quiet_NaN();
       out_row[out_idx++] = static_cast<float>(ClampAbs(mu));
       out_row[out_idx++] = static_cast<float>(ClampAbs(sd));
       out_row[out_idx++] = static_cast<float>(z);
+      if (emit_rel) {
+        const double rdiff = x_fin ? ClampAbs(x - mu) : std::numeric_limits<double>::quiet_NaN();
+        const double rratio =
+            x_fin ? ClampAbs(x / (std::fabs(mu) + kRatioEps)) : std::numeric_limits<double>::quiet_NaN();
+        out_row[out_idx++] = static_cast<float>(rdiff);
+        out_row[out_idx++] = static_cast<float>(rratio);
+      }
     }
   }
 
@@ -306,7 +436,7 @@ struct EmbeddedFeaturePool {
     std::ostringstream ss;
     ss << std::setprecision(17);
     ss << "\nfeature_pool:\n";
-    ss << "version=" << kFormatVersion << "\n";
+    ss << "version=" << format_version << "\n";
     ss << "num_input_features=" << num_input_features << "\n";
     ss << "num_interactions=" << num_interactions << "\n";
     ss << "num_groupby=" << num_groupby << "\n";
@@ -366,6 +496,18 @@ struct EmbeddedFeaturePool {
       if (i > 0) ss << ' ';
       ss << gb_table_std[i];
     }
+    if (format_version >= kFormatVersion) {
+      ss << "\ngb_bin_offsets=";
+      for (size_t i = 0; i < gb_bin_offsets.size(); ++i) {
+        if (i > 0) ss << ' ';
+        ss << gb_bin_offsets[i];
+      }
+      ss << "\ngb_bin_edges=";
+      for (size_t i = 0; i < gb_bin_edges.size(); ++i) {
+        if (i > 0) ss << ' ';
+        ss << gb_bin_edges[i];
+      }
+    }
     ss << "\nend of feature_pool\n";
     out->append(ss.str());
   }
@@ -378,6 +520,7 @@ struct EmbeddedFeaturePool {
     bool has_ic0 = false, has_ic1 = false, has_iop = false;
     bool has_gc = false, has_gn = false, has_gm = false, has_gs = false;
     bool has_off = false, has_keys = false, has_tm = false, has_ts = false;
+    bool has_boff = false, has_bedg = false;
     for (const auto& line : lines) {
       if (line.empty()) continue;
       const size_t eq = line.find('=');
@@ -437,17 +580,32 @@ struct EmbeddedFeaturePool {
       } else if (key == "gb_table_std") {
         pool->gb_table_std = Common::StringToArray<double>(val, ' ');
         has_ts = true;
+      } else if (key == "gb_bin_offsets") {
+        pool->gb_bin_offsets = Common::StringToArray<int64_t>(val, ' ');
+        has_boff = true;
+      } else if (key == "gb_bin_edges") {
+        pool->gb_bin_edges = Common::StringToArray<double>(val, ' ');
+        has_bedg = true;
       } else {
         Log::Fatal("Model format error: unknown key '%s' in feature_pool section", key.c_str());
       }
     }
-    if (version != kFormatVersion) {
-      Log::Fatal("EmbeddedFeaturePool: unsupported format version %d (expected %d)", version, kFormatVersion);
+    if (version != kFormatVersionV1 && version != kFormatVersion) {
+      Log::Fatal("EmbeddedFeaturePool: unsupported format version %d (expected %d or %d)",
+                 version, kFormatVersionV1, kFormatVersion);
     }
     if (!has_in || !has_ni || !has_ng || !has_pr || !has_ic0 || !has_ic1 || !has_iop ||
         !has_gc || !has_gn || !has_gm || !has_gs || !has_off || !has_keys || !has_tm || !has_ts) {
       Log::Fatal("EmbeddedFeaturePool: missing required field(s) in feature_pool section");
     }
+    if (version == kFormatVersion && (!has_boff || !has_bedg)) {
+      Log::Fatal("EmbeddedFeaturePool: version 2 requires gb_bin_offsets and gb_bin_edges");
+    }
+    if (version == kFormatVersionV1 && (has_boff || has_bedg)) {
+      Log::Fatal("EmbeddedFeaturePool: version 1 does not allow gb_bin_offsets or gb_bin_edges");
+    }
+    pool->format_version = version;
+    pool->gb_features_per_spec = (version == kFormatVersionV1) ? kGroupByFeaturesV1 : kGroupByFeaturesV2;
     pool->ValidateAndPrepare(model_num_features);
     return pool;
   }

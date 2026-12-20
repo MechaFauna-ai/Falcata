@@ -4581,7 +4581,7 @@ FALCATA_C_EXPORT int FLC_FeaturePoolTransform(FeaturePoolHandle pool_handle,
  * \param[out] out_num_input_features Number of input features expected by this pool (nullable)
  * \param[out] out_num_generated_features Number of generated features appended by this pool (nullable)
  * \param[out] out_num_interactions Number of pairwise numeric interaction features (nullable)
- * \param[out] out_num_groupby Number of ``(cat, num)`` group-by specs (3 features each; nullable)
+ * \param[out] out_num_groupby Number of ``(cat, num)`` group-by specs (5 features each in v2, 3 in v1; nullable)
  * \return 0 when succeed, -1 when failure happens
  */
 FALCATA_C_EXPORT int FLC_FeaturePoolGetInfo(FeaturePoolHandle pool_handle,

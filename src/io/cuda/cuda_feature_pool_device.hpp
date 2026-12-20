@@ -29,6 +29,7 @@ class CUDADeviceFeaturePool {
   int32_t total_augmented_features() const { return num_input_features_ + num_generated_features_; }
   int32_t num_interactions() const { return num_interactions_; }
   int32_t num_groupby() const { return num_groupby_; }
+  int32_t gb_features_per_spec() const { return gb_features_per_spec_; }
   double groupby_prior() const { return groupby_prior_; }
   int64_t Bytes() const { return static_cast<int64_t>(device_buf_.Size()); }
 
@@ -43,6 +44,8 @@ class CUDADeviceFeaturePool {
   const uint32_t* d_gb_table_keys() const { return d_gb_table_keys_; }
   const double* d_gb_table_mean() const { return d_gb_table_mean_; }
   const double* d_gb_table_std() const { return d_gb_table_std_; }
+  const int64_t* d_gb_bin_offsets() const { return d_gb_bin_offsets_; }
+  const double* d_gb_bin_edges() const { return d_gb_bin_edges_; }
 
  private:
   int device_id_ = -1;
@@ -50,6 +53,7 @@ class CUDADeviceFeaturePool {
   int32_t num_generated_features_ = 0;
   int32_t num_interactions_ = 0;
   int32_t num_groupby_ = 0;
+  int32_t gb_features_per_spec_ = EmbeddedFeaturePool::kGroupByFeaturesV2;
   double groupby_prior_ = 5.0;
   CUDAVector<uint8_t> device_buf_;
   const int32_t* d_inter_col0_ = nullptr;
@@ -63,6 +67,8 @@ class CUDADeviceFeaturePool {
   const uint32_t* d_gb_table_keys_ = nullptr;
   const double* d_gb_table_mean_ = nullptr;
   const double* d_gb_table_std_ = nullptr;
+  const int64_t* d_gb_bin_offsets_ = nullptr;
+  const double* d_gb_bin_edges_ = nullptr;
 };
 
 /*!

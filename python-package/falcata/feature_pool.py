@@ -104,17 +104,19 @@ if environ.get("FALCATA_BUILD_DOC", "False") != "True":
 
 
 class FeaturePool:
-    """Native C++/CUDA embedded pairwise numeric interactions & fold-clean group-by aggregation pool.
+    """Native C++/CUDA embedded pairwise numeric interactions & fold-clean relative group-by aggregation pool.
 
-    Note that :class:`DiverseEnsemble` in ``"auto"`` mode uses tighter caps (``max_interactions=16``,
-    ``max_groupby_pairs=6``, sample-size-aware ``min_interaction_gain >= 0.02``).
+    Note that :class:`DiverseEnsemble` in ``"auto"`` mode uses preset-adaptive caps (``max_interactions=24/36``,
+    ``max_groupby_pairs=8/12``, sample-size-aware ``min_interaction_gain >= 0.015``).
 
     Parameters
     ----------
     max_interactions : int, default=24
-        Maximum number of pairwise numeric interaction features (diff, sum, prod, safe ratio) to retain.
+        Maximum number of pairwise numeric interaction features (diff, sum, prod, safe ratio,
+        signed ratio, normalized diff, log-ratio) to retain.
     max_groupby_pairs : int, default=8
-        Maximum number of ``(cat_col, num_col)`` group-by pairs (emitting ``mean``, ``std``, ``z_score`` each).
+        Maximum number of ``(cat_col, num_col)`` (or pseudo-categorical quantile-binned numeric) group-by pairs
+        (emitting 5 features each: ``mean``, ``std``, ``z_score``, ``x - mean``, ``x / (|mean| + 1e-3)``).
     groupby_prior : float, default=5.0
         Positive empirical-Bayes shrinkage prior for group-by mean and std.
     min_interaction_gain : float, default=0.015
@@ -304,7 +306,7 @@ class FeaturePool:
         else:
             raise ValueError(f"dtype must be float32 or float64, got {dtype!r}")
 
-        max_gen = self.max_interactions + 3 * self.max_groupby_pairs
+        max_gen = self.max_interactions + 5 * self.max_groupby_pairs
         c_copy_orig = 0 if is_df else (1 if copy_orig else 0)
         out_cols = (ncol + max_gen) if c_copy_orig else max_gen
         out_buf = np.empty((nrow, out_cols), dtype=np_out_dtype)
