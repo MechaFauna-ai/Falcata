@@ -943,20 +943,21 @@ int CUDAEnsembleTrainer::EnsureSlots(const int wanted) {
       max_giant_leaves_init = std::max(max_giant_leaves_init, mp->config.num_leaves);
     }
   }
-  const size_t high_card_giant_headroom =
+  const size_t raw_high_card_giant_headroom =
       (has_high_card_bins && max_giant_leaves_init > 256)
           ? static_cast<size_t>(max_giant_leaves_init) * bin_count * bytes_per_bin_leaf
           : 0ULL;
-  // Soft VRAM budget for wide / high-bin tables: once at least 4 slots are allocated, avoid
+  // Soft VRAM budget for high-cardinality wide tables: once at least 4 slots are allocated, avoid
   // expanding to 16 full histogram slots when total estimated slot VRAM exceeds 2.5 GiB.
   constexpr size_t kWideSoftSlotBudget = 2560ULL << 20;
   while (static_cast<int>(slots_.size()) < capped && !memory_bound_) {
     size_t free_before = 0, total = 0;
     CUDASUCCESS_OR_FATAL(cudaMemGetInfo(&free_before, &total));
+    const size_t high_card_giant_headroom = std::min(raw_high_card_giant_headroom, total / 4);
     const size_t reserve = Reserve(total) + high_card_giant_headroom;
     const size_t init_est = (slot_init_bytes_ > 0 ? slot_init_bytes_ : est_slot_bytes) + normal_leaf_extra;
     const size_t tree_bytes = slot_tree_bytes_ > 0 ? slot_tree_bytes_ : init_est / 2;
-    if (slots_.size() >= 4 &&
+    if (has_high_card_bins && slots_.size() >= 4 &&
         (slots_.size() + 1) * (init_est + tree_bytes) + high_card_giant_headroom > kWideSoftSlotBudget) {
       break;
     }

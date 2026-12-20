@@ -26,16 +26,25 @@ def test_dataset_max_cat_bins_demotes_high_cardinality_natively():
     y = ((hi < 200).astype(np.float32) + (lo < 5).astype(np.float32) + x_num > 0.5).astype(np.float32)
 
     ds_no_cap = flc.Dataset(
-        X, label=y, categorical_feature=[0, 1], params={"max_bin": 255, "max_cat_bins": 0, "device_type": "cpu"}
+        X,
+        label=y,
+        categorical_feature=[0, 1],
+        params={"max_bin": 255, "min_data_in_bin": 1, "max_cat_bins": 0, "device_type": "cpu"},
     ).construct()
     ds_capped = flc.Dataset(
-        X, label=y, categorical_feature=[0, 1], params={"max_bin": 255, "max_cat_bins": 256, "device_type": "cpu"}
+        X,
+        label=y,
+        categorical_feature=[0, 1],
+        params={"max_bin": 255, "min_data_in_bin": 1, "max_cat_bins": 256, "device_type": "cpu"},
     ).construct()
 
     assert ds_no_cap.feature_num_bin(0) > 256
     assert ds_capped.feature_num_bin(0) <= 255
     # Low-cardinality column remains an exact categorical feature untouched.
     assert ds_capped.feature_num_bin(1) == ds_no_cap.feature_num_bin(1)
+
+    with pytest.raises(flc.basic.FalcataError, match="max_cat_bins"):
+        flc.train({"objective": "binary", "max_cat_bins": 128, "verbose": -1}, ds_capped, num_boost_round=1)
 
     bst = flc.train(
         {"objective": "binary", "num_leaves": 15, "device_type": "cpu", "verbose": -1},

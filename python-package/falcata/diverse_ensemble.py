@@ -1482,7 +1482,8 @@ class DiverseEnsemble:
                 self.na_summary_blocks_ = na_blocks
 
         ds_params = dict(base_params)
-        if self.cat_ctr_applied_ and self.cat_high_card_threshold > 0 and "max_cat_bins" not in ds_params:
+        has_explicit_cat_cap = any(alias in ds_params for alias in _ConfigAliases.get("max_cat_bins"))
+        if self.cat_ctr_applied_ and self.cat_high_card_threshold > 0 and not has_explicit_cat_cap:
             ds_params["max_cat_bins"] = self.cat_high_card_threshold
 
         t_ds = time.perf_counter()

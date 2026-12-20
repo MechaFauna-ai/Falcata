@@ -829,7 +829,26 @@ void BinMapper::FindBin(const double* sample_values, int num_sample_values, size
   std::vector<int> cnt_in_bin;  // count of data points in each bin.
   int num_distinct_values = static_cast<int>(distinct_values.size());
   if (bin_type_ == BinType::CategoricalBin && max_cat_bins > 0 && num_distinct_values > max_cat_bins) {
-    bin_type_ = BinType::NumericalBin;
+    // Count distinct valid non-negative integer category codes (matching the categorical branch below)
+    // so negative/out-of-range missing sentinels or fractional duplicates do not trigger false demotion.
+    int valid_cat_cnt = 0;
+    int prev_cat = -1;
+    bool has_prev = false;
+    for (int i = 0; i < num_distinct_values; ++i) {
+      const double dv = distinct_values[i];
+      if (dv < 0.0 || dv >= 2147483648.0) {
+        continue;
+      }
+      const int code = static_cast<int>(dv);
+      if (!has_prev || code != prev_cat) {
+        ++valid_cat_cnt;
+        prev_cat = code;
+        has_prev = true;
+      }
+    }
+    if (valid_cat_cnt > max_cat_bins) {
+      bin_type_ = BinType::NumericalBin;
+    }
   }
   if (bin_type_ == BinType::NumericalBin) {
     if (missing_type_ == MissingType::Zero) {
