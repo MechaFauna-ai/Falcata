@@ -362,7 +362,7 @@ pred_time = booster.predict(X_test)  # predicted survival time exp(F(x))
 ```
 
 - **Numerical stability**: Gradients are clamped to `[-15, 15]` and Hessians to `[1e-16, 15]` (matching XGBoost `survival:aft`); interval-censored likelihoods use cancellation-free closed-form / log-domain formulas for all three distributions.
-- **Note on binary datasets**: Datasets carrying `label_upper_bound` cannot be saved with `Dataset.save_binary()` because the binary dataset format does not persist upper bounds.
+- **Binary datasets**: `Dataset.save_binary()` persists `label_upper_bound` (and ranking `position` metadata) in a backwards-compatible tagged extension block, so interval-censored survival datasets round-trip cleanly without losing upper bounds. (Older Falcata versions written before this extension silently skip the trailing extension block and load without `label_upper_bound` / `position`.)
 
 ### Cox Proportional Hazards (`survival_cox`)
 

@@ -204,7 +204,7 @@ bool NCCLGBDT<GBDT_T>::TrainOneIter(const score_t* gradients, const score_t* hes
 
     // add model
     nccl_topology_->RunOnMasterDevice<NCCLGBDTComponent, void>(nccl_gbdt_components_, [this] (NCCLGBDTComponent* thread_data) -> void {
-      this->models_.emplace_back(thread_data->release_new_tree());
+      this->PushModelTree(std::unique_ptr<Tree>(thread_data->release_new_tree()));
     });
 
     nccl_topology_->RunOnNonMasterDevice<NCCLGBDTComponent, void>(nccl_gbdt_components_, [this] (NCCLGBDTComponent* thread_data) -> void {
@@ -217,7 +217,7 @@ bool NCCLGBDT<GBDT_T>::TrainOneIter(const score_t* gradients, const score_t* hes
     Log::Warning("Stopped training because there are no more leaves that meet the split requirements");
     if (this->models_.size() > static_cast<size_t>(this->num_tree_per_iteration_)) {
       for (int cur_tree_id = 0; cur_tree_id < this->num_tree_per_iteration_; ++cur_tree_id) {
-        this->models_.pop_back();
+        this->PopModelTree();
       }
     }
     return true;

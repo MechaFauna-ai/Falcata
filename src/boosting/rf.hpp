@@ -333,7 +333,7 @@ class RF : public GBDT {
         AddTreeToAveragedScores(new_tree.get(), cur_tree_id, iter_ + num_init_iteration_);
       }
       // add model
-      models_.push_back(std::move(new_tree));
+      PushModelTree(std::move(new_tree));
     }
     InvalidateFlatForest();
     ++iter_;
@@ -361,7 +361,7 @@ class RF : public GBDT {
     }
     // remove model
     for (int cur_tree_id = 0; cur_tree_id < num_tree_per_iteration_; ++cur_tree_id) {
-      models_.pop_back();
+      PopModelTree();
     }
     InvalidateFlatForest();
     --iter_;
@@ -646,7 +646,7 @@ class RF : public GBDT {
         FlushDeferredTrainTrees();
         AddTreeToAveragedScores(new_tree.get(), cur_tree_id, iter_ + num_init_iteration_);
       }
-      models_.push_back(std::move(new_tree));
+      PushModelTree(std::move(new_tree));
     }
     InvalidateFlatForest();
     ++iter_;

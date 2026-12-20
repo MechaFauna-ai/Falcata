@@ -2083,9 +2083,12 @@ bool GBDT::LoadModelFromXGBoostJson(
   models_ = std::move(parsed_trees);
 
   ValidateLeafValueDimensions();
+  ResetLazyShrinkage();
   InvalidateFlatForest();
   num_iteration_for_pred_ = static_cast<int>(models_.size()) / num_tree_per_iteration_;
   num_init_iteration_ = num_iteration_for_pred_;
+  boost_from_average_bias_.clear();
+  shrink_factors_.clear();
   start_iteration_for_pred_ = 0;
   iter_ = 0;
   models_initialized_ = false;
@@ -2341,9 +2344,12 @@ bool GBDT::LoadModelFromCatBoostJson(
   models_ = std::move(parsed_trees);
 
   ValidateLeafValueDimensions();
+  ResetLazyShrinkage();
   InvalidateFlatForest();
   num_iteration_for_pred_ = static_cast<int>(models_.size()) / num_tree_per_iteration_;
   num_init_iteration_ = num_iteration_for_pred_;
+  boost_from_average_bias_.clear();
+  shrink_factors_.clear();
   start_iteration_for_pred_ = 0;
   iter_ = 0;
   models_initialized_ = false;

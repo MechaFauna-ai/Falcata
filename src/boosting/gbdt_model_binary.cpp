@@ -519,6 +519,7 @@ std::string GBDT::SaveModelToBinary(int start_iteration, int num_iteration,
                                     bool with_diagnostics,
                                     bool f32_leaves,
                                     int compress_level) const {
+  FlushLazyShrinkage();
   if (compress_level < 0 || compress_level > 9) {
     Log::Fatal("FALB: compress_level must be in [0, 9] (0 = uncompressed), got %d",
                compress_level);
@@ -1544,6 +1545,7 @@ bool GBDT::LoadModelFromBinary(const char* buffer, size_t len) {
   OMP_THROW_EX();
 
   ValidateLeafValueDimensions();
+  ResetLazyShrinkage();
   InvalidateFlatForest();
   num_iteration_for_pred_ = static_cast<int>(models_.size()) / num_tree_per_iteration_;
   num_init_iteration_ = num_iteration_for_pred_;

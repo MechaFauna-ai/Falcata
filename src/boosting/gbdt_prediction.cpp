@@ -447,6 +447,7 @@ inline void AccumulateVectorLeaf4(const double* tleaves, int num_output,
 }  // namespace
 
 const FlatForest* GBDT::EnsureFlatForest() const {
+  FlushLazyShrinkage();
   if (flat_forest_gen_.load(std::memory_order_acquire) == models_gen_) {
     return flat_forest_.get();
   }
@@ -461,6 +462,7 @@ const FlatForest* GBDT::EnsureFlatForest() const {
 }
 
 const FlatForestF32* GBDT::EnsureFlatForestF32() const {
+  FlushLazyShrinkage();
   if (flat_forest_f32_gen_.load(std::memory_order_acquire) == models_gen_) {
     return flat_forest_f32_.get();
   }
@@ -1376,6 +1378,7 @@ void GBDT::PredictDenseBatchFloatInRange(const float* const* rows, int num_rows,
 
 void GBDT::PredictRawByMapInRange(const std::unordered_map<int, double>& features, double* output,
                                   const PredictionEarlyStopInstance* early_stop, const PredictRange& range) const {
+  FlushLazyShrinkage();
   int early_stop_round_counter = 0;
   const int num_output = NumOutputPerIteration();
   // set zero
@@ -1466,6 +1469,7 @@ Boosting::TreeRangeView GBDT::RangeShape(const PredictRange& range) const {
 }
 
 Boosting::TreeRangeView GBDT::TreesInRange(const PredictRange& range) const {
+  FlushLazyShrinkage();
   TreeRangeView view = RangeShape(range);
   const size_t begin = static_cast<size_t>(range.start_iteration) * num_tree_per_iteration_;
   const size_t end = begin + static_cast<size_t>(range.num_iteration) * num_tree_per_iteration_;

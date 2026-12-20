@@ -23,6 +23,91 @@
 
 namespace Falcata {
 
+namespace {
+
+// Little-endian magic tag identifying the optional trailing binary metadata extension
+// (bit 0 = label_upper_bound, bit 1 = positions + position_ids).
+constexpr uint64_t kMetadataExtMagic = 0x464C434D45544131ULL;
+constexpr uint32_t kMetadataExtFlagUpperBound = 1u;
+constexpr uint32_t kMetadataExtFlagPositions = 2u;
+constexpr uint32_t kMetadataExtKnownFlags = kMetadataExtFlagUpperBound | kMetadataExtFlagPositions;
+
+size_t CheckedAddSize(size_t a, size_t b, const char* what) {
+  if (b > std::numeric_limits<size_t>::max() - a) {
+    Log::Fatal("Binary dataset metadata size overflow while computing %s", what);
+  }
+  return a + b;
+}
+
+size_t CheckedMulSize(size_t a, size_t b, const char* what) {
+  if (a != 0 && b > std::numeric_limits<size_t>::max() / a) {
+    Log::Fatal("Binary dataset metadata size overflow while computing %s", what);
+  }
+  return a * b;
+}
+
+size_t ComputeMetadataExtensionBytes(data_size_t num_data,
+                                     const std::vector<label_t>& label_upper_bound,
+                                     const std::vector<data_size_t>& positions,
+                                     const std::vector<std::string>& position_ids,
+                                     size_t* out_total_str_bytes) {
+  const bool has_upper = !label_upper_bound.empty();
+  const bool has_pos = !positions.empty();
+  if (out_total_str_bytes != nullptr) {
+    *out_total_str_bytes = 0;
+  }
+  if (!has_upper && !has_pos) {
+    return 0;
+  }
+  size_t ext = VirtualFileWriter::AlignedSize(sizeof(uint64_t));
+  ext = CheckedAddSize(ext, VirtualFileWriter::AlignedSize(sizeof(uint32_t)), "extension flags");
+  if (has_upper) {
+    if (static_cast<data_size_t>(label_upper_bound.size()) != num_data) {
+      Log::Fatal("Cannot save binary dataset: label_upper_bound length (%zu) != num_data (%d)",
+                 label_upper_bound.size(), num_data);
+    }
+    ext = CheckedAddSize(
+        ext, VirtualFileWriter::AlignedSize(CheckedMulSize(sizeof(label_t), static_cast<size_t>(num_data), "upper")),
+        "label_upper_bound");
+  }
+  if (has_pos) {
+    if (static_cast<data_size_t>(positions.size()) != num_data) {
+      Log::Fatal("Cannot save binary dataset: positions length (%zu) != num_data (%d)",
+                 positions.size(), num_data);
+    }
+    if (num_data > 0 && position_ids.empty()) {
+      Log::Fatal("Cannot save binary dataset: positions are present but position_ids dictionary is empty");
+    }
+    if (position_ids.size() > static_cast<size_t>(std::numeric_limits<int32_t>::max())) {
+      Log::Fatal("Cannot save binary dataset: position_ids count (%zu) exceeds INT32_MAX", position_ids.size());
+    }
+    size_t total_str_bytes = 0;
+    for (size_t i = 0; i < position_ids.size(); ++i) {
+      if (position_ids[i].size() > static_cast<size_t>(std::numeric_limits<int32_t>::max())) {
+        Log::Fatal("Cannot save binary dataset: position_ids[%zu] length (%zu) exceeds INT32_MAX",
+                   i, position_ids[i].size());
+      }
+      total_str_bytes = CheckedAddSize(total_str_bytes, position_ids[i].size(), "position_ids string bytes");
+    }
+    if (out_total_str_bytes != nullptr) {
+      *out_total_str_bytes = total_str_bytes;
+    }
+    ext = CheckedAddSize(ext, VirtualFileWriter::AlignedSize(sizeof(int32_t)), "num_position_ids");
+    ext = CheckedAddSize(
+        ext,
+        VirtualFileWriter::AlignedSize(CheckedMulSize(sizeof(int32_t), position_ids.size(), "position_id lengths")),
+        "position_id lengths");
+    ext = CheckedAddSize(ext, VirtualFileWriter::AlignedSize(total_str_bytes), "position_id strings");
+    ext = CheckedAddSize(
+        ext,
+        VirtualFileWriter::AlignedSize(CheckedMulSize(sizeof(data_size_t), static_cast<size_t>(num_data), "positions")),
+        "positions");
+  }
+  return ext;
+}
+
+}  // namespace
+
 Metadata::Metadata() {
   num_weights_ = 0;
   num_init_score_ = 0;
@@ -225,6 +310,16 @@ void Metadata::PartitionLabel(const std::vector<data_size_t>& used_indices) {
       label_upper_bound_[i] = old_upper[used_indices[i]];
     }
     old_upper.clear();
+  }
+  if (!positions_.empty()) {
+    auto old_positions = positions_;
+    positions_ = std::vector<data_size_t>(num_data_);
+    num_positions_ = num_data_;
+#pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(static, 512) if (num_data_ >= 1024)
+    for (data_size_t i = 0; i < num_data_; ++i) {
+      positions_[i] = old_positions[used_indices[i]];
+    }
+    old_positions.clear();
   }
 }
 
@@ -1040,13 +1135,83 @@ void Metadata::LoadFromMemory(const void* memory, size_t memory_size) {
     query_load_from_file_ = true;
   }
   CalculateQueryWeights();
+  label_upper_bound_.clear();
+  positions_.clear();
+  position_ids_.clear();
+  num_positions_ = 0;
+  position_load_from_file_ = false;
+  if (reader.Remaining() > 0) {
+    const uint64_t magic = reader.ReadAligned<uint64_t>();
+    if (magic != kMetadataExtMagic) {
+      Log::Fatal("Binary dataset metadata is corrupt: unknown extension magic 0x%016" PRIx64, magic);
+    }
+    const uint32_t flags = reader.ReadAligned<uint32_t>();
+    if (flags == 0u) {
+      Log::Fatal("Binary dataset metadata is corrupt: extension has empty flags");
+    }
+    if ((flags & ~kMetadataExtKnownFlags) != 0u) {
+      Log::Fatal("Binary dataset metadata is corrupt: unknown extension flags 0x%x", flags);
+    }
+    if ((flags & kMetadataExtFlagUpperBound) != 0u) {
+      const char* upper_ptr = reader.TakeArray(static_cast<size_t>(num_data_), sizeof(label_t), true);
+      label_upper_bound_.resize(static_cast<size_t>(num_data_));
+      if (num_data_ > 0) {
+        std::memcpy(label_upper_bound_.data(), upper_ptr, sizeof(label_t) * static_cast<size_t>(num_data_));
+      }
+    }
+    if ((flags & kMetadataExtFlagPositions) != 0u) {
+      const int32_t num_pos_ids = reader.ReadAligned<int32_t>();
+      if (num_pos_ids < 0 || (num_data_ > 0 && num_pos_ids == 0)) {
+        Log::Fatal("Binary dataset metadata is corrupt: invalid num_position_ids=%d", num_pos_ids);
+      }
+      const char* lens_ptr = reader.TakeArray(static_cast<size_t>(num_pos_ids), sizeof(int32_t), true);
+      std::vector<int32_t> pos_lens(static_cast<size_t>(num_pos_ids));
+      if (num_pos_ids > 0) {
+        std::memcpy(pos_lens.data(), lens_ptr, sizeof(int32_t) * static_cast<size_t>(num_pos_ids));
+      }
+      size_t total_str_bytes = 0;
+      for (int32_t i = 0; i < num_pos_ids; ++i) {
+        if (pos_lens[static_cast<size_t>(i)] < 0) {
+          Log::Fatal("Binary dataset metadata is corrupt: negative position_id length %d",
+                     pos_lens[static_cast<size_t>(i)]);
+        }
+        const size_t add = static_cast<size_t>(pos_lens[static_cast<size_t>(i)]);
+        if (add > reader.Remaining() - total_str_bytes) {
+          Log::Fatal("Binary dataset metadata is corrupt: position_id strings exceed remaining bytes");
+        }
+        total_str_bytes += add;
+      }
+      const char* str_ptr = reader.TakeArray(total_str_bytes, 1, true);
+      position_ids_.clear();
+      position_ids_.reserve(static_cast<size_t>(num_pos_ids));
+      size_t off = 0;
+      for (int32_t i = 0; i < num_pos_ids; ++i) {
+        const size_t len = static_cast<size_t>(pos_lens[static_cast<size_t>(i)]);
+        position_ids_.emplace_back(str_ptr + off, len);
+        off += len;
+      }
+      const char* pos_ptr = reader.TakeArray(static_cast<size_t>(num_data_), sizeof(data_size_t), true);
+      positions_.resize(static_cast<size_t>(num_data_));
+      num_positions_ = num_data_;
+      if (num_data_ > 0) {
+        std::memcpy(positions_.data(), pos_ptr, sizeof(data_size_t) * static_cast<size_t>(num_data_));
+      }
+      for (data_size_t i = 0; i < num_data_; ++i) {
+        if (positions_[static_cast<size_t>(i)] < 0 || positions_[static_cast<size_t>(i)] >= num_pos_ids) {
+          Log::Fatal("Binary dataset metadata is corrupt: position index %d out of [0, %d)",
+                     positions_[static_cast<size_t>(i)], num_pos_ids);
+        }
+      }
+      position_load_from_file_ = true;
+    }
+    if (reader.Remaining() != 0) {
+      Log::Fatal("Binary dataset metadata is corrupt: %zu unexpected trailing bytes after extension",
+                 reader.Remaining());
+    }
+  }
 }
 
 void Metadata::SaveBinaryToFile(BinaryWriter* writer) const {
-  if (!label_upper_bound_.empty()) {
-    Log::Fatal("Saving a Dataset with label_upper_bound to binary format is not supported "
-               "(binary Dataset format does not persist censoring bounds).");
-  }
   writer->AlignedWrite(&num_data_, sizeof(num_data_));
   writer->AlignedWrite(&num_weights_, sizeof(num_weights_));
   writer->AlignedWrite(&num_queries_, sizeof(num_queries_));
@@ -1057,6 +1222,36 @@ void Metadata::SaveBinaryToFile(BinaryWriter* writer) const {
   if (!query_boundaries_.empty()) {
     writer->AlignedWrite(query_boundaries_.data(),
                          sizeof(data_size_t) * (num_queries_ + 1));
+  }
+  const bool has_upper = !label_upper_bound_.empty();
+  const bool has_pos = !positions_.empty();
+  if (has_upper || has_pos) {
+    size_t total_str_bytes = 0;
+    (void)ComputeMetadataExtensionBytes(
+        num_data_, label_upper_bound_, positions_, position_ids_, &total_str_bytes);
+    const uint32_t flags = (has_upper ? kMetadataExtFlagUpperBound : 0u) |
+                           (has_pos ? kMetadataExtFlagPositions : 0u);
+    writer->AlignedWrite(&kMetadataExtMagic, sizeof(kMetadataExtMagic));
+    writer->AlignedWrite(&flags, sizeof(flags));
+    if (has_upper) {
+      writer->AlignedWrite(label_upper_bound_.data(), sizeof(label_t) * num_data_);
+    }
+    if (has_pos) {
+      const int32_t num_pos_ids = static_cast<int32_t>(position_ids_.size());
+      writer->AlignedWrite(&num_pos_ids, sizeof(num_pos_ids));
+      std::vector<int32_t> pos_lens(static_cast<size_t>(num_pos_ids));
+      for (int32_t i = 0; i < num_pos_ids; ++i) {
+        pos_lens[static_cast<size_t>(i)] = static_cast<int32_t>(position_ids_[static_cast<size_t>(i)].size());
+      }
+      writer->AlignedWrite(pos_lens.data(), sizeof(int32_t) * static_cast<size_t>(num_pos_ids));
+      std::string concat;
+      concat.reserve(total_str_bytes);
+      for (int32_t i = 0; i < num_pos_ids; ++i) {
+        concat.append(position_ids_[static_cast<size_t>(i)]);
+      }
+      writer->AlignedWrite(concat.data(), total_str_bytes);
+      writer->AlignedWrite(positions_.data(), sizeof(data_size_t) * num_data_);
+    }
   }
   if (num_init_score_ > 0) {
     Log::Warning("Please note that `init_score` is not saved in binary file.\n"
@@ -1076,6 +1271,10 @@ size_t Metadata::SizesInByte() const {
     size += VirtualFileWriter::AlignedSize(sizeof(data_size_t) *
                                            (num_queries_ + 1));
   }
+  size = CheckedAddSize(
+      size,
+      ComputeMetadataExtensionBytes(num_data_, label_upper_bound_, positions_, position_ids_, nullptr),
+      "metadata extension");
   return size;
 }
 
