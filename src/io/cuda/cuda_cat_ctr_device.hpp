@@ -28,6 +28,7 @@ class CUDADeviceCatCTRPool {
   int32_t num_ctr_features() const { return num_ctr_features_; }
   int32_t num_specs() const { return num_specs_; }
   int32_t num_priors() const { return num_priors_; }
+  int32_t num_targets() const { return num_targets_; }
   double global_prior() const { return global_prior_; }
   int64_t Bytes() const { return static_cast<int64_t>(device_buf_.Size()); }
 
@@ -38,6 +39,7 @@ class CUDADeviceCatCTRPool {
   const float* d_table_counts() const { return d_table_counts_; }
   const float* d_table_sums() const { return d_table_sums_; }
   const double* d_priors() const { return d_priors_; }
+  const double* d_global_priors() const { return d_global_priors_; }
 
  private:
   int device_id_ = -1;
@@ -45,6 +47,7 @@ class CUDADeviceCatCTRPool {
   int32_t num_ctr_features_ = 0;
   int32_t num_specs_ = 0;
   int32_t num_priors_ = 0;
+  int32_t num_targets_ = 1;
   double global_prior_ = 0.0;
   CUDAVector<uint8_t> device_buf_;
   const int32_t* d_spec_col0_ = nullptr;
@@ -54,6 +57,7 @@ class CUDADeviceCatCTRPool {
   const float* d_table_counts_ = nullptr;
   const float* d_table_sums_ = nullptr;
   const double* d_priors_ = nullptr;
+  const double* d_global_priors_ = nullptr;
 };
 
 /*!

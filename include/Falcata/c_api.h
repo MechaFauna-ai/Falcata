@@ -4320,8 +4320,69 @@ FALCATA_C_EXPORT int FLC_CatCTRFitTransform(const void* data,
                                             CatCTRPoolHandle* out_pool);
 
 /*!
+ * \brief Fit a multiclass (or scalar when ``num_classes == 1``) CatBoost-style 1-way & 2-way categorical
+ *        CTR pool and transform training data using fold-clean out-of-fold (when ``fold_ids != NULL``) or
+ *        causal multi-permutation Ordered Target Statistics (when ``fold_ids == NULL``).
+ *
+ * For ``num_classes >= 2``, ``y`` must contain exact integer class indices in ``[0, num_classes)``, and each spec emits
+ * ``1 + num_classes * num_priors`` features in exact class-major, prior-minor order:
+ * ``[log1p(count), class0*prior0, ..., class0*prior_{P-1}, class1*prior0, ..., class_{C-1}*prior_{P-1}]``.
+ * Note: when candidate 2-way pairs exceed ``max_pairs``, pair ranking inspects training labels.
+ *
+ * \param data Pointer to dense input matrix (``C_API_DTYPE_FLOAT32`` or ``C_API_DTYPE_FLOAT64``)
+ * \param data_type Data type of ``data`` (``C_API_DTYPE_FLOAT32`` or ``C_API_DTYPE_FLOAT64``)
+ * \param nrow Number of rows
+ * \param ncol Number of columns
+ * \param is_row_major 1 if ``data`` is row-major, 0 if column-major
+ * \param cat_cols Array of 0-based categorical column indices of length ``num_cat_cols``
+ * \param num_cat_cols Number of categorical columns (must be >= 1)
+ * \param y Target values of length ``nrow`` (exact integers in ``[0, num_classes)`` when ``num_classes >= 2``)
+ * \param num_classes Number of target classes (``1`` for scalar binary/regression, or ``[2, 64]`` for multiclass)
+ * \param sample_weight Optional non-negative sample weights of length ``nrow`` (may be NULL)
+ * \param fold_ids Optional uint8 fold assignment array of length ``nrow`` for fold-clean OOF CTR (may be NULL)
+ * \param max_order Maximum combination order (0=auto, 1 for 1-way only, 2 for 1-way + 2-way pairs)
+ * \param max_pairs Maximum number of 2-way categorical pairs to include when ``max_order >= 2`` (< 0 uses auto policy)
+ * \param priors Optional smoothing priors of length ``num_priors`` (may be NULL)
+ * \param num_priors Number of smoothing priors in ``priors`` (< 0 uses auto policy; 0 defaults to {1.0, 10.0})
+ * \param n_perms Number of random permutations for Ordered Target Statistics when ``fold_ids`` is NULL (<= 0 defaults to 1)
+ * \param seed Random seed for OTS permutations
+ * \param num_threads Number of OpenMP threads (<= 0 uses default)
+ * \param out_dtype Output data type (``C_API_DTYPE_FLOAT32`` or ``C_API_DTYPE_FLOAT64``)
+ * \param copy_orig Non-zero to write ``[raw | ctr]`` into ``out_ctr``; 0 to write CTR columns only
+ * \param out_ctr Optional output buffer for transformed training rows (may be NULL for fit-only)
+ * \param out_ctr_len Capacity of ``out_ctr`` in elements (must be >= ``nrow * (*out_num_cols)`` when ``out_ctr != NULL``)
+ * \param[out] out_num_cols Actual output column count written per row into ``out_ctr`` (may be NULL)
+ * \param[out] out_pool Output handle to the newly allocated ``CatCTRPoolHandle``; free with ``FLC_CatCTRPoolFree``
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_CatCTRFitTransformMulticlass(const void* data,
+                                                      int data_type,
+                                                      int64_t nrow,
+                                                      int32_t ncol,
+                                                      int is_row_major,
+                                                      const int32_t* cat_cols,
+                                                      int32_t num_cat_cols,
+                                                      const double* y,
+                                                      int32_t num_classes,
+                                                      const double* sample_weight,
+                                                      const uint8_t* fold_ids,
+                                                      int max_order,
+                                                      int max_pairs,
+                                                      const double* priors,
+                                                      int num_priors,
+                                                      int n_perms,
+                                                      uint64_t seed,
+                                                      int num_threads,
+                                                      int out_dtype,
+                                                      int copy_orig,
+                                                      void* out_ctr,
+                                                      int64_t out_ctr_len,
+                                                      int32_t* out_num_cols,
+                                                      CatCTRPoolHandle* out_pool);
+
+/*!
  * \brief Transform dense rows using a previously fitted ``CatCTRPoolHandle`` on CPU.
- * \param pool_handle Fitted pool handle returned by ``FLC_CatCTRFitTransform``
+ * \param pool_handle Fitted pool handle returned by ``FLC_CatCTRFitTransform`` or ``FLC_CatCTRFitTransformMulticlass``
  * \param data Pointer to dense input matrix (``C_API_DTYPE_FLOAT32`` or ``C_API_DTYPE_FLOAT64``)
  * \param data_type Data type of ``data`` (``C_API_DTYPE_FLOAT32`` or ``C_API_DTYPE_FLOAT64``)
  * \param nrow Number of rows
@@ -4360,7 +4421,16 @@ FALCATA_C_EXPORT int FLC_CatCTRPoolGetInfo(CatCTRPoolHandle pool_handle,
                                            int64_t* out_total_entries);
 
 /*!
- * \brief Free a ``CatCTRPoolHandle`` returned by ``FLC_CatCTRFitTransform``.
+ * \brief Query the number of target channels (``1`` for scalar, ``C`` for C-class multiclass) in a ``CatCTRPoolHandle``.
+ * \param pool_handle Fitted pool handle
+ * \param[out] out_num_targets Number of target channels (>= 1)
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_CatCTRPoolGetNumTargets(CatCTRPoolHandle pool_handle,
+                                                 int32_t* out_num_targets);
+
+/*!
+ * \brief Free a ``CatCTRPoolHandle`` returned by ``FLC_CatCTRFitTransform`` or ``FLC_CatCTRFitTransformMulticlass``.
  * \param pool_handle Pool handle to free (NULL is a no-op)
  * \return 0 when succeed, -1 when failure happens
  */

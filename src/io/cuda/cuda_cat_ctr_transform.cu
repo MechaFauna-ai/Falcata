@@ -58,7 +58,8 @@ __global__ void EmbeddedCatCTRLookupKernel(const T* __restrict__ src,
                                            int64_t col_stride,
                                            int32_t num_specs,
                                            int32_t num_priors,
-                                           double global_prior,
+                                           int32_t num_targets,
+                                           const double* __restrict__ global_priors,
                                            const int32_t* __restrict__ spec_col0,
                                            const int32_t* __restrict__ spec_col1,
                                            const int64_t* __restrict__ table_offsets,
@@ -96,20 +97,22 @@ __global__ void EmbeddedCatCTRLookupKernel(const T* __restrict__ src,
       h = mid;
     }
   }
-  double cnt = 0.0;
-  double sum_y = 0.0;
-  if (l < hi && table_keys[l] == key) {
-    cnt = static_cast<double>(table_counts[l]);
-    sum_y = static_cast<double>(table_sums[l]);
-  }
+  const bool found = (l < hi && table_keys[l] == key);
+  const double cnt = found ? static_cast<double>(table_counts[l]) : 0.0;
 
-  const int32_t feats_per_spec = 1 + num_priors;
+  const int32_t feats_per_spec = 1 + num_targets * num_priors;
   const int64_t out_base = r * static_cast<int64_t>(out_width) +
                            static_cast<int64_t>(num_raw) + static_cast<int64_t>(s) * feats_per_spec;
   dst[out_base] = static_cast<T>(static_cast<float>(log1p(cnt)));
-  for (int32_t p = 0; p < num_priors; ++p) {
-    const double a = priors[p];
-    dst[out_base + 1 + p] = static_cast<T>(static_cast<float>((sum_y + a * global_prior) / (cnt + a)));
+  const int64_t sum_base = found ? (l * static_cast<int64_t>(num_targets)) : 0;
+  int32_t off = 1;
+  for (int32_t t = 0; t < num_targets; ++t) {
+    const double sum_y = found ? static_cast<double>(table_sums[sum_base + t]) : 0.0;
+    const double gp = global_priors[t];
+    for (int32_t p = 0; p < num_priors; ++p) {
+      const double a = priors[p];
+      dst[out_base + off++] = static_cast<T>(static_cast<float>((sum_y + a * gp) / (cnt + a)));
+    }
   }
 }
 
@@ -121,6 +124,7 @@ CUDADeviceCatCTRPool::CUDADeviceCatCTRPool(const EmbeddedCatCTRPool& host_pool, 
       num_ctr_features_(host_pool.num_ctr_features),
       num_specs_(host_pool.num_specs),
       num_priors_(static_cast<int32_t>(host_pool.priors.size())),
+      num_targets_(host_pool.num_targets),
       global_prior_(host_pool.global_prior) {
   SetCUDADevice(device_id_, __FILE__, __LINE__);
   const size_t sz_c0 = AlignUp16(host_pool.spec_col0.size() * sizeof(int32_t));
@@ -130,7 +134,8 @@ CUDADeviceCatCTRPool::CUDADeviceCatCTRPool(const EmbeddedCatCTRPool& host_pool, 
   const size_t sz_cnt = AlignUp16(host_pool.table_counts.size() * sizeof(float));
   const size_t sz_sum = AlignUp16(host_pool.table_sums.size() * sizeof(float));
   const size_t sz_pr = AlignUp16(host_pool.priors.size() * sizeof(double));
-  const size_t total_bytes = sz_c0 + sz_c1 + sz_off + sz_keys + sz_cnt + sz_sum + sz_pr;
+  const size_t sz_gp = AlignUp16(host_pool.global_priors.size() * sizeof(double));
+  const size_t total_bytes = sz_c0 + sz_c1 + sz_off + sz_keys + sz_cnt + sz_sum + sz_pr + sz_gp;
 
   std::vector<uint8_t> staging(total_bytes, 0u);
   size_t off = 0;
@@ -160,6 +165,9 @@ CUDADeviceCatCTRPool::CUDADeviceCatCTRPool(const EmbeddedCatCTRPool& host_pool, 
   off += sz_sum;
   const size_t off_pr = off;
   std::memcpy(staging.data() + off, host_pool.priors.data(), host_pool.priors.size() * sizeof(double));
+  off += sz_pr;
+  const size_t off_gp = off;
+  std::memcpy(staging.data() + off, host_pool.global_priors.data(), host_pool.global_priors.size() * sizeof(double));
 
   device_buf_.Resize(total_bytes);
   CopyFromHostToCUDADevice<uint8_t>(device_buf_.RawData(), staging.data(), total_bytes, __FILE__, __LINE__);
@@ -171,6 +179,7 @@ CUDADeviceCatCTRPool::CUDADeviceCatCTRPool(const EmbeddedCatCTRPool& host_pool, 
   d_table_counts_ = reinterpret_cast<const float*>(base + off_cnt);
   d_table_sums_ = reinterpret_cast<const float*>(base + off_sum);
   d_priors_ = reinterpret_cast<const double*>(base + off_pr);
+  d_global_priors_ = reinterpret_cast<const double*>(base + off_gp);
 }
 
 void LaunchEmbeddedCatCTRTransformCUDA(const CUDADeviceCatCTRPool& dev_pool,
@@ -196,7 +205,7 @@ void LaunchEmbeddedCatCTRTransformCUDA(const CUDADeviceCatCTRPool& dev_pool,
         reinterpret_cast<float*>(d_dst));
     EmbeddedCatCTRLookupKernel<float><<<ctr_grid, kBlock, 0, stream>>>(
         reinterpret_cast<const float*>(d_src), nrow, num_raw, out_width, row_stride, col_stride,
-        dev_pool.num_specs(), dev_pool.num_priors(), dev_pool.global_prior(),
+        dev_pool.num_specs(), dev_pool.num_priors(), dev_pool.num_targets(), dev_pool.d_global_priors(),
         dev_pool.d_spec_col0(), dev_pool.d_spec_col1(), dev_pool.d_table_offsets(),
         dev_pool.d_table_keys(), dev_pool.d_table_counts(), dev_pool.d_table_sums(),
         dev_pool.d_priors(), reinterpret_cast<float*>(d_dst));
@@ -206,7 +215,7 @@ void LaunchEmbeddedCatCTRTransformCUDA(const CUDADeviceCatCTRPool& dev_pool,
         reinterpret_cast<double*>(d_dst));
     EmbeddedCatCTRLookupKernel<double><<<ctr_grid, kBlock, 0, stream>>>(
         reinterpret_cast<const double*>(d_src), nrow, num_raw, out_width, row_stride, col_stride,
-        dev_pool.num_specs(), dev_pool.num_priors(), dev_pool.global_prior(),
+        dev_pool.num_specs(), dev_pool.num_priors(), dev_pool.num_targets(), dev_pool.d_global_priors(),
         dev_pool.d_spec_col0(), dev_pool.d_spec_col1(), dev_pool.d_table_offsets(),
         dev_pool.d_table_keys(), dev_pool.d_table_counts(), dev_pool.d_table_sums(),
         dev_pool.d_priors(), reinterpret_cast<double*>(d_dst));
