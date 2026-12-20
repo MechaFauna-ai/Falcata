@@ -192,13 +192,15 @@ Core Parameters
 
       -  **Note**: internally, Falcata uses ``gbdt`` mode for the first ``1 / learning_rate`` iterations
 
--  ``data_sample_strategy`` :raw-html:`<a id="data_sample_strategy" title="Permalink to this parameter" href="#data_sample_strategy">&#x1F517;&#xFE0E;</a>`, default = ``bagging``, type = enum, options: ``bagging``, ``goss``
+-  ``data_sample_strategy`` :raw-html:`<a id="data_sample_strategy" title="Permalink to this parameter" href="#data_sample_strategy">&#x1F517;&#xFE0E;</a>`, default = ``bagging``, type = enum, options: ``bagging``, ``goss``, ``mvs``
 
    -  ``bagging``, Randomly Bagging Sampling
 
       -  **Note**: ``bagging`` is only effective when ``bagging_freq > 0`` and ``bagging_fraction < 1.0``
 
    -  ``goss``, Gradient-based One-Side Sampling
+
+   -  ``mvs``, Minimal Variance Sampling (gradient-norm importance sampling with unbiased ``1 / p`` reweighting, CPU and CUDA; requires ``bagging_fraction < 1.0`` and single GPU on CUDA)
 
    -  *New in version 4.0.0*
 
@@ -654,6 +656,28 @@ Learning Control Parameters
    -  used only in ``goss``
 
    -  the retain ratio of small gradient data
+
+-  ``mvs_reg`` :raw-html:`<a id="mvs_reg" title="Permalink to this parameter" href="#mvs_reg">&#x1F517;&#xFE0E;</a>`, default = ``-1.0``, type = double, aliases: ``mvs_regularization``
+
+   -  regularization parameter ``lambda`` for ``data_sample_strategy=mvs`` in per-row sampling weight ``sqrt(g^2 + lambda * h^2)`` (with minimum probability floor ``1e-4 * bagging_fraction``)
+
+   -  negative values (default ``-1.0``) auto-estimate ``lambda = max(sum(g^2) / max(sum(h^2), 1e-12), 1e-6)`` each iteration
+
+-  ``langevin`` :raw-html:`<a id="langevin" title="Permalink to this parameter" href="#langevin">&#x1F517;&#xFE0E;</a>`, default = ``false``, type = bool
+
+   -  enable Stochastic Gradient Langevin Boosting (SGLB), injecting calibrated zero-mean Gaussian noise ``sqrt(2 / (learning_rate * diffusion_temperature)) * N(0, 1)`` into per-row gradients each iteration (CPU and single-GPU CUDA, ``boosting=gbdt`` only)
+
+-  ``diffusion_temperature`` :raw-html:`<a id="diffusion_temperature" title="Permalink to this parameter" href="#diffusion_temperature">&#x1F517;&#xFE0E;</a>`, default = ``10000.0``, type = double, constraints: ``diffusion_temperature > 0.0``
+
+   -  inverse diffusion temperature ``T`` for ``langevin=true``; larger values inject less gradient noise
+
+-  ``model_shrink_rate`` :raw-html:`<a id="model_shrink_rate" title="Permalink to this parameter" href="#model_shrink_rate">&#x1F517;&#xFE0E;</a>`, default = ``0.0``, type = double, constraints: ``model_shrink_rate >= 0.0``
+
+   -  per-iteration model shrinkage (weight decay) rate ``gamma`` for SGLB / regularized boosting; ``0.0`` disables shrinkage (single-GPU on CUDA; incompatible with custom objectives, ``init_model``, and ``init_score``)
+
+-  ``model_shrink_mode`` :raw-html:`<a id="model_shrink_mode" title="Permalink to this parameter" href="#model_shrink_mode">&#x1F517;&#xFE0E;</a>`, default = ``constant``, type = string, options: ``constant``, ``decreasing``
+
+   -  schedule for ``model_shrink_rate``: ``constant`` multiplies existing trees by ``1 - learning_rate * model_shrink_rate`` each round, ``decreasing`` uses ``1 - model_shrink_rate / iter``
 
 -  ``min_data_per_group`` :raw-html:`<a id="min_data_per_group" title="Permalink to this parameter" href="#min_data_per_group">&#x1F517;&#xFE0E;</a>`, default = ``100``, type = int, constraints: ``min_data_per_group > 0``
 

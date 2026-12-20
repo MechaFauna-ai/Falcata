@@ -141,6 +141,44 @@ Features `0` and `1` may interact with each other, and `2`, `3`, `4` may interac
 
 ---
 
+## Minimal Variance Sampling (MVS) & Langevin Boosting (SGLB)
+
+### Minimal Variance Sampling (`data_sample_strategy="mvs"`)
+
+GPU-native and CPU-native **Minimal Variance Sampling** (Ibragimov & Gusev, NeurIPS 2019) draws rows with probability proportional to their regularized gradient norm $w_i = \sqrt{\sum_k (g_{k,i}^2 + \lambda h_{k,i}^2)}$, solving the sampling threshold $\mu^*$ deterministically via a log-spaced 1,024-bin histogram and rescaling kept rows in place by $1 / p_i$:
+
+```python
+params = {
+    "objective": "regression",
+    "data_sample_strategy": "mvs",
+    "bagging_fraction": 0.5,  # target expected keep fraction (draws every iteration)
+    "mvs_reg": -1.0,          # < 0 auto-estimates lambda = max(sum(g^2)/max(sum(h^2), 1e-12), 1e-6)
+}
+```
+
+- Runs 100% on GPU when `device_type="cuda"` with zero PCIe gradient traffic and deterministic fixed-order reductions.
+- Requires single-GPU (`num_gpu=1`) and non-leaf-renewal objectives (not `regression_l1`, `quantile`, or `mape`).
+
+### Langevin Gradient Noise & Model Shrinkage (`langevin`, `model_shrink_rate`)
+
+Inject calibrated zero-mean Gaussian gradient noise $\mathcal{N}(0, 2 / (\eta T))$ and apply intercept-preserving per-iteration model shrinkage (SGLB-style regularization):
+
+```python
+params = {
+    "objective": "regression",
+    "learning_rate": 0.05,
+    "langevin": True,
+    "diffusion_temperature": 10000.0,  # larger = less gradient noise
+    "model_shrink_rate": 0.01,         # weight decay gamma (0.0 disables)
+    "model_shrink_mode": "constant",   # "constant": 1 - lr * gamma; "decreasing": 1 - gamma / iter
+}
+```
+
+- Zero-weight rows (`weight == 0`) receive zero Langevin noise.
+- `model_shrink_rate > 0` preserves the `boost_from_average` intercept, restores exact historical checkpoints on `rollback_one_iter()` and early stopping, and requires `boosting="gbdt"` without external `init_score`, custom objectives, or `init_model`.
+
+---
+
 ## Early Stopping
 
 Use the `falcata.early_stopping` callback during `train()`, `cv()`, or scikit-learn `fit()`:

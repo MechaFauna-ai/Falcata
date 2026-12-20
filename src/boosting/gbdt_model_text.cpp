@@ -1126,6 +1126,8 @@ bool GBDT::LoadModelFromString(const char* buffer, size_t len) {
   InvalidateFlatForest();
   num_iteration_for_pred_ = static_cast<int>(models_.size()) / num_tree_per_iteration_;
   num_init_iteration_ = num_iteration_for_pred_;
+  boost_from_average_bias_.clear();
+  shrink_factors_.clear();
   iter_ = 0;
   enum FooterSection { kFooterNone, kFooterParameters, kFooterParser, kFooterOblique, kFooterCatCTR, kFooterFeaturePool };
   FooterSection section = kFooterNone;
@@ -1333,6 +1335,35 @@ std::unique_ptr<Boosting> GBDT::Clone(int start_iteration, int num_iteration) co
     OMP_LOOP_EX_END();
   }
   OMP_THROW_EX();
+
+  // If cloning a prefix [0, end_iter) of a model trained with model_shrink_rate > 0
+  // (e.g. Python early stopping restoring best_iteration), undo shrinkage applied after end_iter.
+  if (start_model == 0 && !shrink_factors_.empty() && num_trees > 0 && num_tree_per_iteration_ > 0) {
+    const int end_iter = end_model / num_tree_per_iteration_;
+    const int total_recorded = static_cast<int>(shrink_factors_.size());
+    if (end_iter > 0 && end_iter < total_recorded) {
+      double tail_shrink = 1.0;
+      for (int it = end_iter; it < total_recorded; ++it) {
+        tail_shrink *= shrink_factors_[static_cast<size_t>(it)];
+      }
+      if (tail_shrink != 1.0 && tail_shrink > 0.0) {
+        const double inv_scale = 1.0 / tail_shrink;
+        for (auto& tree : cloned->models_) {
+          tree->Shrinkage(inv_scale);
+        }
+        const int num_outputs = NumOutputPerIteration();
+        for (int cur_tree_id = 0; cur_tree_id < num_outputs; ++cur_tree_id) {
+          if (cur_tree_id < static_cast<int>(boost_from_average_bias_.size()) &&
+              cur_tree_id < static_cast<int>(cloned->models_.size())) {
+            const double bias = boost_from_average_bias_[cur_tree_id];
+            if (std::fabs(bias) > kEpsilon) {
+              cloned->models_[cur_tree_id]->AddBias(bias * (1.0 - inv_scale));
+            }
+          }
+        }
+      }
+    }
+  }
 
   // Preserve source output layout even when the cloned iteration range is empty
   // (e.g. a 0-tree or past-the-end slice of a vector-leaf model).

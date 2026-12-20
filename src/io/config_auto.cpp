@@ -99,6 +99,7 @@ const std::unordered_map<std::string, std::string>& Config::alias_table() {
   {"min_split_gain", "min_gain_to_split"},
   {"min_split_loss", "post_prune_gamma"},
   {"rate_drop", "drop_rate"},
+  {"mvs_regularization", "mvs_reg"},
   {"topk", "top_k"},
   {"mc", "monotone_constraints"},
   {"monotone_constraint", "monotone_constraints"},
@@ -258,6 +259,11 @@ const std::unordered_set<std::string>& Config::parameter_set() {
   "drop_seed",
   "top_rate",
   "other_rate",
+  "mvs_reg",
+  "langevin",
+  "diffusion_temperature",
+  "model_shrink_rate",
+  "model_shrink_mode",
   "min_data_per_group",
   "max_cat_threshold",
   "cat_l2",
@@ -522,6 +528,18 @@ void Config::GetMembersFromString(const std::unordered_map<std::string, std::str
   GetDouble(params, "other_rate", &other_rate);
   CHECK_GE(other_rate, 0.0);
   CHECK_LE(other_rate, 1.0);
+
+  GetDouble(params, "mvs_reg", &mvs_reg);
+
+  GetBool(params, "langevin", &langevin);
+
+  GetDouble(params, "diffusion_temperature", &diffusion_temperature);
+  CHECK_GT(diffusion_temperature, 0.0);
+
+  GetDouble(params, "model_shrink_rate", &model_shrink_rate);
+  CHECK_GE(model_shrink_rate, 0.0);
+
+  GetString(params, "model_shrink_mode", &model_shrink_mode);
 
   GetInt(params, "min_data_per_group", &min_data_per_group);
   CHECK_GT(min_data_per_group, 0);
@@ -848,6 +866,11 @@ std::string Config::SaveMembersToString() const {
   str_buf << "[drop_seed: " << drop_seed << "]\n";
   str_buf << "[top_rate: " << top_rate << "]\n";
   str_buf << "[other_rate: " << other_rate << "]\n";
+  str_buf << "[mvs_reg: " << mvs_reg << "]\n";
+  str_buf << "[langevin: " << langevin << "]\n";
+  str_buf << "[diffusion_temperature: " << diffusion_temperature << "]\n";
+  str_buf << "[model_shrink_rate: " << model_shrink_rate << "]\n";
+  str_buf << "[model_shrink_mode: " << model_shrink_mode << "]\n";
   str_buf << "[min_data_per_group: " << min_data_per_group << "]\n";
   str_buf << "[max_cat_threshold: " << max_cat_threshold << "]\n";
   str_buf << "[cat_l2: " << cat_l2 << "]\n";
@@ -1005,6 +1028,11 @@ const std::unordered_map<std::string, std::vector<std::string>>& Config::paramet
     {"drop_seed", {}},
     {"top_rate", {}},
     {"other_rate", {}},
+    {"mvs_reg", {"mvs_regularization"}},
+    {"langevin", {}},
+    {"diffusion_temperature", {}},
+    {"model_shrink_rate", {}},
+    {"model_shrink_mode", {}},
     {"min_data_per_group", {}},
     {"max_cat_threshold", {}},
     {"cat_l2", {}},
@@ -1181,6 +1209,11 @@ const std::unordered_map<std::string, std::string>& Config::ParameterTypes() {
     {"drop_seed", "int"},
     {"top_rate", "double"},
     {"other_rate", "double"},
+    {"mvs_reg", "double"},
+    {"langevin", "bool"},
+    {"diffusion_temperature", "double"},
+    {"model_shrink_rate", "double"},
+    {"model_shrink_mode", "string"},
     {"min_data_per_group", "int"},
     {"max_cat_threshold", "int"},
     {"cat_l2", "double"},

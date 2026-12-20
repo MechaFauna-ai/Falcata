@@ -46,6 +46,46 @@ data_size_t CUDABaggingSample(data_size_t num_data,
                               data_size_t* pinned_bag_cnt = nullptr,
                               data_size_t* mapped_bag_cnt_device = nullptr);
 
+/*!
+ * \brief Draw a Minimal Variance Sampling (MVS) sample on the device and apply
+ *        unbiased 1 / p_i importance reweighting to in-bag gradients and hessians in place.
+ *
+ * Computes regularized per-row weights w_i = sqrt(sum_k (g_{k,i}^2 + lambda * h_{k,i}^2)),
+ * solves the optimal threshold mu* deterministically via a log-spaced 1024-bin device
+ * histogram and scalar bisection with consistent probability floor p_floor = 1e-4 * f,
+ * draws rows with Philox4x32-10 probability p_i = max(p_floor, min(1, w_i / mu*)),
+ * rescales kept rows by 1 / p_i in double precision, and scatters indices into
+ * [in-bag | out-of-bag] layout with zero PCIe gradient traffic.
+ */
+data_size_t CUDAMVSSample(data_size_t num_data,
+                          int num_planes,
+                          double bagging_fraction,
+                          double mvs_reg,
+                          int iter,
+                          int seed,
+                          score_t* cuda_gradients,
+                          score_t* cuda_hessians,
+                          CUDAVector<data_size_t>* scratch,
+                          CUDAVector<data_size_t>* block_buffer,
+                          CUDAVector<double>* mvs_stats,
+                          CUDAVector<uint32_t>* mvs_hist_cnt,
+                          CUDAVector<double>* mvs_hist_sum,
+                          data_size_t* out_indices,
+                          data_size_t* pinned_bag_cnt = nullptr,
+                          data_size_t* mapped_bag_cnt_device = nullptr);
+
+/*!
+ * \brief Inject calibrated zero-mean Gaussian Langevin noise directly into
+ *        device gradients using Philox4x32-10 + Box-Muller, skipping zero-weight rows.
+ */
+void CUDALangevinAddNoise(data_size_t num_data,
+                          int num_planes,
+                          double noise_std,
+                          int iter,
+                          int seed,
+                          const label_t* cuda_weights,
+                          score_t* cuda_gradients);
+
 }  // namespace Falcata
 
 #endif  // USE_CUDA

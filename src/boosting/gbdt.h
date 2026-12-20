@@ -854,6 +854,18 @@ class GBDT : public GBDTBase {
   * \brief Apply active uint8_t row_mult multiplicities (and inactive-row fill) in-place to gradients and hessians.
   */
   void ApplyRowMultToGradients(score_t* gradients, score_t* hessians);
+
+  /*! \brief Inject calibrated SGLB Gaussian noise into gradient buffers (CPU or CUDA). */
+  void ApplyLangevinNoise(score_t* gradients);
+
+  /*! \brief Validate model_shrink_rate preconditions before mutating model state. */
+  void ValidateModelShrinkPreconditions(const Config& cfg) const;
+
+  /*! \brief Apply per-iteration model_shrink_rate to existing trees and score updaters. */
+  double ApplyModelShrinkage();
+
+  /*! \brief Scale existing trees and score updaters by factor. */
+  void ScaleExistingModel(double factor);
   /*!
   * \brief Print eval result and check early stopping
   */
@@ -1103,6 +1115,10 @@ class GBDT : public GBDTBase {
   int num_iteration_for_pred_;
   /*! \brief Start iteration of used model */
   int start_iteration_for_pred_;
+  /*! \brief Saved per-output boost_from_average bias so model_shrink_rate shrinks tree deviations, not the intercept. */
+  std::vector<double> boost_from_average_bias_;
+  /*! \brief Per-committed-iteration model shrinkage factors (for exact rollback and early-stopping recovery). */
+  std::vector<double> shrink_factors_;
   /*! \brief Shrinkage rate for one iteration */
   double shrinkage_rate_;
   /*! \brief Number of loaded initial models */

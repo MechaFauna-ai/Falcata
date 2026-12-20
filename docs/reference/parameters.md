@@ -91,11 +91,12 @@ default = `gbdt`, type = enum, options: `gbdt`, `rf`, `dart`, aliases: `boosting
 
 #### data_sample_strategy
 
-default = `bagging`, type = enum, options: `bagging`, `goss`
+default = `bagging`, type = enum, options: `bagging`, `goss`, `mvs`
 
 - `bagging`, Randomly Bagging Sampling
     - **Note**: `bagging` is only effective when `bagging_freq > 0` and `bagging_fraction < 1.0`
 - `goss`, Gradient-based One-Side Sampling
+- `mvs`, Minimal Variance Sampling (gradient-norm importance sampling with unbiased `1 / p` reweighting, CPU and CUDA; requires `bagging_fraction < 1.0` and single GPU on CUDA)
 - *New in version 4.0.0*
 
 #### data
@@ -564,6 +565,37 @@ default = `0.1`, type = double, constraints: `0.0 <= other_rate <= 1.0`
 
 - used only in `goss`
 - the retain ratio of small gradient data
+
+#### mvs_reg
+
+default = `-1.0`, type = double, aliases: `mvs_regularization`
+
+- regularization parameter `lambda` for `data_sample_strategy=mvs` in per-row sampling weight `sqrt(g^2 + lambda * h^2)` (with minimum probability floor `1e-4 * bagging_fraction`)
+- negative values (default `-1.0`) auto-estimate `lambda = max(sum(g^2) / max(sum(h^2), 1e-12), 1e-6)` each iteration
+
+#### langevin
+
+default = `false`, type = bool
+
+- enable Stochastic Gradient Langevin Boosting (SGLB), injecting calibrated zero-mean Gaussian noise `sqrt(2 / (learning_rate * diffusion_temperature)) * N(0, 1)` into per-row gradients each iteration (CPU and single-GPU CUDA, `boosting=gbdt` only)
+
+#### diffusion_temperature
+
+default = `10000.0`, type = double, constraints: `diffusion_temperature > 0.0`
+
+- inverse diffusion temperature `T` for `langevin=true`; larger values inject less gradient noise
+
+#### model_shrink_rate
+
+default = `0.0`, type = double, constraints: `model_shrink_rate >= 0.0`
+
+- per-iteration model shrinkage (weight decay) rate `gamma` for SGLB / regularized boosting; `0.0` disables shrinkage (single-GPU on CUDA; incompatible with custom objectives, `init_model`, and `init_score`)
+
+#### model_shrink_mode
+
+default = `constant`, type = string, options: `constant`, `decreasing`
+
+- schedule for `model_shrink_rate`: `constant` multiplies existing trees by `1 - learning_rate * model_shrink_rate` each round, `decreasing` uses `1 - model_shrink_rate / iter`
 
 #### min_data_per_group
 

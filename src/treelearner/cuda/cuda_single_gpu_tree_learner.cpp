@@ -10423,8 +10423,9 @@ const CUDACountHistCodes* CUDASingleGPUTreeLearner::CountHistCodesForTree() {
     why = "host objective";
   } else if (config_->use_quantized_grad) {
     why = "quantized gradients";
-  } else if (config_->data_sample_strategy == std::string("goss")) {
-    why = "goss";
+  } else if (config_->data_sample_strategy == std::string("goss") ||
+             config_->data_sample_strategy == std::string("mvs")) {
+    why = config_->data_sample_strategy;
   } else if (train_data_->metadata().weights() != nullptr) {
     why = "weights";
   } else if (nccl_communicator_ != nullptr || vec_num_targets_ > 1) {
