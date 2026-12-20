@@ -3887,6 +3887,12 @@ int FLC_EnsembleSelectAndMerge(
     double best_neg_rank = is_auc_blend
         ? Falcata::detail::ComputeNegROCAUC(z_log.data(), y, sample_weight, n_rows, &order_buf)
         : Falcata::detail::ComputeNegPRAUC(z_log.data(), y, sample_weight, n_rows, &order_buf);
+    const double base_neg_rank = best_neg_rank;
+    // For auc_blend (14), require a sample-size-aware minimum gain over nn_logistic so small-N
+    // datasets do not overfit Caruana's in-sample greedy ranking on OOF noise.
+    const double min_rank_gain = is_auc_blend
+        ? std::max(5e-4, 0.05 / std::sqrt(static_cast<double>(std::max<int64_t>(n_rows, 1))))
+        : 1e-7;
     w = w_log;
     intercept = b_log;
 
@@ -3911,7 +3917,8 @@ int FLC_EnsembleSelectAndMerge(
         const double neg_rank = is_auc_blend
             ? Falcata::detail::ComputeNegROCAUC(z_cand.data(), y, sample_weight, n_rows, &order_buf)
             : Falcata::detail::ComputeNegPRAUC(z_cand.data(), y, sample_weight, n_rows, &order_buf);
-        if (neg_rank < best_neg_rank - 1e-7) {
+        const double req_thresh = (best_neg_rank == base_neg_rank) ? min_rank_gain : 1e-7;
+        if (neg_rank < best_neg_rank - req_thresh) {
           best_neg_rank = neg_rank;
           for (size_t j = 0; j < M; ++j) {
             w[j] = c_scale * (omb * w_log[j] + beta * w_rank[j]);
