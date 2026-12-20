@@ -142,6 +142,107 @@ int FLC_ComputeMissingSummary(const void* data,
   API_END();
 }
 
+int FLC_ObliqueTransformRankGauss(const void* data,
+                                  int data_type,
+                                  int64_t nrow,
+                                  int32_t ncol,
+                                  int64_t row_stride,
+                                  int64_t col_stride,
+                                  int32_t num_proj,
+                                  const int64_t* proj_offsets,
+                                  const int32_t* proj_cols,
+                                  const float* proj_weights,
+                                  const float* center,
+                                  const float* scale,
+                                  const int64_t* rg_offsets,
+                                  const float* rg_knots_x,
+                                  const float* rg_knots_z,
+                                  int copy_orig,
+                                  int out_dtype,
+                                  void* out,
+                                  int num_threads) {
+  API_BEGIN();
+  Falcata::ObliqueTransformRankGauss(data, data_type, nrow, ncol, row_stride, col_stride, num_proj,
+                                     proj_offsets, proj_cols, proj_weights, center, scale,
+                                     rg_offsets, rg_knots_x, rg_knots_z,
+                                     copy_orig, out_dtype, out, num_threads);
+  API_END();
+}
+
+int FLC_ObliqueTransformCUDARankGauss(const void* data,
+                                      int data_type,
+                                      int64_t nrow,
+                                      int32_t ncol,
+                                      int64_t row_stride,
+                                      int64_t col_stride,
+                                      int32_t num_proj,
+                                      const int64_t* proj_offsets,
+                                      const int32_t* proj_cols,
+                                      const float* proj_weights,
+                                      const float* center,
+                                      const float* scale,
+                                      const int64_t* rg_offsets,
+                                      const float* rg_knots_x,
+                                      const float* rg_knots_z,
+                                      int copy_orig,
+                                      int out_dtype,
+                                      void* out,
+                                      int device_id,
+                                      void* cuda_stream) {
+  API_BEGIN();
+  Falcata::ObliqueTransformCUDARankGauss(data, data_type, nrow, ncol, row_stride, col_stride, num_proj,
+                                         proj_offsets, proj_cols, proj_weights, center, scale,
+                                         rg_offsets, rg_knots_x, rg_knots_z,
+                                         copy_orig, out_dtype, out, device_id, cuda_stream);
+  API_END();
+}
+
+int FLC_ObliquePoolFitRankGauss(const void* data,
+                                int data_type,
+                                int64_t nrow,
+                                int32_t ncol,
+                                int64_t row_stride,
+                                int64_t col_stride,
+                                int is_device_data,
+                                int device_id,
+                                void* cuda_stream,
+                                const double* y,
+                                int32_t num_proj,
+                                double density,
+                                double supervised_fraction,
+                                double ridge_lambda,
+                                int rank_gauss_mode,
+                                uint64_t seed,
+                                int64_t sample_rows,
+                                int num_threads,
+                                double* out_center,
+                                double* out_scale,
+                                int64_t* out_proj_offsets,
+                                int32_t** out_proj_cols,
+                                double** out_proj_weights,
+                                int64_t* out_total_terms,
+                                int64_t* out_rg_offsets,
+                                double** out_rg_knots_x,
+                                double** out_rg_knots_z,
+                                int64_t* out_total_rg_knots) {
+  API_BEGIN();
+  Falcata::ObliquePoolFitRankGauss(data, data_type, nrow, ncol, row_stride, col_stride,
+                                   is_device_data, device_id, cuda_stream, y,
+                                   num_proj, density, supervised_fraction, ridge_lambda, rank_gauss_mode,
+                                   seed, sample_rows, num_threads,
+                                   out_center, out_scale, out_proj_offsets,
+                                   out_proj_cols, out_proj_weights, out_total_terms,
+                                   out_rg_offsets, out_rg_knots_x, out_rg_knots_z, out_total_rg_knots);
+  API_END();
+}
+
+int FLC_ObliquePoolFitRankGaussFree(double* rg_knots_x,
+                                    double* rg_knots_z) {
+  API_BEGIN();
+  Falcata::ObliquePoolFitRankGaussFree(rg_knots_x, rg_knots_z);
+  API_END();
+}
+
 int FLC_ObliquePoolFitFree(int32_t* proj_cols,
                            double* proj_weights) {
   API_BEGIN();
@@ -161,7 +262,10 @@ void SetObliquePoolImpl(const char* api_name,
                         const double* center,
                         const double* scale,
                         int32_t na_summary_blocks,
-                        int32_t na_raw_limit) {
+                        int32_t na_raw_limit,
+                        const int64_t* rg_offsets,
+                        const double* rg_knots_x,
+                        const double* rg_knots_z) {
   if (handle == nullptr) {
     Falcata::Log::Fatal("%s: booster handle is null", api_name);
   }
@@ -204,11 +308,51 @@ void SetObliquePoolImpl(const char* api_name,
     pool->proj_cols.assign(proj_cols, proj_cols + total_terms);
     pool->proj_weights.assign(proj_weights, proj_weights + total_terms);
   }
+  if (rg_offsets != nullptr) {
+    if (rg_offsets[0] != 0) {
+      Falcata::Log::Fatal("%s: rg_offsets[0] (%" PRId64 ") must be 0", api_name, rg_offsets[0]);
+    }
+    for (int32_t c = 0; c < num_raw_features; ++c) {
+      if (rg_offsets[c + 1] < rg_offsets[c] || rg_offsets[c + 1] > kMaxTotalTerms) {
+        Falcata::Log::Fatal("%s: invalid rg_offsets[%d]=%" PRId64 " (prev=%" PRId64 ")",
+                            api_name, c + 1, rg_offsets[c + 1], rg_offsets[c]);
+      }
+    }
+    const int64_t total_rg = rg_offsets[num_raw_features];
+    if (total_rg > 0) {
+      if (rg_knots_x == nullptr || rg_knots_z == nullptr) {
+        Falcata::Log::Fatal("%s: rg_knots_x and rg_knots_z must not be null when total_rg > 0", api_name);
+      }
+      pool->rg_offsets.assign(rg_offsets, rg_offsets + num_raw_features + 1);
+      pool->rg_knots_x.assign(rg_knots_x, rg_knots_x + total_rg);
+      pool->rg_knots_z.assign(rg_knots_z, rg_knots_z + total_rg);
+    }
+  }
   Falcata::Booster* ref_booster = reinterpret_cast<Falcata::Booster*>(handle);
   ref_booster->SetObliquePool(std::move(pool));
 }
 
 }  // namespace
+
+int FLC_BoosterSetObliquePoolV2(BoosterHandle handle,
+                                int32_t num_raw_features,
+                                int32_t num_proj,
+                                const int64_t* proj_offsets,
+                                const int32_t* proj_cols,
+                                const double* proj_weights,
+                                const double* center,
+                                const double* scale,
+                                int32_t na_summary_blocks,
+                                int32_t na_raw_limit,
+                                const int64_t* rg_offsets,
+                                const double* rg_knots_x,
+                                const double* rg_knots_z) {
+  API_BEGIN();
+  SetObliquePoolImpl("FLC_BoosterSetObliquePoolV2", handle, num_raw_features, num_proj, proj_offsets,
+                     proj_cols, proj_weights, center, scale, na_summary_blocks, na_raw_limit,
+                     rg_offsets, rg_knots_x, rg_knots_z);
+  API_END();
+}
 
 int FLC_BoosterSetObliquePoolEx(BoosterHandle handle,
                                 int32_t num_raw_features,
@@ -222,7 +366,8 @@ int FLC_BoosterSetObliquePoolEx(BoosterHandle handle,
                                 int32_t na_raw_limit) {
   API_BEGIN();
   SetObliquePoolImpl("FLC_BoosterSetObliquePoolEx", handle, num_raw_features, num_proj, proj_offsets,
-                     proj_cols, proj_weights, center, scale, na_summary_blocks, na_raw_limit);
+                     proj_cols, proj_weights, center, scale, na_summary_blocks, na_raw_limit,
+                     nullptr, nullptr, nullptr);
   API_END();
 }
 
@@ -236,7 +381,7 @@ int FLC_BoosterSetObliquePool(BoosterHandle handle,
                               const double* scale) {
   API_BEGIN();
   SetObliquePoolImpl("FLC_BoosterSetObliquePool", handle, num_raw_features, num_proj, proj_offsets,
-                     proj_cols, proj_weights, center, scale, 0, 0);
+                     proj_cols, proj_weights, center, scale, 0, 0, nullptr, nullptr, nullptr);
   API_END();
 }
 

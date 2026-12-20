@@ -1131,6 +1131,7 @@ class DiverseEnsemble:
         feature_interactions: Union[str, bool] = "auto",
         groupby_aggs: Union[str, bool] = "auto",
         cat_ctr_rsfc: Union[str, bool] = False,
+        oblique_rank_gauss: Union[str, bool] = "auto",
     ):
         if task not in ("binary", "regression", "multiclass"):
             raise ValueError(f"task must be 'binary', 'regression', or 'multiclass', got {task!r}")
@@ -1180,6 +1181,8 @@ class DiverseEnsemble:
             raise ValueError(f"groupby_aggs must be 'auto', True or False, got {groupby_aggs!r}")
         if cat_ctr_rsfc not in ("auto", True, False):
             raise ValueError(f"cat_ctr_rsfc must be 'auto', True or False, got {cat_ctr_rsfc!r}")
+        if oblique_rank_gauss not in ("auto", True, False):
+            raise ValueError(f"oblique_rank_gauss must be 'auto', True or False, got {oblique_rank_gauss!r}")
         if include_linear_trees not in ("auto", True, False):
             raise ValueError(f"include_linear_trees must be 'auto', True or False, got {include_linear_trees!r}")
         if meta_learner not in ("linear", "gbdt_residual", "auto"):
@@ -1260,6 +1263,7 @@ class DiverseEnsemble:
         self.feature_interactions = feature_interactions
         self.groupby_aggs = groupby_aggs
         self.cat_ctr_rsfc = cat_ctr_rsfc
+        self.oblique_rank_gauss = oblique_rank_gauss
 
         self.specs_: List[ModelSpec] = []
         self.small_n_applied_: bool = False
@@ -1520,6 +1524,7 @@ class DiverseEnsemble:
                 num_projections=self.oblique_projections,
                 density=self._resolved_oblique_density(len(num_cols)),
                 seed=self.seed,
+                rank_gauss=self.oblique_rank_gauss,
             )
             X_aug_num = pool.fit_transform(X_num, y=y, supervised_fraction=sup_frac, ridge_lambda=ridge_lam)
             z_mat = X_aug_num[:, X_num.shape[1] :]
@@ -1543,6 +1548,7 @@ class DiverseEnsemble:
                 num_projections=self.oblique_projections,
                 density=self._resolved_oblique_density(X_sub.shape[1]),
                 seed=self.seed,
+                rank_gauss=self.oblique_rank_gauss,
             )
             z_mat = pool.fit_transform(
                 X_sub, dtype=out_dtype, y=y, supervised_fraction=sup_frac, ridge_lambda=ridge_lam
@@ -1552,6 +1558,7 @@ class DiverseEnsemble:
             num_projections=self.oblique_projections,
             density=self._resolved_oblique_density(X_arr.shape[1]),
             seed=self.seed,
+            rank_gauss=self.oblique_rank_gauss,
         )
         return (
             pool.fit_transform(X_arr, dtype=out_dtype, y=y, supervised_fraction=sup_frac, ridge_lambda=ridge_lam),
@@ -3680,6 +3687,7 @@ class DiverseEnsemble:
         state.setdefault("feature_interactions", "auto")
         state.setdefault("groupby_aggs", "auto")
         state.setdefault("cat_ctr_rsfc", False)
+        state.setdefault("oblique_rank_gauss", False)
         state.setdefault("feature_pool_", None)
         state.setdefault("feature_pool_applied_", False)
         state.setdefault("_linear_clip_bounds_", None)

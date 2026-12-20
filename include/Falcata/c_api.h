@@ -4298,13 +4298,179 @@ FALCATA_C_EXPORT int FLC_ComputeMissingSummary(const void* data,
                                                int num_threads);
 
 /*!
- * \brief Free buffers allocated by ``FLC_ObliquePoolFit``.
+ * \brief Free buffers allocated by ``FLC_ObliquePoolFit``, ``FLC_ObliquePoolFitSupervised``,
+ *        or ``FLC_ObliquePoolFitRankGauss``.
  * \param proj_cols Pointer returned via ``out_proj_cols`` (may be NULL)
  * \param proj_weights Pointer returned via ``out_proj_weights`` (may be NULL)
  * \return 0 when succeed, -1 when failure happens
  */
 FALCATA_C_EXPORT int FLC_ObliquePoolFitFree(int32_t* proj_cols,
                                             double* proj_weights);
+
+/*!
+ * \brief Free RankGauss knot buffers allocated by ``FLC_ObliquePoolFitRankGauss``.
+ * \param rg_knots_x Pointer returned via ``out_rg_knots_x`` (may be NULL)
+ * \param rg_knots_z Pointer returned via ``out_rg_knots_z`` (may be NULL)
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_ObliquePoolFitRankGaussFree(double* rg_knots_x,
+                                                     double* rg_knots_z);
+
+/*!
+ * \brief Fit an oblique projection pool with optional supervised Ridge hyperplanes and
+ *        per-column monotone piecewise-linear RankGauss quantile-normal knots (up to 64 knots per column).
+ *
+ * Call ``FLC_ObliquePoolFitFree`` to release ``*out_proj_cols`` / ``*out_proj_weights``, and
+ * ``FLC_ObliquePoolFitRankGaussFree`` to release ``*out_rg_knots_x`` / ``*out_rg_knots_z``.
+ *
+ * \param data Input matrix pointer (host or CUDA device when ``is_device_data == 1``)
+ * \param data_type Element type code (``C_API_DTYPE_*``)
+ * \param nrow Number of rows (>= 0)
+ * \param ncol Number of features (>= 2)
+ * \param row_stride Stride between consecutive rows in elements
+ * \param col_stride Stride between consecutive columns in elements
+ * \param is_device_data 0 for host memory, 1 for CUDA device memory
+ * \param device_id CUDA device ordinal (< 0 to infer from pointer)
+ * \param cuda_stream Optional CUDA stream handle (NULL for default stream)
+ * \param y Optional target vector of length ``nrow`` for supervised Ridge projections (may be NULL)
+ * \param num_proj Number of oblique projections to fit (> 0)
+ * \param density Target feature subset density per projection (>= 1.0)
+ * \param supervised_fraction Fraction of projections fitted via Ridge regression in ``[0, 1]``
+ * \param ridge_lambda Positive L2 regularization coefficient for supervised Ridge projections
+ * \param rank_gauss_mode RankGauss mode: 0 (off), 1 (auto for skewed/heavy-tailed/spiky columns), 2 (all continuous columns)
+ * \param seed Deterministic PRNG seed
+ * \param sample_rows Maximum rows sampled for quantile/RankGauss/median/IQR estimation (> 0)
+ * \param num_threads Number of OpenMP threads (<= 0 uses default)
+ * \param[out] out_center Preallocated buffer of length ``ncol`` receiving feature medians
+ * \param[out] out_scale Preallocated buffer of length ``ncol`` receiving feature IQRs
+ * \param[out] out_proj_offsets Preallocated buffer of length ``num_proj + 1`` receiving CSR offsets
+ * \param[out] out_proj_cols Output pointer receiving heap-allocated projection column indices
+ * \param[out] out_proj_weights Output pointer receiving heap-allocated projection weights
+ * \param[out] out_total_terms Output pointer receiving total projection term count
+ * \param[out] out_rg_offsets Preallocated buffer of length ``ncol + 1`` receiving RankGauss knot CSR offsets (nullable when ``rank_gauss_mode == 0``)
+ * \param[out] out_rg_knots_x Output pointer receiving heap-allocated RankGauss input x-knots (nullable when ``rank_gauss_mode == 0``)
+ * \param[out] out_rg_knots_z Output pointer receiving heap-allocated RankGauss normal z-knots (nullable when ``rank_gauss_mode == 0``)
+ * \param[out] out_total_rg_knots Output pointer receiving total RankGauss knot count (nullable when ``rank_gauss_mode == 0``)
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_ObliquePoolFitRankGauss(const void* data,
+                                                 int data_type,
+                                                 int64_t nrow,
+                                                 int32_t ncol,
+                                                 int64_t row_stride,
+                                                 int64_t col_stride,
+                                                 int is_device_data,
+                                                 int device_id,
+                                                 void* cuda_stream,
+                                                 const double* y,
+                                                 int32_t num_proj,
+                                                 double density,
+                                                 double supervised_fraction,
+                                                 double ridge_lambda,
+                                                 int rank_gauss_mode,
+                                                 uint64_t seed,
+                                                 int64_t sample_rows,
+                                                 int num_threads,
+                                                 double* out_center,
+                                                 double* out_scale,
+                                                 int64_t* out_proj_offsets,
+                                                 int32_t** out_proj_cols,
+                                                 double** out_proj_weights,
+                                                 int64_t* out_total_terms,
+                                                 int64_t* out_rg_offsets,
+                                                 double** out_rg_knots_x,
+                                                 double** out_rg_knots_z,
+                                                 int64_t* out_total_rg_knots);
+
+/*!
+ * \brief Evaluate sparse oblique projections on CPU with optional per-column RankGauss knot normalization.
+ *
+ * \param data Input feature matrix pointer
+ * \param data_type Element type code (``C_API_DTYPE_*``)
+ * \param nrow Number of rows (>= 0)
+ * \param ncol Number of input columns (>= 0)
+ * \param row_stride Stride between consecutive rows in elements
+ * \param col_stride Stride between consecutive columns in elements
+ * \param num_proj Number of oblique projections (>= 0)
+ * \param proj_offsets CSR offsets of length ``num_proj + 1``
+ * \param proj_cols Projection column indices of length ``proj_offsets[num_proj]``
+ * \param proj_weights Projection float32 weights of length ``proj_offsets[num_proj]``
+ * \param center Per-column float32 medians of length ``ncol``
+ * \param scale Per-column float32 scales of length ``ncol``
+ * \param rg_offsets Optional CSR offsets of length ``ncol + 1`` for RankGauss knots (nullable)
+ * \param rg_knots_x Optional strictly ascending float32 input x-knots of length ``rg_offsets[ncol]`` (nullable)
+ * \param rg_knots_z Optional monotone float32 normal z-knots of length ``rg_offsets[ncol]`` (nullable)
+ * \param copy_orig 1 to write ``[raw | proj]``, 0 to write ``[proj]`` only
+ * \param out_dtype Output element type (``C_API_DTYPE_FLOAT32`` or ``C_API_DTYPE_FLOAT64``)
+ * \param out Output row-major matrix pointer
+ * \param num_threads Number of OpenMP threads (<= 0 uses default)
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_ObliqueTransformRankGauss(const void* data,
+                                                   int data_type,
+                                                   int64_t nrow,
+                                                   int32_t ncol,
+                                                   int64_t row_stride,
+                                                   int64_t col_stride,
+                                                   int32_t num_proj,
+                                                   const int64_t* proj_offsets,
+                                                   const int32_t* proj_cols,
+                                                   const float* proj_weights,
+                                                   const float* center,
+                                                   const float* scale,
+                                                   const int64_t* rg_offsets,
+                                                   const float* rg_knots_x,
+                                                   const float* rg_knots_z,
+                                                   int copy_orig,
+                                                   int out_dtype,
+                                                   void* out,
+                                                   int num_threads);
+
+/*!
+ * \brief Evaluate sparse oblique projections on CUDA with optional per-column RankGauss knot normalization.
+ *
+ * \param data Input CUDA device matrix pointer
+ * \param data_type Element type code (``C_API_DTYPE_*``)
+ * \param nrow Number of rows (>= 0)
+ * \param ncol Number of input columns (>= 0)
+ * \param row_stride Stride between consecutive rows in elements
+ * \param col_stride Stride between consecutive columns in elements
+ * \param num_proj Number of oblique projections (>= 0)
+ * \param proj_offsets Host CSR offsets of length ``num_proj + 1``
+ * \param proj_cols Host projection column indices of length ``proj_offsets[num_proj]``
+ * \param proj_weights Host projection float32 weights of length ``proj_offsets[num_proj]``
+ * \param center Host per-column float32 medians of length ``ncol``
+ * \param scale Host per-column float32 scales of length ``ncol``
+ * \param rg_offsets Optional host CSR offsets of length ``ncol + 1`` for RankGauss knots (nullable)
+ * \param rg_knots_x Optional host strictly ascending float32 input x-knots of length ``rg_offsets[ncol]`` (nullable)
+ * \param rg_knots_z Optional host monotone float32 normal z-knots of length ``rg_offsets[ncol]`` (nullable)
+ * \param copy_orig 1 to write ``[raw | proj]``, 0 to write ``[proj]`` only
+ * \param out_dtype Output element type (``C_API_DTYPE_FLOAT32`` or ``C_API_DTYPE_FLOAT64``)
+ * \param out Output CUDA device row-major matrix pointer
+ * \param device_id CUDA device ordinal (< 0 to infer from pointer)
+ * \param cuda_stream Optional CUDA stream handle (NULL for default stream)
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_ObliqueTransformCUDARankGauss(const void* data,
+                                                       int data_type,
+                                                       int64_t nrow,
+                                                       int32_t ncol,
+                                                       int64_t row_stride,
+                                                       int64_t col_stride,
+                                                       int32_t num_proj,
+                                                       const int64_t* proj_offsets,
+                                                       const int32_t* proj_cols,
+                                                       const float* proj_weights,
+                                                       const float* center,
+                                                       const float* scale,
+                                                       const int64_t* rg_offsets,
+                                                       const float* rg_knots_x,
+                                                       const float* rg_knots_z,
+                                                       int copy_orig,
+                                                       int out_dtype,
+                                                       void* out,
+                                                       int device_id,
+                                                       void* cuda_stream);
 
 /*!
  * \brief Attach an embedded sparse oblique projection pool directly to a Booster.
@@ -4364,6 +4530,43 @@ FALCATA_C_EXPORT int FLC_BoosterSetObliquePoolEx(BoosterHandle handle,
                                                  const double* scale,
                                                  int32_t na_summary_blocks,
                                                  int32_t na_raw_limit);
+
+/*!
+ * \brief Attach an embedded sparse oblique projection pool v2 with optional row-missingness
+ *        summaries and optional per-column monotone piecewise-linear RankGauss knots.
+ *
+ * When ``rg_offsets`` is non-NULL with ``rg_offsets[num_raw_features] > 0``, the pool persists as
+ * ``oblique_pool`` format ``version=2`` (requiring Falcata >= 1.5); otherwise it persists as
+ * backward-compatible ``version=1``.
+ *
+ * \param handle Booster handle
+ * \param num_raw_features Number of raw input columns expected at predict time (>= 1; >= 2 if ``num_proj > 0``)
+ * \param num_proj Number of oblique projection columns appended (>= 0)
+ * \param proj_offsets CSR offsets of length ``num_proj + 1`` (monotonic, starting at 0)
+ * \param proj_cols Raw input column indices of length ``proj_offsets[num_proj]`` in ``[0, num_raw_features)``
+ * \param proj_weights Projection weights of length ``proj_offsets[num_proj]``
+ * \param center Per-raw-feature robust center of length ``num_raw_features`` (finite)
+ * \param scale Per-raw-feature robust scale of length ``num_raw_features`` (finite, > 0)
+ * \param na_summary_blocks Number of missingness summary blocks in ``[0, 32]`` (0 disables NA summary)
+ * \param na_raw_limit Number of leading raw columns scanned for NaN in ``[0, num_raw_features]`` (0 means all)
+ * \param rg_offsets Optional CSR offsets of length ``num_raw_features + 1`` for RankGauss knots (nullable)
+ * \param rg_knots_x Optional strictly ascending (in float32) input x-knots of length ``rg_offsets[num_raw_features]`` (nullable)
+ * \param rg_knots_z Optional monotone finite normal z-knots of length ``rg_offsets[num_raw_features]`` (nullable)
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_BoosterSetObliquePoolV2(BoosterHandle handle,
+                                                 int32_t num_raw_features,
+                                                 int32_t num_proj,
+                                                 const int64_t* proj_offsets,
+                                                 const int32_t* proj_cols,
+                                                 const double* proj_weights,
+                                                 const double* center,
+                                                 const double* scale,
+                                                 int32_t na_summary_blocks,
+                                                 int32_t na_raw_limit,
+                                                 const int64_t* rg_offsets,
+                                                 const double* rg_knots_x,
+                                                 const double* rg_knots_z);
 
 /*!
  * \brief Detach any embedded sparse oblique projection pool from a Booster.

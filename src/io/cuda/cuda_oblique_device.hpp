@@ -40,6 +40,10 @@ class CUDADeviceObliquePool {
   const float* d_weights() const { return d_weights_; }
   const float* d_center() const { return d_center_; }
   const float* d_scale() const { return d_scale_; }
+  const int64_t* d_rg_offsets() const { return d_rg_offsets_; }
+  const float* d_rg_knots_x() const { return d_rg_knots_x_; }
+  const float* d_rg_knots_z() const { return d_rg_knots_z_; }
+  bool has_rank_gauss() const { return d_rg_offsets_ != nullptr; }
 
  private:
   int device_id_ = -1;
@@ -54,6 +58,9 @@ class CUDADeviceObliquePool {
   const float* d_weights_ = nullptr;
   const float* d_center_ = nullptr;
   const float* d_scale_ = nullptr;
+  const int64_t* d_rg_offsets_ = nullptr;
+  const float* d_rg_knots_x_ = nullptr;
+  const float* d_rg_knots_z_ = nullptr;
 };
 
 /*!
