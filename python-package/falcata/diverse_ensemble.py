@@ -1499,10 +1499,17 @@ class DiverseEnsemble:
             self.specs_ = list(self.specs_input)
         else:
             catalog_na_rate = 0.0 if "missing_value_policy" in base_params else self.na_rate_
-            min_cls_n = 0
-            if self.task == "binary" and n_rows > 0:
-                n_pos = int(np.sum(y_arr > 0.5))
-                min_cls_n = min(n_pos, n_rows - n_pos)
+            min_cls_n = (
+                int(round(profile.minority_rate * n_rows))
+                if (self.task == "binary" and profile is not None and n_rows > 0)
+                else 0
+            )
+            eff_nfold = (
+                int(np.unique(np.asarray(fold_ids).ravel()).size)
+                if (fold_ids is not None and np.asarray(fold_ids).size > 0)
+                else self.nfold
+            )
+            use_small_n = self.small_n_scaling and not _parse_bool_param(base_params.get("linear_tree", False))
             self.specs_ = default_diverse_specs(
                 task=self.task,
                 has_categoricals=has_cats,
@@ -1510,13 +1517,16 @@ class DiverseEnsemble:
                 include_imbalanced=self.imbalance_applied_,
                 preset=self.preset,
                 na_rate=catalog_na_rate,
-                n_rows=n_rows if self.small_n_scaling else 0,
-                nfold=self.nfold,
+                n_rows=n_rows if use_small_n else 0,
+                nfold=eff_nfold,
                 min_class_count=min_cls_n,
                 num_boost_round=self.num_boost_round,
                 early_stopping_rounds=self.early_stopping_rounds,
             )
             self.small_n_applied_ = any(sp.name == "gbdt_small_n_fine" for sp in self.specs_)
+            if self.small_n_applied_ and "min_sum_hessian_in_leaf" in base_params:
+                for sp in self.specs_:
+                    sp.params.pop("min_sum_hessian_in_leaf", None)
             lin_obj = (
                 str(base_params.get("objective", "binary" if self.task == "binary" else "regression")).strip().lower()
             )

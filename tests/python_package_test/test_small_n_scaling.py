@@ -25,7 +25,7 @@ def test_native_small_n_catalog_scaling():
         n_rows=800,
         nfold=5,
         num_boost_round=500,
-        early_stopping_rounds=30,
+        early_stopping_rounds=50,
     )
     names_small = [s.name for s in specs_small]
     assert "gbdt_small_n_fine" in names_small
@@ -33,20 +33,28 @@ def test_native_small_n_catalog_scaling():
     assert bal_small.params["min_data_in_leaf"] == 3
     assert bal_small.params["min_sum_hessian_in_leaf"] == pytest.approx(1e-4)
     assert bal_small.num_boost_round == 1000
-    assert bal_small.early_stopping_rounds == 50
+    assert bal_small.early_stopping_rounds is None
 
     fine = next(s for s in specs_small if s.name == "gbdt_small_n_fine")
     assert fine.params["min_data_in_leaf"] == 5
     assert fine.num_boost_round == 1500
     assert fine.early_stopping_rounds == 60
 
-    # Explicit low num_boost_round is respected rather than overridden to 1500.
+    # Explicit low num_boost_round and early_stopping_rounds are respected rather than overridden.
     specs_short = flc.default_diverse_specs(
         task="regression", preset="fast", n_rows=800, nfold=5, num_boost_round=80, early_stopping_rounds=20
     )
+    bal_short = next(s for s in specs_short if s.name == "gbdt_balanced")
+    assert bal_short.early_stopping_rounds is None
     fine_short = next(s for s in specs_short if s.name == "gbdt_small_n_fine")
     assert fine_short.num_boost_round == 80
     assert fine_short.early_stopping_rounds == 20
+
+    # Huge min_class_count is safely clamped without overflow; negative min_class_count raises.
+    specs_clamped = flc.default_diverse_specs(task="binary", preset="fast", n_rows=800, nfold=5, min_class_count=10**18)
+    assert any(s.name == "gbdt_small_n_fine" for s in specs_clamped)
+    with pytest.raises(flc.basic.FalcataError, match="min_class_count"):
+        flc.default_diverse_specs(task="binary", preset="fast", n_rows=800, nfold=5, min_class_count=-1)
 
     # Rare minority class caps min_data_in_leaf via min_class_count.
     specs_rare = flc.default_diverse_specs(
@@ -85,7 +93,7 @@ def test_diverse_ensemble_small_n_fit_and_toggle(device_type):
         "include_oblique": not is_cpu,
         "num_boost_round": 80 if is_cpu else 500,
         "early_stopping_rounds": 20 if is_cpu else 50,
-        "base_params": {"num_threads": 2} if is_cpu else {},
+        "base_params": {"num_threads": 2} if is_cpu else {"cuda_plan": "auto,nonquant_deterministic:on"},
         "device_type": device_type,
         "seed": 42,
     }

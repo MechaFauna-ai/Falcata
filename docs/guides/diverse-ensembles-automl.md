@@ -66,6 +66,7 @@ The built-in family catalogs live in the C++ core (`FLC_EnsembleDiverseFamilies`
 
 The zoo spans genuinely distinct tree inductive biases natively inside Falcata:
 
+- **Small-N adaptive leaf & round scaling (`small_n_scaling=True`)**: when the training fold has fewer than `5,000` rows, the C++ catalog (`FLC_EnsembleDiverseFamiliesAdaptive`) automatically scales `min_data_in_leaf` down proportionally (respecting minority-class caps on classification tasks), sets `min_sum_hessian_in_leaf=1e-4` when unset, raises default 500-round GBDT budgets to `1,000`, and appends a fine-leaf `gbdt_small_n_fine` family. Set `small_n_scaling=False` to disable.
 - **Core GBDT spectrum**: shallow stumps through deep/wide regularized trees and slow-learning-rate bagged GBDTs
 - **Extra-Trees GBDT (`extra_trees=True`)**: stateless Philox randomized split thresholds
 - **Path-smoothed & bottom-up post-pruned GBDT**: `path_smooth` + `post_prune_gamma`

@@ -380,8 +380,15 @@ void ApplySmallNScaling(std::vector<Family>* families,
                         int64_t min_class_count,
                         int default_num_boost_round,
                         int default_early_stopping_rounds) {
+  if (min_class_count < 0) {
+    Log::Fatal("DiverseEnsembleFamiliesAdaptiveJSON: min_class_count must be >= 0, got %" PRId64, min_class_count);
+  }
   if (families == nullptr || n_rows <= 0 || nfold < 2) {
     return;
+  }
+  if (default_num_boost_round <= 0) {
+    Log::Fatal("DiverseEnsembleFamiliesAdaptiveJSON: default_num_boost_round must be > 0, got %d",
+               default_num_boost_round);
   }
   const int64_t fold_n = std::max<int64_t>(
       1, static_cast<int64_t>(std::llround(static_cast<double>(n_rows) * static_cast<double>(nfold - 1) /
@@ -392,10 +399,12 @@ void ApplySmallNScaling(std::vector<Family>* families,
   const double leaf_scale = std::max(0.15, std::min(1.0, static_cast<double>(fold_n) / 5000.0));
   int max_mdl = -1;
   if (min_class_count > 0) {
+    const int64_t clamped_min = std::min(min_class_count, n_rows);
     const int64_t min_cls_fold = std::max<int64_t>(
-        1, static_cast<int64_t>(std::llround(static_cast<double>(min_class_count) * static_cast<double>(nfold - 1) /
+        1, static_cast<int64_t>(std::llround(static_cast<double>(clamped_min) * static_cast<double>(nfold - 1) /
                                              static_cast<double>(nfold))));
-    max_mdl = std::max(2, static_cast<int>(static_cast<double>(min_cls_fold) * 0.25));
+    const int64_t cap64 = std::min<int64_t>(5000, std::max<int64_t>(2, min_cls_fold / 4));
+    max_mdl = static_cast<int>(cap64);
   }
 
   for (auto& fam : *families) {
@@ -417,8 +426,8 @@ void ApplySmallNScaling(std::vector<Family>* families,
     }
     const int orig_mdl = (mdl_idx >= 0) ? std::stoi(fam.params[static_cast<size_t>(mdl_idx)].value) : 20;
     const int mdl_floor = is_linear ? 10 : 2;
-    int new_mdl = std::max(
-        mdl_floor, std::min(orig_mdl, static_cast<int>(std::llround(static_cast<double>(orig_mdl) * leaf_scale))));
+    const int scaled_mdl = static_cast<int>(std::llround(static_cast<double>(orig_mdl) * leaf_scale));
+    int new_mdl = std::min(orig_mdl, std::max(mdl_floor, scaled_mdl));
     if (max_mdl > 0 && !is_linear) {
       new_mdl = std::max(2, std::min(new_mdl, max_mdl));
     }
@@ -434,17 +443,12 @@ void ApplySmallNScaling(std::vector<Family>* families,
       if (fam.num_boost_round < 0 && default_num_boost_round == 500) {
         fam.num_boost_round = 1000;
       }
-      if (fam.early_stopping_rounds < 0 && default_early_stopping_rounds > 0 && default_early_stopping_rounds < 50) {
-        fam.early_stopping_rounds = 50;
-      }
     }
   }
 
   const int fine_mdl = std::max(2, std::min(5, max_mdl > 0 ? max_mdl : 5));
   const int fine_rounds = (default_num_boost_round == 500) ? 1500 : default_num_boost_round;
-  const int fine_es = (default_early_stopping_rounds >= 30 && default_early_stopping_rounds < 60)
-                          ? 60
-                          : default_early_stopping_rounds;
+  const int fine_es = (default_early_stopping_rounds == 50) ? 60 : default_early_stopping_rounds;
   families->push_back(
       {"gbdt_small_n_fine",
        {Str("boosting", "gbdt"), Int("max_depth", 8), Int("num_leaves", 63), Num("learning_rate", 0.025),
