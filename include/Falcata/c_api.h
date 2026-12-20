@@ -4512,14 +4512,14 @@ typedef void* FeaturePoolHandle;
  * \param num_classes Number of classes (1 for scalar regression/binary, >= 2 for multiclass ANOVA scoring)
  * \param fold_ids Optional uint8 fold assignment array of length ``nrow`` for fold-clean OOF group-by stats (nullable)
  * \param max_interactions Maximum number of pairwise numeric interaction features to emit (>= 0)
- * \param max_groupby_pairs Maximum number of ``(cat, num)`` group-by pairs to emit (3 features each; >= 0)
+ * \param max_groupby_pairs Maximum number of ``(cat, num)`` group-by pairs to emit (5 features each in v2; >= 0)
  * \param groupby_prior Positive empirical-Bayes shrinkage prior for group-by mean/std (> 0; e.g. 5.0)
  * \param min_interaction_gain Minimum signal gain above main effects required to retain an interaction (>= 0)
  * \param num_threads Number of OpenMP threads (<= 0 uses default)
  * \param out_dtype Output data type (``C_API_DTYPE_FLOAT32`` or ``C_API_DTYPE_FLOAT64``)
  * \param copy_orig Non-zero to write ``[input | generated]`` into ``out_buf``; 0 to write generated columns only
  * \param out_buf Optional pre-allocated row-major output buffer (nullable for fit-only)
- * \param out_buf_len Capacity of ``out_buf`` in elements (must be >= ``nrow * (*out_num_cols)`` when non-null)
+ * \param out_buf_len Capacity of ``out_buf`` in elements (must be >= ``nrow * ((copy_orig ? ncol : 0) + max_interactions + 5 * max_groupby_pairs)`` in the worst case when non-null)
  * \param[out] out_num_cols Actual output column count written per row (nullable)
  * \param[out] out_pool Output handle to newly allocated ``FeaturePoolHandle`` (NULL if 0 features selected)
  * \return 0 when succeed, -1 when failure happens
@@ -4581,7 +4581,7 @@ FALCATA_C_EXPORT int FLC_FeaturePoolTransform(FeaturePoolHandle pool_handle,
  * \param[out] out_num_input_features Number of input features expected by this pool (nullable)
  * \param[out] out_num_generated_features Number of generated features appended by this pool (nullable)
  * \param[out] out_num_interactions Number of pairwise numeric interaction features (nullable)
- * \param[out] out_num_groupby Number of ``(cat, num)`` group-by specs (3 features each; nullable)
+ * \param[out] out_num_groupby Number of ``(cat, num)`` group-by specs (5 features each in v2, 3 in v1; nullable)
  * \return 0 when succeed, -1 when failure happens
  */
 FALCATA_C_EXPORT int FLC_FeaturePoolGetInfo(FeaturePoolHandle pool_handle,

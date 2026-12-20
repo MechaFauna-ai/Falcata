@@ -2338,12 +2338,18 @@ class DiverseEnsemble:
             else:
                 fp_num_cols = [j for j in range(self._n_raw_features) if j not in raw_cat_set_fp]
             fp_cat_cols = list(cat_indices)
-            eff_max_inter = 16 if (use_fi and len(fp_num_cols) >= 2) else 0
-            eff_max_gb = 6 if (use_gb and len(fp_cat_cols) >= 1 and len(fp_num_cols) >= 1) else 0
+            is_hi_preset = self.preset in ("standard", "automl")
+            eff_max_inter = (24 if is_hi_preset else 16) if (use_fi and len(fp_num_cols) >= 2) else 0
+            if use_gb and len(fp_cat_cols) >= 1 and len(fp_num_cols) >= 1:
+                eff_max_gb = 8 if is_hi_preset else 6
+            elif use_gb and len(fp_cat_cols) == 0 and 3 <= len(fp_num_cols) <= 32 and n_rows >= 1500:
+                eff_max_gb = 4
+            else:
+                eff_max_gb = 0
             if eff_max_inter > 0 or eff_max_gb > 0:
                 t_fp = time.perf_counter()
                 eff_min_gain = (
-                    max(0.02, 0.5 / float(np.sqrt(max(n_rows, 1)))) if self.feature_interactions == "auto" else 0.02
+                    max(0.02, 0.5 / float(np.sqrt(max(n_rows, 1)))) if self.feature_interactions == "auto" else 0.015
                 )
                 fp_pool = FeaturePool(
                     max_interactions=eff_max_inter,
@@ -2709,18 +2715,26 @@ class DiverseEnsemble:
                     mem_iters.append(r_sp)
                     mem_es.append(es_sp)
                     mem_grps.append(pos)
-            # Exclude FeaturePool pairwise interaction columns (ratios/products can spike 1000x at b == 0
-            # and cause violent linear-leaf extrapolation) while keeping raw, CatCTR, and group-by features.
+            # Exclude FeaturePool pairwise interaction columns and v2 GroupBy relative-ratio columns
+            # (ratios/products can spike and destabilize leaf OLS) while keeping raw, CatCTR, and
+            # bounded group-by features (mean, std, z-score, rel_diff).
             lin_base_mask = raw_mask.copy() if raw_mask is not None else np.ones(ds_lin.num_feature(), dtype=np.uint8)
-            if (
-                self.feature_pool_ is not None
-                and self.feature_pool_.num_interactions_ > 0
-                and self._n_after_ctr_features is not None
-            ):
+            if self.feature_pool_ is not None and self._n_after_ctr_features is not None:
                 i_lo = int(self._n_after_ctr_features)
-                i_hi = min(int(ds_lin.num_feature()), i_lo + int(self.feature_pool_.num_interactions_))
-                if i_hi > i_lo:
-                    lin_base_mask[i_lo:i_hi] = 0
+                n_inter_fp = int(self.feature_pool_.num_interactions_)
+                if n_inter_fp > 0:
+                    i_hi = min(int(ds_lin.num_feature()), i_lo + n_inter_fp)
+                    if i_hi > i_lo:
+                        lin_base_mask[i_lo:i_hi] = 0
+                gb_n_fp = int(self.feature_pool_.num_groupby_)
+                if gb_n_fp > 0:
+                    gb_fps = (int(self.feature_pool_.num_generated_features_) - n_inter_fp) // gb_n_fp
+                    if gb_fps == 5:
+                        gb_start = i_lo + n_inter_fp
+                        for g in range(gb_n_fp):
+                            rr_col = gb_start + g * 5 + 4
+                            if rr_col < int(ds_lin.num_feature()):
+                                lin_base_mask[rr_col] = 0
             lin_masks = (
                 np.broadcast_to(lin_base_mask[None, :], (len(mem_ovs), lin_base_mask.shape[0]))
                 if int(lin_base_mask.sum()) < lin_base_mask.shape[0]

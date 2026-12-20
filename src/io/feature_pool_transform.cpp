@@ -60,15 +60,241 @@ inline double CanonicalizeGenVal(double v) {
   return static_cast<double>(static_cast<float>(EmbeddedFeaturePool::ClampAbs(v)));
 }
 
-// Compute absolute correlation (scalar) or sqrt(eta^2) (multiclass ANOVA between-class variance ratio)
-// on a subsample vector x[0..n_sub) against y_sub / cls_sub using two-pass centered sums for full
-// translation invariance even at large offsets (e.g. 1e10 + delta). Returns value in [0, 1].
+inline uint32_t EncodeBinKeyFromEdges(double v, const std::vector<double>& edges) {
+  if (edges.empty()) {
+    return EmbeddedCatCTRPool::EncodeCatCode(v);
+  }
+  if (!std::isfinite(v)) {
+    return 0u;
+  }
+  const double qv = static_cast<double>(static_cast<float>(v));
+  if (!std::isfinite(qv)) {
+    return 0u;
+  }
+  const auto it = std::lower_bound(edges.begin(), edges.end(), qv);
+  return static_cast<uint32_t>((it - edges.begin()) + 1);
+}
+
+inline std::vector<double> ComputeQuantileEdges(std::vector<double>* fin_vals, size_t n_bins) {
+  std::vector<double> edges;
+  if (fin_vals->size() < 64 || n_bins < 2) return edges;
+  std::sort(fin_vals->begin(), fin_vals->end());
+  if (fin_vals->front() == fin_vals->back()) return edges;
+  edges.reserve(n_bins - 1);
+  for (size_t b = 1; b < n_bins; ++b) {
+    const size_t pos = (b * fin_vals->size()) / n_bins;
+    const double e = static_cast<double>(static_cast<float>((*fin_vals)[std::min(pos, fin_vals->size() - 1)]));
+    if (std::isfinite(e) && (edges.empty() || e > edges.back())) {
+      edges.push_back(e);
+    }
+  }
+  return edges;
+}
+
+// Compute 2-fold out-of-sample 16-bin histogram variance-reduction (scalar) or
+// Gini/Brier variance-reduction (multiclass) score in [0, 1]. Using cross-validated
+// split evaluation eliminates the in-sample sqrt((B-1)/n) null noise floor across
+// candidate ops while capturing non-linear, threshold, U-shaped, and heavy-tailed
+// split gains missed by linear Pearson |r|.
+double ScoreHistogramSignal(const std::vector<double>& x,
+                            const std::vector<double>& y_sub,
+                            const std::vector<int32_t>& cls_sub,
+                            int32_t num_classes,
+                            bool is_binary_y) {
+  const size_t n = x.size();
+  if (n < 128) return 0.0;
+  constexpr size_t kMaxHistRows = 8192;
+  const size_t stride = (n + kMaxHistRows - 1) / kMaxHistRows;
+  constexpr double kBinPrior = 10.0;
+
+  if (num_classes <= 1) {
+    std::vector<std::pair<double, double>> half[2];
+    half[0].reserve(kMaxHistRows / 2 + 16);
+    half[1].reserve(kMaxHistRows / 2 + 16);
+    size_t idx_c = 0;
+    for (size_t i = 0; i < n; i += stride) {
+      const double xv = x[i];
+      const double yv = y_sub[i];
+      if (std::isfinite(xv) && std::isfinite(yv)) {
+        half[idx_c & 1u].emplace_back(xv, yv);
+        ++idx_c;
+      }
+    }
+    if (half[0].size() < 64 || half[1].size() < 64) return 0.0;
+    auto eval_fold = [&](const std::vector<std::pair<double, double>>& tr_in,
+                         const std::vector<std::pair<double, double>>& va) -> double {
+      std::vector<std::pair<double, double>> tr = tr_in;
+      const size_t n_tr = tr.size();
+      double sy = 0.0;
+      for (const auto& p : tr) sy += p.second;
+      const double mu_tr = sy / static_cast<double>(n_tr);
+      if (is_binary_y && (mu_tr <= 1e-6 || mu_tr >= 1.0 - 1e-6)) return 0.0;
+      std::sort(tr.begin(), tr.end(),
+                [](const std::pair<double, double>& a, const std::pair<double, double>& b) {
+                  return a.first < b.first;
+                });
+      if (tr.front().first == tr.back().first) return 0.0;
+      const size_t n_bins = std::min<size_t>(16, std::max<size_t>(2, n_tr / 32));
+      std::vector<double> edges;
+      std::vector<double> bin_mu;
+      edges.reserve(n_bins);
+      bin_mu.reserve(n_bins);
+      size_t start = 0;
+      for (size_t b = 0; b < n_bins && start < n_tr; ++b) {
+        size_t target_end = ((b + 1) * n_tr) / n_bins;
+        if (target_end <= start) target_end = start + 1;
+        if (target_end > n_tr) target_end = n_tr;
+        const double edge_x = tr[target_end - 1].first;
+        while (target_end < n_tr && tr[target_end].first == edge_x) {
+          ++target_end;
+        }
+        const size_t nb = target_end - start;
+        double sb = 0.0;
+        for (size_t i = start; i < target_end; ++i) sb += tr[i].second;
+        const double dnb = static_cast<double>(nb);
+        double bm = (sb + kBinPrior * mu_tr) / (dnb + kBinPrior);
+        if (is_binary_y) {
+          bm = std::max(1e-6, std::min(1.0 - 1e-6, bm));
+        }
+        bin_mu.push_back(bm);
+        if (target_end < n_tr) {
+          edges.push_back(edge_x);
+        }
+        start = target_end;
+      }
+      if (bin_mu.size() < 2) return 0.0;
+      if (is_binary_y) {
+        const double p0 = std::max(1e-6, std::min(1.0 - 1e-6, mu_tr));
+        const double log_p0 = std::log(p0);
+        const double log_1mp0 = std::log(1.0 - p0);
+        double ll_val = 0.0;
+        double ll_null = 0.0;
+        for (const auto& p : va) {
+          const size_t b = static_cast<size_t>(std::lower_bound(edges.begin(), edges.end(), p.first) - edges.begin());
+          const double pred = bin_mu[std::min(b, bin_mu.size() - 1)];
+          if (p.second > 0.5) {
+            ll_val -= std::log(pred);
+            ll_null -= log_p0;
+          } else {
+            ll_val -= std::log(1.0 - pred);
+            ll_null -= log_1mp0;
+          }
+        }
+        if (!(ll_null > 1e-12)) return 0.0;
+        return 1.0 - (ll_val / ll_null);
+      }
+      double sse_val = 0.0;
+      double sst_val = 0.0;
+      for (const auto& p : va) {
+        const size_t b = static_cast<size_t>(std::lower_bound(edges.begin(), edges.end(), p.first) - edges.begin());
+        const double pred = bin_mu[std::min(b, bin_mu.size() - 1)];
+        const double d_pred = p.second - pred;
+        const double d_null = p.second - mu_tr;
+        sse_val += d_pred * d_pred;
+        sst_val += d_null * d_null;
+      }
+      if (!(sst_val > 1e-12)) return 0.0;
+      return 1.0 - (sse_val / sst_val);
+    };
+    const double r2_cv = 0.5 * (eval_fold(half[0], half[1]) + eval_fold(half[1], half[0]));
+    return (r2_cv > 0.0) ? std::sqrt(std::min(1.0, r2_cv)) : 0.0;
+  }
+
+  // Multiclass: 2-fold out-of-sample shrunk Brier/Gini variance reduction across num_classes.
+  std::vector<std::pair<double, int32_t>> half[2];
+  half[0].reserve(kMaxHistRows / 2 + 16);
+  half[1].reserve(kMaxHistRows / 2 + 16);
+  size_t idx_c = 0;
+  for (size_t i = 0; i < n; i += stride) {
+    const double xv = x[i];
+    if (!std::isfinite(xv)) continue;
+    const int32_t c = cls_sub[i];
+    if (c < 0 || c >= num_classes) continue;
+    half[idx_c & 1u].emplace_back(xv, c);
+    ++idx_c;
+  }
+  if (half[0].size() < 64 || half[1].size() < 64) return 0.0;
+  auto eval_mc_fold = [&](const std::vector<std::pair<double, int32_t>>& tr_in,
+                          const std::vector<std::pair<double, int32_t>>& va) -> double {
+    std::vector<std::pair<double, int32_t>> tr = tr_in;
+    const size_t n_tr = tr.size();
+    std::vector<int64_t> tot_c(static_cast<size_t>(num_classes), 0);
+    for (const auto& p : tr) ++tot_c[static_cast<size_t>(p.second)];
+    std::vector<double> p_global(static_cast<size_t>(num_classes), 0.0);
+    double sum_pg2 = 0.0;
+    for (int32_t c = 0; c < num_classes; ++c) {
+      const double pc = static_cast<double>(tot_c[static_cast<size_t>(c)]) / static_cast<double>(n_tr);
+      p_global[static_cast<size_t>(c)] = pc;
+      sum_pg2 += pc * pc;
+    }
+    std::sort(tr.begin(), tr.end(),
+              [](const std::pair<double, int32_t>& a, const std::pair<double, int32_t>& b) {
+                return a.first < b.first;
+              });
+    if (tr.front().first == tr.back().first) return 0.0;
+    const size_t n_bins = std::min<size_t>(16, std::max<size_t>(2, n_tr / 32));
+    std::vector<double> edges;
+    std::vector<std::vector<double>> bin_p;
+    std::vector<double> bin_p_sq;
+    std::vector<int64_t> bin_c(static_cast<size_t>(num_classes), 0);
+    edges.reserve(n_bins);
+    bin_p.reserve(n_bins);
+    bin_p_sq.reserve(n_bins);
+    size_t start = 0;
+    for (size_t b = 0; b < n_bins && start < n_tr; ++b) {
+      size_t target_end = ((b + 1) * n_tr) / n_bins;
+      if (target_end <= start) target_end = start + 1;
+      if (target_end > n_tr) target_end = n_tr;
+      const double edge_x = tr[target_end - 1].first;
+      while (target_end < n_tr && tr[target_end].first == edge_x) {
+        ++target_end;
+      }
+      const size_t nb = target_end - start;
+      std::fill(bin_c.begin(), bin_c.end(), 0);
+      for (size_t i = start; i < target_end; ++i) ++bin_c[static_cast<size_t>(tr[i].second)];
+      const double denom = static_cast<double>(nb) + kBinPrior;
+      std::vector<double> pb(static_cast<size_t>(num_classes), 0.0);
+      double sq = 0.0;
+      for (int32_t c = 0; c < num_classes; ++c) {
+        const double v = (static_cast<double>(bin_c[static_cast<size_t>(c)]) +
+                          kBinPrior * p_global[static_cast<size_t>(c)]) /
+                         denom;
+        pb[static_cast<size_t>(c)] = v;
+        sq += v * v;
+      }
+      bin_p.push_back(std::move(pb));
+      bin_p_sq.push_back(sq);
+      if (target_end < n_tr) edges.push_back(edge_x);
+      start = target_end;
+    }
+    if (bin_p.size() < 2) return 0.0;
+    double brier_val = 0.0;
+    double brier_null = 0.0;
+    for (const auto& p : va) {
+      const size_t b = std::min(
+          static_cast<size_t>(std::lower_bound(edges.begin(), edges.end(), p.first) - edges.begin()),
+          bin_p.size() - 1);
+      // Brier score for one-hot class c: 1 - 2*p_c + sum_k p_k^2
+      brier_val += 1.0 - 2.0 * bin_p[b][static_cast<size_t>(p.second)] + bin_p_sq[b];
+      brier_null += 1.0 - 2.0 * p_global[static_cast<size_t>(p.second)] + sum_pg2;
+    }
+    if (!(brier_null > 1e-12)) return 0.0;
+    return 1.0 - (brier_val / brier_null);
+  };
+  const double eta2_cv = 0.5 * (eval_mc_fold(half[0], half[1]) + eval_mc_fold(half[1], half[0]));
+  return (eta2_cv > 0.0) ? std::sqrt(std::min(1.0, eta2_cv)) : 0.0;
+}
+
+// Compute max(linear Pearson/ANOVA score, non-linear shrunk 16-bin histogram split-gain score)
+// on a subsample vector x[0..n_sub) against y_sub / cls_sub. Returns value in [0, 1].
 double ScoreNumericSignal(const std::vector<double>& x,
                           const std::vector<double>& y_sub,
                           const std::vector<int32_t>& cls_sub,
-                          int32_t num_classes) {
+                          int32_t num_classes,
+                          bool is_binary_y) {
   const size_t n = x.size();
   if (n < 10) return 0.0;
+  double lin_score = 0.0;
   if (num_classes <= 1) {
     double sx = 0.0, sy = 0.0;
     int64_t cnt = 0;
@@ -80,64 +306,70 @@ double ScoreNumericSignal(const std::vector<double>& x,
       sy += yv;
       ++cnt;
     }
-    if (cnt < 10) return 0.0;
-    const double dn = static_cast<double>(cnt);
-    const double mx = sx / dn;
-    const double my = sy / dn;
-    double vx = 0.0, vy = 0.0, cov = 0.0;
+    if (cnt >= 10) {
+      const double dn = static_cast<double>(cnt);
+      const double mx = sx / dn;
+      const double my = sy / dn;
+      double vx = 0.0, vy = 0.0, cov = 0.0;
+      for (size_t i = 0; i < n; ++i) {
+        const double xv = x[i];
+        const double yv = y_sub[i];
+        if (!std::isfinite(xv) || !std::isfinite(yv)) continue;
+        const double dx = xv - mx;
+        const double dy = yv - my;
+        vx += dx * dx;
+        vy += dy * dy;
+        cov += dx * dy;
+      }
+      if (vx > 1e-12 && vy > 1e-12) {
+        const double r = std::fabs(cov) / std::sqrt(vx * vy);
+        lin_score = std::isfinite(r) ? std::min(1.0, r) : 0.0;
+      }
+    }
+  } else {
+    // Multiclass: eta = sqrt(between-class SS / total SS), two-pass centered.
+    std::vector<double> c_sum(static_cast<size_t>(num_classes), 0.0);
+    std::vector<int64_t> c_cnt(static_cast<size_t>(num_classes), 0);
+    double tot_s = 0.0;
+    int64_t tot_n = 0;
     for (size_t i = 0; i < n; ++i) {
       const double xv = x[i];
-      const double yv = y_sub[i];
-      if (!std::isfinite(xv) || !std::isfinite(yv)) continue;
-      const double dx = xv - mx;
-      const double dy = yv - my;
-      vx += dx * dx;
-      vy += dy * dy;
-      cov += dx * dy;
+      if (!std::isfinite(xv)) continue;
+      const int32_t c = cls_sub[i];
+      if (c < 0 || c >= num_classes) continue;
+      tot_s += xv;
+      ++tot_n;
+      c_sum[static_cast<size_t>(c)] += xv;
+      ++c_cnt[static_cast<size_t>(c)];
     }
-    if (!(vx > 1e-12) || !(vy > 1e-12)) return 0.0;
-    const double r = std::fabs(cov) / std::sqrt(vx * vy);
-    return std::isfinite(r) ? std::min(1.0, r) : 0.0;
-  }
-
-  // Multiclass: eta = sqrt(between-class SS / total SS), two-pass centered.
-  std::vector<double> c_sum(static_cast<size_t>(num_classes), 0.0);
-  std::vector<int64_t> c_cnt(static_cast<size_t>(num_classes), 0);
-  double tot_s = 0.0;
-  int64_t tot_n = 0;
-  for (size_t i = 0; i < n; ++i) {
-    const double xv = x[i];
-    if (!std::isfinite(xv)) continue;
-    const int32_t c = cls_sub[i];
-    if (c < 0 || c >= num_classes) continue;
-    tot_s += xv;
-    ++tot_n;
-    c_sum[static_cast<size_t>(c)] += xv;
-    ++c_cnt[static_cast<size_t>(c)];
-  }
-  if (tot_n < 10) return 0.0;
-  const double dn = static_cast<double>(tot_n);
-  const double mu = tot_s / dn;
-  double ss_tot = 0.0;
-  for (size_t i = 0; i < n; ++i) {
-    const double xv = x[i];
-    if (!std::isfinite(xv)) continue;
-    const int32_t c = cls_sub[i];
-    if (c < 0 || c >= num_classes) continue;
-    const double d = xv - mu;
-    ss_tot += d * d;
-  }
-  if (!(ss_tot > 1e-12)) return 0.0;
-  double ss_bet = 0.0;
-  for (int32_t c = 0; c < num_classes; ++c) {
-    if (c_cnt[static_cast<size_t>(c)] > 0) {
-      const double cn = static_cast<double>(c_cnt[static_cast<size_t>(c)]);
-      const double d = (c_sum[static_cast<size_t>(c)] / cn) - mu;
-      ss_bet += cn * d * d;
+    if (tot_n >= 10) {
+      const double dn = static_cast<double>(tot_n);
+      const double mu = tot_s / dn;
+      double ss_tot = 0.0;
+      for (size_t i = 0; i < n; ++i) {
+        const double xv = x[i];
+        if (!std::isfinite(xv)) continue;
+        const int32_t c = cls_sub[i];
+        if (c < 0 || c >= num_classes) continue;
+        const double d = xv - mu;
+        ss_tot += d * d;
+      }
+      if (ss_tot > 1e-12) {
+        double ss_bet = 0.0;
+        for (int32_t c = 0; c < num_classes; ++c) {
+          if (c_cnt[static_cast<size_t>(c)] > 0) {
+            const double cn = static_cast<double>(c_cnt[static_cast<size_t>(c)]);
+            const double d = (c_sum[static_cast<size_t>(c)] / cn) - mu;
+            ss_bet += cn * d * d;
+          }
+        }
+        const double eta2 = std::max(0.0, std::min(1.0, ss_bet / ss_tot));
+        lin_score = std::sqrt(eta2);
+      }
     }
   }
-  const double eta2 = std::max(0.0, std::min(1.0, ss_bet / ss_tot));
-  return std::sqrt(eta2);
+  const double hist_score = ScoreHistogramSignal(x, y_sub, cls_sub, num_classes, is_binary_y);
+  return std::max(lin_score, hist_score);
 }
 
 struct GroupKeyRow {
@@ -233,11 +465,15 @@ void FitFeaturePoolAndTransform(const void* data,
 
   std::vector<double> y_sub;
   std::vector<int32_t> cls_sub;
+  bool is_binary_y = false;
   if (has_y) {
     y_sub.resize(static_cast<size_t>(n_sub), 0.0);
     if (num_classes >= 2) {
       cls_sub.resize(static_cast<size_t>(n_sub), 0);
     }
+    bool all_01 = (num_classes <= 1);
+    bool seen_0 = false;
+    bool seen_1 = false;
     int64_t si = 0;
     for (int64_t r = 0; r < nrow; r += step) {
       const double yv = y[r];
@@ -245,6 +481,15 @@ void FitFeaturePoolAndTransform(const void* data,
         Log::Fatal("FLC_FeaturePoolFitTransform: y[%" PRId64 "] must be finite", r);
       }
       y_sub[static_cast<size_t>(si)] = yv;
+      if (all_01) {
+        if (yv == 0.0) {
+          seen_0 = true;
+        } else if (yv == 1.0) {
+          seen_1 = true;
+        } else {
+          all_01 = false;
+        }
+      }
       if (num_classes >= 2) {
         if (std::trunc(yv) != yv || yv < 0.0 || yv >= static_cast<double>(num_classes)) {
           Log::Fatal("FLC_FeaturePoolFitTransform: multiclass y[%" PRId64 "]=%g must be exact integer in [0, %d)",
@@ -254,6 +499,7 @@ void FitFeaturePoolAndTransform(const void* data,
       }
       ++si;
     }
+    is_binary_y = (all_01 && seen_0 && seen_1);
   }
 
   // Score individual numeric columns once in parallel.
@@ -295,7 +541,7 @@ void FitFeaturePoolAndTransform(const void* data,
         num_vars[static_cast<size_t>(ni)] = ss / dn;
       }
       if (num_vars[static_cast<size_t>(ni)] > 1e-12 && has_y && max_interactions > 0) {
-        num_scores[static_cast<size_t>(ni)] = ScoreNumericSignal(col_sub, y_sub, cls_sub, num_classes);
+        num_scores[static_cast<size_t>(ni)] = ScoreNumericSignal(col_sub, y_sub, cls_sub, num_classes, is_binary_y);
       }
       OMP_LOOP_EX_END();
     }
@@ -328,7 +574,7 @@ void FitFeaturePoolAndTransform(const void* data,
   };
   std::vector<InterSpec> selected_inters;
   if (max_interactions > 0 && has_y && top_num_local.size() >= 2 && nrow >= 30) {
-    const size_t m_top = std::min<size_t>(12, top_num_local.size());
+    const size_t m_top = std::min<size_t>(16, top_num_local.size());
     std::vector<std::vector<double>> top_sub(m_top, std::vector<double>(static_cast<size_t>(n_sub)));
     for (size_t k = 0; k < m_top; ++k) {
       const int32_t col = clean_nums[static_cast<size_t>(top_num_local[k])];
@@ -366,21 +612,40 @@ void FitFeaturePoolAndTransform(const void* data,
       const auto& xb = top_sub[ib];
       std::vector<double> cand(static_cast<size_t>(n_sub));
 
+      // Evaluate 9 candidate ops per pair:
+      // {diff, sum, prod, ratio(a/b), ratio(b/a), signed_ratio(a/b), signed_ratio(b/a), norm_diff, log_ratio};
+      // keep the single strongest op per pair so collinear ops never crowd out distinct pairs.
+      struct OpCand {
+        int32_t op;
+        bool swap_ab;
+      };
+      static constexpr OpCand kOpCands[9] = {
+          {EmbeddedFeaturePool::kOpDiff, false},
+          {EmbeddedFeaturePool::kOpSum, false},
+          {EmbeddedFeaturePool::kOpProd, false},
+          {EmbeddedFeaturePool::kOpRatio, false},
+          {EmbeddedFeaturePool::kOpRatio, true},
+          {EmbeddedFeaturePool::kOpSignedRatio, false},
+          {EmbeddedFeaturePool::kOpSignedRatio, true},
+          {EmbeddedFeaturePool::kOpNormDiff, false},
+          {EmbeddedFeaturePool::kOpLogRatio, false},
+      };
+
       double best_gain = -1.0;
       int32_t best_op = 0;
       int32_t best_c0 = ca;
       int32_t best_c1 = cb;
-      // Evaluate {diff, sum, prod, ratio(a/b), ratio(b/a)}; keep the single strongest op per pair
-      // so collinear ops on the same pair do not crowd out distinct pairs.
-      for (int32_t op = 0; op < 5; ++op) {
-        const int32_t actual_op = (op == 4) ? EmbeddedFeaturePool::kOpRatio : op;
-        const bool swap_ab = (op == 4);
+      for (int32_t oi = 0; oi < 9; ++oi) {
+        const int32_t actual_op = kOpCands[oi].op;
+        const bool swap_ab = kOpCands[oi].swap_ab;
         for (int64_t r = 0; r < n_sub; ++r) {
           const double va = swap_ab ? xb[static_cast<size_t>(r)] : xa[static_cast<size_t>(r)];
           const double vb = swap_ab ? xa[static_cast<size_t>(r)] : xb[static_cast<size_t>(r)];
-          cand[static_cast<size_t>(r)] = EmbeddedFeaturePool::EvalInteractionOp(va, vb, actual_op);
+          // Canonicalize through float32 before scoring so interactions that collapse to constant
+          // under float32 materialization (e.g. (1e9 + x) + (1e9 - x)) are never selected.
+          cand[static_cast<size_t>(r)] = CanonicalizeGenVal(EmbeddedFeaturePool::EvalInteractionOp(va, vb, actual_op));
         }
-        const double sc = ScoreNumericSignal(cand, y_sub, cls_sub, num_classes);
+        const double sc = ScoreNumericSignal(cand, y_sub, cls_sub, num_classes, is_binary_y);
         const double gain = sc - base_sc;
         if (gain > best_gain) {
           best_gain = gain;
@@ -419,14 +684,31 @@ void FitFeaturePoolAndTransform(const void* data,
   }
 
   // 2) Select top (cat_col, num_col) group-by aggregation pairs using purely unsupervised R^2 = Var(E[x|g])/Var(x).
-  // Both categorical and numeric candidate shortlists are constructed strictly without inspecting labels y.
+  // Both categorical (plus optional pseudo-categorical quantile-binned numerics on all/low-cat tables)
+  // and numeric candidate shortlists are constructed strictly without inspecting labels y.
   struct GroupBySpec {
     int32_t cat_col;
     int32_t num_col;
     double r2;
+    std::vector<double> bin_edges;  // empty for true categoricals; sorted thresholds for pseudo-categoricals
   };
   std::vector<GroupBySpec> selected_gbs;
-  if (max_groupby_pairs > 0 && !clean_cats.empty() && !top_num_local.empty() && nrow >= 30) {
+  if (max_groupby_pairs > 0 && n_nums > 0 && nrow >= 30) {
+    // Strictly target-independent numeric shortlist for group-by (ranked by non-missing coverage, then col index).
+    std::vector<int32_t> unsup_num_local;
+    for (int32_t ni = 0; ni < n_nums; ++ni) {
+      if (num_vars[static_cast<size_t>(ni)] > 1e-12) {
+        unsup_num_local.push_back(ni);
+      }
+    }
+    if (!unsup_num_local.empty()) {
+    std::sort(unsup_num_local.begin(), unsup_num_local.end(), [&](int32_t a, int32_t b) {
+      if (num_finite_cnt[static_cast<size_t>(a)] != num_finite_cnt[static_cast<size_t>(b)]) {
+        return num_finite_cnt[static_cast<size_t>(a)] > num_finite_cnt[static_cast<size_t>(b)];
+      }
+      return clean_nums[static_cast<size_t>(a)] < clean_nums[static_cast<size_t>(b)];
+    });
+
     // Filter categorical columns to informative cardinality [2, min(2000, 0.35 * nrow)],
     // ranked deterministically by cardinality descending (moderate-to-high cardinality first) up to 16.
     const size_t max_card_ok = std::min<size_t>(2000, std::max<size_t>(2, static_cast<size_t>(0.35 * nrow)));
@@ -434,6 +716,7 @@ void FitFeaturePoolAndTransform(const void* data,
       int32_t col;
       size_t card;
       std::vector<uint32_t> codes;
+      std::vector<double> bin_edges;
     };
     std::vector<CatCand> cat_cands;
     for (int32_t cc : clean_cats) {
@@ -447,7 +730,7 @@ void FitFeaturePoolAndTransform(const void* data,
       std::sort(uniq.begin(), uniq.end());
       const size_t card = static_cast<size_t>(std::unique(uniq.begin(), uniq.end()) - uniq.begin());
       if (card >= 2 && card <= max_card_ok) {
-        cat_cands.push_back(CatCand{cc, card, std::move(codes)});
+        cat_cands.push_back(CatCand{cc, card, std::move(codes), {}});
       }
     }
     std::sort(cat_cands.begin(), cat_cands.end(), [](const CatCand& a, const CatCand& b) {
@@ -456,126 +739,152 @@ void FitFeaturePoolAndTransform(const void* data,
     if (cat_cands.size() > 16) {
       cat_cands.resize(16);
     }
-    std::vector<int32_t> valid_cats;
-    std::vector<std::vector<uint32_t>> cat_sub_codes;
-    valid_cats.reserve(cat_cands.size());
-    cat_sub_codes.reserve(cat_cands.size());
-    for (auto& cc : cat_cands) {
-      valid_cats.push_back(cc.col);
-      cat_sub_codes.push_back(std::move(cc.codes));
-    }
 
-    // Strictly target-independent numeric shortlist for group-by (ranked by non-missing coverage, then col index).
-    std::vector<int32_t> unsup_num_local;
-    for (int32_t ni = 0; ni < n_nums; ++ni) {
-      if (num_vars[static_cast<size_t>(ni)] > 1e-12) {
-        unsup_num_local.push_back(ni);
-      }
-    }
-    std::sort(unsup_num_local.begin(), unsup_num_local.end(), [&](int32_t a, int32_t b) {
-      if (num_finite_cnt[static_cast<size_t>(a)] != num_finite_cnt[static_cast<size_t>(b)]) {
-        return num_finite_cnt[static_cast<size_t>(a)] > num_finite_cnt[static_cast<size_t>(b)];
-      }
-      return clean_nums[static_cast<size_t>(a)] < clean_nums[static_cast<size_t>(b)];
-    });
-    const size_t m_num_gb = std::min<size_t>(16, unsup_num_local.size());
-    std::vector<int32_t> gb_nums;
-    std::vector<std::vector<double>> gb_num_sub;
-    for (size_t k = 0; k < m_num_gb; ++k) {
-      const int32_t nc = clean_nums[static_cast<size_t>(unsup_num_local[k])];
-      gb_nums.push_back(nc);
-      std::vector<double> vals(static_cast<size_t>(n_sub));
-      int64_t si = 0;
-      for (int64_t r = 0; r < nrow; r += step) {
-        vals[static_cast<size_t>(si++)] = ReadInputVal(data, data_type, nrow, ncol, is_row_major, r, nc);
-      }
-      gb_num_sub.push_back(std::move(vals));
-    }
-
-    struct CandGB {
-      size_t ci;
-      size_t ni;
-      double r2;
-    };
-    std::vector<CandGB> gb_cands;
-    gb_cands.reserve(valid_cats.size() * gb_nums.size());
-    for (size_t ci = 0; ci < valid_cats.size(); ++ci) {
-      for (size_t ni = 0; ni < gb_nums.size(); ++ni) {
-        gb_cands.push_back(CandGB{ci, ni, 0.0});
-      }
-    }
-    const int64_t n_gb_cands = static_cast<int64_t>(gb_cands.size());
-    if (n_gb_cands > 0) {
-      const int g_threads = std::min<int>(nthreads, static_cast<int>(n_gb_cands));
-      OMP_INIT_EX();
-      #pragma omp parallel for num_threads(g_threads) schedule(dynamic, 1)
-      for (int64_t gi = 0; gi < n_gb_cands; ++gi) {
-        OMP_LOOP_EX_BEGIN();
-        const auto& codes = cat_sub_codes[gb_cands[static_cast<size_t>(gi)].ci];
-        const auto& vals = gb_num_sub[gb_cands[static_cast<size_t>(gi)].ni];
-        std::vector<std::pair<uint32_t, double>> pairs;
-        pairs.reserve(static_cast<size_t>(n_sub));
-        double tot_s = 0.0;
+    // On all-numeric tables (no real categoricals) with <= 64 numeric columns, construct up to 3
+    // pseudo-categorical 8-bin quantile keys from high-coverage numeric columns (strictly target-independent).
+    if (cat_cands.empty() && clean_cats.empty() && n_nums <= 64 && unsup_num_local.size() >= 3 && nrow >= 100) {
+      constexpr size_t kPseudoBins = 8;
+      const size_t max_pseudo = std::min<size_t>(3, unsup_num_local.size());
+      size_t added_pseudo = 0;
+      for (size_t k = 0; k < unsup_num_local.size() && added_pseudo < max_pseudo; ++k) {
+        const int32_t col = clean_nums[static_cast<size_t>(unsup_num_local[k])];
+        std::vector<double> col_sub(static_cast<size_t>(n_sub));
+        std::vector<double> fin_vals;
+        fin_vals.reserve(static_cast<size_t>(n_sub));
+        int64_t si = 0;
+        for (int64_t r = 0; r < nrow; r += step) {
+          const double v = ReadInputVal(data, data_type, nrow, ncol, is_row_major, r, col);
+          col_sub[static_cast<size_t>(si++)] = v;
+          if (std::isfinite(v)) fin_vals.push_back(v);
+        }
+        std::vector<double> edges = ComputeQuantileEdges(&fin_vals, kPseudoBins);
+        if (edges.size() < 2) continue;
+        std::vector<uint32_t> codes(static_cast<size_t>(n_sub));
         for (int64_t r = 0; r < n_sub; ++r) {
-          const double v = vals[static_cast<size_t>(r)];
-          if (std::isfinite(v)) {
-            pairs.emplace_back(codes[static_cast<size_t>(r)], v);
-            tot_s += v;
-          }
+          codes[static_cast<size_t>(r)] = EncodeBinKeyFromEdges(col_sub[static_cast<size_t>(r)], edges);
         }
-        const size_t cnt = pairs.size();
-        if (cnt >= 10) {
-          const double dn = static_cast<double>(cnt);
-          const double mu = tot_s / dn;
-          double ss_tot = 0.0;
-          for (size_t r = 0; r < cnt; ++r) {
-            const double d = pairs[r].second - mu;
-            ss_tot += d * d;
-          }
-          if (ss_tot > 1e-12) {
-            std::sort(pairs.begin(), pairs.end(),
-                      [](const std::pair<uint32_t, double>& a, const std::pair<uint32_t, double>& b) {
-                        return a.first < b.first;
-                      });
-            double ss_bet = 0.0;
-            for (size_t i = 0; i < cnt;) {
-              const uint32_t k = pairs[i].first;
-              double gs = 0.0;
-              size_t gc = 0;
-              while (i < cnt && pairs[i].first == k) {
-                gs += pairs[i].second;
-                ++gc;
-                ++i;
-              }
-              if (gc >= 3) {
-                const double gmu = (gs + groupby_prior * mu) / (static_cast<double>(gc) + groupby_prior);
-                const double d = gmu - mu;
-                ss_bet += static_cast<double>(gc) * d * d;
-              }
-            }
-            gb_cands[static_cast<size_t>(gi)].r2 = std::max(0.0, std::min(1.0, ss_bet / ss_tot));
-          }
-        }
-        OMP_LOOP_EX_END();
+        cat_cands.push_back(CatCand{col, edges.size() + 1, std::move(codes), std::move(edges)});
+        ++added_pseudo;
       }
-      OMP_THROW_EX();
+    }
 
-      for (const auto& cg : gb_cands) {
-        if (cg.r2 >= 0.02 && cg.r2 <= 0.98) {
-          selected_gbs.push_back(GroupBySpec{valid_cats[cg.ci], gb_nums[cg.ni], cg.r2});
+    if (!cat_cands.empty()) {
+      std::vector<int32_t> valid_cats;
+      std::vector<std::vector<uint32_t>> cat_sub_codes;
+      std::vector<std::vector<double>> cat_bin_edges;
+      valid_cats.reserve(cat_cands.size());
+      cat_sub_codes.reserve(cat_cands.size());
+      cat_bin_edges.reserve(cat_cands.size());
+      for (auto& cc : cat_cands) {
+        valid_cats.push_back(cc.col);
+        cat_sub_codes.push_back(std::move(cc.codes));
+        cat_bin_edges.push_back(std::move(cc.bin_edges));
+      }
+
+      const size_t m_num_gb = std::min<size_t>(16, unsup_num_local.size());
+      std::vector<int32_t> gb_nums;
+      std::vector<std::vector<double>> gb_num_sub;
+      for (size_t k = 0; k < m_num_gb; ++k) {
+        const int32_t nc = clean_nums[static_cast<size_t>(unsup_num_local[k])];
+        gb_nums.push_back(nc);
+        std::vector<double> vals(static_cast<size_t>(n_sub));
+        int64_t si = 0;
+        for (int64_t r = 0; r < nrow; r += step) {
+          vals[static_cast<size_t>(si++)] = ReadInputVal(data, data_type, nrow, ncol, is_row_major, r, nc);
+        }
+        gb_num_sub.push_back(std::move(vals));
+      }
+
+      struct CandGB {
+        size_t ci;
+        size_t ni;
+        double r2;
+      };
+      std::vector<CandGB> gb_cands;
+      gb_cands.reserve(valid_cats.size() * gb_nums.size());
+      for (size_t ci = 0; ci < valid_cats.size(); ++ci) {
+        for (size_t ni = 0; ni < gb_nums.size(); ++ni) {
+          if (valid_cats[ci] == gb_nums[ni]) continue;  // never group a pseudo-cat column by itself
+          gb_cands.push_back(CandGB{ci, ni, 0.0});
         }
       }
-      std::stable_sort(selected_gbs.begin(), selected_gbs.end(), [](const GroupBySpec& a, const GroupBySpec& b) {
-        if (a.r2 != b.r2) return a.r2 > b.r2;
-        if (a.cat_col != b.cat_col) return a.cat_col < b.cat_col;
-        return a.num_col < b.num_col;
-      });
-      if (static_cast<int32_t>(selected_gbs.size()) > max_groupby_pairs) {
-        selected_gbs.resize(static_cast<size_t>(max_groupby_pairs));
+      const int64_t n_gb_cands = static_cast<int64_t>(gb_cands.size());
+      if (n_gb_cands > 0) {
+        const int g_threads = std::min<int>(nthreads, static_cast<int>(n_gb_cands));
+        OMP_INIT_EX();
+        #pragma omp parallel for num_threads(g_threads) schedule(dynamic, 1)
+        for (int64_t gi = 0; gi < n_gb_cands; ++gi) {
+          OMP_LOOP_EX_BEGIN();
+          const auto& codes = cat_sub_codes[gb_cands[static_cast<size_t>(gi)].ci];
+          const auto& vals = gb_num_sub[gb_cands[static_cast<size_t>(gi)].ni];
+          std::vector<std::pair<uint32_t, double>> pairs;
+          pairs.reserve(static_cast<size_t>(n_sub));
+          double tot_s = 0.0;
+          for (int64_t r = 0; r < n_sub; ++r) {
+            const double v = vals[static_cast<size_t>(r)];
+            if (std::isfinite(v)) {
+              pairs.emplace_back(codes[static_cast<size_t>(r)], v);
+              tot_s += v;
+            }
+          }
+          const size_t cnt = pairs.size();
+          if (cnt >= 10) {
+            const double dn = static_cast<double>(cnt);
+            const double mu = tot_s / dn;
+            double ss_tot = 0.0;
+            for (size_t r = 0; r < cnt; ++r) {
+              const double d = pairs[r].second - mu;
+              ss_tot += d * d;
+            }
+            if (ss_tot > 1e-12) {
+              std::sort(pairs.begin(), pairs.end(),
+                        [](const std::pair<uint32_t, double>& a, const std::pair<uint32_t, double>& b) {
+                          return a.first < b.first;
+                        });
+              double ss_bet = 0.0;
+              for (size_t i = 0; i < cnt;) {
+                const uint32_t k = pairs[i].first;
+                double gs = 0.0;
+                size_t gc = 0;
+                while (i < cnt && pairs[i].first == k) {
+                  gs += pairs[i].second;
+                  ++gc;
+                  ++i;
+                }
+                if (gc >= 3) {
+                  const double gmu = (gs + groupby_prior * mu) / (static_cast<double>(gc) + groupby_prior);
+                  const double d = gmu - mu;
+                  ss_bet += static_cast<double>(gc) * d * d;
+                }
+              }
+              gb_cands[static_cast<size_t>(gi)].r2 = std::max(0.0, std::min(1.0, ss_bet / ss_tot));
+            }
+          }
+          OMP_LOOP_EX_END();
+        }
+        OMP_THROW_EX();
+
+        for (const auto& cg : gb_cands) {
+          const bool is_pseudo = !cat_bin_edges[cg.ci].empty();
+          const double min_r2 = is_pseudo ? 0.08 : 0.02;
+          const double max_r2 = is_pseudo ? 0.96 : 0.98;
+          if (cg.r2 >= min_r2 && cg.r2 <= max_r2) {
+            selected_gbs.push_back(GroupBySpec{valid_cats[cg.ci], gb_nums[cg.ni], cg.r2, cat_bin_edges[cg.ci]});
+          }
+        }
+        std::stable_sort(selected_gbs.begin(), selected_gbs.end(), [](const GroupBySpec& a, const GroupBySpec& b) {
+          if (a.r2 != b.r2) return a.r2 > b.r2;
+          if (a.cat_col != b.cat_col) return a.cat_col < b.cat_col;
+          return a.num_col < b.num_col;
+        });
+        if (static_cast<int32_t>(selected_gbs.size()) > max_groupby_pairs) {
+          selected_gbs.resize(static_cast<size_t>(max_groupby_pairs));
+        }
+        std::sort(selected_gbs.begin(), selected_gbs.end(), [](const GroupBySpec& a, const GroupBySpec& b) {
+          return (a.cat_col != b.cat_col) ? (a.cat_col < b.cat_col) : (a.num_col < b.num_col);
+        });
       }
-      std::sort(selected_gbs.begin(), selected_gbs.end(), [](const GroupBySpec& a, const GroupBySpec& b) {
-        return (a.cat_col != b.cat_col) ? (a.cat_col < b.cat_col) : (a.num_col < b.num_col);
-      });
+    }
     }
   }
 
@@ -602,7 +911,8 @@ void FitFeaturePoolAndTransform(const void* data,
     return;
   }
 
-  const int64_t gen_i64 = static_cast<int64_t>(n_inter) + static_cast<int64_t>(n_gb) * 3;
+  constexpr int32_t kGbFeats = EmbeddedFeaturePool::kGroupByFeaturesV2;
+  const int64_t gen_i64 = static_cast<int64_t>(n_inter) + static_cast<int64_t>(n_gb) * static_cast<int64_t>(kGbFeats);
   if (gen_i64 > std::numeric_limits<int32_t>::max() ||
       static_cast<int64_t>(ncol) + gen_i64 > std::numeric_limits<int32_t>::max()) {
     Log::Fatal("FLC_FeaturePoolFitTransform: generated feature count overflows int32");
@@ -631,8 +941,10 @@ void FitFeaturePoolAndTransform(const void* data,
         }
       }
       for (int32_t k = 0; k < n_inter; ++k) {
-        const double a = ReadInputVal(data, data_type, nrow, ncol, is_row_major, i, selected_inters[static_cast<size_t>(k)].c0);
-        const double b = ReadInputVal(data, data_type, nrow, ncol, is_row_major, i, selected_inters[static_cast<size_t>(k)].c1);
+        const double a =
+            ReadInputVal(data, data_type, nrow, ncol, is_row_major, i, selected_inters[static_cast<size_t>(k)].c0);
+        const double b =
+            ReadInputVal(data, data_type, nrow, ncol, is_row_major, i, selected_inters[static_cast<size_t>(k)].c1);
         const double val =
             CanonicalizeGenVal(EmbeddedFeaturePool::EvalInteractionOp(a, b, selected_inters[static_cast<size_t>(k)].op));
         WriteOutputVal(out_buf, out_dtype, base + static_cast<size_t>(fp_col_off + k), val);
@@ -653,7 +965,7 @@ void FitFeaturePoolAndTransform(const void* data,
   }
   const bool use_fold_oof = (F >= 2);
 
-  // Build group-by CSR lookup tables + write OOF/LOO group-by features in parallel across specs.
+  // Build group-by CSR lookup tables + write OOF/LOO relative group-by features in parallel across specs.
   // Uses two-pass / Chan's parallel variance and law-of-total-variance empirical-Bayes mixture
   // so there is zero catastrophic cancellation even for large shifted numeric features (e.g. 1e9 + delta).
   auto mix_mu_sd = [](double n_g, double mu_g, double var_g, double alpha, double mu_0, double var_0,
@@ -681,17 +993,20 @@ void FitFeaturePoolAndTransform(const void* data,
       OMP_LOOP_EX_BEGIN();
       const int32_t cc = selected_gbs[static_cast<size_t>(g)].cat_col;
       const int32_t nc = selected_gbs[static_cast<size_t>(g)].num_col;
+      const auto& edges = selected_gbs[static_cast<size_t>(g)].bin_edges;
 
       std::vector<GroupKeyRow> kr(static_cast<size_t>(nrow));
+      std::vector<double> c_col(static_cast<size_t>(nrow));
       std::vector<double> x_col(static_cast<size_t>(nrow));
       double tot_c = 0.0, tot_x = 0.0;
       std::vector<double> fold_c(use_fold_oof ? static_cast<size_t>(F) : 0, 0.0);
       std::vector<double> fold_x(use_fold_oof ? static_cast<size_t>(F) : 0, 0.0);
 
       for (int64_t i = 0; i < nrow; ++i) {
-        const uint32_t code =
-            EmbeddedCatCTRPool::EncodeCatCode(ReadInputVal(data, data_type, nrow, ncol, is_row_major, i, cc));
+        const double cv = ReadInputVal(data, data_type, nrow, ncol, is_row_major, i, cc);
+        const uint32_t code = EncodeBinKeyFromEdges(cv, edges);
         const double xv = ReadInputVal(data, data_type, nrow, ncol, is_row_major, i, nc);
+        c_col[static_cast<size_t>(i)] = cv;
         kr[static_cast<size_t>(i)] = GroupKeyRow{code, i};
         x_col[static_cast<size_t>(i)] = xv;
         if (std::isfinite(xv)) {
@@ -765,14 +1080,91 @@ void FitFeaturePoolAndTransform(const void* data,
       std::vector<double> fx(use_fold_oof ? static_cast<size_t>(F) : 0, 0.0);
       std::vector<double> fm(use_fold_oof ? static_cast<size_t>(F) : 0, 0.0);
       std::vector<double> fss(use_fold_oof ? static_cast<size_t>(F) : 0, 0.0);
-      const int32_t gb_col_base = fp_col_off + n_inter + g * 3;
+      const int32_t gb_col_base = fp_col_off + n_inter + g * kGbFeats;
       const double alpha = groupby_prior;
+      const bool pseudo_fold_oof = (use_fold_oof && !edges.empty() && out_buf != nullptr);
+
+      auto write_gb_row = [&](int64_t r, double xv, double mu, double sd) {
+        const bool x_fin = std::isfinite(xv);
+        const double z = x_fin ? CanonicalizeGenVal((xv - mu) / (sd + EmbeddedFeaturePool::kZScoreEps))
+                               : std::numeric_limits<double>::quiet_NaN();
+        const double rdiff = x_fin ? CanonicalizeGenVal(xv - mu) : std::numeric_limits<double>::quiet_NaN();
+        const double rratio = x_fin ? CanonicalizeGenVal(xv / (std::fabs(mu) + sd + EmbeddedFeaturePool::kRatioEps))
+                                    : std::numeric_limits<double>::quiet_NaN();
+        const size_t base = static_cast<size_t>(r) * static_cast<size_t>(out_width) +
+                            static_cast<size_t>(gb_col_base);
+        WriteOutputVal(out_buf, out_dtype, base, CanonicalizeGenVal(mu));
+        WriteOutputVal(out_buf, out_dtype, base + 1, CanonicalizeGenVal(sd));
+        WriteOutputVal(out_buf, out_dtype, base + 2, z);
+        WriteOutputVal(out_buf, out_dtype, base + 3, rdiff);
+        WriteOutputVal(out_buf, out_dtype, base + 4, rratio);
+      };
+
+      // For pseudo-categorical quantile specs under fold-based OOF, compute quantile edges AND
+      // bin statistics strictly on each fold's complement so held-out rows never influence their
+      // own bin boundaries or group stats.
+      if (pseudo_fold_oof) {
+        constexpr size_t kPseudoBins = 8;
+        std::vector<double> comp_vals;
+        comp_vals.reserve(static_cast<size_t>(nrow));
+        for (int fi = 0; fi < F; ++fi) {
+          comp_vals.clear();
+          for (int64_t r = 0; r < nrow; ++r) {
+            if (fold_to_idx[fold_ids[r]] != fi && std::isfinite(c_col[static_cast<size_t>(r)])) {
+              comp_vals.push_back(c_col[static_cast<size_t>(r)]);
+            }
+          }
+          std::vector<double> f_edges = ComputeQuantileEdges(&comp_vals, kPseudoBins);
+          const size_t n_keys = f_edges.size() + 2;  // 0 (NaN) .. f_edges.size() + 1
+          std::vector<double> bc(n_keys, 0.0);
+          std::vector<double> bx(n_keys, 0.0);
+          std::vector<double> bm(n_keys, 0.0);
+          std::vector<double> bss(n_keys, 0.0);
+          std::vector<uint32_t> comp_keys(static_cast<size_t>(nrow), 0u);
+          for (int64_t r = 0; r < nrow; ++r) {
+            if (fold_to_idx[fold_ids[r]] == fi) continue;
+            const uint32_t bk = f_edges.empty() ? 0u : EncodeBinKeyFromEdges(c_col[static_cast<size_t>(r)], f_edges);
+            comp_keys[static_cast<size_t>(r)] = bk;
+            const double xv = x_col[static_cast<size_t>(r)];
+            if (std::isfinite(xv)) {
+              bc[bk] += 1.0;
+              bx[bk] += xv;
+            }
+          }
+          for (size_t bk = 0; bk < n_keys; ++bk) {
+            if (bc[bk] > 0.0) bm[bk] = bx[bk] / bc[bk];
+          }
+          for (int64_t r = 0; r < nrow; ++r) {
+            if (fold_to_idx[fold_ids[r]] == fi) continue;
+            const double xv = x_col[static_cast<size_t>(r)];
+            if (std::isfinite(xv)) {
+              const uint32_t bk = comp_keys[static_cast<size_t>(r)];
+              const double d = xv - bm[bk];
+              bss[bk] += d * d;
+            }
+          }
+          std::vector<double> b_mu(n_keys, 0.0);
+          std::vector<double> b_sd(n_keys, 0.0);
+          for (size_t bk = 0; bk < n_keys; ++bk) {
+            const double bv = (bc[bk] > 0.0) ? (bss[bk] / bc[bk]) : 0.0;
+            mix_mu_sd(bc[bk], bm[bk], bv, alpha, f_gmean[static_cast<size_t>(fi)], f_gvar[static_cast<size_t>(fi)],
+                      &b_mu[bk], &b_sd[bk]);
+          }
+          for (int64_t r = 0; r < nrow; ++r) {
+            if (fold_to_idx[fold_ids[r]] != fi) continue;
+            const uint32_t bk = f_edges.empty() ? 0u : EncodeBinKeyFromEdges(c_col[static_cast<size_t>(r)], f_edges);
+            const double mu = f_edges.empty() ? f_gmean[static_cast<size_t>(fi)] : b_mu[bk];
+            const double sd = f_edges.empty() ? std::sqrt(std::max(0.0, f_gvar[static_cast<size_t>(fi)])) : b_sd[bk];
+            write_gb_row(r, x_col[static_cast<size_t>(r)], mu, sd);
+          }
+        }
+      }
 
       for (int64_t i = 0; i < nrow;) {
         int64_t j = i;
         const uint32_t k = kr[static_cast<size_t>(i)].key;
         double gc = 0.0, gx = 0.0;
-        if (use_fold_oof) {
+        if (use_fold_oof && !pseudo_fold_oof) {
           std::fill(fc.begin(), fc.end(), 0.0);
           std::fill(fx.begin(), fx.end(), 0.0);
           std::fill(fm.begin(), fm.end(), 0.0);
@@ -784,7 +1176,7 @@ void FitFeaturePoolAndTransform(const void* data,
           if (std::isfinite(xv)) {
             gc += 1.0;
             gx += xv;
-            if (use_fold_oof) {
+            if (use_fold_oof && !pseudo_fold_oof) {
               const int fi = fold_to_idx[fold_ids[r]];
               fc[static_cast<size_t>(fi)] += 1.0;
               fx[static_cast<size_t>(fi)] += xv;
@@ -793,7 +1185,7 @@ void FitFeaturePoolAndTransform(const void* data,
           ++j;
         }
         const double gm_k = (gc > 0.0) ? (gx / gc) : 0.0;
-        if (use_fold_oof) {
+        if (use_fold_oof && !pseudo_fold_oof) {
           for (int fi = 0; fi < F; ++fi) {
             if (fc[static_cast<size_t>(fi)] > 0.0) {
               fm[static_cast<size_t>(fi)] = fx[static_cast<size_t>(fi)] / fc[static_cast<size_t>(fi)];
@@ -807,7 +1199,7 @@ void FitFeaturePoolAndTransform(const void* data,
           if (std::isfinite(xv)) {
             const double d = xv - gm_k;
             gss += d * d;
-            if (use_fold_oof) {
+            if (use_fold_oof && !pseudo_fold_oof) {
               const int fi = fold_to_idx[fold_ids[r]];
               const double df = xv - fm[static_cast<size_t>(fi)];
               fss[static_cast<size_t>(fi)] += df * df;
@@ -821,7 +1213,7 @@ void FitFeaturePoolAndTransform(const void* data,
         out_m.push_back(full_mu);
         out_s.push_back(full_sd);
 
-        if (out_buf != nullptr) {
+        if (out_buf != nullptr && !pseudo_fold_oof) {
           if (use_fold_oof) {
             std::vector<double> oof_mu(static_cast<size_t>(F), 0.0);
             std::vector<double> oof_sd(static_cast<size_t>(F), 0.0);
@@ -843,17 +1235,8 @@ void FitFeaturePoolAndTransform(const void* data,
             for (int64_t q = i; q < j; ++q) {
               const int64_t r = kr[static_cast<size_t>(q)].row;
               const int fi = fold_to_idx[fold_ids[r]];
-              const double mu = oof_mu[static_cast<size_t>(fi)];
-              const double sd = oof_sd[static_cast<size_t>(fi)];
-              const double xv = x_col[static_cast<size_t>(r)];
-              const double z = std::isfinite(xv)
-                                   ? CanonicalizeGenVal((xv - mu) / (sd + EmbeddedFeaturePool::kZScoreEps))
-                                   : std::numeric_limits<double>::quiet_NaN();
-              const size_t base = static_cast<size_t>(r) * static_cast<size_t>(out_width) +
-                                  static_cast<size_t>(gb_col_base);
-              WriteOutputVal(out_buf, out_dtype, base, CanonicalizeGenVal(mu));
-              WriteOutputVal(out_buf, out_dtype, base + 1, CanonicalizeGenVal(sd));
-              WriteOutputVal(out_buf, out_dtype, base + 2, z);
+              write_gb_row(r, x_col[static_cast<size_t>(r)], oof_mu[static_cast<size_t>(fi)],
+                           oof_sd[static_cast<size_t>(fi)]);
             }
           } else {
             // Leave-one-out via exact Welford downdate of BOTH group and global prior statistics.
@@ -885,14 +1268,7 @@ void FitFeaturePoolAndTransform(const void* data,
               }
               double mu = 0.0, sd = 0.0;
               mix_mu_sd(tr_c, tr_m, tr_v, alpha, g_tr_m, g_tr_v, &mu, &sd);
-              const double z = std::isfinite(xv)
-                                   ? CanonicalizeGenVal((xv - mu) / (sd + EmbeddedFeaturePool::kZScoreEps))
-                                   : std::numeric_limits<double>::quiet_NaN();
-              const size_t base = static_cast<size_t>(r) * static_cast<size_t>(out_width) +
-                                  static_cast<size_t>(gb_col_base);
-              WriteOutputVal(out_buf, out_dtype, base, CanonicalizeGenVal(mu));
-              WriteOutputVal(out_buf, out_dtype, base + 1, CanonicalizeGenVal(sd));
-              WriteOutputVal(out_buf, out_dtype, base + 2, z);
+              write_gb_row(r, xv, mu, sd);
             }
           }
         }
@@ -903,8 +1279,10 @@ void FitFeaturePoolAndTransform(const void* data,
     OMP_THROW_EX();
   }
 
-  // Assemble compact CSR EmbeddedFeaturePool.
+  // Assemble compact CSR EmbeddedFeaturePool (format v2).
   auto pool = std::unique_ptr<EmbeddedFeaturePool>(new EmbeddedFeaturePool());
+  pool->format_version = EmbeddedFeaturePool::kFormatVersion;
+  pool->gb_features_per_spec = EmbeddedFeaturePool::kGroupByFeaturesV2;
   pool->num_input_features = ncol;
   pool->num_interactions = n_inter;
   pool->inter_col0.reserve(static_cast<size_t>(n_inter));
@@ -922,16 +1300,21 @@ void FitFeaturePoolAndTransform(const void* data,
   pool->gb_global_mean = std::move(gb_gmean);
   pool->gb_global_std = std::move(gb_gstd);
   pool->gb_table_offsets.resize(static_cast<size_t>(n_gb) + 1, 0);
+  pool->gb_bin_offsets.resize(static_cast<size_t>(n_gb) + 1, 0);
   int64_t total_entries = 0;
+  int64_t total_bins = 0;
   for (int32_t g = 0; g < n_gb; ++g) {
     pool->gb_cat_col.push_back(selected_gbs[static_cast<size_t>(g)].cat_col);
     pool->gb_num_col.push_back(selected_gbs[static_cast<size_t>(g)].num_col);
     total_entries += static_cast<int64_t>(gb_keys[static_cast<size_t>(g)].size());
     pool->gb_table_offsets[static_cast<size_t>(g + 1)] = total_entries;
+    total_bins += static_cast<int64_t>(selected_gbs[static_cast<size_t>(g)].bin_edges.size());
+    pool->gb_bin_offsets[static_cast<size_t>(g + 1)] = total_bins;
   }
   pool->gb_table_keys.reserve(static_cast<size_t>(total_entries));
   pool->gb_table_mean.reserve(static_cast<size_t>(total_entries));
   pool->gb_table_std.reserve(static_cast<size_t>(total_entries));
+  pool->gb_bin_edges.reserve(static_cast<size_t>(total_bins));
   for (int32_t g = 0; g < n_gb; ++g) {
     pool->gb_table_keys.insert(pool->gb_table_keys.end(), gb_keys[static_cast<size_t>(g)].begin(),
                                gb_keys[static_cast<size_t>(g)].end());
@@ -939,6 +1322,8 @@ void FitFeaturePoolAndTransform(const void* data,
                                gb_means[static_cast<size_t>(g)].end());
     pool->gb_table_std.insert(pool->gb_table_std.end(), gb_stds[static_cast<size_t>(g)].begin(),
                               gb_stds[static_cast<size_t>(g)].end());
+    const auto& be = selected_gbs[static_cast<size_t>(g)].bin_edges;
+    pool->gb_bin_edges.insert(pool->gb_bin_edges.end(), be.begin(), be.end());
   }
   pool->ValidateAndPrepare(-1);
   *out_pool = std::move(pool);

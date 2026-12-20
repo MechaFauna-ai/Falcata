@@ -35,14 +35,7 @@ __device__ __forceinline__ uint32_t EncodeCatCodeDeviceFP(double v) {
 }
 
 __device__ __forceinline__ uint32_t EncodeCatCodeDeviceFP(float v) {
-  if (!isfinite(v) || v < 0.0f) {
-    return 0u;
-  }
-  const float r = floorf(v + 0.5f);
-  if (r < 0.0f || r > 2147483520.0f) {
-    return 0u;
-  }
-  return static_cast<uint32_t>(static_cast<int64_t>(r)) + 1u;
+  return EncodeCatCodeDeviceFP(static_cast<double>(v));
 }
 
 __device__ __forceinline__ double ClampAbsDeviceFP(double v) {
@@ -50,6 +43,10 @@ __device__ __forceinline__ double ClampAbsDeviceFP(double v) {
   if (v > EmbeddedFeaturePool::kMaxAbsValue) return EmbeddedFeaturePool::kMaxAbsValue;
   if (v < -EmbeddedFeaturePool::kMaxAbsValue) return -EmbeddedFeaturePool::kMaxAbsValue;
   return v;
+}
+
+__device__ __forceinline__ double SignedLog1pDeviceFP(double u) {
+  return (u < 0.0) ? -log1p(-u) : log1p(u);
 }
 
 template <typename T>
@@ -96,6 +93,13 @@ __global__ void EmbeddedFPInteractionKernel(const T* __restrict__ src,
       val = a + b;
     } else if (op == EmbeddedFeaturePool::kOpProd) {
       val = a * b;
+    } else if (op == EmbeddedFeaturePool::kOpSignedRatio) {
+      const double denom = b + ((b < 0.0) ? -EmbeddedFeaturePool::kRatioEps : EmbeddedFeaturePool::kRatioEps);
+      val = a / denom;
+    } else if (op == EmbeddedFeaturePool::kOpNormDiff) {
+      val = (a - b) / (fabs(a) + fabs(b) + EmbeddedFeaturePool::kRatioEps);
+    } else if (op == EmbeddedFeaturePool::kOpLogRatio) {
+      val = SignedLog1pDeviceFP(a) - SignedLog1pDeviceFP(b);
     } else {
       val = a / (fabs(b) + EmbeddedFeaturePool::kRatioEps);
     }
@@ -119,6 +123,7 @@ __global__ void EmbeddedFPGroupByKernel(const T* __restrict__ src,
                                         int64_t row_stride,
                                         int64_t col_stride,
                                         int32_t num_gb,
+                                        int32_t gb_feat_per_spec,
                                         const int32_t* __restrict__ gb_cat_col,
                                         const int32_t* __restrict__ gb_num_col,
                                         const double* __restrict__ gb_global_mean,
@@ -127,6 +132,8 @@ __global__ void EmbeddedFPGroupByKernel(const T* __restrict__ src,
                                         const uint32_t* __restrict__ gb_table_keys,
                                         const double* __restrict__ gb_table_mean,
                                         const double* __restrict__ gb_table_std,
+                                        const int64_t* __restrict__ gb_bin_offsets,
+                                        const double* __restrict__ gb_bin_edges,
                                         T* __restrict__ dst) {
   const int64_t total = nrow * static_cast<int64_t>(num_gb);
   const int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
@@ -136,7 +143,31 @@ __global__ void EmbeddedFPGroupByKernel(const T* __restrict__ src,
 
   const T cv = src[r * row_stride + static_cast<int64_t>(gb_cat_col[g]) * col_stride];
   const double xv = static_cast<double>(src[r * row_stride + static_cast<int64_t>(gb_num_col[g]) * col_stride]);
-  const uint32_t key = EncodeCatCodeDeviceFP(cv);
+
+  const int64_t blo = gb_bin_offsets[g];
+  const int64_t bhi = gb_bin_offsets[g + 1];
+  uint32_t key = 0u;
+  if (blo == bhi) {
+    key = EncodeCatCodeDeviceFP(cv);
+  } else {
+    const double raw_dv = static_cast<double>(cv);
+    if (isfinite(raw_dv)) {
+      const double dv = static_cast<double>(static_cast<float>(raw_dv));
+      if (isfinite(dv)) {
+        int64_t bl = blo;
+        int64_t bh = bhi;
+        while (bl < bh) {
+          const int64_t bmid = bl + ((bh - bl) >> 1);
+          if (gb_bin_edges[bmid] < dv) {
+            bl = bmid + 1;
+          } else {
+            bh = bmid;
+          }
+        }
+        key = static_cast<uint32_t>(bl - blo + 1);
+      }
+    }
+  }
 
   const int64_t lo = gb_table_offsets[g];
   const int64_t hi = gb_table_offsets[g + 1];
@@ -153,17 +184,21 @@ __global__ void EmbeddedFPGroupByKernel(const T* __restrict__ src,
   const bool found = (l < hi && gb_table_keys[l] == key);
   const double mu = found ? gb_table_mean[l] : gb_global_mean[g];
   const double sd = found ? gb_table_std[l] : gb_global_std[g];
-  double z = nan("");
-  if (isfinite(xv)) {
-    z = ClampAbsDeviceFP((xv - mu) / (sd + EmbeddedFeaturePool::kZScoreEps));
-  }
+  const bool x_fin = isfinite(xv);
+  const double z = x_fin ? ClampAbsDeviceFP((xv - mu) / (sd + EmbeddedFeaturePool::kZScoreEps)) : nan("");
 
   const int64_t out_base = r * static_cast<int64_t>(out_width) +
                            static_cast<int64_t>(num_in) + static_cast<int64_t>(num_inter) +
-                           static_cast<int64_t>(g) * 3;
+                           static_cast<int64_t>(g) * static_cast<int64_t>(gb_feat_per_spec);
   dst[out_base] = static_cast<T>(static_cast<float>(ClampAbsDeviceFP(mu)));
   dst[out_base + 1] = static_cast<T>(static_cast<float>(ClampAbsDeviceFP(sd)));
   dst[out_base + 2] = static_cast<T>(static_cast<float>(z));
+  if (gb_feat_per_spec == EmbeddedFeaturePool::kGroupByFeaturesV2) {
+    const double rdiff = x_fin ? ClampAbsDeviceFP(xv - mu) : nan("");
+    const double rratio = x_fin ? ClampAbsDeviceFP(xv / (fabs(mu) + sd + EmbeddedFeaturePool::kRatioEps)) : nan("");
+    dst[out_base + 3] = static_cast<T>(static_cast<float>(rdiff));
+    dst[out_base + 4] = static_cast<T>(static_cast<float>(rratio));
+  }
 }
 
 }  // namespace
@@ -174,6 +209,7 @@ CUDADeviceFeaturePool::CUDADeviceFeaturePool(const EmbeddedFeaturePool& host_poo
       num_generated_features_(host_pool.num_generated_features),
       num_interactions_(host_pool.num_interactions),
       num_groupby_(host_pool.num_groupby),
+      gb_features_per_spec_(host_pool.gb_features_per_spec),
       groupby_prior_(host_pool.groupby_prior) {
   SetCUDADevice(device_id_, __FILE__, __LINE__);
   const size_t sz_ic0 = AlignUp16FP(host_pool.inter_col0.size() * sizeof(int32_t));
@@ -187,8 +223,11 @@ CUDADeviceFeaturePool::CUDADeviceFeaturePool(const EmbeddedFeaturePool& host_poo
   const size_t sz_keys = AlignUp16FP(host_pool.gb_table_keys.size() * sizeof(uint32_t));
   const size_t sz_tm = AlignUp16FP(host_pool.gb_table_mean.size() * sizeof(double));
   const size_t sz_ts = AlignUp16FP(host_pool.gb_table_std.size() * sizeof(double));
+  const size_t sz_boff = AlignUp16FP(host_pool.gb_bin_offsets.size() * sizeof(int64_t));
+  const size_t sz_bedg = AlignUp16FP(host_pool.gb_bin_edges.size() * sizeof(double));
   const size_t total_bytes =
-      std::max<size_t>(16u, sz_ic0 + sz_ic1 + sz_iop + sz_gc + sz_gn + sz_gm + sz_gs + sz_off + sz_keys + sz_tm + sz_ts);
+      std::max<size_t>(16u, sz_ic0 + sz_ic1 + sz_iop + sz_gc + sz_gn + sz_gm + sz_gs +
+                            sz_off + sz_keys + sz_tm + sz_ts + sz_boff + sz_bedg);
 
   std::vector<uint8_t> staging(total_bytes, 0u);
   size_t off = 0;
@@ -213,6 +252,10 @@ CUDADeviceFeaturePool::CUDADeviceFeaturePool(const EmbeddedFeaturePool& host_poo
       pack(host_pool.gb_table_mean.data(), host_pool.gb_table_mean.size() * sizeof(double), sz_tm);
   const size_t off_ts =
       pack(host_pool.gb_table_std.data(), host_pool.gb_table_std.size() * sizeof(double), sz_ts);
+  const size_t off_bo =
+      pack(host_pool.gb_bin_offsets.data(), host_pool.gb_bin_offsets.size() * sizeof(int64_t), sz_boff);
+  const size_t off_be =
+      pack(host_pool.gb_bin_edges.data(), host_pool.gb_bin_edges.size() * sizeof(double), sz_bedg);
 
   device_buf_.Resize(total_bytes);
   CopyFromHostToCUDADevice<uint8_t>(device_buf_.RawData(), staging.data(), total_bytes, __FILE__, __LINE__);
@@ -228,6 +271,8 @@ CUDADeviceFeaturePool::CUDADeviceFeaturePool(const EmbeddedFeaturePool& host_poo
   d_gb_table_keys_ = reinterpret_cast<const uint32_t*>(base + off_keys);
   d_gb_table_mean_ = reinterpret_cast<const double*>(base + off_tm);
   d_gb_table_std_ = reinterpret_cast<const double*>(base + off_ts);
+  d_gb_bin_offsets_ = reinterpret_cast<const int64_t*>(base + off_bo);
+  d_gb_bin_edges_ = reinterpret_cast<const double*>(base + off_be);
 }
 
 void LaunchEmbeddedFeaturePoolTransformCUDA(const CUDADeviceFeaturePool& dev_pool,
@@ -262,9 +307,10 @@ void LaunchEmbeddedFeaturePoolTransformCUDA(const CUDADeviceFeaturePool& dev_poo
       const dim3 grid(static_cast<unsigned int>((tot + kBlock - 1) / kBlock));
       EmbeddedFPGroupByKernel<float><<<grid, kBlock, 0, stream>>>(
           reinterpret_cast<const float*>(d_src), nrow, num_in, dev_pool.num_interactions(), out_width, row_stride,
-          col_stride, dev_pool.num_groupby(), dev_pool.d_gb_cat_col(), dev_pool.d_gb_num_col(),
-          dev_pool.d_gb_global_mean(), dev_pool.d_gb_global_std(), dev_pool.d_gb_table_offsets(),
-          dev_pool.d_gb_table_keys(), dev_pool.d_gb_table_mean(), dev_pool.d_gb_table_std(),
+          col_stride, dev_pool.num_groupby(), dev_pool.gb_features_per_spec(), dev_pool.d_gb_cat_col(),
+          dev_pool.d_gb_num_col(), dev_pool.d_gb_global_mean(), dev_pool.d_gb_global_std(),
+          dev_pool.d_gb_table_offsets(), dev_pool.d_gb_table_keys(), dev_pool.d_gb_table_mean(),
+          dev_pool.d_gb_table_std(), dev_pool.d_gb_bin_offsets(), dev_pool.d_gb_bin_edges(),
           reinterpret_cast<float*>(d_dst));
     }
   } else {
@@ -284,9 +330,10 @@ void LaunchEmbeddedFeaturePoolTransformCUDA(const CUDADeviceFeaturePool& dev_poo
       const dim3 grid(static_cast<unsigned int>((tot + kBlock - 1) / kBlock));
       EmbeddedFPGroupByKernel<double><<<grid, kBlock, 0, stream>>>(
           reinterpret_cast<const double*>(d_src), nrow, num_in, dev_pool.num_interactions(), out_width, row_stride,
-          col_stride, dev_pool.num_groupby(), dev_pool.d_gb_cat_col(), dev_pool.d_gb_num_col(),
-          dev_pool.d_gb_global_mean(), dev_pool.d_gb_global_std(), dev_pool.d_gb_table_offsets(),
-          dev_pool.d_gb_table_keys(), dev_pool.d_gb_table_mean(), dev_pool.d_gb_table_std(),
+          col_stride, dev_pool.num_groupby(), dev_pool.gb_features_per_spec(), dev_pool.d_gb_cat_col(),
+          dev_pool.d_gb_num_col(), dev_pool.d_gb_global_mean(), dev_pool.d_gb_global_std(),
+          dev_pool.d_gb_table_offsets(), dev_pool.d_gb_table_keys(), dev_pool.d_gb_table_mean(),
+          dev_pool.d_gb_table_std(), dev_pool.d_gb_bin_offsets(), dev_pool.d_gb_bin_edges(),
           reinterpret_cast<double*>(d_dst));
     }
   }
