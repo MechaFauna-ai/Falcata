@@ -298,6 +298,16 @@ std::string DiverseEnsembleFamiliesJSON(const std::string& task,
                                         bool include_imbalanced,
                                         double na_rate = 0.0);
 
+/*!
+ * \brief JSON catalog of optional piecewise-linear leaf GBDT (``linear_tree=true``) families.
+ */
+std::string LinearEnsembleFamiliesJSON(const std::string& task,
+                                       const std::string& preset,
+                                       int n_orig_num,
+                                       int64_t n_rows,
+                                       double na_rate,
+                                       bool force);
+
 }  // namespace Falcata
 
 #endif  // FALCATA_SRC_BOOSTING_ENSEMBLE_IMBALANCE_HPP_

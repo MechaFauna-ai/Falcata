@@ -45,6 +45,7 @@
 #include "boosting/ensemble_imbalance.hpp"
 #include "boosting/ensemble_selector.hpp"
 #include "boosting/ensemble_train_cpu.hpp"
+#include "boosting/ensemble_train_cv.hpp"
 #include "boosting/gbdt.h"
 #include "c_api_booster_internal.hpp"
 #include "c_api_internal.hpp"
@@ -2706,6 +2707,106 @@ int FLC_EnsembleDiverseFamiliesEx(const char* task,
   if (*out_len <= buffer_len && out_str != nullptr) {
     std::memcpy(out_str, json.c_str(), static_cast<size_t>(*out_len));
   }
+  API_END();
+}
+
+int FLC_EnsembleLinearFamilies(const char* task,
+                               const char* preset,
+                               int n_orig_num,
+                               int64_t n_rows,
+                               double na_rate,
+                               int force,
+                               int64_t buffer_len,
+                               int64_t* out_len,
+                               char* out_str) {
+  API_BEGIN();
+  CHECK_NOTNULL(task);
+  CHECK_NOTNULL(preset);
+  CHECK_NOTNULL(out_len);
+  const std::string json =
+      Falcata::LinearEnsembleFamiliesJSON(task, preset, n_orig_num, n_rows, na_rate, force != 0);
+  *out_len = static_cast<int64_t>(json.size()) + 1;
+  if (*out_len <= buffer_len && out_str != nullptr) {
+    std::memcpy(out_str, json.c_str(), static_cast<size_t>(*out_len));
+  }
+  API_END();
+}
+
+int FLC_EnsembleTrainFoldMembers(
+    DatasetHandle train_data,
+    const char* base_parameters,
+    int num_members,
+    const char* const* member_param_overrides,
+    const int* member_fold_ids,
+    const int* member_max_iterations,
+    const int* member_early_stopping_rounds,
+    const uint8_t* member_feature_masks,
+    int mask_cols,
+    const int* member_oof_groups,
+    int num_oof_groups,
+    const uint8_t* fold_ids,
+    int64_t fold_ids_len,
+    int num_iterations,
+    int early_stopping_rounds,
+    int return_oof,
+    BoosterHandle* out_boosters,
+    int* out_best_iterations,
+    double* out_oof_preds,
+    int64_t oof_capacity,
+    int64_t* out_total_trees,
+    double* out_train_ms) {
+  API_BEGIN();
+  CHECK_NOTNULL(train_data);
+  CHECK_GT(num_members, 0);
+  CHECK_NOTNULL(out_boosters);
+  const Dataset* ds = reinterpret_cast<const Dataset*>(train_data);
+  const int num_total_features = ds->num_total_features();
+  if (fold_ids != nullptr && fold_ids_len != static_cast<int64_t>(ds->num_data())) {
+    Log::Fatal("FLC_EnsembleTrainFoldMembers: fold_ids_len (%" PRId64 ") != num_data (%d)",
+               fold_ids_len, ds->num_data());
+  }
+  if (member_feature_masks != nullptr && mask_cols != num_total_features) {
+    Log::Fatal("FLC_EnsembleTrainFoldMembers: mask_cols (%d) != num_total_features (%d)",
+               mask_cols, num_total_features);
+  }
+  std::vector<Falcata::FoldMemberSpec> specs(static_cast<size_t>(num_members));
+  for (int m = 0; m < num_members; ++m) {
+    auto& sp = specs[static_cast<size_t>(m)];
+    if (member_param_overrides != nullptr && member_param_overrides[m] != nullptr) {
+      sp.param_override = std::string(member_param_overrides[m]);
+    }
+    if (member_fold_ids != nullptr) sp.fold_id = member_fold_ids[m];
+    if (member_max_iterations != nullptr) sp.max_iterations = member_max_iterations[m];
+    if (member_early_stopping_rounds != nullptr) sp.early_stopping_rounds = member_early_stopping_rounds[m];
+    if (member_oof_groups != nullptr) sp.oof_group = member_oof_groups[m];
+    if (member_feature_masks != nullptr && num_total_features > 0) {
+      const uint8_t* row = member_feature_masks + static_cast<size_t>(m) * static_cast<size_t>(num_total_features);
+      sp.allowed_features.assign(row, row + num_total_features);
+    }
+  }
+  const int eff_oof_groups = (member_oof_groups != nullptr && num_oof_groups > 0) ? num_oof_groups : 1;
+  Falcata::FoldMemberTrainResult res = Falcata::TrainEnsembleFoldMembers(
+      ds, base_parameters != nullptr ? std::string(base_parameters) : std::string(),
+      specs, fold_ids, num_iterations, early_stopping_rounds, return_oof != 0, eff_oof_groups);
+
+  if (out_oof_preds != nullptr && !res.oof_predictions.empty()) {
+    const int64_t req = static_cast<int64_t>(res.oof_predictions.size());
+    if (oof_capacity < req) {
+      Log::Fatal("FLC_EnsembleTrainFoldMembers: oof_capacity (%" PRId64 ") < required (%" PRId64 ")",
+                 oof_capacity, req);
+    }
+    std::memcpy(out_oof_preds, res.oof_predictions.data(), res.oof_predictions.size() * sizeof(double));
+  }
+  std::vector<std::unique_ptr<Booster>> wrapped(static_cast<size_t>(num_members));
+  for (int m = 0; m < num_members; ++m) {
+    wrapped[static_cast<size_t>(m)].reset(new Booster(std::move(res.models[static_cast<size_t>(m)])));
+  }
+  for (int m = 0; m < num_members; ++m) {
+    out_boosters[m] = wrapped[static_cast<size_t>(m)].release();
+    if (out_best_iterations != nullptr) out_best_iterations[m] = res.best_iterations[static_cast<size_t>(m)];
+  }
+  if (out_total_trees != nullptr) *out_total_trees = res.total_trees_trained;
+  if (out_train_ms != nullptr) *out_train_ms = res.train_ms;
   API_END();
 }
 

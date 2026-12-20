@@ -529,6 +529,139 @@ def _run_ensemble_train_cuda(
     }
 
 
+def train_fold_members(
+    *,
+    train_set: Dataset,
+    base_params: Dict[str, Any],
+    member_overrides: Sequence[Dict[str, Any]],
+    member_fold_ids: Sequence[int],
+    member_max_iterations: Sequence[int],
+    member_early_stopping_rounds: Sequence[int],
+    member_oof_groups: Sequence[int],
+    num_oof_groups: int,
+    fold_ids: np.ndarray,
+    num_boost_round: int,
+    early_stopping_rounds: int,
+    num_classes: Optional[int] = None,
+    member_feature_masks: Optional[np.ndarray] = None,
+    return_oof: bool = True,
+) -> Dict[str, Any]:
+    """Thin Python wrapper around native C++ ``FLC_EnsembleTrainFoldMembers``."""
+    train_set = train_set.construct()
+    k = len(member_overrides)
+    if k <= 0:
+        raise ValueError("member_overrides must be non-empty")
+    if (
+        len(member_fold_ids) != k
+        or len(member_max_iterations) != k
+        or len(member_early_stopping_rounds) != k
+        or len(member_oof_groups) != k
+    ):
+        raise ValueError("All per-member sequences must have the same length as member_overrides")
+    if num_oof_groups < 1:
+        raise ValueError(f"num_oof_groups must be >= 1, got {num_oof_groups}")
+    num_data = train_set.num_data()
+    fold_arr = _as_uint8_mult(fold_ids, name="fold_ids")
+    if fold_arr.shape[0] != num_data:
+        raise ValueError(f"fold_ids length ({fold_arr.shape[0]}) != train_set num_data ({num_data})")
+
+    # Resolve num_classes from base_params (checking aliases) so OOF buffer size always matches C++.
+    cfg_num_class = 1
+    for alias in _ConfigAliases.get("num_class"):
+        if alias in base_params and base_params[alias] is not None:
+            cfg_num_class = max(1, int(base_params[alias]))
+            break
+    if num_classes is not None and int(num_classes) != cfg_num_class:
+        raise ValueError(f"num_classes ({num_classes}) != base_params num_class ({cfg_num_class})")
+    eff_num_classes = cfg_num_class
+
+    base_str = _param_dict_to_str(base_params)
+    ov_bytes = [_c_str(_param_dict_to_str(d)) for d in member_overrides]
+    ov_arr = (ctypes.c_char_p * k)(*ov_bytes)
+    fi_arr = (ctypes.c_int * k)(*[int(v) for v in member_fold_ids])
+    mi_arr = (ctypes.c_int * k)(*[int(v) for v in member_max_iterations])
+    es_arr = (ctypes.c_int * k)(*[int(v) for v in member_early_stopping_rounds])
+    og_arr = (ctypes.c_int * k)(*[int(v) for v in member_oof_groups])
+
+    fm_ptr: Any = None
+    fm_arr: Optional[np.ndarray] = None
+    mask_cols = 0
+    if member_feature_masks is not None:
+        fm_arr = np.ascontiguousarray(np.asarray(member_feature_masks) != 0, dtype=np.uint8)
+        expected_cols = train_set.num_feature()
+        if fm_arr.ndim != 2 or fm_arr.shape != (k, expected_cols):
+            raise ValueError(f"member_feature_masks shape {fm_arr.shape} != ({k}, {expected_cols})")
+        fm_ptr = fm_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8))
+        mask_cols = int(fm_arr.shape[1])
+
+    out_handles = (ctypes.c_void_p * k)()
+    out_best = (ctypes.c_int * k)()
+    out_trees = ctypes.c_int64(0)
+    out_ms = ctypes.c_double(0.0)
+    oof_buf: Optional[np.ndarray] = None
+    oof_ptr: Any = None
+    oof_capacity = 0
+    if return_oof:
+        shape: Tuple[int, ...] = (
+            (num_data, num_oof_groups, eff_num_classes) if eff_num_classes > 1 else (num_data, num_oof_groups)
+        )
+        oof_buf = np.empty(shape, dtype=np.float64)
+        oof_ptr = oof_buf.ctypes.data_as(ctypes.POINTER(ctypes.c_double))
+        oof_capacity = int(oof_buf.size)
+
+    _safe_call(
+        _LIB.FLC_EnsembleTrainFoldMembers(
+            train_set._handle,
+            _c_str(base_str),
+            ctypes.c_int(k),
+            ov_arr,
+            fi_arr,
+            mi_arr,
+            es_arr,
+            fm_ptr,
+            ctypes.c_int(mask_cols),
+            og_arr,
+            ctypes.c_int(int(num_oof_groups)),
+            fold_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+            ctypes.c_int64(int(fold_arr.shape[0])),
+            ctypes.c_int(int(num_boost_round)),
+            ctypes.c_int(int(early_stopping_rounds)),
+            ctypes.c_int(1 if return_oof else 0),
+            out_handles,
+            out_best,
+            oof_ptr,
+            ctypes.c_int64(oof_capacity),
+            ctypes.byref(out_trees),
+            ctypes.byref(out_ms),
+        )
+    )
+    pandas_categorical = getattr(train_set, "pandas_categorical", None)
+    boosters: List[Booster] = []
+    next_unowned = 0
+    try:
+        for idx in range(k):
+            handle = ctypes.c_void_p(out_handles[idx])
+            bst = Booster._from_handle(handle)
+            next_unowned = idx + 1
+            if pandas_categorical is not None:
+                bst.pandas_categorical = deepcopy(pandas_categorical)
+            if out_best[idx] > 0:
+                bst.best_iteration = int(out_best[idx])
+            boosters.append(bst)
+    except Exception:
+        for idx in range(next_unowned, k):
+            if out_handles[idx]:
+                _LIB.FLC_BoosterFree(ctypes.c_void_p(out_handles[idx]))
+        raise
+    return {
+        "boosters": boosters,
+        "best_iterations": [int(out_best[i]) for i in range(k)],
+        "oof_predictions": oof_buf,
+        "total_trees_trained": int(out_trees.value),
+        "train_ms": float(out_ms.value),
+    }
+
+
 def merge_boosters(
     boosters: Sequence[Booster],
     *,

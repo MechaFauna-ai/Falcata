@@ -75,6 +75,7 @@ The zoo spans genuinely distinct tree inductive biases natively inside Falcata:
 - **GPU-native fast DART (`boosting="dart"`)**: dropout-regularized trees
 - **Random Forests & Extremely Randomized Forests (`boosting="rf"`)**: Breiman empirical log-odds binary leaves (`rf_breiman_leaves=True`) with depth capped to unlock batched level-wise GPU growth
 - **Multi-scale sparse oblique trees (`oblique=True`)**: GBDT, Extra-Trees GBDT, DART, and ERT variants trained on `ObliquePool`-augmented features (`include_oblique=True`)
+- **Piecewise-linear leaf GBDT (`linear_tree=True`)**: controlled by `include_linear_trees="auto"` (default; auto-enabled by the C++ catalog `FLC_EnsembleLinearFamilies` in `standard`/`automl` when `2 <= n_orig_num <= 64`, `200 <= n_rows <= 250_000`, and `na_rate < 30%`, and trained natively via `FLC_EnsembleTrainFoldMembers`), `True`, or `False`. If selected alongside piecewise-constant trees, `DiverseEnsemble` merges each group cleanly and supports `compress()` via a picklable hybrid wrapper.
 
 ### Inspecting or Customizing `ModelSpec`
 
