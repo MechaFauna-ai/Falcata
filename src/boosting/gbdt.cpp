@@ -719,6 +719,7 @@ void GBDT::FlushLazyShrinkage() const {
   const size_t n_models = models_.size();
   CHECK_EQ(tree_birth_log_scale_.size(), n_models);
   const int num_outputs = NumOutputPerIteration();
+  #ifdef USE_CUDA
   bool has_cuda_tree = false;
   for (size_t i = 0; i < n_models; ++i) {
     if (models_[i]->is_cuda_tree()) {
@@ -726,13 +727,10 @@ void GBDT::FlushLazyShrinkage() const {
       break;
     }
   }
-  #ifdef USE_CUDA
   std::unique_ptr<ScopedGBDTCUDADeviceGuard> cuda_guard;
   if (has_cuda_tree) {
     cuda_guard.reset(new ScopedGBDTCUDADeviceGuard(cuda_device_id_));
   }
-  #else
-  (void)has_cuda_tree;
   #endif  // USE_CUDA
   for (size_t i = 0; i < n_models; ++i) {
     const double log_ratio = lazy_log_scale_ - tree_birth_log_scale_[i];
