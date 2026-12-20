@@ -400,8 +400,8 @@ __device__ __forceinline__ double MVSRowWeight(const data_size_t i,
                                                const data_size_t num_data,
                                                const int num_planes,
                                                const double lambda,
-                                               const score_t* __restrict__ gradients,
-                                               const score_t* __restrict__ hessians) {
+                                               const score_t* gradients,
+                                               const score_t* hessians) {
   double w2 = 0.0;
   for (int k = 0; k < num_planes; ++k) {
     const size_t idx = static_cast<size_t>(k) * static_cast<size_t>(num_data) + static_cast<size_t>(i);
@@ -412,25 +412,36 @@ __device__ __forceinline__ double MVSRowWeight(const data_size_t i,
   return sqrt(w2);
 }
 
-__global__ void MVSReduceG2H2Kernel(const data_size_t num_data,
-                                    const int num_planes,
-                                    const score_t* __restrict__ gradients,
-                                    const score_t* __restrict__ hessians,
-                                    double* __restrict__ stats) {
+constexpr int kMvsReduceBlocks = 128;
+constexpr int kMvsHistBlocks = 64;
+constexpr double kMvsProbFloorRatio = 1e-4;
+
+// Stage 1a: per-block deterministic reduction of sum(g^2), sum(h^2), and non-finite flag.
+__global__ void MVSReduceG2H2PartialsKernel(const data_size_t num_data,
+                                            const int num_planes,
+                                            const score_t* __restrict__ gradients,
+                                            const score_t* __restrict__ hessians,
+                                            double* __restrict__ block_partials) {
   constexpr int kWarps = 256 / 32;
   __shared__ double s_g2[kWarps];
   __shared__ double s_h2[kWarps];
+  __shared__ int s_bad[kWarps];
 
   double g2 = 0.0;
   double h2 = 0.0;
+  int bad = 0;
   const int64_t stride = static_cast<int64_t>(gridDim.x) * static_cast<int64_t>(blockDim.x);
   for (int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < num_data; i += stride) {
     for (int k = 0; k < num_planes; ++k) {
       const size_t idx = static_cast<size_t>(k) * static_cast<size_t>(num_data) + static_cast<size_t>(i);
       const double g = static_cast<double>(gradients[idx]);
       const double h = static_cast<double>(hessians[idx]);
-      g2 += g * g;
-      h2 += h * h;
+      if (!isfinite(g) || !isfinite(h)) {
+        bad = 1;
+      } else {
+        g2 += g * g;
+        h2 += h * h;
+      }
     }
   }
   const int lane = static_cast<int>(threadIdx.x) & 31;
@@ -439,64 +450,170 @@ __global__ void MVSReduceG2H2Kernel(const data_size_t num_data,
   for (int offset = 16; offset > 0; offset >>= 1) {
     g2 += __shfl_down_sync(0xffffffffu, g2, offset);
     h2 += __shfl_down_sync(0xffffffffu, h2, offset);
+    bad |= __shfl_down_sync(0xffffffffu, bad, offset);
   }
   if (lane == 0) {
     s_g2[warp] = g2;
     s_h2[warp] = h2;
+    s_bad[warp] = bad;
   }
   __syncthreads();
   if (warp == 0) {
     double bg2 = (lane < kWarps) ? s_g2[lane] : 0.0;
     double bh2 = (lane < kWarps) ? s_h2[lane] : 0.0;
+    int bbad = (lane < kWarps) ? s_bad[lane] : 0;
 #pragma unroll
     for (int offset = kWarps / 2; offset > 0; offset >>= 1) {
       bg2 += __shfl_down_sync(0xffffffffu, bg2, offset);
       bh2 += __shfl_down_sync(0xffffffffu, bh2, offset);
+      bbad |= __shfl_down_sync(0xffffffffu, bbad, offset);
     }
     if (lane == 0) {
-      AtomicAddDouble(&stats[0], bg2);
-      AtomicAddDouble(&stats[1], bh2);
+      block_partials[blockIdx.x * 3 + 0] = bg2;
+      block_partials[blockIdx.x * 3 + 1] = bh2;
+      block_partials[blockIdx.x * 3 + 2] = static_cast<double>(bbad);
     }
   }
 }
 
-__global__ void MVSPrepareBoundsKernel(const data_size_t num_data,
-                                       const double bagging_fraction,
-                                       const double mvs_reg,
-                                       double* __restrict__ stats) {
+// Stage 1b: fixed-order combine of g^2/h^2 partials -> lambda.
+// stats layout: [0]=sum_g2, [1]=sum_h2, [2]=lambda, [3]=mu, [4]=log_min, [5]=log_max, [6]=w_max, [7]=nonfinite
+__global__ void MVSFinalizeLambdaKernel(const int num_blocks,
+                                        const double mvs_reg,
+                                        const double* __restrict__ block_partials,
+                                        double* __restrict__ stats) {
   if (threadIdx.x != 0 || blockIdx.x != 0) {
     return;
   }
-  const double sum_g2 = stats[0];
-  const double sum_h2 = stats[1];
+  double sum_g2 = 0.0;
+  double sum_h2 = 0.0;
+  int bad = 0;
+  for (int b = 0; b < num_blocks; ++b) {
+    sum_g2 += block_partials[b * 3 + 0];
+    sum_h2 += block_partials[b * 3 + 1];
+    if (block_partials[b * 3 + 2] > 0.5) {
+      bad = 1;
+    }
+  }
+  if (!isfinite(sum_g2) || !isfinite(sum_h2)) {
+    bad = 1;
+  }
   const double lambda = (mvs_reg >= 0.0) ? mvs_reg : fmax(sum_g2 / fmax(sum_h2, 1e-12), 1e-6);
-  const double w_rms = sqrt((sum_g2 + lambda * sum_h2) / static_cast<double>(num_data));
+  stats[0] = sum_g2;
+  stats[1] = sum_h2;
   stats[2] = lambda;
-  if (w_rms <= 1e-15) {
-    stats[3] = -1.0;
-    stats[4] = 0.0;
-  } else {
-    stats[3] = 0.0;
-    stats[4] = w_rms / bagging_fraction;
+  stats[3] = -1.0;
+  stats[4] = 0.0;
+  stats[5] = 0.0;
+  stats[6] = 0.0;
+  stats[7] = static_cast<double>(bad);
+}
+
+// Stage 1c: per-block deterministic min-positive and max of w_i.
+__global__ void MVSReduceMinMaxWPartialsKernel(const data_size_t num_data,
+                                               const int num_planes,
+                                               const score_t* __restrict__ gradients,
+                                               const score_t* __restrict__ hessians,
+                                               const double* __restrict__ stats,
+                                               double* __restrict__ block_partials) {
+  if (stats[7] > 0.5) {
+    return;
+  }
+  constexpr int kWarps = 256 / 32;
+  __shared__ double s_min[kWarps];
+  __shared__ double s_max[kWarps];
+
+  const double lambda = stats[2];
+  double w_min = 1e300;
+  double w_max = 0.0;
+  const int64_t stride = static_cast<int64_t>(gridDim.x) * static_cast<int64_t>(blockDim.x);
+  for (int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < num_data; i += stride) {
+    const double w = MVSRowWeight(static_cast<data_size_t>(i), num_data, num_planes, lambda, gradients, hessians);
+    if (w > 0.0 && w < w_min) {
+      w_min = w;
+    }
+    if (w > w_max) {
+      w_max = w;
+    }
+  }
+  const int lane = static_cast<int>(threadIdx.x) & 31;
+  const int warp = static_cast<int>(threadIdx.x) >> 5;
+#pragma unroll
+  for (int offset = 16; offset > 0; offset >>= 1) {
+    const double o_min = __shfl_down_sync(0xffffffffu, w_min, offset);
+    const double o_max = __shfl_down_sync(0xffffffffu, w_max, offset);
+    if (o_min < w_min) w_min = o_min;
+    if (o_max > w_max) w_max = o_max;
+  }
+  if (lane == 0) {
+    s_min[warp] = w_min;
+    s_max[warp] = w_max;
+  }
+  __syncthreads();
+  if (warp == 0) {
+    double bmin = (lane < kWarps) ? s_min[lane] : 1e300;
+    double bmax = (lane < kWarps) ? s_max[lane] : 0.0;
+#pragma unroll
+    for (int offset = kWarps / 2; offset > 0; offset >>= 1) {
+      const double o_min = __shfl_down_sync(0xffffffffu, bmin, offset);
+      const double o_max = __shfl_down_sync(0xffffffffu, bmax, offset);
+      if (o_min < bmin) bmin = o_min;
+      if (o_max > bmax) bmax = o_max;
+    }
+    if (lane == 0) {
+      block_partials[blockIdx.x * 2 + 0] = bmin;
+      block_partials[blockIdx.x * 2 + 1] = bmax;
+    }
   }
 }
 
-__global__ void MVSHistogramKernel(const data_size_t num_data,
-                                   const int num_planes,
-                                   const score_t* __restrict__ gradients,
-                                   const score_t* __restrict__ hessians,
-                                   const double* __restrict__ stats,
-                                   uint32_t* __restrict__ hist_cnt,
-                                   double* __restrict__ hist_sum) {
-  const double mu_hi = stats[4];
-  if (mu_hi <= 0.0) {
+__global__ void MVSFinalizeBoundsKernel(const int num_blocks,
+                                        const double* __restrict__ block_partials,
+                                        double* __restrict__ stats) {
+  if (threadIdx.x != 0 || blockIdx.x != 0 || stats[7] > 0.5) {
+    return;
+  }
+  double w_min = 1e300;
+  double w_max = 0.0;
+  for (int b = 0; b < num_blocks; ++b) {
+    const double bm = block_partials[b * 2 + 0];
+    const double bx = block_partials[b * 2 + 1];
+    if (bm < w_min) w_min = bm;
+    if (bx > w_max) w_max = bx;
+  }
+  if (!(w_max > 1e-30) || !isfinite(w_max)) {
+    stats[3] = -1.0;
+    stats[6] = 0.0;
+    return;
+  }
+  const double lo_floor = fmax(w_min, w_max * 1e-15);
+  const double log_min = log(lo_floor);
+  const double log_max = log(w_max * (1.0 + 1e-12));
+  stats[4] = log_min;
+  stats[5] = (log_max > log_min + 1e-12) ? log_max : (log_min + 1e-12);
+  stats[6] = w_max;
+}
+
+// Stage 2a: deterministic per-block log-spaced histogram (no global float atomics).
+__global__ void MVSLogHistPartialsKernel(const data_size_t num_data,
+                                         const int num_planes,
+                                         const score_t* __restrict__ gradients,
+                                         const score_t* __restrict__ hessians,
+                                         const double* __restrict__ stats,
+                                         uint32_t* __restrict__ block_cnt,
+                                         double* __restrict__ block_sum) {
+  const double w_max = stats[6];
+  if (w_max <= 0.0 || stats[7] > 0.5) {
     return;
   }
   const double lambda = stats[2];
-  const double inv_bin_w = static_cast<double>(kMvsHistBins) / mu_hi;
+  const double log_min = stats[4];
+  const double log_max = stats[5];
+  const double inv_log_w = static_cast<double>(kMvsHistBins - 1) / (log_max - log_min);
+  const double exp_log_min = exp(log_min);
+
   __shared__ uint32_t s_cnt[kMvsHistBins + 1];
   __shared__ double s_sum[kMvsHistBins + 1];
-
   for (int b = static_cast<int>(threadIdx.x); b <= kMvsHistBins; b += static_cast<int>(blockDim.x)) {
     s_cnt[b] = 0u;
     s_sum[b] = 0.0;
@@ -506,80 +623,100 @@ __global__ void MVSHistogramKernel(const data_size_t num_data,
   const int64_t stride = static_cast<int64_t>(gridDim.x) * static_cast<int64_t>(blockDim.x);
   for (int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < num_data; i += stride) {
     const double w = MVSRowWeight(static_cast<data_size_t>(i), num_data, num_planes, lambda, gradients, hessians);
-    int b = (w >= mu_hi) ? kMvsHistBins : static_cast<int>(w * inv_bin_w);
-    if (b < 0) {
-      b = 0;
-    } else if (b > kMvsHistBins) {
-      b = kMvsHistBins;
+    int b = 0;
+    if (w > exp_log_min) {
+      b = 1 + static_cast<int>((log(w) - log_min) * inv_log_w);
+      if (b < 1) {
+        b = 1;
+      } else if (b > kMvsHistBins) {
+        b = kMvsHistBins;
+      }
     }
     atomicAdd(&s_cnt[b], 1u);
     AtomicAddDouble(&s_sum[b], w);
   }
   __syncthreads();
 
+  const size_t base = static_cast<size_t>(blockIdx.x) * static_cast<size_t>(kMvsHistBins + 1);
   for (int b = static_cast<int>(threadIdx.x); b <= kMvsHistBins; b += static_cast<int>(blockDim.x)) {
-    const uint32_t c = s_cnt[b];
-    if (c > 0u) {
-      atomicAdd(&hist_cnt[b], c);
-      AtomicAddDouble(&hist_sum[b], s_sum[b]);
-    }
+    block_cnt[base + static_cast<size_t>(b)] = s_cnt[b];
+    block_sum[base + static_cast<size_t>(b)] = s_sum[b];
   }
 }
 
-__global__ void MVSSolveThresholdKernel(const data_size_t num_data,
-                                        const double bagging_fraction,
-                                        const uint32_t* __restrict__ hist_cnt,
-                                        const double* __restrict__ hist_sum,
-                                        double* __restrict__ stats) {
-  if (threadIdx.x != 0 || blockIdx.x != 0) {
-    return;
-  }
-  const double mu_hi = stats[4];
-  if (mu_hi <= 0.0) {
-    stats[3] = -1.0;
-    return;
-  }
-  __shared__ double prefix_w[kMvsHistBins + 1];
-  __shared__ uint64_t suffix_c[kMvsHistBins + 1];
-
-  prefix_w[0] = 0.0;
-  for (int b = 0; b < kMvsHistBins; ++b) {
-    prefix_w[b + 1] = prefix_w[b] + hist_sum[b];
-  }
-  suffix_c[kMvsHistBins] = static_cast<uint64_t>(hist_cnt[kMvsHistBins]);
-  for (int b = kMvsHistBins - 1; b >= 0; --b) {
-    suffix_c[b] = suffix_c[b + 1] + static_cast<uint64_t>(hist_cnt[b]);
-  }
-
-  const double target = bagging_fraction * static_cast<double>(num_data);
-  const double bin_w = mu_hi / static_cast<double>(kMvsHistBins);
-  const double e_top = static_cast<double>(suffix_c[kMvsHistBins]) + prefix_w[kMvsHistBins] / mu_hi;
-  if (e_top >= target) {
-    const double rem = target - static_cast<double>(suffix_c[kMvsHistBins]);
-    stats[3] = (rem > 1e-12 && prefix_w[kMvsHistBins] > 0.0) ? (prefix_w[kMvsHistBins] / rem) : mu_hi;
-    return;
-  }
-
-  double e_hi = e_top;
-  for (int b = kMvsHistBins - 1; b >= 1; --b) {
-    const double mu_b = static_cast<double>(b) * bin_w;
-    const double e_lo = static_cast<double>(suffix_c[b]) + prefix_w[b] / mu_b;
-    if (e_lo >= target) {
-      const double denom = e_lo - e_hi;
-      double t = (denom > 1e-12) ? ((e_lo - target) / denom) : 0.0;
-      t = fmin(1.0, fmax(0.0, t));
-      stats[3] = mu_b + t * bin_w;
-      return;
+// Stage 2b: fixed-order combine of per-block histograms + 48-step bisection for mu*.
+__global__ void MVSSolveLogThresholdKernel(const data_size_t num_data,
+                                           const int num_hist_blocks,
+                                           const double bagging_fraction,
+                                           const uint32_t* __restrict__ block_cnt,
+                                           const double* __restrict__ block_sum,
+                                           double* __restrict__ stats) {
+  const double w_max = stats[6];
+  if (w_max <= 0.0 || stats[7] > 0.5) {
+    if (threadIdx.x == 0) {
+      stats[3] = -1.0;
     }
-    e_hi = e_lo;
+    return;
+  }
+  __shared__ uint64_t s_cnt[kMvsHistBins + 1];
+  __shared__ double s_sum[kMvsHistBins + 1];
+  __shared__ double s_w_rep[kMvsHistBins + 1];
+  for (int b = static_cast<int>(threadIdx.x); b <= kMvsHistBins; b += static_cast<int>(blockDim.x)) {
+    uint64_t c = 0;
+    double sw = 0.0;
+    for (int blk = 0; blk < num_hist_blocks; ++blk) {
+      const size_t off = static_cast<size_t>(blk) * static_cast<size_t>(kMvsHistBins + 1) + static_cast<size_t>(b);
+      c += static_cast<uint64_t>(block_cnt[off]);
+      sw += block_sum[off];
+    }
+    s_cnt[b] = c;
+    s_sum[b] = sw;
+  }
+  __syncthreads();
+
+  if (threadIdx.x != 0) {
+    return;
+  }
+  const double log_min = stats[4];
+  const double log_max = stats[5];
+  const double log_step = (log_max - log_min) / static_cast<double>(kMvsHistBins - 1);
+  const double p_floor = kMvsProbFloorRatio * bagging_fraction;
+  const double target = bagging_fraction * static_cast<double>(num_data);
+
+  for (int b = 0; b <= kMvsHistBins; ++b) {
+    if (s_cnt[b] > 0) {
+      s_w_rep[b] = s_sum[b] / static_cast<double>(s_cnt[b]);
+    } else {
+      s_w_rep[b] = (b == 0) ? 0.0 : exp(log_min + (static_cast<double>(b) - 0.5) * log_step);
+    }
   }
 
-  const double rem = target - static_cast<double>(suffix_c[1]);
-  if (rem > 1e-12 && prefix_w[1] > 0.0) {
-    stats[3] = fmin(bin_w, fmax(1e-15, prefix_w[1] / rem));
-  } else {
-    stats[3] = 1e-15;
+  auto eval_expected = [&](double mu) -> double {
+    double expected = 0.0;
+    for (int b = 0; b <= kMvsHistBins; ++b) {
+      const uint64_t c = s_cnt[b];
+      if (c == 0) continue;
+      const double w_rep = s_w_rep[b];
+      const double p = fmax(p_floor, fmin(1.0, w_rep / mu));
+      expected += static_cast<double>(c) * p;
+    }
+    return expected;
+  };
+
+  double lo = 1e-30;
+  double hi = w_max / fmax(bagging_fraction - p_floor, 1e-12);
+  while (eval_expected(hi) > target && hi < 1e200) {
+    hi *= 2.0;
   }
+  for (int it = 0; it < 60; ++it) {
+    const double mid = 0.5 * (lo + hi);
+    if (eval_expected(mid) > target) {
+      lo = mid;
+    } else {
+      hi = mid;
+    }
+  }
+  stats[3] = 0.5 * (lo + hi);
 }
 
 __global__ void MVSBlockCountAndReweightKernel(const data_size_t num_data,
@@ -598,6 +735,7 @@ __global__ void MVSBlockCountAndReweightKernel(const data_size_t num_data,
   const int64_t base = static_cast<int64_t>(blockIdx.x) * kBagTile + static_cast<int64_t>(threadIdx.x);
   const double lambda = stats[2];
   const double mu = stats[3];
+  const double p_floor = kMvsProbFloorRatio * bagging_fraction;
 
   bool keeps[kBagItemsPerThread];
 #pragma unroll
@@ -609,19 +747,18 @@ __global__ void MVSBlockCountAndReweightKernel(const data_size_t num_data,
       const uint4 rand = BagPhilox10(make_uint4(static_cast<uint32_t>(i), static_cast<uint32_t>(iter), 0x4D565331u, 0u),
                                      make_uint2(seed, 0x9E3779B9u));
       const double u = static_cast<double>(BagPhiloxUniform(rand.x));
-      if (mu < 0.0) {
-        keep = (u < bagging_fraction);
-      } else {
+      double p = bagging_fraction;
+      if (mu >= 0.0) {
         const double w = MVSRowWeight(i, num_data, num_planes, lambda, gradients, hessians);
-        const double p = (mu > 0.0) ? fmin(1.0, w / mu) : 1.0;
-        keep = (u < p);
-        if (keep && p < 1.0) {
-          const float inv_p = static_cast<float>(1.0 / fmax(p, 1e-6));
-          for (int k = 0; k < num_planes; ++k) {
-            const size_t idx = static_cast<size_t>(k) * static_cast<size_t>(num_data) + static_cast<size_t>(i);
-            gradients[idx] *= inv_p;
-            hessians[idx] *= inv_p;
-          }
+        p = (mu > 0.0) ? fmax(p_floor, fmin(1.0, w / mu)) : 1.0;
+      }
+      keep = (u < p);
+      if (keep && p < 1.0) {
+        const double inv_p = 1.0 / p;
+        for (int k = 0; k < num_planes; ++k) {
+          const size_t idx = static_cast<size_t>(k) * static_cast<size_t>(num_data) + static_cast<size_t>(i);
+          gradients[idx] = static_cast<score_t>(static_cast<double>(gradients[idx]) * inv_p);
+          hessians[idx] = static_cast<score_t>(static_cast<double>(hessians[idx]) * inv_p);
         }
       }
     }
@@ -650,26 +787,36 @@ __global__ void MVSBlockCountAndReweightKernel(const data_size_t num_data,
   }
 }
 
+__global__ void MVSFillIdentityIndicesKernel(const data_size_t num_data, data_size_t* __restrict__ out_indices) {
+  const int64_t stride = static_cast<int64_t>(gridDim.x) * static_cast<int64_t>(blockDim.x);
+  for (int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < num_data; i += stride) {
+    out_indices[i] = static_cast<data_size_t>(i);
+  }
+}
+
 __global__ void LangevinAddNoiseKernel(const data_size_t num_data,
                                        const int num_planes,
                                        const double noise_std,
                                        const int iter,
                                        const uint32_t seed,
+                                       const label_t* __restrict__ weights,
                                        score_t* __restrict__ gradients) {
   const int64_t total = static_cast<int64_t>(num_data) * static_cast<int64_t>(num_planes);
-  const int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (idx >= total) {
-    return;
+  const int64_t stride = static_cast<int64_t>(gridDim.x) * static_cast<int64_t>(blockDim.x);
+  for (int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x; idx < total; idx += stride) {
+    const int plane = static_cast<int>(idx / num_data);
+    const data_size_t row = static_cast<data_size_t>(idx - static_cast<int64_t>(plane) * num_data);
+    if (weights != nullptr && weights[row] == static_cast<label_t>(0.0)) {
+      continue;
+    }
+    const uint4 rand = BagPhilox10(
+        make_uint4(static_cast<uint32_t>(row), static_cast<uint32_t>(iter), static_cast<uint32_t>(plane), 0x4C414E47u),
+        make_uint2(seed, 0x9E3779B9u));
+    const double u1 = (static_cast<double>(rand.x >> 8) + 0.5) * 5.9604644775390625e-08;
+    const double u2 = static_cast<double>(rand.y >> 8) * 5.9604644775390625e-08;
+    const double z = sqrt(-2.0 * log(u1)) * cos(6.28318530717958647692 * u2);
+    gradients[idx] += static_cast<score_t>(noise_std * z);
   }
-  const int plane = static_cast<int>(idx / num_data);
-  const data_size_t row = static_cast<data_size_t>(idx - static_cast<int64_t>(plane) * num_data);
-  const uint4 rand = BagPhilox10(
-      make_uint4(static_cast<uint32_t>(row), static_cast<uint32_t>(iter), static_cast<uint32_t>(plane), 0x4C414E47u),
-      make_uint2(seed, 0x9E3779B9u));
-  const double u1 = (static_cast<double>(rand.x >> 8) + 0.5) * 5.9604644775390625e-08;
-  const double u2 = static_cast<double>(rand.y >> 8) * 5.9604644775390625e-08;
-  const double z = sqrt(-2.0 * log(u1)) * cos(6.28318530717958647692 * u2);
-  gradients[idx] += static_cast<score_t>(noise_std * z);
 }
 
 }  // namespace
@@ -693,29 +840,31 @@ data_size_t CUDAMVSSample(const data_size_t num_data,
   if (num_data <= 0) {
     return 0;
   }
-  if (mvs_stats->Size() < 5) {
-    mvs_stats->ResizeDiscard(5);
+  const int reduce_blocks = std::min<int>(kMvsReduceBlocks, CUDABlockCount(num_data, 256));
+  const int hist_blocks = std::min<int>(kMvsHistBlocks, CUDABlockCount(num_data, 256));
+  const size_t stats_need = 8u + static_cast<size_t>(reduce_blocks) * 3u;
+  if (mvs_stats->Size() < stats_need) {
+    mvs_stats->ResizeDiscard(stats_need);
   }
-  if (mvs_hist_cnt->Size() < static_cast<size_t>(kMvsHistBins + 1)) {
-    mvs_hist_cnt->ResizeDiscard(static_cast<size_t>(kMvsHistBins + 1));
+  const size_t hist_total = static_cast<size_t>(hist_blocks) * static_cast<size_t>(kMvsHistBins + 1);
+  if (mvs_hist_cnt->Size() < hist_total) {
+    mvs_hist_cnt->ResizeDiscard(hist_total);
   }
-  if (mvs_hist_sum->Size() < static_cast<size_t>(kMvsHistBins + 1)) {
-    mvs_hist_sum->ResizeDiscard(static_cast<size_t>(kMvsHistBins + 1));
+  if (mvs_hist_sum->Size() < hist_total) {
+    mvs_hist_sum->ResizeDiscard(hist_total);
   }
-  CUDASUCCESS_OR_FATAL(cudaMemsetAsync(mvs_stats->RawData(), 0, 5 * sizeof(double), nullptr));
-  CUDASUCCESS_OR_FATAL(
-      cudaMemsetAsync(mvs_hist_cnt->RawData(), 0, static_cast<size_t>(kMvsHistBins + 1) * sizeof(uint32_t), nullptr));
-  CUDASUCCESS_OR_FATAL(
-      cudaMemsetAsync(mvs_hist_sum->RawData(), 0, static_cast<size_t>(kMvsHistBins + 1) * sizeof(double), nullptr));
+  double* d_stats = mvs_stats->RawData();
+  double* d_partials = d_stats + 8;
 
-  const int reduce_blocks = std::min<int>(256, CUDABlockCount(num_data, 256));
-  MVSReduceG2H2Kernel<<<reduce_blocks, 256>>>(num_data, num_planes, cuda_gradients, cuda_hessians, mvs_stats->RawData());
-  MVSPrepareBoundsKernel<<<1, 1>>>(num_data, bagging_fraction, mvs_reg, mvs_stats->RawData());
-  const int hist_blocks = std::min<int>(512, CUDABlockCount(num_data, 256));
-  MVSHistogramKernel<<<hist_blocks, 256>>>(num_data, num_planes, cuda_gradients, cuda_hessians, mvs_stats->RawData(),
-                                           mvs_hist_cnt->RawData(), mvs_hist_sum->RawData());
-  MVSSolveThresholdKernel<<<1, 1>>>(num_data, bagging_fraction, mvs_hist_cnt->RawData(), mvs_hist_sum->RawData(),
-                                    mvs_stats->RawData());
+  MVSReduceG2H2PartialsKernel<<<reduce_blocks, 256>>>(num_data, num_planes, cuda_gradients, cuda_hessians, d_partials);
+  MVSFinalizeLambdaKernel<<<1, 1>>>(reduce_blocks, mvs_reg, d_partials, d_stats);
+  MVSReduceMinMaxWPartialsKernel<<<reduce_blocks, 256>>>(num_data, num_planes, cuda_gradients, cuda_hessians, d_stats,
+                                                         d_partials);
+  MVSFinalizeBoundsKernel<<<1, 1>>>(reduce_blocks, d_partials, d_stats);
+  MVSLogHistPartialsKernel<<<hist_blocks, 256>>>(num_data, num_planes, cuda_gradients, cuda_hessians, d_stats,
+                                                 mvs_hist_cnt->RawData(), mvs_hist_sum->RawData());
+  MVSSolveLogThresholdKernel<<<1, 256>>>(num_data, hist_blocks, bagging_fraction, mvs_hist_cnt->RawData(),
+                                         mvs_hist_sum->RawData(), d_stats);
 
   const int fused_blocks = CUDABlockCount(num_data, kBagTile);
   const size_t mask_words = static_cast<size_t>(fused_blocks) * kBagWarpsPerTile;
@@ -732,14 +881,14 @@ data_size_t CUDAMVSSample(const data_size_t num_data,
   data_size_t* mapped_dst = use_mapped_readback ? mapped_bag_cnt_device : nullptr;
 
   MVSBlockCountAndReweightKernel<<<fused_blocks, kBagThreads>>>(
-      num_data, num_planes, bagging_fraction, iter, static_cast<uint32_t>(seed), mvs_stats->RawData(),
+      num_data, num_planes, bagging_fraction, iter, static_cast<uint32_t>(seed), d_stats,
       cuda_gradients, cuda_hessians, keep_mask, block_counts);
   BaggingBlockBaseKernel<<<1, kBagBaseBlock>>>(fused_blocks, block_counts, mapped_dst);
   BaggingBlockScatterKernel<<<fused_blocks, kBagThreads>>>(num_data, keep_mask, block_counts, out_indices);
+  CUDASUCCESS_OR_FATAL(cudaGetLastError());
 
   data_size_t bag_cnt = 0;
   if (use_mapped_readback) {
-    CUDASUCCESS_OR_FATAL(cudaGetLastError());
     SynchronizeCUDAStream(nullptr, __FILE__, __LINE__);
     bag_cnt = *pinned_bag_cnt;
   } else if (pinned_bag_cnt != nullptr) {
@@ -750,11 +899,20 @@ data_size_t CUDAMVSSample(const data_size_t num_data,
   } else {
     CopyFromCUDADeviceToHost<data_size_t>(&bag_cnt, block_counts + fused_blocks, 1, __FILE__, __LINE__);
   }
+
+  double nonfinite_flag = 0.0;
+  CopyFromCUDADeviceToHost<double>(&nonfinite_flag, d_stats + 7, 1, __FILE__, __LINE__);
+  if (nonfinite_flag > 0.5) {
+    Log::Fatal("Non-finite gradients or hessians encountered during CUDA MVS sampling.");
+  }
+
   if (bag_cnt <= 0) {
-    // Extremely rare zero-row draw guard: keep row 0 (already placed at out_indices[num_data - 1] -> swap to 0).
-    const data_size_t zero_idx = 0;
-    CopyFromHostToCUDADevice<data_size_t>(out_indices, &zero_idx, 1, __FILE__, __LINE__);
-    bag_cnt = 1;
+    // Empty draw: zero rows were kept (so zero gradients/hessians were modified in place).
+    // Fall back cleanly to keeping all rows with identity index permutation [0..num_data-1].
+    const int id_blocks = std::min<int>(1024, CUDABlockCount(num_data, 256));
+    MVSFillIdentityIndicesKernel<<<id_blocks, 256>>>(num_data, out_indices);
+    CUDASUCCESS_OR_FATAL(cudaGetLastError());
+    bag_cnt = num_data;
   }
   return bag_cnt;
 }
@@ -764,15 +922,17 @@ void CUDALangevinAddNoise(const data_size_t num_data,
                           const double noise_std,
                           const int iter,
                           const int seed,
+                          const label_t* cuda_weights,
                           score_t* cuda_gradients) {
   if (num_data <= 0 || num_planes <= 0 || noise_std <= 0.0) {
     return;
   }
   const int64_t total = static_cast<int64_t>(num_data) * static_cast<int64_t>(num_planes);
   constexpr int kBlock = 256;
-  const int num_blocks = static_cast<int>((total + kBlock - 1) / kBlock);
+  const int64_t raw_blocks = (total + kBlock - 1) / kBlock;
+  const int num_blocks = static_cast<int>(std::min<int64_t>(raw_blocks, 65535));
   LangevinAddNoiseKernel<<<num_blocks, kBlock>>>(
-      num_data, num_planes, noise_std, iter, static_cast<uint32_t>(seed), cuda_gradients);
+      num_data, num_planes, noise_std, iter, static_cast<uint32_t>(seed), cuda_weights, cuda_gradients);
   CUDASUCCESS_OR_FATAL(cudaGetLastError());
 }
 

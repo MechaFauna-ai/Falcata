@@ -243,6 +243,8 @@ void GBDT::Init(const Config* config, const Dataset* train_data, const Objective
   CheckPerFeatureParameters(*config, *train_data_);
   iter_ = 0;
   num_iteration_for_pred_ = 0;
+  boost_from_average_bias_.clear();
+  shrink_factors_.clear();
   max_feature_idx_ = 0;
   num_class_ = config->num_class;
   leaf_value_dim_ = 1;
@@ -442,6 +444,9 @@ void GBDT::AddValidDataset(const Dataset* valid_data,
     Log::Fatal("Cannot add validation data, since it has different bin mappers with training data");
   }
   CheckSingleTargetLabels(objective_function_, valid_data, "validation");
+  if (config_->model_shrink_rate > 0.0 && valid_data->metadata().init_score() != nullptr) {
+    Log::Fatal("model_shrink_rate > 0 is not supported with validation init_score");
+  }
   // for a validation dataset, we need its score and metric
   auto new_score_updater =
     #ifdef USE_CUDA
@@ -610,18 +615,43 @@ void GBDT::ApplyRowMultToGradients(score_t* gradients, score_t* hessians) {
                             first_active, num_planes, gradients, hessians);
 }
 
+void GBDT::ValidateModelShrinkPreconditions(const Config& cfg) const {
+  if (cfg.model_shrink_rate <= 0.0) {
+    return;
+  }
+  if (objective_function_ == nullptr) {
+    Log::Fatal("model_shrink_rate > 0 is not supported with custom objectives (objective=none)");
+  }
+  if (num_init_iteration_ > 0) {
+    Log::Fatal("model_shrink_rate > 0 is not supported with continued training / init_model");
+  }
+  if (train_score_updater_ != nullptr && train_score_updater_->has_init_score()) {
+    Log::Fatal("model_shrink_rate > 0 is not supported with external init_score");
+  }
+  for (const auto& valid_updater : valid_score_updater_) {
+    if (valid_updater != nullptr && valid_updater->has_init_score()) {
+      Log::Fatal("model_shrink_rate > 0 is not supported with validation init_score");
+    }
+  }
+}
+
 void GBDT::ApplyLangevinNoise(score_t* gradients) {
   if (config_ == nullptr || !config_->langevin || num_data_ <= 0) {
     return;
   }
-  const double noise_std = std::sqrt(2.0 / (shrinkage_rate_ * config_->diffusion_temperature));
+  const double noise_std = std::sqrt(2.0 / (config_->learning_rate * config_->diffusion_temperature));
   const int num_planes = NumOutputPerIteration();
   #ifdef USE_CUDA
   if (boosting_on_gpu_) {
-    CUDALangevinAddNoise(num_data_, num_planes, noise_std, iter_, config_->seed, gradients);
+    const label_t* cuda_w =
+        (train_data_ != nullptr && train_data_->metadata().cuda_metadata() != nullptr)
+            ? train_data_->metadata().cuda_metadata()->cuda_weights()
+            : nullptr;
+    CUDALangevinAddNoise(num_data_, num_planes, noise_std, iter_, config_->seed, cuda_w, gradients);
     return;
   }
   #endif  // USE_CUDA
+  const label_t* host_w = (train_data_ != nullptr) ? train_data_->metadata().weights() : nullptr;
   const uint32_t u_seed = static_cast<uint32_t>(config_->seed);
   const uint32_t u_iter = static_cast<uint32_t>(iter_);
   const int64_t total = static_cast<int64_t>(num_data_) * static_cast<int64_t>(num_planes);
@@ -629,6 +659,9 @@ void GBDT::ApplyLangevinNoise(score_t* gradients) {
   for (int64_t idx = 0; idx < total; ++idx) {
     const int plane = static_cast<int>(idx / num_data_);
     const data_size_t row = static_cast<data_size_t>(idx - static_cast<int64_t>(plane) * num_data_);
+    if (host_w != nullptr && host_w[row] == static_cast<label_t>(0.0)) {
+      continue;
+    }
     const RowMultU32x4 rand = RowMultPhilox10Host(
         {static_cast<uint32_t>(row), u_iter, static_cast<uint32_t>(plane), 0x4C414E47u},
         u_seed, 0x9E3779B9u);
@@ -645,7 +678,9 @@ void GBDT::ScaleExistingModel(const double factor) {
   }
   const int num_outputs = NumOutputPerIteration();
   for (int cur_tree_id = 0; cur_tree_id < num_outputs; ++cur_tree_id) {
-    train_score_updater_->MultiplyScore(factor, cur_tree_id);
+    if (train_score_updater_ != nullptr) {
+      train_score_updater_->MultiplyScore(factor, cur_tree_id);
+    }
     for (auto& score_updater : valid_score_updater_) {
       score_updater->MultiplyScore(factor, cur_tree_id);
     }
@@ -655,7 +690,9 @@ void GBDT::ScaleExistingModel(const double factor) {
       if (std::fabs(bias) > kEpsilon) {
         const double delta_bias = bias * (1.0 - factor);
         models_[cur_tree_id]->AddBias(delta_bias);
-        train_score_updater_->AddScore(delta_bias, cur_tree_id);
+        if (train_score_updater_ != nullptr) {
+          train_score_updater_->AddScore(delta_bias, cur_tree_id);
+        }
         for (auto& score_updater : valid_score_updater_) {
           score_updater->AddScore(delta_bias, cur_tree_id);
         }
@@ -669,9 +706,7 @@ double GBDT::ApplyModelShrinkage() {
   if (config_ == nullptr || config_->model_shrink_rate <= 0.0 || iter_ <= 0 || models_.empty()) {
     return 1.0;
   }
-  if (train_score_updater_->has_init_score()) {
-    Log::Fatal("model_shrink_rate > 0 is not supported with external init_score");
-  }
+  ValidateModelShrinkPreconditions(*config_);
   const double shrink_factor = (config_->model_shrink_mode == std::string("decreasing"))
       ? (1.0 - config_->model_shrink_rate / static_cast<double>(iter_))
       : (1.0 - shrinkage_rate_ * config_->model_shrink_rate);
@@ -885,18 +920,24 @@ bool GBDT::TrainOneIter(const score_t* gradients, const score_t* hessians) {
   if (custom_objective && config_->trees_per_gradient > 1) {
     Log::Fatal("trees_per_gradient > 1 is not supported with a custom objective: it would ignore the gradients passed in");
   }
+  if (config_->model_shrink_rate > 0.0) {
+    if (custom_objective) {
+      Log::Fatal("model_shrink_rate > 0 is not supported with custom objectives (objective=none)");
+    }
+    ValidateModelShrinkPreconditions(*config_);
+  }
   std::vector<double> init_scores(num_tree_per_iteration_, 0.0);
   const double applied_shrink_factor = ApplyModelShrinkage();
   // boosting first
   if (gradients == nullptr || hessians == nullptr) {
     // under trees_per_gradient > 1 the iterations of a batch share the gradients of its first
     if (gradient_batch_left_ == 0 || config_->trees_per_gradient == 1) {
+      if (models_.empty()) {
+        boost_from_average_bias_.assign(static_cast<size_t>(num_tree_per_iteration_), 0.0);
+      }
       for (int cur_tree_id = 0; cur_tree_id < num_tree_per_iteration_; ++cur_tree_id) {
         init_scores[cur_tree_id] = BoostFromAverage(cur_tree_id, true);
-        if (models_.empty() && std::fabs(init_scores[cur_tree_id]) > kEpsilon) {
-          if (static_cast<int>(boost_from_average_bias_.size()) < num_tree_per_iteration_) {
-            boost_from_average_bias_.assign(static_cast<size_t>(num_tree_per_iteration_), 0.0);
-          }
+        if (models_.empty()) {
           boost_from_average_bias_[cur_tree_id] = init_scores[cur_tree_id];
         }
       }
@@ -935,16 +976,14 @@ bool GBDT::TrainOneIter(const score_t* gradients, const score_t* hessians) {
       if (static_cast<int64_t>(gradients_.size()) < total_size) {
         gradients_.resize(static_cast<size_t>(total_size));
         hessians_.resize(static_cast<size_t>(total_size));
-        gradients_pointer_ = gradients_.data();
-        hessians_pointer_ = hessians_.data();
       }
+      gradients_pointer_ = gradients_.data();
+      hessians_pointer_ = hessians_.data();
       #pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(static)
       for (int64_t i = 0; i < total_size; ++i) {
         gradients_[i] = gradients[i];
         hessians_[i] = hessians[i];
       }
-      CHECK_EQ(gradients_pointer_, gradients_.data());
-      CHECK_EQ(hessians_pointer_, hessians_.data());
       gradients = gradients_pointer_;
       hessians = hessians_pointer_;
       if (config_->langevin) {
@@ -1101,6 +1140,10 @@ bool GBDT::TrainOneIter(const score_t* gradients, const score_t* hessians) {
         if (objective_function_ != nullptr && !config_->boost_from_average && !train_score_updater_->has_init_score()) {
           const uint8_t* row_mult = (data_sample_strategy_ != nullptr) ? data_sample_strategy_->host_row_mult() : nullptr;
           init_scores[cur_tree_id] = ObtainAutomaticInitialScore(objective_function_, cur_tree_id, row_mult);
+          if (static_cast<int>(boost_from_average_bias_.size()) < num_tree_per_iteration_) {
+            boost_from_average_bias_.assign(static_cast<size_t>(num_tree_per_iteration_), 0.0);
+          }
+          boost_from_average_bias_[cur_tree_id] = init_scores[cur_tree_id];
           // updates scores
           train_score_updater_->AddScore(init_scores[cur_tree_id], cur_tree_id);
           for (auto& score_updater : valid_score_updater_) {
@@ -1134,12 +1177,14 @@ bool GBDT::TrainOneIter(const score_t* gradients, const score_t* hessians) {
       // them like any kept iteration (GetCurrentIteration counts models_): rescoring a new
       // training or validation set (ResetTrainingData, AddValidDataset) adds iter_
       // iterations, and a later update() after a parameter reset continues from here.
+      shrink_factors_.push_back(applied_shrink_factor);
       ++iter_;
     }
     return true;
   }
 
   CountBatchIteration();
+  shrink_factors_.push_back(applied_shrink_factor);
   ++iter_;
   return false;
 }
@@ -1532,10 +1577,12 @@ bool GBDT::VectorTrainOneIter() {
         ScaleExistingModel(1.0 / applied_shrink_factor);
       }
     } else {
+      shrink_factors_.push_back(applied_shrink_factor);
       ++iter_;  // the kept first iteration counts, as in TrainOneIter
     }
     return true;
   }
+  shrink_factors_.push_back(applied_shrink_factor);
   ++iter_;
   return false;
 }
@@ -1558,8 +1605,19 @@ void GBDT::RollbackOneIter() {
   for (int cur_tree_id = 0; cur_tree_id < num_tree_per_iteration_; ++cur_tree_id) {
     models_.pop_back();
   }
-  InvalidateFlatForest();
   --iter_;
+  if (!shrink_factors_.empty()) {
+    const double last_factor = shrink_factors_.back();
+    shrink_factors_.pop_back();
+    if (last_factor != 1.0 && last_factor > 0.0 && !models_.empty()) {
+      ScaleExistingModel(1.0 / last_factor);
+    }
+  }
+  if (iter_ == 0 && models_.empty()) {
+    boost_from_average_bias_.clear();
+    shrink_factors_.clear();
+  }
+  InvalidateFlatForest();
 }
 
 bool GBDT::EvalAndCheckEarlyStopping() {
@@ -1577,6 +1635,29 @@ bool GBDT::EvalAndCheckEarlyStopping() {
     // pop last early_stopping_round_ models
     for (int i = 0; i < early_stopping_round_ * num_tree_per_iteration_; ++i) {
       models_.pop_back();
+    }
+    // Undo any model_shrink_rate factors applied during the discarded tail iterations
+    // so the returned best model reproduces its exact historical checkpoint.
+    double tail_shrink = 1.0;
+    for (int i = 0; i < early_stopping_round_ && !shrink_factors_.empty(); ++i) {
+      tail_shrink *= shrink_factors_.back();
+      shrink_factors_.pop_back();
+    }
+    if (tail_shrink != 1.0 && tail_shrink > 0.0 && !models_.empty()) {
+      const double inv_scale = 1.0 / tail_shrink;
+      for (auto& tree : models_) {
+        tree->Shrinkage(inv_scale);
+      }
+      const int num_outputs = NumOutputPerIteration();
+      for (int cur_tree_id = 0; cur_tree_id < num_outputs; ++cur_tree_id) {
+        if (cur_tree_id < static_cast<int>(boost_from_average_bias_.size()) &&
+            cur_tree_id < static_cast<int>(models_.size())) {
+          const double bias = boost_from_average_bias_[cur_tree_id];
+          if (std::fabs(bias) > kEpsilon) {
+            models_[cur_tree_id]->AddBias(bias * (1.0 - inv_scale));
+          }
+        }
+      }
     }
     InvalidateFlatForest();
   }
@@ -2022,6 +2103,7 @@ void GBDT::ResetTrainingData(const Dataset* train_data, const ObjectiveFunction*
   } else {
     tree_learner_->ResetIsConstantHessian(is_constant_hessian_);
   }
+  ValidateModelShrinkPreconditions(*config_);
 }
 
 #ifdef USE_CUDA
@@ -2077,6 +2159,7 @@ void GBDT::ResetConfig(const Config* config) {
   if (objective_function_ != nullptr && objective_function_->IsRenewTreeOutput() && !config->monotone_constraints.empty()) {
     Log::Fatal("Cannot use ``monotone_constraints`` in %s objective, please disable it.", objective_function_->GetName());
   }
+  ValidateModelShrinkPreconditions(*new_config);
   CheckTreesPerGradientForTraining(*new_config);
   if (config_ != nullptr && config_->trees_per_gradient != new_config->trees_per_gradient) {
     InvalidateGradientBatch();

@@ -200,7 +200,7 @@ Core Parameters
 
    -  ``goss``, Gradient-based One-Side Sampling
 
-   -  ``mvs``, Minimal Variance Sampling (gradient-norm importance sampling with unbiased ``1 / p`` reweighting, CPU and CUDA)
+   -  ``mvs``, Minimal Variance Sampling (gradient-norm importance sampling with unbiased ``1 / p`` reweighting, CPU and CUDA; requires ``bagging_fraction < 1.0`` and single GPU on CUDA)
 
    -  *New in version 4.0.0*
 
@@ -659,13 +659,13 @@ Learning Control Parameters
 
 -  ``mvs_reg`` :raw-html:`<a id="mvs_reg" title="Permalink to this parameter" href="#mvs_reg">&#x1F517;&#xFE0E;</a>`, default = ``-1.0``, type = double, aliases: ``mvs_regularization``
 
-   -  regularization parameter ``lambda`` for ``data_sample_strategy=mvs`` in per-row sampling weight ``sqrt(g^2 + lambda * h^2)``
+   -  regularization parameter ``lambda`` for ``data_sample_strategy=mvs`` in per-row sampling weight ``sqrt(g^2 + lambda * h^2)`` (with minimum probability floor ``1e-4 * bagging_fraction``)
 
-   -  negative values (default ``-1.0``) auto-estimate ``lambda = sum(g^2) / max(sum(h^2), 1e-12)`` each iteration
+   -  negative values (default ``-1.0``) auto-estimate ``lambda = max(sum(g^2) / max(sum(h^2), 1e-12), 1e-6)`` each iteration
 
 -  ``langevin`` :raw-html:`<a id="langevin" title="Permalink to this parameter" href="#langevin">&#x1F517;&#xFE0E;</a>`, default = ``false``, type = bool
 
-   -  enable Stochastic Gradient Langevin Boosting (SGLB), injecting calibrated zero-mean Gaussian noise ``sqrt(2 / (learning_rate * diffusion_temperature)) * N(0, 1)`` into per-row gradients each iteration (CPU and CUDA)
+   -  enable Stochastic Gradient Langevin Boosting (SGLB), injecting calibrated zero-mean Gaussian noise ``sqrt(2 / (learning_rate * diffusion_temperature)) * N(0, 1)`` into per-row gradients each iteration (CPU and single-GPU CUDA, ``boosting=gbdt`` only)
 
 -  ``diffusion_temperature`` :raw-html:`<a id="diffusion_temperature" title="Permalink to this parameter" href="#diffusion_temperature">&#x1F517;&#xFE0E;</a>`, default = ``10000.0``, type = double, constraints: ``diffusion_temperature > 0.0``
 
@@ -673,7 +673,7 @@ Learning Control Parameters
 
 -  ``model_shrink_rate`` :raw-html:`<a id="model_shrink_rate" title="Permalink to this parameter" href="#model_shrink_rate">&#x1F517;&#xFE0E;</a>`, default = ``0.0``, type = double, constraints: ``model_shrink_rate >= 0.0``
 
-   -  per-iteration model shrinkage (weight decay) rate ``gamma`` for SGLB / regularized boosting; ``0.0`` disables shrinkage
+   -  per-iteration model shrinkage (weight decay) rate ``gamma`` for SGLB / regularized boosting; ``0.0`` disables shrinkage (single-GPU on CUDA; incompatible with custom objectives, ``init_model``, and ``init_score``)
 
 -  ``model_shrink_mode`` :raw-html:`<a id="model_shrink_mode" title="Permalink to this parameter" href="#model_shrink_mode">&#x1F517;&#xFE0E;</a>`, default = ``constant``, type = string, options: ``constant``, ``decreasing``
 

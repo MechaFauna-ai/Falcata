@@ -1157,6 +1157,26 @@ void Config::CheckParamConflict(const std::unordered_map<std::string, std::strin
     }
     model_shrink_mode = mode_lower;
   }
+  if (!std::isfinite(mvs_reg)) {
+    Log::Fatal("mvs_reg must be finite (got %g).", mvs_reg);
+  }
+  if (!std::isfinite(diffusion_temperature) || !(diffusion_temperature > 0.0)) {
+    Log::Fatal("diffusion_temperature must be finite and > 0.0 (got %g).", diffusion_temperature);
+  }
+  if (!std::isfinite(model_shrink_rate) || model_shrink_rate < 0.0) {
+    Log::Fatal("model_shrink_rate must be finite and >= 0.0 (got %g).", model_shrink_rate);
+  }
+  if (num_gpu > 1) {
+    if (data_sample_strategy == std::string("mvs")) {
+      Log::Fatal("data_sample_strategy=mvs is not supported with multi-GPU training (num_gpu > 1).");
+    }
+    if (langevin) {
+      Log::Fatal("langevin=true is not supported with multi-GPU training (num_gpu > 1).");
+    }
+    if (model_shrink_rate > 0.0) {
+      Log::Fatal("model_shrink_rate > 0 is not supported with multi-GPU training (num_gpu > 1).");
+    }
+  }
   if (model_shrink_rate > 0.0) {
     if (boosting != std::string("gbdt")) {
       Log::Fatal("model_shrink_rate > 0 is only supported with boosting=gbdt (got boosting=%s).",
@@ -1172,8 +1192,8 @@ void Config::CheckParamConflict(const std::unordered_map<std::string, std::strin
                  model_shrink_rate);
     }
   }
-  if (langevin && boosting == std::string("rf")) {
-    Log::Fatal("langevin=true is not supported with boosting=rf.");
+  if (langevin && (boosting == std::string("rf") || boosting == std::string("dart"))) {
+    Log::Fatal("langevin=true is not supported with boosting=%s.", boosting.c_str());
   }
   CheckSharedParams();
 }

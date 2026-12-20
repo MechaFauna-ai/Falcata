@@ -24,13 +24,14 @@ namespace Falcata {
 /*!
  * \brief Minimal Variance Sampling (MVS) strategy (Ibragimov & Gusev, NeurIPS 2019).
  *
- * Samples each row independently with probability p_i = min(1, w_i / mu*), where
- * w_i = sqrt(sum_k (g_{k,i}^2 + lambda * h_{k,i}^2)) and mu* is solved via a 1-pass
- * 1024-bin histogram so E[sum p_i] = bagging_fraction * num_data. Kept rows are
- * reweighted in-place by 1 / p_i to preserve unbiased split gains and leaf values.
+ * Samples each row independently with probability p_i = max(p_floor, min(1, w_i / mu*)),
+ * where w_i = sqrt(sum_k (g_{k,i}^2 + lambda * h_{k,i}^2)), p_floor = 1e-4 * bagging_fraction,
+ * and mu* is solved deterministically via a log-spaced 1024-bin histogram and scalar bisection
+ * so E[sum p_i] = bagging_fraction * num_data even on heavy-tailed gradients. Kept rows are
+ * reweighted in-place by 1 / p_i in double precision to keep gradient and hessian sums unbiased.
  *
- * Uses identical Philox4x32-10 draws and the identical 1024-bin threshold solver on
- * CPU and CUDA, and runs 100% on GPU when boosting_on_gpu_ is active.
+ * Uses identical Philox4x32-10 draws and the same log-spaced threshold solver on CPU and CUDA,
+ * and runs 100% on GPU when boosting_on_gpu_ is active.
  */
 class MVSStrategy : public SampleStrategy {
  public:
@@ -78,109 +79,160 @@ class MVSStrategy : public SampleStrategy {
     }
 #endif  // USE_CUDA
 
-    // Host MVS path (identical 1024-bin threshold solver + Philox4x32-10 draw to GPU).
+    // Host MVS path (parallel log-spaced 1024-bin threshold solver + Philox4x32-10 draw).
     constexpr int kMvsHistBins = 1024;
+    constexpr double kMvsProbFloorRatio = 1e-4;
     const int num_planes = num_tree_per_iteration_;
+    const double f = config_->bagging_fraction;
+    const double p_floor = kMvsProbFloorRatio * f;
+
     double sum_g2 = 0.0;
     double sum_h2 = 0.0;
-    #pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(static) reduction(+:sum_g2, sum_h2)
+    int any_nonfinite = 0;
+    #pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(static) reduction(+:sum_g2, sum_h2) reduction(|:any_nonfinite)
     for (data_size_t i = 0; i < num_data_; ++i) {
       for (int k = 0; k < num_planes; ++k) {
         const size_t idx = static_cast<size_t>(k) * static_cast<size_t>(num_data_) + static_cast<size_t>(i);
         const double g = static_cast<double>(gradients[idx]);
         const double h = static_cast<double>(hessians[idx]);
-        sum_g2 += g * g;
-        sum_h2 += h * h;
+        if (!std::isfinite(g) || !std::isfinite(h)) {
+          any_nonfinite = 1;
+        } else {
+          sum_g2 += g * g;
+          sum_h2 += h * h;
+        }
       }
+    }
+    if (any_nonfinite != 0 || !std::isfinite(sum_g2) || !std::isfinite(sum_h2)) {
+      Log::Fatal("Non-finite gradients or hessians encountered during MVS sampling.");
     }
 
     const double lambda =
         (config_->mvs_reg >= 0.0) ? config_->mvs_reg : std::max(sum_g2 / std::max(sum_h2, 1e-12), 1e-6);
-    const double w_rms = std::sqrt((sum_g2 + lambda * sum_h2) / static_cast<double>(num_data_));
-    double mu = -1.0;
 
-    if (w_rms > 1e-15) {
-      const double mu_hi = w_rms / config_->bagging_fraction;
-      const double inv_bin_w = static_cast<double>(kMvsHistBins) / mu_hi;
+    double w_min_pos = 1e300;
+    double w_max = 0.0;
+    #pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(static) reduction(min:w_min_pos) reduction(max:w_max)
+    for (data_size_t i = 0; i < num_data_; ++i) {
+      double w2 = 0.0;
+      for (int k = 0; k < num_planes; ++k) {
+        const size_t idx = static_cast<size_t>(k) * static_cast<size_t>(num_data_) + static_cast<size_t>(i);
+        const double g = static_cast<double>(gradients[idx]);
+        const double h = static_cast<double>(hessians[idx]);
+        w2 += g * g + lambda * h * h;
+      }
+      const double w = std::sqrt(w2);
+      if (w > 0.0 && w < w_min_pos) {
+        w_min_pos = w;
+      }
+      if (w > w_max) {
+        w_max = w;
+      }
+    }
+
+    double mu = -1.0;
+    if (w_max > 1e-30 && std::isfinite(w_max)) {
+      const double lo_floor = std::max(w_min_pos, w_max * 1e-15);
+      const double log_min = std::log(lo_floor);
+      const double raw_log_max = std::log(w_max * (1.0 + 1e-12));
+      const double log_max = (raw_log_max > log_min + 1e-12) ? raw_log_max : (log_min + 1e-12);
+      const double inv_log_w = static_cast<double>(kMvsHistBins - 1) / (log_max - log_min);
+      const double exp_log_min = std::exp(log_min);
+
+      const int nthreads = std::max(1, OMP_NUM_THREADS());
+      std::vector<uint64_t> tls_cnt(static_cast<size_t>(nthreads) * static_cast<size_t>(kMvsHistBins + 1), 0);
+      std::vector<double> tls_sum(static_cast<size_t>(nthreads) * static_cast<size_t>(kMvsHistBins + 1), 0.0);
+
+      #pragma omp parallel num_threads(nthreads)
+      {
+        const int tid = omp_get_thread_num();
+        uint64_t* my_cnt = tls_cnt.data() + static_cast<size_t>(tid) * static_cast<size_t>(kMvsHistBins + 1);
+        double* my_sum = tls_sum.data() + static_cast<size_t>(tid) * static_cast<size_t>(kMvsHistBins + 1);
+        #pragma omp for schedule(static)
+        for (data_size_t i = 0; i < num_data_; ++i) {
+          double w2 = 0.0;
+          for (int k = 0; k < num_planes; ++k) {
+            const size_t idx = static_cast<size_t>(k) * static_cast<size_t>(num_data_) + static_cast<size_t>(i);
+            const double g = static_cast<double>(gradients[idx]);
+            const double h = static_cast<double>(hessians[idx]);
+            w2 += g * g + lambda * h * h;
+          }
+          const double w = std::sqrt(w2);
+          int b = 0;
+          if (w > exp_log_min) {
+            b = 1 + static_cast<int>((std::log(w) - log_min) * inv_log_w);
+            if (b < 1) {
+              b = 1;
+            } else if (b > kMvsHistBins) {
+              b = kMvsHistBins;
+            }
+          }
+          my_cnt[b] += 1;
+          my_sum[b] += w;
+        }
+      }
+
       std::vector<uint64_t> hist_cnt(kMvsHistBins + 1, 0);
       std::vector<double> hist_sum(kMvsHistBins + 1, 0.0);
-      for (data_size_t i = 0; i < num_data_; ++i) {
-        double w2 = 0.0;
-        for (int k = 0; k < num_planes; ++k) {
-          const size_t idx = static_cast<size_t>(k) * static_cast<size_t>(num_data_) + static_cast<size_t>(i);
-          const double g = static_cast<double>(gradients[idx]);
-          const double h = static_cast<double>(hessians[idx]);
-          w2 += g * g + lambda * h * h;
+      for (int t = 0; t < nthreads; ++t) {
+        const size_t off = static_cast<size_t>(t) * static_cast<size_t>(kMvsHistBins + 1);
+        for (int b = 0; b <= kMvsHistBins; ++b) {
+          hist_cnt[b] += tls_cnt[off + static_cast<size_t>(b)];
+          hist_sum[b] += tls_sum[off + static_cast<size_t>(b)];
         }
-        const double w = std::sqrt(w2);
-        int b = (w >= mu_hi) ? kMvsHistBins : static_cast<int>(w * inv_bin_w);
-        if (b < 0) {
-          b = 0;
-        } else if (b > kMvsHistBins) {
-          b = kMvsHistBins;
-        }
-        hist_cnt[b] += 1;
-        hist_sum[b] += w;
       }
 
-      std::vector<double> prefix_w(kMvsHistBins + 1, 0.0);
-      std::vector<uint64_t> suffix_c(kMvsHistBins + 1, 0);
-      for (int b = 0; b < kMvsHistBins; ++b) {
-        prefix_w[b + 1] = prefix_w[b] + hist_sum[b];
-      }
-      suffix_c[kMvsHistBins] = hist_cnt[kMvsHistBins];
-      for (int b = kMvsHistBins - 1; b >= 0; --b) {
-        suffix_c[b] = suffix_c[b + 1] + hist_cnt[b];
+      const double log_step = (log_max - log_min) / static_cast<double>(kMvsHistBins - 1);
+      std::vector<double> bin_w_rep(kMvsHistBins + 1, 0.0);
+      for (int b = 0; b <= kMvsHistBins; ++b) {
+        if (hist_cnt[b] > 0) {
+          bin_w_rep[b] = hist_sum[b] / static_cast<double>(hist_cnt[b]);
+        } else {
+          bin_w_rep[b] = (b == 0) ? 0.0 : std::exp(log_min + (static_cast<double>(b) - 0.5) * log_step);
+        }
       }
 
-      const double target = config_->bagging_fraction * static_cast<double>(num_data_);
-      const double bin_w = mu_hi / static_cast<double>(kMvsHistBins);
-      const double e_top = static_cast<double>(suffix_c[kMvsHistBins]) + prefix_w[kMvsHistBins] / mu_hi;
-      if (e_top >= target) {
-        const double rem = target - static_cast<double>(suffix_c[kMvsHistBins]);
-        mu = (rem > 1e-12 && prefix_w[kMvsHistBins] > 0.0) ? (prefix_w[kMvsHistBins] / rem) : mu_hi;
-      } else {
-        double e_hi = e_top;
-        bool found = false;
-        for (int b = kMvsHistBins - 1; b >= 1; --b) {
-          const double mu_b = static_cast<double>(b) * bin_w;
-          const double e_lo = static_cast<double>(suffix_c[b]) + prefix_w[b] / mu_b;
-          if (e_lo >= target) {
-            const double denom = e_lo - e_hi;
-            double t = (denom > 1e-12) ? ((e_lo - target) / denom) : 0.0;
-            t = std::min(1.0, std::max(0.0, t));
-            mu = mu_b + t * bin_w;
-            found = true;
-            break;
-          }
-          e_hi = e_lo;
+      const double target = f * static_cast<double>(num_data_);
+      auto eval_expected = [&](double cand_mu) -> double {
+        double expected = 0.0;
+        for (int b = 0; b <= kMvsHistBins; ++b) {
+          const uint64_t c = hist_cnt[b];
+          if (c == 0) continue;
+          const double p = std::max(p_floor, std::min(1.0, bin_w_rep[b] / cand_mu));
+          expected += static_cast<double>(c) * p;
         }
-        if (!found) {
-          const double rem = target - static_cast<double>(suffix_c[1]);
-          if (rem > 1e-12 && prefix_w[1] > 0.0) {
-            mu = std::min(bin_w, std::max(1e-15, prefix_w[1] / rem));
-          } else {
-            mu = 1e-15;
-          }
+        return expected;
+      };
+
+      double lo = 1e-30;
+      double hi = w_max / std::max(f - p_floor, 1e-12);
+      while (eval_expected(hi) > target && hi < 1e200) {
+        hi *= 2.0;
+      }
+      for (int it = 0; it < 60; ++it) {
+        const double mid = 0.5 * (lo + hi);
+        if (eval_expected(mid) > target) {
+          lo = mid;
+        } else {
+          hi = mid;
         }
       }
+      mu = 0.5 * (lo + hi);
     }
 
     if (static_cast<data_size_t>(bag_data_indices_.size()) < num_data_) {
       bag_data_indices_.resize(static_cast<size_t>(num_data_));
     }
-    data_size_t left_cnt = 0;
-    data_size_t right_pos = num_data_;
+    std::vector<uint8_t> keep_flags(static_cast<size_t>(num_data_), 0);
     const uint32_t u_seed = static_cast<uint32_t>(seed);
     const uint32_t u_iter = static_cast<uint32_t>(iter);
+    #pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(static)
     for (data_size_t i = 0; i < num_data_; ++i) {
       const RowMultU32x4 r = RowMultPhilox10Host({static_cast<uint32_t>(i), u_iter, 0x4D565331u, 0u},
                                                  u_seed, 0x9E3779B9u);
       const double u = static_cast<double>(RowMultUniformHost(r.x));
-      bool keep = false;
-      if (mu < 0.0) {
-        keep = (u < config_->bagging_fraction);
-      } else {
+      double p = f;
+      if (mu >= 0.0) {
         double w2 = 0.0;
         for (int k = 0; k < num_planes; ++k) {
           const size_t idx = static_cast<size_t>(k) * static_cast<size_t>(num_data_) + static_cast<size_t>(i);
@@ -189,26 +241,36 @@ class MVSStrategy : public SampleStrategy {
           w2 += g * g + lambda * h * h;
         }
         const double w = std::sqrt(w2);
-        const double p = (mu > 0.0) ? std::min(1.0, w / mu) : 1.0;
-        keep = (u < p);
-        if (keep && p < 1.0) {
-          const float inv_p = static_cast<float>(1.0 / std::max(p, 1e-6));
-          for (int k = 0; k < num_planes; ++k) {
-            const size_t idx = static_cast<size_t>(k) * static_cast<size_t>(num_data_) + static_cast<size_t>(i);
-            gradients[idx] *= inv_p;
-            hessians[idx] *= inv_p;
-          }
+        p = (mu > 0.0) ? std::max(p_floor, std::min(1.0, w / mu)) : 1.0;
+      }
+      const bool keep = (u < p);
+      keep_flags[static_cast<size_t>(i)] = keep ? 1u : 0u;
+      if (keep && p < 1.0) {
+        const double inv_p = 1.0 / p;
+        for (int k = 0; k < num_planes; ++k) {
+          const size_t idx = static_cast<size_t>(k) * static_cast<size_t>(num_data_) + static_cast<size_t>(i);
+          gradients[idx] = static_cast<score_t>(static_cast<double>(gradients[idx]) * inv_p);
+          hessians[idx] = static_cast<score_t>(static_cast<double>(hessians[idx]) * inv_p);
         }
       }
-      if (keep) {
+    }
+
+    data_size_t left_cnt = 0;
+    data_size_t right_pos = num_data_;
+    for (data_size_t i = 0; i < num_data_; ++i) {
+      if (keep_flags[static_cast<size_t>(i)] != 0u) {
         bag_data_indices_[left_cnt++] = i;
       } else {
         bag_data_indices_[--right_pos] = i;
       }
     }
     if (left_cnt == 0) {
-      bag_data_indices_[0] = 0;
-      left_cnt = 1;
+      // Empty draw: zero rows were kept (so zero gradients/hessians were modified in place).
+      // Fall back cleanly to keeping all rows with identity index permutation [0..num_data-1].
+      for (data_size_t i = 0; i < num_data_; ++i) {
+        bag_data_indices_[i] = i;
+      }
+      left_cnt = num_data_;
     }
     bag_data_cnt_ = left_cnt;
 
@@ -237,6 +299,9 @@ class MVSStrategy : public SampleStrategy {
     if (config_->bagging_fraction <= 0.0 || config_->bagging_fraction > 1.0) {
       Log::Fatal("bagging_fraction must be in (0.0, 1.0] for data_sample_strategy=mvs (got %g)",
                  config_->bagging_fraction);
+    }
+    if (objective_function_ != nullptr && objective_function_->IsRenewTreeOutput()) {
+      Log::Fatal("data_sample_strategy=mvs is not supported with leaf-renewal objectives (e.g. regression_l1, quantile, mape)");
     }
     Log::Info("Using MVS (bagging_fraction=%g, mvs_reg=%g)", config_->bagging_fraction, config_->mvs_reg);
     bag_data_indices_.resize(static_cast<size_t>(num_data_));

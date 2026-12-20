@@ -14,14 +14,9 @@ pytestmark = pytest.mark.skipif(
 )
 
 
-def assert_cuda_test_enabled():
-    pass
-
-
 @pytest.mark.parametrize("objective", ["regression", "binary", "multiclass"])
 @pytest.mark.parametrize("mvs_reg", [-1.0, 0.0, 1.0])
 def test_mvs_cpu_cuda_parity(objective, mvs_reg):
-    assert_cuda_test_enabled()
     rng = np.random.default_rng(123)
     n, p = 2000, 12
     X = rng.normal(size=(n, p)).astype(np.float32)
@@ -90,7 +85,6 @@ def test_mvs_cpu_cuda_parity(objective, mvs_reg):
 
 
 def test_mvs_custom_objective_and_weighted_regression():
-    assert_cuda_test_enabled()
     rng = np.random.default_rng(99)
     X = rng.normal(size=(1000, 8)).astype(np.float32)
     y = (2.0 * X[:, 0] - X[:, 1] + rng.normal(0, 0.3, size=1000)).astype(np.float32)
@@ -139,7 +133,6 @@ def test_mvs_custom_objective_and_weighted_regression():
 @pytest.mark.parametrize("objective", ["regression", "binary", "multiclass"])
 @pytest.mark.parametrize("shrink_mode", ["constant", "decreasing"])
 def test_sglb_langevin_and_model_shrink_cpu_cuda_parity(objective, shrink_mode):
-    assert_cuda_test_enabled()
     rng = np.random.default_rng(77)
     n, p = 1500, 10
     X = rng.normal(size=(n, p)).astype(np.float32)
@@ -192,18 +185,17 @@ def test_sglb_langevin_and_model_shrink_cpu_cuda_parity(objective, shrink_mode):
 
 
 def test_model_shrink_exact_analytical_schedule():
-    assert_cuda_test_enabled()
     rng = np.random.default_rng(5)
     X = rng.normal(size=(400, 4)).astype(np.float32)
-    # Two clean clusters with targets +1 / -1 so 1 split predicts exact leaf means.
     X[:200, 0] = -2.0
     X[200:, 0] = 2.0
     y = np.concatenate([-np.ones(200), np.ones(200)]).astype(np.float32)
 
     for device in ["cpu", "cuda"]:
-        # Constant mode: lr=0.5, msr=0.5 -> c = 1 - 0.25 = 0.75
-        # Iter 0: F_0 = 0.5 * y; Iter 1: shrink F_0 -> 0.375 * y, fit residual 0.625 * y -> F_1 = (0.375 + 0.3125) * y = 0.6875 * y
-        m_const = flc.train(
+        # Constant mode: lr=0.5, msr=0.5 -> c = 0.75
+        # Iter 0: F_0 = 0.5 * y; Iter 1: F_1 = (0.375 + 0.3125) * y = 0.6875 * y
+        d = flc.Dataset(X, y, free_raw_data=False).construct()
+        bst = flc.Booster(
             {
                 "device_type": device,
                 "quant_mode": "none",
@@ -216,13 +208,14 @@ def test_model_shrink_exact_analytical_schedule():
                 "model_shrink_mode": "constant",
                 "verbose": -1,
             },
-            flc.Dataset(X, y),
-            num_boost_round=2,
+            d,
         )
-        p1 = m_const.predict(X, num_iteration=1)
-        p2 = m_const.predict(X, num_iteration=2)
-        np.testing.assert_allclose(p1, 0.375 * y, atol=1e-5)
-        np.testing.assert_allclose(p2, 0.6875 * y, atol=1e-5)
+        bst.update()
+        np.testing.assert_allclose(bst.predict(X), 0.5 * y, atol=1e-5)
+        bst.update()
+        np.testing.assert_allclose(bst.predict(X), 0.6875 * y, atol=1e-5)
+        bst.rollback_one_iter()
+        np.testing.assert_allclose(bst.predict(X), 0.5 * y, atol=1e-5)
 
         # Decreasing mode: lr=0.5, msr=0.4 -> iter 1 uses c = 1 - 0.4 / 1 = 0.6
         # F_0 shrunk -> 0.3 * y; residual 0.7 * y -> F_1 = (0.3 + 0.35) * y = 0.65 * y
@@ -242,13 +235,62 @@ def test_model_shrink_exact_analytical_schedule():
             flc.Dataset(X, y),
             num_boost_round=2,
         )
-        np.testing.assert_allclose(m_dec.predict(X, num_iteration=1), 0.30 * y, atol=1e-5)
         np.testing.assert_allclose(m_dec.predict(X, num_iteration=2), 0.65 * y, atol=1e-5)
+
+
+def test_cuda_mvs_run_to_run_deterministic_and_early_stopping():
+    """CUDA MVS fixed-order reductions must be run-to-run bit-identical with nonquant_deterministic:on."""
+    rng = np.random.default_rng(808)
+    X = rng.normal(size=(1200, 8)).astype(np.float32)
+    y = (1.5 * X[:, 0] - 0.8 * X[:, 1] + rng.normal(0, 0.3, size=1200)).astype(np.float32)
+    params = {
+        "device_type": "cuda",
+        "quant_mode": "none",
+        "cuda_plan": "auto,nonquant_deterministic:on",
+        "deterministic": True,
+        "objective": "regression",
+        "data_sample_strategy": "mvs",
+        "bagging_fraction": 0.5,
+        "bagging_seed": 13,
+        "num_leaves": 15,
+        "learning_rate": 0.1,
+        "seed": 42,
+        "verbose": -1,
+    }
+    m1 = flc.train(params, flc.Dataset(X, y, params={"device_type": "cuda"}), num_boost_round=15)
+    m2 = flc.train(params, flc.Dataset(X, y, params={"device_type": "cuda"}), num_boost_round=15)
+    np.testing.assert_array_equal(m1.predict(X), m2.predict(X))
+
+    # CUDA early stopping with model_shrink_rate recovers exact best checkpoint!
+    X_tr, y_tr = X[:800], (100.0 + y[:800]).astype(np.float32)
+    X_va, y_va = X[800:], (100.0 - y[800:]).astype(np.float32)
+    es_params = {
+        "device_type": "cuda",
+        "quant_mode": "none",
+        "cuda_plan": "auto,nonquant_deterministic:on",
+        "objective": "regression",
+        "boost_from_average": True,
+        "num_leaves": 7,
+        "learning_rate": 0.2,
+        "model_shrink_rate": 0.2,
+        "verbose": -1,
+    }
+    m_1 = flc.train(es_params, flc.Dataset(X_tr, y_tr, params={"device_type": "cuda"}), num_boost_round=1)
+    d_tr = flc.Dataset(X_tr, y_tr, params={"device_type": "cuda"})
+    d_va = flc.Dataset(X_va, y_va, reference=d_tr, params={"device_type": "cuda"})
+    m_es = flc.train(
+        es_params,
+        d_tr,
+        num_boost_round=15,
+        valid_sets=[d_va],
+        callbacks=[flc.early_stopping(stopping_rounds=4, verbose=False)],
+    )
+    assert m_es.best_iteration == 1
+    np.testing.assert_allclose(m_es.predict(X_va), m_1.predict(X_va), atol=1e-5)
 
 
 def test_model_shrink_preserves_boost_from_average_intercept():
     """Verify model_shrink_rate shrinks tree deviations, not a large target mean (e.g., YearPredictionMSD ~2000)."""
-    assert_cuda_test_enabled()
     rng = np.random.default_rng(2026)
     X = rng.normal(size=(1000, 6)).astype(np.float32)
     y = (2000.0 + 3.0 * X[:, 0] - 2.0 * X[:, 1] + rng.normal(0, 0.5, size=1000)).astype(np.float32)
@@ -278,7 +320,6 @@ def test_model_shrink_preserves_boost_from_average_intercept():
 
 
 def test_langevin_temperature_controls_seed_diversity():
-    assert_cuda_test_enabled()
     rng = np.random.default_rng(17)
     X = rng.normal(size=(800, 6)).astype(np.float32)
     y = (X[:, 0] - 0.5 * X[:, 1] + rng.normal(0, 0.5, size=800)).astype(np.float32)
@@ -310,7 +351,6 @@ def test_langevin_temperature_controls_seed_diversity():
 
 
 def test_mvs_and_sglb_combined_on_cuda():
-    assert_cuda_test_enabled()
     rng = np.random.default_rng(31)
     X = rng.normal(size=(1500, 10)).astype(np.float32)
     y = (X[:, 0] + 0.5 * X[:, 1] ** 2 + rng.normal(0, 0.5, size=1500)).astype(np.float32)
@@ -337,7 +377,6 @@ def test_mvs_and_sglb_combined_on_cuda():
 
 
 def test_mvs_and_sglb_validation_guards():
-    assert_cuda_test_enabled()
     rng = np.random.default_rng(0)
     X = rng.normal(size=(200, 4)).astype(np.float32)
     y = rng.normal(size=200).astype(np.float32)

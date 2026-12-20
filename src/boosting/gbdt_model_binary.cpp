@@ -1547,6 +1547,8 @@ bool GBDT::LoadModelFromBinary(const char* buffer, size_t len) {
   InvalidateFlatForest();
   num_iteration_for_pred_ = static_cast<int>(models_.size()) / num_tree_per_iteration_;
   num_init_iteration_ = num_iteration_for_pred_;
+  boost_from_average_bias_.clear();
+  shrink_factors_.clear();
   iter_ = 0;
   // TreeSHAP divides by each node's data_count, so a model saved without the
   // stats section would produce NaN/Inf contributions rather than fail. Record
