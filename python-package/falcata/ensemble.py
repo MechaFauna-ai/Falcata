@@ -44,6 +44,7 @@ __all__ = [
     "Bags",
     "LogUniform",
     "GroupKFold",
+    "TimeSeriesSplit",
     "Ensemble",
     "merge_boosters",
 ]
@@ -60,6 +61,9 @@ _VALID_METRIC_BINARY_LOGLOSS = 2
 _VALID_METRIC_BINARY_FOCAL = 3
 _VALID_METRIC_BINARY_LOGLOSS_CALIBRATED = 4
 _VALID_METRIC_BINARY_FOCAL_CALIBRATED = 5
+_VALID_METRIC_MULTI_LOGLOSS = 6
+_VALID_METRIC_MULTI_ERROR = 7
+_VALID_METRIC_NDCG = 8
 
 _BINARY_OBJECTIVES = frozenset({"binary", "binary_logloss", "focal", "binary_focal", "focal_loss"})
 _FOCAL_OBJECTIVES = frozenset({"focal", "binary_focal", "focal_loss"})
@@ -167,6 +171,99 @@ class GroupKFold:
         for f in range(self.k):
             mask = fids == f
             yield idx[~mask], idx[mask]
+
+
+class TimeSeriesSplit:
+    """Expanding or rolling-window time-series cross-validation splitter.
+
+    Produces chronologically ordered ``(train_indices, test_indices)`` pairs where every
+    validation window strictly follows its training window (with an optional ``gap``
+    between them and an optional ``max_train_size`` cap for rolling windows), matching
+    ``sklearn.model_selection.TimeSeriesSplit`` index-for-index while integrating natively
+    with Falcata's all-folds-at-once batched GPU ``cv()`` (without ``scikit-learn``).
+
+    Parameters
+    ----------
+    n_splits : int, default=5
+        Number of time-ordered validation splits (must be >= 2).
+    max_train_size : int or None, optional
+        Maximum number of training rows in each fold. ``None`` uses an expanding window
+        starting from row 0; a positive integer uses a fixed-length rolling window.
+    test_size : int or None, optional
+        Number of rows in each validation fold. ``None`` defaults to
+        ``n_samples // (n_splits + 1)``.
+    gap : int, default=0
+        Number of rows excluded between the end of each training window and the start of
+        the corresponding validation window.
+    """
+
+    def __init__(
+        self,
+        n_splits: int = 5,
+        *,
+        max_train_size: Optional[int] = None,
+        test_size: Optional[int] = None,
+        gap: int = 0,
+    ):
+        self.n_splits = int(n_splits)
+        if self.n_splits < 2:
+            raise ValueError(f"n_splits must be >= 2, got {self.n_splits}")
+        self.max_train_size = None if max_train_size is None else int(max_train_size)
+        if self.max_train_size is not None and self.max_train_size < 1:
+            raise ValueError(f"max_train_size must be >= 1 or None, got {self.max_train_size}")
+        self.test_size = None if test_size is None else int(test_size)
+        if self.test_size is not None and self.test_size < 1:
+            raise ValueError(f"test_size must be >= 1 or None, got {self.test_size}")
+        self.gap = int(gap)
+        if self.gap < 0:
+            raise ValueError(f"gap must be >= 0, got {self.gap}")
+
+    def get_n_splits(self, X: Any = None, y: Any = None, groups: Any = None) -> int:
+        """Return the number of splitting iterations."""
+        return self.n_splits
+
+    def fold_ranges(self, n_samples: int) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        """Compute ``(train_starts, train_ends, test_starts, test_ends)`` via native ``FLC_BuildTimeSeriesSplits``."""
+        n = int(n_samples)
+        n_folds = self.n_splits + 1
+        if n_folds > n:
+            raise ValueError(f"Cannot have number of folds={n_folds} greater than the number of samples={n}.")
+        ts = self.test_size if self.test_size is not None else (n // n_folds)
+        if ts < 1:
+            raise ValueError(f"Resolved test_size={ts} must be >= 1 for n_samples={n} and n_splits={self.n_splits}.")
+        first_test_start = n - self.n_splits * ts
+        if first_test_start - self.gap <= 0:
+            raise ValueError(
+                f"Too many splits={self.n_splits} for number of samples={n} with test_size={ts} and gap={self.gap}."
+            )
+        train_starts = np.empty(self.n_splits, dtype=np.int32)
+        train_ends = np.empty(self.n_splits, dtype=np.int32)
+        test_starts = np.empty(self.n_splits, dtype=np.int32)
+        test_ends = np.empty(self.n_splits, dtype=np.int32)
+        _safe_call(
+            _LIB.FLC_BuildTimeSeriesSplits(
+                ctypes.c_int32(n),
+                ctypes.c_int32(self.n_splits),
+                ctypes.c_int32(self.max_train_size if self.max_train_size is not None else 0),
+                ctypes.c_int32(self.test_size if self.test_size is not None else 0),
+                ctypes.c_int32(self.gap),
+                train_starts.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+                train_ends.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+                test_starts.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+                test_ends.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+            )
+        )
+        return train_starts, train_ends, test_starts, test_ends
+
+    def split(self, X: Any, y: Any = None, groups: Any = None) -> Iterable[Tuple[np.ndarray, np.ndarray]]:
+        """Yield ``(train_indices, test_indices)`` arrays for each chronological split."""
+        n_samples = X.num_data() if isinstance(X, Dataset) else len(X)
+        train_starts, train_ends, test_starts, test_ends = self.fold_ranges(n_samples)
+        for i in range(self.n_splits):
+            yield (
+                np.arange(int(train_starts[i]), int(train_ends[i]), dtype=np.int64),
+                np.arange(int(test_starts[i]), int(test_ends[i]), dtype=np.int64),
+            )
 
 
 def _classify_override(key: str) -> str:
@@ -283,8 +380,11 @@ def _run_ensemble_train_cuda(
     valid_metric_kind: int,
     use_cpu: bool = False,
     collect_valid_metrics: bool = True,
+    member_train_starts: Optional[Sequence[int]] = None,
+    member_train_ends: Optional[Sequence[int]] = None,
+    num_class: int = 1,
 ) -> Dict[str, Any]:
-    """Invoke FLC_EnsembleTrainCUDA or FLC_EnsembleTrainCPU and wrap outputs as Python objects."""
+    """Invoke FLC_EnsembleTrainCUDAEx2 or FLC_EnsembleTrainCPUEx and wrap outputs as Python objects."""
     train_set = train_set.construct()
     k = len(member_overrides)
     num_data = train_set.num_data()
@@ -375,6 +475,21 @@ def _run_ensemble_train_cuda(
         member_vmk_arr = (ctypes.c_int * k)(*[int(v) for v in member_valid_metric_kinds])
         member_vmk_ptr = member_vmk_arr
 
+    train_starts_ptr: Any = None
+    train_starts_arr: Any = None
+    train_ends_ptr: Any = None
+    train_ends_arr: Any = None
+    if member_train_starts is not None or member_train_ends is not None:
+        if member_train_starts is None or member_train_ends is None:
+            raise ValueError("member_train_starts and member_train_ends must both be provided or both be None")
+        if len(member_train_starts) != k or len(member_train_ends) != k:
+            raise ValueError(f"member_train_starts/ends lengths must equal number of members ({k})")
+        train_starts_arr = (ctypes.c_int32 * k)(*[int(v) for v in member_train_starts])
+        train_ends_arr = (ctypes.c_int32 * k)(*[int(v) for v in member_train_ends])
+        train_starts_ptr = train_starts_arr
+        train_ends_ptr = train_ends_arr
+
+    eff_num_class = max(1, int(num_class))
     max_iters = max([num_boost_round] + [m for m in member_max_iterations if m > 0])
     out_handles = (ctypes.c_void_p * k)()
     out_best_iters = (ctypes.c_int * k)()
@@ -392,7 +507,12 @@ def _run_ensemble_train_cuda(
     oof_ptr: Any = None
     if fold_ids is not None and return_oof:
         if member_oof_groups is not None:
-            oof_buf = np.empty((eff_oof_groups, num_data), dtype=np.float64)
+            if eff_num_class > 1:
+                oof_buf = np.empty((eff_oof_groups, num_data, eff_num_class), dtype=np.float64)
+            else:
+                oof_buf = np.empty((eff_oof_groups, num_data), dtype=np.float64)
+        elif eff_num_class > 1:
+            oof_buf = np.empty((num_data, eff_num_class), dtype=np.float64)
         else:
             oof_buf = np.empty(num_data, dtype=np.float64)
         oof_ptr = oof_buf.ctypes.data_as(ctypes.POINTER(ctypes.c_double))
@@ -403,6 +523,10 @@ def _run_ensemble_train_cuda(
     if use_cpu:
         if shared_feature_sampling:
             raise ValueError("shared_feature_sampling=True is only supported with device_type='cuda'")
+        if train_starts_ptr is not None:
+            raise ValueError("member_train_starts/ends are only supported with device_type='cuda'")
+        if eff_num_class > 1:
+            raise ValueError("multiclass batched ensemble training is only supported with device_type='cuda'")
         _safe_call(
             _LIB.FLC_EnsembleTrainCPUEx(
                 train_set._handle,
@@ -443,7 +567,7 @@ def _run_ensemble_train_cuda(
         )
     else:
         _safe_call(
-            _LIB.FLC_EnsembleTrainCUDAEx(
+            _LIB.FLC_EnsembleTrainCUDAEx2(
                 train_set._handle,
                 _c_str(base_str),
                 ctypes.c_int(k),
@@ -460,6 +584,8 @@ def _run_ensemble_train_cuda(
                 apply_base_ptr,
                 member_es_ptr,
                 member_vmk_ptr,
+                train_starts_ptr,
+                train_ends_ptr,
                 fold_ptr,
                 base_rm_ptr,
                 base_exempt_ptr,
@@ -476,6 +602,7 @@ def _run_ensemble_train_cuda(
                 ctypes.byref(out_completed),
                 valid_metrics_ptr,
                 oof_ptr,
+                ctypes.c_int64(int(oof_buf.size) if oof_buf is not None else 0),
                 out_train_priors,
                 stats_ints,
                 stats_doubles,

@@ -1231,13 +1231,15 @@ FALCATA_C_EXPORT int FLC_CVBoostersUpdateManyItersWithEval(
  * \param early_stopping_mode 0=none, 1=mean across folds, 2=per-fold independent early stopping
  * \param return_oof Non-zero to populate out_oof_preds for CV fold members
  * \param oof_raw_score Non-zero to write raw margins instead of probabilities into out_oof_preds
- * \param valid_metric_kind 0=L2 (MSE), 1=RMSE, 2=binary_logloss, 3=binary_focal
+ * \param valid_metric_kind 0=L2 (MSE), 1=RMSE, 2=binary_logloss, 3=binary_focal,
+ *                          4=binary_logloss_calibrated, 5=binary_focal_calibrated,
+ *                          6=multi_logloss, 7=multi_error, 8=ndcg
  * \param[out] out_boosters Pre-allocated array of K BoosterHandles
  * \param[out] out_best_iterations Optional array of K ints receiving 1-based best iteration per member
  * \param[out] out_global_best_iteration Optional output receiving 1-based global best iteration
  * \param[out] out_completed_iterations Optional output receiving completed iterations count
- * \param[out] out_valid_metrics Optional buffer of size max_iters * K receiving row-major valid metrics
- * \param[out] out_oof_preds Optional buffer of size num_data receiving OOF predictions
+ * \param[out] out_valid_metrics Optional buffer of size ``max_member_iters * K`` receiving row-major valid metrics
+ * \param[out] out_oof_preds Optional row-major buffer of size ``num_data * num_class`` receiving OOF predictions
  * \param[out] out_member_train_priors Optional buffer of size K receiving effective positive training priors
  * \param[out] out_stats_ints Optional buffer of 7 ints receiving run diagnostics
  * \param[out] out_stats_doubles Optional buffer of 3 doubles receiving VRAM/timing diagnostics
@@ -1314,13 +1316,17 @@ FALCATA_C_EXPORT int FLC_EnsembleTrainCUDA(
  * \param early_stopping_mode 0=none, 1=mean across folds, 2=per-fold independent early stopping
  * \param return_oof Non-zero to populate out_oof_preds for CV fold members
  * \param oof_raw_score Non-zero to write raw margins instead of probabilities into out_oof_preds
- * \param valid_metric_kind 0=L2 (MSE), 1=RMSE, 2=binary_logloss, 3=binary_focal
+ * \param valid_metric_kind 0=L2 (MSE), 1=RMSE, 2=binary_logloss, 3=binary_focal,
+ *                          4=binary_logloss_calibrated, 5=binary_focal_calibrated,
+ *                          6=multi_logloss, 7=multi_error, 8=ndcg
  * \param[out] out_boosters Pre-allocated array of K BoosterHandles
  * \param[out] out_best_iterations Optional array of K ints receiving 1-based best iteration per member
  * \param[out] out_global_best_iteration Optional output receiving 1-based global best iteration
  * \param[out] out_completed_iterations Optional output receiving completed iterations count
- * \param[out] out_valid_metrics Optional buffer of size num_iterations * K receiving row-major valid metrics
- * \param[out] out_oof_preds Optional buffer receiving OOF predictions (``num_data`` or ``num_oof_groups * num_data``)
+ * \param[out] out_valid_metrics Optional buffer of size ``max_member_iters * K`` receiving row-major valid metrics
+ * \param[out] out_oof_preds Optional row-major buffer receiving OOF predictions of size
+ *                           ``eff_oof_groups * num_data * num_class`` (``eff_oof_groups = num_oof_groups`` if
+ *                           ``member_oof_groups != NULL && num_oof_groups > 0``, else ``1``)
  * \param[out] out_member_train_priors Optional buffer of size K receiving effective positive training priors
  * \param[out] out_stats_ints Optional buffer of 7 ints receiving run diagnostics
  * \param[out] out_stats_doubles Optional buffer of 3 doubles receiving VRAM/timing diagnostics
@@ -1359,6 +1365,60 @@ FALCATA_C_EXPORT int FLC_EnsembleTrainCUDAEx(
     int* out_completed_iterations,
     double* out_valid_metrics,
     double* out_oof_preds,
+    double* out_member_train_priors,
+    int* out_stats_ints,
+    double* out_stats_doubles);
+
+/*!
+ * \brief Extended ``FLC_EnsembleTrainCUDAEx`` adding optional per-member contiguous training row ranges
+ *        ``[member_train_starts[k], member_train_ends[k])`` for expanding/rolling time-series CV splits,
+ *        checked OOF buffer capacity, and multiclass (``multi_logloss``/``multi_error``) / ranking (``ndcg``)
+ *        batched CUDA CV.
+ * \param member_train_starts Optional length-K array of inclusive training row starts; sentinel ``(-1, -1)``
+ *                            for ``(start, end)`` falls back to ``fold_ids != fold_id``. Any non-negative
+ *                            entry requires ``0 <= start < end <= num_data`` and ``row_policy == kFoldMask``.
+ * \param member_train_ends Optional length-K array of exclusive training row ends (``-1`` paired with
+ *                          ``start == -1`` falls back to ``fold_ids != fold_id``).
+ * \param out_oof_preds_cap Capacity in doubles of ``out_oof_preds`` (must be >= ``eff_oof_groups * num_data * num_class``
+ *                          when ``return_oof != 0`` and ``out_oof_preds != NULL``; negative skips capacity check).
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_EnsembleTrainCUDAEx2(
+    DatasetHandle train_data,
+    const char* base_parameters,
+    int num_members,
+    const char* const* member_param_overrides,
+    const int* member_row_policies,
+    const int* member_fold_ids,
+    const double* member_row_params,
+    const int* member_row_stochastic,
+    const uint32_t* member_seeds,
+    const int* member_max_iterations,
+    const uint8_t* member_feature_masks,
+    const int* member_oof_groups,
+    int num_oof_groups,
+    const uint8_t* member_apply_base_row_mult,
+    const int* member_early_stopping_rounds,
+    const int* member_valid_metric_kinds,
+    const int32_t* member_train_starts,
+    const int32_t* member_train_ends,
+    const uint8_t* fold_ids,
+    const uint8_t* base_row_mult,
+    const uint8_t* base_row_mult_exempt_fold,
+    int shared_feature_sampling,
+    int num_iterations,
+    int early_stopping_rounds,
+    int early_stopping_mode,
+    int return_oof,
+    int oof_raw_score,
+    int valid_metric_kind,
+    BoosterHandle* out_boosters,
+    int* out_best_iterations,
+    int* out_global_best_iteration,
+    int* out_completed_iterations,
+    double* out_valid_metrics,
+    double* out_oof_preds,
+    int64_t out_oof_preds_cap,
     double* out_member_train_priors,
     int* out_stats_ints,
     double* out_stats_doubles);
@@ -1424,6 +1484,32 @@ FALCATA_C_EXPORT int FLC_BuildFoldIdsFromDataset(DatasetHandle handle,
                                                  int shuffle,
                                                  uint64_t seed,
                                                  int32_t* out_fold_ids);
+
+/*!
+ * \brief Compute expanding or rolling chronological time-series CV split ranges natively in C++.
+ *
+ * Matches ``sklearn.model_selection.TimeSeriesSplit`` boundaries exactly.
+ *
+ * \param num_data Number of rows (must be > n_splits)
+ * \param n_splits Number of chronological splits (>= 2)
+ * \param max_train_size Maximum rolling training window size (> 0), or <= 0 for expanding window
+ * \param test_size Explicit validation window size (> 0), or <= 0 for automatic ``num_data / (n_splits + 1)``
+ * \param gap Number of rows excluded between the end of each training window and start of its validation window (>= 0)
+ * \param[out] out_train_starts Pre-allocated int32 array of length ``n_splits`` (inclusive)
+ * \param[out] out_train_ends Pre-allocated int32 array of length ``n_splits`` (exclusive)
+ * \param[out] out_test_starts Pre-allocated int32 array of length ``n_splits`` (inclusive)
+ * \param[out] out_test_ends Pre-allocated int32 array of length ``n_splits`` (exclusive)
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_BuildTimeSeriesSplits(int32_t num_data,
+                                               int32_t n_splits,
+                                               int32_t max_train_size,
+                                               int32_t test_size,
+                                               int32_t gap,
+                                               int32_t* out_train_starts,
+                                               int32_t* out_train_ends,
+                                               int32_t* out_test_starts,
+                                               int32_t* out_test_ends);
 
 /*!
  * \brief Classify a single ensemble member parameter override key (resolving all Falcata aliases).

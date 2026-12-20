@@ -48,6 +48,11 @@ struct EnsembleMemberSpec {
   bool apply_base_row_mult = true;                 // false ignores trainer's base_row_mult (e.g. non-Tomek members)
   int early_stopping_rounds = -1;                  // < 0 inherits global; 0 disables ES for this member (e.g. RF/DART)
   int valid_metric_kind = -1;                      // < 0 inherits global EnsembleValidMetricKind
+  // Optional contiguous training row range [train_start, train_end) (for TimeSeriesSplit expanding/rolling
+  // windows). When train_start >= 0 && train_end > train_start, training rows are strictly [train_start, train_end)
+  // instead of (fold_ids != fold_id), while held-out validation rows remain (fold_ids == fold_id).
+  data_size_t train_start = -1;
+  data_size_t train_end = -1;
 };
 
 /*! \brief Early stopping policy for batched CV runs. */
@@ -65,6 +70,9 @@ enum class EnsembleValidMetricKind : int {
   kBinaryFocal = 3,
   kBinaryLoglossCalibrated = 4,  // applies member's analytical prior-odds offset before logloss
   kBinaryFocalCalibrated = 5,    // applies member's analytical prior-odds offset before focal loss
+  kMultiLogloss = 6,
+  kMultiError = 7,
+  kNDCG = 8,
 };
 
 /*! \brief Device-reduced per-member row_mult summary stats (avoids K x N D2H copies in InitMembers). */
@@ -135,7 +143,7 @@ class CUDAEnsembleTrainer {
                             bool need_valid_metrics = true);
 
  private:
-  enum class ObjKind { kRegressionL2, kBinary };
+  enum class ObjKind { kRegressionL2, kBinary, kMulticlass, kRanking };
 
   struct MemberState {
     Config config;
@@ -143,6 +151,10 @@ class CUDAEnsembleTrainer {
     EnsembleMemberSpec spec;
     std::unique_ptr<ColSampler> col_sampler;
     double init_score = 0.0;
+    std::vector<double> init_scores;        // length num_class_ for kMulticlass (0 when boost_from_average=false)
+    std::vector<double> auto_init_scores;   // length num_class_ for kMulticlass (always log(max(eps, prob)))
+    std::vector<uint8_t> class_need_train;  // length num_class_ for kMulticlass
+    std::unique_ptr<ObjectiveFunction> member_rank_obj;  // per-member ranking objective (stream-safe RNG & scratch)
     double train_prior = 0.0;
     double unresampled_train_prior = 0.0;
     double val_score_offset = 0.0;
@@ -227,6 +239,10 @@ class CUDAEnsembleTrainer {
   void InitMembers(const uint8_t* fold_ids, const uint8_t* base_row_mult, const uint8_t* base_exempt_fold);
   /*! \brief True for CV members (fold_ids given and spec.fold_id in [0, 255]), whatever their row policy. */
   bool IsCVMember(const MemberState& m) const { return has_fold_masks_ && m.spec.fold_id >= 0; }
+  bool HasExplicitTrainRange(const MemberState& m) const {
+    return m.spec.train_start >= 0 && m.spec.train_end > m.spec.train_start;
+  }
+  double ComputeMemberRankingNDCGSum(const MemberState& m, int slot_idx, cudaStream_t stream);
   void FinalizeMemberStatsAndInitScore(MemberState* m, const EnsembleMemberInitStats& st) const;
   void ConfigureSlotForMember(int slot_idx, int member_idx, cudaStream_t stream);
   void StartDynamicBagOnStreamAsync(MemberState* m, int iter, int slot_idx, cudaStream_t stream);
@@ -240,6 +256,7 @@ class CUDAEnsembleTrainer {
   std::string base_params_;
   Config base_config_;
   ObjKind obj_kind_ = ObjKind::kRegressionL2;
+  int num_class_ = 1;
   bool is_constant_hessian_ = false;
   bool shared_feature_sampling_ = false;
   bool has_fold_masks_ = false;
@@ -247,6 +264,13 @@ class CUDAEnsembleTrainer {
   bool has_base_exempt_fold_ = false;
   bool has_dataset_weights_ = false;
   bool any_member_has_mask_ = false;
+
+  // Ranking NDCG validation metadata (populated when obj_kind_ == ObjKind::kRanking).
+  int ranking_eval_at_ = 5;
+  std::vector<double> ranking_inv_max_dcgs_;
+  std::vector<std::vector<data_size_t>> fold_valid_queries_;
+  std::deque<CUDAVector<double>> slot_valid_scores_dev_;
+  std::vector<std::vector<double>> slot_valid_scores_host_;
 
   std::unique_ptr<ObjectiveFunction> template_objective_;
 
@@ -343,6 +367,35 @@ void EnsembleLaunchBreimanBinaryRFLeaves(
     const label_t* labels, const label_t* data_weights, const uint8_t* row_mult,
     double prior, double alpha, double sigmoid, double label_w_neg, double label_w_pos,
     int num_leaves, double* scratch_2l, double* out_leaf_values, cudaStream_t stream);
+
+void EnsembleLaunchRangeRowMult(
+    uint8_t* out, data_size_t num_data, data_size_t train_start, data_size_t train_end,
+    cudaStream_t stream);
+
+void EnsembleLaunchMaskRowMultGrad(
+    score_t* grads, score_t* hess, const uint8_t* row_mult, data_size_t first_active_row,
+    data_size_t num_data, bool has_mult_gt1, cudaStream_t stream);
+
+void EnsembleLaunchMulticlassGradients(
+    const double* scores, const label_t* labels, const label_t* data_weights,
+    const uint8_t* row_mult, data_size_t first_active_row,
+    int num_class, data_size_t num_data,
+    score_t* out_grads, score_t* out_hess, cudaStream_t stream);
+
+void EnsembleLaunchMulticlassValidLossSum(
+    const double* scores, const label_t* labels, const label_t* data_weights,
+    const data_size_t* valid_indices, data_size_t num_valid,
+    int num_class, data_size_t num_data, EnsembleValidMetricKind metric_kind,
+    double* out_sum_loss, cudaStream_t stream, bool zero_output = true);
+
+void EnsembleLaunchGatherMulticlassDouble(
+    const double* src, const data_size_t* indices, data_size_t num_valid,
+    int num_class, data_size_t num_data, double* out_packed, cudaStream_t stream);
+
+void EnsembleLaunchScatterMulticlassOOF(
+    const double* src, const data_size_t* indices, data_size_t num_valid,
+    int num_class, data_size_t num_data, bool src_is_packed, bool apply_softmax,
+    double* dst_group, cudaStream_t stream);
 
 }  // namespace Falcata
 
