@@ -3676,8 +3676,8 @@ int FLC_EnsembleSelectAndMerge(
     Log::Fatal("FLC_EnsembleSelectAndMerge: n_rows (%" PRId64 ") and n_families (%d) must be > 0",
                n_rows, n_families);
   }
-  if (method_kind < 0 || method_kind > 13) {
-    Log::Fatal("FLC_EnsembleSelectAndMerge: invalid method_kind %d (expected 0..13)", method_kind);
+  if (method_kind < 0 || method_kind > 14) {
+    Log::Fatal("FLC_EnsembleSelectAndMerge: invalid method_kind %d (expected 0..14)", method_kind);
   }
   const bool bin = (is_binary != 0);
   if (!bin && (method_kind == 2 || method_kind == 5 || method_kind == 6 || method_kind >= 9)) {
@@ -3845,7 +3845,10 @@ int FLC_EnsembleSelectAndMerge(
     }
     intercept = (fit_intercept != 0) ? platt_bias : 0.0;
   } else {
-    // pr_auc_blend (13): logloss-guarded convex blend of nn_logistic and Platt-calibrated caruana_pr_auc.
+    // pr_auc_blend (13) / auc_blend (14): logloss-guarded convex blend of nn_logistic and
+    // Platt-calibrated caruana_pr_auc (13) or caruana_auc (14), compiled into one flat Booster.
+    const bool is_auc_blend = (method_kind == 14);
+    const int caruana_metric = is_auc_blend ? 2 : 3;
     const double* a_ptr = (alphas != nullptr && num_alphas > 0) ? alphas : kDefaultLogisticAlphas;
     const int a_cnt = (alphas != nullptr && num_alphas > 0) ? num_alphas : 7;
     std::vector<double> w_log(M, 0.0);
@@ -3856,32 +3859,40 @@ int FLC_EnsembleSelectAndMerge(
         /*max_iter=*/500, /*tol=*/1e-8, num_threads,
         w_log.data(), &b_log, &best_alpha, &cv_loss);
 
-    std::vector<double> w_pr(M, 0.0);
+    std::vector<double> w_rank(M, 0.0);
     double best_c = 0.0;
-    Falcata::FitCaruanaGreedy(X_raw, y, sample_weight, n_rows, n_families, /*metric=*/3,
+    Falcata::FitCaruanaGreedy(X_raw, y, sample_weight, n_rows, n_families, caruana_metric,
                               caruana_steps > 0 ? caruana_steps : 50, /*init_top_k=*/0,
-                              num_threads, w_pr.data(), &best_c);
-    std::vector<double> z_log(N, 0.0), z_pr(N, 0.0), z_cand(N, 0.0);
+                              num_threads, w_rank.data(), &best_c);
+    std::vector<double> z_log(N, 0.0), z_rank(N, 0.0), z_cand(N, 0.0);
     const int p_threads = (n_rows >= 4096) ? nthreads : 1;
     #pragma omp parallel for num_threads(p_threads) schedule(static)
     for (int64_t i = 0; i < n_rows; ++i) {
       const double* row = X_raw + static_cast<size_t>(i) * M;
-      double al = b_log, ap = 0.0;
+      double al = b_log, ar = 0.0;
       for (size_t j = 0; j < M; ++j) {
         if (w_log[j] != 0.0) al += row[j] * w_log[j];
-        if (w_pr[j] != 0.0) ap += row[j] * w_pr[j];
+        if (w_rank[j] != 0.0) ar += row[j] * w_rank[j];
       }
       z_log[static_cast<size_t>(i)] = al;
-      z_pr[static_cast<size_t>(i)] = ap;
+      z_rank[static_cast<size_t>(i)] = ar;
     }
-    double pr_scale = 1.0, pr_bias = 0.0;
-    Falcata::detail::FitPlattCalibration(z_pr.data(), y, sample_weight, n_rows, num_threads,
-                                         &pr_scale, &pr_bias, fit_intercept != 0);
-    for (size_t j = 0; j < M; ++j) w_pr[j] *= pr_scale;
-    const double b_pr = (fit_intercept != 0) ? pr_bias : 0.0;
+    double rank_scale = 1.0, rank_bias = 0.0;
+    Falcata::detail::FitPlattCalibration(z_rank.data(), y, sample_weight, n_rows, num_threads,
+                                         &rank_scale, &rank_bias, fit_intercept != 0);
+    for (size_t j = 0; j < M; ++j) w_rank[j] *= rank_scale;
+    const double b_rank = (fit_intercept != 0) ? rank_bias : 0.0;
     const double base_ll = Falcata::detail::ComputeBinaryLoglossRaw(z_log.data(), y, sample_weight, n_rows);
     std::vector<int64_t> order_buf;
-    double best_neg_ap = Falcata::detail::ComputeNegPRAUC(z_log.data(), y, sample_weight, n_rows, &order_buf);
+    double best_neg_rank = is_auc_blend
+        ? Falcata::detail::ComputeNegROCAUC(z_log.data(), y, sample_weight, n_rows, &order_buf)
+        : Falcata::detail::ComputeNegPRAUC(z_log.data(), y, sample_weight, n_rows, &order_buf);
+    const double base_neg_rank = best_neg_rank;
+    // For auc_blend (14), require a sample-size-aware minimum gain over nn_logistic so small-N
+    // datasets do not overfit Caruana's in-sample greedy ranking on OOF noise.
+    const double min_rank_gain = is_auc_blend
+        ? std::max(5e-4, 0.05 / std::sqrt(static_cast<double>(std::max<int64_t>(n_rows, 1))))
+        : 1e-7;
     w = w_log;
     intercept = b_log;
 
@@ -3891,7 +3902,7 @@ int FLC_EnsembleSelectAndMerge(
       #pragma omp parallel for num_threads(p_threads) schedule(static)
       for (int64_t i = 0; i < n_rows; ++i) {
         z_cand[static_cast<size_t>(i)] = omb * z_log[static_cast<size_t>(i)] +
-                                         beta * (pr_scale * z_pr[static_cast<size_t>(i)] + b_pr);
+                                         beta * (rank_scale * z_rank[static_cast<size_t>(i)] + b_rank);
       }
       double c_scale = 1.0, c_bias = 0.0;
       Falcata::detail::FitPlattCalibration(z_cand.data(), y, sample_weight, n_rows, num_threads,
@@ -3903,13 +3914,16 @@ int FLC_EnsembleSelectAndMerge(
       }
       const double ll = Falcata::detail::ComputeBinaryLoglossRaw(z_cand.data(), y, sample_weight, n_rows);
       if (ll <= base_ll * 1.005 + 1e-12) {
-        const double neg_ap = Falcata::detail::ComputeNegPRAUC(z_cand.data(), y, sample_weight, n_rows, &order_buf);
-        if (neg_ap < best_neg_ap - 1e-7) {
-          best_neg_ap = neg_ap;
+        const double neg_rank = is_auc_blend
+            ? Falcata::detail::ComputeNegROCAUC(z_cand.data(), y, sample_weight, n_rows, &order_buf)
+            : Falcata::detail::ComputeNegPRAUC(z_cand.data(), y, sample_weight, n_rows, &order_buf);
+        const double req_thresh = (best_neg_rank == base_neg_rank) ? min_rank_gain : 1e-7;
+        if (neg_rank < best_neg_rank - req_thresh) {
+          best_neg_rank = neg_rank;
           for (size_t j = 0; j < M; ++j) {
-            w[j] = c_scale * (omb * w_log[j] + beta * w_pr[j]);
+            w[j] = c_scale * (omb * w_log[j] + beta * w_rank[j]);
           }
-          intercept = (fit_intercept != 0) ? (c_scale * (omb * b_log + beta * b_pr) + c_bias) : 0.0;
+          intercept = (fit_intercept != 0) ? (c_scale * (omb * b_log + beta * b_rank) + c_bias) : 0.0;
         }
       }
     }

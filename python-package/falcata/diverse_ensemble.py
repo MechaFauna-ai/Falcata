@@ -1003,7 +1003,7 @@ def select_ensemble_weights(
             tol=1e-8,
             num_threads=num_threads,
         )
-    elif method in ("caruana_pr_auc_calibrated", "caruana_auc_calibrated", "pr_auc_blend"):
+    elif method in ("caruana_pr_auc_calibrated", "caruana_auc_calibrated", "pr_auc_blend", "auc_blend"):
         if task != "binary":
             raise ValueError(f"method={method!r} is only valid for binary classification")
         native = select_and_merge_ensemble(
@@ -1070,6 +1070,11 @@ class DiverseEnsemble:
     ``is_unbalance`` variants of GBDT, Extra-Trees, RF and ERT). Resampling only touches each
     family's training rows, so the selector is fitted on out-of-fold predictions over the original
     class distribution and the compiled model's probabilities stay calibrated to the true prior.
+
+    With ``promote_binary_cats=True`` (the default), unordered 2-level pandas ``category`` columns
+    and explicit ``{0, 1}`` NumPy/integer categorical columns are promoted to numeric features for
+    ``ObliquePool``, ``linear_tree``, and tree binning while preserving pandas category vocabularies
+    in ``Booster.pandas_categorical``.
     """
 
     def __init__(
@@ -1110,6 +1115,7 @@ class DiverseEnsemble:
         small_n_scaling: bool = True,
         auto_max_bin: bool = True,
         skewed_target: Union[str, bool] = "auto",
+        promote_binary_cats: bool = True,
     ):
         if task not in ("binary", "regression", "multiclass"):
             raise ValueError(f"task must be 'binary', 'regression', or 'multiclass', got {task!r}")
@@ -1229,12 +1235,15 @@ class DiverseEnsemble:
         self.small_n_scaling = bool(small_n_scaling)
         self.auto_max_bin = bool(auto_max_bin)
         self.skewed_target = skewed_target
+        self.promote_binary_cats = bool(promote_binary_cats)
 
         self.specs_: List[ModelSpec] = []
         self.small_n_applied_: bool = False
         self.auto_max_bin_: Optional[int] = None
         self.target_skewness_: Optional[float] = None
         self.skewed_target_applied_: bool = False
+        self.promoted_binary_cat_indices_: List[int] = []
+        self._promoted_binary_cat_vocabs: Dict[Any, List[Any]] = {}
         self.log_target_boosters_: List[Tuple[Booster, float, float, float, float]] = []
         self._log_target_params: Dict[int, Tuple[float, float, float]] = {}
         self._log_target_only_intercept: float = 0.0
@@ -1291,33 +1300,95 @@ class DiverseEnsemble:
             return dedup[0] if len(dedup) == 1 else tuple(dedup)
         return max(1.0, min(float(self.oblique_density), cap))
 
+    def _resolve_categorical_schema(
+        self, X: Any, base_params: Optional[Dict[str, Any]] = None
+    ) -> Tuple[bool, List[int], List[int], List[int], bool]:
+        """Resolve effective categorical columns, cardinalities, promotable binary indices, and parse status."""
+        cf: Any = None
+        if base_params is not None:
+            for alias in _ConfigAliases.get("categorical_feature"):
+                val = base_params.get(alias)
+                if val is not None and val != "auto" and val != "":
+                    cf = val
+                    break
+
+        is_df = PANDAS_INSTALLED and isinstance(X, pd_DataFrame)
+        if cf is not None:
+            ncol = int(X.shape[1]) if hasattr(X, "shape") and len(X.shape) == 2 else 0
+            col_to_idx = {str(c): j for j, c in enumerate(X.columns)} if is_df else {}
+            parsed_idx: List[int] = []
+            unparsed = False
+            if isinstance(cf, str):
+                s = cf.strip()
+                if s.startswith("name:"):
+                    if not is_df:
+                        unparsed = True
+                    else:
+                        toks = [t.strip() for t in s[5:].split(",") if t.strip()]
+                        for tok in toks:
+                            if tok in col_to_idx:
+                                parsed_idx.append(col_to_idx[tok])
+                            else:
+                                unparsed = True
+                else:
+                    toks = [t.strip() for t in s.split(",") if t.strip()]
+                    for tok in toks:
+                        if tok.lstrip("-").isdigit() and 0 <= int(tok) < ncol:
+                            parsed_idx.append(int(tok))
+                        else:
+                            unparsed = True
+            elif isinstance(cf, Sequence) and not isinstance(cf, (bytes, bytearray)):
+                for item in cf:
+                    if isinstance(item, (int, np.integer)) and not isinstance(item, bool) and 0 <= int(item) < ncol:
+                        parsed_idx.append(int(item))
+                    elif is_df and isinstance(item, str) and item in col_to_idx:
+                        parsed_idx.append(col_to_idx[item])
+                    else:
+                        unparsed = True
+            else:
+                unparsed = True
+            cat_idx = sorted(set(parsed_idx))
+            cards: List[int] = []
+            promotable: List[int] = []
+            raw_arr = None if is_df else np.asarray(X)
+            for j in cat_idx:
+                if is_df and str(X.iloc[:, j].dtype) == "category":
+                    card = int(len(X.iloc[:, j].cat.categories))
+                    cards.append(card)
+                    if not unparsed and card == 2:
+                        promotable.append(j)
+                else:
+                    if is_df:
+                        col = X.iloc[:, j].to_numpy(dtype=np.float64, na_value=np.nan)
+                    else:
+                        assert raw_arr is not None
+                        col = raw_arr[:, j].astype(np.float64, copy=False)
+                    fin = col[np.isfinite(col)]
+                    valid = fin[fin >= 0.0]
+                    uniq = np.unique(valid)
+                    card = int(uniq.size)
+                    cards.append(card)
+                    if (
+                        not unparsed
+                        and card == 2
+                        and bool(np.all(fin >= 0.0))
+                        and set(uniq.tolist()).issubset({0.0, 1.0})
+                    ):
+                        promotable.append(j)
+            return len(cat_idx) > 0, cat_idx, cards, promotable, unparsed
+
+        if is_df:
+            cat_idx = [j for j, c in enumerate(X.columns) if str(X[c].dtype) == "category" and not X[c].cat.ordered]
+            cards = [int(len(X.iloc[:, j].cat.categories)) for j in cat_idx]
+            promotable = [j for j, card in zip(cat_idx, cards, strict=True) if card == 2]
+            return len(cat_idx) > 0, cat_idx, cards, promotable, False
+        return False, [], [], [], False
+
     def _detect_categoricals(
         self, X: Any, base_params: Optional[Dict[str, Any]] = None
     ) -> Tuple[bool, List[int], List[int]]:
-        if PANDAS_INSTALLED and isinstance(X, pd_DataFrame):
-            cat_idx = [j for j, c in enumerate(X.columns) if str(X[c].dtype) == "category"]
-            cards = [int(len(X.iloc[:, j].cat.categories)) for j in cat_idx]
-            return len(cat_idx) > 0, cat_idx, cards
-        if base_params is not None:
-            cf = base_params.get("categorical_feature")
-            if cf is not None and cf != "auto" and cf != "":
-                raw_arr = np.asarray(X)
-                ncol = raw_arr.shape[1] if raw_arr.ndim == 2 else 0
-                if isinstance(cf, str):
-                    toks = [t.strip() for t in cf.split(",") if t.strip()]
-                    cat_idx = [int(t) for t in toks if t.lstrip("-").isdigit() and 0 <= int(t) < ncol]
-                elif isinstance(cf, Sequence):
-                    cat_idx = [int(c) for c in cf if isinstance(c, (int, np.integer)) and 0 <= int(c) < ncol]
-                else:
-                    cat_idx = []
-                cat_idx = sorted(set(cat_idx))
-                cards = []
-                for j in cat_idx:
-                    col = raw_arr[:, j]
-                    valid = col[np.isfinite(col) & (col >= 0)]
-                    cards.append(int(np.unique(valid).size))
-                return len(cat_idx) > 0, cat_idx, cards
-        return False, [], []
+        has_cats, cat_idx, cards, _, _ = self._resolve_categorical_schema(X, base_params)
+        return has_cats, cat_idx, cards
 
     def _should_apply_cat_ctr(self, cat_idx: List[int], cards: List[int]) -> bool:
         if not cat_idx or self.cat_ctr is False:
@@ -1369,6 +1440,31 @@ class DiverseEnsemble:
             return 0.0
         return float(np.isnan(arr).sum()) / float(arr.size)
 
+    def _extract_oblique_df_numeric(self, X: Any, num_cols: Sequence[Any]) -> np.ndarray:
+        """Extract contiguous float32 numeric matrix from a DataFrame, converting promoted binary cats via codes."""
+        vocabs = getattr(self, "_promoted_binary_cat_vocabs", {})
+        has_cat = any(str(X[c].dtype) == "category" for c in num_cols)
+        if not has_cat:
+            return np.ascontiguousarray(X[list(num_cols)].to_numpy(dtype=np.float32, na_value=np.nan))
+        cols_out: List[np.ndarray] = []
+        for c in num_cols:
+            s = X[c]
+            if str(s.dtype) == "category":
+                if c not in vocabs:
+                    raise FalcataError(f"Missing fitted category vocabulary for promoted column {c!r}.")
+                if list(s.cat.categories) != vocabs[c]:
+                    s = s.cat.set_categories(vocabs[c])
+                codes = s.cat.codes.to_numpy()
+                arr = codes.astype(np.float32, copy=True)
+                if len(codes) > 0:
+                    neg = codes < 0
+                    if neg.any():
+                        arr[neg] = np.nan
+                cols_out.append(arr)
+            else:
+                cols_out.append(s.to_numpy(dtype=np.float32, na_value=np.nan))
+        return np.ascontiguousarray(np.column_stack(cols_out), dtype=np.float32)
+
     def _fit_transform_oblique(
         self,
         X: Any,
@@ -1390,7 +1486,7 @@ class DiverseEnsemble:
                 num_cols = [c for c in X.columns if str(X[c].dtype) != "category"]
             if len(num_cols) < 2:
                 return X, None, None
-            X_num = np.ascontiguousarray(X[num_cols].to_numpy(dtype=np.float32, copy=False))
+            X_num = self._extract_oblique_df_numeric(X, num_cols)
             pool = ObliquePool(
                 num_projections=self.oblique_projections,
                 density=self._resolved_oblique_density(len(num_cols)),
@@ -1460,7 +1556,7 @@ class DiverseEnsemble:
             raise FalcataError("ObliquePool was not fitted.")
         if PANDAS_INSTALLED and isinstance(X, pd_DataFrame):
             assert self._oblique_num_cols is not None
-            X_num = np.ascontiguousarray(X[self._oblique_num_cols].to_numpy(dtype=np.float32, copy=False))
+            X_num = self._extract_oblique_df_numeric(X, self._oblique_num_cols)
             X_aug_num = self.oblique_pool_.transform(X_num)
             z_mat = X_aug_num[:, X_num.shape[1] :]
             z_df = pd_DataFrame(
@@ -1830,15 +1926,53 @@ class DiverseEnsemble:
         base_params.setdefault("device_type", self.device_type)
         base_params.setdefault("feature_pre_filter", False)
         base_params.setdefault("verbose", -1)
-        has_cats, cat_indices, cat_cards = self._detect_categoricals(X, base_params)
+        raw_has_cats, raw_cat_indices, raw_cat_cards, promotable_bin_indices, cat_spec_unparsed = (
+            self._resolve_categorical_schema(X, base_params)
+        )
+        self.promoted_binary_cat_indices_ = []
+        self._promoted_binary_cat_vocabs = {}
+        ctr_cat_indices = raw_cat_indices
+        ctr_cat_cards = raw_cat_cards
+        if self.promote_binary_cats and promotable_bin_indices and not cat_spec_unparsed:
+            promoted_set: set[int] = set(promotable_bin_indices)
+            self.promoted_binary_cat_indices_ = list(promotable_bin_indices)
+            multi_cat_indices: List[int] = []
+            multi_cat_cards: List[int] = []
+            for idx, card in zip(raw_cat_indices, raw_cat_cards, strict=True):
+                if idx not in promoted_set:
+                    multi_cat_indices.append(idx)
+                    multi_cat_cards.append(card)
+            if self.promoted_binary_cat_indices_ and PANDAS_INSTALLED and isinstance(X, pd_DataFrame):
+                for idx in self.promoted_binary_cat_indices_:
+                    if str(X.iloc[:, idx].dtype) == "category":
+                        cname = X.columns[idx]
+                        self._promoted_binary_cat_vocabs[cname] = list(X.iloc[:, idx].cat.categories)
+            cat_indices = multi_cat_indices
+            has_cats = len(cat_indices) > 0
+            # On pure-binary tables (no multi-level cats) or wide categorical tables (> 12 cats),
+            # exclude binary indicators from CatCTRPool so they don't add noisy 1-way CTR or crowd out
+            # multi-level pair slots; on compact mixed tables (e.g. churn), keep them in CatCTRPool for
+            # valuable 2-way (multi_cat x binary_cat) interactions.
+            if not multi_cat_indices or len(raw_cat_indices) > 12:
+                ctr_cat_indices = multi_cat_indices
+                ctr_cat_cards = multi_cat_cards
+        else:
+            promoted_set = set()
+            cat_indices = raw_cat_indices
+            has_cats = raw_has_cats
+
         self.na_rate_ = self._detect_missing_rate(X)
         self._n_raw_features = int(X.shape[1]) if hasattr(X, "shape") and len(X.shape) == 2 else None
         orig_num_cols: Optional[List[Any]] = None
+        cat_set = set(cat_indices)
         if PANDAS_INSTALLED and isinstance(X, pd_DataFrame):
-            orig_num_cols = [c for c in X.columns if str(X[c].dtype) != "category"]
+            orig_num_cols = [
+                c
+                for j, c in enumerate(X.columns)
+                if (str(X[c].dtype) != "category" and j not in cat_set) or j in promoted_set
+            ]
             n_orig_num = len(orig_num_cols)
         elif self._n_raw_features is not None:
-            cat_set = set(cat_indices)
             orig_num_cols = [j for j in range(self._n_raw_features) if j not in cat_set]
             n_orig_num = len(orig_num_cols)
         else:
@@ -2093,7 +2227,7 @@ class DiverseEnsemble:
         # Fit optional native CatBoost-style 1-way + 2-way fold-clean CTR pool once (scalar tasks).
         cat_ctr_fit_s = 0.0
         X_after_ctr: Any = X
-        if self.task != "multiclass" and self._should_apply_cat_ctr(cat_indices, cat_cards):
+        if self.task != "multiclass" and self._should_apply_cat_ctr(ctr_cat_indices, ctr_cat_cards):
             t_ctr = time.perf_counter()
             ctr_pool = CatCTRPool(
                 max_order=self.cat_ctr_max_order,
@@ -2104,7 +2238,7 @@ class DiverseEnsemble:
             X_after_ctr = ctr_pool.fit_transform(
                 X,
                 y_arr,
-                categorical_cols=cat_indices,
+                categorical_cols=ctr_cat_indices,
                 fold_ids=fids,
                 copy_orig=True,
                 dtype=np.float32,
@@ -2140,11 +2274,14 @@ class DiverseEnsemble:
             ):
                 # For pure-categorical NumPy inputs, project only the numeric CTR columns (never raw integer codes).
                 ob_pref_cols = list(range(self._n_raw_features, self._n_after_ctr_features))
-            X_ob, pool, num_cols = self._fit_transform_oblique(
-                X_after_ctr,
-                preferred_num_cols=ob_pref_cols,
-                y=y_arr,
-            )
+            if self._is_dataframe or ob_pref_cols is not None:
+                X_ob, pool, num_cols = self._fit_transform_oblique(
+                    X_after_ctr,
+                    preferred_num_cols=ob_pref_cols,
+                    y=y_arr,
+                )
+            else:
+                X_ob, pool, num_cols = X_after_ctr, None, None
             oblique_fit_s = time.perf_counter() - t_ob
             self.oblique_pool_ = pool
             self._oblique_num_cols = num_cols
@@ -2204,6 +2341,12 @@ class DiverseEnsemble:
         ]
 
         ds_params = dict(base_params)
+        ds_cat_feature: Any = "auto"
+        if self.promoted_binary_cat_indices_:
+            for alias in _ConfigAliases.get("categorical_feature"):
+                ds_params.pop(alias, None)
+                base_params.pop(alias, None)
+            ds_cat_feature = list(cat_indices)
         has_explicit_cat_cap = any(alias in ds_params for alias in _ConfigAliases.get("max_cat_bins"))
         if self.cat_ctr_applied_ and self.cat_high_card_threshold > 0 and not has_explicit_cat_cap:
             ds_params["max_cat_bins"] = self.cat_high_card_threshold
@@ -2228,7 +2371,13 @@ class DiverseEnsemble:
 
         if non_linear_indices or alt_obj_indices:
             t_ds = time.perf_counter()
-            ds_unified = Dataset(X_train_unified, label=y_arr, params=ds_params, free_raw_data=True).construct()
+            ds_unified = Dataset(
+                X_train_unified,
+                label=y_arr,
+                categorical_feature=ds_cat_feature,
+                params=ds_params,
+                free_raw_data=True,
+            ).construct()
             ds_raw_s = time.perf_counter() - t_ds
 
             if self.oblique_pool_ is not None and raw_indices:
@@ -2349,6 +2498,7 @@ class DiverseEnsemble:
                 X_train_unified,
                 label=y_log_f32,
                 reference=ds_unified,
+                categorical_feature=ds_cat_feature,
                 params=ds_params,
                 free_raw_data=True,
             ).construct()
@@ -2394,7 +2544,13 @@ class DiverseEnsemble:
                     )
             lin_ds_params = dict(ds_params)
             lin_ds_params["linear_tree"] = True
-            ds_lin = Dataset(X_train_unified, label=y_arr, params=lin_ds_params, free_raw_data=False).construct()
+            ds_lin = Dataset(
+                X_train_unified,
+                label=y_arr,
+                categorical_feature=ds_cat_feature,
+                params=lin_ds_params,
+                free_raw_data=False,
+            ).construct()
             if raw_mask is None and self.oblique_pool_ is not None:
                 n_total_feats = ds_lin.num_feature()
                 n_na_feats = (1 + self.na_summary_blocks_) if self.na_summary_blocks_ > 0 else 0
@@ -2481,6 +2637,7 @@ class DiverseEnsemble:
             "caruana_pr_auc_calibrated",
             "caruana_auc_calibrated",
             "pr_auc_blend",
+            "auc_blend",
         ):
             sel_method = "nn_ridge"
         self.select(method=sel_method, alphas=alphas)
@@ -2511,7 +2668,7 @@ class DiverseEnsemble:
             and n_rows >= 200
         ):
             t_l2 = time.perf_counter()
-            self._fit_l2_residual_stacker(X, y_arr, fids, base_params, cat_indices)
+            self._fit_l2_residual_stacker(X, y_arr, fids, base_params, raw_cat_indices)
             l2_fit_s = time.perf_counter() - t_l2
 
         self.compressed_model_ = None
@@ -2598,6 +2755,10 @@ class DiverseEnsemble:
         if self.unified_booster_ is not None and self._n_raw_features is not None and self._n_raw_features > 0:
             gains = np.asarray(self.unified_booster_.feature_importance(importance_type="gain"), dtype=np.float64)
             cat_set = {int(c) for c in cat_indices}
+            if PANDAS_INSTALLED and isinstance(X, pd_DataFrame):
+                for j in range(min(self._n_raw_features, X.shape[1])):
+                    if str(X.iloc[:, j].dtype) == "category":
+                        cat_set.add(j)
             num_raw = [c for c in range(min(self._n_raw_features, len(gains))) if c not in cat_set]
             num_raw.sort(key=lambda c: (-float(gains[c]), c))
             top_cols = num_raw[:12]
@@ -3007,6 +3168,19 @@ class DiverseEnsemble:
                             selected_trees += self.unified_booster_.num_trees()
                     elif log_entries:
                         self._log_target_only_intercept = folded_b
+                    else:
+                        # Intercept-only constant Booster (e.g., constant labels with split-merge families).
+                        tmpl_bst = next((fb[0] for fb in self.family_boosters_ if fb), None)
+                        if tmpl_bst is not None:
+                            self.unified_booster_ = merge_boosters(
+                                [tmpl_bst],
+                                weights=[0.0],
+                                use_best_iteration=False,
+                                strided_members=False,
+                                intercept=folded_b,
+                            )
+                            _attach_pools(self.unified_booster_)
+                            selected_trees += self.unified_booster_.num_trees()
                 if self.selected_uses_oblique_:
                     self.oblique_booster_ = self.unified_booster_
                 else:
@@ -3248,6 +3422,9 @@ class DiverseEnsemble:
         state.setdefault("skewed_target", "auto")
         state.setdefault("target_skewness_", None)
         state.setdefault("skewed_target_applied_", False)
+        state.setdefault("promote_binary_cats", True)
+        state.setdefault("promoted_binary_cat_indices_", [])
+        state.setdefault("_promoted_binary_cat_vocabs", {})
         state.setdefault("log_target_boosters_", [])
         state.setdefault("_log_target_params", {})
         state.setdefault("_log_target_only_intercept", 0.0)
