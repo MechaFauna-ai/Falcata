@@ -989,6 +989,39 @@ void Config::CheckParamConflict(const std::unordered_map<std::string, std::strin
     if (num_gpu > 1 && objective == std::string("mape")) {
       Log::Fatal("objective=mape is not supported with multi-GPU training (num_gpu > 1).");
     }
+    if (num_gpu > 1 && tree_learner != std::string("feature")) {
+      if (objective == std::string("survival_cox")) {
+        Log::Fatal("objective=survival_cox is not supported with row-partitioned multi-GPU training "
+                   "(num_gpu > 1 with tree_learner=%s); use single-GPU or tree_learner=feature.",
+                   tree_learner.c_str());
+      }
+      for (const auto& m : metric) {
+        if (m == std::string("cox_nll") || m == std::string("c_index")) {
+          Log::Fatal("metric=%s is not supported with row-partitioned multi-GPU training "
+                     "(num_gpu > 1 with tree_learner=%s); use single-GPU or tree_learner=feature.",
+                     m.c_str(), tree_learner.c_str());
+        }
+      }
+    }
+  }
+  if (num_machines > 1 || is_data_based_parallel) {
+    if (objective == std::string("survival_cox")) {
+      Log::Fatal("objective=survival_cox is not supported with distributed / row-partitioned training "
+                 "(global Cox risk sets are not yet synchronized across workers).");
+    }
+    for (const auto& m : metric) {
+      if (m == std::string("cox_nll") || m == std::string("c_index")) {
+        Log::Fatal("metric=%s is not supported with distributed / row-partitioned training.", m.c_str());
+      }
+    }
+  }
+  if (objective == std::string("survival_aft") ||
+      std::find(metric.begin(), metric.end(), std::string("aft_nll")) != metric.end()) {
+    if (!std::isfinite(aft_loss_distribution_scale) || aft_loss_distribution_scale <= 0.0 ||
+        !std::isfinite(1.0 / (aft_loss_distribution_scale * aft_loss_distribution_scale))) {
+      Log::Fatal("Invalid aft_loss_distribution_scale=%g (must be finite, positive, and have finite 1/scale^2).",
+                 aft_loss_distribution_scale);
+    }
   }
   // linear tree learner must be serial type and run on CPU or CUDA device
   if (linear_tree) {

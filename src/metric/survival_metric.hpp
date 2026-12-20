@@ -11,6 +11,8 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
+#include <limits>
 #include <numeric>
 #include <string>
 #include <vector>
@@ -28,6 +30,7 @@ class AFTNLLMetric : public Metric {
   explicit AFTNLLMetric(const Config& config)
       : dist_(ParseAFTDist(config.aft_loss_distribution)),
         scale_(config.aft_loss_distribution_scale) {
+    ValidateAFTScale(scale_);
     name_.push_back("aft_nll");
   }
 
@@ -42,6 +45,8 @@ class AFTNLLMetric : public Metric {
     label_ = metadata.label();
     label_upper_bound_ = metadata.label_upper_bound();
     weights_ = metadata.weights();
+    ValidateAFTLabels(label_, label_upper_bound_, num_data_, "aft_nll");
+    ValidateSurvivalWeights(weights_, num_data_, "aft_nll");
     if (weights_ == nullptr) {
       sum_weights_ = static_cast<double>(num_data_);
     } else {
@@ -57,14 +62,26 @@ class AFTNLLMetric : public Metric {
       return {0.0};
     }
     double sum_loss = 0.0;
-    #pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(static) reduction(+:sum_loss)
+    int has_nonfinite = 0;
+    #pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(static) reduction(+:sum_loss) reduction(|:has_nonfinite)
     for (data_size_t i = 0; i < num_data_; ++i) {
+      const double w = (weights_ != nullptr) ? static_cast<double>(weights_[i]) : 1.0;
+      if (w == 0.0) {
+        continue;
+      }
+      const double s = score[i];
+      if (!std::isfinite(s)) {
+        has_nonfinite = 1;
+        continue;
+      }
       double y_lo = 0.0;
       double y_hi = 0.0;
       ResolveAFTBounds(label_, label_upper_bound_, i, &y_lo, &y_hi);
-      const double loss = AFTLossValue(dist_, scale_, y_lo, y_hi, score[i]);
-      const double w = (weights_ != nullptr) ? static_cast<double>(weights_[i]) : 1.0;
+      const double loss = AFTLossValue(dist_, scale_, y_lo, y_hi, s);
       sum_loss += w * loss;
+    }
+    if (has_nonfinite) {
+      return {std::numeric_limits<double>::quiet_NaN()};
     }
     return {sum_loss / sum_weights_};
   }
@@ -97,6 +114,8 @@ class CoxNLLMetric : public Metric {
     num_data_ = num_data;
     label_ = metadata.label();
     weights_ = metadata.weights();
+    ValidateCoxLabels(label_, metadata.label_upper_bound(), num_data_, "cox_nll");
+    ValidateSurvivalWeights(weights_, num_data_, "cox_nll");
     sort_order_.resize(static_cast<size_t>(num_data_));
     tie_first_.resize(static_cast<size_t>(num_data_));
     sorted_w_.resize(static_cast<size_t>(num_data_));
@@ -136,12 +155,23 @@ class CoxNLLMetric : public Metric {
     if (num_data_ <= 0 || sum_event_w_ <= 0.0) {
       return {0.0};
     }
+    double s_max = -std::numeric_limits<double>::infinity();
+    for (data_size_t i = 0; i < num_data_; ++i) {
+      const double s = score[i];
+      if (!std::isfinite(s)) {
+        return {std::numeric_limits<double>::quiet_NaN()};
+      }
+      if (s > s_max) {
+        s_max = s;
+      }
+    }
     std::vector<double> risk_sum(static_cast<size_t>(num_data_), 0.0);
     double running = 0.0;
     for (data_size_t r = num_data_ - 1; r >= 0; --r) {
       const data_size_t row = sort_order_[static_cast<size_t>(r)];
-      const double s = AFTClamp(score[row], -20.0, 20.0);
-      running += sorted_w_[static_cast<size_t>(r)] * std::exp(s);
+      const double shifted = score[row] - s_max;
+      const double es = (shifted < -745.0) ? 0.0 : (sorted_w_[static_cast<size_t>(r)] * std::exp(shifted));
+      running += es;
       risk_sum[static_cast<size_t>(r)] = running;
     }
     double nll = 0.0;
@@ -149,9 +179,10 @@ class CoxNLLMetric : public Metric {
       const double ev_w = sorted_event_w_[static_cast<size_t>(r)];
       if (ev_w > 0.0) {
         const data_size_t row = sort_order_[static_cast<size_t>(r)];
-        const double s = AFTClamp(score[row], -20.0, 20.0);
-        const double denom = std::max(risk_sum[static_cast<size_t>(tie_first_[static_cast<size_t>(r)])], 1e-300);
-        nll += ev_w * (std::log(denom) - s);
+        const double s = score[row];
+        const double risk = risk_sum[static_cast<size_t>(tie_first_[static_cast<size_t>(r)])];
+        const double denom = (risk > 1e-300) ? risk : 1e-300;
+        nll += ev_w * (std::log(denom) + s_max - s);
       }
     }
     return {nll / sum_event_w_};
@@ -170,12 +201,21 @@ class CoxNLLMetric : public Metric {
 };
 
 /*!
- * \brief Harrell's Concordance Index (C-index) in O(N log N) via Fenwick tree.
+ * \brief Unweighted Harrell's Concordance Index (C-index) in O(N log N) via Fenwick tree.
  *
  * Supports both signed survival labels (>0 event, <0 right-censored) and
  * label_upper_bound (y_lower == y_upper uncensored event, y_upper == +inf right-censored).
  * Automatically interprets survival_cox scores as hazard (higher = shorter survival)
  * and survival_aft / regression scores as log-time / time (higher = longer survival).
+ *
+ * Conventions:
+ * - Unweighted Harrell's concordance (Dataset case weights are not applied).
+ * - Equal-time pairs (including event and right-censored observations at the same time)
+ *   are not counted as comparable; only pairs with an event at t_i and another observation
+ *   known to survive past t_i (t_j > t_i) are compared.
+ * - Left-censored rows (y_lower == 0, finite y_upper) have unknown lower survival bound and
+ *   are excluded from both events and known-longer comparisons.
+ * - Returns 0.5 when no comparable pairs exist; returns NaN if any score is non-finite.
  */
 class CIndexMetric : public Metric {
  public:
@@ -194,8 +234,16 @@ class CIndexMetric : public Metric {
     num_data_ = num_data;
     label_ = metadata.label();
     label_upper_bound_ = metadata.label_upper_bound();
+    if (higher_score_is_higher_risk_) {
+      ValidateCoxLabels(label_, label_upper_bound_, num_data_, "c_index");
+    } else {
+      ValidateAFTLabels(label_, label_upper_bound_, num_data_, "c_index");
+    }
+    ValidateSurvivalWeights(metadata.weights(), num_data_, "c_index");
+
     time_.resize(static_cast<size_t>(num_data_));
     event_.resize(static_cast<size_t>(num_data_));
+    can_be_longer_.resize(static_cast<size_t>(num_data_));
     desc_order_.resize(static_cast<size_t>(num_data_));
 
     for (data_size_t i = 0; i < num_data_; ++i) {
@@ -203,11 +251,15 @@ class CIndexMetric : public Metric {
       double y_hi = 0.0;
       ResolveAFTBounds(label_, label_upper_bound_, i, &y_lo, &y_hi);
       const bool is_event = (y_lo > 0.0 && std::isfinite(y_hi) && y_lo == y_hi);
-      time_[static_cast<size_t>(i)] = (y_lo > 0.0) ? y_lo : (std::isfinite(y_hi) ? y_hi : 0.0);
+      // Only observations with a positive lower bound (exact, right-censored, or positive
+      // interval-censored) are known to survive past any event at t_i < y_lo.
+      const bool has_lower = (y_lo > 0.0);
+      time_[static_cast<size_t>(i)] = has_lower ? y_lo : 0.0;
       event_[static_cast<size_t>(i)] = is_event ? 1 : 0;
+      can_be_longer_[static_cast<size_t>(i)] = has_lower ? 1 : 0;
       desc_order_[static_cast<size_t>(i)] = i;
     }
-    // Sort by descending survival time so when processing an event at time t_i,
+    // Sort by descending survival lower bound so when processing an event at time t_i,
     // all observations with t_j > t_i are already inserted into the Fenwick tree.
     std::stable_sort(desc_order_.begin(), desc_order_.end(), [this](data_size_t a, data_size_t b) {
       return time_[static_cast<size_t>(a)] > time_[static_cast<size_t>(b)];
@@ -223,34 +275,48 @@ class CIndexMetric : public Metric {
         : higher_score_is_higher_risk_;
 
     // Coordinate-compress risk scores into 1..M for the Fenwick tree.
+    // Reject non-finite scores before std::sort to preserve strict weak ordering.
     std::vector<double> risk(static_cast<size_t>(num_data_));
     std::vector<double> uniq_risk(static_cast<size_t>(num_data_));
     for (data_size_t i = 0; i < num_data_; ++i) {
-      const double r = is_risk ? score[i] : -score[i];
+      const double s = score[i];
+      if (!std::isfinite(s)) {
+        return {std::numeric_limits<double>::quiet_NaN()};
+      }
+      const double r = is_risk ? s : -s;
       risk[static_cast<size_t>(i)] = r;
       uniq_risk[static_cast<size_t>(i)] = r;
     }
     std::sort(uniq_risk.begin(), uniq_risk.end());
     uniq_risk.erase(std::unique(uniq_risk.begin(), uniq_risk.end()), uniq_risk.end());
-    const int m = static_cast<int>(uniq_risk.size());
+    const size_t m = uniq_risk.size();
 
-    std::vector<int> rank(static_cast<size_t>(num_data_));
+    std::vector<size_t> rank(static_cast<size_t>(num_data_));
     for (data_size_t i = 0; i < num_data_; ++i) {
-      rank[static_cast<size_t>(i)] =
-          static_cast<int>(std::lower_bound(uniq_risk.begin(), uniq_risk.end(), risk[static_cast<size_t>(i)]) -
-                           uniq_risk.begin()) + 1;
+      const size_t rk =
+          static_cast<size_t>(std::lower_bound(uniq_risk.begin(), uniq_risk.end(), risk[static_cast<size_t>(i)]) -
+                              uniq_risk.begin()) +
+          static_cast<size_t>(1);
+      CHECK_LE(rk, m);
+      rank[static_cast<size_t>(i)] = rk;
     }
 
-    std::vector<int64_t> bit(static_cast<size_t>(m + 1), 0);
-    auto bit_add = [&](int idx, int64_t delta) {
-      for (; idx <= m; idx += idx & -idx) {
-        bit[static_cast<size_t>(idx)] += delta;
+    std::vector<int64_t> bit(m + static_cast<size_t>(1), 0);
+    auto bit_add = [&](size_t idx, int64_t delta) {
+      while (idx <= m) {
+        bit[idx] += delta;
+        const size_t step = idx & (~idx + static_cast<size_t>(1));
+        if (step > m - idx) {
+          break;
+        }
+        idx += step;
       }
     };
-    auto bit_sum = [&](int idx) -> int64_t {
+    auto bit_sum = [&](size_t idx) -> int64_t {
       int64_t s = 0;
-      for (; idx > 0; idx -= idx & -idx) {
-        s += bit[static_cast<size_t>(idx)];
+      while (idx > 0) {
+        s += bit[idx];
+        idx -= idx & (~idx + static_cast<size_t>(1));
       }
       return s;
     };
@@ -273,19 +339,21 @@ class CIndexMetric : public Metric {
         if (event_[static_cast<size_t>(i)] == 0) {
           continue;
         }
-        const int rk = rank[static_cast<size_t>(i)];
-        const int64_t strictly_lower_risk = bit_sum(rk - 1);
+        const size_t rk = rank[static_cast<size_t>(i)];
+        const int64_t strictly_lower_risk = bit_sum(rk - static_cast<size_t>(1));
         const int64_t le_risk = bit_sum(rk);
         const int64_t equal_risk = le_risk - strictly_lower_risk;
         comparable += static_cast<double>(inserted);
         concordant += static_cast<double>(strictly_lower_risk);
         tied_risk += static_cast<double>(equal_risk);
       }
-      // Insert all observations at cur_t into the Fenwick tree for later (smaller-time) events.
+      // Insert observations with a positive lower bound into the Fenwick tree for smaller-time events.
       for (data_size_t k = idx; k < end; ++k) {
         const data_size_t i = desc_order_[static_cast<size_t>(k)];
-        bit_add(rank[static_cast<size_t>(i)], 1);
-        ++inserted;
+        if (can_be_longer_[static_cast<size_t>(i)] != 0) {
+          bit_add(rank[static_cast<size_t>(i)], 1);
+          ++inserted;
+        }
       }
       idx = end;
     }
@@ -299,6 +367,7 @@ class CIndexMetric : public Metric {
   bool higher_score_is_higher_risk_ = false;
   std::vector<double> time_;
   std::vector<uint8_t> event_;
+  std::vector<uint8_t> can_be_longer_;
   std::vector<data_size_t> desc_order_;
   std::vector<std::string> name_;
 };

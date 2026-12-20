@@ -72,6 +72,7 @@ class CUDASurvivalCoxLoss : public CUDAObjectiveInterface<SurvivalCoxLoss> {
   CUDAVector<double> cuda_sorted_w_;
   CUDAVector<double> cuda_sorted_event_w_;
 
+  mutable CUDAVector<double> cuda_s_max_;
   mutable CUDAVector<double> cuda_exp_s_;
   mutable CUDAVector<double> cuda_rev_exp_s_;
   mutable CUDAVector<double> cuda_rev_risk_sum_;

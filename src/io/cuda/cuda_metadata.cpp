@@ -12,6 +12,33 @@
 
 namespace Falcata {
 
+namespace {
+
+class ScopedCUDAMetadataDevice {
+ public:
+  explicit ScopedCUDAMetadataDevice(int target_device) : prev_device_(-1), switched_(false) {
+    int cur_device = -1;
+    if (cudaGetDevice(&cur_device) == cudaSuccess && cur_device != target_device) {
+      prev_device_ = cur_device;
+      SetCUDADevice(target_device, __FILE__, __LINE__);
+      switched_ = true;
+    } else if (cur_device < 0) {
+      SetCUDADevice(target_device, __FILE__, __LINE__);
+    }
+  }
+  ~ScopedCUDAMetadataDevice() noexcept {
+    if (switched_ && prev_device_ >= 0) {
+      (void)cudaSetDevice(prev_device_);
+    }
+  }
+
+ private:
+  int prev_device_;
+  bool switched_;
+};
+
+}  // namespace
+
 CUDAMetadata::CUDAMetadata(const int gpu_device_id)
   : gpu_device_id_(gpu_device_id >= 0 ? gpu_device_id : 0) {
   SetCUDADevice(gpu_device_id_, __FILE__, __LINE__);
@@ -26,6 +53,7 @@ void CUDAMetadata::Init(const std::vector<label_t>& label,
                         const std::vector<double>& /*init_score*/,
                         const std::vector<data_size_t>& positions,
                         const std::vector<label_t>& label_upper_bound) {
+  ScopedCUDAMetadataDevice guard(gpu_device_id_);
   if (label.size() == 0) {
     cuda_label_.Clear();
   } else {
@@ -56,10 +84,12 @@ void CUDAMetadata::Init(const std::vector<label_t>& label,
 }
 
 void CUDAMetadata::SetLabel(const label_t* label, data_size_t len) {
+  ScopedCUDAMetadataDevice guard(gpu_device_id_);
   cuda_label_.InitFromHostMemory(label, static_cast<size_t>(len));
 }
 
 void CUDAMetadata::SetLabelUpperBound(const label_t* label_upper_bound, data_size_t len) {
+  ScopedCUDAMetadataDevice guard(gpu_device_id_);
   if (label_upper_bound == nullptr || len == 0) {
     cuda_label_upper_bound_.Clear();
     return;
@@ -68,6 +98,7 @@ void CUDAMetadata::SetLabelUpperBound(const label_t* label_upper_bound, data_siz
 }
 
 void CUDAMetadata::SetWeights(const label_t* weights, data_size_t len) {
+  ScopedCUDAMetadataDevice guard(gpu_device_id_);
   if (weights == nullptr || len == 0) {
     // no weights: a null device pointer is how the CUDA objectives and metrics tell unweighted data
     cuda_weights_.Clear();
@@ -77,6 +108,7 @@ void CUDAMetadata::SetWeights(const label_t* weights, data_size_t len) {
 }
 
 void CUDAMetadata::SetQuery(const data_size_t* query_boundaries, const label_t* query_weights, data_size_t num_queries) {
+  ScopedCUDAMetadataDevice guard(gpu_device_id_);
   if (num_queries == 0 && query_boundaries == nullptr) {
     cuda_query_boundaries_.Clear();
   } else {
@@ -88,6 +120,7 @@ void CUDAMetadata::SetQuery(const data_size_t* query_boundaries, const label_t* 
 }
 
 void CUDAMetadata::SetPosition(const data_size_t* positions, data_size_t len) {
+  ScopedCUDAMetadataDevice guard(gpu_device_id_);
   if (positions == nullptr || len == 0) {
     cuda_positions_.Clear();
     return;

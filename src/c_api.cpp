@@ -411,7 +411,8 @@ void Booster::ResetConfig(const char* parameters) {
     static const char* const kObjectiveParameters[] = {
         "objective_seed", "is_unbalance", "scale_pos_weight", "sigmoid", "focal_gamma", "focal_alpha",
         "boost_from_average", "reg_sqrt", "alpha", "fair_c", "poisson_max_delta_step", "tweedie_variance_power",
-        "lambdarank_truncation_level", "lambdarank_norm", "label_gain", "lambdarank_position_bias_regularization"};
+        "lambdarank_truncation_level", "lambdarank_norm", "label_gain", "lambdarank_position_bias_regularization",
+        "aft_loss_distribution", "aft_loss_distribution_scale"};
     static const char* const kMetricParameters[] = {"eval_at", "multi_error_top_k", "auc_mu_weights"};
     // a model-loaded booster has no objective or metrics to rebuild: its parameter resets only update config_
     const bool rebuild_objective =
@@ -487,6 +488,12 @@ void Booster::AddValidData(const Dataset* valid_data) {
   valid_data_.push_back(valid_data);
   valid_data_field_versions_.push_back(valid_data->field_version());
   valid_metrics_.push_back(std::move(metrics));
+}
+
+std::vector<double> Booster::GetEvalAt(int data_idx) {
+  UNIQUE_LOCK(mutex_)
+  RebuildObjectiveIfTrainFieldsChanged();
+  return boosting_->GetEvalAt(data_idx);
 }
 
 bool Booster::TrainOneIter() {
@@ -1741,8 +1748,7 @@ int FLC_BoosterGetEval(BoosterHandle handle,
                         double* out_results) {
   API_BEGIN();
   Booster* ref_booster = reinterpret_cast<Booster*>(handle);
-  auto boosting = ref_booster->GetBoosting();
-  auto result_buf = boosting->GetEvalAt(data_idx);
+  auto result_buf = ref_booster->GetEvalAt(data_idx);
   *out_len = static_cast<int>(result_buf.size());
   for (size_t i = 0; i < result_buf.size(); ++i) {
     (out_results)[i] = static_cast<double>(result_buf[i]);

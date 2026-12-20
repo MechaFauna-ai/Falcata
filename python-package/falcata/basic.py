@@ -2665,6 +2665,7 @@ class Dataset:
         self.group = group
         self.position = position
         self.label_upper_bound = label_upper_bound
+        self._label_upper_bound_cleared = False
         self.init_score = init_score
         self.feature_name: _FALCATA_FeatureNameConfiguration = feature_name
         self.categorical_feature: _FALCATA_CategoricalFeatureConfiguration = categorical_feature
@@ -3646,6 +3647,8 @@ class Dataset:
                         self.set_position(self.position)
                     if self.label_upper_bound is not None:
                         self.set_label_upper_bound(self.label_upper_bound)
+                    elif self._label_upper_bound_cleared:
+                        self.set_field("label_upper_bound", None)
                     # Weights queued via set_weight() before construction were
                     # silently dropped on the subset path: group and position
                     # are re-applied here but weight never was (the fresh-
@@ -3694,6 +3697,7 @@ class Dataset:
         init_score: Optional[_FALCATA_InitScoreType] = None,
         params: Optional[Dict[str, Any]] = None,
         position: Optional[_FALCATA_PositionType] = None,
+        label_upper_bound: Optional[_FALCATA_LabelType] = None,
     ) -> "Dataset":
         """Create validation data align with current Dataset.
 
@@ -3718,6 +3722,8 @@ class Dataset:
             Other parameters for validation Dataset.
         position : numpy 1-D array, pandas Series or None, optional (default=None)
             Position of items used in unbiased learning-to-rank task.
+        label_upper_bound : list, numpy 1-D array, pandas Series or None, optional (default=None)
+            Optional upper label bounds for right-, left-, or interval-censored ``survival_aft`` data.
 
         Returns
         -------
@@ -3731,6 +3737,7 @@ class Dataset:
             weight=weight,
             group=group,
             position=position,
+            label_upper_bound=label_upper_bound,
             init_score=init_score,
             params=params,
             free_raw_data=self.free_raw_data,
@@ -4275,6 +4282,7 @@ class Dataset:
     ) -> "Dataset":
         """Set upper label bounds of Dataset (used for censored survival_aft)."""
         self.label_upper_bound = label_upper_bound
+        self._label_upper_bound_cleared = label_upper_bound is None
         if self._handle is not None:
             if label_upper_bound is None:
                 self.set_field("label_upper_bound", None)
@@ -4283,6 +4291,20 @@ class Dataset:
                 self.set_field("label_upper_bound", arr)
                 self.label_upper_bound = self.get_field("label_upper_bound")
         return self
+
+    def get_label_upper_bound(self) -> Optional[np.ndarray]:
+        """Get upper label bounds of Dataset (used for censored survival_aft).
+
+        Returns
+        -------
+        label_upper_bound : numpy 1-D array or None
+            Upper label bounds of the Dataset, or None if unset.
+        """
+        if self._handle is not None:
+            self.label_upper_bound = self.get_field("label_upper_bound")
+        if self.label_upper_bound is None:
+            return None
+        return np.asarray(self.label_upper_bound, dtype=np.float32)
 
     def get_feature_name(self) -> List[str]:
         """Get the names of columns (features) in the Dataset.
@@ -8708,7 +8730,8 @@ class Booster:
                     )
                 self.__name_inner_eval = [string_buffers[i].value.decode("utf-8") for i in range(self.__num_inner_eval)]
                 self.__higher_better_inner_eval = [
-                    name.startswith(("auc", "ndcg@", "map@", "average_precision")) for name in self.__name_inner_eval
+                    name.startswith(("auc", "ndcg@", "map@", "average_precision", "c_index"))
+                    for name in self.__name_inner_eval
                 ]
 
 

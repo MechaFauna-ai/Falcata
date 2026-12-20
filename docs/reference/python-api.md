@@ -42,6 +42,7 @@ Dataset(
 | `save_binary(filename)` | Save binned dataset to a LightGBM-compatible binary `.dataset` cache. |
 | `free_device_data()` | Release cached CUDA device-side bin buffers owned by this `Dataset`. |
 | `set_label(label)` / `get_label()` | Set or retrieve target labels (1-D or 2-D for `multi_regression`). |
+| `set_label_upper_bound(label_upper_bound)` / `get_label_upper_bound()` | Set or retrieve upper survival bounds (float32, preserving `+inf`) for censored `survival_aft`. Pass `None` to clear. |
 | `set_weight(weight)` / `get_weight()` | Set or retrieve per-row sample weights. |
 | `set_init_score(init_score)` / `get_init_score()` | Set or retrieve base margin scores. |
 | `set_group(group)` / `get_group()` | Set or retrieve query group sizes (for ranking). |

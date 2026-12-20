@@ -541,6 +541,10 @@ void GBDT::SetRowMult(const uint8_t* row_mult, data_size_t num_data) {
   if (vector_leaf_mode_) {
     Log::Fatal("row_mult is not supported with tree_mode=vector_leaf");
   }
+  if (row_mult != nullptr && objective_function_ != nullptr &&
+      std::string(objective_function_->GetName()) == std::string("survival_cox")) {
+    Log::Fatal("row_mult is not supported with objective=survival_cox (partial-likelihood risk sets depend on active rows)");
+  }
   if (row_mult != nullptr && objective_function_ != nullptr && objective_function_->IsRenewTreeOutput()) {
     bool has_gt1 = false;
     InspectRowMultCPU(row_mult, num_data, nullptr, nullptr, &has_gt1);
@@ -1801,6 +1805,11 @@ void GBDT::ResetTrainingData(const Dataset* train_data, const ObjectiveFunction*
     CHECK_EQ(num_tree_per_iteration_, objective_function->NumModelPerIteration());
     if (objective_function->IsRenewTreeOutput() && !config_->monotone_constraints.empty()) {
       Log::Fatal("Cannot use ``monotone_constraints`` in %s objective, please disable it.", objective_function->GetName());
+    }
+    if (train_data == train_data_ &&
+        std::string(objective_function->GetName()) == std::string("survival_cox") &&
+        data_sample_strategy_ != nullptr && data_sample_strategy_->HasRowMult()) {
+      Log::Fatal("Cannot switch to objective 'survival_cox' while row_mult is active; clear row_mult first");
     }
     if (train_data == train_data_ && objective_function->IsRenewTreeOutput() &&
         data_sample_strategy_ != nullptr && data_sample_strategy_->RowMultHasGt1()) {
