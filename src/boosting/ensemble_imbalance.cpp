@@ -4,6 +4,8 @@
  */
 #include "ensemble_imbalance.hpp"
 
+#include <Falcata/bin.h>
+#include <Falcata/dataset.h>
 #include <Falcata/utils/log.h>
 #include <Falcata/utils/openmp_wrapper.h>
 
@@ -11,6 +13,8 @@
 #include <cinttypes>
 #include <cmath>
 #include <limits>
+#include <memory>
+#include <numeric>
 #include <sstream>
 #include <string>
 #include <utility>
@@ -86,6 +90,7 @@ struct Family {
   int num_boost_round;        // -1: ensemble default
   int early_stopping_rounds;  // -1: ensemble default
   const char* target_transform = "";
+  bool sparse_pruned = false;
 };
 
 std::vector<Param> Concat(std::vector<Param> a, const std::vector<Param>& b) {
@@ -443,12 +448,15 @@ std::vector<Family> StandardFamilies(const std::string& task, const std::string&
   return f;
 }
 
-std::vector<Family> ImbalancedFamilies(const std::string& preset) {
+std::vector<Family> ImbalancedFamilies(const std::string& preset,
+                                       int default_num_boost_round = 500,
+                                       int default_early_stopping_rounds = 50) {
   const bool standard = preset == "standard" || preset == "automl";
   const bool automl = preset == "automl";
   if (preset != "fast" && !standard) {
     Log::Fatal("Unknown imbalanced ensemble preset '%s' (expected fast, standard or automl)", preset.c_str());
   }
+  const int shallow_rounds = (default_num_boost_round == 500 && default_early_stopping_rounds > 0) ? 1000 : -1;
   constexpr double kAuto = -1.0;
   const auto rus = RowMultPolicy::kBalancedRUS;
   const auto rus_dyn = RowMultPolicy::kBalancedRUSDynamic;
@@ -485,6 +493,18 @@ std::vector<Family> ImbalancedFamilies(const std::string& preset) {
                  all, 1.0, true, false, -1, -1});
     f.push_back({"gbdt_is_unbalance", Concat(GbdtBalanced(), {Bool("is_unbalance", true)}), all, 1.0, false, false, -1,
                  -1});
+    // Regularized shallow (depth-3 / depth-2) imbalanced GBDT families: resist overfitting on noisy
+    // high-dimensional rare-positive tables (e.g. kddcup09_appetency, APSFailure).
+    f.push_back({"gbdt_imb_shallow_reg",
+                 {Str("boosting", "gbdt"), Int("max_depth", 3), Int("num_leaves", 7), Num("learning_rate", 0.04),
+                  Int("min_data_in_leaf", 50), Num("min_sum_hessian_in_leaf", 1e-4), Num("feature_fraction", 0.35),
+                  Num("lambda_l1", 1.0), Num("lambda_l2", 15.0), Num("bagging_fraction", 0.80), Int("bagging_freq", 1)},
+                 all, 1.0, false, false, shallow_rounds, -1});
+    f.push_back({"gbdt_imb_d2_reg",
+                 {Str("boosting", "gbdt"), Int("max_depth", 2), Int("num_leaves", 4), Num("learning_rate", 0.05),
+                  Int("min_data_in_leaf", 60), Num("min_sum_hessian_in_leaf", 1e-4), Num("feature_fraction", 0.30),
+                  Num("lambda_l1", 2.0), Num("lambda_l2", 20.0), Num("bagging_fraction", 0.75), Int("bagging_freq", 1)},
+                 all, 1.0, false, false, shallow_rounds, -1});
   }
   if (automl) {
     f.push_back({"gbdt_deep_rus",
@@ -662,6 +682,9 @@ std::string SerializeFamiliesJSON(const std::vector<Family>& fams) {
     if (fam.target_transform != nullptr && fam.target_transform[0] != '\0') {
       os << ",\"target_transform\":\"" << fam.target_transform << "\"";
     }
+    if (fam.sparse_pruned) {
+      os << ",\"sparse_pruned\":true";
+    }
     os << "}";
   }
   os << "]";
@@ -691,7 +714,7 @@ std::string DiverseEnsembleFamiliesAdaptiveJSON(const std::string& task,
     if (task != "binary") {
       Log::Fatal("DiverseEnsembleFamiliesJSON: include_imbalanced=true requires task='binary'");
     }
-    std::vector<Family> imb = ImbalancedFamilies(preset);
+    std::vector<Family> imb = ImbalancedFamilies(preset, default_num_boost_round, default_early_stopping_rounds);
     fams.insert(fams.end(), imb.begin(), imb.end());
   }
   ApplySmallNScaling(&fams, n_rows, nfold, min_class_count, default_num_boost_round, default_early_stopping_rounds);
@@ -744,6 +767,218 @@ int ComputeEnsembleAutoNFold(const std::string& preset, int64_t n_rows, int64_t 
     target = static_cast<int>(n_rows);
   }
   return target;
+}
+
+int ComputeEnsembleAutoNRepeats(const std::string& preset, int64_t n_rows, int nfold) {
+  if (preset != "fast" && preset != "standard" && preset != "automl") {
+    Log::Fatal("ComputeEnsembleAutoNRepeats: unknown preset '%s' (expected fast, standard or automl)",
+               preset.c_str());
+  }
+  if (n_rows < 2) {
+    Log::Fatal("ComputeEnsembleAutoNRepeats: n_rows must be >= 2, got %" PRId64, n_rows);
+  }
+  if (nfold < 2) {
+    Log::Fatal("ComputeEnsembleAutoNRepeats: nfold must be >= 2, got %d", nfold);
+  }
+  if (preset == "fast" || n_rows < static_cast<int64_t>(nfold) * 2) {
+    return 1;
+  }
+  if (n_rows <= 1000) {
+    return 3;
+  }
+  if (n_rows <= 3000) {
+    return 2;
+  }
+  return 1;
+}
+
+void ComputeSparseFeatureMask(const Dataset* ds,
+                              double max_missing_rate,
+                              int min_keep_features,
+                              int feature_limit,
+                              uint8_t* out_mask,
+                              int* out_num_pruned,
+                              double* out_pruned_ratio) {
+  CHECK_NOTNULL(ds);
+  CHECK_NOTNULL(out_mask);
+  if (!std::isfinite(max_missing_rate) || max_missing_rate <= 0.0 || max_missing_rate > 1.0) {
+    Log::Fatal("ComputeSparseFeatureMask: max_missing_rate must be finite and in (0, 1], got %g", max_missing_rate);
+  }
+  if (min_keep_features < 0) {
+    Log::Fatal("ComputeSparseFeatureMask: min_keep_features must be >= 0, got %d", min_keep_features);
+  }
+  if (feature_limit < 0) {
+    Log::Fatal("ComputeSparseFeatureMask: feature_limit must be >= 0, got %d", feature_limit);
+  }
+  const int n_total = ds->num_total_features();
+  const data_size_t num_data = ds->num_data();
+  for (int f = 0; f < n_total; ++f) {
+    out_mask[f] = 1u;
+  }
+  const int limit = (feature_limit > 0 && feature_limit < n_total) ? feature_limit : n_total;
+  if (limit <= 0 || num_data <= 0) {
+    if (out_num_pruned != nullptr) *out_num_pruned = 0;
+    if (out_pruned_ratio != nullptr) *out_pruned_ratio = 0.0;
+    return;
+  }
+
+  std::vector<double> missing_rates(static_cast<size_t>(limit), 0.0);
+  std::vector<uint8_t> is_trivial(static_cast<size_t>(limit), 0u);
+  std::vector<uint8_t> is_active(static_cast<size_t>(limit), 0u);
+  const int nthreads = (limit >= 16 && num_data >= 256) ? std::max(1, OMP_NUM_THREADS()) : 1;
+
+  OMP_INIT_EX();
+  #pragma omp parallel for num_threads(nthreads) schedule(dynamic, 4)
+  for (int f = 0; f < limit; ++f) {
+    OMP_LOOP_EX_BEGIN();
+    const int inner_f = ds->InnerFeatureIndex(f);
+    if (inner_f < 0) {
+      is_trivial[static_cast<size_t>(f)] = 1u;
+      missing_rates[static_cast<size_t>(f)] = 2.0;
+      continue;
+    }
+    const BinMapper* mapper = ds->FeatureBinMapper(inner_f);
+    if (mapper == nullptr || mapper->is_trivial() || mapper->num_bin() <= 1) {
+      is_trivial[static_cast<size_t>(f)] = 1u;
+      missing_rates[static_cast<size_t>(f)] = 2.0;
+      continue;
+    }
+    is_active[static_cast<size_t>(f)] = 1u;
+    const MissingType mtype = mapper->missing_type();
+    const bool has_missing_bin = (mtype == MissingType::NaN || mtype == MissingType::Zero);
+    uint32_t missing_bin = 0u;
+    if (mtype == MissingType::NaN) {
+      missing_bin =
+          (mapper->bin_type() == BinType::CategoricalBin) ? 0u : static_cast<uint32_t>(mapper->num_bin() - 1);
+    } else if (mtype == MissingType::Zero) {
+      missing_bin = mapper->GetDefaultBin();
+    }
+    // Always verify actual bin variation on the constructed Dataset (handles subsets with shared parent
+    // BinMappers as well as non-zero constants when feature_pre_filter=false). Early-exits on the first
+    // differing bin whenever no missing bin needs counting.
+    std::unique_ptr<BinIterator> it(ds->FeatureIterator(inner_f));
+    it->Reset(0);
+    const uint32_t first_bin = it->Get(0);
+    bool all_same = true;
+    int64_t miss_cnt = (has_missing_bin && first_bin == missing_bin) ? 1 : 0;
+    for (data_size_t i = 1; i < num_data; ++i) {
+      const uint32_t b = it->Get(i);
+      if (b != first_bin) {
+        all_same = false;
+        if (!has_missing_bin) {
+          break;
+        }
+      }
+      if (has_missing_bin && b == missing_bin) {
+        ++miss_cnt;
+      }
+    }
+    if (all_same) {
+      is_trivial[static_cast<size_t>(f)] = 1u;
+      missing_rates[static_cast<size_t>(f)] = 2.0;
+    } else {
+      missing_rates[static_cast<size_t>(f)] =
+          has_missing_bin ? (static_cast<double>(miss_cnt) / static_cast<double>(num_data)) : 0.0;
+    }
+    OMP_LOOP_EX_END();
+  }
+  OMP_THROW_EX();
+
+  int kept = 0;
+  for (int f = 0; f < limit; ++f) {
+    if (is_trivial[static_cast<size_t>(f)] != 0u || missing_rates[static_cast<size_t>(f)] >= max_missing_rate) {
+      out_mask[f] = 0u;
+    } else {
+      out_mask[f] = 1u;
+      ++kept;
+    }
+  }
+
+  const int target_keep = std::min(min_keep_features, limit);
+  if (kept < target_keep) {
+    std::vector<int> order(static_cast<size_t>(limit));
+    std::iota(order.begin(), order.end(), 0);
+    std::stable_sort(order.begin(), order.end(), [&](int a, int b) {
+      if (is_trivial[static_cast<size_t>(a)] != is_trivial[static_cast<size_t>(b)]) {
+        return is_trivial[static_cast<size_t>(a)] < is_trivial[static_cast<size_t>(b)];
+      }
+      return missing_rates[static_cast<size_t>(a)] < missing_rates[static_cast<size_t>(b)];
+    });
+    for (int idx = 0; idx < limit && kept < target_keep; ++idx) {
+      const int f = order[static_cast<size_t>(idx)];
+      if (out_mask[f] == 0u) {
+        out_mask[f] = 1u;
+        ++kept;
+      }
+    }
+  }
+
+  // Count newly pruned active features (excluding columns already dropped by Dataset feature_pre_filter).
+  int active_total = 0;
+  int active_pruned = 0;
+  for (int f = 0; f < limit; ++f) {
+    if (is_active[static_cast<size_t>(f)] != 0u) {
+      ++active_total;
+      if (out_mask[f] == 0u) {
+        ++active_pruned;
+      }
+    }
+  }
+  if (out_num_pruned != nullptr) *out_num_pruned = active_pruned;
+  if (out_pruned_ratio != nullptr) {
+    *out_pruned_ratio = (active_total > 0) ? (static_cast<double>(active_pruned) / static_cast<double>(active_total))
+                                           : 0.0;
+  }
+}
+
+std::string SparsePrunedFamiliesJSON(const std::string& task,
+                                     const std::string& preset,
+                                     bool include_imbalanced,
+                                     int64_t n_rows,
+                                     int nfold,
+                                     int64_t min_class_count,
+                                     int default_num_boost_round,
+                                     int default_early_stopping_rounds) {
+  if (task != "binary" && task != "regression" && task != "multiclass") {
+    Log::Fatal("SparsePrunedFamiliesJSON: unknown task '%s' (expected binary, regression or multiclass)", task.c_str());
+  }
+  if (preset != "fast" && preset != "standard" && preset != "automl") {
+    Log::Fatal("SparsePrunedFamiliesJSON: unknown preset '%s' (expected fast, standard or automl)", preset.c_str());
+  }
+  if (n_rows < 0) {
+    Log::Fatal("SparsePrunedFamiliesJSON: n_rows must be >= 0, got %" PRId64, n_rows);
+  }
+  if (default_num_boost_round <= 0) {
+    Log::Fatal("SparsePrunedFamiliesJSON: default_num_boost_round must be > 0, got %d", default_num_boost_round);
+  }
+  if (include_imbalanced && task != "binary") {
+    Log::Fatal("SparsePrunedFamiliesJSON: include_imbalanced=true requires task='binary'");
+  }
+  const bool expand = (default_num_boost_round == 500 && default_early_stopping_rounds > 0);
+  const int rounds = expand ? 1000 : -1;
+  const auto all = RowMultPolicy::kAll;
+  std::vector<Family> f;
+  f.push_back({"gbdt_sparse_pruned",
+               {Str("boosting", "gbdt"), Int("max_depth", 4), Int("num_leaves", 15), Num("learning_rate", 0.05),
+                Int("min_data_in_leaf", 25), Num("min_sum_hessian_in_leaf", 1e-4), Num("feature_fraction", 0.60),
+                Num("lambda_l1", 0.5), Num("lambda_l2", 5.0), Num("bagging_fraction", 0.80), Int("bagging_freq", 1)},
+               all, 1.0, false, false, rounds, -1, "", true});
+  if (include_imbalanced) {
+    f.push_back({"gbdt_imb_sparse_reg",
+                 {Str("boosting", "gbdt"), Int("max_depth", 3), Int("num_leaves", 7), Num("learning_rate", 0.05),
+                  Int("min_data_in_leaf", 40), Num("min_sum_hessian_in_leaf", 1e-4), Num("feature_fraction", 0.50),
+                  Num("lambda_l1", 1.0), Num("lambda_l2", 10.0), Num("bagging_fraction", 0.80), Int("bagging_freq", 1)},
+                 all, 1.0, false, false, rounds, -1, "", true});
+  }
+  // Scale min_data_in_leaf on small-N tables without appending a duplicate gbdt_small_n_fine family.
+  if (n_rows > 0 && nfold >= 2) {
+    const size_t n_before = f.size();
+    ApplySmallNScaling(&f, n_rows, nfold, min_class_count, default_num_boost_round, default_early_stopping_rounds);
+    if (f.size() > n_before) {
+      f.resize(n_before);
+    }
+  }
+  return SerializeFamiliesJSON(f);
 }
 
 std::string DiverseEnsembleFamiliesJSON(const std::string& task,

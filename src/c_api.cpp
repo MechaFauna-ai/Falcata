@@ -2880,6 +2880,99 @@ int FLC_EnsembleAutoNFold(const char* preset,
   API_END();
 }
 
+int FLC_EnsembleAutoNRepeats(const char* preset,
+                             int64_t n_rows,
+                             int nfold,
+                             int* out_n_repeats) {
+  API_BEGIN();
+  CHECK_NOTNULL(preset);
+  CHECK_NOTNULL(out_n_repeats);
+  *out_n_repeats = Falcata::ComputeEnsembleAutoNRepeats(preset, n_rows, nfold);
+  API_END();
+}
+
+int FLC_EnsembleRepeatedFoldIds(int64_t num_data,
+                                int32_t nfold,
+                                int32_t n_repeats,
+                                int mode,
+                                uint64_t seed,
+                                const double* labels,
+                                const int64_t* groups,
+                                int32_t* out_fold_ids) {
+  API_BEGIN();
+  CHECK_NOTNULL(out_fold_ids);
+  if (n_repeats < 1 || n_repeats > 100) {
+    Log::Fatal("FLC_EnsembleRepeatedFoldIds: n_repeats (%d) must be in [1, 100]", n_repeats);
+  }
+  if (nfold < 2) {
+    Log::Fatal("FLC_EnsembleRepeatedFoldIds: nfold (%d) must be >= 2", nfold);
+  }
+  if (num_data < static_cast<int64_t>(nfold)) {
+    Log::Fatal("FLC_EnsembleRepeatedFoldIds: num_data (%" PRId64 ") must be >= nfold (%d)", num_data, nfold);
+  }
+  if (mode < 0 || mode > 2) {
+    Log::Fatal("FLC_EnsembleRepeatedFoldIds: invalid mode %d (expected 0=KFold, 1=Stratified, 2=Group)", mode);
+  }
+  if (mode == 1 && labels == nullptr) {
+    Log::Fatal("FLC_EnsembleRepeatedFoldIds: mode=1 (Stratified) requires non-NULL labels");
+  }
+  if (mode == 2 && groups == nullptr) {
+    Log::Fatal("FLC_EnsembleRepeatedFoldIds: mode=2 (Group) requires non-NULL groups");
+  }
+  const uint64_t max_elems =
+      static_cast<uint64_t>(std::numeric_limits<size_t>::max()) / sizeof(int32_t);
+  if (static_cast<uint64_t>(num_data) > max_elems / static_cast<uint64_t>(n_repeats)) {
+    Log::Fatal("FLC_EnsembleRepeatedFoldIds: output size n_repeats (%d) * num_data (%" PRId64 ") overflows",
+               n_repeats, num_data);
+  }
+  for (int32_t r = 0; r < n_repeats; ++r) {
+    const uint64_t r_seed = seed + static_cast<uint64_t>(r) * 7919ULL;
+    int32_t* dst = out_fold_ids + static_cast<size_t>(r) * static_cast<size_t>(num_data);
+    Falcata::BuildFoldIds(num_data, nfold, mode, /*shuffle=*/1, r_seed, labels, groups, dst);
+  }
+  API_END();
+}
+
+int FLC_EnsembleSparseFeatureMask(DatasetHandle handle,
+                                  double max_missing_rate,
+                                  int min_keep_features,
+                                  int feature_limit,
+                                  uint8_t* out_mask,
+                                  int* out_num_pruned,
+                                  double* out_pruned_ratio) {
+  API_BEGIN();
+  CHECK_NOTNULL(handle);
+  const Dataset* ds = reinterpret_cast<const Dataset*>(handle);
+  Falcata::ComputeSparseFeatureMask(ds, max_missing_rate, min_keep_features, feature_limit,
+                                    out_mask, out_num_pruned, out_pruned_ratio);
+  API_END();
+}
+
+int FLC_EnsembleSparsePrunedFamilies(const char* task,
+                                     const char* preset,
+                                     int include_imbalanced,
+                                     int64_t n_rows,
+                                     int nfold,
+                                     int64_t min_class_count,
+                                     int default_num_boost_round,
+                                     int default_early_stopping_rounds,
+                                     int64_t buffer_len,
+                                     int64_t* out_len,
+                                     char* out_str) {
+  API_BEGIN();
+  CHECK_NOTNULL(task);
+  CHECK_NOTNULL(preset);
+  CHECK_NOTNULL(out_len);
+  const std::string json = Falcata::SparsePrunedFamiliesJSON(
+      task, preset, include_imbalanced != 0, n_rows, nfold, min_class_count,
+      default_num_boost_round, default_early_stopping_rounds);
+  *out_len = static_cast<int64_t>(json.size()) + 1;
+  if (*out_len <= buffer_len && out_str != nullptr) {
+    std::memcpy(out_str, json.c_str(), static_cast<size_t>(*out_len));
+  }
+  API_END();
+}
+
 int FLC_RegressionTargetProfile(const float* y,
                                 int64_t n_rows,
                                 double* out_y_min,

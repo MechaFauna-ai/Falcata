@@ -17,6 +17,8 @@
 
 namespace Falcata {
 
+class Dataset;
+
 /*! \brief Mild data-adaptive minority:majority target, ``min(0.5, max(0.05, 5 * minority_rate))``.
  *
  * Shared by ``BalancedRUS(ratio="auto")`` and ``BalancedROS(ratio="auto")`` so severely skewed data keeps
@@ -334,6 +336,36 @@ int ComputeEnsembleAutoMaxBin(int64_t n_rows, int n_features, bool is_cuda = fal
  * \brief Resolve ``nfold="auto"`` for a diverse ensemble given preset, row count, and rarest class count.
  */
 int ComputeEnsembleAutoNFold(const std::string& preset, int64_t n_rows, int64_t min_class_count);
+
+/*!
+ * \brief Resolve ``n_repeats="auto"`` for small-N repeated CV bagging given preset, row count, and fold count.
+ */
+int ComputeEnsembleAutoNRepeats(const std::string& preset, int64_t n_rows, int nfold);
+
+/*!
+ * \brief Compute a native binary keep mask (1=keep, 0=prune) over Dataset features, dropping trivial/constant
+ *        columns and columns with missing rate ``>= max_missing_rate`` while guaranteeing at least
+ *        ``min(min_keep_features, limit)`` kept features.
+ */
+void ComputeSparseFeatureMask(const Dataset* ds,
+                              double max_missing_rate,
+                              int min_keep_features,
+                              int feature_limit,
+                              uint8_t* out_mask,
+                              int* out_num_pruned,
+                              double* out_pruned_ratio);
+
+/*!
+ * \brief Native C++ JSON catalog of family-masked sparse-pruned GBDT families.
+ */
+std::string SparsePrunedFamiliesJSON(const std::string& task,
+                                     const std::string& preset,
+                                     bool include_imbalanced,
+                                     int64_t n_rows,
+                                     int nfold,
+                                     int64_t min_class_count,
+                                     int default_num_boost_round,
+                                     int default_early_stopping_rounds);
 
 /*! \brief Skewness & positivity profile of a continuous regression target. */
 struct RegressionTargetProfile {

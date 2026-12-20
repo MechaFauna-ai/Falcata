@@ -2964,6 +2964,103 @@ FALCATA_C_EXPORT int FLC_EnsembleAutoNFold(const char* preset,
                                            int* out_nfold);
 
 /*!
+ * \brief Resolve ``n_repeats="auto"`` for small-N repeated CV bagging.
+ *
+ * Returns ``3`` for ``standard``/``automl`` presets when ``n_rows <= 1000``, ``2`` when
+ * ``1000 < n_rows <= 3000``, and ``1`` otherwise (or when ``preset == "fast"`` or ``n_rows < 2 * nfold``).
+ *
+ * \param preset Ensemble preset name (``"fast"``, ``"standard"``, or ``"automl"``).
+ * \param n_rows Number of training rows (must be ``>= 2``).
+ * \param nfold Number of cross-validation folds (must be ``>= 2``).
+ * \param[out] out_n_repeats Resolved number of CV repeats.
+ * \return 0 when succeed, -1 when failure happens.
+ */
+FALCATA_C_EXPORT int FLC_EnsembleAutoNRepeats(const char* preset,
+                                              int64_t n_rows,
+                                              int nfold,
+                                              int* out_n_repeats);
+
+/*!
+ * \brief Build ``n_repeats`` deterministic cross-validation fold-ID arrays in one native C++ call.
+ *
+ * Repeat ``r`` in ``[0, n_repeats)`` uses seed ``seed + r * 7919`` and writes ``num_data`` fold IDs
+ * in ``[0, nfold)`` to row ``r`` of the contiguous ``(n_repeats, num_data)`` output buffer. Repeat 0
+ * is bit-identical to ``FLC_BuildFoldIds(..., shuffle=1, seed=seed)``.
+ *
+ * \param num_data Number of rows (must be ``>= nfold``).
+ * \param nfold Number of folds (must be ``>= 2``).
+ * \param n_repeats Number of repeats (must be in ``[1, 100]``).
+ * \param mode Split mode: ``0`` = KFold, ``1`` = StratifiedKFold (requires ``labels``), ``2`` = GroupKFold (requires ``groups``).
+ * \param seed Base RNG seed.
+ * \param labels Optional length-``num_data`` class labels for ``mode == 1`` (nullable otherwise).
+ * \param groups Optional length-``num_data`` group IDs for ``mode == 2`` (nullable otherwise).
+ * \param[out] out_fold_ids Caller-allocated int32 buffer of length ``n_repeats * num_data``.
+ * \return 0 when succeed, -1 when failure happens.
+ */
+FALCATA_C_EXPORT int FLC_EnsembleRepeatedFoldIds(int64_t num_data,
+                                                 int32_t nfold,
+                                                 int32_t n_repeats,
+                                                 int mode,
+                                                 uint64_t seed,
+                                                 const double* labels,
+                                                 const int64_t* groups,
+                                                 int32_t* out_fold_ids);
+
+/*!
+ * \brief Compute a native binary feature keep mask over a constructed Dataset, pruning constant/trivial
+ *        features and features whose missing rate is ``>= max_missing_rate``.
+ *
+ * Handles both ``MissingType::NaN`` (counting the NaN bin for numerical features and bin 0—missing or
+ * rare unbinned categories—for categorical features) and ``MissingType::Zero`` (counting the default
+ * zero bin when ``zero_as_missing=true``), and inspects actual bin values so constant columns inside
+ * Dataset subsets sharing a parent bin mapper are also detected.
+ *
+ * \param handle Constructed Dataset handle.
+ * \param max_missing_rate Maximum tolerated missing rate in ``(0, 1]`` (features at or above are pruned).
+ * \param min_keep_features Minimum number of features guaranteed to remain kept (``>= 0``, clamped to ``limit``).
+ * \param feature_limit Optional prefix length of raw features to inspect (``0`` inspects all features; features at indices ``>= feature_limit`` are always kept).
+ * \param[out] out_mask Caller-allocated uint8 array of length ``num_total_features`` (1 = keep, 0 = prune).
+ * \param[out] out_num_pruned Optional output count of active (non-prefiltered) features newly pruned in ``[0, limit)`` (nullable).
+ * \param[out] out_pruned_ratio Optional output fraction of active features in ``[0, limit)`` newly pruned (nullable).
+ * \return 0 when succeed, -1 when failure happens.
+ */
+FALCATA_C_EXPORT int FLC_EnsembleSparseFeatureMask(DatasetHandle handle,
+                                                   double max_missing_rate,
+                                                   int min_keep_features,
+                                                   int feature_limit,
+                                                   uint8_t* out_mask,
+                                                   int* out_num_pruned,
+                                                   double* out_pruned_ratio);
+
+/*!
+ * \brief Return native C++ JSON catalog of family-masked sparse-pruned GBDT families.
+ *
+ * \param task Ensemble task (``"binary"``, ``"regression"``, or ``"multiclass"``).
+ * \param preset Ensemble preset (``"fast"``, ``"standard"``, or ``"automl"``).
+ * \param include_imbalanced Non-zero to also include ``gbdt_imb_sparse_reg`` (requires ``task == "binary"``).
+ * \param n_rows Training row count for optional small-N leaf scaling (``0`` disables scaling).
+ * \param nfold Cross-validation fold count used for small-N scaling.
+ * \param min_class_count Rarest class count for small-N leaf cap (``0`` for regression).
+ * \param default_num_boost_round Ensemble default boosting rounds (must be ``> 0``).
+ * \param default_early_stopping_rounds Ensemble default early-stopping patience.
+ * \param buffer_len Output buffer capacity in bytes (0 to query required length).
+ * \param[out] out_len Required byte length including trailing NUL terminator.
+ * \param[out] out_str Output UTF-8 JSON buffer (nullable when querying length).
+ * \return 0 when succeed, -1 when failure happens.
+ */
+FALCATA_C_EXPORT int FLC_EnsembleSparsePrunedFamilies(const char* task,
+                                                      const char* preset,
+                                                      int include_imbalanced,
+                                                      int64_t n_rows,
+                                                      int nfold,
+                                                      int64_t min_class_count,
+                                                      int default_num_boost_round,
+                                                      int default_early_stopping_rounds,
+                                                      int64_t buffer_len,
+                                                      int64_t* out_len,
+                                                      char* out_str);
+
+/*!
  * \brief Profile a continuous regression target for skewness, scale, and non-negativity.
  *
  * Computes exact sample minimum, third-moment skewness, robust scale-adaptive Huber threshold
