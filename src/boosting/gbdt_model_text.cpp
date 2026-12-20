@@ -1393,6 +1393,18 @@ std::unique_ptr<GBDT> GBDT::BuildMergedEnsemble(
       (ref->objective_function_ != nullptr) ? ref->objective_function_->ToString() : std::string();
   const std::string ref_obj_name =
       (ref->objective_function_ != nullptr) ? std::string(ref->objective_function_->GetName()) : std::string();
+  auto is_identity_reg_obj = [](const ObjectiveFunction* obj) {
+    if (obj == nullptr) {
+      return false;
+    }
+    if (obj->DescribeOutputTransform().kind != ObjectiveFunction::OutputTransformKind::kNone) {
+      return false;
+    }
+    const std::string name(obj->GetName());
+    return name == "regression" || name == "huber" || name == "regression_l1" || name == "fair" ||
+           name == "quantile" || name == "mape";
+  };
+  const bool ref_is_id_reg = is_identity_reg_obj(ref->objective_function_);
   std::vector<size_t> member_tree_counts(static_cast<size_t>(K), 0);
   for (int k = 0; k < K; ++k) {
     CHECK_NOTNULL(members[k]);
@@ -1425,18 +1437,19 @@ std::unique_ptr<GBDT> GBDT::BuildMergedEnsemble(
         (ref->oblique_pool_ != nullptr && *members[k]->oblique_pool_ != *ref->oblique_pool_)) {
       Log::Fatal("BuildMergedEnsemble: member %d has incompatible embedded oblique pool.", k);
     }
+    const std::string obj_name =
+        (members[k]->objective_function_ != nullptr) ? std::string(members[k]->objective_function_->GetName())
+                                                     : std::string();
+    const bool both_id_reg = ref_is_id_reg && is_identity_reg_obj(members[k]->objective_function_);
     if (!strided_members) {
       const std::string obj_str =
           (members[k]->objective_function_ != nullptr) ? members[k]->objective_function_->ToString() : std::string();
-      if (obj_str != ref_obj_str) {
+      if (obj_str != ref_obj_str && !both_id_reg) {
         Log::Fatal("BuildMergedEnsemble (margin_mean): member %d has objective '%s', expected '%s'.",
                    k, obj_str.c_str(), ref_obj_str.c_str());
       }
     } else {
-      const std::string obj_name =
-          (members[k]->objective_function_ != nullptr) ? std::string(members[k]->objective_function_->GetName())
-                                                       : std::string();
-      if (obj_name != ref_obj_name) {
+      if (obj_name != ref_obj_name && !both_id_reg) {
         Log::Fatal("BuildMergedEnsemble (strided): member %d has objective family '%s', expected '%s'.",
                    k, obj_name.c_str(), ref_obj_name.c_str());
       }
