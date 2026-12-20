@@ -2871,6 +2871,61 @@ int FLC_EnsembleAutoNFold(const char* preset,
   API_END();
 }
 
+int FLC_RegressionTargetProfile(const float* y,
+                                int64_t n_rows,
+                                double* out_y_min,
+                                double* out_skewness,
+                                double* out_huber_alpha,
+                                int* out_recommend_log1p,
+                                int* out_recommend_huber) {
+  API_BEGIN();
+  const Falcata::RegressionTargetProfile prof = Falcata::ComputeRegressionTargetProfile(y, n_rows);
+  if (out_y_min != nullptr) *out_y_min = prof.y_min;
+  if (out_skewness != nullptr) *out_skewness = prof.skewness;
+  if (out_huber_alpha != nullptr) *out_huber_alpha = prof.huber_alpha;
+  if (out_recommend_log1p != nullptr) *out_recommend_log1p = prof.recommend_log1p ? 1 : 0;
+  if (out_recommend_huber != nullptr) *out_recommend_huber = prof.recommend_huber ? 1 : 0;
+  API_END();
+}
+
+int FLC_EnsembleSkewedRegressionFamilies(const char* preset,
+                                         int recommend_huber,
+                                         int recommend_log1p,
+                                         int include_oblique,
+                                         double huber_alpha,
+                                         int default_num_boost_round,
+                                         int default_early_stopping_rounds,
+                                         int64_t buffer_len,
+                                         int64_t* out_len,
+                                         char* out_str) {
+  API_BEGIN();
+  CHECK_NOTNULL(preset);
+  CHECK_NOTNULL(out_len);
+  const std::string json = Falcata::SkewedRegressionFamiliesJSON(
+      preset, recommend_huber != 0, recommend_log1p != 0, include_oblique != 0, huber_alpha, default_num_boost_round,
+      default_early_stopping_rounds);
+  *out_len = static_cast<int64_t>(json.size()) + 1;
+  if (*out_len <= buffer_len && out_str != nullptr) {
+    std::memcpy(out_str, json.c_str(), static_cast<size_t>(*out_len));
+  }
+  API_END();
+}
+
+int FLC_ComputeDuanSmearing(const double* y_log,
+                            const double* z_log_oof,
+                            const uint8_t* fold_ids,
+                            int64_t n_rows,
+                            int nfold,
+                            double* out_global_smearing,
+                            double* out_oof_inverted,
+                            double* out_z_min_clamp,
+                            double* out_z_max_clamp) {
+  API_BEGIN();
+  Falcata::ComputeDuanSmearingCV(y_log, z_log_oof, fold_ids, n_rows, nfold, out_global_smearing, out_oof_inverted,
+                                 out_z_min_clamp, out_z_max_clamp);
+  API_END();
+}
+
 int FLC_ComposeRowMult(int num_arrays,
                        const uint8_t* const* arrays,
                        int64_t num_data,

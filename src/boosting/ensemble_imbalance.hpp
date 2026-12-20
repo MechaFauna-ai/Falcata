@@ -335,6 +335,45 @@ int ComputeEnsembleAutoMaxBin(int64_t n_rows, int n_features, bool is_cuda = fal
  */
 int ComputeEnsembleAutoNFold(const std::string& preset, int64_t n_rows, int64_t min_class_count);
 
+/*! \brief Skewness & positivity profile of a continuous regression target. */
+struct RegressionTargetProfile {
+  double y_min = 0.0;
+  double y_max = 0.0;
+  double skewness = 0.0;
+  double huber_alpha = 1.0;
+  bool recommend_log1p = false;
+  bool recommend_huber = false;
+};
+
+/*!
+ * \brief Profile regression labels for heavy skew, scale, and non-negativity.
+ */
+RegressionTargetProfile ComputeRegressionTargetProfile(const float* y, int64_t n_rows);
+
+/*!
+ * \brief Native C++ JSON catalog of skewed-target regression families (Huber and/or ``log1p`` GBDT).
+ */
+std::string SkewedRegressionFamiliesJSON(const std::string& preset,
+                                         bool recommend_huber,
+                                         bool recommend_log1p,
+                                         bool include_oblique,
+                                         double huber_alpha,
+                                         int default_num_boost_round,
+                                         int default_early_stopping_rounds);
+
+/*!
+ * \brief CV-clean Duan's smearing inversion for ``log1p``-target regression predictions.
+ */
+void ComputeDuanSmearingCV(const double* y_log,
+                           const double* z_log_oof,
+                           const uint8_t* fold_ids,
+                           int64_t n_rows,
+                           int nfold,
+                           double* out_global_smearing,
+                           double* out_oof_inverted,
+                           double* out_z_min_clamp,
+                           double* out_z_max_clamp);
+
 }  // namespace Falcata
 
 #endif  // FALCATA_SRC_BOOSTING_ENSEMBLE_IMBALANCE_HPP_

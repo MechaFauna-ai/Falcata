@@ -2838,6 +2838,54 @@ FALCATA_C_EXPORT int FLC_EnsembleAutoNFold(const char* preset,
                                            int* out_nfold);
 
 /*!
+ * \brief Profile a continuous regression target for skewness, scale, and non-negativity.
+ *
+ * Computes exact sample minimum, third-moment skewness, scale-adaptive Huber threshold
+ * (``1.35 * std(y)``), and recommendations for ``log1p`` target-transformed families
+ * (``y_min >= 0 && y_max > y_min && skew > 1.0 && n_rows >= 30``) and Huber-loss families
+ * (``|skew| > 1.5 && y_max > y_min && n_rows >= 30``).
+ */
+FALCATA_C_EXPORT int FLC_RegressionTargetProfile(const float* y,
+                                                 int64_t n_rows,
+                                                 double* out_y_min,
+                                                 double* out_skewness,
+                                                 double* out_huber_alpha,
+                                                 int* out_recommend_log1p,
+                                                 int* out_recommend_huber);
+
+/*!
+ * \brief Return native C++ JSON catalog of skewed-target regression families (Huber and/or ``log1p`` GBDT).
+ */
+FALCATA_C_EXPORT int FLC_EnsembleSkewedRegressionFamilies(const char* preset,
+                                                          int recommend_huber,
+                                                          int recommend_log1p,
+                                                          int include_oblique,
+                                                          double huber_alpha,
+                                                          int default_num_boost_round,
+                                                          int default_early_stopping_rounds,
+                                                          int64_t buffer_len,
+                                                          int64_t* out_len,
+                                                          char* out_str);
+
+/*!
+ * \brief Compute CV-clean Duan's smearing inversion for a ``log1p``-trained regression family.
+ *
+ * Given ``y_log[i] = log1p(y[i])`` and out-of-fold log-scale predictions ``z_log_oof[i]``,
+ * computes per-fold out-of-fold smearing factors ``s_f = mean_{j: fold_ids[j] != f} exp(clamp(y_log[j] - z_log_oof[j], -20, 20))``
+ * and writes ``out_oof_inverted[i] = exp(clamp(z_log_oof[i], z_min, z_max)) * s_{fold_ids[i]} - 1.0``,
+ * alongside the global test-time smearing factor and safe exponent clamp bounds.
+ */
+FALCATA_C_EXPORT int FLC_ComputeDuanSmearing(const double* y_log,
+                                             const double* z_log_oof,
+                                             const uint8_t* fold_ids,
+                                             int64_t n_rows,
+                                             int nfold,
+                                             double* out_global_smearing,
+                                             double* out_oof_inverted,
+                                             double* out_z_min_clamp,
+                                             double* out_z_max_clamp);
+
+/*!
  * \brief Compose ``num_arrays`` uint8 row-multiplicity vectors via saturating multiplication.
  *
  * Computes ``out[i] = min(255, prod_k arrays[k][i])`` in a single OpenMP pass.

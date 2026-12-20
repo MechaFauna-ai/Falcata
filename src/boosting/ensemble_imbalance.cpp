@@ -84,6 +84,7 @@ struct Family {
   bool oblique;
   int num_boost_round;        // -1: ensemble default
   int early_stopping_rounds;  // -1: ensemble default
+  const char* target_transform = "";
 };
 
 std::vector<Param> Concat(std::vector<Param> a, const std::vector<Param>& b) {
@@ -655,7 +656,11 @@ std::string SerializeFamiliesJSON(const std::vector<Family>& fams) {
        << ",\"row_stochastic\":true,\"tomek\":" << (fam.tomek ? "true" : "false")
        << ",\"oblique\":" << (fam.oblique ? "true" : "false")
        << ",\"num_boost_round\":" << fam.num_boost_round
-       << ",\"early_stopping_rounds\":" << fam.early_stopping_rounds << "}";
+       << ",\"early_stopping_rounds\":" << fam.early_stopping_rounds;
+    if (fam.target_transform != nullptr && fam.target_transform[0] != '\0') {
+      os << ",\"target_transform\":\"" << fam.target_transform << "\"";
+    }
+    os << "}";
   }
   os << "]";
   return os.str();
@@ -781,6 +786,194 @@ std::string LinearEnsembleFamiliesJSON(const std::string& task,
                  all, 1.0, false, false, -1, -1});
   }
   return SerializeFamiliesJSON(f);
+}
+
+RegressionTargetProfile ComputeRegressionTargetProfile(const float* y, int64_t n_rows) {
+  if (n_rows < 0) {
+    Log::Fatal("ComputeRegressionTargetProfile: n_rows must be >= 0, got %" PRId64, n_rows);
+  }
+  RegressionTargetProfile prof;
+  if (n_rows == 0) {
+    return prof;
+  }
+  CHECK_NOTNULL(y);
+  double y_min = static_cast<double>(y[0]);
+  double y_max = y_min;
+  double sum = 0.0;
+  for (int64_t i = 0; i < n_rows; ++i) {
+    const double v = static_cast<double>(y[i]);
+    if (!std::isfinite(v)) {
+      Log::Fatal("ComputeRegressionTargetProfile: non-finite target value at index %" PRId64, i);
+    }
+    if (v < y_min) y_min = v;
+    if (v > y_max) y_max = v;
+    sum += v;
+  }
+  prof.y_min = y_min;
+  prof.y_max = y_max;
+  if (n_rows < 3 || y_max <= y_min) {
+    prof.skewness = 0.0;
+    return prof;
+  }
+  const double mean = sum / static_cast<double>(n_rows);
+  double m2 = 0.0;
+  double m3 = 0.0;
+  for (int64_t i = 0; i < n_rows; ++i) {
+    const double d = static_cast<double>(y[i]) - mean;
+    const double d2 = d * d;
+    m2 += d2;
+    m3 += d2 * d;
+  }
+  const double var = m2 / static_cast<double>(n_rows);
+  if (!(var > 0.0) || !std::isfinite(var)) {
+    prof.skewness = 0.0;
+    return prof;
+  }
+  const double std_dev = std::sqrt(var);
+  prof.huber_alpha = std::max(1e-6, 1.35 * std_dev);
+  const double skew = (m3 / static_cast<double>(n_rows)) / (std_dev * std_dev * std_dev);
+  prof.skewness = std::isfinite(skew) ? skew : 0.0;
+  if (n_rows >= 30) {
+    prof.recommend_log1p = (y_min >= 0.0 && prof.skewness > 1.0);
+    prof.recommend_huber = (std::fabs(prof.skewness) > 1.5);
+  }
+  return prof;
+}
+
+std::string SkewedRegressionFamiliesJSON(const std::string& preset,
+                                         bool recommend_huber,
+                                         bool recommend_log1p,
+                                         bool include_oblique,
+                                         double huber_alpha,
+                                         int default_num_boost_round,
+                                         int default_early_stopping_rounds) {
+  if (preset != "fast" && preset != "standard" && preset != "automl") {
+    Log::Fatal("SkewedRegressionFamiliesJSON: unknown preset '%s' (expected fast, standard or automl)",
+               preset.c_str());
+  }
+  if (default_num_boost_round <= 0) {
+    Log::Fatal("SkewedRegressionFamiliesJSON: default_num_boost_round must be > 0, got %d",
+               default_num_boost_round);
+  }
+  if (!std::isfinite(huber_alpha) || huber_alpha <= 0.0) {
+    Log::Fatal("SkewedRegressionFamiliesJSON: huber_alpha must be finite and > 0, got %g", huber_alpha);
+  }
+  const bool standard = (preset == "standard" || preset == "automl");
+  const bool automl = (preset == "automl");
+  const bool expand = (default_num_boost_round == 500 && default_early_stopping_rounds > 0);
+  const int gbdt_rounds = expand ? (standard ? 2500 : 1000) : -1;
+  const int gbdt_es = (expand && default_early_stopping_rounds == 50) ? (standard ? 75 : 60) : -1;
+  const int huber_rounds = expand ? (standard ? 2000 : 1000) : -1;
+  const auto all = RowMultPolicy::kAll;
+  std::vector<Family> f;
+  if (recommend_huber) {
+    f.push_back({"gbdt_huber",
+                 {Str("boosting", "gbdt"), Str("objective", "huber"), Num("alpha", huber_alpha), Int("max_depth", 7),
+                  Int("num_leaves", 63), Num("learning_rate", 0.04), Num("feature_fraction", 0.75),
+                  Int("min_data_in_leaf", 20), Num("lambda_l2", 3.0)},
+                 all, 1.0, false, false, huber_rounds, gbdt_es, ""});
+  }
+  if (recommend_log1p) {
+    f.push_back({"gbdt_log1p",
+                 {Str("boosting", "gbdt"), Int("max_depth", 6), Int("num_leaves", 63), Num("learning_rate", 0.03),
+                  Num("feature_fraction", 0.7), Num("bagging_fraction", 0.85), Int("bagging_freq", 1),
+                  Int("min_data_in_leaf", 20), Num("lambda_l2", 5.0)},
+                 all, 1.0, false, false, gbdt_rounds, gbdt_es, "log1p"});
+    if (standard) {
+      f.push_back({"gbdt_log1p_deep",
+                   {Str("boosting", "gbdt"), Int("max_depth", 10), Int("num_leaves", 255), Num("learning_rate", 0.025),
+                    Num("feature_fraction", 0.7), Int("min_data_in_leaf", 10), Num("min_sum_hessian_in_leaf", 1e-4),
+                    Num("lambda_l2", 5.0)},
+                   all, 1.0, false, false, gbdt_rounds, gbdt_es, "log1p"});
+      if (include_oblique) {
+        f.push_back({"oblique_gbdt_log1p",
+                     {Str("boosting", "gbdt"), Int("max_depth", 6), Int("num_leaves", 63), Num("learning_rate", 0.03),
+                      Num("feature_fraction", 0.65), Int("min_data_in_leaf", 20), Num("lambda_l2", 5.0)},
+                     all, 1.0, false, true, gbdt_rounds, gbdt_es, "log1p"});
+      }
+    }
+    if (automl) {
+      f.push_back({"et_gbdt_log1p",
+                   {Str("boosting", "gbdt"), Bool("extra_trees", true), Int("max_depth", 9), Int("num_leaves", 127),
+                    Num("learning_rate", 0.03), Num("feature_fraction", 0.75), Num("feature_fraction_bynode", 0.7),
+                    Int("min_data_in_leaf", 10), Num("lambda_l2", 3.0)},
+                   all, 1.0, false, false, gbdt_rounds, gbdt_es, "log1p"});
+    }
+  }
+  return SerializeFamiliesJSON(f);
+}
+
+void ComputeDuanSmearingCV(const double* y_log,
+                           const double* z_log_oof,
+                           const uint8_t* fold_ids,
+                           int64_t n_rows,
+                           int nfold,
+                           double* out_global_smearing,
+                           double* out_oof_inverted,
+                           double* out_z_min_clamp,
+                           double* out_z_max_clamp) {
+  if (n_rows <= 0) {
+    Log::Fatal("ComputeDuanSmearingCV: n_rows must be > 0, got %" PRId64, n_rows);
+  }
+  if (nfold < 2 || nfold > 256) {
+    Log::Fatal("ComputeDuanSmearingCV: nfold must be in [2, 256], got %d", nfold);
+  }
+  CHECK_NOTNULL(y_log);
+  CHECK_NOTNULL(z_log_oof);
+  CHECK_NOTNULL(fold_ids);
+  CHECK_NOTNULL(out_global_smearing);
+  CHECK_NOTNULL(out_oof_inverted);
+  CHECK_NOTNULL(out_z_min_clamp);
+  CHECK_NOTNULL(out_z_max_clamp);
+
+  double y_min = y_log[0];
+  double y_max = y_log[0];
+  std::vector<double> fold_exp_sum(static_cast<size_t>(nfold), 0.0);
+  std::vector<int64_t> fold_cnt(static_cast<size_t>(nfold), 0);
+  double total_exp_sum = 0.0;
+  constexpr double kMaxResidual = 20.0;
+  constexpr double kMaxZ = 80.0;
+
+  for (int64_t i = 0; i < n_rows; ++i) {
+    const double yl = y_log[i];
+    const double zl = z_log_oof[i];
+    if (!std::isfinite(yl) || !std::isfinite(zl)) {
+      Log::Fatal("ComputeDuanSmearingCV: non-finite y_log or z_log_oof at index %" PRId64, i);
+    }
+    const int f = static_cast<int>(fold_ids[i]);
+    if (f < 0 || f >= nfold) {
+      Log::Fatal("ComputeDuanSmearingCV: fold_ids[%" PRId64 "]=%d out of [0, %d)", i, f, nfold);
+    }
+    if (yl < y_min) y_min = yl;
+    if (yl > y_max) y_max = yl;
+    const double r = std::max(-kMaxResidual, std::min(kMaxResidual, yl - zl));
+    const double er = std::exp(r);
+    fold_exp_sum[static_cast<size_t>(f)] += er;
+    fold_cnt[static_cast<size_t>(f)] += 1;
+    total_exp_sum += er;
+  }
+
+  const double z_lo = std::min(0.0, y_min - 2.0);
+  const double z_hi = std::min(kMaxZ, y_max + 2.0);
+  const double global_smearing = total_exp_sum / static_cast<double>(n_rows);
+  *out_global_smearing = global_smearing;
+  *out_z_min_clamp = z_lo;
+  *out_z_max_clamp = z_hi;
+
+  std::vector<double> oof_smearing(static_cast<size_t>(nfold), global_smearing);
+  for (int f = 0; f < nfold; ++f) {
+    const int64_t other_cnt = n_rows - fold_cnt[static_cast<size_t>(f)];
+    if (other_cnt > 0) {
+      oof_smearing[static_cast<size_t>(f)] =
+          std::max(1e-12, (total_exp_sum - fold_exp_sum[static_cast<size_t>(f)]) / static_cast<double>(other_cnt));
+    }
+  }
+
+  for (int64_t i = 0; i < n_rows; ++i) {
+    const int f = static_cast<int>(fold_ids[i]);
+    const double zc = std::max(z_lo, std::min(z_hi, z_log_oof[i]));
+    out_oof_inverted[i] = std::exp(zc) * oof_smearing[static_cast<size_t>(f)] - 1.0;
+  }
 }
 
 }  // namespace Falcata
