@@ -1374,13 +1374,52 @@ FALCATA_C_EXPORT int FLC_EnsembleTrainCUDAEx(
  *        ``[member_train_starts[k], member_train_ends[k])`` for expanding/rolling time-series CV splits,
  *        checked OOF buffer capacity, and multiclass (``multi_logloss``/``multi_error``) / ranking (``ndcg``)
  *        batched CUDA CV.
+ *
+ * \param train_data Constructed training Dataset handle
+ * \param base_parameters LightGBM-style base parameter string
+ * \param num_members Number of ensemble members K (> 0)
+ * \param member_param_overrides Optional length-K array of per-member parameter override strings
+ * \param member_row_policies Optional length-K array of ``RowMultPolicy`` codes
+ * \param member_fold_ids Array of K holdout fold indices (-1 = none; nullable)
+ * \param member_row_params Array of K floats/doubles: subsample fraction or RUS/ROS target ratio (nullable)
+ * \param member_row_stochastic Array of K ints: non-zero for stochastic Poisson ROS (nullable => 1)
+ * \param member_seeds Array of K uint32 seeds for Philox row_mult generation (nullable)
+ * \param member_max_iterations Array of K per-member max rounds (<=0 uses num_iterations; nullable)
+ * \param member_feature_masks Optional row-major uint8 array of shape ``(num_members, num_total_features)``
+ * \param member_oof_groups Optional length-``num_members`` array of group indices in ``[0, num_oof_groups)``
+ * \param num_oof_groups Number of OOF output groups (``<= 1`` for single-group output)
+ * \param member_apply_base_row_mult Optional length-K uint8 flags controlling ``base_row_mult`` per member
+ * \param member_early_stopping_rounds Optional length-K per-member patience overrides (< 0 inherits global)
+ * \param member_valid_metric_kinds Optional length-K per-member validation metric kind overrides (< 0 inherits global)
  * \param member_train_starts Optional length-K array of inclusive training row starts; sentinel ``(-1, -1)``
  *                            for ``(start, end)`` falls back to ``fold_ids != fold_id``. Any non-negative
  *                            entry requires ``0 <= start < end <= num_data`` and ``row_policy == kFoldMask``.
  * \param member_train_ends Optional length-K array of exclusive training row ends (``-1`` paired with
  *                          ``start == -1`` falls back to ``fold_ids != fold_id``).
+ * \param fold_ids Optional uint8 array of length num_data assigning each row to a CV fold (nullable)
+ * \param base_row_mult Optional uint8 array of length num_data composed into every member's row_mult (nullable)
+ * \param base_row_mult_exempt_fold Optional uint8 array of length num_data recording per-row exempt fold IDs (nullable)
+ * \param shared_feature_sampling Non-zero to share feature_fraction mask across members per iteration
+ * \param num_iterations Global maximum boosting iterations
+ * \param early_stopping_rounds Patience rounds (0 disables early stopping)
+ * \param early_stopping_mode 0=none, 1=mean across folds, 2=per-fold independent early stopping
+ * \param return_oof Non-zero to populate out_oof_preds for CV fold members
+ * \param oof_raw_score Non-zero to write raw margins instead of probabilities into out_oof_preds
+ * \param valid_metric_kind 0=L2 (MSE), 1=RMSE, 2=binary_logloss, 3=binary_focal,
+ *                          4=binary_logloss_calibrated, 5=binary_focal_calibrated,
+ *                          6=multi_logloss, 7=multi_error, 8=ndcg
+ * \param[out] out_boosters Pre-allocated array of K BoosterHandles
+ * \param[out] out_best_iterations Optional array of K ints receiving 1-based best iteration per member
+ * \param[out] out_global_best_iteration Optional output receiving 1-based global best iteration
+ * \param[out] out_completed_iterations Optional output receiving completed iterations count
+ * \param[out] out_valid_metrics Optional buffer of size ``max_member_iters * K`` receiving row-major valid metrics
+ * \param[out] out_oof_preds Optional row-major buffer receiving OOF predictions of size
+ *                           ``eff_oof_groups * num_data * num_class``
  * \param out_oof_preds_cap Capacity in doubles of ``out_oof_preds`` (must be >= ``eff_oof_groups * num_data * num_class``
  *                          when ``return_oof != 0`` and ``out_oof_preds != NULL``; negative skips capacity check).
+ * \param[out] out_member_train_priors Optional buffer of size K receiving effective positive training priors
+ * \param[out] out_stats_ints Optional buffer of 7 ints receiving run diagnostics
+ * \param[out] out_stats_doubles Optional buffer of 3 doubles receiving VRAM/timing diagnostics
  * \return 0 when succeed, -1 when failure happens
  */
 FALCATA_C_EXPORT int FLC_EnsembleTrainCUDAEx2(
