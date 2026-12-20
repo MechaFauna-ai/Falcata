@@ -150,6 +150,17 @@ class CUDASingleGPUTreeLearner: public SerialTreeLearner, public NCCLInfo {
     forest_row_data_source_ = source;
     multiclass_ef_source_ = nullptr;
   }
+  /*! \brief Size (in bytes/int8 elements) of this slot's discretizer error-feedback buffer (0 if disabled). */
+  size_t DiscretizerErrorFeedbackSize() const {
+    return (cuda_gradient_discretizer_ != nullptr) ? cuda_gradient_discretizer_->ef_residuals_size() : 0;
+  }
+  /*! \brief Bind this slot's discretizer to a member-owned error-feedback buffer (zero-copy view, preserves
+   *  per-class slices across class-parallel slots and slot migrations). */
+  void BindDiscretizerErrorFeedbackView(int8_t* ptr, const size_t size) {
+    if (cuda_gradient_discretizer_ != nullptr && ptr != nullptr && size > 0) {
+      cuda_gradient_discretizer_->BindErrorFeedbackView(ptr, size);
+    }
+  }
   /*! \brief Zero private error-feedback residuals when reusing an ensemble slot for a new wave member. */
   void ResetDiscretizerErrorFeedback(cudaStream_t stream = nullptr) {
     if (cuda_gradient_discretizer_ != nullptr &&

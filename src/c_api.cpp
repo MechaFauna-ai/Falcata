@@ -2778,6 +2778,24 @@ int FLC_EnsembleTrainFoldMembers(
     Log::Fatal("FLC_EnsembleTrainFoldMembers: mask_cols (%d) != num_total_features (%d)",
                mask_cols, num_total_features);
   }
+  if (member_oof_groups != nullptr && num_oof_groups <= 0) {
+    Log::Fatal("FLC_EnsembleTrainFoldMembers: num_oof_groups (%d) must be > 0 when member_oof_groups is provided",
+               num_oof_groups);
+  }
+  const int eff_oof_groups = (member_oof_groups != nullptr) ? num_oof_groups : 1;
+  const std::string base_param_str = (base_parameters != nullptr) ? std::string(base_parameters) : std::string();
+  if (return_oof != 0 && out_oof_preds != nullptr) {
+    auto base_map = Config::Str2Map(base_param_str.c_str());
+    Falcata::ParameterAlias::KeyAliasTransform(&base_map);
+    Config base_cfg;
+    base_cfg.Set(base_map);
+    const size_t expected_oof = Falcata::CheckedEnsembleOOFElements(
+        ds->num_data(), eff_oof_groups, std::max(1, base_cfg.num_class), "FLC_EnsembleTrainFoldMembers");
+    if (oof_capacity < 0 || static_cast<size_t>(oof_capacity) < expected_oof) {
+      Log::Fatal("FLC_EnsembleTrainFoldMembers: oof_capacity (%" PRId64 ") < required (%zu)",
+                 oof_capacity, expected_oof);
+    }
+  }
   std::vector<Falcata::FoldMemberSpec> specs(static_cast<size_t>(num_members));
   for (int m = 0; m < num_members; ++m) {
     auto& sp = specs[static_cast<size_t>(m)];
@@ -2793,9 +2811,8 @@ int FLC_EnsembleTrainFoldMembers(
       sp.allowed_features.assign(row, row + num_total_features);
     }
   }
-  const int eff_oof_groups = (member_oof_groups != nullptr && num_oof_groups > 0) ? num_oof_groups : 1;
   Falcata::FoldMemberTrainResult res = Falcata::TrainEnsembleFoldMembers(
-      ds, base_parameters != nullptr ? std::string(base_parameters) : std::string(),
+      ds, base_param_str,
       specs, fold_ids, num_iterations, early_stopping_rounds, return_oof != 0, eff_oof_groups);
 
   if (out_oof_preds != nullptr && !res.oof_predictions.empty()) {
