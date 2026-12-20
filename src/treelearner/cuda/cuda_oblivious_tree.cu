@@ -24,8 +24,20 @@ namespace {
 
 constexpr int kObliviousBlockSize = 256;
 constexpr int kMaxSmemBins = 512;
-constexpr int kMaxSmemHistSlots = 512;  // 512 * (8 + 8 + 4) = 10 KB shared memory
+constexpr int kMaxSmemHistSlots = 512;        // 512 * (8 + 8 + 4) = 10 KB shared memory
+constexpr int kMaxSmemQuantI32Slots = 2048;   // 2048 * (4 + 4 + 4) = 24 KB shared memory (fits depth 0..3 @ 256 bins)
+constexpr int kMaxSmemQuantI64Slots = 1024;   // 1024 * (8 + 8 + 4) = 20 KB shared memory
 constexpr size_t kMaxHistChunkBytes = static_cast<size_t>(128) * 1024 * 1024;  // 128 MiB cap
+
+__device__ __forceinline__ void ObliviousUnpackGH(const uint32_t packed, int32_t* qg, int32_t* qh) {
+  *qh = static_cast<int32_t>(static_cast<int16_t>(packed & 0xffffu));
+  *qg = static_cast<int32_t>(static_cast<int16_t>(packed >> 16));
+}
+
+__device__ __forceinline__ void ObliviousAtomicAddInt64(int64_t* addr, const int64_t val) {
+  atomicAdd(reinterpret_cast<unsigned long long*>(addr),  // NOLINT(runtime/int)
+            static_cast<unsigned long long>(val));        // NOLINT(runtime/int)
+}
 
 __host__ __device__ inline uint64_t ObliviousSplitMix64CUDA(uint64_t x) {
   x += 0x9e3779b97f4a7c15ULL;
@@ -498,6 +510,596 @@ __global__ void ObliviousWriteLeafMapKernel(
   }
 }
 
+template <bool USE_INDICES>
+__global__ void ObliviousInitRootQuantKernel(
+    const data_size_t num_used_data,
+    const data_size_t* __restrict__ used_indices,
+    const uint32_t* __restrict__ packed_gh,
+    uint16_t* __restrict__ leaf_ids,
+    int64_t* __restrict__ root_qg,
+    int64_t* __restrict__ root_qh,
+    int32_t* __restrict__ root_c) {
+  __shared__ int64_t s_qg[kObliviousBlockSize];
+  __shared__ int64_t s_qh[kObliviousBlockSize];
+  __shared__ int32_t s_c[kObliviousBlockSize];
+
+  int64_t lqg = 0;
+  int64_t lqh = 0;
+  int32_t lc = 0;
+
+  const size_t stride = static_cast<size_t>(gridDim.x) * static_cast<size_t>(blockDim.x);
+  for (size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+       i < static_cast<size_t>(num_used_data);
+       i += stride) {
+    leaf_ids[i] = 0u;
+    const data_size_t row = USE_INDICES ? __ldg(used_indices + i) : static_cast<data_size_t>(i);
+    int32_t qg = 0;
+    int32_t qh = 0;
+    ObliviousUnpackGH(__ldg(packed_gh + row), &qg, &qh);
+    lqg += static_cast<int64_t>(qg);
+    lqh += static_cast<int64_t>(qh);
+    ++lc;
+  }
+  s_qg[threadIdx.x] = lqg;
+  s_qh[threadIdx.x] = lqh;
+  s_c[threadIdx.x] = lc;
+  __syncthreads();
+
+  for (int offset = kObliviousBlockSize >> 1; offset > 0; offset >>= 1) {
+    if (threadIdx.x < offset) {
+      s_qg[threadIdx.x] += s_qg[threadIdx.x + offset];
+      s_qh[threadIdx.x] += s_qh[threadIdx.x + offset];
+      s_c[threadIdx.x] += s_c[threadIdx.x + offset];
+    }
+    __syncthreads();
+  }
+  if (threadIdx.x == 0) {
+    ObliviousAtomicAddInt64(root_qg, s_qg[0]);
+    ObliviousAtomicAddInt64(root_qh, s_qh[0]);
+    atomicAdd(root_c, s_c[0]);
+  }
+}
+
+template <bool USE_INDICES>
+__global__ void ObliviousBuildHistChunkQuantI32Kernel(
+    const data_size_t num_used_data,
+    const data_size_t* __restrict__ used_indices,
+    const uint32_t* __restrict__ packed_gh,
+    const uint16_t* __restrict__ leaf_ids,
+    const ObliviousFeatureDesc* __restrict__ descs,
+    const int num_level_leaves,
+    int64_t* __restrict__ hist_qg,
+    int64_t* __restrict__ hist_qh,
+    int32_t* __restrict__ hist_c) {
+  const int f_idx = blockIdx.x;
+  const ObliviousFeatureDesc d = descs[f_idx];
+  const int num_bin = d.num_bin;
+  const uint64_t total_slots = static_cast<uint64_t>(num_level_leaves) * static_cast<uint64_t>(num_bin);
+  const uint64_t base_slot = d.hist_bin_offset * static_cast<uint64_t>(num_level_leaves);
+
+  const bool use_smem = (total_slots <= static_cast<uint64_t>(kMaxSmemQuantI32Slots));
+  __shared__ int32_t s_qg[kMaxSmemQuantI32Slots];
+  __shared__ int32_t s_qh[kMaxSmemQuantI32Slots];
+  __shared__ int32_t s_c[kMaxSmemQuantI32Slots];
+
+  if (use_smem) {
+    for (int s = threadIdx.x; s < static_cast<int>(total_slots); s += blockDim.x) {
+      s_qg[s] = 0;
+      s_qh[s] = 0;
+      s_c[s] = 0;
+    }
+    __syncthreads();
+  }
+
+  const size_t tile_stride = static_cast<size_t>(gridDim.y) * static_cast<size_t>(blockDim.x);
+  const size_t start = static_cast<size_t>(blockIdx.y) * static_cast<size_t>(blockDim.x) + threadIdx.x;
+  for (size_t i = start; i < static_cast<size_t>(num_used_data); i += tile_stride) {
+    const data_size_t row = USE_INDICES ? __ldg(used_indices + i) : static_cast<data_size_t>(i);
+    const uint32_t bin = ObliviousLoadBin(d, row);
+    const uint32_t leaf = static_cast<uint32_t>(__ldg(leaf_ids + i));
+    int32_t qg = 0;
+    int32_t qh = 0;
+    ObliviousUnpackGH(__ldg(packed_gh + row), &qg, &qh);
+    const uint64_t local_slot = static_cast<uint64_t>(leaf) * static_cast<uint64_t>(num_bin) + static_cast<uint64_t>(bin);
+    if (use_smem) {
+      atomicAdd(&s_qg[local_slot], qg);
+      atomicAdd(&s_qh[local_slot], qh);
+      atomicAdd(&s_c[local_slot], 1);
+    } else {
+      const uint64_t gslot = base_slot + local_slot;
+      ObliviousAtomicAddInt64(&hist_qg[gslot], static_cast<int64_t>(qg));
+      ObliviousAtomicAddInt64(&hist_qh[gslot], static_cast<int64_t>(qh));
+      atomicAdd(&hist_c[gslot], 1);
+    }
+  }
+
+  if (use_smem) {
+    __syncthreads();
+    for (int s = threadIdx.x; s < static_cast<int>(total_slots); s += blockDim.x) {
+      const int32_t c = s_c[s];
+      if (c != 0) {
+        const uint64_t gslot = base_slot + static_cast<uint64_t>(s);
+        ObliviousAtomicAddInt64(&hist_qg[gslot], static_cast<int64_t>(s_qg[s]));
+        ObliviousAtomicAddInt64(&hist_qh[gslot], static_cast<int64_t>(s_qh[s]));
+        atomicAdd(&hist_c[gslot], c);
+      }
+    }
+  }
+}
+
+template <bool USE_INDICES>
+__global__ void ObliviousBuildHistChunkQuantI64Kernel(
+    const data_size_t num_used_data,
+    const data_size_t* __restrict__ used_indices,
+    const uint32_t* __restrict__ packed_gh,
+    const uint16_t* __restrict__ leaf_ids,
+    const ObliviousFeatureDesc* __restrict__ descs,
+    const int num_level_leaves,
+    int64_t* __restrict__ hist_qg,
+    int64_t* __restrict__ hist_qh,
+    int32_t* __restrict__ hist_c) {
+  const int f_idx = blockIdx.x;
+  const ObliviousFeatureDesc d = descs[f_idx];
+  const int num_bin = d.num_bin;
+  const uint64_t total_slots = static_cast<uint64_t>(num_level_leaves) * static_cast<uint64_t>(num_bin);
+  const uint64_t base_slot = d.hist_bin_offset * static_cast<uint64_t>(num_level_leaves);
+
+  const bool use_smem = (total_slots <= static_cast<uint64_t>(kMaxSmemQuantI64Slots));
+  __shared__ int64_t s_qg[kMaxSmemQuantI64Slots];
+  __shared__ int64_t s_qh[kMaxSmemQuantI64Slots];
+  __shared__ int32_t s_c[kMaxSmemQuantI64Slots];
+
+  if (use_smem) {
+    for (int s = threadIdx.x; s < static_cast<int>(total_slots); s += blockDim.x) {
+      s_qg[s] = 0;
+      s_qh[s] = 0;
+      s_c[s] = 0;
+    }
+    __syncthreads();
+  }
+
+  const size_t tile_stride = static_cast<size_t>(gridDim.y) * static_cast<size_t>(blockDim.x);
+  const size_t start = static_cast<size_t>(blockIdx.y) * static_cast<size_t>(blockDim.x) + threadIdx.x;
+  for (size_t i = start; i < static_cast<size_t>(num_used_data); i += tile_stride) {
+    const data_size_t row = USE_INDICES ? __ldg(used_indices + i) : static_cast<data_size_t>(i);
+    const uint32_t bin = ObliviousLoadBin(d, row);
+    const uint32_t leaf = static_cast<uint32_t>(__ldg(leaf_ids + i));
+    int32_t qg = 0;
+    int32_t qh = 0;
+    ObliviousUnpackGH(__ldg(packed_gh + row), &qg, &qh);
+    const uint64_t local_slot = static_cast<uint64_t>(leaf) * static_cast<uint64_t>(num_bin) + static_cast<uint64_t>(bin);
+    if (use_smem) {
+      ObliviousAtomicAddInt64(&s_qg[local_slot], static_cast<int64_t>(qg));
+      ObliviousAtomicAddInt64(&s_qh[local_slot], static_cast<int64_t>(qh));
+      atomicAdd(&s_c[local_slot], 1);
+    } else {
+      const uint64_t gslot = base_slot + local_slot;
+      ObliviousAtomicAddInt64(&hist_qg[gslot], static_cast<int64_t>(qg));
+      ObliviousAtomicAddInt64(&hist_qh[gslot], static_cast<int64_t>(qh));
+      atomicAdd(&hist_c[gslot], 1);
+    }
+  }
+
+  if (use_smem) {
+    __syncthreads();
+    for (int s = threadIdx.x; s < static_cast<int>(total_slots); s += blockDim.x) {
+      const int32_t c = s_c[s];
+      if (c != 0) {
+        const uint64_t gslot = base_slot + static_cast<uint64_t>(s);
+        ObliviousAtomicAddInt64(&hist_qg[gslot], s_qg[s]);
+        ObliviousAtomicAddInt64(&hist_qh[gslot], s_qh[s]);
+        atomicAdd(&hist_c[gslot], c);
+      }
+    }
+  }
+}
+
+// Deterministic, zero-FP-atomic quantized numerical split finder.
+// Mutates hist_qg/hist_qh/hist_c in-place into per-leaf inclusive prefix sums ONLY for
+// numerical features with num_bin <= kMaxSmemBins (categorical and >kMaxSmemBins features
+// remain untouched for host scoring).
+__global__ void ObliviousFindBestNumericalChunkQuantKernel(
+    const ObliviousFeatureDesc* __restrict__ descs,
+    const int num_level_leaves,
+    int64_t* __restrict__ hist_qg,
+    int64_t* __restrict__ hist_qh,
+    int32_t* __restrict__ hist_c,
+    const int64_t* __restrict__ leaf_qg,
+    const int64_t* __restrict__ leaf_qh,
+    const int32_t* __restrict__ leaf_c,
+    const double* __restrict__ leaf_out,
+    const double* __restrict__ leaf_gain,
+    const double grad_scale,
+    const double hess_scale,
+    const int32_t min_data_in_leaf,
+    const double min_sum_hess,
+    const double lambda_l1,
+    const double l2_eff,
+    const double max_delta_step,
+    const double path_smooth,
+    const double min_gain_to_split,
+    const bool extra_trees,
+    const int extra_seed,
+    const uint64_t tree_counter,
+    const int depth,
+    ObliviousFeatureBest* __restrict__ out_best) {
+  const int f_idx = blockIdx.x;
+  const ObliviousFeatureDesc d = descs[f_idx];
+  const int num_bin = d.num_bin;
+
+  if (d.is_categorical != 0u || num_bin <= 1 || num_bin > kMaxSmemBins) {
+    if (threadIdx.x == 0) {
+      ObliviousFeatureBest empty;
+      empty.total_gain = kMinScore;
+      empty.threshold = 0;
+      empty.inner_feature = d.inner_feature;
+      empty.real_feature = d.real_feature;
+      empty.default_left = 1;
+      empty.valid = 0;
+      empty.pad = 0;
+      out_best[f_idx] = empty;
+    }
+    return;
+  }
+
+  const uint64_t feat_base = d.hist_bin_offset * static_cast<uint64_t>(num_level_leaves);
+
+  // Phase 1: Exact integer inclusive prefix scan per leaf (in-place).
+  for (int u = threadIdx.x; u < num_level_leaves; u += blockDim.x) {
+    const uint64_t u_base = feat_base + static_cast<uint64_t>(u) * static_cast<uint64_t>(num_bin);
+    int64_t acc_g = 0;
+    int64_t acc_h = 0;
+    int32_t acc_c = 0;
+    for (int b = 0; b < num_bin; ++b) {
+      const uint64_t idx = u_base + static_cast<uint64_t>(b);
+      acc_g += hist_qg[idx];
+      acc_h += hist_qh[idx];
+      acc_c += hist_c[idx];
+      hist_qg[idx] = acc_g;
+      hist_qh[idx] = acc_h;
+      hist_c[idx] = acc_c;
+    }
+  }
+  __syncthreads();
+
+  const bool is_zero_missing = (d.missing_type == 1u);
+  const bool is_nan_missing = (d.missing_type == 2u);
+  const int max_thr_def_right = num_bin - 2;
+  const int max_thr_def_left = is_nan_missing ? (num_bin - 3) : (num_bin - 2);
+  const int num_dirs = (is_zero_missing || is_nan_missing) ? 2 : 1;
+
+  int forced_thr = -1;
+  if (extra_trees && max_thr_def_right >= 0) {
+    const uint64_t h = ObliviousSplitMix64CUDA(
+        (static_cast<uint64_t>(extra_seed) << 32) ^
+        (tree_counter * 0x9e3779b97f4a7c15ULL) ^
+        (static_cast<uint64_t>(depth) << 20) ^
+        static_cast<uint64_t>(d.real_feature));
+    forced_thr = static_cast<int>(h % static_cast<uint64_t>(max_thr_def_right + 1));
+  }
+
+  // Phase 2: Embarrassingly parallel threshold evaluation in exact deterministic leaf order.
+  double t_best_gain = kMinScore;
+  uint32_t t_best_thr = 0;
+  uint8_t t_best_dir = 2;
+  uint8_t t_best_valid = 0;
+
+  for (int dir = 0; dir < num_dirs; ++dir) {
+    const bool def_left = (num_dirs == 1) ? true : (dir == 0);
+    const int max_thr = def_left ? max_thr_def_left : max_thr_def_right;
+    if (max_thr < 0) {
+      continue;
+    }
+    for (int thr = threadIdx.x; thr <= max_thr; thr += blockDim.x) {
+      if (forced_thr >= 0 && thr != forced_thr) {
+        continue;
+      }
+      if (is_zero_missing && static_cast<uint32_t>(thr) == d.default_bin &&
+          !(def_left && d.default_bin == 0u)) {
+        continue;
+      }
+      double total_gain = 0.0;
+      uint8_t valid_flags = 0u;
+      for (int u = 0; u < num_level_leaves; ++u) {
+        const int32_t pcnt = leaf_c[u];
+        if (pcnt <= 0) {
+          continue;
+        }
+        const uint64_t u_base = feat_base + static_cast<uint64_t>(u) * static_cast<uint64_t>(num_bin);
+        int64_t lq_g = hist_qg[u_base + static_cast<uint64_t>(thr)];
+        int64_t lq_h = hist_qh[u_base + static_cast<uint64_t>(thr)];
+        int32_t lc = hist_c[u_base + static_cast<uint64_t>(thr)];
+        if (is_nan_missing && def_left) {
+          const int m = num_bin - 1;
+          const uint64_t m_idx = u_base + static_cast<uint64_t>(m);
+          lq_g += hist_qg[m_idx] - hist_qg[m_idx - 1];
+          lq_h += hist_qh[m_idx] - hist_qh[m_idx - 1];
+          lc += hist_c[m_idx] - hist_c[m_idx - 1];
+        } else if (is_zero_missing && static_cast<int>(d.default_bin) < num_bin) {
+          const int m = static_cast<int>(d.default_bin);
+          const uint64_t m_idx = u_base + static_cast<uint64_t>(m);
+          if (def_left && thr < m) {
+            lq_g += hist_qg[m_idx] - (m > 0 ? hist_qg[m_idx - 1] : 0LL);
+            lq_h += hist_qh[m_idx] - (m > 0 ? hist_qh[m_idx - 1] : 0LL);
+            lc += hist_c[m_idx] - (m > 0 ? hist_c[m_idx - 1] : 0);
+          } else if (!def_left && thr >= m) {
+            lq_g -= hist_qg[m_idx] - (m > 0 ? hist_qg[m_idx - 1] : 0LL);
+            lq_h -= hist_qh[m_idx] - (m > 0 ? hist_qh[m_idx - 1] : 0LL);
+            lc -= hist_c[m_idx] - (m > 0 ? hist_c[m_idx - 1] : 0);
+          }
+        }
+        const int32_t rc = pcnt - lc;
+        if (lc == 0 || rc == 0) {
+          continue;
+        }
+        const double lh = static_cast<double>(lq_h) * hess_scale;
+        const double rh = static_cast<double>(leaf_qh[u] - lq_h) * hess_scale;
+        if (lc < min_data_in_leaf || rc < min_data_in_leaf ||
+            lh < min_sum_hess || rh < min_sum_hess) {
+          valid_flags |= 2u;
+          break;
+        }
+        const double lg = static_cast<double>(lq_g) * grad_scale;
+        const double rg = static_cast<double>(leaf_qg[u] - lq_g) * grad_scale;
+        const double pout = leaf_out[u];
+        const double pgain = leaf_gain[u];
+        const double delta =
+            ObliviousLeafGainDevice(lg, lh, lc, pout, lambda_l1, l2_eff, max_delta_step, path_smooth) +
+            ObliviousLeafGainDevice(rg, rh, rc, pout, lambda_l1, l2_eff, max_delta_step, path_smooth) -
+            pgain;
+        total_gain += delta;
+        valid_flags |= 1u;
+      }
+      if (valid_flags == 1u && total_gain > min_gain_to_split) {
+        const uint8_t cur_dir = static_cast<uint8_t>(dir);
+        const bool better = (!t_best_valid) ||
+                            (total_gain > t_best_gain) ||
+                            (total_gain == t_best_gain &&
+                             (cur_dir < t_best_dir ||
+                              (cur_dir == t_best_dir && static_cast<uint32_t>(thr) < t_best_thr)));
+        if (better) {
+          t_best_gain = total_gain;
+          t_best_thr = static_cast<uint32_t>(thr);
+          t_best_dir = cur_dir;
+          t_best_valid = 1u;
+        }
+      }
+    }
+  }
+
+  // Phase 3: Deterministic block reduction with exact (gain, dir, thr) tie-breaking.
+  __shared__ double s_red_gain[kObliviousBlockSize];
+  __shared__ uint32_t s_red_thr[kObliviousBlockSize];
+  __shared__ uint8_t s_red_dir[kObliviousBlockSize];
+  __shared__ uint8_t s_red_valid[kObliviousBlockSize];
+
+  s_red_gain[threadIdx.x] = t_best_gain;
+  s_red_thr[threadIdx.x] = t_best_thr;
+  s_red_dir[threadIdx.x] = t_best_dir;
+  s_red_valid[threadIdx.x] = t_best_valid;
+  __syncthreads();
+
+  for (int offset = kObliviousBlockSize >> 1; offset > 0; offset >>= 1) {
+    if (threadIdx.x < offset) {
+      const int o = threadIdx.x + offset;
+      if (s_red_valid[o] != 0u) {
+        const bool take =
+            (s_red_valid[threadIdx.x] == 0u) ||
+            (s_red_gain[o] > s_red_gain[threadIdx.x]) ||
+            (s_red_gain[o] == s_red_gain[threadIdx.x] &&
+             (s_red_dir[o] < s_red_dir[threadIdx.x] ||
+              (s_red_dir[o] == s_red_dir[threadIdx.x] && s_red_thr[o] < s_red_thr[threadIdx.x])));
+        if (take) {
+          s_red_gain[threadIdx.x] = s_red_gain[o];
+          s_red_thr[threadIdx.x] = s_red_thr[o];
+          s_red_dir[threadIdx.x] = s_red_dir[o];
+          s_red_valid[threadIdx.x] = 1u;
+        }
+      }
+    }
+    __syncthreads();
+  }
+
+  if (threadIdx.x == 0) {
+    ObliviousFeatureBest res;
+    res.total_gain = s_red_valid[0] ? s_red_gain[0] : kMinScore;
+    res.threshold = s_red_valid[0] ? s_red_thr[0] : 0u;
+    res.inner_feature = d.inner_feature;
+    res.real_feature = d.real_feature;
+    res.default_left = (num_dirs == 1) ? 1u : (s_red_dir[0] == 0u ? 1u : 0u);
+    res.valid = s_red_valid[0];
+    res.pad = 0;
+    out_best[f_idx] = res;
+  }
+}
+
+template <bool USE_INDICES, bool IS_CAT>
+__global__ void ObliviousUpdateLeafIdAndSumsQuantKernel(
+    const data_size_t num_used_data,
+    const data_size_t* __restrict__ used_indices,
+    const uint32_t* __restrict__ packed_gh,
+    const ObliviousFeatureDesc desc,
+    const uint32_t threshold,
+    const bool default_left,
+    const uint32_t* __restrict__ cat_bitset,
+    const int cat_bitset_len,
+    const int next_num_leaves,
+    uint16_t* __restrict__ leaf_ids,
+    int64_t* __restrict__ next_leaf_qg,
+    int64_t* __restrict__ next_leaf_qh,
+    int32_t* __restrict__ next_leaf_c) {
+  const bool use_smem = (next_num_leaves <= kMaxSmemQuantI64Slots);
+  __shared__ int64_t s_qg[kMaxSmemQuantI64Slots];
+  __shared__ int64_t s_qh[kMaxSmemQuantI64Slots];
+  __shared__ int32_t s_c[kMaxSmemQuantI64Slots];
+
+  if (use_smem) {
+    for (int s = threadIdx.x; s < next_num_leaves; s += blockDim.x) {
+      s_qg[s] = 0;
+      s_qh[s] = 0;
+      s_c[s] = 0;
+    }
+    __syncthreads();
+  }
+
+  const size_t stride = static_cast<size_t>(gridDim.x) * static_cast<size_t>(blockDim.x);
+  for (size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+       i < static_cast<size_t>(num_used_data);
+       i += stride) {
+    const data_size_t row = USE_INDICES ? __ldg(used_indices + i) : static_cast<data_size_t>(i);
+    const uint32_t bin = ObliviousLoadBin(desc, row);
+    bool go_left = false;
+    if constexpr (IS_CAT) {
+      const uint32_t w_idx = bin >> 5;
+      go_left = (static_cast<int>(w_idx) < cat_bitset_len) &&
+                (((__ldg(cat_bitset + w_idx) >> (bin & 31u)) & 1u) != 0u);
+    } else {
+      if (desc.missing_type == 1u && bin == desc.default_bin) {
+        go_left = default_left;
+      } else if (desc.missing_type == 2u && bin == static_cast<uint32_t>(desc.num_bin - 1)) {
+        go_left = default_left;
+      } else {
+        go_left = (bin <= threshold);
+      }
+    }
+    const uint16_t new_leaf = static_cast<uint16_t>((leaf_ids[i] << 1) | (go_left ? 0u : 1u));
+    leaf_ids[i] = new_leaf;
+    int32_t qg = 0;
+    int32_t qh = 0;
+    ObliviousUnpackGH(__ldg(packed_gh + row), &qg, &qh);
+    if (use_smem) {
+      ObliviousAtomicAddInt64(&s_qg[new_leaf], static_cast<int64_t>(qg));
+      ObliviousAtomicAddInt64(&s_qh[new_leaf], static_cast<int64_t>(qh));
+      atomicAdd(&s_c[new_leaf], 1);
+    } else {
+      ObliviousAtomicAddInt64(&next_leaf_qg[new_leaf], static_cast<int64_t>(qg));
+      ObliviousAtomicAddInt64(&next_leaf_qh[new_leaf], static_cast<int64_t>(qh));
+      atomicAdd(&next_leaf_c[new_leaf], 1);
+    }
+  }
+
+  if (use_smem) {
+    __syncthreads();
+    for (int s = threadIdx.x; s < next_num_leaves; s += blockDim.x) {
+      const int32_t c = s_c[s];
+      if (c != 0) {
+        ObliviousAtomicAddInt64(&next_leaf_qg[s], s_qg[s]);
+        ObliviousAtomicAddInt64(&next_leaf_qh[s], s_qh[s]);
+        atomicAdd(&next_leaf_c[s], c);
+      }
+    }
+  }
+}
+
+template <bool USE_INDICES, bool CONST_HESS>
+__global__ void ObliviousRenewLeafExactSumsKernel(
+    const data_size_t num_used_data,
+    const data_size_t* __restrict__ used_indices,
+    const score_t* __restrict__ gradients,
+    const score_t* __restrict__ hessians,
+    const uint16_t* __restrict__ leaf_ids,
+    const int num_final_leaves,
+    double* __restrict__ exact_g,
+    double* __restrict__ exact_h,
+    int32_t* __restrict__ exact_c) {
+  const bool use_smem = (num_final_leaves <= kMaxSmemHistSlots);
+  __shared__ double s_g[kMaxSmemHistSlots];
+  __shared__ double s_h[kMaxSmemHistSlots];
+  __shared__ int32_t s_c[kMaxSmemHistSlots];
+
+  if (use_smem) {
+    for (int s = threadIdx.x; s < num_final_leaves; s += blockDim.x) {
+      s_g[s] = 0.0;
+      s_h[s] = 0.0;
+      s_c[s] = 0;
+    }
+    __syncthreads();
+  }
+
+  const size_t stride = static_cast<size_t>(gridDim.x) * static_cast<size_t>(blockDim.x);
+  for (size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+       i < static_cast<size_t>(num_used_data);
+       i += stride) {
+    const data_size_t row = USE_INDICES ? __ldg(used_indices + i) : static_cast<data_size_t>(i);
+    const uint16_t leaf = __ldg(leaf_ids + i);
+    const double g = static_cast<double>(__ldg(gradients + row));
+    const double h = CONST_HESS ? 1.0 : static_cast<double>(__ldg(hessians + row));
+    if (use_smem) {
+      atomicAdd(&s_g[leaf], g);
+      atomicAdd(&s_h[leaf], h);
+      atomicAdd(&s_c[leaf], 1);
+    } else {
+      atomicAdd(&exact_g[leaf], g);
+      atomicAdd(&exact_h[leaf], h);
+      atomicAdd(&exact_c[leaf], 1);
+    }
+  }
+
+  if (use_smem) {
+    __syncthreads();
+    for (int s = threadIdx.x; s < num_final_leaves; s += blockDim.x) {
+      const int32_t c = s_c[s];
+      if (c != 0) {
+        atomicAdd(&exact_g[s], s_g[s]);
+        atomicAdd(&exact_h[s], s_h[s]);
+        atomicAdd(&exact_c[s], c);
+      }
+    }
+  }
+}
+
+// Deterministic, zero-FP-atomic exact leaf renewal reduction (1 block per final leaf).
+// Each thread accumulates in strictly increasing row index order, followed by a fixed
+// binary-tree block reduction, making deterministic=true + quant_train_renew_leaf=true
+// bit-identical across runs.
+template <bool USE_INDICES, bool CONST_HESS>
+__global__ void ObliviousRenewLeafExactSumsDetKernel(
+    const data_size_t num_used_data,
+    const data_size_t* __restrict__ used_indices,
+    const score_t* __restrict__ gradients,
+    const score_t* __restrict__ hessians,
+    const uint16_t* __restrict__ leaf_ids,
+    double* __restrict__ exact_g,
+    double* __restrict__ exact_h,
+    int32_t* __restrict__ exact_c) {
+  const uint16_t target_leaf = static_cast<uint16_t>(blockIdx.x);
+  __shared__ double s_g[kObliviousBlockSize];
+  __shared__ double s_h[kObliviousBlockSize];
+  __shared__ int32_t s_c[kObliviousBlockSize];
+
+  double lg = 0.0;
+  double lh = 0.0;
+  int32_t lc = 0;
+  for (size_t i = static_cast<size_t>(threadIdx.x);
+       i < static_cast<size_t>(num_used_data);
+       i += static_cast<size_t>(blockDim.x)) {
+    if (__ldg(leaf_ids + i) == target_leaf) {
+      const data_size_t row = USE_INDICES ? __ldg(used_indices + i) : static_cast<data_size_t>(i);
+      lg += static_cast<double>(__ldg(gradients + row));
+      lh += CONST_HESS ? 1.0 : static_cast<double>(__ldg(hessians + row));
+      ++lc;
+    }
+  }
+  s_g[threadIdx.x] = lg;
+  s_h[threadIdx.x] = lh;
+  s_c[threadIdx.x] = lc;
+  __syncthreads();
+
+  for (int offset = kObliviousBlockSize >> 1; offset > 0; offset >>= 1) {
+    if (threadIdx.x < offset) {
+      s_g[threadIdx.x] += s_g[threadIdx.x + offset];
+      s_h[threadIdx.x] += s_h[threadIdx.x + offset];
+      s_c[threadIdx.x] += s_c[threadIdx.x + offset];
+    }
+    __syncthreads();
+  }
+  if (threadIdx.x == 0) {
+    exact_g[target_leaf] = s_g[0];
+    exact_h[target_leaf] = s_h[0];
+    exact_c[target_leaf] = s_c[0];
+  }
+}
+
 // Host helper for wide (>kMaxSmemBins) numerical or categorical features using the GPU-built histograms.
 void ScoreHostFeatureFromHist(
     const ObliviousFeatureDesc& d,
@@ -520,12 +1122,13 @@ void ScoreHostFeatureFromHist(
     bool* best_use_cat_l2,
     uint32_t* best_thr,
     bool* best_def_left,
-    std::vector<uint32_t>* best_cat_bins) {
+    std::vector<uint32_t>* best_cat_bins,
+    const double extra_l2 = 0.0) {
   const int num_bin = d.num_bin;
   const int32_t min_data = config->min_data_in_leaf;
   const double min_hess = config->min_sum_hessian_in_leaf;
   const double l1 = config->lambda_l1;
-  const double l2 = config->lambda_l2;
+  const double l2 = config->lambda_l2 + extra_l2;
   const double max_delta = config->max_delta_step;
   const double ps = config->path_smooth;
 
@@ -716,8 +1319,10 @@ void ScoreHostFeatureFromHist(
       }
     } else {
       std::sort(active_cats.begin(), active_cats.end(), [&](int a, int b) {
-        const double va = glob_g[static_cast<size_t>(a)] / (glob_h[static_cast<size_t>(a)] + config->cat_smooth);
-        const double vb = glob_g[static_cast<size_t>(b)] / (glob_h[static_cast<size_t>(b)] + config->cat_smooth);
+        const double da = glob_h[static_cast<size_t>(a)] + config->cat_smooth;
+        const double db = glob_h[static_cast<size_t>(b)] + config->cat_smooth;
+        const double va = (da > kEpsilon) ? (glob_g[static_cast<size_t>(a)] / da) : 0.0;
+        const double vb = (db > kEpsilon) ? (glob_g[static_cast<size_t>(b)] / db) : 0.0;
         if (va != vb) return va < vb;
         return a < b;
       });
@@ -765,7 +1370,8 @@ void CUDAObliviousTreeTrainer::Train(
     const uint64_t tree_counter,
     CUDATree* tree,
     int* cuda_data_index_to_leaf_index,
-    cudaStream_t stream) {
+    cudaStream_t stream,
+    const ObliviousQuantizedGradInput* quant) {
   CHECK_NOTNULL(train_data);
   CHECK_NOTNULL(column_data);
   CHECK_NOTNULL(config);
@@ -780,48 +1386,49 @@ void CUDAObliviousTreeTrainer::Train(
     return;
   }
 
-  // Ensure per-row and per-leaf buffers.
-  if (d_leaf_ids_.Size() < static_cast<size_t>(num_used_data)) {
-    d_leaf_ids_.Resize(static_cast<size_t>(num_used_data));
-  }
-  if (d_leaf_g_.Size() < static_cast<size_t>(max_leaves)) {
-    d_leaf_g_.Resize(static_cast<size_t>(max_leaves));
-    d_leaf_h_.Resize(static_cast<size_t>(max_leaves));
-    d_leaf_c_.Resize(static_cast<size_t>(max_leaves));
-    d_leaf_out_.Resize(static_cast<size_t>(max_leaves));
-    d_leaf_gain_.Resize(static_cast<size_t>(max_leaves));
-    d_bit_to_tree_leaf_.Resize(static_cast<size_t>(max_leaves));
+  const bool use_quant = (quant != nullptr && quant->packed_gh != nullptr);
+  if (use_quant) {
+    CHECK_NOTNULL(quant->grad_scale_ptr);
+    CHECK_NOTNULL(quant->hess_scale_ptr);
   }
 
-  // Initialize leaf_ids = 0 and reduce exact root (sum_g, sum_h, cnt).
-  CUDASUCCESS_OR_FATAL(cudaMemsetAsync(d_leaf_g_.RawData(), 0, sizeof(double), stream));
-  CUDASUCCESS_OR_FATAL(cudaMemsetAsync(d_leaf_h_.RawData(), 0, sizeof(double), stream));
-  CUDASUCCESS_OR_FATAL(cudaMemsetAsync(d_leaf_c_.RawData(), 0, sizeof(int32_t), stream));
+  // Ensure per-row and per-leaf scratch buffers independently so a partial OOM on retry never leaves
+  // any companion buffer undersized, and use ResizeDiscard since scratch buffers are always overwritten.
+  const size_t n_used_sz = static_cast<size_t>(num_used_data);
+  const size_t max_leaves_sz = static_cast<size_t>(max_leaves);
+  if (d_leaf_ids_.Size() < n_used_sz) {
+    d_leaf_ids_.ResizeDiscard(n_used_sz);
+  }
+  if (d_leaf_g_.Size() < max_leaves_sz) {
+    d_leaf_g_.ResizeDiscard(max_leaves_sz);
+  }
+  if (d_leaf_h_.Size() < max_leaves_sz) {
+    d_leaf_h_.ResizeDiscard(max_leaves_sz);
+  }
+  if (d_leaf_c_.Size() < max_leaves_sz) {
+    d_leaf_c_.ResizeDiscard(max_leaves_sz);
+  }
+  if (d_leaf_out_.Size() < max_leaves_sz) {
+    d_leaf_out_.ResizeDiscard(max_leaves_sz);
+  }
+  if (d_leaf_gain_.Size() < max_leaves_sz) {
+    d_leaf_gain_.ResizeDiscard(max_leaves_sz);
+  }
+  if (d_bit_to_tree_leaf_.Size() < max_leaves_sz) {
+    d_bit_to_tree_leaf_.ResizeDiscard(max_leaves_sz);
+  }
+  if (use_quant) {
+    if (d_leaf_qg_.Size() < max_leaves_sz) {
+      d_leaf_qg_.ResizeDiscard(max_leaves_sz);
+    }
+    if (d_leaf_qh_.Size() < max_leaves_sz) {
+      d_leaf_qh_.ResizeDiscard(max_leaves_sz);
+    }
+  }
+
   const int init_blocks = std::min<int>(
       1024, std::max<int>(1, (num_used_data + kObliviousBlockSize - 1) / kObliviousBlockSize));
   const bool use_idx = (used_indices != nullptr);
-  if (use_idx) {
-    if (is_constant_hessian) {
-      ObliviousInitRootKernel<true, true><<<init_blocks, kObliviousBlockSize, 0, stream>>>(
-          num_used_data, used_indices, gradients, hessians, d_leaf_ids_.RawData(),
-          d_leaf_g_.RawData(), d_leaf_h_.RawData(), d_leaf_c_.RawData());
-    } else {
-      ObliviousInitRootKernel<true, false><<<init_blocks, kObliviousBlockSize, 0, stream>>>(
-          num_used_data, used_indices, gradients, hessians, d_leaf_ids_.RawData(),
-          d_leaf_g_.RawData(), d_leaf_h_.RawData(), d_leaf_c_.RawData());
-    }
-  } else {
-    if (is_constant_hessian) {
-      ObliviousInitRootKernel<false, true><<<init_blocks, kObliviousBlockSize, 0, stream>>>(
-          num_used_data, nullptr, gradients, hessians, d_leaf_ids_.RawData(),
-          d_leaf_g_.RawData(), d_leaf_h_.RawData(), d_leaf_c_.RawData());
-    } else {
-      ObliviousInitRootKernel<false, false><<<init_blocks, kObliviousBlockSize, 0, stream>>>(
-          num_used_data, nullptr, gradients, hessians, d_leaf_ids_.RawData(),
-          d_leaf_g_.RawData(), d_leaf_h_.RawData(), d_leaf_c_.RawData());
-    }
-  }
-  CUDASUCCESS_OR_FATAL(cudaGetLastError());
 
   std::vector<double> h_leaf_g(static_cast<size_t>(max_leaves), 0.0);
   std::vector<double> h_leaf_h(static_cast<size_t>(max_leaves), 0.0);
@@ -829,40 +1436,95 @@ void CUDAObliviousTreeTrainer::Train(
   std::vector<double> h_leaf_out(static_cast<size_t>(max_leaves), 0.0);
   std::vector<double> h_leaf_gain(static_cast<size_t>(max_leaves), 0.0);
 
-  CopyFromCUDADeviceToHostAsync<double>(h_leaf_g.data(), d_leaf_g_.RawData(), 1, stream, __FILE__, __LINE__);
-  CopyFromCUDADeviceToHostAsync<double>(h_leaf_h.data(), d_leaf_h_.RawData(), 1, stream, __FILE__, __LINE__);
-  CopyFromCUDADeviceToHostAsync<int32_t>(h_leaf_c.data(), d_leaf_c_.RawData(), 1, stream, __FILE__, __LINE__);
-  SynchronizeCUDAStream(stream, __FILE__, __LINE__);
+  double grad_scale = 1.0;
+  double hess_scale = 1.0;
+  double extra_l2 = 0.0;
+
+  // Initialize leaf_ids = 0 and reduce exact root (sum_g, sum_h, cnt).
+  if (use_quant) {
+    CUDASUCCESS_OR_FATAL(cudaMemsetAsync(d_leaf_qg_.RawData(), 0, sizeof(int64_t), stream));
+    CUDASUCCESS_OR_FATAL(cudaMemsetAsync(d_leaf_qh_.RawData(), 0, sizeof(int64_t), stream));
+    CUDASUCCESS_OR_FATAL(cudaMemsetAsync(d_leaf_c_.RawData(), 0, sizeof(int32_t), stream));
+    if (use_idx) {
+      ObliviousInitRootQuantKernel<true><<<init_blocks, kObliviousBlockSize, 0, stream>>>(
+          num_used_data, used_indices, quant->packed_gh, d_leaf_ids_.RawData(),
+          d_leaf_qg_.RawData(), d_leaf_qh_.RawData(), d_leaf_c_.RawData());
+    } else {
+      ObliviousInitRootQuantKernel<false><<<init_blocks, kObliviousBlockSize, 0, stream>>>(
+          num_used_data, nullptr, quant->packed_gh, d_leaf_ids_.RawData(),
+          d_leaf_qg_.RawData(), d_leaf_qh_.RawData(), d_leaf_c_.RawData());
+    }
+    CUDASUCCESS_OR_FATAL(cudaGetLastError());
+
+    int64_t root_qg = 0;
+    int64_t root_qh = 0;
+    score_t h_grad_scale_raw = 0;
+    score_t h_hess_scale_raw = 0;
+    CopyFromCUDADeviceToHostAsync<int64_t>(&root_qg, d_leaf_qg_.RawDataReadOnly(), 1, stream, __FILE__, __LINE__);
+    CopyFromCUDADeviceToHostAsync<int64_t>(&root_qh, d_leaf_qh_.RawDataReadOnly(), 1, stream, __FILE__, __LINE__);
+    CopyFromCUDADeviceToHostAsync<int32_t>(h_leaf_c.data(), d_leaf_c_.RawDataReadOnly(), 1, stream, __FILE__, __LINE__);
+    CopyFromCUDADeviceToHostAsync<score_t>(&h_grad_scale_raw, quant->grad_scale_ptr, 1, stream, __FILE__, __LINE__);
+    CopyFromCUDADeviceToHostAsync<score_t>(&h_hess_scale_raw, quant->hess_scale_ptr, 1, stream, __FILE__, __LINE__);
+    SynchronizeCUDAStream(stream, __FILE__, __LINE__);
+
+    grad_scale = static_cast<double>(h_grad_scale_raw);
+    hess_scale = static_cast<double>(h_hess_scale_raw);
+    extra_l2 = quant->hessian_ridge_quanta * hess_scale;
+    h_leaf_g[0] = static_cast<double>(root_qg) * grad_scale;
+    h_leaf_h[0] = static_cast<double>(root_qh) * hess_scale;
+  } else {
+    CUDASUCCESS_OR_FATAL(cudaMemsetAsync(d_leaf_g_.RawData(), 0, sizeof(double), stream));
+    CUDASUCCESS_OR_FATAL(cudaMemsetAsync(d_leaf_h_.RawData(), 0, sizeof(double), stream));
+    CUDASUCCESS_OR_FATAL(cudaMemsetAsync(d_leaf_c_.RawData(), 0, sizeof(int32_t), stream));
+    if (use_idx) {
+      if (is_constant_hessian) {
+        ObliviousInitRootKernel<true, true><<<init_blocks, kObliviousBlockSize, 0, stream>>>(
+            num_used_data, used_indices, gradients, hessians, d_leaf_ids_.RawData(),
+            d_leaf_g_.RawData(), d_leaf_h_.RawData(), d_leaf_c_.RawData());
+      } else {
+        ObliviousInitRootKernel<true, false><<<init_blocks, kObliviousBlockSize, 0, stream>>>(
+            num_used_data, used_indices, gradients, hessians, d_leaf_ids_.RawData(),
+            d_leaf_g_.RawData(), d_leaf_h_.RawData(), d_leaf_c_.RawData());
+      }
+    } else {
+      if (is_constant_hessian) {
+        ObliviousInitRootKernel<false, true><<<init_blocks, kObliviousBlockSize, 0, stream>>>(
+            num_used_data, nullptr, gradients, hessians, d_leaf_ids_.RawData(),
+            d_leaf_g_.RawData(), d_leaf_h_.RawData(), d_leaf_c_.RawData());
+      } else {
+        ObliviousInitRootKernel<false, false><<<init_blocks, kObliviousBlockSize, 0, stream>>>(
+            num_used_data, nullptr, gradients, hessians, d_leaf_ids_.RawData(),
+            d_leaf_g_.RawData(), d_leaf_h_.RawData(), d_leaf_c_.RawData());
+      }
+    }
+    CUDASUCCESS_OR_FATAL(cudaGetLastError());
+
+    CopyFromCUDADeviceToHostAsync<double>(h_leaf_g.data(), d_leaf_g_.RawDataReadOnly(), 1, stream, __FILE__, __LINE__);
+    CopyFromCUDADeviceToHostAsync<double>(h_leaf_h.data(), d_leaf_h_.RawDataReadOnly(), 1, stream, __FILE__, __LINE__);
+    CopyFromCUDADeviceToHostAsync<int32_t>(h_leaf_c.data(), d_leaf_c_.RawDataReadOnly(), 1, stream, __FILE__, __LINE__);
+    SynchronizeCUDAStream(stream, __FILE__, __LINE__);
+  }
 
   const double l1 = config->lambda_l1;
   const double l2 = config->lambda_l2;
+  const double l2_eff = l2 + extra_l2;
   const double max_delta = config->max_delta_step;
   const double ps = config->path_smooth;
 
-  // Root node is never path-smoothed (matches standard leaf-wise learner).
+  // Root node is never path-smoothed and uses plain l2 for its leaf output (matching leaf-wise stumps),
+  // while its baseline split gain uses l2_eff to match the child gain formula.
   h_leaf_out[0] = ObliviousLeafOutputDevice(h_leaf_g[0], h_leaf_h[0], h_leaf_c[0], 0.0, l1, l2, max_delta, 0.0);
-  h_leaf_gain[0] = ObliviousLeafGainDevice(h_leaf_g[0], h_leaf_h[0], h_leaf_c[0], 0.0, l1, l2, max_delta, 0.0);
+  h_leaf_gain[0] = ObliviousLeafGainDevice(h_leaf_g[0], h_leaf_h[0], h_leaf_c[0], 0.0, l1, l2_eff, max_delta, 0.0);
   tree->SetLeafOutput(0, h_leaf_out[0]);
 
-  if (h_leaf_c[0] < 2 * config->min_data_in_leaf) {
-    // Stump: write leaf 0 map and materialize retained leaf values cleanly.
-    std::vector<CUDATreeHostSplit> empty_splits;
-    tree->RebuildFromHostSplits(empty_splits, stream);
-    int32_t zero_map = 0;
-    CopyFromHostToCUDADeviceAsync<int32_t>(d_bit_to_tree_leaf_.RawData(), &zero_map, 1, stream, __FILE__, __LINE__);
-    if (use_idx) {
-      ObliviousWriteLeafMapKernel<true><<<init_blocks, kObliviousBlockSize, 0, stream>>>(
-          num_used_data, used_indices, d_leaf_ids_.RawDataReadOnly(),
-          d_bit_to_tree_leaf_.RawDataReadOnly(), cuda_data_index_to_leaf_index);
-    } else {
-      ObliviousWriteLeafMapKernel<false><<<init_blocks, kObliviousBlockSize, 0, stream>>>(
-          num_used_data, nullptr, d_leaf_ids_.RawDataReadOnly(),
-          d_bit_to_tree_leaf_.RawDataReadOnly(), cuda_data_index_to_leaf_index);
-    }
-    CUDASUCCESS_OR_FATAL(cudaGetLastError());
-    return;
-  }
+  std::vector<CUDATreeHostSplit> host_splits;
+  host_splits.reserve(static_cast<size_t>(max_leaves - 1));
+  // Mapping from current level's bit-order leaf b in [0, 2^d) to Tree leaf ID.
+  std::vector<int32_t> bit_to_tree_leaf = {0};
+  int next_tree_leaf_id = 1;
+  std::vector<int8_t> bynode_scratch;
 
+  if (h_leaf_c[0] >= 2 * config->min_data_in_leaf) {
   // Pre-resolve column descriptors for all tree-sampled features once per tree.
   const std::vector<int8_t>& used_bytree = col_sampler->is_feature_used_bytree();
   const bool use_packed_view = !column_data->original_column_view_active() && column_data->packed_column_view_active();
@@ -921,13 +1583,6 @@ void CUDAObliviousTreeTrainer::Train(
     all_descs.push_back(desc);
   }
 
-  std::vector<CUDATreeHostSplit> host_splits;
-  host_splits.reserve(static_cast<size_t>(max_leaves - 1));
-  // Mapping from current level's bit-order leaf b in [0, 2^d) to Tree leaf ID.
-  std::vector<int32_t> bit_to_tree_leaf = {0};
-  int next_tree_leaf_id = 1;
-  std::vector<int8_t> bynode_scratch;
-
   for (int d = 0; d < target_depth; ++d) {
     const int num_level_leaves = 1 << d;
     bool any_splittable = false;
@@ -948,12 +1603,22 @@ void CUDAObliviousTreeTrainer::Train(
         d_leaf_gain_.RawData(), h_leaf_gain.data(), static_cast<size_t>(num_level_leaves), stream, __FILE__, __LINE__);
 
     // Filter bynode features for this level if feature_fraction_bynode < 1.0.
+    // On the quantized path, use ColSampler::GetByNodeKeyed keyed by (tree_counter, depth)
+    // so feature sampling is independent of slot history / forest_group scheduling.
     std::vector<ObliviousFeatureDesc> level_descs;
     if (config->feature_fraction_bynode < 1.0 - kEpsilon) {
-      const std::vector<int8_t>& mask = col_sampler->GetByNode(tree, bit_to_tree_leaf[0], &bynode_scratch);
+      const int8_t* mask_ptr = nullptr;
+      if (use_quant) {
+        bynode_scratch.resize(static_cast<size_t>(num_features));
+        const uint64_t node_key = ColSampler::MixKey((tree_counter << 8) ^ static_cast<uint64_t>(d));
+        col_sampler->GetByNodeKeyed(node_key, bynode_scratch.data());
+        mask_ptr = bynode_scratch.data();
+      } else {
+        mask_ptr = col_sampler->GetByNode(tree, bit_to_tree_leaf[0], &bynode_scratch).data();
+      }
       level_descs.reserve(all_descs.size());
       for (const auto& desc : all_descs) {
-        if (mask[static_cast<size_t>(desc.inner_feature)]) {
+        if (mask_ptr[static_cast<size_t>(desc.inner_feature)]) {
           level_descs.push_back(desc);
         }
       }
@@ -975,7 +1640,8 @@ void CUDAObliviousTreeTrainer::Train(
     ObliviousFeatureDesc best_desc{};
 
     // Process features in bounded-VRAM chunks.
-    const size_t bytes_per_bin_per_leaf = sizeof(double) + sizeof(double) + sizeof(int32_t);
+    const size_t bytes_per_bin_per_leaf =
+        (use_quant ? (sizeof(int64_t) * 2) : (sizeof(double) * 2)) + sizeof(int32_t);
     const uint64_t max_chunk_bins = std::max<uint64_t>(
         1ULL,
         kMaxHistChunkBytes / (static_cast<uint64_t>(num_level_leaves) * bytes_per_bin_per_leaf));
@@ -997,21 +1663,45 @@ void CUDAObliviousTreeTrainer::Train(
       const size_t total_slots = static_cast<size_t>(chunk_bins) * static_cast<size_t>(num_level_leaves);
 
       if (d_chunk_descs_.Size() < static_cast<size_t>(chunk_n)) {
-        d_chunk_descs_.Resize(static_cast<size_t>(chunk_n));
-        d_chunk_best_.Resize(static_cast<size_t>(chunk_n));
+        d_chunk_descs_.ResizeDiscard(static_cast<size_t>(chunk_n));
       }
-      if (d_hist_g_.Size() < total_slots) {
-        d_hist_g_.Resize(total_slots);
-        d_hist_h_.Resize(total_slots);
-        d_hist_c_.Resize(total_slots);
+      if (d_chunk_best_.Size() < static_cast<size_t>(chunk_n)) {
+        d_chunk_best_.ResizeDiscard(static_cast<size_t>(chunk_n));
+      }
+      if (use_quant) {
+        if (d_hist_qg_.Size() < total_slots) {
+          d_hist_qg_.ResizeDiscard(total_slots);
+        }
+        if (d_hist_qh_.Size() < total_slots) {
+          d_hist_qh_.ResizeDiscard(total_slots);
+        }
+        if (d_hist_c_.Size() < total_slots) {
+          d_hist_c_.ResizeDiscard(total_slots);
+        }
+      } else {
+        if (d_hist_g_.Size() < total_slots) {
+          d_hist_g_.ResizeDiscard(total_slots);
+        }
+        if (d_hist_h_.Size() < total_slots) {
+          d_hist_h_.ResizeDiscard(total_slots);
+        }
+        if (d_hist_c_.Size() < total_slots) {
+          d_hist_c_.ResizeDiscard(total_slots);
+        }
       }
 
       CopyFromHostToCUDADeviceAsync<ObliviousFeatureDesc>(
           d_chunk_descs_.RawData(), level_descs.data() + cursor,
           static_cast<size_t>(chunk_n), stream, __FILE__, __LINE__);
-      CUDASUCCESS_OR_FATAL(cudaMemsetAsync(d_hist_g_.RawData(), 0, total_slots * sizeof(double), stream));
-      CUDASUCCESS_OR_FATAL(cudaMemsetAsync(d_hist_h_.RawData(), 0, total_slots * sizeof(double), stream));
-      CUDASUCCESS_OR_FATAL(cudaMemsetAsync(d_hist_c_.RawData(), 0, total_slots * sizeof(int32_t), stream));
+      if (use_quant) {
+        CUDASUCCESS_OR_FATAL(cudaMemsetAsync(d_hist_qg_.RawData(), 0, total_slots * sizeof(int64_t), stream));
+        CUDASUCCESS_OR_FATAL(cudaMemsetAsync(d_hist_qh_.RawData(), 0, total_slots * sizeof(int64_t), stream));
+        CUDASUCCESS_OR_FATAL(cudaMemsetAsync(d_hist_c_.RawData(), 0, total_slots * sizeof(int32_t), stream));
+      } else {
+        CUDASUCCESS_OR_FATAL(cudaMemsetAsync(d_hist_g_.RawData(), 0, total_slots * sizeof(double), stream));
+        CUDASUCCESS_OR_FATAL(cudaMemsetAsync(d_hist_h_.RawData(), 0, total_slots * sizeof(double), stream));
+        CUDASUCCESS_OR_FATAL(cudaMemsetAsync(d_hist_c_.RawData(), 0, total_slots * sizeof(int32_t), stream));
+      }
 
       // Choose row-tile parallelism so SMs stay saturated regardless of feature count.
       const int target_blocks = std::max<int>(1, 512 / std::max(1, chunk_n));
@@ -1019,43 +1709,94 @@ void CUDAObliviousTreeTrainer::Train(
       const int row_tiles = std::min<int>(std::max<int>(1, target_blocks), std::min<int>(64, max_row_tiles));
       const dim3 hist_grid(static_cast<unsigned int>(chunk_n), static_cast<unsigned int>(row_tiles), 1u);
 
-      if (use_idx) {
-        if (is_constant_hessian) {
-          ObliviousBuildHistChunkKernel<true, true><<<hist_grid, kObliviousBlockSize, 0, stream>>>(
-              num_used_data, used_indices, gradients, hessians, d_leaf_ids_.RawDataReadOnly(),
-              d_chunk_descs_.RawDataReadOnly(), num_level_leaves,
-              d_hist_g_.RawData(), d_hist_h_.RawData(), d_hist_c_.RawData());
+      if (use_quant) {
+        // Exact worst-case rows visited by blockIdx.y == 0 under grid-stride of (row_tiles * blockDim.x).
+        const uint64_t tile_stride_rows = static_cast<uint64_t>(row_tiles) * static_cast<uint64_t>(kObliviousBlockSize);
+        const uint64_t max_rows_in_tile =
+            ((static_cast<uint64_t>(num_used_data) / tile_stride_rows) + 1ULL) *
+            static_cast<uint64_t>(kObliviousBlockSize);
+        const uint64_t max_q_mag =
+            (quant->num_grad_quant_bins > 0)
+                ? std::min<uint64_t>(32768ULL, static_cast<uint64_t>(quant->num_grad_quant_bins) * 2ULL + 16ULL)
+                : 32768ULL;
+        const bool can_use_smem_i32 = (max_rows_in_tile <= 2000000000ULL / max_q_mag);
+        if (can_use_smem_i32) {
+          if (use_idx) {
+            ObliviousBuildHistChunkQuantI32Kernel<true><<<hist_grid, kObliviousBlockSize, 0, stream>>>(
+                num_used_data, used_indices, quant->packed_gh, d_leaf_ids_.RawDataReadOnly(),
+                d_chunk_descs_.RawDataReadOnly(), num_level_leaves,
+                d_hist_qg_.RawData(), d_hist_qh_.RawData(), d_hist_c_.RawData());
+          } else {
+            ObliviousBuildHistChunkQuantI32Kernel<false><<<hist_grid, kObliviousBlockSize, 0, stream>>>(
+                num_used_data, nullptr, quant->packed_gh, d_leaf_ids_.RawDataReadOnly(),
+                d_chunk_descs_.RawDataReadOnly(), num_level_leaves,
+                d_hist_qg_.RawData(), d_hist_qh_.RawData(), d_hist_c_.RawData());
+          }
         } else {
-          ObliviousBuildHistChunkKernel<true, false><<<hist_grid, kObliviousBlockSize, 0, stream>>>(
-              num_used_data, used_indices, gradients, hessians, d_leaf_ids_.RawDataReadOnly(),
-              d_chunk_descs_.RawDataReadOnly(), num_level_leaves,
-              d_hist_g_.RawData(), d_hist_h_.RawData(), d_hist_c_.RawData());
+          if (use_idx) {
+            ObliviousBuildHistChunkQuantI64Kernel<true><<<hist_grid, kObliviousBlockSize, 0, stream>>>(
+                num_used_data, used_indices, quant->packed_gh, d_leaf_ids_.RawDataReadOnly(),
+                d_chunk_descs_.RawDataReadOnly(), num_level_leaves,
+                d_hist_qg_.RawData(), d_hist_qh_.RawData(), d_hist_c_.RawData());
+          } else {
+            ObliviousBuildHistChunkQuantI64Kernel<false><<<hist_grid, kObliviousBlockSize, 0, stream>>>(
+                num_used_data, nullptr, quant->packed_gh, d_leaf_ids_.RawDataReadOnly(),
+                d_chunk_descs_.RawDataReadOnly(), num_level_leaves,
+                d_hist_qg_.RawData(), d_hist_qh_.RawData(), d_hist_c_.RawData());
+          }
         }
-      } else {
-        if (is_constant_hessian) {
-          ObliviousBuildHistChunkKernel<false, true><<<hist_grid, kObliviousBlockSize, 0, stream>>>(
-              num_used_data, nullptr, gradients, hessians, d_leaf_ids_.RawDataReadOnly(),
-              d_chunk_descs_.RawDataReadOnly(), num_level_leaves,
-              d_hist_g_.RawData(), d_hist_h_.RawData(), d_hist_c_.RawData());
-        } else {
-          ObliviousBuildHistChunkKernel<false, false><<<hist_grid, kObliviousBlockSize, 0, stream>>>(
-              num_used_data, nullptr, gradients, hessians, d_leaf_ids_.RawDataReadOnly(),
-              d_chunk_descs_.RawDataReadOnly(), num_level_leaves,
-              d_hist_g_.RawData(), d_hist_h_.RawData(), d_hist_c_.RawData());
-        }
-      }
-      CUDASUCCESS_OR_FATAL(cudaGetLastError());
+        CUDASUCCESS_OR_FATAL(cudaGetLastError());
 
-      ObliviousFindBestNumericalChunkKernel<<<chunk_n, kObliviousBlockSize, 0, stream>>>(
-          d_chunk_descs_.RawDataReadOnly(), num_level_leaves,
-          d_hist_g_.RawDataReadOnly(), d_hist_h_.RawDataReadOnly(), d_hist_c_.RawDataReadOnly(),
-          d_leaf_g_.RawDataReadOnly(), d_leaf_h_.RawDataReadOnly(), d_leaf_c_.RawDataReadOnly(),
-          d_leaf_out_.RawDataReadOnly(), d_leaf_gain_.RawDataReadOnly(),
-          config->min_data_in_leaf, config->min_sum_hessian_in_leaf,
-          l1, l2, max_delta, ps, config->min_gain_to_split,
-          config->extra_trees, config->extra_seed, tree_counter, d,
-          d_chunk_best_.RawData());
-      CUDASUCCESS_OR_FATAL(cudaGetLastError());
+        ObliviousFindBestNumericalChunkQuantKernel<<<chunk_n, kObliviousBlockSize, 0, stream>>>(
+            d_chunk_descs_.RawDataReadOnly(), num_level_leaves,
+            d_hist_qg_.RawData(), d_hist_qh_.RawData(), d_hist_c_.RawData(),
+            d_leaf_qg_.RawDataReadOnly(), d_leaf_qh_.RawDataReadOnly(), d_leaf_c_.RawDataReadOnly(),
+            d_leaf_out_.RawDataReadOnly(), d_leaf_gain_.RawDataReadOnly(),
+            grad_scale, hess_scale,
+            config->min_data_in_leaf, config->min_sum_hessian_in_leaf,
+            l1, l2_eff, max_delta, ps, config->min_gain_to_split,
+            config->extra_trees, config->extra_seed, tree_counter, d,
+            d_chunk_best_.RawData());
+        CUDASUCCESS_OR_FATAL(cudaGetLastError());
+      } else {
+        if (use_idx) {
+          if (is_constant_hessian) {
+            ObliviousBuildHistChunkKernel<true, true><<<hist_grid, kObliviousBlockSize, 0, stream>>>(
+                num_used_data, used_indices, gradients, hessians, d_leaf_ids_.RawDataReadOnly(),
+                d_chunk_descs_.RawDataReadOnly(), num_level_leaves,
+                d_hist_g_.RawData(), d_hist_h_.RawData(), d_hist_c_.RawData());
+          } else {
+            ObliviousBuildHistChunkKernel<true, false><<<hist_grid, kObliviousBlockSize, 0, stream>>>(
+                num_used_data, used_indices, gradients, hessians, d_leaf_ids_.RawDataReadOnly(),
+                d_chunk_descs_.RawDataReadOnly(), num_level_leaves,
+                d_hist_g_.RawData(), d_hist_h_.RawData(), d_hist_c_.RawData());
+          }
+        } else {
+          if (is_constant_hessian) {
+            ObliviousBuildHistChunkKernel<false, true><<<hist_grid, kObliviousBlockSize, 0, stream>>>(
+                num_used_data, nullptr, gradients, hessians, d_leaf_ids_.RawDataReadOnly(),
+                d_chunk_descs_.RawDataReadOnly(), num_level_leaves,
+                d_hist_g_.RawData(), d_hist_h_.RawData(), d_hist_c_.RawData());
+          } else {
+            ObliviousBuildHistChunkKernel<false, false><<<hist_grid, kObliviousBlockSize, 0, stream>>>(
+                num_used_data, nullptr, gradients, hessians, d_leaf_ids_.RawDataReadOnly(),
+                d_chunk_descs_.RawDataReadOnly(), num_level_leaves,
+                d_hist_g_.RawData(), d_hist_h_.RawData(), d_hist_c_.RawData());
+          }
+        }
+        CUDASUCCESS_OR_FATAL(cudaGetLastError());
+
+        ObliviousFindBestNumericalChunkKernel<<<chunk_n, kObliviousBlockSize, 0, stream>>>(
+            d_chunk_descs_.RawDataReadOnly(), num_level_leaves,
+            d_hist_g_.RawDataReadOnly(), d_hist_h_.RawDataReadOnly(), d_hist_c_.RawDataReadOnly(),
+            d_leaf_g_.RawDataReadOnly(), d_leaf_h_.RawDataReadOnly(), d_leaf_c_.RawDataReadOnly(),
+            d_leaf_out_.RawDataReadOnly(), d_leaf_gain_.RawDataReadOnly(),
+            config->min_data_in_leaf, config->min_sum_hessian_in_leaf,
+            l1, l2, max_delta, ps, config->min_gain_to_split,
+            config->extra_trees, config->extra_seed, tree_counter, d,
+            d_chunk_best_.RawData());
+        CUDASUCCESS_OR_FATAL(cudaGetLastError());
+      }
 
       std::vector<ObliviousFeatureBest> h_chunk_best(static_cast<size_t>(chunk_n));
       CopyFromCUDADeviceToHostAsync<ObliviousFeatureBest>(
@@ -1081,18 +1822,37 @@ void CUDAObliviousTreeTrainer::Train(
         }
       }
       std::vector<double> batch_fg(total_host_slots), batch_fh(total_host_slots);
+      std::vector<int64_t> batch_fqg, batch_fqh;
       std::vector<int32_t> batch_fc(total_host_slots);
+      if (use_quant && total_host_slots > 0) {
+        batch_fqg.resize(total_host_slots);
+        batch_fqh.resize(total_host_slots);
+      }
       for (const auto& sl : host_slices) {
         const ObliviousFeatureDesc& fd = level_descs[cursor + static_cast<size_t>(sl.chunk_idx)];
         const size_t f_off = static_cast<size_t>(fd.hist_bin_offset) * static_cast<size_t>(num_level_leaves);
-        CopyFromCUDADeviceToHostAsync<double>(
-            batch_fg.data() + sl.host_offset, d_hist_g_.RawDataReadOnly() + f_off, sl.slots, stream, __FILE__, __LINE__);
-        CopyFromCUDADeviceToHostAsync<double>(
-            batch_fh.data() + sl.host_offset, d_hist_h_.RawDataReadOnly() + f_off, sl.slots, stream, __FILE__, __LINE__);
+        if (use_quant) {
+          CopyFromCUDADeviceToHostAsync<int64_t>(
+              batch_fqg.data() + sl.host_offset, d_hist_qg_.RawDataReadOnly() + f_off, sl.slots, stream, __FILE__, __LINE__);
+          CopyFromCUDADeviceToHostAsync<int64_t>(
+              batch_fqh.data() + sl.host_offset, d_hist_qh_.RawDataReadOnly() + f_off, sl.slots, stream, __FILE__, __LINE__);
+        } else {
+          CopyFromCUDADeviceToHostAsync<double>(
+              batch_fg.data() + sl.host_offset, d_hist_g_.RawDataReadOnly() + f_off, sl.slots, stream, __FILE__, __LINE__);
+          CopyFromCUDADeviceToHostAsync<double>(
+              batch_fh.data() + sl.host_offset, d_hist_h_.RawDataReadOnly() + f_off, sl.slots, stream, __FILE__, __LINE__);
+        }
         CopyFromCUDADeviceToHostAsync<int32_t>(
             batch_fc.data() + sl.host_offset, d_hist_c_.RawDataReadOnly() + f_off, sl.slots, stream, __FILE__, __LINE__);
       }
       SynchronizeCUDAStream(stream, __FILE__, __LINE__);
+
+      if (use_quant && total_host_slots > 0) {
+        for (size_t s = 0; s < total_host_slots; ++s) {
+          batch_fg[s] = static_cast<double>(batch_fqg[s]) * grad_scale;
+          batch_fh[s] = static_cast<double>(batch_fqh[s]) * hess_scale;
+        }
+      }
 
       size_t host_slice_pos = 0;
       for (int i = 0; i < chunk_n; ++i) {
@@ -1106,7 +1866,7 @@ void CUDAObliviousTreeTrainer::Train(
               h_leaf_g, h_leaf_h, h_leaf_c, h_leaf_out, h_leaf_gain,
               config, tree_counter, d,
               &best_gain, &best_inner_f, &best_real_f, &best_is_cat, &best_use_cat_l2,
-              &best_thr, &best_def_left, &best_cat_bins);
+              &best_thr, &best_def_left, &best_cat_bins, extra_l2);
           if (best_inner_f == fd.inner_feature && (prev_f != fd.inner_feature || best_is_cat || fd.num_bin > kMaxSmemBins)) {
             best_desc = fd;
           }
@@ -1149,7 +1909,7 @@ void CUDAObliviousTreeTrainer::Train(
       }
       cat_bitset_real = Common::ConstructBitset(real_cats.data(), static_cast<int>(real_cats.size()));
       if (d_cat_bitset_.Size() < cat_bitset_inner.size()) {
-        d_cat_bitset_.Resize(cat_bitset_inner.size());
+        d_cat_bitset_.ResizeDiscard(cat_bitset_inner.size());
       }
       CopyFromHostToCUDADeviceAsync<uint32_t>(
           d_cat_bitset_.RawData(), cat_bitset_inner.data(), cat_bitset_inner.size(), stream, __FILE__, __LINE__);
@@ -1157,76 +1917,121 @@ void CUDAObliviousTreeTrainer::Train(
 
     // Update leaf_ids in-place and reduce exact child (sum_g, sum_h, cnt) for all 2^(d+1) leaves.
     const int next_num_leaves = num_level_leaves * 2;
-    CUDASUCCESS_OR_FATAL(cudaMemsetAsync(d_leaf_g_.RawData(), 0, static_cast<size_t>(next_num_leaves) * sizeof(double), stream));
-    CUDASUCCESS_OR_FATAL(cudaMemsetAsync(d_leaf_h_.RawData(), 0, static_cast<size_t>(next_num_leaves) * sizeof(double), stream));
-    CUDASUCCESS_OR_FATAL(cudaMemsetAsync(d_leaf_c_.RawData(), 0, static_cast<size_t>(next_num_leaves) * sizeof(int32_t), stream));
-
-    if (use_idx) {
-      if (is_constant_hessian) {
-        if (best_is_cat) {
-          ObliviousUpdateLeafIdAndSumsKernel<true, true, true><<<init_blocks, kObliviousBlockSize, 0, stream>>>(
-              num_used_data, used_indices, gradients, hessians, best_desc, best_thr, best_def_left,
-              d_cat_bitset_.RawDataReadOnly(), static_cast<int>(cat_bitset_inner.size()),
-              next_num_leaves, d_leaf_ids_.RawData(),
-              d_leaf_g_.RawData(), d_leaf_h_.RawData(), d_leaf_c_.RawData());
-        } else {
-          ObliviousUpdateLeafIdAndSumsKernel<true, true, false><<<init_blocks, kObliviousBlockSize, 0, stream>>>(
-              num_used_data, used_indices, gradients, hessians, best_desc, best_thr, best_def_left,
-              nullptr, 0, next_num_leaves, d_leaf_ids_.RawData(),
-              d_leaf_g_.RawData(), d_leaf_h_.RawData(), d_leaf_c_.RawData());
-        }
-      } else {
-        if (best_is_cat) {
-          ObliviousUpdateLeafIdAndSumsKernel<true, false, true><<<init_blocks, kObliviousBlockSize, 0, stream>>>(
-              num_used_data, used_indices, gradients, hessians, best_desc, best_thr, best_def_left,
-              d_cat_bitset_.RawDataReadOnly(), static_cast<int>(cat_bitset_inner.size()),
-              next_num_leaves, d_leaf_ids_.RawData(),
-              d_leaf_g_.RawData(), d_leaf_h_.RawData(), d_leaf_c_.RawData());
-        } else {
-          ObliviousUpdateLeafIdAndSumsKernel<true, false, false><<<init_blocks, kObliviousBlockSize, 0, stream>>>(
-              num_used_data, used_indices, gradients, hessians, best_desc, best_thr, best_def_left,
-              nullptr, 0, next_num_leaves, d_leaf_ids_.RawData(),
-              d_leaf_g_.RawData(), d_leaf_h_.RawData(), d_leaf_c_.RawData());
-        }
-      }
-    } else {
-      if (is_constant_hessian) {
-        if (best_is_cat) {
-          ObliviousUpdateLeafIdAndSumsKernel<false, true, true><<<init_blocks, kObliviousBlockSize, 0, stream>>>(
-              num_used_data, nullptr, gradients, hessians, best_desc, best_thr, best_def_left,
-              d_cat_bitset_.RawDataReadOnly(), static_cast<int>(cat_bitset_inner.size()),
-              next_num_leaves, d_leaf_ids_.RawData(),
-              d_leaf_g_.RawData(), d_leaf_h_.RawData(), d_leaf_c_.RawData());
-        } else {
-          ObliviousUpdateLeafIdAndSumsKernel<false, true, false><<<init_blocks, kObliviousBlockSize, 0, stream>>>(
-              num_used_data, nullptr, gradients, hessians, best_desc, best_thr, best_def_left,
-              nullptr, 0, next_num_leaves, d_leaf_ids_.RawData(),
-              d_leaf_g_.RawData(), d_leaf_h_.RawData(), d_leaf_c_.RawData());
-        }
-      } else {
-        if (best_is_cat) {
-          ObliviousUpdateLeafIdAndSumsKernel<false, false, true><<<init_blocks, kObliviousBlockSize, 0, stream>>>(
-              num_used_data, nullptr, gradients, hessians, best_desc, best_thr, best_def_left,
-              d_cat_bitset_.RawDataReadOnly(), static_cast<int>(cat_bitset_inner.size()),
-              next_num_leaves, d_leaf_ids_.RawData(),
-              d_leaf_g_.RawData(), d_leaf_h_.RawData(), d_leaf_c_.RawData());
-        } else {
-          ObliviousUpdateLeafIdAndSumsKernel<false, false, false><<<init_blocks, kObliviousBlockSize, 0, stream>>>(
-              num_used_data, nullptr, gradients, hessians, best_desc, best_thr, best_def_left,
-              nullptr, 0, next_num_leaves, d_leaf_ids_.RawData(),
-              d_leaf_g_.RawData(), d_leaf_h_.RawData(), d_leaf_c_.RawData());
-        }
-      }
-    }
-    CUDASUCCESS_OR_FATAL(cudaGetLastError());
-
     std::vector<double> next_g(static_cast<size_t>(next_num_leaves));
     std::vector<double> next_h(static_cast<size_t>(next_num_leaves));
     std::vector<int32_t> next_c(static_cast<size_t>(next_num_leaves));
-    CopyFromCUDADeviceToHostAsync<double>(next_g.data(), d_leaf_g_.RawDataReadOnly(), static_cast<size_t>(next_num_leaves), stream, __FILE__, __LINE__);
-    CopyFromCUDADeviceToHostAsync<double>(next_h.data(), d_leaf_h_.RawDataReadOnly(), static_cast<size_t>(next_num_leaves), stream, __FILE__, __LINE__);
-    CopyFromCUDADeviceToHostAsync<int32_t>(next_c.data(), d_leaf_c_.RawDataReadOnly(), static_cast<size_t>(next_num_leaves), stream, __FILE__, __LINE__);
-    SynchronizeCUDAStream(stream, __FILE__, __LINE__);
+
+    if (use_quant) {
+      CUDASUCCESS_OR_FATAL(cudaMemsetAsync(d_leaf_qg_.RawData(), 0, static_cast<size_t>(next_num_leaves) * sizeof(int64_t), stream));
+      CUDASUCCESS_OR_FATAL(cudaMemsetAsync(d_leaf_qh_.RawData(), 0, static_cast<size_t>(next_num_leaves) * sizeof(int64_t), stream));
+      CUDASUCCESS_OR_FATAL(cudaMemsetAsync(d_leaf_c_.RawData(), 0, static_cast<size_t>(next_num_leaves) * sizeof(int32_t), stream));
+      if (use_idx) {
+        if (best_is_cat) {
+          ObliviousUpdateLeafIdAndSumsQuantKernel<true, true><<<init_blocks, kObliviousBlockSize, 0, stream>>>(
+              num_used_data, used_indices, quant->packed_gh, best_desc, best_thr, best_def_left,
+              d_cat_bitset_.RawDataReadOnly(), static_cast<int>(cat_bitset_inner.size()),
+              next_num_leaves, d_leaf_ids_.RawData(),
+              d_leaf_qg_.RawData(), d_leaf_qh_.RawData(), d_leaf_c_.RawData());
+        } else {
+          ObliviousUpdateLeafIdAndSumsQuantKernel<true, false><<<init_blocks, kObliviousBlockSize, 0, stream>>>(
+              num_used_data, used_indices, quant->packed_gh, best_desc, best_thr, best_def_left,
+              nullptr, 0, next_num_leaves, d_leaf_ids_.RawData(),
+              d_leaf_qg_.RawData(), d_leaf_qh_.RawData(), d_leaf_c_.RawData());
+        }
+      } else {
+        if (best_is_cat) {
+          ObliviousUpdateLeafIdAndSumsQuantKernel<false, true><<<init_blocks, kObliviousBlockSize, 0, stream>>>(
+              num_used_data, nullptr, quant->packed_gh, best_desc, best_thr, best_def_left,
+              d_cat_bitset_.RawDataReadOnly(), static_cast<int>(cat_bitset_inner.size()),
+              next_num_leaves, d_leaf_ids_.RawData(),
+              d_leaf_qg_.RawData(), d_leaf_qh_.RawData(), d_leaf_c_.RawData());
+        } else {
+          ObliviousUpdateLeafIdAndSumsQuantKernel<false, false><<<init_blocks, kObliviousBlockSize, 0, stream>>>(
+              num_used_data, nullptr, quant->packed_gh, best_desc, best_thr, best_def_left,
+              nullptr, 0, next_num_leaves, d_leaf_ids_.RawData(),
+              d_leaf_qg_.RawData(), d_leaf_qh_.RawData(), d_leaf_c_.RawData());
+        }
+      }
+      CUDASUCCESS_OR_FATAL(cudaGetLastError());
+
+      std::vector<int64_t> next_qg(static_cast<size_t>(next_num_leaves));
+      std::vector<int64_t> next_qh(static_cast<size_t>(next_num_leaves));
+      CopyFromCUDADeviceToHostAsync<int64_t>(next_qg.data(), d_leaf_qg_.RawDataReadOnly(), static_cast<size_t>(next_num_leaves), stream, __FILE__, __LINE__);
+      CopyFromCUDADeviceToHostAsync<int64_t>(next_qh.data(), d_leaf_qh_.RawDataReadOnly(), static_cast<size_t>(next_num_leaves), stream, __FILE__, __LINE__);
+      CopyFromCUDADeviceToHostAsync<int32_t>(next_c.data(), d_leaf_c_.RawDataReadOnly(), static_cast<size_t>(next_num_leaves), stream, __FILE__, __LINE__);
+      SynchronizeCUDAStream(stream, __FILE__, __LINE__);
+      for (int i = 0; i < next_num_leaves; ++i) {
+        next_g[static_cast<size_t>(i)] = static_cast<double>(next_qg[static_cast<size_t>(i)]) * grad_scale;
+        next_h[static_cast<size_t>(i)] = static_cast<double>(next_qh[static_cast<size_t>(i)]) * hess_scale;
+      }
+    } else {
+      CUDASUCCESS_OR_FATAL(cudaMemsetAsync(d_leaf_g_.RawData(), 0, static_cast<size_t>(next_num_leaves) * sizeof(double), stream));
+      CUDASUCCESS_OR_FATAL(cudaMemsetAsync(d_leaf_h_.RawData(), 0, static_cast<size_t>(next_num_leaves) * sizeof(double), stream));
+      CUDASUCCESS_OR_FATAL(cudaMemsetAsync(d_leaf_c_.RawData(), 0, static_cast<size_t>(next_num_leaves) * sizeof(int32_t), stream));
+      if (use_idx) {
+        if (is_constant_hessian) {
+          if (best_is_cat) {
+            ObliviousUpdateLeafIdAndSumsKernel<true, true, true><<<init_blocks, kObliviousBlockSize, 0, stream>>>(
+                num_used_data, used_indices, gradients, hessians, best_desc, best_thr, best_def_left,
+                d_cat_bitset_.RawDataReadOnly(), static_cast<int>(cat_bitset_inner.size()),
+                next_num_leaves, d_leaf_ids_.RawData(),
+                d_leaf_g_.RawData(), d_leaf_h_.RawData(), d_leaf_c_.RawData());
+          } else {
+            ObliviousUpdateLeafIdAndSumsKernel<true, true, false><<<init_blocks, kObliviousBlockSize, 0, stream>>>(
+                num_used_data, used_indices, gradients, hessians, best_desc, best_thr, best_def_left,
+                nullptr, 0, next_num_leaves, d_leaf_ids_.RawData(),
+                d_leaf_g_.RawData(), d_leaf_h_.RawData(), d_leaf_c_.RawData());
+          }
+        } else {
+          if (best_is_cat) {
+            ObliviousUpdateLeafIdAndSumsKernel<true, false, true><<<init_blocks, kObliviousBlockSize, 0, stream>>>(
+                num_used_data, used_indices, gradients, hessians, best_desc, best_thr, best_def_left,
+                d_cat_bitset_.RawDataReadOnly(), static_cast<int>(cat_bitset_inner.size()),
+                next_num_leaves, d_leaf_ids_.RawData(),
+                d_leaf_g_.RawData(), d_leaf_h_.RawData(), d_leaf_c_.RawData());
+          } else {
+            ObliviousUpdateLeafIdAndSumsKernel<true, false, false><<<init_blocks, kObliviousBlockSize, 0, stream>>>(
+                num_used_data, used_indices, gradients, hessians, best_desc, best_thr, best_def_left,
+                nullptr, 0, next_num_leaves, d_leaf_ids_.RawData(),
+                d_leaf_g_.RawData(), d_leaf_h_.RawData(), d_leaf_c_.RawData());
+          }
+        }
+      } else {
+        if (is_constant_hessian) {
+          if (best_is_cat) {
+            ObliviousUpdateLeafIdAndSumsKernel<false, true, true><<<init_blocks, kObliviousBlockSize, 0, stream>>>(
+                num_used_data, nullptr, gradients, hessians, best_desc, best_thr, best_def_left,
+                d_cat_bitset_.RawDataReadOnly(), static_cast<int>(cat_bitset_inner.size()),
+                next_num_leaves, d_leaf_ids_.RawData(),
+                d_leaf_g_.RawData(), d_leaf_h_.RawData(), d_leaf_c_.RawData());
+          } else {
+            ObliviousUpdateLeafIdAndSumsKernel<false, true, false><<<init_blocks, kObliviousBlockSize, 0, stream>>>(
+                num_used_data, nullptr, gradients, hessians, best_desc, best_thr, best_def_left,
+                nullptr, 0, next_num_leaves, d_leaf_ids_.RawData(),
+                d_leaf_g_.RawData(), d_leaf_h_.RawData(), d_leaf_c_.RawData());
+          }
+        } else {
+          if (best_is_cat) {
+            ObliviousUpdateLeafIdAndSumsKernel<false, false, true><<<init_blocks, kObliviousBlockSize, 0, stream>>>(
+                num_used_data, nullptr, gradients, hessians, best_desc, best_thr, best_def_left,
+                d_cat_bitset_.RawDataReadOnly(), static_cast<int>(cat_bitset_inner.size()),
+                next_num_leaves, d_leaf_ids_.RawData(),
+                d_leaf_g_.RawData(), d_leaf_h_.RawData(), d_leaf_c_.RawData());
+          } else {
+            ObliviousUpdateLeafIdAndSumsKernel<false, false, false><<<init_blocks, kObliviousBlockSize, 0, stream>>>(
+                num_used_data, nullptr, gradients, hessians, best_desc, best_thr, best_def_left,
+                nullptr, 0, next_num_leaves, d_leaf_ids_.RawData(),
+                d_leaf_g_.RawData(), d_leaf_h_.RawData(), d_leaf_c_.RawData());
+          }
+        }
+      }
+      CUDASUCCESS_OR_FATAL(cudaGetLastError());
+
+      CopyFromCUDADeviceToHostAsync<double>(next_g.data(), d_leaf_g_.RawDataReadOnly(), static_cast<size_t>(next_num_leaves), stream, __FILE__, __LINE__);
+      CopyFromCUDADeviceToHostAsync<double>(next_h.data(), d_leaf_h_.RawDataReadOnly(), static_cast<size_t>(next_num_leaves), stream, __FILE__, __LINE__);
+      CopyFromCUDADeviceToHostAsync<int32_t>(next_c.data(), d_leaf_c_.RawDataReadOnly(), static_cast<size_t>(next_num_leaves), stream, __FILE__, __LINE__);
+      SynchronizeCUDAStream(stream, __FILE__, __LINE__);
+    }
 
     const MissingType best_mt = train_data->FeatureBinMapper(best_inner_f)->missing_type();
     std::vector<int32_t> next_bit_to_tree_leaf(static_cast<size_t>(next_num_leaves), 0);
@@ -1245,13 +2050,13 @@ void CUDAObliviousTreeTrainer::Train(
 
       const double pout = h_leaf_out[static_cast<size_t>(u)];
       const double pgain = h_leaf_gain[static_cast<size_t>(u)];
-      const double split_l2 = (best_is_cat && best_use_cat_l2) ? (l2 + config->cat_l2) : l2;
+      const double split_l2 = (best_is_cat && best_use_cat_l2) ? (l2_eff + config->cat_l2) : l2_eff;
       const double lout = ObliviousLeafOutputDevice(lg, lh, lc, pout, l1, split_l2, max_delta, ps);
       const double rout = ObliviousLeafOutputDevice(rg, rh, rc, pout, l1, split_l2, max_delta, ps);
       const double lgain_split = ObliviousLeafGainDevice(lg, lh, lc, pout, l1, split_l2, max_delta, ps);
       const double rgain_split = ObliviousLeafGainDevice(rg, rh, rc, pout, l1, split_l2, max_delta, ps);
-      const double lgain_val = ObliviousLeafGainDevice(lg, lh, lc, pout, l1, l2, max_delta, ps);
-      const double rgain_val = ObliviousLeafGainDevice(rg, rh, rc, pout, l1, l2, max_delta, ps);
+      const double lgain_val = ObliviousLeafGainDevice(lg, lh, lc, pout, l1, l2_eff, max_delta, ps);
+      const double rgain_val = ObliviousLeafGainDevice(rg, rh, rc, pout, l1, l2_eff, max_delta, ps);
       const double node_gain = (lc > 0 && rc > 0) ? std::max(0.0, lgain_split + rgain_split - pgain) : 0.0;
 
       const int32_t tree_leaf_l = bit_to_tree_leaf[static_cast<size_t>(u)];
@@ -1294,6 +2099,97 @@ void CUDAObliviousTreeTrainer::Train(
       h_leaf_gain[static_cast<size_t>(i)] = next_gain[static_cast<size_t>(i)];
     }
     bit_to_tree_leaf.swap(next_bit_to_tree_leaf);
+  }
+  }  // h_leaf_c[0] >= 2 * min_data_in_leaf
+
+  // Optional exact leaf renewal (quant_train_renew_leaf=true): recompute non-empty final leaves
+  // from full-precision gradients/hessians using plain lambda_l2 and no path_smooth (matching
+  // leaf-wise RenewLeafOutputKernel and CPU RenewIntGradTreeOutput), while preserving inherited
+  // outputs on empty symmetric leaves. Under deterministic=true, use the zero-FP-atomic
+  // 1-block-per-leaf reduction for bit-exact repeatability.
+  if (use_quant && quant->renew_leaf) {
+    const int final_num_leaves = static_cast<int>(bit_to_tree_leaf.size());
+    if (config->deterministic) {
+      if (use_idx) {
+        if (is_constant_hessian) {
+          ObliviousRenewLeafExactSumsDetKernel<true, true><<<final_num_leaves, kObliviousBlockSize, 0, stream>>>(
+              num_used_data, used_indices, gradients, hessians, d_leaf_ids_.RawDataReadOnly(),
+              d_leaf_g_.RawData(), d_leaf_h_.RawData(), d_leaf_c_.RawData());
+        } else {
+          ObliviousRenewLeafExactSumsDetKernel<true, false><<<final_num_leaves, kObliviousBlockSize, 0, stream>>>(
+              num_used_data, used_indices, gradients, hessians, d_leaf_ids_.RawDataReadOnly(),
+              d_leaf_g_.RawData(), d_leaf_h_.RawData(), d_leaf_c_.RawData());
+        }
+      } else {
+        if (is_constant_hessian) {
+          ObliviousRenewLeafExactSumsDetKernel<false, true><<<final_num_leaves, kObliviousBlockSize, 0, stream>>>(
+              num_used_data, nullptr, gradients, hessians, d_leaf_ids_.RawDataReadOnly(),
+              d_leaf_g_.RawData(), d_leaf_h_.RawData(), d_leaf_c_.RawData());
+        } else {
+          ObliviousRenewLeafExactSumsDetKernel<false, false><<<final_num_leaves, kObliviousBlockSize, 0, stream>>>(
+              num_used_data, nullptr, gradients, hessians, d_leaf_ids_.RawDataReadOnly(),
+              d_leaf_g_.RawData(), d_leaf_h_.RawData(), d_leaf_c_.RawData());
+        }
+      }
+    } else {
+      CUDASUCCESS_OR_FATAL(cudaMemsetAsync(d_leaf_g_.RawData(), 0, static_cast<size_t>(final_num_leaves) * sizeof(double), stream));
+      CUDASUCCESS_OR_FATAL(cudaMemsetAsync(d_leaf_h_.RawData(), 0, static_cast<size_t>(final_num_leaves) * sizeof(double), stream));
+      CUDASUCCESS_OR_FATAL(cudaMemsetAsync(d_leaf_c_.RawData(), 0, static_cast<size_t>(final_num_leaves) * sizeof(int32_t), stream));
+      if (use_idx) {
+        if (is_constant_hessian) {
+          ObliviousRenewLeafExactSumsKernel<true, true><<<init_blocks, kObliviousBlockSize, 0, stream>>>(
+              num_used_data, used_indices, gradients, hessians, d_leaf_ids_.RawDataReadOnly(),
+              final_num_leaves, d_leaf_g_.RawData(), d_leaf_h_.RawData(), d_leaf_c_.RawData());
+        } else {
+          ObliviousRenewLeafExactSumsKernel<true, false><<<init_blocks, kObliviousBlockSize, 0, stream>>>(
+              num_used_data, used_indices, gradients, hessians, d_leaf_ids_.RawDataReadOnly(),
+              final_num_leaves, d_leaf_g_.RawData(), d_leaf_h_.RawData(), d_leaf_c_.RawData());
+        }
+      } else {
+        if (is_constant_hessian) {
+          ObliviousRenewLeafExactSumsKernel<false, true><<<init_blocks, kObliviousBlockSize, 0, stream>>>(
+              num_used_data, nullptr, gradients, hessians, d_leaf_ids_.RawDataReadOnly(),
+              final_num_leaves, d_leaf_g_.RawData(), d_leaf_h_.RawData(), d_leaf_c_.RawData());
+        } else {
+          ObliviousRenewLeafExactSumsKernel<false, false><<<init_blocks, kObliviousBlockSize, 0, stream>>>(
+              num_used_data, nullptr, gradients, hessians, d_leaf_ids_.RawDataReadOnly(),
+              final_num_leaves, d_leaf_g_.RawData(), d_leaf_h_.RawData(), d_leaf_c_.RawData());
+        }
+      }
+    }
+    CUDASUCCESS_OR_FATAL(cudaGetLastError());
+
+    std::vector<double> exact_g(static_cast<size_t>(final_num_leaves), 0.0);
+    std::vector<double> exact_h(static_cast<size_t>(final_num_leaves), 0.0);
+    std::vector<int32_t> exact_c(static_cast<size_t>(final_num_leaves), 0);
+    CopyFromCUDADeviceToHostAsync<double>(exact_g.data(), d_leaf_g_.RawDataReadOnly(), static_cast<size_t>(final_num_leaves), stream, __FILE__, __LINE__);
+    CopyFromCUDADeviceToHostAsync<double>(exact_h.data(), d_leaf_h_.RawDataReadOnly(), static_cast<size_t>(final_num_leaves), stream, __FILE__, __LINE__);
+    CopyFromCUDADeviceToHostAsync<int32_t>(exact_c.data(), d_leaf_c_.RawDataReadOnly(), static_cast<size_t>(final_num_leaves), stream, __FILE__, __LINE__);
+    SynchronizeCUDAStream(stream, __FILE__, __LINE__);
+
+    if (host_splits.empty()) {
+      if (exact_c[0] > 0) {
+        tree->SetLeafOutput(0, ObliviousLeafOutputDevice(exact_g[0], exact_h[0], exact_c[0], 0.0, l1, l2, max_delta, 0.0));
+      }
+    } else {
+      const int num_parents = final_num_leaves / 2;
+      const size_t last_level_offset = host_splits.size() - static_cast<size_t>(num_parents);
+      for (int u = 0; u < num_parents; ++u) {
+        CUDATreeHostSplit& s = host_splits[last_level_offset + static_cast<size_t>(u)];
+        const int left_b = 2 * u;
+        const int right_b = 2 * u + 1;
+        if (exact_c[static_cast<size_t>(left_b)] > 0) {
+          s.left_value = ObliviousLeafOutputDevice(
+              exact_g[static_cast<size_t>(left_b)], exact_h[static_cast<size_t>(left_b)],
+              exact_c[static_cast<size_t>(left_b)], 0.0, l1, l2, max_delta, 0.0);
+        }
+        if (exact_c[static_cast<size_t>(right_b)] > 0) {
+          s.right_value = ObliviousLeafOutputDevice(
+              exact_g[static_cast<size_t>(right_b)], exact_h[static_cast<size_t>(right_b)],
+              exact_c[static_cast<size_t>(right_b)], 0.0, l1, l2, max_delta, 0.0);
+        }
+      }
+    }
   }
 
   // Materialize the complete CUDATree (host arrays + retained GPU leaf values on stream).

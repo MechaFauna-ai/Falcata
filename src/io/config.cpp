@@ -721,14 +721,6 @@ void Config::CheckParamConflict(const std::unordered_map<std::string, std::strin
         !cegb_penalty_feature_coupled.empty() || !cegb_penalty_feature_lazy.empty()) {
       Log::Fatal("tree_growth=oblivious does not support CEGB feature penalties.");
     }
-    if (device_type == std::string("cuda") && deterministic) {
-      Log::Fatal("tree_growth=oblivious with device_type=cuda does not support deterministic=true yet.");
-    }
-    if (device_type == std::string("cuda") && (use_quantized_grad || quant_mode != std::string("none"))) {
-      Log::Fatal("tree_growth=oblivious with device_type=cuda does not support quantized gradient training "
-                 "(quant_mode=%s). Set quant_mode=none.",
-                 quant_mode.c_str());
-    }
     constexpr int kMaxObliviousDepth = 12;
     constexpr int kDefaultObliviousDepth = 6;
     if (max_depth <= 0) {
@@ -947,7 +939,12 @@ void Config::CheckParamConflict(const std::unordered_map<std::string, std::strin
     // means quant_mode=none cannot be asked for at all while deterministic is
     // set -- which silently turns any CPU-vs-CUDA comparison into a comparison
     // of two different algorithms.
-    const bool quant_mode_chosen_by_user = params.count("quant_mode") > 0;
+    auto qm_it = params.find("quant_mode");
+    std::string raw_qm = (qm_it != params.end()) ? qm_it->second : std::string();
+    std::transform(raw_qm.begin(), raw_qm.end(), raw_qm.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    const bool quant_mode_chosen_by_user =
+        (qm_it != params.end() && !raw_qm.empty() && raw_qm != std::string("auto"));
     if (deterministic && quant_incompatible_request != nullptr &&
         !quant_mode_chosen_by_user &&
         ResolvedQuantMode() == QuantMode::kNone) {
@@ -985,6 +982,11 @@ void Config::CheckParamConflict(const std::unordered_map<std::string, std::strin
       }
     }
     // cegb_penalty_feature_lazy is supported on single-GPU CUDA via per-(feature, row) device bitsets.
+    if (tree_growth == std::string("oblivious") && deterministic && ResolvedQuantMode() == QuantMode::kNone) {
+      Log::Fatal("tree_growth=oblivious with device_type=cuda and deterministic=true requires quantized gradients "
+                 "(omit quant_mode or set quant_mode=fixedpoint; explicit quant_mode=none uses non-deterministic "
+                 "floating-point atomics).");
+    }
     if (num_gpu > 1 && !cegb_penalty_feature_lazy.empty()) {
       Log::Fatal("cegb_penalty_feature_lazy is not supported with multi-GPU training (num_gpu > 1).");
     }

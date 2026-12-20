@@ -2141,16 +2141,22 @@ class DiverseEnsemble:
                     )
                 )
             # Filter auto-catalog oblivious families if user base_params set an option oblivious trees disallow.
-            dev_str = str(base_params.get("device_type", self.device_type)).strip().lower()
+            canon_base = _canonicalize_params(base_params)
+            dev_str = str(canon_base.get("device_type", self.device_type)).strip().lower()
+            qmode_str = str(canon_base.get("quant_mode", "")).strip().lower()
+            det_flag = _parse_bool_param(canon_base.get("deterministic", False))
             disallow_oblivious = (
-                bool(base_params.get("linear_tree", False))
-                or str(base_params.get("tree_mode", "")).strip().lower() == "vector_leaf"
-                or bool(base_params.get("monotone_constraints"))
-                or bool(base_params.get("interaction_constraints"))
-                or bool(base_params.get("feature_contri"))
-                or float(base_params.get("post_prune_gamma", 0.0) or 0.0) > 0.0
-                or (bool(base_params.get("deterministic", False)) and dev_str != "cpu")
-                or (bool(base_params.get("use_quantized_grad", False)) and dev_str != "cpu")
+                _parse_bool_param(canon_base.get("linear_tree", False))
+                or str(canon_base.get("tree_mode", "")).strip().lower() == "vector_leaf"
+                or bool(canon_base.get("monotone_constraints"))
+                or bool(canon_base.get("interaction_constraints"))
+                or bool(canon_base.get("feature_contri"))
+                or bool(canon_base.get("forcedsplits_filename"))
+                or float(canon_base.get("cegb_penalty_split", 0.0) or 0.0) > 0.0
+                or bool(canon_base.get("cegb_penalty_feature_coupled"))
+                or bool(canon_base.get("cegb_penalty_feature_lazy"))
+                or float(canon_base.get("post_prune_gamma", 0.0) or 0.0) > 0.0
+                or (det_flag and dev_str != "cpu" and qmode_str == "none")
             )
             if disallow_oblivious:
                 self.specs_ = [

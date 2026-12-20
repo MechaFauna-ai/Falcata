@@ -364,13 +364,13 @@ def test_oblivious_validation_errors():
         )
     with pytest.raises(flc.basic.FalcataError, match="deterministic"):
         flc.train(
-            {"device_type": "cuda", "tree_growth": "oblivious", "deterministic": True, "verbose": -1},
-            flc.Dataset(X, label=y),
-            num_boost_round=1,
-        )
-    with pytest.raises(flc.basic.FalcataError, match="quant"):
-        flc.train(
-            {"device_type": "cuda", "tree_growth": "oblivious", "quant_mode": "fixedpoint", "verbose": -1},
+            {
+                "device_type": "cuda",
+                "tree_growth": "oblivious",
+                "deterministic": True,
+                "quant_mode": "none",
+                "verbose": -1,
+            },
             flc.Dataset(X, label=y),
             num_boost_round=1,
         )
@@ -830,3 +830,331 @@ def test_oblivious_single_category_vs_missing_and_bagging_root_count():
             )
             # With only 200 rows and min_data_per_group=1000, non-onehot split must not occur.
             assert "leaf_value" in bst.dump_model()["tree_info"][0]["tree_structure"]
+
+
+@_skip_if_no_cuda
+@pytest.mark.parametrize("objective", ["regression", "binary", "multiclass"])
+@pytest.mark.parametrize("quant_mode", ["fixedpoint", "stochastic"])
+@pytest.mark.parametrize("renew_leaf", [False, True])
+def test_oblivious_cuda_quantized_accuracy_and_symmetry(objective, quant_mode, renew_leaf):
+    rng = np.random.default_rng(2026)
+    n = 1500
+    X = rng.normal(size=(n, 10)).astype(np.float32)
+    base_params: dict = {
+        "device_type": "cuda",
+        "tree_growth": "oblivious",
+        "max_depth": 5,
+        "min_data_in_leaf": 15,
+        "learning_rate": 0.1,
+        "seed": 17,
+        "verbose": -1,
+    }
+    if objective == "regression":
+        y = (2.0 * X[:, 0] - 1.5 * X[:, 1] + np.sin(X[:, 2]) + 0.2 * rng.normal(size=n)).astype(np.float32)
+        base_params["objective"] = "regression"
+        base_params["metric"] = "l2"
+    elif objective == "binary":
+        logits = 2.0 * X[:, 0] - 1.5 * X[:, 1] + X[:, 2] * X[:, 3]
+        y = (logits + 0.3 * rng.normal(size=n) > 0.0).astype(np.float32)
+        base_params["objective"] = "binary"
+        base_params["metric"] = "binary_logloss"
+    else:
+        scores = np.column_stack([2.0 * X[:, 0] - X[:, 1], -X[:, 0] + 2.0 * X[:, 2], X[:, 1] - X[:, 2]])
+        y = np.argmax(scores + 0.3 * rng.normal(size=scores.shape), axis=1).astype(np.float32)
+        base_params["objective"] = "multiclass"
+        base_params["num_class"] = 3
+        base_params["metric"] = "multi_logloss"
+
+    X_tr, y_tr = X[:1200], y[:1200]
+    X_va, y_va = X[1200:], y[1200:]
+
+    ref = flc.train({**base_params, "quant_mode": "none"}, flc.Dataset(X_tr, label=y_tr), num_boost_round=25)
+    ev: dict = {}
+    dtr_q = flc.Dataset(X_tr, label=y_tr)
+    dva_q = flc.Dataset(X_va, label=y_va, reference=dtr_q)
+    q_params = {
+        **base_params,
+        "quant_mode": quant_mode,
+        "quant_train_renew_leaf": renew_leaf,
+    }
+    bst = flc.train(
+        q_params,
+        dtr_q,
+        num_boost_round=25,
+        valid_sets=[dtr_q, dva_q],
+        valid_names=["train", "val"],
+        callbacks=[flc.record_evaluation(ev)],
+    )
+
+    for t in bst.dump_model()["tree_info"]:
+        _assert_tree_is_oblivious(t["tree_structure"], expected_max_depth=5)
+
+    p_ref = ref.predict(X_va)
+    p_q = bst.predict(X_va)
+    assert np.all(np.isfinite(p_q))
+    if objective == "regression":
+        mse_ref = float(np.mean((p_ref - y_va) ** 2))
+        mse_q = float(np.mean((p_q - y_va) ** 2))
+        assert mse_q < mse_ref * 1.25 + 0.15
+        np.testing.assert_allclose(mse_q, ev["val"]["l2"][-1], rtol=1e-4, atol=1e-4)
+    elif objective == "binary":
+        acc_ref = float(np.mean((p_ref > 0.5) == y_va))
+        acc_q = float(np.mean((p_q > 0.5) == y_va))
+        assert acc_q >= acc_ref - 0.05
+    else:
+        acc_ref = float(np.mean(np.argmax(p_ref, axis=1) == y_va))
+        acc_q = float(np.mean(np.argmax(p_q, axis=1) == y_va))
+        assert acc_q >= acc_ref - 0.06
+
+
+@_skip_if_no_cuda
+def test_oblivious_cuda_quantized_determinism_bit_exact():
+    rng = np.random.default_rng(99)
+    n = 1200
+    X_num = rng.normal(size=(n, 6)).astype(np.float32)
+    X_num[rng.random(X_num.shape) < 0.08] = np.nan
+    X_cat = rng.integers(0, 12, size=(n, 2)).astype(np.float32)
+    X = np.hstack([X_num, X_cat])
+    y = (np.nan_to_num(X_num[:, 0]) * 1.5 - np.nan_to_num(X_num[:, 1]) + (X_cat[:, 0] == 3) * 2.0 > 0.2).astype(
+        np.float32
+    )
+
+    # 1. deterministic=True auto-promotes unset or explicit quant_mode="auto" -> "fixedpoint"
+    #    and is bit-identical across runs (including renew_leaf=True, zero_as_missing, cat_smooth=0).
+    for extra in (
+        {"deterministic": True},
+        {"deterministic": True, "quant_mode": "auto"},
+        {"deterministic": True, "quant_mode": "fixedpoint", "quant_bins": 64},
+        {"deterministic": True, "quant_mode": "stochastic", "quant_bins": 8},
+        {"deterministic": True, "quant_train_renew_leaf": True, "bagging_fraction": 0.75, "bagging_freq": 1},
+        {"deterministic": True, "extra_trees": True, "bagging_fraction": 0.75, "bagging_freq": 1},
+        {"deterministic": True, "zero_as_missing": True, "cat_smooth": 0.0, "max_cat_to_onehot": 2},
+    ):
+        params = {
+            "device_type": "cuda",
+            "objective": "binary",
+            "tree_growth": "oblivious",
+            "max_depth": 5,
+            "min_data_in_leaf": 10,
+            "feature_fraction_bynode": 0.8,
+            "learning_rate": 0.1,
+            "seed": 42,
+            "verbose": -1,
+            **extra,
+        }
+        b1 = flc.train(params, flc.Dataset(X, label=y, categorical_feature=[6, 7]), num_boost_round=15)
+        b2 = flc.train(params, flc.Dataset(X, label=y, categorical_feature=[6, 7]), num_boost_round=15)
+        np.testing.assert_array_equal(b1.predict(X), b2.predict(X))
+        assert b1.model_to_string() == b2.model_to_string()
+
+    # Omitted quant_mode and explicit quant_mode="auto" under deterministic=True must be bit-identical.
+    base_det = {
+        "device_type": "cuda",
+        "objective": "binary",
+        "tree_growth": "oblivious",
+        "max_depth": 5,
+        "deterministic": True,
+        "seed": 42,
+        "verbose": -1,
+    }
+    b_omit = flc.train(base_det, flc.Dataset(X, label=y, categorical_feature=[6, 7]), num_boost_round=10)
+    b_auto = flc.train(
+        {**base_det, "quant_mode": "auto"}, flc.Dataset(X, label=y, categorical_feature=[6, 7]), num_boost_round=10
+    )
+    assert b_omit.model_to_string() == b_auto.model_to_string()
+
+    # Legacy use_quantized_grad=True must be bit-identical to quant_mode="stochastic".
+    base_st = {
+        "device_type": "cuda",
+        "objective": "binary",
+        "tree_growth": "oblivious",
+        "max_depth": 5,
+        "seed": 42,
+        "verbose": -1,
+    }
+    b_u = flc.train(
+        {**base_st, "use_quantized_grad": True}, flc.Dataset(X, label=y, categorical_feature=[6, 7]), num_boost_round=10
+    )
+    b_s = flc.train(
+        {**base_st, "quant_mode": "stochastic"}, flc.Dataset(X, label=y, categorical_feature=[6, 7]), num_boost_round=10
+    )
+    assert b_u.model_to_string() == b_s.model_to_string()
+
+    # Deterministic weighted regression with mixed-magnitude gradients + quant_train_renew_leaf=True.
+    w = rng.uniform(0.1, 100.0, size=n).astype(np.float32)
+    y_mixed = (np.nan_to_num(X_num[:, 0]) * (10.0 ** rng.uniform(-2, 3, size=n))).astype(np.float32)
+    reg_renew = {
+        "device_type": "cuda",
+        "objective": "regression",
+        "tree_growth": "oblivious",
+        "max_depth": 6,
+        "deterministic": True,
+        "quant_train_renew_leaf": True,
+        "bagging_fraction": 0.8,
+        "bagging_freq": 1,
+        "seed": 19,
+        "verbose": -1,
+    }
+    br1 = flc.train(reg_renew, flc.Dataset(X, label=y_mixed, weight=w, categorical_feature=[6, 7]), num_boost_round=12)
+    br2 = flc.train(reg_renew, flc.Dataset(X, label=y_mixed, weight=w, categorical_feature=[6, 7]), num_boost_round=12)
+    assert br1.model_to_string() == br2.model_to_string()
+
+
+@_skip_if_no_cuda
+def test_oblivious_cuda_quantized_i64_and_rf_stump():
+    rng = np.random.default_rng(515)
+    # 1. Renewed RF stump: verify exact unquantized bag mean matches leaf output (not overwritten by GBDT).
+    n_stump = 256
+    X_s = rng.normal(size=(n_stump, 4)).astype(np.float32)
+    y_s = (rng.normal(loc=3.5, scale=1.2, size=n_stump)).astype(np.float32)
+    bst_stump = flc.train(
+        {
+            "device_type": "cuda",
+            "objective": "regression",
+            "boosting": "rf",
+            "tree_growth": "oblivious",
+            "max_depth": 3,
+            "min_data_in_leaf": n_stump,
+            "bagging_fraction": 1.0,
+            "bagging_freq": 0,
+            "feature_fraction": 0.75,
+            "quant_mode": "fixedpoint",
+            "quant_train_renew_leaf": True,
+            "boost_from_average": False,
+            "lambda_l2": 0.0,
+            "verbose": -1,
+        },
+        flc.Dataset(X_s, label=y_s),
+        num_boost_round=1,
+    )
+    np.testing.assert_allclose(bst_stump.predict(X_s), float(np.mean(y_s)), rtol=1e-5, atol=1e-5)
+
+    # 2. Force ObliviousBuildHistChunkQuantI64Kernel path (row_tiles=1 with chunk_n=512,
+    #    max_rows_in_tile=65024 > 2e9 / 32768 = 61035 at quant_bins=32767 on constant-hessian regression).
+    n_big, p_big = 65_000, 512
+    X_big = rng.standard_normal((n_big, p_big), dtype=np.float32)
+    y_big = (2.0 * X_big[:, 0] - 1.5 * X_big[:, 1] + 0.3 * rng.standard_normal(n_big)).astype(np.float32)
+    p_i64 = {
+        "device_type": "cuda",
+        "objective": "regression",
+        "tree_growth": "oblivious",
+        "max_depth": 4,
+        "quant_mode": "fixedpoint",
+        "quant_bins": 32767,
+        "deterministic": True,
+        "learning_rate": 0.2,
+        "seed": 5,
+        "verbose": -1,
+    }
+    b1 = flc.train(p_i64, flc.Dataset(X_big, label=y_big), num_boost_round=2)
+    b2 = flc.train(p_i64, flc.Dataset(X_big, label=y_big), num_boost_round=2)
+    assert b1.model_to_string() == b2.model_to_string()
+    preds = b1.predict(X_big[:500])
+    assert np.all(np.isfinite(preds))
+    assert float(np.mean((preds - y_big[:500]) ** 2)) < float(np.var(y_big[:500]))
+
+
+@_skip_if_no_cuda
+def test_oblivious_cuda_quantized_edge_cases():
+    rng = np.random.default_rng(77)
+    n = 1000
+    X = rng.normal(size=(n, 5)).astype(np.float32)
+    X_cat = rng.integers(0, 16, size=(n, 1)).astype(np.float32)
+    X_full = np.hstack([X, X_cat])
+    y = (2.0 * X[:, 0] + (X_cat[:, 0] % 4) - 1.5 + 0.1 * rng.normal(size=n)).astype(np.float32)
+
+    # Deep (global-hist fallback) + categorical + path_smooth + cat_random_search + honest + RF + stump
+    for extra in (
+        {"max_depth": 8, "max_bin": 255, "quant_mode": "fixedpoint", "quant_bins": 256},
+        {"quant_mode": "fixedpoint", "max_cat_to_onehot": 2, "cat_random_search": 8, "path_smooth": 5.0},
+        {"quant_mode": "stochastic", "honest": True, "honest_ratio_leaf_examples": 0.4},
+        {"quant_mode": "fixedpoint", "boosting": "rf", "bagging_fraction": 0.8, "bagging_freq": 1},
+        {"quant_mode": "fixedpoint", "quant_train_renew_leaf": True, "min_data_in_leaf": n},  # stump
+        {"quant_mode": "fixedpoint", "zero_as_missing": True},
+    ):
+        ds_params = {"max_bin": extra["max_bin"]} if "max_bin" in extra else {}
+        ds = flc.Dataset(X_full, label=y, categorical_feature=[5], params=ds_params)
+        params = {
+            "device_type": "cuda",
+            "objective": "regression",
+            "tree_growth": "oblivious",
+            "max_depth": 4,
+            "min_data_in_leaf": 10,
+            "learning_rate": 0.1,
+            "seed": 11,
+            "verbose": -1,
+            **extra,
+        }
+        bst = flc.train(params, ds, num_boost_round=8)
+        preds = bst.predict(X_full)
+        assert np.all(np.isfinite(preds))
+        for t in bst.dump_model()["tree_info"]:
+            _assert_tree_is_oblivious(t["tree_structure"], expected_max_depth=params["max_depth"])
+
+
+@_skip_if_no_cuda
+def test_oblivious_cuda_quantized_batched_cv_and_diverse_ensemble():
+    rng = np.random.default_rng(314)
+    n = 800
+    X = rng.normal(size=(n, 8)).astype(np.float32)
+    y = (1.5 * X[:, 0] - X[:, 1] + 0.8 * X[:, 2] * X[:, 3] + 0.2 * rng.normal(size=n) > 0.0).astype(np.float32)
+
+    # Batched CUDA CV with quantized oblivious trees (exercises StartTrainAsync non-blocking stream path
+    # and verifies repeated bit-exact OOF predictions).
+    cv_params = {
+        "device_type": "cuda",
+        "objective": "binary",
+        "metric": "binary_logloss",
+        "tree_growth": "oblivious",
+        "max_depth": 4,
+        "quant_mode": "fixedpoint",
+        "deterministic": True,
+        "learning_rate": 0.1,
+        "seed": 7,
+        "verbose": -1,
+    }
+    res_fp = flc.cv(
+        cv_params,
+        flc.Dataset(X, label=y),
+        num_boost_round=15,
+        nfold=4,
+        stratified=True,
+        batched=True,
+        return_oof=True,
+    )
+    res_fp2 = flc.cv(
+        cv_params,
+        flc.Dataset(X, label=y),
+        num_boost_round=15,
+        nfold=4,
+        stratified=True,
+        batched=True,
+        return_oof=True,
+    )
+    assert "oof_predictions" in res_fp
+    assert np.all(np.isfinite(res_fp["oof_predictions"]))
+    np.testing.assert_array_equal(res_fp["oof_predictions"], res_fp2["oof_predictions"])
+    assert res_fp["valid binary_logloss-mean"][-1] < 0.55
+
+    # DiverseEnsemble should retain oblivious families under quant_mode="fixedpoint" / deterministic=True
+    ens = flc.DiverseEnsemble(
+        task="binary",
+        preset="standard",
+        nfold=3,
+        num_boost_round=10,
+        early_stopping_rounds=0,
+        device_type="cuda",
+        include_oblique=False,
+        include_linear_trees=False,
+        imbalance=False,
+        cat_ctr=False,
+        feature_interactions=False,
+        groupby_aggs=False,
+        base_params={"quant_mode": "fixedpoint", "deterministic": True, "verbose": -1},
+        seed=7,
+    )
+    ens.fit(X, y)
+    assert any("oblivious" in sp.name for sp in ens.specs_)
+    probs = ens.predict(X)
+    assert probs.shape == (n,)
+    assert np.all(np.isfinite(probs))

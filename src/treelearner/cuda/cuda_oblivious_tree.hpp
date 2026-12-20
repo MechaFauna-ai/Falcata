@@ -51,6 +51,16 @@ struct ObliviousFeatureBest {
   uint16_t pad;
 };
 
+/*! \brief Optional quantized gradient/hessian inputs for GPU oblivious tree training. */
+struct ObliviousQuantizedGradInput {
+  const uint32_t* packed_gh = nullptr;   // device array [num_data]: low 16b = int16 qh, high 16b = int16 qg
+  const score_t* grad_scale_ptr = nullptr;  // device scalar dequantization multiplier for gradient sums
+  const score_t* hess_scale_ptr = nullptr;  // device scalar dequantization multiplier for hessian sums
+  int num_grad_quant_bins = 0;           // resolved effective quant bins (bounds |qg| and |qh|)
+  double hessian_ridge_quanta = 0.0;     // extra L2 ridge in hessian quanta (matches leaf-wise finder)
+  bool renew_leaf = false;               // if true, renew final non-empty leaves from exact gradients/hessians
+};
+
 /*!
  * \brief Native GPU oblivious (symmetric) tree trainer.
  *
@@ -96,17 +106,22 @@ class CUDAObliviousTreeTrainer {
              uint64_t tree_counter,
              CUDATree* tree,
              int* cuda_data_index_to_leaf_index,
-             cudaStream_t stream);
+             cudaStream_t stream,
+             const ObliviousQuantizedGradInput* quant = nullptr);
 
  private:
   CUDAVector<uint16_t> d_leaf_ids_;
   CUDAVector<ObliviousFeatureDesc> d_chunk_descs_;
   CUDAVector<double> d_hist_g_;
   CUDAVector<double> d_hist_h_;
+  CUDAVector<int64_t> d_hist_qg_;
+  CUDAVector<int64_t> d_hist_qh_;
   CUDAVector<int32_t> d_hist_c_;
   CUDAVector<ObliviousFeatureBest> d_chunk_best_;
   CUDAVector<double> d_leaf_g_;
   CUDAVector<double> d_leaf_h_;
+  CUDAVector<int64_t> d_leaf_qg_;
+  CUDAVector<int64_t> d_leaf_qh_;
   CUDAVector<int32_t> d_leaf_c_;
   CUDAVector<double> d_leaf_out_;
   CUDAVector<double> d_leaf_gain_;
