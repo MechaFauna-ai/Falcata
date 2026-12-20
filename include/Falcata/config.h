@@ -1142,6 +1142,18 @@ struct Config {
   // desc = **Note**: this parameter cannot be used at the same time with ``is_unbalance`` or ``scale_pos_weight``
   double focal_alpha = -1.0;
 
+  // check = >=0.0
+  // check = <=50.0
+  // desc = used only in ``binary``, ``focal``, and ``multiclassova`` applications
+  // desc = Asymmetric Loss (ASL) negative-class focusing exponent gamma_neg in [0, 50] (0.0 uses ``focal_gamma`` for both classes; >0.0 suppresses easy majority negatives while preserving full unweighted positive gradients when ``focal_gamma=0.0``)
+  double asl_gamma_neg = 0.0;
+
+  // check = >=0.0
+  // check = <=50.0
+  // desc = used only in ``binary``, ``focal``, and ``multiclassova`` applications
+  // desc = LDAM positive-class margin shift delta_pos in [0, 50] (shifts the positive decision margin to ``sigmoid * score - binary_pos_margin``, preserving strict convexity when ``focal_gamma=0.0`` and ``asl_gamma_neg=0.0``)
+  double binary_pos_margin = 0.0;
+
   // desc = used only in ``regression``, ``binary``, ``multiclassova`` and ``cross-entropy`` applications
   // desc = adjusts initial score to the mean of labels for faster convergence
   bool boost_from_average = true;

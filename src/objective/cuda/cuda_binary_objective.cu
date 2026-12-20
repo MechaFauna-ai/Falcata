@@ -139,7 +139,7 @@ double CUDABinaryLogloss::LaunchCalcInitScoreKernel(const int /*class_id*/) cons
                                                            cuda_sum_weights_.RawData());
   }
   SynchronizeCUDADevice(__FILE__, __LINE__);
-  if (focal_gamma_ > 0.0 || focal_alpha_ >= 0.0) {
+  if (focal_gamma_ > 0.0 || focal_alpha_ >= 0.0 || asl_gamma_neg_ > 0.0 || binary_pos_margin_ > 0.0) {
     double suml = 0.0;
     double sumw = static_cast<double>(num_data_);
     if (nccl_communicator_ != nullptr) {
@@ -157,8 +157,9 @@ double CUDABinaryLogloss::LaunchCalcInitScoreKernel(const int /*class_id*/) cons
     double pavg = suml / sumw;
     pavg = std::min(pavg, 1.0 - kEpsilon);
     pavg = std::max<double>(pavg, kEpsilon);
-    const double init_score = SolveFocalInitScore(
-        pavg, 1.0 - pavg, label_weights_[1], label_weights_[0], sigmoid_, focal_gamma_);
+    const double init_score = SolveAsymmetricInitScore(
+        pavg, 1.0 - pavg, label_weights_[1], label_weights_[0], sigmoid_,
+        focal_gamma_, asl_gamma_neg_, binary_pos_margin_);
     Log::Info("[%s:%s]: pavg=%f -> initscore=%f", GetName(), "BoostFromScore", pavg, init_score);
     return init_score;
   }
@@ -558,9 +559,12 @@ __global__ void GetGradientsChunk256Kernel_BinaryLogloss(
 }
 
 __device__ __forceinline__ void FocalGradHessCUDA(
-    const double score, const int label, const double sigmoid, const double gamma,
+    const double score, const int label, const double sigmoid,
+    const double gamma_pos, const double gamma_neg, const double pos_margin,
     double* out_g, double* out_h) {
-  const double x = static_cast<double>(label) * sigmoid * score;
+  const bool is_pos = (label > 0);
+  const double gamma = is_pos ? gamma_pos : ((gamma_neg > 0.0) ? gamma_neg : gamma_pos);
+  const double x = is_pos ? (sigmoid * score - pos_margin) : (-sigmoid * score);
   double pt, qt, log_pt;
   if (x >= 0.0) {
     const double emx = exp(-x);
@@ -575,6 +579,11 @@ __device__ __forceinline__ void FocalGradHessCUDA(
     qt = inv;
     log_pt = x - log1p(ex);
   }
+  if (gamma == 0.0) {
+    *out_g = -static_cast<double>(label) * sigmoid * qt;
+    *out_h = sigmoid * sigmoid * pt * qt;
+    return;
+  }
   const double qg = (gamma == 1.0) ? qt : (gamma == 2.0 ? qt * qt : pow(qt, gamma));
   *out_g = static_cast<double>(label) * sigmoid * qg * (gamma * pt * log_pt - qt);
   const double h_exact = sigmoid * sigmoid * pt * qg *
@@ -587,7 +596,8 @@ template <bool USE_LABEL_WEIGHT, bool USE_WEIGHT>
 __global__ void GetGradientsKernel_BinaryFocal(
     const double* cuda_scores, const label_t* cuda_labels,
     const double* cuda_label_weights, const label_t* cuda_weights,
-    const double sigmoid, const double focal_gamma, const data_size_t num_data,
+    const double sigmoid, const double focal_gamma, const double asl_gamma_neg,
+    const double binary_pos_margin, const data_size_t num_data,
     score_t* cuda_out_gradients, score_t* cuda_out_hessians) {
   PdlLaunchDependents();
   const data_size_t data_index = static_cast<data_size_t>(blockIdx.x * blockDim.x + threadIdx.x);
@@ -595,7 +605,7 @@ __global__ void GetGradientsKernel_BinaryFocal(
     const int is_pos = cuda_labels[data_index] > 0 ? 1 : 0;
     const int label = is_pos ? 1 : -1;
     double g = 0.0, h = 0.0;
-    FocalGradHessCUDA(cuda_scores[data_index], label, sigmoid, focal_gamma, &g, &h);
+    FocalGradHessCUDA(cuda_scores[data_index], label, sigmoid, focal_gamma, asl_gamma_neg, binary_pos_margin, &g, &h);
     double w = USE_LABEL_WEIGHT ? cuda_label_weights[is_pos] : 1.0;
     if (USE_WEIGHT) {
       w *= static_cast<double>(cuda_weights[data_index]);
@@ -609,7 +619,8 @@ template <bool USE_LABEL_WEIGHT, bool USE_WEIGHT>
 __global__ void GetGradientsChunk256Kernel_BinaryFocal(
     const double* cuda_scores, const label_t* cuda_labels,
     const double* cuda_label_weights, const label_t* cuda_weights,
-    const double sigmoid, const double focal_gamma, const data_size_t num_data,
+    const double sigmoid, const double focal_gamma, const double asl_gamma_neg,
+    const double binary_pos_margin, const data_size_t num_data,
     score_t* cuda_out_gradients, score_t* cuda_out_hessians,
     score_t* out_grad_min, score_t* out_grad_max,
     score_t* out_hess_min, score_t* out_hess_max) {
@@ -630,7 +641,7 @@ __global__ void GetGradientsChunk256Kernel_BinaryFocal(
       const int is_pos = cuda_labels[data_index] > 0 ? 1 : 0;
       const int label = is_pos ? 1 : -1;
       double g = 0.0, h = 0.0;
-      FocalGradHessCUDA(cuda_scores[data_index], label, sigmoid, focal_gamma, &g, &h);
+      FocalGradHessCUDA(cuda_scores[data_index], label, sigmoid, focal_gamma, asl_gamma_neg, binary_pos_margin, &g, &h);
       double w = USE_LABEL_WEIGHT ? cuda_label_weights[is_pos] : 1.0;
       if (USE_WEIGHT) {
         w *= static_cast<double>(cuda_weights[data_index]);
@@ -689,7 +700,7 @@ __global__ void GetGradientsChunk256Kernel_BinaryFocal(
 void CUDABinaryLogloss::LaunchGetGradientsKernel(const double* scores, score_t* gradients, score_t* hessians) const {
   const int num_blocks = (num_data_ + GET_GRADIENTS_BLOCK_SIZE_BINARY - 1) / GET_GRADIENTS_BLOCK_SIZE_BINARY;
   const bool fuse_minmax = FalcataPlan::Get().grad_minmax_fuse && FalcataPlan::Get().quant_training && num_data_ > 0;
-  if (focal_gamma_ > 0.0) {
+  if (focal_gamma_ > 0.0 || asl_gamma_neg_ > 0.0 || binary_pos_margin_ > 0.0) {
     if (fuse_minmax) {
       score_t* mm = PreparePrecomputedGradMinMax(gradients, hessians, num_data_, num_blocks, 1);
       score_t* g_min = mm;
@@ -698,7 +709,8 @@ void CUDABinaryLogloss::LaunchGetGradientsKernel(const double* scores, score_t* 
       score_t* h_max = mm + 3 * num_blocks;
       constexpr int kChunk256Threads = 256;
       #define GetGradientsChunk256_Focal_ARGS \
-        scores, cuda_label_, cuda_label_weights_.RawData(), cuda_weights_, sigmoid_, focal_gamma_, num_data_, \
+        scores, cuda_label_, cuda_label_weights_.RawData(), cuda_weights_, sigmoid_, focal_gamma_, \
+        asl_gamma_neg_, binary_pos_margin_, num_data_, \
         gradients, hessians, g_min, g_max, h_min, h_max
       if (cuda_label_weights_.Size() == 0) {
         if (cuda_weights_ == nullptr) {
@@ -717,7 +729,8 @@ void CUDABinaryLogloss::LaunchGetGradientsKernel(const double* scores, score_t* 
       return;
     }
     #define GetGradientsKernel_Focal_ARGS \
-      scores, cuda_label_, cuda_label_weights_.RawData(), cuda_weights_, sigmoid_, focal_gamma_, num_data_, \
+      scores, cuda_label_, cuda_label_weights_.RawData(), cuda_weights_, sigmoid_, focal_gamma_, \
+      asl_gamma_neg_, binary_pos_margin_, num_data_, \
       gradients, hessians
     if (cuda_label_weights_.Size() == 0) {
       if (cuda_weights_ == nullptr) {

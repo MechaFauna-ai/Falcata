@@ -1246,6 +1246,20 @@ default = `-1.0`, type = double, constraints: `focal_alpha < 1.0`
 - optional class-balancing factor alpha in (0, 1) for Focal Loss (positive weight alpha, negative weight 1 - alpha; negative disables)
 - **Note**: this parameter cannot be used at the same time with `is_unbalance` or `scale_pos_weight`
 
+#### asl_gamma_neg
+
+default = `0.0`, type = double, constraints: `0.0 <= asl_gamma_neg <= 50.0`
+
+- used only in `binary`, `focal`, and `multiclassova` applications
+- Asymmetric Loss (ASL) negative-class focusing exponent gamma_neg in [0, 50] (0.0 uses `focal_gamma` for both classes; >0.0 suppresses easy majority negatives while preserving full unweighted positive gradients when `focal_gamma=0.0`)
+
+#### binary_pos_margin
+
+default = `0.0`, type = double, constraints: `0.0 <= binary_pos_margin <= 50.0`
+
+- used only in `binary`, `focal`, and `multiclassova` applications
+- LDAM positive-class margin shift delta_pos in [0, 50] (shifts the positive decision margin to `sigmoid * score - binary_pos_margin`, preserving strict convexity when `focal_gamma=0.0` and `asl_gamma_neg=0.0`)
+
 #### boost_from_average
 
 default = `true`, type = bool

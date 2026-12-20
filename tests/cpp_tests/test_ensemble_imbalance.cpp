@@ -70,13 +70,16 @@ TEST(EnsembleImbalance, ProfileUnweightedWeightedAndFlipped) {
 
 TEST(EnsembleImbalance, FamilyCatalogPresets) {
   EXPECT_EQ(Count(Families("fast"), "\"name\""), 5u);
-  EXPECT_EQ(Count(Families("standard"), "\"name\""), 11u);
+  EXPECT_EQ(Count(Families("standard"), "\"name\""), 13u);
   const std::string automl = Families("automl");
-  EXPECT_EQ(Count(automl, "\"name\""), 14u);
+  EXPECT_EQ(Count(automl, "\"name\""), 17u);
   EXPECT_NE(automl.find("\"gbdt_fine_tail\""), std::string::npos);
   EXPECT_NE(automl.find("\"gbdt_tomek_focal\""), std::string::npos);
   EXPECT_NE(automl.find("\"gbdt_imb_shallow_reg\""), std::string::npos);
   EXPECT_NE(automl.find("\"gbdt_imb_d2_reg\""), std::string::npos);
+  EXPECT_NE(automl.find("\"gbdt_asl_neg2\""), std::string::npos);
+  EXPECT_NE(automl.find("\"gbdt_ldam\""), std::string::npos);
+  EXPECT_NE(automl.find("\"et_gbdt_asl_neg2\""), std::string::npos);
   EXPECT_NE(automl.find("\"rf_ros\""), std::string::npos);
   int64_t len = 0;
   EXPECT_NE(FLC_EnsembleImbalancedFamilies("huge", 0, &len, nullptr), 0);

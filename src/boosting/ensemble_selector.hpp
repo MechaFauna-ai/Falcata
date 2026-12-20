@@ -333,6 +333,90 @@ inline void FitPlattCalibration(const double* z,
   *out_bias = fit_bias ? b : 0.0;
 }
 
+/*!
+ * \brief Per-family 1-D Platt logit alignment via centered/standardized coordinates.
+ *
+ * Standardizing each family column before running 2-D Newton-Raphson Platt calibration prevents
+ * saturation and intercept clamping on heavily shifted or compressed families (e.g. RUS, ROS,
+ * Focal, ASL, LDAM), then maps ``(a_std, b_std)`` back algebraically into raw-logit parameters
+ * ``(fam_a[j], fam_b[j])`` so ``X_aligned[i, j] = fam_a[j] * X[i, j] + fam_b[j]``.
+ */
+inline void AlignFamiliesPlatt(const double* X_sel,
+                               const double* y,
+                               const double* sample_weight,
+                               int64_t n_rows,
+                               int n_sel,
+                               bool align_bias,
+                               int num_threads,
+                               std::vector<double>* fam_a,
+                               std::vector<double>* fam_b,
+                               std::vector<double>* X_aligned) {
+  const size_t N = static_cast<size_t>(n_rows);
+  const size_t Ms = static_cast<size_t>(n_sel);
+  fam_a->assign(Ms, 1.0);
+  fam_b->assign(Ms, 0.0);
+  X_aligned->assign(N * Ms, 0.0);
+  if (n_rows <= 0 || n_sel <= 0) {
+    return;
+  }
+  const int nthreads = EffectiveSelectorThreads(num_threads);
+  const int a_threads = std::max(1, std::min<int>(nthreads, n_sel));
+  OMP_INIT_EX();
+  #pragma omp parallel for num_threads(a_threads) schedule(static)
+  for (int j = 0; j < n_sel; ++j) {
+    OMP_LOOP_EX_BEGIN();
+    double mean_j = 0.0;
+    if (align_bias) {
+      double sum_w = 0.0;
+      for (int64_t i = 0; i < n_rows; ++i) {
+        const double wi = (sample_weight != nullptr) ? sample_weight[i] : 1.0;
+        mean_j += wi * X_sel[static_cast<size_t>(i) * Ms + static_cast<size_t>(j)];
+        sum_w += wi;
+      }
+      mean_j = (sum_w > 0.0) ? (mean_j / sum_w) : 0.0;
+    }
+    double var_j = 0.0;
+    double sum_w = 0.0;
+    for (int64_t i = 0; i < n_rows; ++i) {
+      const double wi = (sample_weight != nullptr) ? sample_weight[i] : 1.0;
+      const double d = X_sel[static_cast<size_t>(i) * Ms + static_cast<size_t>(j)] - mean_j;
+      var_j += wi * d * d;
+      sum_w += wi;
+    }
+    const double sd_j = (sum_w > 0.0 && var_j > 0.0) ? std::sqrt(var_j / sum_w) : 0.0;
+    if (!(sd_j > 1e-12)) {
+      (*fam_a)[static_cast<size_t>(j)] = 1.0;
+      (*fam_b)[static_cast<size_t>(j)] = align_bias ? (-mean_j) : 0.0;
+      continue;
+    }
+    const double inv_sd = 1.0 / sd_j;
+    std::vector<double> col(N);
+    for (int64_t i = 0; i < n_rows; ++i) {
+      col[static_cast<size_t>(i)] =
+          (X_sel[static_cast<size_t>(i) * Ms + static_cast<size_t>(j)] - mean_j) * inv_sd;
+    }
+    double a_std = 1.0, b_std = 0.0;
+    FitPlattCalibration(col.data(), y, sample_weight, n_rows, /*num_threads=*/1,
+                        &a_std, &b_std, align_bias);
+    a_std = std::min(50.0, std::max(1e-4, a_std));
+    const double aj = a_std * inv_sd;
+    (*fam_a)[static_cast<size_t>(j)] = aj;
+    (*fam_b)[static_cast<size_t>(j)] = align_bias ? (b_std - aj * mean_j) : 0.0;
+    OMP_LOOP_EX_END();
+  }
+  OMP_THROW_EX();
+
+  const int p_threads = (n_rows >= 4096) ? nthreads : 1;
+  #pragma omp parallel for num_threads(p_threads) schedule(static)
+  for (int64_t i = 0; i < n_rows; ++i) {
+    const double* src = X_sel + static_cast<size_t>(i) * Ms;
+    double* dst = X_aligned->data() + static_cast<size_t>(i) * Ms;
+    for (size_t j = 0; j < Ms; ++j) {
+      dst[j] = (*fam_a)[j] * src[j] + (*fam_b)[j];
+    }
+  }
+}
+
 inline double ValidateSelectorInputs(const double* X,
                                      const double* y,
                                      const double* sample_weight,

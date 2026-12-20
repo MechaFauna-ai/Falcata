@@ -410,6 +410,7 @@ void Booster::ResetConfig(const char* parameters) {
     // are the Objective and Metric parameters of docs/Parameters.rst; num_class and metric cannot change in a reset.
     static const char* const kObjectiveParameters[] = {
         "objective_seed", "is_unbalance", "scale_pos_weight", "sigmoid", "focal_gamma", "focal_alpha",
+        "asl_gamma_neg", "binary_pos_margin",
         "boost_from_average", "reg_sqrt", "alpha", "fair_c", "poisson_max_delta_step", "tweedie_variance_power",
         "lambdarank_truncation_level", "lambdarank_norm", "label_gain", "lambdarank_position_bias_regularization",
         "aft_loss_distribution", "aft_loss_distribution_scale"};
@@ -4094,18 +4095,29 @@ int FLC_EnsembleSelectAndMerge(
         w_sel.data(), &intercept, &best_alpha, &cv_loss);
   } else if (method_kind == 11 || method_kind == 12) {
     // caruana_pr_auc_calibrated (11) / caruana_auc_calibrated (12):
-    // Caruana greedy ranking optimization + monotonic 2-D Platt calibration folded directly into (w, intercept).
+    // Centered/scaled per-family 1-D Platt logit alignment -> Caruana greedy ranking optimization ->
+    // monotonic 2-D Platt calibration folded directly into linear (w, intercept) for single-Booster compilation.
     const int c_metric = (method_kind == 11) ? 3 : 2;
+    const bool align_bias = (fit_intercept != 0);
+    std::vector<double> fam_a, fam_b, X_aligned;
+    Falcata::detail::AlignFamiliesPlatt(X_sel, y, sample_weight, n_rows, n_sel, align_bias,
+                                        num_threads, &fam_a, &fam_b, &X_aligned);
+    std::vector<double> w_aligned(Ms, 0.0);
     double best_c = 0.0;
-    Falcata::FitCaruanaGreedy(X_sel, y, sample_weight, n_rows, n_sel, c_metric,
+    Falcata::FitCaruanaGreedy(X_aligned.data(), y, sample_weight, n_rows, n_sel, c_metric,
                               caruana_steps > 0 ? caruana_steps : 50, /*init_top_k=*/0,
-                              num_threads, w_sel.data(), &best_c);
+                              num_threads, w_aligned.data(), &best_c);
+    double b_raw = 0.0;
+    for (size_t j = 0; j < Ms; ++j) {
+      w_sel[j] = w_aligned[j] * fam_a[j];
+      b_raw += w_aligned[j] * fam_b[j];
+    }
     std::vector<double> z_raw(N, 0.0);
     const int p_threads = (n_rows >= 4096) ? nthreads : 1;
     #pragma omp parallel for num_threads(p_threads) schedule(static)
     for (int64_t i = 0; i < n_rows; ++i) {
       const double* row = X_sel + static_cast<size_t>(i) * Ms;
-      double acc = 0.0;
+      double acc = b_raw;
       for (size_t j = 0; j < Ms; ++j) {
         if (w_sel[j] != 0.0) acc += row[j] * w_sel[j];
       }
@@ -4113,14 +4125,14 @@ int FLC_EnsembleSelectAndMerge(
     }
     double platt_scale = 1.0, platt_bias = 0.0;
     Falcata::detail::FitPlattCalibration(z_raw.data(), y, sample_weight, n_rows, num_threads,
-                                         &platt_scale, &platt_bias, fit_intercept != 0);
+                                         &platt_scale, &platt_bias, align_bias);
     for (size_t j = 0; j < Ms; ++j) {
       w_sel[j] *= platt_scale;
     }
-    intercept = (fit_intercept != 0) ? platt_bias : 0.0;
+    intercept = align_bias ? (platt_scale * b_raw + platt_bias) : 0.0;
   } else {
     // pr_auc_blend (13) / auc_blend (14): logloss-guarded convex blend of nn_logistic and
-    // Platt-calibrated caruana_pr_auc (13) or caruana_auc (14), compiled into one flat Booster.
+    // per-family Platt-aligned caruana_pr_auc (13) or caruana_auc (14), compiled into one flat Booster.
     const bool is_auc_blend = (method_kind == 14);
     const int caruana_metric = is_auc_blend ? 2 : 3;
     const double* a_ptr = (alphas != nullptr && num_alphas > 0) ? alphas : kDefaultLogisticAlphas;
@@ -4133,17 +4145,28 @@ int FLC_EnsembleSelectAndMerge(
         /*max_iter=*/500, /*tol=*/1e-8, num_threads,
         w_log.data(), &b_log, &best_alpha, &cv_loss);
 
-    std::vector<double> w_rank(Ms, 0.0);
-    double best_c = 0.0;
-    Falcata::FitCaruanaGreedy(X_sel, y, sample_weight, n_rows, n_sel, caruana_metric,
-                              caruana_steps > 0 ? caruana_steps : 50, /*init_top_k=*/0,
-                              num_threads, w_rank.data(), &best_c);
-    std::vector<double> z_log(N, 0.0), z_rank(N, 0.0), z_cand(N, 0.0);
+    const bool align_bias = (fit_intercept != 0);
+    std::vector<double> fam_a, fam_b, X_aligned;
+    Falcata::detail::AlignFamiliesPlatt(X_sel, y, sample_weight, n_rows, n_sel, align_bias,
+                                        num_threads, &fam_a, &fam_b, &X_aligned);
     const int p_threads = (n_rows >= 4096) ? nthreads : 1;
+
+    std::vector<double> w_aligned(Ms, 0.0);
+    double best_c = 0.0;
+    Falcata::FitCaruanaGreedy(X_aligned.data(), y, sample_weight, n_rows, n_sel, caruana_metric,
+                              caruana_steps > 0 ? caruana_steps : 50, /*init_top_k=*/0,
+                              num_threads, w_aligned.data(), &best_c);
+    std::vector<double> w_rank(Ms, 0.0);
+    double b_rank_raw = 0.0;
+    for (size_t j = 0; j < Ms; ++j) {
+      w_rank[j] = w_aligned[j] * fam_a[j];
+      b_rank_raw += w_aligned[j] * fam_b[j];
+    }
+    std::vector<double> z_log(N, 0.0), z_rank(N, 0.0), z_rank_cal(N, 0.0), z_cand(N, 0.0);
     #pragma omp parallel for num_threads(p_threads) schedule(static)
     for (int64_t i = 0; i < n_rows; ++i) {
       const double* row = X_sel + static_cast<size_t>(i) * Ms;
-      double al = b_log, ar = 0.0;
+      double al = b_log, ar = b_rank_raw;
       for (size_t j = 0; j < Ms; ++j) {
         if (w_log[j] != 0.0) al += row[j] * w_log[j];
         if (w_rank[j] != 0.0) ar += row[j] * w_rank[j];
@@ -4153,9 +4176,14 @@ int FLC_EnsembleSelectAndMerge(
     }
     double rank_scale = 1.0, rank_bias = 0.0;
     Falcata::detail::FitPlattCalibration(z_rank.data(), y, sample_weight, n_rows, num_threads,
-                                         &rank_scale, &rank_bias, fit_intercept != 0);
+                                         &rank_scale, &rank_bias, align_bias);
     for (size_t j = 0; j < Ms; ++j) w_rank[j] *= rank_scale;
-    const double b_rank = (fit_intercept != 0) ? rank_bias : 0.0;
+    const double b_rank = align_bias ? (rank_scale * b_rank_raw + rank_bias) : 0.0;
+    #pragma omp parallel for num_threads(p_threads) schedule(static)
+    for (int64_t i = 0; i < n_rows; ++i) {
+      z_rank_cal[static_cast<size_t>(i)] = rank_scale * z_rank[static_cast<size_t>(i)] +
+                                           (align_bias ? rank_bias : 0.0);
+    }
     const double base_ll = Falcata::detail::ComputeBinaryLoglossRaw(z_log.data(), y, sample_weight, n_rows);
     std::vector<int64_t> order_buf;
     double best_neg_rank = is_auc_blend
@@ -4170,21 +4198,21 @@ int FLC_EnsembleSelectAndMerge(
     w_sel = w_log;
     intercept = b_log;
 
-    static const double kBetas[] = {0.25, 0.50, 0.75, 1.0};
+    static const double kBetas[] = {0.10, 0.25, 0.40, 0.55, 0.70, 0.85, 1.0};
     for (double beta : kBetas) {
       const double omb = 1.0 - beta;
       #pragma omp parallel for num_threads(p_threads) schedule(static)
       for (int64_t i = 0; i < n_rows; ++i) {
         z_cand[static_cast<size_t>(i)] = omb * z_log[static_cast<size_t>(i)] +
-                                         beta * (rank_scale * z_rank[static_cast<size_t>(i)] + b_rank);
+                                         beta * z_rank_cal[static_cast<size_t>(i)];
       }
       double c_scale = 1.0, c_bias = 0.0;
       Falcata::detail::FitPlattCalibration(z_cand.data(), y, sample_weight, n_rows, num_threads,
-                                           &c_scale, &c_bias, fit_intercept != 0);
+                                           &c_scale, &c_bias, align_bias);
       #pragma omp parallel for num_threads(p_threads) schedule(static)
       for (int64_t i = 0; i < n_rows; ++i) {
         z_cand[static_cast<size_t>(i)] = c_scale * z_cand[static_cast<size_t>(i)] +
-                                         ((fit_intercept != 0) ? c_bias : 0.0);
+                                         (align_bias ? c_bias : 0.0);
       }
       const double ll = Falcata::detail::ComputeBinaryLoglossRaw(z_cand.data(), y, sample_weight, n_rows);
       if (ll <= base_ll * 1.005 + 1e-12) {
@@ -4197,7 +4225,7 @@ int FLC_EnsembleSelectAndMerge(
           for (size_t j = 0; j < Ms; ++j) {
             w_sel[j] = c_scale * (omb * w_log[j] + beta * w_rank[j]);
           }
-          intercept = (fit_intercept != 0) ? (c_scale * (omb * b_log + beta * b_rank) + c_bias) : 0.0;
+          intercept = align_bias ? (c_scale * (omb * b_log + beta * b_rank) + c_bias) : 0.0;
         }
       }
     }
