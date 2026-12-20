@@ -43,6 +43,10 @@
 %ignore FLC_BoosterPredictForMatAuto;
 %ignore FLC_BuildFoldIds;
 %ignore FLC_BuildFoldIdsFromDataset;
+%ignore FLC_EnsembleAutoNRepeats;
+%ignore FLC_EnsembleRepeatedFoldIds;
+%ignore FLC_EnsembleSparseFeatureMask;
+%ignore FLC_EnsembleSparsePrunedFamilies;
 %ignore FLC_BuildTimeSeriesSplits;
 %ignore FLC_BoosterGetTreesToDataFrameVectorSizes;
 %ignore FLC_BoosterTreesToDataFrameVector;
