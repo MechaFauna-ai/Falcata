@@ -50,6 +50,16 @@ int FLC_IsolationForestScore(IsolationForestHandle handle,
   API_END();
 }
 
+int FLC_IsolationForestComputeOffset(const double* anomaly_scores,
+                                     int64_t nrow,
+                                     double contamination,
+                                     double* out_offset) {
+  API_BEGIN();
+  CHECK_NOTNULL(out_offset);
+  *out_offset = Falcata::ComputeIsolationForestOffset(anomaly_scores, nrow, contamination);
+  API_END();
+}
+
 int FLC_IsolationForestFree(IsolationForestHandle handle) {
   API_BEGIN();
   delete reinterpret_cast<Falcata::IsolationForestModel*>(handle);

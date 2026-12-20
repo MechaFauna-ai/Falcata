@@ -285,3 +285,35 @@ preds = loaded.predict(X_test)
 
 - **Composable with `ObliquePool`**: A single `Booster` can embed both a `CatCTRPool` and an `ObliquePool` (`booster.set_cat_ctr_pool(ctr)` + `booster.set_oblique_pool(pool)`). At prediction time, `CatCTRPool` expands raw features first, followed by `ObliquePool` (and optional missingness summaries), inside one fused CPU/CUDA call.
 - **Persistence**: Embedded `CatCTRPool` tables serialize directly into `.txt` (`cat_ctr_pool:` section), `.falb`, `.flca`, and `FENC` (`lossless-encoding` `POOL` trailer). Standalone serialization is also available via `ctr.save(path)` / `flc.CatCTRPool.load(path)` and `ctr.to_string()` / `flc.CatCTRPool.from_string(...)`.
+
+---
+
+## 7. GPU-Native Isolation Forests (`IsolationForest`)
+
+`falcata.IsolationForest` implements **axis-aligned** (Liu, Ting & Zhou 2008) and **sparse-oblique** (Hariri et al. 2019 / YDF-style) Isolation Forests natively in C++/CUDA (`FLC_IsolationForestFit` / `FLC_IsolationForestScore` / `FLC_IsolationForestComputeOffset`):
+
+```python
+import falcata as flc
+
+clf = flc.IsolationForest(
+    n_estimators=300,
+    max_samples=256,              # exact without-replacement Floyd sampling (<= 1024 on CUDA)
+    max_depth=None,               # defaults to ceil(log2(effective_samples)), up to 30
+    min_samples_leaf=1,           # enforced on both children
+    split_axis="sparse_oblique",  # "axis_aligned" or "sparse_oblique"
+    oblique_num_features=None,    # auto: min(max(2, ceil(sqrt(d))), min(d, 8))
+    contamination="auto",         # "auto" (score > 0.5) or float in (0, 0.5]
+    device_type="cuda",           # "cuda" or "cpu"
+    seed=42,
+).fit(X_train)
+
+anomaly_scores = clf.score_anomaly(X_test)              # Liu et al. (0, 1], higher = more anomalous
+neg_scores = clf.score_samples(X_test)                  # scikit-learn convention (-anomaly_scores)
+labels = clf.predict(X_test)                            # +1 inlier, -1 outlier
+cpu_scores = clf.score_anomaly(X_test, device_type="cpu")  # cross-device scoring interoperability
+```
+
+- **Exact sampling & CPU/CUDA parity**: Row subsampling uses exact deterministic without-replacement Floyd sampling with a 64-bit Philox4x32-10 seed, and feature selection uses exact sparse Fisher–Yates without replacement. Thresholds, leaf depths, and centered sparse-oblique projections use non-contracted double precision for consistent CPU/CUDA scores.
+- **Large-table VRAM efficiency**: When `nrow > n_estimators * max_samples`, CUDA training gathers only the sampled rows into a compact upload buffer instead of transferring the full matrix to VRAM.
+- **Missing values & infinities**: `NaN` values route to the smaller child (axis-aligned) or impute to the node mean (sparse-oblique); `±Inf` values are ordered at the extremes rather than treated as missing.
+- **Thread safety**: Fitted models support concurrent cross-device scoring across threads; call `clf.close()` to release native memory explicitly.

@@ -10,7 +10,7 @@
 #include <cmath>
 #include <cstdint>
 #include <memory>
-#include <string>
+#include <mutex>
 #include <vector>
 
 namespace Falcata {
@@ -19,6 +19,7 @@ constexpr int32_t kIsolationSplitAxisAligned = 0;
 constexpr int32_t kIsolationSplitSparseOblique = 1;
 constexpr int32_t kIsolationMaxObliqueFeatures = 8;
 constexpr int32_t kIsolationMaxSharedSamples = 1024;
+constexpr int32_t kIsolationMaxDepth = 30;
 
 inline double IsolationAvgPathLength(int64_t n) {
   if (n <= 1) {
@@ -34,7 +35,7 @@ inline double IsolationAvgPathLength(int64_t n) {
 #ifdef USE_CUDA
 struct CUDADeviceIsolationForest;
 struct CUDADeviceIsolationForestDeleter {
-  void operator()(CUDADeviceIsolationForest* ptr) const;
+  void operator()(CUDADeviceIsolationForest* ptr) const noexcept;
 };
 #endif  // USE_CUDA
 
@@ -53,19 +54,22 @@ struct IsolationForestModel {
   uint64_t seed = 42;
   double avg_path_length_psi = 1.0;
 
+  // Guards lazy host/device synchronization for concurrent read-only scoring.
+  mutable std::mutex sync_mutex;
+
   // Flat host tree buffers: size = num_trees * stride_nodes (populated on CPU fit or synced lazily from GPU).
   mutable bool host_synced = false;
   mutable std::vector<int32_t> left_child;
   mutable std::vector<int32_t> right_child;
   mutable std::vector<int32_t> split_feature;
-  mutable std::vector<float> threshold;
-  mutable std::vector<float> leaf_depth;
+  mutable std::vector<double> threshold;
+  mutable std::vector<double> leaf_depth;
   mutable std::vector<uint8_t> missing_go_left;
 
   // Oblique projection buffers: size = num_trees * stride_nodes * oblique_num_features when split_axis == sparse_oblique.
   mutable std::vector<int32_t> proj_cols;
-  mutable std::vector<float> proj_weights;
-  mutable std::vector<float> proj_impute;
+  mutable std::vector<double> proj_weights;
+  mutable std::vector<double> proj_impute;
 
 #ifdef USE_CUDA
   mutable std::unique_ptr<CUDADeviceIsolationForest, CUDADeviceIsolationForestDeleter> device_forest;
@@ -97,9 +101,20 @@ void ScoreIsolationForest(const IsolationForestModel& model,
                           int32_t num_threads,
                           double* out_scores);
 
+/*!
+ * \brief Compute the scikit-learn decision offset from anomaly scores and contamination rate.
+ *
+ * Returns the ``100 * contamination`` percentile of negated anomaly scores ``-scores`` using
+ * linear interpolation, matching ``np.percentile(-scores, 100 * contamination)``.
+ */
+double ComputeIsolationForestOffset(const double* anomaly_scores,
+                                    int64_t nrow,
+                                    double contamination);
+
 #ifdef USE_CUDA
 void FitIsolationForestCUDA(const float* data_row_major,
                             int64_t nrow,
+                            const int32_t* sample_rows,
                             IsolationForestModel* model);
 
 void SyncIsolationForestToHostCUDA(const IsolationForestModel& model);

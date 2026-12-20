@@ -4611,20 +4611,24 @@ typedef void* IsolationForestHandle;
 /*!
  * \brief Fit an axis-aligned or sparse-oblique Isolation Forest natively on CPU or CUDA.
  *
+ * Row sampling uses exact deterministic without-replacement Floyd sampling with
+ * Philox4x32-10 and a full 64-bit seed. Supports up to INT32_MAX training rows.
+ *
  * \param data_row_major       Row-major float32 feature matrix (nrow * ncol)
- * \param nrow                 Number of training rows (>= 2)
+ * \param nrow                 Number of training rows (2 <= nrow <= INT32_MAX)
  * \param ncol                 Number of features (>= 1)
  * \param num_trees            Number of isolation trees (>= 1)
- * \param max_samples          Subsample size psi per tree (<= 0 defaults to 256)
- * \param max_depth            Maximum tree depth (<= 0 defaults to ceil(log2(psi)))
- * \param min_samples_leaf     Minimum rows per leaf (>= 1)
+ * \param max_samples          Subsample size psi per tree (<= 0 defaults to 256; CUDA requires <= 1024)
+ * \param max_depth            Maximum tree depth (<= 0 defaults to ceil(log2(psi)); max 30)
+ * \param min_samples_leaf     Minimum rows required in each child leaf (>= 1)
  * \param split_axis           0 = axis_aligned, 1 = sparse_oblique
- * \param oblique_num_features Features per sparse-oblique projection (<= 0 auto)
+ * \param oblique_num_features Features per sparse-oblique projection (<= 0 auto; max 8)
  * \param use_cuda             1 = train on CUDA GPU, 0 = train on CPU
- * \param gpu_device_id        CUDA device ordinal when use_cuda != 0
- * \param seed                 Deterministic Philox4x32-10 seed
+ * \param gpu_device_id        CUDA device ordinal (>= 0) when use_cuda != 0
+ * \param seed                 Deterministic 64-bit Philox4x32-10 seed
  * \param num_threads          OpenMP threads on CPU (<= 0 uses default)
  * \param out_handle           Output handle; free with FLC_IsolationForestFree
+ * \return 0 when succeed, -1 when failure happens
  */
 FALCATA_C_EXPORT int FLC_IsolationForestFit(const float* data_row_major,
                                             int64_t nrow,
@@ -4644,6 +4648,10 @@ FALCATA_C_EXPORT int FLC_IsolationForestFit(const float* data_row_major,
 /*!
  * \brief Score rows with a fitted IsolationForestHandle, writing anomaly scores in (0, 1]
  *        (higher = more anomalous, matching Liu et al. 2008 / YDF IsolationForest).
+ *
+ * Thread-safe for concurrent scoring against the same handle; callers must not free
+ * \p handle concurrently with scoring. Empty input (\p nrow == 0) succeeds as a no-op
+ * after validating \p ncol and backend availability.
  */
 FALCATA_C_EXPORT int FLC_IsolationForestScore(IsolationForestHandle handle,
                                               const float* data_row_major,
@@ -4652,6 +4660,16 @@ FALCATA_C_EXPORT int FLC_IsolationForestScore(IsolationForestHandle handle,
                                               int32_t use_cuda,
                                               int32_t num_threads,
                                               double* out_scores);
+
+/*!
+ * \brief Compute the scikit-learn decision offset from training anomaly scores and contamination.
+ *
+ * Computes the ``100 * contamination`` linear-interpolated percentile of negated anomaly scores.
+ */
+FALCATA_C_EXPORT int FLC_IsolationForestComputeOffset(const double* anomaly_scores,
+                                                      int64_t nrow,
+                                                      double contamination,
+                                                      double* out_offset);
 
 /*! \brief Free an IsolationForestHandle returned by FLC_IsolationForestFit. */
 FALCATA_C_EXPORT int FLC_IsolationForestFree(IsolationForestHandle handle);
