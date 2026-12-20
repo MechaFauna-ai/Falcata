@@ -130,7 +130,8 @@ std::string BuildTreeLearnerConfigKey(const std::unordered_map<std::string, std:
                ";ms=" + std::to_string(cfg.missing_imputation_seed) + "\n");
   }
   // CEGB tracks per-model used features across trees in CUDABestSplitFinder; always do full ResetConfig.
-  if (cfg.cegb_tradeoff * cfg.cegb_penalty_split != 0.0 || !cfg.cegb_penalty_feature_coupled.empty()) {
+  if (cfg.cegb_tradeoff < 1.0 || cfg.cegb_penalty_split > 0.0 ||
+      !cfg.cegb_penalty_feature_coupled.empty() || !cfg.cegb_penalty_feature_lazy.empty()) {
     key.append("__cegb_member=" + std::to_string(member_idx) + "\n");
   }
   return key;

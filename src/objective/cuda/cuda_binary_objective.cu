@@ -16,6 +16,7 @@
 #include <Falcata/falcata_plan.h>
 
 #include <algorithm>
+#include <cfloat>
 #include <type_traits>
 
 namespace Falcata {
@@ -804,6 +805,160 @@ __global__ void ResetOVACUDALabelKernel(
 void CUDABinaryLogloss::LaunchResetOVACUDALabelKernel() const {
   const int num_blocks = (num_data_ + GET_GRADIENTS_BLOCK_SIZE_BINARY - 1) / GET_GRADIENTS_BLOCK_SIZE_BINARY;
   ResetOVACUDALabelKernel<<<num_blocks, GET_GRADIENTS_BLOCK_SIZE_BINARY>>>(ova_class_id_, num_data_, cuda_ova_label_.RawData());
+}
+
+template <bool USE_WEIGHT>
+__global__ void GetGradientsKernel_CrossEntropy(
+    const double* cuda_scores, const label_t* cuda_labels, const label_t* cuda_weights,
+    const data_size_t num_data, score_t* cuda_out_gradients, score_t* cuda_out_hessians) {
+  const data_size_t i = static_cast<data_size_t>(blockIdx.x * blockDim.x + threadIdx.x);
+  if (i < num_data) {
+    const double s = cuda_scores[i];
+    const double y = static_cast<double>(cuda_labels[i]);
+    double g, h;
+    if (s > -37.0) {
+      const double exp_tmp = exp(-s);
+      const double denom = 1.0 + exp_tmp;
+      g = ((1.0 - y) - y * exp_tmp) / denom;
+      h = exp_tmp / (denom * denom);
+    } else {
+      const double exp_tmp = exp(s);
+      g = exp_tmp - y;
+      h = exp_tmp;
+    }
+    if (USE_WEIGHT) {
+      const double w = static_cast<double>(cuda_weights[i]);
+      g *= w;
+      h *= w;
+    }
+    cuda_out_gradients[i] = static_cast<score_t>(g);
+    cuda_out_hessians[i] = static_cast<score_t>(h);
+  }
+}
+
+void CUDACrossEntropy::LaunchGetGradientsKernel(const double* scores, score_t* gradients, score_t* hessians) const {
+  if (num_data_ <= 0) {
+    return;
+  }
+  const int num_blocks = CUDABlockCount(num_data_, GET_GRADIENTS_BLOCK_SIZE_BINARY);
+  if (cuda_weights_ == nullptr) {
+    GetGradientsKernel_CrossEntropy<false><<<num_blocks, GET_GRADIENTS_BLOCK_SIZE_BINARY>>>(
+        scores, cuda_labels_, nullptr, num_data_, gradients, hessians);
+  } else {
+    GetGradientsKernel_CrossEntropy<true><<<num_blocks, GET_GRADIENTS_BLOCK_SIZE_BINARY>>>(
+        scores, cuda_labels_, cuda_weights_, num_data_, gradients, hessians);
+  }
+}
+
+const double* CUDACrossEntropy::LaunchConvertOutputCUDAKernel(
+    const data_size_t num_data, const double* input, double* output) const {
+  if (num_data <= 0) {
+    return output;
+  }
+  const int num_blocks = CUDABlockCount(num_data, GET_GRADIENTS_BLOCK_SIZE_BINARY);
+  ConvertOutputCUDAKernel_BinaryLogloss<<<num_blocks, GET_GRADIENTS_BLOCK_SIZE_BINARY>>>(1.0, num_data, input, output);
+  return output;
+}
+
+__device__ __forceinline__ void StableWeightedCrossEntropyLambdaGradHess(
+    double s, double w, double y, double* grad, double* hess) {
+  const double p = s >= 0.0 ? 1.0 / (1.0 + exp(-s)) : exp(s) / (1.0 + exp(s));
+  const double one_minus_p = s >= 0.0 ? exp(-s) / (1.0 + exp(-s)) : 1.0 / (1.0 + exp(s));
+  const double hhat = s > 0.0 ? s + log1p(exp(-s)) : log1p(exp(s));
+  const double u = w * hhat;
+  const double z = -expm1(-u);
+  const double q = exp(-u);
+  const double wp = w * p;
+  const double a = wp * one_minus_p;
+  if (z < DBL_MIN) {
+    const double wp_over_z = (hhat > 0.0) ? (p / hhat) : 1.0;
+    *grad = wp - y * wp_over_z;
+    if (hhat < 1e-4) {
+      *hess = a * (1.0 + y * (1.0 - w) / (2.0 * w));
+    } else {
+      *hess = a * (1.0 - y / fmax(z, DBL_MIN)) + y * wp_over_z * wp_over_z;
+    }
+    return;
+  }
+  const double one_minus_y_over_z = (u < 1.0 ? z - y : (1.0 - y) - q) / z;
+  *grad = wp * one_minus_y_over_z;
+  if (hhat < 1e-4 && u < 1e-8) {
+    *hess = a * (1.0 + y * (1.0 - w) / (2.0 * w));
+  } else {
+    const double z_over_u = (u > 1e-12) ? (z / u) : (1.0 - 0.5 * u);
+    const double wp_over_z = (hhat > 0.0) ? (p / (hhat * z_over_u)) : (wp / z);
+    *hess = a * one_minus_y_over_z + y * wp_over_z * wp_over_z * q;
+  }
+}
+
+template <bool USE_WEIGHT>
+__global__ void GetGradientsKernel_CrossEntropyLambda(
+    const double* cuda_scores, const label_t* cuda_labels, const label_t* cuda_weights,
+    const data_size_t num_data, const double min_reliable_u, const double max_reliable_u,
+    const double max_reliable_score, score_t* cuda_out_gradients, score_t* cuda_out_hessians) {
+  const data_size_t i = static_cast<data_size_t>(blockIdx.x * blockDim.x + threadIdx.x);
+  if (i < num_data) {
+    const double s = cuda_scores[i];
+    const double y = static_cast<double>(cuda_labels[i]);
+    if (!USE_WEIGHT) {
+      const double z = 1.0 / (1.0 + exp(-s));
+      cuda_out_gradients[i] = static_cast<score_t>(z - y);
+      cuda_out_hessians[i] = static_cast<score_t>(z * (1.0 - z));
+    } else {
+      const double w = static_cast<double>(cuda_weights[i]);
+      const double epf = exp(s);
+      const double hhat = log1p(epf);
+      const double u = w * hhat;
+      if (u < min_reliable_u || u > max_reliable_u || s > max_reliable_score) {
+        double grad, hess;
+        StableWeightedCrossEntropyLambdaGradHess(s, w, y, &grad, &hess);
+        cuda_out_gradients[i] = static_cast<score_t>(grad);
+        cuda_out_hessians[i] = static_cast<score_t>(hess);
+        return;
+      }
+      const double z = 1.0 - exp(-u);
+      const double enf = 1.0 / epf;
+      cuda_out_gradients[i] = static_cast<score_t>((1.0 - y / z) * w / (1.0 + enf));
+      const double c = 1.0 / (1.0 - z);
+      double d = 1.0 + epf;
+      const double a = w * epf / (d * d);
+      d = c - 1.0;
+      const double b = (c / (d * d)) * (1.0 + w * epf - c);
+      cuda_out_hessians[i] = static_cast<score_t>(a * (1.0 + y * b));
+    }
+  }
+}
+
+__global__ void ConvertOutputCUDAKernel_Softplus(const data_size_t num_data, const double* input, double* output) {
+  const data_size_t i = static_cast<data_size_t>(blockIdx.x * blockDim.x + threadIdx.x);
+  if (i < num_data) {
+    const double x = input[i];
+    output[i] = fmax(x, 0.0) + log1p(exp(-fabs(x)));
+  }
+}
+
+void CUDACrossEntropyLambda::LaunchGetGradientsKernel(const double* scores, score_t* gradients, score_t* hessians) const {
+  if (num_data_ <= 0) {
+    return;
+  }
+  const int num_blocks = CUDABlockCount(num_data_, GET_GRADIENTS_BLOCK_SIZE_BINARY);
+  if (cuda_weights_ == nullptr) {
+    GetGradientsKernel_CrossEntropyLambda<false><<<num_blocks, GET_GRADIENTS_BLOCK_SIZE_BINARY>>>(
+        scores, cuda_labels_, nullptr, num_data_, kMinReliableU, kMaxReliableU, kMaxReliableScore, gradients, hessians);
+  } else {
+    GetGradientsKernel_CrossEntropyLambda<true><<<num_blocks, GET_GRADIENTS_BLOCK_SIZE_BINARY>>>(
+        scores, cuda_labels_, cuda_weights_, num_data_, kMinReliableU, kMaxReliableU, kMaxReliableScore, gradients, hessians);
+  }
+}
+
+const double* CUDACrossEntropyLambda::LaunchConvertOutputCUDAKernel(
+    const data_size_t num_data, const double* input, double* output) const {
+  if (num_data <= 0) {
+    return output;
+  }
+  const int num_blocks = CUDABlockCount(num_data, GET_GRADIENTS_BLOCK_SIZE_BINARY);
+  ConvertOutputCUDAKernel_Softplus<<<num_blocks, GET_GRADIENTS_BLOCK_SIZE_BINARY>>>(num_data, input, output);
+  return output;
 }
 
 }  // namespace Falcata

@@ -262,6 +262,9 @@ template void CUDARegressionObjectiveInterface<RegressionHuberLoss>::Init(const 
 template void CUDARegressionObjectiveInterface<RegressionFairLoss>::Init(const Metadata& metadata, data_size_t num_data);
 template void CUDARegressionObjectiveInterface<RegressionPoissonLoss>::Init(const Metadata& metadata, data_size_t num_data);
 template void CUDARegressionObjectiveInterface<RegressionQuantileloss>::Init(const Metadata& metadata, data_size_t num_data);
+template void CUDARegressionObjectiveInterface<RegressionMAPELOSS>::Init(const Metadata& metadata, data_size_t num_data);
+template void CUDARegressionObjectiveInterface<RegressionGammaLoss>::Init(const Metadata& metadata, data_size_t num_data);
+template void CUDARegressionObjectiveInterface<RegressionTweedieLoss>::Init(const Metadata& metadata, data_size_t num_data);
 
 template <typename HOST_OBJECTIVE>
 double CUDARegressionObjectiveInterface<HOST_OBJECTIVE>::LaunchCalcInitScoreKernel(const int /*class_id*/) const {
@@ -288,6 +291,9 @@ template double CUDARegressionObjectiveInterface<RegressionHuberLoss>::LaunchCal
 template double CUDARegressionObjectiveInterface<RegressionFairLoss>::LaunchCalcInitScoreKernel(const int class_id) const;
 template double CUDARegressionObjectiveInterface<RegressionPoissonLoss>::LaunchCalcInitScoreKernel(const int class_id) const;
 template double CUDARegressionObjectiveInterface<RegressionQuantileloss>::LaunchCalcInitScoreKernel(const int class_id) const;
+template double CUDARegressionObjectiveInterface<RegressionMAPELOSS>::LaunchCalcInitScoreKernel(const int class_id) const;
+template double CUDARegressionObjectiveInterface<RegressionGammaLoss>::LaunchCalcInitScoreKernel(const int class_id) const;
+template double CUDARegressionObjectiveInterface<RegressionTweedieLoss>::LaunchCalcInitScoreKernel(const int class_id) const;
 
 __global__ void ConvertOutputCUDAKernel_Regression(const bool sqrt, const data_size_t num_data, const double* input, double* output) {
   const int data_index = static_cast<data_size_t>(blockIdx.x * blockDim.x + threadIdx.x);
@@ -1790,6 +1796,195 @@ void CUDARegressionQuantileloss::LaunchGetGradientsKernel(const double* score, s
     GetGradientsChunk256Kernel_RegressionQuantile<true, true, false><<<num_blocks, kChunk256Threads>>>(
       score, cuda_labels_, cuda_weights_, num_data_, alpha_, gradients, hessians, nullptr, nullptr, nullptr, nullptr);
   }
+}
+
+template <bool USE_WEIGHT, bool WRITE_HESS>
+__global__ void GetGradientsKernel_RegressionMAPE(
+    const double* cuda_scores, const label_t* cuda_labels, const label_t* cuda_label_weights,
+    const label_t* cuda_weights, const data_size_t num_data,
+    score_t* cuda_out_gradients, score_t* cuda_out_hessians) {
+  const data_size_t i = static_cast<data_size_t>(blockIdx.x * blockDim.x + threadIdx.x);
+  if (i < num_data) {
+    const double diff = cuda_scores[i] - static_cast<double>(cuda_labels[i]);
+    const double sign = static_cast<double>((diff > 0.0) - (diff < 0.0));
+    cuda_out_gradients[i] = static_cast<score_t>(sign * static_cast<double>(cuda_label_weights[i]));
+    if (USE_WEIGHT) {
+      cuda_out_hessians[i] = cuda_weights[i];
+    } else if (WRITE_HESS) {
+      cuda_out_hessians[i] = 1.0f;
+    }
+  }
+}
+
+void CUDARegressionMAPELoss::LaunchGetGradientsKernel(const double* score, score_t* gradients, score_t* hessians) const {
+  if (num_data_ <= 0) {
+    return;
+  }
+  const int num_blocks = CUDABlockCount(num_data_, GET_GRADIENTS_BLOCK_SIZE_REGRESSION);
+  if (cuda_weights_ == nullptr) {
+    if (SkipConstantHessianWrite(hessians, static_cast<size_t>(num_data_))) {
+      GetGradientsKernel_RegressionMAPE<false, false><<<num_blocks, GET_GRADIENTS_BLOCK_SIZE_REGRESSION>>>(
+          score, cuda_labels_, cuda_label_weight_.RawData(), nullptr, num_data_, gradients, hessians);
+    } else {
+      GetGradientsKernel_RegressionMAPE<false, true><<<num_blocks, GET_GRADIENTS_BLOCK_SIZE_REGRESSION>>>(
+          score, cuda_labels_, cuda_label_weight_.RawData(), nullptr, num_data_, gradients, hessians);
+    }
+  } else {
+    GetGradientsKernel_RegressionMAPE<true, true><<<num_blocks, GET_GRADIENTS_BLOCK_SIZE_REGRESSION>>>(
+        score, cuda_labels_, cuda_label_weight_.RawData(), cuda_weights_, num_data_, gradients, hessians);
+  }
+}
+
+double CUDARegressionMAPELoss::LaunchCalcInitScoreKernel(const int /*class_id*/) const {
+  PercentileGlobal<label_t, data_size_t, label_t, double, true, true>(
+      cuda_labels_, cuda_label_weight_.RawData(), cuda_data_indices_buffer_.RawData(),
+      cuda_weights_prefix_sum_.RawData(), cuda_weights_prefix_sum_buffer_.RawData(),
+      0.5, num_data_, cuda_percentile_result_.RawData());
+  label_t percentile_result = 0.0f;
+  CopyFromCUDADeviceToHost<label_t>(&percentile_result, cuda_percentile_result_.RawData(), 1, __FILE__, __LINE__);
+  SynchronizeCUDADevice(__FILE__, __LINE__);
+  return static_cast<double>(percentile_result);
+}
+
+void CUDARegressionMAPELoss::LaunchRenewTreeOutputCUDAKernel(
+    const double* score, const data_size_t* data_indices_in_leaf, const data_size_t* num_data_in_leaf,
+    const data_size_t* data_start_in_leaf, const int num_leaves, double* leaf_value) const {
+  if (num_leaves <= 0) {
+    return;
+  }
+  RenewTreeOutputCUDAKernel_RegressionQuantile<true><<<num_leaves, GET_GRADIENTS_BLOCK_SIZE_REGRESSION / 4>>>(
+      score,
+      cuda_labels_,
+      cuda_label_weight_.RawData(),
+      cuda_residual_buffer_.RawData(),
+      cuda_weight_by_leaf_buffer_.RawData(),
+      cuda_weights_prefix_sum_.RawData(),
+      data_indices_in_leaf,
+      num_data_in_leaf,
+      data_start_in_leaf,
+      cuda_data_indices_buffer_.RawData(),
+      leaf_value,
+      0.5);
+}
+
+const double* CUDARegressionMAPELoss::LaunchConvertOutputCUDAKernel(
+    const data_size_t num_data, const double* input, double* output) const {
+  if (!sqrt_ || num_data <= 0) {
+    return input;
+  }
+  const int num_blocks = CUDABlockCount(num_data, GET_GRADIENTS_BLOCK_SIZE_REGRESSION);
+  ConvertOutputCUDAKernel_Regression<<<num_blocks, GET_GRADIENTS_BLOCK_SIZE_REGRESSION>>>(sqrt_, num_data, input, output);
+  return output;
+}
+
+template <bool USE_WEIGHT>
+__global__ void GetGradientsKernel_RegressionGamma(
+    const double* cuda_scores, const label_t* cuda_labels, const label_t* cuda_weights,
+    const data_size_t num_data, score_t* cuda_out_gradients, score_t* cuda_out_hessians) {
+  const data_size_t i = static_cast<data_size_t>(blockIdx.x * blockDim.x + threadIdx.x);
+  if (i < num_data) {
+    if (USE_WEIGHT) {
+      const double w = static_cast<double>(cuda_weights[i]);
+      if (w == 0.0) {
+        cuda_out_gradients[i] = static_cast<score_t>(0.0);
+        cuda_out_hessians[i] = static_cast<score_t>(0.0);
+        return;
+      }
+      const double exp_score = exp(-cuda_scores[i]);
+      const double label_exp = static_cast<double>(cuda_labels[i]) * exp_score;
+      cuda_out_gradients[i] = static_cast<score_t>((1.0 - label_exp) * w);
+      cuda_out_hessians[i] = static_cast<score_t>(label_exp * w);
+    } else {
+      const double exp_score = exp(-cuda_scores[i]);
+      const double label_exp = static_cast<double>(cuda_labels[i]) * exp_score;
+      cuda_out_gradients[i] = static_cast<score_t>(1.0 - label_exp);
+      cuda_out_hessians[i] = static_cast<score_t>(label_exp);
+    }
+  }
+}
+
+void CUDARegressionGammaLoss::LaunchGetGradientsKernel(const double* score, score_t* gradients, score_t* hessians) const {
+  if (num_data_ <= 0) {
+    return;
+  }
+  const int num_blocks = CUDABlockCount(num_data_, GET_GRADIENTS_BLOCK_SIZE_REGRESSION);
+  if (cuda_weights_ == nullptr) {
+    GetGradientsKernel_RegressionGamma<false><<<num_blocks, GET_GRADIENTS_BLOCK_SIZE_REGRESSION>>>(
+        score, cuda_labels_, nullptr, num_data_, gradients, hessians);
+  } else {
+    GetGradientsKernel_RegressionGamma<true><<<num_blocks, GET_GRADIENTS_BLOCK_SIZE_REGRESSION>>>(
+        score, cuda_labels_, cuda_weights_, num_data_, gradients, hessians);
+  }
+}
+
+const double* CUDARegressionGammaLoss::LaunchConvertOutputCUDAKernel(
+    const data_size_t num_data, const double* input, double* output) const {
+  if (num_data <= 0) {
+    return output;
+  }
+  const int num_blocks = CUDABlockCount(num_data, GET_GRADIENTS_BLOCK_SIZE_REGRESSION);
+  ConvertOutputCUDAKernel_Regression_Poisson<<<num_blocks, GET_GRADIENTS_BLOCK_SIZE_REGRESSION>>>(num_data, input, output);
+  return output;
+}
+
+template <bool USE_WEIGHT>
+__global__ void GetGradientsKernel_RegressionTweedie(
+    const double* cuda_scores, const label_t* cuda_labels, const label_t* cuda_weights,
+    const data_size_t num_data, const double rho,
+    score_t* cuda_out_gradients, score_t* cuda_out_hessians) {
+  const data_size_t i = static_cast<data_size_t>(blockIdx.x * blockDim.x + threadIdx.x);
+  if (i < num_data) {
+    double w = 1.0;
+    if (USE_WEIGHT) {
+      w = static_cast<double>(cuda_weights[i]);
+      if (w == 0.0) {
+        cuda_out_gradients[i] = static_cast<score_t>(0.0);
+        cuda_out_hessians[i] = static_cast<score_t>(0.0);
+        return;
+      }
+    }
+    const double s = cuda_scores[i];
+    const double exp_2_score = exp((2.0 - rho) * s);
+    const double y = static_cast<double>(cuda_labels[i]);
+    double g = exp_2_score;
+    double h = (2.0 - rho) * exp_2_score;
+    if (y != 0.0) {
+      const double exp_1_score = exp((1.0 - rho) * s);
+      g -= y * exp_1_score;
+      h -= y * (1.0 - rho) * exp_1_score;
+    }
+    if (USE_WEIGHT) {
+      cuda_out_gradients[i] = static_cast<score_t>(g * w);
+      cuda_out_hessians[i] = static_cast<score_t>(h * w);
+    } else {
+      cuda_out_gradients[i] = static_cast<score_t>(g);
+      cuda_out_hessians[i] = static_cast<score_t>(h);
+    }
+  }
+}
+
+void CUDARegressionTweedieLoss::LaunchGetGradientsKernel(const double* score, score_t* gradients, score_t* hessians) const {
+  if (num_data_ <= 0) {
+    return;
+  }
+  const int num_blocks = CUDABlockCount(num_data_, GET_GRADIENTS_BLOCK_SIZE_REGRESSION);
+  if (cuda_weights_ == nullptr) {
+    GetGradientsKernel_RegressionTweedie<false><<<num_blocks, GET_GRADIENTS_BLOCK_SIZE_REGRESSION>>>(
+        score, cuda_labels_, nullptr, num_data_, rho_, gradients, hessians);
+  } else {
+    GetGradientsKernel_RegressionTweedie<true><<<num_blocks, GET_GRADIENTS_BLOCK_SIZE_REGRESSION>>>(
+        score, cuda_labels_, cuda_weights_, num_data_, rho_, gradients, hessians);
+  }
+}
+
+const double* CUDARegressionTweedieLoss::LaunchConvertOutputCUDAKernel(
+    const data_size_t num_data, const double* input, double* output) const {
+  if (num_data <= 0) {
+    return output;
+  }
+  const int num_blocks = CUDABlockCount(num_data, GET_GRADIENTS_BLOCK_SIZE_REGRESSION);
+  ConvertOutputCUDAKernel_Regression_Poisson<<<num_blocks, GET_GRADIENTS_BLOCK_SIZE_REGRESSION>>>(num_data, input, output);
+  return output;
 }
 
 }  // namespace Falcata

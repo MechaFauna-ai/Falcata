@@ -19,6 +19,7 @@
 #include <vector>
 
 #include "../binary_objective.hpp"
+#include "../xentropy_objective.hpp"
 
 namespace Falcata {
 
@@ -64,6 +65,45 @@ class CUDABinaryLogloss : public CUDAObjectiveInterface<BinaryLogloss> {
   CUDAVector<double> cuda_init_block_sums_;
   CUDAVector<double> cuda_label_weights_;
   const int ova_class_id_ = -1;
+};
+
+class CUDACrossEntropy : public CUDAObjectiveInterface<CrossEntropy> {
+ public:
+  explicit CUDACrossEntropy(const Config& config);
+
+  explicit CUDACrossEntropy(const std::vector<std::string>& strs);
+
+  ~CUDACrossEntropy();
+
+  bool NeedConvertOutputCUDA() const override { return true; }
+
+  CUDAOutputTransform GetCUDAOutputTransform(double* param) const override {
+    if (param != nullptr) {
+      *param = 1.0;
+    }
+    return CUDAOutputTransform::kSigmoid;
+  }
+
+ private:
+  void LaunchGetGradientsKernel(const double* scores, score_t* gradients, score_t* hessians) const override;
+
+  const double* LaunchConvertOutputCUDAKernel(const data_size_t num_data, const double* input, double* output) const override;
+};
+
+class CUDACrossEntropyLambda : public CUDAObjectiveInterface<CrossEntropyLambda> {
+ public:
+  explicit CUDACrossEntropyLambda(const Config& config);
+
+  explicit CUDACrossEntropyLambda(const std::vector<std::string>& strs);
+
+  ~CUDACrossEntropyLambda();
+
+  bool NeedConvertOutputCUDA() const override { return true; }
+
+ private:
+  void LaunchGetGradientsKernel(const double* scores, score_t* gradients, score_t* hessians) const override;
+
+  const double* LaunchConvertOutputCUDAKernel(const data_size_t num_data, const double* input, double* output) const override;
 };
 
 }  // namespace Falcata

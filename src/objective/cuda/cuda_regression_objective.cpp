@@ -91,6 +91,53 @@ CUDAPercentileRegressionObjective<RegressionQuantileloss>(strs) {}
 CUDARegressionQuantileloss::~CUDARegressionQuantileloss() {}
 
 
+CUDARegressionMAPELoss::CUDARegressionMAPELoss(const Config& config):
+CUDAPercentileRegressionObjective<RegressionMAPELOSS>(config) {}
+
+CUDARegressionMAPELoss::CUDARegressionMAPELoss(const std::vector<std::string>& strs):
+CUDAPercentileRegressionObjective<RegressionMAPELOSS>(strs) {}
+
+CUDARegressionMAPELoss::~CUDARegressionMAPELoss() {}
+
+void CUDARegressionMAPELoss::Init(const Metadata& metadata, data_size_t num_data) {
+  CUDAPercentileRegressionObjective<RegressionMAPELOSS>::Init(metadata, num_data);
+  cuda_label_weight_.InitFromHostVector(this->label_weight_);
+  // MAPE always computes weighted medians using label_weight_, even when dataset weights are null.
+  if (this->cuda_weights_ == nullptr) {
+    cuda_weights_prefix_sum_.Resize(static_cast<size_t>(num_data));
+    cuda_weights_prefix_sum_buffer_.Resize(
+        static_cast<size_t>(CUDABlockCount(num_data, GET_GRADIENTS_BLOCK_SIZE_REGRESSION)) + 1);
+    cuda_weight_by_leaf_buffer_.Resize(static_cast<size_t>(num_data));
+  }
+}
+
+
+CUDARegressionGammaLoss::CUDARegressionGammaLoss(const Config& config):
+CUDARegressionObjectiveInterface<RegressionGammaLoss>(config) {}
+
+CUDARegressionGammaLoss::CUDARegressionGammaLoss(const std::vector<std::string>& strs):
+CUDARegressionObjectiveInterface<RegressionGammaLoss>(strs) {}
+
+CUDARegressionGammaLoss::~CUDARegressionGammaLoss() {}
+
+double CUDARegressionGammaLoss::LaunchCalcInitScoreKernel(const int class_id) const {
+  return Common::SafeLog(CUDARegressionObjectiveInterface<RegressionGammaLoss>::LaunchCalcInitScoreKernel(class_id));
+}
+
+
+CUDARegressionTweedieLoss::CUDARegressionTweedieLoss(const Config& config):
+CUDARegressionObjectiveInterface<RegressionTweedieLoss>(config) {}
+
+CUDARegressionTweedieLoss::CUDARegressionTweedieLoss(const std::vector<std::string>& strs):
+CUDARegressionObjectiveInterface<RegressionTweedieLoss>(strs) {}
+
+CUDARegressionTweedieLoss::~CUDARegressionTweedieLoss() {}
+
+double CUDARegressionTweedieLoss::LaunchCalcInitScoreKernel(const int class_id) const {
+  return Common::SafeLog(CUDARegressionObjectiveInterface<RegressionTweedieLoss>::LaunchCalcInitScoreKernel(class_id));
+}
+
+
 }  // namespace Falcata
 
 #endif  // USE_CUDA

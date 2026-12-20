@@ -56,6 +56,20 @@ void CUDABinaryLogloss::Init(const Metadata& metadata, data_size_t num_data) {
   }
 }
 
+CUDACrossEntropy::CUDACrossEntropy(const Config& config) : CUDAObjectiveInterface<CrossEntropy>(config) {}
+
+CUDACrossEntropy::CUDACrossEntropy(const std::vector<std::string>& strs) : CUDAObjectiveInterface<CrossEntropy>(strs) {}
+
+CUDACrossEntropy::~CUDACrossEntropy() {}
+
+CUDACrossEntropyLambda::CUDACrossEntropyLambda(const Config& config)
+    : CUDAObjectiveInterface<CrossEntropyLambda>(config) {}
+
+CUDACrossEntropyLambda::CUDACrossEntropyLambda(const std::vector<std::string>& strs)
+    : CUDAObjectiveInterface<CrossEntropyLambda>(strs) {}
+
+CUDACrossEntropyLambda::~CUDACrossEntropyLambda() {}
+
 }  // namespace Falcata
 
 #endif  // USE_CUDA

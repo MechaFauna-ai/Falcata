@@ -113,13 +113,13 @@ Enforce monotonic relationships between specific features and model predictions 
 params = {
     "objective": "regression",
     "monotone_constraints": [1, -1, 0, 0],
-    "monotone_constraints_method": "basic",  # CUDA supports "basic" only; CPU also supports "intermediate" / "advanced"
-    "monotone_penalty": 0.0,                 # CPU only (must be 0.0 on CUDA)
+    "monotone_constraints_method": "basic",  # CUDA supports "basic" & "intermediate"; CPU also supports "advanced"
+    "monotone_penalty": 0.0,                 # Supported on both CPU and CUDA (quantized & non-quantized)
 }
 ```
 
 !!! note "CUDA constraint limits"
-    On `device_type="cuda"`, `monotone_constraints_method` must be `"basic"`, `monotone_penalty` must be `0.0`, and `cegb_penalty_feature_lazy` is unsupported (use `device_type="cpu"` if you need those options).
+    On `device_type="cuda"`, `monotone_constraints_method` supports `"basic"` and `"intermediate"` (with both quantized and non-quantized gradients, plus `monotone_penalty`), and all CEGB options including `cegb_penalty_feature_lazy` are GPU-native on single-GPU training. Use `device_type="cpu"` if you need `monotone_constraints_method="advanced"` or `forcedsplits_filename` combined with `"intermediate"`. Note that `quant_train_renew_leaf=True` logs a warning and retains quantized leaf values under `"intermediate"` or `"basic"` with `post_prune_gamma > 0`, and `cegb_penalty_feature_lazy` / `mape` require single-GPU (`num_gpu=1`).
 
 ### Interaction Constraints
 

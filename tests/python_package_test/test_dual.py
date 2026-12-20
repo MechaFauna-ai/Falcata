@@ -2015,8 +2015,8 @@ def test_cuda_monotone_noop_constraints_match_cpu_exactly(num_boost_round):
 
 @_REQUIRES_CUDA
 def test_cuda_monotone_unsupported_configs_raise():
-    """Only the basic method, monotone_penalty=0, and full-precision training are
-    supported on CUDA; other monotone configurations must be rejected loudly."""
+    """CUDA supports basic and intermediate monotone_constraints_method (with
+    monotone_penalty and quantized gradients); advanced must still be rejected loudly."""
     rng = np.random.RandomState(0)
     X = rng.rand(200, 3)
     y = X[:, 0] - X[:, 1]
@@ -2027,30 +2027,15 @@ def test_cuda_monotone_unsupported_configs_raise():
         "num_leaves": 7,
         "verbose": -1,
     }
-    for bad, expected in (
-        (
-            {"monotone_constraints_method": "intermediate"},
-            r'only supports the "basic" monotone_constraints_method',
-        ),
-        (
-            {"monotone_constraints_method": "advanced"},
-            r'only supports the "basic" monotone_constraints_method',
-        ),
-        (
-            {"monotone_penalty": 1.0},
-            r"monotone_penalty is not supported with device_type=cuda",
-        ),
-        (
-            {"use_quantized_grad": True},
-            r"monotone_constraints is not supported with use_quantized_grad",
-        ),
+    with pytest.raises(
+        lgb.basic.FalcataError,
+        match=r'only supports the "basic" and "intermediate" monotone_constraints_method',
     ):
-        with pytest.raises(lgb.basic.FalcataError, match=expected):
-            lgb.train(
-                {**base, **bad},
-                lgb.Dataset(X, label=y, params={"verbose": -1}),
-                num_boost_round=1,
-            )
+        lgb.train(
+            {**base, "monotone_constraints_method": "advanced"},
+            lgb.Dataset(X, label=y, params={"verbose": -1}),
+            num_boost_round=1,
+        )
 
 
 @_REQUIRES_CUDA
@@ -2217,21 +2202,29 @@ def test_cuda_cegb_matches_cpu(cegb_overrides):
 
 
 @_REQUIRES_CUDA
-def test_cuda_cegb_lazy_penalty_raises():
-    """cegb_penalty_feature_lazy needs per-(row, feature) cost tracking that is not
-    implemented on CUDA; it must be rejected loudly rather than silently ignored."""
+def test_cuda_cegb_lazy_penalty_matches_cpu():
+    """cegb_penalty_feature_lazy tracks per-(row, feature) usage natively on CUDA
+    and matches CPU split decisions and predictions."""
     rng = np.random.RandomState(0)
     X = rng.rand(200, 6)
-    y = 3 * X[:, 0] + 0.1 * rng.rand(200)
-    params = {
+    y = 3 * X[:, 0] + 1.5 * X[:, 1] + 0.1 * rng.rand(200)
+    base = {
         "objective": "regression",
-        "device_type": "cuda",
-        "cegb_penalty_feature_lazy": [5.0] * 6,
+        "cegb_penalty_feature_lazy": [0.2, 0.5, 0.1, 0.3, 0.4, 0.2],
+        "cegb_tradeoff": 1.0,
         "num_leaves": 15,
+        "deterministic": True,
         "verbose": -1,
     }
-    with pytest.raises(lgb.basic.FalcataError, match="cegb_penalty_feature_lazy"):
-        lgb.train(params, lgb.Dataset(X, label=y, params={"verbose": -1}), num_boost_round=1)
+    m_cpu = lgb.train(
+        {**base, "device_type": "cpu"}, lgb.Dataset(X, label=y, params={"verbose": -1}), num_boost_round=10
+    )
+    m_gpu = lgb.train(
+        {**base, "device_type": "cuda", "quant_mode": "none"},
+        lgb.Dataset(X, label=y, params={"verbose": -1, "device_type": "cuda"}),
+        num_boost_round=10,
+    )
+    np.testing.assert_allclose(m_gpu.predict(X), m_cpu.predict(X), rtol=1e-5, atol=1e-5)
 
 
 @_REQUIRES_CUDA

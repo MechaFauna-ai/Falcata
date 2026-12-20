@@ -23,7 +23,8 @@ void CUDAMetadata::Init(const std::vector<label_t>& label,
                         const std::vector<label_t>& weight,
                         const std::vector<data_size_t>& query_boundaries,
                         const std::vector<label_t>& query_weights,
-                        const std::vector<double>& /*init_score*/) {
+                        const std::vector<double>& /*init_score*/,
+                        const std::vector<data_size_t>& positions) {
   if (label.size() == 0) {
     cuda_label_.Clear();
   } else {
@@ -38,6 +39,11 @@ void CUDAMetadata::Init(const std::vector<label_t>& label,
     cuda_query_boundaries_.Clear();
   } else {
     cuda_query_boundaries_.InitFromHostVector(query_boundaries);
+  }
+  if (positions.size() == 0) {
+    cuda_positions_.Clear();
+  } else {
+    cuda_positions_.InitFromHostVector(positions);
   }
   cuda_query_weights_.Set(query_weights.data(), query_weights.size(), gpu_device_id_);
   SynchronizeCUDADevice(__FILE__, __LINE__);
@@ -65,6 +71,14 @@ void CUDAMetadata::SetQuery(const data_size_t* query_boundaries, const label_t* 
   // A null weight pointer clears a previous weighted ranking snapshot.
   cuda_query_weights_.Set(query_weights, query_weights != nullptr ? static_cast<size_t>(num_queries) : 0,
                           gpu_device_id_);
+}
+
+void CUDAMetadata::SetPosition(const data_size_t* positions, data_size_t len) {
+  if (positions == nullptr || len == 0) {
+    cuda_positions_.Clear();
+    return;
+  }
+  cuda_positions_.InitFromHostMemory(positions, static_cast<size_t>(len));
 }
 
 void CUDAMetadata::SetInitScore(const double* /*init_score*/, data_size_t /*len*/) {}

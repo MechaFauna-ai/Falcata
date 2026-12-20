@@ -916,19 +916,18 @@ void Config::CheckParamConflict(const std::unordered_map<std::string, std::strin
     force_col_wise = false;
     force_row_wise = true;
     // Requests that keep deterministic off the quantized path. Quantized CUDA
-    // training ignores forced splits (a tree-learner warning) and refuses
-    // monotone constraints (a Fatal below), so mapping deterministic onto it
-    // would silently drop the first or fail on the second -- forced splits
-    // used to vanish this way, with the warning hidden by the verbosity most
-    // callers run at. Interaction constraints do run quantized (per-node
-    // masks since the bynodequant fix) but stay on the non-quantized path,
-    // which matches CPU; single-target vector-leaf trees do not run
-    // quantized. An explicitly requested feature outranks an inferred
+    // training ignores forced splits (a tree-learner warning); monotone and
+    // interaction constraints are supported on the quantized path when
+    // requested explicitly, while deterministic=true keeps them on the
+    // non-quantized path so they match CPU. Single-target vector-leaf trees do
+    // not run quantized. An explicitly requested feature outranks an inferred
     // execution mode.
     const char* quant_incompatible_request = nullptr;
     if (!forcedsplits_filename.empty()) {
       quant_incompatible_request = "forced splits";
     } else if (!monotone_constraints.empty()) {
+      // the quantized finder honours monotone constraints; deterministic still
+      // keeps them on the non-quantized path, which matches CPU exactly
       quant_incompatible_request = "monotone constraints";
     } else if (!interaction_constraints_vector.empty()) {
       // the quantized finder honours interaction constraints (per-node masks)
@@ -983,9 +982,12 @@ void Config::CheckParamConflict(const std::unordered_map<std::string, std::strin
         num_grad_quant_bins = 0;
       }
     }
-    if (!cegb_penalty_feature_lazy.empty()) {
-      Log::Fatal("cegb_penalty_feature_lazy is not supported with device_type=\"cuda\". "
-                 "Use device_type=\"cpu\", or use cegb_penalty_feature_coupled / cegb_penalty_split instead.");
+    // cegb_penalty_feature_lazy is supported on single-GPU CUDA via per-(feature, row) device bitsets.
+    if (num_gpu > 1 && !cegb_penalty_feature_lazy.empty()) {
+      Log::Fatal("cegb_penalty_feature_lazy is not supported with multi-GPU training (num_gpu > 1).");
+    }
+    if (num_gpu > 1 && objective == std::string("mape")) {
+      Log::Fatal("objective=mape is not supported with multi-GPU training (num_gpu > 1).");
     }
   }
   // linear tree learner must be serial type and run on CPU or CUDA device
@@ -1039,6 +1041,10 @@ void Config::CheckParamConflict(const std::unordered_map<std::string, std::strin
     Log::Fatal("post_prune_gamma > 0 only supports the \"basic\" monotone_constraints_method. Got \"%s\".",
                monotone_constraints_method.c_str());
   }
+  if (device_type == std::string("cuda") && !forcedsplits_filename.empty() && !monotone_constraints.empty() &&
+      monotone_constraints_method == std::string("intermediate")) {
+    Log::Fatal("forcedsplits_filename with monotone_constraints_method=intermediate is not supported on CUDA.");
+  }
   if (missing_value_policy != std::string("default_direction") &&
       missing_value_policy != std::string("local_imputation") &&
       missing_value_policy != std::string("random_local_imputation")) {
@@ -1071,18 +1077,11 @@ void Config::CheckParamConflict(const std::unordered_map<std::string, std::strin
     Log::Warning("Monotone penalty greater than tree depth. Monotone features won't be used.");
   }
   if (device_type == std::string("cuda") && !monotone_constraints.empty()) {
-    if (monotone_constraints_method != std::string("basic")) {
-      Log::Fatal("CUDA only supports the \"basic\" monotone_constraints_method. "
-                 "Got \"%s\". Use device_type=cpu for intermediate/advanced methods.",
+    if (monotone_constraints_method != std::string("basic") &&
+        monotone_constraints_method != std::string("intermediate")) {
+      Log::Fatal("CUDA only supports the \"basic\" and \"intermediate\" monotone_constraints_method. "
+                 "Got \"%s\". Use device_type=cpu for the advanced method.",
                  monotone_constraints_method.c_str());
-    }
-    if (monotone_penalty > 0.0) {
-      Log::Fatal("monotone_penalty is not supported with device_type=cuda. "
-                 "Set monotone_penalty=0 or use device_type=cpu.");
-    }
-    if (use_quantized_grad) {
-      Log::Fatal("monotone_constraints is not supported with use_quantized_grad on "
-                 "device_type=cuda. Disable one of them or use device_type=cpu.");
     }
   }
   if (min_data_in_leaf <= 0 && min_sum_hessian_in_leaf <= kEpsilon) {

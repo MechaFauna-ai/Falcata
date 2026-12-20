@@ -101,7 +101,7 @@ When `quant_mode="none"` and `deterministic=False` (default):
 When you set **`deterministic=True`** on CUDA:
 
 - **If `quant_mode` is `"auto"` (unset)** and the configuration supports quantization: Falcata automatically selects **`quant_mode="fixedpoint"`** at the finest safe `quant_bins` for the dataset — giving deterministic, cross-GPU bit-identical models at full-precision quality and high speed.
-- **If `quant_mode="none"` is set explicitly** (or the request uses a feature quantized mode does not serve, such as forced splits, monotone constraints, interaction constraints, or single-target vector-leaf trees): Falcata keeps non-quantized training and enables **`nonquant_deterministic:on`**, which accumulates every histogram in **64-bit fixed point** (exact power-of-two per-tree scaling via `scalbnf` + branchless lo/hi 32-bit integer atomics with carry propagation) so every run produces the exact same bits.
+- **If `quant_mode="none"` is set explicitly** (or the request uses a feature where `deterministic=True` keeps the CPU-matching non-quantized path by default, such as forced splits, monotone constraints, interaction constraints, or single-target vector-leaf trees — though monotone and interaction constraints do support explicit `quant_mode="stochastic"` or `"fixedpoint"`): Falcata keeps non-quantized training and enables **`nonquant_deterministic:on`**, which accumulates every histogram in **64-bit fixed point** (exact power-of-two per-tree scaling via `scalbnf` + branchless lo/hi 32-bit integer atomics with carry propagation) so every run produces the exact same bits.
 
 You can also force non-quantized determinism directly without changing `quant_mode="auto"` via:
 
