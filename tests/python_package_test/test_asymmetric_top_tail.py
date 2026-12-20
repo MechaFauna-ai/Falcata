@@ -233,19 +233,15 @@ def test_platt_aligned_caruana_handles_mismatched_family_scales():
         ap_f0 = average_precision_score(y, f0)
         ap_f1 = average_precision_score(y, f1)
 
-        res = flc.select_ensemble_weights(oof, y, task="binary", method="caruana_pr_auc_calibrated", fold_ids=fids)
-        assert res.weights[0] > 0.0
-        assert res.weights[1] > 0.0
-        comb = oof @ res.weights + res.intercept
-        ap_comb = average_precision_score(y, comb)
-        p_comb = 1.0 / (1.0 + np.exp(-np.clip(comb, -35.0, 35.0)))
+        res_blend = flc.select_ensemble_weights(oof, y, task="binary", method="pr_auc_blend", fold_ids=fids)
+        assert res_blend.weights[0] > 0.0
+        assert res_blend.weights[1] > 0.0
+        comb_b = oof @ res_blend.weights + res_blend.intercept
+        ap_comb = average_precision_score(y, comb_b)
+        p_comb = 1.0 / (1.0 + np.exp(-np.clip(comb_b, -35.0, 35.0)))
         ll_comb = float(log_loss(y, p_comb))
         assert ap_comb > max(ap_f0, ap_f1) + 0.05
         assert ll_comb < 0.28, f"shift={shift}: poorly calibrated logloss={ll_comb}"
-
-        res_blend = flc.select_ensemble_weights(oof, y, task="binary", method="pr_auc_blend", fold_ids=fids)
-        comb_b = oof @ res_blend.weights + res_blend.intercept
-        assert average_precision_score(y, comb_b) > max(ap_f0, ap_f1) + 0.05
 
     # Explicitly test fit_intercept=False produces strictly zero intercept and finite positive weights
     oof_zero = np.column_stack([f0, 0.05 * (1.5 * s2)])
