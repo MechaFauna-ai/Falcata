@@ -10095,6 +10095,14 @@ void CUDASingleGPUTreeLearner::SetBaggingData(const Dataset* /*subset*/,
 
 void CUDASingleGPUTreeLearner::RenewTreeOutput(Tree* tree, const ObjectiveFunction* obj, std::function<double(const label_t*, int)> residual_getter,
                                                data_size_t total_num_data, const data_size_t* bag_indices, data_size_t bag_cnt, const double* train_score) const {
+  RenewTreeOutputForClass(0, tree, obj, residual_getter, total_num_data, bag_indices, bag_cnt, train_score);
+}
+
+void CUDASingleGPUTreeLearner::RenewTreeOutputForClass(
+    int class_id, Tree* tree, const ObjectiveFunction* obj,
+    std::function<double(const label_t*, int)> residual_getter,
+    data_size_t total_num_data, const data_size_t* bag_indices,
+    data_size_t bag_cnt, const double* train_score) const {
   CHECK(tree->is_cuda_tree());
   CUDATree* cuda_tree = reinterpret_cast<CUDATree*>(tree);
   if (obj != nullptr && obj->IsRenewTreeOutput()) {
@@ -10117,7 +10125,8 @@ void CUDASingleGPUTreeLearner::RenewTreeOutput(Tree* tree, const ObjectiveFuncti
             const int nb = static_cast<int>(batch.size());
             if (nb <= 0) continue;
             cuda_honest_helper_->UploadRenewalBatch(batch, bucket_starts, bucket_counts, nullptr);
-            obj->RenewTreeOutputCUDA(
+            obj->RenewTreeOutputCUDAForClass(
+                class_id,
                 train_score,
                 cuda_honest_helper_->renewal_sorted_indices(),
                 cuda_honest_helper_->renewal_nonempty_counts(),
@@ -10152,8 +10161,8 @@ void CUDASingleGPUTreeLearner::RenewTreeOutput(Tree* tree, const ObjectiveFuncti
         for (int b = 0; b < n_buckets; ++b) {
           const data_size_t cnt_bucket = bucket_counts[static_cast<size_t>(b)];
           if (cnt_bucket > 0) {
-            bucket_outputs[static_cast<size_t>(b)] = obj->RenewTreeOutput(
-                0.0, residual_getter, est_sorted.data() + bucket_starts[static_cast<size_t>(b)],
+            bucket_outputs[static_cast<size_t>(b)] = obj->RenewTreeOutputForClass(
+                class_id, 0.0, residual_getter, est_sorted.data() + bucket_starts[static_cast<size_t>(b)],
                 bag_mapper, cnt_bucket);
           }
         }
@@ -10169,9 +10178,10 @@ void CUDASingleGPUTreeLearner::RenewTreeOutput(Tree* tree, const ObjectiveFuncti
     }
     cuda_data_partition_->EnsureLevelPartitioned();  // cuda_plan key final_map_only: reads the leaf windows
     if (boosting_on_cuda_) {
-      obj->RenewTreeOutputCUDA(train_score, cuda_data_partition_->cuda_data_indices(),
-                               cuda_data_partition_->cuda_leaf_num_data(), cuda_data_partition_->cuda_leaf_data_start(),
-                               cuda_tree->num_leaves(), cuda_tree->cuda_leaf_value_ref());
+      obj->RenewTreeOutputCUDAForClass(class_id, train_score, cuda_data_partition_->cuda_data_indices(),
+                                       cuda_data_partition_->cuda_leaf_num_data(),
+                                       cuda_data_partition_->cuda_leaf_data_start(),
+                                       cuda_tree->num_leaves(), cuda_tree->cuda_leaf_value_ref());
       cuda_tree->SyncLeafOutputFromCUDAToHost();
     } else {
       const data_size_t* bag_mapper = nullptr;
@@ -10191,7 +10201,8 @@ void CUDASingleGPUTreeLearner::RenewTreeOutput(Tree* tree, const ObjectiveFuncti
           CopyFromCUDADeviceToHost<data_size_t>(index_mapper.data(),
             cuda_data_partition_->cuda_data_indices() + leaf_data_start_[i],
             static_cast<size_t>(cnt_leaf_data), __FILE__, __LINE__);
-          const double new_output = obj->RenewTreeOutput(output, residual_getter, index_mapper.data(), bag_mapper, cnt_leaf_data);
+          const double new_output = obj->RenewTreeOutputForClass(
+              class_id, output, residual_getter, index_mapper.data(), bag_mapper, cnt_leaf_data);
           cuda_tree->SetLeafOutput(i, new_output);
         } else if (config_->tree_growth == std::string("oblivious")) {
           // Symmetric oblivious splits can intentionally create empty leaves; preserve inherited output.
@@ -10215,6 +10226,26 @@ void CUDASingleGPUTreeLearner::RenewTreeOutput(Tree* tree, const ObjectiveFuncti
       }
       cuda_tree->SyncLeafOutputFromHostToCUDA();
     }
+  }
+}
+
+void CUDASingleGPUTreeLearner::RenewTreeOutputVector(Tree* tree, const ObjectiveFunction* obj,
+                                                     const double* train_score) const {
+  CHECK(tree->is_cuda_tree());
+  CUDATree* cuda_tree = reinterpret_cast<CUDATree*>(tree);
+  if (obj != nullptr && obj->IsRenewTreeOutput() && cuda_tree->leaf_value_dim() > 1) {
+    CHECK(boosting_on_cuda_);
+    CHECK_LE(cuda_tree->num_leaves(), data_partition_->num_leaves());
+    cuda_data_partition_->EnsureLevelPartitioned();
+    obj->RenewTreeOutputVectorCUDA(train_score,
+                                   cuda_data_partition_->cuda_data_indices(),
+                                   cuda_data_partition_->cuda_leaf_num_data(),
+                                   cuda_data_partition_->cuda_leaf_data_start(),
+                                   cuda_tree->num_leaves(),
+                                   cuda_tree->leaf_value_dim(),
+                                   cuda_tree->cuda_leaf_values_vec_ref(),
+                                   cuda_tree->cuda_leaf_value_ref());
+    cuda_tree->SyncLeafOutputFromCUDAToHost();
   }
 }
 

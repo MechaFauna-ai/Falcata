@@ -4,6 +4,7 @@
  */
 #include "cuda_predictor.hpp"
 #include "cuda_predictor_common.cuh"
+#include "../../objective/multi_quantile_math.hpp"
 #include "../../objective/rmse_with_uncertainty_math.hpp"
 
 #ifdef USE_CUDA
@@ -272,6 +273,20 @@ __global__ void ConvertMeanVarianceKernel(double* out, int64_t num_row, double a
   p[1] = UncertaintyLogStdToVariance(log_std);
 }
 
+__global__ void ConvertSortQuantilesKernel(double* out, int64_t num_row, int num_output, double avg_div) {
+  const int64_t row = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (row >= num_row) {
+    return;
+  }
+  double* p = out + row * static_cast<int64_t>(num_output);
+  if (avg_div > 1.0) {
+    for (int c = 0; c < num_output; ++c) {
+      p[c] = __ddiv_rn(p[c], avg_div);
+    }
+  }
+  SortQuantilesInPlace(p, num_output);
+}
+
 __global__ void VirtualEnsemblePrefixSumKernel(double* segments, int64_t cells, int num_members) {
   const int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   if (idx >= cells) {
@@ -482,6 +497,10 @@ void LaunchConvertOutputKernel(double* out, int64_t num_row, int num_output,
   } else if (conv.kind == Boosting::OutputConversion::kMeanVariance) {
     ConvertMeanVarianceKernel<<<Blocks(num_row, kRowBlockSize), kRowBlockSize, 0, stream>>>(
         out, num_row, avg_div);
+    CUDASUCCESS_OR_FATAL(cudaGetLastError());
+  } else if (conv.kind == Boosting::OutputConversion::kSortQuantiles) {
+    ConvertSortQuantilesKernel<<<Blocks(num_row, kRowBlockSize), kRowBlockSize, 0, stream>>>(
+        out, num_row, num_output, avg_div);
     CUDASUCCESS_OR_FATAL(cudaGetLastError());
   } else {
     ScalarOutputConversion scalar;

@@ -1452,6 +1452,9 @@ Boosting::OutputConversion GBDT::DescribeOutputConversion(const PredictRange& ra
     case ObjectiveFunction::OutputTransformKind::kMeanVariance:
       conv.kind = OutputConversion::kMeanVariance;
       break;
+    case ObjectiveFunction::OutputTransformKind::kSortQuantiles:
+      conv.kind = OutputConversion::kSortQuantiles;
+      break;
     default:
       conv.kind = OutputConversion::kHostOnly;
       break;

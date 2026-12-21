@@ -10,6 +10,7 @@
 #include <string>
 
 #include "binary_objective.hpp"
+#include "multi_quantile_objective.hpp"
 #include "multi_regression_objective.hpp"
 #include "multiclass_objective.hpp"
 #include "rank_objective.hpp"
@@ -21,6 +22,7 @@
 #include <Falcata/cuda/cuda_objective_function.hpp>
 
 #include "cuda/cuda_binary_objective.hpp"
+#include "cuda/cuda_multi_quantile_objective.hpp"
 #include "cuda/cuda_multiclass_objective.hpp"
 #include "cuda/cuda_rank_objective.hpp"
 #include "cuda/cuda_regression_objective.hpp"
@@ -37,6 +39,8 @@ ObjectiveFunction* ObjectiveFunction::CreateObjectiveFunctionCUDA(const std::str
     return new CUDARegressionL1loss(config);
   } else if (type == std::string("quantile")) {
     return new CUDARegressionQuantileloss(config);
+  } else if (type == std::string("multi_quantile")) {
+    return new CUDAMultiQuantileLoss(config);
   } else if (type == std::string("huber")) {
     return new CUDARegressionHuberLoss(config);
   } else if (type == std::string("fair")) {
@@ -82,7 +86,7 @@ ObjectiveFunction* ObjectiveFunction::CreateObjectiveFunctionCUDA(const std::str
 
 bool ObjectiveFunction::HasCUDAObjective(const std::string& type) {
   // the types CreateObjectiveFunctionCUDA builds a CUDA class for
-  for (const char* cuda_type : {"regression", "regression_l1", "quantile", "huber", "fair", "poisson", "binary",
+  for (const char* cuda_type : {"regression", "regression_l1", "quantile", "multi_quantile", "huber", "fair", "poisson", "binary",
                                 "lambdarank", "rank_xendcg", "multi_regression", "multiclass", "multiclassova",
                                 "cross_entropy", "cross_entropy_lambda", "mape", "gamma", "tweedie",
                                 "survival_aft", "survival_cox", "rmse_with_uncertainty"}) {
@@ -141,6 +145,8 @@ ObjectiveFunction* ObjectiveFunction::CreateObjectiveFunction(const std::string&
       return new RegressionL1loss(config);
     } else if (type == std::string("quantile")) {
       return new RegressionQuantileloss(config);
+    } else if (type == std::string("multi_quantile")) {
+      return new MultiQuantileLoss(config);
     } else if (type == std::string("huber")) {
       return new RegressionHuberLoss(config);
     } else if (type == std::string("fair")) {
@@ -197,6 +203,8 @@ ObjectiveFunction* ObjectiveFunction::CreateObjectiveFunction(const std::string&
     return new RegressionL1loss(strs);
   } else if (type == std::string("quantile")) {
     return new RegressionQuantileloss(strs);
+  } else if (type == std::string("multi_quantile")) {
+    return new MultiQuantileLoss(strs);
   } else if (type == std::string("huber")) {
     return new RegressionHuberLoss(strs);
   } else if (type == std::string("fair")) {

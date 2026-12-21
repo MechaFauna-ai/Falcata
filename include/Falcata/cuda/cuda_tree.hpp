@@ -522,6 +522,7 @@ class CUDATree : public Tree {
    *  leaf outputs (empty when leaf_value_dim == 1). Retained after ToHost()
    *  like cuda_leaf_value_ so score updates and shrinkage can read it. */
   const double* cuda_leaf_values_vec() const { return cuda_leaf_values_vec_.RawData(); }
+  double* cuda_leaf_values_vec_ref() { return cuda_leaf_values_vec_.RawData(); }
 
   /*! \brief vector-leaf mode: write both children's per-target leaf outputs
    *  from the winning split's vector payload (called right after Split()) */
@@ -533,6 +534,42 @@ class CUDATree : public Tree {
 
   inline void AddBias(double val) override;
   void AddBiasOnStream(double val, cudaStream_t stream);
+
+  inline void AddBiasVec(const std::vector<double>& biases) override {
+    Tree::AddBiasVec(biases);
+    if (is_cuda_tree_) {
+      SyncLeafOutputFromHostToCUDA();
+    }
+  }
+
+  inline void AsConstantTreeVec(const std::vector<double>& vals, int count = 0) override {
+    if (leaf_value_.empty()) {
+      leaf_value_.resize(1);
+    }
+    if (leaf_count_.empty()) {
+      leaf_count_.resize(1);
+    }
+    if (leaf_value_dim_ > 1 && leaf_values_vec_.size() < static_cast<size_t>(leaf_value_dim_)) {
+      leaf_values_vec_.resize(static_cast<size_t>(leaf_value_dim_));
+    }
+    Tree::AsConstantTreeVec(vals, count);
+    if (is_cuda_tree_) {
+      if (cuda_leaf_value_.Size() == 0) {
+        cuda_leaf_value_.Resize(1);
+      }
+      CopyFromHostToCUDADevice<double>(cuda_leaf_value_.RawData(), leaf_value_.data(), 1, __FILE__, __LINE__);
+      if (leaf_value_dim_ > 1) {
+        if (cuda_leaf_values_vec_.Size() < static_cast<size_t>(leaf_value_dim_)) {
+          cuda_leaf_values_vec_.Resize(static_cast<size_t>(leaf_value_dim_));
+        }
+        CopyFromHostToCUDADevice<double>(cuda_leaf_values_vec_.RawData(), leaf_values_vec_.data(),
+                                         static_cast<size_t>(leaf_value_dim_), __FILE__, __LINE__);
+      }
+      if (cuda_leaf_count_.Size() > 0) {
+        CopyFromHostToCUDADevice<int>(cuda_leaf_count_.RawData(), &count, 1, __FILE__, __LINE__);
+      }
+    }
+  }
 
   /*! \brief Async copy device cuda_leaf_value_ back into host leaf_value_ on stream (after in-place GPU leaf renewal). */
   void SyncLeafValuesToHostOnStream(cudaStream_t stream);

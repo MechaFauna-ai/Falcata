@@ -45,7 +45,7 @@ default = `train`, type = enum, options: `train`, `predict`, `convert_model`, `r
 
 #### objective
 
-default = `regression`, type = enum, options: `regression`, `regression_l1`, `huber`, `fair`, `poisson`, `quantile`, `mape`, `gamma`, `tweedie`, `survival_aft`, `survival_cox`, `rmse_with_uncertainty`, `binary`, `multiclass`, `multiclassova`, `cross_entropy`, `cross_entropy_lambda`, `lambdarank`, `rank_xendcg`, aliases: `objective_type`, `app`, `application`, `loss`
+default = `regression`, type = enum, options: `regression`, `regression_l1`, `huber`, `fair`, `poisson`, `quantile`, `multi_quantile`, `mape`, `gamma`, `tweedie`, `survival_aft`, `survival_cox`, `rmse_with_uncertainty`, `binary`, `multiclass`, `multiclassova`, `cross_entropy`, `cross_entropy_lambda`, `lambdarank`, `rank_xendcg`, aliases: `objective_type`, `app`, `application`, `loss`
 
 - regression application
     - `regression`, L2 loss, aliases: `regression_l2`, `l2`, `mean_squared_error`, `mse`, `l2_root`, `root_mean_squared_error`, `rmse`
@@ -54,6 +54,7 @@ default = `regression`, type = enum, options: `regression`, `regression_l1`, `hu
     - `fair`, [Fair loss](https://www.kaggle.com/c/allstate-claims-severity/discussion/24520)
     - `poisson`, [Poisson regression](https://en.wikipedia.org/wiki/Poisson_regression)
     - `quantile`, [Quantile regression](https://en.wikipedia.org/wiki/Quantile_regression)
+    - `multi_quantile`, joint multi-quantile pinball regression over a vector of levels `quantile_alpha` (aliases: `multiquantile`, `quantile_multi`); supports both `tree_mode="scalar"` and shared-structure GPU `tree_mode="vector_leaf"` with optional `quantile_non_crossing=true`
     - `mape`, [MAPE loss](https://en.wikipedia.org/wiki/Mean_absolute_percentage_error), aliases: `mean_absolute_percentage_error`
     - `gamma`, Gamma regression with log-link. It might be useful, e.g., for modeling insurance claims severity, or for any target that might be [gamma-distributed](https://en.wikipedia.org/wiki/Gamma_distribution#Occurrence_and_applications)
     - `tweedie`, Tweedie regression with log-link. It might be useful, e.g., for modeling total loss in insurance, or for any target that might be [tweedie-distributed](https://en.wikipedia.org/wiki/Tweedie_distribution#Occurrence_and_applications)
@@ -1283,6 +1284,20 @@ default = `0.9`, type = double, constraints: `alpha > 0.0`
 - used only in `huber` and `quantile` `regression` applications
 - parameter for [Huber loss](https://en.wikipedia.org/wiki/Huber_loss) and [Quantile regression](https://en.wikipedia.org/wiki/Quantile_regression)
 
+#### quantile_alpha
+
+default = `None`, type = multi-double, aliases: `quantile_alphas`
+
+- used only in `multi_quantile` application and `multi_quantile` metric
+- list of quantile levels in `(0, 1)` to fit jointly (at least 2 values, e.g. `0.1,0.5,0.9`)
+
+#### quantile_non_crossing
+
+default = `false`, type = bool
+
+- used only in `multi_quantile` application
+- if `true`, enforce non-crossing quantile predictions by sorting each row's quantile outputs in ascending order (requires ascending `quantile_alpha`)
+
 #### fair_c
 
 default = `1.0`, type = double, constraints: `fair_c > 0.0`
@@ -1365,6 +1380,7 @@ default = `""`, type = multi-enum, aliases: `metrics`, `metric_types`
     - `l2`, square loss, aliases: `mean_squared_error`, `mse`, `regression_l2`, `regression`
     - `rmse`, root square loss, aliases: `root_mean_squared_error`, `l2_root`
     - `quantile`, [Quantile regression](https://en.wikipedia.org/wiki/Quantile_regression)
+    - `multi_quantile`, mean pinball loss across all `quantile_alpha` levels on raw (pre-rearrangement) quantile scores for `multi_quantile` regression (aliases: `multiquantile`, `quantile_multi`, `multi_pinball`)
     - `mape`, [MAPE loss](https://en.wikipedia.org/wiki/Mean_absolute_percentage_error), aliases: `mean_absolute_percentage_error`
     - `huber`, [Huber loss](https://en.wikipedia.org/wiki/Huber_loss)
     - `fair`, [Fair loss](https://www.kaggle.com/c/allstate-claims-severity/discussion/24520)

@@ -833,11 +833,13 @@ set(
       src/metric/cuda/cuda_pointwise_metric.cpp
       src/metric/cuda/cuda_regression_metric.cpp
       src/metric/cuda/cuda_multiclass_metric.cu
+      src/metric/cuda/cuda_multi_quantile_metric.cu
       src/metric/cuda/cuda_pointwise_metric.cu
       src/metric/cuda/cuda_rmse_with_uncertainty_metric.cu
       src/metric/cuda/cuda_survival_metric.cu
       src/objective/cuda/cuda_binary_objective.cpp
       src/objective/cuda/cuda_multiclass_objective.cpp
+      src/objective/cuda/cuda_multi_quantile_objective.cpp
       src/objective/cuda/cuda_rank_objective.cpp
       src/objective/cuda/cuda_regression_objective.cpp
       src/objective/cuda/cuda_rmse_with_uncertainty_objective.cpp
@@ -847,6 +849,7 @@ set(
       src/objective/cuda/cuda_multiclass_objective_registers.cu
       src/objective/cuda/cuda_multiclass_objective_lean_unweighted.cu
       src/objective/cuda/cuda_multiclass_objective_lean_weighted.cu
+      src/objective/cuda/cuda_multi_quantile_objective.cu
       src/objective/cuda/cuda_rank_objective.cu
       src/objective/cuda/cuda_regression_objective.cu
       src/objective/cuda/cuda_rmse_with_uncertainty_objective.cu

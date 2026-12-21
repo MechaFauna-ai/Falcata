@@ -1219,7 +1219,14 @@ bool SerialTreeLearner::SplitInner(Tree* tree, int best_leaf, int* left_leaf,
 }
 
 void SerialTreeLearner::RenewTreeOutput(Tree* tree, const ObjectiveFunction* obj, std::function<double(const label_t*, int)> residual_getter,
-                                        data_size_t total_num_data, const data_size_t* bag_indices, data_size_t bag_cnt, const double* /*train_score*/) const {
+                                        data_size_t total_num_data, const data_size_t* bag_indices, data_size_t bag_cnt, const double* train_score) const {
+  RenewTreeOutputForClass(0, tree, obj, residual_getter, total_num_data, bag_indices, bag_cnt, train_score);
+}
+
+void SerialTreeLearner::RenewTreeOutputForClass(int class_id, Tree* tree, const ObjectiveFunction* obj,
+                                                std::function<double(const label_t*, int)> residual_getter,
+                                                data_size_t total_num_data, const data_size_t* bag_indices,
+                                                data_size_t bag_cnt, const double* /*train_score*/) const {
   if (obj != nullptr && obj->IsRenewTreeOutput()) {
     CHECK_LE(tree->num_leaves(), data_partition_->num_leaves());
     const data_size_t* bag_mapper = nullptr;
@@ -1249,8 +1256,8 @@ void SerialTreeLearner::RenewTreeOutput(Tree* tree, const ObjectiveFunction* obj
         const auto& rows = est_by_leaf[static_cast<size_t>(i)];
         if (!rows.empty()) {
           const double output = static_cast<double>(tree->LeafOutput(i));
-          const double new_output = obj->RenewTreeOutput(
-              output, residual_getter, rows.data(), bag_mapper, static_cast<data_size_t>(rows.size()));
+          const double new_output = obj->RenewTreeOutputForClass(
+              class_id, output, residual_getter, rows.data(), bag_mapper, static_cast<data_size_t>(rows.size()));
           renewed_outputs[static_cast<size_t>(i)] = new_output;
           n_nozeroworker_perleaf[static_cast<size_t>(i)] = 1;
         }
@@ -1357,8 +1364,9 @@ void SerialTreeLearner::RenewTreeOutput(Tree* tree, const ObjectiveFunction* obj
               }
             }
             if (!ancestor_rows.empty()) {
-              ancestor_outputs[static_cast<size_t>(a)] = obj->RenewTreeOutput(
-                  0.0, residual_getter, ancestor_rows.data(), bag_mapper, static_cast<data_size_t>(ancestor_rows.size()));
+              ancestor_outputs[static_cast<size_t>(a)] = obj->RenewTreeOutputForClass(
+                  class_id, 0.0, residual_getter, ancestor_rows.data(), bag_mapper,
+                  static_cast<data_size_t>(ancestor_rows.size()));
               ancestor_workers[static_cast<size_t>(a)] = 1;
             }
           }
@@ -1386,7 +1394,8 @@ void SerialTreeLearner::RenewTreeOutput(Tree* tree, const ObjectiveFunction* obj
       auto index_mapper = data_partition_->GetIndexOnLeaf(i, &cnt_leaf_data);
       if (cnt_leaf_data > 0) {
         // bag_mapper[index_mapper[i]]
-        const double new_output = obj->RenewTreeOutput(output, residual_getter, index_mapper, bag_mapper, cnt_leaf_data);
+        const double new_output = obj->RenewTreeOutputForClass(
+            class_id, output, residual_getter, index_mapper, bag_mapper, cnt_leaf_data);
         tree->SetLeafOutput(i, new_output);
       } else if (config_->tree_growth == std::string("oblivious")) {
         // Symmetric oblivious splits can intentionally create empty leaves (e.g., splitting the same
