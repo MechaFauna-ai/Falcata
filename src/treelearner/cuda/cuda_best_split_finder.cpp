@@ -101,18 +101,13 @@ void CUDABestSplitFinder::InitFeatureMetaInfo(const Dataset* train_data) {
   feature_num_bins_.resize(num_features_);
   real_feature_index_.resize(num_features_);
   max_num_bin_in_feature_ = 0;
+  max_raw_num_bin_ = 0;
   has_categorical_feature_ = false;
   max_num_categorical_bin_ = 0;
+  max_num_categorical_bin_hist_ = 0;
   is_categorical_.resize(train_data->num_features(), 0);
   for (int inner_feature_index = 0; inner_feature_index < num_features_; ++inner_feature_index) {
     const BinMapper* bin_mapper = train_data->FeatureBinMapper(inner_feature_index);
-    if (bin_mapper->bin_type() == BinType::CategoricalBin) {
-      has_categorical_feature_ = true;
-      is_categorical_[inner_feature_index] = 1;
-      if (bin_mapper->num_bin() > max_num_categorical_bin_) {
-        max_num_categorical_bin_ = bin_mapper->num_bin();
-      }
-    }
     const MissingType missing_type = bin_mapper->missing_type();
     feature_missing_type_[inner_feature_index] = missing_type;
     feature_mfb_offsets_[inner_feature_index] = static_cast<int8_t>(bin_mapper->GetMostFreqBin() == 0);
@@ -120,11 +115,30 @@ void CUDABestSplitFinder::InitFeatureMetaInfo(const Dataset* train_data) {
     feature_num_bins_[inner_feature_index] = static_cast<uint32_t>(bin_mapper->num_bin());
     real_feature_index_[inner_feature_index] = train_data->RealFeatureIndex(inner_feature_index);
     const int num_bin_hist = bin_mapper->num_bin() - feature_mfb_offsets_[inner_feature_index];
+    if (bin_mapper->num_bin() > max_raw_num_bin_) {
+      max_raw_num_bin_ = bin_mapper->num_bin();
+    }
+    if (bin_mapper->bin_type() == BinType::CategoricalBin) {
+      has_categorical_feature_ = true;
+      is_categorical_[inner_feature_index] = 1;
+      if (bin_mapper->num_bin() > max_num_categorical_bin_) {
+        max_num_categorical_bin_ = bin_mapper->num_bin();
+      }
+      if (num_bin_hist > max_num_categorical_bin_hist_) {
+        max_num_categorical_bin_hist_ = num_bin_hist;
+      }
+    }
     if (num_bin_hist > max_num_bin_in_feature_) {
       max_num_bin_in_feature_ = num_bin_hist;
     }
   }
-  if (max_num_bin_in_feature_ > NUM_THREADS_PER_BLOCK_BEST_SPLIT_FINDER) {
+  // Numerical features with > 256 bins are scanned natively via multi-chunk SMEM
+  // passes in FindBestSplitsForLeafKernelInner / FindBestSplitsDiscretizedForLeafKernelInner
+  // (and sequential per-thread scans in ScanNumericalTaskF64), keeping batched levels,
+  // device trees, selective-R3, and quantized training enabled. Only categorical
+  // features with > 256 stored histogram bins require global-memory staging for
+  // the many-vs-many category sort.
+  if (max_num_categorical_bin_hist_ > NUM_THREADS_PER_BLOCK_BEST_SPLIT_FINDER) {
     use_global_memory_ = true;
   } else {
     use_global_memory_ = false;
@@ -1265,6 +1279,7 @@ void CUDABestSplitFinder::FindBestSplitsForLeaf(
 void CUDABestSplitFinder::InitVectorMode(const int num_targets) {
   CHECK_GT(num_targets, 1);
   CHECK(!use_global_memory_);
+  CHECK_LE(max_num_bin_in_feature_, NUM_THREADS_PER_BLOCK_BEST_SPLIT_FINDER);
   vec_num_targets_ = num_targets;
   const size_t fields_per_slot =
     static_cast<size_t>(kNumVecPayloadFields) * static_cast<size_t>(num_targets);

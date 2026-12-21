@@ -954,7 +954,15 @@ int ComputeEnsembleAutoMaxBin(int64_t n_rows, int n_features, bool is_cuda) {
     Log::Fatal("ComputeEnsembleAutoMaxBin: n_features must be >= 0, got %d", n_features);
   }
   if (is_cuda) {
-    // Stay on the 8-bit batched CUDA histogram fast path until 16-bit (>256-bin) CUDA fast kernels land (#929).
+    // Multi-chunk 16-bit CUDA split finders (#929) keep batched levels, device trees,
+    // and quantized training active up to >256 numerical bins. Use 1023 on compact
+    // tables and 511 on medium tables while preserving 8-bit throughput on large/wide data.
+    if (n_features >= 1 && n_features <= 24 && n_rows >= 1000 && n_rows <= 10000) {
+      return 1023;
+    }
+    if (n_features >= 1 && n_features <= 96 && n_rows >= 2000 && n_rows <= 60000) {
+      return 511;
+    }
     return 255;
   }
   if (n_features >= 1 && n_features <= 24 && n_rows >= 1000 && n_rows <= 200000) {

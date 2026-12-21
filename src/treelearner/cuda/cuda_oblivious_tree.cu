@@ -23,7 +23,7 @@ namespace Falcata {
 namespace {
 
 constexpr int kObliviousBlockSize = 256;
-constexpr int kMaxSmemBins = 512;
+constexpr int kMaxSmemBins = 1024;
 constexpr int kMaxSmemHistSlots = 512;        // 512 * (8 + 8 + 4) = 10 KB shared memory
 constexpr int kMaxSmemQuantI32Slots = 2048;   // 2048 * (4 + 4 + 4) = 24 KB shared memory (fits depth 0..3 @ 256 bins)
 constexpr int kMaxSmemQuantI64Slots = 1024;   // 1024 * (8 + 8 + 4) = 20 KB shared memory
@@ -1803,7 +1803,7 @@ void CUDAObliviousTreeTrainer::Train(
           h_chunk_best.data(), d_chunk_best_.RawDataReadOnly(),
           static_cast<size_t>(chunk_n), stream, __FILE__, __LINE__);
 
-      // Batch ALL categorical and >512-bin host-scored histograms in this chunk BEFORE the single
+      // Batch ALL categorical and >kMaxSmemBins host-scored histograms in this chunk BEFORE the single
       // SynchronizeCUDAStream so a 9-categorical or 34-categorical dataset pays 1 D2H sync per
       // level instead of (1 + num_cat_features) blocking round-trips!
       struct HostHistSlice {

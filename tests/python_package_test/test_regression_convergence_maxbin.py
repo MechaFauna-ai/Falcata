@@ -21,9 +21,16 @@ def test_native_auto_max_bin_policy():
     assert _auto_max_bin_native(20000, 96, is_cuda=False) == 511
     assert _auto_max_bin_native(20000, 97, is_cuda=False) == 255
     assert _auto_max_bin_native(10000, 0, is_cuda=False) == 255
-    # CUDA stays on 255 to preserve the 8-bit batched GPU histogram fast path.
-    assert _auto_max_bin_native(1500, 10, is_cuda=True) == 255
-    assert _auto_max_bin_native(20000, 81, is_cuda=True) == 255
+    # CUDA uses 16-bit multi-chunk fast split finders (#929): 1023 on compact (<=10k, <=24),
+    # 511 on medium (<=60k, <=96), and 255 on large/wide tables.
+    assert _auto_max_bin_native(999, 10, is_cuda=True) == 255
+    assert _auto_max_bin_native(1500, 10, is_cuda=True) == 1023
+    assert _auto_max_bin_native(10000, 24, is_cuda=True) == 1023
+    assert _auto_max_bin_native(10001, 24, is_cuda=True) == 511
+    assert _auto_max_bin_native(20000, 81, is_cuda=True) == 511
+    assert _auto_max_bin_native(60000, 96, is_cuda=True) == 511
+    assert _auto_max_bin_native(60001, 24, is_cuda=True) == 255
+    assert _auto_max_bin_native(20000, 97, is_cuda=True) == 255
     with pytest.raises(flc.basic.FalcataError, match="n_rows"):
         _auto_max_bin_native(-1, 10)
     with pytest.raises(flc.basic.FalcataError, match="n_features"):
@@ -151,7 +158,7 @@ def test_diverse_ensemble_auto_max_bin_and_auto_nfold(device_type):
     ).fit(X_tr, y_tr)
 
     assert ens.nfold_ == 8
-    assert ens.auto_max_bin_ == (1023 if is_cpu else 255)
+    assert ens.auto_max_bin_ == 1023
     assert any(s.name == "gbdt_fine_deep" for s in ens.specs_)
     assert any(s.name == "gbdt_lr015_reg" for s in ens.specs_)
 

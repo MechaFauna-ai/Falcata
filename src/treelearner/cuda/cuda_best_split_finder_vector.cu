@@ -700,9 +700,15 @@ __device__ void FindBestSplitsVectorInner(
   data_size_t local_bin_cnt = static_cast<data_size_t>(
     CUDARoundInt(local_hess * cnt_factor));
   if (na_missing_head) {
-    const data_size_t cnt_non_default = ShuffleReduceSum<data_size_t>(
+    data_size_t cnt_non_default = ShuffleReduceSum<data_size_t>(
       local_bin_cnt, reinterpret_cast<data_size_t*>(shared_gain_buffer), blockDim.x);
     if (threadIdx_x == 0) {
+      if (static_cast<uint32_t>(task->num_bin) > blockDim.x) {
+        const unsigned int tail_off =
+          (task->hist_offset << 1) + ((static_cast<unsigned int>(task->num_bin) - 2u) << 1);
+        cnt_non_default += static_cast<data_size_t>(
+          CUDARoundInt(shared_plane_hist[0][tail_off + 1u] * cnt_factor));
+      }
       local_bin_cnt = num_data - cnt_non_default;
     }
   }
@@ -721,6 +727,11 @@ __device__ void FindBestSplitsVectorInner(
       double acc0 = (row == 0) ? (sum_hessians - kEpsilon) : shared_parent_grad[row - 1];
       for (unsigned int i = 1; i < bound; ++i) {
         acc0 -= row_buffer[i];
+      }
+      if (len > blockDim.x) {
+        const unsigned int tail_off = (task->hist_offset << 1) + ((len - 2u) << 1);
+        acc0 -= (row == 0) ? shared_plane_hist[0][tail_off + 1u]
+                           : shared_plane_hist[row - 1][tail_off];
       }
       row_buffer[0] = acc0;
     } else if (row == 0) {
@@ -1182,7 +1193,10 @@ __device__ void FindBestSplitsDiscretizedVectorWarpInner(
     }
     UT excl = incl - run;
     if (na_missing_head) {
-      const UT sum_non_default = __shfl_sync(0xffffffffu, incl, 31);
+      UT sum_non_default = __shfl_sync(0xffffffffu, incl, 31);
+      if (num_bin > static_cast<uint32_t>(32 * PPL)) {
+        sum_non_default += static_cast<UT>(hist_ptr[hist_offset + (num_bin - 2u)]);
+      }
       const int64_t default_bin_packed = pgh_t -
         VectorUnpackAcc<USE_16BIT_ACC_HIST, ACC_HIST_TYPE>(static_cast<ACC_HIST_TYPE>(sum_non_default));
       const UT bin0 = static_cast<UT>(
@@ -1807,7 +1821,11 @@ __device__ void FindBestSplitsVectorWarpInner(
   }
   data_size_t excl_c = incl_c - run_c;
   if (na_missing_head) {
-    const data_size_t cnt_non_default = __shfl_sync(0xffffffffu, incl_c, 31);
+    data_size_t cnt_non_default = __shfl_sync(0xffffffffu, incl_c, 31);
+    if (num_bin > kScanCap) {
+      cnt_non_default += static_cast<data_size_t>(
+        CUDARoundInt(s_hist[0][feat_base + ((num_bin - 2u) << 1) + 1u] * cnt_factor));
+    }
     excl_c += (num_data - cnt_non_default);
   }
   #pragma unroll
@@ -1826,6 +1844,10 @@ __device__ void FindBestSplitsVectorWarpInner(
       double acc0 = (row == 0) ? (sum_hessians - kEpsilon) : s_parent_grad[row - 1];
       for (uint32_t i = 1u; i < bound; ++i) {
         acc0 -= row_buffer[i];
+      }
+      if (num_bin > kScanCap) {
+        const uint32_t tail_off = feat_base + ((num_bin - 2u) << 1);
+        acc0 -= (row == 0) ? s_hist[0][tail_off + 1u] : s_hist[row - 1][tail_off];
       }
       row_buffer[0] = acc0;
     } else if (row == 0) {

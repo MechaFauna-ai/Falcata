@@ -302,14 +302,14 @@ void CUDASingleGPUTreeLearner::Init(const Dataset* train_data, bool is_constant_
   cuda_best_split_finder_->EnableLevelNodeMasks(bynode_level_masks_);
   bynode_tree_count_ = 0;
   if (config_->use_quantized_grad && cuda_best_split_finder_->use_global_memory()) {
-    // The discretized best-split finder has no global-memory variant (upstream
-    // left the branch as a TODO that launches NOTHING, silently training on
-    // stale split info). Refuse loudly instead of producing a garbage model.
-    Log::Fatal("use_quantized_grad is not supported on CUDA when a feature has more than %d histogram bins "
-               "(max_bin=%d requested; a categorical feature with more than %d categories also exceeds the "
-               "limit). Reduce max_bin / group rare categories, or disable quantized gradients.",
-               NUM_THREADS_PER_BLOCK_BEST_SPLIT_FINDER, config_->max_bin,
-               NUM_THREADS_PER_BLOCK_BEST_SPLIT_FINDER);
+    // The discretized best-split finder has no global-memory categorical sort
+    // (upstream left the branch as a TODO that launches NOTHING, silently
+    // training on stale split info). Numerical features > 256 bins use the
+    // multi-chunk SMEM finder; only > 256 stored categorical bins require global mem.
+    Log::Fatal("use_quantized_grad is not supported on CUDA when a categorical feature has more than %d "
+               "histogram bins (observed_categorical_bins=%d). Group rare categories, or disable quantized gradients.",
+               NUM_THREADS_PER_BLOCK_BEST_SPLIT_FINDER,
+               cuda_best_split_finder_->max_num_categorical_bin_hist());
   }
   // Wire the histogram subtraction completion events into the best split finder so
   // per-leaf FindBestSplits kernels are ordered after histogram subtraction
@@ -2026,7 +2026,8 @@ void CUDASingleGPUTreeLearner::CheckVectorLeafSupported() const {
     Log::Fatal("tree_mode=vector_leaf multi-target training does not support "
                "quant_train_renew_leaf yet.");
   }
-  if (cuda_best_split_finder_->use_global_memory()) {
+  if (cuda_best_split_finder_->use_global_memory() ||
+      cuda_best_split_finder_->max_num_bin_in_feature() > NUM_THREADS_PER_BLOCK_BEST_SPLIT_FINDER) {
     Log::Fatal("tree_mode=vector_leaf multi-target training requires every "
                "feature to fit %d histogram bins (reduce max_bin).",
                NUM_THREADS_PER_BLOCK_BEST_SPLIT_FINDER);

@@ -1139,11 +1139,286 @@ __device__ void FindBestSplitsForLeafKernelInner(
   __shared__ bool shared_bool_buffer[WARPSIZE];
   __shared__ uint32_t shared_int_buffer[WARPSIZE];
   __shared__ float shared_prune_buffer[WARPSIZE];
+  __shared__ GAIN_T seq_prefix_buffer[
+    sizeof(GAIN_T) == sizeof(double) ? (2 * NUM_THREADS_PER_BLOCK_BEST_SPLIT_FINDER) : 1];
+  __shared__ GAIN_T shared_carry_grad;
+  __shared__ GAIN_T shared_carry_hess;
+  __shared__ data_size_t shared_carry_cnt;
   const unsigned int threadIdx_x = threadIdx.x;
+  const uint32_t num_bin = static_cast<uint32_t>(task->num_bin);
+  const uint32_t feature_num_bin_minus_offset = num_bin - static_cast<uint32_t>(task->mfb_offset);
+  const bool na_missing_head = (!REVERSE && task->na_as_missing && task->mfb_offset == 1);
+  local_gain = kMinScore;
+  data_size_t local_cnt_prefix = 0;
+  uint32_t winner_key = threadIdx_x;
+
+  if (num_bin > blockDim.x) {
+    // Multi-chunk shared-memory scan for numerical features with > 256 bins (e.g. max_bin=511/1023).
+    // Chunks of blockDim.x (256) bins carry the exact prefix state across chunks so fp64 sequential
+    // accumulation order and tie-breaking (earliest scan position wins) match CPU bit-for-bit.
+    const uint32_t scan_len = REVERSE ? (num_bin - 1u) :
+      (na_missing_head ? (num_bin - 1u) : (feature_num_bin_minus_offset - 1u));
+    if (na_missing_head) {
+      if (sizeof(GAIN_T) == sizeof(double)) {
+        data_size_t cnt_non_default = 0;
+        GAIN_T acc_g = static_cast<GAIN_T>(sum_gradients);
+        GAIN_T acc_h = static_cast<GAIN_T>(sum_hessians) - static_cast<GAIN_T>(kEpsilon);
+        for (uint32_t base = 0; base < num_bin; base += blockDim.x) {
+          const uint32_t p = base + threadIdx_x;
+          GAIN_T g = 0.0;
+          GAIN_T h = 0.0;
+          if (p > 0u && p < num_bin) {
+            const unsigned int bin_offset = (p - 1u) << 1;
+            g = ReadHistEntry<GAIN_T>(feature_hist_ptr, bin_offset, fp32_hist);
+            h = ReadHistEntry<GAIN_T>(feature_hist_ptr, bin_offset + 1u, fp32_hist);
+          }
+          const data_size_t bcnt = static_cast<data_size_t>(
+            CUDARoundInt(static_cast<double>(h) * static_cast<double>(cnt_factor)));
+          const data_size_t chunk_cnt = ShuffleReduceSum<data_size_t>(
+            bcnt, reinterpret_cast<data_size_t*>(shared_gain_buffer), blockDim.x);
+          if (threadIdx_x == 0) {
+            cnt_non_default += chunk_cnt;
+          }
+          seq_prefix_buffer[2 * threadIdx_x] = g;
+          seq_prefix_buffer[2 * threadIdx_x + 1] = h;
+          __syncthreads();
+          if (threadIdx_x < 2) {
+            GAIN_T acc = (threadIdx_x == 0) ? acc_g : acc_h;
+            const uint32_t start_i = (base == 0u) ? 1u : 0u;
+            const uint32_t rem = num_bin - base;
+            const uint32_t bound = rem < blockDim.x ? rem : blockDim.x;
+            for (uint32_t i = start_i; i < bound; ++i) {
+              acc -= seq_prefix_buffer[2 * i + threadIdx_x];
+            }
+            if (threadIdx_x == 0) {
+              acc_g = acc;
+            } else {
+              acc_h = acc;
+            }
+          }
+          __syncthreads();
+        }
+        if (threadIdx_x < 2) {
+          const GAIN_T acc_h_shfl = __shfl_down_sync(0x3u, acc_h, 1);
+          if (threadIdx_x == 0) {
+            shared_carry_grad = acc_g;
+            shared_carry_hess = acc_h_shfl;
+            shared_carry_cnt = num_data - cnt_non_default;
+          }
+        }
+        __syncthreads();
+      } else {
+        GAIN_T g_acc = 0.0f;
+        GAIN_T h_acc = 0.0f;
+        for (uint32_t p = threadIdx_x; p < num_bin; p += blockDim.x) {
+          if (p > 0u) {
+            const unsigned int bin_offset = (p - 1u) << 1;
+            g_acc += ReadHistEntry<GAIN_T>(feature_hist_ptr, bin_offset, fp32_hist);
+            h_acc += ReadHistEntry<GAIN_T>(feature_hist_ptr, bin_offset + 1u, fp32_hist);
+          }
+        }
+        const GAIN_T sum_g_non_default = ShuffleReduceSum<GAIN_T>(g_acc, shared_gain_buffer, blockDim.x);
+        __syncthreads();
+        const GAIN_T sum_h_non_default = ShuffleReduceSum<GAIN_T>(h_acc, shared_gain_buffer, blockDim.x);
+        if (threadIdx_x == 0) {
+          shared_carry_grad = sum_gradients_acc - sum_g_non_default;
+          shared_carry_hess = (sum_hessians_acc - sum_h_non_default) + static_cast<GAIN_T>(kEpsilon);
+        }
+        __syncthreads();
+      }
+    }
+
+    float mg_f = 0.0f;
+    bool can_prune_f32 = false;
+    float running_best_lo = -INFINITY;
+    const bool use_l1_mc = USE_SPECIAL && (lambda_l1 > 0.0);
+    const bool use_smoothing_mc = USE_SPECIAL && (path_smooth > 0.0);
+    if constexpr (sizeof(GAIN_T) == sizeof(double) && !USE_MC) {
+      if (!use_rand) {
+        const double parent_g_eff = use_l1_mc ? SplitGainMath::ThresholdL1(sum_gradients, lambda_l1) : sum_gradients;
+        const bool parent_capped = !use_smoothing_mc && max_delta_step > 0.0 &&
+            fabs(parent_g_eff) > (sum_hessians + lambda_l2) * max_delta_step;
+        if (!parent_capped && CanPruneSplitGainF32<USE_SPECIAL>(
+                lambda_l2, max_delta_step, path_smooth, parent_output,
+                static_cast<double>(min_gain_shift), &mg_f)) {
+          can_prune_f32 = true;
+          running_best_lo = InitBestLoF32<USE_SPECIAL>(
+              true, path_smooth, static_cast<double>(min_gain_shift), mg_f);
+        }
+      }
+    }
+
+    winner_key = 0xffffffffu;
+    GAIN_T best_grad_hist = 0.0f;
+    GAIN_T best_hess_hist = 0.0f;
+    data_size_t best_cnt_prefix = 0;
+
+    for (uint32_t chunk_base = 0; chunk_base < scan_len; chunk_base += blockDim.x) {
+      const uint32_t pos = chunk_base + threadIdx_x;
+      const bool skip_sum = REVERSE ?
+        (task->skip_default_bin && pos < num_bin && (num_bin - 1u - pos) == task->default_bin) :
+        (task->skip_default_bin && (pos + static_cast<uint32_t>(task->mfb_offset)) == task->default_bin);
+      GAIN_T chunk_grad = 0.0f;
+      GAIN_T chunk_hess = 0.0f;
+      if (!REVERSE) {
+        if (na_missing_head) {
+          if (pos == 0u) {
+            chunk_grad = shared_carry_grad;
+            chunk_hess = shared_carry_hess;
+          } else if (pos < num_bin) {
+            const unsigned int bin_offset = (pos - 1u) << 1;
+            chunk_grad = ReadHistEntry<GAIN_T>(feature_hist_ptr, bin_offset, fp32_hist);
+            chunk_hess = ReadHistEntry<GAIN_T>(feature_hist_ptr, bin_offset + 1u, fp32_hist);
+          }
+        } else if (pos < feature_num_bin_minus_offset && !skip_sum) {
+          const unsigned int bin_offset = pos << 1;
+          chunk_grad = ReadHistEntry<GAIN_T>(feature_hist_ptr, bin_offset, fp32_hist);
+          chunk_hess = ReadHistEntry<GAIN_T>(feature_hist_ptr, bin_offset + 1u, fp32_hist);
+        }
+      } else {
+        if (pos >= static_cast<uint32_t>(task->na_as_missing) &&
+            pos < feature_num_bin_minus_offset && !skip_sum) {
+          const unsigned int read_index = feature_num_bin_minus_offset - 1u - pos;
+          const unsigned int bin_offset = read_index << 1;
+          chunk_grad = ReadHistEntry<GAIN_T>(feature_hist_ptr, bin_offset, fp32_hist);
+          chunk_hess = ReadHistEntry<GAIN_T>(feature_hist_ptr, bin_offset + 1u, fp32_hist);
+        }
+      }
+
+      data_size_t chunk_cnt_prefix = 0;
+      if (sizeof(GAIN_T) == sizeof(double)) {
+        data_size_t chunk_bin_cnt = (na_missing_head && pos == 0u) ? shared_carry_cnt :
+          static_cast<data_size_t>(
+            CUDARoundInt(static_cast<double>(chunk_hess) * static_cast<double>(cnt_factor)));
+        if (chunk_base == 0u) {
+          if (!na_missing_head && threadIdx_x == 0) {
+            chunk_hess += kEpsilon;
+          }
+        } else if (threadIdx_x == 0) {
+          chunk_grad = shared_carry_grad + chunk_grad;
+          chunk_hess = shared_carry_hess + chunk_hess;
+          chunk_bin_cnt += shared_carry_cnt;
+        }
+        const uint32_t rem = scan_len - chunk_base;
+        const uint32_t chunk_len = rem < blockDim.x ? rem : blockDim.x;
+        chunk_cnt_prefix = ShufflePrefixSum<data_size_t>(
+          chunk_bin_cnt, reinterpret_cast<data_size_t*>(shared_gain_buffer));
+        SequentialPrefixSumPair<GAIN_T>(&chunk_grad, &chunk_hess, seq_prefix_buffer, chunk_len);
+      } else {
+        if (chunk_base == 0u) {
+          if (!na_missing_head && threadIdx_x == 0) {
+            chunk_hess += static_cast<GAIN_T>(kEpsilon);
+          }
+        } else if (threadIdx_x == 0) {
+          chunk_grad = shared_carry_grad + chunk_grad;
+          chunk_hess = shared_carry_hess + chunk_hess;
+        }
+        chunk_grad = ShufflePrefixSum(chunk_grad, shared_gain_buffer);
+        __syncthreads();
+        chunk_hess = ShufflePrefixSum(chunk_hess, shared_gain_buffer);
+      }
+
+      if (chunk_base + blockDim.x < scan_len && threadIdx_x == blockDim.x - 1) {
+        shared_carry_grad = chunk_grad;
+        shared_carry_hess = chunk_hess;
+        shared_carry_cnt = chunk_cnt_prefix;
+      }
+
+      bool candidate = false;
+      GAIN_T cand_sum_left_gradient = 0.0f;
+      GAIN_T cand_sum_left_hessian = 0.0f;
+      GAIN_T cand_sum_right_gradient = 0.0f;
+      GAIN_T cand_sum_right_hessian = 0.0f;
+      data_size_t cand_left_count = 0;
+      data_size_t cand_right_count = 0;
+      uint32_t candidate_threshold = 0;
+      if (REVERSE) {
+        if (pos >= static_cast<uint32_t>(task->na_as_missing) && pos <= num_bin - 2u && !skip_sum) {
+          cand_sum_right_gradient = chunk_grad;
+          cand_sum_right_hessian = chunk_hess;
+          cand_right_count = sizeof(GAIN_T) == sizeof(double) ?
+            chunk_cnt_prefix :
+            static_cast<data_size_t>(CUDARoundInt(cand_sum_right_hessian * cnt_factor));
+          cand_sum_left_gradient = sum_gradients_acc - cand_sum_right_gradient;
+          cand_sum_left_hessian = sum_hessians_acc - cand_sum_right_hessian;
+          cand_left_count = num_data - cand_right_count;
+          candidate_threshold = num_bin - 2u - pos;
+          candidate = cand_sum_left_hessian >= min_sum_hessian_acc && cand_left_count >= min_data_in_leaf &&
+            cand_sum_right_hessian >= min_sum_hessian_acc && cand_right_count >= min_data_in_leaf &&
+            (!use_rand || static_cast<int>(candidate_threshold) == rand_threshold);
+        }
+      } else {
+        const uint32_t end = na_missing_head ? (num_bin - 2u) : (feature_num_bin_minus_offset - 2u);
+        if (pos <= end && !skip_sum) {
+          cand_sum_left_gradient = chunk_grad;
+          cand_sum_left_hessian = chunk_hess;
+          cand_left_count = sizeof(GAIN_T) == sizeof(double) ?
+            chunk_cnt_prefix :
+            static_cast<data_size_t>(CUDARoundInt(cand_sum_left_hessian * cnt_factor));
+          cand_sum_right_gradient = sum_gradients_acc - cand_sum_left_gradient;
+          cand_sum_right_hessian = sum_hessians_acc - cand_sum_left_hessian;
+          cand_right_count = num_data - cand_left_count;
+          candidate_threshold = na_missing_head ? pos : (pos + static_cast<uint32_t>(task->mfb_offset));
+          candidate = cand_sum_left_hessian >= min_sum_hessian_acc && cand_left_count >= min_data_in_leaf &&
+            cand_sum_right_hessian >= min_sum_hessian_acc && cand_right_count >= min_data_in_leaf &&
+            (!use_rand || static_cast<int>(candidate_threshold) == rand_threshold);
+        }
+      }
+      if constexpr (sizeof(GAIN_T) == sizeof(double) && !USE_MC) {
+        if (can_prune_f32) {
+          float bound_lo = -INFINITY;
+          float bound_hi = INFINITY;
+          if (candidate) {
+            const float l2_32 = __double2float_rn(lambda_l2);
+            const bool has_cap = max_delta_step > 0.0;
+            const float m32 = has_cap ? __double2float_rn(max_delta_step) : 0.0f;
+            const float ps32 = use_smoothing_mc ? __double2float_rn(path_smooth) : 0.0f;
+            const float p32 = use_smoothing_mc ? __double2float_rn(parent_output) : 0.0f;
+            SplitGainBoundsF32<USE_SPECIAL>(
+                static_cast<double>(cand_sum_left_gradient), static_cast<double>(cand_sum_left_hessian),
+                static_cast<double>(cand_sum_right_gradient), static_cast<double>(cand_sum_right_hessian),
+                lambda_l1, l2_32, ps32, has_cap, m32,
+                cand_left_count, cand_right_count, p32, path_smooth, &bound_lo, &bound_hi);
+          }
+          running_best_lo = fmaxf(running_best_lo, BlockMaxF32(candidate ? bound_lo : -INFINITY, shared_prune_buffer));
+          if (IsGainBoundPruned<USE_SPECIAL>(bound_hi, running_best_lo, mg_f, path_smooth)) {
+            candidate = false;
+          }
+        }
+      }
+      if (candidate) {
+        const GAIN_T current_gain = USE_MC ?
+          static_cast<GAIN_T>(CUDALeafSplits::GetSplitGainsMCReg<USE_SPECIAL>(
+            cand_sum_left_gradient, cand_sum_left_hessian, cand_sum_right_gradient,
+            cand_sum_right_hessian, lambda_l1_acc,
+            lambda_l2_acc, path_smooth_acc, static_cast<double>(max_delta_step), cand_left_count, cand_right_count, parent_output_acc,
+            leaf_constraint_min, leaf_constraint_max, monotone_constraint)) :
+          CUDALeafSplits::GetSplitGainsReg<USE_SPECIAL, GAIN_T>(
+            cand_sum_left_gradient, cand_sum_left_hessian, cand_sum_right_gradient,
+            cand_sum_right_hessian, lambda_l1_acc,
+            lambda_l2_acc, path_smooth_acc, static_cast<GAIN_T>(max_delta_step), cand_left_count, cand_right_count, parent_output_acc);
+        if (current_gain > min_gain_shift) {
+          const GAIN_T cand_gain = current_gain - min_gain_shift;
+          if (!threshold_found || OtherIsBetterWithTieBreak(cand_gain, local_gain, pos, winner_key)) {
+            local_gain = cand_gain;
+            threshold_value = candidate_threshold;
+            threshold_found = true;
+            winner_key = pos;
+            best_grad_hist = chunk_grad;
+            best_hess_hist = chunk_hess;
+            best_cnt_prefix = chunk_cnt_prefix;
+          }
+        }
+      }
+      __syncthreads();
+    }
+    local_grad_hist = best_grad_hist;
+    local_hess_hist = best_hess_hist;
+    local_cnt_prefix = best_cnt_prefix;
+  } else {
   const bool skip_sum = REVERSE ?
     (task->skip_default_bin && (task->num_bin - 1 - threadIdx_x) == static_cast<int>(task->default_bin)) :
     (task->skip_default_bin && (threadIdx_x + task->mfb_offset) == static_cast<int>(task->default_bin));
-  const uint32_t feature_num_bin_minus_offset = task->num_bin - task->mfb_offset;
   if (!REVERSE) {
     if (task->na_as_missing && task->mfb_offset == 1) {
       if (threadIdx_x < static_cast<uint32_t>(task->num_bin) && threadIdx_x > 0) {
@@ -1168,9 +1443,6 @@ __device__ void FindBestSplitsForLeafKernelInner(
     }
   }
   __syncthreads();
-  const bool na_missing_head = (!REVERSE && task->na_as_missing && task->mfb_offset == 1);
-  local_gain = kMinScore;
-  data_size_t local_cnt_prefix = 0;
   if (sizeof(GAIN_T) == sizeof(double)) {
     // fp64 gains: CPU-order scans (see SequentialPrefixSum) -- plateau
     // (cancellation-noise) gains rank by their low bits, so the prefix must
@@ -1181,7 +1453,6 @@ __device__ void FindBestSplitsForLeafKernelInner(
     // stored child counts; integer addends are order-invariant, so the
     // shuffle scan serves them bit-exactly. (Bin 0's kEpsilon shifts its
     // product by ~1e-15, which never moves RoundInt in practice.)
-    __shared__ GAIN_T seq_prefix_buffer[2 * NUM_THREADS_PER_BLOCK_BEST_SPLIT_FINDER];
     data_size_t local_bin_cnt = static_cast<data_size_t>(
       CUDARoundInt(static_cast<double>(local_hess_hist) * static_cast<double>(cnt_factor)));
     if (na_missing_head) {
@@ -1341,13 +1612,14 @@ __device__ void FindBestSplitsForLeafKernelInner(
       threshold_found = true;
     }
   }
+  }  // end single-chunk <= blockDim.x branch
   __syncthreads();
-  const uint32_t result = ReduceBestThresholdGain(local_gain, threshold_found, threadIdx_x, shared_gain_buffer, shared_bool_buffer, shared_int_buffer);
+  const uint32_t result = ReduceBestThresholdGain(local_gain, threshold_found, winner_key, shared_gain_buffer, shared_bool_buffer, shared_int_buffer);
   if (threadIdx_x == 0) {
     best_thread_index = result;
   }
   __syncthreads();
-  if (threshold_found && threadIdx_x == best_thread_index) {
+  if (threshold_found && winner_key == best_thread_index) {
     cuda_best_split_info->is_valid = true;
     cuda_best_split_info->threshold = threshold_value;
     cuda_best_split_info->gain = local_gain * task->penalty;
@@ -1528,11 +1800,215 @@ __device__ void FindBestSplitsDiscretizedForLeafKernelInner(
   __shared__ GAIN_T shared_gain_buffer[WARPSIZE];
   __shared__ bool shared_bool_buffer[WARPSIZE];
   __shared__ DiscretizedScanScratch<ACC_HIST_TYPE> shared_scan_scratch;
+  __shared__ ACC_HIST_TYPE shared_carry_gh;
   const unsigned int threadIdx_x = threadIdx.x;
+  const uint32_t num_bin = static_cast<uint32_t>(task->num_bin);
+  const uint32_t feature_num_bin_minus_offset = num_bin - static_cast<uint32_t>(task->mfb_offset);
+  const bool na_missing_head = (!REVERSE && task->na_as_missing && task->mfb_offset == 1);
+  local_gain = kMinScore;
+  GAIN_T sum_left_gradient = 0.0f;
+  GAIN_T sum_left_hessian = 0.0f;
+  GAIN_T sum_right_gradient = 0.0f;
+  GAIN_T sum_right_hessian = 0.0f;
+  data_size_t left_count = 0;
+  data_size_t right_count = 0;
+  int64_t sum_left_gradient_hessian = 0;
+  int64_t sum_right_gradient_hessian = 0;
+  uint32_t winner_key = threadIdx_x;
+
+  if (num_bin > blockDim.x) {
+    // Multi-chunk shared-memory quantized scan for numerical features with > 256 bins.
+    const uint32_t scan_len = REVERSE ? (num_bin - 1u) :
+      (na_missing_head ? (num_bin - 1u) : (feature_num_bin_minus_offset - 1u));
+    if (na_missing_head) {
+      ACC_HIST_TYPE acc_non_default = 0;
+      for (uint32_t p = threadIdx_x; p < num_bin; p += blockDim.x) {
+        if (p > 0u) {
+          const unsigned int bin_offset = p - 1u;
+          ACC_HIST_TYPE v = 0;
+          if (USE_16BIT_BIN_HIST && !USE_16BIT_ACC_HIST) {
+            const int32_t raw32 = feature_hist_ptr[bin_offset];
+            v = (static_cast<int64_t>(static_cast<int16_t>(raw32 >> 16)) << 32) |
+                static_cast<int64_t>(raw32 & 0x0000ffff);
+          } else {
+            v = feature_hist_ptr[bin_offset];
+          }
+          acc_non_default += v;
+        }
+      }
+      const ACC_HIST_TYPE sum_non_default = ShuffleReduceSum<ACC_HIST_TYPE>(
+        acc_non_default, shared_scan_scratch.acc, blockDim.x);
+      if (threadIdx_x == 0) {
+        const int64_t non_default_packed = USE_16BIT_ACC_HIST ?
+          ((static_cast<int64_t>(static_cast<int16_t>(sum_non_default >> 16)) << 32) |
+           static_cast<int64_t>(sum_non_default & 0x0000ffff)) :
+          static_cast<int64_t>(sum_non_default);
+        const int64_t default_bin_packed = sum_gradients_hessians - non_default_packed;
+        shared_carry_gh = USE_16BIT_ACC_HIST ?
+          static_cast<ACC_HIST_TYPE>(static_cast<int32_t>(
+            (static_cast<uint32_t>(static_cast<int32_t>(default_bin_packed >> 32)) << 16) |
+            (static_cast<uint32_t>(default_bin_packed) & 0x0000ffffu))) :
+          static_cast<ACC_HIST_TYPE>(default_bin_packed);
+      }
+      __syncthreads();
+    }
+
+    winner_key = 0xffffffffu;
+    for (uint32_t chunk_base = 0; chunk_base < scan_len; chunk_base += blockDim.x) {
+      const uint32_t pos = chunk_base + threadIdx_x;
+      const bool skip_sum = REVERSE ?
+        (task->skip_default_bin && pos < num_bin && (num_bin - 1u - pos) == task->default_bin) :
+        (task->skip_default_bin && (pos + static_cast<uint32_t>(task->mfb_offset)) == task->default_bin);
+      ACC_HIST_TYPE chunk_gh = 0;
+      if (!REVERSE) {
+        if (na_missing_head) {
+          if (pos == 0u) {
+            chunk_gh = shared_carry_gh;
+          } else if (pos < num_bin) {
+            const unsigned int bin_offset = pos - 1u;
+            if (USE_16BIT_BIN_HIST && !USE_16BIT_ACC_HIST) {
+              const int32_t raw32 = feature_hist_ptr[bin_offset];
+              chunk_gh = (static_cast<int64_t>(static_cast<int16_t>(raw32 >> 16)) << 32) |
+                         static_cast<int64_t>(raw32 & 0x0000ffff);
+            } else {
+              chunk_gh = feature_hist_ptr[bin_offset];
+            }
+          }
+        } else if (pos < feature_num_bin_minus_offset && !skip_sum) {
+          const unsigned int bin_offset = pos;
+          if (USE_16BIT_BIN_HIST && !USE_16BIT_ACC_HIST) {
+            const int32_t raw32 = feature_hist_ptr[bin_offset];
+            chunk_gh = (static_cast<int64_t>(static_cast<int16_t>(raw32 >> 16)) << 32) |
+                       static_cast<int64_t>(raw32 & 0x0000ffff);
+          } else {
+            chunk_gh = feature_hist_ptr[bin_offset];
+          }
+        }
+      } else {
+        if (pos >= static_cast<uint32_t>(task->na_as_missing) &&
+            pos < feature_num_bin_minus_offset && !skip_sum) {
+          const unsigned int read_index = feature_num_bin_minus_offset - 1u - pos;
+          if (USE_16BIT_BIN_HIST && !USE_16BIT_ACC_HIST) {
+            const int32_t raw32 = feature_hist_ptr[read_index];
+            chunk_gh = (static_cast<int64_t>(static_cast<int16_t>(raw32 >> 16)) << 32) |
+                       static_cast<int64_t>(raw32 & 0x0000ffff);
+          } else {
+            chunk_gh = feature_hist_ptr[read_index];
+          }
+        }
+      }
+      if (chunk_base > 0u && threadIdx_x == 0) {
+        chunk_gh += shared_carry_gh;
+      }
+      chunk_gh = ShufflePrefixSum<ACC_HIST_TYPE>(chunk_gh, shared_scan_scratch.acc);
+      if (chunk_base + blockDim.x < scan_len && threadIdx_x == blockDim.x - 1) {
+        shared_carry_gh = chunk_gh;
+      }
+
+      if (REVERSE) {
+        if (pos >= static_cast<uint32_t>(task->na_as_missing) && pos <= num_bin - 2u && !skip_sum) {
+          const int64_t c_sr_gh = USE_16BIT_ACC_HIST ?
+            (static_cast<int64_t>(static_cast<int16_t>(chunk_gh >> 16)) << 32) | static_cast<int64_t>(chunk_gh & 0x0000ffff) :
+            chunk_gh;
+          const GAIN_T c_sr_g = static_cast<GAIN_T>(static_cast<int32_t>((c_sr_gh & 0xffffffff00000000) >> 32)) * grad_scale_acc;
+          const GAIN_T c_sr_h = static_cast<GAIN_T>(static_cast<int32_t>(c_sr_gh & 0x00000000ffffffff)) * hess_scale_acc;
+          const data_size_t c_rc = static_cast<data_size_t>(CUDARoundInt(c_sr_h * cnt_factor));
+          const int64_t c_sl_gh = sum_gradients_hessians - c_sr_gh;
+          const GAIN_T c_sl_g = static_cast<GAIN_T>(static_cast<int32_t>((c_sl_gh & 0xffffffff00000000) >> 32)) * grad_scale_acc;
+          const GAIN_T c_sl_h = static_cast<GAIN_T>(static_cast<int32_t>(c_sl_gh & 0x00000000ffffffff)) * hess_scale_acc;
+          const data_size_t c_lc = num_data - c_rc;
+          const uint32_t cand_thr = num_bin - 2u - pos;
+          if (c_sl_h >= min_sum_hessian_acc && c_lc >= min_data_in_leaf &&
+              c_sr_h >= min_sum_hessian_acc && c_rc >= min_data_in_leaf &&
+              (!use_rand || static_cast<int>(cand_thr) == rand_threshold)) {
+            GAIN_T current_gain;
+            if constexpr (USE_MC) {
+              current_gain = static_cast<GAIN_T>(CUDALeafSplits::GetSplitGainsMCReg<USE_SPECIAL>(
+                static_cast<double>(c_sl_g), static_cast<double>(c_sl_h) + kEpsilon,
+                static_cast<double>(c_sr_g), static_cast<double>(c_sr_h) + kEpsilon,
+                lambda_l1, lambda_l2, path_smooth, max_delta_step, c_lc, c_rc, parent_output,
+                leaf_constraint_min, leaf_constraint_max, task->monotone_type));
+            } else {
+              current_gain = CUDALeafSplits::GetSplitGainsReg<USE_SPECIAL, GAIN_T>(
+                c_sl_g, c_sl_h + kEpsilon, c_sr_g,
+                c_sr_h + kEpsilon, lambda_l1_acc,
+                lambda_l2_acc, path_smooth_acc, static_cast<GAIN_T>(max_delta_step), c_lc, c_rc, parent_output_acc);
+            }
+            if (current_gain > min_gain_shift) {
+              const GAIN_T cand_gain = current_gain - min_gain_shift;
+              if (!threshold_found || OtherIsBetterWithTieBreak(cand_gain, local_gain, pos, winner_key)) {
+                local_gain = cand_gain;
+                threshold_value = cand_thr;
+                threshold_found = true;
+                winner_key = pos;
+                sum_left_gradient = c_sl_g;
+                sum_left_hessian = c_sl_h;
+                sum_right_gradient = c_sr_g;
+                sum_right_hessian = c_sr_h;
+                left_count = c_lc;
+                right_count = c_rc;
+                sum_left_gradient_hessian = c_sl_gh;
+                sum_right_gradient_hessian = c_sr_gh;
+              }
+            }
+          }
+        }
+      } else {
+        const uint32_t end = na_missing_head ? (num_bin - 2u) : (feature_num_bin_minus_offset - 2u);
+        if (pos <= end && !skip_sum) {
+          const int64_t c_sl_gh = USE_16BIT_ACC_HIST ?
+            (static_cast<int64_t>(static_cast<int16_t>(chunk_gh >> 16)) << 32) | static_cast<int64_t>(chunk_gh & 0x0000ffff) :
+            chunk_gh;
+          const GAIN_T c_sl_g = static_cast<GAIN_T>(static_cast<int32_t>((c_sl_gh & 0xffffffff00000000) >> 32)) * grad_scale_acc;
+          const GAIN_T c_sl_h = static_cast<GAIN_T>(static_cast<int32_t>(c_sl_gh & 0x00000000ffffffff)) * hess_scale_acc;
+          const data_size_t c_lc = static_cast<data_size_t>(CUDARoundInt(c_sl_h * cnt_factor));
+          const int64_t c_sr_gh = sum_gradients_hessians - c_sl_gh;
+          const GAIN_T c_sr_g = static_cast<GAIN_T>(static_cast<int32_t>((c_sr_gh & 0xffffffff00000000) >> 32)) * grad_scale_acc;
+          const GAIN_T c_sr_h = static_cast<GAIN_T>(static_cast<int32_t>(c_sr_gh & 0x00000000ffffffff)) * hess_scale_acc;
+          const data_size_t c_rc = num_data - c_lc;
+          const uint32_t cand_thr = na_missing_head ? pos : (pos + static_cast<uint32_t>(task->mfb_offset));
+          if (c_sl_h >= min_sum_hessian_acc && c_lc >= min_data_in_leaf &&
+              c_sr_h >= min_sum_hessian_acc && c_rc >= min_data_in_leaf &&
+              (!use_rand || static_cast<int>(cand_thr) == rand_threshold)) {
+            GAIN_T current_gain;
+            if constexpr (USE_MC) {
+              current_gain = static_cast<GAIN_T>(CUDALeafSplits::GetSplitGainsMCReg<USE_SPECIAL>(
+                static_cast<double>(c_sl_g), static_cast<double>(c_sl_h) + kEpsilon,
+                static_cast<double>(c_sr_g), static_cast<double>(c_sr_h) + kEpsilon,
+                lambda_l1, lambda_l2, path_smooth, max_delta_step, c_lc, c_rc, parent_output,
+                leaf_constraint_min, leaf_constraint_max, task->monotone_type));
+            } else {
+              current_gain = CUDALeafSplits::GetSplitGainsReg<USE_SPECIAL, GAIN_T>(
+                c_sl_g, c_sl_h + kEpsilon, c_sr_g,
+                c_sr_h + kEpsilon, lambda_l1_acc,
+                lambda_l2_acc, path_smooth_acc, static_cast<GAIN_T>(max_delta_step), c_lc, c_rc, parent_output_acc);
+            }
+            if (current_gain > min_gain_shift) {
+              const GAIN_T cand_gain = current_gain - min_gain_shift;
+              if (!threshold_found || OtherIsBetterWithTieBreak(cand_gain, local_gain, pos, winner_key)) {
+                local_gain = cand_gain;
+                threshold_value = cand_thr;
+                threshold_found = true;
+                winner_key = pos;
+                sum_left_gradient = c_sl_g;
+                sum_left_hessian = c_sl_h;
+                sum_right_gradient = c_sr_g;
+                sum_right_hessian = c_sr_h;
+                left_count = c_lc;
+                right_count = c_rc;
+                sum_left_gradient_hessian = c_sl_gh;
+                sum_right_gradient_hessian = c_sr_gh;
+              }
+            }
+          }
+        }
+      }
+      __syncthreads();
+    }
+  } else {
   const bool skip_sum = REVERSE ?
     (task->skip_default_bin && (task->num_bin - 1 - threadIdx_x) == static_cast<int>(task->default_bin)) :
     (task->skip_default_bin && (threadIdx_x + task->mfb_offset) == static_cast<int>(task->default_bin));
-  const uint32_t feature_num_bin_minus_offset = task->num_bin - task->mfb_offset;
   if (!REVERSE) {
     if (task->na_as_missing && task->mfb_offset == 1) {
       // NaN is its own bin AND the most-frequent bin 0 is not stored in the
@@ -1593,16 +2069,7 @@ __device__ void FindBestSplitsDiscretizedForLeafKernelInner(
     }
     __syncthreads();
   }
-  local_gain = kMinScore;
   local_grad_hess_hist = ShufflePrefixSum<ACC_HIST_TYPE>(local_grad_hess_hist, shared_scan_scratch.acc);
-  GAIN_T sum_left_gradient = 0.0f;
-  GAIN_T sum_left_hessian = 0.0f;
-  GAIN_T sum_right_gradient = 0.0f;
-  GAIN_T sum_right_hessian = 0.0f;
-  data_size_t left_count = 0;
-  data_size_t right_count = 0;
-  int64_t sum_left_gradient_hessian = 0;
-  int64_t sum_right_gradient_hessian = 0;
   if (REVERSE) {
     if (threadIdx_x >= static_cast<unsigned int>(task->na_as_missing) && threadIdx_x <= task->num_bin - 2 && !skip_sum) {
       sum_right_gradient_hessian = USE_16BIT_ACC_HIST ?
@@ -1681,13 +2148,14 @@ __device__ void FindBestSplitsDiscretizedForLeafKernelInner(
       }
     }
   }
+  }  // end single-chunk <= blockDim.x branch
   __syncthreads();
-  const uint32_t result = ReduceBestGain(local_gain, threshold_found, threadIdx_x, shared_gain_buffer, shared_bool_buffer, shared_scan_scratch.thread_index);
+  const uint32_t result = ReduceBestGain(local_gain, threshold_found, winner_key, shared_gain_buffer, shared_bool_buffer, shared_scan_scratch.thread_index);
   if (threadIdx_x == 0) {
     best_thread_index = result;
   }
   __syncthreads();
-  if (threshold_found && threadIdx_x == best_thread_index) {
+  if (threshold_found && winner_key == best_thread_index) {
     cuda_best_split_info->is_valid = true;
     cuda_best_split_info->threshold = threshold_value;
     cuda_best_split_info->gain = local_gain * task->penalty;

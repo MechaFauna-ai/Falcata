@@ -490,10 +490,8 @@ class CUDAHistogramConstructor {
       return DeviceTreeReason::kSparseLayout;
     }
     if (cuda_row_data_->NumLargeBinPartition() != 0) {
-      // A large-bin partition is one column of more than a shared partition's bins (at least 2588). On CUDA a
-      // feature group of two or more features is capped at 256 bins (FindGroups), so that column is one feature of
-      // more than 256 bins: the split finder's global-memory search (non-quantized, the per-pair fallback) or the
-      // quantized Init refusal holds as well.
+      // A large-bin partition is one column exceeding a shared partition's bin budget (>= 2588 bins),
+      // so shared-memory batched-level histogram construction cannot cover it.
       return DeviceTreeReason::kNonquantGt256Bins;
     }
     return DeviceTreeReason::kNone;
