@@ -189,46 +189,6 @@ __global__ void ReduceMinMaxChunkWarpKernel(
   }
 }
 
-template <bool CONST_HESS>
-__global__ void ReduceMinMaxIndexedKernel(
-  const data_size_t active_count,
-  const data_size_t* __restrict__ active_indices,
-  const score_t* __restrict__ input_gradients,
-  const score_t* __restrict__ input_hessians,
-  score_t* grad_min_block_buffer,
-  score_t* grad_max_block_buffer,
-  score_t* hess_min_block_buffer,
-  score_t* hess_max_block_buffer) {
-  PdlWaitForProducer();
-  PdlLaunchDependents();
-  __shared__ score_t shared_mem_buffer[WARPSIZE];
-  const data_size_t pos = static_cast<data_size_t>(threadIdx.x + blockIdx.x * blockDim.x);
-  score_t grad_max_val = kMinScore;
-  score_t grad_min_val = kMaxScore;
-  score_t hess_max_val = kMinScore;
-  score_t hess_min_val = kMaxScore;
-  if (pos < active_count) {
-    const data_size_t row = active_indices[pos];
-    grad_max_val = input_gradients[row];
-    grad_min_val = grad_max_val;
-    hess_max_val = CONST_HESS ? input_hessians[active_indices[0]] : input_hessians[row];
-    hess_min_val = hess_max_val;
-  }
-  grad_min_val = ShuffleReduceMin<score_t>(grad_min_val, shared_mem_buffer, blockDim.x);
-  __syncthreads();
-  grad_max_val = ShuffleReduceMax<score_t>(grad_max_val, shared_mem_buffer, blockDim.x);
-  __syncthreads();
-  hess_min_val = ShuffleReduceMin<score_t>(hess_min_val, shared_mem_buffer, blockDim.x);
-  __syncthreads();
-  hess_max_val = ShuffleReduceMax<score_t>(hess_max_val, shared_mem_buffer, blockDim.x);
-  if (threadIdx.x == 0) {
-    grad_min_block_buffer[blockIdx.x] = grad_min_val;
-    grad_max_block_buffer[blockIdx.x] = grad_max_val;
-    hess_min_block_buffer[blockIdx.x] = hess_min_val;
-    hess_max_block_buffer[blockIdx.x] = hess_max_val;
-  }
-}
-
 __global__ void ReduceBlockMinMaxKernel(
   const int num_blocks,
   const int grad_discretize_bins,
@@ -1015,11 +975,8 @@ void CUDAGradientDiscretizer::DiscretizeGradientsForPlaneImpl(
   }
   const bool active_subset =
       (ef_inbag_indices_ != nullptr && ef_inbag_count_ > 0 && ef_inbag_count_ < num_data);
-  const int active_reduce_blocks =
-      active_subset ? CUDABlockCount(ef_inbag_count_, CUDA_GRADIENT_DISCRETIZER_BLOCK_SIZE)
-                    : num_reduce_blocks_;
+  // All rows share one discretization scale; the active indices limit histogram and feedback work only.
   const bool use_precomputed_minmax =
-      !active_subset &&
       precomputed.grad_min != nullptr &&
       precomputed.for_gradients == input_gradients &&
       precomputed.for_hessians == input_hessians &&
@@ -1044,25 +1001,7 @@ void CUDAGradientDiscretizer::DiscretizeGradientsForPlaneImpl(
   // programmatic dependents of the kernel before each on the stream, where no device sync separates them
   const bool pdl = !device_syncs && pdl_reduce;
   if (!use_precomputed_minmax) {
-    if (active_subset) {
-      if (const_hess) {
-        LaunchLevelChainKernel(pdl_reduce, ReduceMinMaxIndexedKernel<true>,
-          dim3(active_reduce_blocks), dim3(CUDA_GRADIENT_DISCRETIZER_BLOCK_SIZE), 0, stream_,
-          ef_inbag_count_, ef_inbag_indices_, input_gradients, input_hessians,
-          grad_min_block_buffer_.RawData(),
-          grad_max_block_buffer_.RawData(),
-          hess_min_block_buffer_.RawData(),
-          hess_max_block_buffer_.RawData());
-      } else {
-        LaunchLevelChainKernel(pdl_reduce, ReduceMinMaxIndexedKernel<false>,
-          dim3(active_reduce_blocks), dim3(CUDA_GRADIENT_DISCRETIZER_BLOCK_SIZE), 0, stream_,
-          ef_inbag_count_, ef_inbag_indices_, input_gradients, input_hessians,
-          grad_min_block_buffer_.RawData(),
-          grad_max_block_buffer_.RawData(),
-          hess_min_block_buffer_.RawData(),
-          hess_max_block_buffer_.RawData());
-      }
-    } else if (chunk_warp) {
+    if (chunk_warp) {
       // one warp per chunk, eight chunks per 256-thread block
       constexpr int kChunkWarpThreads = 256;
       const int chunk_grid = (num_reduce_blocks_ * WARPSIZE + kChunkWarpThreads - 1) / kChunkWarpThreads;
@@ -1099,7 +1038,7 @@ void CUDAGradientDiscretizer::DiscretizeGradientsForPlaneImpl(
   }
   LaunchLevelChainKernel(use_precomputed_minmax ? pdl_reduce : pdl,
     ReduceBlockMinMaxKernel, dim3(1), dim3(CUDA_GRADIENT_DISCRETIZER_BLOCK_SIZE), 0, stream_,
-    active_reduce_blocks,
+    num_reduce_blocks_,
     num_grad_quant_bins_,
     reduce_in_grad_min,
     reduce_in_grad_max,
