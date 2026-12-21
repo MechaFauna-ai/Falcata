@@ -50,6 +50,7 @@ OBJECTS = \
     io/metadata.o \
     io/multi_val_dense_bin.o \
     io/multi_val_sparse_bin.o \
+    io/neural_tabular.o \
     io/parser.o \
     io/sparse_bin.o \
     io/tomek_links.o \

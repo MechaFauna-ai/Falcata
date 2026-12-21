@@ -72,6 +72,7 @@ from .imbalance import (
 )
 from .importers import from_catboost, from_xgboost
 from .isolation import IsolationForest
+from .neural_tabular import NeuralTabularModel
 from .oblique import ObliquePool
 from .rff_kernel import RFFKernelModel
 
@@ -154,6 +155,7 @@ __all__ = [
     "CatCTRPool",
     "FeaturePool",
     "IsolationForest",
+    "NeuralTabularModel",
     "ObliquePool",
     "RFFKernelModel",
     "get_pickle_format",

@@ -1,6 +1,6 @@
 # Diverse Ensembles & Pure-Tree AutoML
 
-`falcata.DiverseEnsemble` is Falcata's pure-tree, GPU-native tabular AutoML engine. Rather than orchestrating separate Python frameworks (LightGBM, XGBoost, CatBoost, scikit-learn, PyTorch) across duplicated dataset copies and multi-layer serving graphs, `DiverseEnsemble` trains a structurally diverse zoo of tree families across $K$ cross-validation folds on **one shared immutable `Dataset`**, selects a sparse non-negative subset natively in C++, prunes zero-weight families away, and compiles the surviving ensemble into **one self-contained native `Booster`** (with embedded `CatCTRPool` and `ObliquePool` transforms) ready for single-call CPU/CUDA prediction or [lossless forest compression](forest-compression.md).
+`falcata.DiverseEnsemble` is Falcata's GPU-native tabular AutoML engine. Rather than orchestrating separate Python frameworks (LightGBM, XGBoost, CatBoost, scikit-learn, PyTorch) across duplicated dataset copies and multi-layer serving graphs, `DiverseEnsemble` trains a structurally diverse zoo of tree families across $K$ cross-validation folds on **one shared immutable `Dataset`**, selects a sparse non-negative subset natively in C++, prunes zero-weight families away, and—for pure-tree raw-space selections (`fast`/`standard`/`automl` defaults, or `max` with hybrid components disabled or pruned)—compiles the surviving ensemble into **one self-contained native `Booster`** (with embedded `CatCTRPool`, `FeaturePool`, and `ObliquePool` transforms) ready for single-call CPU/CUDA prediction or [lossless forest compression](forest-compression.md). On `preset="max"` / `"tabarena"`, `DiverseEnsemble` can also blend native zero-dependency C++/CUDA TabM-mini neural and multi-scale RFF kernel candidates alongside trees.
 
 ---
 
@@ -80,14 +80,14 @@ The built-in family catalogs live in the C++ core (`FLC_EnsembleDiverseFamilies`
 | `"fast"` | 8 families (binary default) | +5 families | Quick iteration and tight training budgets (15–45 s on a single GPU). |
 | `"standard"` *(default)* | 18 families (binary default) | +13 families | Strong default accuracy/latency balance across most tabular datasets. |
 | `"automl"` | 28 families (binary default) | +17 families | Maximum pure-tree structural diversity for AutoML-grade quality. |
-| `"max"` / `"tabarena"` | 24–42+ screened -> up to 18 diverse champions | +21 screened | Maximum TabArena / AutoML accuracy via 2-stage GPU batched successive halving (`FLC_EnsembleScoreStage1OOF` + `FLC_EnsembleSelectDiverseTopK`), enabling `rff_kernel="auto"` (binary/regression) and `meta_learner="auto"` when `compression=None`, plus small-N 2-repeat CV (`N <= 2,000`, `true_repeated` when no fold-OOF encoders pin folds and `meta_learner != "gbdt_residual"`, else `seed_bagging`). |
+| `"max"` / `"tabarena"` | 24–42+ screened -> up to 18 diverse champions | +21 screened | Maximum TabArena / AutoML accuracy via 2-stage GPU batched successive halving (`FLC_EnsembleScoreStage1OOF` + `FLC_EnsembleSelectDiverseTopK`), enabling `neural_tabular="auto"` (native C++/CUDA TabM-mini BatchEnsemble MLP), `rff_kernel="auto"` v2 (binary/regression/multiclass, up to 256 numeric columns), and `meta_learner="auto"` when `compression=None`, plus small-N 2-repeat CV (`N <= 2,000`, `true_repeated` when no fold-OOF encoders pin folds and `meta_learner != "gbdt_residual"`, else `seed_bagging`). |
 
 ### Two-Stage GPU Batched Successive Halving (`preset="max"` / `"tabarena"`)
 
 On `"max"` (and its alias `"tabarena"`), `DiverseEnsemble` runs two native waves over the **same** GPU `Dataset` (feature pools and histogram bins are built once):
 
 1. **Stage 1 (Fast GPU Screening Wave):** Screens all non-linear candidates for `stage1_rounds=200` (`stage1_early_stopping=30`, `stage1_nfold=3`, automatically reusing final CV folds whenever explicit `fold_ids` or fold-OOF encoders such as `CatCTRPool` / `FeaturePool` group-by are active) and evaluates each family natively in OpenMP C++ (`FLC_EnsembleScoreStage1OOF`) using RMSE (regression), multiclass logloss, `1 - PR-AUC` (for PR-AUC selectors), or `1 - ROC-AUC` (for binary selectors, invariant to margin shifts/scales).
-2. **Stage 2 (Diverse Promotion & Full Convergence):** Native C++ `FLC_EnsembleSelectDiverseTopK` excludes non-finite failures, preserves the overall top `floor(stage2_top_k / 2)` finite families, makes best-effort archetype-champion passes (ordered by champion loss across GBDT, Extra-Trees GBDT, Oblivious, DART, RF/ERT, Oblique, Imbalanced ASL/LDAM/Focal/RUS/ROS, and Sparse-pruned, subject to remaining capacity), and promotes up to `stage2_top_k=18` champions to full convergence alongside `linear_tree`, skewed-target, `rff_kernel="auto"`, and CV-gated `meta_learner="auto"`.
+2. **Stage 2 (Diverse Promotion & Full Convergence):** Native C++ `FLC_EnsembleSelectDiverseTopK` excludes non-finite failures, preserves the overall top `floor(stage2_top_k / 2)` finite families, makes best-effort archetype-champion passes (ordered by champion loss across GBDT, Extra-Trees GBDT, Oblivious, DART, RF/ERT, Oblique, Imbalanced ASL/LDAM/Focal/RUS/ROS, and Sparse-pruned, subject to remaining capacity), and promotes up to `stage2_top_k=18` champions to full convergence alongside `linear_tree`, skewed-target, `rff_kernel="auto"`, `neural_tabular="auto"`, and CV-gated `meta_learner="auto"`.
 
 ```python
 ens = flc.DiverseEnsemble(
@@ -101,7 +101,7 @@ ens = flc.DiverseEnsemble(
 print(ens.stage1_n_candidates_, "->", ens.stage2_n_promoted_, "promoted")
 ```
 
-Set `successive_halving=False` to train every `"max"` family directly at full budget; to guarantee pure-tree single-`Booster` export via `to_booster()`, use a raw-space selector and set `include_linear_trees=False, skewed_target=False, rff_kernel=False, meta_learner="linear"`.
+Set `successive_halving=False` to train every `"max"` family directly at full budget; to guarantee pure-tree single-`Booster` export via `to_booster()`, use a raw-space selector and set `include_linear_trees=False, skewed_target=False, rff_kernel=False, neural_tabular=False, meta_learner="linear"`.
 
 The zoo spans genuinely distinct tree inductive biases natively inside Falcata:
 
@@ -284,15 +284,44 @@ When activated (`ens.l2_applied_ == True`), `ens.predict(X)` evaluates `ens.l1_s
 
 ---
 
-## Native Multi-Scale RFF Kernel Candidate & Multiclass Temperature Calibration
+## Native TabM-mini Neural Tabular Model, RFF Kernel v2 & Multiclass Temperature Calibration
 
-### Multi-Scale Random Fourier Feature Kernel (`rff_kernel` / `RFFKernelModel`)
+### Native C++/CUDA TabM-mini BatchEnsemble MLP (`neural_tabular` / `NeuralTabularModel`)
 
-Axis-aligned trees can struggle on smooth continuous physics or engineering functions where kernel methods excel. Falcata provides a native OpenMP C++ multi-scale Random Fourier Feature kernel model (`FLC_RFFKernelFitCV` / `FLC_RFFKernelPredict`, wrapped by `flc.RFFKernelModel`) that standardizes numeric features (clipping test-time outliers to `[-6, +6]` and mapping non-finite values to `0`) and builds `[1, x_std, sqrt(2 / K) * cos(W x_std + b)]` across three RBF bandwidth scales `{0.25, 1.0, 4.0} / D_active`:
+Smooth tabular problems and high-order continuous/categorical interactions benefit from blending trees with a genuinely neural inductive bias. Falcata includes a zero-dependency native C++/CUDA **TabM-mini Periodic-Embedding BatchEnsemble MLP** (`FLC_NeuralTabularFitCV` / `FLC_NeuralTabularPredict` / `FLC_NeuralTabularToBytes`, wrapped by `flc.NeuralTabularModel`) — **no PyTorch, no cuBLAS, no external runtime dependencies**:
+
+- **Architecture:** Leak-free per-fold 64-knot RankGauss numeric preprocessing + missingness indicators + learnable Periodic Sinusoidal Embeddings (PLR) + learned categorical embeddings (vocab `<= 128`, with code `0` reserved for missing/rare/OOV levels) feeding a `K`-member BatchEnsemble MLP (`K=8` default; shared hidden weights with per-member rank-1 scaling vectors, RMSNorm + SiLU + Dropout in `[0.0, 0.5]` + 2 residual blocks, independent per-member output heads, and independent per-member TabM losses trained with AdamW + cosine decay + early stopping on the held-out fold validation loss).
+- **Pure CUDA + OpenMP CPU inference parity:** Trains natively on GPU via custom shared-memory tiled FP32 SGEMM and fused TabM-mini CUDA kernels on an isolated non-blocking stream (typically 1–3 s per 5–8-fold CV fit on RTX-class GPUs). On identical fitted weights, CPU and CUDA forward inference match closely (verified within `1e-4` in tests; typically `< 1e-6` on standard scales; tiny batches `< 256` rows automatically route to CPU to avoid per-fold GPU transfer overhead). Note that GPU backward passes use floating-point `atomicAdd` reductions, so repeated CUDA fits can differ slightly in low-order bits, and per-fold early stopping inspects the held-out fold labels to pick the best epoch (analogous to early-stopped GBDTs).
+- **Tasks & `DiverseEnsemble` integration:** Supports `regression`, `binary`, and `multiclass` (up to `32` classes in `"auto"` mode, `64` explicit). Defaults to `False` on `"fast"`/`"standard"`/`"automl"` (and whenever `compression` is set) to preserve pure-tree `to_booster()` export, and defaults to `"auto"` on `"max"`/`"tabarena"` when `compression=None` (excluding `preset="fast"` and custom `specs=`, gated to `1 <= n_features <= 500`, `40 <= n_rows <= 100_000` on CUDA/GPU and `1 <= n_features <= 40`, `40 <= n_rows <= 3_000` on CPU). Pass `neural_tabular=True` to opt in unconditionally on any preset or custom `specs=` (tuned via `neural_k=8`, `neural_hidden_dim=0` auto, `neural_max_epochs=120`; averages across repeats under `true_repeated` CV); the CV selector blends `tabm_neural` alongside tree families and prunes it (`ens.neural_weight_ == 0.0`) whenever trees dominate.
+
+```python
+# Standalone C++/CUDA TabM-mini neural model
+nn = flc.NeuralTabularModel(
+    task="multiclass",
+    num_class=4,
+    k_members=8,
+    device_type="cuda",
+).fit_cv(X_num_train, X_cat_train, y_train, fold_ids)
+probs = nn.predict(X_num_test, X_cat_test)
+
+# Or blended natively inside DiverseEnsemble
+ens = flc.DiverseEnsemble(
+    task="binary",
+    preset="standard",
+    neural_tabular=True,      # or "auto" (default on preset="max" / "tabarena")
+    neural_k=8,
+    device_type="cuda",
+).fit(X_train, y_train)
+```
+
+### Multi-Scale Random Fourier Feature Kernel v2 (`rff_kernel` / `RFFKernelModel`)
+
+Axis-aligned trees can struggle on smooth continuous physics or engineering functions where kernel methods excel. Falcata provides a native OpenMP C++ multi-scale Random Fourier Feature kernel model (`FLC_RFFKernelFitCV` / `FLC_RFFKernelFitCVMulticlass` / `FLC_RFFKernelPredict` / `FLC_RFFKernelPredictMulticlass`, wrapped by `flc.RFFKernelModel`) that standardizes numeric features (clipping test-time outliers to `[-6, +6]` and mapping non-finite values to `0`) and builds `[1, x_std, sqrt(2 / K) * cos(W x_std + b)]` across three RBF bandwidth scales `{0.25, 1.0, 4.0} / D_active`:
 
 - **Regression (`task="regression"`):** Exact fold-complement Cholesky Kernel Ridge over an 8-point log-spaced L2 grid.
 - **Binary (`task="binary"`):** Damped Newton-Cholesky (IRLS) Kernel Logistic Regression with warm-start continuation across L2 strengths.
-- **`DiverseEnsemble` integration:** Defaults to `False` on `"fast"`/`"standard"`/`"automl"` (and on `"multiclass"` or when `compression` is set) to preserve pure-tree `to_booster()` export, and defaults to `"auto"` on `"max"`/`"tabarena"` for uncompressed binary/regression tables (`2 <= D_num <= 64`, `na_rate < 0.30`). Pass `rff_kernel=True` or `"auto"` on any binary/regression preset to opt in; the CV selector blends `rff_kernel` alongside tree families and prunes it (`ens.rff_weight_ == 0.0`) whenever trees dominate.
+- **Multiclass (`task="multiclass"`):** Böhning's (1992) Quadratic Majorization-Minimization multiclass multinomial logistic regression (using the exact `0.5` spectral upper bound on the zero-sum centered class subspace with one shared `P x P` Cholesky factorization per L2 strength for monotonically non-increasing regularized multiclass cross-entropy, warm-started across the L2 grid, supporting up to `16` classes in `"auto"` mode and `64` explicit).
+- **`DiverseEnsemble` integration:** Defaults to `False` on `"fast"`/`"standard"`/`"automl"` (and when `compression` is set) to preserve pure-tree `to_booster()` export, and defaults to `"auto"` on `"max"`/`"tabarena"` for uncompressed binary, regression, and multiclass (`<= 16` classes) tables (excluding `preset="fast"` and custom `specs=`, gated to `2 <= D_num <= 256`, `na_rate < 0.30`, `50 <= n_rows <= 25_000` for classification or `50_000` for regression; automatically capping `rff_n_features` at `128` on wide `D_num > 64` or `n_rows > 10_000` classification tables). Pass `rff_kernel=True` to opt in unconditionally on any preset or custom `specs=`; the CV selector blends `rff_kernel` alongside tree families and prunes it (`ens.rff_weight_ == 0.0`) whenever trees dominate.
 
 ```python
 ens = flc.DiverseEnsemble(
@@ -308,13 +337,13 @@ ens = flc.DiverseEnsemble(
 For `task="multiclass"`, `DiverseEnsemble` defaults to `multiclass_temperature="auto"` (native C++ `FLC_SelectMulticlassEnsembleWeightsCVCalibrated` / `FLC_FitMulticlassTemperatureCV`). After selecting non-negative family weights and centered class intercepts, Falcata evaluates the out-of-fold ensemble logits from the per-fold selector weights at the chosen `alpha` and fits a strictly convex 1-D Newton scalar temperature `T in [0.25, 4.0]` (`z_cal = z / T`) across the same CV fold partition.
 
 - Only activates (`ens.multiclass_temperature_applied_ == True`) when CV multiclass logloss improves over `T = 1.0` (`>= 1e-4` relative for `"auto"`, `> 0` for `True`).
-- Folds `1 / T` directly into the compiled family weights and class intercepts — **zero format change**, so `to_booster()` still exports **one flat native multiclass `Booster`** (note: for `nn_logistic_simplex`, the compiled weights then sum to `1 / T`). Set `multiclass_temperature=False` to disable.
+- Folds `1 / T` directly into the compiled family weights and class intercepts — **zero format change**, so pure-tree selections still export **one flat native multiclass `Booster`** via `to_booster()` (and hybrid `rff_kernel`/`neural_tabular` selections apply the exact same calibrated weights without double-scaling; note that for `nn_logistic_simplex`, the compiled weights sum to `1 / T`). Set `multiclass_temperature=False` to disable.
 
 ---
 
 ## Exporting & Lossless Compression Handoff
 
-Any pure-tree raw-space `DiverseEnsemble` (with `meta_learner="linear"`, no active `linear_tree`/`log1p`/`rff_kernel` hybrid components) exports directly to a single native `Booster` and plugs straight into `falcata.compress`:
+Any pure-tree raw-space `DiverseEnsemble` (with `meta_learner="linear"`, no active `linear_tree`/`log1p`/`rff_kernel`/`neural_tabular` hybrid components) exports directly to a single native `Booster` and plugs straight into `falcata.compress`:
 
 ```python
 # Option 1: Compress automatically at the end of fit()

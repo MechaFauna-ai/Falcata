@@ -57,6 +57,7 @@
 #include "compressor/lossless_encoding.hpp"
 #include "compressor/quickscorer.hpp"
 #include "io/cv_folds.hpp"
+#include "io/neural_tabular.hpp"
 #include "io/rff_kernel.hpp"
 #ifdef USE_CUDA
 #include "treelearner/cuda/cuda_ensemble_trainer.hpp"
@@ -4007,6 +4008,207 @@ int FLC_RFFKernelPredict(
   API_BEGIN();
   Falcata::RFFKernelPredict(
       X, n_rows, n_cols, n_rff, mu, inv_sd, W, b, weights, num_threads, out_preds);
+  API_END();
+}
+
+int FLC_RFFKernelFitCVMulticlass(
+    const float* X,
+    int64_t n_rows,
+    int32_t n_cols,
+    const double* y,
+    const double* sample_weight,
+    const int32_t* fold_ids,
+    int32_t num_classes,
+    int32_t n_rff,
+    uint64_t seed,
+    int32_t n_lambdas,
+    const double* lambdas,
+    int32_t max_iter,
+    int32_t num_threads,
+    double* out_mu,
+    double* out_inv_sd,
+    double* out_W,
+    double* out_b,
+    double* out_weights,
+    double* out_oof,
+    double* out_best_lambda,
+    double* out_cv_loss) {
+  API_BEGIN();
+  Falcata::RFFKernelFitCVMulticlass(
+      X, n_rows, n_cols, y, sample_weight, fold_ids, num_classes, n_rff, seed,
+      n_lambdas, lambdas, max_iter, num_threads,
+      out_mu, out_inv_sd, out_W, out_b, out_weights, out_oof,
+      out_best_lambda, out_cv_loss);
+  API_END();
+}
+
+int FLC_RFFKernelPredictMulticlass(
+    const float* X,
+    int64_t n_rows,
+    int32_t n_cols,
+    int32_t num_classes,
+    int32_t n_rff,
+    const double* mu,
+    const double* inv_sd,
+    const double* W,
+    const double* b,
+    const double* weights,
+    int32_t num_threads,
+    double* out_preds) {
+  API_BEGIN();
+  Falcata::RFFKernelPredictMulticlass(
+      X, n_rows, n_cols, num_classes, n_rff, mu, inv_sd, W, b, weights, num_threads, out_preds);
+  API_END();
+}
+
+int FLC_NeuralTabularFitCV(
+    const float* X_num,
+    int64_t n_rows,
+    int32_t n_num,
+    const int32_t* X_cat,
+    int32_t n_cat,
+    const double* y,
+    const int32_t* fold_ids,
+    int32_t task,
+    int32_t num_classes,
+    int32_t k_members,
+    int32_t hidden_dim,
+    int32_t max_epochs,
+    int32_t patience,
+    float learning_rate,
+    float weight_decay,
+    float dropout,
+    uint64_t seed,
+    int32_t use_cuda,
+    int32_t num_threads,
+    double* out_oof,
+    double* out_cv_loss,
+    NeuralTabularHandle* out_handle) {
+  API_BEGIN();
+  CHECK_NOTNULL(out_handle);
+  *out_handle = nullptr;
+  Falcata::NeuralTabularTrainConfig cfg;
+  cfg.task = task;
+  cfg.num_classes = num_classes;
+  cfg.k_members = k_members;
+  cfg.hidden_dim = hidden_dim;
+  cfg.max_epochs = max_epochs;
+  cfg.patience = patience;
+  cfg.learning_rate = learning_rate;
+  cfg.weight_decay = weight_decay;
+  cfg.dropout = dropout;
+  cfg.seed = seed;
+  cfg.use_cuda = use_cuda;
+  cfg.num_threads = num_threads;
+  std::unique_ptr<Falcata::NeuralTabularModelData> model;
+  Falcata::FitNeuralTabularCV(X_num, n_rows, n_num, X_cat, n_cat, y, fold_ids, cfg, out_oof, out_cv_loss, &model);
+  *out_handle = reinterpret_cast<NeuralTabularHandle>(model.release());
+  API_END();
+}
+
+int FLC_NeuralTabularPredict(
+    NeuralTabularHandle handle,
+    const float* X_num,
+    int64_t n_rows,
+    int32_t n_num,
+    const int32_t* X_cat,
+    int32_t n_cat,
+    int32_t use_cuda,
+    int32_t num_threads,
+    double* out_preds) {
+  API_BEGIN();
+  CHECK_NOTNULL(handle);
+  const auto* model = reinterpret_cast<const Falcata::NeuralTabularModelData*>(handle);
+  Falcata::PredictNeuralTabular(*model, X_num, n_rows, n_num, X_cat, n_cat, use_cuda, num_threads, -1, out_preds);
+  API_END();
+}
+
+int FLC_NeuralTabularPredictEx(
+    NeuralTabularHandle handle,
+    const float* X_num,
+    int64_t n_rows,
+    int32_t n_num,
+    const int32_t* X_cat,
+    int32_t n_cat,
+    int32_t use_cuda,
+    int32_t num_threads,
+    int64_t out_preds_len,
+    double* out_preds) {
+  API_BEGIN();
+  CHECK_NOTNULL(handle);
+  if (out_preds_len < 0) {
+    Falcata::Log::Fatal("FLC_NeuralTabularPredictEx: out_preds_len must be >= 0");
+  }
+  const auto* model = reinterpret_cast<const Falcata::NeuralTabularModelData*>(handle);
+  Falcata::PredictNeuralTabular(
+      *model, X_num, n_rows, n_num, X_cat, n_cat, use_cuda, num_threads, out_preds_len, out_preds);
+  API_END();
+}
+
+int FLC_NeuralTabularGetInfo(
+    NeuralTabularHandle handle,
+    int32_t* out_task,
+    int32_t* out_num_classes,
+    int32_t* out_n_num,
+    int32_t* out_n_cat,
+    int32_t* out_k_members,
+    int32_t* out_hidden_dim,
+    int32_t* out_n_folds,
+    double* out_cv_loss) {
+  API_BEGIN();
+  CHECK_NOTNULL(handle);
+  const auto* model = reinterpret_cast<const Falcata::NeuralTabularModelData*>(handle);
+  model->Validate();
+  if (out_task != nullptr) *out_task = model->task;
+  if (out_num_classes != nullptr) *out_num_classes = model->num_classes;
+  if (out_n_num != nullptr) *out_n_num = model->n_num;
+  if (out_n_cat != nullptr) *out_n_cat = model->n_cat;
+  if (out_k_members != nullptr) *out_k_members = model->k_members;
+  if (out_hidden_dim != nullptr) *out_hidden_dim = model->hidden_dim;
+  if (out_n_folds != nullptr) *out_n_folds = static_cast<int32_t>(model->folds.size());
+  if (out_cv_loss != nullptr) *out_cv_loss = model->cv_loss;
+  API_END();
+}
+
+int FLC_NeuralTabularToBytes(
+    NeuralTabularHandle handle,
+    int64_t buffer_len,
+    int64_t* out_len,
+    uint8_t* out_buf) {
+  API_BEGIN();
+  CHECK_NOTNULL(handle);
+  CHECK_NOTNULL(out_len);
+  const auto* model = reinterpret_cast<const Falcata::NeuralTabularModelData*>(handle);
+  const std::vector<uint8_t> bytes = model->ToBytes();
+  const int64_t req = static_cast<int64_t>(bytes.size());
+  *out_len = req;
+  if (out_buf != nullptr) {
+    if (buffer_len < req) {
+      Falcata::Log::Fatal("FLC_NeuralTabularToBytes: buffer_len (%" PRId64 ") is smaller than required size (%" PRId64 ")",
+                          buffer_len, req);
+    }
+    if (req > 0) {
+      std::memcpy(out_buf, bytes.data(), static_cast<size_t>(req));
+    }
+  }
+  API_END();
+}
+
+int FLC_NeuralTabularFromBytes(
+    const uint8_t* data,
+    int64_t len,
+    NeuralTabularHandle* out_handle) {
+  API_BEGIN();
+  CHECK_NOTNULL(out_handle);
+  *out_handle = nullptr;
+  auto model = Falcata::NeuralTabularModelData::FromBytes(data, len);
+  *out_handle = reinterpret_cast<NeuralTabularHandle>(model.release());
+  API_END();
+}
+
+int FLC_NeuralTabularFree(NeuralTabularHandle handle) {
+  API_BEGIN();
+  delete reinterpret_cast<Falcata::NeuralTabularModelData*>(handle);
   API_END();
 }
 
