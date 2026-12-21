@@ -13,6 +13,7 @@
 
 #include "c_api_booster_internal.hpp"
 #include "c_api_internal.hpp"
+#include "io/datetime_parser.hpp"
 #include "io/feature_pool_transform.hpp"
 
 using Falcata::FLC_APIHandleException;
@@ -83,6 +84,75 @@ int FLC_FeaturePoolGetInfo(FeaturePoolHandle pool_handle,
   if (out_num_generated_features != nullptr) *out_num_generated_features = pool->num_generated_features;
   if (out_num_interactions != nullptr) *out_num_interactions = pool->num_interactions;
   if (out_num_groupby != nullptr) *out_num_groupby = pool->num_groupby;
+  API_END();
+}
+
+int FLC_FeaturePoolFitTransformV3(const void* data,
+                                  int data_type,
+                                  int64_t nrow,
+                                  int32_t ncol,
+                                  int is_row_major,
+                                  const int32_t* num_cols,
+                                  int32_t num_num_cols,
+                                  const int32_t* cat_cols,
+                                  int32_t num_cat_cols,
+                                  const double* y,
+                                  int32_t num_classes,
+                                  const uint8_t* fold_ids,
+                                  int32_t max_interactions,
+                                  int32_t max_groupby_pairs,
+                                  double groupby_prior,
+                                  double min_interaction_gain,
+                                  int32_t max_freq_cols,
+                                  int enable_row_stats,
+                                  int enable_low_card_int_groupby,
+                                  int num_threads,
+                                  int out_dtype,
+                                  int copy_orig,
+                                  void* out_buf,
+                                  int64_t out_buf_len,
+                                  int32_t* out_num_cols,
+                                  FeaturePoolHandle* out_pool) {
+  API_BEGIN();
+  CHECK_NOTNULL(out_pool);
+  *out_pool = nullptr;
+  std::unique_ptr<Falcata::EmbeddedFeaturePool> pool;
+  Falcata::FitFeaturePoolAndTransformV3(
+      data, data_type, nrow, ncol, is_row_major, num_cols, num_num_cols, cat_cols, num_cat_cols,
+      y, num_classes, fold_ids, max_interactions, max_groupby_pairs, groupby_prior, min_interaction_gain,
+      max_freq_cols, enable_row_stats, enable_low_card_int_groupby,
+      num_threads, out_dtype, copy_orig, out_buf, out_buf_len, out_num_cols, &pool);
+  *out_pool = reinterpret_cast<FeaturePoolHandle>(pool.release());
+  API_END();
+}
+
+int FLC_FeaturePoolGetInfoV3(FeaturePoolHandle pool_handle,
+                             int32_t* out_num_input_features,
+                             int32_t* out_num_generated_features,
+                             int32_t* out_num_interactions,
+                             int32_t* out_num_groupby,
+                             int32_t* out_num_freq,
+                             int32_t* out_num_row_stats) {
+  API_BEGIN();
+  CHECK_NOTNULL(pool_handle);
+  const auto* pool = reinterpret_cast<const Falcata::EmbeddedFeaturePool*>(pool_handle);
+  if (out_num_input_features != nullptr) *out_num_input_features = pool->num_input_features;
+  if (out_num_generated_features != nullptr) *out_num_generated_features = pool->num_generated_features;
+  if (out_num_interactions != nullptr) *out_num_interactions = pool->num_interactions;
+  if (out_num_groupby != nullptr) *out_num_groupby = pool->num_groupby;
+  if (out_num_freq != nullptr) *out_num_freq = pool->num_freq;
+  if (out_num_row_stats != nullptr) *out_num_row_stats = pool->num_row_stats;
+  API_END();
+}
+
+int FLC_ParseDatetimeStrings(const char* const* strings,
+                             int64_t n_rows,
+                             int32_t format_hint,
+                             int32_t* out_detected_format,
+                             double* out_features,
+                             int64_t out_len) {
+  API_BEGIN();
+  Falcata::ParseDatetimeStringsColumn(strings, n_rows, format_hint, out_detected_format, out_features, out_len);
   API_END();
 }
 

@@ -30,6 +30,9 @@ class CUDADeviceFeaturePool {
   int32_t num_interactions() const { return num_interactions_; }
   int32_t num_groupby() const { return num_groupby_; }
   int32_t gb_features_per_spec() const { return gb_features_per_spec_; }
+  int32_t num_freq() const { return num_freq_; }
+  int32_t num_row_bin_cols() const { return num_row_bin_cols_; }
+  int32_t num_row_num_cols() const { return num_row_num_cols_; }
   double groupby_prior() const { return groupby_prior_; }
   int64_t Bytes() const { return static_cast<int64_t>(device_buf_.Size()); }
 
@@ -46,6 +49,15 @@ class CUDADeviceFeaturePool {
   const double* d_gb_table_std() const { return d_gb_table_std_; }
   const int64_t* d_gb_bin_offsets() const { return d_gb_bin_offsets_; }
   const double* d_gb_bin_edges() const { return d_gb_bin_edges_; }
+  const int32_t* d_freq_col() const { return d_freq_col_; }
+  const int64_t* d_freq_offsets() const { return d_freq_offsets_; }
+  const uint32_t* d_freq_keys() const { return d_freq_keys_; }
+  const double* d_freq_vals() const { return d_freq_vals_; }
+  const int32_t* d_row_bin_cols() const { return d_row_bin_cols_; }
+  const double* d_row_bin_idf() const { return d_row_bin_idf_; }
+  const int32_t* d_row_num_cols() const { return d_row_num_cols_; }
+  const double* d_row_num_mean() const { return d_row_num_mean_; }
+  const double* d_row_num_inv_std() const { return d_row_num_inv_std_; }
 
  private:
   int device_id_ = -1;
@@ -54,6 +66,9 @@ class CUDADeviceFeaturePool {
   int32_t num_interactions_ = 0;
   int32_t num_groupby_ = 0;
   int32_t gb_features_per_spec_ = EmbeddedFeaturePool::kGroupByFeaturesV2;
+  int32_t num_freq_ = 0;
+  int32_t num_row_bin_cols_ = 0;
+  int32_t num_row_num_cols_ = 0;
   double groupby_prior_ = 5.0;
   CUDAVector<uint8_t> device_buf_;
   const int32_t* d_inter_col0_ = nullptr;
@@ -69,6 +84,15 @@ class CUDADeviceFeaturePool {
   const double* d_gb_table_std_ = nullptr;
   const int64_t* d_gb_bin_offsets_ = nullptr;
   const double* d_gb_bin_edges_ = nullptr;
+  const int32_t* d_freq_col_ = nullptr;
+  const int64_t* d_freq_offsets_ = nullptr;
+  const uint32_t* d_freq_keys_ = nullptr;
+  const double* d_freq_vals_ = nullptr;
+  const int32_t* d_row_bin_cols_ = nullptr;
+  const double* d_row_bin_idf_ = nullptr;
+  const int32_t* d_row_num_cols_ = nullptr;
+  const double* d_row_num_mean_ = nullptr;
+  const double* d_row_num_inv_std_ = nullptr;
 };
 
 /*!
