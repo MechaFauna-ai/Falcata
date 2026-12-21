@@ -1334,6 +1334,7 @@ if(BUILD_CPP_TEST)
       tests/cpp_tests/test_predict_mat_fast.cpp
       tests/cpp_tests/test_predict_auto_route.cpp
       tests/cpp_tests/test_predictor_threads.cpp
+      tests/cpp_tests/test_quadrature_treeshap.cpp
       tests/cpp_tests/test_quantized_index.cpp
       tests/cpp_tests/test_random.cpp
       tests/cpp_tests/test_owned_model_dump.cpp

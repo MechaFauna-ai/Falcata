@@ -282,8 +282,10 @@ class Tree {
   inline int PredictLeafIndexByMap(const std::unordered_map<int, double>& feature_values) const;
 
   inline void PredictContrib(const double* feature_values, int num_features, double* output);
+  inline void PredictContribClassic(const double* feature_values, int num_features, double* output);
   inline void PredictContribByMap(const std::unordered_map<int, double>& feature_values,
                                   int num_features, std::unordered_map<int, double>* output);
+  inline void PredictInteractions(const double* feature_values, int num_features, double* output);
 
   /*! \brief Get Number of leaves*/
   inline int num_leaves() const { return num_leaves_; }
@@ -791,6 +793,12 @@ class Tree {
     PathElement(int i, double z, double o, double w) : feature_index(i), zero_fraction(z), one_fraction(o), pweight(w) {}
   };
 
+  /*! \brief Quadrature-TreeSHAP (Gauss-Legendre, arXiv:2605.04497) for O(L*n) SHAP values and O(L*D*n) interactions */
+  void TreeSHAPQuadrature(const double* feature_values, double* phi) const;
+  void TreeSHAPQuadratureByMap(const std::unordered_map<int, double>& feature_values,
+                               std::unordered_map<int, double>* phi) const;
+  void TreeSHAPInteractionsQuadrature(const double* feature_values, int num_features, double* interactions) const;
+
   /*! \brief Polynomial time algorithm for SHAP values (arXiv:1706.06060)*/
   void TreeSHAP(const double *feature_values, double *phi,
                 int node, int unique_depth,
@@ -914,6 +922,13 @@ class Tree {
       fn(unique_path_data.data());
     }
   }
+
+  template <int NQuad, bool HasCat, bool Interactions>
+  void TreeSHAPQuadDenseImpl(const double* feature_values, int num_features, double* out) const;
+
+  template <int NQuad, bool HasCat>
+  void TreeSHAPQuadByMapImpl(const std::unordered_map<int, double>& feature_values,
+                             std::unordered_map<int, double>* phi) const;
 
   template <bool HasCat>
   void TreeSHAPImpl(const double* feature_values, double* phi,
@@ -1099,6 +1114,17 @@ inline void Tree::PredictContrib(const double* feature_values, int num_features,
     Log::Fatal("Predicting SHAP feature contributions is not implemented for oblique trees.");
   }
   output[num_features] += ExpectedValue();
+  if (num_leaves_ > 1) {
+    CHECK_GE(max_depth_, 0);
+    TreeSHAPQuadrature(feature_values, output);
+  }
+}
+
+inline void Tree::PredictContribClassic(const double* feature_values, int num_features, double* output) {
+  if (num_oblique_ > 0) {
+    Log::Fatal("Predicting SHAP feature contributions is not implemented for oblique trees.");
+  }
+  output[num_features] += ExpectedValue();
   // Run the recursion with stack scratch for typical depths (<=30) or bounded TLS scratch for deep trees
   if (num_leaves_ > 1) {
     CHECK_GE(max_depth_, 0);
@@ -1114,12 +1140,26 @@ inline void Tree::PredictContribByMap(const std::unordered_map<int, double>& fea
     Log::Fatal("Predicting SHAP feature contributions is not implemented for oblique trees.");
   }
   (*output)[num_features] += ExpectedValue();
-  // Run the recursion with stack scratch for typical depths (<=30) or bounded TLS scratch for deep trees
   if (num_leaves_ > 1) {
     CHECK_GE(max_depth_, 0);
-    WithShapPathScratch(max_depth_, [&](PathElement* scratch) {
-      TreeSHAPByMap(feature_values, output, 0, 0, scratch, 1, 1, -1);
-    });
+    TreeSHAPQuadratureByMap(feature_values, output);
+  }
+}
+
+inline void Tree::PredictInteractions(const double* feature_values, int num_features, double* output) {
+  if (num_oblique_ > 0) {
+    Log::Fatal("Predicting SHAP interaction values is not implemented for oblique trees.");
+  }
+  CHECK_GE(num_features, 0);
+  const size_t stride = static_cast<size_t>(num_features) + 1u;
+  output[static_cast<size_t>(num_features) * stride + static_cast<size_t>(num_features)] += ExpectedValue();
+  if (num_leaves_ > 1) {
+    CHECK_GE(max_depth_, 0);
+    for (int i = 0; i < num_leaves_ - 1; ++i) {
+      CHECK_GE(split_feature_[i], 0);
+      CHECK_LT(split_feature_[i], num_features);
+    }
+    TreeSHAPInteractionsQuadrature(feature_values, num_features, output);
   }
 }
 

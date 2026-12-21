@@ -867,6 +867,32 @@ class FALCATA_EXPORT Boosting {
     Log::Fatal("Clone is not implemented for this boosting type");
     return nullptr;
   }
+
+  /*!
+  * \brief 64-bit count of prediction outputs per row (supports quadratic SHAP interaction width).
+  */
+  virtual int64_t NumPredictOneRow64(int start_iteration, int num_iteration, bool is_pred_leaf,
+                                     bool is_pred_contrib, bool is_pred_interactions = false) const {
+    if (is_pred_interactions) {
+      Log::Fatal("PredictInteractions is not implemented for this boosting type");
+    }
+    return static_cast<int64_t>(NumPredictOneRow(start_iteration, num_iteration, is_pred_leaf, is_pred_contrib));
+  }
+
+  /*!
+  * \brief Pairwise SHAP interaction values for one record: num_tree_per_iteration * (F + 1) * (F + 1).
+  */
+  virtual void PredictInteractions(const double* /*features*/, double* /*output*/) const {
+    Log::Fatal("PredictInteractions is not implemented for this boosting type");
+  }
+
+  /*!
+  * \brief Pairwise SHAP interaction values over an explicit iteration range.
+  */
+  virtual void PredictInteractionsInRange(const double* /*features*/, double* /*output*/,
+                                          const PredictRange& /*range*/) const {
+    Log::Fatal("PredictInteractionsInRange is not implemented for this boosting type");
+  }
 };
 
 class GBDTBase : public Boosting {

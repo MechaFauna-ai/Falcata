@@ -12,6 +12,10 @@ template void LaunchPredictContribKernel<double, double>(const DeviceForestView<
                                                          int, int, int, int, const ContribPlan&, double*, void*,
                                                          cudaStream_t);
 
+template void LaunchPredictInteractionsKernel<double, double>(const DeviceForestView<double>&,
+                                                              const DeviceRows<double>&, int, int, int, int,
+                                                              const ContribPlan&, double*, void*, cudaStream_t);
+
 }  // namespace Falcata
 
 #endif  // USE_CUDA

@@ -4,6 +4,7 @@
  */
 #include "cuda_predictor.hpp"
 #include "cuda_predictor_common.cuh"
+#include <Falcata/utils/quadrature_shap.h>
 #include "../../objective/multi_quantile_math.hpp"
 #include "../../objective/rmse_with_uncertainty_math.hpp"
 
@@ -584,9 +585,11 @@ size_t LeafSharedBytes(const LeafPlan& plan, size_t input_elem) {
 }
 
 size_t ContribScratchWarpBytes(int max_depth) {
-  const int64_t path_len = static_cast<int64_t>(max_depth + 1) * (max_depth + 2) / 2;
-  const int64_t stack_len = static_cast<int64_t>(max_depth) + 1;
-  return static_cast<size_t>(32) * (20 * static_cast<size_t>(path_len) + 28 * static_cast<size_t>(stack_len));
+  const int subwarp = QuadSHAP::SelectQuadOrder(max_depth);
+  const size_t stack_len = static_cast<size_t>(std::max(0, max_depth)) + 2u;
+  // Per-row scratch: stack_len * (56B scalar frame + 24B * subwarp lane vectors), rounded to 16B.
+  const size_t per_row = AlignUp16(stack_len * (56u + 24u * static_cast<size_t>(subwarp)));
+  return static_cast<size_t>(32) * per_row;
 }
 
 template <typename TIn, typename TThr>

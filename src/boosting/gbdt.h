@@ -17,9 +17,11 @@
 #include <string>
 #include <algorithm>
 #include <atomic>
+#include <cinttypes>
 #include <cstdio>
 #include <deque>
 #include <fstream>
+#include <limits>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -410,19 +412,43 @@ class GBDT : public GBDTBase {
   * \return number of prediction
   */
   inline int NumPredictOneRow(int start_iteration, int num_iteration, bool is_pred_leaf, bool is_pred_contrib) const override {
-    int num_pred_in_one_row = num_class_;
+    return static_cast<int>(NumPredictOneRow64(start_iteration, num_iteration, is_pred_leaf, is_pred_contrib, false));
+  }
+
+  inline int64_t NumPredictOneRow64(int start_iteration, int num_iteration, bool is_pred_leaf,
+                                     bool is_pred_contrib, bool is_pred_interactions = false) const override {
+    int64_t num_pred_in_one_row = num_class_;
     if (is_pred_leaf) {
       num_pred_in_one_row = num_tree_per_iteration_;
       int max_iteration = GetCurrentIteration();
       start_iteration = std::max(start_iteration, 0);
       start_iteration = std::min(start_iteration, max_iteration);
       if (num_iteration > 0) {
-        num_pred_in_one_row *= static_cast<int>(std::min(max_iteration - start_iteration, num_iteration));
+        num_pred_in_one_row *= static_cast<int64_t>(std::min(max_iteration - start_iteration, num_iteration));
       } else {
-        num_pred_in_one_row *= (max_iteration - start_iteration);
+        num_pred_in_one_row *= static_cast<int64_t>(max_iteration - start_iteration);
+      }
+    } else if (is_pred_interactions) {
+      const int64_t f1 = static_cast<int64_t>(max_feature_idx_) + 2LL;
+      if (f1 > 0 && f1 > std::numeric_limits<int64_t>::max() / f1) {
+        Log::Fatal("SHAP interaction matrix size overflow for %" PRId64 " features", f1 - 1);
+      }
+      const int64_t mat = f1 * f1;
+      const int64_t k = static_cast<int64_t>(num_tree_per_iteration_);
+      if (k > 0 && mat > std::numeric_limits<int64_t>::max() / k) {
+        Log::Fatal("SHAP interaction output width overflow (%" PRId64 " * %" PRId64 ")", k, mat);
+      }
+      num_pred_in_one_row = k * mat;
+      if (num_pred_in_one_row > std::numeric_limits<int64_t>::max() / static_cast<int64_t>(sizeof(double))) {
+        Log::Fatal("SHAP interaction row byte size overflow (%" PRId64 " doubles)", num_pred_in_one_row);
       }
     } else if (is_pred_contrib) {
-      num_pred_in_one_row = num_tree_per_iteration_ * (max_feature_idx_ + 2);  // +1 for 0-based indexing, +1 for baseline
+      const int64_t f1 = static_cast<int64_t>(max_feature_idx_) + 2LL;
+      const int64_t k = static_cast<int64_t>(num_tree_per_iteration_);
+      if (k > 0 && f1 > std::numeric_limits<int64_t>::max() / k) {
+        Log::Fatal("SHAP contribution output width overflow (%" PRId64 " * %" PRId64 ")", k, f1);
+      }
+      num_pred_in_one_row = k * f1;
     }
     return num_pred_in_one_row;
   }
@@ -448,6 +474,8 @@ class GBDT : public GBDTBase {
   void PredictContribByMap(const std::unordered_map<int, double>& features,
                            std::vector<std::unordered_map<int, double>>* output) const override;
 
+  void PredictInteractions(const double* features, double* output) const override;
+
   void PredictRawInRange(const double* features, double* output, const PredictionEarlyStopInstance* early_stop,
                          const PredictRange& range) const override;
   void PredictRawByMapInRange(const std::unordered_map<int, double>& features, double* output,
@@ -462,6 +490,8 @@ class GBDT : public GBDTBase {
   void PredictContribInRange(const double* features, double* output, const PredictRange& range) const override;
   void PredictContribByMapInRange(const std::unordered_map<int, double>& features,
                                   std::vector<std::unordered_map<int, double>>* output,
+                                  const PredictRange& range) const override;
+  void PredictInteractionsInRange(const double* features, double* output,
                                   const PredictRange& range) const override;
   void PredictDenseBatchInRange(const double* const* rows, int num_rows, double* output,
                                 bool is_raw_score, const PredictionEarlyStopInstance* early_stop,

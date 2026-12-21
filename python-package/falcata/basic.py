@@ -896,6 +896,15 @@ _C_API_PREDICT_NORMAL = 0
 _C_API_PREDICT_RAW_SCORE = 1
 _C_API_PREDICT_LEAF_INDEX = 2
 _C_API_PREDICT_CONTRIB = 3
+_C_API_PREDICT_INTERACTIONS = 4
+
+
+def _reshape_interactions(preds: Any, nrow: int, num_class: int, num_features: int) -> Any:
+    """Reshape flat SHAP interaction values into ``(nrow, F+1, F+1)`` or ``(nrow, K, F+1, F+1)``."""
+    stride = num_features + 1
+    shape = (nrow, stride, stride) if num_class == 1 else (nrow, num_class, stride, stride)
+    return preds.reshape(shape)
+
 
 _C_API_VIRTUAL_ENSEMBLE_MEMBERS = 0
 _C_API_VIRTUAL_ENSEMBLE_TOTAL_UNCERTAINTY = 1
@@ -1772,6 +1781,8 @@ class _InnerPredictor:
         pred_contrib: bool = False,
         data_has_header: bool = False,
         validate_features: bool = False,
+        *,
+        pred_interactions: bool = False,
     ) -> _FALCATA_PredictReturnType:
         """Predict logic.
 
@@ -1824,6 +1835,8 @@ class _InnerPredictor:
                     pandas_categorical=self.pandas_categorical,
                 )[0]
 
+        if pred_interactions and (pred_leaf or pred_contrib):
+            raise ValueError("pred_interactions cannot be combined with pred_leaf or pred_contrib")
         predict_type = _C_API_PREDICT_NORMAL
         if raw_score:
             predict_type = _C_API_PREDICT_RAW_SCORE
@@ -1831,6 +1844,8 @@ class _InnerPredictor:
             predict_type = _C_API_PREDICT_LEAF_INDEX
         if pred_contrib:
             predict_type = _C_API_PREDICT_CONTRIB
+        if pred_interactions:
+            predict_type = _C_API_PREDICT_INTERACTIONS
 
         # With pred_leaf the output size depends on the number of iterations. The C++ side resolves the range when it
         # predicts, so if another thread trains this Booster after the buffer was sized, a range resolved there
@@ -1926,6 +1941,10 @@ class _InnerPredictor:
             return np.empty((nrow, 0), dtype=np.int32)
         if pred_leaf:
             preds = preds.astype(np.int32)
+        if pred_interactions:
+            num_feat = ctypes.c_int(0)
+            _safe_call(_LIB.FLC_BoosterGetNumFeature(self._handle, ctypes.byref(num_feat)))
+            return _reshape_interactions(preds, nrow, self.num_class, num_feat.value)
         is_sparse = type(preds) is not np.ndarray and (isinstance(preds, list) or _is_scipy_spmatrix(preds))
         if not is_sparse and (nrow == 0 or preds.size != nrow or pred_leaf or pred_contrib):
             if nrow == 0:
@@ -7152,7 +7171,7 @@ class Booster:
         # can run it (see predict). Every check that can say "CPU" runs on the host first: only a request headed for
         # the GPU touches CUDA (_auto_predict_on_cuda), so a process that predicts on the CPU never initializes it
         self._last_auto_predict: Optional[Dict[str, Any]] = None
-        if predict_type != _C_API_PREDICT_CONTRIB and self._trained_on_cuda():
+        if predict_type not in (_C_API_PREDICT_CONTRIB, _C_API_PREDICT_INTERACTIONS) and self._trained_on_cuda():
             if isinstance(data, np.ndarray) and data.ndim == 2 and data.shape[0] > 0:
                 in_itemsize: Optional[int] = 8 if data.dtype == np.float64 else 4
                 nrow, ncol = data.shape
@@ -7326,7 +7345,14 @@ class Booster:
                 )
             )
             width = per_row.value
-        out_shape = (nrow, width) if (width != 1 or predict_type == _C_API_PREDICT_LEAF_INDEX) else (nrow,)
+        out_shape = (
+            (nrow, width)
+            if (
+                width != 1
+                or predict_type in (_C_API_PREDICT_LEAF_INDEX, _C_API_PREDICT_CONTRIB, _C_API_PREDICT_INTERACTIONS)
+            )
+            else (nrow,)
+        )
         if on_device:
             out: Any = _empty_like_device(data, out_shape, out_dtype, ptr)
             out_ptr = (
@@ -7369,6 +7395,8 @@ class Booster:
             "num_chunks": int(stats[2]),
             "chunk_rows": int(stats[3]),
         }
+        if predict_type == _C_API_PREDICT_INTERACTIONS:
+            out = _reshape_interactions(out, nrow, self.num_model_per_iteration(), self.num_feature())
         return out
 
     def _create_fast_predict_config(
@@ -7492,7 +7520,11 @@ class Booster:
                     ncol,
                 )
             out_width = entry.out_width
-            if out_width == 1 and predict_type != _C_API_PREDICT_CONTRIB and predict_type != _C_API_PREDICT_LEAF_INDEX:
+            if out_width == 1 and predict_type not in (
+                _C_API_PREDICT_CONTRIB,
+                _C_API_PREDICT_LEAF_INDEX,
+                _C_API_PREDICT_INTERACTIONS,
+            ):
                 preds = np.empty(nrow, _NP_FLOAT64)
             else:
                 preds = np.empty((nrow, out_width), _NP_FLOAT64)
@@ -7507,6 +7539,8 @@ class Booster:
             if ret == 0:
                 if predict_type == _C_API_PREDICT_LEAF_INDEX:
                     return preds.astype(np.int32)
+                if predict_type == _C_API_PREDICT_INTERACTIONS:
+                    return _reshape_interactions(preds, nrow, self.num_model_per_iteration(), self.num_feature())
                 return preds
             msg = _decode_native_text(_LIB.FLC_GetLastError())
             if attempt == 0 and predict_type == _C_API_PREDICT_LEAF_INDEX and "Create a new FastConfig" in msg:
@@ -7570,7 +7604,7 @@ class Booster:
                     ncol,
                 )
             out_width = entry.out_width
-            if out_width == 1 and predict_type != _C_API_PREDICT_LEAF_INDEX:
+            if out_width == 1 and predict_type not in (_C_API_PREDICT_LEAF_INDEX, _C_API_PREDICT_INTERACTIONS):
                 preds = np.empty(nrow, _NP_FLOAT64)
             else:
                 preds = np.empty((nrow, out_width), _NP_FLOAT64)
@@ -7589,6 +7623,8 @@ class Booster:
             if ret == 0:
                 if predict_type == _C_API_PREDICT_LEAF_INDEX:
                     return preds.astype(np.int32)
+                if predict_type == _C_API_PREDICT_INTERACTIONS:
+                    return _reshape_interactions(preds, nrow, self.num_model_per_iteration(), self.num_feature())
                 return preds
             msg = _decode_native_text(_LIB.FLC_GetLastError())
             if attempt == 0 and predict_type == _C_API_PREDICT_LEAF_INDEX and "Create a new FastConfig" in msg:
@@ -7630,7 +7666,11 @@ class Booster:
                     ncol,
                 )
             out_width = entry.out_width
-            if out_width == 1 and predict_type != _C_API_PREDICT_CONTRIB and predict_type != _C_API_PREDICT_LEAF_INDEX:
+            if out_width == 1 and predict_type not in (
+                _C_API_PREDICT_CONTRIB,
+                _C_API_PREDICT_LEAF_INDEX,
+                _C_API_PREDICT_INTERACTIONS,
+            ):
                 preds = np.empty(nrow, _NP_FLOAT64)
             else:
                 preds = np.empty((nrow, out_width), _NP_FLOAT64)
@@ -7649,6 +7689,8 @@ class Booster:
             if ret == 0:
                 if predict_type == _C_API_PREDICT_LEAF_INDEX:
                     return preds.astype(np.int32)
+                if predict_type == _C_API_PREDICT_INTERACTIONS:
+                    return _reshape_interactions(preds, nrow, self.num_model_per_iteration(), self.num_feature())
                 return preds
             msg = _decode_native_text(_LIB.FLC_GetLastError())
             if attempt == 0 and predict_type == _C_API_PREDICT_LEAF_INDEX and "Create a new FastConfig" in msg:
@@ -7669,6 +7711,8 @@ class Booster:
         validate_features: bool = False,
         device: Optional[str] = None,
         deterministic: Optional[bool] = None,
+        *,
+        pred_interactions: bool = False,
         **kwargs: Any,
     ) -> _FALCATA_PredictReturnType:
         """Make a prediction.
@@ -7691,15 +7735,21 @@ class Booster:
         pred_leaf : bool, optional (default=False)
             Whether to predict leaf index.
         pred_contrib : bool, optional (default=False)
-            Whether to predict feature contributions.
+            Whether to predict feature contributions using exact Gauss-Legendre Quadrature-TreeSHAP.
 
             .. note::
 
-                If you want to get more explanations for your model's predictions using SHAP values,
-                like SHAP interaction values,
-                you can install the shap package (https://github.com/slundberg/shap).
-                Note that unlike the shap package, with ``pred_contrib`` we return a matrix with an extra
+                Unlike the shap package, with ``pred_contrib`` we return a matrix with an extra
                 column, where the last column is the expected value.
+                Pass ``pred_interactions=True`` for native CPU and CUDA exact pairwise SHAP interaction values.
+        pred_interactions : bool, optional (default=False)
+            Whether to predict exact pairwise SHAP interaction values using Gauss-Legendre
+            Quadrature-TreeSHAP (supported on both CPU and ``device="cuda"``, bit-identical across both).
+            Returns a tensor of shape ``(n_samples, n_features + 1, n_features + 1)`` for single-output
+            models or ``(n_samples, n_classes, n_features + 1, n_features + 1)`` for multiclass models,
+            where entry ``[..., -1, -1]`` is the expected value, off-diagonal ``[..., i, j]`` is
+            ``phi_{i, j} / 2``, each row sums to the first-order SHAP contribution, and the grand sum
+            equals the raw margin prediction. Cannot be combined with ``pred_leaf`` or ``pred_contrib``.
 
         data_has_header : bool, optional (default=False)
             Whether the data has header.
@@ -7777,6 +7827,8 @@ class Booster:
         is_ndarray = type(data) is np.ndarray
         is_exact_df = type(data) is pd_DataFrame
         is_exact_csr = _is_scipy_csr(data) and type(data).__module__.startswith("scipy.sparse")
+        if pred_interactions and (pred_leaf or pred_contrib):
+            raise ValueError("pred_interactions cannot be combined with pred_leaf or pred_contrib")
         predict_type = _C_API_PREDICT_NORMAL
         if raw_score:
             predict_type = _C_API_PREDICT_RAW_SCORE
@@ -7784,6 +7836,8 @@ class Booster:
             predict_type = _C_API_PREDICT_LEAF_INDEX
         if pred_contrib:
             predict_type = _C_API_PREDICT_CONTRIB
+        if pred_interactions:
+            predict_type = _C_API_PREDICT_INTERACTIONS
         if is_ndarray or is_exact_df or is_exact_csr:
             cai = None
             if device == "cpu":
@@ -7924,6 +7978,7 @@ class Booster:
             raw_score=raw_score,
             pred_leaf=pred_leaf,
             pred_contrib=pred_contrib,
+            pred_interactions=pred_interactions,
             data_has_header=data_has_header,
             validate_features=validate_features,
         )

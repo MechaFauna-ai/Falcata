@@ -638,3 +638,30 @@ qini = flc.qini_auc_score(y_test, uplift_pred, treatment_test)
 auuc = flc.auuc_score(y_test, uplift_pred, treatment_test)
 top30 = flc.uplift_at_k(y_test, uplift_pred, treatment_test, k=0.3)
 ```
+
+---
+
+## 13. Quadrature-TreeSHAP & GPU Pairwise SHAP Interactions (`pred_contrib`, `pred_interactions`)
+
+Falcata computes exact TreeSHAP feature contributions (`pred_contrib=True`) and exact pairwise SHAP interaction values (`pred_interactions=True`) on both **CPU and CUDA** using **Gauss-Legendre Quadrature-TreeSHAP**:
+
+- **Exact polynomial integration without $O(D^2)$ unwind**: A root-to-leaf path with $m$ distinct features has Shapley integrand degree at most $m - 1$, which an $n$-point Gauss-Legendre rule integrates **exactly** (to IEEE-754 machine precision, $\sim 10^{-15}$) whenever $2n - 1 \ge m - 1$ (i.e., $n = \lceil m / 2 \rceil$). Falcata automatically chooses $n \in \{4, 8, 16, 32\}$ per tree from `max_depth` (`depth <= 8 -> 4`, `<= 16 -> 8`, `<= 32 -> 16`, `> 32 -> 32`), guaranteeing exactness for all paths with up to **64 distinct features** (paths with $> 64$ distinct features use the 32-point rule). Per-tree work is $O(L \cdot (n + D))$ for first-order SHAP and $O(L \cdot D \cdot n)$ for pairwise SHAP interactions, with $O(D)$ stack space and zero recursion.
+- **Bit-identical CPU and CUDA parity**: On CUDA (`device="cuda"` or device arrays), Falcata executes a subwarp-cooperative kernel (`SUBWARP = n`, processing up to 8 rows per 32-lane warp for depth $\le 8$) with non-contracted IEEE-754 double arithmetic and matching binary-tree butterfly reductions so both `pred_contrib=True` and `pred_interactions=True` are **bit-for-bit identical** to `device="cpu"` across regression, binary, multiclass, categorical splits, missing values, zero-cover nodes, and deep trees (`depth > 96`).
+- **Output layout & exact Shapley identities**:
+  - `pred_contrib=True`: shape `(n_samples, F + 1)` (or `(n_samples, K * (F + 1))` for multiclass), where the final entry per class is the expected value $\phi_0$ and each row sums to the raw margin prediction.
+  - `pred_interactions=True`: shape `(n_samples, F + 1, F + 1)` for single-output models or `(n_samples, K, F + 1, F + 1)` for $K$-class models, where entry `[..., -1, -1]` is the expected value $\phi_0$, off-diagonal `[..., i, j] = [..., j, i]` is $\Phi_{i,j} / 2$ (symmetric), every row sums to the first-order SHAP value (`inter.sum(axis=-1) == contrib`), and the grand sum over the last two axes equals the raw margin prediction.
+  - Available on `Booster.predict`, `FalcataRegressor.predict`, `FalcataClassifier.predict` / `predict_proba`, `FalcataRanker.predict`, and the C API via `C_API_PREDICT_INTERACTIONS` (`4`).
+- **Constraints**: `pred_interactions=True` cannot be combined with `pred_leaf=True` or `pred_contrib=True`, and is not supported on linear trees, sparse oblique trees, or vector-leaf multi-output models.
+
+```python
+import falcata as flc
+
+# Exact first-order SHAP values and pairwise SHAP interaction tensor on GPU
+contrib = booster.predict(X_test, pred_contrib=True, device="cuda")
+inter = booster.predict(X_test, pred_interactions=True, device="cuda")
+
+# Exact Shapley identities (and bit-exact match against device="cpu"):
+#   inter.shape == (len(X_test), n_features + 1, n_features + 1)  # or (N, K, F+1, F+1)
+#   np.allclose(inter.sum(axis=-1), contrib)
+#   np.allclose(inter.sum(axis=(-2, -1)), booster.predict(X_test, raw_score=True))
+```
