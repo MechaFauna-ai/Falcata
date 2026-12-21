@@ -3730,11 +3730,13 @@ std::unique_ptr<CUDACountHistCodes> BuildCountHistCodes(const score_t* gradients
       *why = "gradient not finite";
       return nullptr;
     }
-    if (g == 0.0f) {
-      g = 0.0f;
-    }
     uint32_t bits;
     std::memcpy(&bits, &g, sizeof(bits));
+    if (bits == 0x80000000u) {
+      // Canonicalize -0.0f to +0.0f so both map to the same distinct-value slot.
+      bits = 0u;
+      g = 0.0f;
+    }
     uint32_t h = (bits * 2654435761u) >> 23;  // 9 bits
     while (slot_index[h] >= 0 && slot_key[h] != bits) {
       h = (h + 1) & (kSlots - 1);

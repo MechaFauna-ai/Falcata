@@ -3515,8 +3515,8 @@ void CUDASingleGPUTreeLearner::EnqueueRootLevelSearchOneSync(const bool reuse_fu
   desc.num_data_in_smaller_leaf = leaf_num_data_[0];
   desc.num_data_in_larger_leaf = 0;
   desc.construct_valid = 1;  // min_data/min_hessian evaluated on-device
-  // the root sits at depth 0
-  desc.smaller_valid = (GrowthMaxDepth() <= 0 || 0 < GrowthMaxDepth()) ? 1 : 0;
+  // Root sits at depth 0, so it is always depth-eligible (GrowthMaxDepth() <= 0 is unlimited, >= 1 allows depth 0).
+  desc.smaller_valid = 1;
   desc.larger_valid = 0;
   if (config_->use_quantized_grad) {
     // mirror of EnqueueLevelBestSplitSearch's root (larger < 0) branch: the
