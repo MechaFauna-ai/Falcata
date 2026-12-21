@@ -50,10 +50,16 @@ typedef void* DatasetBuilderHandle; /*!< \brief Handle of a chunked device datas
 #define C_API_COLUMN_FLAG_NONE      (0) /*!< \brief No special per-column flags. */
 #define C_API_COLUMN_FLAG_NEG_IS_NA (1) /*!< \brief Signed negative values map to missing (NaN), e.g. pandas categorical codes. */
 
-#define C_API_PREDICT_NORMAL     (0)  /*!< \brief Normal prediction, with transform (if needed). */
-#define C_API_PREDICT_RAW_SCORE  (1)  /*!< \brief Predict raw score. */
-#define C_API_PREDICT_LEAF_INDEX (2)  /*!< \brief Predict leaf index. */
-#define C_API_PREDICT_CONTRIB    (3)  /*!< \brief Predict feature contributions (SHAP values). */
+/*! \brief Normal prediction, with transform (if needed). */
+#define C_API_PREDICT_NORMAL       (0)
+/*! \brief Predict raw score. */
+#define C_API_PREDICT_RAW_SCORE    (1)
+/*! \brief Predict leaf index. */
+#define C_API_PREDICT_LEAF_INDEX   (2)
+/*! \brief Predict feature contributions (SHAP values). */
+#define C_API_PREDICT_CONTRIB      (3)
+/*! \brief Predict pairwise SHAP interaction values (row-major [nrow][K][F+1][F+1], F = model feature count). */
+#define C_API_PREDICT_INTERACTIONS (4)
 
 #define C_API_VIRTUAL_ENSEMBLE_MEMBERS           (0)  /*!< \brief Predictions of each virtual ensemble member. */
 #define C_API_VIRTUAL_ENSEMBLE_TOTAL_UNCERTAINTY (1)  /*!< \brief Aggregated mean & knowledge/data uncertainty. */

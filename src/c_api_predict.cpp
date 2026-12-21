@@ -914,7 +914,8 @@ static inline void PredictCSRRowTyped(const Predictor* predictor, const int32_t*
   const EmbeddedObliquePool* pool = predictor->oblique_pool();
   const bool has_embed = (ctr_pool != nullptr || fp_pool != nullptr || pool != nullptr);
   const size_t row_nnz = static_cast<size_t>(std::max<int64_t>(0, end - start));
-  if (!has_embed && !predictor->is_predict_contrib() && num_feature > Predictor::kSparseFeatureThreshold &&
+  if (!has_embed && !predictor->is_predict_contrib() && !predictor->is_predict_interactions() &&
+      num_feature > Predictor::kSparseFeatureThreshold &&
       row_nnz < static_cast<size_t>(0.01 * num_feature)) {
     map_buf->clear();
     for (int64_t k = start; k < end; ++k) {
@@ -1848,7 +1849,7 @@ static void PredictColumnArraysWithPredictor(
   // Preserve Predictor's sparse-map memory bound when shape checks are disabled and a very wide
   // (>100K-feature) model receives a narrow table (<1% of features).
   if (!has_embed && num_feature > 100000 && static_cast<size_t>(ncol) < static_cast<size_t>(0.01 * num_feature) &&
-      predict_type != C_API_PREDICT_CONTRIB) {
+      predict_type != C_API_PREDICT_CONTRIB && predict_type != C_API_PREDICT_INTERACTIONS) {
     auto pred_fun = predictor.GetPredictFunction();
     if (nrow <= 1 || active_threads <= 1) {
       std::vector<std::pair<int, double>> one_row;
@@ -2001,12 +2002,15 @@ class SingleRowPredictorInner {
     bool is_predict_leaf = false;
     bool is_raw_score = false;
     bool predict_contrib = false;
+    bool predict_interactions = false;
     if (predict_type == C_API_PREDICT_LEAF_INDEX) {
       is_predict_leaf = true;
     } else if (predict_type == C_API_PREDICT_RAW_SCORE) {
       is_raw_score = true;
     } else if (predict_type == C_API_PREDICT_CONTRIB) {
       predict_contrib = true;
+    } else if (predict_type == C_API_PREDICT_INTERACTIONS) {
+      predict_interactions = true;
     }
     early_stop_ = config.pred_early_stop;
     early_stop_freq_ = config.pred_early_stop_freq;
@@ -2014,7 +2018,7 @@ class SingleRowPredictorInner {
     start_iter_ = start_iter;
     iter_ = num_iter;
     predictor_.reset(new Predictor(boosting, start_iter, iter_, is_raw_score, is_predict_leaf, predict_contrib,
-                                   early_stop_, early_stop_freq_, early_stop_margin_));
+                                   early_stop_, early_stop_freq_, early_stop_margin_, predict_interactions));
     num_pred_in_one_row = predictor_->num_pred_one_row();
     num_total_model_ = boosting->NumberOfTotalModel();
     model_generation_ = model_generation;
@@ -2688,18 +2692,22 @@ Predictor Booster::CreatePredictor(int start_iteration, int num_iteration, int p
   bool is_predict_leaf = false;
   bool is_raw_score = false;
   bool predict_contrib = false;
+  bool predict_interactions = false;
   if (predict_type == C_API_PREDICT_LEAF_INDEX) {
     is_predict_leaf = true;
   } else if (predict_type == C_API_PREDICT_RAW_SCORE) {
     is_raw_score = true;
   } else if (predict_type == C_API_PREDICT_CONTRIB) {
     predict_contrib = true;
+  } else if (predict_type == C_API_PREDICT_INTERACTIONS) {
+    predict_interactions = true;
   } else {
     is_raw_score = false;
   }
 
   return Predictor(boosting_.get(), start_iteration, num_iteration, is_raw_score, is_predict_leaf, predict_contrib,
-                   config.pred_early_stop, config.pred_early_stop_freq, config.pred_early_stop_margin);
+                   config.pred_early_stop, config.pred_early_stop_freq, config.pred_early_stop_margin,
+                   predict_interactions);
 }
 
 #ifndef LGB_R_BUILD
@@ -2728,7 +2736,7 @@ void Booster::PredictArrow(int start_iteration, int num_iteration, int predict_t
   // Preserve Predictor's sparse-map memory bound when shape checks are disabled and a very wide
   // (>100K-feature) model receives a narrow Arrow table (<1% of features).
   if (!has_embed && num_feature > 100000 && static_cast<size_t>(ncol) < static_cast<size_t>(0.01 * num_feature) &&
-      predict_type != C_API_PREDICT_CONTRIB) {
+      predict_type != C_API_PREDICT_CONTRIB && predict_type != C_API_PREDICT_INTERACTIONS) {
     auto pred_fun = predictor.GetPredictFunction();
     for (const auto& sc : chunks) {
       const int64_t chunk_len = sc.length;
@@ -2995,12 +3003,16 @@ void Booster::Predict(int start_iteration, int num_iteration, int predict_type, 
   auto predictor = CreatePredictor(start_iteration, num_iteration, predict_type, ncol, config);
   bool is_predict_leaf = false;
   bool predict_contrib = false;
+  bool predict_interactions = false;
   if (predict_type == C_API_PREDICT_LEAF_INDEX) {
     is_predict_leaf = true;
   } else if (predict_type == C_API_PREDICT_CONTRIB) {
     predict_contrib = true;
+  } else if (predict_type == C_API_PREDICT_INTERACTIONS) {
+    predict_interactions = true;
   }
-  int64_t num_pred_in_one_row = boosting_->NumPredictOneRow(start_iteration, num_iteration, is_predict_leaf, predict_contrib);
+  int64_t num_pred_in_one_row = boosting_->NumPredictOneRow64(
+      start_iteration, num_iteration, is_predict_leaf, predict_contrib, predict_interactions);
   auto pred_fun = predictor.GetPredictFunction();
   const int n_threads = OMP_NUM_THREADS();
   if (nrow <= 1 || n_threads <= 1) {
@@ -3021,7 +3033,7 @@ void Booster::Predict(int start_iteration, int num_iteration, int predict_type, 
     }
     OMP_THROW_EX();
   }
-  *out_len = num_pred_in_one_row * nrow;
+  *out_len = CheckedMulI64(num_pred_in_one_row, static_cast<int64_t>(nrow), "Booster::Predict");
 }
 
 void Booster::PredictSparse(int start_iteration, int num_iteration, int predict_type, int64_t nrow, int ncol,
@@ -3030,6 +3042,9 @@ void Booster::PredictSparse(int start_iteration, int num_iteration, int predict_
                    std::vector<std::vector<std::unordered_map<int, double>>>* agg_ptr,
                    int32_t** out_indices, void** out_data, int data_type,
                    bool* is_data_float32_ptr, int num_matrices) const {
+  if (predict_type != C_API_PREDICT_CONTRIB) {
+    Log::Fatal("Sparse output prediction only supports C_API_PREDICT_CONTRIB (got predict_type=%d).", predict_type);
+  }
   auto predictor = CreatePredictor(start_iteration, num_iteration, predict_type, ncol, config);
   auto pred_sparse_fun = predictor.GetPredictSparseFunction();
   std::vector<std::vector<std::unordered_map<int, double>>>& agg = *agg_ptr;
@@ -3280,17 +3295,21 @@ void Booster::Predict(int start_iteration, int num_iteration, int predict_type, 
   bool is_predict_leaf = false;
   bool is_raw_score = false;
   bool predict_contrib = false;
+  bool predict_interactions = false;
   if (predict_type == C_API_PREDICT_LEAF_INDEX) {
     is_predict_leaf = true;
   } else if (predict_type == C_API_PREDICT_RAW_SCORE) {
     is_raw_score = true;
   } else if (predict_type == C_API_PREDICT_CONTRIB) {
     predict_contrib = true;
+  } else if (predict_type == C_API_PREDICT_INTERACTIONS) {
+    predict_interactions = true;
   } else {
     is_raw_score = false;
   }
   Predictor predictor(boosting_.get(), start_iteration, num_iteration, is_raw_score, is_predict_leaf, predict_contrib,
-                      config.pred_early_stop, config.pred_early_stop_freq, config.pred_early_stop_margin);
+                      config.pred_early_stop, config.pred_early_stop_freq, config.pred_early_stop_margin,
+                      predict_interactions);
   bool bool_data_has_header = data_has_header > 0 ? true : false;
   predictor.Predict(data_filename, result_filename, bool_data_has_header, config.predict_disable_shape_check,
                     config.precise_float_parser);
@@ -3303,15 +3322,18 @@ void Booster::PredictToArray(int start_iteration, int num_iteration, int predict
   CheckPredictType(predict_type);
   Predictor predictor(boosting_.get(), start_iteration, num_iteration, predict_type == C_API_PREDICT_RAW_SCORE,
                       predict_type == C_API_PREDICT_LEAF_INDEX, predict_type == C_API_PREDICT_CONTRIB,
-                      config.pred_early_stop, config.pred_early_stop_freq, config.pred_early_stop_margin);
+                      config.pred_early_stop, config.pred_early_stop_freq, config.pred_early_stop_margin,
+                      predict_type == C_API_PREDICT_INTERACTIONS);
   predictor.PredictToArray(data_filename, data_has_header > 0, config.predict_disable_shape_check,
                            config.precise_float_parser, out_result, out_num_row);
 }
 
 int64_t Booster::CalcNumPredict(int num_row, int predict_type, int start_iteration, int num_iteration) const {
   SHARED_LOCK(mutex_)
-  return static_cast<int64_t>(num_row) * boosting_->NumPredictOneRow(start_iteration, num_iteration,
-    predict_type == C_API_PREDICT_LEAF_INDEX, predict_type == C_API_PREDICT_CONTRIB);
+  const int64_t per_row = boosting_->NumPredictOneRow64(start_iteration, num_iteration,
+    predict_type == C_API_PREDICT_LEAF_INDEX, predict_type == C_API_PREDICT_CONTRIB,
+    predict_type == C_API_PREDICT_INTERACTIONS);
+  return CheckedMulI64(static_cast<int64_t>(num_row), per_row, "FLC_BoosterCalcNumPredict");
 }
 
 namespace {
@@ -3385,13 +3407,14 @@ void Booster::ChoosePredictDevice(int64_t nrow, int32_t ncol, int in_itemsize, i
 
   const bool is_leaf = (predict_type == C_API_PREDICT_LEAF_INDEX);
   const bool is_contrib = (predict_type == C_API_PREDICT_CONTRIB);
+  const bool is_inter = (predict_type == C_API_PREDICT_INTERACTIONS);
   const int64_t out_itemsize = is_leaf ? 4 : 8;
-  const int64_t per_row = boosting_->NumPredictOneRow(start_iteration, num_iteration, is_leaf, is_contrib);
+  const int64_t per_row = boosting_->NumPredictOneRow64(start_iteration, num_iteration, is_leaf, is_contrib, is_inter);
   const int64_t out_bytes_per_row = per_row * out_itemsize;
   const int32_t num_trees = boosting_->NumberOfTotalModel();
 
   Falcata::AutoCudaEstimate est;
-  if (nrow == 0 || is_contrib) {
+  if (nrow == 0 || is_contrib || is_inter) {
     est = Falcata::EvaluateAutoCudaCost(nrow, ncol, in_itemsize, out_bytes_per_row, 0.0, -1.0,
                                         num_trees, false, loaded, threads, cost);
     est.use_cuda = false;
@@ -3486,10 +3509,12 @@ void Booster::PredictCUDA(int start_iteration, int num_iteration, const Config& 
   request.early_stop = BuildCUDAEarlyStopConfig(boosting_.get(), config, request.predict_type);
   const bool is_leaf = request.predict_type == C_API_PREDICT_LEAF_INDEX;
   const bool is_contrib = request.predict_type == C_API_PREDICT_CONTRIB;
-  // with contributions this also checks the model (vector leaves, a FALB model without counts) and sets every
-  // tree's depth, as for the CPU predictor
-  const Boosting::PredictRange range = boosting_->ResolvePredictRange(start_iteration, num_iteration, is_contrib);
-  const int64_t per_row = boosting_->NumPredictOneRow(start_iteration, num_iteration, is_leaf, is_contrib);
+  const bool is_inter = request.predict_type == C_API_PREDICT_INTERACTIONS;
+  // with contributions/interactions this also checks the model (vector leaves, a FALB model without counts)
+  // and sets every tree's depth, as for the CPU predictor
+  const Boosting::PredictRange range = boosting_->ResolvePredictRange(start_iteration, num_iteration, is_contrib || is_inter);
+  const int64_t per_row = boosting_->NumPredictOneRow64(start_iteration, num_iteration, is_leaf, is_contrib, is_inter);
+  const int64_t total_out = CheckedMulI64(per_row, request.num_row, "FLC_BoosterPredictForMatCUDA");
   cuda_predictor_->Predict(boosting_.get(), range, request, stats);
   int active_dev = -1;
   if (cudaGetDevice(&active_dev) != cudaSuccess) {
@@ -3497,7 +3522,7 @@ void Booster::PredictCUDA(int start_iteration, int num_iteration, const Config& 
     active_dev = -1;
   }
   Falcata::CudaPredictorLoadedTracker::Instance().MarkLoaded(request.device_id, active_dev);
-  *out_len = per_row * request.num_row;
+  *out_len = total_out;
 }
 
 /*!

@@ -2275,12 +2275,14 @@ void GBDT::PredictContribInRange(const double* features, double* output, const P
   }
   // set zero
   const int num_features = max_feature_idx_ + 1;
-  std::memset(output, 0, sizeof(double) * num_tree_per_iteration_ * (num_features + 1));
+  const size_t stride = static_cast<size_t>(num_features) + 1u;
+  std::memset(output, 0, sizeof(double) * static_cast<size_t>(num_tree_per_iteration_) * stride);
   const int end_iteration_for_pred = range.start_iteration + range.num_iteration;
   for (int i = range.start_iteration; i < end_iteration_for_pred; ++i) {
     // predict all the trees for one iteration
     for (int k = 0; k < num_tree_per_iteration_; ++k) {
-      models_[i * num_tree_per_iteration_ + k]->PredictContrib(features, num_features, output + k*(num_features + 1));
+      models_[i * num_tree_per_iteration_ + k]->PredictContrib(
+          features, num_features, output + static_cast<size_t>(k) * stride);
     }
   }
 }
@@ -2298,6 +2300,31 @@ void GBDT::PredictContribByMapInRange(const std::unordered_map<int, double>& fea
     // predict all the trees for one iteration
     for (int k = 0; k < num_tree_per_iteration_; ++k) {
       models_[i * num_tree_per_iteration_ + k]->PredictContribByMap(features, num_features, &((*output)[k]));
+    }
+  }
+}
+
+void GBDT::PredictInteractions(const double* features, double* output) const {
+  PredictInteractionsInRange(features, output, InitializedPredictRange());
+}
+
+void GBDT::PredictInteractionsInRange(const double* features, double* output, const PredictRange& range) const {
+  FlushLazyShrinkage();
+  if (leaf_value_dim_ > 1) {
+    Log::Fatal("pred_interactions is not supported for vector-leaf models.");
+  }
+  if (linear_tree_) {
+    Log::Fatal("Predicting SHAP interaction values is not implemented for linear trees.");
+  }
+  const int num_features = max_feature_idx_ + 1;
+  const size_t stride = static_cast<size_t>(num_features) + 1u;
+  const size_t mat_elems = stride * stride;
+  std::memset(output, 0, sizeof(double) * static_cast<size_t>(num_tree_per_iteration_) * mat_elems);
+  const int end_iteration_for_pred = range.start_iteration + range.num_iteration;
+  for (int i = range.start_iteration; i < end_iteration_for_pred; ++i) {
+    for (int k = 0; k < num_tree_per_iteration_; ++k) {
+      models_[i * num_tree_per_iteration_ + k]->PredictInteractions(
+          features, num_features, output + static_cast<size_t>(k) * mat_elems);
     }
   }
 }

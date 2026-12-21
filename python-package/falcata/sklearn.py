@@ -83,6 +83,7 @@ def _predict_skip_aliases() -> "frozenset[str]":
             "num_iteration",
             "pred_leaf",
             "pred_contrib",
+            "pred_interactions",
         )
     )
 
@@ -502,15 +503,18 @@ _lgbmmodel_doc_predict = """
     pred_leaf : bool, optional (default=False)
         Whether to predict leaf index.
     pred_contrib : bool, optional (default=False)
-        Whether to predict feature contributions.
+        Whether to predict feature contributions using exact Gauss-Legendre Quadrature-TreeSHAP.
 
         .. note::
 
-            If you want to get more explanations for your model's predictions using SHAP values,
-            like SHAP interaction values,
-            you can install the shap package (https://github.com/slundberg/shap).
-            Note that unlike the shap package, with ``pred_contrib`` we return a matrix with an extra
+            Unlike the shap package, with ``pred_contrib`` we return a matrix with an extra
             column, where the last column is the expected value.
+            Pass ``pred_interactions=True`` for native CPU and CUDA exact pairwise SHAP interaction values.
+
+    pred_interactions : bool, optional (default=False)
+        Whether to predict exact pairwise SHAP interaction values (shape ``(n_samples, n_features + 1, n_features + 1)``
+        or ``(n_samples, n_classes, n_features + 1, n_features + 1)`` for multiclass). Supported on both CPU and
+        ``device="cuda"``. Cannot be combined with ``pred_leaf`` or ``pred_contrib``.
 
     validate_features : bool, optional (default=False)
         If True, ensure that the features used to predict match the ones used to train.
@@ -1352,6 +1356,8 @@ class FalcataModel(_FalcataModelBase):
         pred_leaf: bool = False,
         pred_contrib: bool = False,
         validate_features: bool = False,
+        *,
+        pred_interactions: bool = False,
         **kwargs: Any,
     ) -> _FALCATA_PredictReturnType:
         """Docstring is set after definition, using a template."""
@@ -1417,6 +1423,7 @@ class FalcataModel(_FalcataModelBase):
             self._compressed_model is not None
             and not pred_leaf
             and not pred_contrib
+            and not pred_interactions
             and not validate_features
             and start_iteration == 0
             and num_iteration is None
@@ -1440,6 +1447,7 @@ class FalcataModel(_FalcataModelBase):
             num_iteration=num_iteration,
             pred_leaf=pred_leaf,
             pred_contrib=pred_contrib,
+            pred_interactions=pred_interactions,
             validate_features=validate_features,
             **predict_params,
         )
@@ -1977,6 +1985,8 @@ class FalcataClassifier(_FalcataClassifierBase, FalcataModel):
         pred_leaf: bool = False,
         pred_contrib: bool = False,
         validate_features: bool = False,
+        *,
+        pred_interactions: bool = False,
         **kwargs: Any,
     ) -> _FALCATA_PredictReturnType:
         """Docstring is inherited from the FalcataModel."""
@@ -1987,10 +1997,11 @@ class FalcataClassifier(_FalcataClassifierBase, FalcataModel):
             num_iteration=num_iteration,
             pred_leaf=pred_leaf,
             pred_contrib=pred_contrib,
+            pred_interactions=pred_interactions,
             validate_features=validate_features,
             **kwargs,
         )
-        if callable(self._objective) or raw_score or pred_leaf or pred_contrib:
+        if callable(self._objective) or raw_score or pred_leaf or pred_contrib or pred_interactions:
             return result
         else:
             if hasattr(result, "__cuda_array_interface__"):
@@ -2014,6 +2025,8 @@ class FalcataClassifier(_FalcataClassifierBase, FalcataModel):
         pred_leaf: bool = False,
         pred_contrib: bool = False,
         validate_features: bool = False,
+        *,
+        pred_interactions: bool = False,
         **kwargs: Any,
     ) -> _FALCATA_PredictReturnType:
         """Docstring is set after definition, using a template."""
@@ -2024,17 +2037,18 @@ class FalcataClassifier(_FalcataClassifierBase, FalcataModel):
             num_iteration=num_iteration,
             pred_leaf=pred_leaf,
             pred_contrib=pred_contrib,
+            pred_interactions=pred_interactions,
             validate_features=validate_features,
             **kwargs,
         )
-        if callable(self._objective) and not (raw_score or pred_leaf or pred_contrib):
+        if callable(self._objective) and not (raw_score or pred_leaf or pred_contrib or pred_interactions):
             _log_warning(
                 "Cannot compute class probabilities or labels "
                 "due to the usage of customized objective function.\n"
                 "Returning raw scores instead."
             )
             return result
-        elif self.__is_multiclass or raw_score or pred_leaf or pred_contrib:  # type: ignore [operator]
+        elif self.__is_multiclass or raw_score or pred_leaf or pred_contrib or pred_interactions:  # type: ignore [operator]
             return result
         elif hasattr(result, "__cuda_array_interface__"):
             dev_result: Any = result

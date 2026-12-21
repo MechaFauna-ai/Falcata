@@ -106,6 +106,7 @@ struct DeviceForestView {
   const int32_t* linear_feature = nullptr;
   const double2* node_zero_frac = nullptr;       // [total_nodes]: {left, right} cover fractions (TreeSHAP)
   const uint8_t* tree_has_zero_cover = nullptr;  // [num_trees]: 1 if any node or child in the tree has count <= 0
+  const uint8_t* tree_quad_order = nullptr;      // [num_trees]: Gauss-Legendre order in {4, 8, 16, 32}
   const double* tree_expected = nullptr;         // [num_trees]: Tree::ExpectedValue (TreeSHAP)
   const CompactSlot<T>* slots = nullptr;      // the compact layout, or nullptr when the model does not fit it
   const int32_t* slot_start = nullptr;        // [num_trees]: the tree's first slot; ~slot for a single-leaf tree
@@ -350,25 +351,33 @@ void LaunchPredictLeafKernel(const DeviceForestView<TThr>& forest, const DeviceR
                              int num_tree, const LeafPlan& plan, int32_t* out, cudaStream_t stream);
 size_t LeafSharedBytes(const LeafPlan& plan, size_t input_elem);
 
-/*! \brief launch plan for PredictContribKernel */
+/*! \brief launch plan for Quadrature-TreeSHAP PredictContrib / PredictInteractions kernels */
 struct ContribPlan {
-  int block_threads = 32;    // threads per block (one warp: 32)
-  bool warp_coop = false;    // one 32-lane warp cooperates on a single (row, output) (max_depth <= 31)
-  bool smem_path = false;    // path + DFS frame stack live in shared memory (no global scratch needed)
-  bool stage_rows = false;   // input rows staged in shared memory
-  bool stage_phi = false;    // per-thread feature contributions staged in shared memory
-  size_t shared_bytes = 0;   // total dynamic shared memory bytes for the launch
+  int block_threads = 32;        // threads per block (one warp: 32)
+  bool smem_path = false;        // DFS frame + quadrature vectors live in shared memory (no global scratch needed)
+  bool stage_phi = false;        // per-row first-order feature contributions staged in shared memory
+  size_t shared_bytes = 0;       // dynamic shared memory bytes for the launch
+  size_t max_shared_limit = 0;   // stable device dynamic shared memory ceiling for cudaFuncSetAttribute
 };
 
 /*!
- * \brief Feature contributions (TreeSHAP, Tree::PredictContrib) of rows [0, rows.num_row): out is row-major
- *        [num_row][num_tree_per_iteration][num_feature + 1]; when !plan.smem_path, scratch holds warp-coalesced
- *        SoA path and frame buffers (ContribScratchWarpBytes per 32-row warp and output).
+ * \brief Feature contributions (Quadrature-TreeSHAP, Tree::PredictContrib) of rows [0, rows.num_row): out is row-major
+ *        [num_row][num_tree_per_iteration][num_feature + 1]. Bit-identical to CPU Tree::PredictContrib.
  */
 template <typename TIn, typename TThr>
 void LaunchPredictContribKernel(const DeviceForestView<TThr>& forest, const DeviceRows<TIn>& rows, int tree_begin,
                                 int num_iteration, int num_tree_per_iteration, int num_feature,
                                 const ContribPlan& plan, double* out, void* scratch, cudaStream_t stream);
+
+/*!
+ * \brief Pairwise SHAP interaction values (Quadrature-TreeSHAP, Tree::PredictInteractions) of rows [0, rows.num_row):
+ *        out is row-major [num_row][num_tree_per_iteration][num_feature + 1][num_feature + 1].
+ *        Bit-identical to CPU Tree::PredictInteractions.
+ */
+template <typename TIn, typename TThr>
+void LaunchPredictInteractionsKernel(const DeviceForestView<TThr>& forest, const DeviceRows<TIn>& rows, int tree_begin,
+                                     int num_iteration, int num_tree_per_iteration, int num_feature,
+                                     const ContribPlan& plan, double* out, void* scratch, cudaStream_t stream);
 size_t ContribScratchWarpBytes(int max_depth);
 
 /*! \brief shared memory a kTileWs launch needs, and the most the device grants a block */

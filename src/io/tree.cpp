@@ -7,6 +7,7 @@
 
 #include <Falcata/dataset.h>
 #include <Falcata/utils/common.h>
+#include <Falcata/utils/quadrature_shap.h>
 #include <Falcata/utils/threading.h>
 
 #include <algorithm>
@@ -3180,12 +3181,416 @@ void Tree::TreeSHAPByMap(const std::unordered_map<int, double>& feature_values, 
   }
 }
 
+namespace {
+
+template <int NQuad>
+struct QuadDFSFrame {
+  int node;
+  int stage;  // 0 = enter, 1 = returned from hot, 2 = returned from cold
+  int feat;
+  int hot_child;
+  int cold_child;
+  double hot_wf;
+  double cold_wf;
+  double old_z;
+  uint8_t old_o;
+  uint8_t has_old;
+  double edge_z;
+  uint8_t edge_o;
+  double P[NQuad];
+  double Q[NQuad];
+  double edge_delta[NQuad];
+};
+
+template <int NQuad>
+inline void ComputeQuadChildEdge(const double* t,
+                                 const double* P_parent,
+                                 double old_z,
+                                 bool old_o_is_one,
+                                 bool has_old,
+                                 double new_z,
+                                 bool new_o_is_one,
+                                 double* P_child,
+                                 double* delta_out) {
+  const double num_new = new_o_is_one ? (1.0 - new_z) : (-new_z);
+  if (has_old) {
+    const double num_old = old_o_is_one ? (1.0 - old_z) : (-old_z);
+    for (int q = 0; q < NQuad; ++q) {
+      const double tq = t[q];
+      const double omt = 1.0 - tq;
+      const double new_g = new_o_is_one ? ((omt * new_z) + tq) : (omt * new_z);
+      const double old_g = old_o_is_one ? ((omt * old_z) + tq) : (omt * old_z);
+      P_child[q] = P_parent[q] * (new_g / old_g);
+      delta_out[q] = (num_new / new_g) - (num_old / old_g);
+    }
+  } else {
+    for (int q = 0; q < NQuad; ++q) {
+      const double tq = t[q];
+      const double omt = 1.0 - tq;
+      const double new_g = new_o_is_one ? ((omt * new_z) + tq) : (omt * new_z);
+      P_child[q] = P_parent[q] * new_g;
+      delta_out[q] = num_new / new_g;
+    }
+  }
+}
+
+template <int NQuad, typename Fn>
+inline void WithQuadDFSStack(int max_depth, Fn&& fn) {
+  constexpr int kStackMaxDepth = 32;
+  const size_t needed = static_cast<size_t>(max_depth) + 2u;
+  if (max_depth <= kStackMaxDepth) {
+    QuadDFSFrame<NQuad> stack_buf[kStackMaxDepth + 2];
+    fn(stack_buf);
+  } else if (max_depth <= 256) {
+    thread_local std::vector<QuadDFSFrame<NQuad>> tl_buf;
+    if (tl_buf.size() < needed) {
+      tl_buf.resize(needed);
+    }
+    fn(tl_buf.data());
+  } else {
+    // Avoid permanently pinning large per-thread buffers for pathological deep chains.
+    std::vector<QuadDFSFrame<NQuad>> heap_buf(needed);
+    fn(heap_buf.data());
+  }
+}
+
+}  // namespace
+
+template <int NQuad, bool HasCat, bool Interactions>
+void Tree::TreeSHAPQuadDenseImpl(const double* feature_values, int num_features, double* out) const {
+  const double* t = QuadSHAP::HostQuadNodes<NQuad>();
+  const double* w = QuadSHAP::HostQuadWeights<NQuad>();
+  const size_t stride = static_cast<size_t>(num_features) + 1u;
+
+  WithQuadDFSStack<NQuad>(max_depth_, [&](QuadDFSFrame<NQuad>* st) {
+    int d = 0;
+    st[0].node = 0;
+    st[0].stage = 0;
+    for (int q = 0; q < NQuad; ++q) {
+      st[0].P[q] = 1.0;
+    }
+
+    auto accumulate_edge = [&](int cur_d) {
+      const QuadDFSFrame<NQuad>& cur = st[cur_d];
+      const QuadDFSFrame<NQuad>& child = st[cur_d + 1];
+      const int f = cur.feat;
+      double term[NQuad];
+      for (int q = 0; q < NQuad; ++q) {
+        term[q] = (w[q] * child.Q[q]) * cur.edge_delta[q];
+      }
+      const double first_order = QuadSHAP::PairwiseSumHost<NQuad>(term);
+      if (!Interactions) {
+        out[f] += first_order;
+      } else {
+        const size_t sf = static_cast<size_t>(f);
+        out[sf * stride + sf] += first_order;
+        for (int a = 0; a < cur_d; ++a) {
+          const int af = st[a].feat;
+          if (af == f) continue;
+          double inter_term[NQuad];
+          for (int q = 0; q < NQuad; ++q) {
+            inter_term[q] = term[q] * st[a].edge_delta[q];
+          }
+          const double val = 0.5 * QuadSHAP::PairwiseSumHost<NQuad>(inter_term);
+          const size_t saf = static_cast<size_t>(af);
+          out[saf * stride + sf] += val;
+          out[sf * stride + saf] += val;
+          out[saf * stride + saf] -= val;
+          out[sf * stride + sf] -= val;
+        }
+      }
+      for (int q = 0; q < NQuad; ++q) {
+        st[cur_d].Q[q] = st[cur_d].Q[q] + child.Q[q];
+      }
+    };
+
+    while (d >= 0) {
+      QuadDFSFrame<NQuad>& cur = st[d];
+      if (cur.stage == 0) {
+        if (cur.node < 0) {
+          const double leaf_val = leaf_value_[~cur.node];
+          for (int q = 0; q < NQuad; ++q) {
+            cur.Q[q] = leaf_val * cur.P[q];
+          }
+          --d;
+          continue;
+        }
+        const int u = cur.node;
+        const int f = split_feature_[u];
+        const int left = left_child_[u];
+        const int right = right_child_[u];
+        const int hot = HasCat ? Decision(feature_values[f], u)
+                               : NumericalDecision(feature_values[f], u);
+        const bool hot_is_left = (hot == left);
+        const int cold = hot_is_left ? right : left;
+        double hot_wf;
+        double cold_wf;
+        if (shap_cache_valid_) {
+          hot_wf = hot_is_left ? left_zero_fraction_[u] : right_zero_fraction_[u];
+          cold_wf = hot_is_left ? right_zero_fraction_[u] : left_zero_fraction_[u];
+        } else {
+          const double wt = data_count(u);
+          hot_wf = wt > 0.0 ? (data_count(hot) / wt) : 0.0;
+          cold_wf = wt > 0.0 ? (data_count(cold) / wt) : 0.0;
+        }
+
+        double old_z = 1.0;
+        uint8_t old_o = 1u;
+        uint8_t has_old = 0u;
+        for (int k = d - 1; k >= 0; --k) {
+          if (st[k].feat == f) {
+            old_z = st[k].edge_z;
+            old_o = st[k].edge_o;
+            has_old = 1u;
+            break;
+          }
+        }
+
+        cur.feat = f;
+        cur.hot_child = hot;
+        cur.cold_child = cold;
+        cur.hot_wf = hot_wf;
+        cur.cold_wf = cold_wf;
+        cur.old_z = old_z;
+        cur.old_o = old_o;
+        cur.has_old = has_old;
+        for (int q = 0; q < NQuad; ++q) {
+          cur.Q[q] = 0.0;
+        }
+
+        const double hot_zf = hot_wf * old_z;
+        if (hot_zf > 0.0 || old_o != 0u) {
+          ComputeQuadChildEdge<NQuad>(t, cur.P, old_z, old_o != 0u, has_old != 0u,
+                                      hot_zf, old_o != 0u, st[d + 1].P, cur.edge_delta);
+          cur.edge_z = hot_zf;
+          cur.edge_o = old_o;
+          cur.stage = 1;
+          ++d;
+          st[d].node = hot;
+          st[d].stage = 0;
+        } else {
+          const double cold_zf = cold_wf * old_z;
+          if (cold_zf > 0.0) {
+            ComputeQuadChildEdge<NQuad>(t, cur.P, old_z, old_o != 0u, has_old != 0u,
+                                        cold_zf, false, st[d + 1].P, cur.edge_delta);
+            cur.edge_z = cold_zf;
+            cur.edge_o = 0u;
+            cur.stage = 2;
+            ++d;
+            st[d].node = cold;
+            st[d].stage = 0;
+          } else {
+            --d;
+          }
+        }
+      } else if (cur.stage == 1) {
+        accumulate_edge(d);
+        const double cold_zf = cur.cold_wf * cur.old_z;
+        if (cold_zf > 0.0) {
+          ComputeQuadChildEdge<NQuad>(t, cur.P, cur.old_z, cur.old_o != 0u, cur.has_old != 0u,
+                                      cold_zf, false, st[d + 1].P, cur.edge_delta);
+          cur.edge_z = cold_zf;
+          cur.edge_o = 0u;
+          cur.stage = 2;
+          ++d;
+          st[d].node = cur.cold_child;
+          st[d].stage = 0;
+        } else {
+          --d;
+        }
+      } else {
+        accumulate_edge(d);
+        --d;
+      }
+    }
+  });
+}
+
+template <int NQuad, bool HasCat>
+void Tree::TreeSHAPQuadByMapImpl(const std::unordered_map<int, double>& feature_values,
+                                 std::unordered_map<int, double>* phi) const {
+  const double* t = QuadSHAP::HostQuadNodes<NQuad>();
+  const double* w = QuadSHAP::HostQuadWeights<NQuad>();
+
+  WithQuadDFSStack<NQuad>(max_depth_, [&](QuadDFSFrame<NQuad>* st) {
+    int d = 0;
+    st[0].node = 0;
+    st[0].stage = 0;
+    for (int q = 0; q < NQuad; ++q) {
+      st[0].P[q] = 1.0;
+    }
+
+    auto accumulate_edge = [&](int cur_d) {
+      const QuadDFSFrame<NQuad>& cur = st[cur_d];
+      const QuadDFSFrame<NQuad>& child = st[cur_d + 1];
+      double term[NQuad];
+      for (int q = 0; q < NQuad; ++q) {
+        term[q] = (w[q] * child.Q[q]) * cur.edge_delta[q];
+      }
+      (*phi)[cur.feat] += QuadSHAP::PairwiseSumHost<NQuad>(term);
+      for (int q = 0; q < NQuad; ++q) {
+        st[cur_d].Q[q] = st[cur_d].Q[q] + child.Q[q];
+      }
+    };
+
+    while (d >= 0) {
+      QuadDFSFrame<NQuad>& cur = st[d];
+      if (cur.stage == 0) {
+        if (cur.node < 0) {
+          const double leaf_val = leaf_value_[~cur.node];
+          for (int q = 0; q < NQuad; ++q) {
+            cur.Q[q] = leaf_val * cur.P[q];
+          }
+          --d;
+          continue;
+        }
+        const int u = cur.node;
+        const int f = split_feature_[u];
+        const auto val_it = feature_values.find(f);
+        const double fval = (val_it != feature_values.end()) ? val_it->second : 0.0;
+        const int left = left_child_[u];
+        const int right = right_child_[u];
+        const int hot = HasCat ? Decision(fval, u) : NumericalDecision(fval, u);
+        const bool hot_is_left = (hot == left);
+        const int cold = hot_is_left ? right : left;
+        double hot_wf;
+        double cold_wf;
+        if (shap_cache_valid_) {
+          hot_wf = hot_is_left ? left_zero_fraction_[u] : right_zero_fraction_[u];
+          cold_wf = hot_is_left ? right_zero_fraction_[u] : left_zero_fraction_[u];
+        } else {
+          const double wt = data_count(u);
+          hot_wf = wt > 0.0 ? (data_count(hot) / wt) : 0.0;
+          cold_wf = wt > 0.0 ? (data_count(cold) / wt) : 0.0;
+        }
+
+        double old_z = 1.0;
+        uint8_t old_o = 1u;
+        uint8_t has_old = 0u;
+        for (int k = d - 1; k >= 0; --k) {
+          if (st[k].feat == f) {
+            old_z = st[k].edge_z;
+            old_o = st[k].edge_o;
+            has_old = 1u;
+            break;
+          }
+        }
+
+        cur.feat = f;
+        cur.hot_child = hot;
+        cur.cold_child = cold;
+        cur.hot_wf = hot_wf;
+        cur.cold_wf = cold_wf;
+        cur.old_z = old_z;
+        cur.old_o = old_o;
+        cur.has_old = has_old;
+        for (int q = 0; q < NQuad; ++q) {
+          cur.Q[q] = 0.0;
+        }
+
+        const double hot_zf = hot_wf * old_z;
+        if (hot_zf > 0.0 || old_o != 0u) {
+          ComputeQuadChildEdge<NQuad>(t, cur.P, old_z, old_o != 0u, has_old != 0u,
+                                      hot_zf, old_o != 0u, st[d + 1].P, cur.edge_delta);
+          cur.edge_z = hot_zf;
+          cur.edge_o = old_o;
+          cur.stage = 1;
+          ++d;
+          st[d].node = hot;
+          st[d].stage = 0;
+        } else {
+          const double cold_zf = cold_wf * old_z;
+          if (cold_zf > 0.0) {
+            ComputeQuadChildEdge<NQuad>(t, cur.P, old_z, old_o != 0u, has_old != 0u,
+                                        cold_zf, false, st[d + 1].P, cur.edge_delta);
+            cur.edge_z = cold_zf;
+            cur.edge_o = 0u;
+            cur.stage = 2;
+            ++d;
+            st[d].node = cold;
+            st[d].stage = 0;
+          } else {
+            --d;
+          }
+        }
+      } else if (cur.stage == 1) {
+        accumulate_edge(d);
+        const double cold_zf = cur.cold_wf * cur.old_z;
+        if (cold_zf > 0.0) {
+          ComputeQuadChildEdge<NQuad>(t, cur.P, cur.old_z, cur.old_o != 0u, cur.has_old != 0u,
+                                      cold_zf, false, st[d + 1].P, cur.edge_delta);
+          cur.edge_z = cold_zf;
+          cur.edge_o = 0u;
+          cur.stage = 2;
+          ++d;
+          st[d].node = cur.cold_child;
+          st[d].stage = 0;
+        } else {
+          --d;
+        }
+      } else {
+        accumulate_edge(d);
+        --d;
+      }
+    }
+  });
+}
+
+void Tree::TreeSHAPQuadrature(const double* feature_values, double* phi) const {
+  const int nq = QuadSHAP::SelectQuadOrder(max_depth_);
+  if (num_cat_ > 0) {
+    if (nq == 4) TreeSHAPQuadDenseImpl<4, true, false>(feature_values, 0, phi);
+    else if (nq == 8) TreeSHAPQuadDenseImpl<8, true, false>(feature_values, 0, phi);
+    else if (nq == 16) TreeSHAPQuadDenseImpl<16, true, false>(feature_values, 0, phi);
+    else TreeSHAPQuadDenseImpl<32, true, false>(feature_values, 0, phi);
+  } else {
+    if (nq == 4) TreeSHAPQuadDenseImpl<4, false, false>(feature_values, 0, phi);
+    else if (nq == 8) TreeSHAPQuadDenseImpl<8, false, false>(feature_values, 0, phi);
+    else if (nq == 16) TreeSHAPQuadDenseImpl<16, false, false>(feature_values, 0, phi);
+    else TreeSHAPQuadDenseImpl<32, false, false>(feature_values, 0, phi);
+  }
+}
+
+void Tree::TreeSHAPQuadratureByMap(const std::unordered_map<int, double>& feature_values,
+                                   std::unordered_map<int, double>* phi) const {
+  const int nq = QuadSHAP::SelectQuadOrder(max_depth_);
+  if (num_cat_ > 0) {
+    if (nq == 4) TreeSHAPQuadByMapImpl<4, true>(feature_values, phi);
+    else if (nq == 8) TreeSHAPQuadByMapImpl<8, true>(feature_values, phi);
+    else if (nq == 16) TreeSHAPQuadByMapImpl<16, true>(feature_values, phi);
+    else TreeSHAPQuadByMapImpl<32, true>(feature_values, phi);
+  } else {
+    if (nq == 4) TreeSHAPQuadByMapImpl<4, false>(feature_values, phi);
+    else if (nq == 8) TreeSHAPQuadByMapImpl<8, false>(feature_values, phi);
+    else if (nq == 16) TreeSHAPQuadByMapImpl<16, false>(feature_values, phi);
+    else TreeSHAPQuadByMapImpl<32, false>(feature_values, phi);
+  }
+}
+
+void Tree::TreeSHAPInteractionsQuadrature(const double* feature_values,
+                                          int num_features,
+                                          double* interactions) const {
+  const int nq = QuadSHAP::SelectQuadOrder(max_depth_);
+  if (num_cat_ > 0) {
+    if (nq == 4) TreeSHAPQuadDenseImpl<4, true, true>(feature_values, num_features, interactions);
+    else if (nq == 8) TreeSHAPQuadDenseImpl<8, true, true>(feature_values, num_features, interactions);
+    else if (nq == 16) TreeSHAPQuadDenseImpl<16, true, true>(feature_values, num_features, interactions);
+    else TreeSHAPQuadDenseImpl<32, true, true>(feature_values, num_features, interactions);
+  } else {
+    if (nq == 4) TreeSHAPQuadDenseImpl<4, false, true>(feature_values, num_features, interactions);
+    else if (nq == 8) TreeSHAPQuadDenseImpl<8, false, true>(feature_values, num_features, interactions);
+    else if (nq == 16) TreeSHAPQuadDenseImpl<16, false, true>(feature_values, num_features, interactions);
+    else TreeSHAPQuadDenseImpl<32, false, true>(feature_values, num_features, interactions);
+  }
+}
+
 double Tree::ExpectedValue() const {
   if (shap_cache_valid_) {
     return expected_value_;
   }
   if (num_leaves_ == 1) return LeafOutput(0);
   const double total_count = internal_count_[0];
+  if (total_count <= 0.0) return 0.0;
   double exp_value = 0.0;
   for (int i = 0; i < num_leaves(); ++i) {
     exp_value += (leaf_count_[i] / total_count)*LeafOutput(i);
@@ -3374,8 +3779,10 @@ void Tree::RecomputeMaxDepth() {
         static_cast<int>(leaf_value_.size()) >= num_leaves_) {
       const double total_count = internal_count_[0];
       double exp_value = 0.0;
-      for (int i = 0; i < num_leaves_; ++i) {
-        exp_value += (leaf_count_[i] / total_count) * leaf_value_[i];
+      if (total_count > 0.0) {
+        for (int i = 0; i < num_leaves_; ++i) {
+          exp_value += (leaf_count_[i] / total_count) * leaf_value_[i];
+        }
       }
       expected_value_ = exp_value;
       left_zero_fraction_.resize(static_cast<size_t>(num_nodes));

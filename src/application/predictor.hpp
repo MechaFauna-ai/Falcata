@@ -43,7 +43,8 @@ class Predictor {
   */
   Predictor(Boosting* boosting, int start_iteration, int num_iteration, bool is_raw_score,
             bool predict_leaf_index, bool predict_contrib, bool early_stop,
-            int early_stop_freq, double early_stop_margin) {
+            int early_stop_freq, double early_stop_margin,
+            bool predict_interactions = false) {
     if (early_stop && !boosting->NeedAccuratePrediction()) {
       PredictionEarlyStopConfig pred_early_stop_config;
       CHECK_GT(early_stop_freq, 0);
@@ -65,16 +66,21 @@ class Predictor {
     if (predict_contrib && boosting->IsLinear()) {
       Log::Fatal("Predicting SHAP feature contributions is not implemented for linear trees.");
     }
+    if (predict_interactions && boosting->IsLinear()) {
+      Log::Fatal("Predicting SHAP interaction values is not implemented for linear trees.");
+    }
 
     // the range is resolved once and kept by this predictor: InitPredict would change the range shared by every
     // prediction on the booster, so a later or concurrent prediction with another range would change this one
-    range_ = boosting->ResolvePredictRange(start_iteration, num_iteration, predict_contrib);
+    const bool need_shap = predict_contrib || predict_interactions;
+    range_ = boosting->ResolvePredictRange(start_iteration, num_iteration, need_shap);
     boosting_ = boosting;
     is_raw_score_ = is_raw_score;
     predict_leaf_index_ = predict_leaf_index;
     predict_contrib_ = predict_contrib;
-    num_pred_one_row_ = boosting_->NumPredictOneRow(start_iteration,
-        num_iteration, predict_leaf_index, predict_contrib);
+    predict_interactions_ = predict_interactions;
+    num_pred_one_row_ = boosting_->NumPredictOneRow64(start_iteration,
+        num_iteration, predict_leaf_index, predict_contrib, predict_interactions);
     num_feature_ = boosting_->MaxFeatureIdx() + 1;
     cat_ctr_pool_ = boosting_->GetCatCTRPool();
     feature_pool_ = boosting_->GetFeaturePool();
@@ -124,7 +130,7 @@ class Predictor {
   static constexpr int kSparseFeatureThreshold = 100000;
 
   inline void PredictMapRow(const std::unordered_map<int, double>& features, double* output) const {
-    CHECK(!predict_contrib_);
+    CHECK(!predict_contrib_ && !predict_interactions_);
     if (predict_leaf_index_) {
       boosting_->PredictLeafIndexByMapInRange(features, output, range_);
     } else if (is_raw_score_) {
@@ -135,6 +141,7 @@ class Predictor {
   }
 
   inline bool is_predict_contrib() const { return predict_contrib_; }
+  inline bool is_predict_interactions() const { return predict_interactions_; }
 
   inline const EmbeddedCatCTRPool* cat_ctr_pool() const { return cat_ctr_pool_; }
 
@@ -166,6 +173,8 @@ class Predictor {
   inline void PredictDenseRow(const double* features, double* output) const {
     if (predict_leaf_index_) {
       boosting_->PredictLeafIndexInRange(features, output, range_);
+    } else if (predict_interactions_) {
+      boosting_->PredictInteractionsInRange(features, output, range_);
     } else if (predict_contrib_) {
       boosting_->PredictContribInRange(features, output, range_);
     } else if (is_raw_score_) {
@@ -179,7 +188,7 @@ class Predictor {
   * \brief Thread-safe cache-blocked batch prediction for normal/raw_score/leaf_index dense rows.
   */
   inline void PredictDenseBatch(const double* const* rows, int num_rows, double* output) const {
-    CHECK(!predict_contrib_);
+    CHECK(!predict_contrib_ && !predict_interactions_);
     if (predict_leaf_index_) {
       boosting_->PredictLeafIndexBatchInRange(rows, num_rows, output, range_);
     } else {
@@ -193,7 +202,7 @@ class Predictor {
   inline bool SupportsDenseFloat() const {
     const bool use_early_stop =
         (early_stop_ptr_->round_period > 0 && early_stop_ptr_->round_period <= range_.num_iteration);
-    return !predict_leaf_index_ && !predict_contrib_ && !use_early_stop &&
+    return !predict_leaf_index_ && !predict_contrib_ && !predict_interactions_ && !use_early_stop &&
            boosting_->SupportsDenseFloatPredict();
   }
 
@@ -216,7 +225,7 @@ class Predictor {
   }
 
   inline int num_feature() const { return num_feature_; }
-  inline int num_pred_one_row() const { return num_pred_one_row_; }
+  inline int64_t num_pred_one_row() const { return num_pred_one_row_; }
   inline int num_trees_in_range() const {
     return range_.num_iteration * boosting_->NumModelPerIteration();
   }
@@ -234,13 +243,13 @@ class Predictor {
     if (!writer->Init()) {
       Log::Fatal("Prediction results file %s cannot be created", result_filename);
     }
-    const int num_pred = num_pred_one_row_;
+    const int64_t num_pred = num_pred_one_row_;
     PredictFileInBatches(data_filename, header, disable_shape_check, precise_float_parser,
                          [&writer, num_pred](data_size_t num_rows, const double* results) {
       std::vector<std::string> result_to_write(num_rows);
       #pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(static)
       for (data_size_t i = 0; i < num_rows; ++i) {
-        const double* row = results + static_cast<size_t>(i) * num_pred;
+        const double* row = results + static_cast<size_t>(i) * static_cast<size_t>(num_pred);
         result_to_write[i] = Common::Join<double>(std::vector<double>(row, row + num_pred), "\t");
       }
       for (data_size_t i = 0; i < num_rows; ++i) {
@@ -409,26 +418,34 @@ class Predictor {
     };
 
     std::vector<double> results;
+    const size_t row_bytes =
+        std::max<size_t>(1u, static_cast<size_t>(num_pred_one_row_)) * sizeof(double);
+    const data_size_t max_sub_rows = std::max<data_size_t>(
+        1, static_cast<data_size_t>((size_t(256) << 20) / row_bytes));
     std::function<void(data_size_t, const std::vector<std::string>&)>
-        process_fun = [&parser_fun, &sink, &results, this](
+        process_fun = [&parser_fun, &sink, &results, max_sub_rows, this](
                           data_size_t, const std::vector<std::string>& lines) {
       std::vector<std::pair<int, double>> oneline_features;
-      const data_size_t num_rows = static_cast<data_size_t>(lines.size());
-      // zeroed: contributions accumulate into the output
-      results.assign(static_cast<size_t>(num_rows) * num_pred_one_row_, 0.0);
-      OMP_INIT_EX();
-      #pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(static) firstprivate(oneline_features)
-      for (data_size_t i = 0; i < num_rows; ++i) {
-        OMP_LOOP_EX_BEGIN();
-        oneline_features.clear();
-        // parser
-        parser_fun(lines[i].c_str(), &oneline_features);
-        // predict
-        predict_fun_(oneline_features, results.data() + static_cast<size_t>(i) * num_pred_one_row_);
-        OMP_LOOP_EX_END();
+      const data_size_t total_rows = static_cast<data_size_t>(lines.size());
+      for (data_size_t offset = 0; offset < total_rows; offset += max_sub_rows) {
+        const data_size_t num_rows = std::min<data_size_t>(max_sub_rows, total_rows - offset);
+        // zeroed: contributions and interactions accumulate into the output
+        results.assign(static_cast<size_t>(num_rows) * static_cast<size_t>(num_pred_one_row_), 0.0);
+        OMP_INIT_EX();
+        #pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(static) firstprivate(oneline_features)
+        for (data_size_t i = 0; i < num_rows; ++i) {
+          OMP_LOOP_EX_BEGIN();
+          oneline_features.clear();
+          // parser
+          parser_fun(lines[offset + i].c_str(), &oneline_features);
+          // predict
+          predict_fun_(oneline_features,
+                       results.data() + static_cast<size_t>(i) * static_cast<size_t>(num_pred_one_row_));
+          OMP_LOOP_EX_END();
+        }
+        OMP_THROW_EX();
+        sink(num_rows, results.data());
       }
-      OMP_THROW_EX();
-      sink(num_rows, results.data());
     };
     EnsurePredictFunctions();
     predict_data_reader.ReadAllAndProcessParallel(process_fun);
@@ -460,6 +477,13 @@ class Predictor {
               boosting_->PredictLeafIndexInRange(buf, output, range_);
             });
           }
+        };
+      } else if (predict_interactions_) {
+        predict_fun_ = [this](const std::vector<std::pair<int, double>>& features,
+                              double* output) {
+          WithPredictBuffer(features, [&](const double* buf) {
+            boosting_->PredictInteractionsInRange(buf, output, range_);
+          });
         };
       } else if (predict_contrib_) {
         predict_fun_ = [this](const std::vector<std::pair<int, double>>& features,
@@ -646,8 +670,9 @@ class Predictor {
   bool is_raw_score_ = false;
   bool predict_leaf_index_ = false;
   bool predict_contrib_ = false;
+  bool predict_interactions_ = false;
   int num_feature_;
-  int num_pred_one_row_;
+  int64_t num_pred_one_row_;
   const EmbeddedCatCTRPool* cat_ctr_pool_ = nullptr;
   const EmbeddedFeaturePool* feature_pool_ = nullptr;
   const EmbeddedObliquePool* oblique_pool_ = nullptr;
