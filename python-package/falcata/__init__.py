@@ -15,6 +15,7 @@ from typing import List as _List
 from .basic import Booster, Dataset, Sequence, get_pickle_format, predict_many, register_logger, set_pickle_format
 from .callback import EarlyStopException, early_stopping, log_evaluation, record_evaluation, reset_parameter
 from .cat_ctr import CatCTRPool
+from .causal import CausalForest, UpliftForest, auuc_score, qini_auc_score, uplift_at_k
 from .compressor import (
     AddModel,
     AutoCompressedModel,
@@ -153,6 +154,11 @@ __all__ = [
     "from_catboost",
     "from_xgboost",
     "CatCTRPool",
+    "CausalForest",
+    "UpliftForest",
+    "qini_auc_score",
+    "auuc_score",
+    "uplift_at_k",
     "FeaturePool",
     "IsolationForest",
     "NeuralTabularModel",

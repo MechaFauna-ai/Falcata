@@ -6598,4 +6598,318 @@ FALCATA_C_EXPORT int FLC_EnsembleScoreStage1OOF(
     int num_threads,
     double* out_losses);
 
+typedef void* CausalForestHandle;  /*!< \brief Handle of CausalForest / UpliftForest. */
+
+/*!
+ * \brief Fit a GPU/CPU GRF-style Causal Forest or YDF-style Uplift Forest.
+ *
+ * Uses quantile-binned treatment-stratified histograms (6-tuple sufficient statistics
+ * ``(s1, sw, sy, sww, swy, st)``), deterministic Philox4x32-10 half-sample and honest splitting,
+ * optional native C++ stratified K-fold Robinson/R-learner orthogonalization via Falcata GBDT,
+ * and fused shared-memory GPU split search matching CPU execution.
+ *
+ * When ``ci_group_size >= 2``, ``num_trees`` is rounded up to a multiple of ``ci_group_size``
+ * so every tree belongs to a complete half-sample BLB group, and ``subsample_fraction`` must
+ * satisfy ``0 < subsample_fraction <= 0.5``.
+ *
+ * \param data_row_major        Row-major float32 feature matrix (nrow * ncol)
+ * \param nrow                  Number of training rows (2 <= nrow <= INT32_MAX)
+ * \param ncol                  Number of features (>= 1)
+ * \param y                     Outcome vector of length nrow (finite float64)
+ * \param treatment             Treatment vector of length nrow (binary {0, 1} for uplift;
+ *                              arbitrary finite float64 with positive variance for GRF)
+ * \param sample_weight         Optional non-negative sample weights of length nrow (may be nullptr)
+ * \param treatment_arm         Optional binary {0, 1} original treatment arm indicator of length nrow
+ *                              (may be nullptr; preserves min_treatment_leaf when passing pre-residualized W)
+ * \param y_hat                 Optional precomputed nuisance outcome E[Y|X] of length nrow (may be nullptr)
+ * \param w_hat                 Optional precomputed nuisance propensity E[W|X] of length nrow (may be nullptr)
+ * \param num_trees             Requested number of trees (>= 1; rounded up to a multiple of ci_group_size when >= 2)
+ * \param max_depth             Maximum depth per tree (1..20)
+ * \param max_leaves            Maximum leaves per tree (>= 2; capped at 2^max_depth)
+ * \param max_bins              Maximum histogram bins per feature (2..255; bin 255 reserved for NaN)
+ * \param min_samples_leaf      Minimum weighted observations per child leaf (>= 1)
+ * \param min_treatment_leaf    Minimum treated & control weight per child leaf for binary treatment (>= 1)
+ * \param criterion             0 = grf, 1 = kl, 2 = euclidean, 3 = chi_squared
+ * \param honest                1 = strict honest disjoint structure/estimation split, 0 = in-sample leaf estimates
+ * \param honest_fraction       Fraction of each tree's subsample reserved for honest leaf estimation in (0, 1)
+ * \param subsample_fraction    Subsample fraction per tree in (0, 1] (must be <= 0.5 when ci_group_size >= 2)
+ * \param colsample_fraction    Fraction of candidate features sampled per node in (0, 1]
+ * \param alpha_imbalance       Minimum child weight (and stabilized variance) fraction of parent in [0, 0.5)
+ * \param stabilize_splits      1 = GRF treatment-variance balance constraint, 0 = weight balance only
+ * \param normalization_penalty 1 = Rzepakowski-Jaroszewicz uplift split normalization, 0 = raw divergence gain
+ * \param ci_group_size         Trees per Bootstrap-of-Little-Bags half-sample group (>= 1; >= 2 enables BLB variance)
+ * \param default_aggregation   Default inference aggregation saved in model: 0 = grf, 1 = tree_mean
+ * \param orthogonalize         1 = apply Robinson/R-learner centering (criterion == 0 only), 0 = raw W and Y
+ * \param nuisance_folds        Number of stratified cross-fitting folds (>= 2) when orthogonalize == 1
+ * \param nuisance_params       Optional space-separated Falcata parameter overrides for nuisance GBDT (may be nullptr)
+ * \param use_cuda              1 = train on CUDA GPU, 0 = train on CPU
+ * \param gpu_device_id         CUDA device ordinal (>= 0); preserved in the model for subsequent CUDA prediction
+ * \param seed                  Deterministic 64-bit Philox4x32-10 seed
+ * \param num_threads           OpenMP threads on CPU (<= 0 uses default)
+ * \param[out] out_y_hat        Optional output buffer of length nrow receiving used/fitted E[Y|X] (may be nullptr)
+ * \param[out] out_w_hat        Optional output buffer of length nrow receiving used/fitted E[W|X] (may be nullptr)
+ * \param[out] out_handle       Output CausalForestHandle; free with FLC_CausalForestFree
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_CausalForestFit(const float* data_row_major,
+                                         int64_t nrow,
+                                         int32_t ncol,
+                                         const double* y,
+                                         const double* treatment,
+                                         const double* sample_weight,
+                                         const uint8_t* treatment_arm,
+                                         const double* y_hat,
+                                         const double* w_hat,
+                                         int32_t num_trees,
+                                         int32_t max_depth,
+                                         int32_t max_leaves,
+                                         int32_t max_bins,
+                                         int32_t min_samples_leaf,
+                                         int32_t min_treatment_leaf,
+                                         int32_t criterion,
+                                         int32_t honest,
+                                         double honest_fraction,
+                                         double subsample_fraction,
+                                         double colsample_fraction,
+                                         double alpha_imbalance,
+                                         int32_t stabilize_splits,
+                                         int32_t normalization_penalty,
+                                         int32_t ci_group_size,
+                                         int32_t default_aggregation,
+                                         int32_t orthogonalize,
+                                         int32_t nuisance_folds,
+                                         const char* nuisance_params,
+                                         int32_t use_cuda,
+                                         int32_t gpu_device_id,
+                                         uint64_t seed,
+                                         int32_t num_threads,
+                                         double* out_y_hat,
+                                         double* out_w_hat,
+                                         CausalForestHandle* out_handle);
+
+/*!
+ * \brief Predict CATE / uplift (and optional exact GRF influence-function BLB standard error) on CPU or CUDA.
+ *
+ * \param handle           Fitted CausalForestHandle
+ * \param data_row_major   Row-major float32 feature matrix (nrow * ncol); may be nullptr when nrow == 0
+ * \param nrow             Number of rows to predict (>= 0)
+ * \param ncol             Number of features (must match fitted model)
+ * \param aggregation_mode -1 = model default, 0 = exact O(T*D) GRF forest-weighted CATE, 1 = tree-averaged leaf CATE
+ * \param use_cuda         1 = predict on CUDA GPU (uses model's gpu_device_id), 0 = predict on CPU
+ * \param num_threads      OpenMP threads on CPU (<= 0 uses default)
+ * \param[out] out_cate    Output CATE/uplift vector of length nrow (NaN if no valid tree contributes)
+ * \param[out] out_std     Optional (may be nullptr) output Bayes-debiased BLB standard error vector of length nrow
+ *                         (NaN when ci_group_size < 2 or fewer than 2 complete valid half-sample groups exist)
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_CausalForestPredict(CausalForestHandle handle,
+                                             const float* data_row_major,
+                                             int64_t nrow,
+                                             int32_t ncol,
+                                             int32_t aggregation_mode,
+                                             int32_t use_cuda,
+                                             int32_t num_threads,
+                                             double* out_cate,
+                                             double* out_std);
+
+/*!
+ * \brief Predict CATE / uplift and two-sided ``(1 - alpha)`` asymptotic confidence intervals natively.
+ *
+ * \param handle           Fitted CausalForestHandle
+ * \param data_row_major   Row-major float32 feature matrix (nrow * ncol); may be nullptr when nrow == 0
+ * \param nrow             Number of rows to predict (>= 0)
+ * \param ncol             Number of features (must match fitted model)
+ * \param aggregation_mode -1 = model default, 0 = grf, 1 = tree_mean
+ * \param alpha            Two-sided significance level in (0, 1) (e.g., 0.05 for 95% CI)
+ * \param use_cuda         1 = predict on CUDA GPU, 0 = predict on CPU
+ * \param num_threads      OpenMP threads on CPU (<= 0 uses default)
+ * \param[out] out_cate    Output CATE vector of length nrow
+ * \param[out] out_lower   Output lower CI bound vector of length nrow
+ * \param[out] out_upper   Output upper CI bound vector of length nrow
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_CausalForestPredictInterval(CausalForestHandle handle,
+                                                     const float* data_row_major,
+                                                     int64_t nrow,
+                                                     int32_t ncol,
+                                                     int32_t aggregation_mode,
+                                                     double alpha,
+                                                     int32_t use_cuda,
+                                                     int32_t num_threads,
+                                                     double* out_cate,
+                                                     double* out_lower,
+                                                     double* out_upper);
+
+/*!
+ * \brief Estimate Sample Average Treatment Effect (SATE = mean_{x in X} tau(x)) and its exact
+ *        joint half-sample BLB standard error and ``(1 - alpha)`` confidence interval.
+ *
+ * Accounts for cross-row correlation induced by shared trees and half-samples by aggregating
+ * per-tree influence functions across all rows before computing Bayes-debiased BLB variance.
+ *
+ * \param handle           Fitted CausalForestHandle
+ * \param data_row_major   Row-major float32 feature matrix (nrow * ncol); may be nullptr when nrow == 0
+ * \param nrow             Number of evaluation rows (>= 0)
+ * \param ncol             Number of features (must match fitted model)
+ * \param aggregation_mode -1 = model default, 0 = grf, 1 = tree_mean
+ * \param alpha            Two-sided significance level in (0, 1)
+ * \param use_cuda         1 = execute on CUDA GPU, 0 = execute on CPU
+ * \param num_threads      OpenMP threads on CPU (<= 0 uses default)
+ * \param[out] out_ate     Output SATE estimate (NaN if nrow == 0 or no valid predictions)
+ * \param[out] out_se      Optional output joint BLB standard error (may be nullptr)
+ * \param[out] out_lower   Optional output lower CI bound (may be nullptr)
+ * \param[out] out_upper   Optional output upper CI bound (may be nullptr)
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_CausalForestEstimateATE(CausalForestHandle handle,
+                                                 const float* data_row_major,
+                                                 int64_t nrow,
+                                                 int32_t ncol,
+                                                 int32_t aggregation_mode,
+                                                 double alpha,
+                                                 int32_t use_cuda,
+                                                 int32_t num_threads,
+                                                 double* out_ate,
+                                                 double* out_se,
+                                                 double* out_lower,
+                                                 double* out_upper);
+
+/*!
+ * \brief Compute tie-invariant uplift evaluation metrics (Qini, AUUC, Uplift-at-k) natively in C++.
+ *
+ * Cumulative curves are evaluated at distinct predicted score thresholds (tie blocks are aggregated
+ * as a unit) and boundary ties in Uplift-at-k use exact expected-value interpolation, guaranteeing
+ * strict permutation invariance and zero excess score for constant predictions.
+ *
+ * \param y_true            Finite outcome vector of length nrow
+ * \param uplift_pred       Finite predicted uplift vector of length nrow
+ * \param treatment         Binary {0, 1} treatment vector of length nrow (both arms required)
+ * \param nrow              Number of rows (>= 1)
+ * \param k_fraction        Top fraction in (0, 1] for Uplift-at-k
+ * \param normalize         1 = normalize Qini by total treated count and return excess AUUC above random;
+ *                          0 = return raw excess Qini area and raw AUUC area
+ * \param[out] out_qini     Optional output Qini score (may be nullptr)
+ * \param[out] out_auuc     Optional output AUUC score (may be nullptr)
+ * \param[out] out_uplift_k Optional output Uplift-at-k score (may be nullptr)
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_UpliftMetrics(const double* y_true,
+                                       const double* uplift_pred,
+                                       const double* treatment,
+                                       int64_t nrow,
+                                       double k_fraction,
+                                       int32_t normalize,
+                                       double* out_qini,
+                                       double* out_auuc,
+                                       double* out_uplift_k);
+
+/*!
+ * \brief Query complete fitted metadata and gain-weighted feature importances from a CausalForestHandle.
+ *
+ * All output pointers are optional (may be nullptr). When ``out_feature_importances`` is non-null,
+ * it must point to a caller-allocated buffer of at least ``num_features`` float64 elements.
+ *
+ * \param handle                      Fitted CausalForestHandle
+ * \param[out] out_num_trees          Actual number of fitted trees
+ * \param[out] out_num_features       Number of input features
+ * \param[out] out_max_depth          Configured max_depth
+ * \param[out] out_max_leaves         Configured max_leaves
+ * \param[out] out_max_bins           Configured max_bins
+ * \param[out] out_min_samples_leaf   Configured min_samples_leaf
+ * \param[out] out_min_treatment_leaf Configured min_treatment_leaf
+ * \param[out] out_criterion          Split criterion id (0..3)
+ * \param[out] out_honest             1 if honest, 0 otherwise
+ * \param[out] out_stabilize_splits   1 if stabilized, 0 otherwise
+ * \param[out] out_norm_penalty       1 if uplift normalization enabled, 0 otherwise
+ * \param[out] out_ci_group_size      BLB group size
+ * \param[out] out_default_agg        Default aggregation id (0 = grf, 1 = tree_mean)
+ * \param[out] out_seed               64-bit Philox seed
+ * \param[out] out_honest_fraction    Configured honest_fraction
+ * \param[out] out_subsample_fraction Configured subsample_fraction
+ * \param[out] out_colsample_fraction Configured colsample_fraction
+ * \param[out] out_alpha_imbalance    Configured alpha_imbalance
+ * \param[out] out_feature_importances Optional buffer of length num_features for raw gain importances
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_CausalForestGetInfo(CausalForestHandle handle,
+                                             int32_t* out_num_trees,
+                                             int32_t* out_num_features,
+                                             int32_t* out_max_depth,
+                                             int32_t* out_max_leaves,
+                                             int32_t* out_max_bins,
+                                             int32_t* out_min_samples_leaf,
+                                             int32_t* out_min_treatment_leaf,
+                                             int32_t* out_criterion,
+                                             int32_t* out_honest,
+                                             int32_t* out_stabilize_splits,
+                                             int32_t* out_norm_penalty,
+                                             int32_t* out_ci_group_size,
+                                             int32_t* out_default_agg,
+                                             uint64_t* out_seed,
+                                             double* out_honest_fraction,
+                                             double* out_subsample_fraction,
+                                             double* out_colsample_fraction,
+                                             double* out_alpha_imbalance,
+                                             double* out_feature_importances);
+
+/*!
+ * \brief Save a fitted CausalForestHandle to a native FLCF binary file.
+ *
+ * \param handle   Fitted CausalForestHandle
+ * \param filename Destination file path (UTF-8, non-null)
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_CausalForestSaveToFile(CausalForestHandle handle, const char* filename);
+
+/*!
+ * \brief Serialize a fitted CausalForestHandle to a caller-provided buffer (two-call contract).
+ *
+ * Call once with ``buffer_len == 0`` (and ``out_buffer == nullptr``) to obtain the required byte
+ * size in ``*out_len``, then call again with a buffer of at least ``*out_len`` bytes.
+ *
+ * \param handle          Fitted CausalForestHandle
+ * \param buffer_len      Size of out_buffer in bytes (0 to query required size)
+ * \param[out] out_len    Required/written byte length
+ * \param[out] out_buffer Destination buffer (may be nullptr when buffer_len == 0)
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_CausalForestSaveToBuffer(CausalForestHandle handle,
+                                                  int64_t buffer_len,
+                                                  int64_t* out_len,
+                                                  char* out_buffer);
+
+/*!
+ * \brief Load a CausalForestHandle from a native FLCF binary file.
+ *
+ * \param filename        Path to FLCF binary file (non-null)
+ * \param gpu_device_id   CUDA device ordinal for subsequent GPU prediction (>= 0; < 0 keeps stored ordinal)
+ * \param[out] out_handle Output CausalForestHandle; free with FLC_CausalForestFree
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_CausalForestLoadFromFile(const char* filename,
+                                                  int32_t gpu_device_id,
+                                                  CausalForestHandle* out_handle);
+
+/*!
+ * \brief Deserialize a CausalForestHandle from an FLCF binary buffer.
+ *
+ * \param buffer          Pointer to FLCF binary bytes
+ * \param buffer_len      Byte length of buffer (>= 0)
+ * \param gpu_device_id   CUDA device ordinal for subsequent GPU prediction (>= 0; < 0 keeps stored ordinal)
+ * \param[out] out_handle Output CausalForestHandle; free with FLC_CausalForestFree
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_CausalForestLoadFromBuffer(const char* buffer,
+                                                    int64_t buffer_len,
+                                                    int32_t gpu_device_id,
+                                                    CausalForestHandle* out_handle);
+
+/*!
+ * \brief Free a CausalForestHandle allocated by FLC_CausalForestFit or FLC_CausalForestLoad*.
+ *
+ * \param handle Handle to release (nullptr is a safe no-op)
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_CausalForestFree(CausalForestHandle handle);
+
 #endif  /* FALCATA_INCLUDE_FALCATA_C_API_H_ */
