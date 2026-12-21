@@ -6348,7 +6348,7 @@ FALCATA_C_EXPORT int FLC_EnsembleScoreStage1OOF(
     int num_threads,
     double* out_losses);
 
-typedef void* CausalForestHandle;
+typedef void* CausalForestHandle;  /*!< \brief Handle of CausalForest / UpliftForest. */
 
 /*!
  * \brief Fit a GPU/CPU GRF-style Causal Forest or YDF-style Uplift Forest.
