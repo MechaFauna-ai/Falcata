@@ -192,7 +192,7 @@ void CUDABestSplitFinder::MarkCEGBLazyFeatureUsed(
   uint32_t* bitset_ptr = cuda_cegb_lazy_bitset_.RawData() +
                          static_cast<size_t>(inner_feature_index) * cegb_lazy_words_per_feature_;
   const int num_blocks = CUDABlockCount(num_data_in_leaf, 256);
-  MarkCEGBLazyFeatureUsedKernel<<<num_blocks, 256>>>(leaf_data_indices, num_data_in_leaf, bitset_ptr);
+  MarkCEGBLazyFeatureUsedKernel<<<num_blocks, 256, 0, exec_stream_>>>(leaf_data_indices, num_data_in_leaf, bitset_ptr);
 }
 
 __global__ void RefreshLeafSplitsDataIndicesKernel(
@@ -209,7 +209,7 @@ void CUDABestSplitFinder::RefreshLeafSplitsDataIndices(
     CUDALeafSplitsStruct* leaf_splits,
     const data_size_t* data_indices,
     const data_size_t num_data_in_leaf) {
-  RefreshLeafSplitsDataIndicesKernel<<<1, 1>>>(leaf_splits, data_indices, num_data_in_leaf);
+  RefreshLeafSplitsDataIndicesKernel<<<1, 1, 0, exec_stream_>>>(leaf_splits, data_indices, num_data_in_leaf);
 }
 
 __global__ void ComputeCEGBLazyCostKernel(
@@ -1315,13 +1315,14 @@ void CUDABestSplitFinder::LaunchComputeForcedSplitKernel(
   const uint32_t threshold,
   const data_size_t num_data_in_leaf,
   CUDASplitInfo* out) {
-  ComputeForcedSplitKernel<<<1, 1>>>(
+  ComputeForcedSplitKernel<<<1, 1, 0, exec_stream_>>>(
     leaf_splits, device_task, threshold, num_data_in_leaf,
     lambda_l1_, lambda_l2_, path_smooth_, max_delta_step_, min_gain_to_split_, out);
 }
 
 void CUDABestSplitFinder::LaunchInvalidateLeafBestSplitKernel(const int left_leaf_index, const int right_leaf_index) {
-  InvalidateLeafBestSplitKernel<<<1, 1>>>(left_leaf_index, right_leaf_index, cuda_leaf_best_split_info_.RawData());
+  InvalidateLeafBestSplitKernel<<<1, 1, 0, exec_stream_>>>(
+    left_leaf_index, right_leaf_index, cuda_leaf_best_split_info_.RawData());
 }
 
 __global__ void SyncBestSplitForLeafKernel(const int smaller_leaf_index, const int larger_leaf_index,
@@ -1443,7 +1444,7 @@ void CUDABestSplitFinder::LaunchSyncBestSplitForLeafKernel(
   const bool is_smaller_leaf_valid,
   const bool is_larger_leaf_valid) {
   if (!is_smaller_leaf_valid || !is_larger_leaf_valid) {
-    SetInvalidLeafSplitInfoKernel<<<1, 1>>>(
+    SetInvalidLeafSplitInfoKernel<<<1, 1, 0, exec_stream_>>>(
       cuda_leaf_best_split_info_.RawData(),
       is_smaller_leaf_valid, is_larger_leaf_valid,
       host_smaller_leaf_index, host_larger_leaf_index);
@@ -1505,7 +1506,7 @@ void CUDABestSplitFinder::LaunchSyncBestSplitForLeafKernel(
     }
   } else {
     const bool larger_only = (!is_smaller_leaf_valid && is_larger_leaf_valid);
-    SyncBestSplitForLeafKernel<<<num_blocks_per_leaf, NUM_TASKS_PER_SYNC_BLOCK>>>(
+    SyncBestSplitForLeafKernel<<<num_blocks_per_leaf, NUM_TASKS_PER_SYNC_BLOCK, 0, exec_stream_>>>(
       host_smaller_leaf_index,
       host_larger_leaf_index,
       cuda_leaf_best_split_info_.RawData(),
@@ -1517,8 +1518,7 @@ void CUDABestSplitFinder::LaunchSyncBestSplitForLeafKernel(
       larger_only,
       num_leaves_);
     if (num_blocks_per_leaf > 1) {
-      SynchronizeCUDADevice(__FILE__, __LINE__);
-      SyncBestSplitForLeafKernelAllBlocks<<<1, 1>>>(
+      SyncBestSplitForLeafKernelAllBlocks<<<1, 1, 0, exec_stream_>>>(
         host_smaller_leaf_index,
         host_larger_leaf_index,
         num_blocks_per_leaf,
@@ -1804,9 +1804,17 @@ void CUDABestSplitFinder::LaunchFindBestFromAllSplitsKernel(
     cuda_best_split_info_buffer_.RawData(),
     cuda_leaf_best_split_info_.RawData());
   std::vector<int> host_leaf_best_split_info_buffer(8, 0);
-  // the synchronous copy runs on the legacy default stream, which waits for both kernels above on the blocking
-  // cuda_streams_
-  CopyFromCUDADeviceToHost<int>(host_leaf_best_split_info_buffer.data(), cuda_best_split_info_buffer_.RawData(), 8, __FILE__, __LINE__);
+  if (exec_stream_ != nullptr) {
+    CopyFromCUDADeviceToHostAsync<int>(host_leaf_best_split_info_buffer.data(),
+                                       cuda_best_split_info_buffer_.RawData(), 8,
+                                       exec_stream_, __FILE__, __LINE__);
+    SynchronizeCUDAStream(exec_stream_, __FILE__, __LINE__);
+  } else {
+    // the synchronous copy runs on the legacy default stream, which waits for both kernels above on the blocking
+    // cuda_streams_
+    CopyFromCUDADeviceToHost<int>(host_leaf_best_split_info_buffer.data(),
+                                  cuda_best_split_info_buffer_.RawData(), 8, __FILE__, __LINE__);
+  }
   *smaller_leaf_best_split_feature = host_leaf_best_split_info_buffer[0];
   *smaller_leaf_best_split_threshold = static_cast<uint32_t>(host_leaf_best_split_info_buffer[1]);
   *smaller_leaf_best_split_default_left = static_cast<uint8_t>(host_leaf_best_split_info_buffer[2]);
@@ -1858,7 +1866,7 @@ void CUDABestSplitFinder::LaunchAllocateCatVectorsKernel(
     return;
   }
   const int num_blocks = (static_cast<int>(len) + NUM_THREADS_PER_BLOCK_BEST_SPLIT_FINDER - 1) / NUM_THREADS_PER_BLOCK_BEST_SPLIT_FINDER;
-  AllocateCatVectorsKernel<<<num_blocks, NUM_THREADS_PER_BLOCK_BEST_SPLIT_FINDER>>>(
+  AllocateCatVectorsKernel<<<num_blocks, NUM_THREADS_PER_BLOCK_BEST_SPLIT_FINDER, 0, exec_stream_>>>(
     cuda_split_infos, len, max_num_categories_in_split_, has_categorical_feature_, cat_threshold_vec, cat_threshold_real_vec);
 }
 
@@ -1880,7 +1888,7 @@ void CUDABestSplitFinder::LaunchInitCUDARandomKernel() {
   }
   const int num_blocks = (static_cast<int>(cuda_randoms_.Size()) +
     NUM_THREADS_PER_BLOCK_BEST_SPLIT_FINDER - 1) / NUM_THREADS_PER_BLOCK_BEST_SPLIT_FINDER;
-  InitCUDARandomKernel<<<num_blocks, NUM_THREADS_PER_BLOCK_BEST_SPLIT_FINDER>>>(extra_seed_,
+  InitCUDARandomKernel<<<num_blocks, NUM_THREADS_PER_BLOCK_BEST_SPLIT_FINDER, 0, exec_stream_>>>(extra_seed_,
     static_cast<int>(cuda_randoms_.Size()), cuda_randoms_.RawData());
 }
 

@@ -628,14 +628,28 @@ void CUDABestSplitFinder::ResetConfig(const Config* config, const hist_t* cuda_h
   max_delta_step_ = config->max_delta_step;
   cuda_hist_ = cuda_hist;
 
+  if (exec_stream_ != nullptr) {
+    // Ensure all prior work on the non-blocking exec stream has completed before
+    // resizing/freeing split-info or categorical-threshold buffers on this slot.
+    SynchronizeCUDAStream(exec_stream_, __FILE__, __LINE__);
+  }
   feature_contri_ = config->feature_contri;
   SetTaskFeaturePenalties();
   UpdateMonotoneConstraints(config);
-  CopyFromHostToCUDADevice<SplitFindTask>(cuda_split_find_tasks_.RawData(),
-                                          split_find_tasks_.data(),
-                                          split_find_tasks_.size(),
-                                          __FILE__,
-                                          __LINE__);
+  if (exec_stream_ != nullptr) {
+    CopyFromHostToCUDADeviceAsync<SplitFindTask>(cuda_split_find_tasks_.RawData(),
+                                                 split_find_tasks_.data(),
+                                                 split_find_tasks_.size(),
+                                                 exec_stream_,
+                                                 __FILE__,
+                                                 __LINE__);
+  } else {
+    CopyFromHostToCUDADevice<SplitFindTask>(cuda_split_find_tasks_.RawData(),
+                                            split_find_tasks_.data(),
+                                            split_find_tasks_.size(),
+                                            __FILE__,
+                                            __LINE__);
+  }
   UpdateWarpFindEligibility();
 
   const int num_task_blocks = (num_tasks_ + NUM_TASKS_PER_SYNC_BLOCK - 1) / NUM_TASKS_PER_SYNC_BLOCK;
@@ -643,15 +657,16 @@ void CUDABestSplitFinder::ResetConfig(const Config* config, const hist_t* cuda_h
   const size_t old_leaf_capacity = cuda_leaf_best_split_info_.Size();
   cuda_leaf_best_split_info_.Resize(cuda_best_leaf_split_info_buffer_size);
   if (cuda_best_leaf_split_info_buffer_size > old_leaf_capacity) {
-    SetCUDAMemory<CUDASplitInfo>(cuda_leaf_best_split_info_.RawData() + old_leaf_capacity, 0,
-      cuda_best_leaf_split_info_buffer_size - old_leaf_capacity, __FILE__, __LINE__);
+    SetCUDAMemoryAsync<CUDASplitInfo>(cuda_leaf_best_split_info_.RawData() + old_leaf_capacity, 0,
+      cuda_best_leaf_split_info_buffer_size - old_leaf_capacity, exec_stream_, __FILE__, __LINE__);
   }
   max_num_categories_in_split_ = std::min(max_cat_threshold_, max_num_categorical_bin_ / 2);
   size_t total_cat_threshold_size = max_num_categories_in_split_ * cuda_best_leaf_split_info_buffer_size;
   cuda_cat_threshold_leaf_.ResizeDiscard(total_cat_threshold_size);
   cuda_cat_threshold_real_leaf_.ResizeDiscard(total_cat_threshold_size);
   if (total_cat_threshold_size > 0) {
-    SetCUDAMemory<int>(cuda_cat_threshold_real_leaf_.RawData(), 0, total_cat_threshold_size, __FILE__, __LINE__);
+    SetCUDAMemoryAsync<int>(cuda_cat_threshold_real_leaf_.RawData(), 0,
+      total_cat_threshold_size, exec_stream_, __FILE__, __LINE__);
   }
   AllocateCatVectors(cuda_leaf_best_split_info_.RawData(), cuda_cat_threshold_leaf_.RawData(), cuda_cat_threshold_real_leaf_.RawData(), cuda_best_leaf_split_info_buffer_size);
 
@@ -776,7 +791,8 @@ void CUDABestSplitFinder::SetCEGB(
     if (!keep_lazy) {
       cuda_cegb_lazy_bitset_.Resize(total_words);
       if (total_words > 0) {
-        SetCUDAMemory<uint32_t>(cuda_cegb_lazy_bitset_.RawData(), 0, total_words, __FILE__, __LINE__);
+        SetCUDAMemoryAsync<uint32_t>(cuda_cegb_lazy_bitset_.RawData(), 0, total_words,
+                                     exec_stream_, __FILE__, __LINE__);
       }
     }
     std::vector<double> host_lazy_penalty(static_cast<size_t>(num_features_), 0.0);
@@ -797,8 +813,13 @@ void CUDABestSplitFinder::SetCEGB(
 }
 
 void CUDABestSplitFinder::GetLeafBestSplitInfo(const int leaf_index, CUDASplitInfo* out) const {
-  CopyFromCUDADeviceToHost<CUDASplitInfo>(out, cuda_leaf_best_split_info_.RawDataReadOnly() + leaf_index,
-                                          1, __FILE__, __LINE__);
+  const CUDASplitInfo* src = cuda_leaf_best_split_info_.RawDataReadOnly() + leaf_index;
+  if (exec_stream_ != nullptr) {
+    CopyFromCUDADeviceToHostAsync<CUDASplitInfo>(out, src, 1, exec_stream_, __FILE__, __LINE__);
+    SynchronizeCUDAStream(exec_stream_, __FILE__, __LINE__);
+  } else {
+    CopyFromCUDADeviceToHost<CUDASplitInfo>(out, src, 1, __FILE__, __LINE__);
+  }
 }
 
 void CUDABestSplitFinder::MarkFeatureUsedInSplit(const int inner_feature_index) {
@@ -831,10 +852,17 @@ void CUDABestSplitFinder::MarkFeatureUsedInSplit(const int inner_feature_index) 
     }
   }
   if (first_task >= 0) {
-    CopyFromHostToCUDADevice<double>(cuda_task_cegb_penalty_.RawData() + first_task,
-                                     cegb_host_task_penalty_.data() + first_task,
-                                     static_cast<size_t>(last_task - first_task + 1),
-                                     __FILE__, __LINE__);
+    const size_t count = static_cast<size_t>(last_task - first_task + 1);
+    if (exec_stream_ != nullptr) {
+      CopyFromHostToCUDADeviceAsync<double>(cuda_task_cegb_penalty_.RawData() + first_task,
+                                            cegb_host_task_penalty_.data() + first_task,
+                                            count, exec_stream_, __FILE__, __LINE__);
+      SynchronizeCUDAStream(exec_stream_, __FILE__, __LINE__);
+    } else {
+      CopyFromHostToCUDADevice<double>(cuda_task_cegb_penalty_.RawData() + first_task,
+                                       cegb_host_task_penalty_.data() + first_task,
+                                       count, __FILE__, __LINE__);
+    }
   }
 }
 
@@ -1328,10 +1356,15 @@ void CUDABestSplitFinder::FindBestSplitsForLeafVector(
 void CUDABestSplitFinder::EnsureHybridLevelCapacity(const int num_pairs) {
   const size_t needed = 2 * static_cast<size_t>(num_tasks_) * static_cast<size_t>(num_pairs);
   if (cuda_best_split_info_.Size() < needed) {
+    if (exec_stream_ != nullptr) {
+      // Wait for any in-flight work on the non-blocking exec stream before
+      // reallocating/freeing split-info and categorical-threshold slabs.
+      SynchronizeCUDAStream(exec_stream_, __FILE__, __LINE__);
+    }
     const size_t old_capacity = cuda_best_split_info_.Size();
     cuda_best_split_info_.Resize(needed);
-    SetCUDAMemory<CUDASplitInfo>(cuda_best_split_info_.RawData() + old_capacity, 0, needed - old_capacity,
-                                __FILE__, __LINE__);
+    SetCUDAMemoryAsync<CUDASplitInfo>(cuda_best_split_info_.RawData() + old_capacity, 0, needed - old_capacity,
+                                      exec_stream_, __FILE__, __LINE__);
     // (re)initialize the categorical-threshold slab of every slot: the batched
     // level find writes categorical thresholds into the per-slot slabs, so they
     // must grow with the output buffer (numerical-only datasets just get their
@@ -1453,14 +1486,23 @@ const CUDASplitInfo* CUDABestSplitFinder::ComputeForcedSplit(
                                  threshold,
                                  num_data_in_leaf,
                                  device_slot);
-  SynchronizeCUDADevice(__FILE__, __LINE__);
-  CopyFromCUDADeviceToHost<CUDASplitInfo>(out_host, device_slot, 1, __FILE__, __LINE__);
+  if (exec_stream_ != nullptr) {
+    CopyFromCUDADeviceToHostAsync<CUDASplitInfo>(out_host, device_slot, 1, exec_stream_, __FILE__, __LINE__);
+    SynchronizeCUDAStream(exec_stream_, __FILE__, __LINE__);
+  } else {
+    SynchronizeCUDADevice(__FILE__, __LINE__);
+    CopyFromCUDADeviceToHost<CUDASplitInfo>(out_host, device_slot, 1, __FILE__, __LINE__);
+  }
   return device_slot;
 }
 
 void CUDABestSplitFinder::InvalidateLeafBestSplit(const int left_leaf_index, const int right_leaf_index) {
   LaunchInvalidateLeafBestSplitKernel(left_leaf_index, right_leaf_index);
-  SynchronizeCUDADevice(__FILE__, __LINE__);
+  if (exec_stream_ != nullptr) {
+    SynchronizeCUDAStream(exec_stream_, __FILE__, __LINE__);
+  } else {
+    SynchronizeCUDADevice(__FILE__, __LINE__);
+  }
 }
 
 void CUDABestSplitFinder::EnsureLevelNodeMaskCapacity() {
@@ -1589,10 +1631,24 @@ void CUDABestSplitFinder::NodeTaskTables(const int k, std::vector<int>* task_inn
 void CUDABestSplitFinder::SetUsedFeatureByNode(const std::vector<int8_t>& is_feature_used_by_smaller_node,
                                                const std::vector<int8_t>& is_feature_used_by_larger_node) {
   if (select_features_by_node_) {
-    CopyFromHostToCUDADevice<int8_t>(is_feature_used_by_smaller_node_.RawData(),
-                                     is_feature_used_by_smaller_node.data(), is_feature_used_by_smaller_node.size(), __FILE__, __LINE__);
-    CopyFromHostToCUDADevice<int8_t>(is_feature_used_by_larger_node_.RawData(),
-                                     is_feature_used_by_larger_node.data(), is_feature_used_by_larger_node.size(), __FILE__, __LINE__);
+    if (exec_stream_ != nullptr) {
+      CopyFromHostToCUDADeviceAsync<int8_t>(is_feature_used_by_smaller_node_.RawData(),
+                                            is_feature_used_by_smaller_node.data(),
+                                            is_feature_used_by_smaller_node.size(),
+                                            exec_stream_, __FILE__, __LINE__);
+      CopyFromHostToCUDADeviceAsync<int8_t>(is_feature_used_by_larger_node_.RawData(),
+                                            is_feature_used_by_larger_node.data(),
+                                            is_feature_used_by_larger_node.size(),
+                                            exec_stream_, __FILE__, __LINE__);
+      SynchronizeCUDAStream(exec_stream_, __FILE__, __LINE__);
+    } else {
+      CopyFromHostToCUDADevice<int8_t>(is_feature_used_by_smaller_node_.RawData(),
+                                       is_feature_used_by_smaller_node.data(),
+                                       is_feature_used_by_smaller_node.size(), __FILE__, __LINE__);
+      CopyFromHostToCUDADevice<int8_t>(is_feature_used_by_larger_node_.RawData(),
+                                       is_feature_used_by_larger_node.data(),
+                                       is_feature_used_by_larger_node.size(), __FILE__, __LINE__);
+    }
   }
 }
 

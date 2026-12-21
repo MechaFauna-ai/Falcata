@@ -209,6 +209,18 @@ void SetCUDAMemory(T* dst_ptr, int value, size_t size, const char* file, const i
 }
 
 template <typename T>
+void SetCUDAMemoryAsync(T* dst_ptr, int value, size_t size, cudaStream_t stream, const char* file, const int line) {
+  if (size == 0) {
+    return;
+  }
+  if (stream != nullptr) {
+    CUDASUCCESS_OR_FATAL_OUTER(cudaMemsetAsync(reinterpret_cast<void*>(dst_ptr), value, size * sizeof(T), stream));
+  } else {
+    SetCUDAMemory<T>(dst_ptr, value, size, file, line);
+  }
+}
+
+template <typename T>
 void DeallocateCUDAMemory(T** ptr, const char* file, const int line) {
   if (*ptr != nullptr) {
     CUDASUCCESS_OR_FATAL_OUTER(cudaFree(reinterpret_cast<void*>(*ptr)));

@@ -3239,15 +3239,15 @@ void CUDADataPartition::LaunchAddPredictionToScoreVectorKernel(
   const data_size_t num_data_in_root = root_num_data();
   const int num_blocks = (num_data_in_root + FILL_INDICES_BLOCK_SIZE_DATA_PARTITION - 1) / FILL_INDICES_BLOCK_SIZE_DATA_PARTITION;
   if (use_bagging_) {
-    AddPredictionToScoreVectorKernel<true><<<num_blocks, FILL_INDICES_BLOCK_SIZE_DATA_PARTITION>>>(
+    AddPredictionToScoreVectorKernel<true><<<num_blocks, FILL_INDICES_BLOCK_SIZE_DATA_PARTITION, 0, exec_stream_>>>(
       cuda_data_indices_.RawData(), leaf_values_vec, leaf_value_dim, cuda_scores,
       cuda_data_index_to_leaf_index_.RawData(), num_data_in_root, num_data_);
   } else {
-    AddPredictionToScoreVectorKernel<false><<<num_blocks, FILL_INDICES_BLOCK_SIZE_DATA_PARTITION>>>(
+    AddPredictionToScoreVectorKernel<false><<<num_blocks, FILL_INDICES_BLOCK_SIZE_DATA_PARTITION, 0, exec_stream_>>>(
       cuda_data_indices_.RawData(), leaf_values_vec, leaf_value_dim, cuda_scores,
       cuda_data_index_to_leaf_index_.RawData(), num_data_in_root, num_data_);
   }
-  if (!AsyncTreeStart()) {
+  if (exec_stream_ == nullptr && !AsyncTreeStart()) {
     SynchronizeCUDADevice(__FILE__, __LINE__);
   }
   global_timer.Stop("CUDADataPartition::AddPredictionToScoreKernel");
@@ -3611,10 +3611,10 @@ void CUDADataPartition::LaunchReduceLeafGradStat(
   CUDATree* tree, double* leaf_grad_stat_buffer, double* leaf_hess_state_buffer) const {
   const int num_leaves = tree->num_leaves();
   // atomicAdd accumulation requires zeroed buffers
-  SetCUDAMemory<double>(leaf_grad_stat_buffer, 0, static_cast<size_t>(num_leaves), __FILE__, __LINE__);
-  SetCUDAMemory<double>(leaf_hess_state_buffer, 0, static_cast<size_t>(num_leaves), __FILE__, __LINE__);
+  SetCUDAMemoryAsync<double>(leaf_grad_stat_buffer, 0, static_cast<size_t>(num_leaves), exec_stream_, __FILE__, __LINE__);
+  SetCUDAMemoryAsync<double>(leaf_hess_state_buffer, 0, static_cast<size_t>(num_leaves), exec_stream_, __FILE__, __LINE__);
   const int num_blocks = num_leaves * RENEW_BLOCKS_PER_LEAF;
-  RenewDiscretizedTreeLeavesKernel<<<num_blocks, FILL_INDICES_BLOCK_SIZE_DATA_PARTITION>>>(
+  RenewDiscretizedTreeLeavesKernel<<<num_blocks, FILL_INDICES_BLOCK_SIZE_DATA_PARTITION, 0, exec_stream_>>>(
     gradients,
     hessians,
     cuda_data_indices_.RawData(),
