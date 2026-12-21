@@ -473,6 +473,42 @@ void FitCatCTRPoolAndTransform(const void* data,
       (max_pairs >= 0) ? max_pairs
                        : (is_multiclass ? ((max_order == 0) ? 10 : 45) : ((max_order == 0 && n_orig_num >= 2) ? 15 : 45));
 
+  // Extract encoded uint32 categorical columns ONCE in parallel using compact 4-byte sort keys.
+  std::vector<std::vector<uint32_t>> encoded_cols;
+  std::vector<size_t> col_cards;
+  size_t max_cat_card = 0;
+  if (C > 0) {
+    encoded_cols.assign(static_cast<size_t>(C), std::vector<uint32_t>(static_cast<size_t>(nrow), 0u));
+    col_cards.assign(static_cast<size_t>(C), 0);
+    const size_t col_ws_bytes = static_cast<size_t>(nrow) * sizeof(uint32_t);
+    constexpr size_t kMaxColWsBytes = size_t(512) << 20;
+    const int mem_c_threads =
+        (col_ws_bytes > 0) ? std::max(1, static_cast<int>(kMaxColWsBytes / col_ws_bytes)) : nthreads;
+    const int c_threads = std::min<int>(std::min<int>(nthreads, C), mem_c_threads);
+    OMP_INIT_EX();
+    #pragma omp parallel for num_threads(c_threads) schedule(static)
+    for (int32_t ci = 0; ci < C; ++ci) {
+      OMP_LOOP_EX_BEGIN();
+      const int32_t col = clean_cats[static_cast<size_t>(ci)];
+      uint32_t* dst = encoded_cols[static_cast<size_t>(ci)].data();
+      std::vector<uint32_t> tmp(static_cast<size_t>(nrow));
+      for (int64_t i = 0; i < nrow; ++i) {
+        const double v = ReadInputScalar(data, data_type, nrow, ncol, is_row_major, i, col);
+        const uint32_t code = EmbeddedCatCTRPool::EncodeCatCode(v);
+        dst[static_cast<size_t>(i)] = code;
+        tmp[static_cast<size_t>(i)] = code;
+      }
+      std::sort(tmp.begin(), tmp.end());
+      col_cards[static_cast<size_t>(ci)] =
+          static_cast<size_t>(std::unique(tmp.begin(), tmp.end()) - tmp.begin());
+      OMP_LOOP_EX_END();
+    }
+    OMP_THROW_EX();
+    for (size_t ccard : col_cards) {
+      if (ccard > max_cat_card) max_cat_card = ccard;
+    }
+  }
+
   std::vector<double> eff_priors;
   if (priors != nullptr && num_priors > 0) {
     eff_priors.assign(priors, priors + num_priors);
@@ -489,6 +525,8 @@ void FitCatCTRPoolAndTransform(const void* data,
   } else if (num_priors < 0 && is_rare_binary) {
     const double a_imb = std::round(std::min(200.0, std::max(30.0, 1.0 / std::max(minority_rate, 0.005))));
     eff_priors = {1.0, 10.0, a_imb};
+  } else if (num_priors < 0 && is_binary_y && max_cat_card >= 128 && nrow >= 2000) {
+    eff_priors = {1.0, 10.0, 50.0};
   } else {
     eff_priors = {1.0, 10.0};
   }
@@ -526,38 +564,6 @@ void FitCatCTRPoolAndTransform(const void* data,
     }
   }
   const bool use_fold_oof = (F >= 2);
-
-  // Extract encoded uint32 categorical columns ONCE in parallel using compact 4-byte sort keys.
-  std::vector<std::vector<uint32_t>> encoded_cols;
-  std::vector<size_t> col_cards;
-  if (C > 0) {
-    encoded_cols.assign(static_cast<size_t>(C), std::vector<uint32_t>(static_cast<size_t>(nrow), 0u));
-    col_cards.assign(static_cast<size_t>(C), 0);
-    const size_t col_ws_bytes = static_cast<size_t>(nrow) * sizeof(uint32_t);
-    constexpr size_t kMaxColWsBytes = size_t(512) << 20;
-    const int mem_c_threads =
-        (col_ws_bytes > 0) ? std::max(1, static_cast<int>(kMaxColWsBytes / col_ws_bytes)) : nthreads;
-    const int c_threads = std::min<int>(std::min<int>(nthreads, C), mem_c_threads);
-    OMP_INIT_EX();
-    #pragma omp parallel for num_threads(c_threads) schedule(static)
-    for (int32_t ci = 0; ci < C; ++ci) {
-      OMP_LOOP_EX_BEGIN();
-      const int32_t col = clean_cats[static_cast<size_t>(ci)];
-      uint32_t* dst = encoded_cols[static_cast<size_t>(ci)].data();
-      std::vector<uint32_t> tmp(static_cast<size_t>(nrow));
-      for (int64_t i = 0; i < nrow; ++i) {
-        const double v = ReadInputScalar(data, data_type, nrow, ncol, is_row_major, i, col);
-        const uint32_t code = EmbeddedCatCTRPool::EncodeCatCode(v);
-        dst[static_cast<size_t>(i)] = code;
-        tmp[static_cast<size_t>(i)] = code;
-      }
-      std::sort(tmp.begin(), tmp.end());
-      col_cards[static_cast<size_t>(ci)] =
-          static_cast<size_t>(std::unique(tmp.begin(), tmp.end()) - tmp.begin());
-      OMP_LOOP_EX_END();
-    }
-    OMP_THROW_EX();
-  }
 
   // Build 1-way + 2-way categorical spec list (skipped when eff_max_order < 0 for RSFC-only categorical hashing).
   std::vector<std::pair<int32_t, int32_t>> spec_local_pairs;

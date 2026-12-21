@@ -827,6 +827,49 @@ def _build_repeated_fold_ids_native(
     return np.ascontiguousarray(out_i32, dtype=np.uint8)
 
 
+def _sparse_feature_mask_ex_native(
+    ds: Dataset,
+    *,
+    max_missing_rate: float = 0.95,
+    gain_missing_threshold: float = 1.0,
+    min_oof_gain: float = 0.0,
+    labels: Optional[np.ndarray] = None,
+    num_classes: int = 1,
+    min_keep_features: int = 2,
+    feature_limit: int = 0,
+) -> Tuple[np.ndarray, int, float]:
+    """Query native C++ ``FLC_EnsembleSparseFeatureMaskEx`` on a constructed Dataset."""
+    n_feat = int(ds.num_feature())
+    out_mask = np.ones(n_feat, dtype=np.uint8)
+    if n_feat == 0:
+        return out_mask, 0, 0.0
+    n_pruned = ctypes.c_int(0)
+    pruned_ratio = ctypes.c_double(0.0)
+    lbl_ptr: Any = ctypes.c_void_p(0)
+    lbl_arr: Optional[np.ndarray] = None
+    if labels is not None:
+        lbl_arr = np.ascontiguousarray(np.asarray(labels, dtype=np.float32).ravel())
+        if lbl_arr.size != int(ds.num_data()):
+            raise ValueError(f"labels length ({lbl_arr.size}) != Dataset rows ({int(ds.num_data())})")
+        lbl_ptr = lbl_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_float))
+    _safe_call(
+        _LIB.FLC_EnsembleSparseFeatureMaskEx(
+            ds._handle,
+            ctypes.c_double(float(max_missing_rate)),
+            ctypes.c_double(float(gain_missing_threshold)),
+            ctypes.c_double(float(min_oof_gain)),
+            lbl_ptr,
+            _checked_c_int(num_classes, "num_classes"),
+            _checked_c_int(min_keep_features, "min_keep_features"),
+            _checked_c_int(feature_limit, "feature_limit"),
+            out_mask.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+            ctypes.byref(n_pruned),
+            ctypes.byref(pruned_ratio),
+        )
+    )
+    return out_mask, int(n_pruned.value), float(pruned_ratio.value)
+
+
 def _sparse_feature_mask_native(
     ds: Dataset,
     *,
@@ -1482,11 +1525,15 @@ class DiverseEnsemble:
         freq_encoding: Union[str, bool] = "auto",
         row_stats: Union[str, bool] = "auto",
         parse_datetimes: Union[str, bool] = "auto",
+        sparse_svd: Union[str, bool] = "auto",
+        sparse_svd_rank: int = 16,
         cat_ctr_rsfc: Optional[Union[str, bool]] = None,
         oblique_rank_gauss: Optional[Union[str, bool]] = None,
         n_repeats: Optional[Union[int, str]] = None,
         sparse_pruning: Union[str, bool] = "auto",
         sparse_missing_threshold: float = 0.95,
+        sparse_gain_threshold: float = 0.25,
+        sparse_min_oof_gain: float = 1e-4,
         rff_kernel: Optional[Union[str, bool]] = None,
         rff_n_features: int = 256,
         multiclass_temperature: Union[str, bool] = "auto",
@@ -1548,6 +1595,20 @@ class DiverseEnsemble:
             raise ValueError(f"row_stats must be 'auto', True or False, got {row_stats!r}")
         if parse_datetimes not in ("auto", True, False):
             raise ValueError(f"parse_datetimes must be 'auto', True or False, got {parse_datetimes!r}")
+        if isinstance(sparse_svd, (bool, np.bool_)):
+            sparse_svd_norm: Union[str, bool] = bool(sparse_svd)
+        elif isinstance(sparse_svd, str) and sparse_svd == "auto":
+            sparse_svd_norm = "auto"
+        else:
+            raise ValueError(f"sparse_svd must be 'auto', True or False, got {sparse_svd!r}")
+        if isinstance(sparse_svd_rank, (bool, np.bool_)):
+            raise ValueError(f"sparse_svd_rank must be an int in [0, 32], got {sparse_svd_rank!r}")
+        try:
+            parsed_svd_rank = operator.index(sparse_svd_rank)
+        except TypeError as exc:
+            raise ValueError(f"sparse_svd_rank must be an int in [0, 32], got {sparse_svd_rank!r}") from exc
+        if not 0 <= parsed_svd_rank <= 32:
+            raise ValueError(f"sparse_svd_rank must lie in [0, 32], got {parsed_svd_rank}")
         is_max_preset = preset in ("max", "tabarena")
         if cat_ctr_rsfc is None:
             cat_ctr_rsfc = False
@@ -1595,6 +1656,20 @@ class DiverseEnsemble:
         sparse_thr_f = float(sparse_missing_threshold)
         if not np.isfinite(sparse_thr_f) or not (0.0 < sparse_thr_f <= 1.0):
             raise ValueError(f"sparse_missing_threshold must be finite and in (0, 1], got {sparse_missing_threshold!r}")
+        if isinstance(sparse_gain_threshold, (bool, np.bool_)) or not isinstance(
+            sparse_gain_threshold, (int, float, np.floating, np.integer)
+        ):
+            raise ValueError(f"sparse_gain_threshold must be a float in [0, 1], got {sparse_gain_threshold!r}")
+        sparse_gain_thr_f = float(sparse_gain_threshold)
+        if not np.isfinite(sparse_gain_thr_f) or not (0.0 <= sparse_gain_thr_f <= 1.0):
+            raise ValueError(f"sparse_gain_threshold must be finite and in [0, 1], got {sparse_gain_threshold!r}")
+        if isinstance(sparse_min_oof_gain, (bool, np.bool_)) or not isinstance(
+            sparse_min_oof_gain, (int, float, np.floating, np.integer)
+        ):
+            raise ValueError(f"sparse_min_oof_gain must be a float >= 0, got {sparse_min_oof_gain!r}")
+        sparse_min_gain_f = float(sparse_min_oof_gain)
+        if not np.isfinite(sparse_min_gain_f) or sparse_min_gain_f < 0.0:
+            raise ValueError(f"sparse_min_oof_gain must be finite and >= 0, got {sparse_min_oof_gain!r}")
         if isinstance(rff_kernel, (bool, np.bool_)):
             rff_kernel_norm: Union[str, bool] = bool(rff_kernel)
         elif isinstance(rff_kernel, str) and rff_kernel == "auto":
@@ -1719,11 +1794,15 @@ class DiverseEnsemble:
         self.freq_encoding = freq_encoding
         self.row_stats = row_stats
         self.parse_datetimes = parse_datetimes
+        self.sparse_svd: Union[str, bool] = sparse_svd_norm
+        self.sparse_svd_rank: int = parsed_svd_rank
         self.cat_ctr_rsfc = cat_ctr_rsfc
         self.oblique_rank_gauss = oblique_rank_gauss_norm
         self.n_repeats: Union[int, str] = parsed_n_repeats
         self.sparse_pruning: Union[str, bool] = sparse_pruning_norm
         self.sparse_missing_threshold: float = sparse_thr_f
+        self.sparse_gain_threshold: float = sparse_gain_thr_f
+        self.sparse_min_oof_gain: float = sparse_min_gain_f
         self.rff_kernel: Union[str, bool] = rff_kernel_norm
         self.rff_n_features: int = parsed_rff_n
         self.multiclass_temperature: Union[str, bool] = mc_temp_norm
@@ -1760,6 +1839,7 @@ class DiverseEnsemble:
         self._promoted_binary_cat_vocabs: Dict[Any, List[Any]] = {}
         self.feature_pool_: Optional[FeaturePool] = None
         self.feature_pool_applied_: bool = False
+        self.sparse_svd_rank_: int = 0
         self._n_after_fp_features: Optional[int] = None
         self._datetime_specs: List[Tuple[Any, int]] = []
         self._datetime_input_columns: List[Any] = []
@@ -1911,6 +1991,15 @@ class DiverseEnsemble:
     ) -> Tuple[bool, List[int], List[int]]:
         has_cats, cat_idx, cards, _, _ = self._resolve_categorical_schema(X, base_params)
         return has_cats, cat_idx, cards
+
+    def _effective_sparse_gain_threshold(self, n_rows: int) -> float:
+        if (
+            n_rows >= 500
+            and (self._n_raw_features or 0) >= 30
+            and self.sparse_gain_threshold < self.sparse_missing_threshold
+        ):
+            return self.sparse_gain_threshold
+        return 1.0
 
     def _should_apply_cat_ctr(self, cat_idx: List[int], cards: List[int]) -> bool:
         if not cat_idx or self.cat_ctr is False:
@@ -2952,6 +3041,7 @@ class DiverseEnsemble:
         self._n_after_ctr_features = self._n_raw_features
         self.feature_pool_ = None
         self.feature_pool_applied_ = False
+        self.sparse_svd_rank_ = 0
         self._n_after_fp_features = self._n_raw_features
         self._unified_feature_space_ = True
         self.sparse_pruning_applied_ = False
@@ -3096,7 +3186,23 @@ class DiverseEnsemble:
             and n_rows >= 2500
             and (self._n_raw_features or 0) <= 500
         )
-        if (use_fi or use_gb or use_freq or use_rs) and self._n_raw_features is not None and not _is_scipy_spmatrix(X):
+        use_svd = self.sparse_svd_rank > 0 and (
+            self.sparse_svd is True
+            or (
+                self.sparse_svd == "auto"
+                and is_hi_preset
+                and self.specs_input is None
+                and self.task != "multiclass"
+                and n_rows >= 2500
+                and (self._n_raw_features or 0) <= 500
+                and len(cat_indices) >= 12
+            )
+        )
+        if (
+            (use_fi or use_gb or use_freq or use_rs or use_svd)
+            and self._n_raw_features is not None
+            and not _is_scipy_spmatrix(X)
+        ):
             raw_cat_set_fp = set(raw_cat_indices)
             promoted_set_fp = set(self.promoted_binary_cat_indices_)
             if PANDAS_INSTALLED and isinstance(X, pd_DataFrame):
@@ -3135,13 +3241,15 @@ class DiverseEnsemble:
             eff_max_freq = (
                 (16 if is_max_fp else 12) if (use_freq and (len(fp_cat_cols) >= 1 or len(fp_num_cols) >= 1)) else 0
             )
+            eff_min_freq_card = 16 if self.freq_encoding == "auto" else 2
             if self.row_stats is True:
                 eff_row_stats = 1 if len(fp_num_cols) >= 6 else 0
             elif use_rs and fp_cont_num_count >= 20:
                 eff_row_stats = 2
             else:
                 eff_row_stats = 0
-            if eff_max_inter > 0 or eff_max_gb > 0 or eff_max_freq > 0 or eff_row_stats:
+            eff_svd_rank = self.sparse_svd_rank if use_svd else 0
+            if eff_max_inter > 0 or eff_max_gb > 0 or eff_max_freq > 0 or eff_row_stats or eff_svd_rank > 0:
                 t_fp = time.perf_counter()
                 eff_min_gain = (
                     max(0.02, 0.5 / float(np.sqrt(max(n_rows, 1)))) if self.feature_interactions == "auto" else 0.015
@@ -3152,8 +3260,11 @@ class DiverseEnsemble:
                     groupby_prior=5.0,
                     min_interaction_gain=eff_min_gain,
                     max_freq_cols=eff_max_freq,
+                    min_freq_cardinality=eff_min_freq_card,
                     enable_row_stats=eff_row_stats,
                     enable_low_card_int_groupby=eff_low_card_gb,
+                    svd_rank=eff_svd_rank,
+                    svd_seed=(int(self.seed) & 0xFFFFFFFFFFFFFFFF),
                 )
                 X_fp_cand = fp_pool.fit_transform(
                     X_after_ctr,
@@ -3170,6 +3281,7 @@ class DiverseEnsemble:
                     X_after_fp = X_fp_cand
                     self.feature_pool_ = fp_pool
                     self.feature_pool_applied_ = True
+                    self.sparse_svd_rank_ = int(fp_pool.svd_rank_)
                     self._n_after_fp_features = (
                         int(X_after_fp.shape[1])
                         if hasattr(X_after_fp, "shape") and len(X_after_fp.shape) == 2
@@ -3342,13 +3454,18 @@ class DiverseEnsemble:
             ).construct()
             ds_raw_s = time.perf_counter() - t_ds
 
-            # Native C++ constant / ultra-sparse feature mask (family-masked: never destroys features for other specs).
+            # Native C++ constant / ultra-sparse + 2-fold OOF gain feature mask (family-masked).
             any_user_sparse_spec = any(sp.sparse_pruned for sp in self.specs_)
+            eff_gain_thr = self._effective_sparse_gain_threshold(n_rows)
             if (self.sparse_pruning is not False or any_user_sparse_spec) and ds_unified.num_feature() > 0:
                 sp_feat_limit = int(self._n_raw_features) if self._n_raw_features is not None else 0
-                sparse_mask, n_pruned, pruned_ratio = _sparse_feature_mask_native(
+                sparse_mask, n_pruned, pruned_ratio = _sparse_feature_mask_ex_native(
                     ds_unified,
                     max_missing_rate=self.sparse_missing_threshold,
+                    gain_missing_threshold=eff_gain_thr,
+                    min_oof_gain=self.sparse_min_oof_gain,
+                    labels=y_arr,
+                    num_classes=(self.num_class_ if self.task == "multiclass" else 1),
                     min_keep_features=2,
                     feature_limit=sp_feat_limit,
                 )
@@ -3420,7 +3537,7 @@ class DiverseEnsemble:
 
         # Optional Stage-1 GPU batched successive-halving screening wave (preset="max"/"tabarena" or opt-in).
         has_fold_oof_encoder = self.cat_ctr_applied_ or (
-            self.feature_pool_ is not None and self.feature_pool_.num_groupby_ > 0
+            self.feature_pool_ is not None and (self.feature_pool_.num_groupby_ > 0 or self.feature_pool_.num_freq_ > 0)
         )
         self.successive_halving_applied_ = False
         self.stage1_n_candidates_ = 0
@@ -3777,26 +3894,35 @@ class DiverseEnsemble:
                     ctr_end = int(self._n_after_ctr_features or n_after_ctr)
                     ob_mask[self._n_raw_features : ctr_end] = 0
                 spec_feature_masks = {i: (ob_mask if sp.oblique else raw_mask) for i, sp in enumerate(self.specs_)}
+            log_spec_masks: Optional[Dict[int, np.ndarray]] = spec_feature_masks
             if any(self.specs_[si].sparse_pruned for si in log1p_indices):
+                sp_feat_limit = int(self._n_raw_features) if self._n_raw_features is not None else 0
+                eff_gain_thr_l = self._effective_sparse_gain_threshold(n_rows)
+                log_sparse_mask, n_pruned_l, pruned_ratio_l = _sparse_feature_mask_ex_native(
+                    ds_log,
+                    max_missing_rate=self.sparse_missing_threshold,
+                    gain_missing_threshold=eff_gain_thr_l,
+                    min_oof_gain=self.sparse_min_oof_gain,
+                    labels=y_log_f64,
+                    num_classes=1,
+                    min_keep_features=2,
+                    feature_limit=sp_feat_limit,
+                )
                 if sparse_mask is None:
-                    sp_feat_limit = int(self._n_raw_features) if self._n_raw_features is not None else 0
-                    sparse_mask, n_pruned_l, pruned_ratio_l = _sparse_feature_mask_native(
-                        ds_log,
-                        max_missing_rate=self.sparse_missing_threshold,
-                        min_keep_features=2,
-                        feature_limit=sp_feat_limit,
-                    )
                     self.sparse_features_pruned_ = n_pruned_l
                     self.sparse_pruned_ratio_ = pruned_ratio_l
-                if sparse_mask is not None and self.sparse_features_pruned_ > 0:
+                if log_sparse_mask is not None and n_pruned_l > 0:
                     self.sparse_pruning_applied_ = True
                     ones_l = np.ones(ds_log.num_feature(), dtype=np.uint8)
-                    if spec_feature_masks is None:
-                        spec_feature_masks = dict.fromkeys(range(len(self.specs_)), ones_l)
-                    for i, sp in enumerate(self.specs_):
-                        if sp.sparse_pruned:
-                            spec_feature_masks[i] = np.ascontiguousarray(
-                                spec_feature_masks.get(i, ones_l) & sparse_mask, dtype=np.uint8
+                    log_spec_masks = (
+                        dict(spec_feature_masks)
+                        if spec_feature_masks is not None
+                        else dict.fromkeys(range(len(self.specs_)), ones_l)
+                    )
+                    for i in log1p_indices:
+                        if self.specs_[i].sparse_pruned:
+                            log_spec_masks[i] = np.ascontiguousarray(
+                                log_spec_masks.get(i, ones_l) & log_sparse_mask, dtype=np.uint8
                             )
             log_base_params = dict(base_params)
             log_base_params["objective"] = "regression"
@@ -3810,7 +3936,7 @@ class DiverseEnsemble:
                     X_train_unified,
                     fids_r,
                     log_base_params,
-                    spec_feature_masks=spec_feature_masks,
+                    spec_feature_masks=log_spec_masks,
                     seed_offset=rep_seed_off,
                 )
                 for pos, si in enumerate(log1p_indices):
@@ -3855,9 +3981,14 @@ class DiverseEnsemble:
             lin_n_pruned = 0
             if any(self.specs_[si].sparse_pruned for si in linear_indices):
                 sp_feat_limit = int(self._n_raw_features) if self._n_raw_features is not None else 0
-                lin_sparse_mask, lin_n_pruned, pruned_ratio_lin = _sparse_feature_mask_native(
+                eff_gain_thr_lin = self._effective_sparse_gain_threshold(n_rows)
+                lin_sparse_mask, lin_n_pruned, pruned_ratio_lin = _sparse_feature_mask_ex_native(
                     ds_lin,
                     max_missing_rate=self.sparse_missing_threshold,
+                    gain_missing_threshold=eff_gain_thr_lin,
+                    min_oof_gain=self.sparse_min_oof_gain,
+                    labels=y_arr,
+                    num_classes=(self.num_class_ if self.task == "multiclass" else 1),
                     min_keep_features=2,
                     feature_limit=sp_feat_limit,
                 )
@@ -3879,7 +4010,14 @@ class DiverseEnsemble:
                         lin_base_mask[i_lo:i_hi] = 0
                 gb_n_fp = int(self.feature_pool_.num_groupby_)
                 if gb_n_fp > 0:
-                    gb_fps = (int(self.feature_pool_.num_generated_features_) - n_inter_fp) // gb_n_fp
+                    gb_total = (
+                        int(self.feature_pool_.num_generated_features_)
+                        - n_inter_fp
+                        - int(self.feature_pool_.num_freq_)
+                        - int(self.feature_pool_.num_row_stats_)
+                        - int(self.feature_pool_.svd_rank_)
+                    )
+                    gb_fps = gb_total // gb_n_fp
                     if gb_fps == 5:
                         gb_start = i_lo + n_inter_fp
                         for g in range(gb_n_fp):
@@ -5018,6 +5156,9 @@ class DiverseEnsemble:
         state.setdefault("freq_encoding", "auto")
         state.setdefault("row_stats", "auto")
         state.setdefault("parse_datetimes", "auto")
+        state.setdefault("sparse_svd", "auto")
+        state.setdefault("sparse_svd_rank", 16)
+        state.setdefault("sparse_svd_rank_", 0)
         state.setdefault("_datetime_specs", [])
         state.setdefault("datetime_cols_parsed_", [])
         state.setdefault("cat_ctr_rsfc", False)
@@ -5025,6 +5166,8 @@ class DiverseEnsemble:
         state.setdefault("n_repeats", 1)
         state.setdefault("sparse_pruning", "auto")
         state.setdefault("sparse_missing_threshold", 0.95)
+        state.setdefault("sparse_gain_threshold", 0.25)
+        state.setdefault("sparse_min_oof_gain", 1e-4)
         state.setdefault("n_repeats_", 1)
         state.setdefault("repeated_cv_mode_", "single")
         state.setdefault("repeated_fold_ids_", None)

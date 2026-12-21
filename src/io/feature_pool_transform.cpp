@@ -17,6 +17,8 @@
 #include <utility>
 #include <vector>
 
+#include "sparse_svd.hpp"
+
 namespace Falcata {
 
 namespace {
@@ -439,6 +441,44 @@ void FitFeaturePoolAndTransformV3(const void* data,
                                   int64_t out_buf_len,
                                   int32_t* out_num_cols,
                                   std::unique_ptr<EmbeddedFeaturePool>* out_pool) {
+  FitFeaturePoolAndTransformV4(
+      data, data_type, nrow, ncol, is_row_major, num_cols, num_num_cols, cat_cols, num_cat_cols,
+      y, num_classes, fold_ids, max_interactions, max_groupby_pairs, groupby_prior, min_interaction_gain,
+      max_freq_cols, /*min_freq_cardinality=*/2, enable_row_stats, enable_low_card_int_groupby,
+      /*svd_rank=*/0, /*svd_max_terms=*/0, /*svd_seed=*/42ULL,
+      num_threads, out_dtype, copy_orig, out_buf, out_buf_len, out_num_cols, out_pool);
+}
+
+void FitFeaturePoolAndTransformV4(const void* data,
+                                  int data_type,
+                                  int64_t nrow,
+                                  int32_t ncol,
+                                  int is_row_major,
+                                  const int32_t* num_cols,
+                                  int32_t num_num_cols,
+                                  const int32_t* cat_cols,
+                                  int32_t num_cat_cols,
+                                  const double* y,
+                                  int32_t num_classes,
+                                  const uint8_t* fold_ids,
+                                  int32_t max_interactions,
+                                  int32_t max_groupby_pairs,
+                                  double groupby_prior,
+                                  double min_interaction_gain,
+                                  int32_t max_freq_cols,
+                                  int32_t min_freq_cardinality,
+                                  int enable_row_stats,
+                                  int enable_low_card_int_groupby,
+                                  int32_t svd_rank,
+                                  int32_t svd_max_terms,
+                                  uint64_t svd_seed,
+                                  int num_threads,
+                                  int out_dtype,
+                                  int copy_orig,
+                                  void* out_buf,
+                                  int64_t out_buf_len,
+                                  int32_t* out_num_cols,
+                                  std::unique_ptr<EmbeddedFeaturePool>* out_pool) {
   CHECK_NOTNULL(data);
   CHECK_NOTNULL(out_pool);
   *out_pool = nullptr;
@@ -451,11 +491,24 @@ void FitFeaturePoolAndTransformV3(const void* data,
   if (nrow <= 0 || ncol <= 0) {
     Log::Fatal("FLC_FeaturePoolFitTransform: nrow (%" PRId64 ") and ncol (%d) must be > 0", nrow, ncol);
   }
-  if (max_interactions < 0 || max_groupby_pairs < 0 || max_freq_cols < 0) {
+  if (max_interactions < 0 || max_groupby_pairs < 0 || max_freq_cols < 0 || svd_rank < 0) {
     Log::Fatal(
-        "FLC_FeaturePoolFitTransform: max_interactions (%d), max_groupby_pairs (%d), max_freq_cols (%d) must be >= 0",
-        max_interactions, max_groupby_pairs, max_freq_cols);
+        "FLC_FeaturePoolFitTransform: max_interactions (%d), max_groupby_pairs (%d), max_freq_cols (%d), svd_rank "
+        "(%d) must be >= 0",
+        max_interactions, max_groupby_pairs, max_freq_cols, svd_rank);
   }
+  if (svd_rank > EmbeddedFeaturePool::kMaxSVDRank) {
+    Log::Fatal("FLC_FeaturePoolFitTransform: svd_rank (%d) must be <= %d", svd_rank, EmbeddedFeaturePool::kMaxSVDRank);
+  }
+  if (min_freq_cardinality < 2) {
+    Log::Fatal("FLC_FeaturePoolFitTransform: min_freq_cardinality (%d) must be >= 2", min_freq_cardinality);
+  }
+  if (svd_max_terms < 0 || (svd_rank > 0 && svd_max_terms > 0 && svd_max_terms < 16) ||
+      svd_max_terms > EmbeddedFeaturePool::kMaxSVDTerms) {
+    Log::Fatal("FLC_FeaturePoolFitTransform: svd_max_terms (%d) must be 0 or in [16, %d]",
+               svd_max_terms, EmbeddedFeaturePool::kMaxSVDTerms);
+  }
+  const size_t min_freq_card = static_cast<size_t>(min_freq_cardinality);
   if (!std::isfinite(groupby_prior) || groupby_prior <= 0.0) {
     Log::Fatal("FLC_FeaturePoolFitTransform: groupby_prior (%g) must be finite and > 0", groupby_prior);
   }
@@ -554,6 +607,7 @@ void FitFeaturePoolAndTransformV3(const void* data,
       (n_nums > 0 && (max_interactions > 0 || max_groupby_pairs > 0 || max_freq_cols > 0 || enable_row_stats != 0));
   if (need_num_profile) {
     const int score_threads = std::min<int>(nthreads, n_nums);
+    (void)score_threads;
     OMP_INIT_EX();
     #pragma omp parallel for num_threads(score_threads) schedule(static)
     for (int32_t ni = 0; ni < n_nums; ++ni) {
@@ -702,6 +756,7 @@ void FitFeaturePoolAndTransformV3(const void* data,
       const int64_t n_outer = static_cast<int64_t>(outer.size());
       const size_t pre_stride = (static_cast<size_t>(n_sub) + 8191u) / 8192u;
       const int pre_threads = std::min<int>(nthreads, static_cast<int>(n_outer));
+      (void)pre_threads;
       OMP_INIT_EX();
       #pragma omp parallel for num_threads(pre_threads) schedule(static)
       for (int64_t oi = 0; oi < n_outer; ++oi) {
@@ -745,6 +800,7 @@ void FitFeaturePoolAndTransformV3(const void* data,
     const int64_t n_pairs = static_cast<int64_t>(pairs.size());
     std::vector<InterSpec> best_per_pair(static_cast<size_t>(n_pairs), InterSpec{-1, -1, 0, -1.0});
     const int p_threads = std::min<int>(nthreads, static_cast<int>(n_pairs));
+    (void)p_threads;
     OMP_INIT_EX();
     #pragma omp parallel for num_threads(p_threads) schedule(dynamic, 1)
     for (int64_t pi = 0; pi < n_pairs; ++pi) {
@@ -978,6 +1034,7 @@ void FitFeaturePoolAndTransformV3(const void* data,
       const int64_t n_gb_cands = static_cast<int64_t>(gb_cands.size());
       if (n_gb_cands > 0) {
         const int g_threads = std::min<int>(nthreads, static_cast<int>(n_gb_cands));
+        (void)g_threads;
         OMP_INIT_EX();
         #pragma omp parallel for num_threads(g_threads) schedule(dynamic, 1)
         for (int64_t gi = 0; gi < n_gb_cands; ++gi) {
@@ -1063,22 +1120,27 @@ void FitFeaturePoolAndTransformV3(const void* data,
       size_t card;
     };
     std::vector<FreqCand> freq_cands;
+    // Measure exact distinct cardinality up to 200,000 rows (avoiding periodic stride aliasing).
+    constexpr int64_t kExactFreqCardRows = 200000;
+    const int64_t fc_step = (nrow > kExactFreqCardRows) ? ((nrow / kExactFreqCardRows) | 1LL) : 1;
+    const int64_t fc_n = 1 + (nrow - 1) / fc_step;
     for (int32_t cc : clean_cats) {
-      std::vector<uint32_t> uniq(static_cast<size_t>(n_sub));
+      std::vector<uint32_t> uniq(static_cast<size_t>(fc_n));
       int64_t si = 0;
-      for (int64_t r = 0; r < nrow; r += step) {
+      for (int64_t r = 0; r < nrow; r += fc_step) {
         uniq[static_cast<size_t>(si++)] =
             EmbeddedCatCTRPool::EncodeCatCode(ReadInputVal(data, data_type, nrow, ncol, is_row_major, r, cc));
       }
       std::sort(uniq.begin(), uniq.end());
       const size_t card = static_cast<size_t>(std::unique(uniq.begin(), uniq.end()) - uniq.begin());
-      if (card >= 2) {
+      if (card >= min_freq_card) {
         freq_cands.push_back(FreqCand{cc, card});
       }
     }
     if (freq_cands.empty()) {
       for (int32_t ni = 0; ni < n_nums; ++ni) {
         if (num_is_low_card_int[static_cast<size_t>(ni)] == 0u) continue;
+        if (num_low_card_distinct[static_cast<size_t>(ni)] < min_freq_card) continue;
         const int32_t col = clean_nums[static_cast<size_t>(ni)];
         if (std::binary_search(clean_cats.begin(), clean_cats.end(), col)) continue;
         freq_cands.push_back(FreqCand{col, num_low_card_distinct[static_cast<size_t>(ni)]});
@@ -1114,13 +1176,22 @@ void FitFeaturePoolAndTransformV3(const void* data,
     if (selected_row_num_cols.size() < 6) selected_row_num_cols.clear();
   }
 
+  // 5) Fit optional unsupervised Sparse Truncated SVD over missingness + binary + categoricals (v4).
+  EmbeddedFeaturePool svd_holder;
+  if (svd_rank > 0 && nrow >= 30) {
+    const int32_t eff_max_terms = (svd_max_terms > 0) ? svd_max_terms : EmbeddedFeaturePool::kMaxSVDTerms;
+    FitSparseSVDIntoFeaturePool(data, data_type, nrow, ncol, is_row_major, clean_nums, clean_cats,
+                                svd_rank, eff_max_terms, svd_seed, nthreads, &svd_holder);
+  }
+  const int32_t n_svd = svd_holder.svd_rank;
+
   const int32_t n_inter = static_cast<int32_t>(selected_inters.size());
   const int32_t n_gb = static_cast<int32_t>(selected_gbs.size());
   const int32_t n_freq = static_cast<int32_t>(selected_freq_cols.size());
   const int32_t n_row_bin_feats = selected_row_bin_cols.empty() ? 0 : EmbeddedFeaturePool::kRowBinFeatures;
   const int32_t n_row_num_feats = selected_row_num_cols.empty() ? 0 : EmbeddedFeaturePool::kRowNumFeatures;
   const int32_t n_row_stats = n_row_bin_feats + n_row_num_feats;
-  if (n_inter == 0 && n_gb == 0 && n_freq == 0 && n_row_stats == 0) {
+  if (n_inter == 0 && n_gb == 0 && n_freq == 0 && n_row_stats == 0 && n_svd == 0) {
     const int32_t out_w = (copy_orig != 0) ? ncol : 0;
     if (out_num_cols != nullptr) *out_num_cols = out_w;
     if (out_buf != nullptr && copy_orig != 0) {
@@ -1129,6 +1200,7 @@ void FitFeaturePoolAndTransformV3(const void* data,
         Log::Fatal("FLC_FeaturePoolFitTransform: out_buf_len (%" PRId64 ") < required (%" PRId64 ")", out_buf_len, req);
       }
       const int cp_threads = (nrow >= 2048) ? nthreads : 1;
+      (void)cp_threads;
       #pragma omp parallel for num_threads(cp_threads) schedule(static)
       for (int64_t i = 0; i < nrow; ++i) {
         const size_t base = static_cast<size_t>(i) * static_cast<size_t>(out_w);
@@ -1143,7 +1215,8 @@ void FitFeaturePoolAndTransformV3(const void* data,
 
   constexpr int32_t kGbFeats = EmbeddedFeaturePool::kGroupByFeaturesV2;
   const int64_t gen_i64 = static_cast<int64_t>(n_inter) + static_cast<int64_t>(n_gb) * static_cast<int64_t>(kGbFeats) +
-                          static_cast<int64_t>(n_freq) + static_cast<int64_t>(n_row_stats);
+                          static_cast<int64_t>(n_freq) + static_cast<int64_t>(n_row_stats) +
+                          static_cast<int64_t>(n_svd);
   if (gen_i64 > std::numeric_limits<int32_t>::max() ||
       static_cast<int64_t>(ncol) + gen_i64 > std::numeric_limits<int32_t>::max()) {
     Log::Fatal("FLC_FeaturePoolFitTransform: generated feature count overflows int32");
@@ -1162,6 +1235,7 @@ void FitFeaturePoolAndTransformV3(const void* data,
   // Copy raw columns + evaluate pairwise interactions in one parallel pass.
   if (out_buf != nullptr && (copy_orig != 0 || n_inter > 0)) {
     const int row_threads = (nrow >= 1024) ? nthreads : 1;
+    (void)row_threads;
     #pragma omp parallel for num_threads(row_threads) schedule(static)
     for (int64_t i = 0; i < nrow; ++i) {
       const size_t base = static_cast<size_t>(i) * static_cast<size_t>(out_width);
@@ -1218,6 +1292,7 @@ void FitFeaturePoolAndTransformV3(const void* data,
 
   if (n_gb > 0) {
     const int gb_threads = std::min<int>(nthreads, n_gb);
+    (void)gb_threads;
     OMP_INIT_EX();
     #pragma omp parallel for num_threads(gb_threads) schedule(dynamic, 1)
     for (int32_t g = 0; g < n_gb; ++g) {
@@ -1524,6 +1599,7 @@ void FitFeaturePoolAndTransformV3(const void* data,
     const double log_denom_full = std::log1p(static_cast<double>(nrow));
     const double log_denom_loo = std::log1p(static_cast<double>(std::max<int64_t>(1, nrow - 1)));
     const int freq_threads = std::min<int>(nthreads, n_freq);
+    (void)freq_threads;
     OMP_INIT_EX();
     #pragma omp parallel for num_threads(freq_threads) schedule(dynamic, 1)
     for (int32_t f = 0; f < n_freq; ++f) {
@@ -1587,6 +1663,7 @@ void FitFeaturePoolAndTransformV3(const void* data,
   if (!selected_row_bin_cols.empty()) {
     const int32_t nb = static_cast<int32_t>(selected_row_bin_cols.size());
     const int bt = std::min<int>(nthreads, nb);
+    (void)bt;
     OMP_INIT_EX();
     #pragma omp parallel for num_threads(bt) schedule(static)
     for (int32_t j = 0; j < nb; ++j) {
@@ -1632,6 +1709,7 @@ void FitFeaturePoolAndTransformV3(const void* data,
   if (!selected_row_num_cols.empty()) {
     const int32_t nn = static_cast<int32_t>(selected_row_num_cols.size());
     const int nt = std::min<int>(nthreads, nn);
+    (void)nt;
     OMP_INIT_EX();
     #pragma omp parallel for num_threads(nt) schedule(static)
     for (int32_t j = 0; j < nn; ++j) {
@@ -1710,6 +1788,7 @@ void FitFeaturePoolAndTransformV3(const void* data,
   if (out_buf != nullptr && n_row_stats > 0) {
     const int32_t rs_col_base = fp_col_off + n_inter + n_gb * kGbFeats + n_freq;
     const int row_threads = (nrow >= 512) ? nthreads : 1;
+    (void)row_threads;
     OMP_INIT_EX();
     #pragma omp parallel for num_threads(row_threads) schedule(static)
     for (int64_t i = 0; i < nrow; ++i) {
@@ -1788,10 +1867,70 @@ void FitFeaturePoolAndTransformV3(const void* data,
     OMP_THROW_EX();
   }
 
-  // Assemble compact CSR EmbeddedFeaturePool (format v2 when no v3 features present, v3 otherwise).
+  // Write sparse Truncated SVD projection columns (v4) into out_buf.
+  if (out_buf != nullptr && n_svd > 0) {
+    const int32_t svd_col_base = fp_col_off + n_inter + n_gb * kGbFeats + n_freq + n_row_stats;
+    const int row_threads = (nrow >= 512) ? nthreads : 1;
+    (void)row_threads;
+    const int32_t n_na = static_cast<int32_t>(svd_holder.svd_na_cols.size());
+    const int32_t n_bin = static_cast<int32_t>(svd_holder.svd_bin_cols.size());
+    const size_t n_sc = svd_holder.svd_cat_cols.size();
+    OMP_INIT_EX();
+    #pragma omp parallel for num_threads(row_threads) schedule(static)
+    for (int64_t i = 0; i < nrow; ++i) {
+      OMP_LOOP_EX_BEGIN();
+      double acc[EmbeddedFeaturePool::kMaxSVDRank];
+      for (int32_t r = 0; r < n_svd; ++r) acc[r] = 0.0;
+      double norm_sq = 0.0;
+      for (int32_t j = 0; j < n_na; ++j) {
+        const double x =
+            ReadInputVal(data, data_type, nrow, ncol, is_row_major, i, svd_holder.svd_na_cols[static_cast<size_t>(j)]);
+        if (!std::isfinite(x)) {
+          const double w = svd_holder.svd_weights[static_cast<size_t>(j)];
+          norm_sq += w * w;
+          const double* vr = svd_holder.svd_V.data() + static_cast<size_t>(j) * static_cast<size_t>(n_svd);
+          for (int32_t r = 0; r < n_svd; ++r) acc[r] += w * vr[r];
+        }
+      }
+      for (int32_t j = 0; j < n_bin; ++j) {
+        const double x =
+            ReadInputVal(data, data_type, nrow, ncol, is_row_major, i, svd_holder.svd_bin_cols[static_cast<size_t>(j)]);
+        if (std::isfinite(x) && x > 0.5) {
+          const int32_t tid = n_na + j;
+          const double w = svd_holder.svd_weights[static_cast<size_t>(tid)];
+          norm_sq += w * w;
+          const double* vr = svd_holder.svd_V.data() + static_cast<size_t>(tid) * static_cast<size_t>(n_svd);
+          for (int32_t r = 0; r < n_svd; ++r) acc[r] += w * vr[r];
+        }
+      }
+      for (size_t ci = 0; ci < n_sc; ++ci) {
+        const double x = ReadInputVal(data, data_type, nrow, ncol, is_row_major, i, svd_holder.svd_cat_cols[ci]);
+        const uint32_t key = EmbeddedCatCTRPool::EncodeCatCode(x);
+        const int32_t tid = svd_holder.LookupSVDCatTerm(ci, key);
+        if (tid >= 0) {
+          const double w = svd_holder.svd_weights[static_cast<size_t>(tid)];
+          norm_sq += w * w;
+          const double* vr = svd_holder.svd_V.data() + static_cast<size_t>(tid) * static_cast<size_t>(n_svd);
+          for (int32_t r = 0; r < n_svd; ++r) acc[r] += w * vr[r];
+        }
+      }
+      const double inv_n = (norm_sq > 0.0) ? (1.0 / std::sqrt(norm_sq)) : 0.0;
+      size_t out_pos = static_cast<size_t>(i) * static_cast<size_t>(out_width) + static_cast<size_t>(svd_col_base);
+      for (int32_t r = 0; r < n_svd; ++r) {
+        WriteOutputVal(out_buf, out_dtype, out_pos++, CanonicalizeGenVal(acc[r] * inv_n));
+      }
+      OMP_LOOP_EX_END();
+    }
+    OMP_THROW_EX();
+  }
+
+  // Assemble compact CSR EmbeddedFeaturePool (v2 if no v3/v4, v3 if freq/row_stats only, v4 if SVD active).
+  const bool has_v4 = (n_svd > 0);
   const bool has_v3 = (n_freq > 0 || n_row_stats > 0);
   auto pool = std::unique_ptr<EmbeddedFeaturePool>(new EmbeddedFeaturePool());
-  pool->format_version = has_v3 ? EmbeddedFeaturePool::kFormatVersion : EmbeddedFeaturePool::kFormatVersionV2;
+  pool->format_version = has_v4 ? EmbeddedFeaturePool::kFormatVersion
+                                : (has_v3 ? EmbeddedFeaturePool::kFormatVersionV3
+                                          : EmbeddedFeaturePool::kFormatVersionV2);
   pool->gb_features_per_spec = EmbeddedFeaturePool::kGroupByFeaturesV2;
   pool->num_input_features = ncol;
   pool->num_interactions = n_inter;
@@ -1856,6 +1995,16 @@ void FitFeaturePoolAndTransformV3(const void* data,
   pool->row_num_cols = std::move(selected_row_num_cols);
   pool->row_num_mean = std::move(row_num_mean);
   pool->row_num_inv_std = std::move(row_num_inv_std);
+  pool->svd_rank = svd_holder.svd_rank;
+  pool->svd_num_terms = svd_holder.svd_num_terms;
+  pool->svd_na_cols = std::move(svd_holder.svd_na_cols);
+  pool->svd_bin_cols = std::move(svd_holder.svd_bin_cols);
+  pool->svd_cat_cols = std::move(svd_holder.svd_cat_cols);
+  pool->svd_cat_offsets = std::move(svd_holder.svd_cat_offsets);
+  pool->svd_cat_keys = std::move(svd_holder.svd_cat_keys);
+  pool->svd_cat_term_ids = std::move(svd_holder.svd_cat_term_ids);
+  pool->svd_weights = std::move(svd_holder.svd_weights);
+  pool->svd_V = std::move(svd_holder.svd_V);
   pool->ValidateAndPrepare(-1);
   *out_pool = std::move(pool);
 }
@@ -1890,6 +2039,7 @@ void TransformFeaturePoolCPU(const EmbeddedFeaturePool& pool,
   }
   const int32_t gen_off = (copy_orig != 0) ? pool.num_input_features : 0;
   const int nthreads = (nrow >= 512) ? EffectiveFPThreads(num_threads) : 1;
+  (void)nthreads;
 
   OMP_INIT_EX();
   #pragma omp parallel num_threads(nthreads)

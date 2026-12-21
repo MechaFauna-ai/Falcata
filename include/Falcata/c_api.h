@@ -3147,6 +3147,39 @@ FALCATA_C_EXPORT int FLC_EnsembleSparseFeatureMask(DatasetHandle handle,
                                                    double* out_pruned_ratio);
 
 /*!
+ * \brief Extended native sparse + 2-fold OOF 1-feature histogram-gain feature mask over a constructed Dataset.
+ *
+ * Prunes constant/trivial columns, columns with missing rate ``>= max_missing_rate``, and (when ``labels`` is
+ * non-null, ``num_data >= 100``, and ``gain_missing_threshold < max_missing_rate``) sparse columns with missing rate
+ * in ``[gain_missing_threshold, max_missing_rate)`` whose 2-fold out-of-sample 1-feature histogram gain is
+ * ``<= min_oof_gain``.
+ *
+ * \param handle Constructed Dataset handle.
+ * \param max_missing_rate Maximum tolerated missing rate in ``(0, 1]`` (features at or above are pruned).
+ * \param gain_missing_threshold Minimum missing rate in ``[0, 1]`` at which 2-fold OOF gain screening applies.
+ * \param min_oof_gain Minimum normalized OOF variance/Brier reduction required to retain a sparse column (``>= 0``).
+ * \param labels Optional float32 label array of length ``num_data`` (nullable to disable gain screening).
+ * \param num_classes Number of classes (1 for binary/regression, ``2..64`` for multiclass).
+ * \param min_keep_features Minimum number of features guaranteed to remain kept (``>= 0``, clamped to ``limit``).
+ * \param feature_limit Optional prefix length of raw features to inspect (``0`` inspects all features).
+ * \param[out] out_mask Caller-allocated uint8 array of length ``num_total_features`` (1 = keep, 0 = prune).
+ * \param[out] out_num_pruned Optional output count of active features newly pruned (nullable).
+ * \param[out] out_pruned_ratio Optional output fraction of active features newly pruned (nullable).
+ * \return 0 when succeed, -1 when failure happens.
+ */
+FALCATA_C_EXPORT int FLC_EnsembleSparseFeatureMaskEx(DatasetHandle handle,
+                                                     double max_missing_rate,
+                                                     double gain_missing_threshold,
+                                                     double min_oof_gain,
+                                                     const float* labels,
+                                                     int num_classes,
+                                                     int min_keep_features,
+                                                     int feature_limit,
+                                                     uint8_t* out_mask,
+                                                     int* out_num_pruned,
+                                                     double* out_pruned_ratio);
+
+/*!
  * \brief Return native C++ JSON catalog of family-masked sparse-pruned GBDT families.
  *
  * \param task Ensemble task (``"binary"``, ``"regression"``, or ``"multiclass"``).
@@ -5378,6 +5411,95 @@ FALCATA_C_EXPORT int FLC_FeaturePoolGetInfoV3(FeaturePoolHandle pool_handle,
                                               int32_t* out_num_groupby,
                                               int32_t* out_num_freq,
                                               int32_t* out_num_row_stats);
+
+/*!
+ * \brief Fit a native EmbeddedFeaturePool v4 (adds per-column minimum cardinality filtering for
+ *        frequency encoding and unsupervised TF-IDF row-L2-normalized sparse Truncated SVD over
+ *        missingness + binary + top-frequency categorical one-hot indicators) and optionally transform ``data``.
+ *
+ * \param data Pointer to dense input matrix (float32 or float64)
+ * \param data_type ``C_API_DTYPE_FLOAT32`` or ``C_API_DTYPE_FLOAT64``
+ * \param nrow Number of rows (> 0)
+ * \param ncol Number of input columns (> 0)
+ * \param is_row_major Non-zero if row-major, 0 if column-major
+ * \param num_cols Array of numeric column indices (nullable when ``num_num_cols == 0``)
+ * \param num_num_cols Length of ``num_cols`` (>= 0)
+ * \param cat_cols Array of categorical column indices (nullable when ``num_cat_cols == 0``)
+ * \param num_cat_cols Length of ``cat_cols`` (>= 0)
+ * \param y Target vector of length ``nrow`` (nullable for unsupervised-only pools)
+ * \param num_classes Number of classes (1 for regression/binary, ``2..1024`` for multiclass)
+ * \param fold_ids Optional uint8 fold IDs of length ``nrow`` for fold-clean OOF statistics (nullable)
+ * \param max_interactions Maximum pairwise numeric interactions to retain (>= 0)
+ * \param max_groupby_pairs Maximum group-by pairs to retain (>= 0)
+ * \param groupby_prior Positive empirical-Bayes shrinkage prior (> 0)
+ * \param min_interaction_gain Minimum signal gain above stronger constituent feature (>= 0)
+ * \param max_freq_cols Maximum frequency-encoding columns (>= 0)
+ * \param min_freq_cardinality Minimum distinct-value cardinality per frequency-encoded column (>= 2)
+ * \param enable_row_stats Row-summary mode: 0 = off, 1 = binary-IDF + continuous z-score, 2 = continuous z-score only
+ * \param enable_low_card_int_groupby Non-zero to expose low-card discrete integers (3..32) as group-by keys
+ * \param svd_rank Target sparse Truncated SVD rank (0 = off, ``1..32``)
+ * \param svd_max_terms Maximum sparse indicator vocabulary size (0 uses default 4096)
+ * \param svd_seed Deterministic SplitMix64 seed for randomized SVD sketch
+ * \param num_threads Number of OpenMP threads (<= 0 uses default)
+ * \param out_dtype Output buffer dtype (``C_API_DTYPE_FLOAT32`` or ``C_API_DTYPE_FLOAT64``)
+ * \param copy_orig Non-zero to copy raw input columns into the leading columns of ``out_buf``
+ * \param out_buf Optional pre-allocated row-major output buffer (nullable)
+ * \param out_buf_len Capacity of ``out_buf`` in elements when non-null
+ * \param[out] out_num_cols Actual output column count written per row (nullable)
+ * \param[out] out_pool Output handle to newly allocated ``FeaturePoolHandle`` (NULL if 0 features selected)
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_FeaturePoolFitTransformV4(const void* data,
+                                                   int data_type,
+                                                   int64_t nrow,
+                                                   int32_t ncol,
+                                                   int is_row_major,
+                                                   const int32_t* num_cols,
+                                                   int32_t num_num_cols,
+                                                   const int32_t* cat_cols,
+                                                   int32_t num_cat_cols,
+                                                   const double* y,
+                                                   int32_t num_classes,
+                                                   const uint8_t* fold_ids,
+                                                   int32_t max_interactions,
+                                                   int32_t max_groupby_pairs,
+                                                   double groupby_prior,
+                                                   double min_interaction_gain,
+                                                   int32_t max_freq_cols,
+                                                   int32_t min_freq_cardinality,
+                                                   int enable_row_stats,
+                                                   int enable_low_card_int_groupby,
+                                                   int32_t svd_rank,
+                                                   int32_t svd_max_terms,
+                                                   uint64_t svd_seed,
+                                                   int num_threads,
+                                                   int out_dtype,
+                                                   int copy_orig,
+                                                   void* out_buf,
+                                                   int64_t out_buf_len,
+                                                   int32_t* out_num_cols,
+                                                   FeaturePoolHandle* out_pool);
+
+/*!
+ * \brief Query extended v4 metadata of a ``FeaturePoolHandle`` (including sparse SVD rank).
+ * \param pool_handle Fitted pool handle
+ * \param[out] out_num_input_features Number of input columns expected (nullable)
+ * \param[out] out_num_generated_features Total generated features appended (nullable)
+ * \param[out] out_num_interactions Number of pairwise interaction features (nullable)
+ * \param[out] out_num_groupby Number of group-by specs (nullable)
+ * \param[out] out_num_freq Number of frequency-encoding features (nullable)
+ * \param[out] out_num_row_stats Number of row-wise statistical summary features (nullable)
+ * \param[out] out_svd_rank Number of sparse Truncated SVD components (nullable)
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_FeaturePoolGetInfoV4(FeaturePoolHandle pool_handle,
+                                              int32_t* out_num_input_features,
+                                              int32_t* out_num_generated_features,
+                                              int32_t* out_num_interactions,
+                                              int32_t* out_num_groupby,
+                                              int32_t* out_num_freq,
+                                              int32_t* out_num_row_stats,
+                                              int32_t* out_svd_rank);
 
 /*!
  * \brief Auto-detect and/or parse a column of UTF-8 datetime strings into 6 numeric calendar features natively in C++.

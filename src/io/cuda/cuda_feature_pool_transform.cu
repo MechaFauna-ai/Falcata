@@ -327,6 +327,80 @@ __global__ void EmbeddedFPRowStatsKernel(const T* __restrict__ src,
   }
 }
 
+template <typename T>
+__global__ void EmbeddedFPSVDKernel(const T* __restrict__ src,
+                                    int64_t nrow,
+                                    int32_t out_col_offset,
+                                    int32_t out_width,
+                                    int64_t row_stride,
+                                    int64_t col_stride,
+                                    int32_t svd_rank,
+                                    int32_t n_na,
+                                    const int32_t* __restrict__ svd_na_cols,
+                                    int32_t n_bin,
+                                    const int32_t* __restrict__ svd_bin_cols,
+                                    int32_t n_cat,
+                                    const int32_t* __restrict__ svd_cat_cols,
+                                    const int64_t* __restrict__ svd_cat_offsets,
+                                    const uint32_t* __restrict__ svd_cat_keys,
+                                    const int32_t* __restrict__ svd_cat_term_ids,
+                                    const double* __restrict__ svd_weights,
+                                    const double* __restrict__ svd_V,
+                                    T* __restrict__ dst) {
+  const int64_t r = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (r >= nrow) return;
+  double acc[EmbeddedFeaturePool::kMaxSVDRank];
+  for (int32_t k = 0; k < svd_rank; ++k) acc[k] = 0.0;
+  double norm_sq = 0.0;
+  for (int32_t j = 0; j < n_na; ++j) {
+    const double x = static_cast<double>(src[r * row_stride + static_cast<int64_t>(svd_na_cols[j]) * col_stride]);
+    if (!isfinite(x)) {
+      const double w = svd_weights[j];
+      norm_sq += w * w;
+      const double* vr = svd_V + static_cast<int64_t>(j) * static_cast<int64_t>(svd_rank);
+      for (int32_t k = 0; k < svd_rank; ++k) acc[k] += w * vr[k];
+    }
+  }
+  for (int32_t j = 0; j < n_bin; ++j) {
+    const double x = static_cast<double>(src[r * row_stride + static_cast<int64_t>(svd_bin_cols[j]) * col_stride]);
+    if (isfinite(x) && x > 0.5) {
+      const int32_t tid = n_na + j;
+      const double w = svd_weights[tid];
+      norm_sq += w * w;
+      const double* vr = svd_V + static_cast<int64_t>(tid) * static_cast<int64_t>(svd_rank);
+      for (int32_t k = 0; k < svd_rank; ++k) acc[k] += w * vr[k];
+    }
+  }
+  for (int32_t ci = 0; ci < n_cat; ++ci) {
+    const T cv = src[r * row_stride + static_cast<int64_t>(svd_cat_cols[ci]) * col_stride];
+    const uint32_t key = EncodeCatCodeDeviceFP(cv);
+    const int64_t lo = svd_cat_offsets[ci];
+    const int64_t hi = svd_cat_offsets[ci + 1];
+    int64_t l = lo;
+    int64_t h = hi;
+    while (l < h) {
+      const int64_t mid = l + ((h - l) >> 1);
+      if (svd_cat_keys[mid] < key) {
+        l = mid + 1;
+      } else {
+        h = mid;
+      }
+    }
+    if (l < hi && svd_cat_keys[l] == key) {
+      const int32_t tid = svd_cat_term_ids[l];
+      const double w = svd_weights[tid];
+      norm_sq += w * w;
+      const double* vr = svd_V + static_cast<int64_t>(tid) * static_cast<int64_t>(svd_rank);
+      for (int32_t k = 0; k < svd_rank; ++k) acc[k] += w * vr[k];
+    }
+  }
+  const double inv_n = (norm_sq > 0.0) ? (1.0 / sqrt(norm_sq)) : 0.0;
+  int64_t out_pos = r * static_cast<int64_t>(out_width) + static_cast<int64_t>(out_col_offset);
+  for (int32_t k = 0; k < svd_rank; ++k) {
+    dst[out_pos++] = static_cast<T>(static_cast<float>(ClampAbsDeviceFP(acc[k] * inv_n)));
+  }
+}
+
 }  // namespace
 
 CUDADeviceFeaturePool::CUDADeviceFeaturePool(const EmbeddedFeaturePool& host_pool, int device_id)
@@ -339,6 +413,11 @@ CUDADeviceFeaturePool::CUDADeviceFeaturePool(const EmbeddedFeaturePool& host_poo
       num_freq_(host_pool.num_freq),
       num_row_bin_cols_(static_cast<int32_t>(host_pool.row_bin_cols.size())),
       num_row_num_cols_(static_cast<int32_t>(host_pool.row_num_cols.size())),
+      num_row_stats_(host_pool.num_row_stats),
+      svd_rank_(host_pool.svd_rank),
+      svd_num_na_cols_(static_cast<int32_t>(host_pool.svd_na_cols.size())),
+      svd_num_bin_cols_(static_cast<int32_t>(host_pool.svd_bin_cols.size())),
+      svd_num_cat_cols_(static_cast<int32_t>(host_pool.svd_cat_cols.size())),
       groupby_prior_(host_pool.groupby_prior) {
   SetCUDADevice(device_id_, __FILE__, __LINE__);
   const size_t sz_ic0 = AlignUp16FP(host_pool.inter_col0.size() * sizeof(int32_t));
@@ -363,10 +442,19 @@ CUDADeviceFeaturePool::CUDADeviceFeaturePool(const EmbeddedFeaturePool& host_poo
   const size_t sz_rnc = AlignUp16FP(host_pool.row_num_cols.size() * sizeof(int32_t));
   const size_t sz_rnm = AlignUp16FP(host_pool.row_num_mean.size() * sizeof(double));
   const size_t sz_rns = AlignUp16FP(host_pool.row_num_inv_std.size() * sizeof(double));
+  const size_t sz_sna = AlignUp16FP(host_pool.svd_na_cols.size() * sizeof(int32_t));
+  const size_t sz_sbin = AlignUp16FP(host_pool.svd_bin_cols.size() * sizeof(int32_t));
+  const size_t sz_scat = AlignUp16FP(host_pool.svd_cat_cols.size() * sizeof(int32_t));
+  const size_t sz_soff = AlignUp16FP(host_pool.svd_cat_offsets.size() * sizeof(int64_t));
+  const size_t sz_skeys = AlignUp16FP(host_pool.svd_cat_keys.size() * sizeof(uint32_t));
+  const size_t sz_stids = AlignUp16FP(host_pool.svd_cat_term_ids.size() * sizeof(int32_t));
+  const size_t sz_sw = AlignUp16FP(host_pool.svd_weights.size() * sizeof(double));
+  const size_t sz_sv = AlignUp16FP(host_pool.svd_V.size() * sizeof(double));
   const size_t total_bytes =
       std::max<size_t>(16u, sz_ic0 + sz_ic1 + sz_iop + sz_gc + sz_gn + sz_gm + sz_gs +
                             sz_off + sz_keys + sz_tm + sz_ts + sz_boff + sz_bedg +
-                            sz_fc + sz_foff + sz_fk + sz_fv + sz_rbc + sz_rbi + sz_rnc + sz_rnm + sz_rns);
+                            sz_fc + sz_foff + sz_fk + sz_fv + sz_rbc + sz_rbi + sz_rnc + sz_rnm + sz_rns +
+                            sz_sna + sz_sbin + sz_scat + sz_soff + sz_skeys + sz_stids + sz_sw + sz_sv);
 
   std::vector<uint8_t> staging(total_bytes, 0u);
   size_t off = 0;
@@ -406,6 +494,17 @@ CUDADeviceFeaturePool::CUDADeviceFeaturePool(const EmbeddedFeaturePool& host_poo
   const size_t off_rnm = pack(host_pool.row_num_mean.data(), host_pool.row_num_mean.size() * sizeof(double), sz_rnm);
   const size_t off_rns =
       pack(host_pool.row_num_inv_std.data(), host_pool.row_num_inv_std.size() * sizeof(double), sz_rns);
+  const size_t off_sna = pack(host_pool.svd_na_cols.data(), host_pool.svd_na_cols.size() * sizeof(int32_t), sz_sna);
+  const size_t off_sbin = pack(host_pool.svd_bin_cols.data(), host_pool.svd_bin_cols.size() * sizeof(int32_t), sz_sbin);
+  const size_t off_scat = pack(host_pool.svd_cat_cols.data(), host_pool.svd_cat_cols.size() * sizeof(int32_t), sz_scat);
+  const size_t off_soff =
+      pack(host_pool.svd_cat_offsets.data(), host_pool.svd_cat_offsets.size() * sizeof(int64_t), sz_soff);
+  const size_t off_skeys =
+      pack(host_pool.svd_cat_keys.data(), host_pool.svd_cat_keys.size() * sizeof(uint32_t), sz_skeys);
+  const size_t off_stids =
+      pack(host_pool.svd_cat_term_ids.data(), host_pool.svd_cat_term_ids.size() * sizeof(int32_t), sz_stids);
+  const size_t off_sw = pack(host_pool.svd_weights.data(), host_pool.svd_weights.size() * sizeof(double), sz_sw);
+  const size_t off_sv = pack(host_pool.svd_V.data(), host_pool.svd_V.size() * sizeof(double), sz_sv);
 
   device_buf_.Resize(total_bytes);
   CopyFromHostToCUDADevice<uint8_t>(device_buf_.RawData(), staging.data(), total_bytes, __FILE__, __LINE__);
@@ -432,6 +531,14 @@ CUDADeviceFeaturePool::CUDADeviceFeaturePool(const EmbeddedFeaturePool& host_poo
   d_row_num_cols_ = reinterpret_cast<const int32_t*>(base + off_rnc);
   d_row_num_mean_ = reinterpret_cast<const double*>(base + off_rnm);
   d_row_num_inv_std_ = reinterpret_cast<const double*>(base + off_rns);
+  d_svd_na_cols_ = reinterpret_cast<const int32_t*>(base + off_sna);
+  d_svd_bin_cols_ = reinterpret_cast<const int32_t*>(base + off_sbin);
+  d_svd_cat_cols_ = reinterpret_cast<const int32_t*>(base + off_scat);
+  d_svd_cat_offsets_ = reinterpret_cast<const int64_t*>(base + off_soff);
+  d_svd_cat_keys_ = reinterpret_cast<const uint32_t*>(base + off_skeys);
+  d_svd_cat_term_ids_ = reinterpret_cast<const int32_t*>(base + off_stids);
+  d_svd_weights_ = reinterpret_cast<const double*>(base + off_sw);
+  d_svd_V_ = reinterpret_cast<const double*>(base + off_sv);
 }
 
 void LaunchEmbeddedFeaturePoolTransformCUDA(const CUDADeviceFeaturePool& dev_pool,
@@ -449,6 +556,7 @@ void LaunchEmbeddedFeaturePoolTransformCUDA(const CUDADeviceFeaturePool& dev_poo
   const int32_t freq_col_off = num_in + dev_pool.num_interactions() +
                                dev_pool.num_groupby() * dev_pool.gb_features_per_spec();
   const int32_t row_stats_col_off = freq_col_off + dev_pool.num_freq();
+  const int32_t svd_col_off = row_stats_col_off + dev_pool.num_row_stats();
   const bool has_row_stats = (dev_pool.num_row_bin_cols() > 0 || dev_pool.num_row_num_cols() > 0);
   const int64_t in_total = nrow * static_cast<int64_t>(num_in);
   const dim3 in_grid(static_cast<unsigned int>((in_total + kBlock - 1) / kBlock));
@@ -492,6 +600,16 @@ void LaunchEmbeddedFeaturePoolTransformCUDA(const CUDADeviceFeaturePool& dev_poo
           dev_pool.num_row_num_cols(), dev_pool.d_row_num_cols(), dev_pool.d_row_num_mean(),
           dev_pool.d_row_num_inv_std(), reinterpret_cast<float*>(d_dst));
     }
+    if (dev_pool.svd_rank() > 0) {
+      const dim3 grid(static_cast<unsigned int>((nrow + kBlock - 1) / kBlock));
+      EmbeddedFPSVDKernel<float><<<grid, kBlock, 0, stream>>>(
+          reinterpret_cast<const float*>(d_src), nrow, svd_col_off, out_width, row_stride, col_stride,
+          dev_pool.svd_rank(), dev_pool.svd_num_na_cols(), dev_pool.d_svd_na_cols(),
+          dev_pool.svd_num_bin_cols(), dev_pool.d_svd_bin_cols(), dev_pool.svd_num_cat_cols(),
+          dev_pool.d_svd_cat_cols(), dev_pool.d_svd_cat_offsets(), dev_pool.d_svd_cat_keys(),
+          dev_pool.d_svd_cat_term_ids(), dev_pool.d_svd_weights(), dev_pool.d_svd_V(),
+          reinterpret_cast<float*>(d_dst));
+    }
   } else {
     EmbeddedFPCopyInputKernel<double><<<in_grid, kBlock, 0, stream>>>(
         reinterpret_cast<const double*>(d_src), nrow, num_in, out_width, row_stride, col_stride,
@@ -530,6 +648,16 @@ void LaunchEmbeddedFeaturePoolTransformCUDA(const CUDADeviceFeaturePool& dev_poo
           dev_pool.num_row_bin_cols(), dev_pool.d_row_bin_cols(), dev_pool.d_row_bin_idf(),
           dev_pool.num_row_num_cols(), dev_pool.d_row_num_cols(), dev_pool.d_row_num_mean(),
           dev_pool.d_row_num_inv_std(), reinterpret_cast<double*>(d_dst));
+    }
+    if (dev_pool.svd_rank() > 0) {
+      const dim3 grid(static_cast<unsigned int>((nrow + kBlock - 1) / kBlock));
+      EmbeddedFPSVDKernel<double><<<grid, kBlock, 0, stream>>>(
+          reinterpret_cast<const double*>(d_src), nrow, svd_col_off, out_width, row_stride, col_stride,
+          dev_pool.svd_rank(), dev_pool.svd_num_na_cols(), dev_pool.d_svd_na_cols(),
+          dev_pool.svd_num_bin_cols(), dev_pool.d_svd_bin_cols(), dev_pool.svd_num_cat_cols(),
+          dev_pool.d_svd_cat_cols(), dev_pool.d_svd_cat_offsets(), dev_pool.d_svd_cat_keys(),
+          dev_pool.d_svd_cat_term_ids(), dev_pool.d_svd_weights(), dev_pool.d_svd_V(),
+          reinterpret_cast<double*>(d_dst));
     }
   }
   CUDASUCCESS_OR_FATAL(cudaGetLastError());
