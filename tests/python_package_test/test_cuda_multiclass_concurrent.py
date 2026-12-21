@@ -315,3 +315,340 @@ def test_diag_observable_engagement_and_bit_identity():
     assert int(m.group(1)) == 7
     assert int(m.group(2)) >= 2
     assert "[multiclass-diag]" not in stderr_off, stderr_off[-2000:]
+
+
+def _run_oblivious_diag_child(params, extra_env=None):
+    env = os.environ.copy()
+    env["FALCATA_DEBUG"] = "diag"
+    if extra_env:
+        env.update(extra_env)
+    res = subprocess.run(
+        [sys.executable, "-c", _DIAG_CHILD, json.dumps({"params": params})],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=300,
+        check=False,
+    )
+    assert res.returncode == 0, res.stderr[-3000:]
+    return res.stderr
+
+
+_ENV_MD5_CHILD = r"""
+import hashlib, json, sys
+import numpy as np
+import falcata as flc
+
+cfg = json.loads(sys.argv[1])
+rng = np.random.RandomState(cfg["seed"])
+X = rng.randn(cfg["rows"], cfg["features"]).astype(np.float32)
+n_cls = cfg["params"]["num_class"]
+if cfg.get("binary"):
+    y = (X[:, 0] - 0.5 * X[:, 1] + 0.2 * rng.randn(cfg["rows"]) > 0).astype(np.float32)
+else:
+    logits = np.stack([
+        sum((c + 1) * 0.2 * X[:, (c * 3 + j) % cfg["features"]] for j in range(3))
+        for c in range(n_cls)
+    ], axis=1)
+    y = np.argmax(logits + 0.1 * rng.randn(cfg["rows"], n_cls), axis=1).astype(np.int32)
+params = dict(cfg["params"])
+ds = flc.Dataset(X, label=y, params=params)
+bst = flc.train(params, ds, num_boost_round=cfg["rounds"])
+trees_only = bst.model_to_string().split("\nparameters:\n")[0]
+print(hashlib.md5(trees_only.encode("utf-8")).hexdigest())
+"""
+
+
+def _train_md5_subprocess(params, rows, features, seed, rounds, extra_env=None, binary=False):
+    env = os.environ.copy()
+    if extra_env:
+        env.update(extra_env)
+    payload = {
+        "params": params,
+        "rows": rows,
+        "features": features,
+        "seed": seed,
+        "rounds": rounds,
+        "binary": binary,
+    }
+    res = subprocess.run(
+        [sys.executable, "-c", _ENV_MD5_CHILD, json.dumps(payload)],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=300,
+        check=False,
+    )
+    assert res.returncode == 0, res.stderr[-3000:]
+    return res.stdout.strip().splitlines()[-1], res.stderr
+
+
+@pytest.mark.parametrize("quant_mode", ["fixedpoint", "stochastic"])
+@pytest.mark.parametrize("renew_leaf", [False, True])
+def test_oblivious_multiclass_concurrent_bit_identical(quant_mode, renew_leaf):
+    """Whole-device zero-sync oblivious trees engage concurrent streams and match :off bit-for-bit."""
+    X, y7, _ = _make_multiclass_data(rows=6000, features=32, seed=4242)
+    params = {
+        **BASE7,
+        "tree_growth": "oblivious",
+        "max_depth": 6,
+        "feature_fraction": 0.75,
+        "feature_fraction_bynode": 0.75,
+        "extra_trees": True,
+        "path_smooth": 1.0,
+        "max_delta_step": 0.5,
+        "deterministic": True,
+        "quant_mode": quant_mode,
+        "quant_train_renew_leaf": renew_leaf,
+    }
+    md5_off, _ = _train_arm(X, y7, params, _plan(False), rounds=8)
+    md5_on, _ = _train_arm(X, y7, params, _plan(True), rounds=8)
+    assert md5_on == md5_off
+    # Confirm CUDAMulticlassTrainer actually engaged concurrent streams for this config.
+    stderr = _run_oblivious_diag_child(
+        {
+            "device_type": "cuda",
+            "verbose": -1,
+            "num_threads": 8,
+            **params,
+            "cuda_plan": _plan(True),
+        }
+    )
+    m = re.search(r"\[multiclass-diag\] multiclass_concurrent: active=(\d+) slots=(\d+)", stderr)
+    assert m is not None, stderr[-2000:]
+    assert int(m.group(1)) == 7
+    assert int(m.group(2)) >= 2
+
+
+def test_oblivious_multiclass_concurrent_nonquant():
+    """Non-quantized oblivious engages concurrent streams and matches serial predictions closely."""
+    X, y7, _ = _make_multiclass_data(rows=6000, features=32, seed=4242)
+    params = {
+        **BASE7,
+        "tree_growth": "oblivious",
+        "max_depth": 6,
+        "feature_fraction": 0.75,
+        "extra_trees": True,
+        "path_smooth": 1.0,
+        "deterministic": False,
+        "quant_mode": "none",
+    }
+    stderr = _run_oblivious_diag_child(
+        {
+            "device_type": "cuda",
+            "verbose": -1,
+            "num_threads": 8,
+            **params,
+            "cuda_plan": _plan(True),
+        }
+    )
+    m = re.search(r"\[multiclass-diag\] multiclass_concurrent: active=(\d+) slots=(\d+)", stderr)
+    assert m is not None, stderr[-2000:]
+    assert int(m.group(1)) == 7
+    assert int(m.group(2)) >= 2
+    p_off = flc.train(
+        {"device_type": "cuda", "verbose": -1, **params, "cuda_plan": _plan(False)},
+        flc.Dataset(X, label=y7, params=params),
+        num_boost_round=8,
+    ).predict(X[:100])
+    p_on = flc.train(
+        {"device_type": "cuda", "verbose": -1, **params, "cuda_plan": _plan(True)},
+        flc.Dataset(X, label=y7, params=params),
+        num_boost_round=8,
+    ).predict(X[:100])
+    np.testing.assert_allclose(p_on, p_off, rtol=1e-4, atol=1e-4)
+
+
+def test_oblivious_multiclass_multiwave_and_multichunk_bit_identical():
+    """Verify 12-class multi-wave AND genuine multi-chunk (>128 MiB at F=260, depth=8) concurrency."""
+    X, _, y12 = _make_multiclass_data(rows=4000, features=260, seed=9090)
+    params = {
+        **BASE7,
+        "num_class": 12,
+        "tree_growth": "oblivious",
+        "max_depth": 8,
+        "feature_fraction": 1.0,
+        "deterministic": True,
+        "quant_mode": "fixedpoint",
+        "quant_train_renew_leaf": True,
+    }
+    md5_off, _ = _train_arm(X, y12, params, _plan(False), rounds=3)
+    md5_on, _ = _train_arm(X, y12, params, _plan(True), rounds=3)
+    assert md5_on == md5_off
+    # Also confirm multi-wave engagement with forced small chunk budget.
+    _, stderr = _train_md5_subprocess(
+        {"device_type": "cuda", "verbose": -1, "num_threads": 8, **params, "cuda_plan": _plan(True)},
+        rows=2000,
+        features=64,
+        seed=9090,
+        rounds=2,
+        extra_env={"FALCATA_DEBUG": "diag", "FALCATA_TEST_OBLIVIOUS_MAX_CHUNK_BYTES": "262144"},
+    )
+    m = re.search(r"\[multiclass-diag\] multiclass_concurrent: active=(\d+) slots=(\d+)", stderr)
+    assert m is not None, stderr[-2000:]
+    assert int(m.group(1)) == 12
+    assert int(m.group(2)) >= 2
+
+
+@pytest.mark.parametrize(
+    ("case_name", "extra_params", "extra_env"),
+    [
+        (
+            "fixedpoint_smooth_delta_bynode_multichunk_bag",
+            {
+                "quant_mode": "fixedpoint",
+                "max_depth": 6,
+                "path_smooth": 2.0,
+                "max_delta_step": 0.1,
+                "lambda_l1": 0.5,
+                "extra_trees": True,
+                "feature_fraction": 0.8,
+                "feature_fraction_bynode": 0.75,
+                "bagging_fraction": 0.8,
+                "bagging_freq": 1,
+                "quant_train_renew_leaf": True,
+            },
+            {"FALCATA_TEST_OBLIVIOUS_MAX_CHUNK_BYTES": "262144"},
+        ),
+        (
+            "stochastic_early_stop_and_renew",
+            {
+                "quant_mode": "stochastic",
+                "max_depth": 7,
+                "min_data_in_leaf": 250,
+                "path_smooth": 1.5,
+                "max_delta_step": 0.25,
+                "quant_train_renew_leaf": True,
+            },
+            {"FALCATA_TEST_OBLIVIOUS_MAX_CHUNK_BYTES": "131072"},
+        ),
+        (
+            "stump_renew_leaf",
+            {
+                "quant_mode": "fixedpoint",
+                "max_depth": 6,
+                "min_gain_to_split": 1e9,
+                "quant_train_renew_leaf": True,
+            },
+            {},
+        ),
+    ],
+)
+def test_oblivious_whole_device_matches_host_assisted_bit_identical(case_name, extra_params, extra_env):
+    """Direct differential parity: whole-device path vs forced host-assisted reference path."""
+    params = {
+        "device_type": "cuda",
+        "verbose": -1,
+        "num_threads": 8,
+        **BASE7,
+        "tree_growth": "oblivious",
+        "deterministic": True,
+        "cuda_plan": _plan(False),
+        **extra_params,
+    }
+    md5_whole, _ = _train_md5_subprocess(
+        params,
+        rows=3000,
+        features=40,
+        seed=777,
+        rounds=5,
+        extra_env={**extra_env, "FALCATA_TEST_OBLIVIOUS_FORCE_HOST": "0"},
+    )
+    md5_host, _ = _train_md5_subprocess(
+        params,
+        rows=3000,
+        features=40,
+        seed=777,
+        rounds=5,
+        extra_env={**extra_env, "FALCATA_TEST_OBLIVIOUS_FORCE_HOST": "1"},
+    )
+    assert md5_whole == md5_host, f"whole-device diverged from host-assisted on {case_name}"
+
+
+def test_oblivious_multiclass_honest_skipped_per_column_bit_identical():
+    """Honest multiclass oblivious with skipped per-column buffers uses slot-private column views."""
+    params = {
+        "device_type": "cuda",
+        "verbose": -1,
+        "num_threads": 8,
+        **BASE7,
+        "tree_growth": "oblivious",
+        "max_depth": 5,
+        "honest": True,
+        "honest_ratio_leaf_examples": 0.5,
+        "feature_fraction": 0.6,
+        "deterministic": True,
+        "quant_mode": "fixedpoint",
+    }
+    env = {"FALCATA_TEST_PER_COLUMN_MAX_BYTES": "1", "FALCATA_DEBUG": "diag"}
+    md5_off, _ = _train_md5_subprocess(
+        {**params, "cuda_plan": _plan(False)}, rows=3000, features=32, seed=5151, rounds=5, extra_env=env
+    )
+    md5_on, stderr_on = _train_md5_subprocess(
+        {**params, "cuda_plan": _plan(True)}, rows=3000, features=32, seed=5151, rounds=5, extra_env=env
+    )
+    assert md5_on == md5_off
+    m = re.search(r"\[multiclass-diag\] multiclass_concurrent: active=(\d+) slots=(\d+)", stderr_on)
+    assert m is not None, stderr_on[-2000:]
+    assert int(m.group(1)) == 7
+    assert int(m.group(2)) >= 2
+
+
+def test_oblivious_rf_forest_batched_bit_identical():
+    """Batched RF oblivious preserves per-tree oblivious counters across groups and OOM rewind."""
+    params_base = {
+        "device_type": "cuda",
+        "verbose": -1,
+        "num_threads": 8,
+        "objective": "binary",
+        "num_class": 1,
+        "boosting": "rf",
+        "tree_growth": "oblivious",
+        "max_depth": 5,
+        "feature_fraction": 0.8,
+        "feature_fraction_bynode": 0.7,
+        "extra_trees": True,
+        "bagging_fraction": 0.8,
+        "bagging_freq": 1,
+        "learning_rate": 0.1,
+        "min_data_in_leaf": 20,
+        "seed": 1337,
+        "deterministic": True,
+        "quant_mode": "fixedpoint",
+    }
+    md5_off, _ = _train_md5_subprocess(
+        {**params_base, "cuda_plan": "auto,forest_batched:off"},
+        rows=2000,
+        features=24,
+        seed=1337,
+        rounds=10,
+        binary=True,
+    )
+    md5_g4, _ = _train_md5_subprocess(
+        {**params_base, "cuda_plan": "auto,forest_batched:on,forest_group:4"},
+        rows=2000,
+        features=24,
+        seed=1337,
+        rounds=10,
+        binary=True,
+    )
+    md5_g8, _ = _train_md5_subprocess(
+        {**params_base, "cuda_plan": "auto,forest_batched:on,forest_group:8"},
+        rows=2000,
+        features=24,
+        seed=1337,
+        rounds=10,
+        binary=True,
+    )
+    md5_oom, _ = _train_md5_subprocess(
+        {**params_base, "cuda_plan": "auto,forest_batched:on,forest_group:4"},
+        rows=2000,
+        features=24,
+        seed=1337,
+        rounds=10,
+        binary=True,
+        extra_env={"FALCATA_TEST_FOREST_OOM_GROUP": "0"},
+    )
+    assert md5_g4 == md5_off
+    assert md5_g8 == md5_off
+    assert md5_oom == md5_off

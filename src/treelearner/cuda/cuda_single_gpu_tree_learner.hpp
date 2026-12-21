@@ -313,6 +313,7 @@ class CUDASingleGPUTreeLearner: public SerialTreeLearner, public NCCLInfo {
     enum class Phase {
       kNone,
       kWholeDeviceTree,
+      kWholeDeviceOblivious,
       kSelectiveWaitRoot,
       kSelectivePrefix,
       kSelectiveBody,
@@ -351,6 +352,7 @@ class CUDASingleGPUTreeLearner: public SerialTreeLearner, public NCCLInfo {
     std::vector<HybridPendingPair> sel_pairs;
     std::vector<HybridAppliedSplit> sel_applied;
     HybridPendingPair sel_root_pair{};
+    ObliviousWholeState oblivious_state{};
     bool honest_for_this_tree = false;
   };
 
@@ -396,6 +398,7 @@ class CUDASingleGPUTreeLearner: public SerialTreeLearner, public NCCLInfo {
     uint64_t bynode = 0;
     int discretizer = 0;
     uint32_t extra_trees = 0;
+    uint64_t oblivious = 0;
     uint64_t honest = 0;
     uint64_t sparse_oblique = 0;
   };
@@ -1413,6 +1416,9 @@ class CUDASingleGPUTreeLearner: public SerialTreeLearner, public NCCLInfo {
   std::unique_ptr<CUDAObliviousTreeTrainer> cuda_oblivious_trainer_;
   uint64_t cuda_oblivious_tree_counter_ = 0;
   double oblivious_hessian_ridge_quanta_ = 0.0;
+  mutable bool oblivious_partition_deferred_ = false;
+  mutable int oblivious_partition_num_leaves_ = 0;
+  void EnsureObliviousPartitionMaterialized() const;
   // native GPU per-node sparse oblique tree trainer (lazily constructed when split_axis=sparse_oblique)
   std::unique_ptr<CUDASparseObliqueTrainer> cuda_sparse_oblique_trainer_;
   uint64_t cuda_sparse_oblique_tree_counter_ = 0;
@@ -1422,8 +1428,8 @@ class CUDASingleGPUTreeLearner: public SerialTreeLearner, public NCCLInfo {
   std::vector<std::vector<int8_t>> debug_bynode_masks_;
   std::vector<uint32_t> leaf_best_split_threshold_;
   std::vector<uint8_t> leaf_best_split_default_left_;
-  std::vector<data_size_t> leaf_num_data_;
-  std::vector<data_size_t> leaf_data_start_;
+  mutable std::vector<data_size_t> leaf_num_data_;
+  mutable std::vector<data_size_t> leaf_data_start_;
   std::vector<double> leaf_sum_gradients_;
   std::vector<double> leaf_sum_hessians_;
   // A completed, narrowly gated whole tree may omit host child statistics and discretizer bit updates.

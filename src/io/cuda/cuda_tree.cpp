@@ -912,6 +912,7 @@ void CUDATree::ReturnCategoricalArena(cudaStream_t stream) {
 
 void CUDATree::RebuildFromHostSplits(const std::vector<CUDATreeHostSplit>& splits, cudaStream_t stream) {
   InvalidateShapCache();
+  root_initialized_ = true;
   // Host replay of SplitKernel, one split at a time in classic (greedy) order.
   // Size all 16 host vectors once directly to the exact final split/leaf counts.
   const size_t n_internal = splits.size();

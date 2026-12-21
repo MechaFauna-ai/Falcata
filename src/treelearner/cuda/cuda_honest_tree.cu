@@ -451,6 +451,7 @@ void CUDAHonestTreeHelper::ReestimateLeaves(
       stride = 0u;
       shift = 0u;
     }
+    CHECK_NOTNULL(ptr);
     const uint32_t min_bin = column_data->feature_min_bin(inner);
     const uint32_t max_bin = column_data->feature_max_bin(inner);
     const uint32_t offset = column_data->feature_offset(inner);

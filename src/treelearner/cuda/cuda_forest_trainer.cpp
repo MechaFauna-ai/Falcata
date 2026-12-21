@@ -16,8 +16,9 @@
 #include <cstdio>
 #include <cstdlib>
 #include <exception>
-#include <stdexcept>
 #include <memory>
+#include <stdexcept>
+#include <string>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -124,6 +125,7 @@ void CUDAForestTrainer::Train(const std::vector<Job>& jobs, std::vector<std::uni
   const uint32_t extra_step =
       (config_->extra_trees || config_->cat_random_search > 0 ||
        config_->missing_value_policy == "random_local_imputation") ? 1u : 0u;
+  const uint64_t oblivious_step = (config_->tree_growth == std::string("oblivious")) ? 1ULL : 0ULL;
   const uint64_t honest_step = config_->honest ? 1ULL : 0ULL;
   const uint64_t oblique_step = (config_->split_axis == "sparse_oblique") ? 1ULL : 0ULL;
   for (int k = 0; k < num_jobs; ++k) {
@@ -136,6 +138,7 @@ void CUDAForestTrainer::Train(const std::vector<Job>& jobs, std::vector<std::uni
     counters.bynode = base.bynode + static_cast<uint64_t>(k);
     counters.discretizer = base.discretizer + k;
     counters.extra_trees = base.extra_trees + extra_step * static_cast<uint32_t>(k);
+    counters.oblivious = base.oblivious + oblivious_step * static_cast<uint64_t>(k);
     counters.honest = base.honest + honest_step * static_cast<uint64_t>(k);
     counters.sparse_oblique = base.sparse_oblique + oblique_step * static_cast<uint64_t>(k);
     job_counters_[k] = counters;
@@ -211,6 +214,7 @@ void CUDAForestTrainer::Train(const std::vector<Job>& jobs, std::vector<std::uni
   next.bynode = base.bynode + static_cast<uint64_t>(num_jobs);
   next.discretizer = base.discretizer + num_jobs;
   next.extra_trees = base.extra_trees + extra_step * static_cast<uint32_t>(num_jobs);
+  next.oblivious = base.oblivious + oblivious_step * static_cast<uint64_t>(num_jobs);
   next.honest = base.honest + honest_step * static_cast<uint64_t>(num_jobs);
   next.sparse_oblique = base.sparse_oblique + oblique_step * static_cast<uint64_t>(num_jobs);
   main->SetTreeCounters(next);
