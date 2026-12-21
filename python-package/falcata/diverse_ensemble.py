@@ -3055,7 +3055,33 @@ class DiverseEnsemble:
                 if dev_alias in ds_params and ds_params[dev_alias] is not None:
                     eff_dev = str(ds_params[dev_alias]).strip().lower()
                     break
-            auto_mb = _auto_max_bin_native(n_rows, self._n_raw_features, is_cuda=(eff_dev in ("cuda", "gpu")))
+            is_cuda_dev = eff_dev in ("cuda", "gpu")
+            auto_mb = _auto_max_bin_native(n_rows, self._n_raw_features, is_cuda=is_cuda_dev)
+            if is_cuda_dev and auto_mb > 255 and cat_indices:
+                # Raising max_bin above 255 also raises categorical retention in BinMapper unless
+                # max_cat_bins caps categoricals to <= 255; avoid pushing an un-capped >255-category
+                # column onto CUDA's >256-bin categorical global-memory / quantized-refusal path.
+                eff_cat_cap = 0
+                for cap_alias in _ConfigAliases.get("max_cat_bins"):
+                    if cap_alias in ds_params and ds_params[cap_alias] is not None:
+                        eff_cat_cap = int(ds_params[cap_alias])
+                        break
+                if eff_cat_cap <= 0 or eff_cat_cap > 255:
+                    check_cats = ds_cat_feature if isinstance(ds_cat_feature, list) else cat_indices
+                    has_high_card_cat = False
+                    for cj in check_cats:
+                        if isinstance(X_train_unified, np.ndarray):
+                            col_vals = X_train_unified[:, int(cj)]
+                            finite = col_vals[np.isfinite(col_vals)]
+                            if finite.size > 255 and int(np.unique(finite).size) > 255:
+                                has_high_card_cat = True
+                                break
+                        elif hasattr(X_train_unified, "iloc"):
+                            if int(X_train_unified.iloc[:, int(cj)].nunique(dropna=True)) > 255:
+                                has_high_card_cat = True
+                                break
+                    if has_high_card_cat:
+                        auto_mb = 255
             self.auto_max_bin_ = auto_mb
             if auto_mb != 255:
                 base_params["max_bin"] = auto_mb

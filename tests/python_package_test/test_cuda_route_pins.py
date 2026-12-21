@@ -105,10 +105,10 @@ ROUTES_EXPECTED = {
     "route/r13d-catrand": [_COMPLETE],
     # non-quantized sparse-mc keeps CSR row data and uses the sparse batched fixed-point construct
     "route/r14a-sparse": [_COMPLETE],
-    # max_bin 511 without quantization: the global-memory finder refuses (plan row 15; 16-bit rows have no compact
-    # view). Stays on nonquant_gt_256_bins / classic until P12 moves row 15 to the host level loop
-    "route/r14b-gt256-nonquant": [("nonquant_gt_256_bins", _CLASSIC)],
-    "route/r15-widebin": [("nonquant_gt_256_bins", _CLASSIC)],
+    # max_bin 511 without quantization: multi-chunk 16-bit SMEM split finders (#929) keep
+    # >256-bin numerical features on the complete graph-captured device tree (same golden md5).
+    "route/r14b-gt256-nonquant": [_COMPLETE],
+    "route/r15-widebin": [_COMPLETE],
     "route/r17-monotone": [("monotone", _CLASSIC)],
     "route/r17b-monotone-sel": [("monotone", _CLASSIC)],
     "route/r18-cegb": [("cegb", _CLASSIC)],

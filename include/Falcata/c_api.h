@@ -3054,8 +3054,9 @@ FALCATA_C_EXPORT int FLC_EnsembleDiverseFamiliesAdaptive(const char* task,
  *
  * On CPU (``is_cuda == 0``), returns 1023 for compact tables (``1 <= n_features <= 24`` and
  * ``1000 <= n_rows <= 200000``), 511 for medium-width tables (``1 <= n_features <= 96`` and
- * ``2000 <= n_rows <= 200000``), and 255 otherwise. On CUDA (``is_cuda != 0``), returns 255
- * to stay on the 8-bit batched GPU histogram fast path (tracked for 16-bit CUDA support in #929).
+ * ``2000 <= n_rows <= 200000``), and 255 otherwise. On CUDA (``is_cuda != 0``), returns 1023
+ * for compact tables (``1 <= n_features <= 24`` and ``1000 <= n_rows <= 10000``), 511 for
+ * medium tables (``1 <= n_features <= 96`` and ``2000 <= n_rows <= 60000``), and 255 otherwise.
  */
 FALCATA_C_EXPORT int FLC_EnsembleAutoMaxBin(int64_t n_rows, int n_features, int is_cuda, int* out_max_bin);
 

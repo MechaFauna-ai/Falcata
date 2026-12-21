@@ -153,9 +153,13 @@ class CUDABestSplitFinder {
            num_block_only_used_ == 0 && (warp_find_num_narrow_used_ > 0 || warp_find_num_wide_used_ > 0);
   }
 
-  /*! \brief large-bin fallback stays fp64: the tree learner disables the fp32
-   *  histogram mode when this is set */
+  /*! \brief global-memory categorical fallback stays fp64: the tree learner disables
+   *  the fp32 histogram mode when a categorical feature exceeds 256 stored bins */
   bool use_global_memory() const { return use_global_memory_; }
+  int max_num_bin_in_feature() const { return max_num_bin_in_feature_; }
+  int max_raw_num_bin() const { return max_raw_num_bin_; }
+  int max_num_categorical_bin() const { return max_num_categorical_bin_; }
+  int max_num_categorical_bin_hist() const { return max_num_categorical_bin_hist_; }
 
   /*! \brief mark the given leaves' cached best splits invalid (device leaf
    *  cache). Used when a level is applied WITHOUT searching its children (the
@@ -1026,6 +1030,8 @@ class CUDABestSplitFinder {
   bool last_sync_ran_select_ = false;
   bool leaf_mirror_written_ = false;
   int max_num_bin_in_feature_;
+  int max_raw_num_bin_ = 0;
+  int max_num_categorical_bin_hist_ = 0;
   std::vector<uint32_t> feature_hist_offsets_;
   std::vector<uint8_t> feature_mfb_offsets_;
   std::vector<uint32_t> feature_default_bins_;
