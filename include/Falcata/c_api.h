@@ -6525,22 +6525,22 @@ FALCATA_C_EXPORT int FLC_CausalForestEstimateATE(CausalForestHandle handle,
                                                  double* out_upper);
 
 /*!
- * \brief Compute tie-invariant uplift evaluation metrics (Qini, AUUC, Uplift@k) natively in C++.
+ * \brief Compute tie-invariant uplift evaluation metrics (Qini, AUUC, Uplift-at-k) natively in C++.
  *
  * Cumulative curves are evaluated at distinct predicted score thresholds (tie blocks are aggregated
- * as a unit) and boundary ties in Uplift@k use exact expected-value interpolation, guaranteeing
+ * as a unit) and boundary ties in Uplift-at-k use exact expected-value interpolation, guaranteeing
  * strict permutation invariance and zero excess score for constant predictions.
  *
  * \param y_true            Finite outcome vector of length nrow
  * \param uplift_pred       Finite predicted uplift vector of length nrow
  * \param treatment         Binary {0, 1} treatment vector of length nrow (both arms required)
  * \param nrow              Number of rows (>= 1)
- * \param k_fraction        Top fraction in (0, 1] for Uplift@k
+ * \param k_fraction        Top fraction in (0, 1] for Uplift-at-k
  * \param normalize         1 = normalize Qini by total treated count and return excess AUUC above random;
  *                          0 = return raw excess Qini area and raw AUUC area
  * \param[out] out_qini     Optional output Qini score (may be nullptr)
  * \param[out] out_auuc     Optional output AUUC score (may be nullptr)
- * \param[out] out_uplift_k Optional output Uplift@k score (may be nullptr)
+ * \param[out] out_uplift_k Optional output Uplift-at-k score (may be nullptr)
  * \return 0 when succeed, -1 when failure happens
  */
 FALCATA_C_EXPORT int FLC_UpliftMetrics(const double* y_true,
