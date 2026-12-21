@@ -5141,6 +5141,79 @@ FALCATA_C_EXPORT int FLC_CatCTRFitTransformV3(const void* data,
                                               CatCTRPoolHandle* out_pool);
 
 /*!
+ * \brief Fit a CatBoost-style 1-way + 2-way categorical CTR pool and emit ``n_perms`` separate
+ *        strictly causal Ordered Target Statistics training views (one per random permutation,
+ *        without cross-permutation LOO averaging). When ``use_cuda != 0`` on CUDA builds, runs
+ *        on GPU via CUB radix sort and segmented exclusive prefix scan.
+ *
+ * \param data Input feature matrix (``float32`` or ``float64``)
+ * \param data_type ``C_API_DTYPE_FLOAT32`` or ``C_API_DTYPE_FLOAT64``
+ * \param nrow Number of rows (> 0)
+ * \param ncol Number of columns (> 0)
+ * \param is_row_major 1 for C-contiguous row-major, 0 for column-major
+ * \param cat_cols Array of categorical column indices in ``[0, ncol)``
+ * \param num_cat_cols Number of categorical columns (> 0)
+ * \param y Target values of length ``nrow``
+ * \param num_classes 1 for binary/regression, or ``2..64`` for multiclass integer labels
+ * \param sample_weight Optional non-negative sample weights of length ``nrow`` (nullable)
+ * \param max_order 0 (auto), 1 (1-way), or 2 (1-way + 2-way)
+ * \param max_pairs Maximum number of 2-way pairs (-1 for auto)
+ * \param priors Smoothing priors array (each > 0), or NULL for default/auto
+ * \param num_priors Number of priors (-1 for auto, 0 for default ``{1.0, 10.0}``)
+ * \param n_perms Number of independent causal permutations (>= 1)
+ * \param seed Random seed for permutation generation
+ * \param num_threads OpenMP thread count (0 for default)
+ * \param use_cuda 1 to run GPU segmented prefix scan on CUDA builds, 0 for CPU
+ * \param gpu_device_id CUDA device ordinal (used when ``use_cuda != 0``)
+ * \param out_dtype ``C_API_DTYPE_FLOAT32`` or ``C_API_DTYPE_FLOAT64``
+ * \param copy_orig 1 to copy raw columns into ``[0, ncol)`` of every output buffer, 0 for CTR only
+ * \param out_perms Array of ``n_perms`` host output buffers (or NULL to fit pool only)
+ * \param out_perm_len Element capacity of each ``out_perms[p]`` buffer (>= ``nrow * (*out_num_cols)``)
+ * \param[out] out_num_cols Output column width written per row (nullable)
+ * \param[out] out_pool Output handle to fitted ``CatCTRPoolHandle`` (free with ``FLC_CatCTRPoolFree``)
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_CatCTRFitOrderedPerms(const void* data,
+                                               int data_type,
+                                               int64_t nrow,
+                                               int32_t ncol,
+                                               int is_row_major,
+                                               const int32_t* cat_cols,
+                                               int32_t num_cat_cols,
+                                               const double* y,
+                                               int32_t num_classes,
+                                               const double* sample_weight,
+                                               int max_order,
+                                               int max_pairs,
+                                               const double* priors,
+                                               int num_priors,
+                                               int n_perms,
+                                               uint64_t seed,
+                                               int num_threads,
+                                               int use_cuda,
+                                               int gpu_device_id,
+                                               int out_dtype,
+                                               int copy_orig,
+                                               void* const* out_perms,
+                                               int64_t out_perm_len,
+                                               int32_t* out_num_cols,
+                                               CatCTRPoolHandle* out_pool);
+
+/*!
+ * \brief Register ``num_views`` aligned training Dataset feature views for per-tree rotating
+ *        Ordered Target Statistics (iteration ``t`` trains on ``views[t % num_views]`` without
+ *        re-scoring previous trees). Pass ``num_views == 0`` (or ``views == NULL``) to clear.
+ *
+ * \param handle Booster handle
+ * \param views Array of ``num_views`` Dataset handles aligned with the training dataset
+ * \param num_views Number of feature views (0 to clear, or >= 1)
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_BoosterSetFeatureViews(BoosterHandle handle,
+                                                const DatasetHandle* views,
+                                                int num_views);
+
+/*!
  * \brief Query metadata of a ``CatCTRPoolHandle``.
  * \param pool_handle Fitted pool handle
  * \param[out] out_num_raw_features Number of raw input features (may be NULL)

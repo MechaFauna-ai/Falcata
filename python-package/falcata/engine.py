@@ -129,6 +129,7 @@ def train(
     row_mult: Optional[np.ndarray] = None,
     compression: Optional[str] = None,
     compression_kwargs: Optional[Dict[str, Any]] = None,
+    feature_views: Optional[List[Dataset]] = None,
 ) -> Any:
     """Perform the training with given parameters.
 
@@ -199,6 +200,11 @@ def train(
         Unified 1-byte-per-row sample multiplicity vector ``row_mult[0..N-1]`` in ``[0, 255]``
         (``0`` = excluded, ``1`` = active 1x, ``2..255`` = zero-copy integer multiplicity).
         See :func:`build_row_mult` and :func:`find_tomek_links`.
+    feature_views : list of Dataset, or None, optional (default=None)
+        Aligned per-permutation training ``Dataset`` views (for example from
+        :meth:`CatCTRPool.fit_ordered_datasets`) for CatBoost-style rotating Ordered Target
+        Statistics. Iteration ``t`` grows its tree on ``feature_views[t % len(feature_views)]``
+        while preserving accumulated training and validation scores.
 
     Note
     ----
@@ -246,6 +252,15 @@ def train(
                 raise TypeError(
                     "Every item in valid_sets must be a Dataset object. "
                     f"Item {i} has type '{type(valid_item).__name__}'."
+                )
+
+    if feature_views is not None:
+        feature_views = list(feature_views)
+        for i, view_item in enumerate(feature_views):
+            if not isinstance(view_item, Dataset):
+                raise TypeError(
+                    "Every item in feature_views must be a Dataset object. "
+                    f"Item {i} has type '{type(view_item).__name__}'."
                 )
 
     # create predictor first
@@ -355,11 +370,24 @@ def train(
     callbacks_before_iter = sorted(callbacks_before_iter_set, key=attrgetter("order"))
     callbacks_after_iter = sorted(callbacks_after_iter_set, key=attrgetter("order"))
 
+    reduced_feature_views: List[Dataset] = []
+    updated_feature_views: List[Dataset] = []
+    if feature_views:
+        for view_data in feature_views:
+            if view_data is train_set:
+                reduced_feature_views.append(train_set)
+            else:
+                updated_view = view_data._update_params(params).set_reference(train_set)
+                reduced_feature_views.append(updated_view)
+                updated_feature_views.append(updated_view)
+
     # construct booster
     try:
         booster = Booster(params=params, train_set=train_set)
         if row_mult is not None:
             booster.set_row_mult(row_mult)
+        if reduced_feature_views:
+            booster.set_feature_views(reduced_feature_views)
         if is_valid_contain_train:
             booster.set_train_data_name(train_data_name)
         for valid_set, name_valid_set in zip(reduced_valid_sets, name_valid_sets, strict=True):
@@ -368,6 +396,8 @@ def train(
         train_set._reverse_update_params()
         for valid_set in reduced_valid_sets:
             valid_set._reverse_update_params()
+        for view_set in updated_feature_views:
+            view_set._reverse_update_params()
     booster.best_iteration = 0
 
     if eval_freq < 1:

@@ -897,6 +897,7 @@ set(
       src/treelearner/cuda/cuda_single_gpu_tree_learner.cu
       src/treelearner/cuda/cuda_tomek_links.cu
       src/io/cuda/cuda_cat_ctr_transform.cu
+      src/io/cuda/cuda_cat_ctr_fit.cu
       src/io/cuda/cuda_feature_pool_transform.cu
       src/isolation/cuda/cuda_isolation_forest.cu
       src/io/cuda/cuda_column_data.cu

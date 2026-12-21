@@ -214,6 +214,8 @@ class GBDT : public GBDTBase {
 
   void SetRowMult(const uint8_t* row_mult, data_size_t num_data) override;
 
+  void SetFeatureViews(const std::vector<const Dataset*>& views) override;
+
   /*!
   * \brief Adding a validation dataset
   * \param valid_data Validation dataset
@@ -1166,6 +1168,38 @@ class GBDT : public GBDTBase {
   mutable double lazy_log_scale_ = 0.0;
   /*! \brief Value of lazy_log_scale_ when each tree in models_ was added; effective scale is exp(lazy_log_scale_ - tree_birth_log_scale_[i]). */
   mutable std::vector<double> tree_birth_log_scale_;
+  /*! \brief RAII helper that activates feature_view_datasets_[iter % M] and its warm TreeLearner
+   *  for the current boosting iteration without resetting or re-scoring train/valid scores. */
+  struct ScopedFeatureViewGuard {
+    GBDT* owner = nullptr;
+    size_t view_idx = 0;
+    bool active = false;
+    bool swapped_learner = false;
+    const Dataset* orig_train_data = nullptr;
+
+    ScopedFeatureViewGuard(GBDT* gbdt, int iter);
+    ~ScopedFeatureViewGuard();
+    ScopedFeatureViewGuard(const ScopedFeatureViewGuard&) = delete;
+    ScopedFeatureViewGuard& operator=(const ScopedFeatureViewGuard&) = delete;
+  };
+
+  /*! \brief Sync active bagging indices onto the current rotated feature-view learner when bagging_freq > 1. */
+  void SyncBaggingToActiveFeatureView();
+
+  /*! \brief Return the feature view Dataset used to grow iteration iter_idx (or train_data_ if none). */
+  const Dataset* FeatureViewForIteration(int iter_idx) const;
+
+  /*! \brief Aligned per-permutation training Dataset views for rotating Ordered Target Statistics. */
+  std::vector<const Dataset*> feature_view_datasets_;
+  /*! \brief Per-view Configs with distinct deterministic RNG seeds (slot is null when view == train_data_). */
+  std::vector<std::unique_ptr<Config>> feature_view_configs_;
+  /*! \brief Warm TreeLearners corresponding to feature_view_datasets_ (slot is null when view == train_data_). */
+  std::vector<std::unique_ptr<TreeLearner>> feature_view_learners_;
+  /*! \brief Birth Dataset pointer for each trained iteration (validated against live views before dereference). */
+  std::vector<const Dataset*> iter_birth_views_;
+  /*! \brief Last allowed-feature raw mask installed via SetAllowedFeatures (propagated to feature_view_learners_). */
+  std::vector<uint8_t> allowed_raw_mask_;
+
   /*! \brief Shrinkage rate for one iteration */
   double shrinkage_rate_;
   /*! \brief Number of loaded initial models */

@@ -331,6 +331,17 @@ class DART: public GBDT {
     if (drop_index_.empty()) {
       return;
     }
+    const Dataset* prev_updater_data = train_score_updater_->data();
+    auto add_tree_on_birth_view = [&](int iter_id, int curr_tree, int cur_tree_id) {
+      const Dataset* birth_view = FeatureViewForIteration(iter_id - num_init_iteration_);
+      if (birth_view != prev_updater_data) {
+        train_score_updater_->SetData(birth_view);
+      }
+      train_score_updater_->AddScore(models_[curr_tree].get(), cur_tree_id);
+      if (birth_view != prev_updater_data) {
+        train_score_updater_->SetData(prev_updater_data);
+      }
+    };
 #ifdef USE_CUDA
     double* d_score = UseCUDADartCache() ? train_score_updater_->mutable_cuda_score() : nullptr;
     if (d_score != nullptr) {
@@ -347,7 +358,7 @@ class DART: public GBDT {
             cached_idx.push_back(curr_tree);
             cached_trees.push_back(models_[curr_tree].get());
           } else {
-            train_score_updater_->AddScore(models_[curr_tree].get(), cur_tree_id);
+            add_tree_on_birth_view(i, curr_tree, cur_tree_id);
           }
         }
         if (!cached_idx.empty()) {
@@ -361,7 +372,7 @@ class DART: public GBDT {
     for (auto i : drop_index_) {
       for (int cur_tree_id = 0; cur_tree_id < num_tree_per_iteration_; ++cur_tree_id) {
         auto curr_tree = i * num_tree_per_iteration_ + cur_tree_id;
-        train_score_updater_->AddScore(models_[curr_tree].get(), cur_tree_id);
+        add_tree_on_birth_view(i, curr_tree, cur_tree_id);
       }
     }
   }

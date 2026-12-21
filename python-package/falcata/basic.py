@@ -5313,6 +5313,7 @@ class Booster:
     def _drop_datasets(self) -> None:
         self.__dict__.pop("train_set", None)
         self.__dict__.pop("valid_sets", None)
+        self.__dict__.pop("_feature_view_datasets", None)
         self.__num_dataset = 0
 
     def _free_buffer(self) -> "Booster":
@@ -6060,6 +6061,67 @@ class Booster:
         )
         return self
 
+    def set_feature_views(self, datasets: Optional[Iterable[Dataset]]) -> "Booster":
+        """Attach or clear aligned training Dataset views for per-tree rotating Ordered Target Statistics.
+
+        When ``M`` aligned training ``Dataset`` views are attached (for example, produced by
+        :meth:`CatCTRPool.fit_ordered_datasets`), boosting iteration ``t`` grows its tree on
+        ``datasets[t % M]`` while keeping accumulated training and validation scores intact
+        (no re-scoring of prior trees). Pass ``None`` or an empty iterable to clear.
+
+        Parameters
+        ----------
+        datasets : iterable of Dataset, or None
+            Sequence of bin-aligned training ``Dataset`` views (constructed with
+            ``reference=datasets[0]``). Pass ``None`` or ``[]`` to clear rotating views.
+
+        Returns
+        -------
+        self : Booster
+            Booster with updated rotating feature views.
+        """
+        if datasets is None:
+            _safe_call(
+                _LIB.FLC_BoosterSetFeatureViews(
+                    self._handle,
+                    ctypes.POINTER(ctypes.c_void_p)(),
+                    ctypes.c_int32(0),
+                )
+            )
+            self._feature_view_datasets: List[Dataset] = []
+            return self
+        views = list(datasets)
+        if not views:
+            _safe_call(
+                _LIB.FLC_BoosterSetFeatureViews(
+                    self._handle,
+                    ctypes.POINTER(ctypes.c_void_p)(),
+                    ctypes.c_int32(0),
+                )
+            )
+            self._feature_view_datasets = []
+            return self
+        handles = (ctypes.c_void_p * len(views))()
+        for i, ds in enumerate(views):
+            if not isinstance(ds, Dataset):
+                raise TypeError(
+                    f"Every element in feature_views must be a Dataset instance, got '{type(ds).__name__}' at index {i}."
+                )
+            ds_handle = ds.construct()._handle
+            if ds_handle is None:
+                raise FalcataError(f"feature_views[{i}] has a null Dataset handle.")
+            handles[i] = ds_handle
+        _safe_call(
+            _LIB.FLC_BoosterSetFeatureViews(
+                self._handle,
+                handles,
+                ctypes.c_int32(len(views)),
+            )
+        )
+        # Keep strong Python references so GC never frees Datasets while native C++ holds pointers.
+        self._feature_view_datasets = views
+        return self
+
     def update(
         self,
         train_set: Optional[Dataset] = None,
@@ -6123,6 +6185,9 @@ class Booster:
             self._clear_fast_predict_cache()
             # The native reset checks alignment against the previous Dataset.
             # Keep its Python owner alive and commit bookkeeping only on success.
+            # C++ ResetTrainingData clears feature_view_datasets_ only when train_data changes.
+            if train_set is not self.train_set:
+                self._feature_view_datasets = []
             self.train_set = train_set
             self.__inner_predict_buffer[0] = None
             self.train_set_version = self.train_set.version

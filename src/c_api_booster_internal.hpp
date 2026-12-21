@@ -97,6 +97,8 @@ class Booster {
 
   void SetRowMult(const uint8_t* row_mult, int32_t num_data);
 
+  void SetFeatureViews(const std::vector<const Dataset*>& views);
+
   void AddValidData(const Dataset* valid_data);
 
   std::vector<double> GetEvalAt(int data_idx);

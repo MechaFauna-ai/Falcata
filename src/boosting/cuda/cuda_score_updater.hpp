@@ -44,6 +44,14 @@ class CUDAScoreUpdater: public ScoreUpdater {
   */
   void SetBoostingOnCUDA(bool boosting_on_cuda);
 
+  void SetData(const Dataset* data) override {
+    if (data != data_) {
+      linear_raw_slot_.clear();
+      num_linear_raw_slots_ = 0;
+    }
+    ScoreUpdater::SetData(data);
+  }
+
   inline const double* score() const override {
     if (boosting_on_cuda_) {
       return cuda_score_.RawData();
