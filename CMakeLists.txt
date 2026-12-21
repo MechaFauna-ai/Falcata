@@ -764,6 +764,7 @@ set(
       src/boosting/ensemble_imbalance.cpp
       src/io/bin.cpp
       src/io/cat_ctr_transform.cpp
+      src/io/datetime_parser.cpp
       src/io/feature_pool_transform.cpp
       src/isolation/isolation_forest.cpp
       src/io/config_auto.cpp

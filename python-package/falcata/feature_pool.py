@@ -25,16 +25,19 @@ from .cat_ctr import _encode_dataframe_for_ctr
 from .compat import PANDAS_INSTALLED, pd_DataFrame
 from .libpath import _LIB
 
-__all__ = ["FeaturePool"]
+__all__ = ["FeaturePool", "parse_datetime_column_native"]
 
 _PANDAS_CAT_TRAILER_PREFIX = "# falcata_pandas_categorical="
 
 _FLC_FP_FIT_TRANSFORM: Any = None
+_FLC_FP_FIT_TRANSFORM_V3: Any = None
 _FLC_FP_TRANSFORM: Any = None
 _FLC_FP_GET_INFO: Any = None
+_FLC_FP_GET_INFO_V3: Any = None
 _FLC_FP_FREE: Any = None
 _FLC_FP_TO_STRING: Any = None
 _FLC_FP_FROM_STRING: Any = None
+_FLC_PARSE_DATETIME_STRINGS: Any = None
 
 if environ.get("FALCATA_BUILD_DOC", "False") != "True":
     _FLC_FP_FIT_TRANSFORM = ctypes.CFUNCTYPE(
@@ -63,6 +66,35 @@ if environ.get("FALCATA_BUILD_DOC", "False") != "True":
         ctypes.POINTER(ctypes.c_int32),  # out_num_cols
         ctypes.POINTER(ctypes.c_void_p),  # out_pool
     )(("FLC_FeaturePoolFitTransform", _LIB))
+    _FLC_FP_FIT_TRANSFORM_V3 = ctypes.CFUNCTYPE(
+        ctypes.c_int,
+        ctypes.c_void_p,  # data
+        ctypes.c_int,  # data_type
+        ctypes.c_int64,  # nrow
+        ctypes.c_int32,  # ncol
+        ctypes.c_int,  # is_row_major
+        ctypes.c_void_p,  # num_cols
+        ctypes.c_int32,  # num_num_cols
+        ctypes.c_void_p,  # cat_cols
+        ctypes.c_int32,  # num_cat_cols
+        ctypes.c_void_p,  # y
+        ctypes.c_int32,  # num_classes
+        ctypes.c_void_p,  # fold_ids
+        ctypes.c_int32,  # max_interactions
+        ctypes.c_int32,  # max_groupby_pairs
+        ctypes.c_double,  # groupby_prior
+        ctypes.c_double,  # min_interaction_gain
+        ctypes.c_int32,  # max_freq_cols
+        ctypes.c_int,  # enable_row_stats
+        ctypes.c_int,  # enable_low_card_int_groupby
+        ctypes.c_int,  # num_threads
+        ctypes.c_int,  # out_dtype
+        ctypes.c_int,  # copy_orig
+        ctypes.c_void_p,  # out_buf
+        ctypes.c_int64,  # out_buf_len
+        ctypes.POINTER(ctypes.c_int32),  # out_num_cols
+        ctypes.POINTER(ctypes.c_void_p),  # out_pool
+    )(("FLC_FeaturePoolFitTransformV3", _LIB))
     _FLC_FP_TRANSFORM = ctypes.CFUNCTYPE(
         ctypes.c_int,
         ctypes.c_void_p,  # pool_handle
@@ -85,6 +117,16 @@ if environ.get("FALCATA_BUILD_DOC", "False") != "True":
         ctypes.POINTER(ctypes.c_int32),
         ctypes.POINTER(ctypes.c_int32),
     )(("FLC_FeaturePoolGetInfo", _LIB))
+    _FLC_FP_GET_INFO_V3 = ctypes.CFUNCTYPE(
+        ctypes.c_int,
+        ctypes.c_void_p,
+        ctypes.POINTER(ctypes.c_int32),
+        ctypes.POINTER(ctypes.c_int32),
+        ctypes.POINTER(ctypes.c_int32),
+        ctypes.POINTER(ctypes.c_int32),
+        ctypes.POINTER(ctypes.c_int32),
+        ctypes.POINTER(ctypes.c_int32),
+    )(("FLC_FeaturePoolGetInfoV3", _LIB))
     _FLC_FP_FREE = ctypes.CFUNCTYPE(
         ctypes.c_int,
         ctypes.c_void_p,
@@ -101,6 +143,90 @@ if environ.get("FALCATA_BUILD_DOC", "False") != "True":
         ctypes.c_char_p,
         ctypes.POINTER(ctypes.c_void_p),
     )(("FLC_FeaturePoolFromString", _LIB))
+    _FLC_PARSE_DATETIME_STRINGS = ctypes.CFUNCTYPE(
+        ctypes.c_int,
+        ctypes.POINTER(ctypes.c_char_p),  # strings
+        ctypes.c_int64,  # n_rows
+        ctypes.c_int32,  # format_hint
+        ctypes.POINTER(ctypes.c_int32),  # out_detected_format
+        ctypes.c_void_p,  # out_features
+        ctypes.c_int64,  # out_len
+    )(("FLC_ParseDatetimeStrings", _LIB))
+
+
+def parse_datetime_column_native(
+    values: Sequence[Any],
+    *,
+    format_hint: int = 0,
+    dtype: Any = np.float64,
+) -> Tuple[int, Optional[np.ndarray]]:
+    """Detect and/or parse a column of string dates natively in C++ (`FLC_ParseDatetimeStrings`).
+
+    Returns ``(detected_format, features_or_none)`` where ``detected_format`` is ``0`` if
+    auto-detection rejected the column as non-datetime, or ``1`` (YMD), ``2`` (DMY), ``3`` (MDY).
+    When detected (or when ``format_hint in {1, 2, 3}``), returns a ``(len(values), 6)`` array
+    (float64 by default to preserve sub-minute timestamp precision) containing
+    ``[epoch_days, year, month, day, day_of_week, day_of_year]``.
+    """
+    if isinstance(format_hint, (bool, np.bool_)):
+        raise ValueError(f"format_hint must be an int in (0, 1, 2, 3), got {format_hint!r}")
+    try:
+        fmt_hint_i = operator.index(format_hint)
+    except TypeError as exc:
+        raise ValueError(f"format_hint must be an int in (0, 1, 2, 3), got {format_hint!r}") from exc
+    if fmt_hint_i not in (0, 1, 2, 3):
+        raise ValueError(f"format_hint must be in (0, 1, 2, 3), got {fmt_hint_i}")
+
+    np_dtype = np.dtype(dtype)
+    n_rows = len(values)
+    if n_rows == 0:
+        if fmt_hint_i == 0:
+            return 0, None
+        return fmt_hint_i, np.empty((0, 6), dtype=np_dtype)
+
+    c_arr = (ctypes.c_char_p * n_rows)()
+    for i, v in enumerate(values):
+        if v is None:
+            c_arr[i] = None
+        elif isinstance(v, float) and np.isnan(v):
+            c_arr[i] = None
+        elif isinstance(v, bytes):
+            c_arr[i] = v
+        else:
+            s = str(v)
+            c_arr[i] = (
+                None if (not s or s == "nan" or s == "NaT" or s == "<NA>") else s.encode("utf-8", errors="ignore")
+            )
+    det_fmt = ctypes.c_int32(0)
+    if fmt_hint_i == 0:
+        _safe_call(
+            _FLC_PARSE_DATETIME_STRINGS(
+                c_arr,
+                ctypes.c_int64(n_rows),
+                ctypes.c_int32(0),
+                ctypes.byref(det_fmt),
+                ctypes.c_void_p(0),
+                ctypes.c_int64(0),
+            )
+        )
+        if int(det_fmt.value) == 0:
+            return 0, None
+        eff_fmt = int(det_fmt.value)
+    else:
+        eff_fmt = fmt_hint_i
+    out = np.empty((n_rows, 6), dtype=np.float64)
+    _safe_call(
+        _FLC_PARSE_DATETIME_STRINGS(
+            c_arr,
+            ctypes.c_int64(n_rows),
+            ctypes.c_int32(eff_fmt),
+            ctypes.byref(det_fmt),
+            ctypes.c_void_p(int(out.ctypes.data)),
+            ctypes.c_int64(out.size),
+        )
+    )
+    out_arr = out if np_dtype == np.dtype(np.float64) else out.astype(np_dtype)
+    return int(det_fmt.value), out_arr
 
 
 class FeaturePool:
@@ -133,6 +259,9 @@ class FeaturePool:
         max_groupby_pairs: int = 8,
         groupby_prior: float = 5.0,
         min_interaction_gain: float = 0.015,
+        max_freq_cols: int = 0,
+        enable_row_stats: Union[bool, int] = False,
+        enable_low_card_int_groupby: bool = False,
         num_threads: int = 0,
     ) -> None:
         if isinstance(max_interactions, bool):
@@ -153,14 +282,37 @@ class FeaturePool:
         if max_gb_i < 0:
             raise ValueError(f"max_groupby_pairs must be an int >= 0, got {max_groupby_pairs!r}")
 
+        if isinstance(max_freq_cols, bool):
+            raise ValueError(f"max_freq_cols must be an int >= 0, got {max_freq_cols!r}")
+        try:
+            max_freq_i = operator.index(max_freq_cols)
+        except TypeError as exc:
+            raise ValueError(f"max_freq_cols must be an int >= 0, got {max_freq_cols!r}") from exc
+        if max_freq_i < 0:
+            raise ValueError(f"max_freq_cols must be an int >= 0, got {max_freq_cols!r}")
+
         if not np.isfinite(float(groupby_prior)) or float(groupby_prior) <= 0.0:
             raise ValueError(f"groupby_prior must be finite and > 0, got {groupby_prior!r}")
         if not np.isfinite(float(min_interaction_gain)) or float(min_interaction_gain) < 0.0:
             raise ValueError(f"min_interaction_gain must be finite and >= 0, got {min_interaction_gain!r}")
+        if isinstance(enable_row_stats, (bool, np.bool_)):
+            row_stats_mode = 1 if bool(enable_row_stats) else 0
+        else:
+            try:
+                row_stats_mode = operator.index(enable_row_stats)
+            except TypeError as exc:
+                raise ValueError(
+                    f"enable_row_stats must be bool or int in (0, 1, 2), got {enable_row_stats!r}"
+                ) from exc
+            if row_stats_mode not in (0, 1, 2):
+                raise ValueError(f"enable_row_stats must be bool or int in (0, 1, 2), got {enable_row_stats!r}")
         self.max_interactions = max_inter_i
         self.max_groupby_pairs = max_gb_i
         self.groupby_prior = float(groupby_prior)
         self.min_interaction_gain = float(min_interaction_gain)
+        self.max_freq_cols = max_freq_i
+        self.enable_row_stats: int = row_stats_mode
+        self.enable_low_card_int_groupby = bool(enable_low_card_int_groupby)
         self.num_threads = int(num_threads)
 
         self._handle: Optional[ctypes.c_void_p] = None
@@ -168,6 +320,8 @@ class FeaturePool:
         self.num_generated_features_: int = 0
         self.num_interactions_: int = 0
         self.num_groupby_: int = 0
+        self.num_freq_: int = 0
+        self.num_row_stats_: int = 0
         self._pandas_categorical: Optional[List[Tuple[int, List[Any]]]] = None
 
     def _free_handle(self) -> None:
@@ -185,24 +339,32 @@ class FeaturePool:
             self.num_generated_features_ = 0
             self.num_interactions_ = 0
             self.num_groupby_ = 0
+            self.num_freq_ = 0
+            self.num_row_stats_ = 0
             return
         n_in = ctypes.c_int32(0)
         n_gen = ctypes.c_int32(0)
         n_inter = ctypes.c_int32(0)
         n_gb = ctypes.c_int32(0)
+        n_freq = ctypes.c_int32(0)
+        n_rs = ctypes.c_int32(0)
         _safe_call(
-            _FLC_FP_GET_INFO(
+            _FLC_FP_GET_INFO_V3(
                 self._handle,
                 ctypes.byref(n_in),
                 ctypes.byref(n_gen),
                 ctypes.byref(n_inter),
                 ctypes.byref(n_gb),
+                ctypes.byref(n_freq),
+                ctypes.byref(n_rs),
             )
         )
         self.num_input_features_ = int(n_in.value)
         self.num_generated_features_ = int(n_gen.value)
         self.num_interactions_ = int(n_inter.value)
         self.num_groupby_ = int(n_gb.value)
+        self.num_freq_ = int(n_freq.value)
+        self.num_row_stats_ = int(n_rs.value)
 
     @property
     def is_fitted_(self) -> bool:
@@ -307,7 +469,12 @@ class FeaturePool:
         else:
             raise ValueError(f"dtype must be float32 or float64, got {dtype!r}")
 
-        max_gen = self.max_interactions + 5 * self.max_groupby_pairs
+        max_gen = (
+            self.max_interactions
+            + 5 * self.max_groupby_pairs
+            + self.max_freq_cols
+            + (10 if self.enable_row_stats else 0)
+        )
         c_copy_orig = 0 if is_df else (1 if copy_orig else 0)
         out_cols = (ncol + max_gen) if c_copy_orig else max_gen
         out_buf = np.empty((nrow, out_cols), dtype=np_out_dtype)
@@ -316,7 +483,7 @@ class FeaturePool:
         new_handle = ctypes.c_void_p(0)
         out_num_cols = ctypes.c_int32(0)
         _safe_call(
-            _FLC_FP_FIT_TRANSFORM(
+            _FLC_FP_FIT_TRANSFORM_V3(
                 ctypes.c_void_p(int(X_mat.ctypes.data)),
                 ctypes.c_int(in_dtype),
                 ctypes.c_int64(nrow),
@@ -333,6 +500,9 @@ class FeaturePool:
                 ctypes.c_int32(self.max_groupby_pairs),
                 ctypes.c_double(self.groupby_prior),
                 ctypes.c_double(self.min_interaction_gain),
+                ctypes.c_int32(self.max_freq_cols),
+                ctypes.c_int(int(self.enable_row_stats)),
+                ctypes.c_int(1 if self.enable_low_card_int_groupby else 0),
                 ctypes.c_int(self.num_threads),
                 ctypes.c_int(c_out_dtype),
                 ctypes.c_int(c_copy_orig),
@@ -482,6 +652,11 @@ class FeaturePool:
     def __setstate__(self, state: dict[str, Any]) -> None:
         serialized = state.pop("_serialized_pool", None)
         self.__dict__.update(state)
+        self.__dict__.setdefault("max_freq_cols", 0)
+        self.__dict__.setdefault("enable_row_stats", 0)
+        self.__dict__.setdefault("enable_low_card_int_groupby", False)
+        self.__dict__.setdefault("num_freq_", 0)
+        self.__dict__.setdefault("num_row_stats_", 0)
         self._handle = None
         if serialized is not None:
             restored = type(self).from_string(serialized)

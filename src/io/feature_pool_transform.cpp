@@ -285,20 +285,19 @@ double ScoreHistogramSignal(const std::vector<double>& x,
   return (eta2_cv > 0.0) ? std::sqrt(std::min(1.0, eta2_cv)) : 0.0;
 }
 
-// Compute max(linear Pearson/ANOVA score, non-linear shrunk 16-bin histogram split-gain score)
-// on a subsample vector x[0..n_sub) against y_sub / cls_sub. Returns value in [0, 1].
-double ScoreNumericSignal(const std::vector<double>& x,
-                          const std::vector<double>& y_sub,
-                          const std::vector<int32_t>& cls_sub,
-                          int32_t num_classes,
-                          bool is_binary_y) {
+// Fast O(n) linear Pearson |r| (scalar) or ANOVA eta (multiclass) score in [0, 1]
+// used for Stage-1 pre-screening of wide top-48 interaction pairs before nonlinear histogram CV.
+double ScoreLinearSignalOnly(const std::vector<double>& x,
+                             const std::vector<double>& y_sub,
+                             const std::vector<int32_t>& cls_sub,
+                             int32_t num_classes,
+                             size_t stride) {
   const size_t n = x.size();
   if (n < 10) return 0.0;
-  double lin_score = 0.0;
   if (num_classes <= 1) {
     double sx = 0.0, sy = 0.0;
     int64_t cnt = 0;
-    for (size_t i = 0; i < n; ++i) {
+    for (size_t i = 0; i < n; i += stride) {
       const double xv = x[i];
       const double yv = y_sub[i];
       if (!std::isfinite(xv) || !std::isfinite(yv)) continue;
@@ -306,68 +305,73 @@ double ScoreNumericSignal(const std::vector<double>& x,
       sy += yv;
       ++cnt;
     }
-    if (cnt >= 10) {
-      const double dn = static_cast<double>(cnt);
-      const double mx = sx / dn;
-      const double my = sy / dn;
-      double vx = 0.0, vy = 0.0, cov = 0.0;
-      for (size_t i = 0; i < n; ++i) {
-        const double xv = x[i];
-        const double yv = y_sub[i];
-        if (!std::isfinite(xv) || !std::isfinite(yv)) continue;
-        const double dx = xv - mx;
-        const double dy = yv - my;
-        vx += dx * dx;
-        vy += dy * dy;
-        cov += dx * dy;
-      }
-      if (vx > 1e-12 && vy > 1e-12) {
-        const double r = std::fabs(cov) / std::sqrt(vx * vy);
-        lin_score = std::isfinite(r) ? std::min(1.0, r) : 0.0;
-      }
-    }
-  } else {
-    // Multiclass: eta = sqrt(between-class SS / total SS), two-pass centered.
-    std::vector<double> c_sum(static_cast<size_t>(num_classes), 0.0);
-    std::vector<int64_t> c_cnt(static_cast<size_t>(num_classes), 0);
-    double tot_s = 0.0;
-    int64_t tot_n = 0;
-    for (size_t i = 0; i < n; ++i) {
+    if (cnt < 10) return 0.0;
+    const double dn = static_cast<double>(cnt);
+    const double mx = sx / dn;
+    const double my = sy / dn;
+    double vx = 0.0, vy = 0.0, cov = 0.0;
+    for (size_t i = 0; i < n; i += stride) {
       const double xv = x[i];
-      if (!std::isfinite(xv)) continue;
-      const int32_t c = cls_sub[i];
-      if (c < 0 || c >= num_classes) continue;
-      tot_s += xv;
-      ++tot_n;
-      c_sum[static_cast<size_t>(c)] += xv;
-      ++c_cnt[static_cast<size_t>(c)];
+      const double yv = y_sub[i];
+      if (!std::isfinite(xv) || !std::isfinite(yv)) continue;
+      const double dx = xv - mx;
+      const double dy = yv - my;
+      vx += dx * dx;
+      vy += dy * dy;
+      cov += dx * dy;
     }
-    if (tot_n >= 10) {
-      const double dn = static_cast<double>(tot_n);
-      const double mu = tot_s / dn;
-      double ss_tot = 0.0;
-      for (size_t i = 0; i < n; ++i) {
-        const double xv = x[i];
-        if (!std::isfinite(xv)) continue;
-        const int32_t c = cls_sub[i];
-        if (c < 0 || c >= num_classes) continue;
-        const double d = xv - mu;
-        ss_tot += d * d;
-      }
-      if (ss_tot > 1e-12) {
-        double ss_bet = 0.0;
-        for (int32_t c = 0; c < num_classes; ++c) {
-          if (c_cnt[static_cast<size_t>(c)] > 0) {
-            const double cn = static_cast<double>(c_cnt[static_cast<size_t>(c)]);
-            const double d = (c_sum[static_cast<size_t>(c)] / cn) - mu;
-            ss_bet += cn * d * d;
-          }
-        }
-        const double eta2 = std::max(0.0, std::min(1.0, ss_bet / ss_tot));
-        lin_score = std::sqrt(eta2);
-      }
+    if (vx > 1e-12 && vy > 1e-12) {
+      const double r = std::fabs(cov) / std::sqrt(vx * vy);
+      return std::isfinite(r) ? std::min(1.0, r) : 0.0;
+    }
+    return 0.0;
+  }
+  std::vector<double> c_sum(static_cast<size_t>(num_classes), 0.0);
+  std::vector<int64_t> c_cnt(static_cast<size_t>(num_classes), 0);
+  double tot_s = 0.0;
+  int64_t tot_n = 0;
+  for (size_t i = 0; i < n; i += stride) {
+    const double xv = x[i];
+    if (!std::isfinite(xv)) continue;
+    const int32_t c = cls_sub[i];
+    if (c < 0 || c >= num_classes) continue;
+    tot_s += xv;
+    ++tot_n;
+    c_sum[static_cast<size_t>(c)] += xv;
+    ++c_cnt[static_cast<size_t>(c)];
+  }
+  if (tot_n < 10) return 0.0;
+  const double dn = static_cast<double>(tot_n);
+  const double mu = tot_s / dn;
+  double ss_tot = 0.0;
+  for (size_t i = 0; i < n; i += stride) {
+    const double xv = x[i];
+    if (!std::isfinite(xv)) continue;
+    const int32_t c = cls_sub[i];
+    if (c < 0 || c >= num_classes) continue;
+    const double d = xv - mu;
+    ss_tot += d * d;
+  }
+  if (!(ss_tot > 1e-12)) return 0.0;
+  double ss_bet = 0.0;
+  for (int32_t c = 0; c < num_classes; ++c) {
+    if (c_cnt[static_cast<size_t>(c)] > 0) {
+      const double cn = static_cast<double>(c_cnt[static_cast<size_t>(c)]);
+      const double d = (c_sum[static_cast<size_t>(c)] / cn) - mu;
+      ss_bet += cn * d * d;
     }
   }
+  return std::sqrt(std::max(0.0, std::min(1.0, ss_bet / ss_tot)));
+}
+
+// Compute max(linear Pearson/ANOVA score, non-linear shrunk 16-bin histogram split-gain score)
+// on a subsample vector x[0..n_sub) against y_sub / cls_sub. Returns value in [0, 1].
+double ScoreNumericSignal(const std::vector<double>& x,
+                          const std::vector<double>& y_sub,
+                          const std::vector<int32_t>& cls_sub,
+                          int32_t num_classes,
+                          bool is_binary_y) {
+  const double lin_score = ScoreLinearSignalOnly(x, y_sub, cls_sub, num_classes, 1u);
   const double hist_score = ScoreHistogramSignal(x, y_sub, cls_sub, num_classes, is_binary_y);
   return std::max(lin_score, hist_score);
 }
@@ -402,6 +406,39 @@ void FitFeaturePoolAndTransform(const void* data,
                                 int64_t out_buf_len,
                                 int32_t* out_num_cols,
                                 std::unique_ptr<EmbeddedFeaturePool>* out_pool) {
+  FitFeaturePoolAndTransformV3(
+      data, data_type, nrow, ncol, is_row_major, num_cols, num_num_cols, cat_cols, num_cat_cols,
+      y, num_classes, fold_ids, max_interactions, max_groupby_pairs, groupby_prior, min_interaction_gain,
+      /*max_freq_cols=*/0, /*enable_row_stats=*/0, /*enable_low_card_int_groupby=*/0,
+      num_threads, out_dtype, copy_orig, out_buf, out_buf_len, out_num_cols, out_pool);
+}
+
+void FitFeaturePoolAndTransformV3(const void* data,
+                                  int data_type,
+                                  int64_t nrow,
+                                  int32_t ncol,
+                                  int is_row_major,
+                                  const int32_t* num_cols,
+                                  int32_t num_num_cols,
+                                  const int32_t* cat_cols,
+                                  int32_t num_cat_cols,
+                                  const double* y,
+                                  int32_t num_classes,
+                                  const uint8_t* fold_ids,
+                                  int32_t max_interactions,
+                                  int32_t max_groupby_pairs,
+                                  double groupby_prior,
+                                  double min_interaction_gain,
+                                  int32_t max_freq_cols,
+                                  int enable_row_stats,
+                                  int enable_low_card_int_groupby,
+                                  int num_threads,
+                                  int out_dtype,
+                                  int copy_orig,
+                                  void* out_buf,
+                                  int64_t out_buf_len,
+                                  int32_t* out_num_cols,
+                                  std::unique_ptr<EmbeddedFeaturePool>* out_pool) {
   CHECK_NOTNULL(data);
   CHECK_NOTNULL(out_pool);
   *out_pool = nullptr;
@@ -414,9 +451,10 @@ void FitFeaturePoolAndTransform(const void* data,
   if (nrow <= 0 || ncol <= 0) {
     Log::Fatal("FLC_FeaturePoolFitTransform: nrow (%" PRId64 ") and ncol (%d) must be > 0", nrow, ncol);
   }
-  if (max_interactions < 0 || max_groupby_pairs < 0) {
-    Log::Fatal("FLC_FeaturePoolFitTransform: max_interactions (%d) and max_groupby_pairs (%d) must be >= 0",
-               max_interactions, max_groupby_pairs);
+  if (max_interactions < 0 || max_groupby_pairs < 0 || max_freq_cols < 0) {
+    Log::Fatal(
+        "FLC_FeaturePoolFitTransform: max_interactions (%d), max_groupby_pairs (%d), max_freq_cols (%d) must be >= 0",
+        max_interactions, max_groupby_pairs, max_freq_cols);
   }
   if (!std::isfinite(groupby_prior) || groupby_prior <= 0.0) {
     Log::Fatal("FLC_FeaturePoolFitTransform: groupby_prior (%g) must be finite and > 0", groupby_prior);
@@ -502,12 +540,19 @@ void FitFeaturePoolAndTransform(const void* data,
     is_binary_y = (all_01 && seen_0 && seen_1);
   }
 
-  // Score individual numeric columns once in parallel.
+  // Score individual numeric columns once in parallel, also profiling binary-0/1 and low-cardinality
+  // integer structure strictly without inspecting labels y.
   const int32_t n_nums = static_cast<int32_t>(clean_nums.size());
   std::vector<double> num_scores(static_cast<size_t>(n_nums), 0.0);
+  std::vector<double> num_lin_scores(static_cast<size_t>(n_nums), 0.0);
   std::vector<double> num_vars(static_cast<size_t>(n_nums), 0.0);
   std::vector<int64_t> num_finite_cnt(static_cast<size_t>(n_nums), 0);
-  if (n_nums > 0 && (max_interactions > 0 || max_groupby_pairs > 0)) {
+  std::vector<uint8_t> num_is_binary(static_cast<size_t>(n_nums), 0u);
+  std::vector<uint8_t> num_is_low_card_int(static_cast<size_t>(n_nums), 0u);
+  std::vector<size_t> num_low_card_distinct(static_cast<size_t>(n_nums), 0u);
+  const bool need_num_profile =
+      (n_nums > 0 && (max_interactions > 0 || max_groupby_pairs > 0 || max_freq_cols > 0 || enable_row_stats != 0));
+  if (need_num_profile) {
     const int score_threads = std::min<int>(nthreads, n_nums);
     OMP_INIT_EX();
     #pragma omp parallel for num_threads(score_threads) schedule(static)
@@ -518,12 +563,46 @@ void FitFeaturePoolAndTransform(const void* data,
       double s1 = 0.0;
       int64_t cnt = 0;
       int64_t si = 0;
+      bool all_bin = true;
+      bool seen_0 = false;
+      bool seen_1 = false;
+      bool all_nonneg_int = true;
+      std::vector<uint32_t> uniq_ints;
+      uniq_ints.reserve(40);
       for (int64_t r = 0; r < nrow; r += step) {
         const double v = ReadInputVal(data, data_type, nrow, ncol, is_row_major, r, col);
         col_sub[static_cast<size_t>(si++)] = v;
         if (std::isfinite(v)) {
           s1 += v;
           ++cnt;
+          if (v == 0.0) {
+            seen_0 = true;
+          } else if (v == 1.0) {
+            seen_1 = true;
+          } else {
+            all_bin = false;
+          }
+          if (all_nonneg_int) {
+            if (v >= 0.0 && v <= 2147483646.0 && std::trunc(v) == v) {
+              const uint32_t u = static_cast<uint32_t>(v);
+              bool found_u = false;
+              for (uint32_t existing : uniq_ints) {
+                if (existing == u) {
+                  found_u = true;
+                  break;
+                }
+              }
+              if (!found_u) {
+                if (uniq_ints.size() <= 32) {
+                  uniq_ints.push_back(u);
+                } else {
+                  all_nonneg_int = false;
+                }
+              }
+            } else {
+              all_nonneg_int = false;
+            }
+          }
         }
       }
       num_finite_cnt[static_cast<size_t>(ni)] = cnt;
@@ -539,9 +618,18 @@ void FitFeaturePoolAndTransform(const void* data,
           }
         }
         num_vars[static_cast<size_t>(ni)] = ss / dn;
+        if (all_bin && seen_0 && seen_1) {
+          num_is_binary[static_cast<size_t>(ni)] = 1u;
+        } else if (all_nonneg_int && uniq_ints.size() >= 3 && uniq_ints.size() <= 32) {
+          num_is_low_card_int[static_cast<size_t>(ni)] = 1u;
+          num_low_card_distinct[static_cast<size_t>(ni)] = uniq_ints.size();
+        }
       }
       if (num_vars[static_cast<size_t>(ni)] > 1e-12 && has_y && max_interactions > 0) {
-        num_scores[static_cast<size_t>(ni)] = ScoreNumericSignal(col_sub, y_sub, cls_sub, num_classes, is_binary_y);
+        const double lin_sc = ScoreLinearSignalOnly(col_sub, y_sub, cls_sub, num_classes, 1u);
+        const double hist_sc = ScoreHistogramSignal(col_sub, y_sub, cls_sub, num_classes, is_binary_y);
+        num_lin_scores[static_cast<size_t>(ni)] = lin_sc;
+        num_scores[static_cast<size_t>(ni)] = std::max(lin_sc, hist_sc);
       }
       OMP_LOOP_EX_END();
     }
@@ -566,6 +654,9 @@ void FitFeaturePoolAndTransform(const void* data,
   });
 
   // 1) Select top-K pairwise numeric interactions that improve over main effects by >= min_interaction_gain.
+  // For tables with > 16 numeric columns, run a fast 2-stage pre-screen across up to top-48 columns
+  // (Stage 1 linear Pearson/ANOVA on 4 ops -> top-80 outer pairs union all top-16 core pairs -> Stage 2
+  // full 9-op nonlinear 2-fold 16-bin histogram CV).
   struct InterSpec {
     int32_t c0;
     int32_t c1;
@@ -574,7 +665,8 @@ void FitFeaturePoolAndTransform(const void* data,
   };
   std::vector<InterSpec> selected_inters;
   if (max_interactions > 0 && has_y && top_num_local.size() >= 2 && nrow >= 30) {
-    const size_t m_top = std::min<size_t>(16, top_num_local.size());
+    const size_t m_core = std::min<size_t>(16, top_num_local.size());
+    const size_t m_top = std::min<size_t>(48, top_num_local.size());
     std::vector<std::vector<double>> top_sub(m_top, std::vector<double>(static_cast<size_t>(n_sub)));
     for (size_t k = 0; k < m_top; ++k) {
       const int32_t col = clean_nums[static_cast<size_t>(top_num_local[k])];
@@ -588,10 +680,66 @@ void FitFeaturePoolAndTransform(const void* data,
       size_t j;
     };
     std::vector<PairIdx> pairs;
-    pairs.reserve(m_top * (m_top - 1) / 2);
-    for (size_t i = 0; i < m_top; ++i) {
-      for (size_t j = i + 1; j < m_top; ++j) {
+    pairs.reserve(m_core * (m_core - 1) / 2 + 80);
+    for (size_t i = 0; i < m_core; ++i) {
+      for (size_t j = i + 1; j < m_core; ++j) {
         pairs.push_back(PairIdx{i, j});
+      }
+    }
+    if (m_top > m_core) {
+      struct OuterPair {
+        size_t i;
+        size_t j;
+        double pre_gain;
+      };
+      std::vector<OuterPair> outer;
+      outer.reserve(m_top * (m_top - 1) / 2);
+      for (size_t i = 0; i < m_top; ++i) {
+        for (size_t j = std::max(i + 1, m_core); j < m_top; ++j) {
+          outer.push_back(OuterPair{i, j, -1.0});
+        }
+      }
+      const int64_t n_outer = static_cast<int64_t>(outer.size());
+      const size_t pre_stride = (static_cast<size_t>(n_sub) + 8191u) / 8192u;
+      const int pre_threads = std::min<int>(nthreads, static_cast<int>(n_outer));
+      OMP_INIT_EX();
+      #pragma omp parallel for num_threads(pre_threads) schedule(static)
+      for (int64_t oi = 0; oi < n_outer; ++oi) {
+        OMP_LOOP_EX_BEGIN();
+        const size_t ia = outer[static_cast<size_t>(oi)].i;
+        const size_t ib = outer[static_cast<size_t>(oi)].j;
+        const double base_sc = std::max(num_lin_scores[static_cast<size_t>(top_num_local[ia])],
+                                        num_lin_scores[static_cast<size_t>(top_num_local[ib])]);
+        const auto& xa = top_sub[ia];
+        const auto& xb = top_sub[ib];
+        std::vector<double> cand(static_cast<size_t>(n_sub));
+        static constexpr int32_t kFastOps[4] = {
+            EmbeddedFeaturePool::kOpDiff,
+            EmbeddedFeaturePool::kOpSum,
+            EmbeddedFeaturePool::kOpProd,
+            EmbeddedFeaturePool::kOpRatio,
+        };
+        double best_g = -1.0;
+        for (int32_t op_i = 0; op_i < 4; ++op_i) {
+          for (size_t r = 0; r < static_cast<size_t>(n_sub); r += pre_stride) {
+            cand[r] = CanonicalizeGenVal(EmbeddedFeaturePool::EvalInteractionOp(xa[r], xb[r], kFastOps[op_i]));
+          }
+          const double sc = ScoreLinearSignalOnly(cand, y_sub, cls_sub, num_classes, pre_stride);
+          best_g = std::max(best_g, sc - base_sc);
+        }
+        outer[static_cast<size_t>(oi)].pre_gain = best_g;
+        OMP_LOOP_EX_END();
+      }
+      OMP_THROW_EX();
+      std::stable_sort(outer.begin(), outer.end(), [](const OuterPair& a, const OuterPair& b) {
+        if (a.pre_gain != b.pre_gain) return a.pre_gain > b.pre_gain;
+        return (a.i != b.i) ? (a.i < b.i) : (a.j < b.j);
+      });
+      const size_t keep_outer = std::min<size_t>(80, outer.size());
+      for (size_t k = 0; k < keep_outer; ++k) {
+        if (outer[k].pre_gain >= min_interaction_gain * 0.25) {
+          pairs.push_back(PairIdx{outer[k].i, outer[k].j});
+        }
       }
     }
     const int64_t n_pairs = static_cast<int64_t>(pairs.size());
@@ -731,6 +879,25 @@ void FitFeaturePoolAndTransform(const void* data,
       const size_t card = static_cast<size_t>(std::unique(uniq.begin(), uniq.end()) - uniq.begin());
       if (card >= 2 && card <= max_card_ok) {
         cat_cands.push_back(CatCand{cc, card, std::move(codes), {}});
+      }
+    }
+    // Optional v3 dual-view: expose low-cardinality non-negative discrete integer numeric columns
+    // (3 <= distinct <= 32) as exact discrete group-by keys alongside real categoricals.
+    if (enable_low_card_int_groupby != 0) {
+      for (int32_t ni = 0; ni < n_nums; ++ni) {
+        if (num_is_low_card_int[static_cast<size_t>(ni)] == 0u) continue;
+        const int32_t col = clean_nums[static_cast<size_t>(ni)];
+        if (std::binary_search(clean_cats.begin(), clean_cats.end(), col)) continue;
+        std::vector<uint32_t> codes(static_cast<size_t>(n_sub));
+        int64_t si = 0;
+        for (int64_t r = 0; r < nrow; r += step) {
+          codes[static_cast<size_t>(si++)] =
+              EmbeddedCatCTRPool::EncodeCatCode(ReadInputVal(data, data_type, nrow, ncol, is_row_major, r, col));
+        }
+        const size_t card = num_low_card_distinct[static_cast<size_t>(ni)];
+        if (card >= 3 && card <= max_card_ok) {
+          cat_cands.push_back(CatCand{col, card, std::move(codes), {}});
+        }
       }
     }
     std::sort(cat_cands.begin(), cat_cands.end(), [](const CatCand& a, const CatCand& b) {
@@ -888,9 +1055,72 @@ void FitFeaturePoolAndTransform(const void* data,
     }
   }
 
+  // 3) Select native frequency-encoding columns (v3, strictly unsupervised).
+  std::vector<int32_t> selected_freq_cols;
+  if (max_freq_cols > 0 && nrow >= 30) {
+    struct FreqCand {
+      int32_t col;
+      size_t card;
+    };
+    std::vector<FreqCand> freq_cands;
+    for (int32_t cc : clean_cats) {
+      std::vector<uint32_t> uniq(static_cast<size_t>(n_sub));
+      int64_t si = 0;
+      for (int64_t r = 0; r < nrow; r += step) {
+        uniq[static_cast<size_t>(si++)] =
+            EmbeddedCatCTRPool::EncodeCatCode(ReadInputVal(data, data_type, nrow, ncol, is_row_major, r, cc));
+      }
+      std::sort(uniq.begin(), uniq.end());
+      const size_t card = static_cast<size_t>(std::unique(uniq.begin(), uniq.end()) - uniq.begin());
+      if (card >= 2) {
+        freq_cands.push_back(FreqCand{cc, card});
+      }
+    }
+    if (freq_cands.empty()) {
+      for (int32_t ni = 0; ni < n_nums; ++ni) {
+        if (num_is_low_card_int[static_cast<size_t>(ni)] == 0u) continue;
+        const int32_t col = clean_nums[static_cast<size_t>(ni)];
+        if (std::binary_search(clean_cats.begin(), clean_cats.end(), col)) continue;
+        freq_cands.push_back(FreqCand{col, num_low_card_distinct[static_cast<size_t>(ni)]});
+      }
+    }
+    std::sort(freq_cands.begin(), freq_cands.end(), [](const FreqCand& a, const FreqCand& b) {
+      return (a.card != b.card) ? (a.card > b.card) : (a.col < b.col);
+    });
+    const size_t take_f = std::min<size_t>(static_cast<size_t>(max_freq_cols), freq_cands.size());
+    selected_freq_cols.reserve(take_f);
+    for (size_t i = 0; i < take_f; ++i) {
+      selected_freq_cols.push_back(freq_cands[i].col);
+    }
+    std::sort(selected_freq_cols.begin(), selected_freq_cols.end());
+  }
+
+  // 4) Select unsupervised row-wise summary blocks (v3).
+  // enable_row_stats: 0 = off, 1 = binary-IDF + continuous z-score, 2 = continuous z-score only.
+  std::vector<int32_t> selected_row_bin_cols;
+  std::vector<int32_t> selected_row_num_cols;
+  if (enable_row_stats != 0 && nrow >= 30) {
+    const bool want_bin_block = (enable_row_stats != 2);
+    for (int32_t ni = 0; ni < n_nums; ++ni) {
+      if (num_is_binary[static_cast<size_t>(ni)] != 0u) {
+        if (want_bin_block) {
+          selected_row_bin_cols.push_back(clean_nums[static_cast<size_t>(ni)]);
+        }
+      } else if (num_vars[static_cast<size_t>(ni)] > 1e-12) {
+        selected_row_num_cols.push_back(clean_nums[static_cast<size_t>(ni)]);
+      }
+    }
+    if (selected_row_bin_cols.size() < 6) selected_row_bin_cols.clear();
+    if (selected_row_num_cols.size() < 6) selected_row_num_cols.clear();
+  }
+
   const int32_t n_inter = static_cast<int32_t>(selected_inters.size());
   const int32_t n_gb = static_cast<int32_t>(selected_gbs.size());
-  if (n_inter == 0 && n_gb == 0) {
+  const int32_t n_freq = static_cast<int32_t>(selected_freq_cols.size());
+  const int32_t n_row_bin_feats = selected_row_bin_cols.empty() ? 0 : EmbeddedFeaturePool::kRowBinFeatures;
+  const int32_t n_row_num_feats = selected_row_num_cols.empty() ? 0 : EmbeddedFeaturePool::kRowNumFeatures;
+  const int32_t n_row_stats = n_row_bin_feats + n_row_num_feats;
+  if (n_inter == 0 && n_gb == 0 && n_freq == 0 && n_row_stats == 0) {
     const int32_t out_w = (copy_orig != 0) ? ncol : 0;
     if (out_num_cols != nullptr) *out_num_cols = out_w;
     if (out_buf != nullptr && copy_orig != 0) {
@@ -912,7 +1142,8 @@ void FitFeaturePoolAndTransform(const void* data,
   }
 
   constexpr int32_t kGbFeats = EmbeddedFeaturePool::kGroupByFeaturesV2;
-  const int64_t gen_i64 = static_cast<int64_t>(n_inter) + static_cast<int64_t>(n_gb) * static_cast<int64_t>(kGbFeats);
+  const int64_t gen_i64 = static_cast<int64_t>(n_inter) + static_cast<int64_t>(n_gb) * static_cast<int64_t>(kGbFeats) +
+                          static_cast<int64_t>(n_freq) + static_cast<int64_t>(n_row_stats);
   if (gen_i64 > std::numeric_limits<int32_t>::max() ||
       static_cast<int64_t>(ncol) + gen_i64 > std::numeric_limits<int32_t>::max()) {
     Log::Fatal("FLC_FeaturePoolFitTransform: generated feature count overflows int32");
@@ -1279,9 +1510,288 @@ void FitFeaturePoolAndTransform(const void* data,
     OMP_THROW_EX();
   }
 
-  // Assemble compact CSR EmbeddedFeaturePool (format v2).
+  // Build native frequency encoding CSR tables + fold-clean OOF training values (v3).
+  std::vector<std::vector<uint32_t>> freq_keys_per(static_cast<size_t>(n_freq));
+  std::vector<std::vector<double>> freq_vals_per(static_cast<size_t>(n_freq));
+  std::vector<int64_t> fold_sizes(use_fold_oof ? static_cast<size_t>(F) : 0, 0);
+  if (use_fold_oof) {
+    for (int64_t i = 0; i < nrow; ++i) {
+      ++fold_sizes[static_cast<size_t>(fold_to_idx[fold_ids[i]])];
+    }
+  }
+  if (n_freq > 0) {
+    const int32_t freq_col_base = fp_col_off + n_inter + n_gb * kGbFeats;
+    const double log_denom_full = std::log1p(static_cast<double>(nrow));
+    const double log_denom_loo = std::log1p(static_cast<double>(std::max<int64_t>(1, nrow - 1)));
+    const int freq_threads = std::min<int>(nthreads, n_freq);
+    OMP_INIT_EX();
+    #pragma omp parallel for num_threads(freq_threads) schedule(dynamic, 1)
+    for (int32_t f = 0; f < n_freq; ++f) {
+      OMP_LOOP_EX_BEGIN();
+      const int32_t fc = selected_freq_cols[static_cast<size_t>(f)];
+      std::vector<GroupKeyRow> kr(static_cast<size_t>(nrow));
+      for (int64_t i = 0; i < nrow; ++i) {
+        const uint32_t code =
+            EmbeddedCatCTRPool::EncodeCatCode(ReadInputVal(data, data_type, nrow, ncol, is_row_major, i, fc));
+        kr[static_cast<size_t>(i)] = GroupKeyRow{code, i};
+      }
+      std::sort(kr.begin(), kr.end(), [](const GroupKeyRow& a, const GroupKeyRow& b) {
+        return (a.key != b.key) ? (a.key < b.key) : (a.row < b.row);
+      });
+      auto& out_k = freq_keys_per[static_cast<size_t>(f)];
+      auto& out_v = freq_vals_per[static_cast<size_t>(f)];
+      std::vector<int64_t> fcnt(use_fold_oof ? static_cast<size_t>(F) : 0, 0);
+      for (int64_t i = 0; i < nrow;) {
+        int64_t j = i;
+        const uint32_t k = kr[static_cast<size_t>(i)].key;
+        if (use_fold_oof) std::fill(fcnt.begin(), fcnt.end(), 0);
+        while (j < nrow && kr[static_cast<size_t>(j)].key == k) {
+          if (use_fold_oof) {
+            ++fcnt[static_cast<size_t>(fold_to_idx[fold_ids[kr[static_cast<size_t>(j)].row]])];
+          }
+          ++j;
+        }
+        const int64_t tot_k = j - i;
+        const double full_val = (log_denom_full > 0.0) ? (std::log1p(static_cast<double>(tot_k)) / log_denom_full) : 0.0;
+        out_k.push_back(k);
+        out_v.push_back(full_val);
+        if (out_buf != nullptr) {
+          for (int64_t q = i; q < j; ++q) {
+            const int64_t r = kr[static_cast<size_t>(q)].row;
+            double oof_val = 0.0;
+            if (use_fold_oof) {
+              const int fi = fold_to_idx[fold_ids[r]];
+              const int64_t rem_k = std::max<int64_t>(0, tot_k - fcnt[static_cast<size_t>(fi)]);
+              const int64_t rem_n = std::max<int64_t>(1, nrow - fold_sizes[static_cast<size_t>(fi)]);
+              oof_val = std::log1p(static_cast<double>(rem_k)) / std::log1p(static_cast<double>(rem_n));
+            } else {
+              const int64_t rem_k = std::max<int64_t>(0, tot_k - 1);
+              oof_val = (log_denom_loo > 0.0) ? (std::log1p(static_cast<double>(rem_k)) / log_denom_loo) : 0.0;
+            }
+            const size_t base = static_cast<size_t>(r) * static_cast<size_t>(out_width) +
+                                static_cast<size_t>(freq_col_base + f);
+            WriteOutputVal(out_buf, out_dtype, base, CanonicalizeGenVal(oof_val));
+          }
+        }
+        i = j;
+      }
+      OMP_LOOP_EX_END();
+    }
+    OMP_THROW_EX();
+  }
+
+  // Fit unsupervised binary & continuous row-wise summary parameters + write fold-clean training values (v3).
+  std::vector<double> row_bin_idf(selected_row_bin_cols.size(), 0.0);
+  std::vector<std::vector<double>> fold_bin_idf(
+      use_fold_oof ? static_cast<size_t>(F) : 0, std::vector<double>(selected_row_bin_cols.size(), 0.0));
+  if (!selected_row_bin_cols.empty()) {
+    const int32_t nb = static_cast<int32_t>(selected_row_bin_cols.size());
+    const int bt = std::min<int>(nthreads, nb);
+    OMP_INIT_EX();
+    #pragma omp parallel for num_threads(bt) schedule(static)
+    for (int32_t j = 0; j < nb; ++j) {
+      OMP_LOOP_EX_BEGIN();
+      const int32_t col = selected_row_bin_cols[static_cast<size_t>(j)];
+      int64_t fin_tot = 0, pos_tot = 0;
+      std::vector<int64_t> f_fin(use_fold_oof ? static_cast<size_t>(F) : 0, 0);
+      std::vector<int64_t> f_pos(use_fold_oof ? static_cast<size_t>(F) : 0, 0);
+      for (int64_t i = 0; i < nrow; ++i) {
+        const double x = ReadInputVal(data, data_type, nrow, ncol, is_row_major, i, col);
+        if (std::isfinite(x)) {
+          ++fin_tot;
+          const bool is_p = (x > 0.5);
+          if (is_p) ++pos_tot;
+          if (use_fold_oof) {
+            const int fi = fold_to_idx[fold_ids[i]];
+            ++f_fin[static_cast<size_t>(fi)];
+            if (is_p) ++f_pos[static_cast<size_t>(fi)];
+          }
+        }
+      }
+      const double p_full = (static_cast<double>(pos_tot) + 1.0) / (static_cast<double>(fin_tot) + 2.0);
+      row_bin_idf[static_cast<size_t>(j)] = std::max(0.0, -std::log(p_full));
+      if (use_fold_oof) {
+        for (int fi = 0; fi < F; ++fi) {
+          const int64_t rf = std::max<int64_t>(0, fin_tot - f_fin[static_cast<size_t>(fi)]);
+          const int64_t rp = std::max<int64_t>(0, pos_tot - f_pos[static_cast<size_t>(fi)]);
+          const double pf = (static_cast<double>(rp) + 1.0) / (static_cast<double>(rf) + 2.0);
+          fold_bin_idf[static_cast<size_t>(fi)][static_cast<size_t>(j)] = std::max(0.0, -std::log(pf));
+        }
+      }
+      OMP_LOOP_EX_END();
+    }
+    OMP_THROW_EX();
+  }
+
+  std::vector<double> row_num_mean(selected_row_num_cols.size(), 0.0);
+  std::vector<double> row_num_inv_std(selected_row_num_cols.size(), 1.0);
+  std::vector<std::vector<double>> fold_num_mean(
+      use_fold_oof ? static_cast<size_t>(F) : 0, std::vector<double>(selected_row_num_cols.size(), 0.0));
+  std::vector<std::vector<double>> fold_num_inv_std(
+      use_fold_oof ? static_cast<size_t>(F) : 0, std::vector<double>(selected_row_num_cols.size(), 1.0));
+  if (!selected_row_num_cols.empty()) {
+    const int32_t nn = static_cast<int32_t>(selected_row_num_cols.size());
+    const int nt = std::min<int>(nthreads, nn);
+    OMP_INIT_EX();
+    #pragma omp parallel for num_threads(nt) schedule(static)
+    for (int32_t j = 0; j < nn; ++j) {
+      OMP_LOOP_EX_BEGIN();
+      const int32_t col = selected_row_num_cols[static_cast<size_t>(j)];
+      double tot_c = 0.0, tot_s = 0.0;
+      std::vector<double> fc(use_fold_oof ? static_cast<size_t>(F) : 0, 0.0);
+      std::vector<double> fs(use_fold_oof ? static_cast<size_t>(F) : 0, 0.0);
+      for (int64_t i = 0; i < nrow; ++i) {
+        const double raw_x = ReadInputVal(data, data_type, nrow, ncol, is_row_major, i, col);
+        if (std::isfinite(raw_x)) {
+          const double x = std::max(-EmbeddedFeaturePool::kMaxAbsValue,
+                                    std::min(EmbeddedFeaturePool::kMaxAbsValue, raw_x));
+          tot_c += 1.0;
+          tot_s += x;
+          if (use_fold_oof) {
+            const int fi = fold_to_idx[fold_ids[i]];
+            fc[static_cast<size_t>(fi)] += 1.0;
+            fs[static_cast<size_t>(fi)] += x;
+          }
+        }
+      }
+      const double mu_full = (tot_c > 0.0 && std::isfinite(tot_s)) ? (tot_s / tot_c) : 0.0;
+      std::vector<double> fm(use_fold_oof ? static_cast<size_t>(F) : 0, 0.0);
+      std::vector<double> fss(use_fold_oof ? static_cast<size_t>(F) : 0, 0.0);
+      if (use_fold_oof) {
+        for (int fi = 0; fi < F; ++fi) {
+          if (fc[static_cast<size_t>(fi)] > 0.0 && std::isfinite(fs[static_cast<size_t>(fi)])) {
+            fm[static_cast<size_t>(fi)] = fs[static_cast<size_t>(fi)] / fc[static_cast<size_t>(fi)];
+          }
+        }
+      }
+      double tot_ss = 0.0;
+      for (int64_t i = 0; i < nrow; ++i) {
+        const double raw_x = ReadInputVal(data, data_type, nrow, ncol, is_row_major, i, col);
+        if (std::isfinite(raw_x)) {
+          const double x = std::max(-EmbeddedFeaturePool::kMaxAbsValue,
+                                    std::min(EmbeddedFeaturePool::kMaxAbsValue, raw_x));
+          const double d = x - mu_full;
+          tot_ss += d * d;
+          if (use_fold_oof) {
+            const int fi = fold_to_idx[fold_ids[i]];
+            const double df = x - fm[static_cast<size_t>(fi)];
+            fss[static_cast<size_t>(fi)] += df * df;
+          }
+        }
+      }
+      const double sd_full = (tot_c > 0.0 && std::isfinite(tot_ss)) ? std::sqrt(std::max(0.0, tot_ss / tot_c)) : 0.0;
+      const double inv_sd_full = 1.0 / (sd_full + EmbeddedFeaturePool::kZScoreEps);
+      row_num_mean[static_cast<size_t>(j)] = std::isfinite(mu_full) ? mu_full : 0.0;
+      row_num_inv_std[static_cast<size_t>(j)] = (std::isfinite(inv_sd_full) && inv_sd_full > 0.0) ? inv_sd_full : 1.0;
+      if (use_fold_oof) {
+        for (int fi = 0; fi < F; ++fi) {
+          double oc = 0.0, om = 0.0, oss = 0.0;
+          for (int h = 0; h < F; ++h) {
+            const double hc = fc[static_cast<size_t>(h)];
+            if (h == fi || hc <= 0.0) continue;
+            const double nc_tot = oc + hc;
+            const double delta = fm[static_cast<size_t>(h)] - om;
+            oss += fss[static_cast<size_t>(h)] + delta * delta * (oc * hc / nc_tot);
+            om += delta * (hc / nc_tot);
+            oc = nc_tot;
+          }
+          const double osd = (oc > 0.0 && std::isfinite(oss)) ? std::sqrt(std::max(0.0, oss / oc)) : 0.0;
+          const double oinv = 1.0 / (osd + EmbeddedFeaturePool::kZScoreEps);
+          fold_num_mean[static_cast<size_t>(fi)][static_cast<size_t>(j)] = std::isfinite(om) ? om : 0.0;
+          fold_num_inv_std[static_cast<size_t>(fi)][static_cast<size_t>(j)] =
+              (std::isfinite(oinv) && oinv > 0.0) ? oinv : 1.0;
+        }
+      }
+      OMP_LOOP_EX_END();
+    }
+    OMP_THROW_EX();
+  }
+
+  if (out_buf != nullptr && n_row_stats > 0) {
+    const int32_t rs_col_base = fp_col_off + n_inter + n_gb * kGbFeats + n_freq;
+    const int row_threads = (nrow >= 512) ? nthreads : 1;
+    OMP_INIT_EX();
+    #pragma omp parallel for num_threads(row_threads) schedule(static)
+    for (int64_t i = 0; i < nrow; ++i) {
+      OMP_LOOP_EX_BEGIN();
+      const int fi = use_fold_oof ? fold_to_idx[fold_ids[i]] : -1;
+      size_t out_pos = static_cast<size_t>(i) * static_cast<size_t>(out_width) + static_cast<size_t>(rs_col_base);
+      if (!selected_row_bin_cols.empty()) {
+        const auto& idf_vec = use_fold_oof ? fold_bin_idf[static_cast<size_t>(fi)] : row_bin_idf;
+        int32_t n_fin = 0, n_pos = 0;
+        double idf_sum = 0.0, idf_max = 0.0;
+        for (size_t j = 0; j < selected_row_bin_cols.size(); ++j) {
+          const double x = ReadInputVal(data, data_type, nrow, ncol, is_row_major, i, selected_row_bin_cols[j]);
+          if (std::isfinite(x)) {
+            ++n_fin;
+            if (x > 0.5) {
+              ++n_pos;
+              const double w = idf_vec[j];
+              idf_sum += w;
+              if (w > idf_max) idf_max = w;
+            }
+          }
+        }
+        if (n_fin > 0) {
+          WriteOutputVal(out_buf, out_dtype, out_pos++, CanonicalizeGenVal(static_cast<double>(n_pos)));
+          WriteOutputVal(out_buf, out_dtype, out_pos++,
+                         CanonicalizeGenVal(static_cast<double>(n_pos) / static_cast<double>(n_fin)));
+          WriteOutputVal(out_buf, out_dtype, out_pos++, CanonicalizeGenVal(idf_sum));
+          WriteOutputVal(out_buf, out_dtype, out_pos++, CanonicalizeGenVal(idf_max));
+        } else {
+          const double qnan = std::numeric_limits<double>::quiet_NaN();
+          for (int32_t k = 0; k < EmbeddedFeaturePool::kRowBinFeatures; ++k) {
+            WriteOutputVal(out_buf, out_dtype, out_pos++, qnan);
+          }
+        }
+      }
+      if (!selected_row_num_cols.empty()) {
+        const auto& mu_vec = use_fold_oof ? fold_num_mean[static_cast<size_t>(fi)] : row_num_mean;
+        const auto& isd_vec = use_fold_oof ? fold_num_inv_std[static_cast<size_t>(fi)] : row_num_inv_std;
+        int32_t n_fin = 0, n_nz = 0;
+        double mean = 0.0, m2 = 0.0, sum_sq = 0.0;
+        double z_min = std::numeric_limits<double>::infinity();
+        double z_max = -std::numeric_limits<double>::infinity();
+        for (size_t j = 0; j < selected_row_num_cols.size(); ++j) {
+          const double x = ReadInputVal(data, data_type, nrow, ncol, is_row_major, i, selected_row_num_cols[j]);
+          if (std::isfinite(x)) {
+            if (x != 0.0) ++n_nz;
+            double z = (x - mu_vec[j]) * isd_vec[j];
+            if (z > EmbeddedFeaturePool::kRowZClamp) z = EmbeddedFeaturePool::kRowZClamp;
+            if (z < -EmbeddedFeaturePool::kRowZClamp) z = -EmbeddedFeaturePool::kRowZClamp;
+            ++n_fin;
+            const double delta = z - mean;
+            mean += delta / static_cast<double>(n_fin);
+            m2 += delta * (z - mean);
+            sum_sq += z * z;
+            if (z < z_min) z_min = z;
+            if (z > z_max) z_max = z;
+          }
+        }
+        if (n_fin > 0) {
+          const double dn = static_cast<double>(n_fin);
+          WriteOutputVal(out_buf, out_dtype, out_pos++, CanonicalizeGenVal(mean));
+          WriteOutputVal(out_buf, out_dtype, out_pos++, CanonicalizeGenVal(std::sqrt(std::max(0.0, m2 / dn))));
+          WriteOutputVal(out_buf, out_dtype, out_pos++, CanonicalizeGenVal(z_min));
+          WriteOutputVal(out_buf, out_dtype, out_pos++, CanonicalizeGenVal(z_max));
+          WriteOutputVal(out_buf, out_dtype, out_pos++, CanonicalizeGenVal(std::sqrt(std::max(0.0, sum_sq / dn))));
+          WriteOutputVal(out_buf, out_dtype, out_pos++, CanonicalizeGenVal(static_cast<double>(n_nz) / dn));
+        } else {
+          const double qnan = std::numeric_limits<double>::quiet_NaN();
+          for (int32_t k = 0; k < EmbeddedFeaturePool::kRowNumFeatures; ++k) {
+            WriteOutputVal(out_buf, out_dtype, out_pos++, qnan);
+          }
+        }
+      }
+      OMP_LOOP_EX_END();
+    }
+    OMP_THROW_EX();
+  }
+
+  // Assemble compact CSR EmbeddedFeaturePool (format v2 when no v3 features present, v3 otherwise).
+  const bool has_v3 = (n_freq > 0 || n_row_stats > 0);
   auto pool = std::unique_ptr<EmbeddedFeaturePool>(new EmbeddedFeaturePool());
-  pool->format_version = EmbeddedFeaturePool::kFormatVersion;
+  pool->format_version = has_v3 ? EmbeddedFeaturePool::kFormatVersion : EmbeddedFeaturePool::kFormatVersionV2;
   pool->gb_features_per_spec = EmbeddedFeaturePool::kGroupByFeaturesV2;
   pool->num_input_features = ncol;
   pool->num_interactions = n_inter;
@@ -1325,6 +1835,27 @@ void FitFeaturePoolAndTransform(const void* data,
     const auto& be = selected_gbs[static_cast<size_t>(g)].bin_edges;
     pool->gb_bin_edges.insert(pool->gb_bin_edges.end(), be.begin(), be.end());
   }
+  pool->num_freq = n_freq;
+  pool->freq_col = std::move(selected_freq_cols);
+  pool->freq_offsets.resize(static_cast<size_t>(n_freq) + 1, 0);
+  int64_t total_freq_entries = 0;
+  for (int32_t f = 0; f < n_freq; ++f) {
+    total_freq_entries += static_cast<int64_t>(freq_keys_per[static_cast<size_t>(f)].size());
+    pool->freq_offsets[static_cast<size_t>(f + 1)] = total_freq_entries;
+  }
+  pool->freq_keys.reserve(static_cast<size_t>(total_freq_entries));
+  pool->freq_vals.reserve(static_cast<size_t>(total_freq_entries));
+  for (int32_t f = 0; f < n_freq; ++f) {
+    pool->freq_keys.insert(pool->freq_keys.end(), freq_keys_per[static_cast<size_t>(f)].begin(),
+                           freq_keys_per[static_cast<size_t>(f)].end());
+    pool->freq_vals.insert(pool->freq_vals.end(), freq_vals_per[static_cast<size_t>(f)].begin(),
+                           freq_vals_per[static_cast<size_t>(f)].end());
+  }
+  pool->row_bin_cols = std::move(selected_row_bin_cols);
+  pool->row_bin_idf = std::move(row_bin_idf);
+  pool->row_num_cols = std::move(selected_row_num_cols);
+  pool->row_num_mean = std::move(row_num_mean);
+  pool->row_num_inv_std = std::move(row_num_inv_std);
   pool->ValidateAndPrepare(-1);
   *out_pool = std::move(pool);
 }

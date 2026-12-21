@@ -44,6 +44,38 @@ void FitFeaturePoolAndTransform(const void* data,
                                 std::unique_ptr<EmbeddedFeaturePool>* out_pool);
 
 /*!
+ * \brief Fit a native EmbeddedFeaturePool v3 (2-stage top-48 interactions, fold-clean empirical-Bayes
+ *        group-by aggregations with optional low-cardinality integer dual-view, native frequency encoding,
+ *        and unsupervised binary/continuous row-wise statistical summaries).
+ */
+void FitFeaturePoolAndTransformV3(const void* data,
+                                  int data_type,
+                                  int64_t nrow,
+                                  int32_t ncol,
+                                  int is_row_major,
+                                  const int32_t* num_cols,
+                                  int32_t num_num_cols,
+                                  const int32_t* cat_cols,
+                                  int32_t num_cat_cols,
+                                  const double* y,
+                                  int32_t num_classes,
+                                  const uint8_t* fold_ids,
+                                  int32_t max_interactions,
+                                  int32_t max_groupby_pairs,
+                                  double groupby_prior,
+                                  double min_interaction_gain,
+                                  int32_t max_freq_cols,
+                                  int enable_row_stats,
+                                  int enable_low_card_int_groupby,
+                                  int num_threads,
+                                  int out_dtype,
+                                  int copy_orig,
+                                  void* out_buf,
+                                  int64_t out_buf_len,
+                                  int32_t* out_num_cols,
+                                  std::unique_ptr<EmbeddedFeaturePool>* out_pool);
+
+/*!
  * \brief Transform an arbitrary dense feature matrix on CPU using a fitted EmbeddedFeaturePool.
  */
 void TransformFeaturePoolCPU(const EmbeddedFeaturePool& pool,

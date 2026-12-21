@@ -5218,7 +5218,109 @@ FALCATA_C_EXPORT int FLC_FeaturePoolGetInfo(FeaturePoolHandle pool_handle,
                                             int32_t* out_num_groupby);
 
 /*!
- * \brief Free a ``FeaturePoolHandle`` returned by ``FLC_FeaturePoolFitTransform`` or ``FLC_FeaturePoolFromString``.
+ * \brief Fit a native C++/CUDA ``EmbeddedFeaturePool`` v3 (2-stage top-48 pairwise interactions, fold-clean
+ *        empirical-Bayes group-by aggregations with optional low-cardinality integer dual-view, native
+ *        frequency encoding, and unsupervised binary/continuous row-wise summaries) and optionally transform data.
+ * \param data Pointer to dense input matrix (``C_API_DTYPE_FLOAT32`` or ``C_API_DTYPE_FLOAT64``)
+ * \param data_type Data type of ``data`` (``C_API_DTYPE_FLOAT32`` or ``C_API_DTYPE_FLOAT64``)
+ * \param nrow Number of rows
+ * \param ncol Number of input columns
+ * \param is_row_major 1 if ``data`` is row-major, 0 if column-major
+ * \param num_cols Array of numeric column indices in ``[0, ncol)`` (nullable when ``num_num_cols == 0``)
+ * \param num_num_cols Length of ``num_cols``
+ * \param cat_cols Array of categorical column indices in ``[0, ncol)`` (nullable when ``num_cat_cols == 0``)
+ * \param num_cat_cols Length of ``cat_cols``
+ * \param y Target array of length ``nrow`` (nullable when ``max_interactions == 0``)
+ * \param num_classes 1 for regression/binary, ``>= 2`` for multiclass
+ * \param fold_ids Optional fold assignments of length ``nrow`` (nullable for LOO fallback)
+ * \param max_interactions Maximum pairwise numeric interactions to retain (>= 0)
+ * \param max_groupby_pairs Maximum group-by pairs to retain (>= 0)
+ * \param groupby_prior Positive empirical-Bayes shrinkage prior (> 0)
+ * \param min_interaction_gain Minimum signal gain above stronger constituent feature (>= 0)
+ * \param max_freq_cols Maximum categorical / low-card integer frequency-encoding columns (>= 0)
+ * \param enable_row_stats Row-summary mode: 0 = off, 1 = binary-indicator + standardized numeric summaries, 2 = standardized numeric summaries only
+ * \param enable_low_card_int_groupby Non-zero to expose low-card discrete integers (3..32) as group-by keys
+ * \param num_threads Number of OpenMP threads (<= 0 uses default)
+ * \param out_dtype Output buffer dtype (``C_API_DTYPE_FLOAT32`` or ``C_API_DTYPE_FLOAT64``)
+ * \param copy_orig Non-zero to copy raw input columns into the leading columns of ``out_buf``
+ * \param out_buf Optional pre-allocated row-major output buffer (nullable)
+ * \param out_buf_len Capacity of ``out_buf`` in elements when non-null
+ * \param[out] out_num_cols Actual output column count written per row (nullable)
+ * \param[out] out_pool Output handle to newly allocated ``FeaturePoolHandle`` (NULL if 0 features selected)
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_FeaturePoolFitTransformV3(const void* data,
+                                                   int data_type,
+                                                   int64_t nrow,
+                                                   int32_t ncol,
+                                                   int is_row_major,
+                                                   const int32_t* num_cols,
+                                                   int32_t num_num_cols,
+                                                   const int32_t* cat_cols,
+                                                   int32_t num_cat_cols,
+                                                   const double* y,
+                                                   int32_t num_classes,
+                                                   const uint8_t* fold_ids,
+                                                   int32_t max_interactions,
+                                                   int32_t max_groupby_pairs,
+                                                   double groupby_prior,
+                                                   double min_interaction_gain,
+                                                   int32_t max_freq_cols,
+                                                   int enable_row_stats,
+                                                   int enable_low_card_int_groupby,
+                                                   int num_threads,
+                                                   int out_dtype,
+                                                   int copy_orig,
+                                                   void* out_buf,
+                                                   int64_t out_buf_len,
+                                                   int32_t* out_num_cols,
+                                                   FeaturePoolHandle* out_pool);
+
+/*!
+ * \brief Query extended v3 metadata of a ``FeaturePoolHandle``.
+ * \param pool_handle Fitted pool handle
+ * \param[out] out_num_input_features Number of input columns expected (nullable)
+ * \param[out] out_num_generated_features Total generated features appended (nullable)
+ * \param[out] out_num_interactions Number of pairwise interaction features (nullable)
+ * \param[out] out_num_groupby Number of group-by specs (nullable)
+ * \param[out] out_num_freq Number of frequency-encoding features (nullable)
+ * \param[out] out_num_row_stats Number of row-wise statistical summary features (nullable)
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_FeaturePoolGetInfoV3(FeaturePoolHandle pool_handle,
+                                              int32_t* out_num_input_features,
+                                              int32_t* out_num_generated_features,
+                                              int32_t* out_num_interactions,
+                                              int32_t* out_num_groupby,
+                                              int32_t* out_num_freq,
+                                              int32_t* out_num_row_stats);
+
+/*!
+ * \brief Auto-detect and/or parse a column of UTF-8 datetime strings into 6 numeric calendar features natively in C++.
+ *
+ * Extracts ``[epoch_days, year, month, day, day_of_week, day_of_year]`` per row (writing NaN for missing,
+ * unparsable, or out-of-range years outside ``[1900, 2150]``). Supported formats: 1 = ``YYYY-MM-DD``/``YYYY/MM/DD``,
+ * 2 = ``DD-MM-YYYY``/``DD/MM/YYYY``, 3 = ``MM-DD-YYYY``/``MM/DD/YYYY`` (with optional ``HH:MM[:SS[.fff]]`` and
+ * ``Z``/``±HH:MM``/``±HHMM`` timezone offset converted to UTC in ``epoch_days``). When auto-detecting ambiguous
+ * ``DD-MM`` vs ``MM-DD`` dates where both parse equally well, day-first (format 2) is chosen.
+ * \param strings Array of ``n_rows`` NUL-terminated UTF-8 C strings (entries may be NULL or empty)
+ * \param n_rows Number of rows (>= 0)
+ * \param format_hint 0 to auto-detect, or fixed format ID in ``{1, 2, 3}``
+ * \param[out] out_detected_format Detected (or echoed) format ID (0 if auto-detect determined non-datetime)
+ * \param[out] out_features Pre-allocated row-major buffer of length >= ``6 * n_rows`` (nullable to probe format only)
+ * \param out_len Capacity of ``out_features`` in ``double`` elements
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_ParseDatetimeStrings(const char* const* strings,
+                                              int64_t n_rows,
+                                              int32_t format_hint,
+                                              int32_t* out_detected_format,
+                                              double* out_features,
+                                              int64_t out_len);
+
+/*!
+ * \brief Free a ``FeaturePoolHandle`` returned by ``FLC_FeaturePoolFitTransform``,
+ * ``FLC_FeaturePoolFitTransformV3``, or ``FLC_FeaturePoolFromString``.
  * \param pool_handle Pool handle to free (NULL is a no-op)
  * \return 0 when succeed, -1 when failure happens
  */

@@ -35,7 +35,7 @@ from .ensemble import (
     select_multiclass_ensemble_weights_cv_calibrated,
     train_fold_members,
 )
-from .feature_pool import FeaturePool
+from .feature_pool import FeaturePool, parse_datetime_column_native
 from .imbalance import (
     _POLICY_BALANCED_ROS,
     _POLICY_BALANCED_RUS,
@@ -1479,8 +1479,11 @@ class DiverseEnsemble:
         promote_binary_cats: bool = True,
         feature_interactions: Union[str, bool] = "auto",
         groupby_aggs: Union[str, bool] = "auto",
-        cat_ctr_rsfc: Union[str, bool] = False,
-        oblique_rank_gauss: Union[str, bool] = False,
+        freq_encoding: Union[str, bool] = "auto",
+        row_stats: Union[str, bool] = "auto",
+        parse_datetimes: Union[str, bool] = "auto",
+        cat_ctr_rsfc: Optional[Union[str, bool]] = None,
+        oblique_rank_gauss: Optional[Union[str, bool]] = None,
         n_repeats: Optional[Union[int, str]] = None,
         sparse_pruning: Union[str, bool] = "auto",
         sparse_missing_threshold: float = 0.95,
@@ -1539,15 +1542,25 @@ class DiverseEnsemble:
             raise ValueError(f"feature_interactions must be 'auto', True or False, got {feature_interactions!r}")
         if groupby_aggs not in ("auto", True, False):
             raise ValueError(f"groupby_aggs must be 'auto', True or False, got {groupby_aggs!r}")
+        if freq_encoding not in ("auto", True, False):
+            raise ValueError(f"freq_encoding must be 'auto', True or False, got {freq_encoding!r}")
+        if row_stats not in ("auto", True, False):
+            raise ValueError(f"row_stats must be 'auto', True or False, got {row_stats!r}")
+        if parse_datetimes not in ("auto", True, False):
+            raise ValueError(f"parse_datetimes must be 'auto', True or False, got {parse_datetimes!r}")
+        is_max_preset = preset in ("max", "tabarena")
+        if cat_ctr_rsfc is None:
+            cat_ctr_rsfc = False
         if cat_ctr_rsfc not in ("auto", True, False):
             raise ValueError(f"cat_ctr_rsfc must be 'auto', True or False, got {cat_ctr_rsfc!r}")
+        if oblique_rank_gauss is None:
+            oblique_rank_gauss = "auto" if is_max_preset else False
         if isinstance(oblique_rank_gauss, (bool, np.bool_)):
             oblique_rank_gauss_norm: Union[str, bool] = bool(oblique_rank_gauss)
         elif isinstance(oblique_rank_gauss, str) and oblique_rank_gauss == "auto":
             oblique_rank_gauss_norm = "auto"
         else:
             raise ValueError(f"oblique_rank_gauss must be 'auto', True or False, got {oblique_rank_gauss!r}")
-        is_max_preset = preset in ("max", "tabarena")
         if meta_learner is None:
             meta_learner = "auto" if (is_max_preset and compression is None) else "linear"
         if n_repeats is None:
@@ -1703,6 +1716,9 @@ class DiverseEnsemble:
         self.promote_binary_cats = bool(promote_binary_cats)
         self.feature_interactions = feature_interactions
         self.groupby_aggs = groupby_aggs
+        self.freq_encoding = freq_encoding
+        self.row_stats = row_stats
+        self.parse_datetimes = parse_datetimes
         self.cat_ctr_rsfc = cat_ctr_rsfc
         self.oblique_rank_gauss = oblique_rank_gauss_norm
         self.n_repeats: Union[int, str] = parsed_n_repeats
@@ -1745,6 +1761,9 @@ class DiverseEnsemble:
         self.feature_pool_: Optional[FeaturePool] = None
         self.feature_pool_applied_: bool = False
         self._n_after_fp_features: Optional[int] = None
+        self._datetime_specs: List[Tuple[Any, int]] = []
+        self._datetime_input_columns: List[Any] = []
+        self.datetime_cols_parsed_: List[Any] = []
         self.log_target_boosters_: List[Tuple[Booster, float, float, float, float]] = []
         self._log_target_params: Dict[int, Any] = {}
         self._log_target_only_intercept: float = 0.0
@@ -2036,8 +2055,176 @@ class DiverseEnsemble:
             None,
         )
 
+    @staticmethod
+    def _expand_datetime_frame(
+        X: Any,
+        col_order: Sequence[Any],
+        parsed_map: Dict[Any, np.ndarray],
+    ) -> Any:
+        """Expand fitted datetime columns in exact fitted schema order with float64 pairwise diffs."""
+        import pandas as pd  # noqa: PLC0415
+
+        parts: List[Any] = []
+        days_cols_f64: List[Tuple[str, np.ndarray]] = []
+        for col in col_order:
+            if col in parsed_map:
+                feats_f64 = parsed_map[col]
+                cname = str(col)
+                dt_df = pd.DataFrame(
+                    feats_f64.astype(np.float32),
+                    index=X.index,
+                    columns=[
+                        f"__dt_{cname}_days",
+                        f"__dt_{cname}_year",
+                        f"__dt_{cname}_month",
+                        f"__dt_{cname}_day",
+                        f"__dt_{cname}_dow",
+                        f"__dt_{cname}_doy",
+                    ],
+                )
+                parts.append(dt_df)
+                days_cols_f64.append((cname, feats_f64[:, 0]))
+            else:
+                parts.append(X[[col]])
+        if len(days_cols_f64) >= 2:
+            diff_data: Dict[str, np.ndarray] = {}
+            for i in range(len(days_cols_f64)):
+                for j in range(i + 1, len(days_cols_f64)):
+                    diff_data[f"__dt_diff_{days_cols_f64[i][0]}_{days_cols_f64[j][0]}"] = (
+                        days_cols_f64[i][1] - days_cols_f64[j][1]
+                    ).astype(np.float32)
+            parts.append(pd.DataFrame(diff_data, index=X.index))
+        return pd.concat(parts, axis=1)
+
+    def _fit_parse_datetimes(self, X: Any, base_params: Dict[str, Any]) -> Any:
+        """Detect string/categorical datetime columns via native C++ FLC_ParseDatetimeStrings and expand to numerics."""
+        self._datetime_specs = []
+        self._datetime_input_columns = []
+        self.datetime_cols_parsed_ = []
+        if self.parse_datetimes is False or (self.parse_datetimes == "auto" and self.compression is not None):
+            return X
+        if not (PANDAS_INSTALLED and isinstance(X, pd_DataFrame)):
+            return X
+        if X.shape[0] < 4:
+            return X
+
+        # Collect any columns explicitly pinned as categorical_feature so datetime expansion never
+        # silently hijacks them or shifts explicit integer indices.
+        explicit_cf_key: Optional[str] = None
+        explicit_cf_val: Any = None
+        for alias in _ConfigAliases.get("categorical_feature"):
+            if alias in base_params and base_params[alias] not in (None, "auto", ""):
+                explicit_cf_key = alias
+                explicit_cf_val = base_params[alias]
+                break
+        pinned_cat_cols: set[Any] = set()
+        if explicit_cf_val is not None:
+            raw_items: List[Any] = (
+                [s.strip() for s in explicit_cf_val.split(",") if s.strip()]
+                if isinstance(explicit_cf_val, str)
+                else list(explicit_cf_val)
+                if isinstance(explicit_cf_val, Sequence)
+                else []
+            )
+            for item in raw_items:
+                if isinstance(item, (int, np.integer)) and 0 <= int(item) < X.shape[1]:
+                    pinned_cat_cols.add(X.columns[int(item)])
+                elif isinstance(item, str):
+                    if item.startswith("name:"):
+                        pinned_cat_cols.add(item[5:])
+                    elif item.isdigit() and 0 <= int(item) < X.shape[1]:
+                        pinned_cat_cols.add(X.columns[int(item)])
+                    else:
+                        pinned_cat_cols.add(item)
+
+        detected: List[Tuple[Any, int, np.ndarray]] = []
+        for col in X.columns:
+            if col in pinned_cat_cols and self.parse_datetimes == "auto":
+                continue
+            s = X[col]
+            dt_str = str(s.dtype)
+            is_str_like = dt_str in ("object", "string", "str") or dt_str.startswith("string[")
+            if dt_str == "category":
+                cats = s.cat.categories
+                is_str_like = len(cats) >= 4 and (
+                    str(cats.dtype) in ("object", "string", "str") or str(cats.dtype).startswith("string[")
+                )
+            if not is_str_like:
+                continue
+            vals = s.tolist()
+            fmt, feats = parse_datetime_column_native(vals, format_hint=0, dtype=np.float64)
+            if fmt > 0 and feats is not None:
+                detected.append((col, fmt, feats))
+        if not detected:
+            return X
+
+        self._datetime_specs = [(col, fmt) for col, fmt, _ in detected]
+        self._datetime_input_columns = list(X.columns)
+        self.datetime_cols_parsed_ = [col for col, _, _ in detected]
+        parsed_map = {col: feats for col, _, feats in detected}
+
+        # Remap any explicit integer categorical_feature indices after datetime columns expand (1 -> 6 cols).
+        if explicit_cf_key is not None and explicit_cf_val is not None:
+            old_to_new: Dict[int, int] = {}
+            new_pos = 0
+            for old_idx, col in enumerate(X.columns):
+                if col in parsed_map:
+                    new_pos += 6
+                else:
+                    old_to_new[old_idx] = new_pos
+                    new_pos += 1
+            if isinstance(explicit_cf_val, str):
+                remapped_parts: List[str] = []
+                for tok in (t.strip() for t in explicit_cf_val.split(",") if t.strip()):
+                    if tok.isdigit():
+                        oi = int(tok)
+                        if oi in old_to_new:
+                            remapped_parts.append(str(old_to_new[oi]))
+                    elif tok.startswith("name:"):
+                        if tok[5:] not in parsed_map:
+                            remapped_parts.append(tok)
+                    elif tok not in parsed_map:
+                        remapped_parts.append(tok)
+                base_params[explicit_cf_key] = ",".join(remapped_parts) if remapped_parts else "auto"
+            elif isinstance(explicit_cf_val, Sequence):
+                remapped_list: List[Any] = []
+                for item in explicit_cf_val:
+                    if isinstance(item, (int, np.integer)):
+                        oi = int(item)
+                        if oi in old_to_new:
+                            remapped_list.append(old_to_new[oi])
+                    elif item not in parsed_map:
+                        remapped_list.append(item)
+                base_params[explicit_cf_key] = remapped_list if remapped_list else "auto"
+
+        return self._expand_datetime_frame(X, self._datetime_input_columns, parsed_map)
+
+    def _apply_parse_datetimes(self, X: Any) -> Any:
+        """Apply fitted native C++ datetime-string parsing in exact fitted column order."""
+        specs = getattr(self, "_datetime_specs", None)
+        if not specs or not (PANDAS_INSTALLED and isinstance(X, pd_DataFrame)):
+            return X
+        spec_map = dict(specs)
+        fitted_cols = getattr(self, "_datetime_input_columns", None) or list(X.columns)
+        missing_dt = [c for c in spec_map if c not in X.columns]
+        if missing_dt:
+            # Input may already be datetime-expanded (e.g. from transform_features).
+            if all(f"__dt_{c}_days" in X.columns for c in spec_map):
+                return X
+            raise ValueError(f"Missing fitted datetime columns at prediction time: {missing_dt!r}")
+        missing_other = [c for c in fitted_cols if c not in X.columns]
+        if missing_other:
+            raise ValueError(f"Missing fitted input columns at prediction time: {missing_other!r}")
+        parsed_map: Dict[Any, np.ndarray] = {}
+        for col, fmt in specs:
+            _, feats = parse_datetime_column_native(X[col].tolist(), format_hint=int(fmt), dtype=np.float64)
+            assert feats is not None
+            parsed_map[col] = feats
+        return self._expand_datetime_frame(X, fitted_cols, parsed_map)
+
     def transform_features(self, X: Any) -> Any:
         """Transform raw input ``X`` into the unified feature space expected by :meth:`to_booster`."""
+        X = self._apply_parse_datetimes(X)
         X_cur = (
             self.cat_ctr_pool_.transform(X, copy_orig=True, dtype=np.float32) if self.cat_ctr_pool_ is not None else X
         )
@@ -2418,8 +2605,9 @@ class DiverseEnsemble:
         t_total = time.perf_counter()
         y_arr = np.asarray(y, dtype=np.float32).ravel()
         n_rows = y_arr.shape[0]
-        self._is_dataframe = PANDAS_INSTALLED and isinstance(X, pd_DataFrame)
         base_params = _canonicalize_params(dict(self.base_params))
+        X = self._fit_parse_datetimes(X, base_params)
+        self._is_dataframe = PANDAS_INSTALLED and isinstance(X, pd_DataFrame)
         if self.task == "multiclass":
             y_int = np.rint(y_arr).astype(np.int64)
             if y_int.size > 0 and int(y_int.min()) < 0:
@@ -2888,26 +3076,72 @@ class DiverseEnsemble:
             and n_rows >= 100
             and (self._n_raw_features or 0) <= 250
         )
-        if (use_fi or use_gb) and self._n_raw_features is not None and not _is_scipy_spmatrix(X):
+        is_hi_preset = self.preset in ("standard", "automl", "max", "tabarena")
+        is_max_fp = self.preset in ("max", "tabarena")
+        fp_max_cat_card = max(ctr_cat_cards, default=0)
+        use_freq = self.freq_encoding is True or (
+            self.freq_encoding == "auto"
+            and is_hi_preset
+            and self.specs_input is None
+            and fp_mc_ok
+            and n_rows >= 250
+            and (self._n_raw_features or 0) <= 250
+            and fp_max_cat_card >= 16
+        )
+        use_rs = self.row_stats is True or (
+            self.row_stats == "auto"
+            and is_hi_preset
+            and self.specs_input is None
+            and fp_mc_ok
+            and n_rows >= 2500
+            and (self._n_raw_features or 0) <= 500
+        )
+        if (use_fi or use_gb or use_freq or use_rs) and self._n_raw_features is not None and not _is_scipy_spmatrix(X):
             raw_cat_set_fp = set(raw_cat_indices)
+            promoted_set_fp = set(self.promoted_binary_cat_indices_)
             if PANDAS_INSTALLED and isinstance(X, pd_DataFrame):
                 fp_num_cols = [
                     j
                     for j in range(self._n_raw_features)
-                    if str(X.iloc[:, j].dtype) != "category" and j not in raw_cat_set_fp
+                    if (str(X.iloc[:, j].dtype) != "category" and j not in raw_cat_set_fp) or j in promoted_set_fp
                 ]
             else:
-                fp_num_cols = [j for j in range(self._n_raw_features) if j not in raw_cat_set_fp]
+                fp_num_cols = [
+                    j for j in range(self._n_raw_features) if j not in raw_cat_set_fp or j in promoted_set_fp
+                ]
             fp_cat_cols = list(cat_indices)
-            is_hi_preset = self.preset in ("standard", "automl", "max", "tabarena")
-            eff_max_inter = (24 if is_hi_preset else 16) if (use_fi and len(fp_num_cols) >= 2) else 0
+            # Continuous (non-promoted-binary) numeric count for auto row-wise z-score summaries
+            fp_cont_num_count = sum(1 for j in fp_num_cols if j not in promoted_set_fp)
+            small_n_fp = n_rows < 2500
+            eff_max_inter = (
+                (32 if is_max_fp else (24 if is_hi_preset else 16)) if (use_fi and len(fp_num_cols) >= 2) else 0
+            )
+            if small_n_fp and self.feature_interactions == "auto":
+                eff_max_inter = min(eff_max_inter, 16)
+            eff_low_card_gb = bool(use_gb and is_hi_preset)
             if use_gb and len(fp_cat_cols) >= 1 and len(fp_num_cols) >= 1:
                 eff_max_gb = 8 if is_hi_preset else 6
-            elif use_gb and len(fp_cat_cols) == 0 and 3 <= len(fp_num_cols) <= 32 and n_rows >= 1500:
-                eff_max_gb = 4
+            elif (
+                use_gb
+                and len(fp_cat_cols) == 0
+                and len(fp_num_cols) >= 2
+                and (eff_low_card_gb or (3 <= len(fp_num_cols) <= 32 and n_rows >= 1500))
+            ):
+                eff_max_gb = 6 if eff_low_card_gb else 4
             else:
                 eff_max_gb = 0
-            if eff_max_inter > 0 or eff_max_gb > 0:
+            if small_n_fp and self.groupby_aggs == "auto":
+                eff_max_gb = min(eff_max_gb, 4)
+            eff_max_freq = (
+                (16 if is_max_fp else 12) if (use_freq and (len(fp_cat_cols) >= 1 or len(fp_num_cols) >= 1)) else 0
+            )
+            if self.row_stats is True:
+                eff_row_stats = 1 if len(fp_num_cols) >= 6 else 0
+            elif use_rs and fp_cont_num_count >= 20:
+                eff_row_stats = 2
+            else:
+                eff_row_stats = 0
+            if eff_max_inter > 0 or eff_max_gb > 0 or eff_max_freq > 0 or eff_row_stats:
                 t_fp = time.perf_counter()
                 eff_min_gain = (
                     max(0.02, 0.5 / float(np.sqrt(max(n_rows, 1)))) if self.feature_interactions == "auto" else 0.015
@@ -2917,6 +3151,9 @@ class DiverseEnsemble:
                     max_groupby_pairs=eff_max_gb,
                     groupby_prior=5.0,
                     min_interaction_gain=eff_min_gain,
+                    max_freq_cols=eff_max_freq,
+                    enable_row_stats=eff_row_stats,
+                    enable_low_card_int_groupby=eff_low_card_gb,
                 )
                 X_fp_cand = fp_pool.fit_transform(
                     X_after_ctr,
@@ -4778,6 +5015,11 @@ class DiverseEnsemble:
         state.setdefault("_promoted_binary_cat_vocabs", {})
         state.setdefault("feature_interactions", "auto")
         state.setdefault("groupby_aggs", "auto")
+        state.setdefault("freq_encoding", "auto")
+        state.setdefault("row_stats", "auto")
+        state.setdefault("parse_datetimes", "auto")
+        state.setdefault("_datetime_specs", [])
+        state.setdefault("datetime_cols_parsed_", [])
         state.setdefault("cat_ctr_rsfc", False)
         state.setdefault("oblique_rank_gauss", False)
         state.setdefault("n_repeats", 1)
@@ -4846,6 +5088,7 @@ class DiverseEnsemble:
         """Predict using the compiled, pruned native Booster(s)."""
         if self.selection_ is None:
             raise FalcataError("DiverseEnsemble has not been fitted yet.")
+        X = self._apply_parse_datetimes(X)
         if self.compressed_model_ is not None:
             return np.asarray(self.compressed_model_.predict(X, raw_score=raw_score, **kwargs), dtype=np.float64)
         res = self.selection_

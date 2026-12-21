@@ -71,6 +71,9 @@
 %ignore FLC_RFFKernelPredict;
 %ignore FLC_EnsembleSelectDiverseTopK;
 %ignore FLC_EnsembleScoreStage1OOF;
+%ignore FLC_FeaturePoolFitTransformV3;
+%ignore FLC_FeaturePoolGetInfoV3;
+%ignore FLC_ParseDatetimeStrings;
 %{
 /* Includes the header in the wrapper code */
 #include "../include/Falcata/export.h"
