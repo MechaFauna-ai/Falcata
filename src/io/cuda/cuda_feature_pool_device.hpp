@@ -33,6 +33,11 @@ class CUDADeviceFeaturePool {
   int32_t num_freq() const { return num_freq_; }
   int32_t num_row_bin_cols() const { return num_row_bin_cols_; }
   int32_t num_row_num_cols() const { return num_row_num_cols_; }
+  int32_t num_row_stats() const { return num_row_stats_; }
+  int32_t svd_rank() const { return svd_rank_; }
+  int32_t svd_num_na_cols() const { return svd_num_na_cols_; }
+  int32_t svd_num_bin_cols() const { return svd_num_bin_cols_; }
+  int32_t svd_num_cat_cols() const { return svd_num_cat_cols_; }
   double groupby_prior() const { return groupby_prior_; }
   int64_t Bytes() const { return static_cast<int64_t>(device_buf_.Size()); }
 
@@ -58,6 +63,14 @@ class CUDADeviceFeaturePool {
   const int32_t* d_row_num_cols() const { return d_row_num_cols_; }
   const double* d_row_num_mean() const { return d_row_num_mean_; }
   const double* d_row_num_inv_std() const { return d_row_num_inv_std_; }
+  const int32_t* d_svd_na_cols() const { return d_svd_na_cols_; }
+  const int32_t* d_svd_bin_cols() const { return d_svd_bin_cols_; }
+  const int32_t* d_svd_cat_cols() const { return d_svd_cat_cols_; }
+  const int64_t* d_svd_cat_offsets() const { return d_svd_cat_offsets_; }
+  const uint32_t* d_svd_cat_keys() const { return d_svd_cat_keys_; }
+  const int32_t* d_svd_cat_term_ids() const { return d_svd_cat_term_ids_; }
+  const double* d_svd_weights() const { return d_svd_weights_; }
+  const double* d_svd_V() const { return d_svd_V_; }
 
  private:
   int device_id_ = -1;
@@ -69,6 +82,11 @@ class CUDADeviceFeaturePool {
   int32_t num_freq_ = 0;
   int32_t num_row_bin_cols_ = 0;
   int32_t num_row_num_cols_ = 0;
+  int32_t num_row_stats_ = 0;
+  int32_t svd_rank_ = 0;
+  int32_t svd_num_na_cols_ = 0;
+  int32_t svd_num_bin_cols_ = 0;
+  int32_t svd_num_cat_cols_ = 0;
   double groupby_prior_ = 5.0;
   CUDAVector<uint8_t> device_buf_;
   const int32_t* d_inter_col0_ = nullptr;
@@ -93,6 +111,14 @@ class CUDADeviceFeaturePool {
   const int32_t* d_row_num_cols_ = nullptr;
   const double* d_row_num_mean_ = nullptr;
   const double* d_row_num_inv_std_ = nullptr;
+  const int32_t* d_svd_na_cols_ = nullptr;
+  const int32_t* d_svd_bin_cols_ = nullptr;
+  const int32_t* d_svd_cat_cols_ = nullptr;
+  const int64_t* d_svd_cat_offsets_ = nullptr;
+  const uint32_t* d_svd_cat_keys_ = nullptr;
+  const int32_t* d_svd_cat_term_ids_ = nullptr;
+  const double* d_svd_weights_ = nullptr;
+  const double* d_svd_V_ = nullptr;
 };
 
 /*!

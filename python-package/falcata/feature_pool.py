@@ -31,9 +31,11 @@ _PANDAS_CAT_TRAILER_PREFIX = "# falcata_pandas_categorical="
 
 _FLC_FP_FIT_TRANSFORM: Any = None
 _FLC_FP_FIT_TRANSFORM_V3: Any = None
+_FLC_FP_FIT_TRANSFORM_V4: Any = None
 _FLC_FP_TRANSFORM: Any = None
 _FLC_FP_GET_INFO: Any = None
 _FLC_FP_GET_INFO_V3: Any = None
+_FLC_FP_GET_INFO_V4: Any = None
 _FLC_FP_FREE: Any = None
 _FLC_FP_TO_STRING: Any = None
 _FLC_FP_FROM_STRING: Any = None
@@ -95,6 +97,39 @@ if environ.get("FALCATA_BUILD_DOC", "False") != "True":
         ctypes.POINTER(ctypes.c_int32),  # out_num_cols
         ctypes.POINTER(ctypes.c_void_p),  # out_pool
     )(("FLC_FeaturePoolFitTransformV3", _LIB))
+    _FLC_FP_FIT_TRANSFORM_V4 = ctypes.CFUNCTYPE(
+        ctypes.c_int,
+        ctypes.c_void_p,  # data
+        ctypes.c_int,  # data_type
+        ctypes.c_int64,  # nrow
+        ctypes.c_int32,  # ncol
+        ctypes.c_int,  # is_row_major
+        ctypes.c_void_p,  # num_cols
+        ctypes.c_int32,  # num_num_cols
+        ctypes.c_void_p,  # cat_cols
+        ctypes.c_int32,  # num_cat_cols
+        ctypes.c_void_p,  # y
+        ctypes.c_int32,  # num_classes
+        ctypes.c_void_p,  # fold_ids
+        ctypes.c_int32,  # max_interactions
+        ctypes.c_int32,  # max_groupby_pairs
+        ctypes.c_double,  # groupby_prior
+        ctypes.c_double,  # min_interaction_gain
+        ctypes.c_int32,  # max_freq_cols
+        ctypes.c_int32,  # min_freq_cardinality
+        ctypes.c_int,  # enable_row_stats
+        ctypes.c_int,  # enable_low_card_int_groupby
+        ctypes.c_int32,  # svd_rank
+        ctypes.c_int32,  # svd_max_terms
+        ctypes.c_uint64,  # svd_seed
+        ctypes.c_int,  # num_threads
+        ctypes.c_int,  # out_dtype
+        ctypes.c_int,  # copy_orig
+        ctypes.c_void_p,  # out_buf
+        ctypes.c_int64,  # out_buf_len
+        ctypes.POINTER(ctypes.c_int32),  # out_num_cols
+        ctypes.POINTER(ctypes.c_void_p),  # out_pool
+    )(("FLC_FeaturePoolFitTransformV4", _LIB))
     _FLC_FP_TRANSFORM = ctypes.CFUNCTYPE(
         ctypes.c_int,
         ctypes.c_void_p,  # pool_handle
@@ -127,6 +162,17 @@ if environ.get("FALCATA_BUILD_DOC", "False") != "True":
         ctypes.POINTER(ctypes.c_int32),
         ctypes.POINTER(ctypes.c_int32),
     )(("FLC_FeaturePoolGetInfoV3", _LIB))
+    _FLC_FP_GET_INFO_V4 = ctypes.CFUNCTYPE(
+        ctypes.c_int,
+        ctypes.c_void_p,
+        ctypes.POINTER(ctypes.c_int32),
+        ctypes.POINTER(ctypes.c_int32),
+        ctypes.POINTER(ctypes.c_int32),
+        ctypes.POINTER(ctypes.c_int32),
+        ctypes.POINTER(ctypes.c_int32),
+        ctypes.POINTER(ctypes.c_int32),
+        ctypes.POINTER(ctypes.c_int32),
+    )(("FLC_FeaturePoolGetInfoV4", _LIB))
     _FLC_FP_FREE = ctypes.CFUNCTYPE(
         ctypes.c_int,
         ctypes.c_void_p,
@@ -260,8 +306,12 @@ class FeaturePool:
         groupby_prior: float = 5.0,
         min_interaction_gain: float = 0.015,
         max_freq_cols: int = 0,
+        min_freq_cardinality: int = 2,
         enable_row_stats: Union[bool, int] = False,
         enable_low_card_int_groupby: bool = False,
+        svd_rank: int = 0,
+        svd_max_terms: int = 4096,
+        svd_seed: int = 42,
         num_threads: int = 0,
     ) -> None:
         if isinstance(max_interactions, bool):
@@ -270,8 +320,8 @@ class FeaturePool:
             max_inter_i = operator.index(max_interactions)
         except TypeError as exc:
             raise ValueError(f"max_interactions must be an int >= 0, got {max_interactions!r}") from exc
-        if max_inter_i < 0:
-            raise ValueError(f"max_interactions must be an int >= 0, got {max_interactions!r}")
+        if max_inter_i < 0 or max_inter_i > 2147483647:
+            raise ValueError(f"max_interactions must be an int in [0, 2147483647], got {max_interactions!r}")
 
         if isinstance(max_groupby_pairs, bool):
             raise ValueError(f"max_groupby_pairs must be an int >= 0, got {max_groupby_pairs!r}")
@@ -279,8 +329,8 @@ class FeaturePool:
             max_gb_i = operator.index(max_groupby_pairs)
         except TypeError as exc:
             raise ValueError(f"max_groupby_pairs must be an int >= 0, got {max_groupby_pairs!r}") from exc
-        if max_gb_i < 0:
-            raise ValueError(f"max_groupby_pairs must be an int >= 0, got {max_groupby_pairs!r}")
+        if max_gb_i < 0 or max_gb_i > 2147483647:
+            raise ValueError(f"max_groupby_pairs must be an int in [0, 2147483647], got {max_groupby_pairs!r}")
 
         if isinstance(max_freq_cols, bool):
             raise ValueError(f"max_freq_cols must be an int >= 0, got {max_freq_cols!r}")
@@ -288,8 +338,44 @@ class FeaturePool:
             max_freq_i = operator.index(max_freq_cols)
         except TypeError as exc:
             raise ValueError(f"max_freq_cols must be an int >= 0, got {max_freq_cols!r}") from exc
-        if max_freq_i < 0:
-            raise ValueError(f"max_freq_cols must be an int >= 0, got {max_freq_cols!r}")
+        if max_freq_i < 0 or max_freq_i > 2147483647:
+            raise ValueError(f"max_freq_cols must be an int in [0, 2147483647], got {max_freq_cols!r}")
+
+        if isinstance(min_freq_cardinality, (bool, np.bool_)):
+            raise ValueError(f"min_freq_cardinality must be an int >= 2, got {min_freq_cardinality!r}")
+        try:
+            min_freq_card_i = operator.index(min_freq_cardinality)
+        except TypeError as exc:
+            raise ValueError(f"min_freq_cardinality must be an int >= 2, got {min_freq_cardinality!r}") from exc
+        if min_freq_card_i < 2 or min_freq_card_i > 2147483647:
+            raise ValueError(f"min_freq_cardinality must be an int in [2, 2147483647], got {min_freq_cardinality!r}")
+
+        if isinstance(svd_rank, (bool, np.bool_)):
+            raise ValueError(f"svd_rank must be an int in [0, 32], got {svd_rank!r}")
+        try:
+            svd_rank_i = operator.index(svd_rank)
+        except TypeError as exc:
+            raise ValueError(f"svd_rank must be an int in [0, 32], got {svd_rank!r}") from exc
+        if not 0 <= svd_rank_i <= 32:
+            raise ValueError(f"svd_rank must be an int in [0, 32], got {svd_rank!r}")
+
+        if isinstance(svd_max_terms, (bool, np.bool_)):
+            raise ValueError(f"svd_max_terms must be an int in [16, 4096], got {svd_max_terms!r}")
+        try:
+            svd_max_terms_i = operator.index(svd_max_terms)
+        except TypeError as exc:
+            raise ValueError(f"svd_max_terms must be an int in [16, 4096], got {svd_max_terms!r}") from exc
+        if not 16 <= svd_max_terms_i <= 4096:
+            raise ValueError(f"svd_max_terms must be an int in [16, 4096], got {svd_max_terms!r}")
+
+        if isinstance(svd_seed, (bool, np.bool_)):
+            raise ValueError(f"svd_seed must be an int in [0, 2**64 - 1], got {svd_seed!r}")
+        try:
+            svd_seed_i = operator.index(svd_seed)
+        except TypeError as exc:
+            raise ValueError(f"svd_seed must be an int in [0, 2**64 - 1], got {svd_seed!r}") from exc
+        if svd_seed_i < 0 or svd_seed_i >= (1 << 64):
+            raise ValueError(f"svd_seed must be an int in [0, 2**64 - 1], got {svd_seed!r}")
 
         if not np.isfinite(float(groupby_prior)) or float(groupby_prior) <= 0.0:
             raise ValueError(f"groupby_prior must be finite and > 0, got {groupby_prior!r}")
@@ -311,8 +397,12 @@ class FeaturePool:
         self.groupby_prior = float(groupby_prior)
         self.min_interaction_gain = float(min_interaction_gain)
         self.max_freq_cols = max_freq_i
+        self.min_freq_cardinality = min_freq_card_i
         self.enable_row_stats: int = row_stats_mode
         self.enable_low_card_int_groupby = bool(enable_low_card_int_groupby)
+        self.svd_rank = svd_rank_i
+        self.svd_max_terms = svd_max_terms_i
+        self.svd_seed = svd_seed_i
         self.num_threads = int(num_threads)
 
         self._handle: Optional[ctypes.c_void_p] = None
@@ -322,6 +412,7 @@ class FeaturePool:
         self.num_groupby_: int = 0
         self.num_freq_: int = 0
         self.num_row_stats_: int = 0
+        self.svd_rank_: int = 0
         self._pandas_categorical: Optional[List[Tuple[int, List[Any]]]] = None
 
     def _free_handle(self) -> None:
@@ -341,6 +432,7 @@ class FeaturePool:
             self.num_groupby_ = 0
             self.num_freq_ = 0
             self.num_row_stats_ = 0
+            self.svd_rank_ = 0
             return
         n_in = ctypes.c_int32(0)
         n_gen = ctypes.c_int32(0)
@@ -348,8 +440,9 @@ class FeaturePool:
         n_gb = ctypes.c_int32(0)
         n_freq = ctypes.c_int32(0)
         n_rs = ctypes.c_int32(0)
+        n_svd = ctypes.c_int32(0)
         _safe_call(
-            _FLC_FP_GET_INFO_V3(
+            _FLC_FP_GET_INFO_V4(
                 self._handle,
                 ctypes.byref(n_in),
                 ctypes.byref(n_gen),
@@ -357,6 +450,7 @@ class FeaturePool:
                 ctypes.byref(n_gb),
                 ctypes.byref(n_freq),
                 ctypes.byref(n_rs),
+                ctypes.byref(n_svd),
             )
         )
         self.num_input_features_ = int(n_in.value)
@@ -365,6 +459,7 @@ class FeaturePool:
         self.num_groupby_ = int(n_gb.value)
         self.num_freq_ = int(n_freq.value)
         self.num_row_stats_ = int(n_rs.value)
+        self.svd_rank_ = int(n_svd.value)
 
     @property
     def is_fitted_(self) -> bool:
@@ -474,6 +569,7 @@ class FeaturePool:
             + 5 * self.max_groupby_pairs
             + self.max_freq_cols
             + (10 if self.enable_row_stats else 0)
+            + self.svd_rank
         )
         c_copy_orig = 0 if is_df else (1 if copy_orig else 0)
         out_cols = (ncol + max_gen) if c_copy_orig else max_gen
@@ -483,7 +579,7 @@ class FeaturePool:
         new_handle = ctypes.c_void_p(0)
         out_num_cols = ctypes.c_int32(0)
         _safe_call(
-            _FLC_FP_FIT_TRANSFORM_V3(
+            _FLC_FP_FIT_TRANSFORM_V4(
                 ctypes.c_void_p(int(X_mat.ctypes.data)),
                 ctypes.c_int(in_dtype),
                 ctypes.c_int64(nrow),
@@ -501,8 +597,12 @@ class FeaturePool:
                 ctypes.c_double(self.groupby_prior),
                 ctypes.c_double(self.min_interaction_gain),
                 ctypes.c_int32(self.max_freq_cols),
+                ctypes.c_int32(self.min_freq_cardinality),
                 ctypes.c_int(int(self.enable_row_stats)),
                 ctypes.c_int(1 if self.enable_low_card_int_groupby else 0),
+                ctypes.c_int32(self.svd_rank),
+                ctypes.c_int32(self.svd_max_terms),
+                ctypes.c_uint64(self.svd_seed),
                 ctypes.c_int(self.num_threads),
                 ctypes.c_int(c_out_dtype),
                 ctypes.c_int(c_copy_orig),
@@ -653,10 +753,15 @@ class FeaturePool:
         serialized = state.pop("_serialized_pool", None)
         self.__dict__.update(state)
         self.__dict__.setdefault("max_freq_cols", 0)
+        self.__dict__.setdefault("min_freq_cardinality", 2)
         self.__dict__.setdefault("enable_row_stats", 0)
         self.__dict__.setdefault("enable_low_card_int_groupby", False)
+        self.__dict__.setdefault("svd_rank", 0)
+        self.__dict__.setdefault("svd_max_terms", 4096)
+        self.__dict__.setdefault("svd_seed", 42)
         self.__dict__.setdefault("num_freq_", 0)
         self.__dict__.setdefault("num_row_stats_", 0)
+        self.__dict__.setdefault("svd_rank_", 0)
         self._handle = None
         if serialized is not None:
             restored = type(self).from_string(serialized)

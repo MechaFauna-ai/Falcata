@@ -372,6 +372,26 @@ void ComputeSparseFeatureMask(const Dataset* ds,
                               double* out_pruned_ratio);
 
 /*!
+ * \brief Extended native sparse + 1-feature 2-fold OOF histogram gain feature mask.
+ *
+ * Drops trivial/constant features, features with missing rate ``>= max_missing_rate``,
+ * and (when ``labels != nullptr`` and ``gain_missing_threshold < max_missing_rate``)
+ * sparse features with missing rate in ``[gain_missing_threshold, max_missing_rate)``
+ * whose 2-fold out-of-sample 1-feature histogram variance/logloss gain is ``<= min_oof_gain``.
+ */
+void ComputeSparseFeatureMaskEx(const Dataset* ds,
+                                double max_missing_rate,
+                                double gain_missing_threshold,
+                                double min_oof_gain,
+                                const float* labels,
+                                int num_classes,
+                                int min_keep_features,
+                                int feature_limit,
+                                uint8_t* out_mask,
+                                int* out_num_pruned,
+                                double* out_pruned_ratio);
+
+/*!
  * \brief Native C++ JSON catalog of family-masked sparse-pruned GBDT families.
  */
 std::string SparsePrunedFamiliesJSON(const std::string& task,

@@ -766,6 +766,7 @@ set(
       src/io/cat_ctr_transform.cpp
       src/io/datetime_parser.cpp
       src/io/feature_pool_transform.cpp
+      src/io/sparse_svd.cpp
       src/isolation/isolation_forest.cpp
       src/io/config_auto.cpp
       src/io/config.cpp

@@ -73,6 +73,9 @@
 %ignore FLC_EnsembleScoreStage1OOF;
 %ignore FLC_FeaturePoolFitTransformV3;
 %ignore FLC_FeaturePoolGetInfoV3;
+%ignore FLC_FeaturePoolFitTransformV4;
+%ignore FLC_FeaturePoolGetInfoV4;
+%ignore FLC_EnsembleSparseFeatureMaskEx;
 %ignore FLC_ParseDatetimeStrings;
 %{
 /* Includes the header in the wrapper code */

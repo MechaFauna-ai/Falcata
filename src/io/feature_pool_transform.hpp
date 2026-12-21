@@ -76,6 +76,42 @@ void FitFeaturePoolAndTransformV3(const void* data,
                                   std::unique_ptr<EmbeddedFeaturePool>* out_pool);
 
 /*!
+ * \brief Fit a native EmbeddedFeaturePool v4 (adds per-column min_freq_cardinality filtering and
+ *        unsupervised TF-IDF row-L2-normalized sparse Truncated SVD over missingness + binary +
+ *        top-frequency categorical one-hot indicators).
+ */
+void FitFeaturePoolAndTransformV4(const void* data,
+                                  int data_type,
+                                  int64_t nrow,
+                                  int32_t ncol,
+                                  int is_row_major,
+                                  const int32_t* num_cols,
+                                  int32_t num_num_cols,
+                                  const int32_t* cat_cols,
+                                  int32_t num_cat_cols,
+                                  const double* y,
+                                  int32_t num_classes,
+                                  const uint8_t* fold_ids,
+                                  int32_t max_interactions,
+                                  int32_t max_groupby_pairs,
+                                  double groupby_prior,
+                                  double min_interaction_gain,
+                                  int32_t max_freq_cols,
+                                  int32_t min_freq_cardinality,
+                                  int enable_row_stats,
+                                  int enable_low_card_int_groupby,
+                                  int32_t svd_rank,
+                                  int32_t svd_max_terms,
+                                  uint64_t svd_seed,
+                                  int num_threads,
+                                  int out_dtype,
+                                  int copy_orig,
+                                  void* out_buf,
+                                  int64_t out_buf_len,
+                                  int32_t* out_num_cols,
+                                  std::unique_ptr<EmbeddedFeaturePool>* out_pool);
+
+/*!
  * \brief Transform an arbitrary dense feature matrix on CPU using a fitted EmbeddedFeaturePool.
  */
 void TransformFeaturePoolCPU(const EmbeddedFeaturePool& pool,

@@ -2968,6 +2968,26 @@ int FLC_EnsembleSparseFeatureMask(DatasetHandle handle,
   API_END();
 }
 
+int FLC_EnsembleSparseFeatureMaskEx(DatasetHandle handle,
+                                    double max_missing_rate,
+                                    double gain_missing_threshold,
+                                    double min_oof_gain,
+                                    const float* labels,
+                                    int num_classes,
+                                    int min_keep_features,
+                                    int feature_limit,
+                                    uint8_t* out_mask,
+                                    int* out_num_pruned,
+                                    double* out_pruned_ratio) {
+  API_BEGIN();
+  CHECK_NOTNULL(handle);
+  const Dataset* ds = reinterpret_cast<const Dataset*>(handle);
+  Falcata::ComputeSparseFeatureMaskEx(ds, max_missing_rate, gain_missing_threshold, min_oof_gain,
+                                      labels, num_classes, min_keep_features, feature_limit,
+                                      out_mask, out_num_pruned, out_pruned_ratio);
+  API_END();
+}
+
 int FLC_EnsembleSparsePrunedFamilies(const char* task,
                                      const char* preset,
                                      int include_imbalanced,

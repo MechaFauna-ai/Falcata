@@ -49,11 +49,14 @@ namespace Falcata {
 struct EmbeddedFeaturePool {
   static constexpr int kFormatVersionV1 = 1;
   static constexpr int kFormatVersionV2 = 2;
-  static constexpr int kFormatVersion = 3;
+  static constexpr int kFormatVersionV3 = 3;
+  static constexpr int kFormatVersion = 4;
   static constexpr int32_t kGroupByFeaturesV1 = 3;
   static constexpr int32_t kGroupByFeaturesV2 = 5;
   static constexpr int32_t kRowBinFeatures = 4;
   static constexpr int32_t kRowNumFeatures = 6;
+  static constexpr int32_t kMaxSVDRank = 32;
+  static constexpr int32_t kMaxSVDTerms = 4096;
   static constexpr double kRowZClamp = 1e6;
   static constexpr int32_t kOpDiff = 0;
   static constexpr int32_t kOpSum = 1;
@@ -113,6 +116,18 @@ struct EmbeddedFeaturePool {
   std::vector<double> row_num_mean;
   std::vector<double> row_num_inv_std;
   int32_t num_row_stats = 0;
+
+  // Native unsupervised sparse Truncated SVD over missingness + binary + top-K categorical one-hot indicators (v4).
+  int32_t svd_rank = 0;
+  int32_t svd_num_terms = 0;
+  std::vector<int32_t> svd_na_cols;        // [n_na], term_id = 0..n_na-1
+  std::vector<int32_t> svd_bin_cols;       // [n_bin], term_id = n_na..n_na+n_bin-1
+  std::vector<int32_t> svd_cat_cols;       // [n_svd_cat]
+  std::vector<int64_t> svd_cat_offsets;    // [n_svd_cat + 1]
+  std::vector<uint32_t> svd_cat_keys;      // [total_cat_terms], strictly ascending per cat col
+  std::vector<int32_t> svd_cat_term_ids;   // [total_cat_terms], in [0, svd_num_terms)
+  std::vector<double> svd_weights;         // [svd_num_terms], IDF weights > 0
+  std::vector<double> svd_V;               // [svd_num_terms * svd_rank], row-major right singular vectors
 
   // Sorted unique referenced input columns for sparse/dense validation.
   std::vector<int32_t> referenced_cols;
@@ -234,7 +249,17 @@ struct EmbeddedFeaturePool {
            row_num_cols == other.row_num_cols &&
            row_num_mean == other.row_num_mean &&
            row_num_inv_std == other.row_num_inv_std &&
-           num_row_stats == other.num_row_stats;
+           num_row_stats == other.num_row_stats &&
+           svd_rank == other.svd_rank &&
+           svd_num_terms == other.svd_num_terms &&
+           svd_na_cols == other.svd_na_cols &&
+           svd_bin_cols == other.svd_bin_cols &&
+           svd_cat_cols == other.svd_cat_cols &&
+           svd_cat_offsets == other.svd_cat_offsets &&
+           svd_cat_keys == other.svd_cat_keys &&
+           svd_cat_term_ids == other.svd_cat_term_ids &&
+           svd_weights == other.svd_weights &&
+           svd_V == other.svd_V;
   }
 
   bool operator!=(const EmbeddedFeaturePool& other) const {
@@ -246,18 +271,21 @@ struct EmbeddedFeaturePool {
   }
 
   void ValidateAndPrepare(int32_t model_num_features_or_neg1) {
-    if (format_version != kFormatVersionV1 && format_version != kFormatVersionV2 && format_version != kFormatVersion) {
+    if (format_version != kFormatVersionV1 && format_version != kFormatVersionV2 &&
+        format_version != kFormatVersionV3 && format_version != kFormatVersion) {
       Log::Fatal("EmbeddedFeaturePool: unsupported format_version %d", format_version);
     }
     gb_features_per_spec = (format_version == kFormatVersionV1) ? kGroupByFeaturesV1 : kGroupByFeaturesV2;
     if (num_input_features < 1) {
       Log::Fatal("EmbeddedFeaturePool: num_input_features (%d) must be >= 1", num_input_features);
     }
-    if (num_interactions < 0 || num_groupby < 0 || num_freq < 0) {
-      Log::Fatal("EmbeddedFeaturePool: num_interactions (%d), num_groupby (%d), num_freq (%d) must be >= 0",
-                 num_interactions, num_groupby, num_freq);
+    if (num_interactions < 0 || num_groupby < 0 || num_freq < 0 || svd_rank < 0 || svd_num_terms < 0) {
+      Log::Fatal(
+          "EmbeddedFeaturePool: num_interactions (%d), num_groupby (%d), num_freq (%d), svd_rank (%d), svd_num_terms "
+          "(%d) must be >= 0",
+          num_interactions, num_groupby, num_freq, svd_rank, svd_num_terms);
     }
-    if (format_version < kFormatVersion) {
+    if (format_version < kFormatVersionV3) {
       if (num_freq > 0 || !freq_col.empty() || !freq_keys.empty() || !freq_vals.empty() ||
           !row_bin_cols.empty() || !row_bin_idf.empty() || !row_num_cols.empty() ||
           !row_num_mean.empty() || !row_num_inv_std.empty()) {
@@ -266,6 +294,22 @@ struct EmbeddedFeaturePool {
       if (freq_offsets.empty()) {
         freq_offsets.assign(1, 0);
       }
+    }
+    if (format_version < kFormatVersion) {
+      if (svd_rank > 0 || svd_num_terms > 0 || !svd_na_cols.empty() || !svd_bin_cols.empty() ||
+          !svd_cat_cols.empty() || !svd_cat_keys.empty() || !svd_cat_term_ids.empty() ||
+          !svd_weights.empty() || !svd_V.empty()) {
+        Log::Fatal("EmbeddedFeaturePool: format version %d does not support v4 sparse SVD fields", format_version);
+      }
+      if (svd_cat_offsets.empty()) {
+        svd_cat_offsets.assign(1, 0);
+      }
+    }
+    if (svd_rank > kMaxSVDRank) {
+      Log::Fatal("EmbeddedFeaturePool: svd_rank (%d) exceeds max (%d)", svd_rank, kMaxSVDRank);
+    }
+    if (svd_num_terms > kMaxSVDTerms) {
+      Log::Fatal("EmbeddedFeaturePool: svd_num_terms (%d) exceeds max (%d)", svd_num_terms, kMaxSVDTerms);
     }
     if (!row_bin_cols.empty() && row_bin_cols.size() != row_bin_idf.size()) {
       Log::Fatal("EmbeddedFeaturePool: row_bin_cols and row_bin_idf sizes must match");
@@ -279,7 +323,7 @@ struct EmbeddedFeaturePool {
     const int32_t n_row_bin = row_bin_cols.empty() ? 0 : kRowBinFeatures;
     const int32_t n_row_num = row_num_cols.empty() ? 0 : kRowNumFeatures;
     num_row_stats = n_row_bin + n_row_num;
-    if (num_interactions == 0 && num_groupby == 0 && num_freq == 0 && num_row_stats == 0) {
+    if (num_interactions == 0 && num_groupby == 0 && num_freq == 0 && num_row_stats == 0 && svd_rank == 0) {
       Log::Fatal("EmbeddedFeaturePool: pool must contain at least one generated feature");
     }
     if (!std::isfinite(groupby_prior) || groupby_prior <= 0.0) {
@@ -287,7 +331,8 @@ struct EmbeddedFeaturePool {
     }
     const int64_t gen_i64 = static_cast<int64_t>(num_interactions) +
                             static_cast<int64_t>(num_groupby) * static_cast<int64_t>(gb_features_per_spec) +
-                            static_cast<int64_t>(num_freq) + static_cast<int64_t>(num_row_stats);
+                            static_cast<int64_t>(num_freq) + static_cast<int64_t>(num_row_stats) +
+                            static_cast<int64_t>(svd_rank);
     if (gen_i64 <= 0 || gen_i64 > std::numeric_limits<int32_t>::max()) {
       Log::Fatal("EmbeddedFeaturePool: num_generated_features overflows int32");
     }
@@ -427,6 +472,89 @@ struct EmbeddedFeaturePool {
       }
       referenced_cols.push_back(c);
     }
+    if (svd_rank > 0) {
+      if (svd_num_terms <= 0 || svd_num_terms > kMaxSVDTerms) {
+        Log::Fatal("EmbeddedFeaturePool: svd_num_terms (%d) must lie in [1, %d] when svd_rank > 0",
+                   svd_num_terms, kMaxSVDTerms);
+      }
+      if (svd_cat_offsets.size() != svd_cat_cols.size() + 1 || svd_cat_offsets[0] != 0) {
+        Log::Fatal("EmbeddedFeaturePool: invalid svd_cat_offsets");
+      }
+      const int64_t n_cat_keys = static_cast<int64_t>(svd_cat_keys.size());
+      if (svd_cat_term_ids.size() != svd_cat_keys.size()) {
+        Log::Fatal("EmbeddedFeaturePool: svd_cat_keys/term_ids length mismatch");
+      }
+      for (size_t ci = 0; ci < svd_cat_cols.size(); ++ci) {
+        const int64_t lo = svd_cat_offsets[ci];
+        const int64_t hi = svd_cat_offsets[ci + 1];
+        if (lo < 0 || hi < lo || hi > n_cat_keys) {
+          Log::Fatal("EmbeddedFeaturePool: svd_cat_offsets[%zu..%zu]=(%" PRId64 ", %" PRId64 ") out of bounds [0, %" PRId64 "]",
+                     ci, ci + 1, lo, hi, n_cat_keys);
+        }
+      }
+      if (svd_cat_offsets.back() != n_cat_keys) {
+        Log::Fatal("EmbeddedFeaturePool: svd_cat_offsets.back() (%" PRId64 ") != svd_cat_keys.size() (%" PRId64 ")",
+                   svd_cat_offsets.back(), n_cat_keys);
+      }
+      const size_t n_na_u = svd_na_cols.size();
+      const size_t n_bin_u = svd_bin_cols.size();
+      const size_t n_cat_u = svd_cat_keys.size();
+      const size_t svd_num_terms_u = static_cast<size_t>(svd_num_terms);
+      if (n_na_u > svd_num_terms_u || n_bin_u > svd_num_terms_u - n_na_u ||
+          n_cat_u != svd_num_terms_u - n_na_u - n_bin_u) {
+        Log::Fatal("EmbeddedFeaturePool: svd_num_terms (%d) != na(%zu)+bin(%zu)+cat(%zu)",
+                   svd_num_terms, n_na_u, n_bin_u, n_cat_u);
+      }
+      if (svd_weights.size() != svd_num_terms_u ||
+          svd_V.size() != svd_num_terms_u * static_cast<size_t>(svd_rank)) {
+        Log::Fatal("EmbeddedFeaturePool: svd_weights/svd_V size mismatch");
+      }
+      for (int32_t c : svd_na_cols) {
+        if (c < 0 || c >= num_input_features) Log::Fatal("EmbeddedFeaturePool: svd_na_cols out of range");
+        referenced_cols.push_back(c);
+      }
+      for (int32_t c : svd_bin_cols) {
+        if (c < 0 || c >= num_input_features) Log::Fatal("EmbeddedFeaturePool: svd_bin_cols out of range");
+        referenced_cols.push_back(c);
+      }
+      const int32_t cat_tid_min = static_cast<int32_t>(n_na_u + n_bin_u);
+      std::vector<uint8_t> term_seen(svd_num_terms_u, 0u);
+      for (size_t ci = 0; ci < svd_cat_cols.size(); ++ci) {
+        const int32_t c = svd_cat_cols[ci];
+        if (c < 0 || c >= num_input_features) Log::Fatal("EmbeddedFeaturePool: svd_cat_cols out of range");
+        const int64_t lo = svd_cat_offsets[ci];
+        const int64_t hi = svd_cat_offsets[ci + 1];
+        for (int64_t p = lo; p < hi; ++p) {
+          if (p > lo && svd_cat_keys[static_cast<size_t>(p)] <= svd_cat_keys[static_cast<size_t>(p - 1)]) {
+            Log::Fatal("EmbeddedFeaturePool: svd_cat_keys must be strictly ascending");
+          }
+          const int32_t tid = svd_cat_term_ids[static_cast<size_t>(p)];
+          if (tid < cat_tid_min || tid >= svd_num_terms) {
+            Log::Fatal("EmbeddedFeaturePool: svd_cat_term_ids[%d]=%d out of range [%d, %d)",
+                       static_cast<int>(p), tid, cat_tid_min, svd_num_terms);
+          }
+          if (term_seen[static_cast<size_t>(tid)] != 0u) {
+            Log::Fatal("EmbeddedFeaturePool: duplicate svd_cat_term_id %d", tid);
+          }
+          term_seen[static_cast<size_t>(tid)] = 1u;
+        }
+        referenced_cols.push_back(c);
+      }
+      for (double w : svd_weights) {
+        if (!std::isfinite(w) || w <= 0.0 || w > 1e150) {
+          Log::Fatal("EmbeddedFeaturePool: svd_weights must be finite in (0, 1e150]");
+        }
+      }
+      for (double v : svd_V) {
+        if (!std::isfinite(v)) Log::Fatal("EmbeddedFeaturePool: svd_V must be finite");
+      }
+    } else if (svd_num_terms > 0 || !svd_na_cols.empty() || !svd_bin_cols.empty() || !svd_cat_cols.empty() ||
+               !svd_cat_keys.empty() || !svd_cat_term_ids.empty() || !svd_weights.empty() || !svd_V.empty() ||
+               (!svd_cat_offsets.empty() && !(svd_cat_offsets.size() == 1 && svd_cat_offsets[0] == 0))) {
+      Log::Fatal("EmbeddedFeaturePool: svd arrays must be empty when svd_rank == 0");
+    } else if (svd_cat_offsets.empty()) {
+      svd_cat_offsets.assign(1, 0);
+    }
     std::sort(referenced_cols.begin(), referenced_cols.end());
     referenced_cols.erase(std::unique(referenced_cols.begin(), referenced_cols.end()), referenced_cols.end());
 
@@ -503,6 +631,22 @@ struct EmbeddedFeaturePool {
       }
     }
     return (l < hi && freq_keys[static_cast<size_t>(l)] == key) ? l : -1;
+  }
+
+  inline int32_t LookupSVDCatTerm(size_t ci, uint32_t key) const {
+    const int64_t lo = svd_cat_offsets[ci];
+    const int64_t hi = svd_cat_offsets[ci + 1];
+    int64_t l = lo;
+    int64_t r = hi;
+    while (l < r) {
+      const int64_t mid = l + ((r - l) >> 1);
+      if (svd_cat_keys[static_cast<size_t>(mid)] < key) {
+        l = mid + 1;
+      } else {
+        r = mid;
+      }
+    }
+    return (l < hi && svd_cat_keys[static_cast<size_t>(l)] == key) ? svd_cat_term_ids[static_cast<size_t>(l)] : -1;
   }
 
   inline void ComputeFeaturesRow(const double* in_row, double* out_row) const {
@@ -609,6 +753,46 @@ struct EmbeddedFeaturePool {
         for (int32_t k = 0; k < kRowNumFeatures; ++k) out_row[out_idx++] = qnan;
       }
     }
+    if (svd_rank > 0) {
+      double acc[kMaxSVDRank];
+      for (int32_t r = 0; r < svd_rank; ++r) acc[r] = 0.0;
+      double norm_sq = 0.0;
+      const int32_t n_na = static_cast<int32_t>(svd_na_cols.size());
+      for (int32_t j = 0; j < n_na; ++j) {
+        const double x = in_row[svd_na_cols[static_cast<size_t>(j)]];
+        if (!std::isfinite(x)) {
+          const double w = svd_weights[static_cast<size_t>(j)];
+          norm_sq += w * w;
+          const double* vr = svd_V.data() + static_cast<size_t>(j) * static_cast<size_t>(svd_rank);
+          for (int32_t r = 0; r < svd_rank; ++r) acc[r] += w * vr[r];
+        }
+      }
+      const int32_t n_bin = static_cast<int32_t>(svd_bin_cols.size());
+      for (int32_t j = 0; j < n_bin; ++j) {
+        const double x = in_row[svd_bin_cols[static_cast<size_t>(j)]];
+        if (std::isfinite(x) && x > 0.5) {
+          const int32_t tid = n_na + j;
+          const double w = svd_weights[static_cast<size_t>(tid)];
+          norm_sq += w * w;
+          const double* vr = svd_V.data() + static_cast<size_t>(tid) * static_cast<size_t>(svd_rank);
+          for (int32_t r = 0; r < svd_rank; ++r) acc[r] += w * vr[r];
+        }
+      }
+      for (size_t ci = 0; ci < svd_cat_cols.size(); ++ci) {
+        const uint32_t key = EmbeddedCatCTRPool::EncodeCatCode(in_row[svd_cat_cols[ci]]);
+        const int32_t tid = LookupSVDCatTerm(ci, key);
+        if (tid >= 0) {
+          const double w = svd_weights[static_cast<size_t>(tid)];
+          norm_sq += w * w;
+          const double* vr = svd_V.data() + static_cast<size_t>(tid) * static_cast<size_t>(svd_rank);
+          for (int32_t r = 0; r < svd_rank; ++r) acc[r] += w * vr[r];
+        }
+      }
+      const double inv_n = (norm_sq > 0.0) ? (1.0 / std::sqrt(norm_sq)) : 0.0;
+      for (int32_t r = 0; r < svd_rank; ++r) {
+        out_row[out_idx++] = static_cast<double>(static_cast<float>(ClampAbs(acc[r] * inv_n)));
+      }
+    }
   }
 
   inline void ComputeFeaturesRowFloat(const float* in_row, float* out_row) const {
@@ -713,6 +897,46 @@ struct EmbeddedFeaturePool {
         for (int32_t k = 0; k < kRowNumFeatures; ++k) out_row[out_idx++] = qnan;
       }
     }
+    if (svd_rank > 0) {
+      double acc[kMaxSVDRank];
+      for (int32_t r = 0; r < svd_rank; ++r) acc[r] = 0.0;
+      double norm_sq = 0.0;
+      const int32_t n_na = static_cast<int32_t>(svd_na_cols.size());
+      for (int32_t j = 0; j < n_na; ++j) {
+        const double x = static_cast<double>(in_row[svd_na_cols[static_cast<size_t>(j)]]);
+        if (!std::isfinite(x)) {
+          const double w = svd_weights[static_cast<size_t>(j)];
+          norm_sq += w * w;
+          const double* vr = svd_V.data() + static_cast<size_t>(j) * static_cast<size_t>(svd_rank);
+          for (int32_t r = 0; r < svd_rank; ++r) acc[r] += w * vr[r];
+        }
+      }
+      const int32_t n_bin = static_cast<int32_t>(svd_bin_cols.size());
+      for (int32_t j = 0; j < n_bin; ++j) {
+        const double x = static_cast<double>(in_row[svd_bin_cols[static_cast<size_t>(j)]]);
+        if (std::isfinite(x) && x > 0.5) {
+          const int32_t tid = n_na + j;
+          const double w = svd_weights[static_cast<size_t>(tid)];
+          norm_sq += w * w;
+          const double* vr = svd_V.data() + static_cast<size_t>(tid) * static_cast<size_t>(svd_rank);
+          for (int32_t r = 0; r < svd_rank; ++r) acc[r] += w * vr[r];
+        }
+      }
+      for (size_t ci = 0; ci < svd_cat_cols.size(); ++ci) {
+        const uint32_t key = EmbeddedCatCTRPool::EncodeCatCodeFloat(in_row[svd_cat_cols[ci]]);
+        const int32_t tid = LookupSVDCatTerm(ci, key);
+        if (tid >= 0) {
+          const double w = svd_weights[static_cast<size_t>(tid)];
+          norm_sq += w * w;
+          const double* vr = svd_V.data() + static_cast<size_t>(tid) * static_cast<size_t>(svd_rank);
+          for (int32_t r = 0; r < svd_rank; ++r) acc[r] += w * vr[r];
+        }
+      }
+      const double inv_n = (norm_sq > 0.0) ? (1.0 / std::sqrt(norm_sq)) : 0.0;
+      for (int32_t r = 0; r < svd_rank; ++r) {
+        out_row[out_idx++] = static_cast<float>(ClampAbs(acc[r] * inv_n));
+      }
+    }
   }
 
   void AppendToModelString(std::string* out) const {
@@ -791,7 +1015,7 @@ struct EmbeddedFeaturePool {
         ss << gb_bin_edges[i];
       }
     }
-    if (format_version >= kFormatVersion) {
+    if (format_version >= kFormatVersionV3) {
       ss << "\nnum_freq=" << num_freq;
       ss << "\nfreq_col=";
       for (size_t i = 0; i < freq_col.size(); ++i) {
@@ -839,6 +1063,50 @@ struct EmbeddedFeaturePool {
         ss << row_num_inv_std[i];
       }
     }
+    if (format_version >= kFormatVersion) {
+      ss << "\nsvd_rank=" << svd_rank;
+      ss << "\nsvd_num_terms=" << svd_num_terms;
+      ss << "\nsvd_na_cols=";
+      for (size_t i = 0; i < svd_na_cols.size(); ++i) {
+        if (i > 0) ss << ' ';
+        ss << svd_na_cols[i];
+      }
+      ss << "\nsvd_bin_cols=";
+      for (size_t i = 0; i < svd_bin_cols.size(); ++i) {
+        if (i > 0) ss << ' ';
+        ss << svd_bin_cols[i];
+      }
+      ss << "\nsvd_cat_cols=";
+      for (size_t i = 0; i < svd_cat_cols.size(); ++i) {
+        if (i > 0) ss << ' ';
+        ss << svd_cat_cols[i];
+      }
+      ss << "\nsvd_cat_offsets=";
+      for (size_t i = 0; i < svd_cat_offsets.size(); ++i) {
+        if (i > 0) ss << ' ';
+        ss << svd_cat_offsets[i];
+      }
+      ss << "\nsvd_cat_keys=";
+      for (size_t i = 0; i < svd_cat_keys.size(); ++i) {
+        if (i > 0) ss << ' ';
+        ss << svd_cat_keys[i];
+      }
+      ss << "\nsvd_cat_term_ids=";
+      for (size_t i = 0; i < svd_cat_term_ids.size(); ++i) {
+        if (i > 0) ss << ' ';
+        ss << svd_cat_term_ids[i];
+      }
+      ss << "\nsvd_weights=";
+      for (size_t i = 0; i < svd_weights.size(); ++i) {
+        if (i > 0) ss << ' ';
+        ss << svd_weights[i];
+      }
+      ss << "\nsvd_V=";
+      for (size_t i = 0; i < svd_V.size(); ++i) {
+        if (i > 0) ss << ' ';
+        ss << svd_V[i];
+      }
+    }
     ss << "\nend of feature_pool\n";
     out->append(ss.str());
   }
@@ -854,6 +1122,8 @@ struct EmbeddedFeaturePool {
     bool has_boff = false, has_bedg = false;
     bool has_nf = false, has_fc = false, has_foff = false, has_fk = false, has_fv = false;
     bool has_rbc = false, has_rbi = false, has_rnc = false, has_rnm = false, has_rns = false;
+    bool has_sr = false, has_snt = false, has_sna = false, has_sbin = false, has_scat = false;
+    bool has_soff = false, has_skeys = false, has_stids = false, has_sw = false, has_sv = false;
     for (const auto& line : lines) {
       if (line.empty()) continue;
       const size_t eq = line.find('=');
@@ -949,13 +1219,48 @@ struct EmbeddedFeaturePool {
       } else if (key == "row_num_inv_std") {
         pool->row_num_inv_std = Common::StringToArray<double>(val, ' ');
         has_rns = true;
+      } else if (key == "svd_rank") {
+        if (!Common::AtoiAndCheck(val.c_str(), &pool->svd_rank)) {
+          Log::Fatal("EmbeddedFeaturePool: invalid svd_rank '%s'", val.c_str());
+        }
+        has_sr = true;
+      } else if (key == "svd_num_terms") {
+        if (!Common::AtoiAndCheck(val.c_str(), &pool->svd_num_terms)) {
+          Log::Fatal("EmbeddedFeaturePool: invalid svd_num_terms '%s'", val.c_str());
+        }
+        has_snt = true;
+      } else if (key == "svd_na_cols") {
+        pool->svd_na_cols = Common::StringToArray<int32_t>(val, ' ');
+        has_sna = true;
+      } else if (key == "svd_bin_cols") {
+        pool->svd_bin_cols = Common::StringToArray<int32_t>(val, ' ');
+        has_sbin = true;
+      } else if (key == "svd_cat_cols") {
+        pool->svd_cat_cols = Common::StringToArray<int32_t>(val, ' ');
+        has_scat = true;
+      } else if (key == "svd_cat_offsets") {
+        pool->svd_cat_offsets = Common::StringToArray<int64_t>(val, ' ');
+        has_soff = true;
+      } else if (key == "svd_cat_keys") {
+        pool->svd_cat_keys = Common::StringToArray<uint32_t>(val, ' ');
+        has_skeys = true;
+      } else if (key == "svd_cat_term_ids") {
+        pool->svd_cat_term_ids = Common::StringToArray<int32_t>(val, ' ');
+        has_stids = true;
+      } else if (key == "svd_weights") {
+        pool->svd_weights = Common::StringToArray<double>(val, ' ');
+        has_sw = true;
+      } else if (key == "svd_V") {
+        pool->svd_V = Common::StringToArray<double>(val, ' ');
+        has_sv = true;
       } else {
         Log::Fatal("Model format error: unknown key '%s' in feature_pool section", key.c_str());
       }
     }
-    if (version != kFormatVersionV1 && version != kFormatVersionV2 && version != kFormatVersion) {
-      Log::Fatal("EmbeddedFeaturePool: unsupported format version %d (expected %d, %d, or %d)",
-                 version, kFormatVersionV1, kFormatVersionV2, kFormatVersion);
+    if (version != kFormatVersionV1 && version != kFormatVersionV2 &&
+        version != kFormatVersionV3 && version != kFormatVersion) {
+      Log::Fatal("EmbeddedFeaturePool: unsupported format version %d (expected 1..%d)",
+                 version, kFormatVersion);
     }
     if (!has_in || !has_ni || !has_ng || !has_pr || !has_ic0 || !has_ic1 || !has_iop ||
         !has_gc || !has_gn || !has_gm || !has_gs || !has_off || !has_keys || !has_tm || !has_ts) {
@@ -971,11 +1276,21 @@ struct EmbeddedFeaturePool {
                         has_rbc || has_rbi || has_rnc || has_rnm || has_rns;
     const bool all_v3 = has_nf && has_fc && has_foff && has_fk && has_fv &&
                         has_rbc && has_rbi && has_rnc && has_rnm && has_rns;
-    if (version >= kFormatVersion && !all_v3) {
-      Log::Fatal("EmbeddedFeaturePool: version 3 requires all freq and row_stats fields");
+    if (version >= kFormatVersionV3 && !all_v3) {
+      Log::Fatal("EmbeddedFeaturePool: version %d requires all freq and row_stats fields", version);
     }
-    if (version < kFormatVersion && any_v3) {
+    if (version < kFormatVersionV3 && any_v3) {
       Log::Fatal("EmbeddedFeaturePool: version %d does not allow v3 freq/row_stats fields", version);
+    }
+    const bool any_v4 = has_sr || has_snt || has_sna || has_sbin || has_scat ||
+                        has_soff || has_skeys || has_stids || has_sw || has_sv;
+    const bool all_v4 = has_sr && has_snt && has_sna && has_sbin && has_scat &&
+                        has_soff && has_skeys && has_stids && has_sw && has_sv;
+    if (version >= kFormatVersion && !all_v4) {
+      Log::Fatal("EmbeddedFeaturePool: version 4 requires all sparse SVD fields");
+    }
+    if (version < kFormatVersion && any_v4) {
+      Log::Fatal("EmbeddedFeaturePool: version %d does not allow v4 sparse SVD fields", version);
     }
     pool->format_version = version;
     pool->gb_features_per_spec = (version == kFormatVersionV1) ? kGroupByFeaturesV1 : kGroupByFeaturesV2;

@@ -1158,16 +1158,43 @@ void ComputeSparseFeatureMask(const Dataset* ds,
                               uint8_t* out_mask,
                               int* out_num_pruned,
                               double* out_pruned_ratio) {
+  ComputeSparseFeatureMaskEx(ds, max_missing_rate, /*gain_missing_threshold=*/1.0,
+                             /*min_oof_gain=*/0.0, /*labels=*/nullptr, /*num_classes=*/1,
+                             min_keep_features, feature_limit, out_mask, out_num_pruned, out_pruned_ratio);
+}
+
+void ComputeSparseFeatureMaskEx(const Dataset* ds,
+                                double max_missing_rate,
+                                double gain_missing_threshold,
+                                double min_oof_gain,
+                                const float* labels,
+                                int num_classes,
+                                int min_keep_features,
+                                int feature_limit,
+                                uint8_t* out_mask,
+                                int* out_num_pruned,
+                                double* out_pruned_ratio) {
   CHECK_NOTNULL(ds);
   CHECK_NOTNULL(out_mask);
   if (!std::isfinite(max_missing_rate) || max_missing_rate <= 0.0 || max_missing_rate > 1.0) {
     Log::Fatal("ComputeSparseFeatureMask: max_missing_rate must be finite and in (0, 1], got %g", max_missing_rate);
+  }
+  if (!std::isfinite(gain_missing_threshold) || gain_missing_threshold < 0.0 || gain_missing_threshold > 1.0) {
+    Log::Fatal("ComputeSparseFeatureMask: gain_missing_threshold must be finite and in [0, 1], got %g",
+               gain_missing_threshold);
+  }
+  if (!std::isfinite(min_oof_gain) || min_oof_gain < 0.0) {
+    Log::Fatal("ComputeSparseFeatureMask: min_oof_gain must be finite and >= 0, got %g", min_oof_gain);
   }
   if (min_keep_features < 0) {
     Log::Fatal("ComputeSparseFeatureMask: min_keep_features must be >= 0, got %d", min_keep_features);
   }
   if (feature_limit < 0) {
     Log::Fatal("ComputeSparseFeatureMask: feature_limit must be >= 0, got %d", feature_limit);
+  }
+  if (labels != nullptr && (num_classes < 1 || num_classes > 64)) {
+    Log::Fatal("ComputeSparseFeatureMask: num_classes must lie in [1, 64] when labels are provided, got %d",
+               num_classes);
   }
   const int n_total = ds->num_total_features();
   const data_size_t num_data = ds->num_data();
@@ -1181,10 +1208,90 @@ void ComputeSparseFeatureMask(const Dataset* ds,
     return;
   }
 
+  const bool do_gain_screen =
+      (labels != nullptr && num_data >= 100 && gain_missing_threshold < max_missing_rate);
+
+  // Hash-mixed deterministic 2-fold assignment (immune to alternating/sorted label orderings).
+  auto split_half = [](data_size_t i) -> int {
+    uint64_t x = (static_cast<uint64_t>(i) + 1ULL) * 0x9e3779b97f4a7c15ULL;
+    x ^= x >> 33;
+    x *= 0xff51afd7ed558ccdULL;
+    x ^= x >> 33;
+    return static_cast<int>(x & 1ULL);
+  };
+  auto parse_mc_label = [num_classes](float raw_y) -> int {
+    const double yv = static_cast<double>(raw_y);
+    if (!std::isfinite(yv) || yv < 0.0 || yv >= static_cast<double>(num_classes) || std::floor(yv) != yv) {
+      return -1;
+    }
+    return static_cast<int>(yv);
+  };
+
+  // Precompute global target baseline stats for 2-fold OOF 1-feature histogram screening.
+  double y_mean_h[2] = {0.0, 0.0};
+  double y_var_tot = 0.0;
+  std::vector<double> mc_prior_h;
+  double mc_brier_tot = 0.0;
+  if (do_gain_screen) {
+    if (num_classes == 1) {
+      double s0 = 0.0, s1 = 0.0;
+      int64_t c0 = 0, c1 = 0;
+      for (data_size_t i = 0; i < num_data; ++i) {
+        const double yv = static_cast<double>(labels[i]);
+        if (!std::isfinite(yv)) continue;
+        if (split_half(i) == 0) {
+          s0 += yv;
+          ++c0;
+        } else {
+          s1 += yv;
+          ++c1;
+        }
+      }
+      y_mean_h[0] = (c0 > 0) ? (s0 / static_cast<double>(c0)) : 0.0;
+      y_mean_h[1] = (c1 > 0) ? (s1 / static_cast<double>(c1)) : 0.0;
+      for (data_size_t i = 0; i < num_data; ++i) {
+        const double yv = static_cast<double>(labels[i]);
+        if (!std::isfinite(yv)) continue;
+        const double mu_tr = y_mean_h[split_half(i) ^ 1];
+        const double d = yv - mu_tr;
+        y_var_tot += d * d;
+      }
+    } else {
+      mc_prior_h.assign(static_cast<size_t>(2 * num_classes), 0.0);
+      int64_t ch[2] = {0, 0};
+      for (data_size_t i = 0; i < num_data; ++i) {
+        const int c = parse_mc_label(labels[i]);
+        if (c < 0) continue;
+        const int h = split_half(i);
+        mc_prior_h[static_cast<size_t>(h * num_classes + c)] += 1.0;
+        ++ch[h];
+      }
+      for (int h = 0; h < 2; ++h) {
+        const double denom = (ch[h] > 0) ? static_cast<double>(ch[h]) : 1.0;
+        for (int c = 0; c < num_classes; ++c) {
+          mc_prior_h[static_cast<size_t>(h * num_classes + c)] /= denom;
+        }
+      }
+      for (data_size_t i = 0; i < num_data; ++i) {
+        const int c = parse_mc_label(labels[i]);
+        if (c < 0) continue;
+        const int tr_h = split_half(i) ^ 1;
+        for (int k = 0; k < num_classes; ++k) {
+          const double p = mc_prior_h[static_cast<size_t>(tr_h * num_classes + k)];
+          const double t = (k == c) ? 1.0 : 0.0;
+          const double d = t - p;
+          mc_brier_tot += d * d;
+        }
+      }
+    }
+  }
+
   std::vector<double> missing_rates(static_cast<size_t>(limit), 0.0);
+  std::vector<double> oof_gains(static_cast<size_t>(limit), 1.0);
   std::vector<uint8_t> is_trivial(static_cast<size_t>(limit), 0u);
   std::vector<uint8_t> is_active(static_cast<size_t>(limit), 0u);
   const int nthreads = (limit >= 16 && num_data >= 256) ? std::max(1, OMP_NUM_THREADS()) : 1;
+  (void)nthreads;
 
   OMP_INIT_EX();
   #pragma omp parallel for num_threads(nthreads) schedule(dynamic, 4)
@@ -1194,12 +1301,14 @@ void ComputeSparseFeatureMask(const Dataset* ds,
     if (inner_f < 0) {
       is_trivial[static_cast<size_t>(f)] = 1u;
       missing_rates[static_cast<size_t>(f)] = 2.0;
+      oof_gains[static_cast<size_t>(f)] = -1.0;
       continue;
     }
     const BinMapper* mapper = ds->FeatureBinMapper(inner_f);
     if (mapper == nullptr || mapper->is_trivial() || mapper->num_bin() <= 1) {
       is_trivial[static_cast<size_t>(f)] = 1u;
       missing_rates[static_cast<size_t>(f)] = 2.0;
+      oof_gains[static_cast<size_t>(f)] = -1.0;
       continue;
     }
     is_active[static_cast<size_t>(f)] = 1u;
@@ -1212,9 +1321,6 @@ void ComputeSparseFeatureMask(const Dataset* ds,
     } else if (mtype == MissingType::Zero) {
       missing_bin = mapper->GetDefaultBin();
     }
-    // Always verify actual bin variation on the constructed Dataset (handles subsets with shared parent
-    // BinMappers as well as non-zero constants when feature_pre_filter=false). Early-exits on the first
-    // differing bin whenever no missing bin needs counting.
     std::unique_ptr<BinIterator> it(ds->FeatureIterator(inner_f));
     it->Reset(0);
     const uint32_t first_bin = it->Get(0);
@@ -1235,9 +1341,91 @@ void ComputeSparseFeatureMask(const Dataset* ds,
     if (all_same) {
       is_trivial[static_cast<size_t>(f)] = 1u;
       missing_rates[static_cast<size_t>(f)] = 2.0;
-    } else {
-      missing_rates[static_cast<size_t>(f)] =
-          has_missing_bin ? (static_cast<double>(miss_cnt) / static_cast<double>(num_data)) : 0.0;
+      oof_gains[static_cast<size_t>(f)] = -1.0;
+      continue;
+    }
+    const double mr = has_missing_bin ? (static_cast<double>(miss_cnt) / static_cast<double>(num_data)) : 0.0;
+    missing_rates[static_cast<size_t>(f)] = mr;
+    if (mr >= max_missing_rate) {
+      // Unscored ultra-sparse column ranks strictly below screened moderately-sparse columns during min_keep restoration.
+      oof_gains[static_cast<size_t>(f)] = -0.5;
+    }
+
+    if (do_gain_screen && mr >= gain_missing_threshold && mr < max_missing_rate) {
+      const int raw_nbins = mapper->num_bin();
+      const bool is_cat = (mapper->bin_type() == BinType::CategoricalBin);
+      // Fold wide numeric bins into <= 32 buckets; keep categorical bins up to 256 (hash overflow buckets).
+      // Reserve dedicated bucket `nb` exclusively for `missing_bin` so missingness signal is never blurred.
+      const int nb = is_cat ? std::min(raw_nbins, 256) : std::min(raw_nbins, 32);
+      const int nb_tot = nb + 1;
+      auto map_bucket = [&](uint32_t raw_b) -> int {
+        if (has_missing_bin && raw_b == missing_bin) {
+          return nb;
+        }
+        const int b = is_cat ? static_cast<int>(raw_b % static_cast<uint32_t>(nb))
+                             : static_cast<int>((static_cast<uint64_t>(raw_b) * static_cast<uint64_t>(nb)) /
+                                                static_cast<uint64_t>(std::max(1, raw_nbins)));
+        return std::min(b, nb - 1);
+      };
+      constexpr double kPrior = 20.0;
+      it->Reset(0);
+      if (num_classes == 1 && y_var_tot > 1e-12) {
+        std::vector<double> sum_y(static_cast<size_t>(2 * nb_tot), 0.0);
+        std::vector<double> cnt_y(static_cast<size_t>(2 * nb_tot), 0.0);
+        for (data_size_t i = 0; i < num_data; ++i) {
+          const uint32_t raw_b = it->Get(i);
+          const double yv = static_cast<double>(labels[i]);
+          if (!std::isfinite(yv)) continue;
+          const int bb = map_bucket(raw_b);
+          const size_t slot = static_cast<size_t>(split_half(i) * nb_tot + bb);
+          sum_y[slot] += yv;
+          cnt_y[slot] += 1.0;
+        }
+        it->Reset(0);
+        double sse = 0.0;
+        for (data_size_t i = 0; i < num_data; ++i) {
+          const uint32_t raw_b = it->Get(i);
+          const double yv = static_cast<double>(labels[i]);
+          if (!std::isfinite(yv)) continue;
+          const int bb = map_bucket(raw_b);
+          const int tr_h = split_half(i) ^ 1;
+          const size_t slot = static_cast<size_t>(tr_h * nb_tot + bb);
+          const double pred = (sum_y[slot] + kPrior * y_mean_h[tr_h]) / (cnt_y[slot] + kPrior);
+          const double d = yv - pred;
+          sse += d * d;
+        }
+        oof_gains[static_cast<size_t>(f)] = (y_var_tot - sse) / y_var_tot;
+      } else if (num_classes > 1 && mc_brier_tot > 1e-12) {
+        std::vector<double> cnt_bc(static_cast<size_t>(2 * nb_tot * num_classes), 0.0);
+        std::vector<double> cnt_b(static_cast<size_t>(2 * nb_tot), 0.0);
+        for (data_size_t i = 0; i < num_data; ++i) {
+          const uint32_t raw_b = it->Get(i);
+          const int c = parse_mc_label(labels[i]);
+          if (c < 0) continue;
+          const int bb = map_bucket(raw_b);
+          const int h = split_half(i);
+          cnt_b[static_cast<size_t>(h * nb_tot + bb)] += 1.0;
+          cnt_bc[static_cast<size_t>((h * nb_tot + bb) * num_classes + c)] += 1.0;
+        }
+        it->Reset(0);
+        double brier = 0.0;
+        for (data_size_t i = 0; i < num_data; ++i) {
+          const uint32_t raw_b = it->Get(i);
+          const int c = parse_mc_label(labels[i]);
+          if (c < 0) continue;
+          const int bb = map_bucket(raw_b);
+          const int tr_h = split_half(i) ^ 1;
+          const double denom = cnt_b[static_cast<size_t>(tr_h * nb_tot + bb)] + kPrior;
+          for (int k = 0; k < num_classes; ++k) {
+            const double p = (cnt_bc[static_cast<size_t>((tr_h * nb_tot + bb) * num_classes + k)] +
+                              kPrior * mc_prior_h[static_cast<size_t>(tr_h * num_classes + k)]) /
+                             denom;
+            const double d = ((k == c) ? 1.0 : 0.0) - p;
+            brier += d * d;
+          }
+        }
+        oof_gains[static_cast<size_t>(f)] = (mc_brier_tot - brier) / mc_brier_tot;
+      }
     }
     OMP_LOOP_EX_END();
   }
@@ -1245,7 +1433,11 @@ void ComputeSparseFeatureMask(const Dataset* ds,
 
   int kept = 0;
   for (int f = 0; f < limit; ++f) {
-    if (is_trivial[static_cast<size_t>(f)] != 0u || missing_rates[static_cast<size_t>(f)] >= max_missing_rate) {
+    const double mr = missing_rates[static_cast<size_t>(f)];
+    const bool prune_by_miss = (is_trivial[static_cast<size_t>(f)] != 0u || mr >= max_missing_rate);
+    const bool prune_by_gain =
+        (do_gain_screen && mr >= gain_missing_threshold && oof_gains[static_cast<size_t>(f)] <= min_oof_gain);
+    if (prune_by_miss || prune_by_gain) {
       out_mask[f] = 0u;
     } else {
       out_mask[f] = 1u;
@@ -1261,6 +1453,14 @@ void ComputeSparseFeatureMask(const Dataset* ds,
       if (is_trivial[static_cast<size_t>(a)] != is_trivial[static_cast<size_t>(b)]) {
         return is_trivial[static_cast<size_t>(a)] < is_trivial[static_cast<size_t>(b)];
       }
+      const bool ultra_a = (missing_rates[static_cast<size_t>(a)] >= max_missing_rate);
+      const bool ultra_b = (missing_rates[static_cast<size_t>(b)] >= max_missing_rate);
+      if (ultra_a != ultra_b) {
+        return !ultra_a;
+      }
+      if (oof_gains[static_cast<size_t>(a)] != oof_gains[static_cast<size_t>(b)]) {
+        return oof_gains[static_cast<size_t>(a)] > oof_gains[static_cast<size_t>(b)];
+      }
       return missing_rates[static_cast<size_t>(a)] < missing_rates[static_cast<size_t>(b)];
     });
     for (int idx = 0; idx < limit && kept < target_keep; ++idx) {
@@ -1272,7 +1472,6 @@ void ComputeSparseFeatureMask(const Dataset* ds,
     }
   }
 
-  // Count newly pruned active features (excluding columns already dropped by Dataset feature_pre_filter).
   int active_total = 0;
   int active_pruned = 0;
   for (int f = 0; f < limit; ++f) {
