@@ -483,30 +483,17 @@ def test_pr24_review_regressions():
         _sparse_feature_mask_ex_native(ds_mk, labels=y_alt[:10])
 
     # 6) Malformed v4 FeaturePool with out-of-bounds intermediate svd_cat_offsets is rejected cleanly
-    bad_v4 = (
-        "version=4\n"
-        "num_input_features=4\n"
-        "num_interactions=0\n"
-        "num_groupby=0\n"
-        "num_freq=0\n"
-        "num_row_stats=0\n"
-        "inter_a=\ninter_b=\ninter_op=\n"
-        "gb_cat=\ngb_num=\ngb_global_mean=\ngb_global_std=\ngb_table_offsets=0\n"
-        "gb_table_keys=\ngb_table_mean=\ngb_table_std=\n"
-        "gb_bin_offsets=0\ngb_bin_edges=\n"
-        "freq_cols=\nfreq_offsets=0\nfreq_keys=\nfreq_vals=\n"
-        "row_bin_cols=\nrow_bin_idf=\nrow_num_cols=\nrow_num_mean=\nrow_num_inv_std=\n"
-        "svd_rank=1\n"
-        "svd_num_terms=2\n"
-        "svd_na_cols=\n"
-        "svd_bin_cols=\n"
-        "svd_cat_cols=0 1\n"
-        "svd_cat_offsets=0 999999 2\n"
-        "svd_cat_keys=1 2\n"
-        "svd_cat_term_ids=0 1\n"
-        "svd_weights=1.0 1.0\n"
-        "svd_V=0.5 0.5\n"
-    )
+    good_lines = fp_t1.to_string().splitlines()
+    bad_lines = []
+    for line in good_lines:
+        if line.startswith("svd_cat_offsets="):
+            parts = line.split("=", 1)[1].split()
+            assert len(parts) >= 3
+            parts[1] = "999999"
+            bad_lines.append("svd_cat_offsets=" + " ".join(parts))
+        else:
+            bad_lines.append(line)
+    bad_v4 = "\n".join(bad_lines) + "\n"
     with pytest.raises(FalcataError, match="svd_cat_offsets"):
         FeaturePool.from_string(bad_v4)
 
