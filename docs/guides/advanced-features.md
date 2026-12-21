@@ -593,3 +593,48 @@ preds = booster.predict(X_test, device="cuda")
 
 - **Compatible boosting & tree families**: Rotating `feature_views` works with `gbdt`, `rf`, `dart`, `oblivious`, `leaf_wise`, `honest`, quantized (`fixedpoint` / `stochastic`) and `none` gradients, bagging (including `bagging_freq > 1`), `row_mult`, `vector_leaf`, early stopping, and `rollback_one_iter()`.
 - **Constraints**: Every view in `feature_views` must be bin-aligned with `train_set` (`reference=views[0]`, handled automatically by `fit_ordered_datasets`). `feature_views` is guarded against `num_gpu > 1`, `trees_per_gradient > 1`, and multi-machine distributed training (call `booster.set_feature_views(None)` to clear).
+
+---
+
+## 12. GPU Uplift Trees & GRF-Style Causal Forests (`CausalForest`, `UpliftForest`)
+
+Falcata provides native CPU and CUDA implementations of **Generalized Random Forests (GRF) Causal Forests** (Athey, Tibshirani & Wager, 2019) and **YDF-style Uplift Random Forests** (Rzepakowski & Jaroszewicz, 2012) via `flc.CausalForest`, `flc.UpliftForest`, and the `FLC_CausalForest*` / `FLC_UpliftMetrics` C API:
+
+- **Treatment-stratified GPU histograms**: Every node-feature candidate accumulates a 6-tuple sufficient-statistic histogram `(s1, sw, sy, sww, swy, st)` in 12 KB of GPU shared memory (with global weighted centering of `W` and `Y` for GRF to prevent cancellation on large treatment offsets, and original binary arm tracking `st` so `min_treatment_leaf` remains enforced even after orthogonalization). Evaluates exact Athey-Tibshirani-Wager (2019) GRF heterogeneity gradient splits (`criterion="grf"`, where `stabilize_splits=True` enforces child treatment-variance balance `var_child >= alpha_imbalance * var_parent`), or binary-treatment uplift divergence splits (`criterion="kl"`, `"euclidean"`, `"chi_squared"`, with criterion-specific Rzepakowski-Jaroszewicz `normalization_penalty=True`: Shannon entropy for KL, Gini impurity for Euclidean and Chi-Squared), plus learned missing-value and missing-vs-present routing in a single fused kernel pass.
+- **Strict honest estimation & native C++ Robinson / R-learner orthogonalization**: Each tree partitions its subsample into strictly disjoint structure (`I_struct`) and estimation (`I_est`) sets. Honest leaf fallback walks only estimation-sample ancestors and never reuses structure outcomes or global training data. When `orthogonalize=True` (default in `CausalForest`), Falcata cross-fits leak-free stratified K-fold nuisance models $\hat{m}(x) = E[Y|X]$ and $\hat{e}(x) = E[W|X]$ natively in C++ using a shared fold partition and its own GPU/CPU GBDT (or accepts user-supplied `y_hat` / `w_hat`).
+- **Exact $O(T \cdot D)$ GRF forest-weighted inference & Bayes-debiased BLB confidence intervals**: Stores per-leaf unit-weight-normalized sufficient statistics (note: under heterogeneous sample weights, observation weights are normalized within each leaf) so exact GRF forest-weighted CATE $\hat{\tau}_{\text{GRF}}(x)$ and exact single-pass GRF influence-function Bootstrap-of-Little-Bags (BLB) standard errors with Bayes-optimal finite-forest debiasing (`ci_group_size >= 2`) run in a single GPU/CPU pass without materializing an $N_{\text{test}} \times N_{\text{train}}$ kernel matrix. When `ci_group_size >= 2`, `n_estimators` is rounded up to a multiple of `ci_group_size` so every tree belongs to a complete half-sample group, and `subsample_fraction` must satisfy `<= 0.5`. `ate(X)` estimates the Sample Average Treatment Effect (SATE) over fixed covariates `X` using joint per-tree influence functions that account for cross-row correlations.
+- **Tie-invariant uplift evaluation & persistence**: Includes native C++ `flc.qini_auc_score`, `flc.auuc_score`, `flc.uplift_at_k` (evaluated at distinct score thresholds with fractional boundary-tie interpolation for strict permutation invariance and `0.0` baseline on constant predictions), full-metadata `FLCF` binary `save()`/`load()`/`to_bytes()`/`from_bytes()`, and `pickle` support.
+
+```python
+import falcata as flc
+
+# 1. GRF-style Honest Causal Forest on confounded observational data
+cf = flc.CausalForest(
+    n_estimators=200,
+    max_depth=8,
+    criterion="grf",
+    honest=True,
+    orthogonalize=True,     # Robinson/R-learner cross-fitting via Falcata GBDT
+    ci_group_size=2,        # Half-sample BLB confidence intervals
+    device_type="cuda",
+    seed=42,
+)
+cf.fit(X_train, y_train, treatment_train)
+cate, lo, hi = cf.predict_interval(X_test, alpha=0.05)
+ate, ate_lo, ate_hi = cf.ate(X_test)
+
+# 2. YDF-style Uplift Random Forest for randomized A/B targeting
+uf = flc.UpliftForest(
+    n_estimators=200,
+    max_depth=6,
+    criterion="kl",         # or "euclidean" / "chi_squared"
+    honest=True,
+    device_type="cuda",
+    seed=42,
+)
+uf.fit(X_train, y_binary, treatment_binary)
+uplift_pred = uf.predict(X_test)
+qini = flc.qini_auc_score(y_test, uplift_pred, treatment_test)
+auuc = flc.auuc_score(y_test, uplift_pred, treatment_test)
+top30 = flc.uplift_at_k(y_test, uplift_pred, treatment_test, k=0.3)
+```

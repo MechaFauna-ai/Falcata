@@ -768,6 +768,7 @@ set(
       src/io/feature_pool_transform.cpp
       src/io/sparse_svd.cpp
       src/isolation/isolation_forest.cpp
+      src/causal/causal_forest.cpp
       src/io/config_auto.cpp
       src/io/config.cpp
       src/io/dense_bin.cpp
@@ -900,6 +901,7 @@ set(
       src/io/cuda/cuda_cat_ctr_fit.cu
       src/io/cuda/cuda_feature_pool_transform.cu
       src/isolation/cuda/cuda_isolation_forest.cu
+      src/causal/cuda/cuda_causal_forest.cu
       src/io/cuda/cuda_column_data.cu
       src/io/cuda/cuda_dense_binner.cu
       src/io/cuda/cuda_oblique_transform.cu
@@ -969,6 +971,7 @@ set(
     src/c_api_cat_ctr.cpp
     src/c_api_feature_pool.cpp
     src/c_api_isolation.cpp
+    src/c_api_causal.cpp
     src/c_api_oblique.cpp
     src/c_api.cpp
     src/compressor/auto_compressor.cpp
