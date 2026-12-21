@@ -1142,6 +1142,7 @@ void FitCatCTRInternal(const void* data,
         ctr_col_offset, !separate_perms, (out_ctr != nullptr) ? out_perms : nullptr,
         &spec_keys, &spec_counts, &spec_sums);
 #else
+    (void)gpu_device_id;
     Log::Fatal("GPU Ordered Target Statistics requires a CUDA-enabled Falcata build.");
 #endif  // USE_CUDA
   } else {
