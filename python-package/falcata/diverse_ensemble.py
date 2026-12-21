@@ -3329,12 +3329,13 @@ class DiverseEnsemble:
         else:
             self.n_repeats_ = int(self.n_repeats)
 
+        use_seed_bagging_for_explicit_l2 = self.n_repeats == "auto" and self.meta_learner == "gbdt_residual"
         if self.n_repeats_ <= 1:
             self.n_repeats_ = 1
             self.repeated_cv_mode_ = "single"
             self.repeated_fold_ids_ = None
             fids_list: List[np.ndarray] = [fids]
-        elif fold_ids is None and not has_fold_oof_encoder and self.meta_learner != "gbdt_residual":
+        elif fold_ids is None and not has_fold_oof_encoder and not use_seed_bagging_for_explicit_l2:
             is_cls_rep = self.task in ("binary", "multiclass")
             fids_mat = _build_repeated_fold_ids_native(
                 n_rows,
