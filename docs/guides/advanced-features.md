@@ -425,3 +425,70 @@ pred_hazard = booster.predict(X_test)  # relative hazard ratio exp(F(x))
 
 - **Weighting & multi-GPU scope**: Case weights scale both event counts and risk-set contributions (weighted Breslow partial likelihood). On single-node multi-GPU CUDA (`num_gpu > 1`), `survival_cox` synchronizes global Breslow risk sets across row-partitioned ranks using a shared time-bucket grid and two `NCCLAllReduce` collectives per iteration (`[s_max, non_finite]` max over 2 doubles + per-time-bucket hazard sums over $U$ distinct survival times, up to $N$), while `tree_learner="feature"` computes risk sets directly on each rank's full rows. Multi-machine distributed training (`num_machines > 1` / `tree_learner="data"`) remains guarded.
 - **GPU-native survival metrics (`aft_nll`, `cox_nll`, `c_index`)**: On CUDA builds, all three metrics run directly on device score buffers (zero device-to-host score copies on single-GPU training/validation and feature-parallel master training metrics; row-partitioned multi-GPU training metrics still gather per-rank scores through host memory before GPU evaluation): `aft_nll` uses a deterministic 2-stage block reduction, `cox_nll` uses a GPU CUB prefix scan over sorted risk sets, and `c_index` computes exact unweighted Harrell's concordance in $O(N \log N)$ via CUB radix sort plus MSB-to-LSB wavelet dominance counting (higher is better; automatically flips score sign for `survival_aft` vs `survival_cox`; equal-time pairs and left-censored rows are excluded from comparable pairs, while non-finite scores on any row return `NaN` for datasets with $N > 1$).
+
+---
+
+## 9. Uncertainty Quantification (`rmse_with_uncertainty` & Virtual Ensembles)
+
+Falcata provides CatBoost-style heteroscedastic uncertainty estimation and single-pass **Virtual Ensembles** (Malinin, Prokhorenkova & Ustimenko, ICLR 2021) natively on both CPU and CUDA.
+
+### Distributional Regression (`objective="rmse_with_uncertainty"`)
+
+Models $y \mid x \sim \mathcal{N}(\mu(x), \sigma^2(x))$ by jointly boosting raw mean $\mu(x)$ and log-standard-deviation $s(x) = \log \sigma(x)$ using exact Gaussian negative log-likelihood with natural-gradient / Fisher-information Hessians ($h_\mu = e^{-2s}$, $h_s = 2$):
+
+- **`predict(X)`** returns shape `(n, 2)` with columns `[mean, variance]` ($\mu, \sigma^2 = e^{2 \cdot \mathrm{clip}(s, -15, 15)}$, covering $\sigma \in [3.1 \times 10^{-7}, 3.3 \times 10^6]$; targets with extreme scales emit an initialization warning and should be rescaled).
+- **Default metric**: `rmse_with_uncertainty` (GPU-native deterministic 2-stage reduction on CUDA) computes weighted mean Gaussian NLL $\frac{1}{2}\left(\frac{(y - \mu)^2}{\sigma^2} + \log \sigma^2 + \log(2\pi)\right)$ (returns `NaN` when total weight is zero).
+- **`num_class`** is automatically set to `2` while taking standard 1-D scalar regression labels `y`.
+
+### Single-Pass Virtual Ensembles (`predict_virtual_ensemble`)
+
+Any trained `Booster` or scikit-learn estimator (`FalcataRegressor` / `FalcataClassifier` / `LGBMRegressor` / `LGBMClassifier`) can produce $K$ virtual ensemble members from evenly spaced prefix endpoints $e_0 < \dots < e_{K-1} = \text{end\_iteration}$ (each member summing trees `0 .. e_m - 1`; `start_iteration` controls the burn-in cutoff $e_0$ and defaults to `max(1, end_iteration // 2)`, while `num_iteration` sets the absolute `end_iteration`) in a **single pass** over the trees — walking every tree in the forest exactly once on both CPU and CUDA. Because Falcata's `model_shrink_rate` preserves the intercept bias (shrinking only tree deviations), `knowledge_uncertainty` remains shift-invariant under target translations:
+
+```python
+import falcata as flc
+
+dtrain = flc.Dataset(X_train, label=y_train, params={"device_type": "cuda"})
+booster = flc.train(
+    {
+        "device_type": "cuda",
+        "objective": "rmse_with_uncertainty",
+        "langevin": True,              # SGLB posterior sampling
+        "diffusion_temperature": 1e4,
+        "model_shrink_rate": 0.002,
+        "learning_rate": 0.05,
+        "num_leaves": 31,
+        "seed": 42,
+    },
+    dtrain,
+    num_boost_round=400,
+)
+
+# Decomposed epistemic (knowledge) and aleatoric (data) uncertainty in one pass:
+# shape (n, 3): [mean_prediction, knowledge_uncertainty, data_uncertainty]
+uq = booster.predict_virtual_ensemble(
+    X_test,
+    virtual_ensembles_count=10,
+    predict_type="total_uncertainty",
+    device="cuda",
+)
+mean_pred = uq[:, 0]
+knowledge_var = uq[:, 1]
+data_var = uq[:, 2]
+total_var = knowledge_var + data_var
+
+# Or inspect all K individual prefix members: shape (n, K, 2)
+members = booster.predict_virtual_ensemble(
+    X_test,
+    virtual_ensembles_count=10,
+    predict_type="virt_ensembles",
+    device="cuda",
+)
+```
+
+| Objective | `predict_type="total_uncertainty"` shape & columns |
+|---|---|
+| `rmse_with_uncertainty` | `(n, 3)`: `[mean, knowledge_var, data_var]` |
+| `binary` / `cross_entropy` | `(n, 3)`: `[mean_prob, knowledge_mi, data_entropy]` |
+| `multiclass` | `(n, 3)`: `[total_entropy, knowledge_mi, data_entropy]` |
+| Scalar regression / survival / ranking | `(n, 2)`: `[mean, knowledge_var]` |
+| `multi_regression` / `multiclassova` (`C > 1`) | `(n, C, 2)`: `[mean_c, knowledge_var_c]` per target |

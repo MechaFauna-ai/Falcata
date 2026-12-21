@@ -2372,6 +2372,190 @@ void Booster::PredictDenseMat(int start_iteration, int num_iteration, int predic
       supports_f32, need_zero_sanitize, OMP_NUM_THREADS(), out_result, out_len);
 }
 
+int32_t Booster::VirtualEnsembleOutputWidth(int virtual_ensembles_count, int predict_type,
+                                            int start_iteration, int num_iteration, bool raw_score) const {
+  if (predict_type != C_API_VIRTUAL_ENSEMBLE_MEMBERS &&
+      predict_type != C_API_VIRTUAL_ENSEMBLE_TOTAL_UNCERTAINTY) {
+    Log::Fatal("Invalid virtual ensemble predict_type: %d", predict_type);
+  }
+  SHARED_LOCK(mutex_);
+  const Boosting::PredictRange all_range = boosting_->ResolvePredictRange(0, -1, false);
+  const std::vector<int> endpoints = Boosting::ComputeVirtualEnsembleEndpoints(
+      all_range.num_iteration, start_iteration, num_iteration, virtual_ensembles_count);
+  Boosting::PredictRange full_range;
+  full_range.start_iteration = 0;
+  full_range.num_iteration = endpoints.back();
+  const Boosting::TreeRangeView view = boosting_->RangeShape(full_range);
+  Boosting::OutputConversion conv;
+  conv.kind = Boosting::OutputConversion::kNone;
+  if (!raw_score) {
+    conv = boosting_->DescribeOutputConversion(full_range);
+  }
+  return Boosting::VirtualEnsembleOutputWidth(
+      predict_type, static_cast<int>(endpoints.size()), view.num_output, conv, raw_score);
+}
+
+void Booster::PredictVirtualEnsembleMat(const void* data, int data_type, int32_t nrow, int32_t ncol,
+                                        int is_row_major, int virtual_ensembles_count, int predict_type,
+                                        int start_iteration, int num_iteration, bool raw_score,
+                                        bool use_cuda, bool deterministic, const Config& config,
+                                        int64_t out_capacity, int64_t* out_len, int32_t* out_width,
+                                        double* out_result) const {
+  if (nrow < 0 || ncol < 0) {
+    Log::Fatal("FLC_BoosterPredictVirtualEnsembleForMat: negative shape (%d rows, %d columns)", nrow, ncol);
+  }
+  if (out_len == nullptr) {
+    Log::Fatal("FLC_BoosterPredictVirtualEnsembleForMat: out_len must be non-null");
+  }
+  if (nrow > 0 && out_result == nullptr) {
+    Log::Fatal("FLC_BoosterPredictVirtualEnsembleForMat: out_result must be non-null when nrow > 0");
+  }
+  if (predict_type != C_API_VIRTUAL_ENSEMBLE_MEMBERS &&
+      predict_type != C_API_VIRTUAL_ENSEMBLE_TOTAL_UNCERTAINTY) {
+    Log::Fatal("Invalid virtual ensemble predict_type: %d", predict_type);
+  }
+  CheckDensePredictInput(data_type, ncol);
+  SHARED_LOCK(mutex_);
+  CheckPredictInputCols(boosting_.get(), ncol, config.predict_disable_shape_check);
+  const Boosting::PredictRange all_range = boosting_->ResolvePredictRange(0, -1, false);
+  const std::vector<int> endpoints = Boosting::ComputeVirtualEnsembleEndpoints(
+      all_range.num_iteration, start_iteration, num_iteration, virtual_ensembles_count);
+  Boosting::PredictRange full_range;
+  full_range.start_iteration = 0;
+  full_range.num_iteration = endpoints.back();
+  const Boosting::TreeRangeView view = boosting_->RangeShape(full_range);
+  const int num_members = static_cast<int>(endpoints.size());
+  const int num_output = view.num_output;
+  const Boosting::OutputConversion full_conv = boosting_->DescribeOutputConversion(full_range);
+  if (raw_score && predict_type == C_API_VIRTUAL_ENSEMBLE_TOTAL_UNCERTAINTY &&
+      full_conv.average_divisor > 1) {
+    Log::Fatal("predict_virtual_ensemble with predict_type='total_uncertainty' and raw_score=True "
+               "is not supported for average_output models (e.g. Random Forests), because raw sums "
+               "scale linearly with each prefix's tree count. Use raw_score=False or predict_type='virt_ensembles'.");
+  }
+  Boosting::OutputConversion conv;
+  conv.kind = Boosting::OutputConversion::kNone;
+  if (!raw_score) {
+    conv = full_conv;
+  }
+  const int32_t width = Boosting::VirtualEnsembleOutputWidth(
+      predict_type, num_members, num_output, conv, raw_score);
+  if (out_width != nullptr) {
+    *out_width = width;
+  }
+  const int64_t required = static_cast<int64_t>(nrow) * static_cast<int64_t>(width);
+  if (out_capacity > 0 && out_capacity < required) {
+    Log::Fatal("FLC_BoosterPredictVirtualEnsembleForMat: out_capacity (%lld) < required (%lld)",
+               static_cast<long long>(out_capacity),   // NOLINT(runtime/int)
+               static_cast<long long>(required));      // NOLINT(runtime/int)
+  }
+  if (nrow == 0) {
+    *out_len = 0;
+    return;
+  }
+
+  if (use_cuda) {
+#ifdef USE_CUDA
+    if (data_type != C_API_DTYPE_FLOAT32 && data_type != C_API_DTYPE_FLOAT64) {
+      Log::Fatal("CUDA virtual ensemble prediction requires float32 or float64 input");
+    }
+    CUDAPredictRequest req;
+    req.data = data;
+    req.data_type = data_type;
+    req.num_row = nrow;
+    req.num_col = ncol;
+    req.row_stride = is_row_major ? ncol : 1;
+    req.col_stride = is_row_major ? 1 : nrow;
+    req.on_device = false;
+    req.predict_type = C_API_PREDICT_RAW_SCORE;
+    req.device_id = config.gpu_device_id;
+    req.deterministic = deterministic;
+    req.out = out_result;
+    CUDAPredictStats stats;
+    cuda_predictor_->PredictVirtualEnsemble(
+        boosting_.get(), endpoints, predict_type, raw_score, req, &stats);
+    int active_dev = -1;
+    if (cudaGetDevice(&active_dev) != cudaSuccess) {
+      cudaGetLastError();
+      active_dev = -1;
+    }
+    Falcata::CudaPredictorLoadedTracker::Instance().MarkLoaded(req.device_id, active_dev);
+    *out_len = static_cast<int64_t>(nrow) * static_cast<int64_t>(width);
+    return;
+#else
+    (void)deterministic;
+    Log::Fatal("CUDA virtual ensemble prediction requires a CUDA build of Falcata");
+#endif  // USE_CUDA
+  }
+
+  // CPU single-pass prefix evaluation: every tree in [0, endpoints.back()) walked once per row.
+  const int num_feature = view.num_feature;
+  const EmbeddedCatCTRPool* ctr_pool = boosting_->GetCatCTRPool();
+  const EmbeddedFeaturePool* fp_pool = boosting_->GetFeaturePool();
+  const EmbeddedObliquePool* oblique_pool = boosting_->GetObliquePool();
+  const bool has_embedded = (ctr_pool != nullptr || fp_pool != nullptr || oblique_pool != nullptr);
+  const bool need_sanitize = boosting_->NeedsZeroThresholdSanitize();
+  const Boosting::VirtualUncertaintyKind uq_kind =
+      Boosting::ResolveVirtualUncertaintyKind(conv, num_output, raw_score);
+  const PredictionEarlyStopInstance no_es = CreatePredictionEarlyStopInstance("none", PredictionEarlyStopConfig());
+  const int n_threads = OMP_NUM_THREADS();
+
+  OMP_INIT_EX();
+  #pragma omp parallel num_threads(n_threads)
+  {
+    std::vector<double> row_buf(static_cast<size_t>(std::max(num_feature, ncol)), 0.0);
+    std::vector<double> acc(static_cast<size_t>(num_output), 0.0);
+    std::vector<double> seg_delta(static_cast<size_t>(num_output), 0.0);
+    std::vector<double> member_preds(static_cast<size_t>(num_members) * static_cast<size_t>(num_output), 0.0);
+    #pragma omp for schedule(static)
+    for (int32_t i = 0; i < nrow; ++i) {
+      OMP_LOOP_EX_BEGIN();
+      if (has_embedded) {
+        FillDenseEmbeddedRowDouble(ctr_pool, fp_pool, oblique_pool, data, data_type,
+                                   nrow, ncol, is_row_major, i, need_sanitize, num_feature, row_buf.data());
+      } else {
+        const int copy_cols = std::min(ncol, num_feature);
+        if (copy_cols < num_feature) {
+          std::fill(row_buf.begin() + copy_cols, row_buf.begin() + num_feature, 0.0);
+        }
+        CopyDenseRawRowUnsanitized(data, data_type, nrow, ncol, is_row_major, i, copy_cols, row_buf.data());
+        if (need_sanitize) {
+          SanitizeDoubleRow(row_buf.data(), num_feature);
+        }
+      }
+      std::fill(acc.begin(), acc.end(), 0.0);
+      int prev_end = 0;
+      for (int m = 0; m < num_members; ++m) {
+        Boosting::PredictRange seg_range;
+        seg_range.start_iteration = prev_end;
+        seg_range.num_iteration = endpoints[static_cast<size_t>(m)] - prev_end;
+        boosting_->PredictRawInRange(row_buf.data(), seg_delta.data(), &no_es, seg_range);
+        double* dst_m = member_preds.data() + static_cast<size_t>(m) * static_cast<size_t>(num_output);
+        for (int c = 0; c < num_output; ++c) {
+          acc[static_cast<size_t>(c)] += seg_delta[static_cast<size_t>(c)];
+          dst_m[c] = acc[static_cast<size_t>(c)];
+        }
+        if (!raw_score) {
+          Boosting::PredictRange prefix_range;
+          prefix_range.start_iteration = 0;
+          prefix_range.num_iteration = endpoints[static_cast<size_t>(m)];
+          boosting_->ConvertRawToPrediction(dst_m, prefix_range);
+        }
+        prev_end = endpoints[static_cast<size_t>(m)];
+      }
+      double* out_row = out_result + static_cast<size_t>(i) * static_cast<size_t>(width);
+      if (predict_type == C_API_VIRTUAL_ENSEMBLE_MEMBERS) {
+        std::memcpy(out_row, member_preds.data(), static_cast<size_t>(width) * sizeof(double));
+      } else {
+        Boosting::AggregateVirtualEnsembleRow(member_preds.data(), num_members, num_output, uq_kind, out_row);
+      }
+      OMP_LOOP_EX_END();
+    }
+  }
+  OMP_THROW_EX();
+  *out_len = static_cast<int64_t>(nrow) * static_cast<int64_t>(width);
+}
+
 void Booster::PredictDenseRows(int start_iteration, int num_iteration, int predict_type,
                       const void** data, int data_type, int32_t nrow, int32_t ncol,
                       const Config& config, double* out_result, int64_t* out_len) const {
@@ -3867,6 +4051,54 @@ int FLC_BoosterPredictForMat(BoosterHandle handle,
   Booster* ref_booster = reinterpret_cast<Booster*>(handle);
   ref_booster->PredictDenseMat(start_iteration, num_iteration, predict_type, data, data_type,
                                nrow, ncol, is_row_major, config, out_result, out_len);
+  API_END();
+}
+
+int FLC_BoosterVirtualEnsembleOutputWidth(BoosterHandle handle,
+                                           int virtual_ensembles_count,
+                                           int predict_type,
+                                           int start_iteration,
+                                           int num_iteration,
+                                           int raw_score,
+                                           int32_t* out_width) {
+  API_BEGIN();
+  if (out_width == nullptr) {
+    Log::Fatal("FLC_BoosterVirtualEnsembleOutputWidth: out_width must be non-null");
+  }
+  Booster* ref_booster = reinterpret_cast<Booster*>(handle);
+  *out_width = ref_booster->VirtualEnsembleOutputWidth(
+      virtual_ensembles_count, predict_type, start_iteration, num_iteration, raw_score != 0);
+  API_END();
+}
+
+int FLC_BoosterPredictVirtualEnsembleForMat(BoosterHandle handle,
+                                             const void* data,
+                                             int data_type,
+                                             int32_t nrow,
+                                             int32_t ncol,
+                                             int is_row_major,
+                                             int virtual_ensembles_count,
+                                             int predict_type,
+                                             int start_iteration,
+                                             int num_iteration,
+                                             int raw_score,
+                                             int use_cuda,
+                                             int deterministic,
+                                             const char* parameter,
+                                             int64_t out_capacity,
+                                             int64_t* out_len,
+                                             int32_t* out_width,
+                                             double* out_result) {
+  API_BEGIN();
+  std::unique_ptr<Config> owned_config;
+  const Config& config = GetPredictionConfig(parameter, &owned_config);
+  OMP_SET_NUM_THREADS(config.num_threads);
+  Booster* ref_booster = reinterpret_cast<Booster*>(handle);
+  ref_booster->PredictVirtualEnsembleMat(
+      data, data_type, nrow, ncol, is_row_major,
+      virtual_ensembles_count, predict_type, start_iteration, num_iteration,
+      raw_score != 0, use_cuda != 0, deterministic != 0, config,
+      out_capacity, out_len, out_width, out_result);
   API_END();
 }
 

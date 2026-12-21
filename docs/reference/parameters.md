@@ -45,7 +45,7 @@ default = `train`, type = enum, options: `train`, `predict`, `convert_model`, `r
 
 #### objective
 
-default = `regression`, type = enum, options: `regression`, `regression_l1`, `huber`, `fair`, `poisson`, `quantile`, `mape`, `gamma`, `tweedie`, `survival_aft`, `survival_cox`, `binary`, `multiclass`, `multiclassova`, `cross_entropy`, `cross_entropy_lambda`, `lambdarank`, `rank_xendcg`, aliases: `objective_type`, `app`, `application`, `loss`
+default = `regression`, type = enum, options: `regression`, `regression_l1`, `huber`, `fair`, `poisson`, `quantile`, `mape`, `gamma`, `tweedie`, `survival_aft`, `survival_cox`, `rmse_with_uncertainty`, `binary`, `multiclass`, `multiclassova`, `cross_entropy`, `cross_entropy_lambda`, `lambdarank`, `rank_xendcg`, aliases: `objective_type`, `app`, `application`, `loss`
 
 - regression application
     - `regression`, L2 loss, aliases: `regression_l2`, `l2`, `mean_squared_error`, `mse`, `l2_root`, `root_mean_squared_error`, `rmse`
@@ -59,6 +59,7 @@ default = `regression`, type = enum, options: `regression`, `regression_l1`, `hu
     - `tweedie`, Tweedie regression with log-link. It might be useful, e.g., for modeling total loss in insurance, or for any target that might be [tweedie-distributed](https://en.wikipedia.org/wiki/Tweedie_distribution#Occurrence_and_applications)
     - `survival_aft`, Accelerated Failure Time survival regression with log-link (aliases: `survival:aft`, `aft`). Supports uncensored, right-, left-, and interval-censored targets via `label_upper_bound` or signed labels
     - `survival_cox`, Cox proportional hazards partial likelihood (aliases: `survival:cox`, `cox`) with Breslow ties and signed survival labels (`>0` event, `<0` right-censored)
+    - `rmse_with_uncertainty`, Gaussian negative log-likelihood regression predicting both mean and aleatoric variance `[mean, variance]` with natural-gradient Hessians (aliases: `rmsewithuncertainty`, `gaussian_nll`); pairs with SGLB (`langevin=true`) and `predict_virtual_ensemble` for data/knowledge uncertainty decomposition
 - binary classification application
     - `binary`, binary [log loss](https://en.wikipedia.org/wiki/Cross_entropy) classification (or logistic regression)
     - requires labels in {0, 1}; see `cross-entropy` application for general probability labels in [0, 1]
@@ -1374,6 +1375,7 @@ default = `""`, type = multi-enum, aliases: `metrics`, `metric_types`
     - `aft_nll`, negative log-likelihood for **survival_aft** regression (aliases: `aft-nloglik`, `aft_nloglik`)
     - `cox_nll`, Breslow negative partial log-likelihood for **survival_cox** (aliases: `cox-nloglik`, `cox_nloglik`)
     - `c_index`, Harrell's concordance index for survival models (aliases: `concordance_index`, `harrell_c`)
+    - `rmse_with_uncertainty`, Gaussian negative log-likelihood for `rmse_with_uncertainty` regression (aliases: `rmsewithuncertainty`, `gaussian_nll`)
     - `ndcg`, [NDCG](https://en.wikipedia.org/wiki/Discounted_cumulative_gain#Normalized_DCG), aliases: `lambdarank`, `rank_xendcg`, `xendcg`, `xe_ndcg`, `xe_ndcg_mart`, `xendcg_mart`
     - `map`, [MAP](https://makarandtapaswi.wordpress.com/2012/07/02/intuition-behind-average-precision-and-map/), aliases: `mean_average_precision`
     - `auc`, [AUC](https://en.wikipedia.org/wiki/Receiver_operating_characteristic#Area_under_the_curve)

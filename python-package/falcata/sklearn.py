@@ -1453,6 +1453,50 @@ class FalcataModel(_FalcataModelBase):
         X_SHAP_values_shape="array-like of shape = [n_samples, n_features + 1] or shape = [n_samples, (n_features + 1) * n_classes] or list with n_classes length of such objects",
     )
 
+    def predict_virtual_ensemble(
+        self,
+        X: _FALCATA_ScikitMatrixLike,
+        virtual_ensembles_count: int = 10,
+        predict_type: str = "total_uncertainty",
+        start_iteration: int = 0,
+        num_iteration: Optional[int] = None,
+        raw_score: bool = False,
+        validate_features: bool = False,
+        device: Optional[str] = None,
+        deterministic: Optional[bool] = None,
+        **kwargs: Any,
+    ) -> np.ndarray:
+        """Predict virtual ensemble members or epistemic/aleatoric uncertainty in a single pass.
+
+        Delegates to :meth:`falcata.Booster.predict_virtual_ensemble`.
+        """
+        if not self.__sklearn_is_fitted__():
+            raise FalcataNotFittedError("Estimator not fitted, call fit before exploiting the model.")
+        predict_params = self._get_base_predict_params()
+        if kwargs:
+            for alias in _ConfigAliases.get_by_alias(*kwargs.keys()):
+                predict_params.pop(alias, None)
+            predict_params.update(kwargs)
+        # Prevent keyword collisions with explicit arguments of Booster.predict_virtual_ensemble.
+        for alias in _ConfigAliases.get("device_type", "deterministic"):
+            predict_params.pop(alias, None)
+        predict_params.pop("device", None)
+        predict_params.pop("deterministic", None)
+        predict_params = _choose_param_value("num_threads", predict_params, self.n_jobs)
+        predict_params["num_threads"] = self._process_n_jobs(predict_params["num_threads"])
+        return self._Booster.predict_virtual_ensemble(  # type: ignore[union-attr]
+            X,
+            virtual_ensembles_count=virtual_ensembles_count,
+            predict_type=predict_type,
+            start_iteration=start_iteration,
+            num_iteration=num_iteration,
+            raw_score=raw_score,
+            validate_features=validate_features,
+            device=device,
+            deterministic=deterministic,
+            **predict_params,
+        )
+
     @property
     def n_features_(self) -> int:
         """:obj:`int`: The number of features of fitted model."""

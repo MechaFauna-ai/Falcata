@@ -251,6 +251,21 @@ struct EarlyStopPlan {
 void LaunchConvertOutputKernel(double* out, int64_t num_row, int num_output,
                                const Boosting::OutputConversion& conv, cudaStream_t stream);
 
+/*! \brief in-place cumulative prefix sum over K virtual ensemble segments stored as [K][num_row][num_output] */
+void LaunchVirtualEnsemblePrefixSumKernel(double* segments, int64_t num_row, int num_members,
+                                          int num_output, cudaStream_t stream);
+
+/*! \brief transpose virtual ensemble members from [K][num_row][num_output] to [num_row][K][num_output] */
+void LaunchVirtualEnsembleTransposeKernel(const double* members_kmc, double* out_rmc,
+                                          int64_t num_row, int num_members, int num_output,
+                                          cudaStream_t stream);
+
+/*! \brief reduce virtual ensemble members [K][num_row][num_output] into [num_row][out_width] uncertainty summary */
+void LaunchVirtualEnsembleUncertaintyKernel(const double* members_kmc, double* out,
+                                            int64_t num_row, int num_members, int num_output,
+                                            Boosting::VirtualUncertaintyKind kind,
+                                            cudaStream_t stream);
+
 /*! \brief launchers (cuda_predictor*.cu); out is row-major [num_row][num_output] doubles */
 template <typename TIn, typename TThr>
 void LaunchPredictRawKernel(const DeviceForestView<TThr>& forest, const DeviceRows<TIn>& rows, int tree_begin,
@@ -408,6 +423,9 @@ class CUDAPredictor {
   ~CUDAPredictor();
   void Predict(const Boosting* boosting, const Boosting::PredictRange& range, const CUDAPredictRequest& request,
                CUDAPredictStats* stats);
+  void PredictVirtualEnsemble(const Boosting* boosting, const std::vector<int>& endpoints,
+                              int ve_predict_type, bool raw_score,
+                              const CUDAPredictRequest& request, CUDAPredictStats* stats);
   void Invalidate();
   /*!
    * \brief whether a packed copy of the model is kept for `device_id` (-1: the current device), in any layout; false

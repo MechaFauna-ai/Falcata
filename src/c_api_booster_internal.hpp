@@ -195,6 +195,16 @@ class Booster {
                        const void* data, int data_type, int32_t nrow, int32_t ncol, int is_row_major,
                        const Config& config, double* out_result, int64_t* out_len) const;
 
+  int32_t VirtualEnsembleOutputWidth(int virtual_ensembles_count, int predict_type,
+                                     int start_iteration, int num_iteration, bool raw_score) const;
+
+  void PredictVirtualEnsembleMat(const void* data, int data_type, int32_t nrow, int32_t ncol,
+                                 int is_row_major, int virtual_ensembles_count, int predict_type,
+                                 int start_iteration, int num_iteration, bool raw_score,
+                                 bool use_cuda, bool deterministic, const Config& config,
+                                 int64_t out_capacity, int64_t* out_len, int32_t* out_width,
+                                 double* out_result) const;
+
   void PredictDenseRows(int start_iteration, int num_iteration, int predict_type,
                         const void** data, int data_type, int32_t nrow, int32_t ncol,
                         const Config& config, double* out_result, int64_t* out_len) const;

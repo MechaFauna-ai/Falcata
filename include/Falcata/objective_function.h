@@ -107,14 +107,15 @@ class ObjectiveFunction {
   *        and fall back to ConvertOutput on the host.
   */
   enum class OutputTransformKind : int {
-    kNone = 0,       // identity (raw score is the prediction)
-    kSigmoid = 1,    // 1.0 / (1.0 + exp(-param * x))
-    kSoftmax = 2,    // row-wise softmax over num_output classes
-    kExp = 3,        // exp(x)
-    kRegSqrt = 4,    // Sign(x) * x * x
-    kSoftplus = 5,   // max(x, 0.0) + log1p(exp(-fabs(x)))
-    kNormalize = 6,  // row-wise max(x, 0.0) / sum_j max(x_j, 0.0), uniform 1/K if sum <= 0
-    kHostOnly = 7,   // custom or unsupported on device: fall back to host ConvertOutput
+    kNone = 0,          // identity (raw score is the prediction)
+    kSigmoid = 1,       // 1.0 / (1.0 + exp(-param * x))
+    kSoftmax = 2,       // row-wise softmax over num_output classes
+    kExp = 3,           // exp(x)
+    kRegSqrt = 4,       // Sign(x) * x * x
+    kSoftplus = 5,      // max(x, 0.0) + log1p(exp(-fabs(x)))
+    kNormalize = 6,     // row-wise max(x, 0.0) / sum_j max(x_j, 0.0), uniform 1/K if sum <= 0
+    kMeanVariance = 7,  // 2-output [mu, log_std] -> [mu, exp(2 * clamp(log_std))]
+    kHostOnly = 8,      // custom or unsupported on device: fall back to host ConvertOutput
   };
 
   struct OutputTransform {
