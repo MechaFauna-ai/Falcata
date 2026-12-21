@@ -263,7 +263,7 @@ def test_multigpu_reset_parameter_raises_and_stays_usable(boosting):
 
 
 @pytest.mark.skipif(os.environ.get("TASK") != "cuda", reason="CUDA multi-GPU edge tests require TASK=cuda")
-def test_multigpu_empty_bag_and_renew_output_guards():
+def test_multigpu_empty_bag_and_renew_output_guards(capfd):
     """Verify ultra-low bagging_fraction (empty local bag) is safe and renew-output RF/DART is guarded."""
     rng = np.random.default_rng(77)
     X = rng.normal(size=(32, 4)).astype(np.float32)
@@ -291,21 +291,50 @@ def test_multigpu_empty_bag_and_renew_output_guards():
         )
         assert np.all(np.isfinite(m.predict(X)))
 
-    # Objectives requiring leaf-output renewal (e.g. regression_l1) fail loudly on multi-GPU RF/DART.
+    # Renewal remains supported on a single GPU for both RF and DART.
     for boosting, extra in [
         ("rf", {"bagging_fraction": 0.8, "bagging_freq": 1}),
         ("dart", {}),
     ]:
-        with pytest.raises(flc.basic.FalcataError, match="does not support objectives requiring leaf output renewal"):
-            flc.train(
+        model = flc.train(
+            {
+                "device_type": "cuda",
+                "num_gpu": 1,
+                "boosting": boosting,
+                "objective": "regression_l1",
+                "verbose": -1,
+                **extra,
+            },
+            ds,
+            num_boost_round=2,
+        )
+        assert np.all(np.isfinite(model.predict(X)))
+
+    # A two-GPU request can fall back when NCCL is unavailable. In that case RF/DART
+    # correctly use the single-GPU renewal path; the unsupported-path error applies
+    # only when NCCL actually selects multi-GPU training.
+    for boosting, extra in [
+        ("rf", {"bagging_fraction": 0.8, "bagging_freq": 1}),
+        ("dart", {}),
+    ]:
+        try:
+            model = flc.train(
                 {
                     "device_type": "cuda",
                     "num_gpu": 2,
                     "boosting": boosting,
                     "objective": "regression_l1",
-                    "verbose": -1,
+                    "verbose": 1,
                     **extra,
                 },
                 ds,
                 num_boost_round=2,
             )
+        except flc.basic.FalcataError as exc:
+            error = exc
+        else:
+            error = None
+            assert "Falling back to a single GPU." in capfd.readouterr().out
+            assert np.all(np.isfinite(model.predict(X)))
+        if error is not None:
+            assert "does not support objectives requiring leaf output renewal" in str(error)
