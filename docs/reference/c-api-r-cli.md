@@ -61,15 +61,17 @@ Most C API functions return `0` on success and `-1` on failure; call `FLC_GetLas
 
 ### Batched Ensembles, AutoML Selection & Imbalanced Learning
 
-- **Batched training**: `FLC_EnsembleTrainCUDA`, `FLC_EnsembleTrainCUDAEx`, `FLC_EnsembleTrainCUDAEx2`, `FLC_EnsembleTrainCPU`, `FLC_EnsembleTrainCPUEx`, `FLC_EnsembleClassifyOverride`, `FLC_EnsembleClassifyOverrides`
-- **Family catalogs & merging**: `FLC_EnsembleDiverseFamilies`, `FLC_EnsembleImbalancedFamilies`, `FLC_EnsembleMergeBoosters`, `FLC_EnsembleMergeBoostersWithIntercept`, `FLC_EnsembleSelectAndMerge`, `FLC_EnsembleAggregatePredictions`
-- **Convex & greedy selectors & thresholding**: `FLC_FitNonNegativeRidge`, `FLC_FitNonNegativeLogistic`, `FLC_FitCaruanaGreedy`, `FLC_SelectEnsembleWeightsCV`, `FLC_OptimizeBinaryThreshold`
+- **Batched training**: `FLC_EnsembleTrainCUDA`, `FLC_EnsembleTrainCUDAEx`, `FLC_EnsembleTrainCUDAEx2`, `FLC_EnsembleTrainCPU`, `FLC_EnsembleTrainCPUEx`, `FLC_EnsembleTrainFoldMembers`, `FLC_EnsembleClassifyOverride`, `FLC_EnsembleClassifyOverrides`
+- **Family catalogs, adaptive defaults & successive halving**: `FLC_EnsembleDiverseFamilies`, `FLC_EnsembleDiverseFamiliesEx`, `FLC_EnsembleDiverseFamiliesAdaptive`, `FLC_EnsembleImbalancedFamilies`, `FLC_EnsembleLinearFamilies`, `FLC_EnsembleSparseFeatureMask`, `FLC_EnsembleSparsePrunedFamilies`, `FLC_EnsembleAutoMaxBin`, `FLC_EnsembleAutoNFold`, `FLC_EnsembleAutoNRepeats`, `FLC_EnsembleRepeatedFoldIds`, `FLC_EnsembleScoreStage1OOF`, `FLC_EnsembleSelectDiverseTopK`, `FLC_RegressionTargetProfile`, `FLC_EnsembleSkewedRegressionFamilies`, `FLC_ComputeDuanSmearing`
+- **Merging & aggregation**: `FLC_EnsembleMergeBoosters`, `FLC_EnsembleMergeBoostersWithIntercept`, `FLC_EnsembleMergeBoostersWithClassIntercepts`, `FLC_EnsembleSelectAndMerge`, `FLC_EnsembleAggregatePredictions`
+- **Convex, greedy, multiclass & kernel selectors**: `FLC_FitNonNegativeRidge`, `FLC_FitNonNegativeLogistic`, `FLC_FitCaruanaGreedy`, `FLC_SelectEnsembleWeightsCV`, `FLC_SelectMulticlassEnsembleWeightsCV`, `FLC_FitMulticlassTemperatureCV`, `FLC_SelectMulticlassEnsembleWeightsCVCalibrated`, `FLC_OptimizeBinaryThreshold`, `FLC_RFFKernelFitCV`, `FLC_RFFKernelPredict`
 - **Imbalanced learning & `row_mult`**: `FLC_EnsembleImbalanceProfile`, `FLC_BuildRowMult`, `FLC_ComposeRowMult`, `FLC_FindTomekLinks`, `FLC_FindTomekLinksCV`, `FLC_RecalibratePrior`
 
-### Embedded Feature Pools (`ObliquePool` & `CatCTRPool`)
+### Embedded Feature Pools (`ObliquePool`, `CatCTRPool` & `FeaturePool`)
 
-- **Oblique projections & missingness summaries**: `FLC_ObliquePoolFit`, `FLC_ObliquePoolFitSupervised`, `FLC_ObliquePoolFitFree`, `FLC_ObliqueTransform`, `FLC_ObliqueTransformCUDA`, `FLC_ComputeMissingSummary`, `FLC_BoosterSetObliquePool`, `FLC_BoosterSetObliquePoolEx`, `FLC_BoosterClearObliquePool`, `FLC_BoosterHasObliquePool`
-- **CatBoost-style CTR pools**: `FLC_CatCTRFitTransform`, `FLC_CatCTRTransform`, `FLC_CatCTRPoolGetInfo`, `FLC_CatCTRPoolFree`, `FLC_CatCTRPoolToString`, `FLC_CatCTRPoolFromString`, `FLC_BoosterSetCatCTRPool`, `FLC_BoosterHasCatCTRPool`
+- **Oblique projections, RankGauss & missingness summaries**: `FLC_ObliquePoolFit`, `FLC_ObliquePoolFitSupervised`, `FLC_ObliquePoolFitFree`, `FLC_ObliquePoolFitRankGauss`, `FLC_ObliquePoolFitRankGaussFree`, `FLC_ObliqueTransform`, `FLC_ObliqueTransformRankGauss`, `FLC_ObliqueTransformCUDA`, `FLC_ObliqueTransformCUDARankGauss`, `FLC_ComputeMissingSummary`, `FLC_BoosterSetObliquePool`, `FLC_BoosterSetObliquePoolEx`, `FLC_BoosterSetObliquePoolV2`, `FLC_BoosterClearObliquePool`, `FLC_BoosterHasObliquePool`
+- **CatBoost-style CTR pools (binary, regression, multiclass & v3 RSFC)**: `FLC_CatCTRFitTransform`, `FLC_CatCTRFitTransformMulticlass`, `FLC_CatCTRFitTransformV3`, `FLC_CatCTRTransform`, `FLC_CatCTRPoolGetInfo`, `FLC_CatCTRPoolGetNumTargets`, `FLC_CatCTRPoolGetNumRSFCSpecs`, `FLC_CatCTRPoolFree`, `FLC_CatCTRPoolToString`, `FLC_CatCTRPoolFromString`, `FLC_BoosterSetCatCTRPool`, `FLC_BoosterHasCatCTRPool`
+- **Native Feature Engineering Pool (`FeaturePool` v2)**: `FLC_FeaturePoolFitTransform`, `FLC_FeaturePoolTransform`, `FLC_FeaturePoolGetInfo`, `FLC_FeaturePoolFree`, `FLC_FeaturePoolToString`, `FLC_FeaturePoolFromString`, `FLC_BoosterSetFeaturePool`, `FLC_BoosterHasFeaturePool`
 
 ### Isolation Forest
 

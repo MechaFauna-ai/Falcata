@@ -11,9 +11,9 @@ import falcata as flc
 
 # Binary classification (imbalance="auto", cat_ctr="auto", include_oblique=True by default)
 ens = flc.DiverseEnsemble(
-    task="binary",          # "binary" or "regression"
-    preset="standard",      # "fast" | "standard" | "automl"
-    nfold=5,
+    task="binary",          # "binary" | "regression" | "multiclass"
+    preset="standard",      # "fast" | "standard" | "automl" | "max" ("tabarena")
+    nfold="auto",
     num_boost_round=500,
     early_stopping_rounds=50,
     selector="nn_logistic", # default; auto-switches to "nn_ridge" when task="regression"
@@ -77,10 +77,10 @@ The built-in family catalogs live in the C++ core (`FLC_EnsembleDiverseFamilies`
 
 | Preset | Standard Zoo (`default_diverse_specs`) | Imbalanced Add-On (`imbalanced_diverse_specs`, binary only) | Best For |
 | --- | --- | --- | --- |
-| `"fast"` | ~8 families | +5 families | Quick iteration and tight training budgets (15–45 s on a single GPU). |
-| `"standard"` *(default)* | ~14 families | +13 families | Strong default accuracy/latency balance across most tabular datasets. |
-| `"automl"` | ~24 families | +17 families | Maximum pure-tree structural diversity for AutoML-grade quality. |
-| `"max"` / `"tabarena"` | 20–45+ screened -> top 18 diverse champions | +21 screened | Maximum TabArena / AutoML accuracy via 2-stage GPU batched successive halving (`FLC_EnsembleScoreStage1OOF` + `FLC_EnsembleSelectDiverseTopK`), enabling `rff_kernel="auto"` and `meta_learner="auto"` when `compression=None`, plus small-N 2-seed `seed_bagging` (`N <= 2,000`). |
+| `"fast"` | 8 families (binary default) | +5 families | Quick iteration and tight training budgets (15–45 s on a single GPU). |
+| `"standard"` *(default)* | 18 families (binary default) | +13 families | Strong default accuracy/latency balance across most tabular datasets. |
+| `"automl"` | 28 families (binary default) | +17 families | Maximum pure-tree structural diversity for AutoML-grade quality. |
+| `"max"` / `"tabarena"` | 24–42+ screened -> up to 18 diverse champions | +21 screened | Maximum TabArena / AutoML accuracy via 2-stage GPU batched successive halving (`FLC_EnsembleScoreStage1OOF` + `FLC_EnsembleSelectDiverseTopK`), enabling `rff_kernel="auto"` (binary/regression) and `meta_learner="auto"` when `compression=None`, plus small-N 2-seed `seed_bagging` (`N <= 2,000`). |
 
 ### Two-Stage GPU Batched Successive Halving (`preset="max"` / `"tabarena"`)
 
@@ -101,20 +101,20 @@ ens = flc.DiverseEnsemble(
 print(ens.stage1_n_candidates_, "->", ens.stage2_n_promoted_, "promoted")
 ```
 
-Set `successive_halving=False` to train every `"max"` family directly at full budget; to guarantee pure-tree single-`Booster` export via `to_booster()`, use a raw-space selector and set `rff_kernel=False, meta_learner="linear"` (plus `include_linear_trees=False, skewed_target=False` on regression).
+Set `successive_halving=False` to train every `"max"` family directly at full budget; to guarantee pure-tree single-`Booster` export via `to_booster()`, use a raw-space selector and set `include_linear_trees=False, skewed_target=False, rff_kernel=False, meta_learner="linear"`.
 
 The zoo spans genuinely distinct tree inductive biases natively inside Falcata:
 
 - **Small-N adaptive leaf & round scaling (`small_n_scaling=True`) & repeated CV (`n_repeats=1`)**:
   - When the training fold has fewer than `5,000` rows, the C++ catalog (`FLC_EnsembleDiverseFamiliesAdaptive`) automatically scales `min_data_in_leaf` down proportionally (respecting minority-class caps on classification tasks), sets `min_sum_hessian_in_leaf=1e-4` when unset, raises default 500-round GBDT budgets to `1,000`, and appends a fine-leaf `gbdt_small_n_fine` family. Set `small_n_scaling=False` to disable.
-  - Optional repeated CV bagging is controlled by `n_repeats` (default `1`; pass `"auto"` to query C++ `FLC_EnsembleAutoNRepeats` — `3` repeats on `standard`/`automl` for `N <= 1,000`, `2` for `1,000 < N <= 3,000`, `1` on `fast`, `N > 3,000`, or when explicit `fold_ids` are supplied — or pass an integer in `[1, 100]`). When `n_repeats > 1`, `fold_ids` is not pinned, and no fold-OOF encoders (`CatCTRPool` or `FeaturePool` group-by) are active, C++ `FLC_EnsembleRepeatedFoldIds` generates `R` distinct stratified/shuffled splits (`repeated_cv_mode_ == "true_repeated"`), averages OOF predictions across repeats (with per-repeat Duan smearing for `log1p` and the L2 residual stacker CV gate disabled), and merges all `R * K` fold boosters per surviving raw-space additive family into one native `Booster` (while `log1p` and `linear_tree` keep their standard hybrid prediction paths, preserving per-repeat `log1p` smearing parity). When explicit `fold_ids` are supplied with `n_repeats >= 2` or fold-OOF encoders are active, repeats run multi-seed bagging on the shared folds (`repeated_cv_mode_ == "seed_bagging"`). Note that training cost, model size, and inference cost scale proportionally with `R`, and supervised global feature screening (`FeaturePool` interactions, `CatCTR` pair ranking) remains conditional on the full training labels.
+  - Optional repeated CV bagging is controlled by `n_repeats` (default `None`, which resolves to `"auto"` on `"max"`/`"tabarena"` and `1` on other presets; pass `"auto"` to query C++ `FLC_EnsembleAutoNRepeats` — `3` repeats on `standard`/`automl` for `N <= 1,000`, `2` for `1,000 < N <= 3,000`, `2` on `max`/`tabarena` for `N <= 2,000` using `seed_bagging`, and `1` on `fast`, larger `N`, or when explicit `fold_ids` are supplied — or pass an integer in `[1, 100]`). When `n_repeats > 1`, `fold_ids` is not pinned, and no fold-OOF encoders (`CatCTRPool` or `FeaturePool` group-by) are active, C++ `FLC_EnsembleRepeatedFoldIds` generates `R` distinct stratified/shuffled splits (`repeated_cv_mode_ == "true_repeated"`), averages OOF predictions across repeats (with per-repeat Duan smearing for `log1p` and the L2 residual stacker CV gate disabled), and merges all `R * K` fold boosters per surviving raw-space additive family into one native `Booster` (while `log1p` and `linear_tree` keep their standard hybrid prediction paths, preserving per-repeat `log1p` smearing parity). When explicit `fold_ids` are supplied with `n_repeats >= 2` or fold-OOF encoders are active, repeats run multi-seed bagging on the shared folds (`repeated_cv_mode_ == "seed_bagging"`). Note that training cost, model size, and inference cost scale proportionally with `R`, and supervised global feature screening (`FeaturePool` interactions, `CatCTR` pair ranking) remains conditional on the full training labels.
 - **Family-masked sparse & constant feature pruning (`sparse_pruning="auto"`, `sparse_missing_threshold=0.95`)**:
   - C++ (`FLC_EnsembleSparseFeatureMask`) scans the constructed `Dataset` in one OpenMP pass to detect constant/trivial columns (including constant columns inside Dataset subsets) and columns whose missing rate is `>= sparse_missing_threshold` (supporting both `MissingType::NaN`—where categorical bin 0 counts missing and rare unbinned categories—and `MissingType::Zero` when `zero_as_missing=True`), always preserving at least `min_keep_features` columns.
   - When `sparse_pruning="auto"` detects `>= 15%` active ultra-sparse/constant raw columns (at least 2 active columns newly pruned) — or `sparse_pruning=True` with at least 1 newly pruned active column — C++ (`FLC_EnsembleSparsePrunedFamilies`) appends family-masked sparse-pruned GBDT candidates (`gbdt_sparse_pruned`, plus `gbdt_imb_sparse_reg` when binary imbalance handling is active). All other families keep the full feature set so rare-indicator columns are never lost, and the OOF selector keeps or prunes the sparse-masked families automatically. Inspect `ens.sparse_pruning_applied_`, `ens.sparse_features_pruned_`, and `ens.sparse_pruned_ratio_`, or mark any custom `ModelSpec(sparse_pruned=True)`.
 - **Regression convergence & adaptive binning (`auto_max_bin=True`, `nfold="auto"`)**:
   - In `standard` and `automl` presets on `task="regression"`, the C++ catalog appends fine continuous regression families (`gbdt_fine_deep` and `gbdt_lr015_reg`) and expands the default 500-round GBDT ceiling to `2,500–3,000` rounds (`1,000` for oblivious trees) with early stopping (`60–80` patience) whenever `num_boost_round == 500` and `early_stopping_rounds > 0`. Explicit non-default `num_boost_round` budgets or `early_stopping_rounds=0` disable the GBDT round expansion (while RF/DART/oblivious keep their family-specific defaults), and an explicit `min_sum_hessian_in_leaf` in `base_params` always overrides catalog defaults.
   - When `auto_max_bin=True` (default) and `max_bin` is not pinned in `base_params`, C++ (`FLC_EnsembleAutoMaxBin`) automatically selects `max_bin=1023` for compact tables (`1 <= F <= 24`, `1,000 <= N <= 200,000`), `max_bin=511` for medium-width tables (`1 <= F <= 96`, `2,000 <= N <= 200,000`) on CPU, and keeps `255` on CUDA/GPU to remain on the 8-bit batched GPU histogram fast path. Inspect `ens.auto_max_bin_` after `fit()`.
-  - Passing `nfold="auto"` queries C++ (`FLC_EnsembleAutoNFold`) to select 8-fold CV on `standard`/`automl` presets when `40 <= N <= 250,000` (and every observed class has at least 8 samples) for lower ensemble variance and 87.5% training coverage per fold, falling back to 5-fold (clamped by `min_class_count` and `n_rows`) on `fast` or large datasets. Inspect `ens.nfold_` after `fit()`.
+  - Passing `nfold="auto"` queries C++ (`FLC_EnsembleAutoNFold`) to select 8-fold CV on `standard`/`automl`/`max`/`tabarena` presets when `40 <= N <= 250,000` (and every observed class has at least 8 samples) for lower ensemble variance and 87.5% training coverage per fold, falling back to 5-fold (clamped by `min_class_count` and `n_rows`) on `fast` or large datasets. Inspect `ens.nfold_` after `fit()`.
 - **Skewed-target regression families (`skewed_target="auto"`)**:
   - Controlled by `skewed_target="auto"` (default for `task="regression"`), `True`, or `False`. C++ (`FLC_RegressionTargetProfile`) profiles target skewness and non-negativity in one pass (`ens.target_skewness_`).
   - When `|skewness| > 1.5` (`n_rows >= 30`), C++ (`FLC_EnsembleSkewedRegressionFamilies`) appends a robust `gbdt_huber` (`objective="huber"`) family trained on the shared `Dataset` via `FLC_EnsembleTrainFoldMembers` and merged directly into the single flat `Booster`.
@@ -189,7 +189,7 @@ All families across all $K$ folds execute together in a single shared-`Dataset` 
    - **Binary-cardinality categorical promotion (`promote_binary_cats=True`)**: unordered 2-level pandas `category` columns (declared category count `== 2`) and explicit NumPy/integer categorical columns whose finite values are strictly in `{0, 1}` (no negative missing sentinels) are promoted to numeric `0/1` features for `ObliquePool`, `linear_tree`, and tree binning. On pure-binary or wide (`> 12` categoricals) tables they are excluded from `CatCTRPool` so 2-level indicators do not add noisy 1-way CTR or crowd out multi-level pair slots, while compact mixed tables keep them in `CatCTRPool` for 2-way interactions. For pandas DataFrames, `Booster.pandas_categorical` retains every `category` column's exact vocabulary (and missing/unseen levels map to `NaN`) so `to_booster().predict(X_test)` remains invariant to category ordering. Inspect `ens.promoted_binary_cat_indices_` or set `promote_binary_cats=False` to disable.
 2. **Native C++/CUDA embedded `FeaturePool` v2 ("Falcata-Prep", `feature_interactions="auto"`, `groupby_aggs="auto"`)**:
    - Runs natively in C++ between `CatCTRPool` and `ObliquePool` (`raw -> CatCTRPool -> FeaturePool -> ObliquePool -> Trees`) and embeds directly inside `to_booster()` via `Booster.set_feature_pool()` (persisted in both text and `.falb` models with backward-compatible v1/v2 parsing and evaluated on CPU and CUDA without external sidecars).
-   - **Non-linear pairwise numeric interactions (`feature_interactions`)**: screens the top `16` continuous numeric columns using `max(linear |r|/ANOVA, 2-fold out-of-sample 16-bin histogram split-gain)` (using binary logloss reduction on `{0, 1}` targets, MSE variance reduction on regression, and Brier reduction on multiclass up to `1024` classes) on float32-canonicalized candidate values, and retains up to `24` (`standard`/`automl`) or `16` (other presets) pairwise operations across `a - b`, `a + b`, `a * b`, safe ratio `a / (|b| + 1e-3)`, signed ratio `a / (b + (b < 0 ? -1e-3 : 1e-3))`, bounded normalized diff `(a - b) / (|a| + |b| + 1e-3)`, and `signed_log1p(a) - signed_log1p(b)` (clamped to `[-1e15, 1e15]` with `NaN` propagation) that improve signal over their stronger constituent by at least `max(0.02, 0.5 / sqrt(n_rows))` in `"auto"` mode.
+   - **Non-linear pairwise numeric interactions (`feature_interactions`)**: screens the top `16` continuous numeric columns using `max(linear |r|/ANOVA, 2-fold out-of-sample 16-bin histogram split-gain)` (using binary logloss reduction on `{0, 1}` targets, MSE variance reduction on regression, and Brier reduction on multiclass up to `1024` classes) on float32-canonicalized candidate values, and retains up to `24` (`standard`/`automl`/`max`/`tabarena`) or `16` (`fast`) pairwise operations across `a - b`, `a + b`, `a * b`, safe ratio `a / (|b| + 1e-3)`, signed ratio `a / (b + (b < 0 ? -1e-3 : 1e-3))`, bounded normalized diff `(a - b) / (|a| + |b| + 1e-3)`, and `signed_log1p(a) - signed_log1p(b)` (clamped to `[-1e15, 1e15]` with `NaN` propagation) that improve signal over their stronger constituent by at least `max(0.02, 0.5 / sqrt(n_rows))` in `"auto"` mode.
    - **Empirical-Bayes relative group-by aggregations & pseudo-categorical quantile binning (`groupby_aggs`)**: ranks `(cat_col, num_col)` pairs using strictly target-independent candidate shortlists and unsupervised between-group variance `R^2` (`0.02 <= R^2 <= 0.98`, or `0.08 <= R^2 <= 0.96` for pseudo-categoricals), automatically synthesizing up to `3` equal-frequency 8-bin quantile pseudo-categorical keys on compact all-numeric tables (`n_rows >= 1500`, `3 <= n_num <= 32` in `"auto"` mode; `n_rows >= 100` and up to `64` numeric columns when calling `FeaturePool` directly, with fold-complement quantile edges during CV training). Emits `5` relative features per surviving pair — shrunk `mean`, `std`, `z_score`, `x - mean`, and `x / (|mean| + std + 1e-3)` (`prior = 5.0`) — computed out-of-fold during CV training (or leave-one-out when `fold_ids` is omitted) and evaluated from compact sorted CSR lookup tables at inference. Unseen numeric category codes fall back to the global mean/std; for pandas `category` columns, unseen labels map to `NaN` (missing category key `0`), matching the trained missing-category group if missing values were present during training or the global mean/std otherwise.
    - Automatically activated in `"auto"` mode for dense preset/AutoML ensembles (`specs=None`, non-SciPy-sparse inputs, `n_rows >= 100`, `n_raw_features <= 250`, `num_class <= 1024`). If no candidate pair passes the signal threshold during training-time screening, no `FeaturePool` is attached (`ens.feature_pool_applied_ == False`) and inference incurs zero overhead. When supplying custom `specs=[...]`, pass `feature_interactions=True` and/or `groupby_aggs=True` explicitly to enable; pass `False` to disable.
 3. **Multi-scale, supervised ridge & RankGauss `ObliquePool` v2**:
@@ -265,17 +265,17 @@ You can also call `flc.optimize_binary_threshold(scores, y, metric="f1", beta=1.
 
 ## Pure-Tree L2 Residual Stacking (`meta_learner`)
 
-By default (`meta_learner="linear"`), `DiverseEnsemble` folds all selected family weights and the selector intercept into one flat native `Booster`, keeping single-model export (`to_booster()`) and compression available.
+On `"fast"`, `"standard"`, and `"automl"` presets (or whenever `compression` is set), `meta_learner` defaults to `"linear"`, folding all selected pure-tree family weights and the selector intercept into one flat native `Booster`. On `"max"` / `"tabarena"` with `compression=None`, `meta_learner` defaults to `"auto"`.
 
-To allow an optional pure-tree second-level residual GBDT stacker over the surviving Level-1 family margins (plus summary statistics `z_l1`, `std`, `min`, `max`, `spread`, and up to 12 top raw numeric features by L1 gain importance), set `meta_learner`:
+To control the optional pure-tree second-level residual GBDT stacker over the surviving Level-1 family margins (plus summary statistics `z_l1`, `std`, `min`, `max`, `spread`, and up to 12 top raw numeric features by L1 gain importance), set `meta_learner`:
 
 | `meta_learner` | Behavior |
 | --- | --- |
-| `"linear"` *(default)* | Linear margin/probability combination only; always exportable via `to_booster()` (for raw-space selectors) and compatible with `compression=...`. |
-| `"auto"` | Fits a CV-clean shallow residual GBDT (`max_depth=3`, `num_leaves=7`, `lambda_l2=25.0`) initialized from `z_l1` and activates it **only if** OOF loss improves by at least `0.05%` relative (`rel_improve >= 5e-4`). |
-| `"gbdt_residual"` | Same CV-clean residual GBDT stacker with a lower activation gate (`rel_improve >= 1e-4`). |
+| `"linear"` | Linear margin/probability combination only; preserves single-`Booster` export (`to_booster()`) for pure-tree raw-space selections. |
+| `"auto"` | Fits a CV-clean shallow residual GBDT (`max_depth=3`, `num_leaves=7`, `lambda_l2=25.0`) initialized from `z_l1` and activates it **only if** OOF loss improves by at least `0.05%` relative (`rel_improve >= 5e-4`). Automatically skipped when `compression` is set. |
+| `"gbdt_residual"` | Same CV-clean residual GBDT stacker with a lower activation gate (`rel_improve >= 1e-4`), even when `compression` is set (producing a hybrid compressed wrapper). |
 
-When activated (`ens.l2_applied_ == True`), `ens.predict(X)` evaluates `ens.l1_strided_booster_` followed by `ens.l2_booster_` automatically. Note that L2 stacking is skipped when `compression` is set, and when active it cannot be collapsed into a single additive `Booster` via `to_booster()`.
+When activated (`ens.l2_applied_ == True`), `ens.predict(X)` evaluates `ens.l1_strided_booster_` followed by `ens.l2_booster_` automatically, and the ensemble cannot be collapsed into a single additive `Booster` via `to_booster()`.
 
 ---
 
@@ -287,7 +287,7 @@ Axis-aligned trees can struggle on smooth continuous physics or engineering func
 
 - **Regression (`task="regression"`):** Exact fold-complement Cholesky Kernel Ridge over an 8-point log-spaced L2 grid.
 - **Binary (`task="binary"`):** Damped Newton-Cholesky (IRLS) Kernel Logistic Regression with warm-start continuation across L2 strengths.
-- **Opt-in `DiverseEnsemble` candidate:** Pass `rff_kernel=True` (or `rff_kernel="auto"` on `standard`/`automl` tables with `2 <= D_num <= 64`, `na_rate < 0.30`). Default is `rff_kernel=False` to preserve pure-tree `to_booster()` export. When enabled, the CV selector blends `rff_kernel` alongside tree families and prunes it (`ens.rff_weight_ == 0.0`) whenever trees dominate (in which case `to_booster()` still exports a single pure-tree `Booster`).
+- **`DiverseEnsemble` integration:** Defaults to `False` on `"fast"`/`"standard"`/`"automl"` (and on `"multiclass"` or when `compression` is set) to preserve pure-tree `to_booster()` export, and defaults to `"auto"` on `"max"`/`"tabarena"` for uncompressed binary/regression tables (`2 <= D_num <= 64`, `na_rate < 0.30`). Pass `rff_kernel=True` or `"auto"` on any binary/regression preset to opt in; the CV selector blends `rff_kernel` alongside tree families and prunes it (`ens.rff_weight_ == 0.0`) whenever trees dominate.
 
 ```python
 ens = flc.DiverseEnsemble(
@@ -329,4 +329,33 @@ cm = flc.compress(booster, "dynamic", X_sample=X_val)
 cm.save("model.flca")
 ```
 
-Because `to_booster()` embeds both `CatCTRPool` and `ObliquePool` natively inside the C++ `Booster`, all direct compressors (`lossless-encoding`, `quickscorer`, `v-quickscorer`, `rapidscorer`, CUDA `fil`) as well as the unified `auto`/`dynamic`/`optimal`/`hybrid` compressors transparently accept raw `X_test` without manual preprocessing. See [Lossless Forest Compression](forest-compression.md) for the complete guide.
+Because `to_booster()` embeds `CatCTRPool`, `FeaturePool`, and `ObliquePool` natively inside the C++ `Booster`, all direct compressors (`lossless-encoding`, `quickscorer`, `v-quickscorer`, `rapidscorer`, CUDA `fil`) as well as the unified `auto`/`dynamic`/`optimal`/`hybrid` compressors transparently accept raw `X_test` without manual preprocessing. See [Lossless Forest Compression](forest-compression.md) for the complete guide.
+
+---
+
+## Measured Benchmarks (NVIDIA RTX 5090)
+
+### TabArena-Lite (All 51 Datasets, Split `r0f0`, 0% Imputed)
+
+| System | Elo | Median Train (s/1K) | Median Predict (s/1K) |
+| --- | ---: | ---: | ---: |
+| **Falcata `DiverseEnsemble(preset="max")`** | **1416** (+51/-47) | **16.53** | **0.050** |
+| TabM-A (tuned) | 1408 | 6,015.85 | 0.176 |
+| TabM (tuned + ensembled) | 1398 | 2,462.02 | 1.988 |
+| **Falcata `DiverseEnsemble(preset="standard")`** *(pure-tree)* | **1394** (+51/-46) | **8.89** | **0.033** |
+| CatBoost (tuned) | 1392 | 1,347.32 | 0.037 |
+| LightGBM (tuned + ensembled) | 1384 | 416.63 | 2.236 |
+| CatBoost (tuned + ensembled) | 1383 | 1,347.32 | 0.364 |
+| **Falcata `DiverseEnsemble(preset="fast")`** *(pure-tree)* | **1358** (+65/-58) | **1.33** | **0.014** |
+| XGBoost (tuned + ensembled) | 1345 | 700.96 | 1.438 |
+| CatBoost (default) | 1336 | 5.81 | 0.025 |
+
+### 10-Dataset Imbalanced AutoML Benchmark (`selector="pr_auc_blend"`)
+
+| System | 10-Dataset Mean PR-AUC | Total Fit Time (10 ds) | Notes |
+| --- | ---: | ---: | --- |
+| AutoGluon-Best (4 min/ds) | 0.50250 | ~2,400 s | Multi-layer stack (GBDT + NN + CatBoost) |
+| **Falcata `DiverseEnsemble(preset="max")`** | **0.50102** | **2,245 s** | 2-stage GPU successive halving; ahead on 9-dataset mean ex-`kddcup09` (`0.54025` vs `0.53955`) |
+| **Falcata `DiverseEnsemble(preset="standard")`** | **0.50067** | **1,140 s** | Pure-tree single-`Booster`, 5/10 head-to-head wins vs AutoGluon-Best |
+| AutoGluon-Medium | 0.49216 | ~1,200 s | Multi-model AutoML |
+| FLAML | 0.48598 | ~2,400 s | Cost-frugal HPO |

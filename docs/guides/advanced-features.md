@@ -1,6 +1,6 @@
 # Random Forests, Advanced Trees & Feature Pools
 
-Beyond standard scalar GBDT, Falcata ships GPU-native engines for **Random Forests** (including Breiman empirical log-odds binary leaves), **oblivious (symmetric) trees**, **per-node sparse oblique splits**, **Honest Trees**, **multi-target vector-leaf trees**, **piecewise-linear trees** (with INT8 Tensor Core Gram matrices), **CatBoost-style CTR pools (`CatCTRPool`)**, and **embedded sparse oblique projection pools (`ObliquePool`)**.
+Beyond standard scalar GBDT, Falcata ships GPU-native engines for **Random Forests** (including Breiman empirical log-odds binary leaves), **oblivious (symmetric) trees**, **per-node sparse oblique splits**, **Honest Trees**, **multi-target vector-leaf trees**, **piecewise-linear trees** (with INT8 Tensor Core Gram matrices), **native embedded feature engineering (`FeaturePool` v2)**, **CatBoost-style CTR pools (`CatCTRPool` v3)**, **embedded sparse oblique projection pools (`ObliquePool` v2 with RankGauss)**, **native multi-scale RFF kernels (`RFFKernelModel`)**, **GPU Isolation Forests (`IsolationForest`)**, and **survival analysis (`survival_aft` / `survival_cox`)**.
 
 ---
 
@@ -129,10 +129,11 @@ booster = flc.train(params, dtrain, num_boost_round=200)
 
 Axis-aligned decision trees struggle to approximate diagonal linear interactions (`y ≈ f(w1*x1 + w2*x2)`) without deep staircasing. `falcata.ObliquePool` implements dataset-level **Sparse Projection Oblique Randomer** features (Tomita et al., JMLR 2020) that append `K` sparse linear combinations of robust-scaled numerical features before binning — natively accelerated on CPU (`FLC_ObliquePoolFit` / `FLC_ObliqueTransform`) and CUDA (`FLC_ObliqueTransformCUDA` for CuPy and PyTorch CUDA tensors).
 
-In Falcata 1.4.0, `ObliquePool` supports:
+`ObliquePool` supports:
 
 - **Multi-scale sparsity (`density`)**: pass a scalar (e.g. `3.0`) or a sequence of densities (e.g. `(2.0, 3.0, 5.0)`) to partition `num_projections` evenly across sparsity scales.
 - **Supervised ridge projections**: pass `y` and `supervised_fraction > 0` (with `ridge_lambda=10.0`) to `fit()` / `fit_transform()` (`FLC_ObliquePoolFitSupervised`) so that fraction of projections uses deterministic Cholesky regularized Ridge hyperplanes on sparse feature subsets.
+- **Opt-in RankGauss normalization (`rank_gauss`, v2)**: pass `rank_gauss="auto"` (applies monotone piecewise-linear quantile-normal mapping into $[-3, +3]$ on heavy-tailed or zero-inflated continuous columns) or `rank_gauss=True` (all qualifying continuous columns) to stabilize linear combinations on skewed/spiky distributions (persisted in text and `.falb` via `oblique_pool` format `version=2`, requiring Falcata ≥ 1.5; default `False` keeps backward-compatible `version=1`).
 - **Native `Booster` embedding (`Booster.set_oblique_pool()`)**: embed the fitted pool — and optional per-row missingness summaries (`na_summary_blocks`, `na_raw_limit`, computed via `FLC_ComputeMissingSummary`) — directly inside the C++ `Booster`. Embedded pools execute fused inside CPU and CUDA `booster.predict(X_raw)` calls, persist directly in `.txt` and `.falb` files without external sidecar JSON files, and work transparently across direct forest compressors (`lossless-encoding`, `quickscorer`, `v-quickscorer`, `rapidscorer`, CUDA `fil`, and `auto`/`dynamic`).
 
 ```python
@@ -262,8 +263,8 @@ ctr = flc.CatCTRPool(
     seed=42,
 )
 
-# Pass fold_ids for strictly out-of-fold CTRs (zero target leakage),
-# or omit fold_ids for causal Ordered Target Statistics (CatBoost OTS).
+# Pass fold_ids for out-of-fold CTR lookup statistics (note: supervised 2-way pair ranking and
+# RSFC subset screening still inspect training labels), or omit fold_ids for causal Ordered Target Statistics.
 X_train_ctr = ctr.fit_transform(
     X_train,
     y_train,
@@ -284,8 +285,41 @@ loaded = flc.Booster(model_file="model_with_ctr.falb")
 preds = loaded.predict(X_test)
 ```
 
-- **Composable with `ObliquePool`**: A single `Booster` can embed both a `CatCTRPool` and an `ObliquePool` (`booster.set_cat_ctr_pool(ctr)` + `booster.set_oblique_pool(pool)`). At prediction time, `CatCTRPool` expands raw features first, followed by `ObliquePool` (and optional missingness summaries), inside one fused CPU/CUDA call.
+- **Multiclass & v3 Random Subset Feature Compression (`max_rsfc_specs`)**: `CatCTRPool` natively supports multiclass per-class smoothed posteriors (`FLC_CatCTRFitTransformMulticlass`, format `version=2`) and opt-in k-way Random Subset Feature Compression (`max_rsfc_specs > 0`, `rsfc_min_gain=0.015`, format `version=3`) that screens 3–5-way combinations over categoricals, discrete indicators, and quantile-binned numerics for super-additive validation gain.
+- **Composable with `FeaturePool` and `ObliquePool`**: A single `Booster` can embed all three native pools. Because each setter validates the expected feature width at its stage, attach them in reverse order (`booster.set_oblique_pool(pool)`, then `booster.set_feature_pool(fp)`, then `booster.set_cat_ctr_pool(ctr)`). At prediction time, transforms execute in forward order `raw -> CatCTRPool -> FeaturePool -> ObliquePool -> Trees` inside one fused CPU/CUDA call.
 - **Persistence**: Embedded `CatCTRPool` tables serialize directly into `.txt` (`cat_ctr_pool:` section), `.falb`, `.flca`, and `FENC` (`lossless-encoding` `POOL` trailer). Standalone serialization is also available via `ctr.save(path)` / `flc.CatCTRPool.load(path)` and `ctr.to_string()` / `flc.CatCTRPool.from_string(...)`.
+
+---
+
+## Native Feature Engineering Pool (`FeaturePool`) and Multi-Scale RFF Kernel (`RFFKernelModel`)
+
+### Embedded `FeaturePool` v2 ("Falcata-Prep")
+
+`falcata.FeaturePool` performs native OpenMP C++ pairwise numeric interaction screening (diff, sum, product, safe/signed ratios, normalized diff, `signed_log1p` diff scored via 2-fold out-of-sample histogram split gain) and Empirical-Bayes relative group-by aggregations (`mean`, `std`, `z_score`, `x - mean`, `x / (|mean| + std + 1e-3)` over categorical keys or automatically synthesized 8-bin quantile pseudo-categoricals on compact all-numeric tables), with native CPU and CUDA execution for embedded prediction transforms:
+
+```python
+import falcata as flc
+
+fp = flc.FeaturePool(
+    max_interactions=24,
+    max_groupby_pairs=8,
+    groupby_prior=5.0,
+    min_interaction_gain=0.015,
+)
+X_train_fe = fp.fit_transform(X_train, y_train, fold_ids=fold_ids)
+dtrain = flc.Dataset(X_train_fe, label=y_train)
+booster = flc.train({"objective": "regression", "num_leaves": 63}, dtrain, num_boost_round=300)
+
+# Attach only when screening retained at least one feature (fp.is_fitted_ is True)
+if fp.is_fitted_:
+    booster.set_feature_pool(fp)
+booster.save_model("model_with_fp.falb")
+preds = flc.Booster(model_file="model_with_fp.falb").predict(X_test)
+```
+
+### Multi-Scale Random Fourier Feature Kernel (`RFFKernelModel`)
+
+For smooth continuous tabular functions where kernel methods complement decision trees, `falcata.RFFKernelModel` fits a native OpenMP C++ multi-scale RFF Kernel Ridge (`task="regression"`) or damped Newton-Cholesky Kernel Logistic (`task="binary"`) model across three RBF bandwidth scales (`{0.25, 1.0, 4.0} / D_active`) with fold-clean CV regularization tuning (`FLC_RFFKernelFitCV` / `FLC_RFFKernelPredict`), and integrates directly into `DiverseEnsemble(rff_kernel="auto" | True)`.
 
 ---
 

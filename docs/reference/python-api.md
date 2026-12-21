@@ -27,6 +27,7 @@ Dataset(
     params=None,
     free_raw_data=True,
     position=None,
+    label_upper_bound=None,
 )
 ```
 
@@ -36,7 +37,7 @@ Dataset(
 | Method | Description |
 | --- | --- |
 | `construct()` | Materialize bin mappers and binned columns immediately (otherwise constructed lazily on first `train()`). |
-| `create_valid(data, label=None, weight=None, group=None, init_score=None, params=None, position=None)` | Create a validation `Dataset` aligned to `self`'s bins. |
+| `create_valid(data, label=None, weight=None, group=None, init_score=None, params=None, position=None, label_upper_bound=None)` | Create a validation `Dataset` aligned to `self`'s bins. |
 | `subset(used_indices, params=None)` | Return a row subset `Dataset` referencing `self`. |
 | `add_features_from(other)` | Append features from another `Dataset` with matching row count. |
 | `save_binary(filename)` | Save binned dataset to a LightGBM-compatible binary `.dataset` cache. |
@@ -84,8 +85,9 @@ Booster(
 | `reset_parameter(params)` | Dynamically update supported parameters mid-training. |
 | `set_row_mult(row_mult)` | Activate, replace, or clear (`None`) a 1-byte-per-row `uint8` sample multiplicity vector on this booster. |
 | `set_oblique_pool(pool, *, num_raw_features=None, raw_col_indices=None, zero_terms=False, na_summary_blocks=0, na_raw_limit=0)` | Embed a fitted `ObliquePool` (and/or row-missingness summary) natively inside the C++ `Booster`. |
-| `clear_oblique_pool()` / `has_oblique_pool` / `oblique_pool_info` | Remove or query (`(num_raw_features, num_projections)` or `None`) an embedded `ObliquePool`. |
-| `set_cat_ctr_pool(pool)` / `clear_cat_ctr_pool()` / `has_cat_ctr_pool` / `cat_ctr_pool_info` | Embed, remove, or query (`(num_raw_features, num_ctr_features)` or `None`) a fitted `CatCTRPool`. |
+| `clear_oblique_pool()` / `has_oblique_pool` / `oblique_pool_info()` | Remove or query (`(num_raw_features, num_projections)` or `None`) an embedded `ObliquePool`. |
+| `set_cat_ctr_pool(pool)` / `clear_cat_ctr_pool()` / `has_cat_ctr_pool` / `cat_ctr_pool_info()` | Embed, remove, or query (`(num_raw_features, num_ctr_features)` or `None`) a fitted `CatCTRPool`. |
+| `set_feature_pool(pool)` / `clear_feature_pool()` / `has_feature_pool` / `feature_pool_info()` | Embed, remove, or query (`(num_input_features, num_generated_features)` or `None`) a fitted `FeaturePool`. |
 | `eval(data, name, feval=None)` / `eval_train(feval=None)` / `eval_valid(feval=None)` | Evaluate built-in and/or custom metrics. |
 | `refit(data, label, decay_rate=0.9, ...)` | Update leaf values of existing tree structures on new data. |
 | `shuffle_models(start_iteration=0, end_iteration=-1)` | Shuffle tree order within the specified iteration range. |
@@ -266,21 +268,23 @@ Accept `client: distributed.Client` in `__init__` and expose `fit()`, `predict()
 ```python
 falcata.DiverseEnsemble(
     *,
-    task="binary",                         # "binary" | "regression"
+    task="binary",                         # "binary" | "regression" | "multiclass"
+    num_class=None,                        # inferred from y for multiclass when omitted
     specs=None,                            # Optional[Sequence[ModelSpec]]
-    preset="standard",                     # "fast" | "standard" | "automl"
+    preset="standard",                     # "fast" | "standard" | "automl" | "max" | "tabarena"
     base_params=None,
-    nfold=5,
+    nfold=5,                               # int >= 2 or "auto"
     num_boost_round=500,
     early_stopping_rounds=50,
-    selector="nn_logistic",
+    selector="nn_logistic",                # auto-switches to "nn_ridge" for regression
     include_oblique=True,
     oblique_projections=128,
     oblique_density=(2.0, 3.0, 5.0),
     oblique_supervised_fraction="auto",
     oblique_ridge_lambda=10.0,
     missing_summary="auto",                # "auto" | True | False
-    meta_learner="linear",                 # "linear" | "gbdt_residual" | "auto"
+    include_linear_trees="auto",           # "auto" | True | False
+    meta_learner=None,                     # None ("auto" on max/tabarena when compression=None, "linear" otherwise) | "linear" | "gbdt_residual" | "auto"
     batch_mode="all_at_once",              # "all_at_once" | "by_family"
     device_type="cuda",
     seed=42,
@@ -292,20 +296,40 @@ falcata.DiverseEnsemble(
     threshold_metric="f1",
     threshold_beta=1.0,
     cat_ctr="auto",                        # "auto" | True | False
-    cat_ctr_max_order=2,
-    cat_ctr_max_pairs=45,
-    cat_ctr_priors=(1.0, 10.0),
+    cat_ctr_max_order="auto",              # "auto" | 1 | 2
+    cat_ctr_max_pairs="auto",              # "auto" or int >= 0
+    cat_ctr_priors="auto",                 # "auto" or Sequence[float]
+    cat_high_card_threshold=256,
+    small_n_scaling=True,
+    auto_max_bin=True,
+    skewed_target="auto",                  # "auto" | True | False (regression)
+    promote_binary_cats=True,
+    feature_interactions="auto",           # "auto" | True | False
+    groupby_aggs="auto",                   # "auto" | True | False
+    cat_ctr_rsfc=False,                    # False | "auto" | True (CatCTRPool v3 RSFC)
+    oblique_rank_gauss=False,              # False | "auto" | True (ObliquePool v2 RankGauss)
+    n_repeats=None,                        # None ("auto" on max/tabarena, 1 otherwise) | "auto" | int
+    sparse_pruning="auto",                 # "auto" | True | False
+    sparse_missing_threshold=0.95,
+    rff_kernel=None,                       # None ("auto" on max/tabarena for binary/regression when compression=None, False otherwise) | "auto" | True | False
+    rff_n_features=256,
+    multiclass_temperature="auto",         # "auto" | True | False
+    successive_halving="auto",             # "auto" | True | False
+    stage1_nfold=3,
+    stage1_rounds=200,
+    stage1_early_stopping=30,
+    stage2_top_k=18,
 )
 ```
 
-Key methods on `DiverseEnsemble`: `fit(X, y, *, fold_ids=None, alphas=None)`, `select(method="nn_ridge", *, alphas=None, top_k=5, caruana_steps=50)`, `optimize_threshold(metric="f1", *, beta=1.0)`, `predict(X, *, raw_score=False, **kwargs)`, `predict_classes(X, *, threshold=None, **kwargs)`, `to_booster()`, `compress(method, **kwargs)`, `transform_features(X)`, and `selected_summary()`.
+Key methods on `DiverseEnsemble`: `fit(X, y, *, fold_ids=None, alphas=None)`, `select(method="nn_ridge", *, alphas=None, top_k=5, caruana_steps=50)`, `optimize_threshold(metric="f1", *, beta=1.0)`, `predict(X, *, raw_score=False, **kwargs)`, `predict_proba(X, **kwargs)`, `predict_classes(X, *, threshold=None, **kwargs)`, `to_booster()`, `compress(method, **kwargs)`, `transform_features(X)`, and `selected_summary()`.
 
 | Symbol | Signature / Fields | Description |
 | --- | --- | --- |
-| `ModelSpec` | `ModelSpec(name, params={}, num_boost_round=None, oblique=False, early_stopping_rounds=None, rows=None, tomek=False)` | Candidate family specification for `DiverseEnsemble`. |
+| `ModelSpec` | `ModelSpec(name, params={}, num_boost_round=None, oblique=False, early_stopping_rounds=None, rows=None, tomek=False, target_transform=None, sparse_pruned=False, archetype=None)` | Candidate family specification for `DiverseEnsemble`. |
 | `SelectionResult` | `method`, `weights`, `intercept`, `alpha`, `oof_metric`, `prediction_space`, `n_selected`, `fit_time_s` | Dataclass returned by `select_ensemble_weights()` and `DiverseEnsemble.select()`. |
-| `default_diverse_specs` | `default_diverse_specs(task="binary", *, has_categoricals=False, include_oblique=True, preset="standard") -> List[ModelSpec]` | Built-in C++ diverse tree family catalog (`FLC_EnsembleDiverseFamilies`). |
-| `imbalanced_diverse_specs` | `imbalanced_diverse_specs(preset="standard") -> List[ModelSpec]` | Built-in C++ imbalance-aware tree family catalog (`FLC_EnsembleImbalancedFamilies`). |
+| `default_diverse_specs` | `default_diverse_specs(task="binary", *, has_categoricals=False, include_oblique=True, include_imbalanced=False, preset="standard", na_rate=0.0, n_rows=0, nfold=5, min_class_count=0, num_boost_round=500, early_stopping_rounds=50) -> List[ModelSpec]` | Built-in C++ adaptive diverse tree family catalog (`FLC_EnsembleDiverseFamiliesAdaptive`). |
+| `imbalanced_diverse_specs` | `imbalanced_diverse_specs(preset="standard") -> List[ModelSpec]` | Built-in C++ imbalance-aware tree family catalog (`FLC_EnsembleImbalancedFamilies`, presets `"fast"`, `"standard"`, `"automl"`, `"max"`, `"tabarena"`). |
 | `select_ensemble_weights` | `select_ensemble_weights(oof_raw, y, *, task="binary", method="nn_ridge", fold_ids=None, alphas=None, top_k=5, caruana_steps=50, fit_intercept=True, sample_weight=None, num_threads=0) -> SelectionResult` | Fit sparse non-negative ensemble weights and optional intercept from an `(N, M)` OOF matrix. |
 
 See [Diverse Ensembles & AutoML](../guides/diverse-ensembles-automl.md).
@@ -319,10 +343,11 @@ See [Diverse Ensembles & AutoML](../guides/diverse-ensembles-automl.md).
 | `LogUniform` | `LogUniform(low, high)` (`.sample(k, rng)`) | Log-uniform continuous hyperparameter sampler for `Ensemble(overrides=...)`. |
 | `GroupKFold` | `GroupKFold(groups, k=5)` (`.fold_ids()`, `.split(...)`) | Native C++ balanced group cross-validation splitter (`FLC_BuildFoldIds`). |
 | `TimeSeriesSplit` | `TimeSeriesSplit(n_splits=5, *, max_train_size=None, test_size=None, gap=0)` (`.split(...)`, `.fold_ranges(n_samples)`) | Native chronological expanding/rolling-window cross-validation splitter matching `sklearn.model_selection.TimeSeriesSplit` without requiring `scikit-learn`. |
-| `merge_boosters` | `merge_boosters(boosters, *, weights=None, num_iterations=None, use_best_iteration=True, strided_members=False, intercept=0.0) -> Booster` | Merge compatible single-output Boosters into one native `Booster` with optional leaf scaling, strided multi-member output, and scalar intercept folding. |
+| `merge_boosters` | `merge_boosters(boosters, *, weights=None, num_iterations=None, use_best_iteration=True, strided_members=False, intercept=0.0, class_intercepts=None) -> Booster` | Merge compatible single-output or multiclass Boosters into one native `Booster` with optional leaf scaling, strided multi-member output, and scalar or per-class intercept folding. |
 | `fit_non_negative_ridge` | `fit_non_negative_ridge(X, y, *, alpha=1.0, fit_intercept=True, simplex=False, sample_weight=None, max_iter=2000, tol=1e-10, num_threads=0)` | Native C++ non-negative L2 ridge solver. |
 | `fit_non_negative_logistic` | `fit_non_negative_logistic(X, y, *, alpha=0.01, fit_intercept=True, simplex=False, sample_weight=None, max_iter=500, tol=1e-8, num_threads=0)` | Native C++ Projected-Newton non-negative L2 logistic solver. |
 | `fit_caruana_greedy` | `fit_caruana_greedy(X, y, *, metric="mse", max_steps=50, init_top_k=0, sample_weight=None, num_threads=0)` | Native C++ Caruana greedy forward ensemble selection (`"mse"`, `"logloss"`, `"roc_auc"`, `"pr_auc"`). |
+| `fit_multiclass_temperature_cv` | `fit_multiclass_temperature_cv(logits, y, *, sample_weight=None, fold_ids=None, min_temperature=0.25, max_temperature=4.0, min_rel_improve=1e-4, max_iter=50, tol=1e-8, num_threads=0) -> Dict[str, Any]` | Native C++ CV-gated scalar temperature scaling for multiclass logits (`FLC_FitMulticlassTemperatureCV`). |
 | `optimize_binary_threshold` | `optimize_binary_threshold(scores, y, *, metric="f1", beta=1.0, sample_weight=None) -> Dict[str, float]` | Exact $O(N \log N)$ C++ binary decision threshold optimizer (`"f1"`, `"fbeta"`, `"youden"`, `"mcc"`). |
 
 See [Batched GPU Ensembles & All-Folds-at-Once CV](../guides/batched-ensembles.md).
@@ -394,6 +419,7 @@ pool = falcata.ObliquePool(
     density=3.0,              # scalar or sequence of densities e.g. (2.0, 3.0, 5.0)
     seed=0,
     sample_rows=100_000,
+    rank_gauss=False,         # False | "auto" | True (v2 RankGauss view)
 )
 pool.fit(X, y=None, *, supervised_fraction=0.0, ridge_lambda=10.0)
 X_aug = pool.fit_transform(X, dtype=None, *, y=None, supervised_fraction=0.0, ridge_lambda=10.0)
@@ -409,30 +435,77 @@ Embed directly inside a `Booster` via `booster.set_oblique_pool(pool)`. See [Spa
 
 ```python
 ctr = falcata.CatCTRPool(
-    *,
-    max_order=2,              # 1 (1-way) or 2 (1-way + 2-way pairs)
-    max_pairs=45,
-    priors=(1.0, 10.0),
+    max_order=2,              # "auto", 0 (RSFC-only), 1 (1-way), or 2 (1-way + 2-way pairs)
+    max_pairs="auto",         # "auto" or int >= 0
+    priors=(1.0, 10.0),       # "auto" or sequence of positive floats
     n_perms=1,
     seed=0,
     num_threads=0,
+    max_rsfc_specs=0,         # > 0 enables v3 k-way Random Subset Feature Compression
+    rsfc_min_gain=0.015,
 )
 X_tr_ctr = ctr.fit_transform(
     X_train,
     y_train,
-    *,
     categorical_cols=None,
+    numeric_cols=None,
+    num_classes=1,
     sample_weight=None,
     fold_ids=None,
     copy_orig=True,
     dtype=np.float32,
 )
-X_te_ctr = ctr.transform(X_test, *, copy_orig=True, dtype=np.float32)
+X_te_ctr = ctr.transform(X_test, copy_orig=True, dtype=np.float32)
 ctr.save(path)                # or ctr.to_string()
 ctr = falcata.CatCTRPool.load(path)  # or falcata.CatCTRPool.from_string(text)
 ```
 
 Embed directly inside a `Booster` via `booster.set_cat_ctr_pool(ctr)`. See [CatBoost-Style Categorical CTR Pools](../guides/advanced-features.md#catboost-style-categorical-ctr-pools-catctrpool).
+
+### `falcata.FeaturePool`
+
+```python
+fp = falcata.FeaturePool(
+    max_interactions=24,
+    max_groupby_pairs=8,
+    groupby_prior=5.0,
+    min_interaction_gain=0.015,
+    num_threads=0,
+)
+X_tr_fe = fp.fit_transform(
+    X_train,
+    y_train,
+    numeric_cols=None,
+    categorical_cols=None,
+    num_classes=1,
+    fold_ids=None,
+    copy_orig=True,
+    dtype=np.float32,
+)
+if fp.is_fitted_:
+    X_te_fe = fp.transform(X_test, copy_orig=True, dtype=np.float32)
+    fp.save(path)             # or fp.to_string()
+    fp = falcata.FeaturePool.load(path)  # or falcata.FeaturePool.from_string(text)
+```
+
+Embed directly inside a `Booster` via `booster.set_feature_pool(fp)` (when `fp.is_fitted_` is `True`). See [Native Feature Engineering Pool](../guides/advanced-features.md#native-feature-engineering-pool-featurepool-and-multi-scale-rff-kernel-rffkernelmodel).
+
+### `falcata.RFFKernelModel`
+
+```python
+rff = falcata.RFFKernelModel(
+    task="regression",        # "regression" | "binary"
+    n_rff=256,                # 8..2048
+    seed=42,
+    lambdas=None,             # optional L2 grid
+    max_iter=20,
+    num_threads=0,
+)
+rff.fit_cv(X_train, y_train, fold_ids, sample_weight=None)
+preds = rff.predict(X_test, raw_score=False, num_threads=None)
+```
+
+Native C++ multi-scale Random Fourier Feature Kernel Ridge / Kernel Logistic model (`FLC_RFFKernelFitCV` / `FLC_RFFKernelPredict`).
 
 ---
 
