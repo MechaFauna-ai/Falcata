@@ -526,6 +526,9 @@ void GBDT::CheckTreesPerGradientForTraining(const Config& config) const {
   if (config.trees_per_gradient > 1 && data_sample_strategy_ != nullptr && data_sample_strategy_->HasRowMult()) {
     Log::Fatal("trees_per_gradient > 1 is not supported with row_mult");
   }
+  if (config.trees_per_gradient > 1 && !feature_view_datasets_.empty()) {
+    Log::Fatal("trees_per_gradient > 1 is not supported with rotating feature views");
+  }
 }
 
 void GBDT::Boosting() {
@@ -541,6 +544,7 @@ void GBDT::Boosting() {
   int64_t num_score = 0;
   if (config_->bagging_by_query) {
     data_sample_strategy_->Bagging(iter_, tree_learner_.get(), gradients_.data(), hessians_.data());
+    SyncBaggingToActiveFeatureView();
     objective_function_->
       GetGradientsWithSampledQueries(GetTrainingScore(&num_score), data_sample_strategy_->num_sampled_queries(), data_sample_strategy_->sampled_query_indices(), gradients_pointer_, hessians_pointer_);
   } else {
@@ -596,6 +600,206 @@ void GBDT::SetRowMult(const uint8_t* row_mult, data_size_t num_data) {
   if (new_const_hess != is_constant_hessian_) {
     is_constant_hessian_ = new_const_hess;
     tree_learner_->ResetIsConstantHessian(is_constant_hessian_);
+    for (auto& view_learner : feature_view_learners_) {
+      if (view_learner != nullptr) {
+        view_learner->ResetIsConstantHessian(is_constant_hessian_);
+      }
+    }
+  }
+}
+
+namespace {
+std::unique_ptr<Config> MakeFeatureViewConfig(const Config& base, size_t view_idx) {
+  auto cfg = std::unique_ptr<Config>(new Config(base));
+  if (view_idx > 0) {
+    const uint32_t salt = static_cast<uint32_t>(view_idx) * 2654435761u;
+    cfg->feature_fraction_seed = static_cast<int>(static_cast<uint32_t>(cfg->feature_fraction_seed) + salt);
+    cfg->extra_seed = static_cast<int>(static_cast<uint32_t>(cfg->extra_seed) + salt);
+    if (!base.honest_fixed_separation) {
+      cfg->honest_seed = static_cast<int>(static_cast<uint32_t>(cfg->honest_seed) + salt);
+    }
+    cfg->sparse_oblique_seed = static_cast<int>(static_cast<uint32_t>(cfg->sparse_oblique_seed) + salt);
+  }
+  return cfg;
+}
+}  // namespace
+
+const Dataset* GBDT::FeatureViewForIteration(int iter_idx) const {
+  if (iter_idx < 0) {
+    return train_data_;
+  }
+  if (static_cast<size_t>(iter_idx) < iter_birth_views_.size()) {
+    const Dataset* birth = iter_birth_views_[static_cast<size_t>(iter_idx)];
+    if (birth == nullptr || birth == train_data_) {
+      return train_data_;
+    }
+    if (std::find(feature_view_datasets_.begin(), feature_view_datasets_.end(), birth) !=
+        feature_view_datasets_.end()) {
+      return birth;
+    }
+    Log::Fatal("Cannot re-score iteration %d because its rotating feature view was detached or replaced.", iter_idx);
+  }
+  if (feature_view_datasets_.empty()) {
+    return train_data_;
+  }
+  return feature_view_datasets_[static_cast<size_t>(iter_idx) % feature_view_datasets_.size()];
+}
+
+void GBDT::SetFeatureViews(const std::vector<const Dataset*>& views) {
+  if (views.empty()) {
+    // Sync any pending bag indices onto the base tree_learner_ before clearing views
+    // (protects bagging_freq > 1 when the last re-bag happened on a non-zero view).
+    SyncBaggingToActiveFeatureView();
+    feature_view_datasets_.clear();
+    feature_view_learners_.clear();
+    feature_view_configs_.clear();
+    if (data_sample_strategy_ != nullptr) {
+      data_sample_strategy_->SetDisableSubsetBagging(false);
+    }
+    return;
+  }
+  if (train_data_ == nullptr || config_ == nullptr || tree_learner_ == nullptr) {
+    Log::Fatal("Cannot set feature views on a Booster without training data");
+  }
+  if (config_->device_type == std::string("cuda") && config_->num_gpu > 1) {
+    Log::Fatal("feature_views is not supported with multi-GPU training (num_gpu=%d > 1)", config_->num_gpu);
+  }
+  if (config_->trees_per_gradient > 1) {
+    Log::Fatal("feature_views is not supported with trees_per_gradient > 1");
+  }
+  if (Network::num_machines() > 1) {
+    Log::Fatal("feature_views is not supported with distributed multi-machine training");
+  }
+  for (size_t i = 0; i < views.size(); ++i) {
+    const Dataset* ds = views[i];
+    if (ds == nullptr) {
+      Log::Fatal("feature_views[%zu] is null", i);
+    }
+    if (ds->num_data() != num_data_) {
+      Log::Fatal("feature_views[%zu] row count (%d) does not match training dataset (%d)",
+                 i, ds->num_data(), num_data_);
+    }
+#ifdef USE_CUDA
+    if (config_->device_type == std::string("cuda") && ds->device_type() != std::string("cuda")) {
+      Log::Fatal("feature_views[%zu] was not constructed for CUDA (device_type='%s'); pass device_type='cuda' when constructing view Datasets.",
+                 i, ds->device_type().c_str());
+    }
+#endif  // USE_CUDA
+    if (ds != train_data_ && !train_data_->CheckAlign(*ds)) {
+      Log::Fatal("feature_views[%zu] has incompatible bin mappers with the training dataset; "
+                 "construct every view Dataset with reference=views[0]",
+                 i);
+    }
+  }
+
+  std::vector<std::unique_ptr<Config>> new_configs;
+  std::vector<std::unique_ptr<TreeLearner>> new_learners;
+  new_configs.reserve(views.size());
+  new_learners.reserve(views.size());
+  for (size_t i = 0; i < views.size(); ++i) {
+    const Dataset* ds = views[i];
+    if (ds == train_data_) {
+      new_configs.push_back(nullptr);
+      new_learners.push_back(nullptr);
+    } else {
+      auto view_cfg = MakeFeatureViewConfig(*config_, i);
+      auto learner = std::unique_ptr<TreeLearner>(TreeLearner::CreateTreeLearner(
+          view_cfg->tree_learner, view_cfg->device_type, view_cfg.get(), boosting_on_gpu_));
+      learner->Init(ds, is_constant_hessian_);
+      learner->SetForcedSplit(forced_splits_json_.is_null() ? nullptr : &forced_splits_json_);
+      if (!allowed_raw_mask_.empty()) {
+        learner->SetAllowedFeatures(allowed_raw_mask_);
+      }
+      new_configs.push_back(std::move(view_cfg));
+      new_learners.push_back(std::move(learner));
+    }
+  }
+
+#ifdef USE_CUDA
+  multiclass_trainer_.reset();
+  ReleaseGrowthSlots();
+#endif  // USE_CUDA
+  InvalidateGradientBatch();
+  feature_view_datasets_ = views;
+  feature_view_learners_.clear();
+  feature_view_configs_ = std::move(new_configs);
+  feature_view_learners_ = std::move(new_learners);
+  if (data_sample_strategy_ != nullptr) {
+    // Detach any active subset dataset from tree_learner_ BEFORE freeing tmp_subset_
+    // so an immediate ResetConfig cannot dereference freed subset memory.
+    if (data_sample_strategy_->is_use_subset() && tree_learner_ != nullptr) {
+      tree_learner_->SetBaggingData(nullptr, nullptr, num_data_);
+    }
+    data_sample_strategy_->SetDisableSubsetBagging(true);
+  }
+}
+
+GBDT::ScopedFeatureViewGuard::ScopedFeatureViewGuard(GBDT* gbdt, int iter) : owner(gbdt) {
+  if (owner == nullptr || owner->feature_view_datasets_.empty()) {
+    return;
+  }
+  const size_t n_views = owner->feature_view_datasets_.size();
+  view_idx = static_cast<size_t>(std::max(0, iter)) % n_views;
+  const Dataset* target_ds = owner->feature_view_datasets_[view_idx];
+  if (target_ds == nullptr || target_ds == owner->train_data_) {
+    return;
+  }
+  if (target_ds->num_data() != owner->num_data_ ||
+      target_ds->num_features() != owner->train_data_->num_features() ||
+      target_ds->num_total_features() != owner->train_data_->num_total_features()) {
+    Log::Fatal("feature_views[%zu] was mutated after attachment (rows/features no longer match train_data).",
+               view_idx);
+  }
+  active = true;
+  orig_train_data = owner->train_data_;
+  owner->train_data_ = target_ds;
+  if (owner->train_score_updater_ != nullptr) {
+    owner->train_score_updater_->SetData(target_ds);
+  }
+  if (view_idx < owner->feature_view_learners_.size() &&
+      owner->feature_view_learners_[view_idx] != nullptr) {
+    std::swap(owner->tree_learner_, owner->feature_view_learners_[view_idx]);
+    swapped_learner = true;
+  }
+}
+
+GBDT::ScopedFeatureViewGuard::~ScopedFeatureViewGuard() {
+  if (!active || owner == nullptr) {
+    return;
+  }
+  if (swapped_learner && view_idx < owner->feature_view_learners_.size()) {
+    std::swap(owner->tree_learner_, owner->feature_view_learners_[view_idx]);
+  }
+  owner->train_data_ = orig_train_data;
+  if (owner->train_score_updater_ != nullptr) {
+    owner->train_score_updater_->SetData(orig_train_data);
+  }
+}
+
+void GBDT::SyncBaggingToActiveFeatureView() {
+  if (feature_view_datasets_.empty() || data_sample_strategy_ == nullptr ||
+      tree_learner_ == nullptr || config_ == nullptr) {
+    return;
+  }
+  if (config_->data_sample_strategy != std::string("bagging")) {
+    return;
+  }
+  const data_size_t bag_cnt = data_sample_strategy_->bag_data_cnt();
+  if (bag_cnt >= num_data_) {
+    tree_learner_->SetBaggingData(nullptr, nullptr, num_data_);
+    return;
+  }
+  CHECK(!data_sample_strategy_->is_use_subset());
+#ifdef USE_CUDA
+  if (config_->device_type == std::string("cuda")) {
+    if (data_sample_strategy_->cuda_bag_data_indices().Size() >= static_cast<size_t>(bag_cnt)) {
+      tree_learner_->SetBaggingData(nullptr, data_sample_strategy_->cuda_bag_data_indices().RawData(), bag_cnt);
+    }
+    return;
+  }
+#endif  // USE_CUDA
+  if (data_sample_strategy_->bag_data_indices().size() >= static_cast<size_t>(bag_cnt)) {
+    tree_learner_->SetBaggingData(nullptr, data_sample_strategy_->bag_data_indices().data(), bag_cnt);
   }
 }
 
@@ -861,6 +1065,9 @@ void GBDT::RefitTree(const int* tree_leaf_prediction, const size_t nrow, const s
     Log::Fatal("Refitting models with an embedded CatCTR, feature, or oblique pool is not supported directly; "
                "clear the embedded pool(s), refit on transformed features, and re-attach.");
   }
+  if (!feature_view_datasets_.empty()) {
+    Log::Fatal("Refitting is not supported while rotating feature views are active; clear feature views first.");
+  }
   if (leaf_value_dim_ > 1) {
     Log::Fatal(
         "Refitting vector-leaf models is not supported yet "
@@ -1029,6 +1236,7 @@ bool GBDT::TrainOneIter(const score_t* gradients, const score_t* hessians) {
     return VectorTrainOneIter();
   }
   Common::FunctionTimer fun_timer("GBDT::TrainOneIter", global_timer);
+  ScopedFeatureViewGuard feature_view_guard(this, iter_);
   const bool custom_objective = (gradients != nullptr && hessians != nullptr);
   if (custom_objective && config_->trees_per_gradient > 1) {
     Log::Fatal("trees_per_gradient > 1 is not supported with a custom objective: it would ignore the gradients passed in");
@@ -1135,6 +1343,7 @@ bool GBDT::TrainOneIter(const score_t* gradients, const score_t* hessians) {
         boosting_on_gpu_ ? gradients_pointer_ : gradients_.data(),
         boosting_on_gpu_ ? hessians_pointer_ : hessians_.data());
   }
+  SyncBaggingToActiveFeatureView();
   const bool is_use_subset = data_sample_strategy_->is_use_subset();
   const data_size_t bag_data_cnt = data_sample_strategy_->bag_data_cnt();
   const std::vector<data_size_t, Common::AlignmentAllocator<data_size_t, kAlignedSize>>& bag_data_indices = data_sample_strategy_->bag_data_indices();
@@ -1300,6 +1509,7 @@ bool GBDT::TrainOneIter(const score_t* gradients, const score_t* hessians) {
       // training or validation set (ResetTrainingData, AddValidDataset) adds iter_
       // iterations, and a later update() after a parameter reset continues from here.
       shrink_factors_.push_back(applied_shrink_factor);
+      iter_birth_views_.push_back(train_data_);
       ++iter_;
     }
     return true;
@@ -1307,6 +1517,7 @@ bool GBDT::TrainOneIter(const score_t* gradients, const score_t* hessians) {
 
   CountBatchIteration();
   shrink_factors_.push_back(applied_shrink_factor);
+  iter_birth_views_.push_back(train_data_);
   ++iter_;
   return false;
 }
@@ -1327,7 +1538,8 @@ bool GBDT::ForestGrowthUsable() const {
   // RestoreTrainOriginalColumnView); with every column in each tree's view any slot's view serves as well
   const bool oob_view = config_->feature_fraction >= 1.0 ||
       (train_data_->has_cuda_column_data() && train_data_->cuda_column_data()->has_original_column_view());
-  return plan.forest_batched && config_->device_type == std::string("cuda") && config_->num_gpu <= 1 && oob_view &&
+  return plan.forest_batched && feature_view_datasets_.empty() &&
+         config_->device_type == std::string("cuda") && config_->num_gpu <= 1 && oob_view &&
          boosting_on_gpu_ && config_->data_sample_strategy == std::string("bagging") && !config_->linear_tree &&
          !(data_sample_strategy_ != nullptr && data_sample_strategy_->HasRowMult()) &&
          config_->forcedsplits_filename.empty() && config_->tree_mode != std::string("vector_leaf") && !cegb &&
@@ -1490,6 +1702,7 @@ bool GBDT::AddGrownRound() {
     return true;
   }
   CountBatchIteration();
+  iter_birth_views_.push_back(train_data_);
   ++iter_;
   if (iter_ >= config_->num_iterations && grown_rounds_.empty()) {
     batch_trainer_.reset();  // the planned iterations are trained: the slots' device memory back
@@ -1498,7 +1711,7 @@ bool GBDT::AddGrownRound() {
 }
 
 bool GBDT::MulticlassConcurrentUsable() const {
-  if (!FalcataPlan::Get().multiclass_concurrent) {
+  if (!FalcataPlan::Get().multiclass_concurrent || !feature_view_datasets_.empty()) {
     return false;
   }
   if (!boosting_on_gpu_ || config_ == nullptr || config_->device_type != std::string("cuda") ||
@@ -1611,12 +1824,14 @@ bool GBDT::TrainOneIterMulticlassConcurrent(const score_t* gradients, const scor
         PopModelTree();
       }
     } else {
+      iter_birth_views_.push_back(train_data_);
       ++iter_;
     }
     return true;
   }
 
   CountBatchIteration();
+  iter_birth_views_.push_back(train_data_);
   ++iter_;
   return false;
 }
@@ -1624,6 +1839,7 @@ bool GBDT::TrainOneIterMulticlassConcurrent(const score_t* gradients, const scor
 
 bool GBDT::VectorTrainOneIter() {
   Common::FunctionTimer fun_timer("GBDT::TrainOneIter", global_timer);
+  ScopedFeatureViewGuard feature_view_guard(this, iter_);
   CHECK_NOTNULL(objective_function_);
   CHECK_EQ(num_tree_per_iteration_, 1);
   // The objective's T gradient planes are consumed in place: plain per-row
@@ -1651,6 +1867,7 @@ bool GBDT::VectorTrainOneIter() {
   // learner's data partition (every target's histogram plane reads the same
   // subset through the partition's index list)
   data_sample_strategy_->Bagging(iter_, tree_learner_.get(), gradients_.data(), hessians_.data());
+  SyncBaggingToActiveFeatureView();
 
   std::unique_ptr<Tree> new_tree;
   if (train_data_->num_features() > 0) {
@@ -1742,11 +1959,13 @@ bool GBDT::VectorTrainOneIter() {
       }
     } else {
       shrink_factors_.push_back(applied_shrink_factor);
+      iter_birth_views_.push_back(train_data_);
       ++iter_;  // the kept first iteration counts, as in TrainOneIter
     }
     return true;
   }
   shrink_factors_.push_back(applied_shrink_factor);
+  iter_birth_views_.push_back(train_data_);
   ++iter_;
   return false;
 }
@@ -1755,6 +1974,8 @@ void GBDT::RollbackOneIter() {
   if (iter_ <= 0) {
     return;
   }
+  // Validate birth view BEFORE mutating any tree or score state (strong exception safety).
+  const Dataset* birth_view = FeatureViewForIteration(iter_ - 1);
   InvalidateGradientBatch();
   CHECK_EQ(tree_birth_log_scale_.size(), models_.size());
   const int num_outputs = NumOutputPerIteration();
@@ -1788,7 +2009,14 @@ void GBDT::RollbackOneIter() {
       }
     }
     models_[curr_tree]->Shrinkage(-1.0);
+    const Dataset* prev_updater_data = train_score_updater_->data();
+    if (birth_view != prev_updater_data) {
+      train_score_updater_->SetData(birth_view);
+    }
     train_score_updater_->AddScore(models_[curr_tree].get(), cur_tree_id);
+    if (birth_view != prev_updater_data) {
+      train_score_updater_->SetData(prev_updater_data);
+    }
     for (auto& score_updater : valid_score_updater_) {
       score_updater->AddScore(models_[curr_tree].get(), cur_tree_id);
     }
@@ -1798,6 +2026,9 @@ void GBDT::RollbackOneIter() {
     PopModelTree();
   }
   --iter_;
+  if (iter_birth_views_.size() > static_cast<size_t>(iter_)) {
+    iter_birth_views_.resize(static_cast<size_t>(iter_));
+  }
   if (!shrink_factors_.empty()) {
     const double last_factor = shrink_factors_.back();
     shrink_factors_.pop_back();
@@ -1832,6 +2063,9 @@ bool GBDT::EvalAndCheckEarlyStopping() {
       PopModelTree();
     }
     iter_ = std::max(0, iter_ - pop_iters);
+    if (iter_birth_views_.size() > static_cast<size_t>(iter_)) {
+      iter_birth_views_.resize(static_cast<size_t>(iter_));
+    }
     // Undo any model_shrink_rate factors applied during the discarded tail iterations
     // in log-space (no underflow) so the returned best model reproduces its exact historical checkpoint.
     double tail_log_shrink = 0.0;
@@ -2071,8 +2305,14 @@ void GBDT::PredictContribByMapInRange(const std::unordered_map<int, double>& fea
 void GBDT::SetAllowedFeatures(const std::vector<uint8_t>& allowed_raw_mask) {
   // Discard any speculatively pre-grown rounds built under the previous feature mask.
   InvalidateGradientBatch();
+  allowed_raw_mask_ = allowed_raw_mask;
   if (tree_learner_ != nullptr) {
     tree_learner_->SetAllowedFeatures(allowed_raw_mask);
+  }
+  for (auto& view_learner : feature_view_learners_) {
+    if (view_learner != nullptr) {
+      view_learner->SetAllowedFeatures(allowed_raw_mask);
+    }
   }
 #ifdef USE_CUDA
   if (multiclass_trainer_ != nullptr) {
@@ -2275,6 +2515,15 @@ void GBDT::ResetTrainingData(const Dataset* train_data, const ObjectiveFunction*
   #endif  // USE_CUDA
 
   if (train_data != train_data_) {
+    feature_view_datasets_.clear();
+    feature_view_learners_.clear();
+    feature_view_configs_.clear();
+    // Every existing tree [0..iter_-1] is re-scored on the new train_data below,
+    // so keep iter_birth_views_ aligned with iter_.
+    iter_birth_views_.assign(static_cast<size_t>(std::max(0, iter_)), train_data);
+    if (data_sample_strategy_ != nullptr) {
+      data_sample_strategy_->SetDisableSubsetBagging(false);
+    }
     train_data_ = train_data;
     data_sample_strategy_->UpdateTrainingData(train_data);
     // not same training data, need reset score and others
@@ -2312,6 +2561,14 @@ void GBDT::ResetTrainingData(const Dataset* train_data, const ObjectiveFunction*
     data_sample_strategy_->ResetSampleConfig(config_.get(), true);
   } else {
     tree_learner_->ResetIsConstantHessian(is_constant_hessian_);
+    for (auto& view_learner : feature_view_learners_) {
+      if (view_learner != nullptr) {
+#ifdef USE_CUDA
+        view_learner->ResetBoostingOnGPU(boosting_on_gpu_);
+#endif  // USE_CUDA
+        view_learner->ResetIsConstantHessian(is_constant_hessian_);
+      }
+    }
   }
   ValidateModelShrinkPreconditions(*config_);
 }
@@ -2408,12 +2665,33 @@ void GBDT::ResetConfig(const Config* config) {
     ReleaseGrowthSlots();
   }
 #endif  // USE_CUDA
+  std::vector<std::unique_ptr<Config>> new_view_configs;
+  new_view_configs.reserve(feature_view_learners_.size());
+  for (size_t i = 0; i < feature_view_learners_.size(); ++i) {
+    if (feature_view_learners_[i] != nullptr) {
+      const Dataset* vds = feature_view_datasets_[i];
+      if (vds->num_data() != num_data_ ||
+          vds->num_features() != train_data_->num_features() ||
+          vds->num_total_features() != train_data_->num_total_features()) {
+        Log::Fatal("feature_views[%zu] was mutated after attachment (rows/features no longer match train_data).", i);
+      }
+      new_view_configs.push_back(MakeFeatureViewConfig(*new_config, i));
+    } else {
+      new_view_configs.push_back(nullptr);
+    }
+  }
   try {
     if (tree_learner_ != nullptr) {
       tree_learner_->ResetConfig(new_config.get());
       boosting_on_gpu_ = objective_function_ != nullptr && objective_function_->IsCUDAObjective() &&
                         (!data_sample_strategy_->IsHessianChange() || data_sample_strategy_->SupportsCUDABagging());
       tree_learner_->ResetBoostingOnGPU(boosting_on_gpu_);
+    }
+    for (size_t i = 0; i < feature_view_learners_.size(); ++i) {
+      if (feature_view_learners_[i] != nullptr) {
+        feature_view_learners_[i]->ResetConfig(new_view_configs[i].get());
+        feature_view_learners_[i]->ResetBoostingOnGPU(boosting_on_gpu_);
+      }
     }
 #ifdef USE_CUDA
     if (multiclass_trainer_ != nullptr) {
@@ -2435,6 +2713,15 @@ void GBDT::ResetConfig(const Config* config) {
       if (tree_learner_ != nullptr) {
         tree_learner_->ResetConfig(config_.get());
       }
+      for (size_t i = 0; i < feature_view_learners_.size(); ++i) {
+        if (feature_view_learners_[i] != nullptr) {
+          const Config* old_vcfg =
+              (i < feature_view_configs_.size() && feature_view_configs_[i] != nullptr)
+                  ? feature_view_configs_[i].get()
+                  : config_.get();
+          feature_view_learners_[i]->ResetConfig(old_vcfg);
+        }
+      }
 #ifdef USE_CUDA
       if (multiclass_trainer_ != nullptr) {
         multiclass_trainer_->ResetConfig(config_.get());
@@ -2451,10 +2738,16 @@ void GBDT::ResetConfig(const Config* config) {
     if (tree_learner_ != nullptr) {
       tree_learner_->SetForcedSplit(forced_splits_json_.is_null() ? nullptr : &forced_splits_json_);
     }
+    for (auto& view_learner : feature_view_learners_) {
+      if (view_learner != nullptr) {
+        view_learner->SetForcedSplit(forced_splits_json_.is_null() ? nullptr : &forced_splits_json_);
+      }
+    }
   }
   // the growth slots read the old config until they take the new one
   const std::unique_ptr<Config> previous_config(config_.release());
   config_.reset(new_config.release());
+  feature_view_configs_ = std::move(new_view_configs);
 #ifdef USE_CUDA
   if (batch_trainer_ != nullptr) {
     try {

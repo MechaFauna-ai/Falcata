@@ -155,6 +155,12 @@ class RF : public GBDT {
     Boosting();
   }
 
+  void SetFeatureViews(const std::vector<const Dataset*>& views) override {
+    FlushDeferredTrainTrees();
+    ResetForest(true);
+    GBDT::SetFeatureViews(views);
+  }
+
   void ResetTrainingData(const Dataset* train_data, const ObjectiveFunction* objective_function,
     const std::vector<const Metric*>& training_metrics) override {
     SyncTrainScore();
@@ -231,8 +237,10 @@ class RF : public GBDT {
       }
     }
     #endif  // USE_CUDA
+    ScopedFeatureViewGuard feature_view_guard(this, iter_);
     // bagging logic
     data_sample_strategy_ ->Bagging(iter_, tree_learner_.get(), gradients_.data(), hessians_.data());
+    SyncBaggingToActiveFeatureView();
     const bool is_use_subset = data_sample_strategy_->is_use_subset();
     const data_size_t bag_data_cnt = data_sample_strategy_->bag_data_cnt();
     const std::vector<data_size_t, Common::AlignmentAllocator<data_size_t, kAlignedSize>>& bag_data_indices = data_sample_strategy_->bag_data_indices();
@@ -354,6 +362,7 @@ class RF : public GBDT {
       PushModelTree(std::move(new_tree));
     }
     InvalidateFlatForest();
+    iter_birth_views_.push_back(train_data_);
     ++iter_;
     return false;
   }
@@ -362,6 +371,8 @@ class RF : public GBDT {
     if (iter_ <= 0) {
       return;
     }
+    // Validate birth view BEFORE mutating any tree or score state (strong exception safety).
+    const Dataset* birth_view = FeatureViewForIteration(iter_ - 1);
     SyncTrainScore();
     ResetForest(true);  // the trees grown ahead belong to rounds after the one rolled back
     int cur_iter = iter_ + num_init_iteration_ - 1;
@@ -370,7 +381,14 @@ class RF : public GBDT {
       auto curr_tree = cur_iter * num_tree_per_iteration_ + cur_tree_id;
       models_[curr_tree]->Shrinkage(-1.0);
       MultiplyScore(cur_tree_id, (iter_ + num_init_iteration_));
+      const Dataset* prev_updater_data = train_score_updater_->data();
+      if (birth_view != prev_updater_data) {
+        train_score_updater_->SetData(birth_view);
+      }
       train_score_updater_->AddScore(models_[curr_tree].get(), cur_tree_id);
+      if (birth_view != prev_updater_data) {
+        train_score_updater_->SetData(prev_updater_data);
+      }
       for (auto& score_updater : valid_score_updater_) {
         score_updater->AddScore(models_[curr_tree].get(), cur_tree_id);
       }
@@ -383,6 +401,9 @@ class RF : public GBDT {
     }
     InvalidateFlatForest();
     --iter_;
+    if (iter_birth_views_.size() > static_cast<size_t>(iter_)) {
+      iter_birth_views_.resize(static_cast<size_t>(iter_));
+    }
   }
 
   /*!
@@ -512,7 +533,8 @@ class RF : public GBDT {
    */
   bool DeferTrainScore() const {
     #ifdef USE_CUDA
-    return boosting_on_gpu_ && !train_score_read_ && FalcataPlan::Get().rf_lazy_train_score &&
+    return boosting_on_gpu_ && !train_score_read_ && feature_view_datasets_.empty() &&
+           FalcataPlan::Get().rf_lazy_train_score &&
            config_->num_gpu <= 1 && !linear_tree_ &&
            train_data_->has_cuda_column_data() && train_data_->cuda_column_data()->has_original_column_view();
     #else

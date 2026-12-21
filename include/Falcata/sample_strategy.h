@@ -48,6 +48,14 @@ class SampleStrategy {
 
   virtual void Bagging(int iter, TreeLearner* tree_learner, score_t* gradients, score_t* hessians) = 0;
 
+  virtual void SetDisableSubsetBagging(bool disable) {
+    disable_subset_bagging_ = disable;
+    if (disable && is_use_subset_) {
+      is_use_subset_ = false;
+      tmp_subset_.reset();
+    }
+  }
+
   virtual void ResetSampleConfig(const Config* config, bool is_change_dataset) = 0;
 
   bool is_use_subset() const { return is_use_subset_; }
@@ -164,6 +172,7 @@ class SampleStrategy {
   int num_tree_per_iteration_;
   std::unique_ptr<Dataset> tmp_subset_;
   bool is_use_subset_;
+  bool disable_subset_bagging_ = false;
   bool balanced_bagging_;
   const int bagging_rand_block_ = 1024;
   std::vector<Random> bagging_rands_;

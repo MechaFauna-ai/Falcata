@@ -49,7 +49,68 @@ void FitCatCTRPoolAndTransform(const void* data,
                                const int32_t* num_cols = nullptr,
                                int32_t num_num_cols = 0,
                                int32_t max_rsfc_specs = 0,
-                               double rsfc_min_gain = 0.015);
+                               double rsfc_min_gain = 0.015,
+                               int use_cuda = 0,
+                               int gpu_device_id = 0);
+
+/*!
+ * \brief Fit a CatBoost-style 1-way + 2-way categorical CTR pool and emit ``n_perms``
+ *        separate strictly causal Ordered Target Statistics training views (one per random
+ *        permutation, without cross-permutation averaging / LOO leakage).
+ *
+ * When ``use_cuda != 0`` (and built with CUDA), runs on GPU via CUB radix sort and segmented
+ * exclusive prefix scan; otherwise runs on CPU with OpenMP, producing matching results.
+ */
+void FitCatCTROrderedPerms(const void* data,
+                           int data_type,
+                           int64_t nrow,
+                           int32_t ncol,
+                           int is_row_major,
+                           const int32_t* cat_cols,
+                           int32_t num_cat_cols,
+                           const double* y,
+                           int32_t num_classes,
+                           const double* sample_weight,
+                           int max_order,
+                           int max_pairs,
+                           const double* priors,
+                           int num_priors,
+                           int n_perms,
+                           uint64_t seed,
+                           int num_threads,
+                           int use_cuda,
+                           int gpu_device_id,
+                           int out_dtype,
+                           int copy_orig,
+                           void* const* out_perms,
+                           int64_t out_perm_len,
+                           int32_t* out_num_cols,
+                           std::unique_ptr<EmbeddedCatCTRPool>* out_pool);
+
+#ifdef USE_CUDA
+void FitCatCTROrderedPermsCUDA(
+    const std::vector<std::vector<uint32_t>>& encoded_cols,
+    const std::vector<std::pair<int32_t, int32_t>>& spec_local_pairs,
+    int64_t nrow,
+    int32_t nt,
+    bool is_multiclass,
+    const double* y,
+    const std::vector<int32_t>& y_cls,
+    const double* sample_weight,
+    const std::vector<double>& global_priors,
+    const std::vector<double>& eff_priors,
+    const std::vector<std::vector<int64_t>>& perms,
+    int gpu_device_id,
+    int num_threads,
+    int out_dtype,
+    int32_t out_width,
+    int32_t ctr_col_offset,
+    bool average_into_first,
+    void* const* out_perms,
+    std::vector<std::vector<uint64_t>>* spec_keys,
+    std::vector<std::vector<float>>* spec_counts,
+    std::vector<std::vector<float>>* spec_sums);
+#endif  // USE_CUDA
 
 /*!
  * \brief Transform an arbitrary raw feature matrix on CPU using a fitted EmbeddedCatCTRPool.

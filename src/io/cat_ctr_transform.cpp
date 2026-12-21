@@ -301,34 +301,39 @@ double ScoreKeyVec2FoldCV(const std::vector<uint64_t>& keys,
 
 }  // namespace
 
-void FitCatCTRPoolAndTransform(const void* data,
-                               int data_type,
-                               int64_t nrow,
-                               int32_t ncol,
-                               int is_row_major,
-                               const int32_t* cat_cols,
-                               int32_t num_cat_cols,
-                               const double* y,
-                               const double* sample_weight,
-                               const uint8_t* fold_ids,
-                               int max_order,
-                               int max_pairs,
-                               const double* priors,
-                               int num_priors,
-                               int n_perms,
-                               uint64_t seed,
-                               int num_threads,
-                               int out_dtype,
-                               int copy_orig,
-                               void* out_ctr,
-                               int64_t out_ctr_len,
-                               int32_t* out_num_cols,
-                               std::unique_ptr<EmbeddedCatCTRPool>* out_pool,
-                               int32_t num_classes,
-                               const int32_t* num_cols,
-                               int32_t num_num_cols,
-                               int32_t max_rsfc_specs,
-                               double rsfc_min_gain) {
+void FitCatCTRInternal(const void* data,
+                       int data_type,
+                       int64_t nrow,
+                       int32_t ncol,
+                       int is_row_major,
+                       const int32_t* cat_cols,
+                       int32_t num_cat_cols,
+                       const double* y,
+                       const double* sample_weight,
+                       const uint8_t* fold_ids,
+                       int max_order,
+                       int max_pairs,
+                       const double* priors,
+                       int num_priors,
+                       int n_perms,
+                       uint64_t seed,
+                       int num_threads,
+                       int out_dtype,
+                       int copy_orig,
+                       void* const* out_perms,
+                       int32_t num_out_perms,
+                       bool separate_perms,
+                       int64_t out_ctr_len,
+                       int32_t* out_num_cols,
+                       std::unique_ptr<EmbeddedCatCTRPool>* out_pool,
+                       int32_t num_classes,
+                       const int32_t* num_cols,
+                       int32_t num_num_cols,
+                       int32_t max_rsfc_specs,
+                       double rsfc_min_gain,
+                       int use_cuda,
+                       int gpu_device_id) {
+  void* const out_ctr = (out_perms != nullptr && num_out_perms > 0) ? out_perms[0] : nullptr;
   CHECK_NOTNULL(data);
   CHECK_NOTNULL(y);
   CHECK_NOTNULL(out_pool);
@@ -1084,15 +1089,21 @@ void FitCatCTRPoolAndTransform(const void* data,
   }
   check_out_capacity(out_width_i64);
 
-  // Optionally copy raw features into out_ctr[0..ncol) once in parallel.
+  // Optionally copy raw features into output buffer(s)[0..ncol) once in parallel.
   if (out_ctr != nullptr && copy_orig != 0) {
+    const int32_t n_dst = separate_perms ? num_out_perms : 1;
+    for (int32_t d = 0; d < n_dst; ++d) {
+      CHECK_NOTNULL(out_perms[d]);
+    }
     const int cp_threads = (nrow >= 2048) ? nthreads : 1;
     #pragma omp parallel for num_threads(cp_threads) schedule(static)
     for (int64_t i = 0; i < nrow; ++i) {
       const size_t row_off = static_cast<size_t>(i) * static_cast<size_t>(out_width);
       for (int32_t c = 0; c < ncol; ++c) {
         const double v = ReadInputScalar(data, data_type, nrow, ncol, is_row_major, i, c);
-        WriteOutputScalar(out_ctr, out_dtype, row_off + static_cast<size_t>(c), v);
+        for (int32_t d = 0; d < n_dst; ++d) {
+          WriteOutputScalar(out_perms[d], out_dtype, row_off + static_cast<size_t>(c), v);
+        }
       }
     }
   }
@@ -1116,7 +1127,24 @@ void FitCatCTRPoolAndTransform(const void* data,
     }
   }
 
-  {
+  const bool run_cuda_ots = (use_cuda != 0 && !use_fold_oof && num_rsfc_specs == 0);
+  if (run_cuda_ots) {
+#ifdef USE_CUDA
+    if (separate_perms && out_ctr != nullptr) {
+      CHECK_EQ(num_out_perms, eff_perms);
+      for (int p = 0; p < eff_perms; ++p) {
+        CHECK_NOTNULL(out_perms[p]);
+      }
+    }
+    FitCatCTROrderedPermsCUDA(
+        encoded_cols, spec_local_pairs, nrow, nt, is_multiclass, y, y_cls, sample_weight,
+        global_priors, eff_priors, perms, gpu_device_id, nthreads, out_dtype, out_width,
+        ctr_col_offset, !separate_perms, (out_ctr != nullptr) ? out_perms : nullptr,
+        &spec_keys, &spec_counts, &spec_sums);
+#else
+    Log::Fatal("GPU Ordered Target Statistics requires a CUDA-enabled Falcata build.");
+#endif  // USE_CUDA
+  } else {
     const size_t ots_per_row =
         (!use_fold_oof && out_ctr != nullptr)
             ? (sizeof(int64_t) + sizeof(double) * static_cast<size_t>(nt + 1))
@@ -1394,8 +1422,10 @@ void FitCatCTRPoolAndTransform(const void* data,
         std::vector<double> run_c(n_uniq, 0.0);
         std::vector<double> run_s(n_uniq * static_cast<size_t>(nt), 0.0);
         std::vector<double> run_global_s(static_cast<size_t>(nt), 0.0);
-        const double inv_perms = 1.0 / static_cast<double>(eff_perms);
+        const double inv_perms = separate_perms ? 1.0 : (1.0 / static_cast<double>(eff_perms));
         for (int p = 0; p < eff_perms; ++p) {
+          void* dst_p = separate_perms ? out_perms[p] : out_ctr;
+          CHECK_NOTNULL(dst_p);
           std::fill(run_c.begin(), run_c.end(), 0.0);
           std::fill(run_s.begin(), run_s.end(), 0.0);
           std::fill(run_global_s.begin(), run_global_s.end(), 0.0);
@@ -1408,8 +1438,8 @@ void FitCatCTRPoolAndTransform(const void* data,
             const size_t rs_base = static_cast<size_t>(u) * static_cast<size_t>(nt);
             const size_t base_idx = static_cast<size_t>(r) * static_cast<size_t>(out_width) +
                                     static_cast<size_t>(col_base);
-            if (p == 0) {
-              WriteOutputScalar(out_ctr, out_dtype, base_idx,
+            if (separate_perms || p == 0) {
+              WriteOutputScalar(dst_p, out_dtype, base_idx,
                                 std::log1p(static_cast<double>(out_c[static_cast<size_t>(u)])));
             }
             size_t out_off = 1;
@@ -1422,10 +1452,10 @@ void FitCatCTRPoolAndTransform(const void* data,
               for (int32_t pi = 0; pi < n_priors; ++pi) {
                 const double a = eff_priors[static_cast<size_t>(pi)];
                 const double contrib = ((ps + a * gp) / (pc + a)) * inv_perms;
-                if (p == 0) {
-                  WriteOutputScalar(out_ctr, out_dtype, base_idx + out_off++, contrib);
+                if (separate_perms || p == 0) {
+                  WriteOutputScalar(dst_p, out_dtype, base_idx + out_off++, contrib);
                 } else {
-                  AddOutputScalar(out_ctr, out_dtype, base_idx + out_off++, contrib);
+                  AddOutputScalar(dst_p, out_dtype, base_idx + out_off++, contrib);
                 }
               }
             }
@@ -1506,6 +1536,87 @@ void FitCatCTRPoolAndTransform(const void* data,
   }
   pool->ValidateAndPrepare(-1);
   *out_pool = std::move(pool);
+}
+
+void FitCatCTRPoolAndTransform(const void* data,
+                               int data_type,
+                               int64_t nrow,
+                               int32_t ncol,
+                               int is_row_major,
+                               const int32_t* cat_cols,
+                               int32_t num_cat_cols,
+                               const double* y,
+                               const double* sample_weight,
+                               const uint8_t* fold_ids,
+                               int max_order,
+                               int max_pairs,
+                               const double* priors,
+                               int num_priors,
+                               int n_perms,
+                               uint64_t seed,
+                               int num_threads,
+                               int out_dtype,
+                               int copy_orig,
+                               void* out_ctr,
+                               int64_t out_ctr_len,
+                               int32_t* out_num_cols,
+                               std::unique_ptr<EmbeddedCatCTRPool>* out_pool,
+                               int32_t num_classes,
+                               const int32_t* num_cols,
+                               int32_t num_num_cols,
+                               int32_t max_rsfc_specs,
+                               double rsfc_min_gain,
+                               int use_cuda,
+                               int gpu_device_id) {
+  void* single_out[1] = {out_ctr};
+  FitCatCTRInternal(data, data_type, nrow, ncol, is_row_major, cat_cols, num_cat_cols,
+                    y, sample_weight, fold_ids, max_order, max_pairs, priors, num_priors,
+                    n_perms, seed, num_threads, out_dtype, copy_orig,
+                    (out_ctr != nullptr) ? single_out : nullptr, (out_ctr != nullptr) ? 1 : 0,
+                    false, out_ctr_len, out_num_cols, out_pool, num_classes,
+                    num_cols, num_num_cols, max_rsfc_specs, rsfc_min_gain, use_cuda, gpu_device_id);
+}
+
+void FitCatCTROrderedPerms(const void* data,
+                           int data_type,
+                           int64_t nrow,
+                           int32_t ncol,
+                           int is_row_major,
+                           const int32_t* cat_cols,
+                           int32_t num_cat_cols,
+                           const double* y,
+                           int32_t num_classes,
+                           const double* sample_weight,
+                           int max_order,
+                           int max_pairs,
+                           const double* priors,
+                           int num_priors,
+                           int n_perms,
+                           uint64_t seed,
+                           int num_threads,
+                           int use_cuda,
+                           int gpu_device_id,
+                           int out_dtype,
+                           int copy_orig,
+                           void* const* out_perms,
+                           int64_t out_perm_len,
+                           int32_t* out_num_cols,
+                           std::unique_ptr<EmbeddedCatCTRPool>* out_pool) {
+  if (n_perms < 1) {
+    Log::Fatal("FLC_CatCTRFitOrderedPerms: n_perms (%d) must be >= 1", n_perms);
+  }
+  if (max_order < 0) {
+    Log::Fatal("FLC_CatCTRFitOrderedPerms: max_order (%d) must be >= 0", max_order);
+  }
+  if (num_cat_cols <= 0) {
+    Log::Fatal("FLC_CatCTRFitOrderedPerms: num_cat_cols (%d) must be > 0", num_cat_cols);
+  }
+  FitCatCTRInternal(data, data_type, nrow, ncol, is_row_major, cat_cols, num_cat_cols,
+                    y, sample_weight, nullptr, max_order, max_pairs, priors, num_priors,
+                    n_perms, seed, num_threads, out_dtype, copy_orig,
+                    out_perms, (out_perms != nullptr) ? n_perms : 0,
+                    true, out_perm_len, out_num_cols, out_pool, num_classes,
+                    nullptr, 0, 0, 0.015, use_cuda, gpu_device_id);
 }
 
 void TransformCatCTRPoolCPU(const EmbeddedCatCTRPool& pool,

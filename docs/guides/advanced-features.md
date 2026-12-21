@@ -534,3 +534,62 @@ scores = np.maximum(q_cal[:, 0] - y_cal, y_cal - q_cal[:, -1])
 q_hat = np.quantile(scores, np.ceil((len(y_cal) + 1) * 0.9) / len(y_cal), method="higher")
 lo, hi = q_pred[:, 0] - q_hat, q_pred[:, -1] + q_hat
 ```
+
+---
+
+## 11. GPU Ordered Target Statistics & Rotating Multi-Permutation Training
+
+High-cardinality categorical columns and 2-way categorical interactions benefit strongly from CatBoost-style **Ordered Target Statistics (OTS)**, where each training row's target encoding is computed strictly from rows that precede it in a random permutation. Using a single static permutation has high variance on early rows, while averaging multiple permutations into one static matrix leaks target information across complementary prefix orders.
+
+Falcata solves both problems natively on GPU:
+
+1. **GPU Segmented Prefix Scan (`CatCTRPool(..., device="cuda")` / `fit_ordered_perms`)**: Builds both the full-data `EmbeddedCatCTRPool` lookup table and $M$ independent OTS training matrices directly on GPU using CUB radix sort (`(uid << 32) | inv_perm[row]`) and segmented exclusive prefix scans (`cub::DeviceScan::ExclusiveScanByKey`) for strictly causal per-category prefix counts and sums (using a causal running global prior for multiclass and the full-data global prior for scalar targets, matching CPU `CatCTRPool` across binary, regression, multiclass, weighted, and missing-category inputs).
+2. **Native Per-Tree Rotating Feature Views (`fit_ordered_datasets` + `flc.train(..., feature_views=views)`)**: Holds $M$ bin-aligned warm `TreeLearner`s and rotates to `views[iter % M]` on each boosting iteration **without resetting or re-scoring prior trees**. After training, attaching the single full-data `CatCTRPool` via `booster.set_cat_ctr_pool(pool)` preserves exact single-model (`1x`) inference on raw inputs across CPU, CUDA, `.txt`, and `.falb` serialization.
+
+```python
+import falcata as flc
+
+# 1. Fit full-data lookup table + 4 strictly causal OTS views on GPU
+pool = flc.CatCTRPool(max_order=2, priors=(1.0, 10.0), seed=42)
+views = pool.fit_ordered_datasets(
+    X_train,
+    y_train,
+    n_perms=4,
+    categorical_cols=cat_cols,
+    device="cuda",                  # or "auto" / "cpu"
+    dataset_params={"max_bin": 255},
+)
+
+# 2. Validation set uses the full-data lookup table (aligned to views[0])
+X_valid_ctr = pool.transform(X_valid)
+dvalid = flc.Dataset(
+    X_valid_ctr,
+    label=y_valid,
+    reference=views[0],
+    categorical_feature=cat_cols,
+)
+
+# 3. Train one Booster rotating across views[iter % 4] per tree
+booster = flc.train(
+    {
+        "device_type": "cuda",
+        "objective": "binary",
+        "metric": "auc",
+        "tree_structure": "oblivious",
+        "max_depth": 6,
+        "learning_rate": 0.05,
+        "seed": 42,
+    },
+    views[0],
+    num_boost_round=300,
+    valid_sets=[dvalid],
+    feature_views=views,
+)
+
+# 4. Embed the full-data pool for native 1x raw-input inference
+booster.set_cat_ctr_pool(pool)
+preds = booster.predict(X_test, device="cuda")
+```
+
+- **Compatible boosting & tree families**: Rotating `feature_views` works with `gbdt`, `rf`, `dart`, `oblivious`, `leaf_wise`, `honest`, quantized (`fixedpoint` / `stochastic`) and `none` gradients, bagging (including `bagging_freq > 1`), `row_mult`, `vector_leaf`, early stopping, and `rollback_one_iter()`.
+- **Constraints**: Every view in `feature_views` must be bin-aligned with `train_set` (`reference=views[0]`, handled automatically by `fit_ordered_datasets`). `feature_views` is guarded against `num_gpu > 1`, `trees_per_gradient > 1`, and multi-machine distributed training (call `booster.set_feature_views(None)` to clear).

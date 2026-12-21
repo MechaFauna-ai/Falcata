@@ -54,6 +54,12 @@ class ScoreUpdater {
 
   inline const Dataset* data() const { return data_; }
 
+  virtual void SetData(const Dataset* data) {
+    CHECK_NOTNULL(data);
+    CHECK_EQ(data->num_data(), num_data_);
+    data_ = data;
+  }
+
   virtual double* mutable_cuda_score() { return nullptr; }
 
   virtual inline void AddScore(double val, int cur_tree_id) {

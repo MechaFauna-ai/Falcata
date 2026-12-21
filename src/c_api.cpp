@@ -1484,6 +1484,31 @@ int FLC_BoosterSetRowMult(BoosterHandle handle, const uint8_t* row_mult, int32_t
   API_END();
 }
 
+void Booster::SetFeatureViews(const std::vector<const Dataset*>& views) {
+  UNIQUE_LOCK(mutex_)
+  boosting_->SetFeatureViews(views);
+}
+
+int FLC_BoosterSetFeatureViews(BoosterHandle handle, const DatasetHandle* views, int num_views) {
+  API_BEGIN();
+  CHECK_NOTNULL(handle);
+  if (num_views < 0) {
+    Falcata::Log::Fatal("FLC_BoosterSetFeatureViews: num_views (%d) must be >= 0", num_views);
+  }
+  std::vector<const Dataset*> view_ptrs;
+  if (num_views > 0) {
+    CHECK_NOTNULL(views);
+    view_ptrs.reserve(static_cast<size_t>(num_views));
+    for (int i = 0; i < num_views; ++i) {
+      CHECK_NOTNULL(views[i]);
+      view_ptrs.push_back(reinterpret_cast<const Dataset*>(views[i]));
+    }
+  }
+  Booster* ref_booster = reinterpret_cast<Booster*>(handle);
+  ref_booster->SetFeatureViews(view_ptrs);
+  API_END();
+}
+
 int FLC_BoosterGetNumClasses(BoosterHandle handle, int* out_len) {
   API_BEGIN();
   Booster* ref_booster = reinterpret_cast<Booster*>(handle);

@@ -374,6 +374,17 @@ class BaggingSampleStrategy : public SampleStrategy {
     }
   }
 
+  void SetDisableSubsetBagging(bool disable) override {
+    disable_subset_bagging_ = disable;
+    if (disable && is_use_subset_) {
+      is_use_subset_ = false;
+      tmp_subset_.reset();
+      if (bag_data_cnt_ < num_data_) {
+        need_re_bagging_ = true;
+      }
+    }
+  }
+
   void ResetSampleConfig(const Config* config, bool is_change_dataset) override {
     if (is_change_dataset && row_mult_active_) {
       ClearRowMult();
@@ -432,10 +443,12 @@ class BaggingSampleStrategy : public SampleStrategy {
       double average_bag_rate =
           (static_cast<double>(bag_data_cnt_) / num_data_) / config_->bagging_freq;
       is_use_subset_ = false;
-      if (row_mult_active_) {
-        // Keep zero-copy row_mult compaction active across ResetConfig.
+      if (row_mult_active_ || disable_subset_bagging_) {
+        // Keep zero-copy index-based bagging active across ResetConfig (and rotating feature views).
         is_use_subset_ = false;
-        need_re_bagging_ = true;
+        if (row_mult_active_) {
+          need_re_bagging_ = true;
+        }
       } else if (config_->device_type != std::string("cuda")) {
         const int group_threshold_usesubset = 100;
         const double average_bag_rate_threshold = 0.5;

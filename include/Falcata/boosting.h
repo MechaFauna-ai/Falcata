@@ -78,6 +78,15 @@ class FALCATA_EXPORT Boosting {
     Log::Fatal("SetRowMult is not supported for this boosting type");
   }
 
+  /*!
+  * \brief Register aligned training Dataset feature views for per-tree rotating Ordered Target
+  *        Statistics (iteration t trains on views[t % views.size()] without re-scoring prior trees).
+  *        Pass an empty vector to clear.
+  */
+  virtual void SetFeatureViews(const std::vector<const Dataset*>& /*views*/) {
+    Log::Fatal("SetFeatureViews is not supported for this boosting type");
+  }
+
 
 
   /*!
