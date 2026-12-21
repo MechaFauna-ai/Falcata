@@ -532,21 +532,24 @@ class FALCATA_EXPORT Boosting {
   */
   struct OutputConversion {
     enum Kind {
-      kNone = 0,          // identity (no objective transform)
-      kSigmoid = 1,       // 1.0 / (1.0 + exp(-param * x))
-      kSoftmax = 2,       // row-wise softmax over num_output classes
-      kExp = 3,           // exp(x)
-      kRegSqrt = 4,       // Sign(x) * x * x
-      kSoftplus = 5,      // max(x, 0.0) + log1p(exp(-fabs(x)))
-      kNormalize = 6,     // row-wise max(x, 0.0) / sum_j max(x_j, 0.0), uniform 1/K if sum <= 0
-      kMeanVariance = 7,  // 2-output [mu, log_std] -> [mu, exp(2 * clamp(log_std))]
-      kHostOnly = 8,      // unsupported on device: fall back to host ConvertRawToPrediction
+      kNone = 0,           // identity (no objective transform)
+      kSigmoid = 1,        // 1.0 / (1.0 + exp(-param * x))
+      kSoftmax = 2,        // row-wise softmax over num_output classes
+      kExp = 3,            // exp(x)
+      kRegSqrt = 4,        // Sign(x) * x * x
+      kSoftplus = 5,       // max(x, 0.0) + log1p(exp(-fabs(x)))
+      kNormalize = 6,      // row-wise max(x, 0.0) / sum_j max(x_j, 0.0), uniform 1/K if sum <= 0
+      kMeanVariance = 7,   // 2-output [mu, log_std] -> [mu, exp(2 * clamp(log_std))]
+      kSortQuantiles = 8,  // row-wise ascending sort for non-crossing multi-quantile outputs
+      kHostOnly = 9,       // unsupported on device: fall back to host ConvertRawToPrediction
     };
     Kind kind = kHostOnly;
     double param = 1.0;
     int average_divisor = 0;
     bool is_noop() const { return kind == kNone && average_divisor <= 1; }
-    bool is_rowwise() const { return kind == kSoftmax || kind == kNormalize || kind == kMeanVariance; }
+    bool is_rowwise() const {
+      return kind == kSoftmax || kind == kNormalize || kind == kMeanVariance || kind == kSortQuantiles;
+    }
     bool uses_transcendental() const {
       return kind == kSigmoid || kind == kSoftmax || kind == kExp || kind == kSoftplus || kind == kMeanVariance;
     }

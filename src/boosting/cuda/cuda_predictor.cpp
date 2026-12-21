@@ -840,6 +840,9 @@ std::shared_ptr<const CUDAPackedForest> CUDAPredictor::GetForest(const Boosting*
   auto& slot = forests_[std::make_tuple(device_id, double_thresholds, compact)];
   if (slot == nullptr) {
     slot = std::make_shared<const CUDAPackedForest>(boosting, double_thresholds, compact);
+    // InitFromHostVector uses cudaMemcpy on stream 0, which may return early via driver staging
+    // for <= 64 KB transfers; synchronize stream 0 before non-blocking predictor streams read it.
+    CUDASUCCESS_OR_FATAL(cudaStreamSynchronize(0));
   }
   return slot;
 }
@@ -853,6 +856,7 @@ std::shared_ptr<const CUDADeviceCatCTRPool> CUDAPredictor::GetCatCTRPool(const B
   auto& slot = cat_ctr_pools_[device_id];
   if (slot == nullptr) {
     slot = std::make_shared<const CUDADeviceCatCTRPool>(*host_pool, device_id);
+    CUDASUCCESS_OR_FATAL(cudaStreamSynchronize(0));
   }
   return slot;
 }
@@ -866,6 +870,7 @@ std::shared_ptr<const CUDADeviceFeaturePool> CUDAPredictor::GetFeaturePool(const
   auto& slot = feature_pools_[device_id];
   if (slot == nullptr) {
     slot = std::make_shared<const CUDADeviceFeaturePool>(*host_pool, device_id);
+    CUDASUCCESS_OR_FATAL(cudaStreamSynchronize(0));
   }
   return slot;
 }
@@ -879,6 +884,7 @@ std::shared_ptr<const CUDADeviceObliquePool> CUDAPredictor::GetObliquePool(const
   auto& slot = oblique_pools_[device_id];
   if (slot == nullptr) {
     slot = std::make_shared<const CUDADeviceObliquePool>(*host_pool, device_id);
+    CUDASUCCESS_OR_FATAL(cudaStreamSynchronize(0));
   }
   return slot;
 }
@@ -1627,10 +1633,12 @@ bool CanConvertOnDevice(const Boosting::OutputConversion& conv, bool determinist
     return false;
   }
   // deterministic=True requires bit-identity with host libm ConvertRawToPrediction: exact IEEE-754
-  // algebraic ops (average division, reg_sqrt) match bit-for-bit on device, while transcendentals
-  // (exp/log1p) and row-wise butterfly reductions (kNormalize) can differ by 1 ULP from host order
-  // and stay on the host in deterministic mode.
-  if (deterministic && (conv.uses_transcendental() || conv.is_rowwise())) {
+  // algebraic ops (average division, reg_sqrt, row-wise quantile sorting) match bit-for-bit on device,
+  // while transcendentals (exp/log1p) and row-wise butterfly reductions (kNormalize) can differ by 1 ULP
+  // from host order and stay on the host in deterministic mode.
+  if (deterministic &&
+      (conv.uses_transcendental() ||
+       (conv.is_rowwise() && conv.kind != Boosting::OutputConversion::kSortQuantiles))) {
     return false;
   }
   return true;

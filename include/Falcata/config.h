@@ -151,7 +151,7 @@ struct Config {
   // [no-automatically-extract]
   // [no-save]
   // type = enum
-  // options = regression, regression_l1, huber, fair, poisson, quantile, mape, gamma, tweedie, survival_aft, survival_cox, rmse_with_uncertainty, binary, multiclass, multiclassova, cross_entropy, cross_entropy_lambda, lambdarank, rank_xendcg
+  // options = regression, regression_l1, huber, fair, poisson, quantile, multi_quantile, mape, gamma, tweedie, survival_aft, survival_cox, rmse_with_uncertainty, binary, multiclass, multiclassova, cross_entropy, cross_entropy_lambda, lambdarank, rank_xendcg
   // alias = objective_type, app, application, loss
   // desc = regression application
   // descl2 = ``regression``, L2 loss, aliases: ``regression_l2``, ``l2``, ``mean_squared_error``, ``mse``, ``l2_root``, ``root_mean_squared_error``, ``rmse``
@@ -160,6 +160,7 @@ struct Config {
   // descl2 = ``fair``, `Fair loss <https://www.kaggle.com/c/allstate-claims-severity/discussion/24520>`__
   // descl2 = ``poisson``, `Poisson regression <https://en.wikipedia.org/wiki/Poisson_regression>`__
   // descl2 = ``quantile``, `Quantile regression <https://en.wikipedia.org/wiki/Quantile_regression>`__
+  // descl2 = ``multi_quantile``, joint multi-quantile pinball regression over a vector of levels ``quantile_alpha`` (aliases: ``multiquantile``, ``quantile_multi``); supports both ``tree_mode="scalar"`` and shared-structure GPU ``tree_mode="vector_leaf"`` with optional ``quantile_non_crossing=true``
   // descl2 = ``mape``, `MAPE loss <https://en.wikipedia.org/wiki/Mean_absolute_percentage_error>`__, aliases: ``mean_absolute_percentage_error``
   // descl2 = ``gamma``, Gamma regression with log-link. It might be useful, e.g., for modeling insurance claims severity, or for any target that might be `gamma-distributed <https://en.wikipedia.org/wiki/Gamma_distribution#Occurrence_and_applications>`__
   // descl2 = ``tweedie``, Tweedie regression with log-link. It might be useful, e.g., for modeling total loss in insurance, or for any target that might be `tweedie-distributed <https://en.wikipedia.org/wiki/Tweedie_distribution#Occurrence_and_applications>`__
@@ -1169,6 +1170,17 @@ struct Config {
   // desc = parameter for `Huber loss <https://en.wikipedia.org/wiki/Huber_loss>`__ and `Quantile regression <https://en.wikipedia.org/wiki/Quantile_regression>`__
   double alpha = 0.9;
 
+  // type = multi-double
+  // default = None
+  // alias = quantile_alphas
+  // desc = used only in ``multi_quantile`` application and ``multi_quantile`` metric
+  // desc = list of quantile levels in ``(0, 1)`` to fit jointly (at least 2 values, e.g. ``0.1,0.5,0.9``)
+  std::vector<double> quantile_alpha;
+
+  // desc = used only in ``multi_quantile`` application
+  // desc = if ``true``, enforce non-crossing quantile predictions by sorting each row's quantile outputs in ascending order (requires ascending ``quantile_alpha``)
+  bool quantile_non_crossing = false;
+
   // check = >0.0
   // desc = used only in ``fair`` ``regression`` application
   // desc = parameter for `Fair loss <https://www.kaggle.com/c/allstate-claims-severity/discussion/24520>`__
@@ -1239,6 +1251,7 @@ struct Config {
   // descl2 = ``l2``, square loss, aliases: ``mean_squared_error``, ``mse``, ``regression_l2``, ``regression``
   // descl2 = ``rmse``, root square loss, aliases: ``root_mean_squared_error``, ``l2_root``
   // descl2 = ``quantile``, `Quantile regression <https://en.wikipedia.org/wiki/Quantile_regression>`__
+  // descl2 = ``multi_quantile``, mean pinball loss across all ``quantile_alpha`` levels on raw (pre-rearrangement) quantile scores for ``multi_quantile`` regression (aliases: ``multiquantile``, ``quantile_multi``, ``multi_pinball``)
   // descl2 = ``mape``, `MAPE loss <https://en.wikipedia.org/wiki/Mean_absolute_percentage_error>`__, aliases: ``mean_absolute_percentage_error``
   // descl2 = ``huber``, `Huber loss <https://en.wikipedia.org/wiki/Huber_loss>`__
   // descl2 = ``fair``, `Fair loss <https://www.kaggle.com/c/allstate-claims-severity/discussion/24520>`__
@@ -1590,6 +1603,9 @@ inline std::string ParseObjectiveAlias(const std::string& type) {
   } else if (type == std::string("rmse_with_uncertainty") || type == std::string("rmsewithuncertainty")
              || type == std::string("gaussian_nll")) {
     return "rmse_with_uncertainty";
+  } else if (type == std::string("multi_quantile") || type == std::string("multiquantile")
+             || type == std::string("quantile_multi")) {
+    return "multi_quantile";
   } else if (type == std::string("rank_xendcg") || type == std::string("xendcg") || type == std::string("xe_ndcg")
              || type == std::string("xe_ndcg_mart") || type == std::string("xendcg_mart")) {
     return "rank_xendcg";
@@ -1636,6 +1652,9 @@ inline std::string ParseMetricAlias(const std::string& type) {
   } else if (type == std::string("rmse_with_uncertainty") || type == std::string("rmsewithuncertainty")
              || type == std::string("gaussian_nll")) {
     return "rmse_with_uncertainty";
+  } else if (type == std::string("multi_quantile") || type == std::string("multiquantile")
+             || type == std::string("quantile_multi") || type == std::string("multi_pinball")) {
+    return "multi_quantile";
   } else if (type == std::string("none") || type == std::string("null") || type == std::string("custom") || type == std::string("na")) {
     return "custom";
   }

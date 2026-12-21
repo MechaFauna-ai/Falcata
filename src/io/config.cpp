@@ -564,6 +564,36 @@ void Config::CheckParamConflict(const std::unordered_map<std::string, std::strin
                  num_class);
     }
   }
+  const bool objective_is_mq = (objective == std::string("multi_quantile"));
+  if (objective_is_mq) {
+    if (quantile_alpha.size() < 2) {
+      Log::Fatal("objective=multi_quantile requires quantile_alpha with at least 2 levels in (0, 1), got %zu. "
+                 "For a single quantile use objective=quantile with alpha.",
+                 quantile_alpha.size());
+    }
+    for (size_t k = 0; k < quantile_alpha.size(); ++k) {
+      if (!std::isfinite(quantile_alpha[k]) || !(quantile_alpha[k] > 0.0 && quantile_alpha[k] < 1.0)) {
+        Log::Fatal("multi_quantile requires every quantile_alpha in (0, 1), got quantile_alpha[%zu]=%g",
+                   k, quantile_alpha[k]);
+      }
+      if (quantile_non_crossing && k > 0 && quantile_alpha[k] < quantile_alpha[k - 1]) {
+        Log::Fatal("quantile_non_crossing=true requires quantile_alpha to be sorted in ascending order "
+                   "(got quantile_alpha[%zu]=%g < quantile_alpha[%zu]=%g).",
+                   k, quantile_alpha[k], k - 1, quantile_alpha[k - 1]);
+      }
+    }
+    const int k_quantiles = static_cast<int>(quantile_alpha.size());
+    if (num_class == 1) {
+      if (params.count("num_class") != 0) {
+        Log::Info("multi_quantile with %d quantile_alpha levels overrides num_class=1 to %d.",
+                  k_quantiles, k_quantiles);
+      }
+      num_class = k_quantiles;
+    } else if (num_class != k_quantiles) {
+      Log::Fatal("multi_quantile num_class (%d) must match len(quantile_alpha) (%d).",
+                 num_class, k_quantiles);
+    }
+  }
   int num_class_check = num_class;
   const bool objective_is_uq = (objective == std::string("rmse_with_uncertainty"));
   bool objective_type_multiclass = CheckMultiClassObjective(objective) ||
@@ -573,13 +603,14 @@ void Config::CheckParamConflict(const std::unordered_map<std::string, std::strin
     if (num_class_check <= 1) {
       Log::Fatal("Number of classes should be specified and greater than 1 for multiclass training");
     }
-  } else if (!objective_is_uq) {
+  } else if (!objective_is_uq && !objective_is_mq) {
     if (task == TaskType::kTrain && num_class_check != 1) {
       Log::Fatal("Number of classes must be 1 for non-multiclass training");
     }
   }
   for (std::string metric_type : metric) {
     const bool metric_is_uq = (metric_type == std::string("rmse_with_uncertainty"));
+    const bool metric_is_mq = (metric_type == std::string("multi_quantile"));
     bool metric_type_multiclass = (CheckMultiClassObjective(metric_type)
                                    || metric_type == std::string("multi_logloss")
                                    || metric_type == std::string("multi_error")
@@ -591,9 +622,19 @@ void Config::CheckParamConflict(const std::unordered_map<std::string, std::strin
         Log::Fatal("rmse_with_uncertainty objective only supports rmse_with_uncertainty (or custom) metric, got '%s'",
                    metric_type.c_str());
       }
+    } else if (objective_is_mq) {
+      if (!metric_is_mq && metric_type != std::string("custom")) {
+        Log::Fatal("multi_quantile objective only supports multi_quantile (or custom) metric, got '%s'",
+                   metric_type.c_str());
+      }
     } else if (metric_is_uq) {
       if (!(objective == std::string("custom") && num_class_check == 2)) {
         Log::Fatal("rmse_with_uncertainty metric requires objective=rmse_with_uncertainty (or custom with num_class=2)");
+      }
+    } else if (metric_is_mq) {
+      if (!(objective == std::string("custom") && num_class_check > 1 &&
+            static_cast<int>(quantile_alpha.size()) == num_class_check)) {
+        Log::Fatal("multi_quantile metric requires objective=multi_quantile (or custom with num_class == len(quantile_alpha))");
       }
     } else if ((objective_type_multiclass && !metric_type_multiclass)
                || (!objective_type_multiclass && metric_type_multiclass)) {
@@ -603,13 +644,13 @@ void Config::CheckParamConflict(const std::unordered_map<std::string, std::strin
 
   if (tree_mode == std::string("vector_leaf") && task == TaskType::kTrain) {
     const bool multi_target =
-        objective == std::string("multi_regression") && num_class > 1;
+        (objective == std::string("multi_regression") || objective == std::string("multi_quantile")) && num_class > 1;
     if (!multi_target && (objective != std::string("regression") || num_class != 1)) {
       Log::Fatal(
-          "tree_mode=vector_leaf training supports objective=multi_regression "
+          "tree_mode=vector_leaf training supports objective=multi_regression or multi_quantile "
           "with num_class>1 (vector-leaf multi-target) or objective=regression "
           "with num_class=1 (the T=1 plumbing milestone). Use tree_mode=scalar "
-          "with objective=multi_regression for the round-robin baseline.");
+          "for the round-robin baseline.");
     }
     if (device_type != std::string("cpu") && device_type != std::string("cuda")) {
       Log::Fatal(
@@ -691,7 +732,7 @@ void Config::CheckParamConflict(const std::unordered_map<std::string, std::strin
         Log::Fatal("tree_mode=vector_leaf multi-target training is "
                    "single-GPU, single-machine only.");
       }
-      if (boost_from_average) {
+      if (boost_from_average && objective != std::string("multi_quantile")) {
         // per-target init scores would need a per-target AddBias on the first
         // tree; the first trees fit the target means instead
         Log::Warning("boost_from_average is disabled for vector-leaf "
@@ -957,7 +998,8 @@ void Config::CheckParamConflict(const std::unordered_map<std::string, std::strin
       // non-quantized path, which matches CPU exactly
       quant_incompatible_request = "interaction constraints";
     } else if (tree_mode == std::string("vector_leaf") &&
-               !(objective == std::string("multi_regression") && num_class > 1)) {
+               !((objective == std::string("multi_regression") || objective == std::string("multi_quantile")) &&
+                 num_class > 1)) {
       // multi-target vector-leaf trees DO run quantized (one discretized
       // gradient plane per target); the T=1 plumbing milestone does not
       quant_incompatible_request = "single-target vector-leaf trees";
@@ -1238,6 +1280,11 @@ void Config::CheckMultiGPUBoostingSupport() const {
       Log::Fatal("bagging_by_query=true is not supported with row-partitioned multi-GPU training "
                  "(num_gpu=%d > 1 with tree_learner=%s); use num_gpu=1 or tree_learner=feature.",
                  num_gpu, tree_learner.c_str());
+    }
+    if (objective == std::string("multi_quantile")) {
+      Log::Fatal("Multi-GPU training (num_gpu=%d > 1) is not supported with objective=multi_quantile "
+                 "(per-leaf quantile renewal requires single-GPU); set num_gpu=1.",
+                 num_gpu);
     }
   }
 }

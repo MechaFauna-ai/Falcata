@@ -10,6 +10,7 @@
 
 #include "binary_metric.hpp"
 #include "map_metric.hpp"
+#include "multi_quantile_metric.hpp"
 #include "multiclass_metric.hpp"
 #include "rank_metric.hpp"
 #include "regression_metric.hpp"
@@ -18,6 +19,7 @@
 #include "xentropy_metric.hpp"
 
 #include "cuda/cuda_binary_metric.hpp"
+#include "cuda/cuda_multi_quantile_metric.hpp"
 #include "cuda/cuda_multiclass_metric.hpp"
 #include "cuda/cuda_regression_metric.hpp"
 #include "cuda/cuda_rmse_with_uncertainty_metric.hpp"
@@ -39,6 +41,8 @@ Metric* Metric::CreateMetric(const std::string& type, const Config& config) {
       return new CUDAL1Metric(config);
     } else if (type == std::string("quantile")) {
       return new CUDAQuantileMetric(config);
+    } else if (type == std::string("multi_quantile")) {
+      return new CUDAMultiQuantileMetric(config);
     } else if (type == std::string("huber")) {
       return new CUDAHuberLossMetric(config);
     } else if (type == std::string("fair")) {
@@ -111,6 +115,8 @@ Metric* Metric::CreateMetric(const std::string& type, const Config& config) {
       return new L1Metric(config);
     } else if (type == std::string("quantile")) {
       return new QuantileMetric(config);
+    } else if (type == std::string("multi_quantile")) {
+      return new MultiQuantileMetric(config);
     } else if (type == std::string("huber")) {
       return new HuberLossMetric(config);
     } else if (type == std::string("fair")) {

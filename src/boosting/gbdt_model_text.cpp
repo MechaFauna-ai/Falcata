@@ -875,9 +875,10 @@ int GBDT::CheckLeafValueDimensions(const std::vector<const Tree*>& models) const
           leaf_value_dim, leaf_value_dim, num_tree_per_iteration_, num_class_);
     }
     if (objective_function_ != nullptr &&
-        std::string(objective_function_->GetName()) != std::string("multi_regression")) {
+        std::string(objective_function_->GetName()) != std::string("multi_regression") &&
+        std::string(objective_function_->GetName()) != std::string("multi_quantile")) {
       Log::Fatal(
-          "Vector-leaf models require objective=multi_regression (or no stored "
+          "Vector-leaf models require objective=multi_regression or multi_quantile (or no stored "
           "objective for raw-score-only models), got objective=%s",
           objective_function_->GetName());
     }
@@ -1372,7 +1373,11 @@ std::unique_ptr<Boosting> GBDT::Clone(int start_iteration, int num_iteration) co
       }
       const double ratio = std::exp(log_ratio);
       copy->Shrinkage(ratio);
-      if (src_idx < static_cast<size_t>(num_outputs) && src_idx < boost_from_average_bias_.size()) {
+      if (vector_leaf_mode_) {
+        if (src_idx == 0) {
+          RestoreVectorLeafLazyBias(copy.get(), ratio);
+        }
+      } else if (src_idx < static_cast<size_t>(num_outputs) && src_idx < boost_from_average_bias_.size()) {
         const double bias = boost_from_average_bias_[src_idx];
         if (std::fabs(bias) > kEpsilon) {
           copy->AddBias(bias * (1.0 - ratio));

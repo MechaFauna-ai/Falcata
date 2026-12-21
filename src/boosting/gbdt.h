@@ -881,6 +881,9 @@ class GBDT : public GBDTBase {
    *  Acquires instance_mutex_ (non-recursive); callers MUST NOT hold instance_mutex_. */
   void FlushLazyShrinkage() const;
 
+  /*! \brief Restore per-target boost_from_average bias onto tree 0 of a vector-leaf model after Shrinkage(ratio). */
+  void RestoreVectorLeafLazyBias(Tree* tree, double ratio) const;
+
   /*! \brief Reset lazy shrinkage tracking to identity after direct model replacement. */
   inline void ResetLazyShrinkage() {
     lazy_log_scale_ = 0.0;

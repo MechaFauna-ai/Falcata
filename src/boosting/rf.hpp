@@ -309,7 +309,7 @@ class RF : public GBDT {
                                      bag_data_indices.data(), bag_data_cnt, grown);
         } else {
           if (grown) {
-            tree_learner_->RenewTreeOutput(new_tree.get(), objective_function_, residual_getter,
+            tree_learner_->RenewTreeOutputForClass(cur_tree_id, new_tree.get(), objective_function_, residual_getter,
               num_data_, bag_data_indices.data(), bag_data_cnt, renew_score);
           }
           if (std::fabs(init_scores_[cur_tree_id]) > kEpsilon) {
@@ -619,7 +619,7 @@ class RF : public GBDT {
           ApplyBreimanBinaryRFLeaves(learner, new_tree.get(), cur_tree_id, nullptr, round.bag_cnt, grown_slot);
         } else {
           if (round.bag_cnt > 0 && train_data_->num_features() > 0) {
-            learner->RenewTreeOutput(new_tree.get(), objective_function_, residual_getter,
+            learner->RenewTreeOutputForClass(cur_tree_id, new_tree.get(), objective_function_, residual_getter,
               num_data_, nullptr, round.bag_cnt, renew_score);
           }
           if (std::fabs(init_scores_[cur_tree_id]) > kEpsilon) {

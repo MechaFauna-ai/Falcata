@@ -116,7 +116,7 @@ Core Parameters
 
    -  **Note**: can be used only in CLI version; for language-specific packages you can use the correspondent functions
 
--  ``objective`` :raw-html:`<a id="objective" title="Permalink to this parameter" href="#objective">&#x1F517;&#xFE0E;</a>`, default = ``regression``, type = enum, options: ``regression``, ``regression_l1``, ``huber``, ``fair``, ``poisson``, ``quantile``, ``mape``, ``gamma``, ``tweedie``, ``survival_aft``, ``survival_cox``, ``rmse_with_uncertainty``, ``binary``, ``multiclass``, ``multiclassova``, ``cross_entropy``, ``cross_entropy_lambda``, ``lambdarank``, ``rank_xendcg``, aliases: ``objective_type``, ``app``, ``application``, ``loss``
+-  ``objective`` :raw-html:`<a id="objective" title="Permalink to this parameter" href="#objective">&#x1F517;&#xFE0E;</a>`, default = ``regression``, type = enum, options: ``regression``, ``regression_l1``, ``huber``, ``fair``, ``poisson``, ``quantile``, ``multi_quantile``, ``mape``, ``gamma``, ``tweedie``, ``survival_aft``, ``survival_cox``, ``rmse_with_uncertainty``, ``binary``, ``multiclass``, ``multiclassova``, ``cross_entropy``, ``cross_entropy_lambda``, ``lambdarank``, ``rank_xendcg``, aliases: ``objective_type``, ``app``, ``application``, ``loss``
 
    -  regression application
 
@@ -131,6 +131,8 @@ Core Parameters
       -  ``poisson``, `Poisson regression <https://en.wikipedia.org/wiki/Poisson_regression>`__
 
       -  ``quantile``, `Quantile regression <https://en.wikipedia.org/wiki/Quantile_regression>`__
+
+      -  ``multi_quantile``, joint multi-quantile pinball regression over a vector of levels ``quantile_alpha`` (aliases: ``multiquantile``, ``quantile_multi``); supports both ``tree_mode="scalar"`` and shared-structure GPU ``tree_mode="vector_leaf"`` with optional ``quantile_non_crossing=true``
 
       -  ``mape``, `MAPE loss <https://en.wikipedia.org/wiki/Mean_absolute_percentage_error>`__, aliases: ``mean_absolute_percentage_error``
 
@@ -1398,6 +1400,18 @@ Objective Parameters
 
    -  parameter for `Huber loss <https://en.wikipedia.org/wiki/Huber_loss>`__ and `Quantile regression <https://en.wikipedia.org/wiki/Quantile_regression>`__
 
+-  ``quantile_alpha`` :raw-html:`<a id="quantile_alpha" title="Permalink to this parameter" href="#quantile_alpha">&#x1F517;&#xFE0E;</a>`, default = ``None``, type = multi-double, aliases: ``quantile_alphas``
+
+   -  used only in ``multi_quantile`` application and ``multi_quantile`` metric
+
+   -  list of quantile levels in ``(0, 1)`` to fit jointly (at least 2 values, e.g. ``0.1,0.5,0.9``)
+
+-  ``quantile_non_crossing`` :raw-html:`<a id="quantile_non_crossing" title="Permalink to this parameter" href="#quantile_non_crossing">&#x1F517;&#xFE0E;</a>`, default = ``false``, type = bool
+
+   -  used only in ``multi_quantile`` application
+
+   -  if ``true``, enforce non-crossing quantile predictions by sorting each row's quantile outputs in ascending order (requires ascending ``quantile_alpha``)
+
 -  ``fair_c`` :raw-html:`<a id="fair_c" title="Permalink to this parameter" href="#fair_c">&#x1F517;&#xFE0E;</a>`, default = ``1.0``, type = double, constraints: ``fair_c > 0.0``
 
    -  used only in ``fair`` ``regression`` application
@@ -1482,6 +1496,8 @@ Metric Parameters
       -  ``rmse``, root square loss, aliases: ``root_mean_squared_error``, ``l2_root``
 
       -  ``quantile``, `Quantile regression <https://en.wikipedia.org/wiki/Quantile_regression>`__
+
+      -  ``multi_quantile``, mean pinball loss across all ``quantile_alpha`` levels on raw (pre-rearrangement) quantile scores for ``multi_quantile`` regression (aliases: ``multiquantile``, ``quantile_multi``, ``multi_pinball``)
 
       -  ``mape``, `MAPE loss <https://en.wikipedia.org/wiki/Mean_absolute_percentage_error>`__, aliases: ``mean_absolute_percentage_error``
 

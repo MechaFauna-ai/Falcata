@@ -708,6 +708,24 @@ class ScopedGBDTCUDADeviceGuard {
 
 }  // namespace
 
+void GBDT::RestoreVectorLeafLazyBias(Tree* tree, double ratio) const {
+  if (boost_from_average_bias_.size() != static_cast<size_t>(leaf_value_dim_)) {
+    return;
+  }
+  std::vector<double> delta(static_cast<size_t>(leaf_value_dim_), 0.0);
+  bool any = false;
+  for (int k = 0; k < leaf_value_dim_; ++k) {
+    const double bias = boost_from_average_bias_[static_cast<size_t>(k)];
+    if (std::fabs(bias) > kEpsilon) {
+      delta[static_cast<size_t>(k)] = bias * (1.0 - ratio);
+      any = true;
+    }
+  }
+  if (any) {
+    tree->AddBiasVec(delta);
+  }
+}
+
 void GBDT::FlushLazyShrinkage() const {
   if (!has_pending_lazy_shrink_.load(std::memory_order_acquire)) {
     return;
@@ -740,8 +758,12 @@ void GBDT::FlushLazyShrinkage() const {
       }
       const double ratio = std::exp(log_ratio);
       models_[i]->Shrinkage(ratio);
-      if (i < static_cast<size_t>(num_outputs) &&
-          i < boost_from_average_bias_.size()) {
+      if (vector_leaf_mode_) {
+        if (i == 0) {
+          RestoreVectorLeafLazyBias(models_[i].get(), ratio);
+        }
+      } else if (i < static_cast<size_t>(num_outputs) &&
+                 i < boost_from_average_bias_.size()) {
         const double bias = boost_from_average_bias_[i];
         if (std::fabs(bias) > kEpsilon) {
           models_[i]->AddBias(bias * (1.0 - ratio));
@@ -770,7 +792,7 @@ void GBDT::ScaleExistingModel(const double factor) {
       score_updater->MultiplyScore(factor, cur_tree_id);
     }
     if (cur_tree_id < static_cast<int>(boost_from_average_bias_.size()) &&
-        cur_tree_id < static_cast<int>(models_.size())) {
+        (vector_leaf_mode_ ? !models_.empty() : cur_tree_id < static_cast<int>(models_.size()))) {
       const double bias = boost_from_average_bias_[cur_tree_id];
       if (std::fabs(bias) > kEpsilon) {
         const double delta_bias = bias * (1.0 - factor);
@@ -990,6 +1012,7 @@ double GBDT::BoostFromAverage(int class_id, bool update_scorer) {
       }
     } else if (std::string(objective_function_->GetName()) == std::string("regression_l1")
                || std::string(objective_function_->GetName()) == std::string("quantile")
+               || std::string(objective_function_->GetName()) == std::string("multi_quantile")
                || std::string(objective_function_->GetName()) == std::string("mape")) {
       Log::Warning("Disabling boost_from_average in %s may cause the slow convergence", objective_function_->GetName());
     }
@@ -1222,8 +1245,8 @@ bool GBDT::TrainOneIter(const score_t* gradients, const score_t* hessians) {
       should_continue = true;
       auto score_ptr = train_score_updater_->score() + offset;
       auto residual_getter = [score_ptr](const label_t* label, int i) {return static_cast<double>(label[i]) - score_ptr[i]; };
-      tree_learner_->RenewTreeOutput(new_tree.get(), objective_function_, residual_getter,
-                                     num_data_, bag_data_indices.data(), bag_data_cnt, train_score_updater_->score());
+      tree_learner_->RenewTreeOutputForClass(cur_tree_id, new_tree.get(), objective_function_, residual_getter,
+                                             num_data_, bag_data_indices.data(), bag_data_cnt, score_ptr);
       // shrinkage by learning rate
       new_tree->Shrinkage(TreeShrinkage());
       // update score
@@ -1438,8 +1461,8 @@ bool GBDT::AddGrownRound() {
       const size_t offset = static_cast<size_t>(cur_tree_id) * num_data_;
       auto score_ptr = train_score_updater_->score() + offset;
       auto residual_getter = [score_ptr](const label_t* label, int i) {return static_cast<double>(label[i]) - score_ptr[i]; };
-      learner->RenewTreeOutput(new_tree.get(), objective_function_, residual_getter, num_data_, nullptr,
-                               round.bag_cnt, train_score_updater_->score());
+      learner->RenewTreeOutputForClass(cur_tree_id, new_tree.get(), objective_function_, residual_getter, num_data_,
+                                       nullptr, round.bag_cnt, score_ptr);
       new_tree->Shrinkage(TreeShrinkage());
       train_score_updater_->AddScore(learner, new_tree.get(), cur_tree_id);
       if (round.bag != nullptr && num_data_ - round.bag_cnt > 0) {
@@ -1608,6 +1631,14 @@ bool GBDT::VectorTrainOneIter() {
   // gradient buffers are never re-packed. GOSS, query bagging and balanced
   // bagging are gated off by the config layer.
   const double applied_shrink_factor = ApplyModelShrinkage();
+  std::vector<double> init_scores(static_cast<size_t>(leaf_value_dim_), 0.0);
+  if (models_.empty()) {
+    boost_from_average_bias_.assign(static_cast<size_t>(leaf_value_dim_), 0.0);
+    for (int k = 0; k < leaf_value_dim_; ++k) {
+      init_scores[static_cast<size_t>(k)] = BoostFromAverage(k, true);
+      boost_from_average_bias_[static_cast<size_t>(k)] = init_scores[static_cast<size_t>(k)];
+    }
+  }
   Boosting();
   score_t* gradients = gradients_pointer_;
   const score_t* hessians = hessians_pointer_;
@@ -1661,13 +1692,41 @@ bool GBDT::VectorTrainOneIter() {
   bool should_continue = false;
   if (new_tree->num_leaves() > 1) {
     should_continue = true;
-    // no RenewTreeOutput: multi_regression is not a renewal objective
+    if (objective_function_->IsRenewTreeOutput()) {
+      tree_learner_->RenewTreeOutputVector(new_tree.get(), objective_function_, train_score_updater_->score());
+    }
     new_tree->Shrinkage(shrinkage_rate_);
     UpdateScore(new_tree.get(), 0);
+    bool has_init_bias = false;
+    for (double b : init_scores) {
+      if (std::fabs(b) > kEpsilon) {
+        has_init_bias = true;
+        break;
+      }
+    }
+    if (has_init_bias) {
+      new_tree->AddBiasVec(init_scores);
+    }
   } else {
-    // boost_from_average is disabled for vector-leaf training (config layer),
-    // so a stump contributes nothing
-    new_tree->AsConstantTree(0, num_data_);
+    if (models_.empty() &&
+        !config_->boost_from_average &&
+        train_data_->num_features() > 0 &&
+        !train_score_updater_->has_init_score() &&
+        std::string(objective_function_->GetName()) == std::string("multi_quantile")) {
+      boost_from_average_bias_.assign(static_cast<size_t>(leaf_value_dim_), 0.0);
+      for (int k = 0; k < leaf_value_dim_; ++k) {
+        const double b = ObtainAutomaticInitialScore(objective_function_, k);
+        init_scores[static_cast<size_t>(k)] = b;
+        boost_from_average_bias_[static_cast<size_t>(k)] = b;
+        if (std::fabs(b) > kEpsilon) {
+          train_score_updater_->AddScore(b, k);
+          for (auto& score_updater : valid_score_updater_) {
+            score_updater->AddScore(b, k);
+          }
+        }
+      }
+    }
+    new_tree->AsConstantTreeVec(init_scores, num_data_);
   }
   CheckLeafOutputsAreFinite(new_tree.get(), iter_, 0);
   PushModelTree(std::move(new_tree));
@@ -1716,8 +1775,12 @@ void GBDT::RollbackOneIter() {
       }
       const double ratio = std::exp(log_ratio);
       models_[curr_tree]->Shrinkage(ratio);
-      if (curr_tree < static_cast<size_t>(num_outputs) &&
-          curr_tree < boost_from_average_bias_.size()) {
+      if (vector_leaf_mode_) {
+        if (curr_tree == 0) {
+          RestoreVectorLeafLazyBias(models_[curr_tree].get(), ratio);
+        }
+      } else if (curr_tree < static_cast<size_t>(num_outputs) &&
+                 curr_tree < boost_from_average_bias_.size()) {
         const double bias = boost_from_average_bias_[curr_tree];
         if (std::fabs(bias) > kEpsilon) {
           models_[curr_tree]->AddBias(bias * (1.0 - ratio));
@@ -2148,7 +2211,7 @@ void GBDT::ResetTrainingData(const Dataset* train_data, const ObjectiveFunction*
   // check the incoming objective before taking it: a Fatal here must leave GBDT on its previous objective (the
   // caller still owns that one, and frees the rejected one while unwinding)
   if (objective_function != nullptr) {
-    CHECK_EQ(num_tree_per_iteration_, objective_function->NumModelPerIteration());
+    CHECK_EQ(NumOutputPerIteration(), objective_function->NumModelPerIteration());
     if (objective_function->IsRenewTreeOutput() && !config_->monotone_constraints.empty()) {
       Log::Fatal("Cannot use ``monotone_constraints`` in %s objective, please disable it.", objective_function->GetName());
     }

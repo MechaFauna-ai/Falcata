@@ -491,4 +491,46 @@ members = booster.predict_virtual_ensemble(
 | `binary` / `cross_entropy` | `(n, 3)`: `[mean_prob, knowledge_mi, data_entropy]` |
 | `multiclass` | `(n, 3)`: `[total_entropy, knowledge_mi, data_entropy]` |
 | Scalar regression / survival / ranking | `(n, 2)`: `[mean, knowledge_var]` |
-| `multi_regression` / `multiclassova` (`C > 1`) | `(n, C, 2)`: `[mean_c, knowledge_var_c]` per target |
+| `multi_regression` / `multi_quantile` / `multiclassova` (`C > 1`) | `(n, C, 2)`: `[mean_c, knowledge_var_c]` per target / quantile |
+
+---
+
+## 10. Multi-Quantile Regression & Non-Crossing Intervals (`objective="multi_quantile"`)
+
+Fit an arbitrary vector of quantile levels $\alpha = (\alpha_0, \dots, \alpha_{K-1}) \in (0, 1)^K$ in a **single model** against standard 1-D regression labels `y` by minimizing mean pinball loss $\frac{1}{K}\sum_{k=0}^{K-1} \rho_{\alpha_k}(y - \hat{q}_k(x))$:
+
+- **Shared-structure GPU vector-leaf mode (`tree_mode="vector_leaf"`, CUDA, $2 \le K \le 16$)**: Because pinball loss has identical per-row Hessians ($h_{k,i} = w_i$) across all quantile levels, Falcata builds **one shared-structure tree per iteration** whose leaves hold all $K$ quantile outputs (`leaf_value_dim = K`) and renews every leaf's $K$-element quantile vector directly on GPU via exact weighted per-leaf percentiles (`PercentileDevice`). Supports both FP64 and quantized (`fixedpoint` / `stochastic`) gradients, bagging, sample weights, `boost_from_average`, `model_shrink_rate`, and SGLB (`langevin=True`).
+- **Scalar round-robin mode (`tree_mode="scalar"`, CPU & CUDA, any $K \ge 2$)**: Grows $K$ independent trees per iteration (equivalent to training $K$ separate `objective="quantile"` models, using full `float64` precision for `quantile_alpha` vs `float32` `alpha` in single-target `quantile`) and works with all boosting and tree families (`gbdt`, `rf`, `dart`, `oblivious`, `honest`, `langevin`).
+- **Non-crossing rearrangement (`quantile_non_crossing=True`)**: Enforces $\hat{q}_0(x) \le \hat{q}_1(x) \le \dots \le \hat{q}_{K-1}(x)$ by sorting each row's quantile outputs in ascending order at prediction time (on both CPU and GPU; requires ascending `quantile_alpha`; `raw_score=True` bypasses sorting).
+- **Default metric (`metric="multi_quantile"`)**: Weighted mean pinball loss across all $K$ levels on raw (pre-rearrangement) quantile margins — matching the exact loss optimized during training — evaluated directly on GPU device score buffers with deterministic 2-stage block reduction.
+
+```python
+import numpy as np
+import falcata as flc
+
+alphas = [0.05, 0.25, 0.5, 0.75, 0.95]
+dtrain = flc.Dataset(X_train, label=y_train, params={"device_type": "cuda"})
+booster = flc.train(
+    {
+        "device_type": "cuda",
+        "objective": "multi_quantile",
+        "quantile_alpha": alphas,
+        "quantile_non_crossing": True,
+        "tree_mode": "vector_leaf",   # 1 shared-structure tree/iter instead of 5
+        "learning_rate": 0.05,
+        "num_leaves": 31,
+        "seed": 42,
+    },
+    dtrain,
+    num_boost_round=300,
+)
+
+# Shape: (n_test, len(alphas)), guaranteed monotonically non-decreasing across columns
+q_pred = booster.predict(X_test, device="cuda")
+
+# Conformalized Quantile Regression (CQR) for finite-sample 90% coverage
+q_cal = booster.predict(X_cal, device="cuda")
+scores = np.maximum(q_cal[:, 0] - y_cal, y_cal - q_cal[:, -1])
+q_hat = np.quantile(scores, np.ceil((len(y_cal) + 1) * 0.9) / len(y_cal), method="higher")
+lo, hi = q_pred[:, 0] - q_hat, q_pred[:, -1] + q_hat
+```

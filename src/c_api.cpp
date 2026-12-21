@@ -412,7 +412,8 @@ void Booster::ResetConfig(const char* parameters) {
     static const char* const kObjectiveParameters[] = {
         "objective_seed", "is_unbalance", "scale_pos_weight", "sigmoid", "focal_gamma", "focal_alpha",
         "asl_gamma_neg", "binary_pos_margin",
-        "boost_from_average", "reg_sqrt", "alpha", "fair_c", "poisson_max_delta_step", "tweedie_variance_power",
+        "boost_from_average", "reg_sqrt", "alpha", "quantile_alpha", "quantile_non_crossing",
+        "fair_c", "poisson_max_delta_step", "tweedie_variance_power",
         "lambdarank_truncation_level", "lambdarank_norm", "label_gain", "lambdarank_position_bias_regularization",
         "aft_loss_distribution", "aft_loss_distribution_scale"};
     static const char* const kMetricParameters[] = {"eval_at", "multi_error_top_k", "auc_mu_weights"};

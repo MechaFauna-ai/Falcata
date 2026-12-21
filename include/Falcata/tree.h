@@ -428,6 +428,28 @@ class Tree {
     InvalidateShapCache();
   }
 
+  virtual inline void AddBiasVec(const std::vector<double>& biases) {
+    CHECK_EQ(static_cast<int>(biases.size()), leaf_value_dim_);
+    if (leaf_value_dim_ > 1) {
+      for (int l = 0; l < num_leaves_; ++l) {
+        for (int t = 0; t < leaf_value_dim_; ++t) {
+          const size_t idx = static_cast<size_t>(l) * static_cast<size_t>(leaf_value_dim_) + static_cast<size_t>(t);
+          leaf_values_vec_[idx] = MaybeRoundToZero(leaf_values_vec_[idx] + biases[static_cast<size_t>(t)]);
+        }
+        leaf_value_[l] = leaf_values_vec_[static_cast<size_t>(l) * static_cast<size_t>(leaf_value_dim_)];
+      }
+      const double b0 = biases[0];
+      for (int i = 0; i < num_leaves_ - 1; ++i) {
+        internal_value_[i] = MaybeRoundToZero(internal_value_[i] + b0);
+      }
+    } else if (!biases.empty()) {
+      AddBias(biases[0]);
+      return;
+    }
+    shrinkage_ = 1.0f;
+    InvalidateShapCache();
+  }
+
   virtual inline void AsConstantTree(double val, int count = 0) {
     num_leaves_ = 1;
     shrinkage_ = 1.0f;
@@ -439,6 +461,23 @@ class Tree {
     }
     if (is_linear_) {
       leaf_const_[0] = val;
+    }
+    leaf_count_[0] = count;
+    InvalidateShapCache();
+  }
+
+  virtual inline void AsConstantTreeVec(const std::vector<double>& vals, int count = 0) {
+    CHECK_EQ(static_cast<int>(vals.size()), leaf_value_dim_);
+    num_leaves_ = 1;
+    shrinkage_ = 1.0f;
+    leaf_value_[0] = vals.empty() ? 0.0 : vals[0];
+    if (leaf_value_dim_ > 1) {
+      for (int target = 0; target < leaf_value_dim_; ++target) {
+        leaf_values_vec_[target] = vals[static_cast<size_t>(target)];
+      }
+    }
+    if (is_linear_) {
+      leaf_const_[0] = leaf_value_[0];
     }
     leaf_count_[0] = count;
     InvalidateShapCache();

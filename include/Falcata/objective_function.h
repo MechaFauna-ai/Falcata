@@ -60,8 +60,36 @@ class ObjectiveFunction {
                                  const data_size_t*,
                                  data_size_t) const { return ori_output; }
 
+  virtual double RenewTreeOutputForClass(int /*class_id*/,
+                                         double ori_output,
+                                         std::function<double(const label_t*, int)> residual_getter,
+                                         const data_size_t* index_mapper,
+                                         const data_size_t* bagging_mapper,
+                                         data_size_t num_data_in_leaf) const {
+    return RenewTreeOutput(ori_output, residual_getter, index_mapper, bagging_mapper, num_data_in_leaf);
+  }
+
   virtual void RenewTreeOutputCUDA(const double* /*score*/, const data_size_t* /*data_indices_in_leaf*/, const data_size_t* /*num_data_in_leaf*/,
     const data_size_t* /*data_start_in_leaf*/, const int /*num_leaves*/, double* /*leaf_value*/) const {}
+
+  virtual void RenewTreeOutputCUDAForClass(int /*class_id*/,
+                                           const double* score,
+                                           const data_size_t* data_indices_in_leaf,
+                                           const data_size_t* num_data_in_leaf,
+                                           const data_size_t* data_start_in_leaf,
+                                           int num_leaves,
+                                           double* leaf_value) const {
+    RenewTreeOutputCUDA(score, data_indices_in_leaf, num_data_in_leaf, data_start_in_leaf, num_leaves, leaf_value);
+  }
+
+  virtual void RenewTreeOutputVectorCUDA(const double* /*score*/,
+                                         const data_size_t* /*data_indices_in_leaf*/,
+                                         const data_size_t* /*num_data_in_leaf*/,
+                                         const data_size_t* /*data_start_in_leaf*/,
+                                         int /*num_leaves*/,
+                                         int /*leaf_value_dim*/,
+                                         double* /*leaf_values_vec*/,
+                                         double* /*leaf_value_scalar*/ = nullptr) const {}
 
   virtual double BoostFromScore(int /*class_id*/) const { return 0.0; }
 
@@ -107,15 +135,16 @@ class ObjectiveFunction {
   *        and fall back to ConvertOutput on the host.
   */
   enum class OutputTransformKind : int {
-    kNone = 0,          // identity (raw score is the prediction)
-    kSigmoid = 1,       // 1.0 / (1.0 + exp(-param * x))
-    kSoftmax = 2,       // row-wise softmax over num_output classes
-    kExp = 3,           // exp(x)
-    kRegSqrt = 4,       // Sign(x) * x * x
-    kSoftplus = 5,      // max(x, 0.0) + log1p(exp(-fabs(x)))
-    kNormalize = 6,     // row-wise max(x, 0.0) / sum_j max(x_j, 0.0), uniform 1/K if sum <= 0
-    kMeanVariance = 7,  // 2-output [mu, log_std] -> [mu, exp(2 * clamp(log_std))]
-    kHostOnly = 8,      // custom or unsupported on device: fall back to host ConvertOutput
+    kNone = 0,           // identity (raw score is the prediction)
+    kSigmoid = 1,        // 1.0 / (1.0 + exp(-param * x))
+    kSoftmax = 2,        // row-wise softmax over num_output classes
+    kExp = 3,            // exp(x)
+    kRegSqrt = 4,        // Sign(x) * x * x
+    kSoftplus = 5,       // max(x, 0.0) + log1p(exp(-fabs(x)))
+    kNormalize = 6,      // row-wise max(x, 0.0) / sum_j max(x_j, 0.0), uniform 1/K if sum <= 0
+    kMeanVariance = 7,   // 2-output [mu, log_std] -> [mu, exp(2 * clamp(log_std))]
+    kSortQuantiles = 8,  // row-wise ascending sort for non-crossing multi-quantile outputs
+    kHostOnly = 9,       // custom or unsupported on device: fall back to host ConvertOutput
   };
 
   struct OutputTransform {
