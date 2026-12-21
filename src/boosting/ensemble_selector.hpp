@@ -101,6 +101,11 @@ inline double ComputeNegROCAUC(const double* scores,
                                const double* sample_weight,
                                int64_t n,
                                std::vector<int64_t>* order_buf) {
+  for (int64_t i = 0; i < n; ++i) {
+    if (!std::isfinite(scores[i])) {
+      return 1.0;
+    }
+  }
   order_buf->resize(static_cast<size_t>(n));
   std::iota(order_buf->begin(), order_buf->end(), 0);
   std::sort(order_buf->begin(), order_buf->end(), [scores](int64_t a, int64_t b) {
@@ -1692,7 +1697,7 @@ inline void FitCaruanaGreedy(const double* X,
     return detail::ComputeNegPRAUC(scores, y, sample_weight, n_rows, order_buf);
   };
 
-  std::vector<double> running_sum(N, 0.0);
+  std::vector<double> running_mean(N, 0.0);
   std::vector<int> counts(M, 0);
   int current_steps = 0;
   double best_loss = std::numeric_limits<double>::infinity();
@@ -1702,14 +1707,26 @@ inline void FitCaruanaGreedy(const double* X,
   // Optional warm-start with top-K single models (Caruana init_top_k).
   if (init_top_k > 0) {
     std::vector<double> single_losses(M, std::numeric_limits<double>::infinity());
-    #pragma omp parallel num_threads(nthreads)
-    {
+    if (nthreads <= 1) {
       std::vector<int64_t> order_buf;
-      #pragma omp for schedule(static)
       for (int j = 0; j < n_models; ++j) {
         single_losses[static_cast<size_t>(j)] =
             eval_vec(X_col.data() + static_cast<size_t>(j) * N, &order_buf);
       }
+    } else {
+      OMP_INIT_EX();
+      #pragma omp parallel num_threads(nthreads)
+      {
+        std::vector<int64_t> order_buf;
+        #pragma omp for schedule(static)
+        for (int j = 0; j < n_models; ++j) {
+          OMP_LOOP_EX_BEGIN();
+          single_losses[static_cast<size_t>(j)] =
+              eval_vec(X_col.data() + static_cast<size_t>(j) * N, &order_buf);
+          OMP_LOOP_EX_END();
+        }
+      }
+      OMP_THROW_EX();
     }
     std::vector<int> idx(M);
     std::iota(idx.begin(), idx.end(), 0);
@@ -1720,39 +1737,53 @@ inline void FitCaruanaGreedy(const double* X,
     for (int t = 0; t < k_init; ++t) {
       const int m = idx[static_cast<size_t>(t)];
       counts[static_cast<size_t>(m)] += 1;
+      const double w_old = static_cast<double>(current_steps) / static_cast<double>(current_steps + 1);
+      const double w_new = 1.0 / static_cast<double>(current_steps + 1);
       ++current_steps;
       const double* col = X_col.data() + static_cast<size_t>(m) * N;
       for (size_t i = 0; i < N; ++i) {
-        running_sum[i] += col[i];
+        running_mean[i] = running_mean[i] * w_old + col[i] * w_new;
       }
     }
-    std::vector<double> cand(N);
-    const double inv_s = 1.0 / static_cast<double>(current_steps);
-    for (size_t i = 0; i < N; ++i) {
-      cand[i] = running_sum[i] * inv_s;
-    }
     std::vector<int64_t> order_buf;
-    best_loss = eval_vec(cand.data(), &order_buf);
+    best_loss = eval_vec(running_mean.data(), &order_buf);
     best_counts = counts;
     best_steps = current_steps;
   }
 
-  // Greedy forward selection with replacement.
+  // Greedy forward selection with replacement (overflow-safe running mean update).
   std::vector<double> step_losses(M, 0.0);
   while (current_steps < max_steps) {
-    const double inv_next = 1.0 / static_cast<double>(current_steps + 1);
-    #pragma omp parallel num_threads(nthreads)
-    {
+    const double w_old = static_cast<double>(current_steps) / static_cast<double>(current_steps + 1);
+    const double w_new = 1.0 / static_cast<double>(current_steps + 1);
+    if (nthreads <= 1) {
       std::vector<double> cand(N);
       std::vector<int64_t> order_buf;
-      #pragma omp for schedule(static)
       for (int j = 0; j < n_models; ++j) {
         const double* col = X_col.data() + static_cast<size_t>(j) * N;
         for (size_t i = 0; i < N; ++i) {
-          cand[i] = (running_sum[i] + col[i]) * inv_next;
+          cand[i] = running_mean[i] * w_old + col[i] * w_new;
         }
         step_losses[static_cast<size_t>(j)] = eval_vec(cand.data(), &order_buf);
       }
+    } else {
+      OMP_INIT_EX();
+      #pragma omp parallel num_threads(nthreads)
+      {
+        std::vector<double> cand(N);
+        std::vector<int64_t> order_buf;
+        #pragma omp for schedule(static)
+        for (int j = 0; j < n_models; ++j) {
+          OMP_LOOP_EX_BEGIN();
+          const double* col = X_col.data() + static_cast<size_t>(j) * N;
+          for (size_t i = 0; i < N; ++i) {
+            cand[i] = running_mean[i] * w_old + col[i] * w_new;
+          }
+          step_losses[static_cast<size_t>(j)] = eval_vec(cand.data(), &order_buf);
+          OMP_LOOP_EX_END();
+        }
+      }
+      OMP_THROW_EX();
     }
     int best_j = 0;
     double step_best = step_losses[0];
@@ -1766,7 +1797,7 @@ inline void FitCaruanaGreedy(const double* X,
     ++current_steps;
     const double* col = X_col.data() + static_cast<size_t>(best_j) * N;
     for (size_t i = 0; i < N; ++i) {
-      running_sum[i] += col[i];
+      running_mean[i] = running_mean[i] * w_old + col[i] * w_new;
     }
     if (step_best < best_loss) {
       best_loss = step_best;
@@ -3593,6 +3624,503 @@ inline void ScoreStage1OOF(const double* oof,
     OMP_LOOP_EX_END();
   }
   OMP_THROW_EX();
+}
+
+/*!
+ * \brief Leak-free nested-CV + fold-bagged binary ranking blend selector.
+ *
+ * blend_mode:
+ *   0 = pr_auc_blend     (maximize PR-AUC with <= +0.5% LogLoss guard)
+ *   1 = auc_blend        (maximize ROC-AUC with <= +1.5% LogLoss guard)
+ *   2 = roc_auc_optimal  (strictly maximize ROC-AUC with Platt probability calibration; no LogLoss veto)
+ *
+ * When ``fold_ids`` provides >= 2 valid folds (each with both classes present in its complement),
+ * evaluates all (source_mode, beta) candidates on strictly out-of-fold nested-CV predictions and
+ * averages the K fold-complement Caruana weight vectors (variance-reduced bagged Caruana).
+ */
+inline void SelectBinaryRankBlendCV(const double* X_sel,
+                                    const double* y,
+                                    const double* sample_weight,
+                                    const uint8_t* fold_ids,
+                                    int64_t n_rows,
+                                    int n_sel,
+                                    int blend_mode,
+                                    const double* alphas,
+                                    int num_alphas,
+                                    int caruana_steps,
+                                    bool fit_intercept,
+                                    int num_threads,
+                                    double* out_weights,
+                                    double* out_intercept,
+                                    double* out_best_alpha) {
+  CHECK_NOTNULL(X_sel);
+  CHECK_NOTNULL(y);
+  CHECK_NOTNULL(out_weights);
+  const size_t N = static_cast<size_t>(n_rows);
+  const size_t Ms = static_cast<size_t>(n_sel);
+  const int nthreads = detail::EffectiveSelectorThreads(num_threads);
+  const int eff_steps = (caruana_steps > 0) ? caruana_steps : 50;
+  const int caruana_metric = (blend_mode == 0) ? 3 : 2;
+  const bool align_bias = fit_intercept;
+
+  std::vector<double> w_log(Ms, 0.0);
+  double b_log = 0.0, best_alpha = 0.0, cv_loss = 0.0;
+  SelectEnsembleWeightsCV(
+      X_sel, y, sample_weight, fold_ids, n_rows, n_sel,
+      /*solver_kind=*/2, /*eval_space=*/2, alphas, num_alphas, fit_intercept,
+      /*max_iter=*/500, /*tol=*/1e-8, num_threads,
+      w_log.data(), &b_log, &best_alpha, &cv_loss);
+  if (out_best_alpha != nullptr) *out_best_alpha = best_alpha;
+
+  // Check whether fold_ids provides >= 2 positive-weight CV folds with both classes in every complement
+  // (summing complementary folds directly to avoid catastrophic floating-point cancellation).
+  std::vector<int> fold_map(256, -1);
+  int n_folds_raw = 0;
+  std::vector<int64_t> fold_cnt_raw;
+  std::vector<double> fold_w_pos_raw, fold_w_neg_raw;
+  bool use_nested_cv = false;
+  if (fold_ids != nullptr && n_rows >= 4) {
+    for (int64_t i = 0; i < n_rows; ++i) {
+      const int raw_f = static_cast<int>(fold_ids[i]);
+      if (fold_map[static_cast<size_t>(raw_f)] < 0) {
+        fold_map[static_cast<size_t>(raw_f)] = n_folds_raw++;
+        fold_cnt_raw.push_back(0);
+        fold_w_pos_raw.push_back(0.0);
+        fold_w_neg_raw.push_back(0.0);
+      }
+      const int f = fold_map[static_cast<size_t>(raw_f)];
+      const double wi = (sample_weight != nullptr) ? sample_weight[i] : 1.0;
+      ++fold_cnt_raw[static_cast<size_t>(f)];
+      if (y[i] > 0.0) {
+        fold_w_pos_raw[static_cast<size_t>(f)] += wi;
+      } else {
+        fold_w_neg_raw[static_cast<size_t>(f)] += wi;
+      }
+    }
+  }
+  // Keep only positive-weight folds for nested CV and bagging; zero-weight folds never perturb weights.
+  std::vector<int> active_fold_ids;
+  std::vector<double> active_comp_w;
+  if (n_folds_raw >= 2) {
+    for (int f = 0; f < n_folds_raw; ++f) {
+      const double fw = fold_w_pos_raw[static_cast<size_t>(f)] + fold_w_neg_raw[static_cast<size_t>(f)];
+      if (!(fw > 0.0)) continue;
+      double c_pos = 0.0, c_neg = 0.0;
+      for (int g = 0; g < n_folds_raw; ++g) {
+        if (g == f) continue;
+        c_pos += fold_w_pos_raw[static_cast<size_t>(g)];
+        c_neg += fold_w_neg_raw[static_cast<size_t>(g)];
+      }
+      if (c_pos > 0.0 && c_neg > 0.0 && std::isfinite(c_pos + c_neg)) {
+        active_fold_ids.push_back(f);
+        active_comp_w.push_back(c_pos + c_neg);
+      }
+    }
+    use_nested_cv = (active_fold_ids.size() >= 2);
+  }
+
+  static const double kBetas[] = {0.10, 0.25, 0.40, 0.55, 0.70, 0.85, 1.0};
+  std::vector<double> w_sel = w_log;
+  double intercept = b_log;
+
+  if (use_nested_cv) {
+    const int n_active = static_cast<int>(active_fold_ids.size());
+    // Group rows contiguously by raw fold so each fold complement is [0, fs) U [fe, N).
+    std::vector<int64_t> f_start(static_cast<size_t>(n_folds_raw) + 1, 0);
+    for (int f = 0; f < n_folds_raw; ++f) {
+      f_start[static_cast<size_t>(f) + 1] = f_start[static_cast<size_t>(f)] + fold_cnt_raw[static_cast<size_t>(f)];
+    }
+    std::vector<int64_t> cursor(f_start.begin(), f_start.begin() + n_folds_raw);
+    std::vector<double> X_grp(N * Ms, 0.0);
+    std::vector<double> y_grp(N, 0.0);
+    std::vector<double> sw_grp(sample_weight != nullptr ? N : 0, 1.0);
+    for (int64_t i = 0; i < n_rows; ++i) {
+      const int f = fold_map[static_cast<size_t>(fold_ids[i])];
+      const int64_t dst = cursor[static_cast<size_t>(f)]++;
+      std::copy(X_sel + static_cast<size_t>(i) * Ms, X_sel + (static_cast<size_t>(i) + 1) * Ms,
+                X_grp.data() + static_cast<size_t>(dst) * Ms);
+      y_grp[static_cast<size_t>(dst)] = y[i];
+      if (sample_weight != nullptr) sw_grp[static_cast<size_t>(dst)] = sample_weight[i];
+    }
+
+    const double* sw_grp_ptr = (sample_weight != nullptr) ? sw_grp.data() : nullptr;
+    std::vector<double> z_log_cv(N, 0.0);
+    std::vector<double> z_rank_cv[2];
+    z_rank_cv[0].assign(N, 0.0);
+    z_rank_cv[1].assign(N, 0.0);
+    std::vector<std::vector<double>> fold_w_rank[2];
+    std::vector<double> fold_b_rank[2];
+    for (int s = 0; s < 2; ++s) {
+      fold_w_rank[s].assign(static_cast<size_t>(n_active), std::vector<double>(Ms, 0.0));
+      fold_b_rank[s].assign(static_cast<size_t>(n_active), 0.0);
+    }
+
+    // For large (N * M), run outer folds sequentially with full inner threads to cap peak memory.
+    const bool large_problem = (N > 2000000 / std::max<size_t>(Ms, 1));
+    const int f_threads = large_problem ? 1 : std::max(1, std::min<int>(nthreads, n_active));
+    const int inner_threads = large_problem ? nthreads : 1;
+    OMP_INIT_EX();
+    #pragma omp parallel for num_threads(f_threads) schedule(dynamic)
+    for (int af = 0; af < n_active; ++af) {
+      OMP_LOOP_EX_BEGIN();
+      const int f = active_fold_ids[static_cast<size_t>(af)];
+      const int64_t fs = f_start[static_cast<size_t>(f)];
+      const int64_t fe = f_start[static_cast<size_t>(f) + 1];
+      const int64_t n_comp = n_rows - (fe - fs);
+      const double comp_w = active_comp_w[static_cast<size_t>(af)];
+
+      // 1. Fold-complement nn_logistic at best_alpha (cold-started: never sees held-out fold).
+      std::vector<double> wf_log(Ms, 0.0);
+      double bf_log = 0.0;
+      detail::FitNonNegativeLogisticCore(
+          X_grp.data(), y_grp.data(), sw_grp_ptr, n_rows, fs, fe, comp_w, n_sel,
+          best_alpha, fit_intercept, /*simplex=*/false, /*max_iter=*/500, /*tol=*/1e-8,
+          inner_threads, /*init_w=*/nullptr, /*init_b=*/0.0, wf_log.data(), &bf_log);
+      for (int64_t i = fs; i < fe; ++i) {
+        const double* row = X_grp.data() + static_cast<size_t>(i) * Ms;
+        double acc = bf_log;
+        for (size_t j = 0; j < Ms; ++j) acc += row[j] * wf_log[j];
+        z_log_cv[static_cast<size_t>(i)] = acc;
+      }
+
+      // 2. Pack complement [0, fs) U [fe, N) for Caruana + Platt alignment/calibration.
+      std::vector<double> X_comp(static_cast<size_t>(n_comp) * Ms, 0.0);
+      std::vector<double> y_comp(static_cast<size_t>(n_comp), 0.0);
+      std::vector<double> sw_comp(sample_weight != nullptr ? static_cast<size_t>(n_comp) : 0, 1.0);
+      int64_t dst = 0;
+      for (int64_t i = 0; i < fs; ++i, ++dst) {
+        std::copy(X_grp.data() + static_cast<size_t>(i) * Ms, X_grp.data() + (static_cast<size_t>(i) + 1) * Ms,
+                  X_comp.data() + static_cast<size_t>(dst) * Ms);
+        y_comp[static_cast<size_t>(dst)] = y_grp[static_cast<size_t>(i)];
+        if (sample_weight != nullptr) sw_comp[static_cast<size_t>(dst)] = sw_grp[static_cast<size_t>(i)];
+      }
+      for (int64_t i = fe; i < n_rows; ++i, ++dst) {
+        std::copy(X_grp.data() + static_cast<size_t>(i) * Ms, X_grp.data() + (static_cast<size_t>(i) + 1) * Ms,
+                  X_comp.data() + static_cast<size_t>(dst) * Ms);
+        y_comp[static_cast<size_t>(dst)] = y_grp[static_cast<size_t>(i)];
+        if (sample_weight != nullptr) sw_comp[static_cast<size_t>(dst)] = sw_grp[static_cast<size_t>(i)];
+      }
+      const double* sw_comp_ptr = (sample_weight != nullptr) ? sw_comp.data() : nullptr;
+
+      std::vector<double> fam_a, fam_b, X_comp_aligned;
+      detail::AlignFamiliesPlatt(X_comp.data(), y_comp.data(), sw_comp_ptr, n_comp, n_sel, align_bias,
+                                 inner_threads, &fam_a, &fam_b, &X_comp_aligned);
+      std::vector<double> z_comp(static_cast<size_t>(n_comp), 0.0);
+      for (int src_mode = 0; src_mode < 2; ++src_mode) {
+        std::vector<double> w_car(Ms, 0.0);
+        double best_c = 0.0;
+        const double* X_car = (src_mode == 0) ? X_comp.data() : X_comp_aligned.data();
+        FitCaruanaGreedy(X_car, y_comp.data(), sw_comp_ptr, n_comp, n_sel, caruana_metric,
+                         eff_steps, /*init_top_k=*/0, inner_threads, w_car.data(), &best_c);
+        std::vector<double> w_r(Ms, 0.0);
+        double b_r = 0.0;
+        if (src_mode == 0) {
+          w_r = w_car;
+        } else {
+          for (size_t j = 0; j < Ms; ++j) {
+            w_r[j] = w_car[j] * fam_a[j];
+            b_r += w_car[j] * fam_b[j];
+          }
+        }
+        bool comp_finite = std::isfinite(b_r);
+        for (int64_t i = 0; i < n_comp; ++i) {
+          const double* row = X_comp.data() + static_cast<size_t>(i) * Ms;
+          double acc = b_r;
+          for (size_t j = 0; j < Ms; ++j) acc += row[j] * w_r[j];
+          if (!std::isfinite(acc)) comp_finite = false;
+          z_comp[static_cast<size_t>(i)] = acc;
+        }
+        double r_scale = 1.0, r_bias = 0.0;
+        if (comp_finite) {
+          detail::FitPlattCalibration(z_comp.data(), y_comp.data(), sw_comp_ptr, n_comp, inner_threads,
+                                      &r_scale, &r_bias, align_bias);
+        }
+        if (!std::isfinite(r_scale) || r_scale <= 0.0 || !std::isfinite(r_bias)) {
+          r_scale = 1.0;
+          r_bias = 0.0;
+        }
+        for (size_t j = 0; j < Ms; ++j) w_r[j] *= r_scale;
+        const double b_r_cal = align_bias ? (r_scale * b_r + r_bias) : 0.0;
+        fold_w_rank[src_mode][static_cast<size_t>(af)] = w_r;
+        fold_b_rank[src_mode][static_cast<size_t>(af)] = b_r_cal;
+        for (int64_t i = fs; i < fe; ++i) {
+          const double* row = X_grp.data() + static_cast<size_t>(i) * Ms;
+          double acc = b_r_cal;
+          for (size_t j = 0; j < Ms; ++j) acc += row[j] * w_r[j];
+          z_rank_cv[src_mode][static_cast<size_t>(i)] = acc;
+        }
+      }
+      OMP_LOOP_EX_END();
+    }
+    OMP_THROW_EX();
+
+    // Evaluate all (src_mode, beta) candidates on active-fold CV predictions only.
+    std::vector<double> ev_z_log, ev_y, ev_sw;
+    std::vector<double> ev_z_rank[2];
+    ev_z_log.reserve(N);
+    ev_y.reserve(N);
+    ev_z_rank[0].reserve(N);
+    ev_z_rank[1].reserve(N);
+    if (sample_weight != nullptr) ev_sw.reserve(N);
+    for (int af = 0; af < n_active; ++af) {
+      const int f = active_fold_ids[static_cast<size_t>(af)];
+      for (int64_t i = f_start[static_cast<size_t>(f)]; i < f_start[static_cast<size_t>(f) + 1]; ++i) {
+        ev_z_log.push_back(z_log_cv[static_cast<size_t>(i)]);
+        ev_z_rank[0].push_back(z_rank_cv[0][static_cast<size_t>(i)]);
+        ev_z_rank[1].push_back(z_rank_cv[1][static_cast<size_t>(i)]);
+        ev_y.push_back(y_grp[static_cast<size_t>(i)]);
+        if (sample_weight != nullptr) ev_sw.push_back(sw_grp[static_cast<size_t>(i)]);
+      }
+    }
+    const int64_t n_ev = static_cast<int64_t>(ev_y.size());
+    const double* ev_sw_ptr = (sample_weight != nullptr) ? ev_sw.data() : nullptr;
+
+    const double base_ll_cv = detail::ComputeBinaryLoglossRaw(ev_z_log.data(), ev_y.data(), ev_sw_ptr, n_ev);
+    std::vector<int64_t> order_buf;
+    double best_neg_rank_cv = (blend_mode == 0)
+        ? detail::ComputeNegPRAUC(ev_z_log.data(), ev_y.data(), ev_sw_ptr, n_ev, &order_buf)
+        : detail::ComputeNegROCAUC(ev_z_log.data(), ev_y.data(), ev_sw_ptr, n_ev, &order_buf);
+    const double base_neg_rank_cv = best_neg_rank_cv;
+    const double min_gain = (blend_mode == 1) ? 1e-5 : 1e-7;
+    const double max_ll_mult = (blend_mode == 0) ? 1.005 : 1.015;
+    int best_src = -1;
+    double best_beta = 0.0;
+    std::vector<double> z_cand_cv(static_cast<size_t>(n_ev), 0.0);
+    for (int src_mode = 0; src_mode < 2; ++src_mode) {
+      bool src_finite = true;
+      for (int64_t i = 0; i < n_ev; ++i) {
+        if (!std::isfinite(ev_z_rank[src_mode][static_cast<size_t>(i)])) {
+          src_finite = false;
+          break;
+        }
+      }
+      if (!src_finite) continue;
+      for (double beta : kBetas) {
+        const double omb = 1.0 - beta;
+        bool cand_finite = true;
+        for (int64_t i = 0; i < n_ev; ++i) {
+          const double v = omb * ev_z_log[static_cast<size_t>(i)] +
+                           beta * ev_z_rank[src_mode][static_cast<size_t>(i)];
+          if (!std::isfinite(v)) {
+            cand_finite = false;
+            break;
+          }
+          z_cand_cv[static_cast<size_t>(i)] = v;
+        }
+        if (!cand_finite) continue;
+        bool ll_ok = true;
+        if (blend_mode != 2) {
+          const double ll_cv = detail::ComputeBinaryLoglossRaw(z_cand_cv.data(), ev_y.data(), ev_sw_ptr, n_ev);
+          ll_ok = std::isfinite(ll_cv) && (ll_cv <= base_ll_cv * max_ll_mult + 1e-12);
+        }
+        if (ll_ok) {
+          const double nr_cv = (blend_mode == 0)
+              ? detail::ComputeNegPRAUC(z_cand_cv.data(), ev_y.data(), ev_sw_ptr, n_ev, &order_buf)
+              : detail::ComputeNegROCAUC(z_cand_cv.data(), ev_y.data(), ev_sw_ptr, n_ev, &order_buf);
+          const double req = (best_neg_rank_cv == base_neg_rank_cv) ? min_gain : 1e-7;
+          if (std::isfinite(nr_cv) && nr_cv < best_neg_rank_cv - req) {
+            best_neg_rank_cv = nr_cv;
+            best_src = src_mode;
+            best_beta = beta;
+          }
+        }
+      }
+    }
+
+    if (best_src >= 0 && best_beta > 0.0) {
+      // Average the active fold-complement Caruana weight vectors (variance-reduced bagged Caruana).
+      std::vector<double> w_bag(Ms, 0.0);
+      double b_bag = 0.0;
+      const double inv_k = 1.0 / static_cast<double>(n_active);
+      for (int af = 0; af < n_active; ++af) {
+        for (size_t j = 0; j < Ms; ++j) {
+          w_bag[j] += fold_w_rank[best_src][static_cast<size_t>(af)][j] * inv_k;
+        }
+        b_bag += fold_b_rank[best_src][static_cast<size_t>(af)] * inv_k;
+      }
+      const double omb = 1.0 - best_beta;
+      std::vector<double> w_comb(Ms, 0.0);
+      bool comb_finite = std::isfinite(b_bag);
+      for (size_t j = 0; j < Ms; ++j) {
+        w_comb[j] = std::max(0.0, omb * w_log[j] + best_beta * w_bag[j]);
+        if (!std::isfinite(w_comb[j])) comb_finite = false;
+      }
+      const double b_comb = align_bias ? (omb * b_log + best_beta * b_bag) : 0.0;
+      if (comb_finite && std::isfinite(b_comb)) {
+        std::vector<double> z_full(N, 0.0), z_log_full(N, 0.0);
+        const int p_threads = (n_rows >= 4096) ? nthreads : 1;
+        #pragma omp parallel for num_threads(p_threads) schedule(static)
+        for (int64_t i = 0; i < n_rows; ++i) {
+          const double* row = X_sel + static_cast<size_t>(i) * Ms;
+          double acc = b_comb, acc_l = b_log;
+          for (size_t j = 0; j < Ms; ++j) {
+            acc += row[j] * w_comb[j];
+            acc_l += row[j] * w_log[j];
+          }
+          z_full[static_cast<size_t>(i)] = acc;
+          z_log_full[static_cast<size_t>(i)] = acc_l;
+        }
+        bool full_finite = true;
+        for (int64_t i = 0; i < n_rows; ++i) {
+          if (!std::isfinite(z_full[static_cast<size_t>(i)])) {
+            full_finite = false;
+            break;
+          }
+        }
+        if (full_finite) {
+          double c_scale = 1.0, c_bias = 0.0;
+          detail::FitPlattCalibration(z_full.data(), y, sample_weight, n_rows, num_threads,
+                                      &c_scale, &c_bias, align_bias);
+          if (std::isfinite(c_scale) && c_scale > 0.0 && std::isfinite(c_bias)) {
+            bool cal_finite = true;
+            for (int64_t i = 0; i < n_rows; ++i) {
+              z_full[static_cast<size_t>(i)] = c_scale * z_full[static_cast<size_t>(i)] + (align_bias ? c_bias : 0.0);
+              if (!std::isfinite(z_full[static_cast<size_t>(i)])) cal_finite = false;
+            }
+            bool accept_final = cal_finite;
+            if (accept_final && blend_mode != 2) {
+              const double base_ll_full = detail::ComputeBinaryLoglossRaw(z_log_full.data(), y, sample_weight, n_rows);
+              const double cand_ll_full = detail::ComputeBinaryLoglossRaw(z_full.data(), y, sample_weight, n_rows);
+              const double base_nr_full = (blend_mode == 0)
+                  ? detail::ComputeNegPRAUC(z_log_full.data(), y, sample_weight, n_rows, &order_buf)
+                  : detail::ComputeNegROCAUC(z_log_full.data(), y, sample_weight, n_rows, &order_buf);
+              const double cand_nr_full = (blend_mode == 0)
+                  ? detail::ComputeNegPRAUC(z_full.data(), y, sample_weight, n_rows, &order_buf)
+                  : detail::ComputeNegROCAUC(z_full.data(), y, sample_weight, n_rows, &order_buf);
+              accept_final = std::isfinite(cand_ll_full) && (cand_ll_full <= base_ll_full * max_ll_mult + 1e-12) &&
+                             std::isfinite(cand_nr_full) && (cand_nr_full <= base_nr_full + 1e-7);
+            }
+            if (accept_final) {
+              for (size_t j = 0; j < Ms; ++j) w_sel[j] = c_scale * w_comb[j];
+              intercept = align_bias ? (c_scale * b_comb + c_bias) : 0.0;
+            }
+          }
+        }
+      }
+    }
+  } else {
+    // Fallback when fold_ids is null or has < 2 valid positive-weight folds: full-OOF selection.
+    const int p_threads = (n_rows >= 4096) ? nthreads : 1;
+    std::vector<double> z_log(N, 0.0), z_cand(N, 0.0);
+    #pragma omp parallel for num_threads(p_threads) schedule(static)
+    for (int64_t i = 0; i < n_rows; ++i) {
+      const double* row = X_sel + static_cast<size_t>(i) * Ms;
+      double al = b_log;
+      for (size_t j = 0; j < Ms; ++j) {
+        if (w_log[j] != 0.0) al += row[j] * w_log[j];
+      }
+      z_log[static_cast<size_t>(i)] = al;
+    }
+    const double base_ll = detail::ComputeBinaryLoglossRaw(z_log.data(), y, sample_weight, n_rows);
+    std::vector<int64_t> order_buf;
+    double best_neg_rank = (blend_mode == 0)
+        ? detail::ComputeNegPRAUC(z_log.data(), y, sample_weight, n_rows, &order_buf)
+        : detail::ComputeNegROCAUC(z_log.data(), y, sample_weight, n_rows, &order_buf);
+    const double base_neg_rank = best_neg_rank;
+    const double min_rank_gain = (blend_mode == 1)
+        ? std::max(5e-4, 0.05 / std::sqrt(static_cast<double>(std::max<int64_t>(n_rows, 1))))
+        : 1e-7;
+    const double max_ll_mult = 1.005;
+
+    std::vector<double> fam_a, fam_b, X_aligned;
+    detail::AlignFamiliesPlatt(X_sel, y, sample_weight, n_rows, n_sel, align_bias,
+                               num_threads, &fam_a, &fam_b, &X_aligned);
+    std::vector<double> z_rank(N, 0.0), z_rank_cal(N, 0.0);
+    for (int src_mode = 0; src_mode < 2; ++src_mode) {
+      std::vector<double> w_car(Ms, 0.0);
+      double best_c = 0.0;
+      const double* X_car = (src_mode == 0) ? X_sel : X_aligned.data();
+      FitCaruanaGreedy(X_car, y, sample_weight, n_rows, n_sel, caruana_metric,
+                       eff_steps, /*init_top_k=*/0, num_threads, w_car.data(), &best_c);
+      std::vector<double> w_rank(Ms, 0.0);
+      double b_rank_raw = 0.0;
+      if (src_mode == 0) {
+        w_rank = w_car;
+      } else {
+        for (size_t j = 0; j < Ms; ++j) {
+          w_rank[j] = w_car[j] * fam_a[j];
+          b_rank_raw += w_car[j] * fam_b[j];
+        }
+      }
+      #pragma omp parallel for num_threads(p_threads) schedule(static)
+      for (int64_t i = 0; i < n_rows; ++i) {
+        const double* row = X_sel + static_cast<size_t>(i) * Ms;
+        double ar = b_rank_raw;
+        for (size_t j = 0; j < Ms; ++j) {
+          if (w_rank[j] != 0.0) ar += row[j] * w_rank[j];
+        }
+        z_rank[static_cast<size_t>(i)] = ar;
+      }
+      bool rank_finite = std::isfinite(b_rank_raw);
+      for (int64_t i = 0; i < n_rows; ++i) {
+        if (!std::isfinite(z_rank[static_cast<size_t>(i)])) {
+          rank_finite = false;
+          break;
+        }
+      }
+      if (!rank_finite) continue;
+      double rank_scale = 1.0, rank_bias = 0.0;
+      detail::FitPlattCalibration(z_rank.data(), y, sample_weight, n_rows, num_threads,
+                                  &rank_scale, &rank_bias, align_bias);
+      if (!std::isfinite(rank_scale) || rank_scale <= 0.0 || !std::isfinite(rank_bias)) {
+        rank_scale = 1.0;
+        rank_bias = 0.0;
+      }
+      for (size_t j = 0; j < Ms; ++j) w_rank[j] *= rank_scale;
+      const double b_rank = align_bias ? (rank_scale * b_rank_raw + rank_bias) : 0.0;
+      #pragma omp parallel for num_threads(p_threads) schedule(static)
+      for (int64_t i = 0; i < n_rows; ++i) {
+        z_rank_cal[static_cast<size_t>(i)] = rank_scale * z_rank[static_cast<size_t>(i)] +
+                                             (align_bias ? rank_bias : 0.0);
+      }
+      for (double beta : kBetas) {
+        const double omb = 1.0 - beta;
+        #pragma omp parallel for num_threads(p_threads) schedule(static)
+        for (int64_t i = 0; i < n_rows; ++i) {
+          z_cand[static_cast<size_t>(i)] = omb * z_log[static_cast<size_t>(i)] +
+                                           beta * z_rank_cal[static_cast<size_t>(i)];
+        }
+        bool cand_finite = true;
+        for (int64_t i = 0; i < n_rows; ++i) {
+          if (!std::isfinite(z_cand[static_cast<size_t>(i)])) {
+            cand_finite = false;
+            break;
+          }
+        }
+        if (!cand_finite) continue;
+        double c_scale = 1.0, c_bias = 0.0;
+        detail::FitPlattCalibration(z_cand.data(), y, sample_weight, n_rows, num_threads,
+                                    &c_scale, &c_bias, align_bias);
+        if (!std::isfinite(c_scale) || c_scale <= 0.0 || !std::isfinite(c_bias)) continue;
+        #pragma omp parallel for num_threads(p_threads) schedule(static)
+        for (int64_t i = 0; i < n_rows; ++i) {
+          z_cand[static_cast<size_t>(i)] = c_scale * z_cand[static_cast<size_t>(i)] +
+                                           (align_bias ? c_bias : 0.0);
+        }
+        bool ll_ok = true;
+        if (blend_mode != 2) {
+          const double ll = detail::ComputeBinaryLoglossRaw(z_cand.data(), y, sample_weight, n_rows);
+          ll_ok = std::isfinite(ll) && (ll <= base_ll * max_ll_mult + 1e-12);
+        }
+        if (ll_ok) {
+          const double neg_rank = (blend_mode == 0)
+              ? detail::ComputeNegPRAUC(z_cand.data(), y, sample_weight, n_rows, &order_buf)
+              : detail::ComputeNegROCAUC(z_cand.data(), y, sample_weight, n_rows, &order_buf);
+          const double req_thresh = (best_neg_rank == base_neg_rank) ? min_rank_gain : 1e-7;
+          if (std::isfinite(neg_rank) && neg_rank < best_neg_rank - req_thresh) {
+            best_neg_rank = neg_rank;
+            for (size_t j = 0; j < Ms; ++j) {
+              w_sel[j] = c_scale * (omb * w_log[j] + beta * w_rank[j]);
+            }
+            intercept = align_bias ? (c_scale * (omb * b_log + beta * b_rank) + c_bias) : 0.0;
+          }
+        }
+      }
+    }
+  }
+
+  for (size_t j = 0; j < Ms; ++j) out_weights[j] = w_sel[j];
+  if (out_intercept != nullptr) *out_intercept = intercept;
 }
 
 }  // namespace Falcata

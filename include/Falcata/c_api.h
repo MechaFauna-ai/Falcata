@@ -2079,18 +2079,21 @@ FALCATA_C_EXPORT int FLC_OptimizeBinaryThreshold(
  * \param oof_raw Row-major ``(n_rows, n_families)`` raw-margin OOF matrix
  * \param y Length-``n_rows`` target vector
  * \param sample_weight Optional length-``n_rows`` non-negative sample weights (nullable)
- * \param fold_ids Optional length-``n_rows`` uint8 CV fold IDs for alpha selection (nullable)
+ * \param fold_ids Optional length-``n_rows`` uint8 CV fold IDs for alpha selection and nested-CV
+ *                 ranking blend evaluation/bagging (methods 13..15 require >= 2 positive-weight folds
+ *                 with both classes in each complement, falling back to full-OOF otherwise; nullable)
  * \param n_rows Number of rows (> 0)
  * \param n_families Number of candidate families (> 0)
  * \param is_binary Non-zero for binary classification, 0 for regression
  * \param sigmoid Binary sigmoid scaling factor (> 0; defaults to 1.0)
  * \param method_kind 0=best, 1=mean, 2=prob_mean, 3=top_k, 4=caruana, 5=caruana_auc, 6=caruana_pr_auc,
  *                    7=nn_ridge, 8=nn_ridge_simplex, 9=nn_logistic, 10=nn_logistic_simplex,
- *                    11=caruana_pr_auc_calibrated, 12=caruana_auc_calibrated, 13=pr_auc_blend, 14=auc_blend
+ *                    11=caruana_pr_auc_calibrated, 12=caruana_auc_calibrated, 13=pr_auc_blend, 14=auc_blend,
+ *                    15=roc_auc_optimal
  * \param alphas Optional length-``num_alphas`` regularization grid (nullable for default grid)
  * \param num_alphas Number of alpha candidates (0 uses default grid)
  * \param top_k Number of top families for ``method_kind == 3``
- * \param caruana_steps Greedy selection steps for ``method_kind`` in ``[4, 6]``
+ * \param caruana_steps Greedy selection steps for ``method_kind`` in ``[4, 6]`` and ``[11, 15]``
  * \param fit_intercept Non-zero to fit an additive intercept term
  * \param threshold_metric -1=skip, 0=F1, 1=F-beta, 2=Youden-J, 3=MCC (binary only)
  * \param threshold_beta Positive beta parameter for F-beta threshold optimization

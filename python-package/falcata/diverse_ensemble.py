@@ -1109,8 +1109,8 @@ def imbalanced_diverse_specs(preset: str = "standard") -> List[ModelSpec]:
     Parameters
     ----------
     preset : {"fast", "standard", "automl", "max", "tabarena"}, default="standard"
-        Number of imbalance-aware families: 4 (``"fast"``), 8 (``"standard"``), 11 (``"automl"``), or
-        15 (``"max"``/``"tabarena"``, adding ASL & LDAM positive-margin families).
+        Number of imbalance-aware families: 5 (``"fast"``), 13 (``"standard"``), 17 (``"automl"``), or
+        21 (``"max"``/``"tabarena"``, adding stronger ASL & LDAM positive-margin families).
     """
     if preset not in ("fast", "standard", "automl", "max", "tabarena"):
         raise ValueError(f"preset must be 'fast', 'standard', 'automl', 'max', or 'tabarena', got {preset!r}")
@@ -1358,7 +1358,13 @@ def select_ensemble_weights(
             tol=1e-8,
             num_threads=num_threads,
         )
-    elif method in ("caruana_pr_auc_calibrated", "caruana_auc_calibrated", "pr_auc_blend", "auc_blend"):
+    elif method in (
+        "caruana_pr_auc_calibrated",
+        "caruana_auc_calibrated",
+        "pr_auc_blend",
+        "auc_blend",
+        "roc_auc_optimal",
+    ):
         if task != "binary":
             raise ValueError(f"method={method!r} is only valid for binary classification")
         native = select_and_merge_ensemble(
@@ -3174,18 +3180,17 @@ class DiverseEnsemble:
                 if min_cls_n > 0:
                     cap_s1 = min(cap_s1, min_cls_n)
                 s1_nfold = max(2, cap_s1)
-                if s1_nfold == self.nfold_:
-                    fids_s1 = fids
-                else:
-                    is_cls_s1 = self.task in ("binary", "multiclass")
-                    fids_s1 = _build_fold_ids_native(
-                        n_rows,
-                        s1_nfold,
-                        mode=(1 if is_cls_s1 else 0),
-                        shuffle=True,
-                        seed=self.seed + 1337,
-                        labels=y_arr.astype(np.float64) if is_cls_s1 else None,
-                    ).astype(np.uint8)
+                # Draw an independent Stage-1 fold split when no fold-OOF encoder pins folds
+                # to reduce Stage-1 -> Stage-2 fold-boundary coupling.
+                is_cls_s1 = self.task in ("binary", "multiclass")
+                fids_s1 = _build_fold_ids_native(
+                    n_rows,
+                    s1_nfold,
+                    mode=(1 if is_cls_s1 else 0),
+                    shuffle=True,
+                    seed=self.seed + 1337,
+                    labels=y_arr.astype(np.float64) if is_cls_s1 else None,
+                ).astype(np.uint8)
             s1_tomek_keep: Optional[np.ndarray] = None
             s1_tomek_exempt: Optional[np.ndarray] = None
             if self.task == "binary" and any(self.specs_[si].tomek for si in non_linear_indices):
@@ -3324,13 +3329,12 @@ class DiverseEnsemble:
         else:
             self.n_repeats_ = int(self.n_repeats)
 
-        use_seed_bagging_max = self.preset in ("max", "tabarena") and self.n_repeats == "auto"
         if self.n_repeats_ <= 1:
             self.n_repeats_ = 1
             self.repeated_cv_mode_ = "single"
             self.repeated_fold_ids_ = None
             fids_list: List[np.ndarray] = [fids]
-        elif fold_ids is None and not has_fold_oof_encoder and not use_seed_bagging_max:
+        elif fold_ids is None and not has_fold_oof_encoder and self.meta_learner != "gbdt_residual":
             is_cls_rep = self.task in ("binary", "multiclass")
             fids_mat = _build_repeated_fold_ids_native(
                 n_rows,
@@ -3837,6 +3841,7 @@ class DiverseEnsemble:
             "caruana_auc_calibrated",
             "pr_auc_blend",
             "auc_blend",
+            "roc_auc_optimal",
         ):
             sel_method = "nn_ridge"
         self.select(method=sel_method, alphas=alphas)

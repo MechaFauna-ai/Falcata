@@ -1384,6 +1384,7 @@ _SELECT_MERGE_METHOD_MAP = {
     "caruana_auc_calibrated": 12,
     "pr_auc_blend": 13,
     "auc_blend": 14,
+    "roc_auc_optimal": 15,
 }
 
 

@@ -226,7 +226,7 @@ def test_diverse_ensemble_max_preset_successive_halving_regression_and_binary(de
 
     assert de_bin.successive_halving_applied_ is True
     assert de_bin.stage2_n_promoted_ == 10
-    assert de_bin.repeated_cv_mode_ == "seed_bagging"
+    assert de_bin.repeated_cv_mode_ == "true_repeated"
     assert de_bin.n_repeats_ == 2
     p_bin = de_bin.predict(X[n_tr:])
     assert p_bin.shape == (n_te,)

@@ -211,6 +211,11 @@ std::vector<Family> StandardFamilies(const std::string& task, const std::string&
                       Num("learning_rate", 0.05), Num("feature_fraction", 0.75), Int("min_data_in_leaf", 20),
                       Num("lambda_l2", 2.0)},
                      all, 1.0, false, false, -1, -1});
+        f.push_back({"gbdt_cat_smooth_hi",
+                     {Str("boosting", "gbdt"), Int("max_depth", 6), Int("num_leaves", 63), Num("learning_rate", 0.03),
+                      Num("feature_fraction", 0.7), Num("cat_smooth", 50.0), Num("cat_l2", 30.0),
+                      Int("max_cat_to_onehot", 16), Int("min_data_in_leaf", 20), Num("lambda_l2", 5.0)},
+                     all, 1.0, false, false, -1, -1});
       }
     }
     if (automl) {
@@ -270,6 +275,14 @@ std::vector<Family> StandardFamilies(const std::string& task, const std::string&
                     Num("feature_fraction", 0.5), Num("lambda_l1", 3.0), Num("lambda_l2", 5.0),
                     Int("min_data_in_leaf", 15)},
                    all, 1.0, false, false, -1, -1});
+      if (has_categoricals) {
+        f.push_back({"oblivious_cat_smooth",
+                     {Str("boosting", "gbdt"), Str("tree_growth", "oblivious"), Int("max_depth", 6),
+                      Int("num_leaves", 64), Num("learning_rate", 0.03), Num("feature_fraction", 0.7),
+                      Num("cat_smooth", 40.0), Num("cat_l2", 20.0), Int("max_cat_to_onehot", 16),
+                      Int("min_data_in_leaf", 15), Num("lambda_l2", 8.0)},
+                     all, 1.0, false, false, 300, -1});
+      }
     }
     if (include_oblique) {
       f.push_back({"oblique_gbdt",
@@ -363,6 +376,11 @@ std::vector<Family> StandardFamilies(const std::string& task, const std::string&
                     Num("learning_rate", 0.05), Num("feature_fraction", 0.75), Int("min_data_in_leaf", 20),
                     Num("lambda_l2", 2.0)},
                    all, 1.0, false, false, -1, -1});
+      f.push_back({"gbdt_cat_smooth_hi",
+                   {Str("boosting", "gbdt"), Int("max_depth", 6), Int("num_leaves", 63), Num("learning_rate", 0.03),
+                    Num("feature_fraction", 0.7), Num("cat_smooth", 50.0), Num("cat_l2", 30.0),
+                    Int("max_cat_to_onehot", 16), Int("min_data_in_leaf", 20), Num("lambda_l2", 5.0)},
+                   all, 1.0, false, false, -1, -1});
     }
     if (task == "regression") {
       f.push_back({"gbdt_fine_deep",
@@ -434,6 +452,11 @@ std::vector<Family> StandardFamilies(const std::string& task, const std::string&
                     Int("max_depth", 8), Int("num_leaves", 127), Num("learning_rate", 0.04),
                     Num("feature_fraction", 0.75), Int("min_data_in_leaf", 15), Num("lambda_l2", 3.0)},
                    all, 1.0, false, false, -1, -1});
+      f.push_back({"gbdt_cat_onehot_fine",
+                   {Str("boosting", "gbdt"), Int("max_depth", 7), Int("num_leaves", 63), Num("learning_rate", 0.03),
+                    Num("feature_fraction", 0.7), Num("cat_smooth", 2.0), Num("cat_l2", 2.0),
+                    Int("max_cat_to_onehot", 32), Int("min_data_in_leaf", 15), Num("lambda_l2", 3.0)},
+                   all, 1.0, false, false, -1, -1});
     }
   }
 
@@ -500,6 +523,14 @@ std::vector<Family> StandardFamilies(const std::string& task, const std::string&
                   Num("drop_rate", 0.08), Num("feature_fraction", 0.7), Int("min_data_in_leaf", 15),
                   Num("lambda_l2", 3.0)},
                  all, 1.0, false, false, 300, 0});
+    if (has_categoricals) {
+      f.push_back({"oblivious_cat_smooth",
+                   {Str("boosting", "gbdt"), Str("tree_growth", "oblivious"), Int("max_depth", 6),
+                    Int("num_leaves", 64), Num("learning_rate", 0.03), Num("feature_fraction", 0.7),
+                    Num("cat_smooth", 40.0), Num("cat_l2", 20.0), Int("max_cat_to_onehot", 16),
+                    Int("min_data_in_leaf", 15), Num("lambda_l2", 8.0)},
+                   all, 1.0, false, false, 600, -1});
+    }
   }
 
   if (include_oblique) {
