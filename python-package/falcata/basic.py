@@ -897,6 +897,9 @@ _C_API_PREDICT_RAW_SCORE = 1
 _C_API_PREDICT_LEAF_INDEX = 2
 _C_API_PREDICT_CONTRIB = 3
 
+_C_API_VIRTUAL_ENSEMBLE_MEMBERS = 0
+_C_API_VIRTUAL_ENSEMBLE_TOTAL_UNCERTAINTY = 1
+
 """Macro definition of sparse matrix type"""
 _C_API_MATRIX_TYPE_CSR = 0
 _C_API_MATRIX_TYPE_CSC = 1
@@ -7859,6 +7862,172 @@ class Booster:
             data_has_header=data_has_header,
             validate_features=validate_features,
         )
+
+    def predict_virtual_ensemble(
+        self,
+        data: _FALCATA_PredictDataType,
+        virtual_ensembles_count: int = 10,
+        predict_type: str = "total_uncertainty",
+        start_iteration: int = 0,
+        num_iteration: Optional[int] = None,
+        raw_score: bool = False,
+        validate_features: bool = False,
+        device: Optional[str] = None,
+        deterministic: Optional[bool] = None,
+        **kwargs: Any,
+    ) -> np.ndarray:
+        """Predict virtual ensemble members or epistemic/aleatoric uncertainty in a single pass.
+
+        Evaluates ``virtual_ensembles_count`` truncated prefix models spanning
+        ``[start_iteration, end_iteration]`` while walking every tree in the forest once.
+        Pairs with ``objective="rmse_with_uncertainty"`` and SGLB (``langevin=True``,
+        ``model_shrink_rate > 0``) to decompose total predictive uncertainty into
+        knowledge (epistemic) and data (aleatoric) uncertainty (Malinin et al., ICLR 2021).
+
+        Parameters
+        ----------
+        data : numpy array, pandas DataFrame, or scipy sparse matrix
+            Input features to predict on.
+        virtual_ensembles_count : int, optional (default=10)
+            Number of virtual ensemble prefix models (>= 2).
+        predict_type : str, optional (default="total_uncertainty")
+            - ``"total_uncertainty"`` (or ``"TotalUncertainty"``): aggregated summary per row:
+              * ``rmse_with_uncertainty``: ``(n, 3)`` -> ``[mean, knowledge_var, data_var]``
+              * binary classification: ``(n, 3)`` -> ``[mean_prob, knowledge_mi, data_entropy]``
+              * multiclass classification: ``(n, 3)`` -> ``[total_entropy, knowledge_mi, data_entropy]``
+              * scalar regression/survival/ranking: ``(n, 2)`` -> ``[mean, knowledge_var]``
+              * multi-target regression (``C > 1``): ``(n, C, 2)`` -> ``[mean_c, knowledge_var_c]``
+            - ``"virt_ensembles"`` (or ``"VirtEnsembles"`` / ``"members"``):
+              predictions of each virtual member, shape ``(n, K)`` (1 output) or ``(n, K, C)`` (``C > 1``).
+        start_iteration : int, optional (default=0)
+            First virtual prefix endpoint ``e_0`` (each virtual member sums trees ``0 .. e_m - 1``).
+            When ``<= 0``, defaults to ``max(1, end_iteration // 2)`` (burn-in cutoff). If fewer than
+            ``virtual_ensembles_count`` distinct iterations remain in ``[start_iteration, end_iteration]``,
+            ``e_0`` is shifted earlier so all ``K`` endpoints are strictly increasing.
+        num_iteration : int or None, optional (default=None)
+            Absolute final iteration endpoint ``end_iteration`` (unlike :meth:`predict`, this is an absolute
+            end rather than an offset from ``start_iteration``). If None, uses ``best_iteration`` if set,
+            else all iterations.
+        raw_score : bool, optional (default=False)
+            If True, skip the objective's output transform (for multi-output objectives such as
+            ``rmse_with_uncertainty``, ``total_uncertainty`` with ``raw_score=True`` returns shape
+            ``(n, C, 2)`` with mean and variance of each raw channel; not supported with
+            ``total_uncertainty`` on ``average_output`` Random Forests).
+        validate_features : bool, optional (default=False)
+            If True and ``data`` is a pandas DataFrame, verify feature names match training.
+        device : str or None, optional (default=None)
+            ``"cpu"``, ``"cuda"``/``"gpu"``, or ``None`` (auto-routes like :meth:`predict`).
+        deterministic : bool or None, optional (default=None)
+            When predicting on CUDA, forces exact tree-order summation (defaults to True under ``device=None``,
+            False under explicit ``device="cuda"``).
+        **kwargs
+            Additional prediction parameters (e.g. ``num_threads``, ``gpu_device_id``, ``predict_disable_shape_check``).
+
+        Returns
+        -------
+        result : numpy.ndarray
+            Virtual ensemble predictions or decomposed uncertainty estimates.
+        """
+        pt_norm = str(predict_type).strip().lower()
+        if pt_norm in ("total_uncertainty", "totaluncertainty", "uncertainty"):
+            ve_type = _C_API_VIRTUAL_ENSEMBLE_TOTAL_UNCERTAINTY
+        elif pt_norm in ("virt_ensembles", "virtensembles", "members"):
+            ve_type = _C_API_VIRTUAL_ENSEMBLE_MEMBERS
+        else:
+            raise ValueError(f"predict_type must be 'total_uncertainty' or 'virt_ensembles', got {predict_type!r}")
+        if virtual_ensembles_count < 2:
+            raise ValueError(f"virtual_ensembles_count must be >= 2, got {virtual_ensembles_count}")
+
+        if num_iteration is None:
+            num_iteration = self.best_iteration if self.best_iteration > 0 else -1
+
+        if isinstance(data, pd_DataFrame):
+            if validate_features:
+                _validate_dataframe_feature_names(self._handle, data)
+            if data.shape[0] == 0:
+                mat = np.empty((0, data.shape[1]), dtype=np.float32)
+            else:
+                mat = _data_from_pandas(
+                    data=data,
+                    feature_name=[],
+                    categorical_feature=[],
+                    pandas_categorical=self.pandas_categorical,
+                )[0]
+        elif _is_scipy_spmatrix(data):
+            mat = data.toarray()
+        else:
+            mat = np.asarray(data)
+
+        if mat.ndim != 2:
+            raise ValueError(f"Expected 2D input for predict_virtual_ensemble, got {mat.ndim}D array")
+
+        if device == "cpu":
+            chosen = "cpu"
+        elif device is None and not self._trained_on_cuda():
+            chosen = "cpu"
+        else:
+            chosen = self._predict_device(mat, device, kwargs, False, 0, num_iteration, _C_API_PREDICT_RAW_SCORE)
+        use_cuda = chosen == "cuda"
+        if deterministic is None:
+            deterministic = device is None if use_cuda else False
+
+        if mat.dtype not in (np.float32, np.float64):
+            mat = mat.astype(np.float32 if use_cuda else np.float64, copy=False)
+        if not (mat.flags.c_contiguous or mat.flags.f_contiguous):
+            mat = np.ascontiguousarray(mat)
+
+        nrow, ncol = mat.shape
+        is_row_major = 1 if mat.flags.c_contiguous else 0
+        ptr_data = mat.ctypes.data_as(ctypes.c_void_p)
+        type_ptr_data = _C_API_DTYPE_FLOAT32 if mat.dtype == np.float32 else _C_API_DTYPE_FLOAT64
+        param_str = _c_str(_param_dict_to_str(kwargs)) if kwargs else _EMPTY_C_STR
+
+        width_c = ctypes.c_int32(0)
+        _safe_call(
+            _LIB.FLC_BoosterVirtualEnsembleOutputWidth(
+                self._handle,
+                ctypes.c_int(virtual_ensembles_count),
+                ctypes.c_int(ve_type),
+                ctypes.c_int(start_iteration),
+                ctypes.c_int(num_iteration),
+                ctypes.c_int(1 if raw_score else 0),
+                ctypes.byref(width_c),
+            )
+        )
+        width = int(width_c.value)
+        out_preds = np.empty(nrow * width, dtype=np.float64)
+        out_len = ctypes.c_int64(0)
+        out_width = ctypes.c_int32(0)
+        _safe_call(
+            _LIB.FLC_BoosterPredictVirtualEnsembleForMat(
+                self._handle,
+                ptr_data,
+                ctypes.c_int(type_ptr_data),
+                ctypes.c_int32(nrow),
+                ctypes.c_int32(ncol),
+                ctypes.c_int(is_row_major),
+                ctypes.c_int(virtual_ensembles_count),
+                ctypes.c_int(ve_type),
+                ctypes.c_int(start_iteration),
+                ctypes.c_int(num_iteration),
+                ctypes.c_int(1 if raw_score else 0),
+                ctypes.c_int(1 if use_cuda else 0),
+                ctypes.c_int(1 if deterministic else 0),
+                param_str,
+                ctypes.c_int64(out_preds.size),
+                ctypes.byref(out_len),
+                ctypes.byref(out_width),
+                out_preds.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+            )
+        )
+        num_out = self._predict_output_width(_C_API_PREDICT_RAW_SCORE, 0, num_iteration)
+        if ve_type == _C_API_VIRTUAL_ENSEMBLE_MEMBERS:
+            if num_out == 1:
+                return out_preds.reshape((nrow, virtual_ensembles_count))
+            return out_preds.reshape((nrow, virtual_ensembles_count, num_out))
+        if num_out > 1 and width == 2 * num_out:
+            return out_preds.reshape((nrow, num_out, 2))
+        return out_preds.reshape((nrow, width))
 
     def refit(
         self,

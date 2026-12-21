@@ -13,12 +13,14 @@
 #include "multiclass_metric.hpp"
 #include "rank_metric.hpp"
 #include "regression_metric.hpp"
+#include "rmse_with_uncertainty_metric.hpp"
 #include "survival_metric.hpp"
 #include "xentropy_metric.hpp"
 
 #include "cuda/cuda_binary_metric.hpp"
 #include "cuda/cuda_multiclass_metric.hpp"
 #include "cuda/cuda_regression_metric.hpp"
+#include "cuda/cuda_rmse_with_uncertainty_metric.hpp"
 #include "cuda/cuda_survival_metric.hpp"
 
 namespace Falcata {
@@ -96,6 +98,8 @@ Metric* Metric::CreateMetric(const std::string& type, const Config& config) {
       return new CUDACoxNLLMetric(config);
     } else if (type == std::string("c_index")) {
       return new CUDACIndexMetric(config);
+    } else if (type == std::string("rmse_with_uncertainty")) {
+      return new CUDARMSEWithUncertaintyMetric(config);
     }
   } else {
   #endif  // USE_CUDA
@@ -157,6 +161,8 @@ Metric* Metric::CreateMetric(const std::string& type, const Config& config) {
       return new CoxNLLMetric(config);
     } else if (type == std::string("c_index")) {
       return new CIndexMetric(config);
+    } else if (type == std::string("rmse_with_uncertainty")) {
+      return new RMSEWithUncertaintyMetric(config);
     }
   #ifdef USE_CUDA
   }

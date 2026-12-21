@@ -151,7 +151,7 @@ struct Config {
   // [no-automatically-extract]
   // [no-save]
   // type = enum
-  // options = regression, regression_l1, huber, fair, poisson, quantile, mape, gamma, tweedie, survival_aft, survival_cox, binary, multiclass, multiclassova, cross_entropy, cross_entropy_lambda, lambdarank, rank_xendcg
+  // options = regression, regression_l1, huber, fair, poisson, quantile, mape, gamma, tweedie, survival_aft, survival_cox, rmse_with_uncertainty, binary, multiclass, multiclassova, cross_entropy, cross_entropy_lambda, lambdarank, rank_xendcg
   // alias = objective_type, app, application, loss
   // desc = regression application
   // descl2 = ``regression``, L2 loss, aliases: ``regression_l2``, ``l2``, ``mean_squared_error``, ``mse``, ``l2_root``, ``root_mean_squared_error``, ``rmse``
@@ -165,6 +165,7 @@ struct Config {
   // descl2 = ``tweedie``, Tweedie regression with log-link. It might be useful, e.g., for modeling total loss in insurance, or for any target that might be `tweedie-distributed <https://en.wikipedia.org/wiki/Tweedie_distribution#Occurrence_and_applications>`__
   // descl2 = ``survival_aft``, Accelerated Failure Time survival regression with log-link (aliases: ``survival:aft``, ``aft``). Supports uncensored, right-, left-, and interval-censored targets via ``label_upper_bound`` or signed labels
   // descl2 = ``survival_cox``, Cox proportional hazards partial likelihood (aliases: ``survival:cox``, ``cox``) with Breslow ties and signed survival labels (``>0`` event, ``<0`` right-censored)
+  // descl2 = ``rmse_with_uncertainty``, Gaussian negative log-likelihood regression predicting both mean and aleatoric variance ``[mean, variance]`` with natural-gradient Hessians (aliases: ``rmsewithuncertainty``, ``gaussian_nll``); pairs with SGLB (``langevin=true``) and ``predict_virtual_ensemble`` for data/knowledge uncertainty decomposition
   // desc = binary classification application
   // descl2 = ``binary``, binary `log loss <https://en.wikipedia.org/wiki/Cross_entropy>`__ classification (or logistic regression)
   // descl2 = requires labels in {0, 1}; see ``cross-entropy`` application for general probability labels in [0, 1]
@@ -1248,6 +1249,7 @@ struct Config {
   // descl2 = ``aft_nll``, negative log-likelihood for **survival_aft** regression (aliases: ``aft-nloglik``, ``aft_nloglik``)
   // descl2 = ``cox_nll``, Breslow negative partial log-likelihood for **survival_cox** (aliases: ``cox-nloglik``, ``cox_nloglik``)
   // descl2 = ``c_index``, Harrell's concordance index for survival models (aliases: ``concordance_index``, ``harrell_c``)
+  // descl2 = ``rmse_with_uncertainty``, Gaussian negative log-likelihood for ``rmse_with_uncertainty`` regression (aliases: ``rmsewithuncertainty``, ``gaussian_nll``)
   // descl2 = ``ndcg``, `NDCG <https://en.wikipedia.org/wiki/Discounted_cumulative_gain#Normalized_DCG>`__, aliases: ``lambdarank``, ``rank_xendcg``, ``xendcg``, ``xe_ndcg``, ``xe_ndcg_mart``, ``xendcg_mart``
   // descl2 = ``map``, `MAP <https://makarandtapaswi.wordpress.com/2012/07/02/intuition-behind-average-precision-and-map/>`__, aliases: ``mean_average_precision``
   // descl2 = ``auc``, `AUC <https://en.wikipedia.org/wiki/Receiver_operating_characteristic#Area_under_the_curve>`__
@@ -1585,6 +1587,9 @@ inline std::string ParseObjectiveAlias(const std::string& type) {
     return "survival_aft";
   } else if (type == std::string("survival_cox") || type == std::string("survival:cox") || type == std::string("cox")) {
     return "survival_cox";
+  } else if (type == std::string("rmse_with_uncertainty") || type == std::string("rmsewithuncertainty")
+             || type == std::string("gaussian_nll")) {
+    return "rmse_with_uncertainty";
   } else if (type == std::string("rank_xendcg") || type == std::string("xendcg") || type == std::string("xe_ndcg")
              || type == std::string("xe_ndcg_mart") || type == std::string("xendcg_mart")) {
     return "rank_xendcg";
@@ -1628,6 +1633,9 @@ inline std::string ParseMetricAlias(const std::string& type) {
     return "cox_nll";
   } else if (type == std::string("c_index") || type == std::string("concordance_index") || type == std::string("harrell_c")) {
     return "c_index";
+  } else if (type == std::string("rmse_with_uncertainty") || type == std::string("rmsewithuncertainty")
+             || type == std::string("gaussian_nll")) {
+    return "rmse_with_uncertainty";
   } else if (type == std::string("none") || type == std::string("null") || type == std::string("custom") || type == std::string("na")) {
     return "custom";
   }

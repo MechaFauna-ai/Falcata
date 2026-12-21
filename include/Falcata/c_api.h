@@ -55,6 +55,9 @@ typedef void* DatasetBuilderHandle; /*!< \brief Handle of a chunked device datas
 #define C_API_PREDICT_LEAF_INDEX (2)  /*!< \brief Predict leaf index. */
 #define C_API_PREDICT_CONTRIB    (3)  /*!< \brief Predict feature contributions (SHAP values). */
 
+#define C_API_VIRTUAL_ENSEMBLE_MEMBERS           (0)  /*!< \brief Predictions of each virtual ensemble member. */
+#define C_API_VIRTUAL_ENSEMBLE_TOTAL_UNCERTAINTY (1)  /*!< \brief Aggregated mean & knowledge/data uncertainty. */
+
 #define C_API_MATRIX_TYPE_CSR (0)  /*!< \brief CSR sparse matrix type. */
 #define C_API_MATRIX_TYPE_CSC (1)  /*!< \brief CSC sparse matrix type. */
 
@@ -3402,6 +3405,87 @@ FALCATA_C_EXPORT int FLC_BoosterPredictForMat(BoosterHandle handle,
                                                 const char* parameter,
                                                 int64_t* out_len,
                                                 double* out_result);
+
+/*!
+ * \brief Single-pass virtual ensemble prediction for a dense matrix (CPU or CUDA).
+ *
+ * Evaluates ``virtual_ensembles_count`` truncated prefix models (each summing trees
+ * ``0 .. e_m - 1``) at evenly spaced endpoints ``e_0 < e_1 < ... < e_{K-1} == end_iter``
+ * while walking every tree in the forest once. When ``start_iteration <= 0``, the first
+ * endpoint defaults to ``max(1, end_iter / 2)`` (skipping early burn-in); when
+ * ``start_iteration > 0``, it specifies the first endpoint (clamped down if fewer than
+ * ``virtual_ensembles_count`` distinct iterations remain). Unlike ``FLC_BoosterPredictForMat``,
+ * ``num_iteration > 0`` specifies the absolute final endpoint ``end_iter`` (``<= 0`` uses all
+ * iterations in the model).
+ *
+ * Call ``FLC_BoosterVirtualEnsembleOutputWidth`` first to determine ``out_width`` and
+ * pre-allocate ``out_result`` with at least ``nrow * out_width`` doubles.
+ * Output layout per row:
+ *   - ``C_API_VIRTUAL_ENSEMBLE_MEMBERS`` (0): ``K * C`` doubles (``[member][output]``).
+ *   - ``C_API_VIRTUAL_ENSEMBLE_TOTAL_UNCERTAINTY`` (1):
+ *       * ``rmse_with_uncertainty`` (non-raw): 3 doubles ``[mean, knowledge_var, data_var]``
+ *       * binary classification (non-raw): 3 doubles ``[mean_prob, knowledge_mi, data_entropy]``
+ *       * multiclass classification (non-raw): 3 doubles ``[total_entropy, knowledge_mi, data_entropy]``
+ *       * scalar regression/ranking/survival (or raw C=1): 2 doubles ``[mean, knowledge_var]``
+ *       * multi-output regression / raw C>1: ``2 * C`` doubles ``[mean_0, var_0, ..., mean_{C-1}, var_{C-1}]``
+ *
+ * \param handle Handle of booster
+ * \param data Pointer to dense host matrix
+ * \param data_type ``C_API_DTYPE_FLOAT32`` or ``C_API_DTYPE_FLOAT64`` (CUDA); CPU also accepts small integer/float16 types
+ * \param nrow Number of rows
+ * \param ncol Number of columns
+ * \param is_row_major 1 for row-major (C-contiguous), 0 for column-major (F-contiguous)
+ * \param virtual_ensembles_count Number of virtual ensemble prefix models (>= 2)
+ * \param predict_type ``C_API_VIRTUAL_ENSEMBLE_MEMBERS`` (0) or ``C_API_VIRTUAL_ENSEMBLE_TOTAL_UNCERTAINTY`` (1)
+ * \param start_iteration First virtual endpoint (<= 0 for automatic ``max(1, end_iter / 2)``)
+ * \param num_iteration Effective total iterations ``end_iter`` (<= 0 for all iterations)
+ * \param raw_score Non-zero to skip objective output transform (not supported with ``TOTAL_UNCERTAINTY`` on ``average_output`` forests)
+ * \param use_cuda Non-zero to run on GPU via ``CUDAPredictor``
+ * \param deterministic Non-zero for tree-order summation on CUDA (ignored on CPU)
+ * \param parameter Optional prediction parameter string (e.g. ``num_threads``, ``gpu_device_id``)
+ * \param out_capacity Capacity of ``out_result`` in doubles (``<= 0`` skips capacity check; ``> 0`` fails if ``< nrow * out_width``)
+ * \param[out] out_len Number of doubles written (``nrow * out_width``)
+ * \param[out] out_width Number of doubles per row (optional, may be nullptr)
+ * \param[out] out_result Caller-allocated output buffer of length at least ``nrow * out_width``
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_BoosterPredictVirtualEnsembleForMat(BoosterHandle handle,
+                                                              const void* data,
+                                                              int data_type,
+                                                              int32_t nrow,
+                                                              int32_t ncol,
+                                                              int is_row_major,
+                                                              int virtual_ensembles_count,
+                                                              int predict_type,
+                                                              int start_iteration,
+                                                              int num_iteration,
+                                                              int raw_score,
+                                                              int use_cuda,
+                                                              int deterministic,
+                                                              const char* parameter,
+                                                              int64_t out_capacity,
+                                                              int64_t* out_len,
+                                                              int32_t* out_width,
+                                                              double* out_result);
+
+/*!
+ * \brief Query output width per row for ``FLC_BoosterPredictVirtualEnsembleForMat``.
+ * \param handle Handle of booster
+ * \param virtual_ensembles_count Number of virtual ensemble prefix models (>= 2)
+ * \param predict_type ``C_API_VIRTUAL_ENSEMBLE_MEMBERS`` (0) or ``C_API_VIRTUAL_ENSEMBLE_TOTAL_UNCERTAINTY`` (1)
+ * \param start_iteration First virtual endpoint (<= 0 for automatic ``max(1, end_iter / 2)``)
+ * \param num_iteration Effective total iterations ``end_iter`` (<= 0 for all iterations)
+ * \param raw_score Non-zero to skip objective output transform
+ * \param[out] out_width Number of output doubles per row (must be non-null)
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_BoosterVirtualEnsembleOutputWidth(BoosterHandle handle,
+                                                            int virtual_ensembles_count,
+                                                            int predict_type,
+                                                            int start_iteration,
+                                                            int num_iteration,
+                                                            int raw_score,
+                                                            int32_t* out_width);
 
 /*!
  * \brief Make prediction for a new dataset. This method re-uses the internal predictor structure

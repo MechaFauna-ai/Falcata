@@ -553,27 +553,50 @@ void Config::CheckParamConflict(const std::unordered_map<std::string, std::strin
     }
   }
   // check if objective, metric, and num_class match
+  if (objective == std::string("rmse_with_uncertainty")) {
+    if (num_class == 1) {
+      if (params.count("num_class") != 0) {
+        Log::Info("rmse_with_uncertainty produces 2 outputs (mean and variance); overriding num_class=1 to 2.");
+      }
+      num_class = 2;
+    } else if (num_class != 2) {
+      Log::Fatal("rmse_with_uncertainty always produces 2 outputs (mean and variance), got num_class=%d",
+                 num_class);
+    }
+  }
   int num_class_check = num_class;
-  bool objective_type_multiclass = CheckMultiClassObjective(objective) || (objective == std::string("custom") && num_class_check > 1);
+  const bool objective_is_uq = (objective == std::string("rmse_with_uncertainty"));
+  bool objective_type_multiclass = CheckMultiClassObjective(objective) ||
+                                   (objective == std::string("custom") && num_class_check > 1);
 
   if (objective_type_multiclass) {
     if (num_class_check <= 1) {
       Log::Fatal("Number of classes should be specified and greater than 1 for multiclass training");
     }
-  } else {
+  } else if (!objective_is_uq) {
     if (task == TaskType::kTrain && num_class_check != 1) {
       Log::Fatal("Number of classes must be 1 for non-multiclass training");
     }
   }
   for (std::string metric_type : metric) {
+    const bool metric_is_uq = (metric_type == std::string("rmse_with_uncertainty"));
     bool metric_type_multiclass = (CheckMultiClassObjective(metric_type)
                                    || metric_type == std::string("multi_logloss")
                                    || metric_type == std::string("multi_error")
                                    || metric_type == std::string("multi_rmse")
                                    || metric_type == std::string("auc_mu")
                                    || (metric_type == std::string("custom") && num_class_check > 1));
-    if ((objective_type_multiclass && !metric_type_multiclass)
-        || (!objective_type_multiclass && metric_type_multiclass)) {
+    if (objective_is_uq) {
+      if (!metric_is_uq && metric_type != std::string("custom")) {
+        Log::Fatal("rmse_with_uncertainty objective only supports rmse_with_uncertainty (or custom) metric, got '%s'",
+                   metric_type.c_str());
+      }
+    } else if (metric_is_uq) {
+      if (!(objective == std::string("custom") && num_class_check == 2)) {
+        Log::Fatal("rmse_with_uncertainty metric requires objective=rmse_with_uncertainty (or custom with num_class=2)");
+      }
+    } else if ((objective_type_multiclass && !metric_type_multiclass)
+               || (!objective_type_multiclass && metric_type_multiclass)) {
       Log::Fatal("Multiclass objective and metrics don't match");
     }
   }
