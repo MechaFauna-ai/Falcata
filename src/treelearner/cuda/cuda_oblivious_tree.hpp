@@ -51,14 +51,54 @@ struct ObliviousFeatureBest {
   uint16_t pad;
 };
 
+/*! \brief Device-selected winning split for one level of whole-device oblivious tree growth. */
+struct ObliviousDeviceSplit {
+  double total_gain;
+  uint32_t threshold;
+  int32_t inner_feature;
+  int32_t real_feature;
+  int32_t desc_idx;
+  uint8_t default_left;
+  uint8_t valid;
+  uint16_t pad;
+};
+
+/*! \brief Device-resident metadata for zero-sync whole-device oblivious tree growth. */
+struct ObliviousWholeMeta {
+  int32_t actual_depth;
+  int32_t stopped;
+  int32_t root_c;
+  int32_t pad;
+  double root_g;
+  double root_h;
+  double root_out;
+  double root_gain;
+  double grad_scale;
+  double hess_scale;
+  double l2_eff;
+};
+
+/*! \brief Lightweight handle passed between LaunchWholeDeviceAsync and FinalizeWholeDevice. */
+struct ObliviousWholeState {
+  const Dataset* train_data = nullptr;
+  const Config* config = nullptr;
+  int target_depth = 0;
+  bool use_quant = false;
+  bool renew_leaf = false;
+  double l1 = 0.0;
+  double l2 = 0.0;
+  double max_delta = 0.0;
+  double ps = 0.0;
+};
+
 /*! \brief Optional quantized gradient/hessian inputs for GPU oblivious tree training. */
 struct ObliviousQuantizedGradInput {
-  const uint32_t* packed_gh = nullptr;   // device array [num_data]: low 16b = int16 qh, high 16b = int16 qg
+  const uint32_t* packed_gh = nullptr;      // device array [num_data]: low 16b = int16 qh, high 16b = int16 qg
   const score_t* grad_scale_ptr = nullptr;  // device scalar dequantization multiplier for gradient sums
   const score_t* hess_scale_ptr = nullptr;  // device scalar dequantization multiplier for hessian sums
-  int num_grad_quant_bins = 0;           // resolved effective quant bins (bounds |qg| and |qh|)
-  double hessian_ridge_quanta = 0.0;     // extra L2 ridge in hessian quanta (matches leaf-wise finder)
-  bool renew_leaf = false;               // if true, renew final non-empty leaves from exact gradients/hessians
+  int num_grad_quant_bins = 0;              // resolved effective quant bins (bounds |qg| and |qh|)
+  double hessian_ridge_quanta = 0.0;        // extra L2 ridge in hessian quanta (matches leaf-wise finder)
+  bool renew_leaf = false;                  // if true, renew final non-empty leaves from exact gradients/hessians
 };
 
 /*!
@@ -66,33 +106,27 @@ struct ObliviousQuantizedGradInput {
  *
  * Trains a depth-D oblivious tree where every internal node at depth d shares one
  * split condition (maximizing the sum of regularized split gains across all 2^d nodes
- * at depth d). Runs completely on the provided CUDA stream (supporting standalone
- * training as well as concurrent multi-stream Batched Ensembles #821) and emits a
- * standard CUDATree via RebuildFromHostSplits plus the per-row leaf assignment map.
+ * at depth d). For eligible numerical oblivious trees (all candidate features numerical
+ * with num_bin <= 1024, and no non-quantized feature_fraction_bynode < 1),
+ * LaunchWholeDeviceAsync enqueues ALL depth levels, optional exact leaf renewal,
+ * leaf-map writeback, and pinned async D2H readout copies behind one completion event
+ * with ZERO host-device synchronizations during tree growth — unlocking full
+ * multi-stream concurrency across multiclass classes (CUDAMulticlassTrainer) and
+ * batched ensembles (CUDAEnsembleTrainer).
  */
 class CUDAObliviousTreeTrainer {
  public:
   CUDAObliviousTreeTrainer() = default;
-  ~CUDAObliviousTreeTrainer() = default;
+  ~CUDAObliviousTreeTrainer();
 
   CUDAObliviousTreeTrainer(const CUDAObliviousTreeTrainer&) = delete;
   CUDAObliviousTreeTrainer& operator=(const CUDAObliviousTreeTrainer&) = delete;
 
   /*!
-   * \brief Grow an oblivious tree into \p tree and write per-row tree leaf IDs into \p cuda_data_index_to_leaf_index.
-   * \param train_data Dataset metadata (bin mappers, real feature indices, thresholds).
-   * \param column_data Pre-uploaded GPU column data view (immutable or slot-private view).
-   * \param config Active tree configuration (tree_growth == "oblivious").
-   * \param col_sampler Per-tree / per-level column sampler (ResetByTree already called).
-   * \param gradients Device gradient array (length num_data).
-   * \param hessians Device hessian array (length num_data, ignored when is_constant_hessian).
-   * \param is_constant_hessian Whether all hessians are identically 1.0.
-   * \param used_indices Optional device in-bag index array (nullptr when all rows active).
-   * \param num_used_data Number of active rows (num_data when used_indices == nullptr).
-   * \param tree_counter Monotonic tree index for deterministic stateless RNG (extra_trees / cat_random_search).
-   * \param tree Output CUDATree (already constructed; populated via RebuildFromHostSplits).
-   * \param cuda_data_index_to_leaf_index Output device leaf map (length train_data->num_data()).
-   * \param stream CUDA execution stream (nullptr for default stream or slot non-blocking stream).
+   * \brief Grow an oblivious tree synchronously into \p tree and write per-row leaf IDs.
+   *        When \p allow_whole_device is true, uses the zero-sync whole-device pipeline
+   *        whenever eligible (numerical features with num_bin <= 1024 and no non-quantized
+   *        feature_fraction_bynode < 1), falling back to the host-assisted path otherwise.
    */
   void Train(const Dataset* train_data,
              const CUDAColumnData* column_data,
@@ -107,9 +141,43 @@ class CUDAObliviousTreeTrainer {
              CUDATree* tree,
              int* cuda_data_index_to_leaf_index,
              cudaStream_t stream,
-             const ObliviousQuantizedGradInput* quant = nullptr);
+             const ObliviousQuantizedGradInput* quant = nullptr,
+             bool allow_whole_device = true);
+
+  /*!
+   * \brief Enqueue a full numerical oblivious tree asynchronously on \p stream with ZERO
+   *        host-device synchronizations. Returns false if the tree requires the host-assisted
+   *        path (categorical features, num_bin > 1024, or non-quantized feature_fraction_bynode < 1).
+   *        When returning true, caller must synchronize \p stream (or an event recorded on it)
+   *        and then call FinalizeWholeDevice() before launching another tree on this trainer.
+   */
+  bool LaunchWholeDeviceAsync(const Dataset* train_data,
+                              const CUDAColumnData* column_data,
+                              const Config* config,
+                              ColSampler* col_sampler,
+                              const score_t* gradients,
+                              const score_t* hessians,
+                              bool is_constant_hessian,
+                              const data_size_t* used_indices,
+                              data_size_t num_used_data,
+                              uint64_t tree_counter,
+                              int* cuda_data_index_to_leaf_index,
+                              cudaStream_t stream,
+                              const ObliviousQuantizedGradInput* quant,
+                              ObliviousWholeState* out_state);
+
+  /*!
+   * \brief Materialize \p tree from the pinned host readout after the stream/event from
+   *        LaunchWholeDeviceAsync() has completed.
+   */
+  void FinalizeWholeDevice(const ObliviousWholeState& state,
+                           CUDATree* tree,
+                           cudaStream_t stream);
 
  private:
+  void EnsureWholeHostBuffers(size_t need_descs, int max_depth, int max_leaves, bool need_renew);
+  void FreePinnedHostBuffers() noexcept;
+
   CUDAVector<uint16_t> d_leaf_ids_;
   CUDAVector<ObliviousFeatureDesc> d_chunk_descs_;
   CUDAVector<double> d_hist_g_;
@@ -129,6 +197,30 @@ class CUDAObliviousTreeTrainer {
   CUDAVector<uint32_t> d_cat_bitset_;
   CUDAVector<double> d_wide_gain_scratch_;
   CUDAVector<uint8_t> d_wide_valid_scratch_;
+
+  // Device + pinned-host buffers for zero-sync whole-device oblivious tree growth
+  CUDAVector<ObliviousWholeMeta> d_whole_meta_;
+  CUDAVector<ObliviousDeviceSplit> d_level_splits_;
+  CUDAVector<double> d_all_level_g_;
+  CUDAVector<double> d_all_level_h_;
+  CUDAVector<int32_t> d_all_level_c_;
+  CUDAVector<double> d_renew_g_;
+  CUDAVector<double> d_renew_h_;
+  CUDAVector<int32_t> d_renew_c_;
+
+  ObliviousFeatureDesc* h_pinned_descs_ = nullptr;
+  size_t h_pinned_descs_cap_ = 0;
+  ObliviousWholeMeta* h_pinned_meta_ = nullptr;
+  ObliviousDeviceSplit* h_pinned_splits_ = nullptr;
+  int h_pinned_splits_cap_ = 0;
+  double* h_pinned_all_g_ = nullptr;
+  double* h_pinned_all_h_ = nullptr;
+  int32_t* h_pinned_all_c_ = nullptr;
+  size_t h_pinned_all_cap_ = 0;
+  double* h_pinned_renew_g_ = nullptr;
+  double* h_pinned_renew_h_ = nullptr;
+  int32_t* h_pinned_renew_c_ = nullptr;
+  size_t h_pinned_renew_cap_ = 0;
 };
 
 }  // namespace Falcata

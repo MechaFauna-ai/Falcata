@@ -17,6 +17,7 @@
 #include <cstdio>
 #include <exception>
 #include <memory>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -182,12 +183,14 @@ void CUDAMulticlassTrainer::TrainRound(const score_t* gradients, const score_t* 
   const uint32_t extra_step =
       (config_->extra_trees || config_->cat_random_search > 0 ||
        config_->missing_value_policy == "random_local_imputation") ? 1u : 0u;
+  const uint64_t oblivious_step = (config_->tree_growth == std::string("oblivious")) ? 1ULL : 0ULL;
   const uint64_t honest_step = config_->honest ? 1ULL : 0ULL;
   const uint64_t oblique_step = (config_->split_axis == "sparse_oblique") ? 1ULL : 0ULL;
   for (int idx = 0; idx < num_active; ++idx) {
     class_counters[idx].bynode = base.bynode + static_cast<uint64_t>(idx);
     class_counters[idx].discretizer = base.discretizer + idx;
     class_counters[idx].extra_trees = base.extra_trees + extra_step * static_cast<uint32_t>(idx);
+    class_counters[idx].oblivious = base.oblivious + oblivious_step * static_cast<uint64_t>(idx);
     class_counters[idx].honest = base.honest + honest_step * static_cast<uint64_t>(idx);
     class_counters[idx].sparse_oblique = base.sparse_oblique + oblique_step * static_cast<uint64_t>(idx);
     if (need_bytree) {
@@ -223,9 +226,22 @@ void CUDAMulticlassTrainer::TrainRound(const score_t* gradients, const score_t* 
 
     // Pre-allocate tiny retained leaf-value buffers BEFORE launching any stream in the wave
     // so FinalizeTrainAsync performs zero cudaMalloc calls during concurrent wave execution.
-    std::vector<double*> retained_bufs(wave_len, nullptr);
+    // RAII guard ensures unadopted buffers are freed if an earlier slot's StartTrainAsync throws.
+    struct RetainedBufGuard {
+      std::vector<double*> bufs;
+      explicit RetainedBufGuard(int n) : bufs(static_cast<size_t>(n), nullptr) {}
+      ~RetainedBufGuard() {
+        for (double*& p : bufs) {
+          if (p != nullptr) {
+            cudaFree(p);
+            p = nullptr;
+          }
+        }
+      }
+    };
+    RetainedBufGuard retained_guard(wave_len);
     for (int w = 0; w < wave_len; ++w) {
-      AllocateCUDAMemory<double>(&retained_bufs[w], retained_size, __FILE__, __LINE__);
+      AllocateCUDAMemory<double>(&retained_guard.bufs[static_cast<size_t>(w)], retained_size, __FILE__, __LINE__);
     }
 
     std::vector<CUDASingleGPUTreeLearner::AsyncTrainState> states(wave_len);
@@ -242,10 +258,11 @@ void CUDAMulticlassTrainer::TrainRound(const score_t* gradients, const score_t* 
       }
       CUDASUCCESS_OR_FATAL(cudaStreamWaitEvent(slot->multiclass_exec_stream(), grad_ready_event_, 0));
       const size_t offset = static_cast<size_t>(class_id) * static_cast<size_t>(num_data);
-      double* buf = retained_bufs[w];
-      retained_bufs[w] = nullptr;  // ownership transferred to StartTrainAsync / CUDATree
+      double* buf = retained_guard.bufs[static_cast<size_t>(w)];
+      retained_guard.bufs[static_cast<size_t>(w)] = nullptr;  // ownership transferred to StartTrainAsync / CUDATree
       slot->StartTrainAsync(gradients + offset, hessians + offset, is_first_iter, buf, retained_size, &states[w]);
       active_step[w] = (states[w].phase != CUDASingleGPUTreeLearner::AsyncTrainState::Phase::kWholeDeviceTree &&
+                        states[w].phase != CUDASingleGPUTreeLearner::AsyncTrainState::Phase::kWholeDeviceOblivious &&
                         states[w].phase != CUDASingleGPUTreeLearner::AsyncTrainState::Phase::kDoneSync &&
                         states[w].phase != CUDASingleGPUTreeLearner::AsyncTrainState::Phase::kSelectiveReadyFinalize);
     }
@@ -348,6 +365,7 @@ void CUDAMulticlassTrainer::TrainRound(const score_t* gradients, const score_t* 
   next.bynode = base.bynode + static_cast<uint64_t>(num_active);
   next.discretizer = base.discretizer + num_active;
   next.extra_trees = base.extra_trees + extra_step * static_cast<uint32_t>(num_active);
+  next.oblivious = base.oblivious + oblivious_step * static_cast<uint64_t>(num_active);
   next.honest = base.honest + honest_step * static_cast<uint64_t>(num_active);
   next.sparse_oblique = base.sparse_oblique + oblique_step * static_cast<uint64_t>(num_active);
   main->SetTreeCounters(next);

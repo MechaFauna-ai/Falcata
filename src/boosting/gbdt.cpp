@@ -1741,7 +1741,8 @@ bool GBDT::MulticlassConcurrentUsable() const {
   if (CostEfficientGradientBoosting::IsEnable(config_.get())) {
     return false;
   }
-  if (config_->use_quantized_grad && config_->quant_train_renew_leaf) {
+  if (config_->use_quantized_grad && config_->quant_train_renew_leaf &&
+      config_->tree_growth != std::string("oblivious")) {
     return false;
   }
   if (!CUDAMulticlassTrainer::Supports(tree_learner_.get())) {

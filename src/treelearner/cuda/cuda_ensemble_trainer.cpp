@@ -2021,6 +2021,7 @@ EnsembleTrainResult CUDAEnsembleTrainer::Train(const int num_iterations,
     tc.bynode = static_cast<uint64_t>(m.trained_iters);
     tc.discretizer = m.trained_iters;
     tc.extra_trees = static_cast<uint32_t>(m.trained_iters);
+    tc.oblivious = static_cast<uint64_t>(m.trained_iters);
     tc.honest = static_cast<uint64_t>(m.trained_iters);
     tc.sparse_oblique = static_cast<uint64_t>(m.trained_iters);
     slot->SetTreeCounters(tc);
@@ -2042,6 +2043,7 @@ EnsembleTrainResult CUDAEnsembleTrainer::Train(const int num_iterations,
     }
     *out_active_step =
         (state->phase != CUDASingleGPUTreeLearner::AsyncTrainState::Phase::kWholeDeviceTree &&
+         state->phase != CUDASingleGPUTreeLearner::AsyncTrainState::Phase::kWholeDeviceOblivious &&
          state->phase != CUDASingleGPUTreeLearner::AsyncTrainState::Phase::kDoneSync &&
          state->phase != CUDASingleGPUTreeLearner::AsyncTrainState::Phase::kSelectiveReadyFinalize);
   };
@@ -2776,6 +2778,7 @@ EnsembleTrainResult CUDAEnsembleTrainer::Train(const int num_iterations,
             tc.bynode = static_cast<uint64_t>(tree_idx);
             tc.discretizer = tree_idx;
             tc.extra_trees = static_cast<uint32_t>(tree_idx);
+            tc.oblivious = static_cast<uint64_t>(tree_idx);
             tc.honest = static_cast<uint64_t>(tree_idx);
             tc.sparse_oblique = static_cast<uint64_t>(tree_idx);
             slots_[w]->SetTreeCounters(tc);
@@ -2800,6 +2803,7 @@ EnsembleTrainResult CUDAEnsembleTrainer::Train(const int num_iterations,
             const auto st_phase = states[static_cast<size_t>(w)].phase;
             const bool need_step =
                 (st_phase != CUDASingleGPUTreeLearner::AsyncTrainState::Phase::kWholeDeviceTree &&
+                 st_phase != CUDASingleGPUTreeLearner::AsyncTrainState::Phase::kWholeDeviceOblivious &&
                  st_phase != CUDASingleGPUTreeLearner::AsyncTrainState::Phase::kDoneSync &&
                  st_phase != CUDASingleGPUTreeLearner::AsyncTrainState::Phase::kSelectiveReadyFinalize);
             slot_phase[static_cast<size_t>(w)] = need_step ? McSlotPhase::kStep : McSlotPhase::kWait;
