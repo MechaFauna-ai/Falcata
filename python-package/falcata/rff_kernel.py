@@ -22,37 +22,55 @@ def _sigmoid_stable(z: np.ndarray) -> np.ndarray:
     return out
 
 
+def _softmax_stable(logits: np.ndarray) -> np.ndarray:
+    z = np.asarray(logits, dtype=np.float64)
+    z_shift = z - np.max(z, axis=1, keepdims=True)
+    ez = np.exp(z_shift)
+    return ez / np.sum(ez, axis=1, keepdims=True)
+
+
 class RFFKernelModel:
     """Native C++ multi-scale Random Fourier Feature Kernel Ridge / Kernel Logistic model.
 
     Maps numeric input features ``x`` through standardized linear skip connections plus
     three RBF bandwidth scales ``{0.25, 1.0, 4.0} / D_active`` via deterministic SplitMix64
-    Random Fourier Features, solving CV-regularized Kernel Ridge (``task="regression"``) or
-    damped Newton-Cholesky Kernel Logistic Regression (``task="binary"``) natively in C++.
+    Random Fourier Features, solving CV-regularized Kernel Ridge (``task="regression"``),
+    damped Newton-Cholesky Kernel Logistic Regression (``task="binary"``), or Böhning MM
+    Multiclass Kernel Logistic Regression (``task="multiclass"``) natively in C++.
     """
 
     def __init__(
         self,
         *,
         task: str = "regression",
+        num_class: int = 1,
         n_rff: int = 256,
         seed: int = 42,
         lambdas: Optional[Sequence[float]] = None,
-        max_iter: int = 20,
+        max_iter: Optional[int] = None,
         num_threads: int = 0,
     ) -> None:
-        if task not in ("regression", "binary"):
-            raise ValueError(f"RFFKernelModel task must be 'regression' or 'binary', got {task!r}")
+        if task not in ("regression", "binary", "multiclass"):
+            raise ValueError(f"RFFKernelModel task must be 'regression', 'binary', or 'multiclass', got {task!r}")
+        if isinstance(num_class, bool) or not isinstance(num_class, (int, np.integer)):
+            raise ValueError(f"num_class must be an int, got {num_class!r}")
+        nc_i = int(num_class)
+        if task == "multiclass":
+            if not 2 <= nc_i <= 64:
+                raise ValueError(f"num_class must lie in [2, 64] for multiclass, got {nc_i}")
+        else:
+            nc_i = 1
         if isinstance(n_rff, bool) or not isinstance(n_rff, (int, np.integer)):
             raise ValueError(f"n_rff must be an int in [8, 2048], got {n_rff!r}")
         n_rff_i = int(n_rff)
         if not 8 <= n_rff_i <= 2048:
             raise ValueError(f"n_rff must lie in [8, 2048], got {n_rff_i}")
         self.task: str = task
+        self.num_class: int = nc_i
         self.n_rff: int = n_rff_i
         self.seed: int = int(seed)
         self.lambdas: Optional[Tuple[float, ...]] = tuple(float(v) for v in lambdas) if lambdas is not None else None
-        self.max_iter: int = int(max_iter)
+        self.max_iter: int = int(max_iter) if max_iter is not None else (60 if task == "multiclass" else 20)
         self.num_threads: int = int(num_threads)
 
         self.n_cols_: int = 0
@@ -126,36 +144,68 @@ class RFFKernelModel:
         out_inv_sd = np.empty(n_cols, dtype=np.float64)
         out_W = np.empty((n_rff, n_cols), dtype=np.float64)
         out_b = np.empty(n_rff, dtype=np.float64)
-        out_weights = np.empty(P, dtype=np.float64)
-        out_oof = np.empty(n_rows, dtype=np.float64)
         out_best_lam = ctypes.c_double(0.0)
         out_cv_loss = ctypes.c_double(0.0)
+        out_weights: np.ndarray
+        out_oof: np.ndarray
 
-        _safe_call(
-            _LIB.FLC_RFFKernelFitCV(
-                X_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
-                ctypes.c_int64(n_rows),
-                ctypes.c_int32(n_cols),
-                y_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
-                sw_ptr,
-                fids_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
-                ctypes.c_int32(0 if self.task == "regression" else 1),
-                ctypes.c_int32(n_rff),
-                ctypes.c_uint64(self.seed & 0xFFFFFFFFFFFFFFFF),
-                ctypes.c_int32(n_lam),
-                lam_ptr,
-                ctypes.c_int32(self.max_iter),
-                ctypes.c_int32(self.num_threads),
-                out_mu.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
-                out_inv_sd.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
-                out_W.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
-                out_b.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
-                out_weights.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
-                out_oof.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
-                ctypes.byref(out_best_lam),
-                ctypes.byref(out_cv_loss),
+        if self.task == "multiclass":
+            nc = self.num_class
+            out_weights = np.empty((nc, P), dtype=np.float64)
+            out_oof = np.empty((n_rows, nc), dtype=np.float64)
+            _safe_call(
+                _LIB.FLC_RFFKernelFitCVMulticlass(
+                    X_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+                    ctypes.c_int64(n_rows),
+                    ctypes.c_int32(n_cols),
+                    y_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+                    sw_ptr,
+                    fids_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+                    ctypes.c_int32(nc),
+                    ctypes.c_int32(n_rff),
+                    ctypes.c_uint64(self.seed & 0xFFFFFFFFFFFFFFFF),
+                    ctypes.c_int32(n_lam),
+                    lam_ptr,
+                    ctypes.c_int32(self.max_iter),
+                    ctypes.c_int32(self.num_threads),
+                    out_mu.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+                    out_inv_sd.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+                    out_W.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+                    out_b.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+                    out_weights.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+                    out_oof.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+                    ctypes.byref(out_best_lam),
+                    ctypes.byref(out_cv_loss),
+                )
             )
-        )
+        else:
+            out_weights = np.empty(P, dtype=np.float64)
+            out_oof = np.empty(n_rows, dtype=np.float64)
+            _safe_call(
+                _LIB.FLC_RFFKernelFitCV(
+                    X_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+                    ctypes.c_int64(n_rows),
+                    ctypes.c_int32(n_cols),
+                    y_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+                    sw_ptr,
+                    fids_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+                    ctypes.c_int32(0 if self.task == "regression" else 1),
+                    ctypes.c_int32(n_rff),
+                    ctypes.c_uint64(self.seed & 0xFFFFFFFFFFFFFFFF),
+                    ctypes.c_int32(n_lam),
+                    lam_ptr,
+                    ctypes.c_int32(self.max_iter),
+                    ctypes.c_int32(self.num_threads),
+                    out_mu.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+                    out_inv_sd.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+                    out_W.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+                    out_b.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+                    out_weights.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+                    out_oof.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+                    ctypes.byref(out_best_lam),
+                    ctypes.byref(out_cv_loss),
+                )
+            )
 
         self.n_cols_ = n_cols
         self.n_rff_ = n_rff
@@ -185,12 +235,45 @@ class RFFKernelModel:
         W_arr = np.ascontiguousarray(self.W_, dtype=np.float64)
         b_arr = np.ascontiguousarray(self.b_, dtype=np.float64)
         weights_arr = np.ascontiguousarray(self.weights_, dtype=np.float64)
+        P = 1 + self.n_cols_ + n_rff
+        out: np.ndarray
+        if self.task == "multiclass":
+            nc = int(getattr(self, "num_class", 0))
+            if (
+                mu_arr.shape != (self.n_cols_,)
+                or inv_sd_arr.shape != (self.n_cols_,)
+                or W_arr.shape != (n_rff, self.n_cols_)
+                or b_arr.shape != (n_rff,)
+                or weights_arr.shape != (nc, P)
+            ):
+                raise FalcataError("RFFKernelModel fitted buffers have inconsistent shapes.")
+            out = np.empty((n_rows, nc), dtype=np.float64)
+            if n_rows > 0:
+                nt = self.num_threads if num_threads is None else int(num_threads)
+                _safe_call(
+                    _LIB.FLC_RFFKernelPredictMulticlass(
+                        X_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+                        ctypes.c_int64(n_rows),
+                        ctypes.c_int32(n_cols),
+                        ctypes.c_int32(nc),
+                        ctypes.c_int32(n_rff),
+                        mu_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+                        inv_sd_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+                        W_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+                        b_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+                        weights_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+                        ctypes.c_int32(nt),
+                        out.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+                    )
+                )
+            return out if raw_score else _softmax_stable(out)
+
         if (
             mu_arr.shape != (self.n_cols_,)
             or inv_sd_arr.shape != (self.n_cols_,)
             or W_arr.shape != (n_rff, self.n_cols_)
             or b_arr.shape != (n_rff,)
-            or weights_arr.shape != (1 + self.n_cols_ + n_rff,)
+            or weights_arr.shape != (P,)
         ):
             raise FalcataError("RFFKernelModel fitted buffers have inconsistent shapes.")
         out = np.empty(n_rows, dtype=np.float64)

@@ -191,6 +191,7 @@ inline void ComputeColumnStatsParallel(const float* X,
                                        double* out_inv_sd,
                                        int32_t* out_active_cols) {
   const int eff_t = std::min<int>(nthreads, static_cast<int>(D));
+  (void)eff_t;
   std::vector<int32_t> is_active(static_cast<size_t>(D), 0);
   OMP_INIT_EX();
   #pragma omp parallel for num_threads(eff_t) schedule(static)
@@ -252,6 +253,7 @@ inline void BuildFoldGramsRegressionParallel(const float* X,
   fold_G->assign(F, std::vector<double>(P * P, 0.0));
   fold_rhs->assign(F, std::vector<double>(P, 0.0));
   const int eff_t = std::min<int>(nthreads, static_cast<int>(F));
+  (void)eff_t;
   OMP_INIT_EX();
   #pragma omp parallel for num_threads(eff_t) schedule(dynamic)
   for (int fi = 0; fi < static_cast<int>(F); ++fi) {
@@ -307,6 +309,7 @@ inline void EvalRegressionFoldsParallel(const float* X,
   fold_lam_se->assign(F * L, 0.0);
   fold_lam_w->assign(F * L, 0.0);
   const int eff_t = std::min<int>(nthreads, static_cast<int>(F));
+  (void)eff_t;
   OMP_INIT_EX();
   #pragma omp parallel for num_threads(eff_t) schedule(dynamic)
   for (int fi = 0; fi < static_cast<int>(F); ++fi) {
@@ -399,6 +402,7 @@ inline void WriteRegressionOofParallel(const float* X,
                                        double* out_oof) {
   const size_t F = fold_rows.size();
   const int eff_t = std::min<int>(nthreads, static_cast<int>(F));
+  (void)eff_t;
   OMP_INIT_EX();
   #pragma omp parallel for num_threads(eff_t) schedule(dynamic)
   for (int fi = 0; fi < static_cast<int>(F); ++fi) {
@@ -433,6 +437,7 @@ inline void TransformMatrixParallel(const float* X,
   const size_t max_elems = std::min<size_t>(std::numeric_limits<size_t>::max(), out_Z->max_size());
   const size_t total_elems = CheckedMulSize(static_cast<size_t>(n_rows), P, max_elems, "FLC_RFFKernelFitCV");
   out_Z->resize(total_elems);
+  (void)nthreads;
   OMP_INIT_EX();
   #pragma omp parallel for num_threads(nthreads) schedule(static)
   for (int64_t i = 0; i < n_rows; ++i) {
@@ -585,6 +590,7 @@ inline void EvalBinaryFoldsParallel(const double* Z,
   fold_lam_loss->assign(F * L, 0.0);
   fold_lam_w->assign(F * L, 0.0);
   const int eff_t = std::min<int>(nthreads, static_cast<int>(F));
+  (void)eff_t;
   OMP_INIT_EX();
   #pragma omp parallel for num_threads(eff_t) schedule(dynamic)
   for (int fi = 0; fi < static_cast<int>(F); ++fi) {
@@ -1041,6 +1047,616 @@ inline void RFFKernelPredict(const float* X,
   CHECK_NOTNULL(out_preds);
   const int nthreads = rff_detail::EffectiveRffThreads(num_threads);
   rff_detail::PredictSerialOrParallel(X, n_rows, n_cols, n_rff, mu, inv_sd, W, b, weights, nthreads, out_preds);
+}
+
+namespace rff_detail {
+
+inline double StableMulticlassLogLossRow(const double* logits, int32_t C, int32_t y_cls) {
+  double mx = logits[0];
+  for (int32_t c = 1; c < C; ++c) {
+    if (logits[c] > mx) mx = logits[c];
+  }
+  double s = 0.0;
+  for (int32_t c = 0; c < C; ++c) {
+    s += std::exp(logits[c] - mx);
+  }
+  return (mx - logits[y_cls]) + std::log(s);
+}
+
+// Böhning (1992) Quadratic Majorization-Minimization for L2-regularized multiclass Kernel Logistic Regression.
+// On the centered zero-sum class subspace, diag(p) - p p^T <= 0.5 * (I - 11^T/C) has maximum eigenvalue 0.5.
+// Uses a single shared P x P Cholesky factorization of H = 0.5 * (Z^T W Z / tot_w) + lam * I_pen per lambda,
+// guaranteeing monotonically non-increasing regularized multiclass cross-entropy across all C >= 2 classes.
+inline bool FitMulticlassMMCore(const double* Z,
+                                const int32_t* y_cls,
+                                const double* sample_weight,
+                                const int32_t* fold_idx,
+                                int64_t n_rows,
+                                size_t P,
+                                int32_t C,
+                                int32_t excluded_fold,
+                                double tr_w,
+                                const std::vector<double>& H_chol_L,
+                                double lambda,
+                                int max_iter,
+                                std::vector<double>* W_mat) {
+  // W_mat has layout [C * P], row c is class c weight vector.
+  const size_t Cu = static_cast<size_t>(C);
+  if (!(tr_w > 0.0) || !std::isfinite(tr_w)) return false;
+  const double inv_tr_w = 1.0 / tr_w;
+  std::vector<double> grad(Cu * P, 0.0);
+  std::vector<double> logits(Cu, 0.0);
+  std::vector<double> probs(Cu, 0.0);
+  std::vector<double> delta(Cu * P, 0.0);
+  std::vector<double> rhs(P, 0.0);
+  std::vector<double> sol(P, 0.0);
+  std::vector<double> y_tmp(P, 0.0);
+
+  auto solve_from_L = [&](const std::vector<double>& b_vec, std::vector<double>* x_out) -> bool {
+    for (size_t i = 0; i < P; ++i) {
+      const double* Li = H_chol_L.data() + i * P;
+      double s = b_vec[i];
+      for (size_t k = 0; k < i; ++k) s -= Li[k] * y_tmp[k];
+      const double v = s / Li[i];
+      if (!std::isfinite(v)) return false;
+      y_tmp[i] = v;
+    }
+    for (size_t ii = P; ii > 0; --ii) {
+      const size_t i = ii - 1;
+      double s = y_tmp[i];
+      for (size_t k = i + 1; k < P; ++k) s -= H_chol_L[k * P + i] * (*x_out)[k];
+      const double v = s / H_chol_L[i * P + i];
+      if (!std::isfinite(v)) return false;
+      (*x_out)[i] = v;
+    }
+    return true;
+  };
+
+  for (int it = 0; it < max_iter; ++it) {
+    std::fill(grad.begin(), grad.end(), 0.0);
+    for (int64_t i = 0; i < n_rows; ++i) {
+      if (excluded_fold >= 0 && fold_idx[i] == excluded_fold) continue;
+      const double wi = (sample_weight != nullptr) ? sample_weight[i] : 1.0;
+      if (!(wi > 0.0)) continue;
+      const double* zi = Z + static_cast<size_t>(i) * P;
+      double mx = -std::numeric_limits<double>::infinity();
+      for (size_t c = 0; c < Cu; ++c) {
+        const double* wc = W_mat->data() + c * P;
+        double eta = 0.0;
+        for (size_t p = 0; p < P; ++p) eta += wc[p] * zi[p];
+        if (!std::isfinite(eta)) return false;
+        logits[c] = eta;
+        if (eta > mx) mx = eta;
+      }
+      double sum_e = 0.0;
+      for (size_t c = 0; c < Cu; ++c) {
+        probs[c] = std::exp(logits[c] - mx);
+        sum_e += probs[c];
+      }
+      if (!(sum_e > 0.0) || !std::isfinite(sum_e)) return false;
+      const double inv_s = 1.0 / sum_e;
+      const int32_t yi = y_cls[i];
+      for (size_t c = 0; c < Cu; ++c) {
+        const double diff = (probs[c] * inv_s - (static_cast<int32_t>(c) == yi ? 1.0 : 0.0)) * wi;
+        double* gc = grad.data() + c * P;
+        for (size_t p = 0; p < P; ++p) {
+          gc[p] += diff * zi[p];
+        }
+      }
+    }
+
+    double max_step = 0.0;
+    for (size_t c = 0; c < Cu; ++c) {
+      const double* wc = W_mat->data() + c * P;
+      const double* gc = grad.data() + c * P;
+      for (size_t p = 0; p < P; ++p) {
+        const double reg = (p == 0) ? (1e-10 * wc[p]) : (lambda * wc[p]);
+        rhs[p] = -(gc[p] * inv_tr_w + reg);
+      }
+      if (!solve_from_L(rhs, &sol)) return false;
+      for (size_t p = 0; p < P; ++p) {
+        delta[c * P + p] = sol[p];
+      }
+    }
+    // Center step across classes for zero-sum identifiability (keeps logits invariant).
+    const double inv_c = 1.0 / static_cast<double>(Cu);
+    for (size_t p = 0; p < P; ++p) {
+      double mean_d = 0.0;
+      for (size_t c = 0; c < Cu; ++c) mean_d += delta[c * P + p];
+      mean_d *= inv_c;
+      for (size_t c = 0; c < Cu; ++c) {
+        const double d = delta[c * P + p] - mean_d;
+        if (!std::isfinite(d)) return false;
+        const double w_new = (*W_mat)[c * P + p] + d;
+        if (!std::isfinite(w_new)) return false;
+        (*W_mat)[c * P + p] = w_new;
+        const double ad = std::fabs(d);
+        if (ad > max_step) max_step = ad;
+      }
+    }
+    if (max_step < 1e-5) break;
+  }
+  return true;
+}
+
+inline bool FactorCholeskyLower(const std::vector<double>& A_lower, size_t P, std::vector<double>* L_out) {
+  double diag_sum = 0.0;
+  for (size_t i = 0; i < P; ++i) {
+    const double d = A_lower[i * P + i];
+    if (std::isfinite(d) && d > 0.0) diag_sum += d;
+  }
+  const double scale = std::max(1.0, diag_sum / static_cast<double>(std::max<size_t>(1, P)));
+  static constexpr double kJitters[4] = {0.0, 1e-10, 1e-8, 1e-6};
+  L_out->assign(P * P, 0.0);
+  for (double jitter_rel : kJitters) {
+    const double jitter = jitter_rel * scale;
+    bool ok = true;
+    for (size_t i = 0; i < P; ++i) {
+      const double* Ai = A_lower.data() + i * P;
+      double* Li = L_out->data() + i * P;
+      for (size_t j = 0; j <= i; ++j) {
+        const double* Lj = L_out->data() + j * P;
+        double sum = Ai[j] + ((i == j) ? jitter : 0.0);
+        for (size_t k = 0; k < j; ++k) sum -= Li[k] * Lj[k];
+        if (i == j) {
+          if (!(sum > 0.0) || !std::isfinite(sum)) {
+            ok = false;
+            break;
+          }
+          Li[j] = std::sqrt(sum);
+        } else {
+          const double v = sum / Lj[j];
+          if (!std::isfinite(v)) {
+            ok = false;
+            break;
+          }
+          Li[j] = v;
+        }
+      }
+      if (!ok) break;
+    }
+    if (ok) return true;
+  }
+  return false;
+}
+
+}  // namespace rff_detail
+
+/*!
+ * \brief Fit a native multi-scale RFF Kernel Logistic model for multiclass classification (C in [2, 64])
+ *        via CV-selected Böhning MM Cholesky updates.
+ *        out_weights has shape [num_classes, 1 + n_cols + n_rff], out_oof has shape [n_rows, num_classes].
+ */
+inline void RFFKernelFitCVMulticlass(const float* X,
+                                     int64_t n_rows,
+                                     int32_t n_cols,
+                                     const double* y,
+                                     const double* sample_weight,
+                                     const int32_t* fold_ids,
+                                     int32_t num_classes,
+                                     int32_t n_rff,
+                                     uint64_t seed,
+                                     int32_t n_lambdas,
+                                     const double* lambdas,
+                                     int32_t max_iter,
+                                     int32_t num_threads,
+                                     double* out_mu,
+                                     double* out_inv_sd,
+                                     double* out_W,
+                                     double* out_b,
+                                     double* out_weights,
+                                     double* out_oof,
+                                     double* out_best_lambda,
+                                     double* out_cv_loss) {
+  CHECK_NOTNULL(X);
+  CHECK_NOTNULL(y);
+  CHECK_NOTNULL(fold_ids);
+  CHECK_NOTNULL(out_mu);
+  CHECK_NOTNULL(out_inv_sd);
+  CHECK_NOTNULL(out_W);
+  CHECK_NOTNULL(out_b);
+  CHECK_NOTNULL(out_weights);
+  CHECK_NOTNULL(out_oof);
+
+  if (n_rows < 2 || n_cols < 1) {
+    Log::Fatal("FLC_RFFKernelFitCVMulticlass: invalid shape n_rows=%" PRId64 ", n_cols=%d", n_rows, n_cols);
+  }
+  if (num_classes < 2 || num_classes > 64) {
+    Log::Fatal("FLC_RFFKernelFitCVMulticlass: num_classes=%d must lie in [2, 64]", num_classes);
+  }
+  if (n_rff < rff_detail::kMinRff || n_rff > rff_detail::kMaxRff) {
+    Log::Fatal("FLC_RFFKernelFitCVMulticlass: n_rff=%d must lie in [%d, %d]",
+               n_rff, rff_detail::kMinRff, rff_detail::kMaxRff);
+  }
+  const int64_t P_i64 = 1 + static_cast<int64_t>(n_cols) + static_cast<int64_t>(n_rff);
+  if (P_i64 > rff_detail::kMaxTotalFeatures) {
+    Log::Fatal("FLC_RFFKernelFitCVMulticlass: 1 + n_cols + n_rff (%" PRId64 ") exceeds maximum %d",
+               P_i64, rff_detail::kMaxTotalFeatures);
+  }
+  const size_t P = static_cast<size_t>(P_i64);
+  const size_t Cu = static_cast<size_t>(num_classes);
+  if (n_lambdas < 0) {
+    Log::Fatal("FLC_RFFKernelFitCVMulticlass: n_lambdas=%d must be >= 0", n_lambdas);
+  }
+
+  std::vector<double> lam_desc;
+  if (n_lambdas == 0) {
+    lam_desc = {10.0, 1.0, 1e-1, 1e-2, 1e-3, 1e-4};
+  } else {
+    CHECK_NOTNULL(lambdas);
+    for (int32_t l = 0; l < n_lambdas; ++l) {
+      if (!std::isfinite(lambdas[l]) || !(lambdas[l] > 0.0)) {
+        Log::Fatal("FLC_RFFKernelFitCVMulticlass: lambdas[%d]=%g must be finite and > 0", l, lambdas[l]);
+      }
+      lam_desc.push_back(lambdas[l]);
+    }
+    std::sort(lam_desc.begin(), lam_desc.end(), [](double a, double b) { return a > b; });
+  }
+
+  std::vector<int32_t> y_cls(static_cast<size_t>(n_rows), 0);
+  std::vector<int32_t> uniq_folds(static_cast<size_t>(n_rows));
+  double max_w = 0.0;
+  for (int64_t i = 0; i < n_rows; ++i) {
+    const double yv = y[i];
+    if (!std::isfinite(yv) || yv < 0.0 || yv >= static_cast<double>(num_classes) || std::floor(yv) != yv) {
+      Log::Fatal("FLC_RFFKernelFitCVMulticlass: invalid class label y[%" PRId64 "]=%g for num_classes=%d",
+                 i, yv, num_classes);
+    }
+    y_cls[static_cast<size_t>(i)] = static_cast<int32_t>(yv);
+    const double wi = (sample_weight != nullptr) ? sample_weight[i] : 1.0;
+    if (!std::isfinite(wi) || wi < 0.0) {
+      Log::Fatal("FLC_RFFKernelFitCVMulticlass: invalid sample_weight[%" PRId64 "]", i);
+    }
+    if (wi > max_w) max_w = wi;
+    uniq_folds[static_cast<size_t>(i)] = fold_ids[i];
+  }
+  if (!std::isfinite(max_w) || !(max_w > 0.0)) {
+    Log::Fatal("FLC_RFFKernelFitCVMulticlass: sum of sample weights must be finite and > 0");
+  }
+  // Normalize sample weights by max_w so uniform scaling (e.g. 1e-40 or 1e40) is scale-invariant.
+  std::vector<double> norm_w_vec;
+  const double* eff_w = nullptr;
+  double total_w = 0.0;
+  if (sample_weight != nullptr) {
+    norm_w_vec.resize(static_cast<size_t>(n_rows));
+    const double inv_max_w = 1.0 / max_w;
+    for (int64_t i = 0; i < n_rows; ++i) {
+      const double wn = sample_weight[i] * inv_max_w;
+      norm_w_vec[static_cast<size_t>(i)] = wn;
+      total_w += wn;
+    }
+    eff_w = norm_w_vec.data();
+  } else {
+    total_w = static_cast<double>(n_rows);
+  }
+  if (!std::isfinite(total_w) || !(total_w > 0.0)) {
+    Log::Fatal("FLC_RFFKernelFitCVMulticlass: sum of sample weights must be finite and > 0");
+  }
+  std::sort(uniq_folds.begin(), uniq_folds.end());
+  uniq_folds.erase(std::unique(uniq_folds.begin(), uniq_folds.end()), uniq_folds.end());
+  const size_t F = uniq_folds.size();
+  if (F < 2 || F > static_cast<size_t>(std::numeric_limits<int32_t>::max())) {
+    Log::Fatal("FLC_RFFKernelFitCVMulticlass: fold_ids must contain >= 2 distinct folds, got %zu", F);
+  }
+  std::vector<int32_t> fold_idx_arr(static_cast<size_t>(n_rows), 0);
+  std::vector<std::vector<int64_t>> fold_rows(F);
+  std::vector<double> fold_w(F, 0.0);
+  for (int64_t i = 0; i < n_rows; ++i) {
+    const auto it = std::lower_bound(uniq_folds.begin(), uniq_folds.end(), fold_ids[i]);
+    const size_t f = static_cast<size_t>(it - uniq_folds.begin());
+    fold_idx_arr[static_cast<size_t>(i)] = static_cast<int32_t>(f);
+    fold_rows[f].push_back(i);
+    fold_w[f] += (eff_w != nullptr) ? eff_w[i] : 1.0;
+  }
+
+  const int nthreads = rff_detail::EffectiveRffThreads(num_threads);
+  (void)nthreads;
+  int32_t active_cols = 0;
+  rff_detail::ComputeColumnStatsParallel(
+      X, eff_w, n_rows, n_cols, nthreads, out_mu, out_inv_sd, &active_cols);
+
+  const double eff_d = static_cast<double>(std::max<int32_t>(1, active_cols));
+  const double sigmas[3] = {
+      std::sqrt(0.25 / eff_d),
+      std::sqrt(1.0 / eff_d),
+      std::sqrt(4.0 / eff_d),
+  };
+  uint64_t rng_state = seed ^ 0x517cc1b727220a95ULL;
+  bool has_spare = false;
+  double spare = 0.0;
+  for (int32_t k = 0; k < n_rff; ++k) {
+    const double sigma = sigmas[static_cast<size_t>(k) % 3u];
+    double* Wk = out_W + static_cast<size_t>(k) * static_cast<size_t>(n_cols);
+    for (int32_t j = 0; j < n_cols; ++j) {
+      Wk[j] = sigma * rff_detail::SplitMix64Normal(&rng_state, &has_spare, &spare);
+    }
+    out_b[k] = rff_detail::kTwoPi * rff_detail::SplitMix64Uniform01(&rng_state);
+  }
+  const double scale_rff = std::sqrt(2.0 / static_cast<double>(n_rff));
+
+  std::vector<double> Z;
+  rff_detail::TransformMatrixParallel(X, n_rows, n_cols, n_rff, P,
+                                      out_mu, out_inv_sd, out_W, out_b, scale_rff,
+                                      nthreads, &Z);
+
+  // Build per-fold weighted Gram matrices G_f = sum_{i in f} w_i z_i z_i^T (lower triangle).
+  std::vector<std::vector<double>> fold_G(F, std::vector<double>(P * P, 0.0));
+  {
+    const int gt = std::min<int>(nthreads, static_cast<int>(F));
+    (void)gt;
+    OMP_INIT_EX();
+    #pragma omp parallel for num_threads(gt) schedule(dynamic, 1)
+    for (int64_t fi = 0; fi < static_cast<int64_t>(F); ++fi) {
+      OMP_LOOP_EX_BEGIN();
+      double* Gf = fold_G[static_cast<size_t>(fi)].data();
+      for (int64_t idx : fold_rows[static_cast<size_t>(fi)]) {
+        const double wi = (eff_w != nullptr) ? eff_w[idx] : 1.0;
+        if (!(wi > 0.0)) continue;
+        const double* zi = Z.data() + static_cast<size_t>(idx) * P;
+        for (size_t r = 0; r < P; ++r) {
+          const double wz = wi * zi[r];
+          double* Gr = Gf + r * P;
+          for (size_t c = 0; c <= r; ++c) {
+            Gr[c] += wz * zi[c];
+          }
+        }
+      }
+      OMP_LOOP_EX_END();
+    }
+    OMP_THROW_EX();
+  }
+  std::vector<double> G_total(P * P, 0.0);
+  for (size_t f = 0; f < F; ++f) {
+    for (size_t r = 0; r < P; ++r) {
+      for (size_t c = 0; c <= r; ++c) {
+        G_total[r * P + c] += fold_G[f][r * P + c];
+      }
+    }
+  }
+
+  const size_t L = lam_desc.size();
+  const int eff_max_iter = (max_iter > 0) ? max_iter : 60;
+  // Exact Böhning (1992) spectral upper bound on the zero-sum centered class subspace: 0.5.
+  const double bohning_fac = 0.5;
+  std::vector<std::vector<std::vector<double>>> fold_W(F, std::vector<std::vector<double>>(L));
+  std::vector<double> fold_lam_loss(F * L, 0.0);
+  std::vector<double> fold_lam_w(F * L, 0.0);
+  std::vector<uint8_t> fold_lam_ok(F * L, 0);
+
+  {
+    const int ft = std::min<int>(nthreads, static_cast<int>(F));
+    (void)ft;
+    OMP_INIT_EX();
+    #pragma omp parallel for num_threads(ft) schedule(dynamic, 1)
+    for (int64_t fi = 0; fi < static_cast<int64_t>(F); ++fi) {
+      OMP_LOOP_EX_BEGIN();
+      const size_t f = static_cast<size_t>(fi);
+      double tr_w = 0.0;
+      for (size_t fj = 0; fj < F; ++fj) {
+        if (fj != f) tr_w += fold_w[fj];
+      }
+      if (!(tr_w > 0.0)) {
+        for (size_t li = 0; li < L; ++li) {
+          fold_W[f][li].assign(Cu * P, 0.0);
+          fold_lam_ok[f * L + li] = 1;
+        }
+      } else {
+        // Sum complementary fold Gram matrices directly (avoids catastrophic cancellation
+        // when validation fold weights dominate total_w, e.g. 1e20 vs 1.0).
+        const double inv_tr_w = 1.0 / tr_w;
+        std::vector<double> H_base(P * P, 0.0);
+        for (size_t fj = 0; fj < F; ++fj) {
+          if (fj == f) continue;
+          const auto& Gfj = fold_G[fj];
+          for (size_t r = 0; r < P; ++r) {
+            for (size_t c = 0; c <= r; ++c) {
+              H_base[r * P + c] += Gfj[r * P + c];
+            }
+          }
+        }
+        const double scale_H = bohning_fac * inv_tr_w;
+        for (size_t r = 0; r < P; ++r) {
+          for (size_t c = 0; c <= r; ++c) {
+            H_base[r * P + c] *= scale_H;
+          }
+        }
+        std::vector<double> H_cur(P * P, 0.0);
+        std::vector<double> L_mat;
+        std::vector<double> W_cur(Cu * P, 0.0);
+        std::vector<double> W_try(Cu * P, 0.0);
+        std::vector<double> logits_v(Cu, 0.0);
+        for (size_t li = 0; li < L; ++li) {
+          const double lam = lam_desc[li];
+          H_cur = H_base;
+          for (size_t r = 0; r < P; ++r) {
+            H_cur[r * P + r] += (r == 0) ? 1e-10 : lam;
+          }
+          W_try = W_cur;
+          bool solved = false;
+          if (rff_detail::FactorCholeskyLower(H_cur, P, &L_mat)) {
+            solved = rff_detail::FitMulticlassMMCore(
+                Z.data(), y_cls.data(), eff_w, fold_idx_arr.data(),
+                n_rows, P, num_classes, static_cast<int32_t>(f), tr_w,
+                L_mat, lam, eff_max_iter, &W_try);
+          }
+          if (!solved) {
+            fold_lam_ok[f * L + li] = 0;
+            fold_lam_loss[f * L + li] = std::numeric_limits<double>::infinity();
+            fold_lam_w[f * L + li] = 0.0;
+            continue;
+          }
+          W_cur = W_try;
+          fold_W[f][li] = W_cur;
+          fold_lam_ok[f * L + li] = 1;
+          double ll_sum = 0.0;
+          double w_sum = 0.0;
+          if (fold_w[f] > 0.0) {
+            for (int64_t idx : fold_rows[f]) {
+              const double wi = (eff_w != nullptr) ? eff_w[idx] : 1.0;
+              if (!(wi > 0.0)) continue;
+              const double* zi = Z.data() + static_cast<size_t>(idx) * P;
+              for (size_t c = 0; c < Cu; ++c) {
+                const double* wc = W_cur.data() + c * P;
+                double eta = 0.0;
+                for (size_t p = 0; p < P; ++p) eta += wc[p] * zi[p];
+                logits_v[c] = eta;
+              }
+              ll_sum += wi * rff_detail::StableMulticlassLogLossRow(logits_v.data(), num_classes, y_cls[idx]);
+              w_sum += wi;
+            }
+          }
+          fold_lam_loss[f * L + li] = ll_sum;
+          fold_lam_w[f * L + li] = w_sum;
+        }
+      }
+      OMP_LOOP_EX_END();
+    }
+    OMP_THROW_EX();
+  }
+
+  size_t best_li = 0;
+  double best_ll = std::numeric_limits<double>::infinity();
+  for (size_t li = 0; li < L; ++li) {
+    bool all_ok = true;
+    double sl = 0.0, sw = 0.0;
+    for (size_t f = 0; f < F; ++f) {
+      if (!fold_lam_ok[f * L + li]) {
+        all_ok = false;
+        break;
+      }
+      sl += fold_lam_loss[f * L + li];
+      sw += fold_lam_w[f * L + li];
+    }
+    if (all_ok && sw > 0.0) {
+      const double ll = sl / sw;
+      if (std::isfinite(ll) && ll < best_ll) {
+        best_ll = ll;
+        best_li = li;
+      }
+    }
+  }
+  if (!std::isfinite(best_ll)) {
+    Log::Fatal("FLC_RFFKernelFitCVMulticlass: numerical failure produced non-finite multiclass CV loss");
+  }
+
+  // Write exact OOF raw logits [n_rows, num_classes].
+  for (size_t f = 0; f < F; ++f) {
+    const auto& Wf = fold_W[f][best_li];
+    for (int64_t idx : fold_rows[f]) {
+      const double* zi = Z.data() + static_cast<size_t>(idx) * P;
+      double* out_r = out_oof + static_cast<size_t>(idx) * Cu;
+      for (size_t c = 0; c < Cu; ++c) {
+        const double* wc = Wf.data() + c * P;
+        double eta = 0.0;
+        for (size_t p = 0; p < P; ++p) eta += wc[p] * zi[p];
+        out_r[c] = eta;
+      }
+    }
+  }
+
+  // Fit final full-data weights warm-started from fold average.
+  std::vector<double> W_fin(Cu * P, 0.0);
+  size_t cnt_solved = 0;
+  for (size_t f = 0; f < F; ++f) {
+    if (fold_lam_ok[f * L + best_li] && fold_W[f][best_li].size() == Cu * P) {
+      ++cnt_solved;
+      for (size_t k = 0; k < Cu * P; ++k) W_fin[k] += fold_W[f][best_li][k];
+    }
+  }
+  if (cnt_solved > 0) {
+    const double inv_cnt = 1.0 / static_cast<double>(cnt_solved);
+    for (size_t k = 0; k < Cu * P; ++k) W_fin[k] *= inv_cnt;
+  }
+  const double best_lam = lam_desc[best_li];
+  const double inv_tot = 1.0 / total_w;
+  std::vector<double> H_fin(P * P, 0.0);
+  for (size_t r = 0; r < P; ++r) {
+    for (size_t c = 0; c <= r; ++c) {
+      H_fin[r * P + c] = bohning_fac * G_total[r * P + c] * inv_tot;
+    }
+    H_fin[r * P + r] += (r == 0) ? 1e-10 : best_lam;
+  }
+  std::vector<double> L_fin;
+  bool fin_ok = false;
+  if (rff_detail::FactorCholeskyLower(H_fin, P, &L_fin)) {
+    fin_ok = rff_detail::FitMulticlassMMCore(
+        Z.data(), y_cls.data(), eff_w, fold_idx_arr.data(),
+        n_rows, P, num_classes, /*excluded_fold=*/-1, total_w,
+        L_fin, best_lam, eff_max_iter, &W_fin);
+  }
+  if (!fin_ok) {
+    Log::Fatal("FLC_RFFKernelFitCVMulticlass: final full-data Cholesky/MM solve failed for lambda=%g", best_lam);
+  }
+  std::copy(W_fin.begin(), W_fin.end(), out_weights);
+  if (out_best_lambda != nullptr) *out_best_lambda = best_lam;
+  if (out_cv_loss != nullptr) *out_cv_loss = best_ll;
+}
+
+/*!
+ * \brief Predict raw multiclass logits [n_rows, num_classes] with a fitted multiclass RFFKernel model.
+ */
+inline void RFFKernelPredictMulticlass(const float* X,
+                                       int64_t n_rows,
+                                       int32_t n_cols,
+                                       int32_t num_classes,
+                                       int32_t n_rff,
+                                       const double* mu,
+                                       const double* inv_sd,
+                                       const double* W,
+                                       const double* b,
+                                       const double* weights,
+                                       int32_t num_threads,
+                                       double* out_preds) {
+  CHECK_NOTNULL(mu);
+  CHECK_NOTNULL(inv_sd);
+  CHECK_NOTNULL(W);
+  CHECK_NOTNULL(b);
+  CHECK_NOTNULL(weights);
+  if (n_rows < 0 || n_cols < 1 || n_rff < 1 || num_classes < 2 || num_classes > 64) {
+    Log::Fatal("FLC_RFFKernelPredictMulticlass: invalid dims");
+  }
+  if (n_rows == 0) return;
+  CHECK_NOTNULL(X);
+  CHECK_NOTNULL(out_preds);
+  const size_t P = 1 + static_cast<size_t>(n_cols) + static_cast<size_t>(n_rff);
+  const size_t Cu = static_cast<size_t>(num_classes);
+  const double scale_rff = std::sqrt(2.0 / static_cast<double>(n_rff));
+  const int nthreads = (n_rows >= 256) ? rff_detail::EffectiveRffThreads(num_threads) : 1;
+  (void)nthreads;
+  OMP_INIT_EX();
+  #pragma omp parallel for num_threads(nthreads) schedule(static)
+  for (int64_t i = 0; i < n_rows; ++i) {
+    OMP_LOOP_EX_BEGIN();
+    std::vector<double> x_std(static_cast<size_t>(n_cols), 0.0);
+    const float* xi = X + static_cast<size_t>(i) * static_cast<size_t>(n_cols);
+    for (int32_t j = 0; j < n_cols; ++j) {
+      const double v = static_cast<double>(xi[j]);
+      if (std::isfinite(v) && inv_sd[j] > 0.0) {
+        double s = (v - mu[j]) * inv_sd[j];
+        if (s > rff_detail::kStdClip) s = rff_detail::kStdClip;
+        if (s < -rff_detail::kStdClip) s = -rff_detail::kStdClip;
+        x_std[static_cast<size_t>(j)] = s;
+      }
+    }
+    std::vector<double> z_row(P, 0.0);
+    z_row[0] = 1.0;
+    for (int32_t j = 0; j < n_cols; ++j) z_row[1 + static_cast<size_t>(j)] = x_std[static_cast<size_t>(j)];
+    for (int32_t k = 0; k < n_rff; ++k) {
+      const double* Wk = W + static_cast<size_t>(k) * static_cast<size_t>(n_cols);
+      double dot = b[k];
+      for (int32_t j = 0; j < n_cols; ++j) dot += Wk[j] * x_std[static_cast<size_t>(j)];
+      z_row[1 + static_cast<size_t>(n_cols) + static_cast<size_t>(k)] = scale_rff * std::cos(dot);
+    }
+    double* out_r = out_preds + static_cast<size_t>(i) * Cu;
+    for (size_t c = 0; c < Cu; ++c) {
+      const double* wc = weights + c * P;
+      double eta = 0.0;
+      for (size_t p = 0; p < P; ++p) eta += wc[p] * z_row[p];
+      out_r[c] = eta;
+    }
+    OMP_LOOP_EX_END();
+  }
+  OMP_THROW_EX();
 }
 
 }  // namespace Falcata

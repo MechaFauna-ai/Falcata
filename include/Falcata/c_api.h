@@ -6293,6 +6293,256 @@ FALCATA_C_EXPORT int FLC_RFFKernelPredict(
     double* out_preds);
 
 /*!
+ * \brief Fit a multi-scale RFF Kernel Logistic model for multiclass classification via CV-selected Böhning MM.
+ *
+ * \param X                 Row-major float32 feature matrix of shape ``(n_rows, n_cols)``
+ * \param n_rows            Number of training rows (>= 2)
+ * \param n_cols            Number of numeric features (>= 1)
+ * \param y                 Integer class labels in ``[0, num_classes)`` of length ``n_rows``
+ * \param sample_weight     Optional non-negative sample weights of length ``n_rows`` (nullable)
+ * \param fold_ids          Integer CV fold labels of length ``n_rows`` (>= 2 distinct folds)
+ * \param num_classes       Number of classes in ``[2, 64]``
+ * \param n_rff             Number of random Fourier features in ``[8, 2048]`` (require ``1 + n_cols + n_rff <= 4096``)
+ * \param seed              64-bit deterministic RNG seed
+ * \param n_lambdas         Number of L2 candidates (0 uses built-in 6-point grid)
+ * \param lambdas           Optional positive L2 regularization grid of length ``n_lambdas`` (nullable when 0)
+ * \param max_iter          Maximum Böhning MM iterations per solve (<= 0 uses default 60)
+ * \param num_threads       Number of OpenMP threads (<= 0 uses default)
+ * \param[out] out_mu       Fitted column means of length ``n_cols``
+ * \param[out] out_inv_sd   Fitted inverse stds of length ``n_cols``
+ * \param[out] out_W        Fitted RFF frequency matrix of length ``n_rff * n_cols``
+ * \param[out] out_b        Fitted RFF phase offsets of length ``n_rff``
+ * \param[out] out_weights  Fitted class weight matrix of length ``num_classes * (1 + n_cols + n_rff)``
+ * \param[out] out_oof      Out-of-fold raw class logits of length ``n_rows * num_classes``
+ * \param[out] out_best_lambda Optional CV-selected L2 strength (nullable)
+ * \param[out] out_cv_loss  Optional CV multiclass logloss at ``best_lambda`` (nullable)
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_RFFKernelFitCVMulticlass(
+    const float* X,
+    int64_t n_rows,
+    int32_t n_cols,
+    const double* y,
+    const double* sample_weight,
+    const int32_t* fold_ids,
+    int32_t num_classes,
+    int32_t n_rff,
+    uint64_t seed,
+    int32_t n_lambdas,
+    const double* lambdas,
+    int32_t max_iter,
+    int32_t num_threads,
+    double* out_mu,
+    double* out_inv_sd,
+    double* out_W,
+    double* out_b,
+    double* out_weights,
+    double* out_oof,
+    double* out_best_lambda,
+    double* out_cv_loss);
+
+/*!
+ * \brief Predict raw multiclass logits with a fitted multiclass RFFKernel model.
+ *
+ * \param X            Row-major float32 feature matrix of shape ``(n_rows, n_cols)`` (nullable if ``n_rows == 0``)
+ * \param n_rows       Number of rows to predict (>= 0)
+ * \param n_cols       Number of numeric features (>= 1)
+ * \param num_classes  Number of classes in ``[2, 64]``
+ * \param n_rff        Number of random Fourier features (>= 1)
+ * \param mu           Fitted column means of length ``n_cols``
+ * \param inv_sd       Fitted inverse stds of length ``n_cols``
+ * \param W            Fitted RFF frequency matrix of length ``n_rff * n_cols``
+ * \param b            Fitted RFF phase offsets of length ``n_rff``
+ * \param weights      Fitted class weights of length ``num_classes * (1 + n_cols + n_rff)``
+ * \param num_threads  Number of OpenMP threads (<= 0 uses default)
+ * \param[out] out_preds Output raw logits of length ``n_rows * num_classes`` (nullable if ``n_rows == 0``)
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_RFFKernelPredictMulticlass(
+    const float* X,
+    int64_t n_rows,
+    int32_t n_cols,
+    int32_t num_classes,
+    int32_t n_rff,
+    const double* mu,
+    const double* inv_sd,
+    const double* W,
+    const double* b,
+    const double* weights,
+    int32_t num_threads,
+    double* out_preds);
+
+/*! \brief Opaque handle for a CV-bagged native C++/CUDA TabM Periodic-Embedding BatchEnsemble MLP. */
+typedef void* NeuralTabularHandle;
+
+/*!
+ * \brief Fit a CV-bagged TabM-mini Periodic-Embedding + Categorical-Embedding BatchEnsemble MLP natively on CUDA/CPU.
+ *
+ * \param X_num           Optional float32 row-major numeric matrix ``(n_rows, n_num)`` (nullable when ``n_num == 0``)
+ * \param n_rows          Number of training rows (>= 4)
+ * \param n_num           Number of numeric features (>= 0)
+ * \param X_cat           Optional int32 row-major categorical codes ``(n_rows, n_cat)`` (negative = missing; nullable when ``n_cat == 0``)
+ * \param n_cat           Number of categorical features (>= 0; require ``1 <= n_num + n_cat <= 65536``)
+ * \param y               Target values of length ``n_rows`` (regression float, binary > 0 vs <= 0, or integer class in ``[0, num_classes)``)
+ * \param fold_ids        Integer CV fold IDs of length ``n_rows`` (2..256 distinct folds; each fold must leave >= 2 training rows)
+ * \param task            Task code: 0 = regression, 1 = binary, 2 = multiclass
+ * \param num_classes     Number of classes (1 for regression/binary, ``2..64`` for multiclass)
+ * \param k_members       Number of BatchEnsemble members in ``[1, 16]``
+ * \param hidden_dim      Hidden layer width (0 = auto 128/192, or ``[16, 512]``)
+ * \param max_epochs      Maximum training epochs per fold in ``[1, 1000]``
+ * \param patience        Early-stopping patience in epochs ``[1, 500]``
+ * \param learning_rate   Peak AdamW learning rate (> 0)
+ * \param weight_decay    AdamW weight decay (>= 0)
+ * \param dropout         Hidden dropout rate in ``[0.0, 0.5]``
+ * \param seed            64-bit deterministic RNG seed
+ * \param use_cuda        Non-zero to run on GPU when CUDA is available (falls back to CPU otherwise)
+ * \param num_threads     OpenMP thread count (<= 0 uses default)
+ * \param[out] out_oof    Caller-allocated OOF raw predictions (length ``n_rows`` or ``n_rows * num_classes``)
+ * \param[out] out_cv_loss Optional mean CV validation loss (nullable)
+ * \param[out] out_handle Output ``NeuralTabularHandle``; free with ``FLC_NeuralTabularFree``
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_NeuralTabularFitCV(
+    const float* X_num,
+    int64_t n_rows,
+    int32_t n_num,
+    const int32_t* X_cat,
+    int32_t n_cat,
+    const double* y,
+    const int32_t* fold_ids,
+    int32_t task,
+    int32_t num_classes,
+    int32_t k_members,
+    int32_t hidden_dim,
+    int32_t max_epochs,
+    int32_t patience,
+    float learning_rate,
+    float weight_decay,
+    float dropout,
+    uint64_t seed,
+    int32_t use_cuda,
+    int32_t num_threads,
+    double* out_oof,
+    double* out_cv_loss,
+    NeuralTabularHandle* out_handle);
+
+/*!
+ * \brief Predict raw regression values, binary log-odds, or centered multiclass log-probs using a fitted NeuralTabularHandle.
+ *
+ * \param handle        Fitted ``NeuralTabularHandle``
+ * \param X_num         Optional float32 row-major numeric matrix ``(n_rows, n_num)`` (nullable if ``n_num == 0`` or ``n_rows == 0``)
+ * \param n_rows        Number of rows to predict (>= 0)
+ * \param n_num         Number of numeric features (must match fitted model)
+ * \param X_cat         Optional int32 row-major categorical codes ``(n_rows, n_cat)`` (nullable if ``n_cat == 0`` or ``n_rows == 0``)
+ * \param n_cat         Number of categorical features (must match fitted model)
+ * \param use_cuda      Non-zero to run inference on GPU when CUDA is available
+ * \param num_threads   OpenMP thread count (<= 0 uses default)
+ * \param[out] out_preds Caller-allocated output predictions (length ``n_rows`` or ``n_rows * num_classes``)
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_NeuralTabularPredict(
+    NeuralTabularHandle handle,
+    const float* X_num,
+    int64_t n_rows,
+    int32_t n_num,
+    const int32_t* X_cat,
+    int32_t n_cat,
+    int32_t use_cuda,
+    int32_t num_threads,
+    double* out_preds);
+
+/*!
+ * \brief Predict using a fitted ``NeuralTabularHandle`` with explicit output buffer capacity validation.
+ *
+ * \param handle        Fitted ``NeuralTabularHandle``
+ * \param X_num         Optional float32 row-major numeric matrix ``(n_rows, n_num)`` (nullable if ``n_num == 0`` or ``n_rows == 0``)
+ * \param n_rows        Number of rows to predict (>= 0)
+ * \param n_num         Number of numeric features (must match fitted model)
+ * \param X_cat         Optional int32 row-major categorical codes ``(n_rows, n_cat)`` (nullable if ``n_cat == 0`` or ``n_rows == 0``)
+ * \param n_cat         Number of categorical features (must match fitted model)
+ * \param use_cuda      Non-zero to run inference on GPU when CUDA is available
+ * \param num_threads   OpenMP thread count (<= 0 uses default)
+ * \param out_preds_len Caller-allocated length of ``out_preds`` in doubles (must be >= ``n_rows * num_classes``)
+ * \param[out] out_preds Caller-allocated output predictions (length >= ``n_rows * num_classes``)
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_NeuralTabularPredictEx(
+    NeuralTabularHandle handle,
+    const float* X_num,
+    int64_t n_rows,
+    int32_t n_num,
+    const int32_t* X_cat,
+    int32_t n_cat,
+    int32_t use_cuda,
+    int32_t num_threads,
+    int64_t out_preds_len,
+    double* out_preds);
+
+/*!
+ * \brief Query fitted metadata dimensions from a ``NeuralTabularHandle``.
+ *
+ * \param handle               Fitted ``NeuralTabularHandle``
+ * \param[out] out_task        Optional task code (0=regression, 1=binary, 2=multiclass; nullable)
+ * \param[out] out_num_classes Optional output class count (1 for scalar, 2..64 for multiclass; nullable)
+ * \param[out] out_n_num       Optional expected numeric feature count (nullable)
+ * \param[out] out_n_cat       Optional expected categorical feature count (nullable)
+ * \param[out] out_k_members   Optional BatchEnsemble member count K (nullable)
+ * \param[out] out_hidden_dim  Optional hidden layer width (nullable)
+ * \param[out] out_n_folds     Optional number of bagged CV folds (nullable)
+ * \param[out] out_cv_loss     Optional fitted CV loss (nullable)
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_NeuralTabularGetInfo(
+    NeuralTabularHandle handle,
+    int32_t* out_task,
+    int32_t* out_num_classes,
+    int32_t* out_n_num,
+    int32_t* out_n_cat,
+    int32_t* out_k_members,
+    int32_t* out_hidden_dim,
+    int32_t* out_n_folds,
+    double* out_cv_loss);
+
+/*!
+ * \brief Serialize a fitted ``NeuralTabularHandle`` to a compact binary byte buffer.
+ *
+ * Pass ``out_buf == nullptr`` (with ``buffer_len == 0``) to query the required byte length in ``out_len``.
+ * Passing a non-null ``out_buf`` with ``buffer_len < *out_len`` returns -1 (error) after writing ``*out_len``.
+ *
+ * \param handle          Fitted ``NeuralTabularHandle``
+ * \param buffer_len      Caller buffer capacity in bytes (0 when ``out_buf == nullptr``)
+ * \param[out] out_len    Required byte length
+ * \param[out] out_buf    Caller-allocated byte buffer (nullable when querying length)
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_NeuralTabularToBytes(
+    NeuralTabularHandle handle,
+    int64_t buffer_len,
+    int64_t* out_len,
+    uint8_t* out_buf);
+
+/*!
+ * \brief Deserialize a ``NeuralTabularHandle`` from bytes produced by ``FLC_NeuralTabularToBytes``.
+ *
+ * \param data            Serialized byte buffer
+ * \param len             Byte buffer length
+ * \param[out] out_handle Output ``NeuralTabularHandle``; free with ``FLC_NeuralTabularFree``
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_NeuralTabularFromBytes(
+    const uint8_t* data,
+    int64_t len,
+    NeuralTabularHandle* out_handle);
+
+/*!
+ * \brief Free a ``NeuralTabularHandle`` returned by ``FLC_NeuralTabularFitCV`` or ``FLC_NeuralTabularFromBytes``.
+ *
+ * \param handle Handle to free (nullable no-op)
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_NeuralTabularFree(NeuralTabularHandle handle);
+
+/*!
  * \brief Select up to ``top_k`` diverse finite candidate families from Stage-1 screening OOF losses.
  *
  * Excludes non-finite candidate losses (failing if zero finite candidates exist), preserves the

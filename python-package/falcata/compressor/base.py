@@ -244,6 +244,21 @@ def compress(model: Any, method: str, **kwargs: Any) -> CompressedModel:
     if fn is None:
         avail = ", ".join(available_compressors()) or "(none)"
         raise FalcataError(f"Unknown compression method {method!r}. Available compressors: {avail}.")
+    # Delegate hybrid DiverseEnsemble instances (linear_tree, log1p, RFF, neural, L2 stacker)
+    # directly to DiverseEnsemble.compress() so flc.compress(ens, ...) matches ens.compress(...).
+    if hasattr(model, "compress") and hasattr(model, "selection_"):
+        is_hybrid = bool(
+            getattr(model, "l2_applied_", False)
+            or getattr(model, "linear_booster_", None) is not None
+            or getattr(model, "log_target_boosters_", None)
+            or (getattr(model, "rff_model_", None) is not None and float(getattr(model, "rff_weight_", 0.0)) != 0.0)
+            or (
+                getattr(model, "neural_model_", None) is not None
+                and float(getattr(model, "neural_weight_", 0.0)) != 0.0
+            )
+        )
+        if is_hybrid:
+            return model.compress(method, **kwargs)
     booster, pre_transform = _extract_booster_and_transform(model)
     compressed = fn(booster, **kwargs)
     if pre_transform is not None and compressed._pre_transform is None:

@@ -69,6 +69,15 @@
 %ignore FLC_SelectMulticlassEnsembleWeightsCVCalibrated;
 %ignore FLC_RFFKernelFitCV;
 %ignore FLC_RFFKernelPredict;
+%ignore FLC_RFFKernelFitCVMulticlass;
+%ignore FLC_RFFKernelPredictMulticlass;
+%ignore FLC_NeuralTabularFitCV;
+%ignore FLC_NeuralTabularPredict;
+%ignore FLC_NeuralTabularPredictEx;
+%ignore FLC_NeuralTabularGetInfo;
+%ignore FLC_NeuralTabularToBytes;
+%ignore FLC_NeuralTabularFromBytes;
+%ignore FLC_NeuralTabularFree;
 %ignore FLC_EnsembleSelectDiverseTopK;
 %ignore FLC_EnsembleScoreStage1OOF;
 %ignore FLC_FeaturePoolFitTransformV3;

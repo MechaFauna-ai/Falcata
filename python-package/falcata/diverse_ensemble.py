@@ -49,6 +49,7 @@ from .imbalance import (
     imbalance_profile,
 )
 from .libpath import _LIB
+from .neural_tabular import NeuralTabularModel
 from .oblique import ObliquePool, compute_missing_summary
 from .rff_kernel import RFFKernelModel
 
@@ -575,6 +576,7 @@ def _extract_numeric_for_rff(
     X: Any,
     num_cols: Sequence[Any],
     promoted_vocabs: Optional[Dict[Any, List[Any]]] = None,
+    num_positions: Optional[Sequence[int]] = None,
 ) -> np.ndarray:
     """Extract contiguous float32 numeric matrix for RFFKernelModel from DataFrame, ndarray, or sparse matrix."""
     vocabs = promoted_vocabs or {}
@@ -600,7 +602,7 @@ def _extract_numeric_for_rff(
             else:
                 cols_out.append(s.to_numpy(dtype=np.float32, na_value=np.nan))
         return np.ascontiguousarray(np.column_stack(cols_out), dtype=np.float32)
-    idx_list = [int(i) for i in num_cols]
+    idx_list = [int(i) for i in (num_positions if num_positions is not None else num_cols)]
     if _is_scipy_spmatrix(X):
         raise ValueError("RFFKernelModel requires dense numeric input; scipy.sparse matrices are not supported.")
     arr = np.asarray(X)
@@ -609,8 +611,80 @@ def _extract_numeric_for_rff(
     return np.ascontiguousarray(arr[:, idx_list], dtype=np.float32)
 
 
+def _extract_neural_inputs(
+    X: Any,
+    num_cols: Sequence[Any],
+    cat_cols: Sequence[Any],
+    promoted_vocabs: Optional[Dict[Any, List[Any]]] = None,
+    cat_vocabs: Optional[Dict[Any, List[Any]]] = None,
+    num_positions: Optional[Sequence[int]] = None,
+    cat_positions: Optional[Sequence[int]] = None,
+) -> Tuple[Optional[np.ndarray], Optional[np.ndarray]]:
+    """Extract contiguous (float32 X_num, int32 X_cat) matrices for NeuralTabularModel."""
+    X_num: Optional[np.ndarray] = None
+    if num_cols:
+        X_num = _extract_numeric_for_rff(X, num_cols, promoted_vocabs, num_positions=num_positions)
+    X_cat: Optional[np.ndarray] = None
+    if cat_cols:
+        vocabs = cat_vocabs or {}
+        if PANDAS_INSTALLED and isinstance(X, pd_DataFrame):
+            import pandas as _pd  # noqa: PLC0415
+
+            c_out: List[np.ndarray] = []
+            for c in cat_cols:
+                s = X[c]
+                if str(s.dtype) == "category":
+                    if c in vocabs and list(s.cat.categories) != vocabs[c]:
+                        s = s.cat.set_categories(vocabs[c])
+                    codes = s.cat.codes.to_numpy(dtype=np.int32, copy=True)
+                    c_out.append(codes)
+                elif c in vocabs:
+                    codes = _pd.Categorical(s, categories=vocabs[c]).codes.astype(np.int32, copy=True)
+                    c_out.append(codes)
+                else:
+                    vals = _pd.to_numeric(s, errors="coerce").to_numpy(dtype=np.float64, na_value=np.nan)
+                    codes = np.where(np.isfinite(vals) & (vals >= 0.0), np.rint(vals), -1.0).astype(np.int32)
+                    c_out.append(codes)
+            X_cat = np.ascontiguousarray(np.column_stack(c_out), dtype=np.int32)
+        else:
+            if _is_scipy_spmatrix(X):
+                raise ValueError("NeuralTabularModel requires dense inputs; scipy.sparse matrices are not supported.")
+            arr = np.asarray(X)
+            if arr.ndim != 2:
+                raise ValueError(f"Expected 2-D input for NeuralTabularModel, got shape {arr.shape}")
+            c_idx = [int(i) for i in (cat_positions if cat_positions is not None else cat_cols)]
+            sub = arr[:, c_idx].astype(np.float64, copy=False)
+            X_cat = np.ascontiguousarray(np.where(np.isfinite(sub) & (sub >= 0.0), np.rint(sub), -1.0).astype(np.int32))
+    return X_num, X_cat
+
+
+def _predict_neural_models(
+    models: Sequence[NeuralTabularModel],
+    X_num: Optional[np.ndarray],
+    X_cat: Optional[np.ndarray],
+    *,
+    raw_score: bool,
+    num_threads: Optional[int],
+) -> np.ndarray:
+    """Average predictions across 1 or more repeated-CV NeuralTabularModel instances."""
+    if len(models) == 1:
+        return models[0].predict(X_num, X_cat, raw_score=raw_score, num_threads=num_threads)
+    acc = np.zeros_like(models[0].predict(X_num, X_cat, raw_score=raw_score, num_threads=num_threads))
+    inv_r = 1.0 / float(len(models))
+    for m in models:
+        acc += inv_r * m.predict(X_num, X_cat, raw_score=raw_score, num_threads=num_threads)
+    return acc
+
+
+def _softmax_rows_stable(logits: np.ndarray) -> np.ndarray:
+    z = np.asarray(logits, dtype=np.float64)
+    z_shift = z - np.max(z, axis=1, keepdims=True)
+    ez = np.exp(z_shift)
+    return ez / np.sum(ez, axis=1, keepdims=True)
+
+
 class _CompressedLinearHybrid:
-    """Picklable wrapper when compress() runs on a mixed linear_tree, log1p-target, and/or RFF-kernel ensemble."""
+    """Picklable wrapper when compress() runs on a mixed linear_tree, log1p-target, RFF, and/or Neural ensemble."""
 
     def __init__(
         self,
@@ -624,8 +698,17 @@ class _CompressedLinearHybrid:
         rff_model: Optional[RFFKernelModel] = None,
         rff_weight: float = 0.0,
         rff_num_cols: Optional[Sequence[Any]] = None,
+        rff_num_positions: Optional[Sequence[int]] = None,
         rff_n_raw_features: Optional[int] = None,
         rff_promoted_vocabs: Optional[Dict[Any, List[Any]]] = None,
+        neural_model: Optional[NeuralTabularModel] = None,
+        neural_models: Optional[Sequence[NeuralTabularModel]] = None,
+        neural_weight: float = 0.0,
+        neural_num_cols: Optional[Sequence[Any]] = None,
+        neural_num_positions: Optional[Sequence[int]] = None,
+        neural_cat_cols: Optional[Sequence[Any]] = None,
+        neural_cat_positions: Optional[Sequence[int]] = None,
+        neural_cat_vocabs: Optional[Dict[Any, List[Any]]] = None,
         fallback_intercept: float = 0.0,
     ) -> None:
         self.task = task
@@ -637,8 +720,19 @@ class _CompressedLinearHybrid:
         self.rff_model = rff_model
         self.rff_weight = float(rff_weight)
         self.rff_num_cols = list(rff_num_cols) if rff_num_cols is not None else None
+        self.rff_num_positions = list(rff_num_positions) if rff_num_positions is not None else None
         self.rff_n_raw_features = rff_n_raw_features
         self.rff_promoted_vocabs = dict(rff_promoted_vocabs) if rff_promoted_vocabs is not None else {}
+        self.neural_model = neural_model
+        self.neural_models = (
+            list(neural_models) if neural_models is not None else ([neural_model] if neural_model is not None else [])
+        )
+        self.neural_weight = float(neural_weight)
+        self.neural_num_cols = list(neural_num_cols) if neural_num_cols is not None else []
+        self.neural_num_positions = list(neural_num_positions) if neural_num_positions is not None else None
+        self.neural_cat_cols = list(neural_cat_cols) if neural_cat_cols is not None else []
+        self.neural_cat_positions = list(neural_cat_positions) if neural_cat_positions is not None else None
+        self.neural_cat_vocabs = dict(neural_cat_vocabs) if neural_cat_vocabs is not None else {}
         self.fallback_intercept = float(fallback_intercept)
 
     def predict(self, X: Any, *, raw_score: bool = False, **kwargs: Any) -> np.ndarray:
@@ -646,14 +740,17 @@ class _CompressedLinearHybrid:
         rff_m = getattr(self, "rff_model", None)
         rff_w = float(getattr(self, "rff_weight", 0.0))
         has_rff = rff_m is not None and rff_w != 0.0
-        if log_entries or self.linear_booster is not None or has_rff:
+        nt_m = getattr(self, "neural_model", None)
+        nt_w = float(getattr(self, "neural_weight", 0.0))
+        has_nt = nt_m is not None and nt_w != 0.0
+        if log_entries or self.linear_booster is not None or has_rff or has_nt:
             ctx = (
-                "RFF kernel hybrid models"
-                if has_rff and self.linear_booster is None and not log_entries
+                "RFF/Neural hybrid models"
+                if (has_rff or has_nt) and self.linear_booster is None and not log_entries
                 else (
                     "log1p-target regression models"
-                    if log_entries and self.linear_booster is None and not has_rff
-                    else "hybrid linear_tree/log1p/RFF models"
+                    if log_entries and self.linear_booster is None and not has_rff and not has_nt
+                    else "hybrid linear_tree/log1p/RFF/Neural models"
                 )
             )
             _validate_hybrid_predict_kwargs(kwargs, context=ctx)
@@ -671,7 +768,7 @@ class _CompressedLinearHybrid:
             z_hat = np.asarray(comp_log.predict(X, raw_score=True, **kwargs), dtype=np.float64)
             y_log_inv = w_log * (np.exp(np.clip(z_hat, z_lo, z_hi)) * smearing - 1.0)
             margin = y_log_inv if margin is None else (margin + y_log_inv)
-        if has_rff:
+        if has_rff or has_nt:
             expected_raw = getattr(self, "rff_n_raw_features", None)
             if (
                 expected_raw is not None
@@ -683,17 +780,41 @@ class _CompressedLinearHybrid:
                     f"The number of features in data ({int(X.shape[1])}) is not the same as it was in training data "
                     f"({expected_raw})."
                 )
+        if has_rff:
             rff_cols = getattr(self, "rff_num_cols", None)
             assert rff_cols is not None
             assert rff_m is not None
-            X_rff = _extract_numeric_for_rff(X, rff_cols, getattr(self, "rff_promoted_vocabs", None))
+            X_rff = _extract_numeric_for_rff(
+                X,
+                rff_cols,
+                getattr(self, "rff_promoted_vocabs", None),
+                num_positions=getattr(self, "rff_num_positions", None),
+            )
             rff_pred = rff_w * rff_m.predict(X_rff, raw_score=True, num_threads=kwargs.get("num_threads"))
             margin = rff_pred if margin is None else (margin + rff_pred)
+        if has_nt:
+            assert nt_m is not None
+            nt_list = getattr(self, "neural_models", None) or [nt_m]
+            X_nt_num, X_nt_cat = _extract_neural_inputs(
+                X,
+                getattr(self, "neural_num_cols", ()),
+                getattr(self, "neural_cat_cols", ()),
+                getattr(self, "rff_promoted_vocabs", None),
+                getattr(self, "neural_cat_vocabs", None),
+                num_positions=getattr(self, "neural_num_positions", None),
+                cat_positions=getattr(self, "neural_cat_positions", None),
+            )
+            nt_pred = nt_w * _predict_neural_models(
+                nt_list, X_nt_num, X_nt_cat, raw_score=True, num_threads=kwargs.get("num_threads")
+            )
+            margin = nt_pred if margin is None else (margin + nt_pred)
         if margin is None:
             n_rows = X.shape[0] if hasattr(X, "shape") else len(X)
             margin = np.full(n_rows, float(getattr(self, "fallback_intercept", 0.0)), dtype=np.float64)
-        elif self.primary_compressed is None and self.linear_booster is None:
+        elif self.primary_compressed is None and self.linear_booster is None and self.task != "multiclass":
             margin = margin + float(getattr(self, "fallback_intercept", 0.0))
+        if self.task == "multiclass" and not raw_score:
+            return _softmax_rows_stable(margin)
         return _stable_sigmoid(self.sig_scale * margin) if (self.task == "binary" and not raw_score) else margin
 
 
@@ -1536,6 +1657,10 @@ class DiverseEnsemble:
         sparse_min_oof_gain: float = 1e-4,
         rff_kernel: Optional[Union[str, bool]] = None,
         rff_n_features: int = 256,
+        neural_tabular: Optional[Union[str, bool]] = None,
+        neural_k: int = 8,
+        neural_hidden_dim: int = 0,
+        neural_max_epochs: int = 120,
         multiclass_temperature: Union[str, bool] = "auto",
         successive_halving: Union[str, bool] = "auto",
         stage1_nfold: int = 3,
@@ -1627,9 +1752,9 @@ class DiverseEnsemble:
         if n_repeats is None:
             n_repeats = "auto" if is_max_preset else 1
         if rff_kernel is None:
-            rff_kernel = (
-                "auto" if (is_max_preset and compression is None and task in ("regression", "binary")) else False
-            )
+            rff_kernel = "auto" if (is_max_preset and compression is None) else False
+        if neural_tabular is None:
+            neural_tabular = "auto" if (is_max_preset and compression is None) else False
         if isinstance(n_repeats, str):
             if n_repeats != "auto":
                 raise ValueError(f"n_repeats must be 'auto' or an int in [1, 100], got {n_repeats!r}")
@@ -1676,8 +1801,36 @@ class DiverseEnsemble:
             rff_kernel_norm = "auto"
         else:
             raise ValueError(f"rff_kernel must be 'auto', True or False, got {rff_kernel!r}")
-        if rff_kernel_norm is True and task == "multiclass":
-            raise ValueError("rff_kernel=True is only supported for task='regression' or task='binary'")
+        if isinstance(neural_tabular, (bool, np.bool_)):
+            neural_tabular_norm: Union[str, bool] = bool(neural_tabular)
+        elif isinstance(neural_tabular, str) and neural_tabular == "auto":
+            neural_tabular_norm = "auto"
+        else:
+            raise ValueError(f"neural_tabular must be 'auto', True or False, got {neural_tabular!r}")
+        if isinstance(neural_k, (bool, np.bool_)):
+            raise ValueError(f"neural_k must be an int in [1, 16], got {neural_k!r}")
+        try:
+            parsed_neural_k = operator.index(neural_k)
+        except TypeError as exc:
+            raise ValueError(f"neural_k must be an int in [1, 16], got {neural_k!r}") from exc
+        if not 1 <= parsed_neural_k <= 16:
+            raise ValueError(f"neural_k must lie in [1, 16], got {parsed_neural_k}")
+        if isinstance(neural_hidden_dim, (bool, np.bool_)):
+            raise ValueError(f"neural_hidden_dim must be 0 or an int in [16, 512], got {neural_hidden_dim!r}")
+        try:
+            parsed_neural_h = operator.index(neural_hidden_dim)
+        except TypeError as exc:
+            raise ValueError(f"neural_hidden_dim must be 0 or an int in [16, 512], got {neural_hidden_dim!r}") from exc
+        if parsed_neural_h != 0 and not 16 <= parsed_neural_h <= 512:
+            raise ValueError(f"neural_hidden_dim must be 0 or lie in [16, 512], got {parsed_neural_h}")
+        if isinstance(neural_max_epochs, (bool, np.bool_)):
+            raise ValueError(f"neural_max_epochs must be an int in [1, 1000], got {neural_max_epochs!r}")
+        try:
+            parsed_neural_ep = operator.index(neural_max_epochs)
+        except TypeError as exc:
+            raise ValueError(f"neural_max_epochs must be an int in [1, 1000], got {neural_max_epochs!r}") from exc
+        if not 1 <= parsed_neural_ep <= 1000:
+            raise ValueError(f"neural_max_epochs must lie in [1, 1000], got {parsed_neural_ep}")
         if isinstance(rff_n_features, (bool, np.bool_)):
             raise ValueError(f"rff_n_features must be an int in [8, 2048], got {rff_n_features!r}")
         try:
@@ -1805,6 +1958,10 @@ class DiverseEnsemble:
         self.sparse_min_oof_gain: float = sparse_min_gain_f
         self.rff_kernel: Union[str, bool] = rff_kernel_norm
         self.rff_n_features: int = parsed_rff_n
+        self.neural_tabular: Union[str, bool] = neural_tabular_norm
+        self.neural_k: int = parsed_neural_k
+        self.neural_hidden_dim: int = parsed_neural_h
+        self.neural_max_epochs: int = parsed_neural_ep
         self.multiclass_temperature: Union[str, bool] = mc_temp_norm
         self.successive_halving: Union[str, bool] = sh_norm
         self.stage1_nfold: int = int(stage1_nfold)
@@ -1822,7 +1979,19 @@ class DiverseEnsemble:
         self.rff_weight_: float = 0.0
         self._rff_spec_idx_: Optional[int] = None
         self._rff_num_cols: Optional[List[Any]] = None
+        self._rff_num_positions: Optional[List[int]] = None
         self._rff_only_intercept_: float = 0.0
+        self.neural_model_: Optional[NeuralTabularModel] = None
+        self.neural_models_: List[NeuralTabularModel] = []
+        self.neural_applied_: bool = False
+        self.neural_weight_: float = 0.0
+        self._neural_spec_idx_: Optional[int] = None
+        self._neural_num_cols: List[Any] = []
+        self._neural_num_positions: Optional[List[int]] = None
+        self._neural_cat_cols: List[Any] = []
+        self._neural_cat_positions: Optional[List[int]] = None
+        self._neural_cat_vocabs: Dict[Any, List[Any]] = {}
+        self._neural_only_intercept_: float = 0.0
         self.multiclass_temperature_: float = 1.0
         self.multiclass_temperature_applied_: bool = False
         self.n_repeats_: int = 1
@@ -2753,39 +2922,47 @@ class DiverseEnsemble:
         self.na_rate_ = self._detect_missing_rate(X)
         self._n_raw_features = int(X.shape[1]) if hasattr(X, "shape") and len(X.shape) == 2 else None
         orig_num_cols: Optional[List[Any]] = None
+        orig_num_positions: Optional[List[int]] = None
         cat_set = set(cat_indices)
         if PANDAS_INSTALLED and isinstance(X, pd_DataFrame):
-            orig_num_cols = [
-                c
+            orig_num_pairs = [
+                (j, c)
                 for j, c in enumerate(X.columns)
                 if (str(X[c].dtype) != "category" and j not in cat_set) or j in promoted_set
             ]
+            orig_num_positions = [j for j, _ in orig_num_pairs]
+            orig_num_cols = [c for _, c in orig_num_pairs]
             n_orig_num = len(orig_num_cols)
         elif self._n_raw_features is not None:
-            orig_num_cols = [j for j in range(self._n_raw_features) if j not in cat_set]
+            orig_num_positions = [j for j in range(self._n_raw_features) if j not in cat_set]
+            orig_num_cols = list(orig_num_positions)
             n_orig_num = len(orig_num_cols)
         else:
             n_orig_num = 0
 
-        # Upfront validation for explicit rff_kernel=True before training any tree families.
-        rff_canon_obj_upfront = (
-            str(base_params.get("objective", "binary" if self.task == "binary" else "regression")).strip().lower()
+        # Upfront validation for explicit rff_kernel=True / neural_tabular=True before training any tree families.
+        rff_default_obj = (
+            "binary" if self.task == "binary" else ("multiclass" if self.task == "multiclass" else "regression")
         )
+        rff_canon_obj_upfront = str(base_params.get("objective", rff_default_obj)).strip().lower()
         rff_obj_ok_upfront = (
             rff_canon_obj_upfront in ("binary", "binary_logloss")
             if self.task == "binary"
             else (
-                _canonical_reg_obj(rff_canon_obj_upfront) == "regression"
-                and not _parse_bool_param(base_params.get("reg_sqrt", False))
-                if self.task == "regression"
-                else False
+                rff_canon_obj_upfront in ("multiclass", "softmax") and self.num_class_ <= 64
+                if self.task == "multiclass"
+                else (
+                    _canonical_reg_obj(rff_canon_obj_upfront) == "regression"
+                    and not _parse_bool_param(base_params.get("reg_sqrt", False))
+                )
             )
         )
         if self.rff_kernel is True:
             if not rff_obj_ok_upfront:
                 raise ValueError(
-                    "rff_kernel=True requires an identity-scale L2 regression objective (without reg_sqrt=True) "
-                    f"or binary logloss objective, got task={self.task!r}, objective={rff_canon_obj_upfront!r}."
+                    "rff_kernel=True requires an identity-scale L2 regression objective (without reg_sqrt=True), "
+                    f"binary logloss, or multiclass (<=64 classes), got task={self.task!r}, "
+                    f"objective={rff_canon_obj_upfront!r}."
                 )
             if _is_scipy_spmatrix(X):
                 raise ValueError(
@@ -2796,6 +2973,14 @@ class DiverseEnsemble:
                     f"rff_kernel=True requires 1 + n_orig_num ({n_orig_num}) + rff_n_features "
                     f"({self.rff_n_features}) <= 4096; reduce rff_n_features or set rff_kernel='auto'."
                 )
+        if self.neural_tabular is True:
+            if not rff_obj_ok_upfront:
+                raise ValueError(
+                    "neural_tabular=True requires standard regression, binary logloss, or multiclass (<=64 classes), "
+                    f"got task={self.task!r}, objective={rff_canon_obj_upfront!r}."
+                )
+            if _is_scipy_spmatrix(X) or (n_orig_num + len(cat_indices)) < 1:
+                raise ValueError("neural_tabular=True requires dense input with at least 1 feature.")
 
         profile = (
             imbalance_profile(y_arr, threshold=self.imbalance_threshold)
@@ -4106,7 +4291,19 @@ class DiverseEnsemble:
         self.rff_weight_ = 0.0
         self._rff_spec_idx_ = None
         self._rff_num_cols = None
+        self._rff_num_positions = None
         self._rff_only_intercept_ = 0.0
+        self.neural_model_ = None
+        self.neural_models_ = []
+        self.neural_applied_ = False
+        self.neural_weight_ = 0.0
+        self._neural_spec_idx_ = None
+        self._neural_num_cols = []
+        self._neural_num_positions = None
+        self._neural_cat_cols = []
+        self._neural_cat_positions = None
+        self._neural_cat_vocabs = {}
+        self._neural_only_intercept_ = 0.0
         self.multiclass_temperature_ = 1.0
         self.multiclass_temperature_applied_ = False
 
@@ -4116,23 +4313,10 @@ class DiverseEnsemble:
 
         sig_scale = float(self.base_params.get("sigmoid", 1.0)) if self.task == "binary" else 1.0
         rff_fit_s = 0.0
-        rff_canon_obj = (
-            str(base_params.get("objective", "binary" if self.task == "binary" else "regression")).strip().lower()
-        )
-        rff_obj_ok = (
-            rff_canon_obj in ("binary", "binary_logloss")
-            if self.task == "binary"
-            else (
-                _canonical_reg_obj(rff_canon_obj) == "regression"
-                and not _parse_bool_param(base_params.get("reg_sqrt", False))
-                if self.task == "regression"
-                else False
-            )
-        )
+        rff_obj_ok = rff_obj_ok_upfront
         if self.rff_kernel is True:
             want_rff = (
-                self.task in ("regression", "binary")
-                and rff_obj_ok
+                rff_obj_ok
                 and not _is_scipy_spmatrix(X)
                 and orig_num_cols is not None
                 and len(orig_num_cols) >= 1
@@ -4140,16 +4324,16 @@ class DiverseEnsemble:
                 and n_rows >= max(2, self.nfold_)
             )
         elif self.rff_kernel == "auto":
-            rff_max_rows = 25_000 if self.task == "binary" else 50_000
+            rff_max_rows = 25_000 if self.task in ("binary", "multiclass") else 50_000
             want_rff = (
                 self.specs_input is None
-                and self.task in ("regression", "binary")
                 and self.preset != "fast"
                 and not _is_scipy_spmatrix(X)
                 and orig_num_cols is not None
-                and 2 <= len(orig_num_cols) <= 64
+                and 2 <= len(orig_num_cols) <= 256
                 and 50 <= n_rows <= rff_max_rows
                 and self.na_rate_ < 0.30
+                and (self.task != "multiclass" or self.num_class_ <= 16)
                 and rff_obj_ok
             )
         else:
@@ -4160,20 +4344,29 @@ class DiverseEnsemble:
             X_rff = _extract_numeric_for_rff(X, orig_num_cols, self._promoted_binary_cat_vocabs)
             k_rff = (
                 min(self.rff_n_features, 128)
-                if (self.rff_kernel == "auto" and self.task == "binary" and n_rows > 10_000)
+                if (
+                    self.rff_kernel == "auto"
+                    and self.task in ("binary", "multiclass")
+                    and (n_rows > 10_000 or len(orig_num_cols) > 64)
+                )
                 else self.rff_n_features
             )
             rff_nt = int(base_params.get("num_threads", 0) or 0)
             rff_seed = self.seed + 31337
+            rff_nc = self.num_class_ if self.task == "multiclass" else 1
             if self.repeated_cv_mode_ == "true_repeated" and len(fids_list) > 1:
-                rff_oof_acc = np.zeros(n_rows, dtype=np.float64)
+                rff_oof_acc = (
+                    np.zeros((n_rows, rff_nc), dtype=np.float64)
+                    if self.task == "multiclass"
+                    else np.zeros(n_rows, dtype=np.float64)
+                )
                 rff_w_acc: Optional[np.ndarray] = None
                 rff_model_last: Optional[RFFKernelModel] = None
                 rff_rep_lams: List[float] = []
                 for fids_r in fids_list:
-                    m_r = RFFKernelModel(task=self.task, n_rff=k_rff, seed=rff_seed, num_threads=rff_nt).fit_cv(
-                        X_rff, y_arr, fids_r
-                    )
+                    m_r = RFFKernelModel(
+                        task=self.task, num_class=rff_nc, n_rff=k_rff, seed=rff_seed, num_threads=rff_nt
+                    ).fit_cv(X_rff, y_arr, fids_r)
                     assert m_r.oof_ is not None
                     assert m_r.weights_ is not None
                     rff_oof_acc += m_r.oof_ * inv_n_repeats
@@ -4192,19 +4385,25 @@ class DiverseEnsemble:
                 rff_model.best_lambda_ = float(np.median(rff_rep_lams))
                 rff_model.cv_loss_ = _eval_oof_loss(rff_oof_acc, self.y_train_, task=self.task, space="raw")
             else:
-                rff_model = RFFKernelModel(task=self.task, n_rff=k_rff, seed=rff_seed, num_threads=rff_nt).fit_cv(
-                    X_rff, y_arr, fids
-                )
+                rff_model = RFFKernelModel(
+                    task=self.task, num_class=rff_nc, n_rff=k_rff, seed=rff_seed, num_threads=rff_nt
+                ).fit_cv(X_rff, y_arr, fids)
             rff_fit_s = float(time.perf_counter() - t_rff)
             assert rff_model.oof_ is not None
             assert rff_model.weights_ is not None
             if np.all(np.isfinite(rff_model.oof_)) and np.all(np.isfinite(rff_model.weights_)):
-                rff_col = (
-                    (rff_model.oof_ / sig_scale) if (self.task == "binary" and sig_scale != 1.0) else rff_model.oof_
-                )
-                oof_raw = np.ascontiguousarray(np.column_stack([oof_raw, rff_col]), dtype=np.float64)
+                if self.task == "multiclass":
+                    oof_raw = np.ascontiguousarray(
+                        np.concatenate([oof_raw, rff_model.oof_[:, None, :]], axis=1), dtype=np.float64
+                    )
+                else:
+                    rff_col = (
+                        (rff_model.oof_ / sig_scale) if (self.task == "binary" and sig_scale != 1.0) else rff_model.oof_
+                    )
+                    oof_raw = np.ascontiguousarray(np.column_stack([oof_raw, rff_col]), dtype=np.float64)
                 self._rff_spec_idx_ = m_total
                 self._rff_num_cols = list(orig_num_cols)
+                self._rff_num_positions = list(orig_num_positions) if orig_num_positions is not None else None
                 self.rff_model_ = rff_model
                 self.rff_applied_ = True
                 self.specs_.append(ModelSpec(name="rff_kernel", params={"model_type": "rff_kernel"}))
@@ -4224,6 +4423,119 @@ class DiverseEnsemble:
                         "peak_vram_mb": 0.0,
                         "rff_n_features": int(k_rff),
                         "rff_best_lambda": float(rff_model.best_lambda_),
+                    }
+                )
+                m_total += 1
+
+        # Optional native C++/CUDA TabM-mini Periodic-Embedding BatchEnsemble MLP candidate.
+        neural_fit_s = 0.0
+        nt_num_cols: List[Any] = list(orig_num_cols) if orig_num_cols is not None else []
+        nt_num_positions: List[int] = list(orig_num_positions) if orig_num_positions is not None else []
+        nt_cat_cols: List[Any] = []
+        nt_cat_positions: List[int] = [int(j) for j in cat_indices]
+        nt_cat_vocabs: Dict[Any, List[Any]] = {}
+        if PANDAS_INSTALLED and isinstance(X, pd_DataFrame):
+            nt_cat_cols = [X.columns[j] for j in cat_indices]
+            for cname in nt_cat_cols:
+                if str(X[cname].dtype) == "category":
+                    nt_cat_vocabs[cname] = list(X[cname].cat.categories)
+        else:
+            nt_cat_cols = list(nt_cat_positions)
+
+        n_nt_total = len(nt_num_cols) + len(nt_cat_cols)
+        is_cuda_dev = self.device_type in ("cuda", "gpu")
+        if self.neural_tabular is True:
+            want_neural = rff_obj_ok and not _is_scipy_spmatrix(X) and n_nt_total >= 1 and n_rows >= max(4, self.nfold_)
+        elif self.neural_tabular == "auto":
+            # Scalar CPU GEMM is intended for compact tables; GPU handles up to 100k rows x 500 cols.
+            max_nt_rows = 100_000 if is_cuda_dev else 3_000
+            max_nt_cols = 500 if is_cuda_dev else 40
+            want_neural = (
+                self.specs_input is None
+                and self.preset != "fast"
+                and not _is_scipy_spmatrix(X)
+                and 1 <= n_nt_total <= max_nt_cols
+                and 40 <= n_rows <= max_nt_rows
+                and (self.task != "multiclass" or self.num_class_ <= 32)
+                and rff_obj_ok
+            )
+        else:
+            want_neural = False
+
+        if want_neural:
+            t_nt = time.perf_counter()
+            X_nt_num, X_nt_cat = _extract_neural_inputs(
+                X,
+                nt_num_cols,
+                nt_cat_cols,
+                self._promoted_binary_cat_vocabs,
+                nt_cat_vocabs,
+                num_positions=nt_num_positions,
+                cat_positions=nt_cat_positions,
+            )
+            nt_nc = self.num_class_ if self.task == "multiclass" else 1
+            nt_threads = int(base_params.get("num_threads", 0) or 0)
+            nt_dev = "cuda" if is_cuda_dev else "cpu"
+            nt_models: List[NeuralTabularModel] = []
+            nt_fids_runs = (
+                list(fids_list) if (self.repeated_cv_mode_ == "true_repeated" and len(fids_list) > 1) else [fids]
+            )
+            nt_oof_acc = (
+                np.zeros((n_rows, nt_nc), dtype=np.float64)
+                if self.task == "multiclass"
+                else np.zeros(n_rows, dtype=np.float64)
+            )
+            nt_cv_losses: List[float] = []
+            for rep_i, fids_r in enumerate(nt_fids_runs):
+                nt_r = NeuralTabularModel(
+                    task=self.task,
+                    num_class=nt_nc,
+                    k_members=self.neural_k,
+                    hidden_dim=self.neural_hidden_dim,
+                    max_epochs=self.neural_max_epochs,
+                    device_type=nt_dev,
+                    seed=self.seed + 71717 + rep_i * 1009,
+                    num_threads=nt_threads,
+                ).fit_cv(X_nt_num, X_nt_cat, y_arr, fids_r)
+                assert nt_r.oof_ is not None
+                nt_oof_acc += nt_r.oof_ / float(len(nt_fids_runs))
+                nt_cv_losses.append(float(nt_r.cv_loss_))
+                nt_models.append(nt_r)
+            neural_fit_s = float(time.perf_counter() - t_nt)
+            if np.all(np.isfinite(nt_oof_acc)):
+                if self.task == "multiclass":
+                    oof_raw = np.ascontiguousarray(
+                        np.concatenate([oof_raw, nt_oof_acc[:, None, :]], axis=1), dtype=np.float64
+                    )
+                else:
+                    nt_col = (nt_oof_acc / sig_scale) if (self.task == "binary" and sig_scale != 1.0) else nt_oof_acc
+                    oof_raw = np.ascontiguousarray(np.column_stack([oof_raw, nt_col]), dtype=np.float64)
+                self._neural_spec_idx_ = m_total
+                self._neural_num_cols = nt_num_cols
+                self._neural_num_positions = nt_num_positions
+                self._neural_cat_cols = nt_cat_cols
+                self._neural_cat_positions = nt_cat_positions
+                self._neural_cat_vocabs = nt_cat_vocabs
+                self.neural_model_ = nt_models[0]
+                self.neural_models_ = nt_models
+                self.neural_applied_ = True
+                self.specs_.append(ModelSpec(name="tabm_neural", params={"model_type": "neural_tabular"}))
+                self.family_boosters_.append([])
+                self.family_stats_.append(
+                    {
+                        "name": "tabm_neural",
+                        "imbalance": "standard",
+                        "boosting": "neural_tabular",
+                        "extra_trees": False,
+                        "oblique": False,
+                        "linear_tree": False,
+                        "train_s": neural_fit_s,
+                        "trees_trained": 0,
+                        "effective_trees": 0,
+                        "trees_per_sec": 0.0,
+                        "peak_vram_mb": 0.0,
+                        "neural_k": int(self.neural_k),
+                        "neural_cv_loss": float(np.mean(nt_cv_losses)),
                     }
                 )
                 m_total += 1
@@ -4269,6 +4581,7 @@ class DiverseEnsemble:
             and self.linear_booster_ is None
             and not self.log_target_boosters_
             and self.rff_weight_ == 0.0
+            and self.neural_weight_ == 0.0
             and l2_obj_ok
             and self.selection_ is not None
             and self.selection_.prediction_space == "raw"
@@ -4298,6 +4611,7 @@ class DiverseEnsemble:
             "stage1_screen_s": float(stage1_screen_s),
             "train_total_s": float(train_total_s),
             "rff_fit_s": float(rff_fit_s),
+            "neural_fit_s": float(neural_fit_s),
             "selector_s": float(self.selection_.fit_time_s) if self.selection_ is not None else 0.0,
             "l2_stacker_s": float(l2_fit_s),
             "compile_s": float(self.timings_.get("compile_s", 0.0)),
@@ -4556,6 +4870,8 @@ class DiverseEnsemble:
         self._log_target_only_intercept = 0.0
         self.rff_weight_ = 0.0
         self._rff_only_intercept_ = 0.0
+        self.neural_weight_ = 0.0
+        self._neural_only_intercept_ = 0.0
         self.multiclass_temperature_ = 1.0
         self.multiclass_temperature_applied_ = False
         selected_trees = 0
@@ -4601,8 +4917,16 @@ class DiverseEnsemble:
             sel_bsts: List[Booster] = []
             sel_ws: List[float] = []
             any_oblique = False
+            mc_rff_idx = getattr(self, "_rff_spec_idx_", None)
+            mc_nt_idx = getattr(self, "_neural_spec_idx_", None)
             for idx, sp in enumerate(self.specs_):
                 w_fam = float(w_mc[idx])
+                if mc_rff_idx is not None and idx == mc_rff_idx:
+                    self.rff_weight_ = w_fam
+                    continue
+                if mc_nt_idx is not None and idx == mc_nt_idx:
+                    self.neural_weight_ = w_fam
+                    continue
                 if w_fam <= 0.0:
                     continue
                 fold_bsts = self.family_boosters_[idx]
@@ -4653,10 +4977,16 @@ class DiverseEnsemble:
         has_log_target = any(sp.target_transform == "log1p" for sp in self.specs_)
         rff_idx = getattr(self, "_rff_spec_idx_", None)
         has_rff_candidate = self.rff_model_ is not None and rff_idx is not None
+        nt_idx = getattr(self, "_neural_spec_idx_", None)
+        has_neural_candidate = self.neural_model_ is not None and nt_idx is not None
         # On regression, always split-merge when any linear_tree spec exists so linear-only
         # selections also receive the regression clip envelope and hybrid compress() path.
         needs_split_merge = (
-            has_mixed_linear or has_log_target or (self.task == "regression" and has_linear_spec) or has_rff_candidate
+            has_mixed_linear
+            or has_log_target
+            or (self.task == "regression" and has_linear_spec)
+            or has_rff_candidate
+            or has_neural_candidate
         )
 
         if method != "rank_mean":
@@ -4745,6 +5075,12 @@ class DiverseEnsemble:
                         if has_rff_candidate and idx == rff_idx:
                             if wf != 0.0:
                                 self.rff_weight_ = (
+                                    (wf / sig_scale) if (self.task == "binary" and sig_scale != 1.0) else wf
+                                )
+                            continue
+                        if has_neural_candidate and idx == nt_idx:
+                            if wf != 0.0:
+                                self.neural_weight_ = (
                                     (wf / sig_scale) if (self.task == "binary" and sig_scale != 1.0) else wf
                                 )
                             continue
@@ -4859,6 +5195,8 @@ class DiverseEnsemble:
                         self._log_target_only_intercept = folded_b
                     elif self.rff_weight_ != 0.0:
                         self._rff_only_intercept_ = folded_b
+                    elif self.neural_weight_ != 0.0:
+                        self._neural_only_intercept_ = folded_b
                     else:
                         # Intercept-only constant Booster (e.g., constant labels with split-merge families).
                         tmpl_bst = next((fb[0] for fb in self.family_boosters_ if fb), None)
@@ -4885,6 +5223,9 @@ class DiverseEnsemble:
                 w = float(res.weights[idx])
                 if has_rff_candidate and idx == rff_idx:
                     self.rff_weight_ = w
+                    continue
+                if has_neural_candidate and idx == nt_idx:
+                    self.neural_weight_ = w
                     continue
                 if w == 0.0 or not self.family_boosters_[idx]:
                     continue
@@ -4924,6 +5265,9 @@ class DiverseEnsemble:
             w = float(res.weights[idx])
             if has_rff_candidate and idx == rff_idx:
                 self.rff_weight_ = w
+                continue
+            if has_neural_candidate and idx == nt_idx:
+                self.neural_weight_ = w
                 continue
             if w == 0.0 or not self.family_boosters_[idx]:
                 continue
@@ -5033,6 +5377,12 @@ class DiverseEnsemble:
                 "trees and cannot be collapsed into a pure-tree Booster; use DiverseEnsemble.predict(X) or set "
                 "rff_kernel=False for single-Booster export."
             )
+        if getattr(self, "neural_model_", None) is not None and float(getattr(self, "neural_weight_", 0.0)) != 0.0:
+            raise FalcataError(
+                "DiverseEnsemble selected the native TabM neural candidate (neural_model_) alongside or instead of "
+                "trees and cannot be collapsed into a pure-tree Booster; use DiverseEnsemble.predict(X) or set "
+                "neural_tabular=False for single-Booster export."
+            )
         if self.selection_.prediction_space != "raw":
             raise FalcataError(
                 f"Selection method {self.selection_.method!r} operates in {self.selection_.prediction_space!r} "
@@ -5065,6 +5415,9 @@ class DiverseEnsemble:
         rff_m = getattr(self, "rff_model_", None)
         rff_w = float(getattr(self, "rff_weight_", 0.0))
         has_rff = rff_m is not None and rff_w != 0.0
+        nt_m = getattr(self, "neural_model_", None)
+        nt_w = float(getattr(self, "neural_weight_", 0.0))
+        has_nt = nt_m is not None and nt_w != 0.0
         if getattr(self, "l2_applied_", False) and getattr(self, "l2_booster_", None) is not None:
             assert self.l1_strided_booster_ is not None
             assert self._l2_surviving_weights is not None
@@ -5084,7 +5437,7 @@ class DiverseEnsemble:
         elif (
             lin_bst is not None
             or log_bsts
-            or (has_rff and self.selection_ is not None and self.selection_.prediction_space == "raw")
+            or ((has_rff or has_nt) and self.selection_ is not None and self.selection_.prediction_space == "raw")
         ):
             comp_primary = (
                 _compress(self.unified_booster_, method=method, **kwargs) if self.unified_booster_ is not None else None
@@ -5097,7 +5450,11 @@ class DiverseEnsemble:
             fb_int = (
                 float(getattr(self, "_log_target_only_intercept", 0.0))
                 if log_bsts
-                else float(getattr(self, "_rff_only_intercept_", 0.0))
+                else (
+                    float(getattr(self, "_rff_only_intercept_", 0.0))
+                    if has_rff
+                    else float(getattr(self, "_neural_only_intercept_", 0.0))
+                )
             )
             self.compressed_model_ = _CompressedLinearHybrid(
                 task=self.task,
@@ -5109,8 +5466,17 @@ class DiverseEnsemble:
                 rff_model=rff_m if has_rff else None,
                 rff_weight=rff_w if has_rff else 0.0,
                 rff_num_cols=getattr(self, "_rff_num_cols", None) if has_rff else None,
-                rff_n_raw_features=getattr(self, "_n_raw_features", None) if has_rff else None,
-                rff_promoted_vocabs=getattr(self, "_promoted_binary_cat_vocabs", None) if has_rff else None,
+                rff_num_positions=getattr(self, "_rff_num_positions", None) if has_rff else None,
+                rff_n_raw_features=getattr(self, "_n_raw_features", None) if (has_rff or has_nt) else None,
+                rff_promoted_vocabs=getattr(self, "_promoted_binary_cat_vocabs", None) if (has_rff or has_nt) else None,
+                neural_model=nt_m if has_nt else None,
+                neural_models=(getattr(self, "neural_models_", None) or [nt_m]) if has_nt else None,
+                neural_weight=nt_w if has_nt else 0.0,
+                neural_num_cols=getattr(self, "_neural_num_cols", None) if has_nt else None,
+                neural_num_positions=getattr(self, "_neural_num_positions", None) if has_nt else None,
+                neural_cat_cols=getattr(self, "_neural_cat_cols", None) if has_nt else None,
+                neural_cat_positions=getattr(self, "_neural_cat_positions", None) if has_nt else None,
+                neural_cat_vocabs=getattr(self, "_neural_cat_vocabs", None) if has_nt else None,
                 fallback_intercept=fb_int,
             )
         else:
@@ -5188,7 +5554,23 @@ class DiverseEnsemble:
         state.setdefault("rff_weight_", 0.0)
         state.setdefault("_rff_spec_idx_", None)
         state.setdefault("_rff_num_cols", None)
+        state.setdefault("_rff_num_positions", None)
         state.setdefault("_rff_only_intercept_", 0.0)
+        state.setdefault("neural_tabular", False)
+        state.setdefault("neural_k", 8)
+        state.setdefault("neural_hidden_dim", 0)
+        state.setdefault("neural_max_epochs", 120)
+        state.setdefault("neural_model_", None)
+        state.setdefault("neural_models_", [])
+        state.setdefault("neural_applied_", False)
+        state.setdefault("neural_weight_", 0.0)
+        state.setdefault("_neural_spec_idx_", None)
+        state.setdefault("_neural_num_cols", [])
+        state.setdefault("_neural_num_positions", None)
+        state.setdefault("_neural_cat_cols", [])
+        state.setdefault("_neural_cat_positions", None)
+        state.setdefault("_neural_cat_vocabs", {})
+        state.setdefault("_neural_only_intercept_", 0.0)
         state.setdefault("multiclass_temperature", "auto")
         state.setdefault("multiclass_temperature_", 1.0)
         state.setdefault("multiclass_temperature_applied_", False)
@@ -5270,16 +5652,19 @@ class DiverseEnsemble:
             rff_m = getattr(self, "rff_model_", None)
             rff_w = float(getattr(self, "rff_weight_", 0.0))
             has_rff = rff_m is not None and rff_w != 0.0
-            if unified is None and lin_bst is None and not log_bsts and not has_rff:
+            nt_m = getattr(self, "neural_model_", None)
+            nt_w = float(getattr(self, "neural_weight_", 0.0))
+            has_nt = nt_m is not None and nt_w != 0.0
+            if unified is None and lin_bst is None and not log_bsts and not has_rff and not has_nt:
                 return self._predict_legacy_raw(X, raw_score=raw_score, sig_scale=sig_scale, **kwargs)
-            if lin_bst is not None or log_bsts or has_rff:
+            if lin_bst is not None or log_bsts or has_rff or has_nt:
                 ctx = (
-                    "RFF kernel hybrid models"
-                    if has_rff and lin_bst is None and not log_bsts
+                    "RFF/Neural hybrid models"
+                    if (has_rff or has_nt) and lin_bst is None and not log_bsts
                     else (
                         "log1p-target regression models"
-                        if log_bsts and lin_bst is None and not has_rff
-                        else "hybrid linear_tree/log1p/RFF models"
+                        if log_bsts and lin_bst is None and not has_rff and not has_nt
+                        else "hybrid linear_tree/log1p/RFF/Neural models"
                     )
                 )
                 _validate_hybrid_predict_kwargs(kwargs, context=ctx)
@@ -5301,19 +5686,47 @@ class DiverseEnsemble:
                     rff_cols = getattr(self, "_rff_num_cols", None)
                     assert rff_cols is not None
                     assert rff_m is not None
-                    X_rff = _extract_numeric_for_rff(X, rff_cols, getattr(self, "_promoted_binary_cat_vocabs", None))
+                    X_rff = _extract_numeric_for_rff(
+                        X,
+                        rff_cols,
+                        getattr(self, "_promoted_binary_cat_vocabs", None),
+                        num_positions=getattr(self, "_rff_num_positions", None),
+                    )
                     rff_p = rff_w * rff_m.predict(X_rff, raw_score=True, num_threads=kwargs.get("num_threads"))
                     margin_acc = rff_p if margin_acc is None else (margin_acc + rff_p)
+                if has_nt:
+                    self._validate_raw_input_width(X)
+                    assert nt_m is not None
+                    nt_list = getattr(self, "neural_models_", None) or [nt_m]
+                    X_nt_num, X_nt_cat = _extract_neural_inputs(
+                        X,
+                        getattr(self, "_neural_num_cols", ()),
+                        getattr(self, "_neural_cat_cols", ()),
+                        getattr(self, "_promoted_binary_cat_vocabs", None),
+                        getattr(self, "_neural_cat_vocabs", None),
+                        num_positions=getattr(self, "_neural_num_positions", None),
+                        cat_positions=getattr(self, "_neural_cat_positions", None),
+                    )
+                    nt_p = nt_w * _predict_neural_models(
+                        nt_list, X_nt_num, X_nt_cat, raw_score=True, num_threads=kwargs.get("num_threads")
+                    )
+                    margin_acc = nt_p if margin_acc is None else (margin_acc + nt_p)
                 fb_int = (
                     float(getattr(self, "_log_target_only_intercept", 0.0))
                     if log_bsts
-                    else float(getattr(self, "_rff_only_intercept_", 0.0))
+                    else (
+                        float(getattr(self, "_rff_only_intercept_", 0.0))
+                        if has_rff
+                        else float(getattr(self, "_neural_only_intercept_", 0.0))
+                    )
                 )
                 if margin_acc is None:
                     n_pred = X.shape[0] if hasattr(X, "shape") else len(X)
                     margin_acc = np.full(n_pred, fb_int, dtype=np.float64)
-                elif unified is None and lin_bst is None:
+                elif unified is None and lin_bst is None and self.task != "multiclass":
                     margin_acc = margin_acc + fb_int
+                if self.task == "multiclass" and not raw_score:
+                    return _softmax_rows_stable(margin_acc)
                 return (
                     _stable_sigmoid(sig_scale * margin_acc) if (self.task == "binary" and not raw_score) else margin_acc
                 )
@@ -5341,6 +5754,12 @@ class DiverseEnsemble:
             return np.asarray(unified.predict(X_in, raw_score=raw_score, **pred_kwargs), dtype=np.float64)
 
         # Probability or rank space
+        rff_m_prob = getattr(self, "rff_model_", None)
+        rff_w_prob = float(getattr(self, "rff_weight_", 0.0))
+        nt_m_prob = getattr(self, "neural_model_", None)
+        nt_w_prob = float(getattr(self, "neural_weight_", 0.0))
+        if (rff_m_prob is not None and rff_w_prob != 0.0) or (nt_m_prob is not None and nt_w_prob != 0.0):
+            _validate_hybrid_predict_kwargs(kwargs, context="non-raw RFF/Neural hybrid models")
         cols: List[np.ndarray] = []
         ws: List[float] = []
         unified_space = getattr(self, "_unified_feature_space_", False)
@@ -5398,13 +5817,16 @@ class DiverseEnsemble:
                         )
                     )
                     ws.append(w)
-        rff_m_prob = getattr(self, "rff_model_", None)
-        rff_w_prob = float(getattr(self, "rff_weight_", 0.0))
         if rff_m_prob is not None and rff_w_prob != 0.0:
             self._validate_raw_input_width(X)
             rff_cols_prob = getattr(self, "_rff_num_cols", None)
             assert rff_cols_prob is not None
-            X_rff_prob = _extract_numeric_for_rff(X, rff_cols_prob, getattr(self, "_promoted_binary_cat_vocabs", None))
+            X_rff_prob = _extract_numeric_for_rff(
+                X,
+                rff_cols_prob,
+                getattr(self, "_promoted_binary_cat_vocabs", None),
+                num_positions=getattr(self, "_rff_num_positions", None),
+            )
             cols.append(
                 rff_m_prob.predict(
                     X_rff_prob,
@@ -5413,6 +5835,28 @@ class DiverseEnsemble:
                 )
             )
             ws.append(rff_w_prob)
+        if nt_m_prob is not None and nt_w_prob != 0.0:
+            self._validate_raw_input_width(X)
+            nt_list_prob = getattr(self, "neural_models_", None) or [nt_m_prob]
+            X_nt_num_p, X_nt_cat_p = _extract_neural_inputs(
+                X,
+                getattr(self, "_neural_num_cols", ()),
+                getattr(self, "_neural_cat_cols", ()),
+                getattr(self, "_promoted_binary_cat_vocabs", None),
+                getattr(self, "_neural_cat_vocabs", None),
+                num_positions=getattr(self, "_neural_num_positions", None),
+                cat_positions=getattr(self, "_neural_cat_positions", None),
+            )
+            cols.append(
+                _predict_neural_models(
+                    nt_list_prob,
+                    X_nt_num_p,
+                    X_nt_cat_p,
+                    raw_score=(res.prediction_space == "rank"),
+                    num_threads=kwargs.get("num_threads"),
+                )
+            )
+            ws.append(nt_w_prob)
         if not cols:
             if res.prediction_space == "rank":
                 return np.full(len(X), 0.5, dtype=np.float64)

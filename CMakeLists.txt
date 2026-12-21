@@ -767,6 +767,7 @@ set(
       src/io/datetime_parser.cpp
       src/io/feature_pool_transform.cpp
       src/io/sparse_svd.cpp
+      src/io/neural_tabular.cpp
       src/isolation/isolation_forest.cpp
       src/io/config_auto.cpp
       src/io/config.cpp
@@ -899,6 +900,7 @@ set(
       src/io/cuda/cuda_cat_ctr_transform.cu
       src/io/cuda/cuda_cat_ctr_fit.cu
       src/io/cuda/cuda_feature_pool_transform.cu
+      src/io/cuda/cuda_neural_tabular.cu
       src/isolation/cuda/cuda_isolation_forest.cu
       src/io/cuda/cuda_column_data.cu
       src/io/cuda/cuda_dense_binner.cu
