@@ -508,13 +508,15 @@ void CUDATree::SyncLeafValuesToHostOnStream(cudaStream_t stream) {
   }
 }
 
-bool CUDATree::LaunchSlabReadback(void* readback_staging_device, size_t readback_staging_bytes) const {
+bool CUDATree::LaunchSlabReadback(void* readback_staging_device, size_t readback_staging_bytes,
+                                  cudaStream_t stream) const {
   const size_t slab_bytes = PooledDeviceBufferSize(max_leaves_);
   if (!pooled_ || readback_staging_device == nullptr || readback_staging_bytes < slab_bytes) {
     return false;
   }
   // cuda_threshold_ is the first view carved from the slab (see InitCUDAMemory)
-  LaunchCopyToMappedHost(readback_staging_device, cuda_threshold_.RawDataReadOnly(), slab_bytes, __FILE__, __LINE__);
+  LaunchCopyToMappedHost(readback_staging_device, cuda_threshold_.RawDataReadOnly(), slab_bytes,
+                         __FILE__, __LINE__, stream);
   return true;
 }
 
@@ -676,6 +678,9 @@ bool CUDATree::ReadCategoricalRecordOneCopy(cudaStream_t stream) {
   }
   CUDAVector<uint32_t>& staging = cat_arena_->readback;
   if (staging.Size() < total) {
+    if (cuda_stream_ != nullptr) {
+      CUDASUCCESS_OR_FATAL(cudaStreamSynchronize(cuda_stream_));
+    }
     staging.ResizeDiscard(std::max(total, 2 * staging.Size()));
   }
   LaunchPackCategoricalRecordKernel(staging.RawData(), words_bound, words_inner_bound);
@@ -686,7 +691,8 @@ bool CUDATree::ReadCategoricalRecordOneCopy(cudaStream_t stream) {
   }
   // legacy-stream copy: waits for the pack kernel on the (blocking) tree stream;
   // when using a non-blocking external stream, copy and sync on cuda_stream_ without touching stream 0
-  if (stream != nullptr && cuda_stream_ != nullptr) {
+  (void)stream;
+  if (cuda_stream_ != nullptr) {
     CopyFromCUDADeviceToHostAsync<uint32_t>(packed.data(), staging.RawData(), total, cuda_stream_, __FILE__, __LINE__);
     CUDASUCCESS_OR_FATAL(cudaStreamSynchronize(cuda_stream_));
   } else {

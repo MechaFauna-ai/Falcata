@@ -2555,9 +2555,11 @@ void CUDABestSplitFinder::LaunchAssignVecPayloadKernel(
     return;
   }
   const int num_blocks = static_cast<int>((len + NUM_THREADS_PER_BLOCK_BEST_SPLIT_FINDER - 1) / NUM_THREADS_PER_BLOCK_BEST_SPLIT_FINDER);
-  AssignVecPayloadKernel<<<num_blocks, NUM_THREADS_PER_BLOCK_BEST_SPLIT_FINDER>>>(
+  AssignVecPayloadKernel<<<num_blocks, NUM_THREADS_PER_BLOCK_BEST_SPLIT_FINDER, 0, exec_stream_>>>(
     cuda_split_infos, len, vec_num_targets_, payload_slab);
-  SynchronizeCUDADevice(__FILE__, __LINE__);
+  if (exec_stream_ == nullptr) {
+    SynchronizeCUDADevice(__FILE__, __LINE__);
+  }
 }
 
 }  // namespace Falcata

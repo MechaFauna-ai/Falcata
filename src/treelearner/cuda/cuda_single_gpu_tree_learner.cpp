@@ -2908,19 +2908,33 @@ void CUDASingleGPUTreeLearner::ApplyLevelBatched(CUDATree* tree,
     if (num_cat_splits > 0) {
       const size_t needed_real = static_cast<size_t>(num_cat_splits) * batch_cat_bitset_stride_;
       const size_t needed_inner = static_cast<size_t>(num_cat_splits) * batch_cat_bitset_inner_stride_;
+      const cudaStream_t exec_stream = multiclass_exec_stream();
       if (cuda_batch_cat_bitset_.Size() < needed_real) {
+        if (exec_stream != nullptr) {
+          SynchronizeCUDAStream(exec_stream, __FILE__, __LINE__);
+        }
         cuda_batch_cat_bitset_.Resize(needed_real);
         cuda_batch_cat_bitset_inner_.Resize(needed_inner);
       }
       if (cuda_batch_cat_infos_.Size() < static_cast<size_t>(num_cat_splits)) {
+        if (exec_stream != nullptr) {
+          SynchronizeCUDAStream(exec_stream, __FILE__, __LINE__);
+        }
         cuda_batch_cat_infos_.Resize(num_cat_splits);
         cuda_batch_cat_feats_.Resize(num_cat_splits);
         cuda_batch_cat_lens_.Resize(2 * static_cast<size_t>(num_cat_splits));
       }
-      CopyFromHostToCUDADevice<const CUDASplitInfo*>(cuda_batch_cat_infos_.RawData(),
-        host_batch_cat_infos_.data(), num_cat_splits, __FILE__, __LINE__);
-      CopyFromHostToCUDADevice<int>(cuda_batch_cat_feats_.RawData(),
-        host_batch_cat_feats_.data(), num_cat_splits, __FILE__, __LINE__);
+      if (exec_stream != nullptr) {
+        CopyFromHostToCUDADeviceAsync<const CUDASplitInfo*>(cuda_batch_cat_infos_.RawData(),
+          host_batch_cat_infos_.data(), num_cat_splits, exec_stream, __FILE__, __LINE__);
+        CopyFromHostToCUDADeviceAsync<int>(cuda_batch_cat_feats_.RawData(),
+          host_batch_cat_feats_.data(), num_cat_splits, exec_stream, __FILE__, __LINE__);
+      } else {
+        CopyFromHostToCUDADevice<const CUDASplitInfo*>(cuda_batch_cat_infos_.RawData(),
+          host_batch_cat_infos_.data(), num_cat_splits, __FILE__, __LINE__);
+        CopyFromHostToCUDADevice<int>(cuda_batch_cat_feats_.RawData(),
+          host_batch_cat_feats_.data(), num_cat_splits, __FILE__, __LINE__);
+      }
       if (FalcataDebug().dump) {
         // second checkpoint: validate the exact entries the bitset kernel is
         // about to consume (the sync-time check passed; a diff here pins the
@@ -2980,13 +2994,14 @@ void CUDASingleGPUTreeLearner::ApplyLevelBatched(CUDATree* tree,
         CUDASUCCESS_OR_FATAL(cudaEventCreateWithFlags(&cat_consumed_default_event_, cudaEventDisableTiming));
         CUDASUCCESS_OR_FATAL(cudaEventCreateWithFlags(&cat_consumed_tree_event_, cudaEventDisableTiming));
       }
-      // the bitset kernel (legacy stream) has consumed every candidate's
-      // per-leaf thresholds once this event completes
-      CUDASUCCESS_OR_FATAL(cudaEventRecord(cat_consumed_default_event_, nullptr));
+      // the bitset kernel has consumed every candidate's per-leaf thresholds once this event completes
+      CUDASUCCESS_OR_FATAL(cudaEventRecord(cat_consumed_default_event_, exec_stream));
     }
     if (num_cat_splits > 0) {
-      // the bitset kernel above (legacy stream) is ordered before SplitLevel's launches (blocking tree stream), and
-      // the next level's bitset kernel after them, so the slab and the lengths are read before they are rewritten
+      // ensure the tree stream observes the bitset slab written by BatchConstructCatBitsetsKernel
+      if (tree->tree_stream() != multiclass_exec_stream() && cat_consumed_default_event_ != nullptr) {
+        CUDASUCCESS_OR_FATAL(cudaStreamWaitEvent(tree->tree_stream(), cat_consumed_default_event_, 0));
+      }
       host_level_is_cat_.resize(host_tree_batch_splits_.size());
       for (size_t k = 0; k < host_tree_batch_splits_.size(); ++k) {
         host_level_is_cat_[k] = host_apply_split_inputs_[k].num_cat_threshold > 0 ? 1 : 0;
@@ -3094,14 +3109,15 @@ void CUDASingleGPUTreeLearner::PrefetchTreeReadback(const CUDATree* tree) {
   const size_t slab_bytes = CUDATree::PooledDeviceBufferSize(config_->num_leaves);
   const size_t counts_offset = (slab_bytes + 255) / 256 * 256;
   const size_t count_bytes = static_cast<size_t>(tree->num_leaves()) * sizeof(data_size_t);
+  const cudaStream_t exec_stream = multiclass_exec_stream();
   if (!EnsureReadbackStaging(counts_offset + count_bytes) ||
-      !tree->LaunchSlabReadback(readback_staging_device_, readback_staging_bytes_)) {
+      !tree->LaunchSlabReadback(readback_staging_device_, readback_staging_bytes_, exec_stream)) {
     return;
   }
   prefetched_tree_num_leaves_ = tree->num_leaves();
   if (nccl_communicator_ == nullptr) {
     LaunchCopyToMappedHost(static_cast<uint8_t*>(readback_staging_device_) + counts_offset,
-                           cuda_data_partition_->cuda_leaf_num_data(), count_bytes, __FILE__, __LINE__);
+                           cuda_data_partition_->cuda_leaf_num_data(), count_bytes, __FILE__, __LINE__, exec_stream);
     prefetched_tree_counts_ = true;
   }
 }
@@ -10294,8 +10310,16 @@ void CUDASingleGPUTreeLearner::RenewTreeOutputBreimanBinary(Tree* tree,
 Tree* CUDASingleGPUTreeLearner::FitByExistingTree(const Tree* old_tree, const score_t* gradients, const score_t* hessians) const {
   std::unique_ptr<CUDATree> cuda_tree(new CUDATree(old_tree));
   const int num_leaves = cuda_tree->num_leaves();
-  cuda_leaf_gradient_stat_buffer_.SetValue(0);
-  cuda_leaf_hessian_stat_buffer_.SetValue(0);
+  const cudaStream_t exec_stream = multiclass_exec_stream();
+  if (exec_stream != nullptr) {
+    SetCUDAMemoryAsync<double>(cuda_leaf_gradient_stat_buffer_.RawData(), 0,
+                               cuda_leaf_gradient_stat_buffer_.Size(), exec_stream, __FILE__, __LINE__);
+    SetCUDAMemoryAsync<double>(cuda_leaf_hessian_stat_buffer_.RawData(), 0,
+                               cuda_leaf_hessian_stat_buffer_.Size(), exec_stream, __FILE__, __LINE__);
+  } else {
+    cuda_leaf_gradient_stat_buffer_.SetValue(0);
+    cuda_leaf_hessian_stat_buffer_.SetValue(0);
+  }
   cuda_data_partition_->EnsureLevelPartitioned();  // cuda_plan key final_map_only: reads the leaf windows
   EnsureLeafMapMaterialized();
   // the device reduces the per-leaf gradient and hessian sums of the refit rows; the leaf outputs (L1,
@@ -10303,10 +10327,18 @@ Tree* CUDASingleGPUTreeLearner::FitByExistingTree(const Tree* old_tree, const sc
   LaunchReduceLeafStatKernel(gradients, hessians, num_leaves, refit_num_data_);
   std::vector<double> leaf_sum_grad(num_leaves);
   std::vector<double> leaf_sum_hess(num_leaves);
-  CopyFromCUDADeviceToHost<double>(leaf_sum_grad.data(), cuda_leaf_gradient_stat_buffer_.RawData(),
-                                   static_cast<size_t>(num_leaves), __FILE__, __LINE__);
-  CopyFromCUDADeviceToHost<double>(leaf_sum_hess.data(), cuda_leaf_hessian_stat_buffer_.RawData(),
-                                   static_cast<size_t>(num_leaves), __FILE__, __LINE__);
+  if (exec_stream != nullptr) {
+    CopyFromCUDADeviceToHostAsync<double>(leaf_sum_grad.data(), cuda_leaf_gradient_stat_buffer_.RawData(),
+                                          static_cast<size_t>(num_leaves), exec_stream, __FILE__, __LINE__);
+    CopyFromCUDADeviceToHostAsync<double>(leaf_sum_hess.data(), cuda_leaf_hessian_stat_buffer_.RawData(),
+                                          static_cast<size_t>(num_leaves), exec_stream, __FILE__, __LINE__);
+    SynchronizeCUDAStream(exec_stream, __FILE__, __LINE__);
+  } else {
+    CopyFromCUDADeviceToHost<double>(leaf_sum_grad.data(), cuda_leaf_gradient_stat_buffer_.RawData(),
+                                     static_cast<size_t>(num_leaves), __FILE__, __LINE__);
+    CopyFromCUDADeviceToHost<double>(leaf_sum_hess.data(), cuda_leaf_hessian_stat_buffer_.RawData(),
+                                     static_cast<size_t>(num_leaves), __FILE__, __LINE__);
+  }
   for (double& h : leaf_sum_hess) {
     h += kEpsilon;  // the CPU refit's hessian sums start at kEpsilon
   }
@@ -10663,12 +10695,23 @@ void CUDASingleGPUTreeLearner::RenewDiscretizedTreeLeaves(CUDATree* cuda_tree) {
     cuda_leaf_gradient_stat_buffer_.RawData(),
     cuda_leaf_hessian_stat_buffer_.RawData());
   LaunchCalcLeafValuesGivenGradStat(cuda_tree);
-  SynchronizeCUDADevice(__FILE__, __LINE__);
+  const cudaStream_t exec_stream = multiclass_stream_active_ ? multiclass_exec_stream_ : nullptr;
+  if (exec_stream != nullptr) {
+    SynchronizeCUDAStream(exec_stream, __FILE__, __LINE__);
+  } else {
+    SynchronizeCUDADevice(__FILE__, __LINE__);
+  }
   if (use_monotone_constraints_) {
     const int n_leaves = cuda_tree->num_leaves();
     std::vector<double> host_leaves(static_cast<size_t>(n_leaves), 0.0);
-    CopyFromCUDADeviceToHost<double>(host_leaves.data(), cuda_tree->cuda_leaf_value_ref(),
-                                     static_cast<size_t>(n_leaves), __FILE__, __LINE__);
+    if (exec_stream != nullptr) {
+      CopyFromCUDADeviceToHostAsync<double>(host_leaves.data(), cuda_tree->cuda_leaf_value_ref(),
+                                            static_cast<size_t>(n_leaves), exec_stream, __FILE__, __LINE__);
+      SynchronizeCUDAStream(exec_stream, __FILE__, __LINE__);
+    } else {
+      CopyFromCUDADeviceToHost<double>(host_leaves.data(), cuda_tree->cuda_leaf_value_ref(),
+                                       static_cast<size_t>(n_leaves), __FILE__, __LINE__);
+    }
     bool changed = false;
     for (int l = 0; l < n_leaves; ++l) {
       const double clamped = std::min(std::max(host_leaves[l], leaf_constraint_min_[l]), leaf_constraint_max_[l]);
@@ -10678,8 +10721,14 @@ void CUDASingleGPUTreeLearner::RenewDiscretizedTreeLeaves(CUDATree* cuda_tree) {
       }
     }
     if (changed) {
-      CopyFromHostToCUDADevice<double>(cuda_tree->cuda_leaf_value_ref(), host_leaves.data(),
-                                       static_cast<size_t>(n_leaves), __FILE__, __LINE__);
+      if (exec_stream != nullptr) {
+        CopyFromHostToCUDADeviceAsync<double>(cuda_tree->cuda_leaf_value_ref(), host_leaves.data(),
+                                              static_cast<size_t>(n_leaves), exec_stream, __FILE__, __LINE__);
+        SynchronizeCUDAStream(exec_stream, __FILE__, __LINE__);
+      } else {
+        CopyFromHostToCUDADevice<double>(cuda_tree->cuda_leaf_value_ref(), host_leaves.data(),
+                                         static_cast<size_t>(n_leaves), __FILE__, __LINE__);
+      }
     }
   }
 }

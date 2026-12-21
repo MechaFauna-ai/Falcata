@@ -247,13 +247,14 @@ void CUDASingleGPUTreeLearner::LaunchReduceLeafStatKernel(
   if (num_data <= 0) {
     return;  // no refit rows: every leaf sum stays 0
   }
+  const cudaStream_t stream = multiclass_stream_active_ ? multiclass_exec_stream_ : nullptr;
   const int num_block = (num_data + CUDA_SINGLE_GPU_TREE_LEARNER_BLOCK_SIZE - 1) / CUDA_SINGLE_GPU_TREE_LEARNER_BLOCK_SIZE;
   if (num_leaves <= 2048) {
-    ReduceLeafStatKernel_SharedMemory<<<num_block, CUDA_SINGLE_GPU_TREE_LEARNER_BLOCK_SIZE, 2 * num_leaves * sizeof(double)>>>(
+    ReduceLeafStatKernel_SharedMemory<<<num_block, CUDA_SINGLE_GPU_TREE_LEARNER_BLOCK_SIZE, 2 * num_leaves * sizeof(double), stream>>>(
       gradients, hessians, num_leaves, num_data, cuda_data_partition_->cuda_data_index_to_leaf_index(),
       cuda_leaf_gradient_stat_buffer_.RawData(), cuda_leaf_hessian_stat_buffer_.RawData());
   } else {
-    ReduceLeafStatKernel_GlobalMemory<<<num_block, CUDA_SINGLE_GPU_TREE_LEARNER_BLOCK_SIZE>>>(
+    ReduceLeafStatKernel_GlobalMemory<<<num_block, CUDA_SINGLE_GPU_TREE_LEARNER_BLOCK_SIZE, 0, stream>>>(
       gradients, hessians, num_leaves, num_data, cuda_data_partition_->cuda_data_index_to_leaf_index(),
       cuda_leaf_gradient_stat_buffer_.RawData(), cuda_leaf_hessian_stat_buffer_.RawData());
   }
@@ -511,9 +512,10 @@ __global__ void RenewLeafOutputKernel(const int num_leaves, const double* leaf_g
 }
 
 void CUDASingleGPUTreeLearner::LaunchCalcLeafValuesGivenGradStat(CUDATree* cuda_tree) {
+  const cudaStream_t stream = multiclass_stream_active_ ? multiclass_exec_stream_ : nullptr;
   const int num_block = (cuda_tree->num_leaves() + CUDA_SINGLE_GPU_TREE_LEARNER_BLOCK_SIZE - 1) /
                         CUDA_SINGLE_GPU_TREE_LEARNER_BLOCK_SIZE;
-  RenewLeafOutputKernel<<<num_block, CUDA_SINGLE_GPU_TREE_LEARNER_BLOCK_SIZE>>>(
+  RenewLeafOutputKernel<<<num_block, CUDA_SINGLE_GPU_TREE_LEARNER_BLOCK_SIZE, 0, stream>>>(
     cuda_tree->num_leaves(), cuda_leaf_gradient_stat_buffer_.RawData(), cuda_leaf_hessian_stat_buffer_.RawData(),
     config_->lambda_l1, config_->lambda_l2, config_->max_delta_step, cuda_tree->cuda_leaf_value_ref());
 }

@@ -546,7 +546,8 @@ class CUDATree : public Tree {
    *  for a pooled tree's slab into readback_staging_device (the device alias of a mapped pinned buffer of
    *  readback_staging_bytes bytes) on the default stream; false, with nothing launched, if the tree is not pooled
    *  or the buffer is too small */
-  bool LaunchSlabReadback(void* readback_staging_device, size_t readback_staging_bytes) const;
+  bool LaunchSlabReadback(void* readback_staging_device, size_t readback_staging_bytes,
+                          cudaStream_t stream = nullptr) const;
 
   /*! \brief Whole-tree end only: one ordinary kernel on stream, outside growth capture,
    *  copies ToHost's active field prefixes at the original full-L staging offsets,

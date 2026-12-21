@@ -176,10 +176,16 @@ class CUDABestSplitFinder {
     CHECK_GT(count, 0);
     CHECK_LE(count, max_num_categories_in_split_);
     inner_bins->resize(static_cast<size_t>(count));
-    CopyFromCUDADeviceToHost<uint32_t>(inner_bins->data(),
-      cuda_cat_threshold_leaf_.RawDataReadOnly() +
-        static_cast<size_t>(leaf_index) * static_cast<size_t>(max_num_categories_in_split_),
-      static_cast<size_t>(count), __FILE__, __LINE__);
+    const uint32_t* src = cuda_cat_threshold_leaf_.RawDataReadOnly() +
+      static_cast<size_t>(leaf_index) * static_cast<size_t>(max_num_categories_in_split_);
+    if (exec_stream_ != nullptr) {
+      CopyFromCUDADeviceToHostAsync<uint32_t>(inner_bins->data(), src,
+        static_cast<size_t>(count), exec_stream_, __FILE__, __LINE__);
+      SynchronizeCUDAStream(exec_stream_, __FILE__, __LINE__);
+    } else {
+      CopyFromCUDADeviceToHost<uint32_t>(inner_bins->data(), src,
+        static_cast<size_t>(count), __FILE__, __LINE__);
+    }
   }
 
   /*! \brief vector-leaf mode: synchronous D2H snapshot of the per-leaf best-split
@@ -193,8 +199,14 @@ class CUDABestSplitFinder {
       static_cast<size_t>(kNumVecPayloadFields) * static_cast<size_t>(vec_num_targets_);
     CHECK_LE(count, cuda_vec_payload_leaf_.Size());
     out->resize(count);
-    CopyFromCUDADeviceToHost<double>(out->data(),
-      cuda_vec_payload_leaf_.RawDataReadOnly(), count, __FILE__, __LINE__);
+    if (exec_stream_ != nullptr) {
+      CopyFromCUDADeviceToHostAsync<double>(out->data(),
+        cuda_vec_payload_leaf_.RawDataReadOnly(), count, exec_stream_, __FILE__, __LINE__);
+      SynchronizeCUDAStream(exec_stream_, __FILE__, __LINE__);
+    } else {
+      CopyFromCUDADeviceToHost<double>(out->data(),
+        cuda_vec_payload_leaf_.RawDataReadOnly(), count, __FILE__, __LINE__);
+    }
   }
 
   // host-side penalty (feature_contri) for the given inner feature index
