@@ -2855,7 +2855,6 @@ void SerialTreeLearner::TrainEraSplit(Tree* tree) {
   const double min_sum_hess = config_->min_sum_hessian_in_leaf;
   const data_size_t min_data_in_leaf = config_->min_data_in_leaf;
   const double min_gain = config_->min_gain_to_split;
-  const int num_threads = std::max(1, share_state_->num_threads);
 
   const bool has_monotone = !config_->monotone_constraints.empty();
   struct CpuEraLeaf {
@@ -2928,8 +2927,9 @@ void SerialTreeLearner::TrainEraSplit(Tree* tree) {
     const double leaf_cmin = lf.constraint_min;
     const double leaf_cmax = lf.constraint_max;
     const double node_gain = (node_c > 0) ? EraLeafGainGivenOutput(node_g, node_h, l1, l2, parent_out) : 0.0;
+    const int omp_threads = std::max(1, share_state_->num_threads);
 
-#pragma omp parallel for num_threads(num_threads) schedule(dynamic, 1)
+#pragma omp parallel for num_threads(omp_threads) schedule(dynamic, 1)
     for (int fi = 0; fi < num_eval; ++fi) {
       const int f = eval_feats[static_cast<size_t>(fi)];
       const BinMapper* bm = train_data_->FeatureBinMapper(f);
