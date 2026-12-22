@@ -1137,13 +1137,18 @@ void Booster::SaveModelToFile(int start_iteration, int num_iteration, int featur
 void Booster::LoadModelFromString(const char* model_str) {
   InvalidateDevicePredictor();
   size_t len = std::strlen(model_str);
-  const bool is_composite_text =
-      (len >= 10 && std::memcmp(model_str, "composite\n", 10) == 0) ||
-      (len >= 11 && std::memcmp(model_str, "composite\r\n", 11) == 0);
+  const bool is_composite_text = (len >= 10 && std::memcmp(model_str, "composite\n", 10) == 0);
   if (is_composite_text) {
-    boosting_.reset(new CompositeBoosting());
-  } else if (boosting_ == nullptr || boosting_->IsComposite()) {
-    boosting_.reset(new GBDT());
+    std::unique_ptr<Boosting> tmp(new CompositeBoosting());
+    tmp->LoadModelFromString(model_str, len);
+    boosting_ = std::move(tmp);
+    return;
+  }
+  if (boosting_ == nullptr || boosting_->IsComposite()) {
+    std::unique_ptr<Boosting> tmp(new GBDT());
+    tmp->LoadModelFromString(model_str, len);
+    boosting_ = std::move(tmp);
+    return;
   }
   boosting_->LoadModelFromString(model_str, len);
 }
@@ -1169,9 +1174,16 @@ std::string Booster::SaveModelToBinary(int start_iteration, int num_iteration,
 void Booster::LoadModelFromBinary(const char* buffer, size_t len) {
   InvalidateDevicePredictor();
   if (len >= 4 && std::memcmp(buffer, CompositeBoosting::kBinaryMagic, 4) == 0) {
-    boosting_.reset(new CompositeBoosting());
-  } else if (boosting_ == nullptr || boosting_->IsComposite()) {
-    boosting_.reset(new GBDT());
+    std::unique_ptr<Boosting> tmp(new CompositeBoosting());
+    tmp->LoadModelFromBinary(buffer, len);
+    boosting_ = std::move(tmp);
+    return;
+  }
+  if (boosting_ == nullptr || boosting_->IsComposite()) {
+    std::unique_ptr<Boosting> tmp(new GBDT());
+    tmp->LoadModelFromBinary(buffer, len);
+    boosting_ = std::move(tmp);
+    return;
   }
   boosting_->LoadModelFromBinary(buffer, len);
 }
@@ -1255,13 +1267,21 @@ double Booster::LowerBoundValue() const {
 
 double Booster::GetLeafValue(int tree_idx, int leaf_idx) const {
   SHARED_LOCK(mutex_)
-  return dynamic_cast<GBDTBase*>(boosting_.get())->GetLeafValue(tree_idx, leaf_idx);
+  const auto* gbdt = dynamic_cast<const GBDTBase*>(boosting_.get());
+  if (gbdt == nullptr) {
+    Log::Fatal("FLC_BoosterGetLeafValue is not supported on CompositeBoosting");
+  }
+  return gbdt->GetLeafValue(tree_idx, leaf_idx);
 }
 
 void Booster::SetLeafValue(int tree_idx, int leaf_idx, double val) {
   UNIQUE_LOCK(mutex_)
   InvalidateDevicePredictor();
-  dynamic_cast<GBDTBase*>(boosting_.get())->SetLeafValue(tree_idx, leaf_idx, val);
+  auto* gbdt = dynamic_cast<GBDTBase*>(boosting_.get());
+  if (gbdt == nullptr) {
+    Log::Fatal("FLC_BoosterSetLeafValue is not supported on CompositeBoosting");
+  }
+  gbdt->SetLeafValue(tree_idx, leaf_idx, val);
 }
 
 void Booster::ShuffleModels(int start_iter, int end_iter) {
@@ -4797,16 +4817,19 @@ int FLC_BoosterCreateCompositeAdditive(BoosterHandle primary_handle,
   CHECK_NOTNULL(secondary_handle);
   CHECK_NOTNULL(out_handle);
   *out_handle = nullptr;
+  std::unique_ptr<Falcata::Booster> primary_snap;
   const Falcata::GBDT* primary_gbdt = nullptr;
   if (primary_handle != nullptr) {
     const auto* pb = reinterpret_cast<const Falcata::Booster*>(primary_handle);
-    primary_gbdt = dynamic_cast<const Falcata::GBDT*>(pb->GetBoosting());
+    primary_snap = pb->Clone(0, -1);
+    primary_gbdt = dynamic_cast<const Falcata::GBDT*>(primary_snap->GetBoosting());
     if (primary_gbdt == nullptr) {
       Log::Fatal("FLC_BoosterCreateCompositeAdditive: primary_handle must wrap a GBDT Booster");
     }
   }
   const auto* sb = reinterpret_cast<const Falcata::Booster*>(secondary_handle);
-  const Falcata::GBDT* secondary_gbdt = dynamic_cast<const Falcata::GBDT*>(sb->GetBoosting());
+  std::unique_ptr<Falcata::Booster> secondary_snap = sb->Clone(0, -1);
+  const Falcata::GBDT* secondary_gbdt = dynamic_cast<const Falcata::GBDT*>(secondary_snap->GetBoosting());
   if (secondary_gbdt == nullptr) {
     Log::Fatal("FLC_BoosterCreateCompositeAdditive: secondary_handle must wrap a GBDT Booster");
   }
@@ -4843,8 +4866,10 @@ int FLC_BoosterCreateCompositeL2Stack(BoosterHandle l1_strided_handle,
   if (num_top_cols > 0) CHECK_NOTNULL(top_col_indices);
   const auto* l1_b = reinterpret_cast<const Falcata::Booster*>(l1_strided_handle);
   const auto* l2_b = reinterpret_cast<const Falcata::Booster*>(l2_residual_handle);
-  const Falcata::GBDT* l1_gbdt = dynamic_cast<const Falcata::GBDT*>(l1_b->GetBoosting());
-  const Falcata::GBDT* l2_gbdt = dynamic_cast<const Falcata::GBDT*>(l2_b->GetBoosting());
+  std::unique_ptr<Falcata::Booster> l1_snap = l1_b->Clone(0, -1);
+  std::unique_ptr<Falcata::Booster> l2_snap = l2_b->Clone(0, -1);
+  const Falcata::GBDT* l1_gbdt = dynamic_cast<const Falcata::GBDT*>(l1_snap->GetBoosting());
+  const Falcata::GBDT* l2_gbdt = dynamic_cast<const Falcata::GBDT*>(l2_snap->GetBoosting());
   if (l1_gbdt == nullptr || l2_gbdt == nullptr) {
     Log::Fatal("FLC_BoosterCreateCompositeL2Stack: l1_strided_handle and l2_residual_handle must wrap GBDT Boosters");
   }

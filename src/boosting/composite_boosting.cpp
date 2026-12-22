@@ -10,8 +10,10 @@
 #include <Falcata/utils/log.h>
 
 #include <algorithm>
+#include <cerrno>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <iomanip>
 #include <limits>
@@ -19,6 +21,7 @@
 #include <sstream>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -28,9 +31,51 @@ namespace Falcata {
 
 namespace {
 
+bool ParseStrictDouble(const std::string& s, double* out) {
+  if (s.empty()) return false;
+  char* endp = nullptr;
+  errno = 0;
+  const double v = std::strtod(s.c_str(), &endp);
+  if (endp == s.c_str() || *endp != '\0' || errno == ERANGE) {
+    return false;
+  }
+  *out = v;
+  return true;
+}
+
+bool ParseStrictInt32(const std::string& s, int32_t* out) {
+  if (s.empty()) return false;
+  char* endp = nullptr;
+  errno = 0;
+  const long long v = std::strtoll(s.c_str(), &endp, 10);  // NOLINT(runtime/int)
+  if (endp == s.c_str() || *endp != '\0' || errno == ERANGE ||
+      v < std::numeric_limits<int32_t>::min() || v > std::numeric_limits<int32_t>::max()) {
+    return false;
+  }
+  *out = static_cast<int32_t>(v);
+  return true;
+}
+
+bool ParseStrictUint64(const std::string& s, uint64_t* out) {
+  if (s.empty() || s[0] == '-') return false;
+  char* endp = nullptr;
+  errno = 0;
+  const unsigned long long v = std::strtoull(s.c_str(), &endp, 10);  // NOLINT(runtime/int)
+  if (endp == s.c_str() || *endp != '\0' || errno == ERANGE) {
+    return false;
+  }
+  *out = static_cast<uint64_t>(v);
+  return true;
+}
+
 std::string NormalizeObjectiveString(const std::string& raw, int num_class) {
   if (raw.empty()) {
     return raw;
+  }
+  for (char c : raw) {
+    if (c == '\n' || c == '\r' || c == '\0') {
+      Log::Fatal("CompositeBoosting: objective string must not contain control characters");
+    }
   }
   auto toks = Common::Split(raw.c_str(), ' ');
   if (toks.empty()) {
@@ -38,23 +83,45 @@ std::string NormalizeObjectiveString(const std::string& raw, int num_class) {
   }
   const std::string& head = toks[0];
   std::string mapped = head;
-  if (head == "l2" || head == "mean_squared_error" || head == "mse" || head == "l2_root" || head == "rmse") {
+  if (head == "l2" || head == "mean_squared_error" || head == "mse" || head == "l2_root" ||
+      head == "rmse" || head == "regression_l2") {
     mapped = "regression";
   } else if (head == "l1" || head == "mean_absolute_error" || head == "mae") {
     mapped = "regression_l1";
   } else if (head == "binary_logloss") {
     mapped = "binary";
-  } else if (head == "softmax" || head == "multiclassova") {
-    mapped = (head == "softmax") ? "multiclass" : head;
+  } else if (head == "softmax") {
+    mapped = "multiclass";
+  } else if (head == "ovr" || head == "ova" || head == "one_vs_all" || head == "multiclassova") {
+    mapped = "multiclassova";
+  } else if (head == "xentropy" || head == "cross_entropy") {
+    mapped = "cross_entropy";
+  } else if (head == "xentlambda" || head == "cross_entropy_lambda") {
+    mapped = "cross_entropy_lambda";
   }
   bool has_sigmoid = false;
   bool has_num_class = false;
   std::string out = mapped;
   for (size_t i = 1; i < toks.size(); ++i) {
-    if (toks[i].rfind("sigmoid:", 0) == 0) has_sigmoid = true;
-    if (toks[i].rfind("num_class:", 0) == 0) has_num_class = true;
+    const std::string& tk = toks[i];
+    if (tk.find('=') != std::string::npos) {
+      Log::Fatal("CompositeBoosting: invalid objective parameter token '%s' (use 'key:value' syntax)", tk.c_str());
+    }
+    if (tk.rfind("sigmoid:", 0) == 0) {
+      double sig = 0.0;
+      if (!ParseStrictDouble(tk.substr(8), &sig) || !std::isfinite(sig) || !(sig > 0.0)) {
+        Log::Fatal("CompositeBoosting: invalid sigmoid value in objective '%s'", raw.c_str());
+      }
+      has_sigmoid = true;
+    } else if (tk.rfind("num_class:", 0) == 0) {
+      int32_t nc = 0;
+      if (!ParseStrictInt32(tk.substr(10), &nc) || nc <= 0) {
+        Log::Fatal("CompositeBoosting: invalid num_class value in objective '%s'", raw.c_str());
+      }
+      has_num_class = true;
+    }
     out += ' ';
-    out += toks[i];
+    out += tk;
   }
   if ((mapped == "binary" || mapped == "multiclassova") && !has_sigmoid) {
     out += " sigmoid:1";
@@ -150,18 +217,22 @@ void CompositeBoosting::ValidateState() const {
       Log::Fatal("CompositeBoosting (additive): secondary expects %d raw features, got %d",
                  secondary_->ExpectedInputNumFeatures(), num_raw_features_);
     }
-    if (secondary_->NumberOfClasses() != num_class_) {
-      Log::Fatal("CompositeBoosting (additive): secondary num_class (%d) != %d",
-                 secondary_->NumberOfClasses(), num_class_);
+    if (secondary_->NumberOfClasses() != num_class_ ||
+        secondary_->NumModelPerIteration() != num_class_ ||
+        secondary_->LeafValueDim() != 1) {
+      Log::Fatal("CompositeBoosting (additive): secondary output layout mismatch (num_class=%d, tpi=%d, leaf_dim=%d)",
+                 secondary_->NumberOfClasses(), secondary_->NumModelPerIteration(), secondary_->LeafValueDim());
     }
     if (primary_ != nullptr) {
       if (primary_->ExpectedInputNumFeatures() != num_raw_features_) {
         Log::Fatal("CompositeBoosting (additive): primary expects %d raw features, got %d",
                    primary_->ExpectedInputNumFeatures(), num_raw_features_);
       }
-      if (primary_->NumberOfClasses() != num_class_) {
-        Log::Fatal("CompositeBoosting (additive): primary num_class (%d) != %d",
-                   primary_->NumberOfClasses(), num_class_);
+      if (primary_->NumberOfClasses() != num_class_ ||
+          primary_->NumModelPerIteration() != num_class_ ||
+          primary_->LeafValueDim() != 1) {
+        Log::Fatal("CompositeBoosting (additive): primary output layout mismatch (num_class=%d, tpi=%d, leaf_dim=%d)",
+                   primary_->NumberOfClasses(), primary_->NumModelPerIteration(), primary_->LeafValueDim());
       }
     }
   } else if (kind_ == CompositeKind::kL2ResidualStack) {
@@ -279,45 +350,6 @@ std::unique_ptr<CompositeBoosting> CompositeBoosting::CreateL2Stack(
   return comp;
 }
 
-void CompositeBoosting::AssembleL2Row(const double* fam_scaled,
-                                      int k_families,
-                                      double z_l1,
-                                      const double* raw_row,
-                                      const std::vector<int32_t>& top_col_indices,
-                                      double* out_meta_row) {
-  double f_min = fam_scaled[0];
-  double f_max = fam_scaled[0];
-  double f_sum = 0.0;
-  for (int j = 0; j < k_families; ++j) {
-    const double v = fam_scaled[j];
-    if (v < f_min) f_min = v;
-    if (v > f_max) f_max = v;
-    f_sum += v;
-  }
-  const double f_mean = f_sum / static_cast<double>(k_families);
-  double sq_sum = 0.0;
-  for (int j = 0; j < k_families; ++j) {
-    const double d = fam_scaled[j] - f_mean;
-    sq_sum += d * d;
-  }
-  const double f_std = std::sqrt(std::max(0.0, sq_sum / static_cast<double>(k_families)));
-  const double f_spread = f_max - f_min;
-
-  // Match DiverseEnsemble._assemble_l2_matrix exact float32 feature quantization and column order.
-  out_meta_row[0] = static_cast<double>(static_cast<float>(z_l1));
-  out_meta_row[1] = static_cast<double>(static_cast<float>(f_std));
-  out_meta_row[2] = static_cast<double>(static_cast<float>(f_min));
-  out_meta_row[3] = static_cast<double>(static_cast<float>(f_max));
-  out_meta_row[4] = static_cast<double>(static_cast<float>(f_spread));
-  for (int j = 0; j < k_families; ++j) {
-    out_meta_row[5 + j] = static_cast<double>(static_cast<float>(fam_scaled[j]));
-  }
-  const size_t base = static_cast<size_t>(5 + k_families);
-  for (size_t i = 0; i < top_col_indices.size(); ++i) {
-    out_meta_row[base + i] = static_cast<double>(static_cast<float>(raw_row[top_col_indices[i]]));
-  }
-}
-
 void CompositeBoosting::EvalGBDTOnRawBatch(const GBDT& sub,
                                            const double* const* raw_rows,
                                            int num_rows,
@@ -327,18 +359,20 @@ void CompositeBoosting::EvalGBDTOnRawBatch(const GBDT& sub,
     return;
   }
   const PredictRange full_range = sub.ResolvePredictRange(0, -1, false);
-  const PredictionEarlyStopInstance no_es =
+  static const PredictionEarlyStopInstance kNoEs =
       CreatePredictionEarlyStopInstance("none", PredictionEarlyStopConfig());
   const EmbeddedCatCTRPool* ctr = sub.GetCatCTRPool();
   const EmbeddedFeaturePool* fp = sub.GetFeaturePool();
   const EmbeddedObliquePool* ob = sub.GetObliquePool();
   if (ctr == nullptr && fp == nullptr && ob == nullptr) {
-    sub.PredictDenseBatchInRange(raw_rows, num_rows, out_raw, /*is_raw_score=*/true, &no_es, full_range);
+    sub.PredictDenseBatchInRange(raw_rows, num_rows, out_raw, /*is_raw_score=*/true, &kNoEs, full_range);
     return;
   }
   const int aug_width = sub.MaxFeatureIdx() + 1;
-  std::vector<double> aug_buf(static_cast<size_t>(num_rows) * static_cast<size_t>(aug_width));
-  std::vector<const double*> aug_ptrs(static_cast<size_t>(num_rows));
+  thread_local std::vector<double> aug_buf;
+  thread_local std::vector<const double*> aug_ptrs;
+  aug_buf.resize(static_cast<size_t>(num_rows) * static_cast<size_t>(aug_width));
+  aug_ptrs.resize(static_cast<size_t>(num_rows));
   for (int r = 0; r < num_rows; ++r) {
     double* dst = aug_buf.data() + static_cast<size_t>(r) * static_cast<size_t>(aug_width);
     std::memcpy(dst, raw_rows[r], static_cast<size_t>(num_raw_features) * sizeof(double));
@@ -353,7 +387,7 @@ void CompositeBoosting::EvalGBDTOnRawBatch(const GBDT& sub,
     }
     aug_ptrs[static_cast<size_t>(r)] = dst;
   }
-  sub.PredictDenseBatchInRange(aug_ptrs.data(), num_rows, out_raw, /*is_raw_score=*/true, &no_es, full_range);
+  sub.PredictDenseBatchInRange(aug_ptrs.data(), num_rows, out_raw, /*is_raw_score=*/true, &kNoEs, full_range);
 }
 
 // ---- Unsupported training methods ----
@@ -394,7 +428,7 @@ void CompositeBoosting::RollbackOneIter() {
   Log::Fatal("RollbackOneIter is not supported on CompositeBoosting");
 }
 int CompositeBoosting::GetCurrentIteration() const {
-  return NumberOfTotalModel();
+  return 1;
 }
 std::vector<double> CompositeBoosting::GetEvalAt(int) const {
   Log::Fatal("GetEvalAt is not supported on CompositeBoosting");
@@ -433,14 +467,15 @@ Boosting::PredictRange CompositeBoosting::ResolvePredictRange(int start_iteratio
   if (is_pred_contrib) {
     Log::Fatal("PredictContrib is not supported on CompositeBoosting");
   }
-  if (start_iteration > 0 || num_iteration > 0) {
+  const int cur_iter = GetCurrentIteration();
+  if (start_iteration > 0 || (num_iteration > 0 && num_iteration != cur_iter)) {
     Log::Fatal("CompositeBoosting does not support partial iteration slicing (start_iteration=%d, num_iteration=%d); "
                "predict the full composite model with start_iteration=0, num_iteration=-1.",
                start_iteration, num_iteration);
   }
   PredictRange r;
   r.start_iteration = 0;
-  r.num_iteration = NumberOfTotalModel();
+  r.num_iteration = cur_iter;
   return r;
 }
 
@@ -452,8 +487,7 @@ int CompositeBoosting::NumPredictOneRow(int start_iteration, int num_iteration,
   if (is_pred_contrib) {
     Log::Fatal("PredictContrib is not supported on CompositeBoosting");
   }
-  (void)start_iteration;
-  (void)num_iteration;
+  (void)ResolvePredictRange(start_iteration, num_iteration, false);
   return num_class_;
 }
 
@@ -480,7 +514,8 @@ void CompositeBoosting::PredictDenseBatchInRange(const double* const* rows,
   const int C = num_class_;
 
   if (kind_ == CompositeKind::kAdditiveResidual) {
-    std::vector<double> sec_buf(static_cast<size_t>(std::min(num_rows, kChunk)) * static_cast<size_t>(C));
+    thread_local std::vector<double> sec_buf;
+    sec_buf.resize(static_cast<size_t>(std::min(num_rows, kChunk)) * static_cast<size_t>(C));
     for (int base = 0; base < num_rows; base += kChunk) {
       const int nr = std::min(kChunk, num_rows - base);
       double* out_chunk = output + static_cast<size_t>(base) * static_cast<size_t>(C);
@@ -511,27 +546,25 @@ void CompositeBoosting::PredictDenseBatchInRange(const double* const* rows,
     const int K = static_cast<int>(l2_weights_.size());
     const int l2_width = 5 + K + static_cast<int>(l2_top_col_indices_.size());
     const int chunk_cap = std::min(num_rows, kChunk);
-    std::vector<double> fam_buf(static_cast<size_t>(chunk_cap) * static_cast<size_t>(K));
-    std::vector<double> z_l1_buf(static_cast<size_t>(chunk_cap));
-    std::vector<double> meta_buf(static_cast<size_t>(chunk_cap) * static_cast<size_t>(l2_width));
-    std::vector<const double*> meta_ptrs(static_cast<size_t>(chunk_cap));
-    std::vector<double> delta_buf(static_cast<size_t>(chunk_cap));
-    std::vector<double> fam_scaled(static_cast<size_t>(K));
+    thread_local std::vector<double> fam_buf;
+    thread_local std::vector<double> z_l1_buf;
+    thread_local std::vector<double> meta_buf;
+    thread_local std::vector<const double*> meta_ptrs;
+    thread_local std::vector<double> delta_buf;
+    fam_buf.resize(static_cast<size_t>(chunk_cap) * static_cast<size_t>(K));
+    z_l1_buf.resize(static_cast<size_t>(chunk_cap));
+    meta_buf.resize(static_cast<size_t>(chunk_cap) * static_cast<size_t>(l2_width));
+    meta_ptrs.resize(static_cast<size_t>(chunk_cap));
+    delta_buf.resize(static_cast<size_t>(chunk_cap));
 
     for (int base = 0; base < num_rows; base += kChunk) {
       const int nr = std::min(kChunk, num_rows - base);
       EvalGBDTOnRawBatch(*primary_, rows + base, nr, num_raw_features_, fam_buf.data());
       for (int r = 0; r < nr; ++r) {
         const double* fraw = fam_buf.data() + static_cast<size_t>(r) * static_cast<size_t>(K);
-        double z_l1 = l2_intercept_;
-        for (int j = 0; j < K; ++j) {
-          const double fs = (sig_scale_ != 1.0) ? (fraw[j] * sig_scale_) : fraw[j];
-          fam_scaled[static_cast<size_t>(j)] = fs;
-          z_l1 += fs * l2_weights_[static_cast<size_t>(j)];
-        }
-        z_l1_buf[static_cast<size_t>(r)] = z_l1;
         double* mrow = meta_buf.data() + static_cast<size_t>(r) * static_cast<size_t>(l2_width);
-        AssembleL2Row(fam_scaled.data(), K, z_l1, rows[base + r], l2_top_col_indices_, mrow);
+        z_l1_buf[static_cast<size_t>(r)] = ComputeL2Row<double, double>(
+            fraw, l2_weights_.data(), K, l2_intercept_, sig_scale_, rows[base + r], l2_top_col_indices_, mrow);
         meta_ptrs[static_cast<size_t>(r)] = mrow;
       }
       EvalGBDTOnRawBatch(*secondary_, meta_ptrs.data(), nr, l2_width, delta_buf.data());
@@ -678,45 +711,115 @@ Boosting::OutputConversion CompositeBoosting::DescribeOutputConversion(const Pre
 }
 
 std::vector<double> CompositeBoosting::FeatureImportance(int num_iteration, int importance_type) const {
+  (void)ResolvePredictRange(0, num_iteration, false);
   std::vector<double> out(static_cast<size_t>(num_raw_features_), 0.0);
   if (primary_ != nullptr) {
-    const auto imp = primary_->FeatureImportance(num_iteration, importance_type);
+    const auto imp = primary_->FeatureImportance(-1, importance_type);
     const size_t n = std::min(out.size(), imp.size());
     for (size_t i = 0; i < n; ++i) out[i] += imp[i];
   }
-  if (kind_ == CompositeKind::kAdditiveResidual && secondary_ != nullptr) {
-    const auto imp = secondary_->FeatureImportance(num_iteration, importance_type);
-    const size_t n = std::min(out.size(), imp.size());
-    for (size_t i = 0; i < n; ++i) out[i] += imp[i];
+  if (secondary_ != nullptr) {
+    const auto imp = secondary_->FeatureImportance(-1, importance_type);
+    if (kind_ == CompositeKind::kAdditiveResidual) {
+      const size_t n = std::min(out.size(), imp.size());
+      for (size_t i = 0; i < n; ++i) out[i] += imp[i];
+    } else {
+      const size_t pass_base = static_cast<size_t>(5) + l2_weights_.size();
+      for (size_t i = 0; i < l2_top_col_indices_.size(); ++i) {
+        const size_t l2_idx = pass_base + i;
+        const int32_t raw_col = l2_top_col_indices_[i];
+        if (l2_idx < imp.size() && raw_col >= 0 && static_cast<size_t>(raw_col) < out.size()) {
+          out[static_cast<size_t>(raw_col)] += imp[l2_idx];
+        }
+      }
+    }
   }
   return out;
 }
 
 double CompositeBoosting::GetUpperBoundValue() const {
-  double v = (primary_ != nullptr) ? primary_->GetUpperBoundValue() : fallback_intercept_;
-  if (secondary_ != nullptr) {
-    double s = secondary_->GetUpperBoundValue();
-    if (kind_ == CompositeKind::kAdditiveResidual && has_clip_bounds_) {
-      s = std::min(clip_hi_, std::max(clip_lo_, s));
+  const double kInf = std::numeric_limits<double>::infinity();
+  if (kind_ == CompositeKind::kAdditiveResidual) {
+    double p_hi = fallback_intercept_;
+    if (primary_ != nullptr) {
+      p_hi = primary_->IsLinear() ? kInf : primary_->GetUpperBoundValue();
     }
-    v += s;
+    double s_hi = 0.0;
+    if (secondary_ != nullptr) {
+      if (has_clip_bounds_) {
+        s_hi = secondary_->IsLinear() ? clip_hi_ : std::min(clip_hi_, std::max(clip_lo_, secondary_->GetUpperBoundValue()));
+      } else {
+        s_hi = secondary_->IsLinear() ? kInf : secondary_->GetUpperBoundValue();
+      }
+    }
+    return p_hi + s_hi;
   }
-  return v;
+  // kL2ResidualStack: exact per-family interval arithmetic over L1 strided trees + L2 residual.
+  if (primary_->IsLinear() || secondary_->IsLinear()) {
+    return kInf;
+  }
+  const int K = static_cast<int>(l2_weights_.size());
+  std::vector<double> fam_lo(static_cast<size_t>(K), 0.0);
+  std::vector<double> fam_hi(static_cast<size_t>(K), 0.0);
+  const auto view = primary_->TreesInRange(primary_->ResolvePredictRange(0, -1, false));
+  for (size_t idx = 0; idx < view.trees.size(); ++idx) {
+    const size_t j = idx % static_cast<size_t>(K);
+    fam_lo[j] += view.trees[idx]->GetLowerBoundValue();
+    fam_hi[j] += view.trees[idx]->GetUpperBoundValue();
+  }
+  double dot_hi = 0.0;
+  for (int j = 0; j < K; ++j) {
+    const double w = l2_weights_[static_cast<size_t>(j)];
+    dot_hi += (w >= 0.0) ? (w * sig_scale_ * fam_hi[static_cast<size_t>(j)])
+                         : (w * sig_scale_ * fam_lo[static_cast<size_t>(j)]);
+  }
+  const double z_hi = dot_hi + l2_intercept_;
+  const double base_hi = (sig_scale_ != 1.0) ? (z_hi / sig_scale_) : z_hi;
+  return base_hi + secondary_->GetUpperBoundValue();
 }
 
 double CompositeBoosting::GetLowerBoundValue() const {
-  double v = (primary_ != nullptr) ? primary_->GetLowerBoundValue() : fallback_intercept_;
-  if (secondary_ != nullptr) {
-    double s = secondary_->GetLowerBoundValue();
-    if (kind_ == CompositeKind::kAdditiveResidual && has_clip_bounds_) {
-      s = std::min(clip_hi_, std::max(clip_lo_, s));
+  const double kNegInf = -std::numeric_limits<double>::infinity();
+  if (kind_ == CompositeKind::kAdditiveResidual) {
+    double p_lo = fallback_intercept_;
+    if (primary_ != nullptr) {
+      p_lo = primary_->IsLinear() ? kNegInf : primary_->GetLowerBoundValue();
     }
-    v += s;
+    double s_lo = 0.0;
+    if (secondary_ != nullptr) {
+      if (has_clip_bounds_) {
+        s_lo = secondary_->IsLinear() ? clip_lo_ : std::min(clip_hi_, std::max(clip_lo_, secondary_->GetLowerBoundValue()));
+      } else {
+        s_lo = secondary_->IsLinear() ? kNegInf : secondary_->GetLowerBoundValue();
+      }
+    }
+    return p_lo + s_lo;
   }
-  return v;
+  if (primary_->IsLinear() || secondary_->IsLinear()) {
+    return kNegInf;
+  }
+  const int K = static_cast<int>(l2_weights_.size());
+  std::vector<double> fam_lo(static_cast<size_t>(K), 0.0);
+  std::vector<double> fam_hi(static_cast<size_t>(K), 0.0);
+  const auto view = primary_->TreesInRange(primary_->ResolvePredictRange(0, -1, false));
+  for (size_t idx = 0; idx < view.trees.size(); ++idx) {
+    const size_t j = idx % static_cast<size_t>(K);
+    fam_lo[j] += view.trees[idx]->GetLowerBoundValue();
+    fam_hi[j] += view.trees[idx]->GetUpperBoundValue();
+  }
+  double dot_lo = 0.0;
+  for (int j = 0; j < K; ++j) {
+    const double w = l2_weights_[static_cast<size_t>(j)];
+    dot_lo += (w >= 0.0) ? (w * sig_scale_ * fam_lo[static_cast<size_t>(j)])
+                         : (w * sig_scale_ * fam_hi[static_cast<size_t>(j)]);
+  }
+  const double z_lo = dot_lo + l2_intercept_;
+  const double base_lo = (sig_scale_ != 1.0) ? (z_lo / sig_scale_) : z_lo;
+  return base_lo + secondary_->GetLowerBoundValue();
 }
 
 std::string CompositeBoosting::DumpModel(int start_iteration, int num_iteration, int feature_importance_type) const {
+  (void)ResolvePredictRange(start_iteration, num_iteration, false);
   std::ostringstream ss;
   ss << std::setprecision(17);
   ss << "{\"name\":\"composite\",\"kind\":\""
@@ -745,9 +848,9 @@ std::string CompositeBoosting::DumpModel(int start_iteration, int num_iteration,
     ss << "]";
   }
   ss << ",\"primary\":"
-     << (primary_ != nullptr ? primary_->DumpModel(start_iteration, num_iteration, feature_importance_type) : "null")
+     << (primary_ != nullptr ? primary_->DumpModel(0, -1, feature_importance_type) : "null")
      << ",\"secondary\":"
-     << secondary_->DumpModel(start_iteration, num_iteration, feature_importance_type)
+     << secondary_->DumpModel(0, -1, feature_importance_type)
      << "}";
   return ss.str();
 }
@@ -777,9 +880,7 @@ bool CompositeBoosting::SaveModelToFile(int start_iteration, int num_iterations,
 
 std::string CompositeBoosting::SaveModelToString(int start_iteration, int num_iterations,
                                                  int feature_importance_type) const {
-  if (start_iteration > 0 || num_iterations > 0) {
-    Log::Fatal("CompositeBoosting::SaveModelToString does not support partial iteration slicing");
-  }
+  (void)ResolvePredictRange(start_iteration, num_iterations, false);
   const std::string p_str =
       (primary_ != nullptr) ? primary_->SaveModelToString(0, -1, feature_importance_type) : std::string();
   const std::string s_str = secondary_->SaveModelToString(0, -1, feature_importance_type);
@@ -848,6 +949,10 @@ bool CompositeBoosting::LoadModelFromString(const char* buffer, size_t len) {
     Log::Fatal("CompositeBoosting: invalid text header (expected 'composite')");
   }
 
+  static const std::unordered_set<std::string> kKnownKeys = {
+      "version", "kind", "num_raw_features", "num_class", "objective",
+      "has_clip_bounds", "clip_lo", "clip_hi", "fallback_intercept",
+      "sig_scale", "l2_intercept", "l2_weights", "l2_top_col_indices"};
   std::unordered_map<std::string, std::string> kv;
   size_t primary_len = 0;
   bool saw_primary_len = false;
@@ -860,50 +965,75 @@ bool CompositeBoosting::LoadModelFromString(const char* buffer, size_t len) {
     const std::string val = line.substr(eq + 1);
     if (key == "primary_len") {
       uint64_t plen = 0;
-      Common::Atoi(val.c_str(), &plen);
+      if (!ParseStrictUint64(val, &plen)) {
+        Log::Fatal("CompositeBoosting: invalid primary_len '%s'", val.c_str());
+      }
       primary_len = static_cast<size_t>(plen);
       saw_primary_len = true;
       break;
     }
-    kv[key] = val;
+    if (!kKnownKeys.count(key)) {
+      Log::Fatal("CompositeBoosting: unknown header key '%s'", key.c_str());
+    }
+    if (!kv.emplace(key, val).second) {
+      Log::Fatal("CompositeBoosting: duplicate header key '%s'", key.c_str());
+    }
   }
   if (!saw_primary_len) {
     Log::Fatal("CompositeBoosting: missing primary_len header");
   }
-  if (kv["version"] != "1") {
+  auto require_key = [&](const char* k) -> const std::string& {
+    auto it = kv.find(k);
+    if (it == kv.end()) {
+      Log::Fatal("CompositeBoosting: missing required header key '%s'", k);
+    }
+    return it->second;
+  };
+  if (require_key("version") != "1") {
     Log::Fatal("CompositeBoosting: unsupported text version '%s'", kv["version"].c_str());
   }
-  if (kv["kind"] == "additive_residual") {
+  const std::string& kind_s = require_key("kind");
+  if (kind_s == "additive_residual") {
     kind_ = CompositeKind::kAdditiveResidual;
-  } else if (kv["kind"] == "l2_residual_stack") {
+  } else if (kind_s == "l2_residual_stack") {
     kind_ = CompositeKind::kL2ResidualStack;
   } else {
-    Log::Fatal("CompositeBoosting: unknown kind '%s'", kv["kind"].c_str());
+    Log::Fatal("CompositeBoosting: unknown kind '%s'", kind_s.c_str());
   }
-  Common::Atoi(kv["num_raw_features"].c_str(), &num_raw_features_);
-  Common::Atoi(kv["num_class"].c_str(), &num_class_);
-  objective_str_ = kv["objective"];
-  int clip_flag = 0;
-  Common::Atoi(kv["has_clip_bounds"].c_str(), &clip_flag);
+  if (!ParseStrictInt32(require_key("num_raw_features"), &num_raw_features_) ||
+      !ParseStrictInt32(require_key("num_class"), &num_class_)) {
+    Log::Fatal("CompositeBoosting: invalid integer header value");
+  }
+  objective_str_ = require_key("objective");
+  int32_t clip_flag = 0;
+  if (!ParseStrictInt32(require_key("has_clip_bounds"), &clip_flag) || (clip_flag != 0 && clip_flag != 1)) {
+    Log::Fatal("CompositeBoosting: invalid has_clip_bounds '%s'", kv["has_clip_bounds"].c_str());
+  }
   has_clip_bounds_ = (clip_flag != 0);
-  Common::Atof(kv["clip_lo"].c_str(), &clip_lo_);
-  Common::Atof(kv["clip_hi"].c_str(), &clip_hi_);
-  Common::Atof(kv["fallback_intercept"].c_str(), &fallback_intercept_);
-  Common::Atof(kv["sig_scale"].c_str(), &sig_scale_);
-  Common::Atof(kv["l2_intercept"].c_str(), &l2_intercept_);
+  if (!ParseStrictDouble(require_key("clip_lo"), &clip_lo_) ||
+      !ParseStrictDouble(require_key("clip_hi"), &clip_hi_) ||
+      !ParseStrictDouble(require_key("fallback_intercept"), &fallback_intercept_) ||
+      !ParseStrictDouble(require_key("sig_scale"), &sig_scale_) ||
+      !ParseStrictDouble(require_key("l2_intercept"), &l2_intercept_)) {
+    Log::Fatal("CompositeBoosting: invalid floating-point header value");
+  }
   l2_weights_.clear();
-  if (!kv["l2_weights"].empty()) {
+  if (kv.count("l2_weights") && !kv["l2_weights"].empty()) {
     for (const auto& tok : Common::Split(kv["l2_weights"].c_str(), ' ')) {
       double v = 0.0;
-      Common::Atof(tok.c_str(), &v);
+      if (!ParseStrictDouble(tok, &v)) {
+        Log::Fatal("CompositeBoosting: invalid l2_weights entry '%s'", tok.c_str());
+      }
       l2_weights_.push_back(v);
     }
   }
   l2_top_col_indices_.clear();
-  if (!kv["l2_top_col_indices"].empty()) {
+  if (kv.count("l2_top_col_indices") && !kv["l2_top_col_indices"].empty()) {
     for (const auto& tok : Common::Split(kv["l2_top_col_indices"].c_str(), ' ')) {
       int32_t v = 0;
-      Common::Atoi(tok.c_str(), &v);
+      if (!ParseStrictInt32(tok, &v)) {
+        Log::Fatal("CompositeBoosting: invalid l2_top_col_indices entry '%s'", tok.c_str());
+      }
       l2_top_col_indices_.push_back(v);
     }
   }
@@ -926,7 +1056,9 @@ bool CompositeBoosting::LoadModelFromString(const char* buffer, size_t len) {
     Log::Fatal("CompositeBoosting: missing secondary_len header");
   }
   uint64_t slen_u64 = 0;
-  Common::Atoi(line.substr(14).c_str(), &slen_u64);
+  if (!ParseStrictUint64(line.substr(14), &slen_u64)) {
+    Log::Fatal("CompositeBoosting: invalid secondary_len '%s'", line.substr(14).c_str());
+  }
   const size_t secondary_len = static_cast<size_t>(slen_u64);
   if (secondary_len == 0 || static_cast<size_t>(end - p) < secondary_len) {
     Log::Fatal("CompositeBoosting: truncated or empty secondary payload");
@@ -942,10 +1074,11 @@ bool CompositeBoosting::LoadModelFromString(const char* buffer, size_t len) {
     Log::Fatal("CompositeBoosting: missing 'end of composite' footer");
   }
 
+  // Validate state BEFORE allocating feature_names_ (prevents OOM on malicious num_raw_features).
+  ValidateState();
+  InitObjectiveFromString();
   const GBDT* schema_ref = (primary_ != nullptr) ? primary_.get() : secondary_.get();
   feature_names_ = ExtractRawFeatureNames(schema_ref, num_raw_features_);
-  InitObjectiveFromString();
-  ValidateState();
   return true;
 }
 
@@ -953,9 +1086,7 @@ std::string CompositeBoosting::SaveModelToBinary(int start_iteration, int num_it
                                                  int feature_importance_type,
                                                  bool with_stats, bool with_diagnostics,
                                                  bool f32_leaves, int compress_level) const {
-  if (start_iteration > 0 || num_iterations > 0) {
-    Log::Fatal("CompositeBoosting::SaveModelToBinary does not support partial iteration slicing");
-  }
+  (void)ResolvePredictRange(start_iteration, num_iterations, false);
   const std::string p_bin =
       (primary_ != nullptr)
           ? primary_->SaveModelToBinary(0, -1, feature_importance_type, with_stats, with_diagnostics, f32_leaves,
@@ -1083,17 +1214,16 @@ bool CompositeBoosting::LoadModelFromBinary(const char* buffer, size_t len) {
     Log::Fatal("CompositeBoosting: failed loading secondary FALB payload");
   }
 
+  // Validate state BEFORE allocating feature_names_ (prevents OOM on malicious num_raw_features).
+  ValidateState();
+  InitObjectiveFromString();
   const GBDT* schema_ref = (primary_ != nullptr) ? primary_.get() : secondary_.get();
   feature_names_ = ExtractRawFeatureNames(schema_ref, num_raw_features_);
-  InitObjectiveFromString();
-  ValidateState();
   return true;
 }
 
 std::unique_ptr<Boosting> CompositeBoosting::Clone(int start_iteration, int num_iteration) const {
-  if (start_iteration > 0 || num_iteration > 0) {
-    Log::Fatal("CompositeBoosting::Clone does not support partial iteration slicing");
-  }
+  (void)ResolvePredictRange(start_iteration, num_iteration, false);
   if (kind_ == CompositeKind::kAdditiveResidual) {
     return CreateAdditive(primary_.get(), secondary_.get(), has_clip_bounds_, clip_lo_, clip_hi_,
                           fallback_intercept_, objective_str_);

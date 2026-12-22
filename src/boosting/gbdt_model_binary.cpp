@@ -145,7 +145,9 @@ struct TreeIO {
     t->is_linear_ = true;
     t->leaf_const_ = std::move(leaf_const);
     t->leaf_features_ = std::move(leaf_features);
-    t->leaf_features_inner_ = t->leaf_features_;
+    // Match Tree(const char*, size_t*) and Tree::Clone: leave inner indices empty so
+    // HasLinearMetadata() stays true without mis-indexing pruned Datasets.
+    t->leaf_features_inner_.assign(t->leaf_features_.size(), std::vector<int>());
     t->leaf_coeff_ = std::move(leaf_coeffs);
   }
 

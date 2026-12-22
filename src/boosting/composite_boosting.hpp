@@ -9,7 +9,9 @@
 #include <Falcata/objective_function.h>
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <string>
 #include <unordered_map>
@@ -82,14 +84,64 @@ class CompositeBoosting final : public Boosting {
   const std::string& objective_str() const { return objective_str_; }
   const ObjectiveFunction* objective_function() const { return objective_function_.get(); }
 
-  // Helper exposed for AutoCompressorModel so compressed primary/secondary sub-models reuse
-  // exact bit-identical L2 meta-feature assembly and single-pass objective conversion.
-  static void AssembleL2Row(const double* fam_scaled,
-                            int k_families,
-                            double z_l1,
-                            const double* raw_row,
-                            const std::vector<int32_t>& top_col_indices,
-                            double* out_meta_row);
+  // Shared L2 meta-feature row assembler used by both CompositeBoosting and AutoCompressorModel.
+  // Matches DiverseEnsemble._assemble_l2_matrix exact dot-then-intercept order, NumPy NaN
+  // propagation, and float32 feature quantization. Returns z_l1 (in FP64).
+  template <typename OutT, typename RawT>
+  static inline double ComputeL2Row(const double* fam_raw,
+                                    const double* weights,
+                                    int k_families,
+                                    double l2_intercept,
+                                    double sig_scale,
+                                    const RawT* raw_row,
+                                    const std::vector<int32_t>& top_col_indices,
+                                    OutT* out_meta_row) {
+    double dot = 0.0;
+    double f_sum = 0.0;
+    double f_min = std::numeric_limits<double>::infinity();
+    double f_max = -std::numeric_limits<double>::infinity();
+    bool any_nan = false;
+    for (int j = 0; j < k_families; ++j) {
+      const double fs = (sig_scale != 1.0) ? (fam_raw[j] * sig_scale) : fam_raw[j];
+      if (std::isnan(fs)) {
+        any_nan = true;
+      } else {
+        if (fs < f_min) f_min = fs;
+        if (fs > f_max) f_max = fs;
+      }
+      f_sum += fs;
+      dot += fs * weights[j];
+      out_meta_row[5 + j] = static_cast<OutT>(static_cast<float>(fs));
+    }
+    const double z_l1 = dot + l2_intercept;
+    double f_std = std::numeric_limits<double>::quiet_NaN();
+    double f_spread = std::numeric_limits<double>::quiet_NaN();
+    if (any_nan) {
+      f_min = std::numeric_limits<double>::quiet_NaN();
+      f_max = std::numeric_limits<double>::quiet_NaN();
+    } else {
+      const double f_mean = f_sum / static_cast<double>(k_families);
+      double sq_sum = 0.0;
+      for (int j = 0; j < k_families; ++j) {
+        const double fs = (sig_scale != 1.0) ? (fam_raw[j] * sig_scale) : fam_raw[j];
+        const double d = fs - f_mean;
+        sq_sum += d * d;
+      }
+      const double var = sq_sum / static_cast<double>(k_families);
+      f_std = std::isnan(var) ? std::numeric_limits<double>::quiet_NaN() : std::sqrt(std::max(0.0, var));
+      f_spread = f_max - f_min;
+    }
+    out_meta_row[0] = static_cast<OutT>(static_cast<float>(z_l1));
+    out_meta_row[1] = static_cast<OutT>(static_cast<float>(f_std));
+    out_meta_row[2] = static_cast<OutT>(static_cast<float>(f_min));
+    out_meta_row[3] = static_cast<OutT>(static_cast<float>(f_max));
+    out_meta_row[4] = static_cast<OutT>(static_cast<float>(f_spread));
+    const size_t base = static_cast<size_t>(5 + k_families);
+    for (size_t i = 0; i < top_col_indices.size(); ++i) {
+      out_meta_row[base + i] = static_cast<OutT>(static_cast<float>(raw_row[top_col_indices[i]]));
+    }
+    return z_l1;
+  }
 
   static void EvalGBDTOnRawBatch(const GBDT& sub,
                                  const double* const* raw_rows,
@@ -221,6 +273,9 @@ class CompositeBoosting final : public Boosting {
   double l2_intercept_ = 0.0;
   std::vector<double> l2_weights_;
   std::vector<int32_t> l2_top_col_indices_;
+
+  PredictionEarlyStopInstance no_early_stop_ =
+      CreatePredictionEarlyStopInstance("none", PredictionEarlyStopConfig());
 };
 
 }  // namespace Falcata

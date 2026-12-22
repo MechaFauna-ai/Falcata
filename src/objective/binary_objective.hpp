@@ -26,7 +26,7 @@ class BinaryLogloss: public ObjectiveFunction {
                          std::function<bool(label_t)> is_pos = nullptr)
       : deterministic_(config.deterministic) {
     sigmoid_ = static_cast<double>(config.sigmoid);
-    if (sigmoid_ <= 0.0) {
+    if (!std::isfinite(sigmoid_) || sigmoid_ <= 0.0) {
       Log::Fatal("Sigmoid parameter %f should be greater than zero", sigmoid_);
     }
     is_unbalance_ = config.is_unbalance;
@@ -71,7 +71,7 @@ class BinaryLogloss: public ObjectiveFunction {
         }
       }
     }
-    if (sigmoid_ <= 0.0) {
+    if (!std::isfinite(sigmoid_) || sigmoid_ <= 0.0) {
       Log::Fatal("Sigmoid parameter %f should be greater than zero", sigmoid_);
     }
   }
@@ -437,6 +437,7 @@ class BinaryLogloss: public ObjectiveFunction {
 
   std::string ToString() const override {
     std::stringstream str_buf;
+    str_buf << std::setprecision(std::numeric_limits<double>::max_digits10);
     str_buf << GetName() << " ";
     str_buf << "sigmoid:" << sigmoid_;
     return str_buf.str();

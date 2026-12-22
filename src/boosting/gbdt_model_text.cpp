@@ -1397,6 +1397,28 @@ std::unique_ptr<Boosting> GBDT::Clone(int start_iteration, int num_iteration) co
   }
   OMP_THROW_EX();
 
+  bool cloned_any_linear = false;
+  for (const auto& t : cloned->models_) {
+    if (t != nullptr && t->is_linear()) {
+      cloned_any_linear = true;
+      break;
+    }
+  }
+  cloned->linear_tree_ = cloned_any_linear;
+  {
+    const std::string want = cloned_any_linear ? "[linear_tree: 1]" : "[linear_tree: 0]";
+    const std::string other = cloned_any_linear ? "[linear_tree: 0]" : "[linear_tree: 1]";
+    const size_t pos = cloned->loaded_parameter_.find(other);
+    if (pos != std::string::npos) {
+      cloned->loaded_parameter_.replace(pos, other.size(), want);
+    } else if (cloned_any_linear && cloned->loaded_parameter_.find(want) == std::string::npos) {
+      if (!cloned->loaded_parameter_.empty() && cloned->loaded_parameter_.back() != '\n') {
+        cloned->loaded_parameter_ += '\n';
+      }
+      cloned->loaded_parameter_ += want + "\n";
+    }
+  }
+
   // Preserve source output layout even when the cloned iteration range is empty
   // (e.g. a 0-tree or past-the-end slice of a vector-leaf model).
   cloned->leaf_value_dim_ =
@@ -1585,15 +1607,7 @@ std::unique_ptr<GBDT> GBDT::BuildMergedEnsemble(
   merged->feature_names_ = ref->feature_names_;
   merged->monotone_constraints_ = ref->monotone_constraints_;
   merged->feature_infos_ = ref->feature_infos_;
-  bool any_linear_kept = false;
-  for (int k = 0; k < K; ++k) {
-    if ((strided_members || weights[k] != 0.0) && member_tree_counts[static_cast<size_t>(k)] > 0 &&
-        members[k]->linear_tree_) {
-      any_linear_kept = true;
-      break;
-    }
-  }
-  merged->linear_tree_ = any_linear_kept;
+  merged->linear_tree_ = false;
   merged->parser_config_str_ = ref->parser_config_str_;
   if (ref->cat_ctr_pool_ != nullptr) {
     merged->cat_ctr_pool_ = ref->cat_ctr_pool_->Clone();
@@ -1605,20 +1619,16 @@ std::unique_ptr<GBDT> GBDT::BuildMergedEnsemble(
     merged->oblique_pool_ = ref->oblique_pool_->Clone();
   }
   merged->loaded_parameter_ = ref->FormatLoadedParameter();
-  if (any_linear_kept) {
-    const std::string from = "[linear_tree: 0]";
-    const size_t pos = merged->loaded_parameter_.find(from);
-    if (pos != std::string::npos) {
-      merged->loaded_parameter_.replace(pos, from.size(), "[linear_tree: 1]");
-    } else if (merged->loaded_parameter_.find("[linear_tree: 1]") == std::string::npos) {
-      if (!merged->loaded_parameter_.empty() && merged->loaded_parameter_.back() != '\n') {
-        merged->loaded_parameter_ += '\n';
-      }
-      merged->loaded_parameter_ += "[linear_tree: 1]\n";
+  bool any_without_stats = false;
+  bool any_without_diag = false;
+  for (int k = 0; k < K; ++k) {
+    if ((strided_members || weights[k] != 0.0) && member_tree_counts[static_cast<size_t>(k)] > 0) {
+      any_without_stats = any_without_stats || members[k]->falb_without_stats_;
+      any_without_diag = any_without_diag || members[k]->falb_without_diagnostics_;
     }
   }
-  merged->falb_without_stats_ = ref->falb_without_stats_;
-  merged->falb_without_diagnostics_ = ref->falb_without_diagnostics_;
+  merged->falb_without_stats_ = any_without_stats;
+  merged->falb_without_diagnostics_ = any_without_diag;
   merged->leaf_value_dim_ = 1;
   merged->vector_leaf_mode_ = false;
 
@@ -1725,6 +1735,28 @@ std::unique_ptr<GBDT> GBDT::BuildMergedEnsemble(
       OMP_LOOP_EX_END();
     }
     OMP_THROW_EX();
+  }
+
+  bool any_linear_kept = false;
+  for (const auto& t : merged->models_) {
+    if (t != nullptr && t->is_linear()) {
+      any_linear_kept = true;
+      break;
+    }
+  }
+  merged->linear_tree_ = any_linear_kept;
+  {
+    const std::string want = any_linear_kept ? "[linear_tree: 1]" : "[linear_tree: 0]";
+    const std::string other = any_linear_kept ? "[linear_tree: 0]" : "[linear_tree: 1]";
+    const size_t pos = merged->loaded_parameter_.find(other);
+    if (pos != std::string::npos) {
+      merged->loaded_parameter_.replace(pos, other.size(), want);
+    } else if (any_linear_kept && merged->loaded_parameter_.find(want) == std::string::npos) {
+      if (!merged->loaded_parameter_.empty() && merged->loaded_parameter_.back() != '\n') {
+        merged->loaded_parameter_ += '\n';
+      }
+      merged->loaded_parameter_ += want + "\n";
+    }
   }
 
   merged->num_iteration_for_pred_ =

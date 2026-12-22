@@ -890,37 +890,10 @@ void AutoCompressorModel::PredictCpuFloat32(const float* data,
           #pragma omp parallel for num_threads(eff_threads) schedule(static) if (nr >= 256)
           for (int r = 0; r < nr; ++r) {
             const double* fraw = fam_buf.data() + static_cast<size_t>(r) * static_cast<size_t>(K);
-            double z_l1 = l2_int;
-            double f_min = (sig_scale != 1.0) ? (fraw[0] * sig_scale) : fraw[0];
-            double f_max = f_min;
-            double f_sum = 0.0;
             float* mdst = meta_f32.data() + static_cast<size_t>(r) * static_cast<size_t>(l2_width);
-            for (int j = 0; j < K; ++j) {
-              const double fs = (sig_scale != 1.0) ? (fraw[j] * sig_scale) : fraw[j];
-              if (fs < f_min) f_min = fs;
-              if (fs > f_max) f_max = fs;
-              f_sum += fs;
-              z_l1 += fs * w[static_cast<size_t>(j)];
-              mdst[5 + j] = static_cast<float>(fs);
-            }
-            const double f_mean = f_sum / static_cast<double>(K);
-            double sq_sum = 0.0;
-            for (int j = 0; j < K; ++j) {
-              const double fs = (sig_scale != 1.0) ? (fraw[j] * sig_scale) : fraw[j];
-              const double d = fs - f_mean;
-              sq_sum += d * d;
-            }
-            const double f_std = std::sqrt(std::max(0.0, sq_sum / static_cast<double>(K)));
-            z_l1_buf[static_cast<size_t>(r)] = z_l1;
-            mdst[0] = static_cast<float>(z_l1);
-            mdst[1] = static_cast<float>(f_std);
-            mdst[2] = static_cast<float>(f_min);
-            mdst[3] = static_cast<float>(f_max);
-            mdst[4] = static_cast<float>(f_max - f_min);
             const float* raw_row = x_chunk + static_cast<size_t>(r) * static_cast<size_t>(num_cols);
-            for (int i = 0; i < n_top; ++i) {
-              mdst[5 + K + i] = raw_row[top_cols[static_cast<size_t>(i)]];
-            }
+            z_l1_buf[static_cast<size_t>(r)] = CompositeBoosting::ComputeL2Row<float, float>(
+                fraw, w.data(), K, l2_int, sig_scale, raw_row, top_cols, mdst);
           }
           comp_secondary_->PredictFloat32(meta_f32.data(), nr, l2_width, true, eff_threads, 1, false, nullptr, nullptr,
                                           delta_buf.data());
@@ -1045,37 +1018,10 @@ void AutoCompressorModel::PredictCpuFloat64(const double* data,
           #pragma omp parallel for num_threads(eff_threads) schedule(static) if (nr >= 256)
           for (int r = 0; r < nr; ++r) {
             const double* fraw = fam_buf.data() + static_cast<size_t>(r) * static_cast<size_t>(K);
-            double z_l1 = l2_int;
-            double f_min = (sig_scale != 1.0) ? (fraw[0] * sig_scale) : fraw[0];
-            double f_max = f_min;
-            double f_sum = 0.0;
             double* mdst = meta_f64.data() + static_cast<size_t>(r) * static_cast<size_t>(l2_width);
-            for (int j = 0; j < K; ++j) {
-              const double fs = (sig_scale != 1.0) ? (fraw[j] * sig_scale) : fraw[j];
-              if (fs < f_min) f_min = fs;
-              if (fs > f_max) f_max = fs;
-              f_sum += fs;
-              z_l1 += fs * w[static_cast<size_t>(j)];
-              mdst[5 + j] = static_cast<double>(static_cast<float>(fs));
-            }
-            const double f_mean = f_sum / static_cast<double>(K);
-            double sq_sum = 0.0;
-            for (int j = 0; j < K; ++j) {
-              const double fs = (sig_scale != 1.0) ? (fraw[j] * sig_scale) : fraw[j];
-              const double d = fs - f_mean;
-              sq_sum += d * d;
-            }
-            const double f_std = std::sqrt(std::max(0.0, sq_sum / static_cast<double>(K)));
-            z_l1_buf[static_cast<size_t>(r)] = z_l1;
-            mdst[0] = static_cast<double>(static_cast<float>(z_l1));
-            mdst[1] = static_cast<double>(static_cast<float>(f_std));
-            mdst[2] = static_cast<double>(static_cast<float>(f_min));
-            mdst[3] = static_cast<double>(static_cast<float>(f_max));
-            mdst[4] = static_cast<double>(static_cast<float>(f_max - f_min));
             const double* raw_row = x_chunk + static_cast<size_t>(r) * static_cast<size_t>(num_cols);
-            for (int i = 0; i < n_top; ++i) {
-              mdst[5 + K + i] = static_cast<double>(static_cast<float>(raw_row[top_cols[static_cast<size_t>(i)]]));
-            }
+            z_l1_buf[static_cast<size_t>(r)] = CompositeBoosting::ComputeL2Row<double, double>(
+                fraw, w.data(), K, l2_int, sig_scale, raw_row, top_cols, mdst);
           }
           comp_secondary_->PredictFloat64(meta_f64.data(), nr, l2_width, true, eff_threads, 1, false, nullptr, nullptr,
                                           delta_buf.data());
@@ -1373,7 +1319,13 @@ std::unique_ptr<AutoCompressorModel> AutoCompressorModel::Deserialize(const std:
     model->source_booster_.reset(new Booster(static_cast<const char*>(nullptr)));
     model->source_booster_->LoadModelFromBinary(payload.data(), payload.size());
     const auto* comp = dynamic_cast<const CompositeBoosting*>(model->source_booster_->GetBoosting());
-    CHECK_NOTNULL(comp);
+    if (comp == nullptr) {
+      Log::Fatal("AutoCompressorModel archive header claims composite storage, but payload is not a CompositeBoosting.");
+    }
+    model->cpu_kind_ = CpuBackendKind::kComposite;
+    model->device_policy_ = AutoDevicePolicy::kCpu;
+    model->gpu_kind_ = GpuBackendKind::kNone;
+    model->sign_only_ = false;
     model->num_features_ = comp->MaxFeatureIdx() + 1;
     model->num_trees_ = comp->NumberOfTotalModel();
     model->num_class_ = comp->NumberOfClasses();
@@ -1381,7 +1333,6 @@ std::unique_ptr<AutoCompressorModel> AutoCompressorModel::Deserialize(const std:
     model->is_single_output_axis_aligned_ = false;
     model->is_lossless_encodable_ = false;
     model->original_size_bytes_ = static_cast<int64_t>(payload.size());
-    model->gpu_kind_ = GpuBackendKind::kNone;
     model->BuildCpuBackendLocked();
     model->compress_time_s_ =
         std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
@@ -1533,6 +1484,9 @@ std::unique_ptr<AutoCompressorModel> CompressAuto(const Booster& ref_booster,
   model->source_booster_ = ref_booster.Clone(0, -1);
 
   if (const auto* comp = dynamic_cast<const CompositeBoosting*>(model->source_booster_->GetBoosting())) {
+    if (cfg.device_policy == AutoDevicePolicy::kCuda) {
+      Log::Fatal("AutoCompressor: device_policy='cuda' is not supported for CompositeBoosting; use 'auto' or 'cpu'.");
+    }
     model->mode_ = (cfg.mode == AutoMode::kDynamic) ? AutoMode::kOptimal : cfg.mode;
     model->goal_ = cfg.goal;
     model->device_policy_ = AutoDevicePolicy::kCpu;
@@ -1548,6 +1502,18 @@ std::unique_ptr<AutoCompressorModel> CompressAuto(const Booster& ref_booster,
     model->is_lossless_encodable_ = false;
     model->original_size_bytes_ = static_cast<int64_t>(
         model->source_booster_->SaveModelToBinary(0, -1, 0, false, false, false, 6).size());
+    int64_t total_nodes = 0;
+    int64_t total_leaves = 0;
+    if (comp->primary_gbdt() != nullptr) {
+      const StructureProfile p_prof = InspectProfile(*comp->primary_gbdt());
+      total_nodes += p_prof.total_nodes;
+      total_leaves += p_prof.total_leaves;
+    }
+    if (comp->secondary_gbdt() != nullptr) {
+      const StructureProfile s_prof = InspectProfile(*comp->secondary_gbdt());
+      total_nodes += s_prof.total_nodes;
+      total_leaves += s_prof.total_leaves;
+    }
     model->BuildCpuBackendLocked();
     model->compress_time_s_ =
         std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
@@ -1565,8 +1531,8 @@ std::unique_ptr<AutoCompressorModel> CompressAuto(const Booster& ref_booster,
          << ",\"num_class\":" << model->num_class_
          << ",\"num_output_per_row\":" << model->num_output_per_row_
          << ",\"original_num_trees\":" << model->num_trees_
-         << ",\"original_num_nodes\":0"
-         << ",\"original_num_leaves\":0"
+         << ",\"original_num_nodes\":" << total_nodes
+         << ",\"original_num_leaves\":" << total_leaves
          << ",\"original_size_bytes\":" << model->original_size_bytes_
          << ",\"compressed_size_bytes\":" << model->compressed_size_bytes_
          << ",\"compress_time_s\":" << model->compress_time_s_

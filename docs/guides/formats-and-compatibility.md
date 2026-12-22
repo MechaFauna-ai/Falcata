@@ -15,7 +15,8 @@ Falcata maintains seamless interoperability with stock LightGBM while adding a c
 | **Vector-leaf models** | Supported natively. | Supported by Falcata via `leaf_value_dim=T` extension (not readable by stock LightGBM). |
 | **Per-node sparse oblique splits (`split_axis="sparse_oblique"`)** | Supported natively. | Supported by Falcata via `oblique_boundaries`/`oblique_features`/`oblique_weights`/`oblique_imputes` tree fields (not readable by stock LightGBM). |
 | **Embedded `ObliquePool` & `CatCTRPool`** | Supported natively (embedded inside the binary artifact). | Supported by Falcata via trailing `cat_ctr_pool:` and `oblique_pool:` sections (requires Falcata at inference time to expand raw inputs). |
-| **Linear trees (`linear_tree=True`)** | **Not supported** (saving fails). | Supported natively (text only). |
+| **Linear trees (`linear_tree=True`)** | Supported natively in `.falb` v1 (pure and mixed with piecewise-constant trees; FP64 leaf coefficients). | Supported natively. |
+| **Composite models (`CompositeBoosting`)** | Supported natively via `FLCC` binary container (`.falb` / `model_to_binary()`). | Supported natively via `composite` text container (`model_to_string()`). |
 
 ### Saving & Loading in Python
 
@@ -81,7 +82,7 @@ All Python-serialized compressed archives (`AutoCompressedModel`, `LosslessEncod
 
 ## 3. Python `pickle` Payload Format
 
-When pickling a `Booster` or scikit-learn estimator (`pickle.dumps(model)`), Falcata writes the compact **`falb`** payload by default (~10× smaller pickles, bit-identical predictions), automatically falling back to text for linear-tree models (which `.falb` does not support). Unpickling **always accepts both** `falb` and `text` payloads.
+When pickling a `Booster` or scikit-learn estimator (`pickle.dumps(model)`), Falcata writes the compact **`falb`** (or **`FLCC`** for composite boosters) payload by default (~10× smaller pickles, bit-identical predictions), including for `linear_tree=True` and mixed models. Unpickling **always accepts both** binary and text payloads.
 
 ```python
 import falcata as flc

@@ -3414,7 +3414,7 @@ void Booster::ChoosePredictDevice(int64_t nrow, int32_t ncol, int in_itemsize, i
   const int32_t num_trees = boosting_->NumberOfTotalModel();
 
   Falcata::AutoCudaEstimate est;
-  if (nrow == 0 || is_contrib || is_inter) {
+  if (nrow == 0 || is_contrib || is_inter || boosting_->IsComposite()) {
     est = Falcata::EvaluateAutoCudaCost(nrow, ncol, in_itemsize, out_bytes_per_row, 0.0, -1.0,
                                         num_trees, false, loaded, threads, cost);
     est.use_cuda = false;
@@ -3507,6 +3507,9 @@ void Booster::PredictCUDA(int start_iteration, int num_iteration, const Config& 
     request.device_id = config.gpu_device_id;
   }
   request.early_stop = BuildCUDAEarlyStopConfig(boosting_.get(), config, request.predict_type);
+  if (boosting_->IsComposite()) {
+    Log::Fatal("CUDA prediction is not supported on CompositeBoosting; use CPU prediction.");
+  }
   const bool is_leaf = request.predict_type == C_API_PREDICT_LEAF_INDEX;
   const bool is_contrib = request.predict_type == C_API_PREDICT_CONTRIB;
   const bool is_inter = request.predict_type == C_API_PREDICT_INTERACTIONS;

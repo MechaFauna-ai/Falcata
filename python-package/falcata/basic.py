@@ -1526,7 +1526,28 @@ def _dump_pandas_categorical(
     return pandas_str
 
 
+def _flcc_payload_end(file: Any, size: int) -> Optional[int]:
+    # FLCC v1 (CompositeBoosting::SaveModelToBinary): 92-byte fixed header
+    # followed by objective_str, l2_weights (f64), l2_top_col_indices (i32),
+    # primary FALB, secondary FALB. Any pandas_categorical trailer follows.
+    if size < 92:
+        return None
+    file.seek(0)
+    flcc_hdr = file.read(92)
+    if len(flcc_hdr) != 92 or int.from_bytes(flcc_hdr[4:8], "little") != 1:
+        return None
+    obj_len = int.from_bytes(flcc_hdr[64:68], "little")
+    w_len = int.from_bytes(flcc_hdr[68:72], "little")
+    top_len = int.from_bytes(flcc_hdr[72:76], "little")
+    p_len = int.from_bytes(flcc_hdr[76:84], "little")
+    s_len = int.from_bytes(flcc_hdr[84:92], "little")
+    payload_end = 92 + obj_len + 8 * w_len + 4 * top_len + p_len + s_len
+    return payload_end if payload_end <= size else None
+
+
 def _falb_payload_end(file: Any, header: bytes, size: int) -> Optional[int]:
+    if len(header) >= 4 and header[:4] == _FLCC_MAGIC:
+        return _flcc_payload_end(file, size)
     # FALB v1 (FALB::kVersion in src/boosting/falb.h): 32-byte header
     # followed by 40-byte section entries.
     # Categories are appended after all stored section payloads.
@@ -2591,31 +2612,6 @@ class _InnerPredictor:
             )
         )
         return out_cur_iter.value
-
-    @property
-    def is_composite(self) -> bool:
-        """Whether this Booster wraps a native C++ ``CompositeBoosting``."""
-        if self._handle is None:
-            return False
-        out_comp = ctypes.c_int(0)
-        _safe_call(_LIB.FLC_BoosterIsComposite(self._handle, ctypes.byref(out_comp), None))
-        return bool(out_comp.value)
-
-    @property
-    def composite_kind(self) -> Optional[str]:
-        """Return ``'additive_residual'``, ``'l2_residual_stack'``, or ``None`` if non-composite."""
-        if self._handle is None:
-            return None
-        out_comp = ctypes.c_int(0)
-        out_kind = ctypes.c_int(-1)
-        _safe_call(_LIB.FLC_BoosterIsComposite(self._handle, ctypes.byref(out_comp), ctypes.byref(out_kind)))
-        if not out_comp.value:
-            return None
-        if out_kind.value == 0:
-            return "additive_residual"
-        if out_kind.value == 1:
-            return "l2_residual_stack"
-        return None
 
     @property
     def has_cat_ctr_pool(self) -> bool:
@@ -8497,13 +8493,24 @@ class Booster:
             raise ValueError("secondary must be a valid Booster")
         if primary is not None and primary._handle is None:
             raise ValueError("primary must be a valid Booster or None")
+        if primary is not None:
+            p_pcat = primary.pandas_categorical
+            s_pcat = secondary.pandas_categorical
+            if p_pcat is not None and s_pcat is not None and p_pcat != s_pcat:
+                raise ValueError(
+                    "primary and secondary have incompatible pandas_categorical schemas; "
+                    "both submodels must share the same categorical encoding."
+                )
         has_clip = 0
         clip_lo = 0.0
         clip_hi = 0.0
         if clip_bounds is not None:
+            bounds_tuple = tuple(clip_bounds)
+            if len(bounds_tuple) != 2:
+                raise ValueError(f"clip_bounds must be a 2-tuple (lo, hi), got length {len(bounds_tuple)}")
             has_clip = 1
-            clip_lo = float(clip_bounds[0])
-            clip_hi = float(clip_bounds[1])
+            clip_lo = float(bounds_tuple[0])
+            clip_hi = float(bounds_tuple[1])
         out_handle = ctypes.c_void_p()
         _safe_call(
             _LIB.FLC_BoosterCreateCompositeAdditive(
@@ -8518,6 +8525,12 @@ class Booster:
             )
         )
         bst = cls._from_handle(out_handle)
+        if primary is not None:
+            n_raw = bst.num_feature()
+            p_names = primary.feature_name()[:n_raw]
+            s_names = secondary.feature_name()[:n_raw]
+            if len(p_names) == n_raw and len(s_names) == n_raw and p_names != s_names:
+                raise ValueError(f"primary and secondary raw feature names do not match: {p_names!r} != {s_names!r}")
         pcat = (
             primary.pandas_categorical
             if (primary is not None and primary.pandas_categorical is not None)
@@ -8552,7 +8565,15 @@ class Booster:
         w_arr = np.ascontiguousarray([float(v) for v in weights], dtype=np.float64)
         if w_arr.ndim != 1 or w_arr.size == 0:
             raise ValueError("weights must be a non-empty 1-D sequence")
-        top_arr = np.ascontiguousarray([int(c) for c in top_col_indices], dtype=np.int32)
+        parsed_top: List[int] = []
+        for c in top_col_indices:
+            if isinstance(c, (bool, np.bool_)):
+                raise ValueError(f"top_col_indices must contain integer column indices, got {c!r}")
+            try:
+                parsed_top.append(operator.index(c))
+            except TypeError as exc:
+                raise ValueError(f"top_col_indices must contain integer column indices, got {c!r}") from exc
+        top_arr = np.ascontiguousarray(parsed_top, dtype=np.int32)
         top_ptr = top_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)) if top_arr.size > 0 else None
         out_handle = ctypes.c_void_p()
         _safe_call(

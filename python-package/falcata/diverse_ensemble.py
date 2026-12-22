@@ -5344,12 +5344,13 @@ class DiverseEnsemble:
                 )
 
     def to_booster(self) -> Booster:
-        """Return the single compiled pruned native ``Booster`` (unified across raw and oblique families).
+        """Return the single compiled pruned native ``Booster``.
 
-        When oblique features were enabled during training, the ``ObliquePool`` is embedded
-        natively inside the returned C++ ``Booster`` (with zero-term overhead when all oblique
-        families were pruned), so ``booster.predict(X_raw)`` works directly on raw inputs across
-        CPU and CUDA and persists through ``save_model()`` (text and ``.falb``) without sidecars.
+        Flat pure-tree ensembles (including mixed ``linear_tree`` + piecewise-constant merges
+        without clipping) export as a flat ``GBDT`` ``Booster`` supporting CPU and CUDA inference
+        plus ``.falb`` / text persistence. Clipped linear-tree hybrids and pure-tree L2 residual
+        stacked ensembles export as a native C++ ``CompositeBoosting`` ``Booster`` supporting
+        CPU inference, ``FLCC``/``.falb`` and text persistence, and ``compress("auto")``.
         """
         if self.selection_ is None:
             raise FalcataError("DiverseEnsemble has not been fitted yet.")
@@ -5395,7 +5396,11 @@ class DiverseEnsemble:
         lin_bst = getattr(self, "linear_booster_", None)
         if lin_bst is not None:
             sig_scale = float(self.base_params.get("sigmoid", 1.0)) if self.task == "binary" else 1.0
-            lin_obj: Optional[str] = f"binary sigmoid:{sig_scale:.17g}" if self.task == "binary" else None
+            lin_obj: Optional[str] = (
+                f"binary sigmoid:{sig_scale:.17g}"
+                if self.task == "binary"
+                else ("regression" if self.task == "regression" else None)
+            )
             return Booster.create_composite_additive(
                 self.unified_booster_,
                 lin_bst,
@@ -5639,6 +5644,23 @@ class DiverseEnsemble:
                 _validate_l2_predict_kwargs(kwargs)
             elif getattr(self, "linear_booster_", None) is not None:
                 _validate_hybrid_predict_kwargs(kwargs, context="hybrid linear_tree/log1p/RFF/Neural models")
+            if kwargs.get("validate_features") and PANDAS_INSTALLED and isinstance(X, pd_DataFrame):
+                expected_names = getattr(self, "feature_names_", None)
+                if expected_names is not None:
+                    got_names = [str(c) for c in X.columns]
+                    if got_names != list(expected_names):
+                        raise FalcataError(
+                            "The feature names in data do not match training feature names: "
+                            f"expected {list(expected_names)!r}, got {got_names!r}."
+                        )
+            if _is_scipy_spmatrix(X):
+                from .compressor.auto import AutoCompressedModel  # noqa: PLC0415
+
+                if isinstance(self.compressed_model_, AutoCompressedModel):
+                    return np.asarray(
+                        self.to_booster().predict(X, raw_score=raw_score, **kwargs),
+                        dtype=np.float64,
+                    )
             return np.asarray(self.compressed_model_.predict(X, raw_score=raw_score, **kwargs), dtype=np.float64)
         res = self.selection_
         sig_scale = float(self.base_params.get("sigmoid", 1.0)) if self.task == "binary" else 1.0

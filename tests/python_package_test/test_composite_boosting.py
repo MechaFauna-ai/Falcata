@@ -237,3 +237,150 @@ def test_diverse_ensemble_linear_and_l2_compile_to_native_booster(tmp_path):
     np.testing.assert_allclose(ens_l2.predict(X_te), p_ens_l2, rtol=1e-5, atol=1e-5)
     cm_l2_rt = flc.AutoCompressedModel.from_bytes(cm_l2.to_bytes())
     np.testing.assert_allclose(cm_l2_rt.predict(X_te), p_ens_l2, rtol=1e-5, atol=1e-5)
+
+
+def test_composite_review_regressions(tmp_path):
+    """Regression tests for dual-review findings (FLCC pandas_categorical, leaf APIs, routing, bounds, sigmoid, merges)."""
+    pd = pytest.importorskip("pandas")
+    scipy_sparse = pytest.importorskip("scipy.sparse")
+
+    rng = np.random.default_rng(9281)
+    n_tr, n_te = 260, 60
+    cats = pd.Categorical(rng.choice(["A", "B", "C"], size=n_tr + n_te), categories=["A", "B", "C"])
+    df = pd.DataFrame(
+        {
+            "x0": rng.standard_normal(n_tr + n_te).astype(np.float32),
+            "x1": rng.standard_normal(n_tr + n_te).astype(np.float32),
+            "x2": rng.standard_normal(n_tr + n_te).astype(np.float32),
+            "c0": cats,
+        }
+    )
+    y_reg = (1.5 * df["x0"].to_numpy() - 0.8 * df["x1"].to_numpy() + (df["c0"] == "B").to_numpy() * 1.2).astype(
+        np.float32
+    )
+    df_tr, df_te = df.iloc[:n_tr].copy(), df.iloc[n_tr:].copy()
+
+    b1 = flc.train(
+        {"objective": "regression", "num_leaves": 7, "verbosity": -1}, flc.Dataset(df_tr, label=y_reg[:n_tr]), 8
+    )
+    b2 = flc.train(
+        {
+            "objective": "regression",
+            "linear_tree": True,
+            "linear_lambda": 0.2,
+            "num_leaves": 5,
+            "min_data_in_leaf": 15,
+            "verbosity": -1,
+        },
+        flc.Dataset(df_tr, label=y_reg[:n_tr], params={"linear_tree": True}),
+        5,
+    )
+
+    # 1. Fractional clip bounds must preserve pandas_categorical through FLCC binary save/load & pickle.
+    comp = flc.Booster.create_composite_additive(b1, b2, clip_bounds=(-3.7183, 516.6), objective="regression_l2")
+    p_ref = comp.predict(df_te)
+    flcc_path = tmp_path / "cat_comp.falb"
+    comp.save_model(str(flcc_path), format="falb")
+    rt_file = flc.Booster(model_file=str(flcc_path))
+    assert rt_file.pandas_categorical == [["A", "B", "C"]]
+    # Reversed category order in DataFrame must still produce identical predictions!
+    df_te_rev = df_te.copy()
+    df_te_rev["c0"] = pd.Categorical(df_te["c0"].astype(str), categories=["C", "B", "A"])
+    np.testing.assert_allclose(rt_file.predict(df_te_rev), p_ref, rtol=1e-11, atol=1e-11)
+    rt_pkl = pickle.loads(pickle.dumps(comp))
+    assert rt_pkl.pandas_categorical == [["A", "B", "C"]]
+    np.testing.assert_allclose(rt_pkl.predict(df_te_rev), p_ref, rtol=1e-11, atol=1e-11)
+
+    # 2. Incompatible pandas_categorical between primary & secondary must be rejected.
+    df_tr_rev = df_tr.copy()
+    df_tr_rev["c0"] = pd.Categorical(df_tr["c0"].astype(str), categories=["C", "B", "A"])
+    b2_rev = flc.train(
+        {"objective": "regression", "num_leaves": 5, "verbosity": -1}, flc.Dataset(df_tr_rev, label=y_reg[:n_tr]), 5
+    )
+    with pytest.raises(ValueError, match="pandas_categorical"):
+        flc.Booster.create_composite_additive(b1, b2_rev)
+
+    # 3. GetLeafValue / SetLeafValue fail cleanly with FalcataError (no null deref).
+    with pytest.raises(flc.basic.FalcataError, match="CompositeBoosting"):
+        comp.get_leaf_output(0, 0)
+
+    # 4. Native C API auto-device routing chooses CPU cleanly without failing on TreesInRange.
+    X_np = rng.standard_normal((16, 4)).astype(np.float32)
+    np.testing.assert_allclose(comp.predict(X_np, device=None), comp.predict(X_np, device="cpu"), rtol=1e-12)
+    # Sparse CSR prediction works on CompositeBoosting.
+    np.testing.assert_allclose(comp.predict(scipy_sparse.csr_matrix(X_np)), comp.predict(X_np), rtol=1e-12)
+
+    # 5. High-precision binary sigmoid is preserved through inheritance & FLCC round-trip.
+    sig = 1.23456789
+    y_bin = (y_reg[:n_tr] > 0.0).astype(np.float32)
+    X_tr_np = rng.standard_normal((n_tr, 4)).astype(np.float32)
+    X_te_np = rng.standard_normal((n_te, 4)).astype(np.float32)
+    bb1 = flc.train(
+        {"objective": "binary", "sigmoid": sig, "num_leaves": 7, "verbosity": -1}, flc.Dataset(X_tr_np, label=y_bin), 8
+    )
+    bb2 = flc.train(
+        {"objective": "binary", "sigmoid": sig, "num_leaves": 5, "verbosity": -1}, flc.Dataset(X_tr_np, label=y_bin), 6
+    )
+    comp_sig = flc.Booster.create_composite_additive(bb1, bb2)
+    raw_ref = bb1.predict(X_te_np, raw_score=True) + bb2.predict(X_te_np, raw_score=True)
+    prob_ref = 1.0 / (1.0 + np.exp(-sig * raw_ref))
+    np.testing.assert_allclose(comp_sig.predict(X_te_np), prob_ref, rtol=1e-12, atol=1e-12)
+
+    # 6. Invalid objective syntax & clip/top_col validation.
+    with pytest.raises(flc.basic.FalcataError, match="invalid objective parameter"):
+        flc.Booster.create_composite_additive(bb1, bb2, objective="binary sigmoid=2")
+    with pytest.raises(flc.basic.FalcataError, match="invalid sigmoid"):
+        flc.Booster.create_composite_additive(bb1, bb2, objective="binary sigmoid:nan")
+    with pytest.raises(ValueError, match="2-tuple"):
+        flc.Booster.create_composite_additive(bb1, bb2, clip_bounds=(0.0, 1.0, 2.0))  # type: ignore[arg-type]
+
+    # 7. AutoCompressor rejects explicit CUDA on CompositeBoosting and reports real node/leaf counts.
+    with pytest.raises(flc.basic.FalcataError, match="cuda"):
+        flc.compress(comp_sig, method="auto", device="cuda")
+    cm = flc.compress(comp_sig, method="auto")
+    assert cm.plan["original_num_nodes"] > 0
+    assert cm.plan["original_num_leaves"] > 0
+
+    # 8. Mixed merge with zero-weight linear member clears linear_tree metadata, and FALB split importance is order-independent.
+    b_lin_np = flc.train(
+        {
+            "objective": "regression",
+            "linear_tree": True,
+            "linear_lambda": 0.2,
+            "num_leaves": 5,
+            "min_data_in_leaf": 15,
+            "verbosity": -1,
+        },
+        flc.Dataset(X_tr_np, label=y_reg[:n_tr], params={"linear_tree": True}),
+        5,
+    )
+    b_c_np = flc.train(
+        {"objective": "regression", "num_leaves": 5, "verbosity": -1}, flc.Dataset(X_tr_np, label=y_reg[:n_tr]), 5
+    )
+    m_zero = flc.merge_boosters([b_lin_np, b_c_np], weights=[0.0, 1.0])
+    assert "[linear_tree: 0]" in m_zero.model_to_string()
+    b_lin_falb = flc.Booster(model_bin=b_lin_np.model_to_binary())
+    m_first = flc.merge_boosters([b_c_np, b_lin_falb], weights=[0.5, 0.5])
+    m_second = flc.merge_boosters([b_lin_falb, b_c_np], weights=[0.5, 0.5])
+    np.testing.assert_allclose(m_first.feature_importance("split"), m_second.feature_importance("split"))
+
+    # 9. Bounds check: L2 composite with large intercept reports upper bound >= observed prediction.
+    y_mc = (np.arange(n_tr) % 2).astype(np.float32)
+    b_l1 = flc.train(
+        {"objective": "multiclass", "num_class": 2, "num_leaves": 5, "verbosity": -1},
+        flc.Dataset(X_tr_np, label=y_mc),
+        4,
+    )
+    b_l2 = flc.train(
+        {"objective": "regression", "num_leaves": 5, "verbosity": -1},
+        flc.Dataset(rng.standard_normal((n_tr, 7)).astype(np.float32), label=y_reg[:n_tr]),
+        4,
+    )
+    comp_l2 = flc.Booster.create_composite_l2_stack(
+        b_l1, b_l2, weights=[0.5, 0.5], intercept=100.0, objective="regression"
+    )
+    p_l2 = comp_l2.predict(X_te_np)
+    assert comp_l2.upper_bound() >= float(np.max(p_l2)) - 1e-9
+    assert comp_l2.lower_bound() <= float(np.min(p_l2)) + 1e-9
+    with pytest.raises(ValueError, match="integer"):
+        flc.Booster.create_composite_l2_stack(b_l1, b_l2, weights=[0.5, 0.5], top_col_indices=[0.5])  # type: ignore[list-item]
