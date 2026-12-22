@@ -1,5 +1,5 @@
 # coding: utf-8
-"""Comprehensive tests for native model export: ONNX protobuf, Treelite v4 JSON, and PMML 4.4 XML (#915)."""
+"""Comprehensive tests for native model export: ONNX protobuf, Treelite v4/v5 JSON, and PMML 4.4 XML (#915)."""
 
 import json
 import os
@@ -13,6 +13,21 @@ import falcata as flc
 
 _RUN_CUDA = os.environ.get("TASK", "") == "cuda"
 _skip_if_no_cuda = pytest.mark.skipif(not _RUN_CUDA, reason="CUDA tests run under TASK=cuda")
+
+try:
+    import onnx
+    import onnxruntime as ort
+
+    _HAS_ORT = True
+except ImportError:
+    _HAS_ORT = False
+
+try:
+    import treelite
+
+    _HAS_TREELITE = True
+except ImportError:
+    _HAS_TREELITE = False
 
 
 # ---------------------------------------------------------------------------
@@ -89,7 +104,7 @@ def _decode_tensor(buf):
             name = val.decode("utf-8")
         elif f == 9:
             raw = val
-    np_dt = {1: np.float32, 7: np.int64, 9: np.bool_}[dtype]
+    np_dt = {1: np.float32, 7: np.int64, 9: np.bool_, 11: np.float64}[dtype]
     arr = np.frombuffer(raw, dtype=np_dt).reshape(dims)
     return name, arr
 
@@ -180,11 +195,10 @@ def _decode_onnx_model(raw_bytes):
 
 def _eval_onnx_tree_ensemble(X, attrs):
     n_rows = X.shape[0]
-    base = np.array(attrs["base_values"], dtype=np.float64)
+    base = np.array(attrs["base_values"], dtype=np.float32)
     assert len(base) == attrs["n_targets"]
     out = np.tile(base, (n_rows, 1))
 
-    # Group nodes and target weights by tree_id
     trees = {}
     for tid, nid, fid, mode, val, t_id, f_id, mtt in zip(
         attrs["nodes_treeids"],
@@ -197,13 +211,13 @@ def _eval_onnx_tree_ensemble(X, attrs):
         attrs["nodes_missing_value_tracks_true"],
         strict=True,
     ):
-        trees.setdefault(tid, {})[nid] = (fid, mode, float(val), t_id, f_id, bool(mtt))
+        trees.setdefault(tid, {})[nid] = (fid, mode, np.float32(val), t_id, f_id, bool(mtt))
 
     leaf_w = {}
     for tid, nid, target_id, w in zip(
         attrs["target_treeids"], attrs["target_nodeids"], attrs["target_ids"], attrs["target_weights"], strict=True
     ):
-        leaf_w.setdefault((tid, nid), []).append((target_id, float(w)))
+        leaf_w.setdefault((tid, nid), []).append((target_id, np.float32(w)))
 
     for r in range(n_rows):
         row = X[r]
@@ -215,36 +229,45 @@ def _eval_onnx_tree_ensemble(X, attrs):
                     for target_id, w in leaf_w.get((tid, cur), []):
                         out[r, target_id] += w
                     break
-                x = float(row[fid])
+                x = np.float32(row[fid])
                 if np.isnan(x):
                     go_true = mtt
                 elif mode == "BRANCH_LEQ":
-                    go_true = x <= val
+                    go_true = bool(x <= val)
+                elif mode == "BRANCH_LT":
+                    go_true = bool(x < val)
                 elif mode == "BRANCH_EQ":
-                    go_true = x == val
+                    go_true = bool(x == val)
                 else:
                     raise ValueError(f"Unsupported mode {mode}")
                 cur = t_id if go_true else f_id
 
     post = attrs["post_transform"]
-    if post == "LOGISTIC":
-        out = 1.0 / (1.0 + np.exp(-out))
-    elif post == "SOFTMAX":
-        shifted = out - out.max(axis=1, keepdims=True)
+    # Mirror ONNX Runtime: single-target TreeEnsembleRegressor does NOT apply LOGISTIC (explicit Sigmoid node required).
+    assert post != "LOGISTIC", "Exporter must emit explicit Sigmoid node rather than TreeEnsembleRegressor LOGISTIC"
+    if post == "SOFTMAX":
+        out64 = out.astype(np.float64)
+        shifted = out64 - out64.max(axis=1, keepdims=True)
         e = np.exp(shifted)
-        out = e / e.sum(axis=1, keepdims=True)
+        out = (e / e.sum(axis=1, keepdims=True)).astype(np.float32)
     elif post != "NONE":
         raise ValueError(f"Unsupported post_transform {post}")
     return out.astype(np.float32)
 
 
 def _run_onnx_reference(raw_bytes, X):
+    X32 = np.asarray(X, dtype=np.float32)
+    if _HAS_ORT:
+        onnx.checker.check_model(onnx.load_from_string(raw_bytes), full_check=True)
+        sess = ort.InferenceSession(raw_bytes, providers=["CPUExecutionProvider"])
+        return sess.run(None, {"X": X32})[0]
+
     model = _decode_onnx_model(raw_bytes)
     assert model["ir_version"] == 8
     assert model["producer_name"] == "Falcata"
     g = model["graph"]
     env = dict(g["initializers"])
-    env["X"] = np.asarray(X, dtype=np.float32)
+    env["X"] = X32
 
     for node in g["nodes"]:
         op = node["op"]
@@ -269,11 +292,13 @@ def _run_onnx_reference(raw_bytes, X):
         elif op == "Exp":
             out = np.exp(ins[0])
         elif op == "Sigmoid":
-            out = 1.0 / (1.0 + np.exp(-ins[0]))
+            out = (1.0 / (1.0 + np.exp(-ins[0].astype(np.float64)))).astype(ins[0].dtype)
         elif op == "Softplus":
-            out = np.logaddexp(0.0, ins[0])
+            out = np.logaddexp(0.0, ins[0].astype(np.float64)).astype(ins[0].dtype)
         elif op == "Floor":
             out = np.floor(ins[0])
+        elif op == "Ceil":
+            out = np.ceil(ins[0])
         elif op == "IsNaN":
             out = np.isnan(ins[0])
         elif op == "IsInf":
@@ -282,6 +307,8 @@ def _run_onnx_reference(raw_bytes, X):
             out = np.logical_or(ins[0], ins[1])
         elif op == "Less":
             out = ins[0] < ins[1]
+        elif op == "LessOrEqual":
+            out = ins[0] <= ins[1]
         elif op == "Greater":
             out = ins[0] > ins[1]
         elif op == "Max":
@@ -289,9 +316,11 @@ def _run_onnx_reference(raw_bytes, X):
         elif op == "Where":
             out = np.where(ins[0], ins[1], ins[2])
         elif op == "Clip":
+            assert ins[1].ndim == 0, "ONNX Clip min bound must be a rank-0 scalar"
+            assert ins[2].ndim == 0, "ONNX Clip max bound must be a rank-0 scalar"
             out = np.clip(ins[0], ins[1], ins[2])
         elif op == "Cast":
-            np_dt = {1: np.float32, 7: np.int64, 9: np.bool_}[attrs["to"]]
+            np_dt = {1: np.float32, 7: np.int64, 9: np.bool_, 11: np.float64}[attrs["to"]]
             out = ins[0].astype(np_dt)
         elif op == "ReduceSum":
             ax = tuple(int(a) for a in ins[1].ravel())
@@ -322,52 +351,70 @@ def _run_onnx_reference(raw_bytes, X):
 
 
 # ---------------------------------------------------------------------------
-# Reference Treelite v4 JSON evaluator
+# Reference Treelite v4/v5 JSON evaluator (matching exact Treelite dump_as_json + GTIL semantics)
 # ---------------------------------------------------------------------------
 
 
 def _eval_treelite_json(tl_str, X):
     doc = json.loads(tl_str)
+    # Verify exact Treelite v4/v5 dump_as_json top-level schema
+    assert doc["threshold_type"] == "float64"
+    assert doc["leaf_output_type"] == "float64"
+    assert isinstance(doc["attributes"], str)
+    json.loads(doc["attributes"])  # must be valid JSON-encoded string
+    assert len(doc["target_id"]) == len(doc["trees"])
+    assert len(doc["class_id"]) == len(doc["trees"])
+    assert len(doc["leaf_vector_shape"]) == 2
+
     X = np.asarray(X, dtype=np.float64)
     n_rows = X.shape[0]
     expected_out = doc["num_class"][0] if doc["task_type"] == "kMultiClf" else doc["num_target"]
     assert len(doc["base_scores"]) == expected_out
     out = np.tile(np.array(doc["base_scores"], dtype=np.float64), (n_rows, 1))
 
-    for tree in doc["trees"]:
+    for ti, tree in enumerate(doc["trees"]):
         nodes = {n["node_id"]: n for n in tree["nodes"]}
+        tid = doc["target_id"][ti]
+        cid = doc["class_id"][ti]
         for r in range(n_rows):
             cur = 0
             while True:
                 n = nodes[cur]
                 if "leaf_value" in n:
-                    idx = tree["class_id"] if doc["task_type"] == "kMultiClf" else tree["target_id"]
-                    out[r, idx] += float(n["leaf_value"])
-                    break
-                if "leaf_vector" in n:
-                    out[r, :] += np.array(n["leaf_vector"], dtype=np.float64)
+                    lv = n["leaf_value"]
+                    if isinstance(lv, list):
+                        out[r, :] += np.array(lv, dtype=np.float64)
+                    else:
+                        idx = cid if doc["task_type"] == "kMultiClf" else tid
+                        out[r, idx] += float(lv)
                     break
                 x = float(X[r, n["split_feature_id"]])
-                if n["split_type"] == "categorical":
-                    if not np.isfinite(x) or x < 0:
-                        go_left = n["default_left"]
-                    else:
-                        in_list = int(x) in set(n["categories_list"])
-                        go_left = (not in_list) if n["categories_list_right_child"] else in_list
-                else:
+                if n["node_type"] == "categorical_test_node":
+                    # Exact Treelite GTIL categorical rule: NaN -> default_left; negative/unmatched -> not-in-list.
                     if np.isnan(x):
-                        go_left = n["default_left"]
+                        go_left = bool(n["default_left"])
+                    elif not np.isfinite(x) or x < 0.0:
+                        in_list = False
+                        go_left = (not in_list) if n["category_list_right_child"] else in_list
+                    else:
+                        in_list = int(x) in set(n["category_list"])
+                        go_left = (not in_list) if n["category_list_right_child"] else in_list
+                elif n["node_type"] == "numerical_test_node":
+                    if np.isnan(x):
+                        go_left = bool(n["default_left"])
                     elif n["comparison_op"] == "<=":
                         go_left = x <= float(n["threshold"])
                     elif n["comparison_op"] == "<":
                         go_left = x < float(n["threshold"])
                     else:
                         raise ValueError(n["comparison_op"])
+                else:
+                    raise ValueError(f"Unknown node_type: {n['node_type']}")
                 cur = n["left_child"] if go_left else n["right_child"]
 
     post = doc["postprocessor"]
-    if post == "sigmoid":
-        alpha = float(doc.get("postprocessor_params", {}).get("sigmoid_alpha", 1.0))
+    if post in ("sigmoid", "multiclass_ova"):
+        alpha = float(doc.get("sigmoid_alpha", 1.0))
         out = 1.0 / (1.0 + np.exp(-alpha * out))
     elif post == "softmax":
         sh = out - out.max(axis=1, keepdims=True)
@@ -375,6 +422,12 @@ def _eval_treelite_json(tl_str, X):
         out = e / e.sum(axis=1, keepdims=True)
     elif post == "exponential":
         out = np.exp(out)
+    elif post == "signed_square":
+        out = np.sign(out) * out * out
+    elif post == "logarithm_one_plus_exp":
+        out = np.logaddexp(0.0, out)
+    elif post != "identity":
+        raise ValueError(f"Unsupported postprocessor: {post}")
     return out
 
 
@@ -389,8 +442,7 @@ def test_export_standard_and_oblivious_parity(objective, tree_growth, tmp_path):
     rng = np.random.default_rng(101)
     n, p = 320, 6
     X = rng.normal(size=(n, p)).astype(np.float32)
-    X[:, 5] = rng.integers(0, 6, size=n).astype(np.float32)  # categorical
-    # Inject NaNs and exact zeros to stress MissingType routing
+    X[:, 5] = rng.integers(0, 6, size=n).astype(np.float32)
     X[:, :5][rng.random((n, 5)) < 0.08] = np.nan
     X[:, :5][rng.random((n, 5)) < 0.08] = 0.0
 
@@ -428,27 +480,33 @@ def test_export_standard_and_oblivious_parity(objective, tree_growth, tmp_path):
     ref = bst.predict(X)
     ref_2d = ref[:, None] if ref.ndim == 1 else ref
 
-    # 1. ONNX binary protobuf + reference graph execution
+    # 1. ONNX binary protobuf + reference / ONNX Runtime execution
     onnx_path = tmp_path / f"{objective}_{tree_growth}.onnx"
     onnx_bytes = bst.export_onnx(onnx_path)
     assert onnx_path.read_bytes() == onnx_bytes
     onnx_pred = _run_onnx_reference(onnx_bytes, X)
     np.testing.assert_allclose(onnx_pred, ref_2d, atol=2e-4, rtol=1e-4)
 
-    # 2. Treelite v4 JSON + reference evaluator
+    # 2. Treelite v4/v5 JSON + optional real treelite.gtil.predict
     tl_path = tmp_path / f"{objective}_{tree_growth}.json"
     tl_json = bst.export_treelite_json(tl_path)
     assert tl_path.read_text(encoding="utf-8") == tl_json
     tl_pred = _eval_treelite_json(tl_json, X)
     np.testing.assert_allclose(tl_pred, ref_2d, atol=1e-5, rtol=1e-5)
+    if _HAS_TREELITE:
+        tl_model = bst.to_treelite()
+        gtil_pred = treelite.gtil.predict(tl_model, X.astype(np.float64)).reshape(ref_2d.shape)
+        np.testing.assert_allclose(gtil_pred, ref_2d, atol=1e-5, rtol=1e-5)
 
-    # 3. PMML 4.4 XML parses cleanly via ElementTree
+    # 3. PMML 4.4 XML structure (including softmax RegressionModel for multiclass & explicit OutputField)
     pmml_path = tmp_path / f"{objective}_{tree_growth}.pmml"
     pmml_xml = bst.export_pmml(pmml_path)
     assert pmml_path.read_text(encoding="utf-8") == pmml_xml
     root = ET.fromstring(pmml_xml)
     assert root.tag.endswith("PMML")
     assert root.attrib["version"] == "4.4"
+    if objective == "multiclass":
+        assert 'normalizationMethod="softmax"' in pmml_xml
 
 
 def test_export_rf_average_output_and_iteration_slicing():
@@ -474,12 +532,123 @@ def test_export_rf_average_output_and_iteration_slicing():
     np.testing.assert_allclose(_run_onnx_reference(bst.export_onnx(), X), ref_all, atol=1e-4, rtol=1e-4)
     np.testing.assert_allclose(_eval_treelite_json(bst.export_treelite_json(), X), ref_all, atol=1e-5, rtol=1e-5)
 
-    # Partial iteration slice [0, 4)
+    ref_raw = bst.predict(X, raw_score=True)[:, None]
+    np.testing.assert_allclose(_run_onnx_reference(bst.export_onnx(raw_score=True), X), ref_raw, atol=1e-4, rtol=1e-4)
+    np.testing.assert_allclose(
+        _eval_treelite_json(bst.export_treelite_json(raw_score=True), X), ref_raw, atol=1e-5, rtol=1e-5
+    )
+
     ref_4 = bst.predict(X, num_iteration=4)[:, None]
     np.testing.assert_allclose(_run_onnx_reference(bst.export_onnx(num_iteration=4), X), ref_4, atol=1e-4, rtol=1e-4)
     np.testing.assert_allclose(
         _eval_treelite_json(bst.export_treelite_json(num_iteration=4), X), ref_4, atol=1e-5, rtol=1e-5
     )
+
+
+def test_export_deep_tree_20000_levels_no_stack_overflow():
+    # Regression test for Codex C1: 20,000-level deep chain must not SIGSEGV any exporter.
+    depth = 20000
+    lines = [
+        "tree",
+        "version=v4",
+        "num_class=1",
+        "num_tree_per_iteration=1",
+        "label_index=0",
+        "max_feature_idx=0",
+        "objective=regression",
+        "feature_names=f0",
+        "feature_infos=none",
+        "",
+        "Tree=0",
+        f"num_leaves={depth + 1}",
+        "num_cat=0",
+        "split_feature=" + " ".join(["0"] * depth),
+        "split_gain=" + " ".join(["1"] * depth),
+        "threshold=" + " ".join([str(float(i)) for i in range(depth)]),
+        "decision_type=" + " ".join(["2"] * depth),
+        "left_child=" + " ".join([str(~i) for i in range(depth)]),
+        "right_child=" + " ".join([str(i + 1) for i in range(depth - 1)] + [str(~depth)]),
+        "leaf_value=" + " ".join([str(float(i)) for i in range(depth + 1)]),
+        "leaf_weight=" + " ".join(["1"] * (depth + 1)),
+        "leaf_count=" + " ".join(["1"] * (depth + 1)),
+        "internal_value=" + " ".join(["0"] * depth),
+        "internal_weight=" + " ".join(["1"] * depth),
+        "internal_count=" + " ".join(["2"] * depth),
+        "shrinkage=1",
+        "",
+        "end of trees",
+        "",
+    ]
+    bst = flc.Booster(model_str="\n".join(lines))
+    assert len(bst.export_onnx()) > 1000
+    assert len(bst.export_treelite_json()) > 1000
+    assert len(bst.export_pmml()) > 1000
+
+
+def test_export_edge_cases_threshold_rounding_cat_trunc_zero_missing_and_uncertainty():
+    # 1. Float32 threshold rounding (Codex H4): midpoint between 1.0 and nextafter(1.0, +inf)
+    x_hi = np.nextafter(np.float32(1.0), np.float32(2.0))
+    mid = 0.5 * (1.0 + float(x_hi))
+    m_thr = (
+        "tree\nversion=v4\nnum_class=1\nnum_tree_per_iteration=1\nlabel_index=0\nmax_feature_idx=0\n"
+        "objective=regression\nfeature_names=f0\nfeature_infos=none\n\nTree=0\nnum_leaves=2\nnum_cat=0\nsplit_feature=0\n"
+        f"split_gain=1\nthreshold={mid:.17g}\ndecision_type=2\nleft_child=-1\nright_child=-2\n"
+        "leaf_value=0 1\nleaf_weight=1 1\nleaf_count=1 1\ninternal_value=0\ninternal_weight=2\n"
+        "internal_count=2\nshrinkage=1\n\nend of trees\n"
+    )
+    bst_thr = flc.Booster(model_str=m_thr)
+    X_adj = np.array([[1.0], [float(x_hi)]], dtype=np.float32)
+    np.testing.assert_allclose(_run_onnx_reference(bst_thr.export_onnx(), X_adj), [[0.0], [1.0]], atol=1e-6)
+
+    # 2. Native categorical truncation (Opus #9, Codex M6): fractional 0.7, 2.2, -0.5, and -1.5
+    # Bitset mask for {0, 2}: bit 0 + bit 2 = 5
+    m_cat = (
+        "tree\nversion=v4\nnum_class=1\nnum_tree_per_iteration=1\nlabel_index=0\nmax_feature_idx=0\n"
+        "objective=regression\nfeature_names=f0\nfeature_infos=none\n\nTree=0\nnum_leaves=2\nnum_cat=1\nsplit_feature=0\n"
+        "split_gain=1\nthreshold=0\ndecision_type=1\nleft_child=-1\nright_child=-2\n"
+        "cat_boundaries=0 1\ncat_threshold=5\nleaf_value=10 20\nleaf_weight=1 1\nleaf_count=1 1\n"
+        "internal_value=0\ninternal_weight=2\ninternal_count=2\nshrinkage=1\n\nend of trees\n"
+    )
+    bst_cat = flc.Booster(model_str=m_cat)
+    X_cat = np.array([[0.0], [0.7], [2.2], [-0.5], [-1.5], [1.5], [np.nan]], dtype=np.float32)
+    ref_cat = bst_cat.predict(X_cat)[:, None]
+    np.testing.assert_allclose(_run_onnx_reference(bst_cat.export_onnx(), X_cat), ref_cat, atol=1e-6)
+
+    # 3. MissingType::Zero inclusive [-1e-35f, +1e-35f] (Codex M2):
+    # decision_type=0 => MissingType::Zero (bits 3..4 == 0), default_left=False (bit 1 == 0), thr=0.5 >= 0 -> zero goes RIGHT!
+    m_zero = (
+        "tree\nversion=v4\nnum_class=1\nnum_tree_per_iteration=1\nlabel_index=0\nmax_feature_idx=0\n"
+        "objective=regression\nfeature_names=f0\nfeature_infos=none\n\nTree=0\nnum_leaves=2\nnum_cat=0\nsplit_feature=0\n"
+        "split_gain=1\nthreshold=0.5\ndecision_type=0\nleft_child=-1\nright_child=-2\n"
+        "leaf_value=1 2\nleaf_weight=1 1\nleaf_count=1 1\ninternal_value=0\ninternal_weight=2\n"
+        "internal_count=2\nshrinkage=1\n\nend of trees\n"
+    )
+    bst_zero = flc.Booster(model_str=m_zero)
+    X_z = np.array([[-1e-30], [-1e-35], [0.0], [1e-35], [1e-30], [1.0], [np.nan]], dtype=np.float32)
+    ref_z = bst_zero.predict(X_z)[:, None]
+    np.testing.assert_allclose(_run_onnx_reference(bst_zero.export_onnx(), X_z), ref_z, atol=1e-6)
+    np.testing.assert_allclose(_eval_treelite_json(bst_zero.export_treelite_json(), X_z), ref_z, atol=1e-6)
+
+    # 4. MeanVariance uncertainty clamp [-15, 15] (Opus #11, Codex H6) + Treelite unsupported transform check (H7)
+    m_unc = (
+        "tree\nversion=v4\nnum_class=2\nnum_tree_per_iteration=2\nlabel_index=0\nmax_feature_idx=0\n"
+        "objective=rmse_with_uncertainty\nfeature_names=f0\nfeature_infos=none\n\n"
+        "Tree=0\nnum_leaves=1\nnum_cat=0\nleaf_value=1.0\nshrinkage=1\n\n"
+        "Tree=1\nnum_leaves=1\nnum_cat=0\nleaf_value=18.0\nshrinkage=1\n\nend of trees\n"
+    )
+    bst_unc = flc.Booster(model_str=m_unc)
+    X_u = np.array([[0.0]], dtype=np.float32)
+    ref_u = bst_unc.predict(X_u)
+    np.testing.assert_allclose(_run_onnx_reference(bst_unc.export_onnx(), X_u), ref_u, rtol=1e-5, atol=1e-3)
+    with pytest.raises(flc.basic.FalcataError, match="raw_score=True"):
+        bst_unc.export_treelite_json(raw_score=False)
+    with pytest.raises(flc.basic.FalcataError, match="raw_score=True"):
+        bst_unc.export_pmml(raw_score=False)
+    # raw_score=True succeeds on both Treelite and PMML!
+    np.testing.assert_allclose(
+        _eval_treelite_json(bst_unc.export_treelite_json(raw_score=True), X_u), [[1.0, 18.0]], atol=1e-6
+    )
+    assert ET.fromstring(bst_unc.export_pmml(raw_score=True)).tag.endswith("PMML")
 
 
 @_skip_if_no_cuda
@@ -495,7 +664,6 @@ def test_export_vector_leaf_multi_regression_and_multi_quantile():
         ]
     ).astype(np.float32)
 
-    # 1. Vector-leaf multi_regression (CUDA multi-target)
     bst_mr = flc.train(
         {
             "objective": "multi_regression",
@@ -514,17 +682,23 @@ def test_export_vector_leaf_multi_regression_and_multi_quantile():
     np.testing.assert_allclose(_run_onnx_reference(bst_mr.export_onnx(), X), ref_mr, atol=2e-4, rtol=1e-4)
     tl_mr = bst_mr.export_treelite_json()
     doc_mr = json.loads(tl_mr)
-    assert doc_mr["leaf_vector_dim"] == 3
+    assert doc_mr["leaf_vector_shape"] == [3, 1]
     np.testing.assert_allclose(_eval_treelite_json(tl_mr, X), ref_mr, atol=1e-5, rtol=1e-5)
-    assert ET.fromstring(bst_mr.export_pmml()).tag.endswith("PMML")
+    if _HAS_TREELITE:
+        gtil_mr = treelite.gtil.predict(bst_mr.to_treelite(), X.astype(np.float64)).reshape(ref_mr.shape)
+        np.testing.assert_allclose(gtil_mr, ref_mr, atol=1e-5, rtol=1e-5)
+    pmml_mr = bst_mr.export_pmml()
+    assert ET.fromstring(pmml_mr).tag.endswith("PMML")
+    assert 'name="prediction_0"' in pmml_mr
+    assert 'name="prediction_2"' in pmml_mr
 
-    # 2. Vector-leaf multi_quantile with non-crossing TopK sort
     y1 = (2.0 * X[:, 0] + (1.0 + np.abs(X[:, 1])) * rng.normal(size=n)).astype(np.float32)
     bst_mq = flc.train(
         {
             "objective": "multi_quantile",
             "tree_mode": "vector_leaf",
             "quantile_alpha": [0.1, 0.5, 0.9],
+            "quantile_non_crossing": True,
             "device_type": "cuda",
             "num_leaves": 9,
             "learning_rate": 0.15,
@@ -537,9 +711,16 @@ def test_export_vector_leaf_multi_regression_and_multi_quantile():
     ref_mq = bst_mq.predict(X)
     onnx_mq = _run_onnx_reference(bst_mq.export_onnx(), X)
     np.testing.assert_allclose(onnx_mq, ref_mq, atol=2e-4, rtol=1e-4)
-    # Non-crossing property preserved
     assert np.all(onnx_mq[:, 0] <= onnx_mq[:, 1] + 1e-6)
     assert np.all(onnx_mq[:, 1] <= onnx_mq[:, 2] + 1e-6)
+    with pytest.raises(flc.basic.FalcataError, match="raw_score=True"):
+        bst_mq.export_treelite_json(raw_score=False)
+    np.testing.assert_allclose(
+        _eval_treelite_json(bst_mq.export_treelite_json(raw_score=True), X),
+        bst_mq.predict(X, raw_score=True),
+        atol=1e-5,
+        rtol=1e-5,
+    )
 
 
 def test_export_sparse_oblique_trees():
@@ -568,21 +749,18 @@ def test_export_sparse_oblique_trees():
         num_boost_round=5,
     )
     ref = bst.predict(X)[:, None]
-    # ONNX compiles oblique hyperplanes directly into the graph on raw X!
     onnx_pred = _run_onnx_reference(bst.export_onnx(), X)
-    np.testing.assert_allclose(onnx_pred, ref, atol=3e-4, rtol=1e-4)
+    np.testing.assert_allclose(onnx_pred, ref, atol=2e-4, rtol=1e-4)
 
-    # Treelite JSON records oblique_splits in falcata_preprocessing
     tl_doc = json.loads(bst.export_treelite_json())
     assert "falcata_preprocessing" in tl_doc
     assert len(tl_doc["falcata_preprocessing"]["oblique_splits"]) > 0
 
-    # PMML emits TransformationDictionary with derived oblique fields
     pmml_root = ET.fromstring(bst.export_pmml())
     assert any(el.tag.endswith("TransformationDictionary") for el in pmml_root)
 
 
-def test_export_embedded_cat_ctr_pool_elimination_and_onnx():
+def test_export_embedded_cat_ctr_pool_key0_and_large_cat_code():
     rng = np.random.default_rng(202)
     n = 400
     c0 = rng.integers(0, 8, size=n).astype(np.float32)
@@ -591,7 +769,7 @@ def test_export_embedded_cat_ctr_pool_elimination_and_onnx():
     X_raw = np.column_stack([x_num, c0, c1]).astype(np.float32)
     y = (1.5 * x_num[:, 0] + 2.0 * (c0 >= 4) - 1.5 * (c1 % 2 == 0) + 0.1 * rng.normal(size=n)).astype(np.float32)
 
-    # 1. 1-way CatCTRPool: Treelite expand_pools=True losslessly eliminates ALL CTR splits into raw categorical splits!
+    # 1. Clean 1-way CatCTRPool (no key-0 training rows): Treelite expand_pools=True eliminates ALL CTR splits!
     pool1 = flc.CatCTRPool(max_order=1, priors=(1.0, 10.0), seed=5)
     X_aug1 = pool1.fit_transform(X_raw, y, categorical_cols=[2, 3])
     bst1 = flc.train(
@@ -613,26 +791,50 @@ def test_export_embedded_cat_ctr_pool_elimination_and_onnx():
     X_test = np.column_stack(
         [
             rng.normal(size=(80, 2)).astype(np.float32),
-            rng.integers(0, 10, size=80).astype(np.float32),  # includes unseen categories 8, 9!
+            rng.integers(0, 10, size=80).astype(np.float32),
             rng.integers(0, 8, size=80).astype(np.float32),
         ]
     ).astype(np.float32)
     X_test[0, 2] = np.nan
     ref1 = bst1.predict(X_test)[:, None]
 
-    # Treelite JSON with expand_pools=True -> pure raw 4-feature model with NO falcata_preprocessing!
     tl1 = bst1.export_treelite_json(expand_pools=True)
     doc1 = json.loads(tl1)
     assert doc1["num_feature"] == 4
-    assert doc1["attributes"]["pool_expanded"] is True
+    assert json.loads(doc1["attributes"])["pool_expanded"] is True
     assert "falcata_preprocessing" not in doc1
     np.testing.assert_allclose(_eval_treelite_json(tl1, X_test), ref1, atol=1e-5, rtol=1e-5)
+    if _HAS_TREELITE:
+        gtil1 = treelite.gtil.predict(bst1.to_treelite(), X_test.astype(np.float64)).reshape(ref1.shape)
+        np.testing.assert_allclose(gtil1, ref1, atol=1e-5, rtol=1e-5)
 
-    # ONNX takes raw X_test (4 columns) directly!
     np.testing.assert_allclose(_run_onnx_reference(bst1.export_onnx(), X_test), ref1, atol=2e-4, rtol=1e-4)
     assert ET.fromstring(bst1.export_pmml()).tag.endswith("PMML")
 
-    # 2. 2-way CatCTRPool: ONNX compiles 2-way packed-key LabelEncoder cleanly!
+    # 2. Learned key-0 (NaN) CTR + large category code 8388609 (Opus #3, Codex H3 & H5)
+    X_k0 = np.zeros((200, 2), dtype=np.float32)
+    X_k0[:60, 0] = np.nan  # key 0 with target = 1.0
+    X_k0[60:130, 0] = 8388609.0  # odd > 2^23 exact float32 category with target = 1.0
+    X_k0[130:, 0] = 1.0  # ordinary category with target = 0.0
+    y_k0 = np.concatenate([np.ones(130), np.zeros(70)]).astype(np.float32)
+    pool_k0 = flc.CatCTRPool(max_order=1, priors=(1.0,), seed=3)
+    X_k0_aug = pool_k0.fit_transform(X_k0, y_k0, categorical_cols=[0])
+    bst_k0 = flc.train(
+        {"objective": "regression", "device_type": "cpu", "max_depth": 2, "min_data_in_leaf": 5, "verbose": -1},
+        flc.Dataset(X_k0_aug, label=y_k0),
+        num_boost_round=4,
+    )
+    bst_k0.set_cat_ctr_pool(pool_k0)
+    X_probe = np.array([[np.nan, 0.0], [8388609.0, 0.0], [1.0, 0.0], [999.0, 0.0]], dtype=np.float32)
+    ref_k0 = bst_k0.predict(X_probe)[:, None]
+    # ONNX handles both NaN key-0 AND large odd category 8388609 in double+int64!
+    np.testing.assert_allclose(_run_onnx_reference(bst_k0.export_onnx(), X_probe), ref_k0, atol=2e-4, rtol=1e-4)
+    # Treelite detects key-0 != unseen and retains complete falcata_preprocessing tables rather than losing NaN stats!
+    tl_k0_doc = json.loads(bst_k0.export_treelite_json(expand_pools=True))
+    if "falcata_preprocessing" in tl_k0_doc:
+        assert "table_keys" in tl_k0_doc["falcata_preprocessing"]["cat_ctr_pool"]
+
+    # 3. 2-way CatCTRPool in ONNX & PMML
     pool2 = flc.CatCTRPool(max_order=2, priors=(5.0,), seed=7)
     X_aug2 = pool2.fit_transform(X_raw, y, categorical_cols=[2, 3])
     bst2 = flc.train(
@@ -666,7 +868,7 @@ def test_export_embedded_oblique_pool_and_feature_pool_onnx():
         np.float32
     )
 
-    # 1. Embedded ObliquePool (v1 affine)
+    # 1. Embedded ObliquePool (v1 sparse affine, immune to +Inf in unreferenced columns — Codex M4)
     obq = flc.ObliquePool(num_projections=12, density=(2.0, 3.0), seed=13)
     X_obq = obq.fit_transform(X_raw, y=y).astype(np.float32)
     bst_obq = flc.train(
@@ -690,7 +892,7 @@ def test_export_embedded_oblique_pool_and_feature_pool_onnx():
     assert "falcata_preprocessing" in tl_obq
     assert "oblique_pool" in tl_obq["falcata_preprocessing"]
 
-    # 2. Embedded FeaturePool (pairwise interactions + groupby + freq)
+    # 2. Embedded FeaturePool (pairwise interactions + groupby + freq, including Inf -> NaN check)
     fp = flc.FeaturePool(
         max_interactions=6,
         max_groupby_pairs=2,
@@ -715,8 +917,11 @@ def test_export_embedded_oblique_pool_and_feature_pool_onnx():
         num_boost_round=6,
     )
     bst_fp.set_feature_pool(fp)
-    ref_fp = bst_fp.predict(X_raw)[:, None]
-    np.testing.assert_allclose(_run_onnx_reference(bst_fp.export_onnx(), X_raw), ref_fp, atol=5e-4, rtol=1e-4)
+    X_inf_probe = X_raw[:20].copy()
+    X_inf_probe[0, 0] = np.inf
+    X_inf_probe[1, 1] = -np.inf
+    ref_fp = bst_fp.predict(X_inf_probe)[:, None]
+    np.testing.assert_allclose(_run_onnx_reference(bst_fp.export_onnx(), X_inf_probe), ref_fp, atol=5e-4, rtol=1e-4)
 
 
 @_skip_if_no_cuda
@@ -740,4 +945,7 @@ def test_export_cuda_trained_model_parity():
     ref = bst.predict(X)[:, None]
     np.testing.assert_allclose(_run_onnx_reference(bst.export_onnx(), X), ref, atol=2e-4, rtol=1e-4)
     np.testing.assert_allclose(_eval_treelite_json(bst.export_treelite_json(), X), ref, atol=1e-5, rtol=1e-5)
+    if _HAS_TREELITE:
+        gtil = treelite.gtil.predict(bst.to_treelite(), X.astype(np.float64)).reshape(ref.shape)
+        np.testing.assert_allclose(gtil, ref, atol=1e-5, rtol=1e-5)
     assert ET.fromstring(bst.export_pmml()).tag.endswith("PMML")

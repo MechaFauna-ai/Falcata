@@ -7051,15 +7051,17 @@ class Booster:
         start_iteration: int = 0,
         num_iteration: Optional[int] = None,
         expand_pools: bool = True,
+        raw_score: bool = False,
     ) -> str:
-        """Export the Booster to Treelite v4 JSON format.
+        """Export the Booster to Treelite v4/v5 JSON (matching ``dump_as_json``).
 
         When ``expand_pools=True``, splits on 1-way ``CatCTRPool`` features,
-        1-way ``FeaturePool`` frequency features, and 1-term affine ``ObliquePool``
-        projections are losslessly eliminated into native Treelite splits on raw
-        features. Vector-leaf models are exported via Treelite v4 ``leaf_vector``
-        nodes; multi-column pools and sparse oblique splits include a structured
-        ``falcata_preprocessing`` descriptor.
+        1-way ``FeaturePool`` frequency features (when missing/key-0 routes
+        identically to unseen categories), and 1-term affine ``ObliquePool``
+        projections are rewritten into native Treelite splits on raw features.
+        Vector-leaf models use Treelite ``leaf_vector_shape`` and array-valued
+        ``leaf_value`` nodes; multi-column pools and sparse oblique splits emit
+        complete ``falcata_preprocessing`` tables.
 
         Parameters
         ----------
@@ -7071,12 +7073,14 @@ class Booster:
             Number of iterations to export. If None, uses ``best_iteration`` if set,
             otherwise all iterations.
         expand_pools : bool, optional (default=True)
-            Whether to eliminate 1-way embedded pools into raw feature splits.
+            Whether to eliminate eligible 1-way embedded pools into raw feature splits.
+        raw_score : bool, optional (default=False)
+            If True, emit ``identity`` postprocessor and un-averaged raw margins.
 
         Returns
         -------
         json_str : str
-            Treelite v4 JSON representation of the model.
+            Treelite v4/v5 JSON representation of the model.
         """
         if num_iteration is None:
             num_iteration = self.best_iteration
@@ -7088,6 +7092,7 @@ class Booster:
                 ctypes.c_int(start_iteration),
                 ctypes.c_int(num_iteration),
                 ctypes.c_int(1 if expand_pools else 0),
+                ctypes.c_int(1 if raw_score else 0),
                 ctypes.byref(out_len),
                 ctypes.byref(out_buf),
             )
@@ -7099,6 +7104,114 @@ class Booster:
         if filename is not None:
             Path(filename).write_text(text, encoding="utf-8")
         return text
+
+    def to_treelite(
+        self,
+        start_iteration: int = 0,
+        num_iteration: Optional[int] = None,
+        expand_pools: bool = True,
+        raw_score: bool = False,
+    ) -> Any:
+        """Build a native ``treelite.Model`` object using the optional ``treelite`` package.
+
+        Requires ``treelite >= 4.0`` (optional dependency; not needed for Falcata runtime
+        or for :meth:`export_treelite_json`). Raises ``ValueError`` if the exported model
+        still requires external ``falcata_preprocessing`` (use :meth:`export_onnx` for
+        self-contained multi-column pool inference).
+
+        Parameters
+        ----------
+        start_iteration : int, optional (default=0)
+            Start index of the iteration that should be exported.
+        num_iteration : int or None, optional (default=None)
+            Number of iterations to export. If None, uses ``best_iteration`` if set.
+        expand_pools : bool, optional (default=True)
+            Whether to eliminate eligible 1-way embedded pools into raw feature splits.
+        raw_score : bool, optional (default=False)
+            If True, emit ``identity`` postprocessor and un-averaged raw margins.
+
+        Returns
+        -------
+        model : treelite.Model
+            Compiled Treelite model ready for ``treelite.gtil.predict`` or ``tl2cgen``.
+        """
+        try:
+            from treelite.model_builder import (  # noqa: PLC0415
+                Metadata,
+                ModelBuilder,
+                PostProcessorFunc,
+                TreeAnnotation,
+            )
+        except ImportError as exc:
+            raise ImportError(
+                "to_treelite() requires the optional 'treelite>=4.0' package. "
+                "Install it with `pip install treelite` or use export_treelite_json()."
+            ) from exc
+
+        doc = json.loads(
+            self.export_treelite_json(
+                start_iteration=start_iteration,
+                num_iteration=num_iteration,
+                expand_pools=expand_pools,
+                raw_score=raw_score,
+            )
+        )
+        if "falcata_preprocessing" in doc:
+            raise ValueError(
+                "This model requires multi-column or uneliminated preprocessing (falcata_preprocessing) "
+                "that standalone Treelite trees cannot express. Use export_onnx() for self-contained inference "
+                "or export_treelite_json() to inspect the trees alongside falcata_preprocessing."
+            )
+
+        pp_kwargs: Dict[str, Any] = {}
+        if doc["postprocessor"] in ("sigmoid", "multiclass_ova"):
+            pp_kwargs["sigmoid_alpha"] = float(doc.get("sigmoid_alpha", 1.0))
+        builder = ModelBuilder(
+            threshold_type=doc["threshold_type"],
+            leaf_output_type=doc["leaf_output_type"],
+            metadata=Metadata(
+                num_feature=int(doc["num_feature"]),
+                task_type=str(doc["task_type"]),
+                average_tree_output=bool(doc["average_tree_output"]),
+                num_target=int(doc["num_target"]),
+                num_class=[int(c) for c in doc["num_class"]],
+                leaf_vector_shape=tuple(int(x) for x in doc["leaf_vector_shape"]),
+            ),
+            tree_annotation=TreeAnnotation(
+                num_tree=len(doc["trees"]),
+                target_id=[int(x) for x in doc["target_id"]],
+                class_id=[int(x) for x in doc["class_id"]],
+            ),
+            postprocessor=PostProcessorFunc(name=str(doc["postprocessor"]), **pp_kwargs),
+            base_scores=[float(x) for x in doc["base_scores"]],
+        )
+        for tree in doc["trees"]:
+            builder.start_tree()
+            for node in tree["nodes"]:
+                builder.start_node(int(node["node_id"]))
+                if "leaf_value" in node:
+                    builder.leaf(node["leaf_value"])
+                elif node["node_type"] == "categorical_test_node":
+                    builder.categorical_test(
+                        feature_id=int(node["split_feature_id"]),
+                        category_list=[int(c) for c in node["category_list"]],
+                        default_left=bool(node["default_left"]),
+                        category_list_right_child=bool(node["category_list_right_child"]),
+                        left_child_key=int(node["left_child"]),
+                        right_child_key=int(node["right_child"]),
+                    )
+                else:
+                    builder.numerical_test(
+                        feature_id=int(node["split_feature_id"]),
+                        threshold=float(node["threshold"]),
+                        default_left=bool(node["default_left"]),
+                        opname=str(node["comparison_op"]),
+                        left_child_key=int(node["left_child"]),
+                        right_child_key=int(node["right_child"]),
+                    )
+                builder.end_node()
+            builder.end_tree()
+        return builder.commit()
 
     def export_onnx(
         self,

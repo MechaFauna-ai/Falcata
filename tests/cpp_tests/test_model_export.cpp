@@ -71,19 +71,23 @@ TEST(ModelExport, TreeliteOnnxPmmlCAPI) {
       5);
   ASSERT_NE(booster, nullptr);
 
-  // 1. Treelite JSON
+  // 1. Treelite v4/v5 JSON (exact dump_as_json schema)
   int64_t tl_len = 0;
   char* tl_buf = nullptr;
-  ASSERT_EQ(FLC_BoosterExportTreeliteJsonOwned(booster, 0, -1, 1, &tl_len, &tl_buf), 0);
+  ASSERT_EQ(FLC_BoosterExportTreeliteJsonOwned(booster, 0, -1, 1, 0, &tl_len, &tl_buf), 0);
   ASSERT_NE(tl_buf, nullptr);
   ASSERT_GT(tl_len, 100);
   std::string tl_json(tl_buf, static_cast<size_t>(tl_len));
   FLC_FreeOwnedBuffer(tl_buf);
+  EXPECT_NE(tl_json.find("\"threshold_type\":\"float64\""), std::string::npos);
+  EXPECT_NE(tl_json.find("\"leaf_output_type\":\"float64\""), std::string::npos);
   EXPECT_NE(tl_json.find("\"num_feature\":4"), std::string::npos);
   EXPECT_NE(tl_json.find("\"task_type\":\"kBinaryClf\""), std::string::npos);
   EXPECT_NE(tl_json.find("\"postprocessor\":\"sigmoid\""), std::string::npos);
+  EXPECT_NE(tl_json.find("\"leaf_vector_shape\":[1,1]"), std::string::npos);
+  EXPECT_NE(tl_json.find("\"node_type\":\"numerical_test_node\""), std::string::npos);
 
-  // 2. ONNX protobuf binary
+  // 2. ONNX protobuf binary (explicit Sigmoid node for binary)
   int64_t onnx_len = 0;
   char* onnx_buf = nullptr;
   ASSERT_EQ(FLC_BoosterExportOnnxOwned(booster, 0, -1, "cpp_test_model", 0, &onnx_len, &onnx_buf), 0);
@@ -93,10 +97,11 @@ TEST(ModelExport, TreeliteOnnxPmmlCAPI) {
   FLC_FreeOwnedBuffer(onnx_buf);
   EXPECT_NE(onnx_bytes.find("Falcata"), std::string::npos);
   EXPECT_NE(onnx_bytes.find("TreeEnsembleRegressor"), std::string::npos);
+  EXPECT_NE(onnx_bytes.find("PostSigmoid"), std::string::npos);
   EXPECT_NE(onnx_bytes.find("ai.onnx.ml"), std::string::npos);
   EXPECT_NE(onnx_bytes.find("cpp_test_model"), std::string::npos);
 
-  // 3. PMML 4.4 XML
+  // 3. PMML 4.4 XML (explicit raw_target_0 OutputField binding)
   int64_t pmml_len = 0;
   char* pmml_buf = nullptr;
   ASSERT_EQ(FLC_BoosterExportPmmlOwned(booster, 0, -1, "cpp_test_model", 0, &pmml_len, &pmml_buf), 0);
@@ -106,11 +111,30 @@ TEST(ModelExport, TreeliteOnnxPmmlCAPI) {
   FLC_FreeOwnedBuffer(pmml_buf);
   EXPECT_NE(pmml_xml.find("<PMML version=\"4.4\""), std::string::npos);
   EXPECT_NE(pmml_xml.find("<MiningModel"), std::string::npos);
+  EXPECT_NE(pmml_xml.find("feature=\"predictedValue\""), std::string::npos);
   EXPECT_NE(pmml_xml.find("<TreeModel"), std::string::npos);
   EXPECT_NE(pmml_xml.find("</PMML>"), std::string::npos);
 
-  // 4. Null handle rejected cleanly
-  EXPECT_EQ(FLC_BoosterExportOnnxOwned(nullptr, 0, -1, "m", 0, &onnx_len, &onnx_buf), -1);
+  // 4. Null handle rejected cleanly AND clears out_len/out_buf before checking handle
+  int64_t sentinel_len = 999;
+  char dummy = 0;
+  char* sentinel_buf = &dummy;
+  EXPECT_EQ(FLC_BoosterExportOnnxOwned(nullptr, 0, -1, "m", 0, &sentinel_len, &sentinel_buf), -1);
+  EXPECT_EQ(sentinel_len, 0);
+  EXPECT_EQ(sentinel_buf, nullptr);
+
+  sentinel_len = 999;
+  sentinel_buf = &dummy;
+  EXPECT_EQ(FLC_BoosterExportTreeliteJsonOwned(nullptr, 0, -1, 1, 0, &sentinel_len, &sentinel_buf), -1);
+  EXPECT_EQ(sentinel_len, 0);
+  EXPECT_EQ(sentinel_buf, nullptr);
+
+  sentinel_len = 999;
+  sentinel_buf = &dummy;
+  EXPECT_EQ(FLC_BoosterExportPmmlOwned(nullptr, 0, -1, "m", 0, &sentinel_len, &sentinel_buf), -1);
+  EXPECT_EQ(sentinel_len, 0);
+  EXPECT_EQ(sentinel_buf, nullptr);
+
   EXPECT_EQ(FLC_BoosterFree(booster), 0);
 }
 
@@ -123,7 +147,7 @@ TEST(ModelExport, LinearTreeRejectedCleanly) {
 
   int64_t out_len = 0;
   char* out_buf = nullptr;
-  EXPECT_EQ(FLC_BoosterExportTreeliteJsonOwned(booster, 0, -1, 1, &out_len, &out_buf), -1);
+  EXPECT_EQ(FLC_BoosterExportTreeliteJsonOwned(booster, 0, -1, 1, 0, &out_len, &out_buf), -1);
   EXPECT_EQ(FLC_BoosterExportOnnxOwned(booster, 0, -1, "lin", 0, &out_len, &out_buf), -1);
   EXPECT_EQ(FLC_BoosterExportPmmlOwned(booster, 0, -1, "lin", 0, &out_len, &out_buf), -1);
   EXPECT_EQ(FLC_BoosterFree(booster), 0);

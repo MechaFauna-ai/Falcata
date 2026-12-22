@@ -1249,9 +1249,9 @@ std::string Booster::SaveModelToBinary(int start_iteration, int num_iteration,
 }
 
 std::string Booster::ExportTreeliteJson(int start_iteration, int num_iteration,
-                                        bool expand_pools) const {
+                                        bool expand_pools, bool raw_score) const {
   SHARED_LOCK(mutex_)
-  return boosting_->ExportTreeliteJson(start_iteration, num_iteration, expand_pools);
+  return boosting_->ExportTreeliteJson(start_iteration, num_iteration, expand_pools, raw_score);
 }
 
 std::vector<char> Booster::ExportOnnx(int start_iteration, int num_iteration,
@@ -2100,17 +2100,18 @@ int FLC_BoosterExportTreeliteJsonOwned(BoosterHandle handle,
                                        int start_iteration,
                                        int num_iteration,
                                        int expand_pools,
+                                       int raw_score,
                                        int64_t* out_len,
                                        char** out_buf) {
   API_BEGIN();
+  if (out_len != nullptr) *out_len = 0;
+  if (out_buf != nullptr) *out_buf = nullptr;
   CHECK_NOTNULL(handle);
   CHECK_NOTNULL(out_len);
   CHECK_NOTNULL(out_buf);
-  *out_len = 0;
-  *out_buf = nullptr;
   Booster* ref_booster = reinterpret_cast<Booster*>(handle);
   std::string payload = ref_booster->ExportTreeliteJson(
-      start_iteration, num_iteration, expand_pools != 0);
+      start_iteration, num_iteration, expand_pools != 0, raw_score != 0);
   std::unique_ptr<char[]> owned(new char[payload.size()]);
   if (!payload.empty()) {
     std::memcpy(owned.get(), payload.data(), payload.size());
@@ -2128,11 +2129,11 @@ int FLC_BoosterExportOnnxOwned(BoosterHandle handle,
                                int64_t* out_len,
                                char** out_buf) {
   API_BEGIN();
+  if (out_len != nullptr) *out_len = 0;
+  if (out_buf != nullptr) *out_buf = nullptr;
   CHECK_NOTNULL(handle);
   CHECK_NOTNULL(out_len);
   CHECK_NOTNULL(out_buf);
-  *out_len = 0;
-  *out_buf = nullptr;
   Booster* ref_booster = reinterpret_cast<Booster*>(handle);
   std::vector<char> payload = ref_booster->ExportOnnx(
       start_iteration, num_iteration,
@@ -2155,11 +2156,11 @@ int FLC_BoosterExportPmmlOwned(BoosterHandle handle,
                                int64_t* out_len,
                                char** out_buf) {
   API_BEGIN();
+  if (out_len != nullptr) *out_len = 0;
+  if (out_buf != nullptr) *out_buf = nullptr;
   CHECK_NOTNULL(handle);
   CHECK_NOTNULL(out_len);
   CHECK_NOTNULL(out_buf);
-  *out_len = 0;
-  *out_buf = nullptr;
   Booster* ref_booster = reinterpret_cast<Booster*>(handle);
   std::string payload = ref_booster->ExportPmml(
       start_iteration, num_iteration,

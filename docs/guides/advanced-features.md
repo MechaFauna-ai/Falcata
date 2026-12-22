@@ -1183,19 +1183,21 @@ bst = flc.train(params, dtrain, num_boost_round=100)
 
 ---
 
-## 26. Native Model Export (`export_onnx`, `export_treelite_json`, `export_pmml`)
+## 26. Native Model Export (`export_onnx`, `export_treelite_json`, `to_treelite`, `export_pmml`)
 
 Falcata provides zero-dependency C++ exporters for deploying scalar trees, oblivious trees, **vector-leaf multi-output models**, **sparse oblique trees**, and models with embedded **`CatCTRPool`**, **`FeaturePool`**, and **`ObliquePool`** transforms without external converter stacks:
 
 - **`bst.export_onnx(filename=None, start_iteration=0, num_iteration=None, model_name="falcata_model", raw_score=False)`** (`FLC_BoosterExportOnnxOwned`):
   - Emits a standalone ONNX protobuf binary (`.onnx`, IR v8, opset 18 + `ai.onnx.ml` v3) taking raw `float32[N, P_raw]` input `"X"` and producing `float32[N, n_targets]` output `"Y"`.
-  - Automatically compiles embedded `CatCTRPool` (1-way/2-way `LabelEncoder` lookup tables), `FeaturePool` (pairwise interactions ops 0–6, categorical & quantile-binned group-by aggregations, frequency encoding), `ObliquePool` (v1 affine `MatMul` + NA summary blocks), and sparse oblique tree hyperplanes into standard ONNX ops feeding `ai.onnx.ml.TreeEnsembleRegressor`, followed by the objective's link transform (`LOGISTIC`, `SOFTMAX`, `Exp`, `Softplus`, `RegSqrt`, `Normalize`, `MeanVariance`, or non-crossing `TopK` quantile sort).
-  - Exact missing-value routing for `MissingType::NaN`, `MissingType::None`, and `MissingType::Zero` (expanding zero-override splits cleanly) plus exact `BRANCH_EQ` chains for categorical splits.
-- **`bst.export_treelite_json(filename=None, start_iteration=0, num_iteration=None, expand_pools=True)`** (`FLC_BoosterExportTreeliteJsonOwned`):
-  - Emits Treelite v4 JSON with native scalar leaves, vector leaves (`leaf_vector`), numerical & categorical splits, and `postprocessor`.
-  - With `expand_pools=True`, splits on 1-way `CatCTRPool` features, 1-way `FeaturePool` frequency features, and 1-term affine `ObliquePool` projections are **losslessly eliminated** into native Treelite splits on raw columns (producing a pure standalone Treelite JSON with zero preprocessing when all splits are eliminated). Multi-column pools and sparse oblique splits emit a structured `falcata_preprocessing` descriptor.
+  - Automatically compiles embedded `CatCTRPool` (1-way/2-way `LabelEncoder` lookup tables with double-precision category code rounding), `FeaturePool` (pairwise interactions ops 0–6 with non-finite NaN preservation, categorical & quantile-binned group-by aggregations, frequency encoding), `ObliquePool` (v1 sparse affine projections + NA summary blocks), truncated native categorical columns, and double-precision sparse oblique tree hyperplanes into standard ONNX ops feeding `ai.onnx.ml.TreeEnsembleRegressor`.
+  - Emits explicit `Sigmoid` (avoiding the ONNX Runtime scalar `LOGISTIC` limitation), native `SOFTMAX`, `Exp`, `Softplus`, `RegSqrt`, `Normalize`, `MeanVariance` (matching `[-15, 15]` log-std clamping), and non-crossing `TopK` quantile sorting.
+  - Rounds float32 `BRANCH_LEQ` thresholds toward `-inf` so float32 inputs match double thresholds, and implements inclusive `[-kZeroThreshold, +kZeroThreshold]` routing for `MissingType::Zero`.
+- **`bst.export_treelite_json(filename=None, start_iteration=0, num_iteration=None, expand_pools=True, raw_score=False)`** (`FLC_BoosterExportTreeliteJsonOwned`) & **`bst.to_treelite(...)`**:
+  - Emits Treelite v4/v5 `dump_as_json`-compatible JSON with native scalar leaves, vector leaves (`leaf_vector_shape` + array-valued `leaf_value`), numerical & categorical splits, and postprocessors (`identity`, `sigmoid`, `multiclass_ova`, `softmax`, `exponential`, `signed_square`, `logarithm_one_plus_exp`; unsupported postprocessors fail loudly unless `raw_score=True`).
+  - With `expand_pools=True`, splits on 1-way `CatCTRPool` features, 1-way `FeaturePool` frequency features (whenever missing/key-0 routes identically to unseen categories), and 1-term affine `ObliquePool` projections are eliminated into native Treelite splits on raw columns. Multi-column pools and sparse oblique splits serialize complete `falcata_preprocessing` tables.
+  - `bst.to_treelite()` builds a native `treelite.Model` directly via `treelite.model_builder.ModelBuilder` when the optional `treelite>=4.0` package is installed.
 - **`bst.export_pmml(filename=None, start_iteration=0, num_iteration=None, model_name="falcata_model", raw_score=False)`** (`FLC_BoosterExportPmmlOwned`):
-  - Emits PMML 4.4 XML with `<DataDictionary>`, `<TransformationDictionary>` (for pools and sparse oblique splits), and `<MiningModel>` tree segmentation.
+  - Emits PMML 4.4 XML with `<DataDictionary>`, `<TransformationDictionary>` (including encoded category codes, `MapValues` with `mapMissingTo`, all 7 FeaturePool interaction ops with clamping, affine `ObliquePool`, truncated categoricals, and sparse oblique splits), `<MiningModel>` tree segmentation, explicit `<OutputField feature="predictedValue">` bindings, and a softmax `<RegressionModel>` segment for multiclass models.
 
 ```python
 import falcata as flc
@@ -1204,6 +1206,8 @@ bst = flc.train(params, dtrain, num_boost_round=100)
 onnx_bytes = bst.export_onnx("model.onnx")
 tl_json = bst.export_treelite_json("model_treelite.json", expand_pools=True)
 pmml_xml = bst.export_pmml("model.pmml")
+# Optional: if treelite>=4.0 is installed
+# tl_model = bst.to_treelite()
 ```
 
-**Notes & limitations:** `linear_tree=True` models are rejected explicitly (none of ONNX `TreeEnsembleRegressor`, Treelite v4, or PMML `TreeModel` natively represent arbitrary linear leaf equations). `CatCTRPool` v3 k-way RSFC hashes, `ObliquePool` v2 RankGauss knots, and `FeaturePool` row-stats/SVD blocks fail loudly in `export_onnx` / `export_pmml`; `export_treelite_json` still records them in `falcata_preprocessing`. Pass `raw_score=True` when exporting custom objectives whose output transform is host-only.
+**Notes & limitations:** All three exporters use iterative heap-stack traversals (safe for arbitrarily deep trees). `linear_tree=True` models are rejected explicitly. `CatCTRPool` v3 k-way RSFC hashes, `ObliquePool` v2 RankGauss knots, and `FeaturePool` row-stats/SVD blocks fail loudly in `export_onnx` / `export_pmml`; `export_treelite_json` records full metadata in `falcata_preprocessing`. Pass `raw_score=True` when exporting objectives whose post-transform is not natively supported by the target format.

@@ -4212,19 +4212,21 @@ FALCATA_C_EXPORT int FLC_BoosterSaveModelToBinaryOwned(BoosterHandle handle,
 FALCATA_C_EXPORT void FLC_FreeOwnedBuffer(char* buffer);
 
 /*!
- * \brief Export a booster to Treelite v4 JSON in a library-owned UTF-8 buffer.
+ * \brief Export a booster to Treelite v4/v5 JSON (matching ``dump_as_json``) in a library-owned UTF-8 buffer.
  *
  * When ``expand_pools`` is non-zero, splits on 1-way ``CatCTRPool`` features,
- * 1-way ``FeaturePool`` frequency features, and 1-term affine ``ObliquePool`` projections
- * are losslessly rewritten into native Treelite splits on raw features. Multi-column pools
- * and sparse oblique tree splits are described in an accompanying ``falcata_preprocessing``
- * JSON block. Vector-leaf models are exported using Treelite v4 ``leaf_vector`` nodes.
+ * 1-way ``FeaturePool`` frequency features (when missing/key-0 routes identically to unseen),
+ * and 1-term affine ``ObliquePool`` projections are rewritten into native Treelite splits on
+ * raw features. Multi-column pools and sparse oblique tree splits include complete
+ * ``falcata_preprocessing`` tables. Vector-leaf models are exported using Treelite
+ * ``leaf_vector_shape`` and array-valued ``leaf_value`` nodes.
  * Free ``*out_buf`` with ``FLC_FreeOwnedBuffer``.
  *
  * \param handle Handle of booster
  * \param start_iteration Start index of the iteration that should be exported
  * \param num_iteration Number of iterations to export (``<= 0`` exports all iterations)
- * \param expand_pools Non-zero to eliminate 1-way embedded pools into raw feature splits
+ * \param expand_pools Non-zero to eliminate eligible 1-way embedded pools into raw feature splits
+ * \param raw_score Non-zero to emit ``identity`` postprocessor and un-averaged raw margins
  * \param[out] out_len Actual output length in bytes (excluding any NUL terminator)
  * \param[out] out_buf Newly allocated UTF-8 JSON buffer (free with ``FLC_FreeOwnedBuffer``)
  * \return 0 when succeed, -1 when failure happens
@@ -4233,6 +4235,7 @@ FALCATA_C_EXPORT int FLC_BoosterExportTreeliteJsonOwned(BoosterHandle handle,
                                                         int start_iteration,
                                                         int num_iteration,
                                                         int expand_pools,
+                                                        int raw_score,
                                                         int64_t* out_len,
                                                         char** out_buf);
 

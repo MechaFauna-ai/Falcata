@@ -660,7 +660,7 @@ class GBDT : public GBDTBase {
                                 bool f32_leaves, int compress_level) const override;
 
   std::string ExportTreeliteJson(int start_iteration, int num_iterations,
-                                 bool expand_pools) const override;
+                                 bool expand_pools, bool raw_score) const override;
 
   std::vector<char> ExportOnnx(int start_iteration, int num_iterations,
                                const std::string& model_name,

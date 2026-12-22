@@ -307,7 +307,7 @@ class Booster {
                                 int compress_level) const;
 
   std::string ExportTreeliteJson(int start_iteration, int num_iteration,
-                                 bool expand_pools) const;
+                                 bool expand_pools, bool raw_score) const;
 
   std::vector<char> ExportOnnx(int start_iteration, int num_iteration,
                                const std::string& model_name,

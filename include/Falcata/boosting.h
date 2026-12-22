@@ -313,9 +313,9 @@ class FALCATA_EXPORT Boosting {
     return false;
   }
 
-  /*! \brief Export model to Treelite v4 JSON (optionally expanding 1-way embedded pools). */
+  /*! \brief Export model to Treelite v4/v5 JSON (optionally expanding 1-way embedded pools). */
   virtual std::string ExportTreeliteJson(int /*start_iteration*/, int /*num_iterations*/,
-                                         bool /*expand_pools*/) const {
+                                         bool /*expand_pools*/, bool /*raw_score*/) const {
     Log::Fatal("Treelite JSON export is not implemented for this boosting type");
     return std::string();
   }
