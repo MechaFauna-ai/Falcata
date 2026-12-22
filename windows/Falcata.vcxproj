@@ -322,6 +322,7 @@
     <ClCompile Include="..\src\boosting\sample_strategy.cpp" />
     <ClCompile Include="..\src\boosting\ebm.cpp" />
     <ClCompile Include="..\src\survival\survival_forest.cpp" />
+    <ClCompile Include="..\src\catset\catset_forest.cpp" />
     <ClCompile Include="..\src\c_api.cpp" />
     <ClCompile Include="..\src\c_api_dataset.cpp" />
     <ClCompile Include="..\src\c_api_oblique.cpp" />
@@ -329,6 +330,7 @@
     <ClCompile Include="..\src\c_api_ibug.cpp" />
     <ClCompile Include="..\src\c_api_ebm.cpp" />
     <ClCompile Include="..\src\c_api_survival_forest.cpp" />
+    <ClCompile Include="..\src\c_api_catset.cpp" />
     <ClCompile Include="..\src\io\bin.cpp" />
     <ClCompile Include="..\src\io\config.cpp" />
     <ClCompile Include="..\src\io\config_auto.cpp" />

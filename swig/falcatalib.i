@@ -131,6 +131,17 @@
 %ignore FLC_SurvivalForestLoadFromBuffer;
 %ignore FLC_SurvivalConcordanceIndex;
 %ignore FLC_SurvivalIntegratedBrierScore;
+%ignore FLC_CatSetForestFit;
+%ignore FLC_CatSetForestFree;
+%ignore FLC_CatSetForestPredict;
+%ignore FLC_CatSetForestGetInfo;
+%ignore FLC_CatSetForestGetConfig;
+%ignore FLC_CatSetForestSaveToFile;
+%ignore FLC_CatSetForestSaveToBuffer;
+%ignore FLC_CatSetForestLoadFromFile;
+%ignore FLC_CatSetForestLoadFromBuffer;
+%ignore FLC_CatSetForestSetVocab;
+%ignore FLC_CatSetForestGetVocab;
 %{
 /* Includes the header in the wrapper code */
 #include "../include/Falcata/export.h"

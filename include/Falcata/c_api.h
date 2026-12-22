@@ -8380,4 +8380,278 @@ FALCATA_C_EXPORT int FLC_SurvivalIntegratedBrierScore(const double* train_time,
                                                       int32_t num_times,
                                                       double* out_ibs);
 
+/* ============================================================================
+ * Native CPU & CUDA Categorical-Set Forest (arXiv:2009.09991)
+ * ============================================================================ */
+
+/*! \brief Opaque handle to a fitted CatSetForest model. */
+typedef void* CatSetForestHandle;
+
+/*!
+ * \brief Fit a native CPU or CUDA Categorical-Set decision forest (GBDT or RF)
+ *        supporting mixed dense numerical features and multi-valued CSR categorical-set features.
+ *
+ * \param num_data_row_major   Optional row-major float32 matrix ``[nrow, num_num_features]`` (nullptr if ``num_num_features == 0``)
+ * \param nrow                 Number of training observations (``>= 1``)
+ * \param num_num_features     Number of dense numerical features (``>= 0``)
+ * \param set_offsets          Array of ``num_set_features`` pointers, each CSR offsets of length ``nrow + 1``
+ * \param set_tokens           Array of ``num_set_features`` pointers, each int32 token IDs of length ``offsets[nrow]``
+ * \param set_vocab_sizes      Array of ``num_set_features`` positive vocabulary sizes
+ * \param num_set_features     Number of categorical-set features (``>= 0``)
+ * \param label                Target vector of length ``nrow``
+ * \param sample_weight        Optional non-negative sample weights of length ``nrow`` (may be nullptr)
+ * \param objective            ``0`` = regression (L2), ``1`` = binary (logloss), ``2`` = multiclass (softmax)
+ * \param boosting_type        ``0`` = gbdt, ``1`` = rf
+ * \param num_class            Number of classes (``>= 2`` for multiclass, ``1`` otherwise)
+ * \param num_trees            Number of boosting rounds (GBDT) or trees (RF)
+ * \param max_depth            Maximum tree depth in ``[1, 32]``
+ * \param max_leaves           Maximum leaves per tree (``>= 2``)
+ * \param max_bins             Maximum quantile bins for numerical features in ``[2, 255]``
+ * \param min_samples_leaf     Minimum effective samples per child leaf (``>= 1``)
+ * \param min_sum_hessian_leaf Minimum sum of hessians per child leaf (``>= 0``)
+ * \param min_gain_to_split    Minimum split gain threshold (``>= 0``)
+ * \param learning_rate        GBDT shrinkage step size (``> 0``)
+ * \param lambda_l1            L1 leaf regularization (``>= 0``)
+ * \param lambda_l2            L2 leaf regularization (``>= 0``)
+ * \param subsample_fraction   Row sampling fraction in ``(0, 1]``
+ * \param colsample_fraction   Feature sampling fraction per tree in ``(0, 1]``
+ * \param min_token_count      Minimum rows containing a token in a node to enter candidate pool (``>= 1``)
+ * \param max_selected_items   Maximum cardinality of a learned token mask (``0`` = unlimited)
+ * \param item_sampling_ratio  Stochastic per-split token subsampling ratio in ``(0, 1]``
+ * \param min_item_frequency   Minimum fraction of node rows containing a token in ``[0, 1)``
+ * \param use_cuda             ``1`` to train on CUDA GPU, ``0`` for CPU
+ * \param gpu_device_id        CUDA device index
+ * \param seed                 PRNG seed
+ * \param num_threads          OpenMP thread count (``<= 0`` for default)
+ * \param[out] out_handle      Output handle (must be freed with ``FLC_CatSetForestFree``)
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_CatSetForestFit(const float* num_data_row_major,
+                                         int64_t nrow,
+                                         int32_t num_num_features,
+                                         const int64_t* const* set_offsets,
+                                         const int32_t* const* set_tokens,
+                                         const int32_t* set_vocab_sizes,
+                                         int32_t num_set_features,
+                                         const double* label,
+                                         const double* sample_weight,
+                                         int32_t objective,
+                                         int32_t boosting_type,
+                                         int32_t num_class,
+                                         int32_t num_trees,
+                                         int32_t max_depth,
+                                         int32_t max_leaves,
+                                         int32_t max_bins,
+                                         int32_t min_samples_leaf,
+                                         double min_sum_hessian_leaf,
+                                         double min_gain_to_split,
+                                         double learning_rate,
+                                         double lambda_l1,
+                                         double lambda_l2,
+                                         double subsample_fraction,
+                                         double colsample_fraction,
+                                         int32_t min_token_count,
+                                         int32_t max_selected_items,
+                                         double item_sampling_ratio,
+                                         double min_item_frequency,
+                                         int32_t use_cuda,
+                                         int32_t gpu_device_id,
+                                         uint64_t seed,
+                                         int32_t num_threads,
+                                         CatSetForestHandle* out_handle);
+
+/*!
+ * \brief Free a CatSetForest handle.
+ *
+ * \param handle CatSetForestHandle (nullptr is a no-op)
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_CatSetForestFree(CatSetForestHandle handle);
+
+/*!
+ * \brief Predict with a fitted CatSetForest model on CPU or CUDA.
+ *
+ * \param handle             CatSetForestHandle
+ * \param num_data_row_major Optional row-major float32 matrix ``[nrow, num_num_features]``
+ * \param nrow               Number of rows to predict
+ * \param num_num_features   Number of numerical features (must match model)
+ * \param set_offsets        Array of ``num_set_features`` CSR offset pointers
+ * \param set_tokens         Array of ``num_set_features`` CSR token pointers
+ * \param set_vocab_sizes    Array of ``num_set_features`` vocabulary sizes
+ * \param num_set_features   Number of categorical-set features (must match model)
+ * \param raw_score          ``1`` to return raw margin scores, ``0`` for probabilities / regression values
+ * \param use_cuda           ``1`` for CUDA batch prediction, ``0`` for CPU
+ * \param num_threads        OpenMP thread count (``<= 0`` for default)
+ * \param[out] out_preds     Output array of length ``nrow`` (or ``nrow * num_class`` for multiclass)
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_CatSetForestPredict(CatSetForestHandle handle,
+                                             const float* num_data_row_major,
+                                             int64_t nrow,
+                                             int32_t num_num_features,
+                                             const int64_t* const* set_offsets,
+                                             const int32_t* const* set_tokens,
+                                             const int32_t* set_vocab_sizes,
+                                             int32_t num_set_features,
+                                             int32_t raw_score,
+                                             int32_t use_cuda,
+                                             int32_t num_threads,
+                                             double* out_preds);
+
+/*!
+ * \brief Query metadata, vocabulary sizes, and normalized gain feature importances of a CatSetForest.
+ *
+ * \param handle                       CatSetForestHandle
+ * \param[out] out_num_trees           Optional output number of trees/rounds
+ * \param[out] out_num_num_features    Optional output numerical feature count
+ * \param[out] out_num_set_features    Optional output categorical-set feature count
+ * \param[out] out_num_class           Optional output number of classes
+ * \param[out] out_num_leaves_total    Optional output total leaf count across trees
+ * \param[out] out_vocab_sizes         Optional output buffer of length ``num_set_features``
+ * \param[out] out_feature_importances Optional output buffer of length ``num_num_features + num_set_features``
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_CatSetForestGetInfo(CatSetForestHandle handle,
+                                             int32_t* out_num_trees,
+                                             int32_t* out_num_num_features,
+                                             int32_t* out_num_set_features,
+                                             int32_t* out_num_class,
+                                             int32_t* out_num_leaves_total,
+                                             int32_t* out_vocab_sizes,
+                                             double* out_feature_importances);
+
+/*!
+ * \brief Query the training configuration stored on a fitted or deserialized CatSetForest handle.
+ *
+ * \param handle                       CatSetForestHandle
+ * \param[out] out_objective           Optional output objective code
+ * \param[out] out_boosting_type       Optional output boosting type code
+ * \param[out] out_num_class           Optional output number of classes
+ * \param[out] out_num_trees           Optional output number of trees/rounds
+ * \param[out] out_max_depth           Optional output max depth
+ * \param[out] out_max_leaves          Optional output max leaves
+ * \param[out] out_max_bins            Optional output max bins
+ * \param[out] out_min_samples_leaf    Optional output min samples per leaf
+ * \param[out] out_min_sum_hessian_leaf Optional output min sum hessian per leaf
+ * \param[out] out_min_gain_to_split   Optional output min gain to split
+ * \param[out] out_learning_rate       Optional output learning rate
+ * \param[out] out_lambda_l1           Optional output L1 regularization
+ * \param[out] out_lambda_l2           Optional output L2 regularization
+ * \param[out] out_subsample_fraction  Optional output subsample fraction
+ * \param[out] out_colsample_fraction  Optional output colsample fraction
+ * \param[out] out_min_token_count     Optional output min token count
+ * \param[out] out_max_selected_items  Optional output max selected items
+ * \param[out] out_item_sampling_ratio Optional output item sampling ratio
+ * \param[out] out_min_item_frequency  Optional output min item frequency
+ * \param[out] out_seed                Optional output seed
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_CatSetForestGetConfig(CatSetForestHandle handle,
+                                               int32_t* out_objective,
+                                               int32_t* out_boosting_type,
+                                               int32_t* out_num_class,
+                                               int32_t* out_num_trees,
+                                               int32_t* out_max_depth,
+                                               int32_t* out_max_leaves,
+                                               int32_t* out_max_bins,
+                                               int32_t* out_min_samples_leaf,
+                                               double* out_min_sum_hessian_leaf,
+                                               double* out_min_gain_to_split,
+                                               double* out_learning_rate,
+                                               double* out_lambda_l1,
+                                               double* out_lambda_l2,
+                                               double* out_subsample_fraction,
+                                               double* out_colsample_fraction,
+                                               int32_t* out_min_token_count,
+                                               int32_t* out_max_selected_items,
+                                               double* out_item_sampling_ratio,
+                                               double* out_min_item_frequency,
+                                               uint64_t* out_seed);
+
+/*!
+ * \brief Serialize a fitted CatSetForest model to a binary file ("FLCS" v1 format).
+ *
+ * \param handle   CatSetForestHandle
+ * \param filename Destination file path
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_CatSetForestSaveToFile(CatSetForestHandle handle,
+                                                const char* filename);
+
+/*!
+ * \brief Serialize a fitted CatSetForest model to an in-memory binary buffer (pass ``buffer_len == 0`` to query size).
+ *
+ * \param handle      CatSetForestHandle
+ * \param[out] buffer Destination buffer (may be nullptr when ``buffer_len == 0``)
+ * \param buffer_len  Capacity of ``buffer`` in bytes (``0`` to query required size)
+ * \param[out] out_len Required or written byte length
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_CatSetForestSaveToBuffer(CatSetForestHandle handle,
+                                                  char* buffer,
+                                                  int64_t buffer_len,
+                                                  int64_t* out_len);
+
+/*!
+ * \brief Load a serialized CatSetForest model from a binary file.
+ *
+ * \param filename        Source file path
+ * \param gpu_device_id   CUDA device index for GPU prediction
+ * \param[out] out_handle Output handle (must be freed with ``FLC_CatSetForestFree``)
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_CatSetForestLoadFromFile(const char* filename,
+                                                  int32_t gpu_device_id,
+                                                  CatSetForestHandle* out_handle);
+
+/*!
+ * \brief Load a serialized CatSetForest model from an in-memory binary buffer.
+ *
+ * \param buffer          Serialized bytes
+ * \param buffer_len      Length of ``buffer`` in bytes
+ * \param gpu_device_id   CUDA device index for GPU prediction
+ * \param[out] out_handle Output handle (must be freed with ``FLC_CatSetForestFree``)
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_CatSetForestLoadFromBuffer(const char* buffer,
+                                                    int64_t buffer_len,
+                                                    int32_t gpu_device_id,
+                                                    CatSetForestHandle* out_handle);
+
+/*!
+ * \brief Attach per-column string token vocabulary metadata to a CatSetForest handle for FLCS serialization.
+ *
+ * \param handle      CatSetForestHandle
+ * \param col_idx     Categorical-set column index in ``[0, num_set_features)``
+ * \param is_string   ``1`` if column uses string/object token mapping, ``0`` for integer token IDs
+ * \param tokens      Array of ``num_tokens`` NUL-terminated UTF-8 token strings (may be nullptr if ``num_tokens == 0``)
+ * \param num_tokens  Number of token strings (``<= vocab_size[col_idx]``)
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_CatSetForestSetVocab(CatSetForestHandle handle,
+                                              int32_t col_idx,
+                                              int32_t is_string,
+                                              const char* const* tokens,
+                                              int32_t num_tokens);
+
+/*!
+ * \brief Query per-column string token vocabulary metadata stored on a CatSetForest handle (NUL-separated).
+ *
+ * \param handle              CatSetForestHandle
+ * \param col_idx             Categorical-set column index in ``[0, num_set_features)``
+ * \param[out] out_is_string  Optional output flag (``1`` = string-mapped, ``0`` = integer IDs)
+ * \param[out] out_num_tokens Optional output number of stored token strings
+ * \param[out] buffer         Destination buffer for NUL-separated UTF-8 tokens (may be nullptr when ``buffer_len == 0``)
+ * \param buffer_len          Capacity of ``buffer`` in bytes (``0`` to query required size)
+ * \param[out] out_buffer_len Required or written byte length
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_CatSetForestGetVocab(CatSetForestHandle handle,
+                                              int32_t col_idx,
+                                              int32_t* out_is_string,
+                                              int32_t* out_num_tokens,
+                                              char* buffer,
+                                              int64_t buffer_len,
+                                              int64_t* out_buffer_len);
+
 #endif  /* FALCATA_INCLUDE_FALCATA_C_API_H_ */
