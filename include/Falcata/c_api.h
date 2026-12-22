@@ -7771,4 +7771,253 @@ FALCATA_C_EXPORT int FLC_IBUGCalibrate(IBUGHandle handle,
                                        double* out_best_delta,
                                        double* out_best_nll);
 
+/*! \brief Handle of a native CPU/CUDA Explainable Boosting Machine (EBM / GA2M) glass-box model. */
+typedef void* EBMHandle;
+
+/*!
+ * \brief Fit a native CPU/CUDA Explainable Boosting Machine (EBM / GA2M) glass-box model.
+ *
+ * Concurrent read-only queries (``FLC_EBMPredict``, ``FLC_EBMExplainLocal``, metadata/term getters,
+ * and serialization) on the returned handle are thread-safe; callers must ensure no concurrent calls
+ * remain active when calling ``FLC_EBMFree``.
+ *
+ * \param data_row_major             Dense row-major float32 feature matrix of shape ``(nrow, ncol)``
+ * \param labels                     Target values of length ``nrow``
+ * \param weights                    Optional non-negative sample weights of length ``nrow`` (may be nullptr)
+ * \param nrow                       Number of training rows (> 0)
+ * \param ncol                       Number of features (> 0)
+ * \param objective                  0 = regression (L2), 1 = binary logloss, 2 = multiclass softmax
+ * \param num_class                  1 for regression/binary, >= 2 for multiclass
+ * \param max_bins                   Max main-effect bins per feature including missing bin in ``[2, 256]``
+ * \param max_interaction_bins       Max interaction bins per feature including missing bin in ``[2, 32]``
+ * \param outer_bags                 Number of outer bagging models (>= 1)
+ * \param validation_size            Validation split fraction per outer bag in ``[0, 1)``
+ * \param max_rounds                 Maximum cyclic boosting rounds for 1D main effects (>= 0)
+ * \param max_interaction_rounds     Maximum cyclic boosting rounds for 2D interactions (>= 0)
+ * \param early_stopping_rounds      Early stopping patience rounds (<= 0 disables early stopping)
+ * \param learning_rate              Main-effect boosting learning rate (> 0)
+ * \param interaction_learning_rate  Interaction boosting learning rate (> 0)
+ * \param max_leaves                 Max leaves per 1D tree in ``[2, 256]``
+ * \param max_interaction_leaves     Max leaves per 2D interaction tree in ``[2, 256]``
+ * \param min_samples_leaf           Minimum samples per leaf (>= 1)
+ * \param min_hessian_leaf           Minimum sum of hessians per leaf (>= 0)
+ * \param l2_reg                     L2 leaf regularisation parameter (>= 0)
+ * \param max_interactions           Number of top FAST-detected pairwise interactions (>= 0)
+ * \param shuffle_features           Non-zero to randomly permute term order each cyclic round
+ * \param purify                     Non-zero to run exact f-ANOVA purification on shape tables
+ * \param use_cuda                   Non-zero to run batched GPU training and FAST on CUDA
+ * \param gpu_device_id              CUDA device ordinal (used when ``use_cuda != 0``)
+ * \param seed                       Deterministic PRNG seed
+ * \param num_threads                CPU OpenMP threads (<= 0 uses default)
+ * \param is_categorical             Optional length-``ncol`` int8 flags (0 = numerical, 1 = categorical; may be nullptr)
+ * \param monotone_constraints       Optional length-``ncol`` int8 flags in ``{-1, 0, +1}`` (may be nullptr)
+ * \param explicit_interaction_pairs Optional flat array of ``2 * num_explicit_interactions`` feature index pairs
+ * \param num_explicit_interactions  Number of explicit interaction pairs (0 uses FAST auto-detection)
+ * \param[out] out_handle            Output EBM handle (must be freed with ``FLC_EBMFree``)
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_EBMFit(const float* data_row_major,
+                                const double* labels,
+                                const double* weights,
+                                int64_t nrow,
+                                int32_t ncol,
+                                int32_t objective,
+                                int32_t num_class,
+                                int32_t max_bins,
+                                int32_t max_interaction_bins,
+                                int32_t outer_bags,
+                                double validation_size,
+                                int32_t max_rounds,
+                                int32_t max_interaction_rounds,
+                                int32_t early_stopping_rounds,
+                                double learning_rate,
+                                double interaction_learning_rate,
+                                int32_t max_leaves,
+                                int32_t max_interaction_leaves,
+                                int32_t min_samples_leaf,
+                                double min_hessian_leaf,
+                                double l2_reg,
+                                int32_t max_interactions,
+                                int32_t shuffle_features,
+                                int32_t purify,
+                                int32_t use_cuda,
+                                int32_t gpu_device_id,
+                                uint64_t seed,
+                                int32_t num_threads,
+                                const int8_t* is_categorical,
+                                const int8_t* monotone_constraints,
+                                const int32_t* explicit_interaction_pairs,
+                                int32_t num_explicit_interactions,
+                                EBMHandle* out_handle);
+
+/*!
+ * \brief Free a native EBM handle.
+ *
+ * \param handle EBM handle returned by ``FLC_EBMFit`` or ``FLC_EBMLoadFrom*`` (safe to pass nullptr)
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_EBMFree(EBMHandle handle);
+
+/*!
+ * \brief Predict raw scores or probabilities from a fitted EBM model on CPU or CUDA.
+ *
+ * \param handle         EBM handle
+ * \param data_row_major Dense row-major float32 feature matrix of shape ``(nrow, ncol)``
+ * \param nrow           Number of rows (>= 0)
+ * \param ncol           Number of features (must match fitted model)
+ * \param raw_score      Non-zero for raw additive margins; 0 applies sigmoid/softmax link
+ * \param use_cuda       Non-zero to evaluate on CUDA GPU
+ * \param gpu_device_id  CUDA device ordinal (used when ``use_cuda != 0``)
+ * \param num_threads    CPU OpenMP threads (<= 0 uses default)
+ * \param[out] out_preds Output buffer of length ``nrow * num_score_cols``
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_EBMPredict(EBMHandle handle,
+                                    const float* data_row_major,
+                                    int64_t nrow,
+                                    int32_t ncol,
+                                    int32_t raw_score,
+                                    int32_t use_cuda,
+                                    int32_t gpu_device_id,
+                                    int32_t num_threads,
+                                    double* out_preds);
+
+/*!
+ * \brief Compute exact per-term local additive explanations for an EBM model on CPU or CUDA.
+ *
+ * \param handle            EBM handle
+ * \param data_row_major    Dense row-major float32 feature matrix of shape ``(nrow, ncol)``
+ * \param nrow              Number of rows (>= 0)
+ * \param ncol              Number of features (must match fitted model)
+ * \param use_cuda          Non-zero to evaluate on CUDA GPU
+ * \param gpu_device_id     CUDA device ordinal (used when ``use_cuda != 0``)
+ * \param num_threads       CPU OpenMP threads (<= 0 uses default)
+ * \param[out] out_contribs Output buffer of length ``nrow * num_terms * num_score_cols``
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_EBMExplainLocal(EBMHandle handle,
+                                         const float* data_row_major,
+                                         int64_t nrow,
+                                         int32_t ncol,
+                                         int32_t use_cuda,
+                                         int32_t gpu_device_id,
+                                         int32_t num_threads,
+                                         double* out_contribs);
+
+/*!
+ * \brief Query top-level metadata and intercept vectors from a fitted EBM model.
+ *
+ * \param handle                 EBM handle
+ * \param[out] out_objective     Optional output objective code (may be nullptr)
+ * \param[out] out_num_features  Optional output feature count (may be nullptr)
+ * \param[out] out_num_class     Optional output class count (may be nullptr)
+ * \param[out] out_num_score_cols Optional output score column count (may be nullptr)
+ * \param[out] out_outer_bags    Optional output outer bag count (may be nullptr)
+ * \param[out] out_num_terms     Optional output total additive term count (may be nullptr)
+ * \param[out] out_intercept     Optional output intercept array of length ``num_score_cols`` (may be nullptr)
+ * \param[out] out_intercept_std Optional output intercept outer-bag std array of length ``num_score_cols`` (may be nullptr)
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_EBMGetMetadata(EBMHandle handle,
+                                        int32_t* out_objective,
+                                        int32_t* out_num_features,
+                                        int32_t* out_num_class,
+                                        int32_t* out_num_score_cols,
+                                        int32_t* out_outer_bags,
+                                        int32_t* out_num_terms,
+                                        double* out_intercept,
+                                        double* out_intercept_std);
+
+/*!
+ * \brief Query feature binning metadata, bin edges/categories, and main-to-interaction map.
+ *
+ * \param handle                 EBM handle
+ * \param feature_idx            Feature index in ``[0, num_features)``
+ * \param[out] out_is_categorical Optional output categorical flag (may be nullptr)
+ * \param[out] out_num_main_bins  Optional output main bin count (may be nullptr)
+ * \param[out] out_num_inter_bins Optional output interaction bin count (may be nullptr)
+ * \param[out] out_num_edges      Optional output length of ``bin_edges`` (may be nullptr)
+ * \param[out] out_edges          Optional output buffer of length ``num_edges`` (may be nullptr)
+ * \param[out] out_main_to_inter  Optional output buffer of length ``num_main_bins`` (may be nullptr)
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_EBMGetFeatureBinning(EBMHandle handle,
+                                              int32_t feature_idx,
+                                              int32_t* out_is_categorical,
+                                              int32_t* out_num_main_bins,
+                                              int32_t* out_num_inter_bins,
+                                              int32_t* out_num_edges,
+                                              double* out_edges,
+                                              uint8_t* out_main_to_inter);
+
+/*!
+ * \brief Query global shape table, outer-bag standard deviations, bin weights, and importance for a term.
+ *
+ * \param handle              EBM handle
+ * \param term_idx            Term index in ``[0, num_terms)``
+ * \param[out] out_arity      Optional output term arity (1 or 2; may be nullptr)
+ * \param[out] out_features   Optional output feature index buffer of length ``arity`` (may be nullptr)
+ * \param[out] out_bin_dims   Optional output bin dimension buffer of length ``arity`` (may be nullptr)
+ * \param[out] out_num_cells  Optional output total cell count (may be nullptr)
+ * \param[out] out_importance Optional output global term importance (may be nullptr)
+ * \param[out] out_scores     Optional output shape scores buffer of length ``num_cells * num_score_cols`` (may be nullptr)
+ * \param[out] out_stds       Optional output outer-bag std buffer of length ``num_cells * num_score_cols`` (may be nullptr)
+ * \param[out] out_bin_weights Optional output training weight buffer of length ``num_cells`` (may be nullptr)
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_EBMGetTerm(EBMHandle handle,
+                                    int32_t term_idx,
+                                    int32_t* out_arity,
+                                    int32_t* out_features,
+                                    int32_t* out_bin_dims,
+                                    int32_t* out_num_cells,
+                                    double* out_importance,
+                                    double* out_scores,
+                                    double* out_stds,
+                                    double* out_bin_weights);
+
+/*!
+ * \brief Serialize a fitted EBM model to a binary file.
+ *
+ * \param handle   EBM handle
+ * \param filename Destination file path
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_EBMSaveToFile(EBMHandle handle, const char* filename);
+
+/*!
+ * \brief Serialize a fitted EBM model to an in-memory binary buffer (pass ``buffer_len == 0`` to query size).
+ *
+ * \param handle         EBM handle
+ * \param buffer_len     Capacity of ``out_buffer`` in bytes (0 to query required size)
+ * \param[out] out_len   Required serialized byte length
+ * \param[out] out_buffer Destination buffer (required when ``buffer_len > 0``)
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_EBMSaveToBuffer(EBMHandle handle,
+                                         int64_t buffer_len,
+                                         int64_t* out_len,
+                                         char* out_buffer);
+
+/*!
+ * \brief Load a serialized EBM model from a binary file.
+ *
+ * \param filename        Source file path
+ * \param[out] out_handle Output EBM handle (must be freed with ``FLC_EBMFree``)
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_EBMLoadFromFile(const char* filename, EBMHandle* out_handle);
+
+/*!
+ * \brief Load a serialized EBM model from an in-memory binary buffer.
+ *
+ * \param buffer          Serialized bytes
+ * \param buffer_len      Length of ``buffer`` in bytes
+ * \param[out] out_handle Output EBM handle (must be freed with ``FLC_EBMFree``)
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_EBMLoadFromBuffer(const char* buffer,
+                                           int64_t buffer_len,
+                                           EBMHandle* out_handle);
+
 #endif  /* FALCATA_INCLUDE_FALCATA_C_API_H_ */

@@ -350,6 +350,9 @@
     <ClCompile Include="..\src\c_api_ibug.cpp">
       <Filter>src</Filter>
     </ClCompile>
+    <ClCompile Include="..\src\c_api_ebm.cpp">
+      <Filter>src</Filter>
+    </ClCompile>
     <ClCompile Include="..\src\io\dataset_loader.cpp">
       <Filter>src\io</Filter>
     </ClCompile>
@@ -360,6 +363,9 @@
       <Filter>src\boosting</Filter>
     </ClCompile>
     <ClCompile Include="..\src\boosting\prediction_early_stop.cpp">
+      <Filter>src\boosting</Filter>
+    </ClCompile>
+    <ClCompile Include="..\src\boosting\ebm.cpp">
       <Filter>src\boosting</Filter>
     </ClCompile>
     <ClCompile Include="..\src\boosting\gbdt_model_text.cpp">
