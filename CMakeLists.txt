@@ -1429,6 +1429,7 @@ if(BUILD_CPP_TEST)
         tests/cpp_tests/test_cuda_pred_early_stop.cpp
         tests/cpp_tests/test_cuda_vector_leaf_sketchboost.cpp
         tests/cpp_tests/test_cuda_era_splitting.cpp
+        tests/cpp_tests/test_cuda_nesterov.cpp
     )
     set_target_properties(
       testfalcata

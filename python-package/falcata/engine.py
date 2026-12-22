@@ -115,6 +115,25 @@ def _choose_num_iterations(*, num_boost_round_kwarg: int, params: Dict[str, Any]
     return params
 
 
+def _is_native_truthy(val: Any) -> bool:
+    if isinstance(val, str):
+        return val.strip().lower() in ("true", "1", "yes", "on", "+")
+    return bool(val)
+
+
+def _param_enables_nesterov(params: Dict[str, Any]) -> bool:
+    for alias in _ConfigAliases.get("nesterov"):
+        if alias in params and _is_native_truthy(params[alias]):
+            return True
+    return False
+
+
+def _rollback_nesterov_to_best(booster: Booster, params: Dict[str, Any]) -> None:
+    if _param_enables_nesterov(params) and booster.best_iteration > 0:
+        while booster.current_iteration() > booster.best_iteration:
+            booster.rollback_one_iter()
+
+
 def train(
     params: Dict[str, Any],
     train_set: Dataset,
@@ -469,6 +488,8 @@ def train(
         booster.best_score[dataset_name][metric_name] = metric_value
     if not keep_training_booster:
         booster._clone_in_place(start_iteration=0, num_iteration=booster.best_iteration).free_dataset()
+    else:
+        _rollback_nesterov_to_best(booster, params)
     if compression is not None:
         from .compressor import compress as _compress  # noqa: PLC0415
 
@@ -1646,6 +1667,8 @@ def _try_batched_cuda_cv(
             "early_stopping_min_delta",
             "langevin",
             "model_shrink_rate",
+            "era_split_mode",
+            "nesterov",
         ):
             if any(a in canon_params for a in _ConfigAliases.get(_key)):
                 canon_params = _choose_param_value(_key, canon_params, None)
@@ -1712,6 +1735,9 @@ def _try_batched_cuda_cv(
         era_mode = str(canon_params.get("era_split_mode", "none")).strip().lower()
         if era_mode not in ("none", "off", "false", ""):
             _reject(f"era_split_mode='{era_mode}' is not supported in batched CUDA CV")
+        nesterov_raw = canon_params.get("nesterov", False)
+        if _is_native_truthy(nesterov_raw):
+            _reject("nesterov=True is not supported in batched CUDA CV")
 
         obj_raw = canon_params.get("objective")
         obj = "regression" if obj_raw is None else str(obj_raw).lower()
@@ -2441,6 +2467,7 @@ def cv(
                 cvbooster.best_iteration = earlyStopException.best_iteration + 1
                 for bst in cvbooster.boosters:
                     bst.best_iteration = cvbooster.best_iteration
+                    _rollback_nesterov_to_best(bst, params)
                 for k in py_results:
                     py_results[k] = py_results[k][: cvbooster.best_iteration]
                 break

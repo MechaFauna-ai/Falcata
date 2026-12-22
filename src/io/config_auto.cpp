@@ -102,6 +102,8 @@ const std::unordered_map<std::string, std::string>& Config::alias_table() {
   {"min_split_loss", "post_prune_gamma"},
   {"rate_drop", "drop_rate"},
   {"mvs_regularization", "mvs_reg"},
+  {"nesterov_boosting", "nesterov"},
+  {"nesterov_momentum", "nesterov_max_momentum"},
   {"topk", "top_k"},
   {"mc", "monotone_constraints"},
   {"monotone_constraint", "monotone_constraints"},
@@ -274,6 +276,10 @@ const std::unordered_set<std::string>& Config::parameter_set() {
   "diffusion_temperature",
   "model_shrink_rate",
   "model_shrink_mode",
+  "nesterov",
+  "nesterov_max_momentum",
+  "nesterov_schedule",
+  "nesterov_restart",
   "min_data_per_group",
   "max_cat_threshold",
   "cat_l2",
@@ -576,6 +582,16 @@ void Config::GetMembersFromString(const std::unordered_map<std::string, std::str
   CHECK_GE(model_shrink_rate, 0.0);
 
   GetString(params, "model_shrink_mode", &model_shrink_mode);
+
+  GetBool(params, "nesterov", &nesterov);
+
+  GetDouble(params, "nesterov_max_momentum", &nesterov_max_momentum);
+  CHECK_GT(nesterov_max_momentum, 0.0);
+  CHECK_LT(nesterov_max_momentum, 1.0);
+
+  GetString(params, "nesterov_schedule", &nesterov_schedule);
+
+  GetBool(params, "nesterov_restart", &nesterov_restart);
 
   GetInt(params, "min_data_per_group", &min_data_per_group);
   CHECK_GT(min_data_per_group, 0);
@@ -938,6 +954,10 @@ std::string Config::SaveMembersToString() const {
   str_buf << "[diffusion_temperature: " << diffusion_temperature << "]\n";
   str_buf << "[model_shrink_rate: " << model_shrink_rate << "]\n";
   str_buf << "[model_shrink_mode: " << model_shrink_mode << "]\n";
+  str_buf << "[nesterov: " << nesterov << "]\n";
+  str_buf << "[nesterov_max_momentum: " << nesterov_max_momentum << "]\n";
+  str_buf << "[nesterov_schedule: " << nesterov_schedule << "]\n";
+  str_buf << "[nesterov_restart: " << nesterov_restart << "]\n";
   str_buf << "[min_data_per_group: " << min_data_per_group << "]\n";
   str_buf << "[max_cat_threshold: " << max_cat_threshold << "]\n";
   str_buf << "[cat_l2: " << cat_l2 << "]\n";
@@ -1114,6 +1134,10 @@ const std::unordered_map<std::string, std::vector<std::string>>& Config::paramet
     {"diffusion_temperature", {}},
     {"model_shrink_rate", {}},
     {"model_shrink_mode", {}},
+    {"nesterov", {"nesterov_boosting"}},
+    {"nesterov_max_momentum", {"nesterov_momentum"}},
+    {"nesterov_schedule", {}},
+    {"nesterov_restart", {}},
     {"min_data_per_group", {}},
     {"max_cat_threshold", {}},
     {"cat_l2", {}},
@@ -1309,6 +1333,10 @@ const std::unordered_map<std::string, std::string>& Config::ParameterTypes() {
     {"diffusion_temperature", "double"},
     {"model_shrink_rate", "double"},
     {"model_shrink_mode", "string"},
+    {"nesterov", "bool"},
+    {"nesterov_max_momentum", "double"},
+    {"nesterov_schedule", "string"},
+    {"nesterov_restart", "bool"},
     {"min_data_per_group", "int"},
     {"max_cat_threshold", "int"},
     {"cat_l2", "double"},
