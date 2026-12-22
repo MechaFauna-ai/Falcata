@@ -1471,6 +1471,7 @@ if(BUILD_CPP_TEST)
         tests/cpp_tests/test_cuda_catset_forest.cpp
         tests/cpp_tests/test_cuda_era_objectives.cpp
         tests/cpp_tests/test_cuda_piecewise_linear_tree.cpp
+        tests/cpp_tests/test_cuda_oblivious_cegb.cpp
     )
     set_target_properties(
       testfalcata

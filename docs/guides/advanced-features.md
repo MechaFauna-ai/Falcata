@@ -1148,3 +1148,28 @@ params = {
 }
 bst = flc.train(params, dtrain, num_boost_round=150)
 ```
+
+---
+
+## 25. Feature-Use & Per-Object Penalties (`first_feature_use_penalties`, `per_object_feature_penalties`)
+
+Falcata supports cost-aware split regularization (CEGB and CatBoost-compatible aliases) natively on **both CPU and single-GPU CUDA**, across **both leaf-wise (`tree_growth="leaf_wise"`) and symmetric oblivious (`tree_growth="oblivious"`) trees** (including quantized and non-quantized GPU training):
+
+- **`first_feature_use_penalties`** (alias for `cegb_penalty_feature_coupled`): per-feature penalty paid **once per forest** when a feature is first selected in any split. Encourages feature sparsity on wide datasets (e.g., Numerai) and encodes one-time feature acquisition costs.
+- **`per_object_feature_penalties`** (alias for `cegb_penalty_feature_lazy`): per-feature penalty paid **per training object** that has not yet used that feature in an earlier tree or level, tracked via exact per-row bitsets. Encodes per-sample diagnostic or sensor costs (e.g., `APSFailure`).
+- **`penalties_coefficient`** (alias for `cegb_tradeoff`): global non-negative multiplier scaling all feature and split (`cegb_penalty_split`) penalties.
+
+```python
+import falcata as flc
+
+params = {
+    "objective": "binary",
+    "tree_growth": "oblivious",
+    "max_depth": 6,
+    "penalties_coefficient": 1.0,
+    "first_feature_use_penalties": [0.0, 0.0, 5.0, 20.0],
+    "per_object_feature_penalties": [0.0, 0.0, 0.01, 0.05],
+    "device_type": "cuda",
+}
+bst = flc.train(params, dtrain, num_boost_round=100)
+```

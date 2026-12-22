@@ -839,9 +839,9 @@ default = `0.9`, type = double, constraints: `0.0 <= refit_decay_rate <= 1.0`
 
 #### cegb_tradeoff
 
-default = `1.0`, type = double, constraints: `cegb_tradeoff >= 0.0`
+default = `1.0`, type = double, aliases: `penalties_coefficient`, constraints: `cegb_tradeoff >= 0.0`
 
-- cost-effective gradient boosting multiplier for all penalties
+- cost-effective gradient boosting multiplier for all penalties (CatBoost-compatible alias: `penalties_coefficient`)
 
 #### cegb_penalty_split
 
@@ -851,18 +851,17 @@ default = `0.0`, type = double, constraints: `cegb_penalty_split >= 0.0`
 
 #### cegb_penalty_feature_lazy
 
-default = `0,0,...,0`, type = multi-double
+default = `0,0,...,0`, type = multi-double, aliases: `per_object_feature_penalties`
 
-- cost-effective gradient boosting penalty for using a feature
-- applied per data point
-- **CUDA**: not supported with `device_type=cuda`; use `cegb_penalty_feature_coupled` or `cegb_penalty_split` instead
+- cost-effective gradient boosting penalty for using a feature (CatBoost-compatible alias: `per_object_feature_penalties`)
+- applied per data point (supported on CPU and single-GPU CUDA for both leaf-wise and oblivious trees)
 
 #### cegb_penalty_feature_coupled
 
-default = `0,0,...,0`, type = multi-double
+default = `0,0,...,0`, type = multi-double, aliases: `first_feature_use_penalties`
 
-- cost-effective gradient boosting penalty for using a feature
-- applied once per forest
+- cost-effective gradient boosting penalty for using a feature (CatBoost-compatible alias: `first_feature_use_penalties`)
+- applied once per forest (supported on CPU and CUDA for both leaf-wise and oblivious trees)
 
 #### path_smooth
 

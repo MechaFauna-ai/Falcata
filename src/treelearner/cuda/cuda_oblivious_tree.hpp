@@ -18,6 +18,7 @@
 #include <Falcata/cuda/cuda_tree.hpp>
 
 #include "../col_sampler.hpp"
+#include "../oblivious_cegb.hpp"
 
 namespace Falcata {
 
@@ -174,6 +175,14 @@ class CUDAObliviousTreeTrainer {
                            CUDATree* tree,
                            cudaStream_t stream);
 
+  void SetCEGB(const Config* config, const Dataset* train_data, bool preserve_history) {
+    if (ObliviousCEGBState::IsEnabled(config)) {
+      cegb_.Configure(config, train_data, preserve_history);
+    } else {
+      cegb_.Reset();
+    }
+  }
+
  private:
   void EnsureWholeHostBuffers(size_t need_descs, int max_depth, int max_leaves, bool need_renew);
   void FreePinnedHostBuffers() noexcept;
@@ -221,6 +230,9 @@ class CUDAObliviousTreeTrainer {
   double* h_pinned_renew_h_ = nullptr;
   int32_t* h_pinned_renew_c_ = nullptr;
   size_t h_pinned_renew_cap_ = 0;
+
+  ObliviousCEGBState cegb_;
+  std::vector<data_size_t> h_cegb_used_indices_;
 };
 
 }  // namespace Falcata

@@ -891,10 +891,6 @@ void Config::CheckParamConflict(const std::unordered_map<std::string, std::strin
     if (!feature_contri.empty()) {
       Log::Fatal("tree_growth=oblivious does not support feature_contri.");
     }
-    if (cegb_penalty_split > 0.0 ||
-        !cegb_penalty_feature_coupled.empty() || !cegb_penalty_feature_lazy.empty()) {
-      Log::Fatal("tree_growth=oblivious does not support CEGB feature penalties.");
-    }
     if (missing_value_policy != std::string("default_direction")) {
       Log::Fatal("tree_growth=oblivious does not support missing_value_policy=%s "
                  "(only missing_value_policy=default_direction is supported).",
@@ -1306,6 +1302,26 @@ void Config::CheckParamConflict(const std::unordered_map<std::string, std::strin
       Log::Fatal("Invalid aft_loss_distribution_scale=%g (must be finite, positive, and have finite 1/scale^2).",
                  aft_loss_distribution_scale);
     }
+  }
+  for (size_t i = 0; i < cegb_penalty_feature_coupled.size(); ++i) {
+    const double v = cegb_penalty_feature_coupled[i];
+    if (!std::isfinite(v) || v < 0.0) {
+      Log::Fatal("cegb_penalty_feature_coupled (first_feature_use_penalties) must contain finite non-negative values "
+                 "(got %g at index %zu).", v, i);
+    }
+  }
+  for (size_t i = 0; i < cegb_penalty_feature_lazy.size(); ++i) {
+    const double v = cegb_penalty_feature_lazy[i];
+    if (!std::isfinite(v) || v < 0.0) {
+      Log::Fatal("cegb_penalty_feature_lazy (per_object_feature_penalties) must contain finite non-negative values "
+                 "(got %g at index %zu).", v, i);
+    }
+  }
+  if (!std::isfinite(cegb_tradeoff) || cegb_tradeoff < 0.0) {
+    Log::Fatal("cegb_tradeoff (penalties_coefficient) must be finite and non-negative (got %g).", cegb_tradeoff);
+  }
+  if (!std::isfinite(cegb_penalty_split) || cegb_penalty_split < 0.0) {
+    Log::Fatal("cegb_penalty_split must be finite and non-negative (got %g).", cegb_penalty_split);
   }
   if (linear_split_gain) {
     if (!linear_tree) {

@@ -444,9 +444,12 @@ class BaggingSampleStrategy : public SampleStrategy {
           (static_cast<double>(bag_data_cnt_) / num_data_) / config_->bagging_freq;
       is_use_subset_ = false;
       if (row_mult_active_ || disable_subset_bagging_ ||
-          config_->era_split_mode != std::string("none")) {
+          config_->era_split_mode != std::string("none") ||
+          !config_->cegb_penalty_feature_lazy.empty() ||
+          (config_->tree_growth == std::string("oblivious") &&
+           !config_->cegb_penalty_feature_coupled.empty())) {
         // Keep zero-copy index-based bagging active across ResetConfig, rotating feature views,
-        // and era-aware splitting (preserves original dataset era metadata and chronological buckets).
+        // era-aware splitting, and per-object feature penalties (preserves original row indices).
         is_use_subset_ = false;
         if (row_mult_active_) {
           need_re_bagging_ = true;

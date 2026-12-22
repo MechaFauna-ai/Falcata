@@ -29,6 +29,7 @@
 #include "gradient_discretizer.hpp"
 #include "leaf_splits.hpp"
 #include "monotone_constraints.hpp"
+#include "oblivious_cegb.hpp"
 #include "split_info.hpp"
 
 namespace Falcata {
@@ -437,6 +438,7 @@ class SerialTreeLearner: public TreeLearner {
   std::vector<AlignedSplitInfo> thread_split_scratch_;
   std::unique_ptr<TrainingShareStates> share_state_;
   std::unique_ptr<CostEfficientGradientBoosting> cegb_;
+  ObliviousCEGBState oblivious_cegb_;
   std::unique_ptr<GradientDiscretizer> gradient_discretizer_;
   uint64_t missing_policy_tree_counter_ = 0;
 

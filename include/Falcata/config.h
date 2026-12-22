@@ -800,25 +800,27 @@ struct Config {
   // desc = used only in ``refit`` task in CLI version or as argument in ``refit`` function in language-specific package
   double refit_decay_rate = 0.9;
 
+  // alias = penalties_coefficient
   // check = >=0.0
-  // desc = cost-effective gradient boosting multiplier for all penalties
+  // desc = cost-effective gradient boosting multiplier for all penalties (CatBoost-compatible alias: ``penalties_coefficient``)
   double cegb_tradeoff = 1.0;
 
   // check = >=0.0
   // desc = cost-effective gradient-boosting penalty for splitting a node
   double cegb_penalty_split = 0.0;
 
+  // alias = per_object_feature_penalties
   // type = multi-double
   // default = 0,0,...,0
-  // desc = cost-effective gradient boosting penalty for using a feature
-  // desc = applied per data point
-  // desc = **CUDA**: not supported with ``device_type=cuda``; use ``cegb_penalty_feature_coupled`` or ``cegb_penalty_split`` instead
+  // desc = cost-effective gradient boosting penalty for using a feature (CatBoost-compatible alias: ``per_object_feature_penalties``)
+  // desc = applied per data point (supported on CPU and single-GPU CUDA for both leaf-wise and oblivious trees)
   std::vector<double> cegb_penalty_feature_lazy;
 
+  // alias = first_feature_use_penalties
   // type = multi-double
   // default = 0,0,...,0
-  // desc = cost-effective gradient boosting penalty for using a feature
-  // desc = applied once per forest
+  // desc = cost-effective gradient boosting penalty for using a feature (CatBoost-compatible alias: ``first_feature_use_penalties``)
+  // desc = applied once per forest (supported on CPU and CUDA for both leaf-wise and oblivious trees)
   std::vector<double> cegb_penalty_feature_coupled;
 
   // check = >= 0.0

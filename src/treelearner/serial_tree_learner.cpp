@@ -132,6 +132,12 @@ void SerialTreeLearner::Init(const Dataset* train_data, bool is_constant_hessian
     cegb_.reset(new CostEfficientGradientBoosting(this));
     cegb_->Init();
   }
+  if (!IsCUDATreeLearner() && config_->tree_growth == std::string("oblivious") &&
+      ObliviousCEGBState::IsEnabled(config_)) {
+    oblivious_cegb_.Configure(config_, train_data_, /*preserve_history=*/false);
+  } else {
+    oblivious_cegb_.Reset();
+  }
 }
 
 void SerialTreeLearner::GetShareStates(const Dataset* dataset,
@@ -216,6 +222,14 @@ void SerialTreeLearner::ResetTrainingDataInner(const Dataset* train_data,
   if (cegb_ != nullptr) {
     cegb_->ResetForNewData();
   }
+  if (train_data_ == full_train_data_) {
+    if (!IsCUDATreeLearner() && config_->tree_growth == std::string("oblivious") &&
+        ObliviousCEGBState::IsEnabled(config_)) {
+      oblivious_cegb_.Configure(config_, train_data_, /*preserve_history=*/false);
+    } else {
+      oblivious_cegb_.Reset();
+    }
+  }
 }
 
 void SerialTreeLearner::ResetConfig(const Config* config) {
@@ -263,6 +277,12 @@ void SerialTreeLearner::ResetConfig(const Config* config) {
     // It was sized for the config that enabled it (num_leaves x features), and DeltaGain kept writing into it
     // for every leaf of the restored config (heap-buffer-overflow after a rejected reset with max_depth)
     cegb_.reset();
+  }
+  if (!IsCUDATreeLearner() && config_->tree_growth == std::string("oblivious") &&
+      ObliviousCEGBState::IsEnabled(config_)) {
+    oblivious_cegb_.Configure(config_, train_data_, /*preserve_history=*/true);
+  } else {
+    oblivious_cegb_.Reset();
   }
   constraints_.reset(LeafConstraintsBase::Create(config_, config_->num_leaves, train_data_->num_features()));
   if (!config_->honest && honest_est_active_) {
@@ -1810,6 +1830,20 @@ void SerialTreeLearner::TrainOblivious(Tree* tree) {
     return;
   }
 
+  // Snapshot active tree row indices BEFORE data_partition_->Split mutates them so CEGB lazy
+  // (per_object_feature_penalties) tracks exact row usage across levels and trees.
+  std::vector<data_size_t> cegb_tree_indices;
+  const data_size_t* cegb_used_ptr = nullptr;
+  if (oblivious_cegb_.IsActive()) {
+    if (oblivious_cegb_.HasLazy() && root_cnt < train_data_->num_data()) {
+      data_size_t tmp_cnt = 0;
+      const data_size_t* root_idx = data_partition_->GetIndexOnLeaf(0, &tmp_cnt);
+      cegb_tree_indices.assign(root_idx, root_idx + tmp_cnt);
+      cegb_used_ptr = cegb_tree_indices.data();
+    }
+    oblivious_cegb_.BeginTree(cegb_used_ptr, root_cnt);
+  }
+
   std::vector<double> leaf_sum_g(static_cast<size_t>(max_leaves), 0.0);
   std::vector<double> leaf_sum_h(static_cast<size_t>(max_leaves), 0.0);
   std::vector<data_size_t> leaf_cnt(static_cast<size_t>(max_leaves), 0);
@@ -2079,11 +2113,12 @@ void SerialTreeLearner::TrainOblivious(Tree* tree) {
             }
           }
 
+          const double feat_pen = oblivious_cegb_.PenaltyForFeature(real_f);
           for (int thr = 0; thr <= max_thr; ++thr) {
             if (has_valid[static_cast<size_t>(thr)] != 1u) {
               continue;
             }
-            const double total_g = gain_sum[static_cast<size_t>(thr)];
+            const double total_g = gain_sum[static_cast<size_t>(thr)] - feat_pen;
             if (total_g > config_->min_gain_to_split) {
               ObliviousCandidate cand;
               cand.inner_feature = f;
@@ -2171,7 +2206,8 @@ void SerialTreeLearner::TrainOblivious(Tree* tree) {
             total_g += delta_gain;
             any_v = true;
           }
-          if (any_v && total_g > config_->min_gain_to_split) {
+          const double adj_g = total_g - oblivious_cegb_.PenaltyForFeature(real_f);
+          if (any_v && adj_g > config_->min_gain_to_split) {
             ObliviousCandidate cand;
             cand.inner_feature = f;
             cand.real_feature = real_f;
@@ -2179,7 +2215,7 @@ void SerialTreeLearner::TrainOblivious(Tree* tree) {
             cand.use_cat_l2 = !use_onehot;
             cand.default_left = false;
             cand.cat_bins = subset_bins;
-            cand.total_gain = total_g;
+            cand.total_gain = adj_g;
             if (cand.BetterThan(thread_best[static_cast<size_t>(tid)])) {
               thread_best[static_cast<size_t>(tid)] = std::move(cand);
             }
@@ -2261,6 +2297,7 @@ void SerialTreeLearner::TrainOblivious(Tree* tree) {
     if (best.inner_feature < 0 || !(best.total_gain > config_->min_gain_to_split)) {
       break;
     }
+    oblivious_cegb_.OnSplitSelected(best.real_feature, cegb_used_ptr, root_cnt);
 
     // Prepare split payload once for the level.
     const int best_f = best.inner_feature;
