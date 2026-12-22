@@ -186,11 +186,9 @@ class RF : public GBDT {
     if (objective_function_ == nullptr) {
       Log::Fatal("RF mode do not support custom objective function, please use built-in objectives.");
     }
-    if (models_.empty() || static_cast<int>(init_scores_.size()) != num_tree_per_iteration_) {
-      init_scores_.resize(num_tree_per_iteration_, 0.0);
-      for (int cur_tree_id = 0; cur_tree_id < num_tree_per_iteration_; ++cur_tree_id) {
-        init_scores_[cur_tree_id] = BoostFromAverage(cur_tree_id, false);
-      }
+    init_scores_.resize(num_tree_per_iteration_, 0.0);
+    for (int cur_tree_id = 0; cur_tree_id < num_tree_per_iteration_; ++cur_tree_id) {
+      init_scores_[cur_tree_id] = BoostFromAverage(cur_tree_id, false);
     }
     size_t total_size = static_cast<size_t>(num_data_) * num_tree_per_iteration_;
     #ifdef USE_CUDA
