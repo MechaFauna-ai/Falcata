@@ -895,6 +895,10 @@ void GBDT::ValidateLeafValueDimensions() {
   }
   leaf_value_dim_ = CheckLeafValueDimensions(model_trees);
   vector_leaf_mode_ = leaf_value_dim_ > 1;
+  if (objective_function_ != nullptr && objective_function_->NumPredictOneRow() != num_class_) {
+    Log::Fatal("Model metadata is inconsistent: objective '%s' produces %d outputs per row, but num_class=%d",
+               objective_function_->GetName(), objective_function_->NumPredictOneRow(), num_class_);
+  }
 }
 
 bool GBDT::LoadModelFromString(const char* buffer, size_t len) {

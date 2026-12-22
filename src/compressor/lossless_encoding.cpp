@@ -12,9 +12,11 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cinttypes>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <memory>
 #include <string>
 #include <unordered_map>
@@ -1046,6 +1048,22 @@ std::unique_ptr<GBDT> DecompressLosslessEncoding(
       mpos + 4 > meta_raw.size()) {
     Log::Fatal("LosslessEncoding decompress: corrupted metadata.");
   }
+  const uint64_t kMaxInt = static_cast<uint64_t>(std::numeric_limits<int>::max());
+  if (num_features > kMaxInt || num_class == 0 || num_class > kMaxInt ||
+      num_tpi == 0 || num_tpi > kMaxInt) {
+    Log::Fatal("LosslessEncoding decompress: invalid metadata counts (num_features=%" PRIu64
+               ", num_class=%" PRIu64 ", num_tpi=%" PRIu64 ").",
+               num_features, num_class, num_tpi);
+  }
+  if (num_tpi != num_class) {
+    Log::Fatal("LosslessEncoding decompress: inconsistent num_tree_per_iteration=%" PRIu64
+               " vs num_class=%" PRIu64 ".",
+               num_tpi, num_class);
+  }
+  if (num_trees % num_tpi != 0) {
+    Log::Fatal("LosslessEncoding decompress: num_trees=%" PRIu64 " is not divisible by num_tpi=%" PRIu64 ".",
+               num_trees, num_tpi);
+  }
   const bool average_output = (meta_raw[mpos++] != 0);
   const bool use_depth_cond = (meta_raw[mpos++] != 0);
   const bool use_interval_narrowing = (meta_raw[mpos++] != 0);
@@ -1063,6 +1081,10 @@ std::unique_ptr<GBDT> DecompressLosslessEncoding(
   uint64_t nfnames = 0;
   if (!ReadVarUint(meta_raw.data(), meta_raw.size(), &mpos, &nfnames)) {
     Log::Fatal("LosslessEncoding decompress: truncated feature names.");
+  }
+  if (nfnames != num_features) {
+    Log::Fatal("LosslessEncoding decompress: feature_names count (%" PRIu64 ") != num_features (%" PRIu64 ").",
+               nfnames, num_features);
   }
   std::vector<std::string> fnames;
   fnames.reserve(static_cast<size_t>(nfnames));
