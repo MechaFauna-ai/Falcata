@@ -643,6 +643,10 @@ void Config::CheckParamConflict(const std::unordered_map<std::string, std::strin
       Log::Fatal("dist_scoring_rule=crps is only supported for dist_family=normal or laplace (got %s).",
                  dist_family.c_str());
     }
+    if (dist_scoring_rule == std::string("crps") && params.count("metric") == 0 &&
+        metric.size() == 1 && metric[0] == std::string("dist_nll")) {
+      metric[0] = "dist_crps";
+    }
     if (num_class == 1) {
       if (params.count("num_class") != 0) {
         Log::Info("distributional (%s) produces %d outputs; overriding num_class=1 to %d.",

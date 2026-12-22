@@ -46,6 +46,7 @@
 #include "c_api_csc_row_iterator.hpp"
 #include "boosting/ensemble_aggregate.hpp"
 #include "c_api_internal.hpp"
+#include "objective/distributional_math.hpp"
 #include "c_api_predict_batch_threads.hpp"
 #ifndef LGB_R_BUILD
 #include "arrow/array.hpp"
@@ -4674,6 +4675,89 @@ int FLC_BoosterCalibratePGBM(BoosterHandle handle,
       start_iteration, num_iteration, init_var,
       raw_score != 0, use_cuda != 0, update_booster != 0, config,
       out_tree_correlation, out_best_nll);
+  API_END();
+}
+
+void Booster::DistributionalIntervals(const double* params, int64_t nrow, int32_t ncol,
+                                      double alpha, const char* family_override,
+                                      double* out_point, double* out_lower, double* out_upper) const {
+  SHARED_LOCK(mutex_)
+  if (nrow < 0) {
+    Log::Fatal("FLC_BoosterDistributionalIntervals: nrow must be >= 0 (got %" PRId64 ").", nrow);
+  }
+  if (!std::isfinite(alpha) || !(alpha > 0.0 && alpha < 1.0)) {
+    Log::Fatal("FLC_BoosterDistributionalIntervals: alpha must be finite and strictly in (0, 1), got %g.", alpha);
+  }
+  const auto range = boosting_->ResolvePredictRange(0, 0, false);
+  const auto conv = boosting_->DescribeOutputConversion(range);
+  if (conv.kind != Boosting::OutputConversion::kDistributional) {
+    Log::Fatal("FLC_BoosterDistributionalIntervals: Booster objective is not distributional.");
+  }
+  const int fam_idx = static_cast<int>(std::llround(conv.param));
+  if (fam_idx < 0 || fam_idx > 5) {
+    Log::Fatal("FLC_BoosterDistributionalIntervals: invalid internal distributional family id %d.", fam_idx);
+  }
+  const DistFamily native_family = static_cast<DistFamily>(fam_idx);
+  if (family_override != nullptr && family_override[0] != '\0') {
+    DistFamily requested_family = DistFamily::kNormal;
+    if (!TryParseDistFamily(Common::Trim(std::string(family_override)), &requested_family)) {
+      Log::Fatal("FLC_BoosterDistributionalIntervals: unknown family override '%s'.", family_override);
+    }
+    if (requested_family != native_family) {
+      Log::Fatal("FLC_BoosterDistributionalIntervals: family='%s' does not match Booster's native "
+                 "distributional family '%s'.",
+                 DistFamilyToString(requested_family), DistFamilyToString(native_family));
+    }
+  }
+  if (native_family != DistFamily::kNormal && native_family != DistFamily::kLaplace &&
+      native_family != DistFamily::kLogNormal && native_family != DistFamily::kStudentT) {
+    Log::Fatal("FLC_BoosterDistributionalIntervals: quantile intervals are supported for normal, "
+               "laplace, lognormal, and student_t (got %s).",
+               DistFamilyToString(native_family));
+  }
+  const int expected_cols = DistFamilyNumParams(native_family);
+  if (ncol != expected_cols) {
+    Log::Fatal("FLC_BoosterDistributionalIntervals: family '%s' expects %d parameter columns, got %d.",
+               DistFamilyToString(native_family), expected_cols, ncol);
+  }
+  if (nrow == 0) {
+    return;
+  }
+  if (params == nullptr || out_point == nullptr || out_lower == nullptr || out_upper == nullptr) {
+    Log::Fatal("FLC_BoosterDistributionalIntervals: params and output buffers must be non-null when nrow > 0.");
+  }
+  int bad_row = -1;
+  #pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(static) if (nrow >= 512)
+  for (int64_t i = 0; i < nrow; ++i) {
+    const double* row = params + i * static_cast<int64_t>(ncol);
+    if (!DistPredictIntervalRow(native_family, row, alpha, &out_point[i], &out_lower[i], &out_upper[i])) {
+      #pragma omp atomic write
+      bad_row = static_cast<int>(i);
+    }
+  }
+  if (bad_row >= 0) {
+    Log::Fatal("FLC_BoosterDistributionalIntervals: invalid or non-finite %s parameters at row %d "
+               "(scale must be > 0, df must be > 2 for student_t).",
+               DistFamilyToString(native_family), bad_row);
+  }
+}
+
+int FLC_BoosterDistributionalIntervals(BoosterHandle handle,
+                                       const double* params,
+                                       int64_t nrow,
+                                       int32_t ncol,
+                                       double alpha,
+                                       const char* family_override,
+                                       double* out_point,
+                                       double* out_lower,
+                                       double* out_upper) {
+  API_BEGIN();
+  if (handle == nullptr) {
+    Log::Fatal("FLC_BoosterDistributionalIntervals: handle must be non-null");
+  }
+  Booster* ref_booster = reinterpret_cast<Booster*>(handle);
+  ref_booster->DistributionalIntervals(params, nrow, ncol, alpha, family_override,
+                                       out_point, out_lower, out_upper);
   API_END();
 }
 

@@ -219,6 +219,10 @@ class Booster {
                      bool raw_score, bool use_cuda, bool update_booster, const Config& config,
                      double* out_tree_correlation, double* out_best_nll);
 
+  void DistributionalIntervals(const double* params, int64_t nrow, int32_t ncol,
+                               double alpha, const char* family_override,
+                               double* out_point, double* out_lower, double* out_upper) const;
+
   void PredictDenseRows(int start_iteration, int num_iteration, int predict_type,
                         const void** data, int data_type, int32_t nrow, int32_t ncol,
                         const Config& config, double* out_result, int64_t* out_len) const;

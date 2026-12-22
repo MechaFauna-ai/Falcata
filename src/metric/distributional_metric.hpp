@@ -56,6 +56,12 @@ class DistributionalMetric : public Metric {
     num_data_ = num_data;
     label_ = metadata.label();
     weights_ = metadata.weights();
+    if (metadata.has_non_finite_label()) {
+      Log::Fatal("distributional metric requires finite labels (NaN or +/-inf detected).");
+    }
+    if (metadata.has_non_finite_weight()) {
+      Log::Fatal("distributional metric requires finite sample weights (NaN or +/-inf detected).");
+    }
     if (weights_ == nullptr) {
       sum_weights_ = static_cast<double>(num_data_);
     } else {
@@ -76,8 +82,8 @@ class DistributionalMetric : public Metric {
         Log::Fatal("distributional metric with dist_family=%s requires strictly positive labels y > 0 (got %g).",
                    DistFamilyToString(family_), y);
       }
-      if (family_ == DistFamily::kNegBin && y < 0.0) {
-        Log::Fatal("distributional metric with dist_family=negbin requires non-negative labels y >= 0 (got %g).", y);
+      if (family_ == DistFamily::kNegBin && (y < 0.0 || std::floor(y) != y)) {
+        Log::Fatal("distributional metric with dist_family=negbin requires non-negative integer labels (got %g).", y);
       }
     }
   }
@@ -88,8 +94,9 @@ class DistributionalMetric : public Metric {
     }
     const size_t n = static_cast<size_t>(num_data_);
     const int k = num_params_;
+    int any_non_finite = 0;
     double sum_loss = Threading::ParallelSum<data_size_t>(
-        num_data_, deterministic_, [this, score, n, k](data_size_t i) {
+        num_data_, deterministic_, [this, score, n, k, &any_non_finite](data_size_t i) {
           const double w = (weights_ != nullptr) ? static_cast<double>(weights_[i]) : 1.0;
           if (w == 0.0) {
             return 0.0;
@@ -102,8 +109,17 @@ class DistributionalMetric : public Metric {
           const double loss = (scoring_rule_ == DistScoringRule::kCRPS)
                                   ? DistCRPSPointwise(family_, y, raw)
                                   : DistNLLPointwise(family_, y, raw);
-          return w * loss;
+          const double wl = w * loss;
+          if (!std::isfinite(wl)) {
+            #pragma omp atomic write
+            any_non_finite = 1;
+            return 0.0;
+          }
+          return wl;
         });
+    if (any_non_finite != 0 || !std::isfinite(sum_loss)) {
+      return std::vector<double>(1, std::numeric_limits<double>::quiet_NaN());
+    }
     return std::vector<double>(1, sum_loss / sum_weights_);
   }
 

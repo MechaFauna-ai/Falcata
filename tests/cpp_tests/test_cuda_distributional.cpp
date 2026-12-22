@@ -135,39 +135,46 @@ TEST(CUDADistributional, AllFamiliesScalarAndVectorLeafAndCUDAPredict) {
       }
       EXPECT_LT(last_nll, first_nll);
 
-      // Compare CUDAPredictor normal predictions against CPU PredictInRange.
+      // Compare CUDAPredictor normal predictions against CPU PredictInRange under BOTH
+      // deterministic=false (exercises device-side ConvertDistributionalKernel) and deterministic=true.
       CUDAPredictor predictor;
       Boosting::PredictRange range = bst->ResolvePredictRange(0, -1, false);
-      std::vector<double> gpu_out(static_cast<size_t>(n) * k_out, 0.0);
-      CUDAPredictRequest req;
-      req.data = X.data();
-      req.data_type = C_API_DTYPE_FLOAT64;
-      req.num_row = n;
-      req.num_col = p;
-      req.row_stride = p;
-      req.col_stride = 1;
-      req.on_device = false;
-      req.predict_type = C_API_PREDICT_NORMAL;
-      req.device_id = 0;
-      req.deterministic = true;
-      req.out = gpu_out.data();
-      CUDAPredictStats stats;
-      predictor.Predict(bst.get(), range, req, &stats);
-
       const PredictionEarlyStopInstance no_es = CreatePredictionEarlyStopInstance("none", PredictionEarlyStopConfig());
-      std::vector<double> cpu_row(static_cast<size_t>(k_out), 0.0);
+      std::vector<double> cpu_all(static_cast<size_t>(n) * k_out, 0.0);
       for (int i = 0; i < n; ++i) {
-        bst->PredictInRange(X.data() + static_cast<size_t>(i) * p, cpu_row.data(), &no_es, range);
-        for (int c = 0; c < k_out; ++c) {
-          const double gv = gpu_out[static_cast<size_t>(i) * k_out + c];
-          ASSERT_TRUE(std::isfinite(gv));
-          EXPECT_NEAR(cpu_row[static_cast<size_t>(c)], gv, 1e-10);
-        }
-        EXPECT_GT(cpu_row[1], 0.0);
-        if (fam == "student_t") {
-          EXPECT_GT(cpu_row[2], 2.0);
-        } else if (fam == "gamma" || fam == "negbin") {
-          EXPECT_GT(cpu_row[0], 0.0);
+        bst->PredictInRange(X.data() + static_cast<size_t>(i) * p,
+                            cpu_all.data() + static_cast<size_t>(i) * k_out, &no_es, range);
+      }
+      for (bool det : {false, true}) {
+        std::vector<double> gpu_out(static_cast<size_t>(n) * k_out, 0.0);
+        CUDAPredictRequest req;
+        req.data = X.data();
+        req.data_type = C_API_DTYPE_FLOAT64;
+        req.num_row = n;
+        req.num_col = p;
+        req.row_stride = p;
+        req.col_stride = 1;
+        req.on_device = false;
+        req.predict_type = C_API_PREDICT_NORMAL;
+        req.device_id = 0;
+        req.deterministic = det;
+        req.out = gpu_out.data();
+        CUDAPredictStats stats;
+        predictor.Predict(bst.get(), range, req, &stats);
+
+        for (int i = 0; i < n; ++i) {
+          for (int c = 0; c < k_out; ++c) {
+            const double cv = cpu_all[static_cast<size_t>(i) * k_out + c];
+            const double gv = gpu_out[static_cast<size_t>(i) * k_out + c];
+            ASSERT_TRUE(std::isfinite(gv));
+            EXPECT_NEAR(cv, gv, 1e-10) << "fam=" << fam << " mode=" << mode_c << " det=" << det;
+          }
+          EXPECT_GT(cpu_all[static_cast<size_t>(i) * k_out + 1], 0.0);
+          if (fam == "student_t") {
+            EXPECT_GT(cpu_all[static_cast<size_t>(i) * k_out + 2], 2.0);
+          } else if (fam == "gamma" || fam == "negbin") {
+            EXPECT_GT(cpu_all[static_cast<size_t>(i) * k_out + 0], 0.0);
+          }
         }
       }
     }

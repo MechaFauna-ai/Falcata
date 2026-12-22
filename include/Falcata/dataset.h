@@ -231,6 +231,10 @@ class Metadata {
   */
   inline void SetLabelAt(data_size_t idx, label_t value) {
     // as SetLabel: a NaN label is 0, +-inf is clamped (the text loaders set labels one by one)
+    if (!std::isfinite(static_cast<double>(value))) {
+      #pragma omp atomic write
+      has_non_finite_label_ = 1;
+    }
     label_[idx] = Common::AvoidInf(value);
   }
 
@@ -241,8 +245,18 @@ class Metadata {
   */
   inline void SetWeightAt(data_size_t idx, label_t value) {
     // as SetWeights and the .weight file loader
+    if (!std::isfinite(static_cast<double>(value))) {
+      #pragma omp atomic write
+      has_non_finite_weight_ = 1;
+    }
     weights_[idx] = Common::AvoidInf(value);
   }
+
+  /*! \brief True if any ingested label was NaN or +/-inf before AvoidInf sanitization. */
+  inline bool has_non_finite_label() const { return has_non_finite_label_ != 0; }
+
+  /*! \brief True if any ingested sample weight was NaN or +/-inf before AvoidInf sanitization. */
+  inline bool has_non_finite_weight() const { return has_non_finite_weight_ != 0; }
 
   /*!
   * \brief Set Query Id for one record
@@ -528,6 +542,8 @@ class Metadata {
   bool position_load_from_file_;
   bool query_load_from_file_;
   bool init_score_load_from_file_;
+  int has_non_finite_label_ = 0;
+  int has_non_finite_weight_ = 0;
   #ifdef USE_CUDA
   std::unique_ptr<CUDAMetadata> cuda_metadata_;
   #endif  // USE_CUDA

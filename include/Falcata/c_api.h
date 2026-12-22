@@ -3718,6 +3718,32 @@ FALCATA_C_EXPORT int FLC_BoosterCalibratePGBM(BoosterHandle handle,
                                               double* out_best_nll);
 
 /*!
+ * \brief Compute exact symmetric ``(1 - alpha)`` predictive quantile intervals from predicted
+ *        natural parameters of a distributional Booster (``objective=distributional``).
+ *        Supports ``normal``, ``laplace``, ``lognormal``, and ``student_t`` families natively in C++
+ *        using the Booster's authoritative stored objective metadata.
+ * \param handle Handle of booster (must have a distributional objective)
+ * \param params Row-major natural parameter array of shape ``(nrow, ncol)`` returned by normal prediction
+ * \param nrow Number of rows (``>= 0``)
+ * \param ncol Number of parameter columns (must match family width: 2 for normal/laplace/lognormal, 3 for student_t)
+ * \param alpha Miscoverage level strictly in ``(0, 1)`` (e.g. 0.1 for 90% central intervals)
+ * \param family_override Optional distribution family name; if non-empty, must match the Booster's native family
+ * \param[out] out_point Caller-allocated buffer of length ``nrow`` receiving point estimates (median for lognormal)
+ * \param[out] out_lower Caller-allocated buffer of length ``nrow`` receiving lower ``alpha / 2`` quantiles
+ * \param[out] out_upper Caller-allocated buffer of length ``nrow`` receiving upper ``1 - alpha / 2`` quantiles
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_BoosterDistributionalIntervals(BoosterHandle handle,
+                                                        const double* params,
+                                                        int64_t nrow,
+                                                        int32_t ncol,
+                                                        double alpha,
+                                                        const char* family_override,
+                                                        double* out_point,
+                                                        double* out_lower,
+                                                        double* out_upper);
+
+/*!
  * \brief Make prediction for a new dataset. This method re-uses the internal predictor structure
  *        from previous calls and is optimized for single row invocation.
  * \note

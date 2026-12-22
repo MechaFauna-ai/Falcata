@@ -776,12 +776,39 @@ def train_fold_members(
     if fold_arr.shape[0] != num_data:
         raise ValueError(f"fold_ids length ({fold_arr.shape[0]}) != train_set num_data ({num_data})")
 
-    # Resolve num_classes from base_params (checking aliases) so OOF buffer size always matches C++.
+    # Resolve num_classes from base_params (checking aliases and multi-output objectives)
+    # so OOF buffer size always matches C++.
     cfg_num_class = 1
+    explicit_num_class = False
     for alias in _ConfigAliases.get("num_class"):
         if alias in base_params and base_params[alias] is not None:
             cfg_num_class = max(1, int(base_params[alias]))
+            explicit_num_class = True
             break
+    if not explicit_num_class or cfg_num_class == 1:
+        obj_raw = ""
+        for obj_alias in _ConfigAliases.get("objective"):
+            if obj_alias in base_params and base_params[obj_alias] is not None:
+                obj_raw = str(base_params[obj_alias]).strip().lower()
+                break
+        if obj_raw in ("distributional", "dist", "ngboost", "lss"):
+            fam_raw = "normal"
+            for fam_alias in ("dist_family", "distribution", "dist_type"):
+                if fam_alias in base_params and base_params[fam_alias] is not None:
+                    fam_raw = str(base_params[fam_alias]).strip().lower()
+                    break
+            cfg_num_class = 3 if fam_raw in ("student_t", "studentt", "t") else 2
+        elif obj_raw in ("rmse_with_uncertainty", "rmsewithuncertainty"):
+            cfg_num_class = 2
+        elif obj_raw in ("multi_quantile", "multiquantile"):
+            for qa_alias in ("quantile_alpha", "quantile_alphas"):
+                if qa_alias in base_params and base_params[qa_alias] is not None:
+                    qa_val = base_params[qa_alias]
+                    if isinstance(qa_val, str):
+                        cfg_num_class = max(1, len([s for s in qa_val.split(",") if s.strip()]))
+                    else:
+                        cfg_num_class = max(1, len(qa_val))
+                    break
     if num_classes is not None and int(num_classes) != cfg_num_class:
         raise ValueError(f"num_classes ({num_classes}) != base_params num_class ({cfg_num_class})")
     eff_num_classes = cfg_num_class

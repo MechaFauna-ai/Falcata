@@ -163,11 +163,12 @@ class RF : public GBDT {
 
   void ResetTrainingData(const Dataset* train_data, const ObjectiveFunction* objective_function,
     const std::vector<const Metric*>& training_metrics) override {
+    const bool train_data_changed = (train_data != train_data_);
     SyncTrainScore();
     ResetForest();
     breiman_stats_cached_ = false;
     GBDT::ResetTrainingData(train_data, objective_function, training_metrics);
-    if (iter_ + num_init_iteration_ > 0) {
+    if (train_data_changed && iter_ + num_init_iteration_ > 0) {
       for (int cur_tree_id = 0; cur_tree_id < num_tree_per_iteration_; ++cur_tree_id) {
         train_score_updater_->MultiplyScore(1.0f / (iter_ + num_init_iteration_), cur_tree_id);
       }
@@ -185,9 +186,11 @@ class RF : public GBDT {
     if (objective_function_ == nullptr) {
       Log::Fatal("RF mode do not support custom objective function, please use built-in objectives.");
     }
-    init_scores_.resize(num_tree_per_iteration_, 0.0);
-    for (int cur_tree_id = 0; cur_tree_id < num_tree_per_iteration_; ++cur_tree_id) {
-      init_scores_[cur_tree_id] = BoostFromAverage(cur_tree_id, false);
+    if (models_.empty() || static_cast<int>(init_scores_.size()) != num_tree_per_iteration_) {
+      init_scores_.resize(num_tree_per_iteration_, 0.0);
+      for (int cur_tree_id = 0; cur_tree_id < num_tree_per_iteration_; ++cur_tree_id) {
+        init_scores_[cur_tree_id] = BoostFromAverage(cur_tree_id, false);
+      }
     }
     size_t total_size = static_cast<size_t>(num_data_) * num_tree_per_iteration_;
     #ifdef USE_CUDA

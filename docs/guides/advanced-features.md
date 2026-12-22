@@ -899,23 +899,23 @@ mean, lo, hi = bst.predict_pgbm_interval(X_test, alpha=0.1)
 
 ## 18. Distributional Gradient Boosting (`objective="distributional"`)
 
-Falcata provides native CPU and CUDA **distributional gradient boosting** (NGBoost / XGBoostLSS style, `objective="distributional"`, aliases `"dist"`, `"ngboost"`, `"lss"`) predicting all parameters of a conditional probability distribution jointly using either **scalar leaves** (`tree_mode="scalar"`, $K$ trees per round) or **shared-structure GPU/CPU vector leaves** (`tree_mode="vector_leaf"`, 1 multi-parameter tree per round with per-channel full Hessian refit):
+Falcata provides native CPU and CUDA **distributional gradient boosting** (NGBoost / XGBoostLSS style, `objective="distributional"`, aliases `"dist"`, `"ngboost"`, `"lss"`) predicting all parameters of a conditional probability distribution jointly using either **scalar leaves** (`tree_mode="scalar"`, $K$ trees per round on CPU and CUDA) or **shared-structure GPU vector leaves** (`tree_mode="vector_leaf"`, 1 multi-parameter tree per round with per-channel full Hessian refit on CUDA):
 
 - **Six parametric families (`dist_family`, aliases `distribution`, `dist_type`)**:
   - `"normal"` (default, 2 outputs): `[loc, scale]` ($\mu, \sigma > 0$). Supports both `dist_scoring_rule="nll"` and `"crps"`.
   - `"student_t"` (3 outputs): `[loc, scale, df]` ($\mu, \sigma > 0, \nu > 2$ guaranteeing finite variance) for heavy-tailed / outlier-prone targets.
   - `"laplace"` (2 outputs): `[loc, scale]` ($\mu, b > 0$). Supports both `dist_scoring_rule="nll"` and closed-form `"crps"`.
   - `"lognormal"` (2 outputs, requires $y > 0$): `[loc, scale]` of $\log Y \sim \mathcal{N}(\mu, \sigma^2)$.
-  - `"gamma"` (2 outputs, requires $y > 0$): `[mean, shape]` in orthogonal `(log_mean, log_shape)` parameterization with an **exact diagonal Fisher Information Matrix** ($I_{mm} = \alpha$, $I_{kk} = \alpha^2\psi_1(\alpha) - \alpha$).
-  - `"negbin"` (2 outputs, requires $y \ge 0$): `[mean, dispersion]` ($\mathrm{Var}(Y) = \mu + \mu^2 / r$) in orthogonal `(log_mean, log_dispersion)` parameterization for overdispersed count data.
+  - `"gamma"` (2 outputs, requires $y > 0$): `[mean, shape]` in orthogonal `(log_mean, log_shape)` parameterization with an exact diagonal Fisher Information Matrix ($I_{mm} = \alpha$, $I_{kk} = \alpha^2\psi_1(\alpha) - \alpha$).
+  - `"negbin"` (2 outputs, requires non-negative integer counts $y \in \{0, 1, 2, \dots\}$): `[mean, dispersion]` ($\mathrm{Var}(Y) = \mu + \mu^2 / r$) in orthogonal `(log_mean, log_dispersion)` parameterization with exact Fisher information via Lawless's positive series.
 - **Natural gradients & proper scoring rules**:
-  - `dist_natural_gradient=True` (default, NGBoost style): uses positive Fisher-information Hessians (strictly positive everywhere and parameterization-invariant). Set `dist_natural_gradient=False` for observed second-derivative Hessians with positive floor (XGBoostLSS style).
-  - `dist_scoring_rule="nll"` (default) or `"crps"` (exact closed-form Continuous Ranked Probability Score for `"normal"` and `"laplace"`).
-  - Native CPU & CUDA evaluation metrics `"dist_nll"` (default) and `"dist_crps"` (deterministic 2-stage GPU reduction, zero FP64 atomics).
+  - `dist_natural_gradient=True` (default, NGBoost style): uses diagonal Fisher-information Hessians (exact for Normal, Laplace, LogNormal, Gamma, and NegBin; diagonal approximation omitting the $\sigma$–$\nu$ cross term for Student-t; expected diagonal curvature for CRPS). Set `dist_natural_gradient=False` for observed second-derivative Hessians with relative Fisher fallback on non-positive curvature (XGBoostLSS style; for Laplace NLL, channel 0 uses Fisher $1/b^2$ because $\partial^2 L/\partial \mu^2 = 0$ a.e.).
+  - `dist_scoring_rule="nll"` (default) or `"crps"` (exact closed-form Continuous Ranked Probability Score for `"normal"` and `"laplace"`, automatically defaulting metric to `"dist_crps"`).
+  - Native CPU & CUDA evaluation metrics `"dist_nll"` and `"dist_crps"` (deterministic 2-stage GPU reduction, zero FP64 atomics).
 - **Prediction & intervals**:
   - `booster.predict(X)` returns natural distribution parameters of shape `(n, K)` directly on CPU or CUDA (device-side `ConvertDistributionalKernel`); `predict(X, raw_score=True)` returns unconstrained raw channels.
-  - `booster.predict_dist_interval(X, alpha=0.1)` returns `(point, lower, upper)` exact `(1 - alpha)` quantile intervals for `"normal"`, `"laplace"`, `"lognormal"`, and `"student_t"` (zero SciPy dependency).
-- **Constraints**: Requires single-GPU or CPU training (`num_gpu=1`); `num_class` is automatically set to the family parameter count (`2` or `3`); `dist_family` and `dist_scoring_rule` are persisted in the model objective string so text and FALB reloads reproduce exact parameter predictions.
+  - `booster.predict_dist_interval(X, alpha=0.1)` delegates to native C++ (`FLC_BoosterDistributionalIntervals`) to return `(point, lower, upper)` symmetric `(1 - alpha)` quantile intervals (`< 1e-11` relative accuracy across all `df > 2` and `alpha` down to `1e-17`) for `"normal"`, `"laplace"`, `"lognormal"`, and `"student_t"` with zero SciPy dependency.
+- **Constraints**: Requires single-GPU or CPU training (`num_gpu=1`); `num_class` is automatically set to the family parameter count (`2` or `3`); `dist_family` cannot be changed after training starts; `monotone_constraints` in scalar mode apply across all $K$ channels; `dist_family` and `dist_scoring_rule` are persisted in the model objective string so text and FALB reloads reproduce exact parameter predictions.
 
 ```python
 import falcata as flc

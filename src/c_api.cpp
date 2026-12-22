@@ -401,12 +401,29 @@ void Booster::ResetConfig(const char* parameters) {
       Log::Fatal("Cannot change num_class (%d -> %d) via ResetConfig; construct a new Booster instead.",
                  config_.num_class, reset_config.num_class);
     }
+    if (boosting_->GetCurrentIteration() > 0 &&
+        ((config_.objective == std::string("distributional")) !=
+             (reset_config.objective == std::string("distributional")) ||
+         (config_.objective == std::string("distributional") &&
+          reset_config.dist_family != config_.dist_family))) {
+      Log::Fatal("Cannot change distributional objective/family (%s:%s -> %s:%s) after training has started; "
+                 "construct a new Booster instead.",
+                 config_.objective.c_str(), config_.dist_family.c_str(),
+                 reset_config.objective.c_str(), reset_config.dist_family.c_str());
+    }
   }
 
   // a failed reset keeps the previous parameters: without this, the rejected keys stayed in
   // config_ and were merged into every later reset (and GBDT::ResetConfig rolls its own
   // state back to the config it keeps)
   const Config previous_config(config_);
+  std::unique_ptr<ObjectiveFunction> prev_objective;
+  std::vector<std::unique_ptr<Metric>> prev_train_metric;
+  std::vector<std::vector<std::unique_ptr<Metric>>> prev_valid_metrics;
+  uint64_t prev_train_data_field_version = train_data_field_version_;
+  std::vector<uint64_t> prev_valid_data_field_versions = valid_data_field_versions_;
+  bool swapped_objective_or_metrics = false;
+  bool swapped_objective = false;
 
   try {
     config_.Set(param);
@@ -475,17 +492,23 @@ void Booster::ResetConfig(const char* parameters) {
       for (const Dataset* valid_data : valid_data_) {
         valid_metrics.push_back(CreateMetrics(valid_data));
       }
-      // then commit: the new objects replace the old ones only after GBDT holds the new pointers
+      // then commit: retain previous owners until boosting_->ResetConfig(&config_) also succeeds so
+      // any later exception rolls back both GBDT and Booster atomically
       boosting_->ResetTrainingData(train_data_, rebuild_objective ? objective.get() : objective_fun_.get(),
                                    Common::ConstPtrInVectorWrapper<Metric>(train_metric));
       for (size_t i = 0; i < valid_metrics.size(); ++i) {
         boosting_->ResetValidMetrics(static_cast<int>(i), Common::ConstPtrInVectorWrapper<Metric>(valid_metrics[i]));
       }
       if (rebuild_objective) {
+        prev_objective = std::move(objective_fun_);
         objective_fun_ = std::move(objective);
+        swapped_objective = true;
       }
+      prev_train_metric = std::move(train_metric_);
       train_metric_ = std::move(train_metric);
+      prev_valid_metrics = std::move(valid_metrics_);
       valid_metrics_ = std::move(valid_metrics);
+      swapped_objective_or_metrics = true;
       if (rebuild_objective) {
         // a metric-only rebuild keeps the objective, which may still hold the old metadata
         train_data_field_version_ = train_data_->field_version();
@@ -502,6 +525,27 @@ void Booster::ResetConfig(const char* parameters) {
   } catch (...) {
     config_ = previous_config;
     OMP_SET_NUM_THREADS(config_.num_threads);
+    if (swapped_objective_or_metrics && train_data_ != nullptr) {
+      // Restore previous objective and metrics back onto boosting_ before releasing the failed ones.
+      ObjectiveFunction* restore_obj = swapped_objective ? prev_objective.get() : objective_fun_.get();
+      try {
+        boosting_->ResetTrainingData(train_data_, restore_obj,
+                                     Common::ConstPtrInVectorWrapper<Metric>(prev_train_metric));
+        for (size_t i = 0; i < prev_valid_metrics.size(); ++i) {
+          boosting_->ResetValidMetrics(static_cast<int>(i),
+                                       Common::ConstPtrInVectorWrapper<Metric>(prev_valid_metrics[i]));
+        }
+        if (swapped_objective) {
+          objective_fun_ = std::move(prev_objective);
+        }
+        train_metric_ = std::move(prev_train_metric);
+        valid_metrics_ = std::move(prev_valid_metrics);
+        train_data_field_version_ = prev_train_data_field_version;
+        valid_data_field_versions_ = std::move(prev_valid_data_field_versions);
+      } catch (...) {
+        // Best-effort rollback; rethrow the original failure.
+      }
+    }
     throw;
   }
 }

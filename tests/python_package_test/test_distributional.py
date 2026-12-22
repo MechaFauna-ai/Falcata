@@ -316,3 +316,299 @@ def test_distributional_validation_guards():
         bst.reset_parameter({"dist_family": "student_t"})
     with pytest.raises(flc.basic.FalcataError, match="Cannot change num_class"):
         bst.reset_parameter({"objective": "distributional", "dist_family": "student_t", "num_class": 3})
+
+    # Same-width dist_family change mid-training (normal -> gamma) rejected
+    with pytest.raises(flc.basic.FalcataError, match="Cannot change distributional objective/family"):
+        bst.reset_parameter({"dist_family": "gamma"})
+
+    # NaN / Inf labels and weights rejected before AvoidInf sanitization
+    y_nan = y.copy()
+    y_nan[0] = np.nan
+    with pytest.raises(flc.basic.FalcataError, match="finite labels"):
+        flc.train(
+            {"objective": "distributional", "dist_family": "normal", "device_type": "cpu", "verbose": -1},
+            flc.Dataset(X, label=y_nan),
+            num_boost_round=2,
+        )
+    y_inf = y.copy()
+    y_inf[0] = np.inf
+    with pytest.raises(flc.basic.FalcataError, match="finite labels"):
+        flc.train(
+            {"objective": "distributional", "dist_family": "normal", "device_type": "cpu", "verbose": -1},
+            flc.Dataset(X, label=y_inf),
+            num_boost_round=2,
+        )
+    w_nan = np.ones_like(y)
+    w_nan[0] = np.nan
+    with pytest.raises(flc.basic.FalcataError, match="finite sample weights"):
+        flc.train(
+            {"objective": "distributional", "dist_family": "normal", "device_type": "cpu", "verbose": -1},
+            flc.Dataset(X, label=y, weight=w_nan),
+            num_boost_round=2,
+        )
+
+    # NegBin fractional counts rejected
+    y_frac = np.abs(np.floor(y)) + 0.5
+    with pytest.raises(flc.basic.FalcataError, match="non-negative integer"):
+        flc.train(
+            {"objective": "distributional", "dist_family": "negbin", "device_type": "cpu", "verbose": -1},
+            flc.Dataset(X, label=y_frac),
+            num_boost_round=2,
+        )
+
+
+def test_distributional_large_scale_weight_invariance_and_outlier_stability():
+    """Large-unit targets (1e7/1e8), tiny uniform weights (1e-7), and observed-Hessian outliers stay accurate."""
+    # Large-unit Gamma target (~1e8) must not clamp at exp(15)
+    rng = np.random.RandomState(123)
+    X = rng.uniform(-1.0, 1.0, size=(300, 4))
+    y_big = 1e8 * np.exp(0.3 * X[:, 0]) * rng.gamma(shape=4.0, scale=0.25, size=300)
+    bst_g = flc.train(
+        {
+            "objective": "distributional",
+            "dist_family": "gamma",
+            "device_type": "cpu",
+            "num_leaves": 9,
+            "verbose": -1,
+            "seed": 7,
+        },
+        flc.Dataset(X, label=y_big),
+        num_boost_round=15,
+    )
+    pg = bst_g.predict(X)
+    assert np.mean(pg[:, 0]) > 5e7
+
+    # Uniformly rescaled weights (1.0 vs 1e-7) with zero regularization produce matching predictions
+    _, y_n = _make_data("normal", n=300, p=4, seed=44)
+    base = {
+        "objective": "distributional",
+        "dist_family": "normal",
+        "device_type": "cpu",
+        "num_leaves": 7,
+        "min_data_in_leaf": 10,
+        "min_sum_hessian_in_leaf": 0.0,
+        "lambda_l2": 0.0,
+        "learning_rate": 0.08,
+        "verbose": -1,
+        "seed": 3,
+    }
+    b1 = flc.train(base, flc.Dataset(X, label=y_n, weight=np.ones(300)), num_boost_round=12)
+    b2 = flc.train(base, flc.Dataset(X, label=y_n, weight=np.full(300, 1e-7)), num_boost_round=12)
+    np.testing.assert_allclose(b1.predict(X), b2.predict(X), rtol=1e-4, atol=1e-4)
+
+    # Observed-Hessian mode stays bounded under heavy outliers for student_t, gamma, negbin
+    for fam in ("student_t", "gamma", "negbin"):
+        X_o, y_o = _make_data(fam, n=320, p=4, seed=55)
+        if fam == "student_t":
+            y_o[:30] += 50.0 * rng.choice([-1.0, 1.0], size=30)
+        elif fam == "gamma":
+            y_o[:20] *= 25.0
+        else:
+            y_o[:20] += 80.0
+        bst_o = flc.train(
+            {
+                "objective": "distributional",
+                "dist_family": fam,
+                "dist_natural_gradient": False,
+                "device_type": "cpu",
+                "num_leaves": 15,
+                "learning_rate": 0.08,
+                "verbose": -1,
+                "seed": 9,
+            },
+            flc.Dataset(X_o, label=y_o),
+            num_boost_round=20,
+        )
+        po = bst_o.predict(X_o)
+        assert np.all(np.isfinite(po))
+        assert np.all(po[:, 1] > 0.0)
+        assert np.all(po[:, 1] < 1e4)
+
+
+def test_distributional_resets_serialization_and_interval_guards():
+    """Transactional reset rollback, init_model family guard, RF reset, strict deserialize, and native interval guards."""
+    X, y = _make_data("normal", n=200, p=4, seed=19)
+    dtr = flc.Dataset(X, label=y)
+    bst = flc.train(
+        {
+            "objective": "distributional",
+            "dist_family": "normal",
+            "device_type": "cpu",
+            "num_leaves": 7,
+            "verbose": -1,
+            "seed": 2,
+        },
+        dtr,
+        num_boost_round=5,
+        keep_training_booster=True,
+    )
+    p_before = bst.predict(X).copy()
+    obj_before = [line for line in bst.model_to_string().splitlines() if line.startswith("objective=")][0]
+    # Compound failing reset must roll back objective cleanly
+    with pytest.raises(flc.basic.FalcataError, match="Could not open|forcedsplits|Cannot open|exist"):
+        bst.reset_parameter(
+            {"dist_natural_gradient": False, "forcedsplits_filename": "/definitelymissing/no-such.json"}
+        )
+    obj_after = [line for line in bst.model_to_string().splitlines() if line.startswith("objective=")][0]
+    assert obj_after == obj_before
+    np.testing.assert_allclose(bst.predict(X), p_before, rtol=1e-12, atol=1e-12)
+
+    # Continuing a Gamma init_model with omitted dist_family (defaults to normal) fails loudly
+    Xg, yg = _make_data("gamma", n=200, p=4, seed=21)
+    bst_g = flc.train(
+        {"objective": "distributional", "dist_family": "gamma", "device_type": "cpu", "num_leaves": 7, "verbose": -1},
+        flc.Dataset(Xg, label=yg),
+        num_boost_round=3,
+    )
+    with pytest.raises(flc.basic.FalcataError, match="distributional family mismatch"):
+        flc.train(
+            {"objective": "distributional", "device_type": "cpu", "num_leaves": 7, "verbose": -1},
+            flc.Dataset(Xg, label=yg),
+            num_boost_round=2,
+            init_model=bst_g,
+        )
+
+    # RF parameter reset preserves training metric integrity
+    bst_rf = flc.train(
+        {
+            "boosting_type": "rf",
+            "objective": "distributional",
+            "dist_family": "normal",
+            "bagging_fraction": 0.8,
+            "bagging_freq": 1,
+            "device_type": "cpu",
+            "num_leaves": 7,
+            "verbose": -1,
+            "seed": 5,
+        },
+        flc.Dataset(X, label=y),
+        num_boost_round=4,
+        keep_training_booster=True,
+    )
+    nll_before = bst_rf.eval_train()[0][2]
+    bst_rf.reset_parameter({"dist_natural_gradient": False})
+    nll_after = bst_rf.eval_train()[0][2]
+    assert abs(nll_after - nll_before) < 1e-10
+
+    # Malformed serialized objective string rejected strictly
+    bad_str = bst.model_to_string().replace(
+        "objective=distributional family:normal scoring:nll natural_grad:1",
+        "objective=distributional family:gamma scoring:crps natural_grad:1",
+    )
+    with pytest.raises(flc.basic.FalcataError, match="incompatible with family=gamma"):
+        flc.Booster(model_str=bad_str)
+
+    # Authoritative native interval guards:
+    # 1. Non-distributional models (rmse_with_uncertainty, multi_quantile) rejected even after reload
+    bst_rwu = flc.train(
+        {"objective": "rmse_with_uncertainty", "device_type": "cpu", "num_leaves": 7, "verbose": -1},
+        flc.Dataset(X, label=y),
+        num_boost_round=3,
+    )
+    with pytest.raises(flc.basic.FalcataError, match="not distributional"):
+        flc.Booster(model_str=bst_rwu.model_to_string()).predict_dist_interval(X)
+
+    # 2. Explicit family mismatch against native family rejected
+    with pytest.raises(flc.basic.FalcataError, match="does not match Booster's native"):
+        bst_g.predict_dist_interval(Xg, family="normal")
+
+    # 3. Forbidden prediction flags rejected
+    with pytest.raises(ValueError, match="pred_leaf=True"):
+        bst.predict_dist_interval(X, pred_leaf=True)
+    with pytest.raises(ValueError, match="pred_contrib=True"):
+        bst.predict_dist_interval(X, pred_contrib=True)
+
+    # 4. Extreme alpha=1e-17 works cleanly via exact InvSF
+    _pt, lo, hi = bst.predict_dist_interval(X[:10], alpha=1e-17)
+    assert np.all(np.isfinite(lo))
+    assert np.all(np.isfinite(hi))
+    assert np.all(hi > lo)
+
+    # 5. Default metric switches to dist_crps when dist_scoring_rule=crps
+    evals_crps: dict = {}
+    flc.train(
+        {
+            "objective": "distributional",
+            "dist_family": "normal",
+            "dist_scoring_rule": "crps",
+            "device_type": "cpu",
+            "verbose": -1,
+        },
+        flc.Dataset(X, label=y),
+        num_boost_round=3,
+        valid_sets=[flc.Dataset(X, label=y)],
+        valid_names=["tr"],
+        callbacks=[flc.record_evaluation(evals_crps)],
+    )
+    assert "dist_crps" in evals_crps["tr"]
+
+    # 6. train_fold_members OOF buffer auto-sizing for omitted num_class (normal=2, student_t=3)
+    fold_ids = np.arange(X.shape[0], dtype=np.uint8) % 3
+    d_fold = flc.Dataset(X, label=y).construct()
+    for fam, k_exp in (("normal", 2), ("student_t", 3)):
+        res = flc.ensemble.train_fold_members(
+            train_set=d_fold,
+            base_params={
+                "objective": "distributional",
+                "dist_family": fam,
+                "device_type": "cpu",
+                "num_leaves": 7,
+                "verbose": -1,
+            },
+            fold_ids=fold_ids,
+            member_overrides=[{}, {}, {}],
+            member_fold_ids=[0, 1, 2],
+            member_max_iterations=[4, 4, 4],
+            member_early_stopping_rounds=[0, 0, 0],
+            member_oof_groups=[0, 0, 0],
+            num_oof_groups=1,
+            num_boost_round=4,
+            early_stopping_rounds=0,
+            return_oof=True,
+        )
+        assert res["oof_predictions"].shape == (X.shape[0], 1, k_exp)
+        assert np.all(np.isfinite(res["oof_predictions"]))
+
+
+@pytest.mark.skipif(not CUDA_ENABLED, reason="CUDA tests require TASK=cuda")
+def test_distributional_cuda_vector_leaf_reset_and_quantized():
+    """CUDA vector-leaf same-dataset parameter reset and quantized scalar distributional training work cleanly."""
+    X, y = _make_data("student_t", n=300, p=5, seed=88)
+    dtr = flc.Dataset(X, label=y)
+    bst_vl = flc.train(
+        {
+            "objective": "distributional",
+            "dist_family": "student_t",
+            "tree_mode": "vector_leaf",
+            "device_type": "cuda",
+            "num_leaves": 15,
+            "verbose": -1,
+            "seed": 7,
+        },
+        dtr,
+        num_boost_round=5,
+        keep_training_booster=True,
+    )
+    bst_vl.reset_parameter({"dist_natural_gradient": False})
+    bst_vl.update()
+    assert np.all(np.isfinite(bst_vl.predict(X, device="cuda")))
+
+    # Quantized scalar distributional CUDA training
+    bst_q = flc.train(
+        {
+            "objective": "distributional",
+            "dist_family": "normal",
+            "tree_mode": "scalar",
+            "quant_mode": "fixedpoint",
+            "device_type": "cuda",
+            "num_leaves": 15,
+            "verbose": -1,
+            "seed": 7,
+        },
+        flc.Dataset(X, label=y),
+        num_boost_round=10,
+    )
+    pq = bst_q.predict(X, device="cuda")
+    assert pq.shape == (300, 2)
+    assert np.all(np.isfinite(pq))
+    assert np.all(pq[:, 1] > 0.0)

@@ -98,6 +98,7 @@
 %ignore FLC_ConformalClassificationMetrics;
 %ignore FLC_BoosterPredictPGBMForMat;
 %ignore FLC_BoosterCalibratePGBM;
+%ignore FLC_BoosterDistributionalIntervals;
 %{
 /* Includes the header in the wrapper code */
 #include "../include/Falcata/export.h"
