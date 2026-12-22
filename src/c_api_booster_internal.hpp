@@ -306,6 +306,17 @@ class Booster {
                                 bool with_diagnostics, bool f32_leaves,
                                 int compress_level) const;
 
+  std::string ExportTreeliteJson(int start_iteration, int num_iteration,
+                                 bool expand_pools) const;
+
+  std::vector<char> ExportOnnx(int start_iteration, int num_iteration,
+                               const std::string& model_name,
+                               bool raw_score) const;
+
+  std::string ExportPmml(int start_iteration, int num_iteration,
+                         const std::string& model_name,
+                         bool raw_score) const;
+
   void LoadModelFromBinary(const char* buffer, size_t len);
 
   void LoadModelFromXGBoostJson(const char* buffer, size_t len,

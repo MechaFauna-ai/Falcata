@@ -7045,6 +7045,175 @@ class Booster:
         finally:
             _LIB.FLC_FreeOwnedBuffer(out_buf)
 
+    def export_treelite_json(
+        self,
+        filename: Optional[Union[str, Path]] = None,
+        start_iteration: int = 0,
+        num_iteration: Optional[int] = None,
+        expand_pools: bool = True,
+    ) -> str:
+        """Export the Booster to Treelite v4 JSON format.
+
+        When ``expand_pools=True``, splits on 1-way ``CatCTRPool`` features,
+        1-way ``FeaturePool`` frequency features, and 1-term affine ``ObliquePool``
+        projections are losslessly eliminated into native Treelite splits on raw
+        features. Vector-leaf models are exported via Treelite v4 ``leaf_vector``
+        nodes; multi-column pools and sparse oblique splits include a structured
+        ``falcata_preprocessing`` descriptor.
+
+        Parameters
+        ----------
+        filename : str, pathlib.Path, or None, optional (default=None)
+            If provided, write the UTF-8 JSON to this path in addition to returning it.
+        start_iteration : int, optional (default=0)
+            Start index of the iteration that should be exported.
+        num_iteration : int or None, optional (default=None)
+            Number of iterations to export. If None, uses ``best_iteration`` if set,
+            otherwise all iterations.
+        expand_pools : bool, optional (default=True)
+            Whether to eliminate 1-way embedded pools into raw feature splits.
+
+        Returns
+        -------
+        json_str : str
+            Treelite v4 JSON representation of the model.
+        """
+        if num_iteration is None:
+            num_iteration = self.best_iteration
+        out_len = ctypes.c_int64(0)
+        out_buf = ctypes.c_void_p()
+        _safe_call(
+            _LIB.FLC_BoosterExportTreeliteJsonOwned(
+                self._handle,
+                ctypes.c_int(start_iteration),
+                ctypes.c_int(num_iteration),
+                ctypes.c_int(1 if expand_pools else 0),
+                ctypes.byref(out_len),
+                ctypes.byref(out_buf),
+            )
+        )
+        try:
+            text = ctypes.string_at(out_buf, out_len.value).decode("utf-8")
+        finally:
+            _LIB.FLC_FreeOwnedBuffer(out_buf)
+        if filename is not None:
+            Path(filename).write_text(text, encoding="utf-8")
+        return text
+
+    def export_onnx(
+        self,
+        filename: Optional[Union[str, Path]] = None,
+        start_iteration: int = 0,
+        num_iteration: Optional[int] = None,
+        model_name: str = "falcata_model",
+        raw_score: bool = False,
+    ) -> bytes:
+        """Export the Booster to a standalone ONNX protobuf binary (``.onnx``).
+
+        Compiles embedded ``CatCTRPool`` (1-way/2-way), ``FeaturePool`` (interactions,
+        group-by, frequency), ``ObliquePool`` (v1 affine + NA summary blocks), sparse
+        oblique tree splits, scalar or vector-leaf trees (``ai.onnx.ml.TreeEnsembleRegressor``
+        opset 3), and output link transforms into a single self-contained ONNX graph
+        (IR v8, opset 18 + ``ai.onnx.ml`` v3) operating on raw ``float32[N, P_raw]`` inputs.
+
+        Parameters
+        ----------
+        filename : str, pathlib.Path, or None, optional (default=None)
+            If provided, write the binary ``.onnx`` protobuf to this path in addition
+            to returning it.
+        start_iteration : int, optional (default=0)
+            Start index of the iteration that should be exported.
+        num_iteration : int or None, optional (default=None)
+            Number of iterations to export. If None, uses ``best_iteration`` if set,
+            otherwise all iterations.
+        model_name : str, optional (default="falcata_model")
+            Graph name written into the ONNX protobuf.
+        raw_score : bool, optional (default=False)
+            If True, omit the objective link/post-transform and output raw margins.
+
+        Returns
+        -------
+        onnx_bytes : bytes
+            Serialized ONNX ``ModelProto`` protobuf bytes.
+        """
+        if num_iteration is None:
+            num_iteration = self.best_iteration
+        out_len = ctypes.c_int64(0)
+        out_buf = ctypes.c_void_p()
+        _safe_call(
+            _LIB.FLC_BoosterExportOnnxOwned(
+                self._handle,
+                ctypes.c_int(start_iteration),
+                ctypes.c_int(num_iteration),
+                _c_str(model_name),
+                ctypes.c_int(1 if raw_score else 0),
+                ctypes.byref(out_len),
+                ctypes.byref(out_buf),
+            )
+        )
+        try:
+            payload = ctypes.string_at(out_buf, out_len.value)
+        finally:
+            _LIB.FLC_FreeOwnedBuffer(out_buf)
+        if filename is not None:
+            Path(filename).write_bytes(payload)
+        return payload
+
+    def export_pmml(
+        self,
+        filename: Optional[Union[str, Path]] = None,
+        start_iteration: int = 0,
+        num_iteration: Optional[int] = None,
+        model_name: str = "falcata_model",
+        raw_score: bool = False,
+    ) -> str:
+        """Export the Booster to PMML 4.4 XML format.
+
+        Emits ``<DataDictionary>``, ``<TransformationDictionary>`` (for embedded pools
+        and sparse oblique hyperplanes), and ``<MiningModel>`` tree segmentation.
+
+        Parameters
+        ----------
+        filename : str, pathlib.Path, or None, optional (default=None)
+            If provided, write the UTF-8 XML to this path in addition to returning it.
+        start_iteration : int, optional (default=0)
+            Start index of the iteration that should be exported.
+        num_iteration : int or None, optional (default=None)
+            Number of iterations to export. If None, uses ``best_iteration`` if set,
+            otherwise all iterations.
+        model_name : str, optional (default="falcata_model")
+            Model name written into the PMML header and ``MiningModel``.
+        raw_score : bool, optional (default=False)
+            If True, omit the output link transformation.
+
+        Returns
+        -------
+        pmml_xml : str
+            PMML 4.4 XML representation of the model.
+        """
+        if num_iteration is None:
+            num_iteration = self.best_iteration
+        out_len = ctypes.c_int64(0)
+        out_buf = ctypes.c_void_p()
+        _safe_call(
+            _LIB.FLC_BoosterExportPmmlOwned(
+                self._handle,
+                ctypes.c_int(start_iteration),
+                ctypes.c_int(num_iteration),
+                _c_str(model_name),
+                ctypes.c_int(1 if raw_score else 0),
+                ctypes.byref(out_len),
+                ctypes.byref(out_buf),
+            )
+        )
+        try:
+            text = ctypes.string_at(out_buf, out_len.value).decode("utf-8")
+        finally:
+            _LIB.FLC_FreeOwnedBuffer(out_buf)
+        if filename is not None:
+            Path(filename).write_text(text, encoding="utf-8")
+        return text
+
     def model_from_binary(self, model_bin: bytes) -> "Booster":
         """Load the Booster from a FALB binary payload.
 

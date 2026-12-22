@@ -142,6 +142,9 @@
 %ignore FLC_CatSetForestLoadFromBuffer;
 %ignore FLC_CatSetForestSetVocab;
 %ignore FLC_CatSetForestGetVocab;
+%ignore FLC_BoosterExportTreeliteJsonOwned;
+%ignore FLC_BoosterExportOnnxOwned;
+%ignore FLC_BoosterExportPmmlOwned;
 %{
 /* Includes the header in the wrapper code */
 #include "../include/Falcata/export.h"

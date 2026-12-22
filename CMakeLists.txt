@@ -757,6 +757,7 @@ set(
       src/boosting/boosting.cpp
       src/boosting/composite_boosting.cpp
       src/boosting/gbdt_model_binary.cpp
+      src/boosting/gbdt_model_export.cpp
       src/boosting/gbdt_model_import.cpp
       src/boosting/gbdt_model_text.cpp
       src/boosting/feature_neutral.cpp
@@ -1387,6 +1388,7 @@ if(BUILD_CPP_TEST)
       tests/cpp_tests/test_survival_forest.cpp
       tests/cpp_tests/test_catset_forest.cpp
       tests/cpp_tests/test_cuda_oblivious_cegb.cpp
+      tests/cpp_tests/test_model_export.cpp
       tests/cpp_tests/test_distributional_math.cpp
       tests/cpp_tests/test_threshold_dictionary_bounds.cpp
       tests/cpp_tests/test_trees_to_dataframe.cpp

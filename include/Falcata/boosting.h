@@ -313,6 +313,29 @@ class FALCATA_EXPORT Boosting {
     return false;
   }
 
+  /*! \brief Export model to Treelite v4 JSON (optionally expanding 1-way embedded pools). */
+  virtual std::string ExportTreeliteJson(int /*start_iteration*/, int /*num_iterations*/,
+                                         bool /*expand_pools*/) const {
+    Log::Fatal("Treelite JSON export is not implemented for this boosting type");
+    return std::string();
+  }
+
+  /*! \brief Export model to standalone ONNX protobuf binary (.onnx). */
+  virtual std::vector<char> ExportOnnx(int /*start_iteration*/, int /*num_iterations*/,
+                                       const std::string& /*model_name*/,
+                                       bool /*raw_score*/) const {
+    Log::Fatal("ONNX export is not implemented for this boosting type");
+    return std::vector<char>();
+  }
+
+  /*! \brief Export model to PMML 4.4 XML (.pmml). */
+  virtual std::string ExportPmml(int /*start_iteration*/, int /*num_iterations*/,
+                                 const std::string& /*model_name*/,
+                                 bool /*raw_score*/) const {
+    Log::Fatal("PMML export is not implemented for this boosting type");
+    return std::string();
+  }
+
   /*! \brief Import an XGBoost JSON model directly into memory. */
   virtual bool LoadModelFromXGBoostJson(
       const char* /*buffer*/, size_t /*len*/,

@@ -34,6 +34,11 @@ namespace ModelImport {
 struct TreeBuilder;
 }  // namespace ModelImport
 
+namespace ModelExport {
+// Native zero-dependency model exporters (Treelite JSON, ONNX, PMML).
+struct Exporter;
+}  // namespace ModelExport
+
 // The CUDA predictor packs the tree arrays into its device layout; a friend
 // for the same reason as FALB::TreeIO: read-only access to the raw arrays
 // without widening the public interface.
@@ -707,6 +712,7 @@ class Tree {
 
   friend struct FALB::TreeIO;
   friend struct ModelImport::TreeBuilder;
+  friend struct ModelExport::Exporter;
   friend struct TreeDevicePacker;
   friend struct TreeFlatPacker;
   friend struct Compressor::TreeAccess;
