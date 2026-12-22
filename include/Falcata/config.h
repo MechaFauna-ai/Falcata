@@ -340,7 +340,7 @@ struct Config {
 
   // type = enum
   // options = continuous, binary, mhld
-  // desc = weight distribution for sparse oblique projections: ``continuous`` (uniform in [-1, 1]), ``binary`` ({-1, +1}), or ``mhld`` (supervised Multi-Stratum Hellinger-weighted LDA projections without random sparse projections)
+  // desc = weight distribution for sparse oblique projections: ``continuous`` (uniform in [-1, 1]), ``binary`` ({-1, +1}), or ``mhld`` (supervised gradient-stratum Hellinger-weighted LDA + Fisher projections without random sparse projections; automatically enables MHLD even when ``sparse_oblique_mhld=false`` and keeps axis-aligned candidates as fallback)
   std::string sparse_oblique_weights = "continuous";
 
   // type = enum
@@ -352,7 +352,7 @@ struct Config {
   // desc = maximum node row count that uses exact sorted split evaluation when ``sparse_oblique_split_mode=adaptive`` (on CUDA, nodes with ``<= 512`` rows use a single-pass shared-memory bitonic sort kernel)
   int sparse_oblique_exact_threshold = 256;
 
-  // desc = if ``true``, augments random sparse oblique projections with supervised Multi-Stratum Hellinger-weighted LDA (MHLD) oblique projections at every node
+  // desc = if ``true``, augments random sparse oblique projections with supervised gradient-stratum Hellinger-weighted LDA (MHLD) + Fisher oblique projections at every node; automatically enabled when ``sparse_oblique_weights=mhld``
   bool sparse_oblique_mhld = false;
 
   // check = >=2
@@ -361,7 +361,7 @@ struct Config {
   int sparse_oblique_mhld_max_features = 16;
 
   // check = >=1e-12
-  // desc = ridge regularization added to the normalized within-stratum covariance diagonal during MHLD oblique projection solves
+  // desc = dimensionless relative ridge regularization (scaled by average diagonal feature variance) added during MHLD oblique projection solves
   double sparse_oblique_mhld_reg = 1e-3;
 
   // desc = random seed for per-node sparse oblique projection generation

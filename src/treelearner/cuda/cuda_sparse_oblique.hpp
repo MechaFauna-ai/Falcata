@@ -116,8 +116,10 @@ class CUDASparseObliqueTrainer {
   // Reusable scratch buffers for GPU MHLD sufficient statistics and large-node exact CUB sort.
   CUDAVector<int32_t> d_mhld_slots_;
   CUDAVector<double> d_mhld_screen_scores_;
-  CUDAVector<double> d_mhld_r_stats_;  // [0]=sum_r, [1]=sum_r2
-  CUDAVector<double> d_mhld_node_stats_;  // flat sufficient stats buffer
+  CUDAVector<double> d_mhld_node_means_;
+  CUDAVector<double> d_mhld_r_stats_;       // [0]=r_mean, [1]=r_std
+  CUDAVector<double> d_mhld_block_stats_;   // deterministic per-block partial sums
+  CUDAVector<double> d_mhld_node_stats_;    // reduced flat sufficient stats buffer
   CUDAVector<double> d_exact_z_in_;
   CUDAVector<double> d_exact_z_out_;
   CUDAVector<data_size_t> d_exact_row_in_;

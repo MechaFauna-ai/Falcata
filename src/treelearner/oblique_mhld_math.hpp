@@ -17,18 +17,17 @@ namespace ObliqueMHLD {
 
 constexpr int kMaxMhldFeatures = 32;
 constexpr int kNumMhldStrata = 4;
+constexpr double kMaxPseudoResidualAbs = 1e6;
 
 struct MhldNodeStats {
   int K = 0;
   double total_count = 0.0;
   double strata_counts[kNumMhldStrata] = {0.0, 0.0, 0.0, 0.0};
-  // Mean of normalized features in each stratum: [c * K + j].
-  double strata_means[kNumMhldStrata * kMaxMhldFeatures] = {};
-  // Overall node mean of normalized features: [j].
-  double node_mean[kMaxMhldFeatures] = {};
-  // Gradient-covariance vector b_g[j] = -(1/N) * sum_i g_i * (x_tilde_ij - mu_j).
+  // Centered mean of normalized features in each stratum: (mu_c - mu_node)[c * K + j].
+  double strata_means_centered[kNumMhldStrata * kMaxMhldFeatures] = {};
+  // Gradient-covariance vector b_g[j] = -(1/N) * sum_i (g_i - g_mean) * (x_tilde_ij - mu_j).
   double grad_cov[kMaxMhldFeatures] = {};
-  // Total node second-moment matrix (centered): cov_total[j * K + l].
+  // Total centered node covariance matrix: cov_total[j * K + l].
   double cov_total[kMaxMhldFeatures * kMaxMhldFeatures] = {};
 };
 
@@ -38,6 +37,17 @@ struct MhldDirection {
   std::vector<double> weights_eff;
 };
 
+// Bounded Newton pseudo-residual so saturated logloss samples (h -> 0) cannot
+// blow up the stratum variance and collapse non-saturated rows into one stratum.
+inline double ClippedPseudoResidual(double g, double h) {
+  const double denom = std::max<double>(1e-12, h);
+  double r = -g / denom;
+  if (!std::isfinite(r)) return 0.0;
+  if (r > kMaxPseudoResidualAbs) return kMaxPseudoResidualAbs;
+  if (r < -kMaxPseudoResidualAbs) return -kMaxPseudoResidualAbs;
+  return r;
+}
+
 // Solve symmetric positive-definite (or regularized) K x K linear system A x = b via
 // Gaussian elimination with partial pivoting (K <= 32). Returns false if singular/non-finite.
 inline bool SolveLinearSystemSmall(int K,
@@ -46,15 +56,20 @@ inline bool SolveLinearSystemSmall(int K,
                                    double* x_out) {
   if (K <= 0 || K > kMaxMhldFeatures) return false;
   double M[kMaxMhldFeatures][kMaxMhldFeatures + 1];
+  double max_abs_a = 0.0;
   for (int i = 0; i < K; ++i) {
     for (int j = 0; j < K; ++j) {
       const double v = A_in[i * K + j];
       if (!std::isfinite(v)) return false;
       M[i][j] = v;
+      const double av = std::fabs(v);
+      if (av > max_abs_a) max_abs_a = av;
     }
     if (!std::isfinite(b_in[i])) return false;
     M[i][K] = b_in[i];
   }
+  if (!(max_abs_a > 0.0)) return false;
+  const double piv_tol = std::max<double>(1e-300, max_abs_a * 1e-12);
 
   for (int col = 0; col < K; ++col) {
     int piv = col;
@@ -66,7 +81,7 @@ inline bool SolveLinearSystemSmall(int K,
         piv = row;
       }
     }
-    if (!(best_abs > 1e-15)) return false;
+    if (!(best_abs > piv_tol)) return false;
     if (piv != col) {
       for (int j = col; j <= K; ++j) {
         std::swap(M[col][j], M[piv][j]);
@@ -97,6 +112,8 @@ inline bool SolveLinearSystemSmall(int K,
 
 // Normalize a solved direction w[0..K-1], prune negligible weights, deduplicate against
 // previously emitted directions (up to sign), and emit an MhldDirection.
+// Single-feature directions (nnz == 1) are preserved so wide datasets (P > 64) where
+// axis-aligned sampling may skip a feature can still recover it via supervised screening.
 inline void EmitDirectionIfValid(int K,
                                  const double* w_raw,
                                  const std::vector<int32_t>& selected_slots,
@@ -108,7 +125,7 @@ inline void EmitDirectionIfValid(int K,
     if (!std::isfinite(w_raw[j])) return;
     norm2 += w_raw[j] * w_raw[j];
   }
-  if (!(norm2 > 1e-24)) return;
+  if (!(norm2 > 0.0) || !std::isfinite(norm2)) return;
   const double inv_norm = 1.0 / std::sqrt(norm2);
 
   std::vector<double> u(static_cast<size_t>(K), 0.0);
@@ -132,8 +149,7 @@ inline void EmitDirectionIfValid(int K,
       ++nnz;
     }
   }
-  // Only emit genuine multi-feature oblique directions (axis-aligned splits already cover nnz == 1).
-  if (nnz < 2 || !(unorm2 > 1e-24)) return;
+  if (nnz < 1 || !(unorm2 > 0.0) || !std::isfinite(unorm2)) return;
   const double inv_unorm = 1.0 / std::sqrt(unorm2);
   for (int j = 0; j < K; ++j) u[static_cast<size_t>(j)] *= inv_unorm;
 
@@ -143,8 +159,9 @@ inline void EmitDirectionIfValid(int K,
     for (int j = 0; j < K; ++j) dot += prev[static_cast<size_t>(j)] * u[static_cast<size_t>(j)];
     if (std::fabs(dot) > 0.999) return;
   }
-  seen_unit_dirs->push_back(u);
 
+  // Build and validate effective weights BEFORE recording in seen_unit_dirs so a
+  // rejected candidate never suppresses a later valid one.
   MhldDirection dir;
   dir.col_slots.reserve(static_cast<size_t>(nnz));
   dir.weights_norm.reserve(static_cast<size_t>(nnz));
@@ -152,19 +169,21 @@ inline void EmitDirectionIfValid(int K,
   for (int j = 0; j < K; ++j) {
     const double uj = u[static_cast<size_t>(j)];
     if (uj == 0.0) continue;
-    const double eff = uj / selected_scales[static_cast<size_t>(j)];
+    const double eff = (nnz == 1) ? 1.0 : (uj / selected_scales[static_cast<size_t>(j)]);
     if (!std::isfinite(eff)) return;
     dir.col_slots.push_back(selected_slots[static_cast<size_t>(j)]);
-    dir.weights_norm.push_back(uj);
+    dir.weights_norm.push_back((nnz == 1) ? 1.0 : uj);
     dir.weights_eff.push_back(eff);
   }
-  if (dir.col_slots.size() >= 2) {
+  if (!dir.col_slots.empty()) {
+    seen_unit_dirs->push_back(std::move(u));
     out_dirs->push_back(std::move(dir));
   }
 }
 
-// Given per-node sufficient statistics over K selected features, compute supervised
-// Multi-Stratum Hellinger-weighted LDA (MHLD) + gradient-weighted Fisher/ridge oblique directions.
+// Given centered per-node sufficient statistics over K selected non-constant features,
+// compute supervised gradient-stratum Hellinger-weighted LDA (MHLD) + gradient-weighted
+// Fisher/ridge oblique directions.
 inline void SolveMhldProjections(const MhldNodeStats& st,
                                  const std::vector<int32_t>& selected_slots,
                                  const std::vector<double>& selected_scales,
@@ -172,10 +191,17 @@ inline void SolveMhldProjections(const MhldNodeStats& st,
                                  std::vector<MhldDirection>* out_dirs) {
   out_dirs->clear();
   const int K = st.K;
-  if (K < 2 || K > kMaxMhldFeatures || !(st.total_count >= 2.0)) return;
+  if (K < 1 || K > kMaxMhldFeatures || !(st.total_count >= 2.0)) return;
+  if (K == 1) {
+    const double w1[1] = {1.0};
+    std::vector<std::vector<double>> seen_unit;
+    EmitDirectionIfValid(1, w1, selected_slots, selected_scales, &seen_unit, out_dirs);
+    return;
+  }
   const double inv_n = 1.0 / st.total_count;
 
   // 1. Compute within-stratum covariance Sigma_W = Sigma_total - Sigma_between.
+  //    Strata means are already centered by the node mean.
   double sigma_between[kMaxMhldFeatures * kMaxMhldFeatures] = {};
   double sigma_hellinger[kMaxMhldFeatures * kMaxMhldFeatures] = {};
   int active_strata[kNumMhldStrata];
@@ -187,11 +213,11 @@ inline void SolveMhldProjections(const MhldNodeStats& st,
       const double pc = st.strata_counts[c] * inv_n;
       p_stratum[c] = pc;
       active_strata[n_active++] = c;
-      const double* mu_c = st.strata_means + c * K;
+      const double* mu_c = st.strata_means_centered + c * K;
       for (int i = 0; i < K; ++i) {
-        const double di = mu_c[i] - st.node_mean[i];
+        const double di = mu_c[i];
         for (int j = 0; j < K; ++j) {
-          sigma_between[i * K + j] += pc * di * (mu_c[j] - st.node_mean[j]);
+          sigma_between[i * K + j] += pc * di * mu_c[j];
         }
       }
     }
@@ -199,14 +225,16 @@ inline void SolveMhldProjections(const MhldNodeStats& st,
 
   double cov_tot_reg[kMaxMhldFeatures * kMaxMhldFeatures];
   double cov_w_reg[kMaxMhldFeatures * kMaxMhldFeatures];
-  // Scale ridge gently by average diagonal variance so reg stays dimensionless.
+  // Scale ridge strictly relative to average diagonal variance so reg is dimensionless
+  // across both tiny-scale (e.g., 1e-8) and large-scale raw features.
   double trace_tot = 0.0;
   for (int i = 0; i < K; ++i) {
     const double d = st.cov_total[i * K + i];
     if (d > 0.0 && std::isfinite(d)) trace_tot += d;
   }
-  const double avg_var = std::max<double>(1e-6, trace_tot / static_cast<double>(K));
-  const double eff_reg = std::max<double>(1e-12, reg * avg_var);
+  const double avg_var = trace_tot / static_cast<double>(K);
+  if (!(avg_var > 0.0) || !std::isfinite(avg_var)) return;
+  const double eff_reg = std::max<double>(std::numeric_limits<double>::min() * 1e6, reg * avg_var);
 
   for (int i = 0; i < K; ++i) {
     for (int j = 0; j < K; ++j) {
@@ -227,14 +255,15 @@ inline void SolveMhldProjections(const MhldNodeStats& st,
 
   // 3. Multi-stratum Hellinger-weighted LDA (MHLD) directions.
   if (n_active >= 2) {
-    // Accumulate Hellinger-weighted between-class scatter Sigma_H = sum_{a<b} sqrt(p_a p_b) (mu_a - mu_b)(mu_a - mu_b)^T
-    // and solve direct pairwise / one-vs-rest contrasts weighted by Hellinger affinity sqrt(p_a p_b).
+    // Accumulate Hellinger-weighted between-stratum scatter
+    // Sigma_H = sum_{a<b} sqrt(p_a p_b) (mu_a - mu_b)(mu_a - mu_b)^T
+    // and solve pairwise contrasts weighted by stratum-mass affinity sqrt(p_a p_b).
     for (int ia = 0; ia < n_active; ++ia) {
       const int ca = active_strata[ia];
-      const double* mu_a = st.strata_means + ca * K;
+      const double* mu_a = st.strata_means_centered + ca * K;
       for (int ib = ia + 1; ib < n_active; ++ib) {
         const int cb = active_strata[ib];
-        const double* mu_b = st.strata_means + cb * K;
+        const double* mu_b = st.strata_means_centered + cb * K;
         const double h_w = std::sqrt(p_stratum[ca] * p_stratum[cb]);
         double diff[kMaxMhldFeatures];
         for (int j = 0; j < K; ++j) diff[j] = h_w * (mu_a[j] - mu_b[j]);
@@ -243,7 +272,6 @@ inline void SolveMhldProjections(const MhldNodeStats& st,
             sigma_hellinger[i * K + j] += h_w * (mu_a[i] - mu_b[i]) * (mu_a[j] - mu_b[j]);
           }
         }
-        // Emit pairwise LDA direction for extreme strata and high-mass pairs.
         if (SolveLinearSystemSmall(K, cov_w_reg, diff, w_sol)) {
           EmitDirectionIfValid(K, w_sol, selected_slots, selected_scales, &seen_unit, out_dirs);
         }
@@ -253,12 +281,17 @@ inline void SolveMhldProjections(const MhldNodeStats& st,
     // Top canonical MHLD discriminant via 12 power iterations of (Sigma_W + reg I)^{-1} Sigma_H.
     double v[kMaxMhldFeatures];
     double tmp[kMaxMhldFeatures];
+    double max_abs_g = 0.0;
+    for (int j = 0; j < K; ++j) {
+      const double ag = std::fabs(st.grad_cov[j]);
+      if (ag > max_abs_g) max_abs_g = ag;
+    }
     double vnorm = 0.0;
     for (int j = 0; j < K; ++j) {
-      v[j] = (std::fabs(st.grad_cov[j]) > 1e-12) ? st.grad_cov[j] : (1.0 / static_cast<double>(K));
+      v[j] = (max_abs_g > 0.0) ? (st.grad_cov[j] / max_abs_g) : (1.0 / static_cast<double>(K));
       vnorm += v[j] * v[j];
     }
-    if (vnorm > 1e-24) {
+    if (vnorm > 0.0 && std::isfinite(vnorm)) {
       const double inv_v = 1.0 / std::sqrt(vnorm);
       for (int j = 0; j < K; ++j) v[j] *= inv_v;
       bool conv_ok = true;
@@ -274,7 +307,7 @@ inline void SolveMhldProjections(const MhldNodeStats& st,
         }
         double n2 = 0.0;
         for (int j = 0; j < K; ++j) n2 += w_sol[j] * w_sol[j];
-        if (!(n2 > 1e-24)) {
+        if (!(n2 > 0.0) || !std::isfinite(n2)) {
           conv_ok = false;
           break;
         }

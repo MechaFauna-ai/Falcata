@@ -2694,121 +2694,188 @@ void SerialTreeLearner::TrainSparseOblique(Tree* tree) {
     data_size_t cnt = 0;
     const data_size_t* idx_ptr = data_partition_->GetIndexOnLeaf(leaf_id, &cnt);
 
-    // Supervised Multi-Stratum Hellinger-weighted LDA (MHLD) projections.
-    if (use_mhld && P >= 2 && cnt >= 4) {
+    // Supervised gradient-stratum Hellinger-weighted LDA (MHLD) + Fisher projections.
+    if (use_mhld && P >= 1 && cnt >= 4) {
       const double inv_cnt = 1.0 / static_cast<double>(cnt);
-      // 1. Compute pseudo-residual mean & std for multi-stratum partitioning.
+      const double g_mean = ls.sum_g * inv_cnt;
+      // 1. Two-pass exact mean & centered variance of clipped Newton pseudo-residuals.
       double sum_r = 0.0;
-      double sum_r2 = 0.0;
       for (data_size_t i = 0; i < cnt; ++i) {
         const data_size_t row = idx_ptr[i];
-        const double h = std::max<double>(1e-12, static_cast<double>(hessians_[row]));
-        const double r = -static_cast<double>(gradients_[row]) / h;
-        sum_r += r;
-        sum_r2 += r * r;
+        sum_r += ObliqueMHLD::ClippedPseudoResidual(
+            static_cast<double>(gradients_[row]),
+            static_cast<double>(hessians_[row]));
       }
       const double r_mean = sum_r * inv_cnt;
-      const double r_std = std::sqrt(std::max<double>(0.0, sum_r2 * inv_cnt - r_mean * r_mean));
-
-      // 2. Select up to mhld_max_feats active slots with highest univariate gradient correlation.
-      std::vector<int32_t> sel_slots;
-      if (P <= mhld_max_feats) {
-        sel_slots.assign(active_slots.begin(), active_slots.end());
-      } else {
-        std::vector<std::pair<double, int32_t>> feat_scores(static_cast<size_t>(P));
-        const double g_mean = ls.sum_g * inv_cnt;
-        for (int s = 0; s < P; ++s) {
-          const int slot = active_slots[static_cast<size_t>(s)];
-          const NumColInfo& ci = num_cols[static_cast<size_t>(slot)];
-          const double inv_sc = 1.0 / ci.scale;
-          double sx = 0.0, sx2 = 0.0, sxg = 0.0;
-          for (data_size_t i = 0; i < cnt; ++i) {
-            const data_size_t row = idx_ptr[i];
-            double v = ci.ValueAt(row);
-            const double xn = std::isnan(v) ? 0.0 : ((v - ci.center) * inv_sc);
-            sx += xn;
-            sx2 += xn * xn;
-            sxg += xn * static_cast<double>(gradients_[row]);
-          }
-          const double mx = sx * inv_cnt;
-          const double vx = std::max<double>(1e-12, sx2 * inv_cnt - mx * mx);
-          const double cov = sxg * inv_cnt - mx * g_mean;
-          feat_scores[static_cast<size_t>(s)] = {-std::fabs(cov) / std::sqrt(vx), slot};
-        }
-        std::stable_sort(feat_scores.begin(), feat_scores.end(),
-                         [](const std::pair<double, int32_t>& a, const std::pair<double, int32_t>& b) {
-                           if (a.first != b.first) return a.first < b.first;
-                           return a.second < b.second;
-                         });
-        sel_slots.reserve(static_cast<size_t>(mhld_max_feats));
-        for (int k = 0; k < mhld_max_feats; ++k) sel_slots.push_back(feat_scores[static_cast<size_t>(k)].second);
-        std::sort(sel_slots.begin(), sel_slots.end());
-      }
-
-      const int K = static_cast<int>(sel_slots.size());
-      std::vector<double> sel_scales(static_cast<size_t>(K));
-      for (int j = 0; j < K; ++j) sel_scales[static_cast<size_t>(j)] = num_cols[static_cast<size_t>(sel_slots[static_cast<size_t>(j)])].scale;
-
-      // 3. Accumulate exact MHLD sufficient statistics in normalized feature space.
-      ObliqueMHLD::MhldNodeStats st;
-      st.K = K;
-      st.total_count = static_cast<double>(cnt);
-      double sum_x[ObliqueMHLD::kMaxMhldFeatures] = {};
-      double sum_gx[ObliqueMHLD::kMaxMhldFeatures] = {};
-      double sum_xx[ObliqueMHLD::kMaxMhldFeatures * ObliqueMHLD::kMaxMhldFeatures] = {};
-      double x_buf[ObliqueMHLD::kMaxMhldFeatures];
-
+      double sum_dr2 = 0.0;
       for (data_size_t i = 0; i < cnt; ++i) {
         const data_size_t row = idx_ptr[i];
-        const double g = static_cast<double>(gradients_[row]);
-        const double h = std::max<double>(1e-12, static_cast<double>(hessians_[row]));
-        const int c = ObliqueMHLD::AssignMhldStratum(-g / h, r_mean, r_std);
-        st.strata_counts[c] += 1.0;
-        double* sm = st.strata_means + c * K;
-        for (int j = 0; j < K; ++j) {
-          const NumColInfo& ci = num_cols[static_cast<size_t>(sel_slots[static_cast<size_t>(j)])];
-          double v = ci.ValueAt(row);
-          const double xn = std::isnan(v) ? 0.0 : ((v - ci.center) / ci.scale);
-          x_buf[j] = xn;
-          sum_x[j] += xn;
-          sum_gx[j] += g * xn;
-          sm[j] += xn;
-        }
-        for (int j = 0; j < K; ++j) {
-          const double xj = x_buf[j];
-          for (int l = j; l < K; ++l) {
-            sum_xx[j * K + l] += xj * x_buf[l];
-          }
-        }
+        const double r = ObliqueMHLD::ClippedPseudoResidual(
+            static_cast<double>(gradients_[row]),
+            static_cast<double>(hessians_[row]));
+        const double dr = r - r_mean;
+        sum_dr2 += dr * dr;
       }
-      const double g_mean = ls.sum_g * inv_cnt;
-      for (int j = 0; j < K; ++j) {
-        st.node_mean[j] = sum_x[j] * inv_cnt;
-        st.grad_cov[j] = -(sum_gx[j] * inv_cnt - g_mean * st.node_mean[j]);
-      }
-      for (int c = 0; c < ObliqueMHLD::kNumMhldStrata; ++c) {
-        if (st.strata_counts[c] > 0.0) {
-          const double inv_sc = 1.0 / st.strata_counts[c];
-          double* sm = st.strata_means + c * K;
-          for (int j = 0; j < K; ++j) sm[j] *= inv_sc;
+      const double r_std = std::sqrt(std::max<double>(0.0, sum_dr2 * inv_cnt));
+
+      // 2. Two-pass centered per-feature node mean & univariate gradient-correlation screening
+      //    (OpenMP-parallel over P active features; skips within-node constant features).
+      std::vector<double> active_means(static_cast<size_t>(P), 0.0);
+      std::vector<double> active_scores(static_cast<size_t>(P), -1.0);
+      const int screen_threads = eval_threads;
+      (void)screen_threads;
+      #pragma omp parallel for num_threads(screen_threads) schedule(static) if (P >= 4 && cnt >= 64)
+      for (int s = 0; s < P; ++s) {
+        const int slot = active_slots[static_cast<size_t>(s)];
+        const NumColInfo& ci = num_cols[static_cast<size_t>(slot)];
+        double sx = 0.0;
+        for (data_size_t i = 0; i < cnt; ++i) {
+          const double v = ci.ValueAt(idx_ptr[i]);
+          sx += std::isnan(v) ? 0.0 : ((v - ci.center) / ci.scale);
         }
-      }
-      for (int j = 0; j < K; ++j) {
-        for (int l = j; l < K; ++l) {
-          const double cov = sum_xx[j * K + l] * inv_cnt - st.node_mean[j] * st.node_mean[l];
-          st.cov_total[j * K + l] = cov;
-          st.cov_total[l * K + j] = cov;
+        const double mx = sx * inv_cnt;
+        active_means[static_cast<size_t>(s)] = mx;
+        double sx2 = 0.0;
+        double sxg = 0.0;
+        for (data_size_t i = 0; i < cnt; ++i) {
+          const data_size_t row = idx_ptr[i];
+          const double v = ci.ValueAt(row);
+          const double dx = (std::isnan(v) ? 0.0 : ((v - ci.center) / ci.scale)) - mx;
+          sx2 += dx * dx;
+          sxg += dx * (static_cast<double>(gradients_[row]) - g_mean);
+        }
+        const double vx = sx2 * inv_cnt;
+        const double cov = sxg * inv_cnt;
+        if (vx > 0.0 && std::isfinite(vx) && std::isfinite(cov)) {
+          active_scores[static_cast<size_t>(s)] = std::fabs(cov) / std::sqrt(vx);
         }
       }
 
-      std::vector<ObliqueMHLD::MhldDirection> mhld_dirs;
-      ObliqueMHLD::SolveMhldProjections(st, sel_slots, sel_scales, mhld_reg, &mhld_dirs);
-      for (auto& md : mhld_dirs) {
-        ProjDef pd;
-        pd.cols.assign(md.col_slots.begin(), md.col_slots.end());
-        pd.wts_norm = std::move(md.weights_norm);
-        pd.wts_eff = std::move(md.weights_eff);
-        projs.push_back(std::move(pd));
+      std::vector<std::pair<double, int32_t>> feat_scores;
+      feat_scores.reserve(static_cast<size_t>(P));
+      for (int s = 0; s < P; ++s) {
+        if (active_scores[static_cast<size_t>(s)] >= 0.0) {
+          feat_scores.emplace_back(-active_scores[static_cast<size_t>(s)], s);
+        }
+      }
+
+      if (!feat_scores.empty()) {
+        std::vector<int> sel_active_idx;
+        if (static_cast<int>(feat_scores.size()) <= mhld_max_feats) {
+          sel_active_idx.reserve(feat_scores.size());
+          for (const auto& kv : feat_scores) sel_active_idx.push_back(kv.second);
+        } else {
+          std::stable_sort(feat_scores.begin(), feat_scores.end(),
+                           [&](const std::pair<double, int32_t>& a, const std::pair<double, int32_t>& b) {
+                             if (a.first != b.first) return a.first < b.first;
+                             return active_slots[static_cast<size_t>(a.second)] <
+                                    active_slots[static_cast<size_t>(b.second)];
+                           });
+          sel_active_idx.reserve(static_cast<size_t>(mhld_max_feats));
+          for (int k = 0; k < mhld_max_feats; ++k) sel_active_idx.push_back(feat_scores[static_cast<size_t>(k)].second);
+          std::sort(sel_active_idx.begin(), sel_active_idx.end());
+        }
+
+        const int K = static_cast<int>(sel_active_idx.size());
+        std::vector<int32_t> sel_slots(static_cast<size_t>(K));
+        std::vector<double> sel_scales(static_cast<size_t>(K));
+        std::vector<double> sel_means(static_cast<size_t>(K));
+        for (int j = 0; j < K; ++j) {
+          const int s = sel_active_idx[static_cast<size_t>(j)];
+          const int32_t slot = active_slots[static_cast<size_t>(s)];
+          sel_slots[static_cast<size_t>(j)] = slot;
+          sel_scales[static_cast<size_t>(j)] = num_cols[static_cast<size_t>(slot)].scale;
+          sel_means[static_cast<size_t>(j)] = active_means[static_cast<size_t>(s)];
+        }
+
+        // 3. Accumulate centered MHLD sufficient statistics (OpenMP-parallel for larger nodes,
+        //    deterministically reduced in fixed thread order).
+        const int n_acc_threads = (cnt >= 1024 && eval_threads > 1)
+                                      ? std::min<int>(eval_threads, static_cast<int>(cnt / 512))
+                                      : 1;
+        struct ThreadMhldAcc {
+          double strata_cnt[ObliqueMHLD::kNumMhldStrata] = {};
+          double strata_dx[ObliqueMHLD::kNumMhldStrata * ObliqueMHLD::kMaxMhldFeatures] = {};
+          double sum_dg_dx[ObliqueMHLD::kMaxMhldFeatures] = {};
+          double sum_dx_dx[ObliqueMHLD::kMaxMhldFeatures * ObliqueMHLD::kMaxMhldFeatures] = {};
+        };
+        std::vector<ThreadMhldAcc> t_acc(static_cast<size_t>(n_acc_threads));
+
+        #pragma omp parallel for num_threads(n_acc_threads) schedule(static, 1) if (n_acc_threads > 1)
+        for (int t = 0; t < n_acc_threads; ++t) {
+          const data_size_t beg = static_cast<data_size_t>((static_cast<int64_t>(cnt) * t) / n_acc_threads);
+          const data_size_t end = static_cast<data_size_t>((static_cast<int64_t>(cnt) * (t + 1)) / n_acc_threads);
+          ThreadMhldAcc& acc = t_acc[static_cast<size_t>(t)];
+          double dx_buf[ObliqueMHLD::kMaxMhldFeatures];
+          for (data_size_t i = beg; i < end; ++i) {
+            const data_size_t row = idx_ptr[i];
+            const double g = static_cast<double>(gradients_[row]);
+            const double h = static_cast<double>(hessians_[row]);
+            const double dg = g - g_mean;
+            const int c = ObliqueMHLD::AssignMhldStratum(
+                ObliqueMHLD::ClippedPseudoResidual(g, h), r_mean, r_std);
+            acc.strata_cnt[c] += 1.0;
+            double* sdx = acc.strata_dx + c * K;
+            for (int j = 0; j < K; ++j) {
+              const NumColInfo& ci = num_cols[static_cast<size_t>(sel_slots[static_cast<size_t>(j)])];
+              const double v = ci.ValueAt(row);
+              const double dx = (std::isnan(v) ? 0.0 : ((v - ci.center) / ci.scale)) - sel_means[static_cast<size_t>(j)];
+              dx_buf[j] = dx;
+              sdx[j] += dx;
+              acc.sum_dg_dx[j] += dg * dx;
+            }
+            for (int j = 0; j < K; ++j) {
+              const double dxj = dx_buf[j];
+              for (int l = j; l < K; ++l) {
+                acc.sum_dx_dx[j * K + l] += dxj * dx_buf[l];
+              }
+            }
+          }
+        }
+
+        ObliqueMHLD::MhldNodeStats st;
+        st.K = K;
+        st.total_count = static_cast<double>(cnt);
+        for (int t = 0; t < n_acc_threads; ++t) {
+          const ThreadMhldAcc& acc = t_acc[static_cast<size_t>(t)];
+          for (int c = 0; c < ObliqueMHLD::kNumMhldStrata; ++c) {
+            st.strata_counts[c] += acc.strata_cnt[c];
+            for (int j = 0; j < K; ++j) {
+              st.strata_means_centered[c * K + j] += acc.strata_dx[c * K + j];
+            }
+          }
+          for (int j = 0; j < K; ++j) {
+            st.grad_cov[j] += acc.sum_dg_dx[j];
+            for (int l = j; l < K; ++l) {
+              st.cov_total[j * K + l] += acc.sum_dx_dx[j * K + l];
+            }
+          }
+        }
+        for (int c = 0; c < ObliqueMHLD::kNumMhldStrata; ++c) {
+          if (st.strata_counts[c] > 0.0) {
+            const double inv_sc = 1.0 / st.strata_counts[c];
+            double* sm = st.strata_means_centered + c * K;
+            for (int j = 0; j < K; ++j) sm[j] *= inv_sc;
+          }
+        }
+        for (int j = 0; j < K; ++j) {
+          st.grad_cov[j] = -(st.grad_cov[j] * inv_cnt);
+          for (int l = j; l < K; ++l) {
+            const double cov = st.cov_total[j * K + l] * inv_cnt;
+            st.cov_total[j * K + l] = cov;
+            st.cov_total[l * K + j] = cov;
+          }
+        }
+
+        std::vector<ObliqueMHLD::MhldDirection> mhld_dirs;
+        ObliqueMHLD::SolveMhldProjections(st, sel_slots, sel_scales, mhld_reg, &mhld_dirs);
+        for (auto& md : mhld_dirs) {
+          ProjDef pd;
+          pd.cols.assign(md.col_slots.begin(), md.col_slots.end());
+          pd.wts_norm = std::move(md.weights_norm);
+          pd.wts_eff = std::move(md.weights_eff);
+          projs.push_back(std::move(pd));
+        }
       }
     }
 
@@ -3210,7 +3277,6 @@ void SerialTreeLearner::TrainEraSplit(Tree* tree) {
     const double leaf_cmax = lf.constraint_max;
     const double node_gain = (node_c > 0) ? EraLeafGainGivenOutput(node_g, node_h, l1, l2, parent_out) : 0.0;
     const int omp_threads = std::max(1, share_state_->num_threads);
-    (void)omp_threads;
 
 #pragma omp parallel for num_threads(omp_threads) schedule(dynamic, 1)
     for (int fi = 0; fi < num_eval; ++fi) {

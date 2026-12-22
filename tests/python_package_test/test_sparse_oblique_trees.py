@@ -897,20 +897,21 @@ def test_sparse_oblique_large_negative_values_threshold_no_overflow(device):
 @pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=_skip_if_no_cuda)])
 @pytest.mark.parametrize("split_mode", ["adaptive", "exact"])
 def test_sparse_oblique_adaptive_and_exact_resolve_tight_cluster(device, split_mode):
-    # Place 200 tight points near x0 + x1 in [0, 1e-4] plus 40 outliers at 100.0.
-    # A 128-bin uniform histogram collapses the entire [0, 1e-4] cluster into bin 0;
-    # exact/adaptive splitting resolves the exact decision boundary inside the cluster.
+    # Place 200 tight points near x0 + x1 in [0, 1e-4] plus 20 low and 20 high symmetric outliers
+    # at -100 and +100 with y = 0.0. In a 1-split stump (num_leaves=2), a 128-bin uniform histogram
+    # collapses the entire [0, 1e-4] cluster into a single bin and cannot resolve the boundary at 5e-5,
+    # whereas exact/adaptive splitting resolves it directly in one split.
     rng = np.random.default_rng(701)
     n_tight = 200
-    n_out = 40
+    n_out = 20
     z_tight = rng.uniform(0.0, 1e-4, size=n_tight)
     x0_t = 0.5 * z_tight + rng.normal(0.0, 1e-6, size=n_tight)
     x1_t = z_tight - x0_t
     y_t = np.where(x0_t + x1_t > 5e-5, 2.0, -2.0)
 
-    x0_o = np.full(n_out, 50.0)
-    x1_o = np.full(n_out, 50.0)
-    y_o = np.full(n_out, 2.0)
+    x0_o = np.concatenate([np.full(n_out, -50.0), np.full(n_out, 50.0)])
+    x1_o = np.concatenate([np.full(n_out, -50.0), np.full(n_out, 50.0)])
+    y_o = np.zeros(2 * n_out)
 
     X = np.column_stack([np.concatenate([x0_t, x0_o]), np.concatenate([x1_t, x1_o])]).astype(np.float64)
     y = np.concatenate([y_t, y_o]).astype(np.float32)
@@ -923,15 +924,25 @@ def test_sparse_oblique_adaptive_and_exact_resolve_tight_cluster(device, split_m
         "sparse_oblique_normalization": "none",
         "sparse_oblique_split_mode": split_mode,
         "sparse_oblique_exact_threshold": 256,
-        "num_leaves": 4,
+        "num_leaves": 2,
         "min_data_in_leaf": 10,
-        "learning_rate": 0.5,
+        "learning_rate": 1.0,
         "verbose": -1,
     }
-    bst = flc.train(params, flc.Dataset(X, label=y), num_boost_round=6)
+    bst = flc.train(params, flc.Dataset(X, label=y), num_boost_round=1)
     preds = bst.predict(X[:n_tight])
     rmse = float(np.sqrt(np.mean((preds - y[:n_tight]) ** 2)))
-    assert rmse < 0.35
+    assert rmse < 0.45
+
+    # Contrast with pure histogram mode, which collapses the tight cluster into one bin.
+    bst_hist = flc.train(
+        {**params, "sparse_oblique_split_mode": "histogram"},
+        flc.Dataset(X, label=y),
+        num_boost_round=1,
+    )
+    rmse_hist = float(np.sqrt(np.mean((bst_hist.predict(X[:n_tight]) - y[:n_tight]) ** 2)))
+    assert rmse_hist > 1.5
+    assert rmse < rmse_hist - 1.0
 
 
 @_skip_if_no_cuda
@@ -955,6 +966,38 @@ def test_sparse_oblique_exact_cpu_cuda_parity_across_node_sizes(n_rows):
     b_cpu = flc.train({**common, "device_type": "cpu"}, flc.Dataset(X, label=y), num_boost_round=6)
     b_gpu = flc.train({**common, "device_type": "cuda"}, flc.Dataset(X, label=y), num_boost_round=6)
     np.testing.assert_allclose(b_gpu.predict(X), b_cpu.predict(X), atol=1e-4, rtol=1e-4)
+
+    # Bit-repeatability on CUDA exact path.
+    b_gpu2 = flc.train({**common, "device_type": "cuda"}, flc.Dataset(X, label=y), num_boost_round=6)
+    np.testing.assert_array_equal(b_gpu.predict(X), b_gpu2.predict(X))
+
+
+@_skip_if_no_cuda
+def test_sparse_oblique_cuda_exact_no_fma_cancellation_drift():
+    # Identical columns spanning 0..6 with min_max normalization produce weights +-1/6 in binary mode.
+    # Without FMA-free arithmetic on CUDA, NVCC fma.rn.f64 generates phantom non-zero residuals
+    # that host -ffp-contract=off inference evaluates as exact 0.0.
+    vals = np.repeat(np.arange(7, dtype=np.float64), 30)
+    X = np.column_stack([vals, vals])
+    # Target depends on row order, NOT on vals (constant conditional mean per value 0..6):
+    # only a phantom FMA split within identical columns could ever produce non-zero gain!
+    y = np.tile(np.linspace(-1.0, 1.0, 30, dtype=np.float32), 7)
+    common = {
+        "objective": "regression",
+        "split_axis": "sparse_oblique",
+        "sparse_oblique_split_mode": "exact",
+        "sparse_oblique_weights": "binary",
+        "sparse_oblique_normalization": "min_max",
+        "num_leaves": 4,
+        "min_data_in_leaf": 10,
+        "learning_rate": 0.5,
+        "verbose": -1,
+    }
+    b_cpu = flc.train({**common, "device_type": "cpu"}, flc.Dataset(X, label=y), num_boost_round=2)
+    b_gpu = flc.train({**common, "device_type": "cuda"}, flc.Dataset(X, label=y), num_boost_round=2)
+    np.testing.assert_allclose(b_gpu.predict(X), b_cpu.predict(X), atol=1e-12, rtol=1e-12)
+    # No spurious split should fire at all (constant predictions equal to mean(y) == 0).
+    np.testing.assert_allclose(b_gpu.predict(X), 0.0, atol=1e-6)
 
 
 @pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=_skip_if_no_cuda)])
@@ -1003,6 +1046,103 @@ def test_sparse_oblique_mhld_all_objectives_and_wide_screening(device, objective
         assert acc > 0.85
 
 
+@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=_skip_if_no_cuda)])
+def test_sparse_oblique_mhld_wide_single_feature_offset_tiny_scale_and_nan(device):
+    rng = np.random.default_rng(1013)
+
+    # 1. Wide dataset (P=127 > 64 axis sample cap) with a single predictive column (#4).
+    #    MHLD must preserve single-feature supervised directions rather than discarding nnz == 1.
+    X_wide = rng.integers(0, 2, size=(256, 127)).astype(np.float32)
+    y_wide = X_wide[:, 4].astype(np.float32)
+    bst_wide = flc.train(
+        {
+            "device_type": device,
+            "objective": "regression",
+            "split_axis": "sparse_oblique",
+            "sparse_oblique_weights": "mhld",
+            "sparse_oblique_split_mode": "exact",
+            "sparse_oblique_mhld_max_features": 8,
+            "num_leaves": 2,
+            "min_data_in_leaf": 10,
+            "learning_rate": 1.0,
+            "verbose": -1,
+        },
+        flc.Dataset(X_wide, label=y_wide),
+        num_boost_round=1,
+    )
+    mse_wide = float(np.mean((bst_wide.predict(X_wide) - y_wide) ** 2))
+    assert mse_wide < 1e-6
+
+    # 2. Large common offset (1e10) with normalization="none" must not suffer covariance cancellation.
+    X_base = rng.normal(size=(300, 2)).astype(np.float64)
+    y_diag = np.where(X_base[:, 0] + X_base[:, 1] > 0.0, 1.0, -1.0).astype(np.float32)
+    X_off = X_base + 1e10
+    bst_off = flc.train(
+        {
+            "device_type": device,
+            "objective": "regression",
+            "split_axis": "sparse_oblique",
+            "sparse_oblique_weights": "mhld",
+            "sparse_oblique_normalization": "none",
+            "sparse_oblique_split_mode": "exact",
+            "num_leaves": 2,
+            "min_data_in_leaf": 10,
+            "learning_rate": 1.0,
+            "verbose": -1,
+        },
+        flc.Dataset(X_off, label=y_diag),
+        num_boost_round=1,
+    )
+    mse_off = float(np.mean((bst_off.predict(X_off) - y_diag) ** 2))
+    assert mse_off < 0.08
+
+    # 3. Tiny-scale features (1e-7) with normalization="none" must keep relative ridge & pivot scaling.
+    X_tiny = X_base * 1e-7
+    bst_tiny = flc.train(
+        {
+            "device_type": device,
+            "objective": "regression",
+            "split_axis": "sparse_oblique",
+            "sparse_oblique_weights": "mhld",
+            "sparse_oblique_normalization": "none",
+            "sparse_oblique_split_mode": "exact",
+            "num_leaves": 2,
+            "min_data_in_leaf": 10,
+            "learning_rate": 1.0,
+            "verbose": -1,
+        },
+        flc.Dataset(X_tiny, label=y_diag),
+        num_boost_round=1,
+    )
+    mse_tiny = float(np.mean((bst_tiny.predict(X_tiny) - y_diag) ** 2))
+    assert mse_tiny < 0.08
+
+    # 4. NaN values + bagging + feature_fraction_bynode + MHLD must run cleanly without NaN predictions.
+    X_nan = rng.normal(size=(400, 8)).astype(np.float32)
+    y_nan = (X_nan[:, 0] - X_nan[:, 1] + 0.5 * X_nan[:, 2]).astype(np.float32)
+    X_nan[rng.random(X_nan.shape) < 0.15] = np.nan
+    bst_nan = flc.train(
+        {
+            "device_type": device,
+            "objective": "regression",
+            "split_axis": "sparse_oblique",
+            "sparse_oblique_mhld": True,
+            "sparse_oblique_split_mode": "adaptive",
+            "bagging_fraction": 0.75,
+            "bagging_freq": 1,
+            "feature_fraction_bynode": 0.75,
+            "num_leaves": 8,
+            "min_data_in_leaf": 10,
+            "learning_rate": 0.2,
+            "verbose": -1,
+        },
+        flc.Dataset(X_nan, label=y_nan),
+        num_boost_round=5,
+    )
+    preds_nan = bst_nan.predict(X_nan)
+    assert np.all(np.isfinite(preds_nan))
+
+
 @_skip_if_no_cuda
 def test_sparse_oblique_mhld_cpu_cuda_parity_and_validation():
     rng = np.random.default_rng(955)
@@ -1025,9 +1165,52 @@ def test_sparse_oblique_mhld_cpu_cuda_parity_and_validation():
     b_gpu = flc.train({**common, "device_type": "cuda"}, flc.Dataset(X, label=y), num_boost_round=8)
     assert float(np.corrcoef(b_cpu.predict(X), b_gpu.predict(X))[0, 1]) > 0.99
 
+    # Bit-exact determinism on CUDA exact + MHLD.
+    exact_mhld = {
+        **common,
+        "device_type": "cuda",
+        "sparse_oblique_weights": "mhld",
+        "sparse_oblique_split_mode": "exact",
+    }
+    b_det1 = flc.train(exact_mhld, flc.Dataset(X, label=y), num_boost_round=5)
+    b_det2 = flc.train(exact_mhld, flc.Dataset(X, label=y), num_boost_round=5)
+    np.testing.assert_array_equal(b_det1.predict(X), b_det2.predict(X))
+
+    # Edge case: 1-row dataset with min_data_in_leaf=0 must not crash.
+    X1 = np.array([[1.0, 2.0]], dtype=np.float32)
+    y1 = np.array([0.5], dtype=np.float32)
+    for dev in ["cpu", "cuda"]:
+        b1 = flc.train(
+            {
+                "device_type": dev,
+                "objective": "regression",
+                "split_axis": "sparse_oblique",
+                "sparse_oblique_weights": "mhld",
+                "sparse_oblique_split_mode": "exact",
+                "min_data_in_leaf": 0,
+                "min_data_in_bin": 1,
+                "verbose": -1,
+            },
+            flc.Dataset(X1, label=y1),
+            num_boost_round=1,
+        )
+        assert np.all(np.isfinite(b1.predict(X1)))
+
+    # Parameter validation checks.
     with pytest.raises(flc.basic.FalcataError, match="Unknown sparse_oblique_split_mode"):
         flc.train(
             {"split_axis": "sparse_oblique", "sparse_oblique_split_mode": "bogus", "verbose": -1},
             flc.Dataset(X, label=y),
             num_boost_round=1,
         )
+    for bad_params, msg in [
+        ({"sparse_oblique_mhld_max_features": 1}, "sparse_oblique_mhld_max_features"),
+        ({"sparse_oblique_mhld_max_features": 33}, "sparse_oblique_mhld_max_features"),
+        ({"sparse_oblique_exact_threshold": 1}, "sparse_oblique_exact_threshold"),
+    ]:
+        with pytest.raises(flc.basic.FalcataError, match=msg):
+            flc.train(
+                {"split_axis": "sparse_oblique", **bad_params, "verbose": -1},
+                flc.Dataset(X, label=y),
+                num_boost_round=1,
+            )

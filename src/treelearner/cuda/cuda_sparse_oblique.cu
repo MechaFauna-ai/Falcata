@@ -93,6 +93,32 @@ __device__ __forceinline__ double ObLoadNormVal(const ObliqueColDesc& d, const d
   return (v - d.center) / d.scale;
 }
 
+// Match host -ffp-contract=off IEEE-754 rounding in Tree::ObliqueDecision() so
+// NVCC FMA contraction cannot introduce phantom rounding differences on exact splits.
+__device__ __forceinline__ double ObFmaFreeMac(double acc, double w, double v) {
+  return __dadd_rn(acc, __dmul_rn(w, v));
+}
+
+__device__ __forceinline__ double ObClippedPseudoResidual(double g, double h) {
+  const double denom = fmax(1e-12, h);
+  double r = -g / denom;
+  if (!isfinite(r)) return 0.0;
+  if (r > ObliqueMHLD::kMaxPseudoResidualAbs) return ObliqueMHLD::kMaxPseudoResidualAbs;
+  if (r < -ObliqueMHLD::kMaxPseudoResidualAbs) return -ObliqueMHLD::kMaxPseudoResidualAbs;
+  return r;
+}
+
+__device__ __forceinline__ int ObAssignMhldStratum(double r, double r_mean, double r_std) {
+  if (!(r_std > 1e-12)) {
+    return (r >= r_mean) ? 2 : 1;
+  }
+  const double z = (r - r_mean) / r_std;
+  if (z < -0.5) return 0;
+  if (z < 0.0) return 1;
+  if (z < 0.5) return 2;
+  return 3;
+}
+
 template <bool USE_INDICES, bool CONST_HESS>
 __global__ void ObInitIndicesAndRootKernel(
     const data_size_t num_used_data,
@@ -190,7 +216,7 @@ __global__ void ObFindBestProjHistKernel(
     for (int t = t0; t < t1; ++t) {
       const int c_slot = __ldg(term_col + t);
       const double w = __ldg(term_weight + t);
-      z += w * ObLoadRawVal(cols[c_slot], row);
+      z = ObFmaFreeMac(z, w, ObLoadRawVal(cols[c_slot], row));
     }
     if (!isfinite(z)) {
       local_nonfinite = 1;
@@ -241,7 +267,7 @@ __global__ void ObFindBestProjHistKernel(
     for (int t = t0; t < t1; ++t) {
       const int c_slot = __ldg(term_col + t);
       const double w = __ldg(term_weight + t);
-      z += w * ObLoadRawVal(cols[c_slot], row);
+      z = ObFmaFreeMac(z, w, ObLoadRawVal(cols[c_slot], row));
     }
     int b = static_cast<int>((z - z_min) * inv_span);
     if (b < 0) b = 0;
@@ -363,7 +389,7 @@ __global__ void ObFindBestProjExactSmallKernel(
       for (int t = t0; t < t1; ++t) {
         const int c_slot = __ldg(term_col + t);
         const double w = __ldg(term_weight + t);
-        z += w * ObLoadRawVal(cols[c_slot], row);
+        z = ObFmaFreeMac(z, w, ObLoadRawVal(cols[c_slot], row));
       }
       if (!isfinite(z)) {
         atomicExch(&s_nonfinite, 1);
@@ -472,7 +498,7 @@ __global__ void ObProjectForExactLargeKernel(
   const data_size_t row = __ldg(leaf_indices + i);
   double z = 0.0;
   for (int t = spec.term_begin; t < spec.term_end; ++t) {
-    z += __ldg(term_weight + t) * ObLoadRawVal(cols[__ldg(term_col + t)], row);
+    z = ObFmaFreeMac(z, __ldg(term_weight + t), ObLoadRawVal(cols[__ldg(term_col + t)], row));
   }
   const size_t dst = static_cast<size_t>(p_idx) * static_cast<size_t>(leaf_cnt) + static_cast<size_t>(i);
   if (!isfinite(z)) {
@@ -484,10 +510,10 @@ __global__ void ObProjectForExactLargeKernel(
   out_rows[dst] = row;
 }
 
-// Step 2: scan CUB-sorted (z, row) segments per projection (1 thread per projection).
+// Step 2: block-parallel tiled prefix scan over CUB-sorted (z, row) segments
+// (1 block of 256 threads per projection; exact first-max tie breaking).
 template <bool CONST_HESS>
 __global__ void ObScanSortedLargeExactKernel(
-    const int n_proj,
     const data_size_t leaf_cnt,
     const double parent_g,
     const double parent_h,
@@ -506,55 +532,120 @@ __global__ void ObScanSortedLargeExactKernel(
     const double path_smooth,
     const double min_gain_to_split,
     ObliqueProjBest* __restrict__ out_best) {
-  const int p_idx = static_cast<int>(blockIdx.x) * blockDim.x + static_cast<int>(threadIdx.x);
-  if (p_idx >= n_proj) return;
+  const int p_idx = static_cast<int>(blockIdx.x);
+  const int tid = static_cast<int>(threadIdx.x);
   if (nonfinite[p_idx] != 0) {
-    out_best[p_idx] = ObliqueProjBest{kMinScore, 0.0, 0.0, 0.0, 0, 0};
+    if (tid == 0) out_best[p_idx] = ObliqueProjBest{kMinScore, 0.0, 0.0, 0.0, 0, 0};
     return;
   }
+
+  __shared__ double s_g[kObBlockSize];
+  __shared__ double s_h[kObBlockSize];
+  __shared__ double s_best_gain[kObBlockSize];
+  __shared__ double s_best_thr[kObBlockSize];
+  __shared__ double s_best_lg[kObBlockSize];
+  __shared__ double s_best_lh[kObBlockSize];
+  __shared__ int32_t s_best_idx[kObBlockSize];
+
   const size_t base = static_cast<size_t>(p_idx) * static_cast<size_t>(leaf_cnt);
-  double lg = 0.0, lh = 0.0;
+  double run_g = 0.0;
+  double run_h = 0.0;
   double best_gain = kMinScore;
   double best_thr = 0.0;
-  double best_lg = 0.0, best_lh = 0.0;
-  int32_t best_lc = 0;
-  for (data_size_t i = 0; i + 1 < leaf_cnt; ++i) {
-    const data_size_t row = __ldg(sorted_rows + base + i);
-    lg += static_cast<double>(__ldg(gradients + row));
-    lh += CONST_HESS ? 1.0 : static_cast<double>(__ldg(hessians + row));
-    const double zi = sorted_z[base + i];
-    const double znext = sorted_z[base + i + 1];
-    if (zi == znext) continue;
-    const int32_t lc = static_cast<int32_t>(i + 1);
-    const int32_t rc = static_cast<int32_t>(leaf_cnt - lc);
-    const double rh = parent_h - lh;
-    if (lc < min_data_in_leaf || rc < min_data_in_leaf ||
-        lh < min_sum_hess || rh < min_sum_hess) {
-      continue;
+  double best_lg = 0.0;
+  double best_lh = 0.0;
+  int32_t best_idx = static_cast<int32_t>(leaf_cnt);
+
+  for (data_size_t tile = 0; tile < leaf_cnt; tile += kObBlockSize) {
+    const data_size_t i = tile + tid;
+    double gi = 0.0;
+    double hi = 0.0;
+    if (i < leaf_cnt) {
+      const data_size_t row = __ldg(sorted_rows + base + i);
+      gi = static_cast<double>(__ldg(gradients + row));
+      hi = CONST_HESS ? 1.0 : static_cast<double>(__ldg(hessians + row));
     }
-    const double rg = parent_g - lg;
-    const double delta =
-        ObLeafGain(lg, lh, lc, parent_out, lambda_l1, lambda_l2, max_delta, path_smooth, /*use_smoothing=*/true) +
-        ObLeafGain(rg, rh, rc, parent_out, lambda_l1, lambda_l2, max_delta, path_smooth, /*use_smoothing=*/true) -
-        parent_gain;
-    if (delta > min_gain_to_split && delta > best_gain) {
-      best_gain = delta;
-      double thr = 0.5 * zi + 0.5 * znext;
-      if (!isfinite(thr) || !(thr >= zi && thr < znext)) thr = zi;
-      best_thr = thr;
-      best_lg = lg;
-      best_lh = lh;
-      best_lc = lc;
+    s_g[tid] = gi;
+    s_h[tid] = hi;
+    __syncthreads();
+
+    // Deterministic Hillis-Steele inclusive scan across the 256-element tile.
+    for (int off = 1; off < kObBlockSize; off <<= 1) {
+      const double ag = (tid >= off) ? s_g[tid - off] : 0.0;
+      const double ah = (tid >= off) ? s_h[tid - off] : 0.0;
+      __syncthreads();
+      s_g[tid] += ag;
+      s_h[tid] += ah;
+      __syncthreads();
     }
+
+    if (i + 1 < leaf_cnt) {
+      const double zi = sorted_z[base + i];
+      const double znext = sorted_z[base + i + 1];
+      if (zi != znext) {
+        const int32_t lc = static_cast<int32_t>(i + 1);
+        const int32_t rc = static_cast<int32_t>(leaf_cnt - lc);
+        const double lg = run_g + s_g[tid];
+        const double lh = run_h + s_h[tid];
+        const double rh = parent_h - lh;
+        if (lc >= min_data_in_leaf && rc >= min_data_in_leaf &&
+            lh >= min_sum_hess && rh >= min_sum_hess) {
+          const double rg = parent_g - lg;
+          const double delta =
+              ObLeafGain(lg, lh, lc, parent_out, lambda_l1, lambda_l2, max_delta, path_smooth, /*use_smoothing=*/true) +
+              ObLeafGain(rg, rh, rc, parent_out, lambda_l1, lambda_l2, max_delta, path_smooth, /*use_smoothing=*/true) -
+              parent_gain;
+          if (delta > min_gain_to_split && delta > best_gain) {
+            best_gain = delta;
+            double thr = 0.5 * zi + 0.5 * znext;
+            if (!isfinite(thr) || !(thr >= zi && thr < znext)) thr = zi;
+            best_thr = thr;
+            best_lg = lg;
+            best_lh = lh;
+            best_idx = static_cast<int32_t>(i);
+          }
+        }
+      }
+    }
+    run_g += s_g[kObBlockSize - 1];
+    run_h += s_h[kObBlockSize - 1];
+    __syncthreads();
   }
-  if (best_gain > kMinScore) {
-    out_best[p_idx] = ObliqueProjBest{best_gain, best_thr, best_lg, best_lh, best_lc, 1};
-  } else {
-    out_best[p_idx] = ObliqueProjBest{kMinScore, 0.0, 0.0, 0.0, 0, 0};
+
+  s_best_gain[tid] = best_gain;
+  s_best_thr[tid] = best_thr;
+  s_best_lg[tid] = best_lg;
+  s_best_lh[tid] = best_lh;
+  s_best_idx[tid] = best_idx;
+  __syncthreads();
+
+  // Deterministic reduction matching sequential first-max tie breaking (smallest index wins).
+  for (int off = kObBlockSize >> 1; off > 0; off >>= 1) {
+    if (tid < off) {
+      const double og = s_best_gain[tid + off];
+      const int32_t oi = s_best_idx[tid + off];
+      if (og > s_best_gain[tid] || (og == s_best_gain[tid] && oi < s_best_idx[tid])) {
+        s_best_gain[tid] = og;
+        s_best_thr[tid] = s_best_thr[tid + off];
+        s_best_lg[tid] = s_best_lg[tid + off];
+        s_best_lh[tid] = s_best_lh[tid + off];
+        s_best_idx[tid] = oi;
+      }
+    }
+    __syncthreads();
+  }
+
+  if (tid == 0) {
+    if (s_best_gain[0] > kMinScore) {
+      out_best[p_idx] = ObliqueProjBest{
+          s_best_gain[0], s_best_thr[0], s_best_lg[0], s_best_lh[0], s_best_idx[0] + 1, 1};
+    } else {
+      out_best[p_idx] = ObliqueProjBest{kMinScore, 0.0, 0.0, 0.0, 0, 0};
+    }
   }
 }
 
-// GPU MHLD Step 1: compute pseudo-residual sum_r and sum_r2 for stratum thresholds (1 block).
+// GPU MHLD Step 1: two-pass exact mean & centered std of clipped Newton pseudo-residuals (1 block).
 template <bool CONST_HESS>
 __global__ void ObMhldResidualStatsKernel(
     const data_size_t* __restrict__ leaf_indices,
@@ -562,34 +653,48 @@ __global__ void ObMhldResidualStatsKernel(
     const score_t* __restrict__ gradients,
     const score_t* __restrict__ hessians,
     double* __restrict__ out_r_stats) {
-  __shared__ double s_r[kObBlockSize];
-  __shared__ double s_r2[kObBlockSize];
-  double lr = 0.0, lr2 = 0.0;
-  for (data_size_t i = threadIdx.x; i < leaf_cnt; i += blockDim.x) {
+  __shared__ double s_buf[kObBlockSize];
+  const int tid = static_cast<int>(threadIdx.x);
+  double lr = 0.0;
+  for (data_size_t i = tid; i < leaf_cnt; i += kObBlockSize) {
     const data_size_t row = __ldg(leaf_indices + i);
     const double g = static_cast<double>(__ldg(gradients + row));
-    const double h = CONST_HESS ? 1.0 : fmax(1e-12, static_cast<double>(__ldg(hessians + row)));
-    const double r = -g / h;
-    lr += r;
-    lr2 += r * r;
+    const double h = CONST_HESS ? 1.0 : static_cast<double>(__ldg(hessians + row));
+    lr += ObClippedPseudoResidual(g, h);
   }
-  s_r[threadIdx.x] = lr;
-  s_r2[threadIdx.x] = lr2;
+  s_buf[tid] = lr;
   __syncthreads();
   for (int off = kObBlockSize >> 1; off > 0; off >>= 1) {
-    if (threadIdx.x < off) {
-      s_r[threadIdx.x] += s_r[threadIdx.x + off];
-      s_r2[threadIdx.x] += s_r2[threadIdx.x + off];
-    }
+    if (tid < off) s_buf[tid] += s_buf[tid + off];
     __syncthreads();
   }
-  if (threadIdx.x == 0) {
-    out_r_stats[0] = s_r[0];
-    out_r_stats[1] = s_r2[0];
+  const double inv_n = 1.0 / static_cast<double>(leaf_cnt);
+  const double r_mean = s_buf[0] * inv_n;
+  __syncthreads();
+
+  double ldr2 = 0.0;
+  for (data_size_t i = tid; i < leaf_cnt; i += kObBlockSize) {
+    const data_size_t row = __ldg(leaf_indices + i);
+    const double g = static_cast<double>(__ldg(gradients + row));
+    const double h = CONST_HESS ? 1.0 : static_cast<double>(__ldg(hessians + row));
+    const double dr = ObClippedPseudoResidual(g, h) - r_mean;
+    ldr2 += dr * dr;
+  }
+  s_buf[tid] = ldr2;
+  __syncthreads();
+  for (int off = kObBlockSize >> 1; off > 0; off >>= 1) {
+    if (tid < off) s_buf[tid] += s_buf[tid + off];
+    __syncthreads();
+  }
+  if (tid == 0) {
+    out_r_stats[0] = r_mean;
+    out_r_stats[1] = sqrt(fmax(0.0, s_buf[0] * inv_n));
   }
 }
 
-// GPU MHLD Step 2 (only when P > mhld_max_feats): score each active feature by |Cov(x, g)| / std(x).
+// GPU MHLD Step 2: two-pass centered per-feature node mean & univariate gradient-correlation score.
+// Always runs across all P active features (1 block per feature): computes exact node_mean[s]
+// for centered Step-3 covariance AND flags within-node constant features with score = -1.0.
 __global__ void ObMhldFeatureScreenKernel(
     const data_size_t* __restrict__ leaf_indices,
     const data_size_t leaf_cnt,
@@ -597,116 +702,213 @@ __global__ void ObMhldFeatureScreenKernel(
     const score_t* __restrict__ gradients,
     const ObliqueColDesc* __restrict__ cols,
     const int32_t* __restrict__ active_slots,
+    double* __restrict__ out_means,
     double* __restrict__ out_scores) {
   const int s_idx = static_cast<int>(blockIdx.x);
+  const int tid = static_cast<int>(threadIdx.x);
   const int32_t slot = active_slots[s_idx];
   const ObliqueColDesc cd = cols[slot];
-  __shared__ double s_x[kObBlockSize];
-  __shared__ double s_x2[kObBlockSize];
-  __shared__ double s_xg[kObBlockSize];
-  double lx = 0.0, lx2 = 0.0, lxg = 0.0;
-  for (data_size_t i = threadIdx.x; i < leaf_cnt; i += blockDim.x) {
+  __shared__ double s_a[kObBlockSize];
+  __shared__ double s_b[kObBlockSize];
+
+  double lx = 0.0;
+  for (data_size_t i = tid; i < leaf_cnt; i += kObBlockSize) {
     const data_size_t row = __ldg(leaf_indices + i);
-    const double xn = ObLoadNormVal(cd, row);
-    const double g = static_cast<double>(__ldg(gradients + row));
-    lx += xn;
-    lx2 += xn * xn;
-    lxg += xn * g;
+    lx += ObLoadNormVal(cd, row);
   }
-  s_x[threadIdx.x] = lx;
-  s_x2[threadIdx.x] = lx2;
-  s_xg[threadIdx.x] = lxg;
+  s_a[tid] = lx;
   __syncthreads();
   for (int off = kObBlockSize >> 1; off > 0; off >>= 1) {
-    if (threadIdx.x < off) {
-      s_x[threadIdx.x] += s_x[threadIdx.x + off];
-      s_x2[threadIdx.x] += s_x2[threadIdx.x + off];
-      s_xg[threadIdx.x] += s_xg[threadIdx.x + off];
+    if (tid < off) s_a[tid] += s_a[tid + off];
+    __syncthreads();
+  }
+  const double inv_n = 1.0 / static_cast<double>(leaf_cnt);
+  const double mx = s_a[0] * inv_n;
+  __syncthreads();
+
+  double lx2 = 0.0;
+  double lxg = 0.0;
+  for (data_size_t i = tid; i < leaf_cnt; i += kObBlockSize) {
+    const data_size_t row = __ldg(leaf_indices + i);
+    const double dx = ObLoadNormVal(cd, row) - mx;
+    const double dg = static_cast<double>(__ldg(gradients + row)) - g_mean;
+    lx2 += dx * dx;
+    lxg += dx * dg;
+  }
+  s_a[tid] = lx2;
+  s_b[tid] = lxg;
+  __syncthreads();
+  for (int off = kObBlockSize >> 1; off > 0; off >>= 1) {
+    if (tid < off) {
+      s_a[tid] += s_a[tid + off];
+      s_b[tid] += s_b[tid + off];
     }
     __syncthreads();
   }
-  if (threadIdx.x == 0) {
-    const double inv_n = 1.0 / static_cast<double>(leaf_cnt);
-    const double mx = s_x[0] * inv_n;
-    const double vx = fmax(1e-12, s_x2[0] * inv_n - mx * mx);
-    const double cov = s_xg[0] * inv_n - mx * g_mean;
-    out_scores[s_idx] = fabs(cov) / sqrt(vx);
+  if (tid == 0) {
+    out_means[s_idx] = mx;
+    const double vx = s_a[0] * inv_n;
+    const double cov = s_b[0] * inv_n;
+    if (vx > 0.0 && isfinite(vx) && isfinite(cov)) {
+      out_scores[s_idx] = fabs(cov) / sqrt(vx);
+    } else {
+      out_scores[s_idx] = -1.0;
+    }
   }
 }
 
-// GPU MHLD Step 3: accumulate sufficient stats over K <= 32 selected features into flat buffer:
-//   [0..3]               = strata_counts[4]
-//   [4 .. 4+4*K-1]       = strata_sums[4 * K]
-//   [4+4*K .. 4+5*K-1]   = sum_x[K]
-//   [4+5*K .. 4+6*K-1]   = sum_gx[K]
-//   [4+6*K .. 4+6*K+K*K-1] = sum_xx[K * K]
+// GPU MHLD Step 3a: atomic-free, tiled, register-accumulated, bit-deterministic centered
+// sufficient-statistics kernel over K <= 32 selected features.
+// Per-block flat layout (flat_len = 4 + 5 * K + M, where M = K * (K + 1) / 2 <= 528):
+//   [0 .. 3]                 = strata_counts[4]
+//   [4 .. 4 + 4*K - 1]       = strata_dx_sums[4 * K]
+//   [4 + 4*K .. 4 + 5*K - 1] = sum_dg_dx[K]
+//   [4 + 5*K .. flat_len - 1]= upper-triangle sum_dx_dx[M]
+constexpr int kMhldTileRows = 64;
+constexpr int kMhldMaxPairs = (ObliqueMHLD::kMaxMhldFeatures * (ObliqueMHLD::kMaxMhldFeatures + 1)) / 2;
+
 template <bool CONST_HESS>
 __global__ void ObMhldNodeStatsKernel(
     const data_size_t* __restrict__ leaf_indices,
     const data_size_t leaf_cnt,
+    const double g_mean,
     const double r_mean,
     const double r_std,
     const score_t* __restrict__ gradients,
     const score_t* __restrict__ hessians,
     const ObliqueColDesc* __restrict__ cols,
     const int32_t* __restrict__ sel_slots,
+    const double* __restrict__ sel_means,
     const int K,
-    double* __restrict__ out_flat) {
+    double* __restrict__ out_block_flat) {
   const int tid = static_cast<int>(threadIdx.x);
-  const int flat_len = 4 + 6 * K + K * K;
+  const int M = (K * (K + 1)) / 2;
+  const int flat_len = 4 + 5 * K + M;
 
-  // Use shared memory (max 4 + 192 + 1024 = 1220 doubles = 9.76 KB) for warp/block accumulation.
-  __shared__ double s_buf[4 + 6 * ObliqueMHLD::kMaxMhldFeatures +
-                          ObliqueMHLD::kMaxMhldFeatures * ObliqueMHLD::kMaxMhldFeatures];
-  for (int idx = tid; idx < flat_len; idx += kObBlockSize) {
-    s_buf[idx] = 0.0;
-  }
-  __syncthreads();
+  // Stride-33 padding eliminates shared-memory bank conflicts across rows.
+  __shared__ double s_x[kMhldTileRows][ObliqueMHLD::kMaxMhldFeatures + 1];
+  __shared__ double s_dg[kMhldTileRows];
+  __shared__ int32_t s_st[kMhldTileRows];
+  __shared__ int16_t s_pair_a[kMhldMaxPairs];
+  __shared__ int16_t s_pair_b[kMhldMaxPairs];
 
-  double x_local[ObliqueMHLD::kMaxMhldFeatures];
-  const int off_strata_sum = 4;
-  const int off_sum_x = 4 + 4 * K;
-  const int off_sum_gx = 4 + 5 * K;
-  const int off_sum_xx = 4 + 6 * K;
-
-  const size_t stride = static_cast<size_t>(gridDim.x) * blockDim.x;
-  for (size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + tid;
-       i < static_cast<size_t>(leaf_cnt);
-       i += stride) {
-    const data_size_t row = __ldg(leaf_indices + i);
-    const double g = static_cast<double>(__ldg(gradients + row));
-    const double h = CONST_HESS ? 1.0 : fmax(1e-12, static_cast<double>(__ldg(hessians + row)));
-    const double r = -g / h;
-    int c = 1;
-    if (!(r_std > 1e-12)) {
-      c = (r >= r_mean) ? 2 : 1;
-    } else {
-      const double z = (r - r_mean) / r_std;
-      if (z < -0.5) c = 0;
-      else if (z < 0.0) c = 1;
-      else if (z < 0.5) c = 2;
-      else c = 3;
-    }
-    atomicAdd(&s_buf[c], 1.0);
-    for (int j = 0; j < K; ++j) {
-      const double xn = ObLoadNormVal(cols[sel_slots[j]], row);
-      x_local[j] = xn;
-      atomicAdd(&s_buf[off_strata_sum + c * K + j], xn);
-      atomicAdd(&s_buf[off_sum_x + j], xn);
-      atomicAdd(&s_buf[off_sum_gx + j], g * xn);
-    }
-    for (int j = 0; j < K; ++j) {
-      const double xj = x_local[j];
-      for (int l = j; l < K; ++l) {
-        atomicAdd(&s_buf[off_sum_xx + j * K + l], xj * x_local[l]);
+  if (tid == 0) {
+    int p = 0;
+    for (int a = 0; a < K; ++a) {
+      for (int b = a; b < K; ++b) {
+        s_pair_a[p] = static_cast<int16_t>(a);
+        s_pair_b[p] = static_cast<int16_t>(b);
+        ++p;
       }
     }
   }
   __syncthreads();
 
-  for (int idx = tid; idx < flat_len; idx += kObBlockSize) {
-    const double v = s_buf[idx];
-    if (v != 0.0) atomicAdd(&out_flat[idx], v);
+  // Each thread owns up to 3 upper-triangle covariance entries (ceil(528 / 256) == 3)
+  // in private registers — zero shared-memory or global-memory atomics!
+  int a_reg[3];
+  int b_reg[3];
+  double acc_cov[3] = {0.0, 0.0, 0.0};
+  for (int u = 0; u < 3; ++u) {
+    const int p = tid + u * kObBlockSize;
+    if (p < M) {
+      a_reg[u] = static_cast<int>(s_pair_a[p]);
+      b_reg[u] = static_cast<int>(s_pair_b[p]);
+    } else {
+      a_reg[u] = -1;
+      b_reg[u] = -1;
+    }
+  }
+  double acc_scnt = 0.0;
+  double acc_smean = 0.0;
+  double acc_gx = 0.0;
+  const int sm_c = (tid < 4 * K) ? (tid / K) : -1;
+  const int sm_j = (tid < 4 * K) ? (tid % K) : -1;
+
+  // Contiguous row slice per block so order is deterministic and cache-friendly.
+  const int64_t n_tot = static_cast<int64_t>(leaf_cnt);
+  const int64_t blk_beg = (n_tot * static_cast<int64_t>(blockIdx.x)) / static_cast<int64_t>(gridDim.x);
+  const int64_t blk_end = (n_tot * static_cast<int64_t>(blockIdx.x + 1)) / static_cast<int64_t>(gridDim.x);
+
+  for (int64_t tile_base = blk_beg; tile_base < blk_end; tile_base += kMhldTileRows) {
+    const int tile_n = static_cast<int>(
+        (blk_end - tile_base < kMhldTileRows) ? (blk_end - tile_base) : kMhldTileRows);
+
+    // Phase 1: cooperatively load tile_n centered rows, dg, and stratum into shared memory.
+    if (tid < tile_n) {
+      const data_size_t row = __ldg(leaf_indices + tile_base + tid);
+      const double g = static_cast<double>(__ldg(gradients + row));
+      const double h = CONST_HESS ? 1.0 : static_cast<double>(__ldg(hessians + row));
+      s_dg[tid] = g - g_mean;
+      s_st[tid] = ObAssignMhldStratum(ObClippedPseudoResidual(g, h), r_mean, r_std);
+    }
+    const int total_elems = tile_n * K;
+    for (int elem = tid; elem < total_elems; elem += kObBlockSize) {
+      const int t = elem / K;
+      const int j = elem % K;
+      const data_size_t row = __ldg(leaf_indices + tile_base + t);
+      s_x[t][j] = ObLoadNormVal(cols[sel_slots[j]], row) - sel_means[j];
+    }
+    __syncthreads();
+
+    // Phase 2: pure register accumulation in deterministic row order (zero atomics).
+    for (int u = 0; u < 3; ++u) {
+      const int a = a_reg[u];
+      if (a >= 0) {
+        const int b = b_reg[u];
+        double s = 0.0;
+        for (int t = 0; t < tile_n; ++t) {
+          s += s_x[t][a] * s_x[t][b];
+        }
+        acc_cov[u] += s;
+      }
+    }
+    if (tid < ObliqueMHLD::kNumMhldStrata) {
+      double s = 0.0;
+      for (int t = 0; t < tile_n; ++t) {
+        if (s_st[t] == tid) s += 1.0;
+      }
+      acc_scnt += s;
+    }
+    if (sm_c >= 0) {
+      double s = 0.0;
+      for (int t = 0; t < tile_n; ++t) {
+        if (s_st[t] == sm_c) s += s_x[t][sm_j];
+      }
+      acc_smean += s;
+    }
+    if (tid < K) {
+      double s = 0.0;
+      for (int t = 0; t < tile_n; ++t) {
+        s += s_dg[t] * s_x[t][tid];
+      }
+      acc_gx += s;
+    }
+    __syncthreads();
+  }
+
+  double* dst = out_block_flat + static_cast<size_t>(blockIdx.x) * static_cast<size_t>(flat_len);
+  if (tid < ObliqueMHLD::kNumMhldStrata) dst[tid] = acc_scnt;
+  if (sm_c >= 0) dst[4 + tid] = acc_smean;
+  if (tid < K) dst[4 + 4 * K + tid] = acc_gx;
+  for (int u = 0; u < 3; ++u) {
+    const int p = tid + u * kObBlockSize;
+    if (p < M) dst[4 + 5 * K + p] = acc_cov[u];
+  }
+}
+
+// GPU MHLD Step 3b: deterministic ordered reduction across block partial sums (1 block).
+__global__ void ObMhldReduceBlocksKernel(
+    const double* __restrict__ block_flat,
+    const int num_blocks,
+    const int flat_len,
+    double* __restrict__ out_flat) {
+  for (int idx = static_cast<int>(threadIdx.x); idx < flat_len; idx += kObBlockSize) {
+    double sum = 0.0;
+    for (int b = 0; b < num_blocks; ++b) {
+      sum += block_flat[static_cast<size_t>(b) * static_cast<size_t>(flat_len) + static_cast<size_t>(idx)];
+    }
+    out_flat[idx] = sum;
   }
 }
 
@@ -741,7 +943,7 @@ __global__ void ObEvalSplitMaskKernel(
     const data_size_t row = __ldg(in_indices + i);
     double z = 0.0;
     for (int t = 0; t < num_terms; ++t) {
-      z += term_weight[t] * ObLoadRawVal(cols[term_col[t]], row);
+      z = ObFmaFreeMac(z, term_weight[t], ObLoadRawVal(cols[term_col[t]], row));
     }
     const bool is_left = (z <= threshold);
     go_left[i] = is_left ? 1u : 0u;
@@ -874,15 +1076,15 @@ void CUDASparseObliqueTrainer::Train(
   CHECK_NOTNULL(config);
   CHECK_NOTNULL(col_sampler);
   CHECK_NOTNULL(tree);
-  if (cuda_raw_data == nullptr) {
-    Log::Fatal("split_axis=sparse_oblique needs a Dataset constructed with split_axis=sparse_oblique "
-               "(or linear_tree=true) so raw numerical feature values are retained on GPU.");
+  if (!train_data->has_raw() || cuda_raw_data == nullptr) {
+    Log::Fatal("split_axis=sparse_oblique requires raw numerical feature values on GPU; "
+               "construct the Dataset with split_axis=sparse_oblique.");
   }
 
   const data_size_t num_data = train_data->num_data();
   const int num_features = train_data->num_features();
   const int max_leaves = std::max(1, config->num_leaves);
-  const int max_depth = (config->max_depth > 0) ? config->max_depth : 1024;
+  const int max_depth = (config->max_depth > 0) ? config->max_depth : max_leaves;
   const double l1 = config->lambda_l1;
   const double l2 = config->lambda_l2;
   const double max_delta = config->max_delta_step;
@@ -1053,26 +1255,32 @@ void CUDASparseObliqueTrainer::Train(
     const double density = std::max(1.0, config->sparse_oblique_projection_density_factor);
     std::vector<int8_t> bynode_scratch;
 
+    constexpr int kMhldMaxBlocks = 64;
     if (use_mhld) {
       if (d_mhld_r_stats_.Size() < 2) d_mhld_r_stats_.Resize(2);
-      const size_t max_flat = 4 + 6 * ObliqueMHLD::kMaxMhldFeatures +
-                              ObliqueMHLD::kMaxMhldFeatures * ObliqueMHLD::kMaxMhldFeatures;
+      const size_t max_flat = 4 + 5 * ObliqueMHLD::kMaxMhldFeatures + kMhldMaxPairs;
       if (d_mhld_node_stats_.Size() < max_flat) d_mhld_node_stats_.Resize(max_flat);
+      if (d_mhld_block_stats_.Size() < static_cast<size_t>(kMhldMaxBlocks) * max_flat) {
+        d_mhld_block_stats_.Resize(static_cast<size_t>(kMhldMaxBlocks) * max_flat);
+      }
       if (d_mhld_slots_.Size() < static_cast<size_t>(num_num_cols)) {
         d_mhld_slots_.Resize(static_cast<size_t>(num_num_cols));
         d_mhld_screen_scores_.Resize(static_cast<size_t>(num_num_cols));
+        d_mhld_node_means_.Resize(static_cast<size_t>(num_num_cols));
       }
     }
 
-    // Compute GPU MHLD supervised projections for one leaf.
+    // Compute GPU MHLD supervised projections for one leaf (centered, atomic-free, bit-deterministic).
     auto compute_mhld_for_leaf = [&](const LeafState& ls,
                                      const std::vector<int32_t>& active_slots,
                                      std::vector<ObliqueMHLD::MhldDirection>* out_dirs) {
       out_dirs->clear();
       const int P = static_cast<int>(active_slots.size());
-      if (P < 2 || ls.count < 4) return;
+      if (P < 1 || ls.count < 4) return;
+      const double inv_n = 1.0 / static_cast<double>(ls.count);
+      const double g_mean = ls.sum_g * inv_n;
 
-      // Step 1: residual mean & std on GPU.
+      // Step 1: two-pass clipped residual mean & centered std on GPU.
       if (is_constant_hessian) {
         ObMhldResidualStatsKernel<true><<<1, kObBlockSize, 0, stream>>>(
             d_indices_.RawDataReadOnly() + ls.begin, ls.count,
@@ -1083,60 +1291,97 @@ void CUDASparseObliqueTrainer::Train(
             gradients, hessians, d_mhld_r_stats_.RawData());
       }
 
-      // Step 2: select up to mhld_max_feats features on GPU if P > mhld_max_feats.
-      std::vector<int32_t> sel_slots;
+      // Step 2: two-pass centered per-feature node mean & gradient-correlation screening on GPU.
+      CopyFromHostToCUDADeviceAsync<int32_t>(
+          d_mhld_slots_.RawData(), active_slots.data(), static_cast<size_t>(P), stream, __FILE__, __LINE__);
+      ObMhldFeatureScreenKernel<<<P, kObBlockSize, 0, stream>>>(
+          d_indices_.RawDataReadOnly() + ls.begin, ls.count, g_mean,
+          gradients, d_cols_.RawDataReadOnly(), d_mhld_slots_.RawDataReadOnly(),
+          d_mhld_node_means_.RawData(), d_mhld_screen_scores_.RawData());
       double r_stats[2] = {0.0, 0.0};
-      if (P <= mhld_max_feats) {
-        CopyFromCUDADeviceToHostAsync<double>(r_stats, d_mhld_r_stats_.RawDataReadOnly(), 2, stream, __FILE__, __LINE__);
-        SynchronizeCUDAStream(stream, __FILE__, __LINE__);
-        sel_slots = active_slots;
+      std::vector<double> h_means(static_cast<size_t>(P));
+      std::vector<double> h_scores(static_cast<size_t>(P));
+      CopyFromCUDADeviceToHostAsync<double>(r_stats, d_mhld_r_stats_.RawDataReadOnly(), 2, stream, __FILE__, __LINE__);
+      CopyFromCUDADeviceToHostAsync<double>(h_means.data(), d_mhld_node_means_.RawDataReadOnly(),
+                                            static_cast<size_t>(P), stream, __FILE__, __LINE__);
+      CopyFromCUDADeviceToHostAsync<double>(h_scores.data(), d_mhld_screen_scores_.RawDataReadOnly(),
+                                            static_cast<size_t>(P), stream, __FILE__, __LINE__);
+      SynchronizeCUDAStream(stream, __FILE__, __LINE__);
+
+      // Exclude within-node constant features (score < 0).
+      std::vector<std::pair<double, int>> ranked;
+      ranked.reserve(static_cast<size_t>(P));
+      for (int s = 0; s < P; ++s) {
+        if (h_scores[static_cast<size_t>(s)] >= 0.0) {
+          ranked.emplace_back(-h_scores[static_cast<size_t>(s)], s);
+        }
+      }
+      if (ranked.empty()) return;
+
+      std::vector<int> sel_active_idx;
+      if (static_cast<int>(ranked.size()) <= mhld_max_feats) {
+        sel_active_idx.reserve(ranked.size());
+        for (const auto& kv : ranked) sel_active_idx.push_back(kv.second);
       } else {
-        CopyFromHostToCUDADeviceAsync<int32_t>(
-            d_mhld_slots_.RawData(), active_slots.data(), static_cast<size_t>(P), stream, __FILE__, __LINE__);
-        const double g_mean = ls.sum_g / static_cast<double>(ls.count);
-        ObMhldFeatureScreenKernel<<<P, kObBlockSize, 0, stream>>>(
-            d_indices_.RawDataReadOnly() + ls.begin, ls.count, g_mean,
-            gradients, d_cols_.RawDataReadOnly(), d_mhld_slots_.RawDataReadOnly(),
-            d_mhld_screen_scores_.RawData());
-        std::vector<double> h_scores(static_cast<size_t>(P));
-        CopyFromCUDADeviceToHostAsync<double>(r_stats, d_mhld_r_stats_.RawDataReadOnly(), 2, stream, __FILE__, __LINE__);
-        CopyFromCUDADeviceToHostAsync<double>(h_scores.data(), d_mhld_screen_scores_.RawDataReadOnly(),
-                                              static_cast<size_t>(P), stream, __FILE__, __LINE__);
-        SynchronizeCUDAStream(stream, __FILE__, __LINE__);
-        std::vector<std::pair<double, int32_t>> ranked(static_cast<size_t>(P));
-        for (int s = 0; s < P; ++s) ranked[static_cast<size_t>(s)] = {-h_scores[static_cast<size_t>(s)], active_slots[static_cast<size_t>(s)]};
         std::stable_sort(ranked.begin(), ranked.end(),
-                         [](const std::pair<double, int32_t>& a, const std::pair<double, int32_t>& b) {
+                         [&](const std::pair<double, int>& a, const std::pair<double, int>& b) {
                            if (a.first != b.first) return a.first < b.first;
-                           return a.second < b.second;
+                           return active_slots[static_cast<size_t>(a.second)] <
+                                  active_slots[static_cast<size_t>(b.second)];
                          });
-        sel_slots.reserve(static_cast<size_t>(mhld_max_feats));
-        for (int k = 0; k < mhld_max_feats; ++k) sel_slots.push_back(ranked[static_cast<size_t>(k)].second);
-        std::sort(sel_slots.begin(), sel_slots.end());
+        sel_active_idx.reserve(static_cast<size_t>(mhld_max_feats));
+        for (int k = 0; k < mhld_max_feats; ++k) sel_active_idx.push_back(ranked[static_cast<size_t>(k)].second);
+        std::sort(sel_active_idx.begin(), sel_active_idx.end());
       }
 
-      const double inv_n = 1.0 / static_cast<double>(ls.count);
-      const double r_mean = r_stats[0] * inv_n;
-      const double r_std = std::sqrt(std::max<double>(0.0, r_stats[1] * inv_n - r_mean * r_mean));
-      const int K = static_cast<int>(sel_slots.size());
-      const int flat_len = 4 + 6 * K + K * K;
+      const int K = static_cast<int>(sel_active_idx.size());
+      std::vector<int32_t> sel_slots(static_cast<size_t>(K));
+      std::vector<double> sel_scales(static_cast<size_t>(K));
+      std::vector<double> sel_means(static_cast<size_t>(K));
+      for (int j = 0; j < K; ++j) {
+        const int s = sel_active_idx[static_cast<size_t>(j)];
+        sel_slots[static_cast<size_t>(j)] = active_slots[static_cast<size_t>(s)];
+        sel_scales[static_cast<size_t>(j)] = h_cols[static_cast<size_t>(sel_slots[static_cast<size_t>(j)])].scale;
+        sel_means[static_cast<size_t>(j)] = h_means[static_cast<size_t>(s)];
+      }
+
+      if (K == 1) {
+        ObliqueMHLD::MhldNodeStats st1;
+        st1.K = 1;
+        st1.total_count = static_cast<double>(ls.count);
+        ObliqueMHLD::SolveMhldProjections(st1, sel_slots, sel_scales, mhld_reg, out_dirs);
+        return;
+      }
+
+      const double r_mean = r_stats[0];
+      const double r_std = r_stats[1];
+      const int M = (K * (K + 1)) / 2;
+      const int flat_len = 4 + 5 * K + M;
 
       CopyFromHostToCUDADeviceAsync<int32_t>(
           d_mhld_slots_.RawData(), sel_slots.data(), static_cast<size_t>(K), stream, __FILE__, __LINE__);
-      CUDASUCCESS_OR_FATAL(cudaMemsetAsync(d_mhld_node_stats_.RawData(), 0,
-                                           static_cast<size_t>(flat_len) * sizeof(double), stream));
-      const int stats_blocks = std::min<int>(64, std::max<int>(1, (ls.count + kObBlockSize - 1) / kObBlockSize));
+      CopyFromHostToCUDADeviceAsync<double>(
+          d_mhld_node_means_.RawData(), sel_means.data(), static_cast<size_t>(K), stream, __FILE__, __LINE__);
+
+      const int stats_blocks = std::min<int>(
+          kMhldMaxBlocks,
+          std::max<int>(1, static_cast<int>((ls.count + kMhldTileRows - 1) / kMhldTileRows)));
       if (is_constant_hessian) {
         ObMhldNodeStatsKernel<true><<<stats_blocks, kObBlockSize, 0, stream>>>(
-            d_indices_.RawDataReadOnly() + ls.begin, ls.count, r_mean, r_std,
-            gradients, hessians, d_cols_.RawDataReadOnly(), d_mhld_slots_.RawDataReadOnly(),
-            K, d_mhld_node_stats_.RawData());
+            d_indices_.RawDataReadOnly() + ls.begin, ls.count, g_mean, r_mean, r_std,
+            gradients, hessians, d_cols_.RawDataReadOnly(),
+            d_mhld_slots_.RawDataReadOnly(), d_mhld_node_means_.RawDataReadOnly(),
+            K, d_mhld_block_stats_.RawData());
       } else {
         ObMhldNodeStatsKernel<false><<<stats_blocks, kObBlockSize, 0, stream>>>(
-            d_indices_.RawDataReadOnly() + ls.begin, ls.count, r_mean, r_std,
-            gradients, hessians, d_cols_.RawDataReadOnly(), d_mhld_slots_.RawDataReadOnly(),
-            K, d_mhld_node_stats_.RawData());
+            d_indices_.RawDataReadOnly() + ls.begin, ls.count, g_mean, r_mean, r_std,
+            gradients, hessians, d_cols_.RawDataReadOnly(),
+            d_mhld_slots_.RawDataReadOnly(), d_mhld_node_means_.RawDataReadOnly(),
+            K, d_mhld_block_stats_.RawData());
       }
+      ObMhldReduceBlocksKernel<<<1, kObBlockSize, 0, stream>>>(
+          d_mhld_block_stats_.RawDataReadOnly(), stats_blocks, flat_len,
+          d_mhld_node_stats_.RawData());
       CUDASUCCESS_OR_FATAL(cudaGetLastError());
 
       std::vector<double> h_flat(static_cast<size_t>(flat_len));
@@ -1147,36 +1392,33 @@ void CUDASparseObliqueTrainer::Train(
       ObliqueMHLD::MhldNodeStats st;
       st.K = K;
       st.total_count = static_cast<double>(ls.count);
-      const int off_strata_sum = 4;
-      const int off_sum_x = 4 + 4 * K;
-      const int off_sum_gx = 4 + 5 * K;
-      const int off_sum_xx = 4 + 6 * K;
-      const double g_mean = ls.sum_g * inv_n;
+      const int off_strata_dx = 4;
+      const int off_sum_dg_dx = 4 + 4 * K;
+      const int off_sum_dx_dx = 4 + 5 * K;
 
       for (int c = 0; c < ObliqueMHLD::kNumMhldStrata; ++c) {
         st.strata_counts[c] = h_flat[static_cast<size_t>(c)];
         if (st.strata_counts[c] > 0.0) {
           const double inv_sc = 1.0 / st.strata_counts[c];
           for (int j = 0; j < K; ++j) {
-            st.strata_means[c * K + j] = h_flat[static_cast<size_t>(off_strata_sum + c * K + j)] * inv_sc;
+            st.strata_means_centered[c * K + j] =
+                h_flat[static_cast<size_t>(off_strata_dx + c * K + j)] * inv_sc;
           }
         }
       }
       for (int j = 0; j < K; ++j) {
-        st.node_mean[j] = h_flat[static_cast<size_t>(off_sum_x + j)] * inv_n;
-        st.grad_cov[j] = -(h_flat[static_cast<size_t>(off_sum_gx + j)] * inv_n - g_mean * st.node_mean[j]);
+        st.grad_cov[j] = -(h_flat[static_cast<size_t>(off_sum_dg_dx + j)] * inv_n);
       }
+      int p = 0;
       for (int j = 0; j < K; ++j) {
         for (int l = j; l < K; ++l) {
-          const double cov = h_flat[static_cast<size_t>(off_sum_xx + j * K + l)] * inv_n -
-                             st.node_mean[j] * st.node_mean[l];
+          const double cov = h_flat[static_cast<size_t>(off_sum_dx_dx + p)] * inv_n;
           st.cov_total[j * K + l] = cov;
           st.cov_total[l * K + j] = cov;
+          ++p;
         }
       }
 
-      std::vector<double> sel_scales(static_cast<size_t>(K));
-      for (int j = 0; j < K; ++j) sel_scales[static_cast<size_t>(j)] = h_cols[static_cast<size_t>(sel_slots[static_cast<size_t>(j)])].scale;
       ObliqueMHLD::SolveMhldProjections(st, sel_slots, sel_scales, mhld_reg, out_dirs);
     };
 
@@ -1281,7 +1523,7 @@ void CUDASparseObliqueTrainer::Train(
         }
 
         // 3. Supervised MHLD oblique projections on GPU.
-        if (use_mhld && P >= 2 && ls.count >= 4) {
+        if (use_mhld && P >= 1 && ls.count >= 4) {
           std::vector<ObliqueMHLD::MhldDirection> mhld_dirs;
           compute_mhld_for_leaf(ls, active_slots, &mhld_dirs);
           for (const auto& md : mhld_dirs) {
@@ -1391,12 +1633,14 @@ void CUDASparseObliqueTrainer::Train(
                 d_proj_best_.RawData() + p_beg);
           }
         } else {
-          // Mode 3: exact large-node CUB segmented radix sort (chunked to bound VRAM <= 64 MiB).
+          // Mode 3: exact large-node CUB segmented radix sort + block-parallel tiled prefix scan
+          // (chunked to bound VRAM <= 128 MiB).
           const ObliqueLeafJob& jb = h_jobs[static_cast<size_t>(job_idx_for_large)];
           const int64_t lcnt = static_cast<int64_t>(jb.count);
           const int max_chunk_p = std::max<int>(
-              1, std::min<int>(p_cnt, static_cast<int>((64LL << 20) /
+              1, std::min<int>(p_cnt, static_cast<int>((128LL << 20) /
                                                        std::max<int64_t>(1, lcnt * 24LL))));
+          std::vector<int32_t> h_offs(static_cast<size_t>(max_chunk_p + 1));
           for (int off_p = 0; off_p < p_cnt; off_p += max_chunk_p) {
             const int cp = std::min<int>(max_chunk_p, p_cnt - off_p);
             const size_t total_elems = static_cast<size_t>(cp) * static_cast<size_t>(lcnt);
@@ -1410,10 +1654,9 @@ void CUDASparseObliqueTrainer::Train(
               d_exact_offsets_.Resize(static_cast<size_t>(cp + 1));
               d_exact_nonfinite_.Resize(static_cast<size_t>(cp));
             }
-            std::vector<int32_t> h_offs(static_cast<size_t>(cp + 1));
             for (int k = 0; k <= cp; ++k) h_offs[static_cast<size_t>(k)] = static_cast<int32_t>(k * lcnt);
             CopyFromHostToCUDADeviceAsync<int32_t>(
-                d_exact_offsets_.RawData(), h_offs.data(), h_offs.size(), stream, __FILE__, __LINE__);
+                d_exact_offsets_.RawData(), h_offs.data(), static_cast<size_t>(cp + 1), stream, __FILE__, __LINE__);
             CUDASUCCESS_OR_FATAL(cudaMemsetAsync(
                 d_exact_nonfinite_.RawData(), 0, static_cast<size_t>(cp) * sizeof(int32_t), stream));
 
@@ -1441,18 +1684,18 @@ void CUDASparseObliqueTrainer::Train(
                 d_exact_offsets_.RawDataReadOnly(), d_exact_offsets_.RawDataReadOnly() + 1,
                 0, sizeof(double) * 8, stream));
 
-            const uint32_t scan_blocks = CUDABlockCount(cp, kObBlockSize);
+            // 1 block of 256 threads per projection for block-parallel tiled prefix scan.
             if (is_constant_hessian) {
-              ObScanSortedLargeExactKernel<true><<<scan_blocks, kObBlockSize, 0, stream>>>(
-                  cp, jb.count, jb.parent_g, jb.parent_h, jb.parent_out, jb.parent_gain,
+              ObScanSortedLargeExactKernel<true><<<cp, kObBlockSize, 0, stream>>>(
+                  jb.count, jb.parent_g, jb.parent_h, jb.parent_out, jb.parent_gain,
                   d_exact_z_out_.RawDataReadOnly(), d_exact_row_out_.RawDataReadOnly(),
                   d_exact_nonfinite_.RawDataReadOnly(), gradients, hessians,
                   config->min_data_in_leaf, config->min_sum_hessian_in_leaf,
                   l1, l2, max_delta, ps, config->min_gain_to_split,
                   d_proj_best_.RawData() + p_beg + off_p);
             } else {
-              ObScanSortedLargeExactKernel<false><<<scan_blocks, kObBlockSize, 0, stream>>>(
-                  cp, jb.count, jb.parent_g, jb.parent_h, jb.parent_out, jb.parent_gain,
+              ObScanSortedLargeExactKernel<false><<<cp, kObBlockSize, 0, stream>>>(
+                  jb.count, jb.parent_g, jb.parent_h, jb.parent_out, jb.parent_gain,
                   d_exact_z_out_.RawDataReadOnly(), d_exact_row_out_.RawDataReadOnly(),
                   d_exact_nonfinite_.RawDataReadOnly(), gradients, hessians,
                   config->min_data_in_leaf, config->min_sum_hessian_in_leaf,

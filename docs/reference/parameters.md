@@ -254,7 +254,7 @@ default = `min_max`, type = enum, options: `min_max`, `standard_deviation`, `non
 
 default = `continuous`, type = enum, options: `continuous`, `binary`, `mhld`
 
-- weight distribution for sparse oblique projections: `continuous` (uniform in [-1, 1]), `binary` ({-1, +1}), or `mhld` (supervised Multi-Stratum Hellinger-weighted LDA projections without random sparse projections)
+- weight distribution for sparse oblique projections: `continuous` (uniform in [-1, 1]), `binary` ({-1, +1}), or `mhld` (supervised gradient-stratum Hellinger-weighted LDA + Fisher projections without random sparse projections; automatically enables MHLD even when `sparse_oblique_mhld=false` and keeps axis-aligned candidates as fallback)
 
 #### sparse_oblique_split_mode
 
@@ -272,7 +272,7 @@ default = `256`, type = int, constraints: `sparse_oblique_exact_threshold >= 2`
 
 default = `false`, type = bool
 
-- if `true`, augments random sparse oblique projections with supervised Multi-Stratum Hellinger-weighted LDA (MHLD) oblique projections at every node
+- if `true`, augments random sparse oblique projections with supervised gradient-stratum Hellinger-weighted LDA (MHLD) + Fisher oblique projections at every node; automatically enabled when `sparse_oblique_weights=mhld`
 
 #### sparse_oblique_mhld_max_features
 
@@ -284,7 +284,7 @@ default = `16`, type = int, constraints: `2 <= sparse_oblique_mhld_max_features 
 
 default = `1e-3`, type = double, constraints: `sparse_oblique_mhld_reg >= 1e-12`
 
-- ridge regularization added to the normalized within-stratum covariance diagonal during MHLD oblique projection solves
+- dimensionless relative ridge regularization (scaled by average diagonal feature variance) added during MHLD oblique projection solves
 
 #### sparse_oblique_seed
 
