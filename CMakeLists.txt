@@ -763,6 +763,7 @@ set(
       src/boosting/prediction_early_stop.cpp
       src/boosting/sample_strategy.cpp
       src/boosting/ensemble_imbalance.cpp
+      src/boosting/ebm.cpp
       src/io/bin.cpp
       src/io/cat_ctr_transform.cpp
       src/io/datetime_parser.cpp
@@ -819,6 +820,7 @@ set(
       src/boosting/cuda/cuda_predictor_leaf.cu
       src/boosting/cuda/cuda_predictor_pgbm.cu
       src/boosting/cuda/cuda_ibug.cu
+      src/boosting/cuda/cuda_ebm.cu
       src/boosting/cuda/cuda_predictor_contrib_float.cu
       src/boosting/cuda/cuda_predictor_contrib_double.cu
       src/boosting/cuda/cuda_predictor_raw_float.cu
@@ -988,6 +990,7 @@ set(
     src/c_api_causal.cpp
     src/c_api_conformal.cpp
     src/c_api_ibug.cpp
+    src/c_api_ebm.cpp
     src/c_api_oblique.cpp
     src/c_api.cpp
     src/compressor/auto_compressor.cpp
@@ -1367,6 +1370,7 @@ if(BUILD_CPP_TEST)
       tests/cpp_tests/test_text_reader.cpp
       tests/cpp_tests/test_conformal.cpp
       tests/cpp_tests/test_ibug.cpp
+      tests/cpp_tests/test_ebm.cpp
       tests/cpp_tests/test_distributional_math.cpp
       tests/cpp_tests/test_threshold_dictionary_bounds.cpp
       tests/cpp_tests/test_trees_to_dataframe.cpp
@@ -1446,6 +1450,7 @@ if(BUILD_CPP_TEST)
         tests/cpp_tests/test_cuda_pgbm.cpp
         tests/cpp_tests/test_cuda_distributional.cpp
         tests/cpp_tests/test_cuda_ibug.cpp
+        tests/cpp_tests/test_cuda_ebm.cpp
     )
     set_target_properties(
       testfalcata

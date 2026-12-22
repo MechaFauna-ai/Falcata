@@ -103,6 +103,19 @@
 %ignore FLC_IBUGFree;
 %ignore FLC_IBUGPredict;
 %ignore FLC_IBUGCalibrate;
+%ignore FLC_EBMFit;
+%ignore FLC_EBMFree;
+%ignore FLC_EBMPredict;
+%ignore FLC_EBMExplainLocal;
+%ignore FLC_EBMGetMetadata;
+%ignore FLC_EBMGetFeatureBinning;
+%ignore FLC_EBMGetTerm;
+%ignore FLC_EBMSaveToFile;
+%ignore FLC_EBMSaveToBuffer;
+%ignore FLC_EBMLoadFromFile;
+%ignore FLC_EBMLoadFromBuffer;
+%ignore FLC_EBMSetMetadataStrings;
+%ignore FLC_EBMGetMetadataStrings;
 %{
 /* Includes the header in the wrapper code */
 #include "../include/Falcata/export.h"

@@ -974,3 +974,39 @@ mean, std = ibug.predict(X_test, return_std=True)
 mean, lo_g, hi_g = ibug.predict_interval(X_test, alpha=0.1, method="gaussian")
 mean, lo_e, hi_e = ibug.predict_interval(X_test, alpha=0.1, method="empirical")
 ```
+
+---
+
+## 20. Explainable Boosting Machine (`EBMRegressor` / `EBMClassifier`)
+
+Falcata provides a native CPU and CUDA **Explainable Boosting Machine (EBM / GA2M)** glass-box learner (Lou et al., KDD 2013; Nori et al., 2019, [arXiv:1909.09223](https://arxiv.org/abs/1909.09223)) via `falcata.EBMRegressor` and `falcata.EBMClassifier` (C API `FLC_EBMFit` / `FLC_EBMPredict` / `FLC_EBMExplainLocal` / `FLC_EBMGetMetadata` / `FLC_EBMGetFeatureBinning` / `FLC_EBMGetTerm` / `FLC_EBMSaveToFile` / `FLC_EBMSaveToBuffer` / `FLC_EBMLoadFromFile` / `FLC_EBMLoadFromBuffer`).
+
+EBM trains an **exact Generalized Additive Model with pairwise interactions (GA2M)**:
+
+$$g(\mathbb{E}[y \mid x]) = \beta_0 + \sum_{i=1}^{P} f_i(x_i) + \sum_{(i,j) \in \mathcal{I}} f_{ij}(x_i, x_j)$$
+
+Key capabilities:
+- **Batched outer-bag CUDA training**: All `outer_bags` (default `8`) share quantized feature bins on GPU and execute concurrently in single-launch fused kernels with full FP64 training scores/shape tables and native FP32 shared-memory histogram accumulation (automatically falling back to 100%-FP64 multi-block kernels for multiclass, extreme weight/target scales, or large row counts).
+- **GPU FAST 2D interaction detection & pure-interaction fitting**: Automatically scores all $\binom{P}{2}$ candidate feature pairs in FP64 on GPU using 2D integral-image 4-quadrant split gains (or accepts explicit `interactions=[(i, j), ...]`), and evaluates joint 4-quadrant splits alongside binary splits during 2D boosting so pure interactions such as XOR and checkerboard patterns are learned directly.
+- **Exact f-ANOVA purification (`purify=True`)**: Coarsens interaction bins as exact merges of main-effect bins and solves the exact weighted additive projection normal equations per connected component, folding 2D marginals into 1D main effects and the intercept — guaranteeing zero weighted row/column marginals (even under strong feature correlation) and prediction invariance up to floating-point rounding ($\sim 10^{-12}$) on both training and unseen test inputs.
+- **Glass-box interpretability & outer-bag uncertainty**: `explain_global()` returns exact per-bin shape tables, outer-bag standard deviations (`stds`), bin edges/categories, bin weights, and global importances; `explain_local(X)` returns exact per-term additive contributions summing identically to `raw_scores`.
+- **Full task & feature support**: Regression (L2), binary classification (LogLoss), and multiclass classification (Softmax), native categorical features (`categorical_features`, exact Fisher `-G/H` ordering, integer category IDs representable exactly in float32 up to $\pm 2^{24}$), monotone constraints on 1D main effects (`monotone_constraints`, disallowed in both FAST and explicit 2D interactions to guarantee global monotonicity), missing values, sample weights, native binary serialization preserving feature names and class labels (`save_model` / `load_model`), and `pickle`.
+
+```python
+import falcata as flc
+
+ebm = flc.EBMRegressor(
+    outer_bags=8,
+    max_rounds=2000,
+    interactions=10,
+    max_interaction_rounds=500,
+    monotone_constraints=None,
+    device="cuda",
+)
+ebm.fit(X_train, y_train, feature_names=feature_names)
+
+preds = ebm.predict(X_test)
+global_exp = ebm.explain_global()   # exact shape tables, outer-bag stds, importances
+local_exp = ebm.explain_local(X_test)
+# Exact additivity: local_exp["intercept"] + local_exp["contributions"].sum(axis=1) == preds
+```

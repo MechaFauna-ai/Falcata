@@ -49,6 +49,7 @@ from .diverse_ensemble import (
     imbalanced_diverse_specs,
     select_ensemble_weights,
 )
+from .ebm import EBMClassifier, EBMRegressor
 from .engine import CVBooster, cv, train
 from .ensemble import (
     Bags,
@@ -175,6 +176,8 @@ __all__ = [
     "conformal_classification_metrics",
     "conformal_group_coverage",
     "FeaturePool",
+    "EBMRegressor",
+    "EBMClassifier",
     "IBUGRegressor",
     "IsolationForest",
     "NeuralTabularModel",
