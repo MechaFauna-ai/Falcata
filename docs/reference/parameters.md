@@ -252,9 +252,39 @@ default = `min_max`, type = enum, options: `min_max`, `standard_deviation`, `non
 
 #### sparse_oblique_weights
 
-default = `continuous`, type = enum, options: `continuous`, `binary`
+default = `continuous`, type = enum, options: `continuous`, `binary`, `mhld`
 
-- weight distribution for sparse oblique projections: `continuous` (uniform in [-1, 1]) or `binary` ({-1, +1})
+- weight distribution for sparse oblique projections: `continuous` (uniform in [-1, 1]), `binary` ({-1, +1}), or `mhld` (supervised Multi-Stratum Hellinger-weighted LDA projections without random sparse projections)
+
+#### sparse_oblique_split_mode
+
+default = `histogram`, type = enum, options: `histogram`, `adaptive`, `exact`
+
+- per-node split-finding algorithm for sparse oblique projections: `histogram` (128-bin histogram on every node), `adaptive` (exact sorted splits for small nodes with `count <= sparse_oblique_exact_threshold` and 128-bin histograms for larger nodes, following arXiv:2603.00326), or `exact` (exact sorted splits on every node)
+
+#### sparse_oblique_exact_threshold
+
+default = `256`, type = int, constraints: `sparse_oblique_exact_threshold >= 2`
+
+- maximum node row count that uses exact sorted split evaluation when `sparse_oblique_split_mode=adaptive` (on CUDA, nodes with `<= 512` rows use a single-pass shared-memory bitonic sort kernel)
+
+#### sparse_oblique_mhld
+
+default = `false`, type = bool
+
+- if `true`, augments random sparse oblique projections with supervised Multi-Stratum Hellinger-weighted LDA (MHLD) oblique projections at every node
+
+#### sparse_oblique_mhld_max_features
+
+default = `16`, type = int, constraints: `2 <= sparse_oblique_mhld_max_features <= 32`
+
+- maximum number of top gradient-correlated active features included in each per-node MHLD covariance/LDA solve
+
+#### sparse_oblique_mhld_reg
+
+default = `1e-3`, type = double, constraints: `sparse_oblique_mhld_reg >= 1e-12`
+
+- ridge regularization added to the normalized within-stratum covariance diagonal during MHLD oblique projection solves
 
 #### sparse_oblique_seed
 

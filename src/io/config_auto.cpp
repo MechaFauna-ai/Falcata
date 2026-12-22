@@ -235,6 +235,11 @@ const std::unordered_set<std::string>& Config::parameter_set() {
   "sparse_oblique_projection_density_factor",
   "sparse_oblique_normalization",
   "sparse_oblique_weights",
+  "sparse_oblique_split_mode",
+  "sparse_oblique_exact_threshold",
+  "sparse_oblique_mhld",
+  "sparse_oblique_mhld_max_features",
+  "sparse_oblique_mhld_reg",
   "sparse_oblique_seed",
   "num_threads",
   "device_type",
@@ -475,6 +480,20 @@ void Config::GetMembersFromString(const std::unordered_map<std::string, std::str
   GetString(params, "sparse_oblique_normalization", &sparse_oblique_normalization);
 
   GetString(params, "sparse_oblique_weights", &sparse_oblique_weights);
+
+  GetString(params, "sparse_oblique_split_mode", &sparse_oblique_split_mode);
+
+  GetInt(params, "sparse_oblique_exact_threshold", &sparse_oblique_exact_threshold);
+  CHECK_GE(sparse_oblique_exact_threshold, 2);
+
+  GetBool(params, "sparse_oblique_mhld", &sparse_oblique_mhld);
+
+  GetInt(params, "sparse_oblique_mhld_max_features", &sparse_oblique_mhld_max_features);
+  CHECK_GE(sparse_oblique_mhld_max_features, 2);
+  CHECK_LE(sparse_oblique_mhld_max_features, 32);
+
+  GetDouble(params, "sparse_oblique_mhld_reg", &sparse_oblique_mhld_reg);
+  CHECK_GE(sparse_oblique_mhld_reg, 1e-12);
 
   GetInt(params, "sparse_oblique_seed", &sparse_oblique_seed);
 
@@ -954,6 +973,11 @@ std::string Config::SaveMembersToString() const {
   str_buf << "[sparse_oblique_projection_density_factor: " << sparse_oblique_projection_density_factor << "]\n";
   str_buf << "[sparse_oblique_normalization: " << sparse_oblique_normalization << "]\n";
   str_buf << "[sparse_oblique_weights: " << sparse_oblique_weights << "]\n";
+  str_buf << "[sparse_oblique_split_mode: " << sparse_oblique_split_mode << "]\n";
+  str_buf << "[sparse_oblique_exact_threshold: " << sparse_oblique_exact_threshold << "]\n";
+  str_buf << "[sparse_oblique_mhld: " << sparse_oblique_mhld << "]\n";
+  str_buf << "[sparse_oblique_mhld_max_features: " << sparse_oblique_mhld_max_features << "]\n";
+  str_buf << "[sparse_oblique_mhld_reg: " << sparse_oblique_mhld_reg << "]\n";
   str_buf << "[sparse_oblique_seed: " << sparse_oblique_seed << "]\n";
   str_buf << "[num_threads: " << num_threads << "]\n";
   str_buf << "[seed: " << seed << "]\n";
@@ -1144,6 +1168,11 @@ const std::unordered_map<std::string, std::vector<std::string>>& Config::paramet
     {"sparse_oblique_projection_density_factor", {}},
     {"sparse_oblique_normalization", {}},
     {"sparse_oblique_weights", {}},
+    {"sparse_oblique_split_mode", {}},
+    {"sparse_oblique_exact_threshold", {}},
+    {"sparse_oblique_mhld", {}},
+    {"sparse_oblique_mhld_max_features", {}},
+    {"sparse_oblique_mhld_reg", {}},
     {"sparse_oblique_seed", {}},
     {"num_threads", {"num_thread", "nthread", "nthreads", "n_jobs"}},
     {"device_type", {"device"}},
@@ -1354,6 +1383,11 @@ const std::unordered_map<std::string, std::string>& Config::ParameterTypes() {
     {"sparse_oblique_projection_density_factor", "double"},
     {"sparse_oblique_normalization", "string"},
     {"sparse_oblique_weights", "string"},
+    {"sparse_oblique_split_mode", "string"},
+    {"sparse_oblique_exact_threshold", "int"},
+    {"sparse_oblique_mhld", "bool"},
+    {"sparse_oblique_mhld_max_features", "int"},
+    {"sparse_oblique_mhld_reg", "double"},
     {"sparse_oblique_seed", "int"},
     {"num_threads", "int"},
     {"device_type", "string"},

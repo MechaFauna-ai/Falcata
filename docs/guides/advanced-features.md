@@ -230,7 +230,12 @@ params = {
     "sparse_oblique_max_num_projections": 256,
     "sparse_oblique_projection_density_factor": 2.0, # avg features per projection (min 2)
     "sparse_oblique_normalization": "min_max",       # "min_max" | "standard_deviation" | "none"
-    "sparse_oblique_weights": "continuous",          # "continuous" ([-1, 1]) | "binary" ({-1, +1})
+    "sparse_oblique_weights": "continuous",          # "continuous" ([-1, 1]) | "binary" ({-1, +1}) | "mhld"
+    "sparse_oblique_split_mode": "adaptive",         # "histogram" | "adaptive" | "exact"
+    "sparse_oblique_exact_threshold": 256,           # exact sort when count <= threshold in "adaptive" mode
+    "sparse_oblique_mhld": True,                     # augment with supervised MHLD projections per node
+    "sparse_oblique_mhld_max_features": 16,          # top-K active features in each MHLD solve (<= 32)
+    "sparse_oblique_mhld_reg": 1e-3,                 # ridge regularization on MHLD covariance
     "sparse_oblique_seed": 17,
     "max_depth": 6,
     "num_leaves": 63,
@@ -238,6 +243,9 @@ params = {
 }
 booster = flc.train(params, dtrain, num_boost_round=300)
 ```
+
+- **Per-Node Adaptive Exact / Histogram Switching (`sparse_oblique_split_mode="adaptive"`)**: Following [arXiv:2603.00326](https://arxiv.org/abs/2603.00326), nodes with `count <= sparse_oblique_exact_threshold` switch to exact sorted split evaluation (single-pass shared-memory bitonic sort on CUDA for `count <= 512`, batched across newly split child leaves; CUB segmented radix sort for larger exact nodes), while larger nodes use 128-bin shared-memory histograms — eliminating histogram quantization error on deep small leaves and improving throughput.
+- **Supervised MHLD Oblique Splits (`sparse_oblique_mhld=True` or `sparse_oblique_weights="mhld"`)**: Computes Multi-Stratum Hellinger-weighted LDA (MHLD, YDF 1.5.0) and gradient-weighted ridge-Fisher discriminant projections natively on CPU and GPU from each node's top gradient-correlated features (`<= sparse_oblique_mhld_max_features`), allowing oblique trees to recover rotated linear hyperplanes directly in regression, binary, and multiclass tasks.
 
 Per-node oblique splits store `oblique_boundaries`, `oblique_features`, `oblique_weights`, and `oblique_imputes` directly inside each tree and serialize in both Falcata `.txt` and `.falb` formats (see [Model Formats & Compatibility](formats-and-compatibility.md)).
 

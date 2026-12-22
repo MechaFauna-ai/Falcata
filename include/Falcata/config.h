@@ -339,9 +339,30 @@ struct Config {
   std::string sparse_oblique_normalization = "min_max";
 
   // type = enum
-  // options = continuous, binary
-  // desc = weight distribution for sparse oblique projections: ``continuous`` (uniform in [-1, 1]) or ``binary`` ({-1, +1})
+  // options = continuous, binary, mhld
+  // desc = weight distribution for sparse oblique projections: ``continuous`` (uniform in [-1, 1]), ``binary`` ({-1, +1}), or ``mhld`` (supervised Multi-Stratum Hellinger-weighted LDA projections without random sparse projections)
   std::string sparse_oblique_weights = "continuous";
+
+  // type = enum
+  // options = histogram, adaptive, exact
+  // desc = per-node split-finding algorithm for sparse oblique projections: ``histogram`` (128-bin histogram on every node), ``adaptive`` (exact sorted splits for small nodes with ``count <= sparse_oblique_exact_threshold`` and 128-bin histograms for larger nodes, following arXiv:2603.00326), or ``exact`` (exact sorted splits on every node)
+  std::string sparse_oblique_split_mode = "histogram";
+
+  // check = >=2
+  // desc = maximum node row count that uses exact sorted split evaluation when ``sparse_oblique_split_mode=adaptive`` (on CUDA, nodes with ``<= 512`` rows use a single-pass shared-memory bitonic sort kernel)
+  int sparse_oblique_exact_threshold = 256;
+
+  // desc = if ``true``, augments random sparse oblique projections with supervised Multi-Stratum Hellinger-weighted LDA (MHLD) oblique projections at every node
+  bool sparse_oblique_mhld = false;
+
+  // check = >=2
+  // check = <=32
+  // desc = maximum number of top gradient-correlated active features included in each per-node MHLD covariance/LDA solve
+  int sparse_oblique_mhld_max_features = 16;
+
+  // check = >=1e-12
+  // desc = ridge regularization added to the normalized within-stratum covariance diagonal during MHLD oblique projection solves
+  double sparse_oblique_mhld_reg = 1e-3;
 
   // desc = random seed for per-node sparse oblique projection generation
   int sparse_oblique_seed = 17;

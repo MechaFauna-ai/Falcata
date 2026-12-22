@@ -892,3 +892,142 @@ def test_sparse_oblique_large_negative_values_threshold_no_overflow(device):
     bst = flc.train(params, flc.Dataset(X, label=y), num_boost_round=1)
     preds = bst.predict(X)
     np.testing.assert_allclose(preds, y, rtol=1e-6, atol=1e-6)
+
+
+@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=_skip_if_no_cuda)])
+@pytest.mark.parametrize("split_mode", ["adaptive", "exact"])
+def test_sparse_oblique_adaptive_and_exact_resolve_tight_cluster(device, split_mode):
+    # Place 200 tight points near x0 + x1 in [0, 1e-4] plus 40 outliers at 100.0.
+    # A 128-bin uniform histogram collapses the entire [0, 1e-4] cluster into bin 0;
+    # exact/adaptive splitting resolves the exact decision boundary inside the cluster.
+    rng = np.random.default_rng(701)
+    n_tight = 200
+    n_out = 40
+    z_tight = rng.uniform(0.0, 1e-4, size=n_tight)
+    x0_t = 0.5 * z_tight + rng.normal(0.0, 1e-6, size=n_tight)
+    x1_t = z_tight - x0_t
+    y_t = np.where(x0_t + x1_t > 5e-5, 2.0, -2.0)
+
+    x0_o = np.full(n_out, 50.0)
+    x1_o = np.full(n_out, 50.0)
+    y_o = np.full(n_out, 2.0)
+
+    X = np.column_stack([np.concatenate([x0_t, x0_o]), np.concatenate([x1_t, x1_o])]).astype(np.float64)
+    y = np.concatenate([y_t, y_o]).astype(np.float32)
+
+    params = {
+        "device_type": device,
+        "objective": "regression",
+        "split_axis": "sparse_oblique",
+        "sparse_oblique_weights": "binary",
+        "sparse_oblique_normalization": "none",
+        "sparse_oblique_split_mode": split_mode,
+        "sparse_oblique_exact_threshold": 256,
+        "num_leaves": 4,
+        "min_data_in_leaf": 10,
+        "learning_rate": 0.5,
+        "verbose": -1,
+    }
+    bst = flc.train(params, flc.Dataset(X, label=y), num_boost_round=6)
+    preds = bst.predict(X[:n_tight])
+    rmse = float(np.sqrt(np.mean((preds - y[:n_tight]) ** 2)))
+    assert rmse < 0.35
+
+
+@_skip_if_no_cuda
+@pytest.mark.parametrize("n_rows", [180, 400, 700])
+def test_sparse_oblique_exact_cpu_cuda_parity_across_node_sizes(n_rows):
+    # Exercises all three GPU exact paths: <=256 shared bitonic, 257..512 shared bitonic, and >512 CUB sort.
+    rng = np.random.default_rng(800 + n_rows)
+    X = rng.normal(size=(n_rows, 6)).astype(np.float64)
+    y = (1.5 * X[:, 0] - 1.2 * X[:, 1] + 0.8 * X[:, 2] + 0.2 * rng.normal(size=n_rows)).astype(np.float32)
+    common = {
+        "objective": "regression",
+        "split_axis": "sparse_oblique",
+        "sparse_oblique_split_mode": "exact",
+        "sparse_oblique_weights": "continuous",
+        "sparse_oblique_num_projections_exponent": 1.2,
+        "num_leaves": 8,
+        "min_data_in_leaf": 12,
+        "learning_rate": 0.15,
+        "verbose": -1,
+    }
+    b_cpu = flc.train({**common, "device_type": "cpu"}, flc.Dataset(X, label=y), num_boost_round=6)
+    b_gpu = flc.train({**common, "device_type": "cuda"}, flc.Dataset(X, label=y), num_boost_round=6)
+    np.testing.assert_allclose(b_gpu.predict(X), b_cpu.predict(X), atol=1e-4, rtol=1e-4)
+
+
+@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=_skip_if_no_cuda)])
+@pytest.mark.parametrize("objective", ["regression", "binary", "multiclass"])
+def test_sparse_oblique_mhld_all_objectives_and_wide_screening(device, objective):
+    rng = np.random.default_rng(909)
+    n = 900
+    p = 24  # > sparse_oblique_mhld_max_features=8 to test feature screening
+    X = rng.normal(size=(n, p)).astype(np.float32)
+    lin1 = 1.2 * X[:, 0] - 1.1 * X[:, 1] + 0.9 * X[:, 2] - 0.8 * X[:, 3]
+    lin2 = -0.9 * X[:, 0] + 1.0 * X[:, 2] + 1.1 * X[:, 4]
+    if objective == "regression":
+        y = (lin1 + 0.3 * rng.normal(size=n)).astype(np.float32)
+    elif objective == "binary":
+        y = (lin1 > 0.0).astype(np.float32)
+    else:
+        scores = np.column_stack([lin1, lin2, -0.5 * (lin1 + lin2)])
+        y = np.argmax(scores, axis=1).astype(np.float32)
+
+    params = {
+        "device_type": device,
+        "objective": objective,
+        "split_axis": "sparse_oblique",
+        "sparse_oblique_weights": "mhld",
+        "sparse_oblique_split_mode": "adaptive",
+        "sparse_oblique_exact_threshold": 256,
+        "sparse_oblique_mhld_max_features": 8,
+        "sparse_oblique_mhld_reg": 1e-3,
+        "num_leaves": 12,
+        "min_data_in_leaf": 15,
+        "learning_rate": 0.15,
+        "verbose": -1,
+    }
+    if objective == "multiclass":
+        params["num_class"] = 3
+    bst = flc.train(params, flc.Dataset(X[:700], label=y[:700]), num_boost_round=15)
+    preds = bst.predict(X[700:])
+    if objective == "regression":
+        rmse = float(np.sqrt(np.mean((preds - y[700:]) ** 2)))
+        assert rmse < 0.9
+    elif objective == "binary":
+        acc = float(np.mean((preds > 0.5) == y[700:]))
+        assert acc > 0.88
+    else:
+        acc = float(np.mean(np.argmax(preds, axis=1) == y[700:]))
+        assert acc > 0.85
+
+
+@_skip_if_no_cuda
+def test_sparse_oblique_mhld_cpu_cuda_parity_and_validation():
+    rng = np.random.default_rng(955)
+    X = rng.normal(size=(500, 10)).astype(np.float32)
+    y = ((X[:, 0] - X[:, 1] + 0.7 * X[:, 2] - 0.5 * X[:, 3]) > 0.0).astype(np.float32)
+    common = {
+        "objective": "binary",
+        "split_axis": "sparse_oblique",
+        "sparse_oblique_weights": "continuous",
+        "sparse_oblique_mhld": True,
+        "sparse_oblique_split_mode": "adaptive",
+        "sparse_oblique_exact_threshold": 256,
+        "sparse_oblique_mhld_max_features": 6,
+        "num_leaves": 8,
+        "min_data_in_leaf": 15,
+        "learning_rate": 0.15,
+        "verbose": -1,
+    }
+    b_cpu = flc.train({**common, "device_type": "cpu"}, flc.Dataset(X, label=y), num_boost_round=8)
+    b_gpu = flc.train({**common, "device_type": "cuda"}, flc.Dataset(X, label=y), num_boost_round=8)
+    assert float(np.corrcoef(b_cpu.predict(X), b_gpu.predict(X))[0, 1]) > 0.99
+
+    with pytest.raises(flc.basic.FalcataError, match="Unknown sparse_oblique_split_mode"):
+        flc.train(
+            {"split_axis": "sparse_oblique", "sparse_oblique_split_mode": "bogus", "verbose": -1},
+            flc.Dataset(X, label=y),
+            num_boost_round=1,
+        )
