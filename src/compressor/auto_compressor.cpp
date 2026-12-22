@@ -1348,7 +1348,9 @@ std::unique_ptr<AutoCompressorModel> AutoCompressorModel::Deserialize(const std:
   }
 
   const GBDT* gbdt = dynamic_cast<const GBDT*>(model->source_booster_->GetBoosting());
-  CHECK_NOTNULL(gbdt);
+  if (gbdt == nullptr) {
+    Log::Fatal("AutoCompressorModel archive header claims GBDT storage, but payload is not a GBDT.");
+  }
   StructureProfile prof = InspectProfile(*gbdt);
   model->num_features_ = static_cast<int32_t>(prof.num_features);
   model->num_trees_ = static_cast<int32_t>(prof.num_trees);
@@ -1358,6 +1360,26 @@ std::unique_ptr<AutoCompressorModel> AutoCompressorModel::Deserialize(const std:
   model->is_lossless_encodable_ = prof.IsLosslessEncodable();
   model->original_size_bytes_ = static_cast<int64_t>(
       model->source_booster_->SaveModelToBinary(0, -1, 0, false, false, false, 6).size());
+
+  // Validate cpu_kind_ from the untrusted archive and never invoke an external C compiler
+  // (gcc + dlopen) during deserialization of an untrusted .flca file.
+  switch (model->cpu_kind_) {
+    case CpuBackendKind::kNativeCpu:
+    case CpuBackendKind::kQuickScorer:
+    case CpuBackendKind::kVQuickScorer:
+    case CpuBackendKind::kRapidScorer:
+    case CpuBackendKind::kHybrid:
+    case CpuBackendKind::kBornAgain:
+    case CpuBackendKind::kAdd:
+    case CpuBackendKind::kLosslessEncoding:
+      break;
+    case CpuBackendKind::kCompilerC:
+      model->cpu_kind_ =
+          prof.IsSingleOutputAxisAligned() ? CpuBackendKind::kVQuickScorer : CpuBackendKind::kNativeCpu;
+      break;
+    default:
+      Log::Fatal("AutoCompressorModel archive has invalid cpu_kind=%d.", static_cast<int>(model->cpu_kind_));
+  }
 
   model->BuildCpuBackendLocked();
   if (eager_gpu && model->gpu_kind_ != GpuBackendKind::kNone) {

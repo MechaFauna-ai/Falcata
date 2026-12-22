@@ -195,11 +195,26 @@ struct GBDTAccess {
                                 bool average_output,
                                 const std::string& obj_str,
                                 const std::vector<std::string>& feature_names) {
+    if (max_feature_idx < -1) {
+      Log::Fatal("Model metadata is corrupt: invalid max_feature_idx=%d.", max_feature_idx);
+    }
+    if (num_class <= 0 || num_tree_per_iteration <= 0) {
+      Log::Fatal("Model metadata is corrupt: num_class (%d) and num_tree_per_iteration (%d) must be > 0.",
+                 num_class, num_tree_per_iteration);
+    }
+    const size_t expected_features = static_cast<size_t>(max_feature_idx + 1);
+    if (feature_names.size() != expected_features) {
+      Log::Fatal("Model metadata is corrupt: got %zu feature names, expected %zu.",
+                 feature_names.size(), expected_features);
+    }
     g->max_feature_idx_ = max_feature_idx;
-    g->num_class_ = std::max(1, num_class);
-    g->num_tree_per_iteration_ = std::max(1, num_tree_per_iteration);
+    g->num_class_ = num_class;
+    g->num_tree_per_iteration_ = num_tree_per_iteration;
     g->average_output_ = average_output;
     g->feature_names_ = feature_names;
+    if (g->feature_infos_.size() != expected_features) {
+      g->feature_infos_.assign(expected_features, "none");
+    }
     if (!obj_str.empty()) {
       g->loaded_objective_.reset(ObjectiveFunction::CreateObjectiveFunction(obj_str));
       g->objective_function_ = g->loaded_objective_.get();
@@ -207,8 +222,9 @@ struct GBDTAccess {
       g->loaded_objective_.reset();
       g->objective_function_ = nullptr;
     }
+    g->ValidateLeafValueDimensions();
     g->num_init_iteration_ =
-        static_cast<int>(g->models_.size()) / std::max(1, g->num_tree_per_iteration_);
+        static_cast<int>(g->models_.size()) / g->num_tree_per_iteration_;
     g->num_iteration_for_pred_ = g->num_init_iteration_;
   }
 };

@@ -505,7 +505,7 @@ int Tree::PostPrune(double min_gain, std::vector<int>* old_to_new_leaf) {
                                      cat_threshold_inner_.begin() + inner_begin,
                                      cat_threshold_inner_.begin() + inner_end);
       new_cat_boundaries_inner.push_back(static_cast<int>(new_cat_threshold_inner.size()));
-    } else if (GetDecisionType(decision_type_[old_u], kObliqueMask)) {
+    } else if (num_oblique_ > 0 && GetDecisionType(decision_type_[old_u], kObliqueMask)) {
       const int old_ob_idx = oblique_node_idx_[old_u];
       const int new_ob_idx = new_num_oblique++;
       new_threshold_in_bin[new_u] = static_cast<uint32_t>(new_ob_idx);
@@ -1822,7 +1822,7 @@ std::string Tree::NodeToJSON(int root) const {
     str_buf << "\"split_index\":" << index << "," << '\n';
     str_buf << "\"split_feature\":" << split_feature_[index] << "," << '\n';
     str_buf << "\"split_gain\":" << Common::AvoidInf(split_gain_[index]) << "," << '\n';
-    if (GetDecisionType(decision_type_[index], kObliqueMask)) {
+    if (num_oblique_ > 0 && GetDecisionType(decision_type_[index], kObliqueMask)) {
       const int ob_idx = oblique_node_idx_[index];
       const int b0 = oblique_boundaries_[ob_idx];
       const int b1 = oblique_boundaries_[ob_idx + 1];
@@ -3706,7 +3706,16 @@ void Tree::CheckLoadedStructure(int num_features) const {
       }
     }
   }
-  if (num_oblique_ > 0) {
+  if (num_oblique_ < 0) {
+    Log::Fatal("Tree model is corrupt: negative num_oblique=%d", num_oblique_);
+  }
+  if (num_oblique_ == 0) {
+    for (int node = 0; node < num_nodes; ++node) {
+      if (GetDecisionType(decision_type_[node], kObliqueMask)) {
+        Log::Fatal("Tree model is corrupt: node %d has oblique decision bit set, but num_oblique=0", node);
+      }
+    }
+  } else if (num_oblique_ > 0) {
     if (oblique_boundaries_.size() != static_cast<size_t>(num_oblique_) + 1 ||
         oblique_boundaries_.front() != 0 ||
         static_cast<size_t>(oblique_boundaries_.back()) != oblique_features_.size() ||
@@ -3728,6 +3737,10 @@ void Tree::CheckLoadedStructure(int num_features) const {
     int ob_node_cnt = 0;
     for (int node = 0; node < num_nodes; ++node) {
       if (GetDecisionType(decision_type_[node], kObliqueMask)) {
+        if (static_cast<size_t>(node) >= oblique_node_idx_.size() ||
+            oblique_node_idx_[node] < 0 || oblique_node_idx_[node] >= num_oblique_) {
+          Log::Fatal("Tree model is corrupt: oblique node %d has invalid oblique_node_idx", node);
+        }
         ++ob_node_cnt;
       }
     }

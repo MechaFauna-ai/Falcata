@@ -536,11 +536,12 @@ std::unique_ptr<AddModel> CompressAdd(
   if (GBDTAccess::IsLinear(gbdt)) {
     Log::Fatal("ADD compressor does not support linear_tree models.");
   }
-  if (GBDTAccess::NumTreePerIteration(gbdt) != 1 || GBDTAccess::LeafValueDim(gbdt) != 1) {
+  if (GBDTAccess::NumTreePerIteration(gbdt) != 1 || GBDTAccess::LeafValueDim(gbdt) != 1 ||
+      GBDTAccess::NumClass(gbdt) != 1) {
     Log::Fatal(
         "ADD compressor currently supports single-output models "
-        "(binary classification or regression), got num_tree_per_iteration=%d, leaf_value_dim=%d.",
-        GBDTAccess::NumTreePerIteration(gbdt), GBDTAccess::LeafValueDim(gbdt));
+        "(binary classification or regression), got num_class=%d, num_tree_per_iteration=%d, leaf_value_dim=%d.",
+        GBDTAccess::NumClass(gbdt), GBDTAccess::NumTreePerIteration(gbdt), GBDTAccess::LeafValueDim(gbdt));
   }
 
   const auto& models = GBDTAccess::Models(gbdt);
@@ -555,6 +556,10 @@ std::unique_ptr<AddModel> CompressAdd(
   if (GBDTAccess::Objective(gbdt) != nullptr) {
     model->objective_str_ = GBDTAccess::Objective(gbdt)->ToString();
     model->objective_.reset(ObjectiveFunction::CreateObjectiveFunction(model->objective_str_));
+    if (model->objective_ != nullptr && model->objective_->NumPredictOneRow() != 1) {
+      Log::Fatal("ADD compressor supports single-output objectives only; objective '%s' produces %d outputs.",
+                 model->objective_str_.c_str(), model->objective_->NumPredictOneRow());
+    }
   }
 
   if (num_trees == 0) {
@@ -1058,6 +1063,12 @@ std::unique_ptr<AddModel> AddModel::Deserialize(const std::string& bytes) {
       !ReadPod(p, len, &pos, &obj_len) || pos + obj_len > len) {
     Log::Fatal("ADD Deserialize: truncated header.");
   }
+  if (num_features < 0) {
+    Log::Fatal("ADD Deserialize: negative num_features %d.", num_features);
+  }
+  if (!std::isfinite(avg_div) || !(avg_div > 0.0)) {
+    Log::Fatal("ADD Deserialize: invalid average_divisor %g (must be finite and > 0).", avg_div);
+  }
   auto model = std::unique_ptr<AddModel>(new AddModel());
   model->num_features_ = num_features;
   model->average_divisor_ = avg_div;
@@ -1065,16 +1076,34 @@ std::unique_ptr<AddModel> AddModel::Deserialize(const std::string& bytes) {
   pos += obj_len;
   if (!model->objective_str_.empty()) {
     model->objective_.reset(ObjectiveFunction::CreateObjectiveFunction(model->objective_str_));
+    if (model->objective_ != nullptr && model->objective_->NumPredictOneRow() != 1) {
+      Log::Fatal("ADD Deserialize: objective '%s' produces %d outputs per row, expected 1.",
+                 model->objective_str_.c_str(), model->objective_->NumPredictOneRow());
+    }
   }
   uint64_t n_dags = 0, n_nodes = 0, n_leaves = 0;
   if (!ReadPod(p, len, &pos, &n_dags) || !ReadPod(p, len, &pos, &n_nodes) ||
       !ReadPod(p, len, &pos, &n_leaves)) {
     Log::Fatal("ADD Deserialize: truncated array sizes.");
   }
-  const size_t need = static_cast<size_t>(n_dags * sizeof(int32_t) +
-                                          n_nodes * sizeof(EvalAddNodeF64) +
-                                          n_leaves * sizeof(double));
-  if (pos + need != len) {
+  const uint64_t kMaxInt32 = static_cast<uint64_t>(std::numeric_limits<int32_t>::max());
+  if (n_dags > kMaxInt32 || n_nodes > kMaxInt32 || n_leaves > kMaxInt32) {
+    Log::Fatal("ADD Deserialize: array size exceeds supported 32-bit index limit.");
+  }
+  const size_t rem = len - pos;
+  if (n_dags > rem / sizeof(int32_t)) {
+    Log::Fatal("ADD Deserialize: dag count exceeds payload size.");
+  }
+  const size_t dag_bytes = static_cast<size_t>(n_dags) * sizeof(int32_t);
+  if (n_nodes > (rem - dag_bytes) / sizeof(EvalAddNodeF64)) {
+    Log::Fatal("ADD Deserialize: node count exceeds payload size.");
+  }
+  const size_t node_bytes = static_cast<size_t>(n_nodes) * sizeof(EvalAddNodeF64);
+  if (n_leaves > (rem - dag_bytes - node_bytes) / sizeof(double)) {
+    Log::Fatal("ADD Deserialize: leaf count exceeds payload size.");
+  }
+  const size_t leaf_bytes = static_cast<size_t>(n_leaves) * sizeof(double);
+  if (dag_bytes + node_bytes + leaf_bytes != rem) {
     Log::Fatal("ADD Deserialize: byte length mismatch.");
   }
   model->dag_roots_.resize(static_cast<size_t>(n_dags));
@@ -1082,17 +1111,20 @@ std::unique_ptr<AddModel> AddModel::Deserialize(const std::string& bytes) {
   model->nodes_f32_.resize(static_cast<size_t>(n_nodes));
   model->leaf_values_.resize(static_cast<size_t>(n_leaves));
   if (n_dags > 0) {
-    std::memcpy(model->dag_roots_.data(), p + pos, n_dags * sizeof(int32_t));
-    pos += n_dags * sizeof(int32_t);
+    std::memcpy(model->dag_roots_.data(), p + pos, dag_bytes);
+    pos += dag_bytes;
   }
   if (n_nodes > 0) {
-    std::memcpy(model->nodes_f64_.data(), p + pos, n_nodes * sizeof(EvalAddNodeF64));
-    pos += n_nodes * sizeof(EvalAddNodeF64);
+    std::memcpy(model->nodes_f64_.data(), p + pos, node_bytes);
+    pos += node_bytes;
     for (size_t i = 0; i < static_cast<size_t>(n_nodes); ++i) {
       EvalAddNodeF64& n64 = model->nodes_f64_[i];
       if (version == 1u && n64.feat_and_dl != kAddTerminalMarker) {
         // Legacy v1 packed (feature << 1) | default_left with MissingType::NaN semantics.
         const uint32_t feat = n64.feat_and_dl >> 1;
+        if (feat > (std::numeric_limits<uint32_t>::max() >> 3)) {
+          Log::Fatal("ADD Deserialize: v1 feature index %u exceeds 29-bit limit.", feat);
+        }
         const uint32_t dl = n64.feat_and_dl & 1u;
         n64.feat_and_dl =
             (feat << 3) | (static_cast<uint32_t>(MissingType::NaN) << 1) | dl;
@@ -1108,10 +1140,7 @@ std::unique_ptr<AddModel> AddModel::Deserialize(const std::string& bytes) {
     }
   }
   if (n_leaves > 0) {
-    std::memcpy(model->leaf_values_.data(), p + pos, n_leaves * sizeof(double));
-  }
-  if (num_features < 0) {
-    Log::Fatal("ADD Deserialize: negative num_features %d.", num_features);
+    std::memcpy(model->leaf_values_.data(), p + pos, leaf_bytes);
   }
   const int64_t n_nodes_i = static_cast<int64_t>(n_nodes);
   const int64_t n_leaves_i = static_cast<int64_t>(n_leaves);
@@ -1127,6 +1156,10 @@ std::unique_ptr<AddModel> AddModel::Deserialize(const std::string& bytes) {
         Log::Fatal("ADD Deserialize: leaf index %d out of range.", n64.child[0]);
       }
     } else {
+      const uint32_t mtype = (n64.feat_and_dl >> 1) & 3u;
+      if (mtype > static_cast<uint32_t>(MissingType::NaN)) {
+        Log::Fatal("ADD Deserialize: invalid missing type %u at node %zu.", mtype, i);
+      }
       const int feat = static_cast<int>(n64.feat_and_dl >> 3);
       if (feat < 0 || feat >= num_features) {
         Log::Fatal("ADD Deserialize: feature index %d out of range [0, %d).", feat, num_features);
@@ -1134,6 +1167,45 @@ std::unique_ptr<AddModel> AddModel::Deserialize(const std::string& bytes) {
       for (int c = 0; c < 2; ++c) {
         if (n64.child[c] < 0 || static_cast<int64_t>(n64.child[c]) >= n_nodes_i) {
           Log::Fatal("ADD Deserialize: child index %d out of range.", n64.child[c]);
+        }
+      }
+    }
+  }
+  // Iterative 3-color DFS cycle check (0=unvisited, 1=on stack, 2=acyclic) so malicious
+  // self-referential or cyclic ADD graphs cannot cause infinite loops at predict time.
+  if (n_nodes > 0) {
+    std::vector<uint8_t> color(static_cast<size_t>(n_nodes), 0);
+    std::vector<std::pair<size_t, uint8_t>> stk;
+    stk.reserve(64);
+    for (size_t start = 0; start < static_cast<size_t>(n_nodes); ++start) {
+      if (color[start] != 0) continue;
+      if (model->nodes_f64_[start].feat_and_dl == kAddTerminalMarker) {
+        color[start] = 2;
+        continue;
+      }
+      color[start] = 1;
+      stk.emplace_back(start, static_cast<uint8_t>(0));
+      while (!stk.empty()) {
+        auto& top = stk.back();
+        const size_t u = top.first;
+        const uint8_t ci = top.second;
+        if (ci >= 2) {
+          color[u] = 2;
+          stk.pop_back();
+          continue;
+        }
+        top.second = static_cast<uint8_t>(ci + 1);
+        const size_t v = static_cast<size_t>(model->nodes_f64_[u].child[ci]);
+        if (color[v] == 1) {
+          Log::Fatal("ADD Deserialize: cycle detected in ADD graph (%zu -> %zu).", u, v);
+        }
+        if (color[v] == 0) {
+          if (model->nodes_f64_[v].feat_and_dl == kAddTerminalMarker) {
+            color[v] = 2;
+          } else {
+            color[v] = 1;
+            stk.emplace_back(v, static_cast<uint8_t>(0));
+          }
         }
       }
     }
