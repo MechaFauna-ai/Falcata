@@ -269,7 +269,7 @@ void LaunchVirtualEnsembleUncertaintyKernel(const double* members_kmc, double* o
 
 /*! \brief propagate PGBM (mean, var) in exact tree order from [num_row][num_trees] leaf indices */
 void LaunchPGBMPropagateKernel(const int32_t* leaf_indices,
-                               const int32_t* leaf_offsets,
+                               const int64_t* leaf_offsets,
                                const double* leaf_values,
                                const double* leaf_vars,
                                int64_t num_row,

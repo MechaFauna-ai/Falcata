@@ -18,12 +18,18 @@ namespace {
 
 constexpr int kPGBMVarBlockSize = 256;
 
-// Exact PGBM delta-method leaf variance (Sprangers et al., JMLR 2021, Eq. 9):
+// Exact PGBM delta-method leaf variance (Sprangers et al., arXiv:2106.01682, Eq. 14).
+// Unweighted:
 //   mu_g = mean(g), mu_h = mean(h), H_hat = mu_h + lambda_l2 / n, r = mu_g / H_hat,
 //   var = (1 / ((n - 1) * H_hat^2)) * sum_i ((g_i - mu_g) - r * (h_i - mu_h))^2.
+// Weighted (g_i = w_i * g_raw, h_i = w_i * h_raw, skipping w_i <= 0):
+//   W = sum w_i, W2 = sum w_i^2, mu_g = sum(g_i) / W, mu_h = sum(h_i) / W,
+//   H_hat = mu_h + lambda_l2 / W, r = mu_g / H_hat,
+//   var = (1 / ((W - W2 / W) * H_hat^2)) * sum_{w_i > 0} w_i * ((g_i/w_i - mu_g) - r * (h_i/w_i - mu_h))^2.
 // Sum-of-squares form guarantees var >= 0 with zero cancellation and zero FP64 atomics.
 __global__ void ComputePGBMLeafVarianceKernel(const score_t* __restrict__ gradients,
                                               const score_t* __restrict__ hessians,
+                                              const label_t* __restrict__ weights,
                                               const data_size_t* __restrict__ data_indices,
                                               const data_size_t* __restrict__ leaf_data_start,
                                               const data_size_t* __restrict__ leaf_num_data,
@@ -44,10 +50,13 @@ __global__ void ComputePGBMLeafVarianceKernel(const score_t* __restrict__ gradie
 
   __shared__ double s_buf0[WARPSIZE];
   __shared__ double s_buf1[WARPSIZE];
+  __shared__ double s_buf2[WARPSIZE];
+  __shared__ double s_buf3[WARPSIZE];
   __shared__ double s_mu_g;
   __shared__ double s_mu_h;
   __shared__ double s_r;
   __shared__ double s_h_hat;
+  __shared__ double s_denom_w;
 
   const uint32_t mask = 0xffffffffu;
   const uint32_t lane = threadIdx.x & (WARPSIZE - 1);
@@ -57,46 +66,83 @@ __global__ void ComputePGBMLeafVarianceKernel(const score_t* __restrict__ gradie
   const int64_t start = static_cast<int64_t>(leaf_data_start[leaf]);
   const int64_t end = start + static_cast<int64_t>(cnt);
 
-  // Pass 1: compute mean gradient and mean hessian in leaf.
+  // Pass 1: compute sums (sum_g, sum_h, sum_w, sum_w2).
   double sum_g = 0.0;
   double sum_h = 0.0;
-  for (int64_t p = start + static_cast<int64_t>(threadIdx.x); p < end;
-       p += static_cast<int64_t>(blockDim.x)) {
-    const data_size_t idx = data_indices[p];
-    sum_g += static_cast<double>(gradients[idx]);
-    sum_h += static_cast<double>(hessians[idx]);
+  double sum_w = 0.0;
+  double sum_w2 = 0.0;
+  if (weights == nullptr) {
+    for (int64_t p = start + static_cast<int64_t>(threadIdx.x); p < end;
+         p += static_cast<int64_t>(blockDim.x)) {
+      const data_size_t idx = data_indices[p];
+      sum_g += static_cast<double>(gradients[idx]);
+      sum_h += static_cast<double>(hessians[idx]);
+    }
+  } else {
+    for (int64_t p = start + static_cast<int64_t>(threadIdx.x); p < end;
+         p += static_cast<int64_t>(blockDim.x)) {
+      const data_size_t idx = data_indices[p];
+      const double w = static_cast<double>(weights[idx]);
+      if (w > 0.0 && isfinite(w)) {
+        sum_g += static_cast<double>(gradients[idx]);
+        sum_h += static_cast<double>(hessians[idx]);
+        sum_w += w;
+        sum_w2 += w * w;
+      }
+    }
   }
   for (uint32_t off = WARPSIZE / 2; off >= 1; off >>= 1) {
     sum_g += __shfl_down_sync(mask, sum_g, off);
     sum_h += __shfl_down_sync(mask, sum_h, off);
+    if (weights != nullptr) {
+      sum_w += __shfl_down_sync(mask, sum_w, off);
+      sum_w2 += __shfl_down_sync(mask, sum_w2, off);
+    }
   }
   if (lane == 0) {
     s_buf0[warp_id] = sum_g;
     s_buf1[warp_id] = sum_h;
+    if (weights != nullptr) {
+      s_buf2[warp_id] = sum_w;
+      s_buf3[warp_id] = sum_w2;
+    }
   }
   __syncthreads();
   if (warp_id == 0) {
     sum_g = (lane < num_warps) ? s_buf0[lane] : 0.0;
     sum_h = (lane < num_warps) ? s_buf1[lane] : 0.0;
+    sum_w = (weights != nullptr && lane < num_warps) ? s_buf2[lane] : 0.0;
+    sum_w2 = (weights != nullptr && lane < num_warps) ? s_buf3[lane] : 0.0;
     for (uint32_t off = WARPSIZE / 2; off >= 1; off >>= 1) {
       sum_g += __shfl_down_sync(mask, sum_g, off);
       sum_h += __shfl_down_sync(mask, sum_h, off);
+      if (weights != nullptr) {
+        sum_w += __shfl_down_sync(mask, sum_w, off);
+        sum_w2 += __shfl_down_sync(mask, sum_w2, off);
+      }
     }
     if (lane == 0) {
-      const double inv_n = 1.0 / static_cast<double>(cnt);
-      const double mu_g = sum_g * inv_n;
-      const double mu_h = sum_h * inv_n;
-      const double h_hat = mu_h + lambda_l2 * inv_n;
+      if (weights == nullptr) {
+        sum_w = static_cast<double>(cnt);
+        sum_w2 = static_cast<double>(cnt);
+      }
+      const double denom_w = (sum_w > 0.0) ? (sum_w - sum_w2 / sum_w) : 0.0;
+      const double inv_w = (sum_w > 0.0) ? (1.0 / sum_w) : 0.0;
+      const double mu_g = sum_g * inv_w;
+      const double mu_h = sum_h * inv_w;
+      const double h_hat = mu_h + lambda_l2 * inv_w;
       s_mu_g = mu_g;
       s_mu_h = mu_h;
       s_h_hat = h_hat;
+      s_denom_w = denom_w;
       s_r = (fabs(h_hat) > kEpsilon) ? (mu_g / h_hat) : 0.0;
     }
   }
   __syncthreads();
 
   const double h_hat = s_h_hat;
-  if (!(fabs(h_hat) > kEpsilon)) {
+  const double denom_w = s_denom_w;
+  if (!(fabs(h_hat) > kEpsilon) || !(denom_w > kEpsilon)) {
     if (threadIdx.x == 0) {
       out_leaf_var[leaf] = 0.0;
     }
@@ -106,15 +152,30 @@ __global__ void ComputePGBMLeafVarianceKernel(const score_t* __restrict__ gradie
   const double mu_h = s_mu_h;
   const double r = s_r;
 
-  // Pass 2: sum of squared centered delta-method deviations ((g - mu_g) - r * (h - mu_h))^2.
+  // Pass 2: weighted sum of squared centered delta-method deviations.
   double sum_sq = 0.0;
-  for (int64_t p = start + static_cast<int64_t>(threadIdx.x); p < end;
-       p += static_cast<int64_t>(blockDim.x)) {
-    const data_size_t idx = data_indices[p];
-    const double dg = static_cast<double>(gradients[idx]) - mu_g;
-    const double dh = static_cast<double>(hessians[idx]) - mu_h;
-    const double d = dg - r * dh;
-    sum_sq += d * d;
+  if (weights == nullptr) {
+    for (int64_t p = start + static_cast<int64_t>(threadIdx.x); p < end;
+         p += static_cast<int64_t>(blockDim.x)) {
+      const data_size_t idx = data_indices[p];
+      const double dg = static_cast<double>(gradients[idx]) - mu_g;
+      const double dh = static_cast<double>(hessians[idx]) - mu_h;
+      const double d = dg - r * dh;
+      sum_sq += d * d;
+    }
+  } else {
+    for (int64_t p = start + static_cast<int64_t>(threadIdx.x); p < end;
+         p += static_cast<int64_t>(blockDim.x)) {
+      const data_size_t idx = data_indices[p];
+      const double w = static_cast<double>(weights[idx]);
+      if (w > 0.0 && isfinite(w)) {
+        const double inv_wi = 1.0 / w;
+        const double dg = static_cast<double>(gradients[idx]) * inv_wi - mu_g;
+        const double dh = static_cast<double>(hessians[idx]) * inv_wi - mu_h;
+        const double d = dg - r * dh;
+        sum_sq += w * d * d;
+      }
+    }
   }
   for (uint32_t off = WARPSIZE / 2; off >= 1; off >>= 1) {
     sum_sq += __shfl_down_sync(mask, sum_sq, off);
@@ -129,7 +190,7 @@ __global__ void ComputePGBMLeafVarianceKernel(const score_t* __restrict__ gradie
       sum_sq += __shfl_down_sync(mask, sum_sq, off);
     }
     if (lane == 0) {
-      const double denom = static_cast<double>(cnt - 1) * h_hat * h_hat;
+      const double denom = denom_w * h_hat * h_hat;
       const double v = (denom > 0.0 && isfinite(sum_sq)) ? (sum_sq / denom) : 0.0;
       out_leaf_var[leaf] = (isfinite(v) && v > 0.0) ? v : 0.0;
     }
@@ -140,22 +201,25 @@ __global__ void ComputePGBMLeafVarianceKernel(const score_t* __restrict__ gradie
 
 void LaunchComputePGBMLeafVarianceCUDA(const score_t* gradients,
                                        const score_t* hessians,
+                                       const label_t* weights,
                                        const data_size_t* data_indices,
                                        const data_size_t* leaf_data_start,
                                        const data_size_t* leaf_num_data,
                                        int num_leaves,
                                        double lambda_l2,
+                                       cudaStream_t stream,
                                        double* out_host_leaf_var) {
-  if (num_leaves <= 0 || out_host_leaf_var == nullptr) {
+  if (num_leaves <= 0) {
     return;
   }
-  CUDAVector<double> cuda_leaf_var(static_cast<size_t>(num_leaves));
-  ComputePGBMLeafVarianceKernel<<<num_leaves, kPGBMVarBlockSize>>>(
-      gradients, hessians, data_indices, leaf_data_start, leaf_num_data,
-      num_leaves, lambda_l2, cuda_leaf_var.RawData());
+  CUDAVector<double> dev_leaf_var(static_cast<size_t>(num_leaves));
+  ComputePGBMLeafVarianceKernel<<<num_leaves, kPGBMVarBlockSize, 0, stream>>>(
+      gradients, hessians, weights, data_indices, leaf_data_start, leaf_num_data,
+      num_leaves, lambda_l2, dev_leaf_var.RawData());
   CUDASUCCESS_OR_FATAL(cudaGetLastError());
-  CopyFromCUDADeviceToHost<double>(out_host_leaf_var, cuda_leaf_var.RawData(),
-                                   static_cast<size_t>(num_leaves), __FILE__, __LINE__);
+  CopyFromCUDADeviceToHostAsync<double>(out_host_leaf_var, dev_leaf_var.RawData(),
+                                        static_cast<size_t>(num_leaves), stream, __FILE__, __LINE__);
+  SynchronizeCUDAStream(stream, __FILE__, __LINE__);
 }
 
 }  // namespace Falcata

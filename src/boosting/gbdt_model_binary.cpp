@@ -567,14 +567,21 @@ std::string GBDT::SaveModelToBinary(int start_iteration, int num_iteration,
   const int num_trees = std::max(0, num_used_model - start_model);
 
   bool has_linear = false;
+  bool any_leaf_var = false;
   bool all_leaf_var = (num_trees > 0);
   for (int i = start_model; i < num_used_model; ++i) {
     if (TreeIO::IsLinear(*models_[i])) {
       has_linear = true;
     }
-    if (!TreeIO::HasLeafVar(*models_[i])) {
+    if (TreeIO::HasLeafVar(*models_[i])) {
+      any_leaf_var = true;
+    } else {
       all_leaf_var = false;
     }
+  }
+  if (any_leaf_var && !all_leaf_var) {
+    Log::Fatal("FALB does not support saving mixed models where only some trees carry PGBM leaf_var "
+               "metadata; save a homogeneous iteration range or use text format.");
   }
   const bool has_leaf_var = all_leaf_var;
 
@@ -599,6 +606,17 @@ std::string GBDT::SaveModelToBinary(int start_iteration, int num_iteration,
   // would produce. (Passing num_iteration = 0 instead would embed the WHOLE
   // model -- <= 0 is "to the end", not "none".)
   std::string meta = SaveModelToString(total_iteration, 0, feature_importance_type);
+  if (start_model > 0) {
+    const std::string iv_key = "\npgbm_init_var=";
+    const size_t pos = meta.find(iv_key);
+    if (pos != std::string::npos) {
+      const size_t val_start = pos + iv_key.size();
+      const size_t val_end = meta.find('\n', val_start);
+      if (val_end != std::string::npos) {
+        meta.replace(val_start, val_end - val_start, "0");
+      }
+    }
+  }
 
   // ---- per-array sizing ----
   // Everything here scans exactly the nodes the tree HAS: a Tree's vectors may
@@ -1487,7 +1505,15 @@ bool GBDT::LoadModelFromBinary(const char* buffer, size_t len) {
   ByteReader dg_r = has_diag ? section_reader(kSecDiagnostics) : ByteReader(nullptr, 0);
   ByteReader lvar_r = has_leaf_var ? section_reader(kSecLeafVar) : ByteReader(nullptr, 0);
   if (has_leaf_var) {
+    const auto lvar_it = sec.find(kSecLeafVar);
+    if (lvar_it == sec.end() || lvar_it->second.dtype != kDTypeF64) {
+      Log::Fatal("FALB: corrupt model -- kSecLeafVar must have dtype kDTypeF64");
+    }
     lvar_r.Require(0, total_leaves, sizeof(double), "leaf_var");
+    if (lvar_r.size() != total_leaves * sizeof(double)) {
+      Log::Fatal("FALB: corrupt model -- kSecLeafVar byte length %zu != expected %zu",
+                 lvar_r.size(), total_leaves * sizeof(double));
+    }
   }
 
   models_.resize(static_cast<size_t>(num_trees));

@@ -2641,12 +2641,21 @@ Tree::Tree(const char* str, size_t* used_len) {
     } else {
       leaf_weight_.resize(num_leaves_, 0.0);
     }
-    if (key_vals.count("leaf_var") && !key_vals["leaf_var"].empty()) {
-      leaf_var_ = CommonC::StringToArray<double>(key_vals["leaf_var"], num_leaves_);
+    if (key_vals.count("leaf_var")) {
+      const auto tokens = Common::Split(key_vals["leaf_var"].c_str(), ' ');
+      if (static_cast<int>(tokens.size()) != num_leaves_) {
+        Log::Fatal("Tree model string format error: leaf_var expected %d entries, got %zu",
+                   num_leaves_, tokens.size());
+      }
+      leaf_var_.resize(static_cast<size_t>(num_leaves_));
       for (int l = 0; l < num_leaves_; ++l) {
-        if (!std::isfinite(leaf_var_[static_cast<size_t>(l)]) || leaf_var_[static_cast<size_t>(l)] < 0.0) {
-          Log::Fatal("Tree model string format error: invalid leaf_var[%d]=%g", l, leaf_var_[static_cast<size_t>(l)]);
+        char* end = nullptr;
+        const double val = std::strtod(tokens[static_cast<size_t>(l)].c_str(), &end);
+        if (end == tokens[static_cast<size_t>(l)].c_str() || *end != '\0' || !std::isfinite(val) || val < 0.0) {
+          Log::Fatal("Tree model string format error: invalid leaf_var[%d]=%s",
+                     l, tokens[static_cast<size_t>(l)].c_str());
         }
+        leaf_var_[static_cast<size_t>(l)] = val;
       }
     }
     return;
@@ -2706,12 +2715,21 @@ Tree::Tree(const char* str, size_t* used_len) {
     leaf_weight_.resize(num_leaves_);
   }
 
-  if (key_vals.count("leaf_var") && !key_vals["leaf_var"].empty()) {
-    leaf_var_ = CommonC::StringToArray<double>(key_vals["leaf_var"], num_leaves_);
+  if (key_vals.count("leaf_var")) {
+    const auto tokens = Common::Split(key_vals["leaf_var"].c_str(), ' ');
+    if (static_cast<int>(tokens.size()) != num_leaves_) {
+      Log::Fatal("Tree model string format error: leaf_var expected %d entries, got %zu",
+                 num_leaves_, tokens.size());
+    }
+    leaf_var_.resize(static_cast<size_t>(num_leaves_));
     for (int l = 0; l < num_leaves_; ++l) {
-      if (!std::isfinite(leaf_var_[static_cast<size_t>(l)]) || leaf_var_[static_cast<size_t>(l)] < 0.0) {
-        Log::Fatal("Tree model string format error: invalid leaf_var[%d]=%g", l, leaf_var_[static_cast<size_t>(l)]);
+      char* end = nullptr;
+      const double val = std::strtod(tokens[static_cast<size_t>(l)].c_str(), &end);
+      if (end == tokens[static_cast<size_t>(l)].c_str() || *end != '\0' || !std::isfinite(val) || val < 0.0) {
+        Log::Fatal("Tree model string format error: invalid leaf_var[%d]=%s",
+                   l, tokens[static_cast<size_t>(l)].c_str());
       }
+      leaf_var_[static_cast<size_t>(l)] = val;
     }
   }
 

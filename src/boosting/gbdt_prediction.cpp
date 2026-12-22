@@ -1764,7 +1764,7 @@ bool GBDT::HasPGBMLeafVariance(int start_iteration, int num_iteration) const {
 
 void GBDT::PackPGBMLeafTables(int start_iteration,
                               int num_iteration,
-                              std::vector<int32_t>* out_leaf_offsets,
+                              std::vector<int64_t>* out_leaf_offsets,
                               std::vector<double>* out_leaf_values,
                               std::vector<double>* out_leaf_vars) const {
   FlushLazyShrinkage();
@@ -1785,7 +1785,7 @@ void GBDT::PackPGBMLeafTables(int start_iteration,
                  range.start_iteration + i);
     }
     total_leaves += static_cast<size_t>(tree->num_leaves());
-    (*out_leaf_offsets)[static_cast<size_t>(i) + 1] = static_cast<int32_t>(total_leaves);
+    (*out_leaf_offsets)[static_cast<size_t>(i) + 1] = static_cast<int64_t>(total_leaves);
   }
   out_leaf_values->resize(total_leaves);
   out_leaf_vars->resize(total_leaves);
@@ -1801,6 +1801,34 @@ void GBDT::PackPGBMLeafTables(int start_iteration,
   }
 }
 
+void GBDT::PredictPGBMRowUnchecked(const double* features,
+                                   const PredictRange& range,
+                                   double tree_correlation,
+                                   double init_var,
+                                   bool raw_score,
+                                   double* out_mean,
+                                   double* out_var) const {
+  const int end_iter = range.start_iteration + range.num_iteration;
+  double mu = 0.0;
+  double var = (init_var >= 0.0) ? init_var : ((range.start_iteration == 0) ? pgbm_init_var_ : 0.0);
+  for (int t = range.start_iteration; t < end_iter; ++t) {
+    const Tree* tree = models_[static_cast<size_t>(t)].get();
+    const int leaf = tree->PredictLeafIndex(features);
+    mu += tree->LeafOutput(leaf);
+    var = PropagatePGBMVarianceStep(var, tree->LeafVar(leaf), tree_correlation);
+  }
+  if (!raw_score && objective_function_ != nullptr) {
+    const OutputConversion conv = DescribeOutputConversion(range);
+    if (conv.kind == OutputConversion::kHostOnly) {
+      Log::Fatal("PGBM prediction with raw_score=false is not supported for custom or host-only output transforms; "
+                 "pass raw_score=true.");
+    }
+    ApplyPGBMOutputConversion(conv, &mu, &var);
+  }
+  *out_mean = mu;
+  *out_var = var;
+}
+
 void GBDT::PredictPGBMRow(const double* features,
                           int start_iteration,
                           int num_iteration,
@@ -1809,32 +1837,22 @@ void GBDT::PredictPGBMRow(const double* features,
                           bool raw_score,
                           double* out_mean,
                           double* out_var) const {
+  FlushLazyShrinkage();
   const PredictRange range = ResolvePredictRange(start_iteration, num_iteration, false);
-  const int end_iter = range.start_iteration + range.num_iteration;
-  double mu = 0.0;
-  double var = (init_var >= 0.0) ? init_var : ((range.start_iteration == 0) ? pgbm_init_var_ : 0.0);
-  for (int t = range.start_iteration; t < end_iter; ++t) {
-    const Tree* tree = models_[static_cast<size_t>(t)].get();
-    const int leaf = tree->PredictLeafIndex(features);
-    mu += tree->LeafOutput(leaf);
-    const double lv = tree->LeafVar(leaf);
-    if (lv > 0.0) {
-      const double next_v = var + lv - 2.0 * tree_correlation * std::sqrt(var * lv);
-      var = (next_v > 0.0 && std::isfinite(next_v)) ? next_v : 0.0;
-    }
+  if (num_tree_per_iteration_ != 1 || num_class_ != 1 || vector_leaf_mode_) {
+    Log::Fatal("PGBM leaf variance prediction is only supported for single-output scalar-leaf models.");
   }
-  if (!raw_score && objective_function_ != nullptr) {
-    const OutputConversion conv = DescribeOutputConversion(range);
-    if (conv.kind == OutputConversion::kHostOnly) {
-      double conv_mu = mu;
-      objective_function_->ConvertOutput(&mu, &conv_mu);
-      mu = conv_mu;
-    } else {
-      ApplyPGBMOutputConversion(conv, &mu, &var);
-    }
+  if (!HasPGBMLeafVariance(range.start_iteration, range.num_iteration)) {
+    Log::Fatal("Model trees in [%d, %d) do not carry PGBM leaf variances; train with pgbm_leaf_variance=true.",
+               range.start_iteration, range.start_iteration + range.num_iteration);
   }
-  *out_mean = mu;
-  *out_var = var;
+  if (!std::isfinite(tree_correlation) || tree_correlation < -1.0 || tree_correlation > 0.5) {
+    Log::Fatal("PredictPGBMRow: tree_correlation must be finite and in [-1.0, 0.5] (got %g).", tree_correlation);
+  }
+  if (std::isnan(init_var) || (init_var >= 0.0 && !std::isfinite(init_var))) {
+    Log::Fatal("PredictPGBMRow: init_var must be finite (got %g).", init_var);
+  }
+  PredictPGBMRowUnchecked(features, range, tree_correlation, init_var, raw_score, out_mean, out_var);
 }
 
 }  // namespace Falcata

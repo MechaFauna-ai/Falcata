@@ -488,6 +488,9 @@ void Booster::ResetConfig(const char* parameters) {
     }
 
     boosting_->ResetConfig(&config_);
+    if (param.count("pgbm_tree_correlation") > 0 || param.count("tree_correlation") > 0) {
+      boosting_->SetPGBMTreeCorrelation(config_.pgbm_tree_correlation);
+    }
   } catch (...) {
     config_ = previous_config;
     OMP_SET_NUM_THREADS(config_.num_threads);

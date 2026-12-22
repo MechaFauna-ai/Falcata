@@ -1521,6 +1521,20 @@ void Config::CheckParamConflict(const std::unordered_map<std::string, std::strin
       Log::Fatal("pgbm_leaf_variance=true is only supported for single-output objectives (got objective=%s, num_class=%d).",
                  objective.c_str(), num_class);
     }
+    if (objective == std::string("regression_l1") || objective == std::string("quantile") ||
+        objective == std::string("mape")) {
+      Log::Fatal("pgbm_leaf_variance=true is not supported for renewed-leaf objectives (%s) whose leaf outputs "
+                 "replace Newton steps with residual quantiles.",
+                 objective.c_str());
+    }
+    if (data_sample_strategy != std::string("bagging")) {
+      Log::Fatal("pgbm_leaf_variance=true is not supported with data_sample_strategy=%s (in-place gradient "
+                 "reweighting biases second moments; use bagging).",
+                 data_sample_strategy.c_str());
+    }
+    if (langevin) {
+      Log::Fatal("pgbm_leaf_variance=true is not supported with langevin=true (gradient noise inflates leaf variances).");
+    }
     if (tree_mode == std::string("vector_leaf")) {
       Log::Fatal("pgbm_leaf_variance=true is not supported with tree_mode=vector_leaf.");
     }

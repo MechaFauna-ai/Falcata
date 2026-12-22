@@ -8400,6 +8400,8 @@ class Booster:
 
         if mat.ndim != 2:
             raise ValueError(f"Expected 2D input for PGBM prediction/calibration, got {mat.ndim}D array")
+        if mat.shape[0] > 2_147_483_647 or mat.shape[1] > 2_147_483_647:
+            raise ValueError(f"Matrix shape {mat.shape} exceeds int32 C API limit")
 
         if device == "cpu":
             chosen = "cpu"
@@ -8547,9 +8549,9 @@ class Booster:
         num_iteration : int or None, optional (default=None)
             Number of iterations to evaluate.
         tree_correlation : float or None, optional (default=None)
-            Cross-tree correlation in ``[0.0, 0.5]`` (None uses model default).
+            Cross-tree correlation in ``[-1.0, 0.5]`` (None uses model default).
         init_var : float or None, optional (default=None)
-            Baseline variance override ``>= 0.0`` (None uses model baseline variance).
+            Baseline variance override ``>= 0.0`` (None uses model baseline variance, default ``0.0``).
         raw_score : bool, optional (default=False)
             If True, compute intervals in raw-score space.
         validate_features : bool, optional (default=False)
@@ -8632,7 +8634,7 @@ class Booster:
         Returns
         -------
         tree_correlation : float
-            Calibrated ``tree_correlation`` in ``[0.0, 0.5]``.
+            Calibrated ``tree_correlation`` in ``[-1.0, 0.5]``.
         best_nll : float
             Achieved validation Gaussian NLL at the calibrated correlation.
         """
@@ -8683,16 +8685,13 @@ class Booster:
                 iv_ptr,
                 ctypes.c_int(1 if raw_score else 0),
                 ctypes.c_int(1 if use_cuda else 0),
+                ctypes.c_int(1 if update_booster else 0),
                 param_str,
                 ctypes.byref(out_corr),
                 ctypes.byref(out_nll),
             )
         )
-        best_corr = float(out_corr.value)
-        best_nll = float(out_nll.value)
-        if update_booster:
-            self.reset_parameter({"pgbm_tree_correlation": best_corr})
-        return best_corr, best_nll
+        return float(out_corr.value), float(out_nll.value)
 
     def refit(
         self,

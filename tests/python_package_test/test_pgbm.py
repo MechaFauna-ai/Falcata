@@ -1,3 +1,4 @@
+import ctypes
 import math
 import os
 import tempfile
@@ -77,6 +78,67 @@ def test_pgbm_exact_analytical_oracle_single_tree(device):
 
     # High-noise leaf must have dramatically larger variance than low-noise leaf.
     assert np.mean(var[x > 0]) > 20.0 * np.mean(var[x < 0])
+
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_pgbm_weighted_oracle_and_zero_weight_invariance(device):
+    """Exact reliability-weighted Eq. 14 oracle on CPU & CUDA, invariant to zero-weight rows."""
+    rng = np.random.RandomState(404)
+    n = 160
+    x = np.concatenate([rng.uniform(-2.0, -0.5, size=n // 2), rng.uniform(0.5, 2.0, size=n // 2)])
+    X = x.reshape(-1, 1)
+    y = np.concatenate(
+        [
+            -1.0 + rng.normal(0.0, 0.3, size=n // 2),
+            1.0 + rng.normal(0.0, 1.8, size=n // 2),
+        ]
+    )
+    w = rng.uniform(0.2, 3.0, size=n)
+    lr = 0.2
+    lam = 1.5
+    params = {
+        "objective": "regression",
+        "device_type": device,
+        "quant_mode": "none",
+        "pgbm_leaf_variance": True,
+        "pgbm_tree_correlation": 0.0,
+        "boost_from_average": False,
+        "num_leaves": 2,
+        "min_data_in_leaf": 10,
+        "learning_rate": lr,
+        "lambda_l2": lam,
+        "verbose": -1,
+        "seed": 7,
+    }
+    bst = flc.train(params, flc.Dataset(X, label=y, weight=w), num_boost_round=1)
+    leaf_idx = bst.predict(X, pred_leaf=True).ravel()
+    mean, var = bst.predict_pgbm(X, tree_correlation=0.0, init_var=0.0, device=device)
+
+    for leaf_id in np.unique(leaf_idx):
+        mask = leaf_idx == leaf_id
+        wi = w[mask]
+        g = -wi * y[mask]
+        h = wi.copy()
+        sw = float(np.sum(wi))
+        sw2 = float(np.sum(wi**2))
+        mu_g = float(np.sum(g)) / sw
+        mu_h = float(np.sum(h)) / sw
+        h_hat = mu_h + lam / sw
+        r = mu_g / h_hat
+        dg = g / wi - mu_g
+        dh = h / wi - mu_h
+        sum_sq = float(np.sum(wi * ((dg - r * dh) ** 2)))
+        expected_var = (lr**2) * sum_sq / ((sw - sw2 / sw) * (h_hat**2))
+        np.testing.assert_allclose(var[mask], expected_var, rtol=1e-5, atol=1e-6)
+
+    # Appending zero-weight rows must leave leaf variance unchanged.
+    X_pad = np.vstack([X, np.array([[-1.0], [1.0]] * 20)])
+    y_pad = np.concatenate([y, np.zeros(40)])
+    w_pad = np.concatenate([w, np.zeros(40)])
+    bst_pad = flc.train(params, flc.Dataset(X_pad, label=y_pad, weight=w_pad), num_boost_round=1)
+    mean_p, var_p = bst_pad.predict_pgbm(X, tree_correlation=0.0, init_var=0.0, device=device)
+    np.testing.assert_allclose(mean_p, mean, rtol=1e-5, atol=1e-6)
+    np.testing.assert_allclose(var_p, var, rtol=1e-5, atol=1e-6)
 
 
 @pytest.mark.parametrize("device", DEVICES)
@@ -206,10 +268,11 @@ def test_pgbm_serialization_text_and_falb_and_clone(device):
 @pytest.mark.parametrize("device", DEVICES)
 def test_pgbm_calibrate_and_intervals_and_conformal(device):
     """Calibration improves/matches NLL, updates booster default, and intervals cover targets."""
-    X, y = _make_heteroscedastic_regression(n=1200, p=6, seed=101)
+    X, y = _make_heteroscedastic_regression(n=1500, p=6, seed=101)
     X_tr, y_tr = X[:600], y[:600]
-    X_cal, y_cal = X[600:900], y[600:900]
-    X_te, y_te = X[900:], y[900:]
+    X_val, y_val = X[600:900], y[600:900]
+    X_cal, y_cal = X[900:1200], y[900:1200]
+    X_te, y_te = X[1200:], y[1200:]
 
     params = {
         "objective": "regression",
@@ -224,23 +287,23 @@ def test_pgbm_calibrate_and_intervals_and_conformal(device):
     }
     bst = flc.train(params, flc.Dataset(X_tr, label=y_tr), num_boost_round=50)
 
-    mu_before, var_before = bst.predict_pgbm(X_cal, tree_correlation=0.0, device=device)
-    nll_zero = _gaussian_nll(y_cal, mu_before, var_before)
+    mu_before, var_before = bst.predict_pgbm(X_val, tree_correlation=0.0, device=device)
+    nll_zero = _gaussian_nll(y_val, mu_before, var_before)
 
-    rho, best_nll = bst.calibrate_pgbm(X_cal, y_cal, device=device, update_booster=True)
+    rho, best_nll = bst.calibrate_pgbm(X_val, y_val, device=device, update_booster=True)
     assert -1.0 <= rho <= 0.5
     assert best_nll <= nll_zero + 1e-9
 
     # Subsequent predict_pgbm without tree_correlation uses calibrated rho
-    mu_def, var_def = bst.predict_pgbm(X_cal, device=device)
-    mu_exp, var_exp = bst.predict_pgbm(X_cal, tree_correlation=rho, device=device)
+    mu_def, var_def = bst.predict_pgbm(X_val, device=device)
+    mu_exp, var_exp = bst.predict_pgbm(X_val, tree_correlation=rho, device=device)
     np.testing.assert_allclose(mu_def, mu_exp, rtol=1e-12, atol=1e-12)
     np.testing.assert_allclose(var_def, var_exp, rtol=1e-12, atol=1e-12)
-    assert math.isclose(_gaussian_nll(y_cal, mu_def, var_def), best_nll, rel_tol=1e-9, abs_tol=1e-9)
+    assert math.isclose(_gaussian_nll(y_val, mu_def, var_def), best_nll, rel_tol=1e-9, abs_tol=1e-9)
 
     # Weighted calibration works
-    w = np.linspace(0.5, 2.0, X_cal.shape[0])
-    rho_w, nll_w = bst.calibrate_pgbm(X_cal, y_cal, sample_weight=w, device=device, update_booster=False)
+    w = np.linspace(0.5, 2.0, X_val.shape[0])
+    rho_w, nll_w = bst.calibrate_pgbm(X_val, y_val, sample_weight=w, device=device, update_booster=False)
     assert -1.0 <= rho_w <= 0.5
     assert math.isfinite(nll_w)
 
@@ -252,7 +315,7 @@ def test_pgbm_calibrate_and_intervals_and_conformal(device):
     cov = float(np.mean((y_te >= lo_te) & (y_te <= hi_te)))
     assert 0.70 <= cov <= 1.0
 
-    # Pairing with normalized ConformalRegressor gives exact finite-sample distribution-free calibration
+    # Separate held-out conformal split (X_cal, y_cal) preserves split-conformal exchangeability
     _, var_cal = bst.predict_pgbm(X_cal, device=device)
     _, var_te = bst.predict_pgbm(X_te, device=device)
     cr = flc.ConformalRegressor(bst, method="normalized").calibrate(
@@ -315,7 +378,7 @@ def test_pgbm_objectives_poisson_binary_reg_sqrt(device):
     np.testing.assert_allclose(mu_b, prob, rtol=1e-10, atol=1e-10)
     np.testing.assert_allclose(var_b, (prob * (1.0 - prob)) ** 2 * var_b_raw, rtol=1e-10, atol=1e-10)
 
-    # reg_sqrt
+    # reg_sqrt: exact signed-square Gaussian moments for Y = sign(Z) * Z^2
     bst_s = flc.train(
         {
             "objective": "regression",
@@ -332,10 +395,22 @@ def test_pgbm_objectives_poisson_binary_reg_sqrt(device):
     )
     mu_s_raw, var_s_raw = bst_s.predict_pgbm(X, raw_score=True, device=device)
     mu_s, var_s = bst_s.predict_pgbm(X, raw_score=False, device=device)
-    expected_mu_s = np.where(mu_s_raw >= 0.0, mu_s_raw**2, -(mu_s_raw**2))
-    expected_var_s = 4.0 * (mu_s_raw**2) * var_s_raw + 2.0 * (var_s_raw**2)
+    s_raw = np.sqrt(np.maximum(var_s_raw, 1e-30))
+    u = mu_s_raw / s_raw
+    erf_u = np.vectorize(math.erf)(u / math.sqrt(2.0))
+    phi_u = np.exp(-0.5 * u * u) / math.sqrt(2.0 * math.pi)
+    expected_mu_s = (mu_s_raw**2 + var_s_raw) * erf_u + 2.0 * mu_s_raw * s_raw * phi_u
+    expected_ez2 = mu_s_raw**4 + 6.0 * (mu_s_raw**2) * var_s_raw + 3.0 * (var_s_raw**2)
+    expected_var_s = np.maximum(0.0, expected_ez2 - expected_mu_s**2)
     np.testing.assert_allclose(mu_s, expected_mu_s, rtol=1e-10, atol=1e-10)
     np.testing.assert_allclose(var_s, expected_var_s, rtol=1e-10, atol=1e-10)
+
+    # Overflow safety: extreme init_var must never collapse to 0
+    mu_big, var_big = bst_p.predict_pgbm(X[:5], init_var=400.0, raw_score=False, device=device)
+    assert np.all(np.isfinite(mu_big))
+    assert np.all(var_big > 1e100)
+    _, var_huge = bst_s.predict_pgbm(X[:5], init_var=1e308, tree_correlation=0.0, raw_score=True, device=device)
+    assert np.all(var_huge >= 1e307)
 
 
 @pytest.mark.parametrize("device", DEVICES)
@@ -409,6 +484,12 @@ def test_pgbm_validation_guards():
         {"objective": "regression", "pgbm_leaf_variance": True, "post_prune_gamma": 0.5},
         {"objective": "regression", "pgbm_leaf_variance": True, "honest": True},
         {"objective": "regression", "pgbm_leaf_variance": True, "trees_per_gradient": 2},
+        {"objective": "regression_l1", "pgbm_leaf_variance": True},
+        {"objective": "quantile", "pgbm_leaf_variance": True},
+        {"objective": "mape", "pgbm_leaf_variance": True},
+        {"objective": "regression", "pgbm_leaf_variance": True, "data_sample_strategy": "goss"},
+        {"objective": "regression", "pgbm_leaf_variance": True, "data_sample_strategy": "mvs"},
+        {"objective": "regression", "pgbm_leaf_variance": True, "langevin": True},
     ]
     for cfg in bad_configs:
         cfg = dict(cfg, device_type="cpu", verbose=-1)
@@ -427,6 +508,90 @@ def test_pgbm_validation_guards():
     with pytest.raises(flc.basic.FalcataError, match="pgbm_leaf_variance"):
         plain.calibrate_pgbm(X, y)
 
+    # Loaded model calibration preserves parameters and unrelated reset_parameter preserves correlation
+    y_bin = (y > np.median(y)).astype(np.float64)
+    bst_b = flc.train(
+        {
+            "objective": "binary",
+            "pgbm_leaf_variance": True,
+            "pgbm_tree_correlation": 0.12,
+            "num_leaves": 5,
+            "device_type": "cpu",
+            "verbose": -1,
+        },
+        flc.Dataset(X, label=y_bin),
+        num_boost_round=6,
+    )
+    loaded = flc.Booster(model_str=bst_b.model_to_string())
+    rho_cal, _ = loaded.calibrate_pgbm(X, y_bin, update_booster=True)
+    resaved_after_cal = loaded.model_to_string()
+    assert "[objective: binary]" in resaved_after_cal
+    assert "[num_leaves: 5]" in resaved_after_cal
+    assert "[pgbm_leaf_variance: 1]" in resaved_after_cal
+    loaded.reset_parameter({"num_threads": 2})
+    reloaded = flc.Booster(model_str=loaded.model_to_string())
+    _, v_cal = reloaded.predict_pgbm(X)
+    _, v_exp = reloaded.predict_pgbm(X, tree_correlation=rho_cal)
+    np.testing.assert_allclose(v_cal, v_exp, rtol=1e-12, atol=1e-12)
+
+    # Flat 1-tree objective preserves default correlation instead of snapping to -1.0
+    bst_one = flc.train(
+        {
+            "objective": "regression",
+            "pgbm_leaf_variance": True,
+            "pgbm_tree_correlation": 0.07,
+            "num_leaves": 4,
+            "device_type": "cpu",
+            "verbose": -1,
+        },
+        flc.Dataset(X, label=y),
+        num_boost_round=1,
+    )
+    rho_one, _ = bst_one.calibrate_pgbm(X, y, update_booster=False)
+    assert math.isclose(rho_one, 0.07, rel_tol=1e-12, abs_tol=1e-12)
+
+    # Corrupt text metadata is rejected strictly
+    base_txt = bst_one.model_to_string()
+    for old_sub, bad_sub in [
+        ("pgbm_init_var=0", "pgbm_init_var=0.1no"),
+        ("pgbm_init_var=0", "pgbm_init_var=inf"),
+        ("pgbm_tree_correlation=0.07", "pgbm_tree_correlation=1e"),
+    ]:
+        assert old_sub in base_txt
+        corrupt = base_txt.replace(old_sub, bad_sub, 1)
+        with pytest.raises(flc.basic.FalcataError, match="Model format error"):
+            flc.Booster(model_str=corrupt)
+
+    # Mixed model FALB save is explicitly rejected
+    mixed_cont = flc.train(
+        {"objective": "regression", "pgbm_leaf_variance": True, "device_type": "cpu", "verbose": -1},
+        flc.Dataset(X, label=y),
+        num_boost_round=2,
+        init_model=plain,
+    )
+    with pytest.raises(flc.basic.FalcataError, match="mixed models"):
+        mixed_cont.model_to_binary()
+
+    # Batched CV auto-routing falls back cleanly so all fold boosters carry PGBM leaf_var
+    cv_res = flc.cv(
+        {
+            "objective": "regression",
+            "pgbm_leaf_variance": True,
+            "num_leaves": 7,
+            "device_type": "cuda" if CUDA_ENABLED else "cpu",
+            "verbose": -1,
+        },
+        flc.Dataset(X, label=y),
+        num_boost_round=4,
+        nfold=3,
+        stratified=False,
+        return_cvbooster=True,
+    )
+    for fold_bst in cv_res["cvbooster"].boosters:
+        m_f, v_f = fold_bst.predict_pgbm(X[:10])
+        assert m_f.shape == (10,)
+        assert np.all(v_f >= 0.0)
+
     # Cannot toggle pgbm_leaf_variance mid-training via reset_parameter
     dtrain = flc.Dataset(X, label=y, free_raw_data=False)
     bst = flc.Booster(
@@ -436,6 +601,52 @@ def test_pgbm_validation_guards():
     bst.update()
     with pytest.raises(flc.basic.FalcataError, match="pgbm_leaf_variance"):
         bst.reset_parameter({"pgbm_leaf_variance": False})
+
+    # Direct C API null handle / null data checks
+    out_len = ctypes.c_int64(0)
+    out_buf = np.empty(4, dtype=np.float64)
+    assert (
+        flc.basic._LIB.FLC_BoosterPredictPGBMForMat(
+            None,
+            X.ctypes.data_as(ctypes.c_void_p),
+            flc.basic._C_API_DTYPE_FLOAT64,
+            ctypes.c_int32(2),
+            ctypes.c_int32(4),
+            ctypes.c_int(1),
+            ctypes.c_int(0),
+            ctypes.c_int(-1),
+            None,
+            None,
+            ctypes.c_int(0),
+            ctypes.c_int(0),
+            flc.basic._EMPTY_C_STR,
+            ctypes.c_int64(4),
+            ctypes.byref(out_len),
+            out_buf.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+        )
+        == -1
+    )
+    assert (
+        flc.basic._LIB.FLC_BoosterPredictPGBMForMat(
+            bst._handle,
+            None,
+            flc.basic._C_API_DTYPE_FLOAT64,
+            ctypes.c_int32(2),
+            ctypes.c_int32(4),
+            ctypes.c_int(1),
+            ctypes.c_int(0),
+            ctypes.c_int(-1),
+            None,
+            None,
+            ctypes.c_int(0),
+            ctypes.c_int(0),
+            flc.basic._EMPTY_C_STR,
+            ctypes.c_int64(4),
+            ctypes.byref(out_len),
+            out_buf.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+        )
+        == -1
+    )
 
     # Invalid alpha / tree_correlation / init_var / non-finite label
     with pytest.raises(ValueError, match="tree_correlation"):

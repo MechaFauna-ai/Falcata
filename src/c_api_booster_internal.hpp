@@ -216,8 +216,8 @@ class Booster {
   void CalibratePGBM(const void* data, int data_type, int32_t nrow, int32_t ncol,
                      int is_row_major, const double* label, const double* weight,
                      int start_iteration, int num_iteration, const double* init_var,
-                     bool raw_score, bool use_cuda, const Config& config,
-                     double* out_tree_correlation, double* out_best_nll) const;
+                     bool raw_score, bool use_cuda, bool update_booster, const Config& config,
+                     double* out_tree_correlation, double* out_best_nll);
 
   void PredictDenseRows(int start_iteration, int num_iteration, int predict_type,
                         const void** data, int data_type, int32_t nrow, int32_t ncol,

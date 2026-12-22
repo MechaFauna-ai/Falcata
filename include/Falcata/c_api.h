@@ -3693,6 +3693,7 @@ FALCATA_C_EXPORT int FLC_BoosterPredictPGBMForMat(BoosterHandle handle,
  * \param init_var Optional pointer to initial variance override ``>= 0.0`` (nullptr uses model baseline variance, default 0.0)
  * \param raw_score Non-zero to calibrate against raw-space ``(mean, variance)``
  * \param use_cuda Non-zero to collect leaves / score on GPU via ``CUDAPredictor``
+ * \param update_booster Non-zero to persist the calibrated correlation on the booster without altering other config parameters
  * \param parameter Optional prediction parameter string (e.g. ``num_threads``, ``gpu_device_id``)
  * \param[out] out_tree_correlation Optimal calibrated ``tree_correlation`` in ``[-1.0, 0.5]`` (must be non-null)
  * \param[out] out_best_nll Achieved validation Gaussian NLL at the calibrated correlation (optional, may be nullptr)
@@ -3711,6 +3712,7 @@ FALCATA_C_EXPORT int FLC_BoosterCalibratePGBM(BoosterHandle handle,
                                               const double* init_var,
                                               int raw_score,
                                               int use_cuda,
+                                              int update_booster,
                                               const char* parameter,
                                               double* out_tree_correlation,
                                               double* out_best_nll);

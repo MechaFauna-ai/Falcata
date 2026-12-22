@@ -570,11 +570,16 @@ class FALCATA_EXPORT Boosting {
     return conv;
   }
 
-  /*! \brief Stored PGBM initial variance V_0 (0.0 when unset or non-identity link). */
+  /*! \brief Stored PGBM initial variance V_0 (0.0 when unset). */
   virtual double PGBMInitVar() const { return 0.0; }
 
-  /*! \brief Default PGBM tree_correlation from training config (0.03 if unavailable). */
+  /*! \brief Default PGBM tree_correlation persisted on the model (0.03 if unavailable). */
   virtual double DefaultPGBMTreeCorrelation() const { return 0.03; }
+
+  /*! \brief Update the model's persisted PGBM tree_correlation without mutating training config. */
+  virtual void SetPGBMTreeCorrelation(double /*corr*/) {
+    Log::Fatal("SetPGBMTreeCorrelation is not supported for this boosting model.");
+  }
 
   /*! \brief Whether all trees in [start_iteration, start_iteration + num_iteration) carry PGBM leaf_var_. */
   virtual bool HasPGBMLeafVariance(int /*start_iteration*/, int /*num_iteration*/) const { return false; }
@@ -582,27 +587,63 @@ class FALCATA_EXPORT Boosting {
   /*! \brief Pack flattened leaf_offsets[M+1], leaf_values[total_leaves], leaf_vars[total_leaves] for PGBM range. */
   virtual void PackPGBMLeafTables(int /*start_iteration*/,
                                   int /*num_iteration*/,
-                                  std::vector<int32_t>* /*out_leaf_offsets*/,
+                                  std::vector<int64_t>* /*out_leaf_offsets*/,
                                   std::vector<double>* /*out_leaf_values*/,
                                   std::vector<double>* /*out_leaf_vars*/) const {
     Log::Fatal("PackPGBMLeafTables is not supported for this boosting model.");
   }
 
+  /*! \brief Overflow-safe single-tree PGBM variance propagation step (Eq. 16). */
+  static inline double PropagatePGBMVarianceStep(double var, double lv, double tree_correlation) {
+    if (!(lv > 0.0)) {
+      return var;
+    }
+    double next_v;
+    if (tree_correlation == 0.0) {
+      next_v = var + lv;
+    } else {
+      const double cross = 2.0 * tree_correlation * (std::sqrt(var) * std::sqrt(lv));
+      next_v = var + lv - cross;
+    }
+    if (std::isnan(next_v) || next_v <= 0.0) {
+      return 0.0;
+    }
+    if (!std::isfinite(next_v)) {
+      return std::numeric_limits<double>::max();
+    }
+    return next_v;
+  }
+
   /*! \brief Apply objective output conversion to PGBM (mean, var) in place (for device-known transforms). */
   static inline void ApplyPGBMOutputConversion(const OutputConversion& conv, double* io_mu, double* io_var) {
-    const double v = (*io_var > 0.0 && std::isfinite(*io_var)) ? *io_var : 0.0;
+    const double kMaxDbl = std::numeric_limits<double>::max();
+    double v = 0.0;
+    if (*io_var > 0.0) {
+      v = std::isfinite(*io_var) ? *io_var : kMaxDbl;
+    }
     switch (conv.kind) {
       case OutputConversion::kNone:
         *io_var = v;
         break;
       case OutputConversion::kExp: {
-        // Exact LogNormal moments for Y = exp(Z), Z ~ Normal(mu, var).
-        const double clamped_v = std::min(v, 700.0);
+        // Exact LogNormal moments for Y = exp(Z), Z ~ Normal(mu, var), evaluated in log space to avoid spurious 0.
         const double m = *io_mu;
-        const double mean_y = std::exp(std::min(700.0, m + 0.5 * clamped_v));
-        const double var_y = std::expm1(clamped_v) * std::exp(std::min(700.0, 2.0 * m + clamped_v));
-        *io_mu = mean_y;
-        *io_var = (std::isfinite(var_y) && var_y >= 0.0) ? var_y : 0.0;
+        const double log_mean = m + 0.5 * v;
+        const double mean_y = (log_mean > 709.0) ? kMaxDbl : std::exp(log_mean);
+        double var_y = 0.0;
+        if (v > 0.0) {
+          const double log_expm1_v = (v > 700.0) ? v : std::log(std::expm1(v));
+          const double log_var = log_expm1_v + 2.0 * m + v;
+          if (std::isnan(log_var)) {
+            var_y = 0.0;
+          } else if (log_var > 709.0) {
+            var_y = kMaxDbl;
+          } else {
+            var_y = std::exp(log_var);
+          }
+        }
+        *io_mu = std::isfinite(mean_y) ? mean_y : kMaxDbl;
+        *io_var = (var_y >= 0.0) ? (std::isfinite(var_y) ? var_y : kMaxDbl) : 0.0;
         break;
       }
       case OutputConversion::kSigmoid: {
@@ -617,14 +658,33 @@ class FALCATA_EXPORT Boosting {
         const double deriv = conv.param * p * (1.0 - p);
         const double var_p = deriv * deriv * v;
         *io_mu = p;
-        *io_var = (std::isfinite(var_p) && var_p >= 0.0) ? var_p : 0.0;
+        *io_var = (var_p >= 0.0) ? (std::isfinite(var_p) ? var_p : kMaxDbl) : 0.0;
         break;
       }
       case OutputConversion::kRegSqrt: {
+        // Exact signed-square Gaussian moments for Y = sign(Z) * Z^2, Z ~ Normal(m, v).
         const double m = *io_mu;
-        *io_mu = (m >= 0.0) ? (m * m) : (-m * m);
-        const double var_y = 4.0 * m * m * v + 2.0 * v * v;
-        *io_var = (std::isfinite(var_y) && var_y >= 0.0) ? var_y : 0.0;
+        if (!(v > 0.0)) {
+          *io_mu = (m >= 0.0) ? (m * m) : (-m * m);
+          *io_var = 0.0;
+          break;
+        }
+        constexpr double kInvSqrt2 = 0.70710678118654752440;
+        constexpr double kInvSqrt2Pi = 0.39894228040143267794;
+        const double s = std::sqrt(v);
+        const double u = m / s;
+        const double erf_val = std::erf(u * kInvSqrt2);
+        const double phi_val = kInvSqrt2Pi * std::exp(-0.5 * u * u);
+        const double m2 = m * m;
+        const double ez = (m2 + v) * erf_val + 2.0 * m * s * phi_val;
+        const double ez2 = m2 * m2 + 6.0 * m2 * v + 3.0 * v * v;
+        const double var_y = ez2 - ez * ez;
+        *io_mu = std::isfinite(ez) ? ez : ((m >= 0.0) ? kMaxDbl : -kMaxDbl);
+        if (!std::isfinite(ez2) || (std::isfinite(var_y) == false && !std::isnan(var_y))) {
+          *io_var = kMaxDbl;
+        } else {
+          *io_var = (var_y > 0.0) ? var_y : 0.0;
+        }
         break;
       }
       case OutputConversion::kSoftplus: {
@@ -633,7 +693,7 @@ class FALCATA_EXPORT Boosting {
         const double sig = (m >= 0.0) ? (1.0 / (1.0 + std::exp(-m))) : (std::exp(m) / (1.0 + std::exp(m)));
         const double var_y = sig * sig * v;
         *io_mu = sp;
-        *io_var = (std::isfinite(var_y) && var_y >= 0.0) ? var_y : 0.0;
+        *io_var = (var_y >= 0.0) ? (std::isfinite(var_y) ? var_y : kMaxDbl) : 0.0;
         break;
       }
       default:
@@ -642,7 +702,7 @@ class FALCATA_EXPORT Boosting {
     }
   }
 
-  /*! \brief Single-row CPU PGBM (mean, variance) evaluation over [start_iteration, start_iteration + num_iteration). */
+  /*! \brief Validated single-row CPU PGBM (mean, variance) evaluation over [start_iteration, start_iteration + num_iteration). */
   virtual void PredictPGBMRow(const double* /*features*/,
                               int /*start_iteration*/,
                               int /*num_iteration*/,
@@ -652,6 +712,17 @@ class FALCATA_EXPORT Boosting {
                               double* /*out_mean*/,
                               double* /*out_var*/) const {
     Log::Fatal("PredictPGBMRow is not supported for this boosting model.");
+  }
+
+  /*! \brief Unchecked inner-loop single-row CPU PGBM evaluation (caller must have validated & flushed shrinkage). */
+  virtual void PredictPGBMRowUnchecked(const double* /*features*/,
+                                       const PredictRange& /*range*/,
+                                       double /*tree_correlation*/,
+                                       double /*init_var*/,
+                                       bool /*raw_score*/,
+                                       double* /*out_mean*/,
+                                       double* /*out_var*/) const {
+    Log::Fatal("PredictPGBMRowUnchecked is not supported for this boosting model.");
   }
 
   /*! \brief Virtual ensemble uncertainty aggregation kind for C_API_VIRTUAL_ENSEMBLE_TOTAL_UNCERTAINTY. */

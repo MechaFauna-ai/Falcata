@@ -2434,9 +2434,11 @@ void CUDAPredictor::PredictPGBM(const Boosting* boosting,
   conv.kind = Boosting::OutputConversion::kNone;
   if (!raw_score) {
     conv = boosting->DescribeOutputConversion(range);
+    if (conv.kind == Boosting::OutputConversion::kHostOnly) {
+      Log::Fatal("CUDA PGBM predictor: raw_score=false is not supported for custom or host-only output transforms; "
+                 "pass raw_score=true.");
+    }
   }
-  const bool host_convert = (!raw_score && conv.kind == Boosting::OutputConversion::kHostOnly);
-  const Boosting::OutputConversion dev_conv = host_convert ? Boosting::OutputConversion{Boosting::OutputConversion::kNone, 1.0, 0} : conv;
 
   if (req.num_row == 0) {
     return;
@@ -2447,11 +2449,7 @@ void CUDAPredictor::PredictPGBM(const Boosting* boosting,
     double mu = 0.0;
     double var = init_var;
     if (!raw_score) {
-      if (host_convert) {
-        boosting->ConvertRawToPrediction(&mu, range);
-      } else {
-        Boosting::ApplyPGBMOutputConversion(conv, &mu, &var);
-      }
+      Boosting::ApplyPGBMOutputConversion(conv, &mu, &var);
     }
     for (int64_t r = 0; r < req.num_row; ++r) {
       dst[r * 2] = mu;
@@ -2487,7 +2485,7 @@ void CUDAPredictor::PredictPGBM(const Boosting* boosting,
     Log::Fatal("CUDA PGBM predictor: host input must be C- or F-contiguous");
   }
 
-  std::vector<int32_t> h_leaf_offsets;
+  std::vector<int64_t> h_leaf_offsets;
   std::vector<double> h_leaf_values;
   std::vector<double> h_leaf_vars;
   boosting->PackPGBMLeafTables(range.start_iteration, range.num_iteration,
@@ -2519,11 +2517,11 @@ void CUDAPredictor::PredictPGBM(const Boosting* boosting,
   Scratch scratch(this, device_id);
   cudaStream_t stream = scratch.Stream(0);
 
-  CUDAVector<int32_t> d_leaf_offsets(h_leaf_offsets.size());
+  CUDAVector<int64_t> d_leaf_offsets(h_leaf_offsets.size());
   CUDAVector<double> d_leaf_values(h_leaf_values.size());
   CUDAVector<double> d_leaf_vars(h_leaf_vars.size());
   CUDASUCCESS_OR_FATAL(cudaMemcpyAsync(d_leaf_offsets.RawData(), h_leaf_offsets.data(),
-                                       h_leaf_offsets.size() * sizeof(int32_t),
+                                       h_leaf_offsets.size() * sizeof(int64_t),
                                        cudaMemcpyHostToDevice, stream));
   if (!h_leaf_values.empty()) {
     CUDASUCCESS_OR_FATAL(cudaMemcpyAsync(d_leaf_values.RawData(), h_leaf_values.data(),
@@ -2627,18 +2625,11 @@ void CUDAPredictor::PredictPGBM(const Boosting* boosting,
       RunRows(*forest, view, tree_begin, num_trees, C_API_PREDICT_LEAF_INDEX, rows, leaf_buf, stream, ctx);
     }
     LaunchPGBMPropagateKernel(leaf_buf, d_leaf_offsets.RawData(), d_leaf_values.RawData(), d_leaf_vars.RawData(),
-                              nr, num_trees, tree_correlation, init_var, dev_conv, out_buf, stream);
+                              nr, num_trees, tree_correlation, init_var, conv, out_buf, stream);
     CUDASUCCESS_OR_FATAL(cudaMemcpyAsync(dst + r0 * 2, out_buf,
                                          static_cast<size_t>(nr) * 2 * sizeof(double),
                                          cudaMemcpyDeviceToHost, stream));
     CUDASUCCESS_OR_FATAL(cudaStreamSynchronize(stream));
-    if (host_convert) {
-      double* chunk_dst = dst + r0 * 2;
-      #pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(static)
-      for (int64_t r = 0; r < nr; ++r) {
-        boosting->ConvertRawToPrediction(chunk_dst + r * 2, range);
-      }
-    }
   }
 }
 

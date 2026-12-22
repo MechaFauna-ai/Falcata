@@ -8,6 +8,7 @@
 #include "cuda_predictor.hpp"
 
 #include <algorithm>
+#include <cfloat>
 #include <cmath>
 #include <cstdint>
 
@@ -17,20 +18,54 @@ namespace {
 
 constexpr int kPGBMPredictBlockSize = 256;
 
+__device__ __forceinline__ double PropagatePGBMVarianceStepDevice(double var, double lv, double rho) {
+  if (!(lv > 0.0)) {
+    return var;
+  }
+  double next_v;
+  if (rho == 0.0) {
+    next_v = var + lv;
+  } else {
+    const double cross = 2.0 * rho * (sqrt(var) * sqrt(lv));
+    next_v = var + lv - cross;
+  }
+  if (isnan(next_v) || next_v <= 0.0) {
+    return 0.0;
+  }
+  if (!isfinite(next_v)) {
+    return DBL_MAX;
+  }
+  return next_v;
+}
+
 __device__ __forceinline__ void ApplyPGBMOutputConversionDevice(
     int conv_kind, double conv_param, double* io_mu, double* io_var) {
-  const double v = (*io_var > 0.0 && isfinite(*io_var)) ? *io_var : 0.0;
+  double v = 0.0;
+  if (*io_var > 0.0) {
+    v = isfinite(*io_var) ? *io_var : DBL_MAX;
+  }
   switch (conv_kind) {
     case Boosting::OutputConversion::kNone:
       *io_var = v;
       break;
     case Boosting::OutputConversion::kExp: {
-      const double clamped_v = fmin(v, 700.0);
       const double m = *io_mu;
-      const double mean_y = exp(fmin(700.0, m + 0.5 * clamped_v));
-      const double var_y = expm1(clamped_v) * exp(fmin(700.0, 2.0 * m + clamped_v));
-      *io_mu = mean_y;
-      *io_var = (isfinite(var_y) && var_y >= 0.0) ? var_y : 0.0;
+      const double log_mean = m + 0.5 * v;
+      const double mean_y = (log_mean > 709.0) ? DBL_MAX : exp(log_mean);
+      double var_y = 0.0;
+      if (v > 0.0) {
+        const double log_expm1_v = (v > 700.0) ? v : log(expm1(v));
+        const double log_var = log_expm1_v + 2.0 * m + v;
+        if (isnan(log_var)) {
+          var_y = 0.0;
+        } else if (log_var > 709.0) {
+          var_y = DBL_MAX;
+        } else {
+          var_y = exp(log_var);
+        }
+      }
+      *io_mu = isfinite(mean_y) ? mean_y : DBL_MAX;
+      *io_var = (var_y >= 0.0) ? (isfinite(var_y) ? var_y : DBL_MAX) : 0.0;
       break;
     }
     case Boosting::OutputConversion::kSigmoid: {
@@ -45,14 +80,32 @@ __device__ __forceinline__ void ApplyPGBMOutputConversionDevice(
       const double deriv = conv_param * p * (1.0 - p);
       const double var_p = deriv * deriv * v;
       *io_mu = p;
-      *io_var = (isfinite(var_p) && var_p >= 0.0) ? var_p : 0.0;
+      *io_var = (var_p >= 0.0) ? (isfinite(var_p) ? var_p : DBL_MAX) : 0.0;
       break;
     }
     case Boosting::OutputConversion::kRegSqrt: {
       const double m = *io_mu;
-      *io_mu = (m >= 0.0) ? (m * m) : (-m * m);
-      const double var_y = 4.0 * m * m * v + 2.0 * v * v;
-      *io_var = (isfinite(var_y) && var_y >= 0.0) ? var_y : 0.0;
+      if (!(v > 0.0)) {
+        *io_mu = (m >= 0.0) ? (m * m) : (-m * m);
+        *io_var = 0.0;
+        break;
+      }
+      constexpr double kInvSqrt2 = 0.70710678118654752440;
+      constexpr double kInvSqrt2Pi = 0.39894228040143267794;
+      const double s = sqrt(v);
+      const double u = m / s;
+      const double erf_val = erf(u * kInvSqrt2);
+      const double phi_val = kInvSqrt2Pi * exp(-0.5 * u * u);
+      const double m2 = m * m;
+      const double ez = (m2 + v) * erf_val + 2.0 * m * s * phi_val;
+      const double ez2 = m2 * m2 + 6.0 * m2 * v + 3.0 * v * v;
+      const double var_y = ez2 - ez * ez;
+      *io_mu = isfinite(ez) ? ez : ((m >= 0.0) ? DBL_MAX : -DBL_MAX);
+      if (!isfinite(ez2) || (!isfinite(var_y) && !isnan(var_y))) {
+        *io_var = DBL_MAX;
+      } else {
+        *io_var = (var_y > 0.0) ? var_y : 0.0;
+      }
       break;
     }
     case Boosting::OutputConversion::kSoftplus: {
@@ -61,7 +114,7 @@ __device__ __forceinline__ void ApplyPGBMOutputConversionDevice(
       const double sig = (m >= 0.0) ? (1.0 / (1.0 + exp(-m))) : (exp(m) / (1.0 + exp(m)));
       const double var_y = sig * sig * v;
       *io_mu = sp;
-      *io_var = (isfinite(var_y) && var_y >= 0.0) ? var_y : 0.0;
+      *io_var = (var_y >= 0.0) ? (isfinite(var_y) ? var_y : DBL_MAX) : 0.0;
       break;
     }
     default:
@@ -71,7 +124,7 @@ __device__ __forceinline__ void ApplyPGBMOutputConversionDevice(
 }
 
 __global__ void PGBMPropagateFromLeavesKernel(const int32_t* __restrict__ leaf_indices,
-                                              const int32_t* __restrict__ leaf_offsets,
+                                              const int64_t* __restrict__ leaf_offsets,
                                               const double* __restrict__ leaf_values,
                                               const double* __restrict__ leaf_vars,
                                               const int64_t num_row,
@@ -90,13 +143,9 @@ __global__ void PGBMPropagateFromLeavesKernel(const int32_t* __restrict__ leaf_i
     const int64_t row_base = row * static_cast<int64_t>(num_trees);
     for (int t = 0; t < num_trees; ++t) {
       const int32_t leaf = leaf_indices[row_base + static_cast<int64_t>(t)];
-      const int64_t idx = static_cast<int64_t>(leaf_offsets[t]) + static_cast<int64_t>(leaf);
+      const int64_t idx = leaf_offsets[t] + static_cast<int64_t>(leaf);
       mu += leaf_values[idx];
-      const double lv = leaf_vars[idx];
-      if (lv > 0.0) {
-        const double next_v = var + lv - 2.0 * tree_correlation * sqrt(var * lv);
-        var = (next_v > 0.0 && isfinite(next_v)) ? next_v : 0.0;
-      }
+      var = PropagatePGBMVarianceStepDevice(var, leaf_vars[idx], tree_correlation);
     }
     ApplyPGBMOutputConversionDevice(conv_kind, conv_param, &mu, &var);
     out_mean_var[row * 2] = mu;
@@ -107,7 +156,7 @@ __global__ void PGBMPropagateFromLeavesKernel(const int32_t* __restrict__ leaf_i
 }  // namespace
 
 void LaunchPGBMPropagateKernel(const int32_t* leaf_indices,
-                               const int32_t* leaf_offsets,
+                               const int64_t* leaf_offsets,
                                const double* leaf_values,
                                const double* leaf_vars,
                                int64_t num_row,

@@ -1089,18 +1089,28 @@ bool GBDT::LoadModelFromString(const char* buffer, size_t len) {
     return false;
   }
 
+  auto parse_strict_double = [](const std::string& raw, const char* key) -> double {
+    const std::string trimmed = Common::Trim(raw);
+    if (trimmed.empty()) {
+      Log::Fatal("Model format error: empty %s", key);
+    }
+    char* end = nullptr;
+    const double val = std::strtod(trimmed.c_str(), &end);
+    if (end == trimmed.c_str() || *end != '\0' || !std::isfinite(val)) {
+      Log::Fatal("Model format error: invalid %s=%s", key, raw.c_str());
+    }
+    return val;
+  };
   if (key_vals.count("pgbm_init_var")) {
-    double loaded_iv = 0.0;
-    CommonC::Atof(key_vals["pgbm_init_var"].c_str(), &loaded_iv);
-    if (!std::isfinite(loaded_iv) || loaded_iv < 0.0) {
+    const double loaded_iv = parse_strict_double(key_vals["pgbm_init_var"], "pgbm_init_var");
+    if (loaded_iv < 0.0) {
       Log::Fatal("Model format error: invalid pgbm_init_var=%g", loaded_iv);
     }
     pgbm_init_var_ = loaded_iv;
   }
   if (key_vals.count("pgbm_tree_correlation")) {
-    double loaded_corr = 0.03;
-    CommonC::Atof(key_vals["pgbm_tree_correlation"].c_str(), &loaded_corr);
-    if (!std::isfinite(loaded_corr) || loaded_corr < -1.0 || loaded_corr > 0.5) {
+    const double loaded_corr = parse_strict_double(key_vals["pgbm_tree_correlation"], "pgbm_tree_correlation");
+    if (loaded_corr < -1.0 || loaded_corr > 0.5) {
       Log::Fatal("Model format error: invalid pgbm_tree_correlation=%g", loaded_corr);
     }
     pgbm_tree_correlation_ = loaded_corr;

@@ -2574,6 +2574,9 @@ void Booster::PredictPGBMMat(const void* data, int data_type, int32_t nrow, int3
   if (nrow > 0 && out_result == nullptr) {
     Log::Fatal("FLC_BoosterPredictPGBMForMat: out_result must be non-null when nrow > 0");
   }
+  if (nrow > 0 && ncol > 0 && data == nullptr) {
+    Log::Fatal("FLC_BoosterPredictPGBMForMat: data must be non-null when nrow > 0 and ncol > 0");
+  }
   CheckDensePredictInput(data_type, ncol);
   SHARED_LOCK(mutex_);
   CheckPredictInputCols(boosting_.get(), ncol, config.predict_disable_shape_check);
@@ -2586,6 +2589,10 @@ void Booster::PredictPGBMMat(const void* data, int data_type, int32_t nrow, int3
     Log::Fatal("FLC_BoosterPredictPGBMForMat: model trees in [%d, %d) do not carry PGBM leaf variances; "
                "train with pgbm_leaf_variance=true.",
                range.start_iteration, range.start_iteration + range.num_iteration);
+  }
+  if (!raw_score && boosting_->DescribeOutputConversion(range).kind == Boosting::OutputConversion::kHostOnly) {
+    Log::Fatal("FLC_BoosterPredictPGBMForMat: raw_score=false is not supported for custom or host-only output "
+               "transforms; pass raw_score=true.");
   }
   const double resolved_corr =
       (tree_correlation != nullptr) ? *tree_correlation : boosting_->DefaultPGBMTreeCorrelation();
@@ -2672,8 +2679,8 @@ void Booster::PredictPGBMMat(const void* data, int data_type, int32_t nrow, int3
       }
       double mean = 0.0;
       double var = 0.0;
-      boosting_->PredictPGBMRow(row_buf.data(), range.start_iteration, range.num_iteration,
-                                resolved_corr, resolved_init_var, raw_score, &mean, &var);
+      boosting_->PredictPGBMRowUnchecked(row_buf.data(), range,
+                                         resolved_corr, resolved_init_var, raw_score, &mean, &var);
       out_result[static_cast<size_t>(i) * 2] = mean;
       out_result[static_cast<size_t>(i) * 2 + 1] = var;
       OMP_LOOP_EX_END();
@@ -2686,10 +2693,13 @@ void Booster::PredictPGBMMat(const void* data, int data_type, int32_t nrow, int3
 void Booster::CalibratePGBM(const void* data, int data_type, int32_t nrow, int32_t ncol,
                             int is_row_major, const double* label, const double* weight,
                             int start_iteration, int num_iteration, const double* init_var,
-                            bool raw_score, bool use_cuda, const Config& config,
-                            double* out_tree_correlation, double* out_best_nll) const {
+                            bool raw_score, bool use_cuda, bool update_booster, const Config& config,
+                            double* out_tree_correlation, double* out_best_nll) {
   if (nrow <= 0 || ncol < 0) {
     Log::Fatal("FLC_BoosterCalibratePGBM: invalid shape (%d rows, %d columns); nrow must be > 0", nrow, ncol);
+  }
+  if (ncol > 0 && data == nullptr) {
+    Log::Fatal("FLC_BoosterCalibratePGBM: data must be non-null when nrow > 0 and ncol > 0");
   }
   if (label == nullptr) {
     Log::Fatal("FLC_BoosterCalibratePGBM: label must be non-null");
@@ -2712,101 +2722,56 @@ void Booster::CalibratePGBM(const void* data, int data_type, int32_t nrow, int32
     Log::Fatal("FLC_BoosterCalibratePGBM: sum of weights must be positive");
   }
   CheckDensePredictInput(data_type, ncol);
-  SHARED_LOCK(mutex_);
-  CheckPredictInputCols(boosting_.get(), ncol, config.predict_disable_shape_check);
-  const Boosting::PredictRange range = boosting_->ResolvePredictRange(start_iteration, num_iteration, false);
-  const Boosting::TreeRangeView view = boosting_->RangeShape(range);
-  if (view.num_tree_per_iteration != 1 || view.num_output != 1 || view.vector_leaf) {
-    Log::Fatal("FLC_BoosterCalibratePGBM: only single-output scalar-leaf models are supported.");
-  }
-  if (!boosting_->HasPGBMLeafVariance(range.start_iteration, range.num_iteration)) {
-    Log::Fatal("FLC_BoosterCalibratePGBM: model trees in [%d, %d) do not carry PGBM leaf variances; "
-               "train with pgbm_leaf_variance=true.",
-               range.start_iteration, range.start_iteration + range.num_iteration);
-  }
-  const double resolved_init_var =
-      (init_var != nullptr) ? *init_var : ((range.start_iteration == 0) ? boosting_->PGBMInitVar() : 0.0);
-  if (!std::isfinite(resolved_init_var) || resolved_init_var < 0.0) {
-    Log::Fatal("FLC_BoosterCalibratePGBM: init_var must be finite and >= 0.0 (got %g).", resolved_init_var);
-  }
 
-  constexpr double kVarFloor = 1e-12;
-  constexpr double kLog2Pi = 1.8378770664093453;
-  const int num_trees = range.num_iteration;
-  const Boosting::OutputConversion conv =
-      raw_score ? Boosting::OutputConversion{Boosting::OutputConversion::kNone, 1.0, 0}
-                : boosting_->DescribeOutputConversion(range);
-  const bool host_convert = (!raw_score && conv.kind == Boosting::OutputConversion::kHostOnly);
+  double final_best_rho = 0.03;
+  double final_best_nll = 0.0;
+  {
+    SHARED_LOCK(mutex_);
+    CheckPredictInputCols(boosting_.get(), ncol, config.predict_disable_shape_check);
+    const Boosting::PredictRange range = boosting_->ResolvePredictRange(start_iteration, num_iteration, false);
+    const Boosting::TreeRangeView view = boosting_->RangeShape(range);
+    if (view.num_tree_per_iteration != 1 || view.num_output != 1 || view.vector_leaf) {
+      Log::Fatal("FLC_BoosterCalibratePGBM: only single-output scalar-leaf models are supported.");
+    }
+    if (!boosting_->HasPGBMLeafVariance(range.start_iteration, range.num_iteration)) {
+      Log::Fatal("FLC_BoosterCalibratePGBM: model trees in [%d, %d) do not carry PGBM leaf variances; "
+                 "train with pgbm_leaf_variance=true.",
+                 range.start_iteration, range.start_iteration + range.num_iteration);
+    }
+    const double resolved_init_var =
+        (init_var != nullptr) ? *init_var : ((range.start_iteration == 0) ? boosting_->PGBMInitVar() : 0.0);
+    if (!std::isfinite(resolved_init_var) || resolved_init_var < 0.0) {
+      Log::Fatal("FLC_BoosterCalibratePGBM: init_var must be finite and >= 0.0 (got %g).", resolved_init_var);
+    }
 
-  if (num_trees == 0) {
-    double mu = 0.0;
-    double var = resolved_init_var;
-    if (!raw_score) {
-      if (host_convert) {
-        boosting_->ConvertRawToPrediction(&mu, range);
-      } else {
+    constexpr double kVarFloor = 1e-12;
+    constexpr double kLog2Pi = 1.8378770664093453;
+    const int num_trees = range.num_iteration;
+    const Boosting::OutputConversion conv =
+        raw_score ? Boosting::OutputConversion{Boosting::OutputConversion::kNone, 1.0, 0}
+                  : boosting_->DescribeOutputConversion(range);
+    if (!raw_score && conv.kind == Boosting::OutputConversion::kHostOnly) {
+      Log::Fatal("FLC_BoosterCalibratePGBM: raw_score=false is not supported for custom or host-only output "
+                 "transforms; pass raw_score=true.");
+    }
+    const double default_corr = boosting_->DefaultPGBMTreeCorrelation();
+
+    if (num_trees == 0) {
+      double mu = 0.0;
+      double var = resolved_init_var;
+      if (!raw_score) {
         Boosting::ApplyPGBMOutputConversion(conv, &mu, &var);
       }
-    }
-    const double v_eff = std::max(var, kVarFloor);
-    const double log_term = kLog2Pi + std::log(v_eff);
-    double nll_sum = 0.0;
-    for (int32_t i = 0; i < nrow; ++i) {
-      const double w = (weight != nullptr) ? weight[i] : 1.0;
-      const double diff = label[i] - mu;
-      nll_sum += w * 0.5 * (log_term + (diff * diff) / v_eff);
-    }
-    *out_tree_correlation = boosting_->DefaultPGBMTreeCorrelation();
-    if (out_best_nll != nullptr) {
-      *out_best_nll = nll_sum / total_weight;
-    }
-    return;
-  }
-
-  const int64_t leaf_entries = static_cast<int64_t>(nrow) * static_cast<int64_t>(num_trees);
-  constexpr int64_t kMaxCachedLeafEntries = 50000000LL;  // ~200 MB int32 cap
-  const int n_threads = OMP_NUM_THREADS();
-
-  std::function<double(double)> eval_nll;
-  std::vector<int32_t> leaf_indices;
-  std::vector<int32_t> leaf_offsets;
-  std::vector<double> leaf_values;
-  std::vector<double> leaf_vars;
-  std::vector<double> mu_raw;
-  std::vector<double> fallback_preds;
-
-  if (leaf_entries <= kMaxCachedLeafEntries) {
-    boosting_->PackPGBMLeafTables(range.start_iteration, range.num_iteration,
-                                  &leaf_offsets, &leaf_values, &leaf_vars);
-    leaf_indices.resize(static_cast<size_t>(leaf_entries));
-    if (use_cuda) {
-#ifdef USE_CUDA
-      if (data_type != C_API_DTYPE_FLOAT32 && data_type != C_API_DTYPE_FLOAT64) {
-        Log::Fatal("CUDA PGBM calibration requires float32 or float64 input");
+      const double v_eff = std::max(var, kVarFloor);
+      const double log_term = kLog2Pi + std::log(v_eff);
+      double nll_sum = 0.0;
+      for (int32_t i = 0; i < nrow; ++i) {
+        const double w = (weight != nullptr) ? weight[i] : 1.0;
+        const double diff = label[i] - mu;
+        nll_sum += w * 0.5 * (log_term + (diff * diff) / v_eff);
       }
-      CUDAPredictRequest req;
-      req.data = data;
-      req.data_type = data_type;
-      req.num_row = nrow;
-      req.num_col = ncol;
-      req.row_stride = is_row_major ? ncol : 1;
-      req.col_stride = is_row_major ? 1 : nrow;
-      req.on_device = false;
-      req.predict_type = C_API_PREDICT_LEAF_INDEX;
-      req.device_id = config.gpu_device_id;
-      req.deterministic = true;
-      req.out = leaf_indices.data();
-      CUDAPredictStats stats;
-      cuda_predictor_->Predict(boosting_.get(), range, req, &stats);
-      int active_dev = -1;
-      if (cudaGetDevice(&active_dev) != cudaSuccess) {
-        cudaGetLastError();
-        active_dev = -1;
-      }
-      Falcata::CudaPredictorLoadedTracker::Instance().MarkLoaded(req.device_id, active_dev);
-#else
-      Log::Fatal("CUDA PGBM calibration requires a CUDA build of Falcata");
-#endif  // USE_CUDA
+      final_best_rho = default_corr;
+      final_best_nll = nll_sum / total_weight;
     } else {
       const int num_feature = view.num_feature;
       const EmbeddedCatCTRPool* ctr_pool = boosting_->GetCatCTRPool();
@@ -2814,206 +2779,266 @@ void Booster::CalibratePGBM(const void* data, int data_type, int32_t nrow, int32
       const EmbeddedObliquePool* oblique_pool = boosting_->GetObliquePool();
       const bool has_embedded = (ctr_pool != nullptr || fp_pool != nullptr || oblique_pool != nullptr);
       const bool need_sanitize = boosting_->NeedsZeroThresholdSanitize();
-      OMP_INIT_EX();
-      #pragma omp parallel num_threads(n_threads)
-      {
-        std::vector<double> row_buf(static_cast<size_t>(std::max(num_feature, ncol)), 0.0);
-        std::vector<double> row_leaves(static_cast<size_t>(num_trees), 0.0);
-        #pragma omp for schedule(static)
-        for (int32_t i = 0; i < nrow; ++i) {
-          OMP_LOOP_EX_BEGIN();
-          if (has_embedded) {
-            FillDenseEmbeddedRowDouble(ctr_pool, fp_pool, oblique_pool, data, data_type,
-                                       nrow, ncol, is_row_major, i, need_sanitize, num_feature, row_buf.data());
-          } else {
-            const int copy_cols = std::min(ncol, num_feature);
-            if (copy_cols < num_feature) {
-              std::fill(row_buf.begin() + copy_cols, row_buf.begin() + num_feature, 0.0);
-            }
-            CopyDenseRawRowUnsanitized(data, data_type, nrow, ncol, is_row_major, i, copy_cols, row_buf.data());
-            if (need_sanitize) {
-              SanitizeDoubleRow(row_buf.data(), num_feature);
-            }
-          }
-          boosting_->PredictLeafIndexInRange(row_buf.data(), row_leaves.data(), range);
-          int32_t* dst = leaf_indices.data() + static_cast<size_t>(i) * static_cast<size_t>(num_trees);
-          for (int t = 0; t < num_trees; ++t) {
-            dst[t] = static_cast<int32_t>(row_leaves[static_cast<size_t>(t)]);
-          }
-          OMP_LOOP_EX_END();
-        }
-      }
-      OMP_THROW_EX();
-    }
 
-    mu_raw.resize(static_cast<size_t>(nrow), 0.0);
-    #pragma omp parallel for num_threads(n_threads) schedule(static)
-    for (int32_t i = 0; i < nrow; ++i) {
-      const int32_t* row_l = leaf_indices.data() + static_cast<size_t>(i) * static_cast<size_t>(num_trees);
-      double m = 0.0;
-      for (int t = 0; t < num_trees; ++t) {
-        m += leaf_values[static_cast<size_t>(leaf_offsets[static_cast<size_t>(t)] + row_l[t])];
-      }
-      mu_raw[static_cast<size_t>(i)] = m;
-    }
+      const int64_t leaf_entries = static_cast<int64_t>(nrow) * static_cast<int64_t>(num_trees);
+      constexpr int64_t kMaxCachedLeafEntries = 50000000LL;  // ~200 MB int32 cap
+      const int n_threads = OMP_NUM_THREADS();
 
-    eval_nll = [&](double rho) -> double {
-      double nll_sum = 0.0;
-      #pragma omp parallel for num_threads(n_threads) schedule(static) reduction(+:nll_sum)
-      for (int32_t i = 0; i < nrow; ++i) {
-        const int32_t* row_l = leaf_indices.data() + static_cast<size_t>(i) * static_cast<size_t>(num_trees);
-        double mu = mu_raw[static_cast<size_t>(i)];
-        double var = resolved_init_var;
-        for (int t = 0; t < num_trees; ++t) {
-          const double lv = leaf_vars[static_cast<size_t>(leaf_offsets[static_cast<size_t>(t)] + row_l[t])];
-          if (lv > 0.0) {
-            const double next_v = var + lv - 2.0 * rho * std::sqrt(var * lv);
-            var = (next_v > 0.0 && std::isfinite(next_v)) ? next_v : 0.0;
-          }
-        }
-        if (!raw_score) {
-          if (host_convert) {
-            boosting_->ConvertRawToPrediction(&mu, range);
-          } else {
-            Boosting::ApplyPGBMOutputConversion(conv, &mu, &var);
-          }
-        }
-        const double v_eff = std::max(var, kVarFloor);
-        const double diff = label[i] - mu;
-        const double w = (weight != nullptr) ? weight[i] : 1.0;
-        nll_sum += w * 0.5 * (kLog2Pi + std::log(v_eff) + (diff * diff) / v_eff);
-      }
-      return nll_sum / total_weight;
-    };
-  } else {
-    fallback_preds.resize(static_cast<size_t>(nrow) * 2);
-    const int num_feature = view.num_feature;
-    const EmbeddedCatCTRPool* ctr_pool = boosting_->GetCatCTRPool();
-    const EmbeddedFeaturePool* fp_pool = boosting_->GetFeaturePool();
-    const EmbeddedObliquePool* oblique_pool = boosting_->GetObliquePool();
-    const bool has_embedded = (ctr_pool != nullptr || fp_pool != nullptr || oblique_pool != nullptr);
-    const bool need_sanitize = boosting_->NeedsZeroThresholdSanitize();
-    eval_nll = [&](double rho) -> double {
-      if (use_cuda) {
+      std::function<double(double)> eval_nll;
+      std::vector<int32_t> leaf_indices;
+      std::vector<int64_t> leaf_offsets;
+      std::vector<double> leaf_values;
+      std::vector<double> leaf_vars;
+      std::vector<double> mu_raw;
+      std::vector<double> fallback_preds;
+
+      if (leaf_entries <= kMaxCachedLeafEntries) {
+        boosting_->PackPGBMLeafTables(range.start_iteration, range.num_iteration,
+                                      &leaf_offsets, &leaf_values, &leaf_vars);
+        leaf_indices.resize(static_cast<size_t>(leaf_entries));
+        if (use_cuda) {
 #ifdef USE_CUDA
-        CUDAPredictRequest req;
-        req.data = data;
-        req.data_type = data_type;
-        req.num_row = nrow;
-        req.num_col = ncol;
-        req.row_stride = is_row_major ? ncol : 1;
-        req.col_stride = is_row_major ? 1 : nrow;
-        req.on_device = false;
-        req.predict_type = C_API_PREDICT_LEAF_INDEX;
-        req.device_id = config.gpu_device_id;
-        req.deterministic = true;
-        req.out = fallback_preds.data();
-        CUDAPredictStats stats;
-        cuda_predictor_->PredictPGBM(
-            boosting_.get(), range, rho, resolved_init_var, raw_score, req, &stats);
+          if (data_type != C_API_DTYPE_FLOAT32 && data_type != C_API_DTYPE_FLOAT64) {
+            Log::Fatal("CUDA PGBM calibration requires float32 or float64 input");
+          }
+          CUDAPredictRequest req;
+          req.data = data;
+          req.data_type = data_type;
+          req.num_row = nrow;
+          req.num_col = ncol;
+          req.row_stride = is_row_major ? ncol : 1;
+          req.col_stride = is_row_major ? 1 : nrow;
+          req.on_device = false;
+          req.predict_type = C_API_PREDICT_LEAF_INDEX;
+          req.device_id = config.gpu_device_id;
+          req.deterministic = true;
+          req.out = leaf_indices.data();
+          CUDAPredictStats stats;
+          cuda_predictor_->Predict(boosting_.get(), range, req, &stats);
+          int active_dev = -1;
+          if (cudaGetDevice(&active_dev) != cudaSuccess) {
+            cudaGetLastError();
+            active_dev = -1;
+          }
+          Falcata::CudaPredictorLoadedTracker::Instance().MarkLoaded(req.device_id, active_dev);
 #else
-        Log::Fatal("CUDA PGBM calibration requires a CUDA build of Falcata");
+          Log::Fatal("CUDA PGBM calibration requires a CUDA build of Falcata");
 #endif  // USE_CUDA
-      } else {
-        #pragma omp parallel num_threads(n_threads)
-        {
-          std::vector<double> row_buf(static_cast<size_t>(std::max(num_feature, ncol)), 0.0);
-          #pragma omp for schedule(static)
-          for (int32_t i = 0; i < nrow; ++i) {
-            if (has_embedded) {
-              FillDenseEmbeddedRowDouble(ctr_pool, fp_pool, oblique_pool, data, data_type,
-                                         nrow, ncol, is_row_major, i, need_sanitize, num_feature, row_buf.data());
-            } else {
-              const int copy_cols = std::min(ncol, num_feature);
-              if (copy_cols < num_feature) {
-                std::fill(row_buf.begin() + copy_cols, row_buf.begin() + num_feature, 0.0);
+        } else {
+          OMP_INIT_EX();
+          #pragma omp parallel num_threads(n_threads)
+          {
+            std::vector<double> row_buf(static_cast<size_t>(std::max(num_feature, ncol)), 0.0);
+            std::vector<double> row_leaves(static_cast<size_t>(num_trees), 0.0);
+            #pragma omp for schedule(static)
+            for (int32_t i = 0; i < nrow; ++i) {
+              OMP_LOOP_EX_BEGIN();
+              if (has_embedded) {
+                FillDenseEmbeddedRowDouble(ctr_pool, fp_pool, oblique_pool, data, data_type,
+                                           nrow, ncol, is_row_major, i, need_sanitize, num_feature, row_buf.data());
+              } else {
+                const int copy_cols = std::min(ncol, num_feature);
+                if (copy_cols < num_feature) {
+                  std::fill(row_buf.begin() + copy_cols, row_buf.begin() + num_feature, 0.0);
+                }
+                CopyDenseRawRowUnsanitized(data, data_type, nrow, ncol, is_row_major, i, copy_cols, row_buf.data());
+                if (need_sanitize) {
+                  SanitizeDoubleRow(row_buf.data(), num_feature);
+                }
               }
-              CopyDenseRawRowUnsanitized(data, data_type, nrow, ncol, is_row_major, i, copy_cols, row_buf.data());
-              if (need_sanitize) {
-                SanitizeDoubleRow(row_buf.data(), num_feature);
+              boosting_->PredictLeafIndexInRange(row_buf.data(), row_leaves.data(), range);
+              int32_t* dst = leaf_indices.data() + static_cast<size_t>(i) * static_cast<size_t>(num_trees);
+              for (int t = 0; t < num_trees; ++t) {
+                dst[t] = static_cast<int32_t>(row_leaves[static_cast<size_t>(t)]);
+              }
+              OMP_LOOP_EX_END();
+            }
+          }
+          OMP_THROW_EX();
+        }
+
+        mu_raw.resize(static_cast<size_t>(nrow), 0.0);
+        #pragma omp parallel for num_threads(n_threads) schedule(static)
+        for (int32_t i = 0; i < nrow; ++i) {
+          const int32_t* row_l = leaf_indices.data() + static_cast<size_t>(i) * static_cast<size_t>(num_trees);
+          double m = 0.0;
+          for (int t = 0; t < num_trees; ++t) {
+            const int64_t idx = leaf_offsets[static_cast<size_t>(t)] + static_cast<int64_t>(row_l[t]);
+            m += leaf_values[static_cast<size_t>(idx)];
+          }
+          mu_raw[static_cast<size_t>(i)] = m;
+        }
+
+        eval_nll = [&](double rho) -> double {
+          double nll_sum = 0.0;
+          #pragma omp parallel for num_threads(n_threads) schedule(static) reduction(+:nll_sum)
+          for (int32_t i = 0; i < nrow; ++i) {
+            const int32_t* row_l = leaf_indices.data() + static_cast<size_t>(i) * static_cast<size_t>(num_trees);
+            double mu = mu_raw[static_cast<size_t>(i)];
+            double var = resolved_init_var;
+            for (int t = 0; t < num_trees; ++t) {
+              const int64_t idx = leaf_offsets[static_cast<size_t>(t)] + static_cast<int64_t>(row_l[t]);
+              var = Boosting::PropagatePGBMVarianceStep(var, leaf_vars[static_cast<size_t>(idx)], rho);
+            }
+            if (!raw_score) {
+              Boosting::ApplyPGBMOutputConversion(conv, &mu, &var);
+            }
+            const double v_eff = std::max(var, kVarFloor);
+            const double diff = label[i] - mu;
+            const double w = (weight != nullptr) ? weight[i] : 1.0;
+            nll_sum += w * 0.5 * (kLog2Pi + std::log(v_eff) + (diff * diff) / v_eff);
+          }
+          return nll_sum / total_weight;
+        };
+      } else {
+        fallback_preds.resize(static_cast<size_t>(nrow) * 2);
+        eval_nll = [&](double rho) -> double {
+          if (use_cuda) {
+#ifdef USE_CUDA
+            CUDAPredictRequest req;
+            req.data = data;
+            req.data_type = data_type;
+            req.num_row = nrow;
+            req.num_col = ncol;
+            req.row_stride = is_row_major ? ncol : 1;
+            req.col_stride = is_row_major ? 1 : nrow;
+            req.on_device = false;
+            req.predict_type = C_API_PREDICT_LEAF_INDEX;
+            req.device_id = config.gpu_device_id;
+            req.deterministic = true;
+            req.out = fallback_preds.data();
+            CUDAPredictStats stats;
+            cuda_predictor_->PredictPGBM(
+                boosting_.get(), range, rho, resolved_init_var, raw_score, req, &stats);
+#else
+            Log::Fatal("CUDA PGBM calibration requires a CUDA build of Falcata");
+#endif  // USE_CUDA
+          } else {
+            OMP_INIT_EX();
+            #pragma omp parallel num_threads(n_threads)
+            {
+              std::vector<double> row_buf(static_cast<size_t>(std::max(num_feature, ncol)), 0.0);
+              #pragma omp for schedule(static)
+              for (int32_t i = 0; i < nrow; ++i) {
+                OMP_LOOP_EX_BEGIN();
+                if (has_embedded) {
+                  FillDenseEmbeddedRowDouble(ctr_pool, fp_pool, oblique_pool, data, data_type,
+                                             nrow, ncol, is_row_major, i, need_sanitize, num_feature, row_buf.data());
+                } else {
+                  const int copy_cols = std::min(ncol, num_feature);
+                  if (copy_cols < num_feature) {
+                    std::fill(row_buf.begin() + copy_cols, row_buf.begin() + num_feature, 0.0);
+                  }
+                  CopyDenseRawRowUnsanitized(data, data_type, nrow, ncol, is_row_major, i, copy_cols, row_buf.data());
+                  if (need_sanitize) {
+                    SanitizeDoubleRow(row_buf.data(), num_feature);
+                  }
+                }
+                double mean = 0.0;
+                double var = 0.0;
+                boosting_->PredictPGBMRowUnchecked(row_buf.data(), range,
+                                                   rho, resolved_init_var, raw_score, &mean, &var);
+                fallback_preds[static_cast<size_t>(i) * 2] = mean;
+                fallback_preds[static_cast<size_t>(i) * 2 + 1] = var;
+                OMP_LOOP_EX_END();
               }
             }
-            double mean = 0.0;
-            double var = 0.0;
-            boosting_->PredictPGBMRow(row_buf.data(), range.start_iteration, range.num_iteration,
-                                      rho, resolved_init_var, raw_score, &mean, &var);
-            fallback_preds[static_cast<size_t>(i) * 2] = mean;
-            fallback_preds[static_cast<size_t>(i) * 2 + 1] = var;
+            OMP_THROW_EX();
+          }
+          double nll_sum = 0.0;
+          #pragma omp parallel for num_threads(n_threads) schedule(static) reduction(+:nll_sum)
+          for (int32_t i = 0; i < nrow; ++i) {
+            const double mu = fallback_preds[static_cast<size_t>(i) * 2];
+            const double v_eff = std::max(fallback_preds[static_cast<size_t>(i) * 2 + 1], kVarFloor);
+            const double diff = label[i] - mu;
+            const double w = (weight != nullptr) ? weight[i] : 1.0;
+            nll_sum += w * 0.5 * (kLog2Pi + std::log(v_eff) + (diff * diff) / v_eff);
+          }
+          return nll_sum / total_weight;
+        };
+      }
+
+      // Evaluate model's current default correlation first so flat objectives (e.g. 1 tree with init_var=0,
+      // or all-zero leaf variances) preserve default_corr instead of snapping arbitrarily to -1.0.
+      constexpr double kRhoMin = -1.0;
+      constexpr double kRhoMax = 0.5;
+      constexpr int kGridN = 31;
+      double best_rho = std::min(kRhoMax, std::max(kRhoMin, default_corr));
+      double best_nll = eval_nll(best_rho);
+      auto strictly_better = [](double cand, double ref) {
+        return cand + 1e-12 * (1.0 + std::fabs(ref)) < ref;
+      };
+      if (!(num_trees == 1 && resolved_init_var == 0.0)) {
+        int best_idx = 0;
+        double grid_best_nll = std::numeric_limits<double>::infinity();
+        for (int k = 0; k < kGridN; ++k) {
+          const double rho = kRhoMin + (kRhoMax - kRhoMin) * static_cast<double>(k) / static_cast<double>(kGridN - 1);
+          const double nll = eval_nll(rho);
+          if (nll < grid_best_nll) {
+            grid_best_nll = nll;
+            best_idx = k;
+          }
+          if (strictly_better(nll, best_nll)) {
+            best_nll = nll;
+            best_rho = rho;
           }
         }
+        double lo =
+            (best_idx > 0)
+                ? (kRhoMin + (kRhoMax - kRhoMin) * static_cast<double>(best_idx - 1) / static_cast<double>(kGridN - 1))
+                : kRhoMin;
+        double hi =
+            (best_idx + 1 < kGridN)
+                ? (kRhoMin + (kRhoMax - kRhoMin) * static_cast<double>(best_idx + 1) / static_cast<double>(kGridN - 1))
+                : kRhoMax;
+        const double inv_phi = 0.5 * (std::sqrt(5.0) - 1.0);
+        double x1 = hi - inv_phi * (hi - lo);
+        double x2 = lo + inv_phi * (hi - lo);
+        double f1 = eval_nll(x1);
+        double f2 = eval_nll(x2);
+        for (int it = 0; it < 35; ++it) {
+          if (f1 <= f2) {
+            if (strictly_better(f1, best_nll)) {
+              best_nll = f1;
+              best_rho = x1;
+            }
+            hi = x2;
+            x2 = x1;
+            f2 = f1;
+            x1 = hi - inv_phi * (hi - lo);
+            f1 = eval_nll(x1);
+          } else {
+            if (strictly_better(f2, best_nll)) {
+              best_nll = f2;
+              best_rho = x2;
+            }
+            lo = x1;
+            x1 = x2;
+            f1 = f2;
+            x2 = lo + inv_phi * (hi - lo);
+            f2 = eval_nll(x2);
+          }
+        }
+        const double mid = 0.5 * (lo + hi);
+        const double f_mid = eval_nll(mid);
+        if (strictly_better(f_mid, best_nll)) {
+          best_nll = f_mid;
+          best_rho = mid;
+        }
       }
-      double nll_sum = 0.0;
-      #pragma omp parallel for num_threads(n_threads) schedule(static) reduction(+:nll_sum)
-      for (int32_t i = 0; i < nrow; ++i) {
-        const double mu = fallback_preds[static_cast<size_t>(i) * 2];
-        const double v_eff = std::max(fallback_preds[static_cast<size_t>(i) * 2 + 1], kVarFloor);
-        const double diff = label[i] - mu;
-        const double w = (weight != nullptr) ? weight[i] : 1.0;
-        nll_sum += w * 0.5 * (kLog2Pi + std::log(v_eff) + (diff * diff) / v_eff);
-      }
-      return nll_sum / total_weight;
-    };
+      final_best_rho = std::min(kRhoMax, std::max(kRhoMin, best_rho));
+      final_best_nll = best_nll;
+    }
   }
 
-  // Coarse 31-point grid bracket on [-1.0, 0.5] (step 0.05), followed by 35 golden-section iterations.
-  constexpr double kRhoMin = -1.0;
-  constexpr double kRhoMax = 0.5;
-  constexpr int kGridN = 31;
-  double best_rho = kRhoMin;
-  double best_nll = std::numeric_limits<double>::infinity();
-  int best_idx = 0;
-  for (int k = 0; k < kGridN; ++k) {
-    const double rho = kRhoMin + (kRhoMax - kRhoMin) * static_cast<double>(k) / static_cast<double>(kGridN - 1);
-    const double nll = eval_nll(rho);
-    if (nll < best_nll) {
-      best_nll = nll;
-      best_rho = rho;
-      best_idx = k;
-    }
+  if (update_booster) {
+    UNIQUE_LOCK(mutex_);
+    boosting_->SetPGBMTreeCorrelation(final_best_rho);
+    config_.pgbm_tree_correlation = final_best_rho;
   }
-  double lo = (best_idx > 0)
-                  ? (kRhoMin + (kRhoMax - kRhoMin) * static_cast<double>(best_idx - 1) / static_cast<double>(kGridN - 1))
-                  : kRhoMin;
-  double hi = (best_idx + 1 < kGridN)
-                  ? (kRhoMin + (kRhoMax - kRhoMin) * static_cast<double>(best_idx + 1) / static_cast<double>(kGridN - 1))
-                  : kRhoMax;
-  const double inv_phi = 0.5 * (std::sqrt(5.0) - 1.0);
-  double x1 = hi - inv_phi * (hi - lo);
-  double x2 = lo + inv_phi * (hi - lo);
-  double f1 = eval_nll(x1);
-  double f2 = eval_nll(x2);
-  for (int it = 0; it < 35; ++it) {
-    if (f1 <= f2) {
-      if (f1 < best_nll) {
-        best_nll = f1;
-        best_rho = x1;
-      }
-      hi = x2;
-      x2 = x1;
-      f2 = f1;
-      x1 = hi - inv_phi * (hi - lo);
-      f1 = eval_nll(x1);
-    } else {
-      if (f2 < best_nll) {
-        best_nll = f2;
-        best_rho = x2;
-      }
-      lo = x1;
-      x1 = x2;
-      f1 = f2;
-      x2 = lo + inv_phi * (hi - lo);
-      f2 = eval_nll(x2);
-    }
-  }
-  const double mid = 0.5 * (lo + hi);
-  const double f_mid = eval_nll(mid);
-  if (f_mid < best_nll) {
-    best_nll = f_mid;
-    best_rho = mid;
-  }
-  *out_tree_correlation = std::min(kRhoMax, std::max(kRhoMin, best_rho));
+  *out_tree_correlation = final_best_rho;
   if (out_best_nll != nullptr) {
-    *out_best_nll = best_nll;
+    *out_best_nll = final_best_nll;
   }
 }
 
@@ -4604,6 +4629,9 @@ int FLC_BoosterPredictPGBMForMat(BoosterHandle handle,
                                  int64_t* out_len,
                                  double* out_result) {
   API_BEGIN();
+  if (handle == nullptr) {
+    Log::Fatal("FLC_BoosterPredictPGBMForMat: handle must be non-null");
+  }
   std::unique_ptr<Config> owned_config;
   const Config& config = GetPredictionConfig(parameter, &owned_config);
   OMP_SET_NUM_THREADS(config.num_threads);
@@ -4629,10 +4657,14 @@ int FLC_BoosterCalibratePGBM(BoosterHandle handle,
                              const double* init_var,
                              int raw_score,
                              int use_cuda,
+                             int update_booster,
                              const char* parameter,
                              double* out_tree_correlation,
                              double* out_best_nll) {
   API_BEGIN();
+  if (handle == nullptr) {
+    Log::Fatal("FLC_BoosterCalibratePGBM: handle must be non-null");
+  }
   std::unique_ptr<Config> owned_config;
   const Config& config = GetPredictionConfig(parameter, &owned_config);
   OMP_SET_NUM_THREADS(config.num_threads);
@@ -4640,7 +4672,7 @@ int FLC_BoosterCalibratePGBM(BoosterHandle handle,
   ref_booster->CalibratePGBM(
       data, data_type, nrow, ncol, is_row_major, label, weight,
       start_iteration, num_iteration, init_var,
-      raw_score != 0, use_cuda != 0, config,
+      raw_score != 0, use_cuda != 0, update_booster != 0, config,
       out_tree_correlation, out_best_nll);
   API_END();
 }

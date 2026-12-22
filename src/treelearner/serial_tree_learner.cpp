@@ -1510,6 +1510,7 @@ void SerialTreeLearner::ComputePGBMLeafVariance(Tree* tree) const {
     return;
   }
   const double lambda_l2 = config_->lambda_l2;
+  const label_t* weights = (train_data_ != nullptr) ? train_data_->metadata().weights() : nullptr;
   #pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(static)
   for (int leaf = 0; leaf < n_leaves; ++leaf) {
     data_size_t cnt = 0;
@@ -1520,29 +1521,65 @@ void SerialTreeLearner::ComputePGBMLeafVariance(Tree* tree) const {
     }
     double sum_g = 0.0;
     double sum_h = 0.0;
-    for (data_size_t j = 0; j < cnt; ++j) {
-      const data_size_t idx = rows[j];
-      sum_g += static_cast<double>(gradients_[idx]);
-      sum_h += static_cast<double>(hessians_[idx]);
+    double sum_w = 0.0;
+    double sum_w2 = 0.0;
+    if (weights == nullptr) {
+      for (data_size_t j = 0; j < cnt; ++j) {
+        const data_size_t idx = rows[j];
+        sum_g += static_cast<double>(gradients_[idx]);
+        sum_h += static_cast<double>(hessians_[idx]);
+      }
+      sum_w = static_cast<double>(cnt);
+      sum_w2 = static_cast<double>(cnt);
+    } else {
+      for (data_size_t j = 0; j < cnt; ++j) {
+        const data_size_t idx = rows[j];
+        const double w = static_cast<double>(weights[idx]);
+        if (w > 0.0 && std::isfinite(w)) {
+          sum_g += static_cast<double>(gradients_[idx]);
+          sum_h += static_cast<double>(hessians_[idx]);
+          sum_w += w;
+          sum_w2 += w * w;
+        }
+      }
     }
-    const double inv_n = 1.0 / static_cast<double>(cnt);
-    const double mu_g = sum_g * inv_n;
-    const double mu_h = sum_h * inv_n;
-    const double h_hat = mu_h + lambda_l2 * inv_n;
+    const double denom_w = (sum_w > 0.0) ? (sum_w - sum_w2 / sum_w) : 0.0;
+    if (!(sum_w > 0.0) || !(denom_w > kEpsilon)) {
+      leaf_var[static_cast<size_t>(leaf)] = 0.0;
+      continue;
+    }
+    const double inv_w = 1.0 / sum_w;
+    const double mu_g = sum_g * inv_w;
+    const double mu_h = sum_h * inv_w;
+    const double h_hat = mu_h + lambda_l2 * inv_w;
     if (!(std::fabs(h_hat) > kEpsilon)) {
       leaf_var[static_cast<size_t>(leaf)] = 0.0;
       continue;
     }
     const double r = mu_g / h_hat;
     double sum_sq = 0.0;
-    for (data_size_t j = 0; j < cnt; ++j) {
-      const data_size_t idx = rows[j];
-      const double dg = static_cast<double>(gradients_[idx]) - mu_g;
-      const double dh = static_cast<double>(hessians_[idx]) - mu_h;
-      const double d = dg - r * dh;
-      sum_sq += d * d;
+    if (weights == nullptr) {
+      for (data_size_t j = 0; j < cnt; ++j) {
+        const data_size_t idx = rows[j];
+        const double dg = static_cast<double>(gradients_[idx]) - mu_g;
+        const double dh = static_cast<double>(hessians_[idx]) - mu_h;
+        const double d = dg - r * dh;
+        sum_sq += d * d;
+      }
+    } else {
+      for (data_size_t j = 0; j < cnt; ++j) {
+        const data_size_t idx = rows[j];
+        const double w = static_cast<double>(weights[idx]);
+        if (w > 0.0 && std::isfinite(w)) {
+          const double inv_wi = 1.0 / w;
+          const double dg = static_cast<double>(gradients_[idx]) * inv_wi - mu_g;
+          const double dh = static_cast<double>(hessians_[idx]) * inv_wi - mu_h;
+          const double d = dg - r * dh;
+          sum_sq += w * d * d;
+        }
+      }
     }
-    const double denom = static_cast<double>(cnt - 1) * h_hat * h_hat;
+    const double denom = denom_w * h_hat * h_hat;
     const double v = (denom > 0.0 && std::isfinite(sum_sq)) ? (sum_sq / denom) : 0.0;
     leaf_var[static_cast<size_t>(leaf)] = (std::isfinite(v) && v > 0.0) ? v : 0.0;
   }

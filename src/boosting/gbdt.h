@@ -485,11 +485,18 @@ class GBDT : public GBDTBase {
     return pgbm_tree_correlation_;
   }
 
+  void SetPGBMTreeCorrelation(double corr) override {
+    if (!std::isfinite(corr) || corr < -1.0 || corr > 0.5) {
+      Log::Fatal("pgbm_tree_correlation must be finite and in [-1.0, 0.5] (got %g).", corr);
+    }
+    pgbm_tree_correlation_ = corr;
+  }
+
   bool HasPGBMLeafVariance(int start_iteration, int num_iteration) const override;
 
   void PackPGBMLeafTables(int start_iteration,
                           int num_iteration,
-                          std::vector<int32_t>* out_leaf_offsets,
+                          std::vector<int64_t>* out_leaf_offsets,
                           std::vector<double>* out_leaf_values,
                           std::vector<double>* out_leaf_vars) const override;
 
@@ -501,6 +508,14 @@ class GBDT : public GBDTBase {
                       bool raw_score,
                       double* out_mean,
                       double* out_var) const override;
+
+  void PredictPGBMRowUnchecked(const double* features,
+                               const PredictRange& range,
+                               double tree_correlation,
+                               double init_var,
+                               bool raw_score,
+                               double* out_mean,
+                               double* out_var) const override;
 
   void PredictRawInRange(const double* features, double* output, const PredictionEarlyStopInstance* early_stop,
                          const PredictRange& range) const override;
