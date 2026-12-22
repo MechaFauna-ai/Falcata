@@ -3351,12 +3351,22 @@ class DiverseEnsemble:
             raise ValueError(
                 f"FeaturePool supports at most 1024 classes for multiclass, got num_class={self.num_class_}"
             )
+        # Skip noisy auto pairwise interactions & group-by aggs on symmetric rare-minority (<5%),
+        # high-missingness (>=30% NaN), wide (>=100 raw features) binary tables; explicit True overrides.
+        rare_minority_noisy_wide = (
+            self.task == "binary"
+            and self.minority_rate_ is not None
+            and self.minority_rate_ < 0.05
+            and self.na_rate_ >= 0.30
+            and (self._n_raw_features or 0) >= 100
+        )
         use_fi = self.feature_interactions is True or (
             self.feature_interactions == "auto"
             and self.specs_input is None
             and fp_mc_ok
             and n_rows >= 100
             and (self._n_raw_features or 0) <= 250
+            and not rare_minority_noisy_wide
         )
         use_gb = self.groupby_aggs is True or (
             self.groupby_aggs == "auto"
@@ -3364,6 +3374,7 @@ class DiverseEnsemble:
             and fp_mc_ok
             and n_rows >= 100
             and (self._n_raw_features or 0) <= 250
+            and not rare_minority_noisy_wide
         )
         is_hi_preset = self.preset in ("standard", "automl", "max", "tabarena")
         is_max_fp = self.preset in ("max", "tabarena")
