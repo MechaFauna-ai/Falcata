@@ -612,3 +612,210 @@ def test_feature_pool_v2_review_fixes_fold_clean_f32_parity_canon_and_validation
     bst_v1_re = flc.Booster(model_file=falb_v1)
     assert bst_v1_re.feature_pool_info() == (2, 4)
     np.testing.assert_allclose(bst_v1_re.predict(X_v1_tr[:15]), bst_v1.predict(X_v1_tr[:15]), rtol=1e-6, atol=1e-6)
+
+
+@pytest.mark.parametrize("dtype", [np.float32, np.float64])
+@pytest.mark.parametrize("order", ["C", "F"])
+def test_feature_pool_fused_cuda_all_blocks_and_layouts_parity(dtype, order):
+    """Fused single-kernel CUDA FeaturePool matches CPU across all 6 blocks, dtypes, and C/F layouts."""
+    if os.environ.get("TASK", "") != "cuda":
+        pytest.skip("CUDA tests run under TASK=cuda")
+    rng = np.random.default_rng(9351)
+    n_tr = 700
+    c0 = rng.integers(0, 12, size=n_tr).astype(np.float64)
+    c1 = rng.integers(0, 7, size=n_tr).astype(np.float64)
+    # 8 binary 0/1 columns (triggers binary row_stats + SVD binary terms)
+    bins = (rng.random((n_tr, 8)) < 0.35).astype(np.float64)
+    # 8 continuous numeric columns (triggers interactions + groupby + continuous row_stats + NA SVD terms)
+    nums = rng.normal(size=(n_tr, 8))
+    nums[:, 0] = 4.0 * c0 + rng.normal(scale=0.6, size=n_tr)
+    nums[:, 1] = rng.uniform(1.0, 5.0, size=n_tr)
+    nums[:, 2] = rng.uniform(1.0, 5.0, size=n_tr)
+    # Inject some missingness so SVD NA terms are populated
+    nums[rng.random(n_tr) < 0.15, 3] = np.nan
+    nums[rng.random(n_tr) < 0.15, 4] = np.nan
+    X_tr = np.column_stack([c0, c1, bins, nums]).astype(dtype)
+    y_tr = (2.5 * nums[:, 1] * nums[:, 2] + 1.5 * (nums[:, 0] - 4.0 * c0) + rng.normal(scale=0.3, size=n_tr)).astype(
+        np.float64
+    )
+    fids = (np.arange(n_tr) % 5).astype(np.uint8)
+
+    pool = flc.FeaturePool(
+        max_interactions=6,
+        max_groupby_pairs=4,
+        groupby_prior=5.0,
+        min_interaction_gain=0.02,
+        max_freq_cols=2,
+        min_freq_cardinality=2,
+        enable_row_stats=True,
+        svd_rank=16,
+        svd_seed=935,
+    )
+    X_aug = pool.fit_transform(
+        X_tr, y_tr, numeric_cols=list(range(2, 18)), categorical_cols=[0, 1], fold_ids=fids, copy_orig=True
+    )
+    assert pool.num_interactions_ >= 1
+    assert pool.num_groupby_ >= 1
+    assert pool.num_freq_ >= 1
+    assert pool.num_row_stats_ == 10
+    assert pool.svd_rank_ > 0
+
+    bst = flc.train(
+        {"objective": "regression", "num_leaves": 15, "verbose": -1, "num_threads": 2},
+        flc.Dataset(X_aug.astype(np.float32), label=y_tr.astype(np.float32)),
+        num_boost_round=12,
+    )
+    bst.set_feature_pool(pool)
+
+    # Test single-row (nrow=1), partial-warp (nrow=37), and large-batch (nrow=5000, engages F-order RowKernel).
+    for nrow_te in (1, 37, 5000):
+        idx = rng.integers(0, n_tr, size=nrow_te)
+        X_te = X_tr[idx].copy()
+        if nrow_te >= 4:
+            X_te[0, :] = np.nan  # all-NaN row (RowStats NaN branch + SVD NA terms)
+            X_te[1, 0] = 999.0  # unseen category
+            X_te[2, 2:10] = 0.0  # all-zero binary block
+            X_te[3, 10:18] = 0.0
+        X_te = np.array(X_te, dtype=dtype, order=order)
+        p_cpu = bst.predict(X_te, device="cpu")
+        p_gpu = bst.predict(X_te, device="cuda")
+        np.testing.assert_allclose(p_gpu, p_cpu, rtol=1e-4, atol=1e-4)
+
+
+def test_feature_pool_nested_per_fold_consensus_rejects_single_fold_spike():
+    """Nested per-fold OOF consensus retains genuine interactions and rejects single-fold spikes."""
+    rng = np.random.default_rng(9352)
+    n = 1000
+    fids = (np.arange(n) % 5).astype(np.uint8)
+    # x0, x1: genuine global interaction across all 5 folds;
+    # x2, x3: pure noise everywhere EXCEPT a massive linear correlation spike isolated to fold 0.
+    x0 = rng.uniform(1.0, 5.0, size=n)
+    x1 = rng.uniform(1.0, 5.0, size=n)
+    x2 = rng.uniform(-2.0, 2.0, size=n)
+    x3 = rng.uniform(-2.0, 2.0, size=n)
+    y_clean = 3.0 * (x0 * x1) + rng.normal(scale=0.5, size=n)
+    y_spiked = y_clean.copy()
+    mask0 = fids == 0
+    # Inject an isolated fold-0 spike driven solely by x2 * x3 (never generalizes to folds 1..4).
+    y_spiked[mask0] = 40.0 * (x2[mask0] * x3[mask0])
+
+    # Pair (x2, x3) alone: nested per-fold OOF screening (fold_ids=fids) cleanly rejects fold-0 spike (0/5 pass)!
+    X_spike_only = np.column_stack([x2, x3])
+    p_nested_rej = flc.FeaturePool(max_interactions=2, max_groupby_pairs=0, min_interaction_gain=0.10)
+    p_nested_rej.fit_transform(X_spike_only, y_spiked, numeric_cols=[0, 1], fold_ids=fids, copy_orig=False)
+    assert p_nested_rej.num_interactions_ == 0
+
+    # Genuine global interaction (x0, x1) passes all 5 held-out folds under nested consensus!
+    X_all = np.column_stack([x0, x1, x2, x3])
+    p_nested_keep = flc.FeaturePool(max_interactions=4, max_groupby_pairs=0, min_interaction_gain=0.05)
+    p_nested_keep.fit_transform(X_all, y_clean, numeric_cols=[0, 1, 2, 3], fold_ids=fids, copy_orig=False)
+    assert p_nested_keep.num_interactions_ >= 1
+    txt_keep = p_nested_keep.to_string()
+    c0_line = next(line for line in txt_keep.splitlines() if line.startswith("inter_col0="))
+    c1_line = next(line for line in txt_keep.splitlines() if line.startswith("inter_col1="))
+    pairs_kept = set(zip(c0_line.split("=")[1].split(), c1_line.split("=")[1].split(), strict=True))
+    assert ("0", "1") in pairs_kept or ("1", "0") in pairs_kept
+
+    # Multiclass nested consensus + high fold count (F=25) works cleanly.
+    qs = np.quantile(y_clean, [1 / 3, 2 / 3])
+    y_mc = np.digitize(y_clean, qs).astype(np.int32)
+    fids_25 = (np.arange(n) % 25).astype(np.uint8)
+    p_mc = flc.FeaturePool(max_interactions=4, max_groupby_pairs=0, min_interaction_gain=0.05)
+    p_mc.fit_transform(X_all, y_mc, numeric_cols=[0, 1, 2, 3], num_classes=3, fold_ids=fids_25, copy_orig=False)
+    assert p_mc.num_interactions_ >= 1
+
+
+def test_feature_pool_review_regressions_pr935():
+    """Regression tests for PR #935 Claude Opus 5.5 + Codex review findings."""
+    # 1) Small balanced folds (< 30 rows/fold) must stay in OOF mode and reject fold-0-only interactions!
+    rng = np.random.default_rng(9354)
+    x_a = rng.choice([-1.0, 1.0], size=56)
+    x_b = rng.choice([-1.0, 1.0], size=56)
+    fids_small = np.repeat([0, 1], 28).astype(np.uint8)
+    y_f0_only = np.where(fids_small == 0, x_a * x_b, 0.0)
+    p_small = flc.FeaturePool(max_interactions=2, max_groupby_pairs=0, min_interaction_gain=0.05)
+    p_small.fit_transform(np.column_stack([x_a, x_b]), y_f0_only, numeric_cols=[0, 1], fold_ids=fids_small)
+    assert p_small.num_interactions_ == 0
+
+    # 2) Fold-specific +1e10 offset must NOT cause catastrophic cancellation in K-fold OLS!
+    x_tile = np.tile([-1.0, 1.0], 15)
+    fids_off = np.repeat([0, 1], 30).astype(np.uint8)
+    X_off = np.column_stack([np.r_[x_tile, 1e10 + x_tile], np.r_[x_tile + 2.0, 2.0 - x_tile]])
+    y_off = X_off[:, 0].copy()  # perfect linear constituent -> zero interaction gain possible!
+    p_off = flc.FeaturePool(max_interactions=2, max_groupby_pairs=0, min_interaction_gain=0.1)
+    p_off.fit_transform(X_off, y_off, numeric_cols=[0, 1], fold_ids=fids_off)
+    assert p_off.num_interactions_ == 0
+
+    # 3) Regression histogram K-fold scoring is translation-invariant at +1e10 offset!
+    X_tr = rng.normal(size=(2048, 2))
+    fids_5 = (np.arange(len(X_tr)) % 5).astype(np.uint8)
+    y_shift = 1e10 + 1e-4 * (X_tr.prod(axis=1) > 0).astype(np.float64)
+    p_sh1 = flc.FeaturePool(max_interactions=2, max_groupby_pairs=0, min_interaction_gain=0.35)
+    p_sh2 = flc.FeaturePool(max_interactions=2, max_groupby_pairs=0, min_interaction_gain=0.35)
+    p_sh1.fit_transform(X_tr, y_shift, numeric_cols=[0, 1], fold_ids=fids_5)
+    p_sh2.fit_transform(X_tr, y_shift - 1e10, numeric_cols=[0, 1], fold_ids=fids_5)
+    assert p_sh1.num_interactions_ == p_sh2.num_interactions_ == 1
+
+    # 4) Arbitrary label renaming across >10 folds (11 folds, swap labels 1 <-> 10) is strictly invariant!
+    n11 = 11 * 80
+    fids_11 = np.repeat(np.arange(11, dtype=np.uint8), 80)
+    X_11 = rng.uniform(-2.0, 2.0, size=(n11, 2))
+    y_11 = np.where(fids_11 < 6, 3.0 * X_11[:, 0] * X_11[:, 1], 0.0)
+    fids_11_swapped = fids_11.copy()
+    fids_11_swapped[fids_11 == 1] = 10
+    fids_11_swapped[fids_11 == 10] = 1
+    p_11a = flc.FeaturePool(max_interactions=2, max_groupby_pairs=0, min_interaction_gain=0.1)
+    p_11b = flc.FeaturePool(max_interactions=2, max_groupby_pairs=0, min_interaction_gain=0.1)
+    p_11a.fit_transform(X_11, y_11, numeric_cols=[0, 1], fold_ids=fids_11)
+    p_11b.fit_transform(X_11, y_11, numeric_cols=[0, 1], fold_ids=fids_11_swapped)
+    assert p_11a.num_interactions_ == p_11b.num_interactions_ == 1
+    assert p_11a.to_string() == p_11b.to_string()
+
+    # 5) All-NaN candidate with min_interaction_gain=0.0 must NEVER be selected!
+    X_disjoint = np.full((200, 2), np.nan, dtype=np.float64)
+    X_disjoint[:100, 0] = rng.normal(size=100)
+    X_disjoint[100:, 1] = rng.normal(size=100)
+    p_nan = flc.FeaturePool(max_interactions=2, max_groupby_pairs=0, min_interaction_gain=0.0)
+    p_nan.fit_transform(
+        X_disjoint, np.ones(200, dtype=np.float64), numeric_cols=[0, 1], fold_ids=(np.arange(200) % 5).astype(np.uint8)
+    )
+    assert p_nan.num_interactions_ == 0
+
+    # 6) Target validation checks EVERY row unconditionally (even beyond kMaxScoreRows=50,000)!
+    X_big = rng.normal(size=(60_000, 2)).astype(np.float32)
+    y_bad = np.zeros(60_000, dtype=np.float64)
+    y_bad[59_999] = np.nan
+    with pytest.raises(flc.basic.FalcataError, match="finite"):
+        flc.FeaturePool(max_interactions=1, max_groupby_pairs=0, svd_seed=2).fit_transform(
+            X_big, y_bad, numeric_cols=[0, 1]
+        )
+
+    # 7) Balanced hash split at exactly n=128 finite observations detects XOR signal via 2-bin histogram!
+    u0 = rng.uniform(-3.0, 3.0, size=128)
+    u1 = rng.uniform(-3.0, 3.0, size=128)
+    y_128 = ((u0 * u1) > 0.0).astype(np.float64)
+    p_128 = flc.FeaturePool(max_interactions=2, max_groupby_pairs=0, min_interaction_gain=0.15)
+    p_128.fit_transform(np.column_stack([u0, u1]), y_128, numeric_cols=[0, 1])
+    assert p_128.num_interactions_ >= 1
+
+
+def test_feature_pool_seeded_subsampling_avoids_periodic_stride_aliasing():
+    """Seeded uniform Floyd subsampling defeats period-2 stride aliasing on nrow > 50,000."""
+    rng = np.random.default_rng(9353)
+    n = 100_000  # > kMaxScoreRows=50,000; old step = 100000 // 50000 = 2 only saw even rows!
+    x0 = rng.uniform(-3.0, 3.0, size=n).astype(np.float32)
+    x1 = rng.uniform(-3.0, 3.0, size=n).astype(np.float32)
+    y = np.zeros(n, dtype=np.float64)
+    # Put all interaction signal strictly on odd rows; even rows are pure independent noise.
+    y[0::2] = rng.normal(scale=0.5, size=n // 2)
+    y[1::2] = 4.0 * (x0[1::2].astype(np.float64) * x1[1::2].astype(np.float64))
+    X = np.column_stack([x0, x1])
+
+    p1 = flc.FeaturePool(max_interactions=2, max_groupby_pairs=0, min_interaction_gain=0.15)
+    p1.fit_transform(X, y, numeric_cols=[0, 1], copy_orig=False)
+    assert p1.num_interactions_ >= 1
+
+    # Exact determinism and independence from svd_seed when SVD is disabled.
+    p2 = flc.FeaturePool(max_interactions=2, max_groupby_pairs=0, min_interaction_gain=0.15, svd_seed=9999)
+    p2.fit_transform(X, y, numeric_cols=[0, 1], copy_orig=False)
+    assert p1.to_string() == p2.to_string()
