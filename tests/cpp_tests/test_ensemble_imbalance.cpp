@@ -95,7 +95,7 @@ TEST(EnsembleImbalance, FamilyCatalogPresets) {
   EXPECT_EQ(FLC_EnsembleDiverseFamilies("binary", "fast", 0, 1, 1, 0, &len, nullptr), 0);
   std::string unified(static_cast<size_t>(len), '\0');
   ASSERT_EQ(FLC_EnsembleDiverseFamilies("binary", "fast", 0, 1, 1, len, &len, unified.data()), 0);
-  EXPECT_EQ(Count(unified, "\"name\""), 15u);  // 7 standard + 1 oblique + 7 imbalanced
+  EXPECT_EQ(Count(unified, "\"name\""), 17u);  // 9 standard + 1 oblique + 7 imbalanced
   EXPECT_NE(unified.find("\"gbdt_path_smooth_pruned\""), std::string::npos);
   EXPECT_NE(unified.find("\"gbdt_asl_neg2\""), std::string::npos);
   EXPECT_NE(unified.find("\"row_policy\":6"), std::string::npos);  // dynamic per-tree RUS for rf_rus
@@ -317,6 +317,47 @@ TEST(EnsembleImbalance, RepeatedCVAndSparsePrunedCAPI) {
   EXPECT_NE(sp_json.find("\"gbdt_imb_sparse_reg\""), std::string::npos);
   EXPECT_NE(sp_json.find("\"oblivious_sparse_pruned\""), std::string::npos);
   EXPECT_NE(sp_json.find("\"sparse_pruned\":true"), std::string::npos);
+}
+
+TEST(EnsembleImbalance, SelectorAwareASLGatingCAPI) {
+  auto fetch_json = [](const char* preset, const char* selector) -> std::string {
+    int64_t len = 0;
+    EXPECT_EQ(FLC_EnsembleDiverseFamiliesAdaptiveEx(
+                  "binary", preset, 0, 0, 1, 0.0, 10000, 5, 500, 500, 50, selector, 0, &len, nullptr),
+              0);
+    std::string out(static_cast<size_t>(len), '\0');
+    EXPECT_EQ(FLC_EnsembleDiverseFamiliesAdaptiveEx(
+                  "binary", preset, 0, 0, 1, 0.0, 10000, 5, 500, 500, 50, selector, len, &len, out.data()),
+              0);
+    return out;
+  };
+
+  for (const char* preset : {"fast", "standard", "automl", "max"}) {
+    int64_t legacy_len = 0;
+    ASSERT_EQ(FLC_EnsembleDiverseFamiliesAdaptive(
+                  "binary", preset, 0, 0, 1, 0.0, 10000, 5, 500, 500, 50, 0, &legacy_len, nullptr),
+              0);
+    std::string j_legacy(static_cast<size_t>(legacy_len), '\0');
+    ASSERT_EQ(FLC_EnsembleDiverseFamiliesAdaptive(
+                  "binary", preset, 0, 0, 1, 0.0, 10000, 5, 500, 500, 50, legacy_len, &legacy_len, j_legacy.data()),
+              0);
+
+    const std::string j_pr = fetch_json(preset, "pr_auc_blend");
+    const std::string j_empty = fetch_json(preset, "");
+    const std::string j_null = fetch_json(preset, nullptr);
+    const std::string j_auc = fetch_json(preset, "auc_blend");
+    const std::string j_log = fetch_json(preset, "nn_logistic");
+    const std::string j_unk = fetch_json(preset, "unknown_selector");
+    EXPECT_EQ(j_pr, j_legacy);
+    EXPECT_EQ(j_pr, j_empty);
+    EXPECT_EQ(j_pr, j_null);
+    EXPECT_NE(j_pr.find("asl_gamma_neg"), std::string::npos);
+    EXPECT_EQ(j_auc.find("asl_gamma_neg"), std::string::npos);
+    EXPECT_EQ(j_log.find("asl_gamma_neg"), std::string::npos);
+    EXPECT_EQ(j_unk, j_auc);
+    EXPECT_NE(j_auc.find("\"gbdt_rus\""), std::string::npos);
+    EXPECT_NE(j_auc.find("\"gbdt_focal\""), std::string::npos);
+  }
 }
 
 }  // namespace

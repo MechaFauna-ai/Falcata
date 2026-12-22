@@ -1184,12 +1184,13 @@ def default_diverse_specs(
     min_class_count: int = 0,
     num_boost_round: int = 500,
     early_stopping_rounds: int = 50,
+    selector: Optional[str] = None,
 ) -> List[ModelSpec]:
     """Return a curated diverse zoo of Falcata tree families from the C++ catalog.
 
     When ``n_rows > 0`` and training fold size ``round(n_rows * (nfold - 1) / nfold) < 5000``,
-    the C++ catalog (``FLC_EnsembleDiverseFamiliesAdaptive``) applies native small-N leaf and
-    regularization scaling and appends ``gbdt_small_n_fine``.
+    the C++ catalog (``FLC_EnsembleDiverseFamiliesAdaptiveEx``) applies native small-N leaf and
+    regularization scaling, appends ``gbdt_small_n_fine``, and gates top-tail ASL families by ``selector``.
 
     Parameters
     ----------
@@ -1202,7 +1203,8 @@ def default_diverse_specs(
     include_imbalanced : bool, default=False
         Append imbalance-aware families (binary only).
     preset : {"fast", "standard", "automl", "max", "tabarena"}, default="standard"
-        Size of the candidate zoo (8, ~14, ~24, or ~38+ screening families for ``"max"``/``"tabarena"``).
+        Size of the candidate zoo (8-10 for ``"fast"``, ~14 for ``"standard"``, ~24 for ``"automl"``,
+        or ~38+ screening families for ``"max"``/``"tabarena"``).
     na_rate : float, default=0.0
         Observed missing-value fraction; when ``>= 0.01``, C++ appends ``missing_value_policy=local_imputation`` families.
     n_rows : int, default=0
@@ -1215,14 +1217,19 @@ def default_diverse_specs(
         Ensemble default boost rounds for small-N GBDT round scaling.
     early_stopping_rounds : int, default=50
         Ensemble default early stopping patience for small-N GBDT patience scaling.
+    selector : str or None, default=None
+        Selector name forwarded to native selector-aware ASL gating. ``None``, ``""``, or PR-AUC selectors
+        (``"pr_auc_blend"``, ``"caruana_pr_auc"``, ``"caruana_pr_auc_calibrated"``) retain top-tail ASL
+        families; ROC-AUC and LogLoss selectors omit them to preserve full-curve calibration.
     """
     if task not in ("binary", "regression", "multiclass"):
         raise ValueError(f"task must be 'binary', 'regression', or 'multiclass', got {task!r}")
     if preset not in ("fast", "standard", "automl", "max", "tabarena"):
         raise ValueError(f"preset must be 'fast', 'standard', 'automl', 'max', or 'tabarena', got {preset!r}")
+    sel_str = "" if selector is None else str(selector)
     out_len = ctypes.c_int64(0)
     _safe_call(
-        _LIB.FLC_EnsembleDiverseFamiliesAdaptive(
+        _LIB.FLC_EnsembleDiverseFamiliesAdaptiveEx(
             _c_str(task),
             _c_str(preset),
             ctypes.c_int(1 if has_categoricals else 0),
@@ -1234,6 +1241,7 @@ def default_diverse_specs(
             ctypes.c_int64(int(min_class_count)),
             ctypes.c_int(int(num_boost_round)),
             ctypes.c_int(int(early_stopping_rounds)),
+            _c_str(sel_str),
             ctypes.c_int64(0),
             ctypes.byref(out_len),
             None,
@@ -1241,7 +1249,7 @@ def default_diverse_specs(
     )
     buf = ctypes.create_string_buffer(int(out_len.value))
     _safe_call(
-        _LIB.FLC_EnsembleDiverseFamiliesAdaptive(
+        _LIB.FLC_EnsembleDiverseFamiliesAdaptiveEx(
             _c_str(task),
             _c_str(preset),
             ctypes.c_int(1 if has_categoricals else 0),
@@ -1253,6 +1261,7 @@ def default_diverse_specs(
             ctypes.c_int64(int(min_class_count)),
             ctypes.c_int(int(num_boost_round)),
             ctypes.c_int(int(early_stopping_rounds)),
+            _c_str(sel_str),
             ctypes.c_int64(out_len.value),
             ctypes.byref(out_len),
             buf,
@@ -3152,6 +3161,7 @@ class DiverseEnsemble:
                 min_class_count=min_cls_n,
                 num_boost_round=self.num_boost_round,
                 early_stopping_rounds=self.early_stopping_rounds,
+                selector=self.selector,
             )
             self.small_n_applied_ = any(sp.name == "gbdt_small_n_fine" for sp in self.specs_)
             lin_obj = (
