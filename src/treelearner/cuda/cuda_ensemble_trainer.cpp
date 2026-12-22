@@ -255,6 +255,9 @@ CUDAEnsembleTrainer::CUDAEnsembleTrainer(const Dataset* train_data, const std::s
   if (base_config_.nesterov) {
     Log::Fatal("CUDAEnsembleTrainer does not support nesterov=true.");
   }
+  if (base_config_.pgbm_leaf_variance) {
+    Log::Fatal("CUDAEnsembleTrainer does not support pgbm_leaf_variance=true.");
+  }
   if (!base_config_.forcedsplits_filename.empty()) {
     Log::Fatal("CUDAEnsembleTrainer does not support forcedsplits_filename.");
   }
@@ -401,12 +404,13 @@ CUDAEnsembleTrainer::CUDAEnsembleTrainer(const Dataset* train_data, const std::s
     if (ms.config.linear_tree || ms.config.bagging_by_query || ms.config.num_gpu > 1 ||
         ms.config.data_sample_strategy != "bagging" || ms.config.reg_sqrt ||
         ms.config.tree_mode == "vector_leaf" || ms.config.era_split_mode != "none" ||
-        ms.config.nesterov || ms.config.langevin || ms.config.model_shrink_rate > 0.0 ||
+        ms.config.nesterov || ms.config.pgbm_leaf_variance || ms.config.langevin ||
+        ms.config.model_shrink_rate > 0.0 ||
         !ms.config.forcedsplits_filename.empty() ||
         std::fabs(ms.config.pos_bagging_fraction - 1.0) > kEpsilon ||
         std::fabs(ms.config.neg_bagging_fraction - 1.0) > kEpsilon) {
       Log::Fatal("CUDAEnsembleTrainer: member %zu sets an unsupported override "
-                 "(linear_tree/vector_leaf/era_split/nesterov/bagging_by_query/num_gpu>1/goss/mvs/langevin/model_shrink_rate/reg_sqrt/pos_or_neg_bagging_fraction/forcedsplits).",
+                 "(linear_tree/vector_leaf/era_split/nesterov/pgbm_leaf_variance/bagging_by_query/num_gpu>1/goss/mvs/langevin/model_shrink_rate/reg_sqrt/pos_or_neg_bagging_fraction/forcedsplits).",
                  k);
     }
     if (obj_kind_ == ObjKind::kBinary) {

@@ -18,6 +18,7 @@ import importlib
 import inspect
 import io
 import json
+import math
 import operator
 import os
 import warnings
@@ -8324,6 +8325,373 @@ class Booster:
         if num_out > 1 and width == 2 * num_out:
             return out_preds.reshape((nrow, num_out, 2))
         return out_preds.reshape((nrow, width))
+
+    @staticmethod
+    def _pgbm_norm_ppf(p: float) -> float:
+        """Inverse standard normal CDF (Acklam's rational approximation, |err| < 1.15e-9)."""
+        if not (0.0 < p < 1.0):
+            raise ValueError(f"Probability p must be strictly in (0, 1), got {p}")
+        a1 = -3.969683028665376e01
+        a2 = 2.209460984245205e02
+        a3 = -2.759285104469687e02
+        a4 = 1.383577518672690e02
+        a5 = -3.066479806614716e01
+        a6 = 2.506628277459239e00
+        b1 = -5.447609879822406e01
+        b2 = 1.615858368580409e02
+        b3 = -1.556989798598866e02
+        b4 = 6.680131188771972e01
+        b5 = -1.328068155288572e01
+        c1 = -7.784894002430293e-03
+        c2 = -3.223964580411365e-01
+        c3 = -2.400758277161838e00
+        c4 = -2.549732539343734e00
+        c5 = 4.374664141464968e00
+        c6 = 2.938163982698783e00
+        d1 = 7.784695709041462e-03
+        d2 = 3.224671290700398e-01
+        d3 = 2.445134137142996e00
+        d4 = 3.754408661907416e00
+        p_low = 0.02425
+        p_high = 1.0 - p_low
+        if p < p_low:
+            q = math.sqrt(-2.0 * math.log(p))
+            return (((((c1 * q + c2) * q + c3) * q + c4) * q + c5) * q + c6) / (
+                (((d1 * q + d2) * q + d3) * q + d4) * q + 1.0
+            )
+        if p <= p_high:
+            q = p - 0.5
+            r = q * q
+            return (
+                (((((a1 * r + a2) * r + a3) * r + a4) * r + a5) * r + a6)
+                * q
+                / (((((b1 * r + b2) * r + b3) * r + b4) * r + b5) * r + 1.0)
+            )
+        q = math.sqrt(-2.0 * math.log(1.0 - p))
+        return -(((((c1 * q + c2) * q + c3) * q + c4) * q + c5) * q + c6) / (
+            (((d1 * q + d2) * q + d3) * q + d4) * q + 1.0
+        )
+
+    def _prepare_pgbm_matrix(
+        self,
+        data: _FALCATA_PredictDataType,
+        validate_features: bool,
+        device: Optional[str],
+        start_iteration: int,
+        num_iteration: int,
+        kwargs: Dict[str, Any],
+    ) -> Tuple[np.ndarray, bool]:
+        if isinstance(data, pd_DataFrame):
+            if validate_features:
+                _validate_dataframe_feature_names(self._handle, data)
+            if data.shape[0] == 0:
+                mat = np.empty((0, data.shape[1]), dtype=np.float32)
+            else:
+                mat = _data_from_pandas(
+                    data=data,
+                    feature_name=[],
+                    categorical_feature=[],
+                    pandas_categorical=self.pandas_categorical,
+                )[0]
+        elif _is_scipy_spmatrix(data):
+            mat = data.toarray()
+        else:
+            mat = np.asarray(data)
+
+        if mat.ndim != 2:
+            raise ValueError(f"Expected 2D input for PGBM prediction/calibration, got {mat.ndim}D array")
+        if mat.shape[0] > 2_147_483_647 or mat.shape[1] > 2_147_483_647:
+            raise ValueError(f"Matrix shape {mat.shape} exceeds int32 C API limit")
+
+        if device == "cpu":
+            chosen = "cpu"
+        elif device is None and not self._trained_on_cuda():
+            chosen = "cpu"
+        else:
+            chosen = self._predict_device(
+                mat, device, kwargs, False, start_iteration, num_iteration, _C_API_PREDICT_LEAF_INDEX
+            )
+        use_cuda = chosen == "cuda"
+        if mat.dtype not in (np.float32, np.float64):
+            mat = mat.astype(np.float32 if use_cuda else np.float64, copy=False)
+        if not (mat.flags.c_contiguous or mat.flags.f_contiguous):
+            mat = np.ascontiguousarray(mat)
+        return mat, use_cuda
+
+    def predict_pgbm(
+        self,
+        data: _FALCATA_PredictDataType,
+        *,
+        start_iteration: int = 0,
+        num_iteration: Optional[int] = None,
+        tree_correlation: Optional[float] = None,
+        init_var: Optional[float] = None,
+        raw_score: bool = False,
+        validate_features: bool = False,
+        device: Optional[str] = None,
+        **kwargs: Any,
+    ) -> Tuple[np.ndarray, np.ndarray]:
+        """Predict PGBM-style propagated mean and variance for each row.
+
+        Requires a Booster trained with ``pgbm_leaf_variance=True``. Uses the
+        per-leaf delta-method variances recorded during training and propagates
+        predictive variance through the ensemble:
+        ``var_t = max(0, var_{t-1} + v_t - 2 * tree_correlation * sqrt(var_{t-1} * v_t))``.
+
+        Parameters
+        ----------
+        data : numpy.ndarray, pandas.DataFrame, or scipy.sparse matrix
+            2D feature matrix to predict.
+        start_iteration : int, optional (default=0)
+            First iteration index (0-based).
+        num_iteration : int or None, optional (default=None)
+            Number of iterations to evaluate. If None, uses ``best_iteration`` if set,
+            else all remaining iterations.
+        tree_correlation : float or None, optional (default=None)
+            Cross-tree correlation in ``[-1.0, 0.5]``. If None, uses the model's stored
+            ``pgbm_tree_correlation`` (default ``0.03`` or calibrated value).
+        init_var : float or None, optional (default=None)
+            Override for baseline variance ``V_0 >= 0.0``. If None, uses the model's
+            stored baseline variance (default ``0.0``).
+        raw_score : bool, optional (default=False)
+            If True, skip objective output transforms and return raw-space ``(mean, var)``.
+        validate_features : bool, optional (default=False)
+            If True and ``data`` is a pandas DataFrame, verify feature names match training.
+        device : str or None, optional (default=None)
+            ``"cpu"``, ``"cuda"``/``"gpu"``, or ``None`` (auto-routes like :meth:`predict`).
+        **kwargs
+            Additional prediction parameters (e.g. ``num_threads``, ``gpu_device_id``).
+
+        Returns
+        -------
+        mean : numpy.ndarray of shape (nrow,)
+            Predicted mean for each row.
+        variance : numpy.ndarray of shape (nrow,)
+            Propagated predictive variance for each row (always ``>= 0.0``).
+        """
+        if num_iteration is None:
+            num_iteration = self.best_iteration if self.best_iteration > 0 else -1
+        tc_c = None
+        tc_ptr = None
+        if tree_correlation is not None:
+            tc = float(tree_correlation)
+            if not math.isfinite(tc) or tc < -1.0 or tc > 0.5:
+                raise ValueError(f"tree_correlation must be finite and in [-1.0, 0.5], got {tree_correlation!r}")
+            tc_c = ctypes.c_double(tc)
+            tc_ptr = ctypes.byref(tc_c)
+        iv_c = None
+        iv_ptr = None
+        if init_var is not None:
+            iv = float(init_var)
+            if not math.isfinite(iv) or iv < 0.0:
+                raise ValueError(f"init_var must be finite and >= 0.0, got {init_var!r}")
+            iv_c = ctypes.c_double(iv)
+            iv_ptr = ctypes.byref(iv_c)
+
+        mat, use_cuda = self._prepare_pgbm_matrix(
+            data, validate_features, device, start_iteration, num_iteration, kwargs
+        )
+        nrow, ncol = mat.shape
+        is_row_major = 1 if mat.flags.c_contiguous else 0
+        ptr_data = mat.ctypes.data_as(ctypes.c_void_p)
+        type_ptr_data = _C_API_DTYPE_FLOAT32 if mat.dtype == np.float32 else _C_API_DTYPE_FLOAT64
+        param_str = _c_str(_param_dict_to_str(kwargs)) if kwargs else _EMPTY_C_STR
+
+        out_buf = np.empty(nrow * 2, dtype=np.float64)
+        out_len = ctypes.c_int64(0)
+        _safe_call(
+            _LIB.FLC_BoosterPredictPGBMForMat(
+                self._handle,
+                ptr_data,
+                ctypes.c_int(type_ptr_data),
+                ctypes.c_int32(nrow),
+                ctypes.c_int32(ncol),
+                ctypes.c_int(is_row_major),
+                ctypes.c_int(start_iteration),
+                ctypes.c_int(num_iteration),
+                tc_ptr,
+                iv_ptr,
+                ctypes.c_int(1 if raw_score else 0),
+                ctypes.c_int(1 if use_cuda else 0),
+                param_str,
+                ctypes.c_int64(out_buf.size),
+                ctypes.byref(out_len),
+                out_buf.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+            )
+        )
+        out_2d = out_buf.reshape((nrow, 2))
+        return out_2d[:, 0].copy(), out_2d[:, 1].copy()
+
+    def predict_pgbm_interval(
+        self,
+        data: _FALCATA_PredictDataType,
+        *,
+        alpha: float = 0.1,
+        start_iteration: int = 0,
+        num_iteration: Optional[int] = None,
+        tree_correlation: Optional[float] = None,
+        init_var: Optional[float] = None,
+        raw_score: bool = False,
+        validate_features: bool = False,
+        device: Optional[str] = None,
+        **kwargs: Any,
+    ) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """Predict symmetric Gaussian ``(1 - alpha)`` intervals from PGBM mean and variance.
+
+        Parameters
+        ----------
+        data : numpy.ndarray, pandas.DataFrame, or scipy.sparse matrix
+            2D feature matrix to predict.
+        alpha : float, optional (default=0.1)
+            Miscoverage level in ``(0, 1)`` (e.g. ``0.1`` for 90% intervals).
+        start_iteration : int, optional (default=0)
+            First iteration index (0-based).
+        num_iteration : int or None, optional (default=None)
+            Number of iterations to evaluate.
+        tree_correlation : float or None, optional (default=None)
+            Cross-tree correlation in ``[-1.0, 0.5]`` (None uses model default).
+        init_var : float or None, optional (default=None)
+            Baseline variance override ``>= 0.0`` (None uses model baseline variance, default ``0.0``).
+        raw_score : bool, optional (default=False)
+            If True, compute intervals in raw-score space.
+        validate_features : bool, optional (default=False)
+            If True and ``data`` is a pandas DataFrame, verify feature names match training.
+        device : str or None, optional (default=None)
+            ``"cpu"``, ``"cuda"``/``"gpu"``, or ``None``.
+        **kwargs
+            Additional prediction parameters.
+
+        Returns
+        -------
+        mean : numpy.ndarray of shape (nrow,)
+            Predicted mean.
+        lower : numpy.ndarray of shape (nrow,)
+            Lower interval bound ``mean - z_{1 - alpha/2} * sqrt(variance)``.
+        upper : numpy.ndarray of shape (nrow,)
+            Upper interval bound ``mean + z_{1 - alpha/2} * sqrt(variance)``.
+        """
+        alpha_f = float(alpha)
+        if not math.isfinite(alpha_f) or not (0.0 < alpha_f < 1.0):
+            raise ValueError(f"alpha must be finite and strictly in (0, 1), got {alpha!r}")
+        mean, var = self.predict_pgbm(
+            data,
+            start_iteration=start_iteration,
+            num_iteration=num_iteration,
+            tree_correlation=tree_correlation,
+            init_var=init_var,
+            raw_score=raw_score,
+            validate_features=validate_features,
+            device=device,
+            **kwargs,
+        )
+        z = self._pgbm_norm_ppf(1.0 - 0.5 * alpha_f)
+        half = z * np.sqrt(np.maximum(var, 0.0))
+        return mean, mean - half, mean + half
+
+    def calibrate_pgbm(
+        self,
+        data: _FALCATA_PredictDataType,
+        label: _FALCATA_LabelType,
+        *,
+        sample_weight: Optional[_FALCATA_WeightType] = None,
+        start_iteration: int = 0,
+        num_iteration: Optional[int] = None,
+        init_var: Optional[float] = None,
+        raw_score: bool = False,
+        validate_features: bool = False,
+        device: Optional[str] = None,
+        update_booster: bool = True,
+        **kwargs: Any,
+    ) -> Tuple[float, float]:
+        """Calibrate ``pgbm_tree_correlation`` in ``[-1.0, 0.5]`` by minimizing Gaussian NLL on validation data.
+
+        Parameters
+        ----------
+        data : numpy.ndarray, pandas.DataFrame, or scipy.sparse matrix
+            2D validation feature matrix.
+        label : array-like of shape (nrow,)
+            Validation target values.
+        sample_weight : array-like of shape (nrow,) or None, optional (default=None)
+            Optional non-negative sample weights.
+        start_iteration : int, optional (default=0)
+            First iteration index (0-based).
+        num_iteration : int or None, optional (default=None)
+            Number of iterations to evaluate.
+        init_var : float or None, optional (default=None)
+            Override for baseline variance ``V_0 >= 0.0`` (None uses model baseline variance).
+        raw_score : bool, optional (default=False)
+            If True, calibrate in raw-score space.
+        validate_features : bool, optional (default=False)
+            If True and ``data`` is a pandas DataFrame, verify feature names match training.
+        device : str or None, optional (default=None)
+            ``"cpu"``, ``"cuda"``/``"gpu"``, or ``None``.
+        update_booster : bool, optional (default=True)
+            If True, store the calibrated correlation as this Booster's default ``pgbm_tree_correlation``
+            (persisted across future :meth:`predict_pgbm` calls and model serialization).
+        **kwargs
+            Additional prediction parameters.
+
+        Returns
+        -------
+        tree_correlation : float
+            Calibrated ``tree_correlation`` in ``[-1.0, 0.5]``.
+        best_nll : float
+            Achieved validation Gaussian NLL at the calibrated correlation.
+        """
+        if num_iteration is None:
+            num_iteration = self.best_iteration if self.best_iteration > 0 else -1
+        iv_c = None
+        iv_ptr = None
+        if init_var is not None:
+            iv = float(init_var)
+            if not math.isfinite(iv) or iv < 0.0:
+                raise ValueError(f"init_var must be finite and >= 0.0, got {init_var!r}")
+            iv_c = ctypes.c_double(iv)
+            iv_ptr = ctypes.byref(iv_c)
+
+        mat, use_cuda = self._prepare_pgbm_matrix(
+            data, validate_features, device, start_iteration, num_iteration, kwargs
+        )
+        nrow, ncol = mat.shape
+        y = np.ascontiguousarray(np.asarray(label, dtype=np.float64)).ravel()
+        if y.shape[0] != nrow:
+            raise ValueError(f"label length ({y.shape[0]}) does not match data rows ({nrow})")
+        w_ptr = None
+        if sample_weight is not None:
+            w = np.ascontiguousarray(np.asarray(sample_weight, dtype=np.float64)).ravel()
+            if w.shape[0] != nrow:
+                raise ValueError(f"sample_weight length ({w.shape[0]}) does not match data rows ({nrow})")
+            w_ptr = w.ctypes.data_as(ctypes.POINTER(ctypes.c_double))
+
+        is_row_major = 1 if mat.flags.c_contiguous else 0
+        ptr_data = mat.ctypes.data_as(ctypes.c_void_p)
+        type_ptr_data = _C_API_DTYPE_FLOAT32 if mat.dtype == np.float32 else _C_API_DTYPE_FLOAT64
+        param_str = _c_str(_param_dict_to_str(kwargs)) if kwargs else _EMPTY_C_STR
+
+        out_corr = ctypes.c_double(0.0)
+        out_nll = ctypes.c_double(0.0)
+        _safe_call(
+            _LIB.FLC_BoosterCalibratePGBM(
+                self._handle,
+                ptr_data,
+                ctypes.c_int(type_ptr_data),
+                ctypes.c_int32(nrow),
+                ctypes.c_int32(ncol),
+                ctypes.c_int(is_row_major),
+                y.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+                w_ptr,
+                ctypes.c_int(start_iteration),
+                ctypes.c_int(num_iteration),
+                iv_ptr,
+                ctypes.c_int(1 if raw_score else 0),
+                ctypes.c_int(1 if use_cuda else 0),
+                ctypes.c_int(1 if update_booster else 0),
+                param_str,
+                ctypes.byref(out_corr),
+                ctypes.byref(out_nll),
+            )
+        )
+        return float(out_corr.value), float(out_nll.value)
 
     def refit(
         self,

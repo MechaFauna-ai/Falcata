@@ -1750,6 +1750,9 @@ def _try_batched_cuda_cv(
         nesterov_raw = canon_params.get("nesterov", False)
         if _is_native_truthy(nesterov_raw):
             _reject("nesterov=True is not supported in batched CUDA CV")
+        pgbm_raw = canon_params.get("pgbm_leaf_variance", False)
+        if _is_native_truthy(pgbm_raw):
+            _reject("pgbm_leaf_variance=True is not supported in batched CUDA CV")
 
         obj_raw = canon_params.get("objective")
         obj = "regression" if obj_raw is None else str(obj_raw).lower()

@@ -2405,6 +2405,234 @@ void CUDAPredictor::PredictVirtualEnsemble(const Boosting* boosting,
   }
 }
 
+void CUDAPredictor::PredictPGBM(const Boosting* boosting,
+                                const Boosting::PredictRange& range,
+                                double tree_correlation,
+                                double init_var,
+                                bool raw_score,
+                                const CUDAPredictRequest& req,
+                                CUDAPredictStats* stats) {
+  if (req.data_type != C_API_DTYPE_FLOAT32 && req.data_type != C_API_DTYPE_FLOAT64) {
+    Log::Fatal("CUDA PGBM predictor: the input must be float32 or float64");
+  }
+  const Boosting::TreeRangeView view = boosting->RangeShape(range);
+  if (view.num_tree_per_iteration != 1 || view.num_output != 1 || view.vector_leaf) {
+    Log::Fatal("CUDA PGBM predictor: only single-output scalar-leaf models are supported.");
+  }
+  if (!boosting->HasPGBMLeafVariance(range.start_iteration, range.num_iteration)) {
+    Log::Fatal("CUDA PGBM predictor: model trees in [%d, %d) do not carry PGBM leaf variances; "
+               "train with pgbm_leaf_variance=true.",
+               range.start_iteration, range.start_iteration + range.num_iteration);
+  }
+  const int num_trees = range.num_iteration;
+  const bool is_double = req.data_type == C_API_DTYPE_FLOAT64;
+  const size_t elem = is_double ? sizeof(double) : sizeof(float);
+  DeviceGuard guard(req.device_id);
+  const int device_id = guard.device();
+
+  Boosting::OutputConversion conv;
+  conv.kind = Boosting::OutputConversion::kNone;
+  if (!raw_score) {
+    conv = boosting->DescribeOutputConversion(range);
+    if (conv.kind == Boosting::OutputConversion::kHostOnly) {
+      Log::Fatal("CUDA PGBM predictor: raw_score=false is not supported for custom or host-only output transforms; "
+                 "pass raw_score=true.");
+    }
+  }
+
+  if (req.num_row == 0) {
+    return;
+  }
+
+  double* dst = reinterpret_cast<double*>(req.out);
+  if (num_trees == 0) {
+    double mu = 0.0;
+    double var = init_var;
+    if (!raw_score) {
+      Boosting::ApplyPGBMOutputConversion(conv, &mu, &var);
+    }
+    for (int64_t r = 0; r < req.num_row; ++r) {
+      dst[r * 2] = mu;
+      dst[r * 2 + 1] = var;
+    }
+    return;
+  }
+
+  std::shared_ptr<const CUDAPackedForest> forest = GetForest(boosting, device_id, is_double, false);
+  stats->forest_bytes = forest->Bytes();
+
+  std::shared_ptr<const CUDADeviceCatCTRPool> dev_cat_ctr = GetCatCTRPool(boosting, device_id);
+  std::shared_ptr<const CUDADeviceFeaturePool> dev_fp = GetFeaturePool(boosting, device_id);
+  std::shared_ptr<const CUDADeviceObliquePool> dev_oblique = GetObliquePool(boosting, device_id);
+  const int32_t ctr_cols = (dev_cat_ctr != nullptr)
+                               ? (dev_cat_ctr->num_raw_features() + dev_cat_ctr->num_ctr_features())
+                               : req.num_col;
+  const int32_t fp_cols = (dev_fp != nullptr) ? dev_fp->total_augmented_features() : ctr_cols;
+  const int32_t aug_cols = (dev_oblique != nullptr) ? dev_oblique->total_augmented_features() : fp_cols;
+  if (dev_cat_ctr != nullptr) stats->forest_bytes += dev_cat_ctr->Bytes();
+  if (dev_fp != nullptr) stats->forest_bytes += dev_fp->Bytes();
+  if (dev_oblique != nullptr) stats->forest_bytes += dev_oblique->Bytes();
+
+  const int tree_begin = range.start_iteration;
+  if (forest->num_trees() < tree_begin + num_trees) {
+    Log::Fatal("CUDA PGBM predictor: packed model has %d trees, need %d",
+               forest->num_trees(), tree_begin + num_trees);
+  }
+
+  const bool row_major = req.col_stride == 1 && req.row_stride == req.num_col;
+  const bool col_major = req.row_stride == 1 && req.col_stride == req.num_row;
+  if (!row_major && !col_major) {
+    Log::Fatal("CUDA PGBM predictor: host input must be C- or F-contiguous");
+  }
+
+  std::vector<int64_t> h_leaf_offsets;
+  std::vector<double> h_leaf_values;
+  std::vector<double> h_leaf_vars;
+  boosting->PackPGBMLeafTables(range.start_iteration, range.num_iteration,
+                               &h_leaf_offsets, &h_leaf_values, &h_leaf_vars);
+
+  const size_t raw_in_row_bytes = std::max<size_t>(1, static_cast<size_t>(req.num_col)) * elem;
+  const size_t ctr_in_row_bytes = (dev_cat_ctr != nullptr) ? (static_cast<size_t>(ctr_cols) * elem) : size_t(0);
+  const size_t fp_in_row_bytes = (dev_fp != nullptr) ? (static_cast<size_t>(fp_cols) * elem) : size_t(0);
+  const size_t aug_in_row_bytes = (dev_oblique != nullptr) ? (static_cast<size_t>(aug_cols) * elem) : size_t(0);
+  const size_t leaf_row_bytes = static_cast<size_t>(num_trees) * sizeof(int32_t);
+  const size_t out_row_bytes = 2 * sizeof(double);
+  const size_t row_bytes = raw_in_row_bytes + ctr_in_row_bytes + fp_in_row_bytes + aug_in_row_bytes +
+                           leaf_row_bytes + out_row_bytes;
+
+  size_t budget = size_t(32) << 20;
+  if (static_cast<size_t>(req.num_row) * row_bytes > budget) {
+    size_t free_bytes = 0, total_bytes = 0;
+    CUDASUCCESS_OR_FATAL(cudaMemGetInfo(&free_bytes, &total_bytes));
+    budget = std::min<size_t>(std::max<size_t>(free_bytes / 8, size_t(32) << 20), size_t(512) << 20);
+  }
+  int64_t chunk_rows = std::max<int64_t>(1, std::min<int64_t>(req.num_row, static_cast<int64_t>(budget / row_bytes)));
+  if (FalcataDebug().predict_chunk_rows > 0) {
+    chunk_rows = std::min<int64_t>(req.num_row, FalcataDebug().predict_chunk_rows);
+  }
+  const int64_t num_chunks = (req.num_row + chunk_rows - 1) / chunk_rows;
+  stats->num_chunks = num_chunks;
+  stats->chunk_rows = chunk_rows;
+
+  Scratch scratch(this, device_id);
+  cudaStream_t stream = scratch.Stream(0);
+
+  CUDAVector<int64_t> d_leaf_offsets(h_leaf_offsets.size());
+  CUDAVector<double> d_leaf_values(h_leaf_values.size());
+  CUDAVector<double> d_leaf_vars(h_leaf_vars.size());
+  CUDASUCCESS_OR_FATAL(cudaMemcpyAsync(d_leaf_offsets.RawData(), h_leaf_offsets.data(),
+                                       h_leaf_offsets.size() * sizeof(int64_t),
+                                       cudaMemcpyHostToDevice, stream));
+  if (!h_leaf_values.empty()) {
+    CUDASUCCESS_OR_FATAL(cudaMemcpyAsync(d_leaf_values.RawData(), h_leaf_values.data(),
+                                         h_leaf_values.size() * sizeof(double),
+                                         cudaMemcpyHostToDevice, stream));
+    CUDASUCCESS_OR_FATAL(cudaMemcpyAsync(d_leaf_vars.RawData(), h_leaf_vars.data(),
+                                         h_leaf_vars.size() * sizeof(double),
+                                         cudaMemcpyHostToDevice, stream));
+  }
+
+  const size_t in_bytes = static_cast<size_t>(chunk_rows) * static_cast<size_t>(req.num_col) * elem + 1;
+  char* in_buf = reinterpret_cast<char*>(scratch.Get(in_bytes, 0, stream, 1));
+  stats->scratch_bytes += static_cast<int64_t>(in_bytes);
+
+  char* ctr_buf = nullptr;
+  if (dev_cat_ctr != nullptr) {
+    const size_t bytes = static_cast<size_t>(chunk_rows) * static_cast<size_t>(ctr_cols) * elem + 1;
+    ctr_buf = reinterpret_cast<char*>(scratch.Get(bytes, 0, stream, 5));
+    stats->scratch_bytes += static_cast<int64_t>(bytes);
+  }
+  char* fp_buf = nullptr;
+  if (dev_fp != nullptr) {
+    const size_t bytes = static_cast<size_t>(chunk_rows) * static_cast<size_t>(fp_cols) * elem + 1;
+    fp_buf = reinterpret_cast<char*>(scratch.Get(bytes, 0, stream, 6));
+    stats->scratch_bytes += static_cast<int64_t>(bytes);
+  }
+  char* aug_buf = nullptr;
+  if (dev_oblique != nullptr) {
+    const size_t bytes = static_cast<size_t>(chunk_rows) * static_cast<size_t>(aug_cols) * elem + 1;
+    aug_buf = reinterpret_cast<char*>(scratch.Get(bytes, 0, stream, 4));
+    stats->scratch_bytes += static_cast<int64_t>(bytes);
+  }
+  const size_t leaf_bytes = static_cast<size_t>(chunk_rows) * leaf_row_bytes + 1;
+  int32_t* leaf_buf = reinterpret_cast<int32_t*>(scratch.Get(leaf_bytes, 0, stream, 7));
+  stats->scratch_bytes += static_cast<int64_t>(leaf_bytes);
+
+  const size_t out_bytes = static_cast<size_t>(chunk_rows) * out_row_bytes + 1;
+  double* out_buf = reinterpret_cast<double*>(scratch.Get(out_bytes, 0, stream, 2));
+  stats->scratch_bytes += static_cast<int64_t>(out_bytes);
+
+  RunContext ctx;
+  ctx.num_feature = view.num_feature;
+  ctx.device = device_id;
+  ctx.max_depth = forest->max_depth();
+  ctx.deterministic = true;
+  ctx.scratch = &scratch;
+  ctx.lane = 0;
+
+  const char* src = reinterpret_cast<const char*>(req.data);
+
+  for (int64_t c = 0; c < num_chunks; ++c) {
+    const int64_t r0 = c * chunk_rows;
+    const int64_t nr = std::min<int64_t>(chunk_rows, req.num_row - r0);
+    if (req.num_col > 0) {
+      if (row_major) {
+        CUDASUCCESS_OR_FATAL(cudaMemcpyAsync(in_buf, src + r0 * req.num_col * elem,
+                                             static_cast<size_t>(nr) * static_cast<size_t>(req.num_col) * elem,
+                                             cudaMemcpyHostToDevice, stream));
+      } else {
+        CUDASUCCESS_OR_FATAL(cudaMemcpy2DAsync(in_buf, static_cast<size_t>(nr) * elem, src + r0 * elem,
+                                               static_cast<size_t>(req.num_row) * elem,
+                                               static_cast<size_t>(nr) * elem, req.num_col,
+                                               cudaMemcpyHostToDevice, stream));
+      }
+    }
+    const int64_t rs = row_major ? req.num_col : 1;
+    const int64_t cs = row_major ? 1 : nr;
+    const void* score_in = in_buf;
+    int32_t score_cols = req.num_col;
+    int64_t score_rs = rs;
+    int64_t score_cs = cs;
+    if (dev_cat_ctr != nullptr) {
+      LaunchEmbeddedCatCTRTransformCUDA(*dev_cat_ctr, score_in, req.data_type, nr, score_rs, score_cs,
+                                        ctr_buf, stream);
+      score_in = ctr_buf;
+      score_cols = ctr_cols;
+      score_rs = ctr_cols;
+      score_cs = 1;
+    }
+    if (dev_fp != nullptr) {
+      LaunchEmbeddedFeaturePoolTransformCUDA(*dev_fp, score_in, req.data_type, nr, score_rs, score_cs,
+                                             fp_buf, stream);
+      score_in = fp_buf;
+      score_cols = fp_cols;
+      score_rs = fp_cols;
+      score_cs = 1;
+    }
+    if (dev_oblique != nullptr) {
+      LaunchEmbeddedObliqueTransformCUDA(*dev_oblique, score_in, req.data_type, nr, score_rs, score_cs,
+                                         aug_buf, stream);
+      score_in = aug_buf;
+      score_cols = aug_cols;
+      score_rs = aug_cols;
+      score_cs = 1;
+    }
+    if (is_double) {
+      DeviceRows<double> rows{reinterpret_cast<const double*>(score_in), nr, score_cols, score_rs, score_cs};
+      RunRows(*forest, view, tree_begin, num_trees, C_API_PREDICT_LEAF_INDEX, rows, leaf_buf, stream, ctx);
+    } else {
+      DeviceRows<float> rows{reinterpret_cast<const float*>(score_in), nr, score_cols, score_rs, score_cs};
+      RunRows(*forest, view, tree_begin, num_trees, C_API_PREDICT_LEAF_INDEX, rows, leaf_buf, stream, ctx);
+    }
+    LaunchPGBMPropagateKernel(leaf_buf, d_leaf_offsets.RawData(), d_leaf_values.RawData(), d_leaf_vars.RawData(),
+                              nr, num_trees, tree_correlation, init_var, conv, out_buf, stream);
+    CUDASUCCESS_OR_FATAL(cudaMemcpyAsync(dst + r0 * 2, out_buf,
+                                         static_cast<size_t>(nr) * 2 * sizeof(double),
+                                         cudaMemcpyDeviceToHost, stream));
+    CUDASUCCESS_OR_FATAL(cudaStreamSynchronize(stream));
+  }
+}
+
 namespace {
 
 /*! \brief a job of PredictMany once its forest and plan are known */

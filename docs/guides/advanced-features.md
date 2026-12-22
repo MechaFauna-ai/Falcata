@@ -846,3 +846,51 @@ bst = flc.train(
     valid_sets=[dvalid],
 )
 ```
+
+---
+
+## 17. PGBM-Style Leaf Variance Propagation (`pgbm_leaf_variance=True`)
+
+Falcata provides native CPU and CUDA **PGBM-style leaf variance propagation** (Sprangers, Schelter & de Rijke, *Probabilistic Gradient Boosting Machines for Large-Scale Probabilistic Regression*, `arXiv:2106.01682`) for fast probabilistic point-and-variance forecasts from a single point-trained GBDT ensemble:
+
+- **Lightweight delta-method leaf variances**:
+  - Enable `pgbm_leaf_variance=True` (alias `pgbm=True`) on any single-output scalar-leaf `boosting="gbdt"` model with Newton-step leaves (CPU or CUDA, leaf-wise or oblivious, quantized or non-quantized).
+  - After each tree is grown, Falcata computes the exact cancellation-free sample variance of each leaf's Newton step (`arXiv:2106.01682` Eq. 14) on CPU (OpenMP) or CUDA (two-pass warp-shuffle kernel, zero FP64 atomics):
+    $$\hat{v}_j^{\text{raw}} = \frac{1}{(n_j - 1)\hat{H}_j^2}\sum_{i \in L_j} \left((g_i - \mu_{g,j}) - \frac{\mu_{g,j}}{\hat{H}_j}(h_i - \mu_{h,j})\right)^2, \quad \hat{H}_j = \mu_{h,j} + \frac{\lambda_{L2}}{n_j}$$
+    For weighted datasets (`weights` provided), Falcata automatically uses the reliability-weighted generalization over strictly positive weights ($w_i > 0$, denominator $W - W_2 / W$ with $\hat{H}_w = \bar{h}_w + \lambda_{L2}/W$), ignoring zero-weight rows cleanly.
+  - Shrinkage-scaled leaf variances $\tilde{v}_j = \eta^2 \hat{v}_j^{\text{raw}}$ are stored directly inside each `Tree` (scaling automatically with `learning_rate`, `model_shrink_rate`, and Nesterov rescaling) and persisted losslessly in both text models (`leaf_var=`, `pgbm_init_var=`, `pgbm_tree_correlation=`) and homogeneous FALB binary models (`kSecLeafVar`).
+- **Propagated prediction, intervals, and NLL calibration**:
+  - `booster.predict_pgbm(X)` propagates mean and variance in exact tree order (`arXiv:2106.01682` Eq. 16) on CPU or CUDA (`var_t = max(0, var_{t-1} + v_t - 2 * rho * sqrt(var_{t-1}) * sqrt(v_t))`), starting from `init_var=0.0` by default (with an optional non-negative `init_var` prior override). For `raw_score=False`:
+    - log-link objectives (`poisson`, `gamma`, `tweedie`, `aft`) emit exact LogNormal moments ($E[e^Z] = e^{\mu + v/2}$, which differs from `predict()`'s plug-in $e^\mu$, and $\mathrm{Var}[e^Z]$ evaluated in log space),
+    - `binary` / `xentropy` / `fairgbm` emit delta-method probability variance,
+    - `reg_sqrt` emits exact signed-square Gaussian moments for $Y = \operatorname{sign}(Z) Z^2$,
+    - custom/host-only output transforms require `raw_score=True`.
+  - `booster.predict_pgbm_interval(X, alpha=0.1)` returns `(mean, lower, upper)` symmetric Gaussian `(1 - alpha)` prediction intervals (zero SciPy dependency). For finite-sample distribution-free coverage guarantees, tune `calibrate_pgbm` on a validation split and calibrate `falcata.ConformalRegressor(booster, method="normalized")` on a separate held-out calibration split using `sigma_cal=np.sqrt(var_cal)` / `sigma=np.sqrt(var_test)`.
+  - `booster.calibrate_pgbm(X_val, y_val)` tunes `pgbm_tree_correlation` in `[-1.0, 0.5]` by minimizing validation Gaussian NLL via a coarse bracket plus golden-section search in C++ (reusing a single cached leaf pass on CPU or CUDA) and updates the Booster's stored `pgbm_tree_correlation` without mutating other model parameters.
+- **Key parameters**: `pgbm_leaf_variance` (`bool`, default `False`), `pgbm_tree_correlation` (`double`, default `0.03`, in `[-1.0, 0.5]`).
+- **Constraints**: Requires `boosting="gbdt"`, `data_sample_strategy="bagging"` (rejects `goss`/`mvs`), single-output scalar-leaf Newton objectives (rejects renewed-leaf objectives `regression_l1`, `quantile`, `mape`), single-GPU / single-machine training, and rejects `linear_tree=True`, `post_prune_gamma > 0`, `honest=True`, `langevin=True`, `row_mult`, `trees_per_gradient > 1`, `bagging_by_query=True`, batched CUDA CV (`flc.cv(..., batched="auto")` automatically falls back to standard per-fold training), and `tree_mode="vector_leaf"`. `refit()` clears stored leaf variances; FALB binary serialization rejects mixed models where only a subset of trees carry `leaf_var`.
+
+```python
+import falcata as flc
+
+bst = flc.train(
+    {
+        "objective": "regression",
+        "pgbm_leaf_variance": True,
+        "pgbm_tree_correlation": 0.03,
+        "device_type": "cuda",
+        "num_leaves": 31,
+        "learning_rate": 0.05,
+        "verbosity": -1,
+    },
+    flc.Dataset(X_train, label=y_train),
+    num_boost_round=200,
+)
+
+# Optional: calibrate tree_correlation on held-out validation data
+rho, val_nll = bst.calibrate_pgbm(X_val, y_val)
+
+# Predict (mean, variance) and 90% Gaussian prediction intervals on GPU or CPU
+mean, var = bst.predict_pgbm(X_test)
+mean, lo, hi = bst.predict_pgbm_interval(X_test, alpha=0.1)
+```

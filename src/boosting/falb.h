@@ -52,8 +52,9 @@ enum Flags : uint64_t {
   kFlagHasCategorical = 1ULL << 2,
   kFlagHasLinearTrees = 1ULL << 3,  // piecewise-linear leaf sections present
   kFlagHasOblique = 1ULL << 4,      // sparse oblique split sections present
+  kFlagHasLeafVar = 1ULL << 5,      // PGBM per-leaf variance section present
   // every bit this build understands; anything else is "required unknown"
-  kFlagKnownMask = kFlagHasStats | kFlagHasDiagnostics | kFlagHasCategorical | kFlagHasLinearTrees | kFlagHasOblique,
+  kFlagKnownMask = kFlagHasStats | kFlagHasDiagnostics | kFlagHasCategorical | kFlagHasLinearTrees | kFlagHasOblique | kFlagHasLeafVar,
 };
 
 enum SectionId : uint32_t {
@@ -81,6 +82,7 @@ enum SectionId : uint32_t {
   kSecLinearLeafNumFeats = 22,
   kSecLinearFeatures = 23,
   kSecLinearCoeffs = 24,
+  kSecLeafVar = 25,
 };
 
 enum DType : uint32_t {

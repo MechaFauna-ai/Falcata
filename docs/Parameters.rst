@@ -739,6 +739,14 @@ Learning Control Parameters
 
    -  if ``true``, enables O'Donoghue-Candes adaptive gradient restart for ``nesterov=true``, resetting momentum whenever the combined step opposes the negative lookahead gradient
 
+-  ``pgbm_leaf_variance`` :raw-html:`<a id="pgbm_leaf_variance" title="Permalink to this parameter" href="#pgbm_leaf_variance">&#x1F517;&#xFE0E;</a>`, default = ``false``, type = bool, aliases: ``pgbm``
+
+   -  compute and store PGBM (Sprangers et al., JMLR 2021) per-leaf delta-method gradient/Hessian variance during single-output GBDT training for probabilistic ``(mean, variance)`` prediction via ``predict_pgbm()``
+
+-  ``pgbm_tree_correlation`` :raw-html:`<a id="pgbm_tree_correlation" title="Permalink to this parameter" href="#pgbm_tree_correlation">&#x1F517;&#xFE0E;</a>`, default = ``0.03``, type = double, aliases: ``tree_correlation``, constraints: ``-1.0 <= pgbm_tree_correlation <= 0.5``
+
+   -  default inter-tree correlation parameter ``rho`` in ``[-1.0, 0.5]`` used by PGBM leaf variance propagation when ``predict_pgbm()`` is called without an explicit ``tree_correlation`` override
+
 -  ``min_data_per_group`` :raw-html:`<a id="min_data_per_group" title="Permalink to this parameter" href="#min_data_per_group">&#x1F517;&#xFE0E;</a>`, default = ``100``, type = int, constraints: ``min_data_per_group > 0``
 
    -  used for the categorical features

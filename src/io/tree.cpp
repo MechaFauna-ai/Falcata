@@ -556,6 +556,7 @@ int Tree::PostPrune(double min_gain, std::vector<int>* old_to_new_leaf) {
   leaf_weight_.swap(new_leaf_weight);
   leaf_count_.swap(new_leaf_count);
   leaf_depth_.swap(new_leaf_depth);
+  leaf_var_.clear();
 
   num_cat_ = new_num_cat;
   cat_boundaries_.swap(new_cat_boundaries);
@@ -1675,6 +1676,10 @@ void Tree::AppendToString(std::string* out, const std::string* preformatted_shri
   }
   out->append("\nleaf_weight=");
   AppendArrayToString<true>(leaf_weight_, n_leaves, out);
+  if (has_leaf_var()) {
+    out->append("\nleaf_var=");
+    AppendArrayToString<true>(leaf_var_, n_leaves, out);
+  }
   out->append("\nleaf_count=");
   AppendArrayToString(leaf_count_, n_leaves, out);
   out->append("\ninternal_value=");
@@ -1896,6 +1901,9 @@ std::string Tree::NodeToJSON(int root) const {
       str_buf << "]," << '\n';
     }
     str_buf << "\"leaf_weight\":" << leaf_weight_[index] << "," << '\n';
+    if (has_leaf_var()) {
+      str_buf << "\"leaf_var\":" << leaf_var_[index] << "," << '\n';
+    }
     if (is_linear_) {
       str_buf << "\"leaf_count\":" << leaf_count_[index] << "," << '\n';
       str_buf << LinearModelToJSON(index);
@@ -2633,6 +2641,23 @@ Tree::Tree(const char* str, size_t* used_len) {
     } else {
       leaf_weight_.resize(num_leaves_, 0.0);
     }
+    if (key_vals.count("leaf_var")) {
+      const auto tokens = Common::Split(key_vals["leaf_var"].c_str(), ' ');
+      if (static_cast<int>(tokens.size()) != num_leaves_) {
+        Log::Fatal("Tree model string format error: leaf_var expected %d entries, got %zu",
+                   num_leaves_, tokens.size());
+      }
+      leaf_var_.resize(static_cast<size_t>(num_leaves_));
+      for (int l = 0; l < num_leaves_; ++l) {
+        char* end = nullptr;
+        const double val = std::strtod(tokens[static_cast<size_t>(l)].c_str(), &end);
+        if (end == tokens[static_cast<size_t>(l)].c_str() || *end != '\0' || !std::isfinite(val) || val < 0.0) {
+          Log::Fatal("Tree model string format error: invalid leaf_var[%d]=%s",
+                     l, tokens[static_cast<size_t>(l)].c_str());
+        }
+        leaf_var_[static_cast<size_t>(l)] = val;
+      }
+    }
     return;
   }
 
@@ -2688,6 +2713,24 @@ Tree::Tree(const char* str, size_t* used_len) {
     leaf_weight_ = CommonC::StringToArray<double>(key_vals["leaf_weight"], num_leaves_);
   } else {
     leaf_weight_.resize(num_leaves_);
+  }
+
+  if (key_vals.count("leaf_var")) {
+    const auto tokens = Common::Split(key_vals["leaf_var"].c_str(), ' ');
+    if (static_cast<int>(tokens.size()) != num_leaves_) {
+      Log::Fatal("Tree model string format error: leaf_var expected %d entries, got %zu",
+                 num_leaves_, tokens.size());
+    }
+    leaf_var_.resize(static_cast<size_t>(num_leaves_));
+    for (int l = 0; l < num_leaves_; ++l) {
+      char* end = nullptr;
+      const double val = std::strtod(tokens[static_cast<size_t>(l)].c_str(), &end);
+      if (end == tokens[static_cast<size_t>(l)].c_str() || *end != '\0' || !std::isfinite(val) || val < 0.0) {
+        Log::Fatal("Tree model string format error: invalid leaf_var[%d]=%s",
+                   l, tokens[static_cast<size_t>(l)].c_str());
+      }
+      leaf_var_[static_cast<size_t>(l)] = val;
+    }
   }
 
   if (key_vals.count("decision_type")) {
@@ -2845,6 +2888,9 @@ std::unique_ptr<Tree> Tree::Clone() const {
     }
   }
   ret->leaf_weight_ = CopyPrefixPadded(leaf_weight_, n_leaves);
+  if (has_leaf_var()) {
+    ret->leaf_var_ = CopyPrefixPadded(leaf_var_, n_leaves);
+  }
   ret->leaf_count_ = CopyPrefixPadded(leaf_count_, n_leaves);
 
   if (n_internal > 0) {

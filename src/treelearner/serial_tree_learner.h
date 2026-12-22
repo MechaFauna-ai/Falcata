@@ -244,6 +244,8 @@ class SerialTreeLearner: public TreeLearner {
                                     const data_size_t* bag_indices,
                                     data_size_t bag_cnt) const override;
 
+  void ComputePGBMLeafVariance(Tree* tree) const override;
+
   /*! \brief Get output of parent node, used for path smoothing */
   double GetParentOutput(const Tree* tree, const LeafSplits* leaf_splits) const;
 
