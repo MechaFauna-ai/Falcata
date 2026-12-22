@@ -267,6 +267,19 @@ void LaunchVirtualEnsembleUncertaintyKernel(const double* members_kmc, double* o
                                             Boosting::VirtualUncertaintyKind kind,
                                             cudaStream_t stream);
 
+/*! \brief propagate PGBM (mean, var) in exact tree order from [num_row][num_trees] leaf indices */
+void LaunchPGBMPropagateKernel(const int32_t* leaf_indices,
+                               const int32_t* leaf_offsets,
+                               const double* leaf_values,
+                               const double* leaf_vars,
+                               int64_t num_row,
+                               int num_trees,
+                               double tree_correlation,
+                               double init_var,
+                               const Boosting::OutputConversion& conv,
+                               double* out_mean_var,
+                               cudaStream_t stream);
+
 /*! \brief launchers (cuda_predictor*.cu); out is row-major [num_row][num_output] doubles */
 template <typename TIn, typename TThr>
 void LaunchPredictRawKernel(const DeviceForestView<TThr>& forest, const DeviceRows<TIn>& rows, int tree_begin,
@@ -435,6 +448,9 @@ class CUDAPredictor {
   void PredictVirtualEnsemble(const Boosting* boosting, const std::vector<int>& endpoints,
                               int ve_predict_type, bool raw_score,
                               const CUDAPredictRequest& request, CUDAPredictStats* stats);
+  void PredictPGBM(const Boosting* boosting, const Boosting::PredictRange& range,
+                   double tree_correlation, double init_var, bool raw_score,
+                   const CUDAPredictRequest& request, CUDAPredictStats* stats);
   void Invalidate();
   /*!
    * \brief whether a packed copy of the model is kept for `device_id` (-1: the current device), in any layout; false

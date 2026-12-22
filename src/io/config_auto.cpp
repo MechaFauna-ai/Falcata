@@ -104,6 +104,8 @@ const std::unordered_map<std::string, std::string>& Config::alias_table() {
   {"mvs_regularization", "mvs_reg"},
   {"nesterov_boosting", "nesterov"},
   {"nesterov_momentum", "nesterov_max_momentum"},
+  {"pgbm", "pgbm_leaf_variance"},
+  {"tree_correlation", "pgbm_tree_correlation"},
   {"topk", "top_k"},
   {"mc", "monotone_constraints"},
   {"monotone_constraint", "monotone_constraints"},
@@ -283,6 +285,8 @@ const std::unordered_set<std::string>& Config::parameter_set() {
   "nesterov_max_momentum",
   "nesterov_schedule",
   "nesterov_restart",
+  "pgbm_leaf_variance",
+  "pgbm_tree_correlation",
   "min_data_per_group",
   "max_cat_threshold",
   "cat_l2",
@@ -601,6 +605,12 @@ void Config::GetMembersFromString(const std::unordered_map<std::string, std::str
   GetString(params, "nesterov_schedule", &nesterov_schedule);
 
   GetBool(params, "nesterov_restart", &nesterov_restart);
+
+  GetBool(params, "pgbm_leaf_variance", &pgbm_leaf_variance);
+
+  GetDouble(params, "pgbm_tree_correlation", &pgbm_tree_correlation);
+  CHECK_GE(pgbm_tree_correlation, -1.0);
+  CHECK_LE(pgbm_tree_correlation, 0.5);
 
   GetInt(params, "min_data_per_group", &min_data_per_group);
   CHECK_GT(min_data_per_group, 0);
@@ -984,6 +994,8 @@ std::string Config::SaveMembersToString() const {
   str_buf << "[nesterov_max_momentum: " << nesterov_max_momentum << "]\n";
   str_buf << "[nesterov_schedule: " << nesterov_schedule << "]\n";
   str_buf << "[nesterov_restart: " << nesterov_restart << "]\n";
+  str_buf << "[pgbm_leaf_variance: " << pgbm_leaf_variance << "]\n";
+  str_buf << "[pgbm_tree_correlation: " << pgbm_tree_correlation << "]\n";
   str_buf << "[min_data_per_group: " << min_data_per_group << "]\n";
   str_buf << "[max_cat_threshold: " << max_cat_threshold << "]\n";
   str_buf << "[cat_l2: " << cat_l2 << "]\n";
@@ -1170,6 +1182,8 @@ const std::unordered_map<std::string, std::vector<std::string>>& Config::paramet
     {"nesterov_max_momentum", {"nesterov_momentum"}},
     {"nesterov_schedule", {}},
     {"nesterov_restart", {}},
+    {"pgbm_leaf_variance", {"pgbm"}},
+    {"pgbm_tree_correlation", {"tree_correlation"}},
     {"min_data_per_group", {}},
     {"max_cat_threshold", {}},
     {"cat_l2", {}},
@@ -1375,6 +1389,8 @@ const std::unordered_map<std::string, std::string>& Config::ParameterTypes() {
     {"nesterov_max_momentum", "double"},
     {"nesterov_schedule", "string"},
     {"nesterov_restart", "bool"},
+    {"pgbm_leaf_variance", "bool"},
+    {"pgbm_tree_correlation", "double"},
     {"min_data_per_group", "int"},
     {"max_cat_threshold", "int"},
     {"cat_l2", "double"},

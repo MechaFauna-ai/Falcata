@@ -248,6 +248,8 @@ void GBDT::Init(const Config* config, const Dataset* train_data, const Objective
   FlushLazyShrinkage();
   boost_from_average_bias_.clear();
   shrink_factors_.clear();
+  pgbm_init_var_ = 0.0;
+  pgbm_tree_correlation_ = config->pgbm_tree_correlation;
   ResetLazyShrinkage();
   cuda_device_id_ = config->gpu_device_id >= 0 ? config->gpu_device_id : 0;
   max_feature_idx_ = 0;
@@ -1305,6 +1307,12 @@ void GBDT::RefitTree(const int* tree_leaf_prediction, const size_t nrow, const s
   if (objective_function_ != nullptr) {
     objective_function_->OnResetState();
   }
+  pgbm_init_var_ = 0.0;
+  for (auto& m : models_) {
+    if (m != nullptr) {
+      m->ClearLeafVar();
+    }
+  }
 #ifdef USE_CUDA
   multiclass_trainer_.reset();
 #endif  // USE_CUDA
@@ -1523,6 +1531,9 @@ bool GBDT::TrainOneIter(const score_t* gradients, const score_t* hessians) {
         if (models_.empty()) {
           boost_from_average_bias_[cur_tree_id] = init_scores[cur_tree_id];
         }
+      }
+      if (models_.empty() && config_->pgbm_leaf_variance) {
+        pgbm_init_var_ = 0.0;
       }
       if (use_nesterov && !nesterov_initialized_) {
         InitNesterovBuffers();
@@ -1764,6 +1775,9 @@ bool GBDT::TrainOneIter(const score_t* gradients, const score_t* hessians) {
       auto residual_getter = [score_ptr](const label_t* label, int i) {return static_cast<double>(label[i]) - score_ptr[i]; };
       tree_learner_->RenewTreeOutputForClass(cur_tree_id, new_tree.get(), objective_function_, residual_getter,
                                              num_data_, bag_data_indices.data(), bag_data_cnt, score_ptr);
+      if (config_->pgbm_leaf_variance) {
+        tree_learner_->ComputePGBMLeafVariance(new_tree.get());
+      }
       // shrinkage by learning rate
       new_tree->Shrinkage(TreeShrinkage());
       // update score
@@ -1793,6 +1807,9 @@ bool GBDT::TrainOneIter(const score_t* gradients, const score_t* hessians) {
       } else {
         // extend init_scores with zeros
         new_tree->AsConstantTree(0, num_data_);
+      }
+      if (config_->pgbm_leaf_variance) {
+        new_tree->SetLeafVar(std::vector<double>(static_cast<size_t>(new_tree->num_leaves()), 0.0));
       }
     }
     // add model
@@ -2381,6 +2398,7 @@ void GBDT::RollbackOneIter() {
     if (iter_ == 0 && models_.empty()) {
       boost_from_average_bias_.clear();
       shrink_factors_.clear();
+      pgbm_init_var_ = 0.0;
       ResetLazyShrinkage();
     }
     if (objective_function_ != nullptr) {
@@ -2457,6 +2475,7 @@ void GBDT::RollbackOneIter() {
   if (iter_ == 0 && models_.empty()) {
     boost_from_average_bias_.clear();
     shrink_factors_.clear();
+    pgbm_init_var_ = 0.0;
     ResetLazyShrinkage();
   }
   if (objective_function_ != nullptr) {
@@ -3267,6 +3286,7 @@ void GBDT::ResetConfig(const Config* config) {
   // the growth slots read the old config until they take the new one
   const std::unique_ptr<Config> previous_config(config_.release());
   config_.reset(new_config.release());
+  pgbm_tree_correlation_ = config_->pgbm_tree_correlation;
   if (nesterov_initialized_ &&
       (previous_config == nullptr || previous_config->nesterov != config_->nesterov)) {
     ResetNesterovState();

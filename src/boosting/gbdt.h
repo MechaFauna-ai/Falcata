@@ -162,6 +162,9 @@ class GBDT : public GBDTBase {
       models_.push_back(std::move(new_tree));
     }
     num_iteration_for_pred_ = static_cast<int>(models_.size()) / num_tree_per_iteration_;
+    if (other_gbdt->pgbm_init_var_ > 0.0) {
+      pgbm_init_var_ = other_gbdt->pgbm_init_var_;
+    }
     ValidateLeafValueDimensions();
     ResetLazyShrinkage();
     InvalidateFlatForest();
@@ -475,6 +478,29 @@ class GBDT : public GBDTBase {
                            std::vector<std::unordered_map<int, double>>* output) const override;
 
   void PredictInteractions(const double* features, double* output) const override;
+
+  double PGBMInitVar() const override { return pgbm_init_var_; }
+
+  double DefaultPGBMTreeCorrelation() const override {
+    return pgbm_tree_correlation_;
+  }
+
+  bool HasPGBMLeafVariance(int start_iteration, int num_iteration) const override;
+
+  void PackPGBMLeafTables(int start_iteration,
+                          int num_iteration,
+                          std::vector<int32_t>* out_leaf_offsets,
+                          std::vector<double>* out_leaf_values,
+                          std::vector<double>* out_leaf_vars) const override;
+
+  void PredictPGBMRow(const double* features,
+                      int start_iteration,
+                      int num_iteration,
+                      double tree_correlation,
+                      double init_var,
+                      bool raw_score,
+                      double* out_mean,
+                      double* out_var) const override;
 
   void PredictRawInRange(const double* features, double* output, const PredictionEarlyStopInstance* early_stop,
                          const PredictRange& range) const override;
@@ -1226,6 +1252,10 @@ class GBDT : public GBDTBase {
   int start_iteration_for_pred_;
   /*! \brief Saved per-output boost_from_average bias so model_shrink_rate shrinks tree deviations, not the intercept. */
   std::vector<double> boost_from_average_bias_;
+  /*! \brief Initial baseline variance V_0 for PGBM leaf variance propagation (0.0 when disabled or link-transformed). */
+  double pgbm_init_var_ = 0.0;
+  /*! \brief Default PGBM tree_correlation persisted across save/load and reset_parameter. */
+  double pgbm_tree_correlation_ = 0.03;
   /*! \brief Per-committed-iteration model shrinkage factors (for exact rollback and early-stopping recovery). */
   std::vector<double> shrink_factors_;
   /*! \brief Owning CUDA device ordinal for CUDATree kernels launched during deferred flushes. */

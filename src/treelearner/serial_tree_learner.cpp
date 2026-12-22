@@ -1499,6 +1499,56 @@ void SerialTreeLearner::RenewTreeOutputBreimanBinary(Tree* tree,
   }
 }
 
+void SerialTreeLearner::ComputePGBMLeafVariance(Tree* tree) const {
+  if (tree == nullptr || tree->num_leaves() <= 0 || gradients_ == nullptr || hessians_ == nullptr) {
+    return;
+  }
+  const int n_leaves = tree->num_leaves();
+  std::vector<double> leaf_var(static_cast<size_t>(n_leaves), 0.0);
+  if (n_leaves <= 0 || data_partition_ == nullptr || n_leaves > data_partition_->num_leaves()) {
+    tree->SetLeafVar(std::move(leaf_var));
+    return;
+  }
+  const double lambda_l2 = config_->lambda_l2;
+  #pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(static)
+  for (int leaf = 0; leaf < n_leaves; ++leaf) {
+    data_size_t cnt = 0;
+    const data_size_t* rows = data_partition_->GetIndexOnLeaf(leaf, &cnt);
+    if (cnt <= 1 || rows == nullptr) {
+      leaf_var[static_cast<size_t>(leaf)] = 0.0;
+      continue;
+    }
+    double sum_g = 0.0;
+    double sum_h = 0.0;
+    for (data_size_t j = 0; j < cnt; ++j) {
+      const data_size_t idx = rows[j];
+      sum_g += static_cast<double>(gradients_[idx]);
+      sum_h += static_cast<double>(hessians_[idx]);
+    }
+    const double inv_n = 1.0 / static_cast<double>(cnt);
+    const double mu_g = sum_g * inv_n;
+    const double mu_h = sum_h * inv_n;
+    const double h_hat = mu_h + lambda_l2 * inv_n;
+    if (!(std::fabs(h_hat) > kEpsilon)) {
+      leaf_var[static_cast<size_t>(leaf)] = 0.0;
+      continue;
+    }
+    const double r = mu_g / h_hat;
+    double sum_sq = 0.0;
+    for (data_size_t j = 0; j < cnt; ++j) {
+      const data_size_t idx = rows[j];
+      const double dg = static_cast<double>(gradients_[idx]) - mu_g;
+      const double dh = static_cast<double>(hessians_[idx]) - mu_h;
+      const double d = dg - r * dh;
+      sum_sq += d * d;
+    }
+    const double denom = static_cast<double>(cnt - 1) * h_hat * h_hat;
+    const double v = (denom > 0.0 && std::isfinite(sum_sq)) ? (sum_sq / denom) : 0.0;
+    leaf_var[static_cast<size_t>(leaf)] = (std::isfinite(v) && v > 0.0) ? v : 0.0;
+  }
+  tree->SetLeafVar(std::move(leaf_var));
+}
+
 void SerialTreeLearner::ComputeBestSplitForFeatureWithScratch(
     FeatureHistogram* histogram_array_, int feature_index, int real_fidx,
     int8_t is_feature_used, int num_data, const LeafSplits* leaf_splits,

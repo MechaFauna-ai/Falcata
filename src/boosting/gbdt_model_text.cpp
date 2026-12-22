@@ -690,6 +690,36 @@ std::string GBDT::SaveModelToString(int start_iteration, int num_iteration, int 
     header.append("average_output\n");
   }
 
+  const auto model_range = ClampModelIterationRange(
+      models_.size(), num_tree_per_iteration_, start_iteration, num_iteration);
+  const int start_model = model_range.first;
+  const int num_used_model = model_range.second;
+  const int num_trees = std::max(0, num_used_model - start_model);
+
+  bool any_leaf_var = false;
+  for (const auto& t : models_) {
+    if (t != nullptr && t->has_leaf_var()) {
+      any_leaf_var = true;
+      break;
+    }
+  }
+  if (pgbm_init_var_ > 0.0 || any_leaf_var) {
+    std::stringstream pv_buf;
+    Common::C_stringstream(pv_buf);
+    const double save_iv = (start_model > 0 && start_model < num_used_model) ? 0.0 : pgbm_init_var_;
+    pv_buf << std::setprecision(std::numeric_limits<double>::max_digits10) << save_iv;
+    header.append("pgbm_init_var=");
+    header.append(pv_buf.str());
+    header.push_back('\n');
+
+    std::stringstream pc_buf;
+    Common::C_stringstream(pc_buf);
+    pc_buf << std::setprecision(std::numeric_limits<double>::max_digits10) << pgbm_tree_correlation_;
+    header.append("pgbm_tree_correlation=");
+    header.append(pc_buf.str());
+    header.push_back('\n');
+  }
+
   header.append("feature_names=");
   append_joined_strings(feature_names_, &header);
   header.push_back('\n');
@@ -703,12 +733,6 @@ std::string GBDT::SaveModelToString(int start_iteration, int num_iteration, int 
   header.append("feature_infos=");
   append_joined_strings(feature_infos_, &header);
   header.push_back('\n');
-
-  const auto model_range = ClampModelIterationRange(
-      models_.size(), num_tree_per_iteration_, start_iteration, num_iteration);
-  const int start_model = model_range.first;
-  const int num_used_model = model_range.second;
-  const int num_trees = std::max(0, num_used_model - start_model);
 
   // Pre-format the common shrinkage once on the main thread so worker threads
   // avoid per-tree std::stringstream + std::locale::classic() contention while
@@ -923,6 +947,8 @@ bool GBDT::LoadModelFromString(const char* buffer, size_t len) {
   cat_ctr_pool_.reset();
   feature_pool_.reset();
   oblique_pool_.reset();
+  pgbm_init_var_ = 0.0;
+  pgbm_tree_correlation_ = 0.03;
   InvalidateFlatForest();
   falb_without_diagnostics_ = false;
   // A serialized model is text and never contains a NUL byte. The line
@@ -1061,6 +1087,23 @@ bool GBDT::LoadModelFromString(const char* buffer, size_t len) {
   } else {
     Log::Fatal("Model file doesn't contain feature_infos");
     return false;
+  }
+
+  if (key_vals.count("pgbm_init_var")) {
+    double loaded_iv = 0.0;
+    CommonC::Atof(key_vals["pgbm_init_var"].c_str(), &loaded_iv);
+    if (!std::isfinite(loaded_iv) || loaded_iv < 0.0) {
+      Log::Fatal("Model format error: invalid pgbm_init_var=%g", loaded_iv);
+    }
+    pgbm_init_var_ = loaded_iv;
+  }
+  if (key_vals.count("pgbm_tree_correlation")) {
+    double loaded_corr = 0.03;
+    CommonC::Atof(key_vals["pgbm_tree_correlation"].c_str(), &loaded_corr);
+    if (!std::isfinite(loaded_corr) || loaded_corr < -1.0 || loaded_corr > 0.5) {
+      Log::Fatal("Model format error: invalid pgbm_tree_correlation=%g", loaded_corr);
+    }
+    pgbm_tree_correlation_ = loaded_corr;
   }
 
   if (key_vals.count("objective")) {
@@ -1486,6 +1529,8 @@ std::unique_ptr<Boosting> GBDT::Clone(int start_iteration, int num_iteration) co
   cloned->num_iteration_for_pred_ =
       static_cast<int>(cloned->models_.size()) / cloned->num_tree_per_iteration_;
   cloned->num_init_iteration_ = cloned->num_iteration_for_pred_;
+  cloned->pgbm_init_var_ = (start_model == 0) ? pgbm_init_var_ : 0.0;
+  cloned->pgbm_tree_correlation_ = pgbm_tree_correlation_;
   cloned->ResetLazyShrinkage();
   cloned->iter_ = 0;
 

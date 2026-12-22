@@ -9,6 +9,7 @@
 #include <Falcata/dataset.h>
 #include <Falcata/meta.h>
 
+#include <algorithm>
 #include <cstdint>
 #include <string>
 #include <map>
@@ -177,6 +178,28 @@ class Tree {
 
   /*! \brief Get the output of one leaf */
   inline double LeafOutput(int leaf) const { return leaf_value_[leaf]; }
+
+  /*! \brief Whether this tree stores PGBM per-leaf variance estimates. */
+  inline bool has_leaf_var() const { return static_cast<int>(leaf_var_.size()) >= num_leaves_ && !leaf_var_.empty(); }
+
+  /*! \brief Get PGBM per-leaf variance vector (empty if not populated). */
+  inline const std::vector<double>& leaf_var() const { return leaf_var_; }
+
+  /*! \brief Get PGBM variance estimate for one leaf (0.0 if unset). */
+  inline double LeafVar(int leaf) const {
+    return (leaf >= 0 && static_cast<size_t>(leaf) < leaf_var_.size()) ? leaf_var_[static_cast<size_t>(leaf)] : 0.0;
+  }
+
+  /*! \brief Set PGBM per-leaf variance vector (empty clears variance metadata). */
+  inline void SetLeafVar(std::vector<double> vars) {
+    if (!vars.empty()) {
+      CHECK_EQ(static_cast<int>(vars.size()), num_leaves_);
+    }
+    leaf_var_ = std::move(vars);
+  }
+
+  /*! \brief Clear PGBM per-leaf variance metadata. */
+  inline void ClearLeafVar() { leaf_var_.clear(); }
 
   /*! \brief Get one target from a vector leaf. */
   inline double LeafOutput(int leaf, int target) const {
@@ -398,6 +421,13 @@ class Tree {
         leaf_coeff_[num_leaves_ - 1][j] = MaybeRoundToZero(leaf_coeff_[num_leaves_ - 1][j] * rate);
       }
     }
+    if (!leaf_var_.empty()) {
+      const double rate2 = rate * rate;
+      const int n_var = std::min<int>(num_leaves_, static_cast<int>(leaf_var_.size()));
+      for (int i = 0; i < n_var; ++i) {
+        leaf_var_[static_cast<size_t>(i)] *= rate2;
+      }
+    }
     shrinkage_ *= rate;
     InvalidateShapCache();
   }
@@ -465,6 +495,9 @@ class Tree {
       leaf_const_[0] = val;
     }
     leaf_count_[0] = count;
+    if (!leaf_var_.empty()) {
+      leaf_var_.assign(1, 0.0);
+    }
     InvalidateShapCache();
   }
 
@@ -482,6 +515,9 @@ class Tree {
       leaf_const_[0] = leaf_value_[0];
     }
     leaf_count_[0] = count;
+    if (!leaf_var_.empty()) {
+      leaf_var_.assign(1, 0.0);
+    }
     InvalidateShapCache();
   }
 
@@ -915,6 +951,8 @@ class Tree {
   std::vector<double> leaf_values_vec_;
   /*! \brief weight of leaves */
   std::vector<double> leaf_weight_;
+  /*! \brief Optional PGBM per-leaf variance estimates (scaled by tree shrinkage^2; empty when disabled). */
+  std::vector<double> leaf_var_;
   /*! \brief DataCount of leaves */
   std::vector<int> leaf_count_;
   /*! \brief Output of non-leaf nodes */

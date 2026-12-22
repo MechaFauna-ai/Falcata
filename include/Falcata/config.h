@@ -666,6 +666,16 @@ struct Config {
   // desc = if ``true``, enables O'Donoghue-Candes adaptive gradient restart for ``nesterov=true``, resetting momentum whenever the combined step opposes the negative lookahead gradient
   bool nesterov_restart = true;
 
+  // alias = pgbm
+  // desc = compute and store PGBM (Sprangers et al., JMLR 2021) per-leaf delta-method gradient/Hessian variance during single-output GBDT training for probabilistic ``(mean, variance)`` prediction via ``predict_pgbm()``
+  bool pgbm_leaf_variance = false;
+
+  // check = >=-1.0
+  // check = <=0.5
+  // alias = tree_correlation
+  // desc = default inter-tree correlation parameter ``rho`` in ``[-1.0, 0.5]`` used by PGBM leaf variance propagation when ``predict_pgbm()`` is called without an explicit ``tree_correlation`` override
+  double pgbm_tree_correlation = 0.03;
+
   // check = >0
   // desc = used for the categorical features
   // desc = minimal number of data per categorical group

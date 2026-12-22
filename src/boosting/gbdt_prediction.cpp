@@ -1744,4 +1744,97 @@ void GBDT::PredictLeafIndexByMap(const std::unordered_map<int, double>& features
   PredictLeafIndexByMapInRange(features, output, InitializedPredictRange());
 }
 
+bool GBDT::HasPGBMLeafVariance(int start_iteration, int num_iteration) const {
+  FlushLazyShrinkage();
+  if (num_tree_per_iteration_ != 1 || num_class_ != 1 || vector_leaf_mode_) {
+    return false;
+  }
+  const PredictRange range = ResolvePredictRange(start_iteration, num_iteration, false);
+  if (range.num_iteration <= 0) {
+    return false;
+  }
+  const int end_iter = range.start_iteration + range.num_iteration;
+  for (int t = range.start_iteration; t < end_iter; ++t) {
+    if (models_[static_cast<size_t>(t)] == nullptr || !models_[static_cast<size_t>(t)]->has_leaf_var()) {
+      return false;
+    }
+  }
+  return true;
+}
+
+void GBDT::PackPGBMLeafTables(int start_iteration,
+                              int num_iteration,
+                              std::vector<int32_t>* out_leaf_offsets,
+                              std::vector<double>* out_leaf_values,
+                              std::vector<double>* out_leaf_vars) const {
+  FlushLazyShrinkage();
+  CHECK_NOTNULL(out_leaf_offsets);
+  CHECK_NOTNULL(out_leaf_values);
+  CHECK_NOTNULL(out_leaf_vars);
+  if (num_tree_per_iteration_ != 1 || num_class_ != 1 || vector_leaf_mode_) {
+    Log::Fatal("PGBM leaf variance prediction is only supported for single-output scalar-leaf models.");
+  }
+  const PredictRange range = ResolvePredictRange(start_iteration, num_iteration, false);
+  const int n_trees = range.num_iteration;
+  out_leaf_offsets->assign(static_cast<size_t>(n_trees) + 1, 0);
+  size_t total_leaves = 0;
+  for (int i = 0; i < n_trees; ++i) {
+    const Tree* tree = models_[static_cast<size_t>(range.start_iteration + i)].get();
+    if (tree == nullptr || !tree->has_leaf_var()) {
+      Log::Fatal("Tree %d does not contain PGBM leaf variance metadata; train with pgbm_leaf_variance=true.",
+                 range.start_iteration + i);
+    }
+    total_leaves += static_cast<size_t>(tree->num_leaves());
+    (*out_leaf_offsets)[static_cast<size_t>(i) + 1] = static_cast<int32_t>(total_leaves);
+  }
+  out_leaf_values->resize(total_leaves);
+  out_leaf_vars->resize(total_leaves);
+  size_t off = 0;
+  for (int i = 0; i < n_trees; ++i) {
+    const Tree* tree = models_[static_cast<size_t>(range.start_iteration + i)].get();
+    const int nl = tree->num_leaves();
+    for (int l = 0; l < nl; ++l) {
+      (*out_leaf_values)[off + static_cast<size_t>(l)] = tree->LeafOutput(l);
+      (*out_leaf_vars)[off + static_cast<size_t>(l)] = tree->LeafVar(l);
+    }
+    off += static_cast<size_t>(nl);
+  }
+}
+
+void GBDT::PredictPGBMRow(const double* features,
+                          int start_iteration,
+                          int num_iteration,
+                          double tree_correlation,
+                          double init_var,
+                          bool raw_score,
+                          double* out_mean,
+                          double* out_var) const {
+  const PredictRange range = ResolvePredictRange(start_iteration, num_iteration, false);
+  const int end_iter = range.start_iteration + range.num_iteration;
+  double mu = 0.0;
+  double var = (init_var >= 0.0) ? init_var : ((range.start_iteration == 0) ? pgbm_init_var_ : 0.0);
+  for (int t = range.start_iteration; t < end_iter; ++t) {
+    const Tree* tree = models_[static_cast<size_t>(t)].get();
+    const int leaf = tree->PredictLeafIndex(features);
+    mu += tree->LeafOutput(leaf);
+    const double lv = tree->LeafVar(leaf);
+    if (lv > 0.0) {
+      const double next_v = var + lv - 2.0 * tree_correlation * std::sqrt(var * lv);
+      var = (next_v > 0.0 && std::isfinite(next_v)) ? next_v : 0.0;
+    }
+  }
+  if (!raw_score && objective_function_ != nullptr) {
+    const OutputConversion conv = DescribeOutputConversion(range);
+    if (conv.kind == OutputConversion::kHostOnly) {
+      double conv_mu = mu;
+      objective_function_->ConvertOutput(&mu, &conv_mu);
+      mu = conv_mu;
+    } else {
+      ApplyPGBMOutputConversion(conv, &mu, &var);
+    }
+  }
+  *out_mean = mu;
+  *out_var = var;
+}
+
 }  // namespace Falcata

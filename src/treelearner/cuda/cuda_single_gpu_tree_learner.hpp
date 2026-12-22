@@ -92,6 +92,8 @@ class CUDASingleGPUTreeLearner: public SerialTreeLearner, public NCCLInfo {
                                     const data_size_t* bag_indices,
                                     data_size_t bag_cnt) const override;
 
+  void ComputePGBMLeafVariance(Tree* tree) const override;
+
   void ResetConfig(const Config* config) override;
 
   void SetAllowedFeatures(const std::vector<uint8_t>& allowed_raw_mask) override;

@@ -152,6 +152,12 @@ class TreeLearner {
                                             const data_size_t* /*bag_indices*/,
                                             data_size_t /*bag_cnt*/) const {}
 
+  /*!
+   * \brief Compute and attach PGBM (Sprangers et al., JMLR 2021) per-leaf delta-method variance
+   *        estimates on the just-grown tree using the learner's current leaf partition and gradients/hessians.
+   */
+  virtual void ComputePGBMLeafVariance(Tree* /*tree*/) const {}
+
   TreeLearner() = default;
   /*! \brief Disable copy */
   TreeLearner& operator=(const TreeLearner&) = delete;

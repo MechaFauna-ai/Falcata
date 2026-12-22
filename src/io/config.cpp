@@ -1508,6 +1508,42 @@ void Config::CheckParamConflict(const std::unordered_map<std::string, std::strin
       }
     }
   }
+  if (!std::isfinite(pgbm_tree_correlation) || pgbm_tree_correlation < -1.0 || pgbm_tree_correlation > 0.5) {
+    Log::Fatal("pgbm_tree_correlation must be finite and in [-1.0, 0.5] (got %g).", pgbm_tree_correlation);
+  }
+  if (pgbm_leaf_variance) {
+    if (boosting != std::string("gbdt")) {
+      Log::Fatal("pgbm_leaf_variance=true is only supported with boosting=gbdt (got boosting=%s).", boosting.c_str());
+    }
+    if (num_class > 1 || objective == std::string("multiclass") || objective == std::string("multiclassova") ||
+        objective == std::string("multi_label") || objective == std::string("multi_regression") ||
+        objective == std::string("multi_quantile") || objective == std::string("rmse_with_uncertainty")) {
+      Log::Fatal("pgbm_leaf_variance=true is only supported for single-output objectives (got objective=%s, num_class=%d).",
+                 objective.c_str(), num_class);
+    }
+    if (tree_mode == std::string("vector_leaf")) {
+      Log::Fatal("pgbm_leaf_variance=true is not supported with tree_mode=vector_leaf.");
+    }
+    if (linear_tree) {
+      Log::Fatal("pgbm_leaf_variance=true is not supported with linear_tree=true.");
+    }
+    if (post_prune_gamma > 0.0) {
+      Log::Fatal("pgbm_leaf_variance=true is not supported with post_prune_gamma > 0 (got %g).", post_prune_gamma);
+    }
+    if (honest) {
+      Log::Fatal("pgbm_leaf_variance=true is not supported with honest=true.");
+    }
+    if (num_gpu > 1 || num_machines > 1) {
+      Log::Fatal("pgbm_leaf_variance=true currently requires single-machine single-GPU or CPU training.");
+    }
+    if (trees_per_gradient > 1) {
+      Log::Fatal("pgbm_leaf_variance=true is not supported with trees_per_gradient > 1 (got %d).",
+                 trees_per_gradient);
+    }
+    if (bagging_by_query) {
+      Log::Fatal("pgbm_leaf_variance=true is not supported with bagging_by_query=true.");
+    }
+  }
   CheckSharedParams();
 }
 

@@ -817,6 +817,7 @@ set(
       src/boosting/cuda/cuda_predictor.cpp
       src/boosting/cuda/cuda_predictor.cu
       src/boosting/cuda/cuda_predictor_leaf.cu
+      src/boosting/cuda/cuda_predictor_pgbm.cu
       src/boosting/cuda/cuda_predictor_contrib_float.cu
       src/boosting/cuda/cuda_predictor_contrib_double.cu
       src/boosting/cuda/cuda_predictor_raw_float.cu
@@ -873,6 +874,7 @@ set(
       src/treelearner/cuda/cuda_oblivious_tree.cu
       src/treelearner/cuda/cuda_sparse_oblique.cu
       src/treelearner/cuda/cuda_era_tree.cu
+      src/treelearner/cuda/cuda_pgbm_leaf_var.cu
       src/treelearner/cuda/cuda_single_gpu_tree_learner.cpp
       src/treelearner/cuda/cuda_best_split_finder_vector.cu
       src/treelearner/cuda/cuda_best_split_finder_warp_fp64.cu
@@ -1434,6 +1436,7 @@ if(BUILD_CPP_TEST)
         tests/cpp_tests/test_cuda_era_splitting.cpp
         tests/cpp_tests/test_cuda_nesterov.cpp
         tests/cpp_tests/test_cuda_fairgbm.cpp
+        tests/cpp_tests/test_cuda_pgbm.cpp
     )
     set_target_properties(
       testfalcata

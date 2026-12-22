@@ -10790,6 +10790,36 @@ void CUDASingleGPUTreeLearner::RenewTreeOutputBreimanBinary(Tree* tree,
   cuda_tree->SyncLeafOutputFromHostToCUDA();
 }
 
+void LaunchComputePGBMLeafVarianceCUDA(const score_t* gradients,
+                                       const score_t* hessians,
+                                       const data_size_t* data_indices,
+                                       const data_size_t* leaf_data_start,
+                                       const data_size_t* leaf_num_data,
+                                       int num_leaves,
+                                       double lambda_l2,
+                                       double* out_host_leaf_var);
+
+void CUDASingleGPUTreeLearner::ComputePGBMLeafVariance(Tree* tree) const {
+  if (tree == nullptr || tree->num_leaves() <= 0 || gradients_ == nullptr || hessians_ == nullptr) {
+    return;
+  }
+  const int n_leaves = tree->num_leaves();
+  std::vector<double> leaf_var(static_cast<size_t>(n_leaves), 0.0);
+  if (n_leaves <= 0 || cuda_data_partition_ == nullptr) {
+    tree->SetLeafVar(std::move(leaf_var));
+    return;
+  }
+  EnsureObliviousPartitionMaterialized();
+  cuda_data_partition_->EnsureLevelPartitioned();
+  LaunchComputePGBMLeafVarianceCUDA(
+      gradients_, hessians_,
+      cuda_data_partition_->cuda_data_indices(),
+      cuda_data_partition_->cuda_leaf_data_start(),
+      cuda_data_partition_->cuda_leaf_num_data(),
+      n_leaves, config_->lambda_l2, leaf_var.data());
+  tree->SetLeafVar(std::move(leaf_var));
+}
+
 Tree* CUDASingleGPUTreeLearner::FitByExistingTree(const Tree* old_tree, const score_t* gradients, const score_t* hessians) const {
   EnsureObliviousPartitionMaterialized();
   std::unique_ptr<CUDATree> cuda_tree(new CUDATree(old_tree));

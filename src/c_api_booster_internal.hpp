@@ -207,6 +207,18 @@ class Booster {
                                  int64_t out_capacity, int64_t* out_len, int32_t* out_width,
                                  double* out_result) const;
 
+  void PredictPGBMMat(const void* data, int data_type, int32_t nrow, int32_t ncol,
+                      int is_row_major, int start_iteration, int num_iteration,
+                      const double* tree_correlation, const double* init_var, bool raw_score,
+                      bool use_cuda, const Config& config,
+                      int64_t out_capacity, int64_t* out_len, double* out_result) const;
+
+  void CalibratePGBM(const void* data, int data_type, int32_t nrow, int32_t ncol,
+                     int is_row_major, const double* label, const double* weight,
+                     int start_iteration, int num_iteration, const double* init_var,
+                     bool raw_score, bool use_cuda, const Config& config,
+                     double* out_tree_correlation, double* out_best_nll) const;
+
   void PredictDenseRows(int start_iteration, int num_iteration, int predict_type,
                         const void** data, int data_type, int32_t nrow, int32_t ncol,
                         const Config& config, double* out_result, int64_t* out_len) const;

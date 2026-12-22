@@ -393,6 +393,10 @@ void Booster::ResetConfig(const char* parameters) {
                  config_.use_quantized_grad ? "true" : "false", config_.quant_mode.c_str(),
                  reset_config.use_quantized_grad ? "true" : "false", reset_config.quant_mode.c_str());
     }
+    if (boosting_->GetCurrentIteration() > 0 &&
+        reset_config.pgbm_leaf_variance != config_.pgbm_leaf_variance) {
+      Log::Fatal("Cannot change pgbm_leaf_variance after training has started; construct a new Booster instead.");
+    }
   }
 
   // a failed reset keeps the previous parameters: without this, the rejected keys stayed in

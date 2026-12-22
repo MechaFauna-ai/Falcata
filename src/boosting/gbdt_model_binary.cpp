@@ -71,6 +71,8 @@ struct TreeIO {
   static const std::vector<double>& InternalWeight(const Tree& t) { return t.internal_weight_; }
   static const std::vector<int>& InternalCount(const Tree& t) { return t.internal_count_; }
   static const std::vector<double>& LeafWeight(const Tree& t) { return t.leaf_weight_; }
+  static const std::vector<double>& LeafVar(const Tree& t) { return t.leaf_var_; }
+  static bool HasLeafVar(const Tree& t) { return t.has_leaf_var(); }
   static const std::vector<int>& LeafCount(const Tree& t) { return t.leaf_count_; }
 
   /*! \brief build an empty tree shell sized for `num_leaves`; the loader then
@@ -165,6 +167,10 @@ struct TreeIO {
                              std::vector<double>&& internal_value) {
     t->split_gain_ = std::move(split_gain);
     t->internal_value_ = std::move(internal_value);
+  }
+
+  static void SetLeafVar(Tree* t, std::vector<double>&& leaf_var) {
+    t->leaf_var_ = std::move(leaf_var);
   }
 
   /*! \brief text-loaded trees leave these sized-but-zero; match that so a
@@ -561,12 +567,16 @@ std::string GBDT::SaveModelToBinary(int start_iteration, int num_iteration,
   const int num_trees = std::max(0, num_used_model - start_model);
 
   bool has_linear = false;
+  bool all_leaf_var = (num_trees > 0);
   for (int i = start_model; i < num_used_model; ++i) {
     if (TreeIO::IsLinear(*models_[i])) {
       has_linear = true;
-      break;
+    }
+    if (!TreeIO::HasLeafVar(*models_[i])) {
+      all_leaf_var = false;
     }
   }
+  const bool has_leaf_var = all_leaf_var;
 
   int leaf_value_dim = 1;
   if (start_model < num_used_model) {
@@ -965,6 +975,15 @@ std::string GBDT::SaveModelToBinary(int start_iteration, int num_iteration,
     }
     add_section(kSecDiagnostics, kDTypeBytes, std::move(w), 8);
   }
+  if (has_leaf_var) {
+    ByteWriter w;
+    w.Reserve(total_leaves * sizeof(double));
+    for (int i = start_model; i < num_used_model; ++i) {
+      const Tree& t = *models_[i];
+      WriteCounted(&w, TreeIO::LeafVar(t), TreeIO::NumLeaves(t));
+    }
+    add_section(kSecLeafVar, kDTypeF64, std::move(w), 8);
+  }
 
   // ---- parallel byte-plane shuffle + zlib compression across sections ----
   if (compress_level > 0 && !sections.empty()) {
@@ -1024,6 +1043,7 @@ std::string GBDT::SaveModelToBinary(int start_iteration, int num_iteration,
   if (has_cat) flags |= kFlagHasCategorical;
   if (has_linear) flags |= kFlagHasLinearTrees;
   if (has_oblique) flags |= kFlagHasOblique;
+  if (has_leaf_var) flags |= kFlagHasLeafVar;
 
   // Pre-compute section offsets and exact final size so the container writes
   // directly into the returned std::string with zero reallocations or copies.
@@ -1206,6 +1226,7 @@ bool GBDT::LoadModelFromBinary(const char* buffer, size_t len) {
   const bool has_oblique = (flags & kFlagHasOblique) != 0;
   const bool has_stats = (flags & kFlagHasStats) != 0;
   const bool has_diag = (flags & kFlagHasDiagnostics) != 0;
+  const bool has_leaf_var = (flags & kFlagHasLeafVar) != 0;
 
   // Decode the compact tree index first so cheap metadata/leaf_dim/num_leaves
   // checks run before allocating bulk section buffers and so categorical
@@ -1278,6 +1299,9 @@ bool GBDT::LoadModelFromBinary(const char* buffer, size_t len) {
     }
     if (has_diag) {
       section_ids.push_back(kSecDiagnostics);
+    }
+    if (has_leaf_var) {
+      section_ids.push_back(kSecLeafVar);
     }
     struct ZlibJob {
       SectionEntry entry;
@@ -1461,6 +1485,10 @@ bool GBDT::LoadModelFromBinary(const char* buffer, size_t len) {
   }
   ByteReader st_r = has_stats ? section_reader(kSecStats) : ByteReader(nullptr, 0);
   ByteReader dg_r = has_diag ? section_reader(kSecDiagnostics) : ByteReader(nullptr, 0);
+  ByteReader lvar_r = has_leaf_var ? section_reader(kSecLeafVar) : ByteReader(nullptr, 0);
+  if (has_leaf_var) {
+    lvar_r.Require(0, total_leaves, sizeof(double), "leaf_var");
+  }
 
   models_.resize(static_cast<size_t>(num_trees));
   OMP_INIT_EX();
@@ -1681,6 +1709,17 @@ bool GBDT::LoadModelFromBinary(const char* buffer, size_t len) {
                                           n_node, "internal_value");
       q.CopyTo(internal_value.data());
       TreeIO::SetDiagnostics(tree.get(), std::move(split_gain), std::move(internal_value));
+    }
+
+    if (has_leaf_var) {
+      std::vector<double> leaf_var(n_leaf);
+      lvar_r.View<double>(rec.leaf_offset * sizeof(double), n_leaf, "leaf_var").CopyTo(leaf_var.data());
+      for (size_t l = 0; l < n_leaf; ++l) {
+        if (!std::isfinite(leaf_var[l]) || leaf_var[l] < 0.0) {
+          Log::Fatal("FALB: corrupt model -- tree %zu leaf_var[%zu]=%g is invalid", i, l, leaf_var[l]);
+        }
+      }
+      TreeIO::SetLeafVar(tree.get(), std::move(leaf_var));
     }
 
     TreeIO::ZeroFillMissing(tree.get());

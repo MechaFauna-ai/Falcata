@@ -3633,6 +3633,89 @@ FALCATA_C_EXPORT int FLC_BoosterVirtualEnsembleOutputWidth(BoosterHandle handle,
                                                             int32_t* out_width);
 
 /*!
+ * \brief Predict PGBM-style propagated mean and variance for a dense host matrix.
+ *
+ * Propagates per-leaf delta-method variances recorded during training with
+ * ``pgbm_leaf_variance=true`` through the boosting ensemble:
+ * ``var_t = max(0, var_{t-1} + v_t - 2 * tree_correlation * sqrt(var_{t-1} * v_t))``.
+ * Output layout per row is 2 doubles: ``[mean, variance]``.
+ *
+ * \param handle Handle of booster
+ * \param data Pointer to dense host matrix
+ * \param data_type ``C_API_DTYPE_FLOAT32`` or ``C_API_DTYPE_FLOAT64`` (CUDA); CPU also accepts small integer/float16 types
+ * \param nrow Number of rows
+ * \param ncol Number of columns
+ * \param is_row_major 1 for row-major (C-contiguous), 0 for column-major (F-contiguous)
+ * \param start_iteration First iteration (0-based)
+ * \param num_iteration Number of iterations (<= 0 for all remaining iterations)
+ * \param tree_correlation Optional pointer to cross-tree correlation in ``[-1.0, 0.5]`` (nullptr uses model default)
+ * \param init_var Optional pointer to initial variance override ``>= 0.0`` (nullptr uses model baseline variance, default 0.0)
+ * \param raw_score Non-zero to skip objective output transform and return raw-space ``(mean, variance)``
+ * \param use_cuda Non-zero to run on GPU via ``CUDAPredictor``
+ * \param parameter Optional prediction parameter string (e.g. ``num_threads``, ``gpu_device_id``)
+ * \param out_capacity Capacity of ``out_result`` in doubles (``<= 0`` skips capacity check; ``> 0`` fails if ``< nrow * 2``)
+ * \param[out] out_len Number of doubles written (``nrow * 2``)
+ * \param[out] out_result Caller-allocated output buffer of length at least ``nrow * 2``
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_BoosterPredictPGBMForMat(BoosterHandle handle,
+                                                  const void* data,
+                                                  int data_type,
+                                                  int32_t nrow,
+                                                  int32_t ncol,
+                                                  int is_row_major,
+                                                  int start_iteration,
+                                                  int num_iteration,
+                                                  const double* tree_correlation,
+                                                  const double* init_var,
+                                                  int raw_score,
+                                                  int use_cuda,
+                                                  const char* parameter,
+                                                  int64_t out_capacity,
+                                                  int64_t* out_len,
+                                                  double* out_result);
+
+/*!
+ * \brief Calibrate PGBM ``tree_correlation`` in ``[-1.0, 0.5]`` by minimizing Gaussian NLL on validation data.
+ *
+ * Performs a coarse grid bracket followed by golden-section refinement over ``[-1.0, 0.5]``.
+ *
+ * \param handle Handle of booster trained with ``pgbm_leaf_variance=true``
+ * \param data Pointer to dense host validation matrix
+ * \param data_type ``C_API_DTYPE_FLOAT32`` or ``C_API_DTYPE_FLOAT64`` (CUDA); CPU also accepts small integer/float16 types
+ * \param nrow Number of validation rows (must be > 0)
+ * \param ncol Number of columns
+ * \param is_row_major 1 for row-major (C-contiguous), 0 for column-major (F-contiguous)
+ * \param label Pointer to ``nrow`` finite target labels
+ * \param weight Optional pointer to ``nrow`` non-negative finite sample weights (may be nullptr)
+ * \param start_iteration First iteration (0-based)
+ * \param num_iteration Number of iterations (<= 0 for all remaining iterations)
+ * \param init_var Optional pointer to initial variance override ``>= 0.0`` (nullptr uses model baseline variance, default 0.0)
+ * \param raw_score Non-zero to calibrate against raw-space ``(mean, variance)``
+ * \param use_cuda Non-zero to collect leaves / score on GPU via ``CUDAPredictor``
+ * \param parameter Optional prediction parameter string (e.g. ``num_threads``, ``gpu_device_id``)
+ * \param[out] out_tree_correlation Optimal calibrated ``tree_correlation`` in ``[-1.0, 0.5]`` (must be non-null)
+ * \param[out] out_best_nll Achieved validation Gaussian NLL at the calibrated correlation (optional, may be nullptr)
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_BoosterCalibratePGBM(BoosterHandle handle,
+                                              const void* data,
+                                              int data_type,
+                                              int32_t nrow,
+                                              int32_t ncol,
+                                              int is_row_major,
+                                              const double* label,
+                                              const double* weight,
+                                              int start_iteration,
+                                              int num_iteration,
+                                              const double* init_var,
+                                              int raw_score,
+                                              int use_cuda,
+                                              const char* parameter,
+                                              double* out_tree_correlation,
+                                              double* out_best_nll);
+
+/*!
  * \brief Make prediction for a new dataset. This method re-uses the internal predictor structure
  *        from previous calls and is optimized for single row invocation.
  * \note
