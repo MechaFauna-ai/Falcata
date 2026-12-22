@@ -7230,4 +7230,314 @@ FALCATA_C_EXPORT int FLC_CausalForestLoadFromBuffer(const char* buffer,
  */
 FALCATA_C_EXPORT int FLC_CausalForestFree(CausalForestHandle handle);
 
+/* ============================================================================
+ * Native Conformal Prediction C API (Split, Normalized, CQR, CV+/Jackknife+,
+ * NexCP weighted conformal, and Multiclass LAC / APS / RAPS)
+ * ============================================================================ */
+
+/*!
+ * \brief Compute exponential recency weights ``w_i = decay^(n - 1 - i)`` for NexCP.
+ *
+ * \param n               Number of calibration rows (>= 1)
+ * \param decay           Exponential decay factor in (0, 1]
+ * \param[out] out_weights Pre-allocated array of length ``n``
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_ConformalExpDecayWeights(int64_t n, double decay, double* out_weights);
+
+/*!
+ * \brief Compute exact finite-sample conformal quantile(s) of nonconformity scores.
+ *
+ * When ``weights`` is nullptr, computes the ``ceil((1 - alpha) * (n + test_weight))``-th
+ * smallest score (with ``test_weight == 1.0`` giving the standard ``ceil((1 - alpha) * (n + 1))``
+ * conformal quantile, returning ``+inf`` when that rank exceeds ``n``).
+ * When ``weights`` is non-null, computes the exact non-exchangeable weighted conformal quantile
+ * (Barber et al., 2023) with test-point weight ``test_weight`` placed at ``+inf``.
+ *
+ * \param scores        Array of ``n`` finite calibration nonconformity scores
+ * \param n             Number of calibration scores (>= 1)
+ * \param weights       Optional array of ``n`` non-negative calibration weights (may be nullptr)
+ * \param test_weight   Positive test-point weight (default 1.0; finite and > 0)
+ * \param alphas        Array of ``num_alphas`` miscoverage levels strictly in (0, 1)
+ * \param num_alphas    Number of alpha levels (>= 1)
+ * \param[out] out_quantiles Pre-allocated array of length ``num_alphas`` for output quantiles
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_ConformalQuantile(const double* scores,
+                                           int64_t n,
+                                           const double* weights,
+                                           double test_weight,
+                                           const double* alphas,
+                                           int32_t num_alphas,
+                                           double* out_quantiles);
+
+/*!
+ * \brief Compute conformal regression nonconformity scores and optional conformal quantile(s).
+ *
+ * Modes:
+ *   - 0 (Split): ``|y - pred_a|`` (``pred_b`` ignored / may be nullptr)
+ *   - 1 (Normalized Split): ``|y - pred_a| / max(pred_b, eps)`` where ``pred_b`` is scale sigma >= 0
+ *   - 2 (CQR additive): ``max(pred_a - y, y - pred_b)`` where ``pred_a=q_lo, pred_b=q_hi``
+ *   - 3 (CQR-r multiplicative): ``max(pred_a - y, y - pred_b) / max(pred_b - pred_a, eps)``
+ *
+ * \param mode          Regression conformal mode (0..3)
+ * \param y_cal         Calibration targets (length ``n``)
+ * \param pred_a        Point predictions (modes 0, 1) or lower quantile predictions (modes 2, 3)
+ * \param pred_b        Scale estimates sigma >= 0 (mode 1) or upper quantile predictions (modes 2, 3);
+ *                      may be nullptr for mode 0
+ * \param n             Number of calibration rows (>= 1)
+ * \param eps           Positive floor for scale/width normalization (> 0)
+ * \param weights       Optional non-negative calibration weights (length ``n``, may be nullptr)
+ * \param test_weight   Positive test-point weight (> 0)
+ * \param alphas        Optional array of ``num_alphas`` miscoverage levels in (0, 1)
+ * \param num_alphas    Number of alpha levels (0 to skip quantile computation)
+ * \param[out] out_scores    Optional array of length ``n`` to receive per-row scores (may be nullptr)
+ * \param[out] out_quantiles Optional array of length ``num_alphas`` for quantiles (may be nullptr)
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_ConformalRegressionCalibrate(int32_t mode,
+                                                      const double* y_cal,
+                                                      const double* pred_a,
+                                                      const double* pred_b,
+                                                      int64_t n,
+                                                      double eps,
+                                                      const double* weights,
+                                                      double test_weight,
+                                                      const double* alphas,
+                                                      int32_t num_alphas,
+                                                      double* out_scores,
+                                                      double* out_quantiles);
+
+/*!
+ * \brief Predict conformal regression intervals ``[out_lower, out_upper]`` for ``n_test`` rows.
+ *
+ * \param mode        Regression conformal mode (0..3)
+ * \param pred_a      Test point predictions (modes 0, 1) or lower quantile predictions (modes 2, 3)
+ * \param pred_b      Test scale sigma >= 0 (mode 1) or upper quantile predictions (modes 2, 3);
+ *                    may be nullptr for mode 0
+ * \param n_test      Number of test rows (>= 0)
+ * \param q_hat       Calibrated conformal quantile (may be +inf)
+ * \param eps         Positive floor for scale/width normalization (> 0)
+ * \param num_threads OpenMP thread count (<= 0 uses default)
+ * \param[out] out_lower Pre-allocated lower bound array of length ``n_test``
+ * \param[out] out_upper Pre-allocated upper bound array of length ``n_test``
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_ConformalRegressionPredict(int32_t mode,
+                                                    const double* pred_a,
+                                                    const double* pred_b,
+                                                    int64_t n_test,
+                                                    double q_hat,
+                                                    double eps,
+                                                    int32_t num_threads,
+                                                    double* out_lower,
+                                                    double* out_upper);
+
+/*!
+ * \brief Prepare per-fold sorted OOF residuals and rescaled weight arrays for CV+ / Jackknife+ / CQR-CV+.
+ *
+ * Caller allocates:
+ *   - ``out_fold_offsets``: length ``num_folds + 1``
+ *   - ``out_sorted_scores``: length ``n`` (uses ``out_fold_offsets[num_folds]`` entries)
+ *   - ``out_sorted_weights``: length ``n`` (rescaled by ``1 / out_weight_scale``)
+ *   - ``out_prefix_weights``: length ``n + num_folds`` (one leading 0.0 sentinel per fold)
+ *
+ * \param mode                     Regression conformal mode (0..3)
+ * \param y_cal                    Calibration targets (length ``n``)
+ * \param oof_a                    Out-of-fold point predictions (modes 0, 1) or lower quantiles (modes 2, 3)
+ * \param oof_b                    Out-of-fold sigma >= 0 (mode 1) or upper quantiles (modes 2, 3); nullptr for mode 0
+ * \param fold_ids                 Fold assignment for each row in ``[0, num_folds)`` (length ``n``)
+ * \param n                        Number of calibration rows (>= 1)
+ * \param num_folds                Number of CV folds (>= 1)
+ * \param eps                      Positive floor for normalization (> 0)
+ * \param weights                  Optional non-negative calibration weights (length ``n``, may be nullptr)
+ * \param[out] out_fold_offsets    Per-fold start offsets (length ``num_folds + 1``)
+ * \param[out] out_sorted_scores   Sorted per-fold nonconformity scores (length ``n``)
+ * \param[out] out_sorted_weights  Rescaled per-fold positive weights (length ``n``)
+ * \param[out] out_prefix_weights  Cumulative rescaled weight prefix sums per fold (length ``n + num_folds``)
+ * \param[out] out_total_cal_weight Total rescaled positive calibration weight sum
+ * \param[out] out_weight_scale    Maximum calibration weight used for rescaling (1.0 when unweighted)
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_ConformalCVPlusPrepare(int32_t mode,
+                                                const double* y_cal,
+                                                const double* oof_a,
+                                                const double* oof_b,
+                                                const int32_t* fold_ids,
+                                                int64_t n,
+                                                int32_t num_folds,
+                                                double eps,
+                                                const double* weights,
+                                                int64_t* out_fold_offsets,
+                                                double* out_sorted_scores,
+                                                double* out_sorted_weights,
+                                                double* out_prefix_weights,
+                                                double* out_total_cal_weight,
+                                                double* out_weight_scale);
+
+/*!
+ * \brief Predict Barber et al. (2021) CV+ / Jackknife+ / CQR-CV+ intervals for ``n_test`` rows.
+ *
+ * Uses O(K log^2 n) weighted-median-of-midpoints selection across the K pre-sorted fold
+ * arrays (or O(n) expected-time weighted quickselect when ``num_folds > 256``), parallelized
+ * across test rows with OpenMP. Prepared arrays must be passed unmodified from
+ * ``FLC_ConformalCVPlusPrepare``.
+ *
+ * \param mode             Regression conformal mode (0..3)
+ * \param fold_offsets     Prepared fold offsets (length ``num_folds + 1``)
+ * \param sorted_scores    Prepared per-fold sorted scores (length ``num_scores``)
+ * \param sorted_weights   Prepared per-fold rescaled positive weights (length ``num_scores``)
+ * \param prefix_weights   Prepared per-fold cumulative weight prefix sums (length ``num_scores + num_folds``)
+ * \param num_scores       Number of active positive-weight scores (``fold_offsets[num_folds]``)
+ * \param total_cal_weight Total rescaled calibration weight from ``FLC_ConformalCVPlusPrepare``
+ * \param weight_scale     Weight scale factor from ``FLC_ConformalCVPlusPrepare``
+ * \param num_folds        Number of CV folds (>= 1)
+ * \param test_weight      Positive test-point weight (> 0; 1.0 for standard CV+)
+ * \param alpha            Target miscoverage rate strictly in (0, 1)
+ * \param eps              Positive floor for normalization (> 0)
+ * \param fold_pred_a      Row-major ``[n_test, num_folds]`` fold point (modes 0, 1) or lower quantile (modes 2, 3) predictions
+ * \param fold_pred_b      Row-major ``[n_test, num_folds]`` fold sigma (mode 1) or upper quantile (modes 2, 3) predictions; nullptr for mode 0
+ * \param n_test           Number of test rows (>= 0)
+ * \param num_threads      OpenMP thread count (<= 0 uses default, capped by FLC_SetMaxThreads)
+ * \param[out] out_lower   Pre-allocated lower bound array of length ``n_test``
+ * \param[out] out_upper   Pre-allocated upper bound array of length ``n_test``
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_ConformalCVPlusPredict(int32_t mode,
+                                                const int64_t* fold_offsets,
+                                                const double* sorted_scores,
+                                                const double* sorted_weights,
+                                                const double* prefix_weights,
+                                                int64_t num_scores,
+                                                double total_cal_weight,
+                                                double weight_scale,
+                                                int32_t num_folds,
+                                                double test_weight,
+                                                double alpha,
+                                                double eps,
+                                                const double* fold_pred_a,
+                                                const double* fold_pred_b,
+                                                int64_t n_test,
+                                                int32_t num_threads,
+                                                double* out_lower,
+                                                double* out_upper);
+
+/*!
+ * \brief Calibrate conformal classification (LAC, APS, or RAPS) and compute conformal quantile(s).
+ *
+ * Modes: 0 = LAC, 1 = APS (Romano et al., 2020), 2 = RAPS (Angelopoulos et al., 2021).
+ *
+ * \param mode            Classification conformal mode (0..2)
+ * \param probs_cal       Row-major ``[n, num_classes]`` predicted class probabilities (>= 0)
+ * \param y_cal           Integer calibration labels in ``[0, num_classes)`` (length ``n``)
+ * \param n               Number of calibration rows (>= 1)
+ * \param num_classes     Number of classes (>= 2)
+ * \param lambda_reg      RAPS size regularization weight (>= 0, used when mode == 2)
+ * \param k_reg           RAPS regularization rank threshold (>= 0, used when mode == 2)
+ * \param randomized      Non-zero enables randomized APS/RAPS scores for exact coverage
+ * \param seed            Deterministic 64-bit PRNG seed for randomized scores
+ * \param weights         Optional non-negative calibration weights (length ``n``, may be nullptr)
+ * \param test_weight     Positive test-point weight (> 0)
+ * \param alphas          Optional array of ``num_alphas`` miscoverage levels in (0, 1)
+ * \param num_alphas      Number of alpha levels (0 to skip quantile computation)
+ * \param num_threads     OpenMP thread count (<= 0 uses default)
+ * \param[out] out_scores    Optional array of length ``n`` for per-row scores (may be nullptr)
+ * \param[out] out_quantiles Optional array of length ``num_alphas`` for quantiles (may be nullptr)
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_ConformalClassifyCalibrate(int32_t mode,
+                                                    const double* probs_cal,
+                                                    const int32_t* y_cal,
+                                                    int64_t n,
+                                                    int32_t num_classes,
+                                                    double lambda_reg,
+                                                    int32_t k_reg,
+                                                    int32_t randomized,
+                                                    uint64_t seed,
+                                                    const double* weights,
+                                                    double test_weight,
+                                                    const double* alphas,
+                                                    int32_t num_alphas,
+                                                    int32_t num_threads,
+                                                    double* out_scores,
+                                                    double* out_quantiles);
+
+/*!
+ * \brief Predict conformal classification sets as a row-major ``[n_test, num_classes]`` uint8 mask.
+ *
+ * \param mode             Classification conformal mode (0..2)
+ * \param probs_test       Row-major ``[n_test, num_classes]`` predicted class probabilities (>= 0)
+ * \param n_test           Number of test rows (>= 0)
+ * \param num_classes      Number of classes (>= 2)
+ * \param q_hat            Calibrated conformal quantile (may be +inf)
+ * \param lambda_reg       RAPS size regularization weight (>= 0, used when mode == 2)
+ * \param k_reg            RAPS regularization rank threshold (>= 0, used when mode == 2)
+ * \param randomized       Non-zero enables randomized APS/RAPS boundary tie-breaking
+ * \param allow_empty_sets Non-zero permits empty prediction sets; 0 always includes argmax class
+ * \param seed             Deterministic 64-bit PRNG seed for randomized sets
+ * \param row_offset       Starting row index offset into the PRNG stream (useful for online/batched inference)
+ * \param num_threads      OpenMP thread count (<= 0 uses default, capped by FLC_SetMaxThreads)
+ * \param[out] out_sets    Pre-allocated row-major ``[n_test, num_classes]`` uint8 mask (1 = included)
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_ConformalClassifyPredict(int32_t mode,
+                                                  const double* probs_test,
+                                                  int64_t n_test,
+                                                  int32_t num_classes,
+                                                  double q_hat,
+                                                  double lambda_reg,
+                                                  int32_t k_reg,
+                                                  int32_t randomized,
+                                                  int32_t allow_empty_sets,
+                                                  uint64_t seed,
+                                                  uint64_t row_offset,
+                                                  int32_t num_threads,
+                                                  uint8_t* out_sets);
+
+/*!
+ * \brief Compute conformal regression interval diagnostics: coverage, mean/median width, Winkler score.
+ *
+ * \param y_true             True regression targets (length ``n``)
+ * \param lower              Lower interval bounds (length ``n``)
+ * \param upper              Upper interval bounds (length ``n``)
+ * \param n                  Number of samples (>= 1)
+ * \param alpha              Nominal miscoverage rate in (0, 1) for Winkler penalty (2 / alpha)
+ * \param[out] out_coverage     Optional empirical coverage fraction (may be nullptr)
+ * \param[out] out_mean_width   Optional mean interval width (may be nullptr)
+ * \param[out] out_median_width Optional median interval width (may be nullptr)
+ * \param[out] out_winkler      Optional mean Winkler interval score (may be nullptr)
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_ConformalRegressionMetrics(const double* y_true,
+                                                    const double* lower,
+                                                    const double* upper,
+                                                    int64_t n,
+                                                    double alpha,
+                                                    double* out_coverage,
+                                                    double* out_mean_width,
+                                                    double* out_median_width,
+                                                    double* out_winkler);
+
+/*!
+ * \brief Compute conformal classification set diagnostics: coverage, mean size, singleton and empty rates.
+ *
+ * \param y_true                True integer class labels in ``[0, num_classes)`` (length ``n``)
+ * \param pred_sets             Row-major ``[n, num_classes]`` uint8 prediction set mask
+ * \param n                     Number of samples (>= 1)
+ * \param num_classes           Number of classes (>= 2)
+ * \param[out] out_coverage       Optional empirical coverage fraction (may be nullptr)
+ * \param[out] out_mean_set_size  Optional average set cardinality (may be nullptr)
+ * \param[out] out_singleton_rate Optional fraction of sets with cardinality == 1 (may be nullptr)
+ * \param[out] out_empty_rate     Optional fraction of sets with cardinality == 0 (may be nullptr)
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_ConformalClassificationMetrics(const int32_t* y_true,
+                                                        const uint8_t* pred_sets,
+                                                        int64_t n,
+                                                        int32_t num_classes,
+                                                        double* out_coverage,
+                                                        double* out_mean_set_size,
+                                                        double* out_singleton_rate,
+                                                        double* out_empty_rate);
+
 #endif  /* FALCATA_INCLUDE_FALCATA_C_API_H_ */
