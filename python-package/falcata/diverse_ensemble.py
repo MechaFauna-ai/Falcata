@@ -5353,18 +5353,6 @@ class DiverseEnsemble:
         """
         if self.selection_ is None:
             raise FalcataError("DiverseEnsemble has not been fitted yet.")
-        if getattr(self, "l2_applied_", False) and getattr(self, "l2_booster_", None) is not None:
-            raise FalcataError(
-                "DiverseEnsemble activated a 2-level residual GBDT stacker (meta_learner='gbdt_residual'/'auto') "
-                "which uses two Boosters (l1_strided_booster_ + l2_booster_) and cannot be collapsed into a "
-                "single additive Booster; use DiverseEnsemble.predict(X) or set meta_learner='linear'."
-            )
-        if getattr(self, "linear_booster_", None) is not None:
-            raise FalcataError(
-                "DiverseEnsemble selected linear_tree Boosters (linear_booster_) which apply a regression "
-                "extrapolation clip envelope or are paired with non-linear trees and cannot be collapsed into "
-                "one Booster; use DiverseEnsemble.predict(X) or set include_linear_trees=False for single-Booster export."
-            )
         if getattr(self, "log_target_boosters_", None):
             raise FalcataError(
                 "DiverseEnsemble selected log1p-target Boosters (log_target_boosters_) which apply an "
@@ -5388,6 +5376,32 @@ class DiverseEnsemble:
                 f"Selection method {self.selection_.method!r} operates in {self.selection_.prediction_space!r} "
                 "space and cannot be collapsed into a single additive Booster; use nn_ridge (regression) or "
                 "nn_logistic / caruana / best / mean / top_k (binary) for single-Booster export."
+            )
+        l2_bst = getattr(self, "l2_booster_", None)
+        if getattr(self, "l2_applied_", False) and l2_bst is not None:
+            assert self.l1_strided_booster_ is not None
+            assert self._l2_surviving_weights is not None
+            sig_scale = float(self.base_params.get("sigmoid", 1.0)) if self.task == "binary" else 1.0
+            l2_obj: str = f"binary sigmoid:{sig_scale:.17g}" if self.task == "binary" else "regression"
+            return Booster.create_composite_l2_stack(
+                self.l1_strided_booster_,
+                l2_bst,
+                weights=self._l2_surviving_weights,
+                intercept=float(self._l2_intercept),
+                sig_scale=sig_scale,
+                top_col_indices=self._l2_top_col_indices,
+                objective=l2_obj,
+            )
+        lin_bst = getattr(self, "linear_booster_", None)
+        if lin_bst is not None:
+            sig_scale = float(self.base_params.get("sigmoid", 1.0)) if self.task == "binary" else 1.0
+            lin_obj: Optional[str] = f"binary sigmoid:{sig_scale:.17g}" if self.task == "binary" else None
+            return Booster.create_composite_additive(
+                self.unified_booster_,
+                lin_bst,
+                clip_bounds=getattr(self, "_linear_clip_bounds_", None),
+                fallback_intercept=0.0,
+                objective=lin_obj,
             )
         unified = getattr(self, "unified_booster_", None)
         if unified is None:
@@ -5422,18 +5436,24 @@ class DiverseEnsemble:
             assert self.l1_strided_booster_ is not None
             assert self._l2_surviving_weights is not None
             l2_kw = {k: v for k, v in kwargs.items() if k != "X_sample"}
-            comp_l2 = _compress(self.l2_booster_, method=method, **l2_kw)
-            sig_scale = float(self.base_params.get("sigmoid", 1.0)) if self.task == "binary" else 1.0
-            self.compressed_model_ = _CompressedL2Model(
-                task=self.task,
-                sig_scale=sig_scale,
-                l2_compressed=comp_l2,
-                l1_strided_booster=self.l1_strided_booster_,
-                l2_surviving_weights=self._l2_surviving_weights,
-                l2_intercept=self._l2_intercept,
-                l2_top_col_indices=self._l2_top_col_indices,
-                n_surviving=len(self._l2_surviving_indices),
-            )
+            if method == "auto":
+                self.compressed_model_ = _compress(self.to_booster(), method="auto", **l2_kw)
+            else:
+                comp_l2 = _compress(self.l2_booster_, method=method, **l2_kw)
+                sig_scale = float(self.base_params.get("sigmoid", 1.0)) if self.task == "binary" else 1.0
+                self.compressed_model_ = _CompressedL2Model(
+                    task=self.task,
+                    sig_scale=sig_scale,
+                    l2_compressed=comp_l2,
+                    l1_strided_booster=self.l1_strided_booster_,
+                    l2_surviving_weights=self._l2_surviving_weights,
+                    l2_intercept=self._l2_intercept,
+                    l2_top_col_indices=self._l2_top_col_indices,
+                    n_surviving=len(self._l2_surviving_indices),
+                )
+        elif lin_bst is not None and not log_bsts and not has_rff and not has_nt and method == "auto":
+            auto_kw = {k: v for k, v in kwargs.items() if k != "X_sample"}
+            self.compressed_model_ = _compress(self.to_booster(), method="auto", **auto_kw)
         elif (
             lin_bst is not None
             or log_bsts
@@ -5615,6 +5635,10 @@ class DiverseEnsemble:
             raise FalcataError("DiverseEnsemble has not been fitted yet.")
         X = self._apply_parse_datetimes(X)
         if self.compressed_model_ is not None:
+            if getattr(self, "l2_applied_", False):
+                _validate_l2_predict_kwargs(kwargs)
+            elif getattr(self, "linear_booster_", None) is not None:
+                _validate_hybrid_predict_kwargs(kwargs, context="hybrid linear_tree/log1p/RFF/Neural models")
             return np.asarray(self.compressed_model_.predict(X, raw_score=raw_score, **kwargs), dtype=np.float64)
         res = self.selection_
         sig_scale = float(self.base_params.get("sigmoid", 1.0)) if self.task == "binary" else 1.0

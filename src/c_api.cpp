@@ -40,6 +40,7 @@
 #include <Falcata/cuda/cuda_row_mult.hpp>
 #endif  // USE_CUDA
 
+#include "boosting/composite_boosting.hpp"
 #include "boosting/ensemble_aggregate.hpp"
 #include "boosting/ensemble_override_policy.hpp"
 #include "boosting/ensemble_imbalance.hpp"
@@ -1136,6 +1137,14 @@ void Booster::SaveModelToFile(int start_iteration, int num_iteration, int featur
 void Booster::LoadModelFromString(const char* model_str) {
   InvalidateDevicePredictor();
   size_t len = std::strlen(model_str);
+  const bool is_composite_text =
+      (len >= 10 && std::memcmp(model_str, "composite\n", 10) == 0) ||
+      (len >= 11 && std::memcmp(model_str, "composite\r\n", 11) == 0);
+  if (is_composite_text) {
+    boosting_.reset(new CompositeBoosting());
+  } else if (boosting_ == nullptr || boosting_->IsComposite()) {
+    boosting_.reset(new GBDT());
+  }
   boosting_->LoadModelFromString(model_str, len);
 }
 
@@ -1159,6 +1168,11 @@ std::string Booster::SaveModelToBinary(int start_iteration, int num_iteration,
 
 void Booster::LoadModelFromBinary(const char* buffer, size_t len) {
   InvalidateDevicePredictor();
+  if (len >= 4 && std::memcmp(buffer, CompositeBoosting::kBinaryMagic, 4) == 0) {
+    boosting_.reset(new CompositeBoosting());
+  } else if (boosting_ == nullptr || boosting_->IsComposite()) {
+    boosting_.reset(new GBDT());
+  }
   boosting_->LoadModelFromBinary(buffer, len);
 }
 
@@ -4768,6 +4782,92 @@ int FLC_EnsembleSelectAndMerge(
   if (out_best_alpha != nullptr) *out_best_alpha = best_alpha;
   if (out_oof_loss != nullptr) *out_oof_loss = oof_metric;
   if (out_pred_space != nullptr) *out_pred_space = pred_space;
+  API_END();
+}
+
+int FLC_BoosterCreateCompositeAdditive(BoosterHandle primary_handle,
+                                       BoosterHandle secondary_handle,
+                                       int has_clip_bounds,
+                                       double clip_lo,
+                                       double clip_hi,
+                                       double fallback_intercept,
+                                       const char* objective_str,
+                                       BoosterHandle* out_handle) {
+  API_BEGIN();
+  CHECK_NOTNULL(secondary_handle);
+  CHECK_NOTNULL(out_handle);
+  *out_handle = nullptr;
+  const Falcata::GBDT* primary_gbdt = nullptr;
+  if (primary_handle != nullptr) {
+    const auto* pb = reinterpret_cast<const Falcata::Booster*>(primary_handle);
+    primary_gbdt = dynamic_cast<const Falcata::GBDT*>(pb->GetBoosting());
+    if (primary_gbdt == nullptr) {
+      Log::Fatal("FLC_BoosterCreateCompositeAdditive: primary_handle must wrap a GBDT Booster");
+    }
+  }
+  const auto* sb = reinterpret_cast<const Falcata::Booster*>(secondary_handle);
+  const Falcata::GBDT* secondary_gbdt = dynamic_cast<const Falcata::GBDT*>(sb->GetBoosting());
+  if (secondary_gbdt == nullptr) {
+    Log::Fatal("FLC_BoosterCreateCompositeAdditive: secondary_handle must wrap a GBDT Booster");
+  }
+  const std::string obj = (objective_str != nullptr) ? std::string(objective_str) : std::string();
+  std::unique_ptr<Falcata::CompositeBoosting> comp = Falcata::CompositeBoosting::CreateAdditive(
+      primary_gbdt, secondary_gbdt, has_clip_bounds != 0, clip_lo, clip_hi, fallback_intercept, obj);
+  auto out = std::unique_ptr<Falcata::Booster>(new Falcata::Booster(std::move(comp)));
+  *out_handle = out.release();
+  API_END();
+}
+
+int FLC_BoosterCreateCompositeL2Stack(BoosterHandle l1_strided_handle,
+                                      BoosterHandle l2_residual_handle,
+                                      const double* weights,
+                                      int num_weights,
+                                      double intercept,
+                                      double sig_scale,
+                                      const int32_t* top_col_indices,
+                                      int num_top_cols,
+                                      const char* objective_str,
+                                      BoosterHandle* out_handle) {
+  API_BEGIN();
+  CHECK_NOTNULL(l1_strided_handle);
+  CHECK_NOTNULL(l2_residual_handle);
+  CHECK_NOTNULL(out_handle);
+  *out_handle = nullptr;
+  if (num_weights <= 0) {
+    Log::Fatal("FLC_BoosterCreateCompositeL2Stack: num_weights (%d) must be > 0", num_weights);
+  }
+  CHECK_NOTNULL(weights);
+  if (num_top_cols < 0) {
+    Log::Fatal("FLC_BoosterCreateCompositeL2Stack: num_top_cols (%d) must be >= 0", num_top_cols);
+  }
+  if (num_top_cols > 0) CHECK_NOTNULL(top_col_indices);
+  const auto* l1_b = reinterpret_cast<const Falcata::Booster*>(l1_strided_handle);
+  const auto* l2_b = reinterpret_cast<const Falcata::Booster*>(l2_residual_handle);
+  const Falcata::GBDT* l1_gbdt = dynamic_cast<const Falcata::GBDT*>(l1_b->GetBoosting());
+  const Falcata::GBDT* l2_gbdt = dynamic_cast<const Falcata::GBDT*>(l2_b->GetBoosting());
+  if (l1_gbdt == nullptr || l2_gbdt == nullptr) {
+    Log::Fatal("FLC_BoosterCreateCompositeL2Stack: l1_strided_handle and l2_residual_handle must wrap GBDT Boosters");
+  }
+  std::vector<double> w_vec(weights, weights + num_weights);
+  std::vector<int32_t> top_vec;
+  if (num_top_cols > 0) {
+    top_vec.assign(top_col_indices, top_col_indices + num_top_cols);
+  }
+  const std::string obj = (objective_str != nullptr) ? std::string(objective_str) : std::string();
+  std::unique_ptr<Falcata::CompositeBoosting> comp = Falcata::CompositeBoosting::CreateL2Stack(
+      l1_gbdt, l2_gbdt, w_vec, intercept, sig_scale, top_vec, obj);
+  auto out = std::unique_ptr<Falcata::Booster>(new Falcata::Booster(std::move(comp)));
+  *out_handle = out.release();
+  API_END();
+}
+
+int FLC_BoosterIsComposite(BoosterHandle handle, int* out_is_composite, int* out_kind) {
+  API_BEGIN();
+  CHECK_NOTNULL(handle);
+  const auto* ref = reinterpret_cast<const Falcata::Booster*>(handle);
+  const auto* comp = dynamic_cast<const Falcata::CompositeBoosting*>(ref->GetBoosting());
+  if (out_is_composite != nullptr) *out_is_composite = (comp != nullptr) ? 1 : 0;
+  if (out_kind != nullptr) *out_kind = (comp != nullptr) ? static_cast<int>(comp->kind()) : -1;
   API_END();
 }
 

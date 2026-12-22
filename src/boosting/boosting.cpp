@@ -11,6 +11,7 @@
 #include <string>
 #include <vector>
 
+#include "composite_boosting.hpp"
 #include "dart.hpp"
 #include "gbdt.h"
 #include "rf.hpp"
@@ -38,12 +39,19 @@ std::vector<char> ReadWholeFile(const char* filename) {
   return content;
 }
 
-// FALB files start with the 4-byte magic "FALB" (falb.h); text models with "tree".
+// FALB files start with the 4-byte magic "FALB" (falb.h); composite binary with "FLCC".
 bool IsFalbFile(const char* filename) {
   auto reader = VirtualFileReader::Make(filename);
   char magic[4] = {0, 0, 0, 0};
   return reader->Init() && reader->Read(magic, sizeof(magic)) == sizeof(magic) &&
          std::memcmp(magic, "FALB", sizeof(magic)) == 0;
+}
+
+bool IsCompositeBinaryFile(const char* filename) {
+  auto reader = VirtualFileReader::Make(filename);
+  char magic[4] = {0, 0, 0, 0};
+  return reader->Init() && reader->Read(magic, sizeof(magic)) == sizeof(magic) &&
+         std::memcmp(magic, CompositeBoosting::kBinaryMagic, sizeof(magic)) == 0;
 }
 
 }  // namespace
@@ -149,6 +157,14 @@ Boosting* Boosting::CreateBoosting(const std::string& type, const char* filename
     // A FALB model file (save_model(..., format="falb")) loads like a text
     // one, so every path that takes a model FILE -- init_model, the CLI's
     // input_model, FLC_BoosterCreateFromModelfile -- accepts both formats.
+    if (IsCompositeBinaryFile(filename)) {
+      ret.reset(new CompositeBoosting());
+      const std::vector<char> content = ReadWholeFile(filename);
+      if (!ret->LoadModelFromBinary(content.data(), content.size())) {
+        Log::Fatal("Could not load the FLCC composite binary model in %s", filename);
+      }
+      return ret.release();
+    }
     if (IsFalbFile(filename)) {
       #ifdef USE_CUDA
       ret.reset(CreateBoosting(type, nullptr, device_type, num_gpu));
@@ -164,7 +180,11 @@ Boosting* Boosting::CreateBoosting(const std::string& type, const char* filename
       }
       return ret.release();
     }
-    if (GetBoostingTypeFromModelFile(filename) == std::string("tree")) {
+    const std::string model_type = GetBoostingTypeFromModelFile(filename);
+    if (model_type == std::string("composite")) {
+      ret.reset(new CompositeBoosting());
+      LoadFileToBoosting(ret.get(), filename);
+    } else if (model_type == std::string("tree")) {
       #ifdef USE_CUDA
       ret.reset(CreateBoosting(type, nullptr, device_type, num_gpu));
       #else

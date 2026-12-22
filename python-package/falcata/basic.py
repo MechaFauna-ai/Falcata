@@ -1506,8 +1506,12 @@ def get_pickle_format() -> str:
     return _PICKLE_FORMAT
 
 
+_FALB_MAGIC = b"FALB"
+_FLCC_MAGIC = b"FLCC"
+
+
 def _is_falb(blob: bytes) -> bool:
-    return len(blob) >= 4 and blob[:4] == _FALB_MAGIC
+    return len(blob) >= 4 and blob[:4] in (_FALB_MAGIC, _FLCC_MAGIC)
 
 
 def _dump_pandas_categorical(
@@ -2587,6 +2591,31 @@ class _InnerPredictor:
             )
         )
         return out_cur_iter.value
+
+    @property
+    def is_composite(self) -> bool:
+        """Whether this Booster wraps a native C++ ``CompositeBoosting``."""
+        if self._handle is None:
+            return False
+        out_comp = ctypes.c_int(0)
+        _safe_call(_LIB.FLC_BoosterIsComposite(self._handle, ctypes.byref(out_comp), None))
+        return bool(out_comp.value)
+
+    @property
+    def composite_kind(self) -> Optional[str]:
+        """Return ``'additive_residual'``, ``'l2_residual_stack'``, or ``None`` if non-composite."""
+        if self._handle is None:
+            return None
+        out_comp = ctypes.c_int(0)
+        out_kind = ctypes.c_int(-1)
+        _safe_call(_LIB.FLC_BoosterIsComposite(self._handle, ctypes.byref(out_comp), ctypes.byref(out_kind)))
+        if not out_comp.value:
+            return None
+        if out_kind.value == 0:
+            return "additive_residual"
+        if out_kind.value == 1:
+            return "l2_residual_stack"
+        return None
 
     @property
     def has_cat_ctr_pool(self) -> bool:
@@ -5222,14 +5251,11 @@ class Booster:
         this["_Booster__is_predicted_cur_iter"] = []
         this["_Booster__num_dataset"] = 0
         if handle is not None:
-            # FALB by default: same model, ~10x less to write and read. Opt out
-            # with set_pickle_format("text") or FALCATA_PICKLE_FORMAT=text when
-            # the pickle must be readable by stock LightGBM or older Falcata.
-            out_is_linear = ctypes.c_int(0)
-            _safe_call(_LIB.FLC_BoosterGetLinear(handle, ctypes.byref(out_is_linear)))
-            # FALB v1 cannot store linear trees, so they always take the text
-            # payload; unpickling accepts both.
-            if _PICKLE_FORMAT == "falb" and not out_is_linear.value:
+            # FALB/FLCC by default: same model, ~10x less to write and read (including linear trees
+            # via kFlagHasLinearTrees and CompositeBoosting via FLCC). Opt out with
+            # set_pickle_format("text") or FALCATA_PICKLE_FORMAT=text when the pickle must be
+            # readable by stock LightGBM or older Falcata.
+            if _PICKLE_FORMAT == "falb":
                 # stats and diagnostics are not optional here: the text format
                 # carries them, so leaving them out would make the choice of
                 # pickle format change results. Without them split_gain comes
@@ -7160,6 +7186,12 @@ class Booster:
         """
         if device is not None and device not in ("cpu", "cuda", "gpu"):
             raise ValueError(f"device must be None, 'cpu' or 'cuda', got {device!r}")
+        if self.is_composite:
+            if on_device or device in ("cuda", "gpu"):
+                raise FalcataError(
+                    "CompositeBoosting does not support CUDA prediction; pass device='cpu' or device=None."
+                )
+            return "cpu"
         if device == "cpu":
             if on_device:
                 raise ValueError("device='cpu' cannot read a device array: copy it to the host first")
@@ -8420,6 +8452,127 @@ class Booster:
             )
         )
         return out_num_feature.value
+
+    @property
+    def is_composite(self) -> bool:
+        """Whether this Booster wraps a native C++ ``CompositeBoosting``."""
+        if self._handle is None:
+            return False
+        out_comp = ctypes.c_int(0)
+        _safe_call(_LIB.FLC_BoosterIsComposite(self._handle, ctypes.byref(out_comp), None))
+        return bool(out_comp.value)
+
+    @property
+    def composite_kind(self) -> Optional[str]:
+        """Return ``'additive_residual'``, ``'l2_residual_stack'``, or ``None`` if non-composite."""
+        if self._handle is None:
+            return None
+        out_comp = ctypes.c_int(0)
+        out_kind = ctypes.c_int(-1)
+        _safe_call(_LIB.FLC_BoosterIsComposite(self._handle, ctypes.byref(out_comp), ctypes.byref(out_kind)))
+        if not out_comp.value:
+            return None
+        if out_kind.value == 0:
+            return "additive_residual"
+        if out_kind.value == 1:
+            return "l2_residual_stack"
+        return None
+
+    @classmethod
+    def create_composite_additive(
+        cls,
+        primary: Optional["Booster"],
+        secondary: "Booster",
+        *,
+        clip_bounds: Optional[Tuple[float, float]] = None,
+        fallback_intercept: float = 0.0,
+        objective: Optional[str] = None,
+    ) -> "Booster":
+        """Create a native C++ additive-residual ``CompositeBoosting`` Booster.
+
+        Evaluates ``primary_raw(X) + clip(secondary_raw(X), clip_lo, clip_hi)`` natively in C++
+        and applies ``objective_function->ConvertOutput(...)`` once.
+        """
+        if secondary is None or secondary._handle is None:
+            raise ValueError("secondary must be a valid Booster")
+        if primary is not None and primary._handle is None:
+            raise ValueError("primary must be a valid Booster or None")
+        has_clip = 0
+        clip_lo = 0.0
+        clip_hi = 0.0
+        if clip_bounds is not None:
+            has_clip = 1
+            clip_lo = float(clip_bounds[0])
+            clip_hi = float(clip_bounds[1])
+        out_handle = ctypes.c_void_p()
+        _safe_call(
+            _LIB.FLC_BoosterCreateCompositeAdditive(
+                primary._handle if primary is not None else ctypes.c_void_p(0),
+                secondary._handle,
+                ctypes.c_int(has_clip),
+                ctypes.c_double(clip_lo),
+                ctypes.c_double(clip_hi),
+                ctypes.c_double(float(fallback_intercept)),
+                _c_str(objective) if objective else None,
+                ctypes.byref(out_handle),
+            )
+        )
+        bst = cls._from_handle(out_handle)
+        pcat = (
+            primary.pandas_categorical
+            if (primary is not None and primary.pandas_categorical is not None)
+            else secondary.pandas_categorical
+        )
+        if pcat is not None:
+            bst.pandas_categorical = deepcopy(pcat)
+        return bst
+
+    @classmethod
+    def create_composite_l2_stack(
+        cls,
+        l1_strided: "Booster",
+        l2_residual: "Booster",
+        *,
+        weights: Iterable[float],
+        intercept: float = 0.0,
+        sig_scale: float = 1.0,
+        top_col_indices: Iterable[int] = (),
+        objective: Optional[str] = None,
+    ) -> "Booster":
+        """Create a native C++ L2 residual stacked ``CompositeBoosting`` Booster.
+
+        Evaluates the L1 strided Booster, assembles L2 meta-features natively in C++, evaluates
+        the L2 residual Booster, adds ``(z_l1 / sig_scale) + delta``, and applies
+        ``objective_function->ConvertOutput(...)`` once.
+        """
+        if l1_strided is None or l1_strided._handle is None:
+            raise ValueError("l1_strided must be a valid Booster")
+        if l2_residual is None or l2_residual._handle is None:
+            raise ValueError("l2_residual must be a valid Booster")
+        w_arr = np.ascontiguousarray([float(v) for v in weights], dtype=np.float64)
+        if w_arr.ndim != 1 or w_arr.size == 0:
+            raise ValueError("weights must be a non-empty 1-D sequence")
+        top_arr = np.ascontiguousarray([int(c) for c in top_col_indices], dtype=np.int32)
+        top_ptr = top_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)) if top_arr.size > 0 else None
+        out_handle = ctypes.c_void_p()
+        _safe_call(
+            _LIB.FLC_BoosterCreateCompositeL2Stack(
+                l1_strided._handle,
+                l2_residual._handle,
+                w_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+                ctypes.c_int(int(w_arr.size)),
+                ctypes.c_double(float(intercept)),
+                ctypes.c_double(float(sig_scale)),
+                top_ptr,
+                ctypes.c_int(int(top_arr.size)),
+                _c_str(objective) if objective else None,
+                ctypes.byref(out_handle),
+            )
+        )
+        bst = cls._from_handle(out_handle)
+        if l1_strided.pandas_categorical is not None:
+            bst.pandas_categorical = deepcopy(l1_strided.pandas_categorical)
+        return bst
 
     @property
     def has_cat_ctr_pool(self) -> bool:

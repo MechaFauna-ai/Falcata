@@ -1,0 +1,228 @@
+/*!
+ * Copyright (c) 2026 The Falcata developers. All rights reserved.
+ * Licensed under the MIT License. See LICENSE file in the project root for license information.
+ */
+#ifndef FALCATA_SRC_BOOSTING_COMPOSITE_BOOSTING_HPP_
+#define FALCATA_SRC_BOOSTING_COMPOSITE_BOOSTING_HPP_
+
+#include <Falcata/boosting.h>
+#include <Falcata/objective_function.h>
+
+#include <algorithm>
+#include <cstdint>
+#include <memory>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+#include "gbdt.h"
+
+namespace Falcata {
+
+enum class CompositeKind : int {
+  kAdditiveResidual = 0,
+  kL2ResidualStack = 1,
+};
+
+/*!
+ * \brief Native C++ composite Boosting behind the Boosting / C ABI interface.
+ *
+ * Supports two single-Booster composite pipelines with ONE final ``objective_function_->ConvertOutput``
+ * call (preserving full objective link support for regression, binary, poisson, gamma, tweedie,
+ * huber, multiclass, etc.):
+ *
+ *  1. ``kAdditiveResidual``: evaluates an optional primary GBDT plus a secondary GBDT (e.g. a
+ *     ``linear_tree=true`` residual booster) with optional raw-margin clipping ``[clip_lo, clip_hi]``.
+ *  2. ``kL2ResidualStack``: evaluates a strided L1 GBDT (``K`` family margins), computes
+ *     ``z_l1 = (fam_raw * sig_scale) @ w + b`` and meta-features
+ *     ``[z_l1, std, min, max, spread, fam_scaled[0..K-1], x_raw[top_cols]]``, evaluates the L2
+ *     residual GBDT, and adds ``(z_l1 / sig_scale) + delta``.
+ *
+ * Persists natively in both text (``composite\n...``) and binary (``FLCC`` magic wrapping FALB
+ * sub-models) formats and integrates directly with ``AutoCompressorModel`` (``FLC_CompressAuto``).
+ */
+class CompositeBoosting final : public Boosting {
+ public:
+  static constexpr char kBinaryMagic[4] = {'F', 'L', 'C', 'C'};
+  static constexpr uint32_t kBinaryVersion = 1;
+
+  CompositeBoosting() = default;
+  ~CompositeBoosting() override = default;
+
+  static std::unique_ptr<CompositeBoosting> CreateAdditive(
+      const GBDT* primary,
+      const GBDT* secondary,
+      bool has_clip_bounds,
+      double clip_lo,
+      double clip_hi,
+      double fallback_intercept = 0.0,
+      const std::string& objective_str = std::string());
+
+  static std::unique_ptr<CompositeBoosting> CreateL2Stack(
+      const GBDT* l1_strided,
+      const GBDT* l2_residual,
+      const std::vector<double>& weights,
+      double intercept,
+      double sig_scale,
+      const std::vector<int32_t>& top_col_indices,
+      const std::string& objective_str = std::string());
+
+  bool IsComposite() const override { return true; }
+  CompositeKind kind() const { return kind_; }
+  const GBDT* primary_gbdt() const { return primary_.get(); }
+  const GBDT* secondary_gbdt() const { return secondary_.get(); }
+  bool has_clip_bounds() const { return has_clip_bounds_; }
+  double clip_lo() const { return clip_lo_; }
+  double clip_hi() const { return clip_hi_; }
+  double fallback_intercept() const { return fallback_intercept_; }
+  double sig_scale() const { return sig_scale_; }
+  double l2_intercept() const { return l2_intercept_; }
+  const std::vector<double>& l2_weights() const { return l2_weights_; }
+  const std::vector<int32_t>& l2_top_col_indices() const { return l2_top_col_indices_; }
+  const std::string& objective_str() const { return objective_str_; }
+  const ObjectiveFunction* objective_function() const { return objective_function_.get(); }
+
+  // Helper exposed for AutoCompressorModel so compressed primary/secondary sub-models reuse
+  // exact bit-identical L2 meta-feature assembly and single-pass objective conversion.
+  static void AssembleL2Row(const double* fam_scaled,
+                            int k_families,
+                            double z_l1,
+                            const double* raw_row,
+                            const std::vector<int32_t>& top_col_indices,
+                            double* out_meta_row);
+
+  static void EvalGBDTOnRawBatch(const GBDT& sub,
+                                 const double* const* raw_rows,
+                                 int num_rows,
+                                 int num_raw_features,
+                                 double* out_raw);
+
+  // ---- Boosting interface ----
+  void Init(const Config* config,
+            const Dataset* train_data,
+            const ObjectiveFunction* objective_function,
+            const std::vector<const Metric*>& training_metrics) override;
+  void MergeFrom(const Boosting* other) override;
+  void ShuffleModels(int start_iter, int end_iter) override;
+  void ResetTrainingData(const Dataset* train_data,
+                         const ObjectiveFunction* objective_function,
+                         const std::vector<const Metric*>& training_metrics) override;
+  void ResetConfig(const Config* config) override;
+  void AddValidDataset(const Dataset* valid_data,
+                       const std::vector<const Metric*>& valid_metrics) override;
+  void ResetValidMetrics(int valid_idx, const std::vector<const Metric*>& valid_metrics) override;
+  void Train(int snapshot_freq, const std::string& model_output_path) override;
+  void RefitTree(const int* tree_leaf_prediction, const size_t nrow, const size_t ncol) override;
+  bool TrainOneIter(const score_t* gradients, const score_t* hessians) override;
+  void RollbackOneIter() override;
+  int GetCurrentIteration() const override;
+  std::vector<double> GetEvalAt(int data_idx) const override;
+  const double* GetTrainingScore(int64_t* out_len) override;
+  int64_t GetNumPredictAt(int data_idx) const override;
+  void GetPredictAt(int data_idx, double* result, int64_t* out_len) override;
+
+  int NumPredictOneRow(int start_iteration, int num_iteration, bool is_pred_leaf, bool is_pred_contrib) const override;
+  void PredictRaw(const double* features, double* output,
+                  const PredictionEarlyStopInstance* early_stop) const override;
+  void PredictRawByMap(const std::unordered_map<int, double>& features, double* output,
+                       const PredictionEarlyStopInstance* early_stop) const override;
+  void Predict(const double* features, double* output,
+               const PredictionEarlyStopInstance* early_stop) const override;
+  void PredictByMap(const std::unordered_map<int, double>& features, double* output,
+                    const PredictionEarlyStopInstance* early_stop) const override;
+  void PredictLeafIndex(const double* features, double* output) const override;
+  void PredictLeafIndexByMap(const std::unordered_map<int, double>& features, double* output) const override;
+  void PredictContrib(const double* features, double* output) const override;
+  void PredictContribByMap(const std::unordered_map<int, double>& features,
+                           std::vector<std::unordered_map<int, double>>* output) const override;
+
+  std::string DumpModel(int start_iteration, int num_iteration, int feature_importance_type) const override;
+  std::string ModelToIfElse(int num_iteration) const override;
+  bool SaveModelToIfElse(int num_iteration, const char* filename) const override;
+  bool SaveModelToFile(int start_iteration, int num_iterations, int feature_importance_type,
+                       const char* filename) const override;
+  std::string SaveModelToString(int start_iteration, int num_iterations, int feature_importance_type) const override;
+  bool LoadModelFromString(const char* buffer, size_t len) override;
+  std::string SaveModelToBinary(int start_iteration, int num_iterations, int feature_importance_type,
+                                bool with_stats, bool with_diagnostics, bool f32_leaves,
+                                int compress_level) const override;
+  bool LoadModelFromBinary(const char* buffer, size_t len) override;
+
+  std::vector<double> FeatureImportance(int num_iteration, int importance_type) const override;
+  double GetUpperBoundValue() const override;
+  double GetLowerBoundValue() const override;
+  int MaxFeatureIdx() const override { return std::max(0, num_raw_features_ - 1); }
+  std::vector<std::string> FeatureNames() const override { return feature_names_; }
+  int LabelIdx() const override { return 0; }
+  int NumberOfTotalModel() const override;
+  int NumModelPerIteration() const override { return num_class_; }
+  int NumberOfClasses() const override { return num_class_; }
+  bool NeedAccuratePrediction() const override { return true; }
+  bool IsLinear() const override;
+  void InitPredict(int start_iteration, int num_iteration, bool is_pred_contrib) override;
+  PredictRange ResolvePredictRange(int start_iteration, int num_iteration, bool is_pred_contrib) const override;
+
+  void PredictRawInRange(const double* features, double* output, const PredictionEarlyStopInstance* early_stop,
+                         const PredictRange& range) const override;
+  void PredictRawByMapInRange(const std::unordered_map<int, double>& features, double* output,
+                              const PredictionEarlyStopInstance* early_stop,
+                              const PredictRange& range) const override;
+  void PredictInRange(const double* features, double* output, const PredictionEarlyStopInstance* early_stop,
+                      const PredictRange& range) const override;
+  void PredictByMapInRange(const std::unordered_map<int, double>& features, double* output,
+                           const PredictionEarlyStopInstance* early_stop, const PredictRange& range) const override;
+  void PredictLeafIndexInRange(const double* features, double* output, const PredictRange& range) const override;
+  void PredictLeafIndexByMapInRange(const std::unordered_map<int, double>& features, double* output,
+                                    const PredictRange& range) const override;
+  void PredictContribInRange(const double* features, double* output, const PredictRange& range) const override;
+  void PredictContribByMapInRange(const std::unordered_map<int, double>& features,
+                                  std::vector<std::unordered_map<int, double>>* output,
+                                  const PredictRange& range) const override;
+
+  void PredictDenseBatchInRange(const double* const* rows, int num_rows, double* output,
+                                bool is_raw_score, const PredictionEarlyStopInstance* early_stop,
+                                const PredictRange& range) const override;
+
+  void ConvertRawToPrediction(double* output, const PredictRange& range) const override;
+  bool HasOutputConversion() const override { return objective_function_ != nullptr; }
+  OutputConversion DescribeOutputConversion(const PredictRange& range) const override;
+
+  const char* SubModelName() const override { return "composite"; }
+  std::string GetLoadedParam() const override {
+    return loaded_parameter_.empty() ? std::string("{}") : loaded_parameter_;
+  }
+  std::string ParserConfigStr() const override { return std::string(); }
+  std::unique_ptr<Boosting> Clone(int start_iteration, int num_iteration) const override;
+
+ private:
+  void InitObjectiveFromString();
+  void ValidateState() const;
+  void ExpandMapRow(const std::unordered_map<int, double>& features, std::vector<double>* dense) const;
+
+  CompositeKind kind_ = CompositeKind::kAdditiveResidual;
+  int num_raw_features_ = 0;
+  int num_class_ = 1;
+  std::vector<std::string> feature_names_;
+  std::string objective_str_;
+  std::string loaded_parameter_;
+  std::unique_ptr<ObjectiveFunction> objective_function_;
+
+  std::unique_ptr<GBDT> primary_;
+  std::unique_ptr<GBDT> secondary_;
+
+  // kAdditiveResidual fields
+  bool has_clip_bounds_ = false;
+  double clip_lo_ = 0.0;
+  double clip_hi_ = 0.0;
+  double fallback_intercept_ = 0.0;
+
+  // kL2ResidualStack fields
+  double sig_scale_ = 1.0;
+  double l2_intercept_ = 0.0;
+  std::vector<double> l2_weights_;
+  std::vector<int32_t> l2_top_col_indices_;
+};
+
+}  // namespace Falcata
+
+#endif  // FALCATA_SRC_BOOSTING_COMPOSITE_BOOSTING_HPP_

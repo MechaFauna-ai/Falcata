@@ -121,7 +121,7 @@ booster = flc.train(params, dtrain, num_boost_round=200)
   - Encode missing values as `np.nan` (never `0`), and consider standardizing features so linear coefficients are well-conditioned.
   - Significantly increases memory usage compared to constant-leaf trees.
   - `monotone_constraints` are enforced on tree splits, not on leaf linear coefficients.
-  - **Serialization**: `.falb` binary serialization does not support linear trees — save linear-tree models in LightGBM text format (`format="txt"`). Python `pickle` automatically falls back to text for linear-tree models.
+  - **Serialization, merging & compression**: `.falb` v1 binary serialization natively stores pure and mixed `linear_tree` models (with FP64 leaf linear coefficients), `merge_boosters` / `FLC_EnsembleSelectAndMerge` merge mixed piecewise-constant and `linear_tree` boosters into a single flat `GBDT`, and `compress(..., method="auto")` partitions mixed models into a native `hybrid` backend (QuickScorer for constant shallow trees + native evaluator for linear/deep trees). Clipped residual hybrids and L2 residual stacked ensembles compile into a single native C++ `CompositeBoosting` (`FLCC` binary / `composite` text / `.flca` compressed) booster.
 
 ---
 

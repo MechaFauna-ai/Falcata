@@ -790,6 +790,10 @@ class GBDT : public GBDTBase {
 
   bool IsLinear() const override { return linear_tree_; }
 
+  std::string ObjectiveString() const {
+    return (objective_function_ != nullptr) ? objective_function_->ToString() : std::string();
+  }
+
   int LeafValueDim() const override { return leaf_value_dim_; }
 
   inline std::string ParserConfigStr() const override {return parser_config_str_;}

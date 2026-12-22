@@ -1258,6 +1258,14 @@ bool GBDT::LoadModelFromString(const char* buffer, size_t len) {
                  cat_ctr_pool_->TotalAugmentedFeatures(), expected_ctr_out);
     }
   }
+  if (!linear_tree_) {
+    for (const auto& t : models_) {
+      if (t != nullptr && t->is_linear()) {
+        linear_tree_ = true;
+        break;
+      }
+    }
+  }
   return true;
 }
 
@@ -1525,9 +1533,6 @@ std::unique_ptr<GBDT> GBDT::BuildMergedEnsemble(
     if (members[k]->feature_names_ != ref->feature_names_) {
       Log::Fatal("BuildMergedEnsemble: member %d has mismatched feature_names.", k);
     }
-    if (members[k]->linear_tree_ != ref->linear_tree_) {
-      Log::Fatal("BuildMergedEnsemble: cannot mix linear_tree and non-linear_tree boosters (member %d).", k);
-    }
     if ((members[k]->cat_ctr_pool_ == nullptr) != (ref->cat_ctr_pool_ == nullptr) ||
         (ref->cat_ctr_pool_ != nullptr && *members[k]->cat_ctr_pool_ != *ref->cat_ctr_pool_)) {
       Log::Fatal("BuildMergedEnsemble: member %d has incompatible embedded CatCTR pool.", k);
@@ -1580,7 +1585,15 @@ std::unique_ptr<GBDT> GBDT::BuildMergedEnsemble(
   merged->feature_names_ = ref->feature_names_;
   merged->monotone_constraints_ = ref->monotone_constraints_;
   merged->feature_infos_ = ref->feature_infos_;
-  merged->linear_tree_ = ref->linear_tree_;
+  bool any_linear_kept = false;
+  for (int k = 0; k < K; ++k) {
+    if ((strided_members || weights[k] != 0.0) && member_tree_counts[static_cast<size_t>(k)] > 0 &&
+        members[k]->linear_tree_) {
+      any_linear_kept = true;
+      break;
+    }
+  }
+  merged->linear_tree_ = any_linear_kept;
   merged->parser_config_str_ = ref->parser_config_str_;
   if (ref->cat_ctr_pool_ != nullptr) {
     merged->cat_ctr_pool_ = ref->cat_ctr_pool_->Clone();
@@ -1592,6 +1605,18 @@ std::unique_ptr<GBDT> GBDT::BuildMergedEnsemble(
     merged->oblique_pool_ = ref->oblique_pool_->Clone();
   }
   merged->loaded_parameter_ = ref->FormatLoadedParameter();
+  if (any_linear_kept) {
+    const std::string from = "[linear_tree: 0]";
+    const size_t pos = merged->loaded_parameter_.find(from);
+    if (pos != std::string::npos) {
+      merged->loaded_parameter_.replace(pos, from.size(), "[linear_tree: 1]");
+    } else if (merged->loaded_parameter_.find("[linear_tree: 1]") == std::string::npos) {
+      if (!merged->loaded_parameter_.empty() && merged->loaded_parameter_.back() != '\n') {
+        merged->loaded_parameter_ += '\n';
+      }
+      merged->loaded_parameter_ += "[linear_tree: 1]\n";
+    }
+  }
   merged->falb_without_stats_ = ref->falb_without_stats_;
   merged->falb_without_diagnostics_ = ref->falb_without_diagnostics_;
   merged->leaf_value_dim_ = 1;

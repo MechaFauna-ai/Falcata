@@ -800,6 +800,9 @@ class FALCATA_EXPORT Boosting {
 
   virtual bool IsLinear() const { return false; }
 
+  /*! \brief Whether this boosting model is a native C++ CompositeBoosting. */
+  virtual bool IsComposite() const { return false; }
+
   /*!
   * \brief Number of values stored per leaf; > 1 marks a vector-leaf model
   */
