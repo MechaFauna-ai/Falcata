@@ -191,19 +191,24 @@ def test_security_review_regressions():
     np.testing.assert_allclose(rt_bin.predict(X[:10]), bst.predict(X[:10]), rtol=1e-10, atol=1e-10)
 
     # 3. Empty vector-leaf multi-output model initializes all outputs to 0.0 and is rejected by CompressAdd.
-    Y2 = np.column_stack([y, -0.5 * y]).astype(np.float32)
-    vl = flc.train(
-        {
-            "objective": "multi_regression",
-            "num_class": 2,
-            "tree_mode": "vector_leaf",
-            "num_leaves": 5,
-            "verbosity": -1,
-        },
-        flc.Dataset(X, label=Y2),
-        3,
+    #    Built as a header-only text model so this test runs on both CPU-only and CUDA builds.
+    empty_vl_str = (
+        "tree\n"
+        "version=v4\n"
+        "num_class=2\n"
+        "num_tree_per_iteration=1\n"
+        "label_index=0\n"
+        "max_feature_idx=3\n"
+        "objective=multi_regression num_class:2\n"
+        "feature_names=Column_0 Column_1 Column_2 Column_3\n"
+        "feature_infos=none none none none\n"
+        "tree_mode=vector_leaf\n"
+        "leaf_value_dim=2\n"
+        "tree_sizes=\n"
+        "\n"
+        "end of trees\n"
     )
-    empty_vl = flc.Booster(model_str=vl.model_to_string(start_iteration=vl.current_iteration()))
+    empty_vl = flc.Booster(model_str=empty_vl_str)
     p_empty = empty_vl.predict(X[:8])
     assert p_empty.shape == (8, 2)
     np.testing.assert_array_equal(p_empty, np.zeros((8, 2), dtype=np.float64))
