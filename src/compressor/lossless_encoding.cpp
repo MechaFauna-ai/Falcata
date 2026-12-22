@@ -337,6 +337,15 @@ std::string ZlibCompress(const std::string& in) {
 
 std::string ZlibDecompress(const char* data, size_t compressed_len, size_t raw_len) {
   if (raw_len == 0) return std::string();
+  // Cap declared uncompressed size against zlib's ~1032x theoretical max ratio (and 512 MiB hard cap)
+  // so a tiny crafted header cannot trigger an OOM allocation before uncompress() runs.
+  constexpr size_t kMaxRawBytes = 512ULL * 1024ULL * 1024ULL;
+  const size_t max_ratio_bytes =
+      (compressed_len > kMaxRawBytes / 1032ULL) ? kMaxRawBytes : std::max<size_t>(65536ULL, compressed_len * 1032ULL);
+  if (raw_len > std::min(kMaxRawBytes, max_ratio_bytes)) {
+    Log::Fatal("LosslessEncoding: declared uncompressed size (%zu) exceeds safe limit for %zu compressed bytes.",
+               raw_len, compressed_len);
+  }
   std::string out(raw_len, '\0');
   uLongf dst_len = static_cast<uLongf>(raw_len);
   const int rc = uncompress(reinterpret_cast<Bytef*>(&out[0]), &dst_len,
@@ -1007,7 +1016,7 @@ std::unique_ptr<GBDT> DecompressLosslessEncoding(
   auto read_zblob = [&]() -> std::string {
     uint64_t raw_sz = 0, comp_sz = 0;
     if (!ReadVarUint(p, len, &pos, &raw_sz) || !ReadVarUint(p, len, &pos, &comp_sz) ||
-        pos + comp_sz > len) {
+        comp_sz > static_cast<uint64_t>(len - pos)) {
       Log::Fatal("LosslessEncoding decompress: truncated zlib section.");
     }
     std::string dec = ZlibDecompress(p + pos, static_cast<size_t>(comp_sz), static_cast<size_t>(raw_sz));
@@ -1017,7 +1026,7 @@ std::unique_ptr<GBDT> DecompressLosslessEncoding(
 
   auto read_slice = [&](const char** ptr, size_t* slen) {
     uint64_t sz = 0;
-    if (!ReadVarUint(p, len, &pos, &sz) || pos + sz > len) {
+    if (!ReadVarUint(p, len, &pos, &sz) || sz > static_cast<uint64_t>(len - pos)) {
       Log::Fatal("LosslessEncoding decompress: truncated stream.");
     }
     *ptr = p + pos;
@@ -1049,13 +1058,13 @@ std::unique_ptr<GBDT> DecompressLosslessEncoding(
     Log::Fatal("LosslessEncoding decompress: corrupted metadata.");
   }
   const uint64_t kMaxInt = static_cast<uint64_t>(std::numeric_limits<int>::max());
-  if (num_features > kMaxInt || num_class == 0 || num_class > kMaxInt ||
+  if (num_trees > kMaxInt || num_features > kMaxInt || num_class == 0 || num_class > kMaxInt ||
       num_tpi == 0 || num_tpi > kMaxInt) {
-    Log::Fatal("LosslessEncoding decompress: invalid metadata counts (num_features=%" PRIu64
-               ", num_class=%" PRIu64 ", num_tpi=%" PRIu64 ").",
-               num_features, num_class, num_tpi);
+    Log::Fatal("LosslessEncoding decompress: invalid metadata counts (num_trees=%" PRIu64
+               ", num_features=%" PRIu64 ", num_class=%" PRIu64 ", num_tpi=%" PRIu64 ").",
+               num_trees, num_features, num_class, num_tpi);
   }
-  if (num_tpi != num_class) {
+  if (num_trees > 0 && num_tpi != num_class) {
     Log::Fatal("LosslessEncoding decompress: inconsistent num_tree_per_iteration=%" PRIu64
                " vs num_class=%" PRIu64 ".",
                num_tpi, num_class);
@@ -1071,9 +1080,14 @@ std::unique_ptr<GBDT> DecompressLosslessEncoding(
   if (!ReadVarUint(meta_raw.data(), meta_raw.size(), &mpos, &total_leaves)) {
     Log::Fatal("LosslessEncoding decompress: truncated leaf count.");
   }
+  if ((num_trees == 0 && total_leaves != 0) || (num_trees > 0 && total_leaves < num_trees) ||
+      total_leaves > kMaxInt) {
+    Log::Fatal("LosslessEncoding decompress: inconsistent total_leaves=%" PRIu64 " for num_trees=%" PRIu64 ".",
+               total_leaves, num_trees);
+  }
   uint64_t obj_len = 0;
   if (!ReadVarUint(meta_raw.data(), meta_raw.size(), &mpos, &obj_len) ||
-      mpos + obj_len > meta_raw.size()) {
+      obj_len > static_cast<uint64_t>(meta_raw.size() - mpos)) {
     Log::Fatal("LosslessEncoding decompress: truncated objective.");
   }
   std::string obj_str(meta_raw.data() + mpos, static_cast<size_t>(obj_len));
@@ -1086,11 +1100,15 @@ std::unique_ptr<GBDT> DecompressLosslessEncoding(
     Log::Fatal("LosslessEncoding decompress: feature_names count (%" PRIu64 ") != num_features (%" PRIu64 ").",
                nfnames, num_features);
   }
+  if (nfnames > static_cast<uint64_t>(meta_raw.size() - mpos)) {
+    Log::Fatal("LosslessEncoding decompress: truncated feature name list.");
+  }
   std::vector<std::string> fnames;
   fnames.reserve(static_cast<size_t>(nfnames));
   for (uint64_t i = 0; i < nfnames; ++i) {
     uint64_t fl = 0;
-    if (!ReadVarUint(meta_raw.data(), meta_raw.size(), &mpos, &fl) || mpos + fl > meta_raw.size()) {
+    if (!ReadVarUint(meta_raw.data(), meta_raw.size(), &mpos, &fl) ||
+        fl > static_cast<uint64_t>(meta_raw.size() - mpos)) {
       Log::Fatal("LosslessEncoding decompress: truncated feature name.");
     }
     fnames.emplace_back(meta_raw.data() + mpos, static_cast<size_t>(fl));
@@ -1100,7 +1118,8 @@ std::unique_ptr<GBDT> DecompressLosslessEncoding(
   // Parse probability tables.
   size_t tbl_pos = 0;
   uint64_t n_topo_m = 0, n_feat_m = 0, n_thr_m = 0;
-  if (!ReadVarUint(tables_raw.data(), tables_raw.size(), &tbl_pos, &n_topo_m)) {
+  if (!ReadVarUint(tables_raw.data(), tables_raw.size(), &tbl_pos, &n_topo_m) ||
+      n_topo_m > static_cast<uint64_t>(tables_raw.size() - tbl_pos)) {
     Log::Fatal("LosslessEncoding decompress: corrupted topo table.");
   }
   std::vector<FreqModel> topo_models(static_cast<size_t>(n_topo_m));
@@ -1109,7 +1128,8 @@ std::unique_ptr<GBDT> DecompressLosslessEncoding(
       Log::Fatal("LosslessEncoding decompress: corrupted topo freq model.");
     }
   }
-  if (!ReadVarUint(tables_raw.data(), tables_raw.size(), &tbl_pos, &n_feat_m)) {
+  if (!ReadVarUint(tables_raw.data(), tables_raw.size(), &tbl_pos, &n_feat_m) ||
+      n_feat_m > static_cast<uint64_t>(tables_raw.size() - tbl_pos)) {
     Log::Fatal("LosslessEncoding decompress: corrupted feat table.");
   }
   std::vector<FreqModel> feat_models(static_cast<size_t>(n_feat_m));
@@ -1121,7 +1141,9 @@ std::unique_ptr<GBDT> DecompressLosslessEncoding(
   FreqModel dt_model, escape_model;
   if (!ReadFreqModel(tables_raw.data(), tables_raw.size(), &tbl_pos, &dt_model) ||
       !ReadFreqModel(tables_raw.data(), tables_raw.size(), &tbl_pos, &escape_model) ||
-      !ReadVarUint(tables_raw.data(), tables_raw.size(), &tbl_pos, &n_thr_m)) {
+      !ReadVarUint(tables_raw.data(), tables_raw.size(), &tbl_pos, &n_thr_m) ||
+      n_thr_m != num_features ||
+      n_thr_m > static_cast<uint64_t>(tables_raw.size() - tbl_pos)) {
     Log::Fatal("LosslessEncoding decompress: corrupted dt/escape/thr tables.");
   }
   std::vector<FreqModel> thr_models(static_cast<size_t>(n_thr_m));
@@ -1129,9 +1151,6 @@ std::unique_ptr<GBDT> DecompressLosslessEncoding(
     if (!ReadFreqModel(tables_raw.data(), tables_raw.size(), &tbl_pos, &fm)) {
       Log::Fatal("LosslessEncoding decompress: corrupted thr freq model.");
     }
-  }
-  if (n_thr_m != num_features) {
-    Log::Fatal("LosslessEncoding decompress: thr_models size mismatch.");
   }
 
   // Parse threshold dictionaries.
@@ -1144,6 +1163,10 @@ std::unique_ptr<GBDT> DecompressLosslessEncoding(
       Log::Fatal("LosslessEncoding decompress: truncated thr dict.");
     }
     const bool is_f32 = (thr_dict_raw[dpos++] != 0);
+    const size_t elem_sz = is_f32 ? sizeof(uint32_t) : sizeof(uint64_t);
+    if (m_f > static_cast<uint64_t>((thr_dict_raw.size() - dpos) / elem_sz)) {
+      Log::Fatal("LosslessEncoding decompress: thr dict entry count exceeds buffer.");
+    }
     auto& td = thr_dicts[static_cast<size_t>(f)];
     td.resize(static_cast<size_t>(m_f));
     if (is_f32) {
@@ -1173,13 +1196,18 @@ std::unique_ptr<GBDT> DecompressLosslessEncoding(
     }
   }
 
-  // Decode all leaf values.
+  // Decode all leaf values (cap total_leaves before allocating when huge).
+  constexpr uint64_t kMaxLeaves = 64ULL * 1024ULL * 1024ULL;
+  if (total_leaves > kMaxLeaves) {
+    Log::Fatal("LosslessEncoding decompress: total_leaves (%" PRIu64 ") exceeds supported limit.", total_leaves);
+  }
   std::vector<double> all_leaves(static_cast<size_t>(total_leaves), 0.0);
   size_t lpos = 0;
   if (use_leaf_dict) {
     uint64_t tbl_raw_sz = 0, tbl_z_sz = 0;
     if (!ReadVarUint(leaf_ptr, leaf_len, &lpos, &tbl_raw_sz) ||
-        !ReadVarUint(leaf_ptr, leaf_len, &lpos, &tbl_z_sz) || lpos + tbl_z_sz > leaf_len) {
+        !ReadVarUint(leaf_ptr, leaf_len, &lpos, &tbl_z_sz) ||
+        tbl_z_sz > static_cast<uint64_t>(leaf_len - lpos)) {
       Log::Fatal("LosslessEncoding decompress: truncated leaf dict.");
     }
     std::string ltable =
@@ -1187,7 +1215,8 @@ std::unique_ptr<GBDT> DecompressLosslessEncoding(
     lpos += static_cast<size_t>(tbl_z_sz);
     size_t ltpos = 0;
     uint64_t n_uniq = 0;
-    if (!ReadVarUint(ltable.data(), ltable.size(), &ltpos, &n_uniq)) {
+    if (!ReadVarUint(ltable.data(), ltable.size(), &ltpos, &n_uniq) ||
+        n_uniq > static_cast<uint64_t>((ltable.size() - ltpos) / sizeof(uint64_t))) {
       Log::Fatal("LosslessEncoding decompress: corrupted leaf dict.");
     }
     std::vector<double> uniq_leaves(static_cast<size_t>(n_uniq));
@@ -1203,7 +1232,8 @@ std::unique_ptr<GBDT> DecompressLosslessEncoding(
       Log::Fatal("LosslessEncoding decompress: corrupted leaf freq model.");
     }
     uint64_t lstream_sz = 0;
-    if (!ReadVarUint(leaf_ptr, leaf_len, &lpos, &lstream_sz) || lpos + lstream_sz > leaf_len) {
+    if (!ReadVarUint(leaf_ptr, leaf_len, &lpos, &lstream_sz) ||
+        lstream_sz > static_cast<uint64_t>(leaf_len - lpos)) {
       Log::Fatal("LosslessEncoding decompress: truncated leaf stream.");
     }
     RangeDecoder ldec(leaf_ptr + lpos, static_cast<size_t>(lstream_sz));
@@ -1221,7 +1251,8 @@ std::unique_ptr<GBDT> DecompressLosslessEncoding(
     const bool is_f32 = (leaf_ptr[lpos++] != 0);
     uint64_t se_tbl_raw_sz = 0, se_tbl_z_sz = 0, se_stream_sz = 0, mant_raw_sz = 0, mant_z_sz = 0;
     if (!ReadVarUint(leaf_ptr, leaf_len, &lpos, &se_tbl_raw_sz) ||
-        !ReadVarUint(leaf_ptr, leaf_len, &lpos, &se_tbl_z_sz) || lpos + se_tbl_z_sz > leaf_len) {
+        !ReadVarUint(leaf_ptr, leaf_len, &lpos, &se_tbl_z_sz) ||
+        se_tbl_z_sz > static_cast<uint64_t>(leaf_len - lpos)) {
       Log::Fatal("LosslessEncoding decompress: truncated se table.");
     }
     std::string se_tbl = ZlibDecompress(leaf_ptr + lpos, static_cast<size_t>(se_tbl_z_sz),
@@ -1232,13 +1263,15 @@ std::unique_ptr<GBDT> DecompressLosslessEncoding(
     if (!ReadFreqModel(se_tbl.data(), se_tbl.size(), &stpos, &se_fm)) {
       Log::Fatal("LosslessEncoding decompress: corrupted se freq model.");
     }
-    if (!ReadVarUint(leaf_ptr, leaf_len, &lpos, &se_stream_sz) || lpos + se_stream_sz > leaf_len) {
+    if (!ReadVarUint(leaf_ptr, leaf_len, &lpos, &se_stream_sz) ||
+        se_stream_sz > static_cast<uint64_t>(leaf_len - lpos)) {
       Log::Fatal("LosslessEncoding decompress: truncated se stream.");
     }
     RangeDecoder se_dec(leaf_ptr + lpos, static_cast<size_t>(se_stream_sz));
     lpos += static_cast<size_t>(se_stream_sz);
     if (!ReadVarUint(leaf_ptr, leaf_len, &lpos, &mant_raw_sz) ||
-        !ReadVarUint(leaf_ptr, leaf_len, &lpos, &mant_z_sz) || lpos + mant_z_sz > leaf_len) {
+        !ReadVarUint(leaf_ptr, leaf_len, &lpos, &mant_z_sz) ||
+        mant_z_sz > static_cast<uint64_t>(leaf_len - lpos)) {
       Log::Fatal("LosslessEncoding decompress: truncated mantissa block.");
     }
     std::string mant = ZlibDecompress(leaf_ptr + lpos, static_cast<size_t>(mant_z_sz),
@@ -1307,6 +1340,10 @@ std::unique_ptr<GBDT> DecompressLosslessEncoding(
         std::move(rt.left_child),
         std::move(rt.right_child),
         std::move(rt.leaf_value)));
+  }
+  if (leaf_cursor != all_leaves.size()) {
+    Log::Fatal("LosslessEncoding decompress: decoded %zu leaves, expected %zu.",
+               leaf_cursor, all_leaves.size());
   }
 
   // Assemble a fresh standalone GBDT from decoded metadata & trees.

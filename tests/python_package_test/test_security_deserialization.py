@@ -168,3 +168,73 @@ def test_oblique_bit_with_zero_num_oblique_rejected_985():
     corrupt_txt = "\n".join(lines) + "\n"
     with pytest.raises(flc.basic.FalcataError, match="oblique decision bit"):
         flc.Booster(model_str=corrupt_txt)
+
+
+def test_security_review_regressions():
+    """Regressions for dual-review findings: FENC 64-bit varint wrap-around, feature_infos round-trip, empty vector-leaf, ADD v1/missing_type."""
+    rng = np.random.default_rng(9851)
+    X = rng.standard_normal((120, 4)).astype(np.float32)
+    y = (X[:, 0] - 0.4 * X[:, 1]).astype(np.float32)
+    bst = flc.train({"objective": "regression", "num_leaves": 5, "verbosity": -1}, flc.Dataset(X, label=y), 4)
+
+    # 1. FENC 64-bit varint wrap-around (comp_sz = 2^64 - 1) must fail the length check cleanly.
+    wrap_varint = b"\xff\xff\xff\xff\xff\xff\xff\xff\xff\x01"
+    wrap_fenc = b"FENC" + struct.pack("<I", 1) + _write_varuint(16) + wrap_varint + b"\x00" * 32
+    with pytest.raises(flc.basic.FalcataError, match="truncated zlib section"):
+        flc.LosslessEncodedModel.from_bytes(wrap_fenc).to_booster()
+
+    # 2. Decompressed FENC & AutoCompressedModel to_booster() can save and reload as text and FALB.
+    enc_bst = flc.compress(bst, method="lossless-encoding").to_booster()
+    rt_txt = flc.Booster(model_str=enc_bst.model_to_string())
+    rt_bin = flc.Booster(model_bin=enc_bst.model_to_binary())
+    np.testing.assert_allclose(rt_txt.predict(X[:10]), bst.predict(X[:10]), rtol=1e-10, atol=1e-10)
+    np.testing.assert_allclose(rt_bin.predict(X[:10]), bst.predict(X[:10]), rtol=1e-10, atol=1e-10)
+
+    # 3. Empty vector-leaf multi-output model initializes all outputs to 0.0 and is rejected by CompressAdd.
+    Y2 = np.column_stack([y, -0.5 * y]).astype(np.float32)
+    vl = flc.train(
+        {
+            "objective": "multi_regression",
+            "num_class": 2,
+            "tree_mode": "vector_leaf",
+            "num_leaves": 5,
+            "verbosity": -1,
+        },
+        flc.Dataset(X, label=Y2),
+        3,
+    )
+    empty_vl = flc.Booster(model_str=vl.model_to_string(start_iteration=vl.current_iteration()))
+    p_empty = empty_vl.predict(X[:8])
+    assert p_empty.shape == (8, 2)
+    np.testing.assert_array_equal(p_empty, np.zeros((8, 2), dtype=np.float64))
+    with pytest.raises(flc.basic.FalcataError, match="single-output"):
+        flc.compress(empty_vl, method="add")
+
+    # 4. ADD rejects invalid missing_type == 3 and legacy v1 feature overflow.
+    obj_reg = b"regression"
+    term_node = struct.pack("<dIii4x", 0.0, 0xFFFFFFFF, 0, 0)
+    bad_mt_node = struct.pack("<dIii4x", 0.0, (0 << 3) | (3 << 1), 1, 1)
+    bad_mt = (
+        struct.pack("<IIidI", 0x44444146, 2, 4, 1.0, len(obj_reg))
+        + obj_reg
+        + struct.pack("<QQQ", 1, 2, 1)
+        + struct.pack("<i", 0)
+        + bad_mt_node
+        + term_node
+        + struct.pack("<d", 0.5)
+    )
+    with pytest.raises(flc.basic.FalcataError, match="missing type"):
+        flc.AddModel.from_bytes(bad_mt)
+
+    bad_v1_node = struct.pack("<dIii4x", 0.0, (0x30000000 << 1) | 0, 1, 1)
+    bad_v1 = (
+        struct.pack("<IIidI", 0x44444146, 1, 4, 1.0, len(obj_reg))
+        + obj_reg
+        + struct.pack("<QQQ", 1, 2, 1)
+        + struct.pack("<i", 0)
+        + bad_v1_node
+        + term_node
+        + struct.pack("<d", 0.5)
+    )
+    with pytest.raises(flc.basic.FalcataError, match="29-bit limit"):
+        flc.AddModel.from_bytes(bad_v1)

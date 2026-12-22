@@ -212,6 +212,9 @@ struct GBDTAccess {
     g->num_tree_per_iteration_ = num_tree_per_iteration;
     g->average_output_ = average_output;
     g->feature_names_ = feature_names;
+    if (g->feature_infos_.size() != expected_features) {
+      g->feature_infos_.assign(expected_features, "none");
+    }
     if (!obj_str.empty()) {
       g->loaded_objective_.reset(ObjectiveFunction::CreateObjectiveFunction(obj_str));
       g->objective_function_ = g->loaded_objective_.get();

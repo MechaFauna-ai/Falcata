@@ -833,14 +833,16 @@ int GBDT::CheckLeafValueDimensions(const std::vector<const Tree*>& models) const
   }
   if (models.empty()) {
     // no tree fixes the leaf dimension; a zero-tree model still predicts
-    // num_tree_per_iteration outputs into a num_class-wide buffer
+    // num_class outputs into a num_class-wide buffer. When num_tree_per_iteration==1
+    // and num_class>1 (an empty vector-leaf model), preserve leaf_value_dim=num_class
+    // so prediction initializes all num_class outputs per row.
     if (num_tree_per_iteration_ != num_class_ && num_tree_per_iteration_ != 1) {
       Log::Fatal(
           "Model metadata is inconsistent: num_tree_per_iteration=%d but "
           "num_class=%d",
           num_tree_per_iteration_, num_class_);
     }
-    return 1;
+    return (num_tree_per_iteration_ == 1 && num_class_ > 1) ? num_class_ : 1;
   }
   if (models.size() % static_cast<size_t>(num_tree_per_iteration_) != 0) {
     Log::Fatal(
@@ -904,6 +906,8 @@ void GBDT::ValidateLeafValueDimensions() {
 bool GBDT::LoadModelFromString(const char* buffer, size_t len) {
   // use serialized string to restore this object
   models_.clear();
+  loaded_objective_.reset();
+  objective_function_ = nullptr;
   cat_ctr_pool_.reset();
   feature_pool_.reset();
   oblique_pool_.reset();
