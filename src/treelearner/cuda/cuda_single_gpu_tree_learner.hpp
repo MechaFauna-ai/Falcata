@@ -28,6 +28,7 @@
 
 #include "cuda_gradient_discretizer.hpp"
 #include "cuda_era_tree.hpp"
+#include "cuda_piecewise_linear_tree.hpp"
 #include "cuda_oblivious_tree.hpp"
 #include "cuda_sparse_oblique.hpp"
 #include "../serial_tree_learner.h"
@@ -1468,6 +1469,7 @@ class CUDASingleGPUTreeLearner: public SerialTreeLearner, public NCCLInfo {
   uint64_t cuda_sparse_oblique_tree_counter_ = 0;
   // native GPU era-aware / directional era tree trainer (lazily constructed when era_split_mode != none)
   std::unique_ptr<CUDAEraTreeTrainer> cuda_era_trainer_;
+  std::unique_ptr<CUDAPiecewiseLinearTreeTrainer> cuda_pl_trainer_;
 
   std::vector<int> leaf_best_split_feature_;
   // FALCATA_DEBUG=bynode only: the per-node feature mask each leaf was last searched with

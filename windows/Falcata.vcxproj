@@ -306,6 +306,7 @@
     <ClInclude Include="..\src\treelearner\feature_histogram.hpp" />
     <ClInclude Include="..\src\treelearner\leaf_splits.hpp" />
     <ClInclude Include="..\src\treelearner\linear_tree_learner.h" />
+    <ClInclude Include="..\src\treelearner\piecewise_linear_tree.hpp" />
     <ClInclude Include="..\src\treelearner\monotone_constraints.hpp" />
     <ClInclude Include="..\src\treelearner\parallel_tree_learner.h" />
     <ClInclude Include="..\src\treelearner\serial_tree_learner.h" />
@@ -360,6 +361,7 @@
     <ClCompile Include="..\src\treelearner\feature_histogram_numerical.cpp" />
     <ClCompile Include="..\src\treelearner\feature_parallel_tree_learner.cpp" />
     <ClCompile Include="..\src\treelearner\linear_tree_learner.cpp" />
+    <ClCompile Include="..\src\treelearner\piecewise_linear_tree.cpp" />
     <ClCompile Include="..\src\treelearner\serial_tree_learner.cpp" />
     <ClCompile Include="..\src\treelearner\tree_learner.cpp" />
     <ClCompile Include="..\src\treelearner\voting_parallel_tree_learner.cpp" />

@@ -575,6 +575,16 @@ struct Config {
   // desc = linear tree regularization, corresponds to the parameter ``lambda`` in Eq. 3 of `Gradient Boosting with Piece-Wise Linear Regression Trees <https://arxiv.org/abs/1802.05640>`__
   double linear_lambda = 0.0;
 
+  // desc = used only when ``linear_tree=true``
+  // desc = if ``true``, selects tree splits using split-time piecewise-linear residual gain of child ridge-regression models (`GBDT-PL <https://arxiv.org/abs/1802.05640>`__) instead of piecewise-constant split gain, targeting smooth continuous functions
+  bool linear_split_gain = false;
+
+  // check = >=1
+  // check = <=12
+  // desc = used only when ``linear_split_gain=true``
+  // desc = maximum number of distinct numerical features (path ancestors plus candidate split feature) included in the split-time linear basis when scoring candidate splits
+  int linear_pl_max_features = 5;
+
   // alias = min_split_gain
   // check = >=0.0
   // desc = the minimal gain to perform split

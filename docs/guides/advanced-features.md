@@ -1119,3 +1119,31 @@ params = {
 }
 bst = flc.train(params, dtrain, num_boost_round=300, valid_sets=[dval])
 ```
+
+---
+
+## 24. Split-Time Piecewise-Linear Trees (GBDT-PL, `linear_split_gain=True`)
+
+Standard `linear_tree=True` in LightGBM/Falcata builds each tree structure using piecewise-constant split gains first and fits linear leaf models only after the tree structure is fixed. On smooth continuous targets (such as `california`, `diamonds`, `house_16H`, and `electricity`), constant-leaf splitting wastes depth chasing linear slopes instead of placing splits at curvature bends and hinges.
+
+Falcata adds native CPU and CUDA **GBDT-PL** (Shi, Li & Li, 2019, [arXiv:1802.05640](https://arxiv.org/abs/1802.05640)) via `linear_split_gain=True` (requires `linear_tree=True`):
+
+- **Exact Split-Time Ridge-Regression Gain**: At every candidate numerical bin threshold (and Fisher-sorted categorical prefix split), Falcata evaluates the exact second-order regularized child linear-leaf scores $\mathbf{b}_L^\top (\mathbf{A}_L + \Lambda)^{-1} \mathbf{b}_L + \mathbf{b}_R^\top (\mathbf{A}_R + \Lambda)^{-1} \mathbf{b}_R - S_P$ over the active path basis (up to `linear_pl_max_features` distinct numerical ancestor + split features, default `5`, range `1..12`) using standardized coordinates and FP64 Cholesky factorization (`PLComputeLeafScore`), with exact NaN-row constant-fallback scoring matching `CalculateLinear`.
+- **Atomic-Free Deterministic GPU Kernels & Existing Linear-Tree Compatibility**: On CUDA (`device_type="cuda"`), `CUDAPiecewiseLinearTreeTrainer` uses a two-stage shared-memory chunk-histogram + parallel Cholesky scan pipeline with zero FP64 atomics and multi-wave VRAM-bounded accumulation for large datasets, then hands off directly to Falcata's existing `CalculateLinearCUDA` (`LinearLeafSolver`) so trained models use the standard linear-tree format for CPU/CUDA inference, `post_prune_gamma`, text/FALB serialization, and `pickle`.
+
+```python
+import falcata as flc
+
+dtrain = flc.Dataset(X_train, label=y_train, params={"linear_tree": True})
+params = {
+    "objective": "regression",
+    "linear_tree": True,
+    "linear_split_gain": True,
+    "linear_pl_max_features": 5,   # max ancestor + split features in split-time linear basis
+    "linear_lambda": 0.01,
+    "num_leaves": 15,
+    "learning_rate": 0.08,
+    "device_type": "cuda",
+}
+bst = flc.train(params, dtrain, num_boost_round=150)
+```

@@ -13,6 +13,7 @@
 #include <random>
 #include <vector>
 
+#include "piecewise_linear_tree.hpp"
 #include "serial_tree_learner.h"
 
 namespace Falcata {
@@ -158,6 +159,8 @@ class LinearTreeLearner: public TREE_LEARNER_TYPE {
   mutable std::vector<std::vector<int>> num_nonzero_by_thread_;
   /*! \brief reusable overflow scratch buffers when a leaf exceeds stack capacity */
   mutable std::vector<std::vector<double>> row_scratch_by_thread_;
+  /*! \brief split-time piecewise-linear tree grower (GBDT-PL, linear_split_gain=true) */
+  std::unique_ptr<PiecewiseLinearTreeCPU> pl_trainer_;
   mutable std::vector<std::vector<double>> agg_scratch_by_thread_;
   /*! \brief reusable per-tree metadata buffers (capacity retained across trees) */
   mutable std::vector<std::vector<int>> leaf_features_;

@@ -7684,6 +7684,50 @@ Tree* CUDASingleGPUTreeLearner::Train(const score_t* gradients,
     tree_in_progress_ = false;
     return tree.release();
   }
+  if (config_->linear_tree && config_->linear_split_gain) {
+    if (cuda_pl_trainer_ == nullptr) {
+      cuda_pl_trainer_.reset(new CUDAPiecewiseLinearTreeTrainer());
+    }
+    cudaStream_t exec_stream = multiclass_stream_active_ ? multiclass_exec_stream_ : nullptr;
+    const CUDAColumnData* col_data = cuda_data_partition_->cuda_column_data();
+    if (col_data == nullptr) {
+      col_data = train_data_->cuda_column_data();
+    }
+    const data_size_t* used_idx =
+        cuda_data_partition_->use_bagging() ? cuda_data_partition_->cuda_data_indices() : nullptr;
+    const data_size_t num_used = cuda_data_partition_->root_num_data();
+    std::vector<data_size_t> pl_leaf_starts;
+    std::vector<data_size_t> pl_leaf_counts;
+    cuda_pl_trainer_->Train(
+        train_data_, col_data, cuda_raw_data_.RawDataReadOnly(),
+        inner_feature_to_numeric_col_, config_, &col_sampler_,
+        gradients_, hessians_, /*is_constant_hessian=*/(hessians_ == nullptr),
+        used_idx, num_used, tree.get(),
+        cuda_data_partition_->mutable_cuda_data_index_to_leaf_index(),
+        cuda_data_partition_->mutable_cuda_data_indices(),
+        cuda_data_partition_->cuda_leaf_data_start_mut(),
+        cuda_data_partition_->cuda_leaf_data_end_mut(),
+        cuda_data_partition_->cuda_leaf_num_data_mut(),
+        &pl_leaf_starts, &pl_leaf_counts, exec_stream);
+    if (static_cast<int>(leaf_data_start_.size()) < static_cast<int>(pl_leaf_starts.size())) {
+      leaf_data_start_.resize(pl_leaf_starts.size(), 0);
+      leaf_num_data_.resize(pl_leaf_counts.size(), 0);
+    }
+    for (size_t l = 0; l < pl_leaf_starts.size(); ++l) {
+      leaf_data_start_[l] = pl_leaf_starts[l];
+      leaf_num_data_[l] = pl_leaf_counts[l];
+    }
+    whole_host_leaf_cache_stale_ = false;
+    if (config_->post_prune_gamma > 0.0 && tree->num_leaves() > 1) {
+      ApplyPostPruneCUDA(tree.get(), exec_stream, /*force_merge_windows=*/true);
+    }
+    // Fit final linear leaf models from tree 0 onward when linear_split_gain=true.
+    CalculateLinearCUDA(tree.get(), gradients_, hessians_, /*is_first_tree=*/false);
+    last_tree_is_linear_ = true;
+    last_tree_num_leaves_ = tree->num_leaves();
+    tree_in_progress_ = false;
+    return tree.release();
+  }
   int num_splits_done = 0;
   ForceSplitsCUDA(tree.get(), &num_splits_done);
   bool pair_search_cached = false;

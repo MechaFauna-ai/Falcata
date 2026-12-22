@@ -539,6 +539,20 @@ default = `0.0`, type = double, constraints: `linear_lambda >= 0.0`
 
 - linear tree regularization, corresponds to the parameter `lambda` in Eq. 3 of [Gradient Boosting with Piece-Wise Linear Regression Trees](https://arxiv.org/abs/1802.05640)
 
+#### linear_split_gain
+
+default = `false`, type = bool
+
+- used only when `linear_tree=true`
+- if `true`, selects tree splits using split-time piecewise-linear residual gain of child ridge-regression models ([GBDT-PL](https://arxiv.org/abs/1802.05640)) instead of piecewise-constant split gain, targeting smooth continuous functions
+
+#### linear_pl_max_features
+
+default = `5`, type = int, constraints: `1 <= linear_pl_max_features <= 12`
+
+- used only when `linear_split_gain=true`
+- maximum number of distinct numerical features (path ancestors plus candidate split feature) included in the split-time linear basis when scoring candidate splits
+
 #### min_gain_to_split
 
 default = `0.0`, type = double, aliases: `min_split_gain`, constraints: `min_gain_to_split >= 0.0`

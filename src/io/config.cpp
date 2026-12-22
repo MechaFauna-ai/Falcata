@@ -1308,6 +1308,32 @@ void Config::CheckParamConflict(const std::unordered_map<std::string, std::strin
     }
   }
   // linear tree learner must be serial type and run on CPU or CUDA device
+  if (linear_pl_max_features < 1 || linear_pl_max_features > 12) {
+    Log::Fatal("linear_pl_max_features must be in [1, 12] (got %d).", linear_pl_max_features);
+  }
+  if (linear_split_gain) {
+    if (!linear_tree) {
+      Log::Fatal("linear_split_gain=true requires linear_tree=true.");
+    }
+    if (num_gpu > 1 || num_machines > 1) {
+      Log::Fatal("linear_split_gain=true currently requires single-machine single-GPU or CPU training.");
+    }
+    if (!forcedsplits_filename.empty()) {
+      Log::Fatal("linear_split_gain=true does not support forcedsplits_filename.");
+    }
+    if (!monotone_constraints.empty()) {
+      Log::Fatal("linear_split_gain=true does not support monotone_constraints.");
+    }
+    if (!interaction_constraints.empty()) {
+      Log::Fatal("linear_split_gain=true does not support interaction_constraints.");
+    }
+    if (honest) {
+      Log::Fatal("linear_split_gain=true does not support honest=true.");
+    }
+    if (trees_per_gradient > 1) {
+      Log::Fatal("linear_split_gain=true does not support trees_per_gradient > 1 (got %d).", trees_per_gradient);
+    }
+  }
   if (linear_tree) {
     if (device_type != std::string("cpu") && device_type != std::string("cuda")) {
       device_type = "cpu";

@@ -269,6 +269,8 @@ const std::unordered_set<std::string>& Config::parameter_set() {
   "lambda_l1",
   "lambda_l2",
   "linear_lambda",
+  "linear_split_gain",
+  "linear_pl_max_features",
   "min_gain_to_split",
   "post_prune_gamma",
   "honest",
@@ -570,6 +572,12 @@ void Config::GetMembersFromString(const std::unordered_map<std::string, std::str
 
   GetDouble(params, "linear_lambda", &linear_lambda);
   CHECK_GE(linear_lambda, 0.0);
+
+  GetBool(params, "linear_split_gain", &linear_split_gain);
+
+  GetInt(params, "linear_pl_max_features", &linear_pl_max_features);
+  CHECK_GE(linear_pl_max_features, 1);
+  CHECK_LE(linear_pl_max_features, 12);
 
   GetDouble(params, "min_gain_to_split", &min_gain_to_split);
   CHECK_GE(min_gain_to_split, 0.0);
@@ -1029,6 +1037,8 @@ std::string Config::SaveMembersToString() const {
   str_buf << "[lambda_l1: " << lambda_l1 << "]\n";
   str_buf << "[lambda_l2: " << lambda_l2 << "]\n";
   str_buf << "[linear_lambda: " << linear_lambda << "]\n";
+  str_buf << "[linear_split_gain: " << linear_split_gain << "]\n";
+  str_buf << "[linear_pl_max_features: " << linear_pl_max_features << "]\n";
   str_buf << "[min_gain_to_split: " << min_gain_to_split << "]\n";
   str_buf << "[post_prune_gamma: " << post_prune_gamma << "]\n";
   str_buf << "[honest: " << honest << "]\n";
@@ -1231,6 +1241,8 @@ const std::unordered_map<std::string, std::vector<std::string>>& Config::paramet
     {"lambda_l1", {"reg_alpha", "l1_regularization"}},
     {"lambda_l2", {"reg_lambda", "lambda", "l2_regularization"}},
     {"linear_lambda", {}},
+    {"linear_split_gain", {}},
+    {"linear_pl_max_features", {}},
     {"min_gain_to_split", {"min_split_gain"}},
     {"post_prune_gamma", {"min_split_loss"}},
     {"honest", {}},
@@ -1452,6 +1464,8 @@ const std::unordered_map<std::string, std::string>& Config::ParameterTypes() {
     {"lambda_l1", "double"},
     {"lambda_l2", "double"},
     {"linear_lambda", "double"},
+    {"linear_split_gain", "bool"},
+    {"linear_pl_max_features", "int"},
     {"min_gain_to_split", "double"},
     {"post_prune_gamma", "double"},
     {"honest", "bool"},
