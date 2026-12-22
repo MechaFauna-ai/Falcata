@@ -2952,7 +2952,7 @@ FALCATA_C_EXPORT int FLC_EnsembleImbalanceProfile(const float* labels,
  * focal loss or ``is_unbalance``). Train them as CV members of ``FLC_EnsembleTrainCUDAEx`` /
  * ``FLC_EnsembleTrainCPUEx`` (``member_fold_ids`` plus the family's row policy).
  *
- * \param preset "fast" (5 families), "standard" (15), "automl" (18), or "max"/"tabarena" (23)
+ * \param preset "fast" (7 families), "standard" (15), "automl" (18), or "max"/"tabarena" (23)
  * \param buffer_len Size of ``out_str`` in bytes
  * \param[out] out_len Required size including the terminating NUL
  * \param[out] out_str Output buffer (written only when ``buffer_len >= *out_len``)
@@ -3178,8 +3178,9 @@ FALCATA_C_EXPORT int FLC_EnsembleAutoMaxBin(int64_t n_rows, int n_features, int 
  *
  * Requires ``n_rows >= 2`` and ``0 <= min_class_count <= n_rows`` (use ``0`` for regression).
  * Uses 8-fold CV for ``standard``/``automl``/``max``/``tabarena`` presets when ``40 <= n_rows <= 250000`` and
- * ``min_class_count == 0 || min_class_count >= 8``, and 5-fold CV otherwise, clamped to
- * ``min(target, n_rows)`` and ``max(2, min(target, min_class_count))`` when ``min_class_count > 0``.
+ * for ``fast`` when ``40 <= n_rows <= 3000`` (provided ``min_class_count == 0 || min_class_count >= 8``), and
+ * 5-fold CV otherwise, clamped to ``min(target, n_rows)`` and ``max(2, min(target, min_class_count))`` when
+ * ``min_class_count > 0``.
  */
 FALCATA_C_EXPORT int FLC_EnsembleAutoNFold(const char* preset,
                                            int64_t n_rows,
