@@ -1526,13 +1526,18 @@ def test_model_spec_rows_validation_and_native_catalog():
         flc.DiverseEnsemble(task="regression", imbalance=True)
     with pytest.raises(ValueError, match="imbalance_threshold"):
         flc.DiverseEnsemble(imbalance_threshold=0.9)
-    assert [len(flc.imbalanced_diverse_specs(p)) for p in ("fast", "standard", "automl")] == [5, 13, 17]
+    assert [len(flc.imbalanced_diverse_specs(p)) for p in ("fast", "standard", "automl")] == [5, 15, 18]
     by_name = {sp.name: sp for sp in flc.imbalanced_diverse_specs("automl")}
     assert by_name["gbdt_imb_shallow_reg"].params["max_depth"] == 3
     assert by_name["gbdt_imb_d2_reg"].params["max_depth"] == 2
     assert by_name["gbdt_asl_neg2"].params["asl_gamma_neg"] == 2.0
-    assert by_name["gbdt_ldam"].params["binary_pos_margin"] == 1.5
+    assert by_name["gbdt_asl_neg2"].num_boost_round == 1500
+    assert by_name["gbdt_asl_neg2"].early_stopping_rounds == 75
     assert by_name["et_gbdt_asl_neg2"].params["asl_gamma_neg"] == 2.0
+    assert by_name["et_gbdt_asl_neg2"].num_boost_round == 1500
+    assert by_name["oblivious_d5_asl_neg2"].params["asl_gamma_neg"] == 2.0
+    assert by_name["oblivious_d5_asl_neg2"].params["tree_growth"] == "oblivious"
+    assert by_name["gbdt_ldam"].params["binary_pos_margin"] == 1.5
     assert by_name["gbdt_rus"].rows == flc.BalancedRUS(ratio="auto")
     assert by_name["gbdt_ros"].rows == flc.BalancedROS(ratio="auto")
     assert by_name["gbdt_focal"].params["objective"] == "focal"

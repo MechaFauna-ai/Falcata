@@ -1242,7 +1242,7 @@ FALCATA_C_EXPORT int FLC_CVBoostersUpdateManyItersWithEval(
  * \param oof_raw_score Non-zero to write raw margins instead of probabilities into out_oof_preds
  * \param valid_metric_kind 0=L2 (MSE), 1=RMSE, 2=binary_logloss, 3=binary_focal,
  *                          4=binary_logloss_calibrated, 5=binary_focal_calibrated,
- *                          6=multi_logloss, 7=multi_error, 8=ndcg
+ *                          6=multi_logloss, 7=multi_error, 8=ndcg, 9=binary_average_precision
  * \param[out] out_boosters Pre-allocated array of K BoosterHandles
  * \param[out] out_best_iterations Optional array of K ints receiving 1-based best iteration per member
  * \param[out] out_global_best_iteration Optional output receiving 1-based global best iteration
@@ -1327,7 +1327,7 @@ FALCATA_C_EXPORT int FLC_EnsembleTrainCUDA(
  * \param oof_raw_score Non-zero to write raw margins instead of probabilities into out_oof_preds
  * \param valid_metric_kind 0=L2 (MSE), 1=RMSE, 2=binary_logloss, 3=binary_focal,
  *                          4=binary_logloss_calibrated, 5=binary_focal_calibrated,
- *                          6=multi_logloss, 7=multi_error, 8=ndcg
+ *                          6=multi_logloss, 7=multi_error, 8=ndcg, 9=binary_average_precision
  * \param[out] out_boosters Pre-allocated array of K BoosterHandles
  * \param[out] out_best_iterations Optional array of K ints receiving 1-based best iteration per member
  * \param[out] out_global_best_iteration Optional output receiving 1-based global best iteration
@@ -1416,7 +1416,7 @@ FALCATA_C_EXPORT int FLC_EnsembleTrainCUDAEx(
  * \param oof_raw_score Non-zero to write raw margins instead of probabilities into out_oof_preds
  * \param valid_metric_kind 0=L2 (MSE), 1=RMSE, 2=binary_logloss, 3=binary_focal,
  *                          4=binary_logloss_calibrated, 5=binary_focal_calibrated,
- *                          6=multi_logloss, 7=multi_error, 8=ndcg
+ *                          6=multi_logloss, 7=multi_error, 8=ndcg, 9=binary_average_precision
  * \param[out] out_boosters Pre-allocated array of K BoosterHandles
  * \param[out] out_best_iterations Optional array of K ints receiving 1-based best iteration per member
  * \param[out] out_global_best_iteration Optional output receiving 1-based global best iteration
@@ -1608,7 +1608,9 @@ FALCATA_C_EXPORT int FLC_EnsembleClassifyOverrides(int num_keys,
  * \param early_stopping_mode 0 = none, 1 = mean across folds, 2 = per fold
  * \param return_oof Non-zero to write OOF predictions into ``out_oof_preds``
  * \param oof_raw_score Non-zero to write raw margins instead of probabilities for binary/focal
- * \param valid_metric_kind 0 = L2, 1 = RMSE, 2 = binary logloss, 3 = binary focal
+ * \param valid_metric_kind 0 = L2, 1 = RMSE, 2 = binary logloss, 3 = binary focal,
+ *                          4 = calibrated binary logloss, 5 = calibrated binary focal,
+ *                          9 = binary average precision (PR-AUC)
  * \param[out] out_boosters Pre-allocated length-K array receiving trained Booster handles
  * \param[out] out_best_iterations Optional length-K array receiving 1-based best iterations (0 if no ES)
  * \param[out] out_global_best_iteration Optional 1-based best iteration when ``early_stopping_mode == 1``
@@ -1688,7 +1690,9 @@ FALCATA_C_EXPORT int FLC_EnsembleTrainCPU(
  * \param early_stopping_mode 0 = none, 1 = mean across folds, 2 = per fold
  * \param return_oof Non-zero to write OOF predictions into ``out_oof_preds``
  * \param oof_raw_score Non-zero to write raw margins instead of probabilities for binary/focal
- * \param valid_metric_kind 0 = L2, 1 = RMSE, 2 = binary logloss, 3 = binary focal
+ * \param valid_metric_kind 0 = L2, 1 = RMSE, 2 = binary logloss, 3 = binary focal,
+ *                          4 = calibrated binary logloss, 5 = calibrated binary focal,
+ *                          9 = binary average precision (PR-AUC)
  * \param[out] out_boosters Pre-allocated length-K array receiving trained Booster handles
  * \param[out] out_best_iterations Optional length-K array receiving 1-based best iterations (0 if no ES)
  * \param[out] out_global_best_iteration Optional 1-based best iteration when ``early_stopping_mode == 1``
@@ -2948,7 +2952,7 @@ FALCATA_C_EXPORT int FLC_EnsembleImbalanceProfile(const float* labels,
  * focal loss or ``is_unbalance``). Train them as CV members of ``FLC_EnsembleTrainCUDAEx`` /
  * ``FLC_EnsembleTrainCPUEx`` (``member_fold_ids`` plus the family's row policy).
  *
- * \param preset "fast" (5 families), "standard" (11), "automl" (15), or "max"/"tabarena" (19)
+ * \param preset "fast" (5 families), "standard" (15), "automl" (18), or "max"/"tabarena" (23)
  * \param buffer_len Size of ``out_str`` in bytes
  * \param[out] out_len Required size including the terminating NUL
  * \param[out] out_str Output buffer (written only when ``buffer_len >= *out_len``)
@@ -3290,7 +3294,8 @@ FALCATA_C_EXPORT int FLC_EnsembleSparseFeatureMaskEx(DatasetHandle handle,
  *
  * \param task Ensemble task (``"binary"``, ``"regression"``, or ``"multiclass"``).
  * \param preset Ensemble preset (``"fast"``, ``"standard"``, ``"automl"``, ``"max"``, or ``"tabarena"``).
- * \param include_imbalanced Non-zero to also include ``gbdt_imb_sparse_reg`` (requires ``task == "binary"``).
+ * \param include_imbalanced Non-zero to also include ``gbdt_imb_sparse_reg`` and (for standard+)
+ *                           ``oblivious_sparse_pruned`` (requires ``task == "binary"``).
  * \param n_rows Training row count for optional small-N leaf scaling (``0`` disables scaling).
  * \param nfold Cross-validation fold count used for small-N scaling.
  * \param min_class_count Rarest class count for small-N leaf cap (``0`` for regression).

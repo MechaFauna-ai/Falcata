@@ -153,7 +153,11 @@ def test_imbalanced_and_sparse_pruned_catalogs():
     assert "gbdt_imb_d2_reg" in names
 
     sp_bin = _sparse_pruned_specs_native("binary", "standard", include_imbalanced=True, n_rows=50000, nfold=5)
-    assert [sp.name for sp in sp_bin] == ["gbdt_sparse_pruned", "gbdt_imb_sparse_reg"]
+    assert [sp.name for sp in sp_bin] == [
+        "gbdt_sparse_pruned",
+        "gbdt_imb_sparse_reg",
+        "oblivious_sparse_pruned",
+    ]
     assert all(sp.sparse_pruned for sp in sp_bin)
 
     sp_reg = _sparse_pruned_specs_native("regression", "standard", include_imbalanced=False, n_rows=1000, nfold=5)

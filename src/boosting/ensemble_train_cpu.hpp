@@ -85,6 +85,14 @@ inline double StableSigmoidCpu(double x) {
   return e / (1.0 + e);
 }
 
+inline bool IsValidMetricKindCpu(int valid_metric_kind) {
+  return (valid_metric_kind >= 0 && valid_metric_kind <= 5) || valid_metric_kind == 9;
+}
+
+inline bool IsHigherBetterMetricCpu(int valid_metric_kind) {
+  return valid_metric_kind == 9;
+}
+
 inline double ComputeValidMetricCpu(const double* raw_preds,
                                     const label_t* labels,
                                     const label_t* weights,
@@ -93,7 +101,11 @@ inline double ComputeValidMetricCpu(const double* raw_preds,
                                     double sigmoid,
                                     double focal_gamma,
                                     double focal_alpha,
-                                    double score_offset = 0.0) {
+                                    double score_offset = 0.0,
+                                    std::vector<BinaryAPRow>* ap_scratch = nullptr) {
+  if (valid_metric_kind == 9) {
+    return ComputeBinaryAveragePrecision(raw_preds, labels, weights, valid_rows, ap_scratch);
+  }
   double sum_loss = 0.0;
   double sum_w = 0.0;
   const size_t n = valid_rows.size();
@@ -168,7 +180,8 @@ inline CpuEnsembleTrainResult TrainEnsembleCPU(
     bool oof_raw_score,
     int valid_metric_kind,
     int num_oof_groups = 1,
-    const uint8_t* base_exempt_fold = nullptr) {
+    const uint8_t* base_exempt_fold = nullptr,
+    bool need_valid_metrics = true) {
   CHECK_NOTNULL(train_data);
   const int num_members = static_cast<int>(specs.size());
   CHECK_GT(num_members, 0);
@@ -176,8 +189,8 @@ inline CpuEnsembleTrainResult TrainEnsembleCPU(
   if (num_iterations <= 0) {
     Log::Fatal("FLC_EnsembleTrainCPU: num_iterations (%d) must be > 0", num_iterations);
   }
-  if (valid_metric_kind < 0 || valid_metric_kind > 5) {
-    Log::Fatal("FLC_EnsembleTrainCPU: invalid valid_metric_kind %d (expected 0..5)", valid_metric_kind);
+  if (!detail::IsValidMetricKindCpu(valid_metric_kind)) {
+    Log::Fatal("FLC_EnsembleTrainCPU: invalid valid_metric_kind %d (expected 0..5 or 9)", valid_metric_kind);
   }
   if (early_stopping_mode < 0 || early_stopping_mode > 2) {
     Log::Fatal("FLC_EnsembleTrainCPU: invalid early_stopping_mode %d (expected 0..2)", early_stopping_mode);
@@ -220,8 +233,9 @@ inline CpuEnsembleTrainResult TrainEnsembleCPU(
     Log::Fatal("FLC_EnsembleTrainCPU: valid_metric_kind=%d (L2/RMSE) requires a regression L2 objective; got '%s'",
                valid_metric_kind, base_config.objective.c_str());
   }
-  if ((valid_metric_kind == 2 || valid_metric_kind == 3 || valid_metric_kind == 4 || valid_metric_kind == 5) && !base_is_bin) {
-    Log::Fatal("FLC_EnsembleTrainCPU: valid_metric_kind=%d (logloss/focal) requires a binary/focal objective; got '%s'",
+  if ((valid_metric_kind == 2 || valid_metric_kind == 3 || valid_metric_kind == 4 || valid_metric_kind == 5 ||
+       valid_metric_kind == 9) && !base_is_bin) {
+    Log::Fatal("FLC_EnsembleTrainCPU: valid_metric_kind=%d (logloss/focal/ap) requires a binary/focal objective; got '%s'",
                valid_metric_kind, base_config.objective.c_str());
   }
   OMP_SET_NUM_THREADS(base_config.num_threads);
@@ -239,7 +253,9 @@ inline CpuEnsembleTrainResult TrainEnsembleCPU(
     int eff_es_rounds = 0;
     int eff_valid_metric_kind = 0;
     int best_iter = 0;
+    int no_improve = 0;
     double best_score = std::numeric_limits<double>::infinity();
+    double valid_wsum = 0.0;
     double last_metric = 0.0;
     bool stopped = false;
     bool has_valid = false;
@@ -306,7 +322,7 @@ inline CpuEnsembleTrainResult TrainEnsembleCPU(
     }
     st.eff_es_rounds = (sp.early_stopping_rounds >= 0) ? sp.early_stopping_rounds : early_stopping_rounds;
     st.eff_valid_metric_kind = (sp.valid_metric_kind >= 0) ? sp.valid_metric_kind : valid_metric_kind;
-    if (st.eff_valid_metric_kind < 0 || st.eff_valid_metric_kind > 5) {
+    if (!detail::IsValidMetricKindCpu(st.eff_valid_metric_kind)) {
       Log::Fatal("FLC_EnsembleTrainCPU: member %d invalid valid_metric_kind %d", m, st.eff_valid_metric_kind);
     }
     if (sp.valid_metric_kind >= 0) {
@@ -316,6 +332,15 @@ inline CpuEnsembleTrainResult TrainEnsembleCPU(
                    m, st.eff_valid_metric_kind);
       }
     }
+    if (early_stopping_mode == 1 &&
+        detail::IsHigherBetterMetricCpu(st.eff_valid_metric_kind) != detail::IsHigherBetterMetricCpu(valid_metric_kind)) {
+      Log::Fatal("FLC_EnsembleTrainCPU: member %d valid_metric_kind=%d has opposite optimization direction "
+                 "from global valid_metric_kind=%d under early_stopping_mode=mean; use per_fold mode.",
+                 m, st.eff_valid_metric_kind, valid_metric_kind);
+    }
+    st.best_score = detail::IsHigherBetterMetricCpu(st.eff_valid_metric_kind)
+                        ? -std::numeric_limits<double>::infinity()
+                        : std::numeric_limits<double>::infinity();
     if (st.eff_es_rounds > 0) {
       any_member_es = true;
     }
@@ -582,6 +607,11 @@ inline CpuEnsembleTrainResult TrainEnsembleCPU(
     }
     if (st.has_valid) {
       st.boosting->AddValidDataset(st.valid_ds_ptr, empty_metrics);
+      double wsum = 0.0;
+      for (const data_size_t row : *st.valid_rows_ptr) {
+        wsum += (orig_weights != nullptr) ? static_cast<double>(orig_weights[row]) : 1.0;
+      }
+      st.valid_wsum = wsum;
     }
   }
 
@@ -594,18 +624,22 @@ inline CpuEnsembleTrainResult TrainEnsembleCPU(
   for (int m = 0; m < num_members; ++m) {
     result.member_train_priors[static_cast<size_t>(m)] = members[static_cast<size_t>(m)].train_prior;
   }
-  if (any_valid) {
+  if (any_valid && need_valid_metrics) {
     result.valid_metrics.assign(static_cast<size_t>(max_overall_iters) * static_cast<size_t>(num_members), 0.0);
   }
 
   // Matches EnsembleEarlyStoppingMode: 0 = kNone, 1 = kMeanAcrossFolds, 2 = kPerFold.
   const bool use_es_mean = (any_member_es && early_stopping_mode == 1 && any_valid);
   const bool use_es_per_fold = (any_member_es && early_stopping_mode == 2 && any_valid);
-  double global_best_mean = std::numeric_limits<double>::infinity();
+  const bool global_higher_better = detail::IsHigherBetterMetricCpu(valid_metric_kind);
+  double global_best_mean = global_higher_better ? -std::numeric_limits<double>::infinity()
+                                                 : std::numeric_limits<double>::infinity();
   int global_best_iter = 0;
+  int global_no_improve = 0;
   int completed_iters = 0;
   int64_t total_trees = 0;
   int64_t idle_steps = 0;
+  std::vector<BinaryAPRow> ap_scratch;
 
   for (int iter = 1; iter <= max_overall_iters; ++iter) {
     bool any_trained = false;
@@ -617,10 +651,14 @@ inline CpuEnsembleTrainResult TrainEnsembleCPU(
       if (st.stopped || iter > st.max_iters) {
         ++idle_steps;
         if (st.has_valid) {
-          result.valid_metrics[static_cast<size_t>(iter - 1) * static_cast<size_t>(num_members) +
-                               static_cast<size_t>(m)] = st.last_metric;
-          iter_metric_sum += st.last_metric;
-          ++iter_metric_cnt;
+          if (need_valid_metrics) {
+            result.valid_metrics[static_cast<size_t>(iter - 1) * static_cast<size_t>(num_members) +
+                                 static_cast<size_t>(m)] = st.last_metric;
+          }
+          if (st.valid_wsum > 0.0) {
+            iter_metric_sum += st.last_metric;
+            ++iter_metric_cnt;
+          }
         }
         continue;
       }
@@ -630,30 +668,43 @@ inline CpuEnsembleTrainResult TrainEnsembleCPU(
         ++total_trees;
       }
 
-      if (st.has_valid) {
+      const bool member_needs_valid_eval =
+          need_valid_metrics || use_es_mean || (use_es_per_fold && st.eff_es_rounds > 0);
+      if (st.has_valid && member_needs_valid_eval) {
         int64_t pred_len = 0;
         const double* raw_preds = st.gbdt_ptr->GetValidRawScore(0, &pred_len);
         CHECK_EQ(pred_len, static_cast<int64_t>(st.valid_rows_ptr->size()));
         const double score = detail::ComputeValidMetricCpu(
             raw_preds, labels, orig_weights, *st.valid_rows_ptr,
             st.eff_valid_metric_kind, st.config.sigmoid, st.config.focal_gamma, st.config.focal_alpha,
-            st.val_score_offset);
+            st.val_score_offset, &ap_scratch);
         st.last_metric = score;
-        result.valid_metrics[static_cast<size_t>(iter - 1) * static_cast<size_t>(num_members) +
-                             static_cast<size_t>(m)] = score;
-        iter_metric_sum += score;
-        ++iter_metric_cnt;
+        if (need_valid_metrics) {
+          result.valid_metrics[static_cast<size_t>(iter - 1) * static_cast<size_t>(num_members) +
+                               static_cast<size_t>(m)] = score;
+        }
+        if (st.valid_wsum > 0.0) {
+          iter_metric_sum += score;
+          ++iter_metric_cnt;
+        }
 
         if (use_es_per_fold && st.eff_es_rounds > 0) {
-          if (std::isfinite(score) && score < st.best_score) {
+          const bool improved = std::isfinite(score) &&
+                                (detail::IsHigherBetterMetricCpu(st.eff_valid_metric_kind)
+                                     ? (score > st.best_score)
+                                     : (score < st.best_score));
+          if (improved) {
             st.best_score = score;
             st.best_iter = iter;
+            st.no_improve = 0;
             if (return_oof) {
               st.best_valid_preds.assign(raw_preds, raw_preds + pred_len);
             }
-          }
-          if (st.best_iter > 0 && (iter - st.best_iter) >= st.eff_es_rounds) {
-            st.stopped = true;
+          } else {
+            ++st.no_improve;
+            if (st.no_improve >= st.eff_es_rounds) {
+              st.stopped = true;
+            }
           }
         }
       }
@@ -669,9 +720,13 @@ inline CpuEnsembleTrainResult TrainEnsembleCPU(
 
     if (use_es_mean && iter_metric_cnt > 0) {
       const double mean_score = iter_metric_sum / static_cast<double>(iter_metric_cnt);
-      if (mean_score < global_best_mean) {
+      const bool mean_improved = std::isfinite(mean_score) &&
+                                 (global_higher_better ? (mean_score > global_best_mean)
+                                                       : (mean_score < global_best_mean));
+      if (mean_improved) {
         global_best_mean = mean_score;
         global_best_iter = iter;
+        global_no_improve = 0;
         if (return_oof) {
           for (int m = 0; m < num_members; ++m) {
             auto& st = members[static_cast<size_t>(m)];
@@ -683,14 +738,17 @@ inline CpuEnsembleTrainResult TrainEnsembleCPU(
             }
           }
         }
-      } else if ((iter - global_best_iter) >= early_stopping_rounds) {
-        break;
+      } else {
+        ++global_no_improve;
+        if (global_no_improve >= early_stopping_rounds) {
+          break;
+        }
       }
     }
   }
 
   // Trim valid_metrics to completed_iters rows if stopped early.
-  if (any_valid && completed_iters < max_overall_iters) {
+  if (any_valid && need_valid_metrics && completed_iters < max_overall_iters) {
     result.valid_metrics.resize(static_cast<size_t>(completed_iters) * static_cast<size_t>(num_members));
   }
 
