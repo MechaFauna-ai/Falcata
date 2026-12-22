@@ -4410,7 +4410,11 @@ class Dataset:
         return self
 
     def get_era(self) -> Optional[np.ndarray]:
-        """Get era identifiers of Dataset (raw input before construct; dense sorted ``0 .. num_eras - 1`` after construct), or None if unset."""
+        """Get era identifiers of Dataset, or None if unset.
+
+        Returns raw input before ``construct()`` and dense sorted ``0 .. num_eras - 1``
+        indices after ``construct()``.
+        """
         if self._handle is not None:
             self.era = self.get_field("era")
         if self.era is None:
