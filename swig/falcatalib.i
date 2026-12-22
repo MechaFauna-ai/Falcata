@@ -99,6 +99,10 @@
 %ignore FLC_BoosterPredictPGBMForMat;
 %ignore FLC_BoosterCalibratePGBM;
 %ignore FLC_BoosterDistributionalIntervals;
+%ignore FLC_IBUGCreate;
+%ignore FLC_IBUGFree;
+%ignore FLC_IBUGPredict;
+%ignore FLC_IBUGCalibrate;
 %{
 /* Includes the header in the wrapper code */
 #include "../include/Falcata/export.h"

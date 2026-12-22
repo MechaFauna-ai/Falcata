@@ -249,6 +249,9 @@
     <ClInclude Include="..\src\c_api_internal.hpp">
       <Filter>src</Filter>
     </ClInclude>
+    <ClInclude Include="..\src\boosting\ibug.hpp">
+      <Filter>src\boosting</Filter>
+    </ClInclude>
   </ItemGroup>
   <ItemGroup>
     <ClCompile Include="..\src\application\application.cpp">
@@ -342,6 +345,9 @@
       <Filter>src</Filter>
     </ClCompile>
     <ClCompile Include="..\src\c_api_predict.cpp">
+      <Filter>src</Filter>
+    </ClCompile>
+    <ClCompile Include="..\src\c_api_ibug.cpp">
       <Filter>src</Filter>
     </ClCompile>
     <ClCompile Include="..\src\io\dataset_loader.cpp">

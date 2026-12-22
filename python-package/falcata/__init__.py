@@ -64,6 +64,7 @@ from .ensemble import (
     optimize_binary_threshold,
 )
 from .feature_pool import FeaturePool
+from .ibug import IBUGRegressor
 from .imbalance import (
     BalancedROS,
     BalancedRUS,
@@ -174,6 +175,7 @@ __all__ = [
     "conformal_classification_metrics",
     "conformal_group_coverage",
     "FeaturePool",
+    "IBUGRegressor",
     "IsolationForest",
     "NeuralTabularModel",
     "ObliquePool",
