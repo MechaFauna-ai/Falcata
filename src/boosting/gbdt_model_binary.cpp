@@ -535,6 +535,14 @@ std::string GBDT::SaveModelToBinary(int start_iteration, int num_iteration,
                                     bool with_diagnostics,
                                     bool f32_leaves,
                                     int compress_level) const {
+  const int total_iters =
+      (num_tree_per_iteration_ > 0) ? static_cast<int>(models_.size()) / num_tree_per_iteration_ : 0;
+  if (nesterov_initialized_ && !nesterov_iter_betas_.empty() &&
+      start_iteration <= 0 && num_iteration > 0 && num_iteration < total_iters) {
+    auto prefix_clone = Clone(0, num_iteration);
+    return prefix_clone->SaveModelToBinary(0, -1, feature_importance_type, with_stats,
+                                           with_diagnostics, f32_leaves, compress_level);
+  }
   FlushLazyShrinkage();
   if (compress_level < 0 || compress_level > 9) {
     Log::Fatal("FALB: compress_level must be in [0, 9] (0 = uncompressed), got %d",

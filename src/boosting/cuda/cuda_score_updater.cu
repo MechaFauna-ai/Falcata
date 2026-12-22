@@ -8,6 +8,8 @@
 
 #ifdef USE_CUDA
 
+#include <algorithm>
+
 namespace Falcata {
 
 __global__ void AddScoreConstantKernel(
@@ -115,6 +117,103 @@ void LaunchFillDoubleKernel(double* out, const double val, const size_t n) {
   const int threads = 256;
   const size_t blocks = (n + threads - 1) / threads;
   FillDoubleKernel<<<static_cast<unsigned int>(blocks), threads>>>(out, val, n);
+}
+
+__global__ void NesterovLookaheadKernel(const double* __restrict__ cur_f,
+                                        const double* __restrict__ prev_f,
+                                        const double beta,
+                                        const size_t total_size,
+                                        double* __restrict__ out_g) {
+  const size_t idx = static_cast<size_t>(threadIdx.x) + static_cast<size_t>(blockIdx.x) * blockDim.x;
+  const size_t stride = static_cast<size_t>(blockDim.x) * gridDim.x;
+  for (size_t i = idx; i < total_size; i += stride) {
+    const double cf = cur_f[i];
+    out_g[i] = cf + beta * (cf - prev_f[i]);
+  }
+}
+
+void CUDAScoreUpdater::LaunchNesterovLookaheadKernel(const double* cur_f,
+                                                     const double* prev_f,
+                                                     const double beta,
+                                                     const size_t total_size) {
+  if (total_size == 0) {
+    return;
+  }
+  const int threads = 256;
+  const unsigned int blocks = static_cast<unsigned int>(std::min<size_t>((total_size + threads - 1) / threads, 65535u));
+  NesterovLookaheadKernel<<<blocks, threads>>>(cur_f, prev_f, beta, total_size, cuda_score_.RawData());
+  CUDASUCCESS_OR_FATAL(cudaGetLastError());
+}
+
+__global__ void NesterovGradDotStage1Kernel(const double* __restrict__ cur_f,
+                                            const double* __restrict__ prev_f,
+                                            const score_t* __restrict__ gradients,
+                                            const size_t total_size,
+                                            double* __restrict__ block_out) {
+  __shared__ double smem[256];
+  double acc = 0.0;
+  const size_t idx = static_cast<size_t>(threadIdx.x) + static_cast<size_t>(blockIdx.x) * blockDim.x;
+  const size_t stride = static_cast<size_t>(blockDim.x) * gridDim.x;
+  for (size_t i = idx; i < total_size; i += stride) {
+    acc += static_cast<double>(gradients[i]) * (cur_f[i] - prev_f[i]);
+  }
+  smem[threadIdx.x] = acc;
+  __syncthreads();
+  for (int offset = 128; offset > 0; offset >>= 1) {
+    if (threadIdx.x < offset) {
+      smem[threadIdx.x] += smem[threadIdx.x + offset];
+    }
+    __syncthreads();
+  }
+  if (threadIdx.x == 0) {
+    block_out[blockIdx.x] = smem[0];
+  }
+}
+
+__global__ void NesterovGradDotStage2Kernel(const double* __restrict__ block_in,
+                                            const int num_blocks,
+                                            double* __restrict__ out_dot) {
+  __shared__ double smem[256];
+  double acc = 0.0;
+  for (int i = static_cast<int>(threadIdx.x); i < num_blocks; i += 256) {
+    acc += block_in[i];
+  }
+  smem[threadIdx.x] = acc;
+  __syncthreads();
+  for (int offset = 128; offset > 0; offset >>= 1) {
+    if (threadIdx.x < offset) {
+      smem[threadIdx.x] += smem[threadIdx.x + offset];
+    }
+    __syncthreads();
+  }
+  if (threadIdx.x == 0) {
+    out_dot[0] = smem[0];
+  }
+}
+
+double CUDAScoreUpdater::LaunchNesterovGradDotKernel(const double* cur_f,
+                                                     const double* prev_f,
+                                                     const score_t* gradients,
+                                                     const size_t total_size) const {
+  if (total_size == 0) {
+    return 0.0;
+  }
+  const int threads = 256;
+  const int num_blocks = static_cast<int>(std::min<size_t>((total_size + threads - 1) / threads, 1024u));
+  if (cuda_dot_partial_.Size() < static_cast<size_t>(num_blocks)) {
+    cuda_dot_partial_.Resize(static_cast<size_t>(num_blocks));
+  }
+  if (cuda_dot_out_.Size() < 1u) {
+    cuda_dot_out_.Resize(1u);
+  }
+  NesterovGradDotStage1Kernel<<<num_blocks, threads>>>(cur_f, prev_f, gradients, total_size,
+                                                       cuda_dot_partial_.RawData());
+  CUDASUCCESS_OR_FATAL(cudaGetLastError());
+  NesterovGradDotStage2Kernel<<<1, threads>>>(cuda_dot_partial_.RawData(), num_blocks, cuda_dot_out_.RawData());
+  CUDASUCCESS_OR_FATAL(cudaGetLastError());
+  double result = 0.0;
+  CopyFromCUDADeviceToHost<double>(&result, cuda_dot_out_.RawData(), 1u, __FILE__, __LINE__);
+  return result;
 }
 
 }  // namespace Falcata

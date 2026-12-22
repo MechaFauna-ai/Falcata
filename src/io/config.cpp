@@ -1388,6 +1388,41 @@ void Config::CheckParamConflict(const std::unordered_map<std::string, std::strin
   if (langevin && (boosting == std::string("rf") || boosting == std::string("dart"))) {
     Log::Fatal("langevin=true is not supported with boosting=%s.", boosting.c_str());
   }
+  if (!std::isfinite(nesterov_max_momentum) || !(nesterov_max_momentum > 0.0) || !(nesterov_max_momentum < 1.0)) {
+    Log::Fatal("nesterov_max_momentum must be finite and strictly in (0, 1) (got %g).", nesterov_max_momentum);
+  }
+  {
+    std::string ns = nesterov_schedule;
+    std::transform(ns.begin(), ns.end(), ns.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    if (ns == "nesterov" || ns == "constant") {
+      nesterov_schedule = ns;
+    } else {
+      Log::Fatal("Unknown nesterov_schedule=%s (expected \"nesterov\" or \"constant\").", nesterov_schedule.c_str());
+    }
+  }
+  if (nesterov) {
+    if (boosting != std::string("gbdt")) {
+      Log::Fatal("nesterov=true is only supported with boosting=gbdt (got boosting=%s).", boosting.c_str());
+    }
+    if (num_gpu > 1) {
+      Log::Fatal("nesterov=true is not supported with multi-GPU training (num_gpu=%d > 1).", num_gpu);
+    }
+    if (trees_per_gradient > 1) {
+      Log::Fatal("nesterov=true is not supported with trees_per_gradient > 1 (got %d).", trees_per_gradient);
+    }
+    if (model_shrink_rate > 0.0) {
+      Log::Fatal("nesterov=true cannot be combined with model_shrink_rate > 0 (got %g).", model_shrink_rate);
+    }
+    if (linear_tree) {
+      Log::Fatal("nesterov=true is not supported with linear_tree=true.");
+    }
+    if (tree_mode == std::string("vector_leaf")) {
+      Log::Fatal("nesterov=true is not supported with tree_mode=vector_leaf.");
+    }
+    if (bagging_by_query) {
+      Log::Fatal("nesterov=true is not supported with bagging_by_query=true.");
+    }
+  }
   CheckSharedParams();
 }
 

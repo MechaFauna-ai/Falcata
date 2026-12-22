@@ -643,6 +643,13 @@ bool GBDT::SaveModelToIfElse(int num_iteration, const char* filename) const {
 }
 
 std::string GBDT::SaveModelToString(int start_iteration, int num_iteration, int feature_importance_type) const {
+  const int total_iters =
+      (num_tree_per_iteration_ > 0) ? static_cast<int>(models_.size()) / num_tree_per_iteration_ : 0;
+  if (nesterov_initialized_ && !nesterov_iter_betas_.empty() &&
+      start_iteration <= 0 && num_iteration > 0 && num_iteration < total_iters) {
+    auto prefix_clone = Clone(0, num_iteration);
+    return prefix_clone->SaveModelToString(0, -1, feature_importance_type);
+  }
   FlushLazyShrinkage();
   auto append_joined_strings = [](const std::vector<std::string>& strs, std::string* out) {
     for (size_t i = 0; i < strs.size(); ++i) {
@@ -1377,6 +1384,37 @@ std::unique_ptr<Boosting> GBDT::Clone(int start_iteration, int num_iteration) co
       target_log_scale -= tail_log_shrink;
     }
   }
+  // Compute exact historical Nesterov tree weights for the cloned prefix [0, end_iter)
+  // (e.g. Python early stopping restoring best_iteration), or current weights otherwise.
+  std::vector<double> target_nesterov_w;
+  if (nesterov_initialized_ && !nesterov_iter_betas_.empty()) {
+    RecomputeNesterovTreeWeights();
+  }
+  const bool has_nesterov_weights =
+      !nesterov_tree_applied_w_.empty() && nesterov_tree_applied_w_.size() == models_.size() &&
+      nesterov_tree_w_.size() == models_.size();
+  if (has_nesterov_weights) {
+    target_nesterov_w = nesterov_tree_w_;
+    const size_t per_iter = static_cast<size_t>(num_tree_per_iteration_);
+    if (start_model == 0 && per_iter > 0 && static_cast<size_t>(end_model) < models_.size()) {
+      const size_t end_m = static_cast<size_t>(end_model);
+      if (end_m <= nesterov_start_model_idx_) {
+        std::fill(target_nesterov_w.begin(), target_nesterov_w.begin() + end_m, 1.0);
+      } else {
+        const size_t end_nesterov_iters = (end_m - nesterov_start_model_idx_) / per_iter;
+        double w_next = 1.0;
+        for (size_t step = end_nesterov_iters; step-- > 0;) {
+          const double w_cur =
+              (step == end_nesterov_iters - 1) ? 1.0 : (1.0 + nesterov_iter_betas_[step] * w_next);
+          w_next = w_cur;
+          const size_t base = nesterov_start_model_idx_ + step * per_iter;
+          for (size_t c = 0; c < per_iter && base + c < end_m; ++c) {
+            target_nesterov_w[base + c] = w_cur;
+          }
+        }
+      }
+    }
+  }
   const int num_outputs = NumOutputPerIteration();
 
   OMP_INIT_EX();
@@ -1385,6 +1423,7 @@ std::unique_ptr<Boosting> GBDT::Clone(int start_iteration, int num_iteration) co
     OMP_LOOP_EX_BEGIN();
     const size_t src_idx = static_cast<size_t>(start_model + i);
     auto copy = models_[src_idx]->Clone();
+    double ratio = 1.0;
     const double birth = (src_idx < tree_birth_log_scale_.size()) ? tree_birth_log_scale_[src_idx] : 0.0;
     const double log_ratio = target_log_scale - birth;
     if (log_ratio != 0.0) {
@@ -1392,7 +1431,13 @@ std::unique_ptr<Boosting> GBDT::Clone(int start_iteration, int num_iteration) co
         Log::Fatal("Clone prefix restoration overflow: model was already materialized and tail shrinkage "
                    "cannot be inverted (log_ratio=%g).", log_ratio);
       }
-      const double ratio = std::exp(log_ratio);
+      ratio *= std::exp(log_ratio);
+    }
+    if (has_nesterov_weights && target_nesterov_w[src_idx] != nesterov_tree_applied_w_[src_idx]) {
+      CHECK_GT(nesterov_tree_applied_w_[src_idx], 0.0);
+      ratio *= (target_nesterov_w[src_idx] / nesterov_tree_applied_w_[src_idx]);
+    }
+    if (std::fabs(ratio - 1.0) > 1e-15) {
       copy->Shrinkage(ratio);
       if (vector_leaf_mode_) {
         if (src_idx == 0) {

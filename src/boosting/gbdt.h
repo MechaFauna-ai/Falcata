@@ -920,11 +920,45 @@ class GBDT : public GBDTBase {
   /*! \brief Restore per-target boost_from_average bias onto tree 0 of a vector-leaf model after Shrinkage(ratio). */
   void RestoreVectorLeafLazyBias(Tree* tree, double ratio) const;
 
+  /*! \brief Create a ScoreUpdater matching train_score_updater_'s CPU/CUDA configuration. */
+  std::unique_ptr<ScoreUpdater> CreateScoreUpdater(const Dataset* data, bool on_cuda) const;
+
+  /*! \brief Initialize or re-sync Nesterov lookahead buffers from current train/valid score updaters. */
+  void InitNesterovBuffers();
+
+  /*! \brief Clear Nesterov lookahead buffers and reset momentum state (preserving flushed trees). */
+  void ResetNesterovState();
+
+  /*! \brief Recompute exact per-tree weights (nesterov_tree_w_, nesterov_tree_v_) from nesterov_iter_betas_. */
+  void RecomputeNesterovTreeWeights() const;
+
+  /*! \brief Rescore train/valid actual (f) and lookahead (G) buffers from models_ after rollback. */
+  void RescoreNesterovAfterRollback();
+
   /*! \brief Reset lazy shrinkage tracking to identity after direct model replacement. */
   inline void ResetLazyShrinkage() {
     lazy_log_scale_ = 0.0;
     tree_birth_log_scale_.assign(models_.size(), 0.0);
     has_pending_lazy_shrink_.store(false, std::memory_order_release);
+    nesterov_initialized_ = false;
+    nesterov_use_lookahead_for_grad_ = false;
+    nesterov_k_ = 0;
+    nesterov_start_model_idx_ = models_.size();
+    nesterov_iter_betas_.clear();
+    nesterov_iter_ks_.clear();
+    nesterov_tree_applied_w_.clear();
+    nesterov_tree_w_.clear();
+    nesterov_tree_v_.clear();
+    nesterov_f0_train_.reset();
+    nesterov_g_train_.reset();
+    nesterov_f_prev_train_.reset();
+    nesterov_f0_valid_.clear();
+    nesterov_g_valid_.clear();
+    nesterov_f_prev_valid_.clear();
+    nesterov_raw_grad_host_.clear();
+    #ifdef USE_CUDA
+    nesterov_raw_grad_cuda_.Clear();
+    #endif  // USE_CUDA
   }
 
   /*! \brief Append a trained tree to models_ while recording its birth log-scale for lazy shrinkage. */
@@ -1202,6 +1236,26 @@ class GBDT : public GBDTBase {
   mutable double lazy_log_scale_ = 0.0;
   /*! \brief Value of lazy_log_scale_ when each tree in models_ was added; effective scale is exp(lazy_log_scale_ - tree_birth_log_scale_[i]). */
   mutable std::vector<double> tree_birth_log_scale_;
+  /*! \brief Nesterov-accelerated boosting (AGB) state. */
+  bool nesterov_initialized_ = false;
+  bool nesterov_use_lookahead_for_grad_ = false;
+  int nesterov_k_ = 0;
+  size_t nesterov_start_model_idx_ = 0;
+  std::vector<double> nesterov_iter_betas_;
+  std::vector<int> nesterov_iter_ks_;
+  mutable std::vector<double> nesterov_tree_applied_w_;
+  mutable std::vector<double> nesterov_tree_w_;
+  mutable std::vector<double> nesterov_tree_v_;
+  std::unique_ptr<ScoreUpdater> nesterov_f0_train_;
+  std::unique_ptr<ScoreUpdater> nesterov_g_train_;
+  std::unique_ptr<ScoreUpdater> nesterov_f_prev_train_;
+  std::vector<std::unique_ptr<ScoreUpdater>> nesterov_f0_valid_;
+  std::vector<std::unique_ptr<ScoreUpdater>> nesterov_g_valid_;
+  std::vector<std::unique_ptr<ScoreUpdater>> nesterov_f_prev_valid_;
+  std::vector<score_t> nesterov_raw_grad_host_;
+  #ifdef USE_CUDA
+  CUDAVector<score_t> nesterov_raw_grad_cuda_;
+  #endif  // USE_CUDA
   /*! \brief RAII helper that activates feature_view_datasets_[iter % M] and its warm TreeLearner
    *  for the current boosting iteration without resetting or re-scoring train/valid scores. */
   struct ScopedFeatureViewGuard {

@@ -37,6 +37,14 @@ class CUDAScoreUpdater: public ScoreUpdater {
 
   inline void MultiplyScore(double val, int cur_tree_id) override;
 
+  void CopyFrom(const ScoreUpdater& other) override;
+
+  void NesterovUpdateLookahead(const ScoreUpdater& cur_f, const ScoreUpdater& prev_f, double beta) override;
+
+  double NesterovGradDot(const ScoreUpdater& prev_f, const score_t* gradients) const override;
+
+  void ResetToInitScore() override;
+
   /*!
   * \brief Switch where score() points (the objective moved between the device and the host). cuda_score_ is always
   * current (every update runs on the device and mirrors to the host only when not boosting on CUDA), so the host
@@ -92,7 +100,14 @@ class CUDAScoreUpdater: public ScoreUpdater {
 
   void LaunchMultiplyScoreConstantKernel(const double val, const size_t offset);
 
+  void LaunchNesterovLookaheadKernel(const double* cur_f, const double* prev_f, double beta, size_t total_size);
+
+  double LaunchNesterovGradDotKernel(const double* cur_f, const double* prev_f,
+                                     const score_t* gradients, size_t total_size) const;
+
   CUDAVector<double> cuda_score_;
+  mutable CUDAVector<double> cuda_dot_partial_;
+  mutable CUDAVector<double> cuda_dot_out_;
 
   /*! \brief linear trees: each row's leaf, from CUDATree::LeafIndexOnDevice */
   CUDAVector<int> cuda_linear_leaf_index_;

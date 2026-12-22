@@ -764,3 +764,40 @@ cc = flc.ConformalClassifier(bst_multiclass, method="raps", lambda_reg=0.02, k_r
 probs, pred_sets = cc.predict_sets(X_test, alpha=0.10)
 cls_metrics = flc.conformal_classification_metrics(y_test, pred_sets)
 ```
+
+---
+
+## 15. Nesterov-Accelerated Gradient Boosting (`nesterov=True`)
+
+Falcata supports opt-in **Nesterov-Accelerated Gradient Boosting (AGB)** (Biau et al., 2019; Lu & Mazumder, 2020) on both **CPU and single-GPU CUDA**:
+
+- **Lookahead functional gradient descent with zero inference overhead**: Maintains both the ensemble prediction $f_t$ and a Nesterov lookahead sequence $G_t = f_t + \beta_t (f_t - f_{t-1})$ directly on CPU or GPU (`ScoreUpdater` / `CUDAScoreUpdater`). Gradients for tree $t$ are evaluated at $G_{t-1}$, and the resulting tree weights $w_s^{(t)} = 1 + \beta_s w_{s+1}^{(t)} \ge 1$ are materialized lazily onto the stored trees via `FlushLazyShrinkage()`. The saved/served model is an ordinary LightGBM-compatible tree forest with **zero inference overhead**, compatible with `falcata.compress()`, `pred_contrib`, `pred_interactions`, text/FALB serialization, early stopping, and `rollback_one_iter()`. Because materialized forests embed final-iteration weights $w_s^{(M)}$, truncating a saved/reloaded model with `num_iteration < M` does not reproduce intermediate checkpoints $f_k$ (whereas early stopping during `train()` / `cv()` restores the exact checkpoint $f_{\text{best}}$, and continuing from a saved model starts a fresh momentum sequence).
+- **Adaptive gradient restart (`nesterov_restart=True`, default)**: Evaluates the O'Donoghue-Candès (2015) inner product $\langle \nabla L(G_{t-1}), \, f_t - f_{t-1} \rangle$ against the unmodified lookahead objective gradient (via a deterministic 2-stage GPU reduction kernel on CUDA) and resets momentum whenever the combined step opposes the negative lookahead gradient, helping damp oscillation and reduce divergence risk.
+- **Parameters**:
+  - `nesterov=True` (alias `nesterov_boosting`, default `False`): opt-in Nesterov acceleration.
+  - `nesterov_max_momentum` (alias `nesterov_momentum`, default `0.5`, strictly in `(0, 1)`): upper cap $\beta_{\max}$ on the momentum weight.
+  - `nesterov_schedule` (`"nesterov"` default or `"constant"`): `"nesterov"` ramps $\beta_k = \min(\beta_{\max}, \frac{k - 1}{k + 2})$ since the last restart; `"constant"` uses $\beta_{\max}$ after step 1.
+  - `nesterov_restart` (default `True`): O'Donoghue-Candès adaptive restart.
+- **Constraints**: Single-machine / single-GPU `boosting="gbdt"` only. Rejects `rf`, `dart`, `num_gpu > 1`, `trees_per_gradient > 1`, `model_shrink_rate > 0`, `linear_tree=True`, `tree_mode="vector_leaf"`, `bagging_by_query=True`, custom objectives, rotating `feature_views`, `CUDAEnsembleTrainer`, and batched CUDA CV (`batched=True`).
+
+```python
+import falcata as flc
+
+bst = flc.train(
+    {
+        "objective": "regression",
+        "device_type": "cuda",
+        "nesterov": True,
+        "nesterov_max_momentum": 0.5,
+        "nesterov_schedule": "nesterov",
+        "nesterov_restart": True,
+        "learning_rate": 0.05,
+        "num_leaves": 31,
+        "verbosity": -1,
+    },
+    flc.Dataset(X_train, label=y_train),
+    num_boost_round=100,
+    valid_sets=[flc.Dataset(X_val, label=y_val)],
+    callbacks=[flc.early_stopping(15)],
+)
+```

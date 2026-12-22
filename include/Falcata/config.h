@@ -648,6 +648,23 @@ struct Config {
   // desc = schedule for ``model_shrink_rate``: ``constant`` multiplies existing trees by ``1 - learning_rate * model_shrink_rate`` each round, ``decreasing`` uses ``1 - model_shrink_rate / iter``
   std::string model_shrink_mode = "constant";
 
+  // alias = nesterov_boosting
+  // desc = if ``true``, enables Nesterov-accelerated gradient boosting (AGB; Biau et al. 2019 / Lu & Mazumder 2020) with exact lazy tree-weight materialization so inference uses a standard tree forest with zero overhead (opt-in; single-machine / single-GPU ``boosting=gbdt`` only)
+  bool nesterov = false;
+
+  // alias = nesterov_momentum
+  // check = >0.0
+  // check = <1.0
+  // desc = maximum Nesterov momentum weight ``beta`` in ``(0, 1)`` used when ``nesterov=true``
+  double nesterov_max_momentum = 0.5;
+
+  // options = nesterov, constant
+  // desc = momentum schedule for ``nesterov=true``: ``nesterov`` uses ``min(nesterov_max_momentum, (k - 1) / (k + 2))`` since the last restart, ``constant`` uses ``nesterov_max_momentum`` after the first step
+  std::string nesterov_schedule = "nesterov";
+
+  // desc = if ``true``, enables O'Donoghue-Candes adaptive gradient restart for ``nesterov=true``, resetting momentum whenever the combined step opposes the negative lookahead gradient
+  bool nesterov_restart = true;
+
   // check = >0
   // desc = used for the categorical features
   // desc = minimal number of data per categorical group

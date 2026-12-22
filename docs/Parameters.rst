@@ -721,6 +721,22 @@ Learning Control Parameters
 
    -  schedule for ``model_shrink_rate``: ``constant`` multiplies existing trees by ``1 - learning_rate * model_shrink_rate`` each round, ``decreasing`` uses ``1 - model_shrink_rate / iter``
 
+-  ``nesterov`` :raw-html:`<a id="nesterov" title="Permalink to this parameter" href="#nesterov">&#x1F517;&#xFE0E;</a>`, default = ``false``, type = bool, aliases: ``nesterov_boosting``
+
+   -  if ``true``, enables Nesterov-accelerated gradient boosting (AGB; Biau et al. 2019 / Lu & Mazumder 2020) with exact lazy tree-weight materialization so inference uses a standard tree forest with zero overhead (opt-in; single-machine / single-GPU ``boosting=gbdt`` only)
+
+-  ``nesterov_max_momentum`` :raw-html:`<a id="nesterov_max_momentum" title="Permalink to this parameter" href="#nesterov_max_momentum">&#x1F517;&#xFE0E;</a>`, default = ``0.5``, type = double, aliases: ``nesterov_momentum``, constraints: ``0.0 < nesterov_max_momentum < 1.0``
+
+   -  maximum Nesterov momentum weight ``beta`` in ``(0, 1)`` used when ``nesterov=true``
+
+-  ``nesterov_schedule`` :raw-html:`<a id="nesterov_schedule" title="Permalink to this parameter" href="#nesterov_schedule">&#x1F517;&#xFE0E;</a>`, default = ``nesterov``, type = string, options: ``nesterov``, ``constant``
+
+   -  momentum schedule for ``nesterov=true``: ``nesterov`` uses ``min(nesterov_max_momentum, (k - 1) / (k + 2))`` since the last restart, ``constant`` uses ``nesterov_max_momentum`` after the first step
+
+-  ``nesterov_restart`` :raw-html:`<a id="nesterov_restart" title="Permalink to this parameter" href="#nesterov_restart">&#x1F517;&#xFE0E;</a>`, default = ``true``, type = bool
+
+   -  if ``true``, enables O'Donoghue-Candes adaptive gradient restart for ``nesterov=true``, resetting momentum whenever the combined step opposes the negative lookahead gradient
+
 -  ``min_data_per_group`` :raw-html:`<a id="min_data_per_group" title="Permalink to this parameter" href="#min_data_per_group">&#x1F517;&#xFE0E;</a>`, default = ``100``, type = int, constraints: ``min_data_per_group > 0``
 
    -  used for the categorical features

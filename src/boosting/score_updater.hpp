@@ -12,6 +12,7 @@
 #include <Falcata/tree_learner.h>
 #include <Falcata/utils/openmp_wrapper.h>
 
+#include <cinttypes>
 #include <cstring>
 #include <vector>
 
@@ -76,6 +77,64 @@ class ScoreUpdater {
 #pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(static, 512) if (num_data_ >= 1024)
     for (int i = 0; i < num_data_; ++i) {
       score_[offset + i] *= val;
+    }
+  }
+
+  /*! \brief Copy all output-plane scores from another ScoreUpdater of identical size. */
+  virtual void CopyFrom(const ScoreUpdater& other) {
+    CHECK_EQ(score_.size(), other.score_.size());
+    if (!score_.empty()) {
+      std::memcpy(score_.data(), other.score_.data(), score_.size() * sizeof(double));
+    }
+  }
+
+  /*! \brief Set this->score[i] = cur_f[i] + beta * (cur_f[i] - prev_f[i]) across all planes. */
+  virtual void NesterovUpdateLookahead(const ScoreUpdater& cur_f, const ScoreUpdater& prev_f, double beta) {
+    const int64_t total_size = static_cast<int64_t>(score_.size());
+    CHECK_EQ(cur_f.score_.size(), score_.size());
+    CHECK_EQ(prev_f.score_.size(), score_.size());
+    const double* cf = cur_f.score_.data();
+    const double* pf = prev_f.score_.data();
+    double* dst = score_.data();
+#pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(static, 512) if (total_size >= 1024)
+    for (int64_t i = 0; i < total_size; ++i) {
+      dst[i] = cf[i] + beta * (cf[i] - pf[i]);
+    }
+  }
+
+  /*! \brief Compute sum_i gradients[i] * (this->score[i] - prev_f[i]) for O'Donoghue-Candes restart. */
+  virtual double NesterovGradDot(const ScoreUpdater& prev_f, const score_t* gradients) const {
+    const int64_t total_size = static_cast<int64_t>(score_.size());
+    CHECK_EQ(prev_f.score_.size(), score_.size());
+    CHECK_NOTNULL(gradients);
+    const double* cf = score_.data();
+    const double* pf = prev_f.score_.data();
+    double dot = 0.0;
+#pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(static, 512) reduction(+:dot) if (total_size >= 1024)
+    for (int64_t i = 0; i < total_size; ++i) {
+      dot += static_cast<double>(gradients[i]) * (cf[i] - pf[i]);
+    }
+    return dot;
+  }
+
+  /*! \brief Reset scores to Dataset init_score (or 0.0 if unset), validating init_score length. */
+  virtual void ResetToInitScore() {
+    const int64_t total_size = static_cast<int64_t>(score_.size());
+    if (total_size <= 0) {
+      return;
+    }
+    const double* init_score = data_->metadata().init_score();
+    if (init_score != nullptr) {
+      if (data_->metadata().num_init_score() != total_size) {
+        Log::Fatal("ResetToInitScore: Dataset init_score size (%" PRId64 ") does not match expected score size (%" PRId64 ").",
+                   data_->metadata().num_init_score(), total_size);
+      }
+#pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(static, 512) if (total_size >= 1024)
+      for (int64_t i = 0; i < total_size; ++i) {
+        score_[i] = init_score[i];
+      }
+    } else {
+      std::memset(score_.data(), 0, static_cast<size_t>(total_size) * sizeof(double));
     }
   }
   /*!
