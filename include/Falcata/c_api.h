@@ -7652,4 +7652,120 @@ FALCATA_C_EXPORT int FLC_ConformalClassificationMetrics(const int32_t* y_true,
                                                         double* out_singleton_rate,
                                                         double* out_empty_rate);
 
+/*! \brief Handle of a native CPU/CUDA IBUG (Instance-Based Uncertainty for GBDT) inverted leaf index. */
+typedef void* IBUGHandle;
+
+/*!
+ * \brief Build a native CSR inverted leaf index for Instance-Based Tree Uncertainty (IBUG).
+ *
+ * \param train_leaves Row-major int32 training leaf indices of shape ``(num_train, num_trees)`` (all >= 0)
+ * \param train_labels Training target values of length ``num_train`` (all finite)
+ * \param num_train    Number of training rows (>= 1)
+ * \param num_trees    Number of trees (>= 1)
+ * \param[out] out_handle Output IBUG handle (must be freed with ``FLC_IBUGFree``)
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_IBUGCreate(const int32_t* train_leaves,
+                                    const double* train_labels,
+                                    int32_t num_train,
+                                    int32_t num_trees,
+                                    IBUGHandle* out_handle);
+
+/*!
+ * \brief Free a native IBUG handle and any cached GPU buffers.
+ *
+ * \param handle IBUG handle returned by ``FLC_IBUGCreate`` (safe to pass nullptr)
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_IBUGFree(IBUGHandle handle);
+
+/*!
+ * \brief Query an IBUG index on CPU or CUDA to compute conditional predictive means, variances,
+ *        and optional Gaussian or non-parametric empirical quantile intervals.
+ *
+ * \param handle        IBUG handle returned by ``FLC_IBUGCreate``
+ * \param test_leaves   Row-major int32 test leaf indices of shape ``(num_test, num_trees)``
+ * \param point_preds   Optional base model point predictions of length ``num_test`` (nullptr uses k-neighbor mean)
+ * \param num_test      Number of test rows (>= 0)
+ * \param num_trees     Number of trees (must match fitted ``num_trees``)
+ * \param k             Number of highest-affinity training neighbors in ``[1, num_train]``
+ * \param affinity_mode 0 = leaf co-occurrence count, 1 = leaf-size-normalized proximity
+ * \param weighted      Non-zero to weight neighbor moments and empirical quantiles by affinity
+ * \param gamma         Multiplicative variance calibration factor (>= 0)
+ * \param delta         Additive variance calibration floor (>= 0)
+ * \param alpha         Miscoverage level in ``(0, 1)`` (used when ``out_lower`` / ``out_upper`` are non-null)
+ * \param interval_mode 0 = calibrated Gaussian interval, 1 = non-parametric empirical neighbor quantiles
+ * \param use_cuda      Non-zero to run leaf affinity and radix top-k selection on GPU
+ * \param gpu_device_id CUDA device ordinal (used when ``use_cuda != 0``)
+ * \param[out] out_mean     Optional output predictive mean buffer of length ``num_test`` (may be nullptr)
+ * \param[out] out_var      Optional output calibrated variance buffer of length ``num_test`` (may be nullptr)
+ * \param[out] out_knn_mean Optional output raw k-neighbor mean buffer of length ``num_test`` (may be nullptr)
+ * \param[out] out_knn_var  Optional output raw k-neighbor variance buffer of length ``num_test`` (may be nullptr)
+ * \param[out] out_lower    Optional output lower interval bound buffer of length ``num_test`` (must pair with ``out_upper``)
+ * \param[out] out_upper    Optional output upper interval bound buffer of length ``num_test`` (must pair with ``out_lower``)
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_IBUGPredict(IBUGHandle handle,
+                                     const int32_t* test_leaves,
+                                     const double* point_preds,
+                                     int32_t num_test,
+                                     int32_t num_trees,
+                                     int32_t k,
+                                     int32_t affinity_mode,
+                                     int32_t weighted,
+                                     double gamma,
+                                     double delta,
+                                     double alpha,
+                                     int32_t interval_mode,
+                                     int32_t use_cuda,
+                                     int32_t gpu_device_id,
+                                     double* out_mean,
+                                     double* out_var,
+                                     double* out_knn_mean,
+                                     double* out_knn_var,
+                                     double* out_lower,
+                                     double* out_upper);
+
+/*!
+ * \brief Calibrate IBUG hyperparameters ``(k, gamma, delta)`` on validation data minimizing
+ *        Gaussian NLL by computing top-``max(k_grid)`` affinities once and profiling exact MLE
+ *        ``gamma(rho)`` over ``rho = delta / gamma``.
+ *
+ * \param handle          IBUG handle returned by ``FLC_IBUGCreate``
+ * \param val_leaves      Row-major int32 validation leaf indices of shape ``(num_val, num_trees)``
+ * \param val_labels      Validation labels of length ``num_val`` (all finite)
+ * \param val_point_preds Optional base model validation predictions (required when ``use_point_preds != 0``)
+ * \param num_val         Number of validation rows (>= 1)
+ * \param num_trees       Number of trees (must match fitted ``num_trees``)
+ * \param k_grid          Candidate neighbor counts (each in ``[1, num_train]``, length ``num_k``)
+ * \param num_k           Number of candidates in ``k_grid`` (>= 1)
+ * \param affinity_mode   0 = leaf co-occurrence count, 1 = leaf-size-normalized proximity
+ * \param weighted        Non-zero to weight neighbor moments by affinity
+ * \param use_point_preds Non-zero to center residuals on ``val_point_preds`` instead of k-neighbor mean
+ * \param use_cuda        Non-zero to compute validation leaf affinities on GPU
+ * \param gpu_device_id   CUDA device ordinal (used when ``use_cuda != 0``)
+ * \param[out] out_best_k     Optimal neighbor count from ``k_grid`` (must be non-null)
+ * \param[out] out_best_gamma Optimal multiplicative variance factor >= 0 (must be non-null)
+ * \param[out] out_best_delta Optimal additive variance floor >= 0 (must be non-null)
+ * \param[out] out_best_nll   Optional achieved validation Gaussian NLL (may be nullptr)
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_IBUGCalibrate(IBUGHandle handle,
+                                       const int32_t* val_leaves,
+                                       const double* val_labels,
+                                       const double* val_point_preds,
+                                       int32_t num_val,
+                                       int32_t num_trees,
+                                       const int32_t* k_grid,
+                                       int32_t num_k,
+                                       int32_t affinity_mode,
+                                       int32_t weighted,
+                                       int32_t use_point_preds,
+                                       int32_t use_cuda,
+                                       int32_t gpu_device_id,
+                                       int32_t* out_best_k,
+                                       double* out_best_gamma,
+                                       double* out_best_delta,
+                                       double* out_best_nll);
+
 #endif  /* FALCATA_INCLUDE_FALCATA_C_API_H_ */

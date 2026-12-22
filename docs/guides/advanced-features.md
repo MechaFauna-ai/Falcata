@@ -942,3 +942,35 @@ bst = flc.train(
 params_pred = bst.predict(X_test)
 loc, lo, hi = bst.predict_dist_interval(X_test, alpha=0.1)
 ```
+
+---
+
+## 19. Instance-Based Tree Uncertainty (`IBUGRegressor`)
+
+Falcata provides native CPU and CUDA **Instance-Based Uncertainty for Gradient-Boosted Trees** (**IBUG**, Brophy et al., ICML 2022, [arXiv:2205.11412](https://arxiv.org/abs/2205.11412)) via `falcata.IBUGRegressor` (C API `FLC_IBUGCreate` / `FLC_IBUGPredict` / `FLC_IBUGCalibrate` / `FLC_IBUGFree`). IBUG works **post-hoc on any trained single-output regression Booster** (GBDT, RF, DART, oblivious, sparse oblique, or loaded text/FALB models) without retraining:
+
+- **CSR inverted leaf index & zero-atomic GPU affinity join**: `fit(X_train, y_train)` extracts training leaf indices and constructs a compact CSR inverted leaf index `(leaf_ptr, leaf_rows)` per tree. At query time on CUDA (`device="cuda"`), a zero-atomic tree-order scatter kernel accumulates exact leaf co-occurrence affinities into an L2-resident workspace and extracts the exact top-$k$ training neighbors via 8-bit radix selection — bit-identical to the CPU OpenMP path.
+- **Two affinity kernels (`affinity`)**:
+  - `"count"` (default): unweighted leaf co-occurrence count $A(q, i) = \sum_{t=1}^T \mathbb{I}[\mathrm{leaf}_t(q) = \mathrm{leaf}_t(i)]$.
+  - `"normalized"`: leaf-size-normalized Breiman-Cutler proximity $A(q, i) = \sum_{t=1}^T \mathbb{I}[\mathrm{leaf}_t(q) = \mathrm{leaf}_t(i)] / |L_{t, \mathrm{leaf}_t(q)}|$.
+- **Fast profile-likelihood calibration**: `calibrate(X_val, y_val, k_grid=(5, 11, 21, 51, 101))` computes top-`max(k_grid)` validation affinities once and tunes `(k, gamma, delta)` minimizing Gaussian NLL via exact closed-form MLE $\gamma^*(\rho)$ over $\rho = \delta / \gamma$.
+- **Parametric & non-parametric intervals**:
+  - `predict(X_test, return_std=True)` / `predict(X_test, return_var=True)` returns `(mean, std)` or `(mean, var)` with $\hat{\sigma}^2(x) = \gamma s_k^2(x) + \delta$.
+  - `predict_interval(X_test, alpha=0.1, method="gaussian")` returns calibrated Gaussian intervals; `method="empirical"` returns distribution-free empirical quantiles of the $k$ leaf neighbors (unweighted or affinity-weighted).
+
+```python
+import falcata as flc
+
+bst = flc.train(
+    {"objective": "regression", "device_type": "cuda", "num_leaves": 31, "verbose": -1},
+    flc.Dataset(X_train, label=y_train),
+    num_boost_round=200,
+)
+
+ibug = flc.IBUGRegressor(bst, affinity="count", device="cuda")
+ibug.fit(X_train, y_train, X_val=X_val, y_val=y_val, k_grid=(5, 11, 21, 51, 101))
+
+mean, std = ibug.predict(X_test, return_std=True)
+mean, lo_g, hi_g = ibug.predict_interval(X_test, alpha=0.1, method="gaussian")
+mean, lo_e, hi_e = ibug.predict_interval(X_test, alpha=0.1, method="empirical")
+```
