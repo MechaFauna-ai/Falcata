@@ -473,17 +473,20 @@ def _spec_archetype_id(sp: "ModelSpec", base_params: Dict[str, Any]) -> int:
     aid = 0
     if sp.oblique:
         aid = 5
+    elif sp.rows is not None or sp.tomek:
+        aid = 6
+    elif float(merged.get("asl_gamma_neg", 0.0) or 0.0) > 0.0:
+        aid = 8
     elif (
-        sp.rows is not None
-        or sp.tomek
-        or _parse_bool_param(merged.get("is_unbalance", False))
-        or float(merged.get("asl_gamma_neg", 0.0) or 0.0) > 0.0
+        _parse_bool_param(merged.get("is_unbalance", False))
         or float(merged.get("binary_pos_margin", 0.0) or 0.0) > 0.0
         or str(merged.get("objective", "")).strip().lower() in _FOCAL_OBJECTIVES
     ):
         aid = 6
     elif sp.sparse_pruned:
         aid = 7
+    elif sp.name.startswith("gbdt_imb_"):
+        aid = 9
     elif str(merged.get("tree_growth", "leaf_wise")).strip().lower() == "oblivious":
         aid = 2
     else:
@@ -2081,6 +2084,12 @@ class DiverseEnsemble:
         self._l2_top_col_indices: List[int] = []
         self._l2_surviving_weights: Optional[np.ndarray] = None
         self._l2_intercept: float = 0.0
+        self._l2_is_hybrid_: bool = False
+        self._l2_tree_positions: List[int] = []
+        self._l2_linear_entries: List[Tuple[int, Booster, Optional[Tuple[float, float]]]] = []
+        self._l2_log_entries: List[Tuple[int, List[Tuple[Booster, float, float, float]]]] = []
+        self._l2_rff_pos: Optional[int] = None
+        self._l2_neural_pos: Optional[int] = None
         self.timings_: Dict[str, Any] = {}
         self.family_stats_: List[Dict[str, Any]] = []
         self.total_trees_trained_: int = 0
@@ -3934,7 +3943,9 @@ class DiverseEnsemble:
                         cap_r = min(sp_r, self.stage1_rounds, max(50, self.stage1_rounds // 2))
                         cap_es = 0
                     else:
-                        cap_r = min(sp_r, self.stage1_rounds)
+                        is_asl_sp = float(_canonicalize_params(sp.params).get("asl_gamma_neg", 0.0) or 0.0) > 0.0
+                        s1_cap = 350 if (is_asl_sp and self.stage1_rounds == 200) else self.stage1_rounds
+                        cap_r = min(sp_r, s1_cap)
                         cap_es = (
                             min(sp_es, self.stage1_early_stopping)
                             if (sp_es > 0 and self.stage1_early_stopping > 0)
@@ -4954,14 +4965,16 @@ class DiverseEnsemble:
         )
         rem_l2 = _rem_budget(1.0)
         l2_budget_ok = rem_l2 is None or rem_l2 >= 2.0
+        has_hybrid_l1 = (
+            self.linear_booster_ is not None
+            or bool(self.log_target_boosters_)
+            or self.rff_weight_ != 0.0
+            or self.neural_weight_ != 0.0
+        )
         if (
             self.meta_learner in ("gbdt_residual", "auto")
-            and (self.compression is None or self.meta_learner == "gbdt_residual")
+            and (self.compression is None or (self.meta_learner == "gbdt_residual" and not has_hybrid_l1))
             and self.repeated_cv_mode_ != "true_repeated"
-            and self.linear_booster_ is None
-            and not self.log_target_boosters_
-            and self.rff_weight_ == 0.0
-            and self.neural_weight_ == 0.0
             and l2_obj_ok
             and self.selection_ is not None
             and self.selection_.prediction_space == "raw"
@@ -5008,6 +5021,8 @@ class DiverseEnsemble:
             return np.empty((n_rows, len(col_indices)), dtype=np.float32)
         if PANDAS_INSTALLED and isinstance(X, pd_DataFrame):
             return np.ascontiguousarray(X.iloc[:, list(col_indices)].to_numpy(dtype=np.float32, na_value=np.nan))
+        if _is_scipy_spmatrix(X):
+            return np.ascontiguousarray(X[:, list(col_indices)].toarray(), dtype=np.float32)
         return np.ascontiguousarray(np.asarray(X)[:, list(col_indices)], dtype=np.float32)
 
     @staticmethod
@@ -5053,16 +5068,37 @@ class DiverseEnsemble:
         if len(surv) < 2:
             return
 
+        lin_clip_single: Optional[Tuple[float, float]] = None
+        if self.task == "regression" and self.y_train_ is not None and self.y_train_.size > 0:
+            y_fin = self.y_train_[np.isfinite(self.y_train_)]
+            if y_fin.size > 0:
+                y_lo = float(np.min(y_fin))
+                y_hi = float(np.max(y_fin))
+                y_span = y_hi - y_lo
+                if y_span > 0.0:
+                    lin_clip_single = (y_lo - 0.5 * y_span, y_hi + 0.5 * y_span)
+
         oof_scaled = self.oof_raw_ * sig_scale if sig_scale != 1.0 else self.oof_raw_
         w_surv = np.asarray([float(res.weights[i]) for i in surv], dtype=np.float64)
-        fam_oof = oof_scaled[:, surv]
+        fam_oof = np.array(oof_scaled[:, surv], dtype=np.float64, copy=True)
+        # Apply the exact same per-family regression linear-tree clip envelope to OOF as to inference.
+        if lin_clip_single is not None:
+            for pos, idx in enumerate(surv):
+                sp_i = self.specs_[idx]
+                if sp_i.target_transform is None and _is_linear_spec(sp_i, self.base_params):
+                    fam_oof[:, pos] = np.clip(fam_oof[:, pos], lin_clip_single[0], lin_clip_single[1])
         z_l1 = fam_oof @ w_surv + float(res.intercept)
         l1_loss = _eval_oof_loss(z_l1, self.y_train_, task=self.task, space="raw")
 
-        # Select up to 12 top original raw numeric columns by L1 unified booster gain importance.
+        # Select up to 12 top original raw numeric columns by L1 booster gain importance.
         top_cols: List[int] = []
-        if self.unified_booster_ is not None and self._n_raw_features is not None and self._n_raw_features > 0:
-            gains = np.asarray(self.unified_booster_.feature_importance(importance_type="gain"), dtype=np.float64)
+        gain_bst = self.unified_booster_
+        if gain_bst is None:
+            gain_bst = self.linear_booster_
+        if gain_bst is None and self.log_target_boosters_:
+            gain_bst = self.log_target_boosters_[0][0]
+        if gain_bst is not None and self._n_raw_features is not None and self._n_raw_features > 0:
+            gains = np.asarray(gain_bst.feature_importance(importance_type="gain"), dtype=np.float64)
             cat_set = {int(c) for c in cat_indices}
             if PANDAS_INSTALLED and isinstance(X, pd_DataFrame):
                 for j in range(min(self._n_raw_features, X.shape[1])):
@@ -5166,10 +5202,95 @@ class DiverseEnsemble:
         if not (np.isfinite(l2_loss) and l2_loss < l1_loss and rel_improve >= min_rel):
             return
 
-        # Compile surviving L1 families into ONE strided multi-output native Booster.
+        # Compile surviving L1 families: pure-tree families pack into ONE strided multi-output
+        # native Booster; optional surviving linear_tree / log1p / RFF / TabM-mini members are
+        # stored alongside it so hybrid L1 + L2 residual stacking works seamlessly on preset="max".
+        rff_idx = getattr(self, "_rff_spec_idx_", None)
+        nt_idx = getattr(self, "_neural_spec_idx_", None)
+        na_blocks = int(getattr(self, "na_summary_blocks_", 0))
+
+        def _attach_l2_pools(bst: Booster) -> None:
+            if self.oblique_pool_ is not None or na_blocks > 0:
+                bst.set_oblique_pool(
+                    self.oblique_pool_,
+                    num_raw_features=self._n_after_fp_features,
+                    raw_col_indices=getattr(self, "_oblique_raw_col_indices", None),
+                    zero_terms=(self.oblique_pool_ is not None and not self.selected_uses_oblique_),
+                    na_summary_blocks=na_blocks,
+                    na_raw_limit=int(self._n_raw_features or 0) if na_blocks > 0 else 0,
+                )
+            if self.feature_pool_ is not None:
+                bst.set_feature_pool(self.feature_pool_)
+            if self.cat_ctr_pool_ is not None:
+                bst.set_cat_ctr_pool(self.cat_ctr_pool_)
+
         fam_merged_list: List[Booster] = []
-        for idx in surv:
+        tree_positions: List[int] = []
+        linear_entries: List[Tuple[int, Booster, Optional[Tuple[float, float]]]] = []
+        log_entries: List[Tuple[int, List[Tuple[Booster, float, float, float]]]] = []
+        rff_pos: Optional[int] = None
+        neural_pos: Optional[int] = None
+        total_l1_trees = 0
+
+        for pos, idx in enumerate(surv):
+            if rff_idx is not None and idx == rff_idx:
+                rff_pos = pos
+                continue
+            if nt_idx is not None and idx == nt_idx:
+                neural_pos = pos
+                continue
+            sp_i = self.specs_[idx]
             folds_b = self.family_boosters_[idx]
+            if not folds_b:
+                return
+            if sp_i.target_transform == "log1p":
+                raw_ltp = self._log_target_params[idx]
+                rep_params: List[Tuple[float, float, float]] = (
+                    list(raw_ltp) if (isinstance(raw_ltp, list) and len(raw_ltp) > 0) else [tuple(raw_ltp)]  # type: ignore[list-item]
+                )
+                n_rep_lt = len(rep_params)
+                rep_b_list: List[Tuple[Booster, float, float, float]] = []
+                if n_rep_lt > 1 and len(folds_b) % n_rep_lt == 0:
+                    k_per_rep = len(folds_b) // n_rep_lt
+                    for r_i, (smear_r, z_lo_r, z_hi_r) in enumerate(rep_params):
+                        rb = folds_b[r_i * k_per_rep : (r_i + 1) * k_per_rep]
+                        lm = merge_boosters(
+                            rb,
+                            weights=[1.0 / len(rb)] * len(rb),
+                            use_best_iteration=True,
+                            strided_members=False,
+                            intercept=0.0,
+                        )
+                        _attach_l2_pools(lm)
+                        total_l1_trees += lm.num_trees()
+                        rep_b_list.append((lm, smear_r, z_lo_r, z_hi_r))
+                else:
+                    lm = merge_boosters(
+                        folds_b,
+                        weights=[1.0 / len(folds_b)] * len(folds_b),
+                        use_best_iteration=True,
+                        strided_members=False,
+                        intercept=0.0,
+                    )
+                    _attach_l2_pools(lm)
+                    total_l1_trees += lm.num_trees()
+                    smear_g, z_lo, z_hi = rep_params[0]
+                    rep_b_list.append((lm, smear_g, z_lo, z_hi))
+                log_entries.append((pos, rep_b_list))
+                continue
+            # Only separate linear_tree families when regression clipping is active; unclipped binary
+            # linear trees stay inside l1_strided_booster_ so single-booster export/compression works.
+            if lin_clip_single is not None and _is_linear_spec(sp_i, self.base_params):
+                lin_m = merge_boosters(
+                    folds_b,
+                    weights=[1.0 / len(folds_b)] * len(folds_b),
+                    use_best_iteration=True,
+                    strided_members=False,
+                )
+                _attach_l2_pools(lin_m)
+                total_l1_trees += lin_m.num_trees()
+                linear_entries.append((pos, lin_m, lin_clip_single))
+                continue
             fam_b = merge_boosters(
                 folds_b,
                 weights=[1.0 / len(folds_b)] * len(folds_b),
@@ -5177,26 +5298,18 @@ class DiverseEnsemble:
                 strided_members=False,
             )
             fam_merged_list.append(fam_b)
-        l1_strided = merge_boosters(
-            fam_merged_list,
-            weights=[1.0] * len(fam_merged_list),
-            use_best_iteration=False,
-            strided_members=True,
-        )
-        na_blocks = int(getattr(self, "na_summary_blocks_", 0))
-        if self.oblique_pool_ is not None or na_blocks > 0:
-            l1_strided.set_oblique_pool(
-                self.oblique_pool_,
-                num_raw_features=self._n_after_fp_features,
-                raw_col_indices=getattr(self, "_oblique_raw_col_indices", None),
-                zero_terms=(self.oblique_pool_ is not None and not self.selected_uses_oblique_),
-                na_summary_blocks=na_blocks,
-                na_raw_limit=int(self._n_raw_features or 0) if na_blocks > 0 else 0,
+            tree_positions.append(pos)
+
+        l1_strided: Optional[Booster] = None
+        if fam_merged_list:
+            l1_strided = merge_boosters(
+                fam_merged_list,
+                weights=[1.0] * len(fam_merged_list),
+                use_best_iteration=False,
+                strided_members=True,
             )
-        if self.feature_pool_ is not None:
-            l1_strided.set_feature_pool(self.feature_pool_)
-        if self.cat_ctr_pool_ is not None:
-            l1_strided.set_cat_ctr_pool(self.cat_ctr_pool_)
+            _attach_l2_pools(l1_strided)
+            total_l1_trees += l1_strided.num_trees()
 
         l2_merged = merge_boosters(
             l2_boosters,
@@ -5204,14 +5317,21 @@ class DiverseEnsemble:
             use_best_iteration=True,
             strided_members=False,
         )
+        is_hybrid_l2 = bool(linear_entries or log_entries or rff_pos is not None or neural_pos is not None)
         self.l1_strided_booster_ = l1_strided
         self.l2_booster_ = l2_merged
         self._l2_surviving_indices = surv
         self._l2_top_col_indices = top_cols
         self._l2_surviving_weights = w_surv
         self._l2_intercept = float(res.intercept)
+        self._l2_is_hybrid_ = is_hybrid_l2
+        self._l2_tree_positions = tree_positions
+        self._l2_linear_entries = linear_entries
+        self._l2_log_entries = log_entries
+        self._l2_rff_pos = rff_pos
+        self._l2_neural_pos = neural_pos
         self.l2_applied_ = True
-        self.selected_trees_ = int(l1_strided.num_trees() + l2_merged.num_trees())
+        self.selected_trees_ = int(total_l1_trees + l2_merged.num_trees())
 
         if self.task == "binary" and self.y_train_.size > 0:
             oof_probs_l2 = _stable_sigmoid(z_l2)
@@ -5252,6 +5372,12 @@ class DiverseEnsemble:
         self._l2_top_col_indices = []
         self._l2_surviving_weights = None
         self._l2_intercept = 0.0
+        self._l2_is_hybrid_ = False
+        self._l2_tree_positions = []
+        self._l2_linear_entries = []
+        self._l2_log_entries = []
+        self._l2_rff_pos = None
+        self._l2_neural_pos = None
         self.class_intercepts_ = None
         self.log_target_boosters_ = []
         self._log_target_only_intercept = 0.0
@@ -5767,6 +5893,11 @@ class DiverseEnsemble:
             )
         l2_bst = getattr(self, "l2_booster_", None)
         if getattr(self, "l2_applied_", False) and l2_bst is not None:
+            if getattr(self, "_l2_is_hybrid_", False):
+                raise FalcataError(
+                    "Hybrid L2 residual stacker includes linear_tree, log1p, RFF, or TabM neural members "
+                    "and cannot be collapsed into a single pure-tree Booster; use DiverseEnsemble.predict(X)."
+                )
             assert self.l1_strided_booster_ is not None
             assert self._l2_surviving_weights is not None
             sig_scale = float(self.base_params.get("sigmoid", 1.0)) if self.task == "binary" else 1.0
@@ -5825,6 +5956,11 @@ class DiverseEnsemble:
         nt_w = float(getattr(self, "neural_weight_", 0.0))
         has_nt = nt_m is not None and nt_w != 0.0
         if getattr(self, "l2_applied_", False) and getattr(self, "l2_booster_", None) is not None:
+            if getattr(self, "_l2_is_hybrid_", False):
+                raise FalcataError(
+                    "Hybrid L2 residual stacker includes linear_tree, log1p, RFF, or TabM neural members "
+                    "and does not support Booster compression; use DiverseEnsemble.predict(X) or meta_learner='linear'."
+                )
             assert self.l1_strided_booster_ is not None
             assert self._l2_surviving_weights is not None
             l2_kw = {k: v for k, v in kwargs.items() if k != "X_sample"}
@@ -5997,6 +6133,12 @@ class DiverseEnsemble:
         state.setdefault("stage1_screened_stats_", [])
         state.setdefault("time_limit", None)
         state.setdefault("time_limit_reached_", False)
+        state.setdefault("_l2_is_hybrid_", False)
+        state.setdefault("_l2_tree_positions", [])
+        state.setdefault("_l2_linear_entries", [])
+        state.setdefault("_l2_log_entries", [])
+        state.setdefault("_l2_rff_pos", None)
+        state.setdefault("_l2_neural_pos", None)
         self.__dict__.update(state)
         if self.compressed_model_ is None and self.selection_ is not None:
             spec = getattr(self, "_compression_spec", None)
@@ -6065,13 +6207,72 @@ class DiverseEnsemble:
                     raise ValueError(
                         f"predict() options {unsupported} are not supported when L2 residual stacking is active."
                     )
-                assert self.l1_strided_booster_ is not None
                 assert self._l2_surviving_weights is not None
                 n_surv = len(self._l2_surviving_indices)
-                fam_raw = np.asarray(
-                    self.l1_strided_booster_.predict(X, raw_score=True, **kwargs), dtype=np.float64
-                ).reshape(-1, n_surv)
-                fam_scaled = fam_raw * sig_scale if sig_scale != 1.0 else fam_raw
+                n_pred = int(X.shape[0]) if hasattr(X, "shape") else len(X)
+                if not getattr(self, "_l2_is_hybrid_", False):
+                    assert self.l1_strided_booster_ is not None
+                    fam_raw = np.asarray(
+                        self.l1_strided_booster_.predict(X, raw_score=True, **kwargs), dtype=np.float64
+                    ).reshape(-1, n_surv)
+                    fam_scaled = fam_raw * sig_scale if sig_scale != 1.0 else fam_raw
+                else:
+                    fam_scaled = np.empty((n_pred, n_surv), dtype=np.float64)
+                    tree_pos = getattr(self, "_l2_tree_positions", [])
+                    if self.l1_strided_booster_ is not None and tree_pos:
+                        t_raw = np.asarray(
+                            self.l1_strided_booster_.predict(X, raw_score=True, **kwargs), dtype=np.float64
+                        ).reshape(n_pred, len(tree_pos))
+                        if sig_scale != 1.0:
+                            t_raw = t_raw * sig_scale
+                        for k_t, col_pos in enumerate(tree_pos):
+                            fam_scaled[:, col_pos] = t_raw[:, k_t]
+                    for col_pos, lin_m, clip_b in getattr(self, "_l2_linear_entries", ()):
+                        m_lin = np.asarray(lin_m.predict(X, raw_score=True, **kwargs), dtype=np.float64).ravel()
+                        if clip_b is not None:
+                            m_lin = np.clip(m_lin, clip_b[0], clip_b[1])
+                        fam_scaled[:, col_pos] = m_lin * sig_scale if sig_scale != 1.0 else m_lin
+                    for col_pos, rep_b_list in getattr(self, "_l2_log_entries", ()):
+                        acc_log = np.zeros(n_pred, dtype=np.float64)
+                        inv_n_rep = 1.0 / float(len(rep_b_list))
+                        for lm, smear_r, zlo_r, zhi_r in rep_b_list:
+                            z_hat = np.asarray(lm.predict(X, raw_score=True, **kwargs), dtype=np.float64).ravel()
+                            acc_log += (np.exp(np.clip(z_hat, zlo_r, zhi_r)) * smear_r - 1.0) * inv_n_rep
+                        fam_scaled[:, col_pos] = acc_log
+                    rff_pos_l2 = getattr(self, "_l2_rff_pos", None)
+                    if rff_pos_l2 is not None:
+                        self._validate_raw_input_width(X)
+                        rff_m_l2 = getattr(self, "rff_model_", None)
+                        rff_cols_l2 = getattr(self, "_rff_num_cols", None)
+                        assert rff_m_l2 is not None
+                        assert rff_cols_l2 is not None
+                        X_rff_l2 = _extract_numeric_for_rff(
+                            X,
+                            rff_cols_l2,
+                            getattr(self, "_promoted_binary_cat_vocabs", None),
+                            num_positions=getattr(self, "_rff_num_positions", None),
+                        )
+                        fam_scaled[:, rff_pos_l2] = rff_m_l2.predict(
+                            X_rff_l2, raw_score=True, num_threads=kwargs.get("num_threads")
+                        )
+                    nt_pos_l2 = getattr(self, "_l2_neural_pos", None)
+                    if nt_pos_l2 is not None:
+                        self._validate_raw_input_width(X)
+                        nt_m_l2 = getattr(self, "neural_model_", None)
+                        assert nt_m_l2 is not None
+                        nt_list_l2 = getattr(self, "neural_models_", None) or [nt_m_l2]
+                        X_nt_num_l2, X_nt_cat_l2 = _extract_neural_inputs(
+                            X,
+                            getattr(self, "_neural_num_cols", ()),
+                            getattr(self, "_neural_cat_cols", ()),
+                            getattr(self, "_promoted_binary_cat_vocabs", None),
+                            getattr(self, "_neural_cat_vocabs", None),
+                            num_positions=getattr(self, "_neural_num_positions", None),
+                            cat_positions=getattr(self, "_neural_cat_positions", None),
+                        )
+                        fam_scaled[:, nt_pos_l2] = _predict_neural_models(
+                            nt_list_l2, X_nt_num_l2, X_nt_cat_l2, raw_score=True, num_threads=kwargs.get("num_threads")
+                        )
                 z_l1 = fam_scaled @ self._l2_surviving_weights + float(self._l2_intercept)
                 x_top = self._extract_l2_raw_cols(X, self._l2_top_col_indices)
                 m_test = self._assemble_l2_matrix(z_l1, fam_scaled, x_top)

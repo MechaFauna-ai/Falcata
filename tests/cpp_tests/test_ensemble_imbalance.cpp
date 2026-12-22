@@ -317,6 +317,14 @@ TEST(EnsembleImbalance, RepeatedCVAndSparsePrunedCAPI) {
   EXPECT_NE(sp_json.find("\"gbdt_imb_sparse_reg\""), std::string::npos);
   EXPECT_NE(sp_json.find("\"oblivious_sparse_pruned\""), std::string::npos);
   EXPECT_NE(sp_json.find("\"sparse_pruned\":true"), std::string::npos);
+
+  // Verify ASL families (archetype 8) and shallow-reg imbalanced families (archetype 9) have distinct archetypes.
+  int64_t max_len = 0;
+  ASSERT_EQ(FLC_EnsembleDiverseFamilies("binary", "max", 0, 0, 1, 0, &max_len, nullptr), 0);
+  std::string max_json(static_cast<size_t>(max_len), '\0');
+  ASSERT_EQ(FLC_EnsembleDiverseFamilies("binary", "max", 0, 0, 1, max_len, &max_len, max_json.data()), 0);
+  EXPECT_NE(max_json.find("\"archetype\":8"), std::string::npos);
+  EXPECT_NE(max_json.find("\"archetype\":9"), std::string::npos);
 }
 
 TEST(EnsembleImbalance, SelectorAwareASLGatingCAPI) {
