@@ -286,6 +286,28 @@ struct Config {
   // desc = number of sketched gradient dimensions ``K`` in ``[2, min(num_class, 16)]`` used for split scoring under SketchBoost; ``0`` selects ``min(num_class, 16)`` automatically when sketching is active
   int sketch_outputs = 0;
 
+  // type = enum
+  // options = none, mean, boltzmann, directional, directional_gain
+  // alias = era_splitting
+  // desc = era-aware split scoring mode for temporally shifted / multi-era datasets such as Numerai and TabReD (requires ``Dataset(..., era=...)``): ``none`` (default pooled splitting), ``mean`` (equal-weighted mean of per-era gains), ``boltzmann`` (scale-invariant Boltzmann soft-min over per-era gains using ``era_split_beta``), ``directional`` (DeLise directional era splitting maximizing cross-era split-direction agreement), or ``directional_gain`` (mean per-era gain weighted by ``agreement ** era_split_directional_power``)
+  std::string era_split_mode = "none";
+
+  // desc = Boltzmann temperature parameter ``beta`` for ``era_split_mode=boltzmann``; negative values act as a soft-min penalizing splits that fail in any era (default ``-1.0``), ``0.0`` recovers equal-weighted mean gain, and positive values act as a soft-max
+  double era_split_beta = -1.0;
+
+  // check = >=0.0
+  // desc = directional agreement exponent ``p`` for ``era_split_mode=directional_gain`` (``mean_era_gain * agreement ** p``)
+  double era_split_directional_power = 2.0;
+
+  // check = >=0
+  // check = <=256
+  // desc = maximum number of chronological era buckets ``E`` used in per-era split histograms (``0`` uses all distinct eras up to 256; when ``num_eras > E``, chronological eras are merged into ``E`` contiguous equal-era-count blocks)
+  int era_split_buckets = 16;
+
+  // check = >=1
+  // desc = minimum number of active eras (with both left and right children non-empty) required for a split candidate to be accepted under era splitting
+  int era_split_min_eras = 2;
+
   // alias = growing_strategy
   // type = enum
   // options = leaf_wise, oblivious

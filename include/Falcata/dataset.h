@@ -188,6 +188,8 @@ class Metadata {
 
   void SetPosition(const data_size_t* position, data_size_t len);
 
+  void SetEra(const data_size_t* era, data_size_t len);
+
   /*!
   * \brief Set initial scores
   * \param init_score Initial scores, this class will manage memory for init_score.
@@ -328,6 +330,33 @@ class Metadata {
   }
 
   /*!
+  * \brief Get dense chronological era indices in [0, num_eras), or nullptr if unset
+  * \return Pointer of era indices
+  */
+  inline const data_size_t* eras() const {
+    if (!eras_.empty()) {
+      return eras_.data();
+    } else {
+      return nullptr;
+    }
+  }
+
+  /*!
+  * \brief Get number of distinct eras in metadata (0 if eras are unset)
+  * \return Number of distinct eras
+  */
+  inline int32_t num_eras() const {
+    return num_eras_;
+  }
+
+  /*!
+  * \brief Monotonic version counter incremented on every SetEra() call (for GPU bucket cache invalidation)
+  */
+  inline uint64_t era_version() const {
+    return era_version_;
+  }
+
+  /*!
   * \brief Get data boundaries on queries, if not exists, will return nullptr
   *        we assume data will order by query,
   *        the interval of [query_boundaris[i], query_boundaris[i+1])
@@ -439,6 +468,10 @@ class Metadata {
   data_size_t num_weights_;
   /*! \brief Number of positions, used to check correct position file */
   data_size_t num_positions_;
+  /*! \brief Number of distinct eras (0 when eras_ is empty) */
+  int32_t num_eras_ = 0;
+  /*! \brief Monotonic generation counter incremented whenever eras_ changes */
+  uint64_t era_version_ = 0;
   /*! \brief Label data */
   std::vector<label_t> label_;
   /*! \brief Optional upper label bounds for interval/right-censored survival targets */
@@ -447,6 +480,8 @@ class Metadata {
   std::vector<label_t> weights_;
   /*! \brief Positions data */
   std::vector<data_size_t> positions_;
+  /*! \brief Dense sorted era indices in [0, num_eras_) for era-aware splitting */
+  std::vector<data_size_t> eras_;
   /*! \brief Position identifiers */
   std::vector<std::string> position_ids_;
   /*! \brief Query boundaries */

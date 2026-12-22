@@ -98,6 +98,45 @@ preds = booster.predict(X[:1_000], device="cuda")
 
 ---
 
+## Era Splitting & Directional Era Splitting (`era_split_mode`)
+
+For temporally shifted and multi-era tabular datasets (such as Numerai or TabReD), standard pooled GBDT splits can overfit to spurious features that work strongly in a few eras while reversing sign in others. Falcata implements **Era Splitting** and **Directional Era Splitting** (DeLise, arXiv:2309.14496) natively on both CPU and CUDA:
+
+- Pass per-row integer era identifiers via `flc.Dataset(X, label=y, era=eras)` (or `dataset.set_era(eras)`). Arbitrary integer era codes (`int32` range) are remapped in sorted ascending chronological order to dense `0 .. num_eras - 1`, persisted in binary `.bin` Datasets, and grouped chronologically into up to `era_split_buckets` (`E <= 256`, default `16`) contiguous era blocks.
+- On CUDA, each row updates **only its own era bucket** (zero `E`-fold atomic amplification compared to standard pooled histograms) with histogram subtraction for larger children, evaluating per-era split gains and directions in registers across eras and emitting standard LightGBM/Falcata trees (compatible with `.falb`, `compress`, QuickScorer, TreeSHAP, `honest`, `post_prune_gamma`, and `basic` `monotone_constraints`).
+
+| Mode (`era_split_mode`) | Split Criterion | Key Parameters |
+| --- | --- | --- |
+| `"none"` *(default)* | Standard pooled GBDT gain | — |
+| `"mean"` | Equal-weighted mean of normalized per-era split gains | `era_split_buckets`, `era_split_min_eras` |
+| `"boltzmann"` | Scale-invariant Boltzmann / soft-min operator over per-era gains (penalizes splits that fail in any era) | `era_split_beta` (`< 0` soft-min, default `-1.0`) |
+| `"directional"` | DeLise Directional Era Splitting: maximizes cross-era split-direction agreement `\|sum(sign_e)\| / E_act` (tie-broken by mean era gain; requires pooled split direction to agree with the majority era direction) | `era_split_buckets`, `era_split_min_eras` |
+| `"directional_gain"` | Hybrid criterion `mean_era_gain * agreement ** p` combining gain magnitude and directional consistency (also requires pooled direction to agree with majority era direction) | `era_split_directional_power` (default `2.0`) |
+
+- **Current constraints**: numerical features only, single-machine single-GPU or CPU, `monotone_constraints_method="basic"` only (with `monotone_penalty=0`), `missing_value_policy="default_direction"`, and not compatible with `tree_growth="oblivious"`, `split_axis="sparse_oblique"`, `tree_mode="vector_leaf"`, `linear_tree=True`, `extra_trees=True`, `interaction_constraints`, `forcedsplits_filename`, CEGB penalties, batched CUDA CV (`flc.cv(..., batched="auto")` falls back to sequential CV), or CUDA `deterministic=True` / explicit quantized `quant_mode`.
+
+```python
+import falcata as flc
+import numpy as np
+
+# eras: 1-D integer array of era/time-period IDs aligned with X, y
+dtrain = flc.Dataset(X_train, label=y_train, era=eras_train)
+params = {
+    "objective": "regression",
+    "device_type": "cuda",
+    "era_split_mode": "directional_gain",  # or "directional", "boltzmann", "mean"
+    "era_split_buckets": 16,               # chronological era buckets (<= 256)
+    "era_split_directional_power": 2.0,
+    "era_split_min_eras": 2,
+    "num_leaves": 31,
+    "max_depth": 5,
+    "learning_rate": 0.05,
+}
+booster = flc.train(params, dtrain, num_boost_round=200)
+```
+
+---
+
 ## Piecewise-Linear Trees (`linear_tree=True`)
 
 With `linear_tree=True`, splits partition the feature space as usual, while each leaf fits an L2-regularized linear model over the numerical features appearing on the path from the root to that leaf (`linear_lambda`, default `0.0`).

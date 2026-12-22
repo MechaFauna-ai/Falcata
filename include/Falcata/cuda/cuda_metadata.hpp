@@ -33,7 +33,8 @@ class CUDAMetadata {
             const std::vector<label_t>& query_weights,
             const std::vector<double>& init_score,
             const std::vector<data_size_t>& positions = {},
-            const std::vector<label_t>& label_upper_bound = {});
+            const std::vector<label_t>& label_upper_bound = {},
+            const std::vector<data_size_t>& eras = {});
 
   void SetLabel(const label_t* label, data_size_t len);
 
@@ -44,6 +45,8 @@ class CUDAMetadata {
   void SetQuery(const data_size_t* query_boundaries, const label_t* query_weights, data_size_t num_queries);
 
   void SetPosition(const data_size_t* positions, data_size_t len);
+
+  void SetEra(const data_size_t* eras, data_size_t len);
 
   // Compatibility no-op: score updaters initialize directly from host Metadata.
   void SetInitScore(const double* init_score, data_size_t len);
@@ -58,6 +61,8 @@ class CUDAMetadata {
 
   const data_size_t* cuda_positions() const { return cuda_positions_.RawData(); }
 
+  const data_size_t* cuda_eras() const { return cuda_eras_.RawData(); }
+
   // Lazy owned snapshot; stable until Init/SetQuery or destruction. A null
   // query_weights argument to SetQuery clears this snapshot.
   const label_t* cuda_query_weights() const { return cuda_query_weights_.Get(); }
@@ -68,6 +73,7 @@ class CUDAMetadata {
   CUDAVector<label_t> cuda_weights_;
   CUDAVector<data_size_t> cuda_query_boundaries_;
   CUDAVector<data_size_t> cuda_positions_;
+  CUDAVector<data_size_t> cuda_eras_;
   CUDALazyVector<label_t> cuda_query_weights_;
   int gpu_device_id_;
 };

@@ -7640,6 +7640,49 @@ Tree* CUDASingleGPUTreeLearner::Train(const score_t* gradients,
     tree_in_progress_ = false;
     return tree.release();
   }
+  if (config_->era_split_mode != std::string("none")) {
+    if (cuda_era_trainer_ == nullptr) {
+      cuda_era_trainer_.reset(new CUDAEraTreeTrainer());
+    }
+    cudaStream_t exec_stream = multiclass_stream_active_ ? multiclass_exec_stream_ : nullptr;
+    const CUDAColumnData* col_data = cuda_data_partition_->cuda_column_data();
+    if (col_data == nullptr) {
+      col_data = train_data_->cuda_column_data();
+    }
+    const data_size_t* used_idx =
+        cuda_data_partition_->use_bagging() ? cuda_data_partition_->cuda_data_indices() : nullptr;
+    const data_size_t num_used = cuda_data_partition_->root_num_data();
+    std::vector<data_size_t> era_leaf_starts;
+    std::vector<data_size_t> era_leaf_counts;
+    cuda_era_trainer_->Train(
+        train_data_, col_data, config_, &col_sampler_,
+        gradients_, hessians_, /*is_constant_hessian=*/(hessians_ == nullptr),
+        used_idx, num_used, tree.get(),
+        cuda_data_partition_->mutable_cuda_data_index_to_leaf_index(),
+        cuda_data_partition_->mutable_cuda_data_indices(),
+        cuda_data_partition_->cuda_leaf_data_start_mut(),
+        cuda_data_partition_->cuda_leaf_data_end_mut(),
+        cuda_data_partition_->cuda_leaf_num_data_mut(),
+        &era_leaf_starts, &era_leaf_counts, exec_stream);
+    if (static_cast<int>(leaf_data_start_.size()) < static_cast<int>(era_leaf_starts.size())) {
+      leaf_data_start_.resize(era_leaf_starts.size(), 0);
+      leaf_num_data_.resize(era_leaf_counts.size(), 0);
+    }
+    for (size_t l = 0; l < era_leaf_starts.size(); ++l) {
+      leaf_data_start_[l] = era_leaf_starts[l];
+      leaf_num_data_[l] = era_leaf_counts[l];
+    }
+    whole_host_leaf_cache_stale_ = false;
+    if (config_->post_prune_gamma > 0.0 && tree->num_leaves() > 1) {
+      ApplyPostPruneCUDA(tree.get(), exec_stream, /*force_merge_windows=*/true);
+    }
+    if (honest_for_this_tree) {
+      ApplyHonestReestimateCUDA(tree.get(), exec_stream);
+    }
+    last_tree_num_leaves_ = tree->num_leaves();
+    tree_in_progress_ = false;
+    return tree.release();
+  }
   int num_splits_done = 0;
   ForceSplitsCUDA(tree.get(), &num_splits_done);
   bool pair_search_cached = false;
@@ -9090,6 +9133,9 @@ void CUDASingleGPUTreeLearner::DisableMulticlassStream() {
 bool CUDASingleGPUTreeLearner::MulticlassConcurrentSupported() const {
 #ifdef FALCATA_HYBRID_GRAPH_SUPPORTED
   if (FalcataDebug().debug || FalcataDebug().dump) {
+    return false;
+  }
+  if (config_->era_split_mode != std::string("none")) {
     return false;
   }
   if (config_->tree_growth == std::string("oblivious")) {

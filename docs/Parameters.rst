@@ -290,6 +290,26 @@ Core Parameters
 
    -  number of sketched gradient dimensions ``K`` in ``[2, min(num_class, 16)]`` used for split scoring under SketchBoost; ``0`` selects ``min(num_class, 16)`` automatically when sketching is active
 
+-  ``era_split_mode`` :raw-html:`<a id="era_split_mode" title="Permalink to this parameter" href="#era_split_mode">&#x1F517;&#xFE0E;</a>`, default = ``none``, type = enum, options: ``none``, ``mean``, ``boltzmann``, ``directional``, ``directional_gain``, aliases: ``era_splitting``
+
+   -  era-aware split scoring mode for temporally shifted / multi-era datasets such as Numerai and TabReD (requires ``Dataset(..., era=...)``): ``none`` (default pooled splitting), ``mean`` (equal-weighted mean of per-era gains), ``boltzmann`` (scale-invariant Boltzmann soft-min over per-era gains using ``era_split_beta``), ``directional`` (DeLise directional era splitting maximizing cross-era split-direction agreement), or ``directional_gain`` (mean per-era gain weighted by ``agreement ** era_split_directional_power``)
+
+-  ``era_split_beta`` :raw-html:`<a id="era_split_beta" title="Permalink to this parameter" href="#era_split_beta">&#x1F517;&#xFE0E;</a>`, default = ``-1.0``, type = double
+
+   -  Boltzmann temperature parameter ``beta`` for ``era_split_mode=boltzmann``; negative values act as a soft-min penalizing splits that fail in any era (default ``-1.0``), ``0.0`` recovers equal-weighted mean gain, and positive values act as a soft-max
+
+-  ``era_split_directional_power`` :raw-html:`<a id="era_split_directional_power" title="Permalink to this parameter" href="#era_split_directional_power">&#x1F517;&#xFE0E;</a>`, default = ``2.0``, type = double, constraints: ``era_split_directional_power >= 0.0``
+
+   -  directional agreement exponent ``p`` for ``era_split_mode=directional_gain`` (``mean_era_gain * agreement ** p``)
+
+-  ``era_split_buckets`` :raw-html:`<a id="era_split_buckets" title="Permalink to this parameter" href="#era_split_buckets">&#x1F517;&#xFE0E;</a>`, default = ``16``, type = int, constraints: ``0 <= era_split_buckets <= 256``
+
+   -  maximum number of chronological era buckets ``E`` used in per-era split histograms (``0`` uses all distinct eras up to 256; when ``num_eras > E``, chronological eras are merged into ``E`` contiguous equal-era-count blocks)
+
+-  ``era_split_min_eras`` :raw-html:`<a id="era_split_min_eras" title="Permalink to this parameter" href="#era_split_min_eras">&#x1F517;&#xFE0E;</a>`, default = ``2``, type = int, constraints: ``era_split_min_eras >= 1``
+
+   -  minimum number of active eras (with both left and right children non-empty) required for a split candidate to be accepted under era splitting
+
 -  ``tree_growth`` :raw-html:`<a id="tree_growth" title="Permalink to this parameter" href="#tree_growth">&#x1F517;&#xFE0E;</a>`, default = ``leaf_wise``, type = enum, options: ``leaf_wise``, ``oblivious``, aliases: ``growing_strategy``
 
    -  tree growth strategy: ``leaf_wise`` (default LightGBM best-first) or ``oblivious`` (symmetric trees where all nodes at the same depth share one split condition, as in TF-DF/YDF ``OBLIVIOUS`` and CatBoost)

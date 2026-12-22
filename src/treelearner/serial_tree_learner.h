@@ -357,6 +357,8 @@ class SerialTreeLearner: public TreeLearner {
   /*! \brief Train a leaf-wise tree with native per-node sparse oblique splits (split_axis=sparse_oblique). */
   void TrainSparseOblique(Tree* tree);
 
+  void TrainEraSplit(Tree* tree);
+
   /*! \brief number of data */
   data_size_t num_data_;
   /*! \brief monotonic oblivious tree counter for stateless deterministic RNG (extra_trees / cat_random_search) */

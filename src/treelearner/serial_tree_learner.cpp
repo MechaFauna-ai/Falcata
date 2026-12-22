@@ -5,6 +5,7 @@
  */
 #include "serial_tree_learner.h"
 
+#include <Falcata/era_split_math.h>
 #include <Falcata/network.h>
 #include <Falcata/objective_function.h>
 #include <Falcata/tree_split_math.h>
@@ -365,6 +366,12 @@ Tree* SerialTreeLearner::Train(const score_t* gradients, const score_t *hessians
     }
   } else if (config_->split_axis == std::string("sparse_oblique")) {
     TrainSparseOblique(tree_ptr);
+    cur_depth = 0;
+    for (int i = 0; i < tree->num_leaves(); ++i) {
+      cur_depth = std::max(cur_depth, tree->leaf_depth(i));
+    }
+  } else if (config_->era_split_mode != std::string("none")) {
+    TrainEraSplit(tree_ptr);
     cur_depth = 0;
     for (int i = 0; i < tree->num_leaves(); ++i) {
       cur_depth = std::max(cur_depth, tree->leaf_depth(i));
@@ -2793,6 +2800,432 @@ void SerialTreeLearner::TrainSparseOblique(Tree* tree) {
         cur.depth + 1, lg, lh, lc, lout, lgain, false, kMinScore, 0.0, {}, {}, {}};
     leaves.push_back(CpuLeafState{
         cur.depth + 1, rg, rh, rc, rout, rgain, false, kMinScore, 0.0, {}, {}, {}});
+
+    if (static_cast<int>(leaves.size()) < max_leaves) {
+      eval_leaf(best_leaf);
+      eval_leaf(right_leaf);
+    }
+  }
+}
+
+void SerialTreeLearner::TrainEraSplit(Tree* tree) {
+  Common::FunctionTimer fun_timer("SerialTreeLearner::TrainEraSplit", global_timer);
+  const Metadata& meta = train_data_->metadata();
+  if (meta.eras() == nullptr || meta.num_eras() <= 0) {
+    Log::Fatal("era_split_mode=%s requires per-row era metadata (pass Dataset(..., era=...)).",
+               config_->era_split_mode.c_str());
+  }
+  const int num_eras = meta.num_eras();
+  const int num_buckets = ResolveEraNumBuckets(num_eras, config_->era_split_buckets);
+  const int req_min_eras = config_->era_split_min_eras;
+  const EraSplitMode mode = ParseEraSplitMode(config_->era_split_mode.c_str());
+  CHECK(mode != EraSplitMode::kNone);
+
+  const data_size_t* raw_eras = meta.eras();
+  std::vector<uint16_t> era_bucket(static_cast<size_t>(num_data_), 0u);
+  for (data_size_t r = 0; r < num_data_; ++r) {
+    era_bucket[static_cast<size_t>(r)] =
+        static_cast<uint16_t>(EraToBucket(raw_eras[r], num_eras, num_buckets));
+  }
+
+  const auto& bytree_mask = col_sampler_.is_feature_used_bytree();
+  std::vector<int> active_feats;
+  active_feats.reserve(static_cast<size_t>(num_features_));
+  for (int f = 0; f < num_features_; ++f) {
+    const BinMapper* bm = train_data_->FeatureBinMapper(f);
+    if (bm == nullptr) continue;
+    if (bm->bin_type() == BinType::CategoricalBin) {
+      Log::Fatal("era_split_mode=%s currently supports numerical features only; "
+                 "encode categorical features numerically first.",
+                 config_->era_split_mode.c_str());
+    }
+    if (f < static_cast<int>(bytree_mask.size()) && bytree_mask[static_cast<size_t>(f)] == 0) {
+      continue;
+    }
+    if (bm->num_bin() < 2) continue;
+    active_feats.push_back(f);
+  }
+
+  const int max_leaves = std::max(1, config_->num_leaves);
+  const int max_depth = config_->max_depth;
+  const double l1 = config_->lambda_l1;
+  const double l2 = config_->lambda_l2;
+  const double max_delta = config_->max_delta_step;
+  const double ps = config_->path_smooth;
+  const double min_sum_hess = config_->min_sum_hessian_in_leaf;
+  const data_size_t min_data_in_leaf = config_->min_data_in_leaf;
+  const double min_gain = config_->min_gain_to_split;
+
+  const bool has_monotone = !config_->monotone_constraints.empty();
+  struct CpuEraLeaf {
+    int depth = 0;
+    double sum_g = 0.0;
+    double sum_h = 0.0;
+    data_size_t count = 0;
+    double output = 0.0;
+    double constraint_min = -std::numeric_limits<double>::infinity();
+    double constraint_max = std::numeric_limits<double>::infinity();
+    bool evaluated = false;
+    EraSplitCandidate best;
+  };
+
+  data_size_t root_cnt = 0;
+  const data_size_t* root_idx = data_partition_->GetIndexOnLeaf(0, &root_cnt);
+  double root_g = 0.0;
+  double root_h = 0.0;
+  for (data_size_t i = 0; i < root_cnt; ++i) {
+    const data_size_t row = root_idx[i];
+    root_g += static_cast<double>(gradients_[row]);
+    root_h += static_cast<double>(hessians_[row]);
+  }
+  // Root node is exempt from path smoothing (matches standard LightGBM/Falcata).
+  const double root_out = EraLeafOutput(root_g, root_h, root_cnt, 0.0, l1, l2, max_delta, 0.0);
+  tree->SetLeafOutput(0, root_out);
+
+  std::vector<CpuEraLeaf> leaves;
+  leaves.reserve(static_cast<size_t>(max_leaves));
+  leaves.push_back(CpuEraLeaf{0, root_g, root_h, root_cnt, root_out,
+                              -std::numeric_limits<double>::infinity(),
+                              std::numeric_limits<double>::infinity(),
+                              false, EraSplitCandidate{}});
+
+  if (active_feats.empty() || root_cnt < 2 * min_data_in_leaf || max_leaves <= 1 ||
+      num_buckets < req_min_eras) {
+    return;
+  }
+
+  auto eval_leaf = [&](int leaf_idx) {
+    CpuEraLeaf& lf = leaves[static_cast<size_t>(leaf_idx)];
+    lf.evaluated = true;
+    lf.best = EraSplitCandidate{};
+    if (lf.count < 2 * min_data_in_leaf) return;
+    if (max_depth > 0 && lf.depth >= max_depth) return;
+
+    data_size_t cnt = 0;
+    const data_size_t* rows = data_partition_->GetIndexOnLeaf(leaf_idx, &cnt);
+    if (cnt < 2 * min_data_in_leaf) return;
+
+    std::vector<int> eval_feats;
+    if (config_->feature_fraction_bynode < 1.0) {
+      const auto bynode = col_sampler_.GetByNode(tree, leaf_idx);
+      for (int f : active_feats) {
+        if (f < static_cast<int>(bynode.size()) && bynode[static_cast<size_t>(f)] != 0) {
+          eval_feats.push_back(f);
+        }
+      }
+    } else {
+      eval_feats = active_feats;
+    }
+    const int num_eval = static_cast<int>(eval_feats.size());
+    if (num_eval <= 0) return;
+
+    std::vector<EraSplitCandidate> feat_cands(static_cast<size_t>(num_eval));
+    const double node_g = lf.sum_g;
+    const double node_h = lf.sum_h;
+    const data_size_t node_c = cnt;
+    const double parent_out = lf.output;
+    const double leaf_cmin = lf.constraint_min;
+    const double leaf_cmax = lf.constraint_max;
+    const double node_gain = (node_c > 0) ? EraLeafGainGivenOutput(node_g, node_h, l1, l2, parent_out) : 0.0;
+    const int omp_threads = std::max(1, share_state_->num_threads);
+
+#pragma omp parallel for num_threads(omp_threads) schedule(dynamic, 1)
+    for (int fi = 0; fi < num_eval; ++fi) {
+      const int f = eval_feats[static_cast<size_t>(fi)];
+      const BinMapper* bm = train_data_->FeatureBinMapper(f);
+      const int B = bm->num_bin();
+      const MissingType mt = bm->missing_type();
+      const int skip_bin = (mt == MissingType::None)
+                               ? -1
+                               : ((mt == MissingType::NaN) ? (B - 1) : static_cast<int>(bm->GetDefaultBin()));
+      const int num_sweeps = (mt == MissingType::None) ? 1 : 2;
+      // Evaluate up to B - 2 for all missing types (including NaN-only splits on default_left == 0).
+      const int last_bin = B - 2;
+      if (last_bin < 0) continue;
+
+      const int real_f = train_data_->RealFeatureIndex(f);
+      int8_t mono = 0;
+      if (real_f >= 0 && real_f < static_cast<int>(config_->monotone_constraints.size())) {
+        mono = config_->monotone_constraints[static_cast<size_t>(real_f)];
+      }
+
+      const size_t cells = static_cast<size_t>(B) * static_cast<size_t>(num_buckets);
+      std::vector<double> hg(cells, 0.0);
+      std::vector<double> hh(cells, 0.0);
+      std::vector<data_size_t> hc(cells, 0);
+
+      std::unique_ptr<BinIterator> iter(train_data_->FeatureIterator(f));
+      iter->Reset(0);
+      for (data_size_t i = 0; i < cnt; ++i) {
+        const data_size_t row = rows[i];
+        const uint32_t bin = iter->Get(row);
+        const int era = static_cast<int>(era_bucket[static_cast<size_t>(row)]);
+        const size_t cell = static_cast<size_t>(bin) * static_cast<size_t>(num_buckets) + static_cast<size_t>(era);
+        hg[cell] += static_cast<double>(gradients_[row]);
+        hh[cell] += static_cast<double>(hessians_[row]);
+        hc[cell] += 1;
+      }
+
+      std::vector<double> tot_g(static_cast<size_t>(num_buckets), 0.0);
+      std::vector<double> tot_h(static_cast<size_t>(num_buckets), 0.0);
+      std::vector<data_size_t> tot_c(static_cast<size_t>(num_buckets), 0);
+      for (int b = 0; b < B; ++b) {
+        const size_t base = static_cast<size_t>(b) * static_cast<size_t>(num_buckets);
+        for (int e = 0; e < num_buckets; ++e) {
+          tot_g[static_cast<size_t>(e)] += hg[base + static_cast<size_t>(e)];
+          tot_h[static_cast<size_t>(e)] += hh[base + static_cast<size_t>(e)];
+          tot_c[static_cast<size_t>(e)] += hc[base + static_cast<size_t>(e)];
+        }
+      }
+      std::vector<double> era_parent_gain(static_cast<size_t>(num_buckets), 0.0);
+      for (int e = 0; e < num_buckets; ++e) {
+        era_parent_gain[static_cast<size_t>(e)] = EraLeafGain(
+            tot_g[static_cast<size_t>(e)], tot_h[static_cast<size_t>(e)], tot_c[static_cast<size_t>(e)],
+            parent_out, l1, l2, max_delta, ps);
+      }
+
+      std::vector<double> lg(static_cast<size_t>(num_buckets), 0.0);
+      std::vector<double> lh(static_cast<size_t>(num_buckets), 0.0);
+      std::vector<data_size_t> lc(static_cast<size_t>(num_buckets), 0);
+      std::vector<double> egain_norm(static_cast<size_t>(num_buckets), 0.0);
+      std::vector<uint8_t> era_act(static_cast<size_t>(num_buckets), 0u);
+      EraSplitCandidate best;
+
+      for (int sweep = 0; sweep < num_sweeps; ++sweep) {
+        const int8_t default_left = (sweep == 0) ? 1 : 0;
+        std::fill(lg.begin(), lg.end(), 0.0);
+        std::fill(lh.begin(), lh.end(), 0.0);
+        std::fill(lc.begin(), lc.end(), 0);
+        if (default_left != 0 && skip_bin >= 0 && skip_bin < B) {
+          const size_t base = static_cast<size_t>(skip_bin) * static_cast<size_t>(num_buckets);
+          for (int e = 0; e < num_buckets; ++e) {
+            lg[static_cast<size_t>(e)] = hg[base + static_cast<size_t>(e)];
+            lh[static_cast<size_t>(e)] = hh[base + static_cast<size_t>(e)];
+            lc[static_cast<size_t>(e)] = hc[base + static_cast<size_t>(e)];
+          }
+        }
+
+        for (int b = 0; b <= last_bin; ++b) {
+          if (b != skip_bin) {
+            const size_t base = static_cast<size_t>(b) * static_cast<size_t>(num_buckets);
+            for (int e = 0; e < num_buckets; ++e) {
+              lg[static_cast<size_t>(e)] += hg[base + static_cast<size_t>(e)];
+              lh[static_cast<size_t>(e)] += hh[base + static_cast<size_t>(e)];
+              lc[static_cast<size_t>(e)] += hc[base + static_cast<size_t>(e)];
+            }
+          }
+          double pool_lg = 0.0;
+          double pool_lh = 0.0;
+          data_size_t pool_lc = 0;
+          for (int e = 0; e < num_buckets; ++e) {
+            pool_lg += lg[static_cast<size_t>(e)];
+            pool_lh += lh[static_cast<size_t>(e)];
+            pool_lc += lc[static_cast<size_t>(e)];
+          }
+          const double pool_rg = node_g - pool_lg;
+          const double pool_rh = node_h - pool_lh;
+          const data_size_t pool_rc = node_c - pool_lc;
+          if (pool_lc < min_data_in_leaf || pool_rc < min_data_in_leaf ||
+              pool_lh < min_sum_hess || pool_rh < min_sum_hess) {
+            continue;
+          }
+          double lout = EraLeafOutput(pool_lg, pool_lh, pool_lc, parent_out, l1, l2, max_delta, ps);
+          double rout = EraLeafOutput(pool_rg, pool_rh, pool_rc, parent_out, l1, l2, max_delta, ps);
+          if (has_monotone) {
+            lout = std::min(std::max(lout, leaf_cmin), leaf_cmax);
+            rout = std::min(std::max(rout, leaf_cmin), leaf_cmax);
+          }
+          if ((mono > 0 && lout > rout) || (mono < 0 && lout < rout)) {
+            continue;
+          }
+          const double lgain = has_monotone
+                                   ? EraLeafGainGivenOutput(pool_lg, pool_lh, l1, l2, lout)
+                                   : EraLeafGain(pool_lg, pool_lh, pool_lc, parent_out, l1, l2, max_delta, ps);
+          const double rgain = has_monotone
+                                   ? EraLeafGainGivenOutput(pool_rg, pool_rh, l1, l2, rout)
+                                   : EraLeafGain(pool_rg, pool_rh, pool_rc, parent_out, l1, l2, max_delta, ps);
+          const double pool_gain = lgain + rgain - node_gain;
+          if (!(pool_gain > min_gain) || !(pool_gain > 0.0)) {
+            continue;
+          }
+
+          int act_cnt = 0;
+          double sum_gnorm = 0.0;
+          int sum_dir = 0;
+          for (int e = 0; e < num_buckets; ++e) {
+            const size_t eu = static_cast<size_t>(e);
+            const double erg = tot_g[eu] - lg[eu];
+            const double erh = tot_h[eu] - lh[eu];
+            const data_size_t erc = tot_c[eu] - lc[eu];
+            if (lc[eu] > 0 && erc > 0 &&
+                (lh[eu] > static_cast<double>(kEpsilon)) &&
+                (erh > static_cast<double>(kEpsilon))) {
+              era_act[eu] = 1u;
+              const double elout = EraLeafOutput(lg[eu], lh[eu], lc[eu], parent_out, l1, l2, max_delta, ps);
+              const double erout = EraLeafOutput(erg, erh, erc, parent_out, l1, l2, max_delta, ps);
+              const double elgain = EraLeafGain(lg[eu], lh[eu], lc[eu], parent_out, l1, l2, max_delta, ps);
+              const double ergain = EraLeafGain(erg, erh, erc, parent_out, l1, l2, max_delta, ps);
+              const double egain = std::max(0.0, elgain + ergain - era_parent_gain[eu]);
+              const double gn = egain / std::max(tot_h[eu], static_cast<double>(kEpsilon));
+              egain_norm[eu] = gn;
+              sum_gnorm += gn;
+              if (elout > erout + 1e-12) {
+                sum_dir += 1;
+              } else if (elout < erout - 1e-12) {
+                sum_dir -= 1;
+              }
+              ++act_cnt;
+            } else {
+              era_act[eu] = 0u;
+              egain_norm[eu] = 0.0;
+            }
+          }
+          if (act_cnt < req_min_eras) {
+            continue;
+          }
+
+          const double mean_gnorm = sum_gnorm / static_cast<double>(act_cnt);
+          const double mean_era_gain = mean_gnorm * node_h;
+          double primary_score = -std::numeric_limits<double>::infinity();
+          double secondary_score = -std::numeric_limits<double>::infinity();
+          bool score_ok = true;
+
+          if (mode == EraSplitMode::kMean) {
+            primary_score = mean_era_gain;
+            secondary_score = pool_gain;
+          } else if (mode == EraSplitMode::kBoltzmann) {
+            if (mean_gnorm > 0.0) {
+              const double scale = mean_gnorm;
+              double max_u = -std::numeric_limits<double>::infinity();
+              for (int e = 0; e < num_buckets; ++e) {
+                if (era_act[static_cast<size_t>(e)]) {
+                  const double u = config_->era_split_beta * (egain_norm[static_cast<size_t>(e)] / scale);
+                  if (u > max_u) max_u = u;
+                }
+              }
+              double sum_w = 0.0;
+              double sum_wg = 0.0;
+              for (int e = 0; e < num_buckets; ++e) {
+                if (era_act[static_cast<size_t>(e)]) {
+                  const double u = config_->era_split_beta * (egain_norm[static_cast<size_t>(e)] / scale);
+                  const double w = std::exp(u - max_u);
+                  sum_w += w;
+                  sum_wg += w * egain_norm[static_cast<size_t>(e)];
+                }
+              }
+              primary_score = (sum_w > 0.0) ? ((sum_wg / sum_w) * node_h) : mean_era_gain;
+            } else {
+              primary_score = 0.0;
+            }
+            secondary_score = pool_gain;
+          } else {
+            const int pool_dir = (lout > rout + 1e-12) ? 1 : ((lout < rout - 1e-12) ? -1 : 0);
+            if (pool_dir == 0 || pool_dir * sum_dir <= 0) {
+              score_ok = false;
+            } else {
+              const double agreement = std::fabs(static_cast<double>(sum_dir)) / static_cast<double>(act_cnt);
+              if (mode == EraSplitMode::kDirectional) {
+                primary_score = agreement;
+                secondary_score = mean_era_gain;
+              } else {
+                primary_score = mean_era_gain * std::pow(agreement, config_->era_split_directional_power);
+                secondary_score = agreement;
+              }
+            }
+          }
+
+          if (score_ok && std::isfinite(primary_score)) {
+            EraSplitCandidate cand;
+            cand.primary_score = primary_score;
+            cand.secondary_score = secondary_score;
+            cand.pooled_gain = pool_gain - min_gain;
+            cand.left_g = pool_lg;
+            cand.left_h = pool_lh;
+            cand.right_g = pool_rg;
+            cand.right_h = pool_rh;
+            cand.left_out = lout;
+            cand.right_out = rout;
+            cand.left_count = pool_lc;
+            cand.right_count = pool_rc;
+            cand.inner_feature = f;
+            cand.threshold_bin = static_cast<uint32_t>(b);
+            cand.default_left = default_left;
+            cand.valid = 1;
+            if (EraSplitIsBetter(cand, best)) {
+              best = cand;
+            }
+          }
+        }
+      }
+      feat_cands[static_cast<size_t>(fi)] = best;
+    }
+
+    EraSplitCandidate best;
+    for (int fi = 0; fi < num_eval; ++fi) {
+      if (EraSplitIsBetter(feat_cands[static_cast<size_t>(fi)], best)) {
+        best = feat_cands[static_cast<size_t>(fi)];
+      }
+    }
+    lf.best = best;
+  };
+
+  eval_leaf(0);
+
+  for (int split_step = 0; split_step < max_leaves - 1; ++split_step) {
+    int best_leaf = -1;
+    EraSplitCandidate best_cand;
+    for (int l = 0; l < static_cast<int>(leaves.size()); ++l) {
+      if (!leaves[static_cast<size_t>(l)].evaluated) continue;
+      if (EraSplitIsBetter(leaves[static_cast<size_t>(l)].best, best_cand)) {
+        best_cand = leaves[static_cast<size_t>(l)].best;
+        best_leaf = l;
+      }
+    }
+    if (best_leaf < 0 || !best_cand.valid) {
+      break;
+    }
+
+    const CpuEraLeaf cur = leaves[static_cast<size_t>(best_leaf)];
+    const int inner_f = best_cand.inner_feature;
+    const int real_f = train_data_->RealFeatureIndex(inner_f);
+    const double real_thresh = train_data_->RealThreshold(inner_f, best_cand.threshold_bin);
+    const MissingType mt = train_data_->FeatureBinMapper(inner_f)->missing_type();
+    const int right_leaf = tree->Split(
+        best_leaf, inner_f, real_f, best_cand.threshold_bin, real_thresh,
+        best_cand.left_out, best_cand.right_out,
+        best_cand.left_count, best_cand.right_count,
+        best_cand.left_h, best_cand.right_h,
+        static_cast<float>(best_cand.pooled_gain), mt, best_cand.default_left != 0);
+    const uint32_t thresh_bin = best_cand.threshold_bin;
+    data_partition_->Split(best_leaf, train_data_, inner_f, &thresh_bin, 1,
+                           best_cand.default_left != 0, right_leaf);
+
+    int8_t win_mono = 0;
+    if (real_f >= 0 && real_f < static_cast<int>(config_->monotone_constraints.size())) {
+      win_mono = config_->monotone_constraints[static_cast<size_t>(real_f)];
+    }
+    double left_cmin = cur.constraint_min;
+    double left_cmax = cur.constraint_max;
+    double right_cmin = cur.constraint_min;
+    double right_cmax = cur.constraint_max;
+    if (win_mono > 0) {
+      const double mid = 0.5 * (best_cand.left_out + best_cand.right_out);
+      left_cmax = std::min(left_cmax, mid);
+      right_cmin = std::max(right_cmin, mid);
+    } else if (win_mono < 0) {
+      const double mid = 0.5 * (best_cand.left_out + best_cand.right_out);
+      left_cmin = std::max(left_cmin, mid);
+      right_cmax = std::min(right_cmax, mid);
+    }
+
+    const data_size_t lc = data_partition_->leaf_count(best_leaf);
+    const data_size_t rc = data_partition_->leaf_count(right_leaf);
+    leaves[static_cast<size_t>(best_leaf)] = CpuEraLeaf{
+        cur.depth + 1, best_cand.left_g, best_cand.left_h, lc, best_cand.left_out,
+        left_cmin, left_cmax, false, EraSplitCandidate{}};
+    leaves.push_back(CpuEraLeaf{
+        cur.depth + 1, best_cand.right_g, best_cand.right_h, rc, best_cand.right_out,
+        right_cmin, right_cmax, false, EraSplitCandidate{}});
 
     if (static_cast<int>(leaves.size()) < max_leaves) {
       eval_leaf(best_leaf);

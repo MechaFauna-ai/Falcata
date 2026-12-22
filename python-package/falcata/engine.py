@@ -1709,6 +1709,9 @@ def _try_batched_cuda_cv(
                 _reject("forcedsplits_filename is not supported")
         if str(canon_params.get("tree_mode", "scalar")).strip().lower() == "vector_leaf":
             _reject("tree_mode='vector_leaf' is not supported in batched CUDA CV")
+        era_mode = str(canon_params.get("era_split_mode", "none")).strip().lower()
+        if era_mode not in ("none", "off", "false", ""):
+            _reject(f"era_split_mode='{era_mode}' is not supported in batched CUDA CV")
 
         obj_raw = canon_params.get("objective")
         obj = "regression" if obj_raw is None else str(obj_raw).lower()

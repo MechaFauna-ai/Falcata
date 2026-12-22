@@ -868,6 +868,7 @@ set(
       src/treelearner/cuda/cuda_leaf_splits.cpp
       src/treelearner/cuda/cuda_oblivious_tree.cu
       src/treelearner/cuda/cuda_sparse_oblique.cu
+      src/treelearner/cuda/cuda_era_tree.cu
       src/treelearner/cuda/cuda_single_gpu_tree_learner.cpp
       src/treelearner/cuda/cuda_best_split_finder_vector.cu
       src/treelearner/cuda/cuda_best_split_finder_warp_fp64.cu
@@ -1424,6 +1425,7 @@ if(BUILD_CPP_TEST)
         tests/cpp_tests/test_cuda_pack_radix32.cu
         tests/cpp_tests/test_cuda_pred_early_stop.cpp
         tests/cpp_tests/test_cuda_vector_leaf_sketchboost.cpp
+        tests/cpp_tests/test_cuda_era_splitting.cpp
     )
     set_target_properties(
       testfalcata

@@ -54,6 +54,7 @@ const std::unordered_map<std::string, std::string>& Config::alias_table() {
   {"tree_type", "tree_learner"},
   {"tree_learner_type", "tree_learner"},
   {"sketch_dim", "sketch_outputs"},
+  {"era_splitting", "era_split_mode"},
   {"growing_strategy", "tree_growth"},
   {"num_thread", "num_threads"},
   {"nthread", "num_threads"},
@@ -211,6 +212,11 @@ const std::unordered_set<std::string>& Config::parameter_set() {
   "tree_mode",
   "sketch_method",
   "sketch_outputs",
+  "era_split_mode",
+  "era_split_beta",
+  "era_split_directional_power",
+  "era_split_buckets",
+  "era_split_min_eras",
   "tree_growth",
   "split_axis",
   "sparse_oblique_num_projections_exponent",
@@ -412,6 +418,20 @@ void Config::GetMembersFromString(const std::unordered_map<std::string, std::str
 
   GetInt(params, "sketch_outputs", &sketch_outputs);
   CHECK_GE(sketch_outputs, 0);
+
+  GetString(params, "era_split_mode", &era_split_mode);
+
+  GetDouble(params, "era_split_beta", &era_split_beta);
+
+  GetDouble(params, "era_split_directional_power", &era_split_directional_power);
+  CHECK_GE(era_split_directional_power, 0.0);
+
+  GetInt(params, "era_split_buckets", &era_split_buckets);
+  CHECK_GE(era_split_buckets, 0);
+  CHECK_LE(era_split_buckets, 256);
+
+  GetInt(params, "era_split_min_eras", &era_split_min_eras);
+  CHECK_GE(era_split_min_eras, 1);
 
   GetString(params, "tree_growth", &tree_growth);
 
@@ -857,6 +877,11 @@ std::string Config::SaveMembersToString() const {
   str_buf << "[num_leaves: " << num_leaves << "]\n";
   str_buf << "[sketch_method: " << sketch_method << "]\n";
   str_buf << "[sketch_outputs: " << sketch_outputs << "]\n";
+  str_buf << "[era_split_mode: " << era_split_mode << "]\n";
+  str_buf << "[era_split_beta: " << era_split_beta << "]\n";
+  str_buf << "[era_split_directional_power: " << era_split_directional_power << "]\n";
+  str_buf << "[era_split_buckets: " << era_split_buckets << "]\n";
+  str_buf << "[era_split_min_eras: " << era_split_min_eras << "]\n";
   str_buf << "[tree_growth: " << tree_growth << "]\n";
   str_buf << "[split_axis: " << split_axis << "]\n";
   str_buf << "[sparse_oblique_num_projections_exponent: " << sparse_oblique_num_projections_exponent << "]\n";
@@ -1027,6 +1052,11 @@ const std::unordered_map<std::string, std::vector<std::string>>& Config::paramet
     {"tree_mode", {}},
     {"sketch_method", {}},
     {"sketch_outputs", {"sketch_dim"}},
+    {"era_split_mode", {"era_splitting"}},
+    {"era_split_beta", {}},
+    {"era_split_directional_power", {}},
+    {"era_split_buckets", {}},
+    {"era_split_min_eras", {}},
     {"tree_growth", {"growing_strategy"}},
     {"split_axis", {}},
     {"sparse_oblique_num_projections_exponent", {}},
@@ -1217,6 +1247,11 @@ const std::unordered_map<std::string, std::string>& Config::ParameterTypes() {
     {"tree_mode", "string"},
     {"sketch_method", "string"},
     {"sketch_outputs", "int"},
+    {"era_split_mode", "string"},
+    {"era_split_beta", "double"},
+    {"era_split_directional_power", "double"},
+    {"era_split_buckets", "int"},
+    {"era_split_min_eras", "int"},
     {"tree_growth", "string"},
     {"split_axis", "string"},
     {"sparse_oblique_num_projections_exponent", "double"},

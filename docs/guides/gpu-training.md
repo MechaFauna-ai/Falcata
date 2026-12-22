@@ -103,6 +103,7 @@ Falcata 1.4.0 broadens GPU architecture tuning and expands GPU-native fast paths
 - **GPU EFB staged verification**: Verifies staged Exclusive Feature Bundling bundles directly on the GPU when CUDA is active.
 - **8-bit tail-aware binning (`tail_bin_fraction`)**: Dedicates a fraction (in `[0.0, 0.5]`, default `0.0`) of `max_bin` to finer quantization of the outer 2% tails of numerical features without increasing `max_bin` (helpful for imbalanced and long-tailed features).
 - **Gradient-batched boosting (`trees_per_gradient`)**: Set `trees_per_gradient=K` (`K > 1`, `boosting="gbdt"`) to grow $K$ randomized boosting trees on shared gradients/hessians using concurrent forest slots sharing bin matrix views (each tree shrinks by `min(learning_rate, 1 / K)`).
+- **GPU Era Splitting & Directional Era Splitting (`era_split_mode`)**: Pass `Dataset(..., era=eras)` with `era_split_mode="mean" | "boltzmann" | "directional" | "directional_gain"` to build per-era GPU histograms (zero `E`-fold atomic amplification, histogram subtraction for larger children) and select invariant splits across eras on Numerai/TabReD-style shifted datasets.
 - **GPU-native fast DART (`boosting="dart"`)**: Runs dropout boosting natively on CUDA with cached leaf-ID score updates, CUDA evaluation metrics, and batched ensemble support.
 
 ---
