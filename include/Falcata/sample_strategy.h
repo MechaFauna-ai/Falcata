@@ -171,16 +171,16 @@ class SampleStrategy {
   data_size_t num_data_;
   int num_tree_per_iteration_;
   std::unique_ptr<Dataset> tmp_subset_;
-  bool is_use_subset_;
+  bool is_use_subset_ = false;
   bool disable_subset_bagging_ = false;
-  bool balanced_bagging_;
+  bool balanced_bagging_ = false;
   const int bagging_rand_block_ = 1024;
   std::vector<Random> bagging_rands_;
   /*! \brief bagging_seed that bagging_rands_ was built from */
   int bagging_rands_seed_ = 0;
   ParallelPartitionRunner<data_size_t, false> bagging_runner_;
   /*! \brief whether need to resize the gradient vectors */
-  bool need_resize_gradients_;
+  bool need_resize_gradients_ = false;
   /*! \brief unified uint8_t row_mult state */
   bool row_mult_active_ = false;
   bool row_mult_has_gt1_ = false;
