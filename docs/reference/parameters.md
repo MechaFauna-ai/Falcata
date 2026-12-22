@@ -539,6 +539,20 @@ default = `0.0`, type = double, constraints: `linear_lambda >= 0.0`
 
 - linear tree regularization, corresponds to the parameter `lambda` in Eq. 3 of [Gradient Boosting with Piece-Wise Linear Regression Trees](https://arxiv.org/abs/1802.05640)
 
+#### linear_split_gain
+
+default = `false`, type = bool
+
+- used only when `linear_tree=true`
+- if `true`, selects tree splits using split-time piecewise-linear residual gain of child ridge-regression models ([GBDT-PL](https://arxiv.org/abs/1802.05640)) instead of piecewise-constant split gain, targeting smooth continuous functions
+
+#### linear_pl_max_features
+
+default = `5`, type = int, constraints: `1 <= linear_pl_max_features <= 12`
+
+- used only when `linear_split_gain=true`
+- maximum number of distinct numerical features (path ancestors plus candidate split feature) included in the split-time linear basis when scoring candidate splits
+
 #### min_gain_to_split
 
 default = `0.0`, type = double, aliases: `min_split_gain`, constraints: `min_gain_to_split >= 0.0`
@@ -973,16 +987,16 @@ default = `true`, type = bool
 default = `false`, type = bool, aliases: `linear_trees`
 
 - fit piecewise linear gradient boosting tree
-- tree splits are chosen in the usual way, but the model at each leaf is linear instead of constant
+- tree splits are chosen in the usual way unless `linear_split_gain=true`, and the model at each leaf is linear instead of constant
 - the linear model at each leaf includes all the numerical features in that leaf's branch
-- the first tree has constant leaf values
+- the first tree has constant leaf values when `linear_split_gain=false`; with `linear_split_gain=true` linear leaf models are fitted from tree 0 onward
 - categorical features are used for splits as normal but are not used in the linear models
 - missing values should not be encoded as `0`. Use `np.nan` for Python, `NA` for the CLI, and `NA`, `NA_real_`, or `NA_integer_` for R
 - it is recommended to rescale data before training so that features have similar mean and standard deviation
 - **Note**: works only with `cpu` and `cuda` device type and `serial` tree learner
 - **Note**: `regression_l1` objective is not supported with linear tree boosting
 - **Note**: setting `linear_tree=true` significantly increases the memory use of Falcata
-- **Note**: if you specify `monotone_constraints`, constraints will be enforced when choosing the split points, but not when fitting the linear models on leaves
+- **Note**: if you specify `monotone_constraints`, constraints will be enforced when choosing the split points (when `linear_split_gain=false`), but not when fitting the linear models on leaves; `linear_split_gain=true` rejects `monotone_constraints`
 
 #### max_bin
 

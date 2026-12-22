@@ -353,6 +353,10 @@ void Booster::ResetConfig(const char* parameters) {
   if (param.count("quant_mode") == 0 && param.count("use_quantized_grad") == 0 && train_data_ != nullptr) {
     param["quant_mode"] = config_.quant_mode;
   }
+  // Carry linear_tree so resetting linear_split_gain=true on an existing linear_tree=true booster validates cleanly.
+  if (param.count("linear_tree") == 0 && train_data_ != nullptr && config_.linear_tree) {
+    param["linear_tree"] = "true";
+  }
   Config new_config;
   new_config.Set(param);
   if (train_data_ == nullptr && !new_config.forcedsplits_filename.empty()) {

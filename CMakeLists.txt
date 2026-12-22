@@ -797,6 +797,7 @@ set(
       src/treelearner/gradient_discretizer.cpp
       src/treelearner/linear_leaf_solver.cpp
       src/treelearner/linear_tree_learner.cpp
+      src/treelearner/piecewise_linear_tree.cpp
       src/treelearner/serial_tree_learner.cpp
       src/treelearner/tree_learner.cpp
       src/treelearner/voting_parallel_tree_learner.cpp
@@ -887,6 +888,7 @@ set(
       src/treelearner/cuda/cuda_oblivious_tree.cu
       src/treelearner/cuda/cuda_sparse_oblique.cu
       src/treelearner/cuda/cuda_era_tree.cu
+      src/treelearner/cuda/cuda_piecewise_linear_tree.cu
       src/treelearner/cuda/cuda_pgbm_leaf_var.cu
       src/treelearner/cuda/cuda_single_gpu_tree_learner.cpp
       src/treelearner/cuda/cuda_best_split_finder_vector.cu
@@ -1468,6 +1470,7 @@ if(BUILD_CPP_TEST)
         tests/cpp_tests/test_cuda_oblique_adaptive_mhld.cpp
         tests/cpp_tests/test_cuda_catset_forest.cpp
         tests/cpp_tests/test_cuda_era_objectives.cpp
+        tests/cpp_tests/test_cuda_piecewise_linear_tree.cpp
     )
     set_target_properties(
       testfalcata

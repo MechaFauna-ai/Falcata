@@ -1307,6 +1307,53 @@ void Config::CheckParamConflict(const std::unordered_map<std::string, std::strin
                  aft_loss_distribution_scale);
     }
   }
+  if (linear_split_gain) {
+    if (!linear_tree) {
+      Log::Fatal("linear_split_gain=true requires linear_tree=true.");
+    }
+    if (num_gpu > 1 || num_machines > 1) {
+      Log::Fatal("linear_split_gain=true currently requires single-machine single-GPU or CPU training.");
+    }
+    if (!forcedsplits_filename.empty()) {
+      Log::Fatal("linear_split_gain=true does not support forcedsplits_filename.");
+    }
+    if (!monotone_constraints.empty()) {
+      Log::Fatal("linear_split_gain=true does not support monotone_constraints.");
+    }
+    if (!interaction_constraints.empty()) {
+      Log::Fatal("linear_split_gain=true does not support interaction_constraints.");
+    }
+    if (honest) {
+      Log::Fatal("linear_split_gain=true does not support honest=true.");
+    }
+    if (trees_per_gradient > 1) {
+      Log::Fatal("linear_split_gain=true does not support trees_per_gradient > 1 (got %d).", trees_per_gradient);
+    }
+    if (lambda_l1 > 0.0) {
+      Log::Fatal("linear_split_gain=true does not support lambda_l1 > 0 (got %g).", lambda_l1);
+    }
+    if (path_smooth > 0.0) {
+      Log::Fatal("linear_split_gain=true does not support path_smooth > 0 (got %g).", path_smooth);
+    }
+    if (extra_trees) {
+      Log::Fatal("linear_split_gain=true does not support extra_trees=true.");
+    }
+    if (cegb_penalty_split > 0.0 ||
+        !cegb_penalty_feature_lazy.empty() || !cegb_penalty_feature_coupled.empty()) {
+      Log::Fatal("linear_split_gain=true does not support CEGB feature/split penalties.");
+    }
+    if (!feature_contri.empty()) {
+      Log::Fatal("linear_split_gain=true does not support feature_contri.");
+    }
+    if (missing_value_policy != std::string("default_direction")) {
+      Log::Fatal("linear_split_gain=true does not support missing_value_policy=%s.",
+                 missing_value_policy.c_str());
+    }
+    if (device_type == std::string("cuda") && data_sample_strategy == std::string("goss")) {
+      Log::Fatal("linear_split_gain=true on CUDA does not support data_sample_strategy=goss; "
+                 "use bagging or device_type=cpu.");
+    }
+  }
   // linear tree learner must be serial type and run on CPU or CUDA device
   if (linear_tree) {
     if (device_type != std::string("cpu") && device_type != std::string("cuda")) {

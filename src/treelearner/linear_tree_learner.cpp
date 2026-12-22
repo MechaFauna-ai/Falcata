@@ -106,6 +106,9 @@ void LinearTreeLearner<TREE_LEARNER_TYPE>::ResetConfig(const Config* config) {
 
 template <typename TREE_LEARNER_TYPE>
 void LinearTreeLearner<TREE_LEARNER_TYPE>::ResetTrainingData(const Dataset* train_data, bool is_constant_hessian) {
+  if (pl_trainer_ != nullptr) {
+    pl_trainer_->InvalidateCache();
+  }
   TREE_LEARNER_TYPE::ResetTrainingData(train_data, is_constant_hessian);
   // Row counts and missing-value flags belong to the current raw dataset.
   InitLinear(train_data, this->config_->num_leaves);
@@ -174,34 +177,48 @@ Tree* LinearTreeLearner<TREE_LEARNER_TYPE>::Train(const score_t* gradients, cons
   // only root leaf can be splitted on first time
   int right_leaf = -1;
 
-  int init_splits = this->ForceSplits(tree_ptr, &left_leaf, &right_leaf, &cur_depth);
+  if (this->config_->linear_split_gain) {
+    if (pl_trainer_ == nullptr) {
+      pl_trainer_.reset(new PiecewiseLinearTreeCPU());
+    }
+    pl_trainer_->Train(this->train_data_, this->config_, &this->col_sampler_,
+                       this->gradients_, this->hessians_,
+                       /*is_constant_hessian=*/(this->hessians_ == nullptr),
+                       this->data_partition_.get(), tree_ptr);
+    cur_depth = 0;
+    for (int i = 0; i < tree->num_leaves(); ++i) {
+      cur_depth = std::max(cur_depth, tree->leaf_depth(i));
+    }
+  } else {
+    int init_splits = this->ForceSplits(tree_ptr, &left_leaf, &right_leaf, &cur_depth);
 
-  for (int split = init_splits; split < this->config_->num_leaves - 1; ++split) {
-    // some initial works before finding best split
-    if (this->BeforeFindBestSplit(tree_ptr, left_leaf, right_leaf)) {
-      // find best threshold for every feature
-      this->FindBestSplits(tree_ptr);
-    }
-    bool did_split = false;
-    while (true) {
-      int best_leaf = static_cast<int>(ArrayArgs<SplitInfo>::ArgMax(this->best_split_per_leaf_));
-      const SplitInfo& best_leaf_SplitInfo = this->best_split_per_leaf_[best_leaf];
-      // !(gain > 0): a NaN gain (from non-finite gradients) is not a positive gain either; SplitInfo ranks it as
-      // kMinScore, so it can still win ArgMax over a leaf without any split candidate
-      if (!(best_leaf_SplitInfo.gain > 0.0)) {
-        Log::Warning("No further splits with positive gain, best gain: %f", best_leaf_SplitInfo.gain);
+    for (int split = init_splits; split < this->config_->num_leaves - 1; ++split) {
+      // some initial works before finding best split
+      if (this->BeforeFindBestSplit(tree_ptr, left_leaf, right_leaf)) {
+        // find best threshold for every feature
+        this->FindBestSplits(tree_ptr);
+      }
+      bool did_split = false;
+      while (true) {
+        int best_leaf = static_cast<int>(ArrayArgs<SplitInfo>::ArgMax(this->best_split_per_leaf_));
+        const SplitInfo& best_leaf_SplitInfo = this->best_split_per_leaf_[best_leaf];
+        // !(gain > 0): a NaN gain (from non-finite gradients) is not a positive gain either; SplitInfo ranks it as
+        // kMinScore, so it can still win ArgMax over a leaf without any split candidate
+        if (!(best_leaf_SplitInfo.gain > 0.0)) {
+          Log::Warning("No further splits with positive gain, best gain: %f", best_leaf_SplitInfo.gain);
+          break;
+        }
+        if (this->Split(tree_ptr, best_leaf, &left_leaf, &right_leaf)) {
+          did_split = true;
+          break;
+        }
+        this->best_split_per_leaf_[best_leaf].gain = kMinScore;
+      }
+      if (!did_split) {
         break;
       }
-      if (this->Split(tree_ptr, best_leaf, &left_leaf, &right_leaf)) {
-        did_split = true;
-        break;
-      }
-      this->best_split_per_leaf_[best_leaf].gain = kMinScore;
+      cur_depth = std::max(cur_depth, tree->leaf_depth(left_leaf));
     }
-    if (!did_split) {
-      break;
-    }
-    cur_depth = std::max(cur_depth, tree->leaf_depth(left_leaf));
   }
 
   if (this->config_->post_prune_gamma > 0.0 && tree->num_leaves() > 1) {
@@ -229,10 +246,11 @@ Tree* LinearTreeLearner<TREE_LEARNER_TYPE>::Train(const score_t* gradients, cons
 
   GetLeafMap(tree_ptr);
 
+  const bool skip_first_linear = is_first_tree && !this->config_->linear_split_gain;
   if (has_nan) {
-    CalculateLinear<true>(tree_ptr, false, this->gradients_, this->hessians_, is_first_tree);
+    CalculateLinear<true>(tree_ptr, false, this->gradients_, this->hessians_, skip_first_linear);
   } else {
-    CalculateLinear<false>(tree_ptr, false, this->gradients_, this->hessians_, is_first_tree);
+    CalculateLinear<false>(tree_ptr, false, this->gradients_, this->hessians_, skip_first_linear);
   }
 
   Log::Debug("Trained a tree with leaves = %d and depth = %d", tree->num_leaves(), cur_depth);

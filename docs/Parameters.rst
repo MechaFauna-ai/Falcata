@@ -635,6 +635,18 @@ Learning Control Parameters
 
    -  linear tree regularization, corresponds to the parameter ``lambda`` in Eq. 3 of `Gradient Boosting with Piece-Wise Linear Regression Trees <https://arxiv.org/abs/1802.05640>`__
 
+-  ``linear_split_gain`` :raw-html:`<a id="linear_split_gain" title="Permalink to this parameter" href="#linear_split_gain">&#x1F517;&#xFE0E;</a>`, default = ``false``, type = bool
+
+   -  used only when ``linear_tree=true``
+
+   -  if ``true``, selects tree splits using split-time piecewise-linear residual gain of child ridge-regression models (`GBDT-PL <https://arxiv.org/abs/1802.05640>`__) instead of piecewise-constant split gain, targeting smooth continuous functions
+
+-  ``linear_pl_max_features`` :raw-html:`<a id="linear_pl_max_features" title="Permalink to this parameter" href="#linear_pl_max_features">&#x1F517;&#xFE0E;</a>`, default = ``5``, type = int, constraints: ``1 <= linear_pl_max_features <= 12``
+
+   -  used only when ``linear_split_gain=true``
+
+   -  maximum number of distinct numerical features (path ancestors plus candidate split feature) included in the split-time linear basis when scoring candidate splits
+
 -  ``min_gain_to_split`` :raw-html:`<a id="min_gain_to_split" title="Permalink to this parameter" href="#min_gain_to_split">&#x1F517;&#xFE0E;</a>`, default = ``0.0``, type = double, aliases: ``min_split_gain``, constraints: ``min_gain_to_split >= 0.0``
 
    -  the minimal gain to perform split
@@ -1047,11 +1059,11 @@ Dataset Parameters
 
    -  fit piecewise linear gradient boosting tree
 
-   -  tree splits are chosen in the usual way, but the model at each leaf is linear instead of constant
+   -  tree splits are chosen in the usual way unless ``linear_split_gain=true``, and the model at each leaf is linear instead of constant
 
    -  the linear model at each leaf includes all the numerical features in that leaf's branch
 
-   -  the first tree has constant leaf values
+   -  the first tree has constant leaf values when ``linear_split_gain=false``; with ``linear_split_gain=true`` linear leaf models are fitted from tree 0 onward
 
    -  categorical features are used for splits as normal but are not used in the linear models
 
@@ -1065,7 +1077,7 @@ Dataset Parameters
 
    -  **Note**: setting ``linear_tree=true`` significantly increases the memory use of Falcata
 
-   -  **Note**: if you specify ``monotone_constraints``, constraints will be enforced when choosing the split points, but not when fitting the linear models on leaves
+   -  **Note**: if you specify ``monotone_constraints``, constraints will be enforced when choosing the split points (when ``linear_split_gain=false``), but not when fitting the linear models on leaves; ``linear_split_gain=true`` rejects ``monotone_constraints``
 
 -  ``max_bin`` :raw-html:`<a id="max_bin" title="Permalink to this parameter" href="#max_bin">&#x1F517;&#xFE0E;</a>`, default = ``255``, type = int, aliases: ``max_bins``, constraints: ``max_bin > 1``
 
