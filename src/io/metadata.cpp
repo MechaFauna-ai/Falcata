@@ -239,8 +239,10 @@ void Metadata::Init(data_size_t num_data, int32_t has_weights, int32_t has_init_
 
 void Metadata::Init(const Metadata& fullset, const data_size_t* used_indices, data_size_t num_used_indices) {
   num_data_ = num_used_indices;
-  has_non_finite_label_ = fullset.has_non_finite_label_;
-  has_non_finite_weight_ = fullset.has_non_finite_weight_;
+  has_non_finite_label_.store(fullset.has_non_finite_label_.load(std::memory_order_relaxed),
+                              std::memory_order_relaxed);
+  has_non_finite_weight_.store(fullset.has_non_finite_weight_.load(std::memory_order_relaxed),
+                               std::memory_order_relaxed);
 
   size_t num_label_targets = 1;
   if (fullset.num_data_ > 0 && fullset.label_.size() > static_cast<size_t>(fullset.num_data_) &&
@@ -1099,7 +1101,7 @@ void Metadata::LoadWeights() {
   weights_ = std::vector<label_t>(num_weights_);
   // Atof throws on a bad token; an exception escaping the OpenMP region
   // would call std::terminate
-  has_non_finite_weight_ = 0;
+  has_non_finite_weight_.store(0, std::memory_order_relaxed);
   OMP_INIT_EX();
   #pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(static)
   for (data_size_t i = 0; i < num_weights_; ++i) {
@@ -1108,8 +1110,7 @@ void Metadata::LoadWeights() {
     Common::Atof(reader.Lines()[i].c_str(), &tmp_weight);
     const label_t w = static_cast<label_t>(tmp_weight);
     if (!std::isfinite(tmp_weight) || !std::isfinite(static_cast<double>(w))) {
-      #pragma omp atomic write
-      has_non_finite_weight_ = 1;
+      has_non_finite_weight_.store(1, std::memory_order_relaxed);
     }
     weights_[i] = Common::AvoidInf(w);
     OMP_LOOP_EX_END();

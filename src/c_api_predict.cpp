@@ -4726,19 +4726,19 @@ void Booster::DistributionalIntervals(const double* params, int64_t nrow, int32_
   if (params == nullptr || out_point == nullptr || out_lower == nullptr || out_upper == nullptr) {
     Log::Fatal("FLC_BoosterDistributionalIntervals: params and output buffers must be non-null when nrow > 0.");
   }
-  int bad_row = -1;
+  std::atomic<int64_t> bad_row{-1};
   #pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(static) if (nrow >= 512)
   for (int64_t i = 0; i < nrow; ++i) {
     const double* row = params + i * static_cast<int64_t>(ncol);
     if (!DistPredictIntervalRow(native_family, row, alpha, &out_point[i], &out_lower[i], &out_upper[i])) {
-      #pragma omp atomic write
-      bad_row = static_cast<int>(i);
+      bad_row.store(i, std::memory_order_relaxed);
     }
   }
-  if (bad_row >= 0) {
-    Log::Fatal("FLC_BoosterDistributionalIntervals: invalid or non-finite %s parameters at row %d "
-               "(scale must be > 0, df must be > 2 for student_t).",
-               DistFamilyToString(native_family), bad_row);
+  const int64_t bad_idx = bad_row.load(std::memory_order_relaxed);
+  if (bad_idx >= 0) {
+    Log::Fatal("FLC_BoosterDistributionalIntervals: invalid or non-finite %s parameters at row %" PRId64
+               " (scale must be > 0, df must be > 2 for student_t).",
+               DistFamilyToString(native_family), bad_idx);
   }
 }
 

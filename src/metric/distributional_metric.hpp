@@ -9,6 +9,7 @@
 #include <Falcata/utils/common.h>
 #include <Falcata/utils/threading.h>
 
+#include <atomic>
 #include <cmath>
 #include <limits>
 #include <string>
@@ -94,7 +95,7 @@ class DistributionalMetric : public Metric {
     }
     const size_t n = static_cast<size_t>(num_data_);
     const int k = num_params_;
-    int any_non_finite = 0;
+    std::atomic<int> any_non_finite{0};
     double sum_loss = Threading::ParallelSum<data_size_t>(
         num_data_, deterministic_, [this, score, n, k, &any_non_finite](data_size_t i) {
           const double w = (weights_ != nullptr) ? static_cast<double>(weights_[i]) : 1.0;
@@ -111,13 +112,12 @@ class DistributionalMetric : public Metric {
                                   : DistNLLPointwise(family_, y, raw);
           const double wl = w * loss;
           if (!std::isfinite(wl)) {
-            #pragma omp atomic write
-            any_non_finite = 1;
+            any_non_finite.store(1, std::memory_order_relaxed);
             return 0.0;
           }
           return wl;
         });
-    if (any_non_finite != 0 || !std::isfinite(sum_loss)) {
+    if (any_non_finite.load(std::memory_order_relaxed) != 0 || !std::isfinite(sum_loss)) {
       return std::vector<double>(1, std::numeric_limits<double>::quiet_NaN());
     }
     return std::vector<double>(1, sum_loss / sum_weights_);
