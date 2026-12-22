@@ -8618,4 +8618,40 @@ FALCATA_C_EXPORT int FLC_CatSetForestLoadFromBuffer(const char* buffer,
                                                     int32_t gpu_device_id,
                                                     CatSetForestHandle* out_handle);
 
+/*!
+ * \brief Attach per-column string token vocabulary metadata to a CatSetForest handle for FLCS serialization.
+ *
+ * \param handle      CatSetForestHandle
+ * \param col_idx     Categorical-set column index in ``[0, num_set_features)``
+ * \param is_string   ``1`` if column uses string/object token mapping, ``0`` for integer token IDs
+ * \param tokens      Array of ``num_tokens`` NUL-terminated UTF-8 token strings (may be nullptr if ``num_tokens == 0``)
+ * \param num_tokens  Number of token strings (``<= vocab_size[col_idx]``)
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_CatSetForestSetVocab(CatSetForestHandle handle,
+                                              int32_t col_idx,
+                                              int32_t is_string,
+                                              const char* const* tokens,
+                                              int32_t num_tokens);
+
+/*!
+ * \brief Query per-column string token vocabulary metadata stored on a CatSetForest handle (NUL-separated).
+ *
+ * \param handle              CatSetForestHandle
+ * \param col_idx             Categorical-set column index in ``[0, num_set_features)``
+ * \param[out] out_is_string  Optional output flag (``1`` = string-mapped, ``0`` = integer IDs)
+ * \param[out] out_num_tokens Optional output number of stored token strings
+ * \param[out] buffer         Destination buffer for NUL-separated UTF-8 tokens (may be nullptr when ``buffer_len == 0``)
+ * \param buffer_len          Capacity of ``buffer`` in bytes (``0`` to query required size)
+ * \param[out] out_buffer_len Required or written byte length
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_CatSetForestGetVocab(CatSetForestHandle handle,
+                                              int32_t col_idx,
+                                              int32_t* out_is_string,
+                                              int32_t* out_num_tokens,
+                                              char* buffer,
+                                              int64_t buffer_len,
+                                              int64_t* out_buffer_len);
+
 #endif  /* FALCATA_INCLUDE_FALCATA_C_API_H_ */

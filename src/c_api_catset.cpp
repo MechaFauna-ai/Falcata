@@ -292,3 +292,80 @@ int FLC_CatSetForestLoadFromBuffer(const char* buffer,
   *out_handle = reinterpret_cast<CatSetForestHandle>(model.release());
   API_END();
 }
+
+int FLC_CatSetForestSetVocab(CatSetForestHandle handle,
+                             int32_t col_idx,
+                             int32_t is_string,
+                             const char* const* tokens,
+                             int32_t num_tokens) {
+  API_BEGIN();
+  auto* model = CheckCatSetHandle(handle, "FLC_CatSetForestSetVocab");
+  if (col_idx < 0 || col_idx >= model->num_set_features) {
+    Falcata::Log::Fatal("FLC_CatSetForestSetVocab: col_idx=%d out of [0, %d).",
+                        col_idx, model->num_set_features);
+  }
+  if (num_tokens < 0 || num_tokens > model->vocab_sizes[static_cast<size_t>(col_idx)]) {
+    Falcata::Log::Fatal("FLC_CatSetForestSetVocab: num_tokens=%d out of [0, %d].",
+                        num_tokens, model->vocab_sizes[static_cast<size_t>(col_idx)]);
+  }
+  if (num_tokens > 0 && tokens == nullptr) {
+    Falcata::Log::Fatal("FLC_CatSetForestSetVocab: tokens is null while num_tokens=%d.", num_tokens);
+  }
+  model->col_is_string.resize(static_cast<size_t>(model->num_set_features), 0u);
+  model->vocab_tokens.resize(static_cast<size_t>(model->num_set_features));
+  model->col_is_string[static_cast<size_t>(col_idx)] = (is_string != 0) ? 1u : 0u;
+  auto& dst = model->vocab_tokens[static_cast<size_t>(col_idx)];
+  dst.clear();
+  dst.reserve(static_cast<size_t>(num_tokens));
+  for (int32_t k = 0; k < num_tokens; ++k) {
+    if (tokens[k] == nullptr) {
+      Falcata::Log::Fatal("FLC_CatSetForestSetVocab: null token string at index %d.", k);
+    }
+    dst.emplace_back(tokens[k]);
+  }
+  API_END();
+}
+
+int FLC_CatSetForestGetVocab(CatSetForestHandle handle,
+                             int32_t col_idx,
+                             int32_t* out_is_string,
+                             int32_t* out_num_tokens,
+                             char* buffer,
+                             int64_t buffer_len,
+                             int64_t* out_buffer_len) {
+  API_BEGIN();
+  const auto* model = CheckCatSetHandle(handle, "FLC_CatSetForestGetVocab");
+  if (col_idx < 0 || col_idx >= model->num_set_features) {
+    Falcata::Log::Fatal("FLC_CatSetForestGetVocab: col_idx=%d out of [0, %d).",
+                        col_idx, model->num_set_features);
+  }
+  const int32_t is_str = (col_idx < static_cast<int32_t>(model->col_is_string.size()))
+                             ? static_cast<int32_t>(model->col_is_string[static_cast<size_t>(col_idx)])
+                             : 0;
+  const std::vector<std::string> empty_vec;
+  const auto& toks = (col_idx < static_cast<int32_t>(model->vocab_tokens.size()))
+                         ? model->vocab_tokens[static_cast<size_t>(col_idx)]
+                         : empty_vec;
+  if (out_is_string != nullptr) *out_is_string = is_str;
+  if (out_num_tokens != nullptr) *out_num_tokens = static_cast<int32_t>(toks.size());
+
+  int64_t needed = 0;
+  for (const auto& s : toks) needed += static_cast<int64_t>(s.size()) + 1;
+  if (out_buffer_len != nullptr) *out_buffer_len = needed;
+  if (buffer_len == 0 || needed == 0) {
+    return 0;
+  }
+  if (buffer == nullptr || buffer_len < needed) {
+    Falcata::Log::Fatal("FLC_CatSetForestGetVocab: buffer too small (%" PRId64 " < %" PRId64 ").",
+                        buffer_len, needed);
+  }
+  int64_t pos = 0;
+  for (const auto& s : toks) {
+    if (!s.empty()) {
+      std::memcpy(buffer + pos, s.data(), s.size());
+      pos += static_cast<int64_t>(s.size());
+    }
+    buffer[pos++] = '\0';
+  }
+  API_END();
+}

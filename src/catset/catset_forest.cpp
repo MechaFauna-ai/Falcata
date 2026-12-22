@@ -38,8 +38,8 @@ void ValidateConfig(const CatSetConfig& cfg) {
     Log::Fatal("CatSetForest: boosting_type must be 0 (gbdt) or 1 (rf), got %d.", cfg.boosting_type);
   }
   if (cfg.objective == static_cast<int32_t>(CatSetObjective::kMulticlass)) {
-    if (cfg.num_class < 2) {
-      Log::Fatal("CatSetForest: multiclass requires num_class >= 2, got %d.", cfg.num_class);
+    if (cfg.num_class < 2 || cfg.num_class > 100000) {
+      Log::Fatal("CatSetForest: multiclass requires num_class in [2, 100000], got %d.", cfg.num_class);
     }
   } else if (cfg.num_class != 1) {
     Log::Fatal("CatSetForest: regression/binary requires num_class == 1, got %d.", cfg.num_class);
@@ -206,10 +206,27 @@ void BuildNumericalBins(const float* num_data,
         const size_t n_fin = finite_vals.size();
         for (int32_t b = 1; b < max_bins; ++b) {
           const size_t pos = (static_cast<size_t>(b) * n_fin) / static_cast<size_t>(max_bins);
-          const double e = finite_vals[std::min(pos, n_fin - 1)];
-          if (edges.empty() || e > edges.back()) {
-            // Ensure strictly below max finite value so the top bin is non-empty.
-            if (e < finite_vals.back()) edges.push_back(e);
+          // Pick boundary between distinct values consistent with lower_bound (x <= edge -> left).
+          const double v_lo = finite_vals[pos > 0 ? (pos - 1) : 0];
+          const double v_hi = finite_vals[std::min(pos, n_fin - 1)];
+          double edge = 0.0;
+          bool found = false;
+          if (v_lo < v_hi) {
+            edge = 0.5 * v_lo + 0.5 * v_hi;
+            found = true;
+          } else {
+            // Tied quantile value: pick midpoint to next distinct value (or previous if at max).
+            auto it_u = std::lower_bound(uniq.begin(), uniq.end(), v_lo);
+            if (it_u != uniq.end() && (it_u + 1) != uniq.end()) {
+              edge = 0.5 * (*it_u) + 0.5 * (*(it_u + 1));
+              found = true;
+            } else if (it_u != uniq.begin()) {
+              edge = 0.5 * (*(it_u - 1)) + 0.5 * (*it_u);
+              found = true;
+            }
+          }
+          if (found && (edges.empty() || edge > edges.back())) {
+            edges.push_back(edge);
           }
         }
       }
@@ -315,14 +332,11 @@ void FitCatSetForestCPU(const float* num_data,
   };
 
   for (int32_t round = 0; round < cfg.num_trees; ++round) {
-    // For multiclass GBDT, gradients for all classes are computed from raw_preds at round start.
-    std::vector<std::vector<double>> round_grads(static_cast<size_t>(n_out));
-    std::vector<std::vector<double>> round_hess(static_cast<size_t>(n_out));
-    for (int32_t cls = 0; cls < n_out; ++cls) {
-      ComputeClassGradHess(label, weights, raw_preds, nrow, cls, cfg,
-                           &round_grads[static_cast<size_t>(cls)],
-                           &round_hess[static_cast<size_t>(cls)]);
-    }
+    // Compute per-class gradients & hessians once per round in O(nrow * num_class).
+    std::vector<std::vector<double>> round_grads;
+    std::vector<std::vector<double>> round_hess;
+    ComputeRoundGradHess(label, weights, model->base_scores, raw_preds, nrow, cfg,
+                         &round_grads, &round_hess);
 
     for (int32_t cls = 0; cls < n_out; ++cls) {
       const uint64_t tree_seed = cfg.seed ^ (static_cast<uint64_t>(round) * 0x9e3779b97f4a7c15ULL) ^
@@ -388,7 +402,7 @@ void FitCatSetForestCPU(const float* num_data,
         int64_t h_cnt[257];
         for (int32_t f : active_num) {
           const int32_t nb = num_bins_per_col[static_cast<size_t>(f)];
-          if (nb < 2) continue;
+          if (nb < 1) continue;
           std::memset(h_qg, 0, static_cast<size_t>(nb + 1) * sizeof(int64_t));
           std::memset(h_qh, 0, static_cast<size_t>(nb + 1) * sizeof(int64_t));
           std::memset(h_cnt, 0, static_cast<size_t>(nb + 1) * sizeof(int64_t));
@@ -687,9 +701,12 @@ void FitCatSetForest(const float* num_data_row_major,
                      std::unique_ptr<CatSetForestModel>* out_model) {
   if (out_model == nullptr) Log::Fatal("FitCatSetForest: out_model is null.");
   ValidateConfig(cfg);
-  if (nrow < 1) Log::Fatal("FitCatSetForest: nrow must be >= 1, got %" PRId64 ".", nrow);
+  if (nrow < 1 || nrow > static_cast<int64_t>(std::numeric_limits<int32_t>::max())) {
+    Log::Fatal("FitCatSetForest: nrow must be in [1, %d], got %" PRId64 ".",
+               std::numeric_limits<int32_t>::max(), nrow);
+  }
   if (num_num_features < 0) Log::Fatal("FitCatSetForest: num_num_features must be >= 0.");
-  if (num_num_features + num_set_features < 1) {
+  if (static_cast<int64_t>(num_num_features) + static_cast<int64_t>(num_set_features) < 1) {
     Log::Fatal("FitCatSetForest: at least one numerical or categorical-set feature is required.");
   }
   if (num_num_features > 0 && num_data_row_major == nullptr) {
@@ -743,6 +760,8 @@ void FitCatSetForest(const float* num_data_row_major,
   model->num_num_features = num_num_features;
   model->num_set_features = num_set_features;
   model->vocab_sizes = vocab_sizes;
+  model->col_is_string.assign(static_cast<size_t>(num_set_features), 0u);
+  model->vocab_tokens.resize(static_cast<size_t>(num_set_features));
 
   if (cfg.use_cuda != 0) {
 #ifdef USE_CUDA
@@ -861,6 +880,22 @@ void SerializeCatSetForest(const CatSetForestModel& model, std::vector<char>* ou
   AppendPod(out_bytes, model.num_leaves_total);
 
   for (int32_t v : model.vocab_sizes) AppendPod(out_bytes, v);
+  for (int32_t c = 0; c < model.num_set_features; ++c) {
+    const uint8_t is_str = (c < static_cast<int32_t>(model.col_is_string.size()))
+                               ? model.col_is_string[static_cast<size_t>(c)]
+                               : 0u;
+    AppendPod(out_bytes, is_str);
+    const int32_t n_tok = (c < static_cast<int32_t>(model.vocab_tokens.size()))
+                              ? static_cast<int32_t>(model.vocab_tokens[static_cast<size_t>(c)].size())
+                              : 0;
+    AppendPod(out_bytes, n_tok);
+    for (int32_t k = 0; k < n_tok; ++k) {
+      const std::string& tok = model.vocab_tokens[static_cast<size_t>(c)][static_cast<size_t>(k)];
+      const int32_t slen = static_cast<int32_t>(tok.size());
+      AppendPod(out_bytes, slen);
+      for (char ch : tok) out_bytes->push_back(ch);
+    }
+  }
   const int32_t n_base = static_cast<int32_t>(model.base_scores.size());
   AppendPod(out_bytes, n_base);
   for (double b : model.base_scores) AppendPod(out_bytes, b);
@@ -944,9 +979,13 @@ void DeserializeCatSetForest(const char* buffer,
   ok &= ReadPod(buffer, len, &pos, &m->num_leaves_total);
   if (!ok) Log::Fatal("DeserializeCatSetForest: truncated header.");
   ValidateConfig(m->config);
+  const int64_t total_feats64 = static_cast<int64_t>(m->num_num_features) + static_cast<int64_t>(m->num_set_features);
   if (m->num_num_features < 0 || m->num_set_features < 0 ||
-      m->num_num_features + m->num_set_features < 1) {
+      total_feats64 < 1 || total_feats64 > 10000000LL) {
     Log::Fatal("DeserializeCatSetForest: invalid feature counts.");
+  }
+  if (static_cast<size_t>(m->num_set_features) > (len - pos) / sizeof(int32_t)) {
+    Log::Fatal("DeserializeCatSetForest: truncated vocab_sizes.");
   }
 
   m->vocab_sizes.resize(static_cast<size_t>(m->num_set_features));
@@ -957,13 +996,37 @@ void DeserializeCatSetForest(const char* buffer,
       Log::Fatal("DeserializeCatSetForest: invalid vocab size.");
     }
   }
+  m->col_is_string.resize(static_cast<size_t>(m->num_set_features), 0u);
+  m->vocab_tokens.resize(static_cast<size_t>(m->num_set_features));
+  for (int32_t c = 0; c < m->num_set_features; ++c) {
+    uint8_t is_str = 0u;
+    int32_t n_tok = 0;
+    if (!ReadPod(buffer, len, &pos, &is_str) || is_str > 1u ||
+        !ReadPod(buffer, len, &pos, &n_tok) || n_tok < 0 ||
+        n_tok > m->vocab_sizes[static_cast<size_t>(c)] ||
+        static_cast<size_t>(n_tok) > (len - pos) / sizeof(int32_t)) {
+      Log::Fatal("DeserializeCatSetForest: invalid vocab token table.");
+    }
+    m->col_is_string[static_cast<size_t>(c)] = is_str;
+    m->vocab_tokens[static_cast<size_t>(c)].resize(static_cast<size_t>(n_tok));
+    for (int32_t k = 0; k < n_tok; ++k) {
+      int32_t slen = 0;
+      if (!ReadPod(buffer, len, &pos, &slen) || slen < 0 || static_cast<size_t>(slen) > len - pos) {
+        Log::Fatal("DeserializeCatSetForest: truncated vocab token string.");
+      }
+      m->vocab_tokens[static_cast<size_t>(c)][static_cast<size_t>(k)].assign(
+          buffer + pos, static_cast<size_t>(slen));
+      pos += static_cast<size_t>(slen);
+    }
+  }
 
   const int32_t expected_out =
       (m->config.objective == static_cast<int32_t>(CatSetObjective::kMulticlass))
           ? m->config.num_class
           : 1;
   int32_t n_base = 0;
-  if (!ReadPod(buffer, len, &pos, &n_base) || n_base != expected_out) {
+  if (!ReadPod(buffer, len, &pos, &n_base) || n_base != expected_out ||
+      static_cast<size_t>(n_base) > (len - pos) / sizeof(double)) {
     Log::Fatal("DeserializeCatSetForest: invalid base_scores length.");
   }
   m->base_scores.resize(static_cast<size_t>(n_base));
@@ -975,7 +1038,8 @@ void DeserializeCatSetForest(const char* buffer,
   }
 
   int32_t n_imp = 0;
-  if (!ReadPod(buffer, len, &pos, &n_imp) || n_imp != m->num_num_features + m->num_set_features) {
+  if (!ReadPod(buffer, len, &pos, &n_imp) || static_cast<int64_t>(n_imp) != total_feats64 ||
+      static_cast<size_t>(n_imp) > (len - pos) / sizeof(double)) {
     Log::Fatal("DeserializeCatSetForest: invalid feature_importances length.");
   }
   m->feature_importances.resize(static_cast<size_t>(n_imp));
@@ -988,7 +1052,8 @@ void DeserializeCatSetForest(const char* buffer,
 
   int32_t n_names = 0;
   if (!ReadPod(buffer, len, &pos, &n_names) || n_names < 0 ||
-      (n_names != 0 && n_names != m->num_num_features + m->num_set_features)) {
+      (n_names != 0 && static_cast<int64_t>(n_names) != total_feats64) ||
+      static_cast<size_t>(n_names) > (len - pos) / sizeof(int32_t)) {
     Log::Fatal("DeserializeCatSetForest: invalid feature_names count.");
   }
   m->feature_names.resize(static_cast<size_t>(n_names));
@@ -1003,8 +1068,10 @@ void DeserializeCatSetForest(const char* buffer,
 
   int32_t n_trees = 0;
   const int64_t expected_trees = static_cast<int64_t>(m->config.num_trees) * static_cast<int64_t>(expected_out);
+  // Each serialized tree requires at least 3 int32 headers (12B) + 1 node (38B) = 50B.
   if (!ReadPod(buffer, len, &pos, &n_trees) || static_cast<int64_t>(n_trees) != expected_trees ||
-      n_trees < 1 || n_trees > (1 << 22)) {
+      n_trees < 1 || n_trees > (1 << 22) ||
+      static_cast<size_t>(n_trees) > (len - pos) / 50) {
     Log::Fatal("DeserializeCatSetForest: tree count mismatch or out of range.");
   }
   m->trees.resize(static_cast<size_t>(n_trees));

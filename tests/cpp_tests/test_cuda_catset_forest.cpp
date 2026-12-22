@@ -110,7 +110,7 @@ TEST(CUDACatSetForest, ExactCpuCudaParityAndDeterminismAcrossModes) {
       cfg.max_leaves = 16;
       cfg.min_samples_leaf = 6;
       cfg.subsample_fraction = (btype == 1) ? 0.85 : 0.9;
-      cfg.colsample_fraction = 0.8;
+      cfg.colsample_fraction = 1.0;  // ensure both small and large vocab columns are always evaluated
       cfg.min_token_count = 2;
       cfg.seed = static_cast<uint64_t>(42 + obj * 10 + btype);
 
@@ -122,6 +122,14 @@ TEST(CUDACatSetForest, ExactCpuCudaParityAndDeterminismAcrossModes) {
       std::unique_ptr<Falcata::CatSetForestModel> m_gpu1, m_gpu2;
       Falcata::FitCatSetForest(Xnum.data(), nrow, 3, cols, 2, y_ptr, nullptr, cfg, &m_gpu1);
       Falcata::FitCatSetForest(Xnum.data(), nrow, 3, cols, 2, y_ptr, nullptr, cfg, &m_gpu2);
+
+      // Verify exact bit-identical serialized model between GPU runs (and identical structure vs CPU).
+      std::vector<char> bytes_cpu, bytes_gpu1, bytes_gpu2;
+      Falcata::SerializeCatSetForest(*m_cpu, &bytes_cpu);
+      Falcata::SerializeCatSetForest(*m_gpu1, &bytes_gpu1);
+      Falcata::SerializeCatSetForest(*m_gpu2, &bytes_gpu2);
+      EXPECT_EQ(bytes_gpu1, bytes_gpu2) << "obj=" << obj << " btype=" << btype;
+      EXPECT_EQ(bytes_cpu, bytes_gpu1) << "obj=" << obj << " btype=" << btype;
 
       const size_t out_len = static_cast<size_t>(nrow) * static_cast<size_t>(n_cls);
       std::vector<double> p_cpu(out_len), p_gpu1(out_len), p_gpu2(out_len), p_gpu_on_cpu(out_len);

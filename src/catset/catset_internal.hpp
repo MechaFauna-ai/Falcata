@@ -97,10 +97,10 @@ inline void QuantizeGradHess(const std::vector<double>& grad,
   const double max_per_row_int =
       std::min<double>(static_cast<double>(1ULL << 32),
                        static_cast<double>(1ULL << 58) / static_cast<double>(std::max<int64_t>(1, nrow)));
-  const double sg = (max_g > 1e-12) ? (max_per_row_int / max_g) : 1e6;
-  const double sh = (max_h > 1e-12) ? (max_per_row_int / max_h) : 1e6;
-  out->scale_g = std::max<double>(1e-300, std::min<double>(1e12, (sg >= 1.0) ? std::floor(sg) : sg));
-  out->scale_h = std::max<double>(1e-300, std::min<double>(1e12, (sh >= 1.0) ? std::floor(sh) : sh));
+  const double sg = (max_g > 0.0 && std::isfinite(max_g)) ? (max_per_row_int / max_g) : 1.0;
+  const double sh = (max_h > 0.0 && std::isfinite(max_h)) ? (max_per_row_int / max_h) : 1.0;
+  out->scale_g = std::max<double>(1e-200, std::min<double>(1e200, (sg >= 1.0 && sg <= 1e15) ? std::floor(sg) : sg));
+  out->scale_h = std::max<double>(1e-200, std::min<double>(1e200, (sh >= 1.0 && sh <= 1e15) ? std::floor(sh) : sh));
   out->inv_scale_g = 1.0 / out->scale_g;
   out->inv_scale_h = 1.0 / out->scale_h;
   out->qg.resize(static_cast<size_t>(nrow));
@@ -223,6 +223,8 @@ inline bool IsBetterSplit(const SplitCandidate& cand, const SplitCandidate& cur)
 }
 
 // Evaluate best numerical split from a 256-bin + NaN-bin (bin == n_bins) int64 histogram.
+// Also evaluates a missing-vs-present split (bin <= n_bins - 1, default_left = 0) when NaNs exist,
+// so features with one distinct finite value plus NaNs can still split on missingness.
 inline void EvaluateNumHistogramBestSplit(int32_t feature_idx,
                                           int32_t n_bins,
                                           const std::vector<double>& bin_edges,
@@ -237,10 +239,11 @@ inline void EvaluateNumHistogramBestSplit(int32_t feature_idx,
                                           double parent_gain,
                                           const CatSetConfig& cfg,
                                           SplitCandidate* best) {
-  if (n_bins < 2) return;
+  if (n_bins < 1) return;
   const double nan_g = static_cast<double>(hist_qg[n_bins]) * inv_scale_g;
   const double nan_h = static_cast<double>(hist_qh[n_bins]) * inv_scale_h;
   const int64_t nan_c = hist_cnt[n_bins];
+  if (n_bins < 2 && nan_c == 0) return;
 
   // Sweep 1: NaNs go left (default_left = 1); Sweep 2: NaNs go right (default_left = 0) if nan_c > 0.
   const int num_sweeps = (nan_c > 0) ? 2 : 1;
@@ -250,7 +253,9 @@ inline void EvaluateNumHistogramBestSplit(int32_t feature_idx,
     double lh = (def_left != 0u) ? nan_h : 0.0;
     int64_t lc = (def_left != 0u) ? nan_c : 0;
 
-    for (int32_t b = 0; b < n_bins - 1; ++b) {
+    // When def_left == 0 and nan_c > 0, also allow b == n_bins - 1 (all finite left, NaN right).
+    const int32_t max_b = (def_left == 0u && nan_c > 0) ? n_bins : (n_bins - 1);
+    for (int32_t b = 0; b < max_b; ++b) {
       lg += static_cast<double>(hist_qg[b]) * inv_scale_g;
       lh += static_cast<double>(hist_qh[b]) * inv_scale_h;
       lc += hist_cnt[b];
@@ -270,7 +275,9 @@ inline void EvaluateNumHistogramBestSplit(int32_t feature_idx,
         cand.default_left = def_left;
         cand.feature_idx = feature_idx;
         cand.num_bin_threshold = b;
-        cand.threshold = bin_edges[static_cast<size_t>(b)];
+        cand.threshold = (b < static_cast<int32_t>(bin_edges.size()))
+                             ? bin_edges[static_cast<size_t>(b)]
+                             : std::numeric_limits<double>::max();
         cand.gain = gain;
         cand.gain_key = QuantizeScoreKey(gain);
         if (IsBetterSplit(cand, *best)) *best = std::move(cand);
@@ -427,13 +434,30 @@ inline void ComputeBaseScoresAndInitPreds(const double* label,
   base_scores->assign(static_cast<size_t>(n_out), 0.0);
   raw_preds->assign(static_cast<size_t>(nrow) * static_cast<size_t>(n_out), 0.0);
 
-  if (cfg.boosting_type == static_cast<int32_t>(CatSetBoostingType::kRF)) {
-    return;  // RF averages tree predictions directly without a boosting base offset.
-  }
-
   double w_sum = 0.0;
   for (int64_t i = 0; i < nrow; ++i) w_sum += weights[static_cast<size_t>(i)];
   if (!(w_sum > 0.0)) return;
+
+  if (cfg.boosting_type == static_cast<int32_t>(CatSetBoostingType::kRF)) {
+    // Center RF targets around the weighted prior mean / class prevalence so L2 leaf
+    // regularization shrinks leaves toward the prior rather than toward zero.
+    if (cfg.objective == static_cast<int32_t>(CatSetObjective::kRegression) ||
+        cfg.objective == static_cast<int32_t>(CatSetObjective::kBinary)) {
+      double wy = 0.0;
+      for (int64_t i = 0; i < nrow; ++i) wy += weights[static_cast<size_t>(i)] * label[i];
+      (*base_scores)[0] = wy / w_sum;
+    } else {
+      std::vector<double> wc(static_cast<size_t>(n_out), 0.0);
+      for (int64_t i = 0; i < nrow; ++i) {
+        const int32_t c = static_cast<int32_t>(label[i]);
+        if (c >= 0 && c < n_out) wc[static_cast<size_t>(c)] += weights[static_cast<size_t>(i)];
+      }
+      for (int32_t k = 0; k < n_out; ++k) {
+        (*base_scores)[static_cast<size_t>(k)] = wc[static_cast<size_t>(k)] / w_sum;
+      }
+    }
+    return;
+  }
 
   if (cfg.objective == static_cast<int32_t>(CatSetObjective::kRegression)) {
     double wy = 0.0;
@@ -469,50 +493,65 @@ inline void ComputeBaseScoresAndInitPreds(const double* label,
   }
 }
 
-inline void ComputeClassGradHess(const double* label,
+// Compute per-class gradients and hessians for all classes in O(nrow * num_class) per round.
+inline void ComputeRoundGradHess(const double* label,
                                  const std::vector<double>& weights,
+                                 const std::vector<double>& base_scores,
                                  const std::vector<double>& raw_preds,
                                  int64_t nrow,
-                                 int32_t class_idx,
                                  const CatSetConfig& cfg,
-                                 std::vector<double>* out_grad,
-                                 std::vector<double>* out_hess) {
-  out_grad->resize(static_cast<size_t>(nrow));
-  out_hess->resize(static_cast<size_t>(nrow));
+                                 std::vector<std::vector<double>>* round_grads,
+                                 std::vector<std::vector<double>>* round_hess) {
   const int32_t n_out = (cfg.objective == static_cast<int32_t>(CatSetObjective::kMulticlass))
                             ? cfg.num_class
                             : 1;
+  round_grads->resize(static_cast<size_t>(n_out));
+  round_hess->resize(static_cast<size_t>(n_out));
+  for (int32_t k = 0; k < n_out; ++k) {
+    (*round_grads)[static_cast<size_t>(k)].resize(static_cast<size_t>(nrow));
+    (*round_hess)[static_cast<size_t>(k)].resize(static_cast<size_t>(nrow));
+  }
 
   if (cfg.boosting_type == static_cast<int32_t>(CatSetBoostingType::kRF)) {
-    for (int64_t i = 0; i < nrow; ++i) {
-      const double w = weights[static_cast<size_t>(i)];
-      double y_val = label[i];
-      if (cfg.objective == static_cast<int32_t>(CatSetObjective::kMulticlass)) {
-        y_val = (static_cast<int32_t>(label[i]) == class_idx) ? 1.0 : 0.0;
+    for (int32_t k = 0; k < n_out; ++k) {
+      const double bk = (k < static_cast<int32_t>(base_scores.size())) ? base_scores[static_cast<size_t>(k)] : 0.0;
+      auto& g_dst = (*round_grads)[static_cast<size_t>(k)];
+      auto& h_dst = (*round_hess)[static_cast<size_t>(k)];
+      for (int64_t i = 0; i < nrow; ++i) {
+        const double w = weights[static_cast<size_t>(i)];
+        double y_val = label[i];
+        if (cfg.objective == static_cast<int32_t>(CatSetObjective::kMulticlass)) {
+          y_val = (static_cast<int32_t>(label[i]) == k) ? 1.0 : 0.0;
+        }
+        g_dst[static_cast<size_t>(i)] = -w * (y_val - bk);
+        h_dst[static_cast<size_t>(i)] = w;
       }
-      (*out_grad)[static_cast<size_t>(i)] = -w * y_val;
-      (*out_hess)[static_cast<size_t>(i)] = w;
     }
     return;
   }
 
   if (cfg.objective == static_cast<int32_t>(CatSetObjective::kRegression)) {
+    auto& g0 = (*round_grads)[0];
+    auto& h0 = (*round_hess)[0];
     for (int64_t i = 0; i < nrow; ++i) {
       const double w = weights[static_cast<size_t>(i)];
-      (*out_grad)[static_cast<size_t>(i)] = w * (raw_preds[static_cast<size_t>(i)] - label[i]);
-      (*out_hess)[static_cast<size_t>(i)] = w;
+      g0[static_cast<size_t>(i)] = w * (raw_preds[static_cast<size_t>(i)] - label[i]);
+      h0[static_cast<size_t>(i)] = w;
     }
   } else if (cfg.objective == static_cast<int32_t>(CatSetObjective::kBinary)) {
+    auto& g0 = (*round_grads)[0];
+    auto& h0 = (*round_hess)[0];
     for (int64_t i = 0; i < nrow; ++i) {
       const double w = weights[static_cast<size_t>(i)];
       const double f = raw_preds[static_cast<size_t>(i)];
       const double p = (f >= 0.0) ? (1.0 / (1.0 + std::exp(-f)))
                                   : (std::exp(f) / (1.0 + std::exp(f)));
-      (*out_grad)[static_cast<size_t>(i)] = w * (p - label[i]);
-      (*out_hess)[static_cast<size_t>(i)] = w * std::max<double>(1e-12, p * (1.0 - p));
+      g0[static_cast<size_t>(i)] = w * (p - label[i]);
+      h0[static_cast<size_t>(i)] = w * std::max<double>(1e-12, p * (1.0 - p));
     }
   } else {
     const double factor = static_cast<double>(n_out) / static_cast<double>(n_out - 1);
+    std::vector<double> exp_buf(static_cast<size_t>(n_out));
     for (int64_t i = 0; i < nrow; ++i) {
       const double w = weights[static_cast<size_t>(i)];
       const double* row_f = raw_preds.data() + static_cast<size_t>(i) * static_cast<size_t>(n_out);
@@ -521,11 +560,20 @@ inline void ComputeClassGradHess(const double* label,
         if (row_f[k] > max_f) max_f = row_f[k];
       }
       double sum_exp = 0.0;
-      for (int32_t k = 0; k < n_out; ++k) sum_exp += std::exp(row_f[k] - max_f);
-      const double pk = std::exp(row_f[class_idx] - max_f) / sum_exp;
-      const double yk = (static_cast<int32_t>(label[i]) == class_idx) ? 1.0 : 0.0;
-      (*out_grad)[static_cast<size_t>(i)] = w * (pk - yk);
-      (*out_hess)[static_cast<size_t>(i)] = w * std::max<double>(1e-12, factor * pk * (1.0 - pk));
+      for (int32_t k = 0; k < n_out; ++k) {
+        const double e = std::exp(row_f[k] - max_f);
+        exp_buf[static_cast<size_t>(k)] = e;
+        sum_exp += e;
+      }
+      const double inv_sum = 1.0 / sum_exp;
+      const int32_t yi = static_cast<int32_t>(label[i]);
+      for (int32_t k = 0; k < n_out; ++k) {
+        const double pk = exp_buf[static_cast<size_t>(k)] * inv_sum;
+        const double yk = (yi == k) ? 1.0 : 0.0;
+        (*round_grads)[static_cast<size_t>(k)][static_cast<size_t>(i)] = w * (pk - yk);
+        (*round_hess)[static_cast<size_t>(k)][static_cast<size_t>(i)] =
+            w * std::max<double>(1e-12, factor * pk * (1.0 - pk));
+      }
     }
   }
 }
@@ -579,11 +627,11 @@ inline double TraverseTreeSingleRow(const CatSetTree& tree,
       const int64_t beg = col.offsets[row_idx];
       const int64_t end = col.offsets[row_idx + 1];
       const uint64_t* words = tree.mask_words.data() + node.mask_word_offset;
-      const int32_t max_tok = node.mask_word_count * 64;
+      const int64_t max_tok = static_cast<int64_t>(node.mask_word_count) * 64LL;
       bool intersects = false;
       for (int64_t p = beg; p < end; ++p) {
         const int32_t tok = col.tokens[p];
-        if (tok >= 0 && tok < max_tok) {
+        if (tok >= 0 && static_cast<int64_t>(tok) < max_tok) {
           if (((words[tok >> 6] >> (tok & 63)) & 1ULL) != 0ULL) {
             intersects = true;
             break;

@@ -94,6 +94,8 @@ struct CatSetForestModel {
   int32_t num_set_features = 0;
   int32_t num_leaves_total = 0;
   std::vector<int32_t> vocab_sizes;          // length num_set_features
+  std::vector<uint8_t> col_is_string;        // length num_set_features (1 if string-mapped vocab)
+  std::vector<std::vector<std::string>> vocab_tokens;  // length num_set_features (ordered token strings)
   std::vector<double> base_scores;           // length 1 (reg/bin) or num_class (multiclass)
   std::vector<CatSetTree> trees;             // length num_trees * n_trees_per_round
   std::vector<double> feature_importances;   // length num_num_features + num_set_features

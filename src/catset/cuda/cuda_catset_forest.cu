@@ -34,11 +34,12 @@ __device__ __forceinline__ void CsAtomicAddI64(int64_t* addr, int64_t val) {
 }
 
 // Batched numerical 256-bin + NaN-bin histogram across all active numerical columns.
-// Grid: (n_blocks_per_feat, n_active_num), Block: 256.
+// Uses a grid-stride feature loop so datasets with > 65535 numerical columns work cleanly.
 __global__ void CatSetNumHistKernel(
     const int32_t* __restrict__ node_rows,
     const int32_t count,
     const int64_t nrow,
+    const int32_t n_act_num,
     const uint8_t* __restrict__ num_bins_col_major,
     const int32_t* __restrict__ active_num,
     const int64_t* __restrict__ qg,
@@ -47,40 +48,42 @@ __global__ void CatSetNumHistKernel(
     int64_t* __restrict__ out_qg,
     int64_t* __restrict__ out_qh,
     int64_t* __restrict__ out_cnt) {
-  const int f_slot = static_cast<int>(blockIdx.y);
-  const int32_t f = active_num[f_slot];
-  const uint8_t* col_bins = num_bins_col_major + static_cast<size_t>(f) * static_cast<size_t>(nrow);
-
   __shared__ int64_t s_qg[kCsNumHistStride];
   __shared__ int64_t s_qh[kCsNumHistStride];
   __shared__ int64_t s_cnt[kCsNumHistStride];
 
-  for (int b = static_cast<int>(threadIdx.x); b < kCsNumHistStride; b += kCsBlockSize) {
-    s_qg[b] = 0;
-    s_qh[b] = 0;
-    s_cnt[b] = 0;
-  }
-  __syncthreads();
-
   const int32_t stride = static_cast<int32_t>(gridDim.x) * kCsBlockSize;
-  for (int32_t i = static_cast<int32_t>(blockIdx.x) * kCsBlockSize + static_cast<int32_t>(threadIdx.x);
-       i < count;
-       i += stride) {
-    const int32_t r = __ldg(node_rows + i);
-    const uint8_t b = __ldg(col_bins + r);
-    CsAtomicAddI64(&s_qg[b], __ldg(qg + r));
-    CsAtomicAddI64(&s_qh[b], __ldg(qh + r));
-    CsAtomicAddI64(&s_cnt[b], static_cast<int64_t>(__ldg(row_mult + r)));
-  }
-  __syncthreads();
+  for (int f_slot = static_cast<int>(blockIdx.y); f_slot < n_act_num; f_slot += static_cast<int>(gridDim.y)) {
+    const int32_t f = active_num[f_slot];
+    const uint8_t* col_bins = num_bins_col_major + static_cast<size_t>(f) * static_cast<size_t>(nrow);
 
-  const size_t base = static_cast<size_t>(f_slot) * static_cast<size_t>(kCsNumHistStride);
-  for (int b = static_cast<int>(threadIdx.x); b < kCsNumHistStride; b += kCsBlockSize) {
-    if (s_cnt[b] != 0) {
-      CsAtomicAddI64(out_qg + base + b, s_qg[b]);
-      CsAtomicAddI64(out_qh + base + b, s_qh[b]);
-      CsAtomicAddI64(out_cnt + base + b, s_cnt[b]);
+    for (int b = static_cast<int>(threadIdx.x); b < kCsNumHistStride; b += kCsBlockSize) {
+      s_qg[b] = 0;
+      s_qh[b] = 0;
+      s_cnt[b] = 0;
     }
+    __syncthreads();
+
+    for (int32_t i = static_cast<int32_t>(blockIdx.x) * kCsBlockSize + static_cast<int32_t>(threadIdx.x);
+         i < count;
+         i += stride) {
+      const int32_t r = __ldg(node_rows + i);
+      const uint8_t b = __ldg(col_bins + r);
+      CsAtomicAddI64(&s_qg[b], __ldg(qg + r));
+      CsAtomicAddI64(&s_qh[b], __ldg(qh + r));
+      CsAtomicAddI64(&s_cnt[b], static_cast<int64_t>(__ldg(row_mult + r)));
+    }
+    __syncthreads();
+
+    const size_t base = static_cast<size_t>(f_slot) * static_cast<size_t>(kCsNumHistStride);
+    for (int b = static_cast<int>(threadIdx.x); b < kCsNumHistStride; b += kCsBlockSize) {
+      if (s_cnt[b] != 0) {
+        CsAtomicAddI64(out_qg + base + b, s_qg[b]);
+        CsAtomicAddI64(out_qh + base + b, s_qh[b]);
+        CsAtomicAddI64(out_cnt + base + b, s_cnt[b]);
+      }
+    }
+    __syncthreads();
   }
 }
 
@@ -252,11 +255,11 @@ __global__ void CatSetPartitionEvalKernel(
     if (IS_CATSET) {
       const int64_t beg = __ldg(set_offsets + r);
       const int64_t end = __ldg(set_offsets + r + 1);
-      const int32_t max_tok = mask_word_count * 64;
+      const int64_t max_tok = static_cast<int64_t>(mask_word_count) * 64LL;
       bool intersects = false;
       for (int64_t p = beg; p < end; ++p) {
         const int32_t tok = __ldg(set_tokens + p);
-        if (tok >= 0 && tok < max_tok) {
+        if (tok >= 0 && static_cast<int64_t>(tok) < max_tok) {
           if (((__ldg(mask_words + (tok >> 6)) >> (tok & 63)) & 1ULL) != 0ULL) {
             intersects = true;
             break;
@@ -413,11 +416,11 @@ __device__ __forceinline__ double DeviceTraverseTree(
       const int64_t beg = __ldg(col.offsets + row_idx);
       const int64_t end = __ldg(col.offsets + row_idx + 1);
       const uint64_t* words = mask_words + node.mask_word_offset;
-      const int32_t max_tok = node.mask_word_count * 64;
+      const int64_t max_tok = static_cast<int64_t>(node.mask_word_count) * 64LL;
       bool intersects = false;
       for (int64_t p = beg; p < end; ++p) {
         const int32_t tok = __ldg(col.tokens + p);
-        if (tok >= 0 && tok < max_tok) {
+        if (tok >= 0 && static_cast<int64_t>(tok) < max_tok) {
           if (((__ldg(words + (tok >> 6)) >> (tok & 63)) & 1ULL) != 0ULL) {
             intersects = true;
             break;
@@ -657,13 +660,10 @@ void FitCatSetForestCUDA(const float* num_data_row_major,
       SynchronizeCUDAStream(stream, __FILE__, __LINE__);
     }
 
-    std::vector<std::vector<double>> round_grads(static_cast<size_t>(n_out));
-    std::vector<std::vector<double>> round_hess(static_cast<size_t>(n_out));
-    for (int32_t cls = 0; cls < n_out; ++cls) {
-      ComputeClassGradHess(label, weights, raw_preds, nrow, cls, cfg,
-                           &round_grads[static_cast<size_t>(cls)],
-                           &round_hess[static_cast<size_t>(cls)]);
-    }
+    std::vector<std::vector<double>> round_grads;
+    std::vector<std::vector<double>> round_hess;
+    ComputeRoundGradHess(label, weights, model->base_scores, raw_preds, nrow, cfg,
+                         &round_grads, &round_hess);
 
     for (int32_t cls = 0; cls < n_out; ++cls) {
       const uint64_t tree_seed = cfg.seed ^ (static_cast<uint64_t>(round) * 0x9e3779b97f4a7c15ULL) ^
@@ -775,14 +775,17 @@ void FitCatSetForestCUDA(const float* num_data_row_major,
             NodeState* ns = elig[b];
             const int32_t n_blk = std::min<int32_t>(
                 64, std::max<int32_t>(1, (ns->count + kCsBlockSize - 1) / kCsBlockSize));
-            const dim3 grid(static_cast<unsigned>(n_blk), static_cast<unsigned>(n_act_num));
+            const unsigned grid_y = static_cast<unsigned>(std::min<size_t>(n_act_num, 65535));
+            const dim3 grid(static_cast<unsigned>(n_blk), grid_y);
             const size_t off = b * num_stride_node;
             CatSetNumHistKernel<<<grid, kCsBlockSize, 0, stream>>>(
                 d_row_indices.RawDataReadOnly() + ns->begin, ns->count, nrow,
+                static_cast<int32_t>(n_act_num),
                 d_num_bins.RawDataReadOnly(), d_active_num.RawDataReadOnly(),
                 d_qg.RawDataReadOnly(), d_qh.RawDataReadOnly(), d_row_mult.RawDataReadOnly(),
                 d_num_hist_qg.RawData() + off, d_num_hist_qh.RawData() + off, d_num_hist_cnt.RawData() + off);
           }
+          CUDASUCCESS_OR_FATAL(cudaGetLastError());
           CopyFromCUDADeviceToHostAsync<int64_t>(
               h_num_qg.data(), d_num_hist_qg.RawDataReadOnly(), total_num_bins, stream, __FILE__, __LINE__);
           CopyFromCUDADeviceToHostAsync<int64_t>(
@@ -812,6 +815,7 @@ void FitCatSetForestCUDA(const float* num_data_row_major,
                   d_tok_batch.RawData() + jb.tok_off);
             }
           }
+          CUDASUCCESS_OR_FATAL(cudaGetLastError());
           CopyFromCUDADeviceToHostAsync<int64_t>(
               h_tok_batch.data(), d_tok_batch.RawDataReadOnly(), cur_tok_off, stream, __FILE__, __LINE__);
         }
@@ -824,7 +828,7 @@ void FitCatSetForestCUDA(const float* num_data_row_major,
             for (size_t s = 0; s < n_act_num; ++s) {
               const int32_t f = active_num[s];
               const int32_t nb = num_bins_per_col[static_cast<size_t>(f)];
-              if (nb < 2) continue;
+              if (nb < 1) continue;
               const size_t base = b * num_stride_node + s * static_cast<size_t>(kCsNumHistStride);
               EvaluateNumHistogramBestSplit(f, nb, num_bin_edges[static_cast<size_t>(f)],
                                             h_num_qg.data() + base, h_num_qh.data() + base, h_num_cnt.data() + base,
@@ -883,6 +887,7 @@ void FitCatSetForestCUDA(const float* num_data_row_major,
                 d_rank_hist_batch.RawData() + jb.hist_off);
           }
         }
+        CUDASUCCESS_OR_FATAL(cudaGetLastError());
         CopyFromCUDADeviceToHostAsync<int64_t>(
             h_rank_hist_batch.data(), d_rank_hist_batch.RawDataReadOnly(), total_hist_elems,
             stream, __FILE__, __LINE__);

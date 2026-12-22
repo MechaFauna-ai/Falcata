@@ -1057,30 +1057,33 @@ ibs = flc.integrated_brier_score(time_train, event_train, time_test, event_test,
 
 ## 22. GPU Categorical-Set Features (`CatSetForest`)
 
-Falcata provides native CPU and CUDA **Categorical-Set Decision Forests** (Guillame-Bert et al., 2020, [arXiv:2009.09991](https://arxiv.org/abs/2009.09991); YDF/TF-DF) via `falcata.CatSetForest` (C API `FLC_CatSetForestFit` / `FLC_CatSetForestPredict` / `FLC_CatSetForestGetInfo` / `FLC_CatSetForestGetConfig` / `FLC_CatSetForestSaveToFile` / `FLC_CatSetForestLoadFromFile`).
+Falcata provides native CPU and CUDA **Categorical-Set Decision Forests** (Guillame-Bert et al., 2020, [arXiv:2009.09991](https://arxiv.org/abs/2009.09991); YDF/TF-DF) via `falcata.CatSetForest` (C API `FLC_CatSetForestFit` / `FLC_CatSetForestPredict` / `FLC_CatSetForestGetInfo` / `FLC_CatSetForestGetConfig` / `FLC_CatSetForestSetVocab` / `FLC_CatSetForestGetVocab` / `FLC_CatSetForestSaveToFile` / `FLC_CatSetForestLoadFromFile`).
 
 Each categorical-set column stores a variable-length set of tokens per row (e.g., movie genres, product tags, tokenized text) in compact CSR format, and each categorical-set split routes observations by set intersection ($S_i \cap M \neq \emptyset \to \text{right}$, disjoint $\to \text{left}$) using a learned bitset mask $M$:
 
-- **Single-Pass Two-Way Min-Rank 1D Histogram Reduction on GPU**: At each node, candidate tokens are ranked by regularized Fisher score $-G_v / (H_v + \lambda_2)$. Evaluating all $2K$ nested prefix masks (both positive-pulling descending prefixes and negative-pulling ascending prefixes) reduces to a single CSR scan per row computing $(\min_{v \in S_i} \text{rank}(v), \max_{v \in S_i} \text{rank}(v))$ into two 1D histograms, using deterministic `int64` fixed-point accumulation for exact CPU/CUDA parity and bit-reproducible GPU training without FP64 atomic overhead.
-- **Mixed Features & Full Task Support**: Combines dense numerical features (quantile-binned with learned NaN routing) and arbitrary numbers of multi-valued categorical-set columns across regression (L2), binary classification (LogLoss), and multiclass classification (Softmax) in both GBDT (`boosting_type="gbdt"`) and Random Forest (`boosting_type="rf"`) modes, with one-launch GPU batch inference, automatic string-token vocabulary mapping (plus zero-overhead pre-packed CSR tuples), binary `"FLCS"` serialization (`save_model` / `load_model`), and `pickle`.
+- **Single-Pass Two-Way Min-Rank 1D Histogram Reduction on GPU**: At each node, candidate tokens are ranked by regularized Fisher score $-G_v / (H_v + \lambda_2)$. Evaluating all $2K$ nested prefix masks (both positive-pulling descending prefixes and negative-pulling ascending prefixes) reduces to a single CSR scan per row computing $(\min_{v \in S_i} \text{rank}(v), \max_{v \in S_i} \text{rank}(v))$ into two 1D histograms, using deterministic `int64` fixed-point accumulation and batched two-child GPU kernel waves for exact CPU/CUDA parity and bit-reproducible GPU training without FP64 atomic overhead.
+- **Mixed Features & Full Task Support**: Combines dense numerical features (quantile-binned with learned NaN routing, including missing-vs-present splits) and arbitrary numbers of multi-valued categorical-set columns across regression (L2), binary classification (LogLoss), and multiclass classification (Softmax) in both GBDT (`boosting_type="gbdt"`) and Random Forest (`boosting_type="rf"`, prior-mean centered so `lambda_l2` shrinks leaves toward the prior rather than zero) modes, with one-launch GPU batch inference, native string-token vocabulary persistence in binary `"FLCS"` serialization (`save_model` / `load_model` / `to_bytes` / `from_bytes`), zero-overhead pre-packed CSR tuples, and `pickle`.
 
 ```python
+import numpy as np
 import falcata as flc
+
+genres = [["action", "sci-fi"], ["drama"], ["comedy", "action"], ["sci-fi"], ["drama", "noir"], ["comedy"]] * 20
+tags = [[1, 4, 9], [2], [4, 7], [1, 9], [2, 3], [7]] * 20
+X_num = np.linspace(-1.0, 1.0, len(genres), dtype=np.float32)[:, None]
+y = np.array([1.0 if ("sci-fi" in g or 9 in t) else 0.0 for g, t in zip(genres, tags)])
 
 model = flc.CatSetForest(
     objective="binary",          # "regression" | "binary" | "multiclass"
     boosting_type="gbdt",        # "gbdt" | "rf"
-    n_estimators=100,
-    max_depth=6,
-    max_leaves=31,
+    n_estimators=50,
+    max_depth=5,
+    max_leaves=16,
     min_token_count=2,
     max_selected_items=0,        # 0 = unlimited mask cardinality
     item_sampling_ratio=1.0,     # YDF stochastic item subsampling per split
-    device="cuda",
+    device="auto",               # "auto" | "cpu" | "cuda"
 )
-# Accepts lists of string or integer token sets plus optional dense numerical features:
-genres = [["action", "sci-fi"], ["drama"], ["comedy", "action"], ...]
-tags = [[1, 4, 9], [2], [4, 7], ...]
-model.fit([genres, tags], y_train, X_num=X_num_train)
-probs = model.predict([genres_test, tags_test], X_num=X_num_test)
+model.fit([genres, tags], y, X_num=X_num)
+probs = model.predict([genres[:4], tags[:4]], X_num=X_num[:4])
 ```

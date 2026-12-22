@@ -165,4 +165,34 @@ TEST(CatSetForestCPU, CorruptBinaryRejected) {
   EXPECT_THROW(Falcata::DeserializeCatSetForest(bad_magic, 12, &out), std::runtime_error);
   const char truncated[6] = {'F', 'L', 'C', 'S', 1, 0};
   EXPECT_THROW(Falcata::DeserializeCatSetForest(truncated, 6, &out), std::runtime_error);
+
+  // Build a valid tiny serialized model and test oversized header / trailing byte corruption.
+  std::vector<int64_t> offs = {0, 1, 2, 3, 4};
+  std::vector<int32_t> toks = {0, 1, 0, 1};
+  std::vector<double> y = {0.0, 1.0, 0.0, 1.0};
+  Falcata::CatSetColumnView col{offs.data(), toks.data(), 2};
+  Falcata::CatSetConfig cfg;
+  cfg.num_trees = 1;
+  cfg.min_samples_leaf = 1;
+  std::unique_ptr<Falcata::CatSetForestModel> m;
+  Falcata::FitCatSetForest(nullptr, 4, 0, &col, 1, y.data(), nullptr, cfg, &m);
+  std::vector<char> bytes;
+  Falcata::SerializeCatSetForest(*m, &bytes);
+
+  // Trailing byte rejected.
+  std::vector<char> with_extra = bytes;
+  with_extra.push_back(0);
+  EXPECT_THROW(
+      Falcata::DeserializeCatSetForest(with_extra.data(), static_cast<int64_t>(with_extra.size()), &out),
+      std::runtime_error);
+
+  // Crafted huge num_set_features rejected without OOM.
+  std::vector<char> huge_feats = bytes;
+  const int32_t evil = 5000000;
+  // Offset of num_set_features: 8(header) + 120(config) + 4(num_num_features) = 132.
+  ASSERT_GT(huge_feats.size(), 136u);
+  std::memcpy(huge_feats.data() + 132, &evil, sizeof(int32_t));
+  EXPECT_THROW(
+      Falcata::DeserializeCatSetForest(huge_feats.data(), static_cast<int64_t>(huge_feats.size()), &out),
+      std::runtime_error);
 }

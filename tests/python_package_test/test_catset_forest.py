@@ -193,9 +193,23 @@ def test_catset_forest_serialization_oov_empty_and_csr_input(tmp_path):
     p_orig = m.predict([test_genres, test_tags], X_num=test_num)
     assert np.all(np.isfinite(p_orig))
 
-    # Pickle round-trip (preserves string vocab_maps too!).
+    # Pickle round-trip (preserves string vocab_maps AND registers live finalizer on restored object).
     m_pkl = pickle.loads(pickle.dumps(m))
+    assert m_pkl._finalizer is not None
+    assert m_pkl._finalizer.alive
     np.testing.assert_array_equal(m_pkl.predict([test_genres, test_tags], X_num=test_num), p_orig)
+
+    # Native FLCS file AND bytes round-trip MUST preserve string vocabularies (including numeric-looking strings!).
+    num_str_col = [["12", "007"], ["42"], ["12"], ["42", "99"]] * 25
+    y_ns = np.array([1.0, 0.0, 1.0, 0.0] * 25, dtype=np.float64)
+    m_str = flc.CatSetForest(objective="binary", n_estimators=15, max_depth=3, device="cpu").fit([num_str_col], y_ns)
+    p_str_orig = m_str.predict([[["12"], ["42"], ["unseen_zip"], []]])
+    str_file = tmp_path / "catset_str.flcs"
+    m_str.save_model(str_file)
+    m_str_file = flc.CatSetForest.load_model(str_file, device="cpu")
+    m_str_buf = flc.CatSetForest.from_bytes(m_str.to_bytes(), device="cpu")
+    np.testing.assert_array_equal(m_str_file.predict([[["12"], ["42"], ["unseen_zip"], []]]), p_str_orig)
+    np.testing.assert_array_equal(m_str_buf.predict([[["12"], ["42"], ["unseen_zip"], []]]), p_str_orig)
 
     # File save/load round-trip on integer/CSR model.
     m_int = flc.CatSetForest(objective="regression", n_estimators=15, max_depth=4, device="cpu").fit(
@@ -211,3 +225,91 @@ def test_catset_forest_serialization_oov_empty_and_csr_input(tmp_path):
     assert m_loaded.n_estimators == 15
     assert m_loaded.max_depth == 4
     assert m_loaded.vocab_sizes_ == [60]
+
+
+@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=_skip_if_no_cuda)])
+def test_catset_forest_edge_cases_and_review_regressions(device):
+    # 1. RF leaf centering: constant target y=10.0 with default lambda_l2=1.0 must have zero bias toward 0.
+    tags_const = [[0, 1], [1, 2], [0], [2]] * 10
+    y_const = np.full(40, 10.0, dtype=np.float64)
+    m_rf = flc.CatSetForest(
+        objective="regression", boosting_type="rf", n_estimators=10, lambda_l2=1.0, device=device
+    ).fit([tags_const], y_const)
+    np.testing.assert_allclose(m_rf.predict([tags_const]), 10.0, atol=1e-9)
+
+    # 2. Numerical missing-vs-present split with 1 distinct finite value + NaNs.
+    X_nan_only = np.array([[np.nan]] * 12 + [[1.0]] * 12, dtype=np.float32)
+    y_nan_only = np.array([0.0] * 12 + [1.0] * 12, dtype=np.float64)
+    m_nan = flc.CatSetForest(
+        objective="regression", n_estimators=5, max_depth=2, learning_rate=0.5, lambda_l2=0.0, device=device
+    ).fit(None, y_nan_only, X_num=X_nan_only)
+    p_nan = m_nan.predict(None, X_num=X_nan_only)
+    assert float(np.mean(p_nan[:12])) < 0.1
+    assert float(np.mean(p_nan[12:])) > 0.9
+
+    # 3. Quantile bin edges with max_bins=2 on tied values {0x5, 1x5, 2x10} must find balanced split.
+    X_q = np.array([[0.0]] * 5 + [[1.0]] * 5 + [[2.0]] * 10, dtype=np.float32)
+    y_q = np.array([0.0] * 10 + [1.0] * 10, dtype=np.float64)
+    m_q = flc.CatSetForest(
+        objective="regression", n_estimators=5, max_bins=2, learning_rate=0.5, lambda_l2=0.0, device=device
+    ).fit(None, y_q, X_num=X_q)
+    p_q = m_q.predict(None, X_num=X_q)
+    assert float(np.mean(p_q[:10])) < 0.1
+    assert float(np.mean(p_q[10:])) > 0.9
+
+    # 4. Small-scale target (1e-12) must not quantize to zero.
+    tags_sm = [[0], [1]] * 10
+    y_sm = np.array([-1e-12, 1e-12] * 10, dtype=np.float64)
+    m_sm = flc.CatSetForest(
+        objective="regression",
+        n_estimators=1,
+        learning_rate=1.0,
+        lambda_l2=0.0,
+        min_sum_hessian_leaf=0.0,
+        device=device,
+    ).fit([tags_sm], y_sm)
+    p_sm = m_sm.predict([[[0], [1]]])
+    np.testing.assert_allclose(p_sm, [-1e-12, 1e-12], rtol=1e-5, atol=1e-17)
+
+    # 5. Generator/iterator rows must not be exhausted before encoding.
+    gen_col = ((t for t in (["a"] if i % 2 == 0 else ["b"])) for i in range(20))
+    y_gen = np.array([1.0 if i % 2 == 0 else 0.0 for i in range(20)], dtype=np.float64)
+    m_gen = flc.CatSetForest(
+        objective="regression", n_estimators=5, learning_rate=0.5, lambda_l2=0.0, device=device
+    ).fit([gen_col], y_gen)
+    p_gen = m_gen.predict([((t for t in r) for r in [["a"], ["b"]])])
+    assert p_gen[0] > 0.85
+    assert p_gen[1] < 0.15
+
+    # 6. Empty training column + unseen string token at predict time must cleanly treat as OOV.
+    m_empty = flc.CatSetForest(objective="regression", n_estimators=2, device=device).fit(
+        [[[] for _ in range(12)]], np.zeros(12)
+    )
+    p_emp = m_empty.predict([[["unseen_tag"], []]])
+    np.testing.assert_allclose(p_emp, 0.0, atol=1e-12)
+
+    # 7. Mutating self.objective after multiclass fit must not corrupt prediction buffer;
+    #    and objective="l2" alias must reject predict_proba.
+    m_mc = flc.CatSetForest(objective="multiclass", num_class=3, n_estimators=3, device=device).fit(
+        [[[0], [1], [2]] * 10], np.array([0, 1, 2] * 10, dtype=np.float64)
+    )
+    m_mc.objective = "regression"
+    p_mc = m_mc.predict([[[0], [1], [2]]])
+    assert p_mc.shape == (3, 3)
+
+    m_l2 = flc.CatSetForest(objective="l2", n_estimators=2, device=device).fit(
+        [[[0], [1]] * 6], np.array([0.0, 1.0] * 6)
+    )
+    with pytest.raises(flc.basic.FalcataError, match="binary and multiclass"):
+        m_l2.predict_proba([[[0], [1]]])
+
+    # 8. Pre-packed CSR int64 overflow must be rejected instead of wrapping to token 0.
+    bad_toks = np.array([1 << 32, 1] * 5, dtype=np.int64)
+    with pytest.raises(ValueError, match="out of valid range"):
+        flc.CatSetForest(objective="regression", n_estimators=1, device=device).fit(
+            [(np.arange(11, dtype=np.int64), bad_toks, 2)], np.array([0.0, 1.0] * 5)
+        )
+
+    # 9. Out-of-range and negative integer tokens at predict time on CPU and CUDA.
+    p_oov = m_l2.predict([[[-99, 100000, 1], []]], device=device)
+    assert np.all(np.isfinite(p_oov))

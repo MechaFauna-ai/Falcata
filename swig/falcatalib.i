@@ -140,6 +140,8 @@
 %ignore FLC_CatSetForestSaveToBuffer;
 %ignore FLC_CatSetForestLoadFromFile;
 %ignore FLC_CatSetForestLoadFromBuffer;
+%ignore FLC_CatSetForestSetVocab;
+%ignore FLC_CatSetForestGetVocab;
 %{
 /* Includes the header in the wrapper code */
 #include "../include/Falcata/export.h"
