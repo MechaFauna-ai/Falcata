@@ -116,7 +116,7 @@ Core Parameters
 
    -  **Note**: can be used only in CLI version; for language-specific packages you can use the correspondent functions
 
--  ``objective`` :raw-html:`<a id="objective" title="Permalink to this parameter" href="#objective">&#x1F517;&#xFE0E;</a>`, default = ``regression``, type = enum, options: ``regression``, ``regression_l1``, ``huber``, ``fair``, ``poisson``, ``quantile``, ``multi_quantile``, ``mape``, ``gamma``, ``tweedie``, ``survival_aft``, ``survival_cox``, ``rmse_with_uncertainty``, ``binary``, ``multiclass``, ``multiclassova``, ``cross_entropy``, ``cross_entropy_lambda``, ``lambdarank``, ``rank_xendcg``, aliases: ``objective_type``, ``app``, ``application``, ``loss``
+-  ``objective`` :raw-html:`<a id="objective" title="Permalink to this parameter" href="#objective">&#x1F517;&#xFE0E;</a>`, default = ``regression``, type = enum, options: ``regression``, ``regression_l1``, ``huber``, ``fair``, ``poisson``, ``quantile``, ``multi_quantile``, ``mape``, ``gamma``, ``tweedie``, ``survival_aft``, ``survival_cox``, ``rmse_with_uncertainty``, ``binary``, ``multiclass``, ``multiclassova``, ``cross_entropy``, ``cross_entropy_lambda``, ``lambdarank``, ``rank_xendcg``, ``query_softmax``, ``yetirank``, aliases: ``objective_type``, ``app``, ``application``, ``loss``
 
    -  regression application
 
@@ -176,7 +176,11 @@ Core Parameters
 
       -  ``rank_xendcg`` is faster than and achieves the similar performance as ``lambdarank``
 
-      -  label should be ``int`` type, and larger number represents the higher relevance (e.g. 0:bad, 1:fair, 2:good, 3:perfect)
+      -  for ``lambdarank`` and the default ``ndcg`` metric, label should be ``int`` type, and larger number represents the higher relevance (e.g. 0:bad, 1:fair, 2:good, 3:perfect)
+
+      -  ``query_softmax``, CatBoost-style listwise query softmax cross-entropy ranking objective (aliases: ``querysmax``, ``query_smax``, ``listnet``); normalizes each query's target distribution by total relevance ``sum(y)`` (all-zero queries produce zero gradients), supports non-negative continuous or integer labels (set ``metric=None`` for fractional labels), and uses inverse temperature ``query_softmax_beta``
+
+      -  ``yetirank``, CatBoost-style `YetiRank <https://proceedings.mlr.press/v14/gulin11a.html>`__ stochastic adjacent-pair ranking objective (alias: ``yeti_rank``); supports finite continuous or integer labels (set ``metric=None`` for non-integer or negative labels) and is controlled by ``yetirank_permutations``, ``yetirank_decay``, ``sigmoid``, and ``objective_seed``
 
    -  custom objective function (gradients and hessians not computed directly by Falcata)
 
@@ -1320,7 +1324,7 @@ Objective Parameters
 
 -  ``objective_seed`` :raw-html:`<a id="objective_seed" title="Permalink to this parameter" href="#objective_seed">&#x1F517;&#xFE0E;</a>`, default = ``5``, type = int
 
-   -  used only in ``rank_xendcg`` objective
+   -  used only in ``rank_xendcg`` and ``yetirank`` objectives
 
    -  random seed for objectives, if random process is needed
 
@@ -1350,7 +1354,7 @@ Objective Parameters
 
 -  ``sigmoid`` :raw-html:`<a id="sigmoid" title="Permalink to this parameter" href="#sigmoid">&#x1F517;&#xFE0E;</a>`, default = ``1.0``, type = double, constraints: ``sigmoid > 0.0``
 
-   -  used only in ``binary`` and ``multiclassova`` classification and in ``lambdarank`` applications
+   -  used only in ``binary`` and ``multiclassova`` classification and in ``lambdarank`` and ``yetirank`` applications
 
    -  parameter for the sigmoid function
 
@@ -1478,6 +1482,24 @@ Objective Parameters
 
    -  *New in version 4.1.0*
 
+-  ``query_softmax_beta`` :raw-html:`<a id="query_softmax_beta" title="Permalink to this parameter" href="#query_softmax_beta">&#x1F517;&#xFE0E;</a>`, default = ``1.0``, type = double, constraints: ``query_softmax_beta > 0.0``
+
+   -  used only in ``query_softmax`` application
+
+   -  inverse-temperature scale beta applied to query scores inside the listwise softmax
+
+-  ``yetirank_permutations`` :raw-html:`<a id="yetirank_permutations" title="Permalink to this parameter" href="#yetirank_permutations">&#x1F517;&#xFE0E;</a>`, default = ``10``, type = int, constraints: ``yetirank_permutations > 0``
+
+   -  used only in ``yetirank`` application
+
+   -  number of stochastic score-perturbed permutations averaged per query at each boosting round
+
+-  ``yetirank_decay`` :raw-html:`<a id="yetirank_decay" title="Permalink to this parameter" href="#yetirank_decay">&#x1F517;&#xFE0E;</a>`, default = ``0.85``, type = double, constraints: ``0.0 < yetirank_decay <= 1.0``
+
+   -  used only in ``yetirank`` application
+
+   -  geometric rank-position decay factor in ``(0, 1]`` applied to adjacent pairs ``(r, r + 1)`` as ``yetirank_decay^r``
+
 Metric Parameters
 -----------------
 
@@ -1521,7 +1543,7 @@ Metric Parameters
 
       -  ``rmse_with_uncertainty``, Gaussian negative log-likelihood for ``rmse_with_uncertainty`` regression (aliases: ``rmsewithuncertainty``, ``gaussian_nll``)
 
-      -  ``ndcg``, `NDCG <https://en.wikipedia.org/wiki/Discounted_cumulative_gain#Normalized_DCG>`__, aliases: ``lambdarank``, ``rank_xendcg``, ``xendcg``, ``xe_ndcg``, ``xe_ndcg_mart``, ``xendcg_mart``
+      -  ``ndcg``, `NDCG <https://en.wikipedia.org/wiki/Discounted_cumulative_gain#Normalized_DCG>`__, aliases: ``lambdarank``, ``rank_xendcg``, ``xendcg``, ``xe_ndcg``, ``xe_ndcg_mart``, ``xendcg_mart``, ``query_softmax``, ``querysmax``, ``query_smax``, ``listnet``, ``yetirank``, ``yeti_rank``
 
       -  ``map``, `MAP <https://makarandtapaswi.wordpress.com/2012/07/02/intuition-behind-average-precision-and-map/>`__, aliases: ``mean_average_precision``
 

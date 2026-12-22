@@ -54,6 +54,10 @@ class RankingObjective : public ObjectiveFunction {
       Log::Fatal("Ranking tasks require query information");
     }
     num_queries_ = metadata.num_queries();
+    if (num_data_ > 0 && (num_queries_ <= 0 || query_boundaries_[num_queries_] != num_data_)) {
+      Log::Fatal("Ranking tasks require valid query boundaries spanning all %d rows (got num_queries=%d).",
+                 num_data_, num_queries_);
+    }
     // initialize position bias vectors
     pos_biases_.resize(num_position_ids_, 0.0);
   }
@@ -99,6 +103,10 @@ class RankingObjective : public ObjectiveFunction {
                                        score_t* hessians) const = 0;
 
   virtual void UpdatePositionBiasFactors(const score_t* /*lambdas*/, const score_t* /*hessians*/) const {}
+
+  virtual bool SupportsPositionDebiasing() const { return false; }
+
+  virtual bool NeedsGlobalSortIndices() const { return true; }
 
   const char* GetName() const override = 0;
 
@@ -308,6 +316,8 @@ class LambdarankNDCG : public RankingObjective {
     }
     LogDebugPositionBiasFactors();
   }
+
+  bool SupportsPositionDebiasing() const override { return true; }
 
   const char* GetName() const override { return "lambdarank"; }
 
@@ -864,9 +874,338 @@ class RankXENDCG : public RankingObjective {
     return Common::Pow(2, static_cast<int>(l)) - g;
   }
 
+  bool NeedsGlobalSortIndices() const override { return false; }
+
   const char* GetName() const override { return "rank_xendcg"; }
 
  protected:
+  mutable std::vector<Random> rands_;
+};
+
+/*!
+ * \brief Listwise QuerySoftMax ranking objective (CatBoost QuerySoftMax / ListNet).
+ *
+ * For each query with items i = 0..cnt-1 and total relevance Y = sum_i y_i > 0:
+ *   p_i = softmax_i(beta * s)
+ *   L   = -sum_i (y_i / Y) * log(p_i)
+ *   g_i = beta * (p_i - y_i / Y)
+ *   h_i = beta^2 * p_i * (1 - p_i)
+ */
+class QuerySoftMax : public RankingObjective {
+ public:
+  explicit QuerySoftMax(const Config& config)
+      : RankingObjective(config), beta_(config.query_softmax_beta) {
+    ValidateBeta();
+  }
+
+  explicit QuerySoftMax(const std::vector<std::string>& strs)
+      : RankingObjective(strs), beta_(1.0) {
+    for (size_t i = 1; i < strs.size(); ++i) {
+      auto kv = Common::Split(strs[i].c_str(), ':');
+      if (kv.size() == 2 && kv[0] == std::string("beta")) {
+        double parsed = 1.0;
+        if (!Common::AtofAndCheck(kv[1].c_str(), &parsed)) {
+          Log::Fatal("query_softmax: invalid beta token '%s'", strs[i].c_str());
+        }
+        beta_ = parsed;
+      }
+    }
+    ValidateBeta();
+  }
+
+  ~QuerySoftMax() {}
+
+  void Init(const Metadata& metadata, data_size_t num_data) override {
+    RankingObjective::Init(metadata, num_data);
+    if (num_position_ids_ > 0) {
+      Log::Warning("query_softmax does not model position bias; position metadata will be ignored.");
+    }
+    for (data_size_t i = 0; i < num_data_; ++i) {
+      if (!std::isfinite(label_[i]) || label_[i] < static_cast<label_t>(0)) {
+        Log::Fatal("query_softmax: label must be finite and >= 0, but found %g at row %d",
+                   static_cast<double>(label_[i]), i);
+      }
+    }
+  }
+
+  inline void GetGradientsForOneQuery(data_size_t /*query_id*/, data_size_t cnt,
+                                      const label_t* label, const double* score,
+                                      score_t* lambdas,
+                                      score_t* hessians) const override {
+    if (cnt <= 1) {
+      for (data_size_t i = 0; i < cnt; ++i) {
+        lambdas[i] = static_cast<score_t>(0.0f);
+        hessians[i] = static_cast<score_t>(0.0f);
+      }
+      return;
+    }
+
+    double sum_label = 0.0;
+    for (data_size_t i = 0; i < cnt; ++i) {
+      sum_label += static_cast<double>(label[i]);
+    }
+    if (!(sum_label > 0.0) || !std::isfinite(sum_label)) {
+      std::fill_n(lambdas, cnt, static_cast<score_t>(0.0f));
+      std::fill_n(hessians, cnt, static_cast<score_t>(0.0f));
+      return;
+    }
+
+    double max_z = -std::numeric_limits<double>::infinity();
+    for (data_size_t i = 0; i < cnt; ++i) {
+      const double z = beta_ * score[i];
+      if (!std::isfinite(z)) {
+        std::fill_n(lambdas, cnt, static_cast<score_t>(0.0f));
+        std::fill_n(hessians, cnt, static_cast<score_t>(0.0f));
+        return;
+      }
+      if (z > max_z) {
+        max_z = z;
+      }
+    }
+
+    thread_local std::vector<double> exp_buf;
+    exp_buf.resize(static_cast<size_t>(cnt));
+    double sum_exp = 0.0;
+    for (data_size_t i = 0; i < cnt; ++i) {
+      const double e = std::exp(beta_ * score[i] - max_z);
+      exp_buf[static_cast<size_t>(i)] = e;
+      sum_exp += e;
+    }
+    if (!(sum_exp > 0.0) || !std::isfinite(sum_exp)) {
+      std::fill_n(lambdas, cnt, static_cast<score_t>(0.0f));
+      std::fill_n(hessians, cnt, static_cast<score_t>(0.0f));
+      return;
+    }
+
+    const double inv_sum_exp = 1.0 / sum_exp;
+    const double inv_sum_label = 1.0 / sum_label;
+    const double beta2 = beta_ * beta_;
+    for (data_size_t i = 0; i < cnt; ++i) {
+      const double p = exp_buf[static_cast<size_t>(i)] * inv_sum_exp;
+      const double target_p = static_cast<double>(label[i]) * inv_sum_label;
+      lambdas[i] = static_cast<score_t>(beta_ * (p - target_p));
+      hessians[i] = static_cast<score_t>(beta2 * p * (1.0 - p));
+    }
+  }
+
+  bool NeedsGlobalSortIndices() const override { return false; }
+
+  const char* GetName() const override { return "query_softmax"; }
+
+  std::string ToString() const override {
+    std::stringstream str_buf;
+    str_buf << GetName() << " beta:" << std::setprecision(std::numeric_limits<double>::max_digits10) << beta_;
+    return str_buf.str();
+  }
+
+ protected:
+  void ValidateBeta() const {
+    if (!std::isfinite(beta_) || beta_ <= 0.0 || !std::isfinite(static_cast<score_t>(beta_ * beta_))) {
+      Log::Fatal("query_softmax_beta must be finite, > 0, and have finite squared scale in score_t, got %g", beta_);
+    }
+  }
+
+  double beta_ = 1.0;
+};
+
+/*!
+ * \brief Stochastic adjacent-pair ranking objective (YetiRank, Gulin et al. 2011).
+ *
+ * For each query, draws `yetirank_permutations` logistic-noise perturbations of the model scores,
+ * sorts each perturbed ranking in descending order (ties broken by ascending row index), and
+ * averages position-decayed (`yetirank_decay^r`) adjacent-pair logistic gradients and Hessians
+ * weighted by `|y_a - y_b|`.
+ */
+class YetiRank : public RankingObjective {
+ public:
+  explicit YetiRank(const Config& config)
+      : RankingObjective(config),
+        sigmoid_(config.sigmoid),
+        num_permutations_(config.yetirank_permutations),
+        decay_(config.yetirank_decay) {
+    ValidateParams();
+  }
+
+  explicit YetiRank(const std::vector<std::string>& strs)
+      : RankingObjective(strs), sigmoid_(1.0), num_permutations_(10), decay_(0.85) {
+    for (size_t i = 1; i < strs.size(); ++i) {
+      auto kv = Common::Split(strs[i].c_str(), ':');
+      if (kv.size() != 2) {
+        continue;
+      }
+      if (kv[0] == std::string("sigmoid")) {
+        double v = 1.0;
+        if (!Common::AtofAndCheck(kv[1].c_str(), &v)) {
+          Log::Fatal("yetirank: invalid sigmoid token '%s'", strs[i].c_str());
+        }
+        sigmoid_ = v;
+      } else if (kv[0] == std::string("permutations")) {
+        int v = 10;
+        if (!Common::AtoiAndCheck(kv[1].c_str(), &v)) {
+          Log::Fatal("yetirank: invalid permutations token '%s'", strs[i].c_str());
+        }
+        num_permutations_ = v;
+      } else if (kv[0] == std::string("decay")) {
+        double v = 0.85;
+        if (!Common::AtofAndCheck(kv[1].c_str(), &v)) {
+          Log::Fatal("yetirank: invalid decay token '%s'", strs[i].c_str());
+        }
+        decay_ = v;
+      } else if (kv[0] == std::string("seed")) {
+        int v = 0;
+        if (!Common::AtoiAndCheck(kv[1].c_str(), &v)) {
+          Log::Fatal("yetirank: invalid seed token '%s'", strs[i].c_str());
+        }
+        seed_ = v;
+      }
+    }
+    ValidateParams();
+  }
+
+  ~YetiRank() {}
+
+  void Init(const Metadata& metadata, data_size_t num_data) override {
+    RankingObjective::Init(metadata, num_data);
+    if (num_position_ids_ > 0) {
+      Log::Warning("yetirank does not model position bias; position metadata will be ignored.");
+    }
+    for (data_size_t i = 0; i < num_data_; ++i) {
+      if (!std::isfinite(label_[i])) {
+        Log::Fatal("yetirank: label must be finite, but found %g at row %d",
+                   static_cast<double>(label_[i]), i);
+      }
+    }
+    data_size_t max_query_size = 1;
+    for (data_size_t q = 0; q < num_queries_; ++q) {
+      max_query_size = std::max(max_query_size, query_boundaries_[q + 1] - query_boundaries_[q]);
+    }
+    decay_powers_.resize(static_cast<size_t>(max_query_size));
+    for (data_size_t r = 0; r < max_query_size; ++r) {
+      decay_powers_[static_cast<size_t>(r)] = std::pow(decay_, static_cast<double>(r));
+    }
+    rands_.clear();
+    rands_.reserve(static_cast<size_t>(num_queries_));
+    for (data_size_t q = 0; q < num_queries_; ++q) {
+      const int q_seed = static_cast<int>(static_cast<uint32_t>(seed_) + static_cast<uint32_t>(q));
+      rands_.emplace_back(q_seed);
+    }
+  }
+
+  inline void GetGradientsForOneQuery(data_size_t query_id, data_size_t cnt,
+                                      const label_t* label, const double* score,
+                                      score_t* lambdas,
+                                      score_t* hessians) const override {
+    if (cnt <= 1) {
+      for (data_size_t i = 0; i < cnt; ++i) {
+        lambdas[i] = static_cast<score_t>(0.0f);
+        hessians[i] = static_cast<score_t>(0.0f);
+      }
+      return;
+    }
+
+    for (data_size_t i = 0; i < cnt; ++i) {
+      if (!std::isfinite(score[i])) {
+        std::fill_n(lambdas, cnt, static_cast<score_t>(0.0f));
+        std::fill_n(hessians, cnt, static_cast<score_t>(0.0f));
+        return;
+      }
+    }
+
+    thread_local std::vector<double> perturbed;
+    thread_local std::vector<data_size_t> idx;
+    thread_local std::vector<double> acc_g;
+    thread_local std::vector<double> acc_h;
+    const size_t n = static_cast<size_t>(cnt);
+    perturbed.resize(n);
+    idx.resize(n);
+    acc_g.assign(n, 0.0);
+    acc_h.assign(n, 0.0);
+
+    const double inv_sigmoid = 1.0 / sigmoid_;
+    const double inv_perms = 1.0 / static_cast<double>(num_permutations_);
+    constexpr double kClampEps = 1e-7;
+
+    for (int p = 0; p < num_permutations_; ++p) {
+      for (data_size_t i = 0; i < cnt; ++i) {
+        double u = static_cast<double>(rands_[query_id].NextFloat());
+        if (u < kClampEps) {
+          u = kClampEps;
+        } else if (u > 1.0 - kClampEps) {
+          u = 1.0 - kClampEps;
+        }
+        perturbed[static_cast<size_t>(i)] = score[i] + inv_sigmoid * std::log(u / (1.0 - u));
+        idx[static_cast<size_t>(i)] = i;
+      }
+
+      const double* const perturbed_ptr = perturbed.data();
+      std::sort(idx.begin(), idx.end(), [perturbed_ptr](data_size_t a, data_size_t b) {
+        const double pa = perturbed_ptr[static_cast<size_t>(a)];
+        const double pb = perturbed_ptr[static_cast<size_t>(b)];
+        return pa != pb ? pa > pb : a < b;
+      });
+
+      for (data_size_t r = 0; r + 1 < cnt; ++r) {
+        const data_size_t a = idx[static_cast<size_t>(r)];
+        const data_size_t b = idx[static_cast<size_t>(r + 1)];
+        const label_t la = label[a];
+        const label_t lb = label[b];
+        if (la == lb) {
+          continue;
+        }
+        const data_size_t high = (la > lb) ? a : b;
+        const data_size_t low = (la > lb) ? b : a;
+        const double diff_y = std::fabs(static_cast<double>(la) - static_cast<double>(lb));
+        const double w = decay_powers_[static_cast<size_t>(r)] * diff_y * inv_perms;
+        const double x = sigmoid_ * (score[high] - score[low]);
+        const double abs_x = std::fabs(x);
+        const double em = std::exp(-abs_x);
+        const double denom = 1.0 + em;
+        const double rho = (x >= 0.0) ? (em / denom) : (1.0 / denom);
+        const double curvature = em / (denom * denom);
+        const double dg = sigmoid_ * w * rho;
+        const double dh = sigmoid_ * sigmoid_ * w * curvature;
+        acc_g[static_cast<size_t>(high)] -= dg;
+        acc_g[static_cast<size_t>(low)] += dg;
+        acc_h[static_cast<size_t>(high)] += dh;
+        acc_h[static_cast<size_t>(low)] += dh;
+      }
+    }
+
+    for (data_size_t i = 0; i < cnt; ++i) {
+      lambdas[i] = static_cast<score_t>(acc_g[static_cast<size_t>(i)]);
+      hessians[i] = static_cast<score_t>(acc_h[static_cast<size_t>(i)]);
+    }
+  }
+
+  const char* GetName() const override { return "yetirank"; }
+
+  std::string ToString() const override {
+    std::stringstream str_buf;
+    str_buf << GetName()
+            << " sigmoid:" << std::setprecision(std::numeric_limits<double>::max_digits10) << sigmoid_
+            << " permutations:" << num_permutations_
+            << " decay:" << std::setprecision(std::numeric_limits<double>::max_digits10) << decay_
+            << " seed:" << seed_;
+    return str_buf.str();
+  }
+
+ protected:
+  void ValidateParams() const {
+    if (!std::isfinite(sigmoid_) || sigmoid_ <= 0.0 || !std::isfinite(static_cast<score_t>(sigmoid_ * sigmoid_))) {
+      Log::Fatal("yetirank: sigmoid must be finite, > 0, and have finite squared scale in score_t, got %g", sigmoid_);
+    }
+    if (num_permutations_ <= 0) {
+      Log::Fatal("yetirank_permutations must be > 0, got %d", num_permutations_);
+    }
+    if (!std::isfinite(decay_) || decay_ <= 0.0 || decay_ > 1.0) {
+      Log::Fatal("yetirank_decay must be in (0, 1], got %g", decay_);
+    }
+  }
+
+  double sigmoid_ = 1.0;
+  int num_permutations_ = 10;
+  double decay_ = 0.85;
+  std::vector<double> decay_powers_;
   mutable std::vector<Random> rands_;
 };
 

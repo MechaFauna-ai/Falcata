@@ -159,8 +159,12 @@ template <typename T>
 __device__ __forceinline__ T ShuffleReduceMaxWarp(T value, const data_size_t len) {
   if (len > 0) {
     const uint32_t mask = 0xffffffff;
+    const data_size_t lane = static_cast<data_size_t>(threadIdx.x % warpSize);
     for (int offset = warpSize / 2; offset > 0; offset >>= 1) {
-      value = max(value, __shfl_down_sync(mask, value, offset));
+      const T other_value = __shfl_down_sync(mask, value, offset);
+      if (lane + offset < len) {
+        value = (other_value > value) ? other_value : value;
+      }
     }
   }
   return value;
@@ -182,7 +186,7 @@ __device__ __forceinline__ T ShuffleReduceMax(T value, T* shared_mem_buffer, con
   __syncthreads();
   const data_size_t num_warp = static_cast<data_size_t>((len + warpSize - 1) / warpSize);
   if (warpID == 0) {
-    value = (warpLane < num_warp ? shared_mem_buffer[warpLane] : 0);
+    value = (warpLane < num_warp ? shared_mem_buffer[warpLane] : shared_mem_buffer[0]);
     value = ShuffleReduceMaxWarp<T>(value, num_warp);
   }
   return value;

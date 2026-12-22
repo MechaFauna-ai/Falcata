@@ -126,6 +126,22 @@ _VALID_METRIC_NDCG = 8
 
 _BINARY_OBJECTIVES = frozenset({"binary", "binary_logloss", "focal", "binary_focal", "focal_loss"})
 _FOCAL_OBJECTIVES = frozenset({"focal", "binary_focal", "focal_loss"})
+_RANKING_OBJECTIVES = frozenset(
+    {
+        "lambdarank",
+        "rank_xendcg",
+        "xendcg",
+        "xe_ndcg",
+        "xe_ndcg_mart",
+        "xendcg_mart",
+        "query_softmax",
+        "querysmax",
+        "query_smax",
+        "listnet",
+        "yetirank",
+        "yeti_rank",
+    }
+)
 
 # Aggregation mode constants matching C++ Falcata::kEnsembleAgg*
 _AGG_MARGIN_MEAN = 0
@@ -1942,6 +1958,7 @@ class Ensemble:
         obj_str = str(obj_raw).lower()
         self._is_binary: bool = obj_str in _BINARY_OBJECTIVES
         self._is_focal: bool = obj_str in _FOCAL_OBJECTIVES or float(self.params.get("focal_gamma", 0.0)) > 0.0
+        self._is_ranking: bool = obj_str in _RANKING_OBJECTIVES
         self._sigmoid: float = float(_get_param_by_aliases(self.params, "sigmoid", 1.0))
         self._member_sigmoids: List[float] = []
         self._member_is_rf: List[bool] = []
@@ -2021,22 +2038,39 @@ class Ensemble:
                 m0 = str(m_list[0]).lower()
                 if m0 == "":
                     pass
-                elif not self._is_binary and m0 in ("rmse", "l2_root", "root_mean_squared_error"):
+                elif self._is_ranking and (m0 == "ndcg" or m0 in _RANKING_OBJECTIVES):
+                    kind = _VALID_METRIC_NDCG
+                elif (
+                    not self._is_binary
+                    and not self._is_ranking
+                    and m0 in ("rmse", "l2_root", "root_mean_squared_error")
+                ):
                     kind = _VALID_METRIC_RMSE
-                elif not self._is_binary and m0 in ("l2", "regression", "regression_l2", "mse", "mean_squared_error"):
+                elif (
+                    not self._is_binary
+                    and not self._is_ranking
+                    and m0 in ("l2", "regression", "regression_l2", "mse", "mean_squared_error")
+                ):
                     kind = _VALID_METRIC_L2
                 elif self._is_binary and m0 in ("binary_focal", "focal", "focal_loss"):
                     kind = _VALID_METRIC_BINARY_FOCAL
                 elif self._is_binary and m0 in ("binary_logloss", "binary"):
                     kind = _VALID_METRIC_BINARY_LOGLOSS
                 elif require_supported:
-                    supported = "binary_logloss, binary_focal" if self._is_binary else "l2, rmse"
+                    if self._is_ranking:
+                        supported = "ndcg"
+                    elif self._is_binary:
+                        supported = "binary_logloss, binary_focal"
+                    else:
+                        supported = "l2, rmse"
                     raise ValueError(
                         f"Ensemble fold validation does not support metric={m0!r} "
                         f"(supported for this objective: {supported})"
                     )
         if kind is None:
-            if self._is_focal:
+            if self._is_ranking:
+                kind = _VALID_METRIC_NDCG
+            elif self._is_focal:
                 kind = _VALID_METRIC_BINARY_FOCAL
             elif self._is_binary:
                 kind = _VALID_METRIC_BINARY_LOGLOSS

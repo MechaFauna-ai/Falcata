@@ -28,7 +28,7 @@ Control gradient and hessian quantization with `quant_mode` (CUDA only; CPU trai
 | `num_grad_quant_bins` | `quant_bins` | `0` (auto) | Number of quantization bins (`[2, 32767]`, the `int16` range of per-row quantized hessians; clamped to `<= 256` for objectives with non-constant hessians). `0` selects `4` for `stochastic` and `64` for `fixedpoint`; `stochastic` automatically promotes to `16` (`64` for constant-hessian objectives) on large datasets with small leaves (`>= 100k` rows and `< 4096` expected rows per leaf, excluding multiclass and `>= 50:1`-imbalanced binary). Training rejects bin counts whose histogram sums could overflow at your row count. |
 | `use_quantized_grad` | — | `false` | Legacy LightGBM toggle. When `quant_mode="auto"`, setting `use_quantized_grad=True` selects `quant_mode="stochastic"`. |
 | `stochastic_rounding` | — | `true` | Applies when `use_quantized_grad=True` / `quant_mode="stochastic"`. Uses deterministic Philox per-row noise so runs are repeatable. |
-| `quant_train_renew_leaf` | — | `false` | Recomputes final leaf values of each tree using the original unquantized gradients and hessians. Especially helpful for **ranking objectives** (`lambdarank`, `rank_xendcg`) and high-skew losses. |
+| `quant_train_renew_leaf` | — | `false` | Recomputes final leaf values of each tree using the original unquantized gradients and hessians. Especially helpful for **ranking objectives** (`lambdarank`, `rank_xendcg`, `query_softmax`, `yetirank`) and high-skew losses. |
 
 ### Example: Comparing Quantization Modes
 
@@ -118,7 +118,7 @@ params = {
 Even with `deterministic=True`, the following modes are **not** guaranteed run-to-run bit-identical on CUDA:
 
 - **Multi-GPU training (`num_gpu > 1`)**: NCCL histogram all-reduce order can differ across runs and from single-GPU models.
-- **Ranking objectives**: `lambdarank` with `deterministic=False` uses floating-point `atomicAdd_block` in its gradient kernel; `deterministic=True` selects its ordered kernel (`rank_xendcg` uses block reductions without float atomics, though `config.h` lists ranking conservatively as an exception).
+- **Ranking objectives**: `lambdarank` with `deterministic=False` uses floating-point `atomicAdd_block` in its gradient kernel; `deterministic=True` selects its ordered kernel (`rank_xendcg`, `query_softmax`, and `yetirank` use zero-atomic block/two-pass reductions, though `config.h` lists ranking conservatively as an exception).
 - **Multi-target vector-leaf trees (`tree_mode="vector_leaf"`)** without quantization.
 - **Linear trees (`linear_tree=True`)**: `nonquant_deterministic` does not cover `linear_tree=True` histogram accumulation on CUDA (the FP64 linear-tree Gram reduction itself is already a fixed-order deterministic reduction; Ozaki II Tensor Cores are selected purely for speed).
 

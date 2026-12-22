@@ -45,7 +45,7 @@ default = `train`, type = enum, options: `train`, `predict`, `convert_model`, `r
 
 #### objective
 
-default = `regression`, type = enum, options: `regression`, `regression_l1`, `huber`, `fair`, `poisson`, `quantile`, `multi_quantile`, `mape`, `gamma`, `tweedie`, `survival_aft`, `survival_cox`, `rmse_with_uncertainty`, `binary`, `multiclass`, `multiclassova`, `cross_entropy`, `cross_entropy_lambda`, `lambdarank`, `rank_xendcg`, aliases: `objective_type`, `app`, `application`, `loss`
+default = `regression`, type = enum, options: `regression`, `regression_l1`, `huber`, `fair`, `poisson`, `quantile`, `multi_quantile`, `mape`, `gamma`, `tweedie`, `survival_aft`, `survival_cox`, `rmse_with_uncertainty`, `binary`, `multiclass`, `multiclassova`, `cross_entropy`, `cross_entropy_lambda`, `lambdarank`, `rank_xendcg`, `query_softmax`, `yetirank`, aliases: `objective_type`, `app`, `application`, `loss`
 
 - regression application
     - `regression`, L2 loss, aliases: `regression_l2`, `l2`, `mean_squared_error`, `mse`, `l2_root`, `root_mean_squared_error`, `rmse`
@@ -76,7 +76,9 @@ default = `regression`, type = enum, options: `regression`, `regression_l1`, `hu
     - `lambdarank`, [lambdarank](https://proceedings.neurips.cc/paper/2006/hash/af44c4c56f385c43f2529f9b1b018f6a-Abstract.html) objective. [label_gain](#label_gain) can be used to set the gain (weight) of `int` label and all values in `label` must be smaller than number of elements in `label_gain`
     - `rank_xendcg`, [XE_NDCG_MART](https://arxiv.org/abs/1911.09798) ranking objective function, aliases: `xendcg`, `xe_ndcg`, `xe_ndcg_mart`, `xendcg_mart`
     - `rank_xendcg` is faster than and achieves the similar performance as `lambdarank`
-    - label should be `int` type, and larger number represents the higher relevance (e.g. 0:bad, 1:fair, 2:good, 3:perfect)
+    - for `lambdarank` and the default `ndcg` metric, label should be `int` type, and larger number represents the higher relevance (e.g. 0:bad, 1:fair, 2:good, 3:perfect)
+    - `query_softmax`, CatBoost-style listwise query softmax cross-entropy ranking objective (aliases: `querysmax`, `query_smax`, `listnet`); normalizes each query's target distribution by total relevance `sum(y)` (all-zero queries produce zero gradients), supports non-negative continuous or integer labels (set `metric=None` for fractional labels), and uses inverse temperature `query_softmax_beta`
+    - `yetirank`, CatBoost-style [YetiRank](https://proceedings.mlr.press/v14/gulin11a.html) stochastic adjacent-pair ranking objective (alias: `yeti_rank`); supports finite continuous or integer labels (set `metric=None` for non-integer or negative labels) and is controlled by `yetirank_permutations`, `yetirank_decay`, `sigmoid`, and `objective_seed`
 - custom objective function (gradients and hessians not computed directly by Falcata)
     - `custom`
     - must be passed through parameters explicitly in the C API
@@ -1199,7 +1201,7 @@ default = `gbdt_prediction.cpp`, type = string, aliases: `convert_model_file`
 
 default = `5`, type = int
 
-- used only in `rank_xendcg` objective
+- used only in `rank_xendcg` and `yetirank` objectives
 - random seed for objectives, if random process is needed
 
 #### num_class
@@ -1230,7 +1232,7 @@ default = `1.0`, type = double, constraints: `scale_pos_weight > 0.0`
 
 default = `1.0`, type = double, constraints: `sigmoid > 0.0`
 
-- used only in `binary` and `multiclassova` classification and in `lambdarank` applications
+- used only in `binary` and `multiclassova` classification and in `lambdarank` and `yetirank` applications
 - parameter for the sigmoid function
 
 #### focal_gamma
@@ -1367,6 +1369,27 @@ default = `0.0`, type = double, constraints: `lambdarank_position_bias_regulariz
 - larger values reduce the inferred position bias factors
 - *New in version 4.1.0*
 
+#### query_softmax_beta
+
+default = `1.0`, type = double, constraints: `query_softmax_beta > 0.0`
+
+- used only in `query_softmax` application
+- inverse-temperature scale beta applied to query scores inside the listwise softmax
+
+#### yetirank_permutations
+
+default = `10`, type = int, constraints: `yetirank_permutations > 0`
+
+- used only in `yetirank` application
+- number of stochastic score-perturbed permutations averaged per query at each boosting round
+
+#### yetirank_decay
+
+default = `0.85`, type = double, constraints: `0.0 < yetirank_decay <= 1.0`
+
+- used only in `yetirank` application
+- geometric rank-position decay factor in `(0, 1]` applied to adjacent pairs `(r, r + 1)` as `yetirank_decay^r`
+
 ## Metric Parameters
 
 #### metric
@@ -1392,7 +1415,7 @@ default = `""`, type = multi-enum, aliases: `metrics`, `metric_types`
     - `cox_nll`, Breslow negative partial log-likelihood for **survival_cox** (aliases: `cox-nloglik`, `cox_nloglik`)
     - `c_index`, Harrell's concordance index for survival models (aliases: `concordance_index`, `harrell_c`)
     - `rmse_with_uncertainty`, Gaussian negative log-likelihood for `rmse_with_uncertainty` regression (aliases: `rmsewithuncertainty`, `gaussian_nll`)
-    - `ndcg`, [NDCG](https://en.wikipedia.org/wiki/Discounted_cumulative_gain#Normalized_DCG), aliases: `lambdarank`, `rank_xendcg`, `xendcg`, `xe_ndcg`, `xe_ndcg_mart`, `xendcg_mart`
+    - `ndcg`, [NDCG](https://en.wikipedia.org/wiki/Discounted_cumulative_gain#Normalized_DCG), aliases: `lambdarank`, `rank_xendcg`, `xendcg`, `xe_ndcg`, `xe_ndcg_mart`, `xendcg_mart`, `query_softmax`, `querysmax`, `query_smax`, `listnet`, `yetirank`, `yeti_rank`
     - `map`, [MAP](https://makarandtapaswi.wordpress.com/2012/07/02/intuition-behind-average-precision-and-map/), aliases: `mean_average_precision`
     - `auc`, [AUC](https://en.wikipedia.org/wiki/Receiver_operating_characteristic#Area_under_the_curve)
     - `average_precision`, [average precision score](https://scikit-learn.org/stable/modules/generated/sklearn.metrics.average_precision_score.html)

@@ -417,6 +417,7 @@ void Booster::ResetConfig(const char* parameters) {
         "boost_from_average", "reg_sqrt", "alpha", "quantile_alpha", "quantile_non_crossing",
         "fair_c", "poisson_max_delta_step", "tweedie_variance_power",
         "lambdarank_truncation_level", "lambdarank_norm", "label_gain", "lambdarank_position_bias_regularization",
+        "query_softmax_beta", "yetirank_permutations", "yetirank_decay",
         "aft_loss_distribution", "aft_loss_distribution_scale"};
     static const char* const kMetricParameters[] = {"eval_at", "multi_error_top_k", "auc_mu_weights"};
     // a model-loaded booster has no objective or metrics to rebuild: its parameter resets only update config_

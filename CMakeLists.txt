@@ -1410,6 +1410,7 @@ if(BUILD_CPP_TEST)
         tests/cpp_tests/test_cuda_random_advance.cpp
         tests/cpp_tests/test_cuda_rank_xendcg_query_bounds.cpp
         tests/cpp_tests/test_cuda_rank_xendcg_parity.cu
+        tests/cpp_tests/test_cuda_query_softmax_yetirank.cpp
         tests/cpp_tests/test_cuda_binary_init_score.cpp
         tests/cpp_tests/test_cuda_row_data_partitions.cpp
         tests/cpp_tests/test_cuda_compact_fill_from_cols.cpp

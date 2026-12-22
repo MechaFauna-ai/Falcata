@@ -151,7 +151,7 @@ struct Config {
   // [no-automatically-extract]
   // [no-save]
   // type = enum
-  // options = regression, regression_l1, huber, fair, poisson, quantile, multi_quantile, mape, gamma, tweedie, survival_aft, survival_cox, rmse_with_uncertainty, binary, multiclass, multiclassova, cross_entropy, cross_entropy_lambda, lambdarank, rank_xendcg
+  // options = regression, regression_l1, huber, fair, poisson, quantile, multi_quantile, mape, gamma, tweedie, survival_aft, survival_cox, rmse_with_uncertainty, binary, multiclass, multiclassova, cross_entropy, cross_entropy_lambda, lambdarank, rank_xendcg, query_softmax, yetirank
   // alias = objective_type, app, application, loss
   // desc = regression application
   // descl2 = ``regression``, L2 loss, aliases: ``regression_l2``, ``l2``, ``mean_squared_error``, ``mse``, ``l2_root``, ``root_mean_squared_error``, ``rmse``
@@ -182,7 +182,9 @@ struct Config {
   // descl2 = ``lambdarank``, `lambdarank <https://proceedings.neurips.cc/paper/2006/hash/af44c4c56f385c43f2529f9b1b018f6a-Abstract.html>`__ objective. `label_gain <#label_gain>`__ can be used to set the gain (weight) of ``int`` label and all values in ``label`` must be smaller than number of elements in ``label_gain``
   // descl2 = ``rank_xendcg``, `XE_NDCG_MART <https://arxiv.org/abs/1911.09798>`__ ranking objective function, aliases: ``xendcg``, ``xe_ndcg``, ``xe_ndcg_mart``, ``xendcg_mart``
   // descl2 = ``rank_xendcg`` is faster than and achieves the similar performance as ``lambdarank``
-  // descl2 = label should be ``int`` type, and larger number represents the higher relevance (e.g. 0:bad, 1:fair, 2:good, 3:perfect)
+  // descl2 = for ``lambdarank`` and the default ``ndcg`` metric, label should be ``int`` type, and larger number represents the higher relevance (e.g. 0:bad, 1:fair, 2:good, 3:perfect)
+  // descl2 = ``query_softmax``, CatBoost-style listwise query softmax cross-entropy ranking objective (aliases: ``querysmax``, ``query_smax``, ``listnet``); normalizes each query's target distribution by total relevance ``sum(y)`` (all-zero queries produce zero gradients), supports non-negative continuous or integer labels (set ``metric=None`` for fractional labels), and uses inverse temperature ``query_softmax_beta``
+  // descl2 = ``yetirank``, CatBoost-style `YetiRank <https://proceedings.mlr.press/v14/gulin11a.html>`__ stochastic adjacent-pair ranking objective (alias: ``yeti_rank``); supports finite continuous or integer labels (set ``metric=None`` for non-integer or negative labels) and is controlled by ``yetirank_permutations``, ``yetirank_decay``, ``sigmoid``, and ``objective_seed``
   // desc = custom objective function (gradients and hessians not computed directly by Falcata)
   // descl2 = ``custom``
   // descl2 = must be passed through parameters explicitly in the C API
@@ -1105,7 +1107,7 @@ struct Config {
   #pragma region Objective Parameters
   #endif  // __NVCC__
 
-  // desc = used only in ``rank_xendcg`` objective
+  // desc = used only in ``rank_xendcg`` and ``yetirank`` objectives
   // desc = random seed for objectives, if random process is needed
   int objective_seed = 5;
 
@@ -1129,7 +1131,7 @@ struct Config {
   double scale_pos_weight = 1.0;
 
   // check = >0.0
-  // desc = used only in ``binary`` and ``multiclassova`` classification and in ``lambdarank`` applications
+  // desc = used only in ``binary`` and ``multiclassova`` classification and in ``lambdarank`` and ``yetirank`` applications
   // desc = parameter for the sigmoid function
   double sigmoid = 1.0;
 
@@ -1233,6 +1235,22 @@ struct Config {
   // desc = *New in version 4.1.0*
   double lambdarank_position_bias_regularization = 0.0;
 
+  // check = >0.0
+  // desc = used only in ``query_softmax`` application
+  // desc = inverse-temperature scale beta applied to query scores inside the listwise softmax
+  double query_softmax_beta = 1.0;
+
+  // check = >0
+  // desc = used only in ``yetirank`` application
+  // desc = number of stochastic score-perturbed permutations averaged per query at each boosting round
+  int yetirank_permutations = 10;
+
+  // check = >0.0
+  // check = <=1.0
+  // desc = used only in ``yetirank`` application
+  // desc = geometric rank-position decay factor in ``(0, 1]`` applied to adjacent pairs ``(r, r + 1)`` as ``yetirank_decay^r``
+  double yetirank_decay = 0.85;
+
   #ifndef __NVCC__
   #pragma endregion
 
@@ -1263,7 +1281,7 @@ struct Config {
   // descl2 = ``cox_nll``, Breslow negative partial log-likelihood for **survival_cox** (aliases: ``cox-nloglik``, ``cox_nloglik``)
   // descl2 = ``c_index``, Harrell's concordance index for survival models (aliases: ``concordance_index``, ``harrell_c``)
   // descl2 = ``rmse_with_uncertainty``, Gaussian negative log-likelihood for ``rmse_with_uncertainty`` regression (aliases: ``rmsewithuncertainty``, ``gaussian_nll``)
-  // descl2 = ``ndcg``, `NDCG <https://en.wikipedia.org/wiki/Discounted_cumulative_gain#Normalized_DCG>`__, aliases: ``lambdarank``, ``rank_xendcg``, ``xendcg``, ``xe_ndcg``, ``xe_ndcg_mart``, ``xendcg_mart``
+  // descl2 = ``ndcg``, `NDCG <https://en.wikipedia.org/wiki/Discounted_cumulative_gain#Normalized_DCG>`__, aliases: ``lambdarank``, ``rank_xendcg``, ``xendcg``, ``xe_ndcg``, ``xe_ndcg_mart``, ``xendcg_mart``, ``query_softmax``, ``querysmax``, ``query_smax``, ``listnet``, ``yetirank``, ``yeti_rank``
   // descl2 = ``map``, `MAP <https://makarandtapaswi.wordpress.com/2012/07/02/intuition-behind-average-precision-and-map/>`__, aliases: ``mean_average_precision``
   // descl2 = ``auc``, `AUC <https://en.wikipedia.org/wiki/Receiver_operating_characteristic#Area_under_the_curve>`__
   // descl2 = ``average_precision``, `average precision score <https://scikit-learn.org/stable/modules/generated/sklearn.metrics.average_precision_score.html>`__
@@ -1609,6 +1627,11 @@ inline std::string ParseObjectiveAlias(const std::string& type) {
   } else if (type == std::string("rank_xendcg") || type == std::string("xendcg") || type == std::string("xe_ndcg")
              || type == std::string("xe_ndcg_mart") || type == std::string("xendcg_mart")) {
     return "rank_xendcg";
+  } else if (type == std::string("query_softmax") || type == std::string("querysmax")
+             || type == std::string("query_smax") || type == std::string("listnet")) {
+    return "query_softmax";
+  } else if (type == std::string("yetirank") || type == std::string("yeti_rank")) {
+    return "yetirank";
   } else if (type == std::string("none") || type == std::string("null") || type == std::string("custom") || type == std::string("na")) {
     return "custom";
   }
@@ -1627,7 +1650,9 @@ inline std::string ParseMetricAlias(const std::string& type) {
   } else if (type == std::string("focal") || type == std::string("binary_focal") || type == std::string("focal_loss")) {
     return "binary_focal";
   } else if (type == std::string("ndcg") || type == std::string("lambdarank") || type == std::string("rank_xendcg")
-             || type == std::string("xendcg") || type == std::string("xe_ndcg") || type == std::string("xe_ndcg_mart") || type == std::string("xendcg_mart")) {
+             || type == std::string("xendcg") || type == std::string("xe_ndcg") || type == std::string("xe_ndcg_mart") || type == std::string("xendcg_mart")
+             || type == std::string("query_softmax") || type == std::string("querysmax") || type == std::string("query_smax") || type == std::string("listnet")
+             || type == std::string("yetirank") || type == std::string("yeti_rank")) {
     return "ndcg";
   } else if (type == std::string("map") || type == std::string("mean_average_precision")) {
     return "map";

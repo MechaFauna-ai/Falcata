@@ -53,6 +53,10 @@ ObjectiveFunction* ObjectiveFunction::CreateObjectiveFunctionCUDA(const std::str
     return new CUDALambdarankNDCG(config);
   } else if (type == std::string("rank_xendcg")) {
     return new CUDARankXENDCG(config);
+  } else if (type == std::string("query_softmax")) {
+    return new CUDAQuerySoftMax(config);
+  } else if (type == std::string("yetirank")) {
+    return new CUDAYetiRank(config);
   } else if (type == std::string("multi_regression")) {
     return new CUDAMultiRegressionL2(config);
   } else if (type == std::string("multiclass")) {
@@ -87,7 +91,7 @@ ObjectiveFunction* ObjectiveFunction::CreateObjectiveFunctionCUDA(const std::str
 bool ObjectiveFunction::HasCUDAObjective(const std::string& type) {
   // the types CreateObjectiveFunctionCUDA builds a CUDA class for
   for (const char* cuda_type : {"regression", "regression_l1", "quantile", "multi_quantile", "huber", "fair", "poisson", "binary",
-                                "lambdarank", "rank_xendcg", "multi_regression", "multiclass", "multiclassova",
+                                "lambdarank", "rank_xendcg", "query_softmax", "yetirank", "multi_regression", "multiclass", "multiclassova",
                                 "cross_entropy", "cross_entropy_lambda", "mape", "gamma", "tweedie",
                                 "survival_aft", "survival_cox", "rmse_with_uncertainty"}) {
     if (type == std::string(cuda_type)) {
@@ -159,6 +163,10 @@ ObjectiveFunction* ObjectiveFunction::CreateObjectiveFunction(const std::string&
       return new LambdarankNDCG(config);
     } else if (type == std::string("rank_xendcg")) {
       return new RankXENDCG(config);
+    } else if (type == std::string("query_softmax")) {
+      return new QuerySoftMax(config);
+    } else if (type == std::string("yetirank")) {
+      return new YetiRank(config);
     } else if (type == std::string("multi_regression")) {
       return new MultiRegressionL2(config);
     } else if (type == std::string("multiclass")) {
@@ -217,6 +225,10 @@ ObjectiveFunction* ObjectiveFunction::CreateObjectiveFunction(const std::string&
     return new LambdarankNDCG(strs);
   } else if (type == std::string("rank_xendcg")) {
     return new RankXENDCG(strs);
+  } else if (type == std::string("query_softmax")) {
+    return new QuerySoftMax(strs);
+  } else if (type == std::string("yetirank")) {
+    return new YetiRank(strs);
   } else if (type == std::string("multi_regression")) {
     return new MultiRegressionL2(strs);
   } else if (type == std::string("multiclass")) {

@@ -53,7 +53,9 @@ bool IsMulticlassObjective(const std::string& obj) {
 
 bool IsRankingObjective(const std::string& obj) {
   return obj == "lambdarank" || obj == "rank_xendcg" || obj == "xe_ndcg" ||
-         obj == "xe_ndcg_mart" || obj == "xendcg" || obj == "xendcg_mart";
+         obj == "xe_ndcg_mart" || obj == "xendcg" || obj == "xendcg_mart" ||
+         obj == "query_softmax" || obj == "querysmax" || obj == "query_smax" || obj == "listnet" ||
+         obj == "yetirank" || obj == "yeti_rank";
 }
 
 bool IsHigherBetterMetric(const EnsembleValidMetricKind kind) {
@@ -808,22 +810,22 @@ void CUDAEnsembleTrainer::InitMembers(const uint8_t* fold_ids,
         Log::Fatal("CUDAEnsembleTrainer: member %zu label_gain must match base label_gain for ranking.", k);
       }
     }
-    DCGCalculator::Init(label_gain);
-    DCGCalculator::CheckMetadata(meta, num_queries);
-    DCGCalculator::CheckLabel(h_labels, num_data_);
-    ranking_eval_at_ = static_cast<int>(eval_at[0]);
-    const std::vector<data_size_t> single_eval = {static_cast<data_size_t>(ranking_eval_at_)};
-
-    ranking_inv_max_dcgs_.assign(static_cast<size_t>(num_queries), 0.0);
-    std::vector<double> tmp_max_dcg(1, 0.0);
-    for (data_size_t q = 0; q < num_queries; ++q) {
-      const data_size_t q_start = q_bounds[q];
-      const data_size_t q_cnt = q_bounds[q + 1] - q_start;
-      DCGCalculator::CalMaxDCG(single_eval, h_labels + q_start, q_cnt, &tmp_max_dcg);
-      ranking_inv_max_dcgs_[static_cast<size_t>(q)] = (tmp_max_dcg[0] > 0.0) ? (1.0 / tmp_max_dcg[0]) : -1.0;
-    }
-
     if (has_fold_masks_ && !host_fold_valid_rows_.empty()) {
+      DCGCalculator::Init(label_gain);
+      DCGCalculator::CheckMetadata(meta, num_queries);
+      DCGCalculator::CheckLabel(h_labels, num_data_);
+      ranking_eval_at_ = static_cast<int>(eval_at[0]);
+      const std::vector<data_size_t> single_eval = {static_cast<data_size_t>(ranking_eval_at_)};
+
+      ranking_inv_max_dcgs_.assign(static_cast<size_t>(num_queries), 0.0);
+      std::vector<double> tmp_max_dcg(1, 0.0);
+      for (data_size_t q = 0; q < num_queries; ++q) {
+        const data_size_t q_start = q_bounds[q];
+        const data_size_t q_cnt = q_bounds[q + 1] - q_start;
+        DCGCalculator::CalMaxDCG(single_eval, h_labels + q_start, q_cnt, &tmp_max_dcg);
+        ranking_inv_max_dcgs_[static_cast<size_t>(q)] = (tmp_max_dcg[0] > 0.0) ? (1.0 / tmp_max_dcg[0]) : -1.0;
+      }
+
       const size_t n_fids = host_fold_valid_rows_.size();
       fold_valid_queries_.resize(n_fids);
       cuda_fold_valid_query_meta_.resize(n_fids);
@@ -917,16 +919,31 @@ void CUDAEnsembleTrainer::InitMembers(const uint8_t* fold_ids,
     const size_t pos_bytes = (meta.positions() != nullptr) ? static_cast<size_t>(num_data_) * sizeof(double) : 0ULL;
     for (size_t k = 0; k < members_.size(); ++k) {
       const MemberState& m = *members_[k];
-      size_t obj_bytes = large_q_idx_bytes + pos_bytes;
+      size_t obj_bytes = 0ULL;
       if (m.config.objective == std::string("lambdarank")) {
-        // sigmoid table (1M doubles = 8 MiB) + inverse_max_dcgs + discount table
-        obj_bytes += (size_t{8} << 20) + static_cast<size_t>(num_queries) * sizeof(double) + (80ULL << 10);
+        // sigmoid table (1M doubles = 8 MiB) + inverse_max_dcgs + discount table + optional >2048 sort indices + positions
+        obj_bytes = large_q_idx_bytes + pos_bytes +
+                    (size_t{8} << 20) + static_cast<size_t>(num_queries) * sizeof(double) + (80ULL << 10);
       } else if (m.config.objective == std::string("rank_xendcg") || m.config.objective == std::string("xe_ndcg") ||
                  m.config.objective == std::string("xe_ndcg_mart") || m.config.objective == std::string("xendcg")) {
         // CUDARankXENDCG allocates cuda_params_buffer_ (num_data doubles) only when max query length > 2048.
         const size_t xendcg_params_bytes =
             (max_train_q_cnt > 2048) ? static_cast<size_t>(num_data_) * sizeof(double) : 0ULL;
-        obj_bytes += xendcg_params_bytes + static_cast<size_t>(num_queries) * sizeof(uint32_t);
+        obj_bytes = xendcg_params_bytes + static_cast<size_t>(num_queries) * sizeof(uint32_t);
+      } else if (m.config.objective == std::string("query_softmax") || m.config.objective == std::string("querysmax") ||
+                 m.config.objective == std::string("query_smax") || m.config.objective == std::string("listnet")) {
+        const size_t qsm_exp_bytes =
+            (max_train_q_cnt > 2048) ? static_cast<size_t>(num_data_) * sizeof(double) : 0ULL;
+        obj_bytes = qsm_exp_bytes;
+      } else if (m.config.objective == std::string("yetirank") || m.config.objective == std::string("yeti_rank")) {
+        const size_t yr_acc_bytes =
+            (max_train_q_cnt > 1024) ? 2ULL * static_cast<size_t>(num_data_) * sizeof(double) : 0ULL;
+        const size_t yr_pert_bytes =
+            (max_train_q_cnt > 2048) ? (static_cast<size_t>(num_data_) * sizeof(double) +
+                                        static_cast<size_t>(num_queries) * sizeof(uint8_t)) : 0ULL;
+        obj_bytes = large_q_idx_bytes + yr_acc_bytes + yr_pert_bytes +
+                    static_cast<size_t>(num_queries) * sizeof(uint32_t) +
+                    static_cast<size_t>(std::max<data_size_t>(1, max_train_q_cnt)) * sizeof(double);
       } else {
         Log::Fatal("CUDAEnsembleTrainer: unsupported ranking objective '%s'.", m.config.objective.c_str());
       }
@@ -2008,6 +2025,10 @@ EnsembleTrainResult CUDAEnsembleTrainer::Train(const int num_iterations,
         lr_obj->LaunchGetGradientsOnStream(grad_scores, grads.RawData(), hess.RawData(), exec_stream);
       } else if (const auto* xe_obj = dynamic_cast<const CUDARankXENDCG*>(m.member_rank_obj.get())) {
         xe_obj->LaunchGetGradientsOnStream(grad_scores, grads.RawData(), hess.RawData(), exec_stream);
+      } else if (const auto* qsm_obj = dynamic_cast<const CUDAQuerySoftMax*>(m.member_rank_obj.get())) {
+        qsm_obj->LaunchGetGradientsOnStream(grad_scores, grads.RawData(), hess.RawData(), exec_stream);
+      } else if (const auto* yr_obj = dynamic_cast<const CUDAYetiRank*>(m.member_rank_obj.get())) {
+        yr_obj->LaunchGetGradientsOnStream(grad_scores, grads.RawData(), hess.RawData(), exec_stream);
       } else {
         Log::Fatal("CUDAEnsembleTrainer: unsupported ranking objective '%s'.", m.config.objective.c_str());
       }

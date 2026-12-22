@@ -86,17 +86,19 @@ class CUDALambdaRankObjectiveInterface : public CUDAObjectiveInterface<HOST_OBJE
       max_items_in_query >>= 1;
       max_items_in_query_aligned_ <<= 1;
     }
-    if (max_items_in_query_aligned_ > 2048) {
+    if (this->NeedsGlobalSortIndices() && max_items_in_query_aligned_ > 2048) {
       cuda_item_indices_buffer_.Resize(static_cast<size_t>(metadata.query_boundaries()[metadata.num_queries()]));
+    } else {
+      cuda_item_indices_buffer_.Clear();
     }
     this->cuda_labels_ = metadata.cuda_metadata()->cuda_label();
     cuda_query_boundaries_ = metadata.cuda_metadata()->cuda_query_boundaries();
     cuda_positions_ = metadata.cuda_metadata()->cuda_positions();
-    if (this->num_position_ids_ > 0 && cuda_positions_ == nullptr) {
+    if (this->SupportsPositionDebiasing() && this->num_position_ids_ > 0 && cuda_positions_ == nullptr) {
       Log::Fatal("Dataset has position metadata (%d unique positions) but CUDA positions buffer is null.",
                  this->num_position_ids_);
     }
-    if (this->num_position_ids_ > 0 && cuda_positions_ != nullptr) {
+    if (this->SupportsPositionDebiasing() && this->num_position_ids_ > 0 && cuda_positions_ != nullptr) {
       cuda_pos_biases_.Resize(static_cast<size_t>(this->num_position_ids_));
       SetCUDAMemory<label_t>(cuda_pos_biases_.RawData(), 0, static_cast<size_t>(this->num_position_ids_),
                              __FILE__, __LINE__);
@@ -180,6 +182,53 @@ class CUDARankXENDCG : public CUDALambdaRankObjectiveInterface<RankXENDCG> {
    *  advanced by the query size every iteration inside the fused gradient kernel */
   CUDAVector<uint32_t> cuda_query_rand_states_;
   CUDAVector<double> cuda_params_buffer_;
+};
+
+
+class CUDAQuerySoftMax : public CUDALambdaRankObjectiveInterface<QuerySoftMax> {
+ public:
+  explicit CUDAQuerySoftMax(const Config& config);
+
+  explicit CUDAQuerySoftMax(const std::vector<std::string>& strs);
+
+  ~CUDAQuerySoftMax();
+
+  void Init(const Metadata& metadata, data_size_t num_data) override;
+
+  void LaunchGetGradientsOnStream(const double* score, score_t* gradients, score_t* hessians,
+                                  cudaStream_t stream) const;
+
+ protected:
+  void LaunchGetGradientsKernel(const double* score, score_t* gradients, score_t* hessians) const override;
+
+  // FP64 scratch buffer for exp(beta * s - max) when max query length > 2048.
+  mutable CUDAVector<double> cuda_exp_buffer_;
+};
+
+
+class CUDAYetiRank : public CUDALambdaRankObjectiveInterface<YetiRank> {
+ public:
+  explicit CUDAYetiRank(const Config& config);
+
+  explicit CUDAYetiRank(const std::vector<std::string>& strs);
+
+  ~CUDAYetiRank();
+
+  void Init(const Metadata& metadata, data_size_t num_data) override;
+
+  void LaunchGetGradientsOnStream(const double* score, score_t* gradients, score_t* hessians,
+                                  cudaStream_t stream) const;
+
+ protected:
+  void LaunchGetGradientsKernel(const double* score, score_t* gradients, score_t* hessians) const override;
+
+  CUDAVector<uint32_t> cuda_query_rand_states_;
+  CUDAVector<double> cuda_decay_powers_;
+  // FP64 accumulators allocated when max query length > 1024; perturbed scores when > 2048.
+  mutable CUDAVector<double> cuda_acc_g_;
+  mutable CUDAVector<double> cuda_acc_h_;
+  mutable CUDAVector<double> cuda_perturbed_scores_;
+  mutable CUDAVector<uint8_t> cuda_query_nonfinite_;
 };
 
 

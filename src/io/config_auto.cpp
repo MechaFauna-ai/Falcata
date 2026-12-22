@@ -357,6 +357,9 @@ const std::unordered_set<std::string>& Config::parameter_set() {
   "lambdarank_norm",
   "label_gain",
   "lambdarank_position_bias_regularization",
+  "query_softmax_beta",
+  "yetirank_permutations",
+  "yetirank_decay",
   "metric",
   "metric_freq",
   "is_provide_training_metric",
@@ -781,6 +784,16 @@ void Config::GetMembersFromString(const std::unordered_map<std::string, std::str
   GetDouble(params, "lambdarank_position_bias_regularization", &lambdarank_position_bias_regularization);
   CHECK_GE(lambdarank_position_bias_regularization, 0.0);
 
+  GetDouble(params, "query_softmax_beta", &query_softmax_beta);
+  CHECK_GT(query_softmax_beta, 0.0);
+
+  GetInt(params, "yetirank_permutations", &yetirank_permutations);
+  CHECK_GT(yetirank_permutations, 0);
+
+  GetDouble(params, "yetirank_decay", &yetirank_decay);
+  CHECK_GT(yetirank_decay, 0.0);
+  CHECK_LE(yetirank_decay, 1.0);
+
   GetInt(params, "metric_freq", &metric_freq);
   CHECK_GT(metric_freq, 0);
 
@@ -966,6 +979,9 @@ std::string Config::SaveMembersToString() const {
   str_buf << "[lambdarank_norm: " << lambdarank_norm << "]\n";
   str_buf << "[label_gain: " << Common::Join(label_gain, ",") << "]\n";
   str_buf << "[lambdarank_position_bias_regularization: " << lambdarank_position_bias_regularization << "]\n";
+  str_buf << "[query_softmax_beta: " << query_softmax_beta << "]\n";
+  str_buf << "[yetirank_permutations: " << yetirank_permutations << "]\n";
+  str_buf << "[yetirank_decay: " << yetirank_decay << "]\n";
   str_buf << "[eval_at: " << Common::Join(eval_at, ",") << "]\n";
   str_buf << "[multi_error_top_k: " << multi_error_top_k << "]\n";
   str_buf << "[auc_mu_weights: " << Common::Join(auc_mu_weights, ",") << "]\n";
@@ -1148,6 +1164,9 @@ const std::unordered_map<std::string, std::vector<std::string>>& Config::paramet
     {"lambdarank_norm", {}},
     {"label_gain", {}},
     {"lambdarank_position_bias_regularization", {}},
+    {"query_softmax_beta", {}},
+    {"yetirank_permutations", {}},
+    {"yetirank_decay", {}},
     {"metric", {"metrics", "metric_types"}},
     {"metric_freq", {"output_freq"}},
     {"is_provide_training_metric", {"training_metric", "is_training_metric", "train_metric"}},
@@ -1333,6 +1352,9 @@ const std::unordered_map<std::string, std::string>& Config::ParameterTypes() {
     {"lambdarank_norm", "bool"},
     {"label_gain", "vector<double>"},
     {"lambdarank_position_bias_regularization", "double"},
+    {"query_softmax_beta", "double"},
+    {"yetirank_permutations", "int"},
+    {"yetirank_decay", "double"},
     {"metric", "vector<string>"},
     {"metric_freq", "int"},
     {"is_provide_training_metric", "bool"},
