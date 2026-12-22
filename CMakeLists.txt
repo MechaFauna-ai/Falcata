@@ -772,6 +772,7 @@ set(
       src/io/neural_tabular.cpp
       src/isolation/isolation_forest.cpp
       src/causal/causal_forest.cpp
+      src/survival/survival_forest.cpp
       src/conformal/conformal.cpp
       src/io/config_auto.cpp
       src/io/config.cpp
@@ -918,6 +919,7 @@ set(
       src/io/cuda/cuda_neural_tabular.cu
       src/isolation/cuda/cuda_isolation_forest.cu
       src/causal/cuda/cuda_causal_forest.cu
+      src/survival/cuda/cuda_survival_forest.cu
       src/io/cuda/cuda_column_data.cu
       src/io/cuda/cuda_dense_binner.cu
       src/io/cuda/cuda_oblique_transform.cu
@@ -988,6 +990,7 @@ set(
     src/c_api_feature_pool.cpp
     src/c_api_isolation.cpp
     src/c_api_causal.cpp
+    src/c_api_survival_forest.cpp
     src/c_api_conformal.cpp
     src/c_api_ibug.cpp
     src/c_api_ebm.cpp
@@ -1371,6 +1374,7 @@ if(BUILD_CPP_TEST)
       tests/cpp_tests/test_conformal.cpp
       tests/cpp_tests/test_ibug.cpp
       tests/cpp_tests/test_ebm.cpp
+      tests/cpp_tests/test_survival_forest.cpp
       tests/cpp_tests/test_distributional_math.cpp
       tests/cpp_tests/test_threshold_dictionary_bounds.cpp
       tests/cpp_tests/test_trees_to_dataframe.cpp
@@ -1451,6 +1455,7 @@ if(BUILD_CPP_TEST)
         tests/cpp_tests/test_cuda_distributional.cpp
         tests/cpp_tests/test_cuda_ibug.cpp
         tests/cpp_tests/test_cuda_ebm.cpp
+        tests/cpp_tests/test_cuda_survival_forest.cpp
     )
     set_target_properties(
       testfalcata

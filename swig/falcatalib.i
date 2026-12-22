@@ -116,6 +116,21 @@
 %ignore FLC_EBMLoadFromBuffer;
 %ignore FLC_EBMSetMetadataStrings;
 %ignore FLC_EBMGetMetadataStrings;
+%ignore FLC_SurvivalForestFit;
+%ignore FLC_SurvivalForestFree;
+%ignore FLC_SurvivalForestPredictRisk;
+%ignore FLC_SurvivalForestPredictCHF;
+%ignore FLC_SurvivalForestPredictSurvival;
+%ignore FLC_SurvivalForestGetInfo;
+%ignore FLC_SurvivalForestGetConfig;
+%ignore FLC_SurvivalForestSetFeatureNames;
+%ignore FLC_SurvivalForestGetFeatureNames;
+%ignore FLC_SurvivalForestSaveToFile;
+%ignore FLC_SurvivalForestSaveToBuffer;
+%ignore FLC_SurvivalForestLoadFromFile;
+%ignore FLC_SurvivalForestLoadFromBuffer;
+%ignore FLC_SurvivalConcordanceIndex;
+%ignore FLC_SurvivalIntegratedBrierScore;
 %{
 /* Includes the header in the wrapper code */
 #include "../include/Falcata/export.h"

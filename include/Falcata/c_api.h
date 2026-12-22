@@ -8062,4 +8062,322 @@ FALCATA_C_EXPORT int FLC_EBMGetMetadataStrings(EBMHandle handle,
                                                int64_t* out_required_len,
                                                char* out_buffer);
 
+/*! \brief Opaque handle for a fitted Random Survival Forest model. */
+typedef void* SurvivalForestHandle;
+
+/*!
+ * \brief Fit a CPU or CUDA Random Survival Forest (Ishwaran et al., 2008).
+ *
+ * \param data_row_major     Row-major float32 feature matrix of shape ``[nrow, ncol]``
+ * \param nrow               Number of rows
+ * \param ncol               Number of features
+ * \param time               Non-negative survival/censoring times of length ``nrow``
+ * \param event              Binary event indicators (1=event, 0=right-censored) of length ``nrow``
+ * \param sample_weight      Optional non-negative row weights of length ``nrow`` (may be nullptr)
+ * \param num_trees          Number of survival trees
+ * \param max_depth          Maximum tree depth in ``[1, 20]``
+ * \param max_leaves         Maximum leaves per tree
+ * \param max_bins           Maximum finite quantile bins per feature in ``[2, 255]``
+ * \param max_time_grid      Maximum knots in leaf CHF/survival curves (0 = all unique event times up to cap)
+ * \param min_samples_leaf   Minimum weighted sample count per leaf
+ * \param min_events_leaf    Minimum weighted event count per leaf
+ * \param criterion          Split criterion: 0=logrank, 1=logrank_score, 2=breslow
+ * \param bootstrap          1=bootstrap with replacement (size N), 0=subsample without replacement
+ * \param subsample_fraction Subsample fraction in ``(0, 1]`` when ``bootstrap == 0``
+ * \param colsample_fraction Feature subsample fraction (0 = default ``sqrt(P) / P``, else ``(0, 1]``)
+ * \param honest             1=disjoint structure/estimation split per tree, 0=standard
+ * \param honest_fraction    Estimation-set fraction in ``(0, 1)`` when ``honest == 1``
+ * \param compute_oob        1=compute OOB mortality risk and OOB Harrell C-index, 0=skip
+ * \param use_cuda           1=train on CUDA GPU, 0=train on CPU
+ * \param gpu_device_id      CUDA device index (>= 0)
+ * \param seed               Deterministic 64-bit random seed
+ * \param num_threads        CPU OpenMP thread count (<= 0 uses Falcata default)
+ * \param[out] out_handle    Output handle (must be freed with ``FLC_SurvivalForestFree``)
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_SurvivalForestFit(const float* data_row_major,
+                                           int64_t nrow,
+                                           int32_t ncol,
+                                           const double* time,
+                                           const uint8_t* event,
+                                           const double* sample_weight,
+                                           int32_t num_trees,
+                                           int32_t max_depth,
+                                           int32_t max_leaves,
+                                           int32_t max_bins,
+                                           int32_t max_time_grid,
+                                           int32_t min_samples_leaf,
+                                           int32_t min_events_leaf,
+                                           int32_t criterion,
+                                           int32_t bootstrap,
+                                           double subsample_fraction,
+                                           double colsample_fraction,
+                                           int32_t honest,
+                                           double honest_fraction,
+                                           int32_t compute_oob,
+                                           int32_t use_cuda,
+                                           int32_t gpu_device_id,
+                                           uint64_t seed,
+                                           int32_t num_threads,
+                                           SurvivalForestHandle* out_handle);
+
+/*!
+ * \brief Free a fitted Random Survival Forest handle. Caller must hold exclusive ownership
+ *        (no concurrent prediction, metadata, or serialization calls may be active).
+ *
+ * \param handle SurvivalForestHandle (nullptr is a no-op)
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_SurvivalForestFree(SurvivalForestHandle handle);
+
+/*!
+ * \brief Predict scalar ensemble mortality risk scores (higher = higher risk / shorter survival).
+ *
+ * \param handle         SurvivalForestHandle
+ * \param data_row_major Row-major float32 feature matrix of shape ``[nrow, ncol]``
+ * \param nrow           Number of rows
+ * \param ncol           Number of features
+ * \param use_cuda       1=predict on CUDA GPU, 0=predict on CPU
+ * \param num_threads    CPU OpenMP thread count (<= 0 uses default)
+ * \param[out] out_risk  Output risk scores of length ``nrow``
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_SurvivalForestPredictRisk(SurvivalForestHandle handle,
+                                                   const float* data_row_major,
+                                                   int64_t nrow,
+                                                   int32_t ncol,
+                                                   int32_t use_cuda,
+                                                   int32_t num_threads,
+                                                   double* out_risk);
+
+/*!
+ * \brief Predict ensemble Nelson-Aalen Cumulative Hazard Function on ``time_grid``.
+ *
+ * \param handle         SurvivalForestHandle
+ * \param data_row_major Row-major float32 feature matrix of shape ``[nrow, ncol]``
+ * \param nrow           Number of rows
+ * \param ncol           Number of features
+ * \param use_cuda       1=predict on CUDA GPU, 0=predict on CPU
+ * \param num_threads    CPU OpenMP thread count (<= 0 uses default)
+ * \param[out] out_chf   Row-major output array of shape ``[nrow, num_times]``
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_SurvivalForestPredictCHF(SurvivalForestHandle handle,
+                                                  const float* data_row_major,
+                                                  int64_t nrow,
+                                                  int32_t ncol,
+                                                  int32_t use_cuda,
+                                                  int32_t num_threads,
+                                                  double* out_chf);
+
+/*!
+ * \brief Predict ensemble Kaplan-Meier Survival Function ``S(t | x)`` on ``time_grid``.
+ *
+ * \param handle         SurvivalForestHandle
+ * \param data_row_major Row-major float32 feature matrix of shape ``[nrow, ncol]``
+ * \param nrow           Number of rows
+ * \param ncol           Number of features
+ * \param use_cuda       1=predict on CUDA GPU, 0=predict on CPU
+ * \param num_threads    CPU OpenMP thread count (<= 0 uses default)
+ * \param[out] out_surv  Row-major output array of shape ``[nrow, num_times]``
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_SurvivalForestPredictSurvival(SurvivalForestHandle handle,
+                                                       const float* data_row_major,
+                                                       int64_t nrow,
+                                                       int32_t ncol,
+                                                       int32_t use_cuda,
+                                                       int32_t num_threads,
+                                                       double* out_surv);
+
+/*!
+ * \brief Query metadata, evaluation time grid, feature importances, and OOB results of a fitted SurvivalForest.
+ *
+ * \param handle                       SurvivalForestHandle
+ * \param[out] out_num_trees           Optional number of trees
+ * \param[out] out_num_features        Optional number of features
+ * \param[out] out_num_times           Optional length of evaluation time grid
+ * \param[out] out_num_leaves_total    Optional total leaves across all trees
+ * \param[out] out_has_oob             Optional 1 if OOB predictions were computed, else 0
+ * \param[out] out_oob_len             Optional length of ``oob_risk``
+ * \param[out] out_oob_c_index         Optional OOB Harrell's C-index (NaN if unavailable)
+ * \param[out] out_time_grid           Optional buffer of length ``num_times``
+ * \param[out] out_feature_importances Optional buffer of length ``num_features``
+ * \param[out] out_oob_risk            Optional buffer of length ``oob_len``
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_SurvivalForestGetInfo(SurvivalForestHandle handle,
+                                               int32_t* out_num_trees,
+                                               int32_t* out_num_features,
+                                               int32_t* out_num_times,
+                                               int32_t* out_num_leaves_total,
+                                               int32_t* out_has_oob,
+                                               int32_t* out_oob_len,
+                                               double* out_oob_c_index,
+                                               double* out_time_grid,
+                                               double* out_feature_importances,
+                                               double* out_oob_risk);
+
+/*!
+ * \brief Query the training configuration stored on a fitted or deserialized SurvivalForest handle.
+ *
+ * \param handle                     SurvivalForestHandle
+ * \param[out] out_num_trees         Optional number of trees
+ * \param[out] out_max_depth         Optional max tree depth
+ * \param[out] out_max_leaves        Optional max leaves per tree
+ * \param[out] out_max_bins          Optional max quantile bins per feature
+ * \param[out] out_max_time_grid     Optional max evaluation time grid cap
+ * \param[out] out_min_samples_leaf  Optional min weighted samples per leaf
+ * \param[out] out_min_events_leaf   Optional min weighted events per leaf
+ * \param[out] out_criterion         Optional split criterion (0=logrank, 1=logrank_score, 2=breslow)
+ * \param[out] out_bootstrap         Optional bootstrap flag (0 or 1)
+ * \param[out] out_subsample_fraction Optional subsample fraction
+ * \param[out] out_colsample_fraction Optional feature subsample fraction (0=auto sqrt)
+ * \param[out] out_honest            Optional honest flag (0 or 1)
+ * \param[out] out_honest_fraction   Optional honest estimation fraction
+ * \param[out] out_has_oob           Optional OOB availability flag (0 or 1)
+ * \param[out] out_seed              Optional 64-bit random seed
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_SurvivalForestGetConfig(SurvivalForestHandle handle,
+                                                 int32_t* out_num_trees,
+                                                 int32_t* out_max_depth,
+                                                 int32_t* out_max_leaves,
+                                                 int32_t* out_max_bins,
+                                                 int32_t* out_max_time_grid,
+                                                 int32_t* out_min_samples_leaf,
+                                                 int32_t* out_min_events_leaf,
+                                                 int32_t* out_criterion,
+                                                 int32_t* out_bootstrap,
+                                                 double* out_subsample_fraction,
+                                                 double* out_colsample_fraction,
+                                                 int32_t* out_honest,
+                                                 double* out_honest_fraction,
+                                                 int32_t* out_has_oob,
+                                                 uint64_t* out_seed);
+
+/*!
+ * \brief Attach optional feature names to a fitted SurvivalForest handle before serialization.
+ *
+ * \param handle            SurvivalForestHandle
+ * \param feature_names     Array of ``num_feature_names`` NUL-terminated UTF-8 strings
+ * \param num_feature_names 0 or ``num_features``
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_SurvivalForestSetFeatureNames(SurvivalForestHandle handle,
+                                                       const char* const* feature_names,
+                                                       int32_t num_feature_names);
+
+/*!
+ * \brief Query optional feature names stored on a SurvivalForest handle (NUL-separated).
+ *
+ * \param handle                     SurvivalForestHandle
+ * \param[out] out_num_feature_names Optional count of stored names
+ * \param buffer_len                 Capacity of ``out_buffer`` in bytes (0 to query required size)
+ * \param[out] out_required_len      Optional required byte length
+ * \param[out] out_buffer            Destination buffer (required when ``buffer_len > 0``)
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_SurvivalForestGetFeatureNames(SurvivalForestHandle handle,
+                                                       int32_t* out_num_feature_names,
+                                                       int64_t buffer_len,
+                                                       int64_t* out_required_len,
+                                                       char* out_buffer);
+
+/*!
+ * \brief Serialize a fitted SurvivalForest model to a binary file ("FLSF" v1 format).
+ *
+ * \param handle   SurvivalForestHandle
+ * \param filename Destination file path
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_SurvivalForestSaveToFile(SurvivalForestHandle handle,
+                                                  const char* filename);
+
+/*!
+ * \brief Serialize a fitted SurvivalForest model to an in-memory binary buffer (pass ``buffer_len == 0`` to query size).
+ *
+ * \param handle         SurvivalForestHandle
+ * \param buffer_len     Capacity of ``out_buffer`` in bytes (0 to query size)
+ * \param[out] out_len   Required serialized byte length
+ * \param[out] out_buffer Destination buffer (required when ``buffer_len > 0``)
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_SurvivalForestSaveToBuffer(SurvivalForestHandle handle,
+                                                    int64_t buffer_len,
+                                                    int64_t* out_len,
+                                                    char* out_buffer);
+
+/*!
+ * \brief Load a serialized SurvivalForest model from a binary file.
+ *
+ * \param filename        Source file path
+ * \param gpu_device_id   CUDA device index for lazy GPU prediction upload
+ * \param[out] out_handle Output handle (must be freed with ``FLC_SurvivalForestFree``)
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_SurvivalForestLoadFromFile(const char* filename,
+                                                    int32_t gpu_device_id,
+                                                    SurvivalForestHandle* out_handle);
+
+/*!
+ * \brief Load a serialized SurvivalForest model from an in-memory binary buffer.
+ *
+ * \param buffer          Serialized bytes
+ * \param buffer_len      Length of ``buffer`` in bytes
+ * \param gpu_device_id   CUDA device index for lazy GPU prediction upload
+ * \param[out] out_handle Output handle (must be freed with ``FLC_SurvivalForestFree``)
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_SurvivalForestLoadFromBuffer(const char* buffer,
+                                                      int64_t buffer_len,
+                                                      int32_t gpu_device_id,
+                                                      SurvivalForestHandle* out_handle);
+
+/*!
+ * \brief Compute exact O(N log N) Harrell's Concordance Index (higher risk = shorter survival).
+ *        Follows Harrell / scikit-survival tie conventions: tied (event, censored) pairs at the
+ *        same time are comparable (censored outlives event); tied (event, event) pairs are excluded.
+ *
+ * \param time           Non-negative survival/censoring times of length ``nrow``
+ * \param event          Binary event indicators (1=event, 0=censored) of length ``nrow``
+ * \param risk_score     Finite predicted risk scores of length ``nrow``
+ * \param sample_weight  Optional non-negative sample weights (may be nullptr)
+ * \param nrow           Number of observations
+ * \param[out] out_c_index Output C-index in ``[0, 1]`` (0.5 if no comparable pairs)
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_SurvivalConcordanceIndex(const double* time,
+                                                  const uint8_t* event,
+                                                  const double* risk_score,
+                                                  const double* sample_weight,
+                                                  int64_t nrow,
+                                                  double* out_c_index);
+
+/*!
+ * \brief Compute Graf et al. (1999) IPCW Integrated Brier Score across ``time_grid``.
+ *
+ * \param train_time  Training survival times of length ``nrow_train`` (used for censoring KM ``G(t)``)
+ * \param train_event Training event indicators of length ``nrow_train``
+ * \param nrow_train  Number of training rows
+ * \param test_time   Test survival times of length ``nrow_test``
+ * \param test_event  Test event indicators of length ``nrow_test``
+ * \param nrow_test   Number of test rows
+ * \param surv_probs  Row-major predicted survival probabilities ``[nrow_test, num_times]``
+ * \param time_grid   Strictly increasing evaluation times of length ``num_times``
+ * \param num_times   Number of time grid points
+ * \param[out] out_ibs Output Integrated Brier Score
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_SurvivalIntegratedBrierScore(const double* train_time,
+                                                      const uint8_t* train_event,
+                                                      int64_t nrow_train,
+                                                      const double* test_time,
+                                                      const uint8_t* test_event,
+                                                      int64_t nrow_test,
+                                                      const double* surv_probs,
+                                                      const double* time_grid,
+                                                      int32_t num_times,
+                                                      double* out_ibs);
+
 #endif  /* FALCATA_INCLUDE_FALCATA_C_API_H_ */

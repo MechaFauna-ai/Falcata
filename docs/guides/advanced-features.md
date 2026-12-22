@@ -1010,3 +1010,37 @@ global_exp = ebm.explain_global()   # exact shape tables, outer-bag stds, import
 local_exp = ebm.explain_local(X_test)
 # Exact additivity: local_exp["intercept"] + local_exp["contributions"].sum(axis=1) == preds
 ```
+
+---
+
+## 21. GPU Random Survival Forests (`RandomSurvivalForest`)
+
+Falcata provides a native CPU and CUDA **Random Survival Forest (RSF)** (Ishwaran et al., 2008, [arXiv:0811.1645](https://arxiv.org/abs/0811.1645); Hothorn & Lausen, 2003) via `falcata.RandomSurvivalForest`, `falcata.concordance_index`, and `falcata.integrated_brier_score` (C API `FLC_SurvivalForestFit` / `FLC_SurvivalForestPredictRisk` / `FLC_SurvivalForestPredictCHF` / `FLC_SurvivalForestPredictSurvival` / `FLC_SurvivalForestGetInfo` / `FLC_SurvivalForestSaveToFile` / `FLC_SurvivalForestLoadFromFile` / `FLC_SurvivalConcordanceIndex` / `FLC_SurvivalIntegratedBrierScore`).
+
+Key capabilities:
+- **Exact GPU Log-Rank, Log-Rank Score & Gehan-Breslow Splitting**: Training data is globally sorted once in descending survival-time order and partitioned stably across every tree depth, enabling exact unweighted Mantel-Haenszel log-rank (`criterion="logrank"`, plus a scale-invariant weighted finite-population extension for unequal `sample_weight`), risk-set-weighted Gehan-Breslow (`criterion="breslow"`), and finite-sample Martingale-residual permutation (`criterion="logrank_score"`) splitting across batches of trees on GPU with deterministic CPU/CUDA parity.
+- **Strictly Honest Survival Forests (`honest=True`)**: Splits each tree's bootstrap or subsampled rows at the observation level into strictly disjoint structure and leaf-estimation sets (`honest_fraction`). Leaf survival curves are estimated exclusively from estimation observations, backing off empty estimation leaves to the nearest ancestor with estimation support so structure-set outcomes never leak into leaf estimates.
+- **Exact Uncoarsened Leaf Curves & Native Metrics**: Computes exact uncoarsened per-leaf Nelson-Aalen Cumulative Hazard Functions (`predict_cumulative_hazard_function`) and Kaplan-Meier survival probabilities (`predict_survival_function`) sampled onto `time_grid_` (so coarsening `max_time_grid` introduces zero hazard distortion), plus scalar ensemble mortality (`predict`), exact out-of-bag mortality & Harrell's C-index (`oob_score=True`, following Harrell / `scikit-survival` tie conventions where tied event/censored pairs are comparable), scale-invariant Graf et al. (1999) IPCW Integrated Brier Score (`integrated_brier_score`), native-endian binary `"FLSF"` serialization (`save_model` / `load_model`, preserving full config and feature names), and `pickle`. (Note: Java/SWIG wrappers are not currently generated for `FLC_SurvivalForest*`.)
+
+```python
+import falcata as flc
+
+rsf = flc.RandomSurvivalForest(
+    n_estimators=200,
+    max_depth=8,
+    max_leaves=64,
+    min_samples_leaf=10,
+    min_events_leaf=3,
+    criterion="logrank",   # or "logrank_score" / "breslow"
+    honest=True,
+    oob_score=True,
+    device="cuda",
+)
+rsf.fit(X_train, time_train, event_train)
+
+risk = rsf.predict(X_test)
+chf = rsf.predict_cumulative_hazard_function(X_test)   # [N_test, M]
+surv = rsf.predict_survival_function(X_test)           # [N_test, M]
+c_idx = flc.concordance_index(time_test, event_test, risk)
+ibs = flc.integrated_brier_score(time_train, event_train, time_test, event_test, surv, rsf.time_grid_)
+```
