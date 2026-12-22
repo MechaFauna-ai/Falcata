@@ -34,7 +34,9 @@ constexpr uint32_t kMetadataExtFlagUpperBound = 1u;
 constexpr uint32_t kMetadataExtFlagPositions = 2u;
 constexpr uint32_t kMetadataExtFlagEras = 4u;
 constexpr uint32_t kMetadataExtFlagConstraintGroups = 8u;
-constexpr uint32_t kMetadataExtKnownFlags = kMetadataExtFlagUpperBound | kMetadataExtFlagPositions | kMetadataExtFlagEras | kMetadataExtFlagConstraintGroups;
+constexpr uint32_t kMetadataExtFlagNonFiniteLabel = 16u;
+constexpr uint32_t kMetadataExtFlagNonFiniteWeight = 32u;
+constexpr uint32_t kMetadataExtKnownFlags = kMetadataExtFlagUpperBound | kMetadataExtFlagPositions | kMetadataExtFlagEras | kMetadataExtFlagConstraintGroups | kMetadataExtFlagNonFiniteLabel | kMetadataExtFlagNonFiniteWeight;
 
 size_t CheckedAddSize(size_t a, size_t b, const char* what) {
   if (b > std::numeric_limits<size_t>::max() - a) {
@@ -56,6 +58,8 @@ size_t ComputeMetadataExtensionBytes(data_size_t num_data,
                                      const std::vector<std::string>& position_ids,
                                      const std::vector<data_size_t>& eras,
                                      const std::vector<data_size_t>& constraint_groups,
+                                     bool has_non_finite_label,
+                                     bool has_non_finite_weight,
                                      size_t* out_total_str_bytes) {
   const bool has_upper = !label_upper_bound.empty();
   const bool has_pos = !positions.empty();
@@ -64,7 +68,7 @@ size_t ComputeMetadataExtensionBytes(data_size_t num_data,
   if (out_total_str_bytes != nullptr) {
     *out_total_str_bytes = 0;
   }
-  if (!has_upper && !has_pos && !has_eras && !has_cgroups) {
+  if (!has_upper && !has_pos && !has_eras && !has_cgroups && !has_non_finite_label && !has_non_finite_weight) {
     return 0;
   }
   size_t ext = VirtualFileWriter::AlignedSize(sizeof(uint64_t));
@@ -171,6 +175,8 @@ void Metadata::Init(data_size_t num_data, int weight_idx, int query_idx) {
   num_data_ = num_data;
   label_ = std::vector<label_t>(num_data_);
   label_upper_bound_.clear();
+  has_non_finite_label_ = 0;
+  has_non_finite_weight_ = 0;
   if (weight_idx >= 0) {
     if (!weights_.empty()) {
       Log::Info("Using weights in data file, ignoring the additional weights file");
@@ -205,6 +211,8 @@ void Metadata::Init(data_size_t num_data, int32_t has_weights, int32_t has_init_
   num_data_ = num_data;
   label_ = std::vector<label_t>(num_data_);
   label_upper_bound_.clear();
+  has_non_finite_label_ = 0;
+  has_non_finite_weight_ = 0;
   if (has_weights) {
     if (!weights_.empty()) {
       Log::Fatal("Calling Init() on Metadata weights that have already been initialized");
@@ -231,6 +239,10 @@ void Metadata::Init(data_size_t num_data, int32_t has_weights, int32_t has_init_
 
 void Metadata::Init(const Metadata& fullset, const data_size_t* used_indices, data_size_t num_used_indices) {
   num_data_ = num_used_indices;
+  has_non_finite_label_.store(fullset.has_non_finite_label_.load(std::memory_order_relaxed),
+                              std::memory_order_relaxed);
+  has_non_finite_weight_.store(fullset.has_non_finite_weight_.load(std::memory_order_relaxed),
+                               std::memory_order_relaxed);
 
   size_t num_label_targets = 1;
   if (fullset.num_data_ > 0 && fullset.label_.size() > static_cast<size_t>(fullset.num_data_) &&
@@ -687,10 +699,16 @@ void Metadata::SetLabelsFromIterator(It first, It last) {
   }
 
   // len is a multiple of #data and may pass INT32_MAX (multi-target labels from Arrow)
-  #pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(static, 512) if (len >= 1024)
+  int non_finite = 0;
+  #pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(static, 512) reduction(| : non_finite) if (len >= 1024)
   for (int64_t i = 0; i < static_cast<int64_t>(len); ++i) {
-    label_[i] = Common::AvoidInf(first[i]);
+    const label_t v = first[i];
+    if (!std::isfinite(static_cast<double>(v))) {
+      non_finite = 1;
+    }
+    label_[i] = Common::AvoidInf(v);
   }
+  has_non_finite_label_ = non_finite;
 
   #ifdef USE_CUDA
   if (cuda_metadata_ != nullptr) {
@@ -736,6 +754,9 @@ void Metadata::InsertLabels(const label_t* labels, data_size_t start_index, data
 
   // as SetLabel does (AvoidInf: NaN to 0, +-inf clamped): a NaN label pushed with the rows made every gradient NaN
   for (data_size_t i = 0; i < len; ++i) {
+    if (!std::isfinite(static_cast<double>(labels[i]))) {
+      has_non_finite_label_ = 1;
+    }
     label_[start_index + i] = Common::AvoidInf(labels[i]);
   }
 
@@ -749,6 +770,7 @@ void Metadata::SetWeightsFromIterator(It first, It last) {
   if (last - first == 0) {
     weights_.clear();
     num_weights_ = 0;
+    has_non_finite_weight_ = 0;
     #ifdef USE_CUDA
     if (cuda_metadata_ != nullptr) {
       // the device copy too: CUDA objectives and metrics kept training with the cleared weights
@@ -765,10 +787,16 @@ void Metadata::SetWeightsFromIterator(It first, It last) {
   }
   num_weights_ = num_data_;
 
-  #pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(static, 512) if (num_weights_ >= 1024)
+  int non_finite = 0;
+  #pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(static, 512) reduction(| : non_finite) if (num_weights_ >= 1024)
   for (data_size_t i = 0; i < num_weights_; ++i) {
-    weights_[i] = Common::AvoidInf(first[i]);
+    const label_t v = first[i];
+    if (!std::isfinite(static_cast<double>(v))) {
+      non_finite = 1;
+    }
+    weights_[i] = Common::AvoidInf(v);
   }
+  has_non_finite_weight_ = non_finite;
   CalculateQueryWeights();
   weight_load_from_file_ = false;
 
@@ -842,6 +870,9 @@ void Metadata::InsertWeights(const label_t* weights, data_size_t start_index, da
   }
 
   for (data_size_t i = 0; i < len; ++i) {
+    if (!std::isfinite(static_cast<double>(weights[i]))) {
+      has_non_finite_weight_ = 1;
+    }
     weights_[start_index + i] = Common::AvoidInf(weights[i]);  // as SetWeights does
   }
 
@@ -1070,13 +1101,18 @@ void Metadata::LoadWeights() {
   weights_ = std::vector<label_t>(num_weights_);
   // Atof throws on a bad token; an exception escaping the OpenMP region
   // would call std::terminate
+  has_non_finite_weight_.store(0, std::memory_order_relaxed);
   OMP_INIT_EX();
   #pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(static)
   for (data_size_t i = 0; i < num_weights_; ++i) {
     OMP_LOOP_EX_BEGIN();
     double tmp_weight = 0.0f;
     Common::Atof(reader.Lines()[i].c_str(), &tmp_weight);
-    weights_[i] = Common::AvoidInf(static_cast<label_t>(tmp_weight));
+    const label_t w = static_cast<label_t>(tmp_weight);
+    if (!std::isfinite(tmp_weight) || !std::isfinite(static_cast<double>(w))) {
+      has_non_finite_weight_.store(1, std::memory_order_relaxed);
+    }
+    weights_[i] = Common::AvoidInf(w);
     OMP_LOOP_EX_END();
   }
   OMP_THROW_EX();
@@ -1296,6 +1332,8 @@ void Metadata::LoadFromMemory(const void* memory, size_t memory_size) {
   num_eras_ = 0;
   constraint_groups_.clear();
   num_constraint_groups_ = 0;
+  has_non_finite_label_ = 0;
+  has_non_finite_weight_ = 0;
   if (reader.Remaining() > 0) {
     const uint64_t magic = reader.ReadAligned<uint64_t>();
     if (magic != kMetadataExtMagic) {
@@ -1307,6 +1345,12 @@ void Metadata::LoadFromMemory(const void* memory, size_t memory_size) {
     }
     if ((flags & ~kMetadataExtKnownFlags) != 0u) {
       Log::Fatal("Binary dataset metadata is corrupt: unknown extension flags 0x%x", flags);
+    }
+    if ((flags & kMetadataExtFlagNonFiniteLabel) != 0u) {
+      has_non_finite_label_ = 1;
+    }
+    if ((flags & kMetadataExtFlagNonFiniteWeight) != 0u) {
+      has_non_finite_weight_ = 1;
     }
     if ((flags & kMetadataExtFlagUpperBound) != 0u) {
       const char* upper_ptr = reader.TakeArray(static_cast<size_t>(num_data_), sizeof(label_t), true);
@@ -1433,14 +1477,19 @@ void Metadata::SaveBinaryToFile(BinaryWriter* writer) const {
   const bool has_pos = !positions_.empty();
   const bool has_eras = !eras_.empty();
   const bool has_cgroups = !constraint_groups_.empty();
-  if (has_upper || has_pos || has_eras || has_cgroups) {
+  const bool has_nf_label = has_non_finite_label_ != 0;
+  const bool has_nf_weight = has_non_finite_weight_ != 0;
+  if (has_upper || has_pos || has_eras || has_cgroups || has_nf_label || has_nf_weight) {
     size_t total_str_bytes = 0;
     (void)ComputeMetadataExtensionBytes(
-        num_data_, label_upper_bound_, positions_, position_ids_, eras_, constraint_groups_, &total_str_bytes);
+        num_data_, label_upper_bound_, positions_, position_ids_, eras_, constraint_groups_,
+        has_nf_label, has_nf_weight, &total_str_bytes);
     const uint32_t flags = (has_upper ? kMetadataExtFlagUpperBound : 0u) |
                            (has_pos ? kMetadataExtFlagPositions : 0u) |
                            (has_eras ? kMetadataExtFlagEras : 0u) |
-                           (has_cgroups ? kMetadataExtFlagConstraintGroups : 0u);
+                           (has_cgroups ? kMetadataExtFlagConstraintGroups : 0u) |
+                           (has_nf_label ? kMetadataExtFlagNonFiniteLabel : 0u) |
+                           (has_nf_weight ? kMetadataExtFlagNonFiniteWeight : 0u);
     writer->AlignedWrite(&kMetadataExtMagic, sizeof(kMetadataExtMagic));
     writer->AlignedWrite(&flags, sizeof(flags));
     if (has_upper) {
@@ -1492,7 +1541,8 @@ size_t Metadata::SizesInByte() const {
   size = CheckedAddSize(
       size,
       ComputeMetadataExtensionBytes(
-          num_data_, label_upper_bound_, positions_, position_ids_, eras_, constraint_groups_, nullptr),
+          num_data_, label_upper_bound_, positions_, position_ids_, eras_, constraint_groups_,
+          has_non_finite_label_ != 0, has_non_finite_weight_ != 0, nullptr),
       "metadata extension");
   return size;
 }

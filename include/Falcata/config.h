@@ -151,7 +151,7 @@ struct Config {
   // [no-automatically-extract]
   // [no-save]
   // type = enum
-  // options = regression, regression_l1, huber, fair, poisson, quantile, multi_quantile, mape, gamma, tweedie, survival_aft, survival_cox, rmse_with_uncertainty, binary, fairgbm, multiclass, multiclassova, multi_label, cross_entropy, cross_entropy_lambda, lambdarank, rank_xendcg, query_softmax, yetirank
+  // options = regression, regression_l1, huber, fair, poisson, quantile, multi_quantile, mape, gamma, tweedie, survival_aft, survival_cox, rmse_with_uncertainty, distributional, binary, fairgbm, multiclass, multiclassova, multi_label, cross_entropy, cross_entropy_lambda, lambdarank, rank_xendcg, query_softmax, yetirank
   // alias = objective_type, app, application, loss
   // desc = regression application
   // descl2 = ``regression``, L2 loss, aliases: ``regression_l2``, ``l2``, ``mean_squared_error``, ``mse``, ``l2_root``, ``root_mean_squared_error``, ``rmse``
@@ -167,6 +167,7 @@ struct Config {
   // descl2 = ``survival_aft``, Accelerated Failure Time survival regression with log-link (aliases: ``survival:aft``, ``aft``). Supports uncensored, right-, left-, and interval-censored targets via ``label_upper_bound`` or signed labels
   // descl2 = ``survival_cox``, Cox proportional hazards partial likelihood (aliases: ``survival:cox``, ``cox``) with Breslow ties and signed survival labels (``>0`` event, ``<0`` right-censored)
   // descl2 = ``rmse_with_uncertainty``, Gaussian negative log-likelihood regression predicting both mean and aleatoric variance ``[mean, variance]`` with natural-gradient Hessians (aliases: ``rmsewithuncertainty``, ``gaussian_nll``); pairs with SGLB (``langevin=true``) and ``predict_virtual_ensemble`` for data/knowledge uncertainty decomposition
+  // descl2 = ``distributional``, multi-parameter distributional gradient boosting (NGBoost / XGBoostLSS style, aliases: ``dist``, ``ngboost``, ``lss``) predicting full conditional distributions via ``dist_family`` (``normal``, ``student_t``, ``laplace``, ``lognormal``, ``gamma``, ``negbin``) with Fisher-information natural gradients or observed Hessians on scalar or vector leaves
   // desc = binary classification application
   // descl2 = ``binary``, binary `log loss <https://en.wikipedia.org/wiki/Cross_entropy>`__ classification (or logistic regression)
   // descl2 = requires labels in {0, 1}; see ``cross-entropy`` application for general probability labels in [0, 1]
@@ -1308,6 +1309,23 @@ struct Config {
   // desc = scale parameter ``sigma`` of the AFT error distribution
   double aft_loss_distribution_scale = 1.0;
 
+  // options = normal, student_t, laplace, lognormal, gamma, negbin
+  // alias = distribution, dist_type
+  // desc = used only in ``distributional`` application and ``dist_nll`` / ``dist_crps`` metrics
+  // desc = parametric probability distribution family: ``normal`` (``[loc, scale]``), ``student_t`` (``[loc, scale, df]`` with ``df > 2``), ``laplace`` (``[loc, scale]``), ``lognormal`` (``[loc, scale]`` of ``log(y)``), ``gamma`` (``[mean, shape]``), or ``negbin`` (``[mean, dispersion]``)
+  std::string dist_family = "normal";
+
+  // options = nll, crps
+  // alias = scoring_rule
+  // desc = used only in ``distributional`` application
+  // desc = proper scoring rule to minimize: ``nll`` (negative log-likelihood, all families) or ``crps`` (closed-form Continuous Ranked Probability Score, supported for ``normal`` and ``laplace``)
+  std::string dist_scoring_rule = "nll";
+
+  // alias = natural_gradient
+  // desc = used only in ``distributional`` application
+  // desc = if ``true``, use Fisher-information natural-gradient Hessians (NGBoost style); if ``false``, use observed second-derivative Hessians with positive floor (XGBoostLSS style)
+  bool dist_natural_gradient = true;
+
   // check = >0
   // desc = used only in ``lambdarank`` application
   // desc = controls the number of top-results to focus on during training, refer to "truncation level" in the Sec. 3 of `LambdaMART paper <https://www.microsoft.com/en-us/research/publication/from-ranknet-to-lambdarank-to-lambdamart-an-overview/>`__
@@ -1378,6 +1396,8 @@ struct Config {
   // descl2 = ``cox_nll``, Breslow negative partial log-likelihood for **survival_cox** (aliases: ``cox-nloglik``, ``cox_nloglik``)
   // descl2 = ``c_index``, Harrell's concordance index for survival models (aliases: ``concordance_index``, ``harrell_c``)
   // descl2 = ``rmse_with_uncertainty``, Gaussian negative log-likelihood for ``rmse_with_uncertainty`` regression (aliases: ``rmsewithuncertainty``, ``gaussian_nll``)
+  // descl2 = ``dist_nll``, negative log-likelihood for ``distributional`` regression (aliases: ``distributional``, ``dist``, ``ngboost``, ``lss``)
+  // descl2 = ``dist_crps``, closed-form Continuous Ranked Probability Score for ``distributional`` regression with ``normal`` or ``laplace`` family (alias: ``crps``)
   // descl2 = ``ndcg``, `NDCG <https://en.wikipedia.org/wiki/Discounted_cumulative_gain#Normalized_DCG>`__, aliases: ``lambdarank``, ``rank_xendcg``, ``xendcg``, ``xe_ndcg``, ``xe_ndcg_mart``, ``xendcg_mart``, ``query_softmax``, ``querysmax``, ``query_smax``, ``listnet``, ``yetirank``, ``yeti_rank``
   // descl2 = ``map``, `MAP <https://makarandtapaswi.wordpress.com/2012/07/02/intuition-behind-average-precision-and-map/>`__, aliases: ``mean_average_precision``
   // descl2 = ``auc``, `AUC <https://en.wikipedia.org/wiki/Receiver_operating_characteristic#Area_under_the_curve>`__
@@ -1728,6 +1748,9 @@ inline std::string ParseObjectiveAlias(const std::string& type) {
   } else if (type == std::string("rmse_with_uncertainty") || type == std::string("rmsewithuncertainty")
              || type == std::string("gaussian_nll")) {
     return "rmse_with_uncertainty";
+  } else if (type == std::string("distributional") || type == std::string("dist")
+             || type == std::string("ngboost") || type == std::string("lss")) {
+    return "distributional";
   } else if (type == std::string("multi_quantile") || type == std::string("multiquantile")
              || type == std::string("quantile_multi")) {
     return "multi_quantile";
@@ -1798,6 +1821,11 @@ inline std::string ParseMetricAlias(const std::string& type) {
   } else if (type == std::string("rmse_with_uncertainty") || type == std::string("rmsewithuncertainty")
              || type == std::string("gaussian_nll")) {
     return "rmse_with_uncertainty";
+  } else if (type == std::string("dist_nll") || type == std::string("distributional")
+             || type == std::string("dist") || type == std::string("ngboost") || type == std::string("lss")) {
+    return "dist_nll";
+  } else if (type == std::string("dist_crps") || type == std::string("crps")) {
+    return "dist_crps";
   } else if (type == std::string("multi_quantile") || type == std::string("multiquantile")
              || type == std::string("quantile_multi") || type == std::string("multi_pinball")) {
     return "multi_quantile";

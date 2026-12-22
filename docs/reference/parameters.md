@@ -45,7 +45,7 @@ default = `train`, type = enum, options: `train`, `predict`, `convert_model`, `r
 
 #### objective
 
-default = `regression`, type = enum, options: `regression`, `regression_l1`, `huber`, `fair`, `poisson`, `quantile`, `multi_quantile`, `mape`, `gamma`, `tweedie`, `survival_aft`, `survival_cox`, `rmse_with_uncertainty`, `binary`, `fairgbm`, `multiclass`, `multiclassova`, `multi_label`, `cross_entropy`, `cross_entropy_lambda`, `lambdarank`, `rank_xendcg`, `query_softmax`, `yetirank`, aliases: `objective_type`, `app`, `application`, `loss`
+default = `regression`, type = enum, options: `regression`, `regression_l1`, `huber`, `fair`, `poisson`, `quantile`, `multi_quantile`, `mape`, `gamma`, `tweedie`, `survival_aft`, `survival_cox`, `rmse_with_uncertainty`, `distributional`, `binary`, `fairgbm`, `multiclass`, `multiclassova`, `multi_label`, `cross_entropy`, `cross_entropy_lambda`, `lambdarank`, `rank_xendcg`, `query_softmax`, `yetirank`, aliases: `objective_type`, `app`, `application`, `loss`
 
 - regression application
     - `regression`, L2 loss, aliases: `regression_l2`, `l2`, `mean_squared_error`, `mse`, `l2_root`, `root_mean_squared_error`, `rmse`
@@ -61,6 +61,7 @@ default = `regression`, type = enum, options: `regression`, `regression_l1`, `hu
     - `survival_aft`, Accelerated Failure Time survival regression with log-link (aliases: `survival:aft`, `aft`). Supports uncensored, right-, left-, and interval-censored targets via `label_upper_bound` or signed labels
     - `survival_cox`, Cox proportional hazards partial likelihood (aliases: `survival:cox`, `cox`) with Breslow ties and signed survival labels (`>0` event, `<0` right-censored)
     - `rmse_with_uncertainty`, Gaussian negative log-likelihood regression predicting both mean and aleatoric variance `[mean, variance]` with natural-gradient Hessians (aliases: `rmsewithuncertainty`, `gaussian_nll`); pairs with SGLB (`langevin=true`) and `predict_virtual_ensemble` for data/knowledge uncertainty decomposition
+    - `distributional`, multi-parameter distributional gradient boosting (NGBoost / XGBoostLSS style, aliases: `dist`, `ngboost`, `lss`) predicting full conditional distributions via `dist_family` (`normal`, `student_t`, `laplace`, `lognormal`, `gamma`, `negbin`) with Fisher-information natural gradients or observed Hessians on scalar or vector leaves
 - binary classification application
     - `binary`, binary [log loss](https://en.wikipedia.org/wiki/Cross_entropy) classification (or logistic regression)
     - requires labels in {0, 1}; see `cross-entropy` application for general probability labels in [0, 1]
@@ -1461,6 +1462,27 @@ default = `1.0`, type = double, constraints: `aft_loss_distribution_scale > 0.0`
 - used only in `survival_aft` application
 - scale parameter `sigma` of the AFT error distribution
 
+#### dist_family
+
+default = `normal`, type = string, options: `normal`, `student_t`, `laplace`, `lognormal`, `gamma`, `negbin`, aliases: `distribution`, `dist_type`
+
+- used only in `distributional` application and `dist_nll` / `dist_crps` metrics
+- parametric probability distribution family: `normal` (`[loc, scale]`), `student_t` (`[loc, scale, df]` with `df > 2`), `laplace` (`[loc, scale]`), `lognormal` (`[loc, scale]` of `log(y)`), `gamma` (`[mean, shape]`), or `negbin` (`[mean, dispersion]`)
+
+#### dist_scoring_rule
+
+default = `nll`, type = string, options: `nll`, `crps`, aliases: `scoring_rule`
+
+- used only in `distributional` application
+- proper scoring rule to minimize: `nll` (negative log-likelihood, all families) or `crps` (closed-form Continuous Ranked Probability Score, supported for `normal` and `laplace`)
+
+#### dist_natural_gradient
+
+default = `true`, type = bool, aliases: `natural_gradient`
+
+- used only in `distributional` application
+- if `true`, use Fisher-information natural-gradient Hessians (NGBoost style); if `false`, use observed second-derivative Hessians with positive floor (XGBoostLSS style)
+
 #### lambdarank_truncation_level
 
 default = `30`, type = int, constraints: `lambdarank_truncation_level > 0`
@@ -1539,6 +1561,8 @@ default = `""`, type = multi-enum, aliases: `metrics`, `metric_types`
     - `cox_nll`, Breslow negative partial log-likelihood for **survival_cox** (aliases: `cox-nloglik`, `cox_nloglik`)
     - `c_index`, Harrell's concordance index for survival models (aliases: `concordance_index`, `harrell_c`)
     - `rmse_with_uncertainty`, Gaussian negative log-likelihood for `rmse_with_uncertainty` regression (aliases: `rmsewithuncertainty`, `gaussian_nll`)
+    - `dist_nll`, negative log-likelihood for `distributional` regression (aliases: `distributional`, `dist`, `ngboost`, `lss`)
+    - `dist_crps`, closed-form Continuous Ranked Probability Score for `distributional` regression with `normal` or `laplace` family (alias: `crps`)
     - `ndcg`, [NDCG](https://en.wikipedia.org/wiki/Discounted_cumulative_gain#Normalized_DCG), aliases: `lambdarank`, `rank_xendcg`, `xendcg`, `xe_ndcg`, `xe_ndcg_mart`, `xendcg_mart`, `query_softmax`, `querysmax`, `query_smax`, `listnet`, `yetirank`, `yeti_rank`
     - `map`, [MAP](https://makarandtapaswi.wordpress.com/2012/07/02/intuition-behind-average-precision-and-map/), aliases: `mean_average_precision`
     - `auc`, [AUC](https://en.wikipedia.org/wiki/Receiver_operating_characteristic#Area_under_the_curve)

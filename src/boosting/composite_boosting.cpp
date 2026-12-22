@@ -703,6 +703,10 @@ Boosting::OutputConversion CompositeBoosting::DescribeOutputConversion(const Pre
     case ObjectiveFunction::OutputTransformKind::kSortQuantiles:
       conv.kind = OutputConversion::kSortQuantiles;
       break;
+    case ObjectiveFunction::OutputTransformKind::kDistributional:
+      conv.kind = OutputConversion::kDistributional;
+      conv.param = desc.param;
+      break;
     default:
       conv.kind = OutputConversion::kHostOnly;
       break;

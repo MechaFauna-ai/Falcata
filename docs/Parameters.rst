@@ -116,7 +116,7 @@ Core Parameters
 
    -  **Note**: can be used only in CLI version; for language-specific packages you can use the correspondent functions
 
--  ``objective`` :raw-html:`<a id="objective" title="Permalink to this parameter" href="#objective">&#x1F517;&#xFE0E;</a>`, default = ``regression``, type = enum, options: ``regression``, ``regression_l1``, ``huber``, ``fair``, ``poisson``, ``quantile``, ``multi_quantile``, ``mape``, ``gamma``, ``tweedie``, ``survival_aft``, ``survival_cox``, ``rmse_with_uncertainty``, ``binary``, ``fairgbm``, ``multiclass``, ``multiclassova``, ``multi_label``, ``cross_entropy``, ``cross_entropy_lambda``, ``lambdarank``, ``rank_xendcg``, ``query_softmax``, ``yetirank``, aliases: ``objective_type``, ``app``, ``application``, ``loss``
+-  ``objective`` :raw-html:`<a id="objective" title="Permalink to this parameter" href="#objective">&#x1F517;&#xFE0E;</a>`, default = ``regression``, type = enum, options: ``regression``, ``regression_l1``, ``huber``, ``fair``, ``poisson``, ``quantile``, ``multi_quantile``, ``mape``, ``gamma``, ``tweedie``, ``survival_aft``, ``survival_cox``, ``rmse_with_uncertainty``, ``distributional``, ``binary``, ``fairgbm``, ``multiclass``, ``multiclassova``, ``multi_label``, ``cross_entropy``, ``cross_entropy_lambda``, ``lambdarank``, ``rank_xendcg``, ``query_softmax``, ``yetirank``, aliases: ``objective_type``, ``app``, ``application``, ``loss``
 
    -  regression application
 
@@ -145,6 +145,8 @@ Core Parameters
       -  ``survival_cox``, Cox proportional hazards partial likelihood (aliases: ``survival:cox``, ``cox``) with Breslow ties and signed survival labels (``>0`` event, ``<0`` right-censored)
 
       -  ``rmse_with_uncertainty``, Gaussian negative log-likelihood regression predicting both mean and aleatoric variance ``[mean, variance]`` with natural-gradient Hessians (aliases: ``rmsewithuncertainty``, ``gaussian_nll``); pairs with SGLB (``langevin=true``) and ``predict_virtual_ensemble`` for data/knowledge uncertainty decomposition
+
+      -  ``distributional``, multi-parameter distributional gradient boosting (NGBoost / XGBoostLSS style, aliases: ``dist``, ``ngboost``, ``lss``) predicting full conditional distributions via ``dist_family`` (``normal``, ``student_t``, ``laplace``, ``lognormal``, ``gamma``, ``negbin``) with Fisher-information natural gradients or observed Hessians on scalar or vector leaves
 
    -  binary classification application
 
@@ -1546,6 +1548,24 @@ Objective Parameters
 
    -  scale parameter ``sigma`` of the AFT error distribution
 
+-  ``dist_family`` :raw-html:`<a id="dist_family" title="Permalink to this parameter" href="#dist_family">&#x1F517;&#xFE0E;</a>`, default = ``normal``, type = string, options: ``normal``, ``student_t``, ``laplace``, ``lognormal``, ``gamma``, ``negbin``, aliases: ``distribution``, ``dist_type``
+
+   -  used only in ``distributional`` application and ``dist_nll`` / ``dist_crps`` metrics
+
+   -  parametric probability distribution family: ``normal`` (``[loc, scale]``), ``student_t`` (``[loc, scale, df]`` with ``df > 2``), ``laplace`` (``[loc, scale]``), ``lognormal`` (``[loc, scale]`` of ``log(y)``), ``gamma`` (``[mean, shape]``), or ``negbin`` (``[mean, dispersion]``)
+
+-  ``dist_scoring_rule`` :raw-html:`<a id="dist_scoring_rule" title="Permalink to this parameter" href="#dist_scoring_rule">&#x1F517;&#xFE0E;</a>`, default = ``nll``, type = string, options: ``nll``, ``crps``, aliases: ``scoring_rule``
+
+   -  used only in ``distributional`` application
+
+   -  proper scoring rule to minimize: ``nll`` (negative log-likelihood, all families) or ``crps`` (closed-form Continuous Ranked Probability Score, supported for ``normal`` and ``laplace``)
+
+-  ``dist_natural_gradient`` :raw-html:`<a id="dist_natural_gradient" title="Permalink to this parameter" href="#dist_natural_gradient">&#x1F517;&#xFE0E;</a>`, default = ``true``, type = bool, aliases: ``natural_gradient``
+
+   -  used only in ``distributional`` application
+
+   -  if ``true``, use Fisher-information natural-gradient Hessians (NGBoost style); if ``false``, use observed second-derivative Hessians with positive floor (XGBoostLSS style)
+
 -  ``lambdarank_truncation_level`` :raw-html:`<a id="lambdarank_truncation_level" title="Permalink to this parameter" href="#lambdarank_truncation_level">&#x1F517;&#xFE0E;</a>`, default = ``30``, type = int, constraints: ``lambdarank_truncation_level > 0``
 
    -  used only in ``lambdarank`` application
@@ -1638,6 +1658,10 @@ Metric Parameters
       -  ``c_index``, Harrell's concordance index for survival models (aliases: ``concordance_index``, ``harrell_c``)
 
       -  ``rmse_with_uncertainty``, Gaussian negative log-likelihood for ``rmse_with_uncertainty`` regression (aliases: ``rmsewithuncertainty``, ``gaussian_nll``)
+
+      -  ``dist_nll``, negative log-likelihood for ``distributional`` regression (aliases: ``distributional``, ``dist``, ``ngboost``, ``lss``)
+
+      -  ``dist_crps``, closed-form Continuous Ranked Probability Score for ``distributional`` regression with ``normal`` or ``laplace`` family (alias: ``crps``)
 
       -  ``ndcg``, `NDCG <https://en.wikipedia.org/wiki/Discounted_cumulative_gain#Normalized_DCG>`__, aliases: ``lambdarank``, ``rank_xendcg``, ``xendcg``, ``xe_ndcg``, ``xe_ndcg_mart``, ``xendcg_mart``, ``query_softmax``, ``querysmax``, ``query_smax``, ``listnet``, ``yetirank``, ``yeti_rank``
 

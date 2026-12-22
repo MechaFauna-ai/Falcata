@@ -133,14 +133,23 @@ class GBDT : public GBDTBase {
         (oblique_pool_ != nullptr && *other_gbdt->oblique_pool_ != *oblique_pool_)) {
       Log::Fatal("Cannot merge models with incompatible embedded oblique pools");
     }
-    if (!other_gbdt->models_.empty() && other_gbdt->objective_function_ != nullptr && objective_function_ != nullptr &&
-        (other_gbdt->objective_function_->DescribeOutputTransform().kind ==
-         ObjectiveFunction::OutputTransformKind::kNormalize) !=
-            (objective_function_->DescribeOutputTransform().kind ==
-             ObjectiveFunction::OutputTransformKind::kNormalize)) {
-      Log::Fatal("Cannot merge models with incompatible objectives '%s' and '%s' "
-                 "(incompatible leaf output representation)",
-                 other_gbdt->objective_function_->ToString().c_str(), objective_function_->ToString().c_str());
+    if (!other_gbdt->models_.empty() && other_gbdt->objective_function_ != nullptr && objective_function_ != nullptr) {
+      const auto other_t = other_gbdt->objective_function_->DescribeOutputTransform();
+      const auto this_t = objective_function_->DescribeOutputTransform();
+      if ((other_t.kind == ObjectiveFunction::OutputTransformKind::kNormalize) !=
+          (this_t.kind == ObjectiveFunction::OutputTransformKind::kNormalize)) {
+        Log::Fatal("Cannot merge models with incompatible objectives '%s' and '%s' "
+                   "(incompatible leaf output representation)",
+                   other_gbdt->objective_function_->ToString().c_str(), objective_function_->ToString().c_str());
+      }
+      if ((other_t.kind == ObjectiveFunction::OutputTransformKind::kDistributional) !=
+              (this_t.kind == ObjectiveFunction::OutputTransformKind::kDistributional) ||
+          (other_t.kind == ObjectiveFunction::OutputTransformKind::kDistributional &&
+           other_t.param != this_t.param)) {
+        Log::Fatal("Cannot merge models with incompatible objectives '%s' and '%s' "
+                   "(distributional family mismatch)",
+                   other_gbdt->objective_function_->ToString().c_str(), objective_function_->ToString().c_str());
+      }
     }
 
     // Ensure any pending lazy model_shrink_rate factors are materialized on both boosters before copying trees.

@@ -841,6 +841,7 @@ set(
       src/metric/cuda/cuda_multiclass_metric.cu
       src/metric/cuda/cuda_multi_quantile_metric.cu
       src/metric/cuda/cuda_pointwise_metric.cu
+      src/metric/cuda/cuda_distributional_metric.cu
       src/metric/cuda/cuda_rmse_with_uncertainty_metric.cu
       src/metric/cuda/cuda_survival_metric.cu
       src/metric/cuda/cuda_fairness_metric.cu
@@ -850,6 +851,7 @@ set(
       src/objective/cuda/cuda_multi_quantile_objective.cpp
       src/objective/cuda/cuda_rank_objective.cpp
       src/objective/cuda/cuda_regression_objective.cpp
+      src/objective/cuda/cuda_distributional_objective.cpp
       src/objective/cuda/cuda_rmse_with_uncertainty_objective.cpp
       src/objective/cuda/cuda_survival_objective.cpp
       src/objective/cuda/cuda_binary_objective.cu
@@ -861,6 +863,7 @@ set(
       src/objective/cuda/cuda_multi_quantile_objective.cu
       src/objective/cuda/cuda_rank_objective.cu
       src/objective/cuda/cuda_regression_objective.cu
+      src/objective/cuda/cuda_distributional_objective.cu
       src/objective/cuda/cuda_rmse_with_uncertainty_objective.cu
       src/objective/cuda/cuda_survival_objective.cu
       src/treelearner/cuda/cuda_best_split_finder.cpp
@@ -1361,6 +1364,7 @@ if(BUILD_CPP_TEST)
       tests/cpp_tests/test_tcp_socket.cpp
       tests/cpp_tests/test_text_reader.cpp
       tests/cpp_tests/test_conformal.cpp
+      tests/cpp_tests/test_distributional_math.cpp
       tests/cpp_tests/test_threshold_dictionary_bounds.cpp
       tests/cpp_tests/test_trees_to_dataframe.cpp
       tests/cpp_tests/test_update_many_iters.cpp
@@ -1437,6 +1441,7 @@ if(BUILD_CPP_TEST)
         tests/cpp_tests/test_cuda_nesterov.cpp
         tests/cpp_tests/test_cuda_fairgbm.cpp
         tests/cpp_tests/test_cuda_pgbm.cpp
+        tests/cpp_tests/test_cuda_distributional.cpp
     )
     set_target_properties(
       testfalcata

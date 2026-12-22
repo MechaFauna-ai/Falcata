@@ -2926,7 +2926,7 @@ void GBDT::ResetTrainingData(const Dataset* train_data, const ObjectiveFunction*
     Log::Fatal("Continuing training on a model with an embedded CatCTR, feature, or oblique pool is not supported directly; "
                "clear the embedded pool(s), train on transformed features, and re-attach.");
   }
-  if (leaf_value_dim_ > 1) {
+  if (leaf_value_dim_ > 1 && train_data != train_data_) {
     Log::Fatal(
         "Continuing training from a vector-leaf model is not supported by the "
         "T=1 plumbing milestone.");
@@ -2981,12 +2981,23 @@ void GBDT::ResetTrainingData(const Dataset* train_data, const ObjectiveFunction*
                  "from unweighted residuals); clear row_mult or use {0, 1} masks first",
                  objective_function->GetName());
     }
-    if (!models_.empty() && objective_function_ != nullptr &&
-        (objective_function_->DescribeOutputTransform().kind == ObjectiveFunction::OutputTransformKind::kNormalize) !=
-            (objective_function->DescribeOutputTransform().kind == ObjectiveFunction::OutputTransformKind::kNormalize)) {
-      Log::Fatal("Cannot reset objective from '%s' to '%s' on a model that already has trees "
-                 "(incompatible leaf output representation)",
-                 objective_function_->ToString().c_str(), objective_function->ToString().c_str());
+    if (!models_.empty() && objective_function_ != nullptr) {
+      const auto old_t = objective_function_->DescribeOutputTransform();
+      const auto new_t = objective_function->DescribeOutputTransform();
+      if ((old_t.kind == ObjectiveFunction::OutputTransformKind::kNormalize) !=
+          (new_t.kind == ObjectiveFunction::OutputTransformKind::kNormalize)) {
+        Log::Fatal("Cannot reset objective from '%s' to '%s' on a model that already has trees "
+                   "(incompatible leaf output representation)",
+                   objective_function_->ToString().c_str(), objective_function->ToString().c_str());
+      }
+      if ((old_t.kind == ObjectiveFunction::OutputTransformKind::kDistributional) !=
+              (new_t.kind == ObjectiveFunction::OutputTransformKind::kDistributional) ||
+          (old_t.kind == ObjectiveFunction::OutputTransformKind::kDistributional &&
+           old_t.param != new_t.param)) {
+        Log::Fatal("Cannot reset objective from '%s' to '%s' on a model that already has trees "
+                   "(distributional family mismatch)",
+                   objective_function_->ToString().c_str(), objective_function->ToString().c_str());
+      }
     }
   }
   const std::string old_obj_str = (objective_function_ != nullptr) ? objective_function_->ToString() : std::string();

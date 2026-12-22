@@ -8693,6 +8693,106 @@ class Booster:
         )
         return float(out_corr.value), float(out_nll.value)
 
+    def predict_dist_interval(
+        self,
+        data: _FALCATA_PredictDataType,
+        *,
+        alpha: float = 0.1,
+        family: Optional[str] = None,
+        start_iteration: int = 0,
+        num_iteration: Optional[int] = None,
+        validate_features: bool = False,
+        device: Optional[str] = None,
+        **kwargs: Any,
+    ) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """Predict exact ``(1 - alpha)`` central quantile intervals for a distributional Booster.
+
+        Delegates quantile inversion to the native C++ core (``FLC_BoosterDistributionalIntervals``)
+        using the Booster's authoritative stored objective metadata. Supports ``normal``,
+        ``laplace``, ``lognormal``, and ``student_t`` families with zero SciPy dependency.
+
+        Parameters
+        ----------
+        data : numpy.ndarray, pandas.DataFrame, or scipy.sparse matrix
+            2D feature matrix to predict.
+        alpha : float, optional (default=0.1)
+            Miscoverage level strictly in ``(0, 1)`` (e.g. ``0.1`` for 90% intervals).
+        family : str or None, optional (default=None)
+            Optional distribution family assertion; if provided, must match the Booster's
+            authoritative native distributional family.
+        start_iteration : int, optional (default=0)
+            Start index of iteration to predict.
+        num_iteration : int or None, optional (default=None)
+            Number of iterations to predict.
+        validate_features : bool, optional (default=False)
+            If True and ``data`` is a pandas DataFrame, verify feature names match training.
+        device : str or None, optional (default=None)
+            ``"cpu"``, ``"cuda"``/``"gpu"``, or ``None``.
+        **kwargs
+            Additional arguments forwarded to :meth:`predict` (excluding ``raw_score``,
+            ``pred_leaf``, ``pred_contrib``, and ``pred_early_stop``).
+
+        Returns
+        -------
+        point : numpy.ndarray of shape (nrow,)
+            Point prediction (location for normal/laplace/student_t; median ``exp(loc)`` for lognormal).
+        lower : numpy.ndarray of shape (nrow,)
+            Lower ``alpha / 2`` quantile bound.
+        upper : numpy.ndarray of shape (nrow,)
+            Upper ``1 - alpha / 2`` quantile bound.
+        """
+        if isinstance(alpha, bool) or not isinstance(alpha, (int, float, np.floating, np.integer)):
+            raise TypeError(f"alpha must be a finite real number in (0, 1), got {type(alpha).__name__}")
+        alpha_f = float(alpha)
+        if not math.isfinite(alpha_f) or not (0.0 < alpha_f < 1.0):
+            raise ValueError(f"alpha must be finite and strictly in (0, 1), got {alpha!r}")
+        for forbidden in ("raw_score", "pred_leaf", "pred_contrib", "pred_early_stop"):
+            if forbidden in kwargs and kwargs[forbidden]:
+                raise ValueError(f"predict_dist_interval does not support {forbidden}=True.")
+            kwargs.pop(forbidden, None)
+
+        raw_preds = self.predict(
+            data,
+            start_iteration=start_iteration,
+            num_iteration=num_iteration,
+            raw_score=False,
+            validate_features=validate_features,
+            device=device,
+            **kwargs,
+        )
+        if not isinstance(raw_preds, np.ndarray):
+            if hasattr(raw_preds, "get") and callable(raw_preds.get):
+                raw_preds = raw_preds.get()
+            elif hasattr(raw_preds, "detach") and hasattr(raw_preds, "cpu"):
+                raw_preds = raw_preds.detach().cpu().numpy()
+            else:
+                raise TypeError(
+                    f"predict_dist_interval expects host numpy predictions, got {type(raw_preds).__name__}; "
+                    "pass a host array or specify device='cpu'/'cuda' with host inputs."
+                )
+        preds = np.ascontiguousarray(raw_preds, dtype=np.float64)
+        if preds.ndim != 2:
+            raise ValueError(f"Expected 2D distributional parameter array, got shape {preds.shape}")
+        nrow, ncol = int(preds.shape[0]), int(preds.shape[1])
+        out_point = np.empty(nrow, dtype=np.float64)
+        out_lower = np.empty(nrow, dtype=np.float64)
+        out_upper = np.empty(nrow, dtype=np.float64)
+        fam_c = _c_str(str(family)) if family is not None else None
+        _safe_call(
+            _LIB.FLC_BoosterDistributionalIntervals(
+                self._handle,
+                preds.ctypes.data_as(ctypes.POINTER(ctypes.c_double)) if nrow > 0 else None,
+                ctypes.c_int64(nrow),
+                ctypes.c_int32(ncol),
+                ctypes.c_double(alpha_f),
+                fam_c,
+                out_point.ctypes.data_as(ctypes.POINTER(ctypes.c_double)) if nrow > 0 else None,
+                out_lower.ctypes.data_as(ctypes.POINTER(ctypes.c_double)) if nrow > 0 else None,
+                out_upper.ctypes.data_as(ctypes.POINTER(ctypes.c_double)) if nrow > 0 else None,
+            )
+        )
+        return out_point, out_lower, out_upper
+
     def refit(
         self,
         data: _FALCATA_TrainDataType,

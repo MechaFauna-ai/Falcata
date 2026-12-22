@@ -157,6 +157,7 @@ class ObjectiveFunction {
     kMeanVariance = 7,   // 2-output [mu, log_std] -> [mu, exp(2 * clamp(log_std))]
     kSortQuantiles = 8,  // row-wise ascending sort for non-crossing multi-quantile outputs
     kHostOnly = 9,       // custom or unsupported on device: fall back to host ConvertOutput
+    kDistributional = 10,  // multi-parameter distributional output transform (param encodes DistFamily)
   };
 
   struct OutputTransform {
