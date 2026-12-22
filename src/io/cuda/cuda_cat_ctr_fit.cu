@@ -177,6 +177,21 @@ __global__ void UnpackSegUIDKernel(const uint64_t* __restrict__ comp_sorted,
   out_seg_uid[i] = static_cast<uint32_t>(comp_sorted[i] >> 32);
 }
 
+__device__ __forceinline__ double ComputeSmoothedCTROTSDevice(double ps, double pc, double a, double gp) {
+  if (a <= 1e100) {
+    return (ps + a * gp) / (pc + a);
+  }
+  if (!(pc > 0.0)) {
+    return gp;
+  }
+  const double t = pc / a;
+  if (!isfinite(t) || t <= 0.0) {
+    return gp;
+  }
+  const double inv = 1.0 / (1.0 + t);
+  return (t * inv) * (ps / pc) + inv * gp;
+}
+
 template <typename OUT_T>
 __global__ void WriteScalarOTSKernel(const uint32_t* __restrict__ seg_uid,
                                      const int32_t* __restrict__ perm_rows,
@@ -200,7 +215,7 @@ __global__ void WriteScalarOTSKernel(const uint32_t* __restrict__ seg_uid,
   out_ctr[base] = static_cast<OUT_T>(log1p(static_cast<double>(uniq_counts[u])));
   for (int32_t pi = 0; pi < n_priors; ++pi) {
     const double a = priors[pi];
-    out_ctr[base + 1 + static_cast<size_t>(pi)] = static_cast<OUT_T>((ps + a * global_prior) / (pc + a));
+    out_ctr[base + 1 + static_cast<size_t>(pi)] = static_cast<OUT_T>(ComputeSmoothedCTROTSDevice(ps, pc, a, global_prior));
   }
 }
 
@@ -244,7 +259,7 @@ __global__ void WriteMulticlassChannelOTSKernel(const int32_t* __restrict__ perm
                       static_cast<size_t>(target_idx) * static_cast<size_t>(n_priors);
   for (int32_t pi = 0; pi < n_priors; ++pi) {
     const double a = priors[pi];
-    out_ctr[base + static_cast<size_t>(pi)] = static_cast<OUT_T>((ps + a * gp) / (pc + a));
+    out_ctr[base + static_cast<size_t>(pi)] = static_cast<OUT_T>(ComputeSmoothedCTROTSDevice(ps, pc, a, gp));
   }
 }
 

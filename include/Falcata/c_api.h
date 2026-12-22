@@ -3037,6 +3037,106 @@ FALCATA_C_EXPORT int FLC_EnsembleTrainFoldMembers(
     double* out_train_ms);
 
 /*!
+ * \brief Extended native C++ CV ensemble trainer with optional strictly nested per-fold ``CatCTRPool``
+ *        fitting inside each outer CV fold.
+ *
+ * When ``raw_data != NULL`` (with ``num_cat_cols > 0``), each outer fold ``f`` fits its own
+ * ``EmbeddedCatCTRPool`` exclusively on the ``K - 1`` training rows (``fold_ids[i] != f``) using
+ * either Ordered Target Statistics (``ctr_inner_nfold == 0``; running causal prior for multiclass,
+ * fold-training global prior for scalar targets) or deterministic inner ``K``-fold OOF
+ * (``ctr_inner_nfold >= 2``), transforms fold ``f``'s validation rows with that fold's fitted pool,
+ * builds fold-specific binned train/valid Datasets (preserving parent categorical features and
+ * ``linear_tree`` raw storage), and embeds a clone of fold ``f``'s pool onto every returned
+ * fold-``f`` Booster so inference runs natively on raw inputs.
+ *
+ * Note: CTR fitting is strictly isolated from outer validation fold ``f``. When
+ * ``early_stopping_rounds > 0``, outer validation labels still select ``best_iteration``; pass
+ * ``early_stopping_rounds == 0`` for full outer-label invariance. Nested mode rejects ranking/query
+ * Datasets and supports at most 64 CTR targets (``num_class <= 64``).
+ *
+ * \param train_data Parent Dataset carrying labels, optional weights/init_score, and ``num_data``
+ * \param base_parameters Base LightGBM/Falcata parameter string
+ * \param num_members Number of ensemble members to train (> 0)
+ * \param member_param_overrides Array of ``num_members`` per-member parameter override strings (nullable)
+ * \param member_fold_ids Array of ``num_members`` outer fold IDs in ``[0, 255]`` (required >= 0 when nested CatCTR is active)
+ * \param member_max_iterations Optional array of ``num_members`` per-member iteration caps (<= 0 uses ``num_iterations``)
+ * \param member_early_stopping_rounds Optional array of ``num_members`` per-member early stopping rounds (< 0 uses ``early_stopping_rounds``)
+ * \param member_feature_masks Optional row-major uint8 mask of shape ``(num_members, mask_cols)`` (nullable)
+ * \param mask_cols Width of ``member_feature_masks`` (must equal ``raw_ncol`` when nested CatCTR is active, else ``train_data->num_total_features()``)
+ * \param member_oof_groups Optional array of ``num_members`` OOF group indices in ``[0, num_oof_groups)`` (nullable; NULL implies 1 effective OOF group)
+ * \param num_oof_groups Number of OOF groups (>= 1 when ``member_oof_groups != NULL``)
+ * \param fold_ids Array of ``fold_ids_len`` uint8 outer fold IDs (required when nested CatCTR or ``return_oof`` is active)
+ * \param fold_ids_len Length of ``fold_ids`` (must equal ``num_data`` when ``fold_ids != NULL``)
+ * \param num_iterations Default maximum boosting iterations (> 0)
+ * \param early_stopping_rounds Default early stopping rounds (<= 0 disables)
+ * \param return_oof Non-zero to fill ``out_oof_preds`` with out-of-fold raw margins
+ * \param raw_data Optional raw feature matrix of shape ``(raw_nrow, raw_ncol)`` in exact row order of ``train_data`` for nested per-fold CatCTR (NULL disables nested CatCTR)
+ * \param raw_data_type Data type of ``raw_data`` (``C_API_DTYPE_FLOAT32`` or ``C_API_DTYPE_FLOAT64``)
+ * \param raw_nrow Number of rows in ``raw_data`` (must equal ``train_data->num_data()`` when ``raw_data != NULL``)
+ * \param raw_ncol Number of raw columns in ``raw_data`` (> 0 when ``raw_data != NULL``)
+ * \param raw_is_row_major 1 if ``raw_data`` is row-major, 0 if column-major
+ * \param cat_cols Array of ``num_cat_cols`` 0-based categorical column indices in ``[0, raw_ncol)`` (must be non-null and ``num_cat_cols > 0`` when ``raw_data != NULL``)
+ * \param num_cat_cols Number of categorical columns (> 0 when ``raw_data != NULL``; 0 when ``raw_data == NULL``)
+ * \param ctr_max_order Maximum CTR combination order: 0 (auto), 1 (1-way), or 2 (1-way + 2-way)
+ * \param ctr_max_pairs Maximum 2-way categorical pairs (< 0 for auto)
+ * \param ctr_pair_selection_mode 0 for supervised target-variance ranking, 1 for strictly label-independent unsupervised MI/joint-entropy ranking
+ * \param ctr_priors Optional array of positive smoothing priors (nullable for auto/default)
+ * \param ctr_num_priors Number of smoothing priors (< 0 for auto, 0 for default ``{1.0, 10.0}``)
+ * \param ctr_inner_nfold 0 for Ordered Target Statistics, or ``2..255`` for inner K-fold OOF inside each outer fold (requires outer fold training size >= ``ctr_inner_nfold``)
+ * \param ctr_n_perms Number of permutations for OTS when ``ctr_inner_nfold == 0`` (>= 1)
+ * \param ctr_seed Deterministic RNG seed for inner folds / OTS permutations / pair subsampling
+ * \param ctr_use_cuda Non-zero to use GPU segmented prefix scan on CUDA builds (applies when ``ctr_inner_nfold == 0``; inner K-fold OOF always runs on CPU)
+ * \param ctr_gpu_device_id CUDA device ordinal when ``ctr_use_cuda != 0``
+ * \param[out] out_boosters Output array of ``num_members`` newly allocated ``BoosterHandle``s (caller must free each with ``FLC_BoosterFree``)
+ * \param[out] out_best_iterations Optional output array of ``num_members`` best iterations (nullable)
+ * \param[out] out_oof_preds Optional row-major output buffer for OOF predictions with shape ``[row][group][class]`` (nullable)
+ * \param oof_capacity Capacity of ``out_oof_preds`` in elements (must be >= ``num_data * eff_oof_groups * num_class`` when ``return_oof != 0`` and ``out_oof_preds != NULL``)
+ * \param[out] out_total_trees Optional total trees trained across all members (nullable)
+ * \param[out] out_train_ms Optional wall-clock elapsed time in milliseconds, including nested fold preprocessing (nullable)
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_EnsembleTrainFoldMembersEx(
+    DatasetHandle train_data,
+    const char* base_parameters,
+    int num_members,
+    const char* const* member_param_overrides,
+    const int* member_fold_ids,
+    const int* member_max_iterations,
+    const int* member_early_stopping_rounds,
+    const uint8_t* member_feature_masks,
+    int mask_cols,
+    const int* member_oof_groups,
+    int num_oof_groups,
+    const uint8_t* fold_ids,
+    int64_t fold_ids_len,
+    int num_iterations,
+    int early_stopping_rounds,
+    int return_oof,
+    const void* raw_data,
+    int raw_data_type,
+    int64_t raw_nrow,
+    int32_t raw_ncol,
+    int raw_is_row_major,
+    const int32_t* cat_cols,
+    int32_t num_cat_cols,
+    int ctr_max_order,
+    int ctr_max_pairs,
+    int ctr_pair_selection_mode,
+    const double* ctr_priors,
+    int ctr_num_priors,
+    int ctr_inner_nfold,
+    int ctr_n_perms,
+    uint64_t ctr_seed,
+    int ctr_use_cuda,
+    int ctr_gpu_device_id,
+    BoosterHandle* out_boosters,
+    int* out_best_iterations,
+    double* out_oof_preds,
+    int64_t oof_capacity,
+    int64_t* out_total_trees,
+    double* out_train_ms);
+
+/*!
  * \brief Return the diverse ensemble family catalog as JSON with native small-N adaptive scaling.
  *
  * When ``n_rows > 0`` and training fold size ``round(n_rows * (nfold - 1) / nfold) < 5000``,
@@ -5147,6 +5247,75 @@ FALCATA_C_EXPORT int FLC_CatCTRFitTransformV3(const void* data,
                                               CatCTRPoolHandle* out_pool);
 
 /*!
+ * \brief Extended ``FLC_CatCTRFitTransformV3`` adding ``pair_selection_mode`` (supervised target-variance
+ *        vs strictly unsupervised MI/joint-entropy pair ranking) and optional CUDA OTS execution.
+ *
+ * \param data Input feature matrix (row-major or column-major)
+ * \param data_type Data type of ``data`` (``C_API_DTYPE_FLOAT32`` or ``C_API_DTYPE_FLOAT64``)
+ * \param nrow Number of rows (> 0)
+ * \param ncol Number of input columns (> 0)
+ * \param is_row_major 1 if ``data`` is row-major, 0 if column-major
+ * \param cat_cols Optional array of 0-based categorical column indices of length ``num_cat_cols`` (nullable when 0)
+ * \param num_cat_cols Number of categorical columns (>= 0)
+ * \param num_cols Optional array of 0-based numeric column indices eligible for RSFC binning (nullable when 0)
+ * \param num_num_cols Number of numeric columns (>= 0)
+ * \param y Target values of length ``nrow``
+ * \param num_classes Number of classes (1 for scalar binary/regression, 2..64 for multiclass)
+ * \param sample_weight Optional non-negative sample weights of length ``nrow`` (nullable)
+ * \param fold_ids Optional uint8 fold IDs of length ``nrow`` for fold-clean OOF CTR and fold-complement RSFC bins (nullable)
+ * \param max_order -1 (RSFC-only), 0 (auto), 1 (1-way only), or 2 (1-way + 2-way)
+ * \param max_pairs Maximum 2-way categorical pairs (< 0 for auto)
+ * \param pair_selection_mode 0 for supervised target-variance ranking, 1 for strictly unsupervised MI/joint-entropy ranking
+ * \param max_rsfc_specs Maximum number of k-way RSFC subsets to retain (0 disables RSFC)
+ * \param rsfc_min_gain Minimum 2-fold CV gain above the strongest constituent required to keep an RSFC subset (>= 0)
+ * \param priors Optional array of positive smoothing priors (nullable for auto/default)
+ * \param num_priors Number of smoothing priors (< 0 for auto, 0 for default ``{1.0, 10.0}``)
+ * \param n_perms Number of random permutations for Ordered Target Statistics when ``fold_ids`` is NULL or has < 2 folds (>= 1)
+ * \param seed Deterministic RNG seed for OTS permutations, pair subsampling, and RSFC subset sampling
+ * \param num_threads Number of OpenMP threads (<= 0 uses default)
+ * \param use_cuda 1 to run GPU segmented prefix scan for causal OTS on CUDA builds, 0 for CPU
+ * \param gpu_device_id CUDA device ordinal (used when ``use_cuda != 0``)
+ * \param out_dtype Output data type (``C_API_DTYPE_FLOAT32`` or ``C_API_DTYPE_FLOAT64``)
+ * \param copy_orig Non-zero to write ``[raw | ctr]`` into ``out_ctr``; 0 to write CTR columns only
+ * \param out_ctr Optional pre-allocated row-major output buffer (nullable for fit-only)
+ * \param out_ctr_len Capacity of ``out_ctr`` in elements (must be >= ``nrow * (*out_num_cols)`` when non-null)
+ * \param[out] out_num_cols Actual output column width written per row (nullable)
+ * \param[out] out_pool Output handle to newly allocated ``CatCTRPoolHandle`` (NULL if 0 specs selected; free with ``FLC_CatCTRPoolFree``)
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_CatCTRFitTransformEx(const void* data,
+                                              int data_type,
+                                              int64_t nrow,
+                                              int32_t ncol,
+                                              int is_row_major,
+                                              const int32_t* cat_cols,
+                                              int32_t num_cat_cols,
+                                              const int32_t* num_cols,
+                                              int32_t num_num_cols,
+                                              const double* y,
+                                              int32_t num_classes,
+                                              const double* sample_weight,
+                                              const uint8_t* fold_ids,
+                                              int max_order,
+                                              int max_pairs,
+                                              int pair_selection_mode,
+                                              int32_t max_rsfc_specs,
+                                              double rsfc_min_gain,
+                                              const double* priors,
+                                              int num_priors,
+                                              int n_perms,
+                                              uint64_t seed,
+                                              int num_threads,
+                                              int use_cuda,
+                                              int gpu_device_id,
+                                              int out_dtype,
+                                              int copy_orig,
+                                              void* out_ctr,
+                                              int64_t out_ctr_len,
+                                              int32_t* out_num_cols,
+                                              CatCTRPoolHandle* out_pool);
+
+/*!
  * \brief Fit a CatBoost-style 1-way + 2-way categorical CTR pool and emit ``n_perms`` separate
  *        strictly causal Ordered Target Statistics training views (one per random permutation,
  *        without cross-permutation LOO averaging). When ``use_cuda != 0`` on CUDA builds, runs
@@ -5204,6 +5373,65 @@ FALCATA_C_EXPORT int FLC_CatCTRFitOrderedPerms(const void* data,
                                                int64_t out_perm_len,
                                                int32_t* out_num_cols,
                                                CatCTRPoolHandle* out_pool);
+
+/*!
+ * \brief Extended ``FLC_CatCTRFitOrderedPerms`` adding ``pair_selection_mode`` (0 for supervised
+ *        target-variance ranking, 1 for strictly unsupervised MI/joint-entropy ranking).
+ *
+ * \param data Input feature matrix (``float32`` or ``float64``)
+ * \param data_type ``C_API_DTYPE_FLOAT32`` or ``C_API_DTYPE_FLOAT64``
+ * \param nrow Number of rows (> 0)
+ * \param ncol Number of columns (> 0)
+ * \param is_row_major 1 for C-contiguous row-major, 0 for column-major
+ * \param cat_cols Array of categorical column indices in ``[0, ncol)``
+ * \param num_cat_cols Number of categorical columns (> 0)
+ * \param y Target values of length ``nrow``
+ * \param num_classes 1 for binary/regression, or ``2..64`` for multiclass integer labels
+ * \param sample_weight Optional non-negative sample weights of length ``nrow`` (nullable)
+ * \param max_order 0 (auto), 1 (1-way), or 2 (1-way + 2-way)
+ * \param max_pairs Maximum number of 2-way pairs (-1 for auto)
+ * \param pair_selection_mode 0 for supervised target-variance ranking, 1 for strictly unsupervised MI/joint-entropy ranking
+ * \param priors Smoothing priors array (each > 0), or NULL for default/auto
+ * \param num_priors Number of priors (-1 for auto, 0 for default ``{1.0, 10.0}``)
+ * \param n_perms Number of independent causal permutations (>= 1)
+ * \param seed Random seed for permutation generation and pair subsampling
+ * \param num_threads OpenMP thread count (0 for default)
+ * \param use_cuda 1 to run GPU segmented prefix scan on CUDA builds, 0 for CPU
+ * \param gpu_device_id CUDA device ordinal (used when ``use_cuda != 0``)
+ * \param out_dtype ``C_API_DTYPE_FLOAT32`` or ``C_API_DTYPE_FLOAT64``
+ * \param copy_orig 1 to copy raw columns into ``[0, ncol)`` of every output buffer, 0 for CTR only
+ * \param out_perms Array of ``n_perms`` host output buffers (or NULL to fit pool only)
+ * \param out_perm_len Element capacity of each ``out_perms[p]`` buffer (>= ``nrow * (*out_num_cols)``)
+ * \param[out] out_num_cols Output column width written per row (nullable)
+ * \param[out] out_pool Output handle to fitted ``CatCTRPoolHandle`` (free with ``FLC_CatCTRPoolFree``)
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_CatCTRFitOrderedPermsEx(const void* data,
+                                                 int data_type,
+                                                 int64_t nrow,
+                                                 int32_t ncol,
+                                                 int is_row_major,
+                                                 const int32_t* cat_cols,
+                                                 int32_t num_cat_cols,
+                                                 const double* y,
+                                                 int32_t num_classes,
+                                                 const double* sample_weight,
+                                                 int max_order,
+                                                 int max_pairs,
+                                                 int pair_selection_mode,
+                                                 const double* priors,
+                                                 int num_priors,
+                                                 int n_perms,
+                                                 uint64_t seed,
+                                                 int num_threads,
+                                                 int use_cuda,
+                                                 int gpu_device_id,
+                                                 int out_dtype,
+                                                 int copy_orig,
+                                                 void* const* out_perms,
+                                                 int64_t out_perm_len,
+                                                 int32_t* out_num_cols,
+                                                 CatCTRPoolHandle* out_pool);
 
 /*!
  * \brief Register ``num_views`` aligned training Dataset feature views for per-tree rotating

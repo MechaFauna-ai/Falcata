@@ -7,11 +7,14 @@ import ctypes
 import math
 from copy import deepcopy
 from dataclasses import dataclass
+from os import environ
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple, Union
 
 import numpy as np
 
 from .basic import (
+    _C_API_DTYPE_FLOAT32,
+    _C_API_DTYPE_FLOAT64,
     _LIB,
     Booster,
     Dataset,
@@ -21,6 +24,7 @@ from .basic import (
     _param_dict_to_str,
     _safe_call,
 )
+from .compat import PANDAS_INSTALLED, pd_DataFrame
 from .imbalance import (
     _POLICY_ALL,
     _POLICY_BALANCED_RUS,
@@ -39,6 +43,61 @@ from .imbalance import (
     find_tomek_links,
     prior_odds_shift,
 )
+
+_FLC_ENSEMBLE_TRAIN_FOLD_MEMBERS_EX: Any = None
+if environ.get("FALCATA_BUILD_DOC", "False") != "True":
+    _FLC_ENSEMBLE_TRAIN_FOLD_MEMBERS_EX = ctypes.CFUNCTYPE(
+        ctypes.c_int,
+        ctypes.c_void_p,  # train_data
+        ctypes.c_char_p,  # base_parameters
+        ctypes.c_int,  # num_members
+        ctypes.POINTER(ctypes.c_char_p),  # member_param_overrides
+        ctypes.POINTER(ctypes.c_int),  # member_fold_ids
+        ctypes.POINTER(ctypes.c_int),  # member_max_iterations
+        ctypes.POINTER(ctypes.c_int),  # member_early_stopping_rounds
+        ctypes.POINTER(ctypes.c_uint8),  # member_feature_masks
+        ctypes.c_int,  # mask_cols
+        ctypes.POINTER(ctypes.c_int),  # member_oof_groups
+        ctypes.c_int,  # num_oof_groups
+        ctypes.POINTER(ctypes.c_uint8),  # fold_ids
+        ctypes.c_int64,  # fold_ids_len
+        ctypes.c_int,  # num_iterations
+        ctypes.c_int,  # early_stopping_rounds
+        ctypes.c_int,  # return_oof
+        ctypes.c_void_p,  # raw_data
+        ctypes.c_int,  # raw_data_type
+        ctypes.c_int64,  # raw_nrow
+        ctypes.c_int32,  # raw_ncol
+        ctypes.c_int,  # raw_is_row_major
+        ctypes.c_void_p,  # cat_cols
+        ctypes.c_int32,  # num_cat_cols
+        ctypes.c_int,  # ctr_max_order
+        ctypes.c_int,  # ctr_max_pairs
+        ctypes.c_int,  # ctr_pair_selection_mode
+        ctypes.c_void_p,  # ctr_priors
+        ctypes.c_int,  # ctr_num_priors
+        ctypes.c_int,  # ctr_inner_nfold
+        ctypes.c_int,  # ctr_n_perms
+        ctypes.c_uint64,  # ctr_seed
+        ctypes.c_int,  # ctr_use_cuda
+        ctypes.c_int,  # ctr_gpu_device_id
+        ctypes.POINTER(ctypes.c_void_p),  # out_boosters
+        ctypes.POINTER(ctypes.c_int),  # out_best_iterations
+        ctypes.POINTER(ctypes.c_double),  # out_oof_preds
+        ctypes.c_int64,  # oof_capacity
+        ctypes.POINTER(ctypes.c_int64),  # out_total_trees
+        ctypes.POINTER(ctypes.c_double),  # out_train_ms
+    )(("FLC_EnsembleTrainFoldMembersEx", _LIB))
+
+
+def _require_int_in_range(val: Any, name: str, lo: int, hi: int) -> int:
+    if isinstance(val, bool) or not isinstance(val, (int, np.integer)):
+        raise ValueError(f"{name} must be an integer in [{lo}, {hi}], got {val!r}")
+    iv = int(val)
+    if iv < lo or iv > hi:
+        raise ValueError(f"{name} must be in [{lo}, {hi}], got {iv}")
+    return iv
+
 
 __all__ = [
     "Bags",
@@ -672,8 +731,16 @@ def train_fold_members(
     num_classes: Optional[int] = None,
     member_feature_masks: Optional[np.ndarray] = None,
     return_oof: bool = True,
+    nested_cat_ctr: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
-    """Thin Python wrapper around native C++ ``FLC_EnsembleTrainFoldMembers``."""
+    """Thin Python wrapper around native C++ ``FLC_EnsembleTrainFoldMembers`` / ``FLC_EnsembleTrainFoldMembersEx``.
+
+    When ``nested_cat_ctr`` is provided (a dict with ``raw_data``, ``cat_cols``, and optional
+    ``max_order``, ``max_pairs``, ``pair_selection``, ``priors``, ``inner_nfold``, ``n_perms``,
+    ``seed``, ``device``, ``gpu_device_id``), each outer fold fits its own ``CatCTRPool`` strictly
+    on that fold's ``K - 1`` training rows, transforms that fold's validation rows, and embeds the
+    fitted pool into every returned fold Booster.
+    """
     train_set = train_set.construct()
     k = len(member_overrides)
     if k <= 0:
@@ -702,6 +769,158 @@ def train_fold_members(
         raise ValueError(f"num_classes ({num_classes}) != base_params num_class ({cfg_num_class})")
     eff_num_classes = cfg_num_class
 
+    raw_arr: Optional[np.ndarray] = None
+    raw_ptr: Any = None
+    raw_dtype = _C_API_DTYPE_FLOAT32
+    raw_nrow = 0
+    raw_ncol = 0
+    raw_is_row_major = 1
+    cat_arr: Optional[np.ndarray] = None
+    cat_ptr: Any = None
+    num_cat_cols = 0
+    ctr_max_order = 2
+    ctr_max_pairs = -1
+    ctr_pair_selection_mode = 0
+    ctr_priors_arr: Optional[np.ndarray] = None
+    ctr_priors_ptr: Any = None
+    ctr_num_priors = -1
+    ctr_inner_nfold = 0
+    ctr_n_perms = 1
+    ctr_seed = 0
+    ctr_use_cuda = 0
+    ctr_gpu_device_id = 0
+    nested_pandas_cat: Optional[List[List[Any]]] = None
+    if nested_cat_ctr is not None:
+        from .cat_ctr import _encode_dataframe_for_ctr, _resolve_ctr_device  # noqa: PLC0415
+
+        if not isinstance(nested_cat_ctr, dict):
+            raise ValueError("nested_cat_ctr must be a dict or None")
+        allowed_keys = {
+            "raw_data",
+            "cat_cols",
+            "max_order",
+            "max_pairs",
+            "pair_selection",
+            "priors",
+            "inner_nfold",
+            "n_perms",
+            "seed",
+            "device",
+            "gpu_device_id",
+        }
+        unknown = set(nested_cat_ctr.keys()) - allowed_keys
+        if unknown:
+            raise ValueError(f"Unknown nested_cat_ctr keys: {sorted(unknown)}")
+        if "raw_data" not in nested_cat_ctr:
+            raise ValueError("nested_cat_ctr requires 'raw_data'")
+        raw_obj = nested_cat_ctr["raw_data"]
+        is_df = PANDAS_INSTALLED and isinstance(raw_obj, pd_DataFrame)
+        if is_df:
+            if len(raw_obj) != num_data or raw_obj.shape[1] <= 0:
+                raise ValueError(
+                    f"nested_cat_ctr['raw_data'] shape {raw_obj.shape} must have {num_data} rows and > 0 cols"
+                )
+            # Align with parent Dataset's pandas_categorical if present; otherwise record DataFrame categories.
+            ds_pcat = getattr(train_set, "pandas_categorical", None)
+            pcat_pairs: Optional[List[Tuple[int, List[Any]]]] = None
+            if ds_pcat is not None:
+                df_cat_pos = [j for j in range(raw_obj.shape[1]) if str(raw_obj.iloc[:, j].dtype) == "category"]
+                if len(df_cat_pos) == len(ds_pcat):
+                    pcat_pairs = list(zip(df_cat_pos, ds_pcat, strict=True))
+            raw_arr, detected_cats, recorded_cats = _encode_dataframe_for_ctr(raw_obj, pandas_categorical=pcat_pairs)
+            raw_dtype = _C_API_DTYPE_FLOAT64
+            nested_pandas_cat = [cats for _, cats in recorded_cats]
+            col_pos = {col_name: idx for idx, col_name in enumerate(raw_obj.columns)}
+            user_cats = nested_cat_ctr.get("cat_cols")
+            if user_cats is None:
+                cat_list = list(detected_cats)
+            else:
+                cat_list = []
+                for c in user_cats:
+                    if isinstance(c, str):
+                        if c not in col_pos:
+                            raise ValueError(f"Unknown categorical column name {c!r} in nested_cat_ctr['cat_cols']")
+                        cat_list.append(col_pos[c])
+                    else:
+                        cat_list.append(
+                            _require_int_in_range(c, "nested_cat_ctr['cat_cols'] element", 0, raw_obj.shape[1] - 1)
+                        )
+        else:
+            if "cat_cols" not in nested_cat_ctr:
+                raise ValueError("nested_cat_ctr requires 'cat_cols' when 'raw_data' is not a pandas DataFrame")
+            raw_in = np.asarray(raw_obj)
+            if raw_in.ndim != 2 or raw_in.shape[0] != num_data or raw_in.shape[1] <= 0:
+                raise ValueError(
+                    f"nested_cat_ctr['raw_data'] shape {raw_in.shape} must be 2-D with {num_data} rows and > 0 cols"
+                )
+            if raw_in.dtype == np.float32:
+                raw_arr = np.ascontiguousarray(raw_in, dtype=np.float32)
+                raw_dtype = _C_API_DTYPE_FLOAT32
+            else:
+                raw_arr = np.ascontiguousarray(raw_in, dtype=np.float64)
+                raw_dtype = _C_API_DTYPE_FLOAT64
+            cat_list = [
+                _require_int_in_range(c, "nested_cat_ctr['cat_cols'] element", 0, raw_arr.shape[1] - 1)
+                for c in nested_cat_ctr["cat_cols"]
+            ]
+
+        raw_ptr = ctypes.c_void_p(int(raw_arr.ctypes.data))
+        raw_nrow = int(raw_arr.shape[0])
+        raw_ncol = int(raw_arr.shape[1])
+        if not cat_list:
+            raise ValueError("nested_cat_ctr['cat_cols'] must be non-empty")
+        cat_arr = np.ascontiguousarray(sorted(set(cat_list)), dtype=np.int32)
+        cat_ptr = ctypes.c_void_p(int(cat_arr.ctypes.data))
+        num_cat_cols = int(len(cat_arr))
+
+        mo = nested_cat_ctr.get("max_order", 2)
+        if isinstance(mo, str):
+            if mo != "auto":
+                raise ValueError(f"nested_cat_ctr['max_order'] must be 'auto', 0, 1, or 2, got {mo!r}")
+            ctr_max_order = 0
+        else:
+            ctr_max_order = _require_int_in_range(mo, "nested_cat_ctr['max_order']", 0, 2)
+
+        mp = nested_cat_ctr.get("max_pairs", "auto")
+        if isinstance(mp, str):
+            if mp != "auto":
+                raise ValueError(f"nested_cat_ctr['max_pairs'] must be 'auto' or an int >= 0, got {mp!r}")
+            ctr_max_pairs = -1
+        else:
+            ctr_max_pairs = _require_int_in_range(mp, "nested_cat_ctr['max_pairs']", 0, (1 << 31) - 1)
+
+        ps = nested_cat_ctr.get("pair_selection", "supervised")
+        if not isinstance(ps, str) or ps.strip().lower() not in ("supervised", "unsupervised"):
+            raise ValueError(f"nested_cat_ctr['pair_selection'] must be 'supervised' or 'unsupervised', got {ps!r}")
+        ctr_pair_selection_mode = 1 if ps.strip().lower() == "unsupervised" else 0
+
+        pr = nested_cat_ctr.get("priors", "auto")
+        if pr is None:
+            ctr_num_priors = 0
+        elif isinstance(pr, str):
+            if pr != "auto":
+                raise ValueError(f"nested_cat_ctr['priors'] must be 'auto', None, or positive floats, got {pr!r}")
+            ctr_num_priors = -1
+        else:
+            ctr_priors_arr = np.ascontiguousarray([float(v) for v in pr], dtype=np.float64)
+            if ctr_priors_arr.size == 0 or not np.all(np.isfinite(ctr_priors_arr)) or np.any(ctr_priors_arr <= 0.0):
+                raise ValueError(f"nested_cat_ctr['priors'] must be positive finite floats, got {pr!r}")
+            ctr_priors_ptr = ctypes.c_void_p(int(ctr_priors_arr.ctypes.data))
+            ctr_num_priors = int(ctr_priors_arr.size)
+
+        ctr_inner_nfold = _require_int_in_range(
+            nested_cat_ctr.get("inner_nfold", 0), "nested_cat_ctr['inner_nfold']", 0, 255
+        )
+        if ctr_inner_nfold == 1:
+            raise ValueError("nested_cat_ctr['inner_nfold'] must be 0 or in [2, 255], got 1")
+        ctr_n_perms = _require_int_in_range(
+            nested_cat_ctr.get("n_perms", 1), "nested_cat_ctr['n_perms']", 1, (1 << 31) - 1
+        )
+        ctr_seed = _require_int_in_range(nested_cat_ctr.get("seed", 0), "nested_cat_ctr['seed']", 0, (1 << 64) - 1)
+        ctr_use_cuda, ctr_gpu_device_id = _resolve_ctr_device(
+            nested_cat_ctr.get("device", "cpu"), nested_cat_ctr.get("gpu_device_id", 0)
+        )
+
     base_str = _param_dict_to_str(base_params)
     ov_bytes = [_c_str(_param_dict_to_str(d)) for d in member_overrides]
     ov_arr = (ctypes.c_char_p * k)(*ov_bytes)
@@ -715,7 +934,7 @@ def train_fold_members(
     mask_cols = 0
     if member_feature_masks is not None:
         fm_arr = np.ascontiguousarray(np.asarray(member_feature_masks) != 0, dtype=np.uint8)
-        expected_cols = train_set.num_feature()
+        expected_cols = raw_ncol if nested_cat_ctr is not None else train_set.num_feature()
         if fm_arr.ndim != 2 or fm_arr.shape != (k, expected_cols):
             raise ValueError(f"member_feature_masks shape {fm_arr.shape} != ({k}, {expected_cols})")
         fm_ptr = fm_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8))
@@ -736,33 +955,80 @@ def train_fold_members(
         oof_ptr = oof_buf.ctypes.data_as(ctypes.POINTER(ctypes.c_double))
         oof_capacity = int(oof_buf.size)
 
-    _safe_call(
-        _LIB.FLC_EnsembleTrainFoldMembers(
-            train_set._handle,
-            _c_str(base_str),
-            ctypes.c_int(k),
-            ov_arr,
-            fi_arr,
-            mi_arr,
-            es_arr,
-            fm_ptr,
-            ctypes.c_int(mask_cols),
-            og_arr,
-            ctypes.c_int(int(num_oof_groups)),
-            fold_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
-            ctypes.c_int64(int(fold_arr.shape[0])),
-            ctypes.c_int(int(num_boost_round)),
-            ctypes.c_int(int(early_stopping_rounds)),
-            ctypes.c_int(1 if return_oof else 0),
-            out_handles,
-            out_best,
-            oof_ptr,
-            ctypes.c_int64(oof_capacity),
-            ctypes.byref(out_trees),
-            ctypes.byref(out_ms),
+    if nested_cat_ctr is not None:
+        _safe_call(
+            _FLC_ENSEMBLE_TRAIN_FOLD_MEMBERS_EX(
+                train_set._handle,
+                _c_str(base_str),
+                ctypes.c_int(k),
+                ov_arr,
+                fi_arr,
+                mi_arr,
+                es_arr,
+                fm_ptr,
+                ctypes.c_int(mask_cols),
+                og_arr,
+                ctypes.c_int(int(num_oof_groups)),
+                fold_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+                ctypes.c_int64(int(fold_arr.shape[0])),
+                ctypes.c_int(int(num_boost_round)),
+                ctypes.c_int(int(early_stopping_rounds)),
+                ctypes.c_int(1 if return_oof else 0),
+                raw_ptr,
+                ctypes.c_int(raw_dtype),
+                ctypes.c_int64(raw_nrow),
+                ctypes.c_int32(raw_ncol),
+                ctypes.c_int(raw_is_row_major),
+                cat_ptr,
+                ctypes.c_int32(num_cat_cols),
+                ctypes.c_int(ctr_max_order),
+                ctypes.c_int(ctr_max_pairs),
+                ctypes.c_int(ctr_pair_selection_mode),
+                ctr_priors_ptr,
+                ctypes.c_int(ctr_num_priors),
+                ctypes.c_int(ctr_inner_nfold),
+                ctypes.c_int(ctr_n_perms),
+                ctypes.c_uint64(ctr_seed),
+                ctypes.c_int(ctr_use_cuda),
+                ctypes.c_int(ctr_gpu_device_id),
+                out_handles,
+                out_best,
+                oof_ptr,
+                ctypes.c_int64(oof_capacity),
+                ctypes.byref(out_trees),
+                ctypes.byref(out_ms),
+            )
         )
+    else:
+        _safe_call(
+            _LIB.FLC_EnsembleTrainFoldMembers(
+                train_set._handle,
+                _c_str(base_str),
+                ctypes.c_int(k),
+                ov_arr,
+                fi_arr,
+                mi_arr,
+                es_arr,
+                fm_ptr,
+                ctypes.c_int(mask_cols),
+                og_arr,
+                ctypes.c_int(int(num_oof_groups)),
+                fold_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+                ctypes.c_int64(int(fold_arr.shape[0])),
+                ctypes.c_int(int(num_boost_round)),
+                ctypes.c_int(int(early_stopping_rounds)),
+                ctypes.c_int(1 if return_oof else 0),
+                out_handles,
+                out_best,
+                oof_ptr,
+                ctypes.c_int64(oof_capacity),
+                ctypes.byref(out_trees),
+                ctypes.byref(out_ms),
+            )
+        )
+    pandas_categorical = (
+        nested_pandas_cat if nested_pandas_cat is not None else getattr(train_set, "pandas_categorical", None)
     )
-    pandas_categorical = getattr(train_set, "pandas_categorical", None)
     boosters: List[Booster] = []
     next_unowned = 0
     try:
