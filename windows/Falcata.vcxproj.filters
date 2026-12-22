@@ -398,6 +398,9 @@
     <ClCompile Include="..\src\catset\catset_forest.cpp">
       <Filter>src\catset</Filter>
     </ClCompile>
+    <ClCompile Include="..\src\boosting\gbdt_model_export.cpp">
+      <Filter>src\boosting</Filter>
+    </ClCompile>
     <ClCompile Include="..\src\boosting\gbdt_model_text.cpp">
       <Filter>src\boosting</Filter>
     </ClCompile>

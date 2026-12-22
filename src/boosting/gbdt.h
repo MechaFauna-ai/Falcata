@@ -58,6 +58,10 @@ inline double BatchedShrinkage(double learning_rate, int trees_per_gradient) {
 /*!
 * \brief GBDT algorithm implementation. including Training, prediction, bagging.
 */
+namespace ModelExport {
+struct Exporter;
+}  // namespace ModelExport
+
 class GBDT : public GBDTBase {
  public:
   /*! \brief trees_per_gradient > 1: refuse the settings that cannot reuse a batch's gradients or grow identical trees */
@@ -654,6 +658,19 @@ class GBDT : public GBDTBase {
                                 int feature_importance_type,
                                 bool with_stats, bool with_diagnostics,
                                 bool f32_leaves, int compress_level) const override;
+
+  std::string ExportTreeliteJson(int start_iteration, int num_iterations,
+                                 bool expand_pools, bool raw_score) const override;
+
+  std::vector<char> ExportOnnx(int start_iteration, int num_iterations,
+                               const std::string& model_name,
+                               bool raw_score) const override;
+
+  std::string ExportPmml(int start_iteration, int num_iterations,
+                         const std::string& model_name,
+                         bool raw_score) const override;
+
+  friend struct ModelExport::Exporter;
 
   /*! \brief Load a FALB binary model. The buffer is treated as untrusted
   *          input: every offset and length is validated before use. */
