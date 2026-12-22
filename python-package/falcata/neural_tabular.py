@@ -10,6 +10,7 @@ from typing import Any, Optional
 import numpy as np
 
 from .basic import FalcataError, _safe_call
+from .ensemble import _validate_time_limit_sec
 from .libpath import _LIB
 from .rff_kernel import RFFKernelModel
 
@@ -44,10 +45,12 @@ if environ.get("FALCATA_BUILD_DOC", "False") != "True":
         ctypes.c_uint64,  # seed
         ctypes.c_int32,  # use_cuda
         ctypes.c_int32,  # num_threads
+        ctypes.c_double,  # time_limit_sec
         ctypes.c_void_p,  # out_oof
         ctypes.POINTER(ctypes.c_double),  # out_cv_loss
         ctypes.POINTER(ctypes.c_void_p),  # out_handle
-    )(("FLC_NeuralTabularFitCV", _LIB))
+        ctypes.POINTER(ctypes.c_int),  # out_time_limit_reached
+    )(("FLC_NeuralTabularFitCVEx", _LIB))
     _FLC_NT_PREDICT_EX = ctypes.CFUNCTYPE(
         ctypes.c_int,
         ctypes.c_void_p,  # handle
@@ -203,6 +206,7 @@ class NeuralTabularModel:
         device_type: str = "cuda",
         seed: int = 42,
         num_threads: int = 0,
+        time_limit: Optional[float] = None,
     ) -> None:
         if task not in ("regression", "binary", "multiclass"):
             raise ValueError(f"NeuralTabularModel task must be 'regression', 'binary', or 'multiclass', got {task!r}")
@@ -245,6 +249,8 @@ class NeuralTabularModel:
             raise ValueError(f"dropout must lie in [0.0, 0.5], got {dropout!r}")
         if device_type not in ("cuda", "gpu", "cpu"):
             raise ValueError(f"device_type must be 'cuda', 'gpu', or 'cpu', got {device_type!r}")
+        tl_f = _validate_time_limit_sec(time_limit)
+        self.time_limit: Optional[float] = tl_f if time_limit is not None else None
 
         self.task: str = task
         self.num_class: int = nc_i
@@ -269,6 +275,7 @@ class NeuralTabularModel:
         self.n_cat_: int = 0
         self.oof_: Optional[np.ndarray] = None
         self.cv_loss_: float = float("inf")
+        self.time_limit_reached_: bool = False
 
     def _free_handle(self) -> None:
         lock = getattr(self, "_lock", None)
@@ -293,8 +300,12 @@ class NeuralTabularModel:
         X_cat: Optional[Any],
         y: Any,
         fold_ids: Any,
+        *,
+        time_limit: Optional[float] = None,
     ) -> "NeuralTabularModel":
-        """Fit CV-bagged TabM BatchEnsemble MLP natively via ``FLC_NeuralTabularFitCV``."""
+        """Fit CV-bagged TabM BatchEnsemble MLP natively via ``FLC_NeuralTabularFitCVEx``."""
+        eff_tl = getattr(self, "time_limit", None) if time_limit is None else time_limit
+        tl_sec = _validate_time_limit_sec(eff_tl)
         num_arr: Optional[np.ndarray] = None
         cat_arr: Optional[np.ndarray] = None
         n_rows = 0
@@ -325,6 +336,7 @@ class NeuralTabularModel:
         out_oof = np.empty((n_rows, c_out), dtype=np.float64) if c_out > 1 else np.empty(n_rows, dtype=np.float64)
         out_cv_loss = ctypes.c_double(0.0)
         new_handle = ctypes.c_void_p(0)
+        out_tl_reached = ctypes.c_int(0)
 
         num_ptr = (
             ctypes.c_void_p(int(num_arr.ctypes.data)) if (num_arr is not None and n_num > 0) else ctypes.c_void_p(0)
@@ -356,9 +368,11 @@ class NeuralTabularModel:
                 ctypes.c_uint64(self.seed & 0xFFFFFFFFFFFFFFFF),
                 ctypes.c_int32(use_cuda),
                 ctypes.c_int32(self.num_threads),
+                ctypes.c_double(tl_sec),
                 ctypes.c_void_p(int(out_oof.ctypes.data)),
                 ctypes.byref(out_cv_loss),
                 ctypes.byref(new_handle),
+                ctypes.byref(out_tl_reached),
             )
         )
         fitted_handle = new_handle if new_handle.value else None
@@ -378,6 +392,7 @@ class NeuralTabularModel:
             self._fitted_n_num_ = f_n_num
             self._fitted_n_cat_ = f_n_cat
             self.n_num_ = f_n_num
+            self.time_limit_reached_ = bool(out_tl_reached.value != 0)
             self.n_cat_ = f_n_cat
             self.oof_ = out_oof
             self.cv_loss_ = float(f_cv)
@@ -479,6 +494,8 @@ class NeuralTabularModel:
     def __setstate__(self, state: dict[str, Any]) -> None:
         raw = state.pop("_serialized_bytes", None)
         state.pop("_lock", None)
+        state.setdefault("time_limit", None)
+        state.setdefault("time_limit_reached_", False)
         self.__dict__.update(state)
         self._lock = threading.RLock()
         self._handle = None
@@ -509,6 +526,7 @@ class NeuralTabularModel:
             self.task = f_task
             self.num_class = f_nc
             self.n_num_ = f_n_num
+            self.time_limit_reached_ = bool(state.get("time_limit_reached_", False))
             self.n_cat_ = f_n_cat
             self.k_members = f_k
             self.hidden_dim = f_h

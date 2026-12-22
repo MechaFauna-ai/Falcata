@@ -10,6 +10,7 @@
 #include <Falcata/utils/log.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <limits>
@@ -792,7 +793,13 @@ bool FitNeuralTabularFoldCUDA(const float* x_rg_tr,
                               const NeuralTabularTrainConfig& cfg,
                               uint64_t fold_seed,
                               NeuralTabularFoldModel* fold,
-                              std::vector<double>* out_va_raw) {
+                              std::vector<double>* out_va_raw,
+                              bool* out_time_limit_reached) {
+  const bool has_deadline = (cfg.time_limit_sec > 0.0);
+  const auto fold_deadline =
+      std::chrono::steady_clock::now() +
+      std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+          std::chrono::duration<double>(std::min(std::max(0.0, cfg.time_limit_sec), 1e9)));
   if (!HasUsableCUDADevice()) return false;
   if (n_tr <= 0 || n_va <= 0 ||
       n_tr > static_cast<int64_t>(std::numeric_limits<int32_t>::max()) ||
@@ -975,8 +982,13 @@ bool FitNeuralTabularFoldCUDA(const float* x_rg_tr,
   uint64_t drop_rng = fold_seed ^ 0x243f6a8885a308d3ULL;
   int64_t adam_step = 0;
   const int32_t warmup = std::min<int32_t>(5, std::max<int32_t>(1, cfg.max_epochs / 10));
+  bool tl_hit_mid_epoch = false;
 
   for (int32_t ep = 0; ep < cfg.max_epochs; ++ep) {
+    if (has_deadline && std::chrono::steady_clock::now() >= fold_deadline) {
+      if (out_time_limit_reached != nullptr) *out_time_limit_reached = true;
+      break;
+    }
     for (int64_t i = n_tr - 1; i > 0; --i) {
       const int64_t j = static_cast<int64_t>(SplitMix64Host(&shuffle_rng) % static_cast<uint64_t>(i + 1));
       std::swap(perm_h[static_cast<size_t>(i)], perm_h[static_cast<size_t>(j)]);
@@ -991,7 +1003,13 @@ bool FitNeuralTabularFoldCUDA(const float* x_rg_tr,
       lr *= 0.05f + 0.95f * 0.5f * (1.0f + std::cos(3.14159265358979323846f * prog));
     }
 
-    for (int64_t b0_idx = 0; b0_idx < n_tr; b0_idx += batch_size) {
+    int64_t batch_idx = 0;
+    for (int64_t b0_idx = 0; b0_idx < n_tr; b0_idx += batch_size, ++batch_idx) {
+      if (has_deadline && (batch_idx & 15) == 0 && std::chrono::steady_clock::now() >= fold_deadline) {
+        if (out_time_limit_reached != nullptr) *out_time_limit_reached = true;
+        tl_hit_mid_epoch = true;
+        break;
+      }
       const int B = static_cast<int>(std::min<int64_t>(batch_size, n_tr - b0_idx));
       if (B < 2 && b0_idx > 0) break;
       const int KB = K * B;
@@ -1104,6 +1122,7 @@ bool FitNeuralTabularFoldCUDA(const float* x_rg_tr,
       }
       CUDASUCCESS_OR_FATAL(cudaGetLastError());
     }
+    if (tl_hit_mid_epoch) break;
 
     eval_val(&cur_va);
     const double va_loss = ComputeEvalLossHost(cur_va, y_va_raw, n_va, task, C);

@@ -109,6 +109,7 @@ struct NeuralTabularTrainConfig {
   uint64_t seed = 42;
   int32_t use_cuda = 1;
   int32_t num_threads = 0;
+  double time_limit_sec = 0.0;
 };
 
 /*!
@@ -136,7 +137,8 @@ void FitNeuralTabularCV(const float* X_num,
                         const NeuralTabularTrainConfig& cfg,
                         double* out_oof,
                         double* out_cv_loss,
-                        std::unique_ptr<NeuralTabularModelData>* out_model);
+                        std::unique_ptr<NeuralTabularModelData>* out_model,
+                        bool* out_time_limit_reached = nullptr);
 
 /*!
  * \brief Predict raw regression values, binary log-odds, or centered multiclass log-probs

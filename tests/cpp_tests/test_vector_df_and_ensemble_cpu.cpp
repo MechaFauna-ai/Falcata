@@ -162,3 +162,117 @@ TEST(EnsembleTrainCPU, FoldCVEarlyStoppingOOFAndBootstrap) {
   }
   ASSERT_EQ(FLC_DatasetFree(ds), 0);
 }
+
+TEST(EnsembleTrainCPU, NativeTimeLimitValidationAndEarlyStop) {
+  constexpr int32_t kRows = 1200;
+  constexpr int32_t kCols = 16;
+  std::vector<float> X(static_cast<size_t>(kRows) * kCols);
+  std::vector<float> y(kRows);
+  for (int32_t i = 0; i < kRows; ++i) {
+    for (int32_t j = 0; j < kCols; ++j) {
+      X[static_cast<size_t>(i) * kCols + j] = static_cast<float>(((i * 37 + j * 19) % 113) - 56) * 0.05f;
+    }
+    y[i] = (X[static_cast<size_t>(i) * kCols] - 0.6f * X[static_cast<size_t>(i) * kCols + 1] > 0.0f) ? 1.0f : 0.0f;
+  }
+
+  DatasetHandle ds = nullptr;
+  ASSERT_EQ(FLC_DatasetCreateFromMat(X.data(), C_API_DTYPE_FLOAT32, kRows, kCols, 1, "verbose=-1", nullptr, &ds), 0);
+  ASSERT_EQ(FLC_DatasetSetField(ds, "label", y.data(), kRows, C_API_DTYPE_FLOAT32), 0);
+
+  constexpr int kMembers = 4;
+  std::vector<uint8_t> fold_ids(kRows);
+  for (int32_t i = 0; i < kRows; ++i) {
+    fold_ids[i] = static_cast<uint8_t>(i % kMembers);
+  }
+  const char* ovs[kMembers] = {"seed=1", "seed=2", "seed=3", "seed=4"};
+  const int kFoldPolicy = static_cast<int>(Falcata::RowMultPolicy::kFoldMask);
+  int policies[kMembers] = {kFoldPolicy, kFoldPolicy, kFoldPolicy, kFoldPolicy};
+  int m_fids[kMembers] = {0, 1, 2, 3};
+  double rparams[kMembers] = {1.0, 1.0, 1.0, 1.0};
+  int rstoch[kMembers] = {1, 1, 1, 1};
+  uint32_t seeds[kMembers] = {10, 11, 12, 13};
+  int miters[kMembers] = {-1, -1, -1, -1};
+  int oof_grps[kMembers] = {0, 0, 0, 0};
+
+  BoosterHandle bad_b[kMembers] = {};
+  int tl_hit = -1;
+  // Negative and NaN time_limit_sec must fail cleanly.
+  EXPECT_EQ(FLC_EnsembleTrainCPUEx2(
+                ds, "objective=binary num_leaves=15 verbose=-1 num_threads=2",
+                kMembers, ovs, policies, m_fids, rparams, rstoch, seeds, miters,
+                nullptr, oof_grps, 1, nullptr, nullptr, nullptr,
+                fold_ids.data(), nullptr, nullptr,
+                10, 0, 0, 0, 0, 2, -1.0,
+                bad_b, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, &tl_hit),
+            -1);
+  EXPECT_EQ(FLC_EnsembleTrainCPUEx2(
+                ds, "objective=binary num_leaves=15 verbose=-1 num_threads=2",
+                kMembers, ovs, policies, m_fids, rparams, rstoch, seeds, miters,
+                nullptr, oof_grps, 1, nullptr, nullptr, nullptr,
+                fold_ids.data(), nullptr, nullptr,
+                10, 0, 0, 0, 0, 2, std::nan(""),
+                bad_b, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, &tl_hit),
+            -1);
+
+  // Tight deadline must stop early and set out_time_limit_reached = 1 (never finishing all 5000 rounds).
+  BoosterHandle boosters[kMembers] = {};
+  int best_iters[kMembers] = {};
+  int global_best = 0;
+  int completed = 0;
+  std::vector<double> oof(kRows, 0.0);
+  ASSERT_EQ(FLC_EnsembleTrainCPUEx2(
+                ds, "objective=binary num_leaves=63 learning_rate=0.005 min_data_in_leaf=5 verbose=-1 num_threads=1",
+                kMembers, ovs, policies, m_fids, rparams, rstoch, seeds, miters,
+                nullptr, oof_grps, 1, nullptr, nullptr, nullptr,
+                fold_ids.data(), nullptr, nullptr,
+                5000, 0, 0, 1, 1, 2, 0.005,
+                boosters, best_iters, &global_best, &completed,
+                nullptr, oof.data(), nullptr, nullptr, nullptr, &tl_hit),
+            0);
+  EXPECT_EQ(tl_hit, 1);
+  EXPECT_LT(completed, 5000);
+  for (int m = 0; m < kMembers; ++m) {
+    ASSERT_NE(boosters[m], nullptr);
+    int n_iter = 0;
+    ASSERT_EQ(FLC_BoosterGetCurrentIteration(boosters[m], &n_iter), 0);
+    if (n_iter > 0) {
+      for (int32_t i = 0; i < kRows; ++i) {
+        if (static_cast<int>(fold_ids[i]) == m) {
+          EXPECT_TRUE(std::isfinite(oof[static_cast<size_t>(i)]));
+        }
+      }
+    }
+    ASSERT_EQ(FLC_BoosterFree(boosters[m]), 0);
+  }
+
+  // Tight deadline in FLC_EnsembleTrainFoldMembersEx2.
+  BoosterHandle fm_boosters[kMembers] = {};
+  int fm_best[kMembers] = {};
+  int64_t fm_trees = 0;
+  double fm_ms = 0.0;
+  int fm_tl_hit = 0;
+  std::vector<double> fm_oof(kRows, 0.0);
+  ASSERT_EQ(FLC_EnsembleTrainFoldMembersEx2(
+                ds, "objective=binary num_leaves=63 learning_rate=0.005 min_data_in_leaf=5 verbose=-1 num_threads=1",
+                kMembers, ovs, m_fids, miters, nullptr, nullptr, 0, oof_grps, 1,
+                fold_ids.data(), kRows, 5000, 0, 1,
+                nullptr, 0, 0, 0, 1, nullptr, 0, 0, -1, 0, nullptr, -1, 0, 1, 0, 0, 0,
+                0.005, fm_boosters, fm_best, fm_oof.data(), kRows, &fm_trees, &fm_ms, &fm_tl_hit),
+            0);
+  EXPECT_EQ(fm_tl_hit, 1);
+  for (int m = 0; m < kMembers; ++m) {
+    ASSERT_NE(fm_boosters[m], nullptr);
+    int n_iter = 0;
+    ASSERT_EQ(FLC_BoosterGetCurrentIteration(fm_boosters[m], &n_iter), 0);
+    if (n_iter > 0) {
+      for (int32_t i = 0; i < kRows; ++i) {
+        if (static_cast<int>(fold_ids[i]) == m) {
+          EXPECT_TRUE(std::isfinite(fm_oof[static_cast<size_t>(i)]));
+        }
+      }
+    }
+    ASSERT_EQ(FLC_BoosterFree(fm_boosters[m]), 0);
+  }
+
+  ASSERT_EQ(FLC_DatasetFree(ds), 0);
+}

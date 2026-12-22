@@ -107,6 +107,7 @@ struct EnsembleRunStats {
   double peak_vram_mb = 0.0;
   double slot_init_ms = 0.0;
   double train_ms = 0.0;
+  bool time_limit_reached = false;
 };
 
 /*! \brief Output of CUDAEnsembleTrainer::Train. */
@@ -150,7 +151,8 @@ class CUDAEnsembleTrainer {
                             bool oof_raw_score,
                             EnsembleValidMetricKind valid_metric_kind = EnsembleValidMetricKind::kL2,
                             int num_oof_groups = 1,
-                            bool need_valid_metrics = true);
+                            bool need_valid_metrics = true,
+                            double time_limit_sec = 0.0);
 
  private:
   enum class ObjKind { kRegressionL2, kBinary, kMulticlass, kRanking };

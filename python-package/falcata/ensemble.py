@@ -44,9 +44,9 @@ from .imbalance import (
     prior_odds_shift,
 )
 
-_FLC_ENSEMBLE_TRAIN_FOLD_MEMBERS_EX: Any = None
+_FLC_ENSEMBLE_TRAIN_FOLD_MEMBERS_EX2: Any = None
 if environ.get("FALCATA_BUILD_DOC", "False") != "True":
-    _FLC_ENSEMBLE_TRAIN_FOLD_MEMBERS_EX = ctypes.CFUNCTYPE(
+    _FLC_ENSEMBLE_TRAIN_FOLD_MEMBERS_EX2 = ctypes.CFUNCTYPE(
         ctypes.c_int,
         ctypes.c_void_p,  # train_data
         ctypes.c_char_p,  # base_parameters
@@ -81,13 +81,27 @@ if environ.get("FALCATA_BUILD_DOC", "False") != "True":
         ctypes.c_uint64,  # ctr_seed
         ctypes.c_int,  # ctr_use_cuda
         ctypes.c_int,  # ctr_gpu_device_id
+        ctypes.c_double,  # time_limit_sec
         ctypes.POINTER(ctypes.c_void_p),  # out_boosters
         ctypes.POINTER(ctypes.c_int),  # out_best_iterations
         ctypes.POINTER(ctypes.c_double),  # out_oof_preds
         ctypes.c_int64,  # oof_capacity
         ctypes.POINTER(ctypes.c_int64),  # out_total_trees
         ctypes.POINTER(ctypes.c_double),  # out_train_ms
-    )(("FLC_EnsembleTrainFoldMembersEx", _LIB))
+        ctypes.POINTER(ctypes.c_int),  # out_time_limit_reached
+    )(("FLC_EnsembleTrainFoldMembersEx2", _LIB))
+
+
+def _validate_time_limit_sec(time_limit: Optional[float], name: str = "time_limit") -> float:
+    """Validate optional wall-clock time limit in seconds (None -> 0.0 unlimited)."""
+    if time_limit is None:
+        return 0.0
+    if isinstance(time_limit, (bool, np.bool_)) or not isinstance(time_limit, (int, float, np.integer, np.floating)):
+        raise ValueError(f"{name} must be None or a positive finite float (seconds), got {time_limit!r}")
+    val = float(time_limit)
+    if not np.isfinite(val) or val <= 0.0:
+        raise ValueError(f"{name} must be a positive finite float (seconds), got {time_limit!r}")
+    return val
 
 
 def _require_int_in_range(val: Any, name: str, lo: int, hi: int) -> int:
@@ -459,8 +473,10 @@ def _run_ensemble_train_cuda(
     member_train_starts: Optional[Sequence[int]] = None,
     member_train_ends: Optional[Sequence[int]] = None,
     num_class: int = 1,
+    time_limit: Optional[float] = None,
 ) -> Dict[str, Any]:
-    """Invoke FLC_EnsembleTrainCUDAEx2 or FLC_EnsembleTrainCPUEx and wrap outputs as Python objects."""
+    """Invoke FLC_EnsembleTrainCUDAEx3 or FLC_EnsembleTrainCPUEx2 and wrap outputs as Python objects."""
+    time_limit_sec = _validate_time_limit_sec(time_limit)
     train_set = train_set.construct()
     k = len(member_overrides)
     num_data = train_set.num_data()
@@ -595,6 +611,7 @@ def _run_ensemble_train_cuda(
 
     stats_ints = (ctypes.c_int * 7)()
     stats_doubles = (ctypes.c_double * 3)()
+    out_tl_reached = ctypes.c_int(0)
 
     if use_cpu:
         if shared_feature_sampling:
@@ -604,7 +621,7 @@ def _run_ensemble_train_cuda(
         if eff_num_class > 1:
             raise ValueError("multiclass batched ensemble training is only supported with device_type='cuda'")
         _safe_call(
-            _LIB.FLC_EnsembleTrainCPUEx(
+            _LIB.FLC_EnsembleTrainCPUEx2(
                 train_set._handle,
                 _c_str(base_str),
                 ctypes.c_int(k),
@@ -630,6 +647,7 @@ def _run_ensemble_train_cuda(
                 ctypes.c_int(1 if return_oof else 0),
                 ctypes.c_int(1 if oof_raw_score else 0),
                 ctypes.c_int(valid_metric_kind),
+                ctypes.c_double(time_limit_sec),
                 out_handles,
                 out_best_iters,
                 ctypes.byref(out_global_best),
@@ -639,11 +657,12 @@ def _run_ensemble_train_cuda(
                 out_train_priors,
                 stats_ints,
                 stats_doubles,
+                ctypes.byref(out_tl_reached),
             )
         )
     else:
         _safe_call(
-            _LIB.FLC_EnsembleTrainCUDAEx2(
+            _LIB.FLC_EnsembleTrainCUDAEx3(
                 train_set._handle,
                 _c_str(base_str),
                 ctypes.c_int(k),
@@ -672,6 +691,7 @@ def _run_ensemble_train_cuda(
                 ctypes.c_int(1 if return_oof else 0),
                 ctypes.c_int(1 if oof_raw_score else 0),
                 ctypes.c_int(valid_metric_kind),
+                ctypes.c_double(time_limit_sec),
                 out_handles,
                 out_best_iters,
                 ctypes.byref(out_global_best),
@@ -682,6 +702,7 @@ def _run_ensemble_train_cuda(
                 out_train_priors,
                 stats_ints,
                 stats_doubles,
+                ctypes.byref(out_tl_reached),
             )
         )
 
@@ -718,6 +739,7 @@ def _run_ensemble_train_cuda(
         "peak_vram_mb": float(stats_doubles[0]),
         "slot_init_ms": float(stats_doubles[1]),
         "train_ms": float(stats_doubles[2]),
+        "time_limit_reached": bool(out_tl_reached.value != 0),
     }
 
     return {
@@ -729,6 +751,7 @@ def _run_ensemble_train_cuda(
         "valid_metrics": valid_metrics,
         "oof_predictions": oof_buf,
         "stats": stats,
+        "time_limit_reached": bool(out_tl_reached.value != 0),
     }
 
 
@@ -749,8 +772,9 @@ def train_fold_members(
     member_feature_masks: Optional[np.ndarray] = None,
     return_oof: bool = True,
     nested_cat_ctr: Optional[Dict[str, Any]] = None,
+    time_limit: Optional[float] = None,
 ) -> Dict[str, Any]:
-    """Thin Python wrapper around native C++ ``FLC_EnsembleTrainFoldMembers`` / ``FLC_EnsembleTrainFoldMembersEx``.
+    """Thin Python wrapper around native C++ ``FLC_EnsembleTrainFoldMembersEx2``.
 
     When ``nested_cat_ctr`` is provided (a dict with ``raw_data``, ``cat_cols``, and optional
     ``max_order``, ``max_pairs``, ``pair_selection``, ``priors``, ``inner_nfold``, ``n_perms``,
@@ -758,6 +782,7 @@ def train_fold_members(
     on that fold's ``K - 1`` training rows, transforms that fold's validation rows, and embeds the
     fitted pool into every returned fold Booster.
     """
+    time_limit_sec = _validate_time_limit_sec(time_limit)
     train_set = train_set.construct()
     k = len(member_overrides)
     if k <= 0:
@@ -988,6 +1013,7 @@ def train_fold_members(
     out_best = (ctypes.c_int * k)()
     out_trees = ctypes.c_int64(0)
     out_ms = ctypes.c_double(0.0)
+    out_tl_reached = ctypes.c_int(0)
     oof_buf: Optional[np.ndarray] = None
     oof_ptr: Any = None
     oof_capacity = 0
@@ -999,77 +1025,51 @@ def train_fold_members(
         oof_ptr = oof_buf.ctypes.data_as(ctypes.POINTER(ctypes.c_double))
         oof_capacity = int(oof_buf.size)
 
-    if nested_cat_ctr is not None:
-        _safe_call(
-            _FLC_ENSEMBLE_TRAIN_FOLD_MEMBERS_EX(
-                train_set._handle,
-                _c_str(base_str),
-                ctypes.c_int(k),
-                ov_arr,
-                fi_arr,
-                mi_arr,
-                es_arr,
-                fm_ptr,
-                ctypes.c_int(mask_cols),
-                og_arr,
-                ctypes.c_int(int(num_oof_groups)),
-                fold_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
-                ctypes.c_int64(int(fold_arr.shape[0])),
-                ctypes.c_int(int(num_boost_round)),
-                ctypes.c_int(int(early_stopping_rounds)),
-                ctypes.c_int(1 if return_oof else 0),
-                raw_ptr,
-                ctypes.c_int(raw_dtype),
-                ctypes.c_int64(raw_nrow),
-                ctypes.c_int32(raw_ncol),
-                ctypes.c_int(raw_is_row_major),
-                cat_ptr,
-                ctypes.c_int32(num_cat_cols),
-                ctypes.c_int(ctr_max_order),
-                ctypes.c_int(ctr_max_pairs),
-                ctypes.c_int(ctr_pair_selection_mode),
-                ctr_priors_ptr,
-                ctypes.c_int(ctr_num_priors),
-                ctypes.c_int(ctr_inner_nfold),
-                ctypes.c_int(ctr_n_perms),
-                ctypes.c_uint64(ctr_seed),
-                ctypes.c_int(ctr_use_cuda),
-                ctypes.c_int(ctr_gpu_device_id),
-                out_handles,
-                out_best,
-                oof_ptr,
-                ctypes.c_int64(oof_capacity),
-                ctypes.byref(out_trees),
-                ctypes.byref(out_ms),
-            )
+    _safe_call(
+        _FLC_ENSEMBLE_TRAIN_FOLD_MEMBERS_EX2(
+            train_set._handle,
+            _c_str(base_str),
+            ctypes.c_int(k),
+            ov_arr,
+            fi_arr,
+            mi_arr,
+            es_arr,
+            fm_ptr,
+            ctypes.c_int(mask_cols),
+            og_arr,
+            ctypes.c_int(int(num_oof_groups)),
+            fold_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+            ctypes.c_int64(int(fold_arr.shape[0])),
+            ctypes.c_int(int(num_boost_round)),
+            ctypes.c_int(int(early_stopping_rounds)),
+            ctypes.c_int(1 if return_oof else 0),
+            raw_ptr,
+            ctypes.c_int(raw_dtype),
+            ctypes.c_int64(raw_nrow),
+            ctypes.c_int32(raw_ncol),
+            ctypes.c_int(raw_is_row_major),
+            cat_ptr,
+            ctypes.c_int32(num_cat_cols),
+            ctypes.c_int(ctr_max_order),
+            ctypes.c_int(ctr_max_pairs),
+            ctypes.c_int(ctr_pair_selection_mode),
+            ctr_priors_ptr,
+            ctypes.c_int(ctr_num_priors),
+            ctypes.c_int(ctr_inner_nfold),
+            ctypes.c_int(ctr_n_perms),
+            ctypes.c_uint64(ctr_seed),
+            ctypes.c_int(ctr_use_cuda),
+            ctypes.c_int(ctr_gpu_device_id),
+            ctypes.c_double(time_limit_sec),
+            out_handles,
+            out_best,
+            oof_ptr,
+            ctypes.c_int64(oof_capacity),
+            ctypes.byref(out_trees),
+            ctypes.byref(out_ms),
+            ctypes.byref(out_tl_reached),
         )
-    else:
-        _safe_call(
-            _LIB.FLC_EnsembleTrainFoldMembers(
-                train_set._handle,
-                _c_str(base_str),
-                ctypes.c_int(k),
-                ov_arr,
-                fi_arr,
-                mi_arr,
-                es_arr,
-                fm_ptr,
-                ctypes.c_int(mask_cols),
-                og_arr,
-                ctypes.c_int(int(num_oof_groups)),
-                fold_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
-                ctypes.c_int64(int(fold_arr.shape[0])),
-                ctypes.c_int(int(num_boost_round)),
-                ctypes.c_int(int(early_stopping_rounds)),
-                ctypes.c_int(1 if return_oof else 0),
-                out_handles,
-                out_best,
-                oof_ptr,
-                ctypes.c_int64(oof_capacity),
-                ctypes.byref(out_trees),
-                ctypes.byref(out_ms),
-            )
-        )
+    )
     pandas_categorical = (
         nested_pandas_cat if nested_pandas_cat is not None else getattr(train_set, "pandas_categorical", None)
     )
@@ -1096,6 +1096,7 @@ def train_fold_members(
         "oof_predictions": oof_buf,
         "total_trees_trained": int(out_trees.value),
         "train_ms": float(out_ms.value),
+        "time_limit_reached": bool(out_tl_reached.value != 0),
     }
 
 
@@ -1979,6 +1980,7 @@ class Ensemble:
         self.oof_predictions_: Optional[np.ndarray] = None
         self.true_prior_: Optional[float] = None
         self.train_priors_: List[float] = []
+        self.time_limit_reached_: bool = False
         self._merged_margin_cache: Dict[bool, Booster] = {}
         self._merged_strided_cache: Dict[bool, Booster] = {}
         self._last_stats: Dict[str, Any] = {}
@@ -2130,6 +2132,7 @@ class Ensemble:
         return_oof: bool = False,
         oof_raw_score: bool = False,
         collect_valid_metrics: bool = True,
+        time_limit: Optional[float] = None,
     ) -> "Ensemble":
         """Train all K ensemble members concurrently on one shared GPU Dataset.
 
@@ -2140,6 +2143,7 @@ class Ensemble:
         """
         if early_stopping_mode not in ("per_fold", "mean"):
             raise ValueError(f"early_stopping_mode must be 'per_fold' or 'mean', got {early_stopping_mode!r}")
+        _validate_time_limit_sec(time_limit)
         if early_stopping_rounds == 0:
             param_es = _get_param_by_aliases(self.params, "early_stopping_round", 0)
             if param_es:
@@ -2301,11 +2305,12 @@ class Ensemble:
             m_max_iters.append(int(mi_val))
             member_sigmoids.append(float(_get_param_by_aliases(per_member_ov[i], "sigmoid", self._sigmoid)))
 
-        # Cost-aware LPT (Longest Processing Time first) packing: start heaviest members first
-        # (DART, oblique/high-feature-count, dense-row, deep/long-round) so slots size for peak leaves
-        # up front and short/fast members (RUS, shallow, RF) backfill finishing slots with minimal tail.
+        # Cost-aware LPT (Longest Processing Time first) packing for unlimited runs: start heaviest
+        # members first so slots size for peak leaves up front and short members backfill finishing
+        # slots. Under an active time_limit, preserve caller order (e.g. DiverseEnsemble's fast-first
+        # archetype-interleaved order) so slow DART/giant members never starve complete CV families.
         order = list(range(k))
-        if self.pack == "bucketed" and k > 1:
+        if self.pack == "bucketed" and k > 1 and time_limit is None:
             base_leaves = int(self.params.get("num_leaves", 31))
             base_depth = int(self.params.get("max_depth", -1))
             base_boost = str(_get_param_by_aliases(self.params, "boosting", "gbdt")).lower()
@@ -2413,6 +2418,7 @@ class Ensemble:
             valid_metric_kind=valid_metric_kind,
             use_cpu=use_cpu_trainer,
             collect_valid_metrics=collect_valid_metrics,
+            time_limit=time_limit,
         )
 
         # Un-permute outputs back to original member order 0..k-1.
@@ -2438,6 +2444,7 @@ class Ensemble:
         else:
             self.valid_metrics_ = None
         self.oof_predictions_ = res["oof_predictions"]
+        self.time_limit_reached_ = bool(res.get("time_limit_reached", False))
         self._merged_margin_cache.clear()
         self._merged_strided_cache.clear()
 
@@ -2522,8 +2529,15 @@ class Ensemble:
         if not self.boosters_:
             raise FalcataError("Ensemble has not been fitted yet.")
         k = len(self.boosters_)
+        effective_default_weights: Optional[np.ndarray] = None
         if weights is None:
-            w_arr = np.full(k, 1.0 / k, dtype=np.float64)
+            trained_mask = np.asarray([b.num_trees() > 0 for b in self.boosters_], dtype=bool)
+            n_trained = int(np.sum(trained_mask))
+            if 0 < n_trained < k:
+                w_arr = np.where(trained_mask, 1.0 / float(n_trained), 0.0).astype(np.float64)
+                effective_default_weights = w_arr
+            else:
+                w_arr = np.full(k, 1.0 / k, dtype=np.float64)
         else:
             w_arr = np.asarray(weights, dtype=np.float64)
             if w_arr.ndim != 1 or w_arr.shape[0] != k:
@@ -2558,7 +2572,9 @@ class Ensemble:
                     if bst is None:
                         bst = merge_boosters(
                             self.boosters_,
-                            weights=None,
+                            weights=(
+                                effective_default_weights.tolist() if effective_default_weights is not None else None
+                            ),
                             num_iterations=niters,
                             use_best_iteration=use_best_iteration,
                             strided_members=False,
