@@ -44,6 +44,7 @@
 %ignore FLC_BuildFoldIds;
 %ignore FLC_BuildFoldIdsFromDataset;
 %ignore FLC_EnsembleAutoNRepeats;
+%ignore FLC_EnsembleDiverseFamiliesAdaptiveEx;
 %ignore FLC_EnsembleRepeatedFoldIds;
 %ignore FLC_EnsembleSparseFeatureMask;
 %ignore FLC_EnsembleSparsePrunedFamilies;

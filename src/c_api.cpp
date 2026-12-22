@@ -3234,16 +3234,38 @@ int FLC_EnsembleDiverseFamiliesAdaptive(const char* task,
                                         int64_t buffer_len,
                                         int64_t* out_len,
                                         char* out_str) {
+  return FLC_EnsembleDiverseFamiliesAdaptiveEx(
+      task, preset, has_categoricals, include_oblique, include_imbalanced, na_rate, n_rows, nfold,
+      min_class_count, default_num_boost_round, default_early_stopping_rounds, "", buffer_len, out_len, out_str);
+}
+
+int FLC_EnsembleDiverseFamiliesAdaptiveEx(const char* task,
+                                          const char* preset,
+                                          int has_categoricals,
+                                          int include_oblique,
+                                          int include_imbalanced,
+                                          double na_rate,
+                                          int64_t n_rows,
+                                          int nfold,
+                                          int64_t min_class_count,
+                                          int default_num_boost_round,
+                                          int default_early_stopping_rounds,
+                                          const char* selector,
+                                          int64_t buffer_len,
+                                          int64_t* out_len,
+                                          char* out_str) {
   API_BEGIN();
   CHECK_NOTNULL(task);
   CHECK_NOTNULL(preset);
   CHECK_NOTNULL(out_len);
   if (!std::isfinite(na_rate) || na_rate < 0.0 || na_rate > 1.0) {
-    Log::Fatal("FLC_EnsembleDiverseFamiliesAdaptive: na_rate must be finite and in [0, 1], got %g", na_rate);
+    Log::Fatal("FLC_EnsembleDiverseFamiliesAdaptiveEx: na_rate must be finite and in [0, 1], got %g", na_rate);
   }
+  const std::string sel_str = (selector != nullptr) ? std::string(selector) : std::string();
   const std::string json = Falcata::DiverseEnsembleFamiliesAdaptiveJSON(
       task, preset, has_categoricals != 0, include_oblique != 0, include_imbalanced != 0, n_rows, nfold,
-      min_class_count, default_num_boost_round, default_early_stopping_rounds, na_rate);
+      min_class_count, default_num_boost_round, default_early_stopping_rounds, na_rate,
+      /*enable_regression_convergence=*/true, sel_str);
   *out_len = static_cast<int64_t>(json.size()) + 1;
   if (*out_len <= buffer_len && out_str != nullptr) {
     std::memcpy(out_str, json.c_str(), static_cast<size_t>(*out_len));

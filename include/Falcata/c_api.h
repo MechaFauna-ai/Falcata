@@ -3431,6 +3431,48 @@ FALCATA_C_EXPORT int FLC_EnsembleDiverseFamiliesAdaptive(const char* task,
                                                          char* out_str);
 
 /*!
+ * \brief Extended ``FLC_EnsembleDiverseFamiliesAdaptive`` adding selector-aware gating of top-tail ASL families.
+ *
+ * When ``include_imbalanced != 0``, top-tail Asymmetric Loss (ASL) families are included only when
+ * ``selector`` exactly matches a PR-AUC selector (``"pr_auc_blend"``, ``"caruana_pr_auc"``,
+ * ``"caruana_pr_auc_calibrated"``) or is NULL/empty; all other non-empty selector strings (e.g.,
+ * ``"auc_blend"``, ``"roc_auc_optimal"``, ``"nn_logistic"``) omit ASL families to preserve
+ * full-curve ROC-AUC and probability calibration.
+ *
+ * \param task Task name (``"binary"``, ``"regression"``, or ``"multiclass"``).
+ * \param preset Preset name (``"fast"``, ``"standard"``, ``"automl"``, ``"max"``, or ``"tabarena"``).
+ * \param has_categoricals Non-zero to include categorical-specialized families.
+ * \param include_oblique Non-zero to include oblique projection families.
+ * \param include_imbalanced Non-zero to append imbalance-aware families (binary only).
+ * \param na_rate Observed missing-value rate in ``[0, 1]``.
+ * \param n_rows Training row count for small-N adaptive scaling (``0`` disables scaling).
+ * \param nfold Number of cross-validation folds.
+ * \param min_class_count Smallest class count for leaf-size capping (``0`` if regression/unused).
+ * \param default_num_boost_round Ensemble default boosting rounds.
+ * \param default_early_stopping_rounds Ensemble default early stopping patience.
+ * \param selector Optional selector name controlling ASL family gating (NULL or empty keeps ASL enabled).
+ * \param buffer_len Capacity in bytes of ``out_str`` (pass ``0`` to query required size via ``out_len``).
+ * \param[out] out_len Required byte length including trailing NUL terminator.
+ * \param[out] out_str Optional caller-allocated buffer receiving the JSON catalog.
+ * \return 0 when succeed, -1 when failure happens.
+ */
+FALCATA_C_EXPORT int FLC_EnsembleDiverseFamiliesAdaptiveEx(const char* task,
+                                                           const char* preset,
+                                                           int has_categoricals,
+                                                           int include_oblique,
+                                                           int include_imbalanced,
+                                                           double na_rate,
+                                                           int64_t n_rows,
+                                                           int nfold,
+                                                           int64_t min_class_count,
+                                                           int default_num_boost_round,
+                                                           int default_early_stopping_rounds,
+                                                           const char* selector,
+                                                           int64_t buffer_len,
+                                                           int64_t* out_len,
+                                                           char* out_str);
+
+/*!
  * \brief Compute the adaptive histogram bin budget (``max_bin``) for a diverse ensemble dataset.
  *
  * On CPU (``is_cuda == 0``), returns 1023 for compact tables (``1 <= n_features <= 24`` and

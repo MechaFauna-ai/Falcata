@@ -412,8 +412,15 @@ std::string LinearEnsembleFamiliesJSON(const std::string& task,
                                        bool force);
 
 /*!
+ * \brief Returns true when ``selector`` targets top-tail PR-AUC (or is empty/unspecified),
+ *        enabling top-tail Asymmetric Loss (ASL) families in the imbalanced binary catalog.
+ */
+bool SelectorPrefersASL(const std::string& selector);
+
+/*!
  * \brief Unified JSON catalog with native small-N adaptive leaf/regularization scaling when
- *        ``n_rows > 0`` and training fold size ``round(n_rows * (nfold - 1) / nfold) < 5000``.
+ *        ``n_rows > 0`` and training fold size ``round(n_rows * (nfold - 1) / nfold) < 5000``,
+ *        plus selector-aware gating of top-tail ASL families.
  */
 std::string DiverseEnsembleFamiliesAdaptiveJSON(const std::string& task,
                                                 const std::string& preset,
@@ -426,7 +433,8 @@ std::string DiverseEnsembleFamiliesAdaptiveJSON(const std::string& task,
                                                 int default_num_boost_round,
                                                 int default_early_stopping_rounds,
                                                 double na_rate = 0.0,
-                                                bool enable_regression_convergence = true);
+                                                bool enable_regression_convergence = true,
+                                                const std::string& selector = "");
 
 /*!
  * \brief Compute the adaptive histogram bin count (``max_bin``) for a diverse ensemble table.
