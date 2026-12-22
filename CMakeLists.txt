@@ -1326,6 +1326,7 @@ if(BUILD_CPP_TEST)
       tests/cpp_tests/test_ensemble_imbalance.cpp
       tests/cpp_tests/test_ensemble_selector.cpp
       tests/cpp_tests/test_cat_ctr_pool.cpp
+      tests/cpp_tests/test_cuda_feature_pool_transform.cpp
       tests/cpp_tests/test_vector_df_and_ensemble_cpu.cpp
       tests/cpp_tests/test_partition_leaf_predictions.cpp
       tests/cpp_tests/test_predict_batch_leaf_index.cpp

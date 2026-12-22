@@ -93,213 +93,488 @@ inline std::vector<double> ComputeQuantileEdges(std::vector<double>* fin_vals, s
   return edges;
 }
 
-// Compute 2-fold out-of-sample 16-bin histogram variance-reduction (scalar) or
-// Gini/Brier variance-reduction (multiclass) score in [0, 1]. Using cross-validated
-// split evaluation eliminates the in-sample sqrt((B-1)/n) null noise floor across
-// candidate ops while capturing non-linear, threshold, U-shaped, and heavy-tailed
-// split gains missed by linear Pearson |r|.
+inline uint64_t SplitMix64FP(uint64_t x) {
+  x += 0x9e3779b97f4a7c15ULL;
+  x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
+  x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;
+  return x ^ (x >> 31);
+}
+
+inline uint64_t BoundedUniformU64(uint64_t* state, uint64_t bound) {
+  // Unbiased rejection sampling in [0, bound).
+  const uint64_t threshold = (-bound) % bound;
+  while (true) {
+    *state = SplitMix64FP(*state);
+    if (*state >= threshold) {
+      return *state % bound;
+    }
+  }
+}
+
+// Floyd's algorithm (F2): exact uniform random sample of min(nrow, max_rows) distinct
+// row indices in [0, nrow) in O(k) sampling + O(k log k) sort, sorted ascending for cache-friendly reads.
+std::vector<int64_t> SampleRowIndicesUniform(int64_t nrow, int64_t max_rows, uint64_t seed) {
+  std::vector<int64_t> out;
+  if (nrow <= 0 || max_rows <= 0) return out;
+  if (nrow <= max_rows) {
+    out.resize(static_cast<size_t>(nrow));
+    for (int64_t i = 0; i < nrow; ++i) out[static_cast<size_t>(i)] = i;
+    return out;
+  }
+  const size_t k = static_cast<size_t>(max_rows);
+  if (k > (std::numeric_limits<size_t>::max() >> 2)) {
+    Log::Fatal("SampleRowIndicesUniform: max_rows (%zu) overflows hash table capacity", k);
+  }
+  size_t cap = 1;
+  while (cap < k * 2) cap <<= 1;
+  const size_t mask = cap - 1;
+  std::vector<int64_t> table(cap, -1);
+  auto insert_unique = [&](int64_t val) -> bool {
+    size_t pos = static_cast<size_t>(SplitMix64FP(static_cast<uint64_t>(val) ^ seed)) & mask;
+    while (true) {
+      if (table[pos] == -1) {
+        table[pos] = val;
+        return true;
+      }
+      if (table[pos] == val) return false;
+      pos = (pos + 1) & mask;
+    }
+  };
+  out.reserve(k);
+  uint64_t rng = SplitMix64FP(seed ^ static_cast<uint64_t>(nrow) ^ (static_cast<uint64_t>(max_rows) << 32));
+  for (int64_t j = nrow - max_rows; j < nrow; ++j) {
+    const int64_t t = static_cast<int64_t>(BoundedUniformU64(&rng, static_cast<uint64_t>(j) + 1ULL));
+    int64_t picked = t;
+    if (!insert_unique(t)) {
+      insert_unique(j);
+      picked = j;
+    }
+    out.push_back(picked);
+  }
+  std::sort(out.begin(), out.end());
+  return out;
+}
+
+// Stratified uniform sample when fold_ids are present and nrow > max_rows, guaranteeing every
+// non-empty fold receives representation proportional to its size (minimum 1 row per non-empty fold).
+std::vector<int64_t> SampleRowIndicesFoldStratified(int64_t nrow,
+                                                    int64_t max_rows,
+                                                    const uint8_t* fold_ids,
+                                                    const int fold_to_idx[256],
+                                                    int F,
+                                                    uint64_t seed) {
+  if (nrow <= max_rows || fold_ids == nullptr || F < 2) {
+    return SampleRowIndicesUniform(nrow, max_rows, seed);
+  }
+  std::vector<std::vector<int64_t>> by_fold(static_cast<size_t>(F));
+  for (int64_t r = 0; r < nrow; ++r) {
+    by_fold[static_cast<size_t>(fold_to_idx[fold_ids[r]])].push_back(r);
+  }
+  std::vector<int64_t> quotas(static_cast<size_t>(F), 0);
+  int64_t assigned = 0;
+  for (int f = 0; f < F; ++f) {
+    const int64_t sz = static_cast<int64_t>(by_fold[static_cast<size_t>(f)].size());
+    if (sz <= 0) continue;
+    int64_t q = std::max<int64_t>(1, (sz * max_rows) / nrow);
+    if (q > sz) q = sz;
+    quotas[static_cast<size_t>(f)] = q;
+    assigned += q;
+  }
+  // Adjust quotas so sum == max_rows without exceeding any fold's size.
+  while (assigned < max_rows) {
+    bool grew = false;
+    for (int f = 0; f < F && assigned < max_rows; ++f) {
+      if (quotas[static_cast<size_t>(f)] < static_cast<int64_t>(by_fold[static_cast<size_t>(f)].size())) {
+        ++quotas[static_cast<size_t>(f)];
+        ++assigned;
+        grew = true;
+      }
+    }
+    if (!grew) break;
+  }
+  while (assigned > max_rows) {
+    bool shrunk = false;
+    for (int f = F - 1; f >= 0 && assigned > max_rows; --f) {
+      if (quotas[static_cast<size_t>(f)] > 1) {
+        --quotas[static_cast<size_t>(f)];
+        --assigned;
+        shrunk = true;
+      }
+    }
+    if (!shrunk) break;
+  }
+  std::vector<int64_t> out;
+  out.reserve(static_cast<size_t>(assigned));
+  for (int f = 0; f < F; ++f) {
+    const auto& rows_f = by_fold[static_cast<size_t>(f)];
+    const int64_t q = quotas[static_cast<size_t>(f)];
+    if (q <= 0) continue;
+    const std::vector<int64_t> local_idx =
+        SampleRowIndicesUniform(static_cast<int64_t>(rows_f.size()), q, seed ^ (static_cast<uint64_t>(f) * 0x9e3779b97f4a7c15ULL));
+    for (int64_t li : local_idx) {
+      out.push_back(rows_f[static_cast<size_t>(li)]);
+    }
+  }
+  std::sort(out.begin(), out.end());
+  return out;
+}
+
+// Fit a 16-bin empirical-Bayes histogram on already-sorted tr and evaluate out-of-sample variance /
+// log-loss reduction on held-out va. Centers regression targets on tr[0].second for exact
+// translation invariance (e.g. y = 1e10 + 1e-4 * signal).
+double EvalScalarHistogramFoldSorted(const std::vector<std::pair<double, double>>& tr,
+                                     const std::vector<std::pair<double, double>>& va,
+                                     bool is_binary_y) {
+  constexpr double kBinPrior = 10.0;
+  const size_t n_tr = tr.size();
+  if (n_tr < 32 || va.size() < 8) return 0.0;
+  if (tr.front().first == tr.back().first) return 0.0;
+  const double y_ref = is_binary_y ? 0.0 : tr[0].second;
+  double sy = 0.0;
+  for (const auto& p : tr) sy += (p.second - y_ref);
+  const double mu_tr = sy / static_cast<double>(n_tr);
+  if (is_binary_y && (mu_tr <= 1e-6 || mu_tr >= 1.0 - 1e-6)) return 0.0;
+  const size_t n_bins = std::min<size_t>(16, std::max<size_t>(2, n_tr / 32));
+  std::vector<double> edges;
+  std::vector<double> bin_mu;
+  edges.reserve(n_bins);
+  bin_mu.reserve(n_bins);
+  size_t start = 0;
+  for (size_t b = 0; b < n_bins && start < n_tr; ++b) {
+    size_t target_end = ((b + 1) * n_tr) / n_bins;
+    if (target_end <= start) target_end = start + 1;
+    if (target_end > n_tr) target_end = n_tr;
+    const double edge_x = tr[target_end - 1].first;
+    while (target_end < n_tr && tr[target_end].first == edge_x) {
+      ++target_end;
+    }
+    const size_t nb = target_end - start;
+    double sb = 0.0;
+    for (size_t i = start; i < target_end; ++i) sb += (tr[i].second - y_ref);
+    const double dnb = static_cast<double>(nb);
+    double bm = (sb + kBinPrior * mu_tr) / (dnb + kBinPrior);
+    if (is_binary_y) {
+      bm = std::max(1e-6, std::min(1.0 - 1e-6, bm));
+    }
+    bin_mu.push_back(bm);
+    if (target_end < n_tr) {
+      edges.push_back(edge_x);
+    }
+    start = target_end;
+  }
+  if (bin_mu.size() < 2) return 0.0;
+  if (is_binary_y) {
+    const double p0 = std::max(1e-6, std::min(1.0 - 1e-6, mu_tr));
+    const double log_p0 = std::log(p0);
+    const double log_1mp0 = std::log(1.0 - p0);
+    double ll_val = 0.0;
+    double ll_null = 0.0;
+    for (const auto& p : va) {
+      const size_t b = static_cast<size_t>(std::lower_bound(edges.begin(), edges.end(), p.first) - edges.begin());
+      const double pred = bin_mu[std::min(b, bin_mu.size() - 1)];
+      if (p.second > 0.5) {
+        ll_val -= std::log(pred);
+        ll_null -= log_p0;
+      } else {
+        ll_val -= std::log(1.0 - pred);
+        ll_null -= log_1mp0;
+      }
+    }
+    if (!(ll_null > 1e-12)) return 0.0;
+    return 1.0 - (ll_val / ll_null);
+  }
+  double sse_val = 0.0;
+  double sst_val = 0.0;
+  for (const auto& p : va) {
+    const size_t b = static_cast<size_t>(std::lower_bound(edges.begin(), edges.end(), p.first) - edges.begin());
+    const double pred = bin_mu[std::min(b, bin_mu.size() - 1)];
+    const double yr = p.second - y_ref;
+    const double d_pred = yr - pred;
+    const double d_null = yr - mu_tr;
+    sse_val += d_pred * d_pred;
+    sst_val += d_null * d_null;
+  }
+  if (!(sst_val > 1e-12)) return 0.0;
+  return 1.0 - (sse_val / sst_val);
+}
+
+// Fit a 16-bin empirical-Bayes multiclass histogram on already-sorted tr and evaluate
+// out-of-sample Brier/Gini variance reduction on held-out va.
+double EvalMulticlassHistogramFoldSorted(const std::vector<std::pair<double, int32_t>>& tr,
+                                         const std::vector<std::pair<double, int32_t>>& va,
+                                         int32_t num_classes) {
+  constexpr double kBinPrior = 10.0;
+  const size_t n_tr = tr.size();
+  if (n_tr < 32 || va.size() < 8) return 0.0;
+  if (tr.front().first == tr.back().first) return 0.0;
+  std::vector<int64_t> tot_c(static_cast<size_t>(num_classes), 0);
+  for (const auto& p : tr) ++tot_c[static_cast<size_t>(p.second)];
+  std::vector<double> p_global(static_cast<size_t>(num_classes), 0.0);
+  double sum_pg2 = 0.0;
+  for (int32_t c = 0; c < num_classes; ++c) {
+    const double pc = static_cast<double>(tot_c[static_cast<size_t>(c)]) / static_cast<double>(n_tr);
+    p_global[static_cast<size_t>(c)] = pc;
+    sum_pg2 += pc * pc;
+  }
+  const size_t n_bins = std::min<size_t>(16, std::max<size_t>(2, n_tr / 32));
+  std::vector<double> edges;
+  std::vector<std::vector<double>> bin_p;
+  std::vector<double> bin_p_sq;
+  std::vector<int64_t> bin_c(static_cast<size_t>(num_classes), 0);
+  edges.reserve(n_bins);
+  bin_p.reserve(n_bins);
+  bin_p_sq.reserve(n_bins);
+  size_t start = 0;
+  for (size_t b = 0; b < n_bins && start < n_tr; ++b) {
+    size_t target_end = ((b + 1) * n_tr) / n_bins;
+    if (target_end <= start) target_end = start + 1;
+    if (target_end > n_tr) target_end = n_tr;
+    const double edge_x = tr[target_end - 1].first;
+    while (target_end < n_tr && tr[target_end].first == edge_x) {
+      ++target_end;
+    }
+    const size_t nb = target_end - start;
+    std::fill(bin_c.begin(), bin_c.end(), 0);
+    for (size_t i = start; i < target_end; ++i) ++bin_c[static_cast<size_t>(tr[i].second)];
+    const double denom = static_cast<double>(nb) + kBinPrior;
+    std::vector<double> pb(static_cast<size_t>(num_classes), 0.0);
+    double sq = 0.0;
+    for (int32_t c = 0; c < num_classes; ++c) {
+      const double v = (static_cast<double>(bin_c[static_cast<size_t>(c)]) +
+                        kBinPrior * p_global[static_cast<size_t>(c)]) /
+                       denom;
+      pb[static_cast<size_t>(c)] = v;
+      sq += v * v;
+    }
+    bin_p.push_back(std::move(pb));
+    bin_p_sq.push_back(sq);
+    if (target_end < n_tr) edges.push_back(edge_x);
+    start = target_end;
+  }
+  if (bin_p.size() < 2) return 0.0;
+  double brier_val = 0.0;
+  double brier_null = 0.0;
+  for (const auto& p : va) {
+    const size_t b = std::min(
+        static_cast<size_t>(std::lower_bound(edges.begin(), edges.end(), p.first) - edges.begin()),
+        bin_p.size() - 1);
+    brier_val += 1.0 - 2.0 * bin_p[b][static_cast<size_t>(p.second)] + bin_p_sq[b];
+    brier_null += 1.0 - 2.0 * p_global[static_cast<size_t>(p.second)] + sum_pg2;
+  }
+  if (!(brier_null > 1e-12)) return 0.0;
+  return 1.0 - (brier_val / brier_null);
+}
+
+// Compute balanced 2-fold out-of-sample 16-bin histogram variance-reduction (scalar) or
+// Gini/Brier variance-reduction (multiclass) score in [0, 1]. Partitions finite observations
+// by sorting on a deterministic hash and splitting at midpoint (guarantees exact floor/ceil
+// balance even at n=128 while preventing periodic aliasing on sorted tables).
 double ScoreHistogramSignal(const std::vector<double>& x,
                             const std::vector<double>& y_sub,
                             const std::vector<int32_t>& cls_sub,
                             int32_t num_classes,
-                            bool is_binary_y) {
-  const size_t n = x.size();
+                            bool is_binary_y,
+                            const std::vector<int64_t>& hist_idx,
+                            uint64_t split_seed) {
+  const size_t n = hist_idx.size();
   if (n < 128) return 0.0;
-  constexpr size_t kMaxHistRows = 8192;
-  const size_t stride = (n + kMaxHistRows - 1) / kMaxHistRows;
-  constexpr double kBinPrior = 10.0;
 
   if (num_classes <= 1) {
-    std::vector<std::pair<double, double>> half[2];
-    half[0].reserve(kMaxHistRows / 2 + 16);
-    half[1].reserve(kMaxHistRows / 2 + 16);
-    size_t idx_c = 0;
-    for (size_t i = 0; i < n; i += stride) {
+    struct HashRow {
+      uint64_t h;
+      double xv;
+      double yv;
+    };
+    std::vector<HashRow> valid;
+    valid.reserve(n);
+    for (size_t hi = 0; hi < n; ++hi) {
+      const size_t i = static_cast<size_t>(hist_idx[hi]);
       const double xv = x[i];
       const double yv = y_sub[i];
       if (std::isfinite(xv) && std::isfinite(yv)) {
-        half[idx_c & 1u].emplace_back(xv, yv);
-        ++idx_c;
+        valid.push_back(HashRow{SplitMix64FP(split_seed ^ static_cast<uint64_t>(i)), xv, yv});
       }
     }
-    if (half[0].size() < 64 || half[1].size() < 64) return 0.0;
-    auto eval_fold = [&](const std::vector<std::pair<double, double>>& tr_in,
-                         const std::vector<std::pair<double, double>>& va) -> double {
-      std::vector<std::pair<double, double>> tr = tr_in;
-      const size_t n_tr = tr.size();
-      double sy = 0.0;
-      for (const auto& p : tr) sy += p.second;
-      const double mu_tr = sy / static_cast<double>(n_tr);
-      if (is_binary_y && (mu_tr <= 1e-6 || mu_tr >= 1.0 - 1e-6)) return 0.0;
-      std::sort(tr.begin(), tr.end(),
-                [](const std::pair<double, double>& a, const std::pair<double, double>& b) {
-                  return a.first < b.first;
-                });
-      if (tr.front().first == tr.back().first) return 0.0;
-      const size_t n_bins = std::min<size_t>(16, std::max<size_t>(2, n_tr / 32));
-      std::vector<double> edges;
-      std::vector<double> bin_mu;
-      edges.reserve(n_bins);
-      bin_mu.reserve(n_bins);
-      size_t start = 0;
-      for (size_t b = 0; b < n_bins && start < n_tr; ++b) {
-        size_t target_end = ((b + 1) * n_tr) / n_bins;
-        if (target_end <= start) target_end = start + 1;
-        if (target_end > n_tr) target_end = n_tr;
-        const double edge_x = tr[target_end - 1].first;
-        while (target_end < n_tr && tr[target_end].first == edge_x) {
-          ++target_end;
-        }
-        const size_t nb = target_end - start;
-        double sb = 0.0;
-        for (size_t i = start; i < target_end; ++i) sb += tr[i].second;
-        const double dnb = static_cast<double>(nb);
-        double bm = (sb + kBinPrior * mu_tr) / (dnb + kBinPrior);
-        if (is_binary_y) {
-          bm = std::max(1e-6, std::min(1.0 - 1e-6, bm));
-        }
-        bin_mu.push_back(bm);
-        if (target_end < n_tr) {
-          edges.push_back(edge_x);
-        }
-        start = target_end;
-      }
-      if (bin_mu.size() < 2) return 0.0;
-      if (is_binary_y) {
-        const double p0 = std::max(1e-6, std::min(1.0 - 1e-6, mu_tr));
-        const double log_p0 = std::log(p0);
-        const double log_1mp0 = std::log(1.0 - p0);
-        double ll_val = 0.0;
-        double ll_null = 0.0;
-        for (const auto& p : va) {
-          const size_t b = static_cast<size_t>(std::lower_bound(edges.begin(), edges.end(), p.first) - edges.begin());
-          const double pred = bin_mu[std::min(b, bin_mu.size() - 1)];
-          if (p.second > 0.5) {
-            ll_val -= std::log(pred);
-            ll_null -= log_p0;
-          } else {
-            ll_val -= std::log(1.0 - pred);
-            ll_null -= log_1mp0;
-          }
-        }
-        if (!(ll_null > 1e-12)) return 0.0;
-        return 1.0 - (ll_val / ll_null);
-      }
-      double sse_val = 0.0;
-      double sst_val = 0.0;
-      for (const auto& p : va) {
-        const size_t b = static_cast<size_t>(std::lower_bound(edges.begin(), edges.end(), p.first) - edges.begin());
-        const double pred = bin_mu[std::min(b, bin_mu.size() - 1)];
-        const double d_pred = p.second - pred;
-        const double d_null = p.second - mu_tr;
-        sse_val += d_pred * d_pred;
-        sst_val += d_null * d_null;
-      }
-      if (!(sst_val > 1e-12)) return 0.0;
-      return 1.0 - (sse_val / sst_val);
+    if (valid.size() < 128) return 0.0;
+    const size_t mid = valid.size() / 2;
+    std::nth_element(valid.begin(), valid.begin() + static_cast<std::ptrdiff_t>(mid), valid.end(),
+                     [](const HashRow& a, const HashRow& b) { return a.h < b.h; });
+    std::vector<std::pair<double, double>> half[2];
+    half[0].reserve(mid);
+    half[1].reserve(valid.size() - mid);
+    for (size_t i = 0; i < mid; ++i) half[0].emplace_back(valid[i].xv, valid[i].yv);
+    for (size_t i = mid; i < valid.size(); ++i) half[1].emplace_back(valid[i].xv, valid[i].yv);
+    auto cmp = [](const std::pair<double, double>& a, const std::pair<double, double>& b) {
+      return a.first < b.first;
     };
-    const double r2_cv = 0.5 * (eval_fold(half[0], half[1]) + eval_fold(half[1], half[0]));
+    std::sort(half[0].begin(), half[0].end(), cmp);
+    std::sort(half[1].begin(), half[1].end(), cmp);
+    const double r2_cv = 0.5 * (EvalScalarHistogramFoldSorted(half[0], half[1], is_binary_y) +
+                                EvalScalarHistogramFoldSorted(half[1], half[0], is_binary_y));
     return (r2_cv > 0.0) ? std::sqrt(std::min(1.0, r2_cv)) : 0.0;
   }
 
-  // Multiclass: 2-fold out-of-sample shrunk Brier/Gini variance reduction across num_classes.
-  std::vector<std::pair<double, int32_t>> half[2];
-  half[0].reserve(kMaxHistRows / 2 + 16);
-  half[1].reserve(kMaxHistRows / 2 + 16);
-  size_t idx_c = 0;
-  for (size_t i = 0; i < n; i += stride) {
+  struct HashRowMC {
+    uint64_t h;
+    double xv;
+    int32_t c;
+  };
+  std::vector<HashRowMC> valid;
+  valid.reserve(n);
+  for (size_t hi = 0; hi < n; ++hi) {
+    const size_t i = static_cast<size_t>(hist_idx[hi]);
     const double xv = x[i];
     if (!std::isfinite(xv)) continue;
     const int32_t c = cls_sub[i];
     if (c < 0 || c >= num_classes) continue;
-    half[idx_c & 1u].emplace_back(xv, c);
-    ++idx_c;
+    valid.push_back(HashRowMC{SplitMix64FP(split_seed ^ static_cast<uint64_t>(i)), xv, c});
   }
-  if (half[0].size() < 64 || half[1].size() < 64) return 0.0;
-  auto eval_mc_fold = [&](const std::vector<std::pair<double, int32_t>>& tr_in,
-                          const std::vector<std::pair<double, int32_t>>& va) -> double {
-    std::vector<std::pair<double, int32_t>> tr = tr_in;
-    const size_t n_tr = tr.size();
-    std::vector<int64_t> tot_c(static_cast<size_t>(num_classes), 0);
-    for (const auto& p : tr) ++tot_c[static_cast<size_t>(p.second)];
-    std::vector<double> p_global(static_cast<size_t>(num_classes), 0.0);
-    double sum_pg2 = 0.0;
-    for (int32_t c = 0; c < num_classes; ++c) {
-      const double pc = static_cast<double>(tot_c[static_cast<size_t>(c)]) / static_cast<double>(n_tr);
-      p_global[static_cast<size_t>(c)] = pc;
-      sum_pg2 += pc * pc;
-    }
-    std::sort(tr.begin(), tr.end(),
-              [](const std::pair<double, int32_t>& a, const std::pair<double, int32_t>& b) {
-                return a.first < b.first;
-              });
-    if (tr.front().first == tr.back().first) return 0.0;
-    const size_t n_bins = std::min<size_t>(16, std::max<size_t>(2, n_tr / 32));
-    std::vector<double> edges;
-    std::vector<std::vector<double>> bin_p;
-    std::vector<double> bin_p_sq;
-    std::vector<int64_t> bin_c(static_cast<size_t>(num_classes), 0);
-    edges.reserve(n_bins);
-    bin_p.reserve(n_bins);
-    bin_p_sq.reserve(n_bins);
-    size_t start = 0;
-    for (size_t b = 0; b < n_bins && start < n_tr; ++b) {
-      size_t target_end = ((b + 1) * n_tr) / n_bins;
-      if (target_end <= start) target_end = start + 1;
-      if (target_end > n_tr) target_end = n_tr;
-      const double edge_x = tr[target_end - 1].first;
-      while (target_end < n_tr && tr[target_end].first == edge_x) {
-        ++target_end;
-      }
-      const size_t nb = target_end - start;
-      std::fill(bin_c.begin(), bin_c.end(), 0);
-      for (size_t i = start; i < target_end; ++i) ++bin_c[static_cast<size_t>(tr[i].second)];
-      const double denom = static_cast<double>(nb) + kBinPrior;
-      std::vector<double> pb(static_cast<size_t>(num_classes), 0.0);
-      double sq = 0.0;
-      for (int32_t c = 0; c < num_classes; ++c) {
-        const double v = (static_cast<double>(bin_c[static_cast<size_t>(c)]) +
-                          kBinPrior * p_global[static_cast<size_t>(c)]) /
-                         denom;
-        pb[static_cast<size_t>(c)] = v;
-        sq += v * v;
-      }
-      bin_p.push_back(std::move(pb));
-      bin_p_sq.push_back(sq);
-      if (target_end < n_tr) edges.push_back(edge_x);
-      start = target_end;
-    }
-    if (bin_p.size() < 2) return 0.0;
-    double brier_val = 0.0;
-    double brier_null = 0.0;
-    for (const auto& p : va) {
-      const size_t b = std::min(
-          static_cast<size_t>(std::lower_bound(edges.begin(), edges.end(), p.first) - edges.begin()),
-          bin_p.size() - 1);
-      // Brier score for one-hot class c: 1 - 2*p_c + sum_k p_k^2
-      brier_val += 1.0 - 2.0 * bin_p[b][static_cast<size_t>(p.second)] + bin_p_sq[b];
-      brier_null += 1.0 - 2.0 * p_global[static_cast<size_t>(p.second)] + sum_pg2;
-    }
-    if (!(brier_null > 1e-12)) return 0.0;
-    return 1.0 - (brier_val / brier_null);
+  if (valid.size() < 128) return 0.0;
+  const size_t mid = valid.size() / 2;
+  std::nth_element(valid.begin(), valid.begin() + static_cast<std::ptrdiff_t>(mid), valid.end(),
+                   [](const HashRowMC& a, const HashRowMC& b) { return a.h < b.h; });
+  std::vector<std::pair<double, int32_t>> half[2];
+  half[0].reserve(mid);
+  half[1].reserve(valid.size() - mid);
+  for (size_t i = 0; i < mid; ++i) half[0].emplace_back(valid[i].xv, valid[i].c);
+  for (size_t i = mid; i < valid.size(); ++i) half[1].emplace_back(valid[i].xv, valid[i].c);
+  auto cmp = [](const std::pair<double, int32_t>& a, const std::pair<double, int32_t>& b) {
+    return a.first < b.first;
   };
-  const double eta2_cv = 0.5 * (eval_mc_fold(half[0], half[1]) + eval_mc_fold(half[1], half[0]));
+  std::sort(half[0].begin(), half[0].end(), cmp);
+  std::sort(half[1].begin(), half[1].end(), cmp);
+  const double eta2_cv = 0.5 * (EvalMulticlassHistogramFoldSorted(half[0], half[1], num_classes) +
+                                EvalMulticlassHistogramFoldSorted(half[1], half[0], num_classes));
   return (eta2_cv > 0.0) ? std::sqrt(std::min(1.0, eta2_cv)) : 0.0;
 }
 
+// True K-fold out-of-fold 16-bin histogram score over ALL F exact CV folds (no modulo merging):
+// sorts valid observations ONCE and filters each fold's training complement and held-out slice
+// in linear time, returning score + per-fold validity flag.
+void ScoreHistogramSignalKFold(const std::vector<double>& x,
+                               const std::vector<double>& y_sub,
+                               const std::vector<int32_t>& cls_sub,
+                               int32_t num_classes,
+                               bool is_binary_y,
+                               const std::vector<int64_t>& hist_idx,
+                               const std::vector<int16_t>& sub_folds,
+                               int F,
+                               double* out_fold_scores,
+                               uint8_t* out_fold_valid) {
+  for (int f = 0; f < F; ++f) {
+    out_fold_scores[f] = 0.0;
+    out_fold_valid[f] = 0u;
+  }
+  const size_t n = hist_idx.size();
+  if (n < 40 || F < 2) return;
+
+  if (num_classes <= 1) {
+    struct SortedPt {
+      double xv;
+      double yv;
+      int16_t fold;
+    };
+    std::vector<SortedPt> pts;
+    pts.reserve(n);
+    std::vector<size_t> f_cnt(static_cast<size_t>(F), 0);
+    for (size_t hi = 0; hi < n; ++hi) {
+      const size_t i = static_cast<size_t>(hist_idx[hi]);
+      const double xv = x[i];
+      const double yv = y_sub[i];
+      if (std::isfinite(xv) && std::isfinite(yv)) {
+        const int16_t fl = sub_folds[i];
+        pts.push_back(SortedPt{xv, yv, fl});
+        ++f_cnt[static_cast<size_t>(fl)];
+      }
+    }
+    if (pts.size() < 40) return;
+    std::sort(pts.begin(), pts.end(), [](const SortedPt& a, const SortedPt& b) { return a.xv < b.xv; });
+    std::vector<std::pair<double, double>> tr;
+    std::vector<std::pair<double, double>> va;
+    tr.reserve(pts.size());
+    for (int f = 0; f < F; ++f) {
+      const size_t n_va = f_cnt[static_cast<size_t>(f)];
+      const size_t n_tr = pts.size() - n_va;
+      if (n_tr < 32 || n_va < 8) continue;
+      tr.clear();
+      va.clear();
+      va.reserve(n_va);
+      for (const auto& pt : pts) {
+        if (pt.fold == f) {
+          va.emplace_back(pt.xv, pt.yv);
+        } else {
+          tr.emplace_back(pt.xv, pt.yv);
+        }
+      }
+      if (tr.front().first == tr.back().first) continue;
+      out_fold_valid[f] = 1u;
+      const double r2 = EvalScalarHistogramFoldSorted(tr, va, is_binary_y);
+      out_fold_scores[f] = (r2 > 0.0) ? std::sqrt(std::min(1.0, r2)) : 0.0;
+    }
+    return;
+  }
+
+  struct SortedPtMC {
+    double xv;
+    int32_t c;
+    int16_t fold;
+  };
+  std::vector<SortedPtMC> pts;
+  pts.reserve(n);
+  std::vector<size_t> f_cnt(static_cast<size_t>(F), 0);
+  for (size_t hi = 0; hi < n; ++hi) {
+    const size_t i = static_cast<size_t>(hist_idx[hi]);
+    const double xv = x[i];
+    if (!std::isfinite(xv)) continue;
+    const int32_t c = cls_sub[i];
+    if (c < 0 || c >= num_classes) continue;
+    const int16_t fl = sub_folds[i];
+    pts.push_back(SortedPtMC{xv, c, fl});
+    ++f_cnt[static_cast<size_t>(fl)];
+  }
+  if (pts.size() < 40) return;
+  std::sort(pts.begin(), pts.end(), [](const SortedPtMC& a, const SortedPtMC& b) { return a.xv < b.xv; });
+  std::vector<std::pair<double, int32_t>> tr;
+  std::vector<std::pair<double, int32_t>> va;
+  tr.reserve(pts.size());
+  for (int f = 0; f < F; ++f) {
+    const size_t n_va = f_cnt[static_cast<size_t>(f)];
+    const size_t n_tr = pts.size() - n_va;
+    if (n_tr < 32 || n_va < 8) continue;
+    tr.clear();
+    va.clear();
+    va.reserve(n_va);
+    for (const auto& pt : pts) {
+      if (pt.fold == f) {
+        va.emplace_back(pt.xv, pt.c);
+      } else {
+        tr.emplace_back(pt.xv, pt.c);
+      }
+    }
+    if (tr.front().first == tr.back().first) continue;
+    out_fold_valid[f] = 1u;
+    const double eta2 = EvalMulticlassHistogramFoldSorted(tr, va, num_classes);
+    out_fold_scores[f] = (eta2 > 0.0) ? std::sqrt(std::min(1.0, eta2)) : 0.0;
+  }
+}
+
 // Fast O(n) linear Pearson |r| (scalar) or ANOVA eta (multiclass) score in [0, 1]
-// used for Stage-1 pre-screening of wide top-48 interaction pairs before nonlinear histogram CV.
+// used when fold_ids are not supplied.
 double ScoreLinearSignalOnly(const std::vector<double>& x,
                              const std::vector<double>& y_sub,
                              const std::vector<int32_t>& cls_sub,
                              int32_t num_classes,
-                             size_t stride) {
-  const size_t n = x.size();
+                             const std::vector<int64_t>* subset_idx = nullptr) {
+  const size_t n = (subset_idx != nullptr) ? subset_idx->size() : x.size();
   if (n < 10) return 0.0;
+  auto get_idx = [&](size_t pos) -> size_t {
+    return (subset_idx != nullptr) ? static_cast<size_t>((*subset_idx)[pos]) : pos;
+  };
   if (num_classes <= 1) {
     double sx = 0.0, sy = 0.0;
     int64_t cnt = 0;
-    for (size_t i = 0; i < n; i += stride) {
+    for (size_t pos = 0; pos < n; ++pos) {
+      const size_t i = get_idx(pos);
       const double xv = x[i];
       const double yv = y_sub[i];
       if (!std::isfinite(xv) || !std::isfinite(yv)) continue;
@@ -312,7 +587,8 @@ double ScoreLinearSignalOnly(const std::vector<double>& x,
     const double mx = sx / dn;
     const double my = sy / dn;
     double vx = 0.0, vy = 0.0, cov = 0.0;
-    for (size_t i = 0; i < n; i += stride) {
+    for (size_t pos = 0; pos < n; ++pos) {
+      const size_t i = get_idx(pos);
       const double xv = x[i];
       const double yv = y_sub[i];
       if (!std::isfinite(xv) || !std::isfinite(yv)) continue;
@@ -332,7 +608,8 @@ double ScoreLinearSignalOnly(const std::vector<double>& x,
   std::vector<int64_t> c_cnt(static_cast<size_t>(num_classes), 0);
   double tot_s = 0.0;
   int64_t tot_n = 0;
-  for (size_t i = 0; i < n; i += stride) {
+  for (size_t pos = 0; pos < n; ++pos) {
+    const size_t i = get_idx(pos);
     const double xv = x[i];
     if (!std::isfinite(xv)) continue;
     const int32_t c = cls_sub[i];
@@ -346,7 +623,8 @@ double ScoreLinearSignalOnly(const std::vector<double>& x,
   const double dn = static_cast<double>(tot_n);
   const double mu = tot_s / dn;
   double ss_tot = 0.0;
-  for (size_t i = 0; i < n; i += stride) {
+  for (size_t pos = 0; pos < n; ++pos) {
+    const size_t i = get_idx(pos);
     const double xv = x[i];
     if (!std::isfinite(xv)) continue;
     const int32_t c = cls_sub[i];
@@ -366,15 +644,248 @@ double ScoreLinearSignalOnly(const std::vector<double>& x,
   return std::sqrt(std::max(0.0, std::min(1.0, ss_bet / ss_tot)));
 }
 
+// Numerically stable true K-fold out-of-fold linear signal over ALL F exact CV folds in O(n) total:
+// - Uses per-fold centered Welford/Chan moments merged across j != f (ZERO total-minus-fold subtraction
+//   cancellation even when one fold is shifted by +1e10 or has heavy tails up to 1e15).
+// - Computes held-out SSE and SST directly as sums of squared residuals in one O(n) pass so
+//   sse_va >= 0 and sst_va >= 0 are guaranteed with zero catastrophic cancellation.
+void ScoreLinearSignalKFold(const std::vector<double>& x,
+                            const std::vector<double>& y_sub,
+                            const std::vector<int32_t>& cls_sub,
+                            int32_t num_classes,
+                            const std::vector<int64_t>* subset_idx,
+                            const std::vector<int16_t>& sub_folds,
+                            int F,
+                            double* out_fold_scores,
+                            uint8_t* out_fold_valid) {
+  for (int f = 0; f < F; ++f) {
+    out_fold_scores[f] = 0.0;
+    out_fold_valid[f] = 0u;
+  }
+  const size_t n = (subset_idx != nullptr) ? subset_idx->size() : x.size();
+  if (n < 14 || F < 2) return;
+  auto get_idx = [&](size_t pos) -> size_t {
+    return (subset_idx != nullptr) ? static_cast<size_t>((*subset_idx)[pos]) : pos;
+  };
+  const size_t Fu = static_cast<size_t>(F);
+
+  if (num_classes <= 1) {
+    // Pass 1: per-fold running means (Welford) so each fold's center is exact regardless of fold offsets.
+    std::vector<int64_t> f_n(Fu, 0);
+    std::vector<double> f_mx(Fu, 0.0);
+    std::vector<double> f_my(Fu, 0.0);
+    int64_t gcnt = 0;
+    for (size_t pos = 0; pos < n; ++pos) {
+      const size_t i = get_idx(pos);
+      const double xv = x[i];
+      const double yv = y_sub[i];
+      if (!std::isfinite(xv) || !std::isfinite(yv)) continue;
+      const size_t f = static_cast<size_t>(sub_folds[i]);
+      ++f_n[f];
+      ++gcnt;
+      const double inv_n = 1.0 / static_cast<double>(f_n[f]);
+      f_mx[f] += (xv - f_mx[f]) * inv_n;
+      f_my[f] += (yv - f_my[f]) * inv_n;
+    }
+    if (gcnt < 14) return;
+
+    // Pass 2: per-fold centered second moments (strictly non-negative, zero subtraction cancellation).
+    std::vector<double> f_m2x(Fu, 0.0);
+    std::vector<double> f_cxy(Fu, 0.0);
+    for (size_t pos = 0; pos < n; ++pos) {
+      const size_t i = get_idx(pos);
+      const double xv = x[i];
+      const double yv = y_sub[i];
+      if (!std::isfinite(xv) || !std::isfinite(yv)) continue;
+      const size_t f = static_cast<size_t>(sub_folds[i]);
+      const double dx = xv - f_mx[f];
+      const double dy = yv - f_my[f];
+      f_m2x[f] += dx * dx;
+      f_cxy[f] += dx * dy;
+    }
+
+    // Fit each fold's OLS model strictly on complement j != f via Chan's parallel merge (pure additions).
+    std::vector<double> tr_mx(Fu, 0.0);
+    std::vector<double> tr_my(Fu, 0.0);
+    std::vector<double> tr_slope(Fu, 0.0);
+    std::vector<uint8_t> f_fit_ok(Fu, 0u);
+    bool any_fit = false;
+    for (size_t f = 0; f < Fu; ++f) {
+      const int64_t n_va = f_n[f];
+      const int64_t n_tr = gcnt - n_va;
+      if (n_tr < 10 || n_va < 4) continue;
+      double cur_n = 0.0;
+      double mx = 0.0;
+      double my = 0.0;
+      double vx = 0.0;
+      double cxy = 0.0;
+      for (size_t j = 0; j < Fu; ++j) {
+        if (j == f || f_n[j] == 0) continue;
+        const double nj = static_cast<double>(f_n[j]);
+        if (cur_n == 0.0) {
+          cur_n = nj;
+          mx = f_mx[j];
+          my = f_my[j];
+          vx = f_m2x[j];
+          cxy = f_cxy[j];
+        } else {
+          const double dx = f_mx[j] - mx;
+          const double dy = f_my[j] - my;
+          const double comb = cur_n + nj;
+          const double scale = (cur_n * nj) / comb;
+          mx += dx * (nj / comb);
+          my += dy * (nj / comb);
+          vx += f_m2x[j] + dx * dx * scale;
+          cxy += f_cxy[j] + dx * dy * scale;
+          cur_n = comb;
+        }
+      }
+      if (!(vx > 1e-12) || !std::isfinite(vx) || !std::isfinite(cxy)) continue;
+      const double slope = cxy / vx;
+      if (!std::isfinite(slope)) continue;
+      tr_mx[f] = mx;
+      tr_my[f] = my;
+      tr_slope[f] = slope;
+      f_fit_ok[f] = 1u;
+      any_fit = true;
+    }
+    if (!any_fit) return;
+
+    // Pass 3: exact non-negative held-out residual sums in a single O(n) pass.
+    std::vector<double> sse_va(Fu, 0.0);
+    std::vector<double> sst_va(Fu, 0.0);
+    for (size_t pos = 0; pos < n; ++pos) {
+      const size_t i = get_idx(pos);
+      const double xv = x[i];
+      const double yv = y_sub[i];
+      if (!std::isfinite(xv) || !std::isfinite(yv)) continue;
+      const size_t f = static_cast<size_t>(sub_folds[i]);
+      if (f_fit_ok[f] == 0u) continue;
+      const double d_null = yv - tr_my[f];
+      const double d_pred = d_null - tr_slope[f] * (xv - tr_mx[f]);
+      sse_va[f] += d_pred * d_pred;
+      sst_va[f] += d_null * d_null;
+    }
+    for (size_t f = 0; f < Fu; ++f) {
+      if (f_fit_ok[f] == 0u || !(sst_va[f] > 1e-12) || !std::isfinite(sse_va[f])) continue;
+      out_fold_valid[f] = 1u;
+      const double r2 = 1.0 - (sse_va[f] / sst_va[f]);
+      if (std::isfinite(r2) && r2 > 0.0) {
+        out_fold_scores[f] = std::sqrt(std::min(1.0, r2));
+      }
+    }
+    return;
+  }
+
+  // Multiclass K-fold OOF ANOVA eta over ALL F exact folds with direct residual sums.
+  const size_t C = static_cast<size_t>(num_classes);
+  const size_t FC = Fu * C;
+  std::vector<int64_t> fc_n(FC, 0);
+  std::vector<double> fc_mx(FC, 0.0);
+  std::vector<int64_t> f_n(Fu, 0);
+  std::vector<double> f_mx(Fu, 0.0);
+  int64_t gcnt = 0;
+  for (size_t pos = 0; pos < n; ++pos) {
+    const size_t i = get_idx(pos);
+    const double xv = x[i];
+    if (!std::isfinite(xv)) continue;
+    const int32_t c = cls_sub[i];
+    if (c < 0 || c >= num_classes) continue;
+    const size_t f = static_cast<size_t>(sub_folds[i]);
+    const size_t slot = f * C + static_cast<size_t>(c);
+    ++fc_n[slot];
+    fc_mx[slot] += (xv - fc_mx[slot]) / static_cast<double>(fc_n[slot]);
+    ++f_n[f];
+    f_mx[f] += (xv - f_mx[f]) / static_cast<double>(f_n[f]);
+    ++gcnt;
+  }
+  if (gcnt < 14) return;
+
+  // Build complement training means (sum over j != f, zero subtraction cancellation).
+  std::vector<double> tr_mu(Fu, 0.0);
+  std::vector<double> tr_mu_c(FC, 0.0);
+  std::vector<uint8_t> f_fit_ok(Fu, 0u);
+  bool any_fit = false;
+  for (size_t f = 0; f < Fu; ++f) {
+    const int64_t n_va = f_n[f];
+    const int64_t n_tr = gcnt - n_va;
+    if (n_tr < 10 || n_va < 4) continue;
+    double cur_n = 0.0;
+    double mu = 0.0;
+    for (size_t j = 0; j < Fu; ++j) {
+      if (j == f || f_n[j] == 0) continue;
+      const double nj = static_cast<double>(f_n[j]);
+      if (cur_n == 0.0) {
+        cur_n = nj;
+        mu = f_mx[j];
+      } else {
+        const double comb = cur_n + nj;
+        mu += (f_mx[j] - mu) * (nj / comb);
+        cur_n = comb;
+      }
+    }
+    tr_mu[f] = mu;
+    for (size_t c = 0; c < C; ++c) {
+      double cc_n = 0.0;
+      double cmu = mu;
+      for (size_t j = 0; j < Fu; ++j) {
+        if (j == f) continue;
+        const size_t slot = j * C + c;
+        if (fc_n[slot] == 0) continue;
+        const double nj = static_cast<double>(fc_n[slot]);
+        if (cc_n == 0.0) {
+          cc_n = nj;
+          cmu = fc_mx[slot];
+        } else {
+          const double comb = cc_n + nj;
+          cmu += (fc_mx[slot] - cmu) * (nj / comb);
+          cc_n = comb;
+        }
+      }
+      tr_mu_c[f * C + c] = cmu;
+    }
+    f_fit_ok[f] = 1u;
+    any_fit = true;
+  }
+  if (!any_fit) return;
+
+  std::vector<double> sse_va(Fu, 0.0);
+  std::vector<double> sst_va(Fu, 0.0);
+  for (size_t pos = 0; pos < n; ++pos) {
+    const size_t i = get_idx(pos);
+    const double xv = x[i];
+    if (!std::isfinite(xv)) continue;
+    const int32_t c = cls_sub[i];
+    if (c < 0 || c >= num_classes) continue;
+    const size_t f = static_cast<size_t>(sub_folds[i]);
+    if (f_fit_ok[f] == 0u) continue;
+    const double d_null = xv - tr_mu[f];
+    const double d_pred = xv - tr_mu_c[f * C + static_cast<size_t>(c)];
+    sse_va[f] += d_pred * d_pred;
+    sst_va[f] += d_null * d_null;
+  }
+  for (size_t f = 0; f < Fu; ++f) {
+    if (f_fit_ok[f] == 0u || !(sst_va[f] > 1e-12) || !std::isfinite(sse_va[f])) continue;
+    out_fold_valid[f] = 1u;
+    const double eta2 = 1.0 - (sse_va[f] / sst_va[f]);
+    if (std::isfinite(eta2) && eta2 > 0.0) {
+      out_fold_scores[f] = std::sqrt(std::min(1.0, eta2));
+    }
+  }
+}
+
 // Compute max(linear Pearson/ANOVA score, non-linear shrunk 16-bin histogram split-gain score)
 // on a subsample vector x[0..n_sub) against y_sub / cls_sub. Returns value in [0, 1].
 double ScoreNumericSignal(const std::vector<double>& x,
                           const std::vector<double>& y_sub,
                           const std::vector<int32_t>& cls_sub,
                           int32_t num_classes,
-                          bool is_binary_y) {
-  const double lin_score = ScoreLinearSignalOnly(x, y_sub, cls_sub, num_classes, 1u);
-  const double hist_score = ScoreHistogramSignal(x, y_sub, cls_sub, num_classes, is_binary_y);
+                          bool is_binary_y,
+                          const std::vector<int64_t>& hist_idx,
+                          uint64_t split_seed) {
+  const double lin_score = ScoreLinearSignalOnly(x, y_sub, cls_sub, num_classes);
+  const double hist_score =
+      ScoreHistogramSignal(x, y_sub, cls_sub, num_classes, is_binary_y, hist_idx, split_seed);
   return std::max(lin_score, hist_score);
 }
 
@@ -548,30 +1059,46 @@ void FitFeaturePoolAndTransformV4(const void* data,
 
   const int nthreads = EffectiveFPThreads(num_threads);
 
-  // Build deterministic stride subsample (up to 50,000 rows) for fast feature scoring.
+  // Build fold mapping up front so both nested per-fold interaction consensus screening and
+  // OOF group-by aggregations share the exact same CV partition.
+  int fold_to_idx[256];
+  std::fill(std::begin(fold_to_idx), std::end(fold_to_idx), -1);
+  int F = 0;
+  if (fold_ids != nullptr) {
+    bool fold_seen[256] = {};
+    for (int64_t i = 0; i < nrow; ++i) fold_seen[fold_ids[i]] = true;
+    for (int f = 0; f < 256; ++f) {
+      if (fold_seen[f]) fold_to_idx[f] = F++;
+    }
+  }
+  const bool use_fold_oof = (F >= 2);
+
+  // Seeded uniform random subsample without replacement (Floyd F2, fold-stratified when fold_ids
+  // are supplied, up to 50,000 rows) using fixed internal seeds so svd_seed strictly controls SVD.
   constexpr int64_t kMaxScoreRows = 50000;
-  const int64_t step = (nrow > kMaxScoreRows) ? (nrow / kMaxScoreRows) : 1;
-  const int64_t n_sub = 1 + (nrow - 1) / step;
+  constexpr int64_t kMaxHistRows = 8192;
+  constexpr uint64_t kScoreSeed = 0x517cc1b727220a95ULL;
+  constexpr uint64_t kHistSeed = 0x9e3779b97f4a7c15ULL;
+  constexpr uint64_t kSplitSeed = 0xbf58476d1ce4e5b9ULL;
+  const std::vector<int64_t> sub_rows =
+      SampleRowIndicesFoldStratified(nrow, kMaxScoreRows, fold_ids, fold_to_idx, F, kScoreSeed);
+  const int64_t n_sub = static_cast<int64_t>(sub_rows.size());
   const bool has_y = (y != nullptr);
 
+  // Validate ALL supplied target values unconditionally (independent of subsampling) and detect
+  // binary 0/1 targets over the full vector before populating y_sub / cls_sub.
   std::vector<double> y_sub;
   std::vector<int32_t> cls_sub;
   bool is_binary_y = false;
   if (has_y) {
-    y_sub.resize(static_cast<size_t>(n_sub), 0.0);
-    if (num_classes >= 2) {
-      cls_sub.resize(static_cast<size_t>(n_sub), 0);
-    }
     bool all_01 = (num_classes <= 1);
     bool seen_0 = false;
     bool seen_1 = false;
-    int64_t si = 0;
-    for (int64_t r = 0; r < nrow; r += step) {
+    for (int64_t r = 0; r < nrow; ++r) {
       const double yv = y[r];
       if (!std::isfinite(yv)) {
         Log::Fatal("FLC_FeaturePoolFitTransform: y[%" PRId64 "] must be finite", r);
       }
-      y_sub[static_cast<size_t>(si)] = yv;
       if (all_01) {
         if (yv == 0.0) {
           seen_0 = true;
@@ -586,11 +1113,40 @@ void FitFeaturePoolAndTransformV4(const void* data,
           Log::Fatal("FLC_FeaturePoolFitTransform: multiclass y[%" PRId64 "]=%g must be exact integer in [0, %d)",
                      r, yv, num_classes);
         }
-        cls_sub[static_cast<size_t>(si)] = static_cast<int32_t>(yv);
       }
-      ++si;
     }
     is_binary_y = (all_01 && seen_0 && seen_1);
+    y_sub.resize(static_cast<size_t>(n_sub), 0.0);
+    if (num_classes >= 2) {
+      cls_sub.resize(static_cast<size_t>(n_sub), 0);
+    }
+    for (int64_t si = 0; si < n_sub; ++si) {
+      const double yv = y[sub_rows[static_cast<size_t>(si)]];
+      y_sub[static_cast<size_t>(si)] = yv;
+      if (num_classes >= 2) {
+        cls_sub[static_cast<size_t>(si)] = static_cast<int32_t>(yv);
+      }
+    }
+  }
+
+  // Exact per-subsample fold assignments for nested K-fold OOF interaction consensus screening
+  // (always active whenever fold_ids supplies >= 2 distinct folds; never silently falls back).
+  const bool use_nested_inter_folds = (use_fold_oof && has_y && max_interactions > 0);
+  std::vector<int16_t> sub_folds;
+  std::vector<int64_t> hist_sub_idx;
+  if (use_nested_inter_folds) {
+    sub_folds.resize(static_cast<size_t>(n_sub), 0);
+    std::vector<uint8_t> sub_fold_u8(static_cast<size_t>(n_sub), 0u);
+    int identity_map[256];
+    for (int f = 0; f < 256; ++f) identity_map[f] = f;
+    for (int64_t si = 0; si < n_sub; ++si) {
+      const int f = fold_to_idx[fold_ids[sub_rows[static_cast<size_t>(si)]]];
+      sub_folds[static_cast<size_t>(si)] = static_cast<int16_t>(f);
+      sub_fold_u8[static_cast<size_t>(si)] = static_cast<uint8_t>(f);
+    }
+    hist_sub_idx = SampleRowIndicesFoldStratified(n_sub, kMaxHistRows, sub_fold_u8.data(), identity_map, F, kHistSeed);
+  } else {
+    hist_sub_idx = SampleRowIndicesUniform(n_sub, kMaxHistRows, kHistSeed);
   }
 
   // Score individual numeric columns once in parallel, also profiling binary-0/1 and low-cardinality
@@ -598,6 +1154,12 @@ void FitFeaturePoolAndTransformV4(const void* data,
   const int32_t n_nums = static_cast<int32_t>(clean_nums.size());
   std::vector<double> num_scores(static_cast<size_t>(n_nums), 0.0);
   std::vector<double> num_lin_scores(static_cast<size_t>(n_nums), 0.0);
+  std::vector<double> num_pre_lin_scores(static_cast<size_t>(n_nums), 0.0);
+  const int n_score_folds = use_nested_inter_folds ? F : 1;
+  std::vector<std::vector<double>> num_scores_fold(
+      static_cast<size_t>(n_score_folds), std::vector<double>(static_cast<size_t>(n_nums), 0.0));
+  std::vector<std::vector<double>> num_pre_lin_scores_fold(
+      static_cast<size_t>(n_score_folds), std::vector<double>(static_cast<size_t>(n_nums), 0.0));
   std::vector<double> num_vars(static_cast<size_t>(n_nums), 0.0);
   std::vector<int64_t> num_finite_cnt(static_cast<size_t>(n_nums), 0);
   std::vector<uint8_t> num_is_binary(static_cast<size_t>(n_nums), 0u);
@@ -616,16 +1178,16 @@ void FitFeaturePoolAndTransformV4(const void* data,
       std::vector<double> col_sub(static_cast<size_t>(n_sub));
       double s1 = 0.0;
       int64_t cnt = 0;
-      int64_t si = 0;
       bool all_bin = true;
       bool seen_0 = false;
       bool seen_1 = false;
       bool all_nonneg_int = true;
       std::vector<uint32_t> uniq_ints;
       uniq_ints.reserve(40);
-      for (int64_t r = 0; r < nrow; r += step) {
+      for (int64_t si = 0; si < n_sub; ++si) {
+        const int64_t r = sub_rows[static_cast<size_t>(si)];
         const double v = ReadInputVal(data, data_type, nrow, ncol, is_row_major, r, col);
-        col_sub[static_cast<size_t>(si++)] = v;
+        col_sub[static_cast<size_t>(si)] = v;
         if (std::isfinite(v)) {
           s1 += v;
           ++cnt;
@@ -680,10 +1242,52 @@ void FitFeaturePoolAndTransformV4(const void* data,
         }
       }
       if (num_vars[static_cast<size_t>(ni)] > 1e-12 && has_y && max_interactions > 0) {
-        const double lin_sc = ScoreLinearSignalOnly(col_sub, y_sub, cls_sub, num_classes, 1u);
-        const double hist_sc = ScoreHistogramSignal(col_sub, y_sub, cls_sub, num_classes, is_binary_y);
-        num_lin_scores[static_cast<size_t>(ni)] = lin_sc;
-        num_scores[static_cast<size_t>(ni)] = std::max(lin_sc, hist_sc);
+        if (use_nested_inter_folds) {
+          std::vector<double> lin_f(static_cast<size_t>(F), 0.0);
+          std::vector<double> hist_f(static_cast<size_t>(F), 0.0);
+          std::vector<double> pre_lin_f(static_cast<size_t>(F), 0.0);
+          std::vector<uint8_t> lin_ok(static_cast<size_t>(F), 0u);
+          std::vector<uint8_t> hist_ok(static_cast<size_t>(F), 0u);
+          std::vector<uint8_t> pre_ok(static_cast<size_t>(F), 0u);
+          ScoreLinearSignalKFold(
+              col_sub, y_sub, cls_sub, num_classes, nullptr, sub_folds, F, lin_f.data(), lin_ok.data());
+          ScoreHistogramSignalKFold(
+              col_sub, y_sub, cls_sub, num_classes, is_binary_y, hist_sub_idx, sub_folds, F,
+              hist_f.data(), hist_ok.data());
+          ScoreLinearSignalKFold(
+              col_sub, y_sub, cls_sub, num_classes, &hist_sub_idx, sub_folds, F, pre_lin_f.data(), pre_ok.data());
+          double sum_sc = 0.0;
+          double sum_lin = 0.0;
+          int n_eval_sc = 0;
+          int n_eval_lin = 0;
+          for (int f = 0; f < F; ++f) {
+            const double sc = std::max(lin_f[static_cast<size_t>(f)], hist_f[static_cast<size_t>(f)]);
+            num_scores_fold[static_cast<size_t>(f)][static_cast<size_t>(ni)] = sc;
+            num_pre_lin_scores_fold[static_cast<size_t>(f)][static_cast<size_t>(ni)] =
+                pre_lin_f[static_cast<size_t>(f)];
+            if (lin_ok[static_cast<size_t>(f)] != 0u || hist_ok[static_cast<size_t>(f)] != 0u) {
+              sum_sc += sc;
+              ++n_eval_sc;
+            }
+            if (lin_ok[static_cast<size_t>(f)] != 0u) {
+              sum_lin += lin_f[static_cast<size_t>(f)];
+              ++n_eval_lin;
+            }
+          }
+          num_lin_scores[static_cast<size_t>(ni)] = (n_eval_lin > 0) ? (sum_lin / static_cast<double>(n_eval_lin)) : 0.0;
+          num_scores[static_cast<size_t>(ni)] = (n_eval_sc > 0) ? (sum_sc / static_cast<double>(n_eval_sc)) : 0.0;
+        } else {
+          const double lin_sc = ScoreLinearSignalOnly(col_sub, y_sub, cls_sub, num_classes);
+          const double pre_lin_sc = ScoreLinearSignalOnly(col_sub, y_sub, cls_sub, num_classes, &hist_sub_idx);
+          const double hist_sc =
+              ScoreHistogramSignal(col_sub, y_sub, cls_sub, num_classes, is_binary_y, hist_sub_idx, kSplitSeed);
+          const double sc = std::max(lin_sc, hist_sc);
+          num_scores_fold[0][static_cast<size_t>(ni)] = sc;
+          num_pre_lin_scores_fold[0][static_cast<size_t>(ni)] = pre_lin_sc;
+          num_lin_scores[static_cast<size_t>(ni)] = lin_sc;
+          num_pre_lin_scores[static_cast<size_t>(ni)] = pre_lin_sc;
+          num_scores[static_cast<size_t>(ni)] = sc;
+        }
       }
       OMP_LOOP_EX_END();
     }
@@ -724,9 +1328,9 @@ void FitFeaturePoolAndTransformV4(const void* data,
     std::vector<std::vector<double>> top_sub(m_top, std::vector<double>(static_cast<size_t>(n_sub)));
     for (size_t k = 0; k < m_top; ++k) {
       const int32_t col = clean_nums[static_cast<size_t>(top_num_local[k])];
-      int64_t si = 0;
-      for (int64_t r = 0; r < nrow; r += step) {
-        top_sub[k][static_cast<size_t>(si++)] = ReadInputVal(data, data_type, nrow, ncol, is_row_major, r, col);
+      for (int64_t si = 0; si < n_sub; ++si) {
+        top_sub[k][static_cast<size_t>(si)] =
+            ReadInputVal(data, data_type, nrow, ncol, is_row_major, sub_rows[static_cast<size_t>(si)], col);
       }
     }
     struct PairIdx {
@@ -754,7 +1358,6 @@ void FitFeaturePoolAndTransformV4(const void* data,
         }
       }
       const int64_t n_outer = static_cast<int64_t>(outer.size());
-      const size_t pre_stride = (static_cast<size_t>(n_sub) + 8191u) / 8192u;
       const int pre_threads = std::min<int>(nthreads, static_cast<int>(n_outer));
       (void)pre_threads;
       OMP_INIT_EX();
@@ -763,8 +1366,8 @@ void FitFeaturePoolAndTransformV4(const void* data,
         OMP_LOOP_EX_BEGIN();
         const size_t ia = outer[static_cast<size_t>(oi)].i;
         const size_t ib = outer[static_cast<size_t>(oi)].j;
-        const double base_sc = std::max(num_lin_scores[static_cast<size_t>(top_num_local[ia])],
-                                        num_lin_scores[static_cast<size_t>(top_num_local[ib])]);
+        const int32_t la = top_num_local[ia];
+        const int32_t lb = top_num_local[ib];
         const auto& xa = top_sub[ia];
         const auto& xb = top_sub[ib];
         std::vector<double> cand(static_cast<size_t>(n_sub));
@@ -776,11 +1379,34 @@ void FitFeaturePoolAndTransformV4(const void* data,
         };
         double best_g = -1.0;
         for (int32_t op_i = 0; op_i < 4; ++op_i) {
-          for (size_t r = 0; r < static_cast<size_t>(n_sub); r += pre_stride) {
+          for (size_t hi = 0; hi < hist_sub_idx.size(); ++hi) {
+            const size_t r = static_cast<size_t>(hist_sub_idx[hi]);
             cand[r] = CanonicalizeGenVal(EmbeddedFeaturePool::EvalInteractionOp(xa[r], xb[r], kFastOps[op_i]));
           }
-          const double sc = ScoreLinearSignalOnly(cand, y_sub, cls_sub, num_classes, pre_stride);
-          best_g = std::max(best_g, sc - base_sc);
+          if (use_nested_inter_folds) {
+            std::vector<double> sc_f(static_cast<size_t>(F), 0.0);
+            std::vector<uint8_t> ok_f(static_cast<size_t>(F), 0u);
+            ScoreLinearSignalKFold(
+                cand, y_sub, cls_sub, num_classes, &hist_sub_idx, sub_folds, F, sc_f.data(), ok_f.data());
+            double g_sum = 0.0;
+            int n_ok = 0;
+            for (int f = 0; f < F; ++f) {
+              if (ok_f[static_cast<size_t>(f)] == 0u) continue;
+              const double base_sc_f =
+                  std::max(num_pre_lin_scores_fold[static_cast<size_t>(f)][static_cast<size_t>(la)],
+                           num_pre_lin_scores_fold[static_cast<size_t>(f)][static_cast<size_t>(lb)]);
+              g_sum += (sc_f[static_cast<size_t>(f)] - base_sc_f);
+              ++n_ok;
+            }
+            if (n_ok > 0) {
+              best_g = std::max(best_g, g_sum / static_cast<double>(n_ok));
+            }
+          } else {
+            const double base_sc = std::max(num_pre_lin_scores[static_cast<size_t>(la)],
+                                            num_pre_lin_scores[static_cast<size_t>(lb)]);
+            const double sc = ScoreLinearSignalOnly(cand, y_sub, cls_sub, num_classes, &hist_sub_idx);
+            best_g = std::max(best_g, sc - base_sc);
+          }
         }
         outer[static_cast<size_t>(oi)].pre_gain = best_g;
         OMP_LOOP_EX_END();
@@ -799,6 +1425,7 @@ void FitFeaturePoolAndTransformV4(const void* data,
     }
     const int64_t n_pairs = static_cast<int64_t>(pairs.size());
     std::vector<InterSpec> best_per_pair(static_cast<size_t>(n_pairs), InterSpec{-1, -1, 0, -1.0});
+    const int min_required_eval_folds = use_nested_inter_folds ? ((F / 2) + 1) : 1;
     const int p_threads = std::min<int>(nthreads, static_cast<int>(n_pairs));
     (void)p_threads;
     OMP_INIT_EX();
@@ -819,6 +1446,9 @@ void FitFeaturePoolAndTransformV4(const void* data,
       // Evaluate 9 candidate ops per pair:
       // {diff, sum, prod, ratio(a/b), ratio(b/a), signed_ratio(a/b), signed_ratio(b/a), norm_diff, log_ratio};
       // keep the single strongest op per pair so collinear ops never crowd out distinct pairs.
+      // When CV fold_ids are provided, score each candidate strictly out-of-fold across all F folds
+      // (fitted on fold != f, validated on held-out fold == f) and require strict-majority consensus
+      // among validly evaluated folds plus mean gain >= min_interaction_gain.
       struct OpCand {
         int32_t op;
         bool swap_ab;
@@ -835,30 +1465,99 @@ void FitFeaturePoolAndTransformV4(const void* data,
           {EmbeddedFeaturePool::kOpLogRatio, false},
       };
 
+      std::vector<double> lin_f;
+      std::vector<double> hist_f;
+      std::vector<uint8_t> lin_ok;
+      std::vector<uint8_t> hist_ok;
+      if (use_nested_inter_folds) {
+        lin_f.resize(static_cast<size_t>(F), 0.0);
+        hist_f.resize(static_cast<size_t>(F), 0.0);
+        lin_ok.resize(static_cast<size_t>(F), 0u);
+        hist_ok.resize(static_cast<size_t>(F), 0u);
+      }
+
       double best_gain = -1.0;
+      int best_pass = 0;
+      bool has_valid_cand = false;
       int32_t best_op = 0;
       int32_t best_c0 = ca;
       int32_t best_c1 = cb;
       for (int32_t oi = 0; oi < 9; ++oi) {
         const int32_t actual_op = kOpCands[oi].op;
         const bool swap_ab = kOpCands[oi].swap_ab;
+        int64_t fin_cnt = 0;
+        double first_fin = 0.0;
+        bool has_variation = false;
         for (int64_t r = 0; r < n_sub; ++r) {
           const double va = swap_ab ? xb[static_cast<size_t>(r)] : xa[static_cast<size_t>(r)];
           const double vb = swap_ab ? xa[static_cast<size_t>(r)] : xb[static_cast<size_t>(r)];
           // Canonicalize through float32 before scoring so interactions that collapse to constant
           // under float32 materialization (e.g. (1e9 + x) + (1e9 - x)) are never selected.
-          cand[static_cast<size_t>(r)] = CanonicalizeGenVal(EmbeddedFeaturePool::EvalInteractionOp(va, vb, actual_op));
+          const double cv = CanonicalizeGenVal(EmbeddedFeaturePool::EvalInteractionOp(va, vb, actual_op));
+          cand[static_cast<size_t>(r)] = cv;
+          if (std::isfinite(cv)) {
+            if (fin_cnt == 0) {
+              first_fin = cv;
+            } else if (cv != first_fin) {
+              has_variation = true;
+            }
+            ++fin_cnt;
+          }
         }
-        const double sc = ScoreNumericSignal(cand, y_sub, cls_sub, num_classes, is_binary_y);
-        const double gain = sc - base_sc;
-        if (gain > best_gain) {
-          best_gain = gain;
-          best_op = actual_op;
-          best_c0 = swap_ab ? cb : ca;
-          best_c1 = swap_ab ? ca : cb;
+        if (fin_cnt < 10 || !has_variation) continue;
+
+        double gain = -1.0;
+        int n_pass = 0;
+        int n_eval = 0;
+        if (use_nested_inter_folds) {
+          ScoreLinearSignalKFold(
+              cand, y_sub, cls_sub, num_classes, nullptr, sub_folds, F, lin_f.data(), lin_ok.data());
+          ScoreHistogramSignalKFold(
+              cand, y_sub, cls_sub, num_classes, is_binary_y, hist_sub_idx, sub_folds, F,
+              hist_f.data(), hist_ok.data());
+          double gain_sum = 0.0;
+          for (int f = 0; f < F; ++f) {
+            if (lin_ok[static_cast<size_t>(f)] == 0u && hist_ok[static_cast<size_t>(f)] == 0u) continue;
+            ++n_eval;
+            const double base_sc_f = std::max(num_scores_fold[static_cast<size_t>(f)][static_cast<size_t>(la)],
+                                              num_scores_fold[static_cast<size_t>(f)][static_cast<size_t>(lb)]);
+            const double sc_f = std::max(lin_f[static_cast<size_t>(f)], hist_f[static_cast<size_t>(f)]);
+            const double gf = sc_f - base_sc_f;
+            gain_sum += gf;
+            if (gf >= min_interaction_gain && (min_interaction_gain > 0.0 || gf > 0.0)) {
+              ++n_pass;
+            }
+          }
+          if (n_eval < min_required_eval_folds) continue;
+          gain = gain_sum / static_cast<double>(n_eval);
+          const int min_consensus = (n_eval / 2) + 1;
+          if (n_pass >= min_consensus && gain >= min_interaction_gain && (min_interaction_gain > 0.0 || gain > 0.0)) {
+            if (!has_valid_cand || gain > best_gain || (gain == best_gain && n_pass > best_pass)) {
+              has_valid_cand = true;
+              best_gain = gain;
+              best_pass = n_pass;
+              best_op = actual_op;
+              best_c0 = swap_ab ? cb : ca;
+              best_c1 = swap_ab ? ca : cb;
+            }
+          }
+        } else {
+          const double sc =
+              ScoreNumericSignal(cand, y_sub, cls_sub, num_classes, is_binary_y, hist_sub_idx, kSplitSeed);
+          gain = sc - base_sc;
+          if (gain >= min_interaction_gain && (min_interaction_gain > 0.0 || gain > 0.0)) {
+            if (!has_valid_cand || gain > best_gain) {
+              has_valid_cand = true;
+              best_gain = gain;
+              best_pass = 1;
+              best_op = actual_op;
+              best_c0 = swap_ab ? cb : ca;
+              best_c1 = swap_ab ? ca : cb;
+            }
+          }
         }
       }
-      if (best_gain >= min_interaction_gain) {
+      if (has_valid_cand) {
         best_per_pair[static_cast<size_t>(pi)] = InterSpec{best_c0, best_c1, best_op, best_gain};
       }
       OMP_LOOP_EX_END();
@@ -925,10 +1624,9 @@ void FitFeaturePoolAndTransformV4(const void* data,
     std::vector<CatCand> cat_cands;
     for (int32_t cc : clean_cats) {
       std::vector<uint32_t> codes(static_cast<size_t>(n_sub));
-      int64_t si = 0;
-      for (int64_t r = 0; r < nrow; r += step) {
-        codes[static_cast<size_t>(si++)] =
-            EmbeddedCatCTRPool::EncodeCatCode(ReadInputVal(data, data_type, nrow, ncol, is_row_major, r, cc));
+      for (int64_t si = 0; si < n_sub; ++si) {
+        codes[static_cast<size_t>(si)] = EmbeddedCatCTRPool::EncodeCatCode(
+            ReadInputVal(data, data_type, nrow, ncol, is_row_major, sub_rows[static_cast<size_t>(si)], cc));
       }
       std::vector<uint32_t> uniq = codes;
       std::sort(uniq.begin(), uniq.end());
@@ -945,10 +1643,9 @@ void FitFeaturePoolAndTransformV4(const void* data,
         const int32_t col = clean_nums[static_cast<size_t>(ni)];
         if (std::binary_search(clean_cats.begin(), clean_cats.end(), col)) continue;
         std::vector<uint32_t> codes(static_cast<size_t>(n_sub));
-        int64_t si = 0;
-        for (int64_t r = 0; r < nrow; r += step) {
-          codes[static_cast<size_t>(si++)] =
-              EmbeddedCatCTRPool::EncodeCatCode(ReadInputVal(data, data_type, nrow, ncol, is_row_major, r, col));
+        for (int64_t si = 0; si < n_sub; ++si) {
+          codes[static_cast<size_t>(si)] = EmbeddedCatCTRPool::EncodeCatCode(
+              ReadInputVal(data, data_type, nrow, ncol, is_row_major, sub_rows[static_cast<size_t>(si)], col));
         }
         const size_t card = num_low_card_distinct[static_cast<size_t>(ni)];
         if (card >= 3 && card <= max_card_ok) {
@@ -974,10 +1671,10 @@ void FitFeaturePoolAndTransformV4(const void* data,
         std::vector<double> col_sub(static_cast<size_t>(n_sub));
         std::vector<double> fin_vals;
         fin_vals.reserve(static_cast<size_t>(n_sub));
-        int64_t si = 0;
-        for (int64_t r = 0; r < nrow; r += step) {
-          const double v = ReadInputVal(data, data_type, nrow, ncol, is_row_major, r, col);
-          col_sub[static_cast<size_t>(si++)] = v;
+        for (int64_t si = 0; si < n_sub; ++si) {
+          const double v =
+              ReadInputVal(data, data_type, nrow, ncol, is_row_major, sub_rows[static_cast<size_t>(si)], col);
+          col_sub[static_cast<size_t>(si)] = v;
           if (std::isfinite(v)) fin_vals.push_back(v);
         }
         std::vector<double> edges = ComputeQuantileEdges(&fin_vals, kPseudoBins);
@@ -1011,9 +1708,9 @@ void FitFeaturePoolAndTransformV4(const void* data,
         const int32_t nc = clean_nums[static_cast<size_t>(unsup_num_local[k])];
         gb_nums.push_back(nc);
         std::vector<double> vals(static_cast<size_t>(n_sub));
-        int64_t si = 0;
-        for (int64_t r = 0; r < nrow; r += step) {
-          vals[static_cast<size_t>(si++)] = ReadInputVal(data, data_type, nrow, ncol, is_row_major, r, nc);
+        for (int64_t si = 0; si < n_sub; ++si) {
+          vals[static_cast<size_t>(si)] =
+              ReadInputVal(data, data_type, nrow, ncol, is_row_major, sub_rows[static_cast<size_t>(si)], nc);
         }
         gb_num_sub.push_back(std::move(vals));
       }
@@ -1120,16 +1817,16 @@ void FitFeaturePoolAndTransformV4(const void* data,
       size_t card;
     };
     std::vector<FreqCand> freq_cands;
-    // Measure exact distinct cardinality up to 200,000 rows (avoiding periodic stride aliasing).
+    // Measure distinct cardinality via seeded uniform subsample up to 200,000 rows.
     constexpr int64_t kExactFreqCardRows = 200000;
-    const int64_t fc_step = (nrow > kExactFreqCardRows) ? ((nrow / kExactFreqCardRows) | 1LL) : 1;
-    const int64_t fc_n = 1 + (nrow - 1) / fc_step;
+    constexpr uint64_t kFreqSeed = 0x243f6a8885a308d3ULL;
+    const std::vector<int64_t> fc_rows = SampleRowIndicesUniform(nrow, kExactFreqCardRows, kFreqSeed);
+    const int64_t fc_n = static_cast<int64_t>(fc_rows.size());
     for (int32_t cc : clean_cats) {
       std::vector<uint32_t> uniq(static_cast<size_t>(fc_n));
-      int64_t si = 0;
-      for (int64_t r = 0; r < nrow; r += fc_step) {
-        uniq[static_cast<size_t>(si++)] =
-            EmbeddedCatCTRPool::EncodeCatCode(ReadInputVal(data, data_type, nrow, ncol, is_row_major, r, cc));
+      for (int64_t si = 0; si < fc_n; ++si) {
+        uniq[static_cast<size_t>(si)] = EmbeddedCatCTRPool::EncodeCatCode(
+            ReadInputVal(data, data_type, nrow, ncol, is_row_major, fc_rows[static_cast<size_t>(si)], cc));
       }
       std::sort(uniq.begin(), uniq.end());
       const size_t card = static_cast<size_t>(std::unique(uniq.begin(), uniq.end()) - uniq.begin());
@@ -1256,19 +1953,6 @@ void FitFeaturePoolAndTransformV4(const void* data,
       }
     }
   }
-
-  // Build fold mapping for OOF group-by aggregations.
-  int fold_to_idx[256];
-  std::fill(std::begin(fold_to_idx), std::end(fold_to_idx), -1);
-  int F = 0;
-  if (fold_ids != nullptr) {
-    bool fold_seen[256] = {};
-    for (int64_t i = 0; i < nrow; ++i) fold_seen[fold_ids[i]] = true;
-    for (int f = 0; f < 256; ++f) {
-      if (fold_seen[f]) fold_to_idx[f] = F++;
-    }
-  }
-  const bool use_fold_oof = (F >= 2);
 
   // Build group-by CSR lookup tables + write OOF/LOO relative group-by features in parallel across specs.
   // Uses two-pass / Chan's parallel variance and law-of-total-variance empirical-Bayes mixture
