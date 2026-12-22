@@ -1281,8 +1281,10 @@ bool GBDT::LoadModelFromBinary(const char* buffer, size_t len) {
       if (has_cat && recs[i].num_cat > 0) {
         any_cat_tree = true;
       }
-      total_nodes += recs[i].num_leaves - 1;
-      total_leaves += recs[i].num_leaves;
+      if (!CheckedAddU64(total_nodes, recs[i].num_leaves - 1, &total_nodes) ||
+          !CheckedAddU64(total_leaves, recs[i].num_leaves, &total_leaves)) {
+        Log::Fatal("FALB: corrupt model -- aggregate tree counts overflow");
+      }
     }
   }
 
@@ -1323,22 +1325,23 @@ bool GBDT::LoadModelFromBinary(const char* buffer, size_t len) {
     }
     struct ZlibJob {
       SectionEntry entry;
-      const char* stored;
+      const char *stored;
     };
     std::vector<ZlibJob> jobs;
     for (uint32_t id : section_ids) {
       auto it = sec.find(id);
-      if (it == sec.end() || it->second.codec != kCodecZlib || owned.count(id)) {
+      if (it == sec.end() || it->second.codec != kCodecZlib ||
+          owned.count(id)) {
         continue;
       }
-      const SectionEntry& e = it->second;
-      const char* stored = r.Bytes(e.offset, e.stored_len, "section");
+      const SectionEntry &e = it->second;
+      const char *stored = r.Bytes(e.offset, e.stored_len, "section");
       jobs.push_back(ZlibJob{e, stored});
     }
     if (jobs.size() > 1 && OMP_NUM_THREADS() > 1) {
       std::vector<std::vector<char>> decoded(jobs.size());
       OMP_INIT_EX();
-      #pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(dynamic, 1)
+#pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(dynamic, 1)
       for (int j = 0; j < static_cast<int>(jobs.size()); ++j) {
         OMP_LOOP_EX_BEGIN();
         decoded[j] = decode_zlib_section(jobs[j].entry, jobs[j].stored);
@@ -1396,14 +1399,22 @@ bool GBDT::LoadModelFromBinary(const char* buffer, size_t len) {
     }
   };
   if (has_stats) {
-    check_by_count(section_reader(kSecStats),
-                   total_leaves * (sizeof(double) + sizeof(int32_t)) +
-                       total_nodes * (sizeof(double) + sizeof(int32_t)),
-                   "stats");
+    uint64_t leaf_bytes = 0, node_bytes = 0, stats_bytes = 0;
+    constexpr uint64_t kStatsBytesPerItem = sizeof(double) + sizeof(int32_t);
+    if (!CheckedMulU64(total_leaves, kStatsBytesPerItem, &leaf_bytes) ||
+        !CheckedMulU64(total_nodes, kStatsBytesPerItem, &node_bytes) ||
+        !CheckedAddU64(leaf_bytes, node_bytes, &stats_bytes)) {
+      Log::Fatal("FALB: corrupt model -- stats section size overflows");
+    }
+    check_by_count(section_reader(kSecStats), stats_bytes, "stats");
   }
   if (has_diag) {
-    check_by_count(section_reader(kSecDiagnostics),
-                   total_nodes * (sizeof(float) + sizeof(double)), "diagnostics");
+    uint64_t diagnostics_bytes = 0;
+    constexpr uint64_t kDiagnosticsBytesPerNode = sizeof(float) + sizeof(double);
+    if (!CheckedMulU64(total_nodes, kDiagnosticsBytesPerNode, &diagnostics_bytes)) {
+      Log::Fatal("FALB: corrupt model -- diagnostics section size overflows");
+    }
+    check_by_count(section_reader(kSecDiagnostics), diagnostics_bytes, "diagnostics");
   }
 
   auto elem_size = [](uint32_t d) -> size_t {

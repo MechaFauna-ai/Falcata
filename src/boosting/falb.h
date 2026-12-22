@@ -36,6 +36,20 @@ namespace FALB {
 constexpr char kMagic[4] = {'F', 'A', 'L', 'B'};
 constexpr uint32_t kVersion = 1;
 
+inline bool CheckedAddU64(uint64_t a, uint64_t b, uint64_t *out) {
+  if (b > UINT64_MAX - a)
+    return false;
+  *out = a + b;
+  return true;
+}
+
+inline bool CheckedMulU64(uint64_t a, uint64_t b, uint64_t *out) {
+  if (a != 0 && b > UINT64_MAX / a)
+    return false;
+  *out = a * b;
+  return true;
+}
+
 inline size_t ThresholdFeatureIndex(int feature, size_t num_features) {
   if (feature < 0 || static_cast<size_t>(feature) >= num_features) {
     Log::Fatal("FALB: threshold feature %d outside dictionary range", feature);
@@ -197,8 +211,9 @@ class ByteReader {
   ByteReader(const char* data, size_t len) : data_(data), len_(len) {}
 
   bool InRange(uint64_t offset, uint64_t count, size_t elem_size) const {
-    if (elem_size != 0 && count > (UINT64_MAX / elem_size)) return false;
-    const uint64_t bytes = count * elem_size;
+    uint64_t bytes = 0;
+    if (!CheckedMulU64(count, static_cast<uint64_t>(elem_size), &bytes))
+      return false;
     if (offset > len_) return false;
     return bytes <= static_cast<uint64_t>(len_) - offset;
   }
