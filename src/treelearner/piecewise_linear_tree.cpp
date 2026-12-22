@@ -248,10 +248,9 @@ void PiecewiseLinearTreeCPU::Train(const Dataset* train_data,
     tree->SetIsLinear(true);
   }
 
-  const int n_threads = OMP_NUM_THREADS();
-  (void)n_threads;
-
   auto evaluate_leaf = [&](int leaf_id) {
+    const int leaf_threads = OMP_NUM_THREADS();
+    (void)leaf_threads;
     auto& st = leaves[static_cast<size_t>(leaf_id)];
     st.best = PLSplitCandidate{};
     st.best_cat = CPUCatSplitPayload{};
@@ -281,7 +280,7 @@ void PiecewiseLinearTreeCPU::Train(const Dataset* train_data,
     std::vector<PLSplitCandidate> feat_cands(eval_feats.size());
     std::vector<CPUCatSplitPayload> feat_cats(eval_feats.size());
 
-    #pragma omp parallel for schedule(dynamic, 1) num_threads(n_threads)
+    #pragma omp parallel for schedule(dynamic, 1) num_threads(leaf_threads)
     for (int fi = 0; fi < static_cast<int>(eval_feats.size()); ++fi) {
       const int f = eval_feats[static_cast<size_t>(fi)];
       const BinMapper* bm = train_data->FeatureBinMapper(f);
