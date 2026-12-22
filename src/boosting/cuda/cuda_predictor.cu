@@ -5,6 +5,7 @@
 #include "cuda_predictor.hpp"
 #include "cuda_predictor_common.cuh"
 #include <Falcata/utils/quadrature_shap.h>
+#include "../../objective/distributional_math.hpp"
 #include "../../objective/multi_quantile_math.hpp"
 #include "../../objective/rmse_with_uncertainty_math.hpp"
 
@@ -288,6 +289,26 @@ __global__ void ConvertSortQuantilesKernel(double* out, int64_t num_row, int num
   SortQuantilesInPlace(p, num_output);
 }
 
+__global__ void ConvertDistributionalKernel(double* out, int64_t num_row, int num_output, int family_int,
+                                            double avg_div) {
+  const int64_t stride = static_cast<int64_t>(gridDim.x) * static_cast<int64_t>(blockDim.x);
+  const DistFamily family = static_cast<DistFamily>(family_int);
+  for (int64_t row = static_cast<int64_t>(blockIdx.x) * static_cast<int64_t>(blockDim.x) +
+                     static_cast<int64_t>(threadIdx.x);
+       row < num_row; row += stride) {
+    double* p = out + row * static_cast<int64_t>(num_output);
+    double raw[3] = {0.0, 0.0, 0.0};
+    for (int c = 0; c < num_output && c < 3; ++c) {
+      raw[c] = (avg_div > 1.0) ? __ddiv_rn(p[c], avg_div) : p[c];
+    }
+    double conv_out[3] = {0.0, 0.0, 0.0};
+    DistConvertOutput(family, raw, conv_out);
+    for (int c = 0; c < num_output && c < 3; ++c) {
+      p[c] = conv_out[c];
+    }
+  }
+}
+
 __global__ void VirtualEnsemblePrefixSumKernel(double* segments, int64_t cells, int num_members) {
   const int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   if (idx >= cells) {
@@ -502,6 +523,11 @@ void LaunchConvertOutputKernel(double* out, int64_t num_row, int num_output,
   } else if (conv.kind == Boosting::OutputConversion::kSortQuantiles) {
     ConvertSortQuantilesKernel<<<Blocks(num_row, kRowBlockSize), kRowBlockSize, 0, stream>>>(
         out, num_row, num_output, avg_div);
+    CUDASUCCESS_OR_FATAL(cudaGetLastError());
+  } else if (conv.kind == Boosting::OutputConversion::kDistributional) {
+    const unsigned int blocks = std::min(Blocks(num_row, kRowBlockSize), 65535u);
+    ConvertDistributionalKernel<<<blocks, kRowBlockSize, 0, stream>>>(
+        out, num_row, num_output, static_cast<int>(conv.param + 0.5), avg_div);
     CUDASUCCESS_OR_FATAL(cudaGetLastError());
   } else {
     ScalarOutputConversion scalar;

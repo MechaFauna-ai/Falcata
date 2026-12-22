@@ -15,6 +15,7 @@
 #include "multiclass_metric.hpp"
 #include "rank_metric.hpp"
 #include "regression_metric.hpp"
+#include "distributional_metric.hpp"
 #include "rmse_with_uncertainty_metric.hpp"
 #include "survival_metric.hpp"
 #include "xentropy_metric.hpp"
@@ -24,6 +25,7 @@
 #include "cuda/cuda_multi_quantile_metric.hpp"
 #include "cuda/cuda_multiclass_metric.hpp"
 #include "cuda/cuda_regression_metric.hpp"
+#include "cuda/cuda_distributional_metric.hpp"
 #include "cuda/cuda_rmse_with_uncertainty_metric.hpp"
 #include "cuda/cuda_survival_metric.hpp"
 
@@ -116,6 +118,10 @@ Metric* Metric::CreateMetric(const std::string& type, const Config& config) {
       return new CUDACIndexMetric(config);
     } else if (type == std::string("rmse_with_uncertainty")) {
       return new CUDARMSEWithUncertaintyMetric(config);
+    } else if (type == std::string("dist_nll")) {
+      return new CUDADistributionalMetric(config, DistScoringRule::kNLL);
+    } else if (type == std::string("dist_crps")) {
+      return new CUDADistributionalMetric(config, DistScoringRule::kCRPS);
     }
   } else {
   #endif  // USE_CUDA
@@ -191,6 +197,10 @@ Metric* Metric::CreateMetric(const std::string& type, const Config& config) {
       return new CIndexMetric(config);
     } else if (type == std::string("rmse_with_uncertainty")) {
       return new RMSEWithUncertaintyMetric(config);
+    } else if (type == std::string("dist_nll")) {
+      return new DistributionalMetric(config, DistScoringRule::kNLL);
+    } else if (type == std::string("dist_crps")) {
+      return new DistributionalMetric(config, DistScoringRule::kCRPS);
     }
   #ifdef USE_CUDA
   }

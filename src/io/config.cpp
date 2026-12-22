@@ -594,6 +594,66 @@ void Config::CheckParamConflict(const std::unordered_map<std::string, std::strin
                  num_class, k_quantiles);
     }
   }
+  const bool objective_is_dist = (objective == std::string("distributional"));
+  auto normalize_dist_family = [](const std::string& raw) -> std::string {
+    std::string s = Common::Trim(raw);
+    std::transform(s.begin(), s.end(), s.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    if (s == "normal" || s == "gaussian") return "normal";
+    if (s == "student_t" || s == "studentt" || s == "t") return "student_t";
+    if (s == "laplace") return "laplace";
+    if (s == "lognormal" || s == "log_normal") return "lognormal";
+    if (s == "gamma") return "gamma";
+    if (s == "negbin" || s == "negative_binomial" || s == "nb") return "negbin";
+    return "";
+  };
+  auto normalize_dist_scoring = [](const std::string& raw) -> std::string {
+    std::string s = Common::Trim(raw);
+    std::transform(s.begin(), s.end(), s.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    if (s == "nll" || s == "logscore" || s == "log_score") return "nll";
+    if (s == "crps") return "crps";
+    return "";
+  };
+  bool any_dist_metric = false;
+  for (const auto& mt : metric) {
+    if (mt == std::string("dist_nll") || mt == std::string("dist_crps")) {
+      any_dist_metric = true;
+      break;
+    }
+  }
+  int dist_num_params = 2;
+  if (objective_is_dist || any_dist_metric) {
+    const std::string norm_fam = normalize_dist_family(dist_family);
+    if (norm_fam.empty()) {
+      Log::Fatal("Unknown dist_family '%s'; expected one of normal, student_t, laplace, lognormal, gamma, negbin.",
+                 dist_family.c_str());
+    }
+    dist_family = norm_fam;
+    dist_num_params = (dist_family == std::string("student_t")) ? 3 : 2;
+  }
+  if (objective_is_dist) {
+    const std::string norm_sr = normalize_dist_scoring(dist_scoring_rule);
+    if (norm_sr.empty()) {
+      Log::Fatal("Unknown dist_scoring_rule '%s'; expected nll or crps.", dist_scoring_rule.c_str());
+    }
+    dist_scoring_rule = norm_sr;
+    if (dist_scoring_rule == std::string("crps") &&
+        dist_family != std::string("normal") && dist_family != std::string("laplace")) {
+      Log::Fatal("dist_scoring_rule=crps is only supported for dist_family=normal or laplace (got %s).",
+                 dist_family.c_str());
+    }
+    if (num_class == 1) {
+      if (params.count("num_class") != 0) {
+        Log::Info("distributional (%s) produces %d outputs; overriding num_class=1 to %d.",
+                  dist_family.c_str(), dist_num_params, dist_num_params);
+      }
+      num_class = dist_num_params;
+    } else if (num_class != dist_num_params) {
+      Log::Fatal("distributional (%s) always produces %d outputs, got num_class=%d.",
+                 dist_family.c_str(), dist_num_params, num_class);
+    }
+  }
   int num_class_check = num_class;
   const bool objective_is_uq = (objective == std::string("rmse_with_uncertainty"));
   bool objective_type_multiclass = CheckMultiClassObjective(objective) ||
@@ -603,7 +663,7 @@ void Config::CheckParamConflict(const std::unordered_map<std::string, std::strin
     if (num_class_check <= 1) {
       Log::Fatal("Number of classes should be specified and greater than 1 for multiclass training");
     }
-  } else if (!objective_is_uq && !objective_is_mq) {
+  } else if (!objective_is_uq && !objective_is_mq && !objective_is_dist) {
     if (task == TaskType::kTrain && num_class_check != 1) {
       Log::Fatal("Number of classes must be 1 for non-multiclass training");
     }
@@ -611,6 +671,7 @@ void Config::CheckParamConflict(const std::unordered_map<std::string, std::strin
   for (std::string metric_type : metric) {
     const bool metric_is_uq = (metric_type == std::string("rmse_with_uncertainty"));
     const bool metric_is_mq = (metric_type == std::string("multi_quantile"));
+    const bool metric_is_dist = (metric_type == std::string("dist_nll") || metric_type == std::string("dist_crps"));
     bool metric_type_multiclass = (CheckMultiClassObjective(metric_type)
                                    || metric_type == std::string("multi_logloss")
                                    || metric_type == std::string("multi_binary_logloss")
@@ -618,6 +679,11 @@ void Config::CheckParamConflict(const std::unordered_map<std::string, std::strin
                                    || metric_type == std::string("multi_rmse")
                                    || metric_type == std::string("auc_mu")
                                    || (metric_type == std::string("custom") && num_class_check > 1));
+    if (metric_type == std::string("dist_crps") &&
+        dist_family != std::string("normal") && dist_family != std::string("laplace")) {
+      Log::Fatal("metric=dist_crps is only supported for dist_family=normal or laplace (got %s).",
+                 dist_family.c_str());
+    }
     if (objective_is_uq) {
       if (!metric_is_uq && metric_type != std::string("custom")) {
         Log::Fatal("rmse_with_uncertainty objective only supports rmse_with_uncertainty (or custom) metric, got '%s'",
@@ -628,6 +694,11 @@ void Config::CheckParamConflict(const std::unordered_map<std::string, std::strin
         Log::Fatal("multi_quantile objective only supports multi_quantile (or custom) metric, got '%s'",
                    metric_type.c_str());
       }
+    } else if (objective_is_dist) {
+      if (!metric_is_dist && metric_type != std::string("custom")) {
+        Log::Fatal("distributional objective only supports dist_nll, dist_crps, or custom metric, got '%s'",
+                   metric_type.c_str());
+      }
     } else if (metric_is_uq) {
       if (!(objective == std::string("custom") && num_class_check == 2)) {
         Log::Fatal("rmse_with_uncertainty metric requires objective=rmse_with_uncertainty (or custom with num_class=2)");
@@ -636,6 +707,11 @@ void Config::CheckParamConflict(const std::unordered_map<std::string, std::strin
       if (!(objective == std::string("custom") && num_class_check > 1 &&
             static_cast<int>(quantile_alpha.size()) == num_class_check)) {
         Log::Fatal("multi_quantile metric requires objective=multi_quantile (or custom with num_class == len(quantile_alpha))");
+      }
+    } else if (metric_is_dist) {
+      if (!(objective == std::string("custom") && num_class_check == dist_num_params)) {
+        Log::Fatal("%s metric requires objective=distributional (or custom with num_class=%d for dist_family=%s)",
+                   metric_type.c_str(), dist_num_params, dist_family.c_str());
       }
     } else if ((objective_type_multiclass && !metric_type_multiclass)
                || (!objective_type_multiclass && metric_type_multiclass)) {
@@ -658,7 +734,7 @@ void Config::CheckParamConflict(const std::unordered_map<std::string, std::strin
   const auto is_vector_leaf_multi_obj = [](const std::string& obj) {
     return obj == std::string("multi_regression") || obj == std::string("multi_quantile") ||
            obj == std::string("multiclass") || obj == std::string("multiclassova") ||
-           obj == std::string("multi_label");
+           obj == std::string("multi_label") || obj == std::string("distributional");
   };
 
   if (tree_mode == std::string("vector_leaf") && task == TaskType::kTrain) {
@@ -666,7 +742,7 @@ void Config::CheckParamConflict(const std::unordered_map<std::string, std::strin
     if (!multi_target && (objective != std::string("regression") || num_class != 1)) {
       Log::Fatal(
           "tree_mode=vector_leaf training supports objective=multi_regression, multi_quantile, "
-          "multiclass, multiclassova, or multi_label with num_class>1 (vector-leaf multi-target) "
+          "multiclass, multiclassova, multi_label, or distributional with num_class>1 (vector-leaf multi-target) "
           "or objective=regression with num_class=1 (the T=1 plumbing milestone). Use tree_mode=scalar "
           "for the round-robin baseline.");
     }
@@ -1502,7 +1578,8 @@ void Config::CheckParamConflict(const std::unordered_map<std::string, std::strin
       }
       if (num_class > 1 || objective == std::string("multiclass") || objective == std::string("multiclassova") ||
           objective == std::string("multi_label") || objective == std::string("multi_regression") ||
-          objective == std::string("multi_quantile") || objective == std::string("rmse_with_uncertainty")) {
+          objective == std::string("multi_quantile") || objective == std::string("rmse_with_uncertainty") ||
+          objective == std::string("distributional")) {
         Log::Fatal("metric=%s is only supported for single-output binary classification (got objective=%s, num_class=%d).",
                    m.c_str(), objective.c_str(), num_class);
       }
@@ -1517,7 +1594,8 @@ void Config::CheckParamConflict(const std::unordered_map<std::string, std::strin
     }
     if (num_class > 1 || objective == std::string("multiclass") || objective == std::string("multiclassova") ||
         objective == std::string("multi_label") || objective == std::string("multi_regression") ||
-        objective == std::string("multi_quantile") || objective == std::string("rmse_with_uncertainty")) {
+        objective == std::string("multi_quantile") || objective == std::string("rmse_with_uncertainty") ||
+        objective == std::string("distributional")) {
       Log::Fatal("pgbm_leaf_variance=true is only supported for single-output objectives (got objective=%s, num_class=%d).",
                  objective.c_str(), num_class);
     }
@@ -1585,6 +1663,11 @@ void Config::CheckMultiGPUBoostingSupport() const {
     if (objective == std::string("multi_quantile")) {
       Log::Fatal("Multi-GPU training (num_gpu=%d > 1) is not supported with objective=multi_quantile "
                  "(per-leaf quantile renewal requires single-GPU); set num_gpu=1.",
+                 num_gpu);
+    }
+    if (objective == std::string("distributional")) {
+      Log::Fatal("Multi-GPU training (num_gpu=%d > 1) is not supported with objective=distributional "
+                 "(requires single-GPU); set num_gpu=1.",
                  num_gpu);
     }
   }

@@ -180,6 +180,10 @@ const std::unordered_map<std::string, std::string>& Config::alias_table() {
   {"fairness_decision_threshold", "fairness_threshold"},
   {"fairness_tolerance", "fairness_slack"},
   {"quantile_alphas", "quantile_alpha"},
+  {"distribution", "dist_family"},
+  {"dist_type", "dist_family"},
+  {"scoring_rule", "dist_scoring_rule"},
+  {"natural_gradient", "dist_natural_gradient"},
   {"metrics", "metric"},
   {"metric_types", "metric"},
   {"output_freq", "metric_freq"},
@@ -381,6 +385,9 @@ const std::unordered_set<std::string>& Config::parameter_set() {
   "tweedie_variance_power",
   "aft_loss_distribution",
   "aft_loss_distribution_scale",
+  "dist_family",
+  "dist_scoring_rule",
+  "dist_natural_gradient",
   "lambdarank_truncation_level",
   "lambdarank_norm",
   "label_gain",
@@ -852,6 +859,12 @@ void Config::GetMembersFromString(const std::unordered_map<std::string, std::str
   GetDouble(params, "aft_loss_distribution_scale", &aft_loss_distribution_scale);
   CHECK_GT(aft_loss_distribution_scale, 0.0);
 
+  GetString(params, "dist_family", &dist_family);
+
+  GetString(params, "dist_scoring_rule", &dist_scoring_rule);
+
+  GetBool(params, "dist_natural_gradient", &dist_natural_gradient);
+
   GetInt(params, "lambdarank_truncation_level", &lambdarank_truncation_level);
   CHECK_GT(lambdarank_truncation_level, 0);
 
@@ -1074,6 +1087,9 @@ std::string Config::SaveMembersToString() const {
   str_buf << "[tweedie_variance_power: " << tweedie_variance_power << "]\n";
   str_buf << "[aft_loss_distribution: " << aft_loss_distribution << "]\n";
   str_buf << "[aft_loss_distribution_scale: " << aft_loss_distribution_scale << "]\n";
+  str_buf << "[dist_family: " << dist_family << "]\n";
+  str_buf << "[dist_scoring_rule: " << dist_scoring_rule << "]\n";
+  str_buf << "[dist_natural_gradient: " << dist_natural_gradient << "]\n";
   str_buf << "[lambdarank_truncation_level: " << lambdarank_truncation_level << "]\n";
   str_buf << "[lambdarank_norm: " << lambdarank_norm << "]\n";
   str_buf << "[label_gain: " << Common::Join(label_gain, ",") << "]\n";
@@ -1278,6 +1294,9 @@ const std::unordered_map<std::string, std::vector<std::string>>& Config::paramet
     {"tweedie_variance_power", {}},
     {"aft_loss_distribution", {}},
     {"aft_loss_distribution_scale", {}},
+    {"dist_family", {"distribution", "dist_type"}},
+    {"dist_scoring_rule", {"scoring_rule"}},
+    {"dist_natural_gradient", {"natural_gradient"}},
     {"lambdarank_truncation_level", {}},
     {"lambdarank_norm", {}},
     {"label_gain", {}},
@@ -1485,6 +1504,9 @@ const std::unordered_map<std::string, std::string>& Config::ParameterTypes() {
     {"tweedie_variance_power", "double"},
     {"aft_loss_distribution", "string"},
     {"aft_loss_distribution_scale", "double"},
+    {"dist_family", "string"},
+    {"dist_scoring_rule", "string"},
+    {"dist_natural_gradient", "bool"},
     {"lambdarank_truncation_level", "int"},
     {"lambdarank_norm", "bool"},
     {"label_gain", "vector<double>"},

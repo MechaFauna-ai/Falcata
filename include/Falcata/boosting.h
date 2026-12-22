@@ -551,16 +551,19 @@ class FALCATA_EXPORT Boosting {
       kMeanVariance = 7,   // 2-output [mu, log_std] -> [mu, exp(2 * clamp(log_std))]
       kSortQuantiles = 8,  // row-wise ascending sort for non-crossing multi-quantile outputs
       kHostOnly = 9,       // unsupported on device: fall back to host ConvertRawToPrediction
+      kDistributional = 10,  // multi-parameter distributional output transform (param encodes DistFamily)
     };
     Kind kind = kHostOnly;
     double param = 1.0;
     int average_divisor = 0;
     bool is_noop() const { return kind == kNone && average_divisor <= 1; }
     bool is_rowwise() const {
-      return kind == kSoftmax || kind == kNormalize || kind == kMeanVariance || kind == kSortQuantiles;
+      return kind == kSoftmax || kind == kNormalize || kind == kMeanVariance || kind == kSortQuantiles ||
+             kind == kDistributional;
     }
     bool uses_transcendental() const {
-      return kind == kSigmoid || kind == kSoftmax || kind == kExp || kind == kSoftplus || kind == kMeanVariance;
+      return kind == kSigmoid || kind == kSoftmax || kind == kExp || kind == kSoftplus || kind == kMeanVariance ||
+             kind == kDistributional;
     }
   };
 

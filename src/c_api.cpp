@@ -397,6 +397,10 @@ void Booster::ResetConfig(const char* parameters) {
         reset_config.pgbm_leaf_variance != config_.pgbm_leaf_variance) {
       Log::Fatal("Cannot change pgbm_leaf_variance after training has started; construct a new Booster instead.");
     }
+    if (reset_config.num_class != config_.num_class) {
+      Log::Fatal("Cannot change num_class (%d -> %d) via ResetConfig; construct a new Booster instead.",
+                 config_.num_class, reset_config.num_class);
+    }
   }
 
   // a failed reset keeps the previous parameters: without this, the rejected keys stayed in
@@ -426,10 +430,14 @@ void Booster::ResetConfig(const char* parameters) {
         "fair_c", "poisson_max_delta_step", "tweedie_variance_power",
         "lambdarank_truncation_level", "lambdarank_norm", "label_gain", "lambdarank_position_bias_regularization",
         "query_softmax_beta", "yetirank_permutations", "yetirank_decay",
-        "aft_loss_distribution", "aft_loss_distribution_scale"};
+        "aft_loss_distribution", "aft_loss_distribution_scale",
+        "dist_family", "distribution", "dist_type",
+        "dist_scoring_rule", "scoring_rule",
+        "dist_natural_gradient", "natural_gradient"};
     static const char* const kMetricParameters[] = {
         "eval_at", "multi_error_top_k", "auc_mu_weights",
-        "fairness_threshold", "fairness_decision_threshold"};
+        "fairness_threshold", "fairness_decision_threshold",
+        "dist_family", "distribution", "dist_type"};
     // a model-loaded booster has no objective or metrics to rebuild: its parameter resets only update config_
     const bool rebuild_objective =
         param.count("objective") > 0 || (train_data_ != nullptr && ResetsAnyOf(param, kObjectiveParameters));

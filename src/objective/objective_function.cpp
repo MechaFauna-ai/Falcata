@@ -17,6 +17,7 @@
 #include "multiclass_objective.hpp"
 #include "rank_objective.hpp"
 #include "regression_objective.hpp"
+#include "distributional_objective.hpp"
 #include "rmse_with_uncertainty_objective.hpp"
 #include "survival_objective.hpp"
 #include "xentropy_objective.hpp"
@@ -29,6 +30,7 @@
 #include "cuda/cuda_multiclass_objective.hpp"
 #include "cuda/cuda_rank_objective.hpp"
 #include "cuda/cuda_regression_objective.hpp"
+#include "cuda/cuda_distributional_objective.hpp"
 #include "cuda/cuda_rmse_with_uncertainty_objective.hpp"
 #include "cuda/cuda_survival_objective.hpp"
 
@@ -86,6 +88,8 @@ ObjectiveFunction* ObjectiveFunction::CreateObjectiveFunctionCUDA(const std::str
     return new CUDASurvivalCoxLoss(config);
   } else if (type == std::string("rmse_with_uncertainty")) {
     return new CUDARMSEWithUncertaintyLoss(config);
+  } else if (type == std::string("distributional")) {
+    return new CUDADistributionalLoss(config);
   } else if (type == std::string("custom")) {
     Log::Warning("Using customized objective with cuda. This requires copying gradients from CPU to GPU, which can be slow.");
     return nullptr;
@@ -100,7 +104,7 @@ bool ObjectiveFunction::HasCUDAObjective(const std::string& type) {
   for (const char* cuda_type : {"regression", "regression_l1", "quantile", "multi_quantile", "huber", "fair", "poisson", "binary", "fairgbm",
                                 "lambdarank", "rank_xendcg", "query_softmax", "yetirank", "multi_regression", "multiclass", "multiclassova", "multi_label",
                                 "cross_entropy", "cross_entropy_lambda", "mape", "gamma", "tweedie",
-                                "survival_aft", "survival_cox", "rmse_with_uncertainty"}) {
+                                "survival_aft", "survival_cox", "rmse_with_uncertainty", "distributional"}) {
     if (type == std::string(cuda_type)) {
       return true;
     }
@@ -200,6 +204,8 @@ ObjectiveFunction* ObjectiveFunction::CreateObjectiveFunction(const std::string&
       return new SurvivalCoxLoss(config);
     } else if (type == std::string("rmse_with_uncertainty")) {
       return new RMSEWithUncertaintyLoss(config);
+    } else if (type == std::string("distributional")) {
+      return new DistributionalLoss(config);
     } else if (type == std::string("custom")) {
       return nullptr;
     }
@@ -266,6 +272,8 @@ ObjectiveFunction* ObjectiveFunction::CreateObjectiveFunction(const std::string&
     return new SurvivalCoxLoss(strs);
   } else if (type == std::string("rmse_with_uncertainty")) {
     return new RMSEWithUncertaintyLoss(strs);
+  } else if (type == std::string("distributional")) {
+    return new DistributionalLoss(strs);
   } else if (type == std::string("custom")) {
     return nullptr;
   }

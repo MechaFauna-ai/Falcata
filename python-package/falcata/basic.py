@@ -8693,6 +8693,200 @@ class Booster:
         )
         return float(out_corr.value), float(out_nll.value)
 
+    @staticmethod
+    def _student_t_ppf(p: float, df: float) -> float:
+        """Inverse Student-t CDF for p in (0.5, 1.0) and df > 2 (Hill / Cornish-Fisher + Newton, |err| < 1e-8)."""
+        if df >= 1e5:
+            return Booster._pgbm_norm_ppf(p)
+        z = Booster._pgbm_norm_ppf(p)
+        z2 = z * z
+        g1 = (z * (z2 + 1.0)) / 4.0
+        g2 = (z * (5.0 * z2 * z2 + 16.0 * z2 + 3.0)) / 96.0
+        g3 = (z * (3.0 * z2**3 + 19.0 * z2 * z2 + 17.0 * z2 - 15.0)) / 384.0
+        g4 = (z * (79.0 * z2**4 + 776.0 * z2**3 + 1482.0 * z2 * z2 - 1920.0 * z2 - 945.0)) / 92160.0
+        inv_df = 1.0 / df
+        t_est = z + inv_df * (g1 + inv_df * (g2 + inv_df * (g3 + inv_df * g4)))
+        if df >= 15.0:
+            return float(t_est)
+        # Refine via Newton using regularized incomplete beta I_x(df/2, 1/2) for moderate/small df.
+        target = 2.0 * (1.0 - p)  # two-sided tail probability = I_{df/(df+t^2)}(df/2, 1/2)
+        t_val = max(float(t_est), 1e-6)
+        a = 0.5 * df
+        b = 0.5
+        log_beta = math.lgamma(a) + math.lgamma(b) - math.lgamma(a + b)
+        log_pdf_const = math.lgamma(0.5 * (df + 1.0)) - math.lgamma(0.5 * df) - 0.5 * math.log(df * math.pi)
+
+        def _reg_inc_beta(x: float) -> float:
+            if x <= 0.0:
+                return 0.0
+            if x >= 1.0:
+                return 1.0
+            bt = math.exp(a * math.log(x) + b * math.log(1.0 - x) - log_beta)
+            # Lentz continued fraction
+            use_sym = x > (a + 1.0) / (a + b + 2.0)
+            aa, bb, xx = (b, a, 1.0 - x) if use_sym else (a, b, x)
+            qab = aa + bb
+            qap = aa + 1.0
+            qam = aa - 1.0
+            c = 1.0
+            d = 1.0 - qab * xx / qap
+            if abs(d) < 1e-30:
+                d = 1e-30
+            d = 1.0 / d
+            h = d
+            for m in range(1, 200):
+                m2 = 2 * m
+                aa_m = m * (bb - m) * xx / ((qam + m2) * (aa + m2))
+                d = 1.0 + aa_m * d
+                if abs(d) < 1e-30:
+                    d = 1e-30
+                c = 1.0 + aa_m / c
+                if abs(c) < 1e-30:
+                    c = 1e-30
+                d = 1.0 / d
+                h *= d * c
+                aa_m = -(aa + m) * (qab + m) * xx / ((aa + m2) * (qap + m2))
+                d = 1.0 + aa_m * d
+                if abs(d) < 1e-30:
+                    d = 1e-30
+                c = 1.0 + aa_m / c
+                if abs(c) < 1e-30:
+                    c = 1e-30
+                d = 1.0 / d
+                delta = d * c
+                h *= delta
+                if abs(delta - 1.0) < 1e-12:
+                    break
+            res = bt * h / aa
+            return (1.0 - res) if use_sym else res
+
+        for _ in range(12):
+            x_val = df / (df + t_val * t_val)
+            tail = _reg_inc_beta(x_val)
+            err = tail - target
+            if abs(err) < 1e-11:
+                break
+            pdf = math.exp(log_pdf_const - 0.5 * (df + 1.0) * math.log1p((t_val * t_val) / df))
+            dtail_dt = -2.0 * pdf
+            if abs(dtail_dt) < 1e-30:
+                break
+            step = err / dtail_dt
+            t_next = t_val - step
+            t_val = 0.5 * t_val if t_next <= 0.0 else t_next
+        return float(t_val)
+
+    def _infer_dist_family(self) -> Optional[str]:
+        if isinstance(self.params, dict):
+            for key in ("dist_family", "distribution", "dist_type"):
+                val = self.params.get(key)
+                if isinstance(val, str) and val.strip():
+                    return val.strip().lower()
+        header = self.model_to_string(num_iteration=0)
+        for line in header.splitlines():
+            if line.startswith("objective=distributional"):
+                for tok in line.split()[1:]:
+                    if tok.startswith("family:"):
+                        return tok.split(":", 1)[1].strip().lower()
+                return "normal"
+        return None
+
+    def predict_dist_interval(
+        self,
+        data: _FALCATA_PredictDataType,
+        *,
+        alpha: float = 0.1,
+        family: Optional[str] = None,
+        start_iteration: int = 0,
+        num_iteration: Optional[int] = None,
+        validate_features: bool = False,
+        device: Optional[str] = None,
+        **kwargs: Any,
+    ) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """Predict exact ``(1 - alpha)`` central quantile intervals for a distributional Booster.
+
+        Supports ``normal``, ``laplace``, ``lognormal``, and ``student_t`` families
+        (trained with ``objective="distributional"``) with zero SciPy dependency.
+
+        Parameters
+        ----------
+        data : numpy.ndarray, pandas.DataFrame, or scipy.sparse matrix
+            2D feature matrix to predict.
+        alpha : float, optional (default=0.1)
+            Miscoverage level strictly in ``(0, 1)`` (e.g. ``0.1`` for 90% intervals).
+        family : str or None, optional (default=None)
+            Distribution family override; if None, inferred from the Booster's stored objective.
+        start_iteration : int, optional (default=0)
+            Start index of iteration to predict.
+        num_iteration : int or None, optional (default=None)
+            Number of iterations to predict.
+        validate_features : bool, optional (default=False)
+            If True and ``data`` is a pandas DataFrame, verify feature names match training.
+        device : str or None, optional (default=None)
+            ``"cpu"``, ``"cuda"``/``"gpu"``, or ``None``.
+        **kwargs
+            Additional arguments forwarded to :meth:`predict`.
+
+        Returns
+        -------
+        point : numpy.ndarray of shape (nrow,)
+            Point prediction (location for normal/laplace/student_t; median ``exp(loc)`` for lognormal).
+        lower : numpy.ndarray of shape (nrow,)
+            Lower ``alpha / 2`` quantile bound.
+        upper : numpy.ndarray of shape (nrow,)
+            Upper ``1 - alpha / 2`` quantile bound.
+        """
+        alpha_f = float(alpha)
+        if not math.isfinite(alpha_f) or not (0.0 < alpha_f < 1.0):
+            raise ValueError(f"alpha must be finite and strictly in (0, 1), got {alpha!r}")
+        fam = family.strip().lower() if family is not None else self._infer_dist_family()
+        if fam in ("gaussian",):
+            fam = "normal"
+        elif fam in ("studentt", "t"):
+            fam = "student_t"
+        elif fam in ("log_normal",):
+            fam = "lognormal"
+        if fam not in ("normal", "laplace", "lognormal", "student_t"):
+            raise ValueError(f"predict_dist_interval supports normal, laplace, lognormal, and student_t (got {fam!r}).")
+        preds = np.asarray(
+            self.predict(
+                data,
+                start_iteration=start_iteration,
+                num_iteration=num_iteration,
+                raw_score=False,
+                validate_features=validate_features,
+                device=device,
+                **kwargs,
+            ),
+            dtype=np.float64,
+        )
+        if preds.ndim != 2:
+            raise ValueError(f"Expected 2D distributional parameter array, got shape {preds.shape}")
+        p_hi = 1.0 - 0.5 * alpha_f
+        if fam == "normal":
+            z = self._pgbm_norm_ppf(p_hi)
+            loc = preds[:, 0]
+            half = z * preds[:, 1]
+            return loc, loc - half, loc + half
+        if fam == "laplace":
+            q = -math.log(alpha_f)
+            loc = preds[:, 0]
+            half = q * preds[:, 1]
+            return loc, loc - half, loc + half
+        if fam == "lognormal":
+            z = self._pgbm_norm_ppf(p_hi)
+            mu = preds[:, 0]
+            sigma = preds[:, 1]
+            return np.exp(mu), np.exp(mu - z * sigma), np.exp(mu + z * sigma)
+        # student_t: [loc, scale, df]
+        if preds.shape[1] != 3:
+            raise ValueError(f"student_t expects 3 output columns [loc, scale, df], got {preds.shape[1]}")
+        loc = preds[:, 0]
+        scale = preds[:, 1]
+        dfs = preds[:, 2]
+        q_t = np.array([self._student_t_ppf(p_hi, float(d)) for d in dfs], dtype=np.float64)
+        half = q_t * scale
+        return loc, loc - half, loc + half
+
     def refit(
         self,
         data: _FALCATA_TrainDataType,
