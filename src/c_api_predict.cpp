@@ -2871,7 +2871,7 @@ void Booster::CalibratePGBM(const void* data, int data_type, int32_t nrow, int32
 
         eval_nll = [&](double rho) -> double {
           double nll_sum = 0.0;
-          #pragma omp parallel for num_threads(n_threads) schedule(static) reduction(+:nll_sum)
+          #pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(static) reduction(+:nll_sum)
           for (int32_t i = 0; i < nrow; ++i) {
             const int32_t* row_l = leaf_indices.data() + static_cast<size_t>(i) * static_cast<size_t>(num_trees);
             double mu = mu_raw[static_cast<size_t>(i)];
@@ -2915,7 +2915,7 @@ void Booster::CalibratePGBM(const void* data, int data_type, int32_t nrow, int32
 #endif  // USE_CUDA
           } else {
             OMP_INIT_EX();
-            #pragma omp parallel num_threads(n_threads)
+            #pragma omp parallel num_threads(OMP_NUM_THREADS())
             {
               std::vector<double> row_buf(static_cast<size_t>(std::max(num_feature, ncol)), 0.0);
               #pragma omp for schedule(static)
@@ -2946,7 +2946,7 @@ void Booster::CalibratePGBM(const void* data, int data_type, int32_t nrow, int32
             OMP_THROW_EX();
           }
           double nll_sum = 0.0;
-          #pragma omp parallel for num_threads(n_threads) schedule(static) reduction(+:nll_sum)
+          #pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(static) reduction(+:nll_sum)
           for (int32_t i = 0; i < nrow; ++i) {
             const double mu = fallback_preds[static_cast<size_t>(i) * 2];
             const double v_eff = std::max(fallback_preds[static_cast<size_t>(i) * 2 + 1], kVarFloor);
