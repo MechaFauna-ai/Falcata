@@ -96,15 +96,16 @@ void BuildBasisForFeature(const std::vector<int>& ancestors,
 }  // namespace
 
 void PiecewiseLinearTreeCPU::EnsureFeatureStats(const Dataset* train_data) {
-  if (cached_ds_ == train_data && cached_version_ == train_data->field_version() &&
-      static_cast<int>(feat_mean_.size()) == train_data->num_features()) {
-    return;
-  }
   const int n_feats = train_data->num_features();
   const data_size_t n_rows = train_data->num_data();
+  if (cached_ds_ == train_data && cached_version_ == train_data->field_version() &&
+      cached_num_data_ == n_rows && cached_num_features_ == n_feats &&
+      static_cast<int>(feat_mean_.size()) == n_feats) {
+    return;
+  }
   feat_mean_.assign(static_cast<size_t>(n_feats), 0.0);
   feat_inv_std_.assign(static_cast<size_t>(n_feats), 1.0);
-  feat_bins_.assign(static_cast<size_t>(n_feats), std::vector<uint32_t>());
+  feat_bins_.assign(static_cast<size_t>(n_feats), CompactBinCol{});
 
   const int n_threads = OMP_NUM_THREADS();
   (void)n_threads;
@@ -151,9 +152,25 @@ void PiecewiseLinearTreeCPU::EnsureFeatureStats(const Dataset* train_data) {
       std::unique_ptr<BinIterator> iter(train_data->FeatureIterator(f));
       if (iter != nullptr) {
         auto& col = feat_bins_[static_cast<size_t>(f)];
-        col.resize(static_cast<size_t>(n_rows));
-        for (data_size_t i = 0; i < n_rows; ++i) {
-          col[static_cast<size_t>(i)] = iter->Get(i);
+        const int nb = bm->num_bin();
+        if (nb <= 256) {
+          col.width = 1;
+          col.b8.resize(static_cast<size_t>(n_rows));
+          for (data_size_t i = 0; i < n_rows; ++i) {
+            col.b8[static_cast<size_t>(i)] = static_cast<uint8_t>(iter->Get(i));
+          }
+        } else if (nb <= 65536) {
+          col.width = 2;
+          col.b16.resize(static_cast<size_t>(n_rows));
+          for (data_size_t i = 0; i < n_rows; ++i) {
+            col.b16[static_cast<size_t>(i)] = static_cast<uint16_t>(iter->Get(i));
+          }
+        } else {
+          col.width = 4;
+          col.b32.resize(static_cast<size_t>(n_rows));
+          for (data_size_t i = 0; i < n_rows; ++i) {
+            col.b32[static_cast<size_t>(i)] = iter->Get(i);
+          }
         }
       }
     }
@@ -161,6 +178,8 @@ void PiecewiseLinearTreeCPU::EnsureFeatureStats(const Dataset* train_data) {
 
   cached_ds_ = train_data;
   cached_version_ = train_data->field_version();
+  cached_num_data_ = n_rows;
+  cached_num_features_ = n_feats;
 }
 
 void PiecewiseLinearTreeCPU::Train(const Dataset* train_data,
@@ -184,8 +203,10 @@ void PiecewiseLinearTreeCPU::Train(const Dataset* train_data,
   const double min_hess = config->min_sum_hessian_in_leaf;
   const double linear_lambda = config->linear_lambda;
   const double lambda_l2 = config->lambda_l2;
+  const double max_delta_step = config->max_delta_step;
   const double min_gain = config->min_gain_to_split;
   const double cat_smooth = config->cat_smooth;
+  const int max_cat_threshold = std::max(1, config->max_cat_threshold);
 
   // Build active by-tree feature list.
   const auto& bytree_mask = col_sampler->is_feature_used_bytree();
@@ -223,7 +244,7 @@ void PiecewiseLinearTreeCPU::Train(const Dataset* train_data,
     leaves[0].sum_g = rg;
     leaves[0].sum_h = rh;
     leaves[0].parent_score = PLConstantLeafScore(rg, rh, lambda_l2);
-    tree->AsConstantTree(PLConstantLeafOutput(rg, rh, lambda_l2), root_cnt);
+    tree->AsConstantTree(PLConstantLeafOutput(rg, rh, lambda_l2, max_delta_step), root_cnt);
     tree->SetIsLinear(true);
   }
 
@@ -236,7 +257,7 @@ void PiecewiseLinearTreeCPU::Train(const Dataset* train_data,
     st.best_cat = CPUCatSplitPayload{};
     data_size_t leaf_cnt = 0;
     const data_size_t* leaf_rows = data_partition->GetIndexOnLeaf(leaf_id, &leaf_cnt);
-    if (leaf_cnt < 2 * min_data) return;
+    if (static_cast<int64_t>(leaf_cnt) < 2LL * static_cast<int64_t>(min_data)) return;
     if (max_depth > 0 && st.depth >= max_depth) return;
     if (st.sum_h < 2.0 * min_hess) return;
 
@@ -266,10 +287,13 @@ void PiecewiseLinearTreeCPU::Train(const Dataset* train_data,
       const BinMapper* bm = train_data->FeatureBinMapper(f);
       const bool is_cat = (bm->bin_type() == BinType::CategoricalBin);
       const int num_bins = bm->num_bin();
-      const uint32_t* bins_col = feat_bins_[static_cast<size_t>(f)].data();
+      const auto& bins_col = feat_bins_[static_cast<size_t>(f)];
 
       std::vector<int> basis;
       BuildBasisForFeature(st.ancestors, f, !is_cat, max_basis, &basis);
+      const bool evicted_ancestor =
+          (!is_cat && static_cast<int>(st.ancestors.size()) >= max_basis &&
+           std::find(st.ancestors.end() - max_basis, st.ancestors.end(), f) == st.ancestors.end());
       const int dim = static_cast<int>(basis.size()) + 1;
       const int stride = PLStrideForDim(dim);
 
@@ -290,7 +314,7 @@ void PiecewiseLinearTreeCPU::Train(const Dataset* train_data,
 
       for (data_size_t k = 0; k < leaf_cnt; ++k) {
         const data_size_t row = leaf_rows[k];
-        const uint32_t b = bins_col[row];
+        const uint32_t b = bins_col.Get(row);
         if (b >= static_cast<uint32_t>(num_bins)) continue;
         bool fin = true;
         for (int r = 0; r < dim - 1; ++r) {
@@ -311,6 +335,14 @@ void PiecewiseLinearTreeCPU::Train(const Dataset* train_data,
         AddStats(stride, total_stats, bin_hist.data() + static_cast<size_t>(b) * static_cast<size_t>(stride));
       }
 
+      // When candidate adds a new feature to a full basis (evicting the oldest ancestor),
+      // compare sc_l + sc_r against the nested parent score on the kept ancestors so gains
+      // stay well-posed and non-negative.
+      const double eff_parent_score =
+          evicted_ancestor
+              ? PLComputeSubBasisParentScore(dim, total_stats, b_inv_std, linear_lambda, lambda_l2)
+              : st.parent_score;
+
       PLSplitCandidate best_f;
       best_f.inner_feature = f;
       best_f.is_categorical = is_cat ? 1u : 0u;
@@ -323,7 +355,8 @@ void PiecewiseLinearTreeCPU::Train(const Dataset* train_data,
         } else if (mtype == MissingType::Zero) {
           missing_bin = static_cast<int>(bm->GetDefaultBin());
         }
-        const int max_thresh = (mtype == MissingType::NaN) ? (num_bins - 2) : (num_bins - 1);
+        // Include b = num_bins - 2 for MissingType::NaN so "all finite left, NaN right" is evaluated.
+        const int max_thresh = num_bins - 1;
         const bool has_missing =
             (missing_bin >= 0 && missing_bin < num_bins &&
              bin_hist[static_cast<size_t>(missing_bin) * static_cast<size_t>(stride)] > 0.5);
@@ -352,15 +385,15 @@ void PiecewiseLinearTreeCPU::Train(const Dataset* train_data,
             SubStats(stride, right_stats, total_stats, left_stats);
             const double sc_l = PLComputeLeafScore(dim, left_stats, b_inv_std, linear_lambda, lambda_l2);
             const double sc_r = PLComputeLeafScore(dim, right_stats, b_inv_std, linear_lambda, lambda_l2);
-            const double gain = sc_l + sc_r - st.parent_score;
+            const double gain = sc_l + sc_r - eff_parent_score;
             if (gain > best_f.gain && gain > min_gain) {
               best_f.gain = gain;
               best_f.left_g = left_stats[1];
               best_f.left_h = lh;
               best_f.right_g = right_stats[1];
               best_f.right_h = rh;
-              best_f.left_out = PLConstantLeafOutput(best_f.left_g, lh, lambda_l2);
-              best_f.right_out = PLConstantLeafOutput(best_f.right_g, rh, lambda_l2);
+              best_f.left_out = PLConstantLeafOutput(best_f.left_g, lh, lambda_l2, max_delta_step);
+              best_f.right_out = PLConstantLeafOutput(best_f.right_g, rh, lambda_l2, max_delta_step);
               best_f.left_score = sc_l;
               best_f.right_score = sc_r;
               best_f.left_cnt = lc;
@@ -372,53 +405,62 @@ void PiecewiseLinearTreeCPU::Train(const Dataset* train_data,
           }
         }
       } else {
-        // Categorical split: sort non-empty bins by Fisher score all_g / (all_h + cat_smooth).
+        // Categorical split: exclude bin 0 (reserved for NaN/negative/unseen/OOV, BinToValue(0) == -1)
+        // so bin 0 always routes right in both training and raw prediction, matching LightGBM semantics.
+        const bool has_bin0 = (bin_hist[0] > 0.5);
         std::vector<std::pair<double, uint32_t>> cat_order;
-        cat_order.reserve(static_cast<size_t>(num_bins));
-        for (int b = 0; b < num_bins; ++b) {
+        cat_order.reserve(static_cast<size_t>(std::max(0, num_bins - 1)));
+        for (int b = 1; b < num_bins; ++b) {
           const double* bs = bin_hist.data() + static_cast<size_t>(b) * static_cast<size_t>(stride);
           if (bs[0] > 0.5) {
             const double key = bs[1] / (bs[2] + cat_smooth);
             cat_order.emplace_back(key, static_cast<uint32_t>(b));
           }
         }
-        if (cat_order.size() >= 2) {
+        const int n_valid = static_cast<int>(cat_order.size());
+        const int max_k = has_bin0 ? std::min(n_valid, max_cat_threshold)
+                                   : std::min(std::max(0, n_valid - 1), max_cat_threshold);
+        if (max_k >= 1) {
           std::stable_sort(cat_order.begin(), cat_order.end(),
                            [](const std::pair<double, uint32_t>& a, const std::pair<double, uint32_t>& b) {
                              return a.first < b.first;
                            });
-          double left_stats[kPLMaxStats];
-          double right_stats[kPLMaxStats];
-          std::fill(left_stats, left_stats + stride, 0.0);
-          for (size_t k = 0; k + 1 < cat_order.size(); ++k) {
-            const uint32_t b = cat_order[k].second;
-            AddStats(stride, left_stats,
-                     bin_hist.data() + static_cast<size_t>(b) * static_cast<size_t>(stride));
-            const int32_t lc = static_cast<int32_t>(left_stats[0] + 0.5);
-            const int32_t rc = static_cast<int32_t>(total_stats[0] + 0.5) - lc;
-            if (lc < min_data || rc < min_data) continue;
-            const double lh = left_stats[2];
-            const double rh = total_stats[2] - lh;
-            if (lh < min_hess || rh < min_hess) continue;
-            SubStats(stride, right_stats, total_stats, left_stats);
-            const double sc_l = PLComputeLeafScore(dim, left_stats, b_inv_std, linear_lambda, lambda_l2);
-            const double sc_r = PLComputeLeafScore(dim, right_stats, b_inv_std, linear_lambda, lambda_l2);
-            const double gain = sc_l + sc_r - st.parent_score;
-            if (gain > best_f.gain && gain > min_gain) {
-              best_f.gain = gain;
-              best_f.left_g = left_stats[1];
-              best_f.left_h = lh;
-              best_f.right_g = right_stats[1];
-              best_f.right_h = rh;
-              best_f.left_out = PLConstantLeafOutput(best_f.left_g, lh, lambda_l2);
-              best_f.right_out = PLConstantLeafOutput(best_f.right_g, rh, lambda_l2);
-              best_f.left_score = sc_l;
-              best_f.right_score = sc_r;
-              best_f.left_cnt = lc;
-              best_f.right_cnt = rc;
-              best_f.cat_num_left = static_cast<int32_t>(k + 1);
-              best_f.default_left = 0u;
-              best_f.valid = 1u;
+          for (int dir = 0; dir < 2; ++dir) {
+            double left_stats[kPLMaxStats];
+            double right_stats[kPLMaxStats];
+            std::fill(left_stats, left_stats + stride, 0.0);
+            for (int k = 0; k < max_k; ++k) {
+              const uint32_t b = (dir == 0) ? cat_order[static_cast<size_t>(k)].second
+                                            : cat_order[static_cast<size_t>(n_valid - 1 - k)].second;
+              AddStats(stride, left_stats,
+                       bin_hist.data() + static_cast<size_t>(b) * static_cast<size_t>(stride));
+              const int32_t lc = static_cast<int32_t>(left_stats[0] + 0.5);
+              const int32_t rc = static_cast<int32_t>(total_stats[0] + 0.5) - lc;
+              if (lc < min_data || rc < min_data) continue;
+              const double lh = left_stats[2];
+              const double rh = total_stats[2] - lh;
+              if (lh < min_hess || rh < min_hess) continue;
+              SubStats(stride, right_stats, total_stats, left_stats);
+              const double sc_l = PLComputeLeafScore(dim, left_stats, b_inv_std, linear_lambda, lambda_l2);
+              const double sc_r = PLComputeLeafScore(dim, right_stats, b_inv_std, linear_lambda, lambda_l2);
+              const double gain = sc_l + sc_r - eff_parent_score;
+              if (gain > best_f.gain && gain > min_gain) {
+                best_f.gain = gain;
+                best_f.left_g = left_stats[1];
+                best_f.left_h = lh;
+                best_f.right_g = right_stats[1];
+                best_f.right_h = rh;
+                best_f.left_out = PLConstantLeafOutput(best_f.left_g, lh, lambda_l2, max_delta_step);
+                best_f.right_out = PLConstantLeafOutput(best_f.right_g, rh, lambda_l2, max_delta_step);
+                best_f.left_score = sc_l;
+                best_f.right_score = sc_r;
+                best_f.left_cnt = lc;
+                best_f.right_cnt = rc;
+                best_f.cat_num_left = k + 1;
+                best_f.cat_from_right = static_cast<uint8_t>(dir);
+                best_f.default_left = 0u;
+                best_f.valid = 1u;
+              }
             }
           }
           if (best_f.valid) {
@@ -426,7 +468,10 @@ void PiecewiseLinearTreeCPU::Train(const Dataset* train_data,
             cp.num_left = best_f.cat_num_left;
             cp.sorted_bins.reserve(static_cast<size_t>(best_f.cat_num_left));
             for (int k = 0; k < best_f.cat_num_left; ++k) {
-              cp.sorted_bins.push_back(cat_order[static_cast<size_t>(k)].second);
+              const size_t pos = best_f.cat_from_right
+                                     ? static_cast<size_t>(n_valid - 1 - k)
+                                     : static_cast<size_t>(k);
+              cp.sorted_bins.push_back(cat_order[pos].second);
             }
           }
         }

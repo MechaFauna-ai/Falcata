@@ -80,12 +80,22 @@ class CUDAPiecewiseLinearTreeTrainer {
              std::vector<data_size_t>* out_leaf_counts,
              cudaStream_t stream);
 
+  void InvalidateCache() {
+    cached_ds_ = nullptr;
+    cached_version_ = 0;
+    cached_num_data_ = -1;
+    cached_num_features_ = -1;
+    cached_num_numeric_ = 0;
+  }
+
  private:
   void EnsureFeatureStats(const Dataset* train_data,
                           const std::vector<int>& inner_to_numeric_col);
 
   const Dataset* cached_ds_ = nullptr;
   uint64_t cached_version_ = 0;
+  data_size_t cached_num_data_ = -1;
+  int cached_num_features_ = -1;
   int cached_num_numeric_ = 0;
   std::vector<double> host_num_mean_;
   std::vector<double> host_num_inv_std_;

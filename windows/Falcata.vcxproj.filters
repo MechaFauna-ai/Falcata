@@ -237,6 +237,9 @@
     <ClInclude Include="..\src\treelearner\monotone_constraints.hpp">
       <Filter>src\treelearner</Filter>
     </ClInclude>
+    <ClInclude Include="..\src\treelearner\linear_leaf_solver.h">
+      <Filter>src\treelearner</Filter>
+    </ClInclude>
     <ClInclude Include="..\src\treelearner\linear_tree_learner.h">
       <Filter>src\treelearner</Filter>
     </ClInclude>
@@ -409,6 +412,9 @@
     </ClCompile>
     <ClCompile Include="..\src\io\train_share_states.cpp">
       <Filter>src\io</Filter>
+    </ClCompile>
+    <ClCompile Include="..\src\treelearner\linear_leaf_solver.cpp">
+      <Filter>src\treelearner</Filter>
     </ClCompile>
     <ClCompile Include="..\src\treelearner\linear_tree_learner.cpp">
       <Filter>src\treelearner</Filter>

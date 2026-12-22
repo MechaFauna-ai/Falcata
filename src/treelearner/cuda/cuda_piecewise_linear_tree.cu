@@ -184,7 +184,7 @@ __global__ void PLBuildBinHistChunkKernel(
     const bool is_constant_hessian,
     const int max_stride,
     double* __restrict__ chunk_hist) {
-  __shared__ uint16_t s_bin[CUDAPiecewiseLinearTreeTrainer::kChunkRows];
+  __shared__ uint32_t s_bin[CUDAPiecewiseLinearTreeTrainer::kChunkRows];
   __shared__ data_size_t s_row[CUDAPiecewiseLinearTreeTrainer::kChunkRows];
   __shared__ float s_g[CUDAPiecewiseLinearTreeTrainer::kChunkRows];
   __shared__ float s_h[CUDAPiecewiseLinearTreeTrainer::kChunkRows];
@@ -234,7 +234,7 @@ __global__ void PLBuildBinHistChunkKernel(
   for (int k = tid; k < chunk_n; k += CUDAPiecewiseLinearTreeTrainer::kBlockSize) {
     const data_size_t row = indices[static_cast<int64_t>(leaf_begin) + beg + k];
     s_row[k] = row;
-    s_bin[k] = static_cast<uint16_t>(PLLoadBin(desc, row));
+    s_bin[k] = PLLoadBin(desc, row);
     s_g[k] = gradients[row];
     s_h[k] = is_constant_hessian ? 1.0f : hessians[row];
   }
@@ -249,8 +249,8 @@ __global__ void PLBuildBinHistChunkKernel(
     // eliminating the O(num_bin * chunk_n) empty scan across bins.
     if (tid == 0) {
       for (int k = 0; k < chunk_n; ++k) {
-        const uint16_t b = s_bin[k];
-        if (b < static_cast<uint16_t>(desc.num_bin)) {
+        const uint32_t b = s_bin[k];
+        if (b < static_cast<uint32_t>(desc.num_bin)) {
           s_cnt[b] = static_cast<uint16_t>(s_cnt[b] + 1u);
         }
       }
@@ -261,8 +261,8 @@ __global__ void PLBuildBinHistChunkKernel(
         s_cnt[b] = 0u;
       }
       for (int k = 0; k < chunk_n; ++k) {
-        const uint16_t b = s_bin[k];
-        if (b < static_cast<uint16_t>(desc.num_bin)) {
+        const uint32_t b = s_bin[k];
+        if (b < static_cast<uint32_t>(desc.num_bin)) {
           const uint16_t pos = static_cast<uint16_t>(s_off[b] + s_cnt[b]);
           s_sorted_k[pos] = static_cast<uint16_t>(k);
           s_cnt[b] = static_cast<uint16_t>(s_cnt[b] + 1u);
@@ -287,7 +287,8 @@ __global__ void PLBuildBinHistChunkKernel(
   double z[kPLMaxDim];
   for (int b = tid; b < desc.num_bin; b += CUDAPiecewiseLinearTreeTrainer::kBlockSize) {
     double* out = chunk_hist + (base_slot + static_cast<size_t>(b)) * static_cast<size_t>(max_stride);
-    for (int s = 0; s < stride; ++s) out[s] = 0.0;
+    // Zero full max_stride so multi-wave PLAccumulateWaveKernel never reads uninitialized padding.
+    for (int s = 0; s < max_stride; ++s) out[s] = 0.0;
     if (use_bucket && s_cnt[b] == 0u) continue;
     double* xthx = out + 4;
     double* xtg = xthx + tri;
@@ -296,7 +297,7 @@ __global__ void PLBuildBinHistChunkKernel(
     const int p_end = use_bucket ? static_cast<int>(s_off[b] + s_cnt[b]) : chunk_n;
     for (int p = p_beg; p < p_end; ++p) {
       const int k = use_bucket ? static_cast<int>(s_sorted_k[p]) : p;
-      if (!use_bucket && static_cast<int>(s_bin[k]) != b) continue;
+      if (!use_bucket && s_bin[k] != static_cast<uint32_t>(b)) continue;
       const data_size_t row = s_row[k];
       const double g = static_cast<double>(s_g[k]);
       const double h = static_cast<double>(s_h[k]);
@@ -377,8 +378,10 @@ __global__ void PLReduceAndScanFeatureKernel(
     const double min_hess,
     const double linear_lambda,
     const double lambda_l2,
+    const double max_delta_step,
     const double min_gain,
     const double cat_smooth,
+    const int max_cat_threshold,
     double* __restrict__ chunk_hist,
     double* __restrict__ feat_hist,
     PLSplitCandidate* __restrict__ out_cands,
@@ -391,6 +394,7 @@ __global__ void PLReduceAndScanFeatureKernel(
   __shared__ int s_best_idx[CUDAPiecewiseLinearTreeTrainer::kBlockSize];
   __shared__ uint8_t s_best_dir[CUDAPiecewiseLinearTreeTrainer::kBlockSize];
   __shared__ int s_n_nonempty;
+  __shared__ double s_eff_parent_score;
 
   const int f_idx = static_cast<int>(blockIdx.x);
   if (f_idx >= num_eval_feats) return;
@@ -399,6 +403,7 @@ __global__ void PLReduceAndScanFeatureKernel(
   const PLFeatureDesc desc = feat_descs[eval_feat_slots[f_idx]];
   int basis_cols[kPLMaxBasisFeatures];
   int basis_len = 0;
+  bool evicted_ancestor = false;
   if (desc.is_categorical == 0u && desc.numeric_col >= 0) {
     bool already_in = false;
     for (int i = 0; i < num_ancestor; ++i) {
@@ -411,6 +416,7 @@ __global__ void PLReduceAndScanFeatureKernel(
       const int start = (num_ancestor > max_basis) ? (num_ancestor - max_basis) : 0;
       for (int i = start; i < num_ancestor; ++i) basis_cols[basis_len++] = ancestor_num_cols[i];
     } else {
+      evicted_ancestor = (num_ancestor >= max_basis);
       const int keep_ancestor = (max_basis > 1) ? (max_basis - 1) : 0;
       const int start = (num_ancestor > keep_ancestor) ? (num_ancestor - keep_ancestor) : 0;
       for (int i = start; i < num_ancestor; ++i) basis_cols[basis_len++] = ancestor_num_cols[i];
@@ -458,15 +464,25 @@ __global__ void PLReduceAndScanFeatureKernel(
   }
   __syncthreads();
 
+  if (tid == 0) {
+    s_eff_parent_score =
+        evicted_ancestor
+            ? PLComputeSubBasisParentScore(dim, s_total, s_inv_std, linear_lambda, lambda_l2)
+            : parent_score;
+  }
+  __syncthreads();
+  const double eff_parent_score = s_eff_parent_score;
+
   double t_best_gain = -1e30;
   double t_best_lscore = 0.0;
   double t_best_rscore = 0.0;
   int t_best_idx = -1;
-  uint8_t t_best_dir = 2u;  // 0 = default_left=1, 1 = default_left=0
+  uint8_t t_best_dir = 2u;  // numerical: 0=default_left=1, 1=default_left=0; cat: 0=from_left, 1=from_right
 
   if (desc.is_categorical == 0u) {
     const int missing_bin = (desc.missing_type != 0u) ? static_cast<int>(desc.missing_bin) : -1;
-    const int max_thresh = (desc.missing_type == 2u) ? (desc.num_bin - 2) : (desc.num_bin - 1);
+    // Include b = num_bin - 2 for MissingType::NaN so "all finite left, NaN right" is evaluated.
+    const int max_thresh = desc.num_bin - 1;
     const bool has_missing =
         (missing_bin >= 0 && missing_bin < desc.num_bin &&
          my_hist[static_cast<size_t>(missing_bin) * static_cast<size_t>(leaf_stride)] > 0.5);
@@ -500,7 +516,7 @@ __global__ void PLReduceAndScanFeatureKernel(
         if (lh < min_hess || rh < min_hess) continue;
         const double sc_l = PLComputeLeafScore(dim, left_ptr, s_inv_std, linear_lambda, lambda_l2);
         const double sc_r = PLComputeLeafScoreDiff(dim, s_total, left_ptr, s_inv_std, linear_lambda, lambda_l2);
-        const double gain = sc_l + sc_r - parent_score;
+        const double gain = sc_l + sc_r - eff_parent_score;
         if (gain > min_gain && (t_best_idx < 0 || gain > t_best_gain)) {
           t_best_gain = gain;
           t_best_lscore = sc_l;
@@ -512,15 +528,16 @@ __global__ void PLReduceAndScanFeatureKernel(
       __syncthreads();
     }
   } else {
-    // Categorical split: stable insertion sort of non-empty bins by Fisher score all_g / (all_h + cat_smooth).
+    // Categorical split: exclude bin 0 (reserved for NaN/negative/unseen/OOV, BinToValue(0) == -1)
+    // so bin 0 always routes right in both training and raw prediction, matching LightGBM semantics.
     uint32_t* sorted_bins = out_cat_sorted_bins + static_cast<size_t>(f_idx) * static_cast<size_t>(max_bins);
     if (tid == 0) {
-      int n_nonempty = 0;
-      for (int b = 0; b < desc.num_bin; ++b) {
+      int n_valid = 0;
+      for (int b = 1; b < desc.num_bin; ++b) {
         const double* bs = my_hist + static_cast<size_t>(b) * static_cast<size_t>(leaf_stride);
         if (bs[0] > 0.5) {
           const double key = bs[1] / (bs[2] + cat_smooth);
-          int ins = n_nonempty;
+          int ins = n_valid;
           while (ins > 0) {
             const uint32_t prev_b = sorted_bins[ins - 1];
             const double* ps = my_hist + static_cast<size_t>(prev_b) * static_cast<size_t>(leaf_stride);
@@ -533,46 +550,51 @@ __global__ void PLReduceAndScanFeatureKernel(
             }
           }
           sorted_bins[ins] = static_cast<uint32_t>(b);
-          ++n_nonempty;
+          ++n_valid;
         }
       }
-      s_n_nonempty = n_nonempty;
+      s_n_nonempty = n_valid;
     }
     __syncthreads();
 
-    const int n_nonempty = s_n_nonempty;
-    if (n_nonempty >= 2) {
-      // Parallel prefix sum along sorted_bins[0 .. n_nonempty-2].
-      for (int s = tid; s < stride; s += CUDAPiecewiseLinearTreeTrainer::kBlockSize) {
-        double acc = 0.0;
-        for (int k = 0; k + 1 < n_nonempty; ++k) {
-          const uint32_t b = sorted_bins[k];
-          acc += my_hist[static_cast<size_t>(b) * static_cast<size_t>(leaf_stride) + static_cast<size_t>(s)];
-          prefix_buf[static_cast<size_t>(k) * static_cast<size_t>(leaf_stride) + static_cast<size_t>(s)] = acc;
+    const int n_valid = s_n_nonempty;
+    const bool has_bin0 = (my_hist[0] > 0.5);
+    const int raw_max_k = has_bin0 ? n_valid : ((n_valid > 0) ? (n_valid - 1) : 0);
+    const int max_k = (raw_max_k < max_cat_threshold) ? raw_max_k : max_cat_threshold;
+    if (max_k >= 1) {
+      for (int dir = 0; dir < 2; ++dir) {
+        // Parallel prefix sum along sorted_bins from left (dir=0) or right (dir=1).
+        for (int s = tid; s < stride; s += CUDAPiecewiseLinearTreeTrainer::kBlockSize) {
+          double acc = 0.0;
+          for (int k = 0; k < max_k; ++k) {
+            const uint32_t b = (dir == 0) ? sorted_bins[k] : sorted_bins[n_valid - 1 - k];
+            acc += my_hist[static_cast<size_t>(b) * static_cast<size_t>(leaf_stride) + static_cast<size_t>(s)];
+            prefix_buf[static_cast<size_t>(k) * static_cast<size_t>(leaf_stride) + static_cast<size_t>(s)] = acc;
+          }
         }
-      }
-      __syncthreads();
+        __syncthreads();
 
-      for (int k = tid; k + 1 < n_nonempty; k += CUDAPiecewiseLinearTreeTrainer::kBlockSize) {
-        const double* left_ptr = prefix_buf + static_cast<size_t>(k) * static_cast<size_t>(leaf_stride);
-        const int32_t lc = static_cast<int32_t>(left_ptr[0] + 0.5);
-        const int32_t rc = static_cast<int32_t>(s_total[0] + 0.5) - lc;
-        if (lc < min_data || rc < min_data) continue;
-        const double lh = left_ptr[2];
-        const double rh = s_total[2] - lh;
-        if (lh < min_hess || rh < min_hess) continue;
-        const double sc_l = PLComputeLeafScore(dim, left_ptr, s_inv_std, linear_lambda, lambda_l2);
-        const double sc_r = PLComputeLeafScoreDiff(dim, s_total, left_ptr, s_inv_std, linear_lambda, lambda_l2);
-        const double gain = sc_l + sc_r - parent_score;
-        if (gain > min_gain && (t_best_idx < 0 || gain > t_best_gain)) {
-          t_best_gain = gain;
-          t_best_lscore = sc_l;
-          t_best_rscore = sc_r;
-          t_best_idx = k;
-          t_best_dir = 0u;
+        for (int k = tid; k < max_k; k += CUDAPiecewiseLinearTreeTrainer::kBlockSize) {
+          const double* left_ptr = prefix_buf + static_cast<size_t>(k) * static_cast<size_t>(leaf_stride);
+          const int32_t lc = static_cast<int32_t>(left_ptr[0] + 0.5);
+          const int32_t rc = static_cast<int32_t>(s_total[0] + 0.5) - lc;
+          if (lc < min_data || rc < min_data) continue;
+          const double lh = left_ptr[2];
+          const double rh = s_total[2] - lh;
+          if (lh < min_hess || rh < min_hess) continue;
+          const double sc_l = PLComputeLeafScore(dim, left_ptr, s_inv_std, linear_lambda, lambda_l2);
+          const double sc_r = PLComputeLeafScoreDiff(dim, s_total, left_ptr, s_inv_std, linear_lambda, lambda_l2);
+          const double gain = sc_l + sc_r - eff_parent_score;
+          if (gain > min_gain && (t_best_idx < 0 || gain > t_best_gain)) {
+            t_best_gain = gain;
+            t_best_lscore = sc_l;
+            t_best_rscore = sc_r;
+            t_best_idx = k;
+            t_best_dir = static_cast<uint8_t>(dir);
+          }
         }
+        __syncthreads();
       }
-      __syncthreads();
     }
   }
 
@@ -632,7 +654,16 @@ __global__ void PLReduceAndScanFeatureKernel(
       best.threshold_bin = static_cast<uint32_t>(win_idx);
       best.default_left = default_left;
     } else {
-      const uint32_t* sorted_bins = out_cat_sorted_bins + static_cast<size_t>(f_idx) * static_cast<size_t>(max_bins);
+      uint32_t* sorted_bins = out_cat_sorted_bins + static_cast<size_t>(f_idx) * static_cast<size_t>(max_bins);
+      const int n_valid = s_n_nonempty;
+      if (win_dir == 1u) {
+        // Reverse sorted_bins[0..n_valid-1] in place so [0..win_idx] holds the exact left subset.
+        for (int i = 0; i < n_valid / 2; ++i) {
+          const uint32_t tmp = sorted_bins[i];
+          sorted_bins[i] = sorted_bins[n_valid - 1 - i];
+          sorted_bins[n_valid - 1 - i] = tmp;
+        }
+      }
       for (int k = 0; k <= win_idx; ++k) {
         const double* bs = my_hist + static_cast<size_t>(sorted_bins[k]) * static_cast<size_t>(leaf_stride);
         lcnt += bs[0];
@@ -640,6 +671,7 @@ __global__ void PLReduceAndScanFeatureKernel(
         lh += bs[2];
       }
       best.cat_num_left = win_idx + 1;
+      best.cat_from_right = win_dir;
       best.default_left = 0u;
     }
     const int32_t lc = static_cast<int32_t>(lcnt + 0.5);
@@ -651,8 +683,8 @@ __global__ void PLReduceAndScanFeatureKernel(
     best.left_h = lh;
     best.right_g = rg;
     best.right_h = rh;
-    best.left_out = PLConstantLeafOutput(lg, lh, lambda_l2);
-    best.right_out = PLConstantLeafOutput(rg, rh, lambda_l2);
+    best.left_out = PLConstantLeafOutput(lg, lh, lambda_l2, max_delta_step);
+    best.right_out = PLConstantLeafOutput(rg, rh, lambda_l2, max_delta_step);
     best.left_score = s_best_lscore[win_t];
     best.right_score = s_best_rscore[win_t];
     best.left_cnt = lc;
@@ -782,13 +814,14 @@ void CUDAPiecewiseLinearTreeTrainer::EnsureFeatureStats(
     const Dataset* train_data,
     const std::vector<int>& inner_to_numeric_col) {
   const int num_numeric = train_data->num_numeric_features();
+  const int n_feats = train_data->num_features();
+  const data_size_t n_rows = train_data->num_data();
   if (cached_ds_ == train_data && cached_version_ == train_data->field_version() &&
+      cached_num_data_ == n_rows && cached_num_features_ == n_feats &&
       cached_num_numeric_ == num_numeric &&
       static_cast<int>(host_num_mean_.size()) == num_numeric) {
     return;
   }
-  const int n_feats = train_data->num_features();
-  const data_size_t n_rows = train_data->num_data();
   host_num_mean_.assign(static_cast<size_t>(std::max(1, num_numeric)), 0.0);
   host_num_inv_std_.assign(static_cast<size_t>(std::max(1, num_numeric)), 1.0);
 
@@ -838,6 +871,8 @@ void CUDAPiecewiseLinearTreeTrainer::EnsureFeatureStats(
   d_num_inv_std_.InitFromHostVector(host_num_inv_std_);
   cached_ds_ = train_data;
   cached_version_ = train_data->field_version();
+  cached_num_data_ = n_rows;
+  cached_num_features_ = n_feats;
   cached_num_numeric_ = num_numeric;
 }
 
@@ -877,8 +912,10 @@ void CUDAPiecewiseLinearTreeTrainer::Train(
   const double min_hess = config->min_sum_hessian_in_leaf;
   const double linear_lambda = config->linear_lambda;
   const double lambda_l2 = config->lambda_l2;
+  const double max_delta_step = config->max_delta_step;
   const double min_gain = config->min_gain_to_split;
   const double cat_smooth = config->cat_smooth;
+  const int max_cat_threshold = std::max(1, config->max_cat_threshold);
 
   // Build PLFeatureDesc list for all active by-tree features.
   const auto& bytree_mask = col_sampler->is_feature_used_bytree();
@@ -946,8 +983,8 @@ void CUDAPiecewiseLinearTreeTrainer::Train(
 
   // Initialize root row indices on GPU.
   if (d_indices_.Size() < static_cast<size_t>(std::max<data_size_t>(1, num_used_data))) {
-    d_indices_.Resize(static_cast<size_t>(std::max<data_size_t>(1, num_used_data)));
-    d_indices_tmp_.Resize(static_cast<size_t>(std::max<data_size_t>(1, num_used_data)));
+    d_indices_.ResizeDiscard(static_cast<size_t>(std::max<data_size_t>(1, num_used_data)));
+    d_indices_tmp_.ResizeDiscard(static_cast<size_t>(std::max<data_size_t>(1, num_used_data)));
   }
   const int init_blocks = CUDABlockCount(num_used_data, kBlockSize);
   if (num_used_data > 0) {
@@ -961,13 +998,13 @@ void CUDAPiecewiseLinearTreeTrainer::Train(
   const int max_dim = max_basis + 1;
   const int max_stride = PLStrideForDim(max_dim);
   if (d_parent_partials_.Size() < static_cast<size_t>(root_chunks) * static_cast<size_t>(max_stride)) {
-    d_parent_partials_.Resize(static_cast<size_t>(root_chunks) * static_cast<size_t>(max_stride));
+    d_parent_partials_.ResizeDiscard(static_cast<size_t>(root_chunks) * static_cast<size_t>(max_stride));
   }
   if (d_parent_stats_.Size() < static_cast<size_t>(max_stride)) {
-    d_parent_stats_.Resize(static_cast<size_t>(max_stride));
+    d_parent_stats_.ResizeDiscard(static_cast<size_t>(max_stride));
   }
   if (d_ancestor_num_cols_.Size() < static_cast<size_t>(max_basis)) {
-    d_ancestor_num_cols_.Resize(static_cast<size_t>(max_basis));
+    d_ancestor_num_cols_.ResizeDiscard(static_cast<size_t>(max_basis));
   }
 
   double root_stats_h[4] = {0.0, 0.0, 0.0, 0.0};
@@ -989,7 +1026,7 @@ void CUDAPiecewiseLinearTreeTrainer::Train(
 
   const double root_g = root_stats_h[1];
   const double root_h = root_stats_h[2];
-  const double root_out = PLConstantLeafOutput(root_g, root_h, lambda_l2);
+  const double root_out = PLConstantLeafOutput(root_g, root_h, lambda_l2, max_delta_step);
   static_cast<Tree*>(tree)->AsConstantTree(root_out, num_used_data);
   tree->SetIsLinear(true);
 
@@ -1015,7 +1052,7 @@ void CUDAPiecewiseLinearTreeTrainer::Train(
 
   std::vector<CUDATreeHostSplit> host_splits;
 
-  if (!feat_descs.empty() && num_used_data >= 2 * min_data && max_leaves > 1) {
+  if (!feat_descs.empty() && static_cast<int64_t>(num_used_data) >= 2LL * static_cast<int64_t>(min_data) && max_leaves > 1) {
     const int num_all_slots = static_cast<int>(feat_descs.size());
     if (d_feat_descs_.Size() < static_cast<size_t>(num_all_slots)) {
       d_feat_descs_.ResizeDiscard(static_cast<size_t>(num_all_slots));
@@ -1027,47 +1064,54 @@ void CUDAPiecewiseLinearTreeTrainer::Train(
     std::vector<int> all_slots(static_cast<size_t>(num_all_slots));
     for (int i = 0; i < num_all_slots; ++i) all_slots[static_cast<size_t>(i)] = i;
 
+    // Strictly cap combined d_feat_hist_ + d_chunk_hist_ VRAM <= 512 MiB by batching
+    // features on wide/high-bin datasets and batching row chunks in multi-wave passes.
+    constexpr size_t kMaxHistBytes = static_cast<size_t>(512) * 1024 * 1024;
+    const size_t bytes_per_feat_1slot =
+        static_cast<size_t>(max_bins) * static_cast<size_t>(max_stride) * sizeof(double);
+    const size_t min_bytes_per_feat = std::max<size_t>(1, 2 * bytes_per_feat_1slot);
+    const int max_feats_per_batch = std::max(
+        1, std::min(num_all_slots, static_cast<int>(kMaxHistBytes / min_bytes_per_feat)));
     const int max_chunks = std::max(1, std::min(64, static_cast<int>((static_cast<int64_t>(num_used_data) + kChunkRows - 1) / kChunkRows)));
-    const size_t feat_hist_elems = static_cast<size_t>(num_all_slots) * static_cast<size_t>(max_bins) *
+    const size_t feat_hist_bytes = static_cast<size_t>(max_feats_per_batch) * bytes_per_feat_1slot;
+    const size_t remaining_chunk_bytes =
+        (kMaxHistBytes > feat_hist_bytes) ? (kMaxHistBytes - feat_hist_bytes) : feat_hist_bytes;
+    const int vram_max_chunks = std::max(
+        1, static_cast<int>(remaining_chunk_bytes / std::max<size_t>(1, feat_hist_bytes)));
+    const int eff_max_chunks = std::min(max_chunks, vram_max_chunks);
+
+    const size_t feat_hist_elems = static_cast<size_t>(max_feats_per_batch) * static_cast<size_t>(max_bins) *
                                    static_cast<size_t>(max_stride);
+    const size_t chunk_hist_elems = static_cast<size_t>(max_feats_per_batch) * static_cast<size_t>(eff_max_chunks) *
+                                    static_cast<size_t>(max_bins) * static_cast<size_t>(max_stride);
     if (d_feat_hist_.Size() < feat_hist_elems) {
-      d_feat_hist_.Resize(feat_hist_elems);
+      d_feat_hist_.ResizeDiscard(feat_hist_elems);
     }
-    if (d_cand_splits_.Size() < static_cast<size_t>(num_all_slots)) {
-      d_cand_splits_.Resize(static_cast<size_t>(num_all_slots));
+    if (d_chunk_hist_.Size() < chunk_hist_elems) {
+      d_chunk_hist_.ResizeDiscard(chunk_hist_elems);
     }
-    if (d_cat_sorted_bins_.Size() < static_cast<size_t>(num_all_slots) * static_cast<size_t>(max_bins)) {
-      d_cat_sorted_bins_.Resize(static_cast<size_t>(num_all_slots) * static_cast<size_t>(max_bins));
+    if (d_cand_splits_.Size() < static_cast<size_t>(max_feats_per_batch)) {
+      d_cand_splits_.ResizeDiscard(static_cast<size_t>(max_feats_per_batch));
     }
-    if (d_eval_feat_slots_.Size() < static_cast<size_t>(num_all_slots)) {
-      d_eval_feat_slots_.Resize(static_cast<size_t>(num_all_slots));
+    if (d_cat_sorted_bins_.Size() < static_cast<size_t>(max_feats_per_batch) * static_cast<size_t>(max_bins)) {
+      d_cat_sorted_bins_.ResizeDiscard(static_cast<size_t>(max_feats_per_batch) * static_cast<size_t>(max_bins));
+    }
+    if (d_eval_feat_slots_.Size() < static_cast<size_t>(max_feats_per_batch)) {
+      d_eval_feat_slots_.ResizeDiscard(static_cast<size_t>(max_feats_per_batch));
     }
 
     const int max_part_blocks = CUDABlockCount(num_used_data, kBlockSize);
     if (d_block_left_counts_.Size() < static_cast<size_t>(max_part_blocks)) {
-      d_block_left_counts_.Resize(static_cast<size_t>(max_part_blocks));
-      d_block_left_offsets_.Resize(static_cast<size_t>(max_part_blocks));
+      d_block_left_counts_.ResizeDiscard(static_cast<size_t>(max_part_blocks));
+      d_block_left_offsets_.ResizeDiscard(static_cast<size_t>(max_part_blocks));
     }
-    if (d_total_left_.Size() < 1) d_total_left_.Resize(1);
-
-    // Cap chunk_hist VRAM to <= 512 MiB by raising effective chunk_rows on very large wide datasets.
-    constexpr size_t kMaxChunkHistBytes = static_cast<size_t>(512) * 1024 * 1024;
-    const size_t bytes_per_chunk_all_feats =
-        static_cast<size_t>(num_all_slots) * static_cast<size_t>(max_bins) *
-        static_cast<size_t>(max_stride) * sizeof(double);
-    const int vram_max_chunks = std::max(1, static_cast<int>(kMaxChunkHistBytes / std::max<size_t>(1, bytes_per_chunk_all_feats)));
-    const int eff_max_chunks = std::min(max_chunks, vram_max_chunks);
-    const size_t chunk_hist_elems = static_cast<size_t>(num_all_slots) * static_cast<size_t>(eff_max_chunks) *
-                                    static_cast<size_t>(max_bins) * static_cast<size_t>(max_stride);
-    if (d_chunk_hist_.Size() < chunk_hist_elems) {
-      d_chunk_hist_.Resize(chunk_hist_elems);
-    }
+    if (d_total_left_.Size() < 1) d_total_left_.ResizeDiscard(1);
 
     auto evaluate_leaf = [&](int leaf_id) {
       auto& st = leaves[static_cast<size_t>(leaf_id)];
       st.best = PLSplitCandidate{};
       st.best_cat_bins.clear();
-      if (st.count < 2 * min_data) return;
+      if (static_cast<int64_t>(st.count) < 2LL * static_cast<int64_t>(min_data)) return;
       if (max_depth > 0 && st.depth >= max_depth) return;
       if (st.sum_h < 2.0 * min_hess) return;
 
@@ -1096,92 +1140,104 @@ void CUDAPiecewiseLinearTreeTrainer::Train(
       }
       if (eval_slots.empty()) return;
 
-      const int num_eval = static_cast<int>(eval_slots.size());
-      CUDASUCCESS_OR_FATAL(cudaMemcpyAsync(
-          d_eval_feat_slots_.RawData(), eval_slots.data(),
-          static_cast<size_t>(num_eval) * sizeof(int), cudaMemcpyHostToDevice, stream));
-
+      const int num_eval_total = static_cast<int>(eval_slots.size());
       const int leaf_max_dim = std::min(p_ancestor + 1, max_basis) + 1;
       const int leaf_stride = PLStrideForDim(leaf_max_dim);
       const int total_512_chunks = std::max(1, static_cast<int>((static_cast<int64_t>(st.count) + kChunkRows - 1) / kChunkRows));
       const int n_chunks = std::min(total_512_chunks, eff_max_chunks);
-      if (total_512_chunks <= eff_max_chunks) {
-        dim3 grid(static_cast<uint32_t>(num_eval), static_cast<uint32_t>(n_chunks), 1u);
-        PLBuildBinHistChunkKernel<<<grid, kBlockSize, 0, stream>>>(
-            d_indices_.RawDataReadOnly(), st.begin, st.count, n_chunks, kChunkRows, max_bins,
-            num_eval, d_eval_feat_slots_.RawDataReadOnly(), d_feat_descs_.RawDataReadOnly(),
-            p_ancestor, max_basis, d_ancestor_num_cols_.RawDataReadOnly(), cuda_raw_data, num_data,
-            d_num_mean_.RawDataReadOnly(), d_num_inv_std_.RawDataReadOnly(),
-            gradients, hessians, is_constant_hessian, leaf_stride, d_chunk_hist_.RawData());
-        CUDASUCCESS_OR_FATAL(cudaGetLastError());
+      std::vector<PLSplitCandidate> h_cands;
 
-        PLReduceAndScanFeatureKernel<<<num_eval, kBlockSize, 0, stream>>>(
-            num_eval, n_chunks, /*already_reduced=*/false, max_bins, leaf_stride,
-            d_eval_feat_slots_.RawDataReadOnly(), d_feat_descs_.RawDataReadOnly(),
-            p_ancestor, max_basis, d_ancestor_num_cols_.RawDataReadOnly(), d_num_inv_std_.RawDataReadOnly(),
-            st.parent_score, min_data, min_hess, linear_lambda, lambda_l2, min_gain, cat_smooth,
-            d_chunk_hist_.RawData(), d_feat_hist_.RawData(),
-            d_cand_splits_.RawData(), d_cat_sorted_bins_.RawData());
-        CUDASUCCESS_OR_FATAL(cudaGetLastError());
-      } else {
-        // Multi-wave VRAM-bounded deterministic accumulation for leaves > eff_max_chunks * 512 rows.
-        const size_t active_feat_hist_bytes = static_cast<size_t>(num_eval) * static_cast<size_t>(max_bins) *
-                                              static_cast<size_t>(leaf_stride) * sizeof(double);
-        CUDASUCCESS_OR_FATAL(cudaMemsetAsync(d_feat_hist_.RawData(), 0, active_feat_hist_bytes, stream));
-        const int64_t wave_rows = static_cast<int64_t>(eff_max_chunks) * static_cast<int64_t>(kChunkRows);
-        for (int64_t off = 0; off < static_cast<int64_t>(st.count); off += wave_rows) {
-          const data_size_t w_cnt = static_cast<data_size_t>(
-              std::min<int64_t>(wave_rows, static_cast<int64_t>(st.count) - off));
-          const int w_chunks = std::max(1, static_cast<int>((static_cast<int64_t>(w_cnt) + kChunkRows - 1) / kChunkRows));
-          dim3 grid(static_cast<uint32_t>(num_eval), static_cast<uint32_t>(w_chunks), 1u);
+      // Process candidate features in VRAM-bounded batches (single batch for standard widths).
+      for (int f_off = 0; f_off < num_eval_total; f_off += max_feats_per_batch) {
+        const int batch_eval = std::min(max_feats_per_batch, num_eval_total - f_off);
+        CUDASUCCESS_OR_FATAL(cudaMemcpyAsync(
+            d_eval_feat_slots_.RawData(), eval_slots.data() + f_off,
+            static_cast<size_t>(batch_eval) * sizeof(int), cudaMemcpyHostToDevice, stream));
+
+        if (total_512_chunks <= eff_max_chunks) {
+          dim3 grid(static_cast<uint32_t>(batch_eval), static_cast<uint32_t>(n_chunks), 1u);
           PLBuildBinHistChunkKernel<<<grid, kBlockSize, 0, stream>>>(
-              d_indices_.RawDataReadOnly(), st.begin + static_cast<data_size_t>(off), w_cnt,
-              w_chunks, kChunkRows, max_bins,
-              num_eval, d_eval_feat_slots_.RawDataReadOnly(), d_feat_descs_.RawDataReadOnly(),
+              d_indices_.RawDataReadOnly(), st.begin, st.count, n_chunks, kChunkRows, max_bins,
+              batch_eval, d_eval_feat_slots_.RawDataReadOnly(), d_feat_descs_.RawDataReadOnly(),
               p_ancestor, max_basis, d_ancestor_num_cols_.RawDataReadOnly(), cuda_raw_data, num_data,
               d_num_mean_.RawDataReadOnly(), d_num_inv_std_.RawDataReadOnly(),
               gradients, hessians, is_constant_hessian, leaf_stride, d_chunk_hist_.RawData());
           CUDASUCCESS_OR_FATAL(cudaGetLastError());
-          PLAccumulateWaveKernel<<<num_eval, kBlockSize, 0, stream>>>(
-              num_eval, w_chunks, max_bins, leaf_stride,
+
+          PLReduceAndScanFeatureKernel<<<batch_eval, kBlockSize, 0, stream>>>(
+              batch_eval, n_chunks, /*already_reduced=*/false, max_bins, leaf_stride,
               d_eval_feat_slots_.RawDataReadOnly(), d_feat_descs_.RawDataReadOnly(),
-              d_chunk_hist_.RawDataReadOnly(), d_feat_hist_.RawData());
+              p_ancestor, max_basis, d_ancestor_num_cols_.RawDataReadOnly(), d_num_inv_std_.RawDataReadOnly(),
+              st.parent_score, min_data, min_hess, linear_lambda, lambda_l2, max_delta_step,
+              min_gain, cat_smooth, max_cat_threshold,
+              d_chunk_hist_.RawData(), d_feat_hist_.RawData(),
+              d_cand_splits_.RawData(), d_cat_sorted_bins_.RawData());
+          CUDASUCCESS_OR_FATAL(cudaGetLastError());
+        } else {
+          // Multi-wave VRAM-bounded deterministic accumulation for leaves > eff_max_chunks * 512 rows.
+          const size_t active_feat_hist_bytes = static_cast<size_t>(batch_eval) * static_cast<size_t>(max_bins) *
+                                                static_cast<size_t>(leaf_stride) * sizeof(double);
+          CUDASUCCESS_OR_FATAL(cudaMemsetAsync(d_feat_hist_.RawData(), 0, active_feat_hist_bytes, stream));
+          const int64_t wave_rows = static_cast<int64_t>(eff_max_chunks) * static_cast<int64_t>(kChunkRows);
+          for (int64_t off = 0; off < static_cast<int64_t>(st.count); off += wave_rows) {
+            const data_size_t w_cnt = static_cast<data_size_t>(
+                std::min<int64_t>(wave_rows, static_cast<int64_t>(st.count) - off));
+            const int w_chunks = std::max(1, static_cast<int>((static_cast<int64_t>(w_cnt) + kChunkRows - 1) / kChunkRows));
+            dim3 grid(static_cast<uint32_t>(batch_eval), static_cast<uint32_t>(w_chunks), 1u);
+            PLBuildBinHistChunkKernel<<<grid, kBlockSize, 0, stream>>>(
+                d_indices_.RawDataReadOnly(), st.begin + static_cast<data_size_t>(off), w_cnt,
+                w_chunks, kChunkRows, max_bins,
+                batch_eval, d_eval_feat_slots_.RawDataReadOnly(), d_feat_descs_.RawDataReadOnly(),
+                p_ancestor, max_basis, d_ancestor_num_cols_.RawDataReadOnly(), cuda_raw_data, num_data,
+                d_num_mean_.RawDataReadOnly(), d_num_inv_std_.RawDataReadOnly(),
+                gradients, hessians, is_constant_hessian, leaf_stride, d_chunk_hist_.RawData());
+            CUDASUCCESS_OR_FATAL(cudaGetLastError());
+            PLAccumulateWaveKernel<<<batch_eval, kBlockSize, 0, stream>>>(
+                batch_eval, w_chunks, max_bins, leaf_stride,
+                d_eval_feat_slots_.RawDataReadOnly(), d_feat_descs_.RawDataReadOnly(),
+                d_chunk_hist_.RawDataReadOnly(), d_feat_hist_.RawData());
+            CUDASUCCESS_OR_FATAL(cudaGetLastError());
+          }
+          PLReduceAndScanFeatureKernel<<<batch_eval, kBlockSize, 0, stream>>>(
+              batch_eval, 1, /*already_reduced=*/true, max_bins, leaf_stride,
+              d_eval_feat_slots_.RawDataReadOnly(), d_feat_descs_.RawDataReadOnly(),
+              p_ancestor, max_basis, d_ancestor_num_cols_.RawDataReadOnly(), d_num_inv_std_.RawDataReadOnly(),
+              st.parent_score, min_data, min_hess, linear_lambda, lambda_l2, max_delta_step,
+              min_gain, cat_smooth, max_cat_threshold,
+              d_chunk_hist_.RawData(), d_feat_hist_.RawData(),
+              d_cand_splits_.RawData(), d_cat_sorted_bins_.RawData());
           CUDASUCCESS_OR_FATAL(cudaGetLastError());
         }
-        PLReduceAndScanFeatureKernel<<<num_eval, kBlockSize, 0, stream>>>(
-            num_eval, 1, /*already_reduced=*/true, max_bins, leaf_stride,
-            d_eval_feat_slots_.RawDataReadOnly(), d_feat_descs_.RawDataReadOnly(),
-            p_ancestor, max_basis, d_ancestor_num_cols_.RawDataReadOnly(), d_num_inv_std_.RawDataReadOnly(),
-            st.parent_score, min_data, min_hess, linear_lambda, lambda_l2, min_gain, cat_smooth,
-            d_chunk_hist_.RawData(), d_feat_hist_.RawData(),
-            d_cand_splits_.RawData(), d_cat_sorted_bins_.RawData());
-        CUDASUCCESS_OR_FATAL(cudaGetLastError());
-      }
 
-      std::vector<PLSplitCandidate> h_cands(static_cast<size_t>(num_eval));
-      CUDASUCCESS_OR_FATAL(cudaMemcpyAsync(
-          h_cands.data(), d_cand_splits_.RawDataReadOnly(),
-          static_cast<size_t>(num_eval) * sizeof(PLSplitCandidate), cudaMemcpyDeviceToHost, stream));
-      CUDASUCCESS_OR_FATAL(cudaStreamSynchronize(stream));
-
-      int best_fi = -1;
-      for (int fi = 0; fi < num_eval; ++fi) {
-        const auto& c = h_cands[static_cast<size_t>(fi)];
-        if (!c.valid) continue;
-        if (best_fi < 0 || c.gain > st.best.gain ||
-            (c.gain == st.best.gain && c.inner_feature < st.best.inner_feature)) {
-          st.best = c;
-          best_fi = fi;
-        }
-      }
-      if (best_fi >= 0 && st.best.is_categorical && st.best.cat_num_left > 0) {
-        st.best_cat_bins.resize(static_cast<size_t>(st.best.cat_num_left));
+        h_cands.resize(static_cast<size_t>(batch_eval));
         CUDASUCCESS_OR_FATAL(cudaMemcpyAsync(
-            st.best_cat_bins.data(),
-            d_cat_sorted_bins_.RawDataReadOnly() + static_cast<size_t>(best_fi) * static_cast<size_t>(max_bins),
-            static_cast<size_t>(st.best.cat_num_left) * sizeof(uint32_t),
-            cudaMemcpyDeviceToHost, stream));
+            h_cands.data(), d_cand_splits_.RawDataReadOnly(),
+            static_cast<size_t>(batch_eval) * sizeof(PLSplitCandidate), cudaMemcpyDeviceToHost, stream));
         CUDASUCCESS_OR_FATAL(cudaStreamSynchronize(stream));
+
+        int batch_best_fi = -1;
+        for (int fi = 0; fi < batch_eval; ++fi) {
+          const auto& c = h_cands[static_cast<size_t>(fi)];
+          if (!c.valid) continue;
+          if (!st.best.valid || c.gain > st.best.gain ||
+              (c.gain == st.best.gain && c.inner_feature < st.best.inner_feature)) {
+            st.best = c;
+            batch_best_fi = fi;
+          }
+        }
+        if (batch_best_fi >= 0) {
+          if (st.best.is_categorical && st.best.cat_num_left > 0) {
+            st.best_cat_bins.resize(static_cast<size_t>(st.best.cat_num_left));
+            CUDASUCCESS_OR_FATAL(cudaMemcpyAsync(
+                st.best_cat_bins.data(),
+                d_cat_sorted_bins_.RawDataReadOnly() + static_cast<size_t>(batch_best_fi) * static_cast<size_t>(max_bins),
+                static_cast<size_t>(st.best.cat_num_left) * sizeof(uint32_t),
+                cudaMemcpyDeviceToHost, stream));
+            CUDASUCCESS_OR_FATAL(cudaStreamSynchronize(stream));
+          } else {
+            st.best_cat_bins.clear();
+          }
+        }
       }
     };
 

@@ -2577,6 +2577,7 @@ void Dataset::CopySubrowHostPart(const Dataset* fullset, const data_size_t* used
       }
     }
   }
+  ++field_version_;
 }
 
 void Dataset::CopySubrow(const Dataset* fullset,

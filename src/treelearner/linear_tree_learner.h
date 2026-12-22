@@ -31,6 +31,13 @@ class LinearTreeLearner: public TREE_LEARNER_TYPE {
 
   void ResetTrainingData(const Dataset* train_data, bool is_constant_hessian) override;
 
+  void SetBaggingData(const Dataset* subset, const data_size_t* used_indices, data_size_t num_data) override {
+    if (pl_trainer_ != nullptr) {
+      pl_trainer_->InvalidateCache();
+    }
+    TREE_LEARNER_TYPE::SetBaggingData(subset, used_indices, num_data);
+  }
+
   Tree* Train(const score_t* gradients, const score_t *hessians, bool is_first_tree) override;
 
   /*! \brief Create array mapping dataset to leaf index, used for linear trees */

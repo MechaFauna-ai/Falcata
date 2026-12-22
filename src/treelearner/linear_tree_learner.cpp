@@ -106,6 +106,9 @@ void LinearTreeLearner<TREE_LEARNER_TYPE>::ResetConfig(const Config* config) {
 
 template <typename TREE_LEARNER_TYPE>
 void LinearTreeLearner<TREE_LEARNER_TYPE>::ResetTrainingData(const Dataset* train_data, bool is_constant_hessian) {
+  if (pl_trainer_ != nullptr) {
+    pl_trainer_->InvalidateCache();
+  }
   TREE_LEARNER_TYPE::ResetTrainingData(train_data, is_constant_hessian);
   // Row counts and missing-value flags belong to the current raw dataset.
   InitLinear(train_data, this->config_->num_leaves);

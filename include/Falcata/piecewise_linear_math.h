@@ -58,9 +58,15 @@ FALCATA_PL_HD int PLTriIdx(int dim, int r, int c) {
   return r * dim - (r * (r - 1)) / 2 + (c - r);
 }
 
-FALCATA_PL_HD double PLConstantLeafOutput(double sum_g, double sum_h, double lambda_l2) {
+FALCATA_PL_HD double PLConstantLeafOutput(double sum_g, double sum_h, double lambda_l2,
+                                          double max_delta_step = 0.0) {
   const double denom = sum_h + lambda_l2;
-  return (denom > 1e-12) ? (-sum_g / denom) : 0.0;
+  double out = (denom > 1e-12) ? (-sum_g / denom) : 0.0;
+  if (max_delta_step > 0.0) {
+    if (out > max_delta_step) out = max_delta_step;
+    if (out < -max_delta_step) out = -max_delta_step;
+  }
+  return out;
 }
 
 FALCATA_PL_HD double PLConstantLeafScore(double sum_g, double sum_h, double lambda_l2) {
@@ -185,6 +191,45 @@ FALCATA_PL_HD double PLComputeLeafScoreDiff(int dim,
   return PLComputeLeafScoreImpl<true>(dim, total_stats, left_stats, basis_inv_std, linear_lambda, lambda_l2);
 }
 
+// Compute the parent leaf's score on the (dim - 1)-dimensional sub-basis obtained by
+// dropping index (dim - 2) (the newly added candidate numerical feature) from `total_stats`.
+// Used when the ancestor basis was already full (num_ancestor == max_basis) and the candidate
+// evicted the oldest ancestor so sc_l + sc_r is compared against a nested parent model.
+FALCATA_PL_HD double PLComputeSubBasisParentScore(int dim,
+                                                  const double* total_stats,
+                                                  const double* basis_inv_std,
+                                                  double linear_lambda,
+                                                  double lambda_l2) {
+  if (dim <= 2) {
+    return PLConstantLeafScore(total_stats[1], total_stats[2], lambda_l2);
+  }
+  const int sub_dim = dim - 1;
+  const int full_tri = PLTriSize(dim);
+  const int sub_tri = PLTriSize(sub_dim);
+  const double* full_xthx = total_stats + 4;
+  const double* full_xtg = full_xthx + full_tri;
+
+  double sub_stats[kPLMaxStats];
+  sub_stats[0] = total_stats[0];
+  sub_stats[1] = total_stats[1];
+  sub_stats[2] = total_stats[2];
+  sub_stats[3] = total_stats[3];
+  double* sub_xthx = sub_stats + 4;
+  double* sub_xtg = sub_xthx + sub_tri;
+
+  // Map sub_idx in [0..sub_dim-2] -> full_idx = sub_idx; sub_idx = sub_dim-1 (intercept) -> dim-1.
+  int out_idx = 0;
+  for (int r = 0; r < sub_dim; ++r) {
+    const int fr = (r < sub_dim - 1) ? r : (dim - 1);
+    sub_xtg[r] = full_xtg[fr];
+    for (int c = r; c < sub_dim; ++c) {
+      const int fc = (c < sub_dim - 1) ? c : (dim - 1);
+      sub_xthx[out_idx++] = full_xthx[PLTriIdx(dim, fr, fc)];
+    }
+  }
+  return PLComputeLeafScore(sub_dim, sub_stats, basis_inv_std, linear_lambda, lambda_l2);
+}
+
 struct PLSplitCandidate {
   double gain = -1e30;
   double left_g = 0.0;
@@ -202,7 +247,7 @@ struct PLSplitCandidate {
   uint8_t default_left = 1;
   uint8_t is_categorical = 0;
   uint8_t valid = 0;
-  uint8_t pad_ = 0;
+  uint8_t cat_from_right = 0;
   int32_t cat_num_left = 0;
 };
 

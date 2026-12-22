@@ -1059,11 +1059,11 @@ Dataset Parameters
 
    -  fit piecewise linear gradient boosting tree
 
-   -  tree splits are chosen in the usual way, but the model at each leaf is linear instead of constant
+   -  tree splits are chosen in the usual way unless ``linear_split_gain=true``, and the model at each leaf is linear instead of constant
 
    -  the linear model at each leaf includes all the numerical features in that leaf's branch
 
-   -  the first tree has constant leaf values
+   -  the first tree has constant leaf values when ``linear_split_gain=false``; with ``linear_split_gain=true`` linear leaf models are fitted from tree 0 onward
 
    -  categorical features are used for splits as normal but are not used in the linear models
 
@@ -1077,7 +1077,7 @@ Dataset Parameters
 
    -  **Note**: setting ``linear_tree=true`` significantly increases the memory use of Falcata
 
-   -  **Note**: if you specify ``monotone_constraints``, constraints will be enforced when choosing the split points, but not when fitting the linear models on leaves
+   -  **Note**: if you specify ``monotone_constraints``, constraints will be enforced when choosing the split points (when ``linear_split_gain=false``), but not when fitting the linear models on leaves; ``linear_split_gain=true`` rejects ``monotone_constraints``
 
 -  ``max_bin`` :raw-html:`<a id="max_bin" title="Permalink to this parameter" href="#max_bin">&#x1F517;&#xFE0E;</a>`, default = ``255``, type = int, aliases: ``max_bins``, constraints: ``max_bin > 1``
 

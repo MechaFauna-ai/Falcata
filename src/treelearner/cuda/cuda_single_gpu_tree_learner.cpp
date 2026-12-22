@@ -579,6 +579,34 @@ void CUDASingleGPUTreeLearner::BeforeTrain() {
 #ifdef FALCATA_WHOLE_MAP_ONLY_FAULT_TEST
   WholeMapOnlyFaultCheckpoint(this, WholeMapOnlyFaultPoint::AfterRootInit);
 #endif
+  if (config_->linear_tree && config_->linear_split_gain &&
+      vec_num_targets_ <= 1 && nccl_communicator_ == nullptr && fp_merge_state_ == nullptr) {
+    // GBDT-PL uses full-precision FP64 normal equations directly from gradients_/hessians_,
+    // so skip gradient discretization, leaf-wise histogram zeroing, and root-sum readbacks.
+    cuda_data_partition_->SetQuantizedGradHess(nullptr);
+    root_sums_deferred_ = false;
+    leaf_num_data_[0] = root_num_data;
+    if (forest_next_sample_ready_) {
+      col_sampler_.SetByTreeSample(forest_next_sample_);
+      forest_next_sample_ready_ = false;
+    } else {
+      col_sampler_.ResetByTree();
+    }
+    CUDAColumnData* col_data = ColumnView();
+    if (!(FalcataPlan::Get().orig_split_view && col_data != nullptr && col_data->has_original_column_view())) {
+      const std::vector<int8_t>& bytree_mask = col_sampler_.is_feature_used_bytree();
+      cuda_histogram_constructor_->SetFeatureUsedBytree(bytree_mask);
+      cuda_histogram_constructor_->RequestFusedRootHist(false, false);
+      cuda_histogram_constructor_->AllowCode5View(!BuildsOneByteSplitView());
+      cuda_histogram_constructor_->BuildCompactView(bytree_mask);
+    }
+    BuildCompactColumnView();
+    leaf_data_start_[0] = 0;
+    smaller_leaf_index_ = 0;
+    larger_leaf_index_ = -1;
+    whole_host_leaf_cache_stale_ = false;
+    return;
+  }
   if (config_->tree_growth == std::string("oblivious") &&
       vec_num_targets_ <= 1 && nccl_communicator_ == nullptr && fp_merge_state_ == nullptr) {
     if (config_->use_quantized_grad) {
@@ -7684,6 +7712,8 @@ Tree* CUDASingleGPUTreeLearner::Train(const score_t* gradients,
     tree_in_progress_ = false;
     return tree.release();
   }
+  // Config::CheckParamConflict rejects linear_tree=true with oblivious, sparse_oblique,
+  // and era_split_mode, so reaching here guarantees no conflict with the branches above.
   if (config_->linear_tree && config_->linear_split_gain) {
     if (cuda_pl_trainer_ == nullptr) {
       cuda_pl_trainer_.reset(new CUDAPiecewiseLinearTreeTrainer());
@@ -8884,6 +8914,9 @@ void CUDASingleGPUTreeLearner::ResetTrainingData(
   cuda_smaller_leaf_splits_->Resize(num_data_);
   cuda_larger_leaf_splits_->Resize(num_data_);
   if (config_->linear_tree) {
+    if (cuda_pl_trainer_ != nullptr) {
+      cuda_pl_trainer_->InvalidateCache();
+    }
     // the leaf models fit the new rows' raw values, whose NaN flags pick the complete-row rule
     InitLinearTreeCUDA(train_data_);
   } else if (config_->split_axis == std::string("sparse_oblique")) {
