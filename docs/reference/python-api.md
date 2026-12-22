@@ -435,13 +435,14 @@ Embed directly inside a `Booster` via `booster.set_oblique_pool(pool)`. See [Spa
 
 ```python
 ctr = falcata.CatCTRPool(
-    max_order=2,              # "auto", 0 (RSFC-only), 1 (1-way), or 2 (1-way + 2-way pairs)
-    max_pairs="auto",         # "auto" or int >= 0
-    priors=(1.0, 10.0),       # "auto" or sequence of positive floats
+    max_order=2,                    # "auto", 0 (RSFC-only), 1 (1-way), or 2 (1-way + 2-way pairs)
+    max_pairs="auto",               # "auto" or int >= 0
+    pair_selection="supervised",    # "supervised" (target variance) or "unsupervised" (MI/joint-entropy)
+    priors=(1.0, 10.0),             # "auto" or sequence of positive floats
     n_perms=1,
     seed=0,
     num_threads=0,
-    max_rsfc_specs=0,         # > 0 enables v3 k-way Random Subset Feature Compression
+    max_rsfc_specs=0,               # > 0 enables v3 k-way Random Subset Feature Compression
     rsfc_min_gain=0.015,
 )
 X_tr_ctr = ctr.fit_transform(

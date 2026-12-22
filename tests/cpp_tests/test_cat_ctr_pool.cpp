@@ -230,4 +230,91 @@ TEST(CatCTRPool, SupervisedPairSelectionPrefersInformativeOverNearID) {
   ASSERT_EQ(FLC_CatCTRPoolFree(pool), 0);
 }
 
+TEST(CatCTRPool, NestedCatCTRFoldMembersExColMajorAndValidation) {
+  constexpr int64_t nrow = 120;
+  constexpr int32_t ncol = 5;
+  std::vector<float> X_rm(static_cast<size_t>(nrow * ncol));
+  std::vector<float> X_cm(static_cast<size_t>(nrow * ncol));
+  std::vector<float> y(static_cast<size_t>(nrow));
+  std::vector<uint8_t> fids(static_cast<size_t>(nrow));
+  for (int64_t r = 0; r < nrow; ++r) {
+    fids[static_cast<size_t>(r)] = static_cast<uint8_t>(r % 3);
+    const float c0 = static_cast<float>(r % 5);
+    const float c1 = static_cast<float>((r * 3) % 7);
+    const float c2 = static_cast<float>((r * 5) % 4);
+    const float x3 = static_cast<float>(r % 13) * 0.1f;
+    const float x4 = static_cast<float>((r * 7) % 11) * -0.1f;
+    const float vals[5] = {c0, c1, c2, x3, x4};
+    for (int32_t c = 0; c < ncol; ++c) {
+      X_rm[static_cast<size_t>(r * ncol + c)] = vals[c];
+      X_cm[static_cast<size_t>(c * nrow + r)] = vals[c];
+    }
+    y[static_cast<size_t>(r)] = (c0 == 0.0f ? 2.0f : -0.5f) + 0.5f * x3;
+  }
+
+  DatasetHandle ds = nullptr;
+  ASSERT_EQ(FLC_DatasetCreateFromMat(X_rm.data(), C_API_DTYPE_FLOAT32, static_cast<int32_t>(nrow), ncol, 1,
+                                     "verbose=-1", nullptr, &ds),
+            0);
+  ASSERT_EQ(FLC_DatasetSetField(ds, "label", y.data(), static_cast<int>(nrow), C_API_DTYPE_FLOAT32), 0);
+
+  const int32_t cat_cols[3] = {0, 1, 2};
+  const double priors[2] = {1.0, 10.0};
+  const char* overrides[3] = {"", "", ""};
+  const int member_fids[3] = {0, 1, 2};
+  const int max_iters[3] = {8, 8, 8};
+  const int es_rounds[3] = {0, 0, 0};
+  const int oof_groups[3] = {0, 0, 0};
+  const char* base_params =
+      "objective=regression learning_rate=0.1 num_leaves=7 min_data_in_leaf=5 deterministic=true seed=7 num_threads=2 verbose=-1";
+
+  // Validation error checks: raw_nrow mismatch, num_cat_cols == 0 with raw_data != nullptr, inner_nfold > n_tr.
+  BoosterHandle bad_boosters[3] = {nullptr, nullptr, nullptr};
+  int bad_best[3] = {0, 0, 0};
+  std::vector<double> bad_oof(static_cast<size_t>(nrow), 0.0);
+  EXPECT_NE(FLC_EnsembleTrainFoldMembersEx(
+                ds, base_params, 3, overrides, member_fids, max_iters, es_rounds, nullptr, 0, oof_groups, 1,
+                fids.data(), nrow, 8, 0, 1, X_rm.data(), C_API_DTYPE_FLOAT32, nrow - 1, ncol, 1, cat_cols, 3, 2, 2,
+                1, priors, 2, 0, 1, 11, 0, 0, bad_boosters, bad_best, bad_oof.data(), nrow, nullptr, nullptr),
+            0);
+  EXPECT_NE(FLC_EnsembleTrainFoldMembersEx(
+                ds, base_params, 3, overrides, member_fids, max_iters, es_rounds, nullptr, 0, oof_groups, 1,
+                fids.data(), nrow, 8, 0, 1, X_rm.data(), C_API_DTYPE_FLOAT32, nrow, ncol, 1, cat_cols, 0, 2, 2, 1,
+                priors, 2, 0, 1, 11, 0, 0, bad_boosters, bad_best, bad_oof.data(), nrow, nullptr, nullptr),
+            0);
+  EXPECT_NE(FLC_EnsembleTrainFoldMembersEx(
+                ds, base_params, 3, overrides, member_fids, max_iters, es_rounds, nullptr, 0, oof_groups, 1,
+                fids.data(), nrow, 8, 0, 1, X_rm.data(), C_API_DTYPE_FLOAT32, nrow, ncol, 1, cat_cols, 3, 2, 2, 1,
+                priors, 2, 200, 1, 11, 0, 0, bad_boosters, bad_best, bad_oof.data(), nrow, nullptr, nullptr),
+            0);
+
+  // Row-major vs column-major bit-identical parity.
+  BoosterHandle b_rm[3] = {nullptr, nullptr, nullptr};
+  BoosterHandle b_cm[3] = {nullptr, nullptr, nullptr};
+  int best_rm[3] = {0, 0, 0};
+  int best_cm[3] = {0, 0, 0};
+  std::vector<double> oof_rm(static_cast<size_t>(nrow), 0.0);
+  std::vector<double> oof_cm(static_cast<size_t>(nrow), 0.0);
+  double ms_rm = 0.0;
+  ASSERT_EQ(FLC_EnsembleTrainFoldMembersEx(
+                ds, base_params, 3, overrides, member_fids, max_iters, es_rounds, nullptr, 0, oof_groups, 1,
+                fids.data(), nrow, 8, 0, 1, X_rm.data(), C_API_DTYPE_FLOAT32, nrow, ncol, 1, cat_cols, 3, 2, 2, 1,
+                priors, 2, 3, 1, 11, 0, 0, b_rm, best_rm, oof_rm.data(), nrow, nullptr, &ms_rm),
+            0);
+  ASSERT_EQ(FLC_EnsembleTrainFoldMembersEx(
+                ds, base_params, 3, overrides, member_fids, max_iters, es_rounds, nullptr, 0, oof_groups, 1,
+                fids.data(), nrow, 8, 0, 1, X_cm.data(), C_API_DTYPE_FLOAT32, nrow, ncol, 0, cat_cols, 3, 2, 2, 1,
+                priors, 2, 3, 1, 11, 0, 0, b_cm, best_cm, oof_cm.data(), nrow, nullptr, nullptr),
+            0);
+  EXPECT_GT(ms_rm, 0.0);
+  for (int64_t r = 0; r < nrow; ++r) {
+    EXPECT_DOUBLE_EQ(oof_rm[static_cast<size_t>(r)], oof_cm[static_cast<size_t>(r)]);
+  }
+  for (int f = 0; f < 3; ++f) {
+    ASSERT_EQ(FLC_BoosterFree(b_rm[f]), 0);
+    ASSERT_EQ(FLC_BoosterFree(b_cm[f]), 0);
+  }
+  ASSERT_EQ(FLC_DatasetFree(ds), 0);
+}
+
 }  // namespace

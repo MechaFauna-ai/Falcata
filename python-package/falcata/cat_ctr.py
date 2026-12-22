@@ -32,10 +32,8 @@ from .libpath import _LIB
 
 __all__ = ["CatCTRPool"]
 
-_FLC_CAT_CTR_FIT_TRANSFORM: Any = None
-_FLC_CAT_CTR_FIT_TRANSFORM_MULTICLASS: Any = None
-_FLC_CAT_CTR_FIT_TRANSFORM_V3: Any = None
-_FLC_CAT_CTR_FIT_ORDERED_PERMS: Any = None
+_FLC_CAT_CTR_FIT_TRANSFORM_EX: Any = None
+_FLC_CAT_CTR_FIT_ORDERED_PERMS_EX: Any = None
 _FLC_CAT_CTR_TRANSFORM: Any = None
 _FLC_CAT_CTR_POOL_GET_INFO: Any = None
 _FLC_CAT_CTR_POOL_GET_NUM_TARGETS: Any = None
@@ -45,60 +43,7 @@ _FLC_CAT_CTR_POOL_TO_STRING: Any = None
 _FLC_CAT_CTR_POOL_FROM_STRING: Any = None
 
 if environ.get("FALCATA_BUILD_DOC", "False") != "True":
-    _FLC_CAT_CTR_FIT_TRANSFORM = ctypes.CFUNCTYPE(
-        ctypes.c_int,
-        ctypes.c_void_p,  # data
-        ctypes.c_int,  # data_type
-        ctypes.c_int64,  # nrow
-        ctypes.c_int32,  # ncol
-        ctypes.c_int,  # is_row_major
-        ctypes.c_void_p,  # cat_cols
-        ctypes.c_int32,  # num_cat_cols
-        ctypes.c_void_p,  # y
-        ctypes.c_void_p,  # sample_weight
-        ctypes.c_void_p,  # fold_ids
-        ctypes.c_int,  # max_order
-        ctypes.c_int,  # max_pairs
-        ctypes.c_void_p,  # priors
-        ctypes.c_int,  # num_priors
-        ctypes.c_int,  # n_perms
-        ctypes.c_uint64,  # seed
-        ctypes.c_int,  # num_threads
-        ctypes.c_int,  # out_dtype
-        ctypes.c_int,  # copy_orig
-        ctypes.c_void_p,  # out_ctr
-        ctypes.c_int64,  # out_ctr_len
-        ctypes.POINTER(ctypes.c_int32),  # out_num_cols
-        ctypes.POINTER(ctypes.c_void_p),  # out_pool
-    )(("FLC_CatCTRFitTransform", _LIB))
-    _FLC_CAT_CTR_FIT_TRANSFORM_MULTICLASS = ctypes.CFUNCTYPE(
-        ctypes.c_int,
-        ctypes.c_void_p,  # data
-        ctypes.c_int,  # data_type
-        ctypes.c_int64,  # nrow
-        ctypes.c_int32,  # ncol
-        ctypes.c_int,  # is_row_major
-        ctypes.c_void_p,  # cat_cols
-        ctypes.c_int32,  # num_cat_cols
-        ctypes.c_void_p,  # y
-        ctypes.c_int32,  # num_classes
-        ctypes.c_void_p,  # sample_weight
-        ctypes.c_void_p,  # fold_ids
-        ctypes.c_int,  # max_order
-        ctypes.c_int,  # max_pairs
-        ctypes.c_void_p,  # priors
-        ctypes.c_int,  # num_priors
-        ctypes.c_int,  # n_perms
-        ctypes.c_uint64,  # seed
-        ctypes.c_int,  # num_threads
-        ctypes.c_int,  # out_dtype
-        ctypes.c_int,  # copy_orig
-        ctypes.c_void_p,  # out_ctr
-        ctypes.c_int64,  # out_ctr_len
-        ctypes.POINTER(ctypes.c_int32),  # out_num_cols
-        ctypes.POINTER(ctypes.c_void_p),  # out_pool
-    )(("FLC_CatCTRFitTransformMulticlass", _LIB))
-    _FLC_CAT_CTR_FIT_TRANSFORM_V3 = ctypes.CFUNCTYPE(
+    _FLC_CAT_CTR_FIT_TRANSFORM_EX = ctypes.CFUNCTYPE(
         ctypes.c_int,
         ctypes.c_void_p,  # data
         ctypes.c_int,  # data_type
@@ -115,6 +60,7 @@ if environ.get("FALCATA_BUILD_DOC", "False") != "True":
         ctypes.c_void_p,  # fold_ids
         ctypes.c_int,  # max_order
         ctypes.c_int,  # max_pairs
+        ctypes.c_int,  # pair_selection_mode
         ctypes.c_int32,  # max_rsfc_specs
         ctypes.c_double,  # rsfc_min_gain
         ctypes.c_void_p,  # priors
@@ -122,14 +68,16 @@ if environ.get("FALCATA_BUILD_DOC", "False") != "True":
         ctypes.c_int,  # n_perms
         ctypes.c_uint64,  # seed
         ctypes.c_int,  # num_threads
+        ctypes.c_int,  # use_cuda
+        ctypes.c_int,  # gpu_device_id
         ctypes.c_int,  # out_dtype
         ctypes.c_int,  # copy_orig
         ctypes.c_void_p,  # out_ctr
         ctypes.c_int64,  # out_ctr_len
         ctypes.POINTER(ctypes.c_int32),  # out_num_cols
         ctypes.POINTER(ctypes.c_void_p),  # out_pool
-    )(("FLC_CatCTRFitTransformV3", _LIB))
-    _FLC_CAT_CTR_FIT_ORDERED_PERMS = ctypes.CFUNCTYPE(
+    )(("FLC_CatCTRFitTransformEx", _LIB))
+    _FLC_CAT_CTR_FIT_ORDERED_PERMS_EX = ctypes.CFUNCTYPE(
         ctypes.c_int,
         ctypes.c_void_p,  # data
         ctypes.c_int,  # data_type
@@ -143,6 +91,7 @@ if environ.get("FALCATA_BUILD_DOC", "False") != "True":
         ctypes.c_void_p,  # sample_weight
         ctypes.c_int,  # max_order
         ctypes.c_int,  # max_pairs
+        ctypes.c_int,  # pair_selection_mode
         ctypes.c_void_p,  # priors
         ctypes.c_int,  # num_priors
         ctypes.c_int,  # n_perms
@@ -156,7 +105,7 @@ if environ.get("FALCATA_BUILD_DOC", "False") != "True":
         ctypes.c_int64,  # out_perm_len
         ctypes.POINTER(ctypes.c_int32),  # out_num_cols
         ctypes.POINTER(ctypes.c_void_p),  # out_pool
-    )(("FLC_CatCTRFitOrderedPerms", _LIB))
+    )(("FLC_CatCTRFitOrderedPermsEx", _LIB))
     _FLC_CAT_CTR_TRANSFORM = ctypes.CFUNCTYPE(
         ctypes.c_int,
         ctypes.c_void_p,  # pool_handle
@@ -277,6 +226,10 @@ class CatCTRPool:
         (1-way + 2-way pairs).
     max_pairs : int or str, default="auto"
         Maximum number of 2-way pairs to construct when ``max_order`` allows 2-way pairs.
+    pair_selection : {"supervised", "unsupervised"}, default="supervised"
+        How 2-way categorical pairs are ranked when candidate pairs exceed ``max_pairs``:
+        ``"supervised"`` ranks by target-variance gain, while ``"unsupervised"`` uses strictly
+        label-independent joint-entropy gain, cell support, and normalized mutual information.
     priors : str or sequence of float, default=(1.0, 10.0)
         Smoothing priors for ``(sum_y + prior * global_prior) / (count + prior)``, or ``"auto"``.
     n_perms : int, default=1
@@ -299,6 +252,7 @@ class CatCTRPool:
         *,
         max_order: Union[int, str] = 2,
         max_pairs: Union[int, str] = "auto",
+        pair_selection: str = "supervised",
         priors: Union[str, Sequence[float]] = (1.0, 10.0),
         n_perms: int = 1,
         seed: int = 0,
@@ -326,6 +280,7 @@ class CatCTRPool:
             raise ValueError(f"max_pairs must be 'auto' or an int >= 0, got {max_pairs!r}")
         else:
             self.max_pairs = int(max_pairs)
+        self.pair_selection = pair_selection
         if isinstance(max_rsfc_specs, bool) or int(max_rsfc_specs) < 0:
             raise ValueError(f"max_rsfc_specs must be an int >= 0, got {max_rsfc_specs!r}")
         if not np.isfinite(float(rsfc_min_gain)) or float(rsfc_min_gain) < 0.0:
@@ -402,6 +357,21 @@ class CatCTRPool:
         self.num_rsfc_specs_ = int(n_rsfc.value)
         self.num_targets_ = int(n_targets.value)
         self.total_entries_ = int(total_entries.value)
+
+    @property
+    def pair_selection(self) -> str:
+        """Pair ranking strategy: ``'supervised'`` or ``'unsupervised'``."""
+        return self._pair_selection
+
+    @pair_selection.setter
+    def pair_selection(self, value: str) -> None:
+        if not isinstance(value, str) or value.strip().lower() not in ("supervised", "unsupervised"):
+            raise ValueError(f"pair_selection must be 'supervised' or 'unsupervised', got {value!r}")
+        self._pair_selection = value.strip().lower()
+
+    @property
+    def _pair_selection_mode(self) -> int:
+        return 1 if self._pair_selection == "unsupervised" else 0
 
     @property
     def is_fitted_(self) -> bool:
@@ -660,96 +630,41 @@ class CatCTRPool:
         self._free_handle()
         new_handle = ctypes.c_void_p(0)
         out_num_cols = ctypes.c_int32(0)
-        if self.max_rsfc_specs > 0:
-            _safe_call(
-                _FLC_CAT_CTR_FIT_TRANSFORM_V3(
-                    ctypes.c_void_p(int(X_mat.ctypes.data)),
-                    ctypes.c_int(in_dtype),
-                    ctypes.c_int64(nrow),
-                    ctypes.c_int32(ncol),
-                    ctypes.c_int(1),
-                    cat_ptr,
-                    ctypes.c_int32(n_cats),
-                    num_ptr,
-                    ctypes.c_int32(len(num_arr)),
-                    ctypes.c_void_p(int(y_arr.ctypes.data)),
-                    ctypes.c_int32(num_classes_int),
-                    sw_ptr,
-                    fids_ptr,
-                    ctypes.c_int(c_max_order),
-                    ctypes.c_int(c_max_pairs),
-                    ctypes.c_int32(self.max_rsfc_specs),
-                    ctypes.c_double(self.rsfc_min_gain),
-                    priors_ptr,
-                    ctypes.c_int(num_priors_c),
-                    ctypes.c_int(self.n_perms),
-                    ctypes.c_uint64(self.seed),
-                    ctypes.c_int(self.num_threads),
-                    ctypes.c_int(c_out_dtype),
-                    ctypes.c_int(c_copy_orig),
-                    ctypes.c_void_p(int(out_buf.ctypes.data)) if out_buf.size > 0 else ctypes.c_void_p(0),
-                    ctypes.c_int64(out_buf.size),
-                    ctypes.byref(out_num_cols),
-                    ctypes.byref(new_handle),
-                )
+        _safe_call(
+            _FLC_CAT_CTR_FIT_TRANSFORM_EX(
+                ctypes.c_void_p(int(X_mat.ctypes.data)),
+                ctypes.c_int(in_dtype),
+                ctypes.c_int64(nrow),
+                ctypes.c_int32(ncol),
+                ctypes.c_int(1),
+                cat_ptr,
+                ctypes.c_int32(n_cats),
+                num_ptr if self.max_rsfc_specs > 0 else ctypes.c_void_p(0),
+                ctypes.c_int32(len(num_arr)) if self.max_rsfc_specs > 0 else ctypes.c_int32(0),
+                ctypes.c_void_p(int(y_arr.ctypes.data)),
+                ctypes.c_int32(num_classes_int),
+                sw_ptr,
+                fids_ptr,
+                ctypes.c_int(c_max_order),
+                ctypes.c_int(c_max_pairs),
+                ctypes.c_int(self._pair_selection_mode),
+                ctypes.c_int32(self.max_rsfc_specs),
+                ctypes.c_double(self.rsfc_min_gain),
+                priors_ptr,
+                ctypes.c_int(num_priors_c),
+                ctypes.c_int(self.n_perms),
+                ctypes.c_uint64(self.seed),
+                ctypes.c_int(self.num_threads),
+                ctypes.c_int(0),
+                ctypes.c_int(0),
+                ctypes.c_int(c_out_dtype),
+                ctypes.c_int(c_copy_orig),
+                ctypes.c_void_p(int(out_buf.ctypes.data)) if out_buf.size > 0 else ctypes.c_void_p(0),
+                ctypes.c_int64(out_buf.size),
+                ctypes.byref(out_num_cols),
+                ctypes.byref(new_handle),
             )
-        elif num_classes_int > 1:
-            _safe_call(
-                _FLC_CAT_CTR_FIT_TRANSFORM_MULTICLASS(
-                    ctypes.c_void_p(int(X_mat.ctypes.data)),
-                    ctypes.c_int(in_dtype),
-                    ctypes.c_int64(nrow),
-                    ctypes.c_int32(ncol),
-                    ctypes.c_int(1),
-                    cat_ptr,
-                    ctypes.c_int32(n_cats),
-                    ctypes.c_void_p(int(y_arr.ctypes.data)),
-                    ctypes.c_int32(num_classes_int),
-                    sw_ptr,
-                    fids_ptr,
-                    ctypes.c_int(c_max_order),
-                    ctypes.c_int(c_max_pairs),
-                    priors_ptr,
-                    ctypes.c_int(num_priors_c),
-                    ctypes.c_int(self.n_perms),
-                    ctypes.c_uint64(self.seed),
-                    ctypes.c_int(self.num_threads),
-                    ctypes.c_int(c_out_dtype),
-                    ctypes.c_int(c_copy_orig),
-                    ctypes.c_void_p(int(out_buf.ctypes.data)),
-                    ctypes.c_int64(out_buf.size),
-                    ctypes.byref(out_num_cols),
-                    ctypes.byref(new_handle),
-                )
-            )
-        else:
-            _safe_call(
-                _FLC_CAT_CTR_FIT_TRANSFORM(
-                    ctypes.c_void_p(int(X_mat.ctypes.data)),
-                    ctypes.c_int(in_dtype),
-                    ctypes.c_int64(nrow),
-                    ctypes.c_int32(ncol),
-                    ctypes.c_int(1),
-                    cat_ptr,
-                    ctypes.c_int32(n_cats),
-                    ctypes.c_void_p(int(y_arr.ctypes.data)),
-                    sw_ptr,
-                    fids_ptr,
-                    ctypes.c_int(c_max_order),
-                    ctypes.c_int(c_max_pairs),
-                    priors_ptr,
-                    ctypes.c_int(num_priors_c),
-                    ctypes.c_int(self.n_perms),
-                    ctypes.c_uint64(self.seed),
-                    ctypes.c_int(self.num_threads),
-                    ctypes.c_int(c_out_dtype),
-                    ctypes.c_int(c_copy_orig),
-                    ctypes.c_void_p(int(out_buf.ctypes.data)),
-                    ctypes.c_int64(out_buf.size),
-                    ctypes.byref(out_num_cols),
-                    ctypes.byref(new_handle),
-                )
-            )
+        )
         self._handle = new_handle if new_handle.value else None
         self._refresh_info()
 
@@ -941,7 +856,7 @@ class CatCTRPool:
         new_handle = ctypes.c_void_p(0)
         out_num_cols = ctypes.c_int32(0)
         _safe_call(
-            _FLC_CAT_CTR_FIT_ORDERED_PERMS(
+            _FLC_CAT_CTR_FIT_ORDERED_PERMS_EX(
                 ctypes.c_void_p(int(X_mat.ctypes.data)),
                 ctypes.c_int(in_dtype),
                 ctypes.c_int64(nrow),
@@ -954,6 +869,7 @@ class CatCTRPool:
                 sw_ptr,
                 ctypes.c_int(c_max_order),
                 ctypes.c_int(c_max_pairs),
+                ctypes.c_int(self._pair_selection_mode),
                 priors_ptr,
                 ctypes.c_int(num_priors_c),
                 ctypes.c_int(eff_n_perms),
@@ -1193,12 +1109,17 @@ class CatCTRPool:
 
     def __setstate__(self, state: Dict[str, Any]) -> None:
         serialized = state.pop("_serialized_pool", None)
+        state.pop("_pair_selection_mode", None)
+        legacy_pair_sel = state.pop("pair_selection", None)
+        if "_pair_selection" not in state:
+            state["_pair_selection"] = legacy_pair_sel if legacy_pair_sel is not None else "supervised"
         state.setdefault("max_rsfc_specs", 0)
         state.setdefault("rsfc_min_gain", 0.015)
         state.setdefault("num_rsfc_specs_", 0)
         state.setdefault("device", "cpu")
         state.setdefault("gpu_device_id", 0)
         self.__dict__.update(state)
+        self.pair_selection = self._pair_selection
         self._handle = None
         if serialized is not None:
             new_handle = ctypes.c_void_p(0)

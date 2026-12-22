@@ -1415,6 +1415,7 @@ if(BUILD_CPP_TEST)
         tests/cpp_tests/test_cuda_bagging_parity.cpp
         tests/cpp_tests/test_cuda_ensemble_aggregate.cpp
         tests/cpp_tests/test_cuda_linear_gram_ozaki2.cu
+        tests/cpp_tests/test_cuda_cat_ctr_transform.cpp
         tests/cpp_tests/test_cuda_oblique_transform.cpp
         tests/cpp_tests/test_cuda_pack_radix32.cu
         tests/cpp_tests/test_cuda_pred_early_stop.cpp

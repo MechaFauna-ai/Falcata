@@ -488,6 +488,21 @@ struct EmbeddedCatCTRPool {
     }
   }
 
+  static inline double ComputeSmoothedCTR(double sum_y, double cnt, double a, double gp) {
+    if (a <= 1e100) {
+      return (sum_y + a * gp) / (cnt + a);
+    }
+    if (!(cnt > 0.0)) {
+      return gp;
+    }
+    const double t = cnt / a;
+    if (!std::isfinite(t) || t <= 0.0) {
+      return gp;
+    }
+    const double inv = 1.0 / (1.0 + t);
+    return (t * inv) * (sum_y / cnt) + inv * gp;
+  }
+
   inline void ComputeCTRRow(const double* raw_row, double* ctr_out) const {
     const size_t n_priors = priors.size();
     const int32_t nt = num_targets;
@@ -503,7 +518,7 @@ struct EmbeddedCatCTRPool {
         const double gp = global_priors[static_cast<size_t>(t)];
         for (size_t p = 0; p < n_priors; ++p) {
           const double a = priors[p];
-          ctr_out[out_idx++] = static_cast<double>(static_cast<float>((sum_y + a * gp) / (cnt + a)));
+          ctr_out[out_idx++] = static_cast<double>(static_cast<float>(ComputeSmoothedCTR(sum_y, cnt, a, gp)));
         }
       }
     }
@@ -524,7 +539,7 @@ struct EmbeddedCatCTRPool {
         const double gp = global_priors[static_cast<size_t>(t)];
         for (size_t p = 0; p < n_priors; ++p) {
           const double a = priors[p];
-          ctr_out[out_idx++] = static_cast<float>((sum_y + a * gp) / (cnt + a));
+          ctr_out[out_idx++] = static_cast<float>(ComputeSmoothedCTR(sum_y, cnt, a, gp));
         }
       }
     }

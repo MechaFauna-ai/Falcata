@@ -2770,7 +2770,7 @@ int FLC_EnsembleLinearFamilies(const char* task,
   API_END();
 }
 
-int FLC_EnsembleTrainFoldMembers(
+int FLC_EnsembleTrainFoldMembersEx(
     DatasetHandle train_data,
     const char* base_parameters,
     int num_members,
@@ -2787,6 +2787,23 @@ int FLC_EnsembleTrainFoldMembers(
     int num_iterations,
     int early_stopping_rounds,
     int return_oof,
+    const void* raw_data,
+    int raw_data_type,
+    int64_t raw_nrow,
+    int32_t raw_ncol,
+    int raw_is_row_major,
+    const int32_t* cat_cols,
+    int32_t num_cat_cols,
+    int ctr_max_order,
+    int ctr_max_pairs,
+    int ctr_pair_selection_mode,
+    const double* ctr_priors,
+    int ctr_num_priors,
+    int ctr_inner_nfold,
+    int ctr_n_perms,
+    uint64_t ctr_seed,
+    int ctr_use_cuda,
+    int ctr_gpu_device_id,
     BoosterHandle* out_boosters,
     int* out_best_iterations,
     double* out_oof_preds,
@@ -2798,7 +2815,37 @@ int FLC_EnsembleTrainFoldMembers(
   CHECK_GT(num_members, 0);
   CHECK_NOTNULL(out_boosters);
   const Dataset* ds = reinterpret_cast<const Dataset*>(train_data);
-  const int num_total_features = ds->num_total_features();
+  const bool use_nested_ctr = (raw_data != nullptr);
+  Falcata::NestedCatCTRConfig nested_cfg;
+  if (use_nested_ctr) {
+    if (num_cat_cols <= 0 || cat_cols == nullptr) {
+      Log::Fatal("FLC_EnsembleTrainFoldMembersEx: raw_data != NULL requires cat_cols != NULL and num_cat_cols > 0");
+    }
+    if (raw_nrow != static_cast<int64_t>(ds->num_data())) {
+      Log::Fatal("FLC_EnsembleTrainFoldMembersEx: raw_nrow (%" PRId64 ") != train_data num_data (%d)",
+                 raw_nrow, ds->num_data());
+    }
+    if (ctr_num_priors > 0) CHECK_NOTNULL(ctr_priors);
+    nested_cfg.raw_data = raw_data;
+    nested_cfg.raw_data_type = raw_data_type;
+    nested_cfg.raw_nrow = raw_nrow;
+    nested_cfg.raw_ncol = raw_ncol;
+    nested_cfg.raw_is_row_major = raw_is_row_major;
+    nested_cfg.cat_cols.assign(cat_cols, cat_cols + num_cat_cols);
+    nested_cfg.max_order = ctr_max_order;
+    nested_cfg.max_pairs = ctr_max_pairs;
+    nested_cfg.pair_selection_mode = ctr_pair_selection_mode;
+    nested_cfg.num_priors = ctr_num_priors;
+    if (ctr_num_priors > 0) {
+      nested_cfg.priors.assign(ctr_priors, ctr_priors + ctr_num_priors);
+    }
+    nested_cfg.inner_nfold = ctr_inner_nfold;
+    nested_cfg.n_perms = ctr_n_perms;
+    nested_cfg.seed = ctr_seed;
+    nested_cfg.use_cuda = ctr_use_cuda;
+    nested_cfg.gpu_device_id = ctr_gpu_device_id;
+  }
+  const int num_total_features = use_nested_ctr ? raw_ncol : ds->num_total_features();
   if (fold_ids != nullptr && fold_ids_len != static_cast<int64_t>(ds->num_data())) {
     Log::Fatal("FLC_EnsembleTrainFoldMembers: fold_ids_len (%" PRId64 ") != num_data (%d)",
                fold_ids_len, ds->num_data());
@@ -2842,7 +2889,8 @@ int FLC_EnsembleTrainFoldMembers(
   }
   Falcata::FoldMemberTrainResult res = Falcata::TrainEnsembleFoldMembers(
       ds, base_param_str,
-      specs, fold_ids, num_iterations, early_stopping_rounds, return_oof != 0, eff_oof_groups);
+      specs, fold_ids, num_iterations, early_stopping_rounds, return_oof != 0, eff_oof_groups,
+      use_nested_ctr ? &nested_cfg : nullptr);
 
   if (out_oof_preds != nullptr && !res.oof_predictions.empty()) {
     const int64_t req = static_cast<int64_t>(res.oof_predictions.size());
@@ -2863,6 +2911,38 @@ int FLC_EnsembleTrainFoldMembers(
   if (out_total_trees != nullptr) *out_total_trees = res.total_trees_trained;
   if (out_train_ms != nullptr) *out_train_ms = res.train_ms;
   API_END();
+}
+
+int FLC_EnsembleTrainFoldMembers(
+    DatasetHandle train_data,
+    const char* base_parameters,
+    int num_members,
+    const char* const* member_param_overrides,
+    const int* member_fold_ids,
+    const int* member_max_iterations,
+    const int* member_early_stopping_rounds,
+    const uint8_t* member_feature_masks,
+    int mask_cols,
+    const int* member_oof_groups,
+    int num_oof_groups,
+    const uint8_t* fold_ids,
+    int64_t fold_ids_len,
+    int num_iterations,
+    int early_stopping_rounds,
+    int return_oof,
+    BoosterHandle* out_boosters,
+    int* out_best_iterations,
+    double* out_oof_preds,
+    int64_t oof_capacity,
+    int64_t* out_total_trees,
+    double* out_train_ms) {
+  return FLC_EnsembleTrainFoldMembersEx(
+      train_data, base_parameters, num_members, member_param_overrides,
+      member_fold_ids, member_max_iterations, member_early_stopping_rounds,
+      member_feature_masks, mask_cols, member_oof_groups, num_oof_groups,
+      fold_ids, fold_ids_len, num_iterations, early_stopping_rounds, return_oof,
+      nullptr, C_API_DTYPE_FLOAT32, 0, 0, 1, nullptr, 0, 0, -1, 0, nullptr, -1, 0, 1, 0, 0, 0,
+      out_boosters, out_best_iterations, out_oof_preds, oof_capacity, out_total_trees, out_train_ms);
 }
 
 int FLC_EnsembleDiverseFamilies(const char* task,

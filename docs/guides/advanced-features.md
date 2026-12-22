@@ -256,15 +256,16 @@ For high-cardinality categorical columns and pairwise categorical interactions (
 import falcata as flc
 
 ctr = flc.CatCTRPool(
-    max_order=2,            # 1 = 1-way only, 2 = 1-way + ranked 2-way pairs
-    max_pairs=45,           # cap on 2-way categorical combinations
-    priors=(1.0, 10.0),     # smoothing priors: (sum_y + prior * global_prior) / (count + prior)
-    n_perms=1,              # Ordered Target Statistics permutations when fold_ids is None
+    max_order=2,                    # 1 = 1-way only, 2 = 1-way + ranked 2-way pairs
+    max_pairs=45,                   # cap on 2-way categorical combinations
+    pair_selection="supervised",    # "supervised" (target variance) or "unsupervised" (MI/joint-entropy)
+    priors=(1.0, 10.0),             # smoothing priors: (sum_y + prior * global_prior) / (count + prior)
+    n_perms=1,                      # Ordered Target Statistics permutations when fold_ids is None
     seed=42,
 )
 
-# Pass fold_ids for out-of-fold CTR lookup statistics (note: supervised 2-way pair ranking and
-# RSFC subset screening still inspect training labels), or omit fold_ids for causal Ordered Target Statistics.
+# Pass fold_ids for out-of-fold CTR lookup statistics (use pair_selection="unsupervised" for
+# strictly label-independent 2-way pair selection), or omit fold_ids for causal Ordered Target Statistics.
 X_train_ctr = ctr.fit_transform(
     X_train,
     y_train,
@@ -285,6 +286,9 @@ loaded = flc.Booster(model_file="model_with_ctr.falb")
 preds = loaded.predict(X_test)
 ```
 
+- **Nested Per-Fold CV (`FLC_EnsembleTrainFoldMembersEx` / `train_fold_members(..., nested_cat_ctr=...)`)**: For strict outer-fold CTR isolation, pass `nested_cat_ctr={...}` to `falcata.ensemble.train_fold_members` (or call `FLC_EnsembleTrainFoldMembersEx` directly). Each outer fold `f` fits its own `CatCTRPool` exclusively on its `K - 1` training rows (using either Ordered Target Statistics with `inner_nfold=0` — running causal prior for multiclass, fold-training global prior for scalar targets — or deterministic inner `K`-fold OOF with `inner_nfold >= 2`), transforms outer fold `f`'s validation rows with that fold's fitted pool, builds fold-specific Datasets (preserving parent `categorical_feature` and `linear_tree` raw storage), and embeds a clone of fold `f`'s pool directly onto every returned fold Booster. Note that when `early_stopping_rounds > 0`, outer validation labels still select `best_iteration` (set `early_stopping_rounds=0` for complete outer-label invariance).
+- **Unsupervised Pair Selection (`pair_selection="unsupervised"`)**: When candidate 2-way categorical pairs exceed `max_pairs`, ranks pairs via strictly label-independent non-redundant joint-entropy gain (`H(a, b) - max(H(a), H(b))`), minimum cell support (`>= 3`), and normalized mutual information (dropping zero-gain/bijective pairs and penalizing near-ID columns without inspecting `y`; automatic order/prior defaults are likewise label-independent in unsupervised mode). Both supervised and unsupervised pair ranking use deterministic Floyd uniform row subsampling (without replacement) when `nrow > 50,000` to avoid periodic stride bias.
+- **Warp-Cooperative CUDA CTR Lookup**: At GPU prediction time, small-width CTR pools (`1 + num_targets * num_priors < 8`) run in a 2D 1-thread-per-(row, spec) kernel with full 32-lane search parallelism and zero 64-bit divisions, while wide multiclass CTR pools (`>= 8` features/spec, e.g. `num_classes = 32..64`) use a 2D 32-row-parallel warp-cooperative lookup kernel where all 32 lanes search 32 consecutive rows simultaneously and then broadcast entry indices via `__shfl_sync` for coalesced `(target, prior)` writes.
 - **Multiclass & v3 Random Subset Feature Compression (`max_rsfc_specs`)**: `CatCTRPool` natively supports multiclass per-class smoothed posteriors (`FLC_CatCTRFitTransformMulticlass`, format `version=2`) and opt-in k-way Random Subset Feature Compression (`max_rsfc_specs > 0`, `rsfc_min_gain=0.015`, format `version=3`) that screens 3–5-way combinations over categoricals, discrete indicators, and quantile-binned numerics for super-additive validation gain.
 - **Composable with `FeaturePool` and `ObliquePool`**: A single `Booster` can embed all three native pools. Because each setter validates the expected feature width at its stage, attach them in reverse order (`booster.set_oblique_pool(pool)`, then `booster.set_feature_pool(fp)`, then `booster.set_cat_ctr_pool(ctr)`). At prediction time, transforms execute in forward order `raw -> CatCTRPool -> FeaturePool -> ObliquePool -> Trees` inside one fused CPU/CUDA call.
 - **Persistence**: Embedded `CatCTRPool` tables serialize directly into `.txt` (`cat_ctr_pool:` section), `.falb`, `.flca`, and `FENC` (`lossless-encoding` `POOL` trailer). Standalone serialization is also available via `ctr.save(path)` / `flc.CatCTRPool.load(path)` and `ctr.to_string()` / `flc.CatCTRPool.from_string(...)`.

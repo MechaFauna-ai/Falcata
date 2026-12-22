@@ -128,6 +128,50 @@ int FLC_CatCTRFitTransformV3(const void* data,
   API_END();
 }
 
+int FLC_CatCTRFitTransformEx(const void* data,
+                             int data_type,
+                             int64_t nrow,
+                             int32_t ncol,
+                             int is_row_major,
+                             const int32_t* cat_cols,
+                             int32_t num_cat_cols,
+                             const int32_t* num_cols,
+                             int32_t num_num_cols,
+                             const double* y,
+                             int32_t num_classes,
+                             const double* sample_weight,
+                             const uint8_t* fold_ids,
+                             int max_order,
+                             int max_pairs,
+                             int pair_selection_mode,
+                             int32_t max_rsfc_specs,
+                             double rsfc_min_gain,
+                             const double* priors,
+                             int num_priors,
+                             int n_perms,
+                             uint64_t seed,
+                             int num_threads,
+                             int use_cuda,
+                             int gpu_device_id,
+                             int out_dtype,
+                             int copy_orig,
+                             void* out_ctr,
+                             int64_t out_ctr_len,
+                             int32_t* out_num_cols,
+                             CatCTRPoolHandle* out_pool) {
+  API_BEGIN();
+  CHECK_NOTNULL(out_pool);
+  *out_pool = nullptr;
+  std::unique_ptr<Falcata::EmbeddedCatCTRPool> pool;
+  Falcata::FitCatCTRPoolAndTransform(
+      data, data_type, nrow, ncol, is_row_major, cat_cols, num_cat_cols, y, sample_weight, fold_ids,
+      max_order, max_pairs, priors, num_priors, n_perms, seed, num_threads, out_dtype, copy_orig,
+      out_ctr, out_ctr_len, out_num_cols, &pool, num_classes, num_cols, num_num_cols, max_rsfc_specs, rsfc_min_gain,
+      use_cuda, gpu_device_id, pair_selection_mode);
+  *out_pool = reinterpret_cast<CatCTRPoolHandle>(pool.release());
+  API_END();
+}
+
 int FLC_CatCTRFitOrderedPerms(const void* data,
                               int data_type,
                               int64_t nrow,
@@ -161,6 +205,45 @@ int FLC_CatCTRFitOrderedPerms(const void* data,
       data, data_type, nrow, ncol, is_row_major, cat_cols, num_cat_cols, y, num_classes,
       sample_weight, max_order, max_pairs, priors, num_priors, n_perms, seed, num_threads,
       use_cuda, gpu_device_id, out_dtype, copy_orig, out_perms, out_perm_len, out_num_cols, &pool);
+  *out_pool = reinterpret_cast<CatCTRPoolHandle>(pool.release());
+  API_END();
+}
+
+int FLC_CatCTRFitOrderedPermsEx(const void* data,
+                                int data_type,
+                                int64_t nrow,
+                                int32_t ncol,
+                                int is_row_major,
+                                const int32_t* cat_cols,
+                                int32_t num_cat_cols,
+                                const double* y,
+                                int32_t num_classes,
+                                const double* sample_weight,
+                                int max_order,
+                                int max_pairs,
+                                int pair_selection_mode,
+                                const double* priors,
+                                int num_priors,
+                                int n_perms,
+                                uint64_t seed,
+                                int num_threads,
+                                int use_cuda,
+                                int gpu_device_id,
+                                int out_dtype,
+                                int copy_orig,
+                                void* const* out_perms,
+                                int64_t out_perm_len,
+                                int32_t* out_num_cols,
+                                CatCTRPoolHandle* out_pool) {
+  API_BEGIN();
+  CHECK_NOTNULL(out_pool);
+  *out_pool = nullptr;
+  std::unique_ptr<Falcata::EmbeddedCatCTRPool> pool;
+  Falcata::FitCatCTROrderedPerms(
+      data, data_type, nrow, ncol, is_row_major, cat_cols, num_cat_cols, y, num_classes,
+      sample_weight, max_order, max_pairs, priors, num_priors, n_perms, seed, num_threads,
+      use_cuda, gpu_device_id, out_dtype, copy_orig, out_perms, out_perm_len, out_num_cols, &pool,
+      pair_selection_mode);
   *out_pool = reinterpret_cast<CatCTRPoolHandle>(pool.release());
   API_END();
 }

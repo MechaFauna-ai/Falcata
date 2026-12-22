@@ -71,6 +71,60 @@ inline uint64_t SplitMix64(uint64_t* state) {
   return z ^ (z >> 31);
 }
 
+inline uint64_t BoundedUniformU64CTR(uint64_t* state, uint64_t bound) {
+  const uint64_t threshold = (-bound) % bound;
+  while (true) {
+    const uint64_t v = SplitMix64(state);
+    if (v >= threshold) return v % bound;
+  }
+}
+
+// Floyd's algorithm (F2): exact uniform random sample of min(nrow, max_rows) distinct
+// row indices in [0, nrow), sorted ascending for cache-friendly reads.
+std::vector<int64_t> SampleCTRRowsUniform(int64_t nrow, int64_t max_rows, uint64_t seed) {
+  std::vector<int64_t> out;
+  if (nrow <= 0 || max_rows <= 0) return out;
+  if (nrow <= max_rows) {
+    out.resize(static_cast<size_t>(nrow));
+    for (int64_t i = 0; i < nrow; ++i) out[static_cast<size_t>(i)] = i;
+    return out;
+  }
+  const size_t k = static_cast<size_t>(max_rows);
+  if (k > (std::numeric_limits<size_t>::max() >> 2)) {
+    Log::Fatal("SampleCTRRowsUniform: max_rows (%zu) overflows hash table capacity", k);
+  }
+  size_t cap = 1;
+  while (cap < k * 2) cap <<= 1;
+  const size_t mask = cap - 1;
+  std::vector<int64_t> table(cap, -1);
+  auto insert_unique = [&](int64_t val) -> bool {
+    uint64_t st = static_cast<uint64_t>(val) ^ seed;
+    size_t pos = static_cast<size_t>(SplitMix64(&st)) & mask;
+    while (true) {
+      if (table[pos] == -1) {
+        table[pos] = val;
+        return true;
+      }
+      if (table[pos] == val) return false;
+      pos = (pos + 1) & mask;
+    }
+  };
+  out.reserve(k);
+  uint64_t rng = seed ^ static_cast<uint64_t>(nrow) ^ (static_cast<uint64_t>(max_rows) << 32);
+  SplitMix64(&rng);
+  for (int64_t j = nrow - max_rows; j < nrow; ++j) {
+    const int64_t t = static_cast<int64_t>(BoundedUniformU64CTR(&rng, static_cast<uint64_t>(j) + 1ULL));
+    int64_t picked = t;
+    if (!insert_unique(t)) {
+      insert_unique(j);
+      picked = j;
+    }
+    out.push_back(picked);
+  }
+  std::sort(out.begin(), out.end());
+  return out;
+}
+
 inline std::vector<double> ComputeRSFCQuantileEdges(std::vector<double>* fin_vals, size_t n_bins) {
   std::vector<double> edges;
   if (fin_vals->size() < 32 || n_bins < 2) return edges;
@@ -332,12 +386,17 @@ void FitCatCTRInternal(const void* data,
                        int32_t max_rsfc_specs,
                        double rsfc_min_gain,
                        int use_cuda,
-                       int gpu_device_id) {
+                       int gpu_device_id,
+                       int pair_selection_mode = 0) {
   void* const out_ctr = (out_perms != nullptr && num_out_perms > 0) ? out_perms[0] : nullptr;
   CHECK_NOTNULL(data);
   CHECK_NOTNULL(y);
   CHECK_NOTNULL(out_pool);
   *out_pool = nullptr;
+  if (pair_selection_mode != 0 && pair_selection_mode != 1) {
+    Log::Fatal("FLC_CatCTRFitTransform: pair_selection_mode (%d) must be 0 (supervised) or 1 (unsupervised)",
+               pair_selection_mode);
+  }
   if (data_type != C_API_DTYPE_FLOAT32 && data_type != C_API_DTYPE_FLOAT64) {
     Log::Fatal("FLC_CatCTRFitTransform: data_type must be float32 or float64, got %d", data_type);
   }
@@ -472,7 +531,9 @@ void FitCatCTRInternal(const void* data,
       (max_order < 0)
           ? -1
           : ((max_order == 0)
-                 ? (is_multiclass ? ((num_classes <= 6) ? 2 : 1) : ((is_rare_binary && n_orig_num >= 10) ? 1 : 2))
+                 ? (is_multiclass
+                        ? ((num_classes <= 6) ? 2 : 1)
+                        : ((pair_selection_mode == 0 && is_rare_binary && n_orig_num >= 10) ? 1 : 2))
                  : max_order);
   const int eff_max_pairs =
       (max_pairs >= 0) ? max_pairs
@@ -524,6 +585,13 @@ void FitCatCTRInternal(const void* data,
     }
   } else if (num_priors < 0 && is_multiclass) {
     eff_priors = {10.0};
+  } else if (num_priors < 0 && pair_selection_mode == 1) {
+    // Strictly label-independent automatic priors in unsupervised mode.
+    if (max_cat_card >= 128 && nrow >= 2000) {
+      eff_priors = {1.0, 10.0, 50.0};
+    } else {
+      eff_priors = {1.0, 10.0};
+    }
   } else if (num_priors < 0 && is_rare_binary && n_orig_num >= 10) {
     const double a_imb = std::round(std::min(200.0, std::max(60.0, 1.8 / std::max(minority_rate, 0.005))));
     eff_priors = {20.0, a_imb};
@@ -594,52 +662,275 @@ void FitCatCTRInternal(const void* data,
         }
       }
     } else if (total_pairs > static_cast<int64_t>(eff_max_pairs)) {
-      const int64_t kMaxScoreRows = 50000;
-      const int64_t step = (nrow > kMaxScoreRows) ? (nrow / kMaxScoreRows) : 1;
-      const int64_t n_sub = (nrow + step - 1) / step;
+      constexpr int64_t kMaxScoreRows = 50000;
+      const uint64_t sub_seed = 0x517cc1b727220a95ULL ^ seed;
+      const std::vector<int64_t> sub_rows = SampleCTRRowsUniform(nrow, kMaxScoreRows, sub_seed);
+      const int64_t n_sub = static_cast<int64_t>(sub_rows.size());
       double sub_w = 0.0;
       std::vector<double> sub_wy(static_cast<size_t>(nt), 0.0);
-      for (int64_t r = 0; r < nrow; r += step) {
+      for (int64_t si = 0; si < n_sub; ++si) {
+        const int64_t r = sub_rows[static_cast<size_t>(si)];
         const double wi = (sample_weight != nullptr) ? sample_weight[r] : 1.0;
         sub_w += wi;
-        if (is_multiclass) {
-          sub_wy[static_cast<size_t>(y_cls[static_cast<size_t>(r)])] += wi;
-        } else {
-          sub_wy[0] += wi * y[r];
+        if (pair_selection_mode == 0) {
+          if (is_multiclass) {
+            sub_wy[static_cast<size_t>(y_cls[static_cast<size_t>(r)])] += wi;
+          } else {
+            sub_wy[0] += wi * y[r];
+          }
         }
       }
-      std::vector<double> sub_priors(static_cast<size_t>(nt), 0.0);
-      for (int32_t t = 0; t < nt; ++t) {
-        sub_priors[static_cast<size_t>(t)] =
-            (sub_w > 0.0) ? (sub_wy[static_cast<size_t>(t)] / sub_w) : global_priors[static_cast<size_t>(t)];
-      }
-      constexpr double kPairSelectPrior = 50.0;
+      struct CandPair {
+        int32_t a;
+        int32_t b;
+        double score;
+      };
+      std::vector<CandPair> cands;
 
-      std::vector<double> col_var_1way(static_cast<size_t>(C), 0.0);
-      {
-        const int v1_threads = std::min<int>(nthreads, static_cast<int>(active_cats.size()));
-        const int64_t n_active = static_cast<int64_t>(active_cats.size());
-        OMP_INIT_EX();
-        #pragma omp parallel for num_threads(v1_threads) schedule(static)
-        for (int64_t ai = 0; ai < n_active; ++ai) {
-          OMP_LOOP_EX_BEGIN();
-          const int32_t ci = active_cats[static_cast<size_t>(ai)];
-          const uint32_t* col_ptr = encoded_cols[static_cast<size_t>(ci)].data();
-          std::vector<KeyRow> kr(static_cast<size_t>(n_sub));
-          int64_t idx = 0;
-          for (int64_t r = 0; r < nrow; r += step) {
-            kr[static_cast<size_t>(idx++)] = KeyRow{static_cast<uint64_t>(col_ptr[static_cast<size_t>(r)]), r};
+      if (pair_selection_mode == 1) {
+        // Strictly unsupervised (label-independent) pair selection via Shannon entropy,
+        // non-redundant joint entropy gain H(a,b) - max(H(a), H(b)), cell support (>= 3),
+        // and normalized mutual information. Never inspects y or y_cls.
+        std::vector<double> col_entropy(static_cast<size_t>(C), 0.0);
+        {
+          const int h1_threads = std::min<int>(nthreads, static_cast<int>(active_cats.size()));
+          const int64_t n_active = static_cast<int64_t>(active_cats.size());
+          OMP_INIT_EX();
+          #pragma omp parallel for num_threads(h1_threads) schedule(static)
+          for (int64_t ai = 0; ai < n_active; ++ai) {
+            OMP_LOOP_EX_BEGIN();
+            const int32_t ci = active_cats[static_cast<size_t>(ai)];
+            const uint32_t* col_ptr = encoded_cols[static_cast<size_t>(ci)].data();
+            std::vector<KeyRow> kr(static_cast<size_t>(n_sub));
+            for (int64_t si = 0; si < n_sub; ++si) {
+              const int64_t r = sub_rows[static_cast<size_t>(si)];
+              kr[static_cast<size_t>(si)] = KeyRow{static_cast<uint64_t>(col_ptr[static_cast<size_t>(r)]), r};
+            }
+            std::sort(kr.begin(), kr.end(), [](const KeyRow& lhs, const KeyRow& rhs) { return lhs.key < rhs.key; });
+            double h_val = 0.0;
+            if (sub_w > 0.0) {
+              for (int64_t i = 0; i < n_sub;) {
+                const uint64_t k = kr[static_cast<size_t>(i)].key;
+                double wc = 0.0;
+                while (i < n_sub && kr[static_cast<size_t>(i)].key == k) {
+                  const int64_t r = kr[static_cast<size_t>(i)].row;
+                  wc += (sample_weight != nullptr) ? sample_weight[r] : 1.0;
+                  ++i;
+                }
+                if (wc > 0.0) {
+                  const double p = wc / sub_w;
+                  if (p > 0.0 && p <= 1.0 && std::isfinite(p)) {
+                    h_val -= p * std::log(p);
+                  }
+                }
+              }
+            }
+            col_entropy[static_cast<size_t>(ci)] = h_val;
+            OMP_LOOP_EX_END();
           }
-          std::sort(kr.begin(), kr.end(), [](const KeyRow& lhs, const KeyRow& rhs) { return lhs.key < rhs.key; });
-          double var_1w = 0.0;
+          OMP_THROW_EX();
+        }
+        auto unsup_desirability = [&](int32_t ci) -> double {
+          const double card = static_cast<double>(col_cards[static_cast<size_t>(ci)]);
+          const double id_pen = (card > 0.35 * static_cast<double>(nrow)) ? 0.05 : 1.0;
+          return (col_entropy[static_cast<size_t>(ci)] + 1e-9) * id_pen;
+        };
+        std::sort(active_cats.begin(), active_cats.end(), [&](int32_t a, int32_t b) {
+          const double sa = unsup_desirability(a);
+          const double sb = unsup_desirability(b);
+          if (sa != sb) return sa > sb;
+          if (col_cards[static_cast<size_t>(a)] != col_cards[static_cast<size_t>(b)]) {
+            return col_cards[static_cast<size_t>(a)] > col_cards[static_cast<size_t>(b)];
+          }
+          return a < b;
+        });
+        const size_t k_top = std::min<size_t>(20, active_cats.size());
+        if (active_cats.size() > k_top) {
+          active_cats.resize(k_top);
+        }
+        cands.reserve(active_cats.size() * (active_cats.size() - 1) / 2);
+        for (size_t i = 0; i < active_cats.size(); ++i) {
+          for (size_t j = i + 1; j < active_cats.size(); ++j) {
+            cands.push_back(CandPair{std::min(active_cats[i], active_cats[j]),
+                                     std::max(active_cats[i], active_cats[j]), 0.0});
+          }
+        }
+        const int p_threads = std::min<int>(nthreads, static_cast<int>(cands.size()));
+        const int64_t n_cands = static_cast<int64_t>(cands.size());
+        OMP_INIT_EX();
+        #pragma omp parallel for num_threads(p_threads) schedule(dynamic, 1)
+        for (int64_t pi = 0; pi < n_cands; ++pi) {
+          OMP_LOOP_EX_BEGIN();
+          const int32_t a = cands[static_cast<size_t>(pi)].a;
+          const int32_t b = cands[static_cast<size_t>(pi)].b;
+          const uint32_t* col_a = encoded_cols[static_cast<size_t>(a)].data();
+          const uint32_t* col_b = encoded_cols[static_cast<size_t>(b)].data();
+          std::vector<KeyRow> pkr(static_cast<size_t>(n_sub));
+          for (int64_t si = 0; si < n_sub; ++si) {
+            const int64_t r = sub_rows[static_cast<size_t>(si)];
+            pkr[static_cast<size_t>(si)] = KeyRow{
+                EmbeddedCatCTRPool::PackKey(col_a[static_cast<size_t>(r)], col_b[static_cast<size_t>(r)], true), r};
+          }
+          std::sort(pkr.begin(), pkr.end(), [](const KeyRow& lhs, const KeyRow& rhs) { return lhs.key < rhs.key; });
+          double h_joint = 0.0;
+          double support_w = 0.0;
+          if (sub_w > 0.0) {
+            for (int64_t i = 0; i < n_sub;) {
+              const uint64_t k = pkr[static_cast<size_t>(i)].key;
+              double wc = 0.0;
+              int64_t cell_cnt = 0;
+              while (i < n_sub && pkr[static_cast<size_t>(i)].key == k) {
+                const int64_t r = pkr[static_cast<size_t>(i)].row;
+                const double wi = (sample_weight != nullptr) ? sample_weight[r] : 1.0;
+                if (wi > 0.0) {
+                  wc += wi;
+                  ++cell_cnt;
+                }
+                ++i;
+              }
+              if (wc > 0.0) {
+                const double p = wc / sub_w;
+                if (p > 0.0 && p <= 1.0 && std::isfinite(p)) {
+                  h_joint -= p * std::log(p);
+                }
+                if (cell_cnt >= 3) {
+                  support_w += wc;
+                }
+              }
+            }
+          }
+          const double ha = col_entropy[static_cast<size_t>(a)];
+          const double hb = col_entropy[static_cast<size_t>(b)];
+          const double raw_h_extra = h_joint - std::max(ha, hb);
+          const double h_extra = (raw_h_extra > 1e-12) ? raw_h_extra : 0.0;
+          const double mi = std::max(0.0, ha + hb - h_joint);
+          const double min_h = std::min(ha, hb);
+          const double nmi = (min_h > 1e-9) ? std::min(1.0, mi / min_h) : 0.0;
+          const double support_frac = (sub_w > 0.0) ? (support_w / sub_w) : 0.0;
+          const double pen_a =
+              (static_cast<double>(col_cards[static_cast<size_t>(a)]) > 0.35 * static_cast<double>(nrow)) ? 0.5 : 1.0;
+          const double pen_b =
+              (static_cast<double>(col_cards[static_cast<size_t>(b)]) > 0.35 * static_cast<double>(nrow)) ? 0.5 : 1.0;
+          // Reward well-supported non-redundant joint entropy gain (h_extra * support_frac),
+          // boosted by normalized mutual information (0.25 + nmi) so coupled domain pairs
+          // outrank unrelated Cartesian products while exact bijections (h_extra == 0) score 0.
+          const double raw_score = (h_extra * support_frac) * (0.25 + nmi) * pen_a * pen_b;
+          cands[static_cast<size_t>(pi)].score = std::isfinite(raw_score) ? raw_score : 0.0;
+          OMP_LOOP_EX_END();
+        }
+        OMP_THROW_EX();
+      } else {
+        std::vector<double> sub_priors(static_cast<size_t>(nt), 0.0);
+        for (int32_t t = 0; t < nt; ++t) {
+          sub_priors[static_cast<size_t>(t)] =
+              (sub_w > 0.0) ? (sub_wy[static_cast<size_t>(t)] / sub_w) : global_priors[static_cast<size_t>(t)];
+        }
+        constexpr double kPairSelectPrior = 50.0;
+
+        std::vector<double> col_var_1way(static_cast<size_t>(C), 0.0);
+        {
+          const int v1_threads = std::min<int>(nthreads, static_cast<int>(active_cats.size()));
+          const int64_t n_active = static_cast<int64_t>(active_cats.size());
+          OMP_INIT_EX();
+          #pragma omp parallel for num_threads(v1_threads) schedule(static)
+          for (int64_t ai = 0; ai < n_active; ++ai) {
+            OMP_LOOP_EX_BEGIN();
+            const int32_t ci = active_cats[static_cast<size_t>(ai)];
+            const uint32_t* col_ptr = encoded_cols[static_cast<size_t>(ci)].data();
+            std::vector<KeyRow> kr(static_cast<size_t>(n_sub));
+            for (int64_t si = 0; si < n_sub; ++si) {
+              const int64_t r = sub_rows[static_cast<size_t>(si)];
+              kr[static_cast<size_t>(si)] = KeyRow{static_cast<uint64_t>(col_ptr[static_cast<size_t>(r)]), r};
+            }
+            std::sort(kr.begin(), kr.end(), [](const KeyRow& lhs, const KeyRow& rhs) { return lhs.key < rhs.key; });
+            double var_1w = 0.0;
+            std::vector<double> ws(static_cast<size_t>(nt), 0.0);
+            for (int64_t i = 0; i < n_sub;) {
+              const uint64_t k = kr[static_cast<size_t>(i)].key;
+              double wc = 0.0;
+              std::fill(ws.begin(), ws.end(), 0.0);
+              int64_t cell_cnt = 0;
+              while (i < n_sub && kr[static_cast<size_t>(i)].key == k) {
+                const int64_t r = kr[static_cast<size_t>(i)].row;
+                const double wi = (sample_weight != nullptr) ? sample_weight[r] : 1.0;
+                wc += wi;
+                if (is_multiclass) {
+                  ws[static_cast<size_t>(y_cls[static_cast<size_t>(r)])] += wi;
+                } else {
+                  ws[0] += wi * y[r];
+                }
+                ++cell_cnt;
+                ++i;
+              }
+              if (cell_cnt >= 3 && wc > 0.0) {
+                double sq = 0.0;
+                for (int32_t t = 0; t < nt; ++t) {
+                  const double sp_t = sub_priors[static_cast<size_t>(t)];
+                  const double mu = (ws[static_cast<size_t>(t)] + kPairSelectPrior * sp_t) / (wc + kPairSelectPrior);
+                  const double d = mu - sp_t;
+                  sq += d * d;
+                }
+                var_1w += wc * sq;
+              }
+            }
+            col_var_1way[static_cast<size_t>(ci)] = (sub_w > 0.0) ? (var_1w / sub_w) : 0.0;
+            OMP_LOOP_EX_END();
+          }
+          OMP_THROW_EX();
+        }
+
+        auto col_desirability = [&](int32_t ci) -> double {
+          const double card = static_cast<double>(col_cards[static_cast<size_t>(ci)]);
+          const double id_pen = (card > 0.35 * static_cast<double>(nrow)) ? 0.05 : 1.0;
+          return (col_var_1way[static_cast<size_t>(ci)] + 1e-9) * id_pen;
+        };
+        std::sort(active_cats.begin(), active_cats.end(), [&](int32_t a, int32_t b) {
+          const double sa = col_desirability(a);
+          const double sb = col_desirability(b);
+          if (sa != sb) return sa > sb;
+          if (col_cards[static_cast<size_t>(a)] != col_cards[static_cast<size_t>(b)]) {
+            return col_cards[static_cast<size_t>(a)] > col_cards[static_cast<size_t>(b)];
+          }
+          return a < b;
+        });
+        const size_t k_top = std::min<size_t>(20, active_cats.size());
+        if (active_cats.size() > k_top) {
+          active_cats.resize(k_top);
+        }
+        cands.reserve(active_cats.size() * (active_cats.size() - 1) / 2);
+        for (size_t i = 0; i < active_cats.size(); ++i) {
+          for (size_t j = i + 1; j < active_cats.size(); ++j) {
+            const int32_t ca = std::min(active_cats[i], active_cats[j]);
+            const int32_t cb = std::max(active_cats[i], active_cats[j]);
+            cands.push_back(CandPair{ca, cb, 0.0});
+          }
+        }
+        const int p_threads = std::min<int>(nthreads, static_cast<int>(cands.size()));
+        const int64_t n_cands = static_cast<int64_t>(cands.size());
+        OMP_INIT_EX();
+        #pragma omp parallel for num_threads(p_threads) schedule(dynamic, 1)
+        for (int64_t pi = 0; pi < n_cands; ++pi) {
+          OMP_LOOP_EX_BEGIN();
+          const int32_t a = cands[static_cast<size_t>(pi)].a;
+          const int32_t b = cands[static_cast<size_t>(pi)].b;
+          const uint32_t* col_a = encoded_cols[static_cast<size_t>(a)].data();
+          const uint32_t* col_b = encoded_cols[static_cast<size_t>(b)].data();
+          std::vector<KeyRow> pkr(static_cast<size_t>(n_sub));
+          for (int64_t si = 0; si < n_sub; ++si) {
+            const int64_t r = sub_rows[static_cast<size_t>(si)];
+            pkr[static_cast<size_t>(si)] = KeyRow{
+                EmbeddedCatCTRPool::PackKey(col_a[static_cast<size_t>(r)], col_b[static_cast<size_t>(r)], true), r};
+          }
+          std::sort(pkr.begin(), pkr.end(), [](const KeyRow& lhs, const KeyRow& rhs) { return lhs.key < rhs.key; });
+          double var_2w = 0.0;
           std::vector<double> ws(static_cast<size_t>(nt), 0.0);
-          for (int64_t i = 0; i < idx;) {
-            const uint64_t k = kr[static_cast<size_t>(i)].key;
+          for (int64_t i = 0; i < n_sub;) {
+            const uint64_t k = pkr[static_cast<size_t>(i)].key;
             double wc = 0.0;
             std::fill(ws.begin(), ws.end(), 0.0);
             int64_t cell_cnt = 0;
-            while (i < idx && kr[static_cast<size_t>(i)].key == k) {
-              const int64_t r = kr[static_cast<size_t>(i)].row;
+            while (i < n_sub && pkr[static_cast<size_t>(i)].key == k) {
+              const int64_t r = pkr[static_cast<size_t>(i)].row;
               const double wi = (sample_weight != nullptr) ? sample_weight[r] : 1.0;
               wc += wi;
               if (is_multiclass) {
@@ -658,106 +949,27 @@ void FitCatCTRInternal(const void* data,
                 const double d = mu - sp_t;
                 sq += d * d;
               }
-              var_1w += wc * sq;
+              var_2w += wc * sq;
             }
           }
-          col_var_1way[static_cast<size_t>(ci)] = (sub_w > 0.0) ? (var_1w / sub_w) : 0.0;
+          const double v2 = (sub_w > 0.0) ? (var_2w / sub_w) : 0.0;
+          const double base_v = std::max(col_var_1way[static_cast<size_t>(a)], col_var_1way[static_cast<size_t>(b)]);
+          const double gain = std::max(0.0, v2 - base_v);
+          const double pen_a =
+              (static_cast<double>(col_cards[static_cast<size_t>(a)]) > 0.35 * static_cast<double>(nrow)) ? 0.5 : 1.0;
+          const double pen_b =
+              (static_cast<double>(col_cards[static_cast<size_t>(b)]) > 0.35 * static_cast<double>(nrow)) ? 0.5 : 1.0;
+          cands[static_cast<size_t>(pi)].score = (gain + 0.1 * v2) * pen_a * pen_b;
           OMP_LOOP_EX_END();
         }
         OMP_THROW_EX();
       }
 
-      auto col_desirability = [&](int32_t ci) -> double {
-        const double card = static_cast<double>(col_cards[static_cast<size_t>(ci)]);
-        const double id_pen = (card > 0.35 * static_cast<double>(nrow)) ? 0.05 : 1.0;
-        return (col_var_1way[static_cast<size_t>(ci)] + 1e-9) * id_pen;
-      };
-      std::sort(active_cats.begin(), active_cats.end(), [&](int32_t a, int32_t b) {
-        const double sa = col_desirability(a);
-        const double sb = col_desirability(b);
-        if (sa != sb) return sa > sb;
-        if (col_cards[static_cast<size_t>(a)] != col_cards[static_cast<size_t>(b)]) {
-          return col_cards[static_cast<size_t>(a)] > col_cards[static_cast<size_t>(b)];
-        }
-        return a < b;
-      });
-      const size_t k_top = std::min<size_t>(20, active_cats.size());
-      if (active_cats.size() > k_top) {
-        active_cats.resize(k_top);
+      if (pair_selection_mode == 1) {
+        cands.erase(
+            std::remove_if(cands.begin(), cands.end(), [](const CandPair& cp) { return !(cp.score > 0.0); }),
+            cands.end());
       }
-      struct CandPair {
-        int32_t a;
-        int32_t b;
-        double score;
-      };
-      std::vector<CandPair> cands;
-      cands.reserve(active_cats.size() * (active_cats.size() - 1) / 2);
-      for (size_t i = 0; i < active_cats.size(); ++i) {
-        for (size_t j = i + 1; j < active_cats.size(); ++j) {
-          const int32_t ca = std::min(active_cats[i], active_cats[j]);
-          const int32_t cb = std::max(active_cats[i], active_cats[j]);
-          cands.push_back(CandPair{ca, cb, 0.0});
-        }
-      }
-      const int p_threads = std::min<int>(nthreads, static_cast<int>(cands.size()));
-      const int64_t n_cands = static_cast<int64_t>(cands.size());
-      OMP_INIT_EX();
-      #pragma omp parallel for num_threads(p_threads) schedule(dynamic, 1)
-      for (int64_t pi = 0; pi < n_cands; ++pi) {
-        OMP_LOOP_EX_BEGIN();
-        const int32_t a = cands[static_cast<size_t>(pi)].a;
-        const int32_t b = cands[static_cast<size_t>(pi)].b;
-        const uint32_t* col_a = encoded_cols[static_cast<size_t>(a)].data();
-        const uint32_t* col_b = encoded_cols[static_cast<size_t>(b)].data();
-        std::vector<KeyRow> pkr(static_cast<size_t>(n_sub));
-        int64_t idx = 0;
-        for (int64_t r = 0; r < nrow; r += step) {
-          pkr[static_cast<size_t>(idx++)] = KeyRow{
-              EmbeddedCatCTRPool::PackKey(col_a[static_cast<size_t>(r)], col_b[static_cast<size_t>(r)], true), r};
-        }
-        std::sort(pkr.begin(), pkr.end(), [](const KeyRow& lhs, const KeyRow& rhs) { return lhs.key < rhs.key; });
-        double var_2w = 0.0;
-        std::vector<double> ws(static_cast<size_t>(nt), 0.0);
-        for (int64_t i = 0; i < idx;) {
-          const uint64_t k = pkr[static_cast<size_t>(i)].key;
-          double wc = 0.0;
-          std::fill(ws.begin(), ws.end(), 0.0);
-          int64_t cell_cnt = 0;
-          while (i < idx && pkr[static_cast<size_t>(i)].key == k) {
-            const int64_t r = pkr[static_cast<size_t>(i)].row;
-            const double wi = (sample_weight != nullptr) ? sample_weight[r] : 1.0;
-            wc += wi;
-            if (is_multiclass) {
-              ws[static_cast<size_t>(y_cls[static_cast<size_t>(r)])] += wi;
-            } else {
-              ws[0] += wi * y[r];
-            }
-            ++cell_cnt;
-            ++i;
-          }
-          if (cell_cnt >= 3 && wc > 0.0) {
-            double sq = 0.0;
-            for (int32_t t = 0; t < nt; ++t) {
-              const double sp_t = sub_priors[static_cast<size_t>(t)];
-              const double mu = (ws[static_cast<size_t>(t)] + kPairSelectPrior * sp_t) / (wc + kPairSelectPrior);
-              const double d = mu - sp_t;
-              sq += d * d;
-            }
-            var_2w += wc * sq;
-          }
-        }
-        const double v2 = (sub_w > 0.0) ? (var_2w / sub_w) : 0.0;
-        const double base_v = std::max(col_var_1way[static_cast<size_t>(a)], col_var_1way[static_cast<size_t>(b)]);
-        const double gain = std::max(0.0, v2 - base_v);
-        const double pen_a =
-            (static_cast<double>(col_cards[static_cast<size_t>(a)]) > 0.35 * static_cast<double>(nrow)) ? 0.5 : 1.0;
-        const double pen_b =
-            (static_cast<double>(col_cards[static_cast<size_t>(b)]) > 0.35 * static_cast<double>(nrow)) ? 0.5 : 1.0;
-        cands[static_cast<size_t>(pi)].score = (gain + 0.1 * v2) * pen_a * pen_b;
-        OMP_LOOP_EX_END();
-      }
-      OMP_THROW_EX();
-
       std::stable_sort(cands.begin(), cands.end(), [](const CandPair& lhs, const CandPair& rhs) {
         if (lhs.score != rhs.score) return lhs.score > rhs.score;
         if (lhs.a != rhs.a) return lhs.a < rhs.a;
@@ -1331,7 +1543,8 @@ void FitCatCTRInternal(const void* data,
               const double pf = fold_prior_other[fold_t_base + static_cast<size_t>(t)];
               for (int32_t pi = 0; pi < n_priors; ++pi) {
                 const double a = eff_priors[static_cast<size_t>(pi)];
-                WriteOutputScalar(out_ctr, out_dtype, base_idx + out_off++, (tr_s + a * pf) / (tr_c + a));
+                WriteOutputScalar(out_ctr, out_dtype, base_idx + out_off++,
+                                  EmbeddedCatCTRPool::ComputeSmoothedCTR(tr_s, tr_c, a, pf));
               }
             }
           }
@@ -1416,7 +1629,8 @@ void FitCatCTRInternal(const void* data,
               const double pf = fold_prior_other[fold_t_base + static_cast<size_t>(t)];
               for (int32_t pi = 0; pi < n_priors; ++pi) {
                 const double a = eff_priors[static_cast<size_t>(pi)];
-                WriteOutputScalar(out_ctr, out_dtype, base_idx + out_off++, (tr_s + a * pf) / (tr_c + a));
+                WriteOutputScalar(out_ctr, out_dtype, base_idx + out_off++,
+                                  EmbeddedCatCTRPool::ComputeSmoothedCTR(tr_s, tr_c, a, pf));
               }
             }
           }
@@ -1458,7 +1672,7 @@ void FitCatCTRInternal(const void* data,
                                     : global_priors[static_cast<size_t>(t)];
               for (int32_t pi = 0; pi < n_priors; ++pi) {
                 const double a = eff_priors[static_cast<size_t>(pi)];
-                const double contrib = ((ps + a * gp) / (pc + a)) * inv_perms;
+                const double contrib = EmbeddedCatCTRPool::ComputeSmoothedCTR(ps, pc, a, gp) * inv_perms;
                 if (separate_perms || p == 0) {
                   WriteOutputScalar(dst_p, out_dtype, base_idx + out_off++, contrib);
                 } else {
@@ -1545,6 +1759,49 @@ void FitCatCTRInternal(const void* data,
   *out_pool = std::move(pool);
 }
 
+int32_t EstimateMaxCatCTRAugCols(int32_t raw_ncol,
+                                 int32_t num_clean_cats,
+                                 int max_order,
+                                 int max_pairs,
+                                 int num_priors,
+                                 int32_t num_classes) {
+  if (raw_ncol <= 0 || num_clean_cats < 0) {
+    Log::Fatal("EstimateMaxCatCTRAugCols: raw_ncol (%d) must be > 0 and num_clean_cats (%d) >= 0",
+               raw_ncol, num_clean_cats);
+  }
+  if (num_classes < 1 || num_classes > EmbeddedCatCTRPool::kMaxTargets) {
+    Log::Fatal("EstimateMaxCatCTRAugCols: num_classes (%d) must lie in [1, %d]",
+               num_classes, EmbeddedCatCTRPool::kMaxTargets);
+  }
+  const int32_t nt = (num_classes >= 2) ? num_classes : 1;
+  // Mirrors eff_priors rules in FitCatCTRInternal: explicit > 0, auto (< 0: 1 for multiclass, <= 3 for scalar), default (0: 2).
+  const int32_t max_priors_alloc = (num_priors > 0) ? num_priors : ((num_priors < 0) ? ((nt > 1) ? 1 : 3) : 2);
+  const int32_t n_cats_1w = (max_order < 0) ? 0 : num_clean_cats;
+  int32_t alloc_max_pairs = 0;
+  if (max_order >= 2 || (max_order == 0 && (nt == 1 || nt <= 6))) {
+    if (max_pairs >= 0) {
+      alloc_max_pairs = max_pairs;
+    } else if (nt > 1 && max_order == 0) {
+      alloc_max_pairs = (nt <= 6) ? 10 : 0;
+    } else {
+      alloc_max_pairs = 45;
+    }
+  }
+  const int64_t all_pairs =
+      static_cast<int64_t>(n_cats_1w) * static_cast<int64_t>(std::max<int32_t>(0, n_cats_1w - 1)) / 2;
+  const int64_t n_pairs = std::min<int64_t>(static_cast<int64_t>(alloc_max_pairs), all_pairs);
+  const int64_t n_specs = static_cast<int64_t>(n_cats_1w) + n_pairs;
+  const int64_t max_i32 = static_cast<int64_t>(std::numeric_limits<int32_t>::max());
+  if (static_cast<int64_t>(max_priors_alloc) > (max_i32 - 1) / static_cast<int64_t>(nt)) {
+    Log::Fatal("EstimateMaxCatCTRAugCols: feats_per_spec overflows int32");
+  }
+  const int64_t fps = 1 + static_cast<int64_t>(nt) * static_cast<int64_t>(max_priors_alloc);
+  if (n_specs > 0 && n_specs > (max_i32 - static_cast<int64_t>(raw_ncol)) / fps) {
+    Log::Fatal("EstimateMaxCatCTRAugCols: estimated augmented column count overflows int32");
+  }
+  return static_cast<int32_t>(static_cast<int64_t>(raw_ncol) + n_specs * fps);
+}
+
 void FitCatCTRPoolAndTransform(const void* data,
                                int data_type,
                                int64_t nrow,
@@ -1574,14 +1831,16 @@ void FitCatCTRPoolAndTransform(const void* data,
                                int32_t max_rsfc_specs,
                                double rsfc_min_gain,
                                int use_cuda,
-                               int gpu_device_id) {
+                               int gpu_device_id,
+                               int pair_selection_mode) {
   void* single_out[1] = {out_ctr};
   FitCatCTRInternal(data, data_type, nrow, ncol, is_row_major, cat_cols, num_cat_cols,
                     y, sample_weight, fold_ids, max_order, max_pairs, priors, num_priors,
                     n_perms, seed, num_threads, out_dtype, copy_orig,
                     (out_ctr != nullptr) ? single_out : nullptr, (out_ctr != nullptr) ? 1 : 0,
                     false, out_ctr_len, out_num_cols, out_pool, num_classes,
-                    num_cols, num_num_cols, max_rsfc_specs, rsfc_min_gain, use_cuda, gpu_device_id);
+                    num_cols, num_num_cols, max_rsfc_specs, rsfc_min_gain, use_cuda, gpu_device_id,
+                    pair_selection_mode);
 }
 
 void FitCatCTROrderedPerms(const void* data,
@@ -1608,7 +1867,8 @@ void FitCatCTROrderedPerms(const void* data,
                            void* const* out_perms,
                            int64_t out_perm_len,
                            int32_t* out_num_cols,
-                           std::unique_ptr<EmbeddedCatCTRPool>* out_pool) {
+                           std::unique_ptr<EmbeddedCatCTRPool>* out_pool,
+                           int pair_selection_mode) {
   if (n_perms < 1) {
     Log::Fatal("FLC_CatCTRFitOrderedPerms: n_perms (%d) must be >= 1", n_perms);
   }
@@ -1623,7 +1883,7 @@ void FitCatCTROrderedPerms(const void* data,
                     n_perms, seed, num_threads, out_dtype, copy_orig,
                     out_perms, (out_perms != nullptr) ? n_perms : 0,
                     true, out_perm_len, out_num_cols, out_pool, num_classes,
-                    nullptr, 0, 0, 0.015, use_cuda, gpu_device_id);
+                    nullptr, 0, 0, 0.015, use_cuda, gpu_device_id, pair_selection_mode);
 }
 
 void TransformCatCTRPoolCPU(const EmbeddedCatCTRPool& pool,

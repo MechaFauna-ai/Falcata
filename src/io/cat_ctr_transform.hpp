@@ -14,6 +14,18 @@
 namespace Falcata {
 
 /*!
+ * \brief Compute a tight, overflow-checked upper bound on the augmented column width
+ *        (``raw_ncol + num_ctr_features``) produced by ``FitCatCTRPoolAndTransform`` with
+ *        ``copy_orig=1`` and ``max_rsfc_specs=0``.
+ */
+int32_t EstimateMaxCatCTRAugCols(int32_t raw_ncol,
+                                 int32_t num_clean_cats,
+                                 int max_order,
+                                 int max_pairs,
+                                 int num_priors,
+                                 int32_t num_classes);
+
+/*!
  * \brief Fit a CatBoost-style 1-way + 2-way categorical CTR pool (plus optional v3 k-way RSFC
  *        Random Subset Feature Compression) and transform the training matrix without target
  *        leakage (fold-clean OOF when ``fold_ids != nullptr``, or multi-permutation Ordered
@@ -51,7 +63,8 @@ void FitCatCTRPoolAndTransform(const void* data,
                                int32_t max_rsfc_specs = 0,
                                double rsfc_min_gain = 0.015,
                                int use_cuda = 0,
-                               int gpu_device_id = 0);
+                               int gpu_device_id = 0,
+                               int pair_selection_mode = 0);
 
 /*!
  * \brief Fit a CatBoost-style 1-way + 2-way categorical CTR pool and emit ``n_perms``
@@ -85,7 +98,8 @@ void FitCatCTROrderedPerms(const void* data,
                            void* const* out_perms,
                            int64_t out_perm_len,
                            int32_t* out_num_cols,
-                           std::unique_ptr<EmbeddedCatCTRPool>* out_pool);
+                           std::unique_ptr<EmbeddedCatCTRPool>* out_pool,
+                           int pair_selection_mode = 0);
 
 #ifdef USE_CUDA
 void FitCatCTROrderedPermsCUDA(
