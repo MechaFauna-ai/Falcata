@@ -16,6 +16,9 @@
     <Filter Include="src\survival">
       <UniqueIdentifier>{9d1c7b82-6c3e-4e8a-9f51-2a3d4b5e6f70}</UniqueIdentifier>
     </Filter>
+    <Filter Include="src\catset">
+      <UniqueIdentifier>{3b5f8e1a-7c4d-4f9b-8e62-1a2c3d4e5f81}</UniqueIdentifier>
+    </Filter>
     <Filter Include="src\io">
       <UniqueIdentifier>{6fcdaf19-880a-45b0-80db-344be9498017}</UniqueIdentifier>
     </Filter>
@@ -359,6 +362,9 @@
     <ClCompile Include="..\src\c_api_survival_forest.cpp">
       <Filter>src</Filter>
     </ClCompile>
+    <ClCompile Include="..\src\c_api_catset.cpp">
+      <Filter>src</Filter>
+    </ClCompile>
     <ClCompile Include="..\src\io\dataset_loader.cpp">
       <Filter>src\io</Filter>
     </ClCompile>
@@ -376,6 +382,9 @@
     </ClCompile>
     <ClCompile Include="..\src\survival\survival_forest.cpp">
       <Filter>src\survival</Filter>
+    </ClCompile>
+    <ClCompile Include="..\src\catset\catset_forest.cpp">
+      <Filter>src\catset</Filter>
     </ClCompile>
     <ClCompile Include="..\src\boosting\gbdt_model_text.cpp">
       <Filter>src\boosting</Filter>
