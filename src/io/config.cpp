@@ -1039,11 +1039,22 @@ void Config::CheckParamConflict(const std::unordered_map<std::string, std::strin
     std::string sw = sparse_oblique_weights;
     std::transform(sw.begin(), sw.end(), sw.begin(),
                    [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-    if (sw == "continuous" || sw == "binary") {
+    if (sw == "continuous" || sw == "binary" || sw == "mhld") {
       sparse_oblique_weights = sw;
     } else {
-      Log::Fatal("Unknown sparse_oblique_weights=%s (expected \"continuous\" or \"binary\").",
+      Log::Fatal("Unknown sparse_oblique_weights=%s (expected \"continuous\", \"binary\", or \"mhld\").",
                  sparse_oblique_weights.c_str());
+    }
+  }
+  {
+    std::string sm = sparse_oblique_split_mode;
+    std::transform(sm.begin(), sm.end(), sm.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    if (sm == "histogram" || sm == "adaptive" || sm == "exact") {
+      sparse_oblique_split_mode = sm;
+    } else {
+      Log::Fatal("Unknown sparse_oblique_split_mode=%s (expected \"histogram\", \"adaptive\", or \"exact\").",
+                 sparse_oblique_split_mode.c_str());
     }
   }
   if (split_axis == std::string("sparse_oblique")) {

@@ -1456,6 +1456,7 @@ if(BUILD_CPP_TEST)
         tests/cpp_tests/test_cuda_ibug.cpp
         tests/cpp_tests/test_cuda_ebm.cpp
         tests/cpp_tests/test_cuda_survival_forest.cpp
+        tests/cpp_tests/test_cuda_oblique_adaptive_mhld.cpp
     )
     set_target_properties(
       testfalcata

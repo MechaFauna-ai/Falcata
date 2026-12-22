@@ -26,6 +26,7 @@
 #include <vector>
 
 #include "cost_effective_gradient_boosting.hpp"
+#include "oblique_mhld_math.hpp"
 
 namespace Falcata {
 
@@ -2597,6 +2598,15 @@ void SerialTreeLearner::TrainSparseOblique(Tree* tree) {
   leaves[0].gain = root_gain;
 
   const bool binary_weights = (config_->sparse_oblique_weights == "binary");
+  const bool mhld_only = (config_->sparse_oblique_weights == "mhld");
+  const bool use_mhld = (config_->sparse_oblique_mhld || mhld_only);
+  const int mhld_max_feats = std::max<int>(2, std::min<int>(ObliqueMHLD::kMaxMhldFeatures,
+                                                            config_->sparse_oblique_mhld_max_features));
+  const double mhld_reg = std::max<double>(1e-12, config_->sparse_oblique_mhld_reg);
+  const bool split_exact_all = (config_->sparse_oblique_split_mode == "exact");
+  const bool split_adaptive = (config_->sparse_oblique_split_mode == "adaptive");
+  const data_size_t exact_threshold = static_cast<data_size_t>(
+      std::max<int>(2, config_->sparse_oblique_exact_threshold));
   const double density = std::max(1.0, config_->sparse_oblique_projection_density_factor);
 
   auto eval_leaf = [&](int leaf_id) {
@@ -2623,9 +2633,11 @@ void SerialTreeLearner::TrainSparseOblique(Tree* tree) {
 
     const int max_ob_proj = std::max(1, config_->sparse_oblique_max_num_projections);
     const double raw_ob_proj = std::pow(static_cast<double>(P), config_->sparse_oblique_num_projections_exponent);
-    const int n_ob_proj = (!std::isfinite(raw_ob_proj) || raw_ob_proj >= static_cast<double>(max_ob_proj))
-                              ? max_ob_proj
-                              : std::max(1, static_cast<int>(std::ceil(raw_ob_proj)));
+    const int n_ob_proj = mhld_only
+                              ? 0
+                              : ((!std::isfinite(raw_ob_proj) || raw_ob_proj >= static_cast<double>(max_ob_proj))
+                                     ? max_ob_proj
+                                     : std::max(1, static_cast<int>(std::ceil(raw_ob_proj))));
     const int n_axis_proj = std::min<int>(P, 64);
 
     struct ProjDef {
@@ -2634,7 +2646,7 @@ void SerialTreeLearner::TrainSparseOblique(Tree* tree) {
       std::vector<double> wts_norm;
     };
     std::vector<ProjDef> projs;
-    projs.reserve(static_cast<size_t>(n_axis_proj + n_ob_proj));
+    projs.reserve(static_cast<size_t>(n_axis_proj + n_ob_proj + 10));
 
     uint64_t rng = CpuObMix64(
         (static_cast<uint64_t>(config_->sparse_oblique_seed) << 32) ^
@@ -2681,16 +2693,266 @@ void SerialTreeLearner::TrainSparseOblique(Tree* tree) {
 
     data_size_t cnt = 0;
     const data_size_t* idx_ptr = data_partition_->GetIndexOnLeaf(leaf_id, &cnt);
+
+    // Supervised gradient-stratum Hellinger-weighted LDA (MHLD) + Fisher projections.
+    if (use_mhld && P >= 1 && cnt >= 4) {
+      const double inv_cnt = 1.0 / static_cast<double>(cnt);
+      const double g_mean = ls.sum_g * inv_cnt;
+      // 1. Two-pass exact mean & centered variance of clipped Newton pseudo-residuals.
+      double sum_r = 0.0;
+      for (data_size_t i = 0; i < cnt; ++i) {
+        const data_size_t row = idx_ptr[i];
+        sum_r += ObliqueMHLD::ClippedPseudoResidual(
+            static_cast<double>(gradients_[row]),
+            static_cast<double>(hessians_[row]));
+      }
+      const double r_mean = sum_r * inv_cnt;
+      double sum_dr2 = 0.0;
+      for (data_size_t i = 0; i < cnt; ++i) {
+        const data_size_t row = idx_ptr[i];
+        const double r = ObliqueMHLD::ClippedPseudoResidual(
+            static_cast<double>(gradients_[row]),
+            static_cast<double>(hessians_[row]));
+        const double dr = r - r_mean;
+        sum_dr2 += dr * dr;
+      }
+      const double r_std = std::sqrt(std::max<double>(0.0, sum_dr2 * inv_cnt));
+
+      // 2. Two-pass centered per-feature node mean & univariate gradient-correlation screening
+      //    (OpenMP-parallel over P active features; skips within-node constant features).
+      std::vector<double> active_means(static_cast<size_t>(P), 0.0);
+      std::vector<double> active_scores(static_cast<size_t>(P), -1.0);
+      const int screen_threads = eval_threads;
+      (void)screen_threads;
+      #pragma omp parallel for num_threads(screen_threads) schedule(static) if (P >= 4 && cnt >= 64)
+      for (int s = 0; s < P; ++s) {
+        const int slot = active_slots[static_cast<size_t>(s)];
+        const NumColInfo& ci = num_cols[static_cast<size_t>(slot)];
+        double sx = 0.0;
+        for (data_size_t i = 0; i < cnt; ++i) {
+          const double v = ci.ValueAt(idx_ptr[i]);
+          sx += std::isnan(v) ? 0.0 : ((v - ci.center) / ci.scale);
+        }
+        const double mx = sx * inv_cnt;
+        active_means[static_cast<size_t>(s)] = mx;
+        double sx2 = 0.0;
+        double sxg = 0.0;
+        for (data_size_t i = 0; i < cnt; ++i) {
+          const data_size_t row = idx_ptr[i];
+          const double v = ci.ValueAt(row);
+          const double dx = (std::isnan(v) ? 0.0 : ((v - ci.center) / ci.scale)) - mx;
+          sx2 += dx * dx;
+          sxg += dx * (static_cast<double>(gradients_[row]) - g_mean);
+        }
+        const double vx = sx2 * inv_cnt;
+        const double cov = sxg * inv_cnt;
+        if (vx > 0.0 && std::isfinite(vx) && std::isfinite(cov)) {
+          active_scores[static_cast<size_t>(s)] = std::fabs(cov) / std::sqrt(vx);
+        }
+      }
+
+      std::vector<std::pair<double, int32_t>> feat_scores;
+      feat_scores.reserve(static_cast<size_t>(P));
+      for (int s = 0; s < P; ++s) {
+        if (active_scores[static_cast<size_t>(s)] >= 0.0) {
+          feat_scores.emplace_back(-active_scores[static_cast<size_t>(s)], s);
+        }
+      }
+
+      if (!feat_scores.empty()) {
+        std::vector<int> sel_active_idx;
+        if (static_cast<int>(feat_scores.size()) <= mhld_max_feats) {
+          sel_active_idx.reserve(feat_scores.size());
+          for (const auto& kv : feat_scores) sel_active_idx.push_back(kv.second);
+        } else {
+          std::stable_sort(feat_scores.begin(), feat_scores.end(),
+                           [&](const std::pair<double, int32_t>& a, const std::pair<double, int32_t>& b) {
+                             if (a.first != b.first) return a.first < b.first;
+                             return active_slots[static_cast<size_t>(a.second)] <
+                                    active_slots[static_cast<size_t>(b.second)];
+                           });
+          sel_active_idx.reserve(static_cast<size_t>(mhld_max_feats));
+          for (int k = 0; k < mhld_max_feats; ++k) sel_active_idx.push_back(feat_scores[static_cast<size_t>(k)].second);
+          std::sort(sel_active_idx.begin(), sel_active_idx.end());
+        }
+
+        const int K = static_cast<int>(sel_active_idx.size());
+        std::vector<int32_t> sel_slots(static_cast<size_t>(K));
+        std::vector<double> sel_scales(static_cast<size_t>(K));
+        std::vector<double> sel_means(static_cast<size_t>(K));
+        for (int j = 0; j < K; ++j) {
+          const int s = sel_active_idx[static_cast<size_t>(j)];
+          const int32_t slot = active_slots[static_cast<size_t>(s)];
+          sel_slots[static_cast<size_t>(j)] = slot;
+          sel_scales[static_cast<size_t>(j)] = num_cols[static_cast<size_t>(slot)].scale;
+          sel_means[static_cast<size_t>(j)] = active_means[static_cast<size_t>(s)];
+        }
+
+        // 3. Accumulate centered MHLD sufficient statistics (OpenMP-parallel for larger nodes,
+        //    deterministically reduced in fixed thread order).
+        const int n_acc_threads = (cnt >= 1024 && eval_threads > 1)
+                                      ? std::min<int>(eval_threads, static_cast<int>(cnt / 512))
+                                      : 1;
+        struct ThreadMhldAcc {
+          double strata_cnt[ObliqueMHLD::kNumMhldStrata] = {};
+          double strata_dx[ObliqueMHLD::kNumMhldStrata * ObliqueMHLD::kMaxMhldFeatures] = {};
+          double sum_dg_dx[ObliqueMHLD::kMaxMhldFeatures] = {};
+          double sum_dx_dx[ObliqueMHLD::kMaxMhldFeatures * ObliqueMHLD::kMaxMhldFeatures] = {};
+        };
+        std::vector<ThreadMhldAcc> t_acc(static_cast<size_t>(n_acc_threads));
+
+        #pragma omp parallel for num_threads(n_acc_threads) schedule(static, 1) if (n_acc_threads > 1)
+        for (int t = 0; t < n_acc_threads; ++t) {
+          const data_size_t beg = static_cast<data_size_t>((static_cast<int64_t>(cnt) * t) / n_acc_threads);
+          const data_size_t end = static_cast<data_size_t>((static_cast<int64_t>(cnt) * (t + 1)) / n_acc_threads);
+          ThreadMhldAcc& acc = t_acc[static_cast<size_t>(t)];
+          double dx_buf[ObliqueMHLD::kMaxMhldFeatures];
+          for (data_size_t i = beg; i < end; ++i) {
+            const data_size_t row = idx_ptr[i];
+            const double g = static_cast<double>(gradients_[row]);
+            const double h = static_cast<double>(hessians_[row]);
+            const double dg = g - g_mean;
+            const int c = ObliqueMHLD::AssignMhldStratum(
+                ObliqueMHLD::ClippedPseudoResidual(g, h), r_mean, r_std);
+            acc.strata_cnt[c] += 1.0;
+            double* sdx = acc.strata_dx + c * K;
+            for (int j = 0; j < K; ++j) {
+              const NumColInfo& ci = num_cols[static_cast<size_t>(sel_slots[static_cast<size_t>(j)])];
+              const double v = ci.ValueAt(row);
+              const double dx = (std::isnan(v) ? 0.0 : ((v - ci.center) / ci.scale)) - sel_means[static_cast<size_t>(j)];
+              dx_buf[j] = dx;
+              sdx[j] += dx;
+              acc.sum_dg_dx[j] += dg * dx;
+            }
+            for (int j = 0; j < K; ++j) {
+              const double dxj = dx_buf[j];
+              for (int l = j; l < K; ++l) {
+                acc.sum_dx_dx[j * K + l] += dxj * dx_buf[l];
+              }
+            }
+          }
+        }
+
+        ObliqueMHLD::MhldNodeStats st;
+        st.K = K;
+        st.total_count = static_cast<double>(cnt);
+        for (int t = 0; t < n_acc_threads; ++t) {
+          const ThreadMhldAcc& acc = t_acc[static_cast<size_t>(t)];
+          for (int c = 0; c < ObliqueMHLD::kNumMhldStrata; ++c) {
+            st.strata_counts[c] += acc.strata_cnt[c];
+            for (int j = 0; j < K; ++j) {
+              st.strata_means_centered[c * K + j] += acc.strata_dx[c * K + j];
+            }
+          }
+          for (int j = 0; j < K; ++j) {
+            st.grad_cov[j] += acc.sum_dg_dx[j];
+            for (int l = j; l < K; ++l) {
+              st.cov_total[j * K + l] += acc.sum_dx_dx[j * K + l];
+            }
+          }
+        }
+        for (int c = 0; c < ObliqueMHLD::kNumMhldStrata; ++c) {
+          if (st.strata_counts[c] > 0.0) {
+            const double inv_sc = 1.0 / st.strata_counts[c];
+            double* sm = st.strata_means_centered + c * K;
+            for (int j = 0; j < K; ++j) sm[j] *= inv_sc;
+          }
+        }
+        for (int j = 0; j < K; ++j) {
+          st.grad_cov[j] = -(st.grad_cov[j] * inv_cnt);
+          for (int l = j; l < K; ++l) {
+            const double cov = st.cov_total[j * K + l] * inv_cnt;
+            st.cov_total[j * K + l] = cov;
+            st.cov_total[l * K + j] = cov;
+          }
+        }
+
+        std::vector<ObliqueMHLD::MhldDirection> mhld_dirs;
+        ObliqueMHLD::SolveMhldProjections(st, sel_slots, sel_scales, mhld_reg, &mhld_dirs);
+        for (auto& md : mhld_dirs) {
+          ProjDef pd;
+          pd.cols.assign(md.col_slots.begin(), md.col_slots.end());
+          pd.wts_norm = std::move(md.weights_norm);
+          pd.wts_eff = std::move(md.weights_eff);
+          projs.push_back(std::move(pd));
+        }
+      }
+    }
+
     const int n_total = static_cast<int>(projs.size());
     std::vector<double> best_gains(static_cast<size_t>(n_total), kMinScore);
     std::vector<double> best_thrs(static_cast<size_t>(n_total), 0.0);
+    const bool use_exact_node = split_exact_all || (split_adaptive && cnt <= exact_threshold);
 
     const int omp_threads = eval_threads;
+    (void)omp_threads;
     #pragma omp parallel for num_threads(omp_threads) schedule(dynamic, 1)
     for (int p = 0; p < n_total; ++p) {
-      constexpr int kHistBinsLocal = 128;
       const ProjDef& pd = projs[static_cast<size_t>(p)];
       const size_t k = pd.cols.size();
+      if (use_exact_node) {
+        struct ZEntry {
+          double z;
+          double g;
+          double h;
+        };
+        std::vector<ZEntry> entries(static_cast<size_t>(cnt));
+        bool all_finite = true;
+        for (data_size_t i = 0; i < cnt; ++i) {
+          const data_size_t row = idx_ptr[i];
+          double z = 0.0;
+          for (size_t j = 0; j < k; ++j) {
+            const NumColInfo& ci = num_cols[static_cast<size_t>(pd.cols[j])];
+            double v = ci.ValueAt(row);
+            if (std::isnan(v)) v = ci.center;
+            z += pd.wts_eff[j] * v;
+          }
+          if (!std::isfinite(z)) {
+            all_finite = false;
+            break;
+          }
+          entries[static_cast<size_t>(i)] = {
+              z, static_cast<double>(gradients_[row]), static_cast<double>(hessians_[row])};
+        }
+        if (!all_finite) continue;
+        std::sort(entries.begin(), entries.end(),
+                  [](const ZEntry& a, const ZEntry& b) { return a.z < b.z; });
+        double lg = 0.0, lh = 0.0;
+        double bg = kMinScore;
+        double bthr = 0.0;
+        for (data_size_t i = 0; i + 1 < cnt; ++i) {
+          lg += entries[static_cast<size_t>(i)].g;
+          lh += entries[static_cast<size_t>(i)].h;
+          const double zi = entries[static_cast<size_t>(i)].z;
+          const double znext = entries[static_cast<size_t>(i + 1)].z;
+          if (zi == znext) continue;
+          const data_size_t lc = i + 1;
+          const data_size_t rc = cnt - lc;
+          const double rh = ls.sum_h - lh;
+          if (lc < config_->min_data_in_leaf || rc < config_->min_data_in_leaf ||
+              lh < config_->min_sum_hessian_in_leaf || rh < config_->min_sum_hessian_in_leaf) {
+            continue;
+          }
+          const double rg = ls.sum_g - lg;
+          const double delta =
+              CpuObLeafGain(lg, lh, lc, ls.output, /*use_smoothing=*/true, config_) +
+              CpuObLeafGain(rg, rh, rc, ls.output, /*use_smoothing=*/true, config_) -
+              ls.gain;
+          if (delta > config_->min_gain_to_split && delta > bg) {
+            bg = delta;
+            double thr = 0.5 * zi + 0.5 * znext;
+            if (!std::isfinite(thr) || !(thr >= zi && thr < znext)) thr = zi;
+            bthr = thr;
+          }
+        }
+        if (bg > kMinScore) {
+          best_gains[static_cast<size_t>(p)] = bg;
+          best_thrs[static_cast<size_t>(p)] = bthr;
+        }
+        continue;
+      }
+
+      constexpr int kHistBinsLocal = 128;
       std::vector<double> zvals(static_cast<size_t>(cnt));
       double z_min = std::numeric_limits<double>::infinity();
       double z_max = -std::numeric_limits<double>::infinity();

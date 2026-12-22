@@ -230,7 +230,12 @@ params = {
     "sparse_oblique_max_num_projections": 256,
     "sparse_oblique_projection_density_factor": 2.0, # avg features per projection (min 2)
     "sparse_oblique_normalization": "min_max",       # "min_max" | "standard_deviation" | "none"
-    "sparse_oblique_weights": "continuous",          # "continuous" ([-1, 1]) | "binary" ({-1, +1})
+    "sparse_oblique_weights": "continuous",          # "continuous" ([-1, 1]) | "binary" ({-1, +1}) | "mhld"
+    "sparse_oblique_split_mode": "adaptive",         # "histogram" | "adaptive" | "exact"
+    "sparse_oblique_exact_threshold": 256,           # exact sort when count <= threshold in "adaptive" mode
+    "sparse_oblique_mhld": True,                     # augment with supervised MHLD projections per node
+    "sparse_oblique_mhld_max_features": 16,          # top-K active features in each MHLD solve (<= 32)
+    "sparse_oblique_mhld_reg": 1e-3,                 # ridge regularization on MHLD covariance
     "sparse_oblique_seed": 17,
     "max_depth": 6,
     "num_leaves": 63,
@@ -238,6 +243,9 @@ params = {
 }
 booster = flc.train(params, dtrain, num_boost_round=300)
 ```
+
+- **Per-Node Adaptive Exact / Histogram Switching (`sparse_oblique_split_mode="adaptive"`)**: Following [arXiv:2603.00326](https://arxiv.org/abs/2603.00326), nodes with `count <= sparse_oblique_exact_threshold` switch to exact sorted split evaluation (single-pass shared-memory bitonic sort on CUDA for `count <= 512`, batched across newly split child leaves; CUB segmented radix sort + block-parallel prefix scan for larger exact nodes), while larger nodes use 128-bin shared-memory histograms — eliminating histogram quantization error on deep small leaves and improving throughput.
+- **Supervised MHLD Oblique Splits (`sparse_oblique_mhld=True` or `sparse_oblique_weights="mhld"`)**: Inspired by YDF 1.5.0's MHLD oblique splits and adapted to second-order GBDT gradients, computes gradient-stratum Hellinger-weighted LDA (using clipped Newton pseudo-residual strata with stratum-mass Hellinger weights) and gradient-weighted ridge-Fisher discriminant projections natively on CPU and GPU from each node's centered covariance over up to `sparse_oblique_mhld_max_features` top gradient-correlated non-constant features. Setting `sparse_oblique_weights="mhld"` automatically enables MHLD (even when `sparse_oblique_mhld=False`), omits random sparse projections, and retains axis-aligned candidates as fallback.
 
 Per-node oblique splits store `oblique_boundaries`, `oblique_features`, `oblique_weights`, and `oblique_imputes` directly inside each tree and serialize in both Falcata `.txt` and `.falb` formats (see [Model Formats & Compatibility](formats-and-compatibility.md)).
 

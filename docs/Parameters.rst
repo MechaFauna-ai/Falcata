@@ -338,9 +338,29 @@ Core Parameters
 
    -  per-feature normalization applied inside sparse oblique projections before combining features
 
--  ``sparse_oblique_weights`` :raw-html:`<a id="sparse_oblique_weights" title="Permalink to this parameter" href="#sparse_oblique_weights">&#x1F517;&#xFE0E;</a>`, default = ``continuous``, type = enum, options: ``continuous``, ``binary``
+-  ``sparse_oblique_weights`` :raw-html:`<a id="sparse_oblique_weights" title="Permalink to this parameter" href="#sparse_oblique_weights">&#x1F517;&#xFE0E;</a>`, default = ``continuous``, type = enum, options: ``continuous``, ``binary``, ``mhld``
 
-   -  weight distribution for sparse oblique projections: ``continuous`` (uniform in [-1, 1]) or ``binary`` ({-1, +1})
+   -  weight distribution for sparse oblique projections: ``continuous`` (uniform in [-1, 1]), ``binary`` ({-1, +1}), or ``mhld`` (supervised gradient-stratum Hellinger-weighted LDA + Fisher projections without random sparse projections; automatically enables MHLD even when ``sparse_oblique_mhld=false`` and keeps axis-aligned candidates as fallback)
+
+-  ``sparse_oblique_split_mode`` :raw-html:`<a id="sparse_oblique_split_mode" title="Permalink to this parameter" href="#sparse_oblique_split_mode">&#x1F517;&#xFE0E;</a>`, default = ``histogram``, type = enum, options: ``histogram``, ``adaptive``, ``exact``
+
+   -  per-node split-finding algorithm for sparse oblique projections: ``histogram`` (128-bin histogram on every node), ``adaptive`` (exact sorted splits for small nodes with ``count <= sparse_oblique_exact_threshold`` and 128-bin histograms for larger nodes, following arXiv:2603.00326), or ``exact`` (exact sorted splits on every node)
+
+-  ``sparse_oblique_exact_threshold`` :raw-html:`<a id="sparse_oblique_exact_threshold" title="Permalink to this parameter" href="#sparse_oblique_exact_threshold">&#x1F517;&#xFE0E;</a>`, default = ``256``, type = int, constraints: ``sparse_oblique_exact_threshold >= 2``
+
+   -  maximum node row count that uses exact sorted split evaluation when ``sparse_oblique_split_mode=adaptive`` (on CUDA, nodes with ``<= 512`` rows use a single-pass shared-memory bitonic sort kernel)
+
+-  ``sparse_oblique_mhld`` :raw-html:`<a id="sparse_oblique_mhld" title="Permalink to this parameter" href="#sparse_oblique_mhld">&#x1F517;&#xFE0E;</a>`, default = ``false``, type = bool
+
+   -  if ``true``, augments random sparse oblique projections with supervised gradient-stratum Hellinger-weighted LDA (MHLD) + Fisher oblique projections at every node; automatically enabled when ``sparse_oblique_weights=mhld``
+
+-  ``sparse_oblique_mhld_max_features`` :raw-html:`<a id="sparse_oblique_mhld_max_features" title="Permalink to this parameter" href="#sparse_oblique_mhld_max_features">&#x1F517;&#xFE0E;</a>`, default = ``16``, type = int, constraints: ``2 <= sparse_oblique_mhld_max_features <= 32``
+
+   -  maximum number of top gradient-correlated active features included in each per-node MHLD covariance/LDA solve
+
+-  ``sparse_oblique_mhld_reg`` :raw-html:`<a id="sparse_oblique_mhld_reg" title="Permalink to this parameter" href="#sparse_oblique_mhld_reg">&#x1F517;&#xFE0E;</a>`, default = ``1e-3``, type = double, constraints: ``sparse_oblique_mhld_reg >= 1e-12``
+
+   -  dimensionless relative ridge regularization (scaled by average diagonal feature variance) added during MHLD oblique projection solves
 
 -  ``sparse_oblique_seed`` :raw-html:`<a id="sparse_oblique_seed" title="Permalink to this parameter" href="#sparse_oblique_seed">&#x1F517;&#xFE0E;</a>`, default = ``17``, type = int
 
