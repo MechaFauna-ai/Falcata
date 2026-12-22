@@ -712,3 +712,55 @@ inter = booster.predict(X_test, pred_interactions=True, device="cuda")
 #   np.allclose(inter.sum(axis=-1), contrib)
 #   np.allclose(inter.sum(axis=(-2, -1)), booster.predict(X_test, raw_score=True))
 ```
+
+---
+
+## 14. Native C++ Conformal Prediction (`ConformalRegressor`, `ConformalClassifier`)
+
+Falcata provides a zero-dependency, OpenMP-parallelized native C++ conformal prediction suite (`FLC_Conformal*` C API, `flc.ConformalRegressor`, `flc.ConformalClassifier`) that pairs directly with Falcata's all-folds GPU `flc.cv()`, `objective="multi_quantile"` vector leaves, `objective="rmse_with_uncertainty"`, and `predict_virtual_ensemble()`:
+
+- **Regression intervals (`ConformalRegressor`)**:
+  - `method="split"`: finite-sample split conformal ($\lceil (1 - \alpha)(n + 1) \rceil$-th residual quantile, returning $[-\infty, +\infty]$ when $(1 - \alpha) w_{\text{test}} > \alpha n$), achieving marginal coverage $\ge 1 - \alpha$ under exchangeability.
+  - `method="normalized"`: locally-weighted adaptive intervals scaled by $\max(\hat{\sigma}(x), \epsilon)$, automatically consuming `[mean, variance]` from `objective="rmse_with_uncertainty"`, uncertainty from `predict_virtual_ensemble(..., predict_type="total_uncertainty")`, or user-supplied `sigma`.
+  - `method="cqr"` and `method="cqr_r"`: additive and multiplicative Conformalized Quantile Regression (Romano et al., 2019; Sesia & Candès, 2020) pairing directly with `objective="multi_quantile"` (automatically aligning lower/upper quantile columns from `quantile_alpha` or explicit `quantile_columns`). If a negative calibrated quantile shrinks an interval past empty (`lower > upper`), it is conservatively collapsed to the zero-width midpoint `[mid, mid]` so `lower <= upper` and non-negative width always hold without reducing coverage.
+  - `method="cv_plus"`, `"normalized_cv_plus"`, `"cqr_cv_plus"`, `"cqr_r_cv_plus"`: Barber et al. (2021) CV+ and Jackknife+ built on `flc.cv(..., return_oof=True, return_cvbooster=True)`. Per-fold residuals are pre-sorted once and evaluated via $O(K \log^2 n)$ weighted-median-of-midpoints selection per test row (zero $N_{\text{test}} \times N_{\text{cal}}$ memory allocation), with an automatic $O(n)$ expected-time weighted quickselect fallback for $K > 256$ (e.g., leave-one-out Jackknife+). Under exchangeability, Jackknife+ carries a worst-case theoretical coverage bound of $1 - 2\alpha$ (and K-fold CV+ its corresponding finite-sample bound), while typically achieving empirical coverage close to $1 - \alpha$.
+- **Non-exchangeable weighted conformal (NexCP, Barber et al., 2023)**: Pass `decay` ($\rho \in (0, 1]$, exponential recency weights $w_i = \rho^{n - 1 - i}$ computed in C++ via `FLC_ConformalExpDecayWeights`) or custom `sample_weight` + `test_weight` to any regression, CV+, or classification method to adapt under temporal drift (e.g., TabReD, Numerai). Note that strict finite-sample coverage guarantees assume exchangeability; under drift, inspect per-era coverage with `flc.conformal_group_coverage`.
+- **Classification prediction sets (`ConformalClassifier`)**:
+  - `method="lac"` (Least Ambiguous Classifier, score $1 - \hat{p}_y$), `method="aps"` (Adaptive Prediction Sets, Romano et al., 2020), and `method="raps"` (Regularized APS, Angelopoulos et al., 2021, with `lambda_reg` and `k_reg`). Both deterministic and randomized modes invert the exact calibrated score (`score <= q_hat`), with optional `allow_empty_sets=False` to guarantee non-empty sets and `row_offset` for independent randomized draws in streaming single-row inference.
+- **Diagnostics & zero-refit multi-alpha queries**: Evaluate any miscoverage level `alpha` on the same calibrated object without refitting, serialize via `pickle` (when wrapping picklable models such as `Booster` or `CVBooster`), and measure coverage, width, Winkler score, set size, singleton/empty rates, and per-group/era coverage via `flc.conformal_regression_metrics`, `flc.conformal_classification_metrics`, and `flc.conformal_group_coverage`.
+
+```python
+import falcata as flc
+
+# 1. Exact CV+ on all-folds GPU CV (O(K log^2 n) per test row in C++)
+cp_cv = flc.ConformalRegressor(method="cv_plus").fit_cv(
+    {"objective": "regression", "device_type": "cuda", "num_leaves": 31, "verbosity": -1},
+    flc.Dataset(X_train, label=y_train),
+    num_boost_round=100,
+    nfold=5,
+)
+y_pred, intervals_90 = cp_cv.predict_interval(X_test, alpha=0.10)
+_, intervals_95 = cp_cv.predict_interval(X_test, alpha=0.05)  # zero refit
+metrics = flc.conformal_regression_metrics(y_test, intervals_90, alpha=0.10)
+
+# 2. CQR with GPU multi_quantile vector leaves (+ optional NexCP recency decay)
+bst_mq = flc.train(
+    {
+        "objective": "multi_quantile",
+        "quantile_alpha": [0.05, 0.5, 0.95],
+        "quantile_non_crossing": True,
+        "tree_mode": "vector_leaf",
+        "device_type": "cuda",
+        "verbosity": -1,
+    },
+    flc.Dataset(X_train, label=y_train),
+    num_boost_round=100,
+)
+cp_cqr = flc.ConformalRegressor(bst_mq, method="cqr").calibrate(X_cal, y_cal, decay=0.995)
+y_med, cqr_intervals = cp_cqr.predict_interval(X_test, alpha=0.10)
+
+# 3. Multiclass RAPS prediction sets
+cc = flc.ConformalClassifier(bst_multiclass, method="raps", lambda_reg=0.02, k_reg=1).calibrate(X_cal, y_cal)
+probs, pred_sets = cc.predict_sets(X_test, alpha=0.10)
+cls_metrics = flc.conformal_classification_metrics(y_test, pred_sets)
+```

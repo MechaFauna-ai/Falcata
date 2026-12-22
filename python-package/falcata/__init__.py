@@ -33,6 +33,14 @@ from .compressor import (
     compress,
     inspect_booster_structure,
 )
+from .conformal import (
+    ConformalClassifier,
+    ConformalRegressor,
+    conformal_classification_metrics,
+    conformal_group_coverage,
+    conformal_quantile,
+    conformal_regression_metrics,
+)
 from .diverse_ensemble import (
     DiverseEnsemble,
     ModelSpec,
@@ -159,6 +167,12 @@ __all__ = [
     "qini_auc_score",
     "auuc_score",
     "uplift_at_k",
+    "ConformalRegressor",
+    "ConformalClassifier",
+    "conformal_quantile",
+    "conformal_regression_metrics",
+    "conformal_classification_metrics",
+    "conformal_group_coverage",
     "FeaturePool",
     "IsolationForest",
     "NeuralTabularModel",

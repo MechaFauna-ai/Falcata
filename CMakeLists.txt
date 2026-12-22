@@ -771,6 +771,7 @@ set(
       src/io/neural_tabular.cpp
       src/isolation/isolation_forest.cpp
       src/causal/causal_forest.cpp
+      src/conformal/conformal.cpp
       src/io/config_auto.cpp
       src/io/config.cpp
       src/io/dense_bin.cpp
@@ -976,6 +977,7 @@ set(
     src/c_api_feature_pool.cpp
     src/c_api_isolation.cpp
     src/c_api_causal.cpp
+    src/c_api_conformal.cpp
     src/c_api_oblique.cpp
     src/c_api.cpp
     src/compressor/auto_compressor.cpp
@@ -1353,6 +1355,7 @@ if(BUILD_CPP_TEST)
       tests/cpp_tests/test_swig_string_array.cpp
       tests/cpp_tests/test_tcp_socket.cpp
       tests/cpp_tests/test_text_reader.cpp
+      tests/cpp_tests/test_conformal.cpp
       tests/cpp_tests/test_threshold_dictionary_bounds.cpp
       tests/cpp_tests/test_trees_to_dataframe.cpp
       tests/cpp_tests/test_update_many_iters.cpp
