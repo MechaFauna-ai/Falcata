@@ -517,9 +517,9 @@ void Config::ResolveFalcataParams() {
 }
 
 bool CheckMultiClassObjective(const std::string& objective) {
-  // multi_regression rides the multiclass plumbing (num_class = target count)
+  // multi_regression and multi_label ride the multiclass plumbing (num_class = target count)
   return (objective == std::string("multiclass") || objective == std::string("multiclassova")
-          || objective == std::string("multi_regression"));
+          || objective == std::string("multi_regression") || objective == std::string("multi_label"));
 }
 
 Config Config::ForPrediction(const char* parameters) {
@@ -613,6 +613,7 @@ void Config::CheckParamConflict(const std::unordered_map<std::string, std::strin
     const bool metric_is_mq = (metric_type == std::string("multi_quantile"));
     bool metric_type_multiclass = (CheckMultiClassObjective(metric_type)
                                    || metric_type == std::string("multi_logloss")
+                                   || metric_type == std::string("multi_binary_logloss")
                                    || metric_type == std::string("multi_error")
                                    || metric_type == std::string("multi_rmse")
                                    || metric_type == std::string("auc_mu")
@@ -642,14 +643,31 @@ void Config::CheckParamConflict(const std::unordered_map<std::string, std::strin
     }
   }
 
+  {
+    std::string sm = Common::Trim(sketch_method);
+    std::transform(sm.begin(), sm.end(), sm.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    if (sm != std::string("auto") && sm != std::string("none") && sm != std::string("top_k") &&
+        sm != std::string("random_proj") && sm != std::string("random_sample")) {
+      Log::Fatal("Unknown sketch_method=%s (expected auto, none, top_k, random_proj, or random_sample).",
+                 sketch_method.c_str());
+    }
+    sketch_method = sm;
+  }
+
+  const auto is_vector_leaf_multi_obj = [](const std::string& obj) {
+    return obj == std::string("multi_regression") || obj == std::string("multi_quantile") ||
+           obj == std::string("multiclass") || obj == std::string("multiclassova") ||
+           obj == std::string("multi_label");
+  };
+
   if (tree_mode == std::string("vector_leaf") && task == TaskType::kTrain) {
-    const bool multi_target =
-        (objective == std::string("multi_regression") || objective == std::string("multi_quantile")) && num_class > 1;
+    const bool multi_target = is_vector_leaf_multi_obj(objective) && num_class > 1;
     if (!multi_target && (objective != std::string("regression") || num_class != 1)) {
       Log::Fatal(
-          "tree_mode=vector_leaf training supports objective=multi_regression or multi_quantile "
-          "with num_class>1 (vector-leaf multi-target) or objective=regression "
-          "with num_class=1 (the T=1 plumbing milestone). Use tree_mode=scalar "
+          "tree_mode=vector_leaf training supports objective=multi_regression, multi_quantile, "
+          "multiclass, multiclassova, or multi_label with num_class>1 (vector-leaf multi-target) "
+          "or objective=regression with num_class=1 (the T=1 plumbing milestone). Use tree_mode=scalar "
           "for the round-robin baseline.");
     }
     if (device_type != std::string("cpu") && device_type != std::string("cuda")) {
@@ -670,7 +688,7 @@ void Config::CheckParamConflict(const std::unordered_map<std::string, std::strin
     if (quant_mode != std::string("none") && !multi_target) {
       Log::Fatal(
           "tree_mode=vector_leaf quantized training needs the multi-target "
-          "configuration (objective=multi_regression with num_class>1); the "
+          "configuration (num_class>1 with a vector-leaf objective); the "
           "T=1 plumbing milestone runs fp64 only. Set quant_mode=none.");
     }
     if (linear_tree) {
@@ -680,9 +698,22 @@ void Config::CheckParamConflict(const std::unordered_map<std::string, std::strin
       Log::Fatal("tree_mode=vector_leaf multi-target training does not yet support post_prune_gamma > 0.");
     }
     if (multi_target) {
-      if (num_class > 16) {
-        Log::Fatal("tree_mode=vector_leaf supports at most 16 targets "
-                   "(num_class=%d requested).", num_class);
+      if (sketch_method == std::string("none")) {
+        if (num_class > 16) {
+          Log::Fatal("tree_mode=vector_leaf with sketch_method=none supports at most 16 targets "
+                     "(num_class=%d requested). Use sketch_method=auto, random_proj, top_k, or random_sample.",
+                     num_class);
+        }
+        if (sketch_outputs > 0 && sketch_outputs != num_class) {
+          Log::Fatal("sketch_outputs=%d conflicts with sketch_method=none and num_class=%d.",
+                     sketch_outputs, num_class);
+        }
+      } else if (sketch_outputs > 0) {
+        const int max_k = std::min(num_class, 16);
+        if (sketch_outputs < 2 || sketch_outputs > max_k) {
+          Log::Fatal("sketch_outputs must be in [2, min(num_class, 16)] = [2, %d] (got %d).",
+                     max_k, sketch_outputs);
+        }
       }
       if (boosting != std::string("gbdt")) {
         Log::Fatal("tree_mode=vector_leaf multi-target training requires "
@@ -732,11 +763,10 @@ void Config::CheckParamConflict(const std::unordered_map<std::string, std::strin
         Log::Fatal("tree_mode=vector_leaf multi-target training is "
                    "single-GPU, single-machine only.");
       }
-      if (boost_from_average && objective != std::string("multi_quantile")) {
-        // per-target init scores would need a per-target AddBias on the first
-        // tree; the first trees fit the target means instead
+      if (boost_from_average && objective == std::string("multi_regression")) {
+        // Keep historical multi_regression vector-leaf default (trees fit means directly).
         Log::Warning("boost_from_average is disabled for vector-leaf "
-                     "multi-target training.");
+                     "multi_regression training.");
         boost_from_average = false;
       }
     }
@@ -998,8 +1028,7 @@ void Config::CheckParamConflict(const std::unordered_map<std::string, std::strin
       // non-quantized path, which matches CPU exactly
       quant_incompatible_request = "interaction constraints";
     } else if (tree_mode == std::string("vector_leaf") &&
-               !((objective == std::string("multi_regression") || objective == std::string("multi_quantile")) &&
-                 num_class > 1)) {
+               !(is_vector_leaf_multi_obj(objective) && num_class > 1)) {
       // multi-target vector-leaf trees DO run quantized (one discretized
       // gradient plane per target); the T=1 plumbing milestone does not
       quant_incompatible_request = "single-target vector-leaf trees";

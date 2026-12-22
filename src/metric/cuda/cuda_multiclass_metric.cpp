@@ -93,6 +93,41 @@ std::vector<double> CUDAMultiRMSEMetric::Eval(const double* score, const Objecti
   return std::vector<double>{std::sqrt(sum_loss / this->sum_weights_)};
 }
 
+CUDAMultiBinaryLoglossMetric::CUDAMultiBinaryLoglossMetric(const Config& config)
+    : CUDAMetricInterface<MultiBinaryLoglossMetric>(config) {}
+
+void CUDAMultiBinaryLoglossMetric::Init(const Metadata& metadata, data_size_t num_data) {
+  CUDAMetricInterface<MultiBinaryLoglossMetric>::Init(metadata, num_data);
+  const int max_num_reduce_blocks = CUDABlockCount(this->num_data_, MULTICLASS_EVAL_BLOCK_SIZE);
+  reduce_block_buffer_.Resize(static_cast<size_t>(max_num_reduce_blocks));
+  reduce_block_buffer_inner_.Resize(1);
+}
+
+std::vector<double> CUDAMultiBinaryLoglossMetric::Eval(const double* score, const ObjectiveFunction* objective) const {
+  if (this->num_data_ <= 0 || this->num_class_ <= 0 || !(this->sum_weights_ > 0.0)) {
+    return std::vector<double>{0.0};
+  }
+  double sigmoid = 1.0;
+  bool use_logits = false;
+  if (objective != nullptr) {
+    double param = 1.0;
+    const auto transform = objective->GetCUDAOutputTransform(&param);
+    if (transform == ObjectiveFunction::CUDAOutputTransform::kSigmoid) {
+      use_logits = true;
+      sigmoid = param;
+    } else {
+      const auto out_transform = objective->DescribeOutputTransform();
+      if (out_transform.kind == ObjectiveFunction::OutputTransformKind::kSigmoid) {
+        use_logits = true;
+        sigmoid = out_transform.param;
+      }
+    }
+  }
+  double sum_loss = 0.0;
+  LaunchEvalKernel(score, use_logits, sigmoid, &sum_loss);
+  return std::vector<double>{sum_loss / this->sum_weights_};
+}
+
 }  // namespace Falcata
 
 #endif  // USE_CUDA

@@ -231,6 +231,9 @@ CUDAEnsembleTrainer::CUDAEnsembleTrainer(const Dataset* train_data, const std::s
   if (base_config_.reg_sqrt) {
     Log::Fatal("CUDAEnsembleTrainer does not support reg_sqrt=true.");
   }
+  if (base_config_.tree_mode == std::string("vector_leaf")) {
+    Log::Fatal("CUDAEnsembleTrainer does not support tree_mode=vector_leaf.");
+  }
   if (!base_config_.forcedsplits_filename.empty()) {
     Log::Fatal("CUDAEnsembleTrainer does not support forcedsplits_filename.");
   }
@@ -376,12 +379,13 @@ CUDAEnsembleTrainer::CUDAEnsembleTrainer(const Dataset* train_data, const std::s
     }
     if (ms.config.linear_tree || ms.config.bagging_by_query || ms.config.num_gpu > 1 ||
         ms.config.data_sample_strategy != "bagging" || ms.config.reg_sqrt ||
+        ms.config.tree_mode == "vector_leaf" ||
         ms.config.langevin || ms.config.model_shrink_rate > 0.0 ||
         !ms.config.forcedsplits_filename.empty() ||
         std::fabs(ms.config.pos_bagging_fraction - 1.0) > kEpsilon ||
         std::fabs(ms.config.neg_bagging_fraction - 1.0) > kEpsilon) {
       Log::Fatal("CUDAEnsembleTrainer: member %zu sets an unsupported override "
-                 "(linear_tree/bagging_by_query/num_gpu>1/goss/mvs/langevin/model_shrink_rate/reg_sqrt/pos_or_neg_bagging_fraction/forcedsplits).",
+                 "(linear_tree/vector_leaf/bagging_by_query/num_gpu>1/goss/mvs/langevin/model_shrink_rate/reg_sqrt/pos_or_neg_bagging_fraction/forcedsplits).",
                  k);
     }
     if (obj_kind_ == ObjKind::kBinary) {

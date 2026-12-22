@@ -1423,6 +1423,7 @@ if(BUILD_CPP_TEST)
         tests/cpp_tests/test_cuda_oblique_transform.cpp
         tests/cpp_tests/test_cuda_pack_radix32.cu
         tests/cpp_tests/test_cuda_pred_early_stop.cpp
+        tests/cpp_tests/test_cuda_vector_leaf_sketchboost.cpp
     )
     set_target_properties(
       testfalcata

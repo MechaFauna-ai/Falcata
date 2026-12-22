@@ -78,7 +78,7 @@ Dataset construction (`flc.Dataset(X, label=y)`) and per-tree feature access are
 The following objectives compute gradients, hessians, and score updates directly on the GPU — with fused min/max reductions for quantized training (`grad_minmax_fuse`), lean reduced-FP64 exponentials with exact-rounding certification (`gradient_fp64_lean`, `softmax_fp64_lean`), and O(N) radix-select leaf renewal for L1/Quantile/MAPE losses:
 
 - **Regression**: `regression` (L2), `regression_l1` (L1), `huber`, `fair`, `poisson`, `quantile`, `mape`, `gamma`, `tweedie`, `multi_regression`
-- **Classification**: `binary`, `focal` / `binary_focal` / `focal_loss`, `cross_entropy`, `cross_entropy_lambda`, `multiclass`, `multiclassova`
+- **Classification**: `binary`, `focal` / `binary_focal` / `focal_loss`, `cross_entropy`, `cross_entropy_lambda`, `multiclass`, `multiclassova`, `multi_label` (`multi_binary_logloss` metric; supports both scalar and SketchBoost `tree_mode="vector_leaf"`)
 - **Ranking**: `lambdarank` (including GPU position debiasing via `Dataset(..., position=...)`), `rank_xendcg`, `query_softmax` (aliases: `querysmax`, `query_smax`, `listnet`; temperature `query_softmax_beta`), `yetirank` (alias: `yeti_rank`; `yetirank_permutations`, `yetirank_decay`, `sigmoid`, `objective_seed` — zero-atomic two-pass adjacent-pair CUDA kernels)
 
 ### Host-Gradient Objectives (Trees Still Grown on GPU)
