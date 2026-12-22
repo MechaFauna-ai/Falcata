@@ -1472,6 +1472,101 @@ FALCATA_C_EXPORT int FLC_EnsembleTrainCUDAEx2(
     double* out_stats_doubles);
 
 /*!
+ * \brief Extended ``FLC_EnsembleTrainCUDAEx2`` adding an optional native wall-clock time limit.
+ *
+ * When ``time_limit_sec > 0``, Phase 1/2 GPU slot schedulers and lockstep loops stop launching new
+ * iterations cleanly at the deadline, preserving each trained member's best validation checkpoint.
+ * Unstarted zero-tree CV members report NaN OOF entries.
+ *
+ * \param train_data Constructed training Dataset handle
+ * \param base_parameters LightGBM-style base parameter string
+ * \param num_members Number of ensemble members K (> 0)
+ * \param member_param_overrides Optional length-K array of per-member parameter override strings
+ * \param member_row_policies Optional length-K array of ``RowMultPolicy`` codes
+ * \param member_fold_ids Array of K holdout fold indices (-1 = none; nullable)
+ * \param member_row_params Array of K floats/doubles: subsample fraction or RUS/ROS target ratio (nullable)
+ * \param member_row_stochastic Array of K ints: non-zero for stochastic Poisson ROS (nullable => 1)
+ * \param member_seeds Array of K uint32 seeds for Philox row_mult generation (nullable)
+ * \param member_max_iterations Array of K per-member max rounds (<=0 uses num_iterations; nullable)
+ * \param member_feature_masks Optional row-major uint8 array of shape ``(num_members, num_total_features)``
+ * \param member_oof_groups Optional length-``num_members`` array of group indices in ``[0, num_oof_groups)``
+ * \param num_oof_groups Number of OOF output groups (``<= 1`` for single-group output)
+ * \param member_apply_base_row_mult Optional length-K uint8 flags controlling ``base_row_mult`` per member
+ * \param member_early_stopping_rounds Optional length-K per-member patience overrides (< 0 inherits global)
+ * \param member_valid_metric_kinds Optional length-K per-member validation metric kind overrides (< 0 inherits global)
+ * \param member_train_starts Optional length-K array of inclusive training row starts (sentinel ``-1``)
+ * \param member_train_ends Optional length-K array of exclusive training row ends (sentinel ``-1``)
+ * \param fold_ids Optional uint8 array of length num_data assigning each row to a CV fold (nullable)
+ * \param base_row_mult Optional uint8 array of length num_data composed into every member's row_mult (nullable)
+ * \param base_row_mult_exempt_fold Optional uint8 array of length num_data recording per-row exempt fold IDs (nullable)
+ * \param shared_feature_sampling Non-zero to share feature_fraction mask across members per iteration
+ * \param num_iterations Global maximum boosting iterations
+ * \param early_stopping_rounds Patience rounds (0 disables early stopping)
+ * \param early_stopping_mode 0=none, 1=mean across folds, 2=per-fold independent early stopping
+ * \param return_oof Non-zero to populate out_oof_preds for CV fold members
+ * \param oof_raw_score Non-zero to write raw margins instead of probabilities into out_oof_preds
+ * \param valid_metric_kind 0=L2 (MSE), 1=RMSE, 2=binary_logloss, 3=binary_focal,
+ *                          4=binary_logloss_calibrated, 5=binary_focal_calibrated,
+ *                          6=multi_logloss, 7=multi_error, 8=ndcg, 9=binary_average_precision
+ * \param time_limit_sec Wall-clock budget in seconds (``0`` = unlimited; must be finite and ``>= 0``).
+ * \param[out] out_boosters Pre-allocated array of K BoosterHandles (caller must free with ``FLC_BoosterFree``)
+ * \param[out] out_best_iterations Optional array of K ints receiving 1-based best iteration per member
+ * \param[out] out_global_best_iteration Optional output receiving 1-based global best iteration
+ * \param[out] out_completed_iterations Optional output receiving completed iterations count
+ * \param[out] out_valid_metrics Optional buffer of size ``max_member_iters * K`` receiving row-major valid metrics
+ * \param[out] out_oof_preds Optional row-major buffer receiving OOF predictions of size
+ *                           ``eff_oof_groups * num_data * num_class``
+ * \param out_oof_preds_cap Capacity in doubles of ``out_oof_preds`` (must be >= ``eff_oof_groups * num_data * num_class``
+ *                          when ``return_oof != 0`` and ``out_oof_preds != NULL``; negative skips capacity check).
+ * \param[out] out_member_train_priors Optional buffer of size K receiving effective positive training priors
+ * \param[out] out_stats_ints Optional buffer of 7 ints receiving run diagnostics
+ * \param[out] out_stats_doubles Optional buffer of 3 doubles receiving VRAM/timing diagnostics
+ * \param[out] out_time_limit_reached Optional int receiving ``1`` if the deadline stopped training early, else ``0``.
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_EnsembleTrainCUDAEx3(
+    DatasetHandle train_data,
+    const char* base_parameters,
+    int num_members,
+    const char* const* member_param_overrides,
+    const int* member_row_policies,
+    const int* member_fold_ids,
+    const double* member_row_params,
+    const int* member_row_stochastic,
+    const uint32_t* member_seeds,
+    const int* member_max_iterations,
+    const uint8_t* member_feature_masks,
+    const int* member_oof_groups,
+    int num_oof_groups,
+    const uint8_t* member_apply_base_row_mult,
+    const int* member_early_stopping_rounds,
+    const int* member_valid_metric_kinds,
+    const int32_t* member_train_starts,
+    const int32_t* member_train_ends,
+    const uint8_t* fold_ids,
+    const uint8_t* base_row_mult,
+    const uint8_t* base_row_mult_exempt_fold,
+    int shared_feature_sampling,
+    int num_iterations,
+    int early_stopping_rounds,
+    int early_stopping_mode,
+    int return_oof,
+    int oof_raw_score,
+    int valid_metric_kind,
+    double time_limit_sec,
+    BoosterHandle* out_boosters,
+    int* out_best_iterations,
+    int* out_global_best_iteration,
+    int* out_completed_iterations,
+    double* out_valid_metrics,
+    double* out_oof_preds,
+    int64_t out_oof_preds_cap,
+    double* out_member_train_priors,
+    int* out_stats_ints,
+    double* out_stats_doubles,
+    int* out_time_limit_reached);
+
+/*!
  * \brief Merge K single-output boosters into one booster:
  *        strided_members == 0: margin_mean (concatenated trees with member k leaves scaled by weights[k]).
  *        strided_members == 1: per-member raw outputs (num_tree_per_iteration = K, zero-stump padded).
@@ -1741,6 +1836,87 @@ FALCATA_C_EXPORT int FLC_EnsembleTrainCPUEx(
     double* out_member_train_priors,
     int* out_stats_ints,
     double* out_stats_doubles);
+
+/*!
+ * \brief Extended ``FLC_EnsembleTrainCPUEx`` adding an optional native wall-clock time limit.
+ *
+ * \param train_data Constructed training Dataset handle
+ * \param base_parameters LightGBM-style base parameter string
+ * \param num_members Number of ensemble members K (> 0)
+ * \param member_param_overrides Optional length-K array of per-member parameter override strings
+ * \param member_row_policies Optional length-K array of ``RowMultPolicy`` codes
+ * \param member_fold_ids Optional length-K holdout fold indices (-1 = none)
+ * \param member_row_params Optional length-K policy parameters (subsample fraction or target ratio)
+ * \param member_row_stochastic Optional length-K flags for stochastic ROS
+ * \param member_seeds Optional length-K RNG seeds for member row multiplicity generation
+ * \param member_max_iterations Optional length-K per-member iteration caps (<= 0 uses ``num_iterations``)
+ * \param member_feature_masks Optional row-major uint8 array of shape ``(num_members, num_total_features)``
+ * \param member_oof_groups Optional length-``num_members`` array of group indices in ``[0, num_oof_groups)``
+ * \param num_oof_groups Number of OOF output rows (``<= 1`` for legacy 1-D ``num_data`` output)
+ * \param member_apply_base_row_mult Optional length-K uint8 flags controlling ``base_row_mult`` per member
+ * \param member_early_stopping_rounds Optional length-K per-member patience overrides (< 0 inherits global)
+ * \param member_valid_metric_kinds Optional length-K per-member validation metric kind overrides (< 0 inherits global)
+ * \param fold_ids Optional length-N uint8 fold assignments for CV holdout & OOF
+ * \param base_row_mult Optional length-N uint8 base row multiplicities composed with member policies
+ * \param base_row_mult_exempt_fold Optional length-N uint8 per-row exempt fold IDs (255 = no exemption)
+ * \param num_iterations Maximum boosting iterations (> 0)
+ * \param early_stopping_rounds Early stopping patience (0 disables early stopping)
+ * \param early_stopping_mode 0 = none, 1 = mean across folds, 2 = per fold
+ * \param return_oof Non-zero to write OOF predictions into ``out_oof_preds`` (NaN for 0-tree CV members)
+ * \param oof_raw_score Non-zero to write raw margins instead of probabilities for binary/focal
+ * \param valid_metric_kind 0 = L2, 1 = RMSE, 2 = binary logloss, 3 = binary focal,
+ *                          4 = calibrated binary logloss, 5 = calibrated binary focal,
+ *                          9 = binary average precision (PR-AUC)
+ * \param time_limit_sec Wall-clock budget in seconds (``0`` = unlimited; must be finite and ``>= 0``).
+ * \param[out] out_boosters Pre-allocated length-K array receiving trained Booster handles (caller frees with ``FLC_BoosterFree``)
+ * \param[out] out_best_iterations Optional length-K array receiving 1-based best iterations (0 if no ES)
+ * \param[out] out_global_best_iteration Optional 1-based best iteration when ``early_stopping_mode == 1``
+ * \param[out] out_completed_iterations Optional number of completed iterations
+ * \param[out] out_valid_metrics Optional row-major validation metric grid of capacity ``num_iterations * K`` doubles
+ * \param[out] out_oof_preds Optional out-of-fold prediction buffer (``num_data`` or ``num_oof_groups * num_data``)
+ * \param[out] out_member_train_priors Optional length-K effective positive training priors
+ * \param[out] out_stats_ints Optional length-7 integer run statistics array
+ * \param[out] out_stats_doubles Optional length-3 floating-point run statistics array
+ * \param[out] out_time_limit_reached Optional int receiving ``1`` if the deadline stopped training early, else ``0``.
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_EnsembleTrainCPUEx2(
+    DatasetHandle train_data,
+    const char* base_parameters,
+    int num_members,
+    const char* const* member_param_overrides,
+    const int* member_row_policies,
+    const int* member_fold_ids,
+    const double* member_row_params,
+    const int* member_row_stochastic,
+    const uint32_t* member_seeds,
+    const int* member_max_iterations,
+    const uint8_t* member_feature_masks,
+    const int* member_oof_groups,
+    int num_oof_groups,
+    const uint8_t* member_apply_base_row_mult,
+    const int* member_early_stopping_rounds,
+    const int* member_valid_metric_kinds,
+    const uint8_t* fold_ids,
+    const uint8_t* base_row_mult,
+    const uint8_t* base_row_mult_exempt_fold,
+    int num_iterations,
+    int early_stopping_rounds,
+    int early_stopping_mode,
+    int return_oof,
+    int oof_raw_score,
+    int valid_metric_kind,
+    double time_limit_sec,
+    BoosterHandle* out_boosters,
+    int* out_best_iterations,
+    int* out_global_best_iteration,
+    int* out_completed_iterations,
+    double* out_valid_metrics,
+    double* out_oof_preds,
+    double* out_member_train_priors,
+    int* out_stats_ints,
+    double* out_stats_doubles,
+    int* out_time_limit_reached);
 
 /*!
  * \brief Merge K single-output boosters (GBDT, DART, RF/ERT) into one booster with optional
@@ -3139,6 +3315,98 @@ FALCATA_C_EXPORT int FLC_EnsembleTrainFoldMembersEx(
     int64_t oof_capacity,
     int64_t* out_total_trees,
     double* out_train_ms);
+
+/*!
+ * \brief Extended ``FLC_EnsembleTrainFoldMembersEx`` adding an optional native wall-clock time limit.
+ *
+ * Fairly slices remaining time across sequential members so earlier folds never starve later folds;
+ * unstarted zero-tree CV members report NaN OOF entries.
+ *
+ * \param train_data Parent Dataset carrying labels, optional weights/init_score, and ``num_data``
+ * \param base_parameters Base LightGBM/Falcata parameter string
+ * \param num_members Number of ensemble members to train (> 0)
+ * \param member_param_overrides Array of ``num_members`` per-member parameter override strings (nullable)
+ * \param member_fold_ids Array of ``num_members`` outer fold IDs in ``[0, 255]``
+ * \param member_max_iterations Optional array of ``num_members`` per-member iteration caps (<= 0 uses ``num_iterations``)
+ * \param member_early_stopping_rounds Optional array of ``num_members`` per-member early stopping rounds (< 0 inherits)
+ * \param member_feature_masks Optional row-major uint8 mask of shape ``(num_members, mask_cols)`` (nullable)
+ * \param mask_cols Width of ``member_feature_masks``
+ * \param member_oof_groups Optional array of ``num_members`` OOF group indices in ``[0, num_oof_groups)`` (nullable)
+ * \param num_oof_groups Number of OOF groups (>= 1 when ``member_oof_groups != NULL``)
+ * \param fold_ids Array of ``fold_ids_len`` uint8 outer fold IDs
+ * \param fold_ids_len Length of ``fold_ids`` (must equal ``num_data`` when ``fold_ids != NULL``)
+ * \param num_iterations Default maximum boosting iterations (> 0)
+ * \param early_stopping_rounds Default early stopping rounds (<= 0 disables)
+ * \param return_oof Non-zero to fill ``out_oof_preds`` with out-of-fold raw margins
+ * \param raw_data Optional raw feature matrix for nested per-fold CatCTR (NULL disables nested CatCTR)
+ * \param raw_data_type Data type of ``raw_data`` (``C_API_DTYPE_FLOAT32`` or ``C_API_DTYPE_FLOAT64``)
+ * \param raw_nrow Number of rows in ``raw_data``
+ * \param raw_ncol Number of raw columns in ``raw_data``
+ * \param raw_is_row_major 1 if ``raw_data`` is row-major, 0 if column-major
+ * \param cat_cols Array of ``num_cat_cols`` 0-based categorical column indices
+ * \param num_cat_cols Number of categorical columns
+ * \param ctr_max_order Maximum CTR combination order: 0 (auto), 1 (1-way), or 2 (1-way + 2-way)
+ * \param ctr_max_pairs Maximum 2-way categorical pairs (< 0 for auto)
+ * \param ctr_pair_selection_mode 0 for supervised target-variance ranking, 1 for unsupervised MI/joint-entropy
+ * \param ctr_priors Optional array of positive smoothing priors (nullable for auto/default)
+ * \param ctr_num_priors Number of smoothing priors (< 0 for auto, 0 for default ``{1.0, 10.0}``)
+ * \param ctr_inner_nfold 0 for Ordered Target Statistics, or ``2..255`` for inner K-fold OOF
+ * \param ctr_n_perms Number of permutations for OTS when ``ctr_inner_nfold == 0`` (>= 1)
+ * \param ctr_seed Deterministic RNG seed for inner folds / OTS permutations / pair subsampling
+ * \param ctr_use_cuda Non-zero to use GPU segmented prefix scan on CUDA builds
+ * \param ctr_gpu_device_id CUDA device ordinal when ``ctr_use_cuda != 0``
+ * \param time_limit_sec Wall-clock budget in seconds (``0`` = unlimited; must be finite and ``>= 0``).
+ * \param[out] out_boosters Output array of ``num_members`` newly allocated ``BoosterHandle``s (caller frees with ``FLC_BoosterFree``)
+ * \param[out] out_best_iterations Optional output array of ``num_members`` best iterations (nullable)
+ * \param[out] out_oof_preds Optional row-major output buffer for OOF predictions with shape ``[row][group][class]`` (nullable)
+ * \param oof_capacity Capacity of ``out_oof_preds`` in elements
+ * \param[out] out_total_trees Optional total trees trained across all members (nullable)
+ * \param[out] out_train_ms Optional wall-clock elapsed time in milliseconds (nullable)
+ * \param[out] out_time_limit_reached Optional int receiving ``1`` if the deadline stopped training early, else ``0``.
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_EnsembleTrainFoldMembersEx2(
+    DatasetHandle train_data,
+    const char* base_parameters,
+    int num_members,
+    const char* const* member_param_overrides,
+    const int* member_fold_ids,
+    const int* member_max_iterations,
+    const int* member_early_stopping_rounds,
+    const uint8_t* member_feature_masks,
+    int mask_cols,
+    const int* member_oof_groups,
+    int num_oof_groups,
+    const uint8_t* fold_ids,
+    int64_t fold_ids_len,
+    int num_iterations,
+    int early_stopping_rounds,
+    int return_oof,
+    const void* raw_data,
+    int raw_data_type,
+    int64_t raw_nrow,
+    int32_t raw_ncol,
+    int raw_is_row_major,
+    const int32_t* cat_cols,
+    int32_t num_cat_cols,
+    int ctr_max_order,
+    int ctr_max_pairs,
+    int ctr_pair_selection_mode,
+    const double* ctr_priors,
+    int ctr_num_priors,
+    int ctr_inner_nfold,
+    int ctr_n_perms,
+    uint64_t ctr_seed,
+    int ctr_use_cuda,
+    int ctr_gpu_device_id,
+    double time_limit_sec,
+    BoosterHandle* out_boosters,
+    int* out_best_iterations,
+    double* out_oof_preds,
+    int64_t oof_capacity,
+    int64_t* out_total_trees,
+    double* out_train_ms,
+    int* out_time_limit_reached);
 
 /*!
  * \brief Return the diverse ensemble family catalog as JSON with native small-N adaptive scaling.
@@ -6855,6 +7123,63 @@ FALCATA_C_EXPORT int FLC_NeuralTabularFitCV(
     double* out_oof,
     double* out_cv_loss,
     NeuralTabularHandle* out_handle);
+
+/*!
+ * \brief Extended ``FLC_NeuralTabularFitCV`` adding an optional native wall-clock time limit.
+ *
+ * Divides remaining time across CV folds so every fold receives balanced epochs and valid OOF predictions.
+ *
+ * \param X_num           Optional float32 row-major numeric matrix ``(n_rows, n_num)`` (nullable when ``n_num == 0``)
+ * \param n_rows          Number of training rows (>= 4)
+ * \param n_num           Number of numeric features (>= 0)
+ * \param X_cat           Optional int32 row-major categorical codes ``(n_rows, n_cat)`` (nullable when ``n_cat == 0``)
+ * \param n_cat           Number of categorical features (>= 0; require ``1 <= n_num + n_cat <= 65536``)
+ * \param y               Target values of length ``n_rows``
+ * \param fold_ids        Integer CV fold IDs of length ``n_rows`` (2..256 distinct folds)
+ * \param task            Task code: 0 = regression, 1 = binary, 2 = multiclass
+ * \param num_classes     Number of classes (1 for regression/binary, ``2..64`` for multiclass)
+ * \param k_members       Number of BatchEnsemble members in ``[1, 16]``
+ * \param hidden_dim      Hidden layer width (0 = auto 128/192, or ``[16, 512]``)
+ * \param max_epochs      Maximum training epochs per fold in ``[1, 1000]``
+ * \param patience        Early-stopping patience in epochs ``[1, 500]``
+ * \param learning_rate   Peak AdamW learning rate (> 0)
+ * \param weight_decay    AdamW weight decay (>= 0)
+ * \param dropout         Hidden dropout rate in ``[0.0, 0.5]``
+ * \param seed            64-bit deterministic RNG seed
+ * \param use_cuda        Non-zero to run on GPU when CUDA is available (falls back to CPU otherwise)
+ * \param num_threads     OpenMP thread count (<= 0 uses default)
+ * \param time_limit_sec  Wall-clock budget in seconds (``0`` = unlimited; must be finite and ``>= 0``).
+ * \param[out] out_oof    Caller-allocated OOF raw predictions (length ``n_rows`` or ``n_rows * num_classes``)
+ * \param[out] out_cv_loss Optional mean CV validation loss (nullable)
+ * \param[out] out_handle Output ``NeuralTabularHandle``; free with ``FLC_NeuralTabularFree``
+ * \param[out] out_time_limit_reached Optional int receiving ``1`` if any fold stopped early due to the deadline, else ``0``.
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_NeuralTabularFitCVEx(
+    const float* X_num,
+    int64_t n_rows,
+    int32_t n_num,
+    const int32_t* X_cat,
+    int32_t n_cat,
+    const double* y,
+    const int32_t* fold_ids,
+    int32_t task,
+    int32_t num_classes,
+    int32_t k_members,
+    int32_t hidden_dim,
+    int32_t max_epochs,
+    int32_t patience,
+    float learning_rate,
+    float weight_decay,
+    float dropout,
+    uint64_t seed,
+    int32_t use_cuda,
+    int32_t num_threads,
+    double time_limit_sec,
+    double* out_oof,
+    double* out_cv_loss,
+    NeuralTabularHandle* out_handle,
+    int* out_time_limit_reached);
 
 /*!
  * \brief Predict raw regression values, binary log-odds, or centered multiclass log-probs using a fitted NeuralTabularHandle.

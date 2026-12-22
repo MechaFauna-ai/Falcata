@@ -74,6 +74,7 @@ struct FoldMemberTrainResult {
   int num_output_classes = 1;
   int64_t total_trees_trained = 0;
   double train_ms = 0.0;
+  bool time_limit_reached = false;
 };
 
 inline size_t CheckedEnsembleOOFElements(const data_size_t num_data,
@@ -117,8 +118,18 @@ inline FoldMemberTrainResult TrainEnsembleFoldMembers(
     int early_stopping_rounds,
     bool return_oof,
     int num_oof_groups,
-    const NestedCatCTRConfig* nested_ctr = nullptr) {
+    const NestedCatCTRConfig* nested_ctr = nullptr,
+    double time_limit_sec = 0.0) {
   CHECK_NOTNULL(train_data);
+  if (!std::isfinite(time_limit_sec) || time_limit_sec < 0.0) {
+    Log::Fatal("FLC_EnsembleTrainFoldMembers: time_limit_sec must be finite and >= 0, got %g", time_limit_sec);
+  }
+  const auto t_deadline_start = std::chrono::steady_clock::now();
+  const bool has_deadline = (time_limit_sec > 0.0);
+  const double clamped_limit_sec = std::min(time_limit_sec, 1e9);
+  const auto train_deadline =
+      t_deadline_start + std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+                             std::chrono::duration<double>(clamped_limit_sec));
   const int num_members = static_cast<int>(specs.size());
   CHECK_GT(num_members, 0);
   if (num_iterations <= 0) {
@@ -615,6 +626,23 @@ inline FoldMemberTrainResult TrainEnsembleFoldMembers(
     const Dataset* ds_tr = cv_member ? shared_train_ds[static_cast<size_t>(sp.fold_id)].get() : train_data;
     const Dataset* ds_va = cv_member ? shared_valid_ds[static_cast<size_t>(sp.fold_id)].get() : nullptr;
 
+    // When a wall-clock deadline is active, check expiration BEFORE heavy validation setup and
+    // give each sequential member a fair share rem / (num_members - m) so fold 0 never starves
+    // subsequent folds; unused time from early-stopped members rolls over automatically.
+    bool member_expired = false;
+    auto member_deadline = train_deadline;
+    if (has_deadline) {
+      const auto now_m = std::chrono::steady_clock::now();
+      if (now_m >= train_deadline) {
+        result.time_limit_reached = true;
+        member_expired = true;
+      } else {
+        const auto rem_dur = train_deadline - now_m;
+        const int rem_members = std::max(1, num_members - m);
+        member_deadline = now_m + (rem_dur / rem_members);
+      }
+    }
+
     std::unique_ptr<ObjectiveFunction> obj(ObjectiveFunction::CreateObjectiveFunction(cfg.objective, cfg));
     if (obj != nullptr) {
       obj->Init(ds_tr->metadata(), ds_tr->num_data());
@@ -638,6 +666,25 @@ inline FoldMemberTrainResult TrainEnsembleFoldMembers(
     bst->Init(&cfg, ds_tr, obj.get(), empty_train_metrics);
     GBDT* gbdt = dynamic_cast<GBDT*>(bst.get());
     CHECK_NOTNULL(gbdt);
+
+    if (member_expired) {
+      result.best_iterations[static_cast<size_t>(m)] = 0;
+      if (return_oof && cv_member) {
+        const auto& vr = fold_valid_rows[static_cast<size_t>(sp.fold_id)];
+        const size_t grp = static_cast<size_t>(sp.oof_group);
+        const size_t C = static_cast<size_t>(num_classes);
+        const double kNan = std::numeric_limits<double>::quiet_NaN();
+        for (size_t idx = 0; idx < vr.size(); ++idx) {
+          const size_t row = static_cast<size_t>(vr[idx]);
+          double* dst = result.oof_predictions.data() + (row * static_cast<size_t>(eff_oof_groups) + grp) * C;
+          for (size_t c = 0; c < C; ++c) {
+            dst[c] = kNan;
+          }
+        }
+      }
+      result.models[static_cast<size_t>(m)] = bst->Clone(0, -1);
+      continue;
+    }
 
     if (!sp.allowed_features.empty()) {
       if (use_nested_ctr && cv_member && fold_ctr_pools[static_cast<size_t>(sp.fold_id)] != nullptr &&
@@ -684,6 +731,10 @@ inline FoldMemberTrainResult TrainEnsembleFoldMembers(
     const double factor = (valid_metric != nullptr) ? valid_metric->factor_to_bigger_better() : -1.0;
 
     for (int iter = 1; iter <= eff_iters; ++iter) {
+      if (has_deadline && std::chrono::steady_clock::now() >= member_deadline) {
+        result.time_limit_reached = true;
+        break;
+      }
       const bool finished = bst->TrainOneIter(nullptr, nullptr);
       if (cv_member && eff_es > 0) {
         const auto evals = bst->GetEvalAt(1);
@@ -713,25 +764,36 @@ inline FoldMemberTrainResult TrainEnsembleFoldMembers(
     result.best_iterations[static_cast<size_t>(m)] = final_best;
 
     if (return_oof && cv_member) {
-      if (best_valid_raw.empty()) {
-        gbdt->CopyValidRawScores(0, &best_valid_raw);
-      }
       const auto& vr = fold_valid_rows[static_cast<size_t>(sp.fold_id)];
       const size_t n_val = vr.size();
-      const int n_out = gbdt->NumberOfClasses();
-      CHECK_EQ(best_valid_raw.size(), n_val * static_cast<size_t>(n_out));
       const size_t grp = static_cast<size_t>(sp.oof_group);
       if (grp >= static_cast<size_t>(eff_oof_groups)) {
         Log::Fatal("FLC_EnsembleTrainFoldMembers: member %d oof_group %d out of range [0, %d)",
                    m, sp.oof_group, eff_oof_groups);
       }
       const size_t C = static_cast<size_t>(num_classes);
-      CHECK_EQ(static_cast<size_t>(n_out), C);
-      for (size_t idx = 0; idx < n_val; ++idx) {
-        const size_t row = static_cast<size_t>(vr[idx]);
-        double* dst = result.oof_predictions.data() + (row * static_cast<size_t>(eff_oof_groups) + grp) * C;
-        for (size_t c = 0; c < C; ++c) {
-          dst[c] = best_valid_raw[c * n_val + idx];
+      if (cur_iter == 0) {
+        const double kNan = std::numeric_limits<double>::quiet_NaN();
+        for (size_t idx = 0; idx < n_val; ++idx) {
+          const size_t row = static_cast<size_t>(vr[idx]);
+          double* dst = result.oof_predictions.data() + (row * static_cast<size_t>(eff_oof_groups) + grp) * C;
+          for (size_t c = 0; c < C; ++c) {
+            dst[c] = kNan;
+          }
+        }
+      } else {
+        if (best_valid_raw.empty()) {
+          gbdt->CopyValidRawScores(0, &best_valid_raw);
+        }
+        const int n_out = gbdt->NumberOfClasses();
+        CHECK_EQ(best_valid_raw.size(), n_val * static_cast<size_t>(n_out));
+        CHECK_EQ(static_cast<size_t>(n_out), C);
+        for (size_t idx = 0; idx < n_val; ++idx) {
+          const size_t row = static_cast<size_t>(vr[idx]);
+          double* dst = result.oof_predictions.data() + (row * static_cast<size_t>(eff_oof_groups) + grp) * C;
+          for (size_t c = 0; c < C; ++c) {
+            dst[c] = best_valid_raw[c * n_val + idx];
+          }
         }
       }
     }

@@ -1832,7 +1832,30 @@ EnsembleTrainResult CUDAEnsembleTrainer::Train(const int num_iterations,
                                                const bool oof_raw_score,
                                                const EnsembleValidMetricKind valid_metric_kind,
                                                const int num_oof_groups,
-                                               const bool need_valid_metrics) {
+                                               const bool need_valid_metrics,
+                                               const double time_limit_sec) {
+  if (!std::isfinite(time_limit_sec) || time_limit_sec < 0.0) {
+    Log::Fatal("CUDAEnsembleTrainer::Train requires finite time_limit_sec >= 0, got %g.", time_limit_sec);
+  }
+  const auto t_deadline_start = std::chrono::steady_clock::now();
+  const bool has_deadline = (time_limit_sec > 0.0);
+  const double clamped_limit_sec = std::min(time_limit_sec, 1e9);
+  const auto train_deadline =
+      t_deadline_start + std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+                             std::chrono::duration<double>(clamped_limit_sec));
+  std::atomic<bool> time_limit_hit{false};
+  // Pure clock predicate: never short-circuits on time_limit_hit so Phase-1's 85% soft cutoff
+  // never starves Phase-2 oblivious workers.
+  const auto is_global_deadline_hit = [&]() -> bool {
+    return has_deadline && (std::chrono::steady_clock::now() >= train_deadline);
+  };
+  const auto check_and_mark_deadline = [&]() -> bool {
+    if (is_global_deadline_hit()) {
+      time_limit_hit.store(true, std::memory_order_relaxed);
+      return true;
+    }
+    return false;
+  };
   if (num_iterations <= 0) {
     Log::Fatal("CUDAEnsembleTrainer::Train requires num_iterations > 0, got %d.", num_iterations);
   }
@@ -2744,7 +2767,7 @@ EnsembleTrainResult CUDAEnsembleTrainer::Train(const int num_iterations,
           ++result.stats.idle_member_steps;
         }
       }
-      if (active.empty()) {
+      if (active.empty() || check_and_mark_deadline()) {
         break;
       }
 
@@ -3401,9 +3424,47 @@ EnsembleTrainResult CUDAEnsembleTrainer::Train(const int num_iterations,
         return std::vector<int>();
       };
 
+      // Reserve 15% of the wall-clock budget for Phase 2 oblivious members when both Phase 1 and Phase 2 exist.
+      const bool reserve_phase2 = has_deadline && !oblivious_members.empty() &&
+                                  (static_cast<int>(oblivious_members.size()) < K);
+      const auto phase1_deadline =
+          reserve_phase2
+              ? (t_deadline_start + std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+                                        std::chrono::duration<double>(clamped_limit_sec * 0.85)))
+              : train_deadline;
+      auto is_phase1_deadline_hit = [&]() -> bool {
+        if (!has_deadline) return false;
+        if (std::chrono::steady_clock::now() >= phase1_deadline) {
+          time_limit_hit.store(true, std::memory_order_relaxed);
+          return true;
+        }
+        return false;
+      };
+
       const auto start_next_iter_on_slot = [&](const int w) {
         int k = slot_member[static_cast<size_t>(w)];
         cudaStream_t exec_stream = slots_[w]->multiclass_exec_stream();
+        if (has_deadline && std::chrono::steady_clock::now() >= phase1_deadline) {
+          bool any_remaining = (k >= 0 && !members_[k]->finished && members_[k]->trained_iters < members_[k]->max_iters);
+          if (!any_remaining) {
+            for (int j = 0; j < K; ++j) {
+              if (member_claimed[static_cast<size_t>(j)] == 0u) {
+                any_remaining = true;
+                break;
+              }
+            }
+          }
+          if (any_remaining) {
+            time_limit_hit.store(true, std::memory_order_relaxed);
+          }
+          if (k >= 0) {
+            members_[k]->finished = true;
+          }
+          slot_member[static_cast<size_t>(w)] = -1;
+          slot_phase[static_cast<size_t>(w)] = SlotPhase::kEmpty;
+          --active_slots;
+          return;
+        }
         while (k >= 0 && (members_[k]->finished || members_[k]->trained_iters >= members_[k]->max_iters)) {
           members_[k]->finished = true;
           const int nxt = claim_next_member(w);
@@ -3452,6 +3513,10 @@ EnsembleTrainResult CUDAEnsembleTrainer::Train(const int num_iterations,
         const int k = claim_next_member(w);
         if (k < 0) {
           continue;
+        }
+        if (is_phase1_deadline_hit()) {
+          members_[k]->finished = true;
+          break;
         }
         slot_member[static_cast<size_t>(w)] = k;
         ++active_slots;
@@ -3664,6 +3729,9 @@ EnsembleTrainResult CUDAEnsembleTrainer::Train(const int num_iterations,
               if (oi >= oblivious_members.size()) {
                 break;
               }
+              if (check_and_mark_deadline()) {
+                break;
+              }
               const int k = oblivious_members[oi];
               {
                 std::lock_guard<std::mutex> lk(ob_cfg_mu);
@@ -3671,6 +3739,9 @@ EnsembleTrainResult CUDAEnsembleTrainer::Train(const int num_iterations,
               }
               MemberState& m = *members_[k];
               while (!m.finished && m.trained_iters < m.max_iters) {
+                if (check_and_mark_deadline()) {
+                  break;
+                }
                 bool skip_this = !m.need_train;
                 const bool need_dyn_bag =
                     !skip_this &&
@@ -3799,7 +3870,7 @@ EnsembleTrainResult CUDAEnsembleTrainer::Train(const int num_iterations,
             ++idle_slots_this_step;
           }
         }
-        if (active_members.empty()) {
+        if (active_members.empty() || check_and_mark_deadline()) {
           break;
         }
         result.stats.idle_member_steps += idle_slots_this_step;
@@ -3945,7 +4016,7 @@ EnsembleTrainResult CUDAEnsembleTrainer::Train(const int num_iterations,
           ++result.stats.idle_member_steps;
         }
       }
-      if (active.empty()) {
+      if (active.empty() || check_and_mark_deadline()) {
         break;
       }
 
@@ -4067,6 +4138,7 @@ EnsembleTrainResult CUDAEnsembleTrainer::Train(const int num_iterations,
   result.stats.completed_iterations = completed_iters;
   result.stats.train_ms =
       std::chrono::duration<double, std::milli>(t_train_end - t_train_start).count();
+  result.stats.time_limit_reached = time_limit_hit.load(std::memory_order_relaxed);
   result.stats.peak_vram_mb = static_cast<double>(total_vram > min_free_vram ? total_vram - min_free_vram : 0) /
                               (1024.0 * 1024.0);
 
@@ -4140,6 +4212,32 @@ EnsembleTrainResult CUDAEnsembleTrainer::Train(const int num_iterations,
     }
     CopyFromCUDADeviceToHost<double>(result.oof_predictions.data(), d_oof_all.RawDataReadOnly(),
                                      total_oof, __FILE__, __LINE__);
+    // Ensure unstarted 0-tree CV members report NaN OOF rather than init_score/0.0 so OOF never
+    // disagrees with an empty exported booster or silently corrupts downstream selectors.
+    const double kNan = std::numeric_limits<double>::quiet_NaN();
+    for (int k = 0; k < K; ++k) {
+      MemberState& m = *members_[k];
+      if (!IsCVMember(m) || m.valid_cnt <= 0 || !m.trees.empty()) {
+        continue;
+      }
+      const auto& v_rows = host_fold_valid_rows_[static_cast<size_t>(m.spec.fold_id)];
+      if (obj_kind_ == ObjKind::kMulticlass) {
+        const size_t group_offset =
+            static_cast<size_t>(m.spec.oof_group) * static_cast<size_t>(num_data_) * static_cast<size_t>(num_class_);
+        for (const data_size_t row : v_rows) {
+          double* dst = result.oof_predictions.data() + group_offset +
+                        static_cast<size_t>(row) * static_cast<size_t>(num_class_);
+          for (int c = 0; c < num_class_; ++c) {
+            dst[c] = kNan;
+          }
+        }
+      } else {
+        const size_t group_offset = static_cast<size_t>(m.spec.oof_group) * static_cast<size_t>(num_data_);
+        for (const data_size_t row : v_rows) {
+          result.oof_predictions[group_offset + static_cast<size_t>(row)] = kNan;
+        }
+      }
+    }
   }
 
   // Package each member's trained trees into a standalone detached GBDT model.

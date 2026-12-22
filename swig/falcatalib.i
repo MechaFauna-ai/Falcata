@@ -55,7 +55,10 @@
 %ignore FLC_EnsembleTrainCPU;
 %ignore FLC_EnsembleTrainCUDAEx;
 %ignore FLC_EnsembleTrainCUDAEx2;
+%ignore FLC_EnsembleTrainCUDAEx3;
 %ignore FLC_EnsembleTrainCPUEx;
+%ignore FLC_EnsembleTrainCPUEx2;
+%ignore FLC_EnsembleTrainFoldMembersEx2;
 %ignore FLC_EnsembleMergeBoostersWithIntercept;
 %ignore FLC_FitNonNegativeRidge;
 %ignore FLC_FitNonNegativeLogistic;
@@ -72,6 +75,7 @@
 %ignore FLC_RFFKernelFitCVMulticlass;
 %ignore FLC_RFFKernelPredictMulticlass;
 %ignore FLC_NeuralTabularFitCV;
+%ignore FLC_NeuralTabularFitCVEx;
 %ignore FLC_NeuralTabularPredict;
 %ignore FLC_NeuralTabularPredictEx;
 %ignore FLC_NeuralTabularGetInfo;

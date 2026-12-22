@@ -63,6 +63,7 @@ struct CpuEnsembleStats {
   double peak_vram_mb = 0.0;
   double slot_init_ms = 0.0;
   double train_ms = 0.0;
+  bool time_limit_reached = false;
 };
 
 struct CpuEnsembleTrainResult {
@@ -181,8 +182,19 @@ inline CpuEnsembleTrainResult TrainEnsembleCPU(
     int valid_metric_kind,
     int num_oof_groups = 1,
     const uint8_t* base_exempt_fold = nullptr,
-    bool need_valid_metrics = true) {
+    bool need_valid_metrics = true,
+    double time_limit_sec = 0.0) {
   CHECK_NOTNULL(train_data);
+  if (!std::isfinite(time_limit_sec) || time_limit_sec < 0.0) {
+    Log::Fatal("FLC_EnsembleTrainCPU: time_limit_sec must be finite and >= 0, got %g", time_limit_sec);
+  }
+  const auto t_deadline_start = std::chrono::steady_clock::now();
+  const bool has_deadline = (time_limit_sec > 0.0);
+  const double clamped_limit_sec = std::min(time_limit_sec, 1e9);
+  const auto train_deadline =
+      t_deadline_start + std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+                             std::chrono::duration<double>(clamped_limit_sec));
+  bool time_limit_hit = false;
   const int num_members = static_cast<int>(specs.size());
   CHECK_GT(num_members, 0);
   const int eff_oof_groups = std::max(1, num_oof_groups);
@@ -642,7 +654,21 @@ inline CpuEnsembleTrainResult TrainEnsembleCPU(
   std::vector<BinaryAPRow> ap_scratch;
 
   for (int iter = 1; iter <= max_overall_iters; ++iter) {
+    if (has_deadline && std::chrono::steady_clock::now() >= train_deadline) {
+      bool any_left = false;
+      for (int m = 0; m < num_members; ++m) {
+        if (!members[static_cast<size_t>(m)].stopped && iter <= members[static_cast<size_t>(m)].max_iters) {
+          any_left = true;
+          break;
+        }
+      }
+      if (any_left) {
+        time_limit_hit = true;
+      }
+      break;
+    }
     bool any_trained = false;
+    bool mid_iter_timeout = false;
     double iter_metric_sum = 0.0;
     int iter_metric_cnt = 0;
 
@@ -661,6 +687,11 @@ inline CpuEnsembleTrainResult TrainEnsembleCPU(
           }
         }
         continue;
+      }
+      if (has_deadline && std::chrono::steady_clock::now() >= train_deadline) {
+        time_limit_hit = true;
+        mid_iter_timeout = true;
+        break;
       }
       any_trained = true;
       const bool finished = st.boosting->TrainOneIter(nullptr, nullptr);
@@ -714,6 +745,22 @@ inline CpuEnsembleTrainResult TrainEnsembleCPU(
     }
 
     if (!any_trained) {
+      break;
+    }
+    if (mid_iter_timeout) {
+      // Preserve partial-round metrics for members that finished this round (filling unrun members with NaN)
+      // so best_iterations[m] <= completed_iters == valid_metrics.rows() always holds, without updating mean-ES.
+      completed_iters = iter;
+      if (need_valid_metrics) {
+        const double kNan = std::numeric_limits<double>::quiet_NaN();
+        for (int m_rem = 0; m_rem < num_members; ++m_rem) {
+          auto& st_rem = members[static_cast<size_t>(m_rem)];
+          if (!st_rem.stopped && st_rem.boosting->GetCurrentIteration() < iter) {
+            result.valid_metrics[static_cast<size_t>(iter - 1) * static_cast<size_t>(num_members) +
+                                 static_cast<size_t>(m_rem)] = kNan;
+          }
+        }
+      }
       break;
     }
     completed_iters = iter;
@@ -779,21 +826,28 @@ inline CpuEnsembleTrainResult TrainEnsembleCPU(
     if (return_oof && st.has_valid) {
       const size_t group_offset =
           static_cast<size_t>(specs[static_cast<size_t>(m)].oof_group) * static_cast<size_t>(num_data);
-      const double* oof_src = nullptr;
-      if (((use_es_per_fold && st.eff_es_rounds > 0) || use_es_mean) && !st.best_valid_preds.empty()) {
-        oof_src = st.best_valid_preds.data();
-      } else {
-        int64_t pred_len = 0;
-        oof_src = st.gbdt_ptr->GetValidRawScore(0, &pred_len);
-        CHECK_EQ(pred_len, static_cast<int64_t>(st.valid_rows_ptr->size()));
-      }
       const auto& vr = *st.valid_rows_ptr;
-      for (size_t idx = 0; idx < vr.size(); ++idx) {
-        double val = oof_src[idx];
-        if (st.is_binary && !oof_raw_score) {
-          val = detail::StableSigmoidCpu(st.config.sigmoid * val);
+      if (st.boosting->GetCurrentIteration() == 0) {
+        const double kNan = std::numeric_limits<double>::quiet_NaN();
+        for (size_t idx = 0; idx < vr.size(); ++idx) {
+          result.oof_predictions[group_offset + static_cast<size_t>(vr[idx])] = kNan;
         }
-        result.oof_predictions[group_offset + static_cast<size_t>(vr[idx])] = val;
+      } else {
+        const double* oof_src = nullptr;
+        if (((use_es_per_fold && st.eff_es_rounds > 0) || use_es_mean) && !st.best_valid_preds.empty()) {
+          oof_src = st.best_valid_preds.data();
+        } else {
+          int64_t pred_len = 0;
+          oof_src = st.gbdt_ptr->GetValidRawScore(0, &pred_len);
+          CHECK_EQ(pred_len, static_cast<int64_t>(st.valid_rows_ptr->size()));
+        }
+        for (size_t idx = 0; idx < vr.size(); ++idx) {
+          double val = oof_src[idx];
+          if (st.is_binary && !oof_raw_score) {
+            val = detail::StableSigmoidCpu(st.config.sigmoid * val);
+          }
+          result.oof_predictions[group_offset + static_cast<size_t>(vr[idx])] = val;
+        }
       }
     }
 
@@ -816,6 +870,7 @@ inline CpuEnsembleTrainResult TrainEnsembleCPU(
       std::chrono::duration<double, std::milli>(t_init_end - t_init_start).count();
   result.stats.train_ms =
       std::chrono::duration<double, std::milli>(t_train_end - t_train_start).count();
+  result.stats.time_limit_reached = time_limit_hit;
   return result;
 }
 

@@ -28,6 +28,7 @@ from .ensemble import (
     Bags,
     Ensemble,
     _stable_sigmoid,
+    _validate_time_limit_sec,
     fit_caruana_greedy,
     merge_boosters,
     optimize_binary_threshold,
@@ -1681,6 +1682,7 @@ class DiverseEnsemble:
         stage1_rounds: int = 200,
         stage1_early_stopping: int = 30,
         stage2_top_k: int = 18,
+        time_limit: Optional[float] = None,
     ):
         if task not in ("binary", "regression", "multiclass"):
             raise ValueError(f"task must be 'binary', 'regression', or 'multiclass', got {task!r}")
@@ -1982,6 +1984,10 @@ class DiverseEnsemble:
         self.stage1_rounds: int = int(stage1_rounds)
         self.stage1_early_stopping: int = int(stage1_early_stopping)
         self.stage2_top_k: int = int(stage2_top_k)
+        self.time_limit: Optional[float] = (
+            _validate_time_limit_sec(time_limit, "time_limit") if time_limit is not None else None
+        )
+        self.time_limit_reached_: bool = False
 
         self.specs_: List[ModelSpec] = []
         self.successive_halving_applied_: bool = False
@@ -2578,6 +2584,26 @@ class DiverseEnsemble:
         self.tomek_rows_removed_ = int(np.sum(keep == 0))
         return keep, exempt
 
+    def _interleave_positions_by_archetype(self, spec_indices: List[int], base_params: Dict[str, Any]) -> List[int]:
+        """Round-robin interleave spec positions across model archetypes (placing slow DART last)."""
+        buckets: Dict[int, List[int]] = {}
+        dart_positions: List[int] = []
+        for pos, si in enumerate(spec_indices):
+            sp = self.specs_[si]
+            if _resolve_boosting_kind(base_params, sp.params) == "dart":
+                dart_positions.append(pos)
+                continue
+            aid = _spec_archetype_id(sp, base_params)
+            buckets.setdefault(aid, []).append(pos)
+        order: List[int] = []
+        bucket_lists = list(buckets.values())
+        while any(bucket_lists):
+            for bl in bucket_lists:
+                if bl:
+                    order.append(bl.pop(0))
+        order.extend(dart_positions)
+        return order
+
     def _train_group(
         self,
         group_indices: List[int],
@@ -2589,6 +2615,7 @@ class DiverseEnsemble:
         tomek_keep: Optional[np.ndarray] = None,
         tomek_exempt: Optional[np.ndarray] = None,
         seed_offset: int = 0,
+        time_limit: Optional[float] = None,
     ) -> Tuple[List[List[Booster]], np.ndarray, List[Dict[str, Any]]]:
         """Train all ModelSpecs sharing ONE constructed GPU Dataset.
 
@@ -2599,13 +2626,23 @@ class DiverseEnsemble:
         """
         n_rows = ds.num_data()
         n_grp = len(group_indices)
-        oof_grp = np.empty((n_rows, n_grp), dtype=np.float64)
-        boosters_grp: List[List[Booster]] = []
-        stats_grp: List[Dict[str, Any]] = []
+        oof_grp = np.full((n_rows, n_grp), np.nan, dtype=np.float64)
+        boosters_grp: List[List[Booster]] = [[] for _ in range(n_grp)]
+        stats_grp: List[Dict[str, Any]] = [
+            {"name": self.specs_[si].name, "train_s": 0.0, "trees_trained": 0, "effective_trees": 0}
+            for si in group_indices
+        ]
+        grp_deadline: Optional[float] = (time.perf_counter() + float(time_limit)) if time_limit is not None else None
 
         if self.batch_mode == "by_family" or n_grp == 1:
             for pos, spec_idx in enumerate(group_indices):
                 sp = self.specs_[spec_idx]
+                rem_fam: Optional[float] = None
+                if grp_deadline is not None:
+                    rem_fam = grp_deadline - time.perf_counter()
+                    if rem_fam <= 0.0:
+                        self.time_limit_reached_ = True
+                        break
                 t0 = time.perf_counter()
                 fam_params = dict(base_params)
                 fam_params.update(_canonicalize_params(sp.params))
@@ -2638,31 +2675,37 @@ class DiverseEnsemble:
                     return_oof=True,
                     oof_raw_score=True,
                     collect_valid_metrics=False,
+                    time_limit=rem_fam,
                 )
+                if ens.time_limit_reached_:
+                    self.time_limit_reached_ = True
                 dt = time.perf_counter() - t0
                 assert ens.oof_predictions_ is not None
                 oof_grp[:, pos] = ens.oof_predictions_
-                boosters_grp.append(ens.boosters_)
+                boosters_grp[pos] = ens.boosters_
                 n_trees_fam = sum(b.best_iteration if b.best_iteration > 0 else b.num_trees() for b in ens.boosters_)
-                stats_grp.append(
-                    {
-                        "name": sp.name,
-                        "imbalance": _describe_imbalance(sp, fam_params),
-                        "boosting": fam_params.get("boosting", "gbdt"),
-                        "extra_trees": bool(fam_params.get("extra_trees", False)),
-                        "oblique": sp.oblique,
-                        "train_s": float(dt),
-                        "trees_trained": int(ens.cost_report().get("total_trees_trained", n_trees_fam)),
-                        "effective_trees": int(n_trees_fam),
-                        "trees_per_sec": float(
-                            ens.cost_report().get("total_trees_trained", n_trees_fam) / max(dt, 1e-9)
-                        ),
-                        "peak_vram_mb": float(ens.cost_report().get("peak_vram_mb", 0.0)),
-                    }
-                )
+                stats_grp[pos] = {
+                    "name": sp.name,
+                    "imbalance": _describe_imbalance(sp, fam_params),
+                    "boosting": fam_params.get("boosting", "gbdt"),
+                    "extra_trees": bool(fam_params.get("extra_trees", False)),
+                    "oblique": sp.oblique,
+                    "train_s": float(dt),
+                    "trees_trained": int(ens.cost_report().get("total_trees_trained", n_trees_fam)),
+                    "effective_trees": int(n_trees_fam),
+                    "trees_per_sec": float(ens.cost_report().get("total_trees_trained", n_trees_fam) / max(dt, 1e-9)),
+                    "peak_vram_mb": float(ens.cost_report().get("peak_vram_mb", 0.0)),
+                }
             return boosters_grp, oof_grp, stats_grp
 
         # batch_mode == "all_at_once": pack EVERY family x nfold into ONE SINGLE native Ensemble call!
+        # When time_limit is set, round-robin interleave execution order across family archetypes while
+        # preserving exact per-spec RNG seeds so any mid-run deadline leaves a diverse trained subset.
+        if time_limit is not None and n_grp > 2:
+            exec_pos_order = self._interleave_positions_by_archetype(group_indices, base_params)
+        else:
+            exec_pos_order = list(range(n_grp))
+
         member_dicts: List[Dict[str, Any]] = []
         member_fids: List[int] = []
         member_oof_grps: List[int] = []
@@ -2675,7 +2718,8 @@ class DiverseEnsemble:
         max_rounds = 1
         any_tomek_used = False
 
-        for pos, si in enumerate(group_indices):
+        for pos in exec_pos_order:
+            si = group_indices[pos]
             sp = self.specs_[si]
             boosting_kind = _resolve_boosting_kind(base_params, sp.params)
             if boosting_kind in ("rf", "dart"):
@@ -2741,20 +2785,22 @@ class DiverseEnsemble:
             return_oof=True,
             oof_raw_score=True,
             collect_valid_metrics=False,
+            time_limit=time_limit,
         )
+        if ens.time_limit_reached_:
+            self.time_limit_reached_ = True
         dt_train = time.perf_counter() - t0
         if ens.oof_predictions_ is None:
             raise FalcataError("Expected native 2-D OOF predictions from Ensemble.fit(return_oof=True).")
         oof_2d = ens.oof_predictions_
-        boosters_grp = [[] for _ in range(n_grp)]
-        stats_grp = [{} for _ in range(n_grp)]
         total_trees_report = ens.cost_report().get("total_trees_trained", 0)
         peak_vram_mb = float(ens.cost_report().get("peak_vram_mb", 0.0))
-        for pos, si in enumerate(group_indices):
+        for exec_idx, pos in enumerate(exec_pos_order):
+            si = group_indices[pos]
             sp = self.specs_[si]
             fam_params = dict(base_params)
             fam_params.update(_canonicalize_params(sp.params))
-            fam_bsts = ens.boosters_[pos * self.nfold_ : (pos + 1) * self.nfold_]
+            fam_bsts = ens.boosters_[exec_idx * self.nfold_ : (exec_idx + 1) * self.nfold_]
             boosters_grp[pos] = fam_bsts
             oof_grp[:, pos] = oof_2d[pos]
             n_trees_eff = sum(b.best_iteration if b.best_iteration > 0 else b.num_trees() for b in fam_bsts)
@@ -2785,8 +2831,9 @@ class DiverseEnsemble:
         *,
         spec_feature_masks: Optional[Dict[int, np.ndarray]] = None,
         seed_offset: int = 0,
+        time_limit: Optional[float] = None,
     ) -> Tuple[List[List[Booster]], np.ndarray, List[Dict[str, Any]]]:
-        """Train all multiclass families across all CV folds via native C++ ``FLC_EnsembleTrainFoldMembers``."""
+        """Train all multiclass families across all CV folds via native C++ ``FLC_EnsembleTrainFoldMembersEx2``."""
         n_grp = len(spec_indices)
         n_feat = ds_unified.num_feature()
         overrides: List[Dict[str, Any]] = []
@@ -2798,7 +2845,13 @@ class DiverseEnsemble:
         has_masks = spec_feature_masks is not None
         ones_mask = np.ones(n_feat, dtype=np.uint8) if has_masks else None
 
-        for grp_pos, si in enumerate(spec_indices):
+        if time_limit is not None and n_grp > 2:
+            mc_exec_order = self._interleave_positions_by_archetype(spec_indices, base_params)
+        else:
+            mc_exec_order = list(range(n_grp))
+
+        for grp_pos in mc_exec_order:
+            si = spec_indices[grp_pos]
             sp = self.specs_[si]
             sp_params = _canonicalize_params(dict(sp.params))
             sp_iters = self.num_boost_round if sp.num_boost_round is None else int(sp.num_boost_round)
@@ -2832,37 +2885,39 @@ class DiverseEnsemble:
             num_classes=self.num_class_,
             member_feature_masks=np.vstack(mask_rows) if has_masks else None,
             return_oof=True,
+            time_limit=time_limit,
         )
+        if out.get("time_limit_reached", False):
+            self.time_limit_reached_ = True
         dt_train = float(time.perf_counter() - t0)
         all_bsts: List[Booster] = out["boosters"]
         oof_grp = out["oof_predictions"]
         assert oof_grp is not None
 
-        boosters_grp: List[List[Booster]] = []
-        stats_grp: List[Dict[str, Any]] = []
+        boosters_grp: List[List[Booster]] = [[] for _ in range(n_grp)]
+        stats_grp: List[Dict[str, Any]] = [{} for _ in range(n_grp)]
         k_off = 0
-        for si in spec_indices:
+        for grp_pos in mc_exec_order:
+            si = spec_indices[grp_pos]
             sp = self.specs_[si]
             fam_bsts = all_bsts[k_off : k_off + self.nfold_]
             k_off += self.nfold_
-            boosters_grp.append(fam_bsts)
+            boosters_grp[grp_pos] = fam_bsts
             n_trees_all = sum(b.num_trees() for b in fam_bsts)
             n_trees_eff = sum(
                 (b.best_iteration * self.num_class_) if b.best_iteration > 0 else b.num_trees() for b in fam_bsts
             )
-            stats_grp.append(
-                {
-                    "name": sp.name,
-                    "oblique": bool(sp.oblique),
-                    "train_s": float(dt_train / max(1, n_grp)),
-                    "batch_wall_s": float(dt_train),
-                    "oof_predict_s": 0.0,
-                    "trees_trained": int(n_trees_all),
-                    "effective_trees": int(n_trees_eff),
-                    "trees_per_sec": float(n_trees_all / max(dt_train, 1e-9)),
-                    "peak_vram_mb": 0.0,
-                }
-            )
+            stats_grp[grp_pos] = {
+                "name": sp.name,
+                "oblique": bool(sp.oblique),
+                "train_s": float(dt_train / max(1, n_grp)),
+                "batch_wall_s": float(dt_train),
+                "oof_predict_s": 0.0,
+                "trees_trained": int(n_trees_all),
+                "effective_trees": int(n_trees_eff),
+                "trees_per_sec": float(n_trees_all / max(dt_train, 1e-9)),
+                "peak_vram_mb": 0.0,
+            }
         return boosters_grp, oof_grp, stats_grp
 
     def fit(
@@ -2875,8 +2930,30 @@ class DiverseEnsemble:
     ) -> "DiverseEnsemble":
         """Train all diverse tree families, fit the ensemble selector, and compile the winning model."""
         t_total = time.perf_counter()
+        self.time_limit_reached_ = False
+        eff_time_limit: Optional[float] = getattr(self, "time_limit", None)
+        fit_deadline: Optional[float] = (t_total + eff_time_limit) if eff_time_limit is not None else None
         y_arr = np.asarray(y, dtype=np.float32).ravel()
         n_rows = y_arr.shape[0]
+        if eff_time_limit is not None:
+            tail_reserve_s = min(12.0, 0.06 * eff_time_limit)
+            if (
+                eff_time_limit >= 60.0
+                and n_rows >= 200_000
+                and self.selector in ("pr_auc_blend", "auc_blend", "roc_auc_optimal")
+            ):
+                tail_reserve_s = min(
+                    0.30 * eff_time_limit,
+                    tail_reserve_s + 45.0 * (float(n_rows) / 800_000.0),
+                )
+        else:
+            tail_reserve_s = 0.0
+
+        def _rem_budget(reserve_s: float = 0.0) -> Optional[float]:
+            if fit_deadline is None:
+                return None
+            return max(0.0, fit_deadline - time.perf_counter() - reserve_s)
+
         base_params = _canonicalize_params(dict(self.base_params))
         X = self._fit_parse_datetimes(X, base_params)
         self._is_dataframe = PANDAS_INSTALLED and isinstance(X, pd_DataFrame)
@@ -3791,8 +3868,18 @@ class DiverseEnsemble:
         want_sh = self.successive_halving is True or (
             self.successive_halving == "auto" and self.preset in ("max", "tabarena") and self.specs_input is None
         )
-        if want_sh and ds_unified is not None and len(non_linear_indices) > self.stage2_top_k and n_rows >= 4:
+        rem_before_s1 = _rem_budget(tail_reserve_s)
+        if (
+            want_sh
+            and ds_unified is not None
+            and len(non_linear_indices) > self.stage2_top_k
+            and n_rows >= 4
+            and (rem_before_s1 is None or rem_before_s1 >= 5.0)
+        ):
             t_s1 = time.perf_counter()
+            s1_time_limit: Optional[float] = (
+                min(rem_before_s1 * 0.25, max(5.0, rem_before_s1 - 5.0)) if rem_before_s1 is not None else None
+            )
             if fold_ids is not None or has_fold_oof_encoder:
                 # Reuse final CV folds whenever explicit folds or fold-OOF target encoders (CatCTR / GroupBy)
                 # are active so Stage-1 validation rows never leak through fold-dependent encodings.
@@ -3825,6 +3912,7 @@ class DiverseEnsemble:
             orig_nfold_saved = self.nfold_
             orig_rounds_saved = self.num_boost_round
             orig_es_saved = self.early_stopping_rounds
+            orig_tl_reached = self.time_limit_reached_
             try:
                 s1_specs = list(orig_specs_saved)
                 for si in non_linear_indices:
@@ -3857,16 +3945,17 @@ class DiverseEnsemble:
                     else 0
                 )
                 if self.task == "multiclass":
-                    _, s1_oof, _ = self._train_multiclass_native(
+                    s1_bsts, s1_oof, _ = self._train_multiclass_native(
                         non_linear_indices,
                         ds_unified,
                         fids_s1,
                         base_params,
                         spec_feature_masks=spec_feature_masks,
                         seed_offset=20011,
+                        time_limit=s1_time_limit,
                     )
                 else:
-                    _, s1_oof, _ = self._train_group(
+                    s1_bsts, s1_oof, _ = self._train_group(
                         non_linear_indices,
                         ds_unified,
                         X_train_unified,
@@ -3876,12 +3965,15 @@ class DiverseEnsemble:
                         tomek_keep=s1_tomek_keep,
                         tomek_exempt=s1_tomek_exempt,
                         seed_offset=20011,
+                        time_limit=s1_time_limit,
                     )
             finally:
                 self.specs_ = orig_specs_saved
                 self.nfold_ = orig_nfold_saved
                 self.num_boost_round = orig_rounds_saved
                 self.early_stopping_rounds = orig_es_saved
+                # Only the Stage-1 sub-budget may have triggered; overall fit_deadline has not necessarily been hit.
+                self.time_limit_reached_ = orig_tl_reached
 
             s1_sig = float(base_params.get("sigmoid", 1.0)) if self.task == "binary" else 1.0
             s1_nt = int(base_params.get("num_threads", 0) or 0)
@@ -3893,45 +3985,51 @@ class DiverseEnsemble:
                 sigmoid=s1_sig,
                 num_threads=s1_nt,
             )
-            s1_archs = [_spec_archetype_id(self.specs_[si], base_params) for si in non_linear_indices]
-            promoted_pos = _select_diverse_top_k_native(
-                s1_losses_arr, s1_archs, top_k=self.stage2_top_k, min_per_archetype=1
-            )
-            promoted_pos_set = {int(p) for p in promoted_pos.tolist()}
-            promoted_spec_set = {non_linear_indices[p] for p in promoted_pos_set}
-            for pos, si in enumerate(non_linear_indices):
-                self.stage1_screened_stats_.append(
-                    {
-                        "name": self.specs_[si].name,
-                        "archetype": int(s1_archs[pos]),
-                        "stage1_loss": float(s1_losses_arr[pos]),
-                        "promoted": bool(pos in promoted_pos_set),
-                    }
+            if s1_time_limit is not None:
+                for pos in range(len(non_linear_indices)):
+                    fam_s1 = s1_bsts[pos]
+                    if not fam_s1 or any(b.num_trees() == 0 for b in fam_s1):
+                        s1_losses_arr[pos] = np.inf
+            if np.any(np.isfinite(s1_losses_arr)):
+                s1_archs = [_spec_archetype_id(self.specs_[si], base_params) for si in non_linear_indices]
+                promoted_pos = _select_diverse_top_k_native(
+                    s1_losses_arr, s1_archs, top_k=self.stage2_top_k, min_per_archetype=1
                 )
-            self.successive_halving_applied_ = True
-            self.stage1_n_candidates_ = len(non_linear_indices)
-            self.stage2_n_promoted_ = len(promoted_pos_set)
+                promoted_pos_set = {int(p) for p in promoted_pos.tolist()}
+                promoted_spec_set = {non_linear_indices[p] for p in promoted_pos_set}
+                for pos, si in enumerate(non_linear_indices):
+                    self.stage1_screened_stats_.append(
+                        {
+                            "name": self.specs_[si].name,
+                            "archetype": int(s1_archs[pos]),
+                            "stage1_loss": float(s1_losses_arr[pos]),
+                            "promoted": bool(pos in promoted_pos_set),
+                        }
+                    )
+                self.successive_halving_applied_ = True
+                self.stage1_n_candidates_ = len(non_linear_indices)
+                self.stage2_n_promoted_ = len(promoted_pos_set)
 
-            # Filter specs & index lists down to promoted non-linear families + special families.
-            non_linear_set = set(non_linear_indices)
-            kept_old_indices = [
-                i for i in range(len(self.specs_)) if (i not in non_linear_set or i in promoted_spec_set)
-            ]
-            old_to_new = {old_i: new_i for new_i, old_i in enumerate(kept_old_indices)}
-            self.specs_ = [self.specs_[old_i] for old_i in kept_old_indices]
-            raw_indices = [old_to_new[i] for i in raw_indices if i in old_to_new]
-            oblique_indices = [old_to_new[i] for i in oblique_indices if i in old_to_new]
-            non_linear_indices = [old_to_new[i] for i in non_linear_indices if i in old_to_new]
-            alt_obj_indices = [old_to_new[i] for i in alt_obj_indices if i in old_to_new]
-            log1p_indices = [old_to_new[i] for i in log1p_indices if i in old_to_new]
-            linear_indices = [old_to_new[i] for i in linear_indices if i in old_to_new]
-            if spec_feature_masks is not None:
-                spec_feature_masks = {
-                    old_to_new[old_i]: mask for old_i, mask in spec_feature_masks.items() if old_i in old_to_new
-                }
-            self.sparse_pruning_applied_ = bool(
-                self.sparse_features_pruned_ > 0 and any(sp.sparse_pruned for sp in self.specs_)
-            )
+                # Filter specs & index lists down to promoted non-linear families + special families.
+                non_linear_set = set(non_linear_indices)
+                kept_old_indices = [
+                    i for i in range(len(self.specs_)) if (i not in non_linear_set or i in promoted_spec_set)
+                ]
+                old_to_new = {old_i: new_i for new_i, old_i in enumerate(kept_old_indices)}
+                self.specs_ = [self.specs_[old_i] for old_i in kept_old_indices]
+                raw_indices = [old_to_new[i] for i in raw_indices if i in old_to_new]
+                oblique_indices = [old_to_new[i] for i in oblique_indices if i in old_to_new]
+                non_linear_indices = [old_to_new[i] for i in non_linear_indices if i in old_to_new]
+                alt_obj_indices = [old_to_new[i] for i in alt_obj_indices if i in old_to_new]
+                log1p_indices = [old_to_new[i] for i in log1p_indices if i in old_to_new]
+                linear_indices = [old_to_new[i] for i in linear_indices if i in old_to_new]
+                if spec_feature_masks is not None:
+                    spec_feature_masks = {
+                        old_to_new[old_i]: mask for old_i, mask in spec_feature_masks.items() if old_i in old_to_new
+                    }
+                self.sparse_pruning_applied_ = bool(
+                    self.sparse_features_pruned_ > 0 and any(sp.sparse_pruned for sp in self.specs_)
+                )
             stage1_screen_s = float(time.perf_counter() - t_s1)
 
         # Allocate final OOF & per-family containers after all specs (including sparse-pruned / Stage 1) are finalized.
@@ -3977,6 +4075,20 @@ class DiverseEnsemble:
             fids_list = [fids] * self.n_repeats_
 
         inv_n_repeats = 1.0 / float(self.n_repeats_)
+        downstream_reserve_s = tail_reserve_s
+        if fit_deadline is not None and eff_time_limit is not None:
+            if alt_obj_indices or log1p_indices or linear_indices:
+                downstream_reserve_s += min(15.0, 0.08 * eff_time_limit)
+            if self.neural_tabular is True or (
+                self.neural_tabular == "auto" and self.preset != "fast" and self.specs_input is None
+            ):
+                downstream_reserve_s += min(25.0, 0.12 * eff_time_limit)
+            downstream_reserve_s = min(downstream_reserve_s, 0.35 * eff_time_limit)
+
+        def _has_any_trained_family() -> bool:
+            return any(
+                len(bsts) >= self.nfold_ and all(b.num_trees() > 0 for b in bsts) for bsts in self.family_boosters_
+            )
 
         def _accum_family_stats(si: int, st_new: Dict[str, Any], rep_idx: int) -> None:
             if rep_idx == 0:
@@ -3995,7 +4107,16 @@ class DiverseEnsemble:
         if non_linear_indices:
             assert ds_unified is not None
             tomek_cache: Optional[Tuple[Optional[np.ndarray], Optional[np.ndarray]]] = None
+            nl_completed_reps = 0
             for rep_idx, fids_r in enumerate(fids_list):
+                nl_tl: Optional[float] = None
+                if fit_deadline is not None:
+                    rem_nl = _rem_budget(downstream_reserve_s)
+                    assert rem_nl is not None
+                    if rep_idx > 0 and rem_nl < 1.0:
+                        self.time_limit_reached_ = True
+                        break
+                    nl_tl = max(1e-3, rem_nl if rem_nl > 0.0 else float(_rem_budget(0.0) or 0.0))
                 rep_seed_off = rep_idx * 10007
                 if self.task == "multiclass":
                     bst_nl, oof_nl, st_nl = self._train_multiclass_native(
@@ -4005,11 +4126,19 @@ class DiverseEnsemble:
                         base_params,
                         spec_feature_masks=spec_feature_masks,
                         seed_offset=rep_seed_off,
+                        time_limit=nl_tl,
                     )
+                    if rep_idx > 0 and any(
+                        (not bst_nl[p]) or any(b.num_trees() == 0 for b in bst_nl[p])
+                        for p in range(len(non_linear_indices))
+                    ):
+                        self.time_limit_reached_ = True
+                        break
                     for pos, si in enumerate(non_linear_indices):
                         self.family_boosters_[si].extend(bst_nl[pos])
                         oof_raw[:, si, :] += oof_nl[:, pos, :] * inv_n_repeats
                         _accum_family_stats(si, st_nl[pos], rep_idx)
+                    nl_completed_reps += 1
                 else:
                     if rep_idx > 0 and fids_r is fids_list[0] and tomek_cache is not None:
                         tomek_keep, tomek_exempt = tomek_cache
@@ -4035,18 +4164,47 @@ class DiverseEnsemble:
                         tomek_keep=tomek_keep,
                         tomek_exempt=tomek_exempt,
                         seed_offset=rep_seed_off,
+                        time_limit=nl_tl,
                     )
+                    if rep_idx > 0 and any(
+                        (not bst_nl[p]) or any(b.num_trees() == 0 for b in bst_nl[p])
+                        for p in range(len(non_linear_indices))
+                    ):
+                        self.time_limit_reached_ = True
+                        break
                     for pos, si in enumerate(non_linear_indices):
                         self.family_boosters_[si].extend(bst_nl[pos])
                         oof_raw[:, si] += oof_nl[:, pos] * inv_n_repeats
                         _accum_family_stats(si, st_nl[pos], rep_idx)
+                    nl_completed_reps += 1
+            if 0 < nl_completed_reps < len(fids_list):
+                rep_rescale = float(len(fids_list)) / float(nl_completed_reps)
+                for si in non_linear_indices:
+                    if self.task == "multiclass":
+                        oof_raw[:, si, :] *= rep_rescale
+                    else:
+                        oof_raw[:, si] *= rep_rescale
 
+        if alt_obj_indices:
+            rem_alt_check = _rem_budget(tail_reserve_s)
+            if rem_alt_check is not None and rem_alt_check < 0.5 and _has_any_trained_family():
+                self.time_limit_reached_ = True
+                alt_obj_indices = []
         if alt_obj_indices:
             assert ds_unified is not None
             ones_mask_alt = (
                 np.ones(ds_unified.num_feature(), dtype=np.uint8) if spec_feature_masks is not None else None
             )
+            alt_completed_reps = 0
             for rep_idx, fids_r in enumerate(fids_list):
+                alt_tl: Optional[float] = None
+                if fit_deadline is not None:
+                    rem_alt = _rem_budget(tail_reserve_s)
+                    assert rem_alt is not None
+                    if (rep_idx > 0 or _has_any_trained_family()) and rem_alt < 0.5:
+                        self.time_limit_reached_ = True
+                        break
+                    alt_tl = max(1e-3, rem_alt if rem_alt > 0.0 else float(_rem_budget(0.0) or 0.0))
                 rep_seed_off = rep_idx * 10007
                 alt_ovs: List[Dict[str, Any]] = []
                 alt_fids: List[int] = []
@@ -4085,7 +4243,13 @@ class DiverseEnsemble:
                     early_stopping_rounds=self.early_stopping_rounds,
                     member_feature_masks=np.vstack(alt_mask_rows) if alt_mask_rows else None,
                     return_oof=True,
+                    time_limit=alt_tl,
                 )
+                if res_alt.get("time_limit_reached", False):
+                    self.time_limit_reached_ = True
+                if rep_idx > 0 and any(b.num_trees() == 0 for b in res_alt["boosters"]):
+                    self.time_limit_reached_ = True
+                    break
                 oof_alt = res_alt["oof_predictions"]
                 assert oof_alt is not None
                 dt_alt = float(res_alt["train_ms"]) / 1000.0
@@ -4112,7 +4276,17 @@ class DiverseEnsemble:
                         },
                         rep_idx,
                     )
+                alt_completed_reps += 1
+            if 0 < alt_completed_reps < len(fids_list):
+                rep_rescale = float(len(fids_list)) / float(alt_completed_reps)
+                for si in alt_obj_indices:
+                    oof_raw[:, si] *= rep_rescale
 
+        if log1p_indices:
+            rem_log_check = _rem_budget(tail_reserve_s)
+            if rem_log_check is not None and rem_log_check < 0.5 and _has_any_trained_family():
+                self.time_limit_reached_ = True
+                log1p_indices = []
         if log1p_indices:
             y_log_f64 = np.log1p(y_arr.astype(np.float64))
             y_log_f32 = y_log_f64.astype(np.float32)
@@ -4171,7 +4345,16 @@ class DiverseEnsemble:
             log_base_params["objective"] = "regression"
             log_base_params.pop("reg_sqrt", None)
             smear_per_rep: Dict[int, List[Tuple[float, float, float]]] = {si: [] for si in log1p_indices}
+            log_completed_reps = 0
             for rep_idx, fids_r in enumerate(fids_list):
+                log_tl: Optional[float] = None
+                if fit_deadline is not None:
+                    rem_log = _rem_budget(tail_reserve_s)
+                    assert rem_log is not None
+                    if (rep_idx > 0 or _has_any_trained_family()) and rem_log < 0.5:
+                        self.time_limit_reached_ = True
+                        break
+                    log_tl = max(1e-3, rem_log if rem_log > 0.0 else float(_rem_budget(0.0) or 0.0))
                 rep_seed_off = rep_idx * 10007
                 bst_log, oof_log, st_log = self._train_group(
                     log1p_indices,
@@ -4181,8 +4364,25 @@ class DiverseEnsemble:
                     log_base_params,
                     spec_feature_masks=log_spec_masks,
                     seed_offset=rep_seed_off,
+                    time_limit=log_tl,
                 )
+                if rep_idx > 0 and any(
+                    (not bst_log[p])
+                    or any(b.num_trees() == 0 for b in bst_log[p])
+                    or not np.all(np.isfinite(oof_log[:, p]))
+                    for p in range(len(log1p_indices))
+                ):
+                    self.time_limit_reached_ = True
+                    break
+                any_log_valid = False
                 for pos, si in enumerate(log1p_indices):
+                    if (
+                        not bst_log[pos]
+                        or any(b.num_trees() == 0 for b in bst_log[pos])
+                        or not np.all(np.isfinite(oof_log[:, pos]))
+                    ):
+                        oof_raw[:, si] = np.nan
+                        continue
                     smear_g, oof_inv, z_lo, z_hi = _duan_smearing_cv_native(
                         y_log_f64, oof_log[:, pos], fids_r, self.nfold_
                     )
@@ -4192,10 +4392,24 @@ class DiverseEnsemble:
                     st_entry = dict(st_log[pos])
                     st_entry["target_transform"] = "log1p"
                     _accum_family_stats(si, st_entry, rep_idx)
+                    any_log_valid = True
+                if any_log_valid:
+                    log_completed_reps += 1
+            if 0 < log_completed_reps < len(fids_list):
+                rep_rescale = float(len(fids_list)) / float(log_completed_reps)
+                for si in log1p_indices:
+                    if smear_per_rep[si]:
+                        oof_raw[:, si] *= rep_rescale
             for si in log1p_indices:
-                self._log_target_params[si] = smear_per_rep[si]
-                self.family_stats_[si]["duan_smearing"] = float(np.mean([p[0] for p in smear_per_rep[si]]))
+                if smear_per_rep[si]:
+                    self._log_target_params[si] = smear_per_rep[si]
+                    self.family_stats_[si]["duan_smearing"] = float(np.mean([p[0] for p in smear_per_rep[si]]))
 
+        if linear_indices:
+            rem_lin_check = _rem_budget(tail_reserve_s)
+            if rem_lin_check is not None and rem_lin_check < 0.5 and _has_any_trained_family():
+                self.time_limit_reached_ = True
+                linear_indices = []
         if linear_indices:
             for si in linear_indices:
                 sp_lin = self.specs_[si]
@@ -4267,7 +4481,16 @@ class DiverseEnsemble:
                             rr_col = gb_start + g * 5 + 4
                             if rr_col < int(ds_lin.num_feature()):
                                 lin_base_mask[rr_col] = 0
+            lin_completed_reps = 0
             for rep_idx, fids_r in enumerate(fids_list):
+                lin_tl: Optional[float] = None
+                if fit_deadline is not None:
+                    rem_lin = _rem_budget(tail_reserve_s)
+                    assert rem_lin is not None
+                    if (rep_idx > 0 or _has_any_trained_family()) and rem_lin < 0.5:
+                        self.time_limit_reached_ = True
+                        break
+                    lin_tl = max(1e-3, rem_lin if rem_lin > 0.0 else float(_rem_budget(0.0) or 0.0))
                 rep_seed_off = rep_idx * 10007
                 mem_ovs: List[Dict[str, Any]] = []
                 mem_fids: List[int] = []
@@ -4316,7 +4539,13 @@ class DiverseEnsemble:
                     early_stopping_rounds=self.early_stopping_rounds,
                     member_feature_masks=lin_masks,
                     return_oof=True,
+                    time_limit=lin_tl,
                 )
+                if res_lin.get("time_limit_reached", False):
+                    self.time_limit_reached_ = True
+                if rep_idx > 0 and any(b.num_trees() == 0 for b in res_lin["boosters"]):
+                    self.time_limit_reached_ = True
+                    break
                 oof_lin = res_lin["oof_predictions"]
                 assert oof_lin is not None
                 dt_lin = float(res_lin["train_ms"]) / 1000.0
@@ -4344,6 +4573,11 @@ class DiverseEnsemble:
                         },
                         rep_idx,
                     )
+                lin_completed_reps += 1
+            if 0 < lin_completed_reps < len(fids_list):
+                rep_rescale = float(len(fids_list)) / float(lin_completed_reps)
+                for si in linear_indices:
+                    oof_raw[:, si] *= rep_rescale
         self.rff_model_ = None
         self.rff_applied_ = False
         self.rff_weight_ = 0.0
@@ -4397,6 +4631,11 @@ class DiverseEnsemble:
         else:
             want_rff = False
 
+        if want_rff and orig_num_cols is not None:
+            rem_rff_check = _rem_budget(tail_reserve_s)
+            if rem_rff_check is not None and rem_rff_check < 0.5:
+                self.time_limit_reached_ = True
+                want_rff = False
         if want_rff and orig_num_cols is not None:
             t_rff = time.perf_counter()
             X_rff = _extract_numeric_for_rff(X, orig_num_cols, self._promoted_binary_cat_vocabs)
@@ -4521,6 +4760,11 @@ class DiverseEnsemble:
             want_neural = False
 
         if want_neural:
+            rem_nt_check = _rem_budget(tail_reserve_s)
+            if rem_nt_check is not None and rem_nt_check < 0.5:
+                self.time_limit_reached_ = True
+                want_neural = False
+        if want_neural:
             t_nt = time.perf_counter()
             X_nt_num, X_nt_cat = _extract_neural_inputs(
                 X,
@@ -4545,6 +4789,14 @@ class DiverseEnsemble:
             )
             nt_cv_losses: List[float] = []
             for rep_i, fids_r in enumerate(nt_fids_runs):
+                nt_tl: Optional[float] = None
+                if fit_deadline is not None:
+                    rem_nt = _rem_budget(tail_reserve_s)
+                    assert rem_nt is not None
+                    if rem_nt < 0.5:
+                        self.time_limit_reached_ = True
+                        break
+                    nt_tl = rem_nt / float(max(1, len(nt_fids_runs) - rep_i))
                 nt_r = NeuralTabularModel(
                     task=self.task,
                     num_class=nt_nc,
@@ -4554,13 +4806,20 @@ class DiverseEnsemble:
                     device_type=nt_dev,
                     seed=self.seed + 71717 + rep_i * 1009,
                     num_threads=nt_threads,
+                    time_limit=nt_tl,
                 ).fit_cv(X_nt_num, X_nt_cat, y_arr, fids_r)
+                if nt_r.time_limit_reached_:
+                    self.time_limit_reached_ = True
                 assert nt_r.oof_ is not None
-                nt_oof_acc += nt_r.oof_ / float(len(nt_fids_runs))
+                nt_oof_acc += nt_r.oof_
                 nt_cv_losses.append(float(nt_r.cv_loss_))
                 nt_models.append(nt_r)
+                if nt_r.time_limit_reached_:
+                    break
             neural_fit_s = float(time.perf_counter() - t_nt)
-            if np.all(np.isfinite(nt_oof_acc)):
+            if nt_models:
+                nt_oof_acc /= float(len(nt_models))
+            if nt_models and np.all(np.isfinite(nt_oof_acc)):
                 if self.task == "multiclass":
                     oof_raw = np.ascontiguousarray(
                         np.concatenate([oof_raw, nt_oof_acc[:, None, :]], axis=1), dtype=np.float64
@@ -4598,6 +4857,57 @@ class DiverseEnsemble:
                 )
                 m_total += 1
 
+        # When time_limit is set, prune unstarted/incomplete tree families before selection
+        # so zero-tree or partially populated folds never corrupt the OOF matrix.
+        if eff_time_limit is not None and m_total > 0:
+            complete_specs: List[int] = []
+            balanced_specs: List[int] = []
+            for si in range(m_total):
+                col_oof = oof_raw[:, si, :] if self.task == "multiclass" else oof_raw[:, si]
+                if not np.all(np.isfinite(col_oof)):
+                    continue
+                if si == self._rff_spec_idx_ or si == self._neural_spec_idx_:
+                    complete_specs.append(si)
+                    balanced_specs.append(si)
+                    continue
+                bsts_si = self.family_boosters_[si]
+                if len(bsts_si) >= self.nfold_ and all(b.num_trees() > 0 for b in bsts_si):
+                    complete_specs.append(si)
+                    tree_cnts = [b.num_trees() for b in bsts_si]
+                    med_trees = float(np.median(tree_cnts))
+                    if min(tree_cnts) >= max(1, int(0.25 * med_trees)):
+                        balanced_specs.append(si)
+            valid_specs = balanced_specs if balanced_specs else complete_specs
+            if not valid_specs:
+                raise FalcataError(
+                    f"DiverseEnsemble time_limit={eff_time_limit:g}s expired before any complete "
+                    f"{self.nfold_}-fold family finished training; increase time_limit or use preset='fast'."
+                )
+            if len(valid_specs) < m_total:
+                old_to_compact = {old_i: new_i for new_i, old_i in enumerate(valid_specs)}
+                self.specs_ = [self.specs_[i] for i in valid_specs]
+                self.family_boosters_ = [self.family_boosters_[i] for i in valid_specs]
+                self.family_stats_ = [self.family_stats_[i] for i in valid_specs]
+                oof_raw = (
+                    np.ascontiguousarray(oof_raw[:, valid_specs, :], dtype=np.float64)
+                    if self.task == "multiclass"
+                    else np.ascontiguousarray(oof_raw[:, valid_specs], dtype=np.float64)
+                )
+                self._log_target_params = {
+                    old_to_compact[k]: v for k, v in self._log_target_params.items() if k in old_to_compact
+                }
+                self._rff_spec_idx_ = (
+                    old_to_compact[self._rff_spec_idx_]
+                    if self._rff_spec_idx_ is not None and self._rff_spec_idx_ in old_to_compact
+                    else None
+                )
+                self._neural_spec_idx_ = (
+                    old_to_compact[self._neural_spec_idx_]
+                    if self._neural_spec_idx_ is not None and self._neural_spec_idx_ in old_to_compact
+                    else None
+                )
+                m_total = len(valid_specs)
+
         self.oof_raw_ = oof_raw
         for si in range(m_total):
             fam_oof = oof_raw[:, si, :] if self.task == "multiclass" else (oof_raw[:, si] * sig_scale)
@@ -4632,6 +4942,8 @@ class DiverseEnsemble:
                 else False
             )
         )
+        rem_l2 = _rem_budget(1.0)
+        l2_budget_ok = rem_l2 is None or rem_l2 >= 2.0
         if (
             self.meta_learner in ("gbdt_residual", "auto")
             and (self.compression is None or self.meta_learner == "gbdt_residual")
@@ -4646,9 +4958,12 @@ class DiverseEnsemble:
             and self.selection_.n_selected >= 2
             and n_rows >= 200
         ):
-            t_l2 = time.perf_counter()
-            self._fit_l2_residual_stacker(X, y_arr, fids, base_params, raw_cat_indices)
-            l2_fit_s = time.perf_counter() - t_l2
+            if not l2_budget_ok:
+                self.time_limit_reached_ = True
+            else:
+                t_l2 = time.perf_counter()
+                self._fit_l2_residual_stacker(X, y_arr, fids, base_params, raw_cat_indices, deadline=fit_deadline)
+                l2_fit_s = time.perf_counter() - t_l2
 
         self.compressed_model_ = None
         if self.compression is not None:
@@ -4717,6 +5032,7 @@ class DiverseEnsemble:
         fold_ids: np.ndarray,
         base_params: Dict[str, Any],
         cat_indices: Sequence[int],
+        deadline: Optional[float] = None,
     ) -> None:
         assert self.selection_ is not None
         assert self.oof_raw_ is not None
@@ -4783,6 +5099,9 @@ class DiverseEnsemble:
         l2_oof_delta = np.zeros(n_rows, dtype=np.float64)
         l2_boosters: List[Booster] = []
         for k in range(self.nfold_):
+            if deadline is not None and time.perf_counter() >= deadline:
+                self.time_limit_reached_ = True
+                return
             tr_idx = np.flatnonzero(fold_ids != k)
             va = fold_ids == k
             # Early-stop on an inner 15% holdout of tr_idx (stratified for binary) so outer fold va stays untouched.
@@ -5666,6 +5985,8 @@ class DiverseEnsemble:
         state.setdefault("stage1_n_candidates_", 0)
         state.setdefault("stage2_n_promoted_", 0)
         state.setdefault("stage1_screened_stats_", [])
+        state.setdefault("time_limit", None)
+        state.setdefault("time_limit_reached_", False)
         self.__dict__.update(state)
         if self.compressed_model_ is None and self.selection_ is not None:
             spec = getattr(self, "_compression_spec", None)

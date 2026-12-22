@@ -34,7 +34,8 @@ bool FitNeuralTabularFoldCUDA(const float* x_rg_tr,
                               const NeuralTabularTrainConfig& cfg,
                               uint64_t fold_seed,
                               NeuralTabularFoldModel* fold,
-                              std::vector<double>* out_va_raw);
+                              std::vector<double>* out_va_raw,
+                              bool* out_time_limit_reached = nullptr);
 
 /*!
  * \brief Run GPU batched forward pass for one fitted NeuralTabularFoldModel on preprocessed inputs.
