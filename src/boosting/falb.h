@@ -209,8 +209,9 @@ class ByteReader {
   ByteReader(const char* data, size_t len) : data_(data), len_(len) {}
 
   bool InRange(uint64_t offset, uint64_t count, size_t elem_size) const {
-    if (elem_size != 0 && count > (UINT64_MAX / elem_size)) return false;
-    const uint64_t bytes = count * elem_size;
+    uint64_t bytes = 0;
+    if (!CheckedMulU64(count, static_cast<uint64_t>(elem_size), &bytes))
+      return false;
     if (offset > len_) return false;
     return bytes <= static_cast<uint64_t>(len_) - offset;
   }

@@ -31,4 +31,10 @@ TEST(FALBByteReader, CheckedAggregateArithmeticRejectsOverflow) {
   EXPECT_TRUE(Falcata::FALB::CheckedMulU64(7, 8, &value));
   EXPECT_EQ(value, 56u);
   EXPECT_FALSE(Falcata::FALB::CheckedMulU64(UINT64_MAX / 12 + 1, 12, &value));
+
+  const char data[8] = {};
+  const Falcata::FALB::ByteReader reader(data, sizeof(data));
+  EXPECT_TRUE(reader.InRange(0, 2, sizeof(uint32_t)));
+  EXPECT_FALSE(reader.InRange(1, 2, sizeof(uint32_t)));
+  EXPECT_FALSE(reader.InRange(0, UINT64_MAX, sizeof(uint32_t)));
 }
