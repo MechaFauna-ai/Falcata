@@ -45,7 +45,7 @@ default = `train`, type = enum, options: `train`, `predict`, `convert_model`, `r
 
 #### objective
 
-default = `regression`, type = enum, options: `regression`, `regression_l1`, `huber`, `fair`, `poisson`, `quantile`, `multi_quantile`, `mape`, `gamma`, `tweedie`, `survival_aft`, `survival_cox`, `rmse_with_uncertainty`, `binary`, `multiclass`, `multiclassova`, `cross_entropy`, `cross_entropy_lambda`, `lambdarank`, `rank_xendcg`, `query_softmax`, `yetirank`, aliases: `objective_type`, `app`, `application`, `loss`
+default = `regression`, type = enum, options: `regression`, `regression_l1`, `huber`, `fair`, `poisson`, `quantile`, `multi_quantile`, `mape`, `gamma`, `tweedie`, `survival_aft`, `survival_cox`, `rmse_with_uncertainty`, `binary`, `multiclass`, `multiclassova`, `multi_label`, `cross_entropy`, `cross_entropy_lambda`, `lambdarank`, `rank_xendcg`, `query_softmax`, `yetirank`, aliases: `objective_type`, `app`, `application`, `loss`
 
 - regression application
     - `regression`, L2 loss, aliases: `regression_l2`, `l2`, `mean_squared_error`, `mse`, `l2_root`, `root_mean_squared_error`, `rmse`
@@ -67,6 +67,7 @@ default = `regression`, type = enum, options: `regression`, `regression_l1`, `hu
 - multi-class classification application
     - `multiclass`, [softmax](https://en.wikipedia.org/wiki/Softmax_function) objective function, aliases: `softmax`
     - `multiclassova`, [One-vs-All](https://en.wikipedia.org/wiki/Multiclass_classification#One-vs.-rest) binary objective function, aliases: `multiclass_ova`, `ova`, `ovr`
+    - `multi_label`, independent multi-label binary logloss over a 2D `[num_data, num_class]` target matrix with labels in `[0, 1]` (aliases: `multilabel`, `multi_binary`, `binary_multi`); supports both `tree_mode="scalar"` and shared-structure GPU `tree_mode="vector_leaf"` with SketchBoost
     - `num_class` should be set as well
 - cross-entropy application
     - `cross_entropy`, objective function for cross-entropy (with optional linear weights), aliases: `xentropy`
@@ -165,7 +166,21 @@ default = `scalar`, type = enum, options: `scalar`, `vector_leaf`
 
 - controls whether each tree leaf stores one output or a vector of outputs
 - `scalar` is the production path and remains the default
-- `vector_leaf` with `objective=multi_regression` and `num_class` targets trains ONE shared-structure tree per iteration whose leaves hold a vector of outputs (CUDA only, L2 loss, up to 16 targets); with `objective=regression` it exposes the T=1 model and prediction plumbing
+- `vector_leaf` trains ONE shared-structure multi-output tree per iteration on CUDA for `multi_regression`, `multi_quantile`, `multiclass`, `multiclassova`, and `multi_label` (supporting arbitrary `num_class > 1` via SketchBoost gradient sketching when `num_class > 16` or `sketch_method != "none"`); with `objective=regression` it exposes the T=1 model and prediction plumbing
+
+#### sketch_method
+
+default = `auto`, type = enum, options: `auto`, `none`, `top_k`, `random_proj`, `random_sample`
+
+- used only in `tree_mode=vector_leaf` multi-target CUDA training
+- SketchBoost gradient-matrix sketching strategy for split scoring (when sketching is active or Hessians vary per target, exact full-output Newton leaf values are refitted on all `num_class` outputs; unsketched shared-Hessian `multi_regression` and `multi_quantile` keep the exact split-finder leaf values directly): `auto` (exact when `num_class <= 16`, `random_proj` when `num_class > 16` or `sketch_outputs < num_class`), `none` (exact unsketched, requires `num_class <= 16`), `top_k` (top-K outputs by gradient L2 energy), `random_proj` (Rademacher random projection), or `random_sample` (uniform random subset of K outputs per round)
+
+#### sketch_outputs
+
+default = `0`, type = int, aliases: `sketch_dim`, constraints: `sketch_outputs >= 0`
+
+- used only in `tree_mode=vector_leaf` multi-target CUDA training
+- number of sketched gradient dimensions `K` in `[2, min(num_class, 16)]` used for split scoring under SketchBoost; `0` selects `min(num_class, 16)` automatically when sketching is active
 
 #### tree_growth
 
@@ -1424,6 +1439,7 @@ default = `""`, type = multi-enum, aliases: `metrics`, `metric_types`
     - `binary_error`, for one sample: `0` for correct classification, `1` for error classification
     - `auc_mu`, [AUC-mu](https://proceedings.mlr.press/v97/kleiman19a.html)
     - `multi_logloss`, log loss for multi-class classification, aliases: `multiclass`, `softmax`, `multiclassova`, `multiclass_ova`, `ova`, `ovr`
+    - `multi_binary_logloss`, mean binary log loss across all `[num_data, num_class]` targets for `multi_label` classification, aliases: `multi_label`, `multilabel`, `multi_binary`, `binary_multi`, `multilabel_logloss`
     - `multi_error`, error rate for multi-class classification
     - `cross_entropy`, cross-entropy (with optional linear weights), aliases: `xentropy`
     - `cross_entropy_lambda`, "intensity-weighted" cross-entropy, aliases: `xentlambda`

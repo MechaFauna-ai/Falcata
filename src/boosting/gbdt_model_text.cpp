@@ -876,13 +876,18 @@ int GBDT::CheckLeafValueDimensions(const std::vector<const Tree*>& models) const
           "requires num_tree_per_iteration=1 and num_class=%d, got %d and %d",
           leaf_value_dim, leaf_value_dim, num_tree_per_iteration_, num_class_);
     }
-    if (objective_function_ != nullptr &&
-        std::string(objective_function_->GetName()) != std::string("multi_regression") &&
-        std::string(objective_function_->GetName()) != std::string("multi_quantile")) {
-      Log::Fatal(
-          "Vector-leaf models require objective=multi_regression or multi_quantile (or no stored "
-          "objective for raw-score-only models), got objective=%s",
-          objective_function_->GetName());
+    if (objective_function_ != nullptr) {
+      const std::string obj_name(objective_function_->GetName());
+      if (obj_name != std::string("multi_regression") &&
+          obj_name != std::string("multi_quantile") &&
+          obj_name != std::string("multiclass") &&
+          obj_name != std::string("multiclassova") &&
+          obj_name != std::string("multi_label")) {
+        Log::Fatal(
+            "Vector-leaf models require objective=multi_regression, multi_quantile, multiclass, "
+            "multiclassova, or multi_label (or no stored objective for raw-score-only models), got objective=%s",
+            objective_function_->GetName());
+      }
     }
   }
   return leaf_value_dim;

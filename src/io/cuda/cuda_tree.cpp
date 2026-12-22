@@ -820,10 +820,15 @@ void CUDATree::ShrinkHostVectorsAndReleaseDevice(cudaStream_t stream) {
     cuda_leaf_value_.Materialize();
   }
   // the vector-leaf outputs are retained for the same reasons (score updates,
-  // shrinkage); already owned memory, just shrunk
+  // shrinkage); only pay the cudaMalloc+memcpy+cudaFree shrink when unused
+  // tail capacity is substantial (>= 64 KiB and more than half empty).
   if (leaf_value_dim_ > 1 && num_leaves_ > 0 && num_leaves_ < max_leaves_ &&
       cuda_leaf_values_vec_.Size() > 0) {
-    cuda_leaf_values_vec_.Resize(static_cast<size_t>(num_leaves_) * leaf_value_dim_);
+    const size_t used_elems = static_cast<size_t>(num_leaves_) * static_cast<size_t>(leaf_value_dim_);
+    const size_t alloc_elems = cuda_leaf_values_vec_.Size();
+    if (alloc_elems > used_elems * 2 && (alloc_elems - used_elems) * sizeof(double) >= 65536) {
+      cuda_leaf_values_vec_.Resize(used_elems);
+    }
   }
   cuda_left_child_.Clear();
   cuda_right_child_.Clear();
@@ -969,9 +974,9 @@ void CUDATree::RebuildFromHostSplits(const std::vector<CUDATreeHostSplit>& split
     internal_count_[new_node_index] = s.left_count + s.right_count;
     leaf_count_[leaf_index] = s.left_count;
     leaf_value_[num_leaves_] = std::isnan(s.right_value) ? 0.0f : s.right_value;
-    if (leaf_value_dim_ > 1) {
+    if (leaf_value_dim_ > 1 && !s.vec_left_values.empty()) {
       // host replay of SetVectorLeafValuesFromSplitKernel over the split's
-      // captured vector payload
+      // captured vector payload (omitted when caller runs full vector leaf refit)
       CHECK_EQ(static_cast<int>(s.vec_left_values.size()), leaf_value_dim_);
       CHECK_EQ(static_cast<int>(s.vec_right_values.size()), leaf_value_dim_);
       const size_t left_base = static_cast<size_t>(leaf_index) * leaf_value_dim_;

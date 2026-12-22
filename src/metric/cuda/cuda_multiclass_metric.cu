@@ -479,6 +479,73 @@ void CUDAMultiRMSEMetric::LaunchEvalKernel(const double* score, double* sum_loss
   FinalizeMulticlassReduction(num_blocks, reduce_block_buffer_.RawData(), reduce_block_buffer_inner_.RawData(), sum_loss);
 }
 
+template <bool USE_WEIGHTS, bool USE_LOGITS>
+__global__ void EvalMultiBinaryLoglossKernel(
+    const data_size_t num_data,
+    const int num_class,
+    const label_t* labels,
+    const label_t* weights,
+    const double* scores,
+    const double sigmoid,
+    double* reduce_block_buffer) {
+  __shared__ double shared_mem_buffer[WARPSIZE];
+  const data_size_t i = static_cast<data_size_t>(blockIdx.x * blockDim.x + threadIdx.x);
+  double row_loss = 0.0;
+  if (i < num_data) {
+    const size_t stride = static_cast<size_t>(num_data);
+    for (int k = 0; k < num_class; ++k) {
+      const size_t idx = static_cast<size_t>(k) * stride + static_cast<size_t>(i);
+      const double y = static_cast<double>(labels[idx]);
+      if constexpr (USE_LOGITS) {
+        const double z = sigmoid * scores[idx];
+        row_loss += log1p(exp(-fabs(z))) + fmax(z, 0.0) - y * z;
+      } else {
+        const double p = fmin(fmax(scores[idx], static_cast<double>(kEpsilon)),
+                              1.0 - static_cast<double>(kEpsilon));
+        row_loss += -(y * log(p) + (1.0 - y) * log(1.0 - p));
+      }
+    }
+    if constexpr (USE_WEIGHTS) {
+      row_loss *= static_cast<double>(weights[i]);
+    }
+  }
+  const double block_sum = ShuffleReduceSum<double>(row_loss, shared_mem_buffer, MULTICLASS_EVAL_BLOCK_SIZE);
+  if (threadIdx.x == 0) {
+    reduce_block_buffer[blockIdx.x] = block_sum;
+  }
+}
+
+void CUDAMultiBinaryLoglossMetric::LaunchEvalKernel(
+    const double* score, bool use_logits, double sigmoid, double* sum_loss) const {
+  if (this->num_data_ <= 0 || this->num_class_ <= 0) {
+    *sum_loss = 0.0;
+    return;
+  }
+  const int num_blocks = CUDABlockCount(this->num_data_, MULTICLASS_EVAL_BLOCK_SIZE);
+  if (this->cuda_weights_ != nullptr) {
+    if (use_logits) {
+      EvalMultiBinaryLoglossKernel<true, true><<<num_blocks, MULTICLASS_EVAL_BLOCK_SIZE>>>(
+          this->num_data_, this->num_class_, this->cuda_labels_, this->cuda_weights_,
+          score, sigmoid, reduce_block_buffer_.RawData());
+    } else {
+      EvalMultiBinaryLoglossKernel<true, false><<<num_blocks, MULTICLASS_EVAL_BLOCK_SIZE>>>(
+          this->num_data_, this->num_class_, this->cuda_labels_, this->cuda_weights_,
+          score, sigmoid, reduce_block_buffer_.RawData());
+    }
+  } else {
+    if (use_logits) {
+      EvalMultiBinaryLoglossKernel<false, true><<<num_blocks, MULTICLASS_EVAL_BLOCK_SIZE>>>(
+          this->num_data_, this->num_class_, this->cuda_labels_, nullptr,
+          score, sigmoid, reduce_block_buffer_.RawData());
+    } else {
+      EvalMultiBinaryLoglossKernel<false, false><<<num_blocks, MULTICLASS_EVAL_BLOCK_SIZE>>>(
+          this->num_data_, this->num_class_, this->cuda_labels_, nullptr,
+          score, sigmoid, reduce_block_buffer_.RawData());
+    }
+  }
+  FinalizeMulticlassReduction(num_blocks, reduce_block_buffer_.RawData(), reduce_block_buffer_inner_.RawData(), sum_loss);
+}
+
 }  // namespace Falcata
 
 #endif  // USE_CUDA

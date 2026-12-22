@@ -66,6 +66,15 @@ const double* CUDAMulticlassOVA::ConvertOutputCUDA(const data_size_t num_data, c
 }
 
 
+CUDAMultiLabelBinaryLogloss::CUDAMultiLabelBinaryLogloss(const Config& config)
+    : CUDAObjectiveInterface<MultiLabelBinaryLogloss>(config) {}
+
+CUDAMultiLabelBinaryLogloss::CUDAMultiLabelBinaryLogloss(const std::vector<std::string>& strs)
+    : CUDAObjectiveInterface<MultiLabelBinaryLogloss>(strs) {}
+
+CUDAMultiLabelBinaryLogloss::~CUDAMultiLabelBinaryLogloss() {}
+
+
 }  // namespace Falcata
 
 #endif  // USE_CUDA

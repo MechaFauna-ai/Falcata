@@ -621,6 +621,92 @@ const double* CUDAMulticlassSoftmax::LaunchConvertOutputCUDAKernel(
   return output;
 }
 
+template <bool USE_WEIGHTS>
+__global__ void GetGradientsKernel_MultiLabelBinaryLogloss(
+    const double* scores,
+    const label_t* labels,
+    const label_t* weights,
+    const data_size_t num_data,
+    const int num_target,
+    const double sigmoid,
+    score_t* out_gradients,
+    score_t* out_hessians) {
+  const data_size_t row = static_cast<data_size_t>(blockIdx.x * blockDim.x + threadIdx.x);
+  if (row >= num_data) {
+    return;
+  }
+  const double sig2 = sigmoid * sigmoid;
+  const double w = USE_WEIGHTS ? static_cast<double>(weights[row]) : 1.0;
+  const size_t stride = static_cast<size_t>(num_data);
+  for (int t = static_cast<int>(blockIdx.y); t < num_target; t += static_cast<int>(gridDim.y)) {
+    const size_t idx = static_cast<size_t>(t) * stride + static_cast<size_t>(row);
+    const double x = sigmoid * scores[idx];
+    const double abs_x = fabs(x);
+    const double em = exp(-abs_x);
+    const double denom = 1.0 + em;
+    const double p = (x >= 0.0) ? (1.0 / denom) : (em / denom);
+    const double cur = em / (denom * denom);
+    const double g = sigmoid * (p - static_cast<double>(labels[idx]));
+    const double h = fmax(static_cast<double>(kEpsilon), sig2 * cur);
+    out_gradients[idx] = static_cast<score_t>(USE_WEIGHTS ? (g * w) : g);
+    out_hessians[idx] = static_cast<score_t>(USE_WEIGHTS ? (h * w) : h);
+  }
+}
+
+__global__ void ConvertOutputKernel_MultiLabelSigmoid(
+    const double* input,
+    const data_size_t num_data,
+    const int num_target,
+    const double sigmoid,
+    double* output) {
+  const data_size_t row = static_cast<data_size_t>(blockIdx.x * blockDim.x + threadIdx.x);
+  if (row >= num_data) {
+    return;
+  }
+  const size_t stride = static_cast<size_t>(num_data);
+  for (int t = static_cast<int>(blockIdx.y); t < num_target; t += static_cast<int>(gridDim.y)) {
+    const size_t idx = static_cast<size_t>(t) * stride + static_cast<size_t>(row);
+    const double x = sigmoid * input[idx];
+    if (x >= 0.0) {
+      output[idx] = 1.0 / (1.0 + exp(-x));
+    } else {
+      const double ex = exp(x);
+      output[idx] = ex / (1.0 + ex);
+    }
+  }
+}
+
+void CUDAMultiLabelBinaryLogloss::LaunchGetGradientsKernel(
+    const double* scores, score_t* gradients, score_t* hessians) const {
+  if (num_data_ <= 0 || num_target_ <= 0) {
+    return;
+  }
+  constexpr int kBlockSize = 256;
+  const int grid_x = CUDABlockCount(num_data_, kBlockSize);
+  const int grid_y = std::min(num_target_, 65535);
+  const dim3 grid(static_cast<unsigned int>(grid_x), static_cast<unsigned int>(grid_y));
+  if (cuda_weights_ != nullptr) {
+    GetGradientsKernel_MultiLabelBinaryLogloss<true><<<grid, kBlockSize>>>(
+        scores, cuda_labels_, cuda_weights_, num_data_, num_target_, sigmoid_, gradients, hessians);
+  } else {
+    GetGradientsKernel_MultiLabelBinaryLogloss<false><<<grid, kBlockSize>>>(
+        scores, cuda_labels_, nullptr, num_data_, num_target_, sigmoid_, gradients, hessians);
+  }
+}
+
+const double* CUDAMultiLabelBinaryLogloss::LaunchConvertOutputCUDAKernel(
+    const data_size_t num_data, const double* input, double* output) const {
+  if (num_data <= 0 || num_target_ <= 0) {
+    return output;
+  }
+  constexpr int kBlockSize = 256;
+  const int grid_x = CUDABlockCount(num_data, kBlockSize);
+  const int grid_y = std::min(num_target_, 65535);
+  const dim3 grid(static_cast<unsigned int>(grid_x), static_cast<unsigned int>(grid_y));
+  ConvertOutputKernel_MultiLabelSigmoid<<<grid, kBlockSize>>>(input, num_data, num_target_, sigmoid_, output);
+  return output;
+}
+
 }  // namespace Falcata
 
 #endif  // USE_CUDA

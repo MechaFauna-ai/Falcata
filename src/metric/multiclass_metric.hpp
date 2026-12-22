@@ -850,5 +850,115 @@ class MultiRMSEMetric : public Metric {
   std::vector<std::string> name_;
 };
 
+
+/*!
+ * \brief Mean binary logloss averaged over all [num_data, num_class] targets of a multi_label model.
+ */
+class MultiBinaryLoglossMetric : public Metric {
+ public:
+  explicit MultiBinaryLoglossMetric(const Config& config) : num_class_(config.num_class) {}
+
+  ~MultiBinaryLoglossMetric() override {}
+
+  void Init(const Metadata& metadata, data_size_t num_data) override {
+    name_.emplace_back("multi_binary_logloss");
+    num_data_ = num_data;
+    label_ = metadata.label();
+    weights_ = metadata.weights();
+    const size_t expected_labels =
+        static_cast<size_t>(num_data_) * static_cast<size_t>(num_class_);
+    if (metadata.label_size() != expected_labels) {
+      Log::Fatal("multi_binary_logloss with num_class=%d expects %zu label values but got %zu",
+                 num_class_, expected_labels, metadata.label_size());
+    }
+    for (size_t idx = 0; idx < expected_labels; ++idx) {
+      const double y = static_cast<double>(label_[idx]);
+      if (!std::isfinite(y) || y < 0.0 || y > 1.0) {
+        Log::Fatal("Metric multi_binary_logloss: label must be finite and in [0, 1], but found %g at index %zu",
+                   y, idx);
+      }
+    }
+    if (weights_ == nullptr) {
+      sum_weights_ = static_cast<double>(num_data_) * static_cast<double>(num_class_);
+    } else {
+      double s = 0.0;
+      for (data_size_t i = 0; i < num_data_; ++i) {
+        s += static_cast<double>(weights_[i]);
+      }
+      sum_weights_ = s * static_cast<double>(num_class_);
+    }
+  }
+
+  const std::vector<std::string>& GetName() const override { return name_; }
+
+  double factor_to_bigger_better() const override { return -1.0f; }
+
+  std::vector<double> Eval(const double* score, const ObjectiveFunction* objective) const override {
+    if (num_data_ <= 0 || num_class_ <= 0 || !(sum_weights_ > 0.0)) {
+      return std::vector<double>(1, 0.0);
+    }
+    double sigmoid = 1.0;
+    bool use_logits = false;
+    if (objective != nullptr) {
+      const auto out_transform = objective->DescribeOutputTransform();
+      if (out_transform.kind == ObjectiveFunction::OutputTransformKind::kSigmoid) {
+        use_logits = true;
+        sigmoid = out_transform.param;
+      }
+    }
+    double sum_loss = 0.0;
+    for (int k = 0; k < num_class_; ++k) {
+      const size_t offset = static_cast<size_t>(k) * static_cast<size_t>(num_data_);
+      const label_t* target_label = label_ + offset;
+      const double* target_score = score + offset;
+      if (use_logits) {
+        if (weights_ == nullptr) {
+          sum_loss += Threading::ParallelSumFixedChunks<data_size_t>(
+              num_data_, [target_score, target_label, sigmoid](data_size_t i) {
+                const double z = sigmoid * target_score[i];
+                const double y = static_cast<double>(target_label[i]);
+                return std::log1p(std::exp(-std::fabs(z))) + std::max(z, 0.0) - y * z;
+              });
+        } else {
+          sum_loss += Threading::ParallelSumFixedChunks<data_size_t>(
+              num_data_, [this, target_score, target_label, sigmoid](data_size_t i) {
+                const double z = sigmoid * target_score[i];
+                const double y = static_cast<double>(target_label[i]);
+                const double loss = std::log1p(std::exp(-std::fabs(z))) + std::max(z, 0.0) - y * z;
+                return loss * static_cast<double>(weights_[i]);
+              });
+        }
+      } else {
+        if (weights_ == nullptr) {
+          sum_loss += Threading::ParallelSumFixedChunks<data_size_t>(
+              num_data_, [target_score, target_label](data_size_t i) {
+                const double p = std::min(std::max(target_score[i], static_cast<double>(kEpsilon)),
+                                          1.0 - static_cast<double>(kEpsilon));
+                const double y = static_cast<double>(target_label[i]);
+                return -(y * std::log(p) + (1.0 - y) * std::log(1.0 - p));
+              });
+        } else {
+          sum_loss += Threading::ParallelSumFixedChunks<data_size_t>(
+              num_data_, [this, target_score, target_label](data_size_t i) {
+                const double p = std::min(std::max(target_score[i], static_cast<double>(kEpsilon)),
+                                          1.0 - static_cast<double>(kEpsilon));
+                const double y = static_cast<double>(target_label[i]);
+                return -(y * std::log(p) + (1.0 - y) * std::log(1.0 - p)) * static_cast<double>(weights_[i]);
+              });
+        }
+      }
+    }
+    return std::vector<double>(1, sum_loss / sum_weights_);
+  }
+
+ protected:
+  int num_class_ = 0;
+  data_size_t num_data_ = 0;
+  const label_t* label_ = nullptr;
+  const label_t* weights_ = nullptr;
+  double sum_weights_ = 0.0;
+  std::vector<std::string> name_;
+};
+
 }  // namespace Falcata
 #endif   // FALCATA_SRC_METRIC_MULTICLASS_METRIC_HPP_

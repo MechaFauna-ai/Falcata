@@ -53,6 +53,7 @@ const std::unordered_map<std::string, std::string>& Config::alias_table() {
   {"tree", "tree_learner"},
   {"tree_type", "tree_learner"},
   {"tree_learner_type", "tree_learner"},
+  {"sketch_dim", "sketch_outputs"},
   {"growing_strategy", "tree_growth"},
   {"num_thread", "num_threads"},
   {"nthread", "num_threads"},
@@ -208,6 +209,8 @@ const std::unordered_set<std::string>& Config::parameter_set() {
   "num_leaves",
   "tree_learner",
   "tree_mode",
+  "sketch_method",
+  "sketch_outputs",
   "tree_growth",
   "split_axis",
   "sparse_oblique_num_projections_exponent",
@@ -404,6 +407,11 @@ void Config::GetMembersFromString(const std::unordered_map<std::string, std::str
   CHECK_LE(num_leaves, 131072);
 
   GetString(params, "tree_mode", &tree_mode);
+
+  GetString(params, "sketch_method", &sketch_method);
+
+  GetInt(params, "sketch_outputs", &sketch_outputs);
+  CHECK_GE(sketch_outputs, 0);
 
   GetString(params, "tree_growth", &tree_growth);
 
@@ -847,6 +855,8 @@ std::string Config::SaveMembersToString() const {
   str_buf << "[num_iterations: " << num_iterations << "]\n";
   str_buf << "[learning_rate: " << learning_rate << "]\n";
   str_buf << "[num_leaves: " << num_leaves << "]\n";
+  str_buf << "[sketch_method: " << sketch_method << "]\n";
+  str_buf << "[sketch_outputs: " << sketch_outputs << "]\n";
   str_buf << "[tree_growth: " << tree_growth << "]\n";
   str_buf << "[split_axis: " << split_axis << "]\n";
   str_buf << "[sparse_oblique_num_projections_exponent: " << sparse_oblique_num_projections_exponent << "]\n";
@@ -1015,6 +1025,8 @@ const std::unordered_map<std::string, std::vector<std::string>>& Config::paramet
     {"num_leaves", {"num_leaf", "max_leaves", "max_leaf", "max_leaf_nodes"}},
     {"tree_learner", {"tree", "tree_type", "tree_learner_type"}},
     {"tree_mode", {}},
+    {"sketch_method", {}},
+    {"sketch_outputs", {"sketch_dim"}},
     {"tree_growth", {"growing_strategy"}},
     {"split_axis", {}},
     {"sparse_oblique_num_projections_exponent", {}},
@@ -1203,6 +1215,8 @@ const std::unordered_map<std::string, std::string>& Config::ParameterTypes() {
     {"num_leaves", "int"},
     {"tree_learner", "string"},
     {"tree_mode", "string"},
+    {"sketch_method", "string"},
+    {"sketch_outputs", "int"},
     {"tree_growth", "string"},
     {"split_axis", "string"},
     {"sparse_oblique_num_projections_exponent", "double"},

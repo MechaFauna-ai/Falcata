@@ -50,46 +50,50 @@ Starting in Falcata 1.3.0, multiclass Random Forests (`boosting="rf"`, `objectiv
 
 ---
 
-## Multi-Target Regression & Vector-Leaf Trees
+## Multi-Output Objectives, Vector-Leaf Trees & SketchBoost
 
-Falcata supports two multi-target regression modes via `objective="multi_regression"` and `num_class=T`. Pass labels to `Dataset(X, label=Y)` either as a **2-D array of shape `(n_rows, T)`** (transposed internally by `Dataset.set_label`) or as a **1-D array flattened in target-major order** (`Y.ravel(order="F")`, where target `t`, row `i` sits at `t * n_rows + i`). Do **not** pass a row-major flattened 1-D array (`Y.ravel(order="C")`), as 1-D arrays are forwarded unchanged and would associate targets with the wrong rows.
+Falcata supports multi-output training across `multi_regression`, `multi_quantile`, `multiclass`, `multiclassova`, and **`multi_label`** (independent binary logloss over 2-D `[n_rows, T]` labels in `[0, 1]`, with default metric `multi_binary_logloss`). For 2-D target objectives (`multi_regression` and `multi_label`), pass labels to `Dataset(X, label=Y)` either as a **2-D array of shape `(n_rows, T)`** (transposed internally by `Dataset.set_label`) or as a **1-D array flattened in target-major order** (`Y.ravel(order="F")`, where target `t`, row `i` sits at `t * n_rows + i`). Do **not** pass a row-major flattened 1-D array (`Y.ravel(order="C")`), as 1-D arrays are forwarded unchanged and would associate targets with the wrong rows.
 
 | Mode | Configuration | Tree Structure | Best For |
 | --- | --- | --- | --- |
-| **Round-robin scalar** | `objective="multi_regression"`, `num_class=T`, `tree_mode="scalar"` *(default)* | `T` independent trees per iteration (one per target). | Independent targets; strict stock-LightGBM text format compatibility. |
-| **Shared vector-leaf** | `objective="multi_regression"`, `num_class=T`, `tree_mode="vector_leaf"` | **One** shared-structure tree per iteration; every leaf holds a `T`-element output vector, and split gain is the sum of per-target gains. | Correlated multi-horizon / multi-task targets (e.g., Numerai auxiliary targets) — acts as structural regularization and trains several times faster per target. |
+| **Round-robin scalar** | `tree_mode="scalar"` *(default)* | `T` independent trees per iteration (one per target/class). | Independent targets; strict stock-LightGBM text format compatibility. |
+| **Shared vector-leaf** | `tree_mode="vector_leaf"` (CUDA) | **One** shared-structure tree per iteration; every leaf holds a `T`-element output vector. | Correlated multi-task regression, multi-quantile, multiclass, and multi-label problems — acts as structural regularization and trains dramatically faster. |
+| **Vector-leaf + SketchBoost** | `tree_mode="vector_leaf"`, `sketch_method="auto" \| "random_proj" \| "top_k" \| "random_sample"`, `sketch_outputs=K` | Scores splits on `K <= 16` sketched gradient dimensions (Rademacher projection, top-K gradient L2 energy, or random subset), then refits **exact full-`T` Newton leaf vectors** on GPU using exact per-target gradients and Hessians. | High-output problems with **`T > 16` outputs** (e.g., 20–1,000+ classes/targets such as MoA or CAFA5), or faster training on medium-`T` tasks. |
 
-### Vector-Leaf Example
+### Vector-Leaf & SketchBoost Example
 
 ```python
 import falcata as flc
 import numpy as np
 
-X = np.random.randn(100_000, 100).astype(np.float32)
-Y = np.random.randn(100_000, 4).astype(np.float32)  # 4 correlated regression targets
+X = np.random.randn(50_000, 64).astype(np.float32)
+Y = (np.random.rand(50_000, 64) < 0.2).astype(np.float32)  # 64 binary labels
 
 dtrain = flc.Dataset(X, label=Y)
 params = {
-    "objective": "multi_regression",
-    "metric": "multi_rmse",
-    "num_class": 4,
+    "objective": "multi_label",
+    "metric": "multi_binary_logloss",
+    "num_class": 64,
     "tree_mode": "vector_leaf",
+    "sketch_method": "random_proj",  # "auto" automatically engages random_proj for T > 16
+    "sketch_outputs": 8,             # 2 <= K <= min(T, 16)
     "num_leaves": 63,
     "max_depth": 6,
-    "learning_rate": 0.05,
+    "learning_rate": 0.1,
     "quant_mode": "fixedpoint",
 }
-booster = flc.train(params, dtrain, num_boost_round=300)
+booster = flc.train(params, dtrain, num_boost_round=100)
 
-# Shape: (n_rows, 4)
+# Shape: (n_rows, 64) sigmoid probabilities
 preds = booster.predict(X[:1_000], device="cuda")
 ```
 
 ### Vector-Leaf Capabilities & Limits
 
-- **Supported**: CUDA single-GPU training, L2 loss (`multi_regression`), up to **`T <= 16` targets**, numerical features (and categorical features when `quant_mode="none"`), plain per-row bagging (`bagging_fraction`), quantized (`fixedpoint` / `stochastic`, numerical features) and non-quantized training, both exact depth-limited and selective grow-then-prune hybrid level flows, and native GPU/CPU prediction.
-- **Shared-hessian optimization**: Because squared-error hessians are target-independent, gradient planes `1 .. T-1` construct **gradients only**, cutting histogram traffic from `2T` to `T + 1` per row.
-- **Current constraints**: `cuda_precision="fp64"` only, `max_bin <= 256`, `boost_from_average` is forced off, single GPU only, and no GOSS, query/balanced bagging, `linear_tree`, L1, `path_smooth`, `max_delta_step`, `extra_trees`, monotone/interaction constraints, forced splits, `cat_random_search`, or CEGB.
+- **Supported objectives**: `multi_regression`, `multi_quantile`, `multiclass`, `multiclassova`, and `multi_label` on single-GPU CUDA — with **arbitrary `T > 1`** via SketchBoost (`sketch_method="auto"` uses exact unsketched split scoring for `T <= 16` and Rademacher `random_proj` with `K = 16` when `T > 16`; set `sketch_method="none"` to force exact unsketched scoring for `T <= 16`).
+- **Exact full-`T` leaf refit**: For varying-Hessian objectives (`multiclass`, `multiclassova`, `multi_label`) and all sketched runs, split scoring uses a shared per-row mean Hessian across targets, followed by a deterministic FP64 GPU refit kernel that computes exact per-leaf, per-target Newton leaf vectors for all `T` outputs.
+- **Shared-hessian optimization**: Gradient planes `1 .. K-1` construct **gradients only**, cutting histogram traffic from `2K` to `K + 1` per row. Supports numerical features (and categorical features when `quant_mode="none"`), plain per-row bagging (`bagging_fraction`), quantized (`fixedpoint` / `stochastic`, numerical features) and non-quantized training, both exact depth-limited and selective grow-then-prune hybrid level flows, and native GPU/CPU prediction.
+- **Current constraints**: `cuda_precision="fp64"` only, `max_bin <= 256`, single GPU only, and no GOSS, query/balanced bagging, `linear_tree`, L1, `path_smooth`, `max_delta_step`, `extra_trees`, monotone/interaction constraints, forced splits, `cat_random_search`, `post_prune_gamma`, or CEGB. (`boost_from_average` remains disabled for `multi_regression` vector-leaf to preserve historical parity, while enabled for `multiclass`, `multiclassova`, `multi_label`, and `multi_quantile`.)
 - **Model format note**: Vector-leaf text models add `leaf_value_dim=T` to each tree and store `num_leaves * T` leaf values. Both Falcata text and `.falb` support vector-leaf models seamlessly, but **stock LightGBM cannot load vector-leaf models**. See [Model Formats & Compatibility](formats-and-compatibility.md).
 
 ---

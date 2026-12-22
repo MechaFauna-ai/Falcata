@@ -16,6 +16,7 @@
 
 #include "cuda_binary_objective.hpp"
 
+#include "../multi_label_objective.hpp"
 #include "../multiclass_objective.hpp"
 
 #define GET_GRADIENTS_BLOCK_SIZE_MULTICLASS (1024)
@@ -98,6 +99,28 @@ class CUDAMulticlassOVA: public CUDAObjectiveInterface<MulticlassOVA> {
   void LaunchGetGradientsKernel(const double* /*scores*/, score_t* /*gradients*/, score_t* /*hessians*/) const {}
 
   std::vector<std::unique_ptr<CUDABinaryLogloss>> cuda_binary_loss_;
+};
+
+
+class CUDAMultiLabelBinaryLogloss : public CUDAObjectiveInterface<MultiLabelBinaryLogloss> {
+ public:
+  explicit CUDAMultiLabelBinaryLogloss(const Config& config);
+
+  explicit CUDAMultiLabelBinaryLogloss(const std::vector<std::string>& strs);
+
+  ~CUDAMultiLabelBinaryLogloss() override;
+
+  CUDAOutputTransform GetCUDAOutputTransform(double* param) const override {
+    if (param != nullptr) {
+      *param = sigmoid_;
+    }
+    return CUDAOutputTransform::kSigmoid;
+  }
+
+ private:
+  void LaunchGetGradientsKernel(const double* scores, score_t* gradients, score_t* hessians) const override;
+
+  const double* LaunchConvertOutputCUDAKernel(const data_size_t num_data, const double* input, double* output) const override;
 };
 
 

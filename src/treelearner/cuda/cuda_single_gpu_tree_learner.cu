@@ -1385,4 +1385,258 @@ void CUDASingleGPUTreeLearner::LaunchNCCLScatterLevelQuant16(const int32_t* in,
   NCCLScatterLevelQuant16Kernel<<<grid, block, 0, stream>>>(in, valid_pairs, idx, descs, num_bins);
 }
 
+
+// ---- SketchBoost & multi-output vector-leaf kernels ----
+
+__global__ void VectorMeanHessianKernel(const score_t* __restrict__ full_hessians,
+                                        score_t* __restrict__ out_mean_hessian,
+                                        const data_size_t num_data,
+                                        const int num_targets) {
+  const data_size_t row = static_cast<data_size_t>(blockIdx.x * blockDim.x + threadIdx.x);
+  if (row >= num_data) {
+    return;
+  }
+  const size_t stride = static_cast<size_t>(num_data);
+  double sum_h = 0.0;
+  for (int t = 0; t < num_targets; ++t) {
+    sum_h += static_cast<double>(full_hessians[static_cast<size_t>(t) * stride + static_cast<size_t>(row)]);
+  }
+  const double mean_h = sum_h / static_cast<double>(num_targets);
+  out_mean_hessian[row] =
+      (sum_h > 0.0) ? static_cast<score_t>(fmax(static_cast<double>(kEpsilon), mean_h)) : static_cast<score_t>(0.0);
+}
+
+// One block per target t: deterministic FP64 L2 gradient energy over active (in-bag) rows.
+__global__ void SketchTargetEnergyKernel(const score_t* __restrict__ full_gradients,
+                                         const data_size_t* __restrict__ bag_indices,
+                                         const data_size_t num_used,
+                                         const data_size_t num_data,
+                                         const int num_targets,
+                                         double* __restrict__ out_energy) {
+  __shared__ double shared_buf[WARPSIZE];
+  for (int t = static_cast<int>(blockIdx.x); t < num_targets; t += static_cast<int>(gridDim.x)) {
+    const score_t* g_plane = full_gradients + static_cast<size_t>(t) * static_cast<size_t>(num_data);
+    double local_e = 0.0;
+    for (data_size_t j = static_cast<data_size_t>(threadIdx.x); j < num_used; j += static_cast<data_size_t>(blockDim.x)) {
+      const data_size_t row = (bag_indices != nullptr) ? bag_indices[j] : j;
+      const double g = static_cast<double>(g_plane[row]);
+      local_e += g * g;
+    }
+    const double block_e = ShuffleReduceSum<double>(local_e, shared_buf, blockDim.x);
+    if (threadIdx.x == 0) {
+      out_energy[t] = block_e;
+    }
+    __syncthreads();
+  }
+}
+
+__global__ void SketchGatherTargetsKernel(const score_t* __restrict__ full_gradients,
+                                          const int* __restrict__ selected_targets,
+                                          const data_size_t num_data,
+                                          const int num_sketch,
+                                          score_t* __restrict__ out_sketch_grad) {
+  const data_size_t row = static_cast<data_size_t>(blockIdx.x * blockDim.x + threadIdx.x);
+  if (row >= num_data) {
+    return;
+  }
+  const int k = static_cast<int>(blockIdx.y);
+  if (k >= num_sketch) {
+    return;
+  }
+  const int t = selected_targets[k];
+  const size_t stride = static_cast<size_t>(num_data);
+  out_sketch_grad[static_cast<size_t>(k) * stride + static_cast<size_t>(row)] =
+      full_gradients[static_cast<size_t>(t) * stride + static_cast<size_t>(row)];
+}
+
+// SketchBoost random projection: each thread owns one row and accumulates all K <= 16
+// projected outputs in registers while reading each full_gradients[t, row] only ONCE.
+__global__ void SketchRandomProjKernel(const score_t* __restrict__ full_gradients,
+                                       const float* __restrict__ proj_matrix,
+                                       const data_size_t num_data,
+                                       const int num_targets,
+                                       const int num_sketch,
+                                       score_t* __restrict__ out_sketch_grad) {
+  constexpr int kMaxSketch = 16;
+  constexpr int kTileT = 64;
+  __shared__ float s_proj[kTileT * kMaxSketch];
+
+  const data_size_t row = static_cast<data_size_t>(blockIdx.x * blockDim.x + threadIdx.x);
+  const bool active = (row < num_data);
+  double acc[kMaxSketch];
+  #pragma unroll
+  for (int k = 0; k < kMaxSketch; ++k) {
+    acc[k] = 0.0;
+  }
+
+  const size_t stride = static_cast<size_t>(num_data);
+  for (int t0 = 0; t0 < num_targets; t0 += kTileT) {
+    const int tile_len = min(kTileT, num_targets - t0);
+    const int total_elems = tile_len * num_sketch;
+    for (int idx = static_cast<int>(threadIdx.x); idx < total_elems; idx += static_cast<int>(blockDim.x)) {
+      const int lt = idx / num_sketch;
+      const int k = idx - lt * num_sketch;
+      s_proj[lt * kMaxSketch + k] = proj_matrix[static_cast<size_t>(t0 + lt) * num_sketch + k];
+    }
+    __syncthreads();
+    if (active) {
+      for (int lt = 0; lt < tile_len; ++lt) {
+        const double g = static_cast<double>(
+            full_gradients[static_cast<size_t>(t0 + lt) * stride + static_cast<size_t>(row)]);
+        const float* p_row = s_proj + lt * kMaxSketch;
+        #pragma unroll
+        for (int k = 0; k < kMaxSketch; ++k) {
+          if (k < num_sketch) {
+            acc[k] += g * static_cast<double>(p_row[k]);
+          }
+        }
+      }
+    }
+    __syncthreads();
+  }
+
+  if (active) {
+    #pragma unroll
+    for (int k = 0; k < kMaxSketch; ++k) {
+      if (k < num_sketch) {
+        out_sketch_grad[static_cast<size_t>(k) * stride + static_cast<size_t>(row)] =
+            static_cast<score_t>(acc[k]);
+      }
+    }
+  }
+}
+
+// Exact full-T Newton leaf refit on GPU: 2D grid (num_leaves, min(T, 65535)), blockDim = 256.
+// Reduces unsketched FP64 gradient & exact per-target Hessian sums per (leaf, target) with zero atomics.
+__global__ void VectorRefitFullLeafValuesKernel(
+    const score_t* __restrict__ full_gradients,
+    const score_t* __restrict__ full_hessians,
+    const data_size_t* __restrict__ data_indices,
+    const data_size_t* __restrict__ leaf_data_start,
+    const data_size_t* __restrict__ leaf_num_data,
+    const data_size_t num_data,
+    const int num_leaves,
+    const int num_targets,
+    const double lambda_l1,
+    const double lambda_l2,
+    const double max_delta_step,
+    const double min_sum_hessian_in_leaf,
+    double* __restrict__ out_leaf_values_vec,
+    double* __restrict__ out_leaf_value_scalar) {
+  __shared__ double shared_g[WARPSIZE];
+  __shared__ double shared_h[WARPSIZE];
+
+  const int leaf = static_cast<int>(blockIdx.x);
+  if (leaf >= num_leaves) {
+    return;
+  }
+  const data_size_t start = leaf_data_start[leaf];
+  const data_size_t cnt = leaf_num_data[leaf];
+  const size_t stride = static_cast<size_t>(num_data);
+  const double min_denom = fmax(min_sum_hessian_in_leaf, static_cast<double>(kEpsilon));
+
+  for (int t = static_cast<int>(blockIdx.y); t < num_targets; t += static_cast<int>(gridDim.y)) {
+    const score_t* g_plane = full_gradients + static_cast<size_t>(t) * stride;
+    const score_t* h_plane = full_hessians + static_cast<size_t>(t) * stride;
+    double local_g = 0.0;
+    double local_h = 0.0;
+    for (data_size_t j = static_cast<data_size_t>(threadIdx.x); j < cnt; j += static_cast<data_size_t>(blockDim.x)) {
+      const data_size_t row = data_indices[start + j];
+      local_g += static_cast<double>(g_plane[row]);
+      local_h += static_cast<double>(h_plane[row]);
+    }
+    const double sum_g = ShuffleReduceSum<double>(local_g, shared_g, blockDim.x);
+    const double sum_h = ShuffleReduceSum<double>(local_h, shared_h, blockDim.x);
+    if (threadIdx.x == 0) {
+      double out = 0.0;
+      if (cnt > 0 && sum_h > 0.0) {
+        double reg_g = sum_g;
+        if (lambda_l1 > 0.0) {
+          if (reg_g > lambda_l1) {
+            reg_g -= lambda_l1;
+          } else if (reg_g < -lambda_l1) {
+            reg_g += lambda_l1;
+          } else {
+            reg_g = 0.0;
+          }
+        }
+        // Damp degenerate rare-target leaves whose individual sum_h falls below
+        // min_sum_hessian_in_leaf when split scoring only checked the mean Hessian.
+        const double denom = fmax(sum_h + lambda_l2, min_denom);
+        out = -reg_g / denom;
+        if (max_delta_step > 0.0) {
+          if (out > max_delta_step) {
+            out = max_delta_step;
+          } else if (out < -max_delta_step) {
+            out = -max_delta_step;
+          }
+        }
+      }
+      out_leaf_values_vec[static_cast<size_t>(leaf) * static_cast<size_t>(num_targets) + static_cast<size_t>(t)] = out;
+      if (t == 0) {
+        out_leaf_value_scalar[leaf] = out;
+      }
+    }
+    __syncthreads();
+  }
+}
+
+void CUDASingleGPUTreeLearner::LaunchVectorMeanHessianKernel(
+    const score_t* full_hessians, score_t* out_mean_hessian,
+    const data_size_t num_data, const int num_targets) {
+  if (num_data <= 0 || num_targets <= 0) return;
+  const int block = 256;
+  const int grid = CUDABlockCount(num_data, block);
+  VectorMeanHessianKernel<<<grid, block>>>(full_hessians, out_mean_hessian, num_data, num_targets);
+}
+
+void CUDASingleGPUTreeLearner::LaunchSketchTargetEnergyKernel(
+    const score_t* full_gradients, const data_size_t* bag_indices,
+    const data_size_t num_used, const data_size_t num_data, const int num_targets,
+    double* out_energy) {
+  if (num_targets <= 0) return;
+  const int block = 256;
+  const int grid = std::min(num_targets, 65535);
+  SketchTargetEnergyKernel<<<grid, block>>>(full_gradients, bag_indices, num_used, num_data, num_targets, out_energy);
+}
+
+void CUDASingleGPUTreeLearner::LaunchSketchGatherTargetsKernel(
+    const score_t* full_gradients, const int* selected_targets,
+    const data_size_t num_data, const int num_sketch, score_t* out_sketch_grad) {
+  if (num_data <= 0 || num_sketch <= 0) return;
+  const int block = 256;
+  const dim3 grid(static_cast<unsigned int>(CUDABlockCount(num_data, block)),
+                  static_cast<unsigned int>(num_sketch));
+  SketchGatherTargetsKernel<<<grid, block>>>(full_gradients, selected_targets, num_data, num_sketch, out_sketch_grad);
+}
+
+void CUDASingleGPUTreeLearner::LaunchSketchRandomProjKernel(
+    const score_t* full_gradients, const float* proj_matrix,
+    const data_size_t num_data, const int num_targets, const int num_sketch,
+    score_t* out_sketch_grad) {
+  if (num_data <= 0 || num_targets <= 0 || num_sketch <= 0) return;
+  const int block = 256;
+  const int grid = CUDABlockCount(num_data, block);
+  SketchRandomProjKernel<<<grid, block>>>(full_gradients, proj_matrix, num_data, num_targets, num_sketch,
+                                          out_sketch_grad);
+}
+
+void CUDASingleGPUTreeLearner::LaunchVectorRefitFullLeafValuesKernel(
+    const score_t* full_gradients, const score_t* full_hessians,
+    const data_size_t* data_indices, const data_size_t* leaf_data_start,
+    const data_size_t* leaf_num_data, const data_size_t num_data,
+    const int num_leaves, const int num_targets,
+    const double lambda_l1, const double lambda_l2, const double max_delta_step,
+    const double min_sum_hessian_in_leaf,
+    double* out_leaf_values_vec, double* out_leaf_value_scalar) {
+  if (num_leaves <= 0 || num_targets <= 0) return;
+  const int block = 256;
+  const dim3 grid(static_cast<unsigned int>(num_leaves),
+                  static_cast<unsigned int>(std::min(num_targets, 65535)));
+  VectorRefitFullLeafValuesKernel<<<grid, block>>>(
+      full_gradients, full_hessians, data_indices, leaf_data_start, leaf_num_data,
+      num_data, num_leaves, num_targets, lambda_l1, lambda_l2, max_delta_step,
+      min_sum_hessian_in_leaf, out_leaf_values_vec, out_leaf_value_scalar);
+}
+
 }  // namespace Falcata

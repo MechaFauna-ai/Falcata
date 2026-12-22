@@ -50,14 +50,15 @@ namespace {
 // first column. Custom objectives (nullptr) get the labels through their own code and are left alone.
 void CheckSingleTargetLabels(const ObjectiveFunction* objective_function, const Dataset* data, const char* what) {
   if (objective_function == nullptr || data == nullptr ||
-      std::string(objective_function->GetName()) == std::string("multi_regression")) {
+      std::string(objective_function->GetName()) == std::string("multi_regression") ||
+      std::string(objective_function->GetName()) == std::string("multi_label")) {
     return;
   }
   const size_t num_labels = data->metadata().label_size();
   const size_t num_data = static_cast<size_t>(data->num_data());
   if (num_labels != num_data) {
     Log::Fatal("The %s data has %zu labels for %zu rows; objective=%s takes one label per row "
-               "(only objective=multi_regression takes num_data * num_class labels)",
+               "(only objective=multi_regression and multi_label take num_data * num_class labels)",
                what, num_labels, num_data, objective_function->GetName());
   }
 }
@@ -355,7 +356,7 @@ void GBDT::Init(const Config* config, const Dataset* train_data, const Objective
   ResetGradientBuffers();
 
   class_need_train_ = std::vector<bool>(num_tree_per_iteration_, true);
-  if (objective_function_ != nullptr && objective_function_->SkipEmptyClass()) {
+  if (!vector_leaf_mode_ && objective_function_ != nullptr && objective_function_->SkipEmptyClass()) {
     CHECK_EQ(num_tree_per_iteration_, num_class_);
     for (int i = 0; i < num_class_; ++i) {
       class_need_train_[i] = objective_function_->ClassNeedTrain(i);
@@ -589,7 +590,7 @@ void GBDT::SetRowMult(const uint8_t* row_mult, data_size_t num_data) {
     // cached constant-hessian buffer so the next Boosting() restores unit hessians.
     objective_function_->InvalidateConstHessCache();
   }
-  if (objective_function_ != nullptr && objective_function_->SkipEmptyClass()) {
+  if (!vector_leaf_mode_ && objective_function_ != nullptr && objective_function_->SkipEmptyClass()) {
     CHECK_EQ(num_tree_per_iteration_, num_class_);
     const uint8_t* eff_mult = data_sample_strategy_->host_row_mult();
     for (int i = 0; i < num_class_; ++i) {
@@ -1875,14 +1876,16 @@ bool GBDT::VectorTrainOneIter() {
     const bool is_first_tree = models_.empty();
     #ifdef USE_CUDA
     if (objective_function_ != nullptr) {
+      const int max_mm_planes = std::min(leaf_value_dim_, 16);
       ObjectiveFunction::CUDAPrecomputedGradMinMax mm0;
       const bool has_plane0 =
           !config_->langevin &&
+          leaf_value_dim_ <= 16 &&
           objective_function_->GetPrecomputedGradMinMax(0, &mm0) &&
           mm0.for_gradients == gradients &&
           mm0.for_hessians == hessians &&
           mm0.num_data == num_data_;
-      for (int t = 0; t < leaf_value_dim_; ++t) {
+      for (int t = 0; t < max_mm_planes; ++t) {
         ObjectiveFunction::CUDAPrecomputedGradMinMax mmt;
         const score_t* plane_grad = gradients + static_cast<size_t>(t) * num_data_;
         if (has_plane0 &&
@@ -2510,7 +2513,7 @@ void GBDT::ResetTrainingData(const Dataset* train_data, const ObjectiveFunction*
       objective_function_->InvalidateConstHessCache();
     }
   }
-  if (objective_function_ != nullptr && objective_function_->SkipEmptyClass()) {
+  if (!vector_leaf_mode_ && objective_function_ != nullptr && objective_function_->SkipEmptyClass()) {
     CHECK_EQ(num_tree_per_iteration_, num_class_);
     const uint8_t* eff_mult = data_sample_strategy_->host_row_mult();
     for (int i = 0; i < num_class_; ++i) {
@@ -2669,7 +2672,11 @@ void GBDT::ResetConfig(const Config* config) {
   }
   early_stopping_round_ = new_config->early_stopping_round;
   shrinkage_rate_ = new_config->learning_rate;
-  if (leaf_value_dim_ == 1) {
+  if (leaf_value_dim_ > 1) {
+    if (new_config->tree_mode != std::string("vector_leaf")) {
+      Log::Fatal("Cannot disable tree_mode=vector_leaf on an initialized multi-target vector-leaf booster.");
+    }
+  } else {
     if (new_config->tree_mode == std::string("vector_leaf") &&
         num_tree_per_iteration_ != 1) {
       Log::Fatal(

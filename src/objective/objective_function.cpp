@@ -10,6 +10,7 @@
 #include <string>
 
 #include "binary_objective.hpp"
+#include "multi_label_objective.hpp"
 #include "multi_quantile_objective.hpp"
 #include "multi_regression_objective.hpp"
 #include "multiclass_objective.hpp"
@@ -63,6 +64,8 @@ ObjectiveFunction* ObjectiveFunction::CreateObjectiveFunctionCUDA(const std::str
     return new CUDAMulticlassSoftmax(config);
   } else if (type == std::string("multiclassova")) {
     return new CUDAMulticlassOVA(config);
+  } else if (type == std::string("multi_label")) {
+    return new CUDAMultiLabelBinaryLogloss(config);
   } else if (type == std::string("cross_entropy")) {
     return new CUDACrossEntropy(config);
   } else if (type == std::string("cross_entropy_lambda")) {
@@ -91,7 +94,7 @@ ObjectiveFunction* ObjectiveFunction::CreateObjectiveFunctionCUDA(const std::str
 bool ObjectiveFunction::HasCUDAObjective(const std::string& type) {
   // the types CreateObjectiveFunctionCUDA builds a CUDA class for
   for (const char* cuda_type : {"regression", "regression_l1", "quantile", "multi_quantile", "huber", "fair", "poisson", "binary",
-                                "lambdarank", "rank_xendcg", "query_softmax", "yetirank", "multi_regression", "multiclass", "multiclassova",
+                                "lambdarank", "rank_xendcg", "query_softmax", "yetirank", "multi_regression", "multiclass", "multiclassova", "multi_label",
                                 "cross_entropy", "cross_entropy_lambda", "mape", "gamma", "tweedie",
                                 "survival_aft", "survival_cox", "rmse_with_uncertainty"}) {
     if (type == std::string(cuda_type)) {
@@ -173,6 +176,8 @@ ObjectiveFunction* ObjectiveFunction::CreateObjectiveFunction(const std::string&
       return new MulticlassSoftmax(config);
     } else if (type == std::string("multiclassova")) {
       return new MulticlassOVA(config);
+    } else if (type == std::string("multi_label")) {
+      return new MultiLabelBinaryLogloss(config);
     } else if (type == std::string("cross_entropy")) {
       return new CrossEntropy(config);
     } else if (type == std::string("cross_entropy_lambda")) {
@@ -235,6 +240,8 @@ ObjectiveFunction* ObjectiveFunction::CreateObjectiveFunction(const std::string&
     return new MulticlassSoftmax(strs);
   } else if (type == std::string("multiclassova")) {
     return new MulticlassOVA(strs);
+  } else if (type == std::string("multi_label")) {
+    return new MultiLabelBinaryLogloss(strs);
   } else if (type == std::string("cross_entropy")) {
     return new CrossEntropy(strs);
   } else if (type == std::string("cross_entropy_lambda")) {

@@ -116,7 +116,7 @@ Core Parameters
 
    -  **Note**: can be used only in CLI version; for language-specific packages you can use the correspondent functions
 
--  ``objective`` :raw-html:`<a id="objective" title="Permalink to this parameter" href="#objective">&#x1F517;&#xFE0E;</a>`, default = ``regression``, type = enum, options: ``regression``, ``regression_l1``, ``huber``, ``fair``, ``poisson``, ``quantile``, ``multi_quantile``, ``mape``, ``gamma``, ``tweedie``, ``survival_aft``, ``survival_cox``, ``rmse_with_uncertainty``, ``binary``, ``multiclass``, ``multiclassova``, ``cross_entropy``, ``cross_entropy_lambda``, ``lambdarank``, ``rank_xendcg``, ``query_softmax``, ``yetirank``, aliases: ``objective_type``, ``app``, ``application``, ``loss``
+-  ``objective`` :raw-html:`<a id="objective" title="Permalink to this parameter" href="#objective">&#x1F517;&#xFE0E;</a>`, default = ``regression``, type = enum, options: ``regression``, ``regression_l1``, ``huber``, ``fair``, ``poisson``, ``quantile``, ``multi_quantile``, ``mape``, ``gamma``, ``tweedie``, ``survival_aft``, ``survival_cox``, ``rmse_with_uncertainty``, ``binary``, ``multiclass``, ``multiclassova``, ``multi_label``, ``cross_entropy``, ``cross_entropy_lambda``, ``lambdarank``, ``rank_xendcg``, ``query_softmax``, ``yetirank``, aliases: ``objective_type``, ``app``, ``application``, ``loss``
 
    -  regression application
 
@@ -157,6 +157,8 @@ Core Parameters
       -  ``multiclass``, `softmax <https://en.wikipedia.org/wiki/Softmax_function>`__ objective function, aliases: ``softmax``
 
       -  ``multiclassova``, `One-vs-All <https://en.wikipedia.org/wiki/Multiclass_classification#One-vs.-rest>`__ binary objective function, aliases: ``multiclass_ova``, ``ova``, ``ovr``
+
+      -  ``multi_label``, independent multi-label binary logloss over a 2D ``[num_data, num_class]`` target matrix with labels in ``[0, 1]`` (aliases: ``multilabel``, ``multi_binary``, ``binary_multi``); supports both ``tree_mode="scalar"`` and shared-structure GPU ``tree_mode="vector_leaf"`` with SketchBoost
 
       -  ``num_class`` should be set as well
 
@@ -274,7 +276,19 @@ Core Parameters
 
    -  ``scalar`` is the production path and remains the default
 
-   -  ``vector_leaf`` with ``objective=multi_regression`` and ``num_class`` targets trains ONE shared-structure tree per iteration whose leaves hold a vector of outputs (CUDA only, L2 loss, up to 16 targets); with ``objective=regression`` it exposes the T=1 model and prediction plumbing
+   -  ``vector_leaf`` trains ONE shared-structure multi-output tree per iteration on CUDA for ``multi_regression``, ``multi_quantile``, ``multiclass``, ``multiclassova``, and ``multi_label`` (supporting arbitrary ``num_class > 1`` via SketchBoost gradient sketching when ``num_class > 16`` or ``sketch_method != "none"``); with ``objective=regression`` it exposes the T=1 model and prediction plumbing
+
+-  ``sketch_method`` :raw-html:`<a id="sketch_method" title="Permalink to this parameter" href="#sketch_method">&#x1F517;&#xFE0E;</a>`, default = ``auto``, type = enum, options: ``auto``, ``none``, ``top_k``, ``random_proj``, ``random_sample``
+
+   -  used only in ``tree_mode=vector_leaf`` multi-target CUDA training
+
+   -  SketchBoost gradient-matrix sketching strategy for split scoring (when sketching is active or Hessians vary per target, exact full-output Newton leaf values are refitted on all ``num_class`` outputs; unsketched shared-Hessian ``multi_regression`` and ``multi_quantile`` keep the exact split-finder leaf values directly): ``auto`` (exact when ``num_class <= 16``, ``random_proj`` when ``num_class > 16`` or ``sketch_outputs < num_class``), ``none`` (exact unsketched, requires ``num_class <= 16``), ``top_k`` (top-K outputs by gradient L2 energy), ``random_proj`` (Rademacher random projection), or ``random_sample`` (uniform random subset of K outputs per round)
+
+-  ``sketch_outputs`` :raw-html:`<a id="sketch_outputs" title="Permalink to this parameter" href="#sketch_outputs">&#x1F517;&#xFE0E;</a>`, default = ``0``, type = int, aliases: ``sketch_dim``, constraints: ``sketch_outputs >= 0``
+
+   -  used only in ``tree_mode=vector_leaf`` multi-target CUDA training
+
+   -  number of sketched gradient dimensions ``K`` in ``[2, min(num_class, 16)]`` used for split scoring under SketchBoost; ``0`` selects ``min(num_class, 16)`` automatically when sketching is active
 
 -  ``tree_growth`` :raw-html:`<a id="tree_growth" title="Permalink to this parameter" href="#tree_growth">&#x1F517;&#xFE0E;</a>`, default = ``leaf_wise``, type = enum, options: ``leaf_wise``, ``oblivious``, aliases: ``growing_strategy``
 
@@ -1560,6 +1574,8 @@ Metric Parameters
       -  ``auc_mu``, `AUC-mu <https://proceedings.mlr.press/v97/kleiman19a.html>`__
 
       -  ``multi_logloss``, log loss for multi-class classification, aliases: ``multiclass``, ``softmax``, ``multiclassova``, ``multiclass_ova``, ``ova``, ``ovr``
+
+      -  ``multi_binary_logloss``, mean binary log loss across all ``[num_data, num_class]`` targets for ``multi_label`` classification, aliases: ``multi_label``, ``multilabel``, ``multi_binary``, ``binary_multi``, ``multilabel_logloss``
 
       -  ``multi_error``, error rate for multi-class classification
 

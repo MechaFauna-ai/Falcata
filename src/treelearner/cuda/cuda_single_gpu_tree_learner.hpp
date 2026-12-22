@@ -114,7 +114,7 @@ class CUDASingleGPUTreeLearner: public SerialTreeLearner, public NCCLInfo {
     const score_t* hess_min_blocks, const score_t* hess_max_blocks,
     const score_t* for_gradients, const score_t* for_hessians,
     data_size_t num_data, int num_blocks, int plane) override {
-    if (cuda_gradient_discretizer_ != nullptr) {
+    if (cuda_gradient_discretizer_ != nullptr && plane >= 0 && plane < std::max(1, vec_num_targets_)) {
       cuda_gradient_discretizer_->SetPrecomputedBlockMinMax(
         grad_min_blocks, grad_max_blocks, hess_min_blocks, hess_max_blocks,
         for_gradients, for_hessians, num_data, num_blocks, plane);
@@ -1032,12 +1032,29 @@ class CUDASingleGPUTreeLearner: public SerialTreeLearner, public NCCLInfo {
   void RecomputeBestSplitForMonotoneLeaf(CUDATree* tree, const int leaf_index);
 
   // ---- vector-leaf (multi-target) training ----
-  // Number of targets T; > 1 engages the vector flow: T histogram planes per
-  // leaf slot, the summed-gain vector finder, and per-target leaf outputs.
-  // Rides the classic per-split loop and both hybrid TWO-SYNC level flows: the
-  // exact-fit level-batched prefix and selective grow-then-prune (the one-sync
-  // and graph flows are excluded).
+  // Full model target count T (= num_class when tree_mode=vector_leaf and num_class > 1),
+  // and split-finding plane count K = vec_num_targets_ in [2, min(T, 16)].
+  // When K < T or the objective has per-target varying Hessians (multiclass, multiclassova,
+  // multi_label), SketchBoost projects/selects K gradient planes + a shared mean Hessian
+  // for split scoring, then refits exact full-T Newton leaf values on GPU.
+  enum class VecSketchMethod { kNone = 0, kTopK = 1, kRandomProj = 2, kRandomSample = 3 };
+  int vec_full_targets_ = 0;
   int vec_num_targets_ = 0;
+  VecSketchMethod vec_sketch_method_ = VecSketchMethod::kNone;
+  bool vec_varying_hessian_ = false;
+  bool vec_needs_full_refit_ = false;
+  bool vec_single_plane_hess_ = false;
+  uint64_t vec_sketch_iter_ = 0;
+  // Unsketched full-[T * num_data] device pointers for the active tree (valid when vec_needs_full_refit_).
+  const score_t* vec_full_gradients_ = nullptr;
+  const score_t* vec_full_hessians_ = nullptr;
+  CUDAVector<score_t> cuda_vec_sketch_gradients_;
+  CUDAVector<score_t> cuda_vec_sketch_hessians_;
+  CUDAVector<double> cuda_vec_target_energy_;
+  CUDAVector<int> cuda_vec_selected_targets_;
+  CUDAVector<float> cuda_vec_proj_matrix_;
+  std::vector<int> vec_sketch_host_selected_;
+  std::vector<float> vec_sketch_host_proj_;
   // Per-plane leaf-splits structs: slots [0, T) mirror the smaller leaf with
   // plane t's gradient sums / histogram pointer, slots [T, 2T) the larger leaf.
   // This is also the ROOT level's plane slab of the hybrid prefix (pair 0's
@@ -1063,6 +1080,30 @@ class CUDASingleGPUTreeLearner: public SerialTreeLearner, public NCCLInfo {
   std::vector<double> vec_root_sum_hessians_;
   // Refuse dataset/config shapes the vector flow does not cover.
   void CheckVectorLeafSupported() const;
+  void ResolveVectorSketchConfig();
+  void PrepareVectorSketchBeforeTrain(const data_size_t* bag_indices, data_size_t root_num_data);
+  void RefitFullVectorLeavesCUDA(CUDATree* tree);
+  const score_t* VectorPlaneHessianPtr(int plane) const {
+    return vec_single_plane_hess_ ? hessians_ : (hessians_ + static_cast<size_t>(plane) * num_data_);
+  }
+  void LaunchVectorMeanHessianKernel(const score_t* full_hessians, score_t* out_mean_hessian,
+                                     data_size_t num_data, int num_targets);
+  void LaunchSketchTargetEnergyKernel(const score_t* full_gradients, const data_size_t* bag_indices,
+                                      data_size_t num_used, data_size_t num_data, int num_targets,
+                                      double* out_energy);
+  void LaunchSketchGatherTargetsKernel(const score_t* full_gradients, const int* selected_targets,
+                                       data_size_t num_data, int num_sketch, score_t* out_sketch_grad);
+  void LaunchSketchRandomProjKernel(const score_t* full_gradients, const float* proj_matrix,
+                                    data_size_t num_data, int num_targets, int num_sketch,
+                                    score_t* out_sketch_grad);
+  void LaunchVectorRefitFullLeafValuesKernel(const score_t* full_gradients, const score_t* full_hessians,
+                                             const data_size_t* data_indices,
+                                             const data_size_t* leaf_data_start,
+                                             const data_size_t* leaf_num_data,
+                                             data_size_t num_data, int num_leaves, int num_targets,
+                                             double lambda_l1, double lambda_l2, double max_delta_step,
+                                             double min_sum_hessian_in_leaf,
+                                             double* out_leaf_values_vec, double* out_leaf_value_scalar);
 
   /*! \brief resolve effective_quant_bins_ and fixedpoint_robust_scale_ for quantized training: both depend on
    *  whether the hessians are constant (Init, ResetIsConstantHessian) */

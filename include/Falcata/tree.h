@@ -485,6 +485,44 @@ class Tree {
     InvalidateShapCache();
   }
 
+  /*! \brief Recompute internal_value_ bottom-up as the count-weighted average of target-0 child values.
+   *  Used after GPU full-output vector-leaf refit so internal node values reflect target-0 refitted
+   *  leaf outputs rather than plane-0 sketched split-scoring projections. */
+  inline void RecomputeInternalValuesFromLeaves() {
+    const int num_internal = num_leaves_ - 1;
+    if (num_internal <= 0 || static_cast<int>(internal_value_.size()) < num_internal ||
+        static_cast<int>(leaf_value_.size()) < num_leaves_) {
+      return;
+    }
+    // Nodes are created in parent-before-child topological order, so reverse iteration visits
+    // every child before its parent.
+    std::vector<double> node_weight(static_cast<size_t>(num_internal), 0.0);
+    for (int node = num_internal - 1; node >= 0; --node) {
+      const auto child_val_weight = [&](int child, double* val, double* w) {
+        if (child < 0) {
+          const int leaf = ~child;
+          *val = (leaf < num_leaves_) ? leaf_value_[static_cast<size_t>(leaf)] : 0.0;
+          *w = (leaf < static_cast<int>(leaf_count_.size()) && leaf_count_[static_cast<size_t>(leaf)] > 0)
+                   ? static_cast<double>(leaf_count_[static_cast<size_t>(leaf)])
+                   : 1.0;
+        } else if (child < num_internal) {
+          *val = internal_value_[static_cast<size_t>(child)];
+          *w = node_weight[static_cast<size_t>(child)];
+        } else {
+          *val = 0.0;
+          *w = 0.0;
+        }
+      };
+      double lv = 0.0, lw = 0.0, rv = 0.0, rw = 0.0;
+      child_val_weight(left_child_[static_cast<size_t>(node)], &lv, &lw);
+      child_val_weight(right_child_[static_cast<size_t>(node)], &rv, &rw);
+      const double tw = lw + rw;
+      internal_value_[static_cast<size_t>(node)] = (tw > 0.0) ? ((lv * lw + rv * rw) / tw) : 0.0;
+      node_weight[static_cast<size_t>(node)] = tw;
+    }
+    InvalidateShapCache();
+  }
+
   /*! \brief Serialize this object to string*/
   std::string ToString() const;
 

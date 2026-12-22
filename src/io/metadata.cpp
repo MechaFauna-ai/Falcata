@@ -201,10 +201,26 @@ void Metadata::Init(data_size_t num_data, int32_t has_weights, int32_t has_init_
 void Metadata::Init(const Metadata& fullset, const data_size_t* used_indices, data_size_t num_used_indices) {
   num_data_ = num_used_indices;
 
-  label_.resize(num_used_indices);
+  size_t num_label_targets = 1;
+  if (fullset.num_data_ > 0 && fullset.label_.size() > static_cast<size_t>(fullset.num_data_) &&
+      fullset.label_.size() % static_cast<size_t>(fullset.num_data_) == 0) {
+    num_label_targets = fullset.label_.size() / static_cast<size_t>(fullset.num_data_);
+  }
+  label_.resize(static_cast<size_t>(num_used_indices) * num_label_targets);
+  if (num_label_targets == 1) {
 #pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(static, 512) if (num_used_indices >= 1024)
-  for (data_size_t i = 0; i < num_used_indices; ++i) {
-    label_[i] = fullset.label_[used_indices[i]];
+    for (data_size_t i = 0; i < num_used_indices; ++i) {
+      label_[i] = fullset.label_[used_indices[i]];
+    }
+  } else {
+    for (size_t t = 0; t < num_label_targets; ++t) {
+      const size_t dst_off = t * static_cast<size_t>(num_used_indices);
+      const size_t src_off = t * static_cast<size_t>(fullset.num_data_);
+#pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(static, 512) if (num_used_indices >= 1024)
+      for (data_size_t i = 0; i < num_used_indices; ++i) {
+        label_[dst_off + static_cast<size_t>(i)] = fullset.label_[src_off + static_cast<size_t>(used_indices[i])];
+      }
+    }
   }
 
   if (!fullset.label_upper_bound_.empty()) {
