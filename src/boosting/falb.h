@@ -36,6 +36,20 @@ namespace FALB {
 constexpr char kMagic[4] = {'F', 'A', 'L', 'B'};
 constexpr uint32_t kVersion = 1;
 
+inline bool CheckedAddU64(uint64_t a, uint64_t b, uint64_t *out) {
+  if (b > UINT64_MAX - a)
+    return false;
+  *out = a + b;
+  return true;
+}
+
+inline bool CheckedMulU64(uint64_t a, uint64_t b, uint64_t *out) {
+  if (a != 0 && b > UINT64_MAX / a)
+    return false;
+  *out = a * b;
+  return true;
+}
+
 inline size_t ThresholdFeatureIndex(int feature, size_t num_features) {
   if (feature < 0 || static_cast<size_t>(feature) >= num_features) {
     Log::Fatal("FALB: threshold feature %d outside dictionary range", feature);

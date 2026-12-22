@@ -22,3 +22,13 @@ TEST(FALBByteReader, ViewReadsAndCopiesAnUnalignedArray) {
   view.CopyTo(&copied);
   EXPECT_EQ(copied, value);
 }
+
+TEST(FALBByteReader, CheckedAggregateArithmeticRejectsOverflow) {
+  uint64_t value = 0;
+  EXPECT_TRUE(Falcata::FALB::CheckedAddU64(4, 5, &value));
+  EXPECT_EQ(value, 9u);
+  EXPECT_FALSE(Falcata::FALB::CheckedAddU64(UINT64_MAX, 1, &value));
+  EXPECT_TRUE(Falcata::FALB::CheckedMulU64(7, 8, &value));
+  EXPECT_EQ(value, 56u);
+  EXPECT_FALSE(Falcata::FALB::CheckedMulU64(UINT64_MAX / 12 + 1, 12, &value));
+}
