@@ -151,7 +151,7 @@ struct Config {
   // [no-automatically-extract]
   // [no-save]
   // type = enum
-  // options = regression, regression_l1, huber, fair, poisson, quantile, multi_quantile, mape, gamma, tweedie, survival_aft, survival_cox, rmse_with_uncertainty, distributional, binary, fairgbm, multiclass, multiclassova, multi_label, cross_entropy, cross_entropy_lambda, lambdarank, rank_xendcg, query_softmax, yetirank
+  // options = regression, regression_l1, huber, fair, poisson, quantile, multi_quantile, mape, gamma, tweedie, survival_aft, survival_cox, rmse_with_uncertainty, distributional, era_corr, era_sharpe, binary, fairgbm, multiclass, multiclassova, multi_label, cross_entropy, cross_entropy_lambda, lambdarank, rank_xendcg, query_softmax, yetirank
   // alias = objective_type, app, application, loss
   // desc = regression application
   // descl2 = ``regression``, L2 loss, aliases: ``regression_l2``, ``l2``, ``mean_squared_error``, ``mse``, ``l2_root``, ``root_mean_squared_error``, ``rmse``
@@ -168,6 +168,8 @@ struct Config {
   // descl2 = ``survival_cox``, Cox proportional hazards partial likelihood (aliases: ``survival:cox``, ``cox``) with Breslow ties and signed survival labels (``>0`` event, ``<0`` right-censored)
   // descl2 = ``rmse_with_uncertainty``, Gaussian negative log-likelihood regression predicting both mean and aleatoric variance ``[mean, variance]`` with natural-gradient Hessians (aliases: ``rmsewithuncertainty``, ``gaussian_nll``); pairs with SGLB (``langevin=true``) and ``predict_virtual_ensemble`` for data/knowledge uncertainty decomposition
   // descl2 = ``distributional``, multi-parameter distributional gradient boosting (NGBoost / XGBoostLSS style, aliases: ``dist``, ``ngboost``, ``lss``) predicting full conditional distributions via ``dist_family`` (``normal``, ``student_t``, ``laplace``, ``lognormal``, ``gamma``, ``negbin``) with Fisher-information natural gradients or observed Hessians on scalar or vector leaves
+  // descl2 = ``era_corr``, per-era Pearson correlation boosting objective across ``Dataset.era`` strata (alias: ``era_correlation``) for temporally shifted / multi-era datasets such as Numerai and TabReD
+  // descl2 = ``era_sharpe``, per-era correlation Sharpe-ratio boosting objective across ``Dataset.era`` strata, up-weighting lagging eras via the exact Sharpe chain rule to reduce cross-era variance and drawdowns
   // desc = binary classification application
   // descl2 = ``binary``, binary `log loss <https://en.wikipedia.org/wiki/Cross_entropy>`__ classification (or logistic regression)
   // descl2 = requires labels in {0, 1}; see ``cross-entropy`` application for general probability labels in [0, 1]
@@ -1277,6 +1279,35 @@ struct Config {
   // desc = how the dual player evaluates group rates: ``hard`` uses thresholded decisions ``I[p >= fairness_threshold]`` (Proxy-Lagrangian), while ``soft`` uses expected probabilities ``p``
   std::string fairness_dual_mode = "hard";
 
+  // check = >0.0
+  // desc = used only in ``era_corr`` and ``era_sharpe`` applications
+  // desc = variance-smoothing floor ``eps`` in ``sqrt(var_e(score) + eps^2)`` for per-era Pearson correlation gradients
+  double era_corr_eps = 1e-2;
+
+  // check = >0.0
+  // desc = used only in ``era_sharpe`` application
+  // desc = variance-smoothing floor ``eps`` in ``sqrt(var_e(r_e) + eps^2)`` for the cross-era correlation Sharpe ratio
+  double era_sharpe_eps = 1e-2;
+
+  // check = >=0.0
+  // desc = used only in ``era_sharpe`` application
+  // desc = minimum per-era weight floor applied to the Sharpe chain-rule weights before renormalizing to mean 1.0
+  double era_sharpe_min_weight = 0.1;
+
+  // check = >=0.0
+  // desc = in-training feature-neutral boosting penalty strength ``lambda`` (>= 0); ``0.0`` disables neutralization
+  // desc = adds a spectrally normalized quadratic exposure penalty over standardized numerical features to every boosting round (shrinking linear feature exposure by roughly ``1 / (1 + lambda)`` while preserving nonlinear interaction signal)
+  double feature_neutral_lambda = 0.0;
+
+  // desc = used only when ``feature_neutral_lambda > 0``
+  // desc = if ``true``, computes feature standardization and exposure neutralization independently within each ``Dataset.era`` stratum
+  bool feature_neutral_per_era = false;
+
+  // check = >=0
+  // desc = used only when ``feature_neutral_lambda > 0``
+  // desc = maximum number of non-constant numerical features included in the in-training neutralization basis (``0`` uses all numerical features; positive values select a deterministic evenly-spaced subset)
+  int feature_neutral_max_features = 0;
+
   // desc = used only in ``regression``, ``binary``, ``fairgbm``, ``multiclassova`` and ``cross-entropy`` applications
   // desc = adjusts initial score to the mean of labels for faster convergence
   bool boost_from_average = true;
@@ -1419,6 +1450,8 @@ struct Config {
   // descl2 = ``rmse_with_uncertainty``, Gaussian negative log-likelihood for ``rmse_with_uncertainty`` regression (aliases: ``rmsewithuncertainty``, ``gaussian_nll``)
   // descl2 = ``dist_nll``, negative log-likelihood for ``distributional`` regression (aliases: ``distributional``, ``dist``, ``ngboost``, ``lss``)
   // descl2 = ``dist_crps``, closed-form Continuous Ranked Probability Score for ``distributional`` regression with ``normal`` or ``laplace`` family (alias: ``crps``)
+  // descl2 = ``era_corr``, mean per-era Pearson correlation across ``Dataset.era`` strata (higher is better, alias: ``era_correlation``)
+  // descl2 = ``era_sharpe``, per-era Pearson correlation Sharpe ratio ``mean(r_e) / std(r_e)`` across ``Dataset.era`` strata (higher is better)
   // descl2 = ``ndcg``, `NDCG <https://en.wikipedia.org/wiki/Discounted_cumulative_gain#Normalized_DCG>`__, aliases: ``lambdarank``, ``rank_xendcg``, ``xendcg``, ``xe_ndcg``, ``xe_ndcg_mart``, ``xendcg_mart``, ``query_softmax``, ``querysmax``, ``query_smax``, ``listnet``, ``yetirank``, ``yeti_rank``
   // descl2 = ``map``, `MAP <https://makarandtapaswi.wordpress.com/2012/07/02/intuition-behind-average-precision-and-map/>`__, aliases: ``mean_average_precision``
   // descl2 = ``auc``, `AUC <https://en.wikipedia.org/wiki/Receiver_operating_characteristic#Area_under_the_curve>`__
@@ -1772,6 +1805,10 @@ inline std::string ParseObjectiveAlias(const std::string& type) {
   } else if (type == std::string("distributional") || type == std::string("dist")
              || type == std::string("ngboost") || type == std::string("lss")) {
     return "distributional";
+  } else if (type == std::string("era_corr") || type == std::string("era_correlation")) {
+    return "era_corr";
+  } else if (type == std::string("era_sharpe")) {
+    return "era_sharpe";
   } else if (type == std::string("multi_quantile") || type == std::string("multiquantile")
              || type == std::string("quantile_multi")) {
     return "multi_quantile";
@@ -1842,6 +1879,10 @@ inline std::string ParseMetricAlias(const std::string& type) {
   } else if (type == std::string("rmse_with_uncertainty") || type == std::string("rmsewithuncertainty")
              || type == std::string("gaussian_nll")) {
     return "rmse_with_uncertainty";
+  } else if (type == std::string("era_corr") || type == std::string("era_correlation")) {
+    return "era_corr";
+  } else if (type == std::string("era_sharpe")) {
+    return "era_sharpe";
   } else if (type == std::string("dist_nll") || type == std::string("distributional")
              || type == std::string("dist") || type == std::string("ngboost") || type == std::string("lss")) {
     return "dist_nll";

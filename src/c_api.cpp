@@ -450,7 +450,8 @@ void Booster::ResetConfig(const char* parameters) {
         "aft_loss_distribution", "aft_loss_distribution_scale",
         "dist_family", "distribution", "dist_type",
         "dist_scoring_rule", "scoring_rule",
-        "dist_natural_gradient", "natural_gradient"};
+        "dist_natural_gradient", "natural_gradient",
+        "era_corr_eps", "era_sharpe_eps", "era_sharpe_min_weight"};
     static const char* const kMetricParameters[] = {
         "eval_at", "multi_error_top_k", "auc_mu_weights",
         "fairness_threshold", "fairness_decision_threshold",

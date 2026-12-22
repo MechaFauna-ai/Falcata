@@ -275,6 +275,9 @@
     <ClCompile Include="..\src\treelearner\tree_learner.cpp">
       <Filter>src\treelearner</Filter>
     </ClCompile>
+    <ClCompile Include="..\src\boosting\feature_neutral.cpp">
+      <Filter>src\boosting</Filter>
+    </ClCompile>
     <ClCompile Include="..\src\Boosting\gbdt.cpp">
       <Filter>src\boosting</Filter>
     </ClCompile>

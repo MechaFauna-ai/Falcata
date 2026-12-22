@@ -9,6 +9,7 @@
 #include <string>
 
 #include "binary_metric.hpp"
+#include "era_metric.hpp"
 #include "fairness_metric.hpp"
 #include "map_metric.hpp"
 #include "multi_quantile_metric.hpp"
@@ -21,6 +22,7 @@
 #include "xentropy_metric.hpp"
 
 #include "cuda/cuda_binary_metric.hpp"
+#include "cuda/cuda_era_metric.hpp"
 #include "cuda/cuda_fairness_metric.hpp"
 #include "cuda/cuda_multi_quantile_metric.hpp"
 #include "cuda/cuda_multiclass_metric.hpp"
@@ -122,6 +124,10 @@ Metric* Metric::CreateMetric(const std::string& type, const Config& config) {
       return new CUDADistributionalMetric(config, DistScoringRule::kNLL);
     } else if (type == std::string("dist_crps")) {
       return new CUDADistributionalMetric(config, DistScoringRule::kCRPS);
+    } else if (type == std::string("era_corr")) {
+      return new CUDAEraCorrMetric(config);
+    } else if (type == std::string("era_sharpe")) {
+      return new CUDAEraSharpeMetric(config);
     }
   } else {
   #endif  // USE_CUDA
@@ -201,6 +207,10 @@ Metric* Metric::CreateMetric(const std::string& type, const Config& config) {
       return new DistributionalMetric(config, DistScoringRule::kNLL);
     } else if (type == std::string("dist_crps")) {
       return new DistributionalMetric(config, DistScoringRule::kCRPS);
+    } else if (type == std::string("era_corr")) {
+      return new EraCorrMetric(config);
+    } else if (type == std::string("era_sharpe")) {
+      return new EraSharpeMetric(config);
     }
   #ifdef USE_CUDA
   }

@@ -30,6 +30,7 @@
 #include <vector>
 
 #include "cuda/cuda_score_updater.hpp"
+#include "feature_neutral.hpp"
 #include "flat_forest.hpp"
 #include "score_updater.hpp"
 
@@ -935,14 +936,30 @@ class GBDT : public GBDTBase {
     return vector_leaf_mode_ ? leaf_value_dim_ : num_tree_per_iteration_;
   }
 
+  bool IsFeatureNeutralActive() const {
+    return config_ != nullptr && config_->feature_neutral_lambda > 0.0 &&
+           feature_neutralizer_ != nullptr && feature_neutralizer_->active();
+  }
+
   virtual bool GetIsConstHessian(const ObjectiveFunction* objective_function) {
-    if (objective_function != nullptr && !data_sample_strategy_->IsHessianChange() &&
+    if (IsFeatureNeutralActive()) {
+      return false;
+    }
+    if (objective_function != nullptr && data_sample_strategy_ != nullptr &&
+        !data_sample_strategy_->IsHessianChange() &&
         !data_sample_strategy_->RowMultHasGt1()) {
       return objective_function->IsConstantHessian();
     } else {
       return false;
     }
   }
+
+  /*! \brief Build and validate a candidate FeatureNeutralizer without mutating GBDT state. */
+  std::unique_ptr<FeatureNeutralizer> PrepareFeatureNeutralizer(
+      const Dataset* ds, const Config& cfg, bool use_cuda) const;
+
+  /*! \brief Initialize or update in-training feature-neutral regularizer for current train_data_ and config_. */
+  void RefreshFeatureNeutralizer();
 
   /*!
   * \brief Apply active uint8_t row_mult multiplicities (and inactive-row fill) in-place to gradients and hessians.
@@ -1350,7 +1367,7 @@ class GBDT : public GBDTBase {
   std::vector<std::string> feature_names_;
   std::vector<std::string> feature_infos_;
   std::vector<bool> class_need_train_;
-  bool is_constant_hessian_;
+  bool is_constant_hessian_ = false;
   std::unique_ptr<ObjectiveFunction> loaded_objective_;
   bool average_output_;
   bool need_re_bagging_;
@@ -1366,6 +1383,7 @@ class GBDT : public GBDTBase {
   std::unique_ptr<EmbeddedCatCTRPool> cat_ctr_pool_;
   std::unique_ptr<EmbeddedFeaturePool> feature_pool_;
   std::unique_ptr<EmbeddedObliquePool> oblique_pool_;
+  std::unique_ptr<FeatureNeutralizer> feature_neutralizer_;
   friend struct Compressor::GBDTAccess;
   std::unique_ptr<SampleStrategy> data_sample_strategy_;
 #ifdef USE_CUDA

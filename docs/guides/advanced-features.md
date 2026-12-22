@@ -1087,3 +1087,35 @@ model = flc.CatSetForest(
 model.fit([genres, tags], y, X_num=X_num)
 probs = model.predict([genres[:4], tags[:4]], X_num=X_num[:4])
 ```
+
+---
+
+## 23. Era-Wise Objectives (`era_corr`, `era_sharpe`) & In-Training Feature-Neutral Boosting
+
+For multi-era, temporally shifted tabular benchmarks (such as Numerai and TabReD) where targets are evaluated cross-sectionally within each era and single-feature regime flips cause severe drawdowns, Falcata provides native CPU and CUDA **era-wise boosting objectives**, **era evaluation metrics**, and **in-training feature-neutral boosting** — composable directly with era splitting (`era_split_mode="directional"` / `"boltzmann"`), quantized gradients, Nesterov AGB, and DART:
+
+- **Per-Era Pearson Correlation Objective (`objective="era_corr"`, alias `"era_correlation"`)**: Maximizes the unweighted mean of per-era Pearson correlations $\frac{1}{E} \sum_{e=1}^E r_e(s, y)$ across `Dataset(..., era=...)` strata using exact two-pass centered variance/covariance statistics (`era_corr_eps` variance floor in `hypot(std_e(score), era_corr_eps)`, default `1e-2`). Both gradients and positive diagonal curvature approximations ($\sigma_{s,e}^{-1} \min(1, \sigma_{s,e}^{-1})$) are globally normalized so total Hessian mass equals total valid sample weight at every iteration, keeping `learning_rate`, `lambda_l2`, and `min_sum_hessian_in_leaf` on L2-equivalent scale (reducing to exact per-era standardized L2 at iteration 0).
+- **Per-Era Correlation Sharpe Surrogate (`objective="era_sharpe"`)**: A positive-weight Sharpe-inspired surrogate based on the population-variance Sharpe ratio $\mu_r / \sqrt{\sigma_r^2 + \epsilon_{\text{sharpe}}^2}$ (`era_sharpe_eps`, default `1e-2`), applying clipped chain-rule per-era weights $u_e = \max(w_{\min}, 1 - (\mu_r / \sigma_r^2)(r_e - \mu_r))$ (`era_sharpe_min_weight`, default `0.1`, normalized to mean 1) so lagging eras receive higher weight while every era keeps strictly positive Hessians for tree boosting.
+- **Native CPU & CUDA Era Metrics (`metric="era_corr"`, `metric="era_sharpe"`)**: Higher-is-better validation and early-stopping metrics computing exact per-era mean Pearson correlation and cross-era correlation Sharpe ratio (using sample standard deviation `ddof=1`, matching Numerai convention) via atomic-free deterministic GPU block reductions or CPU. Eras with fewer than 2 rows, zero weight, or constant labels are excluded; constant predictions in a valid era score `0.0`; zero cross-era dispersion returns `era_sharpe = 0.0`.
+- **In-Training Feature-Neutral Boosting (`feature_neutral_lambda > 0`)**: Adds a spectrally normalized quadratic linear-feature-exposure penalty directly to every boosting round:
+  $$\Omega_{\text{fn}}(s) = \frac{\lambda_{\text{fn}} W}{2 \gamma} \sum_{j=1}^{P_{\text{fn}}} c_j(s)^2, \qquad c_j(s) = \frac{1}{W} \sum_{i} w_i (s_i - \bar{s}) \hat{x}_{ji}$$
+  where $\hat{x}_j$ are standardized numerical features (globally, or independently within each era when `feature_neutral_per_era=True`), $\gamma \ge 1.0$ is a deterministic power-iteration spectral normalization estimate of $\frac{1}{W}\hat{X} D_w \hat{X}^\top$ (making the penalty approximately invariant to feature count and collinearity), and learning-rate-damped diagonal curvature $h_i^{\text{fn}} = \min(1, 1.5 \max(0.01, \eta)) \lambda_{\text{fn}} w_i$ preserves the regularized stationary point $s^* = (I + \lambda_{\text{fn}} T)^{-1} y$ (shrinking principal linear feature exposure by roughly $1 / (1 + \lambda_{\text{fn}})$ while leaving orthogonal nonlinear interaction signal intact) without slowing nonlinear convergence. `feature_neutral_max_features` caps the neutralization basis size (`0` = all varying numerical features; recommended on very wide/large tables to bound VRAM; on CUDA, the host copy of $\hat{X}$ is released after GPU upload). All `FeatureNeutralizer` CUDA kernels are coalesced, atomic-free, deterministic, and sync-free per round.
+
+```python
+import falcata as flc
+
+dtrain = flc.Dataset(X_train, label=y_train, era=era_train)
+dval = flc.Dataset(X_val, label=y_val, era=era_val, reference=dtrain)
+
+params = {
+    "objective": "era_sharpe",          # or "era_corr" / "regression"
+    "metric": ["era_corr", "era_sharpe"],
+    "era_split_mode": "directional",    # optional: combine with era-aware splitting
+    "feature_neutral_lambda": 1.5,      # shrink linear feature exposure during training
+    "feature_neutral_per_era": True,    # neutralize independently inside each era
+    "device_type": "cuda",
+    "learning_rate": 0.05,
+    "num_leaves": 31,
+}
+bst = flc.train(params, dtrain, num_boost_round=300, valid_sets=[dval])
+```

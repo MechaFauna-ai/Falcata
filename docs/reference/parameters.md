@@ -45,7 +45,7 @@ default = `train`, type = enum, options: `train`, `predict`, `convert_model`, `r
 
 #### objective
 
-default = `regression`, type = enum, options: `regression`, `regression_l1`, `huber`, `fair`, `poisson`, `quantile`, `multi_quantile`, `mape`, `gamma`, `tweedie`, `survival_aft`, `survival_cox`, `rmse_with_uncertainty`, `distributional`, `binary`, `fairgbm`, `multiclass`, `multiclassova`, `multi_label`, `cross_entropy`, `cross_entropy_lambda`, `lambdarank`, `rank_xendcg`, `query_softmax`, `yetirank`, aliases: `objective_type`, `app`, `application`, `loss`
+default = `regression`, type = enum, options: `regression`, `regression_l1`, `huber`, `fair`, `poisson`, `quantile`, `multi_quantile`, `mape`, `gamma`, `tweedie`, `survival_aft`, `survival_cox`, `rmse_with_uncertainty`, `distributional`, `era_corr`, `era_sharpe`, `binary`, `fairgbm`, `multiclass`, `multiclassova`, `multi_label`, `cross_entropy`, `cross_entropy_lambda`, `lambdarank`, `rank_xendcg`, `query_softmax`, `yetirank`, aliases: `objective_type`, `app`, `application`, `loss`
 
 - regression application
     - `regression`, L2 loss, aliases: `regression_l2`, `l2`, `mean_squared_error`, `mse`, `l2_root`, `root_mean_squared_error`, `rmse`
@@ -62,6 +62,8 @@ default = `regression`, type = enum, options: `regression`, `regression_l1`, `hu
     - `survival_cox`, Cox proportional hazards partial likelihood (aliases: `survival:cox`, `cox`) with Breslow ties and signed survival labels (`>0` event, `<0` right-censored)
     - `rmse_with_uncertainty`, Gaussian negative log-likelihood regression predicting both mean and aleatoric variance `[mean, variance]` with natural-gradient Hessians (aliases: `rmsewithuncertainty`, `gaussian_nll`); pairs with SGLB (`langevin=true`) and `predict_virtual_ensemble` for data/knowledge uncertainty decomposition
     - `distributional`, multi-parameter distributional gradient boosting (NGBoost / XGBoostLSS style, aliases: `dist`, `ngboost`, `lss`) predicting full conditional distributions via `dist_family` (`normal`, `student_t`, `laplace`, `lognormal`, `gamma`, `negbin`) with Fisher-information natural gradients or observed Hessians on scalar or vector leaves
+    - `era_corr`, per-era Pearson correlation boosting objective across `Dataset.era` strata (alias: `era_correlation`) for temporally shifted / multi-era datasets such as Numerai and TabReD
+    - `era_sharpe`, per-era correlation Sharpe-ratio boosting objective across `Dataset.era` strata, up-weighting lagging eras via the exact Sharpe chain rule to reduce cross-era variance and drawdowns
 - binary classification application
     - `binary`, binary [log loss](https://en.wikipedia.org/wiki/Cross_entropy) classification (or logistic regression)
     - requires labels in {0, 1}; see `cross-entropy` application for general probability labels in [0, 1]
@@ -1419,6 +1421,48 @@ default = `hard`, type = string, options: `hard`, `soft`
 - used only in `fairgbm` application
 - how the dual player evaluates group rates: `hard` uses thresholded decisions `I[p >= fairness_threshold]` (Proxy-Lagrangian), while `soft` uses expected probabilities `p`
 
+#### era_corr_eps
+
+default = `1e-2`, type = double, constraints: `era_corr_eps > 0.0`
+
+- used only in `era_corr` and `era_sharpe` applications
+- variance-smoothing floor `eps` in `sqrt(var_e(score) + eps^2)` for per-era Pearson correlation gradients
+
+#### era_sharpe_eps
+
+default = `1e-2`, type = double, constraints: `era_sharpe_eps > 0.0`
+
+- used only in `era_sharpe` application
+- variance-smoothing floor `eps` in `sqrt(var_e(r_e) + eps^2)` for the cross-era correlation Sharpe ratio
+
+#### era_sharpe_min_weight
+
+default = `0.1`, type = double, constraints: `era_sharpe_min_weight >= 0.0`
+
+- used only in `era_sharpe` application
+- minimum per-era weight floor applied to the Sharpe chain-rule weights before renormalizing to mean 1.0
+
+#### feature_neutral_lambda
+
+default = `0.0`, type = double, constraints: `feature_neutral_lambda >= 0.0`
+
+- in-training feature-neutral boosting penalty strength `lambda` (>= 0); `0.0` disables neutralization
+- adds a spectrally normalized quadratic exposure penalty over standardized numerical features to every boosting round (shrinking linear feature exposure by roughly `1 / (1 + lambda)` while preserving nonlinear interaction signal)
+
+#### feature_neutral_per_era
+
+default = `false`, type = bool
+
+- used only when `feature_neutral_lambda > 0`
+- if `true`, computes feature standardization and exposure neutralization independently within each `Dataset.era` stratum
+
+#### feature_neutral_max_features
+
+default = `0`, type = int, constraints: `feature_neutral_max_features >= 0`
+
+- used only when `feature_neutral_lambda > 0`
+- maximum number of non-constant numerical features included in the in-training neutralization basis (`0` uses all numerical features; positive values select a deterministic evenly-spaced subset)
+
 #### boost_from_average
 
 default = `true`, type = bool
@@ -1593,6 +1637,8 @@ default = `""`, type = multi-enum, aliases: `metrics`, `metric_types`
     - `rmse_with_uncertainty`, Gaussian negative log-likelihood for `rmse_with_uncertainty` regression (aliases: `rmsewithuncertainty`, `gaussian_nll`)
     - `dist_nll`, negative log-likelihood for `distributional` regression (aliases: `distributional`, `dist`, `ngboost`, `lss`)
     - `dist_crps`, closed-form Continuous Ranked Probability Score for `distributional` regression with `normal` or `laplace` family (alias: `crps`)
+    - `era_corr`, mean per-era Pearson correlation across `Dataset.era` strata (higher is better, alias: `era_correlation`)
+    - `era_sharpe`, per-era Pearson correlation Sharpe ratio `mean(r_e) / std(r_e)` across `Dataset.era` strata (higher is better)
     - `ndcg`, [NDCG](https://en.wikipedia.org/wiki/Discounted_cumulative_gain#Normalized_DCG), aliases: `lambdarank`, `rank_xendcg`, `xendcg`, `xe_ndcg`, `xe_ndcg_mart`, `xendcg_mart`, `query_softmax`, `querysmax`, `query_smax`, `listnet`, `yetirank`, `yeti_rank`
     - `map`, [MAP](https://makarandtapaswi.wordpress.com/2012/07/02/intuition-behind-average-precision-and-map/), aliases: `mean_average_precision`
     - `auc`, [AUC](https://en.wikipedia.org/wiki/Receiver_operating_characteristic#Area_under_the_curve)

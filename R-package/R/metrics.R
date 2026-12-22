@@ -25,6 +25,8 @@
             , "auc" = TRUE
             , "average_precision" = TRUE
             , "r2" = TRUE
+            , "era_corr" = TRUE
+            , "era_sharpe" = TRUE
             , "binary_logloss" = FALSE
             , "binary_error" = FALSE
             , "auc_mu" = TRUE

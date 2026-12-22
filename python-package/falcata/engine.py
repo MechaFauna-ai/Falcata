@@ -1753,6 +1753,9 @@ def _try_batched_cuda_cv(
         pgbm_raw = canon_params.get("pgbm_leaf_variance", False)
         if _is_native_truthy(pgbm_raw):
             _reject("pgbm_leaf_variance=True is not supported in batched CUDA CV")
+        fn_lambda_raw = canon_params.get("feature_neutral_lambda", 0.0)
+        if fn_lambda_raw is not None and float(fn_lambda_raw) > 0.0:
+            _reject("feature_neutral_lambda > 0 is not supported in batched CUDA CV")
 
         obj_raw = canon_params.get("objective")
         obj = "regression" if obj_raw is None else str(obj_raw).lower()

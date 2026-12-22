@@ -10,6 +10,7 @@
 #include <string>
 
 #include "binary_objective.hpp"
+#include "era_objective.hpp"
 #include "fairgbm_objective.hpp"
 #include "multi_label_objective.hpp"
 #include "multi_quantile_objective.hpp"
@@ -25,6 +26,7 @@
 #include <Falcata/cuda/cuda_objective_function.hpp>
 
 #include "cuda/cuda_binary_objective.hpp"
+#include "cuda/cuda_era_objective.hpp"
 #include "cuda/cuda_fairgbm_objective.hpp"
 #include "cuda/cuda_multi_quantile_objective.hpp"
 #include "cuda/cuda_multiclass_objective.hpp"
@@ -90,6 +92,10 @@ ObjectiveFunction* ObjectiveFunction::CreateObjectiveFunctionCUDA(const std::str
     return new CUDARMSEWithUncertaintyLoss(config);
   } else if (type == std::string("distributional")) {
     return new CUDADistributionalLoss(config);
+  } else if (type == std::string("era_corr")) {
+    return new CUDAEraCorrObjective(config);
+  } else if (type == std::string("era_sharpe")) {
+    return new CUDAEraSharpeObjective(config);
   } else if (type == std::string("custom")) {
     Log::Warning("Using customized objective with cuda. This requires copying gradients from CPU to GPU, which can be slow.");
     return nullptr;
@@ -104,7 +110,8 @@ bool ObjectiveFunction::HasCUDAObjective(const std::string& type) {
   for (const char* cuda_type : {"regression", "regression_l1", "quantile", "multi_quantile", "huber", "fair", "poisson", "binary", "fairgbm",
                                 "lambdarank", "rank_xendcg", "query_softmax", "yetirank", "multi_regression", "multiclass", "multiclassova", "multi_label",
                                 "cross_entropy", "cross_entropy_lambda", "mape", "gamma", "tweedie",
-                                "survival_aft", "survival_cox", "rmse_with_uncertainty", "distributional"}) {
+                                "survival_aft", "survival_cox", "rmse_with_uncertainty", "distributional",
+                                "era_corr", "era_sharpe"}) {
     if (type == std::string(cuda_type)) {
       return true;
     }
@@ -206,6 +213,10 @@ ObjectiveFunction* ObjectiveFunction::CreateObjectiveFunction(const std::string&
       return new RMSEWithUncertaintyLoss(config);
     } else if (type == std::string("distributional")) {
       return new DistributionalLoss(config);
+    } else if (type == std::string("era_corr")) {
+      return new EraCorrObjective(config);
+    } else if (type == std::string("era_sharpe")) {
+      return new EraSharpeObjective(config);
     } else if (type == std::string("custom")) {
       return nullptr;
     }
@@ -274,6 +285,10 @@ ObjectiveFunction* ObjectiveFunction::CreateObjectiveFunction(const std::string&
     return new RMSEWithUncertaintyLoss(strs);
   } else if (type == std::string("distributional")) {
     return new DistributionalLoss(strs);
+  } else if (type == std::string("era_corr")) {
+    return new EraCorrObjective(strs);
+  } else if (type == std::string("era_sharpe")) {
+    return new EraSharpeObjective(strs);
   } else if (type == std::string("custom")) {
     return nullptr;
   }

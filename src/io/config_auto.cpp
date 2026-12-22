@@ -380,6 +380,12 @@ const std::unordered_set<std::string>& Config::parameter_set() {
   "fairness_slack",
   "fairness_multiplier_max",
   "fairness_dual_mode",
+  "era_corr_eps",
+  "era_sharpe_eps",
+  "era_sharpe_min_weight",
+  "feature_neutral_lambda",
+  "feature_neutral_per_era",
+  "feature_neutral_max_features",
   "boost_from_average",
   "reg_sqrt",
   "alpha",
@@ -850,6 +856,23 @@ void Config::GetMembersFromString(const std::unordered_map<std::string, std::str
 
   GetString(params, "fairness_dual_mode", &fairness_dual_mode);
 
+  GetDouble(params, "era_corr_eps", &era_corr_eps);
+  CHECK_GT(era_corr_eps, 0.0);
+
+  GetDouble(params, "era_sharpe_eps", &era_sharpe_eps);
+  CHECK_GT(era_sharpe_eps, 0.0);
+
+  GetDouble(params, "era_sharpe_min_weight", &era_sharpe_min_weight);
+  CHECK_GE(era_sharpe_min_weight, 0.0);
+
+  GetDouble(params, "feature_neutral_lambda", &feature_neutral_lambda);
+  CHECK_GE(feature_neutral_lambda, 0.0);
+
+  GetBool(params, "feature_neutral_per_era", &feature_neutral_per_era);
+
+  GetInt(params, "feature_neutral_max_features", &feature_neutral_max_features);
+  CHECK_GE(feature_neutral_max_features, 0);
+
   GetBool(params, "boost_from_average", &boost_from_average);
 
   GetBool(params, "reg_sqrt", &reg_sqrt);
@@ -1101,6 +1124,12 @@ std::string Config::SaveMembersToString() const {
   str_buf << "[fairness_slack: " << fairness_slack << "]\n";
   str_buf << "[fairness_multiplier_max: " << fairness_multiplier_max << "]\n";
   str_buf << "[fairness_dual_mode: " << fairness_dual_mode << "]\n";
+  str_buf << "[era_corr_eps: " << era_corr_eps << "]\n";
+  str_buf << "[era_sharpe_eps: " << era_sharpe_eps << "]\n";
+  str_buf << "[era_sharpe_min_weight: " << era_sharpe_min_weight << "]\n";
+  str_buf << "[feature_neutral_lambda: " << feature_neutral_lambda << "]\n";
+  str_buf << "[feature_neutral_per_era: " << feature_neutral_per_era << "]\n";
+  str_buf << "[feature_neutral_max_features: " << feature_neutral_max_features << "]\n";
   str_buf << "[boost_from_average: " << boost_from_average << "]\n";
   str_buf << "[reg_sqrt: " << reg_sqrt << "]\n";
   str_buf << "[alpha: " << alpha << "]\n";
@@ -1313,6 +1342,12 @@ const std::unordered_map<std::string, std::vector<std::string>>& Config::paramet
     {"fairness_slack", {"fairness_tolerance"}},
     {"fairness_multiplier_max", {}},
     {"fairness_dual_mode", {}},
+    {"era_corr_eps", {}},
+    {"era_sharpe_eps", {}},
+    {"era_sharpe_min_weight", {}},
+    {"feature_neutral_lambda", {}},
+    {"feature_neutral_per_era", {}},
+    {"feature_neutral_max_features", {}},
     {"boost_from_average", {}},
     {"reg_sqrt", {}},
     {"alpha", {}},
@@ -1528,6 +1563,12 @@ const std::unordered_map<std::string, std::string>& Config::ParameterTypes() {
     {"fairness_slack", "double"},
     {"fairness_multiplier_max", "double"},
     {"fairness_dual_mode", "string"},
+    {"era_corr_eps", "double"},
+    {"era_sharpe_eps", "double"},
+    {"era_sharpe_min_weight", "double"},
+    {"feature_neutral_lambda", "double"},
+    {"feature_neutral_per_era", "bool"},
+    {"feature_neutral_max_features", "int"},
     {"boost_from_average", "bool"},
     {"reg_sqrt", "bool"},
     {"alpha", "double"},

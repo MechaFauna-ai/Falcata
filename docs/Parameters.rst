@@ -116,7 +116,7 @@ Core Parameters
 
    -  **Note**: can be used only in CLI version; for language-specific packages you can use the correspondent functions
 
--  ``objective`` :raw-html:`<a id="objective" title="Permalink to this parameter" href="#objective">&#x1F517;&#xFE0E;</a>`, default = ``regression``, type = enum, options: ``regression``, ``regression_l1``, ``huber``, ``fair``, ``poisson``, ``quantile``, ``multi_quantile``, ``mape``, ``gamma``, ``tweedie``, ``survival_aft``, ``survival_cox``, ``rmse_with_uncertainty``, ``distributional``, ``binary``, ``fairgbm``, ``multiclass``, ``multiclassova``, ``multi_label``, ``cross_entropy``, ``cross_entropy_lambda``, ``lambdarank``, ``rank_xendcg``, ``query_softmax``, ``yetirank``, aliases: ``objective_type``, ``app``, ``application``, ``loss``
+-  ``objective`` :raw-html:`<a id="objective" title="Permalink to this parameter" href="#objective">&#x1F517;&#xFE0E;</a>`, default = ``regression``, type = enum, options: ``regression``, ``regression_l1``, ``huber``, ``fair``, ``poisson``, ``quantile``, ``multi_quantile``, ``mape``, ``gamma``, ``tweedie``, ``survival_aft``, ``survival_cox``, ``rmse_with_uncertainty``, ``distributional``, ``era_corr``, ``era_sharpe``, ``binary``, ``fairgbm``, ``multiclass``, ``multiclassova``, ``multi_label``, ``cross_entropy``, ``cross_entropy_lambda``, ``lambdarank``, ``rank_xendcg``, ``query_softmax``, ``yetirank``, aliases: ``objective_type``, ``app``, ``application``, ``loss``
 
    -  regression application
 
@@ -147,6 +147,10 @@ Core Parameters
       -  ``rmse_with_uncertainty``, Gaussian negative log-likelihood regression predicting both mean and aleatoric variance ``[mean, variance]`` with natural-gradient Hessians (aliases: ``rmsewithuncertainty``, ``gaussian_nll``); pairs with SGLB (``langevin=true``) and ``predict_virtual_ensemble`` for data/knowledge uncertainty decomposition
 
       -  ``distributional``, multi-parameter distributional gradient boosting (NGBoost / XGBoostLSS style, aliases: ``dist``, ``ngboost``, ``lss``) predicting full conditional distributions via ``dist_family`` (``normal``, ``student_t``, ``laplace``, ``lognormal``, ``gamma``, ``negbin``) with Fisher-information natural gradients or observed Hessians on scalar or vector leaves
+
+      -  ``era_corr``, per-era Pearson correlation boosting objective across ``Dataset.era`` strata (alias: ``era_correlation``) for temporally shifted / multi-era datasets such as Numerai and TabReD
+
+      -  ``era_sharpe``, per-era correlation Sharpe-ratio boosting objective across ``Dataset.era`` strata, up-weighting lagging eras via the exact Sharpe chain rule to reduce cross-era variance and drawdowns
 
    -  binary classification application
 
@@ -1502,6 +1506,42 @@ Objective Parameters
 
    -  how the dual player evaluates group rates: ``hard`` uses thresholded decisions ``I[p >= fairness_threshold]`` (Proxy-Lagrangian), while ``soft`` uses expected probabilities ``p``
 
+-  ``era_corr_eps`` :raw-html:`<a id="era_corr_eps" title="Permalink to this parameter" href="#era_corr_eps">&#x1F517;&#xFE0E;</a>`, default = ``1e-2``, type = double, constraints: ``era_corr_eps > 0.0``
+
+   -  used only in ``era_corr`` and ``era_sharpe`` applications
+
+   -  variance-smoothing floor ``eps`` in ``sqrt(var_e(score) + eps^2)`` for per-era Pearson correlation gradients
+
+-  ``era_sharpe_eps`` :raw-html:`<a id="era_sharpe_eps" title="Permalink to this parameter" href="#era_sharpe_eps">&#x1F517;&#xFE0E;</a>`, default = ``1e-2``, type = double, constraints: ``era_sharpe_eps > 0.0``
+
+   -  used only in ``era_sharpe`` application
+
+   -  variance-smoothing floor ``eps`` in ``sqrt(var_e(r_e) + eps^2)`` for the cross-era correlation Sharpe ratio
+
+-  ``era_sharpe_min_weight`` :raw-html:`<a id="era_sharpe_min_weight" title="Permalink to this parameter" href="#era_sharpe_min_weight">&#x1F517;&#xFE0E;</a>`, default = ``0.1``, type = double, constraints: ``era_sharpe_min_weight >= 0.0``
+
+   -  used only in ``era_sharpe`` application
+
+   -  minimum per-era weight floor applied to the Sharpe chain-rule weights before renormalizing to mean 1.0
+
+-  ``feature_neutral_lambda`` :raw-html:`<a id="feature_neutral_lambda" title="Permalink to this parameter" href="#feature_neutral_lambda">&#x1F517;&#xFE0E;</a>`, default = ``0.0``, type = double, constraints: ``feature_neutral_lambda >= 0.0``
+
+   -  in-training feature-neutral boosting penalty strength ``lambda`` (>= 0); ``0.0`` disables neutralization
+
+   -  adds a spectrally normalized quadratic exposure penalty over standardized numerical features to every boosting round (shrinking linear feature exposure by roughly ``1 / (1 + lambda)`` while preserving nonlinear interaction signal)
+
+-  ``feature_neutral_per_era`` :raw-html:`<a id="feature_neutral_per_era" title="Permalink to this parameter" href="#feature_neutral_per_era">&#x1F517;&#xFE0E;</a>`, default = ``false``, type = bool
+
+   -  used only when ``feature_neutral_lambda > 0``
+
+   -  if ``true``, computes feature standardization and exposure neutralization independently within each ``Dataset.era`` stratum
+
+-  ``feature_neutral_max_features`` :raw-html:`<a id="feature_neutral_max_features" title="Permalink to this parameter" href="#feature_neutral_max_features">&#x1F517;&#xFE0E;</a>`, default = ``0``, type = int, constraints: ``feature_neutral_max_features >= 0``
+
+   -  used only when ``feature_neutral_lambda > 0``
+
+   -  maximum number of non-constant numerical features included in the in-training neutralization basis (``0`` uses all numerical features; positive values select a deterministic evenly-spaced subset)
+
 -  ``boost_from_average`` :raw-html:`<a id="boost_from_average" title="Permalink to this parameter" href="#boost_from_average">&#x1F517;&#xFE0E;</a>`, default = ``true``, type = bool
 
    -  used only in ``regression``, ``binary``, ``fairgbm``, ``multiclassova`` and ``cross-entropy`` applications
@@ -1682,6 +1722,10 @@ Metric Parameters
       -  ``dist_nll``, negative log-likelihood for ``distributional`` regression (aliases: ``distributional``, ``dist``, ``ngboost``, ``lss``)
 
       -  ``dist_crps``, closed-form Continuous Ranked Probability Score for ``distributional`` regression with ``normal`` or ``laplace`` family (alias: ``crps``)
+
+      -  ``era_corr``, mean per-era Pearson correlation across ``Dataset.era`` strata (higher is better, alias: ``era_correlation``)
+
+      -  ``era_sharpe``, per-era Pearson correlation Sharpe ratio ``mean(r_e) / std(r_e)`` across ``Dataset.era`` strata (higher is better)
 
       -  ``ndcg``, `NDCG <https://en.wikipedia.org/wiki/Discounted_cumulative_gain#Normalized_DCG>`__, aliases: ``lambdarank``, ``rank_xendcg``, ``xendcg``, ``xe_ndcg``, ``xe_ndcg_mart``, ``xendcg_mart``, ``query_softmax``, ``querysmax``, ``query_smax``, ``listnet``, ``yetirank``, ``yeti_rank``
 
