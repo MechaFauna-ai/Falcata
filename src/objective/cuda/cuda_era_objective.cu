@@ -1,0 +1,227 @@
+/*!
+ * Copyright (c) 2026 The Falcata developers. All rights reserved.
+ * Licensed under the MIT License. See LICENSE file in the project root for
+ * license information.
+ */
+#ifdef USE_CUDA
+
+#include "cuda_era_objective.hpp"
+
+#include <Falcata/cuda/cuda_utils.hu>
+
+#include <algorithm>
+#include <cstdint>
+#include <vector>
+
+namespace Falcata {
+
+namespace {
+
+// Pass 1: deterministic per-block weighted sum of scores (no FP64 atomics).
+template <bool USE_WEIGHT>
+__global__ void EraScoreSumPass1Kernel(
+    const data_size_t* __restrict__ era_rows,
+    const data_size_t* __restrict__ block_starts,
+    const data_size_t* __restrict__ block_ends,
+    const double* __restrict__ scores,
+    const label_t* __restrict__ weights,
+    double* __restrict__ block_partials) {
+  __shared__ double s_sum[CUDAEraObjective::kStatsBlockSize];
+  const int tid = static_cast<int>(threadIdx.x);
+  const data_size_t beg = block_starts[blockIdx.x];
+  const data_size_t end = block_ends[blockIdx.x];
+  double acc = 0.0;
+  for (data_size_t p = beg + tid; p < end; p += CUDAEraObjective::kStatsBlockSize) {
+    const data_size_t row = __ldg(era_rows + p);
+    const double w = USE_WEIGHT ? static_cast<double>(__ldg(weights + row)) : 1.0;
+    acc += w * scores[row];
+  }
+  s_sum[tid] = acc;
+  __syncthreads();
+  for (int off = CUDAEraObjective::kStatsBlockSize >> 1; off > 0; off >>= 1) {
+    if (tid < off) s_sum[tid] += s_sum[tid + off];
+    __syncthreads();
+  }
+  if (tid == 0) {
+    block_partials[blockIdx.x] = s_sum[0];
+  }
+}
+
+// Pass 2: deterministic per-block centered variance & covariance with y_hat (no FP64 atomics).
+template <bool USE_WEIGHT>
+__global__ void EraCenteredStatsPass2Kernel(
+    const data_size_t* __restrict__ era_rows,
+    const data_size_t* __restrict__ block_starts,
+    const data_size_t* __restrict__ block_ends,
+    const int32_t* __restrict__ block_era,
+    const double* __restrict__ era_smean,
+    const double* __restrict__ scores,
+    const double* __restrict__ y_hat,
+    const label_t* __restrict__ weights,
+    double* __restrict__ block_partials) {
+  __shared__ double s_ds2[CUDAEraObjective::kStatsBlockSize];
+  __shared__ double s_dsy[CUDAEraObjective::kStatsBlockSize];
+  const int tid = static_cast<int>(threadIdx.x);
+  const data_size_t beg = block_starts[blockIdx.x];
+  const data_size_t end = block_ends[blockIdx.x];
+  const double sm = era_smean[block_era[blockIdx.x]];
+  double acc_ds2 = 0.0;
+  double acc_dsy = 0.0;
+  for (data_size_t p = beg + tid; p < end; p += CUDAEraObjective::kStatsBlockSize) {
+    const data_size_t row = __ldg(era_rows + p);
+    const double w = USE_WEIGHT ? static_cast<double>(__ldg(weights + row)) : 1.0;
+    const double ds = scores[row] - sm;
+    acc_ds2 += w * ds * ds;
+    acc_dsy += w * ds * y_hat[row];
+  }
+  s_ds2[tid] = acc_ds2;
+  s_dsy[tid] = acc_dsy;
+  __syncthreads();
+  for (int off = CUDAEraObjective::kStatsBlockSize >> 1; off > 0; off >>= 1) {
+    if (tid < off) {
+      s_ds2[tid] += s_ds2[tid + off];
+      s_dsy[tid] += s_dsy[tid + off];
+    }
+    __syncthreads();
+  }
+  if (tid == 0) {
+    block_partials[static_cast<size_t>(blockIdx.x) * 2 + 0] = s_ds2[0];
+    block_partials[static_cast<size_t>(blockIdx.x) * 2 + 1] = s_dsy[0];
+  }
+}
+
+// Pass 3: write per-row correlation/Sharpe gradient and Gauss-Newton Hessian.
+template <bool USE_WEIGHT>
+__global__ void EraWriteGradHessKernel(
+    const data_size_t num_data,
+    const data_size_t* __restrict__ eras,
+    const uint8_t* __restrict__ era_valid,
+    const double* __restrict__ era_params,
+    const double* __restrict__ scores,
+    const double* __restrict__ y_hat,
+    const label_t* __restrict__ weights,
+    score_t* __restrict__ gradients,
+    score_t* __restrict__ hessians) {
+  const data_size_t i = static_cast<data_size_t>(blockIdx.x) * CUDAEraObjective::kGradBlockSize +
+                        static_cast<data_size_t>(threadIdx.x);
+  if (i >= num_data) return;
+  const int32_t e = __ldg(eras + i);
+  if (era_valid[e] == 0u) {
+    gradients[i] = 0.0f;
+    hessians[i] = 0.0f;
+    return;
+  }
+  const double w = USE_WEIGHT ? static_cast<double>(__ldg(weights + i)) : 1.0;
+  if (!(w > 0.0)) {
+    gradients[i] = 0.0f;
+    hessians[i] = 0.0f;
+    return;
+  }
+  const double* ep = era_params + static_cast<size_t>(e) * 4;
+  const double sm = ep[0];
+  const double inv_sstd = ep[1];
+  const double r_e = ep[2];
+  const double coeff = ep[3];
+  const double s_norm = (scores[i] - sm) * inv_sstd;
+  const double g = -coeff * w * inv_sstd * (y_hat[i] - r_e * s_norm);
+  const double h = coeff * w * inv_sstd * fmin(1.0, inv_sstd);
+  gradients[i] = static_cast<score_t>(g);
+  hessians[i] = static_cast<score_t>(h);
+}
+
+}  // namespace
+
+void CUDAEraObjective::LaunchGetGradientsKernel(const double* scores,
+                                                score_t* gradients,
+                                                score_t* hessians) const {
+  if (num_data_ <= 0 || total_stats_blocks_ <= 0) return;
+  const bool has_w = (cuda_weights_ != nullptr);
+
+  // Pass 1: per-block weighted score sum -> deterministic ordered host reduction -> era_smean.
+  if (has_w) {
+    EraScoreSumPass1Kernel<true><<<total_stats_blocks_, kStatsBlockSize>>>(
+        cuda_era_rows_.RawDataReadOnly(), cuda_block_starts_.RawDataReadOnly(),
+        cuda_block_ends_.RawDataReadOnly(), scores, cuda_weights_, cuda_block_partials_.RawData());
+  } else {
+    EraScoreSumPass1Kernel<false><<<total_stats_blocks_, kStatsBlockSize>>>(
+        cuda_era_rows_.RawDataReadOnly(), cuda_block_starts_.RawDataReadOnly(),
+        cuda_block_ends_.RawDataReadOnly(), scores, nullptr, cuda_block_partials_.RawData());
+  }
+  CUDASUCCESS_OR_FATAL(cudaGetLastError());
+
+  std::vector<double> h_part1(static_cast<size_t>(total_stats_blocks_));
+  CopyFromCUDADeviceToHost<double>(h_part1.data(), cuda_block_partials_.RawDataReadOnly(),
+                                   h_part1.size(), __FILE__, __LINE__);
+
+  std::vector<double> era_smean(static_cast<size_t>(num_eras_), 0.0);
+  for (int32_t e = 0; e < num_eras_; ++e) {
+    if (era_valid_[static_cast<size_t>(e)] == 0u) continue;
+    double acc = 0.0;
+    for (int32_t b = era_block_offsets_[static_cast<size_t>(e)];
+         b < era_block_offsets_[static_cast<size_t>(e) + 1]; ++b) {
+      acc += h_part1[static_cast<size_t>(b)];
+    }
+    era_smean[static_cast<size_t>(e)] = acc / era_wsum_[static_cast<size_t>(e)];
+  }
+  CopyFromHostToCUDADevice<double>(cuda_era_smean_.RawData(), era_smean.data(),
+                                   era_smean.size(), __FILE__, __LINE__);
+
+  // Pass 2: per-block centered variance & covariance -> deterministic ordered host reduction.
+  if (has_w) {
+    EraCenteredStatsPass2Kernel<true><<<total_stats_blocks_, kStatsBlockSize>>>(
+        cuda_era_rows_.RawDataReadOnly(), cuda_block_starts_.RawDataReadOnly(),
+        cuda_block_ends_.RawDataReadOnly(), cuda_block_era_.RawDataReadOnly(),
+        cuda_era_smean_.RawDataReadOnly(), scores, cuda_y_hat_.RawDataReadOnly(),
+        cuda_weights_, cuda_block_partials_.RawData());
+  } else {
+    EraCenteredStatsPass2Kernel<false><<<total_stats_blocks_, kStatsBlockSize>>>(
+        cuda_era_rows_.RawDataReadOnly(), cuda_block_starts_.RawDataReadOnly(),
+        cuda_block_ends_.RawDataReadOnly(), cuda_block_era_.RawDataReadOnly(),
+        cuda_era_smean_.RawDataReadOnly(), scores, cuda_y_hat_.RawDataReadOnly(),
+        nullptr, cuda_block_partials_.RawData());
+  }
+  CUDASUCCESS_OR_FATAL(cudaGetLastError());
+
+  std::vector<double> h_part2(static_cast<size_t>(total_stats_blocks_) * 2);
+  CopyFromCUDADeviceToHost<double>(h_part2.data(), cuda_block_partials_.RawDataReadOnly(),
+                                   h_part2.size(), __FILE__, __LINE__);
+
+  std::vector<double> era_svar(static_cast<size_t>(num_eras_), 0.0);
+  std::vector<double> era_cov(static_cast<size_t>(num_eras_), 0.0);
+  for (int32_t e = 0; e < num_eras_; ++e) {
+    if (era_valid_[static_cast<size_t>(e)] == 0u) continue;
+    double acc_ds2 = 0.0;
+    double acc_dsy = 0.0;
+    for (int32_t b = era_block_offsets_[static_cast<size_t>(e)];
+         b < era_block_offsets_[static_cast<size_t>(e) + 1]; ++b) {
+      acc_ds2 += h_part2[static_cast<size_t>(b) * 2 + 0];
+      acc_dsy += h_part2[static_cast<size_t>(b) * 2 + 1];
+    }
+    const double inv_we = 1.0 / era_wsum_[static_cast<size_t>(e)];
+    era_svar[static_cast<size_t>(e)] = std::max<double>(0.0, acc_ds2 * inv_we);
+    era_cov[static_cast<size_t>(e)] = acc_dsy * inv_we;
+  }
+
+  ComputeEraGradParams(era_smean, era_svar, era_cov, &era_params_);
+  CopyFromHostToCUDADevice<double>(cuda_era_params_.RawData(), era_params_.data(),
+                                   era_params_.size(), __FILE__, __LINE__);
+
+  // Pass 3: write gradients and Hessians on GPU.
+  const uint32_t grad_blocks = CUDABlockCount(num_data_, kGradBlockSize);
+  if (has_w) {
+    EraWriteGradHessKernel<true><<<grad_blocks, kGradBlockSize>>>(
+        num_data_, cuda_eras_, cuda_era_valid_.RawDataReadOnly(),
+        cuda_era_params_.RawDataReadOnly(), scores, cuda_y_hat_.RawDataReadOnly(),
+        cuda_weights_, gradients, hessians);
+  } else {
+    EraWriteGradHessKernel<false><<<grad_blocks, kGradBlockSize>>>(
+        num_data_, cuda_eras_, cuda_era_valid_.RawDataReadOnly(),
+        cuda_era_params_.RawDataReadOnly(), scores, cuda_y_hat_.RawDataReadOnly(),
+        nullptr, gradients, hessians);
+  }
+  CUDASUCCESS_OR_FATAL(cudaGetLastError());
+}
+
+}  // namespace Falcata
+
+#endif  // USE_CUDA

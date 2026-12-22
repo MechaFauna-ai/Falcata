@@ -374,6 +374,23 @@ void GBDT::Init(const Config* config, const Dataset* train_data, const Objective
     linear_tree_ = true;
   }
   ResetNesterovState();
+  RefreshFeatureNeutralizer();
+}
+
+void GBDT::RefreshFeatureNeutralizer() {
+  if (config_ == nullptr || train_data_ == nullptr || !(config_->feature_neutral_lambda > 0.0)) {
+    feature_neutralizer_.reset();
+    return;
+  }
+  if (feature_neutralizer_ == nullptr ||
+      feature_neutralizer_->per_era() != config_->feature_neutral_per_era ||
+      feature_neutralizer_->max_features() != config_->feature_neutral_max_features ||
+      feature_neutralizer_->cuda_ready() != boosting_on_gpu_) {
+    feature_neutralizer_.reset(new FeatureNeutralizer());
+    feature_neutralizer_->Init(train_data_, *config_, boosting_on_gpu_);
+  } else {
+    feature_neutralizer_->SetLambda(config_->feature_neutral_lambda, config_->learning_rate);
+  }
 }
 
 Json GBDT::ParseForcedSplits(const std::string& content, const std::string& filename) {
@@ -584,8 +601,9 @@ void GBDT::Boosting() {
   if (objective_function_ == nullptr) {
     Log::Fatal("No objective function provided");
   }
-  if (data_sample_strategy_ != nullptr &&
-      (data_sample_strategy_->RowMultHasGt1() || data_sample_strategy_->IsHessianChange())) {
+  if ((data_sample_strategy_ != nullptr &&
+       (data_sample_strategy_->RowMultHasGt1() || data_sample_strategy_->IsHessianChange())) ||
+      (config_ != nullptr && config_->feature_neutral_lambda > 0.0)) {
     objective_function_->InvalidateConstHessCache();
   }
   // objective function will calculate gradients and hessians
@@ -602,6 +620,18 @@ void GBDT::Boosting() {
   } else {
     objective_function_->
       GetGradients(score_for_grad, gradients_pointer_, hessians_pointer_);
+  }
+  if (config_ != nullptr && config_->feature_neutral_lambda > 0.0 &&
+      feature_neutralizer_ != nullptr && feature_neutralizer_->active()) {
+    #ifdef USE_CUDA
+    if (boosting_on_gpu_) {
+      feature_neutralizer_->ApplyCUDA(score_for_grad, gradients_pointer_, hessians_pointer_);
+    } else {
+    #endif  // USE_CUDA
+      feature_neutralizer_->ApplyCPU(score_for_grad, gradients_pointer_, hessians_pointer_);
+    #ifdef USE_CUDA
+    }
+    #endif  // USE_CUDA
   }
 }
 
@@ -622,6 +652,17 @@ void GBDT::SetRowMult(const uint8_t* row_mult, data_size_t num_data) {
   if (row_mult != nullptr && objective_function_ != nullptr &&
       std::string(objective_function_->GetName()) == std::string("fairgbm")) {
     Log::Fatal("row_mult is not supported with objective=fairgbm (group fairness dual rates depend on active rows); "
+               "use Dataset.subset(...) or Dataset weights instead");
+  }
+  if (row_mult != nullptr && objective_function_ != nullptr &&
+      (std::string(objective_function_->GetName()) == std::string("era_corr") ||
+       std::string(objective_function_->GetName()) == std::string("era_sharpe"))) {
+    Log::Fatal("row_mult is not supported with objective=%s (per-era correlation/Sharpe depend on active rows); "
+               "use Dataset.subset(...) or Dataset weights instead",
+               objective_function_->GetName());
+  }
+  if (row_mult != nullptr && config_ != nullptr && config_->feature_neutral_lambda > 0.0) {
+    Log::Fatal("row_mult is not supported with feature_neutral_lambda > 0 (feature exposure projection depends on active rows); "
                "use Dataset.subset(...) or Dataset weights instead");
   }
   if (row_mult != nullptr && config_ != nullptr && config_->pgbm_leaf_variance) {
@@ -1761,6 +1802,7 @@ bool GBDT::TrainOneIter(const score_t* gradients, const score_t* hessians) {
         if (!data_sample_strategy_->HasRowMult() &&
             !data_sample_strategy_->IsHessianChange() &&
             !config_->langevin &&
+            !(config_->feature_neutral_lambda > 0.0) &&
             objective_function_->GetPrecomputedGradMinMax(cur_tree_id, &mm) &&
             mm.for_gradients == grad && mm.for_hessians == hess && mm.num_data == num_data_) {
           tree_learner_->SetPrecomputedGradMinMax(
@@ -2277,6 +2319,7 @@ bool GBDT::VectorTrainOneIter() {
       ObjectiveFunction::CUDAPrecomputedGradMinMax mm0;
       const bool has_plane0 =
           !config_->langevin &&
+          !(config_->feature_neutral_lambda > 0.0) &&
           leaf_value_dim_ <= 16 &&
           objective_function_->GetPrecomputedGradMinMax(0, &mm0) &&
           mm0.for_gradients == gradients &&
@@ -2967,6 +3010,13 @@ void GBDT::ResetTrainingData(const Dataset* train_data, const ObjectiveFunction*
         data_sample_strategy_ != nullptr && data_sample_strategy_->HasRowMult()) {
       Log::Fatal("Cannot switch to objective 'fairgbm' while row_mult is active; clear row_mult first");
     }
+    if (train_data == train_data_ &&
+        (std::string(objective_function->GetName()) == std::string("era_corr") ||
+         std::string(objective_function->GetName()) == std::string("era_sharpe")) &&
+        data_sample_strategy_ != nullptr && data_sample_strategy_->HasRowMult()) {
+      Log::Fatal("Cannot switch to objective '%s' while row_mult is active; clear row_mult first",
+                 objective_function->GetName());
+    }
     if (config_ != nullptr && config_->pgbm_leaf_variance && objective_function->IsRenewTreeOutput()) {
       Log::Fatal("Cannot switch to renewed-leaf objective '%s' while pgbm_leaf_variance=true.",
                  objective_function->GetName());
@@ -3104,6 +3154,10 @@ void GBDT::ResetTrainingData(const Dataset* train_data, const ObjectiveFunction*
   if (nesterov_initialized_ && (train_data_changed || objective_spec_changed)) {
     ResetNesterovState();
   }
+  if (train_data_changed) {
+    feature_neutralizer_.reset();
+  }
+  RefreshFeatureNeutralizer();
 }
 
 #ifdef USE_CUDA
@@ -3153,6 +3207,7 @@ void GBDT::OnBoostingOnGPUChanged(bool train_data_changes) {
     CHECK(cuda_score_updater != nullptr);
     cuda_score_updater->SetBoostingOnCUDA(objective_on_cuda);
   }
+  RefreshFeatureNeutralizer();
 }
 #endif  // USE_CUDA
 
@@ -3165,6 +3220,10 @@ void GBDT::ResetConfig(const Config* config) {
       (config_->device_type != std::string("cuda") || config_->num_gpu <= 1)) {
     Log::Fatal("Cannot change num_gpu from %d to %d via ResetConfig; create a new Booster with num_gpu=%d.",
                config_->num_gpu, new_config->num_gpu, new_config->num_gpu);
+  }
+  if (new_config->feature_neutral_lambda > 0.0 &&
+      data_sample_strategy_ != nullptr && data_sample_strategy_->HasRowMult()) {
+    Log::Fatal("Cannot enable feature_neutral_lambda > 0 while row_mult is active; clear row_mult first.");
   }
   if (!new_config->forcedsplits_filename.empty() &&
       (tree_learner_ == nullptr || train_data_ == nullptr)) {
@@ -3322,6 +3381,19 @@ void GBDT::ResetConfig(const Config* config) {
       (previous_config == nullptr || previous_config->nesterov != config_->nesterov)) {
     ResetNesterovState();
   }
+  const bool new_const_hess = GetIsConstHessian(objective_function_);
+  if (new_const_hess != is_constant_hessian_) {
+    is_constant_hessian_ = new_const_hess;
+    if (tree_learner_ != nullptr) {
+      tree_learner_->ResetIsConstantHessian(is_constant_hessian_);
+    }
+    for (auto& view_learner : feature_view_learners_) {
+      if (view_learner != nullptr) {
+        view_learner->ResetIsConstantHessian(is_constant_hessian_);
+      }
+    }
+  }
+  RefreshFeatureNeutralizer();
   feature_view_configs_ = std::move(new_view_configs);
 #ifdef USE_CUDA
   if (batch_trainer_ != nullptr) {

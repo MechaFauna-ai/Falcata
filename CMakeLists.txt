@@ -759,6 +759,7 @@ set(
       src/boosting/gbdt_model_binary.cpp
       src/boosting/gbdt_model_import.cpp
       src/boosting/gbdt_model_text.cpp
+      src/boosting/feature_neutral.cpp
       src/boosting/gbdt.cpp
       src/boosting/prediction_early_stop.cpp
       src/boosting/sample_strategy.cpp
@@ -816,6 +817,7 @@ set(
       src/boosting/cuda/cuda_row_mult.cu
       src/boosting/cuda/cuda_dart.cu
       src/boosting/cuda/cuda_score_updater.cu
+      src/boosting/cuda/cuda_feature_neutral.cu
       src/boosting/cuda/cuda_ensemble_aggregate.cu
       src/boosting/cuda/cuda_predictor.cpp
       src/boosting/cuda/cuda_predictor.cu
@@ -850,7 +852,9 @@ set(
       src/metric/cuda/cuda_rmse_with_uncertainty_metric.cu
       src/metric/cuda/cuda_survival_metric.cu
       src/metric/cuda/cuda_fairness_metric.cu
+      src/metric/cuda/cuda_era_metric.cu
       src/objective/cuda/cuda_binary_objective.cpp
+      src/objective/cuda/cuda_era_objective.cpp
       src/objective/cuda/cuda_fairgbm_objective.cpp
       src/objective/cuda/cuda_multiclass_objective.cpp
       src/objective/cuda/cuda_multi_quantile_objective.cpp
@@ -860,6 +864,7 @@ set(
       src/objective/cuda/cuda_rmse_with_uncertainty_objective.cpp
       src/objective/cuda/cuda_survival_objective.cpp
       src/objective/cuda/cuda_binary_objective.cu
+      src/objective/cuda/cuda_era_objective.cu
       src/objective/cuda/cuda_fairgbm_objective.cu
       src/objective/cuda/cuda_multiclass_objective.cu
       src/objective/cuda/cuda_multiclass_objective_registers.cu
@@ -1462,6 +1467,7 @@ if(BUILD_CPP_TEST)
         tests/cpp_tests/test_cuda_survival_forest.cpp
         tests/cpp_tests/test_cuda_oblique_adaptive_mhld.cpp
         tests/cpp_tests/test_cuda_catset_forest.cpp
+        tests/cpp_tests/test_cuda_era_objectives.cpp
     )
     set_target_properties(
       testfalcata

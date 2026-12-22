@@ -30,6 +30,7 @@
 #include <vector>
 
 #include "cuda/cuda_score_updater.hpp"
+#include "feature_neutral.hpp"
 #include "flat_forest.hpp"
 #include "score_updater.hpp"
 
@@ -936,6 +937,9 @@ class GBDT : public GBDTBase {
   }
 
   virtual bool GetIsConstHessian(const ObjectiveFunction* objective_function) {
+    if (config_ != nullptr && config_->feature_neutral_lambda > 0.0) {
+      return false;
+    }
     if (objective_function != nullptr && !data_sample_strategy_->IsHessianChange() &&
         !data_sample_strategy_->RowMultHasGt1()) {
       return objective_function->IsConstantHessian();
@@ -943,6 +947,9 @@ class GBDT : public GBDTBase {
       return false;
     }
   }
+
+  /*! \brief Initialize or update in-training feature-neutral regularizer for current train_data_ and config_. */
+  void RefreshFeatureNeutralizer();
 
   /*!
   * \brief Apply active uint8_t row_mult multiplicities (and inactive-row fill) in-place to gradients and hessians.
@@ -1366,6 +1373,7 @@ class GBDT : public GBDTBase {
   std::unique_ptr<EmbeddedCatCTRPool> cat_ctr_pool_;
   std::unique_ptr<EmbeddedFeaturePool> feature_pool_;
   std::unique_ptr<EmbeddedObliquePool> oblique_pool_;
+  std::unique_ptr<FeatureNeutralizer> feature_neutralizer_;
   friend struct Compressor::GBDTAccess;
   std::unique_ptr<SampleStrategy> data_sample_strategy_;
 #ifdef USE_CUDA
