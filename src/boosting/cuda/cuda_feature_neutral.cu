@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <vector>
 
 #include "../feature_neutral.hpp"
 
@@ -153,10 +154,10 @@ __global__ void FnEraScoreSumKernel(
     double* __restrict__ block_partials) {
   __shared__ double s_sum[FeatureNeutralizer::kBlockSize];
   const int tid = static_cast<int>(threadIdx.x);
-  const data_size_t beg = block_starts[blockIdx.x];
-  const data_size_t end = block_ends[blockIdx.x];
+  const int64_t beg = static_cast<int64_t>(block_starts[blockIdx.x]);
+  const int64_t end = static_cast<int64_t>(block_ends[blockIdx.x]);
   double acc = 0.0;
-  for (data_size_t p = beg + tid; p < end; p += FeatureNeutralizer::kBlockSize) {
+  for (int64_t p = beg + tid; p < end; p += FeatureNeutralizer::kBlockSize) {
     const data_size_t row = __ldg(era_rows + p);
     const double w = USE_WEIGHT ? static_cast<double>(__ldg(weights + row)) : 1.0;
     acc += w * scores[row];
@@ -224,15 +225,15 @@ __global__ void FnEraDotBlockKernel(
     }
     return;
   }
-  const data_size_t beg = block_starts[b];
-  const data_size_t end = block_ends[b];
+  const int64_t beg = static_cast<int64_t>(block_starts[b]);
+  const int64_t end = static_cast<int64_t>(block_ends[b]);
   const double sm = era_smean[e];
 
   for (int32_t j = static_cast<int32_t>(blockIdx.y); j < num_features;
        j += static_cast<int32_t>(gridDim.y)) {
     const float* col = x_hat + static_cast<size_t>(j) * static_cast<size_t>(num_data);
     double acc = 0.0;
-    for (data_size_t p = beg + tid; p < end; p += FeatureNeutralizer::kBlockSize) {
+    for (int64_t p = beg + tid; p < end; p += FeatureNeutralizer::kBlockSize) {
       const data_size_t row = __ldg(era_rows + p);
       const double w = USE_WEIGHT ? static_cast<double>(__ldg(weights + row)) : 1.0;
       acc += w * (scores[row] - sm) * static_cast<double>(col[p]);
@@ -262,24 +263,26 @@ __global__ void FnEraReduceAlphaKernel(
     const double* __restrict__ era_gamma,
     const double* __restrict__ dot_partials,
     double* __restrict__ out_alpha) {
-  const int64_t idx = static_cast<int64_t>(blockIdx.x) * static_cast<int64_t>(blockDim.x) +
-                      static_cast<int64_t>(threadIdx.x);
   const int64_t total = static_cast<int64_t>(num_eras) * static_cast<int64_t>(num_features);
-  if (idx >= total) return;
-  const int32_t e = static_cast<int32_t>(idx / num_features);
-  const int32_t j = static_cast<int32_t>(idx - static_cast<int64_t>(e) * num_features);
-  if (era_valid[e] == 0u) {
-    out_alpha[idx] = 0.0;
-    return;
+  const int64_t stride = static_cast<int64_t>(gridDim.x) * static_cast<int64_t>(blockDim.x);
+  for (int64_t idx = static_cast<int64_t>(blockIdx.x) * static_cast<int64_t>(blockDim.x) +
+                     static_cast<int64_t>(threadIdx.x);
+       idx < total; idx += stride) {
+    const int32_t e = static_cast<int32_t>(idx / num_features);
+    const int32_t j = static_cast<int32_t>(idx - static_cast<int64_t>(e) * num_features);
+    if (era_valid[e] == 0u) {
+      out_alpha[idx] = 0.0;
+      continue;
+    }
+    const int32_t b_beg = era_block_offsets[e];
+    const int32_t b_end = era_block_offsets[e + 1];
+    const double* row_p = dot_partials + static_cast<size_t>(j) * static_cast<size_t>(total_era_blocks);
+    double acc = 0.0;
+    for (int32_t b = b_beg; b < b_end; ++b) {
+      acc += row_p[b];
+    }
+    out_alpha[idx] = (lambda / (era_gamma[e] * era_wsum[e])) * acc;
   }
-  const int32_t b_beg = era_block_offsets[e];
-  const int32_t b_end = era_block_offsets[e + 1];
-  const double* row_p = dot_partials + static_cast<size_t>(j) * static_cast<size_t>(total_era_blocks);
-  double acc = 0.0;
-  for (int32_t b = b_beg; b < b_end; ++b) {
-    acc += row_p[b];
-  }
-  out_alpha[idx] = (lambda / (era_gamma[e] * era_wsum[e])) * acc;
 }
 
 template <bool USE_WEIGHT>
@@ -320,7 +323,12 @@ void FeatureNeutralizer::UploadToCUDA(const Dataset* train_data) {
   cuda_weights_ = (train_data->metadata().cuda_metadata() != nullptr)
                       ? train_data->metadata().cuda_metadata()->cuda_weights()
                       : nullptr;
+  if (weights_ != nullptr && cuda_weights_ == nullptr) {
+    Log::Fatal("FeatureNeutralizer: host sample weights exist without synchronized CUDA metadata.");
+  }
   cuda_x_hat_.InitFromHostVector(x_hat_);
+  // Release host standardized matrix once resident on GPU to halve RAM footprint on large datasets.
+  std::vector<float>().swap(x_hat_);
   if (!per_era_) {
     cuda_mean_partials_.Resize(static_cast<size_t>(std::max<int32_t>(1, num_global_chunks_)));
     cuda_smean_.Resize(1);
@@ -441,7 +449,8 @@ void FeatureNeutralizer::ApplyCUDA(const double* scores, score_t* gradients, sco
     CUDASUCCESS_OR_FATAL(cudaGetLastError());
 
     const int64_t total_alpha = static_cast<int64_t>(num_eras_) * static_cast<int64_t>(num_features_);
-    const uint32_t alpha_blocks = static_cast<uint32_t>((total_alpha + 127) / 128);
+    const uint32_t alpha_blocks = static_cast<uint32_t>(
+        std::min<int64_t>((total_alpha + 127) / 128, 65535));
     FnEraReduceAlphaKernel<<<alpha_blocks, 128>>>(
         num_eras_, num_features_, total_era_blocks_, lambda_,
         cuda_era_valid_.RawDataReadOnly(), cuda_era_block_offsets_.RawDataReadOnly(),

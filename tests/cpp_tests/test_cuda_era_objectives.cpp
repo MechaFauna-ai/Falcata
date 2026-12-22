@@ -168,6 +168,8 @@ TEST(CUDAEraObjectives, CorrAndSharpeGradAndMetricParity) {
       double expected_w = 0.0;
       for (int32_t i = 0; i < n_rows; ++i) {
         const int32_t e = ds->metadata().eras()[i];
+        ASSERT_TRUE(std::isfinite(cpu_g[i]) && std::isfinite(cpu_h[i]));
+        ASSERT_TRUE(std::isfinite(gpu_g[i]) && std::isfinite(gpu_h[i]));
         max_dg = std::max(max_dg, std::fabs(static_cast<double>(cpu_g[i]) - static_cast<double>(gpu_g[i])));
         max_dh = std::max(max_dh, std::fabs(static_cast<double>(cpu_h[i]) - static_cast<double>(gpu_h[i])));
         if (e == n_eras - 1) {
@@ -263,6 +265,8 @@ TEST(CUDAEraObjectives, FeatureNeutralizerGlobalAndPerEraParity) {
       double max_dg = 0.0;
       double max_dh = 0.0;
       for (int32_t i = 0; i < n_rows; ++i) {
+        ASSERT_TRUE(std::isfinite(cpu_g[i]) && std::isfinite(cpu_h[i]));
+        ASSERT_TRUE(std::isfinite(gpu_g[i]) && std::isfinite(gpu_h[i]));
         max_dg = std::max(max_dg, std::fabs(static_cast<double>(cpu_g[i]) - static_cast<double>(gpu_g[i])));
         max_dh = std::max(max_dh, std::fabs(static_cast<double>(cpu_h[i]) - static_cast<double>(gpu_h[i])));
         const double w = with_weights ? static_cast<double>(ds->metadata().weights()[i]) : 1.0;
@@ -272,6 +276,140 @@ TEST(CUDAEraObjectives, FeatureNeutralizerGlobalAndPerEraParity) {
       EXPECT_LT(max_dh, 1e-5) << "per_era=" << per_era << " with_weights=" << with_weights;
     }
   }
+}
+
+TEST(CUDAEraObjectives, FiniteDifferenceGradientsAndMultiBlockEras) {
+  // 1. Finite-difference verification of era_corr & era_sharpe (unclipped regime) gradient direction.
+  const int32_t n_rows = 120;
+  const int32_t n_eras = 3;
+  auto ds = MakeSyntheticEraDataset(n_rows, 4, n_eras, true, false, 555u);
+  std::mt19937 rng(888u);
+  std::normal_distribution<double> ndist(0.0, 0.8);
+  std::vector<double> scores(static_cast<size_t>(n_rows));
+  for (int32_t i = 0; i < n_rows; ++i) {
+    scores[static_cast<size_t>(i)] = 0.4 * static_cast<double>(ds->metadata().label()[i]) + ndist(rng);
+  }
+
+  auto eval_smooth_loss = [&](const std::vector<double>& s, bool is_sharpe, double corr_eps, double sharpe_eps) {
+    const label_t* y = ds->metadata().label();
+    const label_t* w = ds->metadata().weights();
+    const data_size_t* eras = ds->metadata().eras();
+    std::vector<double> rs;
+    for (int32_t e = 0; e < n_eras; ++e) {
+      double ws = 0.0, wy = 0.0, wtot = 0.0;
+      for (int32_t i = 0; i < n_rows; ++i) {
+        if (eras[i] != e) continue;
+        const double wi = static_cast<double>(w[i]);
+        wtot += wi;
+        ws += wi * s[static_cast<size_t>(i)];
+        wy += wi * static_cast<double>(y[i]);
+      }
+      const double sm = ws / wtot;
+      const double ym = wy / wtot;
+      double vs = 0.0, vy = 0.0, cov = 0.0;
+      for (int32_t i = 0; i < n_rows; ++i) {
+        if (eras[i] != e) continue;
+        const double wi = static_cast<double>(w[i]);
+        const double ds_i = s[static_cast<size_t>(i)] - sm;
+        const double dy_i = static_cast<double>(y[i]) - ym;
+        vs += wi * ds_i * ds_i;
+        vy += wi * dy_i * dy_i;
+        cov += wi * ds_i * dy_i;
+      }
+      const double sstd = std::hypot(std::sqrt(vs / wtot), corr_eps);
+      const double ystd = std::sqrt(vy / wtot);
+      rs.push_back((cov / wtot) / (sstd * ystd));
+    }
+    double mu = 0.0;
+    for (double r : rs) mu += r;
+    mu /= static_cast<double>(rs.size());
+    if (!is_sharpe) return -mu;
+    double vr = 0.0;
+    for (double r : rs) vr += (r - mu) * (r - mu);
+    vr /= static_cast<double>(rs.size());
+    return -mu / std::hypot(std::sqrt(vr), sharpe_eps);
+  };
+
+  for (bool is_sharpe : {false, true}) {
+    Config cfg;
+    cfg.objective = is_sharpe ? "era_sharpe" : "era_corr";
+    cfg.era_corr_eps = 0.1;
+    cfg.era_sharpe_eps = 0.5;  // keeps all unclipped Sharpe weights positive so exact FD matches
+    cfg.era_sharpe_min_weight = 0.0;
+    std::unique_ptr<EraObjective> obj(
+        is_sharpe ? static_cast<EraObjective*>(new EraSharpeObjective(cfg))
+                  : static_cast<EraObjective*>(new EraCorrObjective(cfg)));
+    obj->Init(ds->metadata(), n_rows);
+    std::vector<score_t> g(static_cast<size_t>(n_rows), 0.0f);
+    std::vector<score_t> h(static_cast<size_t>(n_rows), 0.0f);
+    obj->GetGradients(scores.data(), g.data(), h.data());
+
+    std::vector<double> fd(static_cast<size_t>(n_rows), 0.0);
+    const double step = 1e-6;
+    for (int32_t i = 0; i < n_rows; ++i) {
+      std::vector<double> sp = scores;
+      std::vector<double> sm = scores;
+      sp[static_cast<size_t>(i)] += step;
+      sm[static_cast<size_t>(i)] -= step;
+      fd[static_cast<size_t>(i)] = (eval_smooth_loss(sp, is_sharpe, cfg.era_corr_eps, cfg.era_sharpe_eps) -
+                                    eval_smooth_loss(sm, is_sharpe, cfg.era_corr_eps, cfg.era_sharpe_eps)) /
+                                   (2.0 * step);
+    }
+    // Analytically normalized g must be strictly proportional (cosine > 0.999999) to exact finite differences.
+    double dot = 0.0, ng = 0.0, nfd = 0.0;
+    for (int32_t i = 0; i < n_rows; ++i) {
+      const double gi = static_cast<double>(g[static_cast<size_t>(i)]);
+      dot += gi * fd[static_cast<size_t>(i)];
+      ng += gi * gi;
+      nfd += fd[static_cast<size_t>(i)] * fd[static_cast<size_t>(i)];
+    }
+    const double cosine = dot / (std::sqrt(ng) * std::sqrt(nfd));
+    EXPECT_GT(cosine, 0.999999) << "is_sharpe=" << is_sharpe;
+  }
+
+  // 2. Large multi-block eras (> 4,096 rows per era -> >= 4 GPU reduction blocks per era).
+  const int32_t big_rows = 10000;
+  const int32_t big_eras = 2;  // 5,000 rows per era -> 5 CUDA blocks per era
+  auto big_ds = MakeSyntheticEraDataset(big_rows, 6, big_eras, true, false, 777u);
+  std::vector<double> big_scores(static_cast<size_t>(big_rows));
+  for (int32_t i = 0; i < big_rows; ++i) {
+    big_scores[static_cast<size_t>(i)] = 0.3 * static_cast<double>(big_ds->metadata().label()[i]) + ndist(rng);
+  }
+  CUDAVector<double> cuda_big_scores;
+  cuda_big_scores.InitFromHostVector(big_scores);
+
+  Config bcfg;
+  bcfg.objective = "era_sharpe";
+  bcfg.feature_neutral_lambda = 2.0;
+  bcfg.feature_neutral_per_era = true;
+  EraSharpeObjective cpu_o(bcfg);
+  CUDAEraSharpeObjective gpu_o(bcfg);
+  cpu_o.Init(big_ds->metadata(), big_rows);
+  gpu_o.Init(big_ds->metadata(), big_rows);
+
+  std::vector<score_t> cg(static_cast<size_t>(big_rows)), ch(static_cast<size_t>(big_rows));
+  cpu_o.GetGradients(big_scores.data(), cg.data(), ch.data());
+  CUDAVector<score_t> dg(static_cast<size_t>(big_rows)), dh(static_cast<size_t>(big_rows));
+  gpu_o.GetGradients(cuda_big_scores.RawDataReadOnly(), dg.RawData(), dh.RawData());
+
+  FeatureNeutralizer fn_c, fn_g;
+  fn_c.Init(big_ds.get(), bcfg, false);
+  fn_g.Init(big_ds.get(), bcfg, true);
+  fn_c.ApplyCPU(big_scores.data(), cg.data(), ch.data());
+  fn_g.ApplyCUDA(cuda_big_scores.RawDataReadOnly(), dg.RawData(), dh.RawData());
+
+  std::vector<score_t> gg(static_cast<size_t>(big_rows)), gh(static_cast<size_t>(big_rows));
+  CopyFromCUDADeviceToHost<score_t>(gg.data(), dg.RawDataReadOnly(), gg.size(), __FILE__, __LINE__);
+  CopyFromCUDADeviceToHost<score_t>(gh.data(), dh.RawDataReadOnly(), gh.size(), __FILE__, __LINE__);
+  double max_dg = 0.0, max_dh = 0.0;
+  for (int32_t i = 0; i < big_rows; ++i) {
+    ASSERT_TRUE(std::isfinite(cg[i]) && std::isfinite(gg[i]));
+    ASSERT_TRUE(std::isfinite(ch[i]) && std::isfinite(gh[i]));
+    max_dg = std::max(max_dg, std::fabs(static_cast<double>(cg[i]) - static_cast<double>(gg[i])));
+    max_dh = std::max(max_dh, std::fabs(static_cast<double>(ch[i]) - static_cast<double>(gh[i])));
+  }
+  EXPECT_LT(max_dg, 1e-4);
+  EXPECT_LT(max_dh, 1e-5);
 }
 
 }  // namespace

@@ -1802,10 +1802,6 @@ inline std::string ParseObjectiveAlias(const std::string& type) {
   } else if (type == std::string("rmse_with_uncertainty") || type == std::string("rmsewithuncertainty")
              || type == std::string("gaussian_nll")) {
     return "rmse_with_uncertainty";
-  } else if (type == std::string("era_corr") || type == std::string("era_correlation")) {
-    return "era_corr";
-  } else if (type == std::string("era_sharpe")) {
-    return "era_sharpe";
   } else if (type == std::string("distributional") || type == std::string("dist")
              || type == std::string("ngboost") || type == std::string("lss")) {
     return "distributional";

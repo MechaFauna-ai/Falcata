@@ -28,10 +28,10 @@ __global__ void EraMetricSumPass1Kernel(
     double* __restrict__ block_partials) {
   __shared__ double s_sum[CUDAEraMetricBase::kStatsBlockSize];
   const int tid = static_cast<int>(threadIdx.x);
-  const data_size_t beg = block_starts[blockIdx.x];
-  const data_size_t end = block_ends[blockIdx.x];
+  const int64_t beg = static_cast<int64_t>(block_starts[blockIdx.x]);
+  const int64_t end = static_cast<int64_t>(block_ends[blockIdx.x]);
   double acc = 0.0;
-  for (data_size_t p = beg + tid; p < end; p += CUDAEraMetricBase::kStatsBlockSize) {
+  for (int64_t p = beg + tid; p < end; p += CUDAEraMetricBase::kStatsBlockSize) {
     const data_size_t row = __ldg(era_rows + p);
     const double w = USE_WEIGHT ? static_cast<double>(__ldg(weights + row)) : 1.0;
     acc += w * scores[row];
@@ -61,12 +61,12 @@ __global__ void EraMetricCenteredPass2Kernel(
   __shared__ double s_ds2[CUDAEraMetricBase::kStatsBlockSize];
   __shared__ double s_dsy[CUDAEraMetricBase::kStatsBlockSize];
   const int tid = static_cast<int>(threadIdx.x);
-  const data_size_t beg = block_starts[blockIdx.x];
-  const data_size_t end = block_ends[blockIdx.x];
+  const int64_t beg = static_cast<int64_t>(block_starts[blockIdx.x]);
+  const int64_t end = static_cast<int64_t>(block_ends[blockIdx.x]);
   const double sm = era_smean[block_era[blockIdx.x]];
   double acc_ds2 = 0.0;
   double acc_dsy = 0.0;
-  for (data_size_t p = beg + tid; p < end; p += CUDAEraMetricBase::kStatsBlockSize) {
+  for (int64_t p = beg + tid; p < end; p += CUDAEraMetricBase::kStatsBlockSize) {
     const data_size_t row = __ldg(era_rows + p);
     const double w = USE_WEIGHT ? static_cast<double>(__ldg(weights + row)) : 1.0;
     const double ds = scores[row] - sm;
@@ -136,8 +136,15 @@ std::vector<double> CUDAEraMetricBase::Eval(
     return {0.0};
   }
   const double* vals = score;
-  if (objective != nullptr && objective->IsCUDAObjective() && objective->NeedConvertOutputCUDA()) {
-    vals = objective->ConvertOutputCUDA(num_data_, score, cuda_converted_scores_.RawData());
+  if (objective != nullptr) {
+    if (objective->IsCUDAObjective() && objective->NeedConvertOutputCUDA()) {
+      vals = objective->ConvertOutputCUDA(num_data_, score, cuda_converted_scores_.RawData());
+    } else if (objective->DescribeOutputTransform().kind != ObjectiveFunction::OutputTransformKind::kNone) {
+      // Fallback to host evaluation when the objective applies a host-only output transform (e.g. reg_sqrt on L1/Fair).
+      std::vector<double> host_scores(static_cast<size_t>(num_data_));
+      CopyFromCUDADeviceToHost<double>(host_scores.data(), score, host_scores.size(), __FILE__, __LINE__);
+      return EraMetricBase::Eval(host_scores.data(), objective);
+    }
   }
   const bool has_w = (cuda_weights_ != nullptr);
   if (has_w) {

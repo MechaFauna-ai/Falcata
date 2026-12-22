@@ -22,23 +22,26 @@
 namespace Falcata {
 
 /*!
- * \brief Per-era Pearson correlation (``era_corr``) and per-era correlation Sharpe ratio
- *        (``era_sharpe``) boosting objectives for multi-era / temporally shifted datasets
- *        such as Numerai and TabReD (requires ``Dataset(..., era=...)``).
+ * \brief Per-era Pearson correlation (``era_corr``) and clipped per-era correlation Sharpe-ratio
+ *        surrogate (``era_sharpe``) boosting objectives for multi-era / temporally shifted
+ *        datasets such as Numerai and TabReD (requires ``Dataset(..., era=...)``).
  *
  * For each valid era e with rows I_e (n_e >= 2, positive weighted target variance):
  *   y_hat_i = (y_i - mean_e(y)) / std_e(y)
  *   s_bar_e = weighted mean of predictions in era e
- *   s_std_e = sqrt(weighted var_e(s) + eps_e^2),  eps_e = max(era_corr_eps, 0.05 * std_e(y))
+ *   s_std_e = hypot(sqrt(weighted var_e(s)), era_corr_eps)
  *   r_e     = (1 / W_e) * sum_{i in I_e} w_i * (s_i - s_bar_e) * y_hat_i / s_std_e
  *
  * ``era_corr`` maximizes mean_e(r_e).
- * ``era_sharpe`` maximizes mean_e(r_e) / sqrt(var_e(r_e) + era_sharpe_eps^2), weighting
- * lagging eras higher via the exact chain-rule derivative u_e = max(min_w, 1 - (mu_r / sigma_r^2) * (r_e - mu_r))
- * normalized so mean_e(u_e) = 1.
+ * ``era_sharpe`` uses the population-variance Sharpe chain-rule per-era weights
+ * u_e = max(era_sharpe_min_weight, 1 - (mu_r / sigma_r^2) * (r_e - mu_r)) (renormalized to
+ * mean 1.0) to up-weight lagging eras while keeping every era's curvature strictly positive.
+ * Note that clamping u_e >= era_sharpe_min_weight >= 0 makes ``era_sharpe`` a positive-weight
+ * Sharpe-inspired surrogate (exact Sharpe gradients can assign negative weights to leading eras),
+ * and the ``era_sharpe`` evaluation metric uses sample variance (ddof=1, Numerai convention).
  *
- * Uses positive-definite Gauss-Newton Hessians scaled to match standard L2 total Hessian mass
- * so learning_rate, lambda_l2, and min_sum_hessian_in_leaf behave on a natural scale.
+ * Uses a positive diagonal curvature approximation inv_sstd * min(1, inv_sstd) globally
+ * normalized so total Hessian mass equals total valid sample weight at every iteration.
  */
 class EraObjective : public ObjectiveFunction {
  public:
@@ -51,17 +54,8 @@ class EraObjective : public ObjectiveFunction {
       : mode_(mode),
         corr_eps_(config.era_corr_eps),
         sharpe_eps_(config.era_sharpe_eps),
-        sharpe_min_weight_(config.era_sharpe_min_weight),
-        deterministic_(config.deterministic) {
-    if (!std::isfinite(corr_eps_) || corr_eps_ <= 0.0) {
-      Log::Fatal("era_corr_eps must be finite and > 0 (got %g).", corr_eps_);
-    }
-    if (!std::isfinite(sharpe_eps_) || sharpe_eps_ <= 0.0) {
-      Log::Fatal("era_sharpe_eps must be finite and > 0 (got %g).", sharpe_eps_);
-    }
-    if (!std::isfinite(sharpe_min_weight_) || sharpe_min_weight_ < 0.0) {
-      Log::Fatal("era_sharpe_min_weight must be finite and >= 0 (got %g).", sharpe_min_weight_);
-    }
+        sharpe_min_weight_(config.era_sharpe_min_weight) {
+    ValidateParams();
   }
 
   explicit EraObjective(const std::vector<std::string>& strs, Mode mode = Mode::kEraCorr)
@@ -78,6 +72,7 @@ class EraObjective : public ObjectiveFunction {
         }
       }
     }
+    ValidateParams();
   }
 
   ~EraObjective() override {}
@@ -89,6 +84,12 @@ class EraObjective : public ObjectiveFunction {
     eras_ = metadata.eras();
     num_eras_ = metadata.num_eras();
 
+    if (metadata.has_non_finite_label()) {
+      Log::Fatal("objective=%s requires finite labels (NaN or +/-inf detected).", GetName());
+    }
+    if (metadata.has_non_finite_weight()) {
+      Log::Fatal("objective=%s requires finite sample weights (NaN or +/-inf detected).", GetName());
+    }
     if (eras_ == nullptr || num_eras_ < 1) {
       Log::Fatal("objective=%s requires Dataset era metadata (got %d eras). "
                  "Pass era=... to Dataset or call dataset.set_era(...).",
@@ -97,7 +98,6 @@ class EraObjective : public ObjectiveFunction {
 
     std::vector<data_size_t> era_counts(static_cast<size_t>(num_eras_), 0);
     era_wsum_.assign(static_cast<size_t>(num_eras_), 0.0);
-    std::vector<double> era_wy(static_cast<size_t>(num_eras_), 0.0);
 
     for (data_size_t i = 0; i < num_data_; ++i) {
       const int32_t e = eras_[i];
@@ -114,7 +114,6 @@ class EraObjective : public ObjectiveFunction {
       }
       ++era_counts[static_cast<size_t>(e)];
       era_wsum_[static_cast<size_t>(e)] += w;
-      era_wy[static_cast<size_t>(e)] += w * y;
     }
 
     // Build deterministic CSR era -> sorted row indices.
@@ -140,20 +139,52 @@ class EraObjective : public ObjectiveFunction {
     for (int32_t e = 0; e < num_eras_; ++e) {
       const double we = era_wsum_[static_cast<size_t>(e)];
       if (era_counts[static_cast<size_t>(e)] < 2 || !(we > 0.0)) continue;
-      const double ym = era_wy[static_cast<size_t>(e)] / we;
-      era_ymean_[static_cast<size_t>(e)] = ym;
-      double var_acc = 0.0;
       const data_size_t beg = era_offsets_[static_cast<size_t>(e)];
       const data_size_t end = era_offsets_[static_cast<size_t>(e) + 1];
+
+      // Exact constancy check over positive-weight rows + shifted mean for catastrophic-cancellation safety.
+      double y_min = std::numeric_limits<double>::infinity();
+      double y_max = -std::numeric_limits<double>::infinity();
+      double y_ref = 0.0;
+      bool has_pos_w = false;
       for (data_size_t p = beg; p < end; ++p) {
         const data_size_t row = era_rows_[static_cast<size_t>(p)];
         const double w = (weights_ != nullptr) ? static_cast<double>(weights_[row]) : 1.0;
+        if (!(w > 0.0)) continue;
+        const double y = static_cast<double>(label_[row]);
+        if (!has_pos_w) {
+          y_ref = y;
+          has_pos_w = true;
+        }
+        if (y < y_min) y_min = y;
+        if (y > y_max) y_max = y;
+      }
+      const double y_scale = std::max<double>(1.0, std::max<double>(std::fabs(y_min), std::fabs(y_max)));
+      if (!has_pos_w || !(y_max - y_min > 1e-12 * y_scale)) {
+        continue;
+      }
+
+      double sum_wdy_ref = 0.0;
+      for (data_size_t p = beg; p < end; ++p) {
+        const data_size_t row = era_rows_[static_cast<size_t>(p)];
+        const double w = (weights_ != nullptr) ? static_cast<double>(weights_[row]) : 1.0;
+        if (!(w > 0.0)) continue;
+        sum_wdy_ref += w * (static_cast<double>(label_[row]) - y_ref);
+      }
+      const double ym = y_ref + sum_wdy_ref / we;
+      era_ymean_[static_cast<size_t>(e)] = ym;
+
+      double var_acc = 0.0;
+      for (data_size_t p = beg; p < end; ++p) {
+        const data_size_t row = era_rows_[static_cast<size_t>(p)];
+        const double w = (weights_ != nullptr) ? static_cast<double>(weights_[row]) : 1.0;
+        if (!(w > 0.0)) continue;
         const double dy = static_cast<double>(label_[row]) - ym;
         var_acc += w * dy * dy;
       }
       const double ystd = std::sqrt(std::max<double>(0.0, var_acc / we));
       era_ystd_[static_cast<size_t>(e)] = ystd;
-      if (ystd > 1e-12 && std::isfinite(ystd)) {
+      if (ystd > 1e-12 * y_scale && std::isfinite(ystd)) {
         era_valid_[static_cast<size_t>(e)] = 1u;
         ++num_valid_eras_;
         total_valid_weight_ += we;
@@ -166,7 +197,7 @@ class EraObjective : public ObjectiveFunction {
     }
 
     if (num_valid_eras_ < 1) {
-      Log::Fatal("objective=%s requires at least 1 valid era with >= 2 rows and non-constant labels.",
+      Log::Fatal("objective=%s requires at least 1 valid era with >= 2 positive-weight rows and non-constant labels.",
                  GetName());
     }
     if (mode_ == Mode::kEraSharpe && num_valid_eras_ < 2) {
@@ -232,7 +263,7 @@ class EraObjective : public ObjectiveFunction {
       const double sm = ep[0];
       const double inv_sstd = ep[1];
       const double r_e = ep[2];
-      const double coeff = ep[3];  // u_e * (W_tot / (E_valid * W_e))
+      const double coeff = ep[3];
       const double s_norm = (score[i] - sm) * inv_sstd;
       const double g = -coeff * w * inv_sstd * (y_hat_[static_cast<size_t>(i)] - r_e * s_norm);
       const double h = coeff * w * inv_sstd * std::min<double>(1.0, inv_sstd);
@@ -261,8 +292,20 @@ class EraObjective : public ObjectiveFunction {
   }
 
  protected:
+  void ValidateParams() const {
+    if (!std::isfinite(corr_eps_) || corr_eps_ < 1e-12 || corr_eps_ > 1e6) {
+      Log::Fatal("era_corr_eps must be finite and in [1e-12, 1e6] (got %g).", corr_eps_);
+    }
+    if (!std::isfinite(sharpe_eps_) || sharpe_eps_ < 1e-12 || sharpe_eps_ > 1e6) {
+      Log::Fatal("era_sharpe_eps must be finite and in [1e-12, 1e6] (got %g).", sharpe_eps_);
+    }
+    if (!std::isfinite(sharpe_min_weight_) || sharpe_min_weight_ < 0.0 || sharpe_min_weight_ > 1e6) {
+      Log::Fatal("era_sharpe_min_weight must be finite and in [0, 1e6] (got %g).", sharpe_min_weight_);
+    }
+  }
+
   // Given per-era (s_mean, s_var, cov_sy), compute packed per-era parameters [4 * num_eras_]:
-  //   [0] = s_mean, [1] = inv_sstd, [2] = r_e, [3] = coeff_e = u_e * (W_tot / (E_valid * W_e)).
+  //   [0] = s_mean, [1] = inv_sstd, [2] = r_e, [3] = coeff_e = u_e * (W_tot / (E_valid * W_e)) * global_norm.
   void ComputeEraGradParams(const std::vector<double>& era_smean,
                             const std::vector<double>& era_svar,
                             const std::vector<double>& era_cov,
@@ -274,8 +317,8 @@ class EraObjective : public ObjectiveFunction {
 
     for (int32_t e = 0; e < num_eras_; ++e) {
       if (era_valid_[static_cast<size_t>(e)] == 0u) continue;
-      // y_hat is unit-standardized per era, so corr_eps_ is directly scale-free.
-      const double sstd = std::sqrt(std::max<double>(0.0, era_svar[static_cast<size_t>(e)]) + corr_eps_ * corr_eps_);
+      // Use std::hypot to avoid underflow/overflow across extreme score or epsilon scales.
+      const double sstd = std::hypot(std::sqrt(std::max<double>(0.0, era_svar[static_cast<size_t>(e)])), corr_eps_);
       const double inv_sstd = 1.0 / sstd;
       double r_e = era_cov[static_cast<size_t>(e)] * inv_sstd;
       if (r_e > 1.0) r_e = 1.0;
@@ -299,14 +342,14 @@ class EraObjective : public ObjectiveFunction {
         var_r += dr * dr;
       }
       var_r /= static_cast<double>(num_valid_eras_);
-      const double sigma_r2 = var_r + sharpe_eps_ * sharpe_eps_;
-      const double inv_sigma_r2 = 1.0 / sigma_r2;
+      const double sigma_r = std::hypot(std::sqrt(std::max<double>(0.0, var_r)), sharpe_eps_);
+      const double inv_sigma_r2 = 1.0 / (sigma_r * sigma_r);
 
       double sum_u = 0.0;
       for (int32_t e = 0; e < num_eras_; ++e) {
         if (era_valid_[static_cast<size_t>(e)] == 0u) continue;
         const double dr = era_r[static_cast<size_t>(e)] - mu_r;
-        // Exact Sharpe chain rule: d(-mu_r / sigma_r)/dr_e \propto -(1 - (mu_r / sigma_r^2) * (r_e - mu_r)).
+        // Clipped population-Sharpe chain-rule weight (>= sharpe_min_weight_ >= 0 keeps Hessians positive).
         const double raw_u = 1.0 - (mu_r * inv_sigma_r2) * dr;
         const double clamped_u = std::max<double>(sharpe_min_weight_, raw_u);
         era_u[static_cast<size_t>(e)] = clamped_u;
@@ -319,8 +362,7 @@ class EraObjective : public ObjectiveFunction {
     }
 
     // Normalize both gradients and Hessians by a single positive global constant so total Hessian
-    // mass equals total_valid_weight_ at every iteration (exact L2 scale for lambda_l2,
-    // min_sum_hessian_in_leaf, and feature_neutral_lambda) while preserving exact per-era ratios.
+    // mass equals total_valid_weight_ at every iteration while preserving relative per-era ratios.
     const double base_scale = total_valid_weight_ / static_cast<double>(num_valid_eras_);
     double raw_hess_mass = 0.0;
     for (int32_t e = 0; e < num_eras_; ++e) {
@@ -344,7 +386,6 @@ class EraObjective : public ObjectiveFunction {
   double corr_eps_ = 1e-2;
   double sharpe_eps_ = 1e-2;
   double sharpe_min_weight_ = 0.1;
-  bool deterministic_ = false;
 
   data_size_t num_data_ = 0;
   const label_t* label_ = nullptr;

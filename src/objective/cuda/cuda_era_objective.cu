@@ -28,10 +28,10 @@ __global__ void EraScoreSumPass1Kernel(
     double* __restrict__ block_partials) {
   __shared__ double s_sum[CUDAEraObjective::kStatsBlockSize];
   const int tid = static_cast<int>(threadIdx.x);
-  const data_size_t beg = block_starts[blockIdx.x];
-  const data_size_t end = block_ends[blockIdx.x];
+  const int64_t beg = static_cast<int64_t>(block_starts[blockIdx.x]);
+  const int64_t end = static_cast<int64_t>(block_ends[blockIdx.x]);
   double acc = 0.0;
-  for (data_size_t p = beg + tid; p < end; p += CUDAEraObjective::kStatsBlockSize) {
+  for (int64_t p = beg + tid; p < end; p += CUDAEraObjective::kStatsBlockSize) {
     const data_size_t row = __ldg(era_rows + p);
     const double w = USE_WEIGHT ? static_cast<double>(__ldg(weights + row)) : 1.0;
     acc += w * scores[row];
@@ -62,12 +62,12 @@ __global__ void EraCenteredStatsPass2Kernel(
   __shared__ double s_ds2[CUDAEraObjective::kStatsBlockSize];
   __shared__ double s_dsy[CUDAEraObjective::kStatsBlockSize];
   const int tid = static_cast<int>(threadIdx.x);
-  const data_size_t beg = block_starts[blockIdx.x];
-  const data_size_t end = block_ends[blockIdx.x];
+  const int64_t beg = static_cast<int64_t>(block_starts[blockIdx.x]);
+  const int64_t end = static_cast<int64_t>(block_ends[blockIdx.x]);
   const double sm = era_smean[block_era[blockIdx.x]];
   double acc_ds2 = 0.0;
   double acc_dsy = 0.0;
-  for (data_size_t p = beg + tid; p < end; p += CUDAEraObjective::kStatsBlockSize) {
+  for (int64_t p = beg + tid; p < end; p += CUDAEraObjective::kStatsBlockSize) {
     const data_size_t row = __ldg(era_rows + p);
     const double w = USE_WEIGHT ? static_cast<double>(__ldg(weights + row)) : 1.0;
     const double ds = scores[row] - sm;

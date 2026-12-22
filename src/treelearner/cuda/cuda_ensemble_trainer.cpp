@@ -258,6 +258,9 @@ CUDAEnsembleTrainer::CUDAEnsembleTrainer(const Dataset* train_data, const std::s
   if (base_config_.pgbm_leaf_variance) {
     Log::Fatal("CUDAEnsembleTrainer does not support pgbm_leaf_variance=true.");
   }
+  if (base_config_.feature_neutral_lambda > 0.0) {
+    Log::Fatal("CUDAEnsembleTrainer does not support feature_neutral_lambda > 0.");
+  }
   if (!base_config_.forcedsplits_filename.empty()) {
     Log::Fatal("CUDAEnsembleTrainer does not support forcedsplits_filename.");
   }
@@ -405,6 +408,7 @@ CUDAEnsembleTrainer::CUDAEnsembleTrainer(const Dataset* train_data, const std::s
         ms.config.data_sample_strategy != "bagging" || ms.config.reg_sqrt ||
         ms.config.tree_mode == "vector_leaf" || ms.config.era_split_mode != "none" ||
         ms.config.nesterov || ms.config.pgbm_leaf_variance || ms.config.langevin ||
+        ms.config.feature_neutral_lambda > 0.0 ||
         ms.config.model_shrink_rate > 0.0 ||
         !ms.config.forcedsplits_filename.empty() ||
         std::fabs(ms.config.pos_bagging_fraction - 1.0) > kEpsilon ||

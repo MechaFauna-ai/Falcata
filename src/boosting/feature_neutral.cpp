@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <utility>
 #include <vector>
@@ -20,9 +21,10 @@ namespace Falcata {
 
 namespace {
 
-// Estimate spectral norm upper bound gamma >= lambda_max((1/W) X D_w X^T) via
-// deterministic power iteration on contiguous slice [beg, end) in CSR/row order.
-double EstimateSpectralBound(const std::vector<float>& x_hat,
+// Estimate dominant eigenvalue of G = (1/W) X_hat D_w X_hat^T via deterministic
+// power iteration using a mixed-sign pseudo-random starting vector (avoids alignment
+// with symmetric subdominant eigenvectors) plus a 5% cushion.
+double EstimateSpectralScale(const std::vector<float>& x_hat,
                              data_size_t num_data,
                              int32_t num_features,
                              data_size_t beg,
@@ -36,13 +38,23 @@ double EstimateSpectralBound(const std::vector<float>& x_hat,
   const int32_t n_slice = end - beg;
   std::vector<double> v(static_cast<size_t>(num_features), 0.0);
   double norm0 = 0.0;
+  uint64_t rng_state = 0x9E3779B97F4A7C15ULL ^ static_cast<uint64_t>(num_features);
   for (int32_t j = 0; j < num_features; ++j) {
-    // Non-canceling deterministic initial vector.
-    const double val = 1.0 + 0.1 * std::cos(static_cast<double>(j + 1));
+    // SplitMix64 deterministic mixed-sign starting direction in [-1, 1].
+    rng_state += 0x9E3779B97F4A7C15ULL;
+    uint64_t z = rng_state;
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+    z = z ^ (z >> 31);
+    const double val = (static_cast<double>(z >> 11) * (1.0 / 9007199254740992.0)) * 2.0 - 1.0;
     v[static_cast<size_t>(j)] = val;
     norm0 += val * val;
   }
   norm0 = std::sqrt(norm0);
+  if (!(norm0 > 1e-12)) {
+    v[0] = 1.0;
+    norm0 = 1.0;
+  }
   for (int32_t j = 0; j < num_features; ++j) {
     v[static_cast<size_t>(j)] /= norm0;
   }
@@ -54,9 +66,8 @@ double EstimateSpectralBound(const std::vector<float>& x_hat,
   const int n_threads = OMP_NUM_THREADS();
   (void)n_threads;
 
-  constexpr int kPowerIters = 16;
+  constexpr int kPowerIters = 24;
   for (int it = 0; it < kPowerIters; ++it) {
-    // u[k] = sum_j v[j] * x_hat[j * num_data + beg + k]
     #pragma omp parallel for schedule(static) num_threads(n_threads) if (n_slice >= 4096)
     for (data_size_t k = 0; k < n_slice; ++k) {
       const size_t pos = static_cast<size_t>(beg + k);
@@ -68,7 +79,6 @@ double EstimateSpectralBound(const std::vector<float>& x_hat,
       u[static_cast<size_t>(k)] = acc;
     }
 
-    // v_next[j] = (1 / wsum) * sum_k w_k * u[k] * x_hat[j * num_data + beg + k]
     #pragma omp parallel for schedule(static) num_threads(n_threads) if (num_features >= 4 && n_slice >= 1024)
     for (int32_t j = 0; j < num_features; ++j) {
       const float* col = x_hat.data() + static_cast<size_t>(j) * static_cast<size_t>(num_data) +
@@ -96,7 +106,6 @@ double EstimateSpectralBound(const std::vector<float>& x_hat,
       v[static_cast<size_t>(j)] = v_next[static_cast<size_t>(j)] * inv_norm;
     }
   }
-  // 5% safety cushion guarantees gamma >= lambda_max(G) even with near-tied top eigenvalues.
   return std::max<double>(1.0, 1.05 * lambda_est);
 }
 
@@ -105,9 +114,13 @@ double EstimateSpectralBound(const std::vector<float>& x_hat,
 void FeatureNeutralizer::Init(const Dataset* train_data, const Config& config, bool use_cuda) {
   active_ = false;
   cuda_ready_ = false;
+  built_for_cuda_ = use_cuda;
+  deterministic_ = config.deterministic;
   per_era_ = config.feature_neutral_per_era;
   SetLambda(config.feature_neutral_lambda, config.learning_rate);
   max_features_ = config.feature_neutral_max_features;
+  dataset_ptr_ = train_data;
+  field_version_ = (train_data != nullptr) ? train_data->field_version() : 0;
   num_data_ = 0;
   num_features_ = 0;
   weights_ = nullptr;
@@ -137,6 +150,9 @@ void FeatureNeutralizer::Init(const Dataset* train_data, const Config& config, b
   }
 
   const Metadata& meta = train_data->metadata();
+  if (meta.has_non_finite_weight()) {
+    Log::Fatal("FeatureNeutralizer requires finite sample weights (NaN or +/-inf detected).");
+  }
   weights_ = meta.weights();
   total_weight_ = 0.0;
   for (data_size_t i = 0; i < num_data_; ++i) {
@@ -196,87 +212,98 @@ void FeatureNeutralizer::Init(const Dataset* train_data, const Config& config, b
     }
   }
 
-  // Select eligible non-constant numerical features.
-  std::vector<int> eligible;
+  // Collect all candidate non-constant numerical features.
+  std::vector<int> candidates;
   const int n_inner = train_data->num_features();
-  eligible.reserve(static_cast<size_t>(n_inner));
+  candidates.reserve(static_cast<size_t>(n_inner));
   for (int f = 0; f < n_inner; ++f) {
     const BinMapper* bm = train_data->FeatureBinMapper(f);
     if (bm == nullptr || bm->bin_type() != BinType::NumericalBin || bm->num_bin() <= 1) {
       continue;
     }
-    eligible.push_back(f);
+    candidates.push_back(f);
   }
-  if (eligible.empty()) {
+  if (candidates.empty()) {
     Log::Warning("FeatureNeutralizer: no non-constant numerical features found; neutralization skipped.");
     return;
   }
 
-  std::vector<int> selected;
-  if (max_features_ > 0 && static_cast<int>(eligible.size()) > max_features_) {
-    selected.reserve(static_cast<size_t>(max_features_));
-    for (int k = 0; k < max_features_; ++k) {
-      const size_t idx = (static_cast<size_t>(k) * eligible.size()) / static_cast<size_t>(max_features_);
-      selected.push_back(eligible[idx]);
-    }
-  } else {
-    selected = std::move(eligible);
-  }
-
-  // Extract raw (if available) or bin-midpoint feature values, then standardize globally or per-era.
+  // Extract raw (if available) or bin-midpoint feature values, filtering out features
+  // that are constant (globally or within every era) BEFORE capping to max_features_.
   const bool has_raw = train_data->has_raw();
   const bool has_raw_double = train_data->has_raw_double();
   std::vector<float> tmp_col(static_cast<size_t>(num_data_), 0.0f);
   std::vector<double> raw_vals(static_cast<size_t>(num_data_), 0.0);
-  std::vector<float> kept_cols;
-  kept_cols.reserve(selected.size() * static_cast<size_t>(num_data_));
-  int32_t kept_count = 0;
 
-  for (int f : selected) {
+  // First pass: identify usable non-zero-variance feature indices without allocating full matrix up front
+  // if max_features_ caps the final basis size.
+  std::vector<int> usable_feats;
+  usable_feats.reserve(candidates.size());
+
+  auto extract_raw = [&](int f) -> bool {
     const BinMapper* bm = train_data->FeatureBinMapper(f);
     if (has_raw) {
       const double* raw_d = has_raw_double ? train_data->raw_index_double(f) : nullptr;
       if (raw_d != nullptr) {
-        for (data_size_t i = 0; i < num_data_; ++i) {
-          raw_vals[static_cast<size_t>(i)] = raw_d[i];
-        }
+        for (data_size_t i = 0; i < num_data_; ++i) raw_vals[static_cast<size_t>(i)] = raw_d[i];
       } else {
         const float* raw_f = train_data->raw_index(f);
-        for (data_size_t i = 0; i < num_data_; ++i) {
-          raw_vals[static_cast<size_t>(i)] = static_cast<double>(raw_f[i]);
-        }
+        for (data_size_t i = 0; i < num_data_; ++i) raw_vals[static_cast<size_t>(i)] = static_cast<double>(raw_f[i]);
       }
-    } else {
-      std::unique_ptr<BinIterator> iter(train_data->FeatureIterator(f));
-      if (iter == nullptr) continue;
-      for (data_size_t i = 0; i < num_data_; ++i) {
-        raw_vals[static_cast<size_t>(i)] = bm->BinRepresentativeValue(iter->Get(i));
-      }
+      return true;
     }
+    std::unique_ptr<BinIterator> iter(train_data->FeatureIterator(f));
+    if (iter == nullptr) return false;
+    for (data_size_t i = 0; i < num_data_; ++i) {
+      raw_vals[static_cast<size_t>(i)] = bm->BinRepresentativeValue(iter->Get(i));
+    }
+    return true;
+  };
 
+  auto standardize_current = [&](std::vector<uint8_t>* era_has_signal) -> bool {
     bool any_non_zero = false;
     if (!per_era_) {
+      double v_min = std::numeric_limits<double>::infinity();
+      double v_max = -std::numeric_limits<double>::infinity();
+      double v_ref = 0.0;
       double w_fin = 0.0;
-      double sum_wx = 0.0;
+      bool has_pos = false;
       for (data_size_t i = 0; i < num_data_; ++i) {
         const double v = raw_vals[static_cast<size_t>(i)];
         if (!std::isfinite(v)) continue;
         const double w = (weights_ != nullptr) ? static_cast<double>(weights_[i]) : 1.0;
+        if (!(w > 0.0)) continue;
+        if (!has_pos) {
+          v_ref = v;
+          has_pos = true;
+        }
+        if (v < v_min) v_min = v;
+        if (v > v_max) v_max = v;
         w_fin += w;
-        sum_wx += w * v;
       }
-      if (!(w_fin > 0.0)) continue;
-      const double mean = sum_wx / w_fin;
+      const double v_scale = std::max<double>(1.0, std::max<double>(std::fabs(v_min), std::fabs(v_max)));
+      if (!has_pos || !(w_fin > 0.0) || !(v_max - v_min > 1e-12 * v_scale)) return false;
+
+      double sum_wdv = 0.0;
+      for (data_size_t i = 0; i < num_data_; ++i) {
+        const double v = raw_vals[static_cast<size_t>(i)];
+        if (!std::isfinite(v)) continue;
+        const double w = (weights_ != nullptr) ? static_cast<double>(weights_[i]) : 1.0;
+        if (!(w > 0.0)) continue;
+        sum_wdv += w * (v - v_ref);
+      }
+      const double mean = v_ref + sum_wdv / w_fin;
       double sum_wvar = 0.0;
       for (data_size_t i = 0; i < num_data_; ++i) {
         const double v = raw_vals[static_cast<size_t>(i)];
         if (!std::isfinite(v)) continue;
         const double w = (weights_ != nullptr) ? static_cast<double>(weights_[i]) : 1.0;
+        if (!(w > 0.0)) continue;
         const double d = v - mean;
         sum_wvar += w * d * d;
       }
       const double std_v = std::sqrt(std::max<double>(0.0, sum_wvar / total_weight_));
-      if (!(std_v > 1e-12) || !std::isfinite(std_v)) continue;
+      if (!(std_v > 1e-12 * v_scale) || !std::isfinite(std_v)) return false;
       const double inv_std = 1.0 / std_v;
       for (data_size_t i = 0; i < num_data_; ++i) {
         const double v = raw_vals[static_cast<size_t>(i)];
@@ -289,42 +316,107 @@ void FeatureNeutralizer::Init(const Dataset* train_data, const Config& config, b
         if (era_valid_[static_cast<size_t>(e)] == 0u) continue;
         const data_size_t beg = era_offsets_[static_cast<size_t>(e)];
         const data_size_t end = era_offsets_[static_cast<size_t>(e) + 1];
+        double v_min = std::numeric_limits<double>::infinity();
+        double v_max = -std::numeric_limits<double>::infinity();
+        double v_ref = 0.0;
         double w_fin = 0.0;
-        double sum_wx = 0.0;
+        bool has_pos = false;
         for (data_size_t p = beg; p < end; ++p) {
           const data_size_t row = era_rows_[static_cast<size_t>(p)];
           const double v = raw_vals[static_cast<size_t>(row)];
           if (!std::isfinite(v)) continue;
           const double w = (weights_ != nullptr) ? static_cast<double>(weights_[row]) : 1.0;
+          if (!(w > 0.0)) continue;
+          if (!has_pos) {
+            v_ref = v;
+            has_pos = true;
+          }
+          if (v < v_min) v_min = v;
+          if (v > v_max) v_max = v;
           w_fin += w;
-          sum_wx += w * v;
         }
-        if (!(w_fin > 0.0)) continue;
-        const double mean = sum_wx / w_fin;
+        const double v_scale = std::max<double>(1.0, std::max<double>(std::fabs(v_min), std::fabs(v_max)));
+        if (!has_pos || !(w_fin > 0.0) || !(v_max - v_min > 1e-12 * v_scale)) continue;
+
+        double sum_wdv = 0.0;
+        for (data_size_t p = beg; p < end; ++p) {
+          const data_size_t row = era_rows_[static_cast<size_t>(p)];
+          const double v = raw_vals[static_cast<size_t>(row)];
+          if (!std::isfinite(v)) continue;
+          const double w = (weights_ != nullptr) ? static_cast<double>(weights_[row]) : 1.0;
+          if (!(w > 0.0)) continue;
+          sum_wdv += w * (v - v_ref);
+        }
+        const double mean = v_ref + sum_wdv / w_fin;
         double sum_wvar = 0.0;
         for (data_size_t p = beg; p < end; ++p) {
           const data_size_t row = era_rows_[static_cast<size_t>(p)];
           const double v = raw_vals[static_cast<size_t>(row)];
           if (!std::isfinite(v)) continue;
           const double w = (weights_ != nullptr) ? static_cast<double>(weights_[row]) : 1.0;
+          if (!(w > 0.0)) continue;
           const double d = v - mean;
           sum_wvar += w * d * d;
         }
         const double std_v = std::sqrt(std::max<double>(0.0, sum_wvar / era_wsum_[static_cast<size_t>(e)]));
-        if (!(std_v > 1e-12) || !std::isfinite(std_v)) continue;
+        if (!(std_v > 1e-12 * v_scale) || !std::isfinite(std_v)) continue;
         const double inv_std = 1.0 / std_v;
         for (data_size_t p = beg; p < end; ++p) {
           const data_size_t row = era_rows_[static_cast<size_t>(p)];
           const double v = raw_vals[static_cast<size_t>(row)];
           tmp_col[static_cast<size_t>(p)] = std::isfinite(v) ? static_cast<float>((v - mean) * inv_std) : 0.0f;
         }
+        if (era_has_signal != nullptr) {
+          (*era_has_signal)[static_cast<size_t>(e)] = 1u;
+        }
         any_non_zero = true;
       }
     }
+    return any_non_zero;
+  };
 
-    if (any_non_zero) {
-      kept_cols.insert(kept_cols.end(), tmp_col.begin(), tmp_col.end());
-      ++kept_count;
+  std::vector<float> kept_cols;
+  std::vector<uint8_t> era_has_signal(static_cast<size_t>(per_era_ ? num_eras_ : 0), 0u);
+  int32_t kept_count = 0;
+
+  if (max_features_ > 0 && static_cast<int>(candidates.size()) > max_features_) {
+    // Filter out constant/zero-variance features first so max_features_ never wastes slots on unusable columns.
+    for (int f : candidates) {
+      if (!extract_raw(f)) continue;
+      if (standardize_current(nullptr)) {
+        usable_feats.push_back(f);
+      }
+    }
+    if (usable_feats.empty()) {
+      Log::Warning("FeatureNeutralizer: all selected numerical features had zero variance; neutralization skipped.");
+      return;
+    }
+    std::vector<int> selected;
+    if (static_cast<int>(usable_feats.size()) > max_features_) {
+      selected.reserve(static_cast<size_t>(max_features_));
+      for (int k = 0; k < max_features_; ++k) {
+        const size_t idx = (static_cast<size_t>(k) * usable_feats.size()) / static_cast<size_t>(max_features_);
+        selected.push_back(usable_feats[idx]);
+      }
+    } else {
+      selected = std::move(usable_feats);
+    }
+    kept_cols.reserve(selected.size() * static_cast<size_t>(num_data_));
+    for (int f : selected) {
+      if (!extract_raw(f)) continue;
+      if (standardize_current(per_era_ ? &era_has_signal : nullptr)) {
+        kept_cols.insert(kept_cols.end(), tmp_col.begin(), tmp_col.end());
+        ++kept_count;
+      }
+    }
+  } else {
+    kept_cols.reserve(candidates.size() * static_cast<size_t>(num_data_));
+    for (int f : candidates) {
+      if (!extract_raw(f)) continue;
+      if (standardize_current(per_era_ ? &era_has_signal : nullptr)) {
+        kept_cols.insert(kept_cols.end(), tmp_col.begin(), tmp_col.end());
+        ++kept_count;
+      }
     }
   }
 
@@ -337,17 +429,33 @@ void FeatureNeutralizer::Init(const Dataset* train_data, const Config& config, b
   x_hat_ = std::move(kept_cols);
 
   if (!per_era_) {
-    global_gamma_ = EstimateSpectralBound(x_hat_, num_data_, num_features_, 0, num_data_,
+    global_gamma_ = EstimateSpectralScale(x_hat_, num_data_, num_features_, 0, num_data_,
                                           nullptr, weights_, total_weight_);
     num_global_chunks_ = static_cast<int32_t>((static_cast<int64_t>(num_data_) + kChunkElems - 1) / kChunkElems);
   } else {
+    // Only eras with at least one varying feature receive exposure penalty gradients and Hessians.
+    int32_t active_eras = 0;
+    for (int32_t e = 0; e < num_eras_; ++e) {
+      if (era_has_signal[static_cast<size_t>(e)] == 0u) {
+        era_valid_[static_cast<size_t>(e)] = 0u;
+      } else if (era_valid_[static_cast<size_t>(e)] != 0u) {
+        ++active_eras;
+      }
+    }
+    if (active_eras < 1) {
+      x_hat_.clear();
+      num_features_ = 0;
+      Log::Warning("FeatureNeutralizer: no era had non-zero feature variance; neutralization skipped.");
+      return;
+    }
+
     era_gamma_.assign(static_cast<size_t>(num_eras_), 1.0);
     era_block_offsets_.assign(static_cast<size_t>(num_eras_) + 1, 0);
     for (int32_t e = 0; e < num_eras_; ++e) {
       const data_size_t beg = era_offsets_[static_cast<size_t>(e)];
       const data_size_t end = era_offsets_[static_cast<size_t>(e) + 1];
       if (era_valid_[static_cast<size_t>(e)] != 0u) {
-        era_gamma_[static_cast<size_t>(e)] = EstimateSpectralBound(
+        era_gamma_[static_cast<size_t>(e)] = EstimateSpectralScale(
             x_hat_, num_data_, num_features_, beg, end,
             era_rows_.data(), weights_, era_wsum_[static_cast<size_t>(e)]);
       }
@@ -381,12 +489,19 @@ void FeatureNeutralizer::ApplyCPU(const double* scores, score_t* gradients, scor
   (void)n_threads;
 
   if (!per_era_) {
-    // Pass 1: weighted score mean (improves numerical stability with large score offsets).
+    // Pass 1: weighted score mean (deterministic ordered reduction when deterministic_ is true).
     double sum_ws = 0.0;
-    #pragma omp parallel for schedule(static) num_threads(n_threads) reduction(+:sum_ws)
-    for (data_size_t i = 0; i < num_data_; ++i) {
-      const double w = (weights_ != nullptr) ? static_cast<double>(weights_[i]) : 1.0;
-      sum_ws += w * scores[i];
+    if (deterministic_) {
+      for (data_size_t i = 0; i < num_data_; ++i) {
+        const double w = (weights_ != nullptr) ? static_cast<double>(weights_[i]) : 1.0;
+        sum_ws += w * scores[i];
+      }
+    } else {
+      #pragma omp parallel for schedule(static) num_threads(n_threads) reduction(+:sum_ws)
+      for (data_size_t i = 0; i < num_data_; ++i) {
+        const double w = (weights_ != nullptr) ? static_cast<double>(weights_[i]) : 1.0;
+        sum_ws += w * scores[i];
+      }
     }
     const double sm = sum_ws / total_weight_;
 
@@ -404,7 +519,7 @@ void FeatureNeutralizer::ApplyCPU(const double* scores, score_t* gradients, scor
       alpha[static_cast<size_t>(j)] = scale * dot;
     }
 
-    // Pass 3: add penalty gradient and majorizer Hessian to every row.
+    // Pass 3: add penalty gradient and LR-damped curvature to every row.
     #pragma omp parallel for schedule(static) num_threads(n_threads)
     for (data_size_t i = 0; i < num_data_; ++i) {
       const double w = (weights_ != nullptr) ? static_cast<double>(weights_[i]) : 1.0;

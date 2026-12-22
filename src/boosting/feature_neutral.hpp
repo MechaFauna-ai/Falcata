@@ -26,17 +26,18 @@ namespace Falcata {
  *   Omega_fn(s) = (lambda / (2 * gamma)) * W * sum_{j=1}^{P_fn} c_j(s)^2
  * where x_hat_j are standardized numerical features (zero weighted mean, unit weighted
  * variance, NaNs imputed to 0), c_j(s) = (1/W) * sum_i w_i * (s_i - s_bar) * x_hat_{ji}
- * is the weighted linear exposure of predictions s to feature j, and gamma >= lambda_max(G)
- * is the spectral upper bound of the feature correlation matrix G = (1/W) X_hat D_w X_hat^T.
+ * is the weighted linear exposure of predictions s to feature j, and gamma >= 1.0 is a
+ * power-iteration spectral normalization estimate of G = (1/W) X_hat D_w X_hat^T (making
+ * the penalty scale approximately invariant to feature count and collinearity).
  *
- * Because the exposure operator satisfies 0 <= T <= I for every feature count and collinearity
- * structure, adding:
+ * Per boosting round, adds exact penalty gradients:
  *   g_i += (lambda / gamma) * w_i * sum_j c_j(s) * x_hat_{ji}
- *   h_i += lambda * w_i
- * is an unconditionally stable quadratic majorizer that shrinks linear feature exposure by
- * 1 / (1 + lambda) while leaving nonlinear and interaction signal orthogonal to linear
- * features untouched. In per-era mode (feature_neutral_per_era=true), standardization,
- * spectral normalization, and exposure projection are performed independently within each era.
+ * and learning-rate-damped diagonal curvature:
+ *   h_i += min(1.0, 1.5 * max(0.01, lr)) * lambda * w_i
+ * which preserves the exact regularized stationary point s* = (I + lambda * T)^{-1} y
+ * (shrinking exposure along principal linear feature directions by ~1/(1+lambda) while
+ * leaving orthogonal nonlinear/interaction signal intact) without severely slowing
+ * convergence on nonlinear components at small learning rates.
  */
 class FeatureNeutralizer {
  public:
@@ -60,7 +61,18 @@ class FeatureNeutralizer {
   double hess_lambda() const { return hess_lambda_; }
   int max_features() const { return max_features_; }
   int32_t num_selected_features() const { return num_features_; }
+  bool built_for_cuda() const { return built_for_cuda_; }
   bool cuda_ready() const { return cuda_ready_; }
+  const Dataset* dataset_ptr() const { return dataset_ptr_; }
+  uint64_t field_version() const { return field_version_; }
+
+  bool Matches(const Dataset* ds, const Config& cfg, bool use_cuda) const {
+    return ds != nullptr && dataset_ptr_ == ds && field_version_ == ds->field_version() &&
+           per_era_ == cfg.feature_neutral_per_era &&
+           max_features_ == cfg.feature_neutral_max_features &&
+           built_for_cuda_ == use_cuda &&
+           deterministic_ == cfg.deterministic;
+  }
 
   void SetLambda(double lambda, double learning_rate) {
     lambda_ = lambda;
@@ -75,11 +87,15 @@ class FeatureNeutralizer {
 
   bool active_ = false;
   bool per_era_ = false;
+  bool built_for_cuda_ = false;
   bool cuda_ready_ = false;
+  bool deterministic_ = false;
   double lambda_ = 0.0;
   double hess_lambda_ = 0.0;
   int max_features_ = 0;
 
+  const Dataset* dataset_ptr_ = nullptr;
+  uint64_t field_version_ = 0;
   data_size_t num_data_ = 0;
   int32_t num_features_ = 0;
   const label_t* weights_ = nullptr;
@@ -89,6 +105,7 @@ class FeatureNeutralizer {
   // Feature-major standardized matrix [num_features_, num_data_]:
   // - global mode: indexed as x_hat_[j * num_data_ + row]
   // - per-era mode: indexed as x_hat_[j * num_data_ + pos] where row = era_rows_[pos]
+  // Released on host after UploadToCUDA() to avoid doubling memory footprint on GPU training.
   std::vector<float> x_hat_;
 
   // Per-era structures (populated only when per_era_ == true)

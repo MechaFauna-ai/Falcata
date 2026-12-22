@@ -40,9 +40,10 @@ def _per_era_corr_and_sharpe(preds, y, eras):
         m = eras == e
         pe = preds[m]
         ye = y[m]
-        if np.std(pe) > 1e-12 and np.std(ye) > 1e-12:
-            corrs.append(float(np.corrcoef(pe, ye)[0, 1]))
-    mean_c = float(np.mean(corrs))
+        if np.std(ye) <= 1e-12:
+            continue
+        corrs.append(float(np.corrcoef(pe, ye)[0, 1]) if np.std(pe) > 1e-12 else 0.0)
+    mean_c = float(np.mean(corrs)) if corrs else 0.0
     sharpe = float(mean_c / np.std(corrs, ddof=1)) if len(corrs) >= 2 and np.std(corrs, ddof=1) > 1e-12 else 0.0
     return mean_c, sharpe, corrs
 
@@ -119,12 +120,12 @@ def test_feature_neutral_boosting_reduces_exposure(device, per_era):
         "deterministic": True,
         "num_threads": 4,
     }
-    bst_base = flc.train(base_params, dtrain, num_boost_round=40)
+    bst_base = flc.train(base_params, dtrain, num_boost_round=50)
     preds_base = bst_base.predict(X[:split])
     exp_base = _max_feature_exposure(preds_base, X[:split])
 
     fn_params = dict(base_params, feature_neutral_lambda=5.0, feature_neutral_per_era=per_era)
-    bst_fn = flc.train(fn_params, flc.Dataset(X[:split], label=y[:split], era=eras[:split]), num_boost_round=60)
+    bst_fn = flc.train(fn_params, flc.Dataset(X[:split], label=y[:split], era=eras[:split]), num_boost_round=50)
     preds_fn = bst_fn.predict(X[:split])
     exp_fn = _max_feature_exposure(preds_fn, X[:split])
 
@@ -168,7 +169,10 @@ def test_era_sharpe_combined_with_feature_neutral_and_era_splitting(device):
 @pytest.mark.skipif(not CUDA_ENABLED, reason="CUDA parity test requires TASK=cuda")
 @pytest.mark.parametrize("objective", ["era_corr", "era_sharpe"])
 @pytest.mark.parametrize("fn_lambda", [0.0, 1.0])
-def test_cpu_cuda_parity_era_objectives_and_feature_neutral(objective, fn_lambda):
+@pytest.mark.parametrize("per_era", [False, True])
+def test_cpu_cuda_parity_era_objectives_and_feature_neutral(objective, fn_lambda, per_era):
+    if fn_lambda == 0.0 and per_era:
+        pytest.skip("redundant when fn_lambda == 0")
     X, y, eras = _make_numerai_like_panel(n_eras=8, rows_per_era=180, n_features=8, seed=101)
     dtrain_cpu = flc.Dataset(X, label=y, era=eras)
     dtrain_gpu = flc.Dataset(X, label=y, era=eras)
@@ -177,7 +181,7 @@ def test_cpu_cuda_parity_era_objectives_and_feature_neutral(objective, fn_lambda
         "objective": objective,
         "metric": ["era_corr", "era_sharpe"],
         "feature_neutral_lambda": fn_lambda,
-        "feature_neutral_per_era": fn_lambda > 0.0,
+        "feature_neutral_per_era": per_era,
         "learning_rate": 0.08,
         "num_leaves": 15,
         "min_data_in_leaf": 10,
@@ -196,10 +200,189 @@ def test_cpu_cuda_parity_era_objectives_and_feature_neutral(objective, fn_lambda
     assert np.max(np.abs(p_cpu - p_gpu)) < 1e-3
 
 
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("metric_name", ["era_corr", "era_sharpe"])
+def test_early_stopping_maximizes_era_metrics(device, metric_name):
+    rng = np.random.default_rng(77)
+    n_eras, rpe = 8, 150
+    X = rng.standard_normal((n_eras * rpe, 6))
+    eras = np.repeat(np.arange(n_eras, dtype=np.int32), rpe)
+    y = 0.8 * X[:, 0] + 0.6 * np.tanh(X[:, 1] * X[:, 2]) + 0.3 * rng.standard_normal(n_eras * rpe)
+    sp = 5 * rpe
+    dtr = flc.Dataset(X[:sp], label=y[:sp], era=eras[:sp])
+    dva = flc.Dataset(X[sp:], label=y[sp:], era=eras[sp:], reference=dtr)
+
+    evals = {}
+    bst = flc.train(
+        {
+            "objective": "era_corr",
+            "metric": metric_name,
+            "device_type": device,
+            "learning_rate": 0.03,
+            "num_leaves": 7,
+            "verbosity": -1,
+            "seed": 7,
+            "num_threads": 4,
+        },
+        dtr,
+        num_boost_round=30,
+        valid_sets=[dva],
+        valid_names=["val"],
+        callbacks=[flc.early_stopping(8, verbose=False), flc.record_evaluation(evals)],
+        keep_training_booster=True,
+    )
+    hist = evals["val"][metric_name]
+    assert bst.eval_valid()[0][3] is True
+    assert bst.best_iteration >= 3
+    assert hist[bst.best_iteration - 1] == pytest.approx(max(hist), abs=1e-12)
+
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_lifecycle_reset_parameter_rollback_mutation_dart_nesterov_and_saveload(device):
+    X, y, eras = _make_numerai_like_panel(n_eras=6, rows_per_era=120, n_features=6, seed=31)
+    dtr = flc.Dataset(X, label=y, era=eras, free_raw_data=False)
+
+    # 1. reset_parameter updates era_corr_eps in serialized objective + LR schedule works cleanly
+    bst = flc.Booster(
+        {
+            "objective": "era_corr",
+            "era_corr_eps": 0.01,
+            "feature_neutral_lambda": 1.0,
+            "device_type": device,
+            "learning_rate": 0.1,
+            "num_leaves": 7,
+            "verbosity": -1,
+            "num_threads": 4,
+        },
+        dtr,
+    )
+    bst.update()
+    bst.reset_parameter({"era_corr_eps": 0.25, "learning_rate": 0.05})
+    bst.update()
+    model_str = bst.model_to_string()
+    assert "corr_eps:0.25" in model_str
+
+    # 2. Disabling neutralization cleanly resets without stale Hessians
+    bst.reset_parameter({"feature_neutral_lambda": 0.0})
+    bst.update()
+    preds_before = bst.predict(X)
+    assert np.all(np.isfinite(preds_before))
+
+    # 3. Loaded model save/load round-trip AND reset_parameter on loaded model must not crash
+    loaded = flc.Booster(model_str=bst.model_to_string())
+    loaded.reset_parameter({"num_threads": 2})
+    np.testing.assert_allclose(loaded.predict(X), preds_before, rtol=1e-6, atol=1e-6)
+
+    # 4. Failed reset_parameter rollback (enable feature_neutral_per_era=True on dataset without eras)
+    d_no_era = flc.Dataset(X, label=y, free_raw_data=False)
+    bst_reg = flc.Booster(
+        {
+            "objective": "regression",
+            "feature_neutral_lambda": 1.0,
+            "device_type": device,
+            "learning_rate": 0.1,
+            "num_leaves": 7,
+            "verbosity": -1,
+            "num_threads": 4,
+        },
+        d_no_era,
+    )
+    bst_reg.update()
+    with pytest.raises(flc.basic.FalcataError, match="era"):
+        bst_reg.reset_parameter({"learning_rate": 0.5, "feature_neutral_per_era": True})
+    mstr = bst_reg.model_to_string()
+    assert "[learning_rate: 0.1]" in mstr
+    assert "[feature_neutral_per_era: 0]" in mstr
+    bst_reg.update()
+
+    # 5. Failed reset_training_data rollback (replace with dataset missing eras)
+    d_era = flc.Dataset(X, label=y, era=eras, free_raw_data=False)
+    bst_pe = flc.Booster(
+        {
+            "objective": "regression",
+            "feature_neutral_lambda": 1.0,
+            "feature_neutral_per_era": True,
+            "device_type": device,
+            "learning_rate": 0.1,
+            "num_leaves": 7,
+            "verbosity": -1,
+            "num_threads": 4,
+        },
+        d_era,
+    )
+    bst_pe.update()
+    eval_before = bst_pe.eval_train()[0][2]
+    d_bad = flc.Dataset(X, label=y + 1000.0, reference=d_era, free_raw_data=False)
+    with pytest.raises(flc.basic.FalcataError, match="era"):
+        bst_pe.update(train_set=d_bad)
+    assert bst_pe.eval_train()[0][2] == pytest.approx(eval_before, rel=1e-9, abs=1e-9)
+
+    # 6. In-place Dataset weight mutation refreshes neutralizer
+    rng = np.random.default_rng(55)
+    w = rng.uniform(0.2, 3.0, size=len(y)).astype(np.float32)
+    d_mut = flc.Dataset(X, label=y, era=eras, free_raw_data=False)
+    d_init = flc.Dataset(X, label=y, weight=w, era=eras, free_raw_data=False)
+    p_mut = {
+        "objective": "regression",
+        "feature_neutral_lambda": 2.0,
+        "device_type": device,
+        "quant_mode": "none",
+        "learning_rate": 0.1,
+        "num_leaves": 7,
+        "deterministic": True,
+        "verbosity": -1,
+        "num_threads": 4,
+    }
+    b_mut = flc.Booster(p_mut, d_mut)
+    d_mut.set_weight(w)
+    b_init = flc.Booster(p_mut, d_init)
+    for _ in range(5):
+        b_mut.update()
+        b_init.update()
+    np.testing.assert_allclose(b_mut.predict(X), b_init.predict(X), rtol=1e-5, atol=1e-5)
+
+    # 7. DART and Nesterov AGB compose cleanly
+    for extra in [{"boosting": "dart", "drop_rate": 0.2}, {"nesterov": True}]:
+        b_extra = flc.train(
+            {
+                "objective": "era_sharpe",
+                "feature_neutral_lambda": 1.0,
+                "device_type": device,
+                "learning_rate": 0.08,
+                "num_leaves": 7,
+                "verbosity": -1,
+                "seed": 9,
+                "num_threads": 4,
+                **extra,
+            },
+            flc.Dataset(X, label=y, era=eras),
+            num_boost_round=8,
+        )
+        assert np.all(np.isfinite(b_extra.predict(X)))
+
+
+def test_batched_cv_falls_back_cleanly_with_feature_neutral():
+    X, y, eras = _make_numerai_like_panel(n_eras=6, rows_per_era=100, n_features=6, seed=91)
+    dtr = flc.Dataset(X, label=y, era=eras)
+    params = {
+        "objective": "regression",
+        "feature_neutral_lambda": 2.0,
+        "device_type": "cuda" if CUDA_ENABLED else "cpu",
+        "learning_rate": 0.1,
+        "num_leaves": 7,
+        "verbosity": -1,
+        "num_threads": 4,
+    }
+    res = flc.cv(params, dtr, num_boost_round=5, nfold=3, stratified=False, batched="auto")
+    assert len(res["valid l2-mean"]) == 5
+    assert np.all(np.isfinite(res["valid l2-mean"]))
+
+
 def test_validation_errors():
     rng = np.random.default_rng(0)
     X = rng.standard_normal((200, 5))
     y = rng.standard_normal(200)
+    eras = np.repeat([0, 1], 100).astype(np.int32)
     dtrain_no_era = flc.Dataset(X, label=y)
     with pytest.raises(flc.basic.FalcataError, match="era"):
         flc.train({"objective": "era_corr", "verbosity": -1}, dtrain_no_era, num_boost_round=2)
@@ -222,10 +405,72 @@ def test_validation_errors():
         flc.train({"objective": "era_sharpe", "verbosity": -1}, dtrain_one_era, num_boost_round=2)
 
     # Invalid multi-class combo
-    dtrain_mc = flc.Dataset(X, label=rng.integers(0, 3, size=200), era=np.repeat([0, 1], 100).astype(np.int32))
+    dtrain_mc = flc.Dataset(X, label=rng.integers(0, 3, size=200), era=eras)
     with pytest.raises(flc.basic.FalcataError, match="single-output"):
         flc.train(
             {"objective": "multiclass", "num_class": 3, "feature_neutral_lambda": 1.0, "verbosity": -1},
             dtrain_mc,
             num_boost_round=2,
         )
+
+    # NaN labels and NaN weights must be rejected
+    y_nan = y.copy()
+    y_nan[5] = np.nan
+    with pytest.raises(flc.basic.FalcataError, match="finite labels"):
+        flc.train({"objective": "era_corr", "verbosity": -1}, flc.Dataset(X, label=y_nan, era=eras), num_boost_round=2)
+
+    w_nan = np.ones(200, dtype=np.float32)
+    w_nan[3] = np.nan
+    with pytest.raises(flc.basic.FalcataError, match="finite sample weights"):
+        flc.train(
+            {"objective": "regression", "feature_neutral_lambda": 1.0, "verbosity": -1},
+            flc.Dataset(X, label=y, weight=w_nan, era=eras),
+            num_boost_round=2,
+        )
+
+    # Constant large weighted targets (1e8) must be rejected as degenerate
+    w_nonunif = rng.uniform(0.3, 2.7, size=200).astype(np.float32)
+    y_const_big = np.full(200, 1e8, dtype=np.float64)
+    with pytest.raises(flc.basic.FalcataError, match="at least 1 valid era"):
+        flc.train(
+            {"objective": "era_corr", "verbosity": -1},
+            flc.Dataset(X, label=y_const_big, weight=w_nonunif, era=eras),
+            num_boost_round=2,
+        )
+
+    # Extreme eps bounds
+    with pytest.raises(flc.basic.FalcataError, match="era_corr_eps"):
+        flc.train(
+            {"objective": "era_corr", "era_corr_eps": 1e-200, "verbosity": -1},
+            flc.Dataset(X, label=y, era=eras),
+            num_boost_round=2,
+        )
+
+    # feature_neutral_max_features=1 skips an era-constant column and neutralizes the varying column
+    X_era_const = np.column_stack([eras.astype(np.float64), X[:, 0]])
+    y_lin = X[:, 0] + 0.1 * rng.standard_normal(200)
+    b0 = flc.train(
+        {
+            "objective": "regression",
+            "feature_neutral_lambda": 0.0,
+            "verbosity": -1,
+            "num_leaves": 5,
+            "enable_bundle": False,
+        },
+        flc.Dataset(X_era_const, label=y_lin, era=eras),
+        num_boost_round=10,
+    )
+    b1 = flc.train(
+        {
+            "objective": "regression",
+            "feature_neutral_lambda": 5.0,
+            "feature_neutral_per_era": True,
+            "feature_neutral_max_features": 1,
+            "verbosity": -1,
+            "num_leaves": 5,
+            "enable_bundle": False,
+        },
+        flc.Dataset(X_era_const, label=y_lin, era=eras),
+        num_boost_round=10,
+    )
+    assert np.std(b1.predict(X_era_const)) < 0.7 * np.std(b0.predict(X_era_const))

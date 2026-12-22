@@ -1612,59 +1612,46 @@ void Config::CheckParamConflict(const std::unordered_map<std::string, std::strin
       }
     }
   }
-  if (!std::isfinite(era_corr_eps) || era_corr_eps <= 0.0) {
-    Log::Fatal("era_corr_eps must be finite and > 0 (got %g).", era_corr_eps);
+  if (!std::isfinite(era_corr_eps) || era_corr_eps < 1e-12 || era_corr_eps > 1e6) {
+    Log::Fatal("era_corr_eps must be finite and in [1e-12, 1e6] (got %g).", era_corr_eps);
   }
-  if (!std::isfinite(era_sharpe_eps) || era_sharpe_eps <= 0.0) {
-    Log::Fatal("era_sharpe_eps must be finite and > 0 (got %g).", era_sharpe_eps);
+  if (!std::isfinite(era_sharpe_eps) || era_sharpe_eps < 1e-12 || era_sharpe_eps > 1e6) {
+    Log::Fatal("era_sharpe_eps must be finite and in [1e-12, 1e6] (got %g).", era_sharpe_eps);
   }
-  if (!std::isfinite(era_sharpe_min_weight) || era_sharpe_min_weight < 0.0) {
-    Log::Fatal("era_sharpe_min_weight must be finite and >= 0 (got %g).", era_sharpe_min_weight);
+  if (!std::isfinite(era_sharpe_min_weight) || era_sharpe_min_weight < 0.0 || era_sharpe_min_weight > 1e6) {
+    Log::Fatal("era_sharpe_min_weight must be finite and in [0, 1e6] (got %g).", era_sharpe_min_weight);
   }
-  if (objective == std::string("era_corr") || objective == std::string("era_sharpe")) {
+  auto check_single_node_scalar_gbdt_or_dart = [&](const char* feat_name) {
     if (boosting != std::string("gbdt") && boosting != std::string("dart")) {
-      Log::Fatal("objective=%s is only supported with boosting=gbdt or dart (got boosting=%s).",
-                 objective.c_str(), boosting.c_str());
+      Log::Fatal("%s is only supported with boosting=gbdt or dart (got boosting=%s).",
+                 feat_name, boosting.c_str());
     }
     if (num_gpu > 1 || num_machines > 1) {
-      Log::Fatal("objective=%s currently requires single-machine single-GPU or CPU training.",
-                 objective.c_str());
+      Log::Fatal("%s currently requires single-machine single-GPU or CPU training.", feat_name);
     }
     if (trees_per_gradient > 1) {
-      Log::Fatal("objective=%s is not supported with trees_per_gradient > 1 (got %d).",
-                 objective.c_str(), trees_per_gradient);
+      Log::Fatal("%s is not supported with trees_per_gradient > 1 (got %d).",
+                 feat_name, trees_per_gradient);
     }
     if (tree_mode == std::string("vector_leaf")) {
-      Log::Fatal("objective=%s is not supported with tree_mode=vector_leaf.", objective.c_str());
+      Log::Fatal("%s is not supported with tree_mode=vector_leaf.", feat_name);
     }
     if (bagging_by_query) {
-      Log::Fatal("objective=%s cannot be combined with bagging_by_query=true.", objective.c_str());
+      Log::Fatal("%s cannot be combined with bagging_by_query=true.", feat_name);
     }
+  };
+  if (objective == std::string("era_corr") || objective == std::string("era_sharpe")) {
+    const std::string label = std::string("objective=") + objective;
+    check_single_node_scalar_gbdt_or_dart(label.c_str());
   }
-  if (!std::isfinite(feature_neutral_lambda) || feature_neutral_lambda < 0.0) {
-    Log::Fatal("feature_neutral_lambda must be finite and >= 0 (got %g).", feature_neutral_lambda);
+  if (!std::isfinite(feature_neutral_lambda) || feature_neutral_lambda < 0.0 || feature_neutral_lambda > 1e6) {
+    Log::Fatal("feature_neutral_lambda must be finite and in [0, 1e6] (got %g).", feature_neutral_lambda);
   }
   if (feature_neutral_max_features < 0) {
     Log::Fatal("feature_neutral_max_features must be >= 0 (got %d).", feature_neutral_max_features);
   }
   if (feature_neutral_lambda > 0.0) {
-    if (boosting != std::string("gbdt") && boosting != std::string("dart")) {
-      Log::Fatal("feature_neutral_lambda > 0 is only supported with boosting=gbdt or dart (got boosting=%s).",
-                 boosting.c_str());
-    }
-    if (num_gpu > 1 || num_machines > 1) {
-      Log::Fatal("feature_neutral_lambda > 0 currently requires single-machine single-GPU or CPU training.");
-    }
-    if (trees_per_gradient > 1) {
-      Log::Fatal("feature_neutral_lambda > 0 is not supported with trees_per_gradient > 1 (got %d).",
-                 trees_per_gradient);
-    }
-    if (tree_mode == std::string("vector_leaf")) {
-      Log::Fatal("feature_neutral_lambda > 0 is not supported with tree_mode=vector_leaf.");
-    }
-    if (bagging_by_query) {
-      Log::Fatal("feature_neutral_lambda > 0 cannot be combined with bagging_by_query=true.");
-    }
+    check_single_node_scalar_gbdt_or_dart("feature_neutral_lambda > 0");
     if (num_class > 1 || objective == std::string("multiclass") || objective == std::string("multiclassova") ||
         objective == std::string("multi_label") || objective == std::string("multi_regression") ||
         objective == std::string("multi_quantile") || objective == std::string("rmse_with_uncertainty") ||

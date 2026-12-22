@@ -313,10 +313,13 @@ void GBDT::Init(const Config* config, const Dataset* train_data, const Objective
   }
 
   data_sample_strategy_.reset(SampleStrategy::CreateSampleStrategy(config_.get(), train_data_, objective_function_, num_tree_per_iteration_));
-  is_constant_hessian_ = GetIsConstHessian(objective_function);
-
   boosting_on_gpu_ = objective_function_ != nullptr && objective_function_->IsCUDAObjective() &&
                      (!data_sample_strategy_->IsHessianChange() || data_sample_strategy_->SupportsCUDABagging());
+
+  // Build feature neutralizer BEFORE querying GetIsConstHessian so an inactive neutralizer
+  // (e.g. categorical-only dataset) does not disable constant-Hessian optimizations.
+  feature_neutralizer_ = PrepareFeatureNeutralizer(train_data_, *config_, boosting_on_gpu_);
+  is_constant_hessian_ = GetIsConstHessian(objective_function);
 
   tree_learner_ = std::unique_ptr<TreeLearner>(TreeLearner::CreateTreeLearner(config_->tree_learner, config_->device_type,
                                                                               config_.get(), boosting_on_gpu_));
@@ -374,7 +377,16 @@ void GBDT::Init(const Config* config, const Dataset* train_data, const Objective
     linear_tree_ = true;
   }
   ResetNesterovState();
-  RefreshFeatureNeutralizer();
+}
+
+std::unique_ptr<FeatureNeutralizer> GBDT::PrepareFeatureNeutralizer(
+    const Dataset* ds, const Config& cfg, bool use_cuda) const {
+  if (ds == nullptr || !(cfg.feature_neutral_lambda > 0.0)) {
+    return nullptr;
+  }
+  std::unique_ptr<FeatureNeutralizer> fn(new FeatureNeutralizer());
+  fn->Init(ds, cfg, use_cuda);
+  return fn;
 }
 
 void GBDT::RefreshFeatureNeutralizer() {
@@ -383,11 +395,9 @@ void GBDT::RefreshFeatureNeutralizer() {
     return;
   }
   if (feature_neutralizer_ == nullptr ||
-      feature_neutralizer_->per_era() != config_->feature_neutral_per_era ||
-      feature_neutralizer_->max_features() != config_->feature_neutral_max_features ||
-      feature_neutralizer_->cuda_ready() != boosting_on_gpu_) {
-    feature_neutralizer_.reset(new FeatureNeutralizer());
-    feature_neutralizer_->Init(train_data_, *config_, boosting_on_gpu_);
+      !feature_neutralizer_->Matches(train_data_, *config_, boosting_on_gpu_)) {
+    auto new_fn = PrepareFeatureNeutralizer(train_data_, *config_, boosting_on_gpu_);
+    feature_neutralizer_ = std::move(new_fn);
   } else {
     feature_neutralizer_->SetLambda(config_->feature_neutral_lambda, config_->learning_rate);
   }
@@ -601,9 +611,22 @@ void GBDT::Boosting() {
   if (objective_function_ == nullptr) {
     Log::Fatal("No objective function provided");
   }
+  // Guard against in-place Dataset metadata mutation (weights / eras changed between rounds).
+  if (config_ != nullptr && config_->feature_neutral_lambda > 0.0 && train_data_ != nullptr &&
+      (feature_neutralizer_ == nullptr ||
+       !feature_neutralizer_->Matches(train_data_, *config_, boosting_on_gpu_))) {
+    RefreshFeatureNeutralizer();
+    const bool new_const_hess = GetIsConstHessian(objective_function_);
+    if (new_const_hess != is_constant_hessian_) {
+      is_constant_hessian_ = new_const_hess;
+      if (tree_learner_ != nullptr) {
+        tree_learner_->ResetIsConstantHessian(is_constant_hessian_);
+      }
+    }
+  }
   if ((data_sample_strategy_ != nullptr &&
        (data_sample_strategy_->RowMultHasGt1() || data_sample_strategy_->IsHessianChange())) ||
-      (config_ != nullptr && config_->feature_neutral_lambda > 0.0)) {
+      IsFeatureNeutralActive()) {
     objective_function_->InvalidateConstHessCache();
   }
   // objective function will calculate gradients and hessians
@@ -621,8 +644,7 @@ void GBDT::Boosting() {
     objective_function_->
       GetGradients(score_for_grad, gradients_pointer_, hessians_pointer_);
   }
-  if (config_ != nullptr && config_->feature_neutral_lambda > 0.0 &&
-      feature_neutralizer_ != nullptr && feature_neutralizer_->active()) {
+  if (IsFeatureNeutralActive()) {
     #ifdef USE_CUDA
     if (boosting_on_gpu_) {
       feature_neutralizer_->ApplyCUDA(score_for_grad, gradients_pointer_, hessians_pointer_);
@@ -632,6 +654,9 @@ void GBDT::Boosting() {
     #ifdef USE_CUDA
     }
     #endif  // USE_CUDA
+    // Neutralization mutates hessians_pointer_ in place; invalidate any objective const-hessian
+    // cache immediately so disabling neutralization on a later ResetConfig cannot reuse modified values.
+    objective_function_->InvalidateConstHessCache();
   }
 }
 
@@ -759,6 +784,9 @@ void GBDT::SetFeatureViews(const std::vector<const Dataset*>& views) {
       data_sample_strategy_->SetDisableSubsetBagging(false);
     }
     return;
+  }
+  if (config_ != nullptr && config_->feature_neutral_lambda > 0.0) {
+    Log::Fatal("Rotating feature_views cannot be combined with feature_neutral_lambda > 0.");
   }
   if (train_data_ == nullptr || config_ == nullptr || tree_learner_ == nullptr) {
     Log::Fatal("Cannot set feature views on a Booster without training data");
@@ -1802,7 +1830,7 @@ bool GBDT::TrainOneIter(const score_t* gradients, const score_t* hessians) {
         if (!data_sample_strategy_->HasRowMult() &&
             !data_sample_strategy_->IsHessianChange() &&
             !config_->langevin &&
-            !(config_->feature_neutral_lambda > 0.0) &&
+            !IsFeatureNeutralActive() &&
             objective_function_->GetPrecomputedGradMinMax(cur_tree_id, &mm) &&
             mm.for_gradients == grad && mm.for_hessians == hess && mm.num_data == num_data_) {
           tree_learner_->SetPrecomputedGradMinMax(
@@ -2319,7 +2347,7 @@ bool GBDT::VectorTrainOneIter() {
       ObjectiveFunction::CUDAPrecomputedGradMinMax mm0;
       const bool has_plane0 =
           !config_->langevin &&
-          !(config_->feature_neutral_lambda > 0.0) &&
+          !IsFeatureNeutralActive() &&
           leaf_value_dim_ <= 16 &&
           objective_function_->GetPrecomputedGradMinMax(0, &mm0) &&
           mm0.for_gradients == gradients &&
@@ -3021,6 +3049,10 @@ void GBDT::ResetTrainingData(const Dataset* train_data, const ObjectiveFunction*
       Log::Fatal("Cannot switch to renewed-leaf objective '%s' while pgbm_leaf_variance=true.",
                  objective_function->GetName());
     }
+    if (config_ != nullptr && config_->feature_neutral_lambda > 0.0 && objective_function->IsRenewTreeOutput()) {
+      Log::Fatal("Cannot switch to renewed-leaf objective '%s' while feature_neutral_lambda > 0.",
+                 objective_function->GetName());
+    }
     if (train_data == train_data_ && config_ != nullptr && config_->pgbm_leaf_variance &&
         data_sample_strategy_ != nullptr && data_sample_strategy_->HasRowMult()) {
       Log::Fatal("Cannot use pgbm_leaf_variance=true while row_mult is active; clear row_mult first");
@@ -3050,11 +3082,36 @@ void GBDT::ResetTrainingData(const Dataset* train_data, const ObjectiveFunction*
       }
     }
   }
+  // Validate and build replacement FeatureNeutralizer BEFORE committing any training-state
+  // changes so a failure (e.g. missing eras or invalid weights on train_data) leaves GBDT intact.
+  #ifdef USE_CUDA
+  const bool next_boosting_on_gpu =
+      objective_function != nullptr && objective_function->IsCUDAObjective() &&
+      (!data_sample_strategy_->IsHessianChange() || data_sample_strategy_->SupportsCUDABagging());
+  #else
+  const bool next_boosting_on_gpu = false;
+  #endif  // USE_CUDA
+  bool reuse_fn = false;
+  std::unique_ptr<FeatureNeutralizer> new_fn;
+  if (config_ != nullptr && config_->feature_neutral_lambda > 0.0) {
+    if (feature_neutralizer_ != nullptr &&
+        feature_neutralizer_->Matches(train_data, *config_, next_boosting_on_gpu)) {
+      reuse_fn = true;
+    } else {
+      new_fn = PrepareFeatureNeutralizer(train_data, *config_, next_boosting_on_gpu);
+    }
+  }
+
   const std::string old_obj_str = (objective_function_ != nullptr) ? objective_function_->ToString() : std::string();
   const std::string new_obj_str = (objective_function != nullptr) ? objective_function->ToString() : std::string();
   const bool train_data_changed = (train_data != train_data_);
   const bool objective_spec_changed = (old_obj_str != new_obj_str);
   objective_function_ = objective_function;
+  if (!reuse_fn) {
+    feature_neutralizer_ = std::move(new_fn);
+  } else if (feature_neutralizer_ != nullptr) {
+    feature_neutralizer_->SetLambda(config_->feature_neutral_lambda, config_->learning_rate);
+  }
   data_sample_strategy_->UpdateObjectiveFunction(objective_function);
   if (train_data != train_data_) {
     data_sample_strategy_->ClearRowMult();
@@ -3154,10 +3211,6 @@ void GBDT::ResetTrainingData(const Dataset* train_data, const ObjectiveFunction*
   if (nesterov_initialized_ && (train_data_changed || objective_spec_changed)) {
     ResetNesterovState();
   }
-  if (train_data_changed) {
-    feature_neutralizer_.reset();
-  }
-  RefreshFeatureNeutralizer();
 }
 
 #ifdef USE_CUDA
@@ -3224,6 +3277,28 @@ void GBDT::ResetConfig(const Config* config) {
   if (new_config->feature_neutral_lambda > 0.0 &&
       data_sample_strategy_ != nullptr && data_sample_strategy_->HasRowMult()) {
     Log::Fatal("Cannot enable feature_neutral_lambda > 0 while row_mult is active; clear row_mult first.");
+  }
+  if (new_config->feature_neutral_lambda > 0.0 && !feature_view_datasets_.empty()) {
+    Log::Fatal("Cannot enable feature_neutral_lambda > 0 while rotating feature_views are attached.");
+  }
+  // Prepare and validate any new FeatureNeutralizer BEFORE mutating GBDT or learner state.
+  bool reuse_fn = false;
+  std::unique_ptr<FeatureNeutralizer> new_fn;
+  if (train_data_ != nullptr && data_sample_strategy_ != nullptr &&
+      new_config->feature_neutral_lambda > 0.0) {
+    #ifdef USE_CUDA
+    const bool next_boosting_on_gpu =
+        objective_function_ != nullptr && objective_function_->IsCUDAObjective() &&
+        (!data_sample_strategy_->IsHessianChange() || data_sample_strategy_->SupportsCUDABagging());
+    #else
+    const bool next_boosting_on_gpu = false;
+    #endif  // USE_CUDA
+    if (feature_neutralizer_ != nullptr &&
+        feature_neutralizer_->Matches(train_data_, *new_config, next_boosting_on_gpu)) {
+      reuse_fn = true;
+    } else {
+      new_fn = PrepareFeatureNeutralizer(train_data_, *new_config, next_boosting_on_gpu);
+    }
   }
   if (!new_config->forcedsplits_filename.empty() &&
       (tree_learner_ == nullptr || train_data_ == nullptr)) {
@@ -3381,19 +3456,31 @@ void GBDT::ResetConfig(const Config* config) {
       (previous_config == nullptr || previous_config->nesterov != config_->nesterov)) {
     ResetNesterovState();
   }
-  const bool new_const_hess = GetIsConstHessian(objective_function_);
-  if (new_const_hess != is_constant_hessian_) {
-    is_constant_hessian_ = new_const_hess;
-    if (tree_learner_ != nullptr) {
-      tree_learner_->ResetIsConstantHessian(is_constant_hessian_);
+  if (train_data_ != nullptr && data_sample_strategy_ != nullptr) {
+    const bool was_fn_active = (feature_neutralizer_ != nullptr && feature_neutralizer_->active());
+    if (!(config_->feature_neutral_lambda > 0.0)) {
+      feature_neutralizer_.reset();
+    } else if (!reuse_fn) {
+      feature_neutralizer_ = std::move(new_fn);
+    } else if (feature_neutralizer_ != nullptr) {
+      feature_neutralizer_->SetLambda(config_->feature_neutral_lambda, config_->learning_rate);
     }
-    for (auto& view_learner : feature_view_learners_) {
-      if (view_learner != nullptr) {
-        view_learner->ResetIsConstantHessian(is_constant_hessian_);
+    if (was_fn_active && !IsFeatureNeutralActive() && objective_function_ != nullptr) {
+      objective_function_->InvalidateConstHessCache();
+    }
+    const bool new_const_hess = GetIsConstHessian(objective_function_);
+    if (new_const_hess != is_constant_hessian_) {
+      is_constant_hessian_ = new_const_hess;
+      if (tree_learner_ != nullptr) {
+        tree_learner_->ResetIsConstantHessian(is_constant_hessian_);
+      }
+      for (auto& view_learner : feature_view_learners_) {
+        if (view_learner != nullptr) {
+          view_learner->ResetIsConstantHessian(is_constant_hessian_);
+        }
       }
     }
   }
-  RefreshFeatureNeutralizer();
   feature_view_configs_ = std::move(new_view_configs);
 #ifdef USE_CUDA
   if (batch_trainer_ != nullptr) {
