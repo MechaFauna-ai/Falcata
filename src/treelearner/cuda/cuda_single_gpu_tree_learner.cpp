@@ -317,18 +317,25 @@ void CUDASingleGPUTreeLearner::Init(const Dataset* train_data, bool is_constant_
   cuda_best_split_finder_->SetHistogramEvents(
     cuda_histogram_constructor_->subtract_done_events());
   SyncHistFP32();
-  cuda_best_split_finder_->SetCEGB(config_->cegb_penalty_feature_coupled,
-                                   config_->cegb_penalty_feature_lazy,
-                                   config_->cegb_tradeoff,
-                                   config_->cegb_penalty_split,
-                                   train_data_);
-  if (config_->tree_growth == std::string("oblivious") && ObliviousCEGBState::IsEnabled(config_)) {
-    if (cuda_oblivious_trainer_ == nullptr) {
-      cuda_oblivious_trainer_.reset(new CUDAObliviousTreeTrainer());
+  if (config_->tree_growth == std::string("oblivious")) {
+    cuda_best_split_finder_->SetCEGB({}, {}, 0.0, 0.0, train_data_);
+    if (ObliviousCEGBState::HasPenaltyConfig(config_)) {
+      if (cuda_oblivious_trainer_ == nullptr) {
+        cuda_oblivious_trainer_.reset(new CUDAObliviousTreeTrainer());
+      }
+      cuda_oblivious_trainer_->SetCEGB(config_, train_data_, /*preserve_history=*/false);
+    } else if (cuda_oblivious_trainer_ != nullptr) {
+      cuda_oblivious_trainer_->SetCEGB(config_, train_data_, /*preserve_history=*/false);
     }
-    cuda_oblivious_trainer_->SetCEGB(config_, train_data_, /*preserve_history=*/false);
-  } else if (cuda_oblivious_trainer_ != nullptr) {
-    cuda_oblivious_trainer_->SetCEGB(config_, train_data_, /*preserve_history=*/false);
+  } else {
+    cuda_best_split_finder_->SetCEGB(config_->cegb_penalty_feature_coupled,
+                                     config_->cegb_penalty_feature_lazy,
+                                     config_->cegb_tradeoff,
+                                     config_->cegb_penalty_split,
+                                     train_data_);
+    if (cuda_oblivious_trainer_ != nullptr) {
+      cuda_oblivious_trainer_->SetCEGB(config_, train_data_, /*preserve_history=*/false);
+    }
   }
 
   leaf_best_split_feature_.resize(config_->num_leaves, -1);
@@ -8911,18 +8918,25 @@ void CUDASingleGPUTreeLearner::ResetTrainingData(
     cuda_histogram_constructor_->cuda_hist(),
     train_data,
     share_state_->feature_hist_offsets());
-  cuda_best_split_finder_->SetCEGB(
-    config_->cegb_penalty_feature_coupled,
-    config_->cegb_penalty_feature_lazy,
-    config_->cegb_tradeoff,
-    config_->cegb_penalty_split,
-    train_data,
-    /*preserve_history=*/false);
-  if (cuda_oblivious_trainer_ != nullptr) {
-    cuda_oblivious_trainer_->SetCEGB(config_, train_data, /*preserve_history=*/false);
-  } else if (config_->tree_growth == std::string("oblivious") && ObliviousCEGBState::IsEnabled(config_)) {
-    cuda_oblivious_trainer_.reset(new CUDAObliviousTreeTrainer());
-    cuda_oblivious_trainer_->SetCEGB(config_, train_data, /*preserve_history=*/false);
+  if (config_->tree_growth == std::string("oblivious")) {
+    cuda_best_split_finder_->SetCEGB({}, {}, 0.0, 0.0, train_data, /*preserve_history=*/false);
+    if (cuda_oblivious_trainer_ != nullptr) {
+      cuda_oblivious_trainer_->SetCEGB(config_, train_data, /*preserve_history=*/false);
+    } else if (ObliviousCEGBState::HasPenaltyConfig(config_)) {
+      cuda_oblivious_trainer_.reset(new CUDAObliviousTreeTrainer());
+      cuda_oblivious_trainer_->SetCEGB(config_, train_data, /*preserve_history=*/false);
+    }
+  } else {
+    cuda_best_split_finder_->SetCEGB(
+      config_->cegb_penalty_feature_coupled,
+      config_->cegb_penalty_feature_lazy,
+      config_->cegb_tradeoff,
+      config_->cegb_penalty_split,
+      train_data,
+      /*preserve_history=*/false);
+    if (cuda_oblivious_trainer_ != nullptr) {
+      cuda_oblivious_trainer_->SetCEGB(config_, train_data, /*preserve_history=*/false);
+    }
   }
   SyncHistFP32();
   cuda_smaller_leaf_splits_->Resize(num_data_);
@@ -9106,7 +9120,7 @@ void CUDASingleGPUTreeLearner::ResetConfig(const Config* config) {
   cuda_best_split_finder_->ResetConfig(config, cuda_histogram_constructor_->cuda_hist());
   if (cuda_oblivious_trainer_ != nullptr) {
     cuda_oblivious_trainer_->SetCEGB(config_, train_data_, /*preserve_history=*/true);
-  } else if (config_->tree_growth == std::string("oblivious") && ObliviousCEGBState::IsEnabled(config_)) {
+  } else if (config_->tree_growth == std::string("oblivious") && ObliviousCEGBState::HasPenaltyConfig(config_)) {
     cuda_oblivious_trainer_.reset(new CUDAObliviousTreeTrainer());
     cuda_oblivious_trainer_->SetCEGB(config_, train_data_, /*preserve_history=*/true);
   }

@@ -2812,7 +2812,7 @@ void CUDAObliviousTreeTrainer::Train(
   }
 
   // Ensure oblivious CEGB state is synchronized when penalties are active (handles direct unit-test calls too).
-  if (ObliviousCEGBState::IsEnabled(config)) {
+  if (ObliviousCEGBState::HasPenaltyConfig(config) || cegb_.TrackLazyHistory()) {
     if (!cegb_.IsConfiguredFor(train_data, config)) {
       cegb_.Configure(config, train_data, /*preserve_history=*/true);
     }
@@ -2820,8 +2820,8 @@ void CUDAObliviousTreeTrainer::Train(
     cegb_.Reset();
   }
   const data_size_t* h_cegb_used_ptr = nullptr;
-  if (cegb_.IsActive()) {
-    if (cegb_.HasLazy() && used_indices != nullptr && num_used_data > 0) {
+  if (cegb_.IsActive() || cegb_.TrackLazyHistory()) {
+    if (cegb_.TrackLazyHistory() && used_indices != nullptr && num_used_data > 0) {
       h_cegb_used_indices_.resize(static_cast<size_t>(num_used_data));
       CopyFromCUDADeviceToHostAsync<data_size_t>(
           h_cegb_used_indices_.data(), used_indices, static_cast<size_t>(num_used_data),
@@ -3344,6 +3344,7 @@ void CUDAObliviousTreeTrainer::Train(
     if (best_inner_f < 0 || !(best_gain > config->min_gain_to_split)) {
       break;
     }
+    const double level_pen = cegb_.PenaltyForFeature(best_real_f);
     cegb_.OnSplitSelected(best_real_f, h_cegb_used_ptr, num_used_data);
 
     // Prepare bitsets if categorical.
@@ -3489,6 +3490,8 @@ void CUDAObliviousTreeTrainer::Train(
     std::vector<double> next_out(static_cast<size_t>(next_num_leaves), 0.0);
     std::vector<double> next_gain(static_cast<size_t>(next_num_leaves), 0.0);
 
+    const size_t level_split_start = host_splits.size();
+    double sum_raw_level_gain = 0.0;
     for (int u = 0; u < num_level_leaves; ++u) {
       const int left_b = 2 * u;
       const int right_b = 2 * u + 1;
@@ -3509,6 +3512,7 @@ void CUDAObliviousTreeTrainer::Train(
       const double lgain_val = ObliviousLeafGainDevice(lg, lh, lc, pout, l1, l2_eff, max_delta, ps);
       const double rgain_val = ObliviousLeafGainDevice(rg, rh, rc, pout, l1, l2_eff, max_delta, ps);
       const double node_gain = (lc > 0 && rc > 0) ? std::max(0.0, lgain_split + rgain_split - pgain) : 0.0;
+      sum_raw_level_gain += node_gain;
 
       const int32_t tree_leaf_l = bit_to_tree_leaf[static_cast<size_t>(u)];
       const int32_t tree_leaf_r = next_tree_leaf_id++;
@@ -3540,6 +3544,12 @@ void CUDAObliviousTreeTrainer::Train(
         s.cat_bitset_inner = cat_bitset_inner;
       }
       host_splits.push_back(std::move(s));
+    }
+    if (level_pen > 0.0 && sum_raw_level_gain > 0.0) {
+      const double gain_scale = std::max(0.0, 1.0 - level_pen / sum_raw_level_gain);
+      for (size_t idx = level_split_start; idx < host_splits.size(); ++idx) {
+        host_splits[idx].gain *= gain_scale;
+      }
     }
 
     for (int i = 0; i < next_num_leaves; ++i) {

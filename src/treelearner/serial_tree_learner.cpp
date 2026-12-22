@@ -128,12 +128,14 @@ void SerialTreeLearner::Init(const Dataset* train_data, bool is_constant_hessian
     config_, max_cache_size, config_->num_leaves);
   }
   Log::Info("Number of data points in the train set: %d, number of used features: %d", num_data_, num_features_);
-  if (CostEfficientGradientBoosting::IsEnable(config_)) {
+  if (config_->tree_growth != std::string("oblivious") && CostEfficientGradientBoosting::IsEnable(config_)) {
     cegb_.reset(new CostEfficientGradientBoosting(this));
     cegb_->Init();
+  } else {
+    cegb_.reset();
   }
   if (!IsCUDATreeLearner() && config_->tree_growth == std::string("oblivious") &&
-      ObliviousCEGBState::IsEnabled(config_)) {
+      ObliviousCEGBState::HasPenaltyConfig(config_)) {
     oblivious_cegb_.Configure(config_, train_data_, /*preserve_history=*/false);
   } else {
     oblivious_cegb_.Reset();
@@ -224,7 +226,7 @@ void SerialTreeLearner::ResetTrainingDataInner(const Dataset* train_data,
   }
   if (train_data_ == full_train_data_) {
     if (!IsCUDATreeLearner() && config_->tree_growth == std::string("oblivious") &&
-        ObliviousCEGBState::IsEnabled(config_)) {
+        ObliviousCEGBState::HasPenaltyConfig(config_)) {
       oblivious_cegb_.Configure(config_, train_data_, /*preserve_history=*/false);
     } else {
       oblivious_cegb_.Reset();
@@ -267,19 +269,18 @@ void SerialTreeLearner::ResetConfig(const Config* config) {
   }
   col_sampler_.SetConfig(config_);
   histogram_pool_.ResetConfig(train_data_, config_);
-  if (CostEfficientGradientBoosting::IsEnable(config_)) {
+  if (config_->tree_growth != std::string("oblivious") && CostEfficientGradientBoosting::IsEnable(config_)) {
     if (cegb_ == nullptr) {
       cegb_.reset(new CostEfficientGradientBoosting(this));
     }
     cegb_->Init();
   } else {
-    // a config without CEGB, e.g. the old one restored after a rejected reset_parameter: drop the CEGB state.
-    // It was sized for the config that enabled it (num_leaves x features), and DeltaGain kept writing into it
-    // for every leaf of the restored config (heap-buffer-overflow after a rejected reset with max_depth)
+    // a config without CEGB (or oblivious mode which uses oblivious_cegb_), e.g. the old one restored after
+    // a rejected reset_parameter: drop the leaf-wise CEGB state so it does not waste memory or overflow.
     cegb_.reset();
   }
   if (!IsCUDATreeLearner() && config_->tree_growth == std::string("oblivious") &&
-      ObliviousCEGBState::IsEnabled(config_)) {
+      (ObliviousCEGBState::HasPenaltyConfig(config_) || oblivious_cegb_.TrackLazyHistory())) {
     oblivious_cegb_.Configure(config_, train_data_, /*preserve_history=*/true);
   } else {
     oblivious_cegb_.Reset();
@@ -1520,6 +1521,14 @@ void SerialTreeLearner::RenewTreeOutputBreimanBinary(Tree* tree,
   }
 }
 
+void SerialTreeLearner::SyncCEGBUsedFeatures(const std::vector<int>& used_real_features,
+                                             bool reset_existing) {
+  if (cegb_ != nullptr) {
+    cegb_->SyncUsedFeatures(used_real_features, reset_existing);
+  }
+  oblivious_cegb_.SyncUsedFeatures(used_real_features, reset_existing);
+}
+
 void SerialTreeLearner::ComputePGBMLeafVariance(Tree* tree) const {
   if (tree == nullptr || tree->num_leaves() <= 0 || gradients_ == nullptr || hessians_ == nullptr) {
     return;
@@ -1633,13 +1642,16 @@ void SerialTreeLearner::ComputeBestSplitForFeatureWithScratch(
   scratch_split->feature = real_fidx;
   if (cegb_ != nullptr) {
     scratch_split->gain -=
-        cegb_->DeltaGain(feature_index, real_fidx, leaf_splits->leaf_index(),
-                         num_data, *scratch_split);
+        cegb_->DeltaGain(feature_index, real_fidx, leaf_splits->leaf_index(), num_data);
   }
   if (scratch_split->monotone_type != 0) {
     double penalty = constraints_->ComputeMonotoneSplitGainPenalty(
         leaf_splits->leaf_index(), config_->monotone_penalty);
     scratch_split->gain *= penalty;
+  }
+  if (cegb_ != nullptr) {
+    cegb_->CacheSplitForLeaf(feature_index, leaf_splits->leaf_index(), *scratch_split,
+                             is_feature_used != 0);
   }
   // it is needed to filter the features after the above code.
   // Otherwise, the `is_splittable` in `FeatureHistogram` will be wrong, and cause some features being accidentally filtered in the later nodes.
@@ -1834,8 +1846,8 @@ void SerialTreeLearner::TrainOblivious(Tree* tree) {
   // (per_object_feature_penalties) tracks exact row usage across levels and trees.
   std::vector<data_size_t> cegb_tree_indices;
   const data_size_t* cegb_used_ptr = nullptr;
-  if (oblivious_cegb_.IsActive()) {
-    if (oblivious_cegb_.HasLazy() && root_cnt < train_data_->num_data()) {
+  if (oblivious_cegb_.IsActive() || oblivious_cegb_.TrackLazyHistory()) {
+    if (oblivious_cegb_.TrackLazyHistory() && root_cnt < train_data_->num_data()) {
       data_size_t tmp_cnt = 0;
       const data_size_t* root_idx = data_partition_->GetIndexOnLeaf(0, &tmp_cnt);
       cegb_tree_indices.assign(root_idx, root_idx + tmp_cnt);
@@ -2297,6 +2309,7 @@ void SerialTreeLearner::TrainOblivious(Tree* tree) {
     if (best.inner_feature < 0 || !(best.total_gain > config_->min_gain_to_split)) {
       break;
     }
+    const double level_pen = oblivious_cegb_.PenaltyForFeature(best.real_feature);
     oblivious_cegb_.OnSplitSelected(best.real_feature, cegb_used_ptr, root_cnt);
 
     // Prepare split payload once for the level.
@@ -2318,83 +2331,113 @@ void SerialTreeLearner::TrainOblivious(Tree* tree) {
     }
 
     // Apply the winning split to EVERY leaf at depth d to maintain exact symmetry.
+    struct PendingNodeSplit {
+      int left_leaf = 0;
+      int next_leaf_id = 0;
+      data_size_t lc = 0;
+      data_size_t rc = 0;
+      double lg = 0.0;
+      double lh = 0.0;
+      double rg = 0.0;
+      double rh = 0.0;
+      double lout = 0.0;
+      double rout = 0.0;
+      double lgain_val = 0.0;
+      double rgain_val = 0.0;
+      double raw_node_gain = 0.0;
+    };
+    std::vector<PendingNodeSplit> pending_nodes;
+    pending_nodes.reserve(static_cast<size_t>(num_level_leaves));
+    double sum_raw_level_gain = 0.0;
+
+    for (int u = 0; u < num_level_leaves; ++u) {
+      PendingNodeSplit item;
+      item.left_leaf = level_leaves[static_cast<size_t>(u)];
+      item.next_leaf_id = tree->NextLeafId() + u;
+      const data_size_t pcnt = data_partition_->leaf_count(item.left_leaf);
+
+      if (pcnt == 0) {
+        data_partition_->SplitEmpty(item.left_leaf, item.next_leaf_id);
+      } else if (!best.is_categorical) {
+        data_partition_->Split(item.left_leaf, train_data_, best_f, &best.threshold, 1,
+                               best.default_left, item.next_leaf_id);
+      } else {
+        data_partition_->Split(item.left_leaf, train_data_, best_f,
+                               cat_bitset_inner.data(), static_cast<int>(cat_bitset_inner.size()),
+                               false, item.next_leaf_id);
+      }
+
+      // Compute exact post-partition gradient/hessian sums for left and right children.
+      const data_size_t* l_idx = data_partition_->GetIndexOnLeaf(item.left_leaf, &item.lc);
+      const data_size_t* r_idx = data_partition_->GetIndexOnLeaf(item.next_leaf_id, &item.rc);
+      for (data_size_t j = 0; j < item.lc; ++j) {
+        const data_size_t row = l_idx[j];
+        item.lg += static_cast<double>(gradients_[row]);
+        item.lh += static_cast<double>(hessians_[row]);
+      }
+      for (data_size_t j = 0; j < item.rc; ++j) {
+        const data_size_t row = r_idx[j];
+        item.rg += static_cast<double>(gradients_[row]);
+        item.rh += static_cast<double>(hessians_[row]);
+      }
+
+      const double pout = leaf_out[static_cast<size_t>(item.left_leaf)];
+      const double pgain = leaf_gain[static_cast<size_t>(item.left_leaf)];
+      const double split_extra_l2 = (best.is_categorical && best.use_cat_l2) ? config_->cat_l2 : 0.0;
+      item.lout = ObliviousCalcLeafOutput(item.lg, item.lh, item.lc, pout, config_, split_extra_l2);
+      item.rout = ObliviousCalcLeafOutput(item.rg, item.rh, item.rc, pout, config_, split_extra_l2);
+      const double lgain_split = ObliviousCalcLeafGain(item.lg, item.lh, item.lc, pout, config_, split_extra_l2);
+      const double rgain_split = ObliviousCalcLeafGain(item.rg, item.rh, item.rc, pout, config_, split_extra_l2);
+      item.lgain_val = ObliviousCalcLeafGain(item.lg, item.lh, item.lc, pout, config_);
+      item.rgain_val = ObliviousCalcLeafGain(item.rg, item.rh, item.rc, pout, config_);
+      item.raw_node_gain = (item.lc > 0 && item.rc > 0) ? std::max(0.0, lgain_split + rgain_split - pgain) : 0.0;
+      sum_raw_level_gain += item.raw_node_gain;
+      pending_nodes.push_back(item);
+    }
+
+    // Distribute level-wide CEGB penalty proportionally to positive node gains so every reported
+    // split_gain stays non-negative, root matches leaf-wise (raw - level_pen), and level sum == adjusted gain.
+    const double gain_scale =
+        (level_pen > 0.0 && sum_raw_level_gain > 0.0)
+            ? std::max(0.0, 1.0 - level_pen / sum_raw_level_gain)
+            : 1.0;
+
     std::vector<int> next_level_leaves;
     next_level_leaves.reserve(static_cast<size_t>(num_level_leaves) * 2);
     std::vector<std::pair<int, int>> split_pairs;
     split_pairs.reserve(static_cast<size_t>(num_level_leaves));
 
-    for (int u = 0; u < num_level_leaves; ++u) {
-      const int left_leaf = level_leaves[static_cast<size_t>(u)];
-      const int next_leaf_id = tree->NextLeafId();
-      const data_size_t pcnt = data_partition_->leaf_count(left_leaf);
-
-      if (pcnt == 0) {
-        data_partition_->SplitEmpty(left_leaf, next_leaf_id);
-      } else if (!best.is_categorical) {
-        data_partition_->Split(left_leaf, train_data_, best_f, &best.threshold, 1,
-                               best.default_left, next_leaf_id);
-      } else {
-        data_partition_->Split(left_leaf, train_data_, best_f,
-                               cat_bitset_inner.data(), static_cast<int>(cat_bitset_inner.size()),
-                               false, next_leaf_id);
-      }
-
-      // Compute exact post-partition gradient/hessian sums for left and right children.
-      data_size_t lc = 0, rc = 0;
-      const data_size_t* l_idx = data_partition_->GetIndexOnLeaf(left_leaf, &lc);
-      const data_size_t* r_idx = data_partition_->GetIndexOnLeaf(next_leaf_id, &rc);
-      double lg = 0.0, lh = 0.0, rg = 0.0, rh = 0.0;
-      for (data_size_t j = 0; j < lc; ++j) {
-        const data_size_t row = l_idx[j];
-        lg += static_cast<double>(gradients_[row]);
-        lh += static_cast<double>(hessians_[row]);
-      }
-      for (data_size_t j = 0; j < rc; ++j) {
-        const data_size_t row = r_idx[j];
-        rg += static_cast<double>(gradients_[row]);
-        rh += static_cast<double>(hessians_[row]);
-      }
-
-      const double pout = leaf_out[static_cast<size_t>(left_leaf)];
-      const double pgain = leaf_gain[static_cast<size_t>(left_leaf)];
-      const double split_extra_l2 = (best.is_categorical && best.use_cat_l2) ? config_->cat_l2 : 0.0;
-      const double lout = ObliviousCalcLeafOutput(lg, lh, lc, pout, config_, split_extra_l2);
-      const double rout = ObliviousCalcLeafOutput(rg, rh, rc, pout, config_, split_extra_l2);
-      const double lgain_split = ObliviousCalcLeafGain(lg, lh, lc, pout, config_, split_extra_l2);
-      const double rgain_split = ObliviousCalcLeafGain(rg, rh, rc, pout, config_, split_extra_l2);
-      const double lgain_val = ObliviousCalcLeafGain(lg, lh, lc, pout, config_);
-      const double rgain_val = ObliviousCalcLeafGain(rg, rh, rc, pout, config_);
-      const float node_gain = static_cast<float>((lc > 0 && rc > 0) ? std::max(0.0, lgain_split + rgain_split - pgain) : 0.0);
-
+    for (const auto& item : pending_nodes) {
+      const float node_gain = static_cast<float>(item.raw_node_gain * gain_scale);
       int right_leaf = -1;
       if (!best.is_categorical) {
         right_leaf = tree->Split(
-            left_leaf, best_f, best_real_f, best.threshold, threshold_double,
-            lout, rout, lc, rc, lh, rh, node_gain, best_mt, best.default_left);
+            item.left_leaf, best_f, best_real_f, best.threshold, threshold_double,
+            item.lout, item.rout, item.lc, item.rc, item.lh, item.rh, node_gain, best_mt, best.default_left);
       } else {
         right_leaf = tree->SplitCategorical(
-            left_leaf, best_f, best_real_f,
+            item.left_leaf, best_f, best_real_f,
             cat_bitset_inner.data(), static_cast<int>(cat_bitset_inner.size()),
             cat_bitset_real.data(), static_cast<int>(cat_bitset_real.size()),
-            lout, rout, lc, rc, lh, rh, node_gain, best_mt);
+            item.lout, item.rout, item.lc, item.rc, item.lh, item.rh, node_gain, best_mt);
       }
-      CHECK_EQ(right_leaf, next_leaf_id);
+      CHECK_EQ(right_leaf, item.next_leaf_id);
 
-      leaf_sum_g[static_cast<size_t>(left_leaf)] = lg;
-      leaf_sum_h[static_cast<size_t>(left_leaf)] = lh;
-      leaf_cnt[static_cast<size_t>(left_leaf)] = lc;
-      leaf_out[static_cast<size_t>(left_leaf)] = lout;
-      leaf_gain[static_cast<size_t>(left_leaf)] = lgain_val;
+      leaf_sum_g[static_cast<size_t>(item.left_leaf)] = item.lg;
+      leaf_sum_h[static_cast<size_t>(item.left_leaf)] = item.lh;
+      leaf_cnt[static_cast<size_t>(item.left_leaf)] = item.lc;
+      leaf_out[static_cast<size_t>(item.left_leaf)] = item.lout;
+      leaf_gain[static_cast<size_t>(item.left_leaf)] = item.lgain_val;
 
-      leaf_sum_g[static_cast<size_t>(right_leaf)] = rg;
-      leaf_sum_h[static_cast<size_t>(right_leaf)] = rh;
-      leaf_cnt[static_cast<size_t>(right_leaf)] = rc;
-      leaf_out[static_cast<size_t>(right_leaf)] = rout;
-      leaf_gain[static_cast<size_t>(right_leaf)] = rgain_val;
+      leaf_sum_g[static_cast<size_t>(right_leaf)] = item.rg;
+      leaf_sum_h[static_cast<size_t>(right_leaf)] = item.rh;
+      leaf_cnt[static_cast<size_t>(right_leaf)] = item.rc;
+      leaf_out[static_cast<size_t>(right_leaf)] = item.rout;
+      leaf_gain[static_cast<size_t>(right_leaf)] = item.rgain_val;
 
-      next_level_leaves.push_back(left_leaf);
+      next_level_leaves.push_back(item.left_leaf);
       next_level_leaves.push_back(right_leaf);
-      split_pairs.emplace_back(left_leaf, right_leaf);
+      split_pairs.emplace_back(item.left_leaf, right_leaf);
     }
 
     // Maintain histograms for next depth via subtraction trick.

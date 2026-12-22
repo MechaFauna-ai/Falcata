@@ -832,6 +832,22 @@ class CUDABestSplitFinder {
                const Dataset* train_data,
                const bool preserve_history = false);
 
+  bool HasCEGBState() const {
+    return cegb_use_ && (!cegb_penalty_feature_coupled_.empty() || cegb_has_lazy_);
+  }
+
+  void SyncCEGBUsedFeatures(const std::vector<int>& used_real_features, bool reset_existing);
+
+  void SaveCEGBHistory(std::vector<int8_t>* out_used_features,
+                       std::vector<uint32_t>* out_lazy_bitset,
+                       cudaStream_t stream) const;
+
+  void RestoreCEGBHistory(const std::vector<int8_t>& used_features,
+                          const std::vector<uint32_t>& lazy_bitset,
+                          cudaStream_t stream);
+
+  void ClearCEGBHistory(cudaStream_t stream);
+
   void UpdateMonotoneConstraints(const Config* config);
 
   void RefreshLeafSplitsDataIndices(CUDALeafSplitsStruct* leaf_splits,

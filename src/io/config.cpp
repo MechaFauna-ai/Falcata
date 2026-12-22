@@ -399,7 +399,40 @@ void Config::Set(const std::unordered_map<std::string, std::string>& params) {
   }
   GetTreeLearnerType(params, &tree_learner);
 
+  // Validate raw CEGB scalar/vector tokens before Common::Atof clamps "inf"/"infinity" to 1e308.
+  auto check_finite_raw_double = [](const std::string& token, const char* param_name) {
+    const std::string trimmed = Common::Trim(token);
+    if (trimmed.empty()) return;
+    char* endptr = nullptr;
+    const double val = std::strtod(trimmed.c_str(), &endptr);
+    if (endptr != trimmed.c_str() && (!std::isfinite(val) || val < 0.0)) {
+      Log::Fatal("%s must contain finite non-negative values (got \"%s\").",
+                 param_name, trimmed.c_str());
+    }
+  };
+  for (const char* scalar_key : {"cegb_tradeoff", "cegb_penalty_split"}) {
+    auto it = params.find(scalar_key);
+    if (it != params.end() && !it->second.empty()) {
+      check_finite_raw_double(it->second, scalar_key);
+    }
+  }
+  for (const char* vec_key : {"cegb_penalty_feature_coupled", "cegb_penalty_feature_lazy"}) {
+    auto it = params.find(vec_key);
+    if (it != params.end() && !it->second.empty()) {
+      for (const auto& tok : Common::Split(it->second.c_str(), ',')) {
+        check_finite_raw_double(tok, vec_key);
+      }
+    }
+  }
+
   GetMembersFromString(params);
+  // Allow reset_parameter with explicitly empty penalty vectors (e.g. []) to clear prior penalties.
+  if (params.count("cegb_penalty_feature_coupled") > 0 && params.at("cegb_penalty_feature_coupled").empty()) {
+    cegb_penalty_feature_coupled.clear();
+  }
+  if (params.count("cegb_penalty_feature_lazy") > 0 && params.at("cegb_penalty_feature_lazy").empty()) {
+    cegb_penalty_feature_lazy.clear();
+  }
   if (focal_alpha == 0.0) {
     Log::Fatal("focal_alpha should be in (0, 1) when enabled (or negative to disable)");
   }

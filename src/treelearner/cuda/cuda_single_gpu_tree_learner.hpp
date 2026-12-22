@@ -220,6 +220,66 @@ class CUDASingleGPUTreeLearner: public SerialTreeLearner, public NCCLInfo {
       }
     }
   }
+  /*! \brief Snapshot of per-model CEGB coupled/lazy usage state for ensemble slot isolation/migration. */
+  struct CEGBHistorySnapshot {
+    bool valid = false;
+    std::vector<int8_t> leafwise_used_features;
+    std::vector<uint32_t> leafwise_lazy_bitset;
+    ObliviousCEGBState::Snapshot oblivious;
+  };
+
+  bool HasCEGBState() const {
+    return (cuda_best_split_finder_ != nullptr && cuda_best_split_finder_->HasCEGBState()) ||
+           (cuda_oblivious_trainer_ != nullptr && cuda_oblivious_trainer_->HasCEGBState());
+  }
+
+  void SaveCEGBHistory(CEGBHistorySnapshot* out, cudaStream_t stream = nullptr) const {
+    *out = CEGBHistorySnapshot{};
+    if (!HasCEGBState()) {
+      return;
+    }
+    out->valid = true;
+    if (cuda_best_split_finder_ != nullptr && cuda_best_split_finder_->HasCEGBState()) {
+      cuda_best_split_finder_->SaveCEGBHistory(&out->leafwise_used_features, &out->leafwise_lazy_bitset, stream);
+    }
+    if (cuda_oblivious_trainer_ != nullptr && cuda_oblivious_trainer_->HasCEGBState()) {
+      out->oblivious = cuda_oblivious_trainer_->SaveCEGBSnapshot();
+    }
+  }
+
+  void RestoreCEGBHistory(const CEGBHistorySnapshot& in, cudaStream_t stream = nullptr) {
+    if (!in.valid) {
+      ClearCEGBHistory(stream);
+      return;
+    }
+    if (cuda_best_split_finder_ != nullptr && cuda_best_split_finder_->HasCEGBState()) {
+      cuda_best_split_finder_->RestoreCEGBHistory(in.leafwise_used_features, in.leafwise_lazy_bitset, stream);
+    }
+    if (cuda_oblivious_trainer_ != nullptr && cuda_oblivious_trainer_->HasCEGBState()) {
+      cuda_oblivious_trainer_->RestoreCEGBSnapshot(in.oblivious);
+    }
+  }
+
+  void ClearCEGBHistory(cudaStream_t stream = nullptr) {
+    if (cuda_best_split_finder_ != nullptr && cuda_best_split_finder_->HasCEGBState()) {
+      cuda_best_split_finder_->ClearCEGBHistory(stream);
+    }
+    if (cuda_oblivious_trainer_ != nullptr && cuda_oblivious_trainer_->HasCEGBState()) {
+      cuda_oblivious_trainer_->ClearCEGBHistory();
+    }
+  }
+
+  void SyncCEGBUsedFeatures(const std::vector<int>& used_real_features,
+                            bool reset_existing) override {
+    SerialTreeLearner::SyncCEGBUsedFeatures(used_real_features, reset_existing);
+    if (cuda_best_split_finder_ != nullptr) {
+      cuda_best_split_finder_->SyncCEGBUsedFeatures(used_real_features, reset_existing);
+    }
+    if (cuda_oblivious_trainer_ != nullptr) {
+      cuda_oblivious_trainer_->SyncCEGBUsedFeatures(used_real_features, reset_existing);
+    }
+  }
+
   /*! \brief Update the discretizer's stochastic-rounding seed when switching an ensemble slot's owner. */
   void SetDiscretizerRandomSeed(const int seed) {
     if (cuda_gradient_discretizer_ != nullptr) {

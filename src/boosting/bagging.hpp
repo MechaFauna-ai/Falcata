@@ -408,13 +408,19 @@ class BaggingSampleStrategy : public SampleStrategy {
         Log::Fatal("bagging_by_query requires query/group information (num_queries > 0).");
       }
       need_re_bagging_ = false;
-      if (!is_change_dataset && !need_release_bag_ &&
+      const bool need_no_subset =
+          row_mult_active_ || disable_subset_bagging_ ||
+          config->era_split_mode != std::string("none") ||
+          !config->cegb_penalty_feature_lazy.empty() ||
+          !config->cegb_penalty_feature_coupled.empty();
+      if (!is_change_dataset && !need_release_bag_ && !(is_use_subset_ && need_no_subset) &&
         config_ != nullptr && config_->bagging_fraction == config->bagging_fraction && config_->bagging_freq == config->bagging_freq
         && config_->pos_bagging_fraction == config->pos_bagging_fraction && config_->neg_bagging_fraction == config->neg_bagging_fraction
         && config_->bagging_seed == config->bagging_seed && config_->bagging_by_query == config->bagging_by_query) {
         config_ = config;
         return;
       }
+      const bool was_use_subset = is_use_subset_;
       config_ = config;
       need_release_bag_ = false;  // the re-bagging below hands the learner its new bag
       if (balance_bagging_cond) {
@@ -443,14 +449,16 @@ class BaggingSampleStrategy : public SampleStrategy {
       double average_bag_rate =
           (static_cast<double>(bag_data_cnt_) / num_data_) / config_->bagging_freq;
       is_use_subset_ = false;
-      if (row_mult_active_ || disable_subset_bagging_ ||
-          config_->era_split_mode != std::string("none") ||
-          !config_->cegb_penalty_feature_lazy.empty() ||
-          (config_->tree_growth == std::string("oblivious") &&
-           !config_->cegb_penalty_feature_coupled.empty())) {
+      if (need_no_subset) {
         // Keep zero-copy index-based bagging active across ResetConfig, rotating feature views,
-        // era-aware splitting, and per-object feature penalties (preserves original row indices).
+        // era-aware splitting, and coupled/per-object feature penalties (preserves original row indices
+        // and prevents subset ResetForNewData from wiping forest-wide coupled history).
         is_use_subset_ = false;
+        if (was_use_subset) {
+          tmp_subset_.reset();
+          need_release_bag_ = true;
+          need_re_bagging_ = true;
+        }
         if (row_mult_active_) {
           need_re_bagging_ = true;
         }

@@ -12,6 +12,7 @@
 #include <Falcata/dataset.h>
 
 #include <cstdint>
+#include <string>
 #include <vector>
 
 #include <Falcata/cuda/cuda_column_data.hpp>
@@ -176,11 +177,32 @@ class CUDAObliviousTreeTrainer {
                            cudaStream_t stream);
 
   void SetCEGB(const Config* config, const Dataset* train_data, bool preserve_history) {
-    if (ObliviousCEGBState::IsEnabled(config)) {
+    if (config != nullptr && config->tree_growth == std::string("oblivious") &&
+        (ObliviousCEGBState::HasPenaltyConfig(config) || (preserve_history && cegb_.TrackLazyHistory()))) {
       cegb_.Configure(config, train_data, preserve_history);
     } else {
       cegb_.Reset();
     }
+  }
+
+  bool HasCEGBState() const {
+    return cegb_.IsActive() || cegb_.TrackLazyHistory();
+  }
+
+  void SyncCEGBUsedFeatures(const std::vector<int>& used_real_features, bool reset_existing) {
+    cegb_.SyncUsedFeatures(used_real_features, reset_existing);
+  }
+
+  ObliviousCEGBState::Snapshot SaveCEGBSnapshot() const {
+    return cegb_.SaveSnapshot();
+  }
+
+  void RestoreCEGBSnapshot(const ObliviousCEGBState::Snapshot& snap) {
+    cegb_.RestoreSnapshot(snap);
+  }
+
+  void ClearCEGBHistory() {
+    cegb_.ClearHistory();
   }
 
  private:

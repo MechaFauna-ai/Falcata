@@ -3142,9 +3142,6 @@ class DiverseEnsemble:
                 or bool(canon_base.get("interaction_constraints"))
                 or bool(canon_base.get("feature_contri"))
                 or bool(canon_base.get("forcedsplits_filename"))
-                or float(canon_base.get("cegb_penalty_split", 0.0) or 0.0) > 0.0
-                or bool(canon_base.get("cegb_penalty_feature_coupled"))
-                or bool(canon_base.get("cegb_penalty_feature_lazy"))
                 or float(canon_base.get("post_prune_gamma", 0.0) or 0.0) > 0.0
                 or (det_flag and dev_str != "cpu" and qmode_str == "none")
             )

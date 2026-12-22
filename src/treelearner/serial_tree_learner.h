@@ -247,6 +247,9 @@ class SerialTreeLearner: public TreeLearner {
 
   void ComputePGBMLeafVariance(Tree* tree) const override;
 
+  void SyncCEGBUsedFeatures(const std::vector<int>& used_real_features,
+                            bool reset_existing) override;
+
   /*! \brief Get output of parent node, used for path smoothing */
   double GetParentOutput(const Tree* tree, const LeafSplits* leaf_splits) const;
 

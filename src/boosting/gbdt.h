@@ -178,6 +178,7 @@ class GBDT : public GBDTBase {
     ValidateLeafValueDimensions();
     ResetLazyShrinkage();
     InvalidateFlatForest();
+    SyncCEGBUsedFeaturesFromModels(false);
   }
 
   void ShuffleModels(int start_iter, int end_iter) override {
@@ -1056,6 +1057,9 @@ class GBDT : public GBDTBase {
   *  its run minimum: the model is getting worse on its own training data
   *  (see the divergence constants in gbdt.cpp). */
   void CheckGradientNormForDivergence(const score_t* gradients);
+
+  /*! \brief Synchronize forest-wide CEGB coupled (first-use) feature history across learners from models_. */
+  void SyncCEGBUsedFeaturesFromModels(bool reset_existing);
 
   /*!
   * \brief updating score after tree was trained

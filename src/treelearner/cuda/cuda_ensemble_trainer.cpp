@@ -1759,6 +1759,14 @@ void CUDAEnsembleTrainer::ConfigureSlotForMember(const int slot_idx, const int m
   if (prev_had_prefetch) {
     members_[prev_k]->prefetched_bag_iter = -1;
   }
+  if (prev_k >= 0 && prev_k < static_cast<int>(members_.size()) && slot->HasCEGBState()) {
+    MemberState& prev_m = *members_[prev_k];
+    if (prev_m.need_train && !prev_m.finished && prev_m.trained_iters < prev_m.max_iters) {
+      slot->SaveCEGBHistory(&prev_m.saved_cegb_history, stream);
+    } else {
+      prev_m.saved_cegb_history = CUDASingleGPUTreeLearner::CEGBHistorySnapshot{};
+    }
+  }
   const bool use_member_ef_view = (obj_kind_ == ObjKind::kMulticlass && m.member_ef_residuals.Size() > 0);
   if (!use_member_ef_view) {
     slot->RestoreDiscretizerErrorFeedback(m.saved_ef_residuals, stream);
@@ -1776,6 +1784,13 @@ void CUDAEnsembleTrainer::ConfigureSlotForMember(const int slot_idx, const int m
     slot->ResetConfig(&m.config);
     if (any_member_has_mask_) {
       slot->SetAllowedFeatures(m.spec.allowed_features);
+    }
+  }
+  if (slot->HasCEGBState()) {
+    if (m.saved_cegb_history.valid) {
+      slot->RestoreCEGBHistory(m.saved_cegb_history, stream);
+    } else {
+      slot->ClearCEGBHistory(stream);
     }
   }
   if (use_member_ef_view) {
@@ -2505,8 +2520,12 @@ EnsembleTrainResult CUDAEnsembleTrainer::Train(const int num_iterations,
       MemberState& prev_m = *members_[prev_k];
       if (prev_m.need_train && !prev_m.finished && prev_m.trained_iters < prev_m.max_iters) {
         slots_[s]->SaveDiscretizerErrorFeedback(&prev_m.saved_ef_residuals, prev_stream);
+        if (slots_[s]->HasCEGBState()) {
+          slots_[s]->SaveCEGBHistory(&prev_m.saved_cegb_history, prev_stream);
+        }
       } else {
         prev_m.saved_ef_residuals.clear();
+        prev_m.saved_cegb_history = CUDASingleGPUTreeLearner::CEGBHistorySnapshot{};
       }
       slot_config_owner_[s] = -1;
     }
@@ -2780,9 +2799,42 @@ EnsembleTrainResult CUDAEnsembleTrainer::Train(const int num_iterations,
           }
         }
 
-        // 2. Configure all used slots (preserving slot_config_owner_ across same-shape switches so
+        // 2. Save CEGB history for any slot whose active CEGB member is being evicted or moved to a different slot,
+        //    then configure all used slots (preserving slot_config_owner_ across same-shape switches so
         //    ConfigureSlotForMember keeps captured CUDA graphs hot via RebindSameShapeConfig, while
         //    per-member member_ef_residuals views keep exact per-class EF residuals with zero copies).
+        {
+          const int num_slots_mc = static_cast<int>(slots_.size());
+          std::vector<int> incoming_slot_mc(members_.size(), -1);
+          for (int w = 0; w < used_slots; ++w) {
+            const int k = slot_to_member[static_cast<size_t>(w)];
+            if (incoming_slot_mc[static_cast<size_t>(k)] < 0) {
+              incoming_slot_mc[static_cast<size_t>(k)] = w;
+            }
+          }
+          for (int s = 0; s < num_slots_mc; ++s) {
+            const int prev_k = slot_config_owner_[s];
+            if (prev_k < 0 || prev_k >= static_cast<int>(members_.size()) || !slots_[s]->HasCEGBState()) {
+              continue;
+            }
+            const int next_on_s = (s < used_slots) ? slot_to_member[static_cast<size_t>(s)] : -1;
+            const int target_slot = incoming_slot_mc[static_cast<size_t>(prev_k)];
+            const bool evicted = (next_on_s >= 0 && next_on_s != prev_k);
+            const bool moved = (target_slot >= 0 && target_slot != s);
+            if (!evicted && !moved) {
+              continue;
+            }
+            cudaStream_t prev_stream = slots_[s]->multiclass_exec_stream();
+            SynchronizeCUDAStream(prev_stream, __FILE__, __LINE__);
+            MemberState& prev_m = *members_[prev_k];
+            if (prev_m.need_train && !prev_m.finished && prev_m.trained_iters < prev_m.max_iters) {
+              slots_[s]->SaveCEGBHistory(&prev_m.saved_cegb_history, prev_stream);
+            } else {
+              prev_m.saved_cegb_history = CUDASingleGPUTreeLearner::CEGBHistorySnapshot{};
+            }
+            slot_config_owner_[s] = -1;
+          }
+        }
         for (int w = 0; w < used_slots; ++w) {
           const int k = slot_to_member[static_cast<size_t>(w)];
           ConfigureSlotForMember(w, k, slots_[w]->multiclass_exec_stream());
