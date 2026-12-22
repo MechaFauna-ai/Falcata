@@ -842,7 +842,9 @@ set(
       src/metric/cuda/cuda_pointwise_metric.cu
       src/metric/cuda/cuda_rmse_with_uncertainty_metric.cu
       src/metric/cuda/cuda_survival_metric.cu
+      src/metric/cuda/cuda_fairness_metric.cu
       src/objective/cuda/cuda_binary_objective.cpp
+      src/objective/cuda/cuda_fairgbm_objective.cpp
       src/objective/cuda/cuda_multiclass_objective.cpp
       src/objective/cuda/cuda_multi_quantile_objective.cpp
       src/objective/cuda/cuda_rank_objective.cpp
@@ -850,6 +852,7 @@ set(
       src/objective/cuda/cuda_rmse_with_uncertainty_objective.cpp
       src/objective/cuda/cuda_survival_objective.cpp
       src/objective/cuda/cuda_binary_objective.cu
+      src/objective/cuda/cuda_fairgbm_objective.cu
       src/objective/cuda/cuda_multiclass_objective.cu
       src/objective/cuda/cuda_multiclass_objective_registers.cu
       src/objective/cuda/cuda_multiclass_objective_lean_unweighted.cu
@@ -1430,6 +1433,7 @@ if(BUILD_CPP_TEST)
         tests/cpp_tests/test_cuda_vector_leaf_sketchboost.cpp
         tests/cpp_tests/test_cuda_era_splitting.cpp
         tests/cpp_tests/test_cuda_nesterov.cpp
+        tests/cpp_tests/test_cuda_fairgbm.cpp
     )
     set_target_properties(
       testfalcata

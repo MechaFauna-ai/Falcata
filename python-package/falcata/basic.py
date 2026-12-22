@@ -924,6 +924,23 @@ _C_API_TREES_DF_FLAG_HAS_CATEGORICAL_SPLIT = 1 << 3
 _C_API_TREES_DF_FLAG_ALL_WEIGHTS_INT = 1 << 4
 _C_API_TREES_DF_FLAG_ALL_VALUES_INT = 1 << 5
 
+
+def _validate_int32_id_array(data: Any, name: str) -> None:
+    """Validate that a per-row integer identifier array is 1-D, integer-typed, and within int32 bounds."""
+    raw_arr = np.asarray(data)
+    if raw_arr.ndim != 1:
+        raise ValueError(f"{name} must be 1-D, got shape {raw_arr.shape}")
+    if not np.issubdtype(raw_arr.dtype, np.integer):
+        raise ValueError(f"{name} must have an integer dtype, got {raw_arr.dtype}")
+    if raw_arr.size > 0:
+        i32 = np.iinfo(np.int32)
+        if int(raw_arr.min()) < i32.min or int(raw_arr.max()) > i32.max:
+            raise ValueError(
+                f"{name} values must fit in int32 [{i32.min}, {i32.max}]; "
+                f"got [{int(raw_arr.min())}, {int(raw_arr.max())}]"
+            )
+
+
 """Data type of data field"""
 _FIELD_TYPE_MAPPER = {
     "label": _C_API_DTYPE_FLOAT32,
@@ -933,6 +950,7 @@ _FIELD_TYPE_MAPPER = {
     "group": _C_API_DTYPE_INT32,
     "position": _C_API_DTYPE_INT32,
     "era": _C_API_DTYPE_INT32,
+    "constraint_group": _C_API_DTYPE_INT32,
 }
 
 """String name to int feature importance type mapper"""
@@ -2662,6 +2680,7 @@ class Dataset:
         position: Optional[_FALCATA_PositionType] = None,
         label_upper_bound: Optional[_FALCATA_LabelType] = None,
         era: Optional[_FALCATA_PositionType] = None,
+        constraint_group: Optional[_FALCATA_PositionType] = None,
     ):
         """Initialize Dataset.
 
@@ -2709,6 +2728,10 @@ class Dataset:
             Optional 1-D integer era/time-period identifiers per row used for era-aware splitting
             (``era_split_mode="mean" | "boltzmann" | "directional" | "directional_gain"``).
             Unique integer IDs are remapped in sorted ascending order to dense ``0 .. num_eras - 1``.
+        constraint_group : list, numpy 1-D array, pandas Series or None, optional (default=None)
+            Optional 1-D integer sensitive/protected group identifiers per row used by
+            fairness-constrained boosting (``objective="fairgbm"``) and fairness disparity metrics.
+            Unique integer IDs are remapped in sorted ascending order to dense zero-based indices.
         """
         self._handle: Optional[_DatasetHandle] = None
         self.data = data
@@ -2721,6 +2744,8 @@ class Dataset:
         self._label_upper_bound_cleared = False
         self.era = era
         self._era_cleared = False
+        self.constraint_group = constraint_group
+        self._constraint_group_cleared = False
         self.init_score = init_score
         self.feature_name: _FALCATA_FeatureNameConfiguration = feature_name
         self.categorical_feature: _FALCATA_CategoricalFeatureConfiguration = categorical_feature
@@ -3030,6 +3055,7 @@ class Dataset:
         position: Optional[_FALCATA_PositionType],
         label_upper_bound: Optional[_FALCATA_LabelType] = None,
         era: Optional[_FALCATA_PositionType] = None,
+        constraint_group: Optional[_FALCATA_PositionType] = None,
     ) -> "Dataset":
         if data is None:
             self._handle = None
@@ -3164,6 +3190,12 @@ class Dataset:
             self.set_label_upper_bound(label_upper_bound)
         if era is not None:
             self.set_era(era)
+        elif self._era_cleared:
+            self.set_field("era", None)
+        if constraint_group is not None:
+            self.set_constraint_group(constraint_group)
+        elif self._constraint_group_cleared:
+            self.set_field("constraint_group", None)
         if isinstance(predictor, _InnerPredictor):
             if self._predictor is None and init_score is not None:
                 _log_warning("The init_score will be overridden by the prediction of init_model.")
@@ -3668,6 +3700,7 @@ class Dataset:
                         position=self.position,
                         label_upper_bound=self.label_upper_bound,
                         era=self.era,
+                        constraint_group=self.constraint_group,
                         init_score=self.init_score,
                         predictor=self._predictor,
                         feature_name=self.feature_name,
@@ -3712,6 +3745,10 @@ class Dataset:
                         self.set_era(self.era)
                     elif self._era_cleared:
                         self.set_field("era", None)
+                    if self.constraint_group is not None:
+                        self.set_constraint_group(self.constraint_group)
+                    elif self._constraint_group_cleared:
+                        self.set_field("constraint_group", None)
                     # Weights queued via set_weight() before construction were
                     # silently dropped on the subset path: group and position
                     # are re-applied here but weight never was (the fresh-
@@ -3746,6 +3783,7 @@ class Dataset:
                     position=self.position,
                     label_upper_bound=self.label_upper_bound,
                     era=self.era,
+                    constraint_group=self.constraint_group,
                 )
             if self.free_raw_data:
                 self.data = None
@@ -3763,6 +3801,7 @@ class Dataset:
         position: Optional[_FALCATA_PositionType] = None,
         label_upper_bound: Optional[_FALCATA_LabelType] = None,
         era: Optional[_FALCATA_PositionType] = None,
+        constraint_group: Optional[_FALCATA_PositionType] = None,
     ) -> "Dataset":
         """Create validation data align with current Dataset.
 
@@ -3791,6 +3830,8 @@ class Dataset:
             Optional upper label bounds for right-, left-, or interval-censored ``survival_aft`` data.
         era : list, numpy 1-D array, pandas Series or None, optional (default=None)
             Optional 1-D integer era identifiers per row.
+        constraint_group : list, numpy 1-D array, pandas Series or None, optional (default=None)
+            Optional 1-D integer fairness constraint group identifiers per row.
 
         Returns
         -------
@@ -3806,6 +3847,7 @@ class Dataset:
             position=position,
             label_upper_bound=label_upper_bound,
             era=era,
+            constraint_group=constraint_group,
             init_score=init_score,
             params=params,
             free_raw_data=self.free_raw_data,
@@ -3969,7 +4011,10 @@ class Dataset:
                     "In multiclass classification init_score can also be a list of lists, numpy 2-D array or pandas DataFrame."
                 )
         else:
-            if field_name in {"group", "position", "era"}:
+            if field_name in {"era", "constraint_group"}:
+                _validate_int32_id_array(data, field_name)
+                dtype = np.int32
+            elif field_name in {"group", "position"}:
                 dtype = np.int32
             else:
                 dtype = np.float32
@@ -4420,6 +4465,41 @@ class Dataset:
         if self.era is None:
             return None
         return np.asarray(self.era, dtype=np.int32)
+
+    def set_constraint_group(
+        self,
+        constraint_group: Optional[_FALCATA_PositionType],
+    ) -> "Dataset":
+        """Set per-row integer fairness constraint group identifiers.
+
+        Inputs must be 1-D integer values within ``int32`` range. Unique group IDs are
+        remapped in sorted ascending order to dense zero-based indices on construction.
+        """
+        if constraint_group is not None:
+            _validate_int32_id_array(constraint_group, "constraint_group")
+        self.constraint_group = constraint_group
+        self._constraint_group_cleared = constraint_group is None
+        if self._handle is not None:
+            if constraint_group is None:
+                self.set_field("constraint_group", None)
+            else:
+                arr = _list_to_1d_numpy(data=constraint_group, dtype=np.int32, name="constraint_group")
+                self.set_field("constraint_group", arr)
+                self.constraint_group = self.get_field("constraint_group")
+        return self
+
+    def get_constraint_group(self) -> Optional[np.ndarray]:
+        """Get fairness constraint group identifiers of Dataset, or None if unset.
+
+        Returns raw input before ``construct()`` and dense sorted zero-based group
+        indices after ``construct()``.
+        """
+        if self._handle is not None:
+            self.constraint_group = self.get_field("constraint_group")
+        if self.constraint_group is None:
+            return None
+        _validate_int32_id_array(self.constraint_group, "constraint_group")
+        return np.asarray(self.constraint_group, dtype=np.int32)
 
     def get_feature_name(self) -> List[str]:
         """Get the names of columns (features) in the Dataset.
@@ -8259,6 +8339,7 @@ class Booster:
         dataset_params: Optional[Dict[str, Any]] = None,
         free_raw_data: bool = True,
         validate_features: bool = False,
+        constraint_group: Optional[_FALCATA_PositionType] = None,
         **kwargs: Any,
     ) -> "Booster":
         """Refit the existing Booster by new data.
@@ -8405,6 +8486,7 @@ class Booster:
             categorical_feature=categorical_feature,
             params=new_params,
             free_raw_data=free_raw_data,
+            constraint_group=constraint_group,
         )
         new_params["refit_decay_rate"] = decay_rate
         new_booster = Booster(new_params, train_set)

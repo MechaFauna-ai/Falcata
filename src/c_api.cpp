@@ -414,12 +414,18 @@ void Booster::ResetConfig(const char* parameters) {
     static const char* const kObjectiveParameters[] = {
         "objective_seed", "is_unbalance", "scale_pos_weight", "sigmoid", "focal_gamma", "focal_alpha",
         "asl_gamma_neg", "binary_pos_margin",
+        "fairness_constraint", "fairness_multiplier_lr", "multiplier_learning_rate",
+        "fairness_threshold", "fairness_decision_threshold",
+        "fairness_slack", "fairness_tolerance",
+        "fairness_multiplier_max", "fairness_dual_mode",
         "boost_from_average", "reg_sqrt", "alpha", "quantile_alpha", "quantile_non_crossing",
         "fair_c", "poisson_max_delta_step", "tweedie_variance_power",
         "lambdarank_truncation_level", "lambdarank_norm", "label_gain", "lambdarank_position_bias_regularization",
         "query_softmax_beta", "yetirank_permutations", "yetirank_decay",
         "aft_loss_distribution", "aft_loss_distribution_scale"};
-    static const char* const kMetricParameters[] = {"eval_at", "multi_error_top_k", "auc_mu_weights"};
+    static const char* const kMetricParameters[] = {
+        "eval_at", "multi_error_top_k", "auc_mu_weights",
+        "fairness_threshold", "fairness_decision_threshold"};
     // a model-loaded booster has no objective or metrics to rebuild: its parameter resets only update config_
     const bool rebuild_objective =
         param.count("objective") > 0 || (train_data_ != nullptr && ResetsAnyOf(param, kObjectiveParameters));
@@ -447,6 +453,9 @@ void Booster::ResetConfig(const char* parameters) {
           Log::Info("Using self-defined objective function");
         } else {
           objective->Init(train_data_->metadata(), train_data_->num_data());
+          if (objective_fun_ != nullptr) {
+            objective->TransferStateFrom(objective_fun_.get());
+          }
         }
       }
       auto train_metric = CreateMetrics(train_data_);
@@ -1093,6 +1102,9 @@ void Booster::RebuildObjectiveIfTrainFieldsChanged() {
       ObjectiveFunction::CreateObjectiveFunction(config_.objective, config_));
   if (objective != nullptr) {
     objective->Init(train_data_->metadata(), train_data_->num_data());
+    if (objective_fun_ != nullptr) {
+      objective->TransferStateFrom(objective_fun_.get());
+    }
   }
   auto train_metric = CreateMetrics(train_data_);
   // same Dataset: GBDT only takes the new objective and metrics (after its checks, so a Fatal leaves the old ones)

@@ -43,6 +43,7 @@ inline bool IsBinaryObjective(const ObjectiveFunction* obj) {
   }
   const std::string name = obj->ToString();
   return name.rfind("binary", 0) == 0 ||
+         name.rfind("fairgbm", 0) == 0 ||
          name.rfind("cross_entropy", 0) == 0 ||
          name.rfind("xentropy", 0) == 0;
 }

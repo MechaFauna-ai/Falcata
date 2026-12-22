@@ -151,7 +151,7 @@ struct Config {
   // [no-automatically-extract]
   // [no-save]
   // type = enum
-  // options = regression, regression_l1, huber, fair, poisson, quantile, multi_quantile, mape, gamma, tweedie, survival_aft, survival_cox, rmse_with_uncertainty, binary, multiclass, multiclassova, multi_label, cross_entropy, cross_entropy_lambda, lambdarank, rank_xendcg, query_softmax, yetirank
+  // options = regression, regression_l1, huber, fair, poisson, quantile, multi_quantile, mape, gamma, tweedie, survival_aft, survival_cox, rmse_with_uncertainty, binary, fairgbm, multiclass, multiclassova, multi_label, cross_entropy, cross_entropy_lambda, lambdarank, rank_xendcg, query_softmax, yetirank
   // alias = objective_type, app, application, loss
   // desc = regression application
   // descl2 = ``regression``, L2 loss, aliases: ``regression_l2``, ``l2``, ``mean_squared_error``, ``mse``, ``l2_root``, ``root_mean_squared_error``, ``rmse``
@@ -170,6 +170,7 @@ struct Config {
   // desc = binary classification application
   // descl2 = ``binary``, binary `log loss <https://en.wikipedia.org/wiki/Cross_entropy>`__ classification (or logistic regression)
   // descl2 = requires labels in {0, 1}; see ``cross-entropy`` application for general probability labels in [0, 1]
+  // descl2 = ``fairgbm``, fairness-constrained binary classification (alias ``fair_binary``) enforcing group fairness across ``Dataset.constraint_group`` via Proxy-Lagrangian dual ascent (`equalized_odds`, `fpr_parity`, `fnr_parity`, `demographic_parity`)
   // desc = multi-class classification application
   // descl2 = ``multiclass``, `softmax <https://en.wikipedia.org/wiki/Softmax_function>`__ objective function, aliases: ``softmax``
   // descl2 = ``multiclassova``, `One-vs-All <https://en.wikipedia.org/wiki/Multiclass_classification#One-vs.-rest>`__ binary objective function, aliases: ``multiclass_ova``, ``ova``, ``ovr``
@@ -1210,7 +1211,41 @@ struct Config {
   // desc = LDAM positive-class margin shift delta_pos in [0, 50] (shifts the positive decision margin to ``sigmoid * score - binary_pos_margin``, preserving strict convexity when ``focal_gamma=0.0`` and ``asl_gamma_neg=0.0``)
   double binary_pos_margin = 0.0;
 
-  // desc = used only in ``regression``, ``binary``, ``multiclassova`` and ``cross-entropy`` applications
+  // options = equalized_odds, fpr_parity, fnr_parity, demographic_parity
+  // desc = used only in ``fairgbm`` binary fairness-constrained boosting
+  // desc = group fairness constraint enforced via Proxy-Lagrangian dual ascent: ``equalized_odds`` (FPR + FNR parity), ``fpr_parity`` (alias ``predictive_equality``), ``fnr_parity`` (alias ``equal_opportunity``), or ``demographic_parity`` (alias ``statistical_parity``)
+  std::string fairness_constraint = "equalized_odds";
+
+  // check = >=0.0
+  // alias = multiplier_learning_rate
+  // desc = used only in ``fairgbm`` application
+  // desc = dual ascent learning rate for Proxy-Lagrangian group fairness multipliers
+  double fairness_multiplier_lr = 0.1;
+
+  // check = >0.0
+  // check = <1.0
+  // alias = fairness_decision_threshold
+  // desc = used in ``fairgbm`` application (hard dual mode) and fairness disparity metrics (``fpr_diff``, ``fnr_diff``, ``equalized_odds_diff``, ``demographic_parity_diff``)
+  // desc = classification probability threshold in ``(0, 1)`` used to evaluate positive predictions
+  double fairness_threshold = 0.5;
+
+  // check = >=0.0
+  // alias = fairness_tolerance
+  // desc = used only in ``fairgbm`` application
+  // desc = allowed group disparity tolerance slack before dual multipliers increase
+  double fairness_slack = 0.0;
+
+  // check = >0.0
+  // desc = used only in ``fairgbm`` application
+  // desc = upper bound on each group Lagrange multiplier to keep primal Hessians well-conditioned
+  double fairness_multiplier_max = 100.0;
+
+  // options = hard, soft
+  // desc = used only in ``fairgbm`` application
+  // desc = how the dual player evaluates group rates: ``hard`` uses thresholded decisions ``I[p >= fairness_threshold]`` (Proxy-Lagrangian), while ``soft`` uses expected probabilities ``p``
+  std::string fairness_dual_mode = "hard";
+
+  // desc = used only in ``regression``, ``binary``, ``fairgbm``, ``multiclassova`` and ``cross-entropy`` applications
   // desc = adjusts initial score to the mean of labels for faster convergence
   bool boost_from_average = true;
 
@@ -1338,8 +1373,12 @@ struct Config {
   // descl2 = ``auc``, `AUC <https://en.wikipedia.org/wiki/Receiver_operating_characteristic#Area_under_the_curve>`__
   // descl2 = ``average_precision``, `average precision score <https://scikit-learn.org/stable/modules/generated/sklearn.metrics.average_precision_score.html>`__
   // descl2 = ``r2``, `R-squared <https://scikit-learn.org/stable/modules/generated/sklearn.metrics.r2_score.html>`__
-  // descl2 = ``binary_logloss``, `log loss <https://en.wikipedia.org/wiki/Cross_entropy>`__, aliases: ``binary``
+  // descl2 = ``binary_logloss``, `log loss <https://en.wikipedia.org/wiki/Cross_entropy>`__, aliases: ``binary``, ``fairgbm``, ``fair_binary``
   // descl2 = ``binary_error``, for one sample: ``0`` for correct classification, ``1`` for error classification
+  // descl2 = ``fpr_diff``, max-minus-min group False Positive Rate disparity across ``Dataset.constraint_group`` at ``fairness_threshold`` (aliases: ``fpr_parity``, ``predictive_equality``)
+  // descl2 = ``fnr_diff``, max-minus-min group False Negative Rate disparity across ``Dataset.constraint_group`` at ``fairness_threshold`` (aliases: ``fnr_parity``, ``equal_opportunity``)
+  // descl2 = ``equalized_odds_diff``, ``max(fpr_diff, fnr_diff)`` across ``Dataset.constraint_group`` at ``fairness_threshold`` (alias: ``equalized_odds``)
+  // descl2 = ``demographic_parity_diff``, max-minus-min group Positive Prediction Rate disparity across ``Dataset.constraint_group`` at ``fairness_threshold`` (aliases: ``demographic_parity``, ``statistical_parity``)
   // descl2 = ``auc_mu``, `AUC-mu <https://proceedings.mlr.press/v97/kleiman19a.html>`__
   // descl2 = ``multi_logloss``, log loss for multi-class classification, aliases: ``multiclass``, ``softmax``, ``multiclassova``, ``multiclass_ova``, ``ova``, ``ovr``
   // descl2 = ``multi_binary_logloss``, mean binary log loss across all ``[num_data, num_class]`` targets for ``multi_label`` classification, aliases: ``multi_label``, ``multilabel``, ``multi_binary``, ``binary_multi``, ``multilabel_logloss``
@@ -1657,6 +1696,8 @@ inline std::string ParseObjectiveAlias(const std::string& type) {
     return "regression_l1";
   } else if (type == std::string("focal") || type == std::string("binary_focal") || type == std::string("focal_loss")) {
     return "binary";
+  } else if (type == std::string("fairgbm") || type == std::string("fair_binary")) {
+    return "fairgbm";
   } else if (type == std::string("multiclass") || type == std::string("softmax")) {
     return "multiclass";
   } else if (type == std::string("multiclassova") || type == std::string("multiclass_ova") || type == std::string("ova") || type == std::string("ovr")) {
@@ -1701,8 +1742,18 @@ inline std::string ParseMetricAlias(const std::string& type) {
     return "rmse";
   } else if (type == std::string("regression_l1") || type == std::string("l1") || type == std::string("mean_absolute_error") || type == std::string("mae")) {
     return "l1";
-  } else if (type == std::string("binary_logloss") || type == std::string("binary")) {
+  } else if (type == std::string("binary_logloss") || type == std::string("binary")
+             || type == std::string("fairgbm") || type == std::string("fair_binary")) {
     return "binary_logloss";
+  } else if (type == std::string("fpr_diff") || type == std::string("fpr_parity") || type == std::string("predictive_equality")) {
+    return "fpr_diff";
+  } else if (type == std::string("fnr_diff") || type == std::string("fnr_parity") || type == std::string("equal_opportunity")) {
+    return "fnr_diff";
+  } else if (type == std::string("equalized_odds_diff") || type == std::string("equalized_odds")) {
+    return "equalized_odds_diff";
+  } else if (type == std::string("demographic_parity_diff") || type == std::string("demographic_parity")
+             || type == std::string("statistical_parity")) {
+    return "demographic_parity_diff";
   } else if (type == std::string("focal") || type == std::string("binary_focal") || type == std::string("focal_loss")) {
     return "binary_focal";
   } else if (type == std::string("ndcg") || type == std::string("lambdarank") || type == std::string("rank_xendcg")

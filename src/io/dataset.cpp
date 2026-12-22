@@ -2729,6 +2729,8 @@ bool Dataset::SetIntField(const char* field_name, const int* field_data,
     metadata_.SetPosition(field_data, num_element);
   } else if (name == std::string("era")) {
     metadata_.SetEra(field_data, num_element);
+  } else if (name == std::string("constraint_group")) {
+    metadata_.SetConstraintGroup(field_data, num_element);
   } else {
     return false;
   }
@@ -2792,6 +2794,9 @@ bool Dataset::GetIntField(const char* field_name, data_size_t* out_len,
     *out_len = (*out_ptr != nullptr) ? num_data_ : 0;
   } else if (name == std::string("era")) {
     *out_ptr = metadata_.eras();
+    *out_len = (*out_ptr != nullptr) ? num_data_ : 0;
+  } else if (name == std::string("constraint_group")) {
+    *out_ptr = metadata_.constraint_groups();
     *out_len = (*out_ptr != nullptr) ? num_data_ : 0;
   } else {
     return false;

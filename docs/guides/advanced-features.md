@@ -801,3 +801,48 @@ bst = flc.train(
     callbacks=[flc.early_stopping(15)],
 )
 ```
+
+---
+
+## 16. Fairness-Constrained Boosting (`objective="fairgbm"`)
+
+Falcata provides native CPU and CUDA **FairGBM** (a non-degrading one-sided Proxy-Lagrangian cross-entropy variant inspired by Cruz et al., *FairGBM: Gradient Boosting with Fairness Constraints*, ICLR 2023, `arXiv:2209.07850`) for binary classification under group fairness constraints across sensitive attributes `constraint_group`:
+
+- **Transactional Proxy-Lagrangian dual ascent with nonnegative Hessians**:
+  - Pass per-row integer group identifiers via `flc.Dataset(X, label=y, constraint_group=s)` (or `dataset.set_constraint_group(s)`). Unique integer IDs are remapped in sorted order to dense zero-based indices (up to `4,096` distinct groups) and persisted in Dataset `.bin` caches.
+  - On boosting round $t$, the **primal player** computes gradients and Hessians at scores $z^{(t)}$ using the current committed multipliers $\lambda^{(t)}$ ($\lambda^{(0)} = 0$ on round 0) over a dataset-average-normalized convex combination of cross-entropy surrogates with cancellation-free sigmoid tails (`hess >= 0`, preserving baseline average Hessian scale across arbitrary group counts $G$ and $\lambda_{\max}$). For error-rate constraints (`equalized_odds`, `fpr_parity`, `fnr_parity`), only above-midpoint error groups receive added cross-entropy penalty (avoiding intentional error injection on advantaged groups); `demographic_parity` applies two-sided penalties toward parity.
+  - In parallel, the **dual player** evaluates per-group rates via a deterministic CSR-per-group reduction (zero FP64 atomics on CUDA) using either thresholded decisions $\mathbb{I}[p_i \ge \tau]$ (`fairness_dual_mode="hard"`, default) or expected probabilities $p_i$ (`fairness_dual_mode="soft"`), comparing each active group against the exact max-min midpoint $\frac{1}{2}(\max_g r_g + \min_g r_g)$ so dual activation matches $\max_g r_g - \min_g r_g > \text{fairness\_slack}$ for any $G \ge 2$. Updated multipliers $\lambda^{(t+1)} \in [0, \lambda_{\max}]$ are staged and committed **only** when iteration $t$ is kept (and restored on `rollback_one_iter()` and early-stopping truncation, with a bounded rollback history of 512 rounds).
+  - Fully compatible with Falcata's quantized GPU histograms, oblivious trees, honest trees, early stopping, `rollback_one_iter()`, `reset_parameter()`, `falcata.compress()`, and `pred_contrib` / `pred_interactions`, with **zero inference overhead**.
+- **Supported fairness constraints (`fairness_constraint`)**:
+  - `"equalized_odds"` (default): simultaneous FPR and FNR parity across groups.
+  - `"fpr_parity"` (alias `"predictive_equality"`): False Positive Rate parity.
+  - `"fnr_parity"` (alias `"equal_opportunity"`): False Negative Rate parity.
+  - `"demographic_parity"` (alias `"statistical_parity"`): Positive Prediction Rate parity.
+- **Built-in CPU & CUDA fairness metrics**: Monitor `"fpr_diff"`, `"fnr_diff"`, `"equalized_odds_diff"` (`max(fpr_diff, fnr_diff)`), and `"demographic_parity_diff"` (max-minus-min group rate disparity at `fairness_threshold`, lower is better) on any single-output binary Dataset with `constraint_group`, for both `objective="binary"` and `objective="fairgbm"`. Groups with zero relevant class weight are excluded; if fewer than 2 active groups remain, the metric returns `0.0`.
+- **Key parameters**: `fairness_constraint`, `fairness_multiplier_lr` (default `0.1`), `fairness_threshold` (default `0.5`), `fairness_slack` (default `0.0`), `fairness_multiplier_max` (default `100.0`), `fairness_dual_mode` (`"hard"` | `"soft"`).
+- **Constraints & lifecycle notes**: Requires `boosting="gbdt"`, at least 2 (and at most 4,096) distinct `constraint_group` values, finite non-negative sample weights, and single-GPU / single-machine training (rejects `rf`, `dart`, `nesterov`, `langevin`, `bagging_by_query`, `row_mult`, `num_gpu > 1`, `trees_per_gradient > 1`, `vector_leaf`, and focal/unbalance modifiers). Dual Lagrange multipliers are not persisted in text/binary model files, so `init_model` continuation and `refit()` restart dual multipliers from `0` (with a warning on `init_model`).
+
+```python
+import falcata as flc
+
+dtrain = flc.Dataset(X_train, label=y_train, constraint_group=s_train)
+dvalid = flc.Dataset(X_val, label=y_val, reference=dtrain, constraint_group=s_val)
+
+bst = flc.train(
+    {
+        "objective": "fairgbm",
+        "fairness_constraint": "equalized_odds",
+        "fairness_multiplier_lr": 0.25,
+        "fairness_threshold": 0.5,
+        "fairness_slack": 0.01,
+        "metric": ["binary_logloss", "auc", "equalized_odds_diff", "fpr_diff", "fnr_diff"],
+        "device_type": "cuda",
+        "num_leaves": 31,
+        "learning_rate": 0.05,
+        "verbosity": -1,
+    },
+    dtrain,
+    num_boost_round=200,
+    valid_sets=[dvalid],
+)
+```

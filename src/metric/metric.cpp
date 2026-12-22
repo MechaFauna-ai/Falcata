@@ -9,6 +9,7 @@
 #include <string>
 
 #include "binary_metric.hpp"
+#include "fairness_metric.hpp"
 #include "map_metric.hpp"
 #include "multi_quantile_metric.hpp"
 #include "multiclass_metric.hpp"
@@ -19,6 +20,7 @@
 #include "xentropy_metric.hpp"
 
 #include "cuda/cuda_binary_metric.hpp"
+#include "cuda/cuda_fairness_metric.hpp"
 #include "cuda/cuda_multi_quantile_metric.hpp"
 #include "cuda/cuda_multiclass_metric.hpp"
 #include "cuda/cuda_regression_metric.hpp"
@@ -55,6 +57,14 @@ Metric* Metric::CreateMetric(const std::string& type, const Config& config) {
       return new CUDABinaryFocalMetric(config);
     } else if (type == std::string("binary_error")) {
       return new CUDABinaryErrorMetric(config);
+    } else if (type == std::string("fpr_diff")) {
+      return new CUDAFPRDiffMetric(config);
+    } else if (type == std::string("fnr_diff")) {
+      return new CUDAFNRDiffMetric(config);
+    } else if (type == std::string("equalized_odds_diff")) {
+      return new CUDAEqualizedOddsDiffMetric(config);
+    } else if (type == std::string("demographic_parity_diff")) {
+      return new CUDADemographicParityDiffMetric(config);
     } else if (type == std::string("auc")) {
       Log::Warning("Metric auc is not implemented in cuda version. Fall back to evaluation on CPU.");
       return new AUCMetric(config);
@@ -131,6 +141,14 @@ Metric* Metric::CreateMetric(const std::string& type, const Config& config) {
       return new BinaryFocalMetric(config);
     } else if (type == std::string("binary_error")) {
       return new BinaryErrorMetric(config);
+    } else if (type == std::string("fpr_diff")) {
+      return new FPRDiffMetric(config);
+    } else if (type == std::string("fnr_diff")) {
+      return new FNRDiffMetric(config);
+    } else if (type == std::string("equalized_odds_diff")) {
+      return new EqualizedOddsDiffMetric(config);
+    } else if (type == std::string("demographic_parity_diff")) {
+      return new DemographicParityDiffMetric(config);
     } else if (type == std::string("auc")) {
       return new AUCMetric(config);
     } else if (type == std::string("average_precision")) {

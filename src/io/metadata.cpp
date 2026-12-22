@@ -27,12 +27,14 @@ namespace Falcata {
 namespace {
 
 // Little-endian magic tag identifying the optional trailing binary metadata extension
-// (bit 0 = label_upper_bound, bit 1 = positions + position_ids, bit 2 = eras + num_eras).
+// (bit 0 = label_upper_bound, bit 1 = positions + position_ids, bit 2 = eras + num_eras,
+//  bit 3 = constraint_groups + num_constraint_groups).
 constexpr uint64_t kMetadataExtMagic = 0x464C434D45544131ULL;
 constexpr uint32_t kMetadataExtFlagUpperBound = 1u;
 constexpr uint32_t kMetadataExtFlagPositions = 2u;
 constexpr uint32_t kMetadataExtFlagEras = 4u;
-constexpr uint32_t kMetadataExtKnownFlags = kMetadataExtFlagUpperBound | kMetadataExtFlagPositions | kMetadataExtFlagEras;
+constexpr uint32_t kMetadataExtFlagConstraintGroups = 8u;
+constexpr uint32_t kMetadataExtKnownFlags = kMetadataExtFlagUpperBound | kMetadataExtFlagPositions | kMetadataExtFlagEras | kMetadataExtFlagConstraintGroups;
 
 size_t CheckedAddSize(size_t a, size_t b, const char* what) {
   if (b > std::numeric_limits<size_t>::max() - a) {
@@ -53,14 +55,16 @@ size_t ComputeMetadataExtensionBytes(data_size_t num_data,
                                      const std::vector<data_size_t>& positions,
                                      const std::vector<std::string>& position_ids,
                                      const std::vector<data_size_t>& eras,
+                                     const std::vector<data_size_t>& constraint_groups,
                                      size_t* out_total_str_bytes) {
   const bool has_upper = !label_upper_bound.empty();
   const bool has_pos = !positions.empty();
   const bool has_eras = !eras.empty();
+  const bool has_cgroups = !constraint_groups.empty();
   if (out_total_str_bytes != nullptr) {
     *out_total_str_bytes = 0;
   }
-  if (!has_upper && !has_pos && !has_eras) {
+  if (!has_upper && !has_pos && !has_eras && !has_cgroups) {
     return 0;
   }
   size_t ext = VirtualFileWriter::AlignedSize(sizeof(uint64_t));
@@ -117,6 +121,18 @@ size_t ComputeMetadataExtensionBytes(data_size_t num_data,
         ext,
         VirtualFileWriter::AlignedSize(CheckedMulSize(sizeof(data_size_t), static_cast<size_t>(num_data), "eras")),
         "eras");
+  }
+  if (has_cgroups) {
+    if (static_cast<data_size_t>(constraint_groups.size()) != num_data) {
+      Log::Fatal("Cannot save binary dataset: constraint_groups length (%zu) != num_data (%d)",
+                 constraint_groups.size(), num_data);
+    }
+    ext = CheckedAddSize(ext, VirtualFileWriter::AlignedSize(sizeof(int32_t)), "num_constraint_groups");
+    ext = CheckedAddSize(
+        ext,
+        VirtualFileWriter::AlignedSize(
+            CheckedMulSize(sizeof(data_size_t), static_cast<size_t>(num_data), "constraint_groups")),
+        "constraint_groups");
   }
   return ext;
 }
@@ -331,6 +347,17 @@ void Metadata::Init(const Metadata& fullset, const data_size_t* used_indices, da
     eras_.clear();
     num_eras_ = 0;
   }
+  if (!fullset.constraint_groups_.empty()) {
+    std::vector<data_size_t> subset_raw(static_cast<size_t>(num_used_indices));
+#pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(static, 512) if (num_used_indices >= 1024)
+    for (data_size_t i = 0; i < num_used_indices; ++i) {
+      subset_raw[static_cast<size_t>(i)] = fullset.constraint_groups_[used_indices[i]];
+    }
+    SetConstraintGroup(subset_raw.data(), num_used_indices);
+  } else {
+    constraint_groups_.clear();
+    num_constraint_groups_ = 0;
+  }
 }
 
 void Metadata::PartitionLabel(const std::vector<data_size_t>& used_indices) {
@@ -371,6 +398,14 @@ void Metadata::PartitionLabel(const std::vector<data_size_t>& used_indices) {
       subset_raw[static_cast<size_t>(i)] = eras_[used_indices[i]];
     }
     SetEra(subset_raw.data(), num_data_);
+  }
+  if (!constraint_groups_.empty()) {
+    std::vector<data_size_t> subset_raw(static_cast<size_t>(num_data_));
+#pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(static, 512) if (num_data_ >= 1024)
+    for (data_size_t i = 0; i < num_data_; ++i) {
+      subset_raw[static_cast<size_t>(i)] = constraint_groups_[used_indices[i]];
+    }
+    SetConstraintGroup(subset_raw.data(), num_data_);
   }
 }
 
@@ -971,6 +1006,38 @@ void Metadata::SetEra(const data_size_t* eras, data_size_t len) {
 #endif  // USE_CUDA
 }
 
+void Metadata::SetConstraintGroup(const data_size_t* constraint_groups, data_size_t len) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  if (constraint_groups == nullptr || len == 0) {
+    constraint_groups_.clear();
+    num_constraint_groups_ = 0;
+#ifdef USE_CUDA
+    if (cuda_metadata_ != nullptr) {
+      cuda_metadata_->SetConstraintGroup(nullptr, 0);
+    }
+#endif  // USE_CUDA
+    return;
+  }
+  if (num_data_ != len) {
+    Log::Fatal("Constraint group size (%i) doesn't match data size (%i)", len, num_data_);
+  }
+  std::vector<data_size_t> unique_groups(constraint_groups, constraint_groups + len);
+  std::sort(unique_groups.begin(), unique_groups.end());
+  unique_groups.erase(std::unique(unique_groups.begin(), unique_groups.end()), unique_groups.end());
+  num_constraint_groups_ = static_cast<int32_t>(unique_groups.size());
+  constraint_groups_.resize(static_cast<size_t>(num_data_));
+#pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(static, 512) if (num_data_ >= 1024)
+  for (data_size_t i = 0; i < num_data_; ++i) {
+    const auto it = std::lower_bound(unique_groups.begin(), unique_groups.end(), constraint_groups[i]);
+    constraint_groups_[static_cast<size_t>(i)] = static_cast<data_size_t>(it - unique_groups.begin());
+  }
+#ifdef USE_CUDA
+  if (cuda_metadata_ != nullptr) {
+    cuda_metadata_->SetConstraintGroup(constraint_groups_.data(), num_data_);
+  }
+#endif  // USE_CUDA
+}
+
 void Metadata::InsertQueries(const data_size_t* queries, data_size_t start_index, data_size_t len) {
   if (!queries) {
     Log::Fatal("Passed null queries");
@@ -1174,7 +1241,7 @@ void Metadata::FinishLoad() {
 void Metadata::CreateCUDAMetadata(const int gpu_device_id) {
   cuda_metadata_.reset(new CUDAMetadata(gpu_device_id));
   cuda_metadata_->Init(label_, weights_, query_boundaries_, query_weights_, init_score_,
-                       positions_, label_upper_bound_, eras_);
+                       positions_, label_upper_bound_, eras_, constraint_groups_);
 }
 #endif  // USE_CUDA
 
@@ -1227,6 +1294,8 @@ void Metadata::LoadFromMemory(const void* memory, size_t memory_size) {
   position_load_from_file_ = false;
   eras_.clear();
   num_eras_ = 0;
+  constraint_groups_.clear();
+  num_constraint_groups_ = 0;
   if (reader.Remaining() > 0) {
     const uint64_t magic = reader.ReadAligned<uint64_t>();
     if (magic != kMetadataExtMagic) {
@@ -1310,6 +1379,37 @@ void Metadata::LoadFromMemory(const void* memory, size_t memory_size) {
       }
       ++era_version_;
     }
+    if ((flags & kMetadataExtFlagConstraintGroups) != 0u) {
+      const int32_t loaded_num_cgroups = reader.ReadAligned<int32_t>();
+      if (loaded_num_cgroups < 0 || (num_data_ > 0 && loaded_num_cgroups == 0) ||
+          loaded_num_cgroups > num_data_) {
+        Log::Fatal("Binary dataset metadata is corrupt: invalid num_constraint_groups=%d (num_data=%d)",
+                   loaded_num_cgroups, num_data_);
+      }
+      const char* cg_ptr = reader.TakeArray(static_cast<size_t>(num_data_), sizeof(data_size_t), true);
+      constraint_groups_.resize(static_cast<size_t>(num_data_));
+      num_constraint_groups_ = loaded_num_cgroups;
+      if (num_data_ > 0) {
+        std::memcpy(constraint_groups_.data(), cg_ptr, sizeof(data_size_t) * static_cast<size_t>(num_data_));
+      }
+      std::vector<uint8_t> seen(static_cast<size_t>(loaded_num_cgroups), 0u);
+      int32_t num_seen = 0;
+      for (data_size_t i = 0; i < num_data_; ++i) {
+        const data_size_t cg = constraint_groups_[static_cast<size_t>(i)];
+        if (cg < 0 || cg >= num_constraint_groups_) {
+          Log::Fatal("Binary dataset metadata is corrupt: constraint_group index %d out of [0, %d)",
+                     cg, num_constraint_groups_);
+        }
+        if (seen[static_cast<size_t>(cg)] == 0u) {
+          seen[static_cast<size_t>(cg)] = 1u;
+          ++num_seen;
+        }
+      }
+      if (num_seen != loaded_num_cgroups) {
+        Log::Fatal("Binary dataset metadata is corrupt: declared num_constraint_groups=%d but only %d distinct groups present",
+                   loaded_num_cgroups, num_seen);
+      }
+    }
     if (reader.Remaining() != 0) {
       Log::Fatal("Binary dataset metadata is corrupt: %zu unexpected trailing bytes after extension",
                  reader.Remaining());
@@ -1332,13 +1432,15 @@ void Metadata::SaveBinaryToFile(BinaryWriter* writer) const {
   const bool has_upper = !label_upper_bound_.empty();
   const bool has_pos = !positions_.empty();
   const bool has_eras = !eras_.empty();
-  if (has_upper || has_pos || has_eras) {
+  const bool has_cgroups = !constraint_groups_.empty();
+  if (has_upper || has_pos || has_eras || has_cgroups) {
     size_t total_str_bytes = 0;
     (void)ComputeMetadataExtensionBytes(
-        num_data_, label_upper_bound_, positions_, position_ids_, eras_, &total_str_bytes);
+        num_data_, label_upper_bound_, positions_, position_ids_, eras_, constraint_groups_, &total_str_bytes);
     const uint32_t flags = (has_upper ? kMetadataExtFlagUpperBound : 0u) |
                            (has_pos ? kMetadataExtFlagPositions : 0u) |
-                           (has_eras ? kMetadataExtFlagEras : 0u);
+                           (has_eras ? kMetadataExtFlagEras : 0u) |
+                           (has_cgroups ? kMetadataExtFlagConstraintGroups : 0u);
     writer->AlignedWrite(&kMetadataExtMagic, sizeof(kMetadataExtMagic));
     writer->AlignedWrite(&flags, sizeof(flags));
     if (has_upper) {
@@ -1364,6 +1466,10 @@ void Metadata::SaveBinaryToFile(BinaryWriter* writer) const {
       writer->AlignedWrite(&num_eras_, sizeof(num_eras_));
       writer->AlignedWrite(eras_.data(), sizeof(data_size_t) * num_data_);
     }
+    if (has_cgroups) {
+      writer->AlignedWrite(&num_constraint_groups_, sizeof(num_constraint_groups_));
+      writer->AlignedWrite(constraint_groups_.data(), sizeof(data_size_t) * num_data_);
+    }
   }
   if (num_init_score_ > 0) {
     Log::Warning("Please note that `init_score` is not saved in binary file.\n"
@@ -1385,7 +1491,8 @@ size_t Metadata::SizesInByte() const {
   }
   size = CheckedAddSize(
       size,
-      ComputeMetadataExtensionBytes(num_data_, label_upper_bound_, positions_, position_ids_, eras_, nullptr),
+      ComputeMetadataExtensionBytes(
+          num_data_, label_upper_bound_, positions_, position_ids_, eras_, constraint_groups_, nullptr),
       "metadata extension");
   return size;
 }

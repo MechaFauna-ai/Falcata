@@ -10,6 +10,7 @@
 #include <string>
 
 #include "binary_objective.hpp"
+#include "fairgbm_objective.hpp"
 #include "multi_label_objective.hpp"
 #include "multi_quantile_objective.hpp"
 #include "multi_regression_objective.hpp"
@@ -23,6 +24,7 @@
 #include <Falcata/cuda/cuda_objective_function.hpp>
 
 #include "cuda/cuda_binary_objective.hpp"
+#include "cuda/cuda_fairgbm_objective.hpp"
 #include "cuda/cuda_multi_quantile_objective.hpp"
 #include "cuda/cuda_multiclass_objective.hpp"
 #include "cuda/cuda_rank_objective.hpp"
@@ -50,6 +52,8 @@ ObjectiveFunction* ObjectiveFunction::CreateObjectiveFunctionCUDA(const std::str
     return new CUDARegressionPoissonLoss(config);
   } else if (type == std::string("binary")) {
     return new CUDABinaryLogloss(config);
+  } else if (type == std::string("fairgbm")) {
+    return new CUDAFairGBMLoss(config);
   } else if (type == std::string("lambdarank")) {
     return new CUDALambdarankNDCG(config);
   } else if (type == std::string("rank_xendcg")) {
@@ -93,7 +97,7 @@ ObjectiveFunction* ObjectiveFunction::CreateObjectiveFunctionCUDA(const std::str
 
 bool ObjectiveFunction::HasCUDAObjective(const std::string& type) {
   // the types CreateObjectiveFunctionCUDA builds a CUDA class for
-  for (const char* cuda_type : {"regression", "regression_l1", "quantile", "multi_quantile", "huber", "fair", "poisson", "binary",
+  for (const char* cuda_type : {"regression", "regression_l1", "quantile", "multi_quantile", "huber", "fair", "poisson", "binary", "fairgbm",
                                 "lambdarank", "rank_xendcg", "query_softmax", "yetirank", "multi_regression", "multiclass", "multiclassova", "multi_label",
                                 "cross_entropy", "cross_entropy_lambda", "mape", "gamma", "tweedie",
                                 "survival_aft", "survival_cox", "rmse_with_uncertainty"}) {
@@ -162,6 +166,8 @@ ObjectiveFunction* ObjectiveFunction::CreateObjectiveFunction(const std::string&
       return new RegressionPoissonLoss(config);
     } else if (type == std::string("binary")) {
       return new BinaryLogloss(config);
+    } else if (type == std::string("fairgbm")) {
+      return new FairGBMLoss(config);
     } else if (type == std::string("lambdarank")) {
       return new LambdarankNDCG(config);
     } else if (type == std::string("rank_xendcg")) {
@@ -226,6 +232,8 @@ ObjectiveFunction* ObjectiveFunction::CreateObjectiveFunction(const std::string&
     return new RegressionPoissonLoss(strs);
   } else if (type == std::string("binary")) {
     return new BinaryLogloss(strs);
+  } else if (type == std::string("fairgbm")) {
+    return new FairGBMLoss(strs);
   } else if (type == std::string("lambdarank")) {
     return new LambdarankNDCG(strs);
   } else if (type == std::string("rank_xendcg")) {
