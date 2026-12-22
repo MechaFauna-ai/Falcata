@@ -16,7 +16,7 @@ def test_native_small_n_catalog_scaling():
     assert "gbdt_small_n_fine" not in names_large
     bal_large = next(s for s in specs_large if s.name == "gbdt_balanced")
     assert bal_large.params["min_data_in_leaf"] == 20
-    assert bal_large.num_boost_round is None
+    assert bal_large.num_boost_round == 1000
 
     # Small N (n_rows=800 -> fold_n=640, leaf_scale=0.15 -> 20*0.15=3).
     specs_small = flc.default_diverse_specs(

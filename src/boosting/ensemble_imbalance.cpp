@@ -185,6 +185,13 @@ std::vector<Family> StandardFamilies(const std::string& task, const std::string&
           Int("min_data_in_leaf", 10), Num("lambda_l2", 2.0)},
          all, 1.0, false, false, -1, -1},
     };
+    if (!standard && has_categoricals) {
+      f.push_back({"gbdt_cat_rand",
+                   {Str("boosting", "gbdt"), Int("cat_random_search", 16), Int("max_depth", 7), Int("num_leaves", 63),
+                    Num("learning_rate", 0.05), Num("feature_fraction", 0.75), Int("min_data_in_leaf", 20),
+                    Num("lambda_l2", 2.0)},
+                   all, 1.0, false, false, -1, -1});
+    }
     if (standard) {
       f.push_back({"oblivious_d6",
                    {Str("boosting", "gbdt"), Str("tree_growth", "oblivious"), Int("max_depth", 6), Int("num_leaves", 64),
@@ -327,15 +334,44 @@ std::vector<Family> StandardFamilies(const std::string& task, const std::string&
         Num("learning_rate", 0.05), Num("feature_fraction", 0.8), Num("feature_fraction_bynode", 0.7),
         Int("min_data_in_leaf", 15), Num("lambda_l2", 1.0)},
        all, 1.0, false, false, -1, -1},
-      {"dart_med",
-       {Str("boosting", "dart"), Int("max_depth", 6), Int("num_leaves", 63), Num("learning_rate", 0.1),
-        Num("drop_rate", 0.1), Num("feature_fraction", 0.75), Int("min_data_in_leaf", 20), Num("lambda_l2", 1.0)},
-       all, 1.0, false, false, 250, 0},
-      {"rf_deep", RandomForest(is_binary), all, 1.0, false, false, standard ? 250 : 200, 0},
-      {"ert_deep", ErtDeep(is_binary), all, 1.0, false, false, standard ? 300 : 200, 0},
   };
-
-  if (standard) {
+  if (!standard) {
+    // Fast preset stays 100% Phase-1 parallel (no DART/RF/oblivious drain) while adding high-Elo pure-tree
+    // families (gbdt_path_smooth_pruned, gbdt_heavy_reg, ert_deep, gbdt_cat_rand, and lean gbdt_fine_fast).
+    f.push_back({"gbdt_path_smooth_pruned",
+                 {Str("boosting", "gbdt"), Int("max_depth", 8), Int("num_leaves", 127), Num("learning_rate", 0.04),
+                  Num("feature_fraction", 0.7), Num("feature_fraction_bynode", 0.7), Num("path_smooth", 10.0),
+                  Num("post_prune_gamma", 0.5), Int("min_data_in_leaf", 15), Num("lambda_l2", 2.0)},
+                 all, 1.0, false, false, -1, -1});
+    f.push_back({"gbdt_heavy_reg",
+                 {Str("boosting", "gbdt"), Int("max_depth", 7), Int("num_leaves", 63), Num("learning_rate", 0.03),
+                  Num("feature_fraction", 0.6), Num("bagging_fraction", 0.8), Int("bagging_freq", 1),
+                  Num("lambda_l1", 1.0), Num("lambda_l2", 10.0), Int("min_data_in_leaf", 40)},
+                 all, 1.0, false, false, -1, -1});
+    f.push_back({"ert_deep", ErtDeep(is_binary), all, 1.0, false, false, 200, 0});
+    if (has_categoricals) {
+      f.push_back({"gbdt_cat_rand",
+                   {Str("boosting", "gbdt"), Int("cat_random_search", 16), Int("max_depth", 7), Int("num_leaves", 63),
+                    Num("learning_rate", 0.05), Num("feature_fraction", 0.75), Int("min_data_in_leaf", 20),
+                    Num("lambda_l2", 2.0)},
+                   all, 1.0, false, false, -1, -1});
+    }
+    if (task == "regression") {
+      f.push_back({"gbdt_fine_fast",
+                   {Str("boosting", "gbdt"), Int("max_depth", 10), Int("num_leaves", 127), Num("learning_rate", 0.04),
+                    Num("feature_fraction", 0.75), Int("min_data_in_leaf", 5), Num("min_sum_hessian_in_leaf", 1e-4),
+                    Num("lambda_l2", 2.0)},
+                   all, 1.0, false, false, -1, -1});
+    }
+  } else {
+    // Preserve exact family ordering (and therefore per-family RNG seeds) for standard/automl/max/tabarena.
+    f.push_back({"dart_med",
+                 {Str("boosting", "dart"), Int("max_depth", 6), Int("num_leaves", 63), Num("learning_rate", 0.1),
+                  Num("drop_rate", 0.1), Num("feature_fraction", 0.75), Int("min_data_in_leaf", 20),
+                  Num("lambda_l2", 1.0)},
+                 all, 1.0, false, false, 250, 0});
+    f.push_back({"rf_deep", RandomForest(is_binary), all, 1.0, false, false, 250, 0});
+    f.push_back({"ert_deep", ErtDeep(is_binary), all, 1.0, false, false, 300, 0});
     f.push_back({"oblivious_d6",
                  {Str("boosting", "gbdt"), Str("tree_growth", "oblivious"), Int("max_depth", 6), Int("num_leaves", 64),
                   Num("learning_rate", 0.06), Num("feature_fraction", 0.75), Int("min_data_in_leaf", 20),
@@ -612,9 +648,9 @@ std::vector<Family> ImbalancedFamilies(const std::string& preset,
                preset.c_str());
   }
   const bool expand_rounds = (default_num_boost_round == 500 && default_early_stopping_rounds > 0);
-  const int shallow_rounds = expand_rounds ? 1000 : -1;
-  const int asl_rounds = expand_rounds ? 1500 : -1;
-  const int asl_es = (expand_rounds && default_early_stopping_rounds == 50) ? 75 : -1;
+  const int shallow_rounds = expand_rounds ? (standard ? 1000 : 800) : -1;
+  const int asl_rounds = expand_rounds ? (standard ? 1500 : 800) : -1;
+  const int asl_es = (expand_rounds && default_early_stopping_rounds == 50) ? (standard ? 75 : 50) : -1;
   const int obl_asl_rounds = expand_rounds ? 1000 : -1;
   constexpr double kAuto = -1.0;
   const auto rus = RowMultPolicy::kBalancedRUS;
@@ -635,6 +671,18 @@ std::vector<Family> ImbalancedFamilies(const std::string& preset,
       // draws a fresh balanced sample from the full majority class instead of freezing one subsample per fold.
       {"rf_rus", RandomForest(true), rus_dyn, kAuto, false, false, standard ? 250 : 200, 0},
   };
+  if (!standard) {
+    f.push_back({"gbdt_imb_shallow_reg",
+                 {Str("boosting", "gbdt"), Int("max_depth", 3), Int("num_leaves", 7), Num("learning_rate", 0.04),
+                  Int("min_data_in_leaf", 50), Num("min_sum_hessian_in_leaf", 1e-4), Num("feature_fraction", 0.35),
+                  Num("lambda_l1", 1.0), Num("lambda_l2", 15.0), Num("bagging_fraction", 0.80), Int("bagging_freq", 1)},
+                 all, 1.0, false, false, shallow_rounds, -1});
+    f.push_back({"gbdt_asl_neg2",
+                 {Str("boosting", "gbdt"), Int("max_depth", 6), Int("num_leaves", 63), Num("learning_rate", 0.05),
+                  Num("feature_fraction", 0.75), Int("min_data_in_leaf", 20), Num("lambda_l2", 2.0),
+                  Num("asl_gamma_neg", 2.0)},
+                 all, 1.0, false, false, asl_rounds, asl_es});
+  }
   if (standard) {
     f.push_back({"et_gbdt_rus",
                  {Str("boosting", "gbdt"), Bool("extra_trees", true), Int("max_depth", 7), Int("num_leaves", 63),
@@ -763,9 +811,11 @@ void ApplySmallNScaling(std::vector<Family>* families,
     max_mdl = static_cast<int>(cap64);
   }
 
+  const bool expand_small_n_rounds = (default_num_boost_round == 500 && default_early_stopping_rounds > 0);
   for (auto& fam : *families) {
     bool is_gbdt = true;
     bool is_linear = false;
+    bool is_oblivious = false;
     int mdl_idx = -1;
     bool has_msh = false;
     for (size_t i = 0; i < fam.params.size(); ++i) {
@@ -774,6 +824,8 @@ void ApplySmallNScaling(std::vector<Family>* families,
         is_gbdt = (fam.params[i].value == "gbdt");
       } else if (key == "linear_tree") {
         is_linear = (fam.params[i].value == "true");
+      } else if (key == "tree_growth") {
+        is_oblivious = (fam.params[i].value == "oblivious");
       } else if (key == "min_data_in_leaf") {
         mdl_idx = static_cast<int>(i);
       } else if (key == "min_sum_hessian_in_leaf") {
@@ -796,15 +848,16 @@ void ApplySmallNScaling(std::vector<Family>* families,
     if (!has_msh) {
       fam.params.push_back(Num("min_sum_hessian_in_leaf", 1e-4));
     }
-    if (is_gbdt) {
-      if (fam.num_boost_round < 0 && default_num_boost_round == 500) {
+    if (is_gbdt && !is_oblivious && expand_small_n_rounds) {
+      // Lift unset (-1) and fast-preset imbalanced (<1000) GBDTs to 1000 rounds on small-N when early stopping is on.
+      if (fam.num_boost_round < 1000) {
         fam.num_boost_round = 1000;
       }
     }
   }
 
   const int fine_mdl = std::max(2, std::min(5, max_mdl > 0 ? max_mdl : 5));
-  const int fine_rounds = (default_num_boost_round == 500) ? 1500 : default_num_boost_round;
+  const int fine_rounds = expand_small_n_rounds ? 1500 : default_num_boost_round;
   const int fine_es = (default_early_stopping_rounds == 50) ? 60 : default_early_stopping_rounds;
   families->push_back(
       {"gbdt_small_n_fine",
@@ -823,7 +876,7 @@ void ApplyRegressionConvergence(std::vector<Family>* families,
     return;
   }
   const bool standard = (preset == "standard" || preset == "automl" || IsMaxPreset(preset));
-  if (!standard || default_num_boost_round != 500 || default_early_stopping_rounds <= 0) {
+  if ((!standard && preset != "fast") || default_num_boost_round != 500 || default_early_stopping_rounds <= 0) {
     return;
   }
   for (auto& fam : *families) {
@@ -838,6 +891,17 @@ void ApplyRegressionConvergence(std::vector<Family>* families,
       }
     }
     if (!is_gbdt) {
+      continue;
+    }
+    if (!standard) {
+      // Fast regression convergence: lift the 500-round cap to 1000 for moderate-leaf GBDTs (800 for 255-leaf
+      // gbdt_deep on large-N, while preserving small-N scaling's 1000 rounds when fold_n < 5000) and keep default
+      // early-stopping patience so fast stays quick on GPU.
+      const std::string fname(fam.name);
+      const int fast_cap = (fname == "gbdt_deep") ? 800 : 1000;
+      if (!is_oblivious) {
+        fam.num_boost_round = std::max(fam.num_boost_round, fast_cap);
+      }
       continue;
     }
     const std::string fname(fam.name);
@@ -1002,8 +1066,11 @@ int ComputeEnsembleAutoNFold(const std::string& preset, int64_t n_rows, int64_t 
                min_class_count, n_rows);
   }
   int target = 5;
+  const bool class_ok = (min_class_count == 0 || min_class_count >= 8);
   if ((preset == "standard" || preset == "automl" || IsMaxPreset(preset)) && n_rows >= 40 && n_rows <= 250000 &&
-      (min_class_count == 0 || min_class_count >= 8)) {
+      class_ok) {
+    target = 8;
+  } else if (preset == "fast" && n_rows >= 40 && n_rows <= 3000 && class_ok) {
     target = 8;
   }
   if (min_class_count > 0 && min_class_count < target) {

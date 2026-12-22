@@ -40,6 +40,10 @@ def test_native_auto_max_bin_policy():
 
 
 def test_native_auto_nfold_policy():
+    assert _auto_nfold_native("fast", 39, 0) == 5
+    assert _auto_nfold_native("fast", 40, 0) == 8
+    assert _auto_nfold_native("fast", 3000, 8) == 8
+    assert _auto_nfold_native("fast", 3001, 8) == 5
     assert _auto_nfold_native("fast", 5000, 0) == 5
     assert _auto_nfold_native("standard", 39, 0) == 5
     assert _auto_nfold_native("standard", 40, 0) == 8
@@ -183,7 +187,7 @@ def test_diverse_ensemble_auto_max_bin_and_auto_nfold(device_type):
         device_type=device_type,
         seed=42,
     ).fit(X_tr, y_tr)
-    assert ens_fixed.nfold_ == 5
+    assert ens_fixed.nfold_ == 8
     assert ens_fixed.auto_max_bin_ is None
 
     ens_pinned = flc.DiverseEnsemble(

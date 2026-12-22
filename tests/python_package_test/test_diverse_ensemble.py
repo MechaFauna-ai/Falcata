@@ -1526,7 +1526,7 @@ def test_model_spec_rows_validation_and_native_catalog():
         flc.DiverseEnsemble(task="regression", imbalance=True)
     with pytest.raises(ValueError, match="imbalance_threshold"):
         flc.DiverseEnsemble(imbalance_threshold=0.9)
-    assert [len(flc.imbalanced_diverse_specs(p)) for p in ("fast", "standard", "automl")] == [5, 15, 18]
+    assert [len(flc.imbalanced_diverse_specs(p)) for p in ("fast", "standard", "automl")] == [7, 15, 18]
     by_name = {sp.name: sp for sp in flc.imbalanced_diverse_specs("automl")}
     assert by_name["gbdt_imb_shallow_reg"].params["max_depth"] == 3
     assert by_name["gbdt_imb_d2_reg"].params["max_depth"] == 2

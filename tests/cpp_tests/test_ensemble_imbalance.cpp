@@ -69,7 +69,7 @@ TEST(EnsembleImbalance, ProfileUnweightedWeightedAndFlipped) {
 }
 
 TEST(EnsembleImbalance, FamilyCatalogPresets) {
-  EXPECT_EQ(Count(Families("fast"), "\"name\""), 5u);
+  EXPECT_EQ(Count(Families("fast"), "\"name\""), 7u);
   const std::string std_imb = Families("standard");
   EXPECT_EQ(Count(std_imb, "\"name\""), 15u);
   EXPECT_NE(std_imb.find("\"et_gbdt_asl_neg2\""), std::string::npos);
@@ -95,13 +95,16 @@ TEST(EnsembleImbalance, FamilyCatalogPresets) {
   EXPECT_EQ(FLC_EnsembleDiverseFamilies("binary", "fast", 0, 1, 1, 0, &len, nullptr), 0);
   std::string unified(static_cast<size_t>(len), '\0');
   ASSERT_EQ(FLC_EnsembleDiverseFamilies("binary", "fast", 0, 1, 1, len, &len, unified.data()), 0);
-  EXPECT_EQ(Count(unified, "\"name\""), 13u);  // 7 standard + 1 oblique + 5 imbalanced
+  EXPECT_EQ(Count(unified, "\"name\""), 15u);  // 7 standard + 1 oblique + 7 imbalanced
+  EXPECT_NE(unified.find("\"gbdt_path_smooth_pruned\""), std::string::npos);
+  EXPECT_NE(unified.find("\"gbdt_asl_neg2\""), std::string::npos);
   EXPECT_NE(unified.find("\"row_policy\":6"), std::string::npos);  // dynamic per-tree RUS for rf_rus
 
   EXPECT_EQ(FLC_EnsembleDiverseFamilies("binary", "standard", 0, 1, 1, 0, &len, nullptr), 0);
   std::string std_cat(static_cast<size_t>(len), '\0');
   ASSERT_EQ(FLC_EnsembleDiverseFamilies("binary", "standard", 0, 1, 1, len, &len, std_cat.data()), 0);
   EXPECT_NE(std_cat.find("\"oblivious_d6\""), std::string::npos);
+  EXPECT_NE(std_cat.find("\"row_policy\":6"), std::string::npos);  // dynamic per-tree RUS for rf_rus
 }
 
 TEST(EnsembleImbalance, BuildRowMultNonPositiveRatioIsAuto) {

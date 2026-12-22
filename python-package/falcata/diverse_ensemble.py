@@ -1274,7 +1274,7 @@ def imbalanced_diverse_specs(preset: str = "standard") -> List[ModelSpec]:
     Parameters
     ----------
     preset : {"fast", "standard", "automl", "max", "tabarena"}, default="standard"
-        Number of imbalance-aware families: 5 (``"fast"``), 15 (``"standard"``), 18 (``"automl"``), or
+        Number of imbalance-aware families: 7 (``"fast"``), 15 (``"standard"``), 18 (``"automl"``), or
         23 (``"max"``/``"tabarena"``, adding stronger ASL, LDAM, and low-LR shallow regularized families).
     """
     if preset not in ("fast", "standard", "automl", "max", "tabarena"):
@@ -3155,6 +3155,17 @@ class DiverseEnsemble:
                     if str(_canonicalize_params(sp.params).get("tree_growth", "leaf_wise")).strip().lower()
                     != "oblivious"
                 ]
+            if bool(canon_base.get("monotone_constraints")):
+                # rf_breiman_leaves=true is rejected by Config when monotone_constraints is active; strip it from
+                # auto-catalog RF/ERT families so monotone_constraints works end-to-end across all presets.
+                cleaned_specs: List[ModelSpec] = []
+                for sp in self.specs_:
+                    if _parse_bool_param(_canonicalize_params(sp.params).get("rf_breiman_leaves", False)):
+                        new_p = {k: v for k, v in sp.params.items() if k != "rf_breiman_leaves"}
+                        cleaned_specs.append(dataclasses.replace(sp, params=new_p))
+                    else:
+                        cleaned_specs.append(sp)
+                self.specs_ = cleaned_specs
         if self.task != "binary" and any(
             isinstance(sp.rows, (BalancedRUS, BalancedROS)) or sp.tomek for sp in self.specs_
         ):
@@ -3249,6 +3260,15 @@ class DiverseEnsemble:
 
         # Fit optional native CatBoost-style 1-way + 2-way fold-clean CTR pool once
         # (scalar tasks and multiclass tasks with 2 < num_class <= 12).
+        canon_base_auto = _canonicalize_params(base_params)
+        has_fixed_width_params = (
+            bool(canon_base_auto.get("monotone_constraints"))
+            or bool(canon_base_auto.get("feature_contri"))
+            or bool(canon_base_auto.get("max_bin_by_feature"))
+            or bool(canon_base_auto.get("cegb_penalty_feature_coupled"))
+            or bool(canon_base_auto.get("cegb_penalty_feature_lazy"))
+            or bool(canon_base_auto.get("interaction_constraints"))
+        )
         cat_ctr_fit_s = 0.0
         X_after_ctr: Any = X
         cat_ctr_is_true = isinstance(self.cat_ctr, (bool, np.bool_)) and bool(self.cat_ctr)
@@ -3264,7 +3284,11 @@ class DiverseEnsemble:
         ctr_task_ok = self.task != "multiclass" or (
             (cat_ctr_is_true and 2 <= self.num_class_ <= 64) or (self.cat_ctr == "auto" and mc_auto_ok)
         )
-        use_cat_ctr = ctr_task_ok and self._should_apply_cat_ctr(ctr_cat_indices, ctr_cat_cards)
+        use_cat_ctr = (
+            ctr_task_ok
+            and self._should_apply_cat_ctr(ctr_cat_indices, ctr_cat_cards)
+            and (cat_ctr_is_true or not has_fixed_width_params)
+        )
         rsfc_task_ok = self.task != "multiclass" or (
             (self.cat_ctr_rsfc is True and 2 <= self.num_class_ <= 64)
             or (self.cat_ctr_rsfc == "auto" and 2 < self.num_class_ <= 12)
@@ -3287,6 +3311,7 @@ class DiverseEnsemble:
                     self.cat_ctr_rsfc == "auto"
                     and self.cat_ctr is not False
                     and self.specs_input is None
+                    and not has_fixed_width_params
                     and not rsfc_rare_mixed
                     and n_rows >= 250
                     and (self._n_raw_features or 0) <= 250
@@ -3363,6 +3388,7 @@ class DiverseEnsemble:
         use_fi = self.feature_interactions is True or (
             self.feature_interactions == "auto"
             and self.specs_input is None
+            and not has_fixed_width_params
             and fp_mc_ok
             and n_rows >= 100
             and (self._n_raw_features or 0) <= 250
@@ -3371,6 +3397,7 @@ class DiverseEnsemble:
         use_gb = self.groupby_aggs is True or (
             self.groupby_aggs == "auto"
             and self.specs_input is None
+            and not has_fixed_width_params
             and fp_mc_ok
             and n_rows >= 100
             and (self._n_raw_features or 0) <= 250
@@ -3381,8 +3408,8 @@ class DiverseEnsemble:
         fp_max_cat_card = max(ctr_cat_cards, default=0)
         use_freq = self.freq_encoding is True or (
             self.freq_encoding == "auto"
-            and is_hi_preset
             and self.specs_input is None
+            and not has_fixed_width_params
             and fp_mc_ok
             and n_rows >= 250
             and (self._n_raw_features or 0) <= 250
@@ -3390,8 +3417,8 @@ class DiverseEnsemble:
         )
         use_rs = self.row_stats is True or (
             self.row_stats == "auto"
-            and is_hi_preset
             and self.specs_input is None
+            and not has_fixed_width_params
             and fp_mc_ok
             and n_rows >= 2500
             and (self._n_raw_features or 0) <= 500
@@ -3402,6 +3429,7 @@ class DiverseEnsemble:
                 self.sparse_svd == "auto"
                 and is_hi_preset
                 and self.specs_input is None
+                and not has_fixed_width_params
                 and self.task != "multiclass"
                 and n_rows >= 2500
                 and (self._n_raw_features or 0) <= 500
@@ -3551,7 +3579,10 @@ class DiverseEnsemble:
         self.na_summary_blocks_ = 0
         if self._n_raw_features is not None and self._n_raw_features >= 1:
             want_na = self.missing_summary is True or (
-                self.missing_summary == "auto" and self.na_rate_ >= 0.01 and self._n_raw_features >= 4
+                self.missing_summary == "auto"
+                and not has_fixed_width_params
+                and self.na_rate_ >= 0.01
+                and self._n_raw_features >= 4
             )
             if want_na:
                 na_blocks = min(4, int(self._n_raw_features))
@@ -3747,7 +3778,12 @@ class DiverseEnsemble:
 
         # Optional Stage-1 GPU batched successive-halving screening wave (preset="max"/"tabarena" or opt-in).
         has_fold_oof_encoder = self.cat_ctr_applied_ or (
-            self.feature_pool_ is not None and (self.feature_pool_.num_groupby_ > 0 or self.feature_pool_.num_freq_ > 0)
+            self.feature_pool_ is not None
+            and (
+                self.feature_pool_.num_groupby_ > 0
+                or self.feature_pool_.num_freq_ > 0
+                or self.feature_pool_.num_row_stats_ > 0
+            )
         )
         self.successive_halving_applied_ = False
         self.stage1_n_candidates_ = 0

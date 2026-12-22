@@ -111,12 +111,12 @@ def test_diverse_ensemble_skewed_target_end_to_end(device_type):
     if device_type == "cuda" and os.environ.get("TASK", "") != "cuda":
         pytest.skip("CUDA tests run under TASK=cuda")
     rng = np.random.default_rng(99)
-    n = 700
+    n = 1000
     X = rng.normal(size=(n, 6)).astype(np.float32)
     z = 5.0 + 1.2 * X[:, 0] + 0.9 * X[:, 1] - 0.7 * X[:, 2] * X[:, 3]
     y = np.exp(z + rng.normal(scale=0.15, size=n)).astype(np.float32)
-    X_tr, X_te = X[:560], X[560:]
-    y_tr, y_te = y[:560], y[560:]
+    X_tr, X_te = X[:750], X[750:]
+    y_tr, y_te = y[:750], y[750:]
 
     is_cpu = device_type == "cpu"
     common = {
@@ -149,7 +149,8 @@ def test_diverse_ensemble_skewed_target_end_to_end(device_type):
     pred_on = ens_on.predict(X_te)
     assert np.all(np.isfinite(pred_on))
     rmse_on = float(np.sqrt(np.mean((y_te - pred_on) ** 2)))
-    # On strongly exponential target, log1p family should dramatically improve RMSE.
+    # On strongly exponential target, log1p family should improve both OOF and held-out RMSE.
+    assert ens_on.selection_.oof_metric < ens_off.selection_.oof_metric
     assert rmse_on < rmse_off
 
     # Compression + pickle roundtrip preserve exact predictions when log1p family survives.
