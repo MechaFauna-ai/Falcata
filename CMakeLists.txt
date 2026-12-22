@@ -1386,6 +1386,7 @@ if(BUILD_CPP_TEST)
       tests/cpp_tests/test_ebm.cpp
       tests/cpp_tests/test_survival_forest.cpp
       tests/cpp_tests/test_catset_forest.cpp
+      tests/cpp_tests/test_cuda_oblivious_cegb.cpp
       tests/cpp_tests/test_distributional_math.cpp
       tests/cpp_tests/test_threshold_dictionary_bounds.cpp
       tests/cpp_tests/test_trees_to_dataframe.cpp

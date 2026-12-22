@@ -158,6 +158,13 @@ class TreeLearner {
    */
   virtual void ComputePGBMLeafVariance(Tree* /*tree*/) const {}
 
+  /*!
+   * \brief Synchronize forest-wide CEGB first-use (coupled) feature history from existing trees
+   *        (used on model continuation / merge, refit, rollback, and rotating feature views).
+   */
+  virtual void SyncCEGBUsedFeatures(const std::vector<int>& /*used_real_features*/,
+                                    bool /*reset_existing*/) {}
+
   TreeLearner() = default;
   /*! \brief Disable copy */
   TreeLearner& operator=(const TreeLearner&) = delete;

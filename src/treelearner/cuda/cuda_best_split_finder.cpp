@@ -694,9 +694,14 @@ void CUDABestSplitFinder::ResetConfig(const Config* config, const hist_t* cuda_h
   // Re-derive CEGB penalties from the reset config while preserving per-model
   // usage history (matching CPU CostEfficientGradientBoosting::Init, which keeps
   // feature_used_in_data_ and is_feature_used_in_split_ across parameter resets).
-  SetCEGB(config->cegb_penalty_feature_coupled, config->cegb_penalty_feature_lazy,
-          config->cegb_tradeoff, config->cegb_penalty_split, train_data_,
-          /*preserve_history=*/true);
+  // Skip leaf-wise CEGB allocation entirely when oblivious growth is active.
+  if (config->tree_growth == std::string("oblivious")) {
+    SetCEGB({}, {}, 0.0, 0.0, train_data_, /*preserve_history=*/false);
+  } else {
+    SetCEGB(config->cegb_penalty_feature_coupled, config->cegb_penalty_feature_lazy,
+            config->cegb_tradeoff, config->cegb_penalty_split, train_data_,
+            /*preserve_history=*/true);
+  }
 }
 
 void CUDABestSplitFinder::UpdateMonotoneConstraints(const Config* config) {
@@ -726,7 +731,8 @@ void CUDABestSplitFinder::SetCEGB(
   const Dataset* train_data,
   const bool preserve_history) {
   cegb_tradeoff_ = cegb_tradeoff;
-  cegb_tradeoff_times_penalty_split_ = cegb_tradeoff * cegb_penalty_split;
+  cegb_tradeoff_times_penalty_split_ =
+      (cegb_tradeoff > 0.0 && cegb_penalty_split > 0.0) ? (cegb_tradeoff * cegb_penalty_split) : 0.0;
   cegb_penalty_feature_coupled_ = cegb_penalty_feature_coupled;
   cegb_penalty_feature_lazy_ = cegb_penalty_feature_lazy;
   if (!cegb_penalty_feature_coupled_.empty() &&
@@ -737,11 +743,16 @@ void CUDABestSplitFinder::SetCEGB(
       cegb_penalty_feature_lazy_.size() != static_cast<size_t>(train_data->num_total_features())) {
     Log::Fatal("cegb_penalty_feature_lazy should be the same size as feature number.");
   }
-  cegb_has_lazy_ = !cegb_penalty_feature_lazy_.empty();
-  // Active iff there is a split penalty, coupled penalty, or lazy feature penalty.
-  cegb_use_ = (cegb_tradeoff_times_penalty_split_ != 0.0) ||
-              !cegb_penalty_feature_coupled_.empty() ||
-              cegb_has_lazy_;
+  const bool any_pos_coupled = std::any_of(
+      cegb_penalty_feature_coupled_.begin(), cegb_penalty_feature_coupled_.end(),
+      [](double v) { return v > 0.0; });
+  const bool any_pos_lazy = std::any_of(
+      cegb_penalty_feature_lazy_.begin(), cegb_penalty_feature_lazy_.end(),
+      [](double v) { return v > 0.0; });
+  cegb_has_lazy_ = (cegb_tradeoff > 0.0) && any_pos_lazy;
+  // Active iff tradeoff > 0 and there is a positive split, coupled, or lazy penalty.
+  cegb_use_ = (cegb_tradeoff > 0.0) &&
+              ((cegb_tradeoff_times_penalty_split_ > 0.0) || any_pos_coupled || cegb_has_lazy_);
   if (!cegb_use_) {
     cegb_is_feature_used_in_split_.clear();
     cuda_cegb_lazy_bitset_.Clear();
@@ -864,6 +875,131 @@ void CUDABestSplitFinder::MarkFeatureUsedInSplit(const int inner_feature_index) 
                                        count, __FILE__, __LINE__);
     }
   }
+}
+
+void CUDABestSplitFinder::SyncCEGBUsedFeatures(const std::vector<int>& used_real_features,
+                                               bool reset_existing) {
+  if (!cegb_use_ || cegb_penalty_feature_coupled_.empty() || train_data_ == nullptr) {
+    return;
+  }
+  if (reset_existing ||
+      cegb_is_feature_used_in_split_.size() != static_cast<size_t>(num_features_)) {
+    cegb_is_feature_used_in_split_.assign(static_cast<size_t>(num_features_), 0);
+  }
+  for (int rf : used_real_features) {
+    const int inner = train_data_->InnerFeatureIndex(rf);
+    if (inner >= 0 && inner < num_features_) {
+      cegb_is_feature_used_in_split_[static_cast<size_t>(inner)] = 1;
+    }
+  }
+  cegb_host_task_penalty_.assign(num_tasks_, 0.0);
+  for (int task_index = 0; task_index < num_tasks_; ++task_index) {
+    const int inner_fidx = split_find_tasks_[task_index].inner_feature_index;
+    if (!cegb_is_feature_used_in_split_[static_cast<size_t>(inner_fidx)]) {
+      const int real_fidx = cegb_task_real_fidx_[task_index];
+      if (cegb_penalty_feature_coupled_[real_fidx] > 0.0) {
+        cegb_host_task_penalty_[task_index] =
+            cegb_tradeoff_ * cegb_penalty_feature_coupled_[real_fidx];
+      }
+    }
+  }
+  if (num_tasks_ > 0 && cuda_task_cegb_penalty_.Size() >= static_cast<size_t>(num_tasks_)) {
+    if (exec_stream_ != nullptr) {
+      CopyFromHostToCUDADeviceAsync<double>(cuda_task_cegb_penalty_.RawData(),
+                                            cegb_host_task_penalty_.data(),
+                                            static_cast<size_t>(num_tasks_), exec_stream_, __FILE__, __LINE__);
+      SynchronizeCUDAStream(exec_stream_, __FILE__, __LINE__);
+    } else {
+      CopyFromHostToCUDADevice<double>(cuda_task_cegb_penalty_.RawData(),
+                                       cegb_host_task_penalty_.data(),
+                                       static_cast<size_t>(num_tasks_), __FILE__, __LINE__);
+    }
+  }
+}
+
+void CUDABestSplitFinder::SaveCEGBHistory(std::vector<int8_t>* out_used_features,
+                                          std::vector<uint32_t>* out_lazy_bitset,
+                                          cudaStream_t stream) const {
+  out_used_features->clear();
+  out_lazy_bitset->clear();
+  if (!cegb_use_) {
+    return;
+  }
+  if (!cegb_penalty_feature_coupled_.empty()) {
+    *out_used_features = cegb_is_feature_used_in_split_;
+  }
+  if (cegb_has_lazy_ && cuda_cegb_lazy_bitset_.Size() > 0) {
+    out_lazy_bitset->resize(cuda_cegb_lazy_bitset_.Size());
+    cudaStream_t s = (stream != nullptr) ? stream : exec_stream_;
+    if (s != nullptr) {
+      CopyFromCUDADeviceToHostAsync<uint32_t>(out_lazy_bitset->data(),
+                                              cuda_cegb_lazy_bitset_.RawDataReadOnly(),
+                                              cuda_cegb_lazy_bitset_.Size(), s, __FILE__, __LINE__);
+      SynchronizeCUDAStream(s, __FILE__, __LINE__);
+    } else {
+      CopyFromCUDADeviceToHost<uint32_t>(out_lazy_bitset->data(),
+                                         cuda_cegb_lazy_bitset_.RawDataReadOnly(),
+                                         cuda_cegb_lazy_bitset_.Size(), __FILE__, __LINE__);
+    }
+  }
+}
+
+void CUDABestSplitFinder::RestoreCEGBHistory(const std::vector<int8_t>& used_features,
+                                             const std::vector<uint32_t>& lazy_bitset,
+                                             cudaStream_t stream) {
+  if (!cegb_use_) {
+    return;
+  }
+  cudaStream_t s = (stream != nullptr) ? stream : exec_stream_;
+  if (!cegb_penalty_feature_coupled_.empty()) {
+    if (used_features.size() == static_cast<size_t>(num_features_)) {
+      cegb_is_feature_used_in_split_ = used_features;
+    } else {
+      cegb_is_feature_used_in_split_.assign(static_cast<size_t>(num_features_), 0);
+    }
+    cegb_host_task_penalty_.assign(num_tasks_, 0.0);
+    for (int task_index = 0; task_index < num_tasks_; ++task_index) {
+      const int inner_fidx = split_find_tasks_[task_index].inner_feature_index;
+      if (!cegb_is_feature_used_in_split_[static_cast<size_t>(inner_fidx)]) {
+        const int real_fidx = cegb_task_real_fidx_[task_index];
+        if (cegb_penalty_feature_coupled_[real_fidx] > 0.0) {
+          cegb_host_task_penalty_[task_index] =
+              cegb_tradeoff_ * cegb_penalty_feature_coupled_[real_fidx];
+        }
+      }
+    }
+    if (num_tasks_ > 0 && cuda_task_cegb_penalty_.Size() >= static_cast<size_t>(num_tasks_)) {
+      if (s != nullptr) {
+        CopyFromHostToCUDADeviceAsync<double>(cuda_task_cegb_penalty_.RawData(),
+                                              cegb_host_task_penalty_.data(),
+                                              static_cast<size_t>(num_tasks_), s, __FILE__, __LINE__);
+      } else {
+        CopyFromHostToCUDADevice<double>(cuda_task_cegb_penalty_.RawData(),
+                                         cegb_host_task_penalty_.data(),
+                                         static_cast<size_t>(num_tasks_), __FILE__, __LINE__);
+      }
+    }
+  }
+  if (cegb_has_lazy_ && cuda_cegb_lazy_bitset_.Size() > 0) {
+    if (lazy_bitset.size() == cuda_cegb_lazy_bitset_.Size()) {
+      if (s != nullptr) {
+        CopyFromHostToCUDADeviceAsync<uint32_t>(cuda_cegb_lazy_bitset_.RawData(),
+                                                lazy_bitset.data(),
+                                                lazy_bitset.size(), s, __FILE__, __LINE__);
+      } else {
+        CopyFromHostToCUDADevice<uint32_t>(cuda_cegb_lazy_bitset_.RawData(),
+                                           lazy_bitset.data(),
+                                           lazy_bitset.size(), __FILE__, __LINE__);
+      }
+    } else {
+      SetCUDAMemoryAsync<uint32_t>(cuda_cegb_lazy_bitset_.RawData(), 0,
+                                   cuda_cegb_lazy_bitset_.Size(), s, __FILE__, __LINE__);
+    }
+  }
+}
+
+void CUDABestSplitFinder::ClearCEGBHistory(cudaStream_t stream) {
+  RestoreCEGBHistory({}, {}, stream);
 }
 
 void CUDABestSplitFinder::BeforeTrain(const std::vector<int8_t>& is_feature_used_bytree) {

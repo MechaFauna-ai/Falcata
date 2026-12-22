@@ -117,8 +117,14 @@ class GOSSStrategy : public SampleStrategy {
     bag_data_indices_.resize(num_data_);
     bagging_runner_.ReSize(num_data_);
     ResetBaggingRands(is_change_dataset);
+    const bool was_use_subset = is_use_subset_;
     is_use_subset_ = false;
-    if (!disable_subset_bagging_ && config_->era_split_mode == std::string("none") &&
+    const bool need_no_subset =
+        disable_subset_bagging_ ||
+        config_->era_split_mode != std::string("none") ||
+        !config_->cegb_penalty_feature_lazy.empty() ||
+        !config_->cegb_penalty_feature_coupled.empty();
+    if (!need_no_subset &&
         config_->top_rate + config_->other_rate <= 0.5) {
       auto bag_data_cnt = static_cast<data_size_t>((config_->top_rate + config_->other_rate) * num_data_);
       bag_data_cnt = std::max(1, bag_data_cnt);
@@ -131,6 +137,8 @@ class GOSSStrategy : public SampleStrategy {
         tmp_subset_->CopyFeatureMapperFrom(train_data_);
       }
       is_use_subset_ = true;
+    } else if (was_use_subset) {
+      tmp_subset_.reset();
     }
     // flag to not bagging first
     bag_data_cnt_ = num_data_;

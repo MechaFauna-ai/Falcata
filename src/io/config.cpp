@@ -399,7 +399,40 @@ void Config::Set(const std::unordered_map<std::string, std::string>& params) {
   }
   GetTreeLearnerType(params, &tree_learner);
 
+  // Validate raw CEGB scalar/vector tokens before Common::Atof clamps "inf"/"infinity" to 1e308.
+  auto check_finite_raw_double = [](const std::string& token, const char* param_name) {
+    const std::string trimmed = Common::Trim(token);
+    if (trimmed.empty()) return;
+    char* endptr = nullptr;
+    const double val = std::strtod(trimmed.c_str(), &endptr);
+    if (endptr != trimmed.c_str() && (!std::isfinite(val) || val < 0.0)) {
+      Log::Fatal("%s must contain finite non-negative values (got \"%s\").",
+                 param_name, trimmed.c_str());
+    }
+  };
+  for (const char* scalar_key : {"cegb_tradeoff", "cegb_penalty_split"}) {
+    auto it = params.find(scalar_key);
+    if (it != params.end() && !it->second.empty()) {
+      check_finite_raw_double(it->second, scalar_key);
+    }
+  }
+  for (const char* vec_key : {"cegb_penalty_feature_coupled", "cegb_penalty_feature_lazy"}) {
+    auto it = params.find(vec_key);
+    if (it != params.end() && !it->second.empty()) {
+      for (const auto& tok : Common::Split(it->second.c_str(), ',')) {
+        check_finite_raw_double(tok, vec_key);
+      }
+    }
+  }
+
   GetMembersFromString(params);
+  // Allow reset_parameter with explicitly empty penalty vectors (e.g. []) to clear prior penalties.
+  if (params.count("cegb_penalty_feature_coupled") > 0 && params.at("cegb_penalty_feature_coupled").empty()) {
+    cegb_penalty_feature_coupled.clear();
+  }
+  if (params.count("cegb_penalty_feature_lazy") > 0 && params.at("cegb_penalty_feature_lazy").empty()) {
+    cegb_penalty_feature_lazy.clear();
+  }
   if (focal_alpha == 0.0) {
     Log::Fatal("focal_alpha should be in (0, 1) when enabled (or negative to disable)");
   }
@@ -891,10 +924,6 @@ void Config::CheckParamConflict(const std::unordered_map<std::string, std::strin
     if (!feature_contri.empty()) {
       Log::Fatal("tree_growth=oblivious does not support feature_contri.");
     }
-    if (cegb_penalty_split > 0.0 ||
-        !cegb_penalty_feature_coupled.empty() || !cegb_penalty_feature_lazy.empty()) {
-      Log::Fatal("tree_growth=oblivious does not support CEGB feature penalties.");
-    }
     if (missing_value_policy != std::string("default_direction")) {
       Log::Fatal("tree_growth=oblivious does not support missing_value_policy=%s "
                  "(only missing_value_policy=default_direction is supported).",
@@ -1306,6 +1335,26 @@ void Config::CheckParamConflict(const std::unordered_map<std::string, std::strin
       Log::Fatal("Invalid aft_loss_distribution_scale=%g (must be finite, positive, and have finite 1/scale^2).",
                  aft_loss_distribution_scale);
     }
+  }
+  for (size_t i = 0; i < cegb_penalty_feature_coupled.size(); ++i) {
+    const double v = cegb_penalty_feature_coupled[i];
+    if (!std::isfinite(v) || v < 0.0) {
+      Log::Fatal("cegb_penalty_feature_coupled (first_feature_use_penalties) must contain finite non-negative values "
+                 "(got %g at index %zu).", v, i);
+    }
+  }
+  for (size_t i = 0; i < cegb_penalty_feature_lazy.size(); ++i) {
+    const double v = cegb_penalty_feature_lazy[i];
+    if (!std::isfinite(v) || v < 0.0) {
+      Log::Fatal("cegb_penalty_feature_lazy (per_object_feature_penalties) must contain finite non-negative values "
+                 "(got %g at index %zu).", v, i);
+    }
+  }
+  if (!std::isfinite(cegb_tradeoff) || cegb_tradeoff < 0.0) {
+    Log::Fatal("cegb_tradeoff (penalties_coefficient) must be finite and non-negative (got %g).", cegb_tradeoff);
+  }
+  if (!std::isfinite(cegb_penalty_split) || cegb_penalty_split < 0.0) {
+    Log::Fatal("cegb_penalty_split must be finite and non-negative (got %g).", cegb_penalty_split);
   }
   if (linear_split_gain) {
     if (!linear_tree) {

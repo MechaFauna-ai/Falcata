@@ -356,12 +356,13 @@ def test_oblivious_validation_errors():
             flc.Dataset(X, label=y),
             num_boost_round=1,
         )
-    with pytest.raises(flc.basic.FalcataError, match="CEGB"):
-        flc.train(
-            {"tree_growth": "oblivious", "cegb_penalty_split": 1.0, "verbose": -1},
-            flc.Dataset(X, label=y),
-            num_boost_round=1,
-        )
+    # CEGB split/feature penalties are supported for oblivious trees on both CPU and CUDA.
+    bst_cegb = flc.train(
+        {"tree_growth": "oblivious", "cegb_penalty_split": 1.0, "device_type": "cpu", "verbose": -1},
+        flc.Dataset(X, label=y),
+        num_boost_round=1,
+    )
+    assert bst_cegb.num_trees() == 1
     with pytest.raises(flc.basic.FalcataError, match="deterministic"):
         flc.train(
             {

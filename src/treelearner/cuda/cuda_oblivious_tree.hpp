@@ -12,12 +12,14 @@
 #include <Falcata/dataset.h>
 
 #include <cstdint>
+#include <string>
 #include <vector>
 
 #include <Falcata/cuda/cuda_column_data.hpp>
 #include <Falcata/cuda/cuda_tree.hpp>
 
 #include "../col_sampler.hpp"
+#include "../oblivious_cegb.hpp"
 
 namespace Falcata {
 
@@ -174,6 +176,35 @@ class CUDAObliviousTreeTrainer {
                            CUDATree* tree,
                            cudaStream_t stream);
 
+  void SetCEGB(const Config* config, const Dataset* train_data, bool preserve_history) {
+    if (config != nullptr && config->tree_growth == std::string("oblivious") &&
+        (ObliviousCEGBState::HasPenaltyConfig(config) || (preserve_history && cegb_.TrackLazyHistory()))) {
+      cegb_.Configure(config, train_data, preserve_history);
+    } else {
+      cegb_.Reset();
+    }
+  }
+
+  bool HasCEGBState() const {
+    return cegb_.IsActive() || cegb_.TrackLazyHistory();
+  }
+
+  void SyncCEGBUsedFeatures(const std::vector<int>& used_real_features, bool reset_existing) {
+    cegb_.SyncUsedFeatures(used_real_features, reset_existing);
+  }
+
+  ObliviousCEGBState::Snapshot SaveCEGBSnapshot() const {
+    return cegb_.SaveSnapshot();
+  }
+
+  void RestoreCEGBSnapshot(const ObliviousCEGBState::Snapshot& snap) {
+    cegb_.RestoreSnapshot(snap);
+  }
+
+  void ClearCEGBHistory() {
+    cegb_.ClearHistory();
+  }
+
  private:
   void EnsureWholeHostBuffers(size_t need_descs, int max_depth, int max_leaves, bool need_renew);
   void FreePinnedHostBuffers() noexcept;
@@ -221,6 +252,9 @@ class CUDAObliviousTreeTrainer {
   double* h_pinned_renew_h_ = nullptr;
   int32_t* h_pinned_renew_c_ = nullptr;
   size_t h_pinned_renew_cap_ = 0;
+
+  ObliviousCEGBState cegb_;
+  std::vector<data_size_t> h_cegb_used_indices_;
 };
 
 }  // namespace Falcata

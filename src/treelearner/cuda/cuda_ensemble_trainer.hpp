@@ -214,6 +214,8 @@ class CUDAEnsembleTrainer {
     // (scalar/ranking) and member-owned device EF residuals shared across class-parallel slots (multiclass).
     std::vector<int8_t> saved_ef_residuals;
     CUDAVector<int8_t> member_ef_residuals;
+    // Saved per-member CEGB coupled/lazy usage state so shared slots never leak penalty history across members.
+    CUDASingleGPUTreeLearner::CEGBHistorySnapshot saved_cegb_history;
 
     // Dynamic per-iteration bagging buffers (when config.bagging_fraction < 1.0 && bagging_freq > 0).
     CUDAVector<uint8_t> d_eff_row_mult;

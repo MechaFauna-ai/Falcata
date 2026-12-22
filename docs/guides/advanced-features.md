@@ -1148,3 +1148,35 @@ params = {
 }
 bst = flc.train(params, dtrain, num_boost_round=150)
 ```
+
+---
+
+## 25. Feature-Use & Per-Object Penalties (`first_feature_use_penalties`, `per_object_feature_penalties`)
+
+Falcata supports cost-aware split regularization (CEGB and CatBoost-compatible aliases) natively on **both CPU and single-GPU CUDA**, across **both leaf-wise (`tree_growth="leaf_wise"`) and symmetric oblivious (`tree_growth="oblivious"`) trees** (including quantized and non-quantized GPU training):
+
+- **`first_feature_use_penalties`** (alias for `cegb_penalty_feature_coupled`): per-feature penalty paid **once per forest** when a feature is first selected in any split. Encourages feature sparsity on wide datasets (e.g., Numerai) and encodes one-time feature acquisition costs.
+- **`per_object_feature_penalties`** (alias for `cegb_penalty_feature_lazy`): per-feature penalty paid **per training object** that has not yet used that feature in an earlier tree or level, tracked via exact per-row bitsets. Encodes per-sample diagnostic or sensor costs (e.g., `APSFailure`).
+- **`penalties_coefficient`** (alias for `cegb_tradeoff`): global non-negative multiplier scaling all feature and split (`cegb_penalty_split`) penalties.
+
+```python
+import falcata as flc
+
+params = {
+    "objective": "binary",
+    "tree_growth": "oblivious",
+    "max_depth": 6,
+    "penalties_coefficient": 1.0,
+    "first_feature_use_penalties": [0.0, 0.0, 5.0, 20.0],
+    "per_object_feature_penalties": [0.0, 0.0, 0.01, 0.05],
+    "device_type": "cuda",
+}
+bst = flc.train(params, dtrain, num_boost_round=100)
+```
+
+**Behavioral notes:**
+- **Validation & scaling:** Both penalty vectors must have length equal to `num_total_features` and contain finite, non-negative values (`cegb_tradeoff` / `penalties_coefficient` and `cegb_penalty_split` must also be finite and non-negative). Setting `penalties_coefficient=0` short-circuits all penalty calculations.
+- **Parameter resets (`reset_parameter`):** First-use and per-object history are preserved across `reset_parameter` transitions (including toggling a feature's penalty to `0` and back to positive). Passing an empty list `[]` explicitly clears a penalty vector.
+- **Continuation, rollback, refit & rotating views:** Forest-wide first-use (`first_feature_use_penalties`) history is reconstructed from existing tree splits on `init_model` continuation, `refit`, `rollback_one_iter`, and across rotating `feature_views`. Per-object (`per_object_feature_penalties`) row bitsets are session-local because serialized models do not record per-tree row bags.
+- **Honest trees & oblivious gains:** With `honest=True`, per-object penalties apply to the structure-split subset. For oblivious trees, reported `split_gain` distributes each level's penalty proportionally across positive-gain nodes so every node stays non-negative and the level sum matches the exact penalized gain (at the root, `raw_gain - penalty`, matching leaf-wise).
+- **CUDA execution:** When penalties are active on oblivious trees, CUDA uses the host-assisted oblivious path (bypassing the whole-device zero-sync kernel). Unbagged per-object tracking allocates zero bitset memory; bagged per-object tracking allocates bitsets lazily only for features selected in splits and copies active row indices once per tree. Multi-GPU (`num_gpu > 1`) does not support `per_object_feature_penalties`.

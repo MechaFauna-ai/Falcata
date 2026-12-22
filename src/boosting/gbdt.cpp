@@ -27,6 +27,7 @@
 #include <sstream>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -862,6 +863,7 @@ void GBDT::SetFeatureViews(const std::vector<const Dataset*>& views) {
     }
     data_sample_strategy_->SetDisableSubsetBagging(true);
   }
+  SyncCEGBUsedFeaturesFromModels(false);
 }
 
 GBDT::ScopedFeatureViewGuard::ScopedFeatureViewGuard(GBDT* gbdt, int iter) : owner(gbdt) {
@@ -899,6 +901,7 @@ GBDT::ScopedFeatureViewGuard::~ScopedFeatureViewGuard() {
   }
   if (swapped_learner && view_idx < owner->feature_view_learners_.size()) {
     std::swap(owner->tree_learner_, owner->feature_view_learners_[view_idx]);
+    owner->SyncCEGBUsedFeaturesFromModels(false);
   }
   owner->train_data_ = orig_train_data;
   if (owner->train_score_updater_ != nullptr) {
@@ -1511,6 +1514,33 @@ void GBDT::RefitTree(const int* tree_leaf_prediction, const size_t nrow, const s
     }
   }
   InvalidateFlatForest();
+  SyncCEGBUsedFeaturesFromModels(false);
+}
+
+void GBDT::SyncCEGBUsedFeaturesFromModels(bool reset_existing) {
+  if (tree_learner_ == nullptr && feature_view_learners_.empty()) {
+    return;
+  }
+  std::vector<int> used_feats;
+  std::unordered_set<int> seen;
+  for (const auto& tree : models_) {
+    if (tree == nullptr) continue;
+    const int n_splits = tree->num_leaves() - 1;
+    for (int i = 0; i < n_splits; ++i) {
+      const int rf = tree->split_feature(i);
+      if (rf >= 0 && seen.insert(rf).second) {
+        used_feats.push_back(rf);
+      }
+    }
+  }
+  if (tree_learner_ != nullptr) {
+    tree_learner_->SyncCEGBUsedFeatures(used_feats, reset_existing);
+  }
+  for (auto& vl : feature_view_learners_) {
+    if (vl != nullptr) {
+      vl->SyncCEGBUsedFeatures(used_feats, reset_existing);
+    }
+  }
 }
 
 /* If the custom "average" is implemented it will be used in place of the label average (if enabled)
@@ -2562,6 +2592,7 @@ void GBDT::RollbackOneIter() {
     objective_function_->OnRollbackIter();
   }
   InvalidateFlatForest();
+  SyncCEGBUsedFeaturesFromModels(true);
 }
 
 bool GBDT::EvalAndCheckEarlyStopping() {
@@ -3382,6 +3413,15 @@ void GBDT::ResetConfig(const Config* config) {
     }
   }
   try {
+    // If a compact bagging/GOSS subset is active and the new config enables CEGB feature penalties,
+    // restore the full training Dataset on tree_learner_ BEFORE tree_learner_->ResetConfig initializes
+    // CEGB state (otherwise CEGB sizes its row bitsets to the compact subset rather than num_data_).
+    if (train_data_ != nullptr && tree_learner_ != nullptr && data_sample_strategy_ != nullptr &&
+        data_sample_strategy_->is_use_subset() &&
+        (!new_config->cegb_penalty_feature_coupled.empty() ||
+         !new_config->cegb_penalty_feature_lazy.empty())) {
+      tree_learner_->SetBaggingData(nullptr, nullptr, num_data_);
+    }
     if (tree_learner_ != nullptr) {
       tree_learner_->ResetConfig(new_config.get());
       boosting_on_gpu_ = objective_function_ != nullptr && objective_function_->IsCUDAObjective() &&
@@ -3448,6 +3488,9 @@ void GBDT::ResetConfig(const Config* config) {
   // the growth slots read the old config until they take the new one
   const std::unique_ptr<Config> previous_config(config_.release());
   config_.reset(new_config.release());
+  if (!config_->cegb_penalty_feature_coupled.empty() && !models_.empty()) {
+    SyncCEGBUsedFeaturesFromModels(false);
+  }
   if (previous_config != nullptr &&
       previous_config->pgbm_tree_correlation != config_->pgbm_tree_correlation) {
     pgbm_tree_correlation_ = config_->pgbm_tree_correlation;

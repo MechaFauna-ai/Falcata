@@ -895,27 +895,25 @@ Learning Control Parameters
 
    -  used only in ``refit`` task in CLI version or as argument in ``refit`` function in language-specific package
 
--  ``cegb_tradeoff`` :raw-html:`<a id="cegb_tradeoff" title="Permalink to this parameter" href="#cegb_tradeoff">&#x1F517;&#xFE0E;</a>`, default = ``1.0``, type = double, constraints: ``cegb_tradeoff >= 0.0``
+-  ``cegb_tradeoff`` :raw-html:`<a id="cegb_tradeoff" title="Permalink to this parameter" href="#cegb_tradeoff">&#x1F517;&#xFE0E;</a>`, default = ``1.0``, type = double, aliases: ``penalties_coefficient``, constraints: ``cegb_tradeoff >= 0.0``
 
-   -  cost-effective gradient boosting multiplier for all penalties
+   -  cost-effective gradient boosting multiplier for all penalties (CatBoost-compatible alias: ``penalties_coefficient``)
 
 -  ``cegb_penalty_split`` :raw-html:`<a id="cegb_penalty_split" title="Permalink to this parameter" href="#cegb_penalty_split">&#x1F517;&#xFE0E;</a>`, default = ``0.0``, type = double, constraints: ``cegb_penalty_split >= 0.0``
 
    -  cost-effective gradient-boosting penalty for splitting a node
 
--  ``cegb_penalty_feature_lazy`` :raw-html:`<a id="cegb_penalty_feature_lazy" title="Permalink to this parameter" href="#cegb_penalty_feature_lazy">&#x1F517;&#xFE0E;</a>`, default = ``0,0,...,0``, type = multi-double
+-  ``cegb_penalty_feature_lazy`` :raw-html:`<a id="cegb_penalty_feature_lazy" title="Permalink to this parameter" href="#cegb_penalty_feature_lazy">&#x1F517;&#xFE0E;</a>`, default = ``0,0,...,0``, type = multi-double, aliases: ``per_object_feature_penalties``
 
-   -  cost-effective gradient boosting penalty for using a feature
+   -  cost-effective gradient boosting penalty for using a feature (CatBoost-compatible alias: ``per_object_feature_penalties``)
 
-   -  applied per data point
+   -  applied per data point (supported on CPU and single-GPU CUDA for both leaf-wise and oblivious trees)
 
-   -  **CUDA**: not supported with ``device_type=cuda``; use ``cegb_penalty_feature_coupled`` or ``cegb_penalty_split`` instead
+-  ``cegb_penalty_feature_coupled`` :raw-html:`<a id="cegb_penalty_feature_coupled" title="Permalink to this parameter" href="#cegb_penalty_feature_coupled">&#x1F517;&#xFE0E;</a>`, default = ``0,0,...,0``, type = multi-double, aliases: ``first_feature_use_penalties``
 
--  ``cegb_penalty_feature_coupled`` :raw-html:`<a id="cegb_penalty_feature_coupled" title="Permalink to this parameter" href="#cegb_penalty_feature_coupled">&#x1F517;&#xFE0E;</a>`, default = ``0,0,...,0``, type = multi-double
+   -  cost-effective gradient boosting penalty for using a feature (CatBoost-compatible alias: ``first_feature_use_penalties``)
 
-   -  cost-effective gradient boosting penalty for using a feature
-
-   -  applied once per forest
+   -  applied once per forest (supported on CPU and CUDA for both leaf-wise and oblivious trees)
 
 -  ``path_smooth`` :raw-html:`<a id="path_smooth" title="Permalink to this parameter" href="#path_smooth">&#x1F517;&#xFE0E;</a>`, default = ``0``, type = double, constraints: ``path_smooth >=  0.0``
 

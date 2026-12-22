@@ -237,6 +237,9 @@
     <ClInclude Include="..\src\treelearner\monotone_constraints.hpp">
       <Filter>src\treelearner</Filter>
     </ClInclude>
+    <ClInclude Include="..\src\treelearner\oblivious_cegb.hpp">
+      <Filter>src\treelearner</Filter>
+    </ClInclude>
     <ClInclude Include="..\src\treelearner\linear_leaf_solver.h">
       <Filter>src\treelearner</Filter>
     </ClInclude>

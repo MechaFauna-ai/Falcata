@@ -1146,7 +1146,8 @@ void ScoreHostFeatureFromHist(
     uint32_t* best_thr,
     bool* best_def_left,
     std::vector<uint32_t>* best_cat_bins,
-    const double extra_l2 = 0.0) {
+    const double extra_l2 = 0.0,
+    const double feature_penalty = 0.0) {
   const int num_bin = d.num_bin;
   const int32_t min_data = config->min_data_in_leaf;
   const double min_hess = config->min_sum_hessian_in_leaf;
@@ -1229,8 +1230,9 @@ void ScoreHostFeatureFromHist(
         }
       }
       for (int thr = 0; thr <= max_thr; ++thr) {
-        if (has_valid[static_cast<size_t>(thr)] == 1u && is_better(gain_sum[static_cast<size_t>(thr)])) {
-          *best_gain = gain_sum[static_cast<size_t>(thr)];
+        const double adj_g = gain_sum[static_cast<size_t>(thr)] - feature_penalty;
+        if (has_valid[static_cast<size_t>(thr)] == 1u && is_better(adj_g)) {
+          *best_gain = adj_g;
           *best_inner_f = d.inner_feature;
           *best_real_f = d.real_feature;
           *best_is_cat = false;
@@ -1302,8 +1304,9 @@ void ScoreHostFeatureFromHist(
         total_g += delta;
         any_v = true;
       }
-      if (any_v && is_better(total_g)) {
-        *best_gain = total_g;
+      const double adj_g = total_g - feature_penalty;
+      if (any_v && is_better(adj_g)) {
+        *best_gain = adj_g;
         *best_inner_f = d.inner_feature;
         *best_real_f = d.real_feature;
         *best_is_cat = true;
@@ -2100,6 +2103,9 @@ bool CUDAObliviousTreeTrainer::LaunchWholeDeviceAsync(
   if (num_features <= 0 || num_used_data <= 0) {
     return false;
   }
+  if (cegb_.IsActive() || ObliviousCEGBState::IsEnabled(config)) {
+    return false;
+  }
 
   // Test hook: allow direct differential parity tests against the host-assisted reference path.
   if (const char* force_host = std::getenv("FALCATA_TEST_OBLIVIOUS_FORCE_HOST")) {
@@ -2805,6 +2811,27 @@ void CUDAObliviousTreeTrainer::Train(
     return;
   }
 
+  // Ensure oblivious CEGB state is synchronized when penalties are active (handles direct unit-test calls too).
+  if (ObliviousCEGBState::HasPenaltyConfig(config) || cegb_.TrackLazyHistory()) {
+    if (!cegb_.IsConfiguredFor(train_data, config)) {
+      cegb_.Configure(config, train_data, /*preserve_history=*/true);
+    }
+  } else if (cegb_.IsActive()) {
+    cegb_.Reset();
+  }
+  const data_size_t* h_cegb_used_ptr = nullptr;
+  if (cegb_.IsActive() || cegb_.TrackLazyHistory()) {
+    if (cegb_.TrackLazyHistory() && used_indices != nullptr && num_used_data > 0) {
+      h_cegb_used_indices_.resize(static_cast<size_t>(num_used_data));
+      CopyFromCUDADeviceToHostAsync<data_size_t>(
+          h_cegb_used_indices_.data(), used_indices, static_cast<size_t>(num_used_data),
+          stream, __FILE__, __LINE__);
+      SynchronizeCUDAStream(stream, __FILE__, __LINE__);
+      h_cegb_used_ptr = h_cegb_used_indices_.data();
+    }
+    cegb_.BeginTree(h_cegb_used_ptr, num_used_data);
+  }
+
   const bool use_quant = (quant != nullptr && quant->packed_gh != nullptr);
   if (use_quant) {
     CHECK_NOTNULL(quant->grad_scale_ptr);
@@ -3276,6 +3303,7 @@ void CUDAObliviousTreeTrainer::Train(
       size_t host_slice_pos = 0;
       for (int i = 0; i < chunk_n; ++i) {
         const ObliviousFeatureDesc& fd = level_descs[cursor + static_cast<size_t>(i)];
+        const double feat_pen = cegb_.PenaltyForFeature(fd.real_feature);
         if (fd.is_categorical != 0u || fd.num_bin > kMaxSmemBins) {
           const auto& sl = host_slices[host_slice_pos++];
           const int prev_f = best_inner_f;
@@ -3285,25 +3313,28 @@ void CUDAObliviousTreeTrainer::Train(
               h_leaf_g, h_leaf_h, h_leaf_c, h_leaf_out, h_leaf_gain,
               config, tree_counter, d,
               &best_gain, &best_inner_f, &best_real_f, &best_is_cat, &best_use_cat_l2,
-              &best_thr, &best_def_left, &best_cat_bins, extra_l2);
+              &best_thr, &best_def_left, &best_cat_bins, extra_l2, feat_pen);
           if (best_inner_f == fd.inner_feature && (prev_f != fd.inner_feature || best_is_cat || fd.num_bin > kMaxSmemBins)) {
             best_desc = fd;
           }
         } else if (h_chunk_best[static_cast<size_t>(i)].valid != 0u) {
           const auto& c = h_chunk_best[static_cast<size_t>(i)];
-          const bool better = (best_inner_f < 0) ||
-                              (c.total_gain > best_gain) ||
-                              (c.total_gain == best_gain && c.real_feature < best_real_f);
-          if (better) {
-            best_gain = c.total_gain;
-            best_inner_f = c.inner_feature;
-            best_real_f = c.real_feature;
-            best_is_cat = false;
-            best_use_cat_l2 = false;
-            best_thr = c.threshold;
-            best_def_left = (c.default_left != 0u);
-            best_cat_bins.clear();
-            best_desc = fd;
+          const double adj_gain = c.total_gain - feat_pen;
+          if (adj_gain > config->min_gain_to_split) {
+            const bool better = (best_inner_f < 0) ||
+                                (adj_gain > best_gain) ||
+                                (adj_gain == best_gain && c.real_feature < best_real_f);
+            if (better) {
+              best_gain = adj_gain;
+              best_inner_f = c.inner_feature;
+              best_real_f = c.real_feature;
+              best_is_cat = false;
+              best_use_cat_l2 = false;
+              best_thr = c.threshold;
+              best_def_left = (c.default_left != 0u);
+              best_cat_bins.clear();
+              best_desc = fd;
+            }
           }
         }
       }
@@ -3313,6 +3344,8 @@ void CUDAObliviousTreeTrainer::Train(
     if (best_inner_f < 0 || !(best_gain > config->min_gain_to_split)) {
       break;
     }
+    const double level_pen = cegb_.PenaltyForFeature(best_real_f);
+    cegb_.OnSplitSelected(best_real_f, h_cegb_used_ptr, num_used_data);
 
     // Prepare bitsets if categorical.
     std::vector<uint32_t> cat_bitset_inner;
@@ -3457,6 +3490,8 @@ void CUDAObliviousTreeTrainer::Train(
     std::vector<double> next_out(static_cast<size_t>(next_num_leaves), 0.0);
     std::vector<double> next_gain(static_cast<size_t>(next_num_leaves), 0.0);
 
+    const size_t level_split_start = host_splits.size();
+    double sum_raw_level_gain = 0.0;
     for (int u = 0; u < num_level_leaves; ++u) {
       const int left_b = 2 * u;
       const int right_b = 2 * u + 1;
@@ -3477,6 +3512,7 @@ void CUDAObliviousTreeTrainer::Train(
       const double lgain_val = ObliviousLeafGainDevice(lg, lh, lc, pout, l1, l2_eff, max_delta, ps);
       const double rgain_val = ObliviousLeafGainDevice(rg, rh, rc, pout, l1, l2_eff, max_delta, ps);
       const double node_gain = (lc > 0 && rc > 0) ? std::max(0.0, lgain_split + rgain_split - pgain) : 0.0;
+      sum_raw_level_gain += node_gain;
 
       const int32_t tree_leaf_l = bit_to_tree_leaf[static_cast<size_t>(u)];
       const int32_t tree_leaf_r = next_tree_leaf_id++;
@@ -3508,6 +3544,12 @@ void CUDAObliviousTreeTrainer::Train(
         s.cat_bitset_inner = cat_bitset_inner;
       }
       host_splits.push_back(std::move(s));
+    }
+    if (level_pen > 0.0 && sum_raw_level_gain > 0.0) {
+      const double gain_scale = std::max(0.0, 1.0 - level_pen / sum_raw_level_gain);
+      for (size_t idx = level_split_start; idx < host_splits.size(); ++idx) {
+        host_splits[idx].gain *= gain_scale;
+      }
     }
 
     for (int i = 0; i < next_num_leaves; ++i) {
