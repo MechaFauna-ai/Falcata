@@ -960,6 +960,7 @@ int FamilyArchetypeId(const Family& fam) {
   bool is_rf = false;
   bool is_et = false;
   bool is_imb = false;
+  bool is_asl = false;
   for (const auto& p : fam.params) {
     const std::string k(p.key);
     if (k == "tree_growth" && p.value == "oblivious") is_oblivious = true;
@@ -968,10 +969,13 @@ int FamilyArchetypeId(const Family& fam) {
     else if (k == "extra_trees" && p.value == "true") is_et = true;
     else if (k == "is_unbalance" && p.value == "true") is_imb = true;
     else if (k == "objective" && (p.value == "focal" || p.value == "binary_focal")) is_imb = true;
-    else if ((k == "asl_gamma_neg" || k == "binary_pos_margin") && std::stod(p.value) > 0.0) is_imb = true;
+    else if (k == "asl_gamma_neg" && std::stod(p.value) > 0.0) is_asl = true;
+    else if (k == "binary_pos_margin" && std::stod(p.value) > 0.0) is_imb = true;
   }
+  if (is_asl) return 8;
   if (is_imb) return 6;
   if (fam.sparse_pruned) return 7;
+  if (fam.name != nullptr && std::strncmp(fam.name, "gbdt_imb_", 9) == 0) return 9;
   if (is_oblivious) return 2;
   if (is_dart) return 3;
   if (is_rf) return 4;
