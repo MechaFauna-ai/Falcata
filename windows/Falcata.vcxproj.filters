@@ -353,6 +353,9 @@
     <ClCompile Include="..\src\c_api_ebm.cpp">
       <Filter>src</Filter>
     </ClCompile>
+    <ClCompile Include="..\src\c_api_survival_forest.cpp">
+      <Filter>src</Filter>
+    </ClCompile>
     <ClCompile Include="..\src\io\dataset_loader.cpp">
       <Filter>src\io</Filter>
     </ClCompile>
@@ -367,6 +370,9 @@
     </ClCompile>
     <ClCompile Include="..\src\boosting\ebm.cpp">
       <Filter>src\boosting</Filter>
+    </ClCompile>
+    <ClCompile Include="..\src\survival\survival_forest.cpp">
+      <Filter>src</Filter>
     </ClCompile>
     <ClCompile Include="..\src\boosting\gbdt_model_text.cpp">
       <Filter>src\boosting</Filter>

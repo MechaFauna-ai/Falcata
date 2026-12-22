@@ -86,6 +86,7 @@ from .isolation import IsolationForest
 from .neural_tabular import NeuralTabularModel
 from .oblique import ObliquePool
 from .rff_kernel import RFFKernelModel
+from .survival_forest import RandomSurvivalForest, concordance_index, integrated_brier_score
 
 try:
     from .plotting import create_tree_digraph, plot_importance, plot_metric, plot_split_value_histogram, plot_tree
@@ -183,6 +184,9 @@ __all__ = [
     "NeuralTabularModel",
     "ObliquePool",
     "RFFKernelModel",
+    "RandomSurvivalForest",
+    "concordance_index",
+    "integrated_brier_score",
     "get_pickle_format",
     "set_pickle_format",
     "Dataset",
