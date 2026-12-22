@@ -86,6 +86,16 @@
 %ignore FLC_FeaturePoolGetInfoV4;
 %ignore FLC_EnsembleSparseFeatureMaskEx;
 %ignore FLC_ParseDatetimeStrings;
+%ignore FLC_ConformalExpDecayWeights;
+%ignore FLC_ConformalQuantile;
+%ignore FLC_ConformalRegressionCalibrate;
+%ignore FLC_ConformalRegressionPredict;
+%ignore FLC_ConformalCVPlusPrepare;
+%ignore FLC_ConformalCVPlusPredict;
+%ignore FLC_ConformalClassifyCalibrate;
+%ignore FLC_ConformalClassifyPredict;
+%ignore FLC_ConformalRegressionMetrics;
+%ignore FLC_ConformalClassificationMetrics;
 %{
 /* Includes the header in the wrapper code */
 #include "../include/Falcata/export.h"
