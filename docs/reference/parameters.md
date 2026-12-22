@@ -45,7 +45,7 @@ default = `train`, type = enum, options: `train`, `predict`, `convert_model`, `r
 
 #### objective
 
-default = `regression`, type = enum, options: `regression`, `regression_l1`, `huber`, `fair`, `poisson`, `quantile`, `multi_quantile`, `mape`, `gamma`, `tweedie`, `survival_aft`, `survival_cox`, `rmse_with_uncertainty`, `binary`, `multiclass`, `multiclassova`, `multi_label`, `cross_entropy`, `cross_entropy_lambda`, `lambdarank`, `rank_xendcg`, `query_softmax`, `yetirank`, aliases: `objective_type`, `app`, `application`, `loss`
+default = `regression`, type = enum, options: `regression`, `regression_l1`, `huber`, `fair`, `poisson`, `quantile`, `multi_quantile`, `mape`, `gamma`, `tweedie`, `survival_aft`, `survival_cox`, `rmse_with_uncertainty`, `binary`, `fairgbm`, `multiclass`, `multiclassova`, `multi_label`, `cross_entropy`, `cross_entropy_lambda`, `lambdarank`, `rank_xendcg`, `query_softmax`, `yetirank`, aliases: `objective_type`, `app`, `application`, `loss`
 
 - regression application
     - `regression`, L2 loss, aliases: `regression_l2`, `l2`, `mean_squared_error`, `mse`, `l2_root`, `root_mean_squared_error`, `rmse`
@@ -64,6 +64,7 @@ default = `regression`, type = enum, options: `regression`, `regression_l1`, `hu
 - binary classification application
     - `binary`, binary [log loss](https://en.wikipedia.org/wiki/Cross_entropy) classification (or logistic regression)
     - requires labels in {0, 1}; see `cross-entropy` application for general probability labels in [0, 1]
+    - `fairgbm`, fairness-constrained binary classification (alias `fair_binary`) enforcing group fairness across `Dataset.constraint_group` via Proxy-Lagrangian dual ascent (`equalized_odds`, `fpr_parity`, `fnr_parity`, `demographic_parity`)
 - multi-class classification application
     - `multiclass`, [softmax](https://en.wikipedia.org/wiki/Softmax_function) objective function, aliases: `softmax`
     - `multiclassova`, [One-vs-All](https://en.wikipedia.org/wiki/Multiclass_classification#One-vs.-rest) binary objective function, aliases: `multiclass_ova`, `ova`, `ovr`
@@ -1333,11 +1334,53 @@ default = `0.0`, type = double, constraints: `0.0 <= binary_pos_margin <= 50.0`
 - used only in `binary`, `focal`, and `multiclassova` applications
 - LDAM positive-class margin shift delta_pos in [0, 50] (shifts the positive decision margin to `sigmoid * score - binary_pos_margin`, preserving strict convexity when `focal_gamma=0.0` and `asl_gamma_neg=0.0`)
 
+#### fairness_constraint
+
+default = `equalized_odds`, type = string, options: `equalized_odds`, `fpr_parity`, `fnr_parity`, `demographic_parity`
+
+- used only in `fairgbm` binary fairness-constrained boosting
+- group fairness constraint enforced via Proxy-Lagrangian dual ascent: `equalized_odds` (FPR + FNR parity), `fpr_parity` (alias `predictive_equality`), `fnr_parity` (alias `equal_opportunity`), or `demographic_parity` (alias `statistical_parity`)
+
+#### fairness_multiplier_lr
+
+default = `0.1`, type = double, aliases: `multiplier_learning_rate`, constraints: `fairness_multiplier_lr >= 0.0`
+
+- used only in `fairgbm` application
+- dual ascent learning rate for Proxy-Lagrangian group fairness multipliers
+
+#### fairness_threshold
+
+default = `0.5`, type = double, aliases: `fairness_decision_threshold`, constraints: `0.0 < fairness_threshold < 1.0`
+
+- used in `fairgbm` application (hard dual mode) and fairness disparity metrics (`fpr_diff`, `fnr_diff`, `equalized_odds_diff`, `demographic_parity_diff`)
+- classification probability threshold in `(0, 1)` used to evaluate positive predictions
+
+#### fairness_slack
+
+default = `0.0`, type = double, aliases: `fairness_tolerance`, constraints: `fairness_slack >= 0.0`
+
+- used only in `fairgbm` application
+- allowed group disparity tolerance slack before dual multipliers increase
+
+#### fairness_multiplier_max
+
+default = `100.0`, type = double, constraints: `fairness_multiplier_max > 0.0`
+
+- used only in `fairgbm` application
+- upper bound on each group Lagrange multiplier to keep primal Hessians well-conditioned
+
+#### fairness_dual_mode
+
+default = `hard`, type = string, options: `hard`, `soft`
+
+- used only in `fairgbm` application
+- how the dual player evaluates group rates: `hard` uses thresholded decisions `I[p >= fairness_threshold]` (Proxy-Lagrangian), while `soft` uses expected probabilities `p`
+
 #### boost_from_average
 
 default = `true`, type = bool
 
-- used only in `regression`, `binary`, `multiclassova` and `cross-entropy` applications
+- used only in `regression`, `binary`, `fairgbm`, `multiclassova` and `cross-entropy` applications
 - adjusts initial score to the mean of labels for faster convergence
 
 #### reg_sqrt
@@ -1489,8 +1532,12 @@ default = `""`, type = multi-enum, aliases: `metrics`, `metric_types`
     - `auc`, [AUC](https://en.wikipedia.org/wiki/Receiver_operating_characteristic#Area_under_the_curve)
     - `average_precision`, [average precision score](https://scikit-learn.org/stable/modules/generated/sklearn.metrics.average_precision_score.html)
     - `r2`, [R-squared](https://scikit-learn.org/stable/modules/generated/sklearn.metrics.r2_score.html)
-    - `binary_logloss`, [log loss](https://en.wikipedia.org/wiki/Cross_entropy), aliases: `binary`
+    - `binary_logloss`, [log loss](https://en.wikipedia.org/wiki/Cross_entropy), aliases: `binary`, `fairgbm`, `fair_binary`
     - `binary_error`, for one sample: `0` for correct classification, `1` for error classification
+    - `fpr_diff`, max-minus-min group False Positive Rate disparity across `Dataset.constraint_group` at `fairness_threshold` (aliases: `fpr_parity`, `predictive_equality`)
+    - `fnr_diff`, max-minus-min group False Negative Rate disparity across `Dataset.constraint_group` at `fairness_threshold` (aliases: `fnr_parity`, `equal_opportunity`)
+    - `equalized_odds_diff`, `max(fpr_diff, fnr_diff)` across `Dataset.constraint_group` at `fairness_threshold` (alias: `equalized_odds`)
+    - `demographic_parity_diff`, max-minus-min group Positive Prediction Rate disparity across `Dataset.constraint_group` at `fairness_threshold` (aliases: `demographic_parity`, `statistical_parity`)
     - `auc_mu`, [AUC-mu](https://proceedings.mlr.press/v97/kleiman19a.html)
     - `multi_logloss`, log loss for multi-class classification, aliases: `multiclass`, `softmax`, `multiclassova`, `multiclass_ova`, `ova`, `ovr`
     - `multi_binary_logloss`, mean binary log loss across all `[num_data, num_class]` targets for `multi_label` classification, aliases: `multi_label`, `multilabel`, `multi_binary`, `binary_multi`, `multilabel_logloss`

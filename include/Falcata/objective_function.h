@@ -107,6 +107,18 @@ class ObjectiveFunction {
   */
   virtual void InvalidateConstHessCache() const {}
 
+  /*!
+  * \brief Transactional lifecycle hooks invoked by GBDT for stateful objectives (such as FairGBM
+  *        dual Lagrange multipliers): commit staged state when an iteration is kept, discard staged
+  *        state when an iteration is rejected, roll back one committed iteration, reset state on
+  *        refit, or transfer compatible state across parameter/metadata rebuilds.
+  */
+  virtual void OnCommitIter() const {}
+  virtual void OnDiscardIter() const {}
+  virtual void OnRollbackIter() const {}
+  virtual void OnResetState() const {}
+  virtual void TransferStateFrom(const ObjectiveFunction* /*prev*/) const {}
+
   virtual bool ClassNeedTrain(int /*class_id*/) const { return true; }
 
   virtual bool ClassNeedTrainWithRowMult(int class_id, const uint8_t* /*row_mult*/) const {

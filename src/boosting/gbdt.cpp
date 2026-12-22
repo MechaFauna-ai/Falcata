@@ -612,6 +612,11 @@ void GBDT::SetRowMult(const uint8_t* row_mult, data_size_t num_data) {
       std::string(objective_function_->GetName()) == std::string("survival_cox")) {
     Log::Fatal("row_mult is not supported with objective=survival_cox (partial-likelihood risk sets depend on active rows)");
   }
+  if (row_mult != nullptr && objective_function_ != nullptr &&
+      std::string(objective_function_->GetName()) == std::string("fairgbm")) {
+    Log::Fatal("row_mult is not supported with objective=fairgbm (group fairness dual rates depend on active rows); "
+               "use Dataset.subset(...) or Dataset weights instead");
+  }
   if (row_mult != nullptr && objective_function_ != nullptr && objective_function_->IsRenewTreeOutput()) {
     bool has_gt1 = false;
     InspectRowMultCPU(row_mult, num_data, nullptr, nullptr, &has_gt1);
@@ -1297,6 +1302,9 @@ void GBDT::RefitTree(const int* tree_leaf_prediction, const size_t nrow, const s
   if (nesterov_initialized_) {
     ResetNesterovState();
   }
+  if (objective_function_ != nullptr) {
+    objective_function_->OnResetState();
+  }
 #ifdef USE_CUDA
   multiclass_trainer_.reset();
 #endif  // USE_CUDA
@@ -1411,6 +1419,9 @@ void GBDT::RefitTree(const int* tree_leaf_prediction, const size_t nrow, const s
       }
       train_score_updater_->AddScore(tree_learner_.get(), new_tree, tree_id);
       models_[model_index].reset(new_tree);
+    }
+    if (objective_function_ != nullptr) {
+      objective_function_->OnCommitIter();
     }
   }
   InvalidateFlatForest();
@@ -1806,6 +1817,9 @@ bool GBDT::TrainOneIter(const score_t* gradients, const score_t* hessians) {
           valid_score_updater_[v]->CopyFrom(*nesterov_f_prev_valid_[v]);
         }
       }
+      if (objective_function_ != nullptr) {
+        objective_function_->OnDiscardIter();
+      }
     } else {
       // The first iteration's constant trees stay as the model's starting score. Count
       // them like any kept iteration (GetCurrentIteration counts models_): rescoring a new
@@ -1813,6 +1827,9 @@ bool GBDT::TrainOneIter(const score_t* gradients, const score_t* hessians) {
       // iterations, and a later update() after a parameter reset continues from here.
       if (use_nesterov) {
         ResetNesterovState();
+      }
+      if (objective_function_ != nullptr) {
+        objective_function_->OnCommitIter();
       }
       shrink_factors_.push_back(applied_shrink_factor);
       iter_birth_views_.push_back(train_data_);
@@ -1866,6 +1883,9 @@ bool GBDT::TrainOneIter(const score_t* gradients, const score_t* hessians) {
     }
   }
 
+  if (objective_function_ != nullptr) {
+    objective_function_->OnCommitIter();
+  }
   CountBatchIteration();
   shrink_factors_.push_back(applied_shrink_factor);
   iter_birth_views_.push_back(train_data_);
@@ -2363,6 +2383,9 @@ void GBDT::RollbackOneIter() {
       shrink_factors_.clear();
       ResetLazyShrinkage();
     }
+    if (objective_function_ != nullptr) {
+      objective_function_->OnRollbackIter();
+    }
     InvalidateFlatForest();
     return;
   }
@@ -2436,6 +2459,9 @@ void GBDT::RollbackOneIter() {
     shrink_factors_.clear();
     ResetLazyShrinkage();
   }
+  if (objective_function_ != nullptr) {
+    objective_function_->OnRollbackIter();
+  }
   InvalidateFlatForest();
 }
 
@@ -2461,6 +2487,11 @@ bool GBDT::EvalAndCheckEarlyStopping() {
       PopModelTree();
       if (nesterov_initialized_ && !nesterov_tree_applied_w_.empty()) {
         nesterov_tree_applied_w_.pop_back();
+      }
+    }
+    if (objective_function_ != nullptr) {
+      for (int i = 0; i < pop_iters; ++i) {
+        objective_function_->OnRollbackIter();
       }
     }
     iter_ = std::max(0, iter_ - pop_iters);
@@ -2902,6 +2933,11 @@ void GBDT::ResetTrainingData(const Dataset* train_data, const ObjectiveFunction*
         std::string(objective_function->GetName()) == std::string("survival_cox") &&
         data_sample_strategy_ != nullptr && data_sample_strategy_->HasRowMult()) {
       Log::Fatal("Cannot switch to objective 'survival_cox' while row_mult is active; clear row_mult first");
+    }
+    if (train_data == train_data_ &&
+        std::string(objective_function->GetName()) == std::string("fairgbm") &&
+        data_sample_strategy_ != nullptr && data_sample_strategy_->HasRowMult()) {
+      Log::Fatal("Cannot switch to objective 'fairgbm' while row_mult is active; clear row_mult first");
     }
     if (train_data == train_data_ && objective_function->IsRenewTreeOutput() &&
         data_sample_strategy_ != nullptr && data_sample_strategy_->RowMultHasGt1()) {

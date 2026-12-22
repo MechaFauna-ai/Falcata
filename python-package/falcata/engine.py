@@ -128,8 +128,15 @@ def _param_enables_nesterov(params: Dict[str, Any]) -> bool:
     return False
 
 
+def _param_is_fairgbm(params: Dict[str, Any]) -> bool:
+    for alias in _ConfigAliases.get("objective"):
+        if alias in params and str(params[alias]).strip().lower() in ("fairgbm", "fair_binary"):
+            return True
+    return False
+
+
 def _rollback_nesterov_to_best(booster: Booster, params: Dict[str, Any]) -> None:
-    if _param_enables_nesterov(params) and booster.best_iteration > 0:
+    if (_param_enables_nesterov(params) or _param_is_fairgbm(params)) and booster.best_iteration > 0:
         while booster.current_iteration() > booster.best_iteration:
             booster.rollback_one_iter()
 
@@ -333,6 +340,11 @@ def train(
                 "Continuing training via init_model is not supported directly on a Booster with an embedded oblique "
                 "pool; call clear_oblique_pool() on a copy, train on the transformed features, and re-attach with "
                 "set_oblique_pool()."
+            )
+        if _param_is_fairgbm(params):
+            _log_warning(
+                "Continuing objective='fairgbm' from init_model restarts dual Lagrange multipliers from 0 "
+                "(multipliers are not persisted in serialized models)."
             )
         init_iteration = predictor.current_iteration()
     else:

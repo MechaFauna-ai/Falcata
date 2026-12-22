@@ -116,7 +116,7 @@ Core Parameters
 
    -  **Note**: can be used only in CLI version; for language-specific packages you can use the correspondent functions
 
--  ``objective`` :raw-html:`<a id="objective" title="Permalink to this parameter" href="#objective">&#x1F517;&#xFE0E;</a>`, default = ``regression``, type = enum, options: ``regression``, ``regression_l1``, ``huber``, ``fair``, ``poisson``, ``quantile``, ``multi_quantile``, ``mape``, ``gamma``, ``tweedie``, ``survival_aft``, ``survival_cox``, ``rmse_with_uncertainty``, ``binary``, ``multiclass``, ``multiclassova``, ``multi_label``, ``cross_entropy``, ``cross_entropy_lambda``, ``lambdarank``, ``rank_xendcg``, ``query_softmax``, ``yetirank``, aliases: ``objective_type``, ``app``, ``application``, ``loss``
+-  ``objective`` :raw-html:`<a id="objective" title="Permalink to this parameter" href="#objective">&#x1F517;&#xFE0E;</a>`, default = ``regression``, type = enum, options: ``regression``, ``regression_l1``, ``huber``, ``fair``, ``poisson``, ``quantile``, ``multi_quantile``, ``mape``, ``gamma``, ``tweedie``, ``survival_aft``, ``survival_cox``, ``rmse_with_uncertainty``, ``binary``, ``fairgbm``, ``multiclass``, ``multiclassova``, ``multi_label``, ``cross_entropy``, ``cross_entropy_lambda``, ``lambdarank``, ``rank_xendcg``, ``query_softmax``, ``yetirank``, aliases: ``objective_type``, ``app``, ``application``, ``loss``
 
    -  regression application
 
@@ -151,6 +151,8 @@ Core Parameters
       -  ``binary``, binary `log loss <https://en.wikipedia.org/wiki/Cross_entropy>`__ classification (or logistic regression)
 
       -  requires labels in {0, 1}; see ``cross-entropy`` application for general probability labels in [0, 1]
+
+      -  ``fairgbm``, fairness-constrained binary classification (alias ``fair_binary``) enforcing group fairness across ``Dataset.constraint_group`` via Proxy-Lagrangian dual ascent (`equalized_odds`, `fpr_parity`, `fnr_parity`, `demographic_parity`)
 
    -  multi-class classification application
 
@@ -1434,9 +1436,45 @@ Objective Parameters
 
    -  LDAM positive-class margin shift delta_pos in [0, 50] (shifts the positive decision margin to ``sigmoid * score - binary_pos_margin``, preserving strict convexity when ``focal_gamma=0.0`` and ``asl_gamma_neg=0.0``)
 
+-  ``fairness_constraint`` :raw-html:`<a id="fairness_constraint" title="Permalink to this parameter" href="#fairness_constraint">&#x1F517;&#xFE0E;</a>`, default = ``equalized_odds``, type = string, options: ``equalized_odds``, ``fpr_parity``, ``fnr_parity``, ``demographic_parity``
+
+   -  used only in ``fairgbm`` binary fairness-constrained boosting
+
+   -  group fairness constraint enforced via Proxy-Lagrangian dual ascent: ``equalized_odds`` (FPR + FNR parity), ``fpr_parity`` (alias ``predictive_equality``), ``fnr_parity`` (alias ``equal_opportunity``), or ``demographic_parity`` (alias ``statistical_parity``)
+
+-  ``fairness_multiplier_lr`` :raw-html:`<a id="fairness_multiplier_lr" title="Permalink to this parameter" href="#fairness_multiplier_lr">&#x1F517;&#xFE0E;</a>`, default = ``0.1``, type = double, aliases: ``multiplier_learning_rate``, constraints: ``fairness_multiplier_lr >= 0.0``
+
+   -  used only in ``fairgbm`` application
+
+   -  dual ascent learning rate for Proxy-Lagrangian group fairness multipliers
+
+-  ``fairness_threshold`` :raw-html:`<a id="fairness_threshold" title="Permalink to this parameter" href="#fairness_threshold">&#x1F517;&#xFE0E;</a>`, default = ``0.5``, type = double, aliases: ``fairness_decision_threshold``, constraints: ``0.0 < fairness_threshold < 1.0``
+
+   -  used in ``fairgbm`` application (hard dual mode) and fairness disparity metrics (``fpr_diff``, ``fnr_diff``, ``equalized_odds_diff``, ``demographic_parity_diff``)
+
+   -  classification probability threshold in ``(0, 1)`` used to evaluate positive predictions
+
+-  ``fairness_slack`` :raw-html:`<a id="fairness_slack" title="Permalink to this parameter" href="#fairness_slack">&#x1F517;&#xFE0E;</a>`, default = ``0.0``, type = double, aliases: ``fairness_tolerance``, constraints: ``fairness_slack >= 0.0``
+
+   -  used only in ``fairgbm`` application
+
+   -  allowed group disparity tolerance slack before dual multipliers increase
+
+-  ``fairness_multiplier_max`` :raw-html:`<a id="fairness_multiplier_max" title="Permalink to this parameter" href="#fairness_multiplier_max">&#x1F517;&#xFE0E;</a>`, default = ``100.0``, type = double, constraints: ``fairness_multiplier_max > 0.0``
+
+   -  used only in ``fairgbm`` application
+
+   -  upper bound on each group Lagrange multiplier to keep primal Hessians well-conditioned
+
+-  ``fairness_dual_mode`` :raw-html:`<a id="fairness_dual_mode" title="Permalink to this parameter" href="#fairness_dual_mode">&#x1F517;&#xFE0E;</a>`, default = ``hard``, type = string, options: ``hard``, ``soft``
+
+   -  used only in ``fairgbm`` application
+
+   -  how the dual player evaluates group rates: ``hard`` uses thresholded decisions ``I[p >= fairness_threshold]`` (Proxy-Lagrangian), while ``soft`` uses expected probabilities ``p``
+
 -  ``boost_from_average`` :raw-html:`<a id="boost_from_average" title="Permalink to this parameter" href="#boost_from_average">&#x1F517;&#xFE0E;</a>`, default = ``true``, type = bool
 
-   -  used only in ``regression``, ``binary``, ``multiclassova`` and ``cross-entropy`` applications
+   -  used only in ``regression``, ``binary``, ``fairgbm``, ``multiclassova`` and ``cross-entropy`` applications
 
    -  adjusts initial score to the mean of labels for faster convergence
 
@@ -1603,9 +1641,17 @@ Metric Parameters
 
       -  ``r2``, `R-squared <https://scikit-learn.org/stable/modules/generated/sklearn.metrics.r2_score.html>`__
 
-      -  ``binary_logloss``, `log loss <https://en.wikipedia.org/wiki/Cross_entropy>`__, aliases: ``binary``
+      -  ``binary_logloss``, `log loss <https://en.wikipedia.org/wiki/Cross_entropy>`__, aliases: ``binary``, ``fairgbm``, ``fair_binary``
 
       -  ``binary_error``, for one sample: ``0`` for correct classification, ``1`` for error classification
+
+      -  ``fpr_diff``, max-minus-min group False Positive Rate disparity across ``Dataset.constraint_group`` at ``fairness_threshold`` (aliases: ``fpr_parity``, ``predictive_equality``)
+
+      -  ``fnr_diff``, max-minus-min group False Negative Rate disparity across ``Dataset.constraint_group`` at ``fairness_threshold`` (aliases: ``fnr_parity``, ``equal_opportunity``)
+
+      -  ``equalized_odds_diff``, ``max(fpr_diff, fnr_diff)`` across ``Dataset.constraint_group`` at ``fairness_threshold`` (alias: ``equalized_odds``)
+
+      -  ``demographic_parity_diff``, max-minus-min group Positive Prediction Rate disparity across ``Dataset.constraint_group`` at ``fairness_threshold`` (aliases: ``demographic_parity``, ``statistical_parity``)
 
       -  ``auc_mu``, `AUC-mu <https://proceedings.mlr.press/v97/kleiman19a.html>`__
 

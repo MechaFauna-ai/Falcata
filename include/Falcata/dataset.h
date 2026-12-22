@@ -190,6 +190,8 @@ class Metadata {
 
   void SetEra(const data_size_t* era, data_size_t len);
 
+  void SetConstraintGroup(const data_size_t* constraint_group, data_size_t len);
+
   /*!
   * \brief Set initial scores
   * \param init_score Initial scores, this class will manage memory for init_score.
@@ -357,6 +359,26 @@ class Metadata {
   }
 
   /*!
+  * \brief Get dense sorted fairness constraint group indices in [0, num_constraint_groups), or nullptr if unset
+  * \return Pointer of constraint group indices
+  */
+  inline const data_size_t* constraint_groups() const {
+    if (!constraint_groups_.empty()) {
+      return constraint_groups_.data();
+    } else {
+      return nullptr;
+    }
+  }
+
+  /*!
+  * \brief Get number of distinct fairness constraint groups (0 if unset)
+  * \return Number of distinct constraint groups
+  */
+  inline int32_t num_constraint_groups() const {
+    return num_constraint_groups_;
+  }
+
+  /*!
   * \brief Get data boundaries on queries, if not exists, will return nullptr
   *        we assume data will order by query,
   *        the interval of [query_boundaris[i], query_boundaris[i+1])
@@ -472,6 +494,8 @@ class Metadata {
   int32_t num_eras_ = 0;
   /*! \brief Monotonic generation counter incremented whenever eras_ changes */
   uint64_t era_version_ = 0;
+  /*! \brief Number of distinct fairness constraint groups (0 when constraint_groups_ is empty) */
+  int32_t num_constraint_groups_ = 0;
   /*! \brief Label data */
   std::vector<label_t> label_;
   /*! \brief Optional upper label bounds for interval/right-censored survival targets */
@@ -482,6 +506,8 @@ class Metadata {
   std::vector<data_size_t> positions_;
   /*! \brief Dense sorted era indices in [0, num_eras_) for era-aware splitting */
   std::vector<data_size_t> eras_;
+  /*! \brief Dense sorted fairness constraint group indices in [0, num_constraint_groups_) */
+  std::vector<data_size_t> constraint_groups_;
   /*! \brief Position identifiers */
   std::vector<std::string> position_ids_;
   /*! \brief Query boundaries */

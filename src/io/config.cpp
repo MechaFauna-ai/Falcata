@@ -439,7 +439,7 @@ void Config::Set(const std::unordered_map<std::string, std::string>& params) {
   // quantization promotion, so the policy follows the final training mode.
   if (max_delta_step_from_auto) {
     max_delta_step = 0.0;
-    const bool sigmoid_objective = objective == "binary" || objective == "multiclassova";
+    const bool sigmoid_objective = objective == "binary" || objective == "multiclassova" || objective == "fairgbm";
     const bool classification = sigmoid_objective || objective == "multiclass";
     if (!use_quantized_grad && classification &&
         (boosting == "gbdt" || boosting == "dart")) {
@@ -1201,7 +1201,9 @@ void Config::CheckParamConflict(const std::unordered_map<std::string, std::strin
                  "(global Cox risk sets are not yet synchronized across workers).");
     }
     for (const auto& m : metric) {
-      if (m == std::string("cox_nll") || m == std::string("c_index")) {
+      if (m == std::string("cox_nll") || m == std::string("c_index") ||
+          m == std::string("fpr_diff") || m == std::string("fnr_diff") ||
+          m == std::string("equalized_odds_diff") || m == std::string("demographic_parity_diff")) {
         Log::Fatal("metric=%s is not supported with distributed / row-partitioned training.", m.c_str());
       }
     }
@@ -1421,6 +1423,89 @@ void Config::CheckParamConflict(const std::unordered_map<std::string, std::strin
     }
     if (bagging_by_query) {
       Log::Fatal("nesterov=true is not supported with bagging_by_query=true.");
+    }
+  }
+  // Normalize and validate FairGBM fairness parameters.
+  {
+    std::string fc = Common::Trim(fairness_constraint);
+    std::transform(fc.begin(), fc.end(), fc.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    if (fc == "equalized_odds" || fc == "eo") {
+      fairness_constraint = "equalized_odds";
+    } else if (fc == "fpr_parity" || fc == "predictive_equality" || fc == "fpr") {
+      fairness_constraint = "fpr_parity";
+    } else if (fc == "fnr_parity" || fc == "equal_opportunity" || fc == "fnr") {
+      fairness_constraint = "fnr_parity";
+    } else if (fc == "demographic_parity" || fc == "statistical_parity" || fc == "dp") {
+      fairness_constraint = "demographic_parity";
+    } else {
+      Log::Fatal("Unknown fairness_constraint=%s (expected \"equalized_odds\", \"fpr_parity\", "
+                 "\"fnr_parity\", or \"demographic_parity\").",
+                 fairness_constraint.c_str());
+    }
+
+    std::string dm = Common::Trim(fairness_dual_mode);
+    std::transform(dm.begin(), dm.end(), dm.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    if (dm == "hard" || dm == "soft") {
+      fairness_dual_mode = dm;
+    } else {
+      Log::Fatal("Unknown fairness_dual_mode=%s (expected \"hard\" or \"soft\").",
+                 fairness_dual_mode.c_str());
+    }
+  }
+  if (!std::isfinite(fairness_multiplier_lr) || fairness_multiplier_lr < 0.0) {
+    Log::Fatal("fairness_multiplier_lr must be finite and >= 0 (got %g).", fairness_multiplier_lr);
+  }
+  if (!std::isfinite(fairness_threshold) || fairness_threshold <= 0.0 || fairness_threshold >= 1.0) {
+    Log::Fatal("fairness_threshold must be finite and in (0, 1) (got %g).", fairness_threshold);
+  }
+  if (!std::isfinite(fairness_slack) || fairness_slack < 0.0) {
+    Log::Fatal("fairness_slack must be finite and >= 0 (got %g).", fairness_slack);
+  }
+  if (!std::isfinite(fairness_multiplier_max) || fairness_multiplier_max <= 0.0) {
+    Log::Fatal("fairness_multiplier_max must be finite and > 0 (got %g).", fairness_multiplier_max);
+  }
+  if (objective == std::string("fairgbm")) {
+    if (boosting != std::string("gbdt")) {
+      Log::Fatal("objective=fairgbm is only supported with boosting=gbdt (got boosting=%s).", boosting.c_str());
+    }
+    if (num_gpu > 1 || num_machines > 1) {
+      Log::Fatal("objective=fairgbm currently requires single-machine single-GPU or CPU training.");
+    }
+    if (trees_per_gradient > 1) {
+      Log::Fatal("objective=fairgbm is not supported with trees_per_gradient > 1 (got %d).",
+                 trees_per_gradient);
+    }
+    if (tree_mode == std::string("vector_leaf")) {
+      Log::Fatal("objective=fairgbm is not supported with tree_mode=vector_leaf.");
+    }
+    if (nesterov) {
+      Log::Fatal("objective=fairgbm cannot be combined with nesterov=true.");
+    }
+    if (bagging_by_query) {
+      Log::Fatal("objective=fairgbm cannot be combined with bagging_by_query=true.");
+    }
+    if (langevin) {
+      Log::Fatal("objective=fairgbm cannot be combined with langevin=true.");
+    }
+    if (is_unbalance || focal_gamma > 0.0 || asl_gamma_neg > 0.0 || binary_pos_margin > 0.0 || focal_alpha >= 0.0) {
+      Log::Fatal("objective=fairgbm cannot be combined with is_unbalance, focal_gamma, asl_gamma_neg, "
+                 "binary_pos_margin, or focal_alpha (use scale_pos_weight if needed).");
+    }
+  }
+  for (const auto& m : metric) {
+    if (m == std::string("fpr_diff") || m == std::string("fnr_diff") ||
+        m == std::string("equalized_odds_diff") || m == std::string("demographic_parity_diff")) {
+      if (num_gpu > 1) {
+        Log::Fatal("metric=%s is not supported with multi-GPU training (num_gpu=%d > 1).", m.c_str(), num_gpu);
+      }
+      if (num_class > 1 || objective == std::string("multiclass") || objective == std::string("multiclassova") ||
+          objective == std::string("multi_label") || objective == std::string("multi_regression") ||
+          objective == std::string("multi_quantile") || objective == std::string("rmse_with_uncertainty")) {
+        Log::Fatal("metric=%s is only supported for single-output binary classification (got objective=%s, num_class=%d).",
+                   m.c_str(), objective.c_str(), num_class);
+      }
     }
   }
   CheckSharedParams();

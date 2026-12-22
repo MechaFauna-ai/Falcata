@@ -174,6 +174,9 @@ const std::unordered_map<std::string, std::string>& Config::alias_table() {
   {"num_classes", "num_class"},
   {"unbalance", "is_unbalance"},
   {"unbalanced_sets", "is_unbalance"},
+  {"multiplier_learning_rate", "fairness_multiplier_lr"},
+  {"fairness_decision_threshold", "fairness_threshold"},
+  {"fairness_tolerance", "fairness_slack"},
   {"quantile_alphas", "quantile_alpha"},
   {"metrics", "metric"},
   {"metric_types", "metric"},
@@ -358,6 +361,12 @@ const std::unordered_set<std::string>& Config::parameter_set() {
   "focal_alpha",
   "asl_gamma_neg",
   "binary_pos_margin",
+  "fairness_constraint",
+  "fairness_multiplier_lr",
+  "fairness_threshold",
+  "fairness_slack",
+  "fairness_multiplier_max",
+  "fairness_dual_mode",
   "boost_from_average",
   "reg_sqrt",
   "alpha",
@@ -788,6 +797,23 @@ void Config::GetMembersFromString(const std::unordered_map<std::string, std::str
   CHECK_GE(binary_pos_margin, 0.0);
   CHECK_LE(binary_pos_margin, 50.0);
 
+  GetString(params, "fairness_constraint", &fairness_constraint);
+
+  GetDouble(params, "fairness_multiplier_lr", &fairness_multiplier_lr);
+  CHECK_GE(fairness_multiplier_lr, 0.0);
+
+  GetDouble(params, "fairness_threshold", &fairness_threshold);
+  CHECK_GT(fairness_threshold, 0.0);
+  CHECK_LT(fairness_threshold, 1.0);
+
+  GetDouble(params, "fairness_slack", &fairness_slack);
+  CHECK_GE(fairness_slack, 0.0);
+
+  GetDouble(params, "fairness_multiplier_max", &fairness_multiplier_max);
+  CHECK_GT(fairness_multiplier_max, 0.0);
+
+  GetString(params, "fairness_dual_mode", &fairness_dual_mode);
+
   GetBool(params, "boost_from_average", &boost_from_average);
 
   GetBool(params, "reg_sqrt", &reg_sqrt);
@@ -1020,6 +1046,12 @@ std::string Config::SaveMembersToString() const {
   str_buf << "[focal_alpha: " << focal_alpha << "]\n";
   str_buf << "[asl_gamma_neg: " << asl_gamma_neg << "]\n";
   str_buf << "[binary_pos_margin: " << binary_pos_margin << "]\n";
+  str_buf << "[fairness_constraint: " << fairness_constraint << "]\n";
+  str_buf << "[fairness_multiplier_lr: " << fairness_multiplier_lr << "]\n";
+  str_buf << "[fairness_threshold: " << fairness_threshold << "]\n";
+  str_buf << "[fairness_slack: " << fairness_slack << "]\n";
+  str_buf << "[fairness_multiplier_max: " << fairness_multiplier_max << "]\n";
+  str_buf << "[fairness_dual_mode: " << fairness_dual_mode << "]\n";
   str_buf << "[boost_from_average: " << boost_from_average << "]\n";
   str_buf << "[reg_sqrt: " << reg_sqrt << "]\n";
   str_buf << "[alpha: " << alpha << "]\n";
@@ -1216,6 +1248,12 @@ const std::unordered_map<std::string, std::vector<std::string>>& Config::paramet
     {"focal_alpha", {}},
     {"asl_gamma_neg", {}},
     {"binary_pos_margin", {}},
+    {"fairness_constraint", {}},
+    {"fairness_multiplier_lr", {"multiplier_learning_rate"}},
+    {"fairness_threshold", {"fairness_decision_threshold"}},
+    {"fairness_slack", {"fairness_tolerance"}},
+    {"fairness_multiplier_max", {}},
+    {"fairness_dual_mode", {}},
     {"boost_from_average", {}},
     {"reg_sqrt", {}},
     {"alpha", {}},
@@ -1415,6 +1453,12 @@ const std::unordered_map<std::string, std::string>& Config::ParameterTypes() {
     {"focal_alpha", "double"},
     {"asl_gamma_neg", "double"},
     {"binary_pos_margin", "double"},
+    {"fairness_constraint", "string"},
+    {"fairness_multiplier_lr", "double"},
+    {"fairness_threshold", "double"},
+    {"fairness_slack", "double"},
+    {"fairness_multiplier_max", "double"},
+    {"fairness_dual_mode", "string"},
     {"boost_from_average", "bool"},
     {"reg_sqrt", "bool"},
     {"alpha", "double"},
