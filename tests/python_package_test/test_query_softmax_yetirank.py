@@ -292,3 +292,156 @@ def test_cuda_batched_cv_and_ensemble(objective):
     ens_preds = ens.predict(X)
     assert ens_preds.shape == (len(y),)
     assert np.all(np.isfinite(ens_preds))
+
+
+def test_objective_string_serialization_and_reset_parameter():
+    """Objective strings preserve non-default parameters (M2/M4), and reset_parameter rebuilds objectives (M1)."""
+    X, y, g, _ = _make_ranking_data([15] * 12, seed=808)
+
+    # 1. Objective string round-trip in saved text model.
+    bst_q = flc.train(
+        {
+            "objective": "query_softmax",
+            "query_softmax_beta": 2.5,
+            "device_type": "cpu",
+            "num_leaves": 7,
+            "verbosity": -1,
+        },
+        flc.Dataset(X, label=y, group=g),
+        num_boost_round=3,
+    )
+    q_txt = bst_q.model_to_string()
+    assert "objective=query_softmax beta:2.5" in q_txt
+
+    bst_y = flc.train(
+        {
+            "objective": "yetirank",
+            "sigmoid": 1.5,
+            "yetirank_permutations": 4,
+            "yetirank_decay": 0.75,
+            "objective_seed": 13,
+            "device_type": "cpu",
+            "num_leaves": 7,
+            "verbosity": -1,
+        },
+        flc.Dataset(X, label=y, group=g),
+        num_boost_round=3,
+    )
+    y_txt = bst_y.model_to_string()
+    assert "objective=yetirank sigmoid:1.5 permutations:4 decay:0.75 seed:13" in y_txt
+
+    # 2. reset_parameter rebuilds QuerySoftMax & YetiRank objectives immediately.
+    d_reset = flc.Dataset(X, label=y, group=g)
+    b_reset = flc.Booster(
+        {
+            "objective": "query_softmax",
+            "query_softmax_beta": 1.0,
+            "device_type": "cpu",
+            "num_leaves": 7,
+            "verbosity": -1,
+        },
+        d_reset,
+    )
+    b_reset.reset_parameter({"query_softmax_beta": 2.5})
+    for _ in range(4):
+        b_reset.update()
+
+    b_fresh = flc.train(
+        {
+            "objective": "query_softmax",
+            "query_softmax_beta": 2.5,
+            "device_type": "cpu",
+            "num_leaves": 7,
+            "verbosity": -1,
+        },
+        flc.Dataset(X, label=y, group=g),
+        num_boost_round=4,
+    )
+    np.testing.assert_allclose(b_reset.predict(X), b_fresh.predict(X), rtol=1e-10, atol=1e-10)
+
+    b_yr_reset = flc.Booster(
+        {
+            "objective": "yetirank",
+            "yetirank_permutations": 10,
+            "yetirank_decay": 0.85,
+            "objective_seed": 19,
+            "device_type": "cpu",
+            "num_leaves": 7,
+            "verbosity": -1,
+        },
+        flc.Dataset(X, label=y, group=g),
+    )
+    b_yr_reset.reset_parameter({"yetirank_permutations": 3, "yetirank_decay": 0.5})
+    for _ in range(4):
+        b_yr_reset.update()
+
+    b_yr_fresh = flc.train(
+        {
+            "objective": "yetirank",
+            "yetirank_permutations": 3,
+            "yetirank_decay": 0.5,
+            "objective_seed": 19,
+            "device_type": "cpu",
+            "num_leaves": 7,
+            "verbosity": -1,
+        },
+        flc.Dataset(X, label=y, group=g),
+        num_boost_round=4,
+    )
+    np.testing.assert_allclose(b_yr_reset.predict(X), b_yr_fresh.predict(X), rtol=1e-10, atol=1e-10)
+
+
+@pytest.mark.parametrize("objective", ["YetiRank", "LISTNET", "QUERY_SOFTMAX"])
+def test_mixed_case_ranking_cv_preserves_queries(objective):
+    """Mixed-case ranking objective aliases still select query-preserving GroupKFold in cv() (H3)."""
+    X, y, g, _ = _make_ranking_data([10] * 10, seed=909)
+    res = flc.cv(
+        {
+            "objective": objective,
+            "device_type": "cpu",
+            "num_leaves": 7,
+            "eval_at": [5],
+            "verbosity": -1,
+        },
+        flc.Dataset(X, label=y, group=g),
+        num_boost_round=3,
+        nfold=2,
+        return_cvbooster=True,
+    )
+    for b in res["cvbooster"].boosters:
+        assert np.all(b.train_set.get_group() == 10), f"{objective} split queries across CV folds!"
+
+
+@skip_unless_cuda
+def test_cuda_query_softmax_negative_init_score_and_continuous_ensemble():
+    """H1 regression: CUDA QuerySoftMax trains normally with init_score=-1000; M3: continuous Ensemble without folds."""
+    X, y, g, _ = _make_ranking_data([20] * 25, seed=1010)
+    init = np.full(len(y), -1000.0, dtype=np.float64)
+    params = {
+        "objective": "query_softmax",
+        "num_leaves": 15,
+        "learning_rate": 0.1,
+        "quant_mode": "none",
+        "deterministic": True,
+        "seed": 5,
+        "verbosity": -1,
+    }
+    bst_cpu = flc.train({**params, "device_type": "cpu"}, flc.Dataset(X, label=y, group=g, init_score=init), 5)
+    bst_gpu = flc.train({**params, "device_type": "cuda"}, flc.Dataset(X, label=y, group=g, init_score=init), 5)
+    p_cpu = bst_cpu.predict(X)
+    p_gpu = bst_gpu.predict(X)
+    assert np.std(p_gpu) > 0.01, "CUDA QuerySoftMax collapsed under large negative init_score!"
+    assert float(np.corrcoef(p_cpu, p_gpu)[0, 1]) > 0.995
+
+    # M3: Continuous labels in flc.Ensemble (no fold validation) for query_softmax and negative continuous labels for yetirank.
+    Xc, yc, gc, _ = _make_ranking_data([20] * 15, seed=1111, continuous_labels=True)
+    for obj, lbl in [("query_softmax", yc), ("yetirank", yc - 2.0)]:
+        ens = flc.Ensemble(
+            params={"objective": obj, "device_type": "cuda", "num_leaves": 7, "verbosity": -1},
+            members=flc.Bags(k=2, rows=None, seeds="per_member", base_seed=7),
+            num_boost_round=5,
+        )
+        ens.fit(flc.Dataset(Xc, label=lbl, group=gc))
+        preds = ens.predict(Xc)
+        assert preds.shape == (len(lbl),)
+        assert np.all(np.isfinite(preds))

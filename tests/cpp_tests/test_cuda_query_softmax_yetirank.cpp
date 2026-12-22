@@ -12,6 +12,7 @@
 #include <cstdint>
 #include <cstring>
 #include <limits>
+#include <memory>
 #include <numeric>
 #include <random>
 #include <string>
@@ -210,13 +211,136 @@ TEST(CUDAQuerySoftMaxParity, NonFiniteScoreGuarded) {
   const std::vector<data_size_t> qsizes = {8, 8};
   const std::vector<label_t> labels(16, 1.0f);
   std::vector<std::vector<double>> scores(1, std::vector<double>(16, 0.25));
+  // Multiple simultaneous NaNs exercise block-wide __syncthreads_or (M6).
+  scores[0][2] = std::numeric_limits<double>::quiet_NaN();
   scores[0][3] = std::numeric_limits<double>::quiet_NaN();
+  scores[0][5] = std::numeric_limits<double>::infinity();
   const std::unordered_map<std::string, std::string> params = {
       {"objective", "query_softmax"},
       {"query_softmax_beta", "1.0"},
   };
   ASSERT_NO_FATAL_FAILURE((VerifyRankingParity<Falcata::QuerySoftMax, Falcata::CUDAQuerySoftMax>(
       params, qsizes, labels, {}, scores, 1e-6f)));
+}
+
+TEST(CUDAQuerySoftMaxParity, LargeNegativeScoresTranslationInvariance) {
+  // Regression for H1: ShuffleReduceMax previously padded unused warp-0 lanes with 0,
+  // causing all-negative scores < -708 to underflow exp() and zero out gradients on CUDA.
+  const std::vector<std::vector<data_size_t>> tiers = {
+      {2, 20, 64},
+      {20, 1500},
+      {20, 2600},
+  };
+  for (size_t t = 0; t < tiers.size(); ++t) {
+    std::vector<label_t> labels, weights;
+    std::vector<std::vector<double>> scores;
+    BuildSyntheticQueries(tiers[t], static_cast<uint32_t>(300 + t), 2, &labels, &weights, &scores);
+    for (auto& row : scores) {
+      for (double& s : row) {
+        s -= 1000.0;
+      }
+    }
+    const std::unordered_map<std::string, std::string> params = {
+        {"objective", "query_softmax"},
+        {"query_softmax_beta", "1.5"},
+    };
+    ASSERT_NO_FATAL_FAILURE((VerifyRankingParity<Falcata::QuerySoftMax, Falcata::CUDAQuerySoftMax>(
+        params, tiers[t], labels, {}, scores, 1e-6f)));
+  }
+}
+
+TEST(CUDAYetiRankParity, NonFiniteScoresAndPaddingSafety) {
+  // Regression for H2: NaN/Inf scores on non-power-of-two queries (including 6-item terminal query)
+  // must zero the affected query cleanly without moving padding indices into real positions.
+  const std::vector<std::vector<data_size_t>> tiers = {
+      {6},
+      {10, 6},
+      {1200, 6},
+      {2400, 6},
+  };
+  for (size_t t = 0; t < tiers.size(); ++t) {
+    const data_size_t n = std::accumulate(tiers[t].begin(), tiers[t].end(), data_size_t(0));
+    std::vector<label_t> labels(static_cast<size_t>(n), 0.0f);
+    for (data_size_t i = 0; i < n; ++i) {
+      labels[static_cast<size_t>(i)] = static_cast<label_t>(i % 5);
+    }
+    std::vector<std::vector<double>> scores(2, std::vector<double>(static_cast<size_t>(n), 0.0));
+    // Inject NaN at the last element of the terminal 6-item query, plus +/-Inf in round 1.
+    scores[0][static_cast<size_t>(n - 1)] = std::numeric_limits<double>::quiet_NaN();
+    scores[1][static_cast<size_t>(n - 2)] = std::numeric_limits<double>::infinity();
+    scores[1][static_cast<size_t>(n - 1)] = -std::numeric_limits<double>::infinity();
+
+    const std::unordered_map<std::string, std::string> params = {
+        {"objective", "yetirank"},
+        {"yetirank_permutations", "4"},
+        {"yetirank_decay", "0.9"},
+        {"sigmoid", "1.0"},
+        {"objective_seed", "5"},
+    };
+    ASSERT_NO_FATAL_FAILURE((VerifyRankingParity<Falcata::YetiRank, Falcata::CUDAYetiRank>(
+        params, tiers[t], labels, {}, scores, 1e-5f)));
+  }
+}
+
+TEST(CUDAYetiRankParity, DecayOneLargeQueryAndSaturatedCurvature) {
+  // Verify deep-rank tail accuracy (decay=1.0 on >2048 items) and saturated curvature at x=-40 (M5).
+  const std::vector<data_size_t> qsizes = {2, 2500};
+  std::vector<label_t> labels, weights;
+  std::vector<std::vector<double>> scores;
+  BuildSyntheticQueries(qsizes, 409, 2, &labels, &weights, &scores);
+  // First 2-item query has extreme score separation (x = -40): curvature must stay strictly positive.
+  labels[0] = 0.0f;
+  labels[1] = 1.0f;
+  scores[0][0] = 40.0;
+  scores[0][1] = 0.0;
+  const std::unordered_map<std::string, std::string> params = {
+      {"objective", "yetirank"},
+      {"yetirank_permutations", "3"},
+      {"yetirank_decay", "1.0"},
+      {"sigmoid", "1.0"},
+      {"objective_seed", "7"},
+  };
+  ASSERT_NO_FATAL_FAILURE((VerifyRankingParity<Falcata::YetiRank, Falcata::CUDAYetiRank>(
+      params, qsizes, labels, {}, scores, 1e-5f)));
+
+  // Independently verify saturated curvature on CPU/GPU 2-item query is strictly positive (> 0).
+  Falcata::Config cfg;
+  cfg.Set(params);
+  Falcata::Metadata meta;
+  const std::vector<data_size_t> q2 = {2};
+  const std::vector<label_t> l2 = {0.0f, 1.0f};
+  const std::vector<double> s2 = {40.0, 0.0};
+  meta.Init(2, -1, -1);
+  meta.SetLabel(l2.data(), 2);
+  meta.SetQuery(q2.data(), 1);
+  Falcata::YetiRank yr(cfg);
+  yr.Init(meta, 2);
+  std::vector<score_t> g2(2), h2(2);
+  yr.GetGradients(s2.data(), g2.data(), h2.data());
+  EXPECT_GT(h2[0], 0.0f);
+  EXPECT_GT(h2[1], 0.0f);
+  EXPECT_GT(g2[0], 0.0f);
+  EXPECT_LT(g2[1], 0.0f);
+
+  // Verify ToString() -> CreateObjectiveFunction(str) round-trip preserves non-default tokens (M2/M4).
+  const std::string yr_str = yr.ToString();
+  EXPECT_NE(yr_str.find("yetirank"), std::string::npos);
+  EXPECT_NE(yr_str.find("permutations:3"), std::string::npos);
+  EXPECT_NE(yr_str.find("decay:1"), std::string::npos);
+  EXPECT_NE(yr_str.find("seed:7"), std::string::npos);
+  std::unique_ptr<Falcata::ObjectiveFunction> yr_rt(Falcata::ObjectiveFunction::CreateObjectiveFunction(yr_str));
+  ASSERT_NE(yr_rt, nullptr);
+  EXPECT_EQ(yr_rt->ToString(), yr_str);
+
+  Falcata::Config qcfg;
+  qcfg.Set({{"objective", "query_softmax"}, {"query_softmax_beta", "2.25"}});
+  Falcata::QuerySoftMax qsm(qcfg);
+  const std::string qsm_str = qsm.ToString();
+  EXPECT_NE(qsm_str.find("query_softmax"), std::string::npos);
+  EXPECT_NE(qsm_str.find("beta:2.25"), std::string::npos);
+  std::unique_ptr<Falcata::ObjectiveFunction> qsm_rt(Falcata::ObjectiveFunction::CreateObjectiveFunction(qsm_str));
+  ASSERT_NE(qsm_rt, nullptr);
+  EXPECT_EQ(qsm_rt->ToString(), qsm_str);
 }
 
 }  // namespace

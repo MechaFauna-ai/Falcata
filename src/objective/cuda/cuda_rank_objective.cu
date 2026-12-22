@@ -1614,15 +1614,9 @@ void GetGradientsKernel_QuerySoftMax_Register(
       query_item_count >= kRankXENDCGMaxBlockDim ? kRankXENDCGMaxBlockDim : query_item_count;
   __shared__ double shared_buffer[kRankXENDCGMaxBlockDim / WARPSIZE];
   __shared__ double reduce_result;
-  __shared__ int shared_nonfinite;
 
   double reg_label[ITEMS_PER_THREAD];
   double reg_z[ITEMS_PER_THREAD];
-
-  if (threadIdx.x == 0) {
-    shared_nonfinite = 0;
-  }
-  __syncthreads();
 
   double thread_sum_label = 0.0;
   double thread_max_z = -INFINITY;
@@ -1643,16 +1637,13 @@ void GetGradientsKernel_QuerySoftMax_Register(
       }
     }
   }
-  if (local_nonfinite) {
-    shared_nonfinite = 1;
-  }
+  const int any_nonfinite = __syncthreads_or(local_nonfinite);
   thread_sum_label = ShuffleReduceSum<double>(thread_sum_label, shared_buffer, block_reduce_size);
   if (threadIdx.x == 0) {
     reduce_result = thread_sum_label;
   }
   __syncthreads();
   const double sum_label = reduce_result;
-  const int any_nonfinite = shared_nonfinite;
   if (!(sum_label > 0.0) || !isfinite(sum_label) || any_nonfinite != 0) {
     #pragma unroll
     for (int u = 0; u < ITEMS_PER_THREAD; ++u) {
@@ -1749,12 +1740,6 @@ void GetGradientsKernel_QuerySoftMax_GlobalMemory(
       query_item_count > kRankXENDCGMaxBlockDim ? kRankXENDCGMaxBlockDim : query_item_count;
   __shared__ double shared_buffer[kRankXENDCGMaxBlockDim / WARPSIZE];
   __shared__ double reduce_result;
-  __shared__ int shared_nonfinite;
-
-  if (threadIdx.x == 0) {
-    shared_nonfinite = 0;
-  }
-  __syncthreads();
 
   double thread_sum_label = 0.0;
   double thread_max_z = -INFINITY;
@@ -1768,16 +1753,13 @@ void GetGradientsKernel_QuerySoftMax_GlobalMemory(
       thread_max_z = z;
     }
   }
-  if (local_nonfinite) {
-    shared_nonfinite = 1;
-  }
+  const int any_nonfinite = __syncthreads_or(local_nonfinite);
   thread_sum_label = ShuffleReduceSum<double>(thread_sum_label, shared_buffer, block_reduce_size);
   if (threadIdx.x == 0) {
     reduce_result = thread_sum_label;
   }
   __syncthreads();
   const double sum_label = reduce_result;
-  const int any_nonfinite = shared_nonfinite;
   if (!(sum_label > 0.0) || !isfinite(sum_label) || any_nonfinite != 0) {
     for (data_size_t i = static_cast<data_size_t>(threadIdx.x); i < query_item_count; i += kRankXENDCGMaxBlockDim) {
       cuda_out_gradients_pointer[i] = static_cast<score_t>(0.0f);
@@ -1858,6 +1840,7 @@ __device__ __forceinline__ void YetiRankAccumPair(
     const data_size_t r,
     const data_size_t a,
     const data_size_t b,
+    const data_size_t query_item_count,
     const label_t* cuda_labels_pointer,
     const double* cuda_scores_pointer,
     const double* cuda_decay_powers,
@@ -1865,6 +1848,9 @@ __device__ __forceinline__ void YetiRankAccumPair(
     const double inv_perms,
     double* acc_g,
     double* acc_h) {
+  if (a >= query_item_count || b >= query_item_count) {
+    return;
+  }
   const label_t la = cuda_labels_pointer[a];
   const label_t lb = cuda_labels_pointer[b];
   if (la == lb) {
@@ -1875,16 +1861,13 @@ __device__ __forceinline__ void YetiRankAccumPair(
   const double diff_y = fabs(static_cast<double>(la) - static_cast<double>(lb));
   const double w = cuda_decay_powers[r] * diff_y * inv_perms;
   const double x = sigmoid * (cuda_scores_pointer[high] - cuda_scores_pointer[low]);
-  double rho;
-  if (x >= 0.0) {
-    const double ex = exp(-x);
-    rho = ex / (1.0 + ex);
-  } else {
-    const double ex = exp(x);
-    rho = 1.0 / (1.0 + ex);
-  }
+  const double abs_x = fabs(x);
+  const double em = exp(-abs_x);
+  const double denom = 1.0 + em;
+  const double rho = (x >= 0.0) ? (em / denom) : (1.0 / denom);
+  const double curvature = em / (denom * denom);
   const double dg = sigmoid * w * rho;
-  const double dh = sigmoid * dg * (1.0 - rho);
+  const double dh = sigmoid * sigmoid * w * curvature;
   acc_g[high] -= dg;
   acc_g[low] += dg;
   acc_h[high] += dh;
@@ -1946,6 +1929,16 @@ void GetGradientsKernel_YetiRank_Small(
   const label_t* cuda_labels_pointer = cuda_labels + item_index_start;
   const double* cuda_scores_pointer = cuda_scores + item_index_start;
   const data_size_t tid = static_cast<data_size_t>(threadIdx.x);
+
+  const int local_nonfinite = (tid < query_item_count && !isfinite(cuda_scores_pointer[tid])) ? 1 : 0;
+  if (__syncthreads_or(local_nonfinite)) {
+    if (tid < query_item_count) {
+      cuda_out_gradients_pointer[tid] = static_cast<score_t>(0.0f);
+      cuda_out_hessians_pointer[tid] = static_cast<score_t>(0.0f);
+    }
+    return;
+  }
+
   uint32_t rand_state = cuda_query_rand_states[query_index];
   const double inv_sigmoid = 1.0 / sigmoid;
   const double inv_perms = 1.0 / static_cast<double>(num_permutations);
@@ -1973,7 +1966,7 @@ void GetGradientsKernel_YetiRank_Small(
     if (r_even + 1 < query_item_count) {
       YetiRankAccumPair(
           r_even, static_cast<data_size_t>(shared_indices[r_even]),
-          static_cast<data_size_t>(shared_indices[r_even + 1]),
+          static_cast<data_size_t>(shared_indices[r_even + 1]), query_item_count,
           cuda_labels_pointer, cuda_scores_pointer, cuda_decay_powers,
           sigmoid, inv_perms, shared_acc_g, shared_acc_h);
     }
@@ -1984,7 +1977,7 @@ void GetGradientsKernel_YetiRank_Small(
     if (r_odd + 1 < query_item_count) {
       YetiRankAccumPair(
           r_odd, static_cast<data_size_t>(shared_indices[r_odd]),
-          static_cast<data_size_t>(shared_indices[r_odd + 1]),
+          static_cast<data_size_t>(shared_indices[r_odd + 1]), query_item_count,
           cuda_labels_pointer, cuda_scores_pointer, cuda_decay_powers,
           sigmoid, inv_perms, shared_acc_g, shared_acc_h);
     }
@@ -2043,6 +2036,24 @@ void GetGradientsKernel_YetiRank_2048(
   double* acc_h_ptr = cuda_acc_h + item_index_start;
   const data_size_t tid = static_cast<data_size_t>(threadIdx.x);
   const data_size_t tid2 = tid + 1024;
+  int local_nonfinite = 0;
+  if (tid < query_item_count && !isfinite(cuda_scores_pointer[tid])) {
+    local_nonfinite = 1;
+  }
+  if (tid2 < query_item_count && !isfinite(cuda_scores_pointer[tid2])) {
+    local_nonfinite = 1;
+  }
+  if (__syncthreads_or(local_nonfinite)) {
+    if (tid < query_item_count) {
+      cuda_out_gradients_pointer[tid] = static_cast<score_t>(0.0f);
+      cuda_out_hessians_pointer[tid] = static_cast<score_t>(0.0f);
+    }
+    if (tid2 < query_item_count) {
+      cuda_out_gradients_pointer[tid2] = static_cast<score_t>(0.0f);
+      cuda_out_hessians_pointer[tid2] = static_cast<score_t>(0.0f);
+    }
+    return;
+  }
   uint32_t rand_state = cuda_query_rand_states[query_index];
   const double inv_sigmoid = 1.0 / sigmoid;
   const double inv_perms = 1.0 / static_cast<double>(num_permutations);
@@ -2090,7 +2101,7 @@ void GetGradientsKernel_YetiRank_2048(
     if (r_even + 1 < query_item_count) {
       YetiRankAccumPair(
           r_even, static_cast<data_size_t>(shared_indices[r_even]),
-          static_cast<data_size_t>(shared_indices[r_even + 1]),
+          static_cast<data_size_t>(shared_indices[r_even + 1]), query_item_count,
           cuda_labels_pointer, cuda_scores_pointer, cuda_decay_powers,
           sigmoid, inv_perms, acc_g_ptr, acc_h_ptr);
     }
@@ -2100,7 +2111,7 @@ void GetGradientsKernel_YetiRank_2048(
     if (r_odd + 1 < query_item_count) {
       YetiRankAccumPair(
           r_odd, static_cast<data_size_t>(shared_indices[r_odd]),
-          static_cast<data_size_t>(shared_indices[r_odd + 1]),
+          static_cast<data_size_t>(shared_indices[r_odd + 1]), query_item_count,
           cuda_labels_pointer, cuda_scores_pointer, cuda_decay_powers,
           sigmoid, inv_perms, acc_g_ptr, acc_h_ptr);
     }
@@ -2130,7 +2141,8 @@ void YetiRankPerturbScoresGlobalKernel(
     const data_size_t num_queries,
     const data_size_t* cuda_query_boundaries,
     const double inv_sigmoid,
-    double* cuda_perturbed_scores) {
+    double* cuda_perturbed_scores,
+    uint8_t* cuda_query_nonfinite) {
   const data_size_t query_index = static_cast<data_size_t>(blockIdx.x);
   if (query_index >= num_queries) {
     return;
@@ -2140,13 +2152,35 @@ void YetiRankPerturbScoresGlobalKernel(
   const data_size_t query_item_count = item_index_end - item_index_start;
   double* pert_ptr = cuda_perturbed_scores + item_index_start;
   if (query_item_count <= 1) {
-    if (threadIdx.x == 0 && query_item_count == 1) {
-      pert_ptr[0] = 0.0;
+    if (threadIdx.x == 0) {
+      cuda_query_nonfinite[query_index] = 0u;
+      if (query_item_count == 1) {
+        pert_ptr[0] = 0.0;
+      }
     }
     return;
   }
 
   const double* scores_ptr = cuda_scores + item_index_start;
+  int local_nonfinite = 0;
+  for (data_size_t i = static_cast<data_size_t>(threadIdx.x); i < query_item_count; i += kRankXENDCGMaxBlockDim) {
+    if (!isfinite(scores_ptr[i])) {
+      local_nonfinite = 1;
+    }
+  }
+  if (__syncthreads_or(local_nonfinite)) {
+    for (data_size_t i = static_cast<data_size_t>(threadIdx.x); i < query_item_count; i += kRankXENDCGMaxBlockDim) {
+      pert_ptr[i] = 0.0;
+    }
+    if (threadIdx.x == 0) {
+      cuda_query_nonfinite[query_index] = 1u;
+    }
+    return;
+  }
+  if (threadIdx.x == 0) {
+    cuda_query_nonfinite[query_index] = 0u;
+  }
+
   const uint32_t rand_state = cuda_query_rand_states[query_index];
   if (static_cast<data_size_t>(threadIdx.x) < query_item_count) {
     uint32_t rx = CUDARandom::AdvanceState(rand_state, static_cast<uint32_t>(threadIdx.x) + 1u);
@@ -2168,6 +2202,7 @@ void YetiRankAccumAdjacentPairsGlobalKernel(
     const double* cuda_scores,
     const label_t* cuda_labels,
     const int* cuda_item_indices_buffer,
+    const uint8_t* cuda_query_nonfinite,
     const data_size_t num_queries,
     const data_size_t* cuda_query_boundaries,
     const double* cuda_decay_powers,
@@ -2182,7 +2217,7 @@ void YetiRankAccumAdjacentPairsGlobalKernel(
   const data_size_t item_index_start = cuda_query_boundaries[query_index];
   const data_size_t item_index_end = cuda_query_boundaries[query_index + 1];
   const data_size_t query_item_count = item_index_end - item_index_start;
-  if (query_item_count <= 1) {
+  if (query_item_count <= 1 || cuda_query_nonfinite[query_index] != 0u) {
     return;
   }
 
@@ -2196,7 +2231,7 @@ void YetiRankAccumAdjacentPairsGlobalKernel(
   for (data_size_t r = 2 * static_cast<data_size_t>(threadIdx.x); r + 1 < query_item_count;
        r += 2 * kRankXENDCGMaxBlockDim) {
     YetiRankAccumPair(
-        r, static_cast<data_size_t>(idx_ptr[r]), static_cast<data_size_t>(idx_ptr[r + 1]),
+        r, static_cast<data_size_t>(idx_ptr[r]), static_cast<data_size_t>(idx_ptr[r + 1]), query_item_count,
         labels_ptr, scores_ptr, cuda_decay_powers, sigmoid, inv_perms, acc_g_ptr, acc_h_ptr);
   }
   __syncthreads();
@@ -2205,7 +2240,7 @@ void YetiRankAccumAdjacentPairsGlobalKernel(
   for (data_size_t r = 2 * static_cast<data_size_t>(threadIdx.x) + 1; r + 1 < query_item_count;
        r += 2 * kRankXENDCGMaxBlockDim) {
     YetiRankAccumPair(
-        r, static_cast<data_size_t>(idx_ptr[r]), static_cast<data_size_t>(idx_ptr[r + 1]),
+        r, static_cast<data_size_t>(idx_ptr[r]), static_cast<data_size_t>(idx_ptr[r + 1]), query_item_count,
         labels_ptr, scores_ptr, cuda_decay_powers, sigmoid, inv_perms, acc_g_ptr, acc_h_ptr);
   }
 }
@@ -2268,13 +2303,13 @@ void CUDAYetiRank::LaunchGetGradientsOnStream(const double* score, score_t* grad
       for (int p = 0; p < num_permutations_; ++p) {
         YetiRankPerturbScoresGlobalKernel<<<num_queries_, kRankXENDCGMaxBlockDim, 0, stream>>>(
             score, cuda_query_rand_states_.RawData(), num_queries_, cuda_query_boundaries_,
-            inv_sigmoid, cuda_perturbed_scores_.RawData());
+            inv_sigmoid, cuda_perturbed_scores_.RawData(), cuda_query_nonfinite_.RawData());
         BitonicArgSortItemsGlobal(
             cuda_perturbed_scores_.RawData(), num_queries_, cuda_query_boundaries_,
             cuda_item_indices_buffer_.RawData(), stream);
         YetiRankAccumAdjacentPairsGlobalKernel<<<num_queries_, kRankXENDCGMaxBlockDim, 0, stream>>>(
-            score, cuda_labels_, cuda_item_indices_buffer_.RawData(), num_queries_,
-            cuda_query_boundaries_, cuda_decay_powers_.RawData(), sigmoid_, inv_perms,
+            score, cuda_labels_, cuda_item_indices_buffer_.RawData(), cuda_query_nonfinite_.RawData(),
+            num_queries_, cuda_query_boundaries_, cuda_decay_powers_.RawData(), sigmoid_, inv_perms,
             cuda_acc_g_.RawData(), cuda_acc_h_.RawData());
       }
       YetiRankFinalizeGlobalKernel<<<CUDABlockCount(num_data_, 256), 256, 0, stream>>>(

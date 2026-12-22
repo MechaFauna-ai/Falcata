@@ -115,8 +115,10 @@ void CUDAYetiRank::Init(const Metadata& metadata, data_size_t num_data) {
   }
   if (max_items_in_query_aligned_ > 2048 && num_data_ > 0) {
     cuda_perturbed_scores_.Resize(static_cast<size_t>(num_data_));
+    cuda_query_nonfinite_.Resize(static_cast<size_t>(std::max<data_size_t>(1, num_queries_)));
   } else {
     cuda_perturbed_scores_.Clear();
+    cuda_query_nonfinite_.Clear();
   }
 }
 

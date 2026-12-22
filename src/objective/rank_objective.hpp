@@ -54,6 +54,10 @@ class RankingObjective : public ObjectiveFunction {
       Log::Fatal("Ranking tasks require query information");
     }
     num_queries_ = metadata.num_queries();
+    if (num_data_ > 0 && (num_queries_ <= 0 || query_boundaries_[num_queries_] != num_data_)) {
+      Log::Fatal("Ranking tasks require valid query boundaries spanning all %d rows (got num_queries=%d).",
+                 num_data_, num_queries_);
+    }
     // initialize position bias vectors
     pos_biases_.resize(num_position_ids_, 0.0);
   }
@@ -99,6 +103,10 @@ class RankingObjective : public ObjectiveFunction {
                                        score_t* hessians) const = 0;
 
   virtual void UpdatePositionBiasFactors(const score_t* /*lambdas*/, const score_t* /*hessians*/) const {}
+
+  virtual bool SupportsPositionDebiasing() const { return false; }
+
+  virtual bool NeedsGlobalSortIndices() const { return true; }
 
   const char* GetName() const override = 0;
 
@@ -308,6 +316,8 @@ class LambdarankNDCG : public RankingObjective {
     }
     LogDebugPositionBiasFactors();
   }
+
+  bool SupportsPositionDebiasing() const override { return true; }
 
   const char* GetName() const override { return "lambdarank"; }
 
@@ -864,6 +874,8 @@ class RankXENDCG : public RankingObjective {
     return Common::Pow(2, static_cast<int>(l)) - g;
   }
 
+  bool NeedsGlobalSortIndices() const override { return false; }
+
   const char* GetName() const override { return "rank_xendcg"; }
 
  protected:
@@ -883,9 +895,7 @@ class QuerySoftMax : public RankingObjective {
  public:
   explicit QuerySoftMax(const Config& config)
       : RankingObjective(config), beta_(config.query_softmax_beta) {
-    if (!std::isfinite(beta_) || beta_ <= 0.0) {
-      Log::Fatal("query_softmax_beta must be finite and > 0, got %g", beta_);
-    }
+    ValidateBeta();
   }
 
   explicit QuerySoftMax(const std::vector<std::string>& strs)
@@ -894,18 +904,22 @@ class QuerySoftMax : public RankingObjective {
       auto kv = Common::Split(strs[i].c_str(), ':');
       if (kv.size() == 2 && kv[0] == std::string("beta")) {
         double parsed = 1.0;
-        if (!Common::AtofAndCheck(kv[1].c_str(), &parsed) || !std::isfinite(parsed) || parsed <= 0.0) {
+        if (!Common::AtofAndCheck(kv[1].c_str(), &parsed)) {
           Log::Fatal("query_softmax: invalid beta token '%s'", strs[i].c_str());
         }
         beta_ = parsed;
       }
     }
+    ValidateBeta();
   }
 
   ~QuerySoftMax() {}
 
   void Init(const Metadata& metadata, data_size_t num_data) override {
     RankingObjective::Init(metadata, num_data);
+    if (num_position_ids_ > 0) {
+      Log::Warning("query_softmax does not model position bias; position metadata will be ignored.");
+    }
     for (data_size_t i = 0; i < num_data_; ++i) {
       if (!std::isfinite(label_[i]) || label_[i] < static_cast<label_t>(0)) {
         Log::Fatal("query_softmax: label must be finite and >= 0, but found %g at row %d",
@@ -974,9 +988,23 @@ class QuerySoftMax : public RankingObjective {
     }
   }
 
+  bool NeedsGlobalSortIndices() const override { return false; }
+
   const char* GetName() const override { return "query_softmax"; }
 
+  std::string ToString() const override {
+    std::stringstream str_buf;
+    str_buf << GetName() << " beta:" << std::setprecision(std::numeric_limits<double>::max_digits10) << beta_;
+    return str_buf.str();
+  }
+
  protected:
+  void ValidateBeta() const {
+    if (!std::isfinite(beta_) || beta_ <= 0.0 || !std::isfinite(static_cast<score_t>(beta_ * beta_))) {
+      Log::Fatal("query_softmax_beta must be finite, > 0, and have finite squared scale in score_t, got %g", beta_);
+    }
+  }
+
   double beta_ = 1.0;
 };
 
@@ -995,15 +1023,7 @@ class YetiRank : public RankingObjective {
         sigmoid_(config.sigmoid),
         num_permutations_(config.yetirank_permutations),
         decay_(config.yetirank_decay) {
-    if (!std::isfinite(sigmoid_) || sigmoid_ <= 0.0) {
-      Log::Fatal("yetirank: sigmoid must be finite and > 0, got %g", sigmoid_);
-    }
-    if (num_permutations_ <= 0) {
-      Log::Fatal("yetirank_permutations must be > 0, got %d", num_permutations_);
-    }
-    if (!std::isfinite(decay_) || decay_ <= 0.0 || decay_ > 1.0) {
-      Log::Fatal("yetirank_decay must be in (0, 1], got %g", decay_);
-    }
+    ValidateParams();
   }
 
   explicit YetiRank(const std::vector<std::string>& strs)
@@ -1015,30 +1035,40 @@ class YetiRank : public RankingObjective {
       }
       if (kv[0] == std::string("sigmoid")) {
         double v = 1.0;
-        if (!Common::AtofAndCheck(kv[1].c_str(), &v) || !std::isfinite(v) || v <= 0.0) {
+        if (!Common::AtofAndCheck(kv[1].c_str(), &v)) {
           Log::Fatal("yetirank: invalid sigmoid token '%s'", strs[i].c_str());
         }
         sigmoid_ = v;
       } else if (kv[0] == std::string("permutations")) {
         int v = 10;
-        if (!Common::AtoiAndCheck(kv[1].c_str(), &v) || v <= 0) {
+        if (!Common::AtoiAndCheck(kv[1].c_str(), &v)) {
           Log::Fatal("yetirank: invalid permutations token '%s'", strs[i].c_str());
         }
         num_permutations_ = v;
       } else if (kv[0] == std::string("decay")) {
         double v = 0.85;
-        if (!Common::AtofAndCheck(kv[1].c_str(), &v) || !std::isfinite(v) || v <= 0.0 || v > 1.0) {
+        if (!Common::AtofAndCheck(kv[1].c_str(), &v)) {
           Log::Fatal("yetirank: invalid decay token '%s'", strs[i].c_str());
         }
         decay_ = v;
+      } else if (kv[0] == std::string("seed")) {
+        int v = 0;
+        if (!Common::AtoiAndCheck(kv[1].c_str(), &v)) {
+          Log::Fatal("yetirank: invalid seed token '%s'", strs[i].c_str());
+        }
+        seed_ = v;
       }
     }
+    ValidateParams();
   }
 
   ~YetiRank() {}
 
   void Init(const Metadata& metadata, data_size_t num_data) override {
     RankingObjective::Init(metadata, num_data);
+    if (num_position_ids_ > 0) {
+      Log::Warning("yetirank does not model position bias; position metadata will be ignored.");
+    }
     for (data_size_t i = 0; i < num_data_; ++i) {
       if (!std::isfinite(label_[i])) {
         Log::Fatal("yetirank: label must be finite, but found %g at row %d",
@@ -1073,6 +1103,14 @@ class YetiRank : public RankingObjective {
       return;
     }
 
+    for (data_size_t i = 0; i < cnt; ++i) {
+      if (!std::isfinite(score[i])) {
+        std::fill_n(lambdas, cnt, static_cast<score_t>(0.0f));
+        std::fill_n(hessians, cnt, static_cast<score_t>(0.0f));
+        return;
+      }
+    }
+
     thread_local std::vector<double> perturbed;
     thread_local std::vector<data_size_t> idx;
     thread_local std::vector<double> acc_g;
@@ -1103,14 +1141,6 @@ class YetiRank : public RankingObjective {
       std::sort(idx.begin(), idx.end(), [perturbed_ptr](data_size_t a, data_size_t b) {
         const double pa = perturbed_ptr[static_cast<size_t>(a)];
         const double pb = perturbed_ptr[static_cast<size_t>(b)];
-        const bool na = std::isnan(pa);
-        const bool nb = std::isnan(pb);
-        if (na != nb) {
-          return !na;
-        }
-        if (na) {
-          return a < b;
-        }
         return pa != pb ? pa > pb : a < b;
       });
 
@@ -1127,16 +1157,13 @@ class YetiRank : public RankingObjective {
         const double diff_y = std::fabs(static_cast<double>(la) - static_cast<double>(lb));
         const double w = decay_powers_[static_cast<size_t>(r)] * diff_y * inv_perms;
         const double x = sigmoid_ * (score[high] - score[low]);
-        double rho;
-        if (x >= 0.0) {
-          const double ex = std::exp(-x);
-          rho = ex / (1.0 + ex);
-        } else {
-          const double ex = std::exp(x);
-          rho = 1.0 / (1.0 + ex);
-        }
+        const double abs_x = std::fabs(x);
+        const double em = std::exp(-abs_x);
+        const double denom = 1.0 + em;
+        const double rho = (x >= 0.0) ? (em / denom) : (1.0 / denom);
+        const double curvature = em / (denom * denom);
         const double dg = sigmoid_ * w * rho;
-        const double dh = sigmoid_ * dg * (1.0 - rho);
+        const double dh = sigmoid_ * sigmoid_ * w * curvature;
         acc_g[static_cast<size_t>(high)] -= dg;
         acc_g[static_cast<size_t>(low)] += dg;
         acc_h[static_cast<size_t>(high)] += dh;
@@ -1152,7 +1179,29 @@ class YetiRank : public RankingObjective {
 
   const char* GetName() const override { return "yetirank"; }
 
+  std::string ToString() const override {
+    std::stringstream str_buf;
+    str_buf << GetName()
+            << " sigmoid:" << std::setprecision(std::numeric_limits<double>::max_digits10) << sigmoid_
+            << " permutations:" << num_permutations_
+            << " decay:" << std::setprecision(std::numeric_limits<double>::max_digits10) << decay_
+            << " seed:" << seed_;
+    return str_buf.str();
+  }
+
  protected:
+  void ValidateParams() const {
+    if (!std::isfinite(sigmoid_) || sigmoid_ <= 0.0 || !std::isfinite(static_cast<score_t>(sigmoid_ * sigmoid_))) {
+      Log::Fatal("yetirank: sigmoid must be finite, > 0, and have finite squared scale in score_t, got %g", sigmoid_);
+    }
+    if (num_permutations_ <= 0) {
+      Log::Fatal("yetirank_permutations must be > 0, got %d", num_permutations_);
+    }
+    if (!std::isfinite(decay_) || decay_ <= 0.0 || decay_ > 1.0) {
+      Log::Fatal("yetirank_decay must be in (0, 1], got %g", decay_);
+    }
+  }
+
   double sigmoid_ = 1.0;
   int num_permutations_ = 10;
   double decay_ = 0.85;

@@ -86,17 +86,19 @@ class CUDALambdaRankObjectiveInterface : public CUDAObjectiveInterface<HOST_OBJE
       max_items_in_query >>= 1;
       max_items_in_query_aligned_ <<= 1;
     }
-    if (max_items_in_query_aligned_ > 2048) {
+    if (this->NeedsGlobalSortIndices() && max_items_in_query_aligned_ > 2048) {
       cuda_item_indices_buffer_.Resize(static_cast<size_t>(metadata.query_boundaries()[metadata.num_queries()]));
+    } else {
+      cuda_item_indices_buffer_.Clear();
     }
     this->cuda_labels_ = metadata.cuda_metadata()->cuda_label();
     cuda_query_boundaries_ = metadata.cuda_metadata()->cuda_query_boundaries();
     cuda_positions_ = metadata.cuda_metadata()->cuda_positions();
-    if (this->num_position_ids_ > 0 && cuda_positions_ == nullptr) {
+    if (this->SupportsPositionDebiasing() && this->num_position_ids_ > 0 && cuda_positions_ == nullptr) {
       Log::Fatal("Dataset has position metadata (%d unique positions) but CUDA positions buffer is null.",
                  this->num_position_ids_);
     }
-    if (this->num_position_ids_ > 0 && cuda_positions_ != nullptr) {
+    if (this->SupportsPositionDebiasing() && this->num_position_ids_ > 0 && cuda_positions_ != nullptr) {
       cuda_pos_biases_.Resize(static_cast<size_t>(this->num_position_ids_));
       SetCUDAMemory<label_t>(cuda_pos_biases_.RawData(), 0, static_cast<size_t>(this->num_position_ids_),
                              __FILE__, __LINE__);
@@ -226,6 +228,7 @@ class CUDAYetiRank : public CUDALambdaRankObjectiveInterface<YetiRank> {
   mutable CUDAVector<double> cuda_acc_g_;
   mutable CUDAVector<double> cuda_acc_h_;
   mutable CUDAVector<double> cuda_perturbed_scores_;
+  mutable CUDAVector<uint8_t> cuda_query_nonfinite_;
 };
 
 

@@ -182,9 +182,9 @@ struct Config {
   // descl2 = ``lambdarank``, `lambdarank <https://proceedings.neurips.cc/paper/2006/hash/af44c4c56f385c43f2529f9b1b018f6a-Abstract.html>`__ objective. `label_gain <#label_gain>`__ can be used to set the gain (weight) of ``int`` label and all values in ``label`` must be smaller than number of elements in ``label_gain``
   // descl2 = ``rank_xendcg``, `XE_NDCG_MART <https://arxiv.org/abs/1911.09798>`__ ranking objective function, aliases: ``xendcg``, ``xe_ndcg``, ``xe_ndcg_mart``, ``xendcg_mart``
   // descl2 = ``rank_xendcg`` is faster than and achieves the similar performance as ``lambdarank``
-  // descl2 = ``query_softmax``, CatBoost-style listwise query softmax cross-entropy ranking objective (aliases: ``querysmax``, ``query_smax``, ``listnet``); supports non-negative continuous or integer relevance labels and temperature ``query_softmax_beta``
-  // descl2 = ``yetirank``, CatBoost-style `YetiRank <https://proceedings.mlr.press/v14/gulin11a.html>`__ stochastic adjacent-pair ranking objective (alias: ``yeti_rank``); controlled by ``yetirank_permutations``, ``yetirank_decay``, ``sigmoid``, and ``objective_seed``
-  // descl2 = label should be ``int`` type, and larger number represents the higher relevance (e.g. 0:bad, 1:fair, 2:good, 3:perfect)
+  // descl2 = for ``lambdarank`` and the default ``ndcg`` metric, label should be ``int`` type, and larger number represents the higher relevance (e.g. 0:bad, 1:fair, 2:good, 3:perfect)
+  // descl2 = ``query_softmax``, CatBoost-style listwise query softmax cross-entropy ranking objective (aliases: ``querysmax``, ``query_smax``, ``listnet``); normalizes each query's target distribution by total relevance ``sum(y)`` (all-zero queries produce zero gradients), supports non-negative continuous or integer labels (set ``metric=None`` for fractional labels), and uses inverse temperature ``query_softmax_beta``
+  // descl2 = ``yetirank``, CatBoost-style `YetiRank <https://proceedings.mlr.press/v14/gulin11a.html>`__ stochastic adjacent-pair ranking objective (alias: ``yeti_rank``); supports finite continuous or integer labels (set ``metric=None`` for non-integer or negative labels) and is controlled by ``yetirank_permutations``, ``yetirank_decay``, ``sigmoid``, and ``objective_seed``
   // desc = custom objective function (gradients and hessians not computed directly by Falcata)
   // descl2 = ``custom``
   // descl2 = must be passed through parameters explicitly in the C API

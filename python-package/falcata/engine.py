@@ -1178,7 +1178,7 @@ def _make_n_folds(
             folds = folds.split(X=np.empty(num_data), y=full_data.get_label(), groups=flatted_group)
     else:
         if any(
-            params.get(obj_alias, "")
+            str(params.get(obj_alias, "")).strip().lower()
             in {
                 "lambdarank",
                 "rank_xendcg",
