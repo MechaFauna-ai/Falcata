@@ -85,6 +85,7 @@ std::unique_ptr<Dataset> MakeSyntheticDataset(int n_rows, int n_feats,
   return out;
 }
 
+#ifdef USE_CUDA
 int CountFeatureSplitsInModel(const std::string& model_str, int target_feat) {
   std::istringstream iss(model_str);
   std::string line;
@@ -103,6 +104,7 @@ int CountFeatureSplitsInModel(const std::string& model_str, int target_feat) {
   }
   return count;
 }
+#endif  // USE_CUDA
 
 }  // namespace
 
