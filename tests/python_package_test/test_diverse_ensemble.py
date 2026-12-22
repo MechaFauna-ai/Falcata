@@ -2094,11 +2094,12 @@ def test_diverse_ensemble_l2_residual_stacker_parity_and_pickle(device_type):
         p_cpu = ens.predict(X_te, device_type="cpu")
         np.testing.assert_allclose(p_cpu, p_full, rtol=1e-5, atol=1e-5)
 
+    bst = ens.to_booster()
+    assert bst is not None
     if ens.l2_applied_:
-        with pytest.raises(flc.basic.FalcataError, match="2-level residual"):
-            ens.to_booster()
-    else:
-        assert ens.to_booster() is not None
+        assert bst.is_composite
+        assert bst.composite_kind == "l2_residual_stack"
+    np.testing.assert_allclose(bst.predict(X_te), p_full, rtol=1e-5, atol=1e-5)
 
 
 def test_nn_logistic_collinear_active_set_cholesky_parity():

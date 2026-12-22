@@ -31,6 +31,7 @@
 #include <utility>
 #include <vector>
 
+#include "../boosting/composite_boosting.hpp"
 #include "../boosting/gbdt.h"
 #include "../boosting/predict_device_router.hpp"
 #include "../c_api_booster_internal.hpp"
@@ -40,6 +41,7 @@
 #include "inspect.hpp"
 #include "lossless_encoding.hpp"
 #include "quickscorer.hpp"
+#include "tree_access.hpp"
 
 namespace Falcata {
 namespace Compressor {
@@ -49,6 +51,7 @@ namespace {
 constexpr char kAutoFileMagic[8] = {'F', 'L', 'C', 'A', 'U', 'T', 'O', '1'};
 constexpr uint8_t kStorageFalb = 0;
 constexpr uint8_t kStorageLosslessEntropy = 1;
+constexpr uint8_t kStorageCompositeBinary = 2;
 constexpr double kDefaultGpuCallFilS = 0.00035;
 constexpr double kDefaultGpuCallNativeS = 0.003;
 constexpr double kDefaultGpuMargin = 1.15;
@@ -170,6 +173,7 @@ const char* CpuBackendName(CpuBackendKind k) {
     case CpuBackendKind::kBornAgain: return "born-again";
     case CpuBackendKind::kAdd: return "add";
     case CpuBackendKind::kLosslessEncoding: return "lossless-encoding";
+    case CpuBackendKind::kComposite: return "composite";
     default: return "native-cpu";
   }
 }
@@ -580,16 +584,44 @@ AutoCompressorModel::AutoCompressorModel() = default;
 AutoCompressorModel::~AutoCompressorModel() = default;
 
 void AutoCompressorModel::BuildCpuBackendLocked() {
-  const GBDT* gbdt = dynamic_cast<const GBDT*>(source_booster_->GetBoosting());
-  CHECK_NOTNULL(gbdt);
   qs_model_.reset();
   deep_booster_.reset();
   born_again_booster_.reset();
   add_model_.reset();
   aot_c_.reset();
   lossless_payload_.clear();
+  comp_primary_.reset();
+  comp_secondary_.reset();
 
   compressed_size_bytes_ = original_size_bytes_;
+
+  if (cpu_kind_ == CpuBackendKind::kComposite) {
+    const auto* comp = dynamic_cast<const CompositeBoosting*>(source_booster_->GetBoosting());
+    CHECK_NOTNULL(comp);
+    AutoConfig sub_cfg;
+    sub_cfg.mode = mode_;
+    sub_cfg.goal = goal_;
+    sub_cfg.device_policy = AutoDevicePolicy::kCpu;
+    sub_cfg.sign_only = false;
+    sub_cfg.hybrid_leaf_cutoff = hybrid_leaf_cutoff_;
+    sub_cfg.gpu_backend = AutoGpuBackend::kNone;
+    int64_t comp_bytes = 0;
+    if (comp->primary_gbdt() != nullptr) {
+      Booster p_wrap(comp->primary_gbdt()->Clone(0, -1));
+      comp_primary_ = CompressAuto(p_wrap, sub_cfg, nullptr);
+      comp_bytes += comp_primary_->compressed_size_bytes_;
+    }
+    if (comp->secondary_gbdt() != nullptr) {
+      Booster s_wrap(comp->secondary_gbdt()->Clone(0, -1));
+      comp_secondary_ = CompressAuto(s_wrap, sub_cfg, nullptr);
+      comp_bytes += comp_secondary_->compressed_size_bytes_;
+    }
+    compressed_size_bytes_ = (comp_bytes > 0) ? comp_bytes : original_size_bytes_;
+    return;
+  }
+
+  const GBDT* gbdt = dynamic_cast<const GBDT*>(source_booster_->GetBoosting());
+  CHECK_NOTNULL(gbdt);
 
   if (cpu_kind_ == CpuBackendKind::kNativeCpu) {
     return;
@@ -612,12 +644,14 @@ void AutoCompressorModel::BuildCpuBackendLocked() {
   }
   if (cpu_kind_ == CpuBackendKind::kHybrid) {
     StructureProfile prof = InspectProfile(*gbdt);
+    const auto& models = GBDTAccess::Models(*gbdt);
     std::vector<int32_t> shallow_idx;
     std::vector<int32_t> deep_idx;
     shallow_idx.reserve(prof.per_tree_leaves.size());
     deep_idx.reserve(prof.per_tree_leaves.size());
     for (int32_t t = 0; t < static_cast<int32_t>(prof.per_tree_leaves.size()); ++t) {
-      if (prof.per_tree_leaves[static_cast<size_t>(t)] <= hybrid_leaf_cutoff_) {
+      const bool tree_linear = TreeAccess::IsLinear(*models[static_cast<size_t>(t)]);
+      if (!tree_linear && prof.per_tree_leaves[static_cast<size_t>(t)] <= hybrid_leaf_cutoff_) {
         shallow_idx.push_back(t);
       } else {
         deep_idx.push_back(t);
@@ -804,6 +838,80 @@ void AutoCompressorModel::PredictCpuFloat32(const float* data,
     case CpuBackendKind::kAdd:
       add_model_->PredictFloat32(data, num_rows, num_cols, raw_score, eff_threads, out);
       return;
+    case CpuBackendKind::kComposite: {
+      if (num_cols < num_features_) {
+        Log::Fatal("AutoCompressorModel predict: input has %d columns, expected at least %d.",
+                   num_cols, num_features_);
+      }
+      const auto* comp = dynamic_cast<const CompositeBoosting*>(source_booster_->GetBoosting());
+      CHECK_NOTNULL(comp);
+      const int C = num_output_per_row_;
+      if (comp->kind() == CompositeKind::kAdditiveResidual) {
+        if (comp_primary_ != nullptr) {
+          comp_primary_->PredictFloat32(data, num_rows, num_cols, true, eff_threads, 1, false, nullptr, nullptr, out);
+        } else {
+          std::fill(out, out + static_cast<size_t>(num_rows) * static_cast<size_t>(C), comp->fallback_intercept());
+        }
+        std::vector<double> sec_raw(static_cast<size_t>(num_rows) * static_cast<size_t>(C));
+        comp_secondary_->PredictFloat32(data, num_rows, num_cols, true, eff_threads, 1, false, nullptr, nullptr,
+                                        sec_raw.data());
+        const size_t n_elems = static_cast<size_t>(num_rows) * static_cast<size_t>(C);
+        const bool clip = comp->has_clip_bounds();
+        const double clo = comp->clip_lo();
+        const double chi = comp->clip_hi();
+        for (size_t i = 0; i < n_elems; ++i) {
+          double v = sec_raw[i];
+          if (clip) {
+            if (v < clo) v = clo;
+            if (v > chi) v = chi;
+          }
+          out[i] += v;
+        }
+      } else {
+        // kL2ResidualStack: multi-threaded compressed L1 -> parallel meta assembly -> compressed L2 residual -> combine.
+        const int K = static_cast<int>(comp->l2_weights().size());
+        const auto& top_cols = comp->l2_top_col_indices();
+        const int n_top = static_cast<int>(top_cols.size());
+        const int l2_width = 5 + K + n_top;
+        const double sig_scale = comp->sig_scale();
+        const double l2_int = comp->l2_intercept();
+        const auto& w = comp->l2_weights();
+        constexpr int64_t kChunk = 16384;
+        const int64_t chunk_cap = std::min(num_rows, kChunk);
+        std::vector<double> fam_buf(static_cast<size_t>(chunk_cap) * static_cast<size_t>(K));
+        std::vector<double> z_l1_buf(static_cast<size_t>(chunk_cap));
+        std::vector<float> meta_f32(static_cast<size_t>(chunk_cap) * static_cast<size_t>(l2_width));
+        std::vector<double> delta_buf(static_cast<size_t>(chunk_cap));
+        for (int64_t base = 0; base < num_rows; base += kChunk) {
+          const int nr = static_cast<int>(std::min(kChunk, num_rows - base));
+          const float* x_chunk = data + static_cast<size_t>(base) * static_cast<size_t>(num_cols);
+          comp_primary_->PredictFloat32(x_chunk, nr, num_cols, true, eff_threads, 1, false, nullptr, nullptr,
+                                        fam_buf.data());
+          #pragma omp parallel for num_threads(eff_threads) schedule(static) if (nr >= 256)
+          for (int r = 0; r < nr; ++r) {
+            const double* fraw = fam_buf.data() + static_cast<size_t>(r) * static_cast<size_t>(K);
+            float* mdst = meta_f32.data() + static_cast<size_t>(r) * static_cast<size_t>(l2_width);
+            const float* raw_row = x_chunk + static_cast<size_t>(r) * static_cast<size_t>(num_cols);
+            z_l1_buf[static_cast<size_t>(r)] = CompositeBoosting::ComputeL2Row<float, float>(
+                fraw, w.data(), K, l2_int, sig_scale, raw_row, top_cols, mdst);
+          }
+          comp_secondary_->PredictFloat32(meta_f32.data(), nr, l2_width, true, eff_threads, 1, false, nullptr, nullptr,
+                                          delta_buf.data());
+          for (int r = 0; r < nr; ++r) {
+            const double z_l1 = z_l1_buf[static_cast<size_t>(r)];
+            out[base + r] = ((sig_scale != 1.0) ? (z_l1 / sig_scale) : z_l1) + delta_buf[static_cast<size_t>(r)];
+          }
+        }
+      }
+      if (!raw_score && comp->objective_function() != nullptr) {
+        const ObjectiveFunction* obj = comp->objective_function();
+        for (int64_t r = 0; r < num_rows; ++r) {
+          double* row_out = out + static_cast<size_t>(r) * static_cast<size_t>(C);
+          obj->ConvertOutput(row_out, row_out);
+        }
+      }
+      return;
+    }
     case CpuBackendKind::kLosslessEncoding:
     case CpuBackendKind::kNativeCpu:
     default:
@@ -859,6 +967,79 @@ void AutoCompressorModel::PredictCpuFloat64(const double* data,
     case CpuBackendKind::kAdd:
       add_model_->PredictFloat64(data, num_rows, num_cols, raw_score, eff_threads, out);
       return;
+    case CpuBackendKind::kComposite: {
+      if (num_cols < num_features_) {
+        Log::Fatal("AutoCompressorModel predict: input has %d columns, expected at least %d.",
+                   num_cols, num_features_);
+      }
+      const auto* comp = dynamic_cast<const CompositeBoosting*>(source_booster_->GetBoosting());
+      CHECK_NOTNULL(comp);
+      const int C = num_output_per_row_;
+      if (comp->kind() == CompositeKind::kAdditiveResidual) {
+        if (comp_primary_ != nullptr) {
+          comp_primary_->PredictFloat64(data, num_rows, num_cols, true, eff_threads, 1, false, nullptr, nullptr, out);
+        } else {
+          std::fill(out, out + static_cast<size_t>(num_rows) * static_cast<size_t>(C), comp->fallback_intercept());
+        }
+        std::vector<double> sec_raw(static_cast<size_t>(num_rows) * static_cast<size_t>(C));
+        comp_secondary_->PredictFloat64(data, num_rows, num_cols, true, eff_threads, 1, false, nullptr, nullptr,
+                                        sec_raw.data());
+        const size_t n_elems = static_cast<size_t>(num_rows) * static_cast<size_t>(C);
+        const bool clip = comp->has_clip_bounds();
+        const double clo = comp->clip_lo();
+        const double chi = comp->clip_hi();
+        for (size_t i = 0; i < n_elems; ++i) {
+          double v = sec_raw[i];
+          if (clip) {
+            if (v < clo) v = clo;
+            if (v > chi) v = chi;
+          }
+          out[i] += v;
+        }
+      } else {
+        const int K = static_cast<int>(comp->l2_weights().size());
+        const auto& top_cols = comp->l2_top_col_indices();
+        const int n_top = static_cast<int>(top_cols.size());
+        const int l2_width = 5 + K + n_top;
+        const double sig_scale = comp->sig_scale();
+        const double l2_int = comp->l2_intercept();
+        const auto& w = comp->l2_weights();
+        constexpr int64_t kChunk = 16384;
+        const int64_t chunk_cap = std::min(num_rows, kChunk);
+        std::vector<double> fam_buf(static_cast<size_t>(chunk_cap) * static_cast<size_t>(K));
+        std::vector<double> z_l1_buf(static_cast<size_t>(chunk_cap));
+        std::vector<double> meta_f64(static_cast<size_t>(chunk_cap) * static_cast<size_t>(l2_width));
+        std::vector<double> delta_buf(static_cast<size_t>(chunk_cap));
+        for (int64_t base = 0; base < num_rows; base += kChunk) {
+          const int nr = static_cast<int>(std::min(kChunk, num_rows - base));
+          const double* x_chunk = data + static_cast<size_t>(base) * static_cast<size_t>(num_cols);
+          comp_primary_->PredictFloat64(x_chunk, nr, num_cols, true, eff_threads, 1, false, nullptr, nullptr,
+                                        fam_buf.data());
+          #pragma omp parallel for num_threads(eff_threads) schedule(static) if (nr >= 256)
+          for (int r = 0; r < nr; ++r) {
+            const double* fraw = fam_buf.data() + static_cast<size_t>(r) * static_cast<size_t>(K);
+            double* mdst = meta_f64.data() + static_cast<size_t>(r) * static_cast<size_t>(l2_width);
+            const double* raw_row = x_chunk + static_cast<size_t>(r) * static_cast<size_t>(num_cols);
+            z_l1_buf[static_cast<size_t>(r)] = CompositeBoosting::ComputeL2Row<double, double>(
+                fraw, w.data(), K, l2_int, sig_scale, raw_row, top_cols, mdst);
+          }
+          comp_secondary_->PredictFloat64(meta_f64.data(), nr, l2_width, true, eff_threads, 1, false, nullptr, nullptr,
+                                          delta_buf.data());
+          for (int r = 0; r < nr; ++r) {
+            const double z_l1 = z_l1_buf[static_cast<size_t>(r)];
+            out[base + r] = ((sig_scale != 1.0) ? (z_l1 / sig_scale) : z_l1) + delta_buf[static_cast<size_t>(r)];
+          }
+        }
+      }
+      if (!raw_score && comp->objective_function() != nullptr) {
+        const ObjectiveFunction* obj = comp->objective_function();
+        for (int64_t r = 0; r < num_rows; ++r) {
+          double* row_out = out + static_cast<size_t>(r) * static_cast<size_t>(C);
+          obj->ConvertOutput(row_out, row_out);
+        }
+      }
+      return;
+    }
     case CpuBackendKind::kLosslessEncoding:
     case CpuBackendKind::kNativeCpu:
     default:
@@ -1021,17 +1202,22 @@ std::unique_ptr<Booster> AutoCompressorModel::CloneBooster() const {
 }
 
 std::string AutoCompressorModel::Serialize() const {
-  const GBDT* gbdt = dynamic_cast<const GBDT*>(source_booster_->GetBoosting());
-  CHECK_NOTNULL(gbdt);
   uint8_t storage_kind = kStorageFalb;
   std::string payload;
-  if (is_lossless_encodable_) {
-    LosslessEncodingConfig lcfg;
-    payload = CompressLosslessEncoding(*gbdt, lcfg, nullptr);
-    storage_kind = kStorageLosslessEntropy;
-  } else {
+  if (source_booster_->GetBoosting()->IsComposite()) {
     payload = source_booster_->SaveModelToBinary(0, -1, 0, false, false, false, 6);
-    storage_kind = kStorageFalb;
+    storage_kind = kStorageCompositeBinary;
+  } else {
+    const GBDT* gbdt = dynamic_cast<const GBDT*>(source_booster_->GetBoosting());
+    CHECK_NOTNULL(gbdt);
+    if (is_lossless_encodable_) {
+      LosslessEncodingConfig lcfg;
+      payload = CompressLosslessEncoding(*gbdt, lcfg, nullptr);
+      storage_kind = kStorageLosslessEntropy;
+    } else {
+      payload = source_booster_->SaveModelToBinary(0, -1, 0, false, false, false, 6);
+      storage_kind = kStorageFalb;
+    }
   }
 
   GpuBackendKind gpu_kind_snap = GpuBackendKind::kNone;
@@ -1129,7 +1315,29 @@ std::unique_ptr<AutoCompressorModel> AutoCompressorModel::Deserialize(const std:
   off += json_len;
 
   const std::string payload(bytes.data() + off, bytes.size() - off);
-  if (storage_kind == kStorageLosslessEntropy) {
+  if (storage_kind == kStorageCompositeBinary) {
+    model->source_booster_.reset(new Booster(static_cast<const char*>(nullptr)));
+    model->source_booster_->LoadModelFromBinary(payload.data(), payload.size());
+    const auto* comp = dynamic_cast<const CompositeBoosting*>(model->source_booster_->GetBoosting());
+    if (comp == nullptr) {
+      Log::Fatal("AutoCompressorModel archive header claims composite storage, but payload is not a CompositeBoosting.");
+    }
+    model->cpu_kind_ = CpuBackendKind::kComposite;
+    model->device_policy_ = AutoDevicePolicy::kCpu;
+    model->gpu_kind_ = GpuBackendKind::kNone;
+    model->sign_only_ = false;
+    model->num_features_ = comp->MaxFeatureIdx() + 1;
+    model->num_trees_ = comp->NumberOfTotalModel();
+    model->num_class_ = comp->NumberOfClasses();
+    model->num_output_per_row_ = std::max<int32_t>(1, comp->NumberOfClasses());
+    model->is_single_output_axis_aligned_ = false;
+    model->is_lossless_encodable_ = false;
+    model->original_size_bytes_ = static_cast<int64_t>(payload.size());
+    model->BuildCpuBackendLocked();
+    model->compress_time_s_ =
+        std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    return model;
+  } else if (storage_kind == kStorageLosslessEntropy) {
     auto gbdt = DecompressLosslessEncoding(payload, nullptr);
     model->source_booster_.reset(new Booster(std::move(gbdt)));
   } else if (storage_kind == kStorageFalb) {
@@ -1275,9 +1483,83 @@ std::unique_ptr<AutoCompressorModel> CompressAuto(const Booster& ref_booster,
   auto model = std::unique_ptr<AutoCompressorModel>(new AutoCompressorModel());
   model->source_booster_ = ref_booster.Clone(0, -1);
 
+  if (const auto* comp = dynamic_cast<const CompositeBoosting*>(model->source_booster_->GetBoosting())) {
+    if (cfg.device_policy == AutoDevicePolicy::kCuda) {
+      Log::Fatal("AutoCompressor: device_policy='cuda' is not supported for CompositeBoosting; use 'auto' or 'cpu'.");
+    }
+    model->mode_ = (cfg.mode == AutoMode::kDynamic) ? AutoMode::kOptimal : cfg.mode;
+    model->goal_ = cfg.goal;
+    model->device_policy_ = AutoDevicePolicy::kCpu;
+    model->sign_only_ = false;
+    model->hybrid_leaf_cutoff_ = std::max(2, cfg.hybrid_leaf_cutoff);
+    model->cpu_kind_ = CpuBackendKind::kComposite;
+    model->gpu_kind_ = GpuBackendKind::kNone;
+    model->num_features_ = comp->MaxFeatureIdx() + 1;
+    model->num_trees_ = comp->NumberOfTotalModel();
+    model->num_class_ = comp->NumberOfClasses();
+    model->num_output_per_row_ = std::max<int32_t>(1, comp->NumberOfClasses());
+    model->is_single_output_axis_aligned_ = false;
+    model->is_lossless_encodable_ = false;
+    model->original_size_bytes_ = static_cast<int64_t>(
+        model->source_booster_->SaveModelToBinary(0, -1, 0, false, false, false, 6).size());
+    int64_t total_nodes = 0;
+    int64_t total_leaves = 0;
+    if (comp->primary_gbdt() != nullptr) {
+      const StructureProfile p_prof = InspectProfile(*comp->primary_gbdt());
+      total_nodes += p_prof.total_nodes;
+      total_leaves += p_prof.total_leaves;
+    }
+    if (comp->secondary_gbdt() != nullptr) {
+      const StructureProfile s_prof = InspectProfile(*comp->secondary_gbdt());
+      total_nodes += s_prof.total_nodes;
+      total_leaves += s_prof.total_leaves;
+    }
+    model->BuildCpuBackendLocked();
+    model->compress_time_s_ =
+        std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    if (out_compress_time_s != nullptr) {
+      *out_compress_time_s = model->compress_time_s_;
+    }
+    std::ostringstream plan;
+    plan << "{\"mode\":\"" << ModeName(model->mode_) << "\",\"goal\":\"" << GoalName(model->goal_)
+         << "\",\"device_policy\":\"cpu\",\"cpu_method\":\"composite\",\"gpu_method\":\"none\""
+         << ",\"crossover_rows\":null"
+         << ",\"composite_kind\":\""
+         << (comp->kind() == CompositeKind::kL2ResidualStack ? "l2_residual_stack" : "additive_residual")
+         << "\",\"num_features\":" << model->num_features_
+         << ",\"num_trees\":" << model->num_trees_
+         << ",\"num_class\":" << model->num_class_
+         << ",\"num_output_per_row\":" << model->num_output_per_row_
+         << ",\"original_num_trees\":" << model->num_trees_
+         << ",\"original_num_nodes\":" << total_nodes
+         << ",\"original_num_leaves\":" << total_leaves
+         << ",\"original_size_bytes\":" << model->original_size_bytes_
+         << ",\"compressed_size_bytes\":" << model->compressed_size_bytes_
+         << ",\"compress_time_s\":" << model->compress_time_s_
+         << ",\"reason\":\"Native C++ CompositeBoosting with per-submodel AutoCompressor compression.\"}";
+    model->plan_json_ = plan.str();
+    return model;
+  }
+
   const GBDT* gbdt = dynamic_cast<const GBDT*>(model->source_booster_->GetBoosting());
   CHECK_NOTNULL(gbdt);
   StructureProfile prof = InspectProfile(*gbdt);
+  const bool has_embedded_pools =
+      (gbdt->GetCatCTRPool() != nullptr || gbdt->GetFeaturePool() != nullptr || gbdt->GetObliquePool() != nullptr);
+  int64_t num_const_shallow_trees = 0;
+  int64_t num_linear_trees = 0;
+  if (prof.is_linear && !prof.has_cat && !prof.has_oblique && !has_embedded_pools &&
+      prof.num_tree_per_iteration == 1 && prof.leaf_value_dim == 1) {
+    const auto& models = GBDTAccess::Models(*gbdt);
+    for (int64_t t = 0; t < prof.num_trees; ++t) {
+      if (TreeAccess::IsLinear(*models[static_cast<size_t>(t)])) {
+        ++num_linear_trees;
+      } else if (prof.per_tree_leaves[static_cast<size_t>(t)] <= std::max(2, cfg.hybrid_leaf_cutoff)) {
+        ++num_const_shallow_trees;
+      }
+    }
+  }
+  const bool is_mixed_linear_hybrid = (num_const_shallow_trees >= 8 && num_linear_trees >= 1);
 
   model->goal_ = cfg.goal;
   model->device_policy_ = cfg.device_policy;
@@ -1306,8 +1588,9 @@ std::unique_ptr<AutoCompressorModel> CompressAuto(const Booster& ref_booster,
   double cpu_speedup_vs_native = 1.0;
 
   if (effective_mode == AutoMode::kHybrid) {
-    model->cpu_kind_ = prof.IsSingleOutputAxisAligned() ? CpuBackendKind::kHybrid
-                                                        : CpuBackendKind::kNativeCpu;
+    model->cpu_kind_ = (prof.IsSingleOutputAxisAligned() || is_mixed_linear_hybrid)
+                           ? CpuBackendKind::kHybrid
+                           : CpuBackendKind::kNativeCpu;
     model->hybrid_shallow_variant_ = (prof.ThresholdDedupRatio() >= 4.0) ? 2 : 1;
     model->gpu_kind_ = SelectGpuKind(prof, cfg.device_policy, cfg.gpu_backend, cfg.goal);
     model->BuildCpuBackendLocked();
@@ -1340,7 +1623,11 @@ std::unique_ptr<AutoCompressorModel> CompressAuto(const Booster& ref_booster,
       }
     } else {
       // goal == kSpeed
-      if (!prof.IsSingleOutputAxisAligned()) {
+      if (is_mixed_linear_hybrid) {
+        model->cpu_kind_ = CpuBackendKind::kHybrid;
+        model->hybrid_shallow_variant_ = (prof.ThresholdDedupRatio() >= 4.0) ? 2 : 1;
+        reason = "Mixed piecewise-constant + linear_tree ensemble: Hybrid CPU partitioning (QuickScorer const + native linear).";
+      } else if (!prof.IsSingleOutputAxisAligned()) {
         model->cpu_kind_ = CpuBackendKind::kNativeCpu;
         reason = "Unsupported feature type (categorical/oblique/linear/multiclass); native predictor.";
       } else if (cfg.sign_only && prof.is_binary && prof.num_trees <= 20 && prof.max_depth <= 4) {
@@ -1452,6 +1739,8 @@ std::unique_ptr<AutoCompressorModel> CompressAuto(const Booster& ref_booster,
       if (use_aot && HasGccCompiler()) {
         cands.push_back({CpuBackendKind::kCompilerC, 1, "compiler-c"});
       }
+    } else if (is_mixed_linear_hybrid) {
+      cands.push_back({CpuBackendKind::kHybrid, 1, "hybrid:v-quickscorer"});
     }
 
     std::vector<double> cand_preds(static_cast<size_t>(n_out_cpu));

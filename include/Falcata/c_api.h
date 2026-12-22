@@ -5515,6 +5515,85 @@ FALCATA_C_EXPORT int FLC_BoosterHasCatCTRPool(BoosterHandle handle,
                                               int32_t* out_num_ctr_features);
 
 /*!
+ * \brief Create a native C++ additive-residual ``CompositeBoosting`` Booster combining an optional
+ *        primary Booster and a secondary Booster (e.g., piecewise-constant primary + clipped
+ *        ``linear_tree=true`` secondary) with a single final objective ``ConvertOutput`` call.
+ *
+ * The resulting Booster supports single-call CPU prediction, ``FLC_BoosterSaveModel`` (text),
+ * ``FLC_BoosterSaveModelToBinary`` / ``FLC_BoosterSaveModelToBinaryOwned`` (``FLCC`` binary),
+ * ``FLC_BoosterCreateFromModelfile``, ``FLC_BoosterCreateFromBinary``, and ``FLC_CompressAuto``.
+ * Unsupported operations (raising an error): ``pred_contrib`` / TreeSHAP, ``pred_leaf``, partial
+ * iteration slicing, CUDA prediction, training / refit, and ``FLC_BoosterGetLeafValue`` / ``SetLeafValue``.
+ *
+ * \param primary_handle Optional primary GBDT ``BoosterHandle`` (may be NULL for secondary-only)
+ * \param secondary_handle Secondary GBDT ``BoosterHandle`` (must be non-NULL)
+ * \param has_clip_bounds Non-zero to clamp the secondary raw margin to ``[clip_lo, clip_hi]``
+ * \param clip_lo Lower clip bound (used when ``has_clip_bounds != 0``; must be finite and <= ``clip_hi``)
+ * \param clip_hi Upper clip bound (used when ``has_clip_bounds != 0``; must be finite)
+ * \param fallback_intercept Constant margin baseline used when ``primary_handle == NULL`` (must be finite)
+ * \param objective_str Optional objective string override (e.g. ``"regression"``, ``"binary sigmoid:1"``, ``"poisson"``; NULL or empty inherits from primary/secondary)
+ * \param[out] out_handle Newly allocated composite ``BoosterHandle`` (free with ``FLC_BoosterFree``)
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_BoosterCreateCompositeAdditive(BoosterHandle primary_handle,
+                                                        BoosterHandle secondary_handle,
+                                                        int has_clip_bounds,
+                                                        double clip_lo,
+                                                        double clip_hi,
+                                                        double fallback_intercept,
+                                                        const char* objective_str,
+                                                        BoosterHandle* out_handle);
+
+/*!
+ * \brief Create a native C++ L2 residual stacked ``CompositeBoosting`` Booster combining an L1
+ *        strided GBDT (``K`` family margins per row, with any embedded feature pools) and an L2
+ *        residual GBDT with a single final objective ``ConvertOutput`` call.
+ *
+ * Evaluates ``fam_raw = l1(X)``, ``fam_scaled = fam_raw * sig_scale``,
+ * ``z_l1 = dot(fam_scaled, weights) + intercept``, assembles the L2 feature vector
+ * ``[z_l1, std(fam_scaled), min, max, spread, fam_scaled[0..K-1], X[top_col_indices]]`` natively
+ * in C++, evaluates ``delta = l2_residual(meta)``, adds ``(z_l1 / sig_scale) + delta``, and
+ * applies the objective transform once.
+ *
+ * Unsupported operations (raising an error): ``pred_contrib`` / TreeSHAP, ``pred_leaf``, partial
+ * iteration slicing, CUDA prediction, training / refit, and ``FLC_BoosterGetLeafValue`` / ``SetLeafValue``.
+ *
+ * \param l1_strided_handle L1 strided GBDT ``BoosterHandle`` outputting ``num_weights`` margins/row
+ * \param l2_residual_handle L2 residual scalar GBDT ``BoosterHandle`` expecting ``5 + num_weights + num_top_cols`` features
+ * \param weights Array of ``num_weights`` finite L1 blend weights
+ * \param num_weights Number of L1 families (> 0)
+ * \param intercept Finite L1 linear blend intercept
+ * \param sig_scale Positive finite sigmoid scale (1.0 for standard binary/regression)
+ * \param top_col_indices Optional array of ``num_top_cols`` raw column indices in ``[0, num_raw_features)`` (nullable when 0)
+ * \param num_top_cols Number of pass-through raw features (>= 0)
+ * \param objective_str Optional objective string override (NULL or empty inherits from ``l2_residual_handle``)
+ * \param[out] out_handle Newly allocated composite ``BoosterHandle`` (free with ``FLC_BoosterFree``)
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_BoosterCreateCompositeL2Stack(BoosterHandle l1_strided_handle,
+                                                       BoosterHandle l2_residual_handle,
+                                                       const double* weights,
+                                                       int num_weights,
+                                                       double intercept,
+                                                       double sig_scale,
+                                                       const int32_t* top_col_indices,
+                                                       int num_top_cols,
+                                                       const char* objective_str,
+                                                       BoosterHandle* out_handle);
+
+/*!
+ * \brief Query whether a ``BoosterHandle`` wraps a native C++ ``CompositeBoosting``.
+ *
+ * \param handle Booster handle
+ * \param[out] out_is_composite Set to 1 if composite, 0 otherwise (may be NULL)
+ * \param[out] out_kind Set to 0 (additive_residual), 1 (l2_residual_stack), or -1 if non-composite (may be NULL)
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_BoosterIsComposite(BoosterHandle handle,
+                                            int* out_is_composite,
+                                            int* out_kind);
+
+/*!
  * \brief Serialize a ``CatCTRPoolHandle`` to a UTF-8 text string.
  *
  * Call first with ``buffer_len == 0`` (and ``out_str == NULL``) to query the required buffer

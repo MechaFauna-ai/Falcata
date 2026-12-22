@@ -57,6 +57,7 @@ enum class CpuBackendKind : int {
   kBornAgain = 6,
   kAdd = 7,
   kLosslessEncoding = 8,
+  kComposite = 9,
 };
 
 enum class GpuBackendKind : int {
@@ -215,6 +216,10 @@ class AutoCompressorModel {
   std::unique_ptr<AddModel> add_model_;
   std::unique_ptr<AotCCompiledHandle> aot_c_;
   std::string lossless_payload_;
+
+  // CompositeBoosting sub-compressors (used when cpu_kind_ == kComposite)
+  std::unique_ptr<AutoCompressorModel> comp_primary_;
+  std::unique_ptr<AutoCompressorModel> comp_secondary_;
 
   // Lazy GPU backend storage
   mutable std::mutex gpu_mu_;

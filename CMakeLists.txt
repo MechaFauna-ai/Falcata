@@ -755,6 +755,7 @@ set(
       src/io/multi_val_sparse_bin.cpp
       src/treelearner/feature_histogram.cpp
       src/boosting/boosting.cpp
+      src/boosting/composite_boosting.cpp
       src/boosting/gbdt_model_binary.cpp
       src/boosting/gbdt_model_import.cpp
       src/boosting/gbdt_model_text.cpp
@@ -1324,6 +1325,7 @@ if(BUILD_CPP_TEST)
       tests/cpp_tests/test_oblique_transform.cpp
       tests/cpp_tests/test_embedded_oblique_booster.cpp
       tests/cpp_tests/test_ensemble_imbalance.cpp
+      tests/cpp_tests/test_composite_boosting.cpp
       tests/cpp_tests/test_ensemble_selector.cpp
       tests/cpp_tests/test_cat_ctr_pool.cpp
       tests/cpp_tests/test_cuda_feature_pool_transform.cpp

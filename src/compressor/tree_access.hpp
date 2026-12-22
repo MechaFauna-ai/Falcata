@@ -149,9 +149,25 @@ struct GBDTAccess {
     out->feature_names_ = ref.feature_names_;
     out->monotone_constraints_ = ref.monotone_constraints_;
     out->feature_infos_ = ref.feature_infos_;
-    out->linear_tree_ = false;
+    bool any_linear = false;
+    for (const auto& t : trees) {
+      if (t != nullptr && t->is_linear()) {
+        any_linear = true;
+        break;
+      }
+    }
+    out->linear_tree_ = any_linear;
     out->parser_config_str_ = ref.parser_config_str_;
     out->loaded_parameter_ = ref.FormatLoadedParameter();
+    if (ref.cat_ctr_pool_ != nullptr) {
+      out->cat_ctr_pool_ = ref.cat_ctr_pool_->Clone();
+    }
+    if (ref.feature_pool_ != nullptr) {
+      out->feature_pool_ = ref.feature_pool_->Clone();
+    }
+    if (ref.oblique_pool_ != nullptr) {
+      out->oblique_pool_ = ref.oblique_pool_->Clone();
+    }
     out->falb_without_stats_ = true;
     out->falb_without_diagnostics_ = true;
     out->leaf_value_dim_ = 1;

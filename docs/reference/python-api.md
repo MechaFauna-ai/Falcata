@@ -127,10 +127,13 @@ See [GPU Inference & `predict_many`](../guides/gpu-inference.md) for full detail
 | Method | Description |
 | --- | --- |
 | `save_model(filename, num_iteration=None, start_iteration=0, importance_type="split", format="auto", **binary_kwargs)` | Save to `.falb` or LightGBM text (`format="auto"|"falb"|"txt"`). |
-| `model_to_binary(num_iteration=None, start_iteration=0, importance_type="split", with_stats=False, with_diagnostics=False, f32_leaves=False, compress_level=6)` | Serialize to FALB `bytes`. |
-| `model_from_binary(model_bin)` | Load booster in-place from FALB `bytes`. |
-| `model_to_string(num_iteration=None, start_iteration=0, importance_type="split")` | Serialize to LightGBM `version=v4` text string. |
-| `model_from_string(model_str)` | Load booster in-place from a LightGBM text string. |
+| `model_to_binary(num_iteration=None, start_iteration=0, importance_type="split", with_stats=False, with_diagnostics=False, f32_leaves=False, compress_level=6)` | Serialize to FALB `bytes` (or `FLCC` for composite boosters; natively supports pure and mixed `linear_tree` models). |
+| `model_from_binary(model_bin)` | Load booster in-place from FALB or `FLCC` `bytes`. |
+| `model_to_string(num_iteration=None, start_iteration=0, importance_type="split")` | Serialize to LightGBM `version=v4` (or `composite`) text string. |
+| `model_from_string(model_str)` | Load booster in-place from a LightGBM or `composite` text string. |
+| `is_composite` / `composite_kind` | Properties indicating whether the booster is a native C++ `CompositeBoosting` (`"additive_residual"` or `"l2_residual_stack"`). |
+| `Booster.create_composite_additive(primary, secondary, *, clip_bounds=None, fallback_intercept=0.0, objective=None)` | Compile an additive-residual (optionally clipped) `CompositeBoosting` booster in C++ with single-pass `ConvertOutput`. |
+| `Booster.create_composite_l2_stack(l1_strided, l2_residual, *, weights, intercept=0.0, sig_scale=1.0, top_col_indices=(), objective=None)` | Compile an L2 residual stacked `CompositeBoosting` booster in C++ with native L2 meta-feature assembly and single-pass `ConvertOutput`. |
 
 ---
 

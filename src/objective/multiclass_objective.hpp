@@ -490,7 +490,7 @@ class MulticlassOVA: public ObjectiveFunction {
     if (num_class_ < 0) {
       Log::Fatal("Objective should contain num_class field");
     }
-    if (sigmoid_ <= 0.0) {
+    if (!std::isfinite(sigmoid_) || sigmoid_ <= 0.0) {
       Log::Fatal("Sigmoid parameter %f should be greater than zero", sigmoid_);
     }
   }
@@ -528,6 +528,7 @@ class MulticlassOVA: public ObjectiveFunction {
 
   std::string ToString() const override {
     std::stringstream str_buf;
+    str_buf << std::setprecision(std::numeric_limits<double>::max_digits10);
     str_buf << GetName() << " ";
     str_buf << "num_class:" << num_class_ << " ";
     str_buf << "sigmoid:" << sigmoid_;

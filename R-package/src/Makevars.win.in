@@ -27,6 +27,7 @@ OBJECTS = \
     boosting/ensemble_imbalance.o \
     boosting/gbdt.o \
     boosting/gbdt_model_binary.o \
+    boosting/composite_boosting.o \
     boosting/gbdt_model_import.o \
     boosting/gbdt_model_text.o \
     boosting/gbdt_prediction.o \

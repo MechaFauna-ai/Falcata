@@ -280,7 +280,7 @@ To control the optional pure-tree second-level residual GBDT stacker over the su
 | `"auto"` | Fits a CV-clean shallow residual GBDT (`max_depth=3`, `num_leaves=7`, `lambda_l2=25.0`) initialized from `z_l1` and activates it **only if** OOF loss improves by at least `0.05%` relative (`rel_improve >= 5e-4`). Automatically skipped when `compression` is set. |
 | `"gbdt_residual"` | Same CV-clean residual GBDT stacker with a lower activation gate (`rel_improve >= 1e-4`), even when `compression` is set (producing a hybrid compressed wrapper). |
 
-When activated (`ens.l2_applied_ == True`), `ens.predict(X)` evaluates `ens.l1_strided_booster_` followed by `ens.l2_booster_` automatically, and the ensemble cannot be collapsed into a single additive `Booster` via `to_booster()`.
+When activated (`ens.l2_applied_ == True`), `ens.predict(X)` evaluates `ens.l1_strided_booster_` followed by `ens.l2_booster_` automatically, and pure-tree L2-stacked ensembles compile into a single native C++ `CompositeBoosting` `Booster` via `to_booster()` (supporting CPU inference, `FLCC`/`.falb` and text persistence, and native `compress("auto")`).
 
 ---
 
