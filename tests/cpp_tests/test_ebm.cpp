@@ -267,5 +267,237 @@ TEST(EBM, BinaryMulticlassCategoricalMonotoneAndSerialization) {
   EXPECT_THROW(DeserializeEBM(truncated.data(), truncated.size(), &bad), std::runtime_error);
 }
 
+TEST(EBM, PureXorInteractionCorrelatedPurificationFisherAndEdgeCases) {
+  // 1. Balanced XOR pure interaction (Codex H1)
+  {
+    const std::vector<float> x = {0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 0.0f, 1.0f, 1.0f};
+    const std::vector<double> y = {0.0, 1.0, 1.0, 0.0};
+    EBMConfig cfg;
+    cfg.outer_bags = 1;
+    cfg.validation_size = 0.0;
+    cfg.learning_rate = 1.0;
+    cfg.interaction_learning_rate = 1.0;
+    cfg.l2_reg = 0.0;
+    cfg.min_samples_leaf = 1;
+    cfg.min_hessian_leaf = 0.0;
+    cfg.max_interactions = 1;
+    cfg.max_rounds = 10;
+    cfg.max_interaction_rounds = 10;
+
+    std::unique_ptr<EBMModel> m;
+    FitEBM(x.data(), y.data(), nullptr, 4, 2, cfg, &m);
+    ASSERT_EQ(m->terms.size(), 3u);
+    std::vector<double> preds(4);
+    PredictEBM(*m, x.data(), 4, 2, true, false, 0, 1, preds.data());
+    for (int i = 0; i < 4; ++i) {
+      EXPECT_NEAR(preds[i], y[i], 1e-9);
+    }
+  }
+
+  // 2. Explicit interaction involving monotone feature must be rejected (Claude M1 / Codex H2)
+  {
+    const std::vector<float> x = {0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 0.0f, 1.0f, 1.0f};
+    const std::vector<double> y = {1.0, 1.0, 0.0, 0.0};
+    EBMConfig cfg;
+    cfg.monotone_constraints = {1, 0};
+    cfg.explicit_interactions = {{0, 1}};
+    std::unique_ptr<EBMModel> m;
+    EXPECT_THROW(FitEBM(x.data(), y.data(), nullptr, 4, 2, cfg, &m), std::runtime_error);
+  }
+
+  // 3. Strongly correlated 2x2 purification W = [[1000, 1], [1, 1000]] (Codex H3)
+  {
+    const std::vector<float> x = {0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 0.0f, 1.0f, 1.0f};
+    const std::vector<double> y = {0.0, 1.0, 1.0, 2.0};  // purely additive: x0 + x1
+    const std::vector<double> w = {1000.0, 1.0, 1.0, 1000.0};
+    EBMConfig cfg;
+    cfg.outer_bags = 1;
+    cfg.validation_size = 0.0;
+    cfg.max_rounds = 0;
+    cfg.max_interaction_rounds = 20;
+    cfg.interaction_learning_rate = 0.5;
+    cfg.l2_reg = 0.0;
+    cfg.min_samples_leaf = 1;
+    cfg.min_hessian_leaf = 0.0;
+    cfg.explicit_interactions = {{0, 1}};
+    cfg.purify = true;
+
+    std::unique_ptr<EBMModel> m;
+    FitEBM(x.data(), y.data(), w.data(), 4, 2, cfg, &m);
+    const auto& inter = m->terms[2];
+    const int32_t bins_a = inter.bin_dims[0];
+    const int32_t bb = inter.bin_dims[1];
+    for (int32_t a = 0; a < bins_a; ++a) {
+      double wf = 0.0, wsum = 0.0;
+      for (int32_t b = 0; b < bb; ++b) {
+        wf += inter.bin_weights[a * bb + b] * inter.scores[a * bb + b];
+        wsum += inter.bin_weights[a * bb + b];
+      }
+      if (wsum > 0.0) {
+        EXPECT_NEAR(wf / wsum, 0.0, 1e-11);
+      }
+    }
+    for (int32_t b = 0; b < bb; ++b) {
+      double wf = 0.0, wsum = 0.0;
+      for (int32_t a = 0; a < bins_a; ++a) {
+        wf += inter.bin_weights[a * bb + b] * inter.scores[a * bb + b];
+        wsum += inter.bin_weights[a * bb + b];
+      }
+      if (wsum > 0.0) {
+        EXPECT_NEAR(wf / wsum, 0.0, 1e-11);
+      }
+    }
+  }
+
+  // 4. Exact Fisher categorical ordering with l2_reg=20 (Codex M1)
+  {
+    std::vector<float> x;
+    std::vector<double> y;
+    const int counts[4] = {1, 520, 14, 70};
+    const double vals[4] = {-3.0, 6.0, -1.0, 5.0};
+    for (int c = 0; c < 4; ++c) {
+      for (int k = 0; k < counts[c]; ++k) {
+        x.push_back(static_cast<float>(c));
+        y.push_back(vals[c]);
+      }
+    }
+    EBMConfig cfg;
+    cfg.outer_bags = 1;
+    cfg.validation_size = 0.0;
+    cfg.max_rounds = 1;
+    cfg.max_leaves = 2;
+    cfg.learning_rate = 1.0;
+    cfg.l2_reg = 20.0;
+    cfg.min_samples_leaf = 1;
+    cfg.min_hessian_leaf = 0.0;
+    cfg.max_interactions = 0;
+    cfg.is_categorical = {1};
+
+    std::unique_ptr<EBMModel> m;
+    FitEBM(x.data(), y.data(), nullptr, static_cast<int64_t>(y.size()), 1, cfg, &m);
+    const auto& sc = m->terms[0].scores;
+    // Optimal Fisher partition groups {0, 2} together and {1, 3} together
+    EXPECT_NEAR(sc[0], sc[2], 1e-12);
+    EXPECT_NEAR(sc[1], sc[3], 1e-12);
+    EXPECT_LT(sc[0], sc[1]);
+  }
+
+  // 5. Extreme weight cancellation [1e16, 1e16, 1, 1] produces finite predictions (Codex H6)
+  {
+    const std::vector<float> x = {0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 0.0f, 1.0f, 1.0f};
+    const std::vector<double> y = {0.0, 0.0, 1.0, 1.0};
+    const std::vector<double> w = {1e16, 1e16, 1.0, 1.0};
+    EBMConfig cfg;
+    cfg.outer_bags = 1;
+    cfg.validation_size = 0.0;
+    cfg.max_rounds = 0;
+    cfg.max_interaction_rounds = 1;
+    cfg.interaction_learning_rate = 1.0;
+    cfg.l2_reg = 0.0;
+    cfg.min_samples_leaf = 1;
+    cfg.min_hessian_leaf = 0.0;
+    cfg.explicit_interactions = {{0, 1}};
+    cfg.purify = false;
+
+    std::unique_ptr<EBMModel> m;
+    FitEBM(x.data(), y.data(), w.data(), 4, 2, cfg, &m);
+    std::vector<double> preds(4);
+    PredictEBM(*m, x.data(), 4, 2, true, false, 0, 1, preds.data());
+    for (int i = 0; i < 4; ++i) {
+      EXPECT_TRUE(std::isfinite(preds[i]));
+      EXPECT_NEAR(preds[i], y[i], 1e-9);
+    }
+  }
+
+  // 6. Missing-only split allowed under monotone constraints (Codex M3)
+  {
+    const float nan_v = std::numeric_limits<float>::quiet_NaN();
+    const std::vector<float> x = {0.0f, 0.0f, nan_v, nan_v};
+    const std::vector<double> y = {0.0, 0.0, 1.0, 1.0};
+    EBMConfig cfg;
+    cfg.outer_bags = 1;
+    cfg.validation_size = 0.0;
+    cfg.max_rounds = 5;
+    cfg.learning_rate = 1.0;
+    cfg.l2_reg = 0.0;
+    cfg.min_samples_leaf = 1;
+    cfg.min_hessian_leaf = 0.0;
+    cfg.max_interactions = 0;
+    cfg.monotone_constraints = {1};
+
+    std::unique_ptr<EBMModel> m;
+    FitEBM(x.data(), y.data(), nullptr, 4, 1, cfg, &m);
+    std::vector<double> preds(4);
+    PredictEBM(*m, x.data(), 4, 1, true, false, 0, 1, preds.data());
+    EXPECT_NEAR(preds[0], 0.0, 1e-9);
+    EXPECT_NEAR(preds[2], 1.0, 1e-9);
+  }
+
+  // 7. Tied-maximum quantile binning X=[0,1,2,2,2], max_bins=3 (Codex M4)
+  {
+    const std::vector<float> x = {0.0f, 1.0f, 2.0f, 2.0f, 2.0f};
+    const std::vector<double> y = {0.0, 0.0, 1.0, 1.0, 1.0};
+    EBMConfig cfg;
+    cfg.outer_bags = 1;
+    cfg.validation_size = 0.0;
+    cfg.max_bins = 3;
+    cfg.max_rounds = 5;
+    cfg.learning_rate = 1.0;
+    cfg.l2_reg = 0.0;
+    cfg.min_samples_leaf = 1;
+    cfg.min_hessian_leaf = 0.0;
+    cfg.max_interactions = 0;
+
+    std::unique_ptr<EBMModel> m;
+    FitEBM(x.data(), y.data(), nullptr, 5, 1, cfg, &m);
+    std::vector<double> preds(5);
+    PredictEBM(*m, x.data(), 5, 1, true, false, 0, 1, preds.data());
+    EXPECT_NEAR(preds[0], 0.0, 1e-9);
+    EXPECT_NEAR(preds[4], 1.0, 1e-9);
+  }
+
+  // 8. Zero-weight row cannot poison validation early stopping (Codex M5)
+  {
+    const std::vector<float> x = {0.0f, 0.0f, 0.5f, 1.0f, 1.0f};
+    const std::vector<double> y = {0.0, 0.0, 0.0, 1.0, 1.0};
+    const std::vector<double> w = {1.0, 1.0, 0.0, 1.0, 1.0};
+    EBMConfig cfg;
+    cfg.outer_bags = 1;
+    cfg.validation_size = 0.2;
+    cfg.max_rounds = 20;
+    cfg.early_stopping_rounds = 10;
+    cfg.learning_rate = 0.5;
+    cfg.l2_reg = 0.0;
+    cfg.min_samples_leaf = 1;
+    cfg.min_hessian_leaf = 0.0;
+    cfg.max_interactions = 0;
+    cfg.seed = 42;
+
+    std::unique_ptr<EBMModel> m;
+    FitEBM(x.data(), y.data(), w.data(), 5, 1, cfg, &m);
+    std::vector<double> preds(5);
+    PredictEBM(*m, x.data(), 5, 1, true, false, 0, 1, preds.data());
+    EXPECT_LT(preds[0], 0.2);
+    EXPECT_GT(preds[4], 0.8);
+  }
+
+  // 9. Non-finite model rejected on DeserializeEBM (Codex M8)
+  {
+    const std::vector<float> x = {0.0f, 1.0f, 2.0f, 3.0f};
+    const std::vector<double> y = {0.0, 1.0, 2.0, 3.0};
+    EBMConfig cfg;
+    cfg.outer_bags = 1;
+    cfg.validation_size = 0.0;
+    cfg.max_rounds = 2;
+    cfg.max_interactions = 0;
+    cfg.min_samples_leaf = 1;
+    std::unique_ptr<EBMModel> m;
+    FitEBM(x.data(), y.data(), nullptr, 4, 1, cfg, &m);
+    m->intercept[0] = std::numeric_limits<double>::quiet_NaN();
+    std::string blob;
+    EXPECT_THROW(SerializeEBM(*m, &blob), std::runtime_error);
+  }
+}
+
 }  // namespace
 }  // namespace Falcata

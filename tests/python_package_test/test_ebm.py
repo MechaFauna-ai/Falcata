@@ -4,6 +4,7 @@
 import os
 import pickle
 import tempfile
+import threading
 from pathlib import Path
 
 import numpy as np
@@ -149,7 +150,7 @@ def test_ebm_monotone_categorical_missing_and_serialization(device: str) -> None
 
 
 @pytest.mark.skipif(not _RUN_CUDA, reason="CUDA tests require TASK=cuda")
-def test_ebm_cpu_cuda_exact_parity() -> None:
+def test_ebm_cpu_cuda_parity() -> None:
     rng = np.random.default_rng(55)
     n, p = 1000, 5
     X = rng.normal(size=(n, p)).astype(np.float32)
@@ -193,3 +194,65 @@ def test_ebm_validation_errors() -> None:
     # Explicit interactions with duplicate/self pair rejected
     with pytest.raises(ValueError, match="must be distinct"):
         flc.EBMRegressor(device="cpu", interactions=[(0, 0)]).fit(X, y)
+    # NaN classifier labels rejected
+    with pytest.raises(ValueError, match="NaN or infinite"):
+        flc.EBMClassifier(device="cpu").fit(X, np.array([0.0, 1.0, np.nan] + [0.0] * 7))
+    # Categorical IDs beyond exact float32 integer range rejected
+    X_bigcat = np.array([[16777216, 0], [16777217, 1]], dtype=np.int64)
+    with pytest.raises(ValueError, match="exact float32"):
+        flc.EBMRegressor(device="cpu", categorical_features=[0]).fit(X_bigcat, np.array([0.0, 1.0]))
+    # Explicit interaction on monotone feature rejected
+    with pytest.raises(flc.basic.FalcataError, match="monotone-constrained"):
+        flc.EBMRegressor(device="cpu", monotone_constraints=[1, 0], interactions=[(0, 1)]).fit(X, y)
+
+
+def test_ebm_native_file_preserves_classes_feature_names_and_concurrent_refit() -> None:
+    rng = np.random.default_rng(123)
+    X_bin = rng.normal(size=(120, 3)).astype(np.float32)
+    y_bin = np.where(X_bin[:, 0] + X_bin[:, 1] > 0.0, "pos", "neg")
+    X_mc = rng.normal(size=(120, 3)).astype(np.float32)
+    y_mc = np.where(X_mc[:, 0] > 0.5, 20, np.where(X_mc[:, 0] < -0.5, 0, 10))
+
+    clf = flc.EBMClassifier(
+        device="cpu", outer_bags=2, max_rounds=40, interactions=0, learning_rate=0.1, random_state=1
+    ).fit(X_bin, y_bin, feature_names=["alpha", "beta", "gamma"])
+
+    # Native save_model / load_model preserves string classes and feature names
+    with tempfile.TemporaryDirectory() as td:
+        p = Path(td) / "clf_str.bin"
+        clf.save_model(p)
+        loaded = flc.EBMClassifier.load_model(p, device="cpu")
+        assert loaded.feature_names_in_ == ["alpha", "beta", "gamma"]
+        np.testing.assert_array_equal(loaded.classes_, np.array(["neg", "pos"]))
+        np.testing.assert_array_equal(loaded.predict(X_bin), clf.predict(X_bin))
+        assert loaded.score(X_bin, y_bin) == clf.score(X_bin, y_bin)
+
+    # Concurrent predict/pickle during binary <-> 3-class refit must never corrupt memory
+    errors: list[BaseException] = []
+    stop = threading.Event()
+
+    def reader() -> None:
+        while not stop.is_set():
+            try:
+                preds = clf.predict(X_bin[:16])
+                probs = clf.predict_proba(X_bin[:16])
+                assert preds.shape == (16,)
+                assert probs.shape[0] == 16
+                assert probs.shape[1] in (2, 3)
+                _ = pickle.loads(pickle.dumps(clf))
+            except BaseException as exc:  # noqa: BLE001
+                errors.append(exc)
+                return
+
+    threads = [threading.Thread(target=reader) for _ in range(3)]
+    for t in threads:
+        t.start()
+    for i in range(6):
+        if i % 2 == 0:
+            clf.fit(X_mc, y_mc, feature_names=["a", "b", "c"])
+        else:
+            clf.fit(X_bin, y_bin, feature_names=["x", "y", "z"])
+    stop.set()
+    for t in threads:
+        t.join()
+    assert not errors, f"Concurrent refit/predict raised: {errors}"

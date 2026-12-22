@@ -25,15 +25,15 @@ struct EBMConfig {
   int32_t num_class = 1;                  // 1 for regression/binary, >= 2 for multiclass
   int32_t max_bins = 256;                 // total main bins per feature incl. missing [2, 256]
   int32_t max_interaction_bins = 32;      // total interaction bins per feature incl. missing [2, 32]
-  int32_t outer_bags = 8;                 // number of outer bagging models (>= 1)
-  double validation_size = 0.15;          // fraction in [0, 0.5] held out per outer bag
+  int32_t outer_bags = 8;                 // number of outer bagging models [1, 65535]
+  double validation_size = 0.15;          // fraction in [0, 1) held out per outer bag
   int32_t max_rounds = 2000;              // max cyclic rounds for main effects (>= 0)
   int32_t max_interaction_rounds = 500;   // max cyclic rounds for interactions (>= 0)
   int32_t early_stopping_rounds = 50;     // patience rounds (<= 0 disables early stopping)
   double learning_rate = 0.01;            // main-effect boosting shrinkage (> 0)
   double interaction_learning_rate = 0.01;  // interaction boosting shrinkage (> 0)
-  int32_t max_leaves = 3;                 // max leaves per 1D main tree (>= 2)
-  int32_t max_interaction_leaves = 4;     // max leaves per 2D interaction tree (>= 2)
+  int32_t max_leaves = 3;                 // max leaves per 1D main tree [2, 256]
+  int32_t max_interaction_leaves = 4;     // max leaves per 2D interaction tree [2, 256]
   int32_t min_samples_leaf = 2;           // min training samples per leaf (>= 1)
   double min_hessian_leaf = 1e-3;         // min sum hessian per leaf (>= 0)
   double l2_reg = 1.0;                    // L2 leaf regularisation lambda (>= 0)
@@ -43,10 +43,11 @@ struct EBMConfig {
   bool use_cuda = false;                  // execute training/FAST/prediction on CUDA GPU
   int32_t gpu_device_id = 0;              // CUDA device id
   uint64_t seed = 42;                     // deterministic PRNG seed
-  int32_t num_threads = 0;                // CPU OpenMP threads (<= 0 uses default)
+  int32_t num_threads = 0;                // CPU OpenMP threads (<= 0 uses default; capped by FLC_SetMaxThreads)
   std::vector<int8_t> is_categorical;     // optional length ncol (0=num, 1=cat)
   std::vector<int8_t> monotone_constraints;  // optional length ncol (-1, 0, +1)
   // Optional explicit interaction pairs; if non-empty, overrides FAST selection.
+  // Explicit pairs must not involve monotone-constrained features.
   std::vector<std::pair<int32_t, int32_t>> explicit_interactions;
 };
 
@@ -100,18 +101,16 @@ struct EBMModel {
   // Training diagnostics: rounds completed per outer bag.
   std::vector<int32_t> main_best_rounds;
   std::vector<int32_t> interaction_best_rounds;
+  // Optional metadata preserved across native binary serialization:
+  // feature names (empty or length num_features) and classifier class labels
+  // (class_label_type: 0=none, 1=int64, 2=float64, 3=str, 4=bool).
+  std::vector<std::string> feature_names;
+  int32_t class_label_type = 0;
+  std::vector<std::string> class_labels;
 };
 
-/*!
- * \brief Fit an Explainable Boosting Machine (EBM / GA2M) on CPU or CUDA.
- * \param data_row_major Dense row-major feature matrix [nrow x ncol]
- * \param labels Target array [nrow] (finite regression targets, {0,1} binary, or integer 0..K-1 multiclass)
- * \param weights Optional non-negative sample weights [nrow] (nullptr for uniform 1.0)
- * \param nrow Number of training rows (> 0)
- * \param ncol Number of features (> 0)
- * \param config Training configuration
- * \param out_model Output fitted EBM model
- */
+void ValidateEBMModel(const EBMModel& model);
+
 void FitEBM(const float* data_row_major,
             const double* labels,
             const double* weights,
@@ -120,18 +119,6 @@ void FitEBM(const float* data_row_major,
             const EBMConfig& config,
             std::unique_ptr<EBMModel>* out_model);
 
-/*!
- * \brief Predict raw scores or probabilities from a fitted EBM model.
- * \param model Fitted EBM model
- * \param data_row_major Dense row-major feature matrix [nrow x model.num_features]
- * \param nrow Number of rows (>= 0)
- * \param ncol Number of features (must match model.num_features)
- * \param raw_score If true, outputs raw additive margin; if false, applies link (sigmoid / softmax)
- * \param use_cuda If true, evaluate on CUDA GPU (requires USE_CUDA)
- * \param gpu_device_id CUDA device ID
- * \param num_threads CPU OpenMP threads (<= 0 uses default)
- * \param out_preds Output buffer of length nrow * model.num_score_cols
- */
 void PredictEBM(const EBMModel& model,
                 const float* data_row_major,
                 int64_t nrow,
@@ -142,19 +129,6 @@ void PredictEBM(const EBMModel& model,
                 int32_t num_threads,
                 double* out_preds);
 
-/*!
- * \brief Compute exact per-term additive local explanations.
- *        For every row r and score column c:
- *          model.intercept[c] + sum_{t=0}^{T-1} out_contribs[(r * T + t) * C + c] == raw_score[r * C + c].
- * \param model Fitted EBM model
- * \param data_row_major Dense row-major feature matrix [nrow x model.num_features]
- * \param nrow Number of rows (>= 0)
- * \param ncol Number of features (must match model.num_features)
- * \param use_cuda If true, evaluate on CUDA GPU (requires USE_CUDA)
- * \param gpu_device_id CUDA device ID
- * \param num_threads CPU OpenMP threads (<= 0 uses default)
- * \param out_contribs Output buffer of length nrow * model.terms.size() * model.num_score_cols
- */
 void ExplainLocalEBM(const EBMModel& model,
                      const float* data_row_major,
                      int64_t nrow,
@@ -192,6 +166,7 @@ void FitEBMMainEffectsCUDA(const uint8_t* x_main_col_major,
 void DetectFastInteractionsCUDA(const uint8_t* x_inter_col_major,
                                 const double* residual_grad,
                                 const double* residual_hess,
+                                const double* weights,
                                 const int32_t* num_inter_bins,
                                 const std::vector<std::pair<int32_t, int32_t>>& candidate_pairs,
                                 int64_t nrow,

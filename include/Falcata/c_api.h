@@ -7987,6 +7987,7 @@ FALCATA_C_EXPORT int FLC_EBMSaveToFile(EBMHandle handle, const char* filename);
 
 /*!
  * \brief Serialize a fitted EBM model to an in-memory binary buffer (pass ``buffer_len == 0`` to query size).
+ *        Returns ``-1`` if ``0 < buffer_len < *out_len``.
  *
  * \param handle         EBM handle
  * \param buffer_len     Capacity of ``out_buffer`` in bytes (0 to query required size)
@@ -8019,5 +8020,46 @@ FALCATA_C_EXPORT int FLC_EBMLoadFromFile(const char* filename, EBMHandle* out_ha
 FALCATA_C_EXPORT int FLC_EBMLoadFromBuffer(const char* buffer,
                                            int64_t buffer_len,
                                            EBMHandle* out_handle);
+
+/*!
+ * \brief Attach optional feature names and class labels to a fitted EBM handle before serialization.
+ *        Must be called only when no concurrent read calls are active on ``handle``.
+ *
+ * \param handle            EBM handle
+ * \param feature_names     Optional array of ``num_feature_names`` NUL-terminated UTF-8 strings
+ * \param num_feature_names 0 or ``num_features``
+ * \param class_label_type  0=none, 1=int64, 2=float64, 3=str, 4=bool
+ * \param class_labels      Optional array of ``num_class_labels`` NUL-terminated UTF-8 strings
+ * \param num_class_labels  0 or number of classes (2 for binary, ``num_class`` for multiclass)
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_EBMSetMetadataStrings(EBMHandle handle,
+                                               const char* const* feature_names,
+                                               int32_t num_feature_names,
+                                               int32_t class_label_type,
+                                               const char* const* class_labels,
+                                               int32_t num_class_labels);
+
+/*!
+ * \brief Query optional feature names and class labels stored on an EBM handle.
+ *        Strings are returned concatenated with NUL terminators (feature names first, then class labels).
+ *        Pass ``buffer_len == 0`` to query required length; returns ``-1`` if ``0 < buffer_len < *out_required_len``.
+ *
+ * \param handle                     EBM handle
+ * \param[out] out_num_feature_names Optional count of stored feature names (may be nullptr)
+ * \param[out] out_class_label_type  Optional class label type tag (may be nullptr)
+ * \param[out] out_num_class_labels  Optional count of stored class labels (may be nullptr)
+ * \param buffer_len                 Capacity of ``out_buffer`` in bytes (0 to query size)
+ * \param[out] out_required_len      Optional required byte length (may be nullptr)
+ * \param[out] out_buffer            Destination buffer (required when ``buffer_len > 0``)
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_EBMGetMetadataStrings(EBMHandle handle,
+                                               int32_t* out_num_feature_names,
+                                               int32_t* out_class_label_type,
+                                               int32_t* out_num_class_labels,
+                                               int64_t buffer_len,
+                                               int64_t* out_required_len,
+                                               char* out_buffer);
 
 #endif  /* FALCATA_INCLUDE_FALCATA_C_API_H_ */

@@ -160,6 +160,91 @@ TEST(CUDAEBM, ConcurrentGpuQueriesAreThreadSafe) {
   }
 }
 
+TEST(CUDAEBM, LargeOffsetTargetsPureXorAndExtremeWeights) {
+  // 1. Large-offset regression y = 1e8 + {0, 1} must train accurately on GPU (Claude H1 / Codex H5)
+  {
+    const int64_t n = 200;
+    std::vector<float> x(static_cast<size_t>(n));
+    std::vector<double> y(static_cast<size_t>(n));
+    for (int64_t r = 0; r < n; ++r) {
+      x[r] = (r < n / 2) ? 0.0f : 1.0f;
+      y[r] = 1e8 + ((r < n / 2) ? 0.0 : 1.0);
+    }
+    EBMConfig cfg;
+    cfg.outer_bags = 2;
+    cfg.validation_size = 0.15;
+    cfg.max_rounds = 40;
+    cfg.early_stopping_rounds = 15;
+    cfg.learning_rate = 0.2;
+    cfg.l2_reg = 0.0;
+    cfg.min_samples_leaf = 1;
+    cfg.max_interactions = 0;
+    cfg.use_cuda = true;
+
+    std::unique_ptr<EBMModel> m;
+    FitEBM(x.data(), y.data(), nullptr, n, 1, cfg, &m);
+    std::vector<double> preds(static_cast<size_t>(n));
+    PredictEBM(*m, x.data(), n, 1, true, true, 0, 1, preds.data());
+    EXPECT_NEAR(preds[0], 1e8, 1e-2);
+    EXPECT_NEAR(preds[n - 1], 1e8 + 1.0, 1e-2);
+  }
+
+  // 2. Balanced XOR pure interaction on GPU (Codex H1)
+  {
+    const std::vector<float> x = {0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 0.0f, 1.0f, 1.0f};
+    const std::vector<double> y = {0.0, 1.0, 1.0, 0.0};
+    EBMConfig cfg;
+    cfg.outer_bags = 1;
+    cfg.validation_size = 0.0;
+    cfg.learning_rate = 1.0;
+    cfg.interaction_learning_rate = 1.0;
+    cfg.l2_reg = 0.0;
+    cfg.min_samples_leaf = 1;
+    cfg.min_hessian_leaf = 0.0;
+    cfg.max_interactions = 1;
+    cfg.max_rounds = 10;
+    cfg.max_interaction_rounds = 10;
+    cfg.use_cuda = true;
+
+    std::unique_ptr<EBMModel> m;
+    FitEBM(x.data(), y.data(), nullptr, 4, 2, cfg, &m);
+    ASSERT_EQ(m->terms.size(), 3u);
+    std::vector<double> preds(4);
+    PredictEBM(*m, x.data(), 4, 2, true, true, 0, 1, preds.data());
+    for (int i = 0; i < 4; ++i) {
+      EXPECT_NEAR(preds[i], y[i], 1e-6);
+    }
+  }
+
+  // 3. Extreme weight imbalance [1e16, 1e16, 1, 1] triggers FP64 fallback cleanly with finite preds
+  {
+    const std::vector<float> x = {0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 0.0f, 1.0f, 1.0f};
+    const std::vector<double> y = {0.0, 0.0, 1.0, 1.0};
+    const std::vector<double> w = {1e16, 1e16, 1.0, 1.0};
+    EBMConfig cfg;
+    cfg.outer_bags = 1;
+    cfg.validation_size = 0.0;
+    cfg.max_rounds = 0;
+    cfg.max_interaction_rounds = 1;
+    cfg.interaction_learning_rate = 1.0;
+    cfg.l2_reg = 0.0;
+    cfg.min_samples_leaf = 1;
+    cfg.min_hessian_leaf = 0.0;
+    cfg.explicit_interactions = {{0, 1}};
+    cfg.purify = false;
+    cfg.use_cuda = true;
+
+    std::unique_ptr<EBMModel> m;
+    FitEBM(x.data(), y.data(), w.data(), 4, 2, cfg, &m);
+    std::vector<double> preds(4);
+    PredictEBM(*m, x.data(), 4, 2, true, true, 0, 1, preds.data());
+    for (int i = 0; i < 4; ++i) {
+      EXPECT_TRUE(std::isfinite(preds[i]));
+      EXPECT_NEAR(preds[i], y[i], 1e-6);
+    }
+  }
+}
+
 }  // namespace
 }  // namespace Falcata
 

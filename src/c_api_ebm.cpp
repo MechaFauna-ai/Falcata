@@ -98,8 +98,9 @@ int FLC_EBMFit(const float* data_row_major,
   if (num_explicit_interactions > 0) {
     cfg.explicit_interactions.reserve(static_cast<size_t>(num_explicit_interactions));
     for (int32_t i = 0; i < num_explicit_interactions; ++i) {
-      cfg.explicit_interactions.emplace_back(explicit_interaction_pairs[2 * i],
-                                             explicit_interaction_pairs[2 * i + 1]);
+      const size_t base = static_cast<size_t>(i) * 2;
+      cfg.explicit_interactions.emplace_back(explicit_interaction_pairs[base],
+                                             explicit_interaction_pairs[base + 1]);
     }
   }
 
@@ -314,5 +315,105 @@ int FLC_EBMLoadFromBuffer(const char* buffer, int64_t buffer_len, EBMHandle* out
   std::unique_ptr<Falcata::EBMModel> model;
   Falcata::DeserializeEBM(buffer, static_cast<size_t>(buffer_len), &model);
   *out_handle = reinterpret_cast<EBMHandle>(model.release());
+  API_END();
+}
+
+int FLC_EBMSetMetadataStrings(EBMHandle handle,
+                              const char* const* feature_names,
+                              int32_t num_feature_names,
+                              int32_t class_label_type,
+                              const char* const* class_labels,
+                              int32_t num_class_labels) {
+  API_BEGIN();
+  CHECK_NOTNULL(handle);
+  auto* model = reinterpret_cast<Falcata::EBMModel*>(handle);
+  if (num_feature_names < 0 || num_class_labels < 0) {
+    Falcata::Log::Fatal("FLC_EBMSetMetadataStrings: counts must be >= 0.");
+  }
+  if (num_feature_names > 0 && num_feature_names != model->num_features) {
+    Falcata::Log::Fatal("FLC_EBMSetMetadataStrings: num_feature_names (%d) != num_features (%d).",
+                        num_feature_names, model->num_features);
+  }
+  if (class_label_type < 0 || class_label_type > 4) {
+    Falcata::Log::Fatal("FLC_EBMSetMetadataStrings: invalid class_label_type %d.",
+                        class_label_type);
+  }
+  std::vector<std::string> new_fnames;
+  if (num_feature_names > 0) {
+    CHECK_NOTNULL(feature_names);
+    new_fnames.reserve(static_cast<size_t>(num_feature_names));
+    for (int32_t i = 0; i < num_feature_names; ++i) {
+      CHECK_NOTNULL(feature_names[i]);
+      new_fnames.emplace_back(feature_names[i]);
+    }
+  }
+  std::vector<std::string> new_clabels;
+  if (num_class_labels > 0) {
+    CHECK_NOTNULL(class_labels);
+    const int32_t expected_cls =
+        (model->objective == Falcata::EBMObjective::kBinary)
+            ? 2
+            : ((model->objective == Falcata::EBMObjective::kMulticlass) ? model->num_class : 0);
+    if (num_class_labels != expected_cls) {
+      Falcata::Log::Fatal("FLC_EBMSetMetadataStrings: num_class_labels (%d) != expected (%d).",
+                          num_class_labels, expected_cls);
+    }
+    new_clabels.reserve(static_cast<size_t>(num_class_labels));
+    for (int32_t i = 0; i < num_class_labels; ++i) {
+      CHECK_NOTNULL(class_labels[i]);
+      new_clabels.emplace_back(class_labels[i]);
+    }
+  }
+  model->feature_names = std::move(new_fnames);
+  model->class_label_type = class_label_type;
+  model->class_labels = std::move(new_clabels);
+  API_END();
+}
+
+int FLC_EBMGetMetadataStrings(EBMHandle handle,
+                              int32_t* out_num_feature_names,
+                              int32_t* out_class_label_type,
+                              int32_t* out_num_class_labels,
+                              int64_t buffer_len,
+                              int64_t* out_required_len,
+                              char* out_buffer) {
+  API_BEGIN();
+  CHECK_NOTNULL(handle);
+  const auto* model = reinterpret_cast<const Falcata::EBMModel*>(handle);
+  if (out_num_feature_names != nullptr) {
+    *out_num_feature_names = static_cast<int32_t>(model->feature_names.size());
+  }
+  if (out_class_label_type != nullptr) {
+    *out_class_label_type = model->class_label_type;
+  }
+  if (out_num_class_labels != nullptr) {
+    *out_num_class_labels = static_cast<int32_t>(model->class_labels.size());
+  }
+  if (buffer_len < 0) {
+    Falcata::Log::Fatal("FLC_EBMGetMetadataStrings: buffer_len must be >= 0.");
+  }
+  // NUL-delimited concatenation: all feature_names followed by all class_labels
+  size_t req = 0;
+  for (const auto& s : model->feature_names) req += s.size() + 1;
+  for (const auto& s : model->class_labels) req += s.size() + 1;
+  if (out_required_len != nullptr) *out_required_len = static_cast<int64_t>(req);
+  if (buffer_len > 0) {
+    CHECK_NOTNULL(out_buffer);
+    if (static_cast<size_t>(buffer_len) < req) {
+      Falcata::Log::Fatal("FLC_EBMGetMetadataStrings: buffer_len (%" PRId64 ") < required (%zu).",
+                          buffer_len, req);
+    }
+    size_t pos = 0;
+    for (const auto& s : model->feature_names) {
+      if (!s.empty()) std::memcpy(out_buffer + pos, s.data(), s.size());
+      out_buffer[pos + s.size()] = '\0';
+      pos += s.size() + 1;
+    }
+    for (const auto& s : model->class_labels) {
+      if (!s.empty()) std::memcpy(out_buffer + pos, s.data(), s.size());
+      out_buffer[pos + s.size()] = '\0';
+      pos += s.size() + 1;
+    }
+  }
   API_END();
 }

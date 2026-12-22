@@ -31,7 +31,15 @@ constexpr uint32_t kEBMVersion = 1;
 constexpr double kProbClampMin = 1e-12;
 constexpr double kProbClampMax = 1.0 - 1e-12;
 constexpr double kHessFloor = 1e-16;
+constexpr double kMinDenom = 1e-30;
 constexpr double kSplitGainEps = 1e-12;
+constexpr int32_t kMaxCudaGridY = 65535;
+
+inline int32_t ResolveNumThreads(int32_t requested) {
+  const int32_t max_threads = std::max<int32_t>(1, OMP_NUM_THREADS());
+  if (requested <= 0) return max_threads;
+  return std::min<int32_t>(requested, max_threads);
+}
 
 inline uint64_t SplitMix64(uint64_t* state) {
   uint64_t z = (*state += 0x9e3779b97f4a7c15ULL);
@@ -56,7 +64,6 @@ inline double Sigmoid(double z) {
 }
 
 inline double BinaryLogLoss(double score, double y) {
-  // log(1 + exp(score)) - y * score, numerically stable
   if (score >= 0.0) {
     return score + std::log1p(std::exp(-score)) - y * score;
   }
@@ -64,8 +71,6 @@ inline double BinaryLogLoss(double score, double y) {
 }
 
 inline double LeafObjective(double g, double h, double l2_reg, double v) {
-  // Exact quadratic loss reduction: -(2*g*v + (h + lambda)*v^2)
-  // Equals g^2 / (h + lambda) when v = -g / (h + lambda).
   return -(2.0 * g * v + (h + l2_reg) * v * v);
 }
 
@@ -93,11 +98,12 @@ void ValidateConfigAndInputs(const float* data_row_major,
     Log::Fatal("FitEBM: invalid objective %d.", static_cast<int>(config.objective));
   }
   if (config.objective == EBMObjective::kMulticlass) {
-    if (config.num_class < 2) {
-      Log::Fatal("FitEBM: multiclass requires num_class >= 2, got %d.", config.num_class);
+    if (config.num_class < 2 || config.num_class > kMaxCudaGridY) {
+      Log::Fatal("FitEBM: multiclass requires num_class in [2, %d], got %d.",
+                 kMaxCudaGridY, config.num_class);
     }
-  } else if (config.num_class != 1 && config.num_class != 2) {
-    Log::Fatal("FitEBM: invalid num_class %d for regression/binary.", config.num_class);
+  } else if (config.num_class != 1) {
+    Log::Fatal("FitEBM: regression/binary requires num_class == 1, got %d.", config.num_class);
   }
   if (config.max_bins < 2 || config.max_bins > 256) {
     Log::Fatal("FitEBM: max_bins must be in [2, 256], got %d.", config.max_bins);
@@ -106,8 +112,9 @@ void ValidateConfigAndInputs(const float* data_row_major,
     Log::Fatal("FitEBM: max_interaction_bins must be in [2, 32], got %d.",
                config.max_interaction_bins);
   }
-  if (config.outer_bags < 1) {
-    Log::Fatal("FitEBM: outer_bags must be >= 1, got %d.", config.outer_bags);
+  if (config.outer_bags < 1 || config.outer_bags > kMaxCudaGridY) {
+    Log::Fatal("FitEBM: outer_bags must be in [1, %d], got %d.",
+               kMaxCudaGridY, config.outer_bags);
   }
   if (!std::isfinite(config.validation_size) ||
       config.validation_size < 0.0 || config.validation_size >= 1.0) {
@@ -144,24 +151,33 @@ void ValidateConfigAndInputs(const float* data_row_major,
   if (config.max_interactions < 0) {
     Log::Fatal("FitEBM: max_interactions must be >= 0, got %d.", config.max_interactions);
   }
-  if (!config.is_categorical.empty() &&
-      static_cast<int32_t>(config.is_categorical.size()) != ncol) {
-    Log::Fatal("FitEBM: is_categorical length (%zu) must match ncol (%d).",
-               config.is_categorical.size(), ncol);
-  }
-  if (!config.monotone_constraints.empty() &&
-      static_cast<int32_t>(config.monotone_constraints.size()) != ncol) {
-    Log::Fatal("FitEBM: monotone_constraints length (%zu) must match ncol (%d).",
-               config.monotone_constraints.size(), ncol);
-  }
-  for (int32_t f = 0; f < static_cast<int32_t>(config.monotone_constraints.size()); ++f) {
-    const int8_t mc = config.monotone_constraints[f];
-    if (mc != -1 && mc != 0 && mc != 1) {
-      Log::Fatal("FitEBM: monotone_constraints[%d] must be in {-1, 0, 1}, got %d.",
-                 f, static_cast<int>(mc));
+  if (!config.is_categorical.empty()) {
+    if (static_cast<int32_t>(config.is_categorical.size()) != ncol) {
+      Log::Fatal("FitEBM: is_categorical length (%zu) must match ncol (%d).",
+                 config.is_categorical.size(), ncol);
     }
-    if (mc != 0 && !config.is_categorical.empty() && config.is_categorical[f] != 0) {
-      Log::Fatal("FitEBM: monotone constraint cannot be set on categorical feature %d.", f);
+    for (int32_t f = 0; f < ncol; ++f) {
+      const int8_t ic = config.is_categorical[f];
+      if (ic != 0 && ic != 1) {
+        Log::Fatal("FitEBM: is_categorical[%d] must be 0 or 1, got %d.",
+                   f, static_cast<int>(ic));
+      }
+    }
+  }
+  if (!config.monotone_constraints.empty()) {
+    if (static_cast<int32_t>(config.monotone_constraints.size()) != ncol) {
+      Log::Fatal("FitEBM: monotone_constraints length (%zu) must match ncol (%d).",
+                 config.monotone_constraints.size(), ncol);
+    }
+    for (int32_t f = 0; f < ncol; ++f) {
+      const int8_t mc = config.monotone_constraints[f];
+      if (mc != -1 && mc != 0 && mc != 1) {
+        Log::Fatal("FitEBM: monotone_constraints[%d] must be in {-1, 0, 1}, got %d.",
+                   f, static_cast<int>(mc));
+      }
+      if (mc != 0 && !config.is_categorical.empty() && config.is_categorical[f] != 0) {
+        Log::Fatal("FitEBM: monotone constraint cannot be set on categorical feature %d.", f);
+      }
     }
   }
   for (const auto& p : config.explicit_interactions) {
@@ -169,6 +185,12 @@ void ValidateConfigAndInputs(const float* data_row_major,
         p.first == p.second) {
       Log::Fatal("FitEBM: invalid explicit interaction pair (%d, %d) for ncol=%d.",
                  p.first, p.second, ncol);
+    }
+    if (!config.monotone_constraints.empty() &&
+        (config.monotone_constraints[p.first] != 0 ||
+         config.monotone_constraints[p.second] != 0)) {
+      Log::Fatal("FitEBM: explicit interaction pair (%d, %d) cannot involve a "
+                 "monotone-constrained feature.", p.first, p.second);
     }
   }
 
@@ -195,8 +217,8 @@ void ValidateConfigAndInputs(const float* data_row_major,
     }
     total_weight += w;
   }
-  if (!(total_weight > 0.0)) {
-    Log::Fatal("FitEBM: total sample weight must be > 0.");
+  if (!(total_weight > 0.0) || !std::isfinite(total_weight)) {
+    Log::Fatal("FitEBM: total sample weight must be finite and > 0.");
   }
 }
 
@@ -253,7 +275,8 @@ void BuildFeatureBinningsAndMatrix(const float* data_row_major,
       std::vector<double> vals;
       vals.reserve(static_cast<size_t>(nrow));
       for (int64_t r = 0; r < nrow; ++r) {
-        const double v = static_cast<double>(data_row_major[r * ncol + f]);
+        if (weights != nullptr && weights[r] <= 0.0) continue;
+        const double v = static_cast<double>(data_row_major[static_cast<size_t>(r) * ncol + f]);
         if (std::isfinite(v)) {
           vals.push_back(v);
         }
@@ -265,7 +288,6 @@ void BuildFeatureBinningsAndMatrix(const float* data_row_major,
         fb.main_to_inter = {0};
       } else {
         std::sort(vals.begin(), vals.end());
-        // Extract unique values first to check if cardinality <= max_valid_main
         std::vector<double> uniq;
         uniq.reserve(std::min<size_t>(vals.size(), static_cast<size_t>(max_valid_main) + 2));
         uniq.push_back(vals[0]);
@@ -280,13 +302,15 @@ void BuildFeatureBinningsAndMatrix(const float* data_row_major,
         if (static_cast<int>(uniq.size()) <= max_valid_main) {
           fb.bin_edges.reserve(uniq.size() > 0 ? uniq.size() - 1 : 0);
           for (size_t i = 0; i + 1 < uniq.size(); ++i) {
-            fb.bin_edges.push_back(0.5 * (uniq[i] + uniq[i + 1]));
+            const double mid = 0.5 * (uniq[i] + uniq[i + 1]);
+            const double edge = (mid > uniq[i] && mid < uniq[i + 1]) ? mid : uniq[i];
+            if (fb.bin_edges.empty() || edge > fb.bin_edges.back()) {
+              fb.bin_edges.push_back(edge);
+            }
           }
-          // Deduplicate any edges collapsed by float rounding
-          fb.bin_edges.erase(std::unique(fb.bin_edges.begin(), fb.bin_edges.end()),
-                             fb.bin_edges.end());
         } else {
-          // Equal-frequency quantile edges
+          // Equal-frequency quantile thresholds placed strictly between adjacent distinct values
+          // so tied maxima (e.g. [0,1,2,2,2] with max_bins=3) always preserve a separating cut.
           fb.bin_edges.reserve(static_cast<size_t>(max_valid_main - 1));
           const size_t n_finite = vals.size();
           for (int b = 1; b < max_valid_main; ++b) {
@@ -295,9 +319,29 @@ void BuildFeatureBinningsAndMatrix(const float* data_row_major,
                 static_cast<uint64_t>(max_valid_main);
             const size_t idx = std::min(pos, n_finite - 1);
             const double cand = vals[idx];
-            if (cand > vals.front() && cand < vals.back()) {
-              if (fb.bin_edges.empty() || cand > fb.bin_edges.back()) {
-                fb.bin_edges.push_back(cand);
+            double edge = cand;
+            if (cand >= vals.back()) {
+              // Step back to last value strictly below cand and take midpoint
+              auto it = std::lower_bound(vals.begin(), vals.end(), cand);
+              if (it != vals.begin()) {
+                const double prev_v = *(it - 1);
+                const double mid = 0.5 * (prev_v + cand);
+                edge = (mid > prev_v && mid < cand) ? mid : prev_v;
+              } else {
+                continue;
+              }
+            } else {
+              // Place midpoint between cand and the next strictly larger value
+              auto it = std::upper_bound(vals.begin(), vals.end(), cand);
+              if (it != vals.end()) {
+                const double next_v = *it;
+                const double mid = 0.5 * (cand + next_v);
+                edge = (mid > cand && mid < next_v) ? mid : cand;
+              }
+            }
+            if (edge >= vals.front() && edge < vals.back()) {
+              if (fb.bin_edges.empty() || edge > fb.bin_edges.back()) {
+                fb.bin_edges.push_back(edge);
               }
             }
           }
@@ -305,19 +349,17 @@ void BuildFeatureBinningsAndMatrix(const float* data_row_major,
         const int32_t valid_main = static_cast<int32_t>(fb.bin_edges.size()) + 1;
         fb.num_main_bins = valid_main + 1;  // +1 missing bin
 
-        // Map rows to main bins and compute bin weights for balanced interaction coarsening
         std::vector<double> bin_w(static_cast<size_t>(valid_main), 0.0);
         uint8_t* main_col = out_x_main_col_major->data() +
                             static_cast<size_t>(f) * static_cast<size_t>(nrow);
         for (int64_t r = 0; r < nrow; ++r) {
-          const uint8_t b = MapValueToMainBin(fb, data_row_major[r * ncol + f]);
+          const uint8_t b = MapValueToMainBin(fb, data_row_major[static_cast<size_t>(r) * ncol + f]);
           main_col[r] = b;
           if (b < valid_main) {
             bin_w[b] += (weights != nullptr) ? weights[r] : 1.0;
           }
         }
 
-        // Exact many-to-one coarsening of main bins [0..valid_main-1] into <= max_valid_inter bins
         fb.main_to_inter.assign(static_cast<size_t>(fb.num_main_bins), 0);
         if (valid_main <= max_valid_inter) {
           fb.num_inter_bins = fb.num_main_bins;
@@ -356,10 +398,11 @@ void BuildFeatureBinningsAndMatrix(const float* data_row_major,
         }
       }
     } else {
-      // Categorical feature: count finite integer categories by weight
       std::unordered_map<int64_t, double> cat_weights;
       for (int64_t r = 0; r < nrow; ++r) {
-        const double v = static_cast<double>(data_row_major[r * ncol + f]);
+        const double w = (weights != nullptr) ? weights[r] : 1.0;
+        if (w <= 0.0) continue;
+        const double v = static_cast<double>(data_row_major[static_cast<size_t>(r) * ncol + f]);
         if (!std::isfinite(v)) continue;
         const double rounded = std::nearbyint(v);
         if (std::fabs(v - rounded) > 1e-6) continue;
@@ -368,7 +411,7 @@ void BuildFeatureBinningsAndMatrix(const float* data_row_major,
           continue;
         }
         const int64_t cid = static_cast<int64_t>(rounded);
-        cat_weights[cid] += (weights != nullptr) ? weights[r] : 1.0;
+        cat_weights[cid] += w;
       }
       if (cat_weights.empty()) {
         fb.num_main_bins = 1;
@@ -377,7 +420,6 @@ void BuildFeatureBinningsAndMatrix(const float* data_row_major,
         fb.main_to_inter = {0};
       } else {
         std::vector<std::pair<int64_t, double>> cats(cat_weights.begin(), cat_weights.end());
-        // Sort by descending weight (break ties by ascending category id)
         std::sort(cats.begin(), cats.end(),
                   [](const std::pair<int64_t, double>& a,
                      const std::pair<int64_t, double>& b) {
@@ -389,13 +431,11 @@ void BuildFeatureBinningsAndMatrix(const float* data_row_major,
         const int32_t keep_inter =
             std::min<int32_t>(keep_main, max_valid_inter);
 
-        // Remember which top categories stay in interaction bins
         std::unordered_map<int64_t, uint8_t> inter_rank;
         for (int32_t i = 0; i < keep_inter; ++i) {
           inter_rank[cats[i].first] = static_cast<uint8_t>(i);
         }
 
-        // Sort kept main categories by ascending category ID for O(log V) lookup
         std::vector<int64_t> kept_ids(static_cast<size_t>(keep_main));
         for (int32_t i = 0; i < keep_main; ++i) kept_ids[i] = cats[i].first;
         std::sort(kept_ids.begin(), kept_ids.end());
@@ -404,11 +444,10 @@ void BuildFeatureBinningsAndMatrix(const float* data_row_major,
         for (int32_t i = 0; i < keep_main; ++i) {
           fb.bin_edges[i] = static_cast<double>(kept_ids[i]);
         }
-        fb.num_main_bins = keep_main + 1;    // +1 other/missing bin
-        fb.num_inter_bins = keep_inter + 1;  // +1 other/missing bin
+        fb.num_main_bins = keep_main + 1;
+        fb.num_inter_bins = keep_inter + 1;
         fb.main_to_inter.assign(static_cast<size_t>(fb.num_main_bins),
                                 static_cast<uint8_t>(keep_inter));
-        // Re-order interaction indices cleanly by ascending category ID too
         uint8_t next_inter = 0;
         for (int32_t i = 0; i < keep_main; ++i) {
           if (inter_rank.find(kept_ids[i]) != inter_rank.end()) {
@@ -419,11 +458,10 @@ void BuildFeatureBinningsAndMatrix(const float* data_row_major,
       uint8_t* main_col = out_x_main_col_major->data() +
                           static_cast<size_t>(f) * static_cast<size_t>(nrow);
       for (int64_t r = 0; r < nrow; ++r) {
-        main_col[r] = MapValueToMainBin(fb, data_row_major[r * ncol + f]);
+        main_col[r] = MapValueToMainBin(fb, data_row_major[static_cast<size_t>(r) * ncol + f]);
       }
     }
 
-    // Populate interaction column using exact main_to_inter map
     const uint8_t* main_col = out_x_main_col_major->data() +
                               static_cast<size_t>(f) * static_cast<size_t>(nrow);
     uint8_t* inter_col = out_x_inter_col_major->data() +
@@ -438,6 +476,7 @@ void BuildFeatureBinningsAndMatrix(const float* data_row_major,
 }
 
 void BuildOuterBagSplits(const double* labels,
+                         const double* weights,
                          int64_t nrow,
                          const EBMConfig& config,
                          std::vector<uint8_t>* out_bag_is_train) {
@@ -447,29 +486,41 @@ void BuildOuterBagSplits(const double* labels,
     return;
   }
 
+  // Only positive-weight rows are eligible for validation holdout so validation
+  // loss is never vacuously zero due to selecting zero-weight rows.
+  std::vector<int64_t> pos_rows;
+  pos_rows.reserve(static_cast<size_t>(nrow));
+  for (int64_t r = 0; r < nrow; ++r) {
+    if (weights == nullptr || weights[r] > 0.0) {
+      pos_rows.push_back(r);
+    }
+  }
+  const int64_t n_pos = static_cast<int64_t>(pos_rows.size());
+  if (n_pos < 2) {
+    return;
+  }
+
   for (int32_t bag = 0; bag < M; ++bag) {
     uint8_t* mask = out_bag_is_train->data() +
                     static_cast<size_t>(bag) * static_cast<size_t>(nrow);
     uint64_t rng = config.seed ^ (0x517cc1b727220a95ULL * static_cast<uint64_t>(bag + 1));
 
     if (config.objective == EBMObjective::kRegression) {
-      std::vector<int64_t> idx(static_cast<size_t>(nrow));
-      std::iota(idx.begin(), idx.end(), 0);
-      for (int64_t i = nrow - 1; i > 0; --i) {
+      std::vector<int64_t> idx = pos_rows;
+      for (int64_t i = n_pos - 1; i > 0; --i) {
         const int64_t j = static_cast<int64_t>(SplitMix64(&rng) % static_cast<uint64_t>(i + 1));
         std::swap(idx[i], idx[j]);
       }
       int64_t n_val = static_cast<int64_t>(std::llround(
-          config.validation_size * static_cast<double>(nrow)));
-      n_val = std::max<int64_t>(1, std::min<int64_t>(nrow - 1, n_val));
+          config.validation_size * static_cast<double>(n_pos)));
+      n_val = std::max<int64_t>(1, std::min<int64_t>(n_pos - 1, n_val));
       for (int64_t i = 0; i < n_val; ++i) {
         mask[idx[i]] = 0;
       }
     } else {
-      // Stratified train/validation split by class label
       const int32_t K = (config.objective == EBMObjective::kBinary) ? 2 : config.num_class;
       std::vector<std::vector<int64_t>> by_class(static_cast<size_t>(K));
-      for (int64_t r = 0; r < nrow; ++r) {
+      for (int64_t r : pos_rows) {
         const int32_t c = std::max<int32_t>(
             0, std::min<int32_t>(K - 1, static_cast<int32_t>(std::llround(labels[r]))));
         by_class[c].push_back(r);
@@ -493,8 +544,8 @@ void BuildOuterBagSplits(const double* labels,
         }
       }
       if (total_val == 0) {
-        // Fallback if every class had <= 1 sample
-        const int64_t pick = static_cast<int64_t>(SplitMix64(&rng) % static_cast<uint64_t>(nrow));
+        const int64_t pick =
+            pos_rows[static_cast<size_t>(SplitMix64(&rng) % static_cast<uint64_t>(n_pos))];
         mask[pick] = 0;
       }
     }
@@ -522,6 +573,7 @@ void ComputeBagInitScores(const double* labels,
       for (int64_t r = 0; r < nrow; ++r) {
         if (!is_train[r]) continue;
         const double w = (weights != nullptr) ? weights[r] : 1.0;
+        if (w <= 0.0) continue;
         sum_wy += w * labels[r];
         sum_w += w;
       }
@@ -532,6 +584,7 @@ void ComputeBagInitScores(const double* labels,
       for (int64_t r = 0; r < nrow; ++r) {
         if (!is_train[r]) continue;
         const double w = (weights != nullptr) ? weights[r] : 1.0;
+        if (w <= 0.0) continue;
         sum_wy += w * labels[r];
         sum_w += w;
       }
@@ -544,6 +597,7 @@ void ComputeBagInitScores(const double* labels,
       for (int64_t r = 0; r < nrow; ++r) {
         if (!is_train[r]) continue;
         const double w = (weights != nullptr) ? weights[r] : 1.0;
+        if (w <= 0.0) continue;
         const int32_t c = static_cast<int32_t>(std::llround(labels[r]));
         if (c >= 0 && c < num_score_cols) {
           sum_wc[c] += w;
@@ -599,26 +653,28 @@ void Fit1DTreeFromHistogram(const double* hist_g,
 
   const int32_t miss_bin = valid_bins;
   const bool miss_present = (hist_c[miss_bin] > 0);
+  const int64_t min_cnt_i64 = static_cast<int64_t>(min_samples_leaf);
+  const int64_t two_min_cnt = int64_t{2} * min_cnt_i64;
 
   // Build working bin ordering over [0..valid_bins-1]
+  // Exact Fisher ordering for categoricals uses unregularized -G_i / H_i.
   int32_t order[256];
   for (int32_t i = 0; i < valid_bins; ++i) order[i] = i;
   if (is_categorical && valid_bins > 1) {
     double keys[256];
     for (int32_t i = 0; i < valid_bins; ++i) {
-      keys[i] = (hist_c[i] > 0) ? (-hist_g[i] / (hist_h[i] + l2_reg)) : 0.0;
+      keys[i] = (hist_c[i] > 0 && hist_h[i] > kMinDenom) ? (-hist_g[i] / hist_h[i]) : 0.0;
     }
     std::stable_sort(order, order + valid_bins,
                      [&keys, hist_c](int32_t a, int32_t b) {
                        const bool pa = (hist_c[a] > 0);
                        const bool pb = (hist_c[b] > 0);
-                       if (pa != pb) return pa;  // populated bins first
+                       if (pa != pb) return pa;
                        if (keys[a] != keys[b]) return keys[a] < keys[b];
                        return a < b;
                      });
   }
 
-  // Prefix sums in working order
   double pref_g[257];
   double pref_h[257];
   int64_t pref_c[257];
@@ -640,39 +696,58 @@ void Fit1DTreeFromHistogram(const double* hist_g,
   root.g = pref_g[valid_bins] + (miss_present ? hist_g[miss_bin] : 0.0);
   root.h = pref_h[valid_bins] + (miss_present ? hist_h[miss_bin] : 0.0);
   root.cnt = pref_c[valid_bins] + (miss_present ? hist_c[miss_bin] : 0);
-  if (root.cnt < 2 * min_samples_leaf || root.h < 2.0 * min_hessian_leaf) {
+  if (root.cnt < two_min_cnt || root.h < 2.0 * min_hessian_leaf ||
+      root.h + l2_reg <= kMinDenom) {
     return;
   }
   root.val = -root.g / (root.h + l2_reg);
+  if (!std::isfinite(root.val)) return;
 
   Leaf1D leaves[256];
   int32_t num_leaves = 1;
   leaves[0] = root;
   bool did_split = false;
 
+  auto sum_range = [&](int32_t a, int32_t b_end, double* sg, double* sh) {
+    double g = 0.0;
+    double h = 0.0;
+    for (int32_t idx = a; idx <= b_end; ++idx) {
+      const int32_t bin = order[idx];
+      g += hist_g[bin];
+      h += hist_h[bin];
+    }
+    *sg = g;
+    *sh = h;
+  };
+
   while (num_leaves < max_leaves) {
     int32_t best_leaf = -1;
     int32_t best_s = -1;
-    int32_t best_miss_mode = 0;  // 0: no miss, 1: miss->left, 2: miss->right, 3: miss separate
+    int32_t best_miss_mode = 0;
     double best_gain = kSplitGainEps;
     double best_vl = 0.0;
     double best_vr = 0.0;
+    double best_gl = 0.0, best_hl = 0.0, best_gr = 0.0, best_hr = 0.0;
+    int64_t best_cl = 0, best_cr = 0;
 
     for (int32_t li = 0; li < num_leaves; ++li) {
       const Leaf1D& lf = leaves[li];
       if (lf.missing_only) continue;
-      if (lf.cnt < 2 * min_samples_leaf) continue;
+      if (lf.cnt < two_min_cnt) continue;
       const double parent_obj = LeafObjective(lf.g, lf.h, l2_reg, lf.val);
 
-      // Standard ordered splits across [lf.lo .. lf.hi - 1]
       for (int32_t s = lf.lo; s < lf.hi; ++s) {
         if (hist_c[order[s]] == 0) continue;
-        const double gl0 = pref_g[s + 1] - pref_g[lf.lo];
-        const double hl0 = pref_h[s + 1] - pref_h[lf.lo];
+        double gl0 = pref_g[s + 1] - pref_g[lf.lo];
+        double hl0 = pref_h[s + 1] - pref_h[lf.lo];
         const int64_t cl0 = pref_c[s + 1] - pref_c[lf.lo];
-        const double gr0 = pref_g[lf.hi + 1] - pref_g[s + 1];
-        const double hr0 = pref_h[lf.hi + 1] - pref_h[s + 1];
+        double gr0 = pref_g[lf.hi + 1] - pref_g[s + 1];
+        double hr0 = pref_h[lf.hi + 1] - pref_h[s + 1];
         const int64_t cr0 = pref_c[lf.hi + 1] - pref_c[s + 1];
+
+        // Avoid catastrophic cancellation when extreme weights dominate prefix sums
+        if (cl0 > 0 && hl0 <= 1e-12 * lf.h) sum_range(lf.lo, s, &gl0, &hl0);
+        if (cr0 > 0 && hr0 <= 1e-12 * lf.h) sum_range(s + 1, lf.hi, &gr0, &hr0);
 
         const int32_t modes[2] = {lf.has_missing ? 1 : 0, lf.has_missing ? 2 : -1};
         for (int m_idx = 0; m_idx < 2; ++m_idx) {
@@ -685,48 +760,59 @@ void Fit1DTreeFromHistogram(const double* hist_g,
           const double hr = hr0 + (mode == 2 ? hist_h[miss_bin] : 0.0);
           const int64_t cr = cr0 + (mode == 2 ? hist_c[miss_bin] : 0);
 
-          if (cl < min_samples_leaf || cr < min_samples_leaf) continue;
+          if (cl < min_cnt_i64 || cr < min_cnt_i64) continue;
           if (hl < min_hessian_leaf || hr < min_hessian_leaf) continue;
+          if (hl + l2_reg <= kMinDenom || hr + l2_reg <= kMinDenom) continue;
 
           const double vl = ClampVal(-gl / (hl + l2_reg), lf.bound_lo, lf.bound_hi);
           const double vr = ClampVal(-gr / (hr + l2_reg), lf.bound_lo, lf.bound_hi);
+          if (!std::isfinite(vl) || !std::isfinite(vr)) continue;
           if (monotone > 0 && vl > vr) continue;
           if (monotone < 0 && vl < vr) continue;
 
           const double gain = LeafObjective(gl, hl, l2_reg, vl) +
                               LeafObjective(gr, hr, l2_reg, vr) - parent_obj;
-          if (gain > best_gain) {
+          if (std::isfinite(gain) && gain > best_gain) {
             best_gain = gain;
             best_leaf = li;
             best_s = s;
             best_miss_mode = mode;
             best_vl = vl;
             best_vr = vr;
+            best_gl = gl; best_hl = hl; best_cl = cl;
+            best_gr = gr; best_hr = hr; best_cr = cr;
           }
         }
       }
 
-      // Optional split separating missing bin into its own leaf (when unconstrained)
-      if (lf.has_missing && monotone == 0) {
-        const double gl = pref_g[lf.hi + 1] - pref_g[lf.lo];
-        const double hl = pref_h[lf.hi + 1] - pref_h[lf.lo];
+      // Allow separating missing bin into its own unordered leaf (even when monotone != 0,
+      // because missing values are unordered and finite-bin ordering remains strictly monotone).
+      if (lf.has_missing) {
+        double gl = pref_g[lf.hi + 1] - pref_g[lf.lo];
+        double hl = pref_h[lf.hi + 1] - pref_h[lf.lo];
         const int64_t cl = pref_c[lf.hi + 1] - pref_c[lf.lo];
+        if (cl > 0 && hl <= 1e-12 * lf.h) sum_range(lf.lo, lf.hi, &gl, &hl);
         const double gr = hist_g[miss_bin];
         const double hr = hist_h[miss_bin];
         const int64_t cr = hist_c[miss_bin];
-        if (cl >= min_samples_leaf && cr >= min_samples_leaf &&
-            hl >= min_hessian_leaf && hr >= min_hessian_leaf) {
+        if (cl >= min_cnt_i64 && cr >= min_cnt_i64 &&
+            hl >= min_hessian_leaf && hr >= min_hessian_leaf &&
+            hl + l2_reg > kMinDenom && hr + l2_reg > kMinDenom) {
           const double vl = ClampVal(-gl / (hl + l2_reg), lf.bound_lo, lf.bound_hi);
-          const double vr = ClampVal(-gr / (hr + l2_reg), lf.bound_lo, lf.bound_hi);
-          const double gain = LeafObjective(gl, hl, l2_reg, vl) +
-                              LeafObjective(gr, hr, l2_reg, vr) - parent_obj;
-          if (gain > best_gain) {
-            best_gain = gain;
-            best_leaf = li;
-            best_s = lf.hi;
-            best_miss_mode = 3;
-            best_vl = vl;
-            best_vr = vr;
+          const double vr = -gr / (hr + l2_reg);
+          if (std::isfinite(vl) && std::isfinite(vr)) {
+            const double gain = LeafObjective(gl, hl, l2_reg, vl) +
+                                LeafObjective(gr, hr, l2_reg, vr) - parent_obj;
+            if (std::isfinite(gain) && gain > best_gain) {
+              best_gain = gain;
+              best_leaf = li;
+              best_s = lf.hi;
+              best_miss_mode = 3;
+              best_vl = vl;
+              best_vr = vr;
+              best_gl = gl; best_hl = hl; best_cl = cl;
+              best_gr = gr; best_hr = hr; best_cr = cr;
+            }
           }
         }
       }
@@ -743,9 +829,9 @@ void Fit1DTreeFromHistogram(const double* hist_g,
       left_child.hi = parent.hi;
       left_child.has_missing = false;
       left_child.missing_only = false;
-      left_child.g = pref_g[parent.hi + 1] - pref_g[parent.lo];
-      left_child.h = pref_h[parent.hi + 1] - pref_h[parent.lo];
-      left_child.cnt = pref_c[parent.hi + 1] - pref_c[parent.lo];
+      left_child.g = best_gl;
+      left_child.h = best_hl;
+      left_child.cnt = best_cl;
       left_child.bound_lo = parent.bound_lo;
       left_child.bound_hi = parent.bound_hi;
       left_child.val = best_vl;
@@ -754,35 +840,29 @@ void Fit1DTreeFromHistogram(const double* hist_g,
       right_child.hi = -1;
       right_child.has_missing = true;
       right_child.missing_only = true;
-      right_child.g = hist_g[miss_bin];
-      right_child.h = hist_h[miss_bin];
-      right_child.cnt = hist_c[miss_bin];
-      right_child.bound_lo = parent.bound_lo;
-      right_child.bound_hi = parent.bound_hi;
+      right_child.g = best_gr;
+      right_child.h = best_hr;
+      right_child.cnt = best_cr;
+      right_child.bound_lo = -std::numeric_limits<double>::infinity();
+      right_child.bound_hi = std::numeric_limits<double>::infinity();
       right_child.val = best_vr;
     } else {
       left_child.lo = parent.lo;
       left_child.hi = best_s;
       left_child.has_missing = (best_miss_mode == 1);
       left_child.missing_only = false;
-      left_child.g = (pref_g[best_s + 1] - pref_g[parent.lo]) +
-                     (left_child.has_missing ? hist_g[miss_bin] : 0.0);
-      left_child.h = (pref_h[best_s + 1] - pref_h[parent.lo]) +
-                     (left_child.has_missing ? hist_h[miss_bin] : 0.0);
-      left_child.cnt = (pref_c[best_s + 1] - pref_c[parent.lo]) +
-                       (left_child.has_missing ? hist_c[miss_bin] : 0);
+      left_child.g = best_gl;
+      left_child.h = best_hl;
+      left_child.cnt = best_cl;
       left_child.val = best_vl;
 
       right_child.lo = best_s + 1;
       right_child.hi = parent.hi;
       right_child.has_missing = (best_miss_mode == 2);
       right_child.missing_only = false;
-      right_child.g = (pref_g[parent.hi + 1] - pref_g[best_s + 1]) +
-                      (right_child.has_missing ? hist_g[miss_bin] : 0.0);
-      right_child.h = (pref_h[parent.hi + 1] - pref_h[best_s + 1]) +
-                      (right_child.has_missing ? hist_h[miss_bin] : 0.0);
-      right_child.cnt = (pref_c[parent.hi + 1] - pref_c[best_s + 1]) +
-                        (right_child.has_missing ? hist_c[miss_bin] : 0);
+      right_child.g = best_gr;
+      right_child.h = best_hr;
+      right_child.cnt = best_cr;
       right_child.val = best_vr;
 
       if (monotone > 0) {
@@ -817,7 +897,6 @@ void Fit1DTreeFromHistogram(const double* hist_g,
     if (!lf.missing_only) {
       for (int32_t idx = lf.lo; idx <= lf.hi; ++idx) {
         const int32_t b = order[idx];
-        // For categorical bins unseen in this bag, keep 0.0; for numerical bins, inherit interval
         if (!is_categorical || hist_c[b] > 0) {
           out_delta[b] = step;
         }
@@ -855,7 +934,9 @@ void Fit2DTreeFromHistogram(const double* hist_g,
   std::fill(out_delta, out_delta + cells, 0.0);
   if (bins_a < 2 || bb < 2 || max_leaves < 2) return;
 
-  // Exclude trailing missing row/col from the root box if completely unobserved
+  const int64_t min_cnt_i64 = static_cast<int64_t>(min_samples_leaf);
+  const int64_t two_min_cnt = int64_t{2} * min_cnt_i64;
+
   int32_t a_max = bins_a - 1;
   int32_t b_max = bb - 1;
   {
@@ -880,10 +961,12 @@ void Fit2DTreeFromHistogram(const double* hist_g,
       root.cnt += hist_c[idx];
     }
   }
-  if (root.cnt < 2 * min_samples_leaf || root.h < 2.0 * min_hessian_leaf) {
+  if (root.cnt < two_min_cnt || root.h < 2.0 * min_hessian_leaf ||
+      root.h + l2_reg <= kMinDenom) {
     return;
   }
   root.val = -root.g / (root.h + l2_reg);
+  if (!std::isfinite(root.val)) return;
 
   Leaf2D leaves[256];
   int32_t num_leaves = 1;
@@ -892,21 +975,47 @@ void Fit2DTreeFromHistogram(const double* hist_g,
 
   double row_g[32], row_h[32], col_g[32], col_h[32];
   int64_t row_c[32], col_c[32];
+  double suf_g[33], suf_h[33];
+  int64_t suf_c[33];
+
+  auto sum_box = [&](int32_t a0, int32_t a1, int32_t b0, int32_t b1,
+                     double* sg, double* sh, int64_t* sc) {
+    double g = 0.0;
+    double h = 0.0;
+    int64_t c = 0;
+    for (int32_t a = a0; a <= a1; ++a) {
+      for (int32_t b = b0; b <= b1; ++b) {
+        const int32_t idx = a * bb + b;
+        g += hist_g[idx];
+        h += hist_h[idx];
+        c += hist_c[idx];
+      }
+    }
+    *sg = g;
+    *sh = h;
+    *sc = c;
+  };
 
   while (num_leaves < max_leaves) {
     int32_t best_leaf = -1;
-    int32_t best_axis = -1;  // 0: split along a, 1: split along b
-    int32_t best_cut = -1;
+    int32_t best_axis = -1;  // 0: split along a, 1: split along b, 2: joint 4-quadrant split
+    int32_t best_cut_a = -1;
+    int32_t best_cut_b = -1;
     double best_gain = kSplitGainEps;
     double best_gl = 0.0, best_hl = 0.0, best_gr = 0.0, best_hr = 0.0;
     int64_t best_cl = 0, best_cr = 0;
+    double q_g[4] = {0.0, 0.0, 0.0, 0.0};
+    double q_h[4] = {0.0, 0.0, 0.0, 0.0};
+    int64_t q_c[4] = {0, 0, 0, 0};
+
+    const bool allow_quad = (num_leaves + 3 <= max_leaves);
 
     for (int32_t li = 0; li < num_leaves; ++li) {
       const Leaf2D& lf = leaves[li];
-      if (lf.cnt < 2 * min_samples_leaf) continue;
+      if (lf.cnt < two_min_cnt) continue;
       const double parent_obj = (lf.g * lf.g) / (lf.h + l2_reg);
 
-      // Horizontal splits (along axis a)
+      // Horizontal splits (along axis a) using exact suffix sums to prevent cancellation
       if (lf.a0 < lf.a1) {
         for (int32_t a = lf.a0; a <= lf.a1; ++a) {
           double sg = 0.0, sh = 0.0;
@@ -917,35 +1026,37 @@ void Fit2DTreeFromHistogram(const double* hist_g,
             sh += hist_h[idx];
             sc += hist_c[idx];
           }
-          row_g[a] = sg;
-          row_h[a] = sh;
-          row_c[a] = sc;
+          row_g[a] = sg; row_h[a] = sh; row_c[a] = sc;
+        }
+        suf_g[lf.a1 + 1] = 0.0;
+        suf_h[lf.a1 + 1] = 0.0;
+        suf_c[lf.a1 + 1] = 0;
+        for (int32_t a = lf.a1; a >= lf.a0; --a) {
+          suf_g[a] = suf_g[a + 1] + row_g[a];
+          suf_h[a] = suf_h[a + 1] + row_h[a];
+          suf_c[a] = suf_c[a + 1] + row_c[a];
         }
         double gl = 0.0, hl = 0.0;
         int64_t cl = 0;
         for (int32_t a = lf.a0; a < lf.a1; ++a) {
-          gl += row_g[a];
-          hl += row_h[a];
-          cl += row_c[a];
-          const double gr = lf.g - gl;
-          const double hr = lf.h - hl;
-          const int64_t cr = lf.cnt - cl;
-          if (cl < min_samples_leaf || cr < min_samples_leaf) continue;
+          gl += row_g[a]; hl += row_h[a]; cl += row_c[a];
+          const double gr = suf_g[a + 1];
+          const double hr = suf_h[a + 1];
+          const int64_t cr = suf_c[a + 1];
+          if (cl < min_cnt_i64 || cr < min_cnt_i64) continue;
           if (hl < min_hessian_leaf || hr < min_hessian_leaf) continue;
+          if (hl + l2_reg <= kMinDenom || hr + l2_reg <= kMinDenom) continue;
           const double gain = (gl * gl) / (hl + l2_reg) +
                               (gr * gr) / (hr + l2_reg) - parent_obj;
-          if (gain > best_gain) {
-            best_gain = gain;
-            best_leaf = li;
-            best_axis = 0;
-            best_cut = a;
+          if (std::isfinite(gain) && gain > best_gain) {
+            best_gain = gain; best_leaf = li; best_axis = 0; best_cut_a = a;
             best_gl = gl; best_hl = hl; best_cl = cl;
             best_gr = gr; best_hr = hr; best_cr = cr;
           }
         }
       }
 
-      // Vertical splits (along axis b)
+      // Vertical splits (along axis b) using exact suffix sums
       if (lf.b0 < lf.b1) {
         for (int32_t b = lf.b0; b <= lf.b1; ++b) {
           double sg = 0.0, sh = 0.0;
@@ -956,30 +1067,116 @@ void Fit2DTreeFromHistogram(const double* hist_g,
             sh += hist_h[idx];
             sc += hist_c[idx];
           }
-          col_g[b] = sg;
-          col_h[b] = sh;
-          col_c[b] = sc;
+          col_g[b] = sg; col_h[b] = sh; col_c[b] = sc;
+        }
+        suf_g[lf.b1 + 1] = 0.0;
+        suf_h[lf.b1 + 1] = 0.0;
+        suf_c[lf.b1 + 1] = 0;
+        for (int32_t b = lf.b1; b >= lf.b0; --b) {
+          suf_g[b] = suf_g[b + 1] + col_g[b];
+          suf_h[b] = suf_h[b + 1] + col_h[b];
+          suf_c[b] = suf_c[b + 1] + col_c[b];
         }
         double gl = 0.0, hl = 0.0;
         int64_t cl = 0;
         for (int32_t b = lf.b0; b < lf.b1; ++b) {
-          gl += col_g[b];
-          hl += col_h[b];
-          cl += col_c[b];
-          const double gr = lf.g - gl;
-          const double hr = lf.h - hl;
-          const int64_t cr = lf.cnt - cl;
-          if (cl < min_samples_leaf || cr < min_samples_leaf) continue;
+          gl += col_g[b]; hl += col_h[b]; cl += col_c[b];
+          const double gr = suf_g[b + 1];
+          const double hr = suf_h[b + 1];
+          const int64_t cr = suf_c[b + 1];
+          if (cl < min_cnt_i64 || cr < min_cnt_i64) continue;
           if (hl < min_hessian_leaf || hr < min_hessian_leaf) continue;
+          if (hl + l2_reg <= kMinDenom || hr + l2_reg <= kMinDenom) continue;
           const double gain = (gl * gl) / (hl + l2_reg) +
                               (gr * gr) / (hr + l2_reg) - parent_obj;
-          if (gain > best_gain) {
-            best_gain = gain;
-            best_leaf = li;
-            best_axis = 1;
-            best_cut = b;
+          if (std::isfinite(gain) && gain > best_gain) {
+            best_gain = gain; best_leaf = li; best_axis = 1; best_cut_b = b;
             best_gl = gl; best_hl = hl; best_cl = cl;
             best_gr = gr; best_hr = hr; best_cr = cr;
+          }
+        }
+      }
+    }
+
+    // Joint 4-quadrant split fallback when greedy binary splitting stalls (pure XOR/checkerboard)
+    if (best_leaf < 0 && allow_quad) {
+      for (int32_t li = 0; li < num_leaves; ++li) {
+        const Leaf2D& lf = leaves[li];
+        if (lf.a0 >= lf.a1 || lf.b0 >= lf.b1 || lf.cnt < int64_t{4} * min_cnt_i64) continue;
+        const double parent_obj = (lf.g * lf.g) / (lf.h + l2_reg);
+        const int32_t ha = lf.a1 - lf.a0 + 1;
+        const int32_t hb = lf.b1 - lf.b0 + 1;
+        double pg[1024], ph[1024];
+        int64_t pc[1024];
+        for (int32_t da = 0; da < ha; ++da) {
+          double rg = 0.0, rh = 0.0;
+          int64_t rc = 0;
+          for (int32_t db = 0; db < hb; ++db) {
+            const int32_t idx = (lf.a0 + da) * bb + (lf.b0 + db);
+            rg += hist_g[idx];
+            rh += hist_h[idx];
+            rc += hist_c[idx];
+            const int32_t p = da * hb + db;
+            pg[p] = rg + (da > 0 ? pg[(da - 1) * hb + db] : 0.0);
+            ph[p] = rh + (da > 0 ? ph[(da - 1) * hb + db] : 0.0);
+            pc[p] = rc + (da > 0 ? pc[(da - 1) * hb + db] : 0);
+          }
+        }
+        const double tot_g = pg[(ha - 1) * hb + (hb - 1)];
+        const double tot_h = ph[(ha - 1) * hb + (hb - 1)];
+        const int64_t tot_c = pc[(ha - 1) * hb + (hb - 1)];
+
+        for (int32_t da = 0; da < ha - 1; ++da) {
+          const double g_top = pg[da * hb + (hb - 1)];
+          const double h_top = ph[da * hb + (hb - 1)];
+          const int64_t c_top = pc[da * hb + (hb - 1)];
+          for (int32_t db = 0; db < hb - 1; ++db) {
+            const int32_t p = da * hb + db;
+            double g_tl = pg[p], h_tl = ph[p];
+            int64_t c_tl = pc[p];
+            double g_tr = g_top - g_tl, h_tr = h_top - h_tl;
+            int64_t c_tr = c_top - c_tl;
+            const double g_left = pg[(ha - 1) * hb + db];
+            const double h_left = ph[(ha - 1) * hb + db];
+            const int64_t c_left = pc[(ha - 1) * hb + db];
+            double g_bl = g_left - g_tl, h_bl = h_left - h_tl;
+            int64_t c_bl = c_left - c_tl;
+            double g_br = tot_g - g_top - g_bl, h_br = tot_h - h_top - h_bl;
+            int64_t c_br = tot_c - c_top - c_bl;
+
+            if (c_tl < min_cnt_i64 || c_tr < min_cnt_i64 ||
+                c_bl < min_cnt_i64 || c_br < min_cnt_i64) {
+              continue;
+            }
+            const int32_t ca = lf.a0 + da;
+            const int32_t cb = lf.b0 + db;
+            if (h_tr <= 1e-12 * tot_h) sum_box(lf.a0, ca, cb + 1, lf.b1, &g_tr, &h_tr, &c_tr);
+            if (h_bl <= 1e-12 * tot_h) sum_box(ca + 1, lf.a1, lf.b0, cb, &g_bl, &h_bl, &c_bl);
+            if (h_br <= 1e-12 * tot_h) sum_box(ca + 1, lf.a1, cb + 1, lf.b1, &g_br, &h_br, &c_br);
+
+            if (h_tl < min_hessian_leaf || h_tr < min_hessian_leaf ||
+                h_bl < min_hessian_leaf || h_br < min_hessian_leaf) {
+              continue;
+            }
+            if (h_tl + l2_reg <= kMinDenom || h_tr + l2_reg <= kMinDenom ||
+                h_bl + l2_reg <= kMinDenom || h_br + l2_reg <= kMinDenom) {
+              continue;
+            }
+            const double gain = (g_tl * g_tl) / (h_tl + l2_reg) +
+                                (g_tr * g_tr) / (h_tr + l2_reg) +
+                                (g_bl * g_bl) / (h_bl + l2_reg) +
+                                (g_br * g_br) / (h_br + l2_reg) - parent_obj;
+            if (std::isfinite(gain) && gain > best_gain) {
+              best_gain = gain;
+              best_leaf = li;
+              best_axis = 2;
+              best_cut_a = ca;
+              best_cut_b = cb;
+              q_g[0] = g_tl; q_h[0] = h_tl; q_c[0] = c_tl;
+              q_g[1] = g_tr; q_h[1] = h_tr; q_c[1] = c_tr;
+              q_g[2] = g_bl; q_h[2] = h_bl; q_c[2] = c_bl;
+              q_g[3] = g_br; q_h[3] = h_br; q_c[3] = c_br;
+            }
           }
         }
       }
@@ -989,21 +1186,48 @@ void Fit2DTreeFromHistogram(const double* hist_g,
     did_split = true;
 
     Leaf2D parent = leaves[best_leaf];
-    Leaf2D lc = parent;
-    Leaf2D rc = parent;
-    if (best_axis == 0) {
-      lc.a1 = best_cut;
-      rc.a0 = best_cut + 1;
+    if (best_axis == 2) {
+      Leaf2D tl = parent;
+      tl.a1 = best_cut_a; tl.b1 = best_cut_b;
+      tl.g = q_g[0]; tl.h = q_h[0]; tl.cnt = q_c[0];
+      tl.val = -q_g[0] / (q_h[0] + l2_reg);
+
+      Leaf2D tr = parent;
+      tr.a1 = best_cut_a; tr.b0 = best_cut_b + 1;
+      tr.g = q_g[1]; tr.h = q_h[1]; tr.cnt = q_c[1];
+      tr.val = -q_g[1] / (q_h[1] + l2_reg);
+
+      Leaf2D bl = parent;
+      bl.a0 = best_cut_a + 1; bl.b1 = best_cut_b;
+      bl.g = q_g[2]; bl.h = q_h[2]; bl.cnt = q_c[2];
+      bl.val = -q_g[2] / (q_h[2] + l2_reg);
+
+      Leaf2D br = parent;
+      br.a0 = best_cut_a + 1; br.b0 = best_cut_b + 1;
+      br.g = q_g[3]; br.h = q_h[3]; br.cnt = q_c[3];
+      br.val = -q_g[3] / (q_h[3] + l2_reg);
+
+      leaves[best_leaf] = tl;
+      leaves[num_leaves++] = tr;
+      leaves[num_leaves++] = bl;
+      leaves[num_leaves++] = br;
     } else {
-      lc.b1 = best_cut;
-      rc.b0 = best_cut + 1;
+      Leaf2D lc = parent;
+      Leaf2D rc = parent;
+      if (best_axis == 0) {
+        lc.a1 = best_cut_a;
+        rc.a0 = best_cut_a + 1;
+      } else {
+        lc.b1 = best_cut_b;
+        rc.b0 = best_cut_b + 1;
+      }
+      lc.g = best_gl; lc.h = best_hl; lc.cnt = best_cl;
+      lc.val = -best_gl / (best_hl + l2_reg);
+      rc.g = best_gr; rc.h = best_hr; rc.cnt = best_cr;
+      rc.val = -best_gr / (best_hr + l2_reg);
+      leaves[best_leaf] = lc;
+      leaves[num_leaves++] = rc;
     }
-    lc.g = best_gl; lc.h = best_hl; lc.cnt = best_cl;
-    lc.val = -best_gl / (best_hl + l2_reg);
-    rc.g = best_gr; rc.h = best_hr; rc.cnt = best_cr;
-    rc.val = -best_gr / (best_hr + l2_reg);
-    leaves[best_leaf] = lc;
-    leaves[num_leaves++] = rc;
   }
 
   if (!did_split) return;
@@ -1011,6 +1235,7 @@ void Fit2DTreeFromHistogram(const double* hist_g,
   for (int32_t li = 0; li < num_leaves; ++li) {
     const Leaf2D& lf = leaves[li];
     const double step = learning_rate * lf.val;
+    if (!std::isfinite(step)) continue;
     for (int32_t a = lf.a0; a <= lf.a1; ++a) {
       for (int32_t b = lf.b0; b <= lf.b1; ++b) {
         out_delta[a * bb + b] = step;
@@ -1037,6 +1262,7 @@ void ComputeGradHessRow(const EBMConfig& config,
     out_g[0] = w * (p - y);
     out_h[0] = w * std::max(p * (1.0 - p), kHessFloor);
   } else {
+    // Multiclass softmax with diagonal Friedman/LightGBM upper-bound hessian 2*p*(1-p)
     double max_s = -std::numeric_limits<double>::infinity();
     for (int32_t c = 0; c < num_score_cols; ++c) {
       const double sc = scores_bag[static_cast<size_t>(c) * static_cast<size_t>(nrow) + r];
@@ -1059,13 +1285,14 @@ void ComputeGradHessRow(const EBMConfig& config,
   }
 }
 
-double ComputeBagValLoss(const EBMConfig& config,
-                         int32_t num_score_cols,
-                         const double* scores_bag,
-                         const double* labels,
-                         const double* weights,
-                         const uint8_t* is_train,
-                         int64_t nrow) {
+bool ComputeBagValLoss(const EBMConfig& config,
+                       int32_t num_score_cols,
+                       const double* scores_bag,
+                       const double* labels,
+                       const double* weights,
+                       const uint8_t* is_train,
+                       int64_t nrow,
+                       double* out_loss) {
   double loss_sum = 0.0;
   double w_sum = 0.0;
   for (int64_t r = 0; r < nrow; ++r) {
@@ -1094,7 +1321,28 @@ double ComputeBagValLoss(const EBMConfig& config,
       loss_sum += w * (max_s + std::log(sum_exp) - sy);
     }
   }
-  return (w_sum > 0.0) ? (loss_sum / w_sum) : 0.0;
+  if (!(w_sum > 0.0)) {
+    *out_loss = 0.0;
+    return false;
+  }
+  *out_loss = loss_sum / w_sum;
+  return true;
+}
+
+void BuildRoundOrder(int32_t n_terms,
+                     int32_t round,
+                     uint64_t seed_salt,
+                     bool shuffle,
+                     std::vector<int32_t>* out_ord) {
+  out_ord->resize(static_cast<size_t>(n_terms));
+  std::iota(out_ord->begin(), out_ord->end(), int32_t{0});
+  if (shuffle && n_terms > 1) {
+    uint64_t rng = seed_salt ^ (0x9e3779b97f4a7c15ULL * static_cast<uint64_t>(round + 1));
+    for (int32_t i = n_terms - 1; i > 0; --i) {
+      const int32_t j = static_cast<int32_t>(SplitMix64(&rng) % static_cast<uint64_t>(i + 1));
+      std::swap((*out_ord)[i], (*out_ord)[j]);
+    }
+  }
 }
 
 void FitEBMMainEffectsCPU(const uint8_t* x_main_col_major,
@@ -1121,24 +1369,9 @@ void FitEBMMainEffectsCPU(const uint8_t* x_main_col_major,
   out_best_rounds->assign(static_cast<size_t>(M), 0);
   if (config.max_rounds <= 0) return;
 
-  const bool use_early_stop =
+  const bool global_es =
       (config.validation_size > 0.0 && nrow >= 2 && config.early_stopping_rounds > 0);
   (void)num_threads;
-
-  // Precompute deterministic per-round feature order shared by all bags (matches CUDA!)
-  std::vector<int32_t> round_orders(static_cast<size_t>(config.max_rounds) *
-                                    static_cast<size_t>(ncol));
-  for (int32_t round = 0; round < config.max_rounds; ++round) {
-    int32_t* ord = round_orders.data() + static_cast<size_t>(round) * static_cast<size_t>(ncol);
-    std::iota(ord, ord + ncol, 0);
-    if (config.shuffle_features && ncol > 1) {
-      uint64_t rng = config.seed ^ (0x9e3779b97f4a7c15ULL * static_cast<uint64_t>(round + 1));
-      for (int32_t i = ncol - 1; i > 0; --i) {
-        const int32_t j = static_cast<int32_t>(SplitMix64(&rng) % static_cast<uint64_t>(i + 1));
-        std::swap(ord[i], ord[j]);
-      }
-    }
-  }
 
   OMP_INIT_EX();
   #pragma omp parallel for schedule(dynamic, 1) num_threads(num_threads)
@@ -1156,10 +1389,12 @@ void FitEBMMainEffectsCPU(const uint8_t* x_main_col_major,
     std::vector<double> cur_shape(bag_shape_size, 0.0);
     std::vector<double> best_shape(bag_shape_size, 0.0);
 
-    double best_val_loss = use_early_stop
-                               ? ComputeBagValLoss(config, C, scores.data(), labels,
-                                                   weights, is_train, nrow)
-                               : std::numeric_limits<double>::infinity();
+    double best_val_loss = std::numeric_limits<double>::infinity();
+    bool use_early_stop = false;
+    if (global_es) {
+      use_early_stop = ComputeBagValLoss(config, C, scores.data(), labels,
+                                         weights, is_train, nrow, &best_val_loss);
+    }
     int32_t best_round = 0;
     int32_t no_improve = 0;
 
@@ -1169,10 +1404,10 @@ void FitEBMMainEffectsCPU(const uint8_t* x_main_col_major,
     std::vector<double> delta(static_cast<size_t>(C) * 256, 0.0);
     std::vector<double> row_g(static_cast<size_t>(C), 0.0);
     std::vector<double> row_h(static_cast<size_t>(C), 0.0);
+    std::vector<int32_t> ord;
 
     for (int32_t round = 0; round < config.max_rounds; ++round) {
-      const int32_t* ord =
-          round_orders.data() + static_cast<size_t>(round) * static_cast<size_t>(ncol);
+      BuildRoundOrder(ncol, round, config.seed, config.shuffle_features, &ord);
       for (int32_t step = 0; step < ncol; ++step) {
         const int32_t f = ord[step];
         const int32_t B = num_main_bins[f];
@@ -1181,8 +1416,9 @@ void FitEBMMainEffectsCPU(const uint8_t* x_main_col_major,
         const uint8_t* x_col = x_main_col_major + static_cast<size_t>(f) * static_cast<size_t>(nrow);
 
         for (int32_t c = 0; c < C; ++c) {
-          std::fill(hist_g.data() + c * 256, hist_g.data() + c * 256 + B, 0.0);
-          std::fill(hist_h.data() + c * 256, hist_h.data() + c * 256 + B, 0.0);
+          const size_t c_off = static_cast<size_t>(c) * 256;
+          std::fill(hist_g.data() + c_off, hist_g.data() + c_off + B, 0.0);
+          std::fill(hist_h.data() + c_off, hist_h.data() + c_off + B, 0.0);
         }
         std::fill(hist_c.data(), hist_c.data() + B, 0);
 
@@ -1195,8 +1431,9 @@ void FitEBMMainEffectsCPU(const uint8_t* x_main_col_major,
                              row_g.data(), row_h.data());
           hist_c[b] += 1;
           for (int32_t c = 0; c < C; ++c) {
-            hist_g[c * 256 + b] += row_g[c];
-            hist_h[c * 256 + b] += row_h[c];
+            const size_t idx = static_cast<size_t>(c) * 256 + b;
+            hist_g[idx] += row_g[c];
+            hist_h[idx] += row_h[c];
           }
         }
 
@@ -1204,8 +1441,9 @@ void FitEBMMainEffectsCPU(const uint8_t* x_main_col_major,
         const int8_t mono = monotone_constraints[f];
         bool any_nonzero = false;
         for (int32_t c = 0; c < C; ++c) {
-          double* d_c = delta.data() + c * 256;
-          Fit1DTreeFromHistogram(hist_g.data() + c * 256, hist_h.data() + c * 256,
+          const size_t c_off = static_cast<size_t>(c) * 256;
+          double* d_c = delta.data() + c_off;
+          Fit1DTreeFromHistogram(hist_g.data() + c_off, hist_h.data() + c_off,
                                  hist_c.data(), B, is_cat, mono,
                                  config.max_leaves, config.min_samples_leaf,
                                  config.min_hessian_leaf, config.l2_reg,
@@ -1223,7 +1461,7 @@ void FitEBMMainEffectsCPU(const uint8_t* x_main_col_major,
         if (any_nonzero) {
           for (int32_t c = 0; c < C; ++c) {
             double* s_c = scores.data() + static_cast<size_t>(c) * static_cast<size_t>(nrow);
-            const double* d_c = delta.data() + c * 256;
+            const double* d_c = delta.data() + static_cast<size_t>(c) * 256;
             for (int64_t r = 0; r < nrow; ++r) {
               s_c[r] += d_c[x_col[r]];
             }
@@ -1232,8 +1470,8 @@ void FitEBMMainEffectsCPU(const uint8_t* x_main_col_major,
       }
 
       if (use_early_stop) {
-        const double val_loss = ComputeBagValLoss(config, C, scores.data(), labels,
-                                                  weights, is_train, nrow);
+        double val_loss = 0.0;
+        ComputeBagValLoss(config, C, scores.data(), labels, weights, is_train, nrow, &val_loss);
         if (val_loss < best_val_loss - 1e-12) {
           best_val_loss = val_loss;
           best_round = round + 1;
@@ -1262,6 +1500,7 @@ void FitEBMMainEffectsCPU(const uint8_t* x_main_col_major,
 void DetectFastInteractionsCPU(const uint8_t* x_inter_col_major,
                                const double* residual_grad,
                                const double* residual_hess,
+                               const double* weights,
                                const int32_t* num_inter_bins,
                                const std::vector<std::pair<int32_t, int32_t>>& candidate_pairs,
                                int64_t nrow,
@@ -1274,7 +1513,7 @@ void DetectFastInteractionsCPU(const uint8_t* x_inter_col_major,
   if (npairs == 0) return;
 
   const int32_t C = num_score_cols;
-  const int32_t min_cnt = config.min_samples_leaf;
+  const int64_t min_cnt = static_cast<int64_t>(config.min_samples_leaf);
   const double min_h = config.min_hessian_leaf;
   const double l2 = config.l2_reg;
   (void)num_threads;
@@ -1294,23 +1533,24 @@ void DetectFastInteractionsCPU(const uint8_t* x_inter_col_major,
 
     const uint8_t* xi = x_inter_col_major + static_cast<size_t>(fi) * static_cast<size_t>(nrow);
     const uint8_t* xj = x_inter_col_major + static_cast<size_t>(fj) * static_cast<size_t>(nrow);
+    const size_t cells = static_cast<size_t>(bins_a) * static_cast<size_t>(bb);
 
-    std::vector<double> hist_g(static_cast<size_t>(C) * static_cast<size_t>(bins_a * bb), 0.0);
-    std::vector<double> hist_h(static_cast<size_t>(C) * static_cast<size_t>(bins_a * bb), 0.0);
-    std::vector<int64_t> hist_c(static_cast<size_t>(bins_a * bb), 0);
+    std::vector<double> hist_g(static_cast<size_t>(C) * cells, 0.0);
+    std::vector<double> hist_h(static_cast<size_t>(C) * cells, 0.0);
+    std::vector<int64_t> hist_c(cells, 0);
 
     for (int64_t r = 0; r < nrow; ++r) {
+      if (weights != nullptr && weights[r] <= 0.0) continue;
       const int32_t cell = static_cast<int32_t>(xi[r]) * bb + static_cast<int32_t>(xj[r]);
       hist_c[cell] += 1;
       for (int32_t c = 0; c < C; ++c) {
         const size_t rc = static_cast<size_t>(c) * static_cast<size_t>(nrow) + r;
-        hist_g[static_cast<size_t>(c) * static_cast<size_t>(bins_a * bb) + cell] += residual_grad[rc];
-        hist_h[static_cast<size_t>(c) * static_cast<size_t>(bins_a * bb) + cell] += residual_hess[rc];
+        hist_g[static_cast<size_t>(c) * cells + cell] += residual_grad[rc];
+        hist_h[static_cast<size_t>(c) * cells + cell] += residual_hess[rc];
       }
     }
 
-    // 2D inclusive prefix sums for counts (shared across classes)
-    std::vector<int64_t> pc(static_cast<size_t>(bins_a * bb), 0);
+    std::vector<int64_t> pc(cells, 0);
     for (int32_t a = 0; a < bins_a; ++a) {
       int64_t row_acc = 0;
       for (int32_t b = 0; b < bb; ++b) {
@@ -1321,12 +1561,12 @@ void DetectFastInteractionsCPU(const uint8_t* x_inter_col_major,
     const int64_t total_c = pc[(bins_a - 1) * bb + (bb - 1)];
 
     double pair_score = 0.0;
-    std::vector<double> pg(static_cast<size_t>(bins_a * bb), 0.0);
-    std::vector<double> ph(static_cast<size_t>(bins_a * bb), 0.0);
+    std::vector<double> pg(cells, 0.0);
+    std::vector<double> ph(cells, 0.0);
 
     for (int32_t c = 0; c < C; ++c) {
-      const double* hg = hist_g.data() + static_cast<size_t>(c) * static_cast<size_t>(bins_a * bb);
-      const double* hh = hist_h.data() + static_cast<size_t>(c) * static_cast<size_t>(bins_a * bb);
+      const double* hg = hist_g.data() + static_cast<size_t>(c) * cells;
+      const double* hh = hist_h.data() + static_cast<size_t>(c) * cells;
       for (int32_t a = 0; a < bins_a; ++a) {
         double rg = 0.0, rh = 0.0;
         for (int32_t b = 0; b < bb; ++b) {
@@ -1338,6 +1578,7 @@ void DetectFastInteractionsCPU(const uint8_t* x_inter_col_major,
       }
       const double total_g = pg[(bins_a - 1) * bb + (bb - 1)];
       const double total_h = ph[(bins_a - 1) * bb + (bb - 1)];
+      if (total_h + l2 <= kMinDenom) continue;
       const double base_obj = (total_g * total_g) / (total_h + l2);
       double best_c_gain = 0.0;
 
@@ -1368,13 +1609,17 @@ void DetectFastInteractionsCPU(const uint8_t* x_inter_col_major,
 
           if (c_tl < min_cnt || c_tr < min_cnt || c_bl < min_cnt || c_br < min_cnt) continue;
           if (h_tl < min_h || h_tr < min_h || h_bl < min_h || h_br < min_h) continue;
+          if (h_tl + l2 <= kMinDenom || h_tr + l2 <= kMinDenom ||
+              h_bl + l2 <= kMinDenom || h_br + l2 <= kMinDenom) {
+            continue;
+          }
 
           const double q_obj = (g_tl * g_tl) / (h_tl + l2) +
                                (g_tr * g_tr) / (h_tr + l2) +
                                (g_bl * g_bl) / (h_bl + l2) +
                                (g_br * g_br) / (h_br + l2);
           const double gain = q_obj - base_obj;
-          if (gain > best_c_gain) {
+          if (std::isfinite(gain) && gain > best_c_gain) {
             best_c_gain = gain;
           }
         }
@@ -1416,27 +1661,9 @@ void FitEBMInteractionsCPU(const uint8_t* x_main_col_major,
   out_best_rounds->assign(static_cast<size_t>(M), 0);
   if (K_inter == 0 || config.max_interaction_rounds <= 0) return;
 
-  const bool use_early_stop =
+  const bool global_es =
       (config.validation_size > 0.0 && nrow >= 2 && config.early_stopping_rounds > 0);
   (void)num_threads;
-
-  // Deterministic per-round interaction ordering (shared by CPU & CUDA)
-  std::vector<int32_t> round_orders(static_cast<size_t>(config.max_interaction_rounds) *
-                                    static_cast<size_t>(K_inter));
-  for (int32_t round = 0; round < config.max_interaction_rounds; ++round) {
-    int32_t* ord =
-        round_orders.data() + static_cast<size_t>(round) * static_cast<size_t>(K_inter);
-    std::iota(ord, ord + K_inter, 0);
-    if (config.shuffle_features && K_inter > 1) {
-      uint64_t rng =
-          (config.seed ^ 0x6c62272e07bb0142ULL) ^
-          (0x9e3779b97f4a7c15ULL * static_cast<uint64_t>(round + 1));
-      for (int32_t i = K_inter - 1; i > 0; --i) {
-        const int32_t j = static_cast<int32_t>(SplitMix64(&rng) % static_cast<uint64_t>(i + 1));
-        std::swap(ord[i], ord[j]);
-      }
-    }
-  }
 
   OMP_INIT_EX();
   #pragma omp parallel for schedule(dynamic, 1) num_threads(num_threads)
@@ -1448,7 +1675,6 @@ void FitEBMInteractionsCPU(const uint8_t* x_main_col_major,
                             static_cast<size_t>(bag) * static_cast<size_t>(C) *
                                 static_cast<size_t>(total_main_bins);
 
-    // Initialize scores from converged main-effect bag model
     std::vector<double> scores(static_cast<size_t>(C) * static_cast<size_t>(nrow), 0.0);
     for (int32_t c = 0; c < C; ++c) {
       double* s_c = scores.data() + static_cast<size_t>(c) * static_cast<size_t>(nrow);
@@ -1465,10 +1691,12 @@ void FitEBMInteractionsCPU(const uint8_t* x_main_col_major,
 
     std::vector<double> cur_shape(bag_inter_size, 0.0);
     std::vector<double> best_shape(bag_inter_size, 0.0);
-    double best_val_loss = use_early_stop
-                               ? ComputeBagValLoss(config, C, scores.data(), labels,
-                                                   weights, is_train, nrow)
-                               : std::numeric_limits<double>::infinity();
+    double best_val_loss = std::numeric_limits<double>::infinity();
+    bool use_early_stop = false;
+    if (global_es) {
+      use_early_stop = ComputeBagValLoss(config, C, scores.data(), labels,
+                                         weights, is_train, nrow, &best_val_loss);
+    }
     int32_t best_round = 0;
     int32_t no_improve = 0;
 
@@ -1478,10 +1706,11 @@ void FitEBMInteractionsCPU(const uint8_t* x_main_col_major,
     std::vector<double> delta(static_cast<size_t>(C) * 1024, 0.0);
     std::vector<double> row_g(static_cast<size_t>(C), 0.0);
     std::vector<double> row_h(static_cast<size_t>(C), 0.0);
+    std::vector<int32_t> ord;
 
     for (int32_t round = 0; round < config.max_interaction_rounds; ++round) {
-      const int32_t* ord =
-          round_orders.data() + static_cast<size_t>(round) * static_cast<size_t>(K_inter);
+      BuildRoundOrder(K_inter, round, config.seed ^ 0x6c62272e07bb0142ULL,
+                      config.shuffle_features, &ord);
       for (int32_t step = 0; step < K_inter; ++step) {
         const int32_t k = ord[step];
         const int32_t bins_a = inter_bins_a[k];
@@ -1492,8 +1721,9 @@ void FitEBMInteractionsCPU(const uint8_t* x_main_col_major,
             x_inter_pairs_col_major + static_cast<size_t>(k) * static_cast<size_t>(nrow);
 
         for (int32_t c = 0; c < C; ++c) {
-          std::fill(hist_g.data() + c * 1024, hist_g.data() + c * 1024 + cells, 0.0);
-          std::fill(hist_h.data() + c * 1024, hist_h.data() + c * 1024 + cells, 0.0);
+          const size_t c_off = static_cast<size_t>(c) * 1024;
+          std::fill(hist_g.data() + c_off, hist_g.data() + c_off + cells, 0.0);
+          std::fill(hist_h.data() + c_off, hist_h.data() + c_off + cells, 0.0);
         }
         std::fill(hist_c.data(), hist_c.data() + cells, 0);
 
@@ -1506,15 +1736,17 @@ void FitEBMInteractionsCPU(const uint8_t* x_main_col_major,
                              row_g.data(), row_h.data());
           hist_c[cell] += 1;
           for (int32_t c = 0; c < C; ++c) {
-            hist_g[c * 1024 + cell] += row_g[c];
-            hist_h[c * 1024 + cell] += row_h[c];
+            const size_t idx = static_cast<size_t>(c) * 1024 + cell;
+            hist_g[idx] += row_g[c];
+            hist_h[idx] += row_h[c];
           }
         }
 
         bool any_nonzero = false;
         for (int32_t c = 0; c < C; ++c) {
-          double* d_c = delta.data() + c * 1024;
-          Fit2DTreeFromHistogram(hist_g.data() + c * 1024, hist_h.data() + c * 1024,
+          const size_t c_off = static_cast<size_t>(c) * 1024;
+          double* d_c = delta.data() + c_off;
+          Fit2DTreeFromHistogram(hist_g.data() + c_off, hist_h.data() + c_off,
                                  hist_c.data(), bins_a, bb,
                                  config.max_interaction_leaves, config.min_samples_leaf,
                                  config.min_hessian_leaf, config.l2_reg,
@@ -1532,7 +1764,7 @@ void FitEBMInteractionsCPU(const uint8_t* x_main_col_major,
         if (any_nonzero) {
           for (int32_t c = 0; c < C; ++c) {
             double* s_c = scores.data() + static_cast<size_t>(c) * static_cast<size_t>(nrow);
-            const double* d_c = delta.data() + c * 1024;
+            const double* d_c = delta.data() + static_cast<size_t>(c) * 1024;
             for (int64_t r = 0; r < nrow; ++r) {
               s_c[r] += d_c[x_pair[r]];
             }
@@ -1541,8 +1773,8 @@ void FitEBMInteractionsCPU(const uint8_t* x_main_col_major,
       }
 
       if (use_early_stop) {
-        const double val_loss = ComputeBagValLoss(config, C, scores.data(), labels,
-                                                  weights, is_train, nrow);
+        double val_loss = 0.0;
+        ComputeBagValLoss(config, C, scores.data(), labels, weights, is_train, nrow, &val_loss);
         if (val_loss < best_val_loss - 1e-12) {
           best_val_loss = val_loss;
           best_round = round + 1;
@@ -1568,9 +1800,150 @@ void FitEBMInteractionsCPU(const uint8_t* x_main_col_major,
   OMP_THROW_EX();
 }
 
+// Direct exact weighted additive projection for a single 2D table (bins_a x bb <= 32x32):
+// Solves min_{r, c} sum_{a,b} w_{a,b} (T_{a,b} - r_a - c_b)^2 exactly by connected component
+// via small pivoted dense normal equations (<= 64 unknowns), guaranteeing zero weighted
+// row and column marginals even for arbitrarily correlated or disconnected weight supports.
+void SolveExactWeightedAdditiveProjection(const double* tbl,
+                                          const double* cw,
+                                          int32_t bins_a,
+                                          int32_t bb,
+                                          double* out_row_shift,
+                                          double* out_col_shift) {
+  std::fill(out_row_shift, out_row_shift + bins_a, 0.0);
+  std::fill(out_col_shift, out_col_shift + bb, 0.0);
+
+  const int32_t n_nodes = bins_a + bb;
+  int32_t comp[64];
+  std::fill(comp, comp + n_nodes, -1);
+
+  int32_t queue[64];
+  for (int32_t start = 0; start < bins_a; ++start) {
+    if (comp[start] >= 0) continue;
+    double rw = 0.0;
+    for (int32_t b = 0; b < bb; ++b) rw += cw[start * bb + b];
+    if (!(rw > 0.0)) continue;
+
+    // BFS to find all populated rows and columns in this bipartite connected component
+    int32_t qh = 0, qt = 0;
+    comp[start] = 1;
+    queue[qt++] = start;
+    int32_t comp_rows[32], comp_cols[32];
+    int32_t nr = 0, nc = 0;
+    while (qh < qt) {
+      const int32_t u = queue[qh++];
+      if (u < bins_a) {
+        comp_rows[nr++] = u;
+        for (int32_t b = 0; b < bb; ++b) {
+          if (cw[u * bb + b] > 0.0 && comp[bins_a + b] < 0) {
+            comp[bins_a + b] = 1;
+            queue[qt++] = bins_a + b;
+          }
+        }
+      } else {
+        const int32_t b = u - bins_a;
+        comp_cols[nc++] = b;
+        for (int32_t a = 0; a < bins_a; ++a) {
+          if (cw[a * bb + b] > 0.0 && comp[a] < 0) {
+            comp[a] = 1;
+            queue[qt++] = a;
+          }
+        }
+      }
+    }
+
+    // Pin the last column in the connected component to 0 (eliminating the 1-D null space
+    // r -> r + delta, c -> c - delta); remaining unknowns: nr rows + (nc - 1) columns.
+    const int32_t m = nr + (nc - 1);
+    if (m <= 0) continue;
+
+    std::vector<double> mat(static_cast<size_t>(m) * static_cast<size_t>(m + 1), 0.0);
+    auto A = [&](int32_t i, int32_t j) -> double& {
+      return mat[static_cast<size_t>(i) * static_cast<size_t>(m + 1) + static_cast<size_t>(j)];
+    };
+
+    for (int32_t ir = 0; ir < nr; ++ir) {
+      const int32_t a = comp_rows[ir];
+      double w_row = 0.0;
+      double wt_row = 0.0;
+      for (int32_t ic = 0; ic < nc; ++ic) {
+        const int32_t b = comp_cols[ic];
+        const double w = cw[a * bb + b];
+        if (w <= 0.0) continue;
+        w_row += w;
+        wt_row += w * tbl[a * bb + b];
+        if (ic < nc - 1) {
+          A(ir, nr + ic) += w;
+          A(nr + ic, ir) += w;
+        }
+      }
+      A(ir, ir) += w_row;
+      A(ir, m) += wt_row;
+    }
+    for (int32_t ic = 0; ic < nc - 1; ++ic) {
+      const int32_t b = comp_cols[ic];
+      double w_col = 0.0;
+      double wt_col = 0.0;
+      for (int32_t ir = 0; ir < nr; ++ir) {
+        const int32_t a = comp_rows[ir];
+        const double w = cw[a * bb + b];
+        if (w <= 0.0) continue;
+        w_col += w;
+        wt_col += w * tbl[a * bb + b];
+      }
+      A(nr + ic, nr + ic) += w_col;
+      A(nr + ic, m) += wt_col;
+    }
+
+    // Gaussian elimination with partial pivoting (strictly SPD system on each component)
+    for (int32_t k = 0; k < m; ++k) {
+      int32_t piv = k;
+      double max_v = std::fabs(A(k, k));
+      for (int32_t i = k + 1; i < m; ++i) {
+        const double v = std::fabs(A(i, k));
+        if (v > max_v) {
+          max_v = v;
+          piv = i;
+        }
+      }
+      if (max_v <= kMinDenom) continue;
+      if (piv != k) {
+        for (int32_t j = k; j <= m; ++j) std::swap(A(k, j), A(piv, j));
+      }
+      const double inv_piv = 1.0 / A(k, k);
+      for (int32_t i = k + 1; i < m; ++i) {
+        const double factor = A(i, k) * inv_piv;
+        if (factor == 0.0) continue;
+        A(i, k) = 0.0;
+        for (int32_t j = k + 1; j <= m; ++j) {
+          A(i, j) -= factor * A(k, j);
+        }
+      }
+    }
+
+    double sol[64];
+    std::fill(sol, sol + m, 0.0);
+    for (int32_t i = m - 1; i >= 0; --i) {
+      double rhs = A(i, m);
+      for (int32_t j = i + 1; j < m; ++j) rhs -= A(i, j) * sol[j];
+      const double diag = A(i, i);
+      sol[i] = (std::fabs(diag) > kMinDenom) ? (rhs / diag) : 0.0;
+    }
+
+    for (int32_t ir = 0; ir < nr; ++ir) {
+      out_row_shift[comp_rows[ir]] = std::isfinite(sol[ir]) ? sol[ir] : 0.0;
+    }
+    for (int32_t ic = 0; ic < nc - 1; ++ic) {
+      out_col_shift[comp_cols[ic]] = std::isfinite(sol[nr + ic]) ? sol[nr + ic] : 0.0;
+    }
+    out_col_shift[comp_cols[nc - 1]] = 0.0;
+  }
+}
+
 // Exact f-ANOVA purification for a single bag (Lengerich et al. 2020):
-// folds 2D row/col weighted marginals into 1D main effects (via exact main_to_inter map)
-// and 1D weighted means into intercept, preserving predictions bit-for-bit on all inputs.
+// solves the exact weighted additive projection for every 2D interaction table,
+// folds row/col shifts into 1D main effects (via exact main_to_inter coarsening),
+// and folds 1D weighted means into intercept, preserving predictions to ~1e-12.
 void PurifyBagShapes(const std::vector<EBMFeatureBinning>& features,
                      const std::vector<std::pair<int32_t, int32_t>>& interaction_pairs,
                      const std::vector<std::vector<double>>& main_bin_weights,
@@ -1590,7 +1963,6 @@ void PurifyBagShapes(const std::vector<EBMFeatureBinning>& features,
     double* m_c = bag_main_shape + static_cast<size_t>(c) * static_cast<size_t>(total_main_bins);
     double* i_c = bag_inter_shape + static_cast<size_t>(c) * static_cast<size_t>(total_inter_cells);
 
-    // 1. Purify each 2D interaction table via alternating weighted row/column centering
     for (int32_t k = 0; k < K_inter; ++k) {
       const int32_t fi = interaction_pairs[k].first;
       const int32_t fj = interaction_pairs[k].second;
@@ -1605,57 +1977,20 @@ void PurifyBagShapes(const std::vector<EBMFeatureBinning>& features,
 
       double row_shift[32];
       double col_shift[32];
-      constexpr int kMaxSweeps = 100;
-      for (int sweep = 0; sweep < kMaxSweeps; ++sweep) {
-        double max_delta = 0.0;
-        // Center rows -> fold into main effect fi
-        for (int32_t a = 0; a < bins_a; ++a) {
-          double wsum = 0.0;
-          double wfsum = 0.0;
-          for (int32_t b = 0; b < bb; ++b) {
-            const double w = cw[a * bb + b];
-            wsum += w;
-            wfsum += w * tbl[a * bb + b];
-          }
-          const double mean = (wsum > 0.0) ? (wfsum / wsum) : 0.0;
-          row_shift[a] = mean;
-          if (std::fabs(mean) > max_delta) max_delta = std::fabs(mean);
-          if (mean != 0.0) {
-            for (int32_t b = 0; b < bb; ++b) {
-              tbl[a * bb + b] -= mean;
-            }
-          }
-        }
-        for (int32_t b_main = 0; b_main < features[fi].num_main_bins; ++b_main) {
-          sh_i[b_main] += row_shift[map_i[b_main]];
-        }
-
-        // Center columns -> fold into main effect fj
+      SolveExactWeightedAdditiveProjection(tbl, cw, bins_a, bb, row_shift, col_shift);
+      for (int32_t a = 0; a < bins_a; ++a) {
         for (int32_t b = 0; b < bb; ++b) {
-          double wsum = 0.0;
-          double wfsum = 0.0;
-          for (int32_t a = 0; a < bins_a; ++a) {
-            const double w = cw[a * bb + b];
-            wsum += w;
-            wfsum += w * tbl[a * bb + b];
-          }
-          const double mean = (wsum > 0.0) ? (wfsum / wsum) : 0.0;
-          col_shift[b] = mean;
-          if (std::fabs(mean) > max_delta) max_delta = std::fabs(mean);
-          if (mean != 0.0) {
-            for (int32_t a = 0; a < bins_a; ++a) {
-              tbl[a * bb + b] -= mean;
-            }
-          }
+          tbl[a * bb + b] -= (row_shift[a] + col_shift[b]);
         }
-        for (int32_t b_main = 0; b_main < features[fj].num_main_bins; ++b_main) {
-          sh_j[b_main] += col_shift[map_j[b_main]];
-        }
-        if (max_delta < 1e-12) break;
+      }
+      for (int32_t b_main = 0; b_main < features[fi].num_main_bins; ++b_main) {
+        sh_i[b_main] += row_shift[map_i[b_main]];
+      }
+      for (int32_t b_main = 0; b_main < features[fj].num_main_bins; ++b_main) {
+        sh_j[b_main] += col_shift[map_j[b_main]];
       }
     }
 
-    // 2. Center every 1D main effect -> fold weighted mean into intercept
     for (int32_t f = 0; f < P; ++f) {
       const int32_t B = features[f].num_main_bins;
       double* sh = m_c + main_bin_offsets[f];
@@ -1686,6 +2021,16 @@ void WriteVal(std::string* out, const T& v) {
   WritePOD(out, &v, sizeof(T));
 }
 
+void WriteStringVec(std::string* out, const std::vector<std::string>& vec) {
+  const uint32_t n = static_cast<uint32_t>(vec.size());
+  WriteVal(out, n);
+  for (const auto& s : vec) {
+    const uint32_t slen = static_cast<uint32_t>(s.size());
+    WriteVal(out, slen);
+    if (slen > 0) WritePOD(out, s.data(), slen);
+  }
+}
+
 template <typename T>
 void ReadVal(const char* buf, size_t len, size_t* pos, T* out) {
   if (*pos + sizeof(T) > len) {
@@ -1707,7 +2052,184 @@ void ReadVec(const char* buf, size_t len, size_t* pos, size_t count, std::vector
   }
 }
 
+void ReadStringVec(const char* buf, size_t len, size_t* pos, std::vector<std::string>* out) {
+  uint32_t n = 0;
+  ReadVal(buf, len, pos, &n);
+  if (static_cast<size_t>(n) > (len - *pos) / sizeof(uint32_t)) {
+    Log::Fatal("DeserializeEBM: string vector count (%u) exceeds remaining bytes.", n);
+  }
+  out->resize(static_cast<size_t>(n));
+  for (uint32_t i = 0; i < n; ++i) {
+    uint32_t slen = 0;
+    ReadVal(buf, len, pos, &slen);
+    if (static_cast<size_t>(slen) > (len - *pos)) {
+      Log::Fatal("DeserializeEBM: string length (%u) exceeds remaining bytes.", slen);
+    }
+    (*out)[i].assign(buf + *pos, static_cast<size_t>(slen));
+    *pos += static_cast<size_t>(slen);
+  }
+}
+
 }  // namespace
+
+void ValidateEBMModel(const EBMModel& model) {
+  if (model.objective != EBMObjective::kRegression &&
+      model.objective != EBMObjective::kBinary &&
+      model.objective != EBMObjective::kMulticlass) {
+    Log::Fatal("ValidateEBMModel: invalid objective %d.", static_cast<int>(model.objective));
+  }
+  if (model.num_features <= 0 || model.num_score_cols <= 0 || model.outer_bags <= 0) {
+    Log::Fatal("ValidateEBMModel: invalid dimensions.");
+  }
+  if (model.objective == EBMObjective::kMulticlass) {
+    if (model.num_class < 2 || model.num_score_cols != model.num_class) {
+      Log::Fatal("ValidateEBMModel: inconsistent multiclass num_class/num_score_cols.");
+    }
+  } else if (model.num_class != 1 || model.num_score_cols != 1) {
+    Log::Fatal("ValidateEBMModel: invalid num_class/num_score_cols for scalar objective.");
+  }
+  if (static_cast<int32_t>(model.intercept.size()) != model.num_score_cols ||
+      static_cast<int32_t>(model.intercept_std.size()) != model.num_score_cols) {
+    Log::Fatal("ValidateEBMModel: intercept/intercept_std size mismatch.");
+  }
+  for (int32_t c = 0; c < model.num_score_cols; ++c) {
+    if (!std::isfinite(model.intercept[c])) {
+      Log::Fatal("ValidateEBMModel: non-finite intercept[%d].", c);
+    }
+    if (!std::isfinite(model.intercept_std[c]) || model.intercept_std[c] < 0.0) {
+      Log::Fatal("ValidateEBMModel: invalid intercept_std[%d].", c);
+    }
+  }
+  if (!model.main_best_rounds.empty() &&
+      static_cast<int32_t>(model.main_best_rounds.size()) != model.outer_bags) {
+    Log::Fatal("ValidateEBMModel: main_best_rounds length mismatch.");
+  }
+  if (!model.interaction_best_rounds.empty() &&
+      static_cast<int32_t>(model.interaction_best_rounds.size()) != model.outer_bags) {
+    Log::Fatal("ValidateEBMModel: interaction_best_rounds length mismatch.");
+  }
+  if (static_cast<int32_t>(model.features.size()) != model.num_features) {
+    Log::Fatal("ValidateEBMModel: features vector length mismatch.");
+  }
+  for (int32_t f = 0; f < model.num_features; ++f) {
+    const auto& fb = model.features[f];
+    if (fb.num_main_bins < 1 || fb.num_main_bins > 256 ||
+        fb.num_inter_bins < 1 || fb.num_inter_bins > 32) {
+      Log::Fatal("ValidateEBMModel: invalid bin counts for feature %d.", f);
+    }
+    if (!fb.is_categorical) {
+      const size_t expected = (fb.num_main_bins > 1) ? static_cast<size_t>(fb.num_main_bins - 2) : 0;
+      if (fb.bin_edges.size() != expected) {
+        Log::Fatal("ValidateEBMModel: numerical bin_edges length mismatch for feature %d.", f);
+      }
+      for (size_t i = 0; i < fb.bin_edges.size(); ++i) {
+        if (!std::isfinite(fb.bin_edges[i])) {
+          Log::Fatal("ValidateEBMModel: non-finite bin edge in feature %d.", f);
+        }
+        if (i > 0 && !(fb.bin_edges[i] > fb.bin_edges[i - 1])) {
+          Log::Fatal("ValidateEBMModel: numerical bin_edges not strictly increasing in feature %d.", f);
+        }
+      }
+    } else {
+      if (fb.bin_edges.size() != static_cast<size_t>(fb.num_main_bins - 1)) {
+        Log::Fatal("ValidateEBMModel: categorical bin_edges length mismatch for feature %d.", f);
+      }
+      for (size_t i = 0; i < fb.bin_edges.size(); ++i) {
+        const double e = fb.bin_edges[i];
+        if (!std::isfinite(e) || std::floor(e) != e) {
+          Log::Fatal("ValidateEBMModel: non-integral categorical edge in feature %d.", f);
+        }
+        if (i > 0 && !(e > fb.bin_edges[i - 1])) {
+          Log::Fatal("ValidateEBMModel: categorical IDs not strictly increasing in feature %d.", f);
+        }
+      }
+    }
+    if (static_cast<int32_t>(fb.main_to_inter.size()) != fb.num_main_bins) {
+      Log::Fatal("ValidateEBMModel: main_to_inter length mismatch for feature %d.", f);
+    }
+    for (uint8_t m : fb.main_to_inter) {
+      if (static_cast<int32_t>(m) >= fb.num_inter_bins) {
+        Log::Fatal("ValidateEBMModel: main_to_inter out of range for feature %d.", f);
+      }
+    }
+  }
+
+  if (static_cast<int32_t>(model.terms.size()) < model.num_features) {
+    Log::Fatal("ValidateEBMModel: fewer terms than main effects.");
+  }
+  std::unordered_map<uint64_t, bool> seen_pairs;
+  for (size_t t = 0; t < model.terms.size(); ++t) {
+    const auto& term = model.terms[t];
+    if (t < static_cast<size_t>(model.num_features)) {
+      if (term.features.size() != 1 || term.features[0] != static_cast<int32_t>(t) ||
+          term.bin_dims.size() != 1 || term.bin_dims[0] != model.features[t].num_main_bins) {
+        Log::Fatal("ValidateEBMModel: invalid 1D main term %zu.", t);
+      }
+    } else {
+      if (term.features.size() != 2 || term.bin_dims.size() != 2) {
+        Log::Fatal("ValidateEBMModel: invalid 2D interaction term %zu.", t);
+      }
+      const int32_t f0 = term.features[0];
+      const int32_t f1 = term.features[1];
+      if (f0 < 0 || f0 >= model.num_features || f1 < 0 || f1 >= model.num_features || f0 == f1) {
+        Log::Fatal("ValidateEBMModel: interaction term %zu has invalid feature indices.", t);
+      }
+      if (term.bin_dims[0] != model.features[f0].num_inter_bins ||
+          term.bin_dims[1] != model.features[f1].num_inter_bins) {
+        Log::Fatal("ValidateEBMModel: interaction term %zu bin_dims mismatch.", t);
+      }
+      const uint64_t pk = (static_cast<uint64_t>(std::min(f0, f1)) << 32) |
+                          static_cast<uint64_t>(std::max(f0, f1));
+      if (seen_pairs.count(pk) > 0) {
+        Log::Fatal("ValidateEBMModel: duplicate interaction pair (%d, %d).", f0, f1);
+      }
+      seen_pairs[pk] = true;
+    }
+    int32_t expected_cells = 1;
+    for (int32_t d : term.bin_dims) expected_cells *= d;
+    if (term.num_cells != expected_cells || term.num_cells <= 0) {
+      Log::Fatal("ValidateEBMModel: term %zu num_cells mismatch.", t);
+    }
+    const size_t score_len =
+        static_cast<size_t>(term.num_cells) * static_cast<size_t>(model.num_score_cols);
+    if (term.scores.size() != score_len || term.stds.size() != score_len ||
+        term.bin_weights.size() != static_cast<size_t>(term.num_cells)) {
+      Log::Fatal("ValidateEBMModel: term %zu array length mismatch.", t);
+    }
+    if (!std::isfinite(term.importance) || term.importance < 0.0) {
+      Log::Fatal("ValidateEBMModel: invalid importance on term %zu.", t);
+    }
+    for (double v : term.scores) {
+      if (!std::isfinite(v)) Log::Fatal("ValidateEBMModel: non-finite score on term %zu.", t);
+    }
+    for (double v : term.stds) {
+      if (!std::isfinite(v) || v < 0.0) {
+        Log::Fatal("ValidateEBMModel: invalid std on term %zu.", t);
+      }
+    }
+    for (double v : term.bin_weights) {
+      if (!std::isfinite(v) || v < 0.0) {
+        Log::Fatal("ValidateEBMModel: invalid bin_weight on term %zu.", t);
+      }
+    }
+  }
+  if (!model.feature_names.empty() &&
+      static_cast<int32_t>(model.feature_names.size()) != model.num_features) {
+    Log::Fatal("ValidateEBMModel: feature_names length mismatch.");
+  }
+  if (model.class_label_type < 0 || model.class_label_type > 4) {
+    Log::Fatal("ValidateEBMModel: invalid class_label_type %d.", model.class_label_type);
+  }
+  if (!model.class_labels.empty()) {
+    const int32_t expected_cls =
+        (model.objective == EBMObjective::kBinary)
+            ? 2
+            : ((model.objective == EBMObjective::kMulticlass) ? model.num_class : 0);
+    if (static_cast<int32_t>(model.class_labels.size()) != expected_cls) {
+      Log::Fatal("ValidateEBMModel: class_labels length mismatch.");
+    }
+  }
+}
 
 void FitEBM(const float* data_row_major,
             const double* labels,
@@ -1728,11 +2250,10 @@ void FitEBM(const float* data_row_major,
   }
 #endif
 
-  const int32_t num_threads = (config.num_threads > 0) ? config.num_threads : OMP_NUM_THREADS();
+  const int32_t num_threads = ResolveNumThreads(config.num_threads);
   const int32_t num_score_cols =
       (config.objective == EBMObjective::kMulticlass) ? config.num_class : 1;
 
-  // 1. Bin features & build exact main/interaction binned column matrices
   std::vector<EBMFeatureBinning> features;
   std::vector<uint8_t> x_main_col_major;
   std::vector<uint8_t> x_inter_col_major;
@@ -1745,27 +2266,29 @@ void FitEBM(const float* data_row_major,
   std::vector<int32_t> num_inter_bins(static_cast<size_t>(ncol));
   std::vector<int8_t> is_categorical(static_cast<size_t>(ncol), 0);
   std::vector<int8_t> monotone(static_cast<size_t>(ncol), 0);
-  int32_t total_main_bins = 0;
+  int64_t total_main_bins_64 = 0;
   for (int32_t f = 0; f < ncol; ++f) {
     num_main_bins[f] = features[f].num_main_bins;
-    main_bin_offsets[f] = total_main_bins;
-    total_main_bins += num_main_bins[f];
+    if (total_main_bins_64 > std::numeric_limits<int32_t>::max() - num_main_bins[f]) {
+      Log::Fatal("FitEBM: total main bins exceeds INT32_MAX.");
+    }
+    main_bin_offsets[f] = static_cast<int32_t>(total_main_bins_64);
+    total_main_bins_64 += num_main_bins[f];
     num_inter_bins[f] = features[f].num_inter_bins;
     is_categorical[f] = features[f].is_categorical ? 1 : 0;
     if (!config.monotone_constraints.empty()) {
       monotone[f] = config.monotone_constraints[f];
     }
   }
+  const int32_t total_main_bins = static_cast<int32_t>(total_main_bins_64);
 
-  // 2. Build outer bag train/val splits and per-bag initial scores
   std::vector<uint8_t> bag_is_train;
-  BuildOuterBagSplits(labels, nrow, config, &bag_is_train);
+  BuildOuterBagSplits(labels, weights, nrow, config, &bag_is_train);
 
   std::vector<double> bag_init_scores;
   ComputeBagInitScores(labels, weights, bag_is_train.data(), nrow,
                        num_score_cols, config, &bag_init_scores);
 
-  // 3. Stage 1: Cyclic 1D main-effect boosting across all outer bags
   std::vector<double> bag_main_shapes;
   std::vector<int32_t> main_best_rounds;
   bool ran_main_cuda = false;
@@ -1789,7 +2312,7 @@ void FitEBM(const float* data_row_major,
                          config, num_threads, &bag_main_shapes, &main_best_rounds);
   }
 
-  // 4. Stage 2: FAST 2D interaction selection (or explicit user pairs)
+  // Stage 2: FAST 2D interaction selection (or explicit user pairs)
   std::vector<std::pair<int32_t, int32_t>> selected_pairs;
   if (!config.explicit_interactions.empty()) {
     for (const auto& raw_p : config.explicit_interactions) {
@@ -1803,8 +2326,6 @@ void FitEBM(const float* data_row_major,
       }
     }
   } else if (config.max_interactions > 0 && config.max_interaction_rounds > 0 && ncol >= 2) {
-    // Build candidate pairs (skipping constant features and monotone-constrained features
-    // to preserve global monotonicity guarantees)
     std::vector<std::pair<int32_t, int32_t>> candidate_pairs;
     for (int32_t i = 0; i < ncol; ++i) {
       if (num_inter_bins[i] < 2 || monotone[i] != 0) continue;
@@ -1815,7 +2336,6 @@ void FitEBM(const float* data_row_major,
     }
 
     if (!candidate_pairs.empty()) {
-      // Compute averaged main-effect raw predictions & residual (g, h) on all training rows
       const int32_t M = config.outer_bags;
       const double inv_m = 1.0 / static_cast<double>(M);
       std::vector<double> avg_init(static_cast<size_t>(num_score_cols), 0.0);
@@ -1824,7 +2344,8 @@ void FitEBM(const float* data_row_major,
                                    0.0);
       for (int32_t bag = 0; bag < M; ++bag) {
         for (int32_t c = 0; c < num_score_cols; ++c) {
-          avg_init[c] += bag_init_scores[bag * num_score_cols + c] * inv_m;
+          avg_init[c] +=
+              bag_init_scores[static_cast<size_t>(bag) * num_score_cols + c] * inv_m;
           const double* src = bag_main_shapes.data() +
                               (static_cast<size_t>(bag) * static_cast<size_t>(num_score_cols) +
                                static_cast<size_t>(c)) *
@@ -1880,7 +2401,7 @@ void FitEBM(const float* data_row_major,
 #ifdef USE_CUDA
       if (config.use_cuda) {
         cuda_ebm::DetectFastInteractionsCUDA(x_inter_col_major.data(), res_grad.data(),
-                                             res_hess.data(), num_inter_bins.data(),
+                                             res_hess.data(), weights, num_inter_bins.data(),
                                              candidate_pairs, nrow, num_score_cols,
                                              config, &pair_scores);
         ran_fast_cuda = true;
@@ -1888,13 +2409,13 @@ void FitEBM(const float* data_row_major,
 #endif
       if (!ran_fast_cuda) {
         DetectFastInteractionsCPU(x_inter_col_major.data(), res_grad.data(),
-                                  res_hess.data(), num_inter_bins.data(),
+                                  res_hess.data(), weights, num_inter_bins.data(),
                                   candidate_pairs, nrow, num_score_cols,
                                   config, num_threads, &pair_scores);
       }
 
       std::vector<size_t> order(candidate_pairs.size());
-      std::iota(order.begin(), order.end(), 0);
+      std::iota(order.begin(), order.end(), size_t{0});
       std::stable_sort(order.begin(), order.end(),
                        [&pair_scores](size_t a, size_t b) {
                          return pair_scores[a] > pair_scores[b];
@@ -1909,18 +2430,22 @@ void FitEBM(const float* data_row_major,
     }
   }
 
-  // 5. Stage 3: Cyclic 2D interaction boosting across all outer bags
   const int32_t K_inter = static_cast<int32_t>(selected_pairs.size());
   std::vector<int32_t> inter_bins_a(static_cast<size_t>(K_inter));
   std::vector<int32_t> inter_bins_b(static_cast<size_t>(K_inter));
   std::vector<int32_t> inter_cell_offsets(static_cast<size_t>(K_inter));
-  int32_t total_inter_cells = 0;
+  int64_t total_inter_cells_64 = 0;
   for (int32_t k = 0; k < K_inter; ++k) {
     inter_bins_a[k] = num_inter_bins[selected_pairs[k].first];
     inter_bins_b[k] = num_inter_bins[selected_pairs[k].second];
-    inter_cell_offsets[k] = total_inter_cells;
-    total_inter_cells += inter_bins_a[k] * inter_bins_b[k];
+    const int32_t cells_k = inter_bins_a[k] * inter_bins_b[k];
+    if (total_inter_cells_64 > std::numeric_limits<int32_t>::max() - cells_k) {
+      Log::Fatal("FitEBM: total interaction cells exceeds INT32_MAX.");
+    }
+    inter_cell_offsets[k] = static_cast<int32_t>(total_inter_cells_64);
+    total_inter_cells_64 += cells_k;
   }
+  const int32_t total_inter_cells = static_cast<int32_t>(total_inter_cells_64);
 
   std::vector<uint16_t> x_inter_pairs_col_major;
   if (K_inter > 0) {
@@ -1976,7 +2501,6 @@ void FitEBM(const float* data_row_major,
                             0.0);
   }
 
-  // 6. Compute training bin weights for purification, density reporting, and importances
   std::vector<std::vector<double>> main_bin_weights(static_cast<size_t>(ncol));
   double total_weight = 0.0;
   for (int64_t r = 0; r < nrow; ++r) {
@@ -2001,7 +2525,6 @@ void FitEBM(const float* data_row_major,
     }
   }
 
-  // 7. Exact f-ANOVA purification per bag (so both mean shapes & bag stds are purified)
   const int32_t M = config.outer_bags;
   if (config.purify) {
     for (int32_t bag = 0; bag < M; ++bag) {
@@ -2022,7 +2545,6 @@ void FitEBM(const float* data_row_major,
     }
   }
 
-  // 8. Assemble final EBMModel (bag-averaged shape tables, outer-bag stds, importances)
   auto model = std::make_unique<EBMModel>();
   model->objective = config.objective;
   model->num_features = ncol;
@@ -2038,20 +2560,19 @@ void FitEBM(const float* data_row_major,
   for (int32_t c = 0; c < num_score_cols; ++c) {
     double mean = 0.0;
     for (int32_t bag = 0; bag < M; ++bag) {
-      mean += bag_init_scores[bag * num_score_cols + c];
+      mean += bag_init_scores[static_cast<size_t>(bag) * num_score_cols + c];
     }
     mean /= static_cast<double>(M);
     model->intercept[c] = mean;
     double var = 0.0;
     for (int32_t bag = 0; bag < M; ++bag) {
-      const double d = bag_init_scores[bag * num_score_cols + c] - mean;
+      const double d = bag_init_scores[static_cast<size_t>(bag) * num_score_cols + c] - mean;
       var += d * d;
     }
     model->intercept_std[c] = std::sqrt(var / static_cast<double>(M));
   }
 
   model->terms.reserve(static_cast<size_t>(ncol + K_inter));
-  // 1D main effect terms
   for (int32_t f = 0; f < ncol; ++f) {
     EBMTerm term;
     term.features = {f};
@@ -2104,7 +2625,6 @@ void FitEBM(const float* data_row_major,
     model->terms.push_back(std::move(term));
   }
 
-  // 2D interaction terms
   for (int32_t k = 0; k < K_inter; ++k) {
     EBMTerm term;
     term.features = {selected_pairs[k].first, selected_pairs[k].second};
@@ -2157,6 +2677,7 @@ void FitEBM(const float* data_row_major,
     model->terms.push_back(std::move(term));
   }
 
+  ValidateEBMModel(*model);
   *out_model = std::move(model);
 }
 
@@ -2197,7 +2718,7 @@ void PredictEBM(const EBMModel& model,
   const int32_t C = model.num_score_cols;
   const int32_t P = model.num_features;
   const int32_t T = static_cast<int32_t>(model.terms.size());
-  const int32_t n_threads = (num_threads > 0) ? num_threads : OMP_NUM_THREADS();
+  const int32_t n_threads = ResolveNumThreads(num_threads);
   (void)n_threads;
 
   OMP_INIT_EX();
@@ -2208,7 +2729,6 @@ void PredictEBM(const EBMModel& model,
     double* out_r = out_preds + static_cast<size_t>(r) * static_cast<size_t>(C);
     for (int32_t c = 0; c < C; ++c) out_r[c] = model.intercept[c];
 
-    // Map each feature once per row (used by main effect and any interaction terms)
     std::vector<uint8_t> row_bins(static_cast<size_t>(P));
     for (int32_t f = 0; f < P; ++f) {
       row_bins[f] = MapValueToMainBin(model.features[f], row[f]);
@@ -2288,7 +2808,7 @@ void ExplainLocalEBM(const EBMModel& model,
   const int32_t C = model.num_score_cols;
   const int32_t P = model.num_features;
   const int32_t T = static_cast<int32_t>(model.terms.size());
-  const int32_t n_threads = (num_threads > 0) ? num_threads : OMP_NUM_THREADS();
+  const int32_t n_threads = ResolveNumThreads(num_threads);
   (void)n_threads;
 
   OMP_INIT_EX();
@@ -2333,6 +2853,7 @@ void SerializeEBM(const EBMModel& model, std::string* out_bytes) {
   if (out_bytes == nullptr) {
     Log::Fatal("SerializeEBM: out_bytes must be non-null.");
   }
+  ValidateEBMModel(model);
   out_bytes->clear();
   WritePOD(out_bytes, kEBMMagic, sizeof(kEBMMagic));
   WriteVal(out_bytes, kEBMVersion);
@@ -2387,6 +2908,11 @@ void SerializeEBM(const EBMModel& model, std::string* out_bytes) {
     WritePOD(out_bytes, term.stds.data(), term.stds.size() * sizeof(double));
     WritePOD(out_bytes, term.bin_weights.data(), term.bin_weights.size() * sizeof(double));
   }
+
+  // Optional feature names and class labels metadata
+  WriteStringVec(out_bytes, model.feature_names);
+  WriteVal(out_bytes, model.class_label_type);
+  WriteStringVec(out_bytes, model.class_labels);
 }
 
 void DeserializeEBM(const char* buffer,
@@ -2426,18 +2952,13 @@ void DeserializeEBM(const char* buffer,
   if (model->num_features <= 0 || model->num_score_cols <= 0 || model->outer_bags <= 0) {
     Log::Fatal("DeserializeEBM: invalid model metadata dimensions.");
   }
-  if (static_cast<size_t>(model->num_features) > buffer_len ||
-      static_cast<size_t>(num_terms) > buffer_len ||
-      static_cast<size_t>(model->num_score_cols) > buffer_len) {
-    Log::Fatal("DeserializeEBM: metadata counts exceed serialized buffer length.");
-  }
-  if (model->objective == EBMObjective::kMulticlass) {
-    if (model->num_class < 2 || model->num_score_cols != model->num_class) {
-      Log::Fatal("DeserializeEBM: inconsistent multiclass metadata.");
-    }
-  } else if (model->num_score_cols != 1) {
-    Log::Fatal("DeserializeEBM: invalid num_score_cols %d for scalar objective.",
-               model->num_score_cols);
+  // Minimum serialized footprint per feature is 18 bytes, per term is 48 bytes,
+  // per score_col intercept+std is 16 bytes -> prevent bad_alloc on crafted files.
+  const size_t rem = buffer_len - pos;
+  if (static_cast<size_t>(model->num_score_cols) > rem / (2 * sizeof(double)) ||
+      static_cast<size_t>(model->num_features) > rem / 18 ||
+      static_cast<size_t>(num_terms) > rem / 48) {
+    Log::Fatal("DeserializeEBM: metadata counts exceed remaining buffer capacity.");
   }
 
   ReadVec(buffer, buffer_len, &pos, static_cast<size_t>(model->num_score_cols), &model->intercept);
@@ -2468,29 +2989,9 @@ void DeserializeEBM(const char* buffer,
     uint32_t n_edges = 0;
     ReadVal(buffer, buffer_len, &pos, &n_edges);
     ReadVec(buffer, buffer_len, &pos, static_cast<size_t>(n_edges), &fb.bin_edges);
-    if (!fb.is_categorical) {
-      const size_t expected_edges =
-          (fb.num_main_bins > 1) ? static_cast<size_t>(fb.num_main_bins - 2) : 0;
-      if (fb.bin_edges.size() != expected_edges) {
-        Log::Fatal("DeserializeEBM: numerical bin_edges size mismatch for feature %d.", f);
-      }
-    } else {
-      const size_t expected_cats = static_cast<size_t>(fb.num_main_bins - 1);
-      if (fb.bin_edges.size() != expected_cats) {
-        Log::Fatal("DeserializeEBM: categorical bin_edges size mismatch for feature %d.", f);
-      }
-    }
     uint32_t n_map = 0;
     ReadVal(buffer, buffer_len, &pos, &n_map);
-    if (n_map != static_cast<uint32_t>(fb.num_main_bins)) {
-      Log::Fatal("DeserializeEBM: main_to_inter length mismatch for feature %d.", f);
-    }
     ReadVec(buffer, buffer_len, &pos, static_cast<size_t>(n_map), &fb.main_to_inter);
-    for (uint8_t mapped : fb.main_to_inter) {
-      if (static_cast<int32_t>(mapped) >= fb.num_inter_bins) {
-        Log::Fatal("DeserializeEBM: main_to_inter value out of range for feature %d.", f);
-      }
-    }
   }
 
   model->terms.resize(static_cast<size_t>(num_terms));
@@ -2505,21 +3006,7 @@ void DeserializeEBM(const char* buffer,
     ReadVec(buffer, buffer_len, &pos, static_cast<size_t>(dim), &term.bin_dims);
     ReadVal(buffer, buffer_len, &pos, &term.num_cells);
     ReadVal(buffer, buffer_len, &pos, &term.importance);
-
-    int32_t expected_cells = 1;
-    for (uint32_t d = 0; d < dim; ++d) {
-      const int32_t fi = term.features[d];
-      if (fi < 0 || fi >= model->num_features) {
-        Log::Fatal("DeserializeEBM: term feature index %d out of range.", fi);
-      }
-      const int32_t expected_bins = (dim == 1) ? model->features[fi].num_main_bins
-                                               : model->features[fi].num_inter_bins;
-      if (term.bin_dims[d] != expected_bins) {
-        Log::Fatal("DeserializeEBM: term bin_dims mismatch.");
-      }
-      expected_cells *= expected_bins;
-    }
-    if (term.num_cells != expected_cells || term.num_cells <= 0) {
+    if (term.num_cells <= 0 || term.num_cells > 1024) {
       Log::Fatal("DeserializeEBM: invalid term num_cells %d.", term.num_cells);
     }
     const size_t score_len =
@@ -2529,9 +3016,14 @@ void DeserializeEBM(const char* buffer,
     ReadVec(buffer, buffer_len, &pos, static_cast<size_t>(term.num_cells), &term.bin_weights);
   }
 
+  ReadStringVec(buffer, buffer_len, &pos, &model->feature_names);
+  ReadVal(buffer, buffer_len, &pos, &model->class_label_type);
+  ReadStringVec(buffer, buffer_len, &pos, &model->class_labels);
+
   if (pos != buffer_len) {
     Log::Fatal("DeserializeEBM: trailing unexpected bytes (%zu).", buffer_len - pos);
   }
+  ValidateEBMModel(*model);
   *out_model = std::move(model);
 }
 
@@ -2544,6 +3036,9 @@ void SaveEBMToFile(const EBMModel& model, const std::string& filename) {
   }
   if (!bytes.empty() && writer->Write(bytes.data(), bytes.size()) != bytes.size()) {
     Log::Fatal("SaveEBMToFile: failed to write full model to '%s'.", filename.c_str());
+  }
+  if (!writer->Close()) {
+    Log::Fatal("SaveEBMToFile: failed to flush and close '%s'.", filename.c_str());
   }
 }
 

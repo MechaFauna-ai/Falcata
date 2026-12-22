@@ -3,6 +3,7 @@
 
 import contextlib
 import ctypes
+import dataclasses
 import numbers
 import os
 import threading
@@ -23,10 +24,17 @@ __all__ = [
 _INT32_MIN = -(1 << 31)
 _INT32_MAX = (1 << 31) - 1
 _UINT64_MAX = (1 << 64) - 1
+_FLOAT32_EXACT_INT_MAX = 1 << 24
 
 _OBJ_REGRESSION = 0
 _OBJ_BINARY = 1
 _OBJ_MULTICLASS = 2
+
+_LABEL_TYPE_NONE = 0
+_LABEL_TYPE_INT64 = 1
+_LABEL_TYPE_FLOAT64 = 2
+_LABEL_TYPE_STR = 3
+_LABEL_TYPE_BOOL = 4
 
 
 def _validate_int(name: str, value: Any, min_val: int = _INT32_MIN, max_val: int = _INT32_MAX) -> int:
@@ -65,7 +73,6 @@ def _validate_float(
 def _to_host_array(x: Any) -> np.ndarray:
     if hasattr(x, "tocsr") and hasattr(x, "nnz"):
         raise TypeError("EBM requires a dense 2-D array; convert sparse matrices with .toarray() first.")
-    # Handle PyTorch / CuPy tensors gracefully without adding hard dependencies.
     if hasattr(x, "detach") and hasattr(x, "cpu") and hasattr(x, "numpy"):
         x = x.detach().cpu().numpy()
     elif hasattr(x, "get") and type(x).__module__.startswith("cupy"):
@@ -75,7 +82,10 @@ def _to_host_array(x: Any) -> np.ndarray:
     return np.asarray(x)
 
 
-def _as_float32_c_matrix(X: Any) -> Tuple[np.ndarray, Optional[List[str]]]:
+def _as_float32_c_matrix(
+    X: Any,
+    categorical_indices: Optional[Sequence[int]] = None,
+) -> Tuple[np.ndarray, Optional[List[str]]]:
     col_names: Optional[List[str]] = None
     if hasattr(X, "columns") and hasattr(X, "to_numpy"):
         col_names = [str(c) for c in X.columns]
@@ -84,6 +94,24 @@ def _as_float32_c_matrix(X: Any) -> Tuple[np.ndarray, Optional[List[str]]]:
         raise TypeError(f"EBM does not support complex input dtype {raw.dtype}.")
     if raw.ndim != 2:
         raise ValueError(f"Expected 2-D feature matrix, got shape {raw.shape}")
+    if categorical_indices and raw.size > 0 and raw.dtype != np.float32:
+        ncol = raw.shape[1]
+        for ci in categorical_indices:
+            if 0 <= ci < ncol:
+                col = raw[:, ci]
+                if np.issubdtype(col.dtype, np.integer):
+                    if np.any(np.abs(col) > _FLOAT32_EXACT_INT_MAX):
+                        raise ValueError(
+                            f"Categorical feature {ci} contains integer IDs outside exact float32 "
+                            f"range [-{_FLOAT32_EXACT_INT_MAX}, {_FLOAT32_EXACT_INT_MAX}]."
+                        )
+                elif np.issubdtype(col.dtype, np.floating):
+                    fin = col[np.isfinite(col)]
+                    if fin.size > 0 and np.any(np.abs(fin) > _FLOAT32_EXACT_INT_MAX):
+                        raise ValueError(
+                            f"Categorical feature {ci} contains category IDs outside exact float32 "
+                            f"range [-{_FLOAT32_EXACT_INT_MAX}, {_FLOAT32_EXACT_INT_MAX}]."
+                        )
     if raw.dtype == np.float64 and raw.size > 0:
         finite_mask = np.isfinite(raw)
         if np.any(finite_mask) and np.any(np.abs(raw[finite_mask]) > np.finfo(np.float32).max):
@@ -125,6 +153,41 @@ def _resolve_device(device: str) -> int:
     if d == "auto":
         return 1 if _cuda_predictor_usable() else 0
     raise ValueError(f"device must be one of 'cpu', 'cuda', 'gpu', or 'auto'; got {device!r}")
+
+
+def _encode_classes_for_native(classes: np.ndarray) -> Tuple[int, List[str]]:
+    dt = classes.dtype
+    if np.issubdtype(dt, np.bool_):
+        return _LABEL_TYPE_BOOL, ["1" if bool(v) else "0" for v in classes]
+    if np.issubdtype(dt, np.integer):
+        return _LABEL_TYPE_INT64, [str(int(v)) for v in classes]
+    if np.issubdtype(dt, np.floating):
+        return _LABEL_TYPE_FLOAT64, [repr(float(v)) for v in classes]
+    if dt.kind in ("U", "S", "O"):
+        strs: List[str] = []
+        for v in classes:
+            if not isinstance(v, (str, bytes, np.str_, np.bytes_)):
+                raise TypeError(f"Unsupported class label type {type(v).__name__} for native serialization.")
+            s = v.decode("utf-8") if isinstance(v, (bytes, np.bytes_)) else str(v)
+            if "\x00" in s:
+                raise ValueError("Class labels must not contain NUL bytes.")
+            strs.append(s)
+        return _LABEL_TYPE_STR, strs
+    raise TypeError(f"Unsupported class label dtype {dt}.")
+
+
+def _decode_classes_from_native(label_type: int, raw_labels: List[str], fallback_n: int) -> np.ndarray:
+    if not raw_labels or label_type == _LABEL_TYPE_NONE:
+        return np.arange(fallback_n, dtype=np.int64)
+    if label_type == _LABEL_TYPE_BOOL:
+        return np.asarray([s == "1" for s in raw_labels], dtype=np.bool_)
+    if label_type == _LABEL_TYPE_INT64:
+        return np.asarray([int(s) for s in raw_labels], dtype=np.int64)
+    if label_type == _LABEL_TYPE_FLOAT64:
+        return np.asarray([float(s) for s in raw_labels], dtype=np.float64)
+    if label_type == _LABEL_TYPE_STR:
+        return np.asarray(raw_labels, dtype=str)
+    return np.arange(fallback_n, dtype=np.int64)
 
 
 _CAPI_LOCK = threading.Lock()
@@ -262,6 +325,27 @@ def _bind_capi() -> None:
         ]
         _LIB.FLC_EBMLoadFromBuffer.restype = ctypes.c_int
 
+        _LIB.FLC_EBMSetMetadataStrings.argtypes = [
+            ctypes.c_void_p,
+            ctypes.POINTER(ctypes.c_char_p),
+            ctypes.c_int32,
+            ctypes.c_int32,
+            ctypes.POINTER(ctypes.c_char_p),
+            ctypes.c_int32,
+        ]
+        _LIB.FLC_EBMSetMetadataStrings.restype = ctypes.c_int
+
+        _LIB.FLC_EBMGetMetadataStrings.argtypes = [
+            ctypes.c_void_p,
+            ctypes.POINTER(ctypes.c_int32),
+            ctypes.POINTER(ctypes.c_int32),
+            ctypes.POINTER(ctypes.c_int32),
+            ctypes.c_int64,
+            ctypes.POINTER(ctypes.c_int64),
+            ctypes.c_char_p,
+        ]
+        _LIB.FLC_EBMGetMetadataStrings.restype = ctypes.c_int
+
         _CAPI_STATE["bound"] = True
 
 
@@ -312,6 +396,20 @@ class _EBMHandleBox:
             _free_raw_handle(to_free)
 
 
+@dataclasses.dataclass(frozen=True)
+class _FittedEBMState:
+    """Immutable snapshot pairing a native handle with its exact dimensions and labels."""
+
+    box: _EBMHandleBox
+    objective: int
+    num_features: int
+    num_class: int
+    num_score_cols: int
+    num_terms: int
+    feature_names: Tuple[str, ...]
+    classes: Optional[np.ndarray]
+
+
 class _BaseEBM:
     """Shared implementation for EBMRegressor and EBMClassifier."""
 
@@ -344,7 +442,7 @@ class _BaseEBM:
     ) -> None:
         self.max_bins = _validate_int("max_bins", max_bins, 2, 256)
         self.max_interaction_bins = _validate_int("max_interaction_bins", max_interaction_bins, 2, 32)
-        self.outer_bags = _validate_int("outer_bags", outer_bags, 1, _INT32_MAX)
+        self.outer_bags = _validate_int("outer_bags", outer_bags, 1, 65535)
         self.validation_size = _validate_float("validation_size", validation_size, 0.0, 1.0, strict_max=True)
         self.max_rounds = _validate_int("max_rounds", max_rounds, 0, _INT32_MAX)
         self.max_interaction_rounds = _validate_int("max_interaction_rounds", max_interaction_rounds, 0, _INT32_MAX)
@@ -370,24 +468,108 @@ class _BaseEBM:
         self.random_state = _validate_int("random_state", random_state, 0, _UINT64_MAX)
         self.n_jobs = _validate_int("n_jobs", n_jobs, _INT32_MIN, _INT32_MAX)
 
-        self._box: Optional[_EBMHandleBox] = None
-        self._objective: int = _OBJ_REGRESSION
-        self._num_features: int = 0
-        self._num_class: int = 1
-        self._num_score_cols: int = 1
-        self._num_terms: int = 0
-        self.feature_names_in_: Optional[List[str]] = None
+        self._state_lock = threading.Lock()
+        self._state: Optional[_FittedEBMState] = None
 
-    def _require_fitted(self) -> _EBMHandleBox:
-        if self._box is None:
+    @contextlib.contextmanager
+    def _acquire_state(self) -> Iterator[Tuple[_FittedEBMState, ctypes.c_void_p]]:
+        # Atomically capture the immutable state snapshot and pin its native handle
+        # before releasing _state_lock so concurrent refits/closes cannot race.
+        with self._state_lock:
+            state = self._state
+            if state is None:
+                raise RuntimeError(f"{type(self).__name__} is not fitted yet; call fit() first.")
+            ctx = state.box.use()
+            handle = ctx.__enter__()
+        try:
+            yield state, handle
+        finally:
+            ctx.__exit__(None, None, None)
+
+    def _get_state_snapshot(self) -> _FittedEBMState:
+        with self._state_lock:
+            state = self._state
+        if state is None:
             raise RuntimeError(f"{type(self).__name__} is not fitted yet; call fit() first.")
-        return self._box
+        return state
 
     def close(self) -> None:
         """Release underlying native C++ model resources."""
-        if self._box is not None:
-            self._box.close()
-            self._box = None
+        with self._state_lock:
+            old = self._state
+            self._state = None
+        if old is not None:
+            old.box.close()
+
+    @staticmethod
+    def _set_native_metadata_strings(
+        handle: ctypes.c_void_p,
+        feature_names: Sequence[str],
+        classes: Optional[np.ndarray],
+    ) -> None:
+        _bind_capi()
+        f_encoded = [s.encode("utf-8") for s in feature_names]
+        for b in f_encoded:
+            if b"\x00" in b:
+                raise ValueError("feature_names must not contain NUL bytes.")
+        f_arr = (ctypes.c_char_p * len(f_encoded))(*f_encoded) if f_encoded else None
+
+        cls_type = _LABEL_TYPE_NONE
+        c_arr = None
+        num_cls = 0
+        if classes is not None:
+            cls_type, c_strs = _encode_classes_for_native(classes)
+            c_encoded = [s.encode("utf-8") for s in c_strs]
+            c_arr = (ctypes.c_char_p * len(c_encoded))(*c_encoded)
+            num_cls = len(c_encoded)
+
+        _safe_call(
+            _LIB.FLC_EBMSetMetadataStrings(
+                handle,
+                f_arr,
+                ctypes.c_int32(len(f_encoded)),
+                ctypes.c_int32(cls_type),
+                c_arr,
+                ctypes.c_int32(num_cls),
+            )
+        )
+
+    @staticmethod
+    def _read_metadata_strings(handle: ctypes.c_void_p) -> Tuple[List[str], int, List[str]]:
+        _bind_capi()
+        nf = ctypes.c_int32()
+        ctype = ctypes.c_int32()
+        nc = ctypes.c_int32()
+        req = ctypes.c_int64()
+        _safe_call(
+            _LIB.FLC_EBMGetMetadataStrings(
+                handle,
+                ctypes.byref(nf),
+                ctypes.byref(ctype),
+                ctypes.byref(nc),
+                ctypes.c_int64(0),
+                ctypes.byref(req),
+                None,
+            )
+        )
+        if req.value == 0:
+            return [], int(ctype.value), []
+        buf = ctypes.create_string_buffer(req.value)
+        _safe_call(
+            _LIB.FLC_EBMGetMetadataStrings(
+                handle,
+                None,
+                None,
+                None,
+                req,
+                ctypes.byref(req),
+                buf,
+            )
+        )
+        parts = buf.raw[: req.value].split(b"\x00")
+        # Trailing empty element after the final NUL terminator
+        decoded = [p.decode("utf-8") for p in parts[: nf.value + nc.value]]
+        return decoded[: nf.value], int(ctype.value), decoded[nf.value : nf.value + nc.value]
 
     def _fit_native(
         self,
@@ -397,12 +579,30 @@ class _BaseEBM:
         objective: int,
         num_class: int,
         feature_names: Optional[Sequence[str]],
+        classes: Optional[np.ndarray],
     ) -> None:
         _bind_capi()
-        x_arr, df_cols = _as_float32_c_matrix(X)
+        cat_indices: Optional[List[int]] = None
+        if self.categorical_features is not None:
+            cat_indices = [
+                _validate_int("categorical_features entry", idx, 0, _INT32_MAX) for idx in self.categorical_features
+            ]
+
+        x_arr, df_cols = _as_float32_c_matrix(X, categorical_indices=cat_indices)
         nrow, ncol = x_arr.shape
         if nrow <= 0 or ncol <= 0:
             raise ValueError(f"X must be non-empty, got shape {x_arr.shape}")
+
+        # Validate feature_names eagerly before native fit
+        resolved_names: Tuple[str, ...]
+        if feature_names is not None:
+            if len(feature_names) != ncol:
+                raise ValueError(f"feature_names length ({len(feature_names)}) must match n_features ({ncol})")
+            resolved_names = tuple(str(n) for n in feature_names)
+        elif df_cols is not None:
+            resolved_names = tuple(df_cols)
+        else:
+            resolved_names = tuple(f"feature_{i}" for i in range(ncol))
 
         y_arr = _as_float64_c_vec(y_encoded, "y", nrow)
         w_ptr = ctypes.POINTER(ctypes.c_double)()
@@ -413,10 +613,11 @@ class _BaseEBM:
 
         cat_ptr = ctypes.POINTER(ctypes.c_int8)()
         cat_arr: Optional[np.ndarray] = None
-        if self.categorical_features is not None:
+        if cat_indices is not None:
             cat_arr = np.zeros(ncol, dtype=np.int8)
-            for idx in self.categorical_features:
-                fi = _validate_int("categorical_features entry", idx, 0, ncol - 1)
+            for fi in cat_indices:
+                if fi >= ncol:
+                    raise ValueError(f"categorical_features entry {fi} out of range [0, {ncol})")
                 cat_arr[fi] = 1
             cat_ptr = cat_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_int8))
 
@@ -429,8 +630,7 @@ class _BaseEBM:
                 )
             mono_arr = np.empty(ncol, dtype=np.int8)
             for i, v in enumerate(self.monotone_constraints):
-                iv = _validate_int(f"monotone_constraints[{i}]", v, -1, 1)
-                mono_arr[i] = iv
+                mono_arr[i] = _validate_int(f"monotone_constraints[{i}]", v, -1, 1)
             mono_ptr = mono_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_int8))
 
         max_interactions = 0
@@ -455,6 +655,10 @@ class _BaseEBM:
             if num_explicit > 0:
                 pairs_arr = np.asarray(pair_list, dtype=np.int32)
                 pairs_ptr = pairs_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_int32))
+
+        # Pre-validate class labels for native serialization before spending compute fitting
+        if classes is not None:
+            _encode_classes_for_native(classes)
 
         use_cuda = _resolve_device(self.device)
         out_handle = ctypes.c_void_p()
@@ -498,35 +702,35 @@ class _BaseEBM:
 
         new_box = _EBMHandleBox(out_handle)
         try:
-            meta = self._read_metadata(new_box)
+            with new_box.use() as h:
+                self._set_native_metadata_strings(h, resolved_names, classes)
+                meta = self._read_metadata_handle(h)
         except Exception:
             new_box.close()
             raise
 
-        resolved_names: List[str]
-        if feature_names is not None:
-            if len(feature_names) != ncol:
-                new_box.close()
-                raise ValueError(f"feature_names length ({len(feature_names)}) must match n_features ({ncol})")
-            resolved_names = [str(n) for n in feature_names]
-        elif df_cols is not None:
-            resolved_names = df_cols
-        else:
-            resolved_names = [f"feature_{i}" for i in range(ncol)]
+        classes_copy = classes.copy() if classes is not None else None
+        if classes_copy is not None:
+            classes_copy.setflags(write=False)
 
-        old_box = self._box
-        self._box = new_box
-        self._objective = meta["objective"]
-        self._num_features = meta["num_features"]
-        self._num_class = meta["num_class"]
-        self._num_score_cols = meta["num_score_cols"]
-        self._num_terms = meta["num_terms"]
-        self.feature_names_in_ = resolved_names
-        if old_box is not None:
-            old_box.close()
+        new_state = _FittedEBMState(
+            box=new_box,
+            objective=meta["objective"],
+            num_features=meta["num_features"],
+            num_class=meta["num_class"],
+            num_score_cols=meta["num_score_cols"],
+            num_terms=meta["num_terms"],
+            feature_names=resolved_names,
+            classes=classes_copy,
+        )
+        with self._state_lock:
+            old_state = self._state
+            self._state = new_state
+        if old_state is not None:
+            old_state.box.close()
 
     @staticmethod
-    def _read_metadata(box: _EBMHandleBox) -> Dict[str, Any]:
+    def _read_metadata_handle(h: ctypes.c_void_p) -> Dict[str, Any]:
         _bind_capi()
         obj = ctypes.c_int32()
         nf = ctypes.c_int32()
@@ -534,35 +738,34 @@ class _BaseEBM:
         nsc = ctypes.c_int32()
         ob = ctypes.c_int32()
         nt = ctypes.c_int32()
-        with box.use() as h:
-            _safe_call(
-                _LIB.FLC_EBMGetMetadata(
-                    h,
-                    ctypes.byref(obj),
-                    ctypes.byref(nf),
-                    ctypes.byref(nc),
-                    ctypes.byref(nsc),
-                    ctypes.byref(ob),
-                    ctypes.byref(nt),
-                    None,
-                    None,
-                )
+        _safe_call(
+            _LIB.FLC_EBMGetMetadata(
+                h,
+                ctypes.byref(obj),
+                ctypes.byref(nf),
+                ctypes.byref(nc),
+                ctypes.byref(nsc),
+                ctypes.byref(ob),
+                ctypes.byref(nt),
+                None,
+                None,
             )
-            intercept = np.empty(nsc.value, dtype=np.float64)
-            intercept_std = np.empty(nsc.value, dtype=np.float64)
-            _safe_call(
-                _LIB.FLC_EBMGetMetadata(
-                    h,
-                    None,
-                    None,
-                    None,
-                    None,
-                    None,
-                    None,
-                    intercept.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
-                    intercept_std.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
-                )
+        )
+        intercept = np.empty(nsc.value, dtype=np.float64)
+        intercept_std = np.empty(nsc.value, dtype=np.float64)
+        _safe_call(
+            _LIB.FLC_EBMGetMetadata(
+                h,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                intercept.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+                intercept_std.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
             )
+        )
         return {
             "objective": int(obj.value),
             "num_features": int(nf.value),
@@ -574,18 +777,19 @@ class _BaseEBM:
             "intercept_std": intercept_std,
         }
 
-    def _predict_native(self, X: Any, raw_score: bool, device: Optional[str] = None) -> np.ndarray:
-        box = self._require_fitted()
+    def _predict_native(
+        self, X: Any, raw_score: bool, device: Optional[str] = None
+    ) -> Tuple[_FittedEBMState, np.ndarray]:
         _bind_capi()
         x_arr, _ = _as_float32_c_matrix(X)
         nrow, ncol = x_arr.shape
-        if ncol != self._num_features:
-            raise ValueError(f"X has {ncol} features, expected {self._num_features}.")
-        out = np.empty((nrow, self._num_score_cols), dtype=np.float64)
-        if nrow == 0:
-            return out
         use_cuda = _resolve_device(self.device if device is None else device)
-        with box.use() as h:
+        with self._acquire_state() as (state, h):
+            if ncol != state.num_features:
+                raise ValueError(f"X has {ncol} features, expected {state.num_features}.")
+            out = np.empty((nrow, state.num_score_cols), dtype=np.float64)
+            if nrow == 0:
+                return state, out
             _safe_call(
                 _LIB.FLC_EBMPredict(
                     h,
@@ -599,18 +803,22 @@ class _BaseEBM:
                     out.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
                 )
             )
-        return out
+            return state, out
 
     @property
     def n_features_in_(self) -> int:
-        self._require_fitted()
-        return self._num_features
+        return self._get_state_snapshot().num_features
+
+    @property
+    def feature_names_in_(self) -> List[str]:
+        return list(self._get_state_snapshot().feature_names)
 
     @property
     def intercept_(self) -> Union[float, np.ndarray]:
-        meta = self._read_metadata(self._require_fitted())
+        with self._acquire_state() as (state, h):
+            meta = self._read_metadata_handle(h)
         arr = meta["intercept"]
-        return float(arr[0]) if self._num_score_cols == 1 else arr
+        return float(arr[0]) if state.num_score_cols == 1 else arr
 
     @property
     def term_names_(self) -> List[str]:
@@ -624,11 +832,15 @@ class _BaseEBM:
     def term_importances_(self) -> np.ndarray:
         return np.asarray(self.explain_global()["importances"], dtype=np.float64)
 
-    def explain_global(self, feature_names: Optional[Sequence[str]] = None) -> Dict[str, Any]:
-        """Return exact global glass-box shape tables, outer-bag stds, bin edges, and importances."""
-        box = self._require_fitted()
+    @classmethod
+    def _explain_global_from_handle(
+        cls,
+        state: _FittedEBMState,
+        h: ctypes.c_void_p,
+        feature_names: Optional[Sequence[str]],
+    ) -> Dict[str, Any]:
         _bind_capi()
-        meta = self._read_metadata(box)
+        meta = cls._read_metadata_handle(h)
         nf = meta["num_features"]
         nt = meta["num_terms"]
         nsc = meta["num_score_cols"]
@@ -637,10 +849,8 @@ class _BaseEBM:
             if len(feature_names) != nf:
                 raise ValueError(f"feature_names length ({len(feature_names)}) must match {nf}")
             fnames = [str(n) for n in feature_names]
-        elif self.feature_names_in_ is not None and len(self.feature_names_in_) == nf:
-            fnames = list(self.feature_names_in_)
         else:
-            fnames = [f"feature_{i}" for i in range(nf)]
+            fnames = list(state.feature_names)
 
         binnings: List[Dict[str, Any]] = []
         terms: List[Dict[str, Any]] = []
@@ -648,122 +858,121 @@ class _BaseEBM:
         term_features: List[Tuple[int, ...]] = []
         importances = np.empty(nt, dtype=np.float64)
 
-        with box.use() as h:
-            for f in range(nf):
-                is_cat = ctypes.c_int32()
-                n_main = ctypes.c_int32()
-                n_inter = ctypes.c_int32()
-                n_edges = ctypes.c_int32()
-                _safe_call(
-                    _LIB.FLC_EBMGetFeatureBinning(
-                        h,
-                        ctypes.c_int32(f),
-                        ctypes.byref(is_cat),
-                        ctypes.byref(n_main),
-                        ctypes.byref(n_inter),
-                        ctypes.byref(n_edges),
-                        None,
-                        None,
-                    )
+        for f in range(nf):
+            is_cat = ctypes.c_int32()
+            n_main = ctypes.c_int32()
+            n_inter = ctypes.c_int32()
+            n_edges = ctypes.c_int32()
+            _safe_call(
+                _LIB.FLC_EBMGetFeatureBinning(
+                    h,
+                    ctypes.c_int32(f),
+                    ctypes.byref(is_cat),
+                    ctypes.byref(n_main),
+                    ctypes.byref(n_inter),
+                    ctypes.byref(n_edges),
+                    None,
+                    None,
                 )
-                edges = np.empty(n_edges.value, dtype=np.float64)
-                m2i = np.empty(n_main.value, dtype=np.uint8)
-                _safe_call(
-                    _LIB.FLC_EBMGetFeatureBinning(
-                        h,
-                        ctypes.c_int32(f),
-                        None,
-                        None,
-                        None,
-                        None,
-                        edges.ctypes.data_as(ctypes.POINTER(ctypes.c_double)) if n_edges.value > 0 else None,
-                        m2i.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
-                    )
+            )
+            edges = np.empty(n_edges.value, dtype=np.float64)
+            m2i = np.empty(n_main.value, dtype=np.uint8)
+            _safe_call(
+                _LIB.FLC_EBMGetFeatureBinning(
+                    h,
+                    ctypes.c_int32(f),
+                    None,
+                    None,
+                    None,
+                    None,
+                    edges.ctypes.data_as(ctypes.POINTER(ctypes.c_double)) if n_edges.value > 0 else None,
+                    m2i.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
                 )
-                binnings.append(
-                    {
-                        "is_categorical": bool(is_cat.value),
-                        "num_main_bins": int(n_main.value),
-                        "num_inter_bins": int(n_inter.value),
-                        "bin_edges": edges,
-                        "main_to_inter": m2i,
-                    }
-                )
-
-            for t in range(nt):
-                arity = ctypes.c_int32()
-                num_cells = ctypes.c_int32()
-                imp = ctypes.c_double()
-                feats_c = (ctypes.c_int32 * 2)()
-                dims_c = (ctypes.c_int32 * 2)()
-                _safe_call(
-                    _LIB.FLC_EBMGetTerm(
-                        h,
-                        ctypes.c_int32(t),
-                        ctypes.byref(arity),
-                        feats_c,
-                        dims_c,
-                        ctypes.byref(num_cells),
-                        ctypes.byref(imp),
-                        None,
-                        None,
-                        None,
-                    )
-                )
-                a = int(arity.value)
-                nc = int(num_cells.value)
-                scores_flat = np.empty(nc * nsc, dtype=np.float64)
-                stds_flat = np.empty(nc * nsc, dtype=np.float64)
-                weights_flat = np.empty(nc, dtype=np.float64)
-                _safe_call(
-                    _LIB.FLC_EBMGetTerm(
-                        h,
-                        ctypes.c_int32(t),
-                        None,
-                        None,
-                        None,
-                        None,
-                        None,
-                        scores_flat.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
-                        stds_flat.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
-                        weights_flat.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
-                    )
-                )
-                ftuple = tuple(int(feats_c[i]) for i in range(a))
-                dims = tuple(int(dims_c[i]) for i in range(a))
-                shape = dims if nsc == 1 else (*dims, nsc)
-                tname = fnames[ftuple[0]] if a == 1 else f"{fnames[ftuple[0]]} & {fnames[ftuple[1]]}"
-                names.append(tname)
-                term_features.append(ftuple)
-                importances[t] = float(imp.value)
-                entry: Dict[str, Any] = {
-                    "name": tname,
-                    "features": ftuple,
-                    "is_interaction": a == 2,
-                    "bin_dims": dims,
-                    "scores": scores_flat.reshape(shape),
-                    "stds": stds_flat.reshape(shape),
-                    "bin_weights": weights_flat.reshape(dims),
-                    "importance": float(imp.value),
+            )
+            binnings.append(
+                {
+                    "is_categorical": bool(is_cat.value),
+                    "num_main_bins": int(n_main.value),
+                    "num_inter_bins": int(n_inter.value),
+                    "bin_edges": edges,
+                    "main_to_inter": m2i,
                 }
-                if a == 1:
-                    fb = binnings[ftuple[0]]
-                    entry["is_categorical"] = fb["is_categorical"]
-                    entry["bin_edges"] = fb["bin_edges"]
-                else:
-                    entry["is_categorical"] = (
-                        binnings[ftuple[0]]["is_categorical"],
-                        binnings[ftuple[1]]["is_categorical"],
-                    )
-                    entry["bin_edges"] = (
-                        binnings[ftuple[0]]["bin_edges"],
-                        binnings[ftuple[1]]["bin_edges"],
-                    )
-                    entry["main_to_inter"] = (
-                        binnings[ftuple[0]]["main_to_inter"],
-                        binnings[ftuple[1]]["main_to_inter"],
-                    )
-                terms.append(entry)
+            )
+
+        for t in range(nt):
+            arity = ctypes.c_int32()
+            num_cells = ctypes.c_int32()
+            imp = ctypes.c_double()
+            feats_c = (ctypes.c_int32 * 2)()
+            dims_c = (ctypes.c_int32 * 2)()
+            _safe_call(
+                _LIB.FLC_EBMGetTerm(
+                    h,
+                    ctypes.c_int32(t),
+                    ctypes.byref(arity),
+                    feats_c,
+                    dims_c,
+                    ctypes.byref(num_cells),
+                    ctypes.byref(imp),
+                    None,
+                    None,
+                    None,
+                )
+            )
+            a = int(arity.value)
+            nc = int(num_cells.value)
+            scores_flat = np.empty(nc * nsc, dtype=np.float64)
+            stds_flat = np.empty(nc * nsc, dtype=np.float64)
+            weights_flat = np.empty(nc, dtype=np.float64)
+            _safe_call(
+                _LIB.FLC_EBMGetTerm(
+                    h,
+                    ctypes.c_int32(t),
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    scores_flat.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+                    stds_flat.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+                    weights_flat.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+                )
+            )
+            ftuple = tuple(int(feats_c[i]) for i in range(a))
+            dims = tuple(int(dims_c[i]) for i in range(a))
+            shape = dims if nsc == 1 else (*dims, nsc)
+            tname = fnames[ftuple[0]] if a == 1 else f"{fnames[ftuple[0]]} & {fnames[ftuple[1]]}"
+            names.append(tname)
+            term_features.append(ftuple)
+            importances[t] = float(imp.value)
+            entry: Dict[str, Any] = {
+                "name": tname,
+                "features": ftuple,
+                "is_interaction": a == 2,
+                "bin_dims": dims,
+                "scores": scores_flat.reshape(shape),
+                "stds": stds_flat.reshape(shape),
+                "bin_weights": weights_flat.reshape(dims),
+                "importance": float(imp.value),
+            }
+            if a == 1:
+                fb = binnings[ftuple[0]]
+                entry["is_categorical"] = fb["is_categorical"]
+                entry["bin_edges"] = fb["bin_edges"]
+            else:
+                entry["is_categorical"] = (
+                    binnings[ftuple[0]]["is_categorical"],
+                    binnings[ftuple[1]]["is_categorical"],
+                )
+                entry["bin_edges"] = (
+                    binnings[ftuple[0]]["bin_edges"],
+                    binnings[ftuple[1]]["bin_edges"],
+                )
+                entry["main_to_inter"] = (
+                    binnings[ftuple[0]]["main_to_inter"],
+                    binnings[ftuple[1]]["main_to_inter"],
+                )
+            terms.append(entry)
 
         intercept_val: Union[float, np.ndarray] = float(meta["intercept"][0]) if nsc == 1 else meta["intercept"]
         intercept_std_val: Union[float, np.ndarray] = (
@@ -778,6 +987,11 @@ class _BaseEBM:
             "terms": terms,
         }
 
+    def explain_global(self, feature_names: Optional[Sequence[str]] = None) -> Dict[str, Any]:
+        """Return exact global glass-box shape tables, outer-bag stds, bin edges, and importances."""
+        with self._acquire_state() as (state, h):
+            return self._explain_global_from_handle(state, h, feature_names)
+
     def explain_local(
         self,
         X: Any,
@@ -785,19 +999,18 @@ class _BaseEBM:
         device: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Compute exact additive per-term local contributions for each row in X."""
-        box = self._require_fitted()
         _bind_capi()
         x_arr, _ = _as_float32_c_matrix(X)
         nrow, ncol = x_arr.shape
-        if ncol != self._num_features:
-            raise ValueError(f"X has {ncol} features, expected {self._num_features}.")
-        meta = self._read_metadata(box)
-        nt = meta["num_terms"]
-        nsc = meta["num_score_cols"]
-        contribs = np.empty((nrow, nt, nsc), dtype=np.float64)
-        if nrow > 0:
-            use_cuda = _resolve_device(self.device if device is None else device)
-            with box.use() as h:
+        use_cuda = _resolve_device(self.device if device is None else device)
+        with self._acquire_state() as (state, h):
+            if ncol != state.num_features:
+                raise ValueError(f"X has {ncol} features, expected {state.num_features}.")
+            meta = self._read_metadata_handle(h)
+            nt = meta["num_terms"]
+            nsc = meta["num_score_cols"]
+            contribs = np.empty((nrow, nt, nsc), dtype=np.float64)
+            if nrow > 0:
                 _safe_call(
                     _LIB.FLC_EBMExplainLocal(
                         h,
@@ -810,6 +1023,7 @@ class _BaseEBM:
                         contribs.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
                     )
                 )
+            g = self._explain_global_from_handle(state, h, feature_names)
 
         if nsc == 1:
             contribs_out = contribs[:, :, 0]
@@ -821,7 +1035,6 @@ class _BaseEBM:
             intercept_val = intercept_arr
             raw_scores = intercept_arr[None, :] + contribs_out.sum(axis=1)
 
-        g = self.explain_global(feature_names=feature_names)
         return {
             "names": g["names"],
             "term_features": g["term_features"],
@@ -831,87 +1044,102 @@ class _BaseEBM:
         }
 
     def save_model(self, filename: Union[str, Path]) -> None:
-        """Save fitted EBM model to a binary file."""
-        box = self._require_fitted()
+        """Save fitted EBM model (including feature names and class labels) to a binary file."""
         _bind_capi()
         path_bytes = _encode_path_checked(filename)
-        with box.use() as h:
+        with self._acquire_state() as (_state, h):
             _safe_call(_LIB.FLC_EBMSaveToFile(h, ctypes.c_char_p(path_bytes)))
 
-    def _serialize_to_bytes(self) -> bytes:
-        box = self._require_fitted()
+    def _serialize_to_bytes_from_handle(self, h: ctypes.c_void_p) -> bytes:
         _bind_capi()
         req = ctypes.c_int64(0)
-        with box.use() as h:
-            _safe_call(_LIB.FLC_EBMSaveToBuffer(h, ctypes.c_int64(0), ctypes.byref(req), None))
-            buf = ctypes.create_string_buffer(req.value)
-            _safe_call(_LIB.FLC_EBMSaveToBuffer(h, req, ctypes.byref(req), buf))
+        _safe_call(_LIB.FLC_EBMSaveToBuffer(h, ctypes.c_int64(0), ctypes.byref(req), None))
+        buf = ctypes.create_string_buffer(req.value)
+        _safe_call(_LIB.FLC_EBMSaveToBuffer(h, req, ctypes.byref(req), buf))
         return buf.raw[: req.value]
 
-    def _restore_from_bytes(self, payload: bytes) -> None:
-        _bind_capi()
-        out_handle = ctypes.c_void_p()
-        _safe_call(
-            _LIB.FLC_EBMLoadFromBuffer(
-                ctypes.c_char_p(payload),
-                ctypes.c_int64(len(payload)),
-                ctypes.byref(out_handle),
-            )
+    @classmethod
+    def _build_state_from_handle(cls, box: _EBMHandleBox, expect_classifier: bool) -> _FittedEBMState:
+        with box.use() as h:
+            meta = cls._read_metadata_handle(h)
+            fnames_raw, cls_type, clabels_raw = cls._read_metadata_strings(h)
+        expected_objs = (_OBJ_BINARY, _OBJ_MULTICLASS) if expect_classifier else (_OBJ_REGRESSION,)
+        if meta["objective"] not in expected_objs:
+            raise ValueError(f"Model has objective code {meta['objective']}, incompatible with {cls.__name__}.")
+        fnames = (
+            tuple(fnames_raw)
+            if len(fnames_raw) == meta["num_features"]
+            else tuple(f"feature_{i}" for i in range(meta["num_features"]))
         )
-        new_box = _EBMHandleBox(out_handle)
-        meta = self._read_metadata(new_box)
-        old_box = self._box
-        self._box = new_box
-        self._objective = meta["objective"]
-        self._num_features = meta["num_features"]
-        self._num_class = meta["num_class"]
-        self._num_score_cols = meta["num_score_cols"]
-        self._num_terms = meta["num_terms"]
-        if old_box is not None:
-            old_box.close()
+        classes_arr: Optional[np.ndarray] = None
+        if expect_classifier:
+            n_cls = 2 if meta["objective"] == _OBJ_BINARY else meta["num_class"]
+            classes_arr = _decode_classes_from_native(cls_type, clabels_raw, n_cls)
+            classes_arr.setflags(write=False)
+        return _FittedEBMState(
+            box=box,
+            objective=meta["objective"],
+            num_features=meta["num_features"],
+            num_class=meta["num_class"],
+            num_score_cols=meta["num_score_cols"],
+            num_terms=meta["num_terms"],
+            feature_names=fnames,
+            classes=classes_arr,
+        )
 
     @classmethod
     def load_model(cls, filename: Union[str, Path], device: str = "auto", gpu_device_id: int = 0) -> Any:
-        """Load a fitted EBM model from a binary file."""
+        """Load a fitted EBM model (restoring feature names and class labels) from a binary file."""
         _bind_capi()
         path_bytes = _encode_path_checked(filename)
         out_handle = ctypes.c_void_p()
         _safe_call(_LIB.FLC_EBMLoadFromFile(ctypes.c_char_p(path_bytes), ctypes.byref(out_handle)))
         box = _EBMHandleBox(out_handle)
         try:
-            meta = cls._read_metadata(box)
-            expected_objs = (_OBJ_REGRESSION,) if cls is EBMRegressor else (_OBJ_BINARY, _OBJ_MULTICLASS)
-            if meta["objective"] not in expected_objs:
-                raise ValueError(
-                    f"Model file has objective code {meta['objective']}, incompatible with {cls.__name__}."
-                )
+            state = cls._build_state_from_handle(box, expect_classifier=issubclass(cls, EBMClassifier))
             inst = cls(device=device, gpu_device_id=gpu_device_id)
-            inst._box = box
-            inst._objective = meta["objective"]
-            inst._num_features = meta["num_features"]
-            inst._num_class = meta["num_class"]
-            inst._num_score_cols = meta["num_score_cols"]
-            inst._num_terms = meta["num_terms"]
-            inst.feature_names_in_ = [f"feature_{i}" for i in range(meta["num_features"])]
-            if isinstance(inst, EBMClassifier):
-                n_cls = 2 if meta["objective"] == _OBJ_BINARY else meta["num_class"]
-                inst.classes_ = np.arange(n_cls, dtype=np.int64)
+            inst._state = state
             return inst
         except Exception:
             box.close()
             raise
 
     def __getstate__(self) -> Dict[str, Any]:
-        state = {k: v for k, v in self.__dict__.items() if k != "_box"}
-        state["_serialized_model"] = self._serialize_to_bytes() if self._box is not None else None
-        return state
+        state_dict = {k: v for k, v in self.__dict__.items() if k not in ("_state", "_state_lock")}
+        with self._state_lock:
+            cur = self._state
+            if cur is None:
+                state_dict["_serialized_model"] = None
+                return state_dict
+            ctx = cur.box.use()
+            h = ctx.__enter__()
+        try:
+            state_dict["_serialized_model"] = self._serialize_to_bytes_from_handle(h)
+        finally:
+            ctx.__exit__(None, None, None)
+        return state_dict
 
-    def __setstate__(self, state: Dict[str, Any]) -> None:
-        payload = state.pop("_serialized_model", None)
-        self.__dict__.update(state)
-        self._box = None
+    def __setstate__(self, state_dict: Dict[str, Any]) -> None:
+        payload = state_dict.pop("_serialized_model", None)
+        self.__dict__.update(state_dict)
+        self._state_lock = threading.Lock()
+        self._state = None
         if payload is not None:
-            self._restore_from_bytes(payload)
+            _bind_capi()
+            out_handle = ctypes.c_void_p()
+            _safe_call(
+                _LIB.FLC_EBMLoadFromBuffer(
+                    ctypes.c_char_p(payload),
+                    ctypes.c_int64(len(payload)),
+                    ctypes.byref(out_handle),
+                )
+            )
+            box = _EBMHandleBox(out_handle)
+            try:
+                self._state = self._build_state_from_handle(box, expect_classifier=isinstance(self, EBMClassifier))
+            except Exception:
+                box.close()
+                raise
 
 
 class EBMRegressor(_BaseEBM):
@@ -932,12 +1160,14 @@ class EBMRegressor(_BaseEBM):
             objective=_OBJ_REGRESSION,
             num_class=1,
             feature_names=feature_names,
+            classes=None,
         )
         return self
 
     def predict(self, X: Any, device: Optional[str] = None) -> np.ndarray:
         """Predict continuous target values."""
-        return self._predict_native(X, raw_score=True, device=device)[:, 0]
+        _, preds = self._predict_native(X, raw_score=True, device=device)
+        return preds[:, 0]
 
     def score(self, X: Any, y: Any, sample_weight: Optional[Any] = None) -> float:
         """Compute coefficient of determination (R^2)."""
@@ -957,9 +1187,13 @@ class EBMRegressor(_BaseEBM):
 class EBMClassifier(_BaseEBM):
     """Glass-box Explainable Boosting Machine (EBM / GA2M) Classifier (binary & multiclass) on CPU and CUDA."""
 
-    def __init__(self, **kwargs: Any) -> None:
-        super().__init__(**kwargs)
-        self.classes_: Optional[np.ndarray] = None
+    @property
+    def classes_(self) -> np.ndarray:
+        """Class labels discovered during fit."""
+        cls = self._get_state_snapshot().classes
+        if cls is None:
+            raise RuntimeError("EBMClassifier classes_ not initialized.")
+        return cls.copy()
 
     def fit(
         self,
@@ -970,10 +1204,18 @@ class EBMClassifier(_BaseEBM):
     ) -> "EBMClassifier":
         """Fit an EBMClassifier model (binary or multiclass)."""
         y_raw = _to_host_array(y)
+        if np.iscomplexobj(y_raw):
+            raise TypeError(f"EBMClassifier does not support complex label dtype {y_raw.dtype}.")
         if y_raw.ndim != 1:
             raise ValueError(f"y must be 1-D, got shape {y_raw.shape}")
         if y_raw.size == 0:
             raise ValueError("y must be non-empty.")
+        if np.issubdtype(y_raw.dtype, np.floating) and not np.all(np.isfinite(y_raw)):
+            raise ValueError("EBMClassifier labels must not contain NaN or infinite values.")
+        if y_raw.dtype == object:
+            for val in y_raw:
+                if val is None or (isinstance(val, (float, np.floating)) and not np.isfinite(val)):
+                    raise ValueError("EBMClassifier object labels must not contain None/NaN/Inf.")
         classes, inv = np.unique(y_raw, return_inverse=True)
         if classes.size < 2:
             raise ValueError(f"EBMClassifier requires at least 2 classes, got {classes.size}.")
@@ -990,31 +1232,34 @@ class EBMClassifier(_BaseEBM):
             objective=obj,
             num_class=num_class,
             feature_names=feature_names,
+            classes=classes,
         )
-        self.classes_ = classes
         return self
 
     def decision_function(self, X: Any, device: Optional[str] = None) -> np.ndarray:
         """Compute raw additive log-odds / class margins."""
-        raw = self._predict_native(X, raw_score=True, device=device)
-        return raw[:, 0] if self._objective == _OBJ_BINARY else raw
+        state, raw = self._predict_native(X, raw_score=True, device=device)
+        return raw[:, 0] if state.objective == _OBJ_BINARY else raw
 
     def predict_proba(self, X: Any, device: Optional[str] = None) -> np.ndarray:
         """Predict class probabilities."""
-        probs = self._predict_native(X, raw_score=False, device=device)
-        if self._objective == _OBJ_BINARY:
+        state, probs = self._predict_native(X, raw_score=False, device=device)
+        if state.objective == _OBJ_BINARY:
             p1 = probs[:, 0]
             return np.column_stack([1.0 - p1, p1])
         return probs
 
     def predict(self, X: Any, device: Optional[str] = None) -> np.ndarray:
-        """Predict class labels."""
-        self._require_fitted()
-        if self.classes_ is None:
+        """Predict class labels using the exact class snapshot matching the predicted handle."""
+        state, probs = self._predict_native(X, raw_score=False, device=device)
+        if state.classes is None:
             raise RuntimeError("EBMClassifier classes_ not initialized.")
-        probs = self.predict_proba(X, device=device)
-        idx = np.argmax(probs, axis=1)
-        return self.classes_[idx]
+        if state.objective == _OBJ_BINARY:
+            p1 = probs[:, 0]
+            idx = (p1 >= 0.5).astype(np.int64)
+        else:
+            idx = np.argmax(probs, axis=1)
+        return state.classes[idx]
 
     def score(self, X: Any, y: Any, sample_weight: Optional[Any] = None) -> float:
         """Compute classification accuracy."""

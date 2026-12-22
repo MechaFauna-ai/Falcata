@@ -114,6 +114,8 @@
 %ignore FLC_EBMSaveToBuffer;
 %ignore FLC_EBMLoadFromFile;
 %ignore FLC_EBMLoadFromBuffer;
+%ignore FLC_EBMSetMetadataStrings;
+%ignore FLC_EBMGetMetadataStrings;
 %{
 /* Includes the header in the wrapper code */
 #include "../include/Falcata/export.h"
