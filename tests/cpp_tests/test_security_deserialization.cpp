@@ -10,6 +10,8 @@
 #include <string>
 #include <vector>
 
+#include "../../src/boosting/falb.h"
+
 namespace {
 
 template <typename T>
@@ -118,4 +120,53 @@ TEST(SecurityDeserialization, RejectsObliqueDecisionBitWithZeroNumOblique985) {
   EXPECT_NE(0, FLC_BoosterLoadModelFromString(model.c_str(), &n_iter, &b));
   EXPECT_EQ(nullptr, b);
   EXPECT_NE(std::string(FLC_GetLastError()).find("oblique decision bit"), std::string::npos) << FLC_GetLastError();
+}
+
+TEST(SecurityDeserialization, RejectsObliqueBitWithoutPayloadAfterFalbLoad) {
+  const std::string model =
+      "tree\nversion=v4\nnum_class=1\nnum_tree_per_iteration=1\nlabel_index=0\n"
+      "max_feature_idx=0\nobjective=regression\nfeature_names=f0\nfeature_"
+      "infos=[0:1]\n"
+      "Tree=0\nnum_leaves=2\nnum_cat=0\nsplit_feature=0\nsplit_gain="
+      "1\nthreshold=0.5\n"
+      "decision_type=0\nleft_child=-1\nright_child=-2\nleaf_value=0.1 0.2\n"
+      "leaf_weight=1 1\nleaf_count=1 "
+      "1\ninternal_value=0.15\ninternal_weight=2\n"
+      "internal_count=2\nis_linear=0\nshrinkage=1\n\nend of trees\n";
+  BoosterHandle source = nullptr;
+  int source_iters = 0;
+  ASSERT_EQ(
+      0, FLC_BoosterLoadModelFromString(model.c_str(), &source_iters, &source))
+      << FLC_GetLastError();
+  int64_t binary_len = 0;
+  char *binary = nullptr;
+  ASSERT_EQ(0, FLC_BoosterSaveModelToBinaryOwned(source, 0, -1, 0, 0, 0, 0, 0,
+                                                 &binary_len, &binary))
+      << FLC_GetLastError();
+  FLC_BoosterFree(source);
+
+  uint32_t num_sections = 0;
+  std::memcpy(&num_sections, binary + 24, sizeof(num_sections));
+  bool changed = false;
+  for (uint32_t i = 0; i < num_sections; ++i) {
+    Falcata::FALB::SectionEntry entry{};
+    std::memcpy(&entry, binary + 32 + i * sizeof(entry), sizeof(entry));
+    if (entry.id == Falcata::FALB::kSecDecisionType) {
+      ASSERT_EQ(entry.codec, Falcata::FALB::kCodecRaw);
+      binary[entry.offset] |=
+          16;  // kObliqueMask, with no oblique sections or count
+      changed = true;
+      break;
+    }
+  }
+  ASSERT_TRUE(changed);
+  BoosterHandle loaded = nullptr;
+  int loaded_iters = 0;
+  EXPECT_NE(0, FLC_BoosterCreateFromBinary(binary, binary_len, &loaded_iters,
+                                           &loaded));
+  EXPECT_EQ(nullptr, loaded);
+  EXPECT_NE(std::string(FLC_GetLastError()).find("oblique decision bit"),
+            std::string::npos)
+      << FLC_GetLastError();
+  FLC_FreeOwnedBuffer(binary);
 }
