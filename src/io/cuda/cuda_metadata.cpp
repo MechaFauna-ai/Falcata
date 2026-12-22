@@ -52,7 +52,8 @@ void CUDAMetadata::Init(const std::vector<label_t>& label,
                         const std::vector<label_t>& query_weights,
                         const std::vector<double>& /*init_score*/,
                         const std::vector<data_size_t>& positions,
-                        const std::vector<label_t>& label_upper_bound) {
+                        const std::vector<label_t>& label_upper_bound,
+                        const std::vector<data_size_t>& eras) {
   ScopedCUDAMetadataDevice guard(gpu_device_id_);
   if (label.size() == 0) {
     cuda_label_.Clear();
@@ -78,6 +79,11 @@ void CUDAMetadata::Init(const std::vector<label_t>& label,
     cuda_positions_.Clear();
   } else {
     cuda_positions_.InitFromHostVector(positions);
+  }
+  if (eras.size() == 0) {
+    cuda_eras_.Clear();
+  } else {
+    cuda_eras_.InitFromHostVector(eras);
   }
   cuda_query_weights_.Set(query_weights.data(), query_weights.size(), gpu_device_id_);
   SynchronizeCUDADevice(__FILE__, __LINE__);
@@ -126,6 +132,15 @@ void CUDAMetadata::SetPosition(const data_size_t* positions, data_size_t len) {
     return;
   }
   cuda_positions_.InitFromHostMemory(positions, static_cast<size_t>(len));
+}
+
+void CUDAMetadata::SetEra(const data_size_t* eras, data_size_t len) {
+  ScopedCUDAMetadataDevice guard(gpu_device_id_);
+  if (eras == nullptr || len == 0) {
+    cuda_eras_.Clear();
+    return;
+  }
+  cuda_eras_.InitFromHostMemory(eras, static_cast<size_t>(len));
 }
 
 void CUDAMetadata::SetInitScore(const double* /*init_score*/, data_size_t /*len*/) {}

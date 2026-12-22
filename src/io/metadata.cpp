@@ -7,6 +7,7 @@
 #include <Falcata/utils/bounded_reader.h>
 #include <Falcata/utils/common.h>
 
+#include <algorithm>
 #include <cinttypes>
 #include <cstdint>
 #include <limits>
@@ -26,11 +27,12 @@ namespace Falcata {
 namespace {
 
 // Little-endian magic tag identifying the optional trailing binary metadata extension
-// (bit 0 = label_upper_bound, bit 1 = positions + position_ids).
+// (bit 0 = label_upper_bound, bit 1 = positions + position_ids, bit 2 = eras + num_eras).
 constexpr uint64_t kMetadataExtMagic = 0x464C434D45544131ULL;
 constexpr uint32_t kMetadataExtFlagUpperBound = 1u;
 constexpr uint32_t kMetadataExtFlagPositions = 2u;
-constexpr uint32_t kMetadataExtKnownFlags = kMetadataExtFlagUpperBound | kMetadataExtFlagPositions;
+constexpr uint32_t kMetadataExtFlagEras = 4u;
+constexpr uint32_t kMetadataExtKnownFlags = kMetadataExtFlagUpperBound | kMetadataExtFlagPositions | kMetadataExtFlagEras;
 
 size_t CheckedAddSize(size_t a, size_t b, const char* what) {
   if (b > std::numeric_limits<size_t>::max() - a) {
@@ -50,13 +52,15 @@ size_t ComputeMetadataExtensionBytes(data_size_t num_data,
                                      const std::vector<label_t>& label_upper_bound,
                                      const std::vector<data_size_t>& positions,
                                      const std::vector<std::string>& position_ids,
+                                     const std::vector<data_size_t>& eras,
                                      size_t* out_total_str_bytes) {
   const bool has_upper = !label_upper_bound.empty();
   const bool has_pos = !positions.empty();
+  const bool has_eras = !eras.empty();
   if (out_total_str_bytes != nullptr) {
     *out_total_str_bytes = 0;
   }
-  if (!has_upper && !has_pos) {
+  if (!has_upper && !has_pos && !has_eras) {
     return 0;
   }
   size_t ext = VirtualFileWriter::AlignedSize(sizeof(uint64_t));
@@ -102,6 +106,17 @@ size_t ComputeMetadataExtensionBytes(data_size_t num_data,
         ext,
         VirtualFileWriter::AlignedSize(CheckedMulSize(sizeof(data_size_t), static_cast<size_t>(num_data), "positions")),
         "positions");
+  }
+  if (has_eras) {
+    if (static_cast<data_size_t>(eras.size()) != num_data) {
+      Log::Fatal("Cannot save binary dataset: eras length (%zu) != num_data (%d)",
+                 eras.size(), num_data);
+    }
+    ext = CheckedAddSize(ext, VirtualFileWriter::AlignedSize(sizeof(int32_t)), "num_eras");
+    ext = CheckedAddSize(
+        ext,
+        VirtualFileWriter::AlignedSize(CheckedMulSize(sizeof(data_size_t), static_cast<size_t>(num_data), "eras")),
+        "eras");
   }
   return ext;
 }
@@ -304,6 +319,18 @@ void Metadata::Init(const Metadata& fullset, const data_size_t* used_indices, da
     position_ids_.clear();
     num_positions_ = 0;
   }
+  if (!fullset.eras_.empty()) {
+    // Remap subset eras into dense sorted order [0, num_eras_) so buckets reflect only eras present in the subset.
+    std::vector<data_size_t> subset_raw(static_cast<size_t>(num_used_indices));
+#pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(static, 512) if (num_used_indices >= 1024)
+    for (data_size_t i = 0; i < num_used_indices; ++i) {
+      subset_raw[static_cast<size_t>(i)] = fullset.eras_[used_indices[i]];
+    }
+    SetEra(subset_raw.data(), num_used_indices);
+  } else {
+    eras_.clear();
+    num_eras_ = 0;
+  }
 }
 
 void Metadata::PartitionLabel(const std::vector<data_size_t>& used_indices) {
@@ -336,6 +363,14 @@ void Metadata::PartitionLabel(const std::vector<data_size_t>& used_indices) {
       positions_[i] = old_positions[used_indices[i]];
     }
     old_positions.clear();
+  }
+  if (!eras_.empty()) {
+    std::vector<data_size_t> subset_raw(static_cast<size_t>(num_data_));
+#pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(static, 512) if (num_data_ >= 1024)
+    for (data_size_t i = 0; i < num_data_; ++i) {
+      subset_raw[static_cast<size_t>(i)] = eras_[used_indices[i]];
+    }
+    SetEra(subset_raw.data(), num_data_);
   }
 }
 
@@ -903,6 +938,39 @@ void Metadata::SetPosition(const data_size_t* positions, data_size_t len) {
 #endif  // USE_CUDA
 }
 
+void Metadata::SetEra(const data_size_t* eras, data_size_t len) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  ++era_version_;
+  if (eras == nullptr || len == 0) {
+    eras_.clear();
+    num_eras_ = 0;
+#ifdef USE_CUDA
+    if (cuda_metadata_ != nullptr) {
+      cuda_metadata_->SetEra(nullptr, 0);
+    }
+#endif  // USE_CUDA
+    return;
+  }
+  if (num_data_ != len) {
+    Log::Fatal("Era size (%i) doesn't match data size (%i)", len, num_data_);
+  }
+  std::vector<data_size_t> unique_eras(eras, eras + len);
+  std::sort(unique_eras.begin(), unique_eras.end());
+  unique_eras.erase(std::unique(unique_eras.begin(), unique_eras.end()), unique_eras.end());
+  num_eras_ = static_cast<int32_t>(unique_eras.size());
+  eras_.resize(static_cast<size_t>(num_data_));
+#pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(static, 512) if (num_data_ >= 1024)
+  for (data_size_t i = 0; i < num_data_; ++i) {
+    const auto it = std::lower_bound(unique_eras.begin(), unique_eras.end(), eras[i]);
+    eras_[static_cast<size_t>(i)] = static_cast<data_size_t>(it - unique_eras.begin());
+  }
+#ifdef USE_CUDA
+  if (cuda_metadata_ != nullptr) {
+    cuda_metadata_->SetEra(eras_.data(), num_data_);
+  }
+#endif  // USE_CUDA
+}
+
 void Metadata::InsertQueries(const data_size_t* queries, data_size_t start_index, data_size_t len) {
   if (!queries) {
     Log::Fatal("Passed null queries");
@@ -1105,7 +1173,8 @@ void Metadata::FinishLoad() {
 #ifdef USE_CUDA
 void Metadata::CreateCUDAMetadata(const int gpu_device_id) {
   cuda_metadata_.reset(new CUDAMetadata(gpu_device_id));
-  cuda_metadata_->Init(label_, weights_, query_boundaries_, query_weights_, init_score_, positions_, label_upper_bound_);
+  cuda_metadata_->Init(label_, weights_, query_boundaries_, query_weights_, init_score_,
+                       positions_, label_upper_bound_, eras_);
 }
 #endif  // USE_CUDA
 
@@ -1156,6 +1225,8 @@ void Metadata::LoadFromMemory(const void* memory, size_t memory_size) {
   position_ids_.clear();
   num_positions_ = 0;
   position_load_from_file_ = false;
+  eras_.clear();
+  num_eras_ = 0;
   if (reader.Remaining() > 0) {
     const uint64_t magic = reader.ReadAligned<uint64_t>();
     if (magic != kMetadataExtMagic) {
@@ -1220,6 +1291,25 @@ void Metadata::LoadFromMemory(const void* memory, size_t memory_size) {
       }
       position_load_from_file_ = true;
     }
+    if ((flags & kMetadataExtFlagEras) != 0u) {
+      const int32_t loaded_num_eras = reader.ReadAligned<int32_t>();
+      if (loaded_num_eras < 0 || (num_data_ > 0 && loaded_num_eras == 0)) {
+        Log::Fatal("Binary dataset metadata is corrupt: invalid num_eras=%d", loaded_num_eras);
+      }
+      const char* era_ptr = reader.TakeArray(static_cast<size_t>(num_data_), sizeof(data_size_t), true);
+      eras_.resize(static_cast<size_t>(num_data_));
+      num_eras_ = loaded_num_eras;
+      if (num_data_ > 0) {
+        std::memcpy(eras_.data(), era_ptr, sizeof(data_size_t) * static_cast<size_t>(num_data_));
+      }
+      for (data_size_t i = 0; i < num_data_; ++i) {
+        if (eras_[static_cast<size_t>(i)] < 0 || eras_[static_cast<size_t>(i)] >= num_eras_) {
+          Log::Fatal("Binary dataset metadata is corrupt: era index %d out of [0, %d)",
+                     eras_[static_cast<size_t>(i)], num_eras_);
+        }
+      }
+      ++era_version_;
+    }
     if (reader.Remaining() != 0) {
       Log::Fatal("Binary dataset metadata is corrupt: %zu unexpected trailing bytes after extension",
                  reader.Remaining());
@@ -1241,12 +1331,14 @@ void Metadata::SaveBinaryToFile(BinaryWriter* writer) const {
   }
   const bool has_upper = !label_upper_bound_.empty();
   const bool has_pos = !positions_.empty();
-  if (has_upper || has_pos) {
+  const bool has_eras = !eras_.empty();
+  if (has_upper || has_pos || has_eras) {
     size_t total_str_bytes = 0;
     (void)ComputeMetadataExtensionBytes(
-        num_data_, label_upper_bound_, positions_, position_ids_, &total_str_bytes);
+        num_data_, label_upper_bound_, positions_, position_ids_, eras_, &total_str_bytes);
     const uint32_t flags = (has_upper ? kMetadataExtFlagUpperBound : 0u) |
-                           (has_pos ? kMetadataExtFlagPositions : 0u);
+                           (has_pos ? kMetadataExtFlagPositions : 0u) |
+                           (has_eras ? kMetadataExtFlagEras : 0u);
     writer->AlignedWrite(&kMetadataExtMagic, sizeof(kMetadataExtMagic));
     writer->AlignedWrite(&flags, sizeof(flags));
     if (has_upper) {
@@ -1267,6 +1359,10 @@ void Metadata::SaveBinaryToFile(BinaryWriter* writer) const {
       }
       writer->AlignedWrite(concat.data(), total_str_bytes);
       writer->AlignedWrite(positions_.data(), sizeof(data_size_t) * num_data_);
+    }
+    if (has_eras) {
+      writer->AlignedWrite(&num_eras_, sizeof(num_eras_));
+      writer->AlignedWrite(eras_.data(), sizeof(data_size_t) * num_data_);
     }
   }
   if (num_init_score_ > 0) {
@@ -1289,7 +1385,7 @@ size_t Metadata::SizesInByte() const {
   }
   size = CheckedAddSize(
       size,
-      ComputeMetadataExtensionBytes(num_data_, label_upper_bound_, positions_, position_ids_, nullptr),
+      ComputeMetadataExtensionBytes(num_data_, label_upper_bound_, positions_, position_ids_, eras_, nullptr),
       "metadata extension");
   return size;
 }

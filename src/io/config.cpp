@@ -843,6 +843,89 @@ void Config::CheckParamConflict(const std::unordered_map<std::string, std::strin
     }
   }
 
+  // Normalize and validate era_split_mode (none | mean | boltzmann | directional | directional_gain).
+  {
+    std::string esm = era_split_mode;
+    std::transform(esm.begin(), esm.end(), esm.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    if (esm == "none" || esm == "off" || esm == "false") {
+      era_split_mode = "none";
+    } else if (esm == "mean" || esm == "era_mean") {
+      era_split_mode = "mean";
+    } else if (esm == "boltzmann" || esm == "softmin" || esm == "soft_min") {
+      era_split_mode = "boltzmann";
+    } else if (esm == "directional" || esm == "dir") {
+      era_split_mode = "directional";
+    } else if (esm == "directional_gain" || esm == "dir_gain" || esm == "hybrid") {
+      era_split_mode = "directional_gain";
+    } else {
+      Log::Fatal("Unknown era_split_mode=%s (expected \"none\", \"mean\", \"boltzmann\", "
+                 "\"directional\", or \"directional_gain\").",
+                 era_split_mode.c_str());
+    }
+    if (!std::isfinite(era_split_beta)) {
+      Log::Fatal("era_split_beta must be finite (got %g).", era_split_beta);
+    }
+    if (!std::isfinite(era_split_directional_power) || era_split_directional_power < 0.0) {
+      Log::Fatal("era_split_directional_power must be finite and >= 0 (got %g).",
+                 era_split_directional_power);
+    }
+  }
+  if (era_split_mode != std::string("none")) {
+    if (tree_growth == std::string("oblivious")) {
+      Log::Fatal("era_split_mode=%s does not support tree_growth=oblivious.", era_split_mode.c_str());
+    }
+    if (split_axis == std::string("sparse_oblique")) {
+      Log::Fatal("era_split_mode=%s does not support split_axis=sparse_oblique.", era_split_mode.c_str());
+    }
+    if (tree_mode == std::string("vector_leaf")) {
+      Log::Fatal("era_split_mode=%s does not support tree_mode=vector_leaf.", era_split_mode.c_str());
+    }
+    if (linear_tree) {
+      Log::Fatal("era_split_mode=%s does not support linear_tree=true.", era_split_mode.c_str());
+    }
+    if (!forcedsplits_filename.empty()) {
+      Log::Fatal("era_split_mode=%s does not support forcedsplits_filename.", era_split_mode.c_str());
+    }
+    if (!interaction_constraints.empty()) {
+      Log::Fatal("era_split_mode=%s does not support interaction_constraints.", era_split_mode.c_str());
+    }
+    if (num_gpu > 1 || num_machines > 1) {
+      Log::Fatal("era_split_mode=%s currently requires single-machine single-GPU or CPU training.",
+                 era_split_mode.c_str());
+    }
+    if (missing_value_policy != std::string("default_direction")) {
+      Log::Fatal("era_split_mode=%s only supports missing_value_policy=default_direction (got %s).",
+                 era_split_mode.c_str(), missing_value_policy.c_str());
+    }
+    if (!feature_contri.empty()) {
+      Log::Fatal("era_split_mode=%s does not support feature_contri.", era_split_mode.c_str());
+    }
+    if (cegb_penalty_split > 0.0 ||
+        !cegb_penalty_feature_coupled.empty() || !cegb_penalty_feature_lazy.empty() ||
+        std::fabs(cegb_tradeoff - 1.0) > kEpsilon) {
+      Log::Fatal("era_split_mode=%s does not support CEGB feature penalties or cegb_tradeoff != 1.0.",
+                 era_split_mode.c_str());
+    }
+    if (extra_trees) {
+      Log::Fatal("era_split_mode=%s does not support extra_trees=true yet.", era_split_mode.c_str());
+    }
+    if (!monotone_constraints.empty()) {
+      if (monotone_constraints_method != std::string("basic")) {
+        Log::Fatal("era_split_mode=%s only supports monotone_constraints_method=basic (got %s).",
+                   era_split_mode.c_str(), monotone_constraints_method.c_str());
+      }
+      if (monotone_penalty > 0.0) {
+        Log::Fatal("era_split_mode=%s does not support monotone_penalty > 0 (got %g).",
+                   era_split_mode.c_str(), monotone_penalty);
+      }
+    }
+    if (era_split_buckets > 0 && era_split_buckets < era_split_min_eras) {
+      Log::Fatal("era_split_buckets (%d) cannot be smaller than era_split_min_eras (%d).",
+                 era_split_buckets, era_split_min_eras);
+    }
+  }
+
   // Normalize and validate split_axis (axis_aligned | sparse_oblique).
   {
     std::string sa = split_axis;
@@ -884,6 +967,9 @@ void Config::CheckParamConflict(const std::unordered_map<std::string, std::strin
     }
   }
   if (split_axis == std::string("sparse_oblique")) {
+    if (era_split_mode != std::string("none")) {
+      Log::Fatal("split_axis=sparse_oblique does not support era_split_mode=%s.", era_split_mode.c_str());
+    }
     if (linear_tree) {
       Log::Fatal("split_axis=sparse_oblique does not support linear_tree=true.");
     }
@@ -1085,6 +1171,22 @@ void Config::CheckParamConflict(const std::unordered_map<std::string, std::strin
       Log::Fatal("tree_growth=oblivious with device_type=cuda and deterministic=true requires quantized gradients "
                  "(omit quant_mode or set quant_mode=fixedpoint; explicit quant_mode=none uses non-deterministic "
                  "floating-point atomics).");
+    }
+    if (era_split_mode != std::string("none")) {
+      if (deterministic) {
+        Log::Fatal("era_split_mode=%s with device_type=cuda does not support deterministic=true "
+                   "(GPU per-era histograms use FP64 floating-point atomics).",
+                   era_split_mode.c_str());
+      }
+      if (use_quantized_grad || quant_mode != std::string("none")) {
+        if (quant_mode_chosen_by_user) {
+          Log::Fatal("era_split_mode=%s with device_type=cuda does not support quantized gradient training "
+                     "(quant_mode=%s). Set quant_mode=none.",
+                     era_split_mode.c_str(), quant_mode.c_str());
+        }
+        quant_mode = std::string("none");
+        use_quantized_grad = false;
+      }
     }
     if (num_gpu > 1 && !cegb_penalty_feature_lazy.empty()) {
       Log::Fatal("cegb_penalty_feature_lazy is not supported with multi-GPU training (num_gpu > 1).");

@@ -1,0 +1,103 @@
+/*!
+ * Copyright (c) 2026 The Falcata developers. All rights reserved.
+ * Licensed under the MIT License. See LICENSE file in the project root for
+ * license information.
+ */
+#ifndef FALCATA_SRC_TREELEARNER_CUDA_CUDA_ERA_TREE_HPP_
+#define FALCATA_SRC_TREELEARNER_CUDA_CUDA_ERA_TREE_HPP_
+
+#ifdef USE_CUDA
+
+#include <Falcata/config.h>
+#include <Falcata/dataset.h>
+#include <Falcata/era_split_math.h>
+
+#include <cstdint>
+#include <vector>
+
+#include "Falcata/cuda/cuda_column_data.hpp"
+#include "Falcata/cuda/cuda_tree.hpp"
+#include "Falcata/cuda/cuda_utils.hu"
+#include "../col_sampler.hpp"
+
+namespace Falcata {
+
+struct EraFeatureDesc {
+  uint64_t col_ptr_addr = 0;
+  int col_stride = 0;
+  uint8_t bit_type = 8;
+  uint8_t col_shift = 0;
+  uint8_t missing_type = 0;  // 0: None, 1: Zero, 2: NaN
+  int8_t monotone = 0;       // -1, 0, +1
+  uint32_t min_bin = 0;
+  uint32_t max_bin = 0;
+  uint32_t delta = 0;
+  uint32_t most_freq_bin = 0;
+  uint32_t missing_bin = 0;  // Zero bin when missing_type==1, num_bin-1 when missing_type==2
+  int num_bin = 0;
+  int inner_feature = 0;
+  int real_feature = 0;
+  int hist_bin_offset = 0;
+};
+
+/*!
+ * \brief Self-contained GPU trainer for Era Splitting and Directional Era Splitting
+ *        (DeLise, arXiv:2309.14496). Builds per-era histograms with zero E-fold atomic
+ *        amplification (each row updates only its own era bucket), uses histogram
+ *        subtraction for larger children, evaluates Boltzmann soft-min / directional
+ *        agreement / mean-of-eras split criteria in registers across eras, and emits
+ *        a standard CUDATree via RebuildFromHostSplits().
+ */
+class CUDAEraTreeTrainer {
+ public:
+  CUDAEraTreeTrainer() = default;
+  ~CUDAEraTreeTrainer() = default;
+
+  void Train(const Dataset* train_data,
+             const CUDAColumnData* column_data,
+             const Config* config,
+             ColSampler* col_sampler,
+             const score_t* gradients,
+             const score_t* hessians,
+             bool is_constant_hessian,
+             const data_size_t* used_indices,
+             data_size_t num_used_data,
+             CUDATree* tree,
+             int* cuda_data_index_to_leaf_index,
+             data_size_t* out_cuda_data_indices,
+             data_size_t* out_cuda_leaf_starts,
+             data_size_t* out_cuda_leaf_ends,
+             data_size_t* out_cuda_leaf_counts,
+             std::vector<data_size_t>* out_leaf_starts,
+             std::vector<data_size_t>* out_leaf_counts,
+             cudaStream_t stream);
+
+ private:
+  CUDAVector<uint16_t> d_era_bucket_;
+  const Dataset* cached_era_dataset_ = nullptr;
+  const data_size_t* cached_era_ptr_ = nullptr;
+  uint64_t cached_era_version_ = 0;
+  int cached_num_eras_ = 0;
+  int cached_num_buckets_ = 0;
+
+  CUDAVector<data_size_t> d_indices_;
+  CUDAVector<data_size_t> d_indices_tmp_;
+  CUDAVector<uint32_t> d_block_left_counts_;
+  CUDAVector<uint32_t> d_block_left_offsets_;
+  CUDAVector<uint32_t> d_total_left_;
+
+  CUDAVector<EraFeatureDesc> d_feat_descs_;
+  CUDAVector<int> d_eval_feat_slots_;
+  CUDAVector<EraSplitCandidate> d_cand_splits_;
+
+  CUDAVector<double> d_hist_g_;
+  CUDAVector<double> d_hist_h_;
+  CUDAVector<uint32_t> d_hist_c_;
+
+  CUDAVector<double> d_root_gh_;
+};
+
+}  // namespace Falcata
+
+#endif  // USE_CUDA
+#endif  // FALCATA_SRC_TREELEARNER_CUDA_CUDA_ERA_TREE_HPP_

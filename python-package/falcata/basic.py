@@ -932,6 +932,7 @@ _FIELD_TYPE_MAPPER = {
     "init_score": _C_API_DTYPE_FLOAT64,
     "group": _C_API_DTYPE_INT32,
     "position": _C_API_DTYPE_INT32,
+    "era": _C_API_DTYPE_INT32,
 }
 
 """String name to int feature importance type mapper"""
@@ -2660,6 +2661,7 @@ class Dataset:
         free_raw_data: bool = True,
         position: Optional[_FALCATA_PositionType] = None,
         label_upper_bound: Optional[_FALCATA_LabelType] = None,
+        era: Optional[_FALCATA_PositionType] = None,
     ):
         """Initialize Dataset.
 
@@ -2703,6 +2705,10 @@ class Dataset:
             Position of items used in unbiased learning-to-rank task.
         label_upper_bound : list, numpy 1-D array, pandas Series or None, optional (default=None)
             Optional upper label bounds for right-, left-, or interval-censored ``survival_aft`` data.
+        era : list, numpy 1-D array, pandas Series or None, optional (default=None)
+            Optional 1-D integer era/time-period identifiers per row used for era-aware splitting
+            (``era_split_mode="mean" | "boltzmann" | "directional" | "directional_gain"``).
+            Unique integer IDs are remapped in sorted ascending order to dense ``0 .. num_eras - 1``.
         """
         self._handle: Optional[_DatasetHandle] = None
         self.data = data
@@ -2713,6 +2719,8 @@ class Dataset:
         self.position = position
         self.label_upper_bound = label_upper_bound
         self._label_upper_bound_cleared = False
+        self.era = era
+        self._era_cleared = False
         self.init_score = init_score
         self.feature_name: _FALCATA_FeatureNameConfiguration = feature_name
         self.categorical_feature: _FALCATA_CategoricalFeatureConfiguration = categorical_feature
@@ -3021,6 +3029,7 @@ class Dataset:
         params: Optional[Dict[str, Any]],
         position: Optional[_FALCATA_PositionType],
         label_upper_bound: Optional[_FALCATA_LabelType] = None,
+        era: Optional[_FALCATA_PositionType] = None,
     ) -> "Dataset":
         if data is None:
             self._handle = None
@@ -3153,6 +3162,8 @@ class Dataset:
             self.set_position(position)
         if label_upper_bound is not None:
             self.set_label_upper_bound(label_upper_bound)
+        if era is not None:
+            self.set_era(era)
         if isinstance(predictor, _InnerPredictor):
             if self._predictor is None and init_score is not None:
                 _log_warning("The init_score will be overridden by the prediction of init_model.")
@@ -3656,6 +3667,7 @@ class Dataset:
                         group=self.group,
                         position=self.position,
                         label_upper_bound=self.label_upper_bound,
+                        era=self.era,
                         init_score=self.init_score,
                         predictor=self._predictor,
                         feature_name=self.feature_name,
@@ -3696,6 +3708,10 @@ class Dataset:
                         self.set_label_upper_bound(self.label_upper_bound)
                     elif self._label_upper_bound_cleared:
                         self.set_field("label_upper_bound", None)
+                    if self.era is not None:
+                        self.set_era(self.era)
+                    elif self._era_cleared:
+                        self.set_field("era", None)
                     # Weights queued via set_weight() before construction were
                     # silently dropped on the subset path: group and position
                     # are re-applied here but weight never was (the fresh-
@@ -3729,6 +3745,7 @@ class Dataset:
                     params=self.params,
                     position=self.position,
                     label_upper_bound=self.label_upper_bound,
+                    era=self.era,
                 )
             if self.free_raw_data:
                 self.data = None
@@ -3745,6 +3762,7 @@ class Dataset:
         params: Optional[Dict[str, Any]] = None,
         position: Optional[_FALCATA_PositionType] = None,
         label_upper_bound: Optional[_FALCATA_LabelType] = None,
+        era: Optional[_FALCATA_PositionType] = None,
     ) -> "Dataset":
         """Create validation data align with current Dataset.
 
@@ -3771,6 +3789,8 @@ class Dataset:
             Position of items used in unbiased learning-to-rank task.
         label_upper_bound : list, numpy 1-D array, pandas Series or None, optional (default=None)
             Optional upper label bounds for right-, left-, or interval-censored ``survival_aft`` data.
+        era : list, numpy 1-D array, pandas Series or None, optional (default=None)
+            Optional 1-D integer era identifiers per row.
 
         Returns
         -------
@@ -3785,6 +3805,7 @@ class Dataset:
             group=group,
             position=position,
             label_upper_bound=label_upper_bound,
+            era=era,
             init_score=init_score,
             params=params,
             free_raw_data=self.free_raw_data,
@@ -3948,7 +3969,7 @@ class Dataset:
                     "In multiclass classification init_score can also be a list of lists, numpy 2-D array or pandas DataFrame."
                 )
         else:
-            if field_name in {"group", "position"}:
+            if field_name in {"group", "position", "era"}:
                 dtype = np.int32
             else:
                 dtype = np.float32
@@ -4352,6 +4373,49 @@ class Dataset:
         if self.label_upper_bound is None:
             return None
         return np.asarray(self.label_upper_bound, dtype=np.float32)
+
+    def set_era(
+        self,
+        era: Optional[_FALCATA_PositionType],
+    ) -> "Dataset":
+        """Set per-row integer era identifiers (used for era-aware tree splitting).
+
+        Inputs must be 1-D integer values within ``int32`` range (floats and out-of-range
+        64-bit integers raise ``ValueError`` rather than silently truncating or wrapping).
+        Unique IDs are remapped in sorted ascending order to dense ``0 .. num_eras - 1``
+        when the Dataset is constructed.
+        """
+        if era is not None:
+            raw_arr = np.asarray(era)
+            if raw_arr.ndim != 1:
+                raise ValueError(f"era must be 1-D, got shape {raw_arr.shape}")
+            if not np.issubdtype(raw_arr.dtype, np.integer):
+                raise ValueError(f"era must have an integer dtype, got {raw_arr.dtype}")
+            if raw_arr.size > 0:
+                i32 = np.iinfo(np.int32)
+                if int(raw_arr.min()) < i32.min or int(raw_arr.max()) > i32.max:
+                    raise ValueError(
+                        f"era values must fit in int32 [{i32.min}, {i32.max}]; "
+                        f"got [{int(raw_arr.min())}, {int(raw_arr.max())}]"
+                    )
+        self.era = era
+        self._era_cleared = era is None
+        if self._handle is not None:
+            if era is None:
+                self.set_field("era", None)
+            else:
+                arr = _list_to_1d_numpy(data=era, dtype=np.int32, name="era")
+                self.set_field("era", arr)
+                self.era = self.get_field("era")
+        return self
+
+    def get_era(self) -> Optional[np.ndarray]:
+        """Get era identifiers of Dataset (raw input before construct; dense sorted ``0 .. num_eras - 1`` after construct), or None if unset."""
+        if self._handle is not None:
+            self.era = self.get_field("era")
+        if self.era is None:
+            return None
+        return np.asarray(self.era, dtype=np.int32)
 
     def get_feature_name(self) -> List[str]:
         """Get the names of columns (features) in the Dataset.

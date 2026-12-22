@@ -1727,7 +1727,7 @@ bool GBDT::MulticlassConcurrentUsable() const {
     return false;
   }
   if (linear_tree_ || config_->linear_tree || !config_->forcedsplits_filename.empty() ||
-      !forced_splits_json_.is_null()) {
+      !forced_splits_json_.is_null() || config_->era_split_mode != std::string("none")) {
     return false;
   }
   if (data_sample_strategy_ == nullptr || data_sample_strategy_->is_use_subset() ||

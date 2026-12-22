@@ -443,8 +443,10 @@ class BaggingSampleStrategy : public SampleStrategy {
       double average_bag_rate =
           (static_cast<double>(bag_data_cnt_) / num_data_) / config_->bagging_freq;
       is_use_subset_ = false;
-      if (row_mult_active_ || disable_subset_bagging_) {
-        // Keep zero-copy index-based bagging active across ResetConfig (and rotating feature views).
+      if (row_mult_active_ || disable_subset_bagging_ ||
+          config_->era_split_mode != std::string("none")) {
+        // Keep zero-copy index-based bagging active across ResetConfig, rotating feature views,
+        // and era-aware splitting (preserves original dataset era metadata and chronological buckets).
         is_use_subset_ = false;
         if (row_mult_active_) {
           need_re_bagging_ = true;
