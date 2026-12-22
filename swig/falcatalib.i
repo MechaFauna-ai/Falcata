@@ -122,6 +122,7 @@
 %ignore FLC_SurvivalForestPredictCHF;
 %ignore FLC_SurvivalForestPredictSurvival;
 %ignore FLC_SurvivalForestGetInfo;
+%ignore FLC_SurvivalForestGetConfig;
 %ignore FLC_SurvivalForestSetFeatureNames;
 %ignore FLC_SurvivalForestGetFeatureNames;
 %ignore FLC_SurvivalForestSaveToFile;

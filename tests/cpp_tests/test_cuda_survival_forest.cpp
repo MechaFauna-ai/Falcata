@@ -125,13 +125,47 @@ TEST(CUDASurvivalForest, ExactCpuCudaParityAllCriteriaHonestAndWeighted) {
     Falcata::PredictSurvivalForestSurvival(*gpu_m, X_te.data(), 200, 10, 1, 4, surv_gpu.data());
 
     for (int32_t i = 0; i < 200; ++i) {
-      EXPECT_NEAR(r_cpu[static_cast<size_t>(i)], r_gpu[static_cast<size_t>(i)], 1e-4) << "case=" << ci;
+      EXPECT_NEAR(r_cpu[static_cast<size_t>(i)], r_gpu[static_cast<size_t>(i)], 1e-10) << "case=" << ci;
     }
     for (size_t k = 0; k < chf_cpu.size(); ++k) {
-      EXPECT_NEAR(chf_cpu[k], chf_gpu[k], 1e-5) << "case=" << ci;
-      EXPECT_NEAR(surv_cpu[k], surv_gpu[k], 1e-5) << "case=" << ci;
+      EXPECT_NEAR(chf_cpu[k], chf_gpu[k], 1e-10) << "case=" << ci;
+      EXPECT_NEAR(surv_cpu[k], surv_gpu[k], 1e-10) << "case=" << ci;
     }
-    EXPECT_NEAR(cpu_m->oob_c_index, gpu_m->oob_c_index, 1e-6) << "case=" << ci;
+    EXPECT_NEAR(cpu_m->oob_c_index, gpu_m->oob_c_index, 1e-10) << "case=" << ci;
+  }
+}
+
+TEST(CUDASurvivalForest, BoundaryWeightsCompressedGridAndNullSplitsParity) {
+  // Verify CUDA matches CPU identically on boundary weights [1, 2, 2, 1], compressed grids, and exact null.
+  const std::vector<float> X_b = {0.0f, 0.0f, 1.0f, 1.0f};
+  const std::vector<double> t_b = {4.0, 3.0, 2.0, 1.0};
+  const std::vector<uint8_t> e_b = {1u, 1u, 1u, 1u};
+  const std::vector<double> w1 = {1.0, 2.0, 2.0, 1.0};
+
+  for (int32_t crit : {Falcata::kSurvivalCriterionLogRank,
+                       Falcata::kSurvivalCriterionLogRankScore,
+                       Falcata::kSurvivalCriterionBreslow}) {
+    Falcata::SurvivalForestConfig cfg;
+    cfg.num_trees = 1;
+    cfg.bootstrap = 0;
+    cfg.subsample_fraction = 1.0;
+    cfg.min_samples_leaf = 2;
+    cfg.min_events_leaf = 1;
+    cfg.max_time_grid = 2;
+    cfg.criterion = crit;
+
+    cfg.use_cuda = 0;
+    std::unique_ptr<Falcata::SurvivalForestModel> m_cpu;
+    Falcata::FitSurvivalForest(X_b.data(), 4, 1, t_b.data(), e_b.data(), w1.data(), cfg, &m_cpu);
+
+    cfg.use_cuda = 1;
+    std::unique_ptr<Falcata::SurvivalForestModel> m_gpu;
+    Falcata::FitSurvivalForest(X_b.data(), 4, 1, t_b.data(), e_b.data(), w1.data(), cfg, &m_gpu);
+
+    EXPECT_EQ(m_cpu->num_leaves_total, 2) << "criterion=" << crit;
+    EXPECT_EQ(m_gpu->num_leaves_total, 2) << "criterion=" << crit;
+    EXPECT_EQ(m_cpu->leaf_chf, m_gpu->leaf_chf) << "criterion=" << crit;
+    EXPECT_EQ(m_cpu->leaf_surv, m_gpu->leaf_surv) << "criterion=" << crit;
   }
 }
 

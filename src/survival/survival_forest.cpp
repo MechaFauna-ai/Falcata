@@ -8,6 +8,7 @@
 #include <Falcata/utils/openmp_wrapper.h>
 
 #include <algorithm>
+#include <cfloat>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -26,12 +27,32 @@ namespace {
 
 constexpr char kSFMagic[4] = {'F', 'L', 'S', 'F'};
 constexpr uint32_t kSFVersion = 1u;
-constexpr int32_t kMaxSerializedNameLen = 1 << 20;
 
 inline int32_t ResolveNumThreads(int32_t requested) {
   const int32_t max_threads = std::max<int32_t>(1, OMP_NUM_THREADS());
   if (requested <= 0) return max_threads;
   return std::min<int32_t>(requested, max_threads);
+}
+
+// Compute a finite threshold e strictly satisfying a <= e < b (for float32 a < b, possibly +-inf).
+inline float SafeFiniteMidpoint(float a, float b) {
+  if (std::isfinite(a) && std::isfinite(b)) {
+    const double mid = 0.5 * (static_cast<double>(a) + static_cast<double>(b));
+    float e = static_cast<float>(mid);
+    if (!std::isfinite(e) || !(e < b)) e = a;
+    return e;
+  }
+  if (!std::isfinite(a) && std::isfinite(b)) {
+    // a is -inf, b is finite: pick largest finite float strictly less than b (or -FLT_MAX).
+    const float prev = std::nextafter(b, -std::numeric_limits<float>::infinity());
+    return std::isfinite(prev) ? prev : -FLT_MAX;
+  }
+  if (std::isfinite(a) && !std::isfinite(b)) {
+    // a is finite, b is +inf: threshold = a routes finite values <= a left and +inf right.
+    return a;
+  }
+  // a == -inf and b == +inf
+  return 0.0f;
 }
 
 void ValidateSurvivalForestConfig(const SurvivalForestConfig& cfg, int64_t nrow, int32_t ncol) {
@@ -114,35 +135,6 @@ int32_t ResolveMtry(int32_t ncol, double colsample_fraction) {
   return std::max<int32_t>(1, std::min<int32_t>(ncol, m));
 }
 
-// Compute Nelson-Aalen CHF, Kaplan-Meier survival curve, and mortality score from
-// per-grid-bin event counts and at-risk counts.
-void ComputeCurveFromGridCounts(const std::vector<double>& d_bin,
-                                const std::vector<double>& Y_bin,
-                                float* out_chf,
-                                float* out_surv,
-                                double* out_mortality) {
-  const size_t M = d_bin.size();
-  double cum_h = 0.0;
-  double surv = 1.0;
-  double mort = 0.0;
-  for (size_t m = 0; m < M; ++m) {
-    const double Y = Y_bin[m];
-    const double d = d_bin[m];
-    if (Y > SurvivalMath::kEps && d > 0.0) {
-      const double ratio = std::min<double>(1.0, std::max<double>(0.0, d / Y));
-      cum_h += d / Y;
-      surv *= (1.0 - ratio);
-      if (surv < 0.0) surv = 0.0;
-    }
-    const float h_f = static_cast<float>(cum_h);
-    const float s_f = static_cast<float>(surv);
-    out_chf[m] = h_f;
-    out_surv[m] = s_f;
-    mort += static_cast<double>(h_f);
-  }
-  *out_mortality = mort;
-}
-
 // Build globally descending-time-ordered quantized dataset and evaluation time grid.
 void PreprocessSurvivalDataset(const float* data_row_major,
                                int32_t nrow,
@@ -157,10 +149,11 @@ void PreprocessSurvivalDataset(const float* data_row_major,
   out->ncol = ncol;
   out->max_bins = cfg.max_bins;
 
-  // 1. Validate survival times, events, and optional weights; normalize weights to mean 1.
-  double sum_pos_w = 0.0;
+  // 1. Validate survival times, events, and optional weights; normalize weights via max-rescaling
+  // so arbitrary scales (e.g., 1e-300..1e300) never overflow or underflow.
+  double max_w = 0.0;
   int64_t cnt_pos_w = 0;
-  double sum_event_w = 0.0;
+  int64_t cnt_pos_ev = 0;
   bool all_unit = (sample_weight == nullptr);
   for (int32_t i = 0; i < nrow; ++i) {
     const double t = time[i];
@@ -178,19 +171,33 @@ void PreprocessSurvivalDataset(const float* data_row_major,
     }
     if (w > 0.0) {
       if (w != 1.0) all_unit = false;
-      sum_pos_w += w;
+      if (w > max_w) max_w = w;
       ++cnt_pos_w;
-      if (ev != 0u) sum_event_w += w;
+      if (ev != 0u) ++cnt_pos_ev;
     }
   }
   if (cnt_pos_w == 0) {
     Log::Fatal("FitSurvivalForest: at least one row must have positive weight.");
   }
-  if (!(sum_event_w > 0.0)) {
+  if (cnt_pos_ev == 0) {
     Log::Fatal("FitSurvivalForest: at least one positive-weight uncensored event (event == 1) is required.");
   }
+  if (cfg.honest != 0 && cnt_pos_w < 2) {
+    Log::Fatal("FitSurvivalForest: honest mode requires at least 2 positive-weight rows.");
+  }
+
+  double sum_scaled_w = 0.0;
+  if (!all_unit) {
+    for (int32_t i = 0; i < nrow; ++i) {
+      const double w = sample_weight[i];
+      if (w > 0.0) sum_scaled_w += (w / max_w);
+    }
+    if (!std::isfinite(sum_scaled_w) || !(sum_scaled_w > 0.0)) {
+      Log::Fatal("FitSurvivalForest: non-finite normalized weight sum.");
+    }
+  }
   out->is_unweighted = all_unit;
-  const double w_scale = all_unit ? 1.0 : (static_cast<double>(cnt_pos_w) / sum_pos_w);
+  const double norm_factor = all_unit ? 1.0 : (static_cast<double>(cnt_pos_w) / sum_scaled_w);
 
   // 2. Sort rows in descending survival time order (ties broken by event DESC, orig_idx ASC).
   out->desc_to_orig.resize(static_cast<size_t>(nrow));
@@ -203,6 +210,7 @@ void PreprocessSurvivalDataset(const float* data_row_major,
                    });
   out->orig_to_desc.resize(static_cast<size_t>(nrow));
   out->time_group.resize(static_cast<size_t>(nrow));
+  out->desc_time.resize(static_cast<size_t>(nrow));
   out->event.resize(static_cast<size_t>(nrow));
   out->weight.resize(static_cast<size_t>(nrow));
 
@@ -210,6 +218,8 @@ void PreprocessSurvivalDataset(const float* data_row_major,
   double prev_t = std::numeric_limits<double>::quiet_NaN();
   std::vector<double> uniq_event_times;
   uniq_event_times.reserve(static_cast<size_t>(nrow));
+  std::vector<SurvivalRowMult> all_pos_rows;
+  all_pos_rows.reserve(static_cast<size_t>(cnt_pos_w));
 
   for (int32_t d = 0; d < nrow; ++d) {
     const int32_t orig = out->desc_to_orig[static_cast<size_t>(d)];
@@ -220,18 +230,28 @@ void PreprocessSurvivalDataset(const float* data_row_major,
       prev_t = t;
     }
     out->time_group[static_cast<size_t>(d)] = cur_tg;
+    out->desc_time[static_cast<size_t>(d)] = t;
     out->event[static_cast<size_t>(d)] = event[orig];
-    const double raw_w = (sample_weight != nullptr) ? sample_weight[orig] : 1.0;
-    const double nw = (raw_w > 0.0) ? (raw_w * w_scale) : 0.0;
+    double nw = 0.0;
+    if (all_unit) {
+      nw = 1.0;
+    } else {
+      const double raw_w = sample_weight[orig];
+      if (raw_w > 0.0) {
+        nw = (raw_w / max_w) * norm_factor;
+      }
+    }
     out->weight[static_cast<size_t>(d)] = nw;
-    if (nw > 0.0 && event[orig] != 0u) {
-      if (uniq_event_times.empty() || uniq_event_times.back() != t) {
-        uniq_event_times.push_back(t);
+    if (nw > 0.0) {
+      all_pos_rows.push_back({d, 1});
+      if (event[orig] != 0u) {
+        if (uniq_event_times.empty() || uniq_event_times.back() != t) {
+          uniq_event_times.push_back(t);
+        }
       }
     }
   }
   out->num_time_groups = cur_tg + 1;
-  // uniq_event_times is strictly descending -> reverse to strictly ascending.
   std::reverse(uniq_event_times.begin(), uniq_event_times.end());
 
   // 3. Build evaluation time grid (exact unique event times if <= cap, else quantile knots).
@@ -256,42 +276,11 @@ void PreprocessSurvivalDataset(const float* data_row_major,
   out->num_times = static_cast<int32_t>(out->time_grid.size());
   const int32_t M = out->num_times;
 
-  // 4. Map each descending-time row onto evaluation grid bins and compute root fallback curve.
-  out->risk_grid_bin.resize(static_cast<size_t>(nrow), -1);
-  out->event_grid_bin.resize(static_cast<size_t>(nrow), -1);
-  std::vector<double> root_d(static_cast<size_t>(M), 0.0);
-  std::vector<double> root_Y_diff(static_cast<size_t>(M), 0.0);
-  for (int32_t d = 0; d < nrow; ++d) {
-    const int32_t orig = out->desc_to_orig[static_cast<size_t>(d)];
-    const double t = time[orig];
-    // Largest m such that time_grid[m] <= t.
-    auto it_up = std::upper_bound(out->time_grid.begin(), out->time_grid.end(), t);
-    const int32_t rbin = static_cast<int32_t>(it_up - out->time_grid.begin()) - 1;
-    out->risk_grid_bin[static_cast<size_t>(d)] = rbin;
-    int32_t ebin = -1;
-    if (out->event[static_cast<size_t>(d)] != 0u) {
-      auto it_lo = std::lower_bound(out->time_grid.begin(), out->time_grid.end(), t);
-      ebin = (it_lo == out->time_grid.end())
-          ? (M - 1)
-          : static_cast<int32_t>(it_lo - out->time_grid.begin());
-      out->event_grid_bin[static_cast<size_t>(d)] = ebin;
-    }
-    const double w = out->weight[static_cast<size_t>(d)];
-    if (w > 0.0) {
-      if (rbin >= 0) root_Y_diff[static_cast<size_t>(rbin)] += w;
-      if (ebin >= 0) root_d[static_cast<size_t>(ebin)] += w;
-    }
-  }
-  std::vector<double> root_Y(static_cast<size_t>(M), 0.0);
-  double running_Y = 0.0;
-  for (int32_t m = M - 1; m >= 0; --m) {
-    running_Y += root_Y_diff[static_cast<size_t>(m)];
-    root_Y[static_cast<size_t>(m)] = running_Y;
-  }
+  // 4. Compute exact uncoarsened global fallback Nelson-Aalen CHF and Kaplan-Meier curves.
   out->root_chf.resize(static_cast<size_t>(M));
   out->root_surv.resize(static_cast<size_t>(M));
-  ComputeCurveFromGridCounts(root_d, root_Y, out->root_chf.data(), out->root_surv.data(),
-                             &out->root_mortality);
+  ComputeExactSurvivalCurve(*out, all_pos_rows.data(), static_cast<int32_t>(all_pos_rows.size()),
+                            out->root_chf.data(), out->root_surv.data(), &out->root_mortality);
 
   // 5. Quantile-bin each feature column in descending-time row order (skipping zero-weight rows).
   out->feat_bin_counts.resize(static_cast<size_t>(ncol), 1);
@@ -327,10 +316,10 @@ void PreprocessSurvivalDataset(const float* data_row_major,
       if (static_cast<int32_t>(uniq.size()) <= max_bins) {
         edges.reserve(uniq.size() > 0 ? uniq.size() - 1 : 0);
         for (size_t i = 0; i + 1 < uniq.size(); ++i) {
-          const double mid = 0.5 * (static_cast<double>(uniq[i]) + static_cast<double>(uniq[i + 1]));
-          float e = static_cast<float>(mid);
-          if (!(e < uniq[i + 1])) e = uniq[i];
-          if (edges.empty() || e > edges.back()) edges.push_back(e);
+          const float e = SafeFiniteMidpoint(uniq[i], uniq[i + 1]);
+          if (std::isfinite(e) && (edges.empty() || e > edges.back())) {
+            edges.push_back(e);
+          }
         }
       } else {
         edges.reserve(static_cast<size_t>(max_bins - 1));
@@ -340,26 +329,18 @@ void PreprocessSurvivalDataset(const float* data_row_major,
               (static_cast<uint64_t>(b) * static_cast<uint64_t>(nv)) /
               static_cast<uint64_t>(max_bins));
           const float v = vals[std::min<size_t>(pos, nv - 1)];
-          // Place threshold strictly between distinct adjacent values (avoid tied-maximum bin drop).
           auto it_next = std::upper_bound(uniq.begin(), uniq.end(), v);
-          float e = v;
+          float e = 0.0f;
           if (it_next == uniq.end()) {
-            // v equals max distinct value; step back to previous distinct value if available.
             if (uniq.size() >= 2) {
-              const float prev_u = uniq[uniq.size() - 2];
-              const double mid = 0.5 * (static_cast<double>(prev_u) + static_cast<double>(uniq.back()));
-              e = static_cast<float>(mid);
-              if (!(e < uniq.back())) e = prev_u;
+              e = SafeFiniteMidpoint(uniq[uniq.size() - 2], uniq.back());
             } else {
               continue;
             }
           } else {
-            const float next_u = *it_next;
-            const double mid = 0.5 * (static_cast<double>(v) + static_cast<double>(next_u));
-            e = static_cast<float>(mid);
-            if (!(e < next_u)) e = v;
+            e = SafeFiniteMidpoint(v, *it_next);
           }
-          if (edges.empty() || e > edges.back()) {
+          if (std::isfinite(e) && (edges.empty() || e > edges.back())) {
             edges.push_back(e);
           }
         }
@@ -403,11 +384,6 @@ void PreprocessSurvivalDataset(const float* data_row_major,
   }
 }
 
-struct RowMult {
-  int32_t desc_row;
-  int32_t mult;
-};
-
 struct SplitChoice {
   double score = -1.0;
   int32_t feat = -1;
@@ -415,7 +391,6 @@ struct SplitChoice {
   uint8_t def_left = 1u;
 };
 
-// Deterministic per-node feature subsampling matching CUDA identically.
 void SampleNodeFeatures(uint32_t key_lo, uint32_t key_hi,
                         int32_t tree_id, int32_t node_id,
                         int32_t ncol, int32_t mtry,
@@ -442,9 +417,8 @@ void SampleNodeFeatures(uint32_t key_lo, uint32_t key_hi,
   std::sort(out_feats->begin(), out_feats->end());
 }
 
-// Compute exact log-rank or Gehan-Breslow split on CPU in O(n_S + K_S * B).
 void ScoreFeatureExactLogRankCPU(const SurvivalBinnedData& binned,
-                                 const RowMult* rows,
+                                 const SurvivalRowMult* rows,
                                  int32_t n_rows,
                                  int32_t feat,
                                  int32_t criterion,
@@ -462,15 +436,18 @@ void ScoreFeatureExactLogRankCPU(const SurvivalBinnedData& binned,
   double bin_Y[256];
   double bin_d[256];
   double bin_ev_tot[256];
-  double U_dr[256], V_dr[256], U_dl[256], V_dl[256];
+  double U_dr[256], V_dr[256], S_dr[256];
+  double U_dl[256], V_dl[256], S_dl[256];
   for (int32_t b = 0; b < nbins; ++b) {
     bin_Y[b] = 0.0;
     bin_d[b] = 0.0;
     bin_ev_tot[b] = 0.0;
     U_dr[b] = 0.0;
     V_dr[b] = 0.0;
+    S_dr[b] = 0.0;
     U_dl[b] = 0.0;
     V_dl[b] = 0.0;
+    S_dl[b] = 0.0;
   }
 
   double Y_total = 0.0;
@@ -481,7 +458,6 @@ void ScoreFeatureExactLogRankCPU(const SurvivalBinnedData& binned,
   double ev_nan_tot = 0.0;
   bool has_nan = false;
 
-  // Quick check whether this node has any NaNs in feat.
   for (int32_t i = 0; i < n_rows; ++i) {
     if (col[rows[i].desc_row] == kSurvivalMissingBin) {
       has_nan = true;
@@ -504,11 +480,16 @@ void ScoreFeatureExactLogRankCPU(const SurvivalBinnedData& binned,
         pref_Y += bin_Y[b];
         pref_d += bin_d[b];
         const double p = pref_Y * inv_Y;
-        U_dr[b] += tw * (pref_d - p * d_cur);
+        const double exp_d = p * d_cur;
+        U_dr[b] += tw * (pref_d - exp_d);
+        S_dr[b] += tw * (pref_d + exp_d);
         V_dr[b] += tw2 * p * (1.0 - p) * fpc * d_cur;
         if (has_nan) {
           const double p_l = (pref_Y + Y_nan) * inv_Y;
-          U_dl[b] += tw * ((pref_d + d_nan_cur) - p_l * d_cur);
+          const double d_l = pref_d + d_nan_cur;
+          const double exp_dl = p_l * d_cur;
+          U_dl[b] += tw * (d_l - exp_dl);
+          S_dl[b] += tw * (d_l + exp_dl);
           V_dl[b] += tw2 * p_l * (1.0 - p_l) * fpc * d_cur;
         }
       }
@@ -554,14 +535,13 @@ void ScoreFeatureExactLogRankCPU(const SurvivalBinnedData& binned,
   for (int32_t b = 0; b < n_splits; ++b) {
     pref_w += bin_Y[b];
     pref_ev += bin_ev_tot[b];
-    // default_right (NaN goes right)
     {
       const double w_l = pref_w;
       const double w_r = node_w_total - w_l;
       const double e_l = pref_ev;
       const double e_r = node_ev_total - e_l;
       const double sc = SurvivalMath::FinalizeLogRankScore(
-          U_dr[b], V_dr[b], w_l, w_r, e_l, e_r, min_samples_leaf, min_events_leaf);
+          U_dr[b], V_dr[b], S_dr[b], w_l, w_r, e_l, e_r, min_samples_leaf, min_events_leaf);
       const uint8_t dl = has_nan ? 0u : 1u;
       if (SurvivalMath::IsBetterSplit(sc, feat, b, dl,
                                       best->score, best->feat, best->bin, best->def_left)) {
@@ -577,7 +557,7 @@ void ScoreFeatureExactLogRankCPU(const SurvivalBinnedData& binned,
       const double e_l = pref_ev + ev_nan_tot;
       const double e_r = node_ev_total - e_l;
       const double sc = SurvivalMath::FinalizeLogRankScore(
-          U_dl[b], V_dl[b], w_l, w_r, e_l, e_r, min_samples_leaf, min_events_leaf);
+          U_dl[b], V_dl[b], S_dl[b], w_l, w_r, e_l, e_r, min_samples_leaf, min_events_leaf);
       if (SurvivalMath::IsBetterSplit(sc, feat, b, 1u,
                                       best->score, best->feat, best->bin, best->def_left)) {
         best->score = sc;
@@ -589,16 +569,20 @@ void ScoreFeatureExactLogRankCPU(const SurvivalBinnedData& binned,
   }
 }
 
-// Compute per-row Martingale residuals m_i = E_i - H_S(T_i) and weighted variance for logrank_score.
-double ComputeNodeMartingaleResidualsCPU(const SurvivalBinnedData& binned,
-                                         const RowMult* rows,
-                                         int32_t n_rows,
-                                         double node_w_total,
-                                         std::vector<double>* out_m) {
+// Compute explicitly centered Martingale residuals m_i = (E_i - H_S(T_i)) - m_bar,
+// unbiased finite-sample permutation variance S^2_m, and sum_i w_i |m_i|.
+void ComputeNodeMartingaleResidualsCPU(const SurvivalBinnedData& binned,
+                                       const SurvivalRowMult* rows,
+                                       int32_t n_rows,
+                                       double node_w_total,
+                                       std::vector<double>* out_m,
+                                       double* out_var_m,
+                                       double* out_abs_scale) {
   out_m->assign(static_cast<size_t>(n_rows), 0.0);
-  if (n_rows < 2 || !(node_w_total > SurvivalMath::kEps)) return 0.0;
+  *out_var_m = 0.0;
+  *out_abs_scale = 0.0;
+  if (n_rows < 2 || !(node_w_total > SurvivalMath::kEps)) return;
 
-  // 1. Collect time-group (Y_k, d_k) scanning descending time order.
   struct GroupStat {
     int32_t start;
     int32_t end;
@@ -608,6 +592,7 @@ double ComputeNodeMartingaleResidualsCPU(const SurvivalBinnedData& binned,
   std::vector<GroupStat> groups;
   groups.reserve(64);
   double Y_running = 0.0;
+  int64_t n_total_mult = 0;
   int32_t i = 0;
   while (i < n_rows) {
     const int32_t tg = binned.time_group[static_cast<size_t>(rows[i].desc_row)];
@@ -616,19 +601,21 @@ double ComputeNodeMartingaleResidualsCPU(const SurvivalBinnedData& binned,
     while (end < n_rows &&
            binned.time_group[static_cast<size_t>(rows[end].desc_row)] == tg) {
       const int32_t r = rows[end].desc_row;
-      const double w = binned.weight[static_cast<size_t>(r)] *
-                       static_cast<double>(rows[end].mult);
+      const int32_t mult = rows[end].mult;
+      const double w = binned.weight[static_cast<size_t>(r)] * static_cast<double>(mult);
       Y_running += w;
+      n_total_mult += static_cast<int64_t>(mult);
       if (binned.event[static_cast<size_t>(r)] != 0u) d_k += w;
       ++end;
     }
     groups.push_back({i, end, Y_running, d_k});
     i = end;
   }
+  if (n_total_mult < 2) return;
 
-  // 2. Accumulate Nelson-Aalen H_S(t) in ASCENDING time order (reverse of groups).
+  // Pass 2 (ascending time): compute raw m_i = ev_i - H_S(T_i) and weighted mean m_bar.
   double cum_H = 0.0;
-  double sum_wm2 = 0.0;
+  double sum_wm = 0.0;
   for (int32_t g = static_cast<int32_t>(groups.size()) - 1; g >= 0; --g) {
     const auto& gs = groups[static_cast<size_t>(g)];
     if (gs.d_k > 0.0 && gs.Y_k > SurvivalMath::kEps) {
@@ -641,17 +628,34 @@ double ComputeNodeMartingaleResidualsCPU(const SurvivalBinnedData& binned,
       (*out_m)[static_cast<size_t>(pos)] = m;
       const double w = binned.weight[static_cast<size_t>(r)] *
                        static_cast<double>(rows[pos].mult);
-      sum_wm2 += w * m * m;
+      sum_wm += w * m;
     }
   }
-  return sum_wm2 / node_w_total;
+  const double m_bar = sum_wm / node_w_total;
+
+  // Explicitly center m_i and compute unbiased finite-sample variance S^2_m.
+  double sum_wm2 = 0.0;
+  double abs_scale = 0.0;
+  for (int32_t pos = 0; pos < n_rows; ++pos) {
+    const double mc = (*out_m)[static_cast<size_t>(pos)] - m_bar;
+    (*out_m)[static_cast<size_t>(pos)] = mc;
+    const int32_t r = rows[pos].desc_row;
+    const double w = binned.weight[static_cast<size_t>(r)] *
+                     static_cast<double>(rows[pos].mult);
+    sum_wm2 += w * mc * mc;
+    abs_scale += w * std::fabs(mc);
+  }
+  const double denom = node_w_total * (1.0 - 1.0 / static_cast<double>(n_total_mult));
+  *out_var_m = (denom > SurvivalMath::kEps) ? (sum_wm2 / denom) : 0.0;
+  *out_abs_scale = abs_scale;
 }
 
 void ScoreFeatureLogRankScoreCPU(const SurvivalBinnedData& binned,
-                                 const RowMult* rows,
+                                 const SurvivalRowMult* rows,
                                  int32_t n_rows,
                                  const std::vector<double>& row_m,
                                  double parent_var_m,
+                                 double m_abs_scale,
                                  int32_t feat,
                                  double node_w_total,
                                  double node_ev_total,
@@ -704,7 +708,7 @@ void ScoreFeatureLogRankScoreCPU(const SurvivalBinnedData& binned,
     pref_wm += hist_wm[b];
     {
       const double sc = SurvivalMath::FinalizeLogRankScoreStat(
-          pref_wm, pref_w, node_w_total - pref_w, node_w_total, parent_var_m,
+          pref_wm, m_abs_scale, pref_w, node_w_total - pref_w, node_w_total, parent_var_m,
           pref_ev, node_ev_total - pref_ev, min_samples_leaf, min_events_leaf);
       const uint8_t dl = has_nan ? 0u : 1u;
       if (SurvivalMath::IsBetterSplit(sc, feat, b, dl,
@@ -720,7 +724,7 @@ void ScoreFeatureLogRankScoreCPU(const SurvivalBinnedData& binned,
       const double e_l = pref_ev + nan_ev;
       const double wm_l = pref_wm + nan_wm;
       const double sc = SurvivalMath::FinalizeLogRankScoreStat(
-          wm_l, w_l, node_w_total - w_l, node_w_total, parent_var_m,
+          wm_l, m_abs_scale, w_l, node_w_total - w_l, node_w_total, parent_var_m,
           e_l, node_ev_total - e_l, min_samples_leaf, min_events_leaf);
       if (SurvivalMath::IsBetterSplit(sc, feat, b, 1u,
                                       best->score, best->feat, best->bin, best->def_left)) {
@@ -741,69 +745,18 @@ struct BuiltTree {
   std::vector<uint8_t> node_default_left;
   std::vector<int32_t> node_leaf_local_id;
   int32_t num_leaves = 0;
+  int32_t sample_attempt = 0;
   std::vector<double> leaf_mortality;
   std::vector<float> leaf_chf;
   std::vector<float> leaf_surv;
   std::vector<double> feat_imp;
-  std::vector<int32_t> oob_orig_rows;
-  std::vector<double> oob_risk_vals;
 };
-
-void PopulateLeafCurves(const SurvivalBinnedData& binned,
-                        const std::vector<RowMult>& leaf_rows,
-                        const std::vector<int32_t>& leaf_row_leaf,
-                        int32_t num_leaves,
-                        std::vector<float>* leaf_chf,
-                        std::vector<float>* leaf_surv,
-                        std::vector<double>* leaf_mortality,
-                        std::vector<uint8_t>* leaf_populated) {
-  const int32_t M = binned.num_times;
-  std::vector<double> d_buf(static_cast<size_t>(num_leaves) * static_cast<size_t>(M), 0.0);
-  std::vector<double> Y_diff(static_cast<size_t>(num_leaves) * static_cast<size_t>(M), 0.0);
-  std::vector<double> leaf_w(static_cast<size_t>(num_leaves), 0.0);
-
-  for (size_t i = 0; i < leaf_rows.size(); ++i) {
-    const int32_t l = leaf_row_leaf[i];
-    if (l < 0 || l >= num_leaves) continue;
-    const int32_t r = leaf_rows[i].desc_row;
-    const double w = binned.weight[static_cast<size_t>(r)] * static_cast<double>(leaf_rows[i].mult);
-    if (!(w > 0.0)) continue;
-    leaf_w[static_cast<size_t>(l)] += w;
-    const int32_t rbin = binned.risk_grid_bin[static_cast<size_t>(r)];
-    const int32_t ebin = binned.event_grid_bin[static_cast<size_t>(r)];
-    const size_t base = static_cast<size_t>(l) * static_cast<size_t>(M);
-    if (rbin >= 0) Y_diff[base + static_cast<size_t>(rbin)] += w;
-    if (ebin >= 0) d_buf[base + static_cast<size_t>(ebin)] += w;
-  }
-
-  std::vector<double> d_tmp(static_cast<size_t>(M));
-  std::vector<double> Y_tmp(static_cast<size_t>(M));
-  for (int32_t l = 0; l < num_leaves; ++l) {
-    if (!(leaf_w[static_cast<size_t>(l)] > SurvivalMath::kEps)) {
-      (*leaf_populated)[static_cast<size_t>(l)] = 0u;
-      continue;
-    }
-    const size_t base = static_cast<size_t>(l) * static_cast<size_t>(M);
-    double running_Y = 0.0;
-    for (int32_t m = M - 1; m >= 0; --m) {
-      running_Y += Y_diff[base + static_cast<size_t>(m)];
-      Y_tmp[static_cast<size_t>(m)] = running_Y;
-      d_tmp[static_cast<size_t>(m)] = d_buf[base + static_cast<size_t>(m)];
-    }
-    ComputeCurveFromGridCounts(d_tmp, Y_tmp,
-                               leaf_chf->data() + base,
-                               leaf_surv->data() + base,
-                               &(*leaf_mortality)[static_cast<size_t>(l)]);
-    (*leaf_populated)[static_cast<size_t>(l)] = 1u;
-  }
-}
 
 inline int32_t TraverseBinnedTreeByBin(const std::vector<int32_t>& node_feature,
                                        const std::vector<int32_t>& node_split_bin,
                                        const std::vector<uint8_t>& node_default_left,
                                        const std::vector<int32_t>& node_left,
                                        const std::vector<int32_t>& node_right,
-                                       const std::vector<int32_t>& node_leaf_local_id,
                                        const SurvivalBinnedData& binned,
                                        int32_t desc_row) {
   int32_t node = 0;
@@ -817,7 +770,7 @@ inline int32_t TraverseBinnedTreeByBin(const std::vector<int32_t>& node_feature,
     node = go_left ? node_left[static_cast<size_t>(node)]
                    : node_right[static_cast<size_t>(node)];
   }
-  return node_leaf_local_id[static_cast<size_t>(node)];
+  return node;
 }
 
 void BuildSingleTreeCPU(const SurvivalBinnedData& binned,
@@ -829,73 +782,12 @@ void BuildSingleTreeCPU(const SurvivalBinnedData& binned,
   const int32_t ncol = binned.ncol;
   const uint32_t key_lo = static_cast<uint32_t>(cfg.seed & 0xFFFFFFFFULL);
   const uint32_t key_hi = static_cast<uint32_t>(cfg.seed >> 32);
-  const uint64_t sub_thresh = (cfg.subsample_fraction >= 1.0)
-      ? (1ULL << 32)
-      : static_cast<uint64_t>(std::floor(cfg.subsample_fraction * 4294967296.0));
-  const uint64_t est_thresh = static_cast<uint64_t>(std::floor(cfg.honest_fraction * 4294967296.0));
 
-  // 1. Sample rows (in descending-time order) with identical Philox PRNG to CUDA.
-  std::vector<int32_t> mult_by_desc(static_cast<size_t>(nrow), 0);
-  if (cfg.bootstrap != 0) {
-    for (int32_t k = 0; k < nrow; ++k) {
-      const uint32_t h = SurvivalMath::SFPhiloxU32(
-          key_lo, key_hi, static_cast<uint32_t>(tree_id), static_cast<uint32_t>(k),
-          0u, SurvivalMath::kDomainBootstrap);
-      const int32_t orig = static_cast<int32_t>(SurvivalMath::SFMapRange(h, static_cast<uint32_t>(nrow)));
-      const int32_t d = binned.orig_to_desc[static_cast<size_t>(orig)];
-      if (binned.weight[static_cast<size_t>(d)] > 0.0) {
-        ++mult_by_desc[static_cast<size_t>(d)];
-      }
-    }
-  } else {
-    for (int32_t d = 0; d < nrow; ++d) {
-      if (!(binned.weight[static_cast<size_t>(d)] > 0.0)) continue;
-      const int32_t orig = binned.desc_to_orig[static_cast<size_t>(d)];
-      if (sub_thresh >= (1ULL << 32)) {
-        mult_by_desc[static_cast<size_t>(d)] = 1;
-      } else {
-        const uint32_t hs = SurvivalMath::SFPhiloxU32(
-            key_lo, key_hi, static_cast<uint32_t>(tree_id), static_cast<uint32_t>(orig),
-            0u, SurvivalMath::kDomainSubsample);
-        if (static_cast<uint64_t>(hs) < sub_thresh) {
-          mult_by_desc[static_cast<size_t>(d)] = 1;
-        }
-      }
-    }
-  }
-
-  std::vector<RowMult> struct_rows;
-  std::vector<RowMult> est_rows;
-  struct_rows.reserve(static_cast<size_t>(nrow));
-  if (cfg.honest != 0) est_rows.reserve(static_cast<size_t>(nrow));
-
-  for (int32_t d = 0; d < nrow; ++d) {
-    const int32_t m = mult_by_desc[static_cast<size_t>(d)];
-    if (m <= 0) continue;
-    if (cfg.honest != 0) {
-      // Split by original row index so I_struct and I_est are strictly disjoint even with bootstrap.
-      const int32_t orig = binned.desc_to_orig[static_cast<size_t>(d)];
-      const uint32_t he = SurvivalMath::SFPhiloxU32(
-          key_lo, key_hi, static_cast<uint32_t>(tree_id), static_cast<uint32_t>(orig),
-          0u, SurvivalMath::kDomainHonest);
-      if (static_cast<uint64_t>(he) < est_thresh) {
-        est_rows.push_back({d, m});
-      } else {
-        struct_rows.push_back({d, m});
-      }
-    } else {
-      struct_rows.push_back({d, m});
-    }
-  }
-
-  // Fallback if extreme small-N sampling emptied struct_rows.
-  if (struct_rows.empty()) {
-    for (int32_t d = 0; d < nrow; ++d) {
-      if (binned.weight[static_cast<size_t>(d)] > 0.0) {
-        struct_rows.push_back({d, 1});
-      }
-    }
-  }
+  // 1. Deterministic sampling with bounded retry & strict disjointness in honest mode.
+  std::vector<SurvivalRowMult> struct_rows;
+  std::vector<SurvivalRowMult> est_rows;
+  SampleTreeRowsDeterministic(binned, cfg, tree_id, &struct_rows, &est_rows,
+                              nullptr, &out->sample_attempt);
 
   // 2. Initialize root node.
   out->node_feature.clear();
@@ -936,7 +828,7 @@ void BuildSingleTreeCPU(const SurvivalBinnedData& binned,
   const int32_t root_id = add_leaf_node();
   std::vector<ActiveNode> cur_level;
   cur_level.push_back({root_id, 0, static_cast<int32_t>(struct_rows.size()), root_w, root_ev});
-  std::vector<RowMult> next_rows(struct_rows.size());
+  std::vector<SurvivalRowMult> next_rows(struct_rows.size());
   std::vector<int32_t> sampled_feats;
   std::vector<double> row_m;
   int32_t current_leaves = 1;
@@ -953,18 +845,23 @@ void BuildSingleTreeCPU(const SurvivalBinnedData& binned,
     for (size_t a = 0; a < n_act; ++a) {
       const auto& an = cur_level[a];
       const int32_t n_rows = an.end - an.start;
-      if (n_rows < 2 || an.w_total < 2.0 * min_samples_leaf || an.ev_total < 2.0 * min_events_leaf) {
+      if (n_rows < 2 ||
+          !SurvivalMath::MeetsMinBound(an.w_total, 2.0 * min_samples_leaf) ||
+          !SurvivalMath::MeetsMinBound(an.ev_total, 2.0 * min_events_leaf)) {
         continue;
       }
       SampleNodeFeatures(key_lo, key_hi, tree_id, an.node_id, ncol, mtry, &sampled_feats);
       SplitChoice best;
       if (cfg.criterion == kSurvivalCriterionLogRankScore) {
-        const double parent_var_m = ComputeNodeMartingaleResidualsCPU(
-            binned, struct_rows.data() + an.start, n_rows, an.w_total, &row_m);
+        double parent_var_m = 0.0;
+        double m_abs_scale = 0.0;
+        ComputeNodeMartingaleResidualsCPU(
+            binned, struct_rows.data() + an.start, n_rows, an.w_total,
+            &row_m, &parent_var_m, &m_abs_scale);
         if (parent_var_m > SurvivalMath::kEps) {
           for (int32_t f : sampled_feats) {
             ScoreFeatureLogRankScoreCPU(binned, struct_rows.data() + an.start, n_rows,
-                                        row_m, parent_var_m, f,
+                                        row_m, parent_var_m, m_abs_scale, f,
                                         an.w_total, an.ev_total,
                                         min_samples_leaf, min_events_leaf, &best);
           }
@@ -979,7 +876,6 @@ void BuildSingleTreeCPU(const SurvivalBinnedData& binned,
       level_splits[a] = best;
     }
 
-    // Collect valid candidates and apply max_leaves budget (sorted by score DESC, node_id ASC).
     std::vector<size_t> valid_idx;
     valid_idx.reserve(n_act);
     for (size_t a = 0; a < n_act; ++a) {
@@ -989,15 +885,14 @@ void BuildSingleTreeCPU(const SurvivalBinnedData& binned,
 
     const int32_t rem_splits = cfg.max_leaves - current_leaves;
     if (static_cast<int32_t>(valid_idx.size()) > rem_splits) {
+      // Strict weak ordering: quantized score descending, then node_id ascending.
       std::stable_sort(valid_idx.begin(), valid_idx.end(), [&](size_t ia, size_t ib) {
-        const double sa = level_splits[ia].score;
-        const double sb = level_splits[ib].score;
-        const double scale = std::max<double>(1.0, std::max<double>(sa, sb));
-        if (std::fabs(sa - sb) > 1e-12 * scale) return sa > sb;
+        const uint64_t qa = SurvivalMath::QuantizePositiveScore(level_splits[ia].score);
+        const uint64_t qb = SurvivalMath::QuantizePositiveScore(level_splits[ib].score);
+        if (qa != qb) return qa > qb;
         return cur_level[ia].node_id < cur_level[ib].node_id;
       });
       valid_idx.resize(static_cast<size_t>(rem_splits));
-      // Restore deterministic node order for child allocation.
       std::sort(valid_idx.begin(), valid_idx.end());
     }
 
@@ -1021,7 +916,6 @@ void BuildSingleTreeCPU(const SurvivalBinnedData& binned,
       out->feat_imp[static_cast<size_t>(sc.feat)] += sc.score;
       ++current_leaves;
 
-      // Order-preserving (stable) partition preserves descending time order!
       const uint8_t* col = binned.binned_cols.data() +
                            static_cast<size_t>(sc.feat) * static_cast<size_t>(nrow);
       int32_t n_left = 0;
@@ -1036,7 +930,7 @@ void BuildSingleTreeCPU(const SurvivalBinnedData& binned,
       int32_t rp = an.start + n_left;
       double lw = 0.0, lev = 0.0, rw = 0.0, rev = 0.0;
       for (int32_t i = an.start; i < an.end; ++i) {
-        const RowMult rm = struct_rows[static_cast<size_t>(i)];
+        const SurvivalRowMult rm = struct_rows[static_cast<size_t>(i)];
         const uint8_t bin = col[rm.desc_row];
         const bool go_left = (bin == kSurvivalMissingBin)
             ? (sc.def_left != 0u)
@@ -1074,90 +968,18 @@ void BuildSingleTreeCPU(const SurvivalBinnedData& binned,
   }
   out->num_leaves = leaf_cnt;
 
-  // 5. Populate Nelson-Aalen CHF and Kaplan-Meier survival curves per leaf.
-  const int32_t M = binned.num_times;
-  out->leaf_chf.assign(static_cast<size_t>(leaf_cnt) * static_cast<size_t>(M), 0.0f);
-  out->leaf_surv.assign(static_cast<size_t>(leaf_cnt) * static_cast<size_t>(M), 1.0f);
-  out->leaf_mortality.assign(static_cast<size_t>(leaf_cnt), 0.0);
-  std::vector<uint8_t> populated(static_cast<size_t>(leaf_cnt), 0u);
-
-  const std::vector<RowMult>& primary_rows = (cfg.honest != 0 && !est_rows.empty())
-      ? est_rows
-      : struct_rows;
-  std::vector<int32_t> primary_leaf(primary_rows.size());
-  for (size_t i = 0; i < primary_rows.size(); ++i) {
-    primary_leaf[i] = TraverseBinnedTreeByBin(
-        out->node_feature, node_split_bin, out->node_default_left,
-        out->node_left, out->node_right, out->node_leaf_local_id,
-        binned, primary_rows[i].desc_row);
-  }
-  PopulateLeafCurves(binned, primary_rows, primary_leaf, leaf_cnt,
-                     &out->leaf_chf, &out->leaf_surv, &out->leaf_mortality, &populated);
-
-  // Honest fallback: any leaf with zero estimation weight falls back to structure rows, then root.
-  bool any_missing = false;
-  for (int32_t l = 0; l < leaf_cnt; ++l) {
-    if (populated[static_cast<size_t>(l)] == 0u) {
-      any_missing = true;
-      break;
-    }
-  }
-  if (any_missing && cfg.honest != 0) {
-    std::vector<float> fb_chf(static_cast<size_t>(leaf_cnt) * static_cast<size_t>(M), 0.0f);
-    std::vector<float> fb_surv(static_cast<size_t>(leaf_cnt) * static_cast<size_t>(M), 1.0f);
-    std::vector<double> fb_mort(static_cast<size_t>(leaf_cnt), 0.0);
-    std::vector<uint8_t> fb_pop(static_cast<size_t>(leaf_cnt), 0u);
-    std::vector<int32_t> struct_leaf(struct_rows.size());
-    for (size_t i = 0; i < struct_rows.size(); ++i) {
-      struct_leaf[i] = TraverseBinnedTreeByBin(
-          out->node_feature, node_split_bin, out->node_default_left,
-          out->node_left, out->node_right, out->node_leaf_local_id,
-          binned, struct_rows[i].desc_row);
-    }
-    PopulateLeafCurves(binned, struct_rows, struct_leaf, leaf_cnt,
-                       &fb_chf, &fb_surv, &fb_mort, &fb_pop);
-    for (int32_t l = 0; l < leaf_cnt; ++l) {
-      if (populated[static_cast<size_t>(l)] == 0u && fb_pop[static_cast<size_t>(l)] != 0u) {
-        const size_t base = static_cast<size_t>(l) * static_cast<size_t>(M);
-        std::memcpy(out->leaf_chf.data() + base, fb_chf.data() + base,
-                    static_cast<size_t>(M) * sizeof(float));
-        std::memcpy(out->leaf_surv.data() + base, fb_surv.data() + base,
-                    static_cast<size_t>(M) * sizeof(float));
-        out->leaf_mortality[static_cast<size_t>(l)] = fb_mort[static_cast<size_t>(l)];
-        populated[static_cast<size_t>(l)] = 1u;
-      }
-    }
-  }
-  for (int32_t l = 0; l < leaf_cnt; ++l) {
-    if (populated[static_cast<size_t>(l)] == 0u) {
-      const size_t base = static_cast<size_t>(l) * static_cast<size_t>(M);
-      std::memcpy(out->leaf_chf.data() + base, binned.root_chf.data(),
-                  static_cast<size_t>(M) * sizeof(float));
-      std::memcpy(out->leaf_surv.data() + base, binned.root_surv.data(),
-                  static_cast<size_t>(M) * sizeof(float));
-      out->leaf_mortality[static_cast<size_t>(l)] = binned.root_mortality;
-    }
-  }
-
-  // 6. Optional OOB risk predictions for rows not in this tree's sample.
-  if (cfg.compute_oob != 0) {
-    out->oob_orig_rows.clear();
-    out->oob_risk_vals.clear();
-    for (int32_t d = 0; d < nrow; ++d) {
-      if (mult_by_desc[static_cast<size_t>(d)] != 0) continue;
-      if (!(binned.weight[static_cast<size_t>(d)] > 0.0)) continue;
-      const int32_t lid = TraverseBinnedTreeByBin(
-          out->node_feature, node_split_bin, out->node_default_left,
-          out->node_left, out->node_right, out->node_leaf_local_id,
-          binned, d);
-      out->oob_orig_rows.push_back(binned.desc_to_orig[static_cast<size_t>(d)]);
-      out->oob_risk_vals.push_back(out->leaf_mortality[static_cast<size_t>(lid)]);
-    }
-  }
+  // 5. Populate exact uncoarsened Nelson-Aalen CHF and Kaplan-Meier curves per leaf.
+  // In honest mode, estimation uses ONLY est_rows with ancestor backoff (never struct_rows).
+  const std::vector<SurvivalRowMult>& leaf_src = (cfg.honest != 0) ? est_rows : struct_rows;
+  PopulateTreeLeafCurvesWithAncestorBackoff(
+      binned, out->node_feature, node_split_bin, out->node_default_left,
+      out->node_left, out->node_right, out->node_leaf_local_id,
+      leaf_cnt, leaf_src, &out->leaf_chf, &out->leaf_surv, &out->leaf_mortality);
 }
 
 void FinalizeOOBFromModel(const SurvivalBinnedData& binned,
                           const SurvivalForestConfig& cfg,
+                          const std::vector<int32_t>& tree_attempts,
                           const double* time,
                           const uint8_t* event,
                           const double* sample_weight,
@@ -1173,16 +995,10 @@ void FinalizeOOBFromModel(const SurvivalBinnedData& binned,
   const int32_t nrow = binned.nrow;
   const int32_t ncol = binned.ncol;
   const int32_t T = model->num_trees;
-  const uint32_t key_lo = static_cast<uint32_t>(cfg.seed & 0xFFFFFFFFULL);
-  const uint32_t key_hi = static_cast<uint32_t>(cfg.seed >> 32);
-  const uint64_t sub_thresh = (cfg.subsample_fraction >= 1.0)
-      ? (1ULL << 32)
-      : static_cast<uint64_t>(std::floor(cfg.subsample_fraction * 4294967296.0));
 
   std::vector<double> oob_sum(static_cast<size_t>(nrow), 0.0);
   std::vector<int32_t> oob_cnt(static_cast<size_t>(nrow), 0);
 
-  // Per-tree OOB accumulation (parallel over trees with per-thread buffers).
   const int32_t n_threads = ResolveNumThreads(num_threads);
   std::vector<std::vector<double>> thr_sum(static_cast<size_t>(n_threads),
                                            std::vector<double>(static_cast<size_t>(nrow), 0.0));
@@ -1193,36 +1009,24 @@ void FinalizeOOBFromModel(const SurvivalBinnedData& binned,
   #pragma omp parallel for schedule(dynamic, 1) num_threads(n_threads)
   for (int32_t t = 0; t < T; ++t) {
     OMP_LOOP_EX_BEGIN();
+    // If tree t used the all-rows fallback, every positive-weight row was in-bag; skip for OOB.
+    if (tree_attempts[static_cast<size_t>(t)] < 0) continue;
+
     const int tid = omp_get_thread_num();
     auto& lsum = thr_sum[static_cast<size_t>(tid)];
     auto& lcnt = thr_cnt[static_cast<size_t>(tid)];
-    std::vector<uint8_t> in_bag(static_cast<size_t>(nrow), 0u);
-    if (cfg.bootstrap != 0) {
-      for (int32_t k = 0; k < nrow; ++k) {
-        const uint32_t h = SurvivalMath::SFPhiloxU32(
-            key_lo, key_hi, static_cast<uint32_t>(t), static_cast<uint32_t>(k),
-            0u, SurvivalMath::kDomainBootstrap);
-        const int32_t orig = static_cast<int32_t>(
-            SurvivalMath::SFMapRange(h, static_cast<uint32_t>(nrow)));
-        in_bag[static_cast<size_t>(orig)] = 1u;
-      }
-    } else {
-      for (int32_t orig = 0; orig < nrow; ++orig) {
-        if (sub_thresh >= (1ULL << 32)) {
-          in_bag[static_cast<size_t>(orig)] = 1u;
-        } else {
-          const uint32_t hs = SurvivalMath::SFPhiloxU32(
-              key_lo, key_hi, static_cast<uint32_t>(t), static_cast<uint32_t>(orig),
-              0u, SurvivalMath::kDomainSubsample);
-          if (static_cast<uint64_t>(hs) < sub_thresh) {
-            in_bag[static_cast<size_t>(orig)] = 1u;
-          }
-        }
-      }
-    }
+
+    std::vector<SurvivalRowMult> dummy_s, dummy_e;
+    std::vector<uint8_t> in_bag;
+    int32_t attempt_check = 0;
+    SampleTreeRowsDeterministic(binned, cfg, t, &dummy_s, &dummy_e, &in_bag, &attempt_check);
+
     const int32_t base = model->tree_node_offsets[static_cast<size_t>(t)];
     for (int32_t orig = 0; orig < nrow; ++orig) {
       if (in_bag[static_cast<size_t>(orig)] != 0u) continue;
+      if (!(binned.weight[static_cast<size_t>(binned.orig_to_desc[static_cast<size_t>(orig)])] > 0.0)) {
+        continue;
+      }
       const float* row = data_row_major + static_cast<size_t>(orig) * static_cast<size_t>(ncol);
       int32_t node = 0;
       while (model->node_feature[static_cast<size_t>(base + node)] >= 0) {
@@ -1321,14 +1125,325 @@ bool ReadVec(const char* buf, size_t len, size_t* pos, std::vector<T>* out) {
 
 }  // namespace
 
+void ComputeExactSurvivalCurve(const SurvivalBinnedData& binned,
+                               const SurvivalRowMult* rows,
+                               int32_t n_rows,
+                               float* out_chf,
+                               float* out_surv,
+                               double* out_mortality) {
+  const int32_t M = binned.num_times;
+  if (n_rows <= 0) {
+    for (int32_t m = 0; m < M; ++m) {
+      out_chf[m] = 0.0f;
+      out_surv[m] = 1.0f;
+    }
+    *out_mortality = 0.0;
+    return;
+  }
+
+  // Pass 1 (descending time order): compute exact (Y_k, d_k) at every distinct event time.
+  struct EventStep {
+    double t;
+    double d;
+    double Y;
+  };
+  std::vector<EventStep> steps;
+  steps.reserve(static_cast<size_t>(std::min<int32_t>(n_rows, 256)));
+
+  double Y_running = 0.0;
+  int32_t i = 0;
+  while (i < n_rows) {
+    const int32_t tg = binned.time_group[static_cast<size_t>(rows[i].desc_row)];
+    const double t = binned.desc_time[static_cast<size_t>(rows[i].desc_row)];
+    double d_k = 0.0;
+    int32_t end = i;
+    while (end < n_rows && binned.time_group[static_cast<size_t>(rows[end].desc_row)] == tg) {
+      const int32_t r = rows[end].desc_row;
+      const double w = binned.weight[static_cast<size_t>(r)] * static_cast<double>(rows[end].mult);
+      Y_running += w;
+      if (binned.event[static_cast<size_t>(r)] != 0u) d_k += w;
+      ++end;
+    }
+    if (d_k > 0.0 && Y_running > SurvivalMath::kEps) {
+      steps.push_back({t, d_k, Y_running});
+    }
+    i = end;
+  }
+
+  // Pass 2 (ascending time order): exact Nelson-Aalen & Kaplan-Meier sampled onto binned.time_grid.
+  double cum_h = 0.0;
+  double surv = 1.0;
+  double mort = 0.0;
+  int32_t s_idx = static_cast<int32_t>(steps.size()) - 1;
+  for (int32_t m = 0; m < M; ++m) {
+    const double knot = binned.time_grid[static_cast<size_t>(m)];
+    while (s_idx >= 0 && steps[static_cast<size_t>(s_idx)].t <= knot) {
+      const auto& st = steps[static_cast<size_t>(s_idx)];
+      const double haz = st.d / st.Y;
+      cum_h += haz;
+      const double ratio = std::min<double>(1.0, std::max<double>(0.0, haz));
+      surv *= (1.0 - ratio);
+      if (surv < 0.0) surv = 0.0;
+      --s_idx;
+    }
+    const float hf = static_cast<float>(cum_h);
+    const float sf = static_cast<float>(surv);
+    out_chf[m] = hf;
+    out_surv[m] = sf;
+    mort += static_cast<double>(hf);
+  }
+  *out_mortality = mort;
+}
+
+void PopulateTreeLeafCurvesWithAncestorBackoff(
+    const SurvivalBinnedData& binned,
+    const std::vector<int32_t>& node_feature,
+    const std::vector<int32_t>& node_split_bin,
+    const std::vector<uint8_t>& node_default_left,
+    const std::vector<int32_t>& node_left,
+    const std::vector<int32_t>& node_right,
+    const std::vector<int32_t>& node_leaf_local_id,
+    int32_t num_leaves,
+    const std::vector<SurvivalRowMult>& est_rows,
+    std::vector<float>* leaf_chf,
+    std::vector<float>* leaf_surv,
+    std::vector<double>* leaf_mortality) {
+  const int32_t M = binned.num_times;
+  const size_t n_nodes = node_feature.size();
+  leaf_chf->assign(static_cast<size_t>(num_leaves) * static_cast<size_t>(M), 0.0f);
+  leaf_surv->assign(static_cast<size_t>(num_leaves) * static_cast<size_t>(M), 1.0f);
+  leaf_mortality->assign(static_cast<size_t>(num_leaves), 0.0);
+
+  // Build parent pointers for strict ancestor backoff.
+  std::vector<int32_t> parent(n_nodes, -1);
+  for (size_t u = 0; u < n_nodes; ++u) {
+    if (node_feature[u] >= 0) {
+      parent[static_cast<size_t>(node_left[u])] = static_cast<int32_t>(u);
+      parent[static_cast<size_t>(node_right[u])] = static_cast<int32_t>(u);
+    }
+  }
+
+  // Bucket estimation rows (already strictly descending in time) by leaf node.
+  std::vector<std::vector<SurvivalRowMult>> leaf_buckets(static_cast<size_t>(num_leaves));
+  std::vector<int32_t> leaf_to_node(static_cast<size_t>(num_leaves), 0);
+  for (size_t u = 0; u < n_nodes; ++u) {
+    if (node_leaf_local_id[u] >= 0) {
+      leaf_to_node[static_cast<size_t>(node_leaf_local_id[u])] = static_cast<int32_t>(u);
+    }
+  }
+  for (const auto& rm : est_rows) {
+    if (!(binned.weight[static_cast<size_t>(rm.desc_row)] > 0.0)) continue;
+    const int32_t node = TraverseBinnedTreeByBin(
+        node_feature, node_split_bin, node_default_left, node_left, node_right,
+        binned, rm.desc_row);
+    const int32_t lid = node_leaf_local_id[static_cast<size_t>(node)];
+    leaf_buckets[static_cast<size_t>(lid)].push_back(rm);
+  }
+
+  bool any_empty = false;
+  for (int32_t l = 0; l < num_leaves; ++l) {
+    const auto& bucket = leaf_buckets[static_cast<size_t>(l)];
+    if (!bucket.empty()) {
+      const size_t base = static_cast<size_t>(l) * static_cast<size_t>(M);
+      ComputeExactSurvivalCurve(binned, bucket.data(), static_cast<int32_t>(bucket.size()),
+                                leaf_chf->data() + base, leaf_surv->data() + base,
+                                &(*leaf_mortality)[static_cast<size_t>(l)]);
+    } else {
+      any_empty = true;
+    }
+  }
+
+  if (!any_empty) return;
+
+  // Strict ancestor backoff using ONLY est_rows (never struct_rows):
+  // Collect estimation rows at every internal ancestor node in descending time order.
+  std::vector<std::vector<SurvivalRowMult>> node_buckets(n_nodes);
+  for (const auto& rm : est_rows) {
+    if (!(binned.weight[static_cast<size_t>(rm.desc_row)] > 0.0)) continue;
+    int32_t node = 0;
+    while (true) {
+      node_buckets[static_cast<size_t>(node)].push_back(rm);
+      if (node_feature[static_cast<size_t>(node)] < 0) break;
+      const int32_t f = node_feature[static_cast<size_t>(node)];
+      const uint8_t bin = binned.binned_cols[static_cast<size_t>(f) * static_cast<size_t>(binned.nrow) +
+                                             static_cast<size_t>(rm.desc_row)];
+      const bool go_left = (bin == kSurvivalMissingBin)
+          ? (node_default_left[static_cast<size_t>(node)] != 0u)
+          : (static_cast<int32_t>(bin) <= node_split_bin[static_cast<size_t>(node)]);
+      node = go_left ? node_left[static_cast<size_t>(node)]
+                     : node_right[static_cast<size_t>(node)];
+    }
+  }
+
+  for (int32_t l = 0; l < num_leaves; ++l) {
+    if (!leaf_buckets[static_cast<size_t>(l)].empty()) continue;
+    int32_t ancestor = parent[static_cast<size_t>(leaf_to_node[static_cast<size_t>(l)])];
+    while (ancestor >= 0 && node_buckets[static_cast<size_t>(ancestor)].empty()) {
+      ancestor = parent[static_cast<size_t>(ancestor)];
+    }
+    const size_t base = static_cast<size_t>(l) * static_cast<size_t>(M);
+    if (ancestor >= 0 && !node_buckets[static_cast<size_t>(ancestor)].empty()) {
+      const auto& ab = node_buckets[static_cast<size_t>(ancestor)];
+      ComputeExactSurvivalCurve(binned, ab.data(), static_cast<int32_t>(ab.size()),
+                                leaf_chf->data() + base, leaf_surv->data() + base,
+                                &(*leaf_mortality)[static_cast<size_t>(l)]);
+    } else {
+      std::memcpy(leaf_chf->data() + base, binned.root_chf.data(),
+                  static_cast<size_t>(M) * sizeof(float));
+      std::memcpy(leaf_surv->data() + base, binned.root_surv.data(),
+                  static_cast<size_t>(M) * sizeof(float));
+      (*leaf_mortality)[static_cast<size_t>(l)] = binned.root_mortality;
+    }
+  }
+}
+
+void SampleTreeRowsDeterministic(const SurvivalBinnedData& binned,
+                                 const SurvivalForestConfig& cfg,
+                                 int32_t tree_id,
+                                 std::vector<SurvivalRowMult>* out_struct_rows,
+                                 std::vector<SurvivalRowMult>* out_est_rows,
+                                 std::vector<uint8_t>* out_in_bag_orig,
+                                 int32_t* out_attempt) {
+  const int32_t nrow = binned.nrow;
+  const uint32_t key_lo = static_cast<uint32_t>(cfg.seed & 0xFFFFFFFFULL);
+  const uint32_t key_hi = static_cast<uint32_t>(cfg.seed >> 32);
+  const uint64_t sub_thresh = (cfg.bootstrap == 0)
+      ? ((cfg.subsample_fraction >= 1.0)
+             ? (1ULL << 32)
+             : static_cast<uint64_t>(std::floor(cfg.subsample_fraction * 4294967296.0)))
+      : (1ULL << 32);
+  const uint64_t est_thresh = (cfg.honest != 0)
+      ? static_cast<uint64_t>(std::floor(cfg.honest_fraction * 4294967296.0))
+      : 0ULL;
+
+  std::vector<int32_t> mult_by_desc(static_cast<size_t>(nrow), 0);
+
+  for (int32_t attempt = 0; attempt < kSurvivalMaxSampleRetries; ++attempt) {
+    std::fill(mult_by_desc.begin(), mult_by_desc.end(), 0);
+    if (cfg.bootstrap != 0) {
+      for (int32_t k = 0; k < nrow; ++k) {
+        const uint32_t h = SurvivalMath::SFPhiloxU32(
+            key_lo, key_hi, static_cast<uint32_t>(tree_id), static_cast<uint32_t>(k),
+            static_cast<uint32_t>(attempt), SurvivalMath::kDomainBootstrap);
+        const int32_t orig = static_cast<int32_t>(
+            SurvivalMath::SFMapRange(h, static_cast<uint32_t>(nrow)));
+        const int32_t d = binned.orig_to_desc[static_cast<size_t>(orig)];
+        if (binned.weight[static_cast<size_t>(d)] > 0.0) {
+          ++mult_by_desc[static_cast<size_t>(d)];
+        }
+      }
+    } else {
+      for (int32_t d = 0; d < nrow; ++d) {
+        if (!(binned.weight[static_cast<size_t>(d)] > 0.0)) continue;
+        const int32_t orig = binned.desc_to_orig[static_cast<size_t>(d)];
+        if (sub_thresh >= (1ULL << 32)) {
+          mult_by_desc[static_cast<size_t>(d)] = 1;
+        } else {
+          const uint32_t hs = SurvivalMath::SFPhiloxU32(
+              key_lo, key_hi, static_cast<uint32_t>(tree_id), static_cast<uint32_t>(orig),
+              static_cast<uint32_t>(attempt), SurvivalMath::kDomainSubsample);
+          if (static_cast<uint64_t>(hs) < sub_thresh) {
+            mult_by_desc[static_cast<size_t>(d)] = 1;
+          }
+        }
+      }
+    }
+
+    out_struct_rows->clear();
+    out_est_rows->clear();
+    for (int32_t d = 0; d < nrow; ++d) {
+      const int32_t m = mult_by_desc[static_cast<size_t>(d)];
+      if (m <= 0) continue;
+      if (cfg.honest != 0) {
+        const int32_t orig = binned.desc_to_orig[static_cast<size_t>(d)];
+        const uint32_t he = SurvivalMath::SFPhiloxU32(
+            key_lo, key_hi, static_cast<uint32_t>(tree_id), static_cast<uint32_t>(orig),
+            static_cast<uint32_t>(attempt), SurvivalMath::kDomainHonest);
+        if (static_cast<uint64_t>(he) < est_thresh) {
+          out_est_rows->push_back({d, m});
+        } else {
+          out_struct_rows->push_back({d, m});
+        }
+      } else {
+        out_struct_rows->push_back({d, m});
+      }
+    }
+
+    const bool valid = (cfg.honest != 0)
+        ? (!out_struct_rows->empty() && !out_est_rows->empty())
+        : (!out_struct_rows->empty());
+    if (valid) {
+      *out_attempt = attempt;
+      if (out_in_bag_orig != nullptr) {
+        out_in_bag_orig->assign(static_cast<size_t>(nrow), 0u);
+        for (int32_t d = 0; d < nrow; ++d) {
+          if (mult_by_desc[static_cast<size_t>(d)] > 0) {
+            (*out_in_bag_orig)[static_cast<size_t>(binned.desc_to_orig[static_cast<size_t>(d)])] = 1u;
+          }
+        }
+      }
+      return;
+    }
+  }
+
+  // Deterministic fallback when all retries are degenerate: mark attempt = -1 (all positive rows in-bag
+  // so OOB never leaks them), and in honest mode partition positive rows into strictly disjoint halves.
+  *out_attempt = -1;
+  out_struct_rows->clear();
+  out_est_rows->clear();
+  if (out_in_bag_orig != nullptr) {
+    out_in_bag_orig->assign(static_cast<size_t>(nrow), 0u);
+  }
+  if (cfg.honest != 0) {
+    std::vector<std::pair<uint32_t, int32_t>> pos_order;
+    for (int32_t d = 0; d < nrow; ++d) {
+      if (!(binned.weight[static_cast<size_t>(d)] > 0.0)) continue;
+      const int32_t orig = binned.desc_to_orig[static_cast<size_t>(d)];
+      const uint32_t h = SurvivalMath::SFPhiloxU32(
+          key_lo, key_hi, static_cast<uint32_t>(tree_id), static_cast<uint32_t>(orig),
+          0xFFFFFFFFu, SurvivalMath::kDomainHonest);
+      pos_order.push_back({h, d});
+      if (out_in_bag_orig != nullptr) (*out_in_bag_orig)[static_cast<size_t>(orig)] = 1u;
+    }
+    std::sort(pos_order.begin(), pos_order.end());
+    const size_t n_est = std::max<size_t>(
+        1, std::min<size_t>(pos_order.size() - 1,
+                            static_cast<size_t>(std::llround(cfg.honest_fraction *
+                                                             static_cast<double>(pos_order.size())))));
+    std::vector<uint8_t> is_est_desc(static_cast<size_t>(nrow), 0u);
+    for (size_t i = 0; i < n_est; ++i) {
+      is_est_desc[static_cast<size_t>(pos_order[i].second)] = 1u;
+    }
+    for (int32_t d = 0; d < nrow; ++d) {
+      if (!(binned.weight[static_cast<size_t>(d)] > 0.0)) continue;
+      if (is_est_desc[static_cast<size_t>(d)] != 0u) {
+        out_est_rows->push_back({d, 1});
+      } else {
+        out_struct_rows->push_back({d, 1});
+      }
+    }
+  } else {
+    for (int32_t d = 0; d < nrow; ++d) {
+      if (binned.weight[static_cast<size_t>(d)] > 0.0) {
+        out_struct_rows->push_back({d, 1});
+        if (out_in_bag_orig != nullptr) {
+          (*out_in_bag_orig)[static_cast<size_t>(binned.desc_to_orig[static_cast<size_t>(d)])] = 1u;
+        }
+      }
+    }
+  }
+}
+
 void ValidateSurvivalForestModel(const SurvivalForestModel& model, const char* context) {
-  if (model.num_trees <= 0 || model.num_features <= 0 ||
-      model.num_times <= 0 || model.num_leaves_total <= 0) {
+  if (model.num_trees <= 0 || model.num_trees > 100000 ||
+      model.num_features <= 0 ||
+      model.num_times <= 0 || model.num_times > kSurvivalMaxTimeGridCap ||
+      model.num_leaves_total <= 0) {
     Log::Fatal("%s: invalid dimensions (trees=%d, features=%d, times=%d, leaves=%d).",
                context, model.num_trees, model.num_features,
                model.num_times, model.num_leaves_total);
   }
-  if (static_cast<int32_t>(model.time_grid.size()) != model.num_times) {
+  if (model.time_grid.size() != static_cast<size_t>(model.num_times)) {
     Log::Fatal("%s: time_grid size mismatch.", context);
   }
   for (int32_t m = 0; m < model.num_times; ++m) {
@@ -1340,29 +1455,36 @@ void ValidateSurvivalForestModel(const SurvivalForestModel& model, const char* c
       Log::Fatal("%s: time_grid must be strictly increasing at index %d.", context, m);
     }
   }
-  if (static_cast<int32_t>(model.tree_node_offsets.size()) != model.num_trees + 1) {
+  if (model.tree_node_offsets.size() != static_cast<size_t>(model.num_trees) + 1) {
     Log::Fatal("%s: tree_node_offsets size mismatch.", context);
   }
   if (model.tree_node_offsets[0] != 0) {
     Log::Fatal("%s: tree_node_offsets[0] must be 0.", context);
   }
-  const int32_t total_nodes = model.tree_node_offsets[static_cast<size_t>(model.num_trees)];
-  if (total_nodes < model.num_trees ||
-      static_cast<int32_t>(model.node_feature.size()) != total_nodes ||
-      static_cast<int32_t>(model.node_left.size()) != total_nodes ||
-      static_cast<int32_t>(model.node_right.size()) != total_nodes ||
-      static_cast<int32_t>(model.node_threshold.size()) != total_nodes ||
-      static_cast<int32_t>(model.node_default_left.size()) != total_nodes ||
-      static_cast<int32_t>(model.node_leaf_id.size()) != total_nodes) {
-    Log::Fatal("%s: node array size mismatch (total_nodes=%d).", context, total_nodes);
+  const int32_t total_nodes_i32 = model.tree_node_offsets[static_cast<size_t>(model.num_trees)];
+  if (total_nodes_i32 < model.num_trees) {
+    Log::Fatal("%s: invalid total_nodes=%d.", context, total_nodes_i32);
   }
+  const size_t total_nodes = static_cast<size_t>(total_nodes_i32);
+  if (model.node_feature.size() != total_nodes ||
+      model.node_left.size() != total_nodes ||
+      model.node_right.size() != total_nodes ||
+      model.node_threshold.size() != total_nodes ||
+      model.node_default_left.size() != total_nodes ||
+      model.node_leaf_id.size() != total_nodes) {
+    Log::Fatal("%s: node array size mismatch (total_nodes=%zu).", context, total_nodes);
+  }
+
+  std::vector<uint8_t> leaf_seen(static_cast<size_t>(model.num_leaves_total), 0u);
+  int64_t total_leaves_found = 0;
   for (int32_t t = 0; t < model.num_trees; ++t) {
     const int32_t start = model.tree_node_offsets[static_cast<size_t>(t)];
     const int32_t end = model.tree_node_offsets[static_cast<size_t>(t + 1)];
-    if (end <= start || end > total_nodes) {
+    if (start < 0 || end <= start || end > total_nodes_i32) {
       Log::Fatal("%s: invalid tree_node_offsets for tree %d.", context, t);
     }
     const int32_t n_local = end - start;
+    std::vector<int32_t> in_deg(static_cast<size_t>(n_local), 0);
     for (int32_t u = 0; u < n_local; ++u) {
       const int32_t g = start + u;
       const int32_t f = model.node_feature[static_cast<size_t>(g)];
@@ -1373,28 +1495,51 @@ void ValidateSurvivalForestModel(const SurvivalForestModel& model, const char* c
         if (l != -1 || r != -1 || lid < 0 || lid >= model.num_leaves_total) {
           Log::Fatal("%s: invalid leaf node %d in tree %d.", context, u, t);
         }
+        if (leaf_seen[static_cast<size_t>(lid)] != 0u) {
+          Log::Fatal("%s: duplicate leaf_id %d.", context, lid);
+        }
+        leaf_seen[static_cast<size_t>(lid)] = 1u;
+        ++total_leaves_found;
       } else {
         if (f >= model.num_features ||
-            l <= u || l >= n_local || r <= u || r >= n_local ||
+            l <= u || l >= n_local || r <= u || r >= n_local || l == r ||
             lid != -1 || !std::isfinite(model.node_threshold[static_cast<size_t>(g)])) {
           Log::Fatal("%s: invalid internal node %d in tree %d.", context, u, t);
         }
+        ++in_deg[static_cast<size_t>(l)];
+        ++in_deg[static_cast<size_t>(r)];
+      }
+    }
+    if (in_deg[0] != 0) {
+      Log::Fatal("%s: root node has non-zero in-degree in tree %d.", context, t);
+    }
+    for (int32_t u = 1; u < n_local; ++u) {
+      if (in_deg[static_cast<size_t>(u)] != 1) {
+        Log::Fatal("%s: node %d in tree %d is unreachable or shared (in_deg=%d).",
+                   context, u, t, in_deg[static_cast<size_t>(u)]);
       }
     }
   }
+  if (total_leaves_found != static_cast<int64_t>(model.num_leaves_total)) {
+    Log::Fatal("%s: leaf count mismatch (referenced=%lld, declared=%d).",
+               context, static_cast<long long>(total_leaves_found),  // NOLINT(runtime/int)
+               model.num_leaves_total);
+  }
+
   const size_t curve_len = static_cast<size_t>(model.num_leaves_total) *
                            static_cast<size_t>(model.num_times);
-  if (static_cast<int32_t>(model.leaf_mortality.size()) != model.num_leaves_total ||
+  if (model.leaf_mortality.size() != static_cast<size_t>(model.num_leaves_total) ||
       model.leaf_chf.size() != curve_len ||
       model.leaf_surv.size() != curve_len) {
     Log::Fatal("%s: leaf curve array size mismatch.", context);
   }
   for (int32_t l = 0; l < model.num_leaves_total; ++l) {
-    if (!std::isfinite(model.leaf_mortality[static_cast<size_t>(l)]) ||
-        model.leaf_mortality[static_cast<size_t>(l)] < 0.0) {
+    const double mort = model.leaf_mortality[static_cast<size_t>(l)];
+    if (!std::isfinite(mort) || mort < 0.0) {
       Log::Fatal("%s: invalid leaf_mortality[%d].", context, l);
     }
     const size_t base = static_cast<size_t>(l) * static_cast<size_t>(model.num_times);
+    double sum_h = 0.0;
     for (int32_t m = 0; m < model.num_times; ++m) {
       const float h = model.leaf_chf[base + static_cast<size_t>(m)];
       const float s = model.leaf_surv[base + static_cast<size_t>(m)];
@@ -1408,14 +1553,33 @@ void ValidateSurvivalForestModel(const SurvivalForestModel& model, const char* c
           Log::Fatal("%s: non-monotone leaf curve at leaf %d time %d.", context, l, m);
         }
       }
+      sum_h += static_cast<double>(h);
+    }
+    if (std::fabs(mort - sum_h) > 1e-3 * std::max<double>(1.0, sum_h)) {
+      Log::Fatal("%s: leaf_mortality[%d] (%g) inconsistent with sum(leaf_chf) (%g).",
+                 context, l, mort, sum_h);
     }
   }
-  if (static_cast<int32_t>(model.feature_importances.size()) != model.num_features) {
+  if (model.feature_importances.size() != static_cast<size_t>(model.num_features)) {
     Log::Fatal("%s: feature_importances size mismatch.", context);
   }
+  for (int32_t f = 0; f < model.num_features; ++f) {
+    const double imp = model.feature_importances[static_cast<size_t>(f)];
+    if (!std::isfinite(imp) || imp < 0.0) {
+      Log::Fatal("%s: invalid feature_importances[%d].", context, f);
+    }
+  }
+  if (!model.has_oob && !model.oob_risk.empty()) {
+    Log::Fatal("%s: oob_risk must be empty when has_oob is false.", context);
+  }
   if (!model.feature_names.empty() &&
-      static_cast<int32_t>(model.feature_names.size()) != model.num_features) {
+      model.feature_names.size() != static_cast<size_t>(model.num_features)) {
     Log::Fatal("%s: feature_names size mismatch.", context);
+  }
+  for (const auto& nm : model.feature_names) {
+    if (nm.size() > static_cast<size_t>(kSurvivalMaxFeatureNameLen)) {
+      Log::Fatal("%s: feature_name exceeds maximum length.", context);
+    }
   }
 }
 
@@ -1460,10 +1624,12 @@ void FitSurvivalForest(const float* data_row_major,
   model->time_grid = binned.time_grid;
   model->feature_importances.assign(static_cast<size_t>(ncol), 0.0);
 
+  std::vector<int32_t> tree_attempts(static_cast<size_t>(cfg.num_trees), 0);
+
   if (cfg.use_cuda != 0) {
 #ifdef USE_CUDA
     model->trained_on_cuda = true;
-    FitSurvivalForestCUDA(binned, cfg, model.get());
+    FitSurvivalForestCUDA(binned, cfg, num_threads, model.get(), &tree_attempts);
 #else
     Log::Fatal("FitSurvivalForest: use_cuda=1 requested but Falcata was built without CUDA.");
 #endif
@@ -1481,34 +1647,41 @@ void FitSurvivalForest(const float* data_row_major,
     }
     OMP_THROW_EX();
 
-    // Pack into compact CSR forest arrays.
+    // Checked 64-bit accumulation before packing into compact CSR forest arrays.
     model->tree_node_offsets.resize(static_cast<size_t>(cfg.num_trees) + 1, 0);
-    int32_t total_nodes = 0;
-    int32_t total_leaves = 0;
+    int64_t total_nodes_64 = 0;
+    int64_t total_leaves_64 = 0;
     for (int32_t t = 0; t < cfg.num_trees; ++t) {
-      model->tree_node_offsets[static_cast<size_t>(t)] = total_nodes;
-      total_nodes += static_cast<int32_t>(trees[static_cast<size_t>(t)].node_feature.size());
-      total_leaves += trees[static_cast<size_t>(t)].num_leaves;
+      tree_attempts[static_cast<size_t>(t)] = trees[static_cast<size_t>(t)].sample_attempt;
+      model->tree_node_offsets[static_cast<size_t>(t)] = static_cast<int32_t>(total_nodes_64);
+      total_nodes_64 += static_cast<int64_t>(trees[static_cast<size_t>(t)].node_feature.size());
+      total_leaves_64 += static_cast<int64_t>(trees[static_cast<size_t>(t)].num_leaves);
+      if (total_nodes_64 > std::numeric_limits<int32_t>::max() ||
+          total_leaves_64 > std::numeric_limits<int32_t>::max()) {
+        Log::Fatal("FitSurvivalForest: forest exceeds int32 node/leaf CSR capacity.");
+      }
     }
-    model->tree_node_offsets[static_cast<size_t>(cfg.num_trees)] = total_nodes;
-    model->num_leaves_total = total_leaves;
+    model->tree_node_offsets[static_cast<size_t>(cfg.num_trees)] =
+        static_cast<int32_t>(total_nodes_64);
+    model->num_leaves_total = static_cast<int32_t>(total_leaves_64);
 
-    model->node_feature.resize(static_cast<size_t>(total_nodes));
-    model->node_left.resize(static_cast<size_t>(total_nodes));
-    model->node_right.resize(static_cast<size_t>(total_nodes));
-    model->node_threshold.resize(static_cast<size_t>(total_nodes));
-    model->node_default_left.resize(static_cast<size_t>(total_nodes));
-    model->node_leaf_id.resize(static_cast<size_t>(total_nodes));
+    const size_t total_nodes = static_cast<size_t>(total_nodes_64);
+    const size_t total_leaves = static_cast<size_t>(total_leaves_64);
+    const size_t M = static_cast<size_t>(binned.num_times);
+    model->node_feature.resize(total_nodes);
+    model->node_left.resize(total_nodes);
+    model->node_right.resize(total_nodes);
+    model->node_threshold.resize(total_nodes);
+    model->node_default_left.resize(total_nodes);
+    model->node_leaf_id.resize(total_nodes);
+    model->leaf_mortality.resize(total_leaves);
+    model->leaf_chf.resize(total_leaves * M);
+    model->leaf_surv.resize(total_leaves * M);
 
-    const int32_t M = binned.num_times;
-    model->leaf_mortality.resize(static_cast<size_t>(total_leaves));
-    model->leaf_chf.resize(static_cast<size_t>(total_leaves) * static_cast<size_t>(M));
-    model->leaf_surv.resize(static_cast<size_t>(total_leaves) * static_cast<size_t>(M));
-
-    int32_t leaf_offset = 0;
+    int64_t leaf_offset = 0;
     for (int32_t t = 0; t < cfg.num_trees; ++t) {
       const auto& tr = trees[static_cast<size_t>(t)];
-      const int32_t node_off = model->tree_node_offsets[static_cast<size_t>(t)];
+      const size_t node_off = static_cast<size_t>(model->tree_node_offsets[static_cast<size_t>(t)]);
       const size_t nn = tr.node_feature.size();
       std::memcpy(model->node_feature.data() + node_off, tr.node_feature.data(),
                   nn * sizeof(int32_t));
@@ -1522,17 +1695,15 @@ void FitSurvivalForest(const float* data_row_major,
                   nn * sizeof(uint8_t));
       for (size_t u = 0; u < nn; ++u) {
         const int32_t lid = tr.node_leaf_local_id[u];
-        model->node_leaf_id[static_cast<size_t>(node_off) + u] =
-            (lid >= 0) ? (leaf_offset + lid) : -1;
+        model->node_leaf_id[node_off + u] =
+            (lid >= 0) ? static_cast<int32_t>(leaf_offset + lid) : -1;
       }
-      std::memcpy(model->leaf_mortality.data() + leaf_offset, tr.leaf_mortality.data(),
-                  static_cast<size_t>(tr.num_leaves) * sizeof(double));
-      std::memcpy(model->leaf_chf.data() + static_cast<size_t>(leaf_offset) * static_cast<size_t>(M),
-                  tr.leaf_chf.data(),
-                  static_cast<size_t>(tr.num_leaves) * static_cast<size_t>(M) * sizeof(float));
-      std::memcpy(model->leaf_surv.data() + static_cast<size_t>(leaf_offset) * static_cast<size_t>(M),
-                  tr.leaf_surv.data(),
-                  static_cast<size_t>(tr.num_leaves) * static_cast<size_t>(M) * sizeof(float));
+      const size_t loff = static_cast<size_t>(leaf_offset);
+      const size_t nl = static_cast<size_t>(tr.num_leaves);
+      std::memcpy(model->leaf_mortality.data() + loff, tr.leaf_mortality.data(),
+                  nl * sizeof(double));
+      std::memcpy(model->leaf_chf.data() + loff * M, tr.leaf_chf.data(), nl * M * sizeof(float));
+      std::memcpy(model->leaf_surv.data() + loff * M, tr.leaf_surv.data(), nl * M * sizeof(float));
       leaf_offset += tr.num_leaves;
       for (int32_t f = 0; f < ncol; ++f) {
         model->feature_importances[static_cast<size_t>(f)] += tr.feat_imp[static_cast<size_t>(f)];
@@ -1540,15 +1711,13 @@ void FitSurvivalForest(const float* data_row_major,
     }
   }
 
-  // Normalize feature importances to sum to 1 if non-zero.
   double imp_sum = 0.0;
   for (double v : model->feature_importances) imp_sum += v;
   if (imp_sum > 0.0) {
     for (double& v : model->feature_importances) v /= imp_sum;
   }
 
-  // Compute OOB risk & OOB C-index identically for both CPU and CUDA models.
-  FinalizeOOBFromModel(binned, cfg, time, event, sample_weight, data_row_major,
+  FinalizeOOBFromModel(binned, cfg, tree_attempts, time, event, sample_weight, data_row_major,
                        num_threads, model.get());
 
   ValidateSurvivalForestModel(*model, "FitSurvivalForest");
@@ -1732,6 +1901,7 @@ double ComputeSurvivalConcordanceIndex(const double* time,
 
   std::vector<int64_t> active;
   active.reserve(static_cast<size_t>(nrow));
+  double max_w = 0.0;
   for (int64_t i = 0; i < nrow; ++i) {
     if (!std::isfinite(time[i]) || time[i] < 0.0) {
       Log::Fatal("ComputeSurvivalConcordanceIndex: invalid time[%lld].",
@@ -1748,22 +1918,23 @@ double ComputeSurvivalConcordanceIndex(const double* time,
     }
     if (w > 0.0) {
       if (!std::isfinite(risk_score[i])) {
-        return std::numeric_limits<double>::quiet_NaN();
+        Log::Fatal("ComputeSurvivalConcordanceIndex: non-finite risk_score[%lld].",
+                   static_cast<long long>(i));  // NOLINT(runtime/int)
       }
+      if (w > max_w) max_w = w;
       active.push_back(i);
     }
   }
   const size_t n = active.size();
-  if (n <= 1) return 0.5;
+  if (n <= 1 || !(max_w > 0.0)) return 0.5;
+  const double inv_max_w = (sample_weight != nullptr) ? (1.0 / max_w) : 1.0;
 
-  // Coordinate-compress risk scores into 1..M.
   std::vector<double> uniq_risk(n);
   for (size_t k = 0; k < n; ++k) uniq_risk[k] = risk_score[active[k]];
   std::sort(uniq_risk.begin(), uniq_risk.end());
   uniq_risk.erase(std::unique(uniq_risk.begin(), uniq_risk.end()), uniq_risk.end());
   const size_t m = uniq_risk.size();
 
-  // Sort active rows by descending survival time.
   std::stable_sort(active.begin(), active.end(), [time](int64_t a, int64_t b) {
     return time[a] > time[b];
   });
@@ -1791,17 +1962,34 @@ double ComputeSurvivalConcordanceIndex(const double* time,
   double comparable = 0.0;
   double inserted_w = 0.0;
 
+  // Harrell / scikit-survival tie convention:
+  // At equal time t, censored subjects are assumed to outlive events at t, so we:
+  // 1) insert censored rows at cur_t into the Fenwick tree,
+  // 2) query event rows at cur_t against all inserted rows (t_j > cur_t OR censored at cur_t),
+  // 3) insert event rows at cur_t for smaller-time events.
   size_t idx = 0;
   while (idx < n) {
     const double cur_t = time[active[idx]];
     size_t end = idx;
     while (end < n && time[active[end]] == cur_t) ++end;
 
-    // Query events at cur_t against all rows with strictly larger time t_j > cur_t.
+    // 1. Insert censored rows at cur_t first.
+    for (size_t k = idx; k < end; ++k) {
+      const int64_t row = active[k];
+      if (event[row] != 0u) continue;
+      const double wi = (sample_weight != nullptr) ? (sample_weight[row] * inv_max_w) : 1.0;
+      const size_t rk = static_cast<size_t>(
+          std::lower_bound(uniq_risk.begin(), uniq_risk.end(), risk_score[row]) -
+          uniq_risk.begin()) + static_cast<size_t>(1);
+      bit_add(rk, wi);
+      inserted_w += wi;
+    }
+
+    // 2. Query event rows at cur_t against all observations known to outlive cur_t.
     for (size_t k = idx; k < end; ++k) {
       const int64_t row = active[k];
       if (event[row] == 0u) continue;
-      const double wi = (sample_weight != nullptr) ? sample_weight[row] : 1.0;
+      const double wi = (sample_weight != nullptr) ? (sample_weight[row] * inv_max_w) : 1.0;
       const size_t rk = static_cast<size_t>(
           std::lower_bound(uniq_risk.begin(), uniq_risk.end(), risk_score[row]) -
           uniq_risk.begin()) + static_cast<size_t>(1);
@@ -1812,10 +2000,12 @@ double ComputeSurvivalConcordanceIndex(const double* time,
       concordant += wi * lower_w;
       tied_risk += wi * eq_w;
     }
-    // Insert all rows at cur_t into Fenwick tree for events at strictly smaller times.
+
+    // 3. Insert event rows at cur_t for strictly smaller-time events.
     for (size_t k = idx; k < end; ++k) {
       const int64_t row = active[k];
-      const double wi = (sample_weight != nullptr) ? sample_weight[row] : 1.0;
+      if (event[row] == 0u) continue;
+      const double wi = (sample_weight != nullptr) ? (sample_weight[row] * inv_max_w) : 1.0;
       const size_t rk = static_cast<size_t>(
           std::lower_bound(uniq_risk.begin(), uniq_risk.end(), risk_score[row]) -
           uniq_risk.begin()) + static_cast<size_t>(1);
@@ -1853,9 +2043,6 @@ double ComputeSurvivalIntegratedBrierScore(const double* train_time,
     }
   }
 
-  // Fit Kaplan-Meier censoring survival function G(t) = P(C > t) on training set.
-  // Inverted event indicator: censoring = 1 - train_event.
-  // Ties between event and censoring at the same time: events occur first (still at risk for censoring).
   std::vector<int64_t> ord(static_cast<size_t>(nrow_train));
   std::iota(ord.begin(), ord.end(), 0);
   for (int64_t i = 0; i < nrow_train; ++i) {
@@ -1892,7 +2079,6 @@ double ComputeSurvivalIntegratedBrierScore(const double* train_time,
       }
       ++end;
     }
-    // Events occur before censoring at the same time t.
     const double risk_for_cens = at_risk - n_ev;
     if (n_cens > 0.0 && risk_for_cens > 0.0) {
       G *= (1.0 - n_cens / risk_for_cens);
@@ -1904,7 +2090,6 @@ double ComputeSurvivalIntegratedBrierScore(const double* train_time,
     pos = end;
   }
 
-  // Evaluate right-continuous step function G(t) and left-limit G(t-).
   auto eval_G = [&](double t) -> double {
     auto it = std::upper_bound(km_t.begin(), km_t.end(), t);
     if (it == km_t.begin()) return 1.0;
@@ -1940,6 +2125,14 @@ double ComputeSurvivalIntegratedBrierScore(const double* train_time,
 
   for (int32_t m = 0; m < num_times; ++m) {
     const double tau = time_grid[m];
+    for (int64_t i = 0; i < nrow_test; ++i) {
+      const double s_hat = surv_probs[static_cast<size_t>(i) * static_cast<size_t>(num_times) +
+                                      static_cast<size_t>(m)];
+      if (!std::isfinite(s_hat) || s_hat < 0.0 || s_hat > 1.0) {
+        Log::Fatal("ComputeSurvivalIntegratedBrierScore: surv_probs must be finite and in [0, 1] (got %g).",
+                   s_hat);
+      }
+    }
     const double g_tau = eval_G(tau);
     if (!(g_tau > SurvivalMath::kEps)) continue;
     const double inv_g_tau = 1.0 / g_tau;
@@ -1947,9 +2140,6 @@ double ComputeSurvivalIntegratedBrierScore(const double* train_time,
     for (int64_t i = 0; i < nrow_test; ++i) {
       const double s_hat = surv_probs[static_cast<size_t>(i) * static_cast<size_t>(num_times) +
                                       static_cast<size_t>(m)];
-      if (!std::isfinite(s_hat)) {
-        return std::numeric_limits<double>::quiet_NaN();
-      }
       if (test_time[i] <= tau && test_event[i] != 0u) {
         sum_bs += s_hat * s_hat * inv_G_test_minus[static_cast<size_t>(i)];
       } else if (test_time[i] > tau) {
@@ -1967,23 +2157,25 @@ double ComputeSurvivalIntegratedBrierScore(const double* train_time,
   if (valid_times.size() == 1) {
     return brier_vals[0];
   }
+  // Exact scale-invariant trapezoidal integration over [valid_times.front(), valid_times.back()].
   double area = 0.0;
   for (size_t i = 0; i + 1 < valid_times.size(); ++i) {
     area += 0.5 * (brier_vals[i] + brier_vals[i + 1]) * (valid_times[i + 1] - valid_times[i]);
   }
   const double span = valid_times.back() - valid_times.front();
-  return (span > SurvivalMath::kEps) ? (area / span) : brier_vals[0];
+  return (span > 0.0) ? (area / span) : brier_vals[0];
 }
 
 size_t ComputeSurvivalForestSerializedBytes(const SurvivalForestModel& model) {
+  std::lock_guard<std::mutex> lock(model.sync_mutex);
   ValidateSurvivalForestModel(model, "ComputeSurvivalForestSerializedBytes");
   size_t total = 0;
-  total += 4;  // magic
+  total += 4;                 // magic
   total += sizeof(uint32_t);  // version
   total += 12 * sizeof(int32_t);
   total += 3 * sizeof(double);
   total += sizeof(uint64_t);  // seed
-  total += sizeof(uint8_t);   // has_oob
+  total += sizeof(uint8_t);   // flags
   total += sizeof(double);    // oob_c_index
   auto add_vec = [&](size_t count, size_t elem_sz) {
     total += sizeof(uint64_t) + count * elem_sz;
@@ -2001,7 +2193,7 @@ size_t ComputeSurvivalForestSerializedBytes(const SurvivalForestModel& model) {
   add_vec(model.leaf_surv.size(), sizeof(float));
   add_vec(model.feature_importances.size(), sizeof(double));
   add_vec(model.oob_risk.size(), sizeof(double));
-  total += sizeof(uint64_t);  // feature_names count
+  total += sizeof(uint64_t);
   for (const auto& s : model.feature_names) {
     total += sizeof(uint64_t) + s.size();
   }
@@ -2010,9 +2202,9 @@ size_t ComputeSurvivalForestSerializedBytes(const SurvivalForestModel& model) {
 
 void SerializeSurvivalForest(const SurvivalForestModel& model, std::string* out_bytes) {
   if (out_bytes == nullptr) Log::Fatal("SerializeSurvivalForest: null out_bytes.");
+  std::lock_guard<std::mutex> lock(model.sync_mutex);
   ValidateSurvivalForestModel(model, "SerializeSurvivalForest");
   out_bytes->clear();
-  out_bytes->reserve(ComputeSurvivalForestSerializedBytes(model));
 
   out_bytes->append(kSFMagic, 4);
   WriteScalar(out_bytes, kSFVersion);
@@ -2101,8 +2293,19 @@ void DeserializeSurvivalForest(const char* buffer,
   ok = ok && ReadScalar(buffer, buffer_len, &pos, &model->seed);
   ok = ok && ReadScalar(buffer, buffer_len, &pos, &flags);
   ok = ok && ReadScalar(buffer, buffer_len, &pos, &model->oob_c_index);
+  if (!ok) {
+    Log::Fatal("DeserializeSurvivalForest: truncated header.");
+  }
   model->honest = (flags & 1u) != 0u ? 1 : 0;
   model->has_oob = (flags & 2u) != 0u;
+
+  // Validate header dimensions before allocating any variable-length vectors.
+  if (model->num_trees <= 0 || model->num_trees > 100000 ||
+      model->num_features <= 0 ||
+      model->num_times <= 0 || model->num_times > kSurvivalMaxTimeGridCap ||
+      model->num_leaves_total <= 0) {
+    Log::Fatal("DeserializeSurvivalForest: invalid header dimensions.");
+  }
 
   ok = ok && ReadVec(buffer, buffer_len, &pos, &model->time_grid);
   ok = ok && ReadVec(buffer, buffer_len, &pos, &model->tree_node_offsets);
@@ -2120,14 +2323,17 @@ void DeserializeSurvivalForest(const char* buffer,
 
   uint64_t n_names = 0;
   ok = ok && ReadScalar(buffer, buffer_len, &pos, &n_names);
-  if (!ok || (n_names != 0 && n_names != static_cast<uint64_t>(model->num_features))) {
+  if (!ok ||
+      (n_names != 0 && n_names != static_cast<uint64_t>(model->num_features)) ||
+      n_names > (buffer_len - pos) / sizeof(uint64_t) ||
+      model->feature_importances.size() != static_cast<size_t>(model->num_features)) {
     Log::Fatal("DeserializeSurvivalForest: truncated or corrupted buffer.");
   }
   model->feature_names.reserve(static_cast<size_t>(n_names));
   for (uint64_t i = 0; i < n_names; ++i) {
     uint64_t slen = 0;
     if (!ReadScalar(buffer, buffer_len, &pos, &slen) ||
-        slen > static_cast<uint64_t>(kMaxSerializedNameLen) ||
+        slen > static_cast<uint64_t>(kSurvivalMaxFeatureNameLen) ||
         slen > buffer_len - pos) {
       Log::Fatal("DeserializeSurvivalForest: truncated or oversized feature_name.");
     }

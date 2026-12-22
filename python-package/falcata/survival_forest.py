@@ -7,7 +7,7 @@ import weakref
 from dataclasses import dataclass
 from os import environ
 from pathlib import Path
-from typing import Any, Optional, Sequence, Tuple, Union
+from typing import Any, Dict, Optional, Sequence, Tuple, Union
 
 import numpy as np
 
@@ -20,6 +20,10 @@ __all__ = [
     "integrated_brier_score",
 ]
 
+_INT32_MIN = -(1 << 31)
+_INT32_MAX = (1 << 31) - 1
+_UINT64_MAX = (1 << 64) - 1
+
 _CRITERION_MAP = {
     "logrank": 0,
     "logrank_score": 1,
@@ -28,12 +32,19 @@ _CRITERION_MAP = {
     "gehan_breslow": 2,
 }
 
+_INV_CRITERION_MAP = {
+    0: "logrank",
+    1: "logrank_score",
+    2: "breslow",
+}
+
 _FLC_SF_FIT: Any = None
 _FLC_SF_FREE: Any = None
 _FLC_SF_PREDICT_RISK: Any = None
 _FLC_SF_PREDICT_CHF: Any = None
 _FLC_SF_PREDICT_SURV: Any = None
 _FLC_SF_GET_INFO: Any = None
+_FLC_SF_GET_CONFIG: Any = None
 _FLC_SF_SET_FEATURE_NAMES: Any = None
 _FLC_SF_GET_FEATURE_NAMES: Any = None
 _FLC_SF_SAVE_TO_FILE: Any = None
@@ -117,6 +128,25 @@ if environ.get("FALCATA_BUILD_DOC", "False") != "True":
         ctypes.c_void_p,  # out_feature_importances
         ctypes.c_void_p,  # out_oob_risk
     )(("FLC_SurvivalForestGetInfo", _LIB))
+    _FLC_SF_GET_CONFIG = ctypes.CFUNCTYPE(
+        ctypes.c_int,
+        ctypes.c_void_p,  # handle
+        ctypes.POINTER(ctypes.c_int32),  # out_num_trees
+        ctypes.POINTER(ctypes.c_int32),  # out_max_depth
+        ctypes.POINTER(ctypes.c_int32),  # out_max_leaves
+        ctypes.POINTER(ctypes.c_int32),  # out_max_bins
+        ctypes.POINTER(ctypes.c_int32),  # out_max_time_grid
+        ctypes.POINTER(ctypes.c_int32),  # out_min_samples_leaf
+        ctypes.POINTER(ctypes.c_int32),  # out_min_events_leaf
+        ctypes.POINTER(ctypes.c_int32),  # out_criterion
+        ctypes.POINTER(ctypes.c_int32),  # out_bootstrap
+        ctypes.POINTER(ctypes.c_double),  # out_subsample_fraction
+        ctypes.POINTER(ctypes.c_double),  # out_colsample_fraction
+        ctypes.POINTER(ctypes.c_int32),  # out_honest
+        ctypes.POINTER(ctypes.c_double),  # out_honest_fraction
+        ctypes.POINTER(ctypes.c_int32),  # out_has_oob
+        ctypes.POINTER(ctypes.c_uint64),  # out_seed
+    )(("FLC_SurvivalForestGetConfig", _LIB))
     _FLC_SF_SET_FEATURE_NAMES = ctypes.CFUNCTYPE(
         ctypes.c_int,
         ctypes.c_void_p,  # handle
@@ -180,6 +210,24 @@ if environ.get("FALCATA_BUILD_DOC", "False") != "True":
     )(("FLC_SurvivalIntegratedBrierScore", _LIB))
 
 
+def _check_int32(val: int, name: str) -> ctypes.c_int32:
+    if isinstance(val, bool) or not isinstance(val, (int, np.integer)):
+        raise TypeError(f"{name} must be an integer, got {type(val).__name__}.")
+    iv = int(val)
+    if iv < _INT32_MIN or iv > _INT32_MAX:
+        raise ValueError(f"{name} ({iv}) is outside the 32-bit signed integer range.")
+    return ctypes.c_int32(iv)
+
+
+def _check_uint64(val: int, name: str) -> ctypes.c_uint64:
+    if isinstance(val, bool) or not isinstance(val, (int, np.integer)):
+        raise TypeError(f"{name} must be an integer, got {type(val).__name__}.")
+    iv = int(val)
+    if iv < 0 or iv > _UINT64_MAX:
+        raise ValueError(f"{name} ({iv}) is outside the 64-bit unsigned integer range.")
+    return ctypes.c_uint64(iv)
+
+
 class _RSFHandleBox:
     """Reference-counted C++ SurvivalForestHandle owner for thread-safe lifecycle management."""
 
@@ -212,46 +260,55 @@ def _as_2d_float32(X: Any) -> Tuple[np.ndarray, Optional[Tuple[str, ...]]]:
     feat_names: Optional[Tuple[str, ...]] = None
     if hasattr(X, "columns"):
         feat_names = tuple(str(c) for c in X.columns)
-    arr = np.asarray(X, dtype=np.float32)
-    if arr.ndim != 2:
-        raise ValueError(f"Expected 2D array for X, got shape {arr.shape}.")
-    return np.ascontiguousarray(arr, dtype=np.float32), feat_names
+    arr = np.asarray(X)
+    if np.iscomplexobj(arr):
+        raise ValueError("X must be real-valued.")
+    arr_f32 = np.asarray(arr, dtype=np.float32)
+    if arr_f32.ndim != 2:
+        raise ValueError(f"Expected 2D array for X, got shape {arr_f32.shape}.")
+    return np.ascontiguousarray(arr_f32, dtype=np.float32), feat_names
 
 
-def _unpack_survival_targets(
-    time: Any,
-    event: Optional[Any],
-) -> Tuple[np.ndarray, np.ndarray]:
-    """Accept either (time, event) arrays or a scikit-survival structured array with 2 fields."""
-    arr_t = np.asarray(time)
-    if event is None:
-        if arr_t.dtype.names is not None and len(arr_t.dtype.names) == 2:
-            # scikit-survival convention: (event_bool, time_float)
-            f0, f1 = arr_t.dtype.names
-            ev_raw = arr_t[f0]
-            tm_raw = arr_t[f1]
-            if ev_raw.dtype.kind == "b" or np.issubdtype(ev_raw.dtype, np.integer):
-                ev_arr = np.ascontiguousarray(ev_raw.astype(np.uint8))
-                tm_arr = np.ascontiguousarray(tm_raw.astype(np.float64))
-                return tm_arr, ev_arr
-        raise ValueError("event must be provided unless time is a structured (event, time) array.")
-
+def _validate_and_convert_targets(time_raw: Any, event_raw: Any) -> Tuple[np.ndarray, np.ndarray]:
+    arr_t = np.asarray(time_raw)
+    arr_e = np.asarray(event_raw)
+    if arr_t.ndim != 1:
+        raise ValueError(f"time must be 1D, got shape {arr_t.shape}.")
+    if arr_e.ndim != 1:
+        raise ValueError(f"event must be 1D, got shape {arr_e.shape}.")
     if np.iscomplexobj(arr_t):
         raise ValueError("time must be real-valued.")
-    tm_arr = np.ascontiguousarray(arr_t, dtype=np.float64).ravel()
-    arr_e = np.asarray(event)
     if np.iscomplexobj(arr_e):
         raise ValueError("event must be binary (0/1 or bool).")
+    tm_arr = np.ascontiguousarray(arr_t, dtype=np.float64)
     if arr_e.dtype.kind == "b":
-        ev_arr = np.ascontiguousarray(arr_e.astype(np.uint8)).ravel()
+        ev_arr = np.ascontiguousarray(arr_e.astype(np.uint8))
+    elif np.issubdtype(arr_e.dtype, np.integer):
+        if not np.all((arr_e == 0) | (arr_e == 1)):
+            raise ValueError("event values must be strictly 0/1 or boolean.")
+        ev_arr = np.ascontiguousarray(arr_e.astype(np.uint8))
     else:
-        ev_f = np.asarray(arr_e, dtype=np.float64).ravel()
+        ev_f = np.asarray(arr_e, dtype=np.float64)
         if not np.all(np.isfinite(ev_f)) or not np.all((ev_f == 0.0) | (ev_f == 1.0)):
             raise ValueError("event values must be strictly 0/1 or boolean.")
         ev_arr = np.ascontiguousarray(ev_f.astype(np.uint8))
     if tm_arr.shape[0] != ev_arr.shape[0]:
         raise ValueError(f"time and event length mismatch ({tm_arr.shape[0]} vs {ev_arr.shape[0]}).")
     return tm_arr, ev_arr
+
+
+def _unpack_survival_targets(
+    time: Any,
+    event: Optional[Any],
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Accept either (time, event) arrays or a 1D scikit-survival structured (event, time) array."""
+    if event is None:
+        arr_t = np.asarray(time)
+        if arr_t.ndim != 1 or arr_t.dtype.names is None or len(arr_t.dtype.names) != 2:
+            raise ValueError("event must be provided unless time is a 1D structured (event, time) array.")
+        f0, f1 = arr_t.dtype.names
+        return _validate_and_convert_targets(arr_t[f1], arr_t[f0])
+    return _validate_and_convert_targets(time, event)
 
 
 def _resolve_device(device: str) -> int:
@@ -265,11 +322,65 @@ def _resolve_device(device: str) -> int:
     raise ValueError(f"Unknown device {device!r}; expected 'cpu', 'cuda', or 'auto'.")
 
 
-def _read_state_from_handle(
-    raw_handle: ctypes.c_void_p,
+def _read_config_from_handle(handle: ctypes.c_void_p) -> Dict[str, Any]:
+    n_trees = ctypes.c_int32(0)
+    max_depth = ctypes.c_int32(0)
+    max_leaves = ctypes.c_int32(0)
+    max_bins = ctypes.c_int32(0)
+    max_time_grid = ctypes.c_int32(0)
+    min_samples = ctypes.c_int32(0)
+    min_events = ctypes.c_int32(0)
+    criterion = ctypes.c_int32(0)
+    bootstrap = ctypes.c_int32(0)
+    sub_frac = ctypes.c_double(0.0)
+    col_frac = ctypes.c_double(0.0)
+    honest = ctypes.c_int32(0)
+    honest_frac = ctypes.c_double(0.0)
+    has_oob = ctypes.c_int32(0)
+    seed = ctypes.c_uint64(0)
+    _safe_call(
+        _FLC_SF_GET_CONFIG(
+            handle,
+            ctypes.byref(n_trees),
+            ctypes.byref(max_depth),
+            ctypes.byref(max_leaves),
+            ctypes.byref(max_bins),
+            ctypes.byref(max_time_grid),
+            ctypes.byref(min_samples),
+            ctypes.byref(min_events),
+            ctypes.byref(criterion),
+            ctypes.byref(bootstrap),
+            ctypes.byref(sub_frac),
+            ctypes.byref(col_frac),
+            ctypes.byref(honest),
+            ctypes.byref(honest_frac),
+            ctypes.byref(has_oob),
+            ctypes.byref(seed),
+        )
+    )
+    return {
+        "n_estimators": int(n_trees.value),
+        "max_depth": int(max_depth.value),
+        "max_leaves": int(max_leaves.value),
+        "max_bins": int(max_bins.value),
+        "max_time_grid": int(max_time_grid.value),
+        "min_samples_leaf": int(min_samples.value),
+        "min_events_leaf": int(min_events.value),
+        "criterion": _INV_CRITERION_MAP.get(int(criterion.value), "logrank"),
+        "bootstrap": bool(bootstrap.value),
+        "subsample_fraction": float(sub_frac.value),
+        "colsample_fraction": None if col_frac.value <= 0.0 else float(col_frac.value),
+        "honest": bool(honest.value),
+        "honest_fraction": float(honest_frac.value),
+        "oob_score": bool(has_oob.value),
+        "random_state": int(seed.value),
+    }
+
+
+def _read_state_from_box(
+    box: _RSFHandleBox,
     fallback_feature_names: Optional[Tuple[str, ...]] = None,
 ) -> _FittedRSFState:
-    box = _RSFHandleBox(raw_handle)
     n_trees = ctypes.c_int32(0)
     n_feat = ctypes.c_int32(0)
     n_times = ctypes.c_int32(0)
@@ -369,15 +480,25 @@ def concordance_index(
     risk_score: Any,
     sample_weight: Optional[Any] = None,
 ) -> float:
-    """Compute exact O(N log N) Harrell's Concordance Index (higher risk = shorter survival)."""
+    """Compute exact O(N log N) Harrell's Concordance Index (higher risk = shorter survival).
+
+    Follows Harrell / scikit-survival tie conventions: tied (event, censored) pairs at the
+    same time are comparable (censored outlives event); tied (event, event) pairs are excluded.
+    """
     tm, ev = _unpack_survival_targets(time, event)
-    risk = np.ascontiguousarray(np.asarray(risk_score, dtype=np.float64)).ravel()
+    arr_r = np.asarray(risk_score)
+    if arr_r.ndim != 1 or np.iscomplexobj(arr_r):
+        raise ValueError("risk_score must be a 1D real-valued array.")
+    risk = np.ascontiguousarray(arr_r, dtype=np.float64)
     if risk.shape[0] != tm.shape[0]:
         raise ValueError(f"risk_score length mismatch ({risk.shape[0]} vs {tm.shape[0]}).")
     sw_ptr = None
     sw_arr: Optional[np.ndarray] = None
     if sample_weight is not None:
-        sw_arr = np.ascontiguousarray(np.asarray(sample_weight, dtype=np.float64)).ravel()
+        arr_w = np.asarray(sample_weight)
+        if arr_w.ndim != 1 or np.iscomplexobj(arr_w):
+            raise ValueError("sample_weight must be a 1D real-valued array.")
+        sw_arr = np.ascontiguousarray(arr_w, dtype=np.float64)
         if sw_arr.shape[0] != tm.shape[0]:
             raise ValueError("sample_weight length mismatch.")
         sw_ptr = sw_arr.ctypes.data_as(ctypes.c_void_p)
@@ -406,10 +527,17 @@ def integrated_brier_score(
     """Compute Graf et al. (1999) IPCW Integrated Brier Score across time_grid."""
     tr_t, tr_e = _unpack_survival_targets(train_time, train_event)
     te_t, te_e = _unpack_survival_targets(test_time, test_event)
-    tg = np.ascontiguousarray(np.asarray(time_grid, dtype=np.float64)).ravel()
-    sp = np.ascontiguousarray(np.asarray(survival_probs, dtype=np.float64))
+    arr_tg = np.asarray(time_grid)
+    if arr_tg.ndim != 1 or np.iscomplexobj(arr_tg):
+        raise ValueError("time_grid must be a 1D real-valued array.")
+    tg = np.ascontiguousarray(arr_tg, dtype=np.float64)
+    arr_sp = np.asarray(survival_probs)
+    if np.iscomplexobj(arr_sp):
+        raise ValueError("survival_probs must be real-valued.")
+    sp = np.ascontiguousarray(arr_sp, dtype=np.float64)
     if sp.ndim != 2 or sp.shape != (te_t.shape[0], tg.shape[0]):
         raise ValueError(f"survival_probs must have shape {(te_t.shape[0], tg.shape[0])}, got {sp.shape}.")
+    num_times_c = _check_int32(tg.shape[0], "len(time_grid)")
     out = ctypes.c_double(0.0)
     _safe_call(
         _FLC_SF_IBS(
@@ -421,7 +549,7 @@ def integrated_brier_score(
             ctypes.c_int64(te_t.shape[0]),
             sp.ctypes.data_as(ctypes.c_void_p),
             tg.ctypes.data_as(ctypes.c_void_p),
-            ctypes.c_int32(tg.shape[0]),
+            num_times_c,
             ctypes.byref(out),
         )
     )
@@ -431,10 +559,11 @@ def integrated_brier_score(
 class RandomSurvivalForest:
     """CPU & CUDA Random Survival Forest (Ishwaran et al., 2008).
 
-    Supports exact Mantel-Haenszel log-rank splitting (``"logrank"``), fast Martingale-residual
-    log-rank score splitting (``"logrank_score"``), and Gehan-Breslow risk-set-weighted log-rank
-    splitting (``"breslow"``), optional honest structure/estimation splitting, Nelson-Aalen CHF
-    and Kaplan-Meier survival curve prediction, OOB C-index, and binary serialization.
+    Supports exact Mantel-Haenszel log-rank splitting (``"logrank"``), finite-sample
+    Martingale-residual log-rank score splitting (``"logrank_score"``), and Gehan-Breslow
+    risk-set-weighted log-rank splitting (``"breslow"``), strictly disjoint honest
+    structure/estimation splitting with ancestor backoff, exact uncoarsened Nelson-Aalen CHF
+    and Kaplan-Meier survival curve prediction, OOB Harrell's C-index, and binary serialization.
     """
 
     def __init__(
@@ -458,13 +587,13 @@ class RandomSurvivalForest:
         random_state: int = 42,
         n_jobs: int = 0,
     ) -> None:
-        self.n_estimators = int(n_estimators)
-        self.max_depth = int(max_depth)
-        self.max_leaves = int(max_leaves)
-        self.max_bins = int(max_bins)
-        self.max_time_grid = int(max_time_grid)
-        self.min_samples_leaf = int(min_samples_leaf)
-        self.min_events_leaf = int(min_events_leaf)
+        self.n_estimators = n_estimators
+        self.max_depth = max_depth
+        self.max_leaves = max_leaves
+        self.max_bins = max_bins
+        self.max_time_grid = max_time_grid
+        self.min_samples_leaf = min_samples_leaf
+        self.min_events_leaf = min_events_leaf
         self.criterion = str(criterion)
         self.bootstrap = bool(bootstrap)
         self.subsample_fraction = float(subsample_fraction)
@@ -473,9 +602,9 @@ class RandomSurvivalForest:
         self.honest_fraction = float(honest_fraction)
         self.oob_score = bool(oob_score)
         self.device = str(device)
-        self.gpu_device_id = int(gpu_device_id)
-        self.random_state = int(random_state)
-        self.n_jobs = int(n_jobs)
+        self.gpu_device_id = gpu_device_id
+        self.random_state = random_state
+        self.n_jobs = n_jobs
         self._state_lock = threading.RLock()
         self._state: Optional[_FittedRSFState] = None
 
@@ -537,8 +666,20 @@ class RandomSurvivalForest:
         crit_id = _CRITERION_MAP[crit_key]
         use_cuda = _resolve_device(self.device)
 
+        n_estimators_c = _check_int32(self.n_estimators, "n_estimators")
+        max_depth_c = _check_int32(self.max_depth, "max_depth")
+        max_leaves_c = _check_int32(self.max_leaves, "max_leaves")
+        max_bins_c = _check_int32(self.max_bins, "max_bins")
+        max_time_grid_c = _check_int32(self.max_time_grid, "max_time_grid")
+        min_samples_c = _check_int32(self.min_samples_leaf, "min_samples_leaf")
+        min_events_c = _check_int32(self.min_events_leaf, "min_events_leaf")
+        gpu_dev_c = _check_int32(self.gpu_device_id, "gpu_device_id")
+        seed_c = _check_uint64(self.random_state, "random_state")
+        n_jobs_c = _check_int32(self.n_jobs, "n_jobs")
+
         X_f32, df_names = _as_2d_float32(X)
         nrow, ncol = X_f32.shape
+        ncol_c = _check_int32(ncol, "X.shape[1]")
         tm, ev = _unpack_survival_targets(time, event)
         if tm.shape[0] != nrow:
             raise ValueError(f"X has {nrow} rows, but time/event has {tm.shape[0]} rows.")
@@ -548,38 +689,45 @@ class RandomSurvivalForest:
             names_list = [str(n) for n in feature_names]
             if len(names_list) != ncol:
                 raise ValueError(f"feature_names length ({len(names_list)}) must match X.shape[1] ({ncol}).")
+            for nm in names_list:
+                if "\x00" in nm:
+                    raise ValueError("feature_names must not contain embedded NUL characters.")
             resolved_names = tuple(names_list)
         elif df_names is not None:
+            for nm in df_names:
+                if "\x00" in nm:
+                    raise ValueError("feature_names must not contain embedded NUL characters.")
             resolved_names = df_names
 
         sw_ptr = None
         sw_arr: Optional[np.ndarray] = None
         if sample_weight is not None:
-            sw_arr = np.ascontiguousarray(np.asarray(sample_weight, dtype=np.float64)).ravel()
+            arr_w = np.asarray(sample_weight)
+            if arr_w.ndim != 1 or np.iscomplexobj(arr_w):
+                raise ValueError("sample_weight must be a 1D real-valued array.")
+            sw_arr = np.ascontiguousarray(arr_w, dtype=np.float64)
             if sw_arr.shape[0] != nrow:
                 raise ValueError(f"sample_weight length ({sw_arr.shape[0]}) must match nrow ({nrow}).")
             sw_ptr = sw_arr.ctypes.data_as(ctypes.c_void_p)
 
         colsample = 0.0 if self.colsample_fraction is None else float(self.colsample_fraction)
-        if self.random_state < 0:
-            raise ValueError("random_state must be >= 0.")
 
         out_handle = ctypes.c_void_p(None)
         _safe_call(
             _FLC_SF_FIT(
                 X_f32.ctypes.data_as(ctypes.c_void_p),
                 ctypes.c_int64(nrow),
-                ctypes.c_int32(ncol),
+                ncol_c,
                 tm.ctypes.data_as(ctypes.c_void_p),
                 ev.ctypes.data_as(ctypes.c_void_p),
                 sw_ptr,
-                ctypes.c_int32(self.n_estimators),
-                ctypes.c_int32(self.max_depth),
-                ctypes.c_int32(self.max_leaves),
-                ctypes.c_int32(self.max_bins),
-                ctypes.c_int32(self.max_time_grid),
-                ctypes.c_int32(self.min_samples_leaf),
-                ctypes.c_int32(self.min_events_leaf),
+                n_estimators_c,
+                max_depth_c,
+                max_leaves_c,
+                max_bins_c,
+                max_time_grid_c,
+                min_samples_c,
+                min_events_c,
                 ctypes.c_int32(crit_id),
                 ctypes.c_int32(1 if self.bootstrap else 0),
                 ctypes.c_double(self.subsample_fraction),
@@ -588,19 +736,21 @@ class RandomSurvivalForest:
                 ctypes.c_double(self.honest_fraction),
                 ctypes.c_int32(1 if self.oob_score else 0),
                 ctypes.c_int32(use_cuda),
-                ctypes.c_int32(self.gpu_device_id),
-                ctypes.c_uint64(self.random_state),
-                ctypes.c_int32(self.n_jobs),
+                gpu_dev_c,
+                seed_c,
+                n_jobs_c,
                 ctypes.byref(out_handle),
             )
         )
+        # Assume ownership immediately so exceptions in metadata setup never leak the native handle.
+        box = _RSFHandleBox(out_handle)
 
         if resolved_names is not None:
             enc = [n.encode("utf-8") for n in resolved_names]
             arr_c = (ctypes.c_char_p * len(enc))(*enc)
-            _safe_call(_FLC_SF_SET_FEATURE_NAMES(out_handle, arr_c, ctypes.c_int32(len(enc))))
+            _safe_call(_FLC_SF_SET_FEATURE_NAMES(box.handle, arr_c, ctypes.c_int32(len(enc))))
 
-        new_state = _read_state_from_handle(out_handle, fallback_feature_names=resolved_names)
+        new_state = _read_state_from_box(box, fallback_feature_names=resolved_names)
         with self._state_lock:
             self._state = new_state
         return self
@@ -609,6 +759,7 @@ class RandomSurvivalForest:
         """Predict scalar ensemble mortality risk scores (higher = higher risk / shorter survival)."""
         state = self._acquire_state()
         use_cuda = _resolve_device(self.device if device is None else device)
+        n_jobs_c = _check_int32(self.n_jobs, "n_jobs")
         X_f32, _ = _as_2d_float32(X)
         nrow, ncol = X_f32.shape
         if ncol != state.n_features_in:
@@ -622,7 +773,7 @@ class RandomSurvivalForest:
                     ctypes.c_int64(nrow),
                     ctypes.c_int32(ncol),
                     ctypes.c_int32(use_cuda),
-                    ctypes.c_int32(self.n_jobs),
+                    n_jobs_c,
                     out.ctypes.data_as(ctypes.c_void_p),
                 )
             )
@@ -636,6 +787,7 @@ class RandomSurvivalForest:
         """Predict ensemble Nelson-Aalen Cumulative Hazard Function on ``time_grid_`` (shape ``[N, M]``)."""
         state = self._acquire_state()
         use_cuda = _resolve_device(self.device if device is None else device)
+        n_jobs_c = _check_int32(self.n_jobs, "n_jobs")
         X_f32, _ = _as_2d_float32(X)
         nrow, ncol = X_f32.shape
         if ncol != state.n_features_in:
@@ -649,7 +801,7 @@ class RandomSurvivalForest:
                     ctypes.c_int64(nrow),
                     ctypes.c_int32(ncol),
                     ctypes.c_int32(use_cuda),
-                    ctypes.c_int32(self.n_jobs),
+                    n_jobs_c,
                     out.ctypes.data_as(ctypes.c_void_p),
                 )
             )
@@ -663,6 +815,7 @@ class RandomSurvivalForest:
         """Predict ensemble Kaplan-Meier survival function ``S(t | x)`` on ``time_grid_`` (shape ``[N, M]``)."""
         state = self._acquire_state()
         use_cuda = _resolve_device(self.device if device is None else device)
+        n_jobs_c = _check_int32(self.n_jobs, "n_jobs")
         X_f32, _ = _as_2d_float32(X)
         nrow, ncol = X_f32.shape
         if ncol != state.n_features_in:
@@ -676,7 +829,7 @@ class RandomSurvivalForest:
                     ctypes.c_int64(nrow),
                     ctypes.c_int32(ncol),
                     ctypes.c_int32(use_cuda),
-                    ctypes.c_int32(self.n_jobs),
+                    n_jobs_c,
                     out.ctypes.data_as(ctypes.c_void_p),
                 )
             )
@@ -710,15 +863,19 @@ class RandomSurvivalForest:
     ) -> "RandomSurvivalForest":
         """Load a serialized RandomSurvivalForest from a binary ``FLSF`` file."""
         _resolve_device(device)
+        gpu_dev_c = _check_int32(gpu_device_id, "gpu_device_id")
+        _check_int32(n_jobs, "n_jobs")
         out_handle = ctypes.c_void_p(None)
         path_bytes = str(Path(filename)).encode("utf-8")
-        _safe_call(_FLC_SF_LOAD_FROM_FILE(path_bytes, ctypes.c_int32(gpu_device_id), ctypes.byref(out_handle)))
-        state = _read_state_from_handle(out_handle)
+        _safe_call(_FLC_SF_LOAD_FROM_FILE(path_bytes, gpu_dev_c, ctypes.byref(out_handle)))
+        box = _RSFHandleBox(out_handle)
+        cfg = _read_config_from_handle(box.handle)
+        state = _read_state_from_box(box)
         obj = cls(
-            n_estimators=state.num_trees,
             device=device,
             gpu_device_id=gpu_device_id,
             n_jobs=n_jobs,
+            **cfg,
         )
         obj._state = state
         return obj
@@ -760,13 +917,13 @@ class RandomSurvivalForest:
 
     def __setstate__(self, d: dict) -> None:
         params = d["params"]
-        self.n_estimators = int(params["n_estimators"])
-        self.max_depth = int(params["max_depth"])
-        self.max_leaves = int(params["max_leaves"])
-        self.max_bins = int(params["max_bins"])
-        self.max_time_grid = int(params["max_time_grid"])
-        self.min_samples_leaf = int(params["min_samples_leaf"])
-        self.min_events_leaf = int(params["min_events_leaf"])
+        self.n_estimators = params["n_estimators"]
+        self.max_depth = params["max_depth"]
+        self.max_leaves = params["max_leaves"]
+        self.max_bins = params["max_bins"]
+        self.max_time_grid = params["max_time_grid"]
+        self.min_samples_leaf = params["min_samples_leaf"]
+        self.min_events_leaf = params["min_events_leaf"]
         self.criterion = str(params["criterion"])
         self.bootstrap = bool(params["bootstrap"])
         self.subsample_fraction = float(params["subsample_fraction"])
@@ -775,20 +932,21 @@ class RandomSurvivalForest:
         self.honest_fraction = float(params["honest_fraction"])
         self.oob_score = bool(params["oob_score"])
         self.device = str(params["device"])
-        self.gpu_device_id = int(params["gpu_device_id"])
-        self.random_state = int(params["random_state"])
-        self.n_jobs = int(params["n_jobs"])
+        self.gpu_device_id = params["gpu_device_id"]
+        self.random_state = params["random_state"]
+        self.n_jobs = params["n_jobs"]
         self._state_lock = threading.RLock()
         self._state = None
         payload: Optional[bytes] = d.get("payload")
         if payload is not None:
+            gpu_dev_c = _check_int32(self.gpu_device_id, "gpu_device_id")
             out_handle = ctypes.c_void_p(None)
             _safe_call(
                 _FLC_SF_LOAD_FROM_BUFFER(
                     payload,
                     ctypes.c_int64(len(payload)),
-                    ctypes.c_int32(self.gpu_device_id),
+                    gpu_dev_c,
                     ctypes.byref(out_handle),
                 )
             )
-            self._state = _read_state_from_handle(out_handle)
+            self._state = _read_state_from_box(_RSFHandleBox(out_handle))

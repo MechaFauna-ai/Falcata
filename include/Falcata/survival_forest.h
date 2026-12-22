@@ -23,6 +23,8 @@ constexpr int32_t kSurvivalMaxDepth = 20;
 constexpr int32_t kSurvivalMaxBins = 255;     // 0..254 finite bins, 255 = NaN bin
 constexpr uint8_t kSurvivalMissingBin = 255u;
 constexpr int32_t kSurvivalMaxTimeGridCap = 4096;
+constexpr int32_t kSurvivalMaxSampleRetries = 16;
+constexpr int32_t kSurvivalMaxFeatureNameLen = 1 << 20;
 
 #ifdef USE_CUDA
 struct CUDADeviceSurvivalForest;
@@ -43,7 +45,7 @@ struct SurvivalForestConfig {
   int32_t bootstrap = 1;              // 1 = bootstrap with replacement (size N); 0 = subsample without replacement
   double subsample_fraction = 0.632;  // Used when bootstrap == 0
   double colsample_fraction = 0.0;    // 0.0 = default sqrt(P) / P rule; else (0, 1]
-  int32_t honest = 0;                 // 1 = disjoint structure / estimation split per tree
+  int32_t honest = 0;                 // 1 = strictly disjoint structure / estimation split per tree
   double honest_fraction = 0.5;
   int32_t compute_oob = 0;            // 1 = compute out-of-bag risk predictions & OOB C-index
   int32_t use_cuda = 0;
@@ -88,7 +90,7 @@ struct SurvivalForestModel {
   std::vector<uint8_t> node_default_left;  // 1 = NaN goes left, 0 = NaN goes right
   std::vector<int32_t> node_leaf_id;       // >= 0 for leaves, -1 for internal nodes
 
-  // Per-leaf Nelson-Aalen CHF, Kaplan-Meier survival function, and scalar mortality risk.
+  // Per-leaf exact uncoarsened Nelson-Aalen CHF, Kaplan-Meier survival function, and scalar mortality risk.
   // leaf_chf and leaf_surv have shape [num_leaves_total * num_times] (row-major).
   std::vector<double> leaf_mortality;  // length num_leaves_total; sum_m leaf_chf[l, m]
   std::vector<float> leaf_chf;         // length num_leaves_total * num_times (monotone non-decreasing >= 0)
@@ -102,10 +104,10 @@ struct SurvivalForestModel {
   double oob_c_index = 0.0;
   bool has_oob = false;
 
-  // Optional feature names preserved across binary serialization.
+  // Optional feature names preserved across binary serialization (guarded by sync_mutex).
   std::vector<std::string> feature_names;
 
-  // Guards lazy device upload for concurrent read-only prediction.
+  // Guards lazy device upload and feature_names access across concurrent callers.
   mutable std::mutex sync_mutex;
 #ifdef USE_CUDA
   mutable std::unique_ptr<CUDADeviceSurvivalForest, CUDADeviceSurvivalForestDeleter> device_forest;
@@ -132,19 +134,59 @@ struct SurvivalBinnedData {
   std::vector<int32_t> desc_to_orig;       // desc_row -> original row index
   std::vector<int32_t> orig_to_desc;       // original row index -> desc_row
   std::vector<int32_t> time_group;         // non-decreasing group id in [0..num_time_groups-1]
+  std::vector<double> desc_time;           // survival time in descending-time order
   std::vector<uint8_t> event;              // 0 or 1
   std::vector<double> weight;              // normalized positive weights (0 if original weight == 0)
-  std::vector<int32_t> risk_grid_bin;      // largest m in [0..M-1] with time_grid[m] <= T_i, else -1
-  std::vector<int32_t> event_grid_bin;     // smallest m in [0..M-1] with T_i <= time_grid[m] (or M-1) for events, else -1
 
   // Strictly increasing evaluation grid (length num_times).
   std::vector<double> time_grid;
 
-  // Global fallback Nelson-Aalen CHF and Kaplan-Meier survival curves (length num_times).
+  // Global fallback exact Nelson-Aalen CHF and Kaplan-Meier survival curves (length num_times).
   std::vector<float> root_chf;
   std::vector<float> root_surv;
   double root_mortality = 0.0;
 };
+
+struct SurvivalRowMult {
+  int32_t desc_row;
+  int32_t mult;
+};
+
+// Compute exact uncoarsened Nelson-Aalen CHF, Kaplan-Meier survival curve, and mortality
+// evaluated on binned.time_grid from descending-time-ordered rows.
+void ComputeExactSurvivalCurve(const SurvivalBinnedData& binned,
+                               const SurvivalRowMult* rows,
+                               int32_t n_rows,
+                               float* out_chf,
+                               float* out_surv,
+                               double* out_mortality);
+
+// Populate per-leaf curves from strictly descending-time estimation rows with strict ancestor
+// backoff (for honest trees, never touching structure rows).
+void PopulateTreeLeafCurvesWithAncestorBackoff(
+    const SurvivalBinnedData& binned,
+    const std::vector<int32_t>& node_feature,
+    const std::vector<int32_t>& node_split_bin,
+    const std::vector<uint8_t>& node_default_left,
+    const std::vector<int32_t>& node_left,
+    const std::vector<int32_t>& node_right,
+    const std::vector<int32_t>& node_leaf_local_id,
+    int32_t num_leaves,
+    const std::vector<SurvivalRowMult>& est_rows,
+    std::vector<float>* leaf_chf,
+    std::vector<float>* leaf_surv,
+    std::vector<double>* leaf_mortality);
+
+// Deterministic per-tree sampling (with bounded retry and strict disjointness in honest mode)
+// shared identically by CPU, CUDA, and OOB reconstruction.
+// Sets *out_attempt to >= 0 for the winning Philox retry attempt, or -1 for deterministic fallback.
+void SampleTreeRowsDeterministic(const SurvivalBinnedData& binned,
+                                 const SurvivalForestConfig& cfg,
+                                 int32_t tree_id,
+                                 std::vector<SurvivalRowMult>* out_struct_rows,
+                                 std::vector<SurvivalRowMult>* out_est_rows,
+                                 std::vector<uint8_t>* out_in_bag_orig,
+                                 int32_t* out_attempt);
 
 // Validate a SurvivalForestModel for internal structural and numerical invariants.
 void ValidateSurvivalForestModel(const SurvivalForestModel& model, const char* context);
@@ -187,6 +229,8 @@ void PredictSurvivalForestSurvival(const SurvivalForestModel& model,
                                    double* out_surv);
 
 // Compute exact O(N log N) Harrell's Concordance Index (higher risk = shorter survival).
+// Follows Harrell / scikit-survival convention: tied (event, censored) pairs at the same
+// time are comparable (censored subject outlives the event); tied (event, event) pairs are excluded.
 // Supports optional non-negative sample_weight (nullptr = unweighted).
 double ComputeSurvivalConcordanceIndex(const double* time,
                                        const uint8_t* event,
@@ -195,7 +239,7 @@ double ComputeSurvivalConcordanceIndex(const double* time,
                                        int64_t nrow);
 
 // Compute Graf et al. (1999) IPCW Integrated Brier Score across time_grid[0..num_times-1].
-// surv_probs is row-major [nrow_test * num_times] predicted survival probabilities S(t_m | x_i).
+// surv_probs is row-major [nrow_test * num_times] predicted survival probabilities in [0, 1].
 double ComputeSurvivalIntegratedBrierScore(const double* train_time,
                                            const uint8_t* train_event,
                                            int64_t nrow_train,
@@ -206,7 +250,7 @@ double ComputeSurvivalIntegratedBrierScore(const double* train_time,
                                            const double* time_grid,
                                            int32_t num_times);
 
-// Exact binary serialization ("FLSF" v1 format).
+// Exact binary serialization ("FLSF" v1 native-endian format).
 size_t ComputeSurvivalForestSerializedBytes(const SurvivalForestModel& model);
 void SerializeSurvivalForest(const SurvivalForestModel& model, std::string* out_bytes);
 void DeserializeSurvivalForest(const char* buffer,
@@ -222,7 +266,9 @@ void LoadSurvivalForestFromFile(const char* filename,
 // Internal CUDA entrypoints invoked by survival_forest.cpp.
 void FitSurvivalForestCUDA(const SurvivalBinnedData& binned,
                            const SurvivalForestConfig& cfg,
-                           SurvivalForestModel* model);
+                           int32_t num_threads,
+                           SurvivalForestModel* model,
+                           std::vector<int32_t>* out_tree_attempts);
 
 void PredictSurvivalForestRiskCUDA(const SurvivalForestModel& model,
                                    const float* data_row_major,

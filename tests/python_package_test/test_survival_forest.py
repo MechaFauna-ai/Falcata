@@ -84,8 +84,10 @@ def test_rsf_honest_structured_y_serialization_and_pickle(tmp_path):
     rsf = flc.RandomSurvivalForest(
         n_estimators=24,
         max_depth=6,
+        max_leaves=28,
+        criterion="breslow",
         honest=True,
-        honest_fraction=0.5,
+        honest_fraction=0.45,
         bootstrap=False,
         subsample_fraction=0.8,
         device="cpu",
@@ -99,12 +101,54 @@ def test_rsf_honest_structured_y_serialization_and_pickle(tmp_path):
     rsf.save_model(path)
     loaded = flc.RandomSurvivalForest.load_model(path, device="cpu")
     assert list(loaded.feature_names_in_) == [f"c{i}" for i in range(6)]
+    assert loaded.n_estimators == 24
+    assert loaded.max_depth == 6
+    assert loaded.max_leaves == 28
+    assert loaded.criterion == "breslow"
+    assert loaded.honest is True
+    assert abs(loaded.honest_fraction - 0.45) < 1e-12
+    assert loaded.bootstrap is False
+    assert loaded.random_state == 7
     np.testing.assert_allclose(loaded.predict(X_te), r_ref, atol=1e-12)
     np.testing.assert_allclose(loaded.predict_survival_function(X_te), s_ref, atol=1e-12)
 
     unpickled = pickle.loads(pickle.dumps(rsf))
     np.testing.assert_allclose(unpickled.predict(X_te), r_ref, atol=1e-12)
     assert flc.concordance_index(t_te, e_te, r_ref) > 0.70
+
+
+def test_rsf_input_validation_and_oob_honest_isolation():
+    X = np.arange(6, dtype=np.float32)[:, None]
+    t = np.arange(1, 7, dtype=np.float64)
+    e = np.ones(6, dtype=np.uint8)
+
+    # 1. Structured array integer event > 1 must be rejected (no uint8 truncation).
+    y_bad = np.zeros(6, dtype=[("event", np.int32), ("time", np.float64)])
+    y_bad["event"] = np.array([1, 257, 0, 1, 0, 1], dtype=np.int32)
+    y_bad["time"] = t
+    with pytest.raises(ValueError, match="event values"):
+        flc.RandomSurvivalForest(n_estimators=2).fit(X, y_bad)
+
+    # 2. 32-bit integer overflow on hyperparameters must be rejected (no silent ctypes wrap).
+    with pytest.raises(ValueError, match="32-bit"):
+        flc.RandomSurvivalForest(n_estimators=(1 << 32) + 1).fit(X, t, e)
+
+    # 3. Embedded NUL in feature_names must be rejected.
+    with pytest.raises(ValueError, match="NUL"):
+        flc.RandomSurvivalForest(n_estimators=2).fit(X, t, e, feature_names=["bad\x00name"])
+
+    # 4. OOB isolation on seed=27 (empty first subsample retry must never treat in-bag rows as OOB).
+    rsf_oob = flc.RandomSurvivalForest(
+        n_estimators=1,
+        bootstrap=False,
+        subsample_fraction=0.5,
+        min_samples_leaf=1,
+        min_events_leaf=1,
+        random_state=27,
+        oob_score=True,
+    ).fit(X, t, e)
+    # At least one row was in-bag for the winning retry attempt -> its OOB risk must be NaN!
+    assert np.any(np.isnan(rsf_oob.oob_risk_))
 
 
 def test_rsf_concurrent_predict_during_refit():
@@ -163,16 +207,16 @@ def test_rsf_cuda_cpu_parity(criterion: str, honest: bool):
     m_cpu = flc.RandomSurvivalForest(device="cpu", **kwargs).fit(X_tr, t_tr, e_tr)
     m_gpu = flc.RandomSurvivalForest(device="cuda", **kwargs).fit(X_tr, t_tr, e_tr)
 
-    np.testing.assert_allclose(m_gpu.predict(X_te), m_cpu.predict(X_te), atol=1e-4)
+    np.testing.assert_allclose(m_gpu.predict(X_te), m_cpu.predict(X_te), atol=1e-10)
     np.testing.assert_allclose(
         m_gpu.predict_cumulative_hazard_function(X_te),
         m_cpu.predict_cumulative_hazard_function(X_te),
-        atol=1e-5,
+        atol=1e-10,
     )
     np.testing.assert_allclose(
         m_gpu.predict_survival_function(X_te),
         m_cpu.predict_survival_function(X_te),
-        atol=1e-5,
+        atol=1e-10,
     )
-    assert abs(m_gpu.oob_score_ - m_cpu.oob_score_) < 1e-6
+    assert abs(m_gpu.oob_score_ - m_cpu.oob_score_) < 1e-10
     assert m_gpu.score(X_te, t_te, e_te) > 0.68

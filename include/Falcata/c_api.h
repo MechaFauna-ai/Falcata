@@ -8122,7 +8122,8 @@ FALCATA_C_EXPORT int FLC_SurvivalForestFit(const float* data_row_major,
                                            SurvivalForestHandle* out_handle);
 
 /*!
- * \brief Free a fitted Random Survival Forest handle.
+ * \brief Free a fitted Random Survival Forest handle. Caller must hold exclusive ownership
+ *        (no concurrent prediction, metadata, or serialization calls may be active).
  *
  * \param handle SurvivalForestHandle (nullptr is a no-op)
  * \return 0 when succeed, -1 when failure happens
@@ -8218,6 +8219,44 @@ FALCATA_C_EXPORT int FLC_SurvivalForestGetInfo(SurvivalForestHandle handle,
                                                double* out_oob_risk);
 
 /*!
+ * \brief Query the training configuration stored on a fitted or deserialized SurvivalForest handle.
+ *
+ * \param handle                     SurvivalForestHandle
+ * \param[out] out_num_trees         Optional number of trees
+ * \param[out] out_max_depth         Optional max tree depth
+ * \param[out] out_max_leaves        Optional max leaves per tree
+ * \param[out] out_max_bins          Optional max quantile bins per feature
+ * \param[out] out_max_time_grid     Optional max evaluation time grid cap
+ * \param[out] out_min_samples_leaf  Optional min weighted samples per leaf
+ * \param[out] out_min_events_leaf   Optional min weighted events per leaf
+ * \param[out] out_criterion         Optional split criterion (0=logrank, 1=logrank_score, 2=breslow)
+ * \param[out] out_bootstrap         Optional bootstrap flag (0 or 1)
+ * \param[out] out_subsample_fraction Optional subsample fraction
+ * \param[out] out_colsample_fraction Optional feature subsample fraction (0=auto sqrt)
+ * \param[out] out_honest            Optional honest flag (0 or 1)
+ * \param[out] out_honest_fraction   Optional honest estimation fraction
+ * \param[out] out_has_oob           Optional OOB availability flag (0 or 1)
+ * \param[out] out_seed              Optional 64-bit random seed
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_SurvivalForestGetConfig(SurvivalForestHandle handle,
+                                                 int32_t* out_num_trees,
+                                                 int32_t* out_max_depth,
+                                                 int32_t* out_max_leaves,
+                                                 int32_t* out_max_bins,
+                                                 int32_t* out_max_time_grid,
+                                                 int32_t* out_min_samples_leaf,
+                                                 int32_t* out_min_events_leaf,
+                                                 int32_t* out_criterion,
+                                                 int32_t* out_bootstrap,
+                                                 double* out_subsample_fraction,
+                                                 double* out_colsample_fraction,
+                                                 int32_t* out_honest,
+                                                 double* out_honest_fraction,
+                                                 int32_t* out_has_oob,
+                                                 uint64_t* out_seed);
+
+/*!
  * \brief Attach optional feature names to a fitted SurvivalForest handle before serialization.
  *
  * \param handle            SurvivalForestHandle
@@ -8297,10 +8336,12 @@ FALCATA_C_EXPORT int FLC_SurvivalForestLoadFromBuffer(const char* buffer,
 
 /*!
  * \brief Compute exact O(N log N) Harrell's Concordance Index (higher risk = shorter survival).
+ *        Follows Harrell / scikit-survival tie conventions: tied (event, censored) pairs at the
+ *        same time are comparable (censored outlives event); tied (event, event) pairs are excluded.
  *
  * \param time           Non-negative survival/censoring times of length ``nrow``
  * \param event          Binary event indicators (1=event, 0=censored) of length ``nrow``
- * \param risk_score     Predicted risk scores of length ``nrow``
+ * \param risk_score     Finite predicted risk scores of length ``nrow``
  * \param sample_weight  Optional non-negative sample weights (may be nullptr)
  * \param nrow           Number of observations
  * \param[out] out_c_index Output C-index in ``[0, 1]`` (0.5 if no comparable pairs)

@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <cstring>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <utility>
 #include <vector>
@@ -156,7 +157,12 @@ int FLC_SurvivalForestGetInfo(SurvivalForestHandle handle,
   if (out_num_times != nullptr) *out_num_times = model->num_times;
   if (out_num_leaves_total != nullptr) *out_num_leaves_total = model->num_leaves_total;
   if (out_has_oob != nullptr) *out_has_oob = model->has_oob ? 1 : 0;
-  if (out_oob_len != nullptr) *out_oob_len = static_cast<int32_t>(model->oob_risk.size());
+  if (out_oob_len != nullptr) {
+    if (model->oob_risk.size() > static_cast<size_t>(std::numeric_limits<int32_t>::max())) {
+      Falcata::Log::Fatal("FLC_SurvivalForestGetInfo: oob_risk length exceeds INT32_MAX.");
+    }
+    *out_oob_len = static_cast<int32_t>(model->oob_risk.size());
+  }
   if (out_oob_c_index != nullptr) *out_oob_c_index = model->oob_c_index;
   if (out_time_grid != nullptr && !model->time_grid.empty()) {
     std::memcpy(out_time_grid, model->time_grid.data(),
@@ -170,6 +176,42 @@ int FLC_SurvivalForestGetInfo(SurvivalForestHandle handle,
     std::memcpy(out_oob_risk, model->oob_risk.data(),
                 model->oob_risk.size() * sizeof(double));
   }
+  API_END();
+}
+
+int FLC_SurvivalForestGetConfig(SurvivalForestHandle handle,
+                                int32_t* out_num_trees,
+                                int32_t* out_max_depth,
+                                int32_t* out_max_leaves,
+                                int32_t* out_max_bins,
+                                int32_t* out_max_time_grid,
+                                int32_t* out_min_samples_leaf,
+                                int32_t* out_min_events_leaf,
+                                int32_t* out_criterion,
+                                int32_t* out_bootstrap,
+                                double* out_subsample_fraction,
+                                double* out_colsample_fraction,
+                                int32_t* out_honest,
+                                double* out_honest_fraction,
+                                int32_t* out_has_oob,
+                                uint64_t* out_seed) {
+  API_BEGIN();
+  const auto* model = CheckSurvivalForestHandle(handle, "FLC_SurvivalForestGetConfig");
+  if (out_num_trees != nullptr) *out_num_trees = model->num_trees;
+  if (out_max_depth != nullptr) *out_max_depth = model->max_depth;
+  if (out_max_leaves != nullptr) *out_max_leaves = model->max_leaves;
+  if (out_max_bins != nullptr) *out_max_bins = model->max_bins;
+  if (out_max_time_grid != nullptr) *out_max_time_grid = model->max_time_grid;
+  if (out_min_samples_leaf != nullptr) *out_min_samples_leaf = model->min_samples_leaf;
+  if (out_min_events_leaf != nullptr) *out_min_events_leaf = model->min_events_leaf;
+  if (out_criterion != nullptr) *out_criterion = model->criterion;
+  if (out_bootstrap != nullptr) *out_bootstrap = model->bootstrap;
+  if (out_subsample_fraction != nullptr) *out_subsample_fraction = model->subsample_fraction;
+  if (out_colsample_fraction != nullptr) *out_colsample_fraction = model->colsample_fraction;
+  if (out_honest != nullptr) *out_honest = model->honest;
+  if (out_honest_fraction != nullptr) *out_honest_fraction = model->honest_fraction;
+  if (out_has_oob != nullptr) *out_has_oob = model->has_oob ? 1 : 0;
+  if (out_seed != nullptr) *out_seed = model->seed;
   API_END();
 }
 
@@ -192,9 +234,14 @@ int FLC_SurvivalForestSetFeatureNames(SurvivalForestHandle handle,
       if (feature_names[i] == nullptr) {
         Falcata::Log::Fatal("FLC_SurvivalForestSetFeatureNames: null entry at index %d.", i);
       }
-      names.emplace_back(feature_names[i]);
+      const size_t slen = std::strlen(feature_names[i]);
+      if (slen > static_cast<size_t>(Falcata::kSurvivalMaxFeatureNameLen)) {
+        Falcata::Log::Fatal("FLC_SurvivalForestSetFeatureNames: feature_names[%d] exceeds max length.", i);
+      }
+      names.emplace_back(feature_names[i], slen);
     }
   }
+  std::lock_guard<std::mutex> lock(model->sync_mutex);
   model->feature_names = std::move(names);
   API_END();
 }
@@ -206,6 +253,7 @@ int FLC_SurvivalForestGetFeatureNames(SurvivalForestHandle handle,
                                       char* out_buffer) {
   API_BEGIN();
   const auto* model = CheckSurvivalForestHandle(handle, "FLC_SurvivalForestGetFeatureNames");
+  std::lock_guard<std::mutex> lock(model->sync_mutex);
   if (out_num_feature_names != nullptr) {
     *out_num_feature_names = static_cast<int32_t>(model->feature_names.size());
   }
