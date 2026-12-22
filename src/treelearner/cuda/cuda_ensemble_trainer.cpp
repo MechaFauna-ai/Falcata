@@ -53,7 +53,9 @@ bool IsMulticlassObjective(const std::string& obj) {
 
 bool IsRankingObjective(const std::string& obj) {
   return obj == "lambdarank" || obj == "rank_xendcg" || obj == "xe_ndcg" ||
-         obj == "xe_ndcg_mart" || obj == "xendcg" || obj == "xendcg_mart";
+         obj == "xe_ndcg_mart" || obj == "xendcg" || obj == "xendcg_mart" ||
+         obj == "query_softmax" || obj == "querysmax" || obj == "query_smax" || obj == "listnet" ||
+         obj == "yetirank" || obj == "yeti_rank";
 }
 
 bool IsHigherBetterMetric(const EnsembleValidMetricKind kind) {
@@ -927,6 +929,19 @@ void CUDAEnsembleTrainer::InitMembers(const uint8_t* fold_ids,
         const size_t xendcg_params_bytes =
             (max_train_q_cnt > 2048) ? static_cast<size_t>(num_data_) * sizeof(double) : 0ULL;
         obj_bytes += xendcg_params_bytes + static_cast<size_t>(num_queries) * sizeof(uint32_t);
+      } else if (m.config.objective == std::string("query_softmax") || m.config.objective == std::string("querysmax") ||
+                 m.config.objective == std::string("query_smax") || m.config.objective == std::string("listnet")) {
+        const size_t qsm_exp_bytes =
+            (max_train_q_cnt > 2048) ? static_cast<size_t>(num_data_) * sizeof(double) : 0ULL;
+        obj_bytes += qsm_exp_bytes;
+      } else if (m.config.objective == std::string("yetirank") || m.config.objective == std::string("yeti_rank")) {
+        const size_t yr_acc_bytes =
+            (max_train_q_cnt > 1024) ? 2ULL * static_cast<size_t>(num_data_) * sizeof(double) : 0ULL;
+        const size_t yr_pert_bytes =
+            (max_train_q_cnt > 2048) ? static_cast<size_t>(num_data_) * sizeof(double) : 0ULL;
+        obj_bytes += yr_acc_bytes + yr_pert_bytes +
+                     static_cast<size_t>(num_queries) * sizeof(uint32_t) +
+                     static_cast<size_t>(std::max<data_size_t>(1, max_train_q_cnt)) * sizeof(double);
       } else {
         Log::Fatal("CUDAEnsembleTrainer: unsupported ranking objective '%s'.", m.config.objective.c_str());
       }
@@ -2008,6 +2023,10 @@ EnsembleTrainResult CUDAEnsembleTrainer::Train(const int num_iterations,
         lr_obj->LaunchGetGradientsOnStream(grad_scores, grads.RawData(), hess.RawData(), exec_stream);
       } else if (const auto* xe_obj = dynamic_cast<const CUDARankXENDCG*>(m.member_rank_obj.get())) {
         xe_obj->LaunchGetGradientsOnStream(grad_scores, grads.RawData(), hess.RawData(), exec_stream);
+      } else if (const auto* qsm_obj = dynamic_cast<const CUDAQuerySoftMax*>(m.member_rank_obj.get())) {
+        qsm_obj->LaunchGetGradientsOnStream(grad_scores, grads.RawData(), hess.RawData(), exec_stream);
+      } else if (const auto* yr_obj = dynamic_cast<const CUDAYetiRank*>(m.member_rank_obj.get())) {
+        yr_obj->LaunchGetGradientsOnStream(grad_scores, grads.RawData(), hess.RawData(), exec_stream);
       } else {
         Log::Fatal("CUDAEnsembleTrainer: unsupported ranking objective '%s'.", m.config.objective.c_str());
       }

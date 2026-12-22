@@ -183,6 +183,52 @@ class CUDARankXENDCG : public CUDALambdaRankObjectiveInterface<RankXENDCG> {
 };
 
 
+class CUDAQuerySoftMax : public CUDALambdaRankObjectiveInterface<QuerySoftMax> {
+ public:
+  explicit CUDAQuerySoftMax(const Config& config);
+
+  explicit CUDAQuerySoftMax(const std::vector<std::string>& strs);
+
+  ~CUDAQuerySoftMax();
+
+  void Init(const Metadata& metadata, data_size_t num_data) override;
+
+  void LaunchGetGradientsOnStream(const double* score, score_t* gradients, score_t* hessians,
+                                  cudaStream_t stream) const;
+
+ protected:
+  void LaunchGetGradientsKernel(const double* score, score_t* gradients, score_t* hessians) const override;
+
+  // FP64 scratch buffer for exp(beta * s - max) when max query length > 2048.
+  mutable CUDAVector<double> cuda_exp_buffer_;
+};
+
+
+class CUDAYetiRank : public CUDALambdaRankObjectiveInterface<YetiRank> {
+ public:
+  explicit CUDAYetiRank(const Config& config);
+
+  explicit CUDAYetiRank(const std::vector<std::string>& strs);
+
+  ~CUDAYetiRank();
+
+  void Init(const Metadata& metadata, data_size_t num_data) override;
+
+  void LaunchGetGradientsOnStream(const double* score, score_t* gradients, score_t* hessians,
+                                  cudaStream_t stream) const;
+
+ protected:
+  void LaunchGetGradientsKernel(const double* score, score_t* gradients, score_t* hessians) const override;
+
+  CUDAVector<uint32_t> cuda_query_rand_states_;
+  CUDAVector<double> cuda_decay_powers_;
+  // FP64 accumulators allocated when max query length > 1024; perturbed scores when > 2048.
+  mutable CUDAVector<double> cuda_acc_g_;
+  mutable CUDAVector<double> cuda_acc_h_;
+  mutable CUDAVector<double> cuda_perturbed_scores_;
+};
+
+
 }  // namespace Falcata
 
 #endif  // USE_CUDA

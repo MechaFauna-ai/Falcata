@@ -1179,7 +1179,20 @@ def _make_n_folds(
     else:
         if any(
             params.get(obj_alias, "")
-            in {"lambdarank", "rank_xendcg", "xendcg", "xe_ndcg", "xe_ndcg_mart", "xendcg_mart"}
+            in {
+                "lambdarank",
+                "rank_xendcg",
+                "xendcg",
+                "xe_ndcg",
+                "xe_ndcg_mart",
+                "xendcg_mart",
+                "query_softmax",
+                "querysmax",
+                "query_smax",
+                "listnet",
+                "yetirank",
+                "yeti_rank",
+            }
             for obj_alias in _ConfigAliases.get("objective")
         ):
             fold_ids = _build_fold_ids_from_dataset(
@@ -1717,6 +1730,12 @@ def _try_batched_cuda_cv(
             "xe_ndcg",
             "xe_ndcg_mart",
             "xendcg_mart",
+            "query_softmax",
+            "querysmax",
+            "query_smax",
+            "listnet",
+            "yetirank",
+            "yeti_rank",
         )
         if not (is_reg or is_bin or is_mc or is_rank):
             _reject(f"objective={obj!r} (only regression L2, binary, focal, multiclass, and ranking are supported)")
@@ -1827,6 +1846,12 @@ def _try_batched_cuda_cv(
                 "xe_ndcg",
                 "xe_ndcg_mart",
                 "xendcg_mart",
+                "query_softmax",
+                "querysmax",
+                "query_smax",
+                "listnet",
+                "yetirank",
+                "yeti_rank",
             ):
                 metric_name = f"ndcg@{rank_eval_at}"
                 valid_metric_kind = _VALID_METRIC_NDCG

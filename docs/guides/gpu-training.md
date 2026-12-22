@@ -79,7 +79,7 @@ The following objectives compute gradients, hessians, and score updates directly
 
 - **Regression**: `regression` (L2), `regression_l1` (L1), `huber`, `fair`, `poisson`, `quantile`, `mape`, `gamma`, `tweedie`, `multi_regression`
 - **Classification**: `binary`, `focal` / `binary_focal` / `focal_loss`, `cross_entropy`, `cross_entropy_lambda`, `multiclass`, `multiclassova`
-- **Ranking**: `lambdarank` (including GPU position debiasing via `Dataset(..., position=...)`), `rank_xendcg`
+- **Ranking**: `lambdarank` (including GPU position debiasing via `Dataset(..., position=...)`), `rank_xendcg`, `query_softmax` (aliases: `querysmax`, `query_smax`, `listnet`; temperature `query_softmax_beta`), `yetirank` (alias: `yeti_rank`; `yetirank_permutations`, `yetirank_decay`, `sigmoid`, `objective_seed` — zero-atomic two-pass adjacent-pair CUDA kernels)
 
 ### Host-Gradient Objectives (Trees Still Grown on GPU)
 
