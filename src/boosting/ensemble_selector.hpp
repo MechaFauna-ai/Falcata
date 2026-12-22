@@ -14,6 +14,7 @@
 #include <cstdint>
 #include <limits>
 #include <numeric>
+#include <utility>
 #include <vector>
 
 namespace Falcata {
@@ -218,6 +219,7 @@ inline void FitPlattCalibration(const double* z,
   double b = 0.0;
   const int nthreads = EffectiveSelectorThreads(num_threads);
   const int eff_threads = (n_rows >= 4096) ? nthreads : 1;
+  (void)eff_threads;
 
   // Guard degenerate all-positive or all-negative weighted targets.
   double w_pos = 0.0, w_neg = 0.0;
@@ -243,6 +245,7 @@ inline void FitPlattCalibration(const double* z,
     // captured local in its clauses; use a lambda-local copy and split the
     // construct, as the other selector lambdas do.
     const int lt = eff_threads;
+    (void)lt;
     #pragma omp parallel num_threads(lt)
     {
       #pragma omp for schedule(static) reduction(+:sl, sw)
@@ -3630,13 +3633,15 @@ inline void ScoreStage1OOF(const double* oof,
  * \brief Leak-free nested-CV + fold-bagged binary ranking blend selector.
  *
  * blend_mode:
- *   0 = pr_auc_blend     (maximize PR-AUC with <= +0.5% LogLoss guard)
+ *   0 = pr_auc_blend     (maximize PR-AUC with scale-aware calibrated LogLoss guard
+ *                         ``<= min(1.005 * base_ll + 1.5e-4, 1.05 * base_ll)``)
  *   1 = auc_blend        (maximize ROC-AUC with <= +1.5% LogLoss guard)
  *   2 = roc_auc_optimal  (strictly maximize ROC-AUC with Platt probability calibration; no LogLoss veto)
  *
  * When ``fold_ids`` provides >= 2 valid folds (each with both classes present in its complement),
- * evaluates all (source_mode, beta) candidates on strictly out-of-fold nested-CV predictions and
- * averages the K fold-complement Caruana weight vectors (variance-reduced bagged Caruana).
+ * evaluates all (source_mode, beta) candidates on strictly out-of-fold nested-CV predictions (with
+ * fold-complement Platt calibration for ``pr_auc_blend``) and averages the K fold-complement weight
+ * vectors across ranked passing candidates.
  */
 inline void SelectBinaryRankBlendCV(const double* X_sel,
                                     const double* y,
@@ -3720,8 +3725,77 @@ inline void SelectBinaryRankBlendCV(const double* X_sel,
   }
 
   static const double kBetas[] = {0.10, 0.25, 0.40, 0.55, 0.70, 0.85, 1.0};
+  constexpr int kNumBetas = static_cast<int>(sizeof(kBetas) / sizeof(kBetas[0]));
+  const int num_src = (blend_mode == 0) ? 3 : 2;
   std::vector<double> w_sel = w_log;
   double intercept = b_log;
+
+  // Scale-aware LogLoss cap for pr_auc_blend: tight ~0.5% on normal entropy, relaxed by up to
+  // 1.5e-4 nats on ultra-rare-positive tables (capped at +5% relative so tiny-LL tables stay well calibrated).
+  auto compute_ll_cap = [blend_mode](double base_ll, double mult) -> double {
+    if (blend_mode == 0) {
+      return std::min(base_ll * 1.005 + 1.5e-4, base_ll * 1.05);
+    }
+    return base_ll * mult + 1e-12;
+  };
+
+  // Scale-invariant effective positive sample size (sum w)^2 / (sum w^2) over positive rows.
+  auto compute_eff_pos = [](const double* y_arr, const double* sw_arr, int64_t n_len) -> double {
+    double sum_w = 0.0;
+    double sum_w2 = 0.0;
+    for (int64_t i = 0; i < n_len; ++i) {
+      if (y_arr[i] > 0.0) {
+        const double wi = (sw_arr != nullptr) ? sw_arr[i] : 1.0;
+        if (wi > 0.0 && std::isfinite(wi)) {
+          sum_w += wi;
+          sum_w2 += wi * wi;
+        }
+      }
+    }
+    return (sum_w2 > 0.0) ? ((sum_w * sum_w) / sum_w2) : 0.0;
+  };
+
+  // Variance-reduced uniform top-K weights ranked by complement PR-AUC (used as src_mode == 2 for pr_auc_blend).
+  auto build_topk_pr_auc_weights = [&](const double* X_in,
+                                       const double* y_in,
+                                       const double* sw_in,
+                                       int64_t n_in,
+                                       std::vector<double>* out_w_top) {
+    out_w_top->assign(Ms, 0.0);
+    std::vector<std::pair<double, size_t>> scored;
+    scored.reserve(Ms);
+    std::vector<double> col_buf(static_cast<size_t>(n_in), 0.0);
+    std::vector<int64_t> ord_buf;
+    for (size_t j = 0; j < Ms; ++j) {
+      bool ok = true;
+      for (int64_t i = 0; i < n_in; ++i) {
+        const double v = X_in[static_cast<size_t>(i) * Ms + j];
+        if (!std::isfinite(v)) {
+          ok = false;
+          break;
+        }
+        col_buf[static_cast<size_t>(i)] = v;
+      }
+      if (!ok) continue;
+      const double neg_ap = detail::ComputeNegPRAUC(col_buf.data(), y_in, sw_in, n_in, &ord_buf);
+      if (std::isfinite(neg_ap)) {
+        scored.emplace_back(neg_ap, j);
+      }
+    }
+    if (scored.empty()) {
+      return;
+    }
+    std::sort(scored.begin(), scored.end(), [](const std::pair<double, size_t>& a, const std::pair<double, size_t>& b) {
+      if (a.first != b.first) return a.first < b.first;
+      return a.second < b.second;
+    });
+    const size_t k_target = std::max<size_t>(3, std::min<size_t>(8, (Ms + 2) / 3));
+    const size_t k_top = std::min<size_t>(scored.size(), k_target);
+    const double inv_k = 1.0 / static_cast<double>(k_top);
+    for (size_t r = 0; r < k_top; ++r) {
+      (*out_w_top)[scored[r].second] = inv_k;
+    }
+  };
 
   if (use_nested_cv) {
     const int n_active = static_cast<int>(active_fold_ids.size());
@@ -3745,20 +3819,26 @@ inline void SelectBinaryRankBlendCV(const double* X_sel,
 
     const double* sw_grp_ptr = (sample_weight != nullptr) ? sw_grp.data() : nullptr;
     std::vector<double> z_log_cv(N, 0.0);
-    std::vector<double> z_rank_cv[2];
-    z_rank_cv[0].assign(N, 0.0);
-    z_rank_cv[1].assign(N, 0.0);
-    std::vector<std::vector<double>> fold_w_rank[2];
-    std::vector<double> fold_b_rank[2];
-    for (int s = 0; s < 2; ++s) {
+    std::vector<double> z_rank_cv[3];
+    std::vector<std::vector<double>> fold_w_rank[3];
+    std::vector<double> fold_b_rank[3];
+    for (int s = 0; s < num_src; ++s) {
+      z_rank_cv[s].assign(N, 0.0);
       fold_w_rank[s].assign(static_cast<size_t>(n_active), std::vector<double>(Ms, 0.0));
       fold_b_rank[s].assign(static_cast<size_t>(n_active), 0.0);
+    }
+    // For pr_auc_blend, calibrate each (src_mode, beta) candidate strictly inside each outer fold
+    // complement [0, fs) U [fe, N) and apply that calibrator out-of-fold to [fs, fe) (zero leakage).
+    std::vector<std::vector<double>> z_blend_cal_cv;
+    if (blend_mode == 0) {
+      z_blend_cal_cv.assign(static_cast<size_t>(num_src * kNumBetas), std::vector<double>(N, 0.0));
     }
 
     // For large (N * M), run outer folds sequentially with full inner threads to cap peak memory.
     const bool large_problem = (N > 2000000 / std::max<size_t>(Ms, 1));
     const int f_threads = large_problem ? 1 : std::max(1, std::min<int>(nthreads, n_active));
     const int inner_threads = large_problem ? nthreads : 1;
+    (void)f_threads;
     OMP_INIT_EX();
     #pragma omp parallel for num_threads(f_threads) schedule(dynamic)
     for (int af = 0; af < n_active; ++af) {
@@ -3783,7 +3863,7 @@ inline void SelectBinaryRankBlendCV(const double* X_sel,
         z_log_cv[static_cast<size_t>(i)] = acc;
       }
 
-      // 2. Pack complement [0, fs) U [fe, N) for Caruana + Platt alignment/calibration.
+      // 2. Pack complement [0, fs) U [fe, N) for Caruana / Top-K + Platt alignment/calibration.
       std::vector<double> X_comp(static_cast<size_t>(n_comp) * Ms, 0.0);
       std::vector<double> y_comp(static_cast<size_t>(n_comp), 0.0);
       std::vector<double> sw_comp(sample_weight != nullptr ? static_cast<size_t>(n_comp) : 0, 1.0);
@@ -3802,16 +3882,33 @@ inline void SelectBinaryRankBlendCV(const double* X_sel,
       }
       const double* sw_comp_ptr = (sample_weight != nullptr) ? sw_comp.data() : nullptr;
 
+      std::vector<double> z_log_comp;
+      std::vector<double> z_blend_comp;
+      if (blend_mode == 0) {
+        z_log_comp.assign(static_cast<size_t>(n_comp), 0.0);
+        z_blend_comp.assign(static_cast<size_t>(n_comp), 0.0);
+        for (int64_t i = 0; i < n_comp; ++i) {
+          const double* row = X_comp.data() + static_cast<size_t>(i) * Ms;
+          double acc = bf_log;
+          for (size_t j = 0; j < Ms; ++j) acc += row[j] * wf_log[j];
+          z_log_comp[static_cast<size_t>(i)] = acc;
+        }
+      }
+
       std::vector<double> fam_a, fam_b, X_comp_aligned;
       detail::AlignFamiliesPlatt(X_comp.data(), y_comp.data(), sw_comp_ptr, n_comp, n_sel, align_bias,
                                  inner_threads, &fam_a, &fam_b, &X_comp_aligned);
       std::vector<double> z_comp(static_cast<size_t>(n_comp), 0.0);
-      for (int src_mode = 0; src_mode < 2; ++src_mode) {
+      for (int src_mode = 0; src_mode < num_src; ++src_mode) {
         std::vector<double> w_car(Ms, 0.0);
-        double best_c = 0.0;
-        const double* X_car = (src_mode == 0) ? X_comp.data() : X_comp_aligned.data();
-        FitCaruanaGreedy(X_car, y_comp.data(), sw_comp_ptr, n_comp, n_sel, caruana_metric,
-                         eff_steps, /*init_top_k=*/0, inner_threads, w_car.data(), &best_c);
+        if (src_mode == 2) {
+          build_topk_pr_auc_weights(X_comp_aligned.data(), y_comp.data(), sw_comp_ptr, n_comp, &w_car);
+        } else {
+          double best_c = 0.0;
+          const double* X_car = (src_mode == 0) ? X_comp.data() : X_comp_aligned.data();
+          FitCaruanaGreedy(X_car, y_comp.data(), sw_comp_ptr, n_comp, n_sel, caruana_metric,
+                           eff_steps, /*init_top_k=*/0, inner_threads, w_car.data(), &best_c);
+        }
         std::vector<double> w_r(Ms, 0.0);
         double b_r = 0.0;
         if (src_mode == 0) {
@@ -3849,6 +3946,38 @@ inline void SelectBinaryRankBlendCV(const double* X_sel,
           for (size_t j = 0; j < Ms; ++j) acc += row[j] * w_r[j];
           z_rank_cv[src_mode][static_cast<size_t>(i)] = acc;
         }
+        if (blend_mode == 0) {
+          for (int64_t i = 0; i < n_comp; ++i) {
+            z_comp[static_cast<size_t>(i)] = r_scale * z_comp[static_cast<size_t>(i)] + (align_bias ? r_bias : 0.0);
+          }
+          for (int bi = 0; bi < kNumBetas; ++bi) {
+            const double beta = kBetas[bi];
+            const double omb = 1.0 - beta;
+            bool b_fin = comp_finite;
+            for (int64_t i = 0; i < n_comp; ++i) {
+              const double v = omb * z_log_comp[static_cast<size_t>(i)] + beta * z_comp[static_cast<size_t>(i)];
+              if (!std::isfinite(v)) b_fin = false;
+              z_blend_comp[static_cast<size_t>(i)] = v;
+            }
+            double ca = 1.0, cb = 0.0;
+            if (b_fin && bi < kNumBetas - 1) {
+              // beta == 1.0 is already Platt-calibrated by (r_scale, r_bias) above.
+              detail::FitPlattCalibration(z_blend_comp.data(), y_comp.data(), sw_comp_ptr, n_comp, inner_threads,
+                                          &ca, &cb, align_bias);
+              if (!std::isfinite(ca) || ca <= 0.0 || !std::isfinite(cb)) {
+                ca = 1.0;
+                cb = 0.0;
+              }
+            }
+            const double eff_cb = align_bias ? cb : 0.0;
+            std::vector<double>& out_cal = z_blend_cal_cv[static_cast<size_t>(src_mode * kNumBetas + bi)];
+            for (int64_t i = fs; i < fe; ++i) {
+              const double raw_v = omb * z_log_cv[static_cast<size_t>(i)] +
+                                   beta * z_rank_cv[src_mode][static_cast<size_t>(i)];
+              out_cal[static_cast<size_t>(i)] = ca * raw_v + eff_cb;
+            }
+          }
+        }
       }
       OMP_LOOP_EX_END();
     }
@@ -3856,37 +3985,55 @@ inline void SelectBinaryRankBlendCV(const double* X_sel,
 
     // Evaluate all (src_mode, beta) candidates on active-fold CV predictions only.
     std::vector<double> ev_z_log, ev_y, ev_sw;
-    std::vector<double> ev_z_rank[2];
+    std::vector<double> ev_z_rank[3];
+    std::vector<std::vector<double>> ev_z_blend_cal;
     ev_z_log.reserve(N);
     ev_y.reserve(N);
-    ev_z_rank[0].reserve(N);
-    ev_z_rank[1].reserve(N);
+    for (int s = 0; s < num_src; ++s) ev_z_rank[s].reserve(N);
+    if (blend_mode == 0) {
+      ev_z_blend_cal.resize(static_cast<size_t>(num_src * kNumBetas));
+      for (auto& v : ev_z_blend_cal) v.reserve(N);
+    }
     if (sample_weight != nullptr) ev_sw.reserve(N);
     for (int af = 0; af < n_active; ++af) {
       const int f = active_fold_ids[static_cast<size_t>(af)];
       for (int64_t i = f_start[static_cast<size_t>(f)]; i < f_start[static_cast<size_t>(f) + 1]; ++i) {
         ev_z_log.push_back(z_log_cv[static_cast<size_t>(i)]);
-        ev_z_rank[0].push_back(z_rank_cv[0][static_cast<size_t>(i)]);
-        ev_z_rank[1].push_back(z_rank_cv[1][static_cast<size_t>(i)]);
+        for (int s = 0; s < num_src; ++s) ev_z_rank[s].push_back(z_rank_cv[s][static_cast<size_t>(i)]);
+        if (blend_mode == 0) {
+          for (size_t ci = 0; ci < ev_z_blend_cal.size(); ++ci) {
+            ev_z_blend_cal[ci].push_back(z_blend_cal_cv[ci][static_cast<size_t>(i)]);
+          }
+        }
         ev_y.push_back(y_grp[static_cast<size_t>(i)]);
         if (sample_weight != nullptr) ev_sw.push_back(sw_grp[static_cast<size_t>(i)]);
       }
     }
     const int64_t n_ev = static_cast<int64_t>(ev_y.size());
     const double* ev_sw_ptr = (sample_weight != nullptr) ? ev_sw.data() : nullptr;
+    const double n_eff_pos_ev = compute_eff_pos(ev_y.data(), ev_sw_ptr, n_ev);
 
     const double base_ll_cv = detail::ComputeBinaryLoglossRaw(ev_z_log.data(), ev_y.data(), ev_sw_ptr, n_ev);
     std::vector<int64_t> order_buf;
-    double best_neg_rank_cv = (blend_mode == 0)
+    const double base_neg_rank_cv = (blend_mode == 0)
         ? detail::ComputeNegPRAUC(ev_z_log.data(), ev_y.data(), ev_sw_ptr, n_ev, &order_buf)
         : detail::ComputeNegROCAUC(ev_z_log.data(), ev_y.data(), ev_sw_ptr, n_ev, &order_buf);
-    const double base_neg_rank_cv = best_neg_rank_cv;
-    const double min_gain = (blend_mode == 1) ? 1e-5 : 1e-7;
+    const double caruana_min_gain =
+        (blend_mode == 0) ? std::max(1e-5, 0.005 / std::sqrt(std::max(n_eff_pos_ev, 1.0)))
+                          : ((blend_mode == 2) ? 1e-7 : 1e-5);
+    const double topk_min_gain =
+        (blend_mode == 0) ? std::max(1e-5, 0.002 / std::sqrt(std::max(n_eff_pos_ev, 1.0))) : 1e-5;
     const double max_ll_mult = (blend_mode == 0) ? 1.005 : 1.015;
-    int best_src = -1;
-    double best_beta = 0.0;
+    const double ll_cap_cv = compute_ll_cap(base_ll_cv, max_ll_mult);
+
+    struct PassingCand {
+      double nr_cv;
+      int src_mode;
+      double beta;
+    };
+    std::vector<PassingCand> passing_cands;
     std::vector<double> z_cand_cv(static_cast<size_t>(n_ev), 0.0);
-    for (int src_mode = 0; src_mode < 2; ++src_mode) {
+    for (int src_mode = 0; src_mode < num_src; ++src_mode) {
       bool src_finite = true;
       for (int64_t i = 0; i < n_ev; ++i) {
         if (!std::isfinite(ev_z_rank[src_mode][static_cast<size_t>(i)])) {
@@ -3895,7 +4042,9 @@ inline void SelectBinaryRankBlendCV(const double* X_sel,
         }
       }
       if (!src_finite) continue;
-      for (double beta : kBetas) {
+      const double src_min_gain = (blend_mode == 0 && src_mode == 2) ? topk_min_gain : caruana_min_gain;
+      for (int bi = 0; bi < kNumBetas; ++bi) {
+        const double beta = kBetas[bi];
         const double omb = 1.0 - beta;
         bool cand_finite = true;
         for (int64_t i = 0; i < n_ev; ++i) {
@@ -3908,57 +4057,85 @@ inline void SelectBinaryRankBlendCV(const double* X_sel,
           z_cand_cv[static_cast<size_t>(i)] = v;
         }
         if (!cand_finite) continue;
+        const double nr_cv = (blend_mode == 0)
+            ? detail::ComputeNegPRAUC(z_cand_cv.data(), ev_y.data(), ev_sw_ptr, n_ev, &order_buf)
+            : detail::ComputeNegROCAUC(z_cand_cv.data(), ev_y.data(), ev_sw_ptr, n_ev, &order_buf);
+        if (!std::isfinite(nr_cv) || !(nr_cv < base_neg_rank_cv - src_min_gain)) continue;
         bool ll_ok = true;
         if (blend_mode != 2) {
           const double ll_cv = detail::ComputeBinaryLoglossRaw(z_cand_cv.data(), ev_y.data(), ev_sw_ptr, n_ev);
-          ll_ok = std::isfinite(ll_cv) && (ll_cv <= base_ll_cv * max_ll_mult + 1e-12);
+          ll_ok = std::isfinite(ll_cv) && (ll_cv <= ll_cap_cv);
+          if (!ll_ok && blend_mode == 0) {
+            const std::vector<double>& cal_vec = ev_z_blend_cal[static_cast<size_t>(src_mode * kNumBetas + bi)];
+            const double cal_ll_cv = detail::ComputeBinaryLoglossRaw(cal_vec.data(), ev_y.data(), ev_sw_ptr, n_ev);
+            ll_ok = std::isfinite(cal_ll_cv) && (cal_ll_cv <= ll_cap_cv);
+          }
         }
         if (ll_ok) {
-          const double nr_cv = (blend_mode == 0)
-              ? detail::ComputeNegPRAUC(z_cand_cv.data(), ev_y.data(), ev_sw_ptr, n_ev, &order_buf)
-              : detail::ComputeNegROCAUC(z_cand_cv.data(), ev_y.data(), ev_sw_ptr, n_ev, &order_buf);
-          const double req = (best_neg_rank_cv == base_neg_rank_cv) ? min_gain : 1e-7;
-          if (std::isfinite(nr_cv) && nr_cv < best_neg_rank_cv - req) {
-            best_neg_rank_cv = nr_cv;
-            best_src = src_mode;
-            best_beta = beta;
-          }
+          passing_cands.push_back({nr_cv, src_mode, beta});
         }
       }
     }
 
-    if (best_src >= 0 && best_beta > 0.0) {
-      // Average the active fold-complement Caruana weight vectors (variance-reduced bagged Caruana).
-      std::vector<double> w_bag(Ms, 0.0);
-      double b_bag = 0.0;
+    // Rank all CV-passing candidates by CV PR-AUC/ROC-AUC; if the top candidate fails the final
+    // full-data calibration guard, try runner-up passing candidates before reverting to nn_logistic.
+    std::stable_sort(passing_cands.begin(), passing_cands.end(),
+                     [](const PassingCand& a, const PassingCand& b) { return a.nr_cv < b.nr_cv; });
+
+    if (!passing_cands.empty()) {
+      const int p_threads = (n_rows >= 4096) ? nthreads : 1;
+      (void)p_threads;
+      std::vector<double> z_log_full(N, 0.0), z_full(N, 0.0);
+      #pragma omp parallel for num_threads(p_threads) schedule(static)
+      for (int64_t i = 0; i < n_rows; ++i) {
+        const double* row = X_sel + static_cast<size_t>(i) * Ms;
+        double acc_l = b_log;
+        for (size_t j = 0; j < Ms; ++j) acc_l += row[j] * w_log[j];
+        z_log_full[static_cast<size_t>(i)] = acc_l;
+      }
+      const double base_ll_full =
+          (blend_mode != 2) ? detail::ComputeBinaryLoglossRaw(z_log_full.data(), y, sample_weight, n_rows) : 0.0;
+      const double base_nr_full =
+          (blend_mode != 2)
+              ? ((blend_mode == 0)
+                     ? detail::ComputeNegPRAUC(z_log_full.data(), y, sample_weight, n_rows, &order_buf)
+                     : detail::ComputeNegROCAUC(z_log_full.data(), y, sample_weight, n_rows, &order_buf))
+              : 0.0;
+      const double ll_cap_full = compute_ll_cap(base_ll_full, max_ll_mult);
+
+      // Precompute fold-bagged rank weight vectors once per source.
+      std::vector<std::vector<double>> w_bag_src(static_cast<size_t>(num_src), std::vector<double>(Ms, 0.0));
+      std::vector<double> b_bag_src(static_cast<size_t>(num_src), 0.0);
       const double inv_k = 1.0 / static_cast<double>(n_active);
-      for (int af = 0; af < n_active; ++af) {
-        for (size_t j = 0; j < Ms; ++j) {
-          w_bag[j] += fold_w_rank[best_src][static_cast<size_t>(af)][j] * inv_k;
+      for (int s = 0; s < num_src; ++s) {
+        for (int af = 0; af < n_active; ++af) {
+          for (size_t j = 0; j < Ms; ++j) {
+            w_bag_src[static_cast<size_t>(s)][j] += fold_w_rank[s][static_cast<size_t>(af)][j] * inv_k;
+          }
+          b_bag_src[static_cast<size_t>(s)] += fold_b_rank[s][static_cast<size_t>(af)] * inv_k;
         }
-        b_bag += fold_b_rank[best_src][static_cast<size_t>(af)] * inv_k;
       }
-      const double omb = 1.0 - best_beta;
-      std::vector<double> w_comb(Ms, 0.0);
-      bool comb_finite = std::isfinite(b_bag);
-      for (size_t j = 0; j < Ms; ++j) {
-        w_comb[j] = std::max(0.0, omb * w_log[j] + best_beta * w_bag[j]);
-        if (!std::isfinite(w_comb[j])) comb_finite = false;
-      }
-      const double b_comb = align_bias ? (omb * b_log + best_beta * b_bag) : 0.0;
-      if (comb_finite && std::isfinite(b_comb)) {
-        std::vector<double> z_full(N, 0.0), z_log_full(N, 0.0);
-        const int p_threads = (n_rows >= 4096) ? nthreads : 1;
+
+      for (const auto& cand : passing_cands) {
+        const int best_src = cand.src_mode;
+        const double best_beta = cand.beta;
+        const std::vector<double>& w_bag = w_bag_src[static_cast<size_t>(best_src)];
+        const double b_bag = b_bag_src[static_cast<size_t>(best_src)];
+        const double omb = 1.0 - best_beta;
+        std::vector<double> w_comb(Ms, 0.0);
+        bool comb_finite = std::isfinite(b_bag);
+        for (size_t j = 0; j < Ms; ++j) {
+          w_comb[j] = std::max(0.0, omb * w_log[j] + best_beta * w_bag[j]);
+          if (!std::isfinite(w_comb[j])) comb_finite = false;
+        }
+        const double b_comb = align_bias ? (omb * b_log + best_beta * b_bag) : 0.0;
+        if (!comb_finite || !std::isfinite(b_comb)) continue;
         #pragma omp parallel for num_threads(p_threads) schedule(static)
         for (int64_t i = 0; i < n_rows; ++i) {
           const double* row = X_sel + static_cast<size_t>(i) * Ms;
-          double acc = b_comb, acc_l = b_log;
-          for (size_t j = 0; j < Ms; ++j) {
-            acc += row[j] * w_comb[j];
-            acc_l += row[j] * w_log[j];
-          }
+          double acc = b_comb;
+          for (size_t j = 0; j < Ms; ++j) acc += row[j] * w_comb[j];
           z_full[static_cast<size_t>(i)] = acc;
-          z_log_full[static_cast<size_t>(i)] = acc_l;
         }
         bool full_finite = true;
         for (int64_t i = 0; i < n_rows; ++i) {
@@ -3967,40 +4144,36 @@ inline void SelectBinaryRankBlendCV(const double* X_sel,
             break;
           }
         }
-        if (full_finite) {
-          double c_scale = 1.0, c_bias = 0.0;
-          detail::FitPlattCalibration(z_full.data(), y, sample_weight, n_rows, num_threads,
-                                      &c_scale, &c_bias, align_bias);
-          if (std::isfinite(c_scale) && c_scale > 0.0 && std::isfinite(c_bias)) {
-            bool cal_finite = true;
-            for (int64_t i = 0; i < n_rows; ++i) {
-              z_full[static_cast<size_t>(i)] = c_scale * z_full[static_cast<size_t>(i)] + (align_bias ? c_bias : 0.0);
-              if (!std::isfinite(z_full[static_cast<size_t>(i)])) cal_finite = false;
-            }
-            bool accept_final = cal_finite;
-            if (accept_final && blend_mode != 2) {
-              const double base_ll_full = detail::ComputeBinaryLoglossRaw(z_log_full.data(), y, sample_weight, n_rows);
-              const double cand_ll_full = detail::ComputeBinaryLoglossRaw(z_full.data(), y, sample_weight, n_rows);
-              const double base_nr_full = (blend_mode == 0)
-                  ? detail::ComputeNegPRAUC(z_log_full.data(), y, sample_weight, n_rows, &order_buf)
-                  : detail::ComputeNegROCAUC(z_log_full.data(), y, sample_weight, n_rows, &order_buf);
-              const double cand_nr_full = (blend_mode == 0)
-                  ? detail::ComputeNegPRAUC(z_full.data(), y, sample_weight, n_rows, &order_buf)
-                  : detail::ComputeNegROCAUC(z_full.data(), y, sample_weight, n_rows, &order_buf);
-              accept_final = std::isfinite(cand_ll_full) && (cand_ll_full <= base_ll_full * max_ll_mult + 1e-12) &&
-                             std::isfinite(cand_nr_full) && (cand_nr_full <= base_nr_full + 1e-7);
-            }
-            if (accept_final) {
-              for (size_t j = 0; j < Ms; ++j) w_sel[j] = c_scale * w_comb[j];
-              intercept = align_bias ? (c_scale * b_comb + c_bias) : 0.0;
-            }
-          }
+        if (!full_finite) continue;
+        double c_scale = 1.0, c_bias = 0.0;
+        detail::FitPlattCalibration(z_full.data(), y, sample_weight, n_rows, num_threads,
+                                    &c_scale, &c_bias, align_bias);
+        if (!std::isfinite(c_scale) || c_scale <= 0.0 || !std::isfinite(c_bias)) continue;
+        bool cal_finite = true;
+        for (int64_t i = 0; i < n_rows; ++i) {
+          z_full[static_cast<size_t>(i)] = c_scale * z_full[static_cast<size_t>(i)] + (align_bias ? c_bias : 0.0);
+          if (!std::isfinite(z_full[static_cast<size_t>(i)])) cal_finite = false;
+        }
+        bool accept_final = cal_finite;
+        if (accept_final && blend_mode != 2) {
+          const double cand_ll_full = detail::ComputeBinaryLoglossRaw(z_full.data(), y, sample_weight, n_rows);
+          const double cand_nr_full = (blend_mode == 0)
+              ? detail::ComputeNegPRAUC(z_full.data(), y, sample_weight, n_rows, &order_buf)
+              : detail::ComputeNegROCAUC(z_full.data(), y, sample_weight, n_rows, &order_buf);
+          accept_final = std::isfinite(cand_ll_full) && (cand_ll_full <= ll_cap_full) &&
+                         std::isfinite(cand_nr_full) && (cand_nr_full <= base_nr_full + 1e-7);
+        }
+        if (accept_final) {
+          for (size_t j = 0; j < Ms; ++j) w_sel[j] = c_scale * w_comb[j];
+          intercept = align_bias ? (c_scale * b_comb + c_bias) : 0.0;
+          break;
         }
       }
     }
   } else {
     // Fallback when fold_ids is null or has < 2 valid positive-weight folds: full-OOF selection.
     const int p_threads = (n_rows >= 4096) ? nthreads : 1;
+    (void)p_threads;
     std::vector<double> z_log(N, 0.0), z_cand(N, 0.0);
     #pragma omp parallel for num_threads(p_threads) schedule(static)
     for (int64_t i = 0; i < n_rows; ++i) {
@@ -4017,21 +4190,32 @@ inline void SelectBinaryRankBlendCV(const double* X_sel,
         ? detail::ComputeNegPRAUC(z_log.data(), y, sample_weight, n_rows, &order_buf)
         : detail::ComputeNegROCAUC(z_log.data(), y, sample_weight, n_rows, &order_buf);
     const double base_neg_rank = best_neg_rank;
-    const double min_rank_gain = (blend_mode == 1)
-        ? std::max(5e-4, 0.05 / std::sqrt(static_cast<double>(std::max<int64_t>(n_rows, 1))))
-        : 1e-7;
+    const double n_eff_pos_fb = compute_eff_pos(y, sample_weight, n_rows);
+    const double fb_caruana_gain = (blend_mode == 0)
+        ? std::max(1e-5, 0.005 / std::sqrt(std::max(n_eff_pos_fb, 1.0)))
+        : ((blend_mode == 1)
+               ? std::max(5e-4, 0.05 / std::sqrt(static_cast<double>(std::max<int64_t>(n_rows, 1))))
+               : 1e-7);
+    const double fb_topk_gain =
+        (blend_mode == 0) ? std::max(1e-5, 0.002 / std::sqrt(std::max(n_eff_pos_fb, 1.0))) : fb_caruana_gain;
     const double max_ll_mult = 1.005;
+    const double ll_cap_fb = compute_ll_cap(base_ll, max_ll_mult);
 
     std::vector<double> fam_a, fam_b, X_aligned;
     detail::AlignFamiliesPlatt(X_sel, y, sample_weight, n_rows, n_sel, align_bias,
                                num_threads, &fam_a, &fam_b, &X_aligned);
     std::vector<double> z_rank(N, 0.0), z_rank_cal(N, 0.0);
-    for (int src_mode = 0; src_mode < 2; ++src_mode) {
+    for (int src_mode = 0; src_mode < num_src; ++src_mode) {
+      const double src_min_gain = (blend_mode == 0 && src_mode == 2) ? fb_topk_gain : fb_caruana_gain;
       std::vector<double> w_car(Ms, 0.0);
-      double best_c = 0.0;
-      const double* X_car = (src_mode == 0) ? X_sel : X_aligned.data();
-      FitCaruanaGreedy(X_car, y, sample_weight, n_rows, n_sel, caruana_metric,
-                       eff_steps, /*init_top_k=*/0, num_threads, w_car.data(), &best_c);
+      if (src_mode == 2) {
+        build_topk_pr_auc_weights(X_aligned.data(), y, sample_weight, n_rows, &w_car);
+      } else {
+        double best_c = 0.0;
+        const double* X_car = (src_mode == 0) ? X_sel : X_aligned.data();
+        FitCaruanaGreedy(X_car, y, sample_weight, n_rows, n_sel, caruana_metric,
+                         eff_steps, /*init_top_k=*/0, num_threads, w_car.data(), &best_c);
+      }
       std::vector<double> w_rank(Ms, 0.0);
       double b_rank_raw = 0.0;
       if (src_mode == 0) {
@@ -4100,13 +4284,13 @@ inline void SelectBinaryRankBlendCV(const double* X_sel,
         bool ll_ok = true;
         if (blend_mode != 2) {
           const double ll = detail::ComputeBinaryLoglossRaw(z_cand.data(), y, sample_weight, n_rows);
-          ll_ok = std::isfinite(ll) && (ll <= base_ll * max_ll_mult + 1e-12);
+          ll_ok = std::isfinite(ll) && (ll <= ll_cap_fb);
         }
         if (ll_ok) {
           const double neg_rank = (blend_mode == 0)
               ? detail::ComputeNegPRAUC(z_cand.data(), y, sample_weight, n_rows, &order_buf)
               : detail::ComputeNegROCAUC(z_cand.data(), y, sample_weight, n_rows, &order_buf);
-          const double req_thresh = (best_neg_rank == base_neg_rank) ? min_rank_gain : 1e-7;
+          const double req_thresh = (best_neg_rank == base_neg_rank) ? src_min_gain : 1e-7;
           if (std::isfinite(neg_rank) && neg_rank < best_neg_rank - req_thresh) {
             best_neg_rank = neg_rank;
             for (size_t j = 0; j < Ms; ++j) {
