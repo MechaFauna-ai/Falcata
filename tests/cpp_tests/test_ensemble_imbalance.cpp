@@ -70,9 +70,12 @@ TEST(EnsembleImbalance, ProfileUnweightedWeightedAndFlipped) {
 
 TEST(EnsembleImbalance, FamilyCatalogPresets) {
   EXPECT_EQ(Count(Families("fast"), "\"name\""), 5u);
-  EXPECT_EQ(Count(Families("standard"), "\"name\""), 13u);
+  const std::string std_imb = Families("standard");
+  EXPECT_EQ(Count(std_imb, "\"name\""), 15u);
+  EXPECT_NE(std_imb.find("\"et_gbdt_asl_neg2\""), std::string::npos);
+  EXPECT_NE(std_imb.find("\"oblivious_d5_asl_neg2\""), std::string::npos);
   const std::string automl = Families("automl");
-  EXPECT_EQ(Count(automl, "\"name\""), 17u);
+  EXPECT_EQ(Count(automl, "\"name\""), 18u);
   EXPECT_NE(automl.find("\"gbdt_fine_tail\""), std::string::npos);
   EXPECT_NE(automl.find("\"gbdt_tomek_focal\""), std::string::npos);
   EXPECT_NE(automl.find("\"gbdt_imb_shallow_reg\""), std::string::npos);
@@ -80,7 +83,10 @@ TEST(EnsembleImbalance, FamilyCatalogPresets) {
   EXPECT_NE(automl.find("\"gbdt_asl_neg2\""), std::string::npos);
   EXPECT_NE(automl.find("\"gbdt_ldam\""), std::string::npos);
   EXPECT_NE(automl.find("\"et_gbdt_asl_neg2\""), std::string::npos);
+  EXPECT_NE(automl.find("\"oblivious_d5_asl_neg2\""), std::string::npos);
   EXPECT_NE(automl.find("\"rf_ros\""), std::string::npos);
+  const std::string max_imb = Families("max");
+  EXPECT_NE(max_imb.find("\"gbdt_imb_d3_lr02\""), std::string::npos);
   int64_t len = 0;
   EXPECT_NE(FLC_EnsembleImbalancedFamilies("huge", 0, &len, nullptr), 0);
   EXPECT_NE(FLC_EnsembleImbalancedFamilies("fast", 0, nullptr, nullptr), 0);
@@ -303,9 +309,10 @@ TEST(EnsembleImbalance, RepeatedCVAndSparsePrunedCAPI) {
   ASSERT_EQ(FLC_EnsembleSparsePrunedFamilies("binary", "standard", 1, 50000, 5, 1000, 500, 50, len, &len,
                                              sp_json.data()),
             0);
-  EXPECT_EQ(Count(sp_json, "\"name\""), 2u);
+  EXPECT_EQ(Count(sp_json, "\"name\""), 3u);
   EXPECT_NE(sp_json.find("\"gbdt_sparse_pruned\""), std::string::npos);
   EXPECT_NE(sp_json.find("\"gbdt_imb_sparse_reg\""), std::string::npos);
+  EXPECT_NE(sp_json.find("\"oblivious_sparse_pruned\""), std::string::npos);
   EXPECT_NE(sp_json.find("\"sparse_pruned\":true"), std::string::npos);
 }
 

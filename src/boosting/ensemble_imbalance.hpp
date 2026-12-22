@@ -6,12 +6,14 @@
 #define FALCATA_SRC_BOOSTING_ENSEMBLE_IMBALANCE_HPP_
 
 #include <Falcata/meta.h>
+#include <Falcata/utils/log.h>
 #include <Falcata/utils/openmp_wrapper.h>
 
 #include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -67,6 +69,89 @@ inline double ComputePriorOddsOffset(double true_prior, double eff_prior, double
   const double pt = std::min(1.0 - 1e-12, std::max(1e-12, true_prior));
   const double pe = std::min(1.0 - 1e-12, std::max(1e-12, eff_prior));
   return (std::log(pt / (1.0 - pt)) - std::log(pe / (1.0 - pe))) / sigmoid;
+}
+
+/*! \brief Compact per-row tuple for cache-linear exact weighted Average Precision (PR-AUC). */
+struct BinaryAPRow {
+  double score;
+  double weight;
+  uint8_t is_pos;
+};
+
+/*! \brief Exact tie-aware weighted Average Precision (PR-AUC) over held-out validation rows.
+ *
+ * Shared by both CPU and CUDA ensemble trainers so validation metrics and early-stopping decisions
+ * are bit-identical and match ``ComputeNegPRAUC`` / ``sklearn.metrics.average_precision_score``.
+ * Returns NaN if any score is non-finite, and 0.0 when the validation fold has zero positive weight.
+ */
+inline double ComputeBinaryAveragePrecision(const double* valid_scores,
+                                            const label_t* labels,
+                                            const label_t* weights,
+                                            const std::vector<data_size_t>& valid_rows,
+                                            std::vector<BinaryAPRow>* scratch) {
+  const size_t n = valid_rows.size();
+  if (n == 0) {
+    return 0.0;
+  }
+  std::vector<BinaryAPRow> local_buf;
+  std::vector<BinaryAPRow>& buf = (scratch != nullptr) ? *scratch : local_buf;
+  buf.resize(n);
+  double total_pos = 0.0;
+  for (size_t i = 0; i < n; ++i) {
+    const double s = valid_scores[i];
+    if (!std::isfinite(s)) {
+      return std::numeric_limits<double>::quiet_NaN();
+    }
+    const data_size_t row = valid_rows[i];
+    const double w = (weights != nullptr) ? static_cast<double>(weights[row]) : 1.0;
+    if (!std::isfinite(w) || w < 0.0) {
+      Log::Fatal("ComputeBinaryAveragePrecision: weights[%d] must be finite and >= 0, got %g",
+                 static_cast<int>(row), w);
+    }
+    const uint8_t is_pos = (labels[row] > 0.0f) ? 1u : 0u;
+    if (is_pos != 0u) {
+      total_pos += w;
+    }
+    buf[i] = {s, w, is_pos};
+  }
+  if (total_pos <= 0.0) {
+    return 0.0;
+  }
+  std::sort(buf.begin(), buf.end(), [](const BinaryAPRow& a, const BinaryAPRow& b) {
+    return a.score > b.score;
+  });
+  double tp = 0.0;
+  double fp = 0.0;
+  double ap_num = 0.0;
+  bool perfect = true;
+  size_t i = 0;
+  while (i < n) {
+    size_t j = i;
+    const double cur_s = buf[i].score;
+    double group_pos = 0.0;
+    double group_neg = 0.0;
+    while (j < n && buf[j].score == cur_s) {
+      if (buf[j].is_pos != 0u) {
+        group_pos += buf[j].weight;
+      } else {
+        group_neg += buf[j].weight;
+      }
+      ++j;
+    }
+    tp += group_pos;
+    fp += group_neg;
+    if (group_pos > 0.0 && (tp + fp) > 0.0) {
+      if (fp > 0.0) {
+        perfect = false;
+      }
+      ap_num += group_pos * (tp / (tp + fp));
+    }
+    i = j;
+  }
+  if (perfect) {
+    return 1.0;
+  }
+  return std::min(1.0, std::max(0.0, ap_num / total_pos));
 }
 
 /*! \brief Unweighted binary class counts over a member's training rows. */

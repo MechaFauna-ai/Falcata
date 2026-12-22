@@ -611,7 +611,11 @@ std::vector<Family> ImbalancedFamilies(const std::string& preset,
     Log::Fatal("Unknown imbalanced ensemble preset '%s' (expected fast, standard, automl, max or tabarena)",
                preset.c_str());
   }
-  const int shallow_rounds = (default_num_boost_round == 500 && default_early_stopping_rounds > 0) ? 1000 : -1;
+  const bool expand_rounds = (default_num_boost_round == 500 && default_early_stopping_rounds > 0);
+  const int shallow_rounds = expand_rounds ? 1000 : -1;
+  const int asl_rounds = expand_rounds ? 1500 : -1;
+  const int asl_es = (expand_rounds && default_early_stopping_rounds == 50) ? 75 : -1;
+  const int obl_asl_rounds = expand_rounds ? 1000 : -1;
   constexpr double kAuto = -1.0;
   const auto rus = RowMultPolicy::kBalancedRUS;
   const auto rus_dyn = RowMultPolicy::kBalancedRUSDynamic;
@@ -661,12 +665,23 @@ std::vector<Family> ImbalancedFamilies(const std::string& preset,
                   Num("lambda_l1", 2.0), Num("lambda_l2", 20.0), Num("bagging_fraction", 0.75), Int("bagging_freq", 1)},
                  all, 1.0, false, false, shallow_rounds, -1});
     // Top-tail Asymmetric Loss (ASL, gamma_neg=2) and LDAM positive-margin GBDT: concentrate gradient budget
-    // on separating true positives from high-scoring hard false positives for PR-AUC.
+    // on separating true positives from high-scoring hard false positives for PR-AUC. ASL down-scales easy
+    // negative hessians by p^gamma_neg, so expanding its iteration budget prevents premature truncation.
     f.push_back({"gbdt_asl_neg2",
                  {Str("boosting", "gbdt"), Int("max_depth", 6), Int("num_leaves", 63), Num("learning_rate", 0.05),
                   Num("feature_fraction", 0.75), Int("min_data_in_leaf", 20), Num("lambda_l2", 2.0),
                   Num("asl_gamma_neg", 2.0)},
-                 all, 1.0, false, false, -1, -1});
+                 all, 1.0, false, false, asl_rounds, asl_es});
+    f.push_back({"et_gbdt_asl_neg2",
+                 {Str("boosting", "gbdt"), Bool("extra_trees", true), Int("max_depth", 8), Int("num_leaves", 127),
+                  Num("learning_rate", 0.04), Num("feature_fraction", 0.75), Num("feature_fraction_bynode", 0.7),
+                  Int("min_data_in_leaf", 15), Num("lambda_l2", 2.0), Num("asl_gamma_neg", 2.0)},
+                 all, 1.0, false, false, asl_rounds, asl_es});
+    f.push_back({"oblivious_d5_asl_neg2",
+                 {Str("boosting", "gbdt"), Str("tree_growth", "oblivious"), Int("max_depth", 5), Int("num_leaves", 32),
+                  Num("learning_rate", 0.05), Num("feature_fraction", 0.50), Int("min_data_in_leaf", 25),
+                  Num("lambda_l2", 10.0), Num("asl_gamma_neg", 2.0)},
+                 all, 1.0, false, false, obl_asl_rounds, asl_es});
     f.push_back({"gbdt_ldam",
                  {Str("boosting", "gbdt"), Int("max_depth", 6), Int("num_leaves", 63), Num("learning_rate", 0.05),
                   Num("feature_fraction", 0.75), Int("min_data_in_leaf", 20), Num("lambda_l2", 2.0),
@@ -674,11 +689,6 @@ std::vector<Family> ImbalancedFamilies(const std::string& preset,
                  all, 1.0, false, false, -1, -1});
   }
   if (automl) {
-    f.push_back({"et_gbdt_asl_neg2",
-                 {Str("boosting", "gbdt"), Bool("extra_trees", true), Int("max_depth", 8), Int("num_leaves", 127),
-                  Num("learning_rate", 0.04), Num("feature_fraction", 0.75), Num("feature_fraction_bynode", 0.7),
-                  Int("min_data_in_leaf", 15), Num("lambda_l2", 2.0), Num("asl_gamma_neg", 2.0)},
-                 all, 1.0, false, false, -1, -1});
     f.push_back({"gbdt_deep_rus",
                  {Str("boosting", "gbdt"), Int("max_depth", 10), Int("num_leaves", 255), Num("learning_rate", 0.03),
                   Num("feature_fraction", 0.65), Int("min_data_in_leaf", 30), Num("lambda_l2", 5.0)},
@@ -695,12 +705,12 @@ std::vector<Family> ImbalancedFamilies(const std::string& preset,
                  {Str("boosting", "gbdt"), Int("max_depth", 5), Int("num_leaves", 31), Num("learning_rate", 0.04),
                   Num("feature_fraction", 0.65), Int("min_data_in_leaf", 25), Num("lambda_l2", 5.0),
                   Num("asl_gamma_neg", 3.0)},
-                 all, 1.0, false, false, -1, -1});
+                 all, 1.0, false, false, asl_rounds, asl_es});
     f.push_back({"gbdt_asl_neg2_deep",
                  {Str("boosting", "gbdt"), Int("max_depth", 8), Int("num_leaves", 127), Num("learning_rate", 0.03),
                   Num("feature_fraction", 0.6), Num("bagging_fraction", 0.8), Int("bagging_freq", 1),
                   Int("min_data_in_leaf", 15), Num("lambda_l2", 5.0), Num("asl_gamma_neg", 2.0)},
-                 all, 1.0, false, false, -1, -1});
+                 all, 1.0, false, false, asl_rounds, asl_es});
     f.push_back({"gbdt_ldam_m25",
                  {Str("boosting", "gbdt"), Int("max_depth", 5), Int("num_leaves", 31), Num("learning_rate", 0.04),
                   Num("feature_fraction", 0.7), Int("min_data_in_leaf", 25), Num("lambda_l2", 4.0),
@@ -710,7 +720,12 @@ std::vector<Family> ImbalancedFamilies(const std::string& preset,
                  {Str("boosting", "gbdt"), Str("tree_growth", "oblivious"), Int("max_depth", 6), Int("num_leaves", 64),
                   Num("learning_rate", 0.04), Num("feature_fraction", 0.7), Int("min_data_in_leaf", 20),
                   Num("lambda_l2", 6.0), Num("asl_gamma_neg", 2.0)},
-                 all, 1.0, false, false, 600, -1});
+                 all, 1.0, false, false, obl_asl_rounds, asl_es});
+    f.push_back({"gbdt_imb_d3_lr02",
+                 {Str("boosting", "gbdt"), Int("max_depth", 3), Int("num_leaves", 7), Num("learning_rate", 0.02),
+                  Int("min_data_in_leaf", 40), Num("min_sum_hessian_in_leaf", 1e-4), Num("feature_fraction", 0.35),
+                  Num("lambda_l1", 1.0), Num("lambda_l2", 15.0), Num("bagging_fraction", 0.80), Int("bagging_freq", 1)},
+                 all, 1.0, false, false, asl_rounds, asl_es});
   }
   return f;
 }
@@ -1528,6 +1543,14 @@ std::string SparsePrunedFamiliesJSON(const std::string& task,
                   Int("min_data_in_leaf", 40), Num("min_sum_hessian_in_leaf", 1e-4), Num("feature_fraction", 0.50),
                   Num("lambda_l1", 1.0), Num("lambda_l2", 10.0), Num("bagging_fraction", 0.80), Int("bagging_freq", 1)},
                  all, 1.0, false, false, rounds, -1, "", true});
+    const bool standard = (preset == "standard" || preset == "automl" || IsMaxPreset(preset));
+    if (standard) {
+      f.push_back({"oblivious_sparse_pruned",
+                   {Str("boosting", "gbdt"), Str("tree_growth", "oblivious"), Int("max_depth", 5), Int("num_leaves", 32),
+                    Num("learning_rate", 0.05), Int("min_data_in_leaf", 30), Num("min_sum_hessian_in_leaf", 1e-4),
+                    Num("feature_fraction", 0.50), Num("lambda_l2", 10.0)},
+                   all, 1.0, false, false, rounds, -1, "", true});
+    }
   }
   // Scale min_data_in_leaf on small-N tables without appending a duplicate gbdt_small_n_fine family.
   if (n_rows > 0 && nfold >= 2) {

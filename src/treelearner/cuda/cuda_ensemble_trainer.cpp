@@ -59,7 +59,21 @@ bool IsRankingObjective(const std::string& obj) {
 }
 
 bool IsHigherBetterMetric(const EnsembleValidMetricKind kind) {
-  return kind == EnsembleValidMetricKind::kNDCG;
+  return kind == EnsembleValidMetricKind::kNDCG ||
+         kind == EnsembleValidMetricKind::kBinaryAveragePrecision;
+}
+
+double FinalizeEnsembleMetricValue(const EnsembleValidMetricKind kind,
+                                   const double raw_metric,
+                                   const double valid_wsum) {
+  if (kind == EnsembleValidMetricKind::kBinaryAveragePrecision) {
+    return raw_metric;
+  }
+  if (valid_wsum <= 0.0) {
+    return 0.0;
+  }
+  const double mean_loss = raw_metric / valid_wsum;
+  return (kind == EnsembleValidMetricKind::kRMSE) ? std::sqrt(std::max(0.0, mean_loss)) : mean_loss;
 }
 
 bool MemberNeedsSerialMulticlass(const Config& cfg) {
@@ -78,8 +92,9 @@ bool IsValidMetricKindForObjective(const int vmk, const int obj_kind_int) {
            vmk == static_cast<int>(EnsembleValidMetricKind::kRMSE);
   }
   if (obj_kind_int == 1) {  // kBinary
-    return vmk >= static_cast<int>(EnsembleValidMetricKind::kBinaryLogloss) &&
-           vmk <= static_cast<int>(EnsembleValidMetricKind::kBinaryFocalCalibrated);
+    return (vmk >= static_cast<int>(EnsembleValidMetricKind::kBinaryLogloss) &&
+            vmk <= static_cast<int>(EnsembleValidMetricKind::kBinaryFocalCalibrated)) ||
+           vmk == static_cast<int>(EnsembleValidMetricKind::kBinaryAveragePrecision);
   }
   if (obj_kind_int == 2) {  // kMulticlass
     return vmk == static_cast<int>(EnsembleValidMetricKind::kMultiLogloss) ||
@@ -467,7 +482,7 @@ CUDAEnsembleTrainer::CUDAEnsembleTrainer(const Dataset* train_data, const std::s
     }
     if (members[k].valid_metric_kind >= 0) {
       if (members[k].valid_metric_kind < static_cast<int>(EnsembleValidMetricKind::kL2) ||
-          members[k].valid_metric_kind > static_cast<int>(EnsembleValidMetricKind::kNDCG)) {
+          members[k].valid_metric_kind > static_cast<int>(EnsembleValidMetricKind::kBinaryAveragePrecision)) {
         Log::Fatal("CUDAEnsembleTrainer: member %zu invalid valid_metric_kind %d.", k, members[k].valid_metric_kind);
       }
       if (!IsValidMetricKindForObjective(members[k].valid_metric_kind, static_cast<int>(obj_kind_))) {
@@ -723,6 +738,37 @@ double CUDAEnsembleTrainer::ComputeMemberRankingNDCGSum(const MemberState& m,
   }
   CHECK_EQ(off, n_val);
   return ndcg_sum;
+}
+
+double CUDAEnsembleTrainer::ComputeMemberBinaryAveragePrecision(const MemberState& m,
+                                                                const int slot_idx,
+                                                                cudaStream_t stream) {
+  if (!IsCVMember(m) || m.valid_cnt <= 0 || m.valid_indices_ptr == nullptr) {
+    return 0.0;
+  }
+  const size_t fid = static_cast<size_t>(m.spec.fold_id);
+  if (fid >= host_fold_valid_rows_.size() || host_fold_valid_rows_[fid].empty()) {
+    return 0.0;
+  }
+  const size_t n_val = static_cast<size_t>(m.valid_cnt);
+  CHECK_EQ(n_val, host_fold_valid_rows_[fid].size());
+  if (slot_valid_scores_dev_[slot_idx].Size() < n_val) {
+    slot_valid_scores_dev_[slot_idx].ResizeDiscard(n_val);
+  }
+  if (slot_valid_scores_host_[slot_idx].size() < n_val) {
+    slot_valid_scores_host_[slot_idx].resize(n_val);
+  }
+  EnsembleLaunchGatherDouble(m.cuda_scores.RawDataReadOnly(), m.valid_indices_ptr,
+                             m.valid_cnt, slot_valid_scores_dev_[slot_idx].RawData(), stream);
+  CopyFromCUDADeviceToHostAsync<double>(
+      slot_valid_scores_host_[slot_idx].data(), slot_valid_scores_dev_[slot_idx].RawDataReadOnly(),
+      n_val, stream, __FILE__, __LINE__);
+  SynchronizeCUDAStream(stream, __FILE__, __LINE__);
+
+  const label_t* host_labels = train_data_->metadata().label();
+  const label_t* host_weights = has_dataset_weights_ ? train_data_->metadata().weights() : nullptr;
+  return ComputeBinaryAveragePrecision(slot_valid_scores_host_[slot_idx].data(), host_labels, host_weights,
+                                       host_fold_valid_rows_[fid], &slot_ap_buf_[slot_idx]);
 }
 
 void CUDAEnsembleTrainer::InitMembers(const uint8_t* fold_ids,
@@ -1384,6 +1430,7 @@ int CUDAEnsembleTrainer::EnsureSlots(const int wanted) {
     slot_config_owner_.reserve(static_cast<size_t>(capped));
     slot_trained_.reserve(static_cast<size_t>(capped));
     slot_valid_scores_host_.reserve(static_cast<size_t>(capped));
+    slot_ap_buf_.reserve(static_cast<size_t>(capped));
     slot_bag_done_events_.reserve(static_cast<size_t>(capped));
     slot_metric_done_events_.reserve(static_cast<size_t>(capped));
     slot_mc_done_events_.reserve(static_cast<size_t>(capped));
@@ -1404,9 +1451,18 @@ int CUDAEnsembleTrainer::EnsureSlots(const int wanted) {
     }
     CUDAVector<double> valid_scores_dev0;
     std::vector<double> valid_scores_host0;
-    if (obj_kind_ == ObjKind::kRanking && !use_gpu_ranking_ndcg_ && max_fold_valid_cnt_ > 0) {
-      valid_scores_dev0.Resize(static_cast<size_t>(max_fold_valid_cnt_));
-      valid_scores_host0.resize(static_cast<size_t>(max_fold_valid_cnt_));
+    std::vector<BinaryAPRow> ap_buf0;
+    const size_t slot_valid_cap0 = std::max<size_t>(
+        (obj_kind_ == ObjKind::kRanking && !use_gpu_ranking_ndcg_ && max_fold_valid_cnt_ > 0)
+            ? static_cast<size_t>(max_fold_valid_cnt_)
+            : size_t{0},
+        requested_ap_valid_cnt_);
+    if (slot_valid_cap0 > 0) {
+      valid_scores_dev0.Resize(slot_valid_cap0);
+      valid_scores_host0.resize(slot_valid_cap0);
+    }
+    if (requested_ap_valid_cnt_ > 0) {
+      ap_buf0.reserve(requested_ap_valid_cnt_);
     }
 
     // For multiclass, allocate per-member device EF residual buffers once (when quant_ef is active)
@@ -1451,6 +1507,7 @@ int CUDAEnsembleTrainer::EnsureSlots(const int wanted) {
     slot_valid_scores_dev_.emplace_back();
     slot_valid_scores_dev_.back().Swap(&valid_scores_dev0);
     slot_valid_scores_host_.push_back(std::move(valid_scores_host0));
+    slot_ap_buf_.push_back(std::move(ap_buf0));
     slot_bag_done_events_.push_back(ev_bag.release());
     slot_metric_done_events_.push_back(ev_metric.release());
     slot_mc_done_events_.push_back(ev_mc.release());
@@ -1491,10 +1548,12 @@ int CUDAEnsembleTrainer::EnsureSlots(const int wanted) {
       (obj_kind_ == ObjKind::kRanking && use_gpu_ranking_ndcg_ && max_fold_queries_ > 0)
           ? static_cast<size_t>(max_fold_queries_) * sizeof(double)
           : 0ULL;
-  const size_t fallback_valid_scores_bytes =
+  const size_t slot_valid_cap = std::max<size_t>(
       (obj_kind_ == ObjKind::kRanking && !use_gpu_ranking_ndcg_ && max_fold_valid_cnt_ > 0)
-          ? static_cast<size_t>(max_fold_valid_cnt_) * sizeof(double)
-          : 0ULL;
+          ? static_cast<size_t>(max_fold_valid_cnt_)
+          : size_t{0},
+      requested_ap_valid_cnt_);
+  const size_t fallback_valid_scores_bytes = slot_valid_cap * sizeof(double);
   // When high-cardinality native categorical bins (> 256) are present alongside giant-leaf (> 256)
   // members, reserve VRAM headroom for at least one giant-leaf slot so EnsureSlots() does not
   // exhaust VRAM before the scheduler starts.
@@ -1541,6 +1600,7 @@ int CUDAEnsembleTrainer::EnsureSlots(const int wanted) {
     slot_config_owner_.reserve(next_cap);
     slot_trained_.reserve(next_cap);
     slot_valid_scores_host_.reserve(next_cap);
+    slot_ap_buf_.reserve(next_cap);
     slot_bag_done_events_.reserve(next_cap);
     slot_metric_done_events_.reserve(next_cap);
     slot_mc_done_events_.reserve(next_cap);
@@ -1581,9 +1641,13 @@ int CUDAEnsembleTrainer::EnsureSlots(const int wanted) {
       }
       CUDAVector<double> valid_scores_dev;
       std::vector<double> valid_scores_host;
-      if (fallback_valid_scores_bytes > 0) {
-        valid_scores_dev.Resize(static_cast<size_t>(max_fold_valid_cnt_));
-        valid_scores_host.resize(static_cast<size_t>(max_fold_valid_cnt_));
+      std::vector<BinaryAPRow> ap_buf;
+      if (slot_valid_cap > 0) {
+        valid_scores_dev.Resize(slot_valid_cap);
+        valid_scores_host.resize(slot_valid_cap);
+      }
+      if (requested_ap_valid_cnt_ > 0) {
+        ap_buf.reserve(requested_ap_valid_cnt_);
       }
 
       CUDAEventGuard ev_bag;
@@ -1617,6 +1681,7 @@ int CUDAEnsembleTrainer::EnsureSlots(const int wanted) {
       slot_valid_scores_dev_.emplace_back();
       slot_valid_scores_dev_.back().Swap(&valid_scores_dev);
       slot_valid_scores_host_.push_back(std::move(valid_scores_host));
+      slot_ap_buf_.push_back(std::move(ap_buf));
       slot_bag_done_events_.push_back(ev_bag.release());
       slot_metric_done_events_.push_back(ev_metric.release());
       slot_mc_done_events_.push_back(ev_mc.release());
@@ -1772,6 +1837,12 @@ EnsembleTrainResult CUDAEnsembleTrainer::Train(const int num_iterations,
     m.eff_valid_metric_kind = (m.spec.valid_metric_kind >= 0)
                                   ? static_cast<EnsembleValidMetricKind>(m.spec.valid_metric_kind)
                                   : valid_metric_kind;
+    if (es_mode == EnsembleEarlyStoppingMode::kMeanAcrossFolds &&
+        IsHigherBetterMetric(m.eff_valid_metric_kind) != IsHigherBetterMetric(valid_metric_kind)) {
+      Log::Fatal("CUDAEnsembleTrainer::Train member %d valid_metric_kind=%d has opposite optimization direction "
+                 "from global valid_metric_kind=%d under early_stopping_mode=mean; use per_fold mode.",
+                 k, static_cast<int>(m.eff_valid_metric_kind), static_cast<int>(valid_metric_kind));
+    }
     if (m.eff_valid_metric_kind == EnsembleValidMetricKind::kMultiError && m.config.multi_error_top_k != 1) {
       Log::Fatal("CUDAEnsembleTrainer::Train member %d sets multi_error_top_k=%d != 1, which is not supported.",
                  k, m.config.multi_error_top_k);
@@ -1829,6 +1900,21 @@ EnsembleTrainResult CUDAEnsembleTrainer::Train(const int num_iterations,
     }
     wanted_slots = static_cast<int>(std::min<int64_t>(total_mc_slots, kMaxConcurrentSlots));
   }
+  // Compute AP evaluation requirements BEFORE EnsureSlots() so per-slot gather buffers participate
+  // in VRAM budgeting and OOM rollback, and stay unallocated when no member evaluates AP.
+  bool any_ap_metric = false;
+  size_t max_ap_valid_cnt = 0;
+  for (int k = 0; k < K; ++k) {
+    const MemberState& m = *members_[k];
+    const bool member_needs_valid_eval =
+        need_valid_metrics || use_mean_es || (use_per_fold_es && m.eff_es_rounds > 0);
+    if (m.eff_valid_metric_kind == EnsembleValidMetricKind::kBinaryAveragePrecision &&
+        IsCVMember(m) && m.valid_cnt > 0 && member_needs_valid_eval) {
+      any_ap_metric = true;
+      max_ap_valid_cnt = std::max(max_ap_valid_cnt, static_cast<size_t>(m.valid_cnt));
+    }
+  }
+  requested_ap_valid_cnt_ = max_ap_valid_cnt;
   const int S = EnsureSlots(wanted_slots);
   if (obj_kind_ == ObjKind::kRanking) {
     const Metadata& meta = train_data_->metadata();
@@ -1891,9 +1977,10 @@ EnsembleTrainResult CUDAEnsembleTrainer::Train(const int num_iterations,
   size_t min_free_vram = free_now;
 
   // Defer per-iteration valid-loss D2H & host sync whenever no member needs early stopping
-  // (except the rare giant-query + huge-eval_at ranking fallback that computes NDCG on host).
+  // and no member uses a host-evaluated validation metric (ranking fallback or binary AP).
   const bool defer_valid_loss_d2h =
       has_fold_masks_ &&
+      !any_ap_metric &&
       (obj_kind_ != ObjKind::kRanking || use_gpu_ranking_ndcg_) &&
       (!any_member_es || es_mode == EnsembleEarlyStoppingMode::kNone);
   if (defer_valid_loss_d2h && need_valid_metrics) {
@@ -1961,6 +2048,15 @@ EnsembleTrainResult CUDAEnsembleTrainer::Train(const int num_iterations,
       }
       if (any_dyn_bag_all) {
         CUDAPresizeRowMultScratch(num_data_, &slot_bag_scratch_[w], &slot_bag_block_buf_[w]);
+      }
+      if (max_ap_valid_cnt > 0) {
+        if (slot_valid_scores_dev_[w].Size() < max_ap_valid_cnt) {
+          slot_valid_scores_dev_[w].Resize(max_ap_valid_cnt);
+        }
+        if (slot_valid_scores_host_[w].size() < max_ap_valid_cnt) {
+          slot_valid_scores_host_[w].resize(max_ap_valid_cnt);
+        }
+        slot_ap_buf_[w].reserve(max_ap_valid_cnt);
       }
     }
   }
@@ -2305,6 +2401,12 @@ EnsembleTrainResult CUDAEnsembleTrainer::Train(const int num_iterations,
             if (out_has_metric_event != nullptr) {
               *out_has_metric_event = true;
             }
+          }
+        } else if (m.eff_valid_metric_kind == EnsembleValidMetricKind::kBinaryAveragePrecision) {
+          pinned_metric_sums_[k] = ComputeMemberBinaryAveragePrecision(m, w, exec_stream);
+          CUDASUCCESS_OR_FATAL(cudaEventRecord(slot_metric_done_events_[w], exec_stream));
+          if (out_has_metric_event != nullptr) {
+            *out_has_metric_event = true;
           }
         } else {
           const label_t* d_w = has_dataset_weights_ ? cuda_weights_.RawDataReadOnly() : nullptr;
@@ -3393,13 +3495,8 @@ EnsembleTrainResult CUDAEnsembleTrainer::Train(const int num_iterations,
             const cudaError_t q = cudaEventQuery(slot_metric_done_events_[w]);
             if (q == cudaSuccess) {
               const int m_iter = m.trained_iters;
-              double metric_val = 0.0;
-              if (fold_valid_wsum[k] > 0.0) {
-                const double mean_loss = pinned_metric_sums_[k] / fold_valid_wsum[k];
-                metric_val = (m.eff_valid_metric_kind == EnsembleValidMetricKind::kRMSE)
-                                 ? std::sqrt(std::max(0.0, mean_loss))
-                                 : mean_loss;
-              }
+              const double metric_val = FinalizeEnsembleMetricValue(
+                  m.eff_valid_metric_kind, pinned_metric_sums_[k], fold_valid_wsum[k]);
               if (need_valid_metrics) {
                 valid_metrics_grid[static_cast<size_t>(m_iter - 1) * static_cast<size_t>(K) + static_cast<size_t>(k)] =
                     metric_val;
@@ -3409,9 +3506,10 @@ EnsembleTrainResult CUDAEnsembleTrainer::Train(const int num_iterations,
               completed_iters = std::max(completed_iters, m_iter);
 
               if (use_per_fold_es && m.eff_es_rounds > 0 && !m.finished) {
-                const bool improved = IsHigherBetterMetric(m.eff_valid_metric_kind)
-                                          ? (metric_val > m.best_metric)
-                                          : (metric_val < m.best_metric);
+                const bool improved = std::isfinite(metric_val) &&
+                                      (IsHigherBetterMetric(m.eff_valid_metric_kind)
+                                           ? (metric_val > m.best_metric)
+                                           : (metric_val < m.best_metric));
                 if (improved) {
                   m.best_metric = metric_val;
                   m.best_iter = m_iter;
@@ -3478,6 +3576,10 @@ EnsembleTrainResult CUDAEnsembleTrainer::Train(const int num_iterations,
       if (!oblivious_members.empty()) {
         for (int w = 0; w < S; ++w) {
           SynchronizeCUDAStream(slots_[w]->multiclass_exec_stream(), __FILE__, __LINE__);
+          slot_config_owner_[static_cast<size_t>(w)] = -1;
+        }
+        for (int k = 0; k < K; ++k) {
+          members_[k]->prefetched_bag_iter = -1;
         }
         std::atomic<size_t> next_ob_idx{0};
         std::atomic<int> ob_completed_iters{completed_iters};
@@ -3547,13 +3649,8 @@ EnsembleTrainResult CUDAEnsembleTrainer::Train(const int num_iterations,
                 const int m_iter = m.trained_iters;
                 if (has_metric_ev) {
                   CUDASUCCESS_OR_FATAL(cudaEventSynchronize(slot_metric_done_events_[w]));
-                  double metric_val = 0.0;
-                  if (fold_valid_wsum[k] > 0.0) {
-                    const double mean_loss = pinned_metric_sums_[k] / fold_valid_wsum[k];
-                    metric_val = (m.eff_valid_metric_kind == EnsembleValidMetricKind::kRMSE)
-                                     ? std::sqrt(std::max(0.0, mean_loss))
-                                     : mean_loss;
-                  }
+                  const double metric_val = FinalizeEnsembleMetricValue(
+                      m.eff_valid_metric_kind, pinned_metric_sums_[k], fold_valid_wsum[k]);
                   if (need_valid_metrics) {
                     valid_metrics_grid[static_cast<size_t>(m_iter - 1) * static_cast<size_t>(K) + static_cast<size_t>(k)] =
                         metric_val;
@@ -3561,9 +3658,10 @@ EnsembleTrainResult CUDAEnsembleTrainer::Train(const int num_iterations,
                   last_member_metric[static_cast<size_t>(k)] = metric_val;
                   member_last_eval_iter[static_cast<size_t>(k)] = m_iter;
                   if (use_per_fold_es && m.eff_es_rounds > 0 && !m.finished) {
-                    const bool improved = IsHigherBetterMetric(m.eff_valid_metric_kind)
-                                              ? (metric_val > m.best_metric)
-                                              : (metric_val < m.best_metric);
+                    const bool improved = std::isfinite(metric_val) &&
+                                          (IsHigherBetterMetric(m.eff_valid_metric_kind)
+                                               ? (metric_val > m.best_metric)
+                                               : (metric_val < m.best_metric));
                     if (improved) {
                       m.best_metric = metric_val;
                       m.best_iter = m_iter;
@@ -3678,10 +3776,8 @@ EnsembleTrainResult CUDAEnsembleTrainer::Train(const int num_iterations,
           double metric_val = 0.0;
           if (fold_valid_wsum[k] > 0.0) {
             if (slot_has_metric_event[static_cast<size_t>(w)]) {
-              const double mean_loss = pinned_metric_sums_[k] / fold_valid_wsum[k];
-              metric_val = (m.eff_valid_metric_kind == EnsembleValidMetricKind::kRMSE)
-                               ? std::sqrt(std::max(0.0, mean_loss))
-                               : mean_loss;
+              metric_val = FinalizeEnsembleMetricValue(
+                  m.eff_valid_metric_kind, pinned_metric_sums_[k], fold_valid_wsum[k]);
             } else {
               metric_val = last_member_metric[static_cast<size_t>(k)];
             }
@@ -3705,8 +3801,9 @@ EnsembleTrainResult CUDAEnsembleTrainer::Train(const int num_iterations,
             }
           }
           const double mean_metric = sum_fold_metrics / static_cast<double>(n_fold_metrics);
-          const bool improved = global_higher_better ? (mean_metric > global_best_metric)
-                                                     : (mean_metric < global_best_metric);
+          const bool improved = std::isfinite(mean_metric) &&
+                                (global_higher_better ? (mean_metric > global_best_metric)
+                                                      : (mean_metric < global_best_metric));
           if (improved) {
             global_best_metric = mean_metric;
             global_best_iter = step_iter_for_mean_es;
@@ -3835,10 +3932,8 @@ EnsembleTrainResult CUDAEnsembleTrainer::Train(const int num_iterations,
           double metric_val = 0.0;
           if (fold_valid_wsum[k] > 0.0) {
             if (member_evaluated[static_cast<size_t>(k)]) {
-              const double mean_loss = pinned_metric_sums_[k] / fold_valid_wsum[k];
-              metric_val = (members_[k]->eff_valid_metric_kind == EnsembleValidMetricKind::kRMSE)
-                               ? std::sqrt(std::max(0.0, mean_loss))
-                               : mean_loss;
+              metric_val = FinalizeEnsembleMetricValue(
+                  members_[k]->eff_valid_metric_kind, pinned_metric_sums_[k], fold_valid_wsum[k]);
             } else {
               metric_val = last_member_metric[static_cast<size_t>(k)];
             }
@@ -3851,8 +3946,9 @@ EnsembleTrainResult CUDAEnsembleTrainer::Train(const int num_iterations,
 
         if (n_fold_metrics > 0) {
           const double mean_metric = sum_fold_metrics / static_cast<double>(n_fold_metrics);
-          const bool improved = global_higher_better ? (mean_metric > global_best_metric)
-                                                     : (mean_metric < global_best_metric);
+          const bool improved = std::isfinite(mean_metric) &&
+                                (global_higher_better ? (mean_metric > global_best_metric)
+                                                      : (mean_metric < global_best_metric));
           if (improved) {
             global_best_metric = mean_metric;
             global_best_iter = it + 1;

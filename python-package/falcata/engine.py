@@ -1780,6 +1780,7 @@ def _try_batched_cuda_cv(
             _ES_MEAN,
             _ES_NONE,
             _ES_PER_FOLD,
+            _VALID_METRIC_BINARY_AP,
             _VALID_METRIC_BINARY_FOCAL,
             _VALID_METRIC_BINARY_LOGLOSS,
             _VALID_METRIC_L2,
@@ -1827,6 +1828,9 @@ def _try_batched_cuda_cv(
             elif is_bin and m0 in ("binary_focal", "focal", "focal_loss"):
                 metric_name = "binary_focal"
                 valid_metric_kind = _VALID_METRIC_BINARY_FOCAL
+            elif is_bin and m0 in ("average_precision",):
+                metric_name = "average_precision"
+                valid_metric_kind = _VALID_METRIC_BINARY_AP
             elif is_mc and m0 in (
                 "multi_logloss",
                 "multiclass",
@@ -2036,6 +2040,18 @@ def _try_batched_cuda_cv(
                             _reject(
                                 "ranking time-series train window splits a query (align test_size/gap to query size)"
                             )
+        if valid_metric_kind == _VALID_METRIC_BINARY_AP and fold_ids is not None:
+            # Ordinary AveragePrecisionMetric returns 1.0 on folds with zero positive weight, whereas
+            # batched AP returns 0.0 (matching sklearn). Fall back when any fold has zero positive
+            # weight so batched='auto' preserves exact parity with ordinary CV.
+            y_all = np.asarray(full_data.get_label(), dtype=np.float64)
+            w_all = full_data.get_weight()
+            w_pos = (y_all > 0.0).astype(np.float64)
+            if w_all is not None:
+                w_pos *= np.asarray(w_all, dtype=np.float64)
+            for f_idx in range(k):
+                if float(np.sum(w_pos[fold_ids == f_idx])) <= 0.0:
+                    _reject("average_precision with zero-positive validation fold falls back to ordinary CV")
     except _BatchedCVIneligible as exc:
         return None, str(exc)
 

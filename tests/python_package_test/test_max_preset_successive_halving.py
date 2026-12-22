@@ -105,7 +105,7 @@ def test_max_and_tabarena_catalogs_and_defaults():
     imb_automl = flc.imbalanced_diverse_specs(preset="automl")
     imb_max = flc.imbalanced_diverse_specs(preset="max")
     imb_tab = flc.imbalanced_diverse_specs(preset="tabarena")
-    assert len(imb_max) == len(imb_automl) + 4
+    assert len(imb_max) == len(imb_automl) + 5
     assert [s.name for s in imb_max] == [s.name for s in imb_tab]
 
     # Preset default wiring: standard stays conservative; max/tabarena enables auto RFF + L2 + small-N seed bagging.

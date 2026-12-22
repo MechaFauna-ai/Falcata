@@ -19,6 +19,7 @@ from .compat import PANDAS_INSTALLED, _is_scipy_spmatrix, pd_DataFrame
 from .engine import train as _train_booster
 from .ensemble import (
     _FOCAL_OBJECTIVES,
+    _VALID_METRIC_BINARY_AP,
     _VALID_METRIC_BINARY_FOCAL,
     _VALID_METRIC_BINARY_FOCAL_CALIBRATED,
     _VALID_METRIC_BINARY_LOGLOSS,
@@ -1273,8 +1274,8 @@ def imbalanced_diverse_specs(preset: str = "standard") -> List[ModelSpec]:
     Parameters
     ----------
     preset : {"fast", "standard", "automl", "max", "tabarena"}, default="standard"
-        Number of imbalance-aware families: 5 (``"fast"``), 13 (``"standard"``), 17 (``"automl"``), or
-        21 (``"max"``/``"tabarena"``, adding stronger ASL & LDAM positive-margin families).
+        Number of imbalance-aware families: 5 (``"fast"``), 15 (``"standard"``), 18 (``"automl"``), or
+        23 (``"max"``/``"tabarena"``, adding stronger ASL, LDAM, and low-LR shallow regularized families).
     """
     if preset not in ("fast", "standard", "automl", "max", "tabarena"):
         raise ValueError(f"preset must be 'fast', 'standard', 'automl', 'max', or 'tabarena', got {preset!r}")
@@ -1312,8 +1313,19 @@ def _describe_imbalance(spec: ModelSpec, params: Dict[str, Any]) -> str:
     return "+".join(parts)
 
 
-def _member_valid_metric_kind(task: str, spec: ModelSpec, merged_params: Dict[str, Any]) -> int:
-    """Resolve per-member validation metric kind so shifted imbalanced families early-stop on calibrated loss."""
+def _member_valid_metric_kind(
+    task: str,
+    spec: ModelSpec,
+    merged_params: Dict[str, Any],
+    *,
+    selector: str = "",
+) -> int:
+    """Resolve per-member validation metric kind for batched CV early stopping.
+
+    When a PR-AUC selector is active on binary classification, early-stopping directly on exact
+    tie-aware Average Precision (``_VALID_METRIC_BINARY_AP``) avoids truncating or overfitting
+    rare-positive models based on easy-negative-dominated logloss.
+    """
     if task != "binary":
         return _VALID_METRIC_L2
     canon = _canonicalize_params(merged_params)
@@ -1329,6 +1341,8 @@ def _member_valid_metric_kind(task: str, spec: ModelSpec, merged_params: Dict[st
         or bool(canon.get("is_unbalance", False))
         or (canon.get("scale_pos_weight", 1.0) not in (1.0, None) and float(canon.get("scale_pos_weight", 1.0)) != 1.0)
     )
+    if selector in ("caruana_pr_auc", "caruana_pr_auc_calibrated"):
+        return _VALID_METRIC_BINARY_AP
     if has_asym:
         return _VALID_METRIC_BINARY_LOGLOSS_CALIBRATED
     if is_focal:
@@ -2605,7 +2619,7 @@ class DiverseEnsemble:
                         spec_feature_masks[spec_idx][None, :],
                         (self.nfold_, spec_feature_masks[spec_idx].shape[0]),
                     )
-                vmk = _member_valid_metric_kind(self.task, sp, fam_params)
+                vmk = _member_valid_metric_kind(self.task, sp, fam_params, selector=self.selector)
                 use_tomek = bool(sp.tomek and tomek_keep is not None)
                 ens = Ensemble(
                     params=fam_params,
@@ -2671,7 +2685,7 @@ class DiverseEnsemble:
                 eff_es = max(0, int(sp_es if sp_es is not None else self.early_stopping_rounds))
             fam_params = dict(base_params)
             fam_params.update(_canonicalize_params(sp.params))
-            vmk = _member_valid_metric_kind(self.task, sp, fam_params)
+            vmk = _member_valid_metric_kind(self.task, sp, fam_params, selector=self.selector)
             use_tomek = bool(sp.tomek and tomek_keep is not None)
             if use_tomek:
                 any_tomek_used = True

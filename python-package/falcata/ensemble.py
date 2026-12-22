@@ -123,6 +123,7 @@ _VALID_METRIC_BINARY_FOCAL_CALIBRATED = 5
 _VALID_METRIC_MULTI_LOGLOSS = 6
 _VALID_METRIC_MULTI_ERROR = 7
 _VALID_METRIC_NDCG = 8
+_VALID_METRIC_BINARY_AP = 9
 
 _BINARY_OBJECTIVES = frozenset({"binary", "binary_logloss", "focal", "binary_focal", "focal_loss"})
 _FOCAL_OBJECTIVES = frozenset({"focal", "binary_focal", "focal_loss"})
@@ -2054,13 +2055,15 @@ class Ensemble:
                     kind = _VALID_METRIC_L2
                 elif self._is_binary and m0 in ("binary_focal", "focal", "focal_loss"):
                     kind = _VALID_METRIC_BINARY_FOCAL
+                elif self._is_binary and m0 in ("average_precision", "pr_auc", "prauc", "ap"):
+                    kind = _VALID_METRIC_BINARY_AP
                 elif self._is_binary and m0 in ("binary_logloss", "binary"):
                     kind = _VALID_METRIC_BINARY_LOGLOSS
                 elif require_supported:
                     if self._is_ranking:
                         supported = "ndcg"
                     elif self._is_binary:
-                        supported = "binary_logloss, binary_focal"
+                        supported = "binary_logloss, binary_focal, average_precision"
                     else:
                         supported = "l2, rmse"
                     raise ValueError(

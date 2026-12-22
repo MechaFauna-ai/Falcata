@@ -3282,7 +3282,7 @@ int FLC_EnsembleTrainCUDAEx2(
   CHECK_GT(num_members, 0);
   CHECK_NOTNULL(out_boosters);
   if (valid_metric_kind < static_cast<int>(EnsembleValidMetricKind::kL2) ||
-      valid_metric_kind > static_cast<int>(EnsembleValidMetricKind::kNDCG)) {
+      valid_metric_kind > static_cast<int>(EnsembleValidMetricKind::kBinaryAveragePrecision)) {
     Log::Fatal("FLC_EnsembleTrainCUDAEx2 invalid valid_metric_kind %d.", valid_metric_kind);
   }
   const Dataset* ds = reinterpret_cast<const Dataset*>(train_data);
@@ -3818,7 +3818,7 @@ int FLC_EnsembleTrainCPUEx(
       ds, base_parameters != nullptr ? std::string(base_parameters) : std::string(),
       specs, fold_ids, base_row_mult, num_iterations, early_stopping_rounds,
       early_stopping_mode, return_oof != 0, oof_raw_score != 0, valid_metric_kind,
-      eff_oof_groups, base_row_mult_exempt_fold);
+      eff_oof_groups, base_row_mult_exempt_fold, /*need_valid_metrics=*/out_valid_metrics != nullptr);
 
   std::vector<std::unique_ptr<Booster>> wrapped(static_cast<size_t>(num_members));
   for (int k = 0; k < num_members; ++k) {
