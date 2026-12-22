@@ -290,6 +290,7 @@
     <ClInclude Include="..\src\c_api_booster_internal.hpp" />
     <ClInclude Include="..\src\c_api_csc_row_iterator.hpp" />
     <ClInclude Include="..\src\c_api_internal.hpp" />
+    <ClInclude Include="..\src\boosting\ibug.hpp" />
     <ClInclude Include="..\src\metric\multiclass_metric.hpp" />
     <ClInclude Include="..\src\metric\xentropy_metric.hpp" />
     <ClInclude Include="..\src\network\linkers.h" />
@@ -323,6 +324,7 @@
     <ClCompile Include="..\src\c_api_dataset.cpp" />
     <ClCompile Include="..\src\c_api_oblique.cpp" />
     <ClCompile Include="..\src\c_api_predict.cpp" />
+    <ClCompile Include="..\src\c_api_ibug.cpp" />
     <ClCompile Include="..\src\io\bin.cpp" />
     <ClCompile Include="..\src\io\config.cpp" />
     <ClCompile Include="..\src\io\config_auto.cpp" />

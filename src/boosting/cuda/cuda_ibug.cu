@@ -17,72 +17,93 @@
 
 namespace Falcata {
 
-class CUDABufferIBUG {
+namespace {
+
+// Non-throwing RAII wrapper for raw CUDA device arrays (safe inside noexcept destructors).
+template <typename T>
+class NoThrowDeviceArray {
  public:
-  CUDABufferIBUG(int32_t device_id,
-                 const std::vector<int32_t>& tree_num_leaves,
-                 const std::vector<int64_t>& tree_leaf_offset,
-                 const std::vector<int64_t>& leaf_ptr,
-                 const std::vector<int32_t>& leaf_rows,
-                 const std::vector<float>& leaf_inv_size)
-      : device_id_(device_id) {
-    CUDASUCCESS_OR_FATAL(cudaSetDevice(device_id_));
-    d_tree_num_leaves_.InitFromHostVector(tree_num_leaves);
-    d_tree_leaf_offset_.InitFromHostVector(tree_leaf_offset);
-    d_leaf_ptr_.InitFromHostVector(leaf_ptr);
-    d_leaf_rows_.InitFromHostVector(leaf_rows);
-    d_leaf_inv_size_.InitFromHostVector(leaf_inv_size);
+  NoThrowDeviceArray() = default;
+  ~NoThrowDeviceArray() noexcept { ClearNoThrow(); }
+
+  NoThrowDeviceArray(const NoThrowDeviceArray&) = delete;
+  NoThrowDeviceArray& operator=(const NoThrowDeviceArray&) = delete;
+
+  void Allocate(size_t count) {
+    ClearNoThrow();
+    if (count == 0) return;
+    T* p = nullptr;
+    CUDASUCCESS_OR_FATAL(cudaMalloc(reinterpret_cast<void**>(&p), count * sizeof(T)));
+    ptr_ = p;
+    size_ = count;
   }
 
-  ~CUDABufferIBUG() {
-    int prev = 0;
-    const bool got = (cudaGetDevice(&prev) == cudaSuccess);
-    (void)cudaSetDevice(device_id_);
-    d_leaf_inv_size_.Clear();
-    d_leaf_rows_.Clear();
-    d_leaf_ptr_.Clear();
-    d_tree_leaf_offset_.Clear();
-    d_tree_num_leaves_.Clear();
-    if (got) {
-      (void)cudaSetDevice(prev);
+  void InitFromHost(const std::vector<T>& host) {
+    Allocate(host.size());
+    if (!host.empty()) {
+      CUDASUCCESS_OR_FATAL(cudaMemcpy(ptr_, host.data(), host.size() * sizeof(T), cudaMemcpyHostToDevice));
     }
   }
 
-  int32_t device_id() const { return device_id_; }
-  const int32_t* tree_num_leaves() const { return d_tree_num_leaves_.RawData(); }
-  const int64_t* tree_leaf_offset() const { return d_tree_leaf_offset_.RawData(); }
-  const int64_t* leaf_ptr() const { return d_leaf_ptr_.RawData(); }
-  const int32_t* leaf_rows() const { return d_leaf_rows_.RawData(); }
-  const float* leaf_inv_size() const { return d_leaf_inv_size_.RawData(); }
+  void ClearNoThrow() noexcept {
+    if (ptr_ != nullptr) {
+      (void)cudaFree(ptr_);
+      ptr_ = nullptr;
+      size_ = 0;
+    }
+  }
+
+  T* data() { return ptr_; }
+  const T* data() const { return ptr_; }
+  size_t size() const { return size_; }
 
  private:
-  int32_t device_id_ = 0;
-  CUDAVector<int32_t> d_tree_num_leaves_;
-  CUDAVector<int64_t> d_tree_leaf_offset_;
-  CUDAVector<int64_t> d_leaf_ptr_;
-  CUDAVector<int32_t> d_leaf_rows_;
-  CUDAVector<float> d_leaf_inv_size_;
+  T* ptr_ = nullptr;
+  size_t size_ = 0;
 };
-
-void CUDABufferIBUGDeleter::operator()(CUDABufferIBUG* ptr) const {
-  delete ptr;
-}
-
-IBUGIndex::~IBUGIndex() = default;
-
-namespace {
 
 constexpr int kIBUGThreads = 256;
 
-// Zero-atomic, exact tree-order affinity scatter + exact radix-select top-k extraction kernel.
+__device__ __forceinline__ int64_t DeviceLookupLeaf(const int64_t* __restrict__ tree_leaf_offset,
+                                                    const int32_t* __restrict__ tree_leaf_ids,
+                                                    const uint8_t* __restrict__ tree_is_dense,
+                                                    int32_t t,
+                                                    int32_t leaf) {
+  if (leaf < 0) {
+    return -1;
+  }
+  const int64_t off = tree_leaf_offset[t];
+  const int64_t end_off = tree_leaf_offset[t + 1];
+  const int64_t n_leaves = end_off - off;
+  if (tree_is_dense[t] != 0u) {
+    return (static_cast<int64_t>(leaf) < n_leaves) ? (off + static_cast<int64_t>(leaf)) : -1;
+  }
+  // Binary search on sorted occupied leaf IDs for sparse trees.
+  int64_t lo = 0;
+  int64_t hi = n_leaves;
+  while (lo < hi) {
+    const int64_t mid = lo + ((hi - lo) >> 1);
+    if (tree_leaf_ids[off + mid] < leaf) {
+      lo = mid + 1;
+    } else {
+      hi = mid;
+    }
+  }
+  if (lo < n_leaves && tree_leaf_ids[off + lo] == leaf) {
+    return off + lo;
+  }
+  return -1;
+}
+
+// Zero-atomic, exact tree-order affinity scatter + exact 8-bit radix-select top-k extraction kernel.
 // One CTA handles one query row q in [0, batch_size).
-// Because each training row appears in at most one leaf per tree, cooperating across all 256
-// threads on one tree at a time requires ZERO atomics and produces bit-identical sums to CPU
-// for both count (uint32_t) and normalized (float) affinity modes!
+// Keeps score_workspace strictly as uint32_t* (using __uint_as_float/__float_as_uint in normalized
+// mode to avoid type-punning) and uses int64_t strided loop counters to prevent INT32_MAX overflow.
 template <bool kNormalized>
 __global__ void IBUGAffinityAndTopKKernel(const int32_t* __restrict__ query_leaves,
-                                          const int32_t* __restrict__ tree_num_leaves,
                                           const int64_t* __restrict__ tree_leaf_offset,
+                                          const int32_t* __restrict__ tree_leaf_ids,
+                                          const uint8_t* __restrict__ tree_is_dense,
                                           const int64_t* __restrict__ leaf_ptr,
                                           const int32_t* __restrict__ leaf_rows,
                                           const float* __restrict__ leaf_inv_size,
@@ -92,17 +113,17 @@ __global__ void IBUGAffinityAndTopKKernel(const int32_t* __restrict__ query_leav
                                           int32_t num_trees,
                                           int32_t k,
                                           int32_t* __restrict__ out_rows,
-                                          float* __restrict__ out_affs) {
+                                          uint32_t* __restrict__ out_keys) {
   const int32_t q = static_cast<int32_t>(blockIdx.x);
   if (q >= batch_size) {
     return;
   }
   const int tid = static_cast<int>(threadIdx.x);
+  const int64_t n_tr64 = static_cast<int64_t>(num_train);
   uint32_t* scores_u32 = score_workspace + static_cast<size_t>(q) * static_cast<size_t>(num_train);
-  float* scores_f32 = reinterpret_cast<float*>(scores_u32);
 
   // Step 1: zero this query row's affinity workspace.
-  for (int32_t i = tid; i < num_train; i += kIBUGThreads) {
+  for (int64_t i = tid; i < n_tr64; i += kIBUGThreads) {
     scores_u32[i] = 0u;
   }
   __syncthreads();
@@ -110,15 +131,16 @@ __global__ void IBUGAffinityAndTopKKernel(const int32_t* __restrict__ query_leav
   // Step 2: accumulate leaf co-occurrence in exact tree order t = 0 .. num_trees - 1 (zero atomics).
   const int32_t* q_row = query_leaves + static_cast<int64_t>(q) * static_cast<int64_t>(num_trees);
   for (int32_t t = 0; t < num_trees; ++t) {
-    const int32_t leaf = q_row[t];
-    if (leaf >= 0 && leaf < tree_num_leaves[t]) {
-      const int64_t gid = tree_leaf_offset[t] + static_cast<int64_t>(leaf);
+    const int64_t gid = DeviceLookupLeaf(tree_leaf_offset, tree_leaf_ids, tree_is_dense, t, q_row[t]);
+    if (gid >= 0) {
       const int64_t start = leaf_ptr[gid];
       const int64_t end = leaf_ptr[gid + 1];
       if constexpr (kNormalized) {
         const float w = leaf_inv_size[gid];
         for (int64_t p = start + tid; p < end; p += kIBUGThreads) {
-          scores_f32[leaf_rows[p]] += w;
+          const int32_t r = leaf_rows[p];
+          const float updated = __uint_as_float(scores_u32[r]) + w;
+          scores_u32[r] = __float_as_uint(updated);
         }
       } else {
         for (int64_t p = start + tid; p < end; p += kIBUGThreads) {
@@ -130,7 +152,6 @@ __global__ void IBUGAffinityAndTopKKernel(const int32_t* __restrict__ query_leav
   }
 
   // Step 3: Exact top-down 8-bit radix-select over uint32_t order-preserving keys.
-  // For kNormalized, all scores are finite and >= +0.0f so IEEE-754 uint32 bits preserve order!
   __shared__ uint32_t s_hist[256];
   __shared__ uint32_t s_prefix;
   __shared__ uint32_t s_mask;
@@ -154,7 +175,7 @@ __global__ void IBUGAffinityAndTopKKernel(const int32_t* __restrict__ query_leav
 
     const uint32_t pref = s_prefix;
     const uint32_t msk = s_mask;
-    for (int32_t i = tid; i < num_train; i += kIBUGThreads) {
+    for (int64_t i = tid; i < n_tr64; i += kIBUGThreads) {
       const uint32_t key = scores_u32[i];
       if ((key & msk) == pref) {
         atomicAdd(&s_hist[(key >> shift) & 255u], 1u);
@@ -183,9 +204,7 @@ __global__ void IBUGAffinityAndTopKKernel(const int32_t* __restrict__ query_leav
   const uint32_t tau_key = s_prefix;
   const int32_t need_eq = s_remaining;
 
-  // Step 4: Deterministic collection in ascending row order using exact block prefix sums
-  // so every row with key > tau_key and the first need_eq lowest-index rows with key == tau_key
-  // are emitted into out_rows[q*k .. (q+1)*k - 1] with zero tie ambiguity.
+  // Step 4: Deterministic collection in ascending row order using exact block prefix sums.
   if (tid == 0) {
     s_gt_count = 0;
     s_eq_count = 0;
@@ -193,15 +212,15 @@ __global__ void IBUGAffinityAndTopKKernel(const int32_t* __restrict__ query_leav
   __syncthreads();
 
   int32_t* dst_r = out_rows + static_cast<int64_t>(q) * static_cast<int64_t>(k);
-  float* dst_a = out_affs + static_cast<int64_t>(q) * static_cast<int64_t>(k);
+  uint32_t* dst_k = out_keys + static_cast<int64_t>(q) * static_cast<int64_t>(k);
 
-  for (int32_t base = 0; base < num_train; base += kIBUGThreads) {
-    const int32_t row = base + tid;
+  for (int64_t base = 0; base < n_tr64; base += kIBUGThreads) {
+    const int64_t row64 = base + tid;
     int32_t is_gt = 0;
     int32_t is_eq = 0;
     uint32_t key = 0u;
-    if (row < num_train) {
-      key = scores_u32[row];
+    if (row64 < n_tr64) {
+      key = scores_u32[row64];
       if (key > tau_key) {
         is_gt = 1;
       } else if (key == tau_key) {
@@ -212,7 +231,6 @@ __global__ void IBUGAffinityAndTopKKernel(const int32_t* __restrict__ query_leav
     s_scan_eq[tid] = is_eq;
     __syncthreads();
 
-    // Exclusive scan over 256 threads in shared memory (Blelloch / Hillis-Steele).
     for (int offset = 1; offset < kIBUGThreads; offset <<= 1) {
       const int32_t v_gt = (tid >= offset) ? s_scan_gt[tid - offset] : 0;
       const int32_t v_eq = (tid >= offset) ? s_scan_eq[tid - offset] : 0;
@@ -225,12 +243,12 @@ __global__ void IBUGAffinityAndTopKKernel(const int32_t* __restrict__ query_leav
     const int32_t eq_before = s_eq_count + s_scan_eq[tid] - is_eq;
     const int32_t eq_start_slot = k - need_eq;
     if (is_gt && gt_before < eq_start_slot) {
-      dst_r[gt_before] = row;
-      dst_a[gt_before] = kNormalized ? __uint_as_float(key) : static_cast<float>(key);
+      dst_r[gt_before] = static_cast<int32_t>(row64);
+      dst_k[gt_before] = key;
     } else if (is_eq && eq_before < need_eq) {
       const int32_t slot = eq_start_slot + eq_before;
-      dst_r[slot] = row;
-      dst_a[slot] = kNormalized ? __uint_as_float(key) : static_cast<float>(key);
+      dst_r[slot] = static_cast<int32_t>(row64);
+      dst_k[slot] = key;
     }
     __syncthreads();
     if (tid == kIBUGThreads - 1) {
@@ -243,13 +261,66 @@ __global__ void IBUGAffinityAndTopKKernel(const int32_t* __restrict__ query_leav
 
 }  // namespace
 
+class CUDABufferIBUG {
+ public:
+  CUDABufferIBUG(int32_t device_id,
+                 const std::vector<int64_t>& tree_leaf_offset,
+                 const std::vector<int32_t>& tree_leaf_ids,
+                 const std::vector<uint8_t>& tree_is_dense,
+                 const std::vector<int64_t>& leaf_ptr,
+                 const std::vector<int32_t>& leaf_rows,
+                 const std::vector<float>& leaf_inv_size)
+      : device_id_(device_id) {
+    CUDASUCCESS_OR_FATAL(cudaSetDevice(device_id_));
+    d_tree_leaf_offset_.InitFromHost(tree_leaf_offset);
+    d_tree_leaf_ids_.InitFromHost(tree_leaf_ids);
+    d_tree_is_dense_.InitFromHost(tree_is_dense);
+    d_leaf_ptr_.InitFromHost(leaf_ptr);
+    d_leaf_rows_.InitFromHost(leaf_rows);
+    d_leaf_inv_size_.InitFromHost(leaf_inv_size);
+  }
+
+  ~CUDABufferIBUG() noexcept {
+    int prev = 0;
+    const bool got = (cudaGetDevice(&prev) == cudaSuccess);
+    if (cudaSetDevice(device_id_) == cudaSuccess) {
+      d_leaf_inv_size_.ClearNoThrow();
+      d_leaf_rows_.ClearNoThrow();
+      d_leaf_ptr_.ClearNoThrow();
+      d_tree_is_dense_.ClearNoThrow();
+      d_tree_leaf_ids_.ClearNoThrow();
+      d_tree_leaf_offset_.ClearNoThrow();
+    }
+    if (got) {
+      (void)cudaSetDevice(prev);
+    }
+  }
+
+  int32_t device_id() const { return device_id_; }
+  const int64_t* tree_leaf_offset() const { return d_tree_leaf_offset_.data(); }
+  const int32_t* tree_leaf_ids() const { return d_tree_leaf_ids_.data(); }
+  const uint8_t* tree_is_dense() const { return d_tree_is_dense_.data(); }
+  const int64_t* leaf_ptr() const { return d_leaf_ptr_.data(); }
+  const int32_t* leaf_rows() const { return d_leaf_rows_.data(); }
+  const float* leaf_inv_size() const { return d_leaf_inv_size_.data(); }
+
+ private:
+  int32_t device_id_ = 0;
+  NoThrowDeviceArray<int64_t> d_tree_leaf_offset_;
+  NoThrowDeviceArray<int32_t> d_tree_leaf_ids_;
+  NoThrowDeviceArray<uint8_t> d_tree_is_dense_;
+  NoThrowDeviceArray<int64_t> d_leaf_ptr_;
+  NoThrowDeviceArray<int32_t> d_leaf_rows_;
+  NoThrowDeviceArray<float> d_leaf_inv_size_;
+};
+
 void IBUGIndex::ComputeTopKCUDA(const int32_t* query_leaves,
                                 int32_t num_query,
                                 int32_t k,
                                 IBUGAffinityMode affinity_mode,
                                 int32_t gpu_device_id,
                                 int32_t* out_rows,
-                                float* out_affs) const {
+                                uint32_t* out_keys) const {
   int prev_dev = 0;
   CUDASUCCESS_OR_FATAL(cudaGetDevice(&prev_dev));
   int device_count = 0;
@@ -259,93 +330,126 @@ void IBUGIndex::ComputeTopKCUDA(const int32_t* query_leaves,
   }
   struct DeviceRestorer {
     int prev;
-    ~DeviceRestorer() { (void)cudaSetDevice(prev); }
+    ~DeviceRestorer() noexcept { (void)cudaSetDevice(prev); }
   } restorer{prev_dev};
 
   CUDASUCCESS_OR_FATAL(cudaSetDevice(gpu_device_id));
-  const CUDABufferIBUG* cache_ptr = nullptr;
-  std::unique_lock<std::mutex> cache_lock(cuda_cache_mutex_);
-  if (cuda_cache_ == nullptr || cuda_cache_->device_id() != gpu_device_id) {
-    cuda_cache_.reset(new CUDABufferIBUG(gpu_device_id, tree_num_leaves_, tree_leaf_offset_,
-                                         leaf_ptr_, leaf_rows_, leaf_inv_size_));
-  }
-  cache_ptr = cuda_cache_.get();
 
-  // Cap per-chunk workspace at ~64 MiB (always >= 1 row, <= 256 rows) so large N_tr stays in L2/VRAM.
-  constexpr size_t kTargetWorkspaceBytes = 64ULL * 1024ULL * 1024ULL;
+  // Acquire ref-counted immutable cache snapshot under mutex, then release immediately
+  // so concurrent queries on the same IBUGIndex do not serialize on kernel execution or host sort.
+  std::shared_ptr<const CUDABufferIBUG> cache_ref;
+  {
+    std::lock_guard<std::mutex> lock(cuda_cache_mutex_);
+    if (cuda_cache_ == nullptr || cuda_cache_->device_id() != gpu_device_id) {
+      // Release old device buffer BEFORE allocating the new one to avoid doubling peak VRAM.
+      cuda_cache_.reset();
+      cuda_cache_ = std::make_shared<CUDABufferIBUG>(
+          gpu_device_id, tree_leaf_offset_, tree_leaf_ids_, tree_is_dense_,
+          leaf_ptr_, leaf_rows_, leaf_inv_size_);
+    }
+    cache_ref = cuda_cache_;
+  }
+
+  // Size workspace dynamically from free VRAM (up to min(128 MiB, 25% free VRAM)), capped at 512 blocks.
+  size_t free_mem = 0;
+  size_t total_mem = 0;
+  size_t target_bytes = 64ULL * 1024ULL * 1024ULL;
+  if (cudaMemGetInfo(&free_mem, &total_mem) == cudaSuccess && free_mem > 0) {
+    target_bytes = std::min<size_t>(128ULL * 1024ULL * 1024ULL, free_mem / 4);
+    target_bytes = std::max<size_t>(target_bytes, 16ULL * 1024ULL * 1024ULL);
+  }
   const size_t row_bytes = static_cast<size_t>(num_train_) * sizeof(uint32_t);
-  int32_t chunk_rows = static_cast<int32_t>(std::max<size_t>(1, kTargetWorkspaceBytes / std::max<size_t>(1, row_bytes)));
-  chunk_rows = std::min<int32_t>(chunk_rows, 256);
+  int32_t chunk_rows =
+      static_cast<int32_t>(std::max<size_t>(1, target_bytes / std::max<size_t>(1, row_bytes)));
+  chunk_rows = std::min<int32_t>(chunk_rows, 512);
   chunk_rows = std::min<int32_t>(chunk_rows, num_query);
 
-  CUDAVector<uint32_t> d_workspace(static_cast<size_t>(chunk_rows) * static_cast<size_t>(num_train_));
-  CUDAVector<int32_t> d_query_leaves(static_cast<size_t>(chunk_rows) * static_cast<size_t>(num_trees_));
-  CUDAVector<int32_t> d_out_rows(static_cast<size_t>(chunk_rows) * static_cast<size_t>(k));
-  CUDAVector<float> d_out_affs(static_cast<size_t>(chunk_rows) * static_cast<size_t>(k));
+  NoThrowDeviceArray<uint32_t> d_workspace;
+  NoThrowDeviceArray<int32_t> d_query_leaves;
+  NoThrowDeviceArray<int32_t> d_out_rows;
+  NoThrowDeviceArray<uint32_t> d_out_keys;
+  d_workspace.Allocate(static_cast<size_t>(chunk_rows) * static_cast<size_t>(num_train_));
+  d_query_leaves.Allocate(static_cast<size_t>(chunk_rows) * static_cast<size_t>(num_trees_));
+  d_out_rows.Allocate(static_cast<size_t>(chunk_rows) * static_cast<size_t>(k));
+  d_out_keys.Allocate(static_cast<size_t>(chunk_rows) * static_cast<size_t>(k));
 
-  for (int32_t q0 = 0; q0 < num_query; q0 += chunk_rows) {
-    const int32_t b = std::min<int32_t>(chunk_rows, num_query - q0);
-    CopyFromHostToCUDADevice<int32_t>(
-        d_query_leaves.RawData(),
-        query_leaves + static_cast<int64_t>(q0) * static_cast<int64_t>(num_trees_),
-        static_cast<size_t>(b) * static_cast<size_t>(num_trees_), __FILE__, __LINE__);
+  for (int64_t q0 = 0; q0 < static_cast<int64_t>(num_query); q0 += chunk_rows) {
+    const int32_t b = static_cast<int32_t>(std::min<int64_t>(chunk_rows, static_cast<int64_t>(num_query) - q0));
+    CUDASUCCESS_OR_FATAL(cudaMemcpy(
+        d_query_leaves.data(),
+        query_leaves + q0 * static_cast<int64_t>(num_trees_),
+        static_cast<size_t>(b) * static_cast<size_t>(num_trees_) * sizeof(int32_t),
+        cudaMemcpyHostToDevice));
 
     if (affinity_mode == IBUGAffinityMode::kNormalized) {
       IBUGAffinityAndTopKKernel<true><<<b, kIBUGThreads>>>(
-          d_query_leaves.RawData(),
-          cache_ptr->tree_num_leaves(),
-          cache_ptr->tree_leaf_offset(),
-          cache_ptr->leaf_ptr(),
-          cache_ptr->leaf_rows(),
-          cache_ptr->leaf_inv_size(),
-          d_workspace.RawData(),
+          d_query_leaves.data(),
+          cache_ref->tree_leaf_offset(),
+          cache_ref->tree_leaf_ids(),
+          cache_ref->tree_is_dense(),
+          cache_ref->leaf_ptr(),
+          cache_ref->leaf_rows(),
+          cache_ref->leaf_inv_size(),
+          d_workspace.data(),
           b, num_train_, num_trees_, k,
-          d_out_rows.RawData(), d_out_affs.RawData());
+          d_out_rows.data(), d_out_keys.data());
     } else {
       IBUGAffinityAndTopKKernel<false><<<b, kIBUGThreads>>>(
-          d_query_leaves.RawData(),
-          cache_ptr->tree_num_leaves(),
-          cache_ptr->tree_leaf_offset(),
-          cache_ptr->leaf_ptr(),
-          cache_ptr->leaf_rows(),
-          cache_ptr->leaf_inv_size(),
-          d_workspace.RawData(),
+          d_query_leaves.data(),
+          cache_ref->tree_leaf_offset(),
+          cache_ref->tree_leaf_ids(),
+          cache_ref->tree_is_dense(),
+          cache_ref->leaf_ptr(),
+          cache_ref->leaf_rows(),
+          cache_ref->leaf_inv_size(),
+          d_workspace.data(),
           b, num_train_, num_trees_, k,
-          d_out_rows.RawData(), d_out_affs.RawData());
+          d_out_rows.data(), d_out_keys.data());
     }
     CUDASUCCESS_OR_FATAL(cudaGetLastError());
-    SynchronizeCUDADevice(__FILE__, __LINE__);
+    CUDASUCCESS_OR_FATAL(cudaDeviceSynchronize());
 
-    CopyFromCUDADeviceToHost<int32_t>(
-        out_rows + static_cast<int64_t>(q0) * static_cast<int64_t>(k),
-        d_out_rows.RawData(),
-        static_cast<size_t>(b) * static_cast<size_t>(k), __FILE__, __LINE__);
-    CopyFromCUDADeviceToHost<float>(
-        out_affs + static_cast<int64_t>(q0) * static_cast<int64_t>(k),
-        d_out_affs.RawData(),
-        static_cast<size_t>(b) * static_cast<size_t>(k), __FILE__, __LINE__);
+    CUDASUCCESS_OR_FATAL(cudaMemcpy(
+        out_rows + q0 * static_cast<int64_t>(k),
+        d_out_rows.data(),
+        static_cast<size_t>(b) * static_cast<size_t>(k) * sizeof(int32_t),
+        cudaMemcpyDeviceToHost));
+    CUDASUCCESS_OR_FATAL(cudaMemcpy(
+        out_keys + q0 * static_cast<int64_t>(k),
+        d_out_keys.data(),
+        static_cast<size_t>(b) * static_cast<size_t>(k) * sizeof(uint32_t),
+        cudaMemcpyDeviceToHost));
   }
 
-  // Sort each query row's exact k extracted neighbors by (affinity DESC, row_idx ASC) so
-  // prefixes [0..kc) match exact top-kc for calibration and match CPU ordering identically.
-  #pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(static) if (num_query >= 32)
-  for (int32_t q = 0; q < num_query; ++q) {
-    int32_t* dst_r = out_rows + static_cast<int64_t>(q) * static_cast<int64_t>(k);
-    float* dst_a = out_affs + static_cast<int64_t>(q) * static_cast<int64_t>(k);
-    std::vector<std::pair<float, int32_t>> buf(static_cast<size_t>(k));
-    for (int32_t j = 0; j < k; ++j) {
-      buf[static_cast<size_t>(j)] = {dst_a[j], dst_r[j]};
+  // Sort each query row's exact k extracted neighbors by (key DESC, row_idx ASC) using
+  // per-thread reusable scratch and exception-safe OpenMP guards.
+  const int n_threads = std::min(OMP_NUM_THREADS(), std::max(1, num_query));
+  (void)n_threads;
+  OMP_INIT_EX();
+  #pragma omp parallel num_threads(n_threads) if (num_query >= 32)
+  {
+    OMP_LOOP_EX_BEGIN();
+    std::vector<std::pair<uint32_t, int32_t>> buf(static_cast<size_t>(k));
+    #pragma omp for schedule(static)
+    for (int32_t q = 0; q < num_query; ++q) {
+      int32_t* dst_r = out_rows + static_cast<int64_t>(q) * static_cast<int64_t>(k);
+      uint32_t* dst_k = out_keys + static_cast<int64_t>(q) * static_cast<int64_t>(k);
+      for (int32_t j = 0; j < k; ++j) {
+        buf[static_cast<size_t>(j)] = {dst_k[j], dst_r[j]};
+      }
+      std::sort(buf.begin(), buf.end(),
+                [](const std::pair<uint32_t, int32_t>& a, const std::pair<uint32_t, int32_t>& b) {
+                  if (a.first != b.first) return a.first > b.first;
+                  return a.second < b.second;
+                });
+      for (int32_t j = 0; j < k; ++j) {
+        dst_k[j] = buf[static_cast<size_t>(j)].first;
+        dst_r[j] = buf[static_cast<size_t>(j)].second;
+      }
     }
-    std::sort(buf.begin(), buf.end(),
-              [](const std::pair<float, int32_t>& a, const std::pair<float, int32_t>& b) {
-                if (a.first != b.first) return a.first > b.first;
-                return a.second < b.second;
-              });
-    for (int32_t j = 0; j < k; ++j) {
-      dst_a[j] = buf[static_cast<size_t>(j)].first;
-      dst_r[j] = buf[static_cast<size_t>(j)].second;
-    }
+    OMP_LOOP_EX_END();
   }
+  OMP_THROW_EX();
 }
 
 }  // namespace Falcata

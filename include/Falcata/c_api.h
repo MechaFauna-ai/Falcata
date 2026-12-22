@@ -7656,7 +7656,10 @@ FALCATA_C_EXPORT int FLC_ConformalClassificationMetrics(const int32_t* y_true,
 typedef void* IBUGHandle;
 
 /*!
- * \brief Build a native CSR inverted leaf index for Instance-Based Tree Uncertainty (IBUG).
+ * \brief Build a native coordinate-compressed CSR inverted leaf index for Instance-Based Tree Uncertainty (IBUG).
+ *
+ * Concurrent read-only queries (``FLC_IBUGPredict``, ``FLC_IBUGCalibrate``) on the returned handle
+ * are thread-safe; callers must ensure no concurrent calls remain active when calling ``FLC_IBUGFree``.
  *
  * \param train_leaves Row-major int32 training leaf indices of shape ``(num_train, num_trees)`` (all >= 0)
  * \param train_labels Training target values of length ``num_train`` (all finite)

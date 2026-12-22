@@ -1,3 +1,4 @@
+import copy
 import os
 import tempfile
 
@@ -156,7 +157,7 @@ def test_ibug_rf_knn_mean_and_validation_guards():
         flc.Dataset(X[:100], label=y[:100]),
         num_boost_round=3,
     )
-    with pytest.raises(ValueError, match="single-output Booster"):
+    with pytest.raises(ValueError, match="single-output regression Booster"):
         flc.IBUGRegressor(bst_multi)
 
     # Invalid arguments rejected cleanly
@@ -172,3 +173,75 @@ def test_ibug_rf_knn_mean_and_validation_guards():
         flc.IBUGRegressor(bst_rf, device="cpu").fit(X[:200], y_bad)
     with pytest.raises(RuntimeError, match="must be fitted"):
         flc.IBUGRegressor(bst_rf, device="cpu").predict(X[200:])
+
+    # Binary classification & ranking boosters rejected
+    y_bin = (y[:120] > 0).astype(np.float64)
+    bst_bin = flc.train(
+        {"objective": "binary", "device_type": "cpu", "verbose": -1},
+        flc.Dataset(X[:120], label=y_bin),
+        num_boost_round=3,
+    )
+    with pytest.raises(ValueError, match="scalar regression Booster"):
+        flc.IBUGRegressor(bst_bin)
+
+    bst_rank = flc.train(
+        {"objective": "lambdarank", "device_type": "cpu", "verbose": -1},
+        flc.Dataset(X[:120], label=(y[:120] > 0).astype(np.int32), group=[40, 40, 40]),
+        num_boost_round=3,
+    )
+    with pytest.raises(ValueError, match="scalar regression Booster"):
+        flc.IBUGRegressor(bst_rank)
+
+    # Copy / deepcopy / pickle rejected (prevents double-free)
+    with pytest.raises(TypeError, match="cannot be copied"):
+        copy.copy(ibug)
+    with pytest.raises(TypeError, match="cannot be deep-copied"):
+        copy.deepcopy(ibug)
+
+    # Strict integral & boolean validation (reject bools, floats, int32 overflow)
+    with pytest.raises(TypeError, match="integer"):
+        ibug.predict(X[200:], k=True)
+    with pytest.raises(TypeError, match="integer"):
+        ibug.predict(X[200:], k=1.6)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="must be in"):
+        ibug.predict(X[200:], k=4294967297)
+
+    # Reject 2D multi-column target array
+    with pytest.raises(ValueError, match="1D"):
+        flc.IBUGRegressor(bst_rf, device="cpu").fit(X[:60], np.zeros((30, 2)))
+
+    # Transactional fit: failed refit keeps previous fitted index intact, and plain refit clears stale calibration
+    ibug_cal = flc.IBUGRegressor(bst_rf, k=9, gamma=1.0, delta=0.0, device="cpu").fit(
+        X[:150], y[:150], X_val=X[150:200], y_val=y[150:200], k_grid=(5, 11)
+    )
+    assert ibug_cal.best_val_nll_ is not None
+    with pytest.raises(ValueError, match="both be provided"):
+        ibug_cal.fit(X[:30], y[:30], X_val=X[30:40])
+    # Previous index still works with original k
+    assert ibug_cal.predict(X[200:]).shape == (50,)
+    # Plain refit resets calibration state to constructor defaults
+    ibug_cal.fit(X[:150], y[:150])
+    assert ibug_cal.best_val_nll_ is None
+    assert ibug_cal.k == 9
+    assert ibug_cal.gamma == 1.0
+    assert ibug_cal.delta == 0.0
+
+    # Empty query array returns empty (0,) arrays cleanly
+    em, es = ibug.predict(np.empty((0, 4)), return_std=True)
+    assert em.shape == (0,)
+    assert es.shape == (0,)
+
+    # Single-tree booster & pinned num_iteration survive subsequent booster updates
+    d_live = flc.Dataset(X[:150], label=y[:150])
+    bst_live = flc.train(
+        {"objective": "regression", "device_type": "cpu", "num_leaves": 7, "verbose": -1},
+        d_live,
+        num_boost_round=1,
+        keep_training_booster=True,
+    )
+    ib_pin = flc.IBUGRegressor(bst_live, k=5, device="cpu").fit(X[:150], y[:150])
+    p1 = ib_pin.predict(X[150:200])
+    bst_live.update()
+    bst_live.update()
+    p2 = ib_pin.predict(X[150:200])
+    np.testing.assert_allclose(p1, p2, rtol=1e-12, atol=1e-12)
