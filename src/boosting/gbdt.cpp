@@ -1736,7 +1736,8 @@ bool GBDT::TrainOneIter(const score_t* gradients, const score_t* hessians) {
     return AddGrownRound();
   }
   // A draw that happens to take every row ends the sampler's redrawing, a state the trees grown ahead cannot
-  // share: group only where that cannot happen (at least 30 rows out of the bag in expectation)
+  // share. Group only where that is very unlikely: with 30 rows out of the bag in expectation, one draw takes
+  // every row with probability at most exp(-30). A bound on the chance, not a guarantee of a partial bag
   const bool bag_never_full = config_->bagging_freq == 0 || config_->bagging_fraction >= 1.0 ||
       num_data_ * (1.0 - config_->bagging_fraction) >= 30.0;
   if (config_->trees_per_gradient > 1 && !custom_objective && bag_never_full &&
