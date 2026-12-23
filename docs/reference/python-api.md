@@ -130,7 +130,7 @@ Additional uncertainty prediction methods on `Booster`:
 
 | Method | Description |
 | --- | --- |
-| `predict_virtual_ensemble(data, virtual_ensembles_count=10, predict_type="total_uncertainty", ...)` | Single-pass virtual-ensemble uncertainty (`"total_uncertainty"`, `"knowledge_uncertainty"`, `"mean_prediction"`, `"virt_ensembles"`) for `rmse_with_uncertainty` or standard regression boosters. |
+| `predict_virtual_ensemble(data, virtual_ensembles_count=10, predict_type="total_uncertainty", ...)` | Single-pass virtual-ensemble uncertainty or member predictions: `predict_type="total_uncertainty"` (aliases `"TotalUncertainty"`, `"uncertainty"`) returns aggregated uncertainty summaries (e.g., `[mean, knowledge_var, data_var]` for `rmse_with_uncertainty` or `[mean, knowledge_var]` for scalar regression), and `"virt_ensembles"` (aliases `"VirtEnsembles"`, `"members"`) returns per-member predictions. |
 | `predict_pgbm(data, *, start_iteration=0, num_iteration=None, tree_correlation=None, init_var=None, ...)` | Return `(mean, variance)` via PGBM leaf variance propagation (`pgbm_leaf_variance=True`). |
 | `predict_pgbm_interval(data, *, alpha=0.1, ...)` | Return `(mean, lower, upper)` Gaussian prediction intervals from PGBM `(mean, variance)`. |
 | `calibrate_pgbm(data, label, *, sample_weight=None, ..., update_booster=True, ...)` | Optimize PGBM `tree_correlation` on a validation set by minimizing NLL. |
