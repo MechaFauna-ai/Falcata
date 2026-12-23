@@ -57,6 +57,9 @@ class FeatureMetainfo {
   double penalty = 1.0;
   /*! \brief pointer of tree config */
   const Config* config;
+  /*! \brief Additional L2 regularization ridge (e.g. CPU quantized Hessian ridge in quanta) */
+  double extra_l2 = 0.0;
+  inline double effective_l2() const { return config->lambda_l2 + extra_l2; }
   BinType bin_type;
   /*! \brief random number generator for extremely randomized trees */
   mutable Random rand;
@@ -299,7 +302,7 @@ class FeatureHistogram {
     }
 
     const double l1 = meta_->config->lambda_l1;
-    const double l2 = meta_->config->lambda_l2;
+    const double l2 = meta_->effective_l2();
     const double max_delta = meta_->config->max_delta_step;
     const double ps = meta_->config->path_smooth;
     const bool use_max_out = (max_delta > 0.0);
@@ -441,7 +444,7 @@ class FeatureHistogram {
     output->monotone_type = meta_->monotone_type;
 
     double gain_shift = GetLeafGain<USE_L1, USE_MAX_OUTPUT, USE_SMOOTHING>(
-        sum_gradient, sum_hessian, meta_->config->lambda_l1, meta_->config->lambda_l2,
+        sum_gradient, sum_hessian, meta_->config->lambda_l1, meta_->effective_l2(),
         meta_->config->max_delta_step, meta_->config->path_smooth, num_data, parent_output);
     *rand_threshold = 0;
     if (USE_RAND) {
@@ -525,7 +528,7 @@ class FeatureHistogram {
                                             double parent_output, SplitInfo* output) {
     double gain_shift = GetLeafGainGivenOutput<true>(
         sum_gradient, sum_hessian, meta_->config->lambda_l1,
-        meta_->config->lambda_l2, parent_output);
+        meta_->effective_l2(), parent_output);
     double min_gain_shift = gain_shift + meta_->config->min_gain_to_split;
 
     // do stuff here
@@ -572,11 +575,11 @@ class FeatureHistogram {
     double current_gain =
         GetLeafGain<true, true, USE_SMOOTHING>(
             sum_left_gradient, sum_left_hessian, meta_->config->lambda_l1,
-            meta_->config->lambda_l2, meta_->config->max_delta_step,
+            meta_->effective_l2(), meta_->config->max_delta_step,
             meta_->config->path_smooth, left_count, parent_output) +
         GetLeafGain<true, true, USE_SMOOTHING>(
             sum_right_gradient, sum_right_hessian, meta_->config->lambda_l1,
-            meta_->config->lambda_l2, meta_->config->max_delta_step,
+            meta_->effective_l2(), meta_->config->max_delta_step,
             meta_->config->path_smooth, right_count, parent_output);
 
     // gain with split is worse than without split
@@ -591,14 +594,14 @@ class FeatureHistogram {
     output->threshold = threshold;
     output->left_output = CalculateSplittedLeafOutput<true, true, USE_SMOOTHING>(
         sum_left_gradient, sum_left_hessian, meta_->config->lambda_l1,
-        meta_->config->lambda_l2, meta_->config->max_delta_step,
+        meta_->effective_l2(), meta_->config->max_delta_step,
         meta_->config->path_smooth, left_count, parent_output);
     output->left_count = left_count;
     output->left_sum_gradient = sum_left_gradient;
     output->left_sum_hessian = sum_left_hessian - kEpsilon;
     output->right_output = CalculateSplittedLeafOutput<true, true, USE_SMOOTHING>(
         sum_gradient - sum_left_gradient, sum_hessian - sum_left_hessian,
-        meta_->config->lambda_l1, meta_->config->lambda_l2,
+        meta_->config->lambda_l1, meta_->effective_l2(),
         meta_->config->max_delta_step, meta_->config->path_smooth,
         right_count, parent_output);
     output->right_count = SaturatingCount(num_data, -static_cast<int64_t>(left_count));
@@ -629,7 +632,7 @@ class FeatureHistogram {
     // get SplitInfo for a given one-hot categorical split.
     output->default_left = false;
     double gain_shift = GetLeafGainGivenOutput<true>(
-        sum_gradient, sum_hessian, meta_->config->lambda_l1, meta_->config->lambda_l2, parent_output);
+        sum_gradient, sum_hessian, meta_->config->lambda_l1, meta_->effective_l2(), parent_output);
     double min_gain_shift = gain_shift + meta_->config->min_gain_to_split;
     if (threshold >= static_cast<uint32_t>(meta_->num_bin) || threshold == 0) {
       output->gain = kMinScore;
@@ -642,7 +645,7 @@ class FeatureHistogram {
     data_size_t cnt =
         static_cast<data_size_t>(Common::RoundInt(hess * cnt_factor));
 
-    double l2 = meta_->config->lambda_l2;
+    double l2 = meta_->effective_l2();
     data_size_t left_count = cnt;
     data_size_t right_count = SaturatingCount(num_data, -static_cast<int64_t>(left_count));
     double sum_left_hessian = hess + kEpsilon;
@@ -826,7 +829,7 @@ class FeatureHistogram {
     const data_size_t min_data_in_leaf = config->min_data_in_leaf;
     const double min_sum_hessian_in_leaf = config->min_sum_hessian_in_leaf;
     const double lambda_l1 = config->lambda_l1;
-    const double lambda_l2 = config->lambda_l2;
+    const double lambda_l2 = meta_->effective_l2();
     const double max_delta_step = config->max_delta_step;
     const double path_smooth = config->path_smooth;
     const int8_t monotone_type = meta_->monotone_type;
@@ -1258,6 +1261,16 @@ class HistogramPool {
           pool_[i][j].ResetFunc();
         }
       }
+    }
+  }
+
+  /*!
+   * \brief Set additional per-tree L2 regularization ridge on every feature's metadata
+   *        (used for CPU quantized Hessian ridge stabilization matching CUDA).
+   */
+  void SetExtraL2(double extra_l2) {
+    for (auto& meta : feature_metas_) {
+      meta.extra_l2 = extra_l2;
     }
   }
 

@@ -4210,6 +4210,24 @@ int FLC_EnsembleTrainCPUEx3(
     }
   }
   const int eff_oof_groups = (member_oof_groups != nullptr && num_oof_groups > 0) ? num_oof_groups : 1;
+  // Validate OOF buffer capacity before launching training (matching FLC_EnsembleTrainCUDAEx3).
+  if (out_oof_preds != nullptr && return_oof != 0 && fold_ids != nullptr && out_oof_preds_cap >= 0) {
+    Config pre_cfg;
+    if (base_parameters != nullptr && base_parameters[0] != '\0') {
+      pre_cfg.Set(Config::Str2Map(base_parameters));
+    }
+    const int pre_nc = (pre_cfg.objective == std::string("multiclass") ||
+                        pre_cfg.objective == std::string("softmax"))
+                           ? std::max(1, pre_cfg.num_class)
+                           : 1;
+    const size_t req_oof = static_cast<size_t>(eff_oof_groups) *
+                           static_cast<size_t>(ds->num_data()) *
+                           static_cast<size_t>(pre_nc);
+    if (static_cast<size_t>(out_oof_preds_cap) < req_oof) {
+      Log::Fatal("FLC_EnsembleTrainCPUEx3: out_oof_preds_cap=%" PRId64 " is smaller than required OOF size %zu.",
+                 out_oof_preds_cap, req_oof);
+    }
+  }
   CpuEnsembleTrainResult res = Falcata::TrainEnsembleCPU(
       ds, base_parameters != nullptr ? std::string(base_parameters) : std::string(),
       specs, fold_ids, base_row_mult, num_iterations, early_stopping_rounds,
@@ -4305,6 +4323,26 @@ int FLC_EnsembleTrainCPUEx2(
     int* out_stats_ints,
     double* out_stats_doubles,
     int* out_time_limit_reached) {
+  API_BEGIN();
+  if (train_data == nullptr) {
+    Log::Fatal("FLC_EnsembleTrainCPUEx2: train_data must be non-null.");
+  }
+  const Dataset* ds = reinterpret_cast<const Dataset*>(train_data);
+  if (base_parameters != nullptr && base_parameters[0] != '\0') {
+    Config pre_cfg;
+    pre_cfg.Set(Config::Str2Map(base_parameters));
+    if (pre_cfg.objective == std::string("multiclass") ||
+        pre_cfg.objective == std::string("softmax") ||
+        pre_cfg.num_class > 1) {
+      Log::Fatal("FLC_EnsembleTrainCPUEx2: multiclass objectives require FLC_EnsembleTrainCPUEx3 "
+                 "(which accepts out_oof_preds_cap for num_class-sized OOF buffers).");
+    }
+  }
+  const int eff_oof_groups = (member_oof_groups != nullptr && num_oof_groups > 0) ? num_oof_groups : 1;
+  const int64_t legacy_oof_cap =
+      (out_oof_preds != nullptr && return_oof != 0 && fold_ids != nullptr)
+          ? static_cast<int64_t>(eff_oof_groups) * static_cast<int64_t>(ds->num_data())
+          : -1;
   return FLC_EnsembleTrainCPUEx3(
       train_data, base_parameters, num_members, member_param_overrides,
       member_row_policies, member_fold_ids, member_row_params, member_row_stochastic,
@@ -4314,8 +4352,9 @@ int FLC_EnsembleTrainCPUEx2(
       base_row_mult_exempt_fold, 0, num_iterations, early_stopping_rounds,
       early_stopping_mode, return_oof, oof_raw_score, valid_metric_kind,
       time_limit_sec, out_boosters, out_best_iterations, out_global_best_iteration,
-      out_completed_iterations, out_valid_metrics, out_oof_preds, -1,
+      out_completed_iterations, out_valid_metrics, out_oof_preds, legacy_oof_cap,
       out_member_train_priors, out_stats_ints, out_stats_doubles, out_time_limit_reached);
+  API_END();
 }
 
 int FLC_EnsembleTrainCPUEx(

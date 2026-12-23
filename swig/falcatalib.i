@@ -63,6 +63,7 @@
 %ignore FLC_EnsembleTrainCUDAEx3;
 %ignore FLC_EnsembleTrainCPUEx;
 %ignore FLC_EnsembleTrainCPUEx2;
+%ignore FLC_EnsembleTrainCPUEx3;
 %ignore FLC_EnsembleTrainFoldMembersEx2;
 %ignore FLC_EnsembleMergeBoostersWithIntercept;
 %ignore FLC_FitNonNegativeRidge;

@@ -113,6 +113,7 @@ struct VectorSplitCandidate {
   data_size_t right_count = 0;
   bool default_left = true;
   bool is_categorical = false;
+  bool is_one_hot = false;
   std::vector<uint32_t> cat_threshold;
   std::vector<double> left_sum_grad;
   std::vector<double> right_sum_grad;
@@ -299,7 +300,8 @@ inline void FindBestSplitForFeature(
     double parent_hess_raw,
     data_size_t num_data,
     double min_gain_shift,
-    VectorSplitCandidate* out) {
+    VectorSplitCandidate* out,
+    double extra_l2 = 0.0) {
   out->gain = kMinScore;
   out->inner_feature = inner_fidx;
   out->real_feature = train_data->RealFeatureIndex(inner_fidx);
@@ -314,7 +316,7 @@ inline void FindBestSplitForFeature(
   const double cnt_factor = static_cast<double>(num_data) / sum_hessians;
   const data_size_t min_data_in_leaf = config->min_data_in_leaf;
   const double min_sum_hessian_in_leaf = config->min_sum_hessian_in_leaf;
-  const double lambda_l2 = config->lambda_l2;
+  const double lambda_l2 = config->lambda_l2 + extra_l2;
   const double eps = static_cast<double>(kEpsilon);
   const double feature_penalty =
       (!config->feature_contri.empty() &&
@@ -365,6 +367,7 @@ inline void FindBestSplitForFeature(
         const data_size_t rc = static_cast<data_size_t>(Common::RoundInt(rh * cnt_factor));
         out->gain = (best_gain - min_gain_shift) * feature_penalty;
         out->is_categorical = true;
+        out->is_one_hot = true;
         out->default_left = false;
         out->cat_threshold.assign(1, static_cast<uint32_t>(best_bin));
         out->left_sum_hessian = lh;
@@ -392,7 +395,7 @@ inline void FindBestSplitForFeature(
     for (int b = 1; b < num_bin; ++b) {
       const double* row = feat_hist + static_cast<size_t>(b) * static_cast<size_t>(stride);
       const double hess = row[0];
-      if (Common::RoundInt(hess * cnt_factor) >= cat_smooth) {
+      if (Common::RoundInt(hess * cnt_factor) >= cat_smooth && (hess + cat_smooth) > 0.0) {
         double grad_sum = 0.0;
         for (int k = 0; k < K; ++k) {
           grad_sum += row[1 + k];
@@ -406,6 +409,14 @@ inline void FindBestSplitForFeature(
     }
     std::stable_sort(sorted_bins.begin(), sorted_bins.end(),
                      [](const std::pair<double, int>& a, const std::pair<double, int>& b) {
+                       const bool an = std::isnan(a.first);
+                       const bool bn = std::isnan(b.first);
+                       if (an != bn) {
+                         return !an;
+                       }
+                       if (an && bn) {
+                         return false;
+                       }
                        return a.first < b.first;
                      });
     const int num_cat_thresholds = std::min(used_bin, std::min(max_cat_threshold, (used_bin + 1) / 2));
@@ -473,6 +484,7 @@ inline void FindBestSplitForFeature(
     if (best_idx >= 0) {
       out->gain = (best_gain - min_gain_shift) * feature_penalty;
       out->is_categorical = true;
+      out->is_one_hot = false;
       out->default_left = false;
       out->cat_threshold.resize(static_cast<size_t>(best_idx + 1));
       for (int j = 0; j <= best_idx; ++j) {
@@ -656,13 +668,13 @@ inline void RefitFullVectorLeavesCPU(
   const double max_delta = config->max_delta_step;
   const double min_denom = std::max(config->min_sum_hessian_in_leaf, static_cast<double>(kEpsilon));
   const int num_threads = OMP_NUM_THREADS();
-  const int total_jobs = num_leaves * full_targets;
+  const size_t total_jobs = static_cast<size_t>(num_leaves) * static_cast<size_t>(full_targets);
 
-  std::vector<double> out_vals(static_cast<size_t>(total_jobs), 0.0);
+  std::vector<double> out_vals(total_jobs, 0.0);
 #pragma omp parallel for num_threads(num_threads) schedule(static) if (total_jobs >= 4 && num_data >= 256)
-  for (int job = 0; job < total_jobs; ++job) {
-    const int leaf = job / full_targets;
-    const int t = job % full_targets;
+  for (int64_t job = 0; job < static_cast<int64_t>(total_jobs); ++job) {
+    const int leaf = static_cast<int>(job / static_cast<int64_t>(full_targets));
+    const int t = static_cast<int>(job % static_cast<int64_t>(full_targets));
     data_size_t cnt = 0;
     const data_size_t* idx = data_partition->GetIndexOnLeaf(leaf, &cnt);
     const score_t* g_plane = full_gradients + static_cast<size_t>(t) * stride;

@@ -1923,6 +1923,46 @@ FALCATA_C_EXPORT int FLC_EnsembleTrainCPUEx2(
  *        (``member_train_starts`` / ``member_train_ends``), ``shared_feature_sampling``,
  *        multiclass support (``valid_metric_kind`` 6=multi_logloss, 7=multi_error), and
  *        ``out_oof_preds_cap`` matching ``FLC_EnsembleTrainCUDAEx3``'s exact ABI.
+ * \param train_data Handle of training Dataset.
+ * \param base_parameters Space-separated base parameter string shared across members.
+ * \param num_members Number of ensemble members ``K >= 1``.
+ * \param member_param_overrides Array of ``K`` per-member parameter override strings (optional).
+ * \param member_row_policies Array of ``K`` row-sampling policy enum codes.
+ * \param member_fold_ids Array of ``K`` fold IDs (``-1`` for non-CV members).
+ * \param member_row_params Array of ``K`` row-policy parameters (subsample fraction or balance ratio).
+ * \param member_row_stochastic Array of ``K`` flags for stochastic ROS rounding.
+ * \param member_seeds Array of ``K`` per-member random seeds.
+ * \param member_max_iterations Array of ``K`` per-member iteration caps (``<= 0`` uses ``num_iterations``).
+ * \param member_feature_masks Optional ``K * num_total_features`` uint8 allowed-feature mask.
+ * \param member_oof_groups Optional length-``K`` OOF group index array.
+ * \param num_oof_groups Number of OOF groups ``G >= 1``.
+ * \param member_apply_base_row_mult Optional length-``K`` flags gating ``base_row_mult`` per member.
+ * \param member_early_stopping_rounds Optional length-``K`` per-member early-stopping overrides.
+ * \param member_valid_metric_kinds Optional length-``K`` per-member validation metric kind overrides.
+ * \param member_train_starts Optional length-``K`` inclusive training row starts (``< 0`` disables).
+ * \param member_train_ends Optional length-``K`` exclusive training row ends (``< 0`` disables).
+ * \param fold_ids Optional length-``num_data`` uint8 fold assignments (``255`` = unvalidated burn-in/gap).
+ * \param base_row_mult Optional length-``num_data`` uint8 base row multiplicities.
+ * \param base_row_mult_exempt_fold Optional length-``num_data`` uint8 fold exemption mask.
+ * \param shared_feature_sampling Non-zero to draw one shared feature subset per tree across members.
+ * \param num_iterations Maximum boosting iterations.
+ * \param early_stopping_rounds Early-stopping patience (``<= 0`` disables).
+ * \param early_stopping_mode 0=none, 1=mean across folds, 2=per fold.
+ * \param return_oof Non-zero to write out-of-fold predictions to ``out_oof_preds``.
+ * \param oof_raw_score Non-zero to return raw margins instead of probabilities/transformed predictions.
+ * \param valid_metric_kind Validation metric kind (0=l2, 1=rmse, 2=binary_logloss, 3=binary_focal, 6=multi_logloss, 7=multi_error, 9=binary_ap).
+ * \param time_limit_sec Wall-clock budget in seconds (``<= 0`` disables).
+ * \param out_boosters Output array of ``K`` newly allocated ``BoosterHandle``s.
+ * \param out_best_iterations Optional length-``K`` output best iteration per member.
+ * \param out_global_best_iteration Optional output global best iteration.
+ * \param out_completed_iterations Optional output completed iteration count.
+ * \param out_valid_metrics Optional ``num_iterations * K`` row-major validation metric output.
+ * \param out_oof_preds Optional OOF prediction buffer of size ``num_oof_groups * num_data * num_class``.
+ * \param out_oof_preds_cap Capacity (in doubles) of ``out_oof_preds`` (``< 0`` disables check).
+ * \param out_member_train_priors Optional length-``K`` training positive prior output.
+ * \param out_stats_ints Optional length-7 integer telemetry array.
+ * \param out_stats_doubles Optional length-3 double telemetry array.
+ * \param out_time_limit_reached Optional output flag set to 1 if ``time_limit_sec`` stopped training.
  * \return 0 when succeed, -1 when failure happens
  */
 FALCATA_C_EXPORT int FLC_EnsembleTrainCPUEx3(

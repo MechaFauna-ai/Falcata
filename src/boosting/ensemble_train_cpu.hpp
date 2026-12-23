@@ -315,6 +315,19 @@ inline CpuEnsembleTrainResult TrainEnsembleCPU(
     if (num_class < 2) {
       Log::Fatal("FLC_EnsembleTrainCPU: multiclass objective requires num_class >= 2; got num_class=%d", num_class);
     }
+    // Validate ALL dataset labels up front (including held-out validation rows), matching CUDAEnsembleTrainer.
+    for (data_size_t i = 0; i < num_data; ++i) {
+      const label_t lv = labels[i];
+      if (!std::isfinite(static_cast<double>(lv)) || lv < 0.0f || lv >= static_cast<label_t>(num_class)) {
+        Log::Fatal("FLC_EnsembleTrainCPU: multiclass label must be in [0, %d), got %g",
+                   num_class, static_cast<double>(lv));
+      }
+      const int lbl = static_cast<int>(lv);
+      if (lbl < 0 || lbl >= num_class) {
+        Log::Fatal("FLC_EnsembleTrainCPU: multiclass label must be in [0, %d), got %g",
+                   num_class, static_cast<double>(lv));
+      }
+    }
   } else if (base_config.num_class != 1) {
     Log::Fatal("FLC_EnsembleTrainCPU: non-multiclass objectives require num_class == 1; got num_class=%d",
                base_config.num_class);
@@ -673,9 +686,21 @@ inline CpuEnsembleTrainResult TrainEnsembleCPU(
           eff_prior = wp / (wp + wn);
         }
       }
-      const double unresampled = (class_counts != nullptr)
-                                     ? class_counts->UnresampledTrainingPrior(cv_member ? sp.fold_id : -1)
-                                     : st.train_prior;
+      double unresampled = st.train_prior;
+      if (has_explicit_train_range) {
+        double rw_pos = 0.0;
+        double rw_tot = 0.0;
+        for (data_size_t i = sp.train_start; i < sp.train_end; ++i) {
+          const double w = (orig_weights != nullptr) ? static_cast<double>(orig_weights[i]) : 1.0;
+          rw_tot += w;
+          if (labels[i] > 0.0f) {
+            rw_pos += w;
+          }
+        }
+        unresampled = (rw_tot > 0.0) ? (rw_pos / rw_tot) : st.train_prior;
+      } else if (class_counts != nullptr) {
+        unresampled = class_counts->UnresampledTrainingPrior(cv_member ? sp.fold_id : -1);
+      }
       const double true_prior = (unresampled > 0.0 && unresampled < 1.0) ? unresampled : st.train_prior;
       const double sig = static_cast<double>(st.config.sigmoid);
       if (st.config.asl_gamma_neg > 0.0 || st.config.binary_pos_margin > 0.0) {
@@ -793,8 +818,10 @@ inline CpuEnsembleTrainResult TrainEnsembleCPU(
   for (int m = 0; m < num_members; ++m) {
     result.member_train_priors[static_cast<size_t>(m)] = members[static_cast<size_t>(m)].train_prior;
   }
-  if (any_valid && need_valid_metrics) {
-    result.valid_metrics.assign(static_cast<size_t>(max_overall_iters) * static_cast<size_t>(num_members), 0.0);
+  const bool has_fold_masks = (fold_ids != nullptr);
+  if ((any_valid || has_fold_masks) && need_valid_metrics) {
+    const double init_vm = any_valid ? 0.0 : std::numeric_limits<double>::quiet_NaN();
+    result.valid_metrics.assign(static_cast<size_t>(max_overall_iters) * static_cast<size_t>(num_members), init_vm);
   }
 
   // Matches EnsembleEarlyStoppingMode: 0 = kNone, 1 = kMeanAcrossFolds, 2 = kPerFold.
@@ -925,7 +952,7 @@ inline CpuEnsembleTrainResult TrainEnsembleCPU(
       // Preserve partial-round metrics for members that finished this round (filling unrun members with NaN)
       // so best_iterations[m] <= completed_iters == valid_metrics.rows() always holds, without updating mean-ES.
       completed_iters = iter;
-      if (need_valid_metrics) {
+      if (need_valid_metrics && !result.valid_metrics.empty()) {
         const double kNan = std::numeric_limits<double>::quiet_NaN();
         for (int m_rem = 0; m_rem < num_members; ++m_rem) {
           auto& st_rem = members[static_cast<size_t>(m_rem)];
@@ -969,16 +996,16 @@ inline CpuEnsembleTrainResult TrainEnsembleCPU(
   }
 
   // Trim valid_metrics to completed_iters rows if stopped early.
-  if (any_valid && need_valid_metrics && completed_iters < max_overall_iters) {
+  if (!result.valid_metrics.empty() && completed_iters < max_overall_iters) {
     result.valid_metrics.resize(static_cast<size_t>(completed_iters) * static_cast<size_t>(num_members));
   }
 
   // Finalize best_iterations and 1-D (num_data), 2-D (num_oof_groups, num_data), or
   // 3-D multiclass (num_oof_groups, num_data, num_class) row-major OOF predictions.
   // Pre-fill each group with NaN when its validation folds do not cover all num_data rows
-  // (e.g. TimeSeriesSplit burn-in/gap rows), matching CUDAEnsembleTrainer.
+  // (e.g. TimeSeriesSplit burn-in/gap rows or absent folds), matching CUDAEnsembleTrainer.
   const size_t group_elems = static_cast<size_t>(num_data) * static_cast<size_t>(num_class);
-  if (return_oof && any_valid) {
+  if (return_oof && (any_valid || has_fold_masks)) {
     for (int m = 0; m < num_members; ++m) {
       if (members[static_cast<size_t>(m)].has_valid) {
         const int g = specs[static_cast<size_t>(m)].oof_group;

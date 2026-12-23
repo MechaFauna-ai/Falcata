@@ -362,6 +362,33 @@ TEST(EnsembleTrainCPU, Ex3SharedSamplingTrainRangesAndMulticlass) {
   for (int m = 0; m < kFolds; ++m) {
     ASSERT_EQ(FLC_BoosterFree(mc_boosters[m]), 0);
   }
+  // 1b. Legacy Ex2 must reject multiclass before writing beyond a single-output OOF buffer,
+  //     and Ex3 must reject undersized out_oof_preds_cap before training.
+  std::vector<double> sentinel_oof(static_cast<size_t>(kRows) * kClasses, -999.0);
+  EXPECT_EQ(FLC_EnsembleTrainCPUEx2(
+                ds_mc, "objective=multiclass num_class=3 num_leaves=7 verbose=-1 num_threads=2",
+                kFolds, nullptr, policies, m_fids, rparams, rstoch, seeds, miters,
+                nullptr, nullptr, 1, nullptr, nullptr, nullptr,
+                mc_fids.data(), nullptr, nullptr,
+                4, 0, 0, 1, 0, /*valid_metric_kind=kMultiLogloss*/6, 0.0,
+                mc_boosters, nullptr, nullptr, nullptr, nullptr,
+                sentinel_oof.data(), nullptr, nullptr, nullptr, nullptr),
+            -1);
+  for (double v : sentinel_oof) {
+    EXPECT_EQ(v, -999.0);
+  }
+  EXPECT_EQ(FLC_EnsembleTrainCPUEx3(
+                ds_mc, "objective=multiclass num_class=3 num_leaves=7 verbose=-1 num_threads=2",
+                kFolds, nullptr, policies, m_fids, rparams, rstoch, seeds, miters,
+                nullptr, nullptr, 1, nullptr, nullptr, nullptr, nullptr, nullptr,
+                mc_fids.data(), nullptr, nullptr, 0,
+                4, 0, 0, 1, 0, /*valid_metric_kind=kMultiLogloss*/6, 0.0,
+                mc_boosters, nullptr, nullptr, nullptr, nullptr,
+                sentinel_oof.data(), kRows, nullptr, nullptr, nullptr, nullptr),
+            -1);
+  for (double v : sentinel_oof) {
+    EXPECT_EQ(v, -999.0);
+  }
   ASSERT_EQ(FLC_DatasetFree(ds_mc), 0);
 
   // 2. TimeSeriesSplit explicit member_train_starts/ends with NaN burn-in and overlap guard.

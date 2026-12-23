@@ -69,8 +69,6 @@ class TreeLearner {
     data_size_t /*num_data*/, int /*num_blocks*/, int /*plane*/) {}
   #endif  // USE_CUDA
 
-  virtual void SetNextTreeFeatureSample(const std::vector<int>& /*used_feature_indices*/) {}
-
   virtual void SetForcedSplit(const Json* forced_split_json) = 0;
 
   /*!
@@ -166,6 +164,18 @@ class TreeLearner {
    */
   virtual void SyncCEGBUsedFeatures(const std::vector<int>& /*used_real_features*/,
                                     bool /*reset_existing*/) {}
+
+  /*!
+   * \brief Override the per-tree ColSampler feature subset for the next Train() call
+   *        (used by CPU Ensemble shared_feature_sampling).
+   */
+  virtual void SetNextTreeFeatureSample(const std::vector<int>& /*used_feature_indices*/) {}
+
+  /*!
+   * \brief Set the explicit error-feedback residual slot (e.g. multiclass class_id) for the
+   *        next CPU quantized Train() call so skipped classes never cross-contaminate slots.
+   */
+  virtual void SetNextQuantEfSlot(int /*slot_id*/) {}
 
   TreeLearner() = default;
   /*! \brief Disable copy */

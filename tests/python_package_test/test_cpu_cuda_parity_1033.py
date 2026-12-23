@@ -515,3 +515,376 @@ def test_quantized_cpu_rejects_negative_hessian_custom_objective():
     ds = flc.Dataset(X, label=y, params={"device_type": "cpu", "verbose": -1}).construct()
     with pytest.raises(flc.basic.FalcataError, match="negative hessians"):
         flc.train(params, ds, num_boost_round=1)
+
+
+# =============================================================================
+# 4. CPU-Only Regression Tests from Codex / Claude Review & Fuzzing (#1035)
+# =============================================================================
+
+
+@pytest.mark.parametrize("quant_mode", ["stochastic", "fixedpoint"])
+def test_quantized_cpu_renew_preserves_monotonicity(quant_mode: str):
+    """Quantized leaf renewal must preserve monotone constraints on CPU."""
+    rng = np.random.default_rng(1)
+    X = np.arange(100, dtype=np.float32).reshape(-1, 1)
+    y = rng.normal(size=100).astype(np.float32)
+    params = {
+        "device_type": "cpu",
+        "objective": "regression",
+        "quant_mode": quant_mode,
+        "quant_train_renew_leaf": True,
+        "monotone_constraints": [1],
+        "num_leaves": 15,
+        "min_data_in_leaf": 5,
+        "learning_rate": 0.1,
+        "seed": 42,
+        "verbose": -1,
+    }
+    ds = flc.Dataset(X, label=y, params={"min_data_in_leaf": 5, "device_type": "cpu", "verbose": -1}).construct()
+    bst = flc.train(params, ds, num_boost_round=5)
+    preds = bst.predict(X)
+    assert np.all(np.diff(preds) >= -1e-12), (
+        f"Monotonicity violated under {quant_mode}: min diff={np.min(np.diff(preds))}"
+    )
+
+
+@pytest.mark.parametrize("quant_mode", ["stochastic", "fixedpoint"])
+def test_quantized_cpu_reset_parameter_preserves_quantizer_state(quant_mode: str):
+    """ResetConfig with unchanged/unrelated params must preserve Philox iter counter and EF residuals."""
+    rng = np.random.default_rng(401)
+    X = rng.normal(size=(200, 6)).astype(np.float32)
+    y = (2.0 * X[:, 0] - X[:, 1] + rng.normal(0, 0.2, size=200)).astype(np.float32)
+    base = {
+        "device_type": "cpu",
+        "objective": "regression",
+        "quant_mode": quant_mode,
+        "num_leaves": 15,
+        "learning_rate": 0.1,
+        "min_data_in_leaf": 10,
+        "seed": 42,
+        "verbose": -1,
+    }
+    ds1 = flc.Dataset(X, label=y, params={"min_data_in_leaf": 10, "device_type": "cpu", "verbose": -1}).construct()
+    ds2 = flc.Dataset(X, label=y, params={"min_data_in_leaf": 10, "device_type": "cpu", "verbose": -1}).construct()
+    m_plain = flc.train(base, ds1, num_boost_round=6)
+    m_reset = flc.train(
+        base,
+        ds2,
+        num_boost_round=6,
+        callbacks=[flc.reset_parameter(learning_rate=[0.1] * 6)],
+    )
+    np.testing.assert_array_equal(m_plain.predict(X), m_reset.predict(X))
+
+
+@pytest.mark.parametrize("quant_mode", ["stochastic", "fixedpoint"])
+def test_quantized_cpu_rejects_nan_gradients_from_custom_objective(quant_mode: str):
+    """Custom objectives returning NaN gradients must fail cleanly rather than corrupting quantized output."""
+    rng = np.random.default_rng(402)
+    X = rng.normal(size=(100, 4)).astype(np.float32)
+    y = rng.normal(size=100).astype(np.float32)
+
+    def nan_obj(preds, train_data):
+        grad = preds - train_data.get_label()
+        hess = np.ones_like(grad)
+        grad[0] = np.nan
+        return grad, hess
+
+    params = {"device_type": "cpu", "quant_mode": quant_mode, "objective": nan_obj, "verbose": -1}
+    ds = flc.Dataset(X, label=y, params={"device_type": "cpu", "verbose": -1}).construct()
+    with pytest.raises(flc.basic.FalcataError, match="non-finite"):
+        flc.train(params, ds, num_boost_round=1)
+
+
+def test_quantized_cpu_deterministic_thread_invariance():
+    """deterministic=True with fixedpoint + renewal must be bit-identical across thread counts."""
+    rng = np.random.default_rng(403)
+    N = 8192
+    X = rng.normal(size=(N, 4)).astype(np.float32)
+    y = (X[:, 0] - 0.5 * X[:, 1] + rng.normal(0, 0.3, size=N)).astype(np.float32)
+    base = {
+        "device_type": "cpu",
+        "objective": "regression",
+        "quant_mode": "fixedpoint",
+        "quant_train_renew_leaf": True,
+        "deterministic": True,
+        "force_col_wise": True,
+        "num_leaves": 15,
+        "learning_rate": 0.1,
+        "seed": 7,
+        "verbose": -1,
+    }
+    ds1 = flc.Dataset(X, label=y, params={**base, "num_threads": 1}).construct()
+    ds4 = flc.Dataset(X, label=y, params={**base, "num_threads": 4}).construct()
+    m1 = flc.train({**base, "num_threads": 1}, ds1, num_boost_round=5)
+    m4 = flc.train({**base, "num_threads": 4}, ds4, num_boost_round=5)
+    np.testing.assert_array_equal(m1.predict(X), m4.predict(X))
+
+
+def test_quantized_cpu_missing_multiclass_class_slots():
+    """Fixedpoint multiclass with an absent class must train cleanly and deterministically."""
+    rng = np.random.default_rng(404)
+    X = rng.normal(size=(240, 6)).astype(np.float32)
+    y = np.where(X[:, 0] > 0.0, 2.0, 0.0).astype(np.float32)  # class 1 absent
+    params = {
+        "device_type": "cpu",
+        "objective": "multiclass",
+        "num_class": 3,
+        "quant_mode": "fixedpoint",
+        "num_leaves": 7,
+        "learning_rate": 0.1,
+        "seed": 9,
+        "verbose": -1,
+    }
+    ds1 = flc.Dataset(X, label=y, params=params).construct()
+    ds2 = flc.Dataset(X, label=y, params=params).construct()
+    m1 = flc.train(params, ds1, num_boost_round=10)
+    m2 = flc.train(params, ds2, num_boost_round=10)
+    p1, p2 = m1.predict(X), m2.predict(X)
+    np.testing.assert_array_equal(p1, p2)
+    assert np.all(np.isfinite(p1))
+    assert float(p1[:, 1].max()) < 0.05
+
+
+def test_vector_leaf_cpu_many_vs_many_cat_l2_and_cat_smooth_zero():
+    """Many-vs-many categorical vector_leaf must apply lambda_l2 + cat_l2 to leaf outputs and handle cat_smooth=0."""
+    n_per_cat = 100
+    n_cats = 8
+    N = n_per_cat * n_cats
+    cat = np.repeat(np.arange(n_cats, dtype=np.float32), n_per_cat)
+    X = np.column_stack([cat, np.zeros(N, dtype=np.float32)])
+    # Categories 0..3 -> [-1, -2]; categories 4..7 -> [+1, +2].
+    sign = np.where(cat < 4, -1.0, 1.0).astype(np.float32)
+    y = np.column_stack([sign * 1.0, sign * 2.0]).astype(np.float32)
+    params = {
+        "device_type": "cpu",
+        "objective": "multi_regression",
+        "num_class": 2,
+        "tree_mode": "vector_leaf",
+        "num_leaves": 2,
+        "learning_rate": 1.0,
+        "lambda_l2": 0.0,
+        "cat_l2": 100.0,
+        "max_cat_to_onehot": 4,
+        "min_data_in_leaf": 10,
+        "min_data_per_group": 10,
+        "boost_from_average": False,
+        "verbose": -1,
+    }
+    ds = flc.Dataset(
+        X, label=y, categorical_feature=[0], params={"min_data_in_leaf": 10, "device_type": "cpu", "verbose": -1}
+    ).construct()
+    bst = flc.train(params, ds, num_boost_round=1)
+    preds = bst.predict(X)
+    # 400 rows per child, sum_h = 400, cat_l2 = 100 => 400 / (400 + 100) = 0.8 -> (+/-0.8, +/-1.6).
+    np.testing.assert_allclose(np.abs(preds[:, 0]), 0.8, atol=1e-6)
+    np.testing.assert_allclose(np.abs(preds[:, 1]), 1.6, atol=1e-6)
+
+    # Also verify cat_smooth=0.0 with deeper splits (unoccupied categories in descendant leaves) has no NaN/UB.
+    rng = np.random.default_rng(405)
+    X2 = np.column_stack([cat, rng.normal(size=N).astype(np.float32)])
+    ds2 = flc.Dataset(
+        X2, label=y, categorical_feature=[0], params={"min_data_in_leaf": 5, "device_type": "cpu", "verbose": -1}
+    ).construct()
+    bst2 = flc.train({**params, "num_leaves": 8, "cat_smooth": 0.0, "min_data_in_leaf": 5}, ds2, num_boost_round=3)
+    assert np.all(np.isfinite(bst2.predict(X2)))
+
+
+def test_vector_leaf_cpu_recomputes_internal_values_after_full_refit():
+    """After full-target vector refit (e.g. random_proj), internal_value must be in target-0 space, not sketch space."""
+    rng = np.random.default_rng(406)
+    N, P, T = 200, 6, 4
+    X = rng.normal(size=(N, P)).astype(np.float32)
+    y = rng.normal(size=(N, T)).astype(np.float32)
+    y[:, 0] += 200.0
+    params = {
+        "device_type": "cpu",
+        "objective": "multi_regression",
+        "num_class": T,
+        "tree_mode": "vector_leaf",
+        "sketch_method": "random_proj",
+        "sketch_outputs": 2,
+        "num_leaves": 7,
+        "learning_rate": 1.0,
+        "boost_from_average": False,
+        "min_data_in_leaf": 10,
+        "seed": 42,
+        "verbose": -1,
+    }
+    ds = flc.Dataset(X, label=y, params={"min_data_in_leaf": 10, "device_type": "cpu", "verbose": -1}).construct()
+    bst = flc.train(params, ds, num_boost_round=1)
+    root = bst.dump_model()["tree_info"][0]["tree_structure"]
+    assert abs(float(root["internal_value"]) - 200.0) < 10.0
+
+
+def test_ensemble_cpu_explicit_train_range_no_future_label_leakage():
+    """Explicit train ranges must compute calibrated validation prior strictly over [train_start, train_end)."""
+    rng = np.random.default_rng(407)
+    N, P = 200, 6
+    X = rng.normal(size=(N, P)).astype(np.float32)
+    y_base = (X[:, 0] > 0.0).astype(np.float32)
+    y_future0 = y_base.copy()
+    y_future0[150:] = 0.0
+    y_future1 = y_base.copy()
+    y_future1[150:] = 1.0
+    fold_ids = np.full(N, 255, dtype=np.uint8)
+    fold_ids[100:150] = 0
+
+    def run(y_arr):
+        ds = flc.Dataset(
+            X, label=y_arr, params={"min_data_in_leaf": 5, "device_type": "cpu", "verbose": -1}
+        ).construct()
+        return _run_ensemble_train_cuda(
+            train_set=ds,
+            base_params={
+                "objective": "binary",
+                "num_leaves": 7,
+                "learning_rate": 0.1,
+                "min_data_in_leaf": 5,
+                "verbose": -1,
+            },
+            member_overrides=[{}],
+            member_row_policies=[_POLICY_FOLD_MASK],
+            member_fold_ids=[0],
+            member_row_params=[1.0],
+            member_row_stochastic=[0],
+            member_seeds=[42],
+            member_max_iterations=[0],
+            fold_ids=fold_ids,
+            base_row_mult=None,
+            shared_feature_sampling=False,
+            num_boost_round=5,
+            early_stopping_rounds=0,
+            early_stopping_mode=0,
+            return_oof=True,
+            oof_raw_score=False,
+            valid_metric_kind=4,  # calibrated binary logloss
+            use_cpu=True,
+            member_train_starts=[0],
+            member_train_ends=[100],
+        )
+
+    r0, r1 = run(y_future0), run(y_future1)
+    np.testing.assert_allclose(r0["valid_metrics"], r1["valid_metrics"], atol=0.0, rtol=0.0)
+
+
+def test_ensemble_cpu_missing_fold_returns_nan_and_validates_multiclass_labels():
+    """Absent validation fold must return NaN OOF/metrics (no uninitialized memory), and bad val labels must fail."""
+    rng = np.random.default_rng(408)
+    N, P, C = 90, 5, 3
+    X = rng.normal(size=(N, P)).astype(np.float32)
+    y = (np.arange(N) % C).astype(np.float32)
+    fold_ids = np.zeros(N, dtype=np.uint8)  # fold 1 is absent
+
+    ds = flc.Dataset(X, label=y, params={"min_data_in_leaf": 3, "device_type": "cpu", "verbose": -1}).construct()
+    res = _run_ensemble_train_cuda(
+        train_set=ds,
+        base_params={"objective": "multiclass", "num_class": C, "num_leaves": 7, "min_data_in_leaf": 3, "verbose": -1},
+        member_overrides=[{}],
+        member_row_policies=[_POLICY_FOLD_MASK],
+        member_fold_ids=[1],
+        member_row_params=[1.0],
+        member_row_stochastic=[0],
+        member_seeds=[7],
+        member_max_iterations=[0],
+        fold_ids=fold_ids,
+        base_row_mult=None,
+        shared_feature_sampling=False,
+        num_boost_round=3,
+        early_stopping_rounds=0,
+        early_stopping_mode=0,
+        return_oof=True,
+        oof_raw_score=False,
+        valid_metric_kind=6,
+        use_cpu=True,
+        num_class=C,
+    )
+    assert res["oof_predictions"] is not None
+    assert np.all(np.isnan(res["oof_predictions"]))
+    assert np.all(np.isnan(res["valid_metrics"]))
+
+    # Validation-only out-of-range multiclass label must be rejected up front.
+    y_bad = y.copy()
+    fold_ids_val = np.zeros(N, dtype=np.uint8)
+    fold_ids_val[-1] = 1
+    y_bad[-1] = 99.0
+    ds_bad = flc.Dataset(
+        X, label=y_bad, params={"min_data_in_leaf": 3, "device_type": "cpu", "verbose": -1}
+    ).construct()
+    with pytest.raises(flc.basic.FalcataError, match="multiclass label"):
+        _run_ensemble_train_cuda(
+            train_set=ds_bad,
+            base_params={
+                "objective": "multiclass",
+                "num_class": C,
+                "num_leaves": 7,
+                "min_data_in_leaf": 3,
+                "verbose": -1,
+            },
+            member_overrides=[{}],
+            member_row_policies=[_POLICY_FOLD_MASK],
+            member_fold_ids=[1],
+            member_row_params=[1.0],
+            member_row_stochastic=[0],
+            member_seeds=[7],
+            member_max_iterations=[0],
+            fold_ids=fold_ids_val,
+            base_row_mult=None,
+            shared_feature_sampling=False,
+            num_boost_round=2,
+            early_stopping_rounds=0,
+            early_stopping_mode=0,
+            return_oof=False,
+            oof_raw_score=False,
+            valid_metric_kind=6,
+            use_cpu=True,
+            num_class=C,
+        )
+
+
+def test_ensemble_cpu_rf_shared_feature_sampling_and_public_multiclass_api():
+    """RF honors shared_feature_sampling on CPU, and public Ensemble supports multiclass on CPU."""
+    rng = np.random.default_rng(409)
+    N, P = 240, 12
+    X = rng.normal(size=(N, P)).astype(np.float32)
+    y_reg = (X @ rng.normal(size=P)).astype(np.float32)
+
+    ens_rf = flc.Ensemble(
+        params={
+            "device_type": "cpu",
+            "boosting": "rf",
+            "objective": "regression",
+            "feature_fraction": 0.4,
+            "feature_fraction_seed": 19,
+            "bagging_fraction": 1.0,
+            "bagging_freq": 0,
+            "num_leaves": 7,
+            "min_data_in_leaf": 5,
+            "verbose": -1,
+        },
+        members=2,
+        feature_sampling="shared_per_iter",
+        num_boost_round=5,
+    ).fit(X, y_reg)
+    roots0 = [t["tree_structure"]["split_feature"] for t in ens_rf.boosters_[0].dump_model()["tree_info"]]
+    roots1 = [t["tree_structure"]["split_feature"] for t in ens_rf.boosters_[1].dump_model()["tree_info"]]
+    assert roots0 == roots1, f"RF shared_feature_sampling mismatch: {roots0} vs {roots1}"
+
+    # Public Ensemble multiclass fit & predict on CPU (non-CV + CV with OOF).
+    y_mc = np.argmax(np.column_stack([X[:, 0], X[:, 1], -X[:, 0] - X[:, 1]]), axis=1).astype(np.float32)
+    ens_mc = flc.Ensemble(
+        params={
+            "device_type": "cpu",
+            "objective": "multiclass",
+            "num_class": 3,
+            "num_leaves": 7,
+            "learning_rate": 0.1,
+            "min_data_in_leaf": 5,
+            "verbose": -1,
+        },
+        members=flc.Bags(k=2, rows=flc.Subsample(0.8)),
+        num_boost_round=6,
+    ).fit(X, y_mc)
+    probs = ens_mc.predict(X)
+    assert probs.shape == (N, 3)
+    np.testing.assert_allclose(probs.sum(axis=1), 1.0, atol=1e-6)
+    assert float(np.mean(np.argmax(probs, axis=1) == y_mc.astype(int))) > 0.75

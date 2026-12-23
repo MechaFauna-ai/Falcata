@@ -286,6 +286,12 @@ class RF : public GBDT {
         // guard). The tree then keeps output 0 and carries the class bias alone.
         grown = global_bag_data_cnt > 0 && train_data_->num_features() > 0;
         if (grown) {
+          if (static_cast<size_t>(cur_tree_id) < next_iter_shared_feature_samples_.size() &&
+              !next_iter_shared_feature_samples_[static_cast<size_t>(cur_tree_id)].empty()) {
+            tree_learner_->SetNextTreeFeatureSample(
+                next_iter_shared_feature_samples_[static_cast<size_t>(cur_tree_id)]);
+          }
+          tree_learner_->SetNextQuantEfSlot(cur_tree_id);
           new_tree.reset(tree_learner_->Train(grad, hess, false));
           if (new_tree->num_leaves() == 1 && !std::isfinite(new_tree->LeafOutput(0))) {
             // a root that could not split and has no hessian mass (e.g. every in-bag weight
@@ -362,6 +368,7 @@ class RF : public GBDT {
       // add model
       PushModelTree(std::move(new_tree));
     }
+    next_iter_shared_feature_samples_.clear();
     InvalidateFlatForest();
     iter_birth_views_.push_back(train_data_);
     ++iter_;
