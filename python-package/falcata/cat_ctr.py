@@ -119,6 +119,26 @@ if environ.get("FALCATA_BUILD_DOC", "False") != "True":
         ctypes.c_void_p,  # out
         ctypes.c_int,  # num_threads
     )(("FLC_CatCTRTransform", _LIB))
+    _FLC_CAT_CTR_FIT_NESTED_FOLD = ctypes.CFUNCTYPE(
+        ctypes.c_int,
+        ctypes.c_void_p,  # pool_handle
+        ctypes.c_void_p,  # data
+        ctypes.c_int,  # data_type
+        ctypes.c_int64,  # nrow
+        ctypes.c_int32,  # ncol
+        ctypes.c_int,  # is_row_major
+        ctypes.c_void_p,  # y
+        ctypes.c_void_p,  # sample_weight
+        ctypes.c_void_p,  # outer_fold_ids
+        ctypes.c_int,  # target_fold
+        ctypes.c_int,  # inner_nfold
+        ctypes.c_uint64,  # seed
+        ctypes.c_int,  # num_threads
+        ctypes.c_int,  # out_dtype
+        ctypes.c_int,  # copy_orig
+        ctypes.c_void_p,  # out_ctr
+        ctypes.c_int64,  # out_ctr_len
+    )(("FLC_CatCTRFitNestedFold", _LIB))
     _FLC_CAT_CTR_POOL_GET_INFO = ctypes.CFUNCTYPE(
         ctypes.c_int,
         ctypes.c_void_p,
@@ -1063,6 +1083,119 @@ class CatCTRPool:
                     ctypes.c_int(self.num_threads),
                 )
             )
+        if is_df:
+            ctr_df = pd_DataFrame(out_buf, index=X.index, columns=self.ctr_feature_names_)
+            if not copy_orig:
+                return ctr_df
+            import pandas as pd  # noqa: PLC0415
+
+            return pd.concat([X, ctr_df], axis=1)
+        return out_buf
+
+    def transform_nested_fold(
+        self,
+        X: Any,
+        y: Any,
+        *,
+        fold_ids: Any,
+        target_fold: int,
+        inner_nfold: int = 4,
+        sample_weight: Optional[Any] = None,
+        seed: Optional[int] = None,
+        copy_orig: bool = False,
+        dtype: Any = np.float32,
+    ) -> Any:
+        """Compute strictly nested fold-clean CTR features for outer CV ``target_fold`` natively in C++.
+
+        Conditional on the fixed 1-way/2-way/RSFC spec schema, priors, and any numeric RSFC bin
+        edges of this fitted pool, neither labels ``y`` nor ``sample_weight`` on
+        ``fold_ids == target_fold`` are ever read, guaranteeing schema alignment with ``transform()``
+        at inference time.
+        """
+        if self._handle is None:
+            raise FalcataError("CatCTRPool must be fitted before calling transform_nested_fold().")
+        if isinstance(target_fold, (bool, np.bool_)):
+            raise ValueError(f"target_fold must be an int in [0, 255], got {target_fold!r}")
+        try:
+            tf_int = int(target_fold.__index__())
+        except (AttributeError, TypeError) as exc:
+            raise ValueError(f"target_fold must be an int in [0, 255], got {target_fold!r}") from exc
+        if not 0 <= tf_int <= 255:
+            raise ValueError(f"target_fold must lie in [0, 255], got {tf_int}")
+        if isinstance(inner_nfold, (bool, np.bool_)):
+            raise ValueError(f"inner_nfold must be an int in [2, 64], got {inner_nfold!r}")
+        try:
+            ik_int = int(inner_nfold.__index__())
+        except (AttributeError, TypeError) as exc:
+            raise ValueError(f"inner_nfold must be an int in [2, 64], got {inner_nfold!r}") from exc
+        if not 2 <= ik_int <= 64:
+            raise ValueError(f"inner_nfold must lie in [2, 64], got {ik_int}")
+        is_df = PANDAS_INSTALLED and isinstance(X, pd_DataFrame)
+        if is_df:
+            X_mat, _, _ = _encode_dataframe_for_ctr(X, pandas_categorical=self._pandas_categorical)
+        else:
+            raw_arr = np.asarray(X)
+            if raw_arr.ndim != 2:
+                raise ValueError(f"X must be 2-D, got shape {raw_arr.shape}")
+            X_mat = np.ascontiguousarray(raw_arr, dtype=np.float32 if raw_arr.dtype == np.float32 else np.float64)
+
+        nrow, ncol = X_mat.shape
+        if ncol < self.num_raw_features_:
+            raise ValueError(f"Expected at least {self.num_raw_features_} columns, got {ncol}")
+        y_arr = np.ascontiguousarray(y, dtype=np.float64).ravel()
+        if y_arr.shape[0] != nrow:
+            raise ValueError(f"y length ({y_arr.shape[0]}) != X rows ({nrow})")
+        fids_i64 = np.asarray(fold_ids).ravel()
+        if fids_i64.shape[0] != nrow:
+            raise ValueError(f"fold_ids length ({fids_i64.shape[0]}) != X rows ({nrow})")
+        if not np.issubdtype(fids_i64.dtype, np.integer):
+            raise ValueError(f"fold_ids must have an integer dtype, got {fids_i64.dtype}")
+        if fids_i64.size > 0 and (int(fids_i64.min()) < 0 or int(fids_i64.max()) > 255):
+            raise ValueError("fold_ids values must lie in [0, 255]")
+        fids_arr = np.ascontiguousarray(fids_i64, dtype=np.uint8)
+
+        sw_ptr = ctypes.c_void_p(0)
+        sw_arr: Optional[np.ndarray] = None
+        if sample_weight is not None:
+            sw_arr = np.ascontiguousarray(sample_weight, dtype=np.float64).ravel()
+            if sw_arr.shape[0] != nrow:
+                raise ValueError(f"sample_weight length ({sw_arr.shape[0]}) != X rows ({nrow})")
+            sw_ptr = ctypes.c_void_p(int(sw_arr.ctypes.data))
+
+        in_dtype = _C_API_DTYPE_FLOAT64 if X_mat.dtype == np.float64 else _C_API_DTYPE_FLOAT32
+        np_out_dtype = np.dtype(dtype)
+        if np_out_dtype == np.dtype(np.float64):
+            c_out_dtype = _C_API_DTYPE_FLOAT64
+        elif np_out_dtype == np.dtype(np.float32):
+            c_out_dtype = _C_API_DTYPE_FLOAT32
+        else:
+            raise ValueError(f"dtype must be float32 or float64, got {dtype!r}")
+
+        c_copy_orig = 0 if is_df else (1 if copy_orig else 0)
+        out_cols = (self.num_raw_features_ + self.num_ctr_features_) if c_copy_orig else self.num_ctr_features_
+        out_buf = np.empty((nrow, out_cols), dtype=np_out_dtype)
+        eff_seed = self.seed if seed is None else int(seed)
+        _safe_call(
+            _FLC_CAT_CTR_FIT_NESTED_FOLD(
+                self._handle,
+                ctypes.c_void_p(int(X_mat.ctypes.data)),
+                ctypes.c_int(in_dtype),
+                ctypes.c_int64(nrow),
+                ctypes.c_int32(ncol),
+                ctypes.c_int(1),
+                ctypes.c_void_p(int(y_arr.ctypes.data)),
+                sw_ptr,
+                ctypes.c_void_p(int(fids_arr.ctypes.data)),
+                ctypes.c_int(tf_int),
+                ctypes.c_int(ik_int),
+                ctypes.c_uint64(eff_seed & 0xFFFFFFFFFFFFFFFF),
+                ctypes.c_int(self.num_threads),
+                ctypes.c_int(c_out_dtype),
+                ctypes.c_int(c_copy_orig),
+                ctypes.c_void_p(int(out_buf.ctypes.data)),
+                ctypes.c_int64(out_buf.size),
+            )
+        )
         if is_df:
             ctr_df = pd_DataFrame(out_buf, index=X.index, columns=self.ctr_feature_names_)
             if not copy_orig:

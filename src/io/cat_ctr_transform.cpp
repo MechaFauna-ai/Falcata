@@ -1941,4 +1941,356 @@ void TransformCatCTRPoolCPU(const EmbeddedCatCTRPool& pool,
   OMP_THROW_EX();
 }
 
+void FitNestedCatCTRFold(const EmbeddedCatCTRPool& schema_pool,
+                         const void* data,
+                         int data_type,
+                         int64_t nrow,
+                         int32_t ncol,
+                         int is_row_major,
+                         const double* y,
+                         const double* sample_weight,
+                         const uint8_t* outer_fold_ids,
+                         int target_fold,
+                         int inner_nfold,
+                         uint64_t seed,
+                         int num_threads,
+                         int out_dtype,
+                         int copy_orig,
+                         void* out_ctr,
+                         int64_t out_ctr_len) {
+  if (data_type != C_API_DTYPE_FLOAT32 && data_type != C_API_DTYPE_FLOAT64) {
+    Log::Fatal("FLC_CatCTRFitNestedFold: data_type must be float32 or float64, got %d", data_type);
+  }
+  if (out_dtype != C_API_DTYPE_FLOAT32 && out_dtype != C_API_DTYPE_FLOAT64) {
+    Log::Fatal("FLC_CatCTRFitNestedFold: out_dtype must be float32 or float64, got %d", out_dtype);
+  }
+  if (nrow < 2) {
+    Log::Fatal("FLC_CatCTRFitNestedFold: nrow (%" PRId64 ") must be >= 2", nrow);
+  }
+  if (ncol < schema_pool.num_raw_features) {
+    Log::Fatal("FLC_CatCTRFitNestedFold: ncol (%d) < schema_pool.num_raw_features (%d)",
+               ncol, schema_pool.num_raw_features);
+  }
+  if (target_fold < 0 || target_fold > 255) {
+    Log::Fatal("FLC_CatCTRFitNestedFold: target_fold (%d) must lie in [0, 255]", target_fold);
+  }
+  if (inner_nfold < 2 || inner_nfold > 64) {
+    Log::Fatal("FLC_CatCTRFitNestedFold: inner_nfold (%d) must lie in [2, 64]", inner_nfold);
+  }
+  CHECK_NOTNULL(data);
+  CHECK_NOTNULL(y);
+  CHECK_NOTNULL(outer_fold_ids);
+  CHECK_NOTNULL(out_ctr);
+
+  const int32_t n_raw = schema_pool.num_raw_features;
+  const int32_t n_ctr = schema_pool.num_ctr_features;
+  const int32_t nt = schema_pool.num_targets;
+  const int32_t num_specs = schema_pool.num_specs;
+  const int32_t num_priors = static_cast<int32_t>(schema_pool.priors.size());
+  if (n_raw <= 0 || n_ctr <= 0 || num_specs <= 0 || nt < 1 || nt > EmbeddedCatCTRPool::kMaxTargets || num_priors <= 0) {
+    Log::Fatal("FLC_CatCTRFitNestedFold: schema_pool is empty or invalid");
+  }
+  const int32_t feats_per_spec = schema_pool.FeaturesPerSpec();
+  const int32_t ctr_off = (copy_orig != 0) ? n_raw : 0;
+  const int32_t out_width = ctr_off + n_ctr;
+  if (nrow > std::numeric_limits<int64_t>::max() / static_cast<int64_t>(out_width)) {
+    Log::Fatal("FLC_CatCTRFitNestedFold: output matrix element count overflows int64");
+  }
+  const int64_t req_len = nrow * static_cast<int64_t>(out_width);
+  if (out_ctr_len < req_len) {
+    Log::Fatal("FLC_CatCTRFitNestedFold: out_ctr_len (%" PRId64 ") < required (%" PRId64 ")", out_ctr_len, req_len);
+  }
+
+  const bool is_multiclass = (nt > 1);
+  std::vector<int64_t> tr_rows;
+  std::vector<int64_t> va_rows;
+  tr_rows.reserve(static_cast<size_t>(nrow));
+  va_rows.reserve(static_cast<size_t>(nrow / 4 + 1));
+
+  double total_tr_w = 0.0;
+  std::vector<double> total_tr_wy(static_cast<size_t>(nt), 0.0);
+  std::vector<int32_t> y_cls(is_multiclass ? static_cast<size_t>(nrow) : 0, 0);
+  bool is_binary_y = !is_multiclass;
+
+  for (int64_t r = 0; r < nrow; ++r) {
+    if (static_cast<int>(outer_fold_ids[r]) == target_fold) {
+      va_rows.push_back(r);
+      // Never read y[r] or sample_weight[r] on target_fold validation rows!
+    } else {
+      const double wi = (sample_weight != nullptr) ? sample_weight[r] : 1.0;
+      if (!std::isfinite(wi) || wi < 0.0) {
+        Log::Fatal("FLC_CatCTRFitNestedFold: sample_weight[%" PRId64 "] must be finite and >= 0, got %g", r, wi);
+      }
+      const double yv = y[r];
+      if (!std::isfinite(yv)) {
+        Log::Fatal("FLC_CatCTRFitNestedFold: non-finite y[%" PRId64 "]", r);
+      }
+      if (is_multiclass) {
+        if (std::trunc(yv) != yv || yv < 0.0 || yv >= static_cast<double>(nt)) {
+          Log::Fatal("FLC_CatCTRFitNestedFold: invalid multiclass label y[%" PRId64 "]=%g (num_targets=%d)",
+                     r, yv, nt);
+        }
+        const int32_t c = static_cast<int32_t>(yv);
+        y_cls[static_cast<size_t>(r)] = c;
+        total_tr_wy[static_cast<size_t>(c)] += wi;
+      } else {
+        if (yv != 0.0 && yv != 1.0) {
+          is_binary_y = false;
+        }
+        total_tr_wy[0] += wi * yv;
+      }
+      total_tr_w += wi;
+      tr_rows.push_back(r);
+    }
+  }
+  if (!std::isfinite(total_tr_w)) {
+    Log::Fatal("FLC_CatCTRFitNestedFold: aggregate training sample_weight overflowed to non-finite");
+  }
+  for (int32_t t = 0; t < nt; ++t) {
+    if (!std::isfinite(total_tr_wy[static_cast<size_t>(t)])) {
+      Log::Fatal("FLC_CatCTRFitNestedFold: aggregate weighted target overflowed to non-finite");
+    }
+  }
+  const int64_t n_tr = static_cast<int64_t>(tr_rows.size());
+  const int64_t n_va = static_cast<int64_t>(va_rows.size());
+  if (n_tr < inner_nfold || n_va == 0) {
+    Log::Fatal("FLC_CatCTRFitNestedFold: target_fold=%d has n_tr=%" PRId64 " (need >= %d), n_va=%" PRId64 " (need > 0)",
+               target_fold, n_tr, inner_nfold, n_va);
+  }
+
+  // Build deterministic stratified (binary/multiclass) or shuffled K-fold inner split strictly on tr_rows.
+  std::vector<int8_t> inner_fold_of_row(static_cast<size_t>(nrow), -1);
+  {
+    uint64_t rng = seed ^ (static_cast<uint64_t>(target_fold + 1) * 0x9e3779b97f4a7c15ULL);
+    std::vector<int64_t> perm(static_cast<size_t>(n_tr));
+    std::iota(perm.begin(), perm.end(), int64_t{0});
+    for (int64_t i = n_tr - 1; i > 0; --i) {
+      const int64_t j = static_cast<int64_t>(SplitMix64(&rng) % static_cast<uint64_t>(i + 1));
+      std::swap(perm[static_cast<size_t>(i)], perm[static_cast<size_t>(j)]);
+    }
+    if (is_multiclass || is_binary_y) {
+      const int strata = is_multiclass ? nt : 2;
+      std::vector<std::vector<int64_t>> buckets(static_cast<size_t>(strata));
+      for (int64_t idx = 0; idx < n_tr; ++idx) {
+        const int64_t r = tr_rows[static_cast<size_t>(perm[static_cast<size_t>(idx)])];
+        const int cls = is_multiclass ? y_cls[static_cast<size_t>(r)] : ((y[r] > 0.5) ? 1 : 0);
+        buckets[static_cast<size_t>(cls)].push_back(r);
+      }
+      int64_t cursor = 0;
+      for (int c = 0; c < strata; ++c) {
+        for (int64_t r : buckets[static_cast<size_t>(c)]) {
+          inner_fold_of_row[static_cast<size_t>(r)] = static_cast<int8_t>((cursor++) % inner_nfold);
+        }
+      }
+    } else {
+      for (int64_t idx = 0; idx < n_tr; ++idx) {
+        const int64_t r = tr_rows[static_cast<size_t>(perm[static_cast<size_t>(idx)])];
+        inner_fold_of_row[static_cast<size_t>(r)] = static_cast<int8_t>(idx % inner_nfold);
+      }
+    }
+  }
+
+  // Per-inner-fold weights & sums for exact complement priors and count scaling to full-dataset scale.
+  std::vector<double> if_w(static_cast<size_t>(inner_nfold), 0.0);
+  std::vector<double> if_wy(static_cast<size_t>(inner_nfold) * static_cast<size_t>(nt), 0.0);
+  for (int64_t r : tr_rows) {
+    const int fi = static_cast<int>(inner_fold_of_row[static_cast<size_t>(r)]);
+    const double wi = (sample_weight != nullptr) ? sample_weight[r] : 1.0;
+    if_w[static_cast<size_t>(fi)] += wi;
+    if (is_multiclass) {
+      if_wy[static_cast<size_t>(fi) * static_cast<size_t>(nt) + static_cast<size_t>(y_cls[static_cast<size_t>(r)])] += wi;
+    } else {
+      if_wy[static_cast<size_t>(fi) * static_cast<size_t>(nt)] += wi * y[r];
+    }
+  }
+
+  const double fallback_prior = is_multiclass ? (1.0 / static_cast<double>(nt)) : 0.0;
+  std::vector<double> tr_priors(static_cast<size_t>(nt), fallback_prior);
+  if (total_tr_w > 0.0) {
+    for (int32_t t = 0; t < nt; ++t) {
+      tr_priors[static_cast<size_t>(t)] = total_tr_wy[static_cast<size_t>(t)] / total_tr_w;
+    }
+  }
+  // Normalize counts to full-dataset row scale without reading validation-fold sample weights.
+  const double va_count_scale = static_cast<double>(nrow) / static_cast<double>(n_tr);
+
+  std::vector<double> inner_prior(static_cast<size_t>(inner_nfold) * static_cast<size_t>(nt), fallback_prior);
+  std::vector<double> inner_count_scale(static_cast<size_t>(inner_nfold), va_count_scale);
+  for (int fi = 0; fi < inner_nfold; ++fi) {
+    double w_other = 0.0;
+    for (int gi = 0; gi < inner_nfold; ++gi) {
+      if (gi != fi) w_other += if_w[static_cast<size_t>(gi)];
+    }
+    inner_count_scale[static_cast<size_t>(fi)] =
+        (w_other > 0.0 && total_tr_w > 0.0) ? (va_count_scale * (total_tr_w / w_other)) : va_count_scale;
+    for (int32_t t = 0; t < nt; ++t) {
+      double wy_other = 0.0;
+      for (int gi = 0; gi < inner_nfold; ++gi) {
+        if (gi != fi) wy_other += if_wy[static_cast<size_t>(gi) * static_cast<size_t>(nt) + static_cast<size_t>(t)];
+      }
+      // Label-independent fallback when an inner complement has zero positive weight (prevents self-leakage).
+      inner_prior[static_cast<size_t>(fi) * static_cast<size_t>(nt) + static_cast<size_t>(t)] =
+          (w_other > 0.0) ? (wy_other / w_other) : fallback_prior;
+    }
+  }
+
+  const int nthreads = EffectiveCTRThreads(num_threads);
+  if (copy_orig != 0) {
+    OMP_INIT_EX();
+    #pragma omp parallel for num_threads(nthreads) schedule(static)
+    for (int64_t r = 0; r < nrow; ++r) {
+      OMP_LOOP_EX_BEGIN();
+      const size_t base = static_cast<size_t>(r) * static_cast<size_t>(out_width);
+      for (int32_t c = 0; c < n_raw; ++c) {
+        WriteOutputScalar(out_ctr, out_dtype, base + static_cast<size_t>(c),
+                          ReadInputScalar(data, data_type, nrow, ncol, is_row_major, r, c));
+      }
+      OMP_LOOP_EX_END();
+    }
+    OMP_THROW_EX();
+  }
+
+  auto compute_row_spec_key = [&](int32_t s, int64_t r) -> uint64_t {
+    if (!schema_pool.rsfc_spec_offsets.empty()) {
+      const int64_t lo = schema_pool.rsfc_spec_offsets[static_cast<size_t>(s)];
+      const int64_t hi = schema_pool.rsfc_spec_offsets[static_cast<size_t>(s + 1)];
+      if (hi > lo) {
+        uint64_t h = EmbeddedCatCTRPool::RSFCInitHash(hi - lo);
+        for (int64_t p = lo; p < hi; ++p) {
+          const int32_t c = schema_pool.rsfc_spec_cols[static_cast<size_t>(p)];
+          const double v = ReadInputScalar(data, data_type, nrow, ncol, is_row_major, r, c);
+          h = EmbeddedCatCTRPool::MixRSFC(h, schema_pool.EncodeRSFCColCode(c, v));
+        }
+        return h;
+      }
+    }
+    const int32_t c0 = schema_pool.spec_col0[static_cast<size_t>(s)];
+    const int32_t c1 = schema_pool.spec_col1[static_cast<size_t>(s)];
+    const uint32_t k0 =
+        EmbeddedCatCTRPool::EncodeCatCode(ReadInputScalar(data, data_type, nrow, ncol, is_row_major, r, c0));
+    const uint32_t k1 =
+        (c1 >= 0) ? EmbeddedCatCTRPool::EncodeCatCode(ReadInputScalar(data, data_type, nrow, ncol, is_row_major, r, c1))
+                  : 0u;
+    return EmbeddedCatCTRPool::PackKey(k0, k1, c1 >= 0);
+  };
+
+  const size_t per_thread_bytes =
+      static_cast<size_t>(n_tr) * (sizeof(KeyRow) + sizeof(uint64_t) + sizeof(double) * static_cast<size_t>(nt + 1));
+  constexpr size_t kMaxWorkspaceBytes = size_t(512) << 20;
+  const int mem_threads =
+      (per_thread_bytes > 0) ? std::max(1, static_cast<int>(kMaxWorkspaceBytes / per_thread_bytes)) : nthreads;
+  const int s_threads = std::min<int>(std::min<int>(nthreads, num_specs), mem_threads);
+  OMP_INIT_EX();
+  #pragma omp parallel for num_threads(s_threads) schedule(dynamic, 1)
+  for (int32_t s = 0; s < num_specs; ++s) {
+    OMP_LOOP_EX_BEGIN();
+    std::vector<KeyRow> kr(static_cast<size_t>(n_tr));
+    for (int64_t i = 0; i < n_tr; ++i) {
+      const int64_t r = tr_rows[static_cast<size_t>(i)];
+      kr[static_cast<size_t>(i)] = KeyRow{compute_row_spec_key(s, r), r};
+    }
+    std::sort(kr.begin(), kr.end(), [](const KeyRow& a, const KeyRow& b) {
+      return (a.key != b.key) ? (a.key < b.key) : (a.row < b.row);
+    });
+
+    const int64_t col_base =
+        static_cast<int64_t>(ctr_off) + static_cast<int64_t>(s) * static_cast<int64_t>(feats_per_spec);
+
+    std::vector<uint64_t> ukeys;
+    std::vector<double> ucnt;
+    std::vector<double> usum;
+    ukeys.reserve(static_cast<size_t>(n_tr));
+    ucnt.reserve(static_cast<size_t>(n_tr));
+    usum.reserve(static_cast<size_t>(n_tr) * static_cast<size_t>(nt));
+
+    std::vector<double> tot_s(static_cast<size_t>(nt), 0.0);
+    std::vector<double> f_cnt(static_cast<size_t>(inner_nfold), 0.0);
+    std::vector<double> f_sum(static_cast<size_t>(inner_nfold) * static_cast<size_t>(nt), 0.0);
+
+    for (int64_t i = 0; i < n_tr;) {
+      const uint64_t key = kr[static_cast<size_t>(i)].key;
+      int64_t j = i;
+      double tot_c = 0.0;
+      std::fill(tot_s.begin(), tot_s.end(), 0.0);
+      std::fill(f_cnt.begin(), f_cnt.end(), 0.0);
+      std::fill(f_sum.begin(), f_sum.end(), 0.0);
+
+      while (j < n_tr && kr[static_cast<size_t>(j)].key == key) {
+        const int64_t r = kr[static_cast<size_t>(j)].row;
+        const int fi = static_cast<int>(inner_fold_of_row[static_cast<size_t>(r)]);
+        const double wi = (sample_weight != nullptr) ? sample_weight[r] : 1.0;
+        tot_c += wi;
+        f_cnt[static_cast<size_t>(fi)] += wi;
+        if (is_multiclass) {
+          const int32_t c = y_cls[static_cast<size_t>(r)];
+          tot_s[static_cast<size_t>(c)] += wi;
+          f_sum[static_cast<size_t>(fi) * static_cast<size_t>(nt) + static_cast<size_t>(c)] += wi;
+        } else {
+          const double wy = wi * y[r];
+          tot_s[0] += wy;
+          f_sum[static_cast<size_t>(fi) * static_cast<size_t>(nt)] += wy;
+        }
+        ++j;
+      }
+
+      ukeys.push_back(key);
+      ucnt.push_back(tot_c);
+      for (int32_t t = 0; t < nt; ++t) usum.push_back(tot_s[static_cast<size_t>(t)]);
+
+      // Emit leak-free inner-fold OOF CTRs for every training row in this key group.
+      // Sum complementary inner folds directly (zero subtraction cancellation even at 1e18!).
+      for (int64_t q = i; q < j; ++q) {
+        const int64_t r = kr[static_cast<size_t>(q)].row;
+        const int fi = static_cast<int>(inner_fold_of_row[static_cast<size_t>(r)]);
+        double c_other = 0.0;
+        for (int gi = 0; gi < inner_nfold; ++gi) {
+          if (gi != fi) c_other += f_cnt[static_cast<size_t>(gi)];
+        }
+        const size_t row_off = static_cast<size_t>(r) * static_cast<size_t>(out_width) + static_cast<size_t>(col_base);
+        WriteOutputScalar(out_ctr, out_dtype, row_off,
+                          std::log1p(c_other * inner_count_scale[static_cast<size_t>(fi)]));
+        size_t pos = 1;
+        for (int32_t t = 0; t < nt; ++t) {
+          double s_other = 0.0;
+          for (int gi = 0; gi < inner_nfold; ++gi) {
+            if (gi != fi) s_other += f_sum[static_cast<size_t>(gi) * static_cast<size_t>(nt) + static_cast<size_t>(t)];
+          }
+          const double pr_t = inner_prior[static_cast<size_t>(fi) * static_cast<size_t>(nt) + static_cast<size_t>(t)];
+          for (int32_t p = 0; p < num_priors; ++p) {
+            const double prior_p = schema_pool.priors[static_cast<size_t>(p)];
+            const double ctr_val = EmbeddedCatCTRPool::ComputeSmoothedCTR(s_other, c_other, prior_p, pr_t);
+            WriteOutputScalar(out_ctr, out_dtype, row_off + pos, ctr_val);
+            ++pos;
+          }
+        }
+      }
+      i = j;
+    }
+
+    // Emit full outer-training CTRs for every validation row in target_fold.
+    for (int64_t r : va_rows) {
+      const uint64_t key = compute_row_spec_key(s, r);
+      const auto it = std::lower_bound(ukeys.begin(), ukeys.end(), key);
+      const bool found = (it != ukeys.end() && *it == key);
+      const size_t uid = found ? static_cast<size_t>(it - ukeys.begin()) : 0u;
+      const double c_tr = found ? ucnt[uid] : 0.0;
+      const size_t row_off = static_cast<size_t>(r) * static_cast<size_t>(out_width) + static_cast<size_t>(col_base);
+      WriteOutputScalar(out_ctr, out_dtype, row_off, std::log1p(c_tr * va_count_scale));
+      size_t pos = 1;
+      for (int32_t t = 0; t < nt; ++t) {
+        const double s_tr = found ? usum[uid * static_cast<size_t>(nt) + static_cast<size_t>(t)] : 0.0;
+        const double pr_t = tr_priors[static_cast<size_t>(t)];
+        for (int32_t p = 0; p < num_priors; ++p) {
+          const double prior_p = schema_pool.priors[static_cast<size_t>(p)];
+          const double ctr_val = EmbeddedCatCTRPool::ComputeSmoothedCTR(s_tr, c_tr, prior_p, pr_t);
+          WriteOutputScalar(out_ctr, out_dtype, row_off + pos, ctr_val);
+          ++pos;
+        }
+      }
+    }
+    OMP_LOOP_EX_END();
+  }
+  OMP_THROW_EX();
+}
+
 }  // namespace Falcata

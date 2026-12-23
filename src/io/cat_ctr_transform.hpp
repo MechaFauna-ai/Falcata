@@ -140,6 +140,32 @@ void TransformCatCTRPoolCPU(const EmbeddedCatCTRPool& pool,
                             void* out,
                             int num_threads);
 
+/*!
+ * \brief Compute strictly nested fold-clean CatCTR features for a single outer CV fold
+ *        ``target_fold`` using the exact fixed spec schema and priors of ``schema_pool``.
+ *
+ * Rows with ``outer_fold_ids[r] != target_fold`` receive inner ``inner_nfold``-fold OOF CTR
+ * values computed exclusively from outer training rows; rows with ``outer_fold_ids[r] == target_fold``
+ * receive full outer-training CTR values. Labels on ``target_fold`` are never read.
+ */
+void FitNestedCatCTRFold(const EmbeddedCatCTRPool& schema_pool,
+                         const void* data,
+                         int data_type,
+                         int64_t nrow,
+                         int32_t ncol,
+                         int is_row_major,
+                         const double* y,
+                         const double* sample_weight,
+                         const uint8_t* outer_fold_ids,
+                         int target_fold,
+                         int inner_nfold,
+                         uint64_t seed,
+                         int num_threads,
+                         int out_dtype,
+                         int copy_orig,
+                         void* out_ctr,
+                         int64_t out_ctr_len);
+
 }  // namespace Falcata
 
 #endif  // FALCATA_SRC_IO_CAT_CTR_TRANSFORM_HPP_
