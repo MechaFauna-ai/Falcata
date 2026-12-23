@@ -184,7 +184,10 @@ def test_fast_preset_auto_nfold_small_n_boundaries():
     assert _auto_nfold_native("fast", 39, 0) == 5
     assert _auto_nfold_native("fast", 40, 0) == 8
     assert _auto_nfold_native("fast", 1500, 0) == 8
-    assert _auto_nfold_native("fast", 3000, 8) == 8
+    assert _auto_nfold_native("fast", 3000, 0) == 8
+    assert _auto_nfold_native("fast", 3001, 0) == 5
+    # Classification on preset="fast" stays at 5-fold (clamped by min_class_count) to avoid tiny-fold noise.
+    assert _auto_nfold_native("fast", 3000, 8) == 5
     assert _auto_nfold_native("fast", 3001, 8) == 5
     assert _auto_nfold_native("fast", 1500, 7) == 5
     assert _auto_nfold_native("fast", 1500, 4) == 4
@@ -221,7 +224,7 @@ def test_fast_preset_raw_space_single_booster_and_auto_freq_encoding(device, tas
         seed=7,
     ).fit(df.iloc[:320], y[:320])
 
-    assert de.nfold_ == 8
+    assert de.nfold_ == (8 if task == "regression" else 5)
     assert de.feature_pool_ is not None
     assert de.feature_pool_.num_freq_ == 1
     bst = de.to_booster()

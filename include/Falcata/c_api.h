@@ -3487,10 +3487,11 @@ FALCATA_C_EXPORT int FLC_EnsembleAutoMaxBin(int64_t n_rows, int n_features, int 
  * \brief Resolve ``nfold="auto"`` for a diverse ensemble given preset, row count, and rarest class count.
  *
  * Requires ``n_rows >= 2`` and ``0 <= min_class_count <= n_rows`` (use ``0`` for regression).
- * Uses 8-fold CV for ``standard``/``automl``/``max``/``tabarena`` presets when ``40 <= n_rows <= 250000`` and
- * for ``fast`` when ``40 <= n_rows <= 3000`` (provided ``min_class_count == 0 || min_class_count >= 8``), and
- * 5-fold CV otherwise, clamped to ``min(target, n_rows)`` and ``max(2, min(target, min_class_count))`` when
- * ``min_class_count > 0``.
+ * Uses 8-fold CV for ``standard``/``automl``/``max``/``tabarena`` presets when ``40 <= n_rows <= 250000``
+ * and ``min_class_count == 0 || min_class_count >= 250`` (requiring at least ~31 minority samples per
+ * validation fold on classification tasks), and for ``fast`` regression (``min_class_count == 0``) when
+ * ``40 <= n_rows <= 3000``; otherwise uses 5-fold CV, clamped to ``min(target, n_rows)`` and
+ * ``max(2, min(target, min_class_count))`` when ``min_class_count > 0``.
  */
 FALCATA_C_EXPORT int FLC_EnsembleAutoNFold(const char* preset,
                                            int64_t n_rows,
@@ -3628,6 +3629,39 @@ FALCATA_C_EXPORT int FLC_EnsembleSparsePrunedFamilies(const char* task,
                                                       int64_t buffer_len,
                                                       int64_t* out_len,
                                                       char* out_str);
+
+/*!
+ * \brief Return native C++ JSON catalog of interaction-masked (raw + CTR + group-by) GBDT families.
+ *
+ * Allows ``DiverseEnsemble`` to train clean raw-feature regularized families on the exact same
+ * shared ``Dataset`` whenever ``FeaturePool`` generates synthetic pairwise interactions, letting
+ * the OOF selector prune synthetic interactions cleanly when they overfit small or noisy tables.
+ * Callers enforcing ``"mask_interactions":true`` should zero feature-mask positions
+ * ``[n_after_ctr, n_after_ctr + num_interactions)`` while keeping raw, CatCTR, group-by,
+ * frequency, row-stats, and SVD columns enabled.
+ *
+ * \param task Task name (``"binary"``, ``"regression"``, or ``"multiclass"``).
+ * \param preset Preset name (``"fast"``, ``"standard"``, ``"automl"``, ``"max"``, or ``"tabarena"``).
+ * \param n_rows Training row count (0 disables small-N scaling).
+ * \param nfold Cross-validation fold count.
+ * \param min_class_count Minority class sample count (0 for regression).
+ * \param default_num_boost_round Default boosting round budget.
+ * \param default_early_stopping_rounds Default early-stopping patience.
+ * \param buffer_len Output buffer capacity in bytes (0 to query required length).
+ * \param[out] out_len Required byte length including trailing NUL terminator.
+ * \param[out] out_str Output UTF-8 JSON buffer (nullable when querying length).
+ * \return 0 when succeed, -1 when failure happens.
+ */
+FALCATA_C_EXPORT int FLC_EnsembleNoInteractionFamilies(const char* task,
+                                                       const char* preset,
+                                                       int64_t n_rows,
+                                                       int nfold,
+                                                       int64_t min_class_count,
+                                                       int default_num_boost_round,
+                                                       int default_early_stopping_rounds,
+                                                       int64_t buffer_len,
+                                                       int64_t* out_len,
+                                                       char* out_str);
 
 /*!
  * \brief Profile a continuous regression target for skewness, scale, and non-negativity.

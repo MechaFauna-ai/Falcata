@@ -42,14 +42,16 @@ def test_native_auto_max_bin_policy():
 def test_native_auto_nfold_policy():
     assert _auto_nfold_native("fast", 39, 0) == 5
     assert _auto_nfold_native("fast", 40, 0) == 8
-    assert _auto_nfold_native("fast", 3000, 8) == 8
+    assert _auto_nfold_native("fast", 3000, 0) == 8
+    assert _auto_nfold_native("fast", 3000, 8) == 5
     assert _auto_nfold_native("fast", 3001, 8) == 5
     assert _auto_nfold_native("fast", 5000, 0) == 5
     assert _auto_nfold_native("standard", 39, 0) == 5
     assert _auto_nfold_native("standard", 40, 0) == 8
-    assert _auto_nfold_native("standard", 250000, 8) == 8
-    assert _auto_nfold_native("standard", 250001, 8) == 5
-    assert _auto_nfold_native("automl", 5000, 20) == 8
+    assert _auto_nfold_native("standard", 250000, 250) == 8
+    assert _auto_nfold_native("standard", 250001, 250) == 5
+    assert _auto_nfold_native("standard", 5000, 249) == 5
+    assert _auto_nfold_native("automl", 5000, 250) == 8
     assert _auto_nfold_native("standard", 5000, 7) == 5
     assert _auto_nfold_native("standard", 5000, 3) == 3
     assert _auto_nfold_native("standard", 5000, 1) == 2

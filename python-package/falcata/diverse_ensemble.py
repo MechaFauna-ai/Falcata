@@ -92,6 +92,10 @@ class ModelSpec:
         Mask out constant/trivial and ultra-sparse features (missing rate >=
         ``sparse_missing_threshold``) for this family only via native C++
         ``FLC_EnsembleSparseFeatureMask``.
+    mask_interactions : bool
+        Mask out synthetic pairwise ``FeaturePool`` interaction columns (retaining
+        raw features, ``CatCTRPool``, group-by aggregations, frequency encodings,
+        row summaries, and sparse SVD) on the shared ``Dataset`` for this family only.
     """
 
     name: str
@@ -104,6 +108,7 @@ class ModelSpec:
     target_transform: Optional[str] = None
     sparse_pruned: bool = False
     archetype: Optional[int] = None
+    mask_interactions: bool = False
 
     def __post_init__(self) -> None:
         if self.rows is not None and not isinstance(self.rows, (BalancedRUS, BalancedROS, Subsample, Bootstrap)):
@@ -485,6 +490,8 @@ def _spec_archetype_id(sp: "ModelSpec", base_params: Dict[str, Any]) -> int:
         aid = 6
     elif sp.sparse_pruned:
         aid = 7
+    elif sp.mask_interactions:
+        aid = 10
     elif sp.name.startswith("gbdt_imb_"):
         aid = 9
     elif str(merged.get("tree_growth", "leaf_wise")).strip().lower() == "oblivious":
@@ -523,6 +530,7 @@ def _specs_from_native_json(raw_json: str) -> List[ModelSpec]:
                 tomek=bool(fam["tomek"]),
                 target_transform=fam.get("target_transform") or None,
                 sparse_pruned=bool(fam.get("sparse_pruned", False)),
+                mask_interactions=bool(fam.get("mask_interactions", False)),
                 archetype=(int(fam["archetype"]) if "archetype" in fam else None),
             )
         )
@@ -1058,6 +1066,50 @@ def _sparse_pruned_specs_native(
             _c_str(task),
             _c_str(preset),
             ctypes.c_int(1 if include_imbalanced else 0),
+            _checked_c_int64(n_rows, "n_rows"),
+            _checked_c_int(nfold, "nfold"),
+            _checked_c_int64(min_class_count, "min_class_count"),
+            _checked_c_int(num_boost_round, "num_boost_round"),
+            _checked_c_int(early_stopping_rounds, "early_stopping_rounds"),
+            ctypes.c_int64(out_len.value),
+            ctypes.byref(out_len),
+            buf,
+        )
+    )
+    return _specs_from_native_json(buf.value.decode("utf-8"))
+
+
+def _no_interaction_specs_native(
+    task: str,
+    preset: str,
+    *,
+    n_rows: int = 0,
+    nfold: int = 5,
+    min_class_count: int = 0,
+    num_boost_round: int = 500,
+    early_stopping_rounds: int = 50,
+) -> List[ModelSpec]:
+    """Query native C++ ``FLC_EnsembleNoInteractionFamilies`` for interaction-masked specs."""
+    out_len = ctypes.c_int64(0)
+    _safe_call(
+        _LIB.FLC_EnsembleNoInteractionFamilies(
+            _c_str(task),
+            _c_str(preset),
+            _checked_c_int64(n_rows, "n_rows"),
+            _checked_c_int(nfold, "nfold"),
+            _checked_c_int64(min_class_count, "min_class_count"),
+            _checked_c_int(num_boost_round, "num_boost_round"),
+            _checked_c_int(early_stopping_rounds, "early_stopping_rounds"),
+            ctypes.c_int64(0),
+            ctypes.byref(out_len),
+            None,
+        )
+    )
+    buf = ctypes.create_string_buffer(int(out_len.value))
+    _safe_call(
+        _LIB.FLC_EnsembleNoInteractionFamilies(
+            _c_str(task),
+            _c_str(preset),
             _checked_c_int64(n_rows, "n_rows"),
             _checked_c_int(nfold, "nfold"),
             _checked_c_int64(min_class_count, "min_class_count"),
@@ -2568,6 +2620,34 @@ class DiverseEnsemble:
             return np.ascontiguousarray(np.hstack([X_arr, z_mat]), dtype=out_dtype)
         return self.oblique_pool_.transform(X_arr, dtype=out_dtype)
 
+    def _apply_interaction_masks(
+        self,
+        spec_feature_masks: Optional[Dict[int, np.ndarray]],
+        n_total_feats: int,
+        n_fp_inter: int,
+        spec_indices: Sequence[int],
+    ) -> Optional[Dict[int, np.ndarray]]:
+        """Zero out synthetic FeaturePool pairwise interaction columns for ``mask_interactions=True`` specs."""
+        if n_fp_inter <= 0 or self._n_after_ctr_features is None:
+            return spec_feature_masks
+        ctr_start = int(self._n_after_ctr_features)
+        inter_end = min(n_total_feats, ctr_start + n_fp_inter)
+        if ctr_start >= inter_end:
+            return spec_feature_masks
+        ones_all = np.ones(n_total_feats, dtype=np.uint8)
+        out_masks: Dict[int, np.ndarray] = (
+            dict(spec_feature_masks)
+            if spec_feature_masks is not None
+            else dict.fromkeys(range(len(self.specs_)), ones_all)
+        )
+        for i in spec_indices:
+            if self.specs_[i].mask_interactions:
+                base_m = np.array(out_masks.get(i, ones_all), dtype=np.uint8, copy=True)
+                base_m[ctr_start:inter_end] = 0
+                if int(base_m.sum()) > 0:
+                    out_masks[i] = np.ascontiguousarray(base_m, dtype=np.uint8)
+        return out_masks
+
     def _tomek_keep_mask(
         self, X: Any, y_arr: np.ndarray, fold_ids: np.ndarray
     ) -> Tuple[Optional[np.ndarray], Optional[np.ndarray]]:
@@ -3838,6 +3918,30 @@ class DiverseEnsemble:
                 if any(sp.sparse_pruned for sp in self.specs_) and n_pruned > 0:
                     self.sparse_pruning_applied_ = True
 
+            # When FeaturePool generated synthetic pairwise interactions, append lightweight
+            # interaction-masked families on the exact same shared Dataset so the OOF selector
+            # can cleanly drop noisy pairwise interactions while keeping raw + CTR + group-by features.
+            n_fp_inter = int(self.feature_pool_.num_interactions_) if self.feature_pool_ is not None else 0
+            if self.specs_input is None and n_fp_inter > 0 and self._n_after_ctr_features is not None and raw_indices:
+                eff_nfold_ni = self.nfold_ if self.nfold_ >= 2 else 5
+                no_fi_specs = _no_interaction_specs_native(
+                    self.task,
+                    self.preset,
+                    n_rows=n_rows if self.small_n_scaling else 0,
+                    nfold=eff_nfold_ni,
+                    min_class_count=min_cls_n,
+                    num_boost_round=self.num_boost_round,
+                    early_stopping_rounds=self.early_stopping_rounds,
+                )
+                if "min_sum_hessian_in_leaf" in base_params:
+                    for sp_ni in no_fi_specs:
+                        sp_ni.params.pop("min_sum_hessian_in_leaf", None)
+                for sp_ni in no_fi_specs:
+                    new_idx = len(self.specs_)
+                    self.specs_.append(sp_ni)
+                    raw_indices.append(new_idx)
+                    non_linear_indices.append(new_idx)
+
             if self.oblique_pool_ is not None and raw_indices:
                 n_total_feats = ds_unified.num_feature()
                 n_na_feats = (1 + self.na_summary_blocks_) if self.na_summary_blocks_ > 0 else 0
@@ -3868,6 +3972,15 @@ class DiverseEnsemble:
                     if sp.sparse_pruned:
                         base_m = spec_feature_masks.get(i, ones_all)
                         spec_feature_masks[i] = np.ascontiguousarray(base_m & sparse_mask, dtype=np.uint8)
+
+            if (
+                n_fp_inter > 0
+                and self._n_after_ctr_features is not None
+                and any(sp.mask_interactions for sp in self.specs_)
+            ):
+                spec_feature_masks = self._apply_interaction_masks(
+                    spec_feature_masks, ds_unified.num_feature(), n_fp_inter, range(len(self.specs_))
+                )
 
         # Optional Stage-1 GPU batched successive-halving screening wave (preset="max"/"tabarena" or opt-in).
         has_fold_oof_encoder = self.cat_ctr_applied_ or (
@@ -4362,6 +4475,18 @@ class DiverseEnsemble:
                             log_spec_masks[i] = np.ascontiguousarray(
                                 log_spec_masks.get(i, ones_l) & log_sparse_mask, dtype=np.uint8
                             )
+            if (
+                self.feature_pool_ is not None
+                and int(self.feature_pool_.num_interactions_) > 0
+                and self._n_after_ctr_features is not None
+                and any(self.specs_[i].mask_interactions for i in log1p_indices)
+            ):
+                log_spec_masks = self._apply_interaction_masks(
+                    log_spec_masks,
+                    ds_log.num_feature(),
+                    int(self.feature_pool_.num_interactions_),
+                    log1p_indices,
+                )
             log_base_params = dict(base_params)
             log_base_params["objective"] = "regression"
             log_base_params.pop("reg_sqrt", None)

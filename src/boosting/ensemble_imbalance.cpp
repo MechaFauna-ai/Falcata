@@ -91,6 +91,7 @@ struct Family {
   int early_stopping_rounds;  // -1: ensemble default
   const char* target_transform = "";
   bool sparse_pruned = false;
+  bool mask_interactions = false;
 };
 
 std::vector<Param> Concat(std::vector<Param> a, const std::vector<Param>& b) {
@@ -975,6 +976,7 @@ int FamilyArchetypeId(const Family& fam) {
   if (is_asl) return 8;
   if (is_imb) return 6;
   if (fam.sparse_pruned) return 7;
+  if (fam.mask_interactions) return 10;
   if (fam.name != nullptr && std::strncmp(fam.name, "gbdt_imb_", 9) == 0) return 9;
   if (is_oblivious) return 2;
   if (is_dart) return 3;
@@ -1010,6 +1012,9 @@ std::string SerializeFamiliesJSON(const std::vector<Family>& fams) {
     }
     if (fam.sparse_pruned) {
       os << ",\"sparse_pruned\":true";
+    }
+    if (fam.mask_interactions) {
+      os << ",\"mask_interactions\":true";
     }
     os << "}";
   }
@@ -1099,11 +1104,15 @@ int ComputeEnsembleAutoNFold(const std::string& preset, int64_t n_rows, int64_t 
                min_class_count, n_rows);
   }
   int target = 5;
-  const bool class_ok = (min_class_count == 0 || min_class_count >= 8);
+  // Require >= 250 minority samples (~31 per validation fold) before expanding classification CV
+  // from 5-fold to 8-fold so rare-positive early stopping and ranking selectors stay low-variance.
+  const bool class_ok_8fold = (min_class_count == 0 || min_class_count >= 250);
   if ((preset == "standard" || preset == "automl" || IsMaxPreset(preset)) && n_rows >= 40 && n_rows <= 250000 &&
-      class_ok) {
+      class_ok_8fold) {
     target = 8;
-  } else if (preset == "fast" && n_rows >= 40 && n_rows <= 3000 && class_ok) {
+  } else if (preset == "fast" && min_class_count == 0 && n_rows >= 40 && n_rows <= 3000) {
+    // Small-N regression gains strongly from 8-fold CV without tiny-minority fold noise;
+    // classification on preset="fast" stays at 5-fold for lower variance and faster training.
     target = 8;
   }
   if (min_class_count > 0 && min_class_count < target) {
@@ -1653,6 +1662,61 @@ std::string SparsePrunedFamiliesJSON(const std::string& task,
     }
   }
   // Scale min_data_in_leaf on small-N tables without appending a duplicate gbdt_small_n_fine family.
+  if (n_rows > 0 && nfold >= 2) {
+    const size_t n_before = f.size();
+    ApplySmallNScaling(&f, n_rows, nfold, min_class_count, default_num_boost_round, default_early_stopping_rounds);
+    if (f.size() > n_before) {
+      f.resize(n_before);
+    }
+  }
+  return SerializeFamiliesJSON(f);
+}
+
+std::string NoInteractionFamiliesJSON(const std::string& task,
+                                      const std::string& preset,
+                                      int64_t n_rows,
+                                      int nfold,
+                                      int64_t min_class_count,
+                                      int default_num_boost_round,
+                                      int default_early_stopping_rounds) {
+  if (task != "binary" && task != "regression" && task != "multiclass") {
+    Log::Fatal("NoInteractionFamiliesJSON: unknown task '%s' (expected binary, regression or multiclass)",
+               task.c_str());
+  }
+  if (!IsValidPreset(preset)) {
+    Log::Fatal("NoInteractionFamiliesJSON: unknown preset '%s' (expected fast, standard, automl, max or tabarena)",
+               preset.c_str());
+  }
+  if (n_rows < 0) {
+    Log::Fatal("NoInteractionFamiliesJSON: n_rows must be >= 0, got %" PRId64, n_rows);
+  }
+  if (nfold < 0) {
+    Log::Fatal("NoInteractionFamiliesJSON: nfold must be >= 0, got %d", nfold);
+  }
+  if (min_class_count < 0 || (n_rows > 0 && min_class_count > n_rows)) {
+    Log::Fatal("NoInteractionFamiliesJSON: min_class_count must be in [0, n_rows], got %" PRId64, min_class_count);
+  }
+  if (default_num_boost_round <= 0) {
+    Log::Fatal("NoInteractionFamiliesJSON: default_num_boost_round must be > 0, got %d", default_num_boost_round);
+  }
+  const bool is_reg = (task == "regression");
+  const bool is_fast = (preset == "fast");
+  const bool expand = (default_num_boost_round == 500 && default_early_stopping_rounds > 0);
+  const int rounds = expand ? (is_reg ? (is_fast ? 1000 : 2500) : 1000) : -1;
+  const int es = (expand && is_reg && !is_fast && default_early_stopping_rounds == 50) ? 70 : -1;
+  const auto all = RowMultPolicy::kAll;
+  std::vector<Family> f;
+  f.push_back({"gbdt_no_fi_reg",
+               {Str("boosting", "gbdt"), Int("max_depth", 5), Int("num_leaves", 31), Num("learning_rate", 0.04),
+                Int("min_data_in_leaf", 25), Num("min_sum_hessian_in_leaf", 1e-4), Num("feature_fraction", 0.75),
+                Num("lambda_l1", 0.2), Num("lambda_l2", 3.0), Num("bagging_fraction", 0.85), Int("bagging_freq", 1)},
+               all, 1.0, false, false, rounds, es, "", false, true});
+  f.push_back({"et_gbdt_no_fi",
+               {Str("boosting", "gbdt"), Bool("extra_trees", true), Int("max_depth", 6), Int("num_leaves", 63),
+                Num("learning_rate", 0.04), Int("min_data_in_leaf", 20), Num("min_sum_hessian_in_leaf", 1e-4),
+                Num("feature_fraction", 0.75), Num("lambda_l2", 3.0), Num("bagging_fraction", 0.85),
+                Int("bagging_freq", 1)},
+               all, 1.0, false, false, rounds, es, "", false, true});
   if (n_rows > 0 && nfold >= 2) {
     const size_t n_before = f.size();
     ApplySmallNScaling(&f, n_rows, nfold, min_class_count, default_num_boost_round, default_early_stopping_rounds);

@@ -48,6 +48,7 @@
 %ignore FLC_EnsembleRepeatedFoldIds;
 %ignore FLC_EnsembleSparseFeatureMask;
 %ignore FLC_EnsembleSparsePrunedFamilies;
+%ignore FLC_EnsembleNoInteractionFamilies;
 %ignore FLC_BuildTimeSeriesSplits;
 %ignore FLC_BoosterGetTreesToDataFrameVectorSizes;
 %ignore FLC_BoosterTreesToDataFrameVector;

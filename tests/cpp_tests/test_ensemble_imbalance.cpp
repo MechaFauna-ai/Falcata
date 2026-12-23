@@ -368,4 +368,26 @@ TEST(EnsembleImbalance, SelectorAwareASLGatingCAPI) {
   }
 }
 
+TEST(EnsembleImbalance, NoInteractionFamiliesAndAutoNFoldBoundaries) {
+  int64_t len = 0;
+  ASSERT_EQ(FLC_EnsembleNoInteractionFamilies("binary", "fast", 1500, 5, 200, 500, 50, 0, &len, nullptr), 0);
+  ASSERT_GT(len, 2);
+  std::string buf(static_cast<size_t>(len), '\0');
+  ASSERT_EQ(FLC_EnsembleNoInteractionFamilies("binary", "fast", 1500, 5, 200, 500, 50, len, &len, &buf[0]), 0);
+  EXPECT_NE(buf.find("\"gbdt_no_fi_reg\""), std::string::npos);
+  EXPECT_NE(buf.find("\"et_gbdt_no_fi\""), std::string::npos);
+  EXPECT_NE(buf.find("\"mask_interactions\":true"), std::string::npos);
+  EXPECT_NE(buf.find("\"archetype\":10"), std::string::npos);
+
+  int nf = 0;
+  ASSERT_EQ(FLC_EnsembleAutoNFold("fast", 1500, 0, &nf), 0);
+  EXPECT_EQ(nf, 8);  // regression small-N fast stays 8-fold
+  ASSERT_EQ(FLC_EnsembleAutoNFold("fast", 1500, 200, &nf), 0);
+  EXPECT_EQ(nf, 5);  // classification fast stays 5-fold
+  ASSERT_EQ(FLC_EnsembleAutoNFold("standard", 1500, 249, &nf), 0);
+  EXPECT_EQ(nf, 5);  // rare minority (< 250) stays 5-fold
+  ASSERT_EQ(FLC_EnsembleAutoNFold("standard", 1500, 250, &nf), 0);
+  EXPECT_EQ(nf, 8);  // >= 250 minority uses 8-fold
+}
+
 }  // namespace
