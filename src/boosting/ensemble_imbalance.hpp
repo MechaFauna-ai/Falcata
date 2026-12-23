@@ -522,6 +522,19 @@ std::string SparseObliqueFamiliesJSON(const std::string& task,
                                       int default_early_stopping_rounds,
                                       bool force);
 
+/*!
+ * \brief Native C++ JSON catalog of TabM-mini neural tabular zoo configs.
+ */
+std::string NeuralEnsembleConfigsJSON(const std::string& task,
+                                      const std::string& preset,
+                                      int64_t n_rows,
+                                      int n_num,
+                                      int n_cat,
+                                      bool is_cuda,
+                                      int default_k_members,
+                                      int default_hidden_dim,
+                                      int default_max_epochs);
+
 /*! \brief Skewness & positivity profile of a continuous regression target. */
 struct RegressionTargetProfile {
   double y_min = 0.0;

@@ -1870,6 +1870,81 @@ std::string SparseObliqueFamiliesJSON(const std::string& task,
   return SerializeFamiliesJSON(f);
 }
 
+std::string NeuralEnsembleConfigsJSON(const std::string& task,
+                                      const std::string& preset,
+                                      int64_t n_rows,
+                                      int n_num,
+                                      int n_cat,
+                                      bool is_cuda,
+                                      int default_k_members,
+                                      int default_hidden_dim,
+                                      int default_max_epochs) {
+  if (task != "binary" && task != "regression" && task != "multiclass") {
+    Log::Fatal("NeuralEnsembleConfigsJSON: unknown task '%s' (expected binary, regression or multiclass)",
+               task.c_str());
+  }
+  if (!IsValidPreset(preset)) {
+    Log::Fatal("NeuralEnsembleConfigsJSON: unknown preset '%s' (expected fast, standard, automl, max or tabarena)",
+               preset.c_str());
+  }
+  if (n_rows < 0 || n_num < 0 || n_cat < 0) {
+    Log::Fatal("NeuralEnsembleConfigsJSON: invalid shape (n_rows=%" PRId64 ", n_num=%d, n_cat=%d)",
+               n_rows, n_num, n_cat);
+  }
+  if (default_k_members < 1 || default_k_members > 16) {
+    Log::Fatal("NeuralEnsembleConfigsJSON: default_k_members must lie in [1, 16], got %d", default_k_members);
+  }
+  if (default_hidden_dim != 0 && (default_hidden_dim < 16 || default_hidden_dim > 512)) {
+    Log::Fatal("NeuralEnsembleConfigsJSON: default_hidden_dim must be 0 or in [16, 512], got %d", default_hidden_dim);
+  }
+  if (default_max_epochs < 1 || default_max_epochs > 1000) {
+    Log::Fatal("NeuralEnsembleConfigsJSON: default_max_epochs must lie in [1, 1000], got %d", default_max_epochs);
+  }
+
+  struct NeuralCfg {
+    const char* name;
+    int k_members;
+    int hidden_dim;
+    int max_epochs;
+    int patience;
+    double learning_rate;
+    double weight_decay;
+    double dropout;
+  };
+  std::vector<NeuralCfg> cfgs;
+  cfgs.push_back({"tabm_neural", default_k_members, default_hidden_dim, default_max_epochs, 16, 2e-3, 1e-3, 0.10});
+
+  const bool user_overrode = (default_k_members != 8 || default_hidden_dim != 0 || default_max_epochs != 120);
+  const int64_t n_total_cols = static_cast<int64_t>(n_num) + static_cast<int64_t>(n_cat);
+  if (IsMaxPreset(preset) && !user_overrode) {
+    if (is_cuda || n_rows <= 2000) {
+      const int reg_hidden = (n_rows < 1500) ? 128 : 160;
+      const int reg_epochs = (n_rows <= 40000) ? 140 : 100;
+      cfgs.push_back({"tabm_regularized", 16, reg_hidden, reg_epochs, 20, 1.5e-3, 3e-3, 0.28});
+    }
+    const bool allow_wide = is_cuda && ((task == "regression" && n_rows <= 50000 && n_total_cols <= 250) ||
+                                        (task != "regression" && n_rows <= 25000 && n_total_cols <= 120));
+    if (allow_wide) {
+      const bool is_reg = (task == "regression");
+      cfgs.push_back({"tabm_wide", 16, 256, is_reg ? 240 : 180, is_reg ? 28 : 22, 2.5e-3, is_reg ? 1e-4 : 3e-4,
+                      is_reg ? 0.02 : 0.05});
+    }
+  }
+
+  std::ostringstream os;
+  os.precision(9);
+  os << "[";
+  for (size_t i = 0; i < cfgs.size(); ++i) {
+    const auto& c = cfgs[i];
+    os << (i ? "," : "") << "{\"name\":\"" << c.name << "\",\"k_members\":" << c.k_members
+       << ",\"hidden_dim\":" << c.hidden_dim << ",\"max_epochs\":" << c.max_epochs
+       << ",\"patience\":" << c.patience << ",\"learning_rate\":" << c.learning_rate
+       << ",\"weight_decay\":" << c.weight_decay << ",\"dropout\":" << c.dropout << "}";
+  }
+  os << "]";
+  return os.str();
+}
+
 RegressionTargetProfile ComputeRegressionTargetProfile(const float* y, int64_t n_rows) {
   if (n_rows < 0) {
     Log::Fatal("ComputeRegressionTargetProfile: n_rows must be >= 0, got %" PRId64, n_rows);
