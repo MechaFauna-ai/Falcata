@@ -410,6 +410,8 @@ class BaggingSampleStrategy : public SampleStrategy {
       need_re_bagging_ = false;
       const bool need_no_subset =
           row_mult_active_ || disable_subset_bagging_ ||
+          config->use_quantized_grad ||
+          (config->tree_mode == std::string("vector_leaf") && config->num_class > 1) ||
           config->era_split_mode != std::string("none") ||
           !config->cegb_penalty_feature_lazy.empty() ||
           !config->cegb_penalty_feature_coupled.empty();

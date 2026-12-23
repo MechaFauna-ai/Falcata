@@ -165,6 +165,18 @@ class TreeLearner {
   virtual void SyncCEGBUsedFeatures(const std::vector<int>& /*used_real_features*/,
                                     bool /*reset_existing*/) {}
 
+  /*!
+   * \brief Override the per-tree ColSampler feature subset for the next Train() call
+   *        (used by CPU Ensemble shared_feature_sampling).
+   */
+  virtual void SetNextTreeFeatureSample(const std::vector<int>& /*used_feature_indices*/) {}
+
+  /*!
+   * \brief Set the explicit error-feedback residual slot (e.g. multiclass class_id) for the
+   *        next CPU quantized Train() call so skipped classes never cross-contaminate slots.
+   */
+  virtual void SetNextQuantEfSlot(int /*slot_id*/) {}
+
   TreeLearner() = default;
   /*! \brief Disable copy */
   TreeLearner& operator=(const TreeLearner&) = delete;
@@ -173,11 +185,9 @@ class TreeLearner {
 
   /*!
   * \brief Create object of tree learner
-  * The CPU backend requires config->use_quantized_grad == false.
-  * Config::Set rejects CPU quantization. Callers
-  * constructing Config directly must also respect this constraint at creation
-  * and on subsequent configuration changes; the selected device_type controls
-  * the backend, independently of config->device_type.
+  * The selected device_type controls the backend independently of config->device_type.
+  * Both cpu and cuda backends support full-precision and quantized gradient training
+  * (quant_mode=none, stochastic, fixedpoint).
   * \param learner_type Type of tree learner
   * \param device_type Training backend
   * \param config config of tree

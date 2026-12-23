@@ -421,6 +421,11 @@ class GBDT : public GBDTBase {
   /*! \brief Restrict the underlying tree learner to a subset of raw features (empty clears restriction). */
   virtual void SetAllowedFeatures(const std::vector<uint8_t>& allowed_raw_mask);
 
+  /*! \brief Provide per-tree ColSampler samples for the next TrainOneIter (used by shared_feature_sampling on CPU). */
+  void SetNextIterSharedFeatureSamples(const std::vector<std::vector<int>>& per_tree_samples) {
+    next_iter_shared_feature_samples_ = per_tree_samples;
+  }
+
   /*!
   * \brief Get number of prediction for one data
   * \param start_iteration Start index of the iteration to predict
@@ -1379,6 +1384,8 @@ class GBDT : public GBDTBase {
   std::vector<const Dataset*> iter_birth_views_;
   /*! \brief Last allowed-feature raw mask installed via SetAllowedFeatures (propagated to feature_view_learners_). */
   std::vector<uint8_t> allowed_raw_mask_;
+  /*! \brief One-shot per-tree ColSampler samples for the next TrainOneIter call. */
+  std::vector<std::vector<int>> next_iter_shared_feature_samples_;
 
   /*! \brief Shrinkage rate for one iteration */
   double shrinkage_rate_;

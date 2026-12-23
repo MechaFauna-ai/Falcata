@@ -141,6 +141,7 @@ _VALID_METRIC_BINARY_AP = 9
 
 _BINARY_OBJECTIVES = frozenset({"binary", "binary_logloss", "focal", "binary_focal", "focal_loss"})
 _FOCAL_OBJECTIVES = frozenset({"focal", "binary_focal", "focal_loss"})
+_MULTICLASS_OBJECTIVES = frozenset({"multiclass", "softmax"})
 _RANKING_OBJECTIVES = frozenset(
     {
         "lambdarank",
@@ -475,7 +476,7 @@ def _run_ensemble_train_cuda(
     num_class: int = 1,
     time_limit: Optional[float] = None,
 ) -> Dict[str, Any]:
-    """Invoke FLC_EnsembleTrainCUDAEx3 or FLC_EnsembleTrainCPUEx2 and wrap outputs as Python objects."""
+    """Invoke FLC_EnsembleTrainCUDAEx3 or FLC_EnsembleTrainCPUEx3 and wrap outputs as Python objects."""
     time_limit_sec = _validate_time_limit_sec(time_limit)
     train_set = train_set.construct()
     k = len(member_overrides)
@@ -614,14 +615,8 @@ def _run_ensemble_train_cuda(
     out_tl_reached = ctypes.c_int(0)
 
     if use_cpu:
-        if shared_feature_sampling:
-            raise ValueError("shared_feature_sampling=True is only supported with device_type='cuda'")
-        if train_starts_ptr is not None:
-            raise ValueError("member_train_starts/ends are only supported with device_type='cuda'")
-        if eff_num_class > 1:
-            raise ValueError("multiclass batched ensemble training is only supported with device_type='cuda'")
         _safe_call(
-            _LIB.FLC_EnsembleTrainCPUEx2(
+            _LIB.FLC_EnsembleTrainCPUEx3(
                 train_set._handle,
                 _c_str(base_str),
                 ctypes.c_int(k),
@@ -638,9 +633,12 @@ def _run_ensemble_train_cuda(
                 apply_base_ptr,
                 member_es_ptr,
                 member_vmk_ptr,
+                train_starts_ptr,
+                train_ends_ptr,
                 fold_ptr,
                 base_rm_ptr,
                 base_exempt_ptr,
+                ctypes.c_int(1 if shared_feature_sampling else 0),
                 ctypes.c_int(num_boost_round),
                 ctypes.c_int(early_stopping_rounds),
                 ctypes.c_int(early_stopping_mode),
@@ -654,6 +652,7 @@ def _run_ensemble_train_cuda(
                 ctypes.byref(out_completed),
                 valid_metrics_ptr,
                 oof_ptr,
+                ctypes.c_int64(int(oof_buf.size) if oof_buf is not None else 0),
                 out_train_priors,
                 stats_ints,
                 stats_doubles,
@@ -1988,6 +1987,8 @@ class Ensemble:
         obj_str = str(obj_raw).lower()
         self._is_binary: bool = obj_str in _BINARY_OBJECTIVES
         self._is_focal: bool = obj_str in _FOCAL_OBJECTIVES or float(self.params.get("focal_gamma", 0.0)) > 0.0
+        self._is_multiclass: bool = obj_str in _MULTICLASS_OBJECTIVES
+        self._num_class: int = int(_get_param_by_aliases(self.params, "num_class", 1)) if self._is_multiclass else 1
         self._is_ranking: bool = obj_str in _RANKING_OBJECTIVES
         self._sigmoid: float = float(_get_param_by_aliases(self.params, "sigmoid", 1.0))
         self._member_sigmoids: List[float] = []
@@ -2070,14 +2071,20 @@ class Ensemble:
                     pass
                 elif self._is_ranking and (m0 == "ndcg" or m0 in _RANKING_OBJECTIVES):
                     kind = _VALID_METRIC_NDCG
+                elif self._is_multiclass and m0 in ("multi_logloss", "multiclass", "softmax"):
+                    kind = _VALID_METRIC_MULTI_LOGLOSS
+                elif self._is_multiclass and m0 in ("multi_error", "multiclass_error"):
+                    kind = _VALID_METRIC_MULTI_ERROR
                 elif (
                     not self._is_binary
+                    and not self._is_multiclass
                     and not self._is_ranking
                     and m0 in ("rmse", "l2_root", "root_mean_squared_error")
                 ):
                     kind = _VALID_METRIC_RMSE
                 elif (
                     not self._is_binary
+                    and not self._is_multiclass
                     and not self._is_ranking
                     and m0 in ("l2", "regression", "regression_l2", "mse", "mean_squared_error")
                 ):
@@ -2091,6 +2098,8 @@ class Ensemble:
                 elif require_supported:
                     if self._is_ranking:
                         supported = "ndcg"
+                    elif self._is_multiclass:
+                        supported = "multi_logloss, multi_error"
                     elif self._is_binary:
                         supported = "binary_logloss, binary_focal, average_precision"
                     else:
@@ -2102,6 +2111,8 @@ class Ensemble:
         if kind is None:
             if self._is_ranking:
                 kind = _VALID_METRIC_NDCG
+            elif self._is_multiclass:
+                kind = _VALID_METRIC_MULTI_LOGLOSS
             elif self._is_focal:
                 kind = _VALID_METRIC_BINARY_FOCAL
             elif self._is_binary:
@@ -2418,6 +2429,7 @@ class Ensemble:
             valid_metric_kind=valid_metric_kind,
             use_cpu=use_cpu_trainer,
             collect_valid_metrics=collect_valid_metrics,
+            num_class=self._num_class,
             time_limit=time_limit,
         )
 

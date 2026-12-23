@@ -1209,7 +1209,22 @@ void CUDAEnsembleTrainer::InitMembers(const uint8_t* fold_ids,
 
     const bool use_base = has_base_row_mult_ && m.spec.apply_base_row_mult;
     if (class_counts != nullptr) {
-      m.unresampled_train_prior = class_counts->UnresampledTrainingPrior(IsCVMember(m) ? m.spec.fold_id : -1);
+      if (HasExplicitTrainRange(m)) {
+        const label_t* h_labels = train_data_->metadata().label();
+        const label_t* h_weights = has_dataset_weights_ ? train_data_->metadata().weights() : nullptr;
+        double rw_pos = 0.0;
+        double rw_tot = 0.0;
+        for (data_size_t row = m.spec.train_start; row < m.spec.train_end; ++row) {
+          const double w = (h_weights != nullptr) ? static_cast<double>(h_weights[row]) : 1.0;
+          rw_tot += w;
+          if (h_labels[row] > 0.0f) {
+            rw_pos += w;
+          }
+        }
+        m.unresampled_train_prior = (rw_tot > 0.0) ? (rw_pos / rw_tot) : 0.0;
+      } else {
+        m.unresampled_train_prior = class_counts->UnresampledTrainingPrior(IsCVMember(m) ? m.spec.fold_id : -1);
+      }
     }
     m.has_member_row_mult = (m.spec.row_policy != RowMultPolicy::kAll) || use_base || IsCVMember(m) || HasExplicitTrainRange(m);
     if (m.has_member_row_mult && m.config.trees_per_gradient > 1) {

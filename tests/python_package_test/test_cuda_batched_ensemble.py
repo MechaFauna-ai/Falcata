@@ -1574,13 +1574,14 @@ def test_cpu_ensemble_train_and_override_classification():
             overrides={"device": ["cpu", "cpu"]},
         ).fit(X, y, num_boost_round=3)
 
-    # 4. feature_sampling="shared_per_iter" on CPU raises ValueError explicitly
-    with pytest.raises(ValueError, match="shared_feature_sampling"):
-        flc.Ensemble(
-            params={"objective": "binary", "device_type": "cpu", "verbose": -1},
-            members=2,
-            feature_sampling="shared_per_iter",
-        ).fit(X, y, num_boost_round=3)
+    # 4. feature_sampling="shared_per_iter" is supported natively on CPU (FLC_EnsembleTrainCPUEx3)
+    ens_shared_cpu = flc.Ensemble(
+        params={"objective": "binary", "device_type": "cpu", "feature_fraction": 0.6, "verbose": -1},
+        members=2,
+        feature_sampling="shared_per_iter",
+    ).fit(X, y, num_boost_round=5)
+    assert ens_shared_cpu.cost_report()["shared_feature_sampling"] is True
+    assert ens_shared_cpu.predict(X, device="cpu").shape == (len(y),)
 
     # 5. Focal loss and Regression L2 OOF parity to 1e-11 on CPU
     ens_focal = flc.Ensemble(

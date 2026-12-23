@@ -540,16 +540,15 @@ def test_multi_quantile_invalid_configs():
                     "tree_mode": "vector_leaf",
                 }
             )
-    # vector_leaf on CPU
-    with pytest.raises(flc.basic.FalcataError, match="device_type=cuda"):
-        _run(
-            {
-                "device_type": "cpu",
-                "objective": "multi_quantile",
-                "quantile_alpha": [0.1, 0.5, 0.9],
-                "tree_mode": "vector_leaf",
-            }
-        )
+    # vector_leaf on CPU is supported and trains without error
+    _run(
+        {
+            "device_type": "cpu",
+            "objective": "multi_quantile",
+            "quantile_alpha": [0.1, 0.5, 0.9],
+            "tree_mode": "vector_leaf",
+        }
+    )
     # Multi-GPU guard for multi_quantile
     if _HAS_CUDA:
         with pytest.raises(flc.basic.FalcataError, match="num_gpu"):

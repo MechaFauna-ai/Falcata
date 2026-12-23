@@ -5517,35 +5517,25 @@ def test_train_raises_informative_error_for_params_of_wrong_type():
 
 
 @pytest.mark.parametrize(
-    ("quantized_params", "expected_error"),
+    "quantized_params",
     [
-        pytest.param(
-            {"quant_mode": "stochastic"},
-            "Quantized training is not supported with device_type=cpu",
-            id="quant-mode",
-        ),
-        pytest.param(
-            {"use_quantized_grad": True},
-            "Quantized training is not supported with device_type=cpu",
-            id="legacy-alias",
-        ),
-        pytest.param(
-            {"quant_mode": "fixedpoint"},
-            "quant_mode=fixedpoint works only with device_type=cuda",
-            id="fixedpoint",
-        ),
+        pytest.param({"quant_mode": "stochastic"}, id="quant-mode"),
+        pytest.param({"use_quantized_grad": True}, id="legacy-alias"),
+        pytest.param({"quant_mode": "fixedpoint"}, id="fixedpoint"),
     ],
 )
-def test_cpu_quantized_training_is_rejected(quantized_params, expected_error):
+def test_cpu_quantized_training_succeeds_and_is_deterministic(quantized_params):
     X, y = make_synthetic_regression()
-    cpu_params = {"device_type": "cpu", "objective": "regression", "verbose": -1}
-    ds = lgb.Dataset(X, label=y, params=cpu_params)
+    cpu_params = {"device_type": "cpu", "objective": "regression", "seed": 42, "verbose": -1}
+    ds1 = lgb.Dataset(X, label=y, params={**cpu_params, **quantized_params})
+    ds2 = lgb.Dataset(X, label=y, params={**cpu_params, **quantized_params})
 
-    with pytest.raises(
-        lgb.basic.FalcataError,
-        match=expected_error,
-    ):
-        lgb.train({**cpu_params, **quantized_params}, ds, num_boost_round=1)
+    bst1 = lgb.train({**cpu_params, **quantized_params}, ds1, num_boost_round=5)
+    bst2 = lgb.train({**cpu_params, **quantized_params}, ds2, num_boost_round=5)
+    p1 = bst1.predict(X)
+    p2 = bst2.predict(X)
+    assert np.all(np.isfinite(p1))
+    np.testing.assert_array_equal(p1, p2)
 
 
 @pytest.mark.parametrize(
