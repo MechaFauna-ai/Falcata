@@ -34,7 +34,7 @@ enum class QuickScorerVariant : int {
 
 struct QuickScorerConfig {
   QuickScorerVariant variant = QuickScorerVariant::kRapidScorer;
-  int block_size = 64;  // Trees per L1-cache-resident bitvector block
+  int block_size = 0;  // Trees per bitvector block (<= 0 = auto adaptive L2 sizing; > 0 = explicit)
 };
 
 struct QuickScorerStats {

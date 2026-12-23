@@ -2027,19 +2027,25 @@ std::unique_ptr<AutoCompressorModel> CompressAuto(const Booster& ref_booster,
       // and update cpu_cal_t_small / cpu_cal_t_large in the cost model if the winner changes.
       const int64_t init_crossover = cm.ComputeCrossoverRows(4, eff_threads);
       if (init_crossover > 0 && init_crossover <= 64 && verified_cpu.size() > 1) {
-        size_t small_best_idx = 0;
-        double small_best_score = std::numeric_limits<double>::infinity();
-        for (size_t idx = 0; idx < verified_cpu.size(); ++idx) {
-          const double score = ScoreSmallBatchCpuCandidate(
-              verified_cpu[idx].small, init_crossover, cfg.cal_rows);
-          if (score < small_best_score) {
-            small_best_score = score;
-            small_best_idx = idx;
+        auto pick_small_winner = [&](int64_t xover) -> size_t {
+          size_t best_idx = 0;
+          double best_score = std::numeric_limits<double>::infinity();
+          for (size_t idx = 0; idx < verified_cpu.size(); ++idx) {
+            const double score =
+                ScoreSmallBatchCpuCandidate(verified_cpu[idx].small, xover, cfg.cal_rows);
+            if (score < best_score) {
+              best_score = score;
+              best_idx = idx;
+            }
           }
-        }
+          return best_idx;
+        };
 
-        const auto& winner = verified_cpu[small_best_idx];
-        if (winner.kind != best_cpu || winner.shallow_variant != best_shallow_variant) {
+        auto apply_small_winner = [&](size_t winner_idx) -> bool {
+          const auto& winner = verified_cpu[winner_idx];
+          if (winner.kind == best_cpu && winner.shallow_variant == best_shallow_variant) {
+            return false;
+          }
           model->cpu_kind_ = winner.kind;
           model->hybrid_shallow_variant_ = winner.shallow_variant;
           model->BuildCpuBackendLocked();
@@ -2056,6 +2062,16 @@ std::unique_ptr<AutoCompressorModel> CompressAuto(const Booster& ref_booster,
           cm.cpu_speedup_factor = cpu_speedup_vs_native;
           cm.cpu_cal_t_small = updated_cpu_t_small;
           cm.cpu_cal_t_large = best_cpu_t;
+          return true;
+        };
+
+        if (apply_small_winner(pick_small_winner(init_crossover))) {
+          // If updating the CPU cost model shifted crossover_rows into a different
+          // small-batch scoring bucket, re-validate once against the updated crossover.
+          const int64_t updated_crossover = cm.ComputeCrossoverRows(4, eff_threads);
+          if (updated_crossover > 0 && updated_crossover <= 64) {
+            apply_small_winner(pick_small_winner(updated_crossover));
+          }
         }
       }
     }

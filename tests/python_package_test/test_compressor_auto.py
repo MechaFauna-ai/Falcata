@@ -548,8 +548,7 @@ def test_dynamic_small_batch_cpu_calibration_with_gpu() -> None:
         dyn = merged.compress("auto", X_sample=X, device="auto", target_threads=target_threads)
         assert dyn.gpu_method != "none"
         assert dyn.cpu_method in ("native-cpu", "v-quickscorer", "rapidscorer", "quickscorer", "hybrid")
-        assert dyn.crossover_rows is not None
-        assert dyn.crossover_rows == -1 or dyn.crossover_rows >= 1
+        assert dyn.crossover_rows is None or dyn.crossover_rows >= 1
 
         for n in (1, 7, 8, 16, 64, 1024):
             ref = merged.predict(X[:n], device="cpu", num_threads=4)

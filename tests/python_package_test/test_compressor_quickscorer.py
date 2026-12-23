@@ -322,3 +322,106 @@ def test_quickscorer_block_parallel_exact_tree_order_cancellation(variant: str, 
         for nt in (1, 2, 4, 8, 16):
             pred = qs.predict(X[:n], num_threads=nt)
             np.testing.assert_array_equal(pred, ref)
+
+
+@pytest.mark.parametrize("variant", ["quickscorer", "v-quickscorer", "rapidscorer"])
+def test_quickscorer_constant_tree_accumulation_order_and_explicit_block_size(variant: str) -> None:
+    """Constant (1-leaf) trees preserve original tree order under cancellation; explicit block_size=64 is honored."""
+    # Two stumps (+1e16, -1e16) followed by a constant 1-leaf tree (+1.0): exact sum is 1.0, not 0.0.
+    model_str = "\n".join(
+        [
+            "tree",
+            "version=v4",
+            "num_class=1",
+            "num_tree_per_iteration=1",
+            "label_index=0",
+            "max_feature_idx=0",
+            "objective=regression",
+            "feature_names=f0",
+            "feature_infos=[0:1]",
+            "",
+            "Tree=0",
+            "num_leaves=2",
+            "num_cat=0",
+            "split_feature=0",
+            "split_gain=1",
+            "threshold=0.5",
+            "decision_type=2",
+            "left_child=-1",
+            "right_child=-2",
+            "leaf_value=1e+16 0",
+            "leaf_weight=1 1",
+            "leaf_count=1 1",
+            "internal_value=0",
+            "internal_weight=2",
+            "internal_count=2",
+            "is_linear=0",
+            "shrinkage=1",
+            "",
+            "Tree=1",
+            "num_leaves=2",
+            "num_cat=0",
+            "split_feature=0",
+            "split_gain=1",
+            "threshold=0.5",
+            "decision_type=2",
+            "left_child=-1",
+            "right_child=-2",
+            "leaf_value=-1e+16 0",
+            "leaf_weight=1 1",
+            "leaf_count=1 1",
+            "internal_value=0",
+            "internal_weight=2",
+            "internal_count=2",
+            "is_linear=0",
+            "shrinkage=1",
+            "",
+            "Tree=2",
+            "num_leaves=1",
+            "num_cat=0",
+            "leaf_value=1",
+            "is_linear=0",
+            "shrinkage=1",
+            "",
+        ]
+    )
+    bst = flc.Booster(model_str=model_str)
+    qs = bst.compress(variant)
+    X32 = np.zeros((16, 1), dtype=np.float32)
+    X64 = np.zeros((16, 1), dtype=np.float64)
+    ref32 = bst.predict(X32, device="cpu", num_threads=1)
+    ref64 = bst.predict(X64, device="cpu", num_threads=1)
+    np.testing.assert_array_equal(ref32, np.ones(16, dtype=np.float64))
+    np.testing.assert_array_equal(qs.predict(X32, num_threads=1), ref32)
+    np.testing.assert_array_equal(qs.predict(X32, num_threads=4), ref32)
+    np.testing.assert_array_equal(qs.predict(X64, num_threads=1), ref64)
+
+    # Explicit block_size=64 on a >=1024-tree, >=48-feature forest must keep 64-tree blocks,
+    # whereas default (auto) widens to 256-tree blocks.
+    rng = np.random.default_rng(10280)
+    Xw = rng.standard_normal((400, 60)).astype(np.float32)
+    yw = (Xw[:, 0] - 0.3 * Xw[:, 1] + 0.1 * rng.standard_normal(400)).astype(np.float32)
+    base = flc.train(
+        {
+            "objective": "regression",
+            "max_depth": 4,
+            "num_leaves": 15,
+            "learning_rate": 0.05,
+            "feature_fraction": 0.8,
+            "verbosity": -1,
+            "num_threads": 4,
+            "seed": 10280,
+        },
+        flc.Dataset(Xw, label=yw),
+        num_boost_round=128,
+    )
+    wide_bst = flc.merge_boosters([base] * 8, weights=[0.125] * 8)
+    assert wide_bst.num_trees() == 1024
+
+    qs_auto = wide_bst.compress(variant)
+    qs_explicit = wide_bst.compress(variant, block_size=64)
+    assert qs_auto.stats.extra["block_size"] == "auto"
+    assert qs_auto.stats.extra["num_blocks"] == 4
+    assert qs_explicit.stats.extra["block_size"] == 64
+    assert qs_explicit.stats.extra["num_blocks"] == 16
+    np.testing.assert_array_equal(qs_auto.predict(Xw[:16], num_threads=4), qs_explicit.predict(Xw[:16], num_threads=4))

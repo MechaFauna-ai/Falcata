@@ -175,11 +175,17 @@ void BuildBlock(const std::vector<const Tree*>& block_trees,
     blk->tree_num_words[static_cast<size_t>(t)] = nw;
     blk->tree_leaf_offset[static_cast<size_t>(t)] = static_cast<int32_t>(blk->leaf_values.size());
 
-    std::vector<double> t_leaves;
-    t_leaves.reserve(static_cast<size_t>(nl));
-    int mn = 0, mx = 0;
-    ExtractTreeDfs(tree, 0, cur_word, &t_leaves, &raw_splits, &mn, &mx);
-    blk->leaf_values.insert(blk->leaf_values.end(), t_leaves.begin(), t_leaves.end());
+    if (nl <= 1) {
+      // Constant (1-leaf) tree: no splits; bv[cur_word] stays ~0ULL so ctz == 0 selects leaf 0
+      // at this tree's exact original position in the accumulation order.
+      blk->leaf_values.push_back(TreeAccess::LeafValues(tree)[0]);
+    } else {
+      std::vector<double> t_leaves;
+      t_leaves.reserve(static_cast<size_t>(nl));
+      int mn = 0, mx = 0;
+      ExtractTreeDfs(tree, 0, cur_word, &t_leaves, &raw_splits, &mn, &mx);
+      blk->leaf_values.insert(blk->leaf_values.end(), t_leaves.begin(), t_leaves.end());
+    }
     cur_word += nw;
   }
   blk->total_words = cur_word;
@@ -1225,8 +1231,7 @@ std::unique_ptr<QuickScorerModel> CompressQuickScorer(
     stats.original_num_nodes += nl + ni;
     stats.original_max_depth = std::max(stats.original_max_depth, TreeAccess::ComputeTreeDepth(tree));
 
-    if (nl <= 1) {
-      model->constant_bias_ += TreeAccess::LeafValues(tree)[0];
+    if (nl <= 0) {
       continue;
     }
     if (nl <= 64) {
@@ -1234,11 +1239,13 @@ std::unique_ptr<QuickScorerModel> CompressQuickScorer(
     } else {
       ++stats.num_wide_trees;
     }
-    const auto& sf = TreeAccess::SplitFeature(tree);
-    for (int i = 0; i < ni; ++i) {
-      const int f = sf[static_cast<size_t>(i)];
-      if (f >= 0 && f < num_features) {
-        feat_seen[static_cast<size_t>(f)] = 1;
+    if (ni > 0) {
+      const auto& sf = TreeAccess::SplitFeature(tree);
+      for (int i = 0; i < ni; ++i) {
+        const int f = sf[static_cast<size_t>(i)];
+        if (f >= 0 && f < num_features) {
+          feat_seen[static_cast<size_t>(f)] = 1;
+        }
       }
     }
     active_trees.push_back(&tree);
@@ -1266,12 +1273,13 @@ std::unique_ptr<QuickScorerModel> CompressQuickScorer(
     }
   }
 
-  // For large wide forests using the default block_size=64, widen single-word tree chunks
-  // (128 trees -> 8 KB AVX2 bv8, ~170 KB L2 chunk; 256 trees -> 16 KB AVX2 bv8, ~340 KB L2 chunk)
-  // to reduce per-block feature loop & threshold setup overhead while staying L1/L2-hot.
-  const int bs_base = std::max(1, config.block_size);
+  // When block_size <= 0 (auto), choose an L1/L2-friendly single-word tree chunk size
+  // (64 default; 128 for >=512 trees & >=24 active features; 256 for >=1024 & >=48) to reduce
+  // per-block feature-loop overhead on large wide forests. Explicit block_size > 0 is honored as-is.
+  const bool auto_bs = (config.block_size <= 0);
+  const int bs_base = auto_bs ? 64 : config.block_size;
   int bs = bs_base;
-  if (bs_base == 64) {
+  if (auto_bs) {
     if (single_trees.size() >= 1024 && stats.active_features >= 48) {
       bs = 256;
     } else if (single_trees.size() >= 512 && stats.active_features >= 24) {

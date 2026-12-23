@@ -6903,7 +6903,11 @@ FALCATA_C_EXPORT int FLC_AddDeserialize(const char* data,
                                         int64_t len,
                                         AddModelHandle* out_add);
 
-/*! \brief Compile a booster into a QuickScorer / v-QuickScorer / RapidScorer model. */
+/*!
+ * \brief Compile a booster into a QuickScorer / v-QuickScorer / RapidScorer model.
+ * \param block_size Trees per bitvector block (`<= 0` selects an adaptive L2-friendly block size;
+ *        any positive value is honored explicitly).
+ */
 FALCATA_C_EXPORT int FLC_CompressQuickScorer(BoosterHandle handle,
                                              int variant,
                                              int block_size,
