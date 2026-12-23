@@ -469,6 +469,9 @@ def _select_diverse_top_k_native(
     return out_idx[: int(out_n.value)].copy()
 
 
+_SPARSE_OBLIQUE_AXIS_ALIASES = frozenset({"sparse_oblique", "sparse-oblique", "oblique"})
+
+
 def _spec_archetype_id(sp: "ModelSpec", base_params: Dict[str, Any]) -> int:
     """Resolve structural archetype ID from C++ catalog metadata or merged effective config."""
     if sp.archetype is not None:
@@ -478,6 +481,8 @@ def _spec_archetype_id(sp: "ModelSpec", base_params: Dict[str, Any]) -> int:
     aid = 0
     if sp.oblique:
         aid = 5
+    elif str(merged.get("split_axis", "")).strip().lower() in _SPARSE_OBLIQUE_AXIS_ALIASES:
+        aid = 11
     elif sp.rows is not None or sp.tomek:
         aid = 6
     elif float(merged.get("asl_gamma_neg", 0.0) or 0.0) > 0.0:
@@ -583,6 +588,93 @@ def _is_linear_spec(sp: "ModelSpec", base_params: Dict[str, Any]) -> bool:
     if "linear_tree" in canon_base and canon_base["linear_tree"] is not None:
         return _parse_bool_param(canon_base["linear_tree"])
     return False
+
+
+def _is_sparse_oblique_spec(sp: "ModelSpec", base_params: Dict[str, Any]) -> bool:
+    canon = _canonicalize_params(sp.params)
+    if "split_axis" in canon and canon["split_axis"] is not None:
+        return str(canon["split_axis"]).strip().lower() in _SPARSE_OBLIQUE_AXIS_ALIASES
+    canon_base = _canonicalize_params(base_params)
+    if "split_axis" in canon_base and canon_base["split_axis"] is not None:
+        return str(canon_base["split_axis"]).strip().lower() in _SPARSE_OBLIQUE_AXIS_ALIASES
+    return False
+
+
+def _has_nonfinite_inf(X: Any) -> bool:
+    """Return True if X contains any +/-inf value (NaN is allowed and returns False)."""
+    if PANDAS_INSTALLED and isinstance(X, pd_DataFrame):
+        import pandas as pd  # noqa: PLC0415
+
+        for col in X.columns:
+            dt = X[col].dtype
+            if pd.api.types.is_float_dtype(dt):
+                arr = X[col].to_numpy(dtype=np.float64, na_value=np.nan, copy=False)
+                if np.isinf(arr).any():
+                    return True
+        return False
+    if _is_scipy_spmatrix(X):
+        data = X.data
+        return bool(np.issubdtype(data.dtype, np.floating) and np.isinf(data).any())
+    arr = np.asarray(X)
+    return bool(np.issubdtype(arr.dtype, np.floating) and np.isinf(arr).any())
+
+
+def _base_params_disallow_gbdt_pl(canon_base: Dict[str, Any], default_device_type: str) -> bool:
+    """Return True when base_params set any option rejected by linear_split_gain=true in C++ Config."""
+    dev = str(canon_base.get("device_type", default_device_type)).strip().lower()
+    mvp = str(canon_base.get("missing_value_policy", "default_direction")).strip().lower()
+    dss = str(canon_base.get("data_sample_strategy", "bagging")).strip().lower()
+    return (
+        int(canon_base.get("num_gpu", 1) or 1) > 1
+        or int(canon_base.get("num_machines", 1) or 1) > 1
+        or bool(canon_base.get("forcedsplits_filename"))
+        or bool(canon_base.get("monotone_constraints"))
+        or bool(canon_base.get("interaction_constraints"))
+        or _parse_bool_param(canon_base.get("honest", False))
+        or int(canon_base.get("trees_per_gradient", 1) or 1) > 1
+        or float(canon_base.get("lambda_l1", 0.0) or 0.0) > 0.0
+        or float(canon_base.get("path_smooth", 0.0) or 0.0) > 0.0
+        or _parse_bool_param(canon_base.get("extra_trees", False))
+        or float(canon_base.get("cegb_penalty_split", 0.0) or 0.0) > 0.0
+        or bool(canon_base.get("cegb_penalty_feature_lazy"))
+        or bool(canon_base.get("cegb_penalty_feature_coupled"))
+        or bool(canon_base.get("feature_contri"))
+        or (mvp not in ("", "default_direction"))
+        or (dev == "cuda" and dss == "goss")
+    )
+
+
+def _base_params_disallow_sparse_oblique(canon_base: Dict[str, Any], default_device_type: str) -> bool:
+    """Return True when base_params set any option rejected by split_axis=sparse_oblique in C++ Config."""
+    dev = str(canon_base.get("device_type", default_device_type)).strip().lower()
+    mvp = str(canon_base.get("missing_value_policy", "default_direction")).strip().lower()
+    era = str(canon_base.get("era_split_mode", "none")).strip().lower()
+    qmode = str(canon_base.get("quant_mode", "none")).strip().lower()
+    return (
+        _parse_bool_param(canon_base.get("linear_tree", False))
+        or _parse_bool_param(canon_base.get("zero_as_missing", False))
+        or _parse_bool_param(canon_base.get("reg_sqrt", False))
+        or str(canon_base.get("tree_mode", "")).strip().lower() == "vector_leaf"
+        or str(canon_base.get("tree_growth", "")).strip().lower() == "oblivious"
+        or (era not in ("", "none"))
+        or bool(canon_base.get("forcedsplits_filename"))
+        or bool(canon_base.get("interaction_constraints"))
+        or bool(canon_base.get("monotone_constraints"))
+        or int(canon_base.get("num_gpu", 1) or 1) > 1
+        or int(canon_base.get("num_machines", 1) or 1) > 1
+        or bool(canon_base.get("missing_sentinel"))
+        or bool(canon_base.get("feature_contri"))
+        or float(canon_base.get("cegb_tradeoff", 1.0) or 1.0) != 1.0
+        or float(canon_base.get("cegb_penalty_split", 0.0) or 0.0) > 0.0
+        or bool(canon_base.get("cegb_penalty_feature_lazy"))
+        or bool(canon_base.get("cegb_penalty_feature_coupled"))
+        or _parse_bool_param(canon_base.get("extra_trees", False))
+        or (_parse_bool_param(canon_base.get("deterministic", False)) and dev != "cpu")
+        or _parse_bool_param(canon_base.get("use_quantized_grad", False))
+        or (qmode not in ("", "none"))
+        or (mvp not in ("", "default_direction"))
+        or _parse_bool_param(canon_base.get("honest", False))
+    )
 
 
 def _extract_numeric_for_rff(
@@ -1115,6 +1207,62 @@ def _no_interaction_specs_native(
             _checked_c_int64(min_class_count, "min_class_count"),
             _checked_c_int(num_boost_round, "num_boost_round"),
             _checked_c_int(early_stopping_rounds, "early_stopping_rounds"),
+            ctypes.c_int64(out_len.value),
+            ctypes.byref(out_len),
+            buf,
+        )
+    )
+    return _specs_from_native_json(buf.value.decode("utf-8"))
+
+
+def _sparse_oblique_specs_native(
+    task: str,
+    preset: str,
+    *,
+    has_categoricals: bool,
+    n_orig_num: int,
+    n_rows: int,
+    num_class: int = 1,
+    nfold: int = 5,
+    min_class_count: int = 0,
+    num_boost_round: int = 500,
+    early_stopping_rounds: int = 50,
+    force: bool = False,
+) -> List[ModelSpec]:
+    """Query native C++ ``FLC_EnsembleSparseObliqueFamilies`` for in-tree MHLD sparse oblique specs."""
+    out_len = ctypes.c_int64(0)
+    _safe_call(
+        _LIB.FLC_EnsembleSparseObliqueFamilies(
+            _c_str(task),
+            _c_str(preset),
+            ctypes.c_int(1 if has_categoricals else 0),
+            _checked_c_int(n_orig_num, "n_orig_num"),
+            _checked_c_int64(n_rows, "n_rows"),
+            _checked_c_int(num_class, "num_class"),
+            _checked_c_int(nfold, "nfold"),
+            _checked_c_int64(min_class_count, "min_class_count"),
+            _checked_c_int(num_boost_round, "num_boost_round"),
+            _checked_c_int(early_stopping_rounds, "early_stopping_rounds"),
+            ctypes.c_int(1 if force else 0),
+            ctypes.c_int64(0),
+            ctypes.byref(out_len),
+            None,
+        )
+    )
+    buf = ctypes.create_string_buffer(int(out_len.value))
+    _safe_call(
+        _LIB.FLC_EnsembleSparseObliqueFamilies(
+            _c_str(task),
+            _c_str(preset),
+            ctypes.c_int(1 if has_categoricals else 0),
+            _checked_c_int(n_orig_num, "n_orig_num"),
+            _checked_c_int64(n_rows, "n_rows"),
+            _checked_c_int(num_class, "num_class"),
+            _checked_c_int(nfold, "nfold"),
+            _checked_c_int64(min_class_count, "min_class_count"),
+            _checked_c_int(num_boost_round, "num_boost_round"),
+            _checked_c_int(early_stopping_rounds, "early_stopping_rounds"),
+            ctypes.c_int(1 if force else 0),
             ctypes.c_int64(out_len.value),
             ctypes.byref(out_len),
             buf,
@@ -1747,6 +1895,7 @@ class DiverseEnsemble:
         stage1_early_stopping: int = 30,
         stage2_top_k: int = 18,
         time_limit: Optional[float] = None,
+        include_sparse_oblique: Optional[Union[str, bool]] = None,
     ):
         if task not in ("binary", "regression", "multiclass"):
             raise ValueError(f"task must be 'binary', 'regression', or 'multiclass', got {task!r}")
@@ -1835,6 +1984,19 @@ class DiverseEnsemble:
             rff_kernel = "auto" if (is_max_preset and compression is None) else False
         if neural_tabular is None:
             neural_tabular = "auto" if (is_max_preset and compression is None) else False
+        if include_sparse_oblique is None:
+            include_sparse_oblique = "auto" if (is_max_preset and compression is None) else False
+        if isinstance(include_sparse_oblique, (bool, np.bool_)):
+            include_sparse_oblique_norm: Union[str, bool] = bool(include_sparse_oblique)
+        elif isinstance(include_sparse_oblique, str) and include_sparse_oblique == "auto":
+            include_sparse_oblique_norm = "auto"
+        else:
+            raise ValueError(f"include_sparse_oblique must be 'auto', True or False, got {include_sparse_oblique!r}")
+        if include_sparse_oblique_norm is True and compression is not None:
+            raise ValueError(
+                f"include_sparse_oblique=True is incompatible with compression={compression!r}; "
+                "set compression=None or include_sparse_oblique=False."
+            )
         if isinstance(n_repeats, str):
             if n_repeats != "auto":
                 raise ValueError(f"n_repeats must be 'auto' or an int in [1, 100], got {n_repeats!r}")
@@ -1986,6 +2148,7 @@ class DiverseEnsemble:
         self.oblique_ridge_lambda = float(oblique_ridge_lambda)
         self.missing_summary = missing_summary
         self.include_linear_trees = include_linear_trees
+        self.include_sparse_oblique: Union[str, bool] = include_sparse_oblique_norm
         self.meta_learner = meta_learner
         if isinstance(oblique_density, (int, float)) and not isinstance(oblique_density, bool):
             self.oblique_density: Union[float, Tuple[float, ...]] = float(oblique_density)
@@ -3290,24 +3453,69 @@ class DiverseEnsemble:
             lin_compat_ok = not _parse_bool_param(base_params.get("zero_as_missing", False)) and (
                 lin_obj in ("binary", "binary_logloss", "regression", "regression_l2", "l2", "rmse", "l2_root")
             )
+            canon_base = _canonicalize_params(base_params)
             if (
                 self.task != "multiclass"
                 and self.include_linear_trees is not False
                 and not _parse_bool_param(base_params.get("linear_tree", False))
                 and (self.include_linear_trees is True or lin_compat_ok)
             ):
-                self.specs_.extend(
-                    _linear_diverse_specs(
-                        task=self.task,
-                        preset=self.preset,
-                        n_orig_num=n_orig_num,
-                        n_rows=n_rows,
-                        na_rate=self.na_rate_,
-                        force=(self.include_linear_trees is True),
-                    )
+                lin_specs = _linear_diverse_specs(
+                    task=self.task,
+                    preset=self.preset,
+                    n_orig_num=n_orig_num,
+                    n_rows=n_rows,
+                    na_rate=self.na_rate_,
+                    force=(self.include_linear_trees is True),
                 )
-            # Filter auto-catalog oblivious families if user base_params set an option oblivious trees disallow.
-            canon_base = _canonicalize_params(base_params)
+                if _base_params_disallow_gbdt_pl(canon_base, self.device_type):
+                    lin_specs = [
+                        sp
+                        for sp in lin_specs
+                        if not _parse_bool_param(_canonicalize_params(sp.params).get("linear_split_gain", False))
+                    ]
+                self.specs_.extend(lin_specs)
+            so_disallow = _base_params_disallow_sparse_oblique(canon_base, self.device_type)
+            so_mode = getattr(self, "include_sparse_oblique", False)
+            so_has_inf = _has_nonfinite_inf(X)
+            if so_mode is True:
+                if has_cats:
+                    raise ValueError("include_sparse_oblique=True requires numeric-only features (no categoricals).")
+                if _is_scipy_spmatrix(X):
+                    raise ValueError("include_sparse_oblique=True does not support scipy sparse inputs.")
+                if so_has_inf:
+                    raise ValueError("include_sparse_oblique=True does not support infinite (+/-inf) feature values.")
+                if so_disallow:
+                    raise ValueError(
+                        "include_sparse_oblique=True is incompatible with one or more options in base_params."
+                    )
+            so_auto_ok = (
+                so_mode == "auto"
+                and self.compression is None
+                and not has_cats
+                and not _is_scipy_spmatrix(X)
+                and not so_has_inf
+                and not so_disallow
+                and str(canon_base.get("split_axis", "")).strip().lower() not in _SPARSE_OBLIQUE_AXIS_ALIASES
+            )
+            if so_mode is True or so_auto_ok:
+                so_specs = _sparse_oblique_specs_native(
+                    task=self.task,
+                    preset=self.preset,
+                    has_categoricals=has_cats,
+                    n_orig_num=n_orig_num,
+                    n_rows=n_rows,
+                    num_class=(self.num_class_ if self.task == "multiclass" else 1),
+                    nfold=(eff_nfold if use_small_n else 0),
+                    min_class_count=min_cls_n,
+                    num_boost_round=self.num_boost_round,
+                    early_stopping_rounds=self.early_stopping_rounds,
+                    force=(so_mode is True),
+                )
+                if "min_sum_hessian_in_leaf" in base_params:
+                    for sp_so in so_specs:
+                        sp_so.params.pop("min_sum_hessian_in_leaf", None)
+                self.specs_.extend(so_specs)
             dev_str = str(canon_base.get("device_type", self.device_type)).strip().lower()
             qmode_str = str(canon_base.get("quant_mode", "")).strip().lower()
             det_flag = _parse_bool_param(canon_base.get("deterministic", False))
@@ -3353,10 +3561,15 @@ class DiverseEnsemble:
                     raise ValueError(
                         f"Spec {sp.name!r} target_transform='log1p' requires non-negative targets (min={reg_y_min:g})"
                     )
-                if _is_linear_spec(sp, base_params) or sp.tomek or sp.rows is not None:
+                if (
+                    _is_linear_spec(sp, base_params)
+                    or _is_sparse_oblique_spec(sp, base_params)
+                    or sp.tomek
+                    or sp.rows is not None
+                ):
                     raise ValueError(
                         f"Spec {sp.name!r} with target_transform={sp.target_transform!r} does not support "
-                        "linear_tree, tomek, or custom row policies."
+                        "linear_tree, split_axis='sparse_oblique', tomek, or custom row policies."
                     )
                 sp_canon = _canonicalize_params(sp.params)
                 if _parse_bool_param(sp_canon.get("reg_sqrt", False)) or _parse_bool_param(
@@ -3775,11 +3988,19 @@ class DiverseEnsemble:
         linear_indices = [
             i for i, sp in enumerate(self.specs_) if sp.target_transform is None and _is_linear_spec(sp, base_params)
         ]
+        sparse_oblique_indices = [
+            i
+            for i, sp in enumerate(self.specs_)
+            if sp.target_transform is None
+            and not _is_linear_spec(sp, base_params)
+            and _is_sparse_oblique_spec(sp, base_params)
+        ]
         alt_obj_indices = [
             i
             for i, sp in enumerate(self.specs_)
             if sp.target_transform is None
             and not _is_linear_spec(sp, base_params)
+            and not _is_sparse_oblique_spec(sp, base_params)
             and _has_alt_regression_objective(sp, base_params, self.task)
         ]
         non_linear_indices = [
@@ -3787,6 +4008,7 @@ class DiverseEnsemble:
             for i, sp in enumerate(self.specs_)
             if sp.target_transform is None
             and not _is_linear_spec(sp, base_params)
+            and not _is_sparse_oblique_spec(sp, base_params)
             and not _has_alt_regression_objective(sp, base_params, self.task)
         ]
 
@@ -4155,6 +4377,7 @@ class DiverseEnsemble:
                 oblique_indices = [old_to_new[i] for i in oblique_indices if i in old_to_new]
                 non_linear_indices = [old_to_new[i] for i in non_linear_indices if i in old_to_new]
                 alt_obj_indices = [old_to_new[i] for i in alt_obj_indices if i in old_to_new]
+                sparse_oblique_indices = [old_to_new[i] for i in sparse_oblique_indices if i in old_to_new]
                 log1p_indices = [old_to_new[i] for i in log1p_indices if i in old_to_new]
                 linear_indices = [old_to_new[i] for i in linear_indices if i in old_to_new]
                 if spec_feature_masks is not None:
@@ -4211,7 +4434,7 @@ class DiverseEnsemble:
         inv_n_repeats = 1.0 / float(self.n_repeats_)
         downstream_reserve_s = tail_reserve_s
         if fit_deadline is not None and eff_time_limit is not None:
-            if alt_obj_indices or log1p_indices or linear_indices:
+            if alt_obj_indices or log1p_indices or linear_indices or sparse_oblique_indices:
                 downstream_reserve_s += min(15.0, 0.08 * eff_time_limit)
             if self.neural_tabular is True or (
                 self.neural_tabular == "auto" and self.preset != "fast" and self.specs_input is None
@@ -4550,6 +4773,182 @@ class DiverseEnsemble:
                 if smear_per_rep[si]:
                     self._log_target_params[si] = smear_per_rep[si]
                     self.family_stats_[si]["duan_smearing"] = float(np.mean([p[0] for p in smear_per_rep[si]]))
+
+        if sparse_oblique_indices:
+            if has_cats:
+                raise ValueError("split_axis='sparse_oblique' specs require numeric-only features (no categoricals).")
+            if _is_scipy_spmatrix(X_train_unified):
+                raise ValueError("split_axis='sparse_oblique' specs do not support scipy sparse inputs.")
+            if _has_nonfinite_inf(X_train_unified):
+                raise ValueError("split_axis='sparse_oblique' specs do not support infinite (+/-inf) feature values.")
+            for si in sparse_oblique_indices:
+                sp_so = self.specs_[si]
+                if sp_so.oblique or sp_so.tomek or sp_so.rows is not None:
+                    raise ValueError(
+                        f"Sparse-oblique spec {sp_so.name!r} does not support ObliquePool, tomek, or custom row policies."
+                    )
+            so_reserve_s = tail_reserve_s
+            if fit_deadline is not None and eff_time_limit is not None:
+                if linear_indices:
+                    so_reserve_s += min(10.0, 0.05 * eff_time_limit)
+                if self.neural_tabular is True or (
+                    self.neural_tabular == "auto" and self.preset != "fast" and self.specs_input is None
+                ):
+                    so_reserve_s += min(25.0, 0.12 * eff_time_limit)
+                so_reserve_s = min(so_reserve_s, 0.30 * eff_time_limit)
+            rem_so_check = _rem_budget(so_reserve_s)
+            if rem_so_check is not None and rem_so_check < 1.0 and _has_any_trained_family():
+                self.time_limit_reached_ = True
+                sparse_oblique_indices = []
+        if sparse_oblique_indices:
+            so_ds_params = dict(ds_params)
+            so_ds_params["split_axis"] = "sparse_oblique"
+            ds_so = Dataset(
+                X_train_unified,
+                label=y_arr,
+                categorical_feature=[],
+                params=so_ds_params,
+                free_raw_data=False,
+            ).construct()
+            if raw_mask is None and self.oblique_pool_ is not None:
+                n_total_feats = ds_so.num_feature()
+                n_na_feats = (1 + self.na_summary_blocks_) if self.na_summary_blocks_ > 0 else 0
+                n_after_ctr = n_total_feats - self.oblique_pool_.num_projections - n_na_feats
+                raw_mask = np.zeros(n_total_feats, dtype=np.uint8)
+                raw_mask[:n_after_ctr] = 1
+                if n_na_feats > 0:
+                    raw_mask[n_total_feats - n_na_feats :] = 1
+            so_base_mask = raw_mask.copy() if raw_mask is not None else np.ones(ds_so.num_feature(), dtype=np.uint8)
+            if self.feature_pool_ is not None and self._n_after_ctr_features is not None:
+                i_lo = int(self._n_after_ctr_features)
+                n_inter_fp = int(self.feature_pool_.num_interactions_)
+                if n_inter_fp > 0:
+                    i_hi = min(int(ds_so.num_feature()), i_lo + n_inter_fp)
+                    if i_hi > i_lo:
+                        so_base_mask[i_lo:i_hi] = 0
+            so_sparse_mask: Optional[np.ndarray] = None
+            so_n_pruned = 0
+            if any(self.specs_[si].sparse_pruned for si in sparse_oblique_indices):
+                sp_feat_limit = int(self._n_raw_features) if self._n_raw_features is not None else 0
+                eff_gain_thr_so = self._effective_sparse_gain_threshold(n_rows)
+                so_sparse_mask, so_n_pruned, pruned_ratio_so = _sparse_feature_mask_ex_native(
+                    ds_so,
+                    max_missing_rate=self.sparse_missing_threshold,
+                    gain_missing_threshold=eff_gain_thr_so,
+                    min_oof_gain=self.sparse_min_oof_gain,
+                    labels=y_arr,
+                    num_classes=(self.num_class_ if self.task == "multiclass" else 1),
+                    min_keep_features=2,
+                    feature_limit=sp_feat_limit,
+                )
+                if sparse_mask is None:
+                    self.sparse_features_pruned_ = so_n_pruned
+                    self.sparse_pruned_ratio_ = pruned_ratio_so
+                if so_n_pruned > 0:
+                    self.sparse_pruning_applied_ = True
+            so_completed_reps = 0
+            for rep_idx, fids_r in enumerate(fids_list):
+                so_tl: Optional[float] = None
+                if fit_deadline is not None:
+                    rem_so = _rem_budget(so_reserve_s)
+                    assert rem_so is not None
+                    if (rep_idx > 0 or _has_any_trained_family()) and rem_so < 1.0:
+                        self.time_limit_reached_ = True
+                        break
+                    so_tl = max(1e-3, rem_so if rem_so > 0.0 else float(_rem_budget(0.0) or 0.0))
+                rep_seed_off = rep_idx * 10007
+                so_ovs: List[Dict[str, Any]] = []
+                so_fids: List[int] = []
+                so_iters: List[int] = []
+                so_es: List[int] = []
+                so_grps: List[int] = []
+                so_mask_rows: List[np.ndarray] = []
+                any_so_mask_active = False
+                for pos, si in enumerate(sparse_oblique_indices):
+                    sp = self.specs_[si]
+                    r_sp = int(sp.num_boost_round if sp.num_boost_round is not None else self.num_boost_round)
+                    es_sp = int(
+                        sp.early_stopping_rounds if sp.early_stopping_rounds is not None else self.early_stopping_rounds
+                    )
+                    sp_so_mask = (
+                        np.ascontiguousarray(so_base_mask & so_sparse_mask, dtype=np.uint8)
+                        if (sp.sparse_pruned and so_sparse_mask is not None and so_n_pruned > 0)
+                        else so_base_mask
+                    )
+                    if int(sp_so_mask.sum()) < sp_so_mask.shape[0]:
+                        any_so_mask_active = True
+                    for f in range(self.nfold_):
+                        ov = _canonicalize_params(sp.params)
+                        ov["split_axis"] = "sparse_oblique"
+                        mem_seed = self.seed + rep_seed_off + si * 100 + f
+                        ov["seed"] = mem_seed
+                        ov["sparse_oblique_seed"] = mem_seed
+                        so_ovs.append(ov)
+                        so_fids.append(f)
+                        so_iters.append(r_sp)
+                        so_es.append(es_sp)
+                        so_grps.append(pos)
+                        so_mask_rows.append(sp_so_mask)
+                so_masks = np.ascontiguousarray(np.vstack(so_mask_rows), dtype=np.uint8) if any_so_mask_active else None
+                res_so = train_fold_members(
+                    train_set=ds_so,
+                    base_params=so_ds_params,
+                    member_overrides=so_ovs,
+                    member_fold_ids=so_fids,
+                    member_max_iterations=so_iters,
+                    member_early_stopping_rounds=so_es,
+                    member_oof_groups=so_grps,
+                    num_oof_groups=len(sparse_oblique_indices),
+                    fold_ids=fids_r,
+                    num_boost_round=max(so_iters),
+                    early_stopping_rounds=self.early_stopping_rounds,
+                    member_feature_masks=so_masks,
+                    return_oof=True,
+                    time_limit=so_tl,
+                )
+                if res_so.get("time_limit_reached", False):
+                    self.time_limit_reached_ = True
+                if rep_idx > 0 and any(b.num_trees() == 0 for b in res_so["boosters"]):
+                    self.time_limit_reached_ = True
+                    break
+                oof_so = res_so["oof_predictions"]
+                assert oof_so is not None
+                dt_so = float(res_so["train_ms"]) / 1000.0
+                for pos, si in enumerate(sparse_oblique_indices):
+                    sp = self.specs_[si]
+                    fam_bsts = res_so["boosters"][pos * self.nfold_ : (pos + 1) * self.nfold_]
+                    self.family_boosters_[si].extend(fam_bsts)
+                    if self.task == "multiclass":
+                        oof_raw[:, si, :] += oof_so[:, pos, :] * inv_n_repeats
+                    else:
+                        oof_raw[:, si] += oof_so[:, pos] * inv_n_repeats
+                    n_all = sum(b.num_trees() for b in fam_bsts)
+                    n_eff = sum(b.best_iteration if b.best_iteration > 0 else b.num_trees() for b in fam_bsts)
+                    _accum_family_stats(
+                        si,
+                        {
+                            "name": sp.name,
+                            "imbalance": "standard",
+                            "boosting": "gbdt",
+                            "extra_trees": False,
+                            "oblique": True,
+                            "linear_tree": False,
+                            "train_s": dt_so / max(1, len(sparse_oblique_indices)),
+                            "trees_trained": int(n_all),
+                            "effective_trees": int(n_eff),
+                            "trees_per_sec": float(n_all / max(dt_so, 1e-9)),
+                            "peak_vram_mb": 0.0,
+                        },
+                        rep_idx,
+                    )
+                so_completed_reps += 1
+            if 0 < so_completed_reps < len(fids_list):
+                rep_rescale = float(len(fids_list)) / float(so_completed_reps)
+                for si in sparse_oblique_indices:
+                    if self.task == "multiclass":
+                        oof_raw[:, si, :] *= rep_rescale
+                    else:
+                        oof_raw[:, si] *= rep_rescale
 
         if linear_indices:
             rem_lin_check = _rem_budget(tail_reserve_s)
@@ -6182,6 +6581,7 @@ class DiverseEnsemble:
 
     def __setstate__(self, state: Dict[str, Any]) -> None:
         state.setdefault("auto_max_bin", True)
+        state.setdefault("include_sparse_oblique", False)
         state.setdefault("auto_max_bin_", None)
         state.setdefault("nfold_", state.get("nfold", 5) if isinstance(state.get("nfold", 5), int) else 5)
         state.setdefault("skewed_target", "auto")
