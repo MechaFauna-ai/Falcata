@@ -3456,6 +3456,31 @@ int FLC_EnsembleSparseObliqueFamilies(const char* task,
   API_END();
 }
 
+int FLC_EnsembleNeuralConfigs(const char* task,
+                              const char* preset,
+                              int64_t n_rows,
+                              int n_num,
+                              int n_cat,
+                              int is_cuda,
+                              int default_k_members,
+                              int default_hidden_dim,
+                              int default_max_epochs,
+                              int64_t buffer_len,
+                              int64_t* out_len,
+                              char* out_str) {
+  API_BEGIN();
+  CHECK_NOTNULL(task);
+  CHECK_NOTNULL(preset);
+  CHECK_NOTNULL(out_len);
+  const std::string json = Falcata::NeuralEnsembleConfigsJSON(
+      task, preset, n_rows, n_num, n_cat, is_cuda != 0, default_k_members, default_hidden_dim, default_max_epochs);
+  *out_len = static_cast<int64_t>(json.size()) + 1;
+  if (*out_len <= buffer_len && out_str != nullptr) {
+    std::memcpy(out_str, json.c_str(), static_cast<size_t>(*out_len));
+  }
+  API_END();
+}
+
 int FLC_RegressionTargetProfile(const float* y,
                                 int64_t n_rows,
                                 double* out_y_min,

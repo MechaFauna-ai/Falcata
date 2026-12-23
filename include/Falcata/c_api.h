@@ -3706,6 +3706,43 @@ FALCATA_C_EXPORT int FLC_EnsembleSparseObliqueFamilies(const char* task,
                                                        char* out_str);
 
 /*!
+ * \brief Query the native C++ JSON catalog of TabM-mini neural tabular zoo configurations.
+ *
+ * Always emits the baseline ``tabm_neural`` config using the caller's ``default_k_members``,
+ * ``default_hidden_dim``, and ``default_max_epochs``. On ``preset="max"`` / ``"tabarena"``
+ * when those defaults are not overridden, expands to a budget-aware multi-config zoo:
+ * adds ``tabm_regularized`` on CUDA or on CPU when ``n_rows <= 2000``, and adds
+ * ``tabm_wide`` on CUDA for smooth regression (``n_rows <= 50000``, ``n_num + n_cat <= 250``)
+ * and compact classification (``n_rows <= 25000``, ``n_num + n_cat <= 120``).
+ *
+ * \param task ``"binary"``, ``"regression"``, or ``"multiclass"``.
+ * \param preset ``"fast"``, ``"standard"``, ``"automl"``, ``"max"``, or ``"tabarena"``.
+ * \param n_rows Number of training rows (>= 0).
+ * \param n_num Number of numeric input columns (>= 0).
+ * \param n_cat Number of categorical input columns (>= 0).
+ * \param is_cuda Non-zero when training on CUDA.
+ * \param default_k_members Default BatchEnsemble member count in [1, 16].
+ * \param default_hidden_dim Default hidden width (0 = auto, or [16, 512]).
+ * \param default_max_epochs Default max epochs in [1, 1000].
+ * \param buffer_len Output buffer capacity in bytes (0 to query required length).
+ * \param[out] out_len Required byte length including trailing NUL terminator.
+ * \param[out] out_str Output UTF-8 JSON buffer (nullable when querying length).
+ * \return 0 when succeed, -1 when failure happens.
+ */
+FALCATA_C_EXPORT int FLC_EnsembleNeuralConfigs(const char* task,
+                                               const char* preset,
+                                               int64_t n_rows,
+                                               int n_num,
+                                               int n_cat,
+                                               int is_cuda,
+                                               int default_k_members,
+                                               int default_hidden_dim,
+                                               int default_max_epochs,
+                                               int64_t buffer_len,
+                                               int64_t* out_len,
+                                               char* out_str);
+
+/*!
  * \brief Profile a continuous regression target for skewness, scale, and non-negativity.
  *
  * Computes exact sample minimum, third-moment skewness, robust scale-adaptive Huber threshold

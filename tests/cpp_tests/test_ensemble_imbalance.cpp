@@ -420,4 +420,54 @@ TEST(EnsembleImbalance, SparseObliqueAndGBDTPLFamiliesCAPI) {
   EXPECT_NE(lin_buf.find("\"linear_split_gain\":true"), std::string::npos);
 }
 
+TEST(EnsembleImbalance, NeuralEnsembleConfigsCAPI) {
+  auto fetch_nt = [](const char* task, const char* preset, int64_t n_rows, int n_num, int n_cat, int is_cuda,
+                     int k, int h, int ep) {
+    int64_t len = 0;
+    EXPECT_EQ(FLC_EnsembleNeuralConfigs(task, preset, n_rows, n_num, n_cat, is_cuda, k, h, ep, 0, &len, nullptr), 0);
+    std::string buf(static_cast<size_t>(len), '\0');
+    EXPECT_EQ(FLC_EnsembleNeuralConfigs(task, preset, n_rows, n_num, n_cat, is_cuda, k, h, ep, len, &len, &buf[0]), 0);
+    return std::string(buf.c_str());
+  };
+  const std::string j_std = fetch_nt("regression", "standard", 2000, 10, 0, 1, 8, 0, 120);
+  EXPECT_NE(j_std.find("\"tabm_neural\""), std::string::npos);
+  EXPECT_EQ(j_std.find("\"tabm_regularized\""), std::string::npos);
+  EXPECT_EQ(j_std.find("\"tabm_wide\""), std::string::npos);
+
+  const std::string j_max_reg = fetch_nt("regression", "max", 2000, 10, 0, 1, 8, 0, 120);
+  EXPECT_NE(j_max_reg.find("\"tabm_neural\""), std::string::npos);
+  EXPECT_NE(j_max_reg.find("\"tabm_regularized\""), std::string::npos);
+  EXPECT_NE(j_max_reg.find("\"tabm_wide\""), std::string::npos);
+
+  // Large wide binary table (60k x 170) keeps regularized without wide bloat.
+  const std::string j_aps = fetch_nt("binary", "max", 60000, 170, 0, 1, 8, 0, 120);
+  EXPECT_NE(j_aps.find("\"tabm_neural\""), std::string::npos);
+  EXPECT_NE(j_aps.find("\"tabm_regularized\""), std::string::npos);
+  EXPECT_EQ(j_aps.find("\"tabm_wide\""), std::string::npos);
+
+  // Explicit user override preserves single custom config.
+  const std::string j_custom = fetch_nt("regression", "max", 2000, 10, 0, 1, 12, 0, 120);
+  EXPECT_NE(j_custom.find("\"k_members\":12"), std::string::npos);
+  EXPECT_EQ(j_custom.find("\"tabm_regularized\""), std::string::npos);
+
+  // CPU on larger table avoids multi-config slowdown.
+  const std::string j_cpu_big = fetch_nt("binary", "max", 5000, 10, 0, 0, 8, 0, 120);
+  EXPECT_NE(j_cpu_big.find("\"tabm_neural\""), std::string::npos);
+  EXPECT_EQ(j_cpu_big.find("\"tabm_regularized\""), std::string::npos);
+
+  // Overflow guard: n_num=INT_MAX, n_cat=1 must not wrap signed int and enable tabm_wide.
+  const std::string j_ovf = fetch_nt("binary", "max", 1000, std::numeric_limits<int>::max(), 1, 1, 8, 0, 120);
+  EXPECT_EQ(j_ovf.find("\"tabm_wide\""), std::string::npos);
+
+  // Invalid arguments and undersized buffer handling.
+  int64_t bad_len = 0;
+  EXPECT_EQ(FLC_EnsembleNeuralConfigs("unknown", "max", 1000, 10, 0, 1, 8, 0, 120, 0, &bad_len, nullptr), -1);
+  EXPECT_EQ(FLC_EnsembleNeuralConfigs("binary", "max", 1000, 10, 0, 1, 0, 0, 120, 0, &bad_len, nullptr), -1);
+  char tiny[4] = {'X', 'X', 'X', 'X'};
+  int64_t req_len = 0;
+  ASSERT_EQ(FLC_EnsembleNeuralConfigs("binary", "standard", 1000, 10, 0, 1, 8, 0, 120, 4, &req_len, tiny), 0);
+  EXPECT_GT(req_len, 4);
+  EXPECT_EQ(tiny[0], 'X');
+}
+
 }  // namespace
