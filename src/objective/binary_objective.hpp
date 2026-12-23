@@ -67,7 +67,7 @@ class BinaryLogloss: public ObjectiveFunction {
       auto tokens = Common::Split(str.c_str(), ':');
       if (tokens.size() == 2) {
         if (tokens[0] == std::string("sigmoid")) {
-          Common::Atof(tokens[1].c_str(), &sigmoid_);
+          Common::AtofPrecise(tokens[1].c_str(), &sigmoid_);
         }
       }
     }
@@ -437,9 +437,8 @@ class BinaryLogloss: public ObjectiveFunction {
 
   std::string ToString() const override {
     std::stringstream str_buf;
-    str_buf << std::setprecision(std::numeric_limits<double>::max_digits10);
     str_buf << GetName() << " ";
-    str_buf << "sigmoid:" << sigmoid_;
+    str_buf << "sigmoid:" << CommonC::DoubleToRoundTripString(sigmoid_);
     return str_buf.str();
   }
 

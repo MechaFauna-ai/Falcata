@@ -12,6 +12,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <string>
 #include <system_error>
 #include <vector>
@@ -347,6 +348,23 @@ inline void FormatFloatingToBuf(char* buffer, const size_t buf_len, const char* 
 
 const char* ParseDoubleToken(const char* start, double* out) {
   return ParseNumber(start, out);
+}
+
+std::string DoubleToRoundTripString(const double value) {
+  char buffer[64];
+  char* end = nullptr;
+  for (int precision = 6; precision <= std::numeric_limits<double>::max_digits10; ++precision) {
+    end = FormatFloating(buffer, buffer + sizeof(buffer) - 1, precision, value);
+    if (end == nullptr) {
+      BufferTooSmall();
+    }
+    *end = '\0';
+    double parsed = 0.0;
+    if (ParseDoubleToken(buffer, &parsed) != nullptr && parsed == value) {
+      break;
+    }
+  }
+  return std::string(buffer, end);
 }
 
 namespace {

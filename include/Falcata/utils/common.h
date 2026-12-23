@@ -1410,6 +1410,12 @@ FALCATA_EXPORT void FormatSignedToBuf(char* buffer, size_t buf_len, const char* 
 FALCATA_EXPORT void FormatUnsignedToBuf(char* buffer, size_t buf_len, const char* format, uint64_t value);
 FALCATA_EXPORT void FormatFloatToBuf(char* buffer, size_t buf_len, const char* format, float value);
 FALCATA_EXPORT void FormatDoubleToBuf(char* buffer, size_t buf_len, const char* format, double value);
+/*!
+* \brief The shortest decimal text of at least 6 significant digits that Common::AtofPrecise reads back as exactly `value`:
+*        0.3 stays "0.3", where a fixed 17 digits give "0.29999999999999999". A value that 6 digits represent exactly
+*        gets the text a default std::ostream writes.
+*/
+FALCATA_EXPORT std::string DoubleToRoundTripString(double value);
 FALCATA_EXPORT void AppendFloatArrayToString(const float* data, size_t count, bool high_precision, std::string* out);
 FALCATA_EXPORT void AppendDoubleArrayToString(const double* data, size_t count, bool high_precision, std::string* out);
 
