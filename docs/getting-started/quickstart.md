@@ -103,6 +103,8 @@ labels = clf.predict(X_va)
 
 Any Falcata engine parameter (such as `quant_mode`, `quant_bins`, `cuda_precision`, `cuda_plan`, `num_gpu`, `linear_tree`) can be passed directly as keyword arguments to the estimator constructor.
 
+Beyond standard GBDT estimators, Falcata also ships standalone native C++/CUDA estimators for glass-box modeling (`EBMRegressor`, `EBMClassifier`), survival (`RandomSurvivalForest`), causal/uplift inference (`CausalForest`, `UpliftForest`), categorical-set features (`CatSetForest`), anomaly detection (`IsolationForest`), neural & kernel tabular models (`NeuralTabularModel`, `RFFKernelModel`), and uncertainty quantification (`IBUGRegressor`, `ConformalRegressor`, `ConformalClassifier`) — see [Advanced Features](../guides/advanced-features.md) and the [Python API Reference](../reference/python-api.md).
+
 ---
 
 ## 3. End-to-End GPU Workflow (CuPy / PyTorch)
@@ -158,9 +160,9 @@ For pure-tree GPU AutoML across heterogeneous tree families with native C++ spar
 
 ---
 
-## 5. Saving, Loading & LightGBM Compatibility
+## 5. Saving, Loading, Native Export & LightGBM Compatibility
 
-Falcata supports two model file formats, auto-detected by file extension on save and by magic bytes on load:
+Falcata supports two native model file formats (auto-detected by file extension on save and by magic bytes on load), plus zero-dependency C++ exporters to ONNX, Treelite, PMML 4.4, and synthesisable FPGA Verilog RTL:
 
 ```python
 # 1. Falcata Binary (.falb) — ~10x smaller, faster to load, bit-identical predictions
@@ -174,6 +176,12 @@ booster.save_model("model.txt")
 
 # Loading auto-detects .falb vs text by magic header regardless of extension
 loaded = flc.Booster(model_file="model.falb")
+
+# 3. Zero-dependency native export (ONNX, Treelite JSON / Model, PMML 4.4, FPGA Verilog RTL)
+booster.export_onnx("model.onnx")
+booster.export_treelite_json("model_treelite.json")
+booster.export_pmml("model.pmml")
+booster.export_fpga("fpga_out", target="generic", input="float32")
 ```
 
 To convert existing models from the command line without writing Python:
@@ -183,4 +191,4 @@ python -m falcata convert model.txt model.falb
 python -m falcata convert model.falb model.txt
 ```
 
-See [Model Formats, Importers & LightGBM Compatibility](../guides/formats-and-compatibility.md) for details on pickle payloads, `from_xgboost`, and `from_catboost`.
+See [Model Formats, Importers & LightGBM Compatibility](../guides/formats-and-compatibility.md) for details on pickle payloads, `from_xgboost`, `from_catboost`, and native export options.

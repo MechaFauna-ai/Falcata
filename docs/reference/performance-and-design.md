@@ -4,6 +4,20 @@ Falcata is developed with strict performance gates, bit-identity verification, a
 
 ---
 
+## Headline Benchmarks (Falcata v1.5 / `master`)
+
+- **TabArena-Lite 51-dataset AutoML benchmark (`r0f0`, 1× NVIDIA RTX 5090, 0% imputed)**:
+  - `DiverseEnsemble` (`preset="max"`) reaches **1458 Elo** (**50.5 s/1K** median train, **0.107 s/1K** median predict), beating RealMLP (1425 Elo, 2,792 s/1K), TabM-A (1408 Elo, 6,016 s/1K), CatBoost tuned+ensembled on **72.5%** (37/51), XGBoost tuned+ensembled on **76.5%** (39/51), LightGBM tuned+ensembled on **66.7%** (34/51), and TabM tuned+ensembled on **52.9%** (27/51).
+  - Pure-tree `preset="standard"` breaks **1403 Elo** in **13.9 s/1K** median train and **0.035 s/1K** median predict (beating CatBoost tuned+ensembled on **58.8%**, 30/51), while pure-tree `preset="fast"` reaches **1367 Elo** in **4.7 s/1K** train and **0.019 s/1K** predict.
+- **10-dataset Imbalanced AutoML benchmark (`selector="pr_auc_blend"`, matched 240 s time limit)**:
+  - `preset="max"` (**`0.50321`** mean PR-AUC, **21.1×** faster inference) and pure-tree `preset="standard"` (**`0.50295`** mean PR-AUC, **53.1×** faster inference) both beat AutoGluon-Best (`0.50250`), while `preset="fast"` reaches **`0.50188`** (**5.0×** faster training, **94.7×** faster inference).
+- **QuickScorer & AutoCompressor small-batch/wide-forest acceleration (#1028, #1029)**:
+  - L1 active-feature super-tiling, adaptive L2 tree-chunking (`block_size=0` auto), and bit-exact block-parallel execution accelerate 8-thread `v-QuickScorer` on 3,000-tree ensembles by **2.1×–6.0×** at small batches (`N=1..64`) and up to **1.33×** on wide 90-feature forests (`N=1000`), while small-batch CPU calibration in `auto`/`dynamic` prevents `N=1` GPU routing regressions (up to **23×** faster `N=1`).
+- **FPGA Verilog RTL export feasibility (#956)**:
+  - End-to-end Yosys + nextpnr place-and-route and Verilator/Icarus simulation across XC7, ECP5, and Gowin Tang Nano 20K targets show deterministic **single-digit to tens-of-nanosecond** pipelined inference with bit-exact C++/RTL parity. See [`docs/2026-12-20_fpga-export-feasibility-report.md`](https://github.com/MechaFauna-ai/Falcata/blob/master/docs/2026-12-20_fpga-export-feasibility-report.md).
+
+---
+
 ## Headline Benchmarks (Falcata 1.4.0)
 
 Falcata 1.4.0 adds single-GPU pure-tree diverse ensembling (`DiverseEnsemble`) and unified C++ lossless forest compression (`falcata.compress`), alongside broad GPU/CPU speedups:
@@ -39,6 +53,7 @@ See the [Falcata 1.3.0 Release Notes](../release-notes/1.3.0.md) for the complet
 Detailed benchmark logs, kernel-level ablations, failed optimization attempts, and architecture design specs live directly in the GitHub repository:
 
 ### Performance & Benchmarking
+- [`docs/2026-12-20_fpga-export-feasibility-report.md`](https://github.com/MechaFauna-ai/Falcata/blob/master/docs/2026-12-20_fpga-export-feasibility-report.md) — Synthesis, place-and-route, resource fit, comparator sharing, and latency benchmarks for `export_fpga` across XC7, ECP5, and Gowin targets.
 - [`docs/2026-12-13_diverse-trees-vs-sota-automl.md`](https://github.com/MechaFauna-ai/Falcata/blob/master/docs/2026-12-13_diverse-trees-vs-sota-automl.md) — 10-dataset 90:10 benchmark of Falcata `DiverseEnsemble` & `falcata.compress` against AutoGluon 1.6.3, FLAML 2.8.0, and AMLB 1h/4h leaderboards.
 - [`docs/2026-12-13_diverse-tree-ensemble-automl-analysis.md`](https://github.com/MechaFauna-ai/Falcata/blob/master/docs/2026-12-13_diverse-tree-ensemble-automl-analysis.md) — Ablation analysis of diverse tree families, native selectors, and single-Booster compilation.
 - [`docs/performance.md`](https://github.com/MechaFauna-ai/Falcata/blob/master/docs/performance.md) — End-to-end CUDA optimization diary, ablations, quantized vs non-quantized comparisons, predictor cost model calibration (section 8), Random Forest benchmarks (sections 10m/10r/10u), and vector-leaf measurements (section 11).
@@ -55,6 +70,7 @@ Detailed benchmark logs, kernel-level ablations, failed optimization attempts, a
 - [`docs/design/nccl-level-allreduce-plan.md`](https://github.com/MechaFauna-ai/Falcata/blob/master/docs/design/nccl-level-allreduce-plan.md) — Multi-GPU NCCL level all-reduce design.
 - [`docs/design/binary-model-format-plan.md`](https://github.com/MechaFauna-ai/Falcata/blob/master/docs/design/binary-model-format-plan.md) — `.falb` binary model format specification.
 - [`docs/design/format-compatibility.md`](https://github.com/MechaFauna-ai/Falcata/blob/master/docs/design/format-compatibility.md) — LightGBM interchange invariants and versioning rules.
+- [`docs/design/fpga-export.md`](https://github.com/MechaFauna-ai/Falcata/blob/master/docs/design/fpga-export.md) — First-class FPGA Verilog-2001 RTL exporter IR, comparator sharing, pipelining, and reload architecture.
 - [`docs/design/cuda-metadata-compatibility.md`](https://github.com/MechaFauna-ai/Falcata/blob/master/docs/design/cuda-metadata-compatibility.md) — CUDA metadata compatibility notes.
 
 ### Release PR Audits

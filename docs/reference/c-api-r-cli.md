@@ -35,7 +35,7 @@ Most C API functions return `0` on success and `-1` on failure; call `FLC_GetLas
 - **Creation & cloning**: `FLC_BoosterCreate`, `FLC_BoosterCreateFromModelfile`, `FLC_BoosterLoadModelFromString`, `FLC_BoosterCreateFromBinary`, `FLC_BoosterClone`, `FLC_BoosterFree`
 - **Foreign importers (Falcata)**: `FLC_BoosterCreateFromXGBoostJson`, `FLC_BoosterCreateFromXGBoostFile`, `FLC_BoosterCreateFromCatBoostJson`, `FLC_BoosterCreateFromCatBoostFile`
 - **Training iterations**: `FLC_BoosterUpdateOneIter`, `FLC_BoosterUpdateOneIterCustom`, `FLC_BoosterUpdateManyIters`, `FLC_BoosterUpdateManyItersWithEval`, `FLC_CVBoostersUpdateManyItersWithEval`, `FLC_BoosterRollbackOneIter`, `FLC_BoosterRefit`
-- **Structure & state**: `FLC_BoosterAddValidData`, `FLC_BoosterResetTrainingData`, `FLC_BoosterResetParameter`, `FLC_BoosterSetRowMult`, `FLC_BoosterMerge`, `FLC_BoosterShuffleModels`, `FLC_BoosterGetCurrentIteration`, `FLC_BoosterNumModelPerIteration`, `FLC_BoosterNumberOfTotalModel`, `FLC_BoosterGetNumClasses`, `FLC_BoosterGetNumFeature`, `FLC_BoosterGetFeatureNames`, `FLC_BoosterValidateFeatureNames`, `FLC_BoosterGetLinear`, `FLC_BoosterGetLeafValueDim`, `FLC_BoosterGetLoadedParam`, `FLC_BoosterGetEvalCounts`, `FLC_BoosterGetEvalNames`, `FLC_BoosterGetEval`, `FLC_BoosterGetNumPredict`, `FLC_BoosterGetPredict`, `FLC_BoosterGetLeafValue`, `FLC_BoosterSetLeafValue`, `FLC_BoosterFeatureImportance`, `FLC_BoosterGetUpperBoundValue`, `FLC_BoosterGetLowerBoundValue`
+- **Structure & state**: `FLC_BoosterAddValidData`, `FLC_BoosterResetTrainingData`, `FLC_BoosterResetParameter`, `FLC_BoosterSetRowMult`, `FLC_BoosterSetFeatureViews`, `FLC_BoosterMerge`, `FLC_BoosterShuffleModels`, `FLC_BoosterGetCurrentIteration`, `FLC_BoosterNumModelPerIteration`, `FLC_BoosterNumberOfTotalModel`, `FLC_BoosterGetNumClasses`, `FLC_BoosterGetNumFeature`, `FLC_BoosterGetFeatureNames`, `FLC_BoosterValidateFeatureNames`, `FLC_BoosterGetLinear`, `FLC_BoosterGetLeafValueDim`, `FLC_BoosterGetLoadedParam`, `FLC_BoosterGetEvalCounts`, `FLC_BoosterGetEvalNames`, `FLC_BoosterGetEval`, `FLC_BoosterGetNumPredict`, `FLC_BoosterGetPredict`, `FLC_BoosterGetLeafValue`, `FLC_BoosterSetLeafValue`, `FLC_BoosterFeatureImportance`, `FLC_BoosterGetUpperBoundValue`, `FLC_BoosterGetLowerBoundValue`
 
 ### Prediction (GPU & CPU)
 
@@ -52,9 +52,15 @@ Most C API functions return `0` on success and `-1` on failure; call `FLC_GetLas
   - `FLC_BoosterPredictForArrowStream`, `FLC_BoosterPredictForColumnArrays`, `FLC_BoosterPredictForColumnArraysFastInit`, `FLC_BoosterPredictForColumnArraysFast`
   - `FLC_BoosterPredictForFile`, `FLC_BoosterPredictForFileToArray`, `FLC_BoosterFreePredictForFileResult`, `FLC_BoosterCalcNumPredict`, `FLC_FastConfigFree`, `FLC_BoosterConvertRawScores`
 
-### Model Serialization & Inspection
+- **Uncertainty, PGBM & Distributional Prediction**:
+  - `FLC_BoosterPredictVirtualEnsembleForMat`, `FLC_BoosterVirtualEnsembleOutputWidth` — Single-pass virtual-ensemble mean & uncertainty scoring.
+  - `FLC_BoosterPredictPGBMForMat`, `FLC_BoosterCalibratePGBM` — PGBM leaf variance propagation and NLL `tree_correlation` calibration.
+  - `FLC_BoosterDistributionalIntervals` — Analytical prediction intervals for `distributional` boosters.
+
+### Model Serialization, Native Export & Inspection
 
 - **Text & FALB Binary**: `FLC_BoosterSaveModel`, `FLC_BoosterSaveModelToString`, `FLC_BoosterSaveModelToStringOwned`, `FLC_BoosterSaveModelToBinary`, `FLC_BoosterSaveModelToBinaryOwned`
+- **Zero-dependency native exporters (ONNX, Treelite, PMML & FPGA RTL)**: `FLC_BoosterExportOnnxOwned`, `FLC_BoosterExportTreeliteJsonOwned`, `FLC_BoosterExportPmmlOwned`, `FLC_BoosterExportFpga`
 - **Model inspection**: `FLC_BoosterDumpModel`, `FLC_BoosterDumpModelOwned`, `FLC_BoosterDumpSingleTreeOwned`, `FLC_BoosterGetTreesToDataFrameSizes`, `FLC_BoosterTreesToDataFrame`, `FLC_BoosterGetTreesToDataFrameVectorSizes`, `FLC_BoosterTreesToDataFrameVector`, `FLC_BoosterGetSplitThresholdsOwned`, `FLC_BoosterInspectStructure`, `FLC_BoosterExtractTreeSubset`
 
 *(Note: `*_Owned` functions allocate exact-sized buffers inside `lib_falcata` so callers avoid double-pass size queries; free them with `FLC_FreeOwnedBuffer` or `FLC_FreeOwnedDoubleBuffer`.)*
@@ -76,6 +82,15 @@ Most C API functions return `0` on success and `-1` on failure; call `FLC_GetLas
 ### Isolation Forest
 
 - **Native CPU/CUDA Isolation Forest**: `FLC_IsolationForestFit`, `FLC_IsolationForestScore`, `FLC_IsolationForestComputeOffset`, `FLC_IsolationForestSaveToFile`, `FLC_IsolationForestSaveToBuffer`, `FLC_IsolationForestLoadFromFile`, `FLC_IsolationForestLoadFromBuffer`, `FLC_IsolationForestGetMetadata`, `FLC_IsolationForestFree`
+
+### Specialized Native Models & Conformal Uncertainty
+
+- **Causal & Uplift Forests**: `FLC_CausalForestFit`, `FLC_CausalForestPredict`, `FLC_CausalForestPredictInterval`, `FLC_CausalForestEstimateATE`, `FLC_UpliftMetrics`, `FLC_CausalForestGetInfo`, `FLC_CausalForestSaveToFile`, `FLC_CausalForestSaveToBuffer`, `FLC_CausalForestLoadFromFile`, `FLC_CausalForestLoadFromBuffer`, `FLC_CausalForestFree`
+- **Conformal Prediction**: `FLC_ConformalExpDecayWeights`, `FLC_ConformalQuantile`, `FLC_ConformalRegressionCalibrate`, `FLC_ConformalRegressionPredict`, `FLC_ConformalCVPlusPrepare`, `FLC_ConformalCVPlusPredict`, `FLC_ConformalClassifyCalibrate`, `FLC_ConformalClassifyPredict`, `FLC_ConformalRegressionMetrics`, `FLC_ConformalClassificationMetrics`
+- **IBUG (Instance-Based Tree Uncertainty)**: `FLC_IBUGCreate`, `FLC_IBUGFree`, `FLC_IBUGPredict`, `FLC_IBUGCalibrate`
+- **Explainable Boosting Machines (EBM / GA2M)**: `FLC_EBMFit`, `FLC_EBMFree`, `FLC_EBMPredict`, `FLC_EBMExplainLocal`, `FLC_EBMGetMetadata`, `FLC_EBMGetFeatureBinning`, `FLC_EBMGetTerm`, `FLC_EBMSaveToFile`, `FLC_EBMSaveToBuffer`, `FLC_EBMLoadFromFile`, `FLC_EBMLoadFromBuffer`, `FLC_EBMSetMetadataStrings`, `FLC_EBMGetMetadataStrings`
+- **Random Survival Forests**: `FLC_SurvivalForestFit`, `FLC_SurvivalForestFree`, `FLC_SurvivalForestPredictRisk`, `FLC_SurvivalForestPredictCHF`, `FLC_SurvivalForestPredictSurvival`, `FLC_SurvivalForestGetInfo`, `FLC_SurvivalForestGetConfig`, `FLC_SurvivalForestSetFeatureNames`, `FLC_SurvivalForestGetFeatureNames`, `FLC_SurvivalForestSaveToFile`, `FLC_SurvivalForestSaveToBuffer`, `FLC_SurvivalForestLoadFromFile`, `FLC_SurvivalForestLoadFromBuffer`, `FLC_SurvivalConcordanceIndex`, `FLC_SurvivalIntegratedBrierScore`
+- **Categorical-Set Decision Forests (`CatSetForest`)**: `FLC_CatSetForestFit`, `FLC_CatSetForestFree`, `FLC_CatSetForestPredict`, `FLC_CatSetForestGetInfo`, `FLC_CatSetForestGetConfig`, `FLC_CatSetForestSaveToFile`, `FLC_CatSetForestSaveToBuffer`, `FLC_CatSetForestLoadFromFile`, `FLC_CatSetForestLoadFromBuffer`, `FLC_CatSetForestSetVocab`, `FLC_CatSetForestGetVocab`
 
 ### Lossless Forest Compression & Native Compilers
 

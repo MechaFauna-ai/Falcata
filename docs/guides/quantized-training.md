@@ -102,7 +102,7 @@ When `quant_mode="none"` and `deterministic=False` (default):
 When you set **`deterministic=True`** on CUDA:
 
 - **If `quant_mode` is `"auto"` (unset)** and the configuration supports quantization: Falcata automatically selects **`quant_mode="fixedpoint"`** at the finest safe `quant_bins` for the dataset — giving deterministic, cross-GPU bit-identical models at full-precision quality and high speed.
-- **If `quant_mode="none"` is set explicitly** (or the request uses a feature where `deterministic=True` keeps the CPU-matching non-quantized path by default, such as forced splits, monotone constraints, interaction constraints, or single-target vector-leaf trees — though monotone and interaction constraints do support explicit `quant_mode="stochastic"` or `"fixedpoint"`): Falcata keeps non-quantized training and enables **`nonquant_deterministic:on`**, which accumulates every histogram in **64-bit fixed point** (exact power-of-two per-tree scaling via `scalbnf` + branchless lo/hi 32-bit integer atomics with carry propagation) so every run produces the exact same bits.
+- **If `quant_mode="none"` is set explicitly** (or the request uses a feature where `deterministic=True` keeps the CPU-matching non-quantized path by default, such as forced splits, monotone constraints, interaction constraints, or single-target vector-leaf trees — though monotone and interaction constraints do support explicit `quant_mode="stochastic"` or `"fixedpoint"`): Falcata keeps non-quantized training and enables **`nonquant_deterministic:on`**, which accumulates every histogram in **64-bit fixed point** (exact power-of-two per-tree scaling via `scalbnf` + branchless lo/hi 32-bit integer atomics with carry propagation) so every run produces the exact same bits. *(Note: `tree_growth="oblivious"` with `deterministic=True` and explicit `quant_mode="none"` raises a fatal error on CUDA; leave `quant_mode="auto"` or set `quant_mode="fixedpoint"` for deterministic oblivious trees.)*
 
 You can also force non-quantized determinism directly without changing `quant_mode="auto"` via:
 
@@ -120,7 +120,8 @@ Even with `deterministic=True`, the following modes are **not** guaranteed run-t
 - **Multi-GPU training (`num_gpu > 1`)**: NCCL histogram all-reduce order can differ across runs and from single-GPU models.
 - **Ranking objectives**: `lambdarank` with `deterministic=False` uses floating-point `atomicAdd_block` in its gradient kernel; `deterministic=True` selects its ordered kernel (`rank_xendcg`, `query_softmax`, and `yetirank` use zero-atomic block/two-pass reductions, though `config.h` lists ranking conservatively as an exception).
 - **Multi-target vector-leaf trees (`tree_mode="vector_leaf"`)** without quantization.
-- **Linear trees (`linear_tree=True`)**: `nonquant_deterministic` does not cover `linear_tree=True` histogram accumulation on CUDA (the FP64 linear-tree Gram reduction itself is already a fixed-order deterministic reduction; Ozaki II Tensor Cores are selected purely for speed).
+- **Linear trees (`linear_tree=True`) & GBDT-PL (`linear_split_gain=True`)**: `nonquant_deterministic` does not cover `linear_tree=True` histogram accumulation on CUDA (the FP64 linear-tree Gram reduction itself is already a fixed-order deterministic reduction; Ozaki II Tensor Cores are selected purely for speed). Split-time GBDT-PL (`linear_split_gain=True`) bypasses quantized gradient discretization on CUDA and uses atomic-free FP64 normal equations.
+- **Era splitting (`era_split_mode != "none"`)**: Uses FP64 atomic per-era histograms on CUDA and rejects `deterministic=True` and explicit quantized `quant_mode` (use CPU if bit-identical era-split determinism is required).
 
 ### 4. CPU Determinism
 

@@ -1,6 +1,6 @@
 # Batched GPU Ensembles & All-Folds-at-Once CV
 
-Falcata's batched ensemble engine (`CUDAEnsembleTrainer` via `FLC_EnsembleTrainCUDAEx2` / `FLC_EnsembleTrainCUDAEx`, and its OpenMP CPU counterpart `FLC_EnsembleTrainCPUEx`) trains **K independent boosting or forest chains in parallel** while sharing one immutable binned `Dataset`. On GPU, every member reads the same quantized bin matrix in VRAM and executes concurrently on its own non-blocking CUDA stream (preserving `device_tree` and `device_level_graph`, with dynamic slot work-stealing and hot-slot tree-learner reuse across waves). You avoid K-fold dataset repacking, amortize host launch overhead, and saturate wide GPUs across:
+Falcata's batched ensemble engine (`CUDAEnsembleTrainer` via `FLC_EnsembleTrainCUDAEx3` / `FLC_EnsembleTrainCUDAEx2` / `FLC_EnsembleTrainCUDAEx`, and its OpenMP CPU counterpart `FLC_EnsembleTrainCPUEx2` / `FLC_EnsembleTrainCPUEx`) trains **K independent boosting or forest chains in parallel** while sharing one immutable binned `Dataset`, with native wall-clock `time_limit` support. On GPU, every member reads the same quantized bin matrix in VRAM and executes concurrently on its own non-blocking CUDA stream (preserving `device_tree` and `device_level_graph`, with dynamic slot work-stealing and hot-slot tree-learner reuse across waves). You avoid K-fold dataset repacking, amortize host launch overhead, and saturate wide GPUs across:
 
 - **Heterogeneous multi-family ensembles** mixing GBDT, Extra-Trees GBDT, GPU-native fast DART, Random Forests (RF), Extremely Randomized Forests (ERT), oblivious trees (`tree_growth="oblivious"`), and sparse/multi-scale oblique trees in a single GPU pass (see also [Diverse Ensembles & AutoML](diverse-ensembles-automl.md))
 - **Seed / bagging ensembles** (`flc.Ensemble` with `flc.Bags`)
@@ -54,10 +54,11 @@ ens = flc.Ensemble(
         "max_depth": [5, 5, 6, 6, 6, 7, 7, 8],
     },
     feature_sampling="per_member",   # or "shared_per_iter"
-    pack="lockstep",                 # or "bucketed" (groups members by tree shape across waves)
+    pack="lockstep",                 # or "bucketed" (groups members by tree shape; preserves caller order when time_limit is set)
     num_boost_round=300,
 )
-ens.fit(X_train, y_train)
+ens.fit(X_train, y_train, time_limit=60.0)  # optional soft wall-clock budget in seconds
+# Check ens.time_limit_reached_ and ens.cost_report()["time_limit_reached"]
 ```
 
 ### Parameter override classes
@@ -66,10 +67,10 @@ Every key in `overrides` is validated and reported in `ens.cost_report()["overri
 
 | Class | Parameters | Behavior |
 | --- | --- | --- |
-| **Free** | `boosting` (`gbdt`/`rf`/`dart`), `tree_growth` (`leaf_wise`/`oblivious`), `split_axis`, `honest`, `learning_rate`, `lambda_l1`, `lambda_l2`, `path_smooth`, `min_gain_to_split`, `min_data_in_leaf`, `min_sum_hessian_in_leaf`, `focal_gamma`, `focal_alpha`, `scale_pos_weight`, `is_unbalance`, `post_prune_gamma`, `extra_trees`, `cat_random_search`, `rf_breiman_leaves`, seeds | Vary freely across members with zero structural overhead, enabling heterogeneous multi-family execution (GBDT, ET-GBDT, DART, RF/ERT, oblivious, oblique) in one shared-`Dataset` pass. (`LogUniform` produces continuous floats; pass explicit lists or callables for integer parameters.) |
-| **Shape** | `max_depth`, `num_leaves`, `num_iterations` (and aliases `n_estimators`, `num_trees`, etc.) | Members with smaller round counts drop out when finished; use `pack="bucketed"` to group similar tree shapes into the same wave. |
+| **Free** | `boosting` (`gbdt`/`rf`/`dart`), `tree_growth` (`leaf_wise`/`oblivious`), `split_axis`, `honest`, `learning_rate`, `lambda_l1`, `lambda_l2`, `path_smooth`, `min_gain_to_split`, `min_data_in_leaf`, `min_sum_hessian_in_leaf`, `focal_gamma`, `focal_alpha`, `asl_gamma_neg`, `binary_pos_margin`, `scale_pos_weight`, `is_unbalance`, `post_prune_gamma`, `extra_trees`, `cat_random_search`, `missing_value_policy`, `rf_breiman_leaves`, `rf_leaf_smoothing`, DART drop parameters, seeds | Vary freely across members with zero structural overhead, enabling heterogeneous multi-family execution (GBDT, ET-GBDT, DART, RF/ERT, oblivious, oblique) in one shared-`Dataset` pass. (`LogUniform` produces continuous floats; pass explicit lists or callables for integer parameters.) |
+| **Shape** | `max_depth`, `num_leaves`, `num_iterations` (and aliases `n_estimators`, `num_trees`, etc.) | Members with smaller round counts drop out when finished; use `pack="bucketed"` to group similar tree shapes into the same wave (when `time_limit` is set, `pack="bucketed"` preserves caller order so higher-priority members train first). |
 | **Work** | `bagging_fraction`, `feature_fraction` | Validated and tracked. Under `feature_sampling="shared_per_iter"`, all members share the base `feature_fraction` mask per iteration (per-member `feature_fraction` overrides are rejected). |
-| **Immutable** | `objective`, `use_quantized_grad`, `quant_mode`, `num_grad_quant_bins`, `stochastic_rounding`, `quant_train_renew_leaf`, `deterministic`, `cuda_precision`, `max_bin`, `device_type`, `data_random_seed`, `linear_tree`, `bagging_by_query`, `data_sample_strategy`, `reg_sqrt`, `pos_bagging_fraction`, `neg_bagging_fraction`, `forcedsplits_filename`, `num_gpu` | Must be shared across the ensemble (and supported by the single-GPU/CPU ensemble engine); overriding raises `FalcataError`. |
+| **Immutable** | `objective`, `use_quantized_grad`, `quant_mode`, `num_grad_quant_bins`, `stochastic_rounding`, `quant_train_renew_leaf`, `deterministic`, `cuda_precision`, `max_bin`, `device_type`, `data_random_seed`, `linear_tree`, `bagging_by_query`, `data_sample_strategy`, `reg_sqrt`, `pos_bagging_fraction`, `neg_bagging_fraction`, `forcedsplits_filename`, `num_gpu` | Must be shared across the ensemble (and supported by the single-GPU/CPU ensemble engine — features such as `tree_mode="vector_leaf"`, `era_split_mode`, `nesterov`, `pgbm_leaf_variance`, `langevin`, and `model_shrink_rate` are rejected by `CUDAEnsembleTrainer`); overriding raises `FalcataError`. |
 
 ### Diagnostics with `cost_report()`
 
@@ -78,7 +79,7 @@ report = ens.cost_report()
 # Keys include:
 # - num_members, slots_allocated, num_waves_initial
 # - completed_iterations, total_trees_trained, idle_member_steps
-# - peak_vram_mb, slot_init_ms, train_ms
+# - peak_vram_mb, slot_init_ms, train_ms, time_limit_reached
 # - override_classes, feature_fraction, estimated_column_union_fraction
 # - padding_trees_for_strided_predict
 # - tomek_rows_removed, tomek_ms
@@ -92,11 +93,11 @@ report = ens.cost_report()
 
 - **Supported objectives & metrics**:
   - **Regression L2**: `l2` / `rmse`
-  - **Binary / Focal**: `binary_logloss` / `binary_focal`
+  - **Binary / Focal**: `binary_logloss`, `binary_focal`, or exact `average_precision` (PR-AUC; falls back to sequential CV if any validation fold has zero positive weight)
   - **Multiclass** (`multiclass` / `softmax`, `num_class >= 2`): `multi_logloss` / `multi_error` (`multi_error_top_k=1`). Uses GPU class-weight init, zero-spill single-`exp()` softmax gradients across all class counts, and class-parallel wave execution across up to `min(K * C, 16)` concurrent GPU slots (with deferred valid-loss readback when early stopping is disabled). Returns `(N, C)` probability OOF arrays when `return_oof=True`.
   - **Ranking** (`lambdarank`, `rank_xendcg`, `query_softmax`, `yetirank` with `Dataset(..., group=...)`, no `position` debiasing, and a single `eval_at` cutoff such as `eval_at=[5]`): `ndcg@k` (evaluated natively on GPU via warp/shared-memory bitonic sort and iterative top-k kernels with exact ascending-index tie-breaking, and maximized during early stopping). Automatically uses query-preserving `GroupKFold` when `folds=None`, and validates query integrity on custom/time-series folds so no query spans train and validation. Note: for stochastic ranking objectives (`rank_xendcg`, `yetirank`), batched CV seeds per-query RNG streams by global query index (`objective_seed + global_q`), whereas sequential CV renumbers queries within each fold; for `Ensemble` without fold validation, `query_softmax` and `yetirank` also accept continuous labels directly.
 - **Supported fold layouts**: complete disjoint fold partitions (`KFold`, `StratifiedKFold`, `GroupKFold`, or explicit `(train_idx, valid_idx)` tuples) **or** chronological contiguous training ranges with disjoint validation folds (`flc.TimeSeriesSplit` or `sklearn.model_selection.TimeSeriesSplit`).
-- **Exclusions**: custom `fobj`/`feval`/`fpreproc`, `init_model`, `eval_train_metric`, `Dataset.init_score`, and `early_stopping` with non-zero `min_delta` or `min_iterations` fall back to the legacy CV loop under `batched="auto"`.
+- **Exclusions**: custom `fobj`/`feval`/`fpreproc`, `init_model`, `eval_train_metric`, `Dataset.init_score`, `early_stopping` with non-zero `min_delta` or `min_iterations`, and single-model-only modes (`langevin=True`, `model_shrink_rate > 0`, `tree_mode="vector_leaf"`, `era_split_mode`, `nesterov=True`, `pgbm_leaf_variance=True`, `feature_neutral_lambda > 0`) fall back to the legacy CV loop under `batched="auto"`.
 
 - When `batched="auto"` and `device_type` is unset (or `"cpu"`), `flc.cv()` stays on the standard CV loop so CPU callers are never moved onto the GPU unexpectedly.
 - When `batched=True`, or when batched-only options (`return_oof=True`, `early_stopping_mode="per_fold"`, or `seeds="per_member"`) are requested on an ineligible configuration, `flc.cv()` raises a `FalcataError` explaining why the batched path could not be used rather than silently discarding requested outputs.
@@ -153,7 +154,7 @@ valid_mask = ~np.isnan(res["oof_predictions"][:, 0])
 ```
 
 !!! tip "Exact best-iteration OOF snapshots"
-    When `return_oof=True` and early stopping is active (`"mean"` or `"per_fold"`), Falcata snapshots each fold's held-out validation scores on GPU whenever the best metric improves (evaluating the exact requested metric: MSE for `l2`, RMSE for `rmse`, clamped logloss for `binary_logloss`, focal loss for `binary_focal`, softmax logloss for `multi_logloss`, top-1 error for `multi_error`, or `ndcg@k` for ranking). The returned `oof_predictions` match each fold booster evaluated at its `best_iteration` (with `NaN` on rows never assigned to any validation fold, such as `TimeSeriesSplit` burn-in or gap rows).
+    When `return_oof=True` and early stopping is active (`"mean"` or `"per_fold"`), Falcata snapshots each fold's held-out validation scores on GPU whenever the best metric improves (evaluating the exact requested metric: MSE for `l2`, RMSE for `rmse`, clamped logloss for `binary_logloss`, focal loss for `binary_focal`, exact PR-AUC for `average_precision`, softmax logloss for `multi_logloss`, top-1 error for `multi_error`, or `ndcg@k` for ranking). The returned `oof_predictions` match each fold booster evaluated at its `best_iteration` (with `NaN` on rows never assigned to any validation fold, such as `TimeSeriesSplit` burn-in or gap rows).
 
 ---
 

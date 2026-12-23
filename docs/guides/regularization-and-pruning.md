@@ -69,7 +69,7 @@ Unlike pre-pruning, **XGBoost-style bottom-up post-pruning** (`post_prune_gamma`
 | `bagging_freq` | `subsample_freq` | `0` | Perform bagging every `k` iterations (`0` disables bagging). Required to be non-zero for `boosting="rf"`. |
 | `bagging_seed` | — | `3` | Seed for row bagging. On CUDA, bagging uses a single-pass Philox4x32-10 ballot scan (`bagging_fused_scan`). |
 | `bagging_by_query` | — | `false` | Sample entire query groups together rather than individual rows (for ranking tasks). |
-| `data_sample_strategy` | — | `"bagging"` | `"bagging"` or `"goss"` (Gradient-based One-Side Sampling, configured with `top_rate` and `other_rate`). |
+| `data_sample_strategy` | — | `"bagging"` | `"bagging"`, `"goss"` (Gradient-based One-Side Sampling with `top_rate`/`other_rate`), or `"mvs"` (GPU/CPU Minimal Variance Sampling, see below). |
 
 ---
 
@@ -102,7 +102,7 @@ By default (`missing_value_policy="default_direction"`), Falcata learns the grad
 | `"random_local_imputation"` | Samples a routing bin from the node's Hessian-weighted observed bin distribution (controlled by `missing_imputation_seed`, default `29`), adding diversity across trees and ensembles. |
 
 !!! note "Supported tree modes for local imputation"
-    `missing_value_policy="local_imputation"` and `"random_local_imputation"` require `tree_growth="leaf_wise"`, `split_axis="axis_aligned"`, and scalar-leaf trees (`tree_mode="scalar_leaf"`). Combining them with `tree_growth="oblivious"`, `split_axis="sparse_oblique"`, or `tree_mode="vector_leaf"` raises `FalcataError`.
+    `missing_value_policy="local_imputation"` and `"random_local_imputation"` require `tree_growth="leaf_wise"`, `split_axis="axis_aligned"`, and scalar-leaf trees (`tree_mode="scalar"`). Combining them with `tree_growth="oblivious"`, `split_axis="sparse_oblique"`, or `tree_mode="vector_leaf"` raises `FalcataError`.
 
 ---
 
@@ -136,11 +136,13 @@ params = {
 
 Features `0` and `1` may interact with each other, and `2`, `3`, `4` may interact with each other, but splits from group 1 will never appear in the same branch as splits from group 2.
 
-### Feature Cost & Forced Splits
+### Feature Cost, Forced Splits, Feature Neutralization & Nesterov Acceleration
 
 - `feature_contri`: Per-feature split-gain multipliers (default `1.0` per feature).
-- `cegb_tradeoff`, `cegb_penalty_split`, `cegb_penalty_feature_lazy`, `cegb_penalty_feature_coupled`: Cost-Effective Gradient Boosting feature-acquisition penalties.
+- `cegb_tradeoff` (alias `penalties_coefficient`), `cegb_penalty_split`, `cegb_penalty_feature_lazy` (alias `per_object_feature_penalties`), `cegb_penalty_feature_coupled` (alias `first_feature_use_penalties`): Cost-Effective Gradient Boosting feature-acquisition penalties — supported on CPU and single-GPU CUDA for both leaf-wise and **oblivious** (`tree_growth="oblivious"`) trees (see [Advanced Features §25](advanced-features.md)).
 - `forcedsplits_filename`: Path to a JSON file prescribing fixed top-of-tree splits.
+- **In-training Feature-Neutral Boosting** (`feature_neutral_lambda`, `feature_neutral_per_era`, `feature_neutral_max_features`): Projects out linear feature exposure from gradients during training on CPU and CUDA (see [Advanced Features §23](advanced-features.md)).
+- **Nesterov-Accelerated Gradient Boosting (AGB)** (`nesterov=True` with adaptive restart): Lookahead momentum boosting on CPU and CUDA (see [Advanced Features §15](advanced-features.md)).
 
 ---
 

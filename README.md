@@ -84,11 +84,15 @@ What makes it fast
   default configuration on all 113 benchmark cells with device input (median
   2.84x; [docs/performance.md section 8](docs/performance.md#8-gpu-inference-the-native-cuda-predictor)),
   with an opt-in deterministic mode that gives the CPU predictor's results;
-  device arrays stay on the device end to end, and `falcata.predict_many`
-  scores many models in one call. For deployment, `falcata.compress()` compiles
-  models natively in C++ via lossless QuickScorer / v-QuickScorer / RapidScorer,
-  Painsky & Rosset entropy coding (`.flca` / `FENC`), Algebraic Decision
-  Diagrams, FIL/C/LLVM/Tensor backends, an empirical `dynamic` CPU↔CUDA router,
+  device arrays stay on the device end to end, `pred_contrib=True` and
+  `pred_interactions=True` compute Gauss-Legendre Quadrature-TreeSHAP values and
+  GPU pairwise SHAP interactions, and `falcata.predict_many` scores many models in
+  one call. For deployment, `falcata.compress()` compiles models natively in C++
+  via lossless QuickScorer / v-QuickScorer / RapidScorer (with L1 active-feature
+  tiling, adaptive L2 tree-chunking, and bit-exact block-parallel small-batch
+  execution), Painsky & Rosset entropy coding (`.flca` / `FENC`), Algebraic
+  Decision Diagrams, FIL/C/LLVM/Tensor backends, an empirical `dynamic`
+  CPU↔CUDA router (with small-batch CPU calibration below the GPU crossover),
   and Born-Again single-tree compilation (preserving the binary decision
   boundary in default `mode="sign"` or exact leaf values in `mode="exact"`).
 - **Batched diverse-tree AutoML (`DiverseEnsemble`).** Trains a structurally
@@ -116,14 +120,29 @@ What makes it fast
   eligible), multi-scale RFF kernel v2 blending (`RFFKernelModel`), supervised
   MHLD sparse-oblique families, and CV-gated pure-tree / hybrid L2 residual
   stacking.
-- **First-class imbalanced learning, survival & anomaly detection.** Unified
-  1-byte `uint8` `row_mult` resampling (RUS, dynamic per-tree Balanced RF/ERT,
-  zero-copy ROS, Tomek Links via exact 2-pass $O(2 N_{\min} N F)$ GPU/CPU
-  detection), native CPU/CUDA Focal Loss, Asymmetric Loss (`asl_gamma_neg`),
-  LDAM positive-margin (`binary_pos_margin`), 8-bit tail-aware binning
-  (`tail_bin_fraction`), Elkan prior recalibration, GPU-native
-  `IsolationForest` (axis-aligned & sparse-oblique), and GPU `survival_aft` /
-  `survival_cox` with native `c_index`.
+- **First-class imbalanced learning, survival, causal, uncertainty & glass-box models.**
+  Unified 1-byte `uint8` `row_mult` resampling (RUS, dynamic per-tree Balanced
+  RF/ERT, zero-copy ROS, Tomek Links via exact 2-pass $O(2 N_{\min} N F)$
+  GPU/CPU detection), native CPU/CUDA Focal Loss, Asymmetric Loss
+  (`asl_gamma_neg`), LDAM positive-margin (`binary_pos_margin`), 8-bit
+  tail-aware binning (`tail_bin_fraction`), Elkan prior recalibration,
+  GPU-native `IsolationForest` (axis-aligned & sparse-oblique), GPU
+  `survival_aft` / `survival_cox` (`c_index`) and `RandomSurvivalForest`,
+  `CausalForest` & `UpliftForest`, glass-box `EBMRegressor` / `EBMClassifier`
+  (GA2M), `CatSetForest`, `ConformalRegressor` / `ConformalClassifier` (Split,
+  CQR, CV+, NexCP, LAC/APS/RAPS), probabilistic uncertainty (`distributional`
+  boosting, PGBM leaf variance, `IBUGRegressor`, `rmse_with_uncertainty` /
+  virtual ensembles, non-crossing `multi_quantile`), `fairgbm` fairness-constrained
+  boosting, `multi_label` / GPU SketchBoost, `query_softmax` & `yetirank`
+  ranking, era splitting / `era_corr` / `era_sharpe` & feature-neutral boosting,
+  and Nesterov-accelerated gradient boosting (`nesterov=True`).
+- **Zero-dependency native model export & FPGA RTL compilation.** Export any
+  trained `Booster` directly from C++ with zero Python export dependencies to
+  **ONNX** (`export_onnx`), **Treelite v4/v5 JSON & `to_treelite`**
+  (`export_treelite_json`, `to_treelite`), **PMML 4.4** (`export_pmml`), and
+  synthesisable **FPGA Verilog-2001 RTL** (`export_fpga` / `FLC_BoosterExportFpga`
+  with exact float32 or binned datapaths, optional comparator sharing, runtime
+  leaf reload, AXI4-Stream wrapper, and bit-exact verification testbench).
 
 Diverse-tree AutoML quick start
 -------------------------------
