@@ -746,8 +746,11 @@ void BinMapper::FindBin(const double* sample_values, int num_sample_values, size
   std::vector<double> distinct_values;
   std::vector<int> counts;  // count of data points for each distinct feature value.
 
+  const bool cat_top_k_capped = (bin_type_ == BinType::CategoricalBin && max_cat_bins > 0);
+  const bool count_use_missing = cat_top_k_capped ? true : use_missing;
+  const bool count_zero_as_missing = cat_top_k_capped ? false : zero_as_missing;
   if (!TryCountSmallIntDistinct(sample_values, num_sample_values, total_sample_cnt,
-                                use_missing, zero_as_missing, &missing_type_, &na_cnt,
+                                count_use_missing, count_zero_as_missing, &missing_type_, &na_cnt,
                                 &distinct_values, &counts)) {
     int non_na_cnt = 0;
     // The caller's values stay as they are: feature bundling later pairs
@@ -768,9 +771,9 @@ void BinMapper::FindBin(const double* sample_values, int num_sample_values, size
         ++non_na_cnt;
       }
     }
-    if (!use_missing) {
+    if (!count_use_missing) {
       missing_type_ = MissingType::None;
-    } else if (zero_as_missing) {
+    } else if (count_zero_as_missing) {
       missing_type_ = MissingType::Zero;
     } else {
       if (non_na_cnt == num_sample_values) {
@@ -828,26 +831,29 @@ void BinMapper::FindBin(const double* sample_values, int num_sample_values, size
   max_val_ = distinct_values.back();
   std::vector<int> cnt_in_bin;  // count of data points in each bin.
   int num_distinct_values = static_cast<int>(distinct_values.size());
-  if (bin_type_ == BinType::CategoricalBin && max_cat_bins > 0 && num_distinct_values > max_cat_bins) {
-    // Count distinct valid non-negative integer category codes (matching the categorical branch below)
-    // so negative/out-of-range missing sentinels or fractional duplicates do not trigger false demotion.
-    int valid_cat_cnt = 0;
-    int prev_cat = -1;
-    bool has_prev = false;
+  if (cat_top_k_capped) {
+    // Guard against huge sparse integer category IDs (e.g. raw hashed IDs near 1e8..2^31):
+    // categorical split bitsets are indexed by original category ID (max_cat_value / 32 + 1 words),
+    // so fall back to numerical bins when any valid category ID exceeds kMaxCappedCatValue.
+    constexpr int kMaxCappedCatValue = 131072;
+    int max_valid_cat = -1;
     for (int i = 0; i < num_distinct_values; ++i) {
       const double dv = distinct_values[i];
-      if (dv < 0.0 || dv >= 2147483648.0) {
-        continue;
-      }
-      const int code = static_cast<int>(dv);
-      if (!has_prev || code != prev_cat) {
-        ++valid_cat_cnt;
-        prev_cat = code;
-        has_prev = true;
+      if (dv >= 0.0 && dv < 2147483648.0) {
+        const int code = static_cast<int>(dv);
+        if (code > max_valid_cat) {
+          max_valid_cat = code;
+        }
       }
     }
-    if (valid_cat_cnt > max_cat_bins) {
+    if (max_valid_cat > kMaxCappedCatValue) {
+      Log::Warning("Categorical feature has max category ID %d > %d under max_cat_bins=%d; "
+                   "falling back to numerical bins to avoid huge categorical split bitsets.",
+                   max_valid_cat, kMaxCappedCatValue, max_cat_bins);
       bin_type_ = BinType::NumericalBin;
+    } else if (max_cat_bins == 1) {
+      Log::Warning("max_cat_bins=1 reserves only bin 0 (missing/other) and makes categorical features trivial; "
+                   "use max_cat_bins >= 2 (or 0 to disable).");
     }
   }
   if (bin_type_ == BinType::NumericalBin) {
@@ -936,7 +942,13 @@ void BinMapper::FindBin(const double* sample_values, int num_sample_values, size
       categorical_2_bin_[-1] = 0;
       cnt_in_bin.push_back(0);
       num_bin_ = 1;
+      // When max_cat_bins > 0, cap native categorical bins to at most max_cat_bins total bins
+      // (bin 0 = missing/rare "other" + up to max_cat_bins - 1 most frequent categories) instead
+      // of demoting nominal IDs to numerical quantile bins. Preserves exact Fisher categorical
+      // splits and CUDA's <=256-bin shared-memory histogram path without VRAM bloat.
+      const bool has_cat_cap = (max_cat_bins > 0);
       while (cur_cat_idx < distinct_values_int.size()
+              && (!has_cat_cap || num_bin_ < max_cat_bins)
               && (used_cnt < cut_cnt || num_bin_ < max_bin)) {
         if (counts_int[cur_cat_idx] < min_data_in_bin && cur_cat_idx > 1) {
           break;

@@ -1942,7 +1942,7 @@ class DiverseEnsemble:
         cat_ctr_max_pairs: Union[int, str] = "auto",
         cat_ctr_priors: Union[str, Sequence[float]] = "auto",
         cat_ctr_nested: Union[str, bool] = "auto",
-        cat_high_card_threshold: int = 256,
+        cat_high_card_threshold: int = 255,
         small_n_scaling: bool = True,
         auto_max_bin: bool = True,
         skewed_target: Union[str, bool] = "auto",
@@ -4468,8 +4468,8 @@ class DiverseEnsemble:
             auto_mb = _auto_max_bin_native(n_rows, self._n_raw_features, is_cuda=is_cuda_dev)
             if is_cuda_dev and auto_mb > 255 and cat_indices:
                 # Raising max_bin above 255 also raises categorical retention in BinMapper unless
-                # max_cat_bins caps categoricals to <= 255; avoid pushing an un-capped >255-category
-                # column onto CUDA's >256-bin categorical global-memory / quantized-refusal path.
+                # max_cat_bins caps categoricals to <= 255 (keeping 8-bit CUDARowData and <=256-bin
+                # CUDA shared-memory categorical histograms).
                 eff_cat_cap = 0
                 for cap_alias in _ConfigAliases.get("max_cat_bins"):
                     if cap_alias in ds_params and ds_params[cap_alias] is not None:
