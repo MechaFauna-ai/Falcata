@@ -3886,8 +3886,10 @@ Tree* SerialTreeLearner::TrainVectorLeaf(const score_t* gradients, const score_t
     if (cnt <= 0) {
       return;
     }
-#pragma omp parallel for num_threads(num_threads) schedule(guided) if (num_active_feats > 1 && cnt >= 64)
-    for (int fi = 0; fi < num_active_feats; ++fi) {
+    const int omp_threads = num_threads;
+    const int n_feats = num_active_feats;
+#pragma omp parallel for num_threads(omp_threads) schedule(guided) if (n_feats > 1 && cnt >= 64)
+    for (int fi = 0; fi < n_feats; ++fi) {
       const int f = active_features[static_cast<size_t>(fi)];
       double* f_hist = hbuf.data() + feat_bin_offsets[static_cast<size_t>(fi)] * static_cast<size_t>(hist_entry_stride);
       std::unique_ptr<BinIterator> it(train_data_->FeatureIterator(f));
@@ -3909,7 +3911,8 @@ Tree* SerialTreeLearner::TrainVectorLeaf(const score_t* gradients, const score_t
     double* dst = leaf_hists[static_cast<size_t>(parent_leaf)].data();
     const double* src = leaf_hists[static_cast<size_t>(smaller_leaf)].data();
     const int64_t n_elems = static_cast<int64_t>(leaf_hist_doubles);
-#pragma omp parallel for num_threads(num_threads) schedule(static, 1024) if (n_elems >= 4096)
+    const int omp_threads = num_threads;
+#pragma omp parallel for num_threads(omp_threads) schedule(static, 1024) if (n_elems >= 4096)
     for (int64_t i = 0; i < n_elems; ++i) {
       dst[i] -= src[i];
     }
@@ -3934,9 +3937,11 @@ Tree* SerialTreeLearner::TrainVectorLeaf(const score_t* gradients, const score_t
     }
     const double min_gain_shift = parent_gain + config_->min_gain_to_split;
     const double* hbuf = leaf_hists[static_cast<size_t>(leaf)].data();
+    const int omp_threads = num_threads;
+    const int n_feats = num_active_feats;
 
-#pragma omp parallel for num_threads(num_threads) schedule(guided) if (num_active_feats > 1)
-    for (int fi = 0; fi < num_active_feats; ++fi) {
+#pragma omp parallel for num_threads(omp_threads) schedule(guided) if (n_feats > 1)
+    for (int fi = 0; fi < n_feats; ++fi) {
       const int f = active_features[static_cast<size_t>(fi)];
       const double* f_hist = hbuf + feat_bin_offsets[static_cast<size_t>(fi)] * static_cast<size_t>(hist_entry_stride);
       FindBestSplitForFeature(train_data_, config_, f, K, f_hist, p_grad, parent_h,
