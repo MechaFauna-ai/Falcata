@@ -3664,6 +3664,48 @@ FALCATA_C_EXPORT int FLC_EnsembleNoInteractionFamilies(const char* task,
                                                        char* out_str);
 
 /*!
+ * \brief Return native C++ JSON catalog of in-tree GPU/CPU supervised MHLD sparse oblique GBDT families.
+ *
+ * Auto-enables on numeric-only datasets (``has_categoricals == 0`` and ``2 <= n_orig_num <= 64``) for
+ * ``standard`` (``100 <= n_rows <= 15000``) and ``automl``/``max``/``tabarena`` (``100 <= n_rows <= 30000``)
+ * with ``num_class <= 16``, or whenever ``force != 0`` (provided ``has_categoricals == 0`` and
+ * ``n_orig_num >= 2``). Families use ``split_axis="sparse_oblique"`` with ``sparse_oblique_split_mode="adaptive"``
+ * and merge directly with axis-aligned trees into one native ``Booster`` (note: sparse-oblique trees
+ * support CUDA and CPU training, while inference routes to CPU automatically via ``device=None``).
+ * Pass ``nfold < 2`` (e.g. ``0``) to disable small-N leaf scaling while retaining row-count eligibility.
+ *
+ * \param task Task name (``"binary"``, ``"regression"``, or ``"multiclass"``).
+ * \param preset Preset name (``"fast"``, ``"standard"``, ``"automl"``, ``"max"``, or ``"tabarena"``).
+ * \param has_categoricals Non-zero if any categorical column remains (returns ``"[]"`` when non-zero).
+ * \param n_orig_num Number of original numeric features (including promoted binary indicators).
+ * \param n_rows Training row count (0 disables small-N scaling).
+ * \param num_class Number of target classes (1 for binary/regression).
+ * \param nfold Cross-validation fold count.
+ * \param min_class_count Minority class sample count (0 for regression).
+ * \param default_num_boost_round Default boosting round budget.
+ * \param default_early_stopping_rounds Default early-stopping patience.
+ * \param force Non-zero to bypass preset/size auto-gating (still requires numeric-only ``n_orig_num >= 2``).
+ * \param buffer_len Output buffer capacity in bytes (0 to query required length).
+ * \param[out] out_len Required byte length including trailing NUL terminator.
+ * \param[out] out_str Output UTF-8 JSON buffer (nullable when querying length).
+ * \return 0 when succeed, -1 when failure happens.
+ */
+FALCATA_C_EXPORT int FLC_EnsembleSparseObliqueFamilies(const char* task,
+                                                       const char* preset,
+                                                       int has_categoricals,
+                                                       int n_orig_num,
+                                                       int64_t n_rows,
+                                                       int num_class,
+                                                       int nfold,
+                                                       int64_t min_class_count,
+                                                       int default_num_boost_round,
+                                                       int default_early_stopping_rounds,
+                                                       int force,
+                                                       int64_t buffer_len,
+                                                       int64_t* out_len,
+                                                       char* out_str);
+
+/*!
  * \brief Profile a continuous regression target for skewness, scale, and non-negativity.
  *
  * Computes exact sample minimum, third-moment skewness, robust scale-adaptive Huber threshold

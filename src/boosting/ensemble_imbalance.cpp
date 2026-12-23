@@ -962,6 +962,7 @@ int FamilyArchetypeId(const Family& fam) {
   bool is_et = false;
   bool is_imb = false;
   bool is_asl = false;
+  bool is_sparse_oblique = false;
   for (const auto& p : fam.params) {
     const std::string k(p.key);
     if (k == "tree_growth" && p.value == "oblivious") is_oblivious = true;
@@ -972,7 +973,9 @@ int FamilyArchetypeId(const Family& fam) {
     else if (k == "objective" && (p.value == "focal" || p.value == "binary_focal")) is_imb = true;
     else if (k == "asl_gamma_neg" && std::stod(p.value) > 0.0) is_asl = true;
     else if (k == "binary_pos_margin" && std::stod(p.value) > 0.0) is_imb = true;
+    else if (k == "split_axis" && p.value == "sparse_oblique") is_sparse_oblique = true;
   }
+  if (is_sparse_oblique) return 11;
   if (is_asl) return 8;
   if (is_imb) return 6;
   if (fam.sparse_pruned) return 7;
@@ -1767,6 +1770,102 @@ std::string LinearEnsembleFamiliesJSON(const std::string& task,
                   Num("learning_rate", 0.04), Num("linear_lambda", 20.0), Num("feature_fraction", 0.75),
                   Int("min_data_in_leaf", 50), Num("lambda_l2", 10.0)},
                  all, 1.0, false, false, -1, -1});
+  }
+  if (task == "regression" && automl) {
+    // GPU/CPU Split-Time Piecewise-Linear Trees (GBDT-PL): respects ensemble round & patience budget.
+    f.push_back({"gbdt_pl_d4",
+                 {Str("boosting", "gbdt"), Bool("linear_tree", true), Bool("linear_split_gain", true),
+                  Int("linear_pl_max_features", 5), Int("max_depth", 4), Int("num_leaves", 15),
+                  Num("learning_rate", 0.06), Num("linear_lambda", 5.0), Num("feature_fraction", 0.85),
+                  Int("min_data_in_leaf", 25), Num("lambda_l2", 3.0)},
+                 all, 1.0, false, false, -1, -1});
+  }
+  return SerializeFamiliesJSON(f);
+}
+
+std::string SparseObliqueFamiliesJSON(const std::string& task,
+                                      const std::string& preset,
+                                      bool has_categoricals,
+                                      int n_orig_num,
+                                      int64_t n_rows,
+                                      int num_class,
+                                      int nfold,
+                                      int64_t min_class_count,
+                                      int default_num_boost_round,
+                                      int default_early_stopping_rounds,
+                                      bool force) {
+  if (task != "binary" && task != "regression" && task != "multiclass") {
+    Log::Fatal("SparseObliqueFamiliesJSON: unknown task '%s' (expected binary, regression or multiclass)",
+               task.c_str());
+  }
+  if (!IsValidPreset(preset)) {
+    Log::Fatal("SparseObliqueFamiliesJSON: unknown preset '%s' (expected fast, standard, automl, max or tabarena)",
+               preset.c_str());
+  }
+  if (n_orig_num < 0 || n_rows < 0 || num_class < 1 || nfold < 0) {
+    Log::Fatal("SparseObliqueFamiliesJSON: invalid shape parameters (n_orig_num=%d, n_rows=%" PRId64
+               ", num_class=%d, nfold=%d)",
+               n_orig_num, n_rows, num_class, nfold);
+  }
+  if (task == "multiclass" && num_class < 2) {
+    Log::Fatal("SparseObliqueFamiliesJSON: task='multiclass' requires num_class >= 2, got %d", num_class);
+  }
+  if (min_class_count < 0 || (n_rows > 0 && min_class_count > n_rows)) {
+    Log::Fatal("SparseObliqueFamiliesJSON: min_class_count must be in [0, n_rows], got %" PRId64, min_class_count);
+  }
+  if (default_num_boost_round <= 0) {
+    Log::Fatal("SparseObliqueFamiliesJSON: default_num_boost_round must be > 0, got %d", default_num_boost_round);
+  }
+  if (has_categoricals || n_orig_num < 2) {
+    return "[]";
+  }
+  const bool automl = (preset == "automl" || IsMaxPreset(preset));
+  const bool standard = (preset == "standard" || automl);
+  const int64_t max_rows = automl ? 30000 : 15000;
+  const bool auto_ok = standard && n_orig_num <= 64 && n_rows >= 100 && n_rows <= max_rows && num_class <= 16;
+  if (!force && !auto_ok) {
+    return "[]";
+  }
+  const bool use_default_budget = (default_num_boost_round == 500 && default_early_stopping_rounds > 0);
+  const int rounds_mhld = use_default_budget ? 400 : -1;
+  const int rounds_pure = use_default_budget ? 350 : -1;
+  const int es = (use_default_budget && default_early_stopping_rounds == 50) ? 35 : -1;
+  const auto all = RowMultPolicy::kAll;
+  std::vector<Family> f;
+  // Compact fast random sparse oblique + per-node supervised MHLD + adaptive exact/histogram splits.
+  f.push_back({"gbdt_sparse_oblique_mhld",
+               {Str("boosting", "gbdt"), Str("split_axis", "sparse_oblique"),
+                Str("sparse_oblique_weights", "continuous"), Bool("sparse_oblique_mhld", true),
+                Str("sparse_oblique_split_mode", "adaptive"), Int("sparse_oblique_exact_threshold", 256),
+                Int("sparse_oblique_max_num_projections", 64), Int("sparse_oblique_mhld_max_features", 16),
+                Int("max_depth", 5), Int("num_leaves", 31), Num("learning_rate", 0.06), Int("min_data_in_leaf", 15),
+                Num("min_sum_hessian_in_leaf", 1e-4), Num("lambda_l2", 2.0), Num("bagging_fraction", 0.85),
+                Int("bagging_freq", 1)},
+               all, 1.0, false, false, rounds_mhld, es});
+  if (automl) {
+    // Pure supervised MHLD + Fisher oblique splits with axis-aligned fallback and stronger regularization.
+    f.push_back({"gbdt_mhld_pure",
+                 {Str("boosting", "gbdt"), Str("split_axis", "sparse_oblique"),
+                  Str("sparse_oblique_weights", "mhld"), Str("sparse_oblique_split_mode", "adaptive"),
+                  Int("sparse_oblique_exact_threshold", 256), Int("sparse_oblique_mhld_max_features", 16),
+                  Int("max_depth", 5), Int("num_leaves", 31), Num("learning_rate", 0.06),
+                  Int("min_data_in_leaf", 20), Num("min_sum_hessian_in_leaf", 1e-4), Num("lambda_l2", 3.0),
+                  Num("bagging_fraction", 0.85), Int("bagging_freq", 1)},
+                 all, 1.0, false, false, rounds_pure, es});
+  }
+  if (n_rows > 0 && nfold >= 2) {
+    const size_t n_before = f.size();
+    std::vector<int> saved_rounds;
+    saved_rounds.reserve(n_before);
+    for (const auto& fam : f) saved_rounds.push_back(fam.num_boost_round);
+    ApplySmallNScaling(&f, n_rows, nfold, min_class_count, default_num_boost_round, default_early_stopping_rounds);
+    if (f.size() > n_before) {
+      f.resize(n_before);
+    }
+    // Preserve compact MHLD round budgets so small-N scaling only adapts min_data_in_leaf.
+    for (size_t i = 0; i < n_before; ++i) {
+      f[i].num_boost_round = saved_rounds[i];
+    }
   }
   return SerializeFamiliesJSON(f);
 }

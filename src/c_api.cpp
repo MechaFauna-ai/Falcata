@@ -3428,6 +3428,34 @@ int FLC_EnsembleNoInteractionFamilies(const char* task,
   API_END();
 }
 
+int FLC_EnsembleSparseObliqueFamilies(const char* task,
+                                      const char* preset,
+                                      int has_categoricals,
+                                      int n_orig_num,
+                                      int64_t n_rows,
+                                      int num_class,
+                                      int nfold,
+                                      int64_t min_class_count,
+                                      int default_num_boost_round,
+                                      int default_early_stopping_rounds,
+                                      int force,
+                                      int64_t buffer_len,
+                                      int64_t* out_len,
+                                      char* out_str) {
+  API_BEGIN();
+  CHECK_NOTNULL(task);
+  CHECK_NOTNULL(preset);
+  CHECK_NOTNULL(out_len);
+  const std::string json = Falcata::SparseObliqueFamiliesJSON(
+      task, preset, has_categoricals != 0, n_orig_num, n_rows, num_class, nfold, min_class_count,
+      default_num_boost_round, default_early_stopping_rounds, force != 0);
+  *out_len = static_cast<int64_t>(json.size()) + 1;
+  if (*out_len <= buffer_len && out_str != nullptr) {
+    std::memcpy(out_str, json.c_str(), static_cast<size_t>(*out_len));
+  }
+  API_END();
+}
+
 int FLC_RegressionTargetProfile(const float* y,
                                 int64_t n_rows,
                                 double* out_y_min,

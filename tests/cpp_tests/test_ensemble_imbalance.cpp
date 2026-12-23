@@ -390,4 +390,34 @@ TEST(EnsembleImbalance, NoInteractionFamiliesAndAutoNFoldBoundaries) {
   EXPECT_EQ(nf, 8);  // >= 250 minority uses 8-fold
 }
 
+TEST(EnsembleImbalance, SparseObliqueAndGBDTPLFamiliesCAPI) {
+  auto fetch_so = [](const char* task, const char* preset, int has_cats, int n_num, int64_t n_rows, int force) {
+    int64_t len = 0;
+    EXPECT_EQ(FLC_EnsembleSparseObliqueFamilies(task, preset, has_cats, n_num, n_rows, 1, 5, 0, 500, 50, force, 0,
+                                                &len, nullptr),
+              0);
+    std::string buf(static_cast<size_t>(len), '\0');
+    EXPECT_EQ(FLC_EnsembleSparseObliqueFamilies(task, preset, has_cats, n_num, n_rows, 1, 5, 0, 500, 50, force, len,
+                                                &len, &buf[0]),
+              0);
+    return std::string(buf.c_str());
+  };
+  EXPECT_EQ(fetch_so("binary", "standard", 1, 10, 1000, 1), "[]");
+  EXPECT_EQ(fetch_so("binary", "fast", 0, 10, 1000, 0), "[]");
+  const std::string j_std = fetch_so("binary", "standard", 0, 10, 1000, 0);
+  EXPECT_NE(j_std.find("\"gbdt_sparse_oblique_mhld\""), std::string::npos);
+  EXPECT_EQ(j_std.find("\"gbdt_mhld_pure\""), std::string::npos);
+  EXPECT_NE(j_std.find("\"archetype\":11"), std::string::npos);
+  const std::string j_max = fetch_so("regression", "max", 0, 10, 1000, 0);
+  EXPECT_NE(j_max.find("\"gbdt_sparse_oblique_mhld\""), std::string::npos);
+  EXPECT_NE(j_max.find("\"gbdt_mhld_pure\""), std::string::npos);
+
+  int64_t lin_len = 0;
+  ASSERT_EQ(FLC_EnsembleLinearFamilies("regression", "max", 10, 1000, 0.0, 0, 0, &lin_len, nullptr), 0);
+  std::string lin_buf(static_cast<size_t>(lin_len), '\0');
+  ASSERT_EQ(FLC_EnsembleLinearFamilies("regression", "max", 10, 1000, 0.0, 0, lin_len, &lin_len, &lin_buf[0]), 0);
+  EXPECT_NE(lin_buf.find("\"gbdt_pl_d4\""), std::string::npos);
+  EXPECT_NE(lin_buf.find("\"linear_split_gain\":true"), std::string::npos);
+}
+
 }  // namespace

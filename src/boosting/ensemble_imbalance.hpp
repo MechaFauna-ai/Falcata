@@ -507,6 +507,21 @@ std::string NoInteractionFamiliesJSON(const std::string& task,
                                       int default_num_boost_round,
                                       int default_early_stopping_rounds);
 
+/*!
+ * \brief Native C++ JSON catalog of in-tree GPU/CPU supervised MHLD sparse oblique GBDT families.
+ */
+std::string SparseObliqueFamiliesJSON(const std::string& task,
+                                      const std::string& preset,
+                                      bool has_categoricals,
+                                      int n_orig_num,
+                                      int64_t n_rows,
+                                      int num_class,
+                                      int nfold,
+                                      int64_t min_class_count,
+                                      int default_num_boost_round,
+                                      int default_early_stopping_rounds,
+                                      bool force);
+
 /*! \brief Skewness & positivity profile of a continuous regression target. */
 struct RegressionTargetProfile {
   double y_min = 0.0;
