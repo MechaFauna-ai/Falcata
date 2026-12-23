@@ -40,7 +40,7 @@ When the leaf budget binds before `max_depth` (`2^max_depth > num_leaves + 1`, o
 
 ### 3. Concurrent Multiclass Rounds (`multiclass_concurrent`)
 
-In single-GPU multiclass GBDT training (`objective="multiclass"` or `"multiclassova"`), Falcata grows up to `min(num_class, 8)` class trees of each boosting round **concurrently** on separate non-blocking CUDA streams from a single host thread over shared read-only row/column data. Free device memory automatically caps concurrency (reserving `max(1 GiB, total_vram / 8, 2 * per_tree_vram)`). Configurations using bagging/GOSS, CEGB, monotone/interaction constraints, forced splits, `linear_tree`, `quant_train_renew_leaf`, vector-leaf, multi-GPU, non-quantized sparse data, or non-quantized categoricals fall back to the serial class loop.
+In single-GPU multiclass GBDT training (`objective="multiclass"` or `"multiclassova"`), Falcata grows up to `min(num_class, 8)` class trees of each boosting round **concurrently** on separate non-blocking CUDA streams from a single host thread over shared read-only row/column data — covering both leaf-wise and **whole-device zero-sync oblivious trees** (including oblivious `quant_train_renew_leaf=True`). Free device memory automatically caps concurrency (reserving `max(1 GiB, total_vram / 8, 2 * per_tree_vram)`). Configurations using bagging/GOSS, CEGB, monotone/interaction constraints, forced splits, `linear_tree`, leaf-wise `quant_train_renew_leaf`, `era_split_mode`, `nesterov=True`, `feature_views`, `row_mult`, vector-leaf, multi-GPU, non-quantized sparse data, or non-quantized categoricals fall back to the serial class loop.
 
 ---
 
@@ -77,8 +77,9 @@ Dataset construction (`flc.Dataset(X, label=y)`) and per-tree feature access are
 
 The following objectives compute gradients, hessians, and score updates directly on the GPU — with fused min/max reductions for quantized training (`grad_minmax_fuse`), lean reduced-FP64 exponentials with exact-rounding certification (`gradient_fp64_lean`, `softmax_fp64_lean`), and O(N) radix-select leaf renewal for L1/Quantile/MAPE losses:
 
-- **Regression**: `regression` (L2), `regression_l1` (L1), `huber`, `fair`, `poisson`, `quantile`, `mape`, `gamma`, `tweedie`, `multi_regression`
-- **Classification**: `binary`, `focal` / `binary_focal` / `focal_loss`, `cross_entropy`, `cross_entropy_lambda`, `multiclass`, `multiclassova`, `multi_label` (`multi_binary_logloss` metric; supports both scalar and SketchBoost `tree_mode="vector_leaf"`)
+- **Regression & Probabilistic**: `regression` (L2), `regression_l1` (L1), `huber`, `fair`, `poisson`, `quantile`, `multi_quantile` (non-crossing rearrangement), `mape`, `gamma`, `tweedie`, `multi_regression`, `rmse_with_uncertainty`, `distributional` (Normal / Laplace / Student-t / Gamma / LogNormal / NegativeBinomial), `era_corr`, `era_sharpe`
+- **Classification & Fairness**: `binary` (with optional Asymmetric Loss `asl_gamma_neg` and LDAM positive-margin `binary_pos_margin`), `focal` / `binary_focal` / `focal_loss`, `fairgbm` (fairness-constrained boosting), `cross_entropy`, `cross_entropy_lambda`, `multiclass`, `multiclassova`, `multi_label` (`multi_binary_logloss` metric; supports both scalar and SketchBoost `tree_mode="vector_leaf"`)
+- **Survival**: `survival_aft`, `survival_cox` (including multi-GPU NCCL Cox risk sets)
 - **Ranking**: `lambdarank` (including GPU position debiasing via `Dataset(..., position=...)`), `rank_xendcg`, `query_softmax` (aliases: `querysmax`, `query_smax`, `listnet`; temperature `query_softmax_beta`), `yetirank` (alias: `yeti_rank`; `yetirank_permutations`, `yetirank_decay`, `sigmoid`, `objective_seed` — zero-atomic two-pass adjacent-pair CUDA kernels)
 
 ### Host-Gradient Objectives (Trees Still Grown on GPU)
@@ -88,15 +89,18 @@ The following objectives compute gradients on the CPU and transfer them to the G
 - Custom Python/C objectives (`objective="custom"` / `objective="none"`).
 - In addition, `data_sample_strategy="goss"` always evaluates gradients through the host objective path before tree growth.
 
-Evaluation metrics including `rmse`/`l2`, `l1`, `binary_logloss`, `binary_focal`, `binary_error`, `poisson`, `multi_logloss`, `multi_error`, and `multi_rmse` evaluate directly on device memory without copying prediction arrays back to the host.
+Evaluation metrics including `rmse`/`l2`, `l1`, `huber`, `fair`, `quantile`, `multi_quantile`, `mape`, `gamma`, `gamma_deviance`, `tweedie`, `poisson`, `binary_logloss`, `binary_focal`, `binary_error`, `multi_logloss`, `multi_error`, `multi_binary_logloss`, `multi_rmse`, `aft_nll`, `cox_nll`, `c_index`, `rmse_with_uncertainty`, `dist_nll`, `dist_crps`, `fpr_diff`, `fnr_diff`, `equalized_odds_diff`, `demographic_parity_diff`, `era_corr`, and `era_sharpe` evaluate directly on device memory without copying prediction arrays back to the host.
 
 ---
 
-## 1.4.0 Multi-Arch & Fast Paths
+## Multi-Arch & GPU Fast Paths (1.4.0 – v1.5)
 
-Falcata 1.4.0 broadens GPU architecture tuning and expands GPU-native fast paths across training, binning, and boosting modes:
+Falcata broadens GPU architecture tuning and expands GPU-native fast paths across training, binning, and boosting modes:
 
 - **Turing through Blackwell (`sm_75`–`sm_120`) & 1/64-rate FP64 tuning**: Caps non-quantized partition bins and pair-joint shared memory carveouts on 64 KiB SMEM GPUs (`sm_75`), clamps device select/pair block sizes to `maxThreadsPerBlock`, tunes `sm_80`/`sm_90`/`sm_100` warp split finders and `sm_80` wide histogram tiers, eliminates `DenseNarrowKernel TX=8` and Blackwell `PackRadix32` local-memory spills, adds a fused 1-warp-per-feature Fix+Subtract quantized histogram kernel, and block-coalesces FP64 split-finder survivors.
+- **16-bit multi-chunk (`>256`-bin) CUDA split finders**: Supports high-resolution `max_bin > 255` (e.g., `511` / `1023`) natively in shared-memory multi-chunk CUDA split finders (unlocked automatically by `DiverseEnsemble(auto_max_bin=True)`).
+- **Whole-device zero-sync oblivious trees & multi-GPU RF/DART**: Eligible CUDA oblivious trees (`tree_growth="oblivious"`) run completely on device without per-level host synchronization (including concurrent multiclass streams), and single-node multi-GPU NCCL training natively supports `boosting="rf"` and `boosting="dart"` alongside `survival_cox`.
+- **GPU split-time piecewise-linear trees (GBDT-PL) & adaptive MHLD sparse oblique**: `linear_split_gain=True` scores piecewise-linear splits directly on CUDA with atomic-free FP64 normal equations, and `split_axis="sparse_oblique"` adapts per-node between exact and histogram split search with supervised MHLD projections.
 - **Non-quantized sparse batched GPU histograms**: Eliminates the legacy per-split slowdown on non-quantized sparse and `feature_fraction_bynode` workloads (up to 22.5× faster).
 - **Expanded complete `device_tree`**: Lifts the historical depth-11 / 2,047-leaf cap on non-quantized `device_tree` via pair chunking, and extends complete `device_tree` coverage to categorical features, L1, `path_smooth`, `feature_fraction_bynode`, `extra_trees`, and `cat_random_search`.
 - **Faster CUDA startup (`CUDA_MODULE_LOADING=LAZY`)**: `CudaDriverShim::Load()` defaults `CUDA_MODULE_LOADING=LAZY` (non-overwriting) before `dlopen("libcuda.so.1")` and isolates the startup device probe into a 7.8 KiB fatbin TU.
@@ -116,7 +120,7 @@ Falcata 1.4.0 broadens GPU architecture tuning and expands GPU-native fast paths
    ```
    This releases cached device-side bin buffers owned by the `Dataset` if you keep the Python `Dataset` handle around for later host work.
 2. **Release booster references**: Call `booster.free_dataset()` after training if you only need inference.
-3. **Prefer `max_bin <= 255` (8-bit) or low-bin data (`<= 16` bins per feature)**: Features with at most 16 bins pack at 4 bits per value (half the VRAM of 8-bit bins).
+3. **Prefer `max_bin <= 255` (8-bit) or low-bin data (`<= 16` bins per feature) on very large tables**: Features with at most 16 bins pack at 4 bits per value (half the VRAM of 8-bit bins); `max_bin > 255` uses native 16-bit multi-chunk CUDA split finders (2× feature storage vs 8-bit).
 4. **Feature sampling saves VRAM too**: When `feature_fraction` is high (`>= 0.85` by default, controlled by `view_mask_ff`) and the compact view cannot be served by `pair_hist` (or `view_pair_rule:off`), Falcata switches from keeping a column-major store plus a compact view to keeping a single full row-major matrix with column masks (`view_mode=mask`), cutting peak matrix VRAM nearly in half.
 5. **Diagnose fallback routes**: Set `FALCATA_DEBUG=diag` in the environment to log per-phase timings and any `device_tree: fallback (<reason>)` notices explaining why a tree did not take the complete device tree path.
 

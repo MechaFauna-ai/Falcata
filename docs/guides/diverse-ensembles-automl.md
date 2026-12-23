@@ -108,7 +108,7 @@ ens = flc.DiverseEnsemble(
 print(ens.stage1_n_candidates_, "->", ens.stage2_n_promoted_, "promoted")
 ```
 
-Set `successive_halving=False` to train every `"max"` family directly at full budget; to guarantee pure-tree single-`Booster` export via `to_booster()`, use a raw-space selector and set `include_linear_trees=False, skewed_target=False, rff_kernel=False, neural_tabular=False, meta_learner="linear"`.
+Set `successive_halving=False` to train every `"max"` family directly at full budget; to guarantee export to a single *flat* `GBDT` `Booster` via `to_booster()` (rather than a `CompositeBoosting` booster), use a raw-space selector and set `include_linear_trees=False, skewed_target=False, rff_kernel=False, neural_tabular=False, meta_learner="linear"`. (Mixed `linear_tree` ensembles and pure-tree L2-stacked ensembles also export via `to_booster()` as a single self-contained native `CompositeBoosting` `Booster`.)
 
 The zoo spans genuinely distinct tree inductive biases natively inside Falcata:
 
@@ -131,7 +131,7 @@ The zoo spans genuinely distinct tree inductive biases natively inside Falcata:
 - **Path-smoothed & bottom-up post-pruned GBDT**: `path_smooth` + `post_prune_gamma`
 - **Categorical random search (`cat_random_search`)**: automatically included when categorical columns are detected (`has_categoricals=True`)
 - **Local-imputation missing-value trees (`missing_value_policy="local_imputation"`)**: automatically appended by the C++ catalog (`gbdt_local_imp`, plus `et_local_imp` in `standard`/`automl`) whenever the input missing rate is `>= 1%` and `missing_value_policy` is not pinned in `base_params`
-- **Oblivious (symmetric) trees (`tree_growth="oblivious"`)**: automatically filtered out if `base_params` enables options oblivious trees disallow (such as `linear_tree`, `monotone_constraints`, `interaction_constraints`, `post_prune_gamma`, CEGB penalties, or CUDA `deterministic=True` with explicit `quant_mode="none"`)
+- **Oblivious (symmetric) trees (`tree_growth="oblivious"`)**: automatically filtered out if `base_params` enables options oblivious trees disallow (such as `linear_tree`, `tree_mode="vector_leaf"`, `monotone_constraints`, `interaction_constraints`, `feature_contri`, `forcedsplits_filename`, `post_prune_gamma`, or CUDA `deterministic=True` with explicit `quant_mode="none"`; CEGB / CatBoost feature penalties are supported on both CPU and CUDA oblivious trees)
 - **GPU-native fast DART (`boosting="dart"`)**: dropout-regularized trees
 - **Random Forests & Extremely Randomized Forests (`boosting="rf"`)**: Breiman empirical log-odds binary leaves (`rf_breiman_leaves=True`) with depth capped to unlock batched level-wise GPU growth
 - **Multi-scale sparse oblique trees (`oblique=True`) & native per-node MHLD sparse-oblique trees (`include_sparse_oblique`)**: GBDT, Extra-Trees GBDT, DART, and ERT variants trained on `ObliquePool`-augmented features (`include_oblique=True`), plus native C++ per-node supervised MHLD sparse-oblique split trees (`FLC_EnsembleSparseObliqueFamilies`, archetype `11`: `gbdt_sparse_oblique_mhld` and `gbdt_mhld_pure`, depth 5), trained on a dedicated `Dataset` outside Stage-1 screening and auto-enabled (`include_sparse_oblique="auto"`) on uncompressed `preset="max"` / `"tabarena"` when there are no remaining multi-level categoricals, `2 <= n_orig_num <= 64`, `100 <= n_rows <= 30,000`, and `<= 16` classes.
@@ -298,7 +298,7 @@ When activated (`ens.l2_applied_ == True`), `ens.predict(X)` evaluates Level-1 p
 
 ### Native C++/CUDA TabM-mini BatchEnsemble MLP (`neural_tabular` / `NeuralTabularModel`)
 
-Smooth tabular problems and high-order continuous/categorical interactions benefit from blending trees with a genuinely neural inductive bias. Falcata includes a zero-dependency native C++/CUDA **TabM-mini Periodic-Embedding BatchEnsemble MLP** (`FLC_NeuralTabularFitCV` / `FLC_NeuralTabularPredict` / `FLC_NeuralTabularToBytes`, wrapped by `flc.NeuralTabularModel`) — **no PyTorch, no cuBLAS, no external runtime dependencies**:
+Smooth tabular problems and high-order continuous/categorical interactions benefit from blending trees with a genuinely neural inductive bias. Falcata includes a zero-dependency native C++/CUDA **TabM-mini Periodic-Embedding BatchEnsemble MLP** (`FLC_NeuralTabularFitCVEx` / `FLC_NeuralTabularFitCV` / `FLC_NeuralTabularPredictEx` / `FLC_NeuralTabularToBytes`, wrapped by `flc.NeuralTabularModel` with optional wall-clock `time_limit=` and `time_limit_reached_`) — **no PyTorch, no cuBLAS, no external runtime dependencies**:
 
 - **Architecture:** Leak-free per-fold 64-knot RankGauss numeric preprocessing + missingness indicators + learnable Periodic Sinusoidal Embeddings (PLR) + learned categorical embeddings (vocab `<= 128`, with code `0` reserved for missing/rare/OOV levels) feeding a `K`-member BatchEnsemble MLP (`K=8` default; shared hidden weights with per-member rank-1 scaling vectors, RMSNorm + SiLU + Dropout in `[0.0, 0.5]` + 2 residual blocks, independent per-member output heads, and independent per-member TabM losses trained with AdamW + cosine decay + early stopping on the held-out fold validation loss).
 - **Pure CUDA + OpenMP CPU inference parity:** Trains natively on GPU via custom shared-memory tiled FP32 SGEMM and fused TabM-mini CUDA kernels on an isolated non-blocking stream (typically 1–3 s per 5–8-fold CV fit on RTX-class GPUs). On identical fitted weights, CPU and CUDA forward inference match closely (verified within `1e-4` in tests; typically `< 1e-6` on standard scales; tiny batches `< 256` rows automatically route to CPU to avoid per-fold GPU transfer overhead). Note that GPU backward passes use floating-point `atomicAdd` reductions, so repeated CUDA fits can differ slightly in low-order bits, and per-fold early stopping inspects the held-out fold labels to pick the best epoch (analogous to early-stopped GBDTs).
@@ -353,7 +353,7 @@ For `task="multiclass"`, `DiverseEnsemble` defaults to `multiclass_temperature="
 
 ## Exporting & Lossless Compression Handoff
 
-Any pure-tree raw-space `DiverseEnsemble` (with `meta_learner="linear"`, no active `linear_tree`/`log1p`/`rff_kernel`/`neural_tabular` hybrid components) exports directly to a single native `Booster` and plugs straight into `falcata.compress`:
+Any pure-tree raw-space `DiverseEnsemble` (including mixed `linear_tree` and pure-tree L2-stacked ensembles via `CompositeBoosting`, as long as no `log1p`/`rff_kernel`/`neural_tabular` hybrid components survive selection) exports directly to a single native `Booster` via `to_booster()` and plugs straight into `falcata.compress` (a *flat* single `GBDT` `Booster` requires `meta_learner="linear"` and no clipped `linear_tree` component):
 
 ```python
 # Option 1: Compress automatically at the end of fit()

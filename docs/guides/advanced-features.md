@@ -1,6 +1,6 @@
 # Random Forests, Advanced Trees & Feature Pools
 
-Beyond standard scalar GBDT, Falcata ships GPU-native engines for **Random Forests** (including Breiman empirical log-odds binary leaves), **oblivious (symmetric) trees**, **per-node sparse oblique splits**, **Honest Trees**, **multi-target vector-leaf trees**, **piecewise-linear trees** (with INT8 Tensor Core Gram matrices), **native embedded feature engineering (`FeaturePool` v2)**, **CatBoost-style CTR pools (`CatCTRPool` v3)**, **embedded sparse oblique projection pools (`ObliquePool` v2 with RankGauss)**, **native multi-scale RFF kernels (`RFFKernelModel`)**, **GPU Isolation Forests (`IsolationForest`)**, and **survival analysis (`survival_aft` / `survival_cox`)**.
+Beyond standard scalar GBDT, Falcata ships CPU & GPU-native engines for **Random Forests** (including Breiman empirical log-odds binary leaves), **oblivious (symmetric) trees** (zero-sync CUDA & CEGB), **per-node MHLD sparse oblique splits**, **Honest Trees**, **multi-target / `multi_label` / `multi_quantile` / `distributional` vector-leaf trees & SketchBoost**, **piecewise-linear trees** (`linear_tree=True` with INT8 Tensor Core Gram matrices & split-time **GBDT-PL** `linear_split_gain=True`), **native embedded feature pools** (`FeaturePool` v4 with Sparse SVD, `CatCTRPool` v3 with nested CV & RSFC, `ObliquePool` v2 with RankGauss), **multi-scale RFF kernels (`RFFKernelModel` v2)**, **GPU Isolation Forests**, **survival analysis (`survival_aft`, `survival_cox`, `RandomSurvivalForest`)**, **probabilistic & conformal uncertainty** (`rmse_with_uncertainty` / virtual ensembles, PGBM, `distributional`, `IBUGRegressor`, `ConformalRegressor` / `ConformalClassifier`), **Causal & Uplift Forests**, **Gauss-Legendre Quadrature-TreeSHAP**, **Nesterov AGB**, **FairGBM**, **Explainable Boosting Machines (`EBMRegressor` / `EBMClassifier`)**, **Categorical-Set Decision Forests (`CatSetForest`)**, **era splitting / era objectives & feature-neutral boosting**, **CatBoost CEGB penalty aliases**, and **zero-dependency native export (ONNX, Treelite, PMML & FPGA Verilog RTL)**.
 
 ---
 
@@ -90,7 +90,7 @@ preds = booster.predict(X[:1_000], device="cuda")
 
 ### Vector-Leaf Capabilities & Limits
 
-- **Supported objectives**: `multi_regression`, `multi_quantile`, `multiclass`, `multiclassova`, and `multi_label` on single-GPU CUDA — with **arbitrary `T > 1`** via SketchBoost (`sketch_method="auto"` uses exact unsketched split scoring for `T <= 16` and Rademacher `random_proj` with `K = 16` when `T > 16`; set `sketch_method="none"` to force exact unsketched scoring for `T <= 16`).
+- **Supported objectives**: `multi_regression`, `multi_quantile`, `distributional`, `multiclass`, `multiclassova`, and `multi_label` on single-GPU CUDA — with **arbitrary `T > 1`** via SketchBoost (`sketch_method="auto"` uses exact unsketched split scoring for `T <= 16` and Rademacher `random_proj` with `K = 16` when `T > 16`; set `sketch_method="none"` to force exact unsketched scoring for `T <= 16`).
 - **Exact full-`T` leaf refit**: For varying-Hessian objectives (`multiclass`, `multiclassova`, `multi_label`) and all sketched runs, split scoring uses a shared per-row mean Hessian across targets, followed by a deterministic FP64 GPU refit kernel that computes exact per-leaf, per-target Newton leaf vectors for all `T` outputs.
 - **Shared-hessian optimization**: Gradient planes `1 .. K-1` construct **gradients only**, cutting histogram traffic from `2K` to `K + 1` per row. Supports numerical features (and categorical features when `quant_mode="none"`), plain per-row bagging (`bagging_fraction`), quantized (`fixedpoint` / `stochastic`, numerical features) and non-quantized training, both exact depth-limited and selective grow-then-prune hybrid level flows, and native GPU/CPU prediction.
 - **Current constraints**: `cuda_precision="fp64"` only, `max_bin <= 256`, single GPU only, and no GOSS, query/balanced bagging, `linear_tree`, L1, `path_smooth`, `max_delta_step`, `extra_trees`, monotone/interaction constraints, forced splits, `cat_random_search`, `post_prune_gamma`, or CEGB. (`boost_from_average` remains disabled for `multi_regression` vector-leaf to preserve historical parity, while enabled for `multiclass`, `multiclassova`, `multi_label`, and `multi_quantile`.)
@@ -164,7 +164,8 @@ booster = flc.train(params, dtrain, num_boost_round=200)
   - Encode missing values as `np.nan` (never `0`), and consider standardizing features so linear coefficients are well-conditioned.
   - Significantly increases memory usage compared to constant-leaf trees.
   - `monotone_constraints` are enforced on tree splits, not on leaf linear coefficients.
-  - **Serialization, merging & compression**: `.falb` v1 binary serialization natively stores pure and mixed `linear_tree` models (with FP64 leaf linear coefficients), `merge_boosters` / `FLC_EnsembleSelectAndMerge` merge mixed piecewise-constant and `linear_tree` boosters into a single flat `GBDT`, and `compress(..., method="auto")` partitions mixed models into a native `hybrid` backend (QuickScorer for constant shallow trees + native evaluator for linear/deep trees). Clipped residual hybrids and L2 residual stacked ensembles compile into a single native C++ `CompositeBoosting` (`FLCC` binary / `composite` text / `.flca` compressed) booster.
+  - **Split-time piecewise-linear gain (`linear_split_gain=True`)**: For GBDT-PL split-time linear gain scoring on CPU and CUDA, see Section 24 below.
+  - **Serialization, merging & `CompositeBoosting`**: `.falb` v1 binary serialization natively stores pure and mixed `linear_tree` models (with FP64 leaf linear coefficients), `merge_boosters` / `FLC_EnsembleSelectAndMerge` merge mixed piecewise-constant and `linear_tree` boosters into a single flat `GBDT`, and `compress(..., method="auto")` partitions mixed models into a native `hybrid` backend (QuickScorer for constant shallow trees + native evaluator for linear/deep trees). Clipped residual hybrids and L2 residual stacked ensembles compile into a single native C++ `CompositeBoosting` (`FLCC` binary / `composite` text / `.flca` compressed) booster via `Booster.create_composite_additive(...)` and `Booster.create_composite_l2_stack(...)` (inspectable via `booster.is_composite` and `booster.composite_kind`).
 
 ---
 
@@ -265,7 +266,8 @@ params = {
 booster = flc.train(params, dtrain, num_boost_round=500)
 ```
 
-- Supported natively on both **CPU** and **CUDA**, and across `Ensemble` / `DiverseEnsemble`.
+- Supported natively on both **CPU** and **CUDA** (including **whole-device zero-sync oblivious trees** and **`multiclass_concurrent`** multi-stream execution on CUDA), and across `Ensemble` / `DiverseEnsemble`.
+- **CEGB & CatBoost penalty aliases**: Oblivious trees support CPU and CUDA Cost-Effective Gradient Boosting (`first_feature_use_penalties`, `per_object_feature_penalties`, `penalties_coefficient`; see Section 25 below).
 - **Quantized gradients & determinism on CUDA**: Fully supports `quant_mode="stochastic"` (`use_quantized_grad=True`), `quant_mode="fixedpoint"`, `quant_train_renew_leaf=True`, and `deterministic=True` (which automatically promotes unset or `"auto"` `quant_mode` to `quant_mode="fixedpoint"` for exact integer histograms, keyed per-level `feature_fraction_bynode`, deterministic exact leaf renewal, and bit-identical run-to-run reproducibility; note that `honest=True` leaf re-estimation uses FP64 atomics on CUDA). Setting `deterministic=True` with explicit `quant_mode="none"` is rejected because the non-quantized oblivious histogram kernel uses floating-point atomics.
 - Saved oblivious trees use standard binary tree representation so they load cleanly in `.txt` and `.falb` (as well as stock LightGBM for standard scalar oblivious trees).
 - **Current constraints**: Not compatible with `linear_tree=True`, `tree_mode="vector_leaf"`, `monotone_constraints`, `interaction_constraints`, `feature_contri`, or `post_prune_gamma > 0`.
@@ -337,7 +339,7 @@ loaded = flc.Booster(model_file="model_with_ctr.falb")
 preds = loaded.predict(X_test)
 ```
 
-- **Nested Per-Fold CV (`FLC_EnsembleTrainFoldMembersEx` / `train_fold_members(..., nested_cat_ctr=...)`)**: For strict outer-fold CTR isolation, pass `nested_cat_ctr={...}` to `falcata.ensemble.train_fold_members` (or call `FLC_EnsembleTrainFoldMembersEx` directly). Each outer fold `f` fits its own `CatCTRPool` exclusively on its `K - 1` training rows (using either Ordered Target Statistics with `inner_nfold=0` — running causal prior for multiclass, fold-training global prior for scalar targets — or deterministic inner `K`-fold OOF with `inner_nfold >= 2`), transforms outer fold `f`'s validation rows with that fold's fitted pool, builds fold-specific Datasets (preserving parent `categorical_feature` and `linear_tree` raw storage), and embeds a clone of fold `f`'s pool directly onto every returned fold Booster. Note that when `early_stopping_rounds > 0`, outer validation labels still select `best_iteration` (set `early_stopping_rounds=0` for complete outer-label invariance).
+- **Nested Per-Fold CV (`FLC_EnsembleTrainFoldMembersEx2` / `FLC_EnsembleTrainFoldMembersEx` / `train_fold_members(..., nested_cat_ctr=...)`)**: For strict outer-fold CTR isolation, pass `nested_cat_ctr={...}` to `falcata.ensemble.train_fold_members` (or call `FLC_EnsembleTrainFoldMembersEx2` with optional wall-clock `time_limit` directly). Each outer fold `f` fits its own `CatCTRPool` exclusively on its `K - 1` training rows (using either Ordered Target Statistics with `inner_nfold=0` — running causal prior for multiclass, fold-training global prior for scalar targets — or deterministic inner `K`-fold OOF with `inner_nfold >= 2`), transforms outer fold `f`'s validation rows with that fold's fitted pool, builds fold-specific Datasets (preserving parent `categorical_feature` and `linear_tree` raw storage), and embeds a clone of fold `f`'s pool directly onto every returned fold Booster. Note that when `early_stopping_rounds > 0`, outer validation labels still select `best_iteration` (set `early_stopping_rounds=0` for complete outer-label invariance).
 - **Unsupervised Pair Selection (`pair_selection="unsupervised"`)**: When candidate 2-way categorical pairs exceed `max_pairs`, ranks pairs via strictly label-independent non-redundant joint-entropy gain (`H(a, b) - max(H(a), H(b))`), minimum cell support (`>= 3`), and normalized mutual information (dropping zero-gain/bijective pairs and penalizing near-ID columns without inspecting `y`; automatic order/prior defaults are likewise label-independent in unsupervised mode). Both supervised and unsupervised pair ranking use deterministic Floyd uniform row subsampling (without replacement) when `nrow > 50,000` to avoid periodic stride bias.
 - **Warp-Cooperative CUDA CTR Lookup**: At GPU prediction time, small-width CTR pools (`1 + num_targets * num_priors < 8`) run in a 2D 1-thread-per-(row, spec) kernel with full 32-lane search parallelism and zero 64-bit divisions, while wide multiclass CTR pools (`>= 8` features/spec, e.g. `num_classes = 32..64`) use a 2D 32-row-parallel warp-cooperative lookup kernel where all 32 lanes search 32 consecutive rows simultaneously and then broadcast entry indices via `__shfl_sync` for coalesced `(target, prior)` writes.
 - **Multiclass & v3 Random Subset Feature Compression (`max_rsfc_specs`)**: `CatCTRPool` natively supports multiclass per-class smoothed posteriors (`FLC_CatCTRFitTransformMulticlass`, format `version=2`) and opt-in k-way Random Subset Feature Compression (`max_rsfc_specs > 0`, `rsfc_min_gain=0.015`, format `version=3`) that screens 3–5-way combinations over categoricals, discrete indicators, and quantile-binned numerics for super-additive validation gain.
@@ -348,9 +350,14 @@ preds = loaded.predict(X_test)
 
 ## Native Feature Engineering Pool (`FeaturePool`) and Multi-Scale RFF Kernel (`RFFKernelModel`)
 
-### Embedded `FeaturePool` v2 ("Falcata-Prep")
+### Embedded `FeaturePool` v4 ("Falcata-Prep")
 
-`falcata.FeaturePool` performs native OpenMP C++ pairwise numeric interaction screening (diff, sum, product, safe/signed ratios, normalized diff, `signed_log1p` diff scored via 2-fold out-of-sample histogram split gain) and Empirical-Bayes relative group-by aggregations (`mean`, `std`, `z_score`, `x - mean`, `x / (|mean| + std + 1e-3)` over categorical keys or automatically synthesized 8-bin quantile pseudo-categoricals on compact all-numeric tables), with native CPU and CUDA execution for embedded prediction transforms:
+`falcata.FeaturePool` performs native OpenMP C++ feature engineering with a **fused single-kernel CUDA transform** at GPU inference time:
+
+- **Pairwise numeric interactions (v2/v3)**: diff, sum, product, safe/signed ratios, normalized diff, and `signed_log1p` diff scored via 2-fold out-of-sample histogram split gain (top-48 screening, nested K-fold consensus).
+- **Empirical-Bayes relative group-by aggregations (v2/v3)**: `mean`, `std`, `z_score`, `x - mean`, `x / (|mean| + std + 1e-3)` over categorical keys, low-cardinality integer dual-view keys (`enable_low_card_int_groupby=True`), or automatically synthesized 8-bin quantile pseudo-categoricals on compact all-numeric tables.
+- **Frequency encoding & row-wise statistics (v3)**: fold-clean frequency encoding (`max_freq_cols`, `min_freq_cardinality`) and row-wise numeric summaries (`enable_row_stats`).
+- **Embedded Sparse Truncated SVD (v4)**: `svd_rank > 0` (`svd_max_terms`, `svd_seed`) projects high-dimensional sparse numeric blocks into dense components embedded natively inside the pool and serialized in `.txt`/`.falb`.
 
 ```python
 import falcata as flc
@@ -360,6 +367,9 @@ fp = flc.FeaturePool(
     max_groupby_pairs=8,
     groupby_prior=5.0,
     min_interaction_gain=0.015,
+    max_freq_cols=8,          # v3 fold-clean frequency encoding
+    enable_row_stats=True,    # v3 row-wise summaries
+    svd_rank=0,               # > 0 enables v4 embedded Sparse Truncated SVD
 )
 X_train_fe = fp.fit_transform(X_train, y_train, fold_ids=fold_ids)
 dtrain = flc.Dataset(X_train_fe, label=y_train)
@@ -372,9 +382,9 @@ booster.save_model("model_with_fp.falb")
 preds = flc.Booster(model_file="model_with_fp.falb").predict(X_test)
 ```
 
-### Multi-Scale Random Fourier Feature Kernel (`RFFKernelModel`)
+### Multi-Scale Random Fourier Feature Kernel (`RFFKernelModel` v2)
 
-For smooth continuous tabular functions where kernel methods complement decision trees, `falcata.RFFKernelModel` fits a native OpenMP C++ multi-scale RFF Kernel Ridge (`task="regression"`) or damped Newton-Cholesky Kernel Logistic (`task="binary"`) model across three RBF bandwidth scales (`{0.25, 1.0, 4.0} / D_active`) with fold-clean CV regularization tuning (`FLC_RFFKernelFitCV` / `FLC_RFFKernelPredict`), and integrates directly into `DiverseEnsemble(rff_kernel="auto" | True)`.
+For smooth continuous tabular functions where kernel methods complement decision trees, `falcata.RFFKernelModel` fits a native OpenMP C++ multi-scale RFF Kernel Ridge (`task="regression"`), damped Newton-Cholesky Kernel Logistic (`task="binary"`), or Böhning MM multiclass multinomial logistic (`task="multiclass"`, up to `64` classes via `FLC_RFFKernelFitCVMulticlass` / `FLC_RFFKernelPredictMulticlass`) model across three RBF bandwidth scales (`{0.25, 1.0, 4.0} / D_active`) with fold-clean CV regularization tuning, and integrates directly into `DiverseEnsemble(rff_kernel="auto" | True)`.
 
 ---
 
@@ -630,7 +640,7 @@ booster = flc.train(
         "device_type": "cuda",
         "objective": "binary",
         "metric": "auc",
-        "tree_structure": "oblivious",
+        "tree_growth": "oblivious",
         "max_depth": 6,
         "learning_rate": 0.05,
         "seed": 42,
@@ -1183,9 +1193,9 @@ bst = flc.train(params, dtrain, num_boost_round=100)
 
 ---
 
-## 26. Native Model Export (`export_onnx`, `export_treelite_json`, `to_treelite`, `export_pmml`)
+## 26. Native Model Export (`export_onnx`, `export_treelite_json`, `to_treelite`, `export_pmml`, `export_fpga`)
 
-Falcata provides zero-dependency C++ exporters for deploying scalar trees, oblivious trees, **vector-leaf multi-output models**, **sparse oblique trees**, and models with embedded **`CatCTRPool`**, **`FeaturePool`**, and **`ObliquePool`** transforms without external converter stacks:
+Falcata provides zero-dependency C++ exporters for deploying scalar trees, oblivious trees, **vector-leaf multi-output models**, **sparse oblique trees**, and models with embedded **`CatCTRPool`**, **`FeaturePool`**, and **`ObliquePool`** transforms without external converter stacks — plus a first-class synthesisable **FPGA Verilog-2001 RTL** compiler:
 
 - **`bst.export_onnx(filename=None, start_iteration=0, num_iteration=None, model_name="falcata_model", raw_score=False)`** (`FLC_BoosterExportOnnxOwned`):
   - Emits a standalone ONNX protobuf binary (`.onnx`, IR v8, opset 18 + `ai.onnx.ml` v3) taking raw `float32[N, P_raw]` input `"X"` and producing `float32[N, n_targets]` output `"Y"`.
@@ -1199,6 +1209,9 @@ Falcata provides zero-dependency C++ exporters for deploying scalar trees, obliv
 - **`bst.export_pmml(filename=None, start_iteration=0, num_iteration=None, model_name="falcata_model", raw_score=False)`** (`FLC_BoosterExportPmmlOwned`):
   - Emits PMML 4.4 XML with `<DataDictionary>`, `<TransformationDictionary>` (including encoded category codes, `MapValues` with `mapMissingTo`, all 7 FeaturePool interaction ops with clamping, affine `ObliquePool`, truncated categoricals, and sparse oblique splits), `<MiningModel>` tree segmentation, explicit `<OutputField feature="predictedValue">` bindings, and a softmax `<RegressionModel>` segment for multiclass models.
 
+- **`bst.export_fpga(out_dir, *, target="generic", clock_ns=4.0, input="float32", frac_bits="auto", tolerance=1e-6, reload="none", share_comparators=True, axi_stream=False, emit_argmax=False, **kwargs)`** / **`flc.export_fpga(bst, out_dir, ...)`** (`FLC_BoosterExportFpga`):
+  - Compiles any scalar axis-aligned `Booster` (numerical and categorical splits, exact `NaN`/`zero_as_missing`/`kZeroThreshold` routing, regression/binary/multiclass, and `average_output` Random Forests) into a self-contained synthesisable **Verilog-2001 RTL** directory with top-level & per-tree modules, shared comparator bank (`share_comparators=True`), pipelined adder tree (`adder_levels_per_stage`), optional runtime leaf-value reload bus (`reload="leaves"`), optional AXI4-Stream wrapper (`axi_stream=True`) and hardware argmax (`emit_argmax=True`), golden bit-exact test vectors & Icarus/Verilator testbench, target synthesis/P&R scripts (`"generic"`, `"xilinx_xc7"`, `"ecp5"`, `"gowin"`), and `fpga_manifest.json`. See [`docs/design/fpga-export.md`](https://github.com/MechaFauna-ai/Falcata/blob/master/docs/design/fpga-export.md).
+
 ```python
 import falcata as flc
 
@@ -1206,8 +1219,9 @@ bst = flc.train(params, dtrain, num_boost_round=100)
 onnx_bytes = bst.export_onnx("model.onnx")
 tl_json = bst.export_treelite_json("model_treelite.json", expand_pools=True)
 pmml_xml = bst.export_pmml("model.pmml")
+fpga_manifest = bst.export_fpga("fpga_out", target="xilinx_xc7", input="float32")
 # Optional: if treelite>=4.0 is installed
 # tl_model = bst.to_treelite()
 ```
 
-**Notes & limitations:** All three exporters use iterative heap-stack traversals (safe for arbitrarily deep trees). `linear_tree=True` models are rejected explicitly. `CatCTRPool` v3 k-way RSFC hashes, `ObliquePool` v2 RankGauss knots, and `FeaturePool` row-stats/SVD blocks fail loudly in `export_onnx` / `export_pmml`; `export_treelite_json` records full metadata in `falcata_preprocessing`. Pass `raw_score=True` when exporting objectives whose post-transform is not natively supported by the target format.
+**Notes & limitations:** All four exporters use iterative heap-stack traversals (safe for arbitrarily deep trees). `linear_tree=True` models are rejected explicitly. `export_fpga` requires scalar axis-aligned trees without embedded feature pools (rejects `linear_tree`, sparse oblique splits, and vector-leaf models). `CatCTRPool` v3 k-way RSFC hashes, `ObliquePool` v2 RankGauss knots, and `FeaturePool` row-stats/SVD blocks fail loudly in `export_onnx` / `export_pmml`; `export_treelite_json` records full metadata in `falcata_preprocessing`. Pass `raw_score=True` when exporting objectives whose post-transform is not natively supported by the target format.
