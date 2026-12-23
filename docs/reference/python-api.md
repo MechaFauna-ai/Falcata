@@ -327,7 +327,7 @@ falcata.DiverseEnsemble(
     cat_ctr_max_pairs="auto",              # "auto" or int >= 0
     cat_ctr_priors="auto",                 # "auto" or Sequence[float]
     cat_ctr_nested="auto",                 # "auto" | True | False (schema-aligned nested fold-clean CatCTR)
-    cat_high_card_threshold=256,
+    cat_high_card_threshold=255,
     small_n_scaling=True,
     auto_max_bin=True,
     skewed_target="auto",                  # "auto" | True | False (regression)
