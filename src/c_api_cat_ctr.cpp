@@ -266,6 +266,31 @@ int FLC_CatCTRTransform(CatCTRPoolHandle pool_handle,
   API_END();
 }
 
+int FLC_CatCTRFitNestedFold(CatCTRPoolHandle pool_handle,
+                            const void* data,
+                            int data_type,
+                            int64_t nrow,
+                            int32_t ncol,
+                            int is_row_major,
+                            const double* y,
+                            const double* sample_weight,
+                            const uint8_t* outer_fold_ids,
+                            int target_fold,
+                            int inner_nfold,
+                            uint64_t seed,
+                            int num_threads,
+                            int out_dtype,
+                            int copy_orig,
+                            void* out_ctr,
+                            int64_t out_ctr_len) {
+  API_BEGIN();
+  CHECK_NOTNULL(pool_handle);
+  const auto* pool = reinterpret_cast<const Falcata::EmbeddedCatCTRPool*>(pool_handle);
+  Falcata::FitNestedCatCTRFold(*pool, data, data_type, nrow, ncol, is_row_major, y, sample_weight, outer_fold_ids,
+                               target_fold, inner_nfold, seed, num_threads, out_dtype, copy_orig, out_ctr, out_ctr_len);
+  API_END();
+}
+
 int FLC_CatCTRPoolGetInfo(CatCTRPoolHandle pool_handle,
                           int32_t* out_num_raw_features,
                           int32_t* out_num_ctr_features,

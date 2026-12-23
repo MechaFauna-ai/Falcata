@@ -29,6 +29,7 @@
 %ignore FLC_BoosterHasObliquePool;
 %ignore FLC_CatCTRFitTransform;
 %ignore FLC_CatCTRTransform;
+%ignore FLC_CatCTRFitNestedFold;
 %ignore FLC_CatCTRPoolGetInfo;
 %ignore FLC_CatCTRPoolFree;
 %ignore FLC_BoosterSetCatCTRPool;

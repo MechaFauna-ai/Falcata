@@ -317,4 +317,120 @@ TEST(CatCTRPool, NestedCatCTRFoldMembersExColMajorAndValidation) {
   ASSERT_EQ(FLC_DatasetFree(ds), 0);
 }
 
+TEST(CatCTRPool, NestedFoldZeroLeakageAndParity) {
+  const int64_t nrow = 120;
+  const int32_t ncol = 3;
+  std::vector<float> X_rm(static_cast<size_t>(nrow * ncol));
+  std::vector<float> X_cm(static_cast<size_t>(nrow * ncol));
+  std::vector<double> y(static_cast<size_t>(nrow));
+  std::vector<uint8_t> fids(static_cast<size_t>(nrow));
+  for (int64_t r = 0; r < nrow; ++r) {
+    const float c0 = static_cast<float>(r % 7);
+    const float c1 = static_cast<float>((r * 3) % 11);
+    const float x2 = static_cast<float>(r) * 0.01f;
+    X_rm[static_cast<size_t>(r * ncol + 0)] = c0;
+    X_rm[static_cast<size_t>(r * ncol + 1)] = c1;
+    X_rm[static_cast<size_t>(r * ncol + 2)] = x2;
+    X_cm[static_cast<size_t>(0 * nrow + r)] = c0;
+    X_cm[static_cast<size_t>(1 * nrow + r)] = c1;
+    X_cm[static_cast<size_t>(2 * nrow + r)] = x2;
+    y[static_cast<size_t>(r)] = ((r % 7 == 0) || (r % 11 == 1)) ? 1.0 : 0.0;
+    fids[static_cast<size_t>(r)] = static_cast<uint8_t>(r % 4);
+  }
+  const int32_t cat_cols[2] = {0, 1};
+  const double priors[2] = {1.0, 10.0};
+  int32_t out_ncols = 0;
+  CatCTRPoolHandle pool = nullptr;
+  std::vector<float> init_buf(static_cast<size_t>(nrow * 32), 0.0f);
+  ASSERT_EQ(FLC_CatCTRFitTransform(
+                X_rm.data(), C_API_DTYPE_FLOAT32, nrow, ncol, 1, cat_cols, 2, y.data(), nullptr, fids.data(),
+                2, 5, priors, 2, 1, 42, 2, C_API_DTYPE_FLOAT32, 0, init_buf.data(),
+                static_cast<int64_t>(init_buf.size()), &out_ncols, &pool),
+            0);
+  ASSERT_NE(pool, nullptr);
+  ASSERT_GT(out_ncols, 0);
+
+  // Zero-leakage proof: mutating ALL labels AND sample_weights in target_fold=1 (including NaN)
+  // must leave EVERY byte of the nested fold output bit-identical.
+  std::vector<double> y_mut = y;
+  std::vector<double> w_a(static_cast<size_t>(nrow), 1.0);
+  std::vector<double> w_b(static_cast<size_t>(nrow), 1.0);
+  for (int64_t r = 0; r < nrow; ++r) {
+    if (fids[static_cast<size_t>(r)] == 1) {
+      y_mut[static_cast<size_t>(r)] = std::numeric_limits<double>::quiet_NaN();
+      w_b[static_cast<size_t>(r)] = 1e6;
+    }
+  }
+  std::vector<float> out_a(static_cast<size_t>(nrow * out_ncols), 0.0f);
+  std::vector<float> out_b(static_cast<size_t>(nrow * out_ncols), 0.0f);
+  std::vector<float> out_cm(static_cast<size_t>(nrow * out_ncols), 0.0f);
+  ASSERT_EQ(FLC_CatCTRFitNestedFold(
+                pool, X_rm.data(), C_API_DTYPE_FLOAT32, nrow, ncol, 1, y.data(), w_a.data(), fids.data(),
+                1, 4, 42, 2, C_API_DTYPE_FLOAT32, 0, out_a.data(), static_cast<int64_t>(out_a.size())),
+            0);
+  ASSERT_EQ(FLC_CatCTRFitNestedFold(
+                pool, X_rm.data(), C_API_DTYPE_FLOAT32, nrow, ncol, 1, y_mut.data(), w_b.data(), fids.data(),
+                1, 4, 42, 2, C_API_DTYPE_FLOAT32, 0, out_b.data(), static_cast<int64_t>(out_b.size())),
+            0);
+  ASSERT_EQ(FLC_CatCTRFitNestedFold(
+                pool, X_cm.data(), C_API_DTYPE_FLOAT32, nrow, ncol, 0, y.data(), w_a.data(), fids.data(),
+                1, 4, 42, 2, C_API_DTYPE_FLOAT32, 0, out_cm.data(), static_cast<int64_t>(out_cm.size())),
+            0);
+  for (size_t i = 0; i < out_a.size(); ++i) {
+    EXPECT_TRUE(std::isfinite(out_a[i]));
+  }
+  EXPECT_EQ(std::memcmp(out_a.data(), out_b.data(), out_a.size() * sizeof(float)), 0);
+  EXPECT_EQ(std::memcmp(out_a.data(), out_cm.data(), out_a.size() * sizeof(float)), 0);
+
+  // Zero-weight inner complement + extreme 1e18 cancellation + 1e308 large prior tests.
+  {
+    const float tiny_x[3] = {1.0f, 1.0f, 1.0f};
+    const double tiny_y1[3] = {3.0, 4.0, 5.0};
+    const double tiny_y2[3] = {1e18, 4.0, 5.0};
+    const double tiny_w_zero[3] = {1.0, 0.0, 1.0};
+    const uint8_t tiny_f[3] = {0, 0, 1};
+    const int32_t c0[1] = {0};
+    const double huge_p[1] = {1e308};
+    CatCTRPoolHandle hp = nullptr;
+    int32_t hc = 0;
+    std::vector<double> hb(16, 0.0);
+    ASSERT_EQ(FLC_CatCTRFitTransform(tiny_x, C_API_DTYPE_FLOAT32, 3, 1, 1, c0, 1, tiny_y1, nullptr, tiny_f, 1, 0,
+                                     huge_p, 1, 1, 7, 1, C_API_DTYPE_FLOAT64, 0, hb.data(), 16, &hc, &hp),
+              0);
+    std::vector<double> ho1(static_cast<size_t>(3 * hc), 0.0);
+    std::vector<double> ho2(static_cast<size_t>(3 * hc), 0.0);
+    ASSERT_EQ(FLC_CatCTRFitNestedFold(hp, tiny_x, C_API_DTYPE_FLOAT32, 3, 1, 1, tiny_y1, tiny_w_zero, tiny_f, 1, 2, 7,
+                                      1, C_API_DTYPE_FLOAT64, 0, ho1.data(), static_cast<int64_t>(ho1.size())),
+              0);
+    // Row 0's inner complement has weight 0 -> must fall back to 0.0, never leaking its own label 3.0!
+    EXPECT_DOUBLE_EQ(ho1[1], 0.0);
+    // Extreme 1e18 label on row 0 must not cancel row 0's complement sum when both rows have unit weight.
+    ASSERT_EQ(FLC_CatCTRFitNestedFold(hp, tiny_x, C_API_DTYPE_FLOAT32, 3, 1, 1, tiny_y1, nullptr, tiny_f, 1, 2, 7, 1,
+                                      C_API_DTYPE_FLOAT64, 0, ho1.data(), static_cast<int64_t>(ho1.size())),
+              0);
+    ASSERT_EQ(FLC_CatCTRFitNestedFold(hp, tiny_x, C_API_DTYPE_FLOAT32, 3, 1, 1, tiny_y2, nullptr, tiny_f, 1, 2, 7, 1,
+                                      C_API_DTYPE_FLOAT64, 0, ho2.data(), static_cast<int64_t>(ho2.size())),
+              0);
+    EXPECT_TRUE(std::isfinite(ho1[1]));
+    EXPECT_DOUBLE_EQ(ho1[1], ho2[1]);
+    ASSERT_EQ(FLC_CatCTRPoolFree(hp), 0);
+  }
+
+  // Error validation: invalid inner_nfold, invalid target_fold, undersized buffer.
+  EXPECT_NE(FLC_CatCTRFitNestedFold(
+                pool, X_rm.data(), C_API_DTYPE_FLOAT32, nrow, ncol, 1, y.data(), nullptr, fids.data(),
+                1, 1, 42, 2, C_API_DTYPE_FLOAT32, 0, out_a.data(), static_cast<int64_t>(out_a.size())),
+            0);
+  EXPECT_NE(FLC_CatCTRFitNestedFold(
+                pool, X_rm.data(), C_API_DTYPE_FLOAT32, nrow, ncol, 1, y.data(), nullptr, fids.data(),
+                9, 4, 42, 2, C_API_DTYPE_FLOAT32, 0, out_a.data(), static_cast<int64_t>(out_a.size())),
+            0);
+  EXPECT_NE(FLC_CatCTRFitNestedFold(
+                pool, X_rm.data(), C_API_DTYPE_FLOAT32, nrow, ncol, 1, y.data(), nullptr, fids.data(),
+                1, 4, 42, 2, C_API_DTYPE_FLOAT32, 0, out_a.data(), static_cast<int64_t>(out_a.size()) - 1),
+            0);
+
+  ASSERT_EQ(FLC_CatCTRPoolFree(pool), 0);
+}
+
 }  // namespace
