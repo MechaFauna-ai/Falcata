@@ -496,6 +496,17 @@ std::string SparsePrunedFamiliesJSON(const std::string& task,
                                      int default_num_boost_round,
                                      int default_early_stopping_rounds);
 
+/*!
+ * \brief Native C++ JSON catalog of interaction-masked (raw+CTR+groupby) GBDT families.
+ */
+std::string NoInteractionFamiliesJSON(const std::string& task,
+                                      const std::string& preset,
+                                      int64_t n_rows,
+                                      int nfold,
+                                      int64_t min_class_count,
+                                      int default_num_boost_round,
+                                      int default_early_stopping_rounds);
+
 /*! \brief Skewness & positivity profile of a continuous regression target. */
 struct RegressionTargetProfile {
   double y_min = 0.0;

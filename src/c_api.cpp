@@ -3404,6 +3404,30 @@ int FLC_EnsembleSparsePrunedFamilies(const char* task,
   API_END();
 }
 
+int FLC_EnsembleNoInteractionFamilies(const char* task,
+                                      const char* preset,
+                                      int64_t n_rows,
+                                      int nfold,
+                                      int64_t min_class_count,
+                                      int default_num_boost_round,
+                                      int default_early_stopping_rounds,
+                                      int64_t buffer_len,
+                                      int64_t* out_len,
+                                      char* out_str) {
+  API_BEGIN();
+  CHECK_NOTNULL(task);
+  CHECK_NOTNULL(preset);
+  CHECK_NOTNULL(out_len);
+  const std::string json = Falcata::NoInteractionFamiliesJSON(
+      task, preset, n_rows, nfold, min_class_count,
+      default_num_boost_round, default_early_stopping_rounds);
+  *out_len = static_cast<int64_t>(json.size()) + 1;
+  if (*out_len <= buffer_len && out_str != nullptr) {
+    std::memcpy(out_str, json.c_str(), static_cast<size_t>(*out_len));
+  }
+  API_END();
+}
+
 int FLC_RegressionTargetProfile(const float* y,
                                 int64_t n_rows,
                                 double* out_y_min,

@@ -9,9 +9,11 @@
 #include <Falcata/utils/openmp_wrapper.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cinttypes>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <limits>
 #include <numeric>
 #include <utility>
@@ -94,6 +96,69 @@ inline double ComputeMSEScore(const double* scores,
   return (sum_w > 0.0) ? (sum_sq / sum_w) : 0.0;
 }
 
+struct RankRadixPair {
+  uint64_t key;
+  uint32_t tag;
+};
+
+struct RankRadixWorkspace {
+  std::vector<RankRadixPair> a;
+  std::vector<RankRadixPair> b;
+};
+
+inline uint64_t DoubleToDescSortKey(double v) {
+  // Canonicalize -0.0 to +0.0 so both map to the exact same tie-equal key.
+  if (v == 0.0) {
+    v = 0.0;
+  }
+  uint64_t u = 0;
+  std::memcpy(&u, &v, sizeof(u));
+  const uint64_t asc = (u >> 63) ? ~u : (u ^ (uint64_t{1} << 63));
+  return ~asc;
+}
+
+/*!
+ * \brief Exact 6-pass 11-bit LSD radix sort of IEEE-754 float64 descending keys.
+ *        Skips passes where all keys share the same 11-bit digit. Returns pointer to sorted buffer.
+ */
+inline const RankRadixPair* RadixSortDescPairs(RankRadixPair* src, RankRadixPair* dst, size_t n) {
+  constexpr int kPasses = 6;
+  constexpr int kBits = 11;
+  constexpr size_t kBuckets = size_t{1} << kBits;
+  constexpr uint64_t kMask = kBuckets - 1;
+  uint32_t hist[kPasses][kBuckets];
+  std::memset(hist, 0, sizeof(hist));
+  for (size_t i = 0; i < n; ++i) {
+    const uint64_t k = src[i].key;
+    ++hist[0][k & kMask];
+    ++hist[1][(k >> 11) & kMask];
+    ++hist[2][(k >> 22) & kMask];
+    ++hist[3][(k >> 33) & kMask];
+    ++hist[4][(k >> 44) & kMask];
+    ++hist[5][(k >> 55) & kMask];
+  }
+  for (int p = 0; p < kPasses; ++p) {
+    uint32_t* h = hist[p];
+    const int shift = p * kBits;
+    const size_t first_b = static_cast<size_t>((src[0].key >> shift) & kMask);
+    if (static_cast<size_t>(h[first_b]) == n) {
+      continue;
+    }
+    uint32_t sum = 0;
+    for (size_t b = 0; b < kBuckets; ++b) {
+      const uint32_t c = h[b];
+      h[b] = sum;
+      sum += c;
+    }
+    for (size_t i = 0; i < n; ++i) {
+      const RankRadixPair item = src[i];
+      dst[h[(item.key >> shift) & kMask]++] = item;
+    }
+    std::swap(src, dst);
+  }
+  return src;
+}
+
 /*!
  * \brief Exact tie-aware weighted ROC-AUC (returns 1.0 - AUC as a minimization loss).
  */
@@ -101,14 +166,75 @@ inline double ComputeNegROCAUC(const double* scores,
                                const double* y,
                                const double* sample_weight,
                                int64_t n,
-                               std::vector<int64_t>* order_buf) {
+                               std::vector<int64_t>* order_buf,
+                               RankRadixWorkspace* ws = nullptr) {
   for (int64_t i = 0; i < n; ++i) {
     if (!std::isfinite(scores[i])) {
       return 1.0;
     }
   }
+  if (n >= 2048 && n <= static_cast<int64_t>(std::numeric_limits<int32_t>::max())) {
+    RankRadixWorkspace local_ws;
+    RankRadixWorkspace* w = (ws != nullptr) ? ws : &local_ws;
+    const size_t nu = static_cast<size_t>(n);
+    w->a.resize(nu);
+    w->b.resize(nu);
+    if (sample_weight == nullptr) {
+      for (size_t i = 0; i < nu; ++i) {
+        w->a[i] = {DoubleToDescSortKey(scores[i]), (y[i] > 0.0) ? 1u : 0u};
+      }
+    } else {
+      for (size_t i = 0; i < nu; ++i) {
+        w->a[i] = {DoubleToDescSortKey(scores[i]), static_cast<uint32_t>(i)};
+      }
+    }
+    const RankRadixPair* sorted = RadixSortDescPairs(w->a.data(), w->b.data(), nu);
+    double total_pos = 0.0;
+    double total_neg = 0.0;
+    double tp = 0.0;
+    double auc_num = 0.0;
+    size_t i = 0;
+    while (i < nu) {
+      size_t j = i;
+      const uint64_t cur_k = sorted[i].key;
+      double group_pos = 0.0;
+      double group_neg = 0.0;
+      if (sample_weight == nullptr) {
+        uint64_t gp = 0;
+        uint64_t gn = 0;
+        while (j < nu && sorted[j].key == cur_k) {
+          gp += sorted[j].tag;
+          gn += 1u - sorted[j].tag;
+          ++j;
+        }
+        group_pos = static_cast<double>(gp);
+        group_neg = static_cast<double>(gn);
+      } else {
+        while (j < nu && sorted[j].key == cur_k) {
+          const uint32_t idx = sorted[j].tag;
+          const double wi = sample_weight[idx];
+          if (y[idx] > 0.0) {
+            group_pos += wi;
+          } else {
+            group_neg += wi;
+          }
+          ++j;
+        }
+      }
+      auc_num += group_neg * (tp + 0.5 * group_pos);
+      tp += group_pos;
+      total_pos += group_pos;
+      total_neg += group_neg;
+      i = j;
+    }
+    if (total_pos <= 0.0 || total_neg <= 0.0) {
+      return 0.5;
+    }
+    const double auc = auc_num / (total_pos * total_neg);
+    return 1.0 - auc;
+  }
   order_buf->resize(static_cast<size_t>(n));
-  std::iota(order_buf->begin(), order_buf->end(), 0);
+  std::iota(order_buf->begin(), order_buf->end(), int64_t{0});
   std::sort(order_buf->begin(), order_buf->end(), [scores](int64_t a, int64_t b) {
     return scores[a] > scores[b];
   });
@@ -152,7 +278,8 @@ inline double ComputeNegPRAUC(const double* scores,
                               const double* y,
                               const double* sample_weight,
                               int64_t n,
-                              std::vector<int64_t>* order_buf) {
+                              std::vector<int64_t>* order_buf,
+                              RankRadixWorkspace* ws = nullptr) {
   double total_pos = 0.0;
   for (int64_t i = 0; i < n; ++i) {
     if (!std::isfinite(scores[i])) {
@@ -169,8 +296,64 @@ inline double ComputeNegPRAUC(const double* scores,
   if (total_pos <= 0.0) {
     return 1.0;
   }
+  if (n >= 2048 && n <= static_cast<int64_t>(std::numeric_limits<int32_t>::max())) {
+    RankRadixWorkspace local_ws;
+    RankRadixWorkspace* w = (ws != nullptr) ? ws : &local_ws;
+    const size_t nu = static_cast<size_t>(n);
+    w->a.resize(nu);
+    w->b.resize(nu);
+    if (sample_weight == nullptr) {
+      for (size_t i = 0; i < nu; ++i) {
+        w->a[i] = {DoubleToDescSortKey(scores[i]), (y[i] > 0.0) ? 1u : 0u};
+      }
+    } else {
+      for (size_t i = 0; i < nu; ++i) {
+        w->a[i] = {DoubleToDescSortKey(scores[i]), static_cast<uint32_t>(i)};
+      }
+    }
+    const RankRadixPair* sorted = RadixSortDescPairs(w->a.data(), w->b.data(), nu);
+    double tp = 0.0;
+    double fp = 0.0;
+    double ap = 0.0;
+    size_t i = 0;
+    while (i < nu) {
+      size_t j = i;
+      const uint64_t cur_k = sorted[i].key;
+      double group_pos = 0.0;
+      double group_neg = 0.0;
+      if (sample_weight == nullptr) {
+        uint64_t gp = 0;
+        uint64_t gn = 0;
+        while (j < nu && sorted[j].key == cur_k) {
+          gp += sorted[j].tag;
+          gn += 1u - sorted[j].tag;
+          ++j;
+        }
+        group_pos = static_cast<double>(gp);
+        group_neg = static_cast<double>(gn);
+      } else {
+        while (j < nu && sorted[j].key == cur_k) {
+          const uint32_t idx = sorted[j].tag;
+          const double wi = sample_weight[idx];
+          if (y[idx] > 0.0) {
+            group_pos += wi;
+          } else {
+            group_neg += wi;
+          }
+          ++j;
+        }
+      }
+      tp += group_pos;
+      fp += group_neg;
+      if (group_pos > 0.0 && (tp + fp) > 0.0) {
+        ap += (group_pos / total_pos) * (tp / (tp + fp));
+      }
+      i = j;
+    }
+    return 1.0 - ap;
+  }
   order_buf->resize(static_cast<size_t>(n));
-  std::iota(order_buf->begin(), order_buf->end(), 0);
+  std::iota(order_buf->begin(), order_buf->end(), int64_t{0});
   std::sort(order_buf->begin(), order_buf->end(), [scores](int64_t a, int64_t b) {
     return scores[a] > scores[b];
   });
@@ -1628,7 +1811,8 @@ inline void FitCaruanaGreedy(const double* X,
                              int init_top_k,
                              int num_threads,
                              double* out_weights,
-                             double* out_best_loss) {
+                             double* out_best_loss,
+                             bool allow_large_n_approx = false) {
   CHECK_NOTNULL(X);
   CHECK_NOTNULL(y);
   CHECK_NOTNULL(out_weights);
@@ -1687,7 +1871,9 @@ inline void FitCaruanaGreedy(const double* X,
     }
   }
 
-  const auto eval_vec = [&](const double* scores, std::vector<int64_t>* order_buf) -> double {
+  const auto eval_vec = [&](const double* scores,
+                            std::vector<int64_t>* order_buf,
+                            detail::RankRadixWorkspace* ws) -> double {
     if (metric_kind == 0) {
       return detail::ComputeMSEScore(scores, y, sample_weight, n_rows);
     }
@@ -1695,9 +1881,9 @@ inline void FitCaruanaGreedy(const double* X,
       return detail::ComputeBinaryLoglossRaw(scores, y, sample_weight, n_rows);
     }
     if (metric_kind == 2) {
-      return detail::ComputeNegROCAUC(scores, y, sample_weight, n_rows, order_buf);
+      return detail::ComputeNegROCAUC(scores, y, sample_weight, n_rows, order_buf, ws);
     }
-    return detail::ComputeNegPRAUC(scores, y, sample_weight, n_rows, order_buf);
+    return detail::ComputeNegPRAUC(scores, y, sample_weight, n_rows, order_buf, ws);
   };
 
   std::vector<double> running_mean(N, 0.0);
@@ -1707,25 +1893,33 @@ inline void FitCaruanaGreedy(const double* X,
   std::vector<int> best_counts(M, 0);
   int best_steps = 0;
 
-  // Optional warm-start with top-K single models (Caruana init_top_k).
-  if (init_top_k > 0) {
+  // When explicitly opted in by large-N nested-CV ranking blend selection (outer n_rows >= 100k),
+  // shortlist the top-20 single models by individual ranking loss and allow early stop after 10
+  // plateau steps once >= 15 steps have run, keeping public FLC_FitCaruanaGreedy exact by default.
+  const bool large_n_rank = (allow_large_n_approx && metric_kind >= 2);
+  std::vector<int> active_models(M);
+  std::iota(active_models.begin(), active_models.end(), 0);
+  const bool need_single_losses = (init_top_k > 0) || (large_n_rank && n_models > 20);
+  if (need_single_losses) {
     std::vector<double> single_losses(M, std::numeric_limits<double>::infinity());
     if (nthreads <= 1) {
       std::vector<int64_t> order_buf;
+      detail::RankRadixWorkspace ws;
       for (int j = 0; j < n_models; ++j) {
         single_losses[static_cast<size_t>(j)] =
-            eval_vec(X_col.data() + static_cast<size_t>(j) * N, &order_buf);
+            eval_vec(X_col.data() + static_cast<size_t>(j) * N, &order_buf, &ws);
       }
     } else {
       OMP_INIT_EX();
       #pragma omp parallel num_threads(nthreads)
       {
         std::vector<int64_t> order_buf;
+        detail::RankRadixWorkspace ws;
         #pragma omp for schedule(static)
         for (int j = 0; j < n_models; ++j) {
           OMP_LOOP_EX_BEGIN();
           single_losses[static_cast<size_t>(j)] =
-              eval_vec(X_col.data() + static_cast<size_t>(j) * N, &order_buf);
+              eval_vec(X_col.data() + static_cast<size_t>(j) * N, &order_buf, &ws);
           OMP_LOOP_EX_END();
         }
       }
@@ -1736,76 +1930,160 @@ inline void FitCaruanaGreedy(const double* X,
     std::stable_sort(idx.begin(), idx.end(), [&](int a, int b) {
       return single_losses[static_cast<size_t>(a)] < single_losses[static_cast<size_t>(b)];
     });
-    const int k_init = std::min(init_top_k, max_steps);
-    for (int t = 0; t < k_init; ++t) {
-      const int m = idx[static_cast<size_t>(t)];
-      counts[static_cast<size_t>(m)] += 1;
-      const double w_old = static_cast<double>(current_steps) / static_cast<double>(current_steps + 1);
-      const double w_new = 1.0 / static_cast<double>(current_steps + 1);
-      ++current_steps;
-      const double* col = X_col.data() + static_cast<size_t>(m) * N;
-      for (size_t i = 0; i < N; ++i) {
-        running_mean[i] = running_mean[i] * w_old + col[i] * w_new;
-      }
+    if (large_n_rank && n_models > 20) {
+      active_models.assign(idx.begin(), idx.begin() + 20);
     }
-    std::vector<int64_t> order_buf;
-    best_loss = eval_vec(running_mean.data(), &order_buf);
-    best_counts = counts;
-    best_steps = current_steps;
+    if (init_top_k > 0) {
+      const int k_init = std::min(init_top_k, max_steps);
+      for (int t = 0; t < k_init; ++t) {
+        const int m = idx[static_cast<size_t>(t)];
+        counts[static_cast<size_t>(m)] += 1;
+        const double w_old = static_cast<double>(current_steps) / static_cast<double>(current_steps + 1);
+        const double w_new = 1.0 / static_cast<double>(current_steps + 1);
+        ++current_steps;
+        const double* col = X_col.data() + static_cast<size_t>(m) * N;
+        for (size_t i = 0; i < N; ++i) {
+          running_mean[i] = running_mean[i] * w_old + col[i] * w_new;
+        }
+      }
+      std::vector<int64_t> order_buf;
+      detail::RankRadixWorkspace ws;
+      best_loss = eval_vec(running_mean.data(), &order_buf, &ws);
+      best_counts = counts;
+      best_steps = current_steps;
+    }
   }
 
   // Greedy forward selection with replacement (overflow-safe running mean update).
-  std::vector<double> step_losses(M, 0.0);
-  while (current_steps < max_steps) {
-    const double w_old = static_cast<double>(current_steps) / static_cast<double>(current_steps + 1);
-    const double w_new = 1.0 / static_cast<double>(current_steps + 1);
+  // Skip scratch allocation entirely if warm-start already reached max_steps.
+  if (current_steps < max_steps) {
+    const int n_active = static_cast<int>(active_models.size());
+    std::vector<double> step_losses(static_cast<size_t>(n_active), 0.0);
+    int no_improve_steps = 0;
+    bool stop_early = false;
     if (nthreads <= 1) {
       std::vector<double> cand(N);
       std::vector<int64_t> order_buf;
-      for (int j = 0; j < n_models; ++j) {
-        const double* col = X_col.data() + static_cast<size_t>(j) * N;
-        for (size_t i = 0; i < N; ++i) {
-          cand[i] = running_mean[i] * w_old + col[i] * w_new;
-        }
-        step_losses[static_cast<size_t>(j)] = eval_vec(cand.data(), &order_buf);
-      }
-    } else {
-      OMP_INIT_EX();
-      #pragma omp parallel num_threads(nthreads)
-      {
-        std::vector<double> cand(N);
-        std::vector<int64_t> order_buf;
-        #pragma omp for schedule(static)
-        for (int j = 0; j < n_models; ++j) {
-          OMP_LOOP_EX_BEGIN();
+      detail::RankRadixWorkspace ws;
+      while (current_steps < max_steps && !stop_early) {
+        const double w_old = static_cast<double>(current_steps) / static_cast<double>(current_steps + 1);
+        const double w_new = 1.0 / static_cast<double>(current_steps + 1);
+        for (int ai = 0; ai < n_active; ++ai) {
+          const int j = active_models[static_cast<size_t>(ai)];
           const double* col = X_col.data() + static_cast<size_t>(j) * N;
           for (size_t i = 0; i < N; ++i) {
             cand[i] = running_mean[i] * w_old + col[i] * w_new;
           }
-          step_losses[static_cast<size_t>(j)] = eval_vec(cand.data(), &order_buf);
-          OMP_LOOP_EX_END();
+          step_losses[static_cast<size_t>(ai)] = eval_vec(cand.data(), &order_buf, &ws);
+        }
+        int best_ai = 0;
+        double step_best = step_losses[0];
+        for (int ai = 1; ai < n_active; ++ai) {
+          if (step_losses[static_cast<size_t>(ai)] < step_best) {
+            step_best = step_losses[static_cast<size_t>(ai)];
+            best_ai = ai;
+          }
+        }
+        const int best_j = active_models[static_cast<size_t>(best_ai)];
+        counts[static_cast<size_t>(best_j)] += 1;
+        ++current_steps;
+        const double* col = X_col.data() + static_cast<size_t>(best_j) * N;
+        for (size_t i = 0; i < N; ++i) {
+          running_mean[i] = running_mean[i] * w_old + col[i] * w_new;
+        }
+        if (step_best < best_loss) {
+          const double gain = best_loss - step_best;
+          best_loss = step_best;
+          best_counts = counts;
+          best_steps = current_steps;
+          no_improve_steps = (gain > 1e-7) ? 0 : (no_improve_steps + 1);
+        } else {
+          ++no_improve_steps;
+        }
+        if (large_n_rank && current_steps >= 15 && no_improve_steps >= 10) {
+          stop_early = true;
+        }
+      }
+    } else {
+      OMP_INIT_EX();
+      std::atomic<bool> omp_failed(false);
+      #pragma omp parallel num_threads(nthreads)
+      {
+        std::vector<double> cand;
+        std::vector<int64_t> order_buf;
+        detail::RankRadixWorkspace ws;
+        try {
+          cand.resize(N);
+        } catch (std::exception& ex) {
+          Log::Warning("%s", ex.what());
+          omp_except_helper.CaptureException();
+          omp_failed.store(true, std::memory_order_relaxed);
+        } catch (...) {
+          omp_except_helper.CaptureException();
+          omp_failed.store(true, std::memory_order_relaxed);
+        }
+        #pragma omp barrier
+        while (current_steps < max_steps && !stop_early) {
+          const double w_old = static_cast<double>(current_steps) / static_cast<double>(current_steps + 1);
+          const double w_new = 1.0 / static_cast<double>(current_steps + 1);
+          #pragma omp for schedule(static)
+          for (int ai = 0; ai < n_active; ++ai) {
+            if (omp_failed.load(std::memory_order_relaxed)) {
+              continue;
+            }
+            try {
+              const int j = active_models[static_cast<size_t>(ai)];
+              const double* col = X_col.data() + static_cast<size_t>(j) * N;
+              for (size_t i = 0; i < N; ++i) {
+                cand[i] = running_mean[i] * w_old + col[i] * w_new;
+              }
+              step_losses[static_cast<size_t>(ai)] = eval_vec(cand.data(), &order_buf, &ws);
+            } catch (std::exception& ex) {
+              Log::Warning("%s", ex.what());
+              omp_except_helper.CaptureException();
+              omp_failed.store(true, std::memory_order_relaxed);
+            } catch (...) {
+              omp_except_helper.CaptureException();
+              omp_failed.store(true, std::memory_order_relaxed);
+            }
+          }
+          #pragma omp single
+          {
+            if (omp_failed.load(std::memory_order_relaxed)) {
+              stop_early = true;
+            } else {
+              int best_ai = 0;
+              double step_best = step_losses[0];
+              for (int ai = 1; ai < n_active; ++ai) {
+                if (step_losses[static_cast<size_t>(ai)] < step_best) {
+                  step_best = step_losses[static_cast<size_t>(ai)];
+                  best_ai = ai;
+                }
+              }
+              const int best_j = active_models[static_cast<size_t>(best_ai)];
+              counts[static_cast<size_t>(best_j)] += 1;
+              ++current_steps;
+              const double* col = X_col.data() + static_cast<size_t>(best_j) * N;
+              for (size_t i = 0; i < N; ++i) {
+                running_mean[i] = running_mean[i] * w_old + col[i] * w_new;
+              }
+              if (step_best < best_loss) {
+                const double gain = best_loss - step_best;
+                best_loss = step_best;
+                best_counts = counts;
+                best_steps = current_steps;
+                no_improve_steps = (gain > 1e-7) ? 0 : (no_improve_steps + 1);
+              } else {
+                ++no_improve_steps;
+              }
+              if (large_n_rank && current_steps >= 15 && no_improve_steps >= 10) {
+                stop_early = true;
+              }
+            }
+          }
         }
       }
       OMP_THROW_EX();
-    }
-    int best_j = 0;
-    double step_best = step_losses[0];
-    for (int j = 1; j < n_models; ++j) {
-      if (step_losses[static_cast<size_t>(j)] < step_best) {
-        step_best = step_losses[static_cast<size_t>(j)];
-        best_j = j;
-      }
-    }
-    counts[static_cast<size_t>(best_j)] += 1;
-    ++current_steps;
-    const double* col = X_col.data() + static_cast<size_t>(best_j) * N;
-    for (size_t i = 0; i < N; ++i) {
-      running_mean[i] = running_mean[i] * w_old + col[i] * w_new;
-    }
-    if (step_best < best_loss) {
-      best_loss = step_best;
-      best_counts = counts;
-      best_steps = current_steps;
     }
   }
 
@@ -3667,6 +3945,8 @@ inline void SelectBinaryRankBlendCV(const double* X_sel,
   const int eff_steps = (caruana_steps > 0) ? caruana_steps : 50;
   const int caruana_metric = (blend_mode == 0) ? 3 : 2;
   const bool align_bias = fit_intercept;
+  // Decide large-N Caruana shortlist/early-stop once from outer n_rows so CV folds and refit stay identical.
+  const bool large_n_caruana = (n_rows >= 100000);
 
   std::vector<double> w_log(Ms, 0.0);
   double b_log = 0.0, best_alpha = 0.0, cv_loss = 0.0;
@@ -3907,7 +4187,7 @@ inline void SelectBinaryRankBlendCV(const double* X_sel,
           double best_c = 0.0;
           const double* X_car = (src_mode == 0) ? X_comp.data() : X_comp_aligned.data();
           FitCaruanaGreedy(X_car, y_comp.data(), sw_comp_ptr, n_comp, n_sel, caruana_metric,
-                           eff_steps, /*init_top_k=*/0, inner_threads, w_car.data(), &best_c);
+                           eff_steps, /*init_top_k=*/0, inner_threads, w_car.data(), &best_c, large_n_caruana);
         }
         std::vector<double> w_r(Ms, 0.0);
         double b_r = 0.0;
@@ -4214,7 +4494,7 @@ inline void SelectBinaryRankBlendCV(const double* X_sel,
         double best_c = 0.0;
         const double* X_car = (src_mode == 0) ? X_sel : X_aligned.data();
         FitCaruanaGreedy(X_car, y, sample_weight, n_rows, n_sel, caruana_metric,
-                         eff_steps, /*init_top_k=*/0, num_threads, w_car.data(), &best_c);
+                         eff_steps, /*init_top_k=*/0, num_threads, w_car.data(), &best_c, large_n_caruana);
       }
       std::vector<double> w_rank(Ms, 0.0);
       double b_rank_raw = 0.0;
