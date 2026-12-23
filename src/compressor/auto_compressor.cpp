@@ -1668,6 +1668,9 @@ std::unique_ptr<AutoCompressorModel> CompressAuto(const Booster& ref_booster,
                  prof.num_trees <= 150 && HasGccCompiler()) {
         model->cpu_kind_ = CpuBackendKind::kCompilerC;
         reason = "Compact forest with allow_aot=true: Treelite C codegen.";
+      } else if (prof.num_features >= 64 && prof.ThresholdDedupRatio() < 12.0) {
+        model->cpu_kind_ = CpuBackendKind::kNativeCpu;
+        reason = "Wide forest with low threshold deduplication: native branchless FlatForestF32.";
       } else if (prof.ThresholdDedupRatio() >= 4.0) {
         model->cpu_kind_ = CpuBackendKind::kRapidScorer;
         reason = "Shallow forest with high threshold deduplication (>=4.0x): RapidScorer.";
@@ -1717,7 +1720,13 @@ std::unique_ptr<AutoCompressorModel> CompressAuto(const Booster& ref_booster,
     }
 
     const int64_t n_out_cpu = n_cal_cpu * static_cast<int64_t>(model->num_output_per_row_);
+    const int64_t n_cal_1 = 1;
+    const int64_t n_cal_8 = std::min<int64_t>(cfg.cal_rows, 8);
+    const int64_t n_cal_16 = std::min<int64_t>(cfg.cal_rows, 16);
     std::vector<double> ref_preds(static_cast<size_t>(n_out_cpu));
+    std::vector<double> tiny_out(
+        static_cast<size_t>(std::max<int64_t>(n_small, n_cal_16)) *
+        static_cast<size_t>(model->num_output_per_row_));
     const double native_t = RobustMinSeconds(
         [&]() {
           PredictBoosterNativeCpu(*model->source_booster_, x_cpu_ptr, C_API_DTYPE_FLOAT32,
@@ -1725,7 +1734,47 @@ std::unique_ptr<AutoCompressorModel> CompressAuto(const Booster& ref_booster,
                                   ref_preds.data());
         },
         5, 25, 0.02);
+    const double native_t_n1 = RobustMinSeconds(
+        [&]() {
+          PredictBoosterNativeCpu(*model->source_booster_, cfg.cal_data, C_API_DTYPE_FLOAT32,
+                                  n_cal_1, cfg.cal_cols, false, eff_threads, nullptr,
+                                  tiny_out.data());
+        },
+        5, 25, 0.005);
+    const double native_t_n8 = (n_cal_8 > 1)
+                                   ? RobustMinSeconds(
+                                         [&]() {
+                                           PredictBoosterNativeCpu(
+                                               *model->source_booster_, cfg.cal_data,
+                                               C_API_DTYPE_FLOAT32, n_cal_8, cfg.cal_cols, false,
+                                               eff_threads, nullptr, tiny_out.data());
+                                         },
+                                         5, 25, 0.005)
+                                   : native_t_n1;
+    const double native_t_n16 = (n_cal_16 > n_cal_8)
+                                    ? RobustMinSeconds(
+                                          [&]() {
+                                            PredictBoosterNativeCpu(
+                                                *model->source_booster_, cfg.cal_data,
+                                                C_API_DTYPE_FLOAT32, n_cal_16, cfg.cal_cols, false,
+                                                eff_threads, nullptr, tiny_out.data());
+                                          },
+                                          5, 25, 0.005)
+                                    : native_t_n8;
     measured_cpu_ms.emplace_back("native-cpu", native_t * 1000.0);
+
+    struct VerifiedCpuCand {
+      CpuBackendKind kind;
+      int shallow_variant;
+      std::string label;
+      double t_large;
+      double t_n1;
+      double t_n8;
+      double t_n16;
+    };
+    std::vector<VerifiedCpuCand> verified_cpu;
+    verified_cpu.push_back({CpuBackendKind::kNativeCpu, 1, "native-cpu", native_t, native_t_n1,
+                            native_t_n8, native_t_n16});
 
     CpuBackendKind best_cpu = CpuBackendKind::kNativeCpu;
     int best_shallow_variant = 1;
@@ -1790,7 +1839,32 @@ std::unique_ptr<AutoCompressorModel> CompressAuto(const Booster& ref_booster,
           measured_cpu_ms.emplace_back(c.label + "(rejected-parity)", ct * 1000.0);
           continue;
         }
+        const double ct_n1 = RobustMinSeconds(
+            [&]() {
+              model->PredictCpuFloat32(cfg.cal_data, n_cal_1, cfg.cal_cols, false, eff_threads,
+                                       nullptr, tiny_out.data());
+            },
+            5, 25, 0.005);
+        const double ct_n8 = (n_cal_8 > 1)
+                                 ? RobustMinSeconds(
+                                       [&]() {
+                                         model->PredictCpuFloat32(
+                                             cfg.cal_data, n_cal_8, cfg.cal_cols, false,
+                                             eff_threads, nullptr, tiny_out.data());
+                                       },
+                                       5, 25, 0.005)
+                                 : ct_n1;
+        const double ct_n16 = (n_cal_16 > n_cal_8)
+                                  ? RobustMinSeconds(
+                                        [&]() {
+                                          model->PredictCpuFloat32(
+                                              cfg.cal_data, n_cal_16, cfg.cal_cols, false,
+                                              eff_threads, nullptr, tiny_out.data());
+                                        },
+                                        5, 25, 0.005)
+                                  : ct_n8;
         measured_cpu_ms.emplace_back(c.label, ct * 1000.0);
+        verified_cpu.push_back({c.kind, c.shallow_variant, c.label, ct, ct_n1, ct_n8, ct_n16});
         if (ct < best_cpu_t) {
           best_cpu_t = ct;
           best_cpu = c.kind;
@@ -1915,6 +1989,51 @@ std::unique_ptr<AutoCompressorModel> CompressAuto(const Booster& ref_booster,
         cm.gpu_s_per_row_compute = std::max(measured_slope, 0.25 * analytical_slope);
       } else {
         cm.gpu_s_per_row_compute = analytical_slope;
+      }
+
+      // Issue #1029: When GPU handles medium/large batches (small crossover_rows <= 64),
+      // the CPU backend is only invoked for N < crossover_rows. Select the fastest
+      // parity-verified CPU backend specifically at small batch sizes (N=1 and
+      // N_mid in {1, 8, 16} depending on crossover) from the measurements already
+      // collected during candidate verification (avoiding extra rebuilds), and
+      // recalibrate the CPU cost model against that winner so the CPU<->GPU handoff
+      // is optimal from N=1 upward.
+      const int64_t init_crossover = cm.ComputeCrossoverRows(4, eff_threads);
+      if (init_crossover > 0 && init_crossover <= 64 && verified_cpu.size() > 1) {
+        size_t small_best_idx = 0;
+        double small_best_score = std::numeric_limits<double>::infinity();
+        for (size_t idx = 0; idx < verified_cpu.size(); ++idx) {
+          const auto& vc = verified_cpu[idx];
+          double score = vc.t_n1;
+          if (init_crossover > 1 && n_cal_8 > 1) {
+            const double t_mid = (init_crossover <= 24) ? vc.t_n8 : vc.t_n16;
+            score = std::sqrt(std::max(1e-12, vc.t_n1) * std::max(1e-12, t_mid));
+          }
+          if (score < small_best_score) {
+            small_best_score = score;
+            small_best_idx = idx;
+          }
+        }
+
+        const auto& winner = verified_cpu[small_best_idx];
+        if (winner.kind != best_cpu || winner.shallow_variant != best_shallow_variant) {
+          model->cpu_kind_ = winner.kind;
+          model->hybrid_shallow_variant_ = winner.shallow_variant;
+          model->BuildCpuBackendLocked();
+          const double updated_cpu_t_small = RobustMinSeconds(
+              [&]() {
+                model->PredictCpuFloat32(cfg.cal_data, n_small, cfg.cal_cols, false, eff_threads,
+                                         nullptr, small_out.data());
+              },
+              5, 25, 0.01);
+          best_cpu = winner.kind;
+          best_shallow_variant = winner.shallow_variant;
+          best_cpu_t = winner.t_large;
+          cpu_speedup_vs_native = native_t / std::max(best_cpu_t, 1e-9);
+          cm.cpu_speedup_factor = cpu_speedup_vs_native;
+          cm.cpu_cal_t_small = updated_cpu_t_small;
+          cm.cpu_cal_t_large = best_cpu_t;
+        }
       }
     }
     (void)calibrated_gpu;

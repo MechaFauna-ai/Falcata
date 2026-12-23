@@ -432,3 +432,71 @@ def test_dynamic_compressor_n1_active_thread_scaling():
     ref = bst.predict(X[:1], device="cpu")
     np.testing.assert_allclose(dyn_mt.predict(X[:1], device="auto", num_threads=1), ref, rtol=1e-5, atol=1e-5)
     np.testing.assert_allclose(dyn_1t.predict(X[:1], device="auto", num_threads=1), ref, rtol=1e-5, atol=1e-5)
+
+
+def test_optimal_wide_low_dedup_cost_guard() -> None:
+    """Wide, low-dedup forests default to native-cpu in optimal mode (#1028)."""
+    rng = np.random.default_rng(1028)
+    X = rng.standard_normal((1_200, 80)).astype(np.float32)
+    y = (X[:, 0] + 0.5 * X[:, 1] - 0.3 * X[:, 2] + 0.2 * rng.standard_normal(len(X))).astype(np.float32)
+    bst = flc.train(
+        {
+            "objective": "regression",
+            "max_depth": 6,
+            "num_leaves": 63,
+            "learning_rate": 0.05,
+            "feature_fraction": 0.8,
+            "device_type": "cpu",
+            "num_threads": 4,
+            "verbose": -1,
+            "seed": 1028,
+        },
+        flc.Dataset(X, label=y),
+        num_boost_round=60,
+    )
+    prof = inspect_booster_structure(bst)
+    assert prof.num_features == 80
+    assert prof.threshold_dedup_ratio < 12.0
+    opt = bst.compress("optimal", device="cpu")
+    assert opt.cpu_method == "native-cpu"
+    np.testing.assert_allclose(opt.predict(X[:128]), bst.predict(X[:128], device="cpu"), rtol=1e-6, atol=1e-6)
+
+
+@pytest.mark.skipif(
+    __import__("os").getenv("TASK", "") != "cuda",
+    reason="requires CUDA-enabled Falcata build (set TASK=cuda)",
+)
+def test_dynamic_small_batch_cpu_calibration_with_gpu() -> None:
+    """When GPU handles large batches with a small crossover, auto calibrates CPU for small N (#1029)."""
+    rng = np.random.default_rng(1029)
+    X = rng.standard_normal((4_096, 200)).astype(np.float32)
+    w = rng.standard_normal(200).astype(np.float32) / np.sqrt(200.0)
+    y = (X @ w + 0.2 * rng.standard_normal(len(X))).astype(np.float32)
+    base = flc.train(
+        {
+            "objective": "regression",
+            "max_depth": 6,
+            "num_leaves": 64,
+            "learning_rate": 0.05,
+            "feature_fraction": 0.8,
+            "device_type": "cuda",
+            "verbose": -1,
+            "seed": 1029,
+        },
+        flc.Dataset(X, label=y).construct(),
+        num_boost_round=200,
+    )
+    merged = flc.merge_boosters([base] * 5, weights=[0.2] * 5)
+
+    dyn_1t = merged.compress("auto", X_sample=X, device="auto", target_threads=1)
+    assert dyn_1t.gpu_method != "none"
+    assert dyn_1t.crossover_rows is not None
+    assert 1 <= dyn_1t.crossover_rows <= 64
+    # On a 200-feature 1000-tree forest with small GPU crossover, rapidscorer (much slower at small N)
+    # must never be selected; small-batch calibration chooses the fastest small-N backend.
+    assert dyn_1t.cpu_method in ("native-cpu", "v-quickscorer")
+
+    for n in (1, 8, 64, 1024):
+        ref = merged.predict(X[:n], device="cpu", num_threads=4)
+        pred = dyn_1t.predict(X[:n], device="auto", num_threads=1)
+        np.testing.assert_allclose(pred, ref, rtol=1e-4, atol=1e-4)

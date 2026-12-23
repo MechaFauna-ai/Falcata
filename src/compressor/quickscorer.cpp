@@ -29,6 +29,7 @@
 #endif
 
 #include "../boosting/gbdt.h"
+#include "../c_api_predict_batch_threads.hpp"
 #include "tree_access.hpp"
 
 namespace Falcata {
@@ -101,11 +102,24 @@ void ExtractTreeDfs(const Tree& tree,
   *out_max_leaf = rmax;
 
   const int feat = TreeAccess::SplitFeature(tree)[static_cast<size_t>(node)];
-  const double thr64 = TreeAccess::Threshold(tree)[static_cast<size_t>(node)];
-  const float thr32 = FloatThresholdBelow(thr64);
+  const double raw_thr64 = TreeAccess::Threshold(tree)[static_cast<size_t>(node)];
   const int8_t dt = TreeAccess::DecisionType(tree)[static_cast<size_t>(node)];
   const uint8_t dl = (dt & kDefaultLeftMask) ? 1u : 0u;
   const uint8_t mt = Tree::GetMissingType(dt);
+  double thr64 = raw_thr64;
+  float thr32 = FloatThresholdBelow(raw_thr64);
+  if (std::fabs(raw_thr64) <= kZeroThreshold) {
+    // Exact folding of PrepareDenseRow |x| <= kZeroThreshold sanitization into the
+    // threshold itself (matching FlatForestF32 / FPGA IR) with zero runtime overhead.
+    const bool zero_left = (mt == MissingType::Zero) ? (dl != 0) : (0.0 <= raw_thr64);
+    thr64 = zero_left
+                ? kZeroThreshold
+                : std::nextafter(-kZeroThreshold, -std::numeric_limits<double>::infinity());
+    thr32 = zero_left
+                ? static_cast<float>(kZeroThreshold)
+                : std::nextafter(-static_cast<float>(kZeroThreshold),
+                                 -std::numeric_limits<float>::infinity());
+  }
 
   // Emit epitome bitmasks only for the 64-bit words spanned by [lmin, lmax].
   const int w_begin = lmin >> 6;
@@ -566,6 +580,255 @@ inline bool CpuSupportsAvx2() {
   return supported;
 }
 
+// Branchless 8-row AVX2 kernel reading from an L1-resident column-major feature tile
+// x_t[compact_feat * tile_stride + row_offset .. +7].
+__attribute__((target("avx2")))
+void EvalBlockAvx2Batch8TransposedF32(const QuickScorerBlock& blk,
+                                      const float* x_t,
+                                      int tile_stride,
+                                      int row_offset,
+                                      bool use_merged,
+                                      uint64_t* bv8,
+                                      double* out_sums8) {
+  const int W = blk.total_words;
+  const __m256i all_ones = _mm256_set1_epi64x(-1LL);
+  for (int w = 0; w < W; ++w) {
+    uint64_t* dst = bv8 + static_cast<size_t>(w) * 8;
+    _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst), all_ones);
+    _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + 4), all_ones);
+  }
+
+  const Align64KeepTables& kt = GetKeepTables();
+  const int n_af = static_cast<int>(blk.active_compact_features.size());
+  const int32_t* compact_afs = blk.active_compact_features.data();
+
+  if (!use_merged) {
+    const int32_t* fbeg = blk.feat_entry_begin.data();
+    const float* thrs = blk.thresholds_f32.data();
+    const uint16_t* wids = blk.entry_word_id.data();
+    const uint64_t* masks = blk.entry_mask.data();
+    for (int fi = 0; fi < n_af; ++fi) {
+      const float* col_ptr =
+          x_t + static_cast<size_t>(compact_afs[fi]) * static_cast<size_t>(tile_stride) + row_offset;
+      __m256 xv = _mm256_loadu_ps(col_ptr);
+      const int nan_mask = _mm256_movemask_ps(_mm256_cmp_ps(xv, xv, _CMP_UNORD_Q));
+      if (nan_mask != 0) {
+        const __m256i klo = _mm256_load_si256(reinterpret_cast<const __m256i*>(kt.lo[nan_mask]));
+        const __m256i khi = _mm256_load_si256(reinterpret_cast<const __m256i*>(kt.hi[nan_mask]));
+        const int32_t nb = blk.feat_nan_begin[static_cast<size_t>(fi)];
+        const int32_t ne = blk.feat_nan_end[static_cast<size_t>(fi)];
+        for (int32_t u = nb; u < ne; ++u) {
+          const __m256i mv = _mm256_set1_epi64x(static_cast<int64_t>(blk.nan_mask[static_cast<size_t>(u)]));
+          uint64_t* dst = bv8 + static_cast<size_t>(blk.nan_wid[static_cast<size_t>(u)]) * 8;
+          _mm256_storeu_si256(
+              reinterpret_cast<__m256i*>(dst),
+              _mm256_and_si256(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(dst)),
+                               _mm256_or_si256(mv, klo)));
+          _mm256_storeu_si256(
+              reinterpret_cast<__m256i*>(dst + 4),
+              _mm256_and_si256(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(dst + 4)),
+                               _mm256_or_si256(mv, khi)));
+        }
+      }
+      if (blk.has_zero_missing && blk.feat_has_zero_missing[static_cast<size_t>(fi)] != 0) {
+        static_assert(static_cast<double>(static_cast<float>(kZeroThreshold)) == kZeroThreshold,
+                      "kZeroThreshold must be exactly representable in float32");
+        const float z_lim = static_cast<float>(kZeroThreshold);
+        const __m256 zt_pos = _mm256_set1_ps(z_lim);
+        const __m256 zt_neg = _mm256_set1_ps(-z_lim);
+        const __m256 is_zero = _mm256_and_ps(
+            _mm256_cmp_ps(xv, zt_neg, _CMP_GE_OQ),
+            _mm256_cmp_ps(xv, zt_pos, _CMP_LE_OQ));
+        const int zero_mask = _mm256_movemask_ps(is_zero);
+        if (zero_mask != 0) {
+          const __m256i klo = _mm256_load_si256(reinterpret_cast<const __m256i*>(kt.lo[zero_mask]));
+          const __m256i khi = _mm256_load_si256(reinterpret_cast<const __m256i*>(kt.hi[zero_mask]));
+          const int32_t zb = blk.feat_zero_begin[static_cast<size_t>(fi)];
+          const int32_t ze = blk.feat_zero_end[static_cast<size_t>(fi)];
+          for (int32_t u = zb; u < ze; ++u) {
+            const __m256i mv = _mm256_set1_epi64x(static_cast<int64_t>(blk.zero_mask[static_cast<size_t>(u)]));
+            uint64_t* dst = bv8 + static_cast<size_t>(blk.zero_wid[static_cast<size_t>(u)]) * 8;
+            _mm256_storeu_si256(
+                reinterpret_cast<__m256i*>(dst),
+                _mm256_and_si256(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(dst)),
+                                 _mm256_or_si256(mv, klo)));
+            _mm256_storeu_si256(
+                reinterpret_cast<__m256i*>(dst + 4),
+                _mm256_and_si256(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(dst + 4)),
+                                 _mm256_or_si256(mv, khi)));
+          }
+          xv = _mm256_blendv_ps(xv, _mm256_set1_ps(-std::numeric_limits<float>::infinity()), is_zero);
+        }
+      }
+
+      int32_t idx = fbeg[fi];
+      for (;;) {
+        const __m256 tv = _mm256_broadcast_ss(thrs + idx);
+        const int cm = _mm256_movemask_ps(_mm256_cmp_ps(xv, tv, _CMP_GT_OQ));
+        if (cm == 0) {
+          break;
+        }
+        const __m256i mv = _mm256_set1_epi64x(static_cast<int64_t>(masks[idx]));
+        uint64_t* dst = bv8 + static_cast<size_t>(wids[idx]) * 8;
+        if (cm == 0xFF) {
+          _mm256_storeu_si256(
+              reinterpret_cast<__m256i*>(dst),
+              _mm256_and_si256(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(dst)), mv));
+          _mm256_storeu_si256(
+              reinterpret_cast<__m256i*>(dst + 4),
+              _mm256_and_si256(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(dst + 4)), mv));
+        } else {
+          const __m256i klo = _mm256_load_si256(reinterpret_cast<const __m256i*>(kt.lo[cm]));
+          const __m256i khi = _mm256_load_si256(reinterpret_cast<const __m256i*>(kt.hi[cm]));
+          _mm256_storeu_si256(
+              reinterpret_cast<__m256i*>(dst),
+              _mm256_and_si256(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(dst)),
+                               _mm256_or_si256(mv, klo)));
+          _mm256_storeu_si256(
+              reinterpret_cast<__m256i*>(dst + 4),
+              _mm256_and_si256(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(dst + 4)),
+                               _mm256_or_si256(mv, khi)));
+        }
+        ++idx;
+      }
+    }
+  } else {
+    const int32_t* fbeg = blk.feat_merged_f32_begin.data();
+    const float* thrs = blk.merged_thr_f32.data();
+    const int32_t* ubeg = blk.merged_upd_f32_begin.data();
+    const uint16_t* uwids = blk.merged_upd_f32_wid.data();
+    const uint64_t* umasks = blk.merged_upd_f32_mask.data();
+    for (int fi = 0; fi < n_af; ++fi) {
+      const float* col_ptr =
+          x_t + static_cast<size_t>(compact_afs[fi]) * static_cast<size_t>(tile_stride) + row_offset;
+      __m256 xv = _mm256_loadu_ps(col_ptr);
+      const int nan_mask = _mm256_movemask_ps(_mm256_cmp_ps(xv, xv, _CMP_UNORD_Q));
+      if (nan_mask != 0) {
+        const __m256i klo = _mm256_load_si256(reinterpret_cast<const __m256i*>(kt.lo[nan_mask]));
+        const __m256i khi = _mm256_load_si256(reinterpret_cast<const __m256i*>(kt.hi[nan_mask]));
+        const int32_t nb = blk.feat_nan_begin[static_cast<size_t>(fi)];
+        const int32_t ne = blk.feat_nan_end[static_cast<size_t>(fi)];
+        for (int32_t u = nb; u < ne; ++u) {
+          const __m256i mv = _mm256_set1_epi64x(static_cast<int64_t>(blk.nan_mask[static_cast<size_t>(u)]));
+          uint64_t* dst = bv8 + static_cast<size_t>(blk.nan_wid[static_cast<size_t>(u)]) * 8;
+          _mm256_storeu_si256(
+              reinterpret_cast<__m256i*>(dst),
+              _mm256_and_si256(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(dst)),
+                               _mm256_or_si256(mv, klo)));
+          _mm256_storeu_si256(
+              reinterpret_cast<__m256i*>(dst + 4),
+              _mm256_and_si256(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(dst + 4)),
+                               _mm256_or_si256(mv, khi)));
+        }
+      }
+      if (blk.has_zero_missing && blk.feat_has_zero_missing[static_cast<size_t>(fi)] != 0) {
+        static_assert(static_cast<double>(static_cast<float>(kZeroThreshold)) == kZeroThreshold,
+                      "kZeroThreshold must be exactly representable in float32");
+        const float z_lim = static_cast<float>(kZeroThreshold);
+        const __m256 zt_pos = _mm256_set1_ps(z_lim);
+        const __m256 zt_neg = _mm256_set1_ps(-z_lim);
+        const __m256 is_zero = _mm256_and_ps(
+            _mm256_cmp_ps(xv, zt_neg, _CMP_GE_OQ),
+            _mm256_cmp_ps(xv, zt_pos, _CMP_LE_OQ));
+        const int zero_mask = _mm256_movemask_ps(is_zero);
+        if (zero_mask != 0) {
+          const __m256i klo = _mm256_load_si256(reinterpret_cast<const __m256i*>(kt.lo[zero_mask]));
+          const __m256i khi = _mm256_load_si256(reinterpret_cast<const __m256i*>(kt.hi[zero_mask]));
+          const int32_t zb = blk.feat_zero_begin[static_cast<size_t>(fi)];
+          const int32_t ze = blk.feat_zero_end[static_cast<size_t>(fi)];
+          for (int32_t u = zb; u < ze; ++u) {
+            const __m256i mv = _mm256_set1_epi64x(static_cast<int64_t>(blk.zero_mask[static_cast<size_t>(u)]));
+            uint64_t* dst = bv8 + static_cast<size_t>(blk.zero_wid[static_cast<size_t>(u)]) * 8;
+            _mm256_storeu_si256(
+                reinterpret_cast<__m256i*>(dst),
+                _mm256_and_si256(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(dst)),
+                                 _mm256_or_si256(mv, klo)));
+            _mm256_storeu_si256(
+                reinterpret_cast<__m256i*>(dst + 4),
+                _mm256_and_si256(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(dst + 4)),
+                                 _mm256_or_si256(mv, khi)));
+          }
+          xv = _mm256_blendv_ps(xv, _mm256_set1_ps(-std::numeric_limits<float>::infinity()), is_zero);
+        }
+      }
+
+      int32_t idx = fbeg[fi];
+      for (;;) {
+        const __m256 tv = _mm256_broadcast_ss(thrs + idx);
+        const int cm = _mm256_movemask_ps(_mm256_cmp_ps(xv, tv, _CMP_GT_OQ));
+        if (cm == 0) {
+          break;
+        }
+        const int32_t u0 = ubeg[idx];
+        const int32_t u1 = ubeg[idx + 1];
+        if (cm == 0xFF) {
+          for (int32_t u = u0; u < u1; ++u) {
+            const __m256i mv = _mm256_set1_epi64x(static_cast<int64_t>(umasks[u]));
+            uint64_t* dst = bv8 + static_cast<size_t>(uwids[u]) * 8;
+            _mm256_storeu_si256(
+                reinterpret_cast<__m256i*>(dst),
+                _mm256_and_si256(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(dst)), mv));
+            _mm256_storeu_si256(
+                reinterpret_cast<__m256i*>(dst + 4),
+                _mm256_and_si256(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(dst + 4)), mv));
+          }
+        } else {
+          const __m256i klo = _mm256_load_si256(reinterpret_cast<const __m256i*>(kt.lo[cm]));
+          const __m256i khi = _mm256_load_si256(reinterpret_cast<const __m256i*>(kt.hi[cm]));
+          for (int32_t u = u0; u < u1; ++u) {
+            const __m256i mv = _mm256_set1_epi64x(static_cast<int64_t>(umasks[u]));
+            uint64_t* dst = bv8 + static_cast<size_t>(uwids[u]) * 8;
+            _mm256_storeu_si256(
+                reinterpret_cast<__m256i*>(dst),
+                _mm256_and_si256(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(dst)),
+                                 _mm256_or_si256(mv, klo)));
+            _mm256_storeu_si256(
+                reinterpret_cast<__m256i*>(dst + 4),
+                _mm256_and_si256(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(dst + 4)),
+                                 _mm256_or_si256(mv, khi)));
+          }
+        }
+        ++idx;
+      }
+    }
+  }
+
+  const int T = blk.num_trees;
+  const double* leaves = blk.leaf_values.data();
+  const int32_t* loff = blk.tree_leaf_offset.data();
+  if (blk.all_single_word) {
+    for (int t = 0; t < T; ++t) {
+      const double* tl = leaves + loff[t];
+      const uint64_t* wptr = bv8 + static_cast<size_t>(t) * 8;
+      out_sums8[0] += tl[CountTrailingZeros64(wptr[0])];
+      out_sums8[1] += tl[CountTrailingZeros64(wptr[1])];
+      out_sums8[2] += tl[CountTrailingZeros64(wptr[2])];
+      out_sums8[3] += tl[CountTrailingZeros64(wptr[3])];
+      out_sums8[4] += tl[CountTrailingZeros64(wptr[4])];
+      out_sums8[5] += tl[CountTrailingZeros64(wptr[5])];
+      out_sums8[6] += tl[CountTrailingZeros64(wptr[6])];
+      out_sums8[7] += tl[CountTrailingZeros64(wptr[7])];
+    }
+  } else {
+    const int32_t* woff = blk.tree_word_offset.data();
+    const int32_t* nws = blk.tree_num_words.data();
+    for (int t = 0; t < T; ++t) {
+      const double* tl = leaves + loff[t];
+      const int base_w = woff[t];
+      const int nw = nws[t];
+      for (int lane = 0; lane < 8; ++lane) {
+        for (int w = 0; w < nw; ++w) {
+          const uint64_t word = bv8[static_cast<size_t>(base_w + w) * 8 + lane];
+          if (word != 0ULL) {
+            out_sums8[lane] += tl[(w << 6) + CountTrailingZeros64(word)];
+            break;
+          }
+        }
+      }
+    }
+  }
+}
+
 // Branchless 8-row AVX2 kernel for v-QuickScorer (use_merged=false) & RapidScorer (use_merged=true).
 __attribute__((target("avx2")))
 void EvalBlockAvx2Batch8F32(const QuickScorerBlock& blk,
@@ -908,8 +1171,14 @@ std::unique_ptr<QuickScorerModel> CompressQuickScorer(
     active_trees.push_back(&tree);
   }
 
-  for (uint8_t s : feat_seen) {
-    stats.active_features += static_cast<int>(s);
+  std::vector<int32_t> feat_to_compact(static_cast<size_t>(num_features), -1);
+  for (int f = 0; f < num_features; ++f) {
+    if (feat_seen[static_cast<size_t>(f)] != 0) {
+      feat_to_compact[static_cast<size_t>(f)] =
+          static_cast<int32_t>(model->model_active_features_.size());
+      model->model_active_features_.push_back(f);
+      ++stats.active_features;
+    }
   }
 
   // Partition into cache-friendly blocks (single-word trees grouped separately from wide trees
@@ -924,7 +1193,18 @@ std::unique_ptr<QuickScorerModel> CompressQuickScorer(
     }
   }
 
-  const int bs = std::max(1, config.block_size);
+  // For large wide forests using the default block_size=64, widen single-word tree chunks
+  // (128 trees -> 8 KB AVX2 bv8, ~170 KB L2 chunk; 256 trees -> 16 KB AVX2 bv8, ~340 KB L2 chunk)
+  // to reduce per-block feature loop & threshold setup overhead while staying L1/L2-hot.
+  const int bs_base = std::max(1, config.block_size);
+  int bs = bs_base;
+  if (bs_base == 64) {
+    if (single_trees.size() >= 1024 && stats.active_features >= 48) {
+      bs = 256;
+    } else if (single_trees.size() >= 512 && stats.active_features >= 24) {
+      bs = 128;
+    }
+  }
   auto emit_blocks = [&](const std::vector<const Tree*>& src, int max_per_block) {
     for (size_t pos = 0; pos < src.size(); pos += static_cast<size_t>(max_per_block)) {
       const size_t end = std::min(src.size(), pos + static_cast<size_t>(max_per_block));
@@ -933,11 +1213,16 @@ std::unique_ptr<QuickScorerModel> CompressQuickScorer(
       QuickScorerBlock blk;
       BuildBlock(slice, &blk, &stats.total_splits, &stats.unique_thresholds,
                  &stats.total_mask_updates);
+      blk.active_compact_features.resize(blk.active_features.size());
+      for (size_t fi = 0; fi < blk.active_features.size(); ++fi) {
+        blk.active_compact_features[fi] =
+            feat_to_compact[static_cast<size_t>(blk.active_features[fi])];
+      }
       model->blocks_.push_back(std::move(blk));
     }
   };
   emit_blocks(single_trees, bs);
-  emit_blocks(wide_trees, std::max(1, bs / 4));
+  emit_blocks(wide_trees, std::max(1, bs_base / 4));
 
   stats.num_blocks = static_cast<int>(model->blocks_.size());
   stats.used_avx2 = (config.variant != QuickScorerVariant::kQuickScorer) && CpuSupportsAvx2();
@@ -997,53 +1282,253 @@ void QuickScorerModel::PredictFloat32(const float* data,
   const double bias = constant_bias_;
   const int n_blocks = static_cast<int>(blocks_.size());
 
+  const int n_active = static_cast<int>(model_active_features_.size());
+  const int32_t* active_feats = model_active_features_.data();
+  const int64_t stride = static_cast<int64_t>(num_cols);
+
+  // Choose an L1-friendly super-tile row count (multiple of 8) so the transposed
+  // active-feature buffer fits in ~32 KB L1D and each tree block stays L2-hot across
+  // all 8-row AVX2 batches in the super-tile.
+  const bool can_transpose = (n_active > 0 && n_active <= 1024 && n_blocks >= 2);
+  int max_tile_rows = 64;
+  if (can_transpose) {
+    const int by_l1 = (32768 / (n_active * static_cast<int>(sizeof(float)))) & ~7;
+    max_tile_rows = std::max(8, std::min(128, by_l1));
+  }
+
+  auto finalize_row = [&](int64_t r_idx, double raw_sum) {
+    double s = raw_sum * inv_avg;
+    if (obj != nullptr) {
+      double c = 0.0;
+      obj->ConvertOutput(&s, &c);
+      out[r_idx] = c;
+    } else {
+      out[r_idx] = s;
+    }
+  };
+
   auto run_range = [&](int64_t r_begin, int64_t r_end) {
     std::vector<uint64_t> bv(static_cast<size_t>(max_words) * 8);
     int64_t r = r_begin;
 #if FALCATA_QS_HAS_X86 && (defined(__GNUC__) || defined(__clang__))
     if (use_avx2) {
-      for (; r + 8 <= r_end; r += 8) {
-        double sums[8] = {bias, bias, bias, bias, bias, bias, bias, bias};
-        const float* base = data + r * static_cast<int64_t>(num_cols);
-        for (int b = 0; b < n_blocks; ++b) {
-          EvalBlockAvx2Batch8F32(blocks_[static_cast<size_t>(b)], base, num_cols,
-                                 use_merged, bv.data(), sums);
+      const int64_t n_aligned = (r_end - r_begin) & ~int64_t{7};
+      if (n_aligned > 0) {
+        const int tile_cap = static_cast<int>(std::min<int64_t>(n_aligned, max_tile_rows));
+        std::vector<double> tile_sums(static_cast<size_t>(tile_cap));
+        std::vector<float> x_t;
+        const bool use_transpose = can_transpose && (tile_cap >= 16 || n_blocks >= 4);
+        if (use_transpose) {
+          x_t.resize(static_cast<size_t>(n_active) * static_cast<size_t>(tile_cap));
         }
-        for (int l = 0; l < 8; ++l) {
-          double s = sums[l] * inv_avg;
-          if (obj != nullptr) {
-            double c = 0.0;
-            obj->ConvertOutput(&s, &c);
-            out[r + l] = c;
+
+        for (int64_t tr = r_begin; tr < r_begin + n_aligned; tr += tile_cap) {
+          const int tn = static_cast<int>(std::min<int64_t>(tile_cap, r_begin + n_aligned - tr));
+          std::fill(tile_sums.begin(), tile_sums.begin() + tn, bias);
+
+          if (use_transpose) {
+            // Sequential row reads -> L1-resident column-major active-feature tile.
+            for (int lr = 0; lr < tn; ++lr) {
+              const float* row = data + (tr + lr) * stride;
+              for (int cf = 0; cf < n_active; ++cf) {
+                x_t[static_cast<size_t>(cf) * static_cast<size_t>(tn) + static_cast<size_t>(lr)] =
+                    row[active_feats[cf]];
+              }
+            }
+            // Block-outer / 8-row-inner: keep each tree block L2-hot across all tn/8 batches.
+            for (int b = 0; b < n_blocks; ++b) {
+              const QuickScorerBlock& blk = blocks_[static_cast<size_t>(b)];
+              for (int off = 0; off < tn; off += 8) {
+                EvalBlockAvx2Batch8TransposedF32(
+                    blk, x_t.data(), tn, off, use_merged, bv.data(), tile_sums.data() + off);
+              }
+            }
           } else {
-            out[r + l] = s;
+            for (int b = 0; b < n_blocks; ++b) {
+              const QuickScorerBlock& blk = blocks_[static_cast<size_t>(b)];
+              for (int off = 0; off < tn; off += 8) {
+                const float* base = data + (tr + off) * stride;
+                EvalBlockAvx2Batch8F32(
+                    blk, base, num_cols, use_merged, bv.data(), tile_sums.data() + off);
+              }
+            }
+          }
+
+          for (int lr = 0; lr < tn; ++lr) {
+            finalize_row(tr + lr, tile_sums[static_cast<size_t>(lr)]);
           }
         }
+        r = r_begin + n_aligned;
       }
     }
 #else
     (void)use_avx2;
 #endif
-    for (; r < r_end; ++r) {
-      const float* row = data + r * static_cast<int64_t>(num_cols);
-      double s = bias;
-      for (int b = 0; b < n_blocks; ++b) {
-        s += EvalBlockScalarF32(blocks_[static_cast<size_t>(b)], row, use_merged, bv.data());
-      }
-      s *= inv_avg;
-      if (obj != nullptr) {
-        double c = 0.0;
-        obj->ConvertOutput(&s, &c);
-        out[r] = c;
-      } else {
-        out[r] = s;
+    // Scalar tail (or non-AVX2): also tile block-outer when >= 4 rows remain.
+    const int64_t rem = r_end - r;
+    if (rem > 0) {
+      const int kScalarTile = 32;
+      double s_sums[kScalarTile];
+      for (int64_t tr = r; tr < r_end; tr += kScalarTile) {
+        const int tn = static_cast<int>(std::min<int64_t>(kScalarTile, r_end - tr));
+        for (int lr = 0; lr < tn; ++lr) s_sums[lr] = bias;
+        for (int b = 0; b < n_blocks; ++b) {
+          const QuickScorerBlock& blk = blocks_[static_cast<size_t>(b)];
+          for (int lr = 0; lr < tn; ++lr) {
+            const float* row = data + (tr + lr) * stride;
+            s_sums[lr] += EvalBlockScalarF32(blk, row, use_merged, bv.data());
+          }
+        }
+        for (int lr = 0; lr < tn; ++lr) {
+          finalize_row(tr + lr, s_sums[lr]);
+        }
       }
     }
   };
 
   const int nthreads = (num_threads > 0) ? num_threads : OMP_NUM_THREADS();
-  if (nthreads <= 1 || num_rows < 256) {
+  const int64_t active_trees =
+      std::max<int64_t>(1, static_cast<int64_t>(stats_.num_single_word_trees) +
+                               static_cast<int64_t>(stats_.num_wide_trees));
+  int64_t work_threshold = kMaxSerialBatchWork;
+  if (nthreads > 1) {
+    const bool above_max = (num_rows >= kMaxSerialBatchWork) ||
+                           (num_rows * active_trees >= kMaxSerialBatchWork);
+    const bool below_min = (num_rows < kMinSerialBatchWork) &&
+                           (num_rows * active_trees < kMinSerialBatchWork);
+    if (below_min) {
+      run_range(0, num_rows);
+      return;
+    }
+    if (!above_max) {
+      work_threshold = ProbeSerialBatchWorkThreshold(nthreads);
+      if (num_rows * active_trees < work_threshold) {
+        run_range(0, num_rows);
+        return;
+      }
+    }
+  } else {
     run_range(0, num_rows);
+    return;
+  }
+
+  // When there are fewer row tiles than threads (e.g. N=1..63 on 8T with AVX2),
+  // parallelize across tree blocks deterministically so every thread stays busy
+  // instead of idling on 1-7 AVX2 tiles.
+  const int64_t n_tiles8 = num_rows / 8;
+  const bool use_block_par =
+      (n_blocks >= 4) &&
+      ((use_avx2 && n_tiles8 < static_cast<int64_t>(nthreads)) ||
+       (!use_avx2 && num_rows < static_cast<int64_t>(nthreads)));
+  if (use_block_par) {
+    std::vector<double> partial(static_cast<size_t>(nthreads) * static_cast<size_t>(num_rows), 0.0);
+    int actual_active_nt = 1;
+    const int64_t n_aligned = use_avx2 ? (n_tiles8 * 8) : 0;
+    std::vector<float> x_t_small;
+#if FALCATA_QS_HAS_X86 && (defined(__GNUC__) || defined(__clang__))
+    const bool use_avx2_bp = use_avx2 && (n_aligned > 0);
+    const bool use_t_bp = use_avx2_bp && can_transpose &&
+                          (n_aligned * static_cast<int64_t>(n_active) * static_cast<int64_t>(sizeof(float)) <= 65536);
+    if (use_t_bp) {
+      x_t_small.resize(static_cast<size_t>(n_active) * static_cast<size_t>(n_aligned));
+      for (int64_t lr = 0; lr < n_aligned; ++lr) {
+        const float* row = data + lr * stride;
+        for (int cf = 0; cf < n_active; ++cf) {
+          x_t_small[static_cast<size_t>(cf) * static_cast<size_t>(n_aligned) + static_cast<size_t>(lr)] =
+              row[active_feats[cf]];
+        }
+      }
+    }
+#else
+    const bool use_avx2_bp = false;
+    const bool use_t_bp = false;
+    (void)use_avx2_bp;
+    (void)use_t_bp;
+#endif
+    #pragma omp parallel num_threads(nthreads)
+    {
+      const int tid = omp_get_thread_num();
+#ifdef _OPENMP
+      const int nt = omp_get_num_threads();
+#else
+      const int nt = 1;
+#endif
+      const int eff_nt = std::min(nt, n_blocks);
+      if (tid == 0) {
+        actual_active_nt = eff_nt;
+      }
+      if (tid < eff_nt) {
+        const int b0 = (n_blocks * tid) / eff_nt;
+        const int b1 = (n_blocks * (tid + 1)) / eff_nt;
+        double* my_sums = partial.data() + static_cast<size_t>(tid) * static_cast<size_t>(num_rows);
+        int64_t r_scalar_start = 0;
+#if FALCATA_QS_HAS_X86 && (defined(__GNUC__) || defined(__clang__))
+        if (use_avx2_bp) {
+          std::vector<uint64_t> bv8(static_cast<size_t>(max_words) * 8);
+          for (int b = b0; b < b1; ++b) {
+            const QuickScorerBlock& blk = blocks_[static_cast<size_t>(b)];
+            for (int off = 0; off < static_cast<int>(n_aligned); off += 8) {
+              if (use_t_bp) {
+                EvalBlockAvx2Batch8TransposedF32(
+                    blk, x_t_small.data(), static_cast<int>(n_aligned), off, use_merged,
+                    bv8.data(), my_sums + off);
+              } else {
+                EvalBlockAvx2Batch8F32(
+                    blk, data + static_cast<int64_t>(off) * stride, num_cols, use_merged,
+                    bv8.data(), my_sums + off);
+              }
+            }
+          }
+          r_scalar_start = n_aligned;
+        }
+#endif
+        if (r_scalar_start < num_rows) {
+          std::vector<uint64_t> bv(static_cast<size_t>(max_words));
+          for (int b = b0; b < b1; ++b) {
+            const QuickScorerBlock& blk = blocks_[static_cast<size_t>(b)];
+            for (int64_t rr = r_scalar_start; rr < num_rows; ++rr) {
+              my_sums[rr] += EvalBlockScalarF32(blk, data + rr * stride, use_merged, bv.data());
+            }
+          }
+        }
+      }
+    }
+    for (int64_t rr = 0; rr < num_rows; ++rr) {
+      double s = bias;
+      for (int t = 0; t < actual_active_nt; ++t) {
+        s += partial[static_cast<size_t>(t) * static_cast<size_t>(num_rows) + static_cast<size_t>(rr)];
+      }
+      finalize_row(rr, s);
+    }
+    return;
+  }
+
+  if (use_avx2) {
+    // Partition full 8-row AVX2 tiles across threads so no thread gets an unnecessary scalar tail;
+    // assign any trailing (< 8) rows to a thread with fewer full tiles for balanced execution.
+    const int64_t tail_begin = n_tiles8 * 8;
+    const bool has_tail = (tail_begin < num_rows);
+    if (n_tiles8 == 0) {
+      run_range(0, num_rows);
+      return;
+    }
+    #pragma omp parallel num_threads(nthreads)
+    {
+      const int tid = omp_get_thread_num();
+#ifdef _OPENMP
+      const int nt = omp_get_num_threads();
+#else
+      const int nt = 1;
+#endif
+      const int64_t t0 = (n_tiles8 * tid) / nt;
+      const int64_t t1 = (n_tiles8 * (tid + 1)) / nt;
+      if (t0 < t1) {
+        run_range(t0 * 8, t1 * 8);
+      }
+      if (has_tail && tid == static_cast<int>(n_tiles8 % static_cast<int64_t>(nt))) {
+        run_range(tail_begin, num_rows);
+      }
+    }
     return;
   }
 
@@ -1055,9 +1540,8 @@ void QuickScorerModel::PredictFloat32(const float* data,
 #else
     const int nt = 1;
 #endif
-    const int64_t chunk = (num_rows + nt - 1) / nt;
-    const int64_t r0 = std::min(num_rows, static_cast<int64_t>(tid) * chunk);
-    const int64_t r1 = std::min(num_rows, r0 + chunk);
+    const int64_t r0 = (num_rows * tid) / nt;
+    const int64_t r1 = (num_rows * (tid + 1)) / nt;
     if (r0 < r1) {
       run_range(r0, r1);
     }
@@ -1086,28 +1570,47 @@ void QuickScorerModel::PredictFloat64(const double* data,
   const double inv_avg = (!raw_score && average_divisor_ > 1.0) ? (1.0 / average_divisor_) : 1.0;
   const double bias = constant_bias_;
   const int n_blocks = static_cast<int>(blocks_.size());
+  const int64_t stride = static_cast<int64_t>(num_cols);
 
   auto run_range = [&](int64_t r_begin, int64_t r_end) {
     std::vector<uint64_t> bv(static_cast<size_t>(max_words));
-    for (int64_t r = r_begin; r < r_end; ++r) {
-      const double* row = data + r * static_cast<int64_t>(num_cols);
-      double s = bias;
+    constexpr int kTile = 32;
+    double sums[kTile];
+    for (int64_t tr = r_begin; tr < r_end; tr += kTile) {
+      const int tn = static_cast<int>(std::min<int64_t>(kTile, r_end - tr));
+      for (int lr = 0; lr < tn; ++lr) sums[lr] = bias;
       for (int b = 0; b < n_blocks; ++b) {
-        s += EvalBlockScalarF64(blocks_[static_cast<size_t>(b)], row, use_merged, bv.data());
+        const QuickScorerBlock& blk = blocks_[static_cast<size_t>(b)];
+        for (int lr = 0; lr < tn; ++lr) {
+          sums[lr] += EvalBlockScalarF64(blk, data + (tr + lr) * stride, use_merged, bv.data());
+        }
       }
-      s *= inv_avg;
-      if (obj != nullptr) {
-        double c = 0.0;
-        obj->ConvertOutput(&s, &c);
-        out[r] = c;
-      } else {
-        out[r] = s;
+      for (int lr = 0; lr < tn; ++lr) {
+        double s = sums[lr] * inv_avg;
+        if (obj != nullptr) {
+          double c = 0.0;
+          obj->ConvertOutput(&s, &c);
+          out[tr + lr] = c;
+        } else {
+          out[tr + lr] = s;
+        }
       }
     }
   };
 
   const int nthreads = (num_threads > 0) ? num_threads : OMP_NUM_THREADS();
-  if (nthreads <= 1 || num_rows < 256) {
+  const int64_t active_trees =
+      std::max<int64_t>(1, static_cast<int64_t>(stats_.num_single_word_trees) +
+                               static_cast<int64_t>(stats_.num_wide_trees));
+  if (nthreads <= 1 || num_rows < 2) {
+    run_range(0, num_rows);
+    return;
+  }
+  const bool above_max = (num_rows >= kMaxSerialBatchWork) ||
+                         (num_rows * active_trees >= kMaxSerialBatchWork);
+  const bool below_min = (num_rows < kMinSerialBatchWork) &&
+                         (num_rows * active_trees < kMinSerialBatchWork);
+  if (below_min || (!above_max && num_rows * active_trees < ProbeSerialBatchWorkThreshold(nthreads))) {
     run_range(0, num_rows);
     return;
   }
@@ -1120,9 +1623,8 @@ void QuickScorerModel::PredictFloat64(const double* data,
 #else
     const int nt = 1;
 #endif
-    const int64_t chunk = (num_rows + nt - 1) / nt;
-    const int64_t r0 = std::min(num_rows, static_cast<int64_t>(tid) * chunk);
-    const int64_t r1 = std::min(num_rows, r0 + chunk);
+    const int64_t r0 = (num_rows * tid) / nt;
+    const int64_t r1 = (num_rows * (tid + 1)) / nt;
     if (r0 < r1) {
       run_range(r0, r1);
     }
