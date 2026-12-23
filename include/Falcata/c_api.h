@@ -9260,4 +9260,39 @@ FALCATA_C_EXPORT int FLC_CatSetForestGetVocab(CatSetForestHandle handle,
                                               int64_t buffer_len,
                                               int64_t* out_buffer_len);
 
+/*!
+ * \brief Export a trained booster to synthesisable Verilog-2001, a bit-exact C++
+ *        reference header, self-checking testbench + edge-case vectors, and synthesis
+ *        scripts (Vivado, Quartus, Yosys+nextpnr).
+ *
+ * \param handle          Trained BoosterHandle
+ * \param options_json    Optional JSON object configuring target, clock_ns, input, frac_bits,
+ *                        tolerance, reload, share_comparators, etc. (NULL or "" uses defaults)
+ * \param out_dir         Destination directory path
+ * \param calib_data      Optional row-major float32 calibration matrix (may be NULL)
+ * \param calib_nrow      Number of calibration rows (0 if calib_data is NULL)
+ * \param calib_ncol      Number of calibration columns
+ * \param report_buf_len  Allocated byte length of out_report_json (0 to skip copying)
+ * \param[out] out_report_len Actual report JSON byte length including NUL terminator (may be NULL)
+ * \param[out] out_report_json Optional buffer receiving report.json content (may be NULL)
+ * \return 0 on success, -1 on error (query FLC_GetLastError())
+ */
+FALCATA_C_EXPORT int FLC_BoosterExportFpga(BoosterHandle handle,
+                                           const char* options_json,
+                                           const char* out_dir,
+                                           const float* calib_data,
+                                           int32_t calib_nrow,
+                                           int32_t calib_ncol,
+                                           int64_t report_buf_len,
+                                           int64_t* out_report_len,
+                                           char* out_report_json);
+
+/*!
+ * \brief Convenience C ABI entry point matching the Falcata FPGA export design spec.
+ *        Equivalent to FLC_BoosterExportFpga with no calibration matrix or report buffer.
+ */
+FALCATA_C_EXPORT int falcata_export_fpga(BoosterHandle model,
+                                         const char* options,
+                                         const char* out_dir);
+
 #endif  /* FALCATA_INCLUDE_FALCATA_C_API_H_ */

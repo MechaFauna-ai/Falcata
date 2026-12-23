@@ -403,6 +403,15 @@ class Booster {
   std::unique_ptr<yamc::shared_lock<yamc::alternate::shared_mutex>> SharedLock() const;
 #endif  // USE_CUDA
 
+  void ExportFpga(const char* options_json,
+                  const char* out_dir,
+                  const float* calib_data,
+                  int32_t calib_nrow,
+                  int32_t calib_ncol,
+                  int64_t report_buf_len,
+                  int64_t* out_report_len,
+                  char* out_report_json) const;
+
  private:
   /*! \brief the model changed: device copies, cached single-row predictors, and external FastConfigs are stale */
   void InvalidateDevicePredictor();
