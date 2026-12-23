@@ -747,7 +747,7 @@ cf = falcata.CausalForest(
 )
 ```
 
-Key methods/helpers: `fit(X, y, treatment)`, `predict(X)` (CATE / uplift), `predict_interval(X, alpha=0.05)`, `ate()`, `save()` / `load()` / `to_bytes()` / `from_bytes()`, plus uplift metrics `qini_auc_score(y_true, uplift_pred, treatment, *, normalize=True)`, `auuc_score(y_true, uplift_pred, treatment, *, normalize=True)`, and `uplift_at_k(y_true, uplift_pred, treatment, *, k=0.3)`.
+Key methods/helpers: `fit(X, y, treatment, *, sample_weight=None, y_hat=None, w_hat=None)`, `predict(X, *, return_std=False, aggregation=None, device=None)` (CATE / uplift), `predict_interval(X, *, alpha=0.05, aggregation=None, device=None)`, `ate(X, *, alpha=0.05, aggregation=None, device=None)`, `save()` / `load()` / `to_bytes()` / `from_bytes()`, plus uplift metrics `qini_auc_score(y_true, uplift_pred, treatment, *, normalize=True)`, `auuc_score(y_true, uplift_pred, treatment, *, normalize=True)`, and `uplift_at_k(y_true, uplift_pred, treatment, *, k=0.3)`.
 
 ### Categorical-Set Decision Forests (`CatSetForest`)
 
@@ -780,7 +780,7 @@ csf = falcata.CatSetForest(
 )
 ```
 
-Key methods: `fit(X, y, *, set_features=...)`, `predict()`, `predict_proba()`, `save_model()`, `load_model()`, `to_bytes()`, `from_bytes()`.
+Key methods: `fit(X_sets, y, *, X_num=None, sample_weight=None, vocab_sizes=None)`, `predict(X_sets, *, X_num=None, raw_score=False, device=None)`, `predict_proba(X_sets, *, X_num=None, device=None)`, `save_model()`, `load_model()`, `to_bytes()`, `from_bytes()`.
 
 ### Conformal Prediction (`ConformalRegressor`, `ConformalClassifier`) & IBUG (`IBUGRegressor`)
 
