@@ -132,9 +132,9 @@ Additional uncertainty prediction methods on `Booster`:
 | --- | --- |
 | `predict_virtual_ensemble(data, virtual_ensembles_count=10, predict_type="total_uncertainty", ...)` | Single-pass virtual-ensemble uncertainty (`"total_uncertainty"`, `"knowledge_uncertainty"`, `"mean_prediction"`, `"virt_ensembles"`) for `rmse_with_uncertainty` or standard regression boosters. |
 | `predict_pgbm(data, *, start_iteration=0, num_iteration=None, tree_correlation=None, init_var=None, ...)` | Return `(mean, variance)` via PGBM leaf variance propagation (`pgbm_leaf_variance=True`). |
-| `predict_pgbm_interval(data, *, alpha=0.1, ...)` | Return `(lower, upper)` Gaussian prediction intervals from PGBM `(mean, variance)`. |
+| `predict_pgbm_interval(data, *, alpha=0.1, ...)` | Return `(mean, lower, upper)` Gaussian prediction intervals from PGBM `(mean, variance)`. |
 | `calibrate_pgbm(data, label, *, sample_weight=None, ..., update_booster=True, ...)` | Optimize PGBM `tree_correlation` on a validation set by minimizing NLL. |
-| `predict_dist_interval(data, *, alpha=0.1, family=None, ...)` | Return `(lower, upper)` analytical prediction intervals for `objective="distributional"` models. |
+| `predict_dist_interval(data, *, alpha=0.1, family=None, ...)` | Return `(point, lower, upper)` analytical prediction intervals for `objective="distributional"` models. |
 
 See [GPU Inference & `predict_many`](../guides/gpu-inference.md) for full details on `device`, `deterministic`, device arrays, and `Booster.cuda_predict_stats`.
 
@@ -151,7 +151,7 @@ See [GPU Inference & `predict_many`](../guides/gpu-inference.md) for full detail
 | `export_treelite_json(filename=None, start_iteration=0, num_iteration=None, expand_pools=True, raw_score=False)` | Zero-dependency native C++ Treelite v4/v5 JSON export (returns `str` and optionally writes `filename`). |
 | `to_treelite(start_iteration=0, num_iteration=None, expand_pools=True, raw_score=False)` | Return a live `treelite.Model` constructed from `export_treelite_json()` (requires optional `treelite` package). |
 | `export_pmml(filename=None, start_iteration=0, num_iteration=None, model_name="falcata_model", raw_score=False)` | Zero-dependency native C++ PMML 4.4 XML export (returns `str` and optionally writes `filename`). |
-| `export_fpga(out_dir, *, target="generic", clock_ns=4.0, input="float32", frac_bits="auto", tolerance=1e-6, reload="none", share_comparators=True, axi_stream=False, emit_argmax=False, **kwargs)` | Compile to synthesisable Verilog-2001 FPGA RTL, golden testbench, and JSON manifest (`FLC_BoosterExportFpga`). Also available as `falcata.export_fpga(booster, out_dir, ...)`. |
+| `export_fpga(out_dir, *, target="generic", clock_ns=4.0, input="float32", frac_bits="auto", tolerance=1e-6, reload="none", share_comparators=True, axi_stream=False, emit_argmax=False, **kwargs)` | Compile to synthesisable Verilog-2001 FPGA RTL, golden testbench, and `report.json` (`FLC_BoosterExportFpga`). Also available as `falcata.export_fpga(booster, out_dir, ...)`. |
 | `is_composite` / `composite_kind` | Properties indicating whether the booster is a native C++ `CompositeBoosting` (`"additive_residual"` or `"l2_residual_stack"`). |
 | `Booster.create_composite_additive(primary, secondary, *, clip_bounds=None, fallback_intercept=0.0, objective=None)` | Compile an additive-residual (optionally clipped) `CompositeBoosting` booster in C++ with single-pass `ConvertOutput`. |
 | `Booster.create_composite_l2_stack(l1_strided, l2_residual, *, weights, intercept=0.0, sig_scale=1.0, top_col_indices=(), objective=None)` | Compile an L2 residual stacked `CompositeBoosting` booster in C++ with native L2 meta-feature assembly and single-pass `ConvertOutput`. |

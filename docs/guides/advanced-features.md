@@ -1210,7 +1210,7 @@ Falcata provides zero-dependency C++ exporters for deploying scalar trees, obliv
   - Emits PMML 4.4 XML with `<DataDictionary>`, `<TransformationDictionary>` (including encoded category codes, `MapValues` with `mapMissingTo`, all 7 FeaturePool interaction ops with clamping, affine `ObliquePool`, truncated categoricals, and sparse oblique splits), `<MiningModel>` tree segmentation, explicit `<OutputField feature="predictedValue">` bindings, and a softmax `<RegressionModel>` segment for multiclass models.
 
 - **`bst.export_fpga(out_dir, *, target="generic", clock_ns=4.0, input="float32", frac_bits="auto", tolerance=1e-6, reload="none", share_comparators=True, axi_stream=False, emit_argmax=False, **kwargs)`** / **`flc.export_fpga(bst, out_dir, ...)`** (`FLC_BoosterExportFpga`):
-  - Compiles any scalar axis-aligned `Booster` (numerical and categorical splits, exact `NaN`/`zero_as_missing`/`kZeroThreshold` routing, regression/binary/multiclass, and `average_output` Random Forests) into a self-contained synthesisable **Verilog-2001 RTL** directory with top-level & per-tree modules, shared comparator bank (`share_comparators=True`), pipelined adder tree (`adder_levels_per_stage`), optional runtime leaf-value reload bus (`reload="leaves"`), optional AXI4-Stream wrapper (`axi_stream=True`) and hardware argmax (`emit_argmax=True`), golden bit-exact test vectors & Icarus/Verilator testbench, target synthesis/P&R scripts (`"generic"`, `"xilinx_xc7"`, `"ecp5"`, `"gowin"`), and `fpga_manifest.json`. See [`docs/design/fpga-export.md`](https://github.com/MechaFauna-ai/Falcata/blob/master/docs/design/fpga-export.md).
+  - Compiles any scalar axis-aligned `Booster` (numerical and categorical splits, exact `NaN`/`zero_as_missing`/`kZeroThreshold` routing, regression/binary/multiclass, and `average_output` Random Forests) into a self-contained synthesisable **Verilog-2001 RTL** directory with top-level & per-tree modules, shared comparator bank (`share_comparators=True`), pipelined adder tree (`adder_levels_per_stage`), optional runtime leaf-value reload bus (`reload="leaves"`), optional AXI4-Stream wrapper (`axi_stream=True`) and hardware argmax (`emit_argmax=True`), golden bit-exact test vectors & Icarus/Verilator testbench, target synthesis/P&R scripts (`"generic"`, `"xilinx_xc7"`, `"ecp5"`, `"gowin"`), and `report.json` / `meta.json` (returning the parsed `report.json` dictionary). See [`docs/design/fpga-export.md`](https://github.com/MechaFauna-ai/Falcata/blob/master/docs/design/fpga-export.md).
 
 ```python
 import falcata as flc
@@ -1219,7 +1219,7 @@ bst = flc.train(params, dtrain, num_boost_round=100)
 onnx_bytes = bst.export_onnx("model.onnx")
 tl_json = bst.export_treelite_json("model_treelite.json", expand_pools=True)
 pmml_xml = bst.export_pmml("model.pmml")
-fpga_manifest = bst.export_fpga("fpga_out", target="xilinx_xc7", input="float32")
+fpga_report = bst.export_fpga("fpga_out", target="xilinx_xc7", input="float32")
 # Optional: if treelite>=4.0 is installed
 # tl_model = bst.to_treelite()
 ```

@@ -143,29 +143,29 @@ Falcata exports trained `Booster` models directly from C++ with **zero Python ex
 ```python
 import falcata as flc
 
-# 1. ONNX-ML TreeEnsemble (opset 15, ai.onnx.ml opset 3; regression, binary, multiclass)
+# 1. ONNX-ML TreeEnsemble (IR v8, opset 18 + ai.onnx.ml opset 3; regression, binary, multiclass, vector-leaf, sparse oblique)
 onnx_bytes = booster.export_onnx("model.onnx", model_name="falcata_model")
 
-# 2. Treelite v4/v5 JSON or live treelite.Model (supports categorical splits & embedded pool expansion)
+# 2. Treelite v4/v5 JSON or live treelite.Model (supports categorical splits, vector leaves, sparse oblique & pool expansion)
 tl_json = booster.export_treelite_json("model_treelite.json", expand_pools=True)
 tl_model = booster.to_treelite()  # requires optional `treelite` package
 
-# 3. PMML 4.4 XML (regression, binary, multiclass, categorical splits)
+# 3. PMML 4.4 XML (regression, binary, multiclass, categorical splits, sparse oblique & embedded pools)
 pmml_xml = booster.export_pmml("model.pmml", model_name="falcata_model")
 ```
 
-- All three serializers are implemented in C++ (`FLC_BoosterExportOnnxOwned`, `FLC_BoosterExportTreeliteJsonOwned`, `FLC_BoosterExportPmmlOwned`) and accept `start_iteration`, `num_iteration`, and `raw_score`.
-- Unsupported extensions (such as `linear_tree=True`, `split_axis="sparse_oblique"`, or multi-target vector leaves) raise an explicit error rather than silently approximating.
+- All three serializers are implemented in C++ (`FLC_BoosterExportOnnxOwned`, `FLC_BoosterExportTreeliteJsonOwned`, `FLC_BoosterExportPmmlOwned`), support scalar trees, oblivious trees, multi-target **vector-leaf** models, **sparse oblique** trees, and embedded `CatCTRPool`/`FeaturePool`/`ObliquePool` transforms, and accept `start_iteration`, `num_iteration`, and `raw_score`.
+- `linear_tree=True` models are rejected explicitly (and `CatCTRPool` v3 RSFC hashes, `ObliquePool` v2 RankGauss knots, and `FeaturePool` row-stats/SVD blocks fail loudly in `export_onnx` / `export_pmml`, while `export_treelite_json` records full `falcata_preprocessing` metadata; pass `raw_score=True` when an objective's post-transform is unsupported by the target format). See [Advanced Features §26](advanced-features.md) for full details.
 
 ### First-Class FPGA Verilog-2001 RTL Export (`export_fpga`)
 
-Compile any scalar axis-aligned `Booster` directly into a self-contained, synthesisable **Verilog-2001 RTL** project (`FLC_BoosterExportFpga`) with bit-exact C++ reference verification, an Icarus/Verilator testbench, and a JSON manifest (`fpga_manifest.json`):
+Compile any scalar axis-aligned `Booster` directly into a self-contained, synthesisable **Verilog-2001 RTL** project (`FLC_BoosterExportFpga`) with bit-exact C++ reference verification, an Icarus/Verilator testbench, and `report.json` / `meta.json`:
 
 ```python
 import falcata as flc
 
 # Available as both Booster.export_fpga(...) and falcata.export_fpga(booster, ...)
-manifest = booster.export_fpga(
+report = booster.export_fpga(
     "fpga_out",
     target="generic",          # "generic" | "xilinx_xc7" | "ecp5" | "gowin"
     clock_ns=4.0,              # target clock period for pipeline staging
@@ -177,11 +177,11 @@ manifest = booster.export_fpga(
     axi_stream=False,          # optional AXI4-Stream wrapper
     emit_argmax=False,         # optional hardware argmax output for multiclass
 )
-print(manifest["module_name"], manifest["pipeline_latency_cycles"], manifest["num_comparators"])
+print(report["target"], report["pipeline_depth"], report["num_distinct_comparators"], report["estimated_latency_ns"])
 ```
 
-- Supports numerical and categorical splits, exact `NaN` / `zero_as_missing` / `kZeroThreshold` routing semantics, regression / binary / multiclass, and `average_output` (Random Forests).
-- Generates `Makefile`, top-level + per-tree/comparator Verilog modules, `tb_*.v` testbench with golden test vectors, and target constraint/synthesis scripts. See [`docs/design/fpga-export.md`](https://github.com/MechaFauna-ai/Falcata/blob/master/docs/design/fpga-export.md) and [`docs/2026-12-20_fpga-export-feasibility-report.md`](https://github.com/MechaFauna-ai/Falcata/blob/master/docs/2026-12-20_fpga-export-feasibility-report.md).
+- Supports scalar axis-aligned numerical and categorical splits, exact `NaN` / `zero_as_missing` / `kZeroThreshold` routing semantics, regression / binary / multiclass, and `average_output` (Random Forests); rejects `linear_tree`, sparse oblique splits, vector leaves, and embedded feature pools.
+- Generates `Makefile`, top-level + per-tree/comparator Verilog modules, testbench with golden test vectors, `report.json` / `meta.json`, and target constraint/synthesis scripts. See [`docs/design/fpga-export.md`](https://github.com/MechaFauna-ai/Falcata/blob/master/docs/design/fpga-export.md) and [`docs/2026-12-20_fpga-export-feasibility-report.md`](https://github.com/MechaFauna-ai/Falcata/blob/master/docs/2026-12-20_fpga-export-feasibility-report.md).
 
 ---
 
