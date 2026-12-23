@@ -198,6 +198,7 @@ def run_ecp5_pnr_5seeds(export_dir: Path, seeds: List[int], freq_mhz: float = 10
                     str(seed),
                     "--freq",
                     str(freq_mhz),
+                    "--timing-allow-fail",
                     "--out-of-context",
                     "--json",
                     str(json_net),
@@ -230,6 +231,7 @@ def run_ecp5_pnr_5seeds(export_dir: Path, seeds: List[int], freq_mhz: float = 10
         return {
             "seed": seed,
             "ok": ok,
+            "timing_met": bool(ok and routed_fmax >= freq_mhz),
             "rc": rp.returncode,
             "fmax_mhz": routed_fmax,
             "lut4_used": int(m_comb.group(1)) if m_comb else None,
@@ -300,6 +302,7 @@ def run_gowin_pnr_5seeds(export_dir: Path, seeds: List[int], freq_mhz: float = 5
                     str(seed),
                     "--freq",
                     str(freq_mhz),
+                    "--timing-allow-fail",
                 ],
                 env=eda_env(),
                 capture_output=True,
@@ -328,6 +331,7 @@ def run_gowin_pnr_5seeds(export_dir: Path, seeds: List[int], freq_mhz: float = 5
         return {
             "seed": seed,
             "ok": ok,
+            "timing_met": bool(ok and routed_fmax >= freq_mhz),
             "rc": rp.returncode,
             "fmax_mhz": routed_fmax,
             "lut4_used": (int(m_lut.group(1)) if m_lut else 0) + (int(m_alu.group(1)) if m_alu else 0),
@@ -394,13 +398,14 @@ def run_h4_quantized_comparator_ablation(
     used_feats = sorted({f for f, _ in comp_pairs})
     for bits, int_bits in [(8, 3), (12, 4), (16, 6), (18, 8)]:
         fb = bits - int_bits
-        qdir = export_dir_base / f"h4_q{bits}"
+        qdir = export_dir_base / f"h4_q{bits}_{int_bits}"
         (qdir / "rtl").mkdir(parents=True, exist_ok=True)
         (qdir / "syn").mkdir(parents=True, exist_ok=True)
         lo_q = -(1 << (bits - 1))
         hi_q = (1 << (bits - 1)) - 1
+        top_mod = f"qcmp_{bits}_{int_bits}"
         lines = [
-            f"module qcmp_{bits} #(",
+            f"module {top_mod} #(",
             f"  parameter F = {F}, parameter W = {bits}",
             ") (",
             "  input wire clk, input wire rst, input wire in_valid,",
@@ -429,7 +434,7 @@ def run_h4_quantized_comparator_ablation(
         lines.append("endmodule")
         vpath = qdir / "rtl/qcmp.v"
         vpath.write_text("\n".join(lines) + "\n")
-        quant_area[f"ap_fixed_{bits}_{int_bits}"] = run_yosys_xilinx7(qdir, top=f"qcmp_{bits}", rtl_glob=str(vpath))
+        quant_area[f"ap_fixed_{bits}_{int_bits}"] = run_yosys_xilinx7(qdir, top=top_mod, rtl_glob=str(vpath))
 
     # Measure Conifer-style fixed-point routing disagreement rate on X_eval!
     # Dump trees from Falcata and evaluate both exact float32 and quantized ap_fixed<W, I>.

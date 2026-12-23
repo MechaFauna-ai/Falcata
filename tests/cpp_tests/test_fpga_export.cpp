@@ -196,6 +196,32 @@ TEST(FpgaExport, ManifestPreservesUserFilesAndPrunesStaleExports) {
   EXPECT_FALSE(std::filesystem::exists(tmp_dir / "rtl/falcata_model_axis.v"));
   EXPECT_FALSE(std::filesystem::exists(tmp_dir / "tb/vectors.hex"));
 
+  // Generated scripts must list explicit exported trees rather than globbing rtl/tree_*.v.
+  {
+    std::ifstream ifs(tmp_dir / "syn/yosys_nextpnr.sh");
+    std::stringstream buf;
+    buf << ifs.rdbuf();
+    const std::string sh = buf.str();
+    EXPECT_NE(sh.find("../rtl/tree_0000.v"), std::string::npos);
+    EXPECT_EQ(sh.find("tree_*.v"), std::string::npos);
+  }
+
+  // Symlinked output paths must be refused without truncating the symlink target.
+  const auto victim = tmp_dir / "outside_victim.v";
+  {
+    std::ofstream(victim) << "// keep me intact\n";
+  }
+  std::filesystem::remove(tmp_dir / "rtl/comparators.v");
+  std::error_code sym_ec;
+  std::filesystem::create_symlink(victim, tmp_dir / "rtl/comparators.v", sym_ec);
+  if (!sym_ec) {
+    EXPECT_EQ(falcata_export_fpga(booster, "{\"frac_bits\":16,\"num_iteration\":1}", tmp_str.c_str()), -1);
+    std::ifstream ifs(victim);
+    std::stringstream buf;
+    buf << ifs.rdbuf();
+    EXPECT_EQ(buf.str(), "// keep me intact\n");
+  }
+
   FLC_BoosterFree(booster);
 }
 
