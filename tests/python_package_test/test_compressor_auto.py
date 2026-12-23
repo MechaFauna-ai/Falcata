@@ -432,3 +432,125 @@ def test_dynamic_compressor_n1_active_thread_scaling():
     ref = bst.predict(X[:1], device="cpu")
     np.testing.assert_allclose(dyn_mt.predict(X[:1], device="auto", num_threads=1), ref, rtol=1e-5, atol=1e-5)
     np.testing.assert_allclose(dyn_1t.predict(X[:1], device="auto", num_threads=1), ref, rtol=1e-5, atol=1e-5)
+
+
+def test_optimal_wide_low_dedup_cost_guard() -> None:
+    """mode='optimal' uses active feature count (not total columns) for wide-forest routing (#1028)."""
+    rng = np.random.default_rng(1028)
+
+    # 1. Sparse-active wide table (200 columns, only 5 active features, high dedup):
+    # must NOT fall back to native-cpu.
+    X_sparse = np.zeros((1_000, 200), dtype=np.float32)
+    X_sparse[:, :5] = rng.standard_normal((1_000, 5)).astype(np.float32)
+    y_sparse = (X_sparse[:, 0] - 0.5 * X_sparse[:, 1] + 0.3 * X_sparse[:, 2]).astype(np.float32)
+    bst_sparse = flc.train(
+        {
+            "objective": "regression",
+            "max_depth": 5,
+            "num_leaves": 31,
+            "learning_rate": 0.05,
+            "device_type": "cpu",
+            "num_threads": 4,
+            "verbose": -1,
+            "seed": 1028,
+        },
+        flc.Dataset(X_sparse, label=y_sparse),
+        num_boost_round=80,
+    )
+    opt_sparse = bst_sparse.compress("optimal", device="cpu")
+    assert opt_sparse.cpu_method in ("rapidscorer", "v-quickscorer")
+    np.testing.assert_allclose(
+        opt_sparse.predict(X_sparse[:64]), bst_sparse.predict(X_sparse[:64], device="cpu"), rtol=1e-6, atol=1e-6
+    )
+
+    # 2. Moderately wide active forest (~80 active features, low dedup): picks v-quickscorer (not rapidscorer).
+    X_mid = rng.standard_normal((1_200, 80)).astype(np.float32)
+    y_mid = (X_mid[:, 0] + 0.5 * X_mid[:, 1] - 0.3 * X_mid[:, 2] + 0.2 * rng.standard_normal(len(X_mid))).astype(
+        np.float32
+    )
+    bst_mid = flc.train(
+        {
+            "objective": "regression",
+            "max_depth": 6,
+            "num_leaves": 63,
+            "learning_rate": 0.05,
+            "feature_fraction": 0.8,
+            "device_type": "cpu",
+            "num_threads": 4,
+            "verbose": -1,
+            "seed": 1028,
+        },
+        flc.Dataset(X_mid, label=y_mid),
+        num_boost_round=60,
+    )
+    prof_mid = inspect_booster_structure(bst_mid)
+    assert prof_mid.num_features == 80
+    assert prof_mid.threshold_dedup_ratio < 12.0
+    opt_mid = bst_mid.compress("optimal", device="cpu")
+    assert opt_mid.cpu_method == "v-quickscorer"
+    np.testing.assert_allclose(
+        opt_mid.predict(X_mid[:128]), bst_mid.predict(X_mid[:128], device="cpu"), rtol=1e-6, atol=1e-6
+    )
+
+    # 3. Very wide active forest (>=160 active features, low dedup): picks native-cpu.
+    X_wide = rng.standard_normal((1_500, 200)).astype(np.float32)
+    w_wide = rng.standard_normal(200).astype(np.float32) / np.sqrt(200.0)
+    y_wide = (X_wide @ w_wide + 0.2 * rng.standard_normal(len(X_wide))).astype(np.float32)
+    bst_wide = flc.train(
+        {
+            "objective": "regression",
+            "max_depth": 6,
+            "num_leaves": 63,
+            "learning_rate": 0.05,
+            "feature_fraction": 0.8,
+            "device_type": "cpu",
+            "num_threads": 4,
+            "verbose": -1,
+            "seed": 1028,
+        },
+        flc.Dataset(X_wide, label=y_wide),
+        num_boost_round=100,
+    )
+    opt_wide = bst_wide.compress("optimal", device="cpu")
+    assert opt_wide.cpu_method == "native-cpu"
+    np.testing.assert_allclose(
+        opt_wide.predict(X_wide[:128]), bst_wide.predict(X_wide[:128], device="cpu"), rtol=1e-6, atol=1e-6
+    )
+
+
+@pytest.mark.skipif(
+    __import__("os").getenv("TASK", "") != "cuda",
+    reason="requires CUDA-enabled Falcata build (set TASK=cuda)",
+)
+def test_dynamic_small_batch_cpu_calibration_with_gpu() -> None:
+    """Dynamic auto calibration with GPU produces valid CPU/GPU routing and parity across batch sizes (#1029)."""
+    rng = np.random.default_rng(1029)
+    X = rng.standard_normal((4_096, 200)).astype(np.float32)
+    w = rng.standard_normal(200).astype(np.float32) / np.sqrt(200.0)
+    y = (X @ w + 0.2 * rng.standard_normal(len(X))).astype(np.float32)
+    base = flc.train(
+        {
+            "objective": "regression",
+            "max_depth": 6,
+            "num_leaves": 64,
+            "learning_rate": 0.05,
+            "feature_fraction": 0.8,
+            "device_type": "cuda",
+            "verbose": -1,
+            "seed": 1029,
+        },
+        flc.Dataset(X, label=y).construct(),
+        num_boost_round=200,
+    )
+    merged = flc.merge_boosters([base] * 5, weights=[0.2] * 5)
+
+    for target_threads in (1, 4):
+        dyn = merged.compress("auto", X_sample=X, device="auto", target_threads=target_threads)
+        assert dyn.gpu_method != "none"
+        assert dyn.cpu_method in ("native-cpu", "v-quickscorer", "rapidscorer", "quickscorer", "hybrid")
+        assert dyn.crossover_rows is None or dyn.crossover_rows >= 1
+
+        for n in (1, 7, 8, 16, 64, 1024):
+            ref = merged.predict(X[:n], device="cpu", num_threads=4)
+            pred = dyn.predict(X[:n], device="auto", num_threads=target_threads)
+            np.testing.assert_allclose(pred, ref, rtol=1e-4, atol=1e-4)

@@ -104,7 +104,7 @@ def _compress_variant(
     booster: Booster,
     *,
     variant: str = "rapidscorer",
-    block_size: int = 64,
+    block_size: int = 0,
 ) -> QuickScorerModel:
     if booster._handle is None:
         raise FalcataError("Cannot compress an uninitialized Booster.")
@@ -140,7 +140,7 @@ def _compress_variant(
         compressed_size_bytes=int(stats_buf[11]),
         extra={
             "variant": canon,
-            "block_size": int(block_size),
+            "block_size": int(block_size) if int(block_size) > 0 else "auto",
             "original_max_depth": int(stats_buf[3]),
             "num_blocks": int(stats_buf[4]),
             "num_single_word_trees": int(stats_buf[5]),
@@ -162,17 +162,17 @@ def _compress_variant(
     )
 
 
-def compress_quickscorer(booster: Booster, *, block_size: int = 64) -> QuickScorerModel:
+def compress_quickscorer(booster: Booster, *, block_size: int = 0) -> QuickScorerModel:
     """Compile a Falcata ``Booster`` into scalar QuickScorer (Lucchese et al., SIGIR 2015)."""
     return _compress_variant(booster, variant="quickscorer", block_size=block_size)
 
 
-def compress_v_quickscorer(booster: Booster, *, block_size: int = 64) -> QuickScorerModel:
+def compress_v_quickscorer(booster: Booster, *, block_size: int = 0) -> QuickScorerModel:
     """Compile a Falcata ``Booster`` into AVX2 SIMD v-QuickScorer (Lucchese et al., SIGIR 2016)."""
     return _compress_variant(booster, variant="v-quickscorer", block_size=block_size)
 
 
-def compress_rapidscorer(booster: Booster, *, block_size: int = 64) -> QuickScorerModel:
+def compress_rapidscorer(booster: Booster, *, block_size: int = 0) -> QuickScorerModel:
     """Compile a Falcata ``Booster`` into RapidScorer with merged thresholds & epitome bitmasks (Ye et al., KDD 2018)."""
     return _compress_variant(booster, variant="rapidscorer", block_size=block_size)
 

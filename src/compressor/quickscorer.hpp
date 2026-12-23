@@ -34,7 +34,7 @@ enum class QuickScorerVariant : int {
 
 struct QuickScorerConfig {
   QuickScorerVariant variant = QuickScorerVariant::kRapidScorer;
-  int block_size = 64;  // Trees per L1-cache-resident bitvector block
+  int block_size = 0;  // Trees per bitvector block (<= 0 = auto adaptive L2 sizing; > 0 = explicit)
 };
 
 struct QuickScorerStats {
@@ -68,8 +68,9 @@ struct QuickScorerBlock {
   std::vector<int32_t> tree_leaf_offset;
   std::vector<double> leaf_values;
 
-  // Active features present in this block.
+  // Active features present in this block (original feature indices and model-compact indices).
   std::vector<int32_t> active_features;
+  std::vector<int32_t> active_compact_features;
 
   // Unmerged (QuickScorer / v-QuickScorer) per-feature arrays with +INF sentinel per feature:
   std::vector<int32_t> feat_entry_begin;  // index into thresholds_f32 / thresholds_f64
@@ -142,6 +143,7 @@ class QuickScorerModel {
   std::string objective_str_;
   std::unique_ptr<ObjectiveFunction> objective_;
   std::vector<QuickScorerBlock> blocks_;
+  std::vector<int32_t> model_active_features_;
   QuickScorerStats stats_;
   EmbeddedFeatureTransform embedded_transform_;
 };
