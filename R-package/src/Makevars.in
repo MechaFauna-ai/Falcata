@@ -82,7 +82,10 @@ OBJECTS = \
     utils/openmp_wrapper.o \
     c_api.o \
     c_api_cat_ctr.o \
+    c_api_compressor.o \
     c_api_dataset.o \
+    c_api_ensemble.o \
+    c_api_ensemble_select.o \
     c_api_oblique.o \
     c_api_predict.o \
     falcata_R.o

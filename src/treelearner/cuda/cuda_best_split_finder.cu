@@ -132,7 +132,8 @@ void CUDABestSplitFinder::LaunchFindBestSplitsForLeafKernel(LaunchFindBestSplits
   if (!is_smaller_leaf_valid && !is_larger_leaf_valid) {
     return;
   }
-  const bool use_special = extra_trees_ || cat_random_search_ > 0 || missing_value_policy_ != 0 || !(lambda_l1_ <= 0.0f) || use_smoothing_;
+  const bool use_special = extra_trees_ || cat_random_search_ > 0 || missing_value_policy_ != 0 ||
+                           !(lambda_l1_ <= 0.0f) || use_smoothing_ || use_monotone_constraints_;
   // Global-memory fallback stays fp64 even when cuda_precision=fp32, so route it to GAIN_T=double.
   const bool fp32_gain = !use_global_memory_ && FalcataFP32GainEnabled();
   if (!use_special) {
@@ -155,7 +156,8 @@ void CUDABestSplitFinder::LaunchFindBestSplitsDiscretizedForLeafKernel(
   if (!is_smaller_leaf_valid && !is_larger_leaf_valid) {
     return;
   }
-  const bool use_special = extra_trees_ || cat_random_search_ > 0 || missing_value_policy_ != 0 || !(lambda_l1_ <= 0.0f) || use_smoothing_;
+  const bool use_special = extra_trees_ || cat_random_search_ > 0 || missing_value_policy_ != 0 ||
+                           !(lambda_l1_ <= 0.0f) || use_smoothing_ || use_monotone_constraints_;
   if (!use_special) {
     LaunchFindBestSplitsDiscretizedForLeafKernelInner<false>(LaunchFindBestSplitsDiscretizedForLeafKernel_ARGS);
   } else {

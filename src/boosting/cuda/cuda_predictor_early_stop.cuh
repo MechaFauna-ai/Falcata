@@ -69,7 +69,7 @@ __device__ __forceinline__ void StageEarlyStopTileRows(const DeviceRows<TIn>& ro
 // Maintains a compacted active_rows[0..num_active-1] list in SMEM so stopped rows do zero tree walks and
 // warp lanes stay dense. Accumulates strictly in ascending tree order with __dadd_rn for exact CPU bit-parity.
 
-template <typename TIn, typename TThr, bool HAS_CAT, bool HAS_LINEAR, bool COMPACT, bool STAGE, int ILP>
+template <typename TIn, typename TThr, bool HAS_CAT, bool COMPACT, bool STAGE, int ILP>
 __global__ void PredictTileEarlyStopKernel(const DeviceForestView<TThr> forest, const DeviceRows<TIn> rows,
                                            int tree_begin, int num_iteration, int num_tree_per_iteration,
                                            int tile_rows, int sub_iters, int stage_cols,
@@ -235,10 +235,10 @@ __global__ void PredictTileEarlyStopKernel(const DeviceForestView<TThr> forest, 
               double v;
               if constexpr (STAGE) {
                 const StagedRow<TIn> row{xs + static_cast<size_t>(rr[u]) * x_stride};
-                v = LeafValue<TIn, TThr, HAS_LINEAR>(forest, row, tree, ~node[u]);
+                v = LeafValueRuntime<TIn, TThr>(forest, row, tree, ~node[u]);
               } else {
                 const GlobalRow<TIn> row{rows.data + (row0 + rr[u]) * rows.row_stride, num_col, rows.col_stride};
-                v = LeafValue<TIn, TThr, HAS_LINEAR>(forest, row, tree, ~node[u]);
+                v = LeafValueRuntime<TIn, TThr>(forest, row, tree, ~node[u]);
               }
               vals[aa[u] * vals_stride + cc[u]] = v;
             }
@@ -354,7 +354,7 @@ __global__ void PredictTileEarlyStopKernel(const DeviceForestView<TThr> forest, 
 // accumulates its classes in registers (PER_LANE > 0) or global output (PER_LANE == 0) in exact ascending tree
 // order with __dadd_rn, and performs a __shfl_down_sync top-2 reduction every round_period iterations.
 
-template <typename TIn, typename TThr, bool HAS_CAT, bool HAS_LINEAR, bool COMPACT, int ILP, typename Row>
+template <typename TIn, typename TThr, bool HAS_CAT, bool COMPACT, int ILP, typename Row>
 __device__ __forceinline__ double AccumulateClassPeriod(const DeviceForestView<TThr>& forest, const Row& row,
                                                         int tree_begin, int iter0, int period_iters, int K, int k,
                                                         double acc) {
@@ -416,20 +416,20 @@ __device__ __forceinline__ double AccumulateClassPeriod(const DeviceForestView<T
       }
       #pragma unroll
       for (int u = 0; u < ILP; ++u) {
-        acc = __dadd_rn(acc, LeafValue<TIn, TThr, HAS_LINEAR>(forest, row, tree_begin + (iter0 + j + u) * K + k,
-                                                              ~node[u]));
+        acc = __dadd_rn(acc, LeafValueRuntime<TIn, TThr>(forest, row, tree_begin + (iter0 + j + u) * K + k,
+                                                         ~node[u]));
       }
     }
     for (; j < period_iters; ++j) {
       const int tree = tree_begin + (iter0 + j) * K + k;
-      acc = __dadd_rn(acc, LeafValue<TIn, TThr, HAS_LINEAR>(forest, row, tree,
-                                                            FindLeaf<TIn, TThr, HAS_CAT>(forest, row, tree)));
+      acc = __dadd_rn(acc, LeafValueRuntime<TIn, TThr>(forest, row, tree,
+                                                       FindLeaf<TIn, TThr, HAS_CAT>(forest, row, tree)));
     }
   }
   return acc;
 }
 
-template <typename TIn, typename TThr, bool HAS_CAT, bool HAS_LINEAR, bool COMPACT, bool STAGE, int PER_LANE>
+template <typename TIn, typename TThr, bool HAS_CAT, bool COMPACT, bool STAGE, int PER_LANE>
 __global__ void PredictWarpRowEarlyStopKernel(const DeviceForestView<TThr> forest, const DeviceRows<TIn> rows,
                                               int tree_begin, int num_iteration, int num_tree_per_iteration,
                                               int stage_cols, const EarlyStopConfig early_stop,
@@ -487,7 +487,7 @@ __global__ void PredictWarpRowEarlyStopKernel(const DeviceForestView<TThr> fores
       double top1 = -static_cast<double>(INFINITY);
       double top2 = -static_cast<double>(INFINITY);
       for (int k = lane; k < K; k += 32) {
-        const double acc = AccumulateClassPeriod<TIn, TThr, HAS_CAT, HAS_LINEAR, COMPACT, kIlp>(
+        const double acc = AccumulateClassPeriod<TIn, TThr, HAS_CAT, COMPACT, kIlp>(
             forest, row, tree_begin, iter0, period_iters, K, k, row_out[k]);
         row_out[k] = acc;
         UpdateTop2(acc, &top1, &top2);
@@ -526,7 +526,7 @@ __global__ void PredictWarpRowEarlyStopKernel(const DeviceForestView<TThr> fores
       for (int i = 0; i < PER_LANE; ++i) {
         const int k = lane + i * 32;
         if (k < K) {
-          acc[i] = AccumulateClassPeriod<TIn, TThr, HAS_CAT, HAS_LINEAR, COMPACT, kIlp>(
+          acc[i] = AccumulateClassPeriod<TIn, TThr, HAS_CAT, COMPACT, kIlp>(
               forest, row, tree_begin, iter0, period_iters, K, k, acc[i]);
           UpdateTop2(acc[i], &top1, &top2);
         }
@@ -571,7 +571,7 @@ __global__ void PredictWarpRowEarlyStopKernel(const DeviceForestView<TThr> fores
 // Processes one class k at a time within each round_period so CompactSlot accesses stay physically contiguous
 // per class and vals SMEM is O(w_rows * sub_iters) independent of K.
 
-template <typename TIn, typename TThr, bool HAS_CAT, bool HAS_LINEAR, bool COMPACT, bool STAGE, int ILP>
+template <typename TIn, typename TThr, bool HAS_CAT, bool COMPACT, bool STAGE, int ILP>
 __global__ void PredictWarpGroupEarlyStopKernel(const DeviceForestView<TThr> forest, const DeviceRows<TIn> rows,
                                                 int tree_begin, int num_iteration, int num_tree_per_iteration,
                                                 int w_rows, int sub_iters, int stage_cols, size_t warp_smem_bytes,
@@ -754,10 +754,10 @@ __global__ void PredictWarpGroupEarlyStopKernel(const DeviceForestView<TThr> for
                 double v;
                 if constexpr (STAGE) {
                   const StagedRow<TIn> row{xs + static_cast<size_t>(rr[u]) * x_stride};
-                  v = LeafValue<TIn, TThr, HAS_LINEAR>(forest, row, tree, ~node[u]);
+                  v = LeafValueRuntime<TIn, TThr>(forest, row, tree, ~node[u]);
                 } else {
                   const GlobalRow<TIn> row{rows.data + (row0 + rr[u]) * rows.row_stride, num_col, rows.col_stride};
-                  v = LeafValue<TIn, TThr, HAS_LINEAR>(forest, row, tree, ~node[u]);
+                  v = LeafValueRuntime<TIn, TThr>(forest, row, tree, ~node[u]);
                 }
                 vals[aa[u] * vals_stride + jj[u]] = v;
               }
@@ -840,7 +840,7 @@ __global__ void PredictWarpGroupEarlyStopKernel(const DeviceForestView<TThr> for
   }
 }
 
-template <typename TIn, typename TThr, bool HAS_CAT, bool HAS_LINEAR, bool COMPACT, bool STAGE>
+template <typename TIn, typename TThr, bool HAS_CAT, bool COMPACT, bool STAGE>
 static void LaunchWarpRowByK(const DeviceForestView<TThr>& forest, const DeviceRows<TIn>& rows, int tree_begin,
                              int num_iteration, int num_tree_per_iteration, const EarlyStopPlan& plan,
                              const EarlyStopConfig& early_stop, const ScalarOutputConversion& conv, double* out,
@@ -849,7 +849,7 @@ static void LaunchWarpRowByK(const DeviceForestView<TThr>& forest, const DeviceR
   const size_t shared = plan.shared_bytes;
 #define FLC_WR_ES_KERNEL(PL)                                                                                     \
   {                                                                                                              \
-    auto kernel = PredictWarpRowEarlyStopKernel<TIn, TThr, HAS_CAT, HAS_LINEAR, COMPACT, STAGE, PL>;             \
+    auto kernel = PredictWarpRowEarlyStopKernel<TIn, TThr, HAS_CAT, COMPACT, STAGE, PL>;                         \
     if (shared > (size_t(48) << 10)) {                                                                           \
       CUDASUCCESS_OR_FATAL(                                                                                      \
           cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(shared)));  \
@@ -862,23 +862,19 @@ static void LaunchWarpRowByK(const DeviceForestView<TThr>& forest, const DeviceR
     FLC_WR_ES_KERNEL(1)
   } else if (num_tree_per_iteration <= 64) {
     FLC_WR_ES_KERNEL(2)
-  } else if (num_tree_per_iteration <= 128) {
-    FLC_WR_ES_KERNEL(4)
-  } else if (num_tree_per_iteration <= 256) {
-    FLC_WR_ES_KERNEL(8)
   } else {
     FLC_WR_ES_KERNEL(0)
   }
 #undef FLC_WR_ES_KERNEL
 }
 
-template <typename TIn, typename TThr, bool HAS_CAT, bool HAS_LINEAR, bool COMPACT, bool STAGE>
+template <typename TIn, typename TThr, bool HAS_CAT, bool COMPACT, bool STAGE>
 static void LaunchEarlyStopKernelStage(const DeviceForestView<TThr>& forest, const DeviceRows<TIn>& rows,
                                        int tree_begin, int num_iteration, int num_tree_per_iteration,
                                        const EarlyStopPlan& plan, const EarlyStopConfig& early_stop,
                                        const ScalarOutputConversion& conv, double* out, cudaStream_t stream) {
   if (plan.kernel == EarlyStopPlan::kWarpRow) {
-    LaunchWarpRowByK<TIn, TThr, HAS_CAT, HAS_LINEAR, COMPACT, STAGE>(
+    LaunchWarpRowByK<TIn, TThr, HAS_CAT, COMPACT, STAGE>(
         forest, rows, tree_begin, num_iteration, num_tree_per_iteration, plan, early_stop, conv, out, stream);
     return;
   }
@@ -887,7 +883,7 @@ static void LaunchEarlyStopKernelStage(const DeviceForestView<TThr>& forest, con
     const int rows_per_block = warps_per_block * plan.tile_rows;
     const dim3 grid(Blocks(rows.num_row, rows_per_block));
     const size_t shared = plan.shared_bytes;
-    auto kernel = PredictWarpGroupEarlyStopKernel<TIn, TThr, HAS_CAT, HAS_LINEAR, COMPACT, STAGE, 2>;
+    auto kernel = PredictWarpGroupEarlyStopKernel<TIn, TThr, HAS_CAT, COMPACT, STAGE, 2>;
     if (shared > (size_t(48) << 10)) {
       CUDASUCCESS_OR_FATAL(
           cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(shared)));
@@ -900,7 +896,7 @@ static void LaunchEarlyStopKernelStage(const DeviceForestView<TThr>& forest, con
   constexpr size_t kTileStaticSmemBytes = 256;
   const dim3 grid(Blocks(rows.num_row, plan.tile_rows));
   const size_t shared = plan.shared_bytes;
-  auto kernel = PredictTileEarlyStopKernel<TIn, TThr, HAS_CAT, HAS_LINEAR, COMPACT, STAGE, 4>;
+  auto kernel = PredictTileEarlyStopKernel<TIn, TThr, HAS_CAT, COMPACT, STAGE, 4>;
   if (shared + kTileStaticSmemBytes > (size_t(48) << 10)) {
     CUDASUCCESS_OR_FATAL(
         cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(shared)));
@@ -910,66 +906,35 @@ static void LaunchEarlyStopKernelStage(const DeviceForestView<TThr>& forest, con
                                                        conv, out);
 }
 
-template <typename TIn, typename TThr, bool HAS_CAT, bool HAS_LINEAR, bool COMPACT>
+template <typename TIn, typename TThr, bool HAS_CAT, bool COMPACT>
 static void LaunchEarlyStopLayout(const DeviceForestView<TThr>& forest, const DeviceRows<TIn>& rows, int tree_begin,
                                   int num_iteration, int num_tree_per_iteration, const EarlyStopPlan& plan,
                                   const EarlyStopConfig& early_stop, const ScalarOutputConversion& conv, double* out,
                                   cudaStream_t stream) {
   if (plan.stage_rows) {
-    LaunchEarlyStopKernelStage<TIn, TThr, HAS_CAT, HAS_LINEAR, COMPACT, true>(
+    LaunchEarlyStopKernelStage<TIn, TThr, HAS_CAT, COMPACT, true>(
         forest, rows, tree_begin, num_iteration, num_tree_per_iteration, plan, early_stop, conv, out, stream);
   } else {
-    LaunchEarlyStopKernelStage<TIn, TThr, HAS_CAT, HAS_LINEAR, COMPACT, false>(
+    LaunchEarlyStopKernelStage<TIn, TThr, HAS_CAT, COMPACT, false>(
         forest, rows, tree_begin, num_iteration, num_tree_per_iteration, plan, early_stop, conv, out, stream);
   }
 }
 
-template <typename TIn, typename TThr, bool HAS_CAT, bool HAS_LINEAR>
-static void LaunchEarlyStopScalar(const DeviceForestView<TThr>& forest, const DeviceRows<TIn>& rows, int tree_begin,
-                                  int num_iteration, int num_tree_per_iteration, const EarlyStopPlan& plan,
-                                  const EarlyStopConfig& early_stop, const ScalarOutputConversion& conv, double* out,
-                                  cudaStream_t stream) {
-  if constexpr (!HAS_LINEAR) {
-    if (plan.compact && forest.slots != nullptr) {
-      LaunchEarlyStopLayout<TIn, TThr, HAS_CAT, false, true>(
-          forest, rows, tree_begin, num_iteration, num_tree_per_iteration, plan, early_stop, conv, out, stream);
-      return;
-    }
+template <typename TIn, typename TThr, bool HAS_CAT>
+void LaunchPredictEarlyStopByCat(const DeviceForestView<TThr>& forest, const DeviceRows<TIn>& rows, int tree_begin,
+                                 int num_iteration, int num_tree_per_iteration, const EarlyStopPlan& plan,
+                                 const EarlyStopConfig& early_stop, const ScalarOutputConversion& conv, double* out,
+                                 cudaStream_t stream) {
+  if (!forest.has_linear && plan.compact && forest.slots != nullptr) {
+    LaunchEarlyStopLayout<TIn, TThr, HAS_CAT, true>(
+        forest, rows, tree_begin, num_iteration, num_tree_per_iteration, plan, early_stop, conv, out, stream);
+    return;
   }
-  LaunchEarlyStopLayout<TIn, TThr, HAS_CAT, HAS_LINEAR, false>(
+  LaunchEarlyStopLayout<TIn, TThr, HAS_CAT, false>(
       forest, rows, tree_begin, num_iteration, num_tree_per_iteration, plan, early_stop, conv, out, stream);
 }
 
 }  // namespace cuda_predictor_detail
-
-template <typename TIn, typename TThr>
-void LaunchPredictEarlyStopKernel(const DeviceForestView<TThr>& forest, const DeviceRows<TIn>& rows, int tree_begin,
-                                  int num_iteration, int num_tree_per_iteration, const EarlyStopPlan& plan,
-                                  const EarlyStopConfig& early_stop, const ScalarOutputConversion& conv, double* out,
-                                  cudaStream_t stream) {
-  using cuda_predictor_detail::LaunchEarlyStopScalar;
-  if (rows.num_row == 0) {
-    return;
-  }
-  if (forest.has_categorical) {
-    if (forest.has_linear) {
-      LaunchEarlyStopScalar<TIn, TThr, true, true>(forest, rows, tree_begin, num_iteration, num_tree_per_iteration,
-                                                   plan, early_stop, conv, out, stream);
-    } else {
-      LaunchEarlyStopScalar<TIn, TThr, true, false>(forest, rows, tree_begin, num_iteration, num_tree_per_iteration,
-                                                    plan, early_stop, conv, out, stream);
-    }
-  } else {
-    if (forest.has_linear) {
-      LaunchEarlyStopScalar<TIn, TThr, false, true>(forest, rows, tree_begin, num_iteration, num_tree_per_iteration,
-                                                    plan, early_stop, conv, out, stream);
-    } else {
-      LaunchEarlyStopScalar<TIn, TThr, false, false>(forest, rows, tree_begin, num_iteration, num_tree_per_iteration,
-                                                     plan, early_stop, conv, out, stream);
-    }
-  }
-  CUDASUCCESS_OR_FATAL(cudaGetLastError());
-}
 
 }  // namespace Falcata
 

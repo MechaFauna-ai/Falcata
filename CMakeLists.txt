@@ -745,6 +745,7 @@ endif()
 # stranding them at the tail of parallel builds.
 set(
     FLC_SOURCES
+      src/treelearner/serial_tree_learner.cpp
       src/io/dataset.cpp
       src/metric/metric.cpp
       src/treelearner/feature_histogram_numerical.cpp
@@ -799,7 +800,6 @@ set(
       src/treelearner/linear_leaf_solver.cpp
       src/treelearner/linear_tree_learner.cpp
       src/treelearner/piecewise_linear_tree.cpp
-      src/treelearner/serial_tree_learner.cpp
       src/treelearner/tree_learner.cpp
       src/treelearner/voting_parallel_tree_learner.cpp
       src/utils/common.cpp
@@ -834,7 +834,9 @@ set(
       src/boosting/cuda/cuda_predictor_raw_float.cu
       src/boosting/cuda/cuda_predictor_raw_double.cu
       src/boosting/cuda/cuda_predictor_early_stop_float.cu
+      src/boosting/cuda/cuda_predictor_early_stop_float_cat.cu
       src/boosting/cuda/cuda_predictor_early_stop_double.cu
+      src/boosting/cuda/cuda_predictor_early_stop_double_cat.cu
       src/boosting/cuda/cuda_predictor_vector_float.cu
       src/boosting/cuda/cuda_predictor_vector_float_cat.cu
       src/boosting/cuda/cuda_predictor_vector_double.cu
@@ -969,11 +971,13 @@ if(USE_CUDA)
     CONCAT _flc_cuda_mid_re
     "^src/("
     "(treelearner/cuda/(cuda_selective_r3|cuda_device_levels|cuda_single_gpu_tree_learner"
-    "|cuda_gradient_discretizer|cuda_linear_gram_ozaki2)"
-    "|objective/cuda/cuda_regression_objective"
-    "|io/cuda/(cuda_tree|cuda_dense_binner)"
+    "|cuda_gradient_discretizer|cuda_linear_gram_ozaki2|cuda_sparse_oblique"
+    "|cuda_piecewise_linear_tree|cuda_oblivious_tree|cuda_ensemble_trainer)"
+    "|objective/cuda/(cuda_regression_objective|cuda_survival_objective)"
+    "|metric/cuda/cuda_survival_metric"
+    "|io/cuda/(cuda_tree|cuda_dense_binner|cuda_cat_ctr_fit)"
     "|cuda/cuda_algorithms)\\.cu"
-    "|treelearner/cuda/cuda_single_gpu_tree_learner\\.cpp"
+    "|treelearner/cuda/(cuda_single_gpu_tree_learner|cuda_ensemble_trainer)\\.cpp"
     ")$"
   )
   set(_flc_cuda_heavy_cu "")
@@ -1010,6 +1014,9 @@ set(
     src/c_api_fpga.cpp
     src/c_api_oblique.cpp
     src/c_api.cpp
+    src/c_api_ensemble.cpp
+    src/c_api_ensemble_select.cpp
+    src/c_api_compressor.cpp
     src/compressor/auto_compressor.cpp
 )
 # Only build the R part of the library if building for

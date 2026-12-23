@@ -1,0 +1,1069 @@
+/*!
+ * Copyright (c) 2026 Falcata contributors. All rights reserved.
+ * Licensed under the MIT License. See LICENSE file in the project root for license information.
+ */
+#include <Falcata/c_api.h>
+
+#include <Falcata/boosting.h>
+#include <Falcata/config.h>
+#include <Falcata/dataset.h>
+#include <Falcata/utils/common.h>
+#include <Falcata/utils/log.h>
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstring>
+#include <limits>
+#include <memory>
+#include <string>
+#include <utility>
+#include <vector>
+
+#include "boosting/composite_boosting.hpp"
+#include "boosting/ensemble_aggregate.hpp"
+#include "boosting/ensemble_imbalance.hpp"
+#include "boosting/ensemble_selector.hpp"
+#include "boosting/gbdt.h"
+#include "c_api_booster_internal.hpp"
+#include "c_api_internal.hpp"
+#include "io/neural_tabular.hpp"
+#include "io/rff_kernel.hpp"
+
+using Falcata::Booster;
+using Falcata::Config;
+using Falcata::Dataset;
+using Falcata::FLC_APIHandleException;
+using Falcata::Log;
+
+int FLC_FitNonNegativeRidge(
+    const double* X,
+    const double* y,
+    const double* sample_weight,
+    int64_t n_rows,
+    int n_models,
+    double alpha,
+    int fit_intercept,
+    int simplex,
+    int max_iter,
+    double tol,
+    int num_threads,
+    double* out_weights,
+    double* out_intercept) {
+  API_BEGIN();
+  Falcata::FitNonNegativeRidge(
+      X, y, sample_weight, n_rows, n_models, alpha,
+      fit_intercept != 0, simplex != 0, max_iter, tol, num_threads,
+      out_weights, out_intercept);
+  API_END();
+}
+
+int FLC_FitNonNegativeLogistic(
+    const double* X,
+    const double* y,
+    const double* sample_weight,
+    int64_t n_rows,
+    int n_models,
+    double alpha,
+    int fit_intercept,
+    int simplex,
+    int max_iter,
+    double tol,
+    int num_threads,
+    double* out_weights,
+    double* out_intercept) {
+  API_BEGIN();
+  Falcata::FitNonNegativeLogistic(
+      X, y, sample_weight, n_rows, n_models, alpha,
+      fit_intercept != 0, simplex != 0, max_iter, tol, num_threads,
+      out_weights, out_intercept);
+  API_END();
+}
+
+int FLC_FitCaruanaGreedy(
+    const double* X,
+    const double* y,
+    const double* sample_weight,
+    int64_t n_rows,
+    int n_models,
+    int metric_kind,
+    int max_steps,
+    int init_top_k,
+    int num_threads,
+    double* out_weights,
+    double* out_best_loss) {
+  API_BEGIN();
+  Falcata::FitCaruanaGreedy(
+      X, y, sample_weight, n_rows, n_models, metric_kind, max_steps, init_top_k,
+      num_threads, out_weights, out_best_loss);
+  API_END();
+}
+
+int FLC_SelectEnsembleWeightsCV(
+    const double* X,
+    const double* y,
+    const double* sample_weight,
+    const uint8_t* fold_ids,
+    int64_t n_rows,
+    int n_models,
+    int solver_kind,
+    int eval_space,
+    const double* alphas,
+    int num_alphas,
+    int fit_intercept,
+    int max_iter,
+    double tol,
+    int num_threads,
+    double* out_weights,
+    double* out_intercept,
+    double* out_best_alpha,
+    double* out_cv_loss) {
+  API_BEGIN();
+  Falcata::SelectEnsembleWeightsCV(
+      X, y, sample_weight, fold_ids, n_rows, n_models, solver_kind, eval_space,
+      alphas, num_alphas, fit_intercept != 0, max_iter, tol, num_threads,
+      out_weights, out_intercept, out_best_alpha, out_cv_loss);
+  API_END();
+}
+
+int FLC_SelectMulticlassEnsembleWeightsCV(
+    const double* X,
+    const double* y,
+    const double* sample_weight,
+    const uint8_t* fold_ids,
+    int64_t n_rows,
+    int n_models,
+    int n_classes,
+    int simplex,
+    const double* alphas,
+    int num_alphas,
+    int fit_intercept,
+    int max_iter,
+    double tol,
+    int num_threads,
+    double* out_weights,
+    double* out_class_intercepts,
+    double* out_best_alpha,
+    double* out_cv_loss) {
+  API_BEGIN();
+  Falcata::SelectMulticlassEnsembleWeightsCV(
+      X, y, sample_weight, fold_ids, n_rows, n_models, n_classes, simplex != 0,
+      alphas, num_alphas, fit_intercept != 0, max_iter, tol, num_threads,
+      out_weights, out_class_intercepts, out_best_alpha, out_cv_loss);
+  API_END();
+}
+
+int FLC_FitMulticlassTemperatureCV(
+    const double* logits,
+    const double* y,
+    const double* sample_weight,
+    const uint8_t* fold_ids,
+    int64_t n_rows,
+    int n_classes,
+    double min_temperature,
+    double max_temperature,
+    double min_rel_improve,
+    int max_iter,
+    double tol,
+    int num_threads,
+    double* out_temperature,
+    double* out_raw_cv_loss,
+    double* out_cal_cv_loss,
+    int* out_applied) {
+  API_BEGIN();
+  Falcata::FitMulticlassTemperatureCV(
+      logits, y, sample_weight, fold_ids, n_rows, n_classes,
+      min_temperature, max_temperature, min_rel_improve, max_iter, tol, num_threads,
+      out_temperature, out_raw_cv_loss, out_cal_cv_loss, out_applied);
+  API_END();
+}
+
+int FLC_SelectMulticlassEnsembleWeightsCVCalibrated(
+    const double* X,
+    const double* y,
+    const double* sample_weight,
+    const uint8_t* fold_ids,
+    int64_t n_rows,
+    int n_models,
+    int n_classes,
+    int simplex,
+    const double* alphas,
+    int num_alphas,
+    int fit_intercept,
+    int calibrate_temperature,
+    double min_temperature,
+    double max_temperature,
+    double min_rel_improve,
+    int max_iter,
+    double tol,
+    int num_threads,
+    double* out_weights,
+    double* out_class_intercepts,
+    double* out_best_alpha,
+    double* out_cv_loss,
+    double* out_temperature,
+    int* out_temp_applied) {
+  API_BEGIN();
+  Falcata::SelectMulticlassEnsembleWeightsCVCalibrated(
+      X, y, sample_weight, fold_ids, n_rows, n_models, n_classes, simplex != 0,
+      alphas, num_alphas, fit_intercept != 0, calibrate_temperature != 0,
+      min_temperature, max_temperature, min_rel_improve, max_iter, tol, num_threads,
+      out_weights, out_class_intercepts, out_best_alpha, out_cv_loss,
+      out_temperature, out_temp_applied);
+  API_END();
+}
+
+int FLC_RFFKernelFitCV(
+    const float* X,
+    int64_t n_rows,
+    int32_t n_cols,
+    const double* y,
+    const double* sample_weight,
+    const int32_t* fold_ids,
+    int32_t task,
+    int32_t n_rff,
+    uint64_t seed,
+    int32_t n_lambdas,
+    const double* lambdas,
+    int32_t max_iter,
+    int32_t num_threads,
+    double* out_mu,
+    double* out_inv_sd,
+    double* out_W,
+    double* out_b,
+    double* out_weights,
+    double* out_oof,
+    double* out_best_lambda,
+    double* out_cv_loss) {
+  API_BEGIN();
+  Falcata::RFFKernelFitCV(
+      X, n_rows, n_cols, y, sample_weight, fold_ids, task, n_rff, seed,
+      n_lambdas, lambdas, max_iter, num_threads,
+      out_mu, out_inv_sd, out_W, out_b, out_weights, out_oof,
+      out_best_lambda, out_cv_loss);
+  API_END();
+}
+
+int FLC_RFFKernelPredict(
+    const float* X,
+    int64_t n_rows,
+    int32_t n_cols,
+    int32_t n_rff,
+    const double* mu,
+    const double* inv_sd,
+    const double* W,
+    const double* b,
+    const double* weights,
+    int32_t num_threads,
+    double* out_preds) {
+  API_BEGIN();
+  Falcata::RFFKernelPredict(
+      X, n_rows, n_cols, n_rff, mu, inv_sd, W, b, weights, num_threads, out_preds);
+  API_END();
+}
+
+int FLC_RFFKernelFitCVMulticlass(
+    const float* X,
+    int64_t n_rows,
+    int32_t n_cols,
+    const double* y,
+    const double* sample_weight,
+    const int32_t* fold_ids,
+    int32_t num_classes,
+    int32_t n_rff,
+    uint64_t seed,
+    int32_t n_lambdas,
+    const double* lambdas,
+    int32_t max_iter,
+    int32_t num_threads,
+    double* out_mu,
+    double* out_inv_sd,
+    double* out_W,
+    double* out_b,
+    double* out_weights,
+    double* out_oof,
+    double* out_best_lambda,
+    double* out_cv_loss) {
+  API_BEGIN();
+  Falcata::RFFKernelFitCVMulticlass(
+      X, n_rows, n_cols, y, sample_weight, fold_ids, num_classes, n_rff, seed,
+      n_lambdas, lambdas, max_iter, num_threads,
+      out_mu, out_inv_sd, out_W, out_b, out_weights, out_oof,
+      out_best_lambda, out_cv_loss);
+  API_END();
+}
+
+int FLC_RFFKernelPredictMulticlass(
+    const float* X,
+    int64_t n_rows,
+    int32_t n_cols,
+    int32_t num_classes,
+    int32_t n_rff,
+    const double* mu,
+    const double* inv_sd,
+    const double* W,
+    const double* b,
+    const double* weights,
+    int32_t num_threads,
+    double* out_preds) {
+  API_BEGIN();
+  Falcata::RFFKernelPredictMulticlass(
+      X, n_rows, n_cols, num_classes, n_rff, mu, inv_sd, W, b, weights, num_threads, out_preds);
+  API_END();
+}
+
+int FLC_NeuralTabularFitCVEx(
+    const float* X_num,
+    int64_t n_rows,
+    int32_t n_num,
+    const int32_t* X_cat,
+    int32_t n_cat,
+    const double* y,
+    const int32_t* fold_ids,
+    int32_t task,
+    int32_t num_classes,
+    int32_t k_members,
+    int32_t hidden_dim,
+    int32_t max_epochs,
+    int32_t patience,
+    float learning_rate,
+    float weight_decay,
+    float dropout,
+    uint64_t seed,
+    int32_t use_cuda,
+    int32_t num_threads,
+    double time_limit_sec,
+    double* out_oof,
+    double* out_cv_loss,
+    NeuralTabularHandle* out_handle,
+    int* out_time_limit_reached) {
+  API_BEGIN();
+  CHECK_NOTNULL(out_handle);
+  *out_handle = nullptr;
+  Falcata::NeuralTabularTrainConfig cfg;
+  cfg.task = task;
+  cfg.num_classes = num_classes;
+  cfg.k_members = k_members;
+  cfg.hidden_dim = hidden_dim;
+  cfg.max_epochs = max_epochs;
+  cfg.patience = patience;
+  cfg.learning_rate = learning_rate;
+  cfg.weight_decay = weight_decay;
+  cfg.dropout = dropout;
+  cfg.seed = seed;
+  cfg.use_cuda = use_cuda;
+  cfg.num_threads = num_threads;
+  cfg.time_limit_sec = time_limit_sec;
+  std::unique_ptr<Falcata::NeuralTabularModelData> model;
+  bool tl_reached = false;
+  Falcata::FitNeuralTabularCV(
+      X_num, n_rows, n_num, X_cat, n_cat, y, fold_ids, cfg, out_oof, out_cv_loss, &model, &tl_reached);
+  *out_handle = reinterpret_cast<NeuralTabularHandle>(model.release());
+  if (out_time_limit_reached != nullptr) *out_time_limit_reached = tl_reached ? 1 : 0;
+  API_END();
+}
+
+int FLC_NeuralTabularFitCV(
+    const float* X_num,
+    int64_t n_rows,
+    int32_t n_num,
+    const int32_t* X_cat,
+    int32_t n_cat,
+    const double* y,
+    const int32_t* fold_ids,
+    int32_t task,
+    int32_t num_classes,
+    int32_t k_members,
+    int32_t hidden_dim,
+    int32_t max_epochs,
+    int32_t patience,
+    float learning_rate,
+    float weight_decay,
+    float dropout,
+    uint64_t seed,
+    int32_t use_cuda,
+    int32_t num_threads,
+    double* out_oof,
+    double* out_cv_loss,
+    NeuralTabularHandle* out_handle) {
+  return FLC_NeuralTabularFitCVEx(
+      X_num, n_rows, n_num, X_cat, n_cat, y, fold_ids, task, num_classes, k_members,
+      hidden_dim, max_epochs, patience, learning_rate, weight_decay, dropout, seed,
+      use_cuda, num_threads, 0.0, out_oof, out_cv_loss, out_handle, nullptr);
+}
+
+int FLC_NeuralTabularPredict(
+    NeuralTabularHandle handle,
+    const float* X_num,
+    int64_t n_rows,
+    int32_t n_num,
+    const int32_t* X_cat,
+    int32_t n_cat,
+    int32_t use_cuda,
+    int32_t num_threads,
+    double* out_preds) {
+  API_BEGIN();
+  CHECK_NOTNULL(handle);
+  const auto* model = reinterpret_cast<const Falcata::NeuralTabularModelData*>(handle);
+  Falcata::PredictNeuralTabular(*model, X_num, n_rows, n_num, X_cat, n_cat, use_cuda, num_threads, -1, out_preds);
+  API_END();
+}
+
+int FLC_NeuralTabularPredictEx(
+    NeuralTabularHandle handle,
+    const float* X_num,
+    int64_t n_rows,
+    int32_t n_num,
+    const int32_t* X_cat,
+    int32_t n_cat,
+    int32_t use_cuda,
+    int32_t num_threads,
+    int64_t out_preds_len,
+    double* out_preds) {
+  API_BEGIN();
+  CHECK_NOTNULL(handle);
+  if (out_preds_len < 0) {
+    Falcata::Log::Fatal("FLC_NeuralTabularPredictEx: out_preds_len must be >= 0");
+  }
+  const auto* model = reinterpret_cast<const Falcata::NeuralTabularModelData*>(handle);
+  Falcata::PredictNeuralTabular(
+      *model, X_num, n_rows, n_num, X_cat, n_cat, use_cuda, num_threads, out_preds_len, out_preds);
+  API_END();
+}
+
+int FLC_NeuralTabularGetInfo(
+    NeuralTabularHandle handle,
+    int32_t* out_task,
+    int32_t* out_num_classes,
+    int32_t* out_n_num,
+    int32_t* out_n_cat,
+    int32_t* out_k_members,
+    int32_t* out_hidden_dim,
+    int32_t* out_n_folds,
+    double* out_cv_loss) {
+  API_BEGIN();
+  CHECK_NOTNULL(handle);
+  const auto* model = reinterpret_cast<const Falcata::NeuralTabularModelData*>(handle);
+  model->Validate();
+  if (out_task != nullptr) *out_task = model->task;
+  if (out_num_classes != nullptr) *out_num_classes = model->num_classes;
+  if (out_n_num != nullptr) *out_n_num = model->n_num;
+  if (out_n_cat != nullptr) *out_n_cat = model->n_cat;
+  if (out_k_members != nullptr) *out_k_members = model->k_members;
+  if (out_hidden_dim != nullptr) *out_hidden_dim = model->hidden_dim;
+  if (out_n_folds != nullptr) *out_n_folds = static_cast<int32_t>(model->folds.size());
+  if (out_cv_loss != nullptr) *out_cv_loss = model->cv_loss;
+  API_END();
+}
+
+int FLC_NeuralTabularToBytes(
+    NeuralTabularHandle handle,
+    int64_t buffer_len,
+    int64_t* out_len,
+    uint8_t* out_buf) {
+  API_BEGIN();
+  CHECK_NOTNULL(handle);
+  CHECK_NOTNULL(out_len);
+  const auto* model = reinterpret_cast<const Falcata::NeuralTabularModelData*>(handle);
+  const std::vector<uint8_t> bytes = model->ToBytes();
+  const int64_t req = static_cast<int64_t>(bytes.size());
+  *out_len = req;
+  if (out_buf != nullptr) {
+    if (buffer_len < req) {
+      Falcata::Log::Fatal("FLC_NeuralTabularToBytes: buffer_len (%" PRId64 ") is smaller than required size (%" PRId64 ")",
+                          buffer_len, req);
+    }
+    if (req > 0) {
+      std::memcpy(out_buf, bytes.data(), static_cast<size_t>(req));
+    }
+  }
+  API_END();
+}
+
+int FLC_NeuralTabularFromBytes(
+    const uint8_t* data,
+    int64_t len,
+    NeuralTabularHandle* out_handle) {
+  API_BEGIN();
+  CHECK_NOTNULL(out_handle);
+  *out_handle = nullptr;
+  auto model = Falcata::NeuralTabularModelData::FromBytes(data, len);
+  *out_handle = reinterpret_cast<NeuralTabularHandle>(model.release());
+  API_END();
+}
+
+int FLC_NeuralTabularFree(NeuralTabularHandle handle) {
+  API_BEGIN();
+  delete reinterpret_cast<Falcata::NeuralTabularModelData*>(handle);
+  API_END();
+}
+
+int FLC_EnsembleSelectDiverseTopK(
+    int n_families,
+    const double* oof_losses,
+    const int32_t* archetype_ids,
+    int top_k,
+    int min_per_archetype,
+    int32_t* out_selected_indices,
+    int* out_num_selected) {
+  API_BEGIN();
+  Falcata::SelectDiverseTopKFamilies(
+      n_families, oof_losses, archetype_ids, top_k, min_per_archetype,
+      out_selected_indices, out_num_selected);
+  API_END();
+}
+
+int FLC_EnsembleScoreStage1OOF(
+    const double* oof,
+    const double* y,
+    const double* sample_weight,
+    int64_t n_rows,
+    int n_models,
+    int n_classes,
+    int metric_kind,
+    double sigmoid,
+    int num_threads,
+    double* out_losses) {
+  API_BEGIN();
+  Falcata::ScoreStage1OOF(
+      oof, y, sample_weight, n_rows, n_models, n_classes,
+      metric_kind, sigmoid, num_threads, out_losses);
+  API_END();
+}
+
+int FLC_OptimizeBinaryThreshold(
+    const double* scores,
+    const double* y,
+    const double* sample_weight,
+    int64_t n_rows,
+    int metric_kind,
+    double beta,
+    double* out_threshold,
+    double* out_best_score,
+    double* out_precision,
+    double* out_recall) {
+  API_BEGIN();
+  Falcata::OptimizeBinaryThreshold(
+      scores, y, sample_weight, n_rows, metric_kind, beta,
+      out_threshold, out_best_score, out_precision, out_recall);
+  API_END();
+}
+
+int FLC_EnsembleSelectAndMerge(
+    const double* oof_raw,
+    const double* y,
+    const double* sample_weight,
+    const uint8_t* fold_ids,
+    int64_t n_rows,
+    int n_families,
+    int is_binary,
+    double sigmoid,
+    int method_kind,
+    const double* alphas,
+    int num_alphas,
+    int top_k,
+    int caruana_steps,
+    int fit_intercept,
+    int threshold_metric,
+    double threshold_beta,
+    const BoosterHandle* member_handles,
+    const int* member_family_ids,
+    const int* member_num_iterations,
+    int num_members,
+    int num_threads,
+    double* out_weights,
+    double* out_intercept,
+    double* out_best_alpha,
+    double* out_oof_loss,
+    int* out_pred_space,
+    double* out_threshold_stats,
+    BoosterHandle* out_merged_booster) {
+  API_BEGIN();
+  CHECK_NOTNULL(oof_raw);
+  CHECK_NOTNULL(y);
+  CHECK_NOTNULL(out_weights);
+  if (n_rows <= 0 || n_families <= 0) {
+    Log::Fatal("FLC_EnsembleSelectAndMerge: n_rows (%" PRId64 ") and n_families (%d) must be > 0",
+               n_rows, n_families);
+  }
+  if (method_kind < 0 || method_kind > 15) {
+    Log::Fatal("FLC_EnsembleSelectAndMerge: invalid method_kind %d (expected 0..15)", method_kind);
+  }
+  const bool bin = (is_binary != 0);
+  if (!bin && (method_kind == 2 || method_kind == 5 || method_kind == 6 || method_kind >= 9)) {
+    Log::Fatal("FLC_EnsembleSelectAndMerge: method_kind %d requires is_binary != 0", method_kind);
+  }
+  const double sig_scale = (bin && std::isfinite(sigmoid) && sigmoid > 0.0) ? sigmoid : 1.0;
+  const size_t M = static_cast<size_t>(n_families);
+  const size_t N = static_cast<size_t>(n_rows);
+  const int nthreads = Falcata::detail::EffectiveSelectorThreads(num_threads);
+  // Validate finite OOF/labels and finite non-negative sample weights across ALL selector methods.
+  Falcata::detail::ValidateSelectorInputs(oof_raw, y, sample_weight, n_rows, M, nthreads, "FLC_EnsembleSelectAndMerge");
+
+  // Scale raw OOF margins by sigmoid if sigmoid != 1.0 (zero-copy when sig_scale == 1.0).
+  std::vector<double> scaled_buf;
+  const double* X_raw = oof_raw;
+  if (bin && sig_scale != 1.0) {
+    scaled_buf.resize(N * M);
+    const int sc_threads = (n_rows >= 4096) ? nthreads : 1;
+    #pragma omp parallel for num_threads(sc_threads) schedule(static)
+    for (int64_t idx = 0; idx < static_cast<int64_t>(N * M); ++idx) {
+      scaled_buf[static_cast<size_t>(idx)] = oof_raw[idx] * sig_scale;
+    }
+    X_raw = scaled_buf.data();
+  }
+
+  std::vector<double> w(M, 0.0);
+  double intercept = 0.0;
+  double best_alpha = std::numeric_limits<double>::quiet_NaN();
+  int pred_space = 0;  // 0 = raw, 1 = prob
+
+  // Native regression OOF extrapolation guard: for learned/ranked selectors (!bin && method_kind != 1 "mean"),
+  // exclude any candidate family whose OOF predictions explode beyond [y_min - 1.5*span, y_max + 1.5*span]
+  // (e.g. an unstable linear_tree or log1p family) whenever at least one well-behaved family remains.
+  std::vector<size_t> active_cols;
+  std::vector<double> X_active_buf;
+  const double* X_sel = X_raw;
+  int n_sel = n_families;
+  if (!bin && M >= 2 && method_kind != 1) {
+    bool has_pos_w = false;
+    double y_min = 0.0, y_max = 0.0;
+    for (int64_t i = 0; i < n_rows; ++i) {
+      if (sample_weight != nullptr && sample_weight[i] <= 0.0) continue;
+      if (!has_pos_w) {
+        y_min = y_max = y[i];
+        has_pos_w = true;
+      } else {
+        if (y[i] < y_min) y_min = y[i];
+        if (y[i] > y_max) y_max = y[i];
+      }
+    }
+    const double y_span = has_pos_w ? (y_max - y_min) : 0.0;
+    if (y_span > 0.0) {
+      const double safe_lo = y_min - 1.5 * y_span;
+      const double safe_hi = y_max + 1.5 * y_span;
+      std::vector<uint8_t> is_safe(M, 1);
+      for (int64_t i = 0; i < n_rows; ++i) {
+        if (sample_weight != nullptr && sample_weight[i] <= 0.0) continue;
+        const double* row = X_raw + static_cast<size_t>(i) * M;
+        for (size_t j = 0; j < M; ++j) {
+          if (is_safe[j] && (row[j] < safe_lo || row[j] > safe_hi)) {
+            is_safe[j] = 0;
+          }
+        }
+      }
+      for (size_t j = 0; j < M; ++j) {
+        if (is_safe[j]) active_cols.push_back(j);
+      }
+      if (!active_cols.empty() && active_cols.size() < M) {
+        const size_t M_s = active_cols.size();
+        X_active_buf.resize(N * M_s);
+        const int cp_threads = (n_rows >= 4096) ? nthreads : 1;
+        #pragma omp parallel for num_threads(cp_threads) schedule(static)
+        for (int64_t i = 0; i < n_rows; ++i) {
+          const double* src = X_raw + static_cast<size_t>(i) * M;
+          double* dst = X_active_buf.data() + static_cast<size_t>(i) * M_s;
+          for (size_t k = 0; k < M_s; ++k) {
+            dst[k] = src[active_cols[k]];
+          }
+        }
+        X_sel = X_active_buf.data();
+        n_sel = static_cast<int>(M_s);
+      } else {
+        active_cols.clear();
+      }
+    }
+  }
+  const size_t Ms = static_cast<size_t>(n_sel);
+  std::vector<double> w_sel(Ms, 0.0);
+
+  const auto compute_single_losses = [&]() -> std::vector<double> {
+    std::vector<double> losses(Ms, 0.0);
+    const int c_threads = std::min<int>(nthreads, n_sel);
+    #pragma omp parallel for num_threads(c_threads) schedule(static)
+    for (int j = 0; j < n_sel; ++j) {
+      double sum_l = 0.0, sum_w = 0.0;
+      for (int64_t i = 0; i < n_rows; ++i) {
+        const double wi = (sample_weight != nullptr) ? sample_weight[i] : 1.0;
+        const double s = X_sel[static_cast<size_t>(i) * Ms + static_cast<size_t>(j)];
+        if (bin) {
+          const double yi = (y[i] > 0.0) ? 1.0 : 0.0;
+          const double sp = (s > 0.0) ? (s + std::log1p(std::exp(-s))) : std::log1p(std::exp(s));
+          sum_l += wi * (sp - yi * s);
+        } else {
+          const double diff = s - y[i];
+          sum_l += wi * diff * diff;
+        }
+        sum_w += wi;
+      }
+      const double mean_l = (sum_w > 0.0) ? (sum_l / sum_w) : 0.0;
+      losses[static_cast<size_t>(j)] = bin ? mean_l : std::sqrt(std::max(0.0, mean_l));
+    }
+    return losses;
+  };
+
+  static const double kDefaultRidgeAlphas[] = {0.0, 1e-4, 1e-3, 1e-2, 1e-1, 1.0, 10.0, 100.0};
+  static const double kDefaultLogisticAlphas[] = {0.0, 1e-5, 1e-4, 1e-3, 1e-2, 1e-1, 1.0};
+
+  if (method_kind == 0) {
+    // best
+    const auto sl = compute_single_losses();
+    const size_t best_j = static_cast<size_t>(std::min_element(sl.begin(), sl.end()) - sl.begin());
+    w_sel[best_j] = 1.0;
+  } else if (method_kind == 1) {
+    // mean
+    std::fill(w_sel.begin(), w_sel.end(), 1.0 / static_cast<double>(Ms));
+  } else if (method_kind == 2) {
+    // prob_mean
+    std::fill(w_sel.begin(), w_sel.end(), 1.0 / static_cast<double>(Ms));
+    pred_space = 1;
+  } else if (method_kind == 3) {
+    // top_k
+    const auto sl = compute_single_losses();
+    const int k_use = std::max(1, std::min(top_k > 0 ? top_k : 5, n_sel));
+    std::vector<size_t> order(Ms);
+    std::iota(order.begin(), order.end(), 0);
+    std::stable_sort(order.begin(), order.end(), [&sl](size_t a, size_t b) { return sl[a] < sl[b]; });
+    for (int t = 0; t < k_use; ++t) {
+      w_sel[order[static_cast<size_t>(t)]] = 1.0 / static_cast<double>(k_use);
+    }
+  } else if (method_kind >= 4 && method_kind <= 6) {
+    // caruana / caruana_auc / caruana_pr_auc
+    int c_metric = 0;
+    if (method_kind == 5) {
+      c_metric = 2;
+    } else if (method_kind == 6) {
+      c_metric = 3;
+    } else {
+      c_metric = bin ? 1 : 0;
+    }
+    double best_c = 0.0;
+    Falcata::FitCaruanaGreedy(X_sel, y, sample_weight, n_rows, n_sel, c_metric,
+                              caruana_steps > 0 ? caruana_steps : 50, /*init_top_k=*/0,
+                              num_threads, w_sel.data(), &best_c);
+  } else if (method_kind == 7 || method_kind == 8) {
+    // nn_ridge / nn_ridge_simplex
+    const bool simplex = (method_kind == 8);
+    const double* a_ptr = (alphas != nullptr && num_alphas > 0) ? alphas : kDefaultRidgeAlphas;
+    const int a_cnt = (alphas != nullptr && num_alphas > 0) ? num_alphas : 8;
+    const bool use_intercept = (fit_intercept != 0) && !(bin && simplex);
+    std::vector<double> X_prob, y_bin;
+    const double* X_fit = X_sel;
+    const double* y_fit = y;
+    int eval_space = 0;
+    if (bin) {
+      pred_space = 1;
+      eval_space = 1;
+      X_prob.resize(N * Ms);
+      y_bin.resize(N);
+      const int p_threads = (n_rows >= 4096) ? nthreads : 1;
+      #pragma omp parallel for num_threads(p_threads) schedule(static)
+      for (int64_t i = 0; i < n_rows; ++i) {
+        y_bin[static_cast<size_t>(i)] = (y[i] > 0.0) ? 1.0 : 0.0;
+        const double* src = X_sel + static_cast<size_t>(i) * Ms;
+        double* dst = X_prob.data() + static_cast<size_t>(i) * Ms;
+        for (size_t j = 0; j < Ms; ++j) {
+          const double z = src[j];
+          dst[j] = (z >= 0.0) ? (1.0 / (1.0 + std::exp(-z))) : (std::exp(z) / (1.0 + std::exp(z)));
+        }
+      }
+      X_fit = X_prob.data();
+      y_fit = y_bin.data();
+    }
+    double cv_loss = 0.0;
+    Falcata::SelectEnsembleWeightsCV(
+        X_fit, y_fit, sample_weight, fold_ids, n_rows, n_sel,
+        simplex ? 1 : 0, eval_space, a_ptr, a_cnt, use_intercept,
+        /*max_iter=*/2000, /*tol=*/1e-10, num_threads,
+        w_sel.data(), &intercept, &best_alpha, &cv_loss);
+  } else if (method_kind == 9 || method_kind == 10) {
+    // nn_logistic (9) / nn_logistic_simplex (10)
+    const bool simplex = (method_kind == 10);
+    const double* a_ptr = (alphas != nullptr && num_alphas > 0) ? alphas : kDefaultLogisticAlphas;
+    const int a_cnt = (alphas != nullptr && num_alphas > 0) ? num_alphas : 7;
+    double cv_loss = 0.0;
+    Falcata::SelectEnsembleWeightsCV(
+        X_sel, y, sample_weight, fold_ids, n_rows, n_sel,
+        simplex ? 3 : 2, /*eval_space=*/2, a_ptr, a_cnt, fit_intercept != 0,
+        /*max_iter=*/500, /*tol=*/1e-8, num_threads,
+        w_sel.data(), &intercept, &best_alpha, &cv_loss);
+  } else if (method_kind == 11 || method_kind == 12) {
+    // caruana_pr_auc_calibrated (11) / caruana_auc_calibrated (12):
+    // Caruana greedy ranking optimization + monotonic 2-D Platt calibration folded directly into (w, intercept),
+    // preserving exact PR-AUC / ROC-AUC of caruana_pr_auc / caruana_auc while calibrating LogLoss.
+    const int c_metric = (method_kind == 11) ? 3 : 2;
+    const bool align_bias = (fit_intercept != 0);
+    double best_c = 0.0;
+    Falcata::FitCaruanaGreedy(X_sel, y, sample_weight, n_rows, n_sel, c_metric,
+                              caruana_steps > 0 ? caruana_steps : 50, /*init_top_k=*/0,
+                              num_threads, w_sel.data(), &best_c);
+    std::vector<double> z_raw(N, 0.0);
+    const int p_threads = (n_rows >= 4096) ? nthreads : 1;
+    #pragma omp parallel for num_threads(p_threads) schedule(static)
+    for (int64_t i = 0; i < n_rows; ++i) {
+      const double* row = X_sel + static_cast<size_t>(i) * Ms;
+      double acc = 0.0;
+      for (size_t j = 0; j < Ms; ++j) {
+        if (w_sel[j] != 0.0) acc += row[j] * w_sel[j];
+      }
+      z_raw[static_cast<size_t>(i)] = acc;
+    }
+    double platt_scale = 1.0, platt_bias = 0.0;
+    Falcata::detail::FitPlattCalibration(z_raw.data(), y, sample_weight, n_rows, num_threads,
+                                         &platt_scale, &platt_bias, align_bias);
+    for (size_t j = 0; j < Ms; ++j) {
+      w_sel[j] *= platt_scale;
+    }
+    intercept = align_bias ? platt_bias : 0.0;
+  } else {
+    // pr_auc_blend (13) / auc_blend (14) / roc_auc_optimal (15): leak-free nested-CV + fold-bagged
+    // binary ranking blend compiled into one flat calibrated Booster.
+    const int blend_mode = method_kind - 13;  // 0=pr_auc_blend, 1=auc_blend, 2=roc_auc_optimal
+    const double* a_ptr = (alphas != nullptr && num_alphas > 0) ? alphas : kDefaultLogisticAlphas;
+    const int a_cnt = (alphas != nullptr && num_alphas > 0) ? num_alphas : 7;
+    Falcata::SelectBinaryRankBlendCV(
+        X_sel, y, sample_weight, fold_ids, n_rows, n_sel, blend_mode,
+        a_ptr, a_cnt, caruana_steps, fit_intercept != 0, num_threads,
+        w_sel.data(), &intercept, &best_alpha);
+  }
+
+  // Scatter active-family weights back into full [0..M) vector (extrapolating families stay strictly 0.0).
+  if (active_cols.empty()) {
+    w = std::move(w_sel);
+  } else {
+    for (size_t k = 0; k < active_cols.size(); ++k) {
+      w[active_cols[k]] = w_sel[k];
+    }
+  }
+
+  // Compute combined OOF predictions ONCE in parallel for both OOF loss and optional threshold optimization.
+  std::vector<double> oof_comb(N, 0.0);
+  std::vector<double> oof_probs;
+  const bool need_probs = bin && (threshold_metric >= 0 && out_threshold_stats != nullptr);
+  if (need_probs) {
+    oof_probs.resize(N, 0.0);
+  }
+  double sum_loss = 0.0;
+  double sum_w_eval = 0.0;
+  {
+    const int e_threads = (n_rows >= 4096) ? nthreads : 1;
+    std::vector<double> tl(static_cast<size_t>(e_threads), 0.0);
+    std::vector<double> tw(static_cast<size_t>(e_threads), 0.0);
+    #pragma omp parallel num_threads(e_threads)
+    {
+      const int tid = omp_get_thread_num();
+      double ll = 0.0, lw = 0.0;
+      #pragma omp for schedule(static)
+      for (int64_t i = 0; i < n_rows; ++i) {
+        const double* row = X_raw + static_cast<size_t>(i) * M;
+        double acc = intercept;
+        if (pred_space == 1) {
+          for (size_t j = 0; j < M; ++j) {
+            if (w[j] == 0.0) continue;
+            const double z = row[j];
+            const double pj = (z >= 0.0) ? (1.0 / (1.0 + std::exp(-z))) : (std::exp(z) / (1.0 + std::exp(z)));
+            acc += pj * w[j];
+          }
+          const double p = std::min(1.0 - 1e-15, std::max(1e-15, acc));
+          oof_comb[static_cast<size_t>(i)] = p;
+          if (need_probs) oof_probs[static_cast<size_t>(i)] = p;
+          const double wi = (sample_weight != nullptr) ? sample_weight[i] : 1.0;
+          const double yi = (y[i] > 0.0) ? 1.0 : 0.0;
+          ll += wi * (-(yi * std::log(p) + (1.0 - yi) * std::log(1.0 - p)));
+          lw += wi;
+        } else {
+          for (size_t j = 0; j < M; ++j) {
+            if (w[j] != 0.0) acc += row[j] * w[j];
+          }
+          oof_comb[static_cast<size_t>(i)] = acc;
+          const double wi = (sample_weight != nullptr) ? sample_weight[i] : 1.0;
+          if (bin) {
+            const double yi = (y[i] > 0.0) ? 1.0 : 0.0;
+            const double sp = (acc >= 0.0) ? (acc + std::log1p(std::exp(-acc))) : std::log1p(std::exp(acc));
+            ll += wi * (sp - yi * acc);
+            if (need_probs) {
+              oof_probs[static_cast<size_t>(i)] =
+                  (acc >= 0.0) ? (1.0 / (1.0 + std::exp(-acc))) : (std::exp(acc) / (1.0 + std::exp(acc)));
+            }
+          } else {
+            const double diff = acc - y[i];
+            ll += wi * diff * diff;
+          }
+          lw += wi;
+        }
+      }
+      tl[static_cast<size_t>(tid)] = ll;
+      tw[static_cast<size_t>(tid)] = lw;
+    }
+    for (int t = 0; t < e_threads; ++t) {
+      sum_loss += tl[static_cast<size_t>(t)];
+      sum_w_eval += tw[static_cast<size_t>(t)];
+    }
+  }
+  const double mean_oof = (sum_w_eval > 0.0) ? (sum_loss / sum_w_eval) : 0.0;
+  const double oof_metric = bin ? mean_oof : std::sqrt(std::max(0.0, mean_oof));
+
+  if (need_probs) {
+    Falcata::OptimizeBinaryThreshold(
+        oof_probs.data(), y, sample_weight, n_rows, threshold_metric, threshold_beta,
+        out_threshold_stats + 0, out_threshold_stats + 1, out_threshold_stats + 2, out_threshold_stats + 3);
+  }
+
+  // Optional single-launch pruned Booster compilation (raw additive space only).
+  if (out_merged_booster != nullptr) {
+    *out_merged_booster = nullptr;
+    if (pred_space == 0 && num_members > 0) {
+      if (member_handles == nullptr || member_family_ids == nullptr) {
+        Log::Fatal("FLC_EnsembleSelectAndMerge: member_handles and member_family_ids must be non-NULL when "
+                   "num_members (%d) > 0 and out_merged_booster is requested.", num_members);
+      }
+      std::vector<int> fam_counts(M, 0);
+      for (int m = 0; m < num_members; ++m) {
+        const int fid = member_family_ids[m];
+        if (fid < 0 || fid >= n_families) {
+          Log::Fatal("FLC_EnsembleSelectAndMerge: member_family_ids[%d]=%d out of range [0, %d)",
+                     m, fid, n_families);
+        }
+        ++fam_counts[static_cast<size_t>(fid)];
+      }
+      std::vector<const Falcata::GBDT*> kept_gbdts;
+      std::vector<double> kept_weights;
+      std::vector<int> kept_niters;
+      kept_gbdts.reserve(static_cast<size_t>(num_members));
+      kept_weights.reserve(static_cast<size_t>(num_members));
+      if (member_num_iterations != nullptr) {
+        kept_niters.reserve(static_cast<size_t>(num_members));
+      }
+      for (int m = 0; m < num_members; ++m) {
+        const int fid = member_family_ids[m];
+        const double wf = w[static_cast<size_t>(fid)];
+        if (wf == 0.0) continue;
+        CHECK_NOTNULL(member_handles[m]);
+        const Booster* b = reinterpret_cast<const Booster*>(member_handles[m]);
+        const Falcata::GBDT* g = dynamic_cast<const Falcata::GBDT*>(b->GetBoosting());
+        CHECK_NOTNULL(g);
+        kept_gbdts.push_back(g);
+        kept_weights.push_back(wf / static_cast<double>(fam_counts[static_cast<size_t>(fid)]));
+        if (member_num_iterations != nullptr) {
+          kept_niters.push_back(member_num_iterations[m]);
+        }
+      }
+      const double folded_intercept = (bin && sig_scale != 1.0) ? (intercept / sig_scale) : intercept;
+      if (kept_gbdts.empty()) {
+        // Intercept-only constant Booster using first member as schema template.
+        CHECK_NOTNULL(member_handles[0]);
+        const Booster* b0 = reinterpret_cast<const Booster*>(member_handles[0]);
+        const Falcata::GBDT* g0 = dynamic_cast<const Falcata::GBDT*>(b0->GetBoosting());
+        CHECK_NOTNULL(g0);
+        kept_gbdts.push_back(g0);
+        kept_weights.push_back(0.0);
+        kept_niters.clear();
+      }
+      std::unique_ptr<Falcata::GBDT> merged =
+          Falcata::GBDT::BuildMergedEnsemble(kept_gbdts, kept_weights, /*strided_members=*/false, kept_niters,
+                                             folded_intercept);
+      auto out = std::unique_ptr<Booster>(new Booster(std::move(merged)));
+      *out_merged_booster = out.release();
+    }
+  }
+
+  for (size_t j = 0; j < M; ++j) {
+    out_weights[j] = w[j];
+  }
+  if (out_intercept != nullptr) *out_intercept = intercept;
+  if (out_best_alpha != nullptr) *out_best_alpha = best_alpha;
+  if (out_oof_loss != nullptr) *out_oof_loss = oof_metric;
+  if (out_pred_space != nullptr) *out_pred_space = pred_space;
+  API_END();
+}
+
+int FLC_BoosterCreateCompositeAdditive(BoosterHandle primary_handle,
+                                       BoosterHandle secondary_handle,
+                                       int has_clip_bounds,
+                                       double clip_lo,
+                                       double clip_hi,
+                                       double fallback_intercept,
+                                       const char* objective_str,
+                                       BoosterHandle* out_handle) {
+  API_BEGIN();
+  CHECK_NOTNULL(secondary_handle);
+  CHECK_NOTNULL(out_handle);
+  *out_handle = nullptr;
+  std::unique_ptr<Falcata::Booster> primary_snap;
+  const Falcata::GBDT* primary_gbdt = nullptr;
+  if (primary_handle != nullptr) {
+    const auto* pb = reinterpret_cast<const Falcata::Booster*>(primary_handle);
+    primary_snap = pb->Clone(0, -1);
+    primary_gbdt = dynamic_cast<const Falcata::GBDT*>(primary_snap->GetBoosting());
+    if (primary_gbdt == nullptr) {
+      Log::Fatal("FLC_BoosterCreateCompositeAdditive: primary_handle must wrap a GBDT Booster");
+    }
+  }
+  const auto* sb = reinterpret_cast<const Falcata::Booster*>(secondary_handle);
+  std::unique_ptr<Falcata::Booster> secondary_snap = sb->Clone(0, -1);
+  const Falcata::GBDT* secondary_gbdt = dynamic_cast<const Falcata::GBDT*>(secondary_snap->GetBoosting());
+  if (secondary_gbdt == nullptr) {
+    Log::Fatal("FLC_BoosterCreateCompositeAdditive: secondary_handle must wrap a GBDT Booster");
+  }
+  const std::string obj = (objective_str != nullptr) ? std::string(objective_str) : std::string();
+  std::unique_ptr<Falcata::CompositeBoosting> comp = Falcata::CompositeBoosting::CreateAdditive(
+      primary_gbdt, secondary_gbdt, has_clip_bounds != 0, clip_lo, clip_hi, fallback_intercept, obj);
+  auto out = std::unique_ptr<Falcata::Booster>(new Falcata::Booster(std::move(comp)));
+  *out_handle = out.release();
+  API_END();
+}
+
+int FLC_BoosterCreateCompositeL2Stack(BoosterHandle l1_strided_handle,
+                                      BoosterHandle l2_residual_handle,
+                                      const double* weights,
+                                      int num_weights,
+                                      double intercept,
+                                      double sig_scale,
+                                      const int32_t* top_col_indices,
+                                      int num_top_cols,
+                                      const char* objective_str,
+                                      BoosterHandle* out_handle) {
+  API_BEGIN();
+  CHECK_NOTNULL(l1_strided_handle);
+  CHECK_NOTNULL(l2_residual_handle);
+  CHECK_NOTNULL(out_handle);
+  *out_handle = nullptr;
+  if (num_weights <= 0) {
+    Log::Fatal("FLC_BoosterCreateCompositeL2Stack: num_weights (%d) must be > 0", num_weights);
+  }
+  CHECK_NOTNULL(weights);
+  if (num_top_cols < 0) {
+    Log::Fatal("FLC_BoosterCreateCompositeL2Stack: num_top_cols (%d) must be >= 0", num_top_cols);
+  }
+  if (num_top_cols > 0) CHECK_NOTNULL(top_col_indices);
+  const auto* l1_b = reinterpret_cast<const Falcata::Booster*>(l1_strided_handle);
+  const auto* l2_b = reinterpret_cast<const Falcata::Booster*>(l2_residual_handle);
+  std::unique_ptr<Falcata::Booster> l1_snap = l1_b->Clone(0, -1);
+  std::unique_ptr<Falcata::Booster> l2_snap = l2_b->Clone(0, -1);
+  const Falcata::GBDT* l1_gbdt = dynamic_cast<const Falcata::GBDT*>(l1_snap->GetBoosting());
+  const Falcata::GBDT* l2_gbdt = dynamic_cast<const Falcata::GBDT*>(l2_snap->GetBoosting());
+  if (l1_gbdt == nullptr || l2_gbdt == nullptr) {
+    Log::Fatal("FLC_BoosterCreateCompositeL2Stack: l1_strided_handle and l2_residual_handle must wrap GBDT Boosters");
+  }
+  std::vector<double> w_vec(weights, weights + num_weights);
+  std::vector<int32_t> top_vec;
+  if (num_top_cols > 0) {
+    top_vec.assign(top_col_indices, top_col_indices + num_top_cols);
+  }
+  const std::string obj = (objective_str != nullptr) ? std::string(objective_str) : std::string();
+  std::unique_ptr<Falcata::CompositeBoosting> comp = Falcata::CompositeBoosting::CreateL2Stack(
+      l1_gbdt, l2_gbdt, w_vec, intercept, sig_scale, top_vec, obj);
+  auto out = std::unique_ptr<Falcata::Booster>(new Falcata::Booster(std::move(comp)));
+  *out_handle = out.release();
+  API_END();
+}
+
+int FLC_BoosterIsComposite(BoosterHandle handle, int* out_is_composite, int* out_kind) {
+  API_BEGIN();
+  CHECK_NOTNULL(handle);
+  const auto* ref = reinterpret_cast<const Falcata::Booster*>(handle);
+  const auto* comp = dynamic_cast<const Falcata::CompositeBoosting*>(ref->GetBoosting());
+  if (out_is_composite != nullptr) *out_is_composite = (comp != nullptr) ? 1 : 0;
+  if (out_kind != nullptr) *out_kind = (comp != nullptr) ? static_cast<int>(comp->kind()) : -1;
+  API_END();
+}

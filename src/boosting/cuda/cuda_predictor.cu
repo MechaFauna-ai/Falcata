@@ -657,6 +657,24 @@ void LaunchPredictPairwiseKernel(const DeviceForestView<TThr>& forest, const Dev
   CUDASUCCESS_OR_FATAL(cudaGetLastError());
 }
 
+template <typename TIn, typename TThr>
+void LaunchPredictEarlyStopKernel(const DeviceForestView<TThr>& forest, const DeviceRows<TIn>& rows, int tree_begin,
+                                  int num_iteration, int num_tree_per_iteration, const EarlyStopPlan& plan,
+                                  const EarlyStopConfig& early_stop, const ScalarOutputConversion& conv, double* out,
+                                  cudaStream_t stream) {
+  if (rows.num_row == 0) {
+    return;
+  }
+  if (forest.has_categorical) {
+    cuda_predictor_detail::LaunchPredictEarlyStopByCat<TIn, TThr, true>(
+        forest, rows, tree_begin, num_iteration, num_tree_per_iteration, plan, early_stop, conv, out, stream);
+  } else {
+    cuda_predictor_detail::LaunchPredictEarlyStopByCat<TIn, TThr, false>(
+        forest, rows, tree_begin, num_iteration, num_tree_per_iteration, plan, early_stop, conv, out, stream);
+  }
+  CUDASUCCESS_OR_FATAL(cudaGetLastError());
+}
+
 template void LaunchPredictVectorKernel<float, float>(const DeviceForestView<float>&, const DeviceRows<float>&, int,
                                                       int, int, int, size_t, const EarlyStopConfig&, double*,
                                                       cudaStream_t);
@@ -670,6 +688,12 @@ template void LaunchPredictPairwiseKernel<double, double>(const DeviceForestView
                                                           int, int, int, const PairwisePlan&,
                                                           const ScalarOutputConversion&, double*, double*,
                                                           cudaStream_t);
+template void LaunchPredictEarlyStopKernel<float, float>(const DeviceForestView<float>&, const DeviceRows<float>&, int,
+                                                         int, int, const EarlyStopPlan&, const EarlyStopConfig&,
+                                                         const ScalarOutputConversion&, double*, cudaStream_t);
+template void LaunchPredictEarlyStopKernel<double, double>(const DeviceForestView<double>&, const DeviceRows<double>&,
+                                                           int, int, int, const EarlyStopPlan&, const EarlyStopConfig&,
+                                                           const ScalarOutputConversion&, double*, cudaStream_t);
 
 }  // namespace Falcata
 

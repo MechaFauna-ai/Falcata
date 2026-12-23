@@ -8,9 +8,14 @@
 
 namespace Falcata {
 
-template void LaunchPredictEarlyStopKernel<float, float>(const DeviceForestView<float>&, const DeviceRows<float>&, int,
-                                                         int, int, const EarlyStopPlan&, const EarlyStopConfig&,
-                                                         const ScalarOutputConversion&, double*, cudaStream_t);
+namespace cuda_predictor_detail {
+
+template void LaunchPredictEarlyStopByCat<float, float, false>(const DeviceForestView<float>&,
+                                                               const DeviceRows<float>&, int, int, int,
+                                                               const EarlyStopPlan&, const EarlyStopConfig&,
+                                                               const ScalarOutputConversion&, double*, cudaStream_t);
+
+}  // namespace cuda_predictor_detail
 
 }  // namespace Falcata
 

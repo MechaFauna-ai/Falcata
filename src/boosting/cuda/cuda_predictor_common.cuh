@@ -28,6 +28,12 @@ void LaunchPredictPairwiseByCat(const DeviceForestView<TThr>& forest, const Devi
                                 cudaStream_t stream);
 
 template <typename TIn, typename TThr, bool HAS_CAT>
+void LaunchPredictEarlyStopByCat(const DeviceForestView<TThr>& forest, const DeviceRows<TIn>& rows, int tree_begin,
+                                 int num_iteration, int num_tree_per_iteration, const EarlyStopPlan& plan,
+                                 const EarlyStopConfig& early_stop, const ScalarOutputConversion& conv, double* out,
+                                 cudaStream_t stream);
+
+template <typename TIn, typename TThr, bool HAS_CAT>
 void LaunchPredictVectorByCat(const DeviceForestView<TThr>& forest, const DeviceRows<TIn>& rows, int tree_begin,
                               int num_tree, int num_output, int sms, size_t max_shared,
                               const EarlyStopConfig& early_stop, double* out, cudaStream_t stream);
@@ -322,6 +328,17 @@ __device__ __forceinline__ double LeafValue(const DeviceForestView<TThr>& forest
     if (forest.tree_is_linear[tree]) {
       return LinearLeafValue<TIn, TThr>(forest, row, leaf);
     }
+  }
+  return forest.leaf_values[leaf];
+}
+
+// Runtime-checked linear leaf lookup used on non-compact paths to avoid duplicating every
+// non-compact kernel across HAS_LINEAR={false,true}. forest.has_linear is uniform per launch.
+template <typename TIn, typename TThr, typename Row>
+__device__ __forceinline__ double LeafValueRuntime(const DeviceForestView<TThr>& forest, const Row& row, int tree,
+                                                   int leaf) {
+  if (forest.has_linear && forest.tree_is_linear[tree]) {
+    return LinearLeafValue<TIn, TThr>(forest, row, leaf);
   }
   return forest.leaf_values[leaf];
 }
