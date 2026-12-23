@@ -7934,6 +7934,7 @@ Tree* CUDASingleGPUTreeLearner::Train(const score_t* gradients,
     if (std::getenv("FALCATA_DEBUG_SPLITS") != nullptr) {
       CUDASplitInfo dbg;
       CopyFromCUDADeviceToHost<CUDASplitInfo>(&dbg, best_split_info, 1, __FILE__, __LINE__);
+      dbg.ScrubDevicePointers();
       fprintf(stderr, "CUDASPLIT leaf=%d feat=%d thr=%u gain=%.17g slg=%.17g slh=%.17g lc=%d rc=%d\n",
               best_leaf_index_, dbg.inner_feature_index, dbg.threshold, dbg.gain,
               dbg.left_sum_gradients, dbg.left_sum_hessians, dbg.left_count, dbg.right_count);
@@ -7957,6 +7958,7 @@ Tree* CUDASingleGPUTreeLearner::Train(const score_t* gradients,
     CUDASplitInfo host_monotone_split;
     if (use_monotone_intermediate_) {
       CopyFromCUDADeviceToHost<CUDASplitInfo>(&host_monotone_split, best_split_info, 1, __FILE__, __LINE__);
+      host_monotone_split.ScrubDevicePointers();
       const int split_inner_feature = leaf_best_split_feature_[best_leaf_index_];
       const int real_feature = train_data_->RealFeatureIndex(split_inner_feature);
       const bool is_numerical_split =

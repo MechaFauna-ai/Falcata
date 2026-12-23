@@ -3777,7 +3777,7 @@ __global__ void FindBestSplitsDiscretizedForLeafKernel(
         const CatHistReaderQuant16 hist_reader{
           reinterpret_cast<const int32_t*>(hist_base) + task->hist_offset,
           static_cast<double>(*grad_scale), static_cast<double>(*hess_scale)};
-        FindBestSplitsForLeafKernelCategoricalInner<USE_SPECIAL, CatHistReaderQuant16>(
+        FindBestSplitsForLeafKernelCategoricalInner<USE_SPECIAL, CatHistReaderQuant16, USE_MC>(
           hist_reader, task, cuda_random, use_rand,
           lambda_l1, lambda_l2, path_smooth, max_delta_step,
           min_data_in_leaf, min_sum_hessian_in_leaf, min_gain_to_split,
@@ -3790,7 +3790,7 @@ __global__ void FindBestSplitsDiscretizedForLeafKernel(
         const CatHistReaderQuant32 hist_reader{
           reinterpret_cast<const int64_t*>(hist_base) + task->hist_offset,
           static_cast<double>(*grad_scale), static_cast<double>(*hess_scale)};
-        FindBestSplitsForLeafKernelCategoricalInner<USE_SPECIAL, CatHistReaderQuant32>(
+        FindBestSplitsForLeafKernelCategoricalInner<USE_SPECIAL, CatHistReaderQuant32, USE_MC>(
           hist_reader, task, cuda_random, use_rand,
           lambda_l1, lambda_l2, path_smooth, max_delta_step,
           min_data_in_leaf, min_sum_hessian_in_leaf, min_gain_to_split,

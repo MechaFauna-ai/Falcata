@@ -831,6 +831,7 @@ void CUDABestSplitFinder::GetLeafBestSplitInfo(const int leaf_index, CUDASplitIn
   } else {
     CopyFromCUDADeviceToHost<CUDASplitInfo>(out, src, 1, __FILE__, __LINE__);
   }
+  out->ScrubDevicePointers();
 }
 
 void CUDABestSplitFinder::MarkFeatureUsedInSplit(const int inner_feature_index) {
@@ -1629,6 +1630,7 @@ const CUDASplitInfo* CUDABestSplitFinder::ComputeForcedSplit(
     SynchronizeCUDADevice(__FILE__, __LINE__);
     CopyFromCUDADeviceToHost<CUDASplitInfo>(out_host, device_slot, 1, __FILE__, __LINE__);
   }
+  out_host->ScrubDevicePointers();
   return device_slot;
 }
 

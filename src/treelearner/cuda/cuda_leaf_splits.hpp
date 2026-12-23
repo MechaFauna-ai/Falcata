@@ -303,6 +303,10 @@ class CUDALeafSplits: public NCCLInfo {
       return GetLeafGain<false, false, T>(
           sum_gradients, sum_hessians, l1, l2, path_smooth, max_delta_step, num_data, parent_output);
     } else {
+      if (!(l1 > static_cast<T>(0)) && !(path_smooth > static_cast<T>(0))) {
+        return GetLeafGain<false, false, T>(
+            sum_gradients, sum_hessians, l1, l2, path_smooth, max_delta_step, num_data, parent_output);
+      }
       const T g = (l1 > static_cast<T>(0)) ? SplitGainMath::ThresholdL1(sum_gradients, l1) : sum_gradients;
       if (!(max_delta_step > static_cast<T>(0)) && !(path_smooth > static_cast<T>(0))) {
         return SplitGainMath::LeafGain<false, false, false, T>(
