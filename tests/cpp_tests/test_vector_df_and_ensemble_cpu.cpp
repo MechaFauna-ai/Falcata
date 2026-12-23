@@ -276,3 +276,136 @@ TEST(EnsembleTrainCPU, NativeTimeLimitValidationAndEarlyStop) {
 
   ASSERT_EQ(FLC_DatasetFree(ds), 0);
 }
+
+TEST(EnsembleTrainCPU, Ex3SharedSamplingTrainRangesAndMulticlass) {
+  constexpr int32_t kRows = 180;
+  constexpr int32_t kCols = 6;
+  constexpr int kClasses = 3;
+  std::vector<float> X(static_cast<size_t>(kRows) * kCols);
+  std::vector<float> y_mc(kRows);
+  std::vector<float> y_reg(kRows);
+  for (int32_t i = 0; i < kRows; ++i) {
+    for (int32_t j = 0; j < kCols; ++j) {
+      X[static_cast<size_t>(i) * kCols + j] = std::sin(0.19f * (i + 1) + 0.73f * (j + 1));
+    }
+    const float x0 = X[static_cast<size_t>(i) * kCols];
+    const float x1 = X[static_cast<size_t>(i) * kCols + 1];
+    y_reg[i] = 2.0f * x0 - x1;
+    if (x0 > 0.35f) {
+      y_mc[i] = 0.0f;
+    } else if (x1 > 0.0f) {
+      y_mc[i] = 1.0f;
+    } else {
+      y_mc[i] = 2.0f;
+    }
+  }
+
+  // 1. Multiclass CV with shared_feature_sampling=1 + OOF capacity validation.
+  DatasetHandle ds_mc = nullptr;
+  ASSERT_EQ(FLC_DatasetCreateFromMat(X.data(), C_API_DTYPE_FLOAT32, kRows, kCols, 1, "verbose=-1", nullptr, &ds_mc), 0);
+  ASSERT_EQ(FLC_DatasetSetField(ds_mc, "label", y_mc.data(), kRows, C_API_DTYPE_FLOAT32), 0);
+
+  constexpr int kFolds = 3;
+  std::vector<uint8_t> mc_fids(kRows);
+  for (int32_t i = 0; i < kRows; ++i) {
+    mc_fids[i] = static_cast<uint8_t>(i % kFolds);
+  }
+  const int kFoldPolicy = static_cast<int>(Falcata::RowMultPolicy::kFoldMask);
+  int policies[kFolds] = {kFoldPolicy, kFoldPolicy, kFoldPolicy};
+  int m_fids[kFolds] = {0, 1, 2};
+  double rparams[kFolds] = {1.0, 1.0, 1.0};
+  int rstoch[kFolds] = {1, 1, 1};
+  uint32_t seeds[kFolds] = {1, 2, 3};
+  int miters[kFolds] = {-1, -1, -1};
+  BoosterHandle mc_boosters[kFolds] = {};
+  int mc_best[kFolds] = {};
+  int mc_completed = 0;
+  std::vector<double> mc_vm(10 * kFolds, 0.0);
+  std::vector<double> mc_oof(static_cast<size_t>(kRows) * kClasses, -1.0);
+  int stats_ints[7] = {};
+  double stats_doubles[3] = {};
+  int tl_hit = -1;
+
+  // Undersized OOF buffer must fail cleanly.
+  EXPECT_EQ(FLC_EnsembleTrainCPUEx3(
+                ds_mc, "objective=multiclass num_class=3 num_leaves=7 feature_fraction=0.7 verbose=-1 num_threads=2",
+                kFolds, nullptr, policies, m_fids, rparams, rstoch, seeds, miters,
+                nullptr, nullptr, 1, nullptr, nullptr, nullptr, nullptr, nullptr,
+                mc_fids.data(), nullptr, nullptr, /*shared_feature_sampling=*/1,
+                5, 0, 0, 1, 0, /*valid_metric_kind=kMultiLogloss*/6, 0.0,
+                mc_boosters, mc_best, nullptr, &mc_completed, mc_vm.data(),
+                mc_oof.data(), /*too small*/kRows, nullptr, stats_ints, stats_doubles, &tl_hit),
+            -1);
+
+  ASSERT_EQ(FLC_EnsembleTrainCPUEx3(
+                ds_mc, "objective=multiclass num_class=3 num_leaves=7 feature_fraction=0.7 verbose=-1 num_threads=2",
+                kFolds, nullptr, policies, m_fids, rparams, rstoch, seeds, miters,
+                nullptr, nullptr, 1, nullptr, nullptr, nullptr, nullptr, nullptr,
+                mc_fids.data(), nullptr, nullptr, /*shared_feature_sampling=*/1,
+                10, 0, 0, 1, 0, /*valid_metric_kind=kMultiLogloss*/6, 0.0,
+                mc_boosters, mc_best, nullptr, &mc_completed, mc_vm.data(),
+                mc_oof.data(), static_cast<int64_t>(mc_oof.size()), nullptr, stats_ints, stats_doubles, &tl_hit),
+            0);
+  EXPECT_EQ(mc_completed, 10);
+  EXPECT_EQ(stats_ints[6], 1);  // shared_feature_sampling enabled
+  EXPECT_EQ(stats_ints[4], 10 * kFolds * kClasses);  // total_trees_trained
+  for (int32_t i = 0; i < kRows; ++i) {
+    double row_sum = 0.0;
+    for (int c = 0; c < kClasses; ++c) {
+      const double p = mc_oof[static_cast<size_t>(i) * kClasses + c];
+      EXPECT_GE(p, 0.0);
+      EXPECT_LE(p, 1.0);
+      row_sum += p;
+    }
+    EXPECT_NEAR(row_sum, 1.0, 1e-12);
+  }
+  for (int m = 0; m < kFolds; ++m) {
+    ASSERT_EQ(FLC_BoosterFree(mc_boosters[m]), 0);
+  }
+  ASSERT_EQ(FLC_DatasetFree(ds_mc), 0);
+
+  // 2. TimeSeriesSplit explicit member_train_starts/ends with NaN burn-in and overlap guard.
+  DatasetHandle ds_reg = nullptr;
+  ASSERT_EQ(FLC_DatasetCreateFromMat(X.data(), C_API_DTYPE_FLOAT32, kRows, kCols, 1, "verbose=-1", nullptr, &ds_reg), 0);
+  ASSERT_EQ(FLC_DatasetSetField(ds_reg, "label", y_reg.data(), kRows, C_API_DTYPE_FLOAT32), 0);
+
+  std::vector<uint8_t> ts_fids(kRows, 255u);
+  for (int32_t i = 60; i < 100; ++i) ts_fids[i] = 0u;
+  for (int32_t i = 100; i < 140; ++i) ts_fids[i] = 1u;
+  for (int32_t i = 140; i < 180; ++i) ts_fids[i] = 2u;
+  int32_t ts_starts[kFolds] = {0, 0, 0};
+  int32_t ts_ends[kFolds] = {60, 100, 140};
+  int32_t bad_ends[kFolds] = {70, 100, 140};  // overlaps fold 0 valid [60, 100)
+  BoosterHandle ts_boosters[kFolds] = {};
+  std::vector<double> ts_oof(kRows, 0.0);
+
+  EXPECT_EQ(FLC_EnsembleTrainCPUEx3(
+                ds_reg, "objective=regression num_leaves=7 verbose=-1 num_threads=2",
+                kFolds, nullptr, policies, m_fids, rparams, rstoch, seeds, miters,
+                nullptr, nullptr, 1, nullptr, nullptr, nullptr, ts_starts, bad_ends,
+                ts_fids.data(), nullptr, nullptr, 0,
+                5, 0, 0, 1, 0, /*valid_metric_kind=kRMSE*/1, 0.0,
+                ts_boosters, nullptr, nullptr, nullptr, nullptr,
+                ts_oof.data(), kRows, nullptr, nullptr, nullptr, nullptr),
+            -1);
+
+  ASSERT_EQ(FLC_EnsembleTrainCPUEx3(
+                ds_reg, "objective=regression num_leaves=7 verbose=-1 num_threads=2",
+                kFolds, nullptr, policies, m_fids, rparams, rstoch, seeds, miters,
+                nullptr, nullptr, 1, nullptr, nullptr, nullptr, ts_starts, ts_ends,
+                ts_fids.data(), nullptr, nullptr, 0,
+                8, 0, 0, 1, 0, /*valid_metric_kind=kRMSE*/1, 0.0,
+                ts_boosters, nullptr, nullptr, &mc_completed, nullptr,
+                ts_oof.data(), kRows, nullptr, nullptr, nullptr, nullptr),
+            0);
+  for (int32_t i = 0; i < 60; ++i) {
+    EXPECT_TRUE(std::isnan(ts_oof[static_cast<size_t>(i)]));
+  }
+  for (int32_t i = 60; i < kRows; ++i) {
+    EXPECT_TRUE(std::isfinite(ts_oof[static_cast<size_t>(i)]));
+  }
+  for (int m = 0; m < kFolds; ++m) {
+    ASSERT_EQ(FLC_BoosterFree(ts_boosters[m]), 0);
+  }
+  ASSERT_EQ(FLC_DatasetFree(ds_reg), 0);
+}

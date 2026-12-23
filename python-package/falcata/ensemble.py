@@ -614,14 +614,8 @@ def _run_ensemble_train_cuda(
     out_tl_reached = ctypes.c_int(0)
 
     if use_cpu:
-        if shared_feature_sampling:
-            raise ValueError("shared_feature_sampling=True is only supported with device_type='cuda'")
-        if train_starts_ptr is not None:
-            raise ValueError("member_train_starts/ends are only supported with device_type='cuda'")
-        if eff_num_class > 1:
-            raise ValueError("multiclass batched ensemble training is only supported with device_type='cuda'")
         _safe_call(
-            _LIB.FLC_EnsembleTrainCPUEx2(
+            _LIB.FLC_EnsembleTrainCPUEx3(
                 train_set._handle,
                 _c_str(base_str),
                 ctypes.c_int(k),
@@ -638,9 +632,12 @@ def _run_ensemble_train_cuda(
                 apply_base_ptr,
                 member_es_ptr,
                 member_vmk_ptr,
+                train_starts_ptr,
+                train_ends_ptr,
                 fold_ptr,
                 base_rm_ptr,
                 base_exempt_ptr,
+                ctypes.c_int(1 if shared_feature_sampling else 0),
                 ctypes.c_int(num_boost_round),
                 ctypes.c_int(early_stopping_rounds),
                 ctypes.c_int(early_stopping_mode),
@@ -654,6 +651,7 @@ def _run_ensemble_train_cuda(
                 ctypes.byref(out_completed),
                 valid_metrics_ptr,
                 oof_ptr,
+                ctypes.c_int64(int(oof_buf.size) if oof_buf is not None else 0),
                 out_train_priors,
                 stats_ints,
                 stats_doubles,

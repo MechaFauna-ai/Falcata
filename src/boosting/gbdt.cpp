@@ -1872,6 +1872,11 @@ bool GBDT::TrainOneIter(const score_t* gradients, const score_t* hessians) {
         }
       }
       #endif  // USE_CUDA
+      if (static_cast<size_t>(cur_tree_id) < next_iter_shared_feature_samples_.size() &&
+          !next_iter_shared_feature_samples_[static_cast<size_t>(cur_tree_id)].empty()) {
+        tree_learner_->SetNextTreeFeatureSample(
+            next_iter_shared_feature_samples_[static_cast<size_t>(cur_tree_id)]);
+      }
       new_tree.reset(tree_learner_->Train(grad, hess, is_first_tree));
     }
     if (!new_tree) {
@@ -1925,6 +1930,7 @@ bool GBDT::TrainOneIter(const score_t* gradients, const score_t* hessians) {
     CheckLeafOutputsAreFinite(new_tree.get(), iter_, cur_tree_id);
     PushModelTree(std::move(new_tree));
   }
+  next_iter_shared_feature_samples_.clear();
   InvalidateFlatForest();
 
   if (!should_continue) {

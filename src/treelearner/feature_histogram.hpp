@@ -1193,34 +1193,18 @@ class HistogramPool {
       data_.resize(cache_size);
     }
 
-    if (config->use_quantized_grad) {
-      OMP_INIT_EX();
-      #pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(static)
-      for (int i = old_cache_size; i < cache_size; ++i) {
-        OMP_LOOP_EX_BEGIN();
-        pool_[i].reset(new FeatureHistogram[train_data->num_features()]);
-        data_[i].resize(num_total_bin);
-        for (int j = 0; j < train_data->num_features(); ++j) {
-          int16_t* data_ptr = reinterpret_cast<int16_t*>(data_[i].data());
-          pool_[i][j].Init(data_[i].data() + offsets[j], data_ptr + 2 * offsets[j], &feature_metas_[j]);
-        }
-        OMP_LOOP_EX_END();
+    OMP_INIT_EX();
+    #pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(static)
+    for (int i = old_cache_size; i < cache_size; ++i) {
+      OMP_LOOP_EX_BEGIN();
+      pool_[i].reset(new FeatureHistogram[train_data->num_features()]);
+      data_[i].resize(num_total_bin * 2);
+      for (int j = 0; j < train_data->num_features(); ++j) {
+        pool_[i][j].Init(data_[i].data() + offsets[j] * 2, &feature_metas_[j]);
       }
-      OMP_THROW_EX();
-    } else {
-      OMP_INIT_EX();
-      #pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(static)
-      for (int i = old_cache_size; i < cache_size; ++i) {
-        OMP_LOOP_EX_BEGIN();
-        pool_[i].reset(new FeatureHistogram[train_data->num_features()]);
-        data_[i].resize(num_total_bin * 2);
-        for (int j = 0; j < train_data->num_features(); ++j) {
-          pool_[i][j].Init(data_[i].data() + offsets[j] * 2, &feature_metas_[j]);
-        }
-        OMP_LOOP_EX_END();
-      }
-      OMP_THROW_EX();
+      OMP_LOOP_EX_END();
     }
+    OMP_THROW_EX();
   }
 
   /*!

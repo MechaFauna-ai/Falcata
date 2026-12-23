@@ -69,6 +69,8 @@ class TreeLearner {
     data_size_t /*num_data*/, int /*num_blocks*/, int /*plane*/) {}
   #endif  // USE_CUDA
 
+  virtual void SetNextTreeFeatureSample(const std::vector<int>& /*used_feature_indices*/) {}
+
   virtual void SetForcedSplit(const Json* forced_split_json) = 0;
 
   /*!
@@ -173,11 +175,9 @@ class TreeLearner {
 
   /*!
   * \brief Create object of tree learner
-  * The CPU backend requires config->use_quantized_grad == false.
-  * Config::Set rejects CPU quantization. Callers
-  * constructing Config directly must also respect this constraint at creation
-  * and on subsequent configuration changes; the selected device_type controls
-  * the backend, independently of config->device_type.
+  * The selected device_type controls the backend independently of config->device_type.
+  * Both cpu and cuda backends support full-precision and quantized gradient training
+  * (quant_mode=none, stochastic, fixedpoint).
   * \param learner_type Type of tree learner
   * \param device_type Training backend
   * \param config config of tree

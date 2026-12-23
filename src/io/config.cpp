@@ -519,13 +519,10 @@ void Config::ResolveFalcataParams() {
                quant_mode.c_str());
   }
   quant_mode = mode;
-  if (mode == std::string("fixedpoint") && device_type != std::string("cuda")) {
-    Log::Fatal("quant_mode=fixedpoint works only with device_type=cuda");
-  }
-  if (mode != std::string("none") && device_type == std::string("cpu")) {
-    Log::Fatal("Quantized training is not supported with device_type=cpu in Falcata because "
-               "the CPU split finder cannot recover exact row counts from quantized hessians. "
-               "Use device_type=cuda, or set quant_mode=none.");
+  if (mode != std::string("none") && device_type != std::string("cuda") &&
+      device_type != std::string("cpu")) {
+    Log::Fatal("Quantized training (quant_mode=%s) is supported only with device_type=cuda or device_type=cpu.",
+               mode.c_str());
   }
   // quant_bins: 0 means auto (the Falcata-historical 4 for stochastic; 64 for
   // fixedpoint, whose deterministic rounding needs the finer scale). The CUDA
@@ -785,17 +782,8 @@ void Config::CheckParamConflict(const std::unordered_map<std::string, std::strin
     }
     if (device_type != std::string("cpu") && device_type != std::string("cuda")) {
       Log::Fatal(
-          "tree_mode=vector_leaf currently supports device_type=cpu for reference "
-          "parity and device_type=cuda for the target backend; device_type=%s is "
-          "not supported.",
-          device_type.c_str());
-    }
-    if (multi_target && device_type != std::string("cuda")) {
-      Log::Fatal(
-          "tree_mode=vector_leaf multi-target training is implemented for "
-          "device_type=cuda only; device_type=%s implements the T=1 plumbing milestone "
-          "only. Use tree_mode=scalar with objective=multi_regression for the "
-          "round-robin baseline.",
+          "tree_mode=vector_leaf supports device_type=cpu and device_type=cuda; "
+          "device_type=%s is not supported.",
           device_type.c_str());
     }
     if (quant_mode != std::string("none") && !multi_target) {
@@ -868,7 +856,7 @@ void Config::CheckParamConflict(const std::unordered_map<std::string, std::strin
         Log::Fatal("tree_mode=vector_leaf multi-target training does not "
                    "support CEGB penalties yet.");
       }
-      if (ResolvedCudaPrecision() != CudaPrecision::kFP64) {
+      if (device_type == std::string("cuda") && ResolvedCudaPrecision() != CudaPrecision::kFP64) {
         Log::Fatal("tree_mode=vector_leaf multi-target training requires "
                    "cuda_precision=fp64.");
       }

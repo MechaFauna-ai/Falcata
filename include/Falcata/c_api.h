@@ -1919,6 +1919,55 @@ FALCATA_C_EXPORT int FLC_EnsembleTrainCPUEx2(
     int* out_time_limit_reached);
 
 /*!
+ * \brief Extended ``FLC_EnsembleTrainCPUEx2`` adding explicit contiguous training row ranges
+ *        (``member_train_starts`` / ``member_train_ends``), ``shared_feature_sampling``,
+ *        multiclass support (``valid_metric_kind`` 6=multi_logloss, 7=multi_error), and
+ *        ``out_oof_preds_cap`` matching ``FLC_EnsembleTrainCUDAEx3``'s exact ABI.
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_EnsembleTrainCPUEx3(
+    DatasetHandle train_data,
+    const char* base_parameters,
+    int num_members,
+    const char* const* member_param_overrides,
+    const int* member_row_policies,
+    const int* member_fold_ids,
+    const double* member_row_params,
+    const int* member_row_stochastic,
+    const uint32_t* member_seeds,
+    const int* member_max_iterations,
+    const uint8_t* member_feature_masks,
+    const int* member_oof_groups,
+    int num_oof_groups,
+    const uint8_t* member_apply_base_row_mult,
+    const int* member_early_stopping_rounds,
+    const int* member_valid_metric_kinds,
+    const int32_t* member_train_starts,
+    const int32_t* member_train_ends,
+    const uint8_t* fold_ids,
+    const uint8_t* base_row_mult,
+    const uint8_t* base_row_mult_exempt_fold,
+    int shared_feature_sampling,
+    int num_iterations,
+    int early_stopping_rounds,
+    int early_stopping_mode,
+    int return_oof,
+    int oof_raw_score,
+    int valid_metric_kind,
+    double time_limit_sec,
+    BoosterHandle* out_boosters,
+    int* out_best_iterations,
+    int* out_global_best_iteration,
+    int* out_completed_iterations,
+    double* out_valid_metrics,
+    double* out_oof_preds,
+    int64_t out_oof_preds_cap,
+    double* out_member_train_priors,
+    int* out_stats_ints,
+    double* out_stats_doubles,
+    int* out_time_limit_reached);
+
+/*!
  * \brief Merge K single-output boosters (GBDT, DART, RF/ERT) into one booster with optional
  *        intercept folding and automatic zero-weight member pruning.
  *
