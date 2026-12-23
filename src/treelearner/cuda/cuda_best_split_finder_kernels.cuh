@@ -5402,17 +5402,29 @@ void CUDABestSplitFinder::LaunchFindBestSplitsForLeafKernelInner(LaunchFindBestS
     const double* smaller_lazy_cost = cegb_has_lazy_ ? cuda_cegb_lazy_cost_smaller_.RawDataReadOnly() : nullptr;
     const double* larger_lazy_cost = cegb_has_lazy_ ? cuda_cegb_lazy_cost_larger_.RawDataReadOnly() : nullptr;
     if (is_smaller_leaf_valid) {
-      if (use_monotone_constraints_) {
-        FindBestSplitsForLeafKernel<USE_SPECIAL, GAIN_T, true>
-          <<<num_tasks_, NUM_THREADS_PER_BLOCK_BEST_SPLIT_FINDER, 0, cuda_streams_[0]>>>
-          (is_feature_used_by_smaller_node, hist_fp32_,
-           FindBestSplitsForLeafKernel_ARGS(smaller_leaf_splits, smaller_out, global_num_data_in_smaller_leaf,
-                                            0, use_rand, smaller_lazy_cost, smaller_leaf_constraint_min, smaller_leaf_constraint_max,
-                                            smaller_monotone_penalty_factor),
-           cat_prefix_fast, nullptr, static_cast<uint32_t>(extra_seed_), active_extra_tree_counter_,
-           smaller_leaf_index, pair_split_id, missing_value_policy_, static_cast<uint32_t>(missing_imputation_seed_));
+      if constexpr (USE_SPECIAL) {
+        if (use_monotone_constraints_) {
+          FindBestSplitsForLeafKernel<USE_SPECIAL, GAIN_T, true>
+            <<<num_tasks_, NUM_THREADS_PER_BLOCK_BEST_SPLIT_FINDER, 0, cuda_streams_[0]>>>
+            (is_feature_used_by_smaller_node, hist_fp32_,
+             FindBestSplitsForLeafKernel_ARGS(smaller_leaf_splits, smaller_out, global_num_data_in_smaller_leaf,
+                                              0, use_rand, smaller_lazy_cost, smaller_leaf_constraint_min, smaller_leaf_constraint_max,
+                                              smaller_monotone_penalty_factor),
+             cat_prefix_fast, nullptr, static_cast<uint32_t>(extra_seed_), active_extra_tree_counter_,
+             smaller_leaf_index, pair_split_id, missing_value_policy_, static_cast<uint32_t>(missing_imputation_seed_));
+        } else {
+          FindBestSplitsForLeafKernel<USE_SPECIAL, GAIN_T, false>
+            <<<num_tasks_, NUM_THREADS_PER_BLOCK_BEST_SPLIT_FINDER, 0, cuda_streams_[0]>>>
+            (is_feature_used_by_smaller_node, hist_fp32_,
+             FindBestSplitsForLeafKernel_ARGS(smaller_leaf_splits, smaller_out, global_num_data_in_smaller_leaf,
+                                              0, use_rand, smaller_lazy_cost, smaller_leaf_constraint_min, smaller_leaf_constraint_max,
+                                              smaller_monotone_penalty_factor),
+             cat_prefix_fast, nullptr, static_cast<uint32_t>(extra_seed_), active_extra_tree_counter_,
+             smaller_leaf_index, pair_split_id, missing_value_policy_, static_cast<uint32_t>(missing_imputation_seed_));
+        }
       } else {
-        FindBestSplitsForLeafKernel<USE_SPECIAL, GAIN_T, false>
+        CHECK(!use_monotone_constraints_);
+        FindBestSplitsForLeafKernel<false, GAIN_T, false>
           <<<num_tasks_, NUM_THREADS_PER_BLOCK_BEST_SPLIT_FINDER, 0, cuda_streams_[0]>>>
           (is_feature_used_by_smaller_node, hist_fp32_,
            FindBestSplitsForLeafKernel_ARGS(smaller_leaf_splits, smaller_out, global_num_data_in_smaller_leaf,
@@ -5425,17 +5437,29 @@ void CUDABestSplitFinder::LaunchFindBestSplitsForLeafKernelInner(LaunchFindBestS
     // No device sync here: the larger-leaf launch below waits on subtract_done_event via
     // its stream, and the smaller/larger leaves write disjoint cuda_best_split_info_ slots.
     if (is_larger_leaf_valid) {
-      if (use_monotone_constraints_) {
-        FindBestSplitsForLeafKernel<USE_SPECIAL, GAIN_T, true>
-          <<<num_tasks_, NUM_THREADS_PER_BLOCK_BEST_SPLIT_FINDER, 0, cuda_streams_[1]>>>
-          (is_feature_used_by_larger_node, hist_fp32_,
-           FindBestSplitsForLeafKernel_ARGS(larger_leaf_splits, larger_out, global_num_data_in_larger_leaf,
-                                            1, use_rand, larger_lazy_cost, larger_leaf_constraint_min, larger_leaf_constraint_max,
-                                            larger_monotone_penalty_factor),
-           cat_prefix_fast, nullptr, static_cast<uint32_t>(extra_seed_), active_extra_tree_counter_,
-           larger_leaf_index, pair_split_id, missing_value_policy_, static_cast<uint32_t>(missing_imputation_seed_));
+      if constexpr (USE_SPECIAL) {
+        if (use_monotone_constraints_) {
+          FindBestSplitsForLeafKernel<USE_SPECIAL, GAIN_T, true>
+            <<<num_tasks_, NUM_THREADS_PER_BLOCK_BEST_SPLIT_FINDER, 0, cuda_streams_[1]>>>
+            (is_feature_used_by_larger_node, hist_fp32_,
+             FindBestSplitsForLeafKernel_ARGS(larger_leaf_splits, larger_out, global_num_data_in_larger_leaf,
+                                              1, use_rand, larger_lazy_cost, larger_leaf_constraint_min, larger_leaf_constraint_max,
+                                              larger_monotone_penalty_factor),
+             cat_prefix_fast, nullptr, static_cast<uint32_t>(extra_seed_), active_extra_tree_counter_,
+             larger_leaf_index, pair_split_id, missing_value_policy_, static_cast<uint32_t>(missing_imputation_seed_));
+        } else {
+          FindBestSplitsForLeafKernel<USE_SPECIAL, GAIN_T, false>
+            <<<num_tasks_, NUM_THREADS_PER_BLOCK_BEST_SPLIT_FINDER, 0, cuda_streams_[1]>>>
+            (is_feature_used_by_larger_node, hist_fp32_,
+             FindBestSplitsForLeafKernel_ARGS(larger_leaf_splits, larger_out, global_num_data_in_larger_leaf,
+                                              1, use_rand, larger_lazy_cost, larger_leaf_constraint_min, larger_leaf_constraint_max,
+                                              larger_monotone_penalty_factor),
+             cat_prefix_fast, nullptr, static_cast<uint32_t>(extra_seed_), active_extra_tree_counter_,
+             larger_leaf_index, pair_split_id, missing_value_policy_, static_cast<uint32_t>(missing_imputation_seed_));
+        }
       } else {
-        FindBestSplitsForLeafKernel<USE_SPECIAL, GAIN_T, false>
+        CHECK(!use_monotone_constraints_);
+        FindBestSplitsForLeafKernel<false, GAIN_T, false>
           <<<num_tasks_, NUM_THREADS_PER_BLOCK_BEST_SPLIT_FINDER, 0, cuda_streams_[1]>>>
           (is_feature_used_by_larger_node, hist_fp32_,
            FindBestSplitsForLeafKernel_ARGS(larger_leaf_splits, larger_out, global_num_data_in_larger_leaf,
@@ -5457,17 +5481,29 @@ void CUDABestSplitFinder::LaunchFindBestSplitsForLeafKernelInner(LaunchFindBestS
       const double* smaller_lazy_cost = cegb_has_lazy_ ? cuda_cegb_lazy_cost_smaller_.RawDataReadOnly() : nullptr;
       const double* larger_lazy_cost = cegb_has_lazy_ ? cuda_cegb_lazy_cost_larger_.RawDataReadOnly() : nullptr;
       if (is_smaller_leaf_valid) {
-        if (use_monotone_constraints_) {
-          FindBestSplitsForLeafKernel_GlobalMemory<USE_SPECIAL, true>
-            <<<num_tasks_, NUM_THREADS_PER_BLOCK_BEST_SPLIT_FINDER, 0, cuda_streams_[0]>>>
-            (is_feature_used_by_smaller_node,
-             FindBestSplitsForLeafKernel_ARGS(smaller_leaf_splits, smaller_out, global_num_data_in_smaller_leaf,
-                                              0, use_rand, smaller_lazy_cost, smaller_leaf_constraint_min, smaller_leaf_constraint_max,
-                                              smaller_monotone_penalty_factor),
-             GlobalMemory_Buffer_ARGS, static_cast<uint32_t>(extra_seed_), active_extra_tree_counter_,
-             smaller_leaf_index, pair_split_id, missing_value_policy_, static_cast<uint32_t>(missing_imputation_seed_));
+        if constexpr (USE_SPECIAL) {
+          if (use_monotone_constraints_) {
+            FindBestSplitsForLeafKernel_GlobalMemory<USE_SPECIAL, true>
+              <<<num_tasks_, NUM_THREADS_PER_BLOCK_BEST_SPLIT_FINDER, 0, cuda_streams_[0]>>>
+              (is_feature_used_by_smaller_node,
+               FindBestSplitsForLeafKernel_ARGS(smaller_leaf_splits, smaller_out, global_num_data_in_smaller_leaf,
+                                                0, use_rand, smaller_lazy_cost, smaller_leaf_constraint_min, smaller_leaf_constraint_max,
+                                                smaller_monotone_penalty_factor),
+               GlobalMemory_Buffer_ARGS, static_cast<uint32_t>(extra_seed_), active_extra_tree_counter_,
+               smaller_leaf_index, pair_split_id, missing_value_policy_, static_cast<uint32_t>(missing_imputation_seed_));
+          } else {
+            FindBestSplitsForLeafKernel_GlobalMemory<USE_SPECIAL, false>
+              <<<num_tasks_, NUM_THREADS_PER_BLOCK_BEST_SPLIT_FINDER, 0, cuda_streams_[0]>>>
+              (is_feature_used_by_smaller_node,
+               FindBestSplitsForLeafKernel_ARGS(smaller_leaf_splits, smaller_out, global_num_data_in_smaller_leaf,
+                                                0, use_rand, smaller_lazy_cost, smaller_leaf_constraint_min, smaller_leaf_constraint_max,
+                                                smaller_monotone_penalty_factor),
+               GlobalMemory_Buffer_ARGS, static_cast<uint32_t>(extra_seed_), active_extra_tree_counter_,
+               smaller_leaf_index, pair_split_id, missing_value_policy_, static_cast<uint32_t>(missing_imputation_seed_));
+          }
         } else {
-          FindBestSplitsForLeafKernel_GlobalMemory<USE_SPECIAL, false>
+          CHECK(!use_monotone_constraints_);
+          FindBestSplitsForLeafKernel_GlobalMemory<false, false>
             <<<num_tasks_, NUM_THREADS_PER_BLOCK_BEST_SPLIT_FINDER, 0, cuda_streams_[0]>>>
             (is_feature_used_by_smaller_node,
              FindBestSplitsForLeafKernel_ARGS(smaller_leaf_splits, smaller_out, global_num_data_in_smaller_leaf,
@@ -5479,17 +5515,29 @@ void CUDABestSplitFinder::LaunchFindBestSplitsForLeafKernelInner(LaunchFindBestS
       }
       SynchronizeCUDADevice(__FILE__, __LINE__);
       if (is_larger_leaf_valid) {
-        if (use_monotone_constraints_) {
-          FindBestSplitsForLeafKernel_GlobalMemory<USE_SPECIAL, true>
-            <<<num_tasks_, NUM_THREADS_PER_BLOCK_BEST_SPLIT_FINDER, 0, cuda_streams_[1]>>>
-            (is_feature_used_by_larger_node,
-             FindBestSplitsForLeafKernel_ARGS(larger_leaf_splits, larger_out, global_num_data_in_larger_leaf,
-                                              1, use_rand, larger_lazy_cost, larger_leaf_constraint_min, larger_leaf_constraint_max,
-                                              larger_monotone_penalty_factor),
-             GlobalMemory_Buffer_ARGS, static_cast<uint32_t>(extra_seed_), active_extra_tree_counter_,
-             larger_leaf_index, pair_split_id, missing_value_policy_, static_cast<uint32_t>(missing_imputation_seed_));
+        if constexpr (USE_SPECIAL) {
+          if (use_monotone_constraints_) {
+            FindBestSplitsForLeafKernel_GlobalMemory<USE_SPECIAL, true>
+              <<<num_tasks_, NUM_THREADS_PER_BLOCK_BEST_SPLIT_FINDER, 0, cuda_streams_[1]>>>
+              (is_feature_used_by_larger_node,
+               FindBestSplitsForLeafKernel_ARGS(larger_leaf_splits, larger_out, global_num_data_in_larger_leaf,
+                                                1, use_rand, larger_lazy_cost, larger_leaf_constraint_min, larger_leaf_constraint_max,
+                                                larger_monotone_penalty_factor),
+               GlobalMemory_Buffer_ARGS, static_cast<uint32_t>(extra_seed_), active_extra_tree_counter_,
+               larger_leaf_index, pair_split_id, missing_value_policy_, static_cast<uint32_t>(missing_imputation_seed_));
+          } else {
+            FindBestSplitsForLeafKernel_GlobalMemory<USE_SPECIAL, false>
+              <<<num_tasks_, NUM_THREADS_PER_BLOCK_BEST_SPLIT_FINDER, 0, cuda_streams_[1]>>>
+              (is_feature_used_by_larger_node,
+               FindBestSplitsForLeafKernel_ARGS(larger_leaf_splits, larger_out, global_num_data_in_larger_leaf,
+                                                1, use_rand, larger_lazy_cost, larger_leaf_constraint_min, larger_leaf_constraint_max,
+                                                larger_monotone_penalty_factor),
+               GlobalMemory_Buffer_ARGS, static_cast<uint32_t>(extra_seed_), active_extra_tree_counter_,
+               larger_leaf_index, pair_split_id, missing_value_policy_, static_cast<uint32_t>(missing_imputation_seed_));
+          }
         } else {
-          FindBestSplitsForLeafKernel_GlobalMemory<USE_SPECIAL, false>
+          CHECK(!use_monotone_constraints_);
+          FindBestSplitsForLeafKernel_GlobalMemory<false, false>
             <<<num_tasks_, NUM_THREADS_PER_BLOCK_BEST_SPLIT_FINDER, 0, cuda_streams_[1]>>>
             (is_feature_used_by_larger_node,
              FindBestSplitsForLeafKernel_ARGS(larger_leaf_splits, larger_out, global_num_data_in_larger_leaf,
@@ -5611,18 +5659,31 @@ void CUDABestSplitFinder::LaunchFindBestSplitsDiscretizedForLeafKernelInner2(Lau
     const double* larger_lazy_cost = cegb_has_lazy_ ? cuda_cegb_lazy_cost_larger_.RawDataReadOnly() : nullptr;
     if (is_smaller_leaf_valid) {
       CUDASUCCESS_OR_FATAL(cudaStreamWaitEvent(cuda_streams_[0], hist_subtract_done_events_[active_hist_pipeline_], 0));
-      if (use_monotone_constraints_) {
-        FindBestSplitsDiscretizedForLeafKernel<USE_SPECIAL, GAIN_T, true>
-          <<<num_tasks_, NUM_THREADS_PER_BLOCK_BEST_SPLIT_FINDER, 0, cuda_streams_[0]>>>
-          (is_feature_used_by_smaller_node,
-           FindBestSplitsDiscretizedForLeafKernel_ARGS(smaller_leaf_splits, smaller_num_bits_in_histogram_bins,
-                                                       smaller_out, global_num_data_in_smaller_leaf, 0, use_rand,
-                                                       smaller_lazy_cost, smaller_leaf_constraint_min, smaller_leaf_constraint_max,
-                                                       smaller_monotone_penalty_factor),
-           static_cast<uint32_t>(extra_seed_), active_extra_tree_counter_, smaller_leaf_index, pair_split_id,
-           missing_value_policy_, static_cast<uint32_t>(missing_imputation_seed_));
+      if constexpr (USE_SPECIAL) {
+        if (use_monotone_constraints_) {
+          FindBestSplitsDiscretizedForLeafKernel<USE_SPECIAL, GAIN_T, true>
+            <<<num_tasks_, NUM_THREADS_PER_BLOCK_BEST_SPLIT_FINDER, 0, cuda_streams_[0]>>>
+            (is_feature_used_by_smaller_node,
+             FindBestSplitsDiscretizedForLeafKernel_ARGS(smaller_leaf_splits, smaller_num_bits_in_histogram_bins,
+                                                         smaller_out, global_num_data_in_smaller_leaf, 0, use_rand,
+                                                         smaller_lazy_cost, smaller_leaf_constraint_min, smaller_leaf_constraint_max,
+                                                         smaller_monotone_penalty_factor),
+             static_cast<uint32_t>(extra_seed_), active_extra_tree_counter_, smaller_leaf_index, pair_split_id,
+             missing_value_policy_, static_cast<uint32_t>(missing_imputation_seed_));
+        } else {
+          FindBestSplitsDiscretizedForLeafKernel<USE_SPECIAL, GAIN_T, false>
+            <<<num_tasks_, NUM_THREADS_PER_BLOCK_BEST_SPLIT_FINDER, 0, cuda_streams_[0]>>>
+            (is_feature_used_by_smaller_node,
+             FindBestSplitsDiscretizedForLeafKernel_ARGS(smaller_leaf_splits, smaller_num_bits_in_histogram_bins,
+                                                         smaller_out, global_num_data_in_smaller_leaf, 0, use_rand,
+                                                         smaller_lazy_cost, smaller_leaf_constraint_min, smaller_leaf_constraint_max,
+                                                         smaller_monotone_penalty_factor),
+             static_cast<uint32_t>(extra_seed_), active_extra_tree_counter_, smaller_leaf_index, pair_split_id,
+             missing_value_policy_, static_cast<uint32_t>(missing_imputation_seed_));
+        }
       } else {
-        FindBestSplitsDiscretizedForLeafKernel<USE_SPECIAL, GAIN_T, false>
+        CHECK(!use_monotone_constraints_);
+        FindBestSplitsDiscretizedForLeafKernel<false, GAIN_T, false>
           <<<num_tasks_, NUM_THREADS_PER_BLOCK_BEST_SPLIT_FINDER, 0, cuda_streams_[0]>>>
           (is_feature_used_by_smaller_node,
            FindBestSplitsDiscretizedForLeafKernel_ARGS(smaller_leaf_splits, smaller_num_bits_in_histogram_bins,
@@ -5635,18 +5696,31 @@ void CUDABestSplitFinder::LaunchFindBestSplitsDiscretizedForLeafKernelInner2(Lau
     }
     if (is_larger_leaf_valid) {
       CUDASUCCESS_OR_FATAL(cudaStreamWaitEvent(cuda_streams_[1], hist_subtract_done_events_[active_hist_pipeline_], 0));
-      if (use_monotone_constraints_) {
-        FindBestSplitsDiscretizedForLeafKernel<USE_SPECIAL, GAIN_T, true>
-          <<<num_tasks_, NUM_THREADS_PER_BLOCK_BEST_SPLIT_FINDER, 0, cuda_streams_[1]>>>
-          (is_feature_used_by_larger_node,
-           FindBestSplitsDiscretizedForLeafKernel_ARGS(larger_leaf_splits, larger_num_bits_in_histogram_bins,
-                                                       larger_out, global_num_data_in_larger_leaf, 1, use_rand,
-                                                       larger_lazy_cost, larger_leaf_constraint_min, larger_leaf_constraint_max,
-                                                       larger_monotone_penalty_factor),
-           static_cast<uint32_t>(extra_seed_), active_extra_tree_counter_, larger_leaf_index, pair_split_id,
-           missing_value_policy_, static_cast<uint32_t>(missing_imputation_seed_));
+      if constexpr (USE_SPECIAL) {
+        if (use_monotone_constraints_) {
+          FindBestSplitsDiscretizedForLeafKernel<USE_SPECIAL, GAIN_T, true>
+            <<<num_tasks_, NUM_THREADS_PER_BLOCK_BEST_SPLIT_FINDER, 0, cuda_streams_[1]>>>
+            (is_feature_used_by_larger_node,
+             FindBestSplitsDiscretizedForLeafKernel_ARGS(larger_leaf_splits, larger_num_bits_in_histogram_bins,
+                                                         larger_out, global_num_data_in_larger_leaf, 1, use_rand,
+                                                         larger_lazy_cost, larger_leaf_constraint_min, larger_leaf_constraint_max,
+                                                         larger_monotone_penalty_factor),
+             static_cast<uint32_t>(extra_seed_), active_extra_tree_counter_, larger_leaf_index, pair_split_id,
+             missing_value_policy_, static_cast<uint32_t>(missing_imputation_seed_));
+        } else {
+          FindBestSplitsDiscretizedForLeafKernel<USE_SPECIAL, GAIN_T, false>
+            <<<num_tasks_, NUM_THREADS_PER_BLOCK_BEST_SPLIT_FINDER, 0, cuda_streams_[1]>>>
+            (is_feature_used_by_larger_node,
+             FindBestSplitsDiscretizedForLeafKernel_ARGS(larger_leaf_splits, larger_num_bits_in_histogram_bins,
+                                                         larger_out, global_num_data_in_larger_leaf, 1, use_rand,
+                                                         larger_lazy_cost, larger_leaf_constraint_min, larger_leaf_constraint_max,
+                                                         larger_monotone_penalty_factor),
+             static_cast<uint32_t>(extra_seed_), active_extra_tree_counter_, larger_leaf_index, pair_split_id,
+             missing_value_policy_, static_cast<uint32_t>(missing_imputation_seed_));
+        }
       } else {
-        FindBestSplitsDiscretizedForLeafKernel<USE_SPECIAL, GAIN_T, false>
+        CHECK(!use_monotone_constraints_);
+        FindBestSplitsDiscretizedForLeafKernel<false, GAIN_T, false>
           <<<num_tasks_, NUM_THREADS_PER_BLOCK_BEST_SPLIT_FINDER, 0, cuda_streams_[1]>>>
           (is_feature_used_by_larger_node,
            FindBestSplitsDiscretizedForLeafKernel_ARGS(larger_leaf_splits, larger_num_bits_in_histogram_bins,

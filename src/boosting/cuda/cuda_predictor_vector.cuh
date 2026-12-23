@@ -716,12 +716,6 @@ static void LaunchPredictVectorEarlyStop(const DeviceForestView<TThr>& forest, c
   } else if (num_output <= 64) {
     LaunchVectorTileEarlyStop<TIn, TThr, HAS_CAT, FAST_NAN, 2>(forest, rows, tree_begin, num_tree, num_output,
                                                                stage_cols, dev_shared, early_stop, out, stream);
-  } else if (num_output <= 128) {
-    LaunchVectorTileEarlyStop<TIn, TThr, HAS_CAT, FAST_NAN, 4>(forest, rows, tree_begin, num_tree, num_output,
-                                                               stage_cols, dev_shared, early_stop, out, stream);
-  } else if (num_output <= 256) {
-    LaunchVectorTileEarlyStop<TIn, TThr, HAS_CAT, FAST_NAN, 8>(forest, rows, tree_begin, num_tree, num_output,
-                                                               stage_cols, dev_shared, early_stop, out, stream);
   } else {
     LaunchVectorTileEarlyStop<TIn, TThr, HAS_CAT, FAST_NAN, 0>(forest, rows, tree_begin, num_tree, num_output,
                                                                stage_cols, dev_shared, early_stop, out, stream);
@@ -802,13 +796,18 @@ static void LaunchPredictVector(const DeviceForestView<TThr>& forest, const Devi
   } else if (num_output <= 64) {
     LaunchVectorTile8<TIn, TThr, HAS_CAT, FAST_NAN, 2>(forest, rows, tree_begin, num_tree, num_output, stage_cols,
                                                        dev_shared, out, stream);
-  } else if (num_output <= 128) {
-    LaunchVectorTile8<TIn, TThr, HAS_CAT, FAST_NAN, 4>(forest, rows, tree_begin, num_tree, num_output, stage_cols,
-                                                       dev_shared, out, stream);
-  } else if (num_output <= 256) {
-    LaunchVectorTile8<TIn, TThr, HAS_CAT, FAST_NAN, 8>(forest, rows, tree_begin, num_tree, num_output, stage_cols,
-                                                       dev_shared, out, stream);
   } else {
+    if constexpr (FAST_NAN) {
+      if (num_output <= 128) {
+        LaunchVectorTile8<TIn, TThr, HAS_CAT, true, 4>(forest, rows, tree_begin, num_tree, num_output, stage_cols,
+                                                       dev_shared, out, stream);
+        return;
+      } else if (num_output <= 256) {
+        LaunchVectorTile8<TIn, TThr, HAS_CAT, true, 8>(forest, rows, tree_begin, num_tree, num_output, stage_cols,
+                                                       dev_shared, out, stream);
+        return;
+      }
+    }
     LaunchVectorTile8<TIn, TThr, HAS_CAT, FAST_NAN, 0>(forest, rows, tree_begin, num_tree, num_output, stage_cols,
                                                        dev_shared, out, stream);
   }
