@@ -93,21 +93,29 @@ What makes it fast
   boundary in default `mode="sign"` or exact leaf values in `mode="exact"`).
 - **Batched diverse-tree AutoML (`DiverseEnsemble`).** Trains a structurally
   diverse zoo of tree families (leaf-wise GBDT, Extra-Trees GBDT, oblivious
-  trees, GPU DART, Breiman RF/ERT, multi-scale oblique trees, regularized
-  extrapolation-guarded piecewise-linear trees, and skewed-target Huber/`log1p`
-  families) across CV folds (sharing one GPU `Dataset` across all standard,
-  oblique, and imbalanced families, with dedicated datasets for `linear_tree`
-  and `log1p` targets), selects a sparse subset natively in OpenMP C++
-  (`nn_logistic`, `nn_ridge`, `auc_blend`, `pr_auc_blend`, Caruana greedy,
-  CV-gated multiclass temperature calibration), and compiles pure-tree
+  trees, GPU DART, Breiman RF/ERT, multi-scale oblique & supervised MHLD
+  per-node sparse-oblique trees, regularized extrapolation-guarded
+  piecewise-linear trees including GPU/CPU split-time `gbdt_pl_d4`,
+  interaction-masked families, and skewed-target Huber/`log1p` families) across
+  CV folds (sharing one GPU `Dataset` across all standard, oblique, and
+  imbalanced families, with dedicated datasets for `linear_tree`, `log1p`,
+  MHLD sparse-oblique, and per-fold nested CatCTR), selects a sparse subset
+  natively in OpenMP C++ (`nn_logistic`, `nn_ridge`, `auc_blend`,
+  `pr_auc_blend`, exact 11-bit LSD radix-sorted Caruana greedy, CV-gated
+  multiclass temperature calibration), supports native wall-clock `time_limit`
+  budgeting and pre-pipeline datetime string parsing, and compiles pure-tree
   selections into one self-contained `Booster` with embedded `CatCTRPool`
-  (1-way/2-way, multiclass, opt-in v3 RSFC), `FeaturePool` v2 (pairwise numeric
-  interactions + fold-clean relative group-by aggregations + pseudo-categorical
-  quantile binning), and `ObliquePool` (multi-scale random + supervised Ridge +
-  opt-in v2 RankGauss). `preset="max"` / `"tabarena"` adds native C++ 2-stage
-  GPU batched successive halving (`24–67 -> up to 18` diverse champions),
-  auto-enabled native multi-scale RFF kernel blending (`RFFKernelModel`, for
-  uncompressed binary/regression), and CV-gated pure-tree L2 residual stacking.
+  (1-way/2-way, multiclass, schema-aligned strictly nested fold-clean
+  `cat_ctr_nested="auto"`, opt-in v3 RSFC), `FeaturePool` v4 (pairwise numeric
+  interactions, fold-clean relative group-by aggregations, frequency encoding,
+  row statistics, and embedded Sparse Truncated SVD), and `ObliquePool`
+  (multi-scale random + supervised Ridge + v2 RankGauss). `preset="max"` /
+  `"tabarena"` adds native C++ 2-stage GPU batched successive halving (up to 18
+  diverse champions), an up to 3-config native zero-dependency C++/CUDA
+  TabM-mini neural zoo (`tabm_neural`, `tabm_regularized`, `tabm_wide` where
+  eligible), multi-scale RFF kernel v2 blending (`RFFKernelModel`), supervised
+  MHLD sparse-oblique families, and CV-gated pure-tree / hybrid L2 residual
+  stacking.
 - **First-class imbalanced learning, survival & anomaly detection.** Unified
   1-byte `uint8` `row_mult` resampling (RUS, dynamic per-tree Balanced RF/ERT,
   zero-copy ROS, Tomek Links via exact 2-pass $O(2 N_{\min} N F)$ GPU/CPU
@@ -144,22 +152,34 @@ imputed), `DiverseEnsemble` achieves:
 
 | System | Elo | Median Train (s/1K) | Median Predict (s/1K) |
 |---|---:|---:|---:|
-| **Falcata (`preset="max"`)** | **1416** | **16.53** | **0.050** |
+| **Falcata (`preset="max"`)** | **1458** | **50.50** | **0.107** |
+| RealMLP (tuned) | 1425 | 2,791.97 | 0.373 |
 | TabM-A (tuned) | 1408 | 6,015.85 | 0.176 |
+| **Falcata (`preset="standard"`, pure-tree)** | **1403** | **13.89** | **0.035** |
 | TabM (tuned + ensembled) | 1398 | 2,462.02 | 1.988 |
-| **Falcata (`preset="standard"`, pure-tree)** | **1394** | **8.89** | **0.033** |
-| CatBoost (tuned) | 1392 | 1,347.32 | 0.037 |
-| LightGBM (tuned + ensembled) | 1384 | 416.63 | 2.236 |
-| CatBoost (tuned + ensembled) | 1383 | 1,347.32 | 0.364 |
-| **Falcata (`preset="fast"`, pure-tree)** | **1358** | **1.33** | **0.014** |
-| XGBoost (tuned + ensembled) | 1345 | 700.96 | 1.438 |
+| CatBoost (tuned) | 1391 | 1,347.32 | 0.037 |
+| LightGBM (tuned + ensembled) | 1383 | 416.63 | 2.236 |
+| CatBoost (tuned + ensembled) | 1382 | 1,347.32 | 0.364 |
+| **Falcata (`preset="fast"`, pure-tree)** | **1367** | **4.70** | **0.019** |
+| TabM (tuned) | 1365 | 2,462.02 | 0.231 |
+| XGBoost (tuned + ensembled) | 1344 | 700.96 | 1.438 |
 
-On the 10-dataset **Imbalanced AutoML** benchmark (`selector="pr_auc_blend"`),
-`DiverseEnsemble` reaches **`0.50067`** mean PR-AUC with `preset="standard"`
-(1,140 s total, 5/10 head-to-head wins vs AutoGluon-Best) and **`0.50102`**
-with `preset="max"`, beating FLAML (`0.48598`) and AutoGluon-Medium
-(`0.49216`) and tracking within `0.0015` of 4-minute/dataset AutoGluon-Best
-(`0.50250`) while compiling pure-tree models into a single native `Booster`.
+Head-to-head across all 51 TabArena-Lite datasets, `preset="max"` beats
+CatBoost (tuned + ensembled) on **72.5%** (37/51), XGBoost (tuned + ensembled)
+on **76.5%** (39/51), LightGBM (tuned + ensembled) on **66.7%** (34/51), and
+TabM (tuned + ensembled) on **52.9%** (27/51); pure-tree `preset="standard"`
+breaks **1400 Elo** while beating CatBoost (tuned + ensembled) on **58.8%**
+(30/51) in **13.9 s/1K** median training time.
+
+On the 10-dataset **Imbalanced AutoML** benchmark (`selector="pr_auc_blend"`,
+matched `time_limit=240` s per dataset), `DiverseEnsemble` beats AutoGluon-Best
+(`0.50250`, 2,429.7 s fit, 46.1 s infer) on both `preset="max"` (**`0.50321`**
+mean PR-AUC, `+0.00071`, 1,576.9 s fit, 2.18 s infer — **21.1×** faster
+inference) and pure-tree `preset="standard"` (**`0.50295`** mean PR-AUC,
+`+0.00045`, 1,458.7 s fit, 0.87 s infer — **53.1×** faster inference), while
+`preset="fast"` reaches **`0.50188`** in **487.0 s** total fit (**5.0×** faster
+training and **94.7×** faster inference than AutoGluon-Best), well ahead of
+AutoGluon-Medium (`0.49216`) and FLAML (`0.48598`).
 
 Correctness discipline
 ----------------------

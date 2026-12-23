@@ -302,6 +302,7 @@ falcata.DiverseEnsemble(
     cat_ctr_max_order="auto",              # "auto" | 1 | 2
     cat_ctr_max_pairs="auto",              # "auto" or int >= 0
     cat_ctr_priors="auto",                 # "auto" or Sequence[float]
+    cat_ctr_nested="auto",                 # "auto" | True | False (schema-aligned nested fold-clean CatCTR)
     cat_high_card_threshold=256,
     small_n_scaling=True,
     auto_max_bin=True,
@@ -309,19 +310,32 @@ falcata.DiverseEnsemble(
     promote_binary_cats=True,
     feature_interactions="auto",           # "auto" | True | False
     groupby_aggs="auto",                   # "auto" | True | False
-    cat_ctr_rsfc=False,                    # False | "auto" | True (CatCTRPool v3 RSFC)
-    oblique_rank_gauss=False,              # False | "auto" | True (ObliquePool v2 RankGauss)
+    freq_encoding="auto",                  # "auto" | True | False
+    row_stats="auto",                      # "auto" | True | False
+    parse_datetimes="auto",                # "auto" | True | False
+    sparse_svd="auto",                     # "auto" | True | False (FeaturePool v4 embedded Sparse SVD)
+    sparse_svd_rank=16,
+    cat_ctr_rsfc=None,                     # None (False) | False | "auto" | True (CatCTRPool v3 RSFC)
+    oblique_rank_gauss=None,               # None ("auto" on max/tabarena, False otherwise) | "auto" | True | False
     n_repeats=None,                        # None ("auto" on max/tabarena, 1 otherwise) | "auto" | int
     sparse_pruning="auto",                 # "auto" | True | False
     sparse_missing_threshold=0.95,
-    rff_kernel=None,                       # None ("auto" on max/tabarena for binary/regression when compression=None, False otherwise) | "auto" | True | False
+    sparse_gain_threshold=0.25,
+    sparse_min_oof_gain=1e-4,
+    rff_kernel=None,                       # None ("auto" on max/tabarena when compression=None, False otherwise) | "auto" | True | False
     rff_n_features=256,
+    neural_tabular=None,                   # None ("auto" up to 3-config TabM-mini zoo on max/tabarena when compression=None, False otherwise) | "auto" | True | False
+    neural_k=8,
+    neural_hidden_dim=0,
+    neural_max_epochs=120,
     multiclass_temperature="auto",         # "auto" | True | False
     successive_halving="auto",             # "auto" | True | False
     stage1_nfold=3,
     stage1_rounds=200,
     stage1_early_stopping=30,
     stage2_top_k=18,
+    time_limit=None,                       # Optional soft wall-clock budget in seconds
+    include_sparse_oblique=None,           # None ("auto" on max/tabarena when compression=None, False otherwise) | "auto" | True | False
 )
 ```
 
@@ -329,9 +343,9 @@ Key methods on `DiverseEnsemble`: `fit(X, y, *, fold_ids=None, alphas=None)`, `s
 
 | Symbol | Signature / Fields | Description |
 | --- | --- | --- |
-| `ModelSpec` | `ModelSpec(name, params={}, num_boost_round=None, oblique=False, early_stopping_rounds=None, rows=None, tomek=False, target_transform=None, sparse_pruned=False, archetype=None)` | Candidate family specification for `DiverseEnsemble`. |
+| `ModelSpec` | `ModelSpec(name, params={}, num_boost_round=None, oblique=False, early_stopping_rounds=None, rows=None, tomek=False, target_transform=None, sparse_pruned=False, archetype=None, mask_interactions=False)` | Candidate family specification for `DiverseEnsemble`. |
 | `SelectionResult` | `method`, `weights`, `intercept`, `alpha`, `oof_metric`, `prediction_space`, `n_selected`, `fit_time_s` | Dataclass returned by `select_ensemble_weights()` and `DiverseEnsemble.select()`. |
-| `default_diverse_specs` | `default_diverse_specs(task="binary", *, has_categoricals=False, include_oblique=True, include_imbalanced=False, preset="standard", na_rate=0.0, n_rows=0, nfold=5, min_class_count=0, num_boost_round=500, early_stopping_rounds=50) -> List[ModelSpec]` | Built-in C++ adaptive diverse tree family catalog (`FLC_EnsembleDiverseFamiliesAdaptive`). |
+| `default_diverse_specs` | `default_diverse_specs(task="binary", *, has_categoricals=False, include_oblique=True, include_imbalanced=False, preset="standard", na_rate=0.0, n_rows=0, nfold=5, min_class_count=0, num_boost_round=500, early_stopping_rounds=50, selector=None) -> List[ModelSpec]` | Built-in C++ adaptive diverse tree family catalog (`FLC_EnsembleDiverseFamiliesAdaptiveEx`). |
 | `imbalanced_diverse_specs` | `imbalanced_diverse_specs(preset="standard") -> List[ModelSpec]` | Built-in C++ imbalance-aware tree family catalog (`FLC_EnsembleImbalancedFamilies`, presets `"fast"`, `"standard"`, `"automl"`, `"max"`, `"tabarena"`). |
 | `select_ensemble_weights` | `select_ensemble_weights(oof_raw, y, *, task="binary", method="nn_ridge", fold_ids=None, alphas=None, top_k=5, caruana_steps=50, fit_intercept=True, sample_weight=None, num_threads=0) -> SelectionResult` | Fit sparse non-negative ensemble weights and optional intercept from an `(N, M)` OOF matrix. |
 
@@ -460,6 +474,15 @@ X_tr_ctr = ctr.fit_transform(
     dtype=np.float32,
 )
 X_te_ctr = ctr.transform(X_test, copy_orig=True, dtype=np.float32)
+X_fold_ctr = ctr.transform_nested_fold(  # strictly nested fold-clean CTR aligned to pool schema
+    X_train,
+    y_train,
+    fold_ids=fold_ids,
+    target_fold=0,
+    inner_nfold=8,                # explicit override (default: 4)
+    copy_orig=False,
+    dtype=np.float32,
+)
 ctr.save(path)                # or ctr.to_string()
 ctr = falcata.CatCTRPool.load(path)  # or falcata.CatCTRPool.from_string(text)
 ```
@@ -474,6 +497,13 @@ fp = falcata.FeaturePool(
     max_groupby_pairs=8,
     groupby_prior=5.0,
     min_interaction_gain=0.015,
+    max_freq_cols=0,               # > 0 enables v3 fold-clean frequency encoding
+    min_freq_cardinality=2,
+    enable_row_stats=False,        # True or bitmask enables v3 row-wise summaries
+    enable_low_card_int_groupby=False,
+    svd_rank=0,                    # > 0 enables v4 embedded Sparse Truncated SVD
+    svd_max_terms=4096,
+    svd_seed=42,
     num_threads=0,
 )
 X_tr_fe = fp.fit_transform(
@@ -498,18 +528,43 @@ Embed directly inside a `Booster` via `booster.set_feature_pool(fp)` (when `fp.i
 
 ```python
 rff = falcata.RFFKernelModel(
-    task="regression",        # "regression" | "binary"
+    task="regression",        # "regression" | "binary" | "multiclass"
+    num_class=1,              # 2..64 when task="multiclass"
     n_rff=256,                # 8..2048
     seed=42,
     lambdas=None,             # optional L2 grid
-    max_iter=20,
+    max_iter=None,
     num_threads=0,
 )
 rff.fit_cv(X_train, y_train, fold_ids, sample_weight=None)
 preds = rff.predict(X_test, raw_score=False, num_threads=None)
 ```
 
-Native C++ multi-scale Random Fourier Feature Kernel Ridge / Kernel Logistic model (`FLC_RFFKernelFitCV` / `FLC_RFFKernelPredict`).
+Native C++ multi-scale Random Fourier Feature Kernel Ridge / Kernel Logistic / Multiclass MM model (`FLC_RFFKernelFitCV` / `FLC_RFFKernelFitCVMulticlass` / `FLC_RFFKernelPredict` / `FLC_RFFKernelPredictMulticlass`).
+
+### `falcata.NeuralTabularModel`
+
+```python
+nn = falcata.NeuralTabularModel(
+    task="regression",        # "regression" | "binary" | "multiclass"
+    num_class=1,              # 2..64 when task="multiclass"
+    k_members=8,              # 1..16 BatchEnsemble sub-networks
+    hidden_dim=0,             # 0 = auto
+    max_epochs=120,
+    patience=16,
+    learning_rate=2e-3,
+    weight_decay=1e-3,
+    dropout=0.10,
+    device_type="cuda",       # "cuda" | "cpu"
+    seed=42,
+    num_threads=0,
+    time_limit=None,          # optional wall-clock budget in seconds
+)
+nn.fit_cv(X_num_train, X_cat_train, y_train, fold_ids)
+preds = nn.predict(X_num_test, X_cat_test)
+```
+
+Zero-dependency native C++/CUDA TabM-mini BatchEnsemble MLP with per-fold 64-knot RankGauss numeric preprocessing, Periodic Sinusoidal Embeddings (PLR), and learned categorical embeddings (`FLC_NeuralTabularFitCVEx` / `FLC_NeuralTabularPredictEx`). See [Diverse Ensembles & AutoML](../guides/diverse-ensembles-automl.md).
 
 ---
 
