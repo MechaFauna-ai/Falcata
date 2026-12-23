@@ -21,11 +21,15 @@
 #include <utility>
 #include <vector>
 
+#ifndef FALCATA_QS_HAS_X86
 #if defined(__x86_64__) || defined(_M_X64)
-#include <immintrin.h>
 #define FALCATA_QS_HAS_X86 1
 #else
 #define FALCATA_QS_HAS_X86 0
+#endif
+#endif
+#if FALCATA_QS_HAS_X86
+#include <immintrin.h>
 #endif
 
 #include "../boosting/gbdt.h"
@@ -345,10 +349,14 @@ void BuildBlock(const std::vector<const Tree*>& block_trees,
 }
 
 // Evaluate one block on a single float32 row (QuickScorer scalar path).
-inline double EvalBlockScalarF32(const QuickScorerBlock& blk,
-                                 const float* row,
-                                 bool use_merged,
-                                 uint64_t* bv) {
+// When WritePerTree == false, accumulates directly into *out_ptr in exact tree order.
+// When WritePerTree == true, stores per-tree leaf values into out_ptr[0..blk.num_trees-1].
+template <bool WritePerTree>
+inline void EvalBlockScalarF32Impl(const QuickScorerBlock& blk,
+                                   const float* row,
+                                   bool use_merged,
+                                   uint64_t* bv,
+                                   double* out_ptr) {
   const int W = blk.total_words;
   for (int w = 0; w < W; ++w) {
     bv[w] = ~0ULL;
@@ -425,36 +433,61 @@ inline double EvalBlockScalarF32(const QuickScorerBlock& blk,
     }
   }
 
-  double sum = 0.0;
   const int T = blk.num_trees;
   const double* leaves = blk.leaf_values.data();
   const int32_t* loff = blk.tree_leaf_offset.data();
   if (blk.all_single_word) {
-    for (int t = 0; t < T; ++t) {
-      sum += leaves[loff[t] + CountTrailingZeros64(bv[t])];
+    if constexpr (WritePerTree) {
+      for (int t = 0; t < T; ++t) {
+        out_ptr[t] = leaves[loff[t] + CountTrailingZeros64(bv[t])];
+      }
+    } else {
+      double sum = *out_ptr;
+      for (int t = 0; t < T; ++t) {
+        sum += leaves[loff[t] + CountTrailingZeros64(bv[t])];
+      }
+      *out_ptr = sum;
     }
   } else {
     const int32_t* woff = blk.tree_word_offset.data();
     const int32_t* nws = blk.tree_num_words.data();
-    for (int t = 0; t < T; ++t) {
-      const int base_w = woff[t];
-      const int nw = nws[t];
-      for (int w = 0; w < nw; ++w) {
-        const uint64_t word = bv[base_w + w];
-        if (word != 0ULL) {
-          sum += leaves[loff[t] + (w << 6) + CountTrailingZeros64(word)];
-          break;
+    if constexpr (WritePerTree) {
+      for (int t = 0; t < T; ++t) {
+        const int base_w = woff[t];
+        const int nw = nws[t];
+        double lv = 0.0;
+        for (int w = 0; w < nw; ++w) {
+          const uint64_t word = bv[base_w + w];
+          if (word != 0ULL) {
+            lv = leaves[loff[t] + (w << 6) + CountTrailingZeros64(word)];
+            break;
+          }
+        }
+        out_ptr[t] = lv;
+      }
+    } else {
+      double sum = *out_ptr;
+      for (int t = 0; t < T; ++t) {
+        const int base_w = woff[t];
+        const int nw = nws[t];
+        for (int w = 0; w < nw; ++w) {
+          const uint64_t word = bv[base_w + w];
+          if (word != 0ULL) {
+            sum += leaves[loff[t] + (w << 6) + CountTrailingZeros64(word)];
+            break;
+          }
         }
       }
+      *out_ptr = sum;
     }
   }
-  return sum;
 }
 
-inline double EvalBlockScalarF64(const QuickScorerBlock& blk,
-                                 const double* row,
-                                 bool use_merged,
-                                 uint64_t* bv) {
+inline void EvalBlockScalarF64(const QuickScorerBlock& blk,
+                               const double* row,
+                               bool use_merged,
+                               uint64_t* bv,
+                               double* out_sum) {
   const int W = blk.total_words;
   for (int w = 0; w < W; ++w) {
     bv[w] = ~0ULL;
@@ -529,7 +562,7 @@ inline double EvalBlockScalarF64(const QuickScorerBlock& blk,
     }
   }
 
-  double sum = 0.0;
+  double sum = *out_sum;
   const int T = blk.num_trees;
   const double* leaves = blk.leaf_values.data();
   const int32_t* loff = blk.tree_leaf_offset.data();
@@ -552,7 +585,7 @@ inline double EvalBlockScalarF64(const QuickScorerBlock& blk,
       }
     }
   }
-  return sum;
+  *out_sum = sum;
 }
 
 #if FALCATA_QS_HAS_X86 && (defined(__GNUC__) || defined(__clang__))
@@ -582,6 +615,9 @@ inline bool CpuSupportsAvx2() {
 
 // Branchless 8-row AVX2 kernel reading from an L1-resident column-major feature tile
 // x_t[compact_feat * tile_stride + row_offset .. +7].
+// When WritePerTree == false, accumulates directly into out_ptr[0..7] in tree order.
+// When WritePerTree == true, stores out_ptr[t * 8 + lane] for each tree t in the block.
+template <bool WritePerTree>
 __attribute__((target("avx2")))
 void EvalBlockAvx2Batch8TransposedF32(const QuickScorerBlock& blk,
                                       const float* x_t,
@@ -589,7 +625,7 @@ void EvalBlockAvx2Batch8TransposedF32(const QuickScorerBlock& blk,
                                       int row_offset,
                                       bool use_merged,
                                       uint64_t* bv8,
-                                      double* out_sums8) {
+                                      double* out_ptr) {
   const int W = blk.total_words;
   const __m256i all_ones = _mm256_set1_epi64x(-1LL);
   for (int w = 0; w < W; ++w) {
@@ -800,14 +836,26 @@ void EvalBlockAvx2Batch8TransposedF32(const QuickScorerBlock& blk,
     for (int t = 0; t < T; ++t) {
       const double* tl = leaves + loff[t];
       const uint64_t* wptr = bv8 + static_cast<size_t>(t) * 8;
-      out_sums8[0] += tl[CountTrailingZeros64(wptr[0])];
-      out_sums8[1] += tl[CountTrailingZeros64(wptr[1])];
-      out_sums8[2] += tl[CountTrailingZeros64(wptr[2])];
-      out_sums8[3] += tl[CountTrailingZeros64(wptr[3])];
-      out_sums8[4] += tl[CountTrailingZeros64(wptr[4])];
-      out_sums8[5] += tl[CountTrailingZeros64(wptr[5])];
-      out_sums8[6] += tl[CountTrailingZeros64(wptr[6])];
-      out_sums8[7] += tl[CountTrailingZeros64(wptr[7])];
+      if constexpr (WritePerTree) {
+        double* dst = out_ptr + static_cast<size_t>(t) * 8;
+        dst[0] = tl[CountTrailingZeros64(wptr[0])];
+        dst[1] = tl[CountTrailingZeros64(wptr[1])];
+        dst[2] = tl[CountTrailingZeros64(wptr[2])];
+        dst[3] = tl[CountTrailingZeros64(wptr[3])];
+        dst[4] = tl[CountTrailingZeros64(wptr[4])];
+        dst[5] = tl[CountTrailingZeros64(wptr[5])];
+        dst[6] = tl[CountTrailingZeros64(wptr[6])];
+        dst[7] = tl[CountTrailingZeros64(wptr[7])];
+      } else {
+        out_ptr[0] += tl[CountTrailingZeros64(wptr[0])];
+        out_ptr[1] += tl[CountTrailingZeros64(wptr[1])];
+        out_ptr[2] += tl[CountTrailingZeros64(wptr[2])];
+        out_ptr[3] += tl[CountTrailingZeros64(wptr[3])];
+        out_ptr[4] += tl[CountTrailingZeros64(wptr[4])];
+        out_ptr[5] += tl[CountTrailingZeros64(wptr[5])];
+        out_ptr[6] += tl[CountTrailingZeros64(wptr[6])];
+        out_ptr[7] += tl[CountTrailingZeros64(wptr[7])];
+      }
     }
   } else {
     const int32_t* woff = blk.tree_word_offset.data();
@@ -817,12 +865,18 @@ void EvalBlockAvx2Batch8TransposedF32(const QuickScorerBlock& blk,
       const int base_w = woff[t];
       const int nw = nws[t];
       for (int lane = 0; lane < 8; ++lane) {
+        double lv = 0.0;
         for (int w = 0; w < nw; ++w) {
           const uint64_t word = bv8[static_cast<size_t>(base_w + w) * 8 + lane];
           if (word != 0ULL) {
-            out_sums8[lane] += tl[(w << 6) + CountTrailingZeros64(word)];
+            lv = tl[(w << 6) + CountTrailingZeros64(word)];
             break;
           }
+        }
+        if constexpr (WritePerTree) {
+          out_ptr[static_cast<size_t>(t) * 8 + lane] = lv;
+        } else {
+          out_ptr[lane] += lv;
         }
       }
     }
@@ -830,13 +884,14 @@ void EvalBlockAvx2Batch8TransposedF32(const QuickScorerBlock& blk,
 }
 
 // Branchless 8-row AVX2 kernel for v-QuickScorer (use_merged=false) & RapidScorer (use_merged=true).
+template <bool WritePerTree>
 __attribute__((target("avx2")))
 void EvalBlockAvx2Batch8F32(const QuickScorerBlock& blk,
                             const float* rows_base,
                             int num_cols,
                             bool use_merged,
                             uint64_t* bv8,
-                            double* out_sums8) {
+                            double* out_ptr) {
   const int W = blk.total_words;
   const __m256i all_ones = _mm256_set1_epi64x(-1LL);
   for (int w = 0; w < W; ++w) {
@@ -1054,7 +1109,7 @@ void EvalBlockAvx2Batch8F32(const QuickScorerBlock& blk,
     }
   }
 
-  // Accumulate 8 exit leaf outputs per tree.
+  // Accumulate or emit 8 exit leaf outputs per tree.
   const int T = blk.num_trees;
   const double* leaves = blk.leaf_values.data();
   const int32_t* loff = blk.tree_leaf_offset.data();
@@ -1062,14 +1117,26 @@ void EvalBlockAvx2Batch8F32(const QuickScorerBlock& blk,
     for (int t = 0; t < T; ++t) {
       const double* tl = leaves + loff[t];
       const uint64_t* wptr = bv8 + static_cast<size_t>(t) * 8;
-      out_sums8[0] += tl[CountTrailingZeros64(wptr[0])];
-      out_sums8[1] += tl[CountTrailingZeros64(wptr[1])];
-      out_sums8[2] += tl[CountTrailingZeros64(wptr[2])];
-      out_sums8[3] += tl[CountTrailingZeros64(wptr[3])];
-      out_sums8[4] += tl[CountTrailingZeros64(wptr[4])];
-      out_sums8[5] += tl[CountTrailingZeros64(wptr[5])];
-      out_sums8[6] += tl[CountTrailingZeros64(wptr[6])];
-      out_sums8[7] += tl[CountTrailingZeros64(wptr[7])];
+      if constexpr (WritePerTree) {
+        double* dst = out_ptr + static_cast<size_t>(t) * 8;
+        dst[0] = tl[CountTrailingZeros64(wptr[0])];
+        dst[1] = tl[CountTrailingZeros64(wptr[1])];
+        dst[2] = tl[CountTrailingZeros64(wptr[2])];
+        dst[3] = tl[CountTrailingZeros64(wptr[3])];
+        dst[4] = tl[CountTrailingZeros64(wptr[4])];
+        dst[5] = tl[CountTrailingZeros64(wptr[5])];
+        dst[6] = tl[CountTrailingZeros64(wptr[6])];
+        dst[7] = tl[CountTrailingZeros64(wptr[7])];
+      } else {
+        out_ptr[0] += tl[CountTrailingZeros64(wptr[0])];
+        out_ptr[1] += tl[CountTrailingZeros64(wptr[1])];
+        out_ptr[2] += tl[CountTrailingZeros64(wptr[2])];
+        out_ptr[3] += tl[CountTrailingZeros64(wptr[3])];
+        out_ptr[4] += tl[CountTrailingZeros64(wptr[4])];
+        out_ptr[5] += tl[CountTrailingZeros64(wptr[5])];
+        out_ptr[6] += tl[CountTrailingZeros64(wptr[6])];
+        out_ptr[7] += tl[CountTrailingZeros64(wptr[7])];
+      }
     }
   } else {
     const int32_t* woff = blk.tree_word_offset.data();
@@ -1079,12 +1146,18 @@ void EvalBlockAvx2Batch8F32(const QuickScorerBlock& blk,
       const int base_w = woff[t];
       const int nw = nws[t];
       for (int lane = 0; lane < 8; ++lane) {
+        double lv = 0.0;
         for (int w = 0; w < nw; ++w) {
           const uint64_t word = bv8[static_cast<size_t>(base_w + w) * 8 + lane];
           if (word != 0ULL) {
-            out_sums8[lane] += tl[(w << 6) + CountTrailingZeros64(word)];
+            lv = tl[(w << 6) + CountTrailingZeros64(word)];
             break;
           }
+        }
+        if constexpr (WritePerTree) {
+          out_ptr[static_cast<size_t>(t) * 8 + lane] = lv;
+        } else {
+          out_ptr[lane] += lv;
         }
       }
     }
@@ -1238,10 +1311,11 @@ std::unique_ptr<QuickScorerModel> CompressQuickScorer(
 }
 
 int64_t QuickScorerModel::MemoryBytes() const {
-  int64_t bytes = 0;
+  int64_t bytes = static_cast<int64_t>(model_active_features_.size() * sizeof(int32_t));
   for (const auto& b : blocks_) {
     bytes += static_cast<int64_t>(b.leaf_values.size() * sizeof(double));
     bytes += static_cast<int64_t>(b.active_features.size() * sizeof(int32_t));
+    bytes += static_cast<int64_t>(b.active_compact_features.size() * sizeof(int32_t));
     if (variant_ == QuickScorerVariant::kRapidScorer) {
       bytes += static_cast<int64_t>(b.merged_thr_f32.size() * sizeof(float));
       bytes += static_cast<int64_t>(b.merged_upd_f32_begin.size() * sizeof(int32_t));
@@ -1281,11 +1355,11 @@ void QuickScorerModel::PredictFloat32(const float* data,
   const double inv_avg = (!raw_score && average_divisor_ > 1.0) ? (1.0 / average_divisor_) : 1.0;
   const double bias = constant_bias_;
   const int n_blocks = static_cast<int>(blocks_.size());
-
-  const int n_active = static_cast<int>(model_active_features_.size());
-  const int32_t* active_feats = model_active_features_.data();
   const int64_t stride = static_cast<int64_t>(num_cols);
 
+#if FALCATA_QS_HAS_X86 && (defined(__GNUC__) || defined(__clang__))
+  const int n_active = static_cast<int>(model_active_features_.size());
+  const int32_t* active_feats = model_active_features_.data();
   // Choose an L1-friendly super-tile row count (multiple of 8) so the transposed
   // active-feature buffer fits in ~32 KB L1D and each tree block stays L2-hot across
   // all 8-row AVX2 batches in the super-tile.
@@ -1295,6 +1369,7 @@ void QuickScorerModel::PredictFloat32(const float* data,
     const int by_l1 = (32768 / (n_active * static_cast<int>(sizeof(float)))) & ~7;
     max_tile_rows = std::max(8, std::min(128, by_l1));
   }
+#endif
 
   auto finalize_row = [&](int64_t r_idx, double raw_sum) {
     double s = raw_sum * inv_avg;
@@ -1339,7 +1414,7 @@ void QuickScorerModel::PredictFloat32(const float* data,
             for (int b = 0; b < n_blocks; ++b) {
               const QuickScorerBlock& blk = blocks_[static_cast<size_t>(b)];
               for (int off = 0; off < tn; off += 8) {
-                EvalBlockAvx2Batch8TransposedF32(
+                EvalBlockAvx2Batch8TransposedF32<false>(
                     blk, x_t.data(), tn, off, use_merged, bv.data(), tile_sums.data() + off);
               }
             }
@@ -1348,7 +1423,7 @@ void QuickScorerModel::PredictFloat32(const float* data,
               const QuickScorerBlock& blk = blocks_[static_cast<size_t>(b)];
               for (int off = 0; off < tn; off += 8) {
                 const float* base = data + (tr + off) * stride;
-                EvalBlockAvx2Batch8F32(
+                EvalBlockAvx2Batch8F32<false>(
                     blk, base, num_cols, use_merged, bv.data(), tile_sums.data() + off);
               }
             }
@@ -1364,7 +1439,7 @@ void QuickScorerModel::PredictFloat32(const float* data,
 #else
     (void)use_avx2;
 #endif
-    // Scalar tail (or non-AVX2): also tile block-outer when >= 4 rows remain.
+    // Scalar tail (or non-AVX2): tile block-outer while preserving exact tree accumulation order.
     const int64_t rem = r_end - r;
     if (rem > 0) {
       const int kScalarTile = 32;
@@ -1376,7 +1451,7 @@ void QuickScorerModel::PredictFloat32(const float* data,
           const QuickScorerBlock& blk = blocks_[static_cast<size_t>(b)];
           for (int lr = 0; lr < tn; ++lr) {
             const float* row = data + (tr + lr) * stride;
-            s_sums[lr] += EvalBlockScalarF32(blk, row, use_merged, bv.data());
+            EvalBlockScalarF32Impl<false>(blk, row, use_merged, bv.data(), &s_sums[lr]);
           }
         }
         for (int lr = 0; lr < tn; ++lr) {
@@ -1390,45 +1465,68 @@ void QuickScorerModel::PredictFloat32(const float* data,
   const int64_t active_trees =
       std::max<int64_t>(1, static_cast<int64_t>(stats_.num_single_word_trees) +
                                static_cast<int64_t>(stats_.num_wide_trees));
-  int64_t work_threshold = kMaxSerialBatchWork;
-  if (nthreads > 1) {
-    const bool above_max = (num_rows >= kMaxSerialBatchWork) ||
-                           (num_rows * active_trees >= kMaxSerialBatchWork);
-    const bool below_min = (num_rows < kMinSerialBatchWork) &&
-                           (num_rows * active_trees < kMinSerialBatchWork);
-    if (below_min) {
-      run_range(0, num_rows);
-      return;
-    }
-    if (!above_max) {
-      work_threshold = ProbeSerialBatchWorkThreshold(nthreads);
-      if (num_rows * active_trees < work_threshold) {
-        run_range(0, num_rows);
-        return;
-      }
-    }
-  } else {
+  if (nthreads <= 1) {
     run_range(0, num_rows);
     return;
   }
 
-  // When there are fewer row tiles than threads (e.g. N=1..63 on 8T with AVX2),
-  // parallelize across tree blocks deterministically so every thread stays busy
-  // instead of idling on 1-7 AVX2 tiles.
+  // QuickScorer AVX2 runs ~3x faster per (row x tree) than native scalar traversal.
+  // Under futex-sleeping/passive libgomp (probed == kMaxSerialBatchWork), require
+  // proportionally more work before waking the team so small batches never regress,
+  // while spinning/active runtimes parallelize down to low row-tree counts.
+  const bool is_avx2_batch = use_avx2 && (num_rows >= 8);
+  const int64_t passive_threshold = is_avx2_batch ? int64_t{65536} : int64_t{32768};
+  const bool below_min = (num_rows < kMinSerialBatchWork) &&
+                         (num_rows * active_trees < kMinSerialBatchWork);
+  if (below_min) {
+    run_range(0, num_rows);
+    return;
+  }
+  const bool above_passive =
+      (num_rows >= passive_threshold) ||
+      (num_rows >= (passive_threshold + active_trees - 1) / active_trees);
+  if (!above_passive) {
+    const int64_t probed = ProbeSerialBatchWorkThreshold(nthreads);
+    const int64_t eff_threshold =
+        (probed >= kMaxSerialBatchWork)
+            ? passive_threshold
+            : (is_avx2_batch ? std::min<int64_t>(passive_threshold, probed * 3) : probed);
+    if (num_rows * active_trees < eff_threshold) {
+      run_range(0, num_rows);
+      return;
+    }
+  }
+
+  // When block-parallelism can engage strictly more threads than row-tile parallelism
+  // (min(nthreads, n_blocks) > n_tiles8), parallelize across tree blocks and reduce
+  // per-tree leaf values in exact block/tree order so results are bit-for-bit identical
+  // to single-threaded execution regardless of thread count or floating-point cancellation.
   const int64_t n_tiles8 = num_rows / 8;
+  const int max_block_threads = std::min(nthreads, n_blocks);
+  int32_t total_active_trees = 0;
+  for (const auto& b : blocks_) {
+    total_active_trees += b.num_trees;
+  }
+  const bool fits_leaf_buf =
+      (total_active_trees > 0) && (num_rows <= int64_t{524288} / total_active_trees);
   const bool use_block_par =
-      (n_blocks >= 4) &&
-      ((use_avx2 && n_tiles8 < static_cast<int64_t>(nthreads)) ||
-       (!use_avx2 && num_rows < static_cast<int64_t>(nthreads)));
+      (n_blocks >= 4) && fits_leaf_buf &&
+      ((use_avx2 && n_tiles8 < static_cast<int64_t>(max_block_threads)) ||
+       (!use_avx2 && num_rows < static_cast<int64_t>(max_block_threads)));
   if (use_block_par) {
-    std::vector<double> partial(static_cast<size_t>(nthreads) * static_cast<size_t>(num_rows), 0.0);
-    int actual_active_nt = 1;
-    const int64_t n_aligned = use_avx2 ? (n_tiles8 * 8) : 0;
-    std::vector<float> x_t_small;
+    std::vector<int32_t> block_tree_offset(static_cast<size_t>(n_blocks) + 1, 0);
+    for (int b = 0; b < n_blocks; ++b) {
+      block_tree_offset[static_cast<size_t>(b + 1)] =
+          block_tree_offset[static_cast<size_t>(b)] + blocks_[static_cast<size_t>(b)].num_trees;
+    }
 #if FALCATA_QS_HAS_X86 && (defined(__GNUC__) || defined(__clang__))
+    const int64_t bp_tiles8 = use_avx2 ? n_tiles8 : 0;
+    const int64_t n_aligned = bp_tiles8 * 8;
     const bool use_avx2_bp = use_avx2 && (n_aligned > 0);
-    const bool use_t_bp = use_avx2_bp && can_transpose &&
-                          (n_aligned * static_cast<int64_t>(n_active) * static_cast<int64_t>(sizeof(float)) <= 65536);
+    const bool use_t_bp =
+        use_avx2_bp && can_transpose &&
+        (n_aligned * static_cast<int64_t>(n_active) * static_cast<int64_t>(sizeof(float)) <= 65536);
+    std::vector<float> x_t_small;
     if (use_t_bp) {
       x_t_small.resize(static_cast<size_t>(n_active) * static_cast<size_t>(n_aligned));
       for (int64_t lr = 0; lr < n_aligned; ++lr) {
@@ -1439,12 +1537,18 @@ void QuickScorerModel::PredictFloat32(const float* data,
         }
       }
     }
+    std::vector<double> tile_tree_leaves(
+        static_cast<size_t>(bp_tiles8) * static_cast<size_t>(total_active_trees) * 8);
+    const int64_t r_scalar_start = n_aligned;
 #else
-    const bool use_avx2_bp = false;
-    const bool use_t_bp = false;
-    (void)use_avx2_bp;
-    (void)use_t_bp;
+    const int64_t bp_tiles8 = 0;
+    const int64_t r_scalar_start = 0;
 #endif
+    const int64_t n_scalar = num_rows - r_scalar_start;
+    std::vector<double> scalar_tree_leaves(
+        static_cast<size_t>(n_scalar) * static_cast<size_t>(total_active_trees));
+    const int64_t total_reduce_items = bp_tiles8 + n_scalar;
+
     #pragma omp parallel num_threads(nthreads)
     {
       const int tid = omp_get_thread_num();
@@ -1454,58 +1558,95 @@ void QuickScorerModel::PredictFloat32(const float* data,
       const int nt = 1;
 #endif
       const int eff_nt = std::min(nt, n_blocks);
-      if (tid == 0) {
-        actual_active_nt = eff_nt;
-      }
       if (tid < eff_nt) {
         const int b0 = (n_blocks * tid) / eff_nt;
         const int b1 = (n_blocks * (tid + 1)) / eff_nt;
-        double* my_sums = partial.data() + static_cast<size_t>(tid) * static_cast<size_t>(num_rows);
-        int64_t r_scalar_start = 0;
 #if FALCATA_QS_HAS_X86 && (defined(__GNUC__) || defined(__clang__))
         if (use_avx2_bp) {
           std::vector<uint64_t> bv8(static_cast<size_t>(max_words) * 8);
           for (int b = b0; b < b1; ++b) {
             const QuickScorerBlock& blk = blocks_[static_cast<size_t>(b)];
-            for (int off = 0; off < static_cast<int>(n_aligned); off += 8) {
+            const size_t tree_off = static_cast<size_t>(block_tree_offset[static_cast<size_t>(b)]);
+            for (int64_t ti = 0; ti < bp_tiles8; ++ti) {
+              double* dst = tile_tree_leaves.data() +
+                            (static_cast<size_t>(ti) * static_cast<size_t>(total_active_trees) +
+                             tree_off) * 8;
+              const int off = static_cast<int>(ti * 8);
               if (use_t_bp) {
-                EvalBlockAvx2Batch8TransposedF32(
+                EvalBlockAvx2Batch8TransposedF32<true>(
                     blk, x_t_small.data(), static_cast<int>(n_aligned), off, use_merged,
-                    bv8.data(), my_sums + off);
+                    bv8.data(), dst);
               } else {
-                EvalBlockAvx2Batch8F32(
+                EvalBlockAvx2Batch8F32<true>(
                     blk, data + static_cast<int64_t>(off) * stride, num_cols, use_merged,
-                    bv8.data(), my_sums + off);
+                    bv8.data(), dst);
               }
             }
           }
-          r_scalar_start = n_aligned;
         }
 #endif
-        if (r_scalar_start < num_rows) {
+        if (n_scalar > 0) {
           std::vector<uint64_t> bv(static_cast<size_t>(max_words));
           for (int b = b0; b < b1; ++b) {
             const QuickScorerBlock& blk = blocks_[static_cast<size_t>(b)];
-            for (int64_t rr = r_scalar_start; rr < num_rows; ++rr) {
-              my_sums[rr] += EvalBlockScalarF32(blk, data + rr * stride, use_merged, bv.data());
+            const size_t tree_off = static_cast<size_t>(block_tree_offset[static_cast<size_t>(b)]);
+            for (int64_t si = 0; si < n_scalar; ++si) {
+              double* dst = scalar_tree_leaves.data() +
+                            static_cast<size_t>(si) * static_cast<size_t>(total_active_trees) +
+                            tree_off;
+              EvalBlockScalarF32Impl<true>(
+                  blk, data + (r_scalar_start + si) * stride, use_merged, bv.data(), dst);
             }
           }
         }
       }
-    }
-    for (int64_t rr = 0; rr < num_rows; ++rr) {
-      double s = bias;
-      for (int t = 0; t < actual_active_nt; ++t) {
-        s += partial[static_cast<size_t>(t) * static_cast<size_t>(num_rows) + static_cast<size_t>(rr)];
+
+      #pragma omp barrier
+
+      // Phase 2: Reduce each tile / scalar row in exact sequential tree order [0..T-1].
+      #pragma omp for schedule(static)
+      for (int64_t item = 0; item < total_reduce_items; ++item) {
+#if FALCATA_QS_HAS_X86 && (defined(__GNUC__) || defined(__clang__))
+        if (item < bp_tiles8) {
+          double sums8[8] = {bias, bias, bias, bias, bias, bias, bias, bias};
+          const double* base =
+              tile_tree_leaves.data() +
+              static_cast<size_t>(item) * static_cast<size_t>(total_active_trees) * 8;
+          for (int32_t t = 0; t < total_active_trees; ++t) {
+            const double* lv = base + static_cast<size_t>(t) * 8;
+            sums8[0] += lv[0];
+            sums8[1] += lv[1];
+            sums8[2] += lv[2];
+            sums8[3] += lv[3];
+            sums8[4] += lv[4];
+            sums8[5] += lv[5];
+            sums8[6] += lv[6];
+            sums8[7] += lv[7];
+          }
+          for (int lane = 0; lane < 8; ++lane) {
+            finalize_row(item * 8 + lane, sums8[lane]);
+          }
+          continue;
+        }
+#endif
+        const int64_t si = item - bp_tiles8;
+        double s = bias;
+        const double* base =
+            scalar_tree_leaves.data() +
+            static_cast<size_t>(si) * static_cast<size_t>(total_active_trees);
+        for (int32_t t = 0; t < total_active_trees; ++t) {
+          s += base[t];
+        }
+        finalize_row(r_scalar_start + si, s);
       }
-      finalize_row(rr, s);
     }
     return;
   }
 
   if (use_avx2) {
-    // Partition full 8-row AVX2 tiles across threads so no thread gets an unnecessary scalar tail;
-    // assign any trailing (< 8) rows to a thread with fewer full tiles for balanced execution.
+    // Partition full 8-row AVX2 tiles across threads so no thread gets an unnecessary scalar tail.
+    // Floor-based (n_tiles8 * tid) / nt always assigns floor(n_tiles8 / nt) (the minimum tile
+    // count) to tid == 0, so assign any trailing (< 8) scalar rows to tid == 0 for balance.
     const int64_t tail_begin = n_tiles8 * 8;
     const bool has_tail = (tail_begin < num_rows);
     if (n_tiles8 == 0) {
@@ -1525,7 +1666,7 @@ void QuickScorerModel::PredictFloat32(const float* data,
       if (t0 < t1) {
         run_range(t0 * 8, t1 * 8);
       }
-      if (has_tail && tid == static_cast<int>(n_tiles8 % static_cast<int64_t>(nt))) {
+      if (has_tail && tid == 0) {
         run_range(tail_begin, num_rows);
       }
     }
@@ -1582,7 +1723,7 @@ void QuickScorerModel::PredictFloat64(const double* data,
       for (int b = 0; b < n_blocks; ++b) {
         const QuickScorerBlock& blk = blocks_[static_cast<size_t>(b)];
         for (int lr = 0; lr < tn; ++lr) {
-          sums[lr] += EvalBlockScalarF64(blk, data + (tr + lr) * stride, use_merged, bv.data());
+          EvalBlockScalarF64(blk, data + (tr + lr) * stride, use_merged, bv.data(), &sums[lr]);
         }
       }
       for (int lr = 0; lr < tn; ++lr) {
@@ -1606,13 +1747,24 @@ void QuickScorerModel::PredictFloat64(const double* data,
     run_range(0, num_rows);
     return;
   }
-  const bool above_max = (num_rows >= kMaxSerialBatchWork) ||
-                         (num_rows * active_trees >= kMaxSerialBatchWork);
+  constexpr int64_t kPassiveScalarThreshold = 32768;
   const bool below_min = (num_rows < kMinSerialBatchWork) &&
                          (num_rows * active_trees < kMinSerialBatchWork);
-  if (below_min || (!above_max && num_rows * active_trees < ProbeSerialBatchWorkThreshold(nthreads))) {
+  if (below_min) {
     run_range(0, num_rows);
     return;
+  }
+  const bool above_passive =
+      (num_rows >= kPassiveScalarThreshold) ||
+      (num_rows >= (kPassiveScalarThreshold + active_trees - 1) / active_trees);
+  if (!above_passive) {
+    const int64_t probed = ProbeSerialBatchWorkThreshold(nthreads);
+    const int64_t eff_threshold =
+        (probed >= kMaxSerialBatchWork) ? kPassiveScalarThreshold : probed;
+    if (num_rows * active_trees < eff_threshold) {
+      run_range(0, num_rows);
+      return;
+    }
   }
 
   #pragma omp parallel num_threads(nthreads)

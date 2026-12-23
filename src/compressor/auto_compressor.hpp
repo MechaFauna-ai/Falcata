@@ -106,6 +106,18 @@ struct DeviceCostModel {
   int64_t ComputeCrossoverRows(int itemsize, int num_threads) const;
 };
 
+struct SmallBatchCpuTiming {
+  double t_n1 = 0.0;
+  double t_n8 = 0.0;
+  double t_n16 = 0.0;
+};
+
+// Scores a parity-verified CPU candidate using only measured batch sizes strictly below
+// crossover_rows (falling back to N=1 when crossover_rows <= 8 or cal_rows < 8).
+double ScoreSmallBatchCpuCandidate(const SmallBatchCpuTiming& timing,
+                                   int64_t crossover_rows,
+                                   int64_t cal_rows);
+
 struct AotCCompiledHandle;
 
 /*!

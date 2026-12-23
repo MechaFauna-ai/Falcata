@@ -251,3 +251,74 @@ def test_quickscorer_zero_threshold_sanitization_parity(use_missing: bool, zero_
     for nt in (1, 4):
         np.testing.assert_allclose(qs.predict(X_te, num_threads=nt), ref32, rtol=1e-11, atol=1e-11)
     np.testing.assert_allclose(qs.predict(X_te.astype(np.float64), num_threads=4), ref64, rtol=1e-11, atol=1e-11)
+
+
+@pytest.mark.parametrize("variant", ["quickscorer", "v-quickscorer", "rapidscorer"])
+@pytest.mark.parametrize("order_case", ["cancel_then_one", "one_swallowed_then_cancel"])
+def test_quickscorer_block_parallel_exact_tree_order_cancellation(variant: str, order_case: str) -> None:
+    """Block-parallel QuickScorer must match native/1T bit-for-bit under catastrophic cancellation."""
+    n_trees = 1024
+    # Build a synthetic 1024-stump Falcata text model where every row takes leaf 0 (x[0] <= 0.0).
+    # Tree 0 has +1e16; depending on order_case either tree 512=-1e16 and tree 576=+1.0 (sum=1.0),
+    # or tree 1=+1.0 and tree 512=-1e16 (sum=0.0 because 1e16+1.0==1e16 in float64).
+    lines = [
+        "tree",
+        "version=v4",
+        "num_class=1",
+        "num_tree_per_iteration=1",
+        "label_index=0",
+        "max_feature_idx=0",
+        "objective=regression",
+        "feature_names=f0",
+        "feature_infos=[0:1]",
+        "",
+    ]
+    for t in range(n_trees):
+        v0 = 0.0
+        if order_case == "cancel_then_one":
+            if t == 0:
+                v0 = 1e16
+            elif t == 512:
+                v0 = -1e16
+            elif t == 576:
+                v0 = 1.0
+        else:
+            if t == 0:
+                v0 = 1e16
+            elif t == 1:
+                v0 = 1.0
+            elif t == 512:
+                v0 = -1e16
+        lines.extend(
+            [
+                f"Tree={t}",
+                "num_leaves=2",
+                "num_cat=0",
+                "split_feature=0",
+                "split_gain=1",
+                "threshold=0.5",
+                "decision_type=2",
+                "left_child=-1",
+                "right_child=-2",
+                f"leaf_value={v0:.17g} 0",
+                "leaf_weight=1 1",
+                "leaf_count=1 1",
+                "internal_value=0",
+                "internal_weight=2",
+                "internal_count=2",
+                "is_linear=0",
+                "shrinkage=1",
+                "",
+            ]
+        )
+    bst = flc.Booster(model_str="\n".join(lines))
+    qs = bst.compress(variant)
+    expected_val = 1.0 if order_case == "cancel_then_one" else 0.0
+    X = np.zeros((64, 1), dtype=np.float32)
+
+    for n in (1, 7, 8, 9, 16, 64):
+        ref = bst.predict(X[:n], device="cpu", num_threads=1)
+        np.testing.assert_array_equal(ref, np.full(n, expected_val, dtype=np.float64))
+        for nt in (1, 2, 4, 8, 16):
+            pred = qs.predict(X[:n], num_threads=nt)
+            np.testing.assert_array_equal(pred, ref)

@@ -11,6 +11,8 @@
 #include <limits>
 #include <vector>
 
+#include "../../src/compressor/auto_compressor.hpp"
+
 namespace {
 
 BoosterHandle TrainSmallRegressionBooster(int32_t nrow, int32_t ncol, int n_rounds) {
@@ -249,4 +251,46 @@ TEST(PredictAutoRoute, PredictForMatAutoParityCPUAndCUDA) {
   EXPECT_LE(diag_def[0], diag_1t[0]);
 
   EXPECT_EQ(FLC_BoosterFree(booster), 0);
+}
+
+TEST(PredictAutoRoute, SmallBatchCpuCandidateScoringRespectsCrossover) {
+  using Falcata::Compressor::ScoreSmallBatchCpuCandidate;
+  using Falcata::Compressor::SmallBatchCpuTiming;
+
+  // Candidate A: faster at N=1 (20 us), slower at N=8 (120 us) and N=16 (240 us).
+  // Candidate B: slower at N=1 (40 us), faster at N=8 (50 us) and N=16 (90 us).
+  const SmallBatchCpuTiming cand_a{20e-6, 120e-6, 240e-6};
+  const SmallBatchCpuTiming cand_b{40e-6, 50e-6, 90e-6};
+
+  // For crossover <= 8 (including crossover == 1, 2, 7, 8), N=8 is routed to GPU,
+  // so only N=1 timing must be used: Candidate A wins strictly.
+  for (int64_t crossover : {1, 2, 5, 7, 8}) {
+    const double sa = ScoreSmallBatchCpuCandidate(cand_a, crossover, 1024);
+    const double sb = ScoreSmallBatchCpuCandidate(cand_b, crossover, 1024);
+    EXPECT_DOUBLE_EQ(sa, 20e-6) << "crossover=" << crossover;
+    EXPECT_DOUBLE_EQ(sb, 40e-6) << "crossover=" << crossover;
+    EXPECT_LT(sa, sb) << "crossover=" << crossover;
+  }
+
+  // For 9 <= crossover <= 16, N=1 and N=8 are strictly below crossover (N=16 is GPU-served).
+  for (int64_t crossover : {9, 12, 16}) {
+    const double sa = ScoreSmallBatchCpuCandidate(cand_a, crossover, 1024);
+    const double sb = ScoreSmallBatchCpuCandidate(cand_b, crossover, 1024);
+    EXPECT_NEAR(sa, std::sqrt(20e-6 * 120e-6), 1e-15);
+    EXPECT_NEAR(sb, std::sqrt(40e-6 * 50e-6), 1e-15);
+    EXPECT_LT(sb, sa) << "crossover=" << crossover;
+  }
+
+  // For 17 <= crossover <= 64, N=1 and N=16 are strictly below crossover.
+  for (int64_t crossover : {17, 32, 64}) {
+    const double sa = ScoreSmallBatchCpuCandidate(cand_a, crossover, 1024);
+    const double sb = ScoreSmallBatchCpuCandidate(cand_b, crossover, 1024);
+    EXPECT_NEAR(sa, std::sqrt(20e-6 * 240e-6), 1e-15);
+    EXPECT_NEAR(sb, std::sqrt(40e-6 * 90e-6), 1e-15);
+    EXPECT_LT(sb, sa) << "crossover=" << crossover;
+  }
+
+  // Small calibration set (cal_rows < 8 or < 16) falls back cleanly to available sizes.
+  EXPECT_DOUBLE_EQ(ScoreSmallBatchCpuCandidate(cand_a, 32, 4), 20e-6);
+  EXPECT_NEAR(ScoreSmallBatchCpuCandidate(cand_a, 32, 12), std::sqrt(20e-6 * 120e-6), 1e-15);
 }
