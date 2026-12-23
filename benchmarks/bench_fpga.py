@@ -222,15 +222,16 @@ def run_ecp5_pnr_5seeds(export_dir: Path, seeds: List[int], freq_mhz: float = 10
             }
         dt = time.perf_counter() - ts
         txt = rp.stdout + "\n" + rp.stderr
-        m_fmax = re.search(r"Max frequency for clock '[^']+':\s*([\d.]+)\s*MHz", txt)
+        fmax_matches = re.findall(r"Max frequency for clock '[^']+':\s*([\d.]+)\s*MHz", txt)
         m_comb = re.search(r"TRELLIS_COMB:\s*(\d+)/\s*(\d+)", txt)
         m_ff = re.search(r"TRELLIS_FF:\s*(\d+)/\s*(\d+)", txt)
-        ok = m_fmax is not None
+        routed_fmax = float(fmax_matches[-1]) if fmax_matches else None
+        ok = (rp.returncode == 0) and (routed_fmax is not None)
         return {
             "seed": seed,
             "ok": ok,
             "rc": rp.returncode,
-            "fmax_mhz": float(m_fmax.group(1)) if m_fmax else None,
+            "fmax_mhz": routed_fmax,
             "lut4_used": int(m_comb.group(1)) if m_comb else None,
             "lut4_cap": int(m_comb.group(2)) if m_comb else 83640,
             "ff_used": int(m_ff.group(1)) if m_ff else None,
@@ -318,16 +319,17 @@ def run_gowin_pnr_5seeds(export_dir: Path, seeds: List[int], freq_mhz: float = 5
             }
         dt = time.perf_counter() - ts
         txt = rp.stdout + "\n" + rp.stderr
-        m_fmax = re.search(r"Max frequency for clock '[^']+':\s*([\d.]+)\s*MHz", txt)
+        fmax_matches = re.findall(r"Max frequency for clock '[^']+':\s*([\d.]+)\s*MHz", txt)
         m_lut = re.search(r"LUT:\s*(\d+)/\s*(\d+)", txt)
         m_dff = re.search(r"DFF:\s*(\d+)/\s*(\d+)", txt)
         m_alu = re.search(r"ALU:\s*(\d+)/\s*(\d+)", txt)
-        ok = m_fmax is not None
+        routed_fmax = float(fmax_matches[-1]) if fmax_matches else None
+        ok = (rp.returncode == 0) and (routed_fmax is not None)
         return {
             "seed": seed,
             "ok": ok,
             "rc": rp.returncode,
-            "fmax_mhz": float(m_fmax.group(1)) if m_fmax else None,
+            "fmax_mhz": routed_fmax,
             "lut4_used": (int(m_lut.group(1)) if m_lut else 0) + (int(m_alu.group(1)) if m_alu else 0),
             "ff_used": int(m_dff.group(1)) if m_dff else None,
             "pnr_time_s": round(dt, 2),
@@ -390,7 +392,7 @@ def run_h4_quantized_comparator_ablation(
 
     F = meta["num_features"]
     used_feats = sorted({f for f, _ in comp_pairs})
-    for bits, int_bits in [(8, 4), (12, 4), (16, 6), (18, 8)]:
+    for bits, int_bits in [(8, 3), (12, 4), (16, 6), (18, 8)]:
         fb = bits - int_bits
         qdir = export_dir_base / f"h4_q{bits}"
         (qdir / "rtl").mkdir(parents=True, exist_ok=True)

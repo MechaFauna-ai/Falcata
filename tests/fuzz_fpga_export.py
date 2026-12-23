@@ -147,21 +147,43 @@ def fuzz_malformed_inputs(tmp_root: Path):
     except FalcataError:
         pass
 
-    # Vector leaf refusal (multi-target)
+    # Vector leaf refusal (multi-target model loaded directly so it always runs on CPU-only builds too)
+    vec_model_str = (
+        "tree\n"
+        "version=v4\n"
+        "num_class=2\n"
+        "num_tree_per_iteration=1\n"
+        "label_index=0\n"
+        "max_feature_idx=1\n"
+        "objective=multi_regression num_class:2\n"
+        "feature_names=f0 f1\n"
+        "feature_infos=none none\n\n"
+        "Tree=0\n"
+        "num_leaves=2\n"
+        "num_cat=0\n"
+        "split_feature=0\n"
+        "split_gain=1\n"
+        "threshold=0.0\n"
+        "decision_type=2\n"
+        "left_child=-1\n"
+        "right_child=-2\n"
+        "leaf_value_dim=2\n"
+        "leaf_value=0.1 -0.1 0.2 -0.2\n"
+        "leaf_weight=1 1\n"
+        "leaf_count=1 1\n"
+        "internal_value=0\n"
+        "internal_weight=2\n"
+        "internal_count=2\n"
+        "is_linear=0\n"
+        "shrinkage=1\n\n"
+        "end of trees\n"
+    )
+    m_vec = flc.Booster(model_str=vec_model_str)
     try:
-        Y2 = np.column_stack([y, -y]).astype(np.float32)
-        m_vec = flc.train(
-            {"objective": "regression", "num_leaves": 7, "verbose": -1, "num_threads": 2},
-            flc.Dataset(X, label=Y2),
-            num_boost_round=2,
-        )
-        try:
-            m_vec.export_fpga(tmp_root / "vec_fail")
-            raise AssertionError("Expected vector-leaf refusal")
-        except FalcataError:
-            pass
-    except Exception:
-        pass  # if multi-target syntax differs, skip cleanly
+        m_vec.export_fpga(tmp_root / "vec_fail")
+        raise AssertionError("Expected vector-leaf refusal")
+    except FalcataError:
+        pass
 
     print("  [PASS] Malformed JSON, C ABI null-pointer, and unsupported-model refusal fuzzing", flush=True)
 

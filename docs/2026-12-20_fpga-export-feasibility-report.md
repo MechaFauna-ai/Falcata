@@ -159,7 +159,7 @@ Key insight: switching from `float32` to `binned` on the same chip doesn't just 
 
 | Dataset / Model | Format | Cmp Bank LUTs (XC7) | Carry4 | Logic Levels | Rows w/ ≥1 Wrong Leaf | Tree Decision Mismatch | Max Score Diff |
 |---|---|---:|---:|---:|---:|---:|---:|
-| **`T100_L63_F20`** (standardized synthetic, 2,825 cmps) | `ap_fixed<8,3>` | 1,261 | 0 | 5 | 92.38% | 3.36% | 1.216 |
+| **`T100_L63_F20`** (standardized synthetic, 2,825 cmps) | `ap_fixed<8,3>` | 2,082 | 0 | 6 | 92.38% | 3.36% | 1.216 |
 | | `ap_fixed<12,4>` | 3,996 | 0 | 6 | **27.35%** | 0.43% | 0.635 |
 | | `ap_fixed<16,6>` | 3,619 | 2,825 | 16 | 7.07% | 0.10% | 0.486 |
 | | `Exact float32` (Falcata) | 15,393 | 5,650 | 17 | **0.00%** | **0.00%** | **0.000** |

@@ -225,7 +225,7 @@ def plot_ablations_exact_vs_quant(data: dict) -> None:
     # Panel 1: Comparator bank LUT6 area vs row routing disagreement rate
     style_ax(ax1)
     modes = [
-        ("ap_fixed<8,3>", "ap_fixed_8_4", "ap_fixed_8_3"),
+        ("ap_fixed<8,3>", "ap_fixed_8_3", "ap_fixed_8_3"),
         ("ap_fixed<12,4>", "ap_fixed_12_4", "ap_fixed_12_4"),
         ("ap_fixed<16,6>", "ap_fixed_16_6", "ap_fixed_16_6"),
         ("ap_fixed<18,8>", "ap_fixed_18_8", "ap_fixed_18_8"),

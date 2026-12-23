@@ -1312,12 +1312,28 @@ std::vector<TestVector> GenerateAndVerifyTestVectors(const GBDT& gbdt,
               row[static_cast<size_t>(f)] = t;
             }
           } else {
-            double lo = static_cast<double>(fm.bin_edges.front());
-            double hi = static_cast<double>(fm.bin_edges.back());
-            if (!std::isfinite(lo)) lo = -10.0;
-            if (!std::isfinite(hi)) hi = 10.0;
+            double lo = std::numeric_limits<double>::infinity();
+            double hi = -std::numeric_limits<double>::infinity();
+            for (float edge : fm.bin_edges) {
+              if (std::isfinite(edge)) {
+                const double ed = static_cast<double>(edge);
+                if (ed < lo) lo = ed;
+                if (ed > hi) hi = ed;
+              }
+            }
+            if (!std::isfinite(lo) || !std::isfinite(hi) || lo > hi) {
+              lo = -10.0;
+              hi = 10.0;
+            }
             const double span = std::max(1.0, hi - lo);
-            std::uniform_real_distribution<double> rdist(lo - 0.25 * span, hi + 0.25 * span);
+            constexpr double kMaxSampleAbs = 1e37;
+            double sample_lo = std::max(-kMaxSampleAbs, lo - 0.25 * span);
+            double sample_hi = std::min(kMaxSampleAbs, hi + 0.25 * span);
+            if (!std::isfinite(sample_lo) || !std::isfinite(sample_hi) || !(sample_lo < sample_hi)) {
+              sample_lo = -10.0;
+              sample_hi = 10.0;
+            }
+            std::uniform_real_distribution<double> rdist(sample_lo, sample_hi);
             row[static_cast<size_t>(f)] = static_cast<float>(rdist(rng));
           }
         } else {

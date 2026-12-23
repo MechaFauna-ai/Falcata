@@ -314,6 +314,8 @@
     <ClInclude Include="..\src\treelearner\serial_tree_learner.h" />
     <ClInclude Include="..\src\treelearner\split_info.hpp" />
     <ClInclude Include="..\src\treelearner\gradient_discretizer.hpp" />
+    <ClInclude Include="..\src\fpga\fpga_export.hpp" />
+    <ClInclude Include="..\src\fpga\fpga_ir.hpp" />
   </ItemGroup>
   <ItemGroup>
     <ClCompile Include="..\src\application\application.cpp" />
@@ -336,6 +338,9 @@
     <ClCompile Include="..\src\c_api_ebm.cpp" />
     <ClCompile Include="..\src\c_api_survival_forest.cpp" />
     <ClCompile Include="..\src\c_api_catset.cpp" />
+    <ClCompile Include="..\src\c_api_fpga.cpp" />
+    <ClCompile Include="..\src\fpga\fpga_export.cpp" />
+    <ClCompile Include="..\src\fpga\fpga_ir.cpp" />
     <ClCompile Include="..\src\io\bin.cpp" />
     <ClCompile Include="..\src\io\config.cpp" />
     <ClCompile Include="..\src\io\config_auto.cpp" />
