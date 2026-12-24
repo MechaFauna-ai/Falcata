@@ -81,7 +81,8 @@ def _record_and_kill(pid, out):
 def pytest_timeout_set_timer(item, settings):
     """Replace pytest-timeout's alarm for a forked test."""
     forked = item.config.getoption("forked", False) or item.get_closest_marker("forked")
-    if not forked or settings.method != "signal":
+    # with timeout_func_only the timer is set in the forked child itself, where pytest-timeout's own alarm works
+    if not forked or settings.method != "signal" or os.getpid() != _SESSION_PID:
         return None
     _running.stacks = tempfile.TemporaryFile("w+", errors="replace")
 

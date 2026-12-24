@@ -6,6 +6,7 @@ import importlib.util
 import itertools
 import json
 import os
+import re
 import shlex
 import shutil
 import subprocess
@@ -901,3 +902,15 @@ def test_nightly_shell_goes_on_after_a_step_exceeds_its_time_limit(nightly_shell
     assert "FAIL: fuzz (45 min, corpus first): exceeded its 3600s time limit" in log
     assert "tests/gates/valid_metric.py" in [c[1] for c in calls if c[0] == "python"]
     assert status.startswith("FAILED ")
+
+
+def test_nightly_step_limits_leave_room_for_the_gates_own_cuda_deadlines():
+    gates = Path(__file__).resolve().parents[1] / "gates"
+    script = (gates / "nightly_local.sh").read_text()
+    for step_name, source, deadline_pattern in (
+        ("lattice", "lattice.py", r"WORKER_TIMEOUT_SEC = (\d+)"),
+        ("perf gate", "perf_gate.py", r'"FALCATA_REMEASURE_TIMEOUT_SEC", "(\d+)"'),
+    ):
+        limit = int(re.search(rf'step "{step_name}[^"]*" (\d+) ', script).group(1))
+        deadline = int(re.search(deadline_pattern, (gates / source).read_text()).group(1))
+        assert limit >= deadline + 300, step_name

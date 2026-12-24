@@ -90,7 +90,9 @@ if [ -n "${GPUQ_JOB_ID:-}" ] && command -v gpuq >/dev/null 2>&1; then
 fi
 
 # Every step has its own time limit, so that a hung one cannot use up the job's
-# budget and leave the later steps unrun. TERM first, KILL 30s later.
+# budget and leave the later steps unrun. TERM first, KILL 30s later. The limit
+# of a gate with its own CUDA deadline (lattice, perf gate: 1800s) lies above
+# that deadline, so the gate cleans up and returns 125, which stops the night.
 bounded() { local limit="$1"; shift; timeout --kill-after=30 "$limit" "$@"; }
 
 step() {  # step <name> <limit seconds> <command...>
@@ -118,7 +120,7 @@ step() {  # step <name> <limit seconds> <command...>
 
 log "-> build CUDA wheel"
 bounded 1800 bash tests/gates/ci_build.sh >>"$LOG" 2>&1 || abort "build CUDA wheel"
-step "lattice (FALCATA_VERIFY=1)" 900 env FALCATA_VERIFY=1 "$VENV" tests/gates/lattice.py --check
+step "lattice (FALCATA_VERIFY=1)" 2400 env FALCATA_VERIFY=1 "$VENV" tests/gates/lattice.py --check
 step "selective equivalence" 600 "$VENV" tests/gates/selective_equivalence.py --seeds 32 --rounds 30
 step "fuzz (45 min, corpus first)" 3600 "$VENV" tests/gates/fuzz.py --minutes 45
 step "validation scoring" 600 "$VENV" tests/gates/valid_metric.py
@@ -133,7 +135,7 @@ step "FALB parser fuzz" 600 "$VENV" tests/gates/falb_fuzz.py --seconds 120
 # have no GPU, so this is the only place the CUDA half executes. --forked keeps
 # failures independent: a CUDA context error is sticky, and in one process a
 # single bug turns into a cascade that hides everything after it.
-step "python suite (CUDA)" 3600 env TASK=cuda "$VENV" -m pytest tests/python_package_test tests/c_api_test \
+step "python suite (CUDA)" 5000 env TASK=cuda "$VENV" -m pytest tests/python_package_test tests/c_api_test \
   -q --forked --timeout=900 -p no:cacheprovider
 # The C++ (GoogleTest) suite and the distributed CLI tests, against a CUDA
 # build. GH CI runs both on a CPU build; this is the shipped configuration, and
@@ -170,7 +172,7 @@ for ((perf_pass=1; perf_pass<=PERF_SEED_RUNS; perf_pass++)); do
     repeat_option=(--recovery-repeat)
   fi
   if step "bench tier" 900 "$VENV" tests/gates/bench_tier.py --out tests/gates/bench_results.json; then
-    step "perf gate" 1200 "$VENV" tests/gates/perf_gate.py --gpuq-strict \
+    step "perf gate" 2400 "$VENV" tests/gates/perf_gate.py --gpuq-strict \
       --results tests/gates/bench_results.json \
       --baseline-file "$PERF_BASELINE" --nightly-window "$NIGHTLY_WINDOW" "${repeat_option[@]}" --warn-pct 4 --fail-pct 8 --record
   fi
