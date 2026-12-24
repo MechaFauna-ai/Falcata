@@ -17,9 +17,9 @@ change that moves a cell to another controller (a port to the device, a deleted 
 same change. ROUTES_EXPECTED_KEY_OFF holds the cells that a cuda_plan key moved between routes: the route with that key
 off, which must train the same model.
 
-sparse_layout is reached only non-quantized (r14a; quantized sparse data trains on the dense row bin); the 16-bit
-compact view and large-bin partitions have no token since P6 (a compact view exists for 8-bit rows only, and a
-large-bin column is a feature of more than 256 bins: r14b reports nonquant_gt_256_bins). Since P6 the device tree has no
+sparse_layout is reached only non-quantized (r14a; quantized sparse data trains on the dense row bin). The 16-bit
+compact view has no token (a compact view exists for 8-bit rows only), and nonquant_gt_256_bins is reported only for a
+large-bin partition, one column over a shared partition's bin budget, which no route cell has. The device tree has no
 root tail (test_cuda_device_tree_root_tail.py); a tree without a searchable feature never reaches the learner
 (test_cuda_device_tree.py, empty task list).
 """
