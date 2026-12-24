@@ -474,37 +474,22 @@ def build_cells():
             equal_to=f"{profile}/fixedpoint-deep",
         )
 
-    # --- wide features: the GLOBAL-MEMORY split finder ---------------------- #
-    # Once a feature's histogram exceeds one block
-    # (NUM_THREADS_PER_BLOCK_BEST_SPLIT_FINDER == 256 bins) CUDA switches to a
-    # separate kernel family that stages histograms in global memory and scans
-    # them GRID-STRIDE -- several bin positions per thread instead of one.
-    # Every other cell here caps at max_bin=255 and therefore never launches
-    # it, which is how two whole defect clusters survived: the numeric scan
-    # kept the LAST qualifying bin rather than the best one and broke exact
-    # gain ties on threadIdx_x, and the NaN head scored the missing-mass
-    # position CPU never considers (plus a reduce shape, an epsilon sign and a
-    # missing-count rounding that all disagreed with CPU's forward scan).
+    # --- wide features: numerical histograms of more than 256 bins ----------- #
+    # The cells above cap at max_bin=255. Past one block of bins
+    # (NUM_THREADS_PER_BLOCK_BEST_SPLIT_FINDER == 256) a numerical feature is
+    # scanned in chunks by the block finder or whole by the per-thread scan;
+    # a categorical feature that wide sends the dataset, numerical features
+    # included, to the global-memory finder.
     # max_bin=511 is the smallest round budget past the boundary; deep trees
-    # are what expose it, because the divergence needs the small leaves where
-    # plateau gains and exact ties appear.
+    # are what expose a divergence, in the small leaves where plateau gains and
+    # exact ties appear.
     #
-    # These cells fingerprint despite being non-quant: quantized gradients are
-    # REFUSED on this path (the discretized finder has no global-memory
-    # variant), and the tree learner also disables the whole hybrid family and
-    # the fp32 histogram layout there, so a wide shape always runs the classic
-    # loop over the deterministic per-leaf constructs -- bit-stable, no
-    # device_tree:off needed.
+    # These cells fingerprint despite being non-quant: with the deterministic
+    # histograms (_pin_nonquant_deterministic) they repeat bit for bit.
     #
-    # Three cells because the wide kernel has three distinct entries and one
-    # shape covers only one of them (task counts confirmed against the tasks
-    # the finder builds): `dense` is numeric-only (20 wide tasks, no NaN
-    # tasks) and pins the running-maximum scan; `missing` adds the reverse
-    # na_as_missing scan (20 of its 40 tasks) whose gate had gone dead;
-    # `missing-mfb0-wide` is the only one that reaches the FORWARD
-    # na_as_missing head (20 forward-head + 20 reverse tasks), where the
-    # reduce shape, the epsilon sign and the missing-count rounding had to
-    # match CPU bit for bit.
+    # Three cells, one per scan shape: `dense` is numeric-only without NaN,
+    # `missing` adds the reverse na_as_missing scan, and `missing-mfb0-wide`
+    # also reaches the forward na_as_missing head.
     cell(
         "dense/nonquant-widebin",
         "dense",
@@ -1407,9 +1392,8 @@ def build_cells():
         # sparse row data: quantized sparse-mc trains on the dense row-wise bin (dense_rowdata); non-quantized it keeps
         # the CSR row data and uses the sparse batched fixed-point construct on the complete device tree
         ("r14a-sparse", "sparse-mc", {"num_leaves": 31, "max_depth": 5, "quant_mode": "none"}, 25, {}),
-        # r14b and r15: a feature of more than 256 bins takes the global-memory finder (row 15). r14b's 16-bit rows
-        # have no compact view (ScanCompactLayout builds one for 8-bit rows only), so no shape reaches a 16-bit
-        # compact read or a large-bin partition without that finder (P6; r14b was r14b-compact16 before, same md5)
+        # r14b and r15: non-quantized numerical features of more than 256 bins on the complete device tree. r14b's
+        # 16-bit rows have no compact view (ScanCompactLayout builds one for 8-bit rows only)
         ("r14b-gt256-nonquant", "dense", {"max_bin": 511, "feature_fraction": 0.5, "quant_mode": "none"}, 25, {}),
         ("r15-widebin", "missing-mfb0-wide", {"quant_mode": "none", "max_bin": 511}, 25, {}),
         ("r17-monotone", "dense", route_mono, 25, {}),
@@ -1730,10 +1714,10 @@ def build_profile(name):
         base["max_bin"] = 5
     elif name == "missing-mfb0-wide":
         # NaN features, MORE than 256 histogram bins, and a most-frequent bin
-        # of 0 -- the only shape that reaches the global-memory finder's
-        # FORWARD na_as_missing head (na_as_missing && mfb_offset == 1), where
-        # slot 0 is a missing pseudo-bin synthesised from the leaf totals
-        # minus every real bin. Non-negative values are what buy mfb 0: the
+        # of 0 -- the shape that reaches the split finder's FORWARD
+        # na_as_missing head (na_as_missing && mfb_offset == 1), where slot 0
+        # is a missing pseudo-bin synthesised from the leaf totals minus every
+        # real bin. Non-negative values are what buy mfb 0: the
         # binner keeps an arg-max bin only above the 0.7 sparse rate and
         # otherwise falls back to ValueToBin(0), which is bin 0 here.
         # `missing` at the same width only reaches the reverse NaN scan (its

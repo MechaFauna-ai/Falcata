@@ -1154,8 +1154,9 @@ __device__ void FindBestSplitsForLeafKernelInner(
 
   if (num_bin > blockDim.x) {
     // Multi-chunk shared-memory scan for numerical features with > 256 bins (e.g. max_bin=511/1023).
-    // Chunks of blockDim.x (256) bins carry the exact prefix state across chunks so fp64 sequential
-    // accumulation order and tie-breaking (earliest scan position wins) match CPU bit-for-bit.
+    // Chunks of blockDim.x (256) bins carry the exact prefix state across chunks, so fp64 accumulation order matches
+    // CPU and the earliest scan position wins a tie within one scan. A tie between the reverse and forward scans is
+    // resolved by the cross-task sync and can differ from CPU.
     const uint32_t scan_len = REVERSE ? (num_bin - 1u) :
       (na_missing_head ? (num_bin - 1u) : (feature_num_bin_minus_offset - 1u));
     if (na_missing_head) {

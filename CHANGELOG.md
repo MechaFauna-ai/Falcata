@@ -66,8 +66,13 @@ the dates each version was published on [PyPI](https://pypi.org/project/falcata/
   constant-first-tree bias changed (#957). Of 148 committed CUDA golden MD5
   fingerprints (152 lattice cells total; 4 metric-only), 143 are unchanged
   (`route/r14a-sparse` rebaselined in #926 with identical holdout predictions;
-  4 non-quantized `max_bin > 256` wide-bin cells rebaselined after #972
-  promoted them to the complete device-tree path with level-wise node order).
+  4 non-quantized `max_bin > 256` wide-bin cells rebaselined after #972: in two
+  the same trees are stored in level-wise order; in two, with missing values,
+  the models changed). Non-quantized CUDA training above 256 bins with missing
+  values can choose another split among equal-gain ones (threshold, missing
+  direction, occasionally the feature) and so predict unseen rows differently; depth-limited non-quantized
+  training above 256 bins can number nodes and leaves differently, which changes
+  `pred_leaf` output (#972).
   Linear-tree pickles now default to FALB (use
   `falcata.set_pickle_format("text")` for 1.4.0 readers); models with
   `feature_pool`, `CompositeBoosting` (`FLCC`), new FALB capability flags, or

@@ -3805,7 +3805,7 @@ Reasons, in their order (several can hold; the first is reported):
 | `vector_leaves` | `tree_mode=vector_leaf` | host two-sync / selective |
 | `forest_slots` | a forest group of two or more trees (slot threads) | forest_slots |
 | `no_shared_memory` | non-quantized fixed-point table larger than the device's shared memory | classic |
-| `nonquant_gt_256_bins` | non-quantized feature with more than 256 bins (global-memory finder; a column too wide for a shared-memory histogram partition is such a feature) | classic |
+| `nonquant_gt_256_bins` | non-quantized: a categorical feature with more than 256 stored histogram bins (global-memory finder), or a column too wide for a shared-memory histogram partition | classic |
 | `sparse_layout` | sparse row data | host two-sync, per-pair kernels |
 | `cat_random_search` | the level finder has no batched variant (`extra_trees` uses stateless Philox level finders since #834) | host two-sync, per-pair search |
 | `interaction_constraints` | interaction constraints (shared-stream per-node draws) | classic |
