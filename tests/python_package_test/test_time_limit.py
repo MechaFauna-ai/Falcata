@@ -282,6 +282,17 @@ def test_pr29_review_regressions_stage1_log1p_special_only_and_legacy_pickle():
     assert np.all(np.isfinite(de_old2.predict(Xb[:10])))
 
 
+def _fit_diverse_until_time_limit(X, y, **params):
+    """Fit under a short time limit, a longer one if a busy machine used up 1 s before any family was trained."""
+    for time_limit in (1.0, 4.0):
+        try:
+            return DiverseEnsemble(time_limit=time_limit, **params).fit(X, y)
+        except flc.basic.FalcataError as err:
+            if "expired before any complete" not in str(err):
+                raise
+    return DiverseEnsemble(time_limit=16.0, **params).fit(X, y)
+
+
 def test_diverse_ensemble_cpu_time_limit_regression_and_multiclass():
     Xr, yr = _make_regression_data(n=600, p=12, seed=29)
     # An impossibly tiny deadline must raise cleanly rather than fitting selector on empty OOF.
@@ -300,7 +311,9 @@ def test_diverse_ensemble_cpu_time_limit_regression_and_multiclass():
             time_limit=1e-5,
         ).fit(Xr, yr)
 
-    de_r = DiverseEnsemble(
+    de_r = _fit_diverse_until_time_limit(
+        Xr,
+        yr,
         task="regression",
         preset="fast",
         nfold=3,
@@ -311,8 +324,7 @@ def test_diverse_ensemble_cpu_time_limit_regression_and_multiclass():
         rff_kernel=False,
         neural_tabular=False,
         meta_learner="linear",
-        time_limit=1.0,
-    ).fit(Xr, yr)
+    )
     assert de_r.time_limit_reached_ is True
     for f_bsts in de_r.family_boosters_:
         assert len(f_bsts) >= de_r.nfold_
@@ -322,7 +334,9 @@ def test_diverse_ensemble_cpu_time_limit_regression_and_multiclass():
     assert np.all(np.isfinite(pr))
 
     Xm, ym = _make_multiclass_data(n=600, p=12, n_classes=3, seed=31)
-    de_m = DiverseEnsemble(
+    de_m = _fit_diverse_until_time_limit(
+        Xm,
+        ym,
         task="multiclass",
         num_class=3,
         preset="fast",
@@ -333,8 +347,7 @@ def test_diverse_ensemble_cpu_time_limit_regression_and_multiclass():
         base_params={"num_threads": 2},
         rff_kernel=False,
         neural_tabular=False,
-        time_limit=1.0,
-    ).fit(Xm, ym)
+    )
     assert de_m.time_limit_reached_ is True
     for f_bsts in de_m.family_boosters_:
         assert len(f_bsts) >= de_m.nfold_

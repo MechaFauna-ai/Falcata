@@ -1615,6 +1615,7 @@ def test_diverse_ensemble_resampled_spec_matches_hand_built_ensemble():
         early_stopping_rounds=0,
         include_oblique=False,
         imbalance=False,
+        auto_max_bin=False,
         base_params={"cuda_plan": _DET_PLAN},
         seed=9,
     ).fit(X, y)
