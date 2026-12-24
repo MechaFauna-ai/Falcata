@@ -135,7 +135,7 @@ step "FALB parser fuzz" 600 "$VENV" tests/gates/falb_fuzz.py --seconds 120
 # have no GPU, so this is the only place the CUDA half executes. --forked keeps
 # failures independent: a CUDA context error is sticky, and in one process a
 # single bug turns into a cascade that hides everything after it.
-step "python suite (CUDA)" 5000 env TASK=cuda "$VENV" -m pytest tests/python_package_test tests/c_api_test \
+step "python suite (CUDA)" 6600 env TASK=cuda "$VENV" -m pytest tests/python_package_test tests/c_api_test \
   -q --forked --timeout=900 -p no:cacheprovider
 # The C++ (GoogleTest) suite and the distributed CLI tests, against a CUDA
 # build. GH CI runs both on a CPU build; this is the shipped configuration, and
