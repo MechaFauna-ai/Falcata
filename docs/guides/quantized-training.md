@@ -89,7 +89,7 @@ Reproducibility in Falcata depends on `device_type`, `quant_mode`, and `determin
 
 - **Single-GPU quantized training is run-to-run deterministic and cross-GPU bit-identical** (for the same Falcata version, dataset, seed, and single-GPU config), across both leaf-wise (`tree_growth="leaf_wise"`) and oblivious (`tree_growth="oblivious"`) trees, because all histogram sums are order-invariant integers and random draws (bagging, stochastic rounding, keyed `feature_fraction_bynode`) use deterministic counter-based RNGs — with these exceptions:
   - **`lambdarank` with `deterministic=False`**: its default CUDA gradient kernel uses floating-point `atomicAdd_block`; set `deterministic=True` to select its ordered gradient kernel.
-  - **`honest=True`**: estimation-set leaf re-estimation on CUDA uses floating-point atomics.
+  - **`honest=True` with `deterministic=False`**: estimation-set leaf re-estimation on CUDA uses floating-point atomics; set `deterministic=True` to use the ordered leaf-reduction path.
   - **Multi-GPU (`num_gpu > 1`)**: never guaranteed deterministic (NCCL reduction order).
 
 ### 2. Non-Quantized CUDA Training (`quant_mode="none"`)

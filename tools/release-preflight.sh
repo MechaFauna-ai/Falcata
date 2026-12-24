@@ -31,6 +31,7 @@ FAIL=0
 say() { printf '  %-42s %s\n' "$1" "$2"; }
 bad() { say "$1" "FAIL: $2"; FAIL=1; }
 
+HEAD_SHA=$(git rev-parse HEAD)
 echo "release preflight on $(git rev-parse --short HEAD)"
 
 # 1. clean tree, on master, in sync with origin
@@ -44,8 +45,9 @@ if [ "$(git branch --show-current)" = "master" ]; then
 else
   bad "on master" "on branch $(git branch --show-current)"
 fi
-git fetch --quiet origin
-if [ "$(git rev-parse HEAD)" = "$(git rev-parse origin/master)" ]; then
+if ! git fetch --quiet origin; then
+  bad "synced with origin" "git fetch origin failed"
+elif [ "$HEAD_SHA" = "$(git rev-parse origin/master)" ]; then
   say "synced with origin" ok
 else
   bad "synced with origin" "HEAD != origin/master"
@@ -60,21 +62,19 @@ if [ "$V" = "$PV" ]; then
 else
   bad "VERSION.txt == pyproject" "$V vs $PV"
 fi
-if curl -sf "https://pypi.org/pypi/falcata/$V/json" > /dev/null 2>&1; then
-  ON_PYPI=1
-else
-  ON_PYPI=0
-fi
+PYPI_HTTP=$(curl -sS -o /dev/null -w '%{http_code}' --max-time 20 "https://pypi.org/pypi/falcata/$V/json" 2>/dev/null || echo "000")
 if [ "$RELEASED" = 1 ]; then
-  if [ "$ON_PYPI" = 1 ]; then
+  if [ "$PYPI_HTTP" = "200" ]; then
     say "version $V on PyPI" ok
   else
-    bad "version $V on PyPI" "not found on prod (upload before tagging)"
+    bad "version $V on PyPI" "expected HTTP 200, got HTTP $PYPI_HTTP (upload before tagging)"
   fi
-elif [ "$ON_PYPI" = 1 ]; then
+elif [ "$PYPI_HTTP" = "404" ]; then
+  say "version $V unreleased on PyPI" ok
+elif [ "$PYPI_HTTP" = "200" ]; then
   bad "version $V unreleased on PyPI" "already exists on prod (after upload use --released)"
 else
-  say "version $V unreleased on PyPI" ok
+  bad "version $V unreleased on PyPI" "PyPI lookup failed (HTTP $PYPI_HTTP)"
 fi
 
 # 3. the pinned lint over the full tree (identical to CI's lint job)
@@ -84,26 +84,44 @@ else
   bad "pre-commit --all-files" "see /tmp/preflight-lint.log"
 fi
 
-# 4. hosted CI green on this exact commit
+# 4. hosted CI green on this exact commit (master push runs, deduplicated by workflow)
+REQUIRED_WORKFLOWS='["Build","C++","CUDA Build","Python-package","Tests","R-package","Static Analysis","SWIG"]'
 ci() {
-  gh run list --branch master --limit 8 \
-    --json headSha,status,conclusion,name \
-    --jq "[.[] | select(.headSha==\"$(git rev-parse HEAD)\")]"
+  gh run list --branch master --event push --commit "$HEAD_SHA" --limit 50 \
+    --json headSha,status,conclusion,workflowName,workflowDatabaseId,createdAt \
+    --jq 'group_by(.workflowDatabaseId) | map(sort_by(.createdAt) | last)'
 }
-S=$(ci)
-if [ "$WAIT" = 1 ]; then
+ci_missing_req() {
+  echo "$1" | jq -r --argjson req "$REQUIRED_WORKFLOWS" \
+    '([.[].workflowName]) as $seen | $req - $seen | join(", ")'
+}
+S=$(ci 2>/dev/null || echo "GH_ERR")
+if [ "$WAIT" = 1 ] && [ "$S" != "GH_ERR" ]; then
+  DEADLINE=$(( $(date +%s) + 3600 ))
   while [ "$(echo "$S" | jq '[.[] | select(.status!="completed")] | length')" != "0" ] \
-      || [ "$(echo "$S" | jq length)" -lt 4 ]; do
+      || [ -n "$(ci_missing_req "$S")" ]; do
+    if [ "$(date +%s)" -ge "$DEADLINE" ]; then
+      break
+    fi
     sleep 30
-    S=$(ci)
+    S=$(ci 2>/dev/null || echo "GH_ERR")
+    [ "$S" = "GH_ERR" ] && break
   done
 fi
-GREEN=$(echo "$S" | jq '[.[] | select(.conclusion=="success")] | length')
-TOTAL=$(echo "$S" | jq length)
-if [ "$TOTAL" -ge 4 ] && [ "$GREEN" = "$TOTAL" ]; then
-  say "hosted CI on HEAD ($GREEN/$TOTAL)" ok
+if [ "$S" = "GH_ERR" ]; then
+  bad "hosted CI on HEAD" "gh run list failed"
 else
-  bad "hosted CI on HEAD" "$GREEN/$TOTAL green (use --wait for in-flight runs)"
+  MISSING_REQ=$(ci_missing_req "$S")
+  GREEN=$(echo "$S" | jq '[.[] | select(.conclusion=="success")] | length')
+  TOTAL=$(echo "$S" | jq length)
+  INCOMPLETE=$(echo "$S" | jq '[.[] | select(.status!="completed")] | length')
+  if [ -z "$MISSING_REQ" ] && [ "$INCOMPLETE" = "0" ] && [ "$TOTAL" -gt 0 ] && [ "$GREEN" = "$TOTAL" ]; then
+    say "hosted CI on HEAD ($GREEN/$TOTAL)" ok
+  elif [ -n "$MISSING_REQ" ]; then
+    bad "hosted CI on HEAD" "missing required workflows: $MISSING_REQ ($GREEN/$TOTAL green)"
+  else
+    bad "hosted CI on HEAD" "$GREEN/$TOTAL green, $INCOMPLETE in-progress (use --wait for in-flight runs)"
+  fi
 fi
 
 # 5. the nightly gate suite has passed this exact commit

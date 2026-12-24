@@ -4,7 +4,7 @@ Falcata is developed with strict performance gates, bit-identity verification, a
 
 ---
 
-## Headline Benchmarks (Falcata v1.5 / `master`)
+## Headline Benchmarks (Falcata 1.5.0)
 
 - **TabArena-Lite 51-dataset AutoML benchmark (`r0f0`, 1× NVIDIA RTX 5090, 0% imputed)**:
   - `DiverseEnsemble` (`preset="max"`) reaches **1458 Elo** (**50.5 s/1K** median train, **0.107 s/1K** median predict), beating RealMLP (1425 Elo, 2,792 s/1K), TabM-A (1408 Elo, 6,016 s/1K), CatBoost tuned+ensembled on **72.5%** (37/51), XGBoost tuned+ensembled on **76.5%** (39/51), LightGBM tuned+ensembled on **66.7%** (34/51), and TabM tuned+ensembled on **52.9%** (27/51).
@@ -74,6 +74,7 @@ Detailed benchmark logs, kernel-level ablations, failed optimization attempts, a
 - [`docs/design/cuda-metadata-compatibility.md`](https://github.com/MechaFauna-ai/Falcata/blob/master/docs/design/cuda-metadata-compatibility.md) — CUDA metadata compatibility notes.
 
 ### Release PR Audits
+- [`docs/release-notes/1.5.0-pr-audit.csv`](https://github.com/MechaFauna-ai/Falcata/blob/master/docs/release-notes/1.5.0-pr-audit.csv) — Every PR in 1.5.0 classified by model-change impact.
 - [`docs/release-notes/1.4.0-pr-audit.csv`](https://github.com/MechaFauna-ai/Falcata/blob/master/docs/release-notes/1.4.0-pr-audit.csv) — Every PR in 1.4.0 classified by model-change impact.
 - [`docs/release-notes/1.3.0-pr-audit.csv`](https://github.com/MechaFauna-ai/Falcata/blob/master/docs/release-notes/1.3.0-pr-audit.csv) — Every PR in 1.3.0 classified by model-change impact.
 - [`docs/release-notes/1.2.0-pr-audit.csv`](https://github.com/MechaFauna-ai/Falcata/blob/master/docs/release-notes/1.2.0-pr-audit.csv) — Every PR in 1.2.0 classified by model-change impact.

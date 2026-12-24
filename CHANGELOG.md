@@ -5,6 +5,74 @@ change, upgrade notes and measurements, are on the
 [releases page](https://github.com/MechaFauna-ai/Falcata/releases). Dates are
 the dates each version was published on [PyPI](https://pypi.org/project/falcata/#history).
 
+## [1.5.0] - 2026-12-24
+
+- Full binary, multiclass, regression, and imbalanced GPU AutoML in
+  `DiverseEnsemble`: 2-stage GPU successive halving (`preset="max"` /
+  `"tabarena"`), native zero-dependency C++/CUDA TabM-mini neural tabular zoo
+  (`NeuralTabularModel`), multi-scale `RFFKernelModel` v2, embedded
+  `FeaturePool` v4 (CV screening, interactions, group-by aggs, datetime parser,
+  sparse Truncated SVD), `CatCTRPool` v3 (multiclass, k-way Random Subset
+  Feature Compression, nested fold-clean CTR), `ObliquePool` v2 (RankGauss),
+  Asymmetric Loss (`asl_gamma_neg`) & LDAM positive-margin (`binary_pos_margin`)
+  modifiers on `binary`/focal/multiclass-OVA objectives, exact CPU/CUDA PR-AUC
+  early stopping, exact 11-bit LSD radix ranking selectors, hybrid L2 residual
+  stacking, and soft native C++/CUDA wall-clock `time_limit` budgeting.
+- First-class FPGA Verilog exporter (`export_fpga`: pipelined `II=1` zero-BRAM
+  / zero-DSP RTL for axis-aligned scalar-leaf trees, AXI4-Stream wrapper,
+  self-checking testbench, and Vivado / Quartus / Yosys scripts) and native
+  model export: zero-dependency ONNX, Treelite v4/v5 JSON
+  (`export_treelite_json`), and PMML 4.4 (plus `to_treelite()` with optional
+  `treelite>=4.0`).
+- Complete probabilistic & uncertainty suite: distributional gradient boosting
+  (NGBoost / XGBoostLSS-style), PGBM leaf variance propagation, `IBUGRegressor`,
+  GPU multi-quantile regression with non-crossing rearrangement,
+  `rmse_with_uncertainty` + virtual ensembles, and native C++ Conformal
+  Prediction (`ConformalRegressor`, `ConformalClassifier`: Split, CQR, CV+,
+  NexCP, LAC/APS/RAPS).
+- New interpretable, domain, and advanced tree families on CPU & CUDA:
+  Explainable Boosting Machines (`EBMRegressor` / `EBMClassifier`), FairGBM
+  fairness-constrained boosting, GPU Survival (`survival_aft`, `survival_cox`,
+  NCCL Cox risk sets) and `RandomSurvivalForest`, GPU `IsolationForest` (with
+  `.flif` serialization), `CausalForest` & `UpliftForest`, `CatSetForest`,
+  Split-Time Piecewise-Linear Trees (GBDT-PL), supervised MHLD sparse oblique
+  splits, Era Splitting / `era_corr` / `era_sharpe` & feature-neutral boosting,
+  GPU Ordered Target Statistics, MVS & SGLB, Nesterov AGB, QuerySoftMax &
+  YetiRank, `multi_label` / GPU SketchBoost, and Gauss-Legendre
+  Quadrature-TreeSHAP + GPU pairwise SHAP interactions.
+- Whole-device zero-sync execution for eligible CUDA oblivious trees, 16-bit
+  multi-chunk (>256-bin) CUDA fast/quantized split finders, multi-GPU NCCL
+  RF/DART, adaptive L2 QuickScorer tiling (`block_size=0`) with small-batch
+  auto CPU calibration, and CPU parity for previously CUDA-only Ensemble flags,
+  `vector_leaf`, and quantized gradients (`flc.cv(batched=True)` remains
+  CUDA-only).
+- **Models that change & upgrade notes:** existing `DiverseEnsemble` calls can
+  select different candidates, transforms, and weights due to new on-by-default
+  AutoML policies; explicit `quant_mode="auto", deterministic=True` on eligible
+  CUDA leaf-wise configs now promotes to `fixedpoint` (#942; pass
+  `quant_mode="none"` for the previous mode); secondary multi-slot CUDA
+  RF/multiclass trainers now enforce allowed-feature masks (#965); `num_gpu > 1`
+  now runs RF/DART via NCCL, activates previously ignored NCCL GBDT row
+  bagging, fixes NCCL validation double bias (#964), and raises validation
+  errors for `data_sample_strategy=goss`, `rf_breiman_leaves=true`,
+  row-partitioned `bagging_by_query=true` (#939), multi-GPU `mape` (#920), and
+  NCCL RF/DART leaf renewal (#964); oblivious trees with `local_imputation` /
+  `random_local_imputation` (#962) and negative/non-finite CEGB penalties
+  (#1011) now fail validation; GPU `mape`/`gamma`/`tweedie`/`cross_entropy`/
+  `cross_entropy_lambda` moved gradients to CUDA and updated weighted
+  `mape`/`cross_entropy_lambda` Hessians (#920); sampled `fixedpoint`
+  robust-scale histograms, multi-GPU quantized scaling, `honest=true,
+  deterministic=true` ordered leaf reduction, and `boost_from_average=false`
+  constant-first-tree bias changed (#957). Of 148 committed CUDA golden MD5
+  fingerprints (152 lattice cells total; 4 metric-only), 143 are unchanged
+  (`route/r14a-sparse` rebaselined in #926 with identical holdout predictions;
+  4 non-quantized `max_bin > 256` wide-bin cells rebaselined after #972
+  promoted them to the complete device-tree path with level-wise node order).
+  Linear-tree pickles now default to FALB (use
+  `falcata.set_pickle_format("text")` for 1.4.0 readers); models with
+  `feature_pool`, `CompositeBoosting` (`FLCC`), new FALB capability flags, or
+  `cat_ctr_pool` v2/v3 / `oblique_pool` v2 require Falcata 1.5.0+.
+
 ## [1.4.0] - 2026-12-19
 
 - Native single-GPU diverse-tree ensembling and AutoML (`DiverseEnsemble`,
@@ -107,6 +175,7 @@ fixed in 1.0.5.
 
 First stable release.
 
+[1.5.0]: https://github.com/MechaFauna-ai/Falcata/releases/tag/v1.5.0
 [1.4.0]: https://github.com/MechaFauna-ai/Falcata/releases/tag/v1.4.0
 [1.3.0.post1]: https://github.com/MechaFauna-ai/Falcata/releases/tag/v1.3.0.post1
 [1.3.0]: https://github.com/MechaFauna-ai/Falcata/releases/tag/v1.3.0
