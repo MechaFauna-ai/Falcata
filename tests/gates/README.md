@@ -42,8 +42,9 @@ configurations onto the device controller, or deletes the host path that
 serves it, must keep its md5. A PR that changes a model on purpose (CEGB
 becomes level-wise: `route/r18-cegb`) re-baselines only its own cells and
 names its PR number in the commit. A move that only renumbers nodes and leaves may re-record its cell the same way
-if the trees match after renumbering and predictions are bit-identical, both shown in the pull request (precedent:
-#926, `route/r14a-sparse`):
+if the trees match after renumbering (split feature, threshold, default direction, gain, counts, leaf values and
+weights; internal values may differ by rounding) and predictions are bit-identical, both shown in the pull request.
+#926 (`route/r14a-sparse`) is a precedent for such a re-recording:
 
     .gates-venv/bin/python tests/gates/lattice.py --update route/r18-cegb --only route/r18-cegb
     .gates-venv/bin/python tests/gates/lattice.py --check --only 'route/*'   # every route golden

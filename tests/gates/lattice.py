@@ -475,15 +475,17 @@ def build_cells():
         )
 
     # --- wide features: numerical histograms of more than 256 bins ----------- #
-    # Every other cell here caps at max_bin=255. Past one block of bins
+    # The cells above cap at max_bin=255. Past one block of bins
     # (NUM_THREADS_PER_BLOCK_BEST_SPLIT_FINDER == 256) a numerical feature is
     # scanned in chunks by the block finder or whole by the per-thread scan;
-    # only a categorical feature that wide takes the global-memory finder.
+    # a categorical feature that wide sends the dataset, numerical features
+    # included, to the global-memory finder.
     # max_bin=511 is the smallest round budget past the boundary; deep trees
     # are what expose a divergence, in the small leaves where plateau gains and
     # exact ties appear.
     #
-    # These cells fingerprint despite being non-quant: they repeat bit for bit.
+    # These cells fingerprint despite being non-quant: with the deterministic
+    # histograms (_pin_nonquant_deterministic) they repeat bit for bit.
     #
     # Three cells, one per scan shape: `dense` is numeric-only without NaN,
     # `missing` adds the reverse na_as_missing scan, and `missing-mfb0-wide`

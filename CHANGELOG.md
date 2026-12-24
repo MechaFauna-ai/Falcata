@@ -69,8 +69,8 @@ the dates each version was published on [PyPI](https://pypi.org/project/falcata/
   4 non-quantized `max_bin > 256` wide-bin cells rebaselined after #972: in two
   the same trees are stored in level-wise order; in two, with missing values,
   the models changed). Non-quantized CUDA training above 256 bins with missing
-  values can choose another threshold and missing direction among equal-gain
-  splits and so predict unseen rows differently; depth-limited non-quantized
+  values can choose another split among equal-gain ones (threshold, missing
+  direction, occasionally the feature) and so predict unseen rows differently; depth-limited non-quantized
   training above 256 bins can number nodes and leaves differently, which changes
   `pred_leaf` output (#972).
   Linear-tree pickles now default to FALB (use

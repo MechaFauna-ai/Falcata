@@ -18,8 +18,9 @@ same change. ROUTES_EXPECTED_KEY_OFF holds the cells that a cuda_plan key moved 
 off, which must train the same model.
 
 sparse_layout is reached only non-quantized (r14a; quantized sparse data trains on the dense row bin). The 16-bit
-compact view has no token (a compact view exists for 8-bit rows only), and nonquant_gt_256_bins is reported only for a
-large-bin partition, one column over a shared partition's bin budget, which no route cell has. The device tree has no
+compact view has no token (a compact view exists for 8-bit rows only). nonquant_gt_256_bins is reported for a large-bin
+partition (one column over a shared partition's bin budget) or a categorical feature of more than 256 stored histogram
+bins; no route cell has either. The device tree has no
 root tail (test_cuda_device_tree_root_tail.py); a tree without a searchable feature never reaches the learner
 (test_cuda_device_tree.py, empty task list).
 """
