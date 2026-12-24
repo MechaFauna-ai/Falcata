@@ -106,7 +106,8 @@ ROUTES_EXPECTED = {
     # non-quantized sparse-mc keeps CSR row data and uses the sparse batched fixed-point construct
     "route/r14a-sparse": [_COMPLETE],
     # max_bin 511 without quantization: multi-chunk 16-bit SMEM split finders (#929) keep
-    # >256-bin numerical features on the complete graph-captured device tree (same golden md5).
+    # >256-bin numerical features on the complete graph-captured device tree (level-wise node
+    # numbering; rebaselined in md5_lattice.json with identical holdout RMSE).
     "route/r14b-gt256-nonquant": [_COMPLETE],
     "route/r15-widebin": [_COMPLETE],
     "route/r17-monotone": [("monotone", _CLASSIC)],

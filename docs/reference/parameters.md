@@ -170,20 +170,20 @@ default = `scalar`, type = enum, options: `scalar`, `vector_leaf`
 
 - controls whether each tree leaf stores one output or a vector of outputs
 - `scalar` is the production path and remains the default
-- `vector_leaf` trains ONE shared-structure multi-output tree per iteration on CUDA for `multi_regression`, `multi_quantile`, `multiclass`, `multiclassova`, and `multi_label` (supporting arbitrary `num_class > 1` via SketchBoost gradient sketching when `num_class > 16` or `sketch_method != "none"`); with `objective=regression` it exposes the T=1 model and prediction plumbing
+- `vector_leaf` trains ONE shared-structure multi-output tree per iteration on CPU or CUDA for `multi_regression`, `multi_quantile`, `multiclass`, `multiclassova`, and `multi_label` (supporting arbitrary `num_class > 1` via SketchBoost gradient sketching when `num_class > 16` or `sketch_method != "none"`); with `objective=regression` it exposes the T=1 model and prediction plumbing
 
 #### sketch_method
 
 default = `auto`, type = enum, options: `auto`, `none`, `top_k`, `random_proj`, `random_sample`
 
-- used only in `tree_mode=vector_leaf` multi-target CUDA training
+- used only in `tree_mode=vector_leaf` multi-target training (CPU and CUDA)
 - SketchBoost gradient-matrix sketching strategy for split scoring (when sketching is active or Hessians vary per target, exact full-output Newton leaf values are refitted on all `num_class` outputs; unsketched shared-Hessian `multi_regression` and `multi_quantile` keep the exact split-finder leaf values directly): `auto` (exact when `num_class <= 16`, `random_proj` when `num_class > 16` or `sketch_outputs < num_class`), `none` (exact unsketched, requires `num_class <= 16`), `top_k` (top-K outputs by gradient L2 energy), `random_proj` (Rademacher random projection), or `random_sample` (uniform random subset of K outputs per round)
 
 #### sketch_outputs
 
 default = `0`, type = int, aliases: `sketch_dim`, constraints: `sketch_outputs >= 0`
 
-- used only in `tree_mode=vector_leaf` multi-target CUDA training
+- used only in `tree_mode=vector_leaf` multi-target training (CPU and CUDA)
 - number of sketched gradient dimensions `K` in `[2, min(num_class, 16)]` used for split scoring under SketchBoost; `0` selects `min(num_class, 16)` automatically when sketching is active
 
 #### era_split_mode
@@ -313,7 +313,7 @@ default = `cpu`, type = enum, options: `cpu`, `cuda`, aliases: `device`
 
 - device for the tree learning
 - `cuda` is Falcata's primary backend: the CUDA-native tree learner. This is where Falcata's speed lives -- see [Features](../guides/gpu-training.md) and the related parameters `quant_mode`, `cuda_precision`, `cuda_plan`
-- `cpu` is the portable full-precision backend and supports the widest range of operating systems and hardware; quantized training requires `cuda`
+- `cpu` is the portable backend supporting the widest range of operating systems and hardware (both full-precision and quantized training)
 - `gpu` selected the legacy OpenCL backend inherited from LightGBM. That backend has been removed: `gpu` now logs a warning and behaves exactly as `cuda`. It is deprecated and will be removed in a future version; use `cuda`
 - **Note**: on CUDA builds, leaving `device_type` unset auto-selects `cuda` when a usable GPU is present (a one-time log line reports the choice); pass `device_type=cpu` to force CPU training
 - **Note**: in the Python package, `Booster.predict()` of a numpy array with a model trained with `device_type=cuda` runs on the GPU only when a cost estimate expects the GPU to finish first by a clear margin and the call's device buffers are small (at most 256 MiB and a tenth of the free device memory; feature contributions stay on the CPU); otherwise on the CPU predictor, as in 1.1.0. Either way the result is the CPU predictor's bit for bit (unless `deterministic=False` is passed). The estimate's constants were measured on one RTX 5090; pass `device="cuda"` or `device="cpu"` to `predict` to choose (see its docstring and section 8 of [performance](https://github.com/MechaFauna-ai/Falcata/blob/master/docs/performance.md))
@@ -933,7 +933,7 @@ default = `false`, type = bool
 - enabling this will discretize (quantize) the gradients and hessians into bins of `num_grad_quant_bins`
 - with quantized training, most arithmetics in the training process will be integer operations
 - gradient quantization can accelerate training, with little accuracy drop in most cases
-- **Note**: works only with `cuda` device type; CPU quantized training is rejected because its split finder cannot recover exact row counts from quantized hessians
+- **Note**: supported on both `cuda` and `cpu` device types (CPU support added in Falcata 1.5.0)
 - *New in version 4.0.0*
 
 #### quant_mode
@@ -945,7 +945,7 @@ default = `auto`, type = string
 - `none`: non-quantized gradients/hessians; on CUDA, histograms built by default with whichever construct is expected to be faster for the training's shape (`cuda_plan` key `nonquant_hist_cost`): float atomics (the summation order, and so the last bits of the model, can change from run to run) or deterministic fixed-point accumulation with fp64 storage; `deterministic=true` or the `cuda_plan` key `nonquant_deterministic:on` guarantee the deterministic constructs (fixed-point, or ordered fp64 kernels; see [performance](https://github.com/MechaFauna-ai/Falcata/blob/master/docs/performance.md) for precision bounds and fallbacks)
 - `stochastic`: Falcata-native quantized training (same as `use_quantized_grad=true`): stochastic rounding into `quant_bins` bins; aggressive speed end of the trade-off
 - `fixedpoint`: XGBoost-style deterministic fixed-point quantization with an outlier-robust, gap-gated gradient scale; near-lossless at the default 64 bins
-- **Note**: `stochastic` and `fixedpoint` work only with `cuda` device type; use `none` for CPU training
+- **Note**: `stochastic` and `fixedpoint` are supported on both `cuda` and `cpu` device types (CPU support added in Falcata 1.5.0)
 
 #### num_grad_quant_bins
 
@@ -955,7 +955,7 @@ default = `0`, type = int, aliases: `quant_bins`, constraints: `num_grad_quant_b
 - number of bins to quantization gradients and hessians
 - with more bins, the quantized training will be closer to full precision training
 - `0` means auto: `4` for `stochastic` (Falcata default), `64` for `fixedpoint`
-- **Note**: quantized training works only with `cuda` device type
+- **Note**: supported on both `cuda` and `cpu` device types
 - *New in version 4.0.0*
 
 #### quant_train_renew_leaf
@@ -965,7 +965,7 @@ default = `false`, type = bool
 - used only if `use_quantized_grad=true`
 - whether to renew the leaf values with original gradients when quantized training
 - renewing is very helpful for good quantized training accuracy for ranking objectives
-- **Note**: works only with `cuda` device type
+- **Note**: supported on both `cuda` and `cpu` device types
 - *New in version 4.0.0*
 
 #### stochastic_rounding
@@ -974,7 +974,7 @@ default = `true`, type = bool
 
 - used only if `use_quantized_grad=true`
 - whether to use stochastic rounding in gradient quantization
-- **Note**: works only with `cuda` device type
+- **Note**: supported on both `cuda` and `cpu` device types
 - *New in version 4.0.0*
 
 ## IO Parameters

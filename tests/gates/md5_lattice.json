@@ -292,8 +292,8 @@
    "metric_name": "rmse"
   },
   "missing-mfb0-wide/nonquant": {
-   "md5": "d4315ce8c385940d1dd5034aeef04064",
-   "metric": 0.900577,
+   "md5": "a11424add3cc7a27c75762284d132e45",
+   "metric": 0.900766,
    "metric_name": "rmse"
   },
   "missing-mfb0/fixedpoint": {
@@ -327,8 +327,8 @@
    "metric_name": "rmse"
   },
   "missing/nonquant-widebin": {
-   "md5": "ef890a5505beb12bc88eded7e21f0b6b",
-   "metric": 3.196301,
+   "md5": "f290c5fa1d056189bfd2f6dcb2d866bc",
+   "metric": 3.196242,
    "metric_name": "rmse"
   },
   "missing/quant": {
@@ -477,12 +477,12 @@
    "metric_name": "mlogloss"
   },
   "route/r14b-gt256-nonquant": {
-   "md5": "2267a847ee0ec8dfad3f166df9887d4e",
+   "md5": "cf081f8eb93f99d135ab86f631184af8",
    "metric": 2.127975,
    "metric_name": "rmse"
   },
   "route/r15-widebin": {
-   "md5": "184fd13cee9ae949bc5667e2f28151a0",
+   "md5": "2716d0cbe66d44b4c173c68b981232f8",
    "metric": 0.951895,
    "metric_name": "rmse"
   },

@@ -155,6 +155,7 @@ nav:
       - C API, R Package & CLI: reference/c-api-r-cli.md
       - Performance & Design Notes: reference/performance-and-design.md
   - Release Notes:
+      - Falcata 1.5.0: release-notes/1.5.0.md
       - Falcata 1.4.0: release-notes/1.4.0.md
       - Falcata 1.3.0: release-notes/1.3.0.md
       - Falcata 1.2.0: release-notes/1.2.0.md

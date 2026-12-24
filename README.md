@@ -333,9 +333,9 @@ fails if no detected GPU is left, so use CUDA 12.x for those cards. When no GPU 
 visible at build time — docker build stages, CPU-only CI — it instead targets
 every architecture the toolkit supports (sm_60 upward on CUDA 11/12, sm_75
 upward on CUDA 13+, plus PTX for the newest so future cards still run), which
-takes several times as long. That path was not timed for 1.1; for scale, the
-release wheel's seven architectures (sm_75 through sm_120, no PTX) take about
-2.5 minutes on the same machine. To build for a card other than the one
+takes several times as long. That path was not timed for 1.1; for scale, a 1.1-era
+build of seven architectures (`sm_75` through `sm_120`, no PTX) took about
+2.5 minutes on the same machine (current release wheels also include `compute_120` PTX). To build for a card other than the one
 present, or to pick one explicitly:
 
 ```bash

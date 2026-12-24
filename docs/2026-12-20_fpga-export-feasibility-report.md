@@ -71,7 +71,8 @@ A complete, vendor-neutral Verilog-2001 exporter (`src/fpga/` + C ABI `falcata_e
 - **EDA Toolchain:** `oss-cad-suite` 2026-12-20 (Verilator 5.055, Icarus Verilog 14.0, Yosys 0.72+34, `nextpnr-himbaechel` for Gowin `GW2AR-LV18QN88C8/I7`, `nextpnr-ecp5` for Lattice `LFE5U-85F` speed grade 8).
 - **What is measured directly vs projected:**
   - **Measured directly:** Verilator cycle-exact simulation on grid models up to `100T/63L` (6,300 leaves); Yosys `synth_xilinx -family xc7 -noiopad` post-synthesis LUT6/FF/CARRY4/logic-depth on 15 grid models + all 5 ablations; **5-seed real place-and-route** Fmax and routed latency on **Sipeed Tang Nano 20K** (Gowin GW2AR-18) and **Lattice ECP5-85K**; real single-core C++ CPU latency; real California Housing (raw & z-score standardized) quantization disagreement vs `ap_fixed`.
-  - **Not run on this host (requires vendor tools / physical card):** Vivado and Quartus place-and-route, vendor power estimates, and physical M.2 PCIe on-board round-trip timing. (Vivado/Quartus TCL scripts are emitted and syntax-checked, ready to run on a Vivado/Quartus workstation.)
+  - **Measured directly (updated 2026-12-24 — see Section 8):** Full **AMD Vivado v2025.2** OOC synthesis, placement, routing, static timing, power estimation, and Vivado `xsim v2025.2` bit-exact simulation targeting the **AWS F2 Virtex UltraScale+ VU47P (`xcvu47p-fsvh2892-2-e`)** across `T=10`, `T=100` (`binned` and `float32`), `T=500` (`float32`), and `T=1000` (`binned` synthesis/placement + congestion characterization).
+  - **Not yet run (requires Quartus / physical FPGA card):** Intel Quartus place-and-route, Artix-7 Vivado OOC P&R (not bundled in the AWS FPGA Developer AMI), and physical PCIe/F2 AFI on-board round-trip timing.
 
 ---
 
@@ -236,3 +237,22 @@ Takeaway: `reload="leaves"` is practical on entry-class FPGAs up to `~100T/15L` 
 3. **High-Fanout Comparator Replication & Clock-Driven Retiming:** Replicate comparator registers whose fanout exceeds a configurable threshold (e.g. >64 trees) to protect Fmax on 100+ tree models during Vivado P&R.
 4. **BRAM/LUTRAM Leaf Storage for `reload="leaves"` & High-Cardinality Categoricals:** Eliminates the FF explosion for `100T/63L` reloadable models and scales categorical bitsets past 256 categories.
 5. **On-Board M.2 PCIe Latency Demo (Milestone 5) & Oblique Splits (Milestone 6):** Confirm the ~40 ns on-chip vs ~1.5 µs PCIe RTT gap on hardware, and add fixed-point oblique dot-products with calibration-set disagreement reporting if requested by users.
+
+---
+
+## 8. AWS F2 Virtex UltraScale+ VU47P (`xcvu47p-fsvh2892-2-e`) AMD Vivado v2025.2 Verification (2026-12-24)
+
+To validate Falcata's emitted Verilog RTL (`rtl/*.v`), SystemVerilog testbench (`tb/tb_model.sv`), XDC constraints (`syn/constraints.xdc`), and Vivado TCL flow (`syn/vivado.tcl`) on a commercial vendor toolchain targeting datacenter silicon, we ran **AMD Vivado v2025.2 (64-bit, SW Build 6299465)** on an AWS Spot `r7i.xlarge` running *FPGA Developer AMI (Ubuntu) 1.19.4* (`ami-01d857e067d2bbed4`), targeting the exact AWS EC2 F2 FPGA part **`xcvu47p-fsvh2892-2-e`** (1,303,680 CLB LUTs, 2,607,360 CLB Registers, 162,960 CARRY8, 2,016 BRAM36, 9,024 DSPs).
+
+| Design (`T / L / F`, mode) | `check_ref` & Vivado `xsim` | Target Clock | Cycles | CLB LUTs (% VU47P) | CLB Regs (% VU47P) | CARRY8 | WNS / WHS (ns) | Routed Fmax (MHz) | Latency @ Fmax | Throughput @ Fmax | Dynamic / Total Power (W) |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `10 / 15 / 20` (`float32`) | **642 / 642 bit-exact** | 200 MHz (5.0 ns) | 7 | **916** (0.07%) | 644 (0.02%) | 27 | **+2.453** / +0.020 | **392.6 MHz** | **17.8 ns** | **392.6M rows/s** | **0.018** / 3.291 W |
+| `100 / 63 / 20` (`binned`) | **1,266 / 1,266 bit-exact** | 250 MHz (4.0 ns) | 10 | **23,569** (1.81%) | 6,644 (0.25%) | 341 | **+0.265** / +0.011 | **267.7 MHz** | **37.4 ns** | **267.7M rows/s** | **0.461** / 3.743 W |
+| `100 / 63 / 20` (`float32`) | **1,263 / 1,263 bit-exact** | 250 MHz (4.0 ns) | 10 | **29,579** (2.27%) | 7,159 (0.27%) | 341 | **+0.487** / +0.013 | **284.7 MHz** | **35.1 ns** | **284.7M rows/s** | **0.699** / 3.986 W |
+| `500 / 63 / 20` (`float32`) | **1,278 / 1,278 bit-exact** | 250 MHz (4.0 ns) | 12 | **140,782** (10.80%) | 28,945 (1.11%) | 1,673 | **-0.483** / +0.011 | **223.1 MHz** | **53.8 ns** | **223.1M rows/s** | **3.836** / 7.191 W |
+| `1000 / 63 / 20` (`binned`) | **1,278 / 1,278** (`check_ref`) | 250 MHz (4.0 ns) | 13 | *290,391 pre-comb LUTs* (~22.3%) | 52,085 (2.00%) | 3,313 | *-1.305 post-place* | *Level-7 routing congestion* | — | — | — |
+
+Key verified findings:
+- **Zero errors, zero critical warnings, zero latches, zero BRAM, zero DSP** across all Vivado v2025.2 runs (`vivado.tcl`, `constraints.xdc`, and `rtl/*.v` worked unmodified).
+- **1.56× tighter LUT packing than Yosys XC7:** `100T / 63L / 20F float32` dropped from 46,017 Yosys XC7 LUTs to **29,579 Vivado CLB LUTs (2.27% of VU47P)** and closed 250 MHz cleanly with `+0.487 ns` slack (**`284.7 MHz` routed Fmax**, **`35.1 ns` deterministic latency**, **`0.699 W` dynamic power**).
+- **Large-forest routing boundary:** `500T / 63L / 20F float32` routed cleanly with 0 overlaps at **`223.1 MHz`** (`53.8 ns`, `10.80%` LUTs, `3.836 W` dynamic), whereas `1000T / 63L / 20F binned` synthesized (`0` warnings) and placed cleanly (`12.49 GB` peak RAM) before encountering Virtex UltraScale+ Level-7 (`128×128`) global routing congestion (585,421 overlapping nodes) from single-bank comparator broadcast — directly validating comparator fanout replication and SLR-aware pipelining (Section 7 #3) as the priority v1.6 upgrade for 1,000+ tree ensembles.
