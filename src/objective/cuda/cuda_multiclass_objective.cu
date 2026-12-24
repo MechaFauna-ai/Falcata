@@ -141,10 +141,10 @@ __global__ void __launch_bounds__(kSoftmaxLeanBlockSize) GetGradientsKernel_Mult
     const int label = static_cast<int>(cuda_labels[data_index]);
     const double weight = USE_WEIGHT ? static_cast<double>(cuda_weights[data_index]) : 1.0;
 
-    bool ok = (num_class >= 2) && SoftmaxLeanWideNormal(factor) &&
+    bool ok = (num_class >= 2) && LeanWideNormal(factor) &&
               (base_h_margin < static_cast<float>(1 << 26));
     if (USE_WEIGHT) {
-      ok = ok && SoftmaxLeanWideNormal(weight) && (weight > 0.0);
+      ok = ok && LeanWideNormal(weight) && (weight > 0.0);
     }
 
     double wmax = cuda_scores[data_index];
@@ -189,7 +189,7 @@ __global__ void __launch_bounds__(kSoftmaxLeanBlockSize) GetGradientsKernel_Mult
 
     if (ok) {
       const double wsum = 1.0 + s_other;
-      const double inv0 = SoftmaxLeanFloatToDouble(__frcp_rn(SoftmaxLeanApproxFloatRN(wsum)));
+      const double inv0 = LeanFloatToDouble(__frcp_rn(LeanRoundToFloat(wsum)));
       const double inv_wsum = fma(fma(-wsum, inv0, 1.0), inv0, inv0);
       const double f_inv = factor * inv_wsum;
 
@@ -201,7 +201,7 @@ __global__ void __launch_bounds__(kSoftmaxLeanBlockSize) GetGradientsKernel_Mult
         h_kmax_out = 0.0f;
       } else {
         const double qmax = s_other * inv_wsum;
-        const float qmax_f = SoftmaxLeanApproxFloatRN(qmax);
+        const float qmax_f = LeanRoundToFloat(qmax);
         if (!(qmax_f > 0.0f)) {
           kmax_ok = false;
         } else {
@@ -212,8 +212,8 @@ __global__ void __launch_bounds__(kSoftmaxLeanBlockSize) GetGradientsKernel_Mult
           const double hw = USE_WEIGHT ? (h_val * weight) : h_val;
           const float g_margin = (label == kmax) ? (base_g_margin + qmax_cancel_margin) : base_g_margin;
           const float h_margin = base_h_margin + qmax_cancel_margin;
-          if (!SoftmaxLeanSettledFloat(gw, g_margin, &g_kmax_out) ||
-              !SoftmaxLeanSettledNonNegFloat(hw, h_margin, &h_kmax_out)) {
+          if (!LeanSettledFloat(gw, g_margin, &g_kmax_out) ||
+              !LeanSettledNonNegFloat(hw, h_margin, &h_kmax_out)) {
             kmax_ok = false;
           }
         }
@@ -273,7 +273,7 @@ __global__ void __launch_bounds__(kSoftmaxLeanBlockSize) GetGradientsKernel_Mult
       if (ok && label != kmax && label >= 0 && label < num_class) {
         const double g_val = fma(e_label, inv_wsum, -1.0);
         const double gw = USE_WEIGHT ? (g_val * weight) : g_val;
-        if (!SoftmaxLeanSettledFloat(gw, base_g_margin, &g_label_out)) {
+        if (!LeanSettledFloat(gw, base_g_margin, &g_label_out)) {
           ok = false;
         }
       }
@@ -290,7 +290,7 @@ __global__ void __launch_bounds__(kSoftmaxLeanBlockSize) GetGradientsKernel_Mult
             const double fp = ek * f_inv;
             const double h_val = fma(-pk, fp, fp);
             const double hw = USE_WEIGHT ? (h_val * weight) : h_val;
-            if (!SoftmaxLeanSettledNonNegFloat(hw, base_h_margin, &h_out)) {
+            if (!LeanSettledNonNegFloat(hw, base_h_margin, &h_out)) {
               ok = false;
               break;
             }
@@ -298,7 +298,7 @@ __global__ void __launch_bounds__(kSoftmaxLeanBlockSize) GetGradientsKernel_Mult
               g_out = g_label_out;
             } else {
               const double gw = USE_WEIGHT ? (pk * weight) : pk;
-              if (!SoftmaxLeanSettledNonNegFloat(gw, base_g_margin, &g_out)) {
+              if (!LeanSettledNonNegFloat(gw, base_g_margin, &g_out)) {
                 ok = false;
                 break;
               }
@@ -391,7 +391,7 @@ void CUDAMulticlassSoftmax::LaunchGetGradientsKernel(const double* scores, score
     // lean kernel uses 256-thread blocks (and 256 threads * 4 rows/thread = 1024-row chunks when fusing min/max) and
     // stays spill-free across 8 / 16 / 32; wider counts up to kMaxSoftmaxWideLeanClasses use the zero-scratch wide
     // lean kernel when softmax_fp64_lean is on, and larger counts take the 2-pass scratch kernel.
-    const bool lean = kSoftmaxLeanScoreIsFloat && plan.softmax_fp64_lean;
+    const bool lean = kLeanScoreIsFloat && plan.softmax_fp64_lean;
     const bool fuse_minmax = plan.grad_minmax_fuse && plan.quant_training && num_class_ <= 32;
     score_t* mm = nullptr;
     if (fuse_minmax) {
@@ -400,7 +400,7 @@ void CUDAMulticlassSoftmax::LaunchGetGradientsKernel(const double* scores, score
     }
     const bool use_weight = (cuda_weights_ != nullptr);
     bool launched = false;
-    if constexpr (kSoftmaxLeanScoreIsFloat) {
+    if constexpr (kLeanScoreIsFloat) {
       if (lean) {
         launched = use_weight
             ? cuda_multiclass_detail::LaunchMulticlassSoftmaxRegistersLeanByWeight<true>(
@@ -423,7 +423,7 @@ void CUDAMulticlassSoftmax::LaunchGetGradientsKernel(const double* scores, score
       return;
     }
   }
-  if constexpr (kSoftmaxLeanScoreIsFloat) {
+  if constexpr (kLeanScoreIsFloat) {
     if (plan.softmax_fp64_lean && num_class_ <= kMaxSoftmaxWideLeanClasses) {
       const bool fuse_minmax = plan.grad_minmax_fuse && plan.quant_training;
       if (fuse_minmax) {

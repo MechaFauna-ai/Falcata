@@ -33,7 +33,7 @@ namespace cuda_multiclass_detail {
 //     dr = r + tail, scaled = fma(dr, tbl, tbl): ONLY 3 FP64 ops per exp, total relative error < 2^-43.1 (measured max
 //     2^-43.79).
 //   - S_other (<= 31 non-negative adds): < 2^-43.0; wsum = 1 + S_other: < 2^-43.0; inv_wsum (one Newton step from
-//     __frcp_rn(SoftmaxLeanApproxFloatRN(wsum)), error <= 2^-46): < 2^-42.8 relative to 1 / wsum*.
+//     __frcp_rn(LeanRoundToFloat(wsum)), error <= 2^-46): < 2^-42.8 relative to 1 / wsum*.
 //   - Original kernel's wsum_orig has relative error < 2^-47.9 and absolute error <= (N - 1)*2^-53*wsum + 2^-51*S_other,
 //     so p_orig[k] for k != kmax is within 2^-41.9 (< 2200 double ulps) of our p[k]; margin 4096 ulps for p/g and
 //     6144 ulps for h (>2x slack).
@@ -41,7 +41,7 @@ namespace cuda_multiclass_detail {
 //     (1) If S_other < 2^-55, then sum_{k != kmax} e_orig[k] < 2^-54 < 0.5 * ulp(1.0), so wsum_orig == 1.0
 //         bit-for-bit, p_orig[kmax] == 1.0 exact, g_orig = (label == kmax ? +0.0 : weight), and h_orig = +0.0 exact.
 //     (2) Otherwise, original double cancellation in 1 - 1/wsum_orig satisfies |q_orig - q*| <= N * 2^-53 + 2^-50.5*q*,
-//         so margin = 4096 (or 6144 for h) + 1.25 * N / SoftmaxLeanApproxFloatRN(qmax).
+//         so margin = 4096 (or 6144 for h) + 1.25 * N / LeanRoundToFloat(qmax).
 //     (3) If that kmax margin fails (e.g. S_other in [2^-55, 1e-5]) and S_other < 0.25, we sum e[k] in exact class
 //         order using Dekker's FastTwoSum to certify wsum_ord == wsum_orig bit-for-bit (fails only when an addition
 //         lands within 2^-41 * S_other of a double midpoint of 1.0, < 0.5% at 1e-6 and < 1e-6 at 1e-10!), then run
@@ -138,9 +138,9 @@ GetGradientsKernel_MulticlassSoftmaxRegistersLean(
     const int label = static_cast<int>(cuda_labels[data_index]);
     const double weight = USE_WEIGHT ? static_cast<double>(cuda_weights[data_index]) : 1.0;
 
-    bool ok = (num_class >= 2) && SoftmaxLeanWideNormal(factor);
+    bool ok = (num_class >= 2) && LeanWideNormal(factor);
     if (USE_WEIGHT) {
-      ok = ok && SoftmaxLeanWideNormal(weight) && (weight > 0.0);
+      ok = ok && LeanWideNormal(weight) && (weight > 0.0);
     }
 
     double p[MAX_CLASS];
@@ -174,7 +174,7 @@ GetGradientsKernel_MulticlassSoftmaxRegistersLean(
         const double d = p[k] - wmax;
         double ek = 0.0;
         // Under USE_WEIGHT, require d >= -650.0 so e[k] >= exp(-650) > 2^-938 and pk, h stay strictly inside
-        // SoftmaxLeanWideNormal (>= 2^-959) before multiplying by weight (rows with d < -650 fall back so extreme
+        // LeanWideNormal (>= 2^-959) before multiplying by weight (rows with d < -650 fall back so extreme
         // weights like 1e300 cannot turn a clamped 0 into a wrong float). Unweighted rows safely clamp d < -700.0
         // (e[k] < 2^-1009 << 0.5 * FLT_TRUE_MIN) to 0.0.
         if (!(d <= 0.0)) {
@@ -194,7 +194,7 @@ GetGradientsKernel_MulticlassSoftmaxRegistersLean(
 
     if (ok) {
       const double wsum = 1.0 + s_other;
-      const double inv0 = SoftmaxLeanFloatToDouble(__frcp_rn(SoftmaxLeanApproxFloatRN(wsum)));
+      const double inv0 = LeanFloatToDouble(__frcp_rn(LeanRoundToFloat(wsum)));
       const double inv_wsum = fma(fma(-wsum, inv0, 1.0), inv0, inv0);
       const double f_inv = factor * inv_wsum;
 
@@ -208,7 +208,7 @@ GetGradientsKernel_MulticlassSoftmaxRegistersLean(
         h_kmax_out = 0.0f;
       } else {
         const double qmax = s_other * inv_wsum;
-        const float qmax_f = SoftmaxLeanApproxFloatRN(qmax);
+        const float qmax_f = LeanRoundToFloat(qmax);
         if (!(qmax_f > 0.0f)) {
           kmax_ok = false;
         } else {
@@ -219,8 +219,8 @@ GetGradientsKernel_MulticlassSoftmaxRegistersLean(
           const double hw = USE_WEIGHT ? (h_val * weight) : h_val;
           const float g_margin = (label == kmax) ? (4096.0f + qmax_cancel_margin) : 4096.0f;
           const float h_margin = 6144.0f + qmax_cancel_margin;
-          if (!SoftmaxLeanSettledFloat(gw, g_margin, &g_kmax_out) ||
-              !SoftmaxLeanSettledNonNegFloat(hw, h_margin, &h_kmax_out)) {
+          if (!LeanSettledFloat(gw, g_margin, &g_kmax_out) ||
+              !LeanSettledNonNegFloat(hw, h_margin, &h_kmax_out)) {
             kmax_ok = false;
           }
         }
@@ -278,7 +278,7 @@ GetGradientsKernel_MulticlassSoftmaxRegistersLean(
       if (ok && label != kmax && label >= 0 && label < num_class) {
         const double g_val = fma(e_label, inv_wsum, -1.0);
         const double gw = USE_WEIGHT ? (g_val * weight) : g_val;
-        if (!SoftmaxLeanSettledFloat(gw, 4096.0f, &g_label_out)) {
+        if (!LeanSettledFloat(gw, 4096.0f, &g_label_out)) {
           ok = false;
         }
       }
@@ -294,14 +294,14 @@ GetGradientsKernel_MulticlassSoftmaxRegistersLean(
               const double fp = p[k] * f_inv;
               const double h_val = fma(-pk, fp, fp);
               const double hw = USE_WEIGHT ? (h_val * weight) : h_val;
-              if (!SoftmaxLeanSettledNonNegFloat(hw, 6144.0f, &h_out)) {
+              if (!LeanSettledNonNegFloat(hw, 6144.0f, &h_out)) {
                 ok = false;
               }
               if (k == label) {
                 g_out = g_label_out;
               } else {
                 const double gw = USE_WEIGHT ? (pk * weight) : pk;
-                if (!SoftmaxLeanSettledNonNegFloat(gw, 4096.0f, &g_out)) {
+                if (!LeanSettledNonNegFloat(gw, 4096.0f, &g_out)) {
                   ok = false;
                 }
               }
@@ -377,7 +377,7 @@ bool LaunchMulticlassSoftmaxRegistersLeanByWeight(
     const label_t* weights, const double factor, const int num_class,
     const data_size_t num_data, score_t* gradients, score_t* hessians,
     score_t* out_block_minmax) {
-  if constexpr (kSoftmaxLeanScoreIsFloat) {
+  if constexpr (kLeanScoreIsFloat) {
     if (fuse_minmax) {
       return LaunchMulticlassSoftmaxRegistersLeanForMaxClass<USE_WEIGHT, 8, true>(
                  scores, labels, weights, factor, num_class, num_data, gradients, hessians, out_block_minmax) ||
