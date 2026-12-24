@@ -163,7 +163,8 @@ __device__ __forceinline__ T ShuffleReduceMaxWarp(T value, const data_size_t len
     for (int offset = warpSize / 2; offset > 0; offset >>= 1) {
       const T other_value = __shfl_down_sync(mask, value, offset);
       if (lane + offset < len) {
-        value = (other_value > value) ? other_value : value;
+        // max() drops a NaN operand; `other_value > value` would keep a NaN and lose the larger values it meets.
+        value = max(value, other_value);
       }
     }
   }
