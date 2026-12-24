@@ -12,6 +12,7 @@ Covers:
    rejection for custom objectives.
 """
 
+import os
 from typing import Any, Dict
 
 import numpy as np
@@ -20,21 +21,8 @@ import pytest
 import falcata as flc
 from falcata.ensemble import _POLICY_FOLD_MASK, _run_ensemble_train_cuda
 
-
-def _cuda_available() -> bool:
-    try:
-        X = np.array([[0.0], [1.0], [2.0], [3.0]], dtype=np.float32)
-        y = np.array([0.0, 1.0, 0.0, 1.0], dtype=np.float32)
-        params = {"device_type": "cuda", "objective": "regression", "min_data_in_leaf": 1, "verbose": -1}
-        ds = flc.Dataset(X, label=y, params=params).construct()
-        flc.train(params, ds, num_boost_round=1)
-        return True
-    except Exception:
-        return False
-
-
-_HAS_CUDA = _cuda_available()
-_REQUIRES_CUDA = pytest.mark.skipif(not _HAS_CUDA, reason="CUDA GPU not available")
+_HAS_CUDA = os.environ.get("TASK", "") == "cuda"
+_REQUIRES_CUDA = pytest.mark.skipif(not _HAS_CUDA, reason="requires CUDA-enabled Falcata build (set TASK=cuda)")
 
 
 # ---------------------------------------------------------------------------
