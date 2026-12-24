@@ -89,11 +89,22 @@ if [ -n "${GPUQ_JOB_ID:-}" ] && command -v gpuq >/dev/null 2>&1; then
   gpuq token "$(git rev-parse HEAD)" || true
 fi
 
-step() {  # step <name> <command...>
-  local name="$1" rc; shift
+# Every step has its own time limit, so that a hung one cannot use up the job's
+# budget and leave the later steps unrun. TERM first, KILL 30s later. The limit
+# of a gate with its own CUDA deadline (lattice, perf gate: 1800s) lies above
+# that deadline, so the gate cleans up and returns 125, which stops the night.
+bounded() { local limit="$1"; shift; timeout --kill-after=30 "$limit" "$@"; }
+
+step() {  # step <name> <limit seconds> <command...>
+  local name="$1" limit="$2" rc started=$SECONDS; shift 2
   log "-> $name"
-  "$@" >>"$LOG" 2>&1
+  bounded "$limit" "$@" >>"$LOG" 2>&1
   rc=$?
+  # 124 is timeout's TERM; 137 after the limit is its KILL.
+  if [ "$rc" -eq 124 ] || { [ "$rc" -eq 137 ] && ((SECONDS - started >= limit)); }; then
+    fail "$name: exceeded its ${limit}s time limit"
+    return 1
+  fi
   if [ "$rc" -eq 125 ]; then
     fail "$name: UNRESOLVED_CUDA_TIMEOUT (exit 125)"
     log "ABORT: unresolved CUDA timeout; remaining nightly gates not run"
@@ -108,49 +119,49 @@ step() {  # step <name> <command...>
 }
 
 log "-> build CUDA wheel"
-bash tests/gates/ci_build.sh >>"$LOG" 2>&1 || abort "build CUDA wheel"
-step "lattice (FALCATA_VERIFY=1)" env FALCATA_VERIFY=1 "$VENV" tests/gates/lattice.py --check
-step "selective equivalence" "$VENV" tests/gates/selective_equivalence.py --seeds 32 --rounds 30
-step "fuzz (45 min, corpus first)" "$VENV" tests/gates/fuzz.py --minutes 45
-step "validation scoring" "$VENV" tests/gates/valid_metric.py
-step "FALB python plumbing" "$VENV" tests/gates/falb_python.py
+bounded 1800 bash tests/gates/ci_build.sh >>"$LOG" 2>&1 || abort "build CUDA wheel"
+step "lattice (FALCATA_VERIFY=1)" 2400 env FALCATA_VERIFY=1 "$VENV" tests/gates/lattice.py --check
+step "selective equivalence" 600 "$VENV" tests/gates/selective_equivalence.py --seeds 32 --rounds 30
+step "fuzz (45 min, corpus first)" 3600 "$VENV" tests/gates/fuzz.py --minutes 45
+step "validation scoring" 600 "$VENV" tests/gates/valid_metric.py
+step "FALB python plumbing" 600 "$VENV" tests/gates/falb_python.py
 # No FALCATA_LIB here: the gate resolves the shared object the venv's freshly
 # installed falcata loads, which is the artifact ci_build.sh above produced.
-step "FALB binary roundtrip" "$VENV" tests/gates/falb_roundtrip.py
-step "FALB frozen-fixture compat" "$VENV" tests/gates/falb_compat.py
-step "FALB writer-byte golden" "$VENV" tests/gates/falb_golden.py
-step "FALB parser fuzz" "$VENV" tests/gates/falb_fuzz.py --seconds 120
+step "FALB binary roundtrip" 600 "$VENV" tests/gates/falb_roundtrip.py
+step "FALB frozen-fixture compat" 600 "$VENV" tests/gates/falb_compat.py
+step "FALB writer-byte golden" 600 "$VENV" tests/gates/falb_golden.py
+step "FALB parser fuzz" 600 "$VENV" tests/gates/falb_fuzz.py --seconds 120
 # The Python suite on CUDA. GH CI runs the same tests on CPU; hosted runners
 # have no GPU, so this is the only place the CUDA half executes. --forked keeps
 # failures independent: a CUDA context error is sticky, and in one process a
 # single bug turns into a cascade that hides everything after it.
-step "python suite (CUDA)" env TASK=cuda "$VENV" -m pytest tests/python_package_test tests/c_api_test \
+step "python suite (CUDA)" 6600 env TASK=cuda "$VENV" -m pytest tests/python_package_test tests/c_api_test \
   -q --forked --timeout=900 -p no:cacheprovider
 # The C++ (GoogleTest) suite and the distributed CLI tests, against a CUDA
 # build. GH CI runs both on a CPU build; this is the shipped configuration, and
 # the only place the test binary's CUDA device link is exercised at all.
-step "cpp + distributed (CUDA)" env FALCATA_GATES_PYTHON="$VENV" bash tests/gates/cpp_suite.sh
-step "import parity: xgboost" "$VENV" tests/gates/import_xgboost.py
-step "import parity: catboost" "$VENV" tests/gates/import_catboost.py
-step "fixedpoint tree-emission" "$VENV" tests/gates/canonical.py numerai-treecount
-step "canonical md5 locks" "$VENV" tests/gates/canonical.py all
+step "cpp + distributed (CUDA)" 1200 env FALCATA_GATES_PYTHON="$VENV" bash tests/gates/cpp_suite.sh
+step "import parity: xgboost" 600 "$VENV" tests/gates/import_xgboost.py
+step "import parity: catboost" 600 "$VENV" tests/gates/import_catboost.py
+step "fixedpoint tree-emission" 600 "$VENV" tests/gates/canonical.py numerai-treecount
+step "canonical md5 locks" 900 "$VENV" tests/gates/canonical.py all
 # Runs against every binary dataset this machine has, because the defect it
 # guards (a sampled column served from the wrong bin encoding) only appears on
 # data carrying sparse-encoded columns -- no synthetic shape reproduces it.
 # --require-sparse-dataset: this box always has a numerai round on disk; if
 # none is found the throughput assertion silently degrades to synthetic-only,
 # which is exactly the blind spot that let the 21358be8 regression ship.
-step "sparse column view" "$VENV" tests/gates/sparse_column_view.py --require-sparse-dataset
+step "sparse column view" 600 "$VENV" tests/gates/sparse_column_view.py --require-sparse-dataset
 # Nibble-packed device columns: a broken nibble read collapses signal rather
 # than moving a digit, so the contracts are prediction-level (see the gate's
 # docstring on why an md5 assertion would be noise here).
-step "nibble packed columns" "$VENV" tests/gates/nibble_validate.py
+step "nibble packed columns" 600 "$VENV" tests/gates/nibble_validate.py
 # Stale-candidate resurrection class (best-split sync reductions): trains in
 # the budget-limited tiny-gain regime and asserts leaf_weight == leaf_count,
 # no sub-floor leaves, bit-exact text AND falb-binary round trips, and exact
 # per-leaf occupancy when the training matrix is routed through the
 # serialized model. This is the CUDA fixedpoint production path.
-step "leaf integrity + round trip" "$VENV" tests/gates/leaf_integrity.py
+step "leaf integrity + round trip" 900 "$VENV" tests/gates/leaf_integrity.py
 # Extra recovery passes check the bench again but share the same nightly window.
 # A failed bench must not let stale results seed history. The parent owns staged
 # history publication after the whole strict job finishes without contention.
@@ -160,8 +171,8 @@ for ((perf_pass=1; perf_pass<=PERF_SEED_RUNS; perf_pass++)); do
   if ((perf_pass > 1)); then
     repeat_option=(--recovery-repeat)
   fi
-  if step "bench tier" "$VENV" tests/gates/bench_tier.py --out tests/gates/bench_results.json; then
-    step "perf gate" "$VENV" tests/gates/perf_gate.py --gpuq-strict \
+  if step "bench tier" 900 "$VENV" tests/gates/bench_tier.py --out tests/gates/bench_results.json; then
+    step "perf gate" 2400 "$VENV" tests/gates/perf_gate.py --gpuq-strict \
       --results tests/gates/bench_results.json \
       --baseline-file "$PERF_BASELINE" --nightly-window "$NIGHTLY_WINDOW" "${repeat_option[@]}" --warn-pct 4 --fail-pct 8 --record
   fi

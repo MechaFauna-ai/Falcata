@@ -61,6 +61,11 @@ Waits for a free GPU, fast-forwards to `origin/master` (skips entirely if the
 tree is dirty), runs every tier below, and writes
 `~/.cache/falcata-gates/nightly-<date>.log` plus a one-line `last-status`.
 
+Each step has its own time limit (`step` in the script); a step that exceeds it
+is recorded as failed and the next one runs. In the Python suite, a test that
+passes its `--timeout` under `--forked` has its Python and native stacks printed
+to the log and is killed, which counts as one failure (`tests/conftest.py`).
+
 The nightly speed gate checks construction, training, prediction where raw rows
 are available, and the combined construction-plus-training time for each bench
 cell. It compares the primary timing with the median of up to 20 earlier
