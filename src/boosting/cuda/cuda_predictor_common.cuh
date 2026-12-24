@@ -322,16 +322,6 @@ __device__ __forceinline__ double LinearLeafValue(const DeviceForestView<TThr>& 
   return out;
 }
 
-template <typename TIn, typename TThr, bool HAS_LINEAR, typename Row>
-__device__ __forceinline__ double LeafValue(const DeviceForestView<TThr>& forest, const Row& row, int tree, int leaf) {
-  if constexpr (HAS_LINEAR) {
-    if (forest.tree_is_linear[tree]) {
-      return LinearLeafValue<TIn, TThr>(forest, row, leaf);
-    }
-  }
-  return forest.leaf_values[leaf];
-}
-
 // Runtime-checked linear leaf lookup used on non-compact paths to avoid duplicating every
 // non-compact kernel across HAS_LINEAR={false,true}. forest.has_linear is uniform per launch.
 template <typename TIn, typename TThr, typename Row>
