@@ -82,7 +82,7 @@ def test_ibug_heteroscedastic_calibration_and_intervals(device, affinity, weight
 @pytest.mark.skipif(not CUDA_ENABLED, reason="CUDA tests require TASK=cuda")
 @pytest.mark.parametrize("affinity", ["count", "normalized"])
 def test_ibug_cpu_cuda_exact_parity_and_reloaded_booster(affinity):
-    """CPU and CUDA IBUG predictions, intervals, and calibration match identically (including loaded FALB models)."""
+    """CPU and CUDA IBUG predictions, intervals, and calibration match (including loaded FALB models)."""
     X, y, _ = _make_heteroscedastic(n=600, p=5, seed=99)
     X_tr, y_tr = X[:400], y[:400]
     X_val, y_val = X[400:500], y[400:500]
@@ -114,13 +114,16 @@ def test_ibug_cpu_cuda_exact_parity_and_reloaded_booster(affinity):
         X_tr, y_tr, X_val=X_val, y_val=y_val, k_grid=(5, 15, 31)
     )
     assert ibug_cpu.k == ibug_gpu.k
-    np.testing.assert_allclose(ibug_cpu.gamma, ibug_gpu.gamma, rtol=1e-10, atol=1e-10)
-    np.testing.assert_allclose(ibug_cpu.delta, ibug_gpu.delta, rtol=1e-10, atol=1e-10)
+    np.testing.assert_allclose(ibug_cpu.best_val_nll_, ibug_gpu.best_val_nll_, rtol=1e-10, atol=1e-10)
+    # The calibration minimizes the NLL by golden section. Near the minimum the NLL is flat, so rounding in the summed
+    # affinities moves gamma and delta by about sqrt(eps), and the calibrated variance with them.
+    np.testing.assert_allclose(ibug_cpu.gamma, ibug_gpu.gamma, rtol=1e-6, atol=1e-6)
+    np.testing.assert_allclose(ibug_cpu.delta, ibug_gpu.delta, rtol=1e-6, atol=1e-6)
 
     mc, vc = ibug_cpu.predict(X_te, return_var=True)
     mg, vg = ibug_gpu.predict(X_te, return_var=True)
     np.testing.assert_allclose(mc, mg, rtol=1e-10, atol=1e-10)
-    np.testing.assert_allclose(vc, vg, rtol=1e-10, atol=1e-10)
+    np.testing.assert_allclose(vc, vg, rtol=1e-6, atol=1e-6)
 
     _, loc_c, hic_c = ibug_cpu.predict_interval(X_te, alpha=0.1, method="empirical")
     _, loc_g, hic_g = ibug_gpu.predict_interval(X_te, alpha=0.1, method="empirical")

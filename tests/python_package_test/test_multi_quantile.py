@@ -529,7 +529,7 @@ def test_multi_quantile_invalid_configs():
     # Incompatible metric
     with pytest.raises(flc.basic.FalcataError, match="multi_quantile"):
         _run({"objective": "multi_quantile", "quantile_alpha": [0.1, 0.5], "metric": "l2"})
-    # vector_leaf > 16 quantiles
+    # vector_leaf > 16 quantiles needs gradient sketching, which sketch_method="none" turns off
     if _HAS_CUDA:
         with pytest.raises(flc.basic.FalcataError, match="at most 16"):
             _run(
@@ -538,6 +538,7 @@ def test_multi_quantile_invalid_configs():
                     "objective": "multi_quantile",
                     "quantile_alpha": np.linspace(0.05, 0.95, 17).tolist(),
                     "tree_mode": "vector_leaf",
+                    "sketch_method": "none",
                 }
             )
     # vector_leaf on CPU is supported and trains without error
