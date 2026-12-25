@@ -714,7 +714,10 @@ void Config::Set(const std::unordered_map<std::string, std::string>& params) {
     max_delta_step = 0.0;
     const bool sigmoid_objective = objective == "binary" || objective == "multiclassova" || objective == "fairgbm";
     const bool classification = sigmoid_objective || objective == "multiclass";
-    if (!use_quantized_grad && classification &&
+    // The quantized multi-target vector-leaf finder has no constrained output
+    // math, so that one mode stays unbounded rather than half bounded.
+    const bool quantized_vector_leaf = use_quantized_grad && tree_mode == "vector_leaf" && num_class > 1;
+    if (!quantized_vector_leaf && classification &&
         (boosting == "gbdt" || boosting == "dart")) {
       // Bound the applied score step, rather than imposing the same raw leaf
       // cap at every learning rate or sigmoid scale. The existing constrained
