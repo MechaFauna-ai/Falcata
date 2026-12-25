@@ -6,7 +6,7 @@ import os
 from os import environ
 from pathlib import Path
 from platform import system
-from typing import List
+from typing import List, Optional
 
 __all__: List[str] = []
 
@@ -86,10 +86,13 @@ def _find_lib_path() -> List[str]:
 
 # we don't need lib_falcata while building docs
 _LIB: ctypes.CDLL
+_LIB_PATH: Optional[str]
 if environ.get("FALCATA_BUILD_DOC", "False") == "True":
     from unittest.mock import Mock  # isort: skip
 
     _LIB = Mock(ctypes.CDLL)  # type: ignore
+    _LIB_PATH = None
 else:
     _add_cuda_dll_dirs()
-    _LIB = ctypes.cdll.LoadLibrary(_find_lib_path()[0])
+    _LIB_PATH = _find_lib_path()[0]
+    _LIB = ctypes.cdll.LoadLibrary(_LIB_PATH)
