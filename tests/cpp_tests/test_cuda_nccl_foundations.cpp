@@ -1393,4 +1393,126 @@ TEST(CUDANCCLFoundations, CUDASurvivalMetricsDirectDeviceEdgeCases) {
 
 #endif  // USE_NCCL
 
+TEST(CUDANCCLFoundations, FeatureParallelMergeRealFeatureTieBreakAndCategorical) {
+  constexpr int kRanks = 4;
+  constexpr int kLeaves = 3;
+  Falcata::FeatureParallelMergeState state(kRanks);
+  // Permuted inner -> real feature mapping: inner=5 -> real=1, inner=2 -> real=6.
+  std::vector<int> inner_to_real = {0, 4, 6, 3, 2, 1, 5};
+
+  auto init_split = [](bool valid, double gain, int feat, uint32_t thr, int ncat) {
+    Falcata::CUDASplitInfo s;
+    std::memset(static_cast<void*>(&s), 0, sizeof(s));
+    s.is_valid = valid;
+    s.gain = gain;
+    s.inner_feature_index = feat;
+    s.threshold = thr;
+    s.num_cat_threshold = ncat;
+    return s;
+  };
+  const Falcata::CUDASplitInfo empty_split = init_split(false, Falcata::kMinScore, -1, 0, 0);
+  std::vector<std::vector<Falcata::CUDASplitInfo>> rank_splits(
+      kRanks, std::vector<Falcata::CUDASplitInfo>(kLeaves, empty_split));
+  std::vector<std::vector<std::vector<uint32_t>>> rank_cat_inner(kRanks, std::vector<std::vector<uint32_t>>(kLeaves));
+  std::vector<std::vector<std::vector<int>>> rank_cat_real(kRanks, std::vector<std::vector<int>>(kLeaves));
+
+  // Leaf 0: exact gain tie (10.0) between rank 1 (inner=5 -> real=1) and rank 3 (inner=2 -> real=6) -> rank 1 wins!
+  rank_splits[1][0] = init_split(true, 10.0, 5, 7, 0);
+  rank_splits[3][0] = init_split(true, 10.0, 2, 1, 0);
+  // Leaf 1: categorical winner on rank 2 with payload {3, 7} / {103, 107}
+  rank_splits[0][1] = init_split(true, 4.0, 0, 2, 0);
+  rank_splits[2][1] = init_split(true, 9.5, 4, 0, 2);
+  rank_cat_inner[2][1] = {3u, 7u};
+  rank_cat_real[2][1] = {103, 107};
+
+  std::vector<int> winner_feat_l0(kRanks, -1);
+  std::vector<std::vector<uint32_t>> winner_cat_inner_l1(kRanks);
+  std::vector<std::vector<int>> winner_cat_real_l1(kRanks);
+
+  std::vector<std::thread> workers;
+  for (int r = 0; r < kRanks; ++r) {
+    workers.emplace_back([&, r]() {
+      state.Publish(r, &rank_splits[r], &rank_cat_inner[r], &rank_cat_real[r]);
+      state.Arrive(/*phase=*/1, kLeaves, 0);
+      for (int leaf = 0; leaf < kLeaves; ++leaf) {
+        int best_r = 0;
+        const Falcata::CUDASplitInfo* best = &(*state.rank_buf(0))[leaf];
+        for (int k = 1; k < kRanks; ++k) {
+          const Falcata::CUDASplitInfo* cand = &(*state.rank_buf(k))[leaf];
+          if (Falcata::FeatureParallelMergeState::FirstBeatsSecond(*cand, *best, &inner_to_real)) {
+            best = cand;
+            best_r = k;
+          }
+        }
+        if (leaf == 0) {
+          winner_feat_l0[r] = best->inner_feature_index;
+        } else if (leaf == 1) {
+          winner_cat_inner_l1[r] = (*state.rank_cat_inner(best_r))[leaf];
+          winner_cat_real_l1[r] = (*state.rank_cat_real(best_r))[leaf];
+        }
+      }
+      state.Arrive(/*phase=*/2, kLeaves, 0);
+    });
+  }
+  for (auto& t : workers) t.join();
+  for (int r = 0; r < kRanks; ++r) {
+    EXPECT_EQ(winner_feat_l0[r], 5);
+    EXPECT_EQ(winner_cat_inner_l1[r], (std::vector<uint32_t>{3u, 7u}));
+    EXPECT_EQ(winner_cat_real_l1[r], (std::vector<int>{103, 107}));
+  }
+}
+
+TEST(CUDANCCLFoundations, FeatureParallelMergeAbortAndProtocolMismatchNoHang) {
+  {
+    constexpr int kRanks = 4;
+    Falcata::FeatureParallelMergeState state(kRanks);
+    std::vector<int> caught(kRanks - 1, 0);
+    std::vector<std::thread> waiters;
+    for (int r = 0; r < kRanks - 1; ++r) {
+      waiters.emplace_back([&, r]() {
+        try {
+          state.Arrive(/*phase=*/1, 2, 0);
+        } catch (const std::runtime_error&) {
+          caught[r] = 1;
+        }
+      });
+    }
+    // Wait until all kRanks - 1 workers are actually parked inside Arrive() before aborting.
+    while (state.arrived_count_for_test() < kRanks - 1) {
+      std::this_thread::yield();
+    }
+    state.Abort();
+    for (auto& t : waiters) t.join();
+    for (int r = 0; r < kRanks - 1; ++r) {
+      EXPECT_EQ(caught[r], 1);
+    }
+  }
+  {
+    // Protocol mismatch (one rank in level phase 1, sibling in pair phase 3) must abort cleanly without hang.
+    Falcata::FeatureParallelMergeState state(2);
+    int caught0 = 0, caught1 = 0;
+    std::thread t0([&]() {
+      try {
+        state.Arrive(/*phase=*/1, 2, 0);
+      } catch (const std::runtime_error&) {
+        caught0 = 1;
+      }
+    });
+    while (state.arrived_count_for_test() < 1) {
+      std::this_thread::yield();
+    }
+    std::thread t1([&]() {
+      try {
+        state.Arrive(/*phase=*/3, 0, -1);
+      } catch (const std::runtime_error&) {
+        caught1 = 1;
+      }
+    });
+    t0.join();
+    t1.join();
+    EXPECT_EQ(caught0, 1);
+    EXPECT_EQ(caught1, 1);
+  }
+}
+
 }  // namespace

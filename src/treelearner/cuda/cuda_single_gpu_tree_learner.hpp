@@ -138,6 +138,16 @@ class CUDASingleGPUTreeLearner: public SerialTreeLearner, public NCCLInfo {
     }
   }
 
+  bool NonquantClassicFallback() const {
+    return cuda_histogram_constructor_ != nullptr && cuda_histogram_constructor_->NonquantClassicFallback();
+  }
+
+  void ForceNonquantClassicFallback() {
+    if (cuda_histogram_constructor_ != nullptr) {
+      cuda_histogram_constructor_->ForceNonquantClassicFallback();
+    }
+  }
+
   // ---- cuda_plan key forest_batched: this learner grows trees of a random forest alongside other learners, one tree
   // per host thread (CUDAForestTrainer) ----
   /*! \brief Before Init: mark the learner a forest slot. With private_column_view the per-tree column views go to a
@@ -784,6 +794,9 @@ class CUDASingleGPUTreeLearner: public SerialTreeLearner, public NCCLInfo {
    *  rank threads (host buffers), then re-upload to the device leaf cache so
    *  the batched apply reads the winning split infos */
   void FeatureParallelMergeLevel(int num_leaves);
+  /*! \brief Feature-parallel 2-leaf winner merge for classic leaf-wise loop & tail
+   *  (including categorical threshold payloads and canonical real-feature tie-breaking). */
+  void FeatureParallelMergePair(int smaller_leaf, int larger_leaf);
   // Leaf-budget arbitration of one level: returns false when the budget binds
   // and the level must defer to the leaf-wise tail; truncates splittable to a
   // final partial level (*final_partial_level = true) when every child would sit
@@ -1820,6 +1833,11 @@ class CUDASingleGPUTreeLearner: public SerialTreeLearner, public NCCLInfo {
   std::vector<int8_t> fp_feature_mask_;
   /*! \brief scratch for the deterministic per-leaf winner merge */
   std::vector<CUDASplitInfo> fp_merge_tmp_;
+  std::vector<int> fp_inner_to_real_feature_;
+  std::vector<std::vector<uint32_t>> fp_cat_inner_local_;
+  std::vector<std::vector<int>> fp_cat_real_local_;
+  std::vector<std::vector<uint32_t>> fp_cat_inner_tmp_;
+  std::vector<std::vector<int>> fp_cat_real_tmp_;
   /*! \brief scatter-complete marker of the level all-reduce: the deferred
    *  fix/subtract on the histogram stream waits on this instead of a
    *  host-blocking stream sync (one host round trip per level saved) */

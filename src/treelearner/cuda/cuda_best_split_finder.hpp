@@ -188,6 +188,32 @@ class CUDABestSplitFinder {
     }
   }
 
+  /*! \brief synchronous D2H snapshot of a leaf's categorical split thresholds (real bin values). */
+  void CopyLeafCatThresholdRealToHost(const int leaf_index, const int count,
+                                      std::vector<int>* real_bins) const {
+    CHECK_GT(count, 0);
+    CHECK_LE(count, max_num_categories_in_split_);
+    real_bins->resize(static_cast<size_t>(count));
+    const int* src = cuda_cat_threshold_real_leaf_.RawDataReadOnly() +
+      static_cast<size_t>(leaf_index) * static_cast<size_t>(max_num_categories_in_split_);
+    if (exec_stream_ != nullptr) {
+      CopyFromCUDADeviceToHostAsync<int>(real_bins->data(), src,
+        static_cast<size_t>(count), exec_stream_, __FILE__, __LINE__);
+      SynchronizeCUDAStream(exec_stream_, __FILE__, __LINE__);
+    } else {
+      CopyFromCUDADeviceToHost<int>(real_bins->data(), src,
+        static_cast<size_t>(count), __FILE__, __LINE__);
+    }
+  }
+
+  /*! \brief synchronous D2H snapshot of a single leaf's best-split entry (device pointers scrubbed). */
+  void DownloadLeafBestSplit(const int leaf_index, CUDASplitInfo* out) const {
+    CHECK_GE(leaf_index, 0);
+    CopyFromCUDADeviceToHost<CUDASplitInfo>(
+        out, cuda_leaf_best_split_info_.RawDataReadOnly() + leaf_index, 1, __FILE__, __LINE__);
+    out->ScrubDevicePointers();
+  }
+
   /*! \brief vector-leaf mode: synchronous D2H snapshot of the per-leaf best-split
    *  vector payloads (kNumVecPayloadFields * T doubles per leaf, see
    *  VecPayloadField). Same validity window as the categorical thresholds: a
@@ -814,13 +840,102 @@ class CUDABestSplitFinder {
            static_cast<size_t>(leaf_index) * static_cast<size_t>(max_num_categories_in_split_);
   }
 
-  /*! \brief feature-parallel: overwrite the device leaf cache's first
-   *  num_leaves entries with the host-merged winners (numerical splits only;
-   *  the categorical side-band pointers in these entries are unused because
-   *  feature-parallel mode fences categorical features) */
-  void UploadLeafBestSplits(const CUDASplitInfo* host_infos, const int num_leaves) {
+  /*! \brief feature-parallel: overwrite one leaf's device cache entry with the host-merged winner,
+   *  uploading categorical threshold arrays into THIS rank's local device slab and patching pointers
+   *  so foreign-GPU device pointers never leak across ranks while preserving slab pointers across
+   *  numerical/invalid -> categorical leaf reuse. Exception-safe: never frees finder-owned slabs. */
+  void UploadLeafBestSplit(const int leaf_index,
+                           const CUDASplitInfo& host_info,
+                           const std::vector<uint32_t>* cat_inner = nullptr,
+                           const std::vector<int>* cat_real = nullptr) {
+    CHECK_GE(leaf_index, 0);
+    CUDASplitInfo staged = host_info;
+    staged.ScrubDevicePointers();
+    struct ScrubGuard {
+      CUDASplitInfo* s;
+      ~ScrubGuard() { s->ScrubDevicePointers(); }
+    } scrub_guard{&staged};
+    const bool has_cat_slabs =
+        max_num_categories_in_split_ > 0 && cuda_cat_threshold_leaf_.Size() > 0 &&
+        cuda_cat_threshold_real_leaf_.Size() > 0;
+    if (has_cat_slabs) {
+      uint32_t* dst_inner = cuda_cat_threshold_leaf_.RawData() +
+          static_cast<size_t>(leaf_index) * static_cast<size_t>(max_num_categories_in_split_);
+      int* dst_real = cuda_cat_threshold_real_leaf_.RawData() +
+          static_cast<size_t>(leaf_index) * static_cast<size_t>(max_num_categories_in_split_);
+      staged.cat_threshold = dst_inner;
+      staged.cat_threshold_real = dst_real;
+      if (staged.is_valid && staged.num_cat_threshold > 0 &&
+          cat_inner != nullptr && cat_real != nullptr &&
+          static_cast<int>(cat_inner->size()) >= staged.num_cat_threshold &&
+          static_cast<int>(cat_real->size()) >= staged.num_cat_threshold) {
+        CHECK_LE(staged.num_cat_threshold, max_num_categories_in_split_);
+        CopyFromHostToCUDADevice<uint32_t>(dst_inner, cat_inner->data(),
+                                           static_cast<size_t>(staged.num_cat_threshold), __FILE__, __LINE__);
+        CopyFromHostToCUDADevice<int>(dst_real, cat_real->data(),
+                                      static_cast<size_t>(staged.num_cat_threshold), __FILE__, __LINE__);
+      } else {
+        staged.num_cat_threshold = 0;
+      }
+    } else {
+      staged.num_cat_threshold = 0;
+    }
     CopyFromHostToCUDADevice<CUDASplitInfo>(
-      cuda_leaf_best_split_info_.RawData(), host_infos,
+        cuda_leaf_best_split_info_.RawData() + leaf_index, &staged, 1, __FILE__, __LINE__);
+  }
+
+  /*! \brief feature-parallel: overwrite the device leaf cache's first num_leaves entries with the
+   *  host-merged winners, patching each leaf's threshold slab pointer on THIS rank's GPU.
+   *  Exception-safe: never frees finder-owned slabs. */
+  void UploadLeafBestSplits(const CUDASplitInfo* host_infos,
+                            const int num_leaves,
+                            const std::vector<std::vector<uint32_t>>* cat_inner_per_leaf = nullptr,
+                            const std::vector<std::vector<int>>* cat_real_per_leaf = nullptr) {
+    std::vector<CUDASplitInfo> staged(static_cast<size_t>(num_leaves));
+    struct ScrubVecGuard {
+      std::vector<CUDASplitInfo>* v;
+      ~ScrubVecGuard() {
+        for (auto& s : *v) {
+          s.ScrubDevicePointers();
+        }
+      }
+    } scrub_guard{&staged};
+    const bool has_cat_slabs =
+        max_num_categories_in_split_ > 0 && cuda_cat_threshold_leaf_.Size() > 0 &&
+        cuda_cat_threshold_real_leaf_.Size() > 0;
+    for (int leaf = 0; leaf < num_leaves; ++leaf) {
+      staged[static_cast<size_t>(leaf)] = host_infos[leaf];
+      staged[static_cast<size_t>(leaf)].ScrubDevicePointers();
+      const int ncat = staged[static_cast<size_t>(leaf)].num_cat_threshold;
+      if (has_cat_slabs) {
+        uint32_t* dst_inner = cuda_cat_threshold_leaf_.RawData() +
+            static_cast<size_t>(leaf) * static_cast<size_t>(max_num_categories_in_split_);
+        int* dst_real = cuda_cat_threshold_real_leaf_.RawData() +
+            static_cast<size_t>(leaf) * static_cast<size_t>(max_num_categories_in_split_);
+        staged[static_cast<size_t>(leaf)].cat_threshold = dst_inner;
+        staged[static_cast<size_t>(leaf)].cat_threshold_real = dst_real;
+        if (staged[static_cast<size_t>(leaf)].is_valid && ncat > 0 &&
+            cat_inner_per_leaf != nullptr && cat_real_per_leaf != nullptr &&
+            static_cast<size_t>(leaf) < cat_inner_per_leaf->size() &&
+            static_cast<size_t>(leaf) < cat_real_per_leaf->size() &&
+            static_cast<int>((*cat_inner_per_leaf)[static_cast<size_t>(leaf)].size()) >= ncat &&
+            static_cast<int>((*cat_real_per_leaf)[static_cast<size_t>(leaf)].size()) >= ncat) {
+          CHECK_LE(ncat, max_num_categories_in_split_);
+          CopyFromHostToCUDADevice<uint32_t>(
+              dst_inner, (*cat_inner_per_leaf)[static_cast<size_t>(leaf)].data(),
+              static_cast<size_t>(ncat), __FILE__, __LINE__);
+          CopyFromHostToCUDADevice<int>(
+              dst_real, (*cat_real_per_leaf)[static_cast<size_t>(leaf)].data(),
+              static_cast<size_t>(ncat), __FILE__, __LINE__);
+        } else {
+          staged[static_cast<size_t>(leaf)].num_cat_threshold = 0;
+        }
+      } else {
+        staged[static_cast<size_t>(leaf)].num_cat_threshold = 0;
+      }
+    }
+    CopyFromHostToCUDADevice<CUDASplitInfo>(
+      cuda_leaf_best_split_info_.RawData(), staged.data(),
       static_cast<size_t>(num_leaves), __FILE__, __LINE__);
   }
 

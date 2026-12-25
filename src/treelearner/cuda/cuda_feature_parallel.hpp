@@ -4,15 +4,13 @@
  * license information.
  *
  * Feature-parallel multi-GPU (tree_learner=feature, num_gpu>1): every rank
- * holds the FULL dataset and runs the ordinary single-GPU hybrid flow, but
- * constructs histograms and searches splits only over its feature stripe
- * (inner feature index % num_ranks == rank). Once per level, the ranks merge
- * their per-leaf best candidates on the HOST -- the NCCLGBDT ranks are
- * threads of one process, so the merge is a shared buffer and a barrier, no
- * NCCL involved -- and every rank applies the identical winning splits.
- * Rows never move between GPUs and every statistic is computed on the full
- * data, so the rank-local-vs-global count hazards of the data-parallel path
- * cannot exist here by construction.
+ * holds the FULL dataset and runs the ordinary single-GPU hybrid or leaf-wise
+ * flow, but constructs histograms and searches splits only over its feature
+ * stripe (inner feature index % num_ranks == rank). Per level (hybrid) or per
+ * leaf pair (leaf-wise / tail), the ranks merge their per-leaf best candidates
+ * (including categorical threshold payloads) on the HOST through a shared
+ * buffer and reusable barrier -- no NCCL involved -- and every rank applies
+ * the identical winning splits.
  */
 #ifndef FALCATA_SRC_TREELEARNER_CUDA_CUDA_FEATURE_PARALLEL_HPP_
 #define FALCATA_SRC_TREELEARNER_CUDA_CUDA_FEATURE_PARALLEL_HPP_
@@ -20,6 +18,7 @@
 #ifdef USE_CUDA
 
 #include <condition_variable>
+#include <cstdint>
 #include <mutex>
 #include <stdexcept>
 #include <vector>
@@ -29,20 +28,37 @@
 namespace Falcata {
 
 /*! \brief shared merge state of one feature-parallel training run: reusable
- *  N-thread barrier plus per-rank pointers to the host leaf-cache buffers */
+ *  N-thread barrier plus per-rank pointers to host leaf-cache and categorical
+ *  threshold buffers. */
 class FeatureParallelMergeState {
  public:
   explicit FeatureParallelMergeState(int num_ranks)
-      : num_ranks_(num_ranks), rank_bufs_(num_ranks, nullptr) {}
+      : num_ranks_(num_ranks),
+        rank_bufs_(num_ranks, nullptr),
+        rank_cat_inner_(num_ranks, nullptr),
+        rank_cat_real_(num_ranks, nullptr) {}
 
   int num_ranks() const { return num_ranks_; }
 
-  void Publish(int rank, const std::vector<CUDASplitInfo>* buf) {
+  void Publish(int rank,
+               const std::vector<CUDASplitInfo>* buf,
+               const std::vector<std::vector<uint32_t>>* cat_inner = nullptr,
+               const std::vector<std::vector<int>>* cat_real = nullptr) {
     rank_bufs_[rank] = buf;
+    rank_cat_inner_[rank] = cat_inner;
+    rank_cat_real_[rank] = cat_real;
   }
 
   const std::vector<CUDASplitInfo>* rank_buf(int rank) const {
     return rank_bufs_[rank];
+  }
+
+  const std::vector<std::vector<uint32_t>>* rank_cat_inner(int rank) const {
+    return rank_cat_inner_[rank];
+  }
+
+  const std::vector<std::vector<int>>* rank_cat_real(int rank) const {
+    return rank_cat_real_[rank];
   }
 
   /*! \brief Wake all waiting ranks if any worker fails so DispatchPerDevice cannot deadlock. */
@@ -52,12 +68,27 @@ class FeatureParallelMergeState {
     cv_.notify_all();
   }
 
+  int arrived_count_for_test() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return arrived_;
+  }
+
   /*! \brief classic sense-reversing barrier (std::barrier is C++20; the rest
-   *  of the codebase targets C++14) */
-  void Arrive() {
+   *  of the codebase targets C++14) with defensive protocol/leaf-identity validation
+   *  so mismatched ranks fail fast instead of silently hanging or corrupting splits. */
+  void Arrive(const int phase = 0, const int arg0 = 0, const int arg1 = 0) {
     std::unique_lock<std::mutex> lock(mutex_);
     if (aborted_) {
       throw std::runtime_error("FeatureParallelMergeState aborted due to sibling rank error");
+    }
+    if (arrived_ == 0) {
+      expected_phase_ = phase;
+      expected_arg0_ = arg0;
+      expected_arg1_ = arg1;
+    } else if (phase != expected_phase_ || arg0 != expected_arg0_ || arg1 != expected_arg1_) {
+      aborted_ = true;
+      cv_.notify_all();
+      throw std::runtime_error("FeatureParallelMergeState protocol mismatch across ranks");
     }
     const bool sense = sense_;
     if (++arrived_ == num_ranks_) {
@@ -74,12 +105,28 @@ class FeatureParallelMergeState {
 
   /*! \brief deterministic per-leaf argmax across ranks. Every rank computes
    *  the same winner: strictly greater gain wins; exact ties break to the
-   *  smaller inner feature index, then the smaller threshold, so the result
-   *  cannot depend on rank arrival order. */
-  static bool FirstBeatsSecond(const CUDASplitInfo& a, const CUDASplitInfo& b) {
+   *  smaller canonical real feature index (matching CUDABestSplitFinder's
+   *  single-GPU task order when inner_to_real is supplied), then smaller inner
+   *  feature index, then smaller threshold. */
+  static bool FirstBeatsSecond(const CUDASplitInfo& a,
+                               const CUDASplitInfo& b,
+                               const std::vector<int>* inner_to_real = nullptr) {
     if (!a.is_valid) return false;
     if (!b.is_valid) return true;
     if (a.gain != b.gain) return a.gain > b.gain;
+    if (inner_to_real != nullptr) {
+      const int ra = (a.inner_feature_index >= 0 &&
+                      static_cast<size_t>(a.inner_feature_index) < inner_to_real->size())
+                         ? (*inner_to_real)[static_cast<size_t>(a.inner_feature_index)]
+                         : a.inner_feature_index;
+      const int rb = (b.inner_feature_index >= 0 &&
+                      static_cast<size_t>(b.inner_feature_index) < inner_to_real->size())
+                         ? (*inner_to_real)[static_cast<size_t>(b.inner_feature_index)]
+                         : b.inner_feature_index;
+      if (ra != rb) {
+        return ra < rb;
+      }
+    }
     if (a.inner_feature_index != b.inner_feature_index) {
       return a.inner_feature_index < b.inner_feature_index;
     }
@@ -89,9 +136,14 @@ class FeatureParallelMergeState {
  private:
   const int num_ranks_;
   std::vector<const std::vector<CUDASplitInfo>*> rank_bufs_;
+  std::vector<const std::vector<std::vector<uint32_t>>*> rank_cat_inner_;
+  std::vector<const std::vector<std::vector<int>>*> rank_cat_real_;
   std::mutex mutex_;
   std::condition_variable cv_;
   int arrived_ = 0;
+  int expected_phase_ = 0;
+  int expected_arg0_ = 0;
+  int expected_arg1_ = 0;
   bool sense_ = false;
   bool aborted_ = false;
 };

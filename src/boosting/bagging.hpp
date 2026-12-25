@@ -223,7 +223,8 @@ class BaggingSampleStrategy : public SampleStrategy {
       #endif  // USE_CUDA
     }
     // if need bagging
-    if ((bag_data_cnt_ < num_data_ && iter % config_->bagging_freq == 0) ||
+    const bool bagging_enabled = (config_->bagging_fraction < 1.0 || balanced_bagging_) && config_->bagging_freq > 0;
+    if ((bagging_enabled && iter % config_->bagging_freq == 0) ||
       need_re_bagging_) {
       need_re_bagging_ = false;
       #ifdef USE_CUDA
@@ -379,7 +380,8 @@ class BaggingSampleStrategy : public SampleStrategy {
     if (disable && is_use_subset_) {
       is_use_subset_ = false;
       tmp_subset_.reset();
-      if (bag_data_cnt_ < num_data_) {
+      const bool bagging_enabled = (config_->bagging_fraction < 1.0 || balanced_bagging_) && config_->bagging_freq > 0;
+      if (bagging_enabled || bag_data_cnt_ < num_data_) {
         need_re_bagging_ = true;
       }
     }

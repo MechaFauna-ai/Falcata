@@ -4,6 +4,8 @@
  * Licensed under the MIT License. See LICENSE file in the project root for license information.
  */
 
+#include <Falcata/cuda/cuda_utils.hu>
+#include <Falcata/falcata_plan.h>
 #include <Falcata/metric.h>
 #include <Falcata/network.h>
 
@@ -15,6 +17,8 @@
 #include <string>
 #include <utility>
 #include <vector>
+
+#include <Falcata/cuda/cuda_device_sm.hpp>
 
 #include "../dart.hpp"
 #include "../rf.hpp"
@@ -36,10 +40,18 @@ void NCCLGBDT<GBDT_T>::InitNCCLComponents(const Config* gbdt_config, const Datas
   if (gbdt_config->trees_per_gradient > 1) {
     Log::Fatal("trees_per_gradient > 1 is not supported with num_gpu > 1");
   }
-  if (this->objective_function_ != nullptr && !this->boosting_on_gpu_) {
+  if (this->objective_function_ == nullptr) {
+    Log::Fatal("Custom objective function is not supported with multi-GPU training (num_gpu > 1).");
+  }
+  if (!this->boosting_on_gpu_) {
     Log::Fatal("Multi-GPU training (num_gpu > 1) requires a CUDA-supported objective with device-side gradients "
                "(got objective=%s; ensure rf_device_objective is not disabled).",
                gbdt_config->objective.c_str());
+  }
+  if (this->objective_function_->IsRenewTreeOutput()) {
+    Log::Fatal("Multi-GPU training (num_gpu > 1) does not support objectives requiring leaf output renewal (%s); "
+               "set num_gpu=1.",
+               this->objective_function_->GetName());
   }
 
   this->tree_learner_.reset();
@@ -91,6 +103,28 @@ void NCCLGBDT<GBDT_T>::InitNCCLComponents(const Config* gbdt_config, const Datas
   nccl_bagging_active_ = false;
   nccl_global_bag_cnt_ = train_data->num_data();
 
+  // Resolve process-global CUDA plan, FP32 flags, and quantized saturation floor ONCE on the
+  // caller thread before dispatching concurrent per-GPU rank workers (no cross-thread races).
+  FalcataPlan::ResolveFromConfig(*gbdt_config);
+  {
+    const bool fp32 = (gbdt_config->ResolvedCudaPrecision() == CudaPrecision::kFP32);
+    FalcataFP32HistRequestedFlag() = fp32;
+    FalcataFP32GainEnabledFlag() = fp32;
+    if (gbdt_config->use_quantized_grad) {
+      int min_sm = std::numeric_limits<int>::max();
+      for (const int dev_id : nccl_topology_->gpu_list()) {
+        int sm = 0;
+        if (FalcataTryDeviceSMCount(dev_id < 0 ? 0 : dev_id, kSMSiteSaturationFloor, &sm) && sm > 0) {
+          min_sm = std::min(min_sm, sm);
+        }
+      }
+      if (min_sm < std::numeric_limits<int>::max()) {
+        FalcataPlan::Mutable().batch_construct_saturation_floor =
+            std::max(10, std::min(5120, static_cast<int>(160.0 * min_sm / 170.0 + 0.5)));
+      }
+    }
+  }
+
   nccl_topology_->InitPerDevice<NCCLGBDTComponent>(&nccl_gbdt_components_);
   // Dispatch Init on the dedicated 1-thread-per-GPU worker pool (not OpenMP
   // RunPerDevice) so rank-local NCCL collectives such as SyncHistFP32 cannot
@@ -101,6 +135,23 @@ void NCCLGBDT<GBDT_T>::InitNCCLComponents(const Config* gbdt_config, const Datas
       gbdt_config, train_data, this->num_tree_per_iteration_, this->boosting_on_gpu_, this->is_constant_hessian_,
       dense_rowdata_fits, nccl_topology_->num_gpu(), this->fp_merge_state_.get());
   });
+  // Feature-parallel heterogeneous GPU consensus: if any rank fell back to classic non-quantized growth
+  // due to smaller per-SM shared memory, force every rank onto classic so no rank enters a different
+  // merge protocol (FeatureParallelMergeLevel vs FeatureParallelMergePair).
+  if (feature_parallel_) {
+    bool any_classic = false;
+    for (const auto& nccl_gbdt_component : nccl_gbdt_components_) {
+      if (nccl_gbdt_component->tree_learner()->NonquantClassicFallback()) {
+        any_classic = true;
+        break;
+      }
+    }
+    if (any_classic) {
+      for (const auto& nccl_gbdt_component : nccl_gbdt_components_) {
+        nccl_gbdt_component->tree_learner()->ForceNonquantClassicFallback();
+      }
+    }
+  }
   // the flow requirements the rank learners' Train enforces, checked up front on the caller's thread before entering
   // per-rank collectives (otherwise a failing rank aborts the NCCL communicators and propagates its exception back)
   for (const auto& nccl_gbdt_component : nccl_gbdt_components_) {
@@ -206,10 +257,9 @@ data_size_t NCCLGBDT<GBDT_T>::ApplyNCCLBagging(const int iter) {
     nccl_global_bag_cnt_ = this->num_data_;
     return nccl_global_bag_cnt_;
   }
-  // Match BaggingSampleStrategy::Bagging's redraw condition: draw on the first bagged iteration,
-  // and thereafter every bagging_freq rounds only while the previous bag kept strictly fewer than num_data rows.
-  if (!nccl_bagging_active_ ||
-      (nccl_global_bag_cnt_ < this->num_data_ && iter % this->config_->bagging_freq == 0)) {
+  // Redraw on first bagged iteration and every bagging_freq iterations (do not skip redraw if a
+  // small-N draw kept all rows; matches BaggingSampleStrategy::Bagging).
+  if (!nccl_bagging_active_ || (iter % this->config_->bagging_freq == 0)) {
     if (!balanced && !this->config_->bagging_by_query) {
       // Safe via RunPerDevice (OpenMP): DrawPhiloxBag does not call NCCL and host-syncs its count readback.
       std::vector<data_size_t> rank_cnts(static_cast<size_t>(nccl_topology_->num_gpu()), 0);
