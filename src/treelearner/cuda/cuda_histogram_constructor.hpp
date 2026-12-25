@@ -671,6 +671,11 @@ class CUDAHistogramConstructor {
 
   // A scalar nonquantized run must never drop to float atomics when its fixed table cannot fit.
   bool NonquantClassicFallback() const { return NonquantDet() && num_hist_planes_ == 1 && !nq_fixed_supported_; }
+  /*! \brief Force classic nonquantized fallback (used for cross-rank NCCL consensus on heterogeneous GPUs). */
+  void ForceNonquantClassicFallback() { nq_fixed_supported_ = false; }
+  /*! \brief Mark whether this constructor participates in NCCL data-parallel multi-GPU training
+   *  (prevents dense-narrow all-rows shortcut from confusing global leaf count with rank-local rows). */
+  void SetNCCLActive(const bool active) { nccl_active_ = active; }
   /*! \brief the batched dense construct accumulates in 64-bit fixed point (nonquant_deterministic, scalar trees;
    *  the levels the deterministic batched construct does not take) */
   bool NonquantFixedActive() const { return NonquantDet() && num_hist_planes_ == 1 && nq_fixed_supported_; }
@@ -1983,6 +1988,7 @@ class CUDAHistogramConstructor {
   // the device gives a block the fixed-point table (InitNonquantFixed); otherwise scalar nonquantized training
   // uses the deterministic classic loop for every layout (NonquantClassicFallback)
   bool nq_fixed_supported_ = true;
+  bool nccl_active_ = false;
   // non-quantized histograms from the deterministic constructs (NonquantDet): nonquant_deterministic, or the
   // nonquant_hist_cost rule's choice (DecideNonquantHistograms)
   bool nonquant_ordered_ = false;

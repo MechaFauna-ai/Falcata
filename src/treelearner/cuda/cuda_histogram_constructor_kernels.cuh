@@ -1581,12 +1581,16 @@ __device__ __forceinline__ void ConstructHistogramDenseBatchedBody(
   const CUDALeafSplitsStruct* smaller_struct = desc->smaller_struct;
   const CUDALeafSplitsStruct* larger_struct = desc->larger_struct;
   const data_size_t num_data_smaller = smaller_struct->num_data_in_leaf;
+  const data_size_t gate_num_data_smaller = desc->num_data_in_smaller_leaf > 0 ?
+    desc->num_data_in_smaller_leaf : num_data_smaller;
   const double sum_hessians_smaller = smaller_struct->sum_of_hessians;
   const bool has_larger = larger_struct->leaf_index >= 0;
   const data_size_t num_data_larger = has_larger ? larger_struct->num_data_in_leaf : 0;
+  const data_size_t gate_num_data_larger = has_larger ?
+    (desc->num_data_in_larger_leaf > 0 ? desc->num_data_in_larger_leaf : num_data_larger) : 0;
   const double sum_hessians_larger = has_larger ? larger_struct->sum_of_hessians : 0.0;
-  if ((num_data_smaller <= min_data_in_leaf || sum_hessians_smaller <= min_sum_hessian_in_leaf) &&
-      (num_data_larger <= min_data_in_leaf || sum_hessians_larger <= min_sum_hessian_in_leaf)) {
+  if ((gate_num_data_smaller <= min_data_in_leaf || sum_hessians_smaller <= min_sum_hessian_in_leaf) &&
+      (gate_num_data_larger <= min_data_in_leaf || sum_hessians_larger <= min_sum_hessian_in_leaf)) {
     return;
   }
   // small-leaf pairs (decided on-device from the ACTUAL smaller-leaf size, so
@@ -1911,12 +1915,16 @@ __device__ __forceinline__ void ConstructHistogramSparseBatchedBody(
   const CUDALeafSplitsStruct* smaller_struct = desc->smaller_struct;
   const CUDALeafSplitsStruct* larger_struct = desc->larger_struct;
   const data_size_t num_data_smaller = smaller_struct->num_data_in_leaf;
+  const data_size_t gate_num_data_smaller = desc->num_data_in_smaller_leaf > 0 ?
+    desc->num_data_in_smaller_leaf : num_data_smaller;
   const double sum_hessians_smaller = smaller_struct->sum_of_hessians;
   const bool has_larger = larger_struct->leaf_index >= 0;
   const data_size_t num_data_larger = has_larger ? larger_struct->num_data_in_leaf : 0;
+  const data_size_t gate_num_data_larger = has_larger ?
+    (desc->num_data_in_larger_leaf > 0 ? desc->num_data_in_larger_leaf : num_data_larger) : 0;
   const double sum_hessians_larger = has_larger ? larger_struct->sum_of_hessians : 0.0;
-  if ((num_data_smaller <= min_data_in_leaf || sum_hessians_smaller <= min_sum_hessian_in_leaf) &&
-      (num_data_larger <= min_data_in_leaf || sum_hessians_larger <= min_sum_hessian_in_leaf)) {
+  if ((gate_num_data_smaller <= min_data_in_leaf || sum_hessians_smaller <= min_sum_hessian_in_leaf) &&
+      (gate_num_data_larger <= min_data_in_leaf || sum_hessians_larger <= min_sum_hessian_in_leaf)) {
     return;
   }
   int dim_y;
@@ -2330,10 +2338,12 @@ __device__ __forceinline__ bool HybridPairConstructSkipped(
   if (!desc->construct_valid) {
     return true;
   }
-  const data_size_t num_data_smaller = desc->smaller_struct->num_data_in_leaf;
+  const data_size_t num_data_smaller = desc->num_data_in_smaller_leaf > 0 ?
+    desc->num_data_in_smaller_leaf : desc->smaller_struct->num_data_in_leaf;
   const double sum_hessians_smaller = desc->smaller_struct->sum_of_hessians;
   const bool has_larger = desc->larger_struct->leaf_index >= 0;
-  const data_size_t num_data_larger = has_larger ? desc->larger_struct->num_data_in_leaf : 0;
+  const data_size_t num_data_larger = has_larger ?
+    (desc->num_data_in_larger_leaf > 0 ? desc->num_data_in_larger_leaf : desc->larger_struct->num_data_in_leaf) : 0;
   const double sum_hessians_larger = has_larger ? desc->larger_struct->sum_of_hessians : 0.0;
   return (num_data_smaller <= min_data_in_leaf || sum_hessians_smaller <= min_sum_hessian_in_leaf) &&
          (num_data_larger <= min_data_in_leaf || sum_hessians_larger <= min_sum_hessian_in_leaf);
@@ -3225,12 +3235,14 @@ __device__ __forceinline__ void ConstructDiscretizedHistogramDenseBatchedBody(
   const CUDALeafSplitsStruct* smaller_struct = desc->smaller_struct;
   // device mirror of the host min_data/min_hessian construct gate: a no-op on
   // the host-launched path (construct_valid already encodes it from identical
-  // values)
-  const data_size_t num_data_smaller = smaller_struct->num_data_in_leaf;
+  // values); under NCCL gate on the descriptor's global counts
+  const data_size_t num_data_smaller = desc->num_data_in_smaller_leaf > 0 ?
+    desc->num_data_in_smaller_leaf : smaller_struct->num_data_in_leaf;
   const double sum_hessians_smaller = smaller_struct->sum_of_hessians;
   const CUDALeafSplitsStruct* larger_struct = desc->larger_struct;
   const bool has_larger = larger_struct->leaf_index >= 0;
-  const data_size_t num_data_larger = has_larger ? larger_struct->num_data_in_leaf : 0;
+  const data_size_t num_data_larger = has_larger ?
+    (desc->num_data_in_larger_leaf > 0 ? desc->num_data_in_larger_leaf : larger_struct->num_data_in_leaf) : 0;
   const double sum_hessians_larger = has_larger ? larger_struct->sum_of_hessians : 0.0;
   if ((num_data_smaller <= min_data_in_leaf || sum_hessians_smaller <= min_sum_hessian_in_leaf) &&
       (num_data_larger <= min_data_in_leaf || sum_hessians_larger <= min_sum_hessian_in_leaf)) {
@@ -3666,11 +3678,13 @@ __global__ void __launch_bounds__(512, 2) CUDAConstructDiscretizedHistogramDense
     return;
   }
   const CUDALeafSplitsStruct* smaller_struct = desc->smaller_struct;
-  const data_size_t num_data_smaller = smaller_struct->num_data_in_leaf;
+  const data_size_t num_data_smaller = desc->num_data_in_smaller_leaf > 0 ?
+    desc->num_data_in_smaller_leaf : smaller_struct->num_data_in_leaf;
   const double sum_hessians_smaller = smaller_struct->sum_of_hessians;
   const CUDALeafSplitsStruct* larger_struct = desc->larger_struct;
   const bool has_larger = larger_struct->leaf_index >= 0;
-  const data_size_t num_data_larger = has_larger ? larger_struct->num_data_in_leaf : 0;
+  const data_size_t num_data_larger = has_larger ?
+    (desc->num_data_in_larger_leaf > 0 ? desc->num_data_in_larger_leaf : larger_struct->num_data_in_leaf) : 0;
   const double sum_hessians_larger = has_larger ? larger_struct->sum_of_hessians : 0.0;
   if ((num_data_smaller <= min_data_in_leaf || sum_hessians_smaller <= min_sum_hessian_in_leaf) &&
       (num_data_larger <= min_data_in_leaf || sum_hessians_larger <= min_sum_hessian_in_leaf)) {
@@ -3724,11 +3738,13 @@ __global__ void CUDAConstructDiscretizedHistogramDenseSmallLeafBatchedKernel(
     return;
   }
   const CUDALeafSplitsStruct* smaller_struct = desc->smaller_struct;
-  const data_size_t num_data_smaller = smaller_struct->num_data_in_leaf;
+  const data_size_t num_data_smaller = desc->num_data_in_smaller_leaf > 0 ?
+    desc->num_data_in_smaller_leaf : smaller_struct->num_data_in_leaf;
   const double sum_hessians_smaller = smaller_struct->sum_of_hessians;
   const CUDALeafSplitsStruct* larger_struct = desc->larger_struct;
   const bool has_larger = larger_struct->leaf_index >= 0;
-  const data_size_t num_data_larger = has_larger ? larger_struct->num_data_in_leaf : 0;
+  const data_size_t num_data_larger = has_larger ?
+    (desc->num_data_in_larger_leaf > 0 ? desc->num_data_in_larger_leaf : larger_struct->num_data_in_leaf) : 0;
   const double sum_hessians_larger = has_larger ? larger_struct->sum_of_hessians : 0.0;
   if ((num_data_smaller <= min_data_in_leaf || sum_hessians_smaller <= min_sum_hessian_in_leaf) &&
       (num_data_larger <= min_data_in_leaf || sum_hessians_larger <= min_sum_hessian_in_leaf)) {
@@ -5981,7 +5997,7 @@ void CUDAHistogramConstructor::LaunchConstructHistogramBatchedQuantInner0(
         const uint32_t* col_offsets = cuda_row_data_->cuda_column_hist_offsets();
         const size_t smem_bytes = DenseVecNarrowSmemBytes();
         const bool all_rows = dense_dls == nullptr && FalcataPlan::Get().all_rows_direct &&
-          num_pairs == 1 && max_num_data_in_smaller_leaf == num_data_;
+          !nccl_active_ && num_pairs == 1 && max_num_data_in_smaller_leaf == num_data_;
         DiagConstructKernel(row_stride == 32 ? "dense_vec_narrow_32B" :
                             row_stride == 16 ? "dense_vec_narrow_16B" :
                             row_stride == 8 ? "dense_vec_narrow_8B" : "dense_vec_narrow_4B");

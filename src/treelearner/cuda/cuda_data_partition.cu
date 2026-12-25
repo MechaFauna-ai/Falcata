@@ -2143,7 +2143,9 @@ __device__ __forceinline__ void HybridSplitInnerFusedBatchBody(FALCATA_SPLIT_INN
   int id_stride = static_cast<int>(gridDim.x);
   if constexpr (DL) {
     if (blockIdx.x == 0) {
-      DeviceLevelPairsBlock(*dl_cfg, dls->levels_applied - 1);
+      if (dl_cfg->nccl_child_counts == nullptr) {
+        DeviceLevelPairsBlock(*dl_cfg, dls->levels_applied - 1);
+      }
       return;
     }
     id_first -= 1;
@@ -2320,13 +2322,11 @@ void LaunchHybridSplitInnerFusedBatchKernel(
   hist_t* cuda_hist, hist_t** cuda_hist_pool, double* cuda_leaf_output, int* cuda_split_info_buffer_base,
   int* split_info_mirror_base, const CUDADeviceLevelState* dls, const CUDADeviceLevelConfig* dl_cfg,
   const int32_t* in_leaf_gh, const int32_t* raw_quant_gh, int32_t* out_leaf_gh) {
-  if constexpr (!USE_NCCL_REDUCE) {
-    if (dls != nullptr) {
-      // cuda_plan key device_levels: the device level instantiations (single GPU only)
-      LaunchHybridSplitInnerFusedBatchKernelT<ROWS, USE_NCCL_REDUCE, USE_GRAD_DISCRETIZED, true, GH_MODE>(
-        grid, block, stream, FALCATA_SPLIT_INNER_FUSED_ARGS);
-      return;
-    }
+  if (dls != nullptr) {
+    // cuda_plan key device_levels: device-driven level instantiations (single-GPU and NCCL multi-GPU)
+    LaunchHybridSplitInnerFusedBatchKernelT<ROWS, USE_NCCL_REDUCE, USE_GRAD_DISCRETIZED, true, GH_MODE>(
+      grid, block, stream, FALCATA_SPLIT_INNER_FUSED_ARGS);
+    return;
   }
   LaunchHybridSplitInnerFusedBatchKernelT<ROWS, USE_NCCL_REDUCE, USE_GRAD_DISCRETIZED, false, GH_MODE>(
     grid, block, stream, FALCATA_SPLIT_INNER_FUSED_ARGS);

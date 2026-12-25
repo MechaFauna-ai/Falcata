@@ -1118,17 +1118,37 @@ namespace Falcata {
 // apply, and the same pointer the construct kernel writes through -- because
 // the level flow does not maintain the host leaf_to_hist_index_map_.
 
+__device__ __forceinline__ bool NCCLPairGatherZero(const CUDAHybridPairDescriptor* descs,
+                                                   const int pair,
+                                                   const CUDADeviceLevelState* dls) {
+  if (dls != nullptr && pair >= dls->live_pairs) {
+    return true;
+  }
+  const CUDAHybridPairDescriptor& d = descs[pair];
+  return !d.construct_valid || d.smaller_struct->num_data_in_leaf <= 0;
+}
+
+__device__ __forceinline__ bool NCCLPairScatterSkip(const CUDAHybridPairDescriptor* descs,
+                                                    const int pair,
+                                                    const CUDADeviceLevelState* dls) {
+  if (dls != nullptr && pair >= dls->live_pairs) {
+    return true;
+  }
+  return !descs[pair].construct_valid;
+}
+
 __global__ void NCCLGatherLevelKernel(const CUDAHybridPairDescriptor* __restrict__ descs,
                                       const int* __restrict__ valid_pairs,
                                       const int* __restrict__ idx,
                                       double* __restrict__ out,
-                                      const int num_bins) {
+                                      const int num_bins,
+                                      const CUDADeviceLevelState* __restrict__ dls) {
   const int i = blockIdx.x * blockDim.x + threadIdx.x;
   if (i >= num_bins) return;
   const int slot = blockIdx.y;
   const int pair = (valid_pairs == nullptr) ? slot : valid_pairs[slot];
   double* dst = out + static_cast<size_t>(slot) * num_bins * 2;
-  if (!descs[pair].construct_valid) {
+  if (NCCLPairGatherZero(descs, pair, dls)) {
     dst[2 * i] = 0.0;
     dst[2 * i + 1] = 0.0;
     return;
@@ -1143,12 +1163,13 @@ __global__ void NCCLScatterLevelKernel(const double* __restrict__ in,
                                        const int* __restrict__ valid_pairs,
                                        const int* __restrict__ idx,
                                        const CUDAHybridPairDescriptor* __restrict__ descs,
-                                       const int num_bins) {
+                                       const int num_bins,
+                                       const CUDADeviceLevelState* __restrict__ dls) {
   const int i = blockIdx.x * blockDim.x + threadIdx.x;
   if (i >= num_bins) return;
   const int slot = blockIdx.y;
   const int pair = (valid_pairs == nullptr) ? slot : valid_pairs[slot];
-  if (!descs[pair].construct_valid) return;
+  if (NCCLPairScatterSkip(descs, pair, dls)) return;
   hist_t* hist = descs[pair].smaller_struct->hist_in_leaf;
   const int bin = (idx == nullptr) ? i : idx[i];
   const double* src = in + static_cast<size_t>(slot) * num_bins * 2;
@@ -1160,13 +1181,14 @@ __global__ void NCCLGatherLevelFP32Kernel(const CUDAHybridPairDescriptor* __rest
                                           const int* __restrict__ valid_pairs,
                                           const int* __restrict__ idx,
                                           float* __restrict__ out,
-                                          const int num_bins) {
+                                          const int num_bins,
+                                          const CUDADeviceLevelState* __restrict__ dls) {
   const int i = blockIdx.x * blockDim.x + threadIdx.x;
   if (i >= num_bins) return;
   const int slot = blockIdx.y;
   const int pair = (valid_pairs == nullptr) ? slot : valid_pairs[slot];
   float* dst = out + static_cast<size_t>(slot) * num_bins * 2;
-  if (!descs[pair].construct_valid) {
+  if (NCCLPairGatherZero(descs, pair, dls)) {
     dst[2 * i] = 0.0f;
     dst[2 * i + 1] = 0.0f;
     return;
@@ -1181,12 +1203,13 @@ __global__ void NCCLScatterLevelFP32Kernel(const float* __restrict__ in,
                                            const int* __restrict__ valid_pairs,
                                            const int* __restrict__ idx,
                                            const CUDAHybridPairDescriptor* __restrict__ descs,
-                                           const int num_bins) {
+                                           const int num_bins,
+                                           const CUDADeviceLevelState* __restrict__ dls) {
   const int i = blockIdx.x * blockDim.x + threadIdx.x;
   if (i >= num_bins) return;
   const int slot = blockIdx.y;
   const int pair = (valid_pairs == nullptr) ? slot : valid_pairs[slot];
-  if (!descs[pair].construct_valid) return;
+  if (NCCLPairScatterSkip(descs, pair, dls)) return;
   float* hist = reinterpret_cast<float*>(descs[pair].smaller_struct->hist_in_leaf);
   const int bin = (idx == nullptr) ? i : idx[i];
   const float* src = in + static_cast<size_t>(slot) * num_bins * 2;
@@ -1198,44 +1221,48 @@ void CUDASingleGPUTreeLearner::LaunchNCCLGatherLevel(const CUDAHybridPairDescrip
                                                      const int* valid_pairs,
                                                      const int* idx,
                                                      double* out, int num_bins, int num_valid_pairs,
-                                                     cudaStream_t stream) {
+                                                     cudaStream_t stream,
+                                                     const CUDADeviceLevelState* dls) {
   if (num_bins <= 0 || num_valid_pairs <= 0) return;
   const int block = 256;
   dim3 grid((num_bins + block - 1) / block, num_valid_pairs);
-  NCCLGatherLevelKernel<<<grid, block, 0, stream>>>(descs, valid_pairs, idx, out, num_bins);
+  NCCLGatherLevelKernel<<<grid, block, 0, stream>>>(descs, valid_pairs, idx, out, num_bins, dls);
 }
 
 void CUDASingleGPUTreeLearner::LaunchNCCLScatterLevel(const double* in, const int* valid_pairs,
                                                       const int* idx,
                                                       const CUDAHybridPairDescriptor* descs,
                                                       int num_bins,
-                                                      int num_valid_pairs, cudaStream_t stream) {
+                                                      int num_valid_pairs, cudaStream_t stream,
+                                                      const CUDADeviceLevelState* dls) {
   if (num_bins <= 0 || num_valid_pairs <= 0) return;
   const int block = 256;
   dim3 grid((num_bins + block - 1) / block, num_valid_pairs);
-  NCCLScatterLevelKernel<<<grid, block, 0, stream>>>(in, valid_pairs, idx, descs, num_bins);
+  NCCLScatterLevelKernel<<<grid, block, 0, stream>>>(in, valid_pairs, idx, descs, num_bins, dls);
 }
 
 void CUDASingleGPUTreeLearner::LaunchNCCLGatherLevelFP32(const CUDAHybridPairDescriptor* descs,
                                                          const int* valid_pairs,
                                                          const int* idx,
                                                          float* out, int num_bins, int num_valid_pairs,
-                                                         cudaStream_t stream) {
+                                                         cudaStream_t stream,
+                                                         const CUDADeviceLevelState* dls) {
   if (num_bins <= 0 || num_valid_pairs <= 0) return;
   const int block = 256;
   dim3 grid((num_bins + block - 1) / block, num_valid_pairs);
-  NCCLGatherLevelFP32Kernel<<<grid, block, 0, stream>>>(descs, valid_pairs, idx, out, num_bins);
+  NCCLGatherLevelFP32Kernel<<<grid, block, 0, stream>>>(descs, valid_pairs, idx, out, num_bins, dls);
 }
 
 void CUDASingleGPUTreeLearner::LaunchNCCLScatterLevelFP32(const float* in, const int* valid_pairs,
                                                           const int* idx,
                                                           const CUDAHybridPairDescriptor* descs,
                                                           int num_bins,
-                                                          int num_valid_pairs, cudaStream_t stream) {
+                                                          int num_valid_pairs, cudaStream_t stream,
+                                                          const CUDADeviceLevelState* dls) {
   if (num_bins <= 0 || num_valid_pairs <= 0) return;
   const int block = 256;
   dim3 grid((num_bins + block - 1) / block, num_valid_pairs);
-  NCCLScatterLevelFP32Kernel<<<grid, block, 0, stream>>>(in, valid_pairs, idx, descs, num_bins);
+  NCCLScatterLevelFP32Kernel<<<grid, block, 0, stream>>>(in, valid_pairs, idx, descs, num_bins, dls);
 }
 
 // ---- quantized level reduce ------------------------------------------------
@@ -1260,13 +1287,14 @@ __global__ void NCCLGatherLevelQuantKernel(const CUDAHybridPairDescriptor* __res
                                            const int* __restrict__ valid_pairs,
                                            const int* __restrict__ idx,
                                            int64_t* __restrict__ out,
-                                           const int num_bins) {
+                                           const int num_bins,
+                                           const CUDADeviceLevelState* __restrict__ dls) {
   const int i = blockIdx.x * blockDim.x + threadIdx.x;
   if (i >= num_bins) return;
   const int slot = blockIdx.y;
   const int pair = (valid_pairs == nullptr) ? slot : valid_pairs[slot];
   int64_t* dst = out + static_cast<size_t>(slot) * num_bins;
-  if (!descs[pair].construct_valid) {
+  if (NCCLPairGatherZero(descs, pair, dls)) {
     dst[i] = 0;
     return;
   }
@@ -1285,12 +1313,13 @@ __global__ void NCCLScatterLevelQuantKernel(const int64_t* __restrict__ in,
                                             const int* __restrict__ valid_pairs,
                                             const int* __restrict__ idx,
                                             const CUDAHybridPairDescriptor* __restrict__ descs,
-                                            const int num_bins) {
+                                            const int num_bins,
+                                            const CUDADeviceLevelState* __restrict__ dls) {
   const int i = blockIdx.x * blockDim.x + threadIdx.x;
   if (i >= num_bins) return;
   const int slot = blockIdx.y;
   const int pair = (valid_pairs == nullptr) ? slot : valid_pairs[slot];
-  if (!descs[pair].construct_valid) return;
+  if (NCCLPairScatterSkip(descs, pair, dls)) return;
   const int bin = (idx == nullptr) ? i : idx[i];
   hist_t* hist = descs[pair].smaller_struct->hist_in_leaf;
   const int64_t lane = in[static_cast<size_t>(slot) * num_bins + i];
@@ -1309,13 +1338,14 @@ __global__ void NCCLGatherLevelQuant16Kernel(const CUDAHybridPairDescriptor* __r
                                              const int* __restrict__ valid_pairs,
                                              const int* __restrict__ idx,
                                              int32_t* __restrict__ out,
-                                             const int num_bins) {
+                                             const int num_bins,
+                                             const CUDADeviceLevelState* __restrict__ dls) {
   const int i = blockIdx.x * blockDim.x + threadIdx.x;
   if (i >= num_bins) return;
   const int slot = blockIdx.y;
   const int pair = (valid_pairs == nullptr) ? slot : valid_pairs[slot];
   int32_t* dst = out + static_cast<size_t>(slot) * num_bins;
-  if (!descs[pair].construct_valid) {
+  if (NCCLPairGatherZero(descs, pair, dls)) {
     dst[i] = 0;
     return;
   }
@@ -1328,12 +1358,13 @@ __global__ void NCCLScatterLevelQuant16Kernel(const int32_t* __restrict__ in,
                                               const int* __restrict__ valid_pairs,
                                               const int* __restrict__ idx,
                                               const CUDAHybridPairDescriptor* __restrict__ descs,
-                                              const int num_bins) {
+                                              const int num_bins,
+                                              const CUDADeviceLevelState* __restrict__ dls) {
   const int i = blockIdx.x * blockDim.x + threadIdx.x;
   if (i >= num_bins) return;
   const int slot = blockIdx.y;
   const int pair = (valid_pairs == nullptr) ? slot : valid_pairs[slot];
-  if (!descs[pair].construct_valid) return;
+  if (NCCLPairScatterSkip(descs, pair, dls)) return;
   const int bin = (idx == nullptr) ? i : idx[i];
   int32_t* hist = reinterpret_cast<int32_t*>(descs[pair].smaller_struct->hist_in_leaf);
   hist[bin] = in[static_cast<size_t>(slot) * num_bins + i];
@@ -1343,11 +1374,12 @@ void CUDASingleGPUTreeLearner::LaunchNCCLGatherLevelQuant(const CUDAHybridPairDe
                                                           const int* valid_pairs,
                                                           const int* idx, int64_t* out,
                                                           int num_bins, int num_valid_pairs,
-                                                          cudaStream_t stream) {
+                                                          cudaStream_t stream,
+                                                          const CUDADeviceLevelState* dls) {
   if (num_bins <= 0 || num_valid_pairs <= 0) return;
   const int block = 256;
   dim3 grid((num_bins + block - 1) / block, num_valid_pairs);
-  NCCLGatherLevelQuantKernel<<<grid, block, 0, stream>>>(descs, valid_pairs, idx, out, num_bins);
+  NCCLGatherLevelQuantKernel<<<grid, block, 0, stream>>>(descs, valid_pairs, idx, out, num_bins, dls);
 }
 
 void CUDASingleGPUTreeLearner::LaunchNCCLScatterLevelQuant(const int64_t* in,
@@ -1355,22 +1387,24 @@ void CUDASingleGPUTreeLearner::LaunchNCCLScatterLevelQuant(const int64_t* in,
                                                            const int* idx,
                                                            const CUDAHybridPairDescriptor* descs,
                                                            int num_bins, int num_valid_pairs,
-                                                           cudaStream_t stream) {
+                                                           cudaStream_t stream,
+                                                           const CUDADeviceLevelState* dls) {
   if (num_bins <= 0 || num_valid_pairs <= 0) return;
   const int block = 256;
   dim3 grid((num_bins + block - 1) / block, num_valid_pairs);
-  NCCLScatterLevelQuantKernel<<<grid, block, 0, stream>>>(in, valid_pairs, idx, descs, num_bins);
+  NCCLScatterLevelQuantKernel<<<grid, block, 0, stream>>>(in, valid_pairs, idx, descs, num_bins, dls);
 }
 
 void CUDASingleGPUTreeLearner::LaunchNCCLGatherLevelQuant16(const CUDAHybridPairDescriptor* descs,
                                                             const int* valid_pairs,
                                                             const int* idx, int32_t* out,
                                                             int num_bins, int num_valid_pairs,
-                                                            cudaStream_t stream) {
+                                                            cudaStream_t stream,
+                                                            const CUDADeviceLevelState* dls) {
   if (num_bins <= 0 || num_valid_pairs <= 0) return;
   const int block = 256;
   dim3 grid((num_bins + block - 1) / block, num_valid_pairs);
-  NCCLGatherLevelQuant16Kernel<<<grid, block, 0, stream>>>(descs, valid_pairs, idx, out, num_bins);
+  NCCLGatherLevelQuant16Kernel<<<grid, block, 0, stream>>>(descs, valid_pairs, idx, out, num_bins, dls);
 }
 
 void CUDASingleGPUTreeLearner::LaunchNCCLScatterLevelQuant16(const int32_t* in,
@@ -1378,11 +1412,562 @@ void CUDASingleGPUTreeLearner::LaunchNCCLScatterLevelQuant16(const int32_t* in,
                                                              const int* idx,
                                                              const CUDAHybridPairDescriptor* descs,
                                                              int num_bins, int num_valid_pairs,
-                                                             cudaStream_t stream) {
+                                                             cudaStream_t stream,
+                                                             const CUDADeviceLevelState* dls) {
   if (num_bins <= 0 || num_valid_pairs <= 0) return;
   const int block = 256;
   dim3 grid((num_bins + block - 1) / block, num_valid_pairs);
-  NCCLScatterLevelQuant16Kernel<<<grid, block, 0, stream>>>(in, valid_pairs, idx, descs, num_bins);
+  NCCLScatterLevelQuant16Kernel<<<grid, block, 0, stream>>>(in, valid_pairs, idx, descs, num_bins, dls);
+}
+
+// ---- ReduceScatter gather/scatter (layout: [dest_rank][slot][bin]) ----------
+
+__global__ void NCCLGatherLevelRSKernel(const CUDAHybridPairDescriptor* __restrict__ descs,
+                                        const int* __restrict__ valid_pairs,
+                                        const int* __restrict__ gather_idx,
+                                        double* __restrict__ out,
+                                        const int slice_bins,
+                                        const int num_slots,
+                                        const CUDADeviceLevelState* __restrict__ dls) {
+  const int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= slice_bins) return;
+  const int slot = blockIdx.y;
+  const int r = blockIdx.z;
+  const int pair = (valid_pairs == nullptr) ? slot : valid_pairs[slot];
+  const size_t pos = (static_cast<size_t>(r) * num_slots + slot) * slice_bins + i;
+  const int bin = gather_idx[static_cast<size_t>(r) * slice_bins + i];
+  if (bin < 0 || NCCLPairGatherZero(descs, pair, dls)) {
+    out[2 * pos] = 0.0;
+    out[2 * pos + 1] = 0.0;
+    return;
+  }
+  const hist_t* hist = descs[pair].smaller_struct->hist_in_leaf;
+  out[2 * pos] = hist[2 * bin];
+  out[2 * pos + 1] = hist[2 * bin + 1];
+}
+
+__global__ void NCCLScatterLevelRSKernel(const double* __restrict__ in,
+                                         const int* __restrict__ valid_pairs,
+                                         const int* __restrict__ my_idx,
+                                         const CUDAHybridPairDescriptor* __restrict__ descs,
+                                         const int slice_bins,
+                                         const int my_bins,
+                                         const CUDADeviceLevelState* __restrict__ dls) {
+  const int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= my_bins) return;
+  const int slot = blockIdx.y;
+  const int pair = (valid_pairs == nullptr) ? slot : valid_pairs[slot];
+  if (NCCLPairScatterSkip(descs, pair, dls)) return;
+  const int bin = my_idx[i];
+  if (bin < 0) return;
+  hist_t* hist = descs[pair].smaller_struct->hist_in_leaf;
+  const size_t pos = static_cast<size_t>(slot) * slice_bins + i;
+  hist[2 * bin] = in[2 * pos];
+  hist[2 * bin + 1] = in[2 * pos + 1];
+}
+
+__global__ void NCCLGatherLevelRSFP32Kernel(const CUDAHybridPairDescriptor* __restrict__ descs,
+                                            const int* __restrict__ valid_pairs,
+                                            const int* __restrict__ gather_idx,
+                                            float* __restrict__ out,
+                                            const int slice_bins,
+                                            const int num_slots,
+                                            const CUDADeviceLevelState* __restrict__ dls) {
+  const int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= slice_bins) return;
+  const int slot = blockIdx.y;
+  const int r = blockIdx.z;
+  const int pair = (valid_pairs == nullptr) ? slot : valid_pairs[slot];
+  const size_t pos = (static_cast<size_t>(r) * num_slots + slot) * slice_bins + i;
+  const int bin = gather_idx[static_cast<size_t>(r) * slice_bins + i];
+  if (bin < 0 || NCCLPairGatherZero(descs, pair, dls)) {
+    out[2 * pos] = 0.0f;
+    out[2 * pos + 1] = 0.0f;
+    return;
+  }
+  const float* hist = reinterpret_cast<const float*>(descs[pair].smaller_struct->hist_in_leaf);
+  out[2 * pos] = hist[2 * bin];
+  out[2 * pos + 1] = hist[2 * bin + 1];
+}
+
+__global__ void NCCLScatterLevelRSFP32Kernel(const float* __restrict__ in,
+                                             const int* __restrict__ valid_pairs,
+                                             const int* __restrict__ my_idx,
+                                             const CUDAHybridPairDescriptor* __restrict__ descs,
+                                             const int slice_bins,
+                                             const int my_bins,
+                                             const CUDADeviceLevelState* __restrict__ dls) {
+  const int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= my_bins) return;
+  const int slot = blockIdx.y;
+  const int pair = (valid_pairs == nullptr) ? slot : valid_pairs[slot];
+  if (NCCLPairScatterSkip(descs, pair, dls)) return;
+  const int bin = my_idx[i];
+  if (bin < 0) return;
+  float* hist = reinterpret_cast<float*>(descs[pair].smaller_struct->hist_in_leaf);
+  const size_t pos = static_cast<size_t>(slot) * slice_bins + i;
+  hist[2 * bin] = in[2 * pos];
+  hist[2 * bin + 1] = in[2 * pos + 1];
+}
+
+__global__ void NCCLGatherLevelRSQuantKernel(const CUDAHybridPairDescriptor* __restrict__ descs,
+                                             const int* __restrict__ valid_pairs,
+                                             const int* __restrict__ gather_idx,
+                                             int64_t* __restrict__ out,
+                                             const int slice_bins,
+                                             const int num_slots,
+                                             const CUDADeviceLevelState* __restrict__ dls) {
+  const int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= slice_bins) return;
+  const int slot = blockIdx.y;
+  const int r = blockIdx.z;
+  const int pair = (valid_pairs == nullptr) ? slot : valid_pairs[slot];
+  const size_t pos = (static_cast<size_t>(r) * num_slots + slot) * slice_bins + i;
+  const int bin = gather_idx[static_cast<size_t>(r) * slice_bins + i];
+  if (bin < 0 || NCCLPairGatherZero(descs, pair, dls)) {
+    out[pos] = 0;
+    return;
+  }
+  const hist_t* hist = descs[pair].smaller_struct->hist_in_leaf;
+  if (descs[pair].smaller_num_bits <= 16) {
+    const int32_t v = reinterpret_cast<const int32_t*>(hist)[bin];
+    out[pos] = (static_cast<int64_t>(static_cast<int16_t>(v >> 16)) << 32) |
+               static_cast<int64_t>(static_cast<uint32_t>(v & 0x0000ffff));
+  } else {
+    out[pos] = reinterpret_cast<const int64_t*>(hist)[bin];
+  }
+}
+
+__global__ void NCCLScatterLevelRSQuantKernel(const int64_t* __restrict__ in,
+                                              const int* __restrict__ valid_pairs,
+                                              const int* __restrict__ my_idx,
+                                              const CUDAHybridPairDescriptor* __restrict__ descs,
+                                              const int slice_bins,
+                                              const int my_bins,
+                                              const CUDADeviceLevelState* __restrict__ dls) {
+  const int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= my_bins) return;
+  const int slot = blockIdx.y;
+  const int pair = (valid_pairs == nullptr) ? slot : valid_pairs[slot];
+  if (NCCLPairScatterSkip(descs, pair, dls)) return;
+  const int bin = my_idx[i];
+  if (bin < 0) return;
+  hist_t* hist = descs[pair].smaller_struct->hist_in_leaf;
+  const int64_t lane = in[static_cast<size_t>(slot) * slice_bins + i];
+  if (descs[pair].smaller_num_bits <= 16) {
+    const int32_t grad = static_cast<int32_t>(lane >> 32);
+    const int32_t hess = static_cast<int32_t>(lane & 0x00000000ffffffff);
+    reinterpret_cast<int32_t*>(hist)[bin] =
+        (static_cast<int32_t>(static_cast<uint32_t>(grad) << 16)) |
+        (hess & 0x0000ffff);
+  } else {
+    reinterpret_cast<int64_t*>(hist)[bin] = lane;
+  }
+}
+
+__global__ void NCCLGatherLevelRSQuant16Kernel(const CUDAHybridPairDescriptor* __restrict__ descs,
+                                               const int* __restrict__ valid_pairs,
+                                               const int* __restrict__ gather_idx,
+                                               int32_t* __restrict__ out,
+                                               const int slice_bins,
+                                               const int num_slots,
+                                               const CUDADeviceLevelState* __restrict__ dls) {
+  const int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= slice_bins) return;
+  const int slot = blockIdx.y;
+  const int r = blockIdx.z;
+  const int pair = (valid_pairs == nullptr) ? slot : valid_pairs[slot];
+  const size_t pos = (static_cast<size_t>(r) * num_slots + slot) * slice_bins + i;
+  const int bin = gather_idx[static_cast<size_t>(r) * slice_bins + i];
+  if (bin < 0 || NCCLPairGatherZero(descs, pair, dls)) {
+    out[pos] = 0;
+    return;
+  }
+  const int32_t* hist = reinterpret_cast<const int32_t*>(descs[pair].smaller_struct->hist_in_leaf);
+  out[pos] = hist[bin];
+}
+
+__global__ void NCCLScatterLevelRSQuant16Kernel(const int32_t* __restrict__ in,
+                                                const int* __restrict__ valid_pairs,
+                                                const int* __restrict__ my_idx,
+                                                const CUDAHybridPairDescriptor* __restrict__ descs,
+                                                const int slice_bins,
+                                                const int my_bins,
+                                                const CUDADeviceLevelState* __restrict__ dls) {
+  const int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= my_bins) return;
+  const int slot = blockIdx.y;
+  const int pair = (valid_pairs == nullptr) ? slot : valid_pairs[slot];
+  if (NCCLPairScatterSkip(descs, pair, dls)) return;
+  const int bin = my_idx[i];
+  if (bin < 0) return;
+  int32_t* hist = reinterpret_cast<int32_t*>(descs[pair].smaller_struct->hist_in_leaf);
+  hist[bin] = in[static_cast<size_t>(slot) * slice_bins + i];
+}
+
+void CUDASingleGPUTreeLearner::LaunchNCCLGatherLevelRS(const CUDAHybridPairDescriptor* descs,
+                                                       const int* valid_pairs,
+                                                       const int* gather_idx,
+                                                       double* out, int slice_bins, int num_slots,
+                                                       int num_ranks, cudaStream_t stream,
+                                                       const CUDADeviceLevelState* dls) {
+  if (slice_bins <= 0 || num_slots <= 0 || num_ranks <= 0) return;
+  const int block = 256;
+  dim3 grid((slice_bins + block - 1) / block, num_slots, num_ranks);
+  NCCLGatherLevelRSKernel<<<grid, block, 0, stream>>>(
+      descs, valid_pairs, gather_idx, out, slice_bins, num_slots, dls);
+}
+
+void CUDASingleGPUTreeLearner::LaunchNCCLScatterLevelRS(const double* in, const int* valid_pairs,
+                                                        const int* my_idx,
+                                                        const CUDAHybridPairDescriptor* descs,
+                                                        int slice_bins, int my_bins, int num_slots,
+                                                        cudaStream_t stream,
+                                                        const CUDADeviceLevelState* dls) {
+  if (my_bins <= 0 || num_slots <= 0) return;
+  const int block = 256;
+  dim3 grid((my_bins + block - 1) / block, num_slots);
+  NCCLScatterLevelRSKernel<<<grid, block, 0, stream>>>(
+      in, valid_pairs, my_idx, descs, slice_bins, my_bins, dls);
+}
+
+void CUDASingleGPUTreeLearner::LaunchNCCLGatherLevelRSFP32(const CUDAHybridPairDescriptor* descs,
+                                                           const int* valid_pairs,
+                                                           const int* gather_idx,
+                                                           float* out, int slice_bins, int num_slots,
+                                                           int num_ranks, cudaStream_t stream,
+                                                           const CUDADeviceLevelState* dls) {
+  if (slice_bins <= 0 || num_slots <= 0 || num_ranks <= 0) return;
+  const int block = 256;
+  dim3 grid((slice_bins + block - 1) / block, num_slots, num_ranks);
+  NCCLGatherLevelRSFP32Kernel<<<grid, block, 0, stream>>>(
+      descs, valid_pairs, gather_idx, out, slice_bins, num_slots, dls);
+}
+
+void CUDASingleGPUTreeLearner::LaunchNCCLScatterLevelRSFP32(const float* in, const int* valid_pairs,
+                                                            const int* my_idx,
+                                                            const CUDAHybridPairDescriptor* descs,
+                                                            int slice_bins, int my_bins, int num_slots,
+                                                            cudaStream_t stream,
+                                                            const CUDADeviceLevelState* dls) {
+  if (my_bins <= 0 || num_slots <= 0) return;
+  const int block = 256;
+  dim3 grid((my_bins + block - 1) / block, num_slots);
+  NCCLScatterLevelRSFP32Kernel<<<grid, block, 0, stream>>>(
+      in, valid_pairs, my_idx, descs, slice_bins, my_bins, dls);
+}
+
+void CUDASingleGPUTreeLearner::LaunchNCCLGatherLevelRSQuant(const CUDAHybridPairDescriptor* descs,
+                                                            const int* valid_pairs,
+                                                            const int* gather_idx,
+                                                            int64_t* out, int slice_bins, int num_slots,
+                                                            int num_ranks, cudaStream_t stream,
+                                                            const CUDADeviceLevelState* dls) {
+  if (slice_bins <= 0 || num_slots <= 0 || num_ranks <= 0) return;
+  const int block = 256;
+  dim3 grid((slice_bins + block - 1) / block, num_slots, num_ranks);
+  NCCLGatherLevelRSQuantKernel<<<grid, block, 0, stream>>>(
+      descs, valid_pairs, gather_idx, out, slice_bins, num_slots, dls);
+}
+
+void CUDASingleGPUTreeLearner::LaunchNCCLScatterLevelRSQuant(const int64_t* in, const int* valid_pairs,
+                                                             const int* my_idx,
+                                                             const CUDAHybridPairDescriptor* descs,
+                                                             int slice_bins, int my_bins, int num_slots,
+                                                             cudaStream_t stream,
+                                                             const CUDADeviceLevelState* dls) {
+  if (my_bins <= 0 || num_slots <= 0) return;
+  const int block = 256;
+  dim3 grid((my_bins + block - 1) / block, num_slots);
+  NCCLScatterLevelRSQuantKernel<<<grid, block, 0, stream>>>(
+      in, valid_pairs, my_idx, descs, slice_bins, my_bins, dls);
+}
+
+void CUDASingleGPUTreeLearner::LaunchNCCLGatherLevelRSQuant16(const CUDAHybridPairDescriptor* descs,
+                                                              const int* valid_pairs,
+                                                              const int* gather_idx,
+                                                              int32_t* out, int slice_bins, int num_slots,
+                                                              int num_ranks, cudaStream_t stream,
+                                                              const CUDADeviceLevelState* dls) {
+  if (slice_bins <= 0 || num_slots <= 0 || num_ranks <= 0) return;
+  const int block = 256;
+  dim3 grid((slice_bins + block - 1) / block, num_slots, num_ranks);
+  NCCLGatherLevelRSQuant16Kernel<<<grid, block, 0, stream>>>(
+      descs, valid_pairs, gather_idx, out, slice_bins, num_slots, dls);
+}
+
+void CUDASingleGPUTreeLearner::LaunchNCCLScatterLevelRSQuant16(const int32_t* in, const int* valid_pairs,
+                                                               const int* my_idx,
+                                                               const CUDAHybridPairDescriptor* descs,
+                                                               int slice_bins, int my_bins, int num_slots,
+                                                               cudaStream_t stream,
+                                                               const CUDADeviceLevelState* dls) {
+  if (my_bins <= 0 || num_slots <= 0) return;
+  const int block = 256;
+  dim3 grid((my_bins + block - 1) / block, num_slots);
+  NCCLScatterLevelRSQuant16Kernel<<<grid, block, 0, stream>>>(
+      in, valid_pairs, my_idx, descs, slice_bins, my_bins, dls);
+}
+
+// ---- Device-tree child-counts gather ---------------------------------------
+
+__global__ void NCCLGatherLevelChildCountsKernel(const CUDAHybridApplyDescriptor* __restrict__ apply_descs,
+                                                 const data_size_t* __restrict__ leaf_num_data,
+                                                 const CUDADeviceLevelState* __restrict__ dls,
+                                                 data_size_t* __restrict__ out_counts,
+                                                 const int max_splits) {
+  const int k = blockIdx.x * blockDim.x + threadIdx.x;
+  if (k >= max_splits) return;
+  if (dls != nullptr && (dls->done != 0 || k >= dls->live_splits)) {
+    out_counts[2 * k] = 0;
+    out_counts[2 * k + 1] = 0;
+    return;
+  }
+  const CUDAHybridApplyDescriptor& a = apply_descs[k];
+  out_counts[2 * k] = leaf_num_data[a.left_leaf_index];
+  out_counts[2 * k + 1] = leaf_num_data[a.right_leaf_index];
+}
+
+void CUDASingleGPUTreeLearner::LaunchNCCLGatherLevelChildCounts(
+    const CUDAHybridApplyDescriptor* apply_descs,
+    const data_size_t* leaf_num_data,
+    const CUDADeviceLevelState* dls,
+    data_size_t* out_counts,
+    int max_splits,
+    cudaStream_t stream) {
+  if (max_splits <= 0) return;
+  const int block = 128;
+  const int grid = (max_splits + block - 1) / block;
+  NCCLGatherLevelChildCountsKernel<<<grid, block, 0, stream>>>(
+      apply_descs, leaf_num_data, dls, out_counts, max_splits);
+}
+
+// ---- Compact SplitInfo AllGather pack & deterministic merge ----------------
+
+using CompactSplit = CUDASingleGPUTreeLearner::NCCLCompactSplitInfo;
+
+__device__ __forceinline__ void PackOneSplitInfo(const CUDASplitInfo& src,
+                                                 const int* __restrict__ inner_to_real_feature,
+                                                 CompactSplit* dst) {
+  dst->gain = src.gain;
+  dst->left_sum_gradients = src.left_sum_gradients;
+  dst->left_sum_hessians = src.left_sum_hessians;
+  dst->left_sum_of_gradients_hessians = src.left_sum_of_gradients_hessians;
+  dst->left_gain = src.left_gain;
+  dst->left_value = src.left_value;
+  dst->right_sum_gradients = src.right_sum_gradients;
+  dst->right_sum_hessians = src.right_sum_hessians;
+  dst->right_sum_of_gradients_hessians = src.right_sum_of_gradients_hessians;
+  dst->right_gain = src.right_gain;
+  dst->right_value = src.right_value;
+  dst->leaf_index = src.leaf_index;
+  dst->inner_feature_index = src.inner_feature_index;
+  dst->real_feature_index = (inner_to_real_feature != nullptr && src.inner_feature_index >= 0)
+                                ? inner_to_real_feature[src.inner_feature_index]
+                                : src.inner_feature_index;
+  dst->threshold = src.threshold;
+  dst->left_count = src.left_count;
+  dst->right_count = src.right_count;
+  dst->is_valid = src.is_valid ? 1u : 0u;
+  dst->default_left = src.default_left ? 1u : 0u;
+  for (int i = 0; i < 6; ++i) dst->pad_[i] = 0u;
+}
+
+__device__ __forceinline__ void PackInvalidSplitInfo(CompactSplit* dst) {
+  dst->gain = kMinScore;
+  dst->left_sum_gradients = 0.0;
+  dst->left_sum_hessians = 0.0;
+  dst->left_sum_of_gradients_hessians = 0;
+  dst->left_gain = 0.0;
+  dst->left_value = 0.0;
+  dst->right_sum_gradients = 0.0;
+  dst->right_sum_hessians = 0.0;
+  dst->right_sum_of_gradients_hessians = 0;
+  dst->right_gain = 0.0;
+  dst->right_value = 0.0;
+  dst->leaf_index = -1;
+  dst->inner_feature_index = -1;
+  dst->real_feature_index = -1;
+  dst->threshold = 0u;
+  dst->left_count = 0;
+  dst->right_count = 0;
+  dst->is_valid = 0u;
+  dst->default_left = 0u;
+  for (int i = 0; i < 6; ++i) dst->pad_[i] = 0u;
+}
+
+__device__ __forceinline__ bool CompactSplitBeats(const CompactSplit& a, const CompactSplit& b) {
+  if (!a.is_valid) return false;
+  if (!b.is_valid) return true;
+  if (a.gain != b.gain) return a.gain > b.gain;
+  // Match CUDABestSplitFinder's canonical real-feature task priority order.
+  if (a.real_feature_index != b.real_feature_index) {
+    return a.real_feature_index < b.real_feature_index;
+  }
+  if (a.inner_feature_index != b.inner_feature_index) {
+    return a.inner_feature_index < b.inner_feature_index;
+  }
+  return a.threshold < b.threshold;
+}
+
+__device__ __forceinline__ void UnpackOneSplitInfo(const CompactSplit& src, CUDASplitInfo* dst) {
+  if (!src.is_valid) {
+    dst->is_valid = false;
+    dst->gain = kMinScore;
+    return;
+  }
+  dst->is_valid = true;
+  dst->leaf_index = src.leaf_index;
+  dst->gain = src.gain;
+  dst->inner_feature_index = src.inner_feature_index;
+  dst->threshold = src.threshold;
+  dst->default_left = (src.default_left != 0u);
+  dst->left_sum_gradients = src.left_sum_gradients;
+  dst->left_sum_hessians = src.left_sum_hessians;
+  dst->left_sum_of_gradients_hessians = src.left_sum_of_gradients_hessians;
+  dst->left_count = src.left_count;
+  dst->left_gain = src.left_gain;
+  dst->left_value = src.left_value;
+  dst->right_sum_gradients = src.right_sum_gradients;
+  dst->right_sum_hessians = src.right_sum_hessians;
+  dst->right_sum_of_gradients_hessians = src.right_sum_of_gradients_hessians;
+  dst->right_count = src.right_count;
+  dst->right_gain = src.right_gain;
+  dst->right_value = src.right_value;
+  dst->num_cat_threshold = 0;
+}
+
+__global__ void NCCLPackLevelBestSplitsKernel(const CUDAHybridPairDescriptor* __restrict__ descs,
+                                              const CUDADeviceLevelState* __restrict__ dls,
+                                              const CUDASplitInfo* __restrict__ leaf_best_split_info,
+                                              const int* __restrict__ inner_to_real_feature,
+                                              CompactSplit* __restrict__ out_compact,
+                                              const int num_pairs) {
+  const int slot = blockIdx.x * blockDim.x + threadIdx.x;
+  if (slot >= 2 * num_pairs) return;
+  const int pair = slot >> 1;
+  const int is_larger = slot & 1;
+  if (dls != nullptr && pair >= dls->live_pairs) {
+    PackInvalidSplitInfo(out_compact + slot);
+    return;
+  }
+  const int leaf = is_larger ? descs[pair].larger_leaf_index : descs[pair].smaller_leaf_index;
+  if (leaf < 0) {
+    PackInvalidSplitInfo(out_compact + slot);
+    return;
+  }
+  PackOneSplitInfo(leaf_best_split_info[leaf], inner_to_real_feature, out_compact + slot);
+}
+
+__global__ void NCCLReduceLevelBestSplitsKernel(const CUDAHybridPairDescriptor* __restrict__ descs,
+                                                const CUDADeviceLevelState* __restrict__ dls,
+                                                const CompactSplit* __restrict__ gathered,
+                                                const int num_ranks,
+                                                const int num_pairs,
+                                                CUDASplitInfo* __restrict__ leaf_best_split_info) {
+  const int slot = blockIdx.x * blockDim.x + threadIdx.x;
+  const int total_slots = 2 * num_pairs;
+  if (slot >= total_slots) return;
+  const int pair = slot >> 1;
+  const int is_larger = slot & 1;
+  if (dls != nullptr && pair >= dls->live_pairs) return;
+  const int leaf = is_larger ? descs[pair].larger_leaf_index : descs[pair].smaller_leaf_index;
+  if (leaf < 0) return;
+  CompactSplit best = gathered[slot];
+  for (int r = 1; r < num_ranks; ++r) {
+    const CompactSplit cand = gathered[static_cast<size_t>(r) * total_slots + slot];
+    if (CompactSplitBeats(cand, best)) {
+      best = cand;
+    }
+  }
+  UnpackOneSplitInfo(best, leaf_best_split_info + leaf);
+}
+
+__global__ void NCCLPackPairBestSplitsKernel(const int smaller_leaf,
+                                             const int larger_leaf,
+                                             const CUDASplitInfo* __restrict__ leaf_best_split_info,
+                                             const int* __restrict__ inner_to_real_feature,
+                                             CompactSplit* __restrict__ out_compact) {
+  const int slot = threadIdx.x;
+  if (slot >= 2) return;
+  const int leaf = (slot == 0) ? smaller_leaf : larger_leaf;
+  if (leaf < 0) {
+    PackInvalidSplitInfo(out_compact + slot);
+  } else {
+    PackOneSplitInfo(leaf_best_split_info[leaf], inner_to_real_feature, out_compact + slot);
+  }
+}
+
+__global__ void NCCLReducePairBestSplitsKernel(const int smaller_leaf,
+                                               const int larger_leaf,
+                                               const CompactSplit* __restrict__ gathered,
+                                               const int num_ranks,
+                                               CUDASplitInfo* __restrict__ leaf_best_split_info) {
+  const int slot = threadIdx.x;
+  if (slot >= 2) return;
+  const int leaf = (slot == 0) ? smaller_leaf : larger_leaf;
+  if (leaf < 0) return;
+  CompactSplit best = gathered[slot];
+  for (int r = 1; r < num_ranks; ++r) {
+    const CompactSplit cand = gathered[static_cast<size_t>(r) * 2 + slot];
+    if (CompactSplitBeats(cand, best)) {
+      best = cand;
+    }
+  }
+  UnpackOneSplitInfo(best, leaf_best_split_info + leaf);
+}
+
+void CUDASingleGPUTreeLearner::LaunchNCCLPackLevelBestSplits(
+    const CUDAHybridPairDescriptor* descs,
+    const CUDADeviceLevelState* dls,
+    const CUDASplitInfo* leaf_best_split_info,
+    const int* inner_to_real_feature,
+    NCCLCompactSplitInfo* out_compact,
+    int num_pairs,
+    cudaStream_t stream) {
+  if (num_pairs <= 0) return;
+  const int total_slots = 2 * num_pairs;
+  const int block = 128;
+  const int grid = (total_slots + block - 1) / block;
+  NCCLPackLevelBestSplitsKernel<<<grid, block, 0, stream>>>(
+      descs, dls, leaf_best_split_info, inner_to_real_feature, out_compact, num_pairs);
+}
+
+void CUDASingleGPUTreeLearner::LaunchNCCLReduceLevelBestSplits(
+    const CUDAHybridPairDescriptor* descs,
+    const CUDADeviceLevelState* dls,
+    const NCCLCompactSplitInfo* gathered_compact,
+    int num_ranks,
+    int num_pairs,
+    CUDASplitInfo* leaf_best_split_info,
+    cudaStream_t stream) {
+  if (num_pairs <= 0 || num_ranks <= 0) return;
+  const int total_slots = 2 * num_pairs;
+  const int block = 128;
+  const int grid = (total_slots + block - 1) / block;
+  NCCLReduceLevelBestSplitsKernel<<<grid, block, 0, stream>>>(
+      descs, dls, gathered_compact, num_ranks, num_pairs, leaf_best_split_info);
+}
+
+void CUDASingleGPUTreeLearner::LaunchNCCLPackPairBestSplits(
+    int smaller_leaf, int larger_leaf,
+    const CUDASplitInfo* leaf_best_split_info,
+    const int* inner_to_real_feature,
+    NCCLCompactSplitInfo* out_compact,
+    cudaStream_t stream) {
+  NCCLPackPairBestSplitsKernel<<<1, 32, 0, stream>>>(
+      smaller_leaf, larger_leaf, leaf_best_split_info, inner_to_real_feature, out_compact);
+}
+
+void CUDASingleGPUTreeLearner::LaunchNCCLReducePairBestSplits(
+    int smaller_leaf, int larger_leaf,
+    const NCCLCompactSplitInfo* gathered_compact,
+    int num_ranks,
+    CUDASplitInfo* leaf_best_split_info,
+    cudaStream_t stream) {
+  if (num_ranks <= 0) return;
+  NCCLReducePairBestSplitsKernel<<<1, 32, 0, stream>>>(
+      smaller_leaf, larger_leaf, gathered_compact, num_ranks, leaf_best_split_info);
 }
 
 

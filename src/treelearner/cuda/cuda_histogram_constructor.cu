@@ -3233,11 +3233,13 @@ __global__ void ApplyFusedRootHistogramKernel(
     return;
   }
   const CUDALeafSplitsStruct* smaller_struct = desc->smaller_struct;
-  const data_size_t num_data_smaller = smaller_struct->num_data_in_leaf;
+  const data_size_t num_data_smaller = desc->num_data_in_smaller_leaf > 0 ?
+    desc->num_data_in_smaller_leaf : smaller_struct->num_data_in_leaf;
   const double sum_hessians_smaller = smaller_struct->sum_of_hessians;
   const CUDALeafSplitsStruct* larger_struct = desc->larger_struct;
   const bool has_larger = larger_struct->leaf_index >= 0;
-  const data_size_t num_data_larger = has_larger ? larger_struct->num_data_in_leaf : 0;
+  const data_size_t num_data_larger = has_larger ?
+    (desc->num_data_in_larger_leaf > 0 ? desc->num_data_in_larger_leaf : larger_struct->num_data_in_leaf) : 0;
   const double sum_hessians_larger = has_larger ? larger_struct->sum_of_hessians : 0.0;
   if ((num_data_smaller <= min_data_in_leaf || sum_hessians_smaller <= min_sum_hessian_in_leaf) &&
       (num_data_larger <= min_data_in_leaf || sum_hessians_larger <= min_sum_hessian_in_leaf)) {
