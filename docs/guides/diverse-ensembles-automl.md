@@ -398,13 +398,26 @@ Because `to_booster()` embeds `CatCTRPool`, `FeaturePool`, and `ObliquePool` nat
 
 Head-to-head across all 51 datasets, `preset="max"` beats `CatBoost (tuned + ensembled)` on **72.5%** (37/51), `XGBoost (tuned + ensembled)` on **76.5%** (39/51), `LightGBM (tuned + ensembled)` on **66.7%** (34/51), `TabM (tuned + ensembled)` on **52.9%** (27/51), and `TabM (default)` on **80.4%** (41/51, including 13/13 regression). Pure-tree `preset="standard"` breaks **1400 Elo** and beats `CatBoost (tuned + ensembled)` on **58.8%** (30/51).
 
-### 10-Dataset Imbalanced AutoML Benchmark (`selector="pr_auc_blend"`, Matched `time_limit=240` s)
+### Imbalanced datasets: ensemble vs. a single model
 
-| System | 10-Dataset Mean PR-AUC | Total Fit (10 ds) | Total Infer (10 ds) | Notes |
-| --- | ---: | ---: | ---: | --- |
-| **Falcata `DiverseEnsemble(preset="max")`** | **0.50321** | **1,576.9 s** | **2.18 s** | **+0.00071** vs AG-Best (5/10 wins); **21.1×** faster inference, **1.54×** faster fit |
-| **Falcata `DiverseEnsemble(preset="standard")`** *(pure-tree)* | **0.50295** | **1,458.7 s** | **0.87 s** | **+0.00045** vs AG-Best (5/10 wins); single-`Booster`, **53.1×** faster inference |
-| AutoGluon-Best (240 s/ds) | 0.50250 | 2,429.7 s | 46.11 s | Multi-layer stack (GBDT + NN + CatBoost) |
-| **Falcata `DiverseEnsemble(preset="fast")`** *(pure-tree)* | **0.50188** | **487.0 s** | **0.49 s** | Within `0.00062` of AG-Best at **5.0×** faster fit and **94.7×** faster inference |
-| AutoGluon-Medium | 0.49216 | ~1,200 s | — | Multi-model AutoML |
-| FLAML (240 s/ds) | 0.48598 | ~2,400 s | — | Cost-frugal HPO |
+PR-AUC on ten imbalanced datasets (`selector="pr_auc_blend"`, `time_limit=240` s, one split each):
+
+| Dataset | Single 5-fold GBDT | `preset="fast"` | `preset="standard"` |
+| --- | ---: | ---: | ---: |
+| mammography | 0.8341 | 0.8187 | 0.8301 |
+| bank-marketing | 0.6347 | 0.6524 | 0.6523 |
+| amazon-employee | 0.5648 | 0.5661 | 0.5674 |
+| kddcup09-appetency | 0.1439 | 0.1586 | 0.1571 |
+| APSFailure | 0.9237 | 0.9320 | 0.9335 |
+| kick | 0.4991 | 0.5211 | 0.5218 |
+| fraud | 0.8769 | 0.8815 | 0.8823 |
+| home-credit | 0.2557 | 0.2563 | 0.2555 |
+| porto-seguro | 0.0678 | 0.0683 | 0.0685 |
+| baf | 0.1596 | 0.1642 | 0.1655 |
+
+`standard` is higher than the single model on 8 of 10 datasets (median gain 1.0%) and `fast` on 9 of 10. Falcata's presets
+were tuned on these datasets, so treat this as a development result.
+
+An earlier version of this page compared these scores with AutoGluon and FLAML. That comparison was withdrawn: Falcata had
+optimised PR-AUC while the other systems had optimised log loss. It is being rerun under the
+[comparison rules](https://github.com/MechaFauna-ai/Falcata/blob/master/benchmarks/README.md#comparing-against-other-automl-systems).

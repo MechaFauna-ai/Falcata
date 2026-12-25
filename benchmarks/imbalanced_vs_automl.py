@@ -8,38 +8,57 @@ per pair (e.g. through a GPU queue) so arms never share the machine::
     python benchmarks/imbalanced_vs_automl.py --list
     python benchmarks/imbalanced_vs_automl.py --dataset fraud --arm de_fast_auto --out /path/to/out
 
-Datasets: four imbalanced gbm-bench caches (fixed train/test split) and six OpenML tables (stratified 80/20,
-seed 42), all read from a local dataset store (``--data-root``). The positive class is always the minority class.
+Every system in a contest gets the same ``--metric``, ``--time-limit``, threads and GPU; see ``fair_comparison.py``,
+which holds the rules and refuses to tabulate runs that broke them. Build the table with::
+
+    python benchmarks/imbalanced_vs_automl.py --report --metric pr_auc --group held_out --out /path/to/out
+
+Datasets (``--group``), all read from a local dataset store (``--data-root``):
+
+- ``dev``: ten tables (four gbm-bench caches, six OpenML) that Falcata 1.5's presets were tuned on. Good for finding
+  regressions; a win here is not evidence of being better than another system.
+- ``held_out``: tables from imbalanced-learn's Zenodo benchmark (https://zenodo.org/record/61452) with at least 4,000
+  rows and 100 positives that are in neither ``dev`` nor TabArena. Never tune on these.
+
+Each run uses a stratified 80/20 split drawn with ``--split-seed``. The positive class is always the minority class.
 
 Arms:
 
-- ``single_gbdt``: one 5-fold CV GPU GBDT (``selector="best"``), no imbalance handling.
-- ``de_{fast,automl}_{off,auto}``: ``DiverseEnsemble`` presets with ``imbalance=False`` or ``"auto"`` (the default),
-  ``nn_logistic`` selector, compiled to one Booster.
-- ``autogluon_medium`` (120 s), ``autogluon_best`` (240 s), ``flaml`` (120 s): CPU AutoML baselines with
-  ``log_loss`` as the metric and 24 threads, as in the earlier DiverseEnsemble AutoML benchmark.
+- ``single_gbdt``: one 5-fold CV GPU GBDT, no imbalance handling. A reference point, not a contestant: it always
+  early-stops on log loss and ignores the time limit.
+- ``de_{fast,standard,max}_{off,auto}``: ``DiverseEnsemble`` presets with ``imbalance=False`` or ``"auto"`` (the
+  default), otherwise with default settings.
+- ``autogluon_{medium,best,extreme}`` and ``flaml``, otherwise with default settings.
 """
 
 import argparse
+import gc
 import json
 import os
 import pickle
 import shutil
 import tempfile
 import time
+from collections.abc import Callable
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Tuple
+from typing import Any
 
 import numpy as np
 import pandas as pd
-from sklearn.metrics import average_precision_score, brier_score_loss, log_loss, roc_auc_score
+from fair_comparison import METRICS, Metric, package_versions, protocol, summarize
+from sklearn.metrics import (
+    average_precision_score,
+    brier_score_loss,
+    log_loss,
+    roc_auc_score,
+)
 from sklearn.model_selection import train_test_split
 
 THREADS = 24
 SEED = 42
 
 # name -> (source, locator, target column)
-DATASETS: Dict[str, Tuple[str, str, str]] = {
+DATASETS: dict[str, tuple[str, str, str]] = {
     "fraud": ("cache", "gbm-bench/cache/fraud", ""),
     "baf": ("cache", "gbm-bench/cache/baf", ""),
     "porto-seguro": ("cache", "gbm-bench/cache/porto-seguro", ""),
@@ -51,15 +70,33 @@ DATASETS: Dict[str, Tuple[str, str, str]] = {
     "amazon-employee": ("openml", "openml-imbalanced/dataset_4135.pq", "target"),
     "kddcup09-appetency": ("openml", "openml-imbalanced/dataset_1111.pq", "APPETENCY"),
 }
+DEV = tuple(DATASETS)
+# name -> file number in the archive (its README.rst lists them)
+ZENODO_IDS = {
+    "optical_digits": 2,
+    "satimage": 3,
+    "pen_digits": 4,
+    "abalone": 5,
+    "isolet": 9,
+    "letter_img": 21,
+    "webpage": 23,
+    "protein_homo": 26,
+}
+HELD_OUT = tuple(ZENODO_IDS)
+DATASETS.update({name: ("zenodo", f"imbalanced-learn-zenodo/x{i}data.npz", "") for name, i in ZENODO_IDS.items()})
+GROUPS = {"dev": DEV, "held_out": HELD_OUT}
 
-ARMS: List[str] = [
+ARMS: list[str] = [
     "single_gbdt",
     "de_fast_off",
     "de_fast_auto",
-    "de_automl_off",
-    "de_automl_auto",
+    "de_standard_off",
+    "de_standard_auto",
+    "de_max_off",
+    "de_max_auto",
     "autogluon_medium",
     "autogluon_best",
+    "autogluon_extreme",
     "flaml",
 ]
 
@@ -89,27 +126,23 @@ def _clean_frame(df: pd.DataFrame) -> pd.DataFrame:
     return out[keep]
 
 
-def load(name: str, root: Path) -> Tuple[pd.DataFrame, pd.DataFrame, np.ndarray, np.ndarray, str]:
+def load(name: str, root: Path, split_seed: int) -> tuple[pd.DataFrame, pd.DataFrame, np.ndarray, np.ndarray]:
     source, loc, target = DATASETS[name]
     if source == "cache":
         d = root / loc
-        x_tr, x_te = np.load(d / "X_train.npy"), np.load(d / "X_test.npy")
-        y_tr_raw, y_te_raw = np.load(d / "y_train.npy"), np.load(d / "y_test.npy")
-        cols = [f"f{i}" for i in range(x_tr.shape[1])]
-        values, counts = np.unique(y_tr_raw, return_counts=True)
-        pos = values[int(np.argmin(counts))]
-        return (
-            pd.DataFrame(x_tr, columns=cols),
-            pd.DataFrame(x_te, columns=cols),
-            (y_tr_raw == pos).astype(np.float32),
-            (y_te_raw == pos).astype(np.float32),
-            "gbm-bench cache split",
-        )
-    df = pd.read_parquet(root / loc)
-    y = _minority_positive(df[target].astype(str).to_numpy())
-    X = _clean_frame(df.drop(columns=[target]))
-    X_tr, X_te, y_tr, y_te = train_test_split(X, y, test_size=0.2, stratify=y, random_state=SEED)
-    return X_tr.reset_index(drop=True), X_te.reset_index(drop=True), y_tr, y_te, "stratified 80/20 seed 42"
+        x = np.concatenate([np.load(d / "X_train.npy"), np.load(d / "X_test.npy")])
+        y = _minority_positive(np.concatenate([np.load(d / "y_train.npy"), np.load(d / "y_test.npy")]).ravel())
+        X = pd.DataFrame(x, columns=[f"f{i}" for i in range(x.shape[1])])
+    elif source == "zenodo":
+        with np.load(root / loc) as f:
+            x, y = f["data"].astype(np.float32), _minority_positive(f["label"].ravel())
+        X = _clean_frame(pd.DataFrame(x, columns=[f"f{i}" for i in range(x.shape[1])]))
+    else:
+        df = pd.read_parquet(root / loc)
+        y = _minority_positive(df[target].astype(str).to_numpy())
+        X = _clean_frame(df.drop(columns=[target]))
+    X_tr, X_te, y_tr, y_te = train_test_split(X, y, test_size=0.2, stratify=y, random_state=split_seed)
+    return X_tr.reset_index(drop=True), X_te.reset_index(drop=True), y_tr, y_te
 
 
 def to_f32(df: pd.DataFrame) -> np.ndarray:
@@ -127,7 +160,7 @@ def to_f32(df: pd.DataFrame) -> np.ndarray:
 # ------------------------------------------------------------------------------------------- metrics
 
 
-def metrics(y: np.ndarray, p: np.ndarray) -> Dict[str, float]:
+def metrics(y: np.ndarray, p: np.ndarray) -> dict[str, float]:
     p = np.clip(np.asarray(p, dtype=np.float64), 1e-15, 1 - 1e-15)
     return {
         "roc_auc": float(roc_auc_score(y, p)),
@@ -141,7 +174,7 @@ def metrics(y: np.ndarray, p: np.ndarray) -> Dict[str, float]:
 def bench_ms(fn: Callable[[], Any], *, min_repeats: int = 5, max_repeats: int = 30, target_s: float = 0.1) -> float:
     """p25 wall latency in ms after one warm-up call."""
     fn()
-    times: List[float] = []
+    times: list[float] = []
     t_start = time.perf_counter()
     for i in range(max_repeats):
         t0 = time.perf_counter()
@@ -170,11 +203,19 @@ SINGLE_PARAMS = {
 }
 
 
-def run_falcata(arm: str, X_tr: pd.DataFrame, X_te: pd.DataFrame, y_tr: np.ndarray, y_te: np.ndarray) -> Dict[str, Any]:
-    import falcata as flc  # noqa: PLC0415
+def run_falcata(
+    arm: str,
+    X_tr: pd.DataFrame,
+    X_te: pd.DataFrame,
+    y_tr: np.ndarray,
+    y_te: np.ndarray,
+    metric: Metric,
+    time_limit: float,
+) -> dict[str, Any]:
+    import falcata as flc
 
     if arm == "single_gbdt":
-        cfg: Dict[str, Any] = {
+        cfg: dict[str, Any] = {
             "specs": [flc.ModelSpec(name="gbdt_balanced", params=dict(SINGLE_PARAMS))],
             "num_boost_round": 2500,
             "early_stopping_rounds": 75,
@@ -186,10 +227,8 @@ def run_falcata(arm: str, X_tr: pd.DataFrame, X_te: pd.DataFrame, y_tr: np.ndarr
         _, preset, mode = arm.split("_")
         cfg = {
             "preset": preset,
-            "num_boost_round": 1000 if preset == "fast" else 2500,
-            "early_stopping_rounds": 50 if preset == "fast" else 75,
-            "selector": "nn_logistic",
-            "include_oblique": True,
+            "selector": metric.falcata_selector,
+            "time_limit": time_limit,
             "imbalance": "auto" if mode == "auto" else False,
         }
     t0 = time.perf_counter()
@@ -197,6 +236,16 @@ def run_falcata(arm: str, X_tr: pd.DataFrame, X_te: pd.DataFrame, y_tr: np.ndarr
         task="binary", device_type="cuda", nfold=5, batch_mode="all_at_once", seed=SEED, **cfg
     ).fit(X_tr, y_tr)
     fit_s = time.perf_counter() - t0
+
+    if arm.startswith("de_max"):  # may select neural members, which cannot be merged into one Booster
+        t0 = time.perf_counter()
+        p = np.asarray(ens.predict(X_te), dtype=np.float64)
+        return {
+            "fit_s": fit_s,
+            "latency": {"full_ms": (time.perf_counter() - t0) * 1000.0},
+            "metrics": metrics(y_te, p),
+            "pred": p,
+        }
 
     X_te_f32 = to_f32(X_te)
     bst = ens.to_booster()
@@ -220,7 +269,7 @@ def run_falcata(arm: str, X_tr: pd.DataFrame, X_te: pd.DataFrame, y_tr: np.ndarr
             ),
         }
     )
-    tmp = Path(tempfile.mkdtemp(prefix="flc_imb_", dir=os.environ.get("TMPDIR", "/mnt/drive2/falcata-imbalanced-eval")))
+    tmp = Path(tempfile.mkdtemp(prefix="flc_imb_", dir=os.environ.get("TMPDIR")))
     try:
         bst.save_model(str(tmp / "model.txt"))
         dyn.save(tmp / "model.flcd")
@@ -254,19 +303,26 @@ def run_falcata(arm: str, X_tr: pd.DataFrame, X_te: pd.DataFrame, y_tr: np.ndarr
 
 
 def run_autogluon(
-    arm: str, X_tr: pd.DataFrame, X_te: pd.DataFrame, y_tr: np.ndarray, y_te: np.ndarray, out: Path
-) -> Dict[str, Any]:
-    from autogluon.tabular import TabularPredictor  # noqa: PLC0415
+    arm: str,
+    X_tr: pd.DataFrame,
+    X_te: pd.DataFrame,
+    y_tr: np.ndarray,
+    y_te: np.ndarray,
+    metric: Metric,
+    time_limit: float,
+    out: Path,
+) -> dict[str, Any]:
+    from autogluon.tabular import TabularPredictor
 
-    preset, limit = ("medium_quality", 120) if arm == "autogluon_medium" else ("best_quality", 240)
+    preset = {"medium": "medium_quality", "best": "best_quality", "extreme": "extreme_quality"}[arm.split("_")[1]]
     tr = X_tr.copy()
     tr["__target__"] = y_tr.astype(np.int32)
     work = Path(tempfile.mkdtemp(prefix=f"ag_{arm}_", dir=out))
     try:
         t0 = time.perf_counter()
         pred = TabularPredictor(
-            label="__target__", problem_type="binary", eval_metric="log_loss", path=str(work), verbosity=0
-        ).fit(train_data=tr, presets=preset, time_limit=limit, num_cpus=THREADS, num_gpus=0)
+            label="__target__", problem_type="binary", eval_metric=metric.autogluon, path=str(work), verbosity=0
+        ).fit(train_data=tr, presets=preset, time_limit=time_limit, num_cpus=THREADS, num_gpus=1)
         fit_s = time.perf_counter() - t0
 
         def f(df: pd.DataFrame) -> np.ndarray:
@@ -279,7 +335,6 @@ def run_autogluon(
         }
         return {
             "fit_s": fit_s,
-            "time_limit_s": limit,
             "metrics": metrics(y_te, p),
             "latency": lat,
             "sizes": {"disk_bytes": dir_bytes(work)},
@@ -291,8 +346,10 @@ def run_autogluon(
         shutil.rmtree(work, ignore_errors=True)
 
 
-def run_flaml(X_tr: pd.DataFrame, X_te: pd.DataFrame, y_tr: np.ndarray, y_te: np.ndarray) -> Dict[str, Any]:
-    from flaml import AutoML  # noqa: PLC0415
+def run_flaml(
+    X_tr: pd.DataFrame, X_te: pd.DataFrame, y_tr: np.ndarray, y_te: np.ndarray, metric: Metric, time_limit: float
+) -> dict[str, Any]:
+    from flaml import AutoML
 
     am = AutoML()
     t0 = time.perf_counter()
@@ -300,8 +357,8 @@ def run_flaml(X_tr: pd.DataFrame, X_te: pd.DataFrame, y_tr: np.ndarray, y_te: np
         X_train=X_tr,
         y_train=y_tr.astype(np.int32),
         task="classification",
-        metric="log_loss",
-        time_budget=120,
+        metric=metric.flaml,
+        time_budget=time_limit,
         estimator_list=["lgbm", "xgboost", "catboost", "rf", "extra_tree"],
         n_jobs=THREADS,
         seed=SEED,
@@ -315,7 +372,6 @@ def run_flaml(X_tr: pd.DataFrame, X_te: pd.DataFrame, y_tr: np.ndarray, y_te: np
     p = f(X_te)
     return {
         "fit_s": fit_s,
-        "time_limit_s": 120,
         "metrics": metrics(y_te, p),
         "latency": {
             "n1_ms": bench_ms(lambda: f(X_te.iloc[:1]), min_repeats=3, max_repeats=15),
@@ -327,28 +383,65 @@ def run_flaml(X_tr: pd.DataFrame, X_te: pd.DataFrame, y_tr: np.ndarray, y_te: np
     }
 
 
+def report(out: Path, metric: str, group: str, baseline: str, arms: list[str]) -> None:
+    """Print one contest as a table; raises if the runs were not made under the same rules."""
+    records = [json.loads(p.read_text()) for p in sorted((out / "results").glob(f"*.{metric}.s*.json"))]
+    records = [r for r in records if r["dataset"] in GROUPS[group] and (not arms or r["arm"] in arms)]
+    res = summarize(records, baseline)
+    seeds = sorted({r["split_seed"] for r in records})
+    print(f"{group}: {res['n_datasets']} datasets, split seeds {seeds}, rules {res['rules']}")
+    print(f"\n| system | mean {metric} | better by vs {baseline} (95% interval) | wins/losses | clear? | mean fit |")
+    print("|---|---:|---:|---:|---|---:|")
+    for arm, a in sorted(res["arms"].items(), key=lambda kv: -kv[1]["improvement"]):
+        fit = np.mean([r["fit_s"] for r in records if r["arm"] == arm])
+        lo, hi = a["ci95"]
+        print(
+            f"| {arm} | {a['mean']:.4f} | {a['improvement']:+.4f} ({lo:+.4f} to {hi:+.4f}) | "
+            f"{a['wins']}/{a['losses']} | {'yes' if a['clear'] else 'no'} | {fit:.0f} s |"
+        )
+    print()
+    for arm in sorted(res["arms"]):
+        print(arm, next(r["protocol"]["versions"] for r in records if r["arm"] == arm))
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--dataset", choices=sorted(DATASETS))
     ap.add_argument("--arm", choices=ARMS)
     ap.add_argument("--out", type=Path, default=Path("imbalanced_vs_automl_out"))
     ap.add_argument("--data-root", type=Path, default=Path(os.environ.get("DATASET_STORE", "/mnt/drive2/datasets")))
+    ap.add_argument("--metric", choices=sorted(METRICS), help="what every system optimises and is ranked by")
+    ap.add_argument("--time-limit", type=float, default=240.0, help="seconds per fit, the same for every system")
+    ap.add_argument("--system-version", default="", help="commit or build id, for a build pip does not know about")
+    ap.add_argument("--split-seed", type=int, default=0)
+    ap.add_argument("--report", action="store_true", help="print the table for --metric and --group, then exit")
+    ap.add_argument("--group", choices=sorted(GROUPS), default="held_out")
+    ap.add_argument("--baseline", default="single_gbdt", help="arm the report compares against")
+    ap.add_argument("--arms", nargs="*", default=[], choices=ARMS, help="limit the report to these arms")
     ap.add_argument("--list", action="store_true", help="print datasets and arms, then exit")
     a = ap.parse_args()
     if a.list:
-        print("datasets:", " ".join(DATASETS))
+        for group, names in GROUPS.items():
+            print(f"{group}:", " ".join(names))
         print("arms:", " ".join(ARMS))
+        return
+    if not a.metric:
+        ap.error("--metric is required")
+    if a.report:
+        report(a.out, a.metric, a.group, a.baseline, a.arms)
         return
     if not a.dataset or not a.arm:
         ap.error("--dataset and --arm are required")
     (a.out / "results").mkdir(parents=True, exist_ok=True)
     (a.out / "preds").mkdir(parents=True, exist_ok=True)
 
-    X_tr, X_te, y_tr, y_te, split = load(a.dataset, a.data_root)
-    rec: Dict[str, Any] = {
+    metric = METRICS[a.metric]
+    X_tr, X_te, y_tr, y_te = load(a.dataset, a.data_root, a.split_seed)
+    gc.collect()
+    rec: dict[str, Any] = {
         "dataset": a.dataset,
         "arm": a.arm,
-        "split": split,
+        "split_seed": a.split_seed,
         "n_train": len(X_tr),
         "n_test": len(X_te),
         "n_cols": X_tr.shape[1],
@@ -362,15 +455,25 @@ def main() -> None:
         flush=True,
     )
     if a.arm.startswith("autogluon"):
-        res = run_autogluon(a.arm, X_tr, X_te, y_tr, y_te, a.out)
+        res = run_autogluon(a.arm, X_tr, X_te, y_tr, y_te, metric, a.time_limit, a.out)
+        packages = ["autogluon.tabular"]
     elif a.arm == "flaml":
-        res = run_flaml(X_tr, X_te, y_tr, y_te)
+        res = run_flaml(X_tr, X_te, y_tr, y_te, metric, a.time_limit)
+        packages = ["FLAML"]
     else:
-        res = run_falcata(a.arm, X_tr, X_te, y_tr, y_te)
+        res = run_falcata(a.arm, X_tr, X_te, y_tr, y_te, metric, a.time_limit)
+        packages = ["falcata"]
     pred = res.pop("pred")
     rec.update(res)
-    np.savez_compressed(a.out / "preds" / f"{a.dataset}.{a.arm}.npz", y=y_te.astype(np.int8), p=pred.astype(np.float64))
-    with open(a.out / "results" / f"{a.dataset}.{a.arm}.json", "w") as fh:
+    versions = package_versions(packages)
+    if a.system_version:
+        versions["build"] = a.system_version
+    rec["protocol"] = protocol(
+        metric=a.metric, time_limit_s=a.time_limit, threads=THREADS, gpus_available=1, versions=versions
+    )
+    stem = f"{a.dataset}.{a.arm}.{a.metric}.s{a.split_seed}"
+    np.savez_compressed(a.out / "preds" / f"{stem}.npz", y=y_te.astype(np.int8), p=pred.astype(np.float64))
+    with open(a.out / "results" / f"{stem}.json", "w") as fh:
         json.dump(rec, fh, indent=1, default=float)
     m = rec["metrics"]
     print(

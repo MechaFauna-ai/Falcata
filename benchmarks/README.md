@@ -114,6 +114,36 @@ never enter the speed tables.
 medians by 18–55% in our own measurements, which is larger than most of the
 effects being measured. Run the suite on an otherwise idle box.
 
+## Comparing against other AutoML systems
+
+Any table, plot or sentence that ranks Falcata against AutoGluon, FLAML or another AutoML system follows these rules.
+`fair_comparison.py` enforces the ones marked **(checked)**: its report refuses to put runs that break them in one table.
+
+1. **Same goal (checked).** Every system optimises the metric it is ranked by. A second metric is a second contest, with
+   its own runs. Never rank by PR-AUC when one system was told to optimise log loss.
+2. **Same budget (checked).** The same time limit, CPU threads and GPU access for every system. Report the time used too.
+3. **Same data (checked).** The same datasets and splits, with at least 3 splits per dataset (`--split-seed`).
+4. **Recorded versions (checked).** Every result file stores the version of the system that produced it.
+5. **Held-out datasets.** Freeze Falcata first, then compare on datasets nobody tuned it on. Results on datasets used
+   during development are for spotting regressions. If they are published, say that Falcata was tuned on them.
+6. **Uncertainty.** Publish wins and losses and the 95% interval next to every mean. Write "beats" only when the interval
+   excludes zero (`clear? yes`). Otherwise write "level with".
+7. **Defaults for everyone.** Use each system's own preset, and do not tune Falcata's settings for the benchmark.
+
+Why: the first Falcata 1.5 imbalanced table said `DiverseEnsemble` beat AutoGluon `best_quality` by 0.0005 to 0.0007 mean
+PR-AUC. Falcata had selected its models on PR-AUC while AutoGluon and FLAML had selected on log loss, FLAML had half
+the time, only Falcata used the GPU, there was one split per dataset, and Falcata's presets had been tuned on the same ten
+test sets. The claim was withdrawn before release.
+
+`imbalanced_vs_automl.py` follows these rules. Run one job per (dataset, arm, split), then build the table:
+
+```bash
+python benchmarks/imbalanced_vs_automl.py --metric pr_auc --dataset isolet --arm autogluon_best --split-seed 0 --out OUT
+python benchmarks/imbalanced_vs_automl.py --metric pr_auc --report --group held_out --baseline autogluon_best --out OUT
+```
+
+To compare another system, add its name for each metric to `METRICS` in `fair_comparison.py` and an arm to the script.
+
 ## Reproducing
 
 ```bash
