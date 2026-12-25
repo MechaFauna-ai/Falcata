@@ -594,6 +594,8 @@ class CatCTRPool:
             fids_i64 = np.asarray(fold_ids).ravel()
             if fids_i64.shape[0] != nrow:
                 raise ValueError(f"fold_ids length ({fids_i64.shape[0]}) != X rows ({nrow})")
+            if np.issubdtype(fids_i64.dtype, np.bool_) or not np.issubdtype(fids_i64.dtype, np.integer):
+                raise ValueError(f"fold_ids must have an integer dtype, got {fids_i64.dtype}")
             if fids_i64.size > 0 and (int(fids_i64.min()) < 0 or int(fids_i64.max()) > 255):
                 raise ValueError("fold_ids values must lie in [0, 255]")
             fids_arr = np.ascontiguousarray(fids_i64, dtype=np.uint8)
