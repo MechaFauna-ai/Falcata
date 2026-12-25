@@ -41,7 +41,7 @@ void RankedFeatures::Build(const float* data, const int rows, const int features
         order[i] = {value + 0.0f, static_cast<uint32_t>(i)};
       }
       if (!finite) {
-#pragma omp atomic write
+#pragma omp critical
         bad = true;
         continue;
       }
