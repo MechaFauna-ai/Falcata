@@ -1115,7 +1115,7 @@ def test_ensemble_fold_validation_rejects_unsupported_or_multiple_metrics():
     fids = (np.arange(len(y)) % 3).astype(np.uint8)
 
     ens_bad = flc.Ensemble(
-        params={"objective": "binary", "metric": "auc", "device_type": "cuda", "verbose": -1},
+        params={"objective": "binary", "metric": "binary_error", "device_type": "cuda", "verbose": -1},
         members=3,
         num_boost_round=5,
     )

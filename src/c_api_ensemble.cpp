@@ -946,7 +946,7 @@ int FLC_EnsembleTrainCUDAEx3(
   CHECK_GT(num_members, 0);
   CHECK_NOTNULL(out_boosters);
   if (valid_metric_kind < static_cast<int>(EnsembleValidMetricKind::kL2) ||
-      valid_metric_kind > static_cast<int>(EnsembleValidMetricKind::kBinaryAveragePrecision)) {
+      valid_metric_kind > static_cast<int>(EnsembleValidMetricKind::kBinaryAUC)) {
     Log::Fatal("FLC_EnsembleTrainCUDAEx2 invalid valid_metric_kind %d.", valid_metric_kind);
   }
   const Dataset* ds = reinterpret_cast<const Dataset*>(train_data);

@@ -67,6 +67,24 @@ CUDAGammaDevianceMetric::CUDAGammaDevianceMetric(const Config& config): CUDARegr
 
 CUDATweedieMetric::CUDATweedieMetric(const Config& config): CUDARegressionMetricInterface<TweedieMetric, CUDATweedieMetric>(config) , tweedie_variance_power_(config.tweedie_variance_power) {}
 
+CUDAR2Metric::CUDAR2Metric(const Config& config)
+    : CUDAPointwiseMetricInterface<R2Metric, CUDAR2Metric>(config) {}
+
+std::vector<double> CUDAR2Metric::Eval(const double* score, const ObjectiveFunction* objective) const {
+  const double* score_convert = score;
+  if (objective != nullptr && objective->NeedConvertOutputCUDA()) {
+    this->score_convert_buffer_.Resize(static_cast<size_t>(this->num_data_) * static_cast<size_t>(this->num_class_));
+    score_convert = objective->ConvertOutputCUDA(this->num_data_, score, this->score_convert_buffer_.RawData());
+  }
+  double residual_sum_squares = 0.0;
+  double sum_weight = 0.0;
+  this->LaunchEvalKernel(score_convert, &residual_sum_squares, &sum_weight);
+  if (std::fabs(this->total_sum_squares_) < kZeroThreshold) {
+    return std::vector<double>(1, std::fabs(residual_sum_squares) < kZeroThreshold ? 1.0 : 0.0);
+  }
+  return std::vector<double>(1, 1.0 - (residual_sum_squares / this->total_sum_squares_));
+}
+
 }  // namespace Falcata
 
 #endif  // USE_CUDA

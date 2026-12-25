@@ -91,11 +91,11 @@ inline double StableSigmoidCpu(double x) {
 }
 
 inline bool IsValidMetricKindCpu(int valid_metric_kind) {
-  return (valid_metric_kind >= 0 && valid_metric_kind <= 7) || valid_metric_kind == 9;
+  return (valid_metric_kind >= 0 && valid_metric_kind <= 7) || valid_metric_kind == 9 || valid_metric_kind == 10;
 }
 
 inline bool IsHigherBetterMetricCpu(int valid_metric_kind) {
-  return valid_metric_kind == 9;
+  return valid_metric_kind == 9 || valid_metric_kind == 10;
 }
 
 inline double ComputeMulticlassValidMetricCpu(const double* raw_preds,
@@ -176,6 +176,9 @@ inline double ComputeValidMetricCpu(const double* raw_preds,
                                     std::vector<BinaryAPRow>* ap_scratch = nullptr) {
   if (valid_metric_kind == 9) {
     return ComputeBinaryAveragePrecision(raw_preds, labels, weights, valid_rows, ap_scratch);
+  }
+  if (valid_metric_kind == 10) {
+    return ComputeBinaryAUC(raw_preds, labels, weights, valid_rows, ap_scratch);
   }
   double sum_loss = 0.0;
   double sum_w = 0.0;
@@ -277,7 +280,7 @@ inline CpuEnsembleTrainResult TrainEnsembleCPU(
     Log::Fatal("FLC_EnsembleTrainCPU: num_iterations (%d) must be > 0", num_iterations);
   }
   if (!detail::IsValidMetricKindCpu(valid_metric_kind)) {
-    Log::Fatal("FLC_EnsembleTrainCPU: invalid valid_metric_kind %d (expected 0..7 or 9)", valid_metric_kind);
+    Log::Fatal("FLC_EnsembleTrainCPU: invalid valid_metric_kind %d (expected 0..7, 9, or 10)", valid_metric_kind);
   }
   if (early_stopping_mode < 0 || early_stopping_mode > 2) {
     Log::Fatal("FLC_EnsembleTrainCPU: invalid early_stopping_mode %d (expected 0..2)", early_stopping_mode);
@@ -340,8 +343,8 @@ inline CpuEnsembleTrainResult TrainEnsembleCPU(
                valid_metric_kind, base_config.objective.c_str());
   }
   if ((valid_metric_kind == 2 || valid_metric_kind == 3 || valid_metric_kind == 4 || valid_metric_kind == 5 ||
-       valid_metric_kind == 9) && !base_is_bin) {
-    Log::Fatal("FLC_EnsembleTrainCPU: valid_metric_kind=%d (logloss/focal/ap) requires a binary/focal objective; got '%s'",
+       valid_metric_kind == 9 || valid_metric_kind == 10) && !base_is_bin) {
+    Log::Fatal("FLC_EnsembleTrainCPU: valid_metric_kind=%d (logloss/focal/ap/auc) requires a binary/focal objective; got '%s'",
                valid_metric_kind, base_config.objective.c_str());
   }
   if ((valid_metric_kind == 6 || valid_metric_kind == 7) && !base_is_multi) {
@@ -439,7 +442,7 @@ inline CpuEnsembleTrainResult TrainEnsembleCPU(
     if (sp.valid_metric_kind >= 0) {
       const bool vmk_is_reg = (st.eff_valid_metric_kind == 0 || st.eff_valid_metric_kind == 1);
       const bool vmk_is_bin = (st.eff_valid_metric_kind >= 2 && st.eff_valid_metric_kind <= 5) ||
-                              st.eff_valid_metric_kind == 9;
+                              st.eff_valid_metric_kind == 9 || st.eff_valid_metric_kind == 10;
       const bool vmk_is_multi = (st.eff_valid_metric_kind == 6 || st.eff_valid_metric_kind == 7);
       if ((base_is_reg && !vmk_is_reg) || (base_is_bin && !vmk_is_bin) || (base_is_multi && !vmk_is_multi)) {
         Log::Fatal("FLC_EnsembleTrainCPU: member %d valid_metric_kind %d incompatible with ensemble objective",
@@ -509,6 +512,11 @@ inline CpuEnsembleTrainResult TrainEnsembleCPU(
     }
     st.is_binary = detail::IsBinaryObjectiveName(st.config.objective);
     st.is_multiclass = detail::IsMulticlassObjectiveName(st.config.objective);
+    if (early_stopping_mode == 1 && st.config.early_stopping_min_delta != base_config.early_stopping_min_delta) {
+      Log::Fatal("FLC_EnsembleTrainCPU: member %d sets per-member early_stopping_min_delta=%g, which is "
+                 "incompatible with early_stopping_mode=mean (global early_stopping_min_delta=%g); use per_fold mode.",
+                 m, st.config.early_stopping_min_delta, base_config.early_stopping_min_delta);
+    }
 
     // Build uint8_t row_mult using stream_id = 0u (bit-identical to CUDAEnsembleTrainer & pack-order invariant).
     constexpr uint32_t kStreamId = 0u;
@@ -921,10 +929,12 @@ inline CpuEnsembleTrainResult TrainEnsembleCPU(
         }
 
         if (use_es_per_fold && st.eff_es_rounds > 0) {
+          const double es_delta = st.config.early_stopping_min_delta;
           const bool improved = std::isfinite(score) &&
-                                (detail::IsHigherBetterMetricCpu(st.eff_valid_metric_kind)
-                                     ? (score > st.best_score)
-                                     : (score < st.best_score));
+                                (st.best_iter == 0 ||
+                                 (detail::IsHigherBetterMetricCpu(st.eff_valid_metric_kind)
+                                      ? (score > st.best_score + es_delta)
+                                      : (score < st.best_score - es_delta)));
           if (improved) {
             st.best_score = score;
             st.best_iter = iter;
@@ -968,9 +978,11 @@ inline CpuEnsembleTrainResult TrainEnsembleCPU(
 
     if (use_es_mean && iter_metric_cnt > 0) {
       const double mean_score = iter_metric_sum / static_cast<double>(iter_metric_cnt);
+      const double es_delta = base_config.early_stopping_min_delta;
       const bool mean_improved = std::isfinite(mean_score) &&
-                                 (global_higher_better ? (mean_score > global_best_mean)
-                                                       : (mean_score < global_best_mean));
+                                 (global_best_iter == 0 ||
+                                  (global_higher_better ? (mean_score > global_best_mean + es_delta)
+                                                        : (mean_score < global_best_mean - es_delta)));
       if (mean_improved) {
         global_best_mean = mean_score;
         global_best_iter = iter;

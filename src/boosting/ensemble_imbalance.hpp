@@ -154,6 +154,73 @@ inline double ComputeBinaryAveragePrecision(const double* valid_scores,
   return std::min(1.0, std::max(0.0, ap_num / total_pos));
 }
 
+/*! \brief Exact tie-aware weighted ROC-AUC over held-out validation rows.
+ *
+ * Shared by CPU and CUDA ensemble trainers so validation metrics and early-stopping decisions
+ * agree bit-for-bit. Returns NaN if any score is non-finite, and 1.0 when either class has zero weight.
+ */
+inline double ComputeBinaryAUC(const double* valid_scores,
+                               const label_t* labels,
+                               const label_t* weights,
+                               const std::vector<data_size_t>& valid_rows,
+                               std::vector<BinaryAPRow>* scratch) {
+  const size_t n = valid_rows.size();
+  if (n == 0) {
+    return 1.0;
+  }
+  std::vector<BinaryAPRow> local_buf;
+  std::vector<BinaryAPRow>& buf = (scratch != nullptr) ? *scratch : local_buf;
+  buf.resize(n);
+  double total_pos = 0.0;
+  double total_neg = 0.0;
+  for (size_t i = 0; i < n; ++i) {
+    const double s = valid_scores[i];
+    if (!std::isfinite(s)) {
+      return std::numeric_limits<double>::quiet_NaN();
+    }
+    const data_size_t row = valid_rows[i];
+    const double w = (weights != nullptr) ? static_cast<double>(weights[row]) : 1.0;
+    if (!std::isfinite(w) || w < 0.0) {
+      Log::Fatal("ComputeBinaryAUC: weights[%d] must be finite and >= 0, got %g",
+                 static_cast<int>(row), w);
+    }
+    const uint8_t is_pos = (labels[row] > 0.0f) ? 1u : 0u;
+    if (is_pos != 0u) {
+      total_pos += w;
+    } else {
+      total_neg += w;
+    }
+    buf[i] = {s, w, is_pos};
+  }
+  if (total_pos <= 0.0 || total_neg <= 0.0) {
+    return 1.0;
+  }
+  std::sort(buf.begin(), buf.end(), [](const BinaryAPRow& a, const BinaryAPRow& b) {
+    return a.score > b.score;
+  });
+  double prev_pos = 0.0;
+  double auc_num = 0.0;
+  size_t i = 0;
+  while (i < n) {
+    size_t j = i;
+    const double cur_s = buf[i].score;
+    double group_pos = 0.0;
+    double group_neg = 0.0;
+    while (j < n && buf[j].score == cur_s) {
+      if (buf[j].is_pos != 0u) {
+        group_pos += buf[j].weight;
+      } else {
+        group_neg += buf[j].weight;
+      }
+      ++j;
+    }
+    auc_num += group_neg * (prev_pos + 0.5 * group_pos);
+    prev_pos += group_pos;
+    i = j;
+  }
+  return auc_num / (total_pos * total_neg);
+}
+
 /*! \brief Unweighted binary class counts over a member's training rows. */
 struct BinaryClassCounts {
   double n_pos = 0.0;

@@ -26,10 +26,13 @@
 #include "cuda/cuda_fairness_metric.hpp"
 #include "cuda/cuda_multi_quantile_metric.hpp"
 #include "cuda/cuda_multiclass_metric.hpp"
+#include "cuda/cuda_rank_metric.hpp"
+#include "cuda/cuda_ranking_binary_metric.hpp"
 #include "cuda/cuda_regression_metric.hpp"
 #include "cuda/cuda_distributional_metric.hpp"
 #include "cuda/cuda_rmse_with_uncertainty_metric.hpp"
 #include "cuda/cuda_survival_metric.hpp"
+#include "cuda/cuda_xentropy_metric.hpp"
 
 namespace Falcata {
 
@@ -70,20 +73,15 @@ Metric* Metric::CreateMetric(const std::string& type, const Config& config) {
     } else if (type == std::string("demographic_parity_diff")) {
       return new CUDADemographicParityDiffMetric(config);
     } else if (type == std::string("auc")) {
-      Log::Warning("Metric auc is not implemented in cuda version. Fall back to evaluation on CPU.");
-      return new AUCMetric(config);
+      return new CUDAAUCMetric(config);
     } else if (type == std::string("average_precision")) {
-      Log::Warning("Metric average_precision is not implemented in cuda version. Fall back to evaluation on CPU.");
-      return new AveragePrecisionMetric(config);
+      return new CUDAAveragePrecisionMetric(config);
     } else if (type == std::string("auc_mu")) {
-      Log::Warning("Metric auc_mu is not implemented in cuda version. Fall back to evaluation on CPU.");
-      return new AucMuMetric(config);
+      return new CUDAAucMuMetric(config);
     } else if (type == std::string("ndcg")) {
-      Log::Warning("Metric ndcg is not implemented in cuda version. Fall back to evaluation on CPU.");
-      return new NDCGMetric(config);
+      return new CUDANDCGMetric(config);
     } else if (type == std::string("map")) {
-      Log::Warning("Metric map is not implemented in cuda version. Fall back to evaluation on CPU.");
-      return new MapMetric(config);
+      return new CUDAMapMetric(config);
     } else if (type == std::string("multi_logloss")) {
       return new CUDAMultiSoftmaxLoglossMetric(config);
     } else if (type == std::string("multi_error")) {
@@ -93,14 +91,11 @@ Metric* Metric::CreateMetric(const std::string& type, const Config& config) {
     } else if (type == std::string("multi_binary_logloss")) {
       return new CUDAMultiBinaryLoglossMetric(config);
     } else if (type == std::string("cross_entropy")) {
-      Log::Warning("Metric cross_entropy is not implemented in cuda version. Fall back to evaluation on CPU.");
-      return new CrossEntropyMetric(config);
+      return new CUDACrossEntropyMetric(config);
     } else if (type == std::string("cross_entropy_lambda")) {
-      Log::Warning("Metric cross_entropy_lambda is not implemented in cuda version. Fall back to evaluation on CPU.");
-      return new CrossEntropyLambdaMetric(config);
+      return new CUDACrossEntropyLambdaMetric(config);
     } else if (type == std::string("kullback_leibler")) {
-      Log::Warning("Metric kullback_leibler is not implemented in cuda version. Fall back to evaluation on CPU.");
-      return new KullbackLeiblerDivergence(config);
+      return new CUDAKullbackLeiblerDivergence(config);
     } else if (type == std::string("mape")) {
       return new CUDAMAPEMetric(config);
     } else if (type == std::string("gamma")) {
@@ -110,8 +105,7 @@ Metric* Metric::CreateMetric(const std::string& type, const Config& config) {
     } else if (type == std::string("tweedie")) {
       return new CUDATweedieMetric(config);
     } else if (type == std::string("r2")) {
-      Log::Warning("Metric r2 is not implemented in cuda version. Fall back to evaluation on CPU.");
-      return new R2Metric(config);
+      return new CUDAR2Metric(config);
     } else if (type == std::string("aft_nll")) {
       return new CUDAAFTNLLMetric(config);
     } else if (type == std::string("cox_nll")) {

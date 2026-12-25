@@ -836,11 +836,23 @@ std::vector<double> NCCLGBDT<GBDT_T>::EvalOneMetric(const Metric* metric, const 
 
     if (metric->IsCUDAMetric()) {
       // CUDA metrics allocate their buffers on metric_dev (config_->gpu_device_id, defaulting to 0).
-      // Ensure this->cuda_score_ and metric->Eval execute on metric_dev even if gpu_device_id_list
-      // chose a different master device, then restore master_dev.
-      if (master_dev != metric_dev) {
-        SetCUDADevice(metric_dev, __FILE__, __LINE__);
-      }
+      // Use an exception-safe RAII guard so this->cuda_score_ and metric->Eval execute on metric_dev
+      // even if gpu_device_id_list chose a different master device, then always restore master_dev.
+      struct ScopedCUDADevice {
+        int restore_dev = -1;
+        ScopedCUDADevice(int target, int cur) {
+          if (target != cur) {
+            SetCUDADevice(target, __FILE__, __LINE__);
+            restore_dev = cur;
+          }
+        }
+        ~ScopedCUDADevice() {
+          if (restore_dev >= 0) {
+            (void)cudaSetDevice(restore_dev);
+          }
+        }
+      };
+      ScopedCUDADevice dev_guard(metric_dev, master_dev);
       if (!gathered_train_score_on_device_) {
         if (total_size > this->cuda_score_.Size()) {
           this->cuda_score_.Resize(total_size);
@@ -849,14 +861,44 @@ std::vector<double> NCCLGBDT<GBDT_T>::EvalOneMetric(const Metric* metric, const 
                                          __FILE__, __LINE__);
         gathered_train_score_on_device_ = true;
       }
-      std::vector<double> res = metric->Eval(this->cuda_score_.RawData(), this->objective_function_);
-      if (master_dev != metric_dev) {
-        SetCUDADevice(master_dev, __FILE__, __LINE__);
-      }
-      return res;
+      return metric->Eval(this->cuda_score_.RawData(), this->objective_function_);
     }
     return metric->Eval(gathered_train_score_.data(), this->objective_function_);
   } else {
+    const int metric_dev = (this->config_->gpu_device_id >= 0) ? this->config_->gpu_device_id : 0;
+    const int master_dev = nccl_topology_->master_gpu_device_id();
+    if (metric->IsCUDAMetric() && master_dev != metric_dev) {
+      // Validation scores live on master_dev (or host when !boosting_on_gpu_), while CUDA metrics
+      // own their metadata/workspaces on metric_dev. Stage to metric_dev under an exception-safe guard.
+      const size_t total_size = static_cast<size_t>(num_data) * static_cast<size_t>(this->NumOutputPerIteration());
+      std::vector<double> tmp_valid_score(total_size);
+      if (this->boosting_on_gpu_) {
+        CopyFromCUDADeviceToHost<double>(tmp_valid_score.data(), score, total_size, __FILE__, __LINE__);
+      } else {
+        std::copy(score, score + total_size, tmp_valid_score.data());
+      }
+      struct ScopedCUDADevice {
+        int restore_dev = -1;
+        ScopedCUDADevice(int target, int cur) {
+          if (target != cur) {
+            SetCUDADevice(target, __FILE__, __LINE__);
+            restore_dev = cur;
+          }
+        }
+        ~ScopedCUDADevice() {
+          if (restore_dev >= 0) {
+            (void)cudaSetDevice(restore_dev);
+          }
+        }
+      };
+      ScopedCUDADevice dev_guard(metric_dev, master_dev);
+      if (total_size > this->cuda_score_.Size()) {
+        this->cuda_score_.Resize(total_size);
+      }
+      CopyFromHostToCUDADevice<double>(this->cuda_score_.RawData(), tmp_valid_score.data(), total_size,
+                                       __FILE__, __LINE__);
+      return metric->Eval(this->cuda_score_.RawData(), this->objective_function_);
+    }
     return GBDT_T::EvalOneMetric(metric, score, num_data);
   }
 }

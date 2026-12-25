@@ -216,6 +216,20 @@ class CUDATweedieMetric : public CUDARegressionMetricInterface<TweedieMetric, CU
   const double tweedie_variance_power_;
 };
 
+class CUDAR2Metric : public CUDAPointwiseMetricInterface<R2Metric, CUDAR2Metric> {
+ public:
+  explicit CUDAR2Metric(const Config& config);
+
+  virtual ~CUDAR2Metric() {}
+
+  std::vector<double> Eval(const double* score, const ObjectiveFunction* objective) const override;
+
+  __device__ inline static double MetricOnPointCUDA(label_t label, double score, double /*alpha*/) {
+    const double diff = static_cast<double>(label) - score;
+    return diff * diff;
+  }
+};
+
 }  // namespace Falcata
 
 #endif  // USE_CUDA
