@@ -575,3 +575,66 @@ def test_causal_forest_validation_errors():
     y_nan[0] = np.nan
     with pytest.raises(FalcataError, match="non-finite"):
         flc.qini_auc_score(y_nan, y, W)
+
+
+@_REQUIRES_CUDA
+def test_causal_forest_cuda_exact_prefix_and_empty_bin_parity():
+    # 1. Exact 5-row boundary weight test: serial prefix (0.7 + 0.2) + 0.1 = 0.9999999999999999 < 1.0
+    #    must match CPU identically instead of flipping split eligibility via parallel re-association.
+    X_5 = np.array([[0.0], [1.0], [2.0], [3.0], [3.0]], dtype=np.float32)
+    w_5 = np.array([0.7, 0.2, 0.1, 2.0, 2.0], dtype=np.float64)
+    W_5 = np.array([0.0, 1.0, 2.0, 0.0, 2.0], dtype=np.float64)
+    y_5 = np.array([0.0, 1.0, 2.0, 0.0, 0.0], dtype=np.float64)
+    kw_5 = {
+        "n_estimators": 1,
+        "max_depth": 3,
+        "max_leaves": 8,
+        "min_samples_leaf": 1,
+        "min_treatment_leaf": 1,
+        "alpha_imbalance": 0.0,
+        "subsample_fraction": 1.0,
+        "honest": False,
+        "ci_group_size": 1,
+        "orthogonalize": False,
+        "max_bins": 255,
+        "seed": 42,
+    }
+    m_cpu_5 = flc.CausalForest(device_type="cpu", **kw_5).fit(X_5, y_5, W_5, sample_weight=w_5)
+    m_gpu_5 = flc.CausalForest(device_type="cuda", **kw_5).fit(X_5, y_5, W_5, sample_weight=w_5)
+    # Serialized size matches iff both models have identical node count (both unsplit or same splits).
+    assert len(m_cpu_5.to_bytes()) == len(m_gpu_5.to_bytes())
+    np.testing.assert_allclose(
+        m_gpu_5.predict(X_5, device="cpu"),
+        m_cpu_5.predict(X_5, device="cpu"),
+        rtol=1e-12,
+        atol=1e-12,
+    )
+    np.testing.assert_allclose(m_gpu_5.feature_importances_, m_cpu_5.feature_importances_, rtol=1e-12, atol=1e-12)
+
+    # 2. Small-node 255-bin GRF exact model parity (empty bins must not win ties via ULP drift).
+    rng = np.random.RandomState(31415)
+    X_sp = rng.randn(320, 4).astype(np.float32)
+    W_sp = (rng.rand(320) < 0.5).astype(np.float64)
+    y_sp = (X_sp[:, 0] + (1.5 * (X_sp[:, 1] > 0.0) - 0.5) * W_sp + 0.2 * rng.randn(320)).astype(np.float64)
+    kw_sp = {
+        "n_estimators": 16,
+        "max_depth": 6,
+        "max_leaves": 32,
+        "min_samples_leaf": 6,
+        "min_treatment_leaf": 2,
+        "subsample_fraction": 1.0,
+        "honest": False,
+        "ci_group_size": 1,
+        "orthogonalize": False,
+        "max_bins": 255,
+        "seed": 7,
+    }
+    m_cpu_sp = flc.CausalForest(device_type="cpu", **kw_sp).fit(X_sp, y_sp, W_sp)
+    m_gpu_sp = flc.CausalForest(device_type="cuda", **kw_sp).fit(X_sp, y_sp, W_sp)
+    X_grid = rng.randn(256, 4).astype(np.float32)
+    np.testing.assert_allclose(
+        m_gpu_sp.predict(X_grid, device="cpu"),
+        m_cpu_sp.predict(X_grid, device="cpu"),
+        rtol=1e-10,
+        atol=1e-10,
+    )

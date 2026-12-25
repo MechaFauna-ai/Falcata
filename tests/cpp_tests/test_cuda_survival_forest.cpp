@@ -205,4 +205,120 @@ TEST(CUDASurvivalForest, ConcurrentGpuPredictionIsThreadSafe) {
   }
 }
 
+TEST(CUDASurvivalForest, TiedGroupsAcross256RowTileBoundariesParity) {
+  // Stress Pass-1 segmented event scan and Pass-2 reverse group broadcast across 256-row tiles
+  // with tied group lengths 255, 256, 257, 511, 512, 513, and 769 plus nonzero starting offsets
+  // and a weighted censored-only multi-tile group following heavy event rows.
+  const std::vector<int32_t> group_lengths = {17, 255, 256, 257, 511, 512, 513, 769, 29};
+  int32_t nrow = 0;
+  for (int32_t g : group_lengths) nrow += g;
+  const int32_t ncol = 6;
+
+  std::mt19937_64 rng(20261225);
+  std::normal_distribution<double> norm(0.0, 1.0);
+  std::vector<float> X(static_cast<size_t>(nrow) * static_cast<size_t>(ncol));
+  std::vector<double> time(static_cast<size_t>(nrow));
+  std::vector<uint8_t> event(static_cast<size_t>(nrow));
+  std::vector<double> weights(static_cast<size_t>(nrow));
+
+  int32_t idx = 0;
+  for (size_t gi = 0; gi < group_lengths.size(); ++gi) {
+    const double t_val = static_cast<double>(group_lengths.size() - gi) * 10.0;
+    const bool censored_only_group = (gi == 2 || gi == 5);
+    for (int32_t k = 0; k < group_lengths[gi]; ++k, ++idx) {
+      time[static_cast<size_t>(idx)] = t_val;
+      event[static_cast<size_t>(idx)] = censored_only_group ? 0u : static_cast<uint8_t>((idx % 3 != 0) ? 1u : 0u);
+      // Mix wide dynamic range weights to catch any prefix-subtraction rounding artifacts.
+      weights[static_cast<size_t>(idx)] =
+          (gi == 1 && k == group_lengths[gi] - 1) ? 1024.0 : (0.1 + 0.3 * static_cast<double>(idx % 5));
+      for (int32_t f = 0; f < ncol; ++f) {
+        double v = norm(rng);
+        if (f == 0) v += (gi >= 4 ? 1.5 : -1.5);
+        if (f == 1) v += (event[static_cast<size_t>(idx)] ? 0.8 : -0.8);
+        X[static_cast<size_t>(idx) * static_cast<size_t>(ncol) + static_cast<size_t>(f)] = static_cast<float>(v);
+      }
+      if (idx % 37 == 0) {
+        X[static_cast<size_t>(idx) * static_cast<size_t>(ncol) + (idx % ncol)] =
+            std::numeric_limits<float>::quiet_NaN();
+      }
+    }
+  }
+
+  for (int32_t crit : {Falcata::kSurvivalCriterionLogRank,
+                       Falcata::kSurvivalCriterionLogRankScore,
+                       Falcata::kSurvivalCriterionBreslow}) {
+    for (bool weighted : {false, true}) {
+      Falcata::SurvivalForestConfig cfg;
+      cfg.num_trees = 4;
+      cfg.max_depth = 5;
+      cfg.max_leaves = 16;
+      cfg.min_samples_leaf = 10;
+      cfg.min_events_leaf = 2;
+      cfg.criterion = crit;
+      cfg.bootstrap = 0;
+      cfg.subsample_fraction = 1.0;
+      cfg.honest = 0;
+      cfg.seed = 99 + crit;
+      cfg.num_threads = 4;
+
+      const double* sw = weighted ? weights.data() : nullptr;
+
+      cfg.use_cuda = 0;
+      std::unique_ptr<Falcata::SurvivalForestModel> m_cpu;
+      Falcata::FitSurvivalForest(X.data(), nrow, ncol, time.data(), event.data(), sw, cfg, &m_cpu);
+
+      cfg.use_cuda = 1;
+      std::unique_ptr<Falcata::SurvivalForestModel> m_gpu;
+      Falcata::FitSurvivalForest(X.data(), nrow, ncol, time.data(), event.data(), sw, cfg, &m_gpu);
+
+      ASSERT_EQ(m_cpu->node_feature.size(), m_gpu->node_feature.size())
+          << "crit=" << crit << " weighted=" << weighted;
+      EXPECT_EQ(m_cpu->node_feature, m_gpu->node_feature)
+          << "crit=" << crit << " weighted=" << weighted;
+      EXPECT_EQ(m_cpu->node_threshold, m_gpu->node_threshold)
+          << "crit=" << crit << " weighted=" << weighted;
+      EXPECT_EQ(m_cpu->node_default_left, m_gpu->node_default_left)
+          << "crit=" << crit << " weighted=" << weighted;
+      for (size_t k = 0; k < m_cpu->leaf_chf.size(); ++k) {
+        EXPECT_NEAR(m_cpu->leaf_chf[k], m_gpu->leaf_chf[k], 1e-6)
+            << "crit=" << crit << " weighted=" << weighted;
+      }
+    }
+  }
+}
+
+TEST(CUDASurvivalForest, HugeMaxLeavesSmallDatasetNoOOM) {
+  // Regression test: max_leaves=1<<20 on small data with max_depth=1 and ncol=1024 must bound
+  // preallocation by reachable active nodes rather than attempting a ~28 GiB allocation.
+  const int32_t nrow = 64;
+  const int32_t ncol = 1024;
+  std::vector<float> X;
+  std::vector<double> time;
+  std::vector<uint8_t> event;
+  MakeData(nrow, ncol, 777, false, &X, &time, &event);
+
+  Falcata::SurvivalForestConfig cfg;
+  cfg.num_trees = 1;
+  cfg.max_depth = 1;
+  cfg.max_leaves = 1 << 20;
+  cfg.colsample_fraction = 1.0;
+  cfg.min_samples_leaf = 4;
+  cfg.min_events_leaf = 1;
+  cfg.bootstrap = 0;
+  cfg.subsample_fraction = 1.0;
+  cfg.seed = 42;
+  cfg.num_threads = 4;
+
+  cfg.use_cuda = 0;
+  std::unique_ptr<Falcata::SurvivalForestModel> m_cpu;
+  Falcata::FitSurvivalForest(X.data(), nrow, ncol, time.data(), event.data(), nullptr, cfg, &m_cpu);
+
+  cfg.use_cuda = 1;
+  std::unique_ptr<Falcata::SurvivalForestModel> m_gpu;
+  Falcata::FitSurvivalForest(X.data(), nrow, ncol, time.data(), event.data(), nullptr, cfg, &m_gpu);
+
+  EXPECT_EQ(m_cpu->node_feature, m_gpu->node_feature);
+  EXPECT_EQ(m_cpu->node_threshold, m_gpu->node_threshold);
+}
+
 #endif  // USE_CUDA
