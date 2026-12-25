@@ -893,6 +893,13 @@ default = `1`, type = int, aliases: `verbose`
 - controls the level of Falcata's verbosity
 - `< 0`: Fatal, `= 0`: Error (Warning), `= 1`: Info, `> 1`: Debug
 
+#### strict_params
+
+default = `false`, type = bool, aliases: `strict_parameter_validation`
+
+- if `true`, reject unknown parameter keys with a fatal error even when `verbosity` is `-1`
+- instead of emitting a warning; suggests canonical keys for common mistakes (such as `tree_growth="oblivious"` for `oblivious_tree` or `grow_policy`)
+
 #### input_model
 
 default = `""`, type = string, aliases: `model_input`, `model_in`

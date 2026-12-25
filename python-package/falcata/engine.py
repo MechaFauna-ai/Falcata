@@ -30,6 +30,8 @@ from .basic import (
     _log_info,
     _log_warning,
     _safe_call,
+    _strip_strict_keys,
+    _validate_params_if_strict,
 )
 
 if TYPE_CHECKING:
@@ -316,11 +318,27 @@ def train(
         params.pop("early_stopping_round")
     first_metric_only = params.get("first_metric_only", False)
 
+    # Validate parameter keys across params and any unconstructed datasets BEFORE predictor loading,
+    # dataset bin construction, or GPU allocation. Already-constructed datasets keep frozen params.
+    train_effective = {**(train_set.params or {}), **params} if train_set._handle is None else params
+    strict_enabled = _validate_params_if_strict(train_effective)
+    if valid_sets is not None:
+        _vs_iter = [valid_sets] if isinstance(valid_sets, Dataset) else valid_sets
+        for _vs in _vs_iter:
+            if _vs is not train_set and _vs._handle is None:
+                _validate_params_if_strict({**(_vs.params or {}), **params}, inherited_strict=strict_enabled)
+    if feature_views:
+        for _fv in feature_views:
+            if _fv is not train_set and _fv._handle is None:
+                _validate_params_if_strict({**(_fv.params or {}), **params}, inherited_strict=strict_enabled)
+
     predictor: Optional[_InnerPredictor] = None
     if isinstance(init_model, (str, Path)):
         predictor = _InnerPredictor.from_model_file(model_file=init_model, pred_parameter=params)
     elif isinstance(init_model, Booster):
-        predictor = _InnerPredictor.from_booster(booster=init_model, pred_parameter=dict(init_model.params, **params))
+        # Avoid letting legacy unknown keys from a permissive init_model break a strict continuation.
+        pred_params = params if strict_enabled else dict(_strip_strict_keys(init_model.params), **params)
+        predictor = _InnerPredictor.from_booster(booster=init_model, pred_parameter=pred_params)
 
     if predictor is not None:
         if predictor.has_cat_ctr_pool:
@@ -2321,15 +2339,20 @@ def cv(
         params.pop("early_stopping_round")
     first_metric_only = params.get("first_metric_only", False)
 
+    # Validate parameter keys before predictor loading, dataset bin construction, or GPU allocation.
+    cv_effective = {**(train_set.params or {}), **params} if train_set._handle is None else params
+    cv_strict = _validate_params_if_strict(cv_effective)
+
     if isinstance(init_model, (str, Path)):
         predictor = _InnerPredictor.from_model_file(
             model_file=init_model,
             pred_parameter=params,
         )
     elif isinstance(init_model, Booster):
+        pred_params = params if cv_strict else dict(_strip_strict_keys(init_model.params), **params)
         predictor = _InnerPredictor.from_booster(
             booster=init_model,
-            pred_parameter=dict(init_model.params, **params),
+            pred_parameter=pred_params,
         )
     else:
         predictor = None

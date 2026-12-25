@@ -847,6 +847,12 @@ struct Config {
   int verbosity = 1;
 
   // [no-save]
+  // alias = strict_parameter_validation
+  // desc = if ``true``, reject unknown parameter keys with a fatal error even when ``verbosity`` is ``-1``
+  // desc = instead of emitting a warning; suggests canonical keys for common mistakes (such as ``tree_growth="oblivious"`` for ``oblivious_tree`` or ``grow_policy``)
+  bool strict_params = false;
+
+  // [no-save]
   // alias = model_input, model_in
   // desc = filename of input model
   // desc = for ``prediction`` task, this model will be applied to prediction data
@@ -1670,6 +1676,17 @@ struct Config {
   std::vector<std::vector<int>> interaction_constraints_vector;
   static const std::unordered_map<std::string, std::string>& ParameterTypes();
   static const std::string DumpAliases();
+  /*! \brief Validate parameter keys without mutating log level or allocating bins/accelerator memory. */
+  FALCATA_EXPORT static void ValidateParameters(const char* parameters);
+  /*! \brief Validate an array of raw parameter keys (plus optional values) when strict_flag != 0. */
+  FALCATA_EXPORT static void ValidateParameterKeys(int32_t num_keys, const char* const* keys,
+                                                   const char* const* values, int32_t strict_flag);
+  /*! \brief Check all keys in an already-parsed map when strict_params is enabled; fatal on unknown keys. */
+  FALCATA_EXPORT static void CheckStrictUnknownKeys(const std::unordered_map<std::string, std::string>& params);
+  /*! \brief Return true if strict_params (or strict_parameter_validation) is enabled in params. */
+  FALCATA_EXPORT static bool IsStrictParamsEnabled(const std::unordered_map<std::string, std::string>& params);
+  /*! \brief Return a helpful suggestion for an unknown parameter key (optionally informed by its value). */
+  FALCATA_EXPORT static std::string UnknownParameterHint(const std::string& key, const std::string& value = "");
   /*! \brief Validate that multi-GPU CUDA training is not paired with unsupported boosting or sampling modes. */
   void CheckMultiGPUBoostingSupport() const;
 
@@ -1745,7 +1762,9 @@ inline bool Config::SortAlias(const std::string& x, const std::string& y) {
 
 struct ParameterAlias {
   static void KeyAliasTransform(std::unordered_map<std::string, std::string>* params) {
+    const bool strict_mode = Config::IsStrictParamsEnabled(*params);
     std::unordered_map<std::string, std::string> tmp_map;
+    std::vector<std::string> unknown_keys;
     for (const auto& pair : *params) {
       auto alias = Config::alias_table().find(pair.first);
       if (alias != Config::alias_table().end()) {  // found alias
@@ -1765,7 +1784,16 @@ struct ParameterAlias {
           tmp_map.emplace(alias->second, pair.first);
         }
       } else if (Config::parameter_set().find(pair.first) == Config::parameter_set().end()) {
-        Log::Warning("Unknown parameter: %s", pair.first.c_str());
+        unknown_keys.push_back(pair.first);
+      }
+    }
+    if (!unknown_keys.empty()) {
+      if (strict_mode) {
+        Config::CheckStrictUnknownKeys(*params);
+      } else {
+        for (const auto& k : unknown_keys) {
+          Log::Warning("Unknown parameter: %s", k.c_str());
+        }
       }
     }
     for (const auto& pair : tmp_map) {

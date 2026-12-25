@@ -110,6 +110,28 @@ FALCATA_C_EXPORT int FLC_DumpParamAliases(int64_t buffer_len,
                                             char* out_str);
 
 /*!
+ * \brief Validate parameter keys when ``strict_params=true`` (no-op otherwise).
+ *        Runs before dataset binning or accelerator allocation and ignores verbosity.
+ * \param parameters Space-separated parameter string (``key=value``)
+ * \return 0 when valid (or strict mode disabled), -1 when unknown parameters are found
+ */
+FALCATA_C_EXPORT int FLC_ValidateParameters(const char* parameters);
+
+/*!
+ * \brief Validate raw parameter keys (and optional values for hint context) when ``strict_flag != 0``.
+ *        Avoids string tokenization so keys containing spaces, quotes, or ``=`` are never split.
+ * \param num_keys Number of keys in ``keys``
+ * \param keys Array of ``num_keys`` NUL-terminated raw key strings
+ * \param values Optional array of ``num_keys`` NUL-terminated value strings (may be NULL)
+ * \param strict_flag Non-zero to enforce strict unknown-key rejection
+ * \return 0 when valid (or strict_flag == 0), -1 when unknown parameters are found
+ */
+FALCATA_C_EXPORT int FLC_ValidateParameterKeys(int32_t num_keys,
+                                               const char* const* keys,
+                                               const char* const* values,
+                                               int32_t strict_flag);
+
+/*!
  * \brief Register a callback function for log redirecting.
  * \param callback The callback function to register
  * \return 0 when succeed, -1 when failure happens

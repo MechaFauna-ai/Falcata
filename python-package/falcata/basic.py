@@ -707,6 +707,74 @@ def _to_string(x: Union[int, float, str, List]) -> str:
         return str(x)
 
 
+_STRICT_PARAM_KEYS = frozenset({"strict_params", "strict_parameter_validation"})
+
+
+def _resolve_strict_flag(params: Optional[Dict[str, Any]], *, inherited_strict: bool = False) -> bool:
+    """Resolve effective strict_params bool honoring canonical > alias precedence and validating bool syntax."""
+    if not params:
+        return inherited_strict
+    raw_key: Optional[str] = None
+    raw_val: Any = None
+    if "strict_params" in params and params["strict_params"] is not None:
+        raw_key = "strict_params"
+        raw_val = params["strict_params"]
+    elif "strict_parameter_validation" in params and params["strict_parameter_validation"] is not None:
+        raw_key = "strict_parameter_validation"
+        raw_val = params["strict_parameter_validation"]
+    else:
+        return inherited_strict
+    if isinstance(raw_val, (bool, np.bool_)):
+        return bool(raw_val)
+    if isinstance(raw_val, str):
+        low = raw_val.strip().lower()
+        if low in ("true", "+"):
+            return True
+        if low in ("false", "-"):
+            return False
+    raise FalcataError(f'Parameter {raw_key} should be "true"/"+" or "false"/"-", got "{raw_val}"')
+
+
+def _validate_params_if_strict(
+    params: Optional[Dict[str, Any]],
+    *,
+    inherited_strict: bool = False,
+) -> bool:
+    """Invoke native C++ raw-key validation when ``strict_params=True`` (no-op otherwise).
+
+    Returns the resolved strict boolean so callers can remember it (e.g. on ``Booster``).
+    """
+    strict = _resolve_strict_flag(params, inherited_strict=inherited_strict)
+    if not strict or not params:
+        return strict
+    raw_keys: List[bytes] = []
+    raw_vals: List[bytes] = []
+    for key, val in params.items():
+        if not isinstance(key, str) or "\x00" in key:
+            raise FalcataError(f"Unknown parameter (strict_params=true): {key!r}")
+        raw_keys.append(key.encode("utf-8"))
+        if val is None:
+            raw_vals.append(b"")
+        elif callable(val):
+            raw_vals.append(b"none")
+        else:
+            val_str = str(val)
+            if "\x00" in val_str:
+                val_str = val_str.replace("\x00", "")
+            raw_vals.append(val_str.encode("utf-8"))
+    n = len(raw_keys)
+    keys_arr = (ctypes.c_char_p * n)(*raw_keys)
+    vals_arr = (ctypes.c_char_p * n)(*raw_vals)
+    _safe_call(_LIB.FLC_ValidateParameterKeys(ctypes.c_int32(n), keys_arr, vals_arr, ctypes.c_int32(1)))
+    return True
+
+
+def _strip_strict_keys(params: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    if not params:
+        return {}
+    return {k: v for k, v in params.items() if k not in _STRICT_PARAM_KEYS}
+
+
 def _param_dict_to_str(data: Optional[Dict[str, Any]]) -> str:
     """Convert Python dictionary to string, which is passed to C API."""
     if data is None or not data:
@@ -3123,6 +3191,7 @@ class Dataset:
                         params.pop(cat_alias, None)
                 params["categorical_column"] = sorted(categorical_indices)
 
+        _validate_params_if_strict(params)
         params_str = _param_dict_to_str(params)
         self.params = params
         # process for reference dataset
@@ -3709,6 +3778,8 @@ class Dataset:
                         params=self.params,
                     )
                 else:
+                    # validate subset parameters before constructing reference dataset bins
+                    _validate_params_if_strict(self.params)
                     # construct subset
                     used_indices = _list_to_1d_numpy(
                         data=self.used_indices,
@@ -3920,7 +3991,9 @@ class Dataset:
     def _update_params(self, params: Optional[Dict[str, Any]]) -> "Dataset":
         if not params:
             return self
-        params = deepcopy(params)
+        params = _strip_strict_keys(deepcopy(params))
+        if not params:
+            return self
 
         def update() -> None:
             if not self.params:
@@ -5149,6 +5222,7 @@ class Booster:
         self.__num_dataset = 0
         self._train_data_name = "training"
         self.__set_objective_to_none = False
+        self._strict_params = False
         self.best_iteration = -1
         self.best_score: _FALCATA_BoosterBestScoreType = {}
         params = {} if params is None else deepcopy(params)
@@ -5156,6 +5230,9 @@ class Booster:
             # Training task
             if not isinstance(train_set, Dataset):
                 raise TypeError(f"Training data should be Dataset instance, met {type(train_set).__name__}")
+            # Validate parameters BEFORE network init, dataset bin construction, or GPU allocation.
+            effective_params = {**(train_set.params or {}), **params} if train_set._handle is None else params
+            self._strict_params = _validate_params_if_strict(effective_params)
             params = _choose_param_value(
                 main_param_name="machines",
                 params=params,
@@ -5193,7 +5270,7 @@ class Booster:
             # construct booster object
             train_set.construct()
             # copy the parameters from train_set
-            params.update(train_set.get_params())
+            params.update(_strip_strict_keys(train_set.get_params()))
             params_str = _param_dict_to_str(params)
             _safe_call(
                 _LIB.FLC_BoosterCreate(
@@ -6189,6 +6266,9 @@ class Booster:
         self : Booster
             Booster with new parameters.
         """
+        self._strict_params = _validate_params_if_strict(
+            params, inherited_strict=getattr(self, "_strict_params", False)
+        )
         params_str = _param_dict_to_str(params)
         if params_str:
             _safe_call(

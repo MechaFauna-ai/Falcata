@@ -127,6 +127,7 @@ const std::unordered_map<std::string, std::string>& Config::alias_table() {
   {"per_object_feature_penalties", "cegb_penalty_feature_lazy"},
   {"first_feature_use_penalties", "cegb_penalty_feature_coupled"},
   {"verbose", "verbosity"},
+  {"strict_parameter_validation", "strict_params"},
   {"model_input", "input_model"},
   {"model_in", "input_model"},
   {"model_output", "output_model"},
@@ -321,6 +322,7 @@ const std::unordered_set<std::string>& Config::parameter_set() {
   "path_smooth",
   "interaction_constraints",
   "verbosity",
+  "strict_params",
   "input_model",
   "output_model",
   "saved_feature_importance_type",
@@ -715,6 +717,8 @@ void Config::GetMembersFromString(const std::unordered_map<std::string, std::str
   GetString(params, "interaction_constraints", &interaction_constraints);
 
   GetInt(params, "verbosity", &verbosity);
+
+  GetBool(params, "strict_params", &strict_params);
 
   GetString(params, "input_model", &input_model);
 
@@ -1293,6 +1297,7 @@ const std::unordered_map<std::string, std::vector<std::string>>& Config::paramet
     {"path_smooth", {}},
     {"interaction_constraints", {}},
     {"verbosity", {"verbose"}},
+    {"strict_params", {"strict_parameter_validation"}},
     {"input_model", {"model_input", "model_in"}},
     {"output_model", {"model_output", "model_out"}},
     {"saved_feature_importance_type", {}},
@@ -1516,6 +1521,7 @@ const std::unordered_map<std::string, std::string>& Config::ParameterTypes() {
     {"path_smooth", "double"},
     {"interaction_constraints", "vector<vector<int>>"},
     {"verbosity", "int"},
+    {"strict_params", "bool"},
     {"input_model", "string"},
     {"output_model", "string"},
     {"saved_feature_importance_type", "int"},
