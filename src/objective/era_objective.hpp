@@ -40,11 +40,14 @@ namespace Falcata {
  * Sharpe-inspired surrogate (exact Sharpe gradients can assign negative weights to leading eras),
  * and the ``era_sharpe`` evaluation metric uses sample variance (ddof=1, Numerai convention).
  *
- * Uses a positive diagonal curvature approximation inv_sstd * min(1, inv_sstd) globally
- * normalized so total Hessian mass equals total valid sample weight at every iteration.
+ * Uses the orthogonal correlation curvature ``max(r_e, kCurvatureFloor) * inv_sstd^2`` globally
+ * normalized so total Hessian mass equals total valid sample weight at every iteration, keeping
+ * Newton steps proportional to ``s_std_e`` on weak-signal data instead of overshooting.
  */
 class EraObjective : public ObjectiveFunction {
  public:
+  static constexpr double kCurvatureFloor = 0.05;
+
   enum class Mode : int {
     kEraCorr = 0,
     kEraSharpe = 1,
@@ -132,6 +135,7 @@ class EraObjective : public ObjectiveFunction {
     era_ymean_.assign(static_cast<size_t>(num_eras_), 0.0);
     era_ystd_.assign(static_cast<size_t>(num_eras_), 0.0);
     era_valid_.assign(static_cast<size_t>(num_eras_), 0u);
+    era_ref_row_.assign(static_cast<size_t>(num_eras_), 0);
     y_hat_.assign(static_cast<size_t>(num_data_), 0.0);
 
     num_valid_eras_ = 0;
@@ -154,6 +158,7 @@ class EraObjective : public ObjectiveFunction {
         const double y = static_cast<double>(label_[row]);
         if (!has_pos_w) {
           y_ref = y;
+          era_ref_row_[static_cast<size_t>(e)] = row;
           has_pos_w = true;
         }
         if (y < y_min) y_min = y;
@@ -209,11 +214,12 @@ class EraObjective : public ObjectiveFunction {
   }
 
   void GetGradients(const double* score, score_t* gradients, score_t* hessians) const override {
-    std::vector<double> era_smean(static_cast<size_t>(num_eras_), 0.0);
+    std::vector<double> era_sdelta_mean(static_cast<size_t>(num_eras_), 0.0);
     std::vector<double> era_svar(static_cast<size_t>(num_eras_), 0.0);
     std::vector<double> era_cov(static_cast<size_t>(num_eras_), 0.0);
 
-    // Two-pass exact per-era centered score mean, variance, and covariance with y_hat.
+    // Two-pass shifted centered score mean, variance, and covariance with y_hat
+    // (shift by era_ref_row_[e] prevents catastrophic cancellation on constant offset scores).
     const int n_threads = OMP_NUM_THREADS();
     (void)n_threads;
     #pragma omp parallel for schedule(dynamic, 1) num_threads(n_threads)
@@ -221,21 +227,23 @@ class EraObjective : public ObjectiveFunction {
       if (era_valid_[static_cast<size_t>(e)] == 0u) continue;
       const data_size_t beg = era_offsets_[static_cast<size_t>(e)];
       const data_size_t end = era_offsets_[static_cast<size_t>(e) + 1];
-      const double inv_we = 1.0 / era_wsum_[static_cast<size_t>(e)];
-      double sum_ws = 0.0;
+      const double we = era_wsum_[static_cast<size_t>(e)];
+      const double inv_we = 1.0 / we;
+      const double s_ref = score[era_ref_row_[static_cast<size_t>(e)]];
+      double sum_wds_ref = 0.0;
       for (data_size_t p = beg; p < end; ++p) {
         const data_size_t row = era_rows_[static_cast<size_t>(p)];
         const double w = (weights_ != nullptr) ? static_cast<double>(weights_[row]) : 1.0;
-        sum_ws += w * score[row];
+        sum_wds_ref += w * (score[row] - s_ref);
       }
-      const double sm = sum_ws * inv_we;
-      era_smean[static_cast<size_t>(e)] = sm;
+      const double dsm = sum_wds_ref / we;
+      era_sdelta_mean[static_cast<size_t>(e)] = dsm;
       double sum_ds2 = 0.0;
       double sum_dsy = 0.0;
       for (data_size_t p = beg; p < end; ++p) {
         const data_size_t row = era_rows_[static_cast<size_t>(p)];
         const double w = (weights_ != nullptr) ? static_cast<double>(weights_[row]) : 1.0;
-        const double ds = score[row] - sm;
+        const double ds = (score[row] - s_ref) - dsm;
         sum_ds2 += w * ds * ds;
         sum_dsy += w * ds * y_hat_[static_cast<size_t>(row)];
       }
@@ -243,7 +251,7 @@ class EraObjective : public ObjectiveFunction {
       era_cov[static_cast<size_t>(e)] = sum_dsy * inv_we;
     }
 
-    ComputeEraGradParams(era_smean, era_svar, era_cov, &era_params_);
+    ComputeEraGradParams(era_sdelta_mean, era_svar, era_cov, &era_params_);
 
     #pragma omp parallel for schedule(static) num_threads(n_threads)
     for (data_size_t i = 0; i < num_data_; ++i) {
@@ -260,13 +268,15 @@ class EraObjective : public ObjectiveFunction {
         continue;
       }
       const double* ep = era_params_.data() + static_cast<size_t>(e) * 4;
-      const double sm = ep[0];
+      const double dsm = ep[0];
       const double inv_sstd = ep[1];
       const double r_e = ep[2];
       const double coeff = ep[3];
-      const double s_norm = (score[i] - sm) * inv_sstd;
-      const double g = -coeff * w * inv_sstd * (y_hat_[static_cast<size_t>(i)] - r_e * s_norm);
-      const double h = coeff * w * inv_sstd * std::min<double>(1.0, inv_sstd);
+      const double s_ref = score[era_ref_row_[static_cast<size_t>(e)]];
+      const double s_norm = ((score[i] - s_ref) - dsm) * inv_sstd;
+      const double r_curv = std::max<double>(r_e, kCurvatureFloor);
+      const double g = -(coeff * inv_sstd) * w * (y_hat_[static_cast<size_t>(i)] - r_e * s_norm);
+      const double h = (coeff * inv_sstd) * (inv_sstd * r_curv) * w;
       gradients[i] = static_cast<score_t>(g);
       hessians[i] = static_cast<score_t>(h);
     }
@@ -304,8 +314,10 @@ class EraObjective : public ObjectiveFunction {
     }
   }
 
-  // Given per-era (s_mean, s_var, cov_sy), compute packed per-era parameters [4 * num_eras_]:
-  //   [0] = s_mean, [1] = inv_sstd, [2] = r_e, [3] = coeff_e = u_e * (W_tot / (E_valid * W_e)) * global_norm.
+  // Given per-era (s_delta_mean, s_var, cov_sy) shifted by era_ref_row_[e], compute packed per-era
+  // parameters [4 * num_eras_]:
+  //   [0] = s_delta_mean, [1] = inv_sstd, [2] = r_e,
+  //   [3] = coeff_e = u_e * (W_tot / (E_valid * W_e)) * global_norm.
   void ComputeEraGradParams(const std::vector<double>& era_smean,
                             const std::vector<double>& era_svar,
                             const std::vector<double>& era_cov,
@@ -368,7 +380,8 @@ class EraObjective : public ObjectiveFunction {
     for (int32_t e = 0; e < num_eras_; ++e) {
       if (era_valid_[static_cast<size_t>(e)] == 0u) continue;
       const double inv_sstd = era_inv_sstd[static_cast<size_t>(e)];
-      raw_hess_mass += era_u[static_cast<size_t>(e)] * base_scale * inv_sstd * std::min<double>(1.0, inv_sstd);
+      const double r_curv = std::max<double>(era_r[static_cast<size_t>(e)], kCurvatureFloor);
+      raw_hess_mass += era_u[static_cast<size_t>(e)] * base_scale * r_curv * inv_sstd * inv_sstd;
     }
     const double global_norm = (raw_hess_mass > 0.0) ? (total_valid_weight_ / raw_hess_mass) : 1.0;
 
@@ -401,6 +414,7 @@ class EraObjective : public ObjectiveFunction {
   std::vector<double> era_ymean_;
   std::vector<double> era_ystd_;
   std::vector<uint8_t> era_valid_;
+  std::vector<data_size_t> era_ref_row_;
   std::vector<double> y_hat_;
   mutable std::vector<double> era_params_;
 };

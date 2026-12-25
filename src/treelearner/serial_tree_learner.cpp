@@ -3543,9 +3543,10 @@ void SerialTreeLearner::TrainEraSplit(Tree* tree) {
               const double gn = egain / std::max(tot_h[eu], static_cast<double>(kEpsilon));
               egain_norm[eu] = gn;
               sum_gnorm += gn;
-              if (elout > erout + 1e-12) {
+              const double e_dir_tol = 1e-12 * std::max(std::fabs(elout), std::fabs(erout));
+              if (elout > erout + e_dir_tol) {
                 sum_dir += 1;
-              } else if (elout < erout - 1e-12) {
+              } else if (elout < erout - e_dir_tol) {
                 sum_dir -= 1;
               }
               ++act_cnt;
@@ -3593,7 +3594,8 @@ void SerialTreeLearner::TrainEraSplit(Tree* tree) {
             }
             secondary_score = pool_gain;
           } else {
-            const int pool_dir = (lout > rout + 1e-12) ? 1 : ((lout < rout - 1e-12) ? -1 : 0);
+            const double pool_dir_tol = 1e-12 * std::max(std::fabs(lout), std::fabs(rout));
+            const int pool_dir = (lout > rout + pool_dir_tol) ? 1 : ((lout < rout - pool_dir_tol) ? -1 : 0);
             if (pool_dir == 0 || pool_dir * sum_dir <= 0) {
               score_ok = false;
             } else {

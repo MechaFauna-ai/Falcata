@@ -1439,7 +1439,7 @@ default = `hard`, type = string, options: `hard`, `soft`
 default = `1e-2`, type = double, constraints: `era_corr_eps > 0.0`
 
 - used only in `era_corr` and `era_sharpe` applications
-- variance-smoothing floor `eps` in `sqrt(var_e(score) + eps^2)` for per-era Pearson correlation gradients
+- variance-smoothing floor `eps` (supported range `[1e-12, 1e6]`) in `sqrt(var_e(score) + eps^2)` for per-era Pearson correlation gradients; from a zero start this also sets the output prediction scale (and gain-based thresholds such as `min_gain_to_split` scale with `eps^2`)
 
 #### era_sharpe_eps
 

@@ -26,7 +26,7 @@ namespace Falcata {
  * Degeneracy policy:
  * - Eras with fewer than 2 rows, zero total weight, or constant labels over positive-weight
  *   rows are excluded from evaluation.
- * - Within any valid era, constant predictions (std_e(score) <= 1e-12) receive correlation 0.0.
+ * - Within any valid era, constant predictions (zero shifted std_e(score)) receive correlation 0.0.
  * - ``era_sharpe`` returns 0.0 when fewer than 2 valid eras exist or cross-era correlation
  *   sample standard deviation is <= 1e-12.
  */
@@ -94,6 +94,7 @@ class EraMetricBase : public Metric {
     }
 
     era_valid_.assign(static_cast<size_t>(num_eras_), 0u);
+    era_ref_row_.assign(static_cast<size_t>(num_eras_), 0);
     y_hat_.assign(static_cast<size_t>(num_data_), 0.0);
     for (int32_t e = 0; e < num_eras_; ++e) {
       const double we = era_wsum_[static_cast<size_t>(e)];
@@ -112,6 +113,7 @@ class EraMetricBase : public Metric {
         const double y = static_cast<double>(label_[row]);
         if (!has_pos_w) {
           y_ref = y;
+          era_ref_row_[static_cast<size_t>(e)] = row;
           has_pos_w = true;
         }
         if (y < y_min) y_min = y;
@@ -156,16 +158,20 @@ class EraMetricBase : public Metric {
       if (era_valid_[static_cast<size_t>(e)] == 0u) continue;
       const data_size_t beg = era_offsets_[static_cast<size_t>(e)];
       const data_size_t end = era_offsets_[static_cast<size_t>(e) + 1];
-      const double inv_we = 1.0 / era_wsum_[static_cast<size_t>(e)];
-      double sum_ws = 0.0;
+      const double we = era_wsum_[static_cast<size_t>(e)];
+      const double inv_we = 1.0 / we;
+      const data_size_t ref_row = era_ref_row_[static_cast<size_t>(e)];
+      double s_ref = score[ref_row];
+      if (objective != nullptr) objective->ConvertOutput(&score[ref_row], &s_ref);
+      double sum_wds_ref = 0.0;
       for (data_size_t p = beg; p < end; ++p) {
         const data_size_t row = era_rows_[static_cast<size_t>(p)];
         double val = score[row];
         if (objective != nullptr) objective->ConvertOutput(&score[row], &val);
         const double w = (weights_ != nullptr) ? static_cast<double>(weights_[row]) : 1.0;
-        sum_ws += w * val;
+        sum_wds_ref += w * (val - s_ref);
       }
-      const double sm = sum_ws * inv_we;
+      const double dsm = sum_wds_ref / we;
       double sum_ds2 = 0.0;
       double sum_dsy = 0.0;
       for (data_size_t p = beg; p < end; ++p) {
@@ -173,13 +179,14 @@ class EraMetricBase : public Metric {
         double val = score[row];
         if (objective != nullptr) objective->ConvertOutput(&score[row], &val);
         const double w = (weights_ != nullptr) ? static_cast<double>(weights_[row]) : 1.0;
-        const double ds = val - sm;
+        const double ds = (val - s_ref) - dsm;
         sum_ds2 += w * ds * ds;
         sum_dsy += w * ds * y_hat_[static_cast<size_t>(row)];
       }
       const double sstd = std::sqrt(std::max<double>(0.0, sum_ds2 * inv_we));
-      const double r = (sstd > 1e-12) ? std::max<double>(-1.0, std::min<double>(1.0, (sum_dsy * inv_we) / sstd))
-                                      : 0.0;
+      const double r = (sstd > 0.0 && std::isfinite(sstd))
+                           ? std::max<double>(-1.0, std::min<double>(1.0, (sum_dsy * inv_we) / sstd))
+                           : 0.0;
       corrs.push_back(r);
     }
 
@@ -215,6 +222,7 @@ class EraMetricBase : public Metric {
   std::vector<data_size_t> era_rows_;
   std::vector<double> era_wsum_;
   std::vector<uint8_t> era_valid_;
+  std::vector<data_size_t> era_ref_row_;
   std::vector<double> y_hat_;
 };
 

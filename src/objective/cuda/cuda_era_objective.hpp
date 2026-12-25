@@ -40,6 +40,7 @@ class CUDAEraObjective : public CUDAObjectiveInterface<EraObjective> {
   std::vector<int32_t> era_block_offsets_;
   CUDAVector<double> cuda_y_hat_;
   CUDAVector<uint8_t> cuda_era_valid_;
+  CUDAVector<data_size_t> cuda_era_ref_row_;
   int32_t total_stats_blocks_ = 0;
 
   mutable CUDAVector<double> cuda_block_partials_;  // [total_stats_blocks_ * 2]

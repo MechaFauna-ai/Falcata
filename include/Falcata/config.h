@@ -1293,7 +1293,7 @@ struct Config {
 
   // check = >0.0
   // desc = used only in ``era_corr`` and ``era_sharpe`` applications
-  // desc = variance-smoothing floor ``eps`` in ``sqrt(var_e(score) + eps^2)`` for per-era Pearson correlation gradients
+  // desc = variance-smoothing floor ``eps`` (supported range ``[1e-12, 1e6]``) in ``sqrt(var_e(score) + eps^2)`` for per-era Pearson correlation gradients; from a zero start this also sets the output prediction scale (and gain-based thresholds such as ``min_gain_to_split`` scale with ``eps^2``)
   double era_corr_eps = 1e-2;
 
   // check = >0.0

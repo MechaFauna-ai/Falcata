@@ -34,6 +34,7 @@ class CUDAEraMetricBase : public CUDAMetricInterface<EraMetricBase> {
   CUDAVector<data_size_t> cuda_block_starts_;
   CUDAVector<data_size_t> cuda_block_ends_;
   CUDAVector<int32_t> cuda_block_era_;
+  CUDAVector<data_size_t> cuda_era_ref_row_;
   CUDAVector<double> cuda_y_hat_;
   std::vector<int32_t> era_block_offsets_;
   int32_t total_stats_blocks_ = 0;

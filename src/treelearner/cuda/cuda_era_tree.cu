@@ -351,9 +351,10 @@ __global__ void EraFindBestSplitKernel(const EraFeatureDesc* __restrict__ feat_d
         const double ergain = EraLeafGain(rg, rh, rc, parent_out, l1, l2, max_delta_step, path_smooth);
         const double egain = fmax(0.0, elgain + ergain - era_parent_gain);
         egain_norm = egain / fmax(tot_h, static_cast<double>(kEpsilon));
-        if (elout > erout + 1e-12) {
+        const double e_dir_tol = 1e-12 * fmax(fabs(elout), fabs(erout));
+        if (elout > erout + e_dir_tol) {
           edir = 1;
-        } else if (elout < erout - 1e-12) {
+        } else if (elout < erout - e_dir_tol) {
           edir = -1;
         }
       }
@@ -389,7 +390,8 @@ __global__ void EraFindBestSplitKernel(const EraFeatureDesc* __restrict__ feat_d
         secondary_score = pool_gain;
       } else {
         // Directional / Directional-Gain
-        const int pool_dir = (lout > rout + 1e-12) ? 1 : ((lout < rout - 1e-12) ? -1 : 0);
+        const double pool_dir_tol = 1e-12 * fmax(fabs(lout), fabs(rout));
+        const int pool_dir = (lout > rout + pool_dir_tol) ? 1 : ((lout < rout - pool_dir_tol) ? -1 : 0);
         if (pool_dir == 0 || pool_dir * sum_dir <= 0) {
           score_ok = false;
         } else {

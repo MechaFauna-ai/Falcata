@@ -58,6 +58,7 @@ void CUDAEraObjective::Init(const Metadata& metadata, data_size_t num_data) {
   cuda_block_era_.InitFromHostVector(block_era);
   cuda_y_hat_.InitFromHostVector(y_hat_);
   cuda_era_valid_.InitFromHostVector(era_valid_);
+  cuda_era_ref_row_.InitFromHostVector(era_ref_row_);
 
   cuda_block_partials_.Resize(static_cast<size_t>(std::max<int32_t>(1, total_stats_blocks_)) * 2);
   cuda_era_smean_.Resize(static_cast<size_t>(num_eras_));
