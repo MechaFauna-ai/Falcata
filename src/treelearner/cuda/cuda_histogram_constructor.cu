@@ -3070,8 +3070,8 @@ int CUDAHistogramConstructor::LaunchConvertFixedHistBatched(
 }
 
 void CUDAHistogramConstructor::InitNonquantFixed() {
-  nq_fixed_smem_bytes_ = 0;
-  nq_fixed_smem_set_.clear();
+  nq_max_partition_bins_ = 0;
+  nq_smem_set_.clear();
   nq_fixed_supported_ = true;
   // whether the fixed-point table fits: read by nonquant_deterministic and by nonquant_hist_cost's choice
   // (DecideNonquantHistograms, which runs after this)
@@ -3112,26 +3112,33 @@ void CUDAHistogramConstructor::InitNonquantFixed() {
   }
 }
 
-size_t CUDAHistogramConstructor::NqFixedSmem(const void* kernel) {
-  if (!nq_fixed_launch_) {
-    return 0;
-  }
-  if (nq_fixed_smem_bytes_ == 0) {
-    // the widest partition's items (gradient + hessian per bin) x 8 bytes; the compact view's partitions are
-    // subsets of the source partitions
+size_t CUDAHistogramConstructor::NqBatchedSmem(const void* kernel, const size_t elem_bytes) {
+  if (nq_max_partition_bins_ == 0) {
+    // the widest partition's bins; the compact view's partitions are subsets of the source partitions
     const std::vector<uint32_t>& offsets = cuda_row_data_->host_partition_hist_offsets();
     uint32_t max_bins = 1;
     for (size_t p = 1; p < offsets.size(); ++p) {
       max_bins = std::max(max_bins, offsets[p] - offsets[p - 1]);
     }
-    nq_fixed_smem_bytes_ = static_cast<size_t>(max_bins) * 2 * sizeof(nq_fixed_t);
+    nq_max_partition_bins_ = max_bins;
   }
-  if (std::find(nq_fixed_smem_set_.begin(), nq_fixed_smem_set_.end(), kernel) == nq_fixed_smem_set_.end()) {
-    CUDASUCCESS_OR_FATAL(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                              static_cast<int>(nq_fixed_smem_bytes_)));
-    nq_fixed_smem_set_.push_back(kernel);
+  const size_t smem_bytes =
+      ((static_cast<size_t>(nq_max_partition_bins_) * 2 * elem_bytes) + 15) & ~static_cast<size_t>(15);
+  if (smem_bytes > 48 * 1024) {
+    bool already_set = false;
+    for (const auto& entry : nq_smem_set_) {
+      if (entry.first == kernel && entry.second >= smem_bytes) {
+        already_set = true;
+        break;
+      }
+    }
+    if (!already_set) {
+      CUDASUCCESS_OR_FATAL(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                                static_cast<int>(smem_bytes)));
+      nq_smem_set_.emplace_back(kernel, smem_bytes);
+    }
   }
-  return nq_fixed_smem_bytes_;
+  return smem_bytes;
 }
 
 size_t CUDAHistogramConstructor::QuantDenseDynSmem(const void* kernel) {
