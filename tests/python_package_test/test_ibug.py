@@ -115,8 +115,9 @@ def test_ibug_cpu_cuda_exact_parity_and_reloaded_booster(affinity):
     )
     assert ibug_cpu.k == ibug_gpu.k
     np.testing.assert_allclose(ibug_cpu.best_val_nll_, ibug_gpu.best_val_nll_, rtol=1e-10, atol=1e-10)
-    # The calibration minimizes the NLL by golden section. Near the minimum the NLL is flat, so rounding in the summed
-    # affinities moves gamma and delta by about sqrt(eps), and the calibrated variance with them.
+    # The calibration minimizes the NLL by golden section. Near the minimum the NLL is flat, so rounding in the point
+    # predictions, which predict(device="cuda") sums pairwise, moves gamma and delta by about sqrt(eps), and the
+    # calibrated variance with them.
     np.testing.assert_allclose(ibug_cpu.gamma, ibug_gpu.gamma, rtol=1e-6, atol=1e-6)
     np.testing.assert_allclose(ibug_cpu.delta, ibug_gpu.delta, rtol=1e-6, atol=1e-6)
 
