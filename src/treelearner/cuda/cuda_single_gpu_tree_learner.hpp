@@ -178,6 +178,17 @@ class CUDASingleGPUTreeLearner: public SerialTreeLearner, public NCCLInfo {
     forest_row_data_source_ = source;
     multiclass_ef_source_ = nullptr;
   }
+  /*! \brief Before Init: mark learner as belonging to a multi-GPU ensemble worker thread so
+   *  Init/Train skip mutating process-global FalcataPlan / FP32 flags (resolved once on caller thread).
+   *  When shared_gpu is true (multiple worker shards sharing one physical GPU), disable CUDA graph
+   *  capture so concurrent host threads cannot collide between blocking-stream capture and stream 0. */
+  void SetMultiGPUEnsembleShard(bool enabled, bool shared_gpu = false) {
+    multigpu_ensemble_shard_ = enabled;
+    disable_device_level_graph_ = shared_gpu;
+    if (shared_gpu) {
+      device_level_graph_disabled_ = true;
+    }
+  }
   /*! \brief Size (in bytes/int8 elements) of this slot's discretizer error-feedback buffer (0 if disabled). */
   size_t DiscretizerErrorFeedbackSize() const {
     return (cuda_gradient_discretizer_ != nullptr) ? cuda_gradient_discretizer_->ef_residuals_size() : 0;
@@ -1399,6 +1410,7 @@ class CUDASingleGPUTreeLearner: public SerialTreeLearner, public NCCLInfo {
    *  level flow then. */
   bool ForestSlotShared() const { return forest_slot_ && !forest_solo_; }
   bool forest_private_column_view_ = false;
+  bool multigpu_ensemble_shard_ = false;
   // the learner whose bin matrix (CUDARowData, read-only after its Init) this slot's histogram constructor shares
   const CUDASingleGPUTreeLearner* forest_row_data_source_ = nullptr;
   std::unique_ptr<CUDAColumnData> private_column_view_;
@@ -1583,6 +1595,7 @@ class CUDASingleGPUTreeLearner: public SerialTreeLearner, public NCCLInfo {
   std::vector<std::unique_ptr<DeviceLevelGraph>> device_level_graphs_;
   std::vector<std::vector<const void*>> selective_graph_candidates_;
   bool device_level_graph_disabled_ = false;
+  bool disable_device_level_graph_ = false;
   int device_level_graph_hits_ = 0;
   int device_level_graph_misses_ = 0;
   // cuda_plan key device_level_graph_update: a cached exec refused an in-place update (a topology change)

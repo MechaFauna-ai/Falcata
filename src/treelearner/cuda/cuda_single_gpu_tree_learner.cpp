@@ -165,11 +165,12 @@ CUDASingleGPUTreeLearner::~CUDASingleGPUTreeLearner() {
 
 void CUDASingleGPUTreeLearner::Init(const Dataset* train_data, bool is_constant_hessian) {
   const bool multi_gpu_worker = (nccl_communicator_ != nullptr || fp_merge_state_ != nullptr);
+  const bool skip_global_plan = (multi_gpu_worker || multigpu_ensemble_shard_);
   // Resolve the CUDA execution plan for the training phase before any
   // component reads it (ingestion resolved the same string earlier).
-  // Under multi-GPU, NCCLGBDT::InitNCCLComponents resolves the shared plan
-  // once on the caller thread before dispatching rank workers to avoid races.
-  if (!multi_gpu_worker) {
+  // Under multi-GPU (NCCL, feature-parallel, or ensemble sharding), the
+  // caller thread resolves the shared plan once before dispatching workers.
+  if (!skip_global_plan) {
     FalcataPlan::ResolveFromConfig(*config_);
   }
   SerialTreeLearner::Init(train_data, is_constant_hessian);
@@ -220,7 +221,7 @@ void CUDASingleGPUTreeLearner::Init(const Dataset* train_data, bool is_constant_
     int sm_count = 0;
     if (FalcataTryDeviceSMCount(gpu_device_id_ < 0 ? 0 : gpu_device_id_, kSMSiteSaturationFloor, &sm_count)) {
       construct_saturation_floor_ = std::max(10, std::min(5120, static_cast<int>(160.0 * sm_count / 170.0 + 0.5)));
-      if (!multi_gpu_worker) {
+      if (!skip_global_plan) {
         FalcataPlan::Mutable().batch_construct_saturation_floor = construct_saturation_floor_;
       }
     }
@@ -229,7 +230,7 @@ void CUDASingleGPUTreeLearner::Init(const Dataset* train_data, bool is_constant_
   // math). They were only ever measured -- and only ever win -- together, so
   // one knob. Must be set before the histogram constructor / best split finder
   // below read the process-global flags.
-  if (!multi_gpu_worker) {
+  if (!skip_global_plan) {
     const bool fp32 = (config_->ResolvedCudaPrecision() == CudaPrecision::kFP32);
     FalcataFP32HistRequestedFlag() = fp32;
     FalcataFP32GainEnabledFlag() = fp32;
@@ -4184,7 +4185,7 @@ void CUDASingleGPUTreeLearner::ReleaseDeviceLevelGraphs() {
   device_tree_cat_gate_ = -1;
   device_tree_chunk_pairs_ = -1;
   device_tree_scratch_refused_ = false;
-  device_level_graph_disabled_ = false;
+  device_level_graph_disabled_ = disable_device_level_graph_;
   device_level_graph_hits_ = 0;
   device_level_graph_misses_ = 0;
   device_level_graph_update_failed_ = false;
@@ -7913,7 +7914,7 @@ Tree* CUDASingleGPUTreeLearner::Train(const score_t* gradients,
   cuda_histogram_constructor_->FollowSourceViews();
   MaybeInitColMajorFill();
   if (nccl_communicator_ == nullptr && fp_merge_state_ == nullptr &&
-      construct_saturation_floor_ > 0 &&
+      !multigpu_ensemble_shard_ && construct_saturation_floor_ > 0 &&
       FalcataPlan::Get().batch_construct_saturation_floor != construct_saturation_floor_) {
     // see Init; written only on a change (forest slots train concurrently and all hold the same value)
     FalcataPlan::Mutable().batch_construct_saturation_floor = construct_saturation_floor_;

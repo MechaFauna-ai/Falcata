@@ -13,9 +13,15 @@
 #include <Falcata/objective_function.h>
 #include <Falcata/tree.h>
 
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <condition_variable>
 #include <cstdint>
 #include <deque>
 #include <memory>
+#include <mutex>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -142,7 +148,10 @@ class CUDAEnsembleTrainer {
                       const uint8_t* fold_ids,
                       const uint8_t* base_row_mult,
                       bool shared_feature_sampling,
-                      const uint8_t* base_exempt_fold = nullptr);
+                      const uint8_t* base_exempt_fold = nullptr,
+                      bool is_multigpu_shard = false,
+                      int force_constant_hessian = -1,
+                      bool is_shared_gpu_shard = false);
   ~CUDAEnsembleTrainer();
 
   /*! \brief True only when a categorical feature exceeds the 256-bin SMEM split-finder limit
@@ -157,7 +166,190 @@ class CUDAEnsembleTrainer {
   static size_t ComputeGiantHeadroomBytes(size_t total_vram, size_t total_bins,
                                           int max_giant_leaves, bool has_hc_cat);
 
-  /*! \brief Train all K members concurrently up to num_iterations (with dynamic slot work-stealing when K > S). */
+/*! \brief Result of one global lockstep mean-across-folds early-stopping round across GPUs. */
+struct MultiGPUValidMeanStep {
+  bool is_new_best = false;
+  bool should_stop = false;
+  int global_best_iter = 0;
+};
+
+/*! \brief Distinct exception thrown when a waiting shard wakes from sibling Abort(),
+ *  so the parent dispatcher never masks the originating GPU error with an abort message. */
+class MultiGPUValidMeanBarrierAborted : public std::runtime_error {
+ public:
+  MultiGPUValidMeanBarrierAborted()
+      : std::runtime_error("MultiGPUValidMeanBarrier aborted due to sibling GPU error") {}
+};
+
+/*! \brief Reusable sense-reversing host barrier synchronizing lockstep mean-across-folds
+ *  early stopping across G GPU worker threads. Exchanges per-member validation metrics and
+ *  sums them in exact ascending original member order [0..K-1] for bit-exact parity. */
+class MultiGPUValidMeanBarrier {
+ public:
+  MultiGPUValidMeanBarrier(int num_shards, int total_members, int early_stopping_rounds,
+                           bool higher_better, double min_delta,
+                           bool has_deadline = false,
+                           std::chrono::steady_clock::time_point deadline =
+                               std::chrono::steady_clock::time_point())
+      : num_shards_(num_shards),
+        total_members_(std::max(1, total_members)),
+        es_rounds_(early_stopping_rounds),
+        higher_better_(higher_better),
+        min_delta_(min_delta),
+        has_deadline_(has_deadline),
+        deadline_(deadline),
+        best_metric_(higher_better ? -1e300 : 1e300),
+        member_metrics_(static_cast<size_t>(std::max(1, total_members)), 0.0),
+        member_has_metric_(static_cast<size_t>(std::max(1, total_members)), 0),
+        member_active_contrib_(static_cast<size_t>(std::max(1, total_members)), 0) {}
+
+  void Abort() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    aborted_ = true;
+    cv_.notify_all();
+  }
+
+  int arrived_count_for_test() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return arrived_;
+  }
+
+  /*! \brief Pre-iteration liveness & deadline consensus. Returns true when all shards should stop
+   *  (either every shard has no active members left, or any shard/shared clock reached deadline). */
+  bool PreStep(bool local_done, bool local_deadline, bool* out_any_deadline = nullptr) {
+    std::unique_lock<std::mutex> lock(mutex_);
+    if (aborted_) {
+      throw MultiGPUValidMeanBarrierAborted();
+    }
+    const bool my_sense = sense_;
+    if (arrived_ == 0) {
+      all_done_acc_ = true;
+      any_deadline_acc_ = false;
+    }
+    all_done_acc_ = all_done_acc_ && local_done;
+    any_deadline_acc_ = any_deadline_acc_ || local_deadline;
+    if (++arrived_ == num_shards_) {
+      // Recheck shared absolute deadline at the consensus point so no shard launches past budget.
+      if (has_deadline_ && std::chrono::steady_clock::now() >= deadline_) {
+        any_deadline_acc_ = true;
+      }
+      last_pre_stop_ = all_done_acc_ || any_deadline_acc_;
+      last_pre_deadline_ = any_deadline_acc_;
+      arrived_ = 0;
+      sense_ = !sense_;
+      cv_.notify_all();
+    } else {
+      cv_.wait(lock, [this, my_sense] { return aborted_ || sense_ != my_sense; });
+      if (aborted_) {
+        throw MultiGPUValidMeanBarrierAborted();
+      }
+    }
+    if (out_any_deadline != nullptr) {
+      *out_any_deadline = last_pre_deadline_;
+    }
+    return last_pre_stop_;
+  }
+
+  /*! \brief Post-iteration deterministic member-order global mean metric evaluation across G shards. */
+  MultiGPUValidMeanStep Exchange(int iter_1based,
+                                 const std::vector<int>& orig_member_ids,
+                                 const std::vector<double>& local_metrics,
+                                 const std::vector<uint8_t>& local_has_metric,
+                                 const std::vector<uint8_t>& local_active_contrib) {
+    std::unique_lock<std::mutex> lock(mutex_);
+    if (aborted_) {
+      throw MultiGPUValidMeanBarrierAborted();
+    }
+    const bool my_sense = sense_;
+    if (arrived_ == 0) {
+      std::fill(member_has_metric_.begin(), member_has_metric_.end(), static_cast<uint8_t>(0));
+      std::fill(member_active_contrib_.begin(), member_active_contrib_.end(), static_cast<uint8_t>(0));
+    }
+    const size_t n = orig_member_ids.size();
+    for (size_t j = 0; j < n; ++j) {
+      const int orig_k = orig_member_ids[j];
+      if (orig_k >= 0 && orig_k < total_members_) {
+        member_metrics_[static_cast<size_t>(orig_k)] = local_metrics[j];
+        member_has_metric_[static_cast<size_t>(orig_k)] = local_has_metric[j];
+        member_active_contrib_[static_cast<size_t>(orig_k)] = local_active_contrib[j];
+      }
+    }
+    if (++arrived_ == num_shards_) {
+      MultiGPUValidMeanStep step;
+      bool any_active_contrib = false;
+      double sum_metrics = 0.0;
+      int cnt_metrics = 0;
+      for (int k = 0; k < total_members_; ++k) {
+        if (member_active_contrib_[static_cast<size_t>(k)] != 0) {
+          any_active_contrib = true;
+        }
+        if (member_has_metric_[static_cast<size_t>(k)] != 0) {
+          sum_metrics += member_metrics_[static_cast<size_t>(k)];
+          ++cnt_metrics;
+        }
+      }
+      if (any_active_contrib && cnt_metrics > 0) {
+        const double mean_metric = sum_metrics / static_cast<double>(cnt_metrics);
+        const bool improved = std::isfinite(mean_metric) &&
+                              (best_iter_ == 0 ||
+                               (higher_better_ ? (mean_metric > best_metric_ + min_delta_)
+                                               : (mean_metric < best_metric_ - min_delta_)));
+        if (improved) {
+          best_metric_ = mean_metric;
+          best_iter_ = iter_1based;
+          no_improve_ = 0;
+          step.is_new_best = true;
+        } else {
+          ++no_improve_;
+          if (es_rounds_ > 0 && no_improve_ >= es_rounds_) {
+            step.should_stop = true;
+          }
+        }
+      }
+      step.global_best_iter = best_iter_;
+      last_step_ = step;
+      arrived_ = 0;
+      sense_ = !sense_;
+      cv_.notify_all();
+    } else {
+      cv_.wait(lock, [this, my_sense] { return aborted_ || sense_ != my_sense; });
+      if (aborted_) {
+        throw MultiGPUValidMeanBarrierAborted();
+      }
+    }
+    return last_step_;
+  }
+
+  int best_iter() const { return best_iter_; }
+
+ private:
+  const int num_shards_;
+  const int total_members_;
+  const int es_rounds_;
+  const bool higher_better_;
+  const double min_delta_;
+  const bool has_deadline_;
+  const std::chrono::steady_clock::time_point deadline_;
+  double best_metric_;
+  int best_iter_ = 0;
+  int no_improve_ = 0;
+
+  std::mutex mutex_;
+  std::condition_variable cv_;
+  int arrived_ = 0;
+  bool sense_ = false;
+  bool aborted_ = false;
+  bool all_done_acc_ = true;
+  bool any_deadline_acc_ = false;
+  bool last_pre_stop_ = false;
+  bool last_pre_deadline_ = false;
+  std::vector<double> member_metrics_;
+  std::vector<uint8_t> member_has_metric_;
+  std::vector<uint8_t> member_active_contrib_;
+  MultiGPUValidMeanStep last_step_;
+};
+
+/*! \brief Train all K members concurrently up to num_iterations (with dynamic slot work-stealing when K > S). */
   EnsembleTrainResult Train(int num_iterations,
                             int early_stopping_rounds,
                             EnsembleEarlyStoppingMode es_mode,
@@ -166,7 +358,62 @@ class CUDAEnsembleTrainer {
                             EnsembleValidMetricKind valid_metric_kind = EnsembleValidMetricKind::kL2,
                             int num_oof_groups = 1,
                             bool need_valid_metrics = true,
-                            double time_limit_sec = 0.0);
+                            double time_limit_sec = 0.0,
+                            MultiGPUValidMeanBarrier* mean_es_barrier = nullptr,
+                            int barrier_max_iters = 0,
+                            const std::vector<int>* shard_orig_member_ids = nullptr,
+                            bool has_external_deadline = false,
+                            std::chrono::steady_clock::time_point external_deadline =
+                                std::chrono::steady_clock::time_point());
+
+  /*! \brief Resolve valid GPU device IDs from num_gpu / gpu_device_id_list / default_gpu_id. */
+  static std::vector<int> ResolveGPUList(int num_gpu, const std::string& gpu_device_id_list,
+                                         int default_gpu_id, int device_count_override = -1);
+
+  /*! \brief LPT cost-balanced assignment of K members across G GPU shards. */
+  static std::vector<std::vector<int>> PlanMultiGPUShards(const std::vector<EnsembleMemberSpec>& members,
+                                                          const std::string& base_params,
+                                                          int num_iterations,
+                                                          int num_gpus);
+
+  /*! \brief Train K members across 1..G GPUs (num_gpu > 1 shards folds/members across GPUs with
+   *  bit-exact parity to single-GPU training, including lockstep kMeanAcrossFolds early stopping). */
+  static EnsembleTrainResult TrainMultiGPU(const Dataset* train_data,
+                                           const std::string& base_params,
+                                           const std::vector<EnsembleMemberSpec>& members,
+                                           const uint8_t* fold_ids,
+                                           const uint8_t* base_row_mult,
+                                           bool shared_feature_sampling,
+                                           const uint8_t* base_exempt_fold,
+                                           int num_iterations,
+                                           int early_stopping_rounds,
+                                           EnsembleEarlyStoppingMode es_mode,
+                                           bool return_oof,
+                                           bool oof_raw_score,
+                                           EnsembleValidMetricKind valid_metric_kind = EnsembleValidMetricKind::kL2,
+                                           int num_oof_groups = 1,
+                                           bool need_valid_metrics = true,
+                                           double time_limit_sec = 0.0);
+
+  /*! \brief Internal/test entry point executing multi-shard training over an explicit GPU ID list
+   *  (allows deterministic multi-shard parity testing with {0, 0} on single-GPU hardware). */
+  static EnsembleTrainResult TrainMultiGPUOnDevices(const Dataset* train_data,
+                                                    const std::string& base_params,
+                                                    const std::vector<EnsembleMemberSpec>& members,
+                                                    const uint8_t* fold_ids,
+                                                    const uint8_t* base_row_mult,
+                                                    bool shared_feature_sampling,
+                                                    const uint8_t* base_exempt_fold,
+                                                    int num_iterations,
+                                                    int early_stopping_rounds,
+                                                    EnsembleEarlyStoppingMode es_mode,
+                                                    bool return_oof,
+                                                    bool oof_raw_score,
+                                                    EnsembleValidMetricKind valid_metric_kind,
+                                                    int num_oof_groups,
+                                                    bool need_valid_metrics,
+                                                    double time_limit_sec,
+                                                    const std::vector<int>& gpu_ids);
 
  private:
   enum class ObjKind { kRegressionL2, kBinary, kMulticlass, kRanking };
@@ -296,6 +543,9 @@ class CUDAEnsembleTrainer {
   bool has_base_exempt_fold_ = false;
   bool has_dataset_weights_ = false;
   bool any_member_has_mask_ = false;
+  bool is_multigpu_shard_ = false;
+  bool is_shared_gpu_shard_ = false;
+  int force_constant_hessian_ = -1;
 
   // Ranking NDCG validation metadata (populated when obj_kind_ == ObjKind::kRanking).
   int ranking_eval_at_ = 5;

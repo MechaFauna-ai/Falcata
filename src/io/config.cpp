@@ -632,7 +632,9 @@ void Config::Set(const std::unordered_map<std::string, std::string>& params) {
       Log::Fatal("%s", missing_driver);
     }
 #endif
-    FLC_config_::current_device = lgbm_device_cuda;
+    if (FLC_config_::current_device != lgbm_device_cuda) {
+      FLC_config_::current_device = lgbm_device_cuda;
+    }
   }
   GetTreeLearnerType(params, &tree_learner);
 

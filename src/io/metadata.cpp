@@ -306,10 +306,20 @@ void Metadata::Init(const Metadata& fullset, const data_size_t* used_indices, da
   if (!fullset.query_boundaries_.empty()) {
     std::vector<data_size_t> used_query;
     data_size_t data_idx = 0;
-    for (data_size_t qid = 0; qid < fullset.num_queries_ && data_idx < num_used_indices; ++qid) {
+    const bool is_full_identity = (num_used_indices == fullset.num_data_);
+    for (data_size_t qid = 0; qid < fullset.num_queries_; ++qid) {
       data_size_t start = fullset.query_boundaries_[qid];
       data_size_t end = fullset.query_boundaries_[qid + 1];
       data_size_t len = end - start;
+      if (len == 0) {
+        if (is_full_identity && data_idx == start) {
+          used_query.push_back(qid);
+        }
+        continue;
+      }
+      if (data_idx >= num_used_indices) {
+        break;
+      }
       if (used_indices[data_idx] > start) {
         continue;
       } else if (used_indices[data_idx] == start &&

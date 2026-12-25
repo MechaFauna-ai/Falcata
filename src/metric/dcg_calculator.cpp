@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <mutex>
 #include <vector>
 
 namespace Falcata {
@@ -46,6 +47,12 @@ void DCGCalculator::DefaultLabelGain(std::vector<double>* label_gain) {
 }
 
 void DCGCalculator::Init(const std::vector<double>& input_label_gain) {
+  static std::mutex dcg_init_mutex;
+  std::lock_guard<std::mutex> lock(dcg_init_mutex);
+  if (label_gain_ == input_label_gain &&
+      discount_.size() == static_cast<size_t>(kMaxPosition)) {
+    return;
+  }
   label_gain_.resize(input_label_gain.size());
   for (size_t i = 0; i < input_label_gain.size(); ++i) {
     label_gain_[i] = static_cast<double>(input_label_gain[i]);
