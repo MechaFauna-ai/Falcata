@@ -70,6 +70,11 @@ __host__ __device__ inline uint64_t Mix(uint64_t x) {
   x *= 0x94d049bb133111ebULL;
   return x ^ (x >> 31);
 }
+// Maps a hash to [0, n). __umulhi rather than (h >> 32) * n >> 32: nvcc 13.2 and 13.5 fold that form into a 32-bit low multiply
+// when the result indexed shared memory in ForestKernel, which sends the index out of bounds.
+__device__ inline uint32_t Below(uint64_t hash, uint32_t n) {
+  return __umulhi(static_cast<uint32_t>(hash >> 32), n);
+}
 __host__ __device__ inline uint64_t Key(uint64_t seed, uint64_t a, uint64_t b) {
   return Mix(Mix(seed + 0x9e3779b97f4a7c15ULL * (a + 1)) + 0xd1342543de82ef95ULL * (b + 1));
 }
@@ -412,7 +417,7 @@ __global__ void ForestKernel(const ForestView v, const int first_target, const i
   }
   __syncthreads();
   for (int i = lane; i < n; i += 32) {
-    atomicAdd(bin_cnt + static_cast<uint32_t>((Mix(key + i) >> 32) * n >> 32), 1);
+    atomicAdd(bin_cnt + Below(Mix(key + i), n), 1);
   }
   __syncthreads();
   int m = 0;
@@ -479,7 +484,7 @@ __global__ void ForestKernel(const ForestView v, const int first_target, const i
     int left = v.f, tried = 0;
     while (left > 0 && (tried < v.tries || best_feature < 0)) {
       // as scikit-learn: constant features count as tried, but at least one feature must be able to split
-      const int pick = static_cast<int>((Mix(key ^ (0x5851f42d4c957f2dULL + (++draw))) >> 32) * left >> 32);
+      const int pick = static_cast<int>(Below(Mix(key ^ (0x5851f42d4c957f2dULL + (++draw))), left));
       __syncthreads();
       const int feature = perm[pick], last = perm[left - 1];
       __syncthreads();
