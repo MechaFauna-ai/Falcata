@@ -190,11 +190,11 @@ struct FalcataPlan {
   // GPU binning: the chunk upload runs on its own stream, overlapping the bin kernel
   bool construct_h2d_overlap = true;  // key: construct_h2d_overlap
   // page-locking of the Dataset's host bin storage on CUDA (key pin_bins):
-  //  - auto: only where CUDAColumnData copies it per column, i.e. when
-  //    num_groups x num_data <= kCUDAPerColumnMaxBytes. Above that bound only
-  //    the column-major store upload of the first train() reads the bins
-  //    (slower from pageable memory), while page-locking thousands of group
-  //    buffers costs seconds of construct time;
+  //  - auto: page-locks only when num_groups < 4 and
+  //    num_groups x num_data <= kCUDAPerColumnMaxBytes. For num_groups >= 4,
+  //    CUDAColumnData::TryInitDenseColumnBatches batches dense columns (<= 64 MiB
+  //    each, pinned staging ring from 32 MiB up), avoiding dozens-to-thousands
+  //    of per-group cudaHostAlloc calls during Dataset::Construct;
   //  - always: at every size (the behaviour before the key);
   //  - never: pageable at every size (per-column copies from pageable memory;
   //    reaches the pageable path at test scale).

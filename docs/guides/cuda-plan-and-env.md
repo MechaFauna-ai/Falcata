@@ -46,7 +46,7 @@ The **only** keys that can change the trained model are explicitly marked below:
 | --- | --- | --- | --- |
 | `view_mode` | `auto` | `auto`, `compact`, `mask` | Choose between per-tree compact column views (`compact`), a single full row-major matrix with column masks (`mask`), or automatic selection (`auto`). |
 | `view_mask_ff` | `0.85` | float `>= 0` (`> 1` = never mask) | `feature_fraction` threshold at/above which `view_mode=auto` considers switching to `mask` (modulated by `view_pair_rule`). |
-| `pin_bins` | `auto` | `auto`, `always`, `never` | Page-locking policy for host `Dataset` bin buffers on CUDA (`auto` pins only when `num_groups * num_data <= 8 GiB`). |
+| `pin_bins` | `auto` | `auto`, `always`, `never` | Page-locking policy for host `Dataset` bin buffers on CUDA (`auto` pins only when `num_groups < 4` and `num_groups * num_data <= 8 GiB`; wider datasets use pageable huge-page-aligned buffers streamed via `CUDAColumnData`'s batched staging ring). |
 | `construct_tile_rows` | `64` | even int in `[2, 384]` | Input rows per block for the shared-memory int8/uint8 GPU binning tile kernel. |
 | `construct_tile_threads` | `256` | power of 2 in `[32, 1024]` | Threads per block for the GPU binning tile kernel. |
 | `root_hist_block_rounds` | `48.0` | float `>= 0` (`< 1` = off) | Resident-block round target for `root_hist_short_blocks` in fused root histogram fills. |

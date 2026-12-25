@@ -3,9 +3,9 @@
 
 Three cuda_plan keys decide how construction from host arrays handles its buffers, and none may change a byte of the
 Dataset:
-  - pin_bins (auto|always|never): whether the group bin storage is page-locked. auto page-locks it only where
-    CUDAColumnData copies it per column (num_groups x num_data <= 8 GB), which every shape here is; never makes it
-    pageable, huge-page aligned from one transparent huge page up (the "tall" shape's 2.2 MB groups).
+  - pin_bins (auto|always|never): whether the group bin storage is page-locked. auto page-locks only when
+    num_groups < 4 (where CUDAColumnData skips batched pinned staging, e.g. the "tall" shape) and
+    num_groups x num_data <= 8 GB; for num_groups >= 4 or never, it uses pageable huge-page-aligned storage.
   - construct_staging_pool: the GPU binner's page-locked staging blocks are kept for the next construct in the process
     (best fit). The blocks a construct reuses hold the previous construct's bytes.
   - construct_h2d_overlap: the binner's chunk upload runs on its own stream.

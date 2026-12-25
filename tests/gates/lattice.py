@@ -872,16 +872,16 @@ def build_cells():
 
     # --- construction's host buffers ------------------------------------------ #
     # pin_bins, construct_staging_pool and construct_h2d_overlap only decide how construction from host arrays
-    # allocates and copies; each must build the base cell's Dataset and so train its model. The lattice's 6,400
-    # training rows are far below pin_bins:auto's bound, where the bins are page-locked as before: pin_bins:never
-    # makes them pageable (and the per-column copies read pageable memory). The cells run 30 to a worker process, so
+    # allocates and copies; each must build the base cell's Dataset and so train its model. Every lattice profile
+    # has >= 4 feature groups, where pin_bins:auto uses pageable host bins: pin_bins:always forces page-locked
+    # per-group bins so both allocation paths are exercised. The cells run 30 to a worker process, so
     # pooled staging blocks are reused across cells of other shapes. gpu_construct:off on the 4-bit profiles fills
     # the calloc'd odd-nibble buffer on the host (dense's flip above covers 8-bit bins). Profiles: dense (float64,
     # 8-bit bins), int8wide (the int8 LUT kernel, 4-bit), sampled (float64, 4-bit, a compact view).
     construct_off = "auto,pin_bins:always,construct_staging_pool:off,construct_h2d_overlap:off"
     for profile in ["dense", "int8wide", "sampled"]:
         for name, plan in [
-            ("pin_bins_never", "auto,pin_bins:never"),
+            ("pin_bins_always", "auto,pin_bins:always"),
             ("construct_staging_pool", "auto,construct_staging_pool:off"),
             ("construct_h2d_overlap", "auto,construct_h2d_overlap:off"),
             ("construct_buffers", construct_off),
