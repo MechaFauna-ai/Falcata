@@ -28,6 +28,7 @@ from .ensemble import (
     Bags,
     Ensemble,
     _stable_sigmoid,
+    _validate_fold_ids_uint8,
     _validate_time_limit_sec,
     fit_caruana_greedy,
     merge_boosters,
@@ -1703,7 +1704,8 @@ def select_ensemble_weights(
         if not np.all(np.isfinite(sw_arr)) or np.any(sw_arr < 0.0) or not (float(np.sum(sw_arr)) > 0.0):
             raise ValueError("sample_weight must be finite, non-negative, and have positive sum")
 
-    fids = np.asarray(fold_ids, dtype=np.int32).ravel() if fold_ids is not None else None
+    fids_u8: Optional[np.ndarray] = _validate_fold_ids_uint8(fold_ids, y_arr.shape[0]) if fold_ids is not None else None
+    fids_arg: Optional[np.ndarray] = fids_u8 if (fids_u8 is not None and fids_u8.size > 0) else None
     alpha_grid = (
         [float(a) for a in alphas]
         if alphas is not None
@@ -1779,22 +1781,13 @@ def select_ensemble_weights(
             pred_space = "raw"
             eval_space = 0
         use_intercept = fit_intercept and not (task == "binary" and simplex)
-        fids_u8: Optional[np.ndarray] = None
-        if fids is not None and fids.size > 0:
-            if int(fids.min()) >= 0 and int(fids.max()) <= 255:
-                fids_u8 = fids.astype(np.uint8)
-            else:
-                uniq_f, inv_f = np.unique(fids, return_inverse=True)
-                if uniq_f.size > 256:
-                    raise ValueError(f"fold_ids has {uniq_f.size} unique folds, exceeding the uint8 limit of 256")
-                fids_u8 = inv_f.astype(np.uint8)
         weights, intercept, chosen_alpha, _ = select_ensemble_weights_cv(
             X_fit,
             y_fit,
             method=method,
             eval_space=eval_space,
             alphas=alpha_grid,
-            fold_ids=fids_u8,
+            fold_ids=fids_arg,
             fit_intercept=use_intercept,
             sample_weight=sw_arr,
             max_iter=2000,
@@ -1805,22 +1798,13 @@ def select_ensemble_weights(
         if task != "binary":
             raise ValueError(f"method={method!r} is only valid for binary classification")
         pred_space = "raw"
-        fids_u8 = None
-        if fids is not None and fids.size > 0:
-            if int(fids.min()) >= 0 and int(fids.max()) <= 255:
-                fids_u8 = fids.astype(np.uint8)
-            else:
-                uniq_f, inv_f = np.unique(fids, return_inverse=True)
-                if uniq_f.size > 256:
-                    raise ValueError(f"fold_ids has {uniq_f.size} unique folds, exceeding the uint8 limit of 256")
-                fids_u8 = inv_f.astype(np.uint8)
         weights, intercept, chosen_alpha, _ = select_ensemble_weights_cv(
             X_raw,
             y_arr,
             method=method,
             eval_space=2,
             alphas=alpha_grid,
-            fold_ids=fids_u8,
+            fold_ids=fids_arg,
             fit_intercept=fit_intercept,
             sample_weight=sw_arr,
             max_iter=500,
@@ -1841,7 +1825,7 @@ def select_ensemble_weights(
             y_arr,
             task=task,
             method=method,
-            fold_ids=fids,
+            fold_ids=fids_arg,
             alphas=alphas,
             top_k=top_k,
             caruana_steps=caruana_steps,

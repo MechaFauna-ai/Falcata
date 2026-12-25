@@ -992,7 +992,7 @@ def train_fold_members(
     base_str = _param_dict_to_str(base_params)
     ov_bytes = [_c_str(_param_dict_to_str(d)) for d in member_overrides]
     ov_arr = (ctypes.c_char_p * k)(*ov_bytes)
-    fi_arr = (ctypes.c_int * k)(*[int(v) for v in member_fold_ids])
+    fi_arr = (ctypes.c_int * k)(*[_require_int_in_range(v, "member_fold_ids", -1, 255) for v in member_fold_ids])
     mi_arr = (ctypes.c_int * k)(*[int(v) for v in member_max_iterations])
     es_arr = (ctypes.c_int * k)(*[int(v) for v in member_early_stopping_rounds])
     og_arr = (ctypes.c_int * k)(*[int(v) for v in member_oof_groups])
@@ -1259,23 +1259,78 @@ def select_multiclass_ensemble_weights_cv(
     return out_w, out_cb, float(out_alpha.value), float(out_cv_loss.value)
 
 
+def _validate_fold_ids_sequence(seq: Sequence[Any], n_rows: int) -> np.ndarray:
+    if len(seq) != n_rows:
+        raise ValueError(f"fold_ids length ({len(seq)}) != rows ({n_rows})")
+    exact_ints: List[int] = []
+    for elem in seq:
+        if isinstance(elem, (bool, np.bool_)):
+            raise ValueError("fold_ids must be finite integer fold labels, not bool")
+        if isinstance(elem, (int, np.integer)):
+            exact_ints.append(int(elem))
+        elif isinstance(elem, (float, np.floating)):
+            fv = float(elem)
+            if not np.isfinite(fv) or fv != np.floor(fv):
+                raise ValueError("fold_ids must contain finite integral values")
+            max_exact = (
+                float(1 << (np.finfo(type(elem)).nmant + 1)) if isinstance(elem, np.floating) else float(1 << 53)
+            )
+            if abs(fv) >= max_exact:
+                raise ValueError(f"fold_ids floating value {fv!r} exceeds exact integer precision ({max_exact:g})")
+            exact_ints.append(int(fv))
+        else:
+            raise ValueError(f"fold_ids must contain integer fold labels, got {type(elem).__name__}")
+    if not exact_ints:
+        return np.empty(0, dtype=np.uint8)
+    if min(exact_ints) >= 0 and max(exact_ints) <= 255:
+        return np.ascontiguousarray(exact_ints, dtype=np.uint8)
+    uniq_vals = sorted(set(exact_ints))
+    if len(uniq_vals) > 256:
+        raise ValueError(f"fold_ids has {len(uniq_vals)} unique folds, exceeding uint8 limit of 256")
+    val_to_u8 = {v: idx for idx, v in enumerate(uniq_vals)}
+    return np.ascontiguousarray([val_to_u8[v] for v in exact_ints], dtype=np.uint8)
+
+
 def _validate_fold_ids_uint8(fold_ids: Any, n_rows: int) -> np.ndarray:
-    fids_raw = np.asarray(fold_ids).ravel()
+    if isinstance(fold_ids, np.ma.MaskedArray):
+        if np.ma.is_masked(fold_ids):
+            raise ValueError("fold_ids must not contain masked values")
+        fold_ids = np.asarray(fold_ids.data)
+
+    # Validate non-ndarray sequences (e.g. Python lists/tuples) element-wise before NumPy dtype
+    # promotion so mixed numeric/bool sequences cannot silently lose precision or bypass bool checks.
+    if isinstance(fold_ids, (list, tuple)):
+        return _validate_fold_ids_sequence(fold_ids, n_rows)
+
+    fids_arr = np.asarray(fold_ids)
+    if fids_arr.ndim == 2 and fids_arr.shape[1] == 1:
+        fids_raw = fids_arr[:, 0]
+    elif fids_arr.ndim == 1:
+        fids_raw = fids_arr
+    else:
+        raise ValueError(f"fold_ids must be 1-D (or shape (n, 1)), got shape {fids_arr.shape}")
     if fids_raw.size != n_rows:
         raise ValueError(f"fold_ids length ({fids_raw.size}) != rows ({n_rows})")
+    if fids_raw.dtype == np.dtype(object):
+        return _validate_fold_ids_sequence(fids_raw.tolist(), n_rows)
     if np.issubdtype(fids_raw.dtype, np.bool_):
         raise ValueError("fold_ids must be finite integer fold labels, not bool")
     if np.issubdtype(fids_raw.dtype, np.floating):
         if not np.all(np.isfinite(fids_raw)) or not np.all(fids_raw == np.floor(fids_raw)):
             raise ValueError("fold_ids must contain finite integral values")
-        fids_i64 = fids_raw.astype(np.int64)
-    elif np.issubdtype(fids_raw.dtype, np.integer):
-        fids_i64 = fids_raw.astype(np.int64, copy=False)
-    else:
+        max_exact = float(1 << (np.finfo(fids_raw.dtype).nmant + 1))
+        if fids_raw.size > 0 and np.any(np.abs(fids_raw) >= max_exact):
+            raise ValueError(
+                f"fold_ids floating values exceed exact integer precision for {fids_raw.dtype} ({max_exact:g})"
+            )
+    elif not np.issubdtype(fids_raw.dtype, np.integer):
         raise ValueError(f"fold_ids must have an integer dtype, got {fids_raw.dtype}")
-    if fids_i64.size > 0 and int(fids_i64.min()) >= 0 and int(fids_i64.max()) <= 255:
-        return np.ascontiguousarray(fids_i64, dtype=np.uint8)
-    uniq_f, inv_f = np.unique(fids_i64, return_inverse=True)
+
+    if fids_raw.size == 0:
+        return np.empty(0, dtype=np.uint8)
+    if float(fids_raw.min()) >= 0.0 and float(fids_raw.max()) <= 255.0:
+        return np.ascontiguousarray(fids_raw, dtype=np.uint8)
+    uniq_f, inv_f = np.unique(fids_raw, return_inverse=True)
     if uniq_f.size > 256:
         raise ValueError(f"fold_ids has {uniq_f.size} unique folds, exceeding uint8 limit of 256")
     return np.ascontiguousarray(inv_f, dtype=np.uint8)
@@ -1642,9 +1697,7 @@ def select_ensemble_weights_cv(
         sw_ptr = sw_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_double))
     fid_ptr: Any = None
     if fold_ids is not None:
-        fid_arr = _as_uint8_mult(fold_ids, name="fold_ids")
-        if fid_arr.shape[0] != X_arr.shape[0]:
-            raise ValueError(f"fold_ids length ({fid_arr.shape[0]}) != X rows ({X_arr.shape[0]})")
+        fid_arr = _validate_fold_ids_uint8(fold_ids, X_arr.shape[0])
         fid_ptr = fid_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8))
     alpha_arr = np.ascontiguousarray(np.asarray(list(alphas), dtype=np.float64))
     if alpha_arr.size == 0:
@@ -1739,17 +1792,8 @@ def select_and_merge_ensemble(
     fid_ptr: Any = None
     fid_arr: Optional[np.ndarray] = None
     if fold_ids is not None:
-        fids_raw = np.asarray(fold_ids).ravel()
-        if fids_raw.size != y_arr.shape[0]:
-            raise ValueError(f"fold_ids length ({fids_raw.size}) != oof_raw rows ({y_arr.shape[0]})")
-        if fids_raw.size > 0:
-            if int(fids_raw.min()) >= 0 and int(fids_raw.max()) <= 255:
-                fid_arr = np.ascontiguousarray(fids_raw, dtype=np.uint8)
-            else:
-                uniq_f, inv_f = np.unique(fids_raw, return_inverse=True)
-                if uniq_f.size > 256:
-                    raise ValueError(f"fold_ids has {uniq_f.size} unique folds, exceeding the uint8 limit of 256")
-                fid_arr = np.ascontiguousarray(inv_f, dtype=np.uint8)
+        fid_arr = _validate_fold_ids_uint8(fold_ids, y_arr.shape[0])
+        if fid_arr.size > 0:
             fid_ptr = fid_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8))
 
     alpha_ptr: Any = None
@@ -2254,11 +2298,12 @@ class Ensemble:
                 raise ValueError(f"fold_ids length ({fold_arr.shape[0]}) != num_data ({num_data})")
             n_folds = int(fold_arr.max()) + 1 if fold_arr.size > 0 else 0
             if member_fold_ids is not None:
-                resolved_member_fids = [int(f) for f in member_fold_ids]
-                if len(resolved_member_fids) != k:
-                    raise ValueError(f"member_fold_ids length ({len(resolved_member_fids)}) != number of members ({k})")
-                if any(f < 0 or f >= n_folds for f in resolved_member_fids):
-                    raise ValueError(f"member_fold_ids values must lie in [0, {n_folds - 1}]")
+                raw_member_fids = list(member_fold_ids)
+                if len(raw_member_fids) != k:
+                    raise ValueError(f"member_fold_ids length ({len(raw_member_fids)}) != number of members ({k})")
+                resolved_member_fids = [
+                    _require_int_in_range(f, "member_fold_ids", 0, n_folds - 1) for f in raw_member_fids
+                ]
             else:
                 if n_folds != k:
                     raise ValueError(f"fold_ids defines {n_folds} folds (0..{n_folds - 1}), but Bags.k={k}")
