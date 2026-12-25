@@ -284,8 +284,13 @@ def build_parser():
 def main(argv=None):
     args = build_parser().parse_args(argv)
 
+    from perf_gate import quiet_look
+
     results = {}
     t0 = time.monotonic()
+    # perf_gate.py voids these timings only for a disturbance that touches this window.
+    quiet = quiet_look()
+    started = time.time()
     for cid, dataset, params, rounds in CELLS:
         if args.only and cid not in args.only:
             continue
@@ -298,9 +303,10 @@ def main(argv=None):
             r = {"id": cid, "ok": False, "error": f"{type(e).__name__}: {e}"}
         results[cid] = r
         print(r)
+    timing = {"start": started, "end": time.time(), "quiet_at_start": quiet}
     Path(args.out).write_text(
         json.dumps(
-            {"results": results, "elapsed_sec": round(time.monotonic() - t0, 1)},
+            {"results": results, "elapsed_sec": round(time.monotonic() - t0, 1), "timing": timing},
             indent=1,
         )
     )
