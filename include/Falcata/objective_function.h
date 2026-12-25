@@ -101,6 +101,17 @@ class ObjectiveFunction {
     return BoostFromScore(class_id);
   }
 
+  /*! \brief Return true if this CUDA objective has decoupled per-target gradients and implements
+   *  LaunchSingleTargetCUDAGradient() on an arbitrary non-blocking stream. */
+  virtual bool SupportsSingleTargetCUDAGradient() const { return false; }
+
+  /*! \brief Compute gradients (and optionally hessians when write_hess is true) for a single target
+   *  plane [0..num_data) on the caller-supplied CUDA stream (zero default-stream sync). */
+  virtual void LaunchSingleTargetCUDAGradient(
+      int /*target_id*/, const double* /*target_score*/,
+      score_t* /*target_grad*/, score_t* /*target_hess*/,
+      bool /*write_hess*/, void* /*cuda_stream*/) const {}
+
   /*!
   * \brief Clear any cached constant-hessian buffer optimization so the next GetGradients
   *        call always writes fresh unscaled hessians.

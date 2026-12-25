@@ -110,6 +110,13 @@ class CUDAMultiLabelBinaryLogloss : public CUDAObjectiveInterface<MultiLabelBina
 
   ~CUDAMultiLabelBinaryLogloss() override;
 
+  bool SupportsSingleTargetCUDAGradient() const override { return true; }
+
+  void LaunchSingleTargetCUDAGradient(
+      int target_id, const double* target_score,
+      score_t* target_grad, score_t* target_hess,
+      bool write_hess, void* cuda_stream) const override;
+
   CUDAOutputTransform GetCUDAOutputTransform(double* param) const override {
     if (param != nullptr) {
       *param = sigmoid_;

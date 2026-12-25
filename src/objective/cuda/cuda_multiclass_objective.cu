@@ -694,6 +694,53 @@ void CUDAMultiLabelBinaryLogloss::LaunchGetGradientsKernel(
   }
 }
 
+template <bool USE_WEIGHTS>
+__global__ void GetSingleTargetGradientsKernel_MultiLabelBinaryLogloss(
+    const double* target_scores,
+    const label_t* target_labels,
+    const label_t* weights,
+    const data_size_t num_data,
+    const double sigmoid,
+    score_t* out_gradients,
+    score_t* out_hessians) {
+  const data_size_t row = static_cast<data_size_t>(blockIdx.x * blockDim.x + threadIdx.x);
+  if (row >= num_data) {
+    return;
+  }
+  const double sig2 = sigmoid * sigmoid;
+  const double w = USE_WEIGHTS ? static_cast<double>(weights[row]) : 1.0;
+  const double x = sigmoid * target_scores[row];
+  const double abs_x = fabs(x);
+  const double em = exp(-abs_x);
+  const double denom = 1.0 + em;
+  const double p = (x >= 0.0) ? (1.0 / denom) : (em / denom);
+  const double cur = em / (denom * denom);
+  const double g = sigmoid * (p - static_cast<double>(target_labels[row]));
+  const double h = fmax(static_cast<double>(kEpsilon), sig2 * cur);
+  out_gradients[row] = static_cast<score_t>(USE_WEIGHTS ? (g * w) : g);
+  out_hessians[row] = static_cast<score_t>(USE_WEIGHTS ? (h * w) : h);
+}
+
+void CUDAMultiLabelBinaryLogloss::LaunchSingleTargetCUDAGradient(
+    const int target_id, const double* target_score,
+    score_t* target_grad, score_t* target_hess,
+    const bool /*write_hess*/, void* cuda_stream) const {
+  if (num_data_ <= 0 || target_id < 0 || target_id >= num_target_) {
+    return;
+  }
+  constexpr int kBlockSize = 256;
+  const int num_blocks = CUDABlockCount(num_data_, kBlockSize);
+  const label_t* target_labels = cuda_labels_ + static_cast<size_t>(target_id) * static_cast<size_t>(num_data_);
+  cudaStream_t stream = static_cast<cudaStream_t>(cuda_stream);
+  if (cuda_weights_ != nullptr) {
+    GetSingleTargetGradientsKernel_MultiLabelBinaryLogloss<true><<<num_blocks, kBlockSize, 0, stream>>>(
+        target_score, target_labels, cuda_weights_, num_data_, sigmoid_, target_grad, target_hess);
+  } else {
+    GetSingleTargetGradientsKernel_MultiLabelBinaryLogloss<false><<<num_blocks, kBlockSize, 0, stream>>>(
+        target_score, target_labels, nullptr, num_data_, sigmoid_, target_grad, target_hess);
+  }
+}
+
 const double* CUDAMultiLabelBinaryLogloss::LaunchConvertOutputCUDAKernel(
     const data_size_t num_data, const double* input, double* output) const {
   if (num_data <= 0 || num_target_ <= 0) {

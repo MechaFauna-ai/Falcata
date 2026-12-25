@@ -592,11 +592,13 @@ void Booster::TrainManyIters(int num_iters,
     RequireTrainData("train");
     CheckTrainDataUnchanged();
     RebuildObjectiveIfTrainFieldsChanged();
-    for (int i = 0; i < num_iters; ++i) {
-      produced_empty = boosting_->TrainOneIter(nullptr, nullptr);
-      ++completed;
-      if (stop_on_empty_tree && produced_empty) {
-        break;
+    if (!boosting_->TryTrainManyItersDecoupled(num_iters, stop_on_empty_tree, &completed, &produced_empty)) {
+      for (int i = 0; i < num_iters; ++i) {
+        produced_empty = boosting_->TrainOneIter(nullptr, nullptr);
+        ++completed;
+        if (stop_on_empty_tree && produced_empty) {
+          break;
+        }
       }
     }
   }
@@ -813,12 +815,35 @@ void Booster::TrainManyItersWithEval(
 
     std::vector<double> cur_eval(static_cast<size_t>(num_slots));
 
-    for (int local_iter = 0; local_iter < num_iters; ++local_iter) {
-      const int step = start_step + local_iter;
+    for (int local_iter = 0; local_iter < num_iters; ) {
+      // Find the contiguous run of iterations up to and including the next evaluation point in O(1).
+      const int remaining = num_iters - local_iter;
+      const int chunk =
+          (num_slots == 0)
+              ? remaining
+              : std::min(remaining, eval_freq - ((start_step + local_iter) % eval_freq));
+      int chunk_done = 0;
+      bool chunk_empty = false;
+      bool handled = false;
+      if (chunk >= 2) {
+        try {
+          handled = boosting_->TryTrainManyItersDecoupled(
+              chunk, /*stop_on_empty_tree=*/false, &chunk_done, &chunk_empty);
+        } catch (...) {
+          completed_iters += chunk_done;
+          throw;
+        }
+      }
+      if (handled) {
+        completed_iters += chunk_done;
+        local_iter += chunk_done;
+      } else {
+        boosting_->TrainOneIter(nullptr, nullptr);
+        ++completed_iters;
+        ++local_iter;
+      }
+      const int step = start_step + local_iter - 1;
       const int global_iter = init_iteration + step;
-
-      boosting_->TrainOneIter(nullptr, nullptr);
-      ++completed_iters;
 
       const bool is_final_iter = (step == total_iters - 1);
       const bool is_eval_iter =

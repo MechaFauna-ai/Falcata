@@ -609,6 +609,49 @@ void CUDAMultiRegressionL2::LaunchGetGradientsKernel(const double* score, score_
   }
 }
 
+template <bool USE_WEIGHT, bool WRITE_HESS>
+__global__ void GetSingleTargetGradientsKernel_MultiRegressionL2(
+    const double* target_scores, const label_t* target_labels, const label_t* cuda_weights,
+    const data_size_t num_data, score_t* out_grad, score_t* out_hess) {
+  const data_size_t row = static_cast<data_size_t>(blockIdx.x * blockDim.x + threadIdx.x);
+  if (row >= num_data) {
+    return;
+  }
+  if constexpr (USE_WEIGHT) {
+    const score_t w = static_cast<score_t>(cuda_weights[row]);
+    out_grad[row] = static_cast<score_t>(target_scores[row] - target_labels[row]) * w;
+    out_hess[row] = w;
+  } else {
+    out_grad[row] = static_cast<score_t>(target_scores[row] - target_labels[row]);
+    if constexpr (WRITE_HESS) {
+      out_hess[row] = 1.0f;
+    }
+  }
+}
+
+void CUDAMultiRegressionL2::LaunchSingleTargetCUDAGradient(
+    const int target_id, const double* target_score,
+    score_t* target_grad, score_t* target_hess,
+    const bool write_hess, void* cuda_stream) const {
+  if (num_data_ <= 0 || target_id < 0 || target_id >= num_target_) {
+    return;
+  }
+  constexpr int kBlockSize = 256;
+  const int num_blocks = CUDABlockCount(num_data_, kBlockSize);
+  const label_t* target_labels = cuda_labels_ + MultiTargetElementIndex(target_id, num_data_, 0);
+  cudaStream_t stream = static_cast<cudaStream_t>(cuda_stream);
+  if (cuda_weights_ != nullptr) {
+    GetSingleTargetGradientsKernel_MultiRegressionL2<true, true><<<num_blocks, kBlockSize, 0, stream>>>(
+        target_score, target_labels, cuda_weights_, num_data_, target_grad, target_hess);
+  } else if (write_hess) {
+    GetSingleTargetGradientsKernel_MultiRegressionL2<false, true><<<num_blocks, kBlockSize, 0, stream>>>(
+        target_score, target_labels, nullptr, num_data_, target_grad, target_hess);
+  } else {
+    GetSingleTargetGradientsKernel_MultiRegressionL2<false, false><<<num_blocks, kBlockSize, 0, stream>>>(
+        target_score, target_labels, nullptr, num_data_, target_grad, target_hess);
+  }
+}
+
 
 double CUDARegressionL1loss::LaunchCalcInitScoreKernel(const int /*class_id*/) const {
   const double alpha = 0.5f;
