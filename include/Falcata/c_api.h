@@ -7126,6 +7126,42 @@ FALCATA_C_EXPORT int FLC_DecompressLosslessEncoding(const char* data,
                                                     BoosterHandle* out_booster,
                                                     double* out_decompress_time_s);
 
+/*!
+ * \brief Feature importances of many regression targets that share one feature matrix, without keeping models.
+ *
+ * Built for gene regulatory network inference (GRNBoost2: ``boosting=gbdt``, GENIE3: ``boosting=rf``), where each of
+ * thousands of genes is regressed on the same transcription factors. Splits are exact. Parameters (``key=value``):
+ * ``boosting``, ``device_type`` (cpu, cuda), ``num_iterations``, ``learning_rate``, ``max_depth`` (1 to 4, gbdt only; rf
+ * grows to purity), ``feature_fraction_bynode``, ``bagging_fraction`` (gbdt only; rf draws bootstrap samples),
+ * ``oob_early_stopping_window`` (gbdt: stop a target when the mean out-of-bag improvement of its last trees is
+ * negative; 0 disables), ``seed``, ``num_threads``, ``gpu_device_id``, ``max_concurrent_targets``.
+ *
+ * \param features       Row-major feature matrix (num_rows * num_features), finite values only
+ * \param num_rows       Number of rows
+ * \param num_features   Number of features (at most 65535)
+ * \param target_values  Targets: dense column-major (num_rows * num_targets), or the values of sparse columns
+ * \param target_indptr  Column pointers (num_targets + 1) of sparse targets, or null for dense ones
+ * \param target_indices Row indices of sparse targets, or null for dense ones
+ * \param num_targets    Number of targets
+ * \param self_feature   Per target, the feature that is the target itself and must be left out (-1: none); nullable
+ * \param parameters     Parameter string
+ * \param[out] out_importance Row-major (num_targets * num_features). Each target's gains sum to 1 (rf) or to its number
+ *                       of trees (gbdt)
+ * \param[out] out_num_trees  Trees grown per target; nullable
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_ManyTargetImportance(const float* features,
+                                              int32_t num_rows,
+                                              int32_t num_features,
+                                              const float* target_values,
+                                              const int64_t* target_indptr,
+                                              const int32_t* target_indices,
+                                              int32_t num_targets,
+                                              const int32_t* self_feature,
+                                              const char* parameters,
+                                              float* out_importance,
+                                              int32_t* out_num_trees);
+
 /*! \brief Handle of a native CPU/CUDA IsolationForest model. */
 typedef void* IsolationForestHandle;
 
