@@ -37,6 +37,14 @@ NCCLGBDT<GBDT_T>::~NCCLGBDT() {}
 
 template <typename GBDT_T>
 void NCCLGBDT<GBDT_T>::InitNCCLComponents(const Config* gbdt_config, const Dataset* train_data) {
+  if (gbdt_config->num_machines > 1 ||
+      (gbdt_config->tree_learner != std::string("serial") &&
+       gbdt_config->tree_learner != std::string("feature"))) {
+    Log::Fatal("Currently cuda version only supports training on a single machine. "
+               "Supported learners: tree_learner=serial, or tree_learner=feature with num_gpu>1 "
+               "(got tree_learner=%s, num_gpu=%d, num_machines=%d).",
+               gbdt_config->tree_learner.c_str(), gbdt_config->num_gpu, gbdt_config->num_machines);
+  }
   if (gbdt_config->trees_per_gradient > 1) {
     Log::Fatal("trees_per_gradient > 1 is not supported with num_gpu > 1");
   }
@@ -54,7 +62,7 @@ void NCCLGBDT<GBDT_T>::InitNCCLComponents(const Config* gbdt_config, const Datas
                this->objective_function_->GetName());
   }
 
-  this->tree_learner_.reset();
+  CHECK(this->tree_learner_ == nullptr);
 
   nccl_topology_.reset(new NCCLTopology(this->config_->gpu_device_id, this->config_->num_gpu,
                                         this->config_->gpu_device_id_list, train_data->num_data()));
@@ -416,6 +424,7 @@ void NCCLGBDT<GBDT_T>::TrainTreeLearnerThread(NCCLGBDTComponent* thread_data, co
   const data_size_t num_data_in_gpu = thread_data->num_data_in_gpu();
   const score_t* gradients = thread_data->gradients() + NCCLClassMajorOffset(class_id, num_data_in_gpu);
   const score_t* hessians = thread_data->hessians() + NCCLClassMajorOffset(class_id, num_data_in_gpu);
+  thread_data->tree_learner()->SetNextQuantEfSlot(class_id);
   thread_data->SetTree(thread_data->tree_learner()->Train(gradients, hessians, is_first_tree));
 }
 

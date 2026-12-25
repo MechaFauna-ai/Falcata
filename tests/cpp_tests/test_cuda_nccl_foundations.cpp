@@ -18,6 +18,7 @@
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -1107,23 +1108,51 @@ TEST(CUDANCCLFoundations, SingleRankNCCLSmokeLeafSplitsAndDiscretizerParity) {
     }
   }
 
-  // 3. Quantized CUDAGradientDiscretizer + CUDALeafSplits parity (single-GPU vs 1-rank NCCL).
+  // 3. Quantized CUDAGradientDiscretizer + CUDALeafSplits parity (single-GPU vs 1-rank NCCL),
+  //    including genuine outlier-gap robust scaling, empty-bag handling, and global-row-index Philox parity.
   {
-    Falcata::CUDAGradientDiscretizer ref_disc(16, 1, 42, false, false);
-    ref_disc.Init(kNumData, 8, 0, nullptr);
-    ref_disc.DiscretizeGradients(kNumData, grads_dev.RawDataReadOnly(), hess_dev.RawDataReadOnly());
+    // 99% bulk (~0.01) + 1% outliers (~1.0) guarantees > 1 octave magnitude gap and < 5% outlier fraction.
+    std::vector<score_t> rob_grads(kNumData, 0.0f);
+    std::vector<score_t> rob_hess(kNumData, 0.25f);
+    for (int i = 0; i < kNumData; ++i) {
+      const float sign = (i % 2 == 0) ? 1.0f : -1.0f;
+      if (i % 100 == 0) {
+        rob_grads[i] = sign * 1.0f;
+      } else {
+        rob_grads[i] = sign * (0.005f + 0.005f * static_cast<float>(i % 7) / 6.0f);
+      }
+      rob_hess[i] = 0.2f + 0.05f * static_cast<float>(i % 5);
+    }
+    CUDAVector<score_t> rob_grads_dev(kNumData);
+    CUDAVector<score_t> rob_hess_dev(kNumData);
+    CopyFromHostToCUDADevice<score_t>(rob_grads_dev.RawData(), rob_grads.data(), kNumData, __FILE__, __LINE__);
+    CopyFromHostToCUDADevice<score_t>(rob_hess_dev.RawData(), rob_hess.data(), kNumData, __FILE__, __LINE__);
 
-    Falcata::CUDAGradientDiscretizer nccl_disc(16, 1, 42, false, false);
+    Falcata::CUDAGradientDiscretizer plain_disc(64, 1, 42, false, false);
+    plain_disc.SetRobustScale(false);
+    plain_disc.Init(kNumData, 8, 0, nullptr);
+    plain_disc.DiscretizeGradients(kNumData, rob_grads_dev.RawDataReadOnly(), rob_hess_dev.RawDataReadOnly());
+
+    Falcata::CUDAGradientDiscretizer ref_disc(64, 1, 42, false, false);
+    ref_disc.SetRobustScale(true);
+    ref_disc.Init(kNumData, 8, 0, nullptr);
+    ref_disc.DiscretizeGradients(kNumData, rob_grads_dev.RawDataReadOnly(), rob_hess_dev.RawDataReadOnly());
+
+    Falcata::CUDAGradientDiscretizer nccl_disc(64, 1, 42, false, false);
     nccl_disc.SetNCCLInfo(comm, 0, 0, topology.gpu_list()[0], kNumData);
+    nccl_disc.SetRobustScale(true);
     nccl_disc.Init(kNumData, 8, 0, nullptr);
-    nccl_disc.DiscretizeGradients(kNumData, grads_dev.RawDataReadOnly(), hess_dev.RawDataReadOnly());
+    nccl_disc.DiscretizeGradients(kNumData, rob_grads_dev.RawDataReadOnly(), rob_hess_dev.RawDataReadOnly());
     ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
 
-    score_t ref_gs = 0.0f, nccl_gs = 0.0f, ref_hs = 0.0f, nccl_hs = 0.0f;
+    score_t plain_gs = 0.0f, ref_gs = 0.0f, nccl_gs = 0.0f, ref_hs = 0.0f, nccl_hs = 0.0f;
+    CopyFromCUDADeviceToHost<score_t>(&plain_gs, plain_disc.grad_scale_ptr(), 1, __FILE__, __LINE__);
     CopyFromCUDADeviceToHost<score_t>(&ref_gs, ref_disc.grad_scale_ptr(), 1, __FILE__, __LINE__);
     CopyFromCUDADeviceToHost<score_t>(&nccl_gs, nccl_disc.grad_scale_ptr(), 1, __FILE__, __LINE__);
     CopyFromCUDADeviceToHost<score_t>(&ref_hs, ref_disc.hess_scale_ptr(), 1, __FILE__, __LINE__);
     CopyFromCUDADeviceToHost<score_t>(&nccl_hs, nccl_disc.hess_scale_ptr(), 1, __FILE__, __LINE__);
+    // Confirm the fixture genuinely engaged robust re-anchoring (smaller dequant scale than global-max).
+    EXPECT_LT(ref_gs, plain_gs * 0.1f);
     EXPECT_EQ(nccl_gs, ref_gs);
     EXPECT_EQ(nccl_hs, ref_hs);
 
@@ -1132,6 +1161,52 @@ TEST(CUDANCCLFoundations, SingleRankNCCLSmokeLeafSplitsAndDiscretizerParity) {
     CopyFromCUDADeviceToHost<int8_t>(ref_q.data(), ref_disc.discretized_gradients_and_hessians(), ref_q.size(), __FILE__, __LINE__);
     CopyFromCUDADeviceToHost<int8_t>(nccl_q.data(), nccl_disc.discretized_gradients_and_hessians(), nccl_q.size(), __FILE__, __LINE__);
     EXPECT_EQ(nccl_q, ref_q);
+
+    // Empty local bag (inbag_indices != nullptr, inbag_count == 0) must NOT histogram out-of-bag rows.
+    CUDAVector<data_size_t> dummy_bag(1);
+    nccl_disc.SetBagForThisTree(dummy_bag.RawDataReadOnly(), 0);
+    nccl_disc.DiscretizeGradients(kNumData, rob_grads_dev.RawDataReadOnly(), rob_hess_dev.RawDataReadOnly());
+    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+    score_t empty_bag_gs = 0.0f;
+    CopyFromCUDADeviceToHost<score_t>(&empty_bag_gs, nccl_disc.grad_scale_ptr(), 1, __FILE__, __LINE__);
+    EXPECT_EQ(empty_bag_gs, plain_gs);
+    nccl_disc.SetBagForThisTree(nullptr, 0);
+
+    // Global-row-index Philox parity: 2 sharded discretizers with data_start_index 0 and kHalf must
+    // match a single full-dataset discretizer bit-for-bit across both fixedpoint EF dithering and stochastic rounding.
+    const data_size_t kHalf = kNumData / 2;
+    for (const bool stochastic : {false, true}) {
+      Falcata::CUDAGradientDiscretizer full_d(64, 1, 77, stochastic, false);
+      Falcata::CUDAGradientDiscretizer shard0_d(64, 1, 77, stochastic, false);
+      Falcata::CUDAGradientDiscretizer shard1_d(64, 1, 77, stochastic, false);
+      if (!stochastic) {
+        full_d.SetErrorFeedback(true, 1);
+        shard0_d.SetErrorFeedback(true, 1);
+        shard1_d.SetErrorFeedback(true, 1);
+      }
+      shard0_d.SetGlobalDataStartIndex(0);
+      shard1_d.SetGlobalDataStartIndex(kHalf);
+      full_d.Init(kNumData, 8, 0, nullptr);
+      shard0_d.Init(kHalf, 8, 0, nullptr);
+      shard1_d.Init(kNumData - kHalf, 8, 0, nullptr);
+      for (int r = 0; r < 3; ++r) {
+        full_d.DiscretizeGradients(kNumData, rob_grads_dev.RawDataReadOnly(), rob_hess_dev.RawDataReadOnly());
+        shard0_d.DiscretizeGradients(kHalf, rob_grads_dev.RawDataReadOnly(), rob_hess_dev.RawDataReadOnly());
+        shard1_d.DiscretizeGradients(kNumData - kHalf, rob_grads_dev.RawDataReadOnly() + kHalf,
+                                     rob_hess_dev.RawDataReadOnly() + kHalf);
+        ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+        std::vector<int8_t> full_out(static_cast<size_t>(kNumData) * 4, 0);
+        std::vector<int8_t> sharded_out(static_cast<size_t>(kNumData) * 4, 0);
+        CopyFromCUDADeviceToHost<int8_t>(full_out.data(), full_d.discretized_gradients_and_hessians(),
+                                         full_out.size(), __FILE__, __LINE__);
+        CopyFromCUDADeviceToHost<int8_t>(sharded_out.data(), shard0_d.discretized_gradients_and_hessians(),
+                                         static_cast<size_t>(kHalf) * 4, __FILE__, __LINE__);
+        CopyFromCUDADeviceToHost<int8_t>(sharded_out.data() + static_cast<size_t>(kHalf) * 4,
+                                         shard1_d.discretized_gradients_and_hessians(),
+                                         static_cast<size_t>(kNumData - kHalf) * 4, __FILE__, __LINE__);
+        EXPECT_EQ(sharded_out, full_out) << "stochastic=" << stochastic << " round=" << r;
+      }
+    }
 
     CUDALeafSplits ref_splits(kNumData);
     ref_splits.Init(true);
@@ -1512,6 +1587,90 @@ TEST(CUDANCCLFoundations, FeatureParallelMergeAbortAndProtocolMismatchNoHang) {
     t1.join();
     EXPECT_EQ(caught0, 1);
     EXPECT_EQ(caught1, 1);
+  }
+}
+
+TEST(CUDANCCLFoundations, ConfigDeterministicMultiGPUAutoQuantGate) {
+  auto parse = [](const std::unordered_map<std::string, std::string>& kv) {
+    Falcata::Config cfg;
+    cfg.Set(kv);
+    return cfg;
+  };
+  // Non-depth-limited multi-GPU data-parallel (max_depth=6, num_leaves=31) must NOT auto-promote to fixedpoint.
+  {
+    const auto cfg = parse({{"device_type", "cuda"}, {"num_gpu", "2"}, {"tree_learner", "data"},
+                            {"max_depth", "6"}, {"num_leaves", "31"}, {"deterministic", "true"}});
+    EXPECT_FALSE(cfg.use_quantized_grad);
+    EXPECT_EQ(cfg.quant_mode, "none");
+  }
+  // Default leaf-wise multi-GPU (max_depth=-1, num_leaves=31) must NOT auto-promote to fixedpoint.
+  {
+    const auto cfg = parse({{"device_type", "cuda"}, {"num_gpu", "2"}, {"tree_learner", "data"},
+                            {"max_depth", "-1"}, {"num_leaves", "31"}, {"deterministic", "true"}});
+    EXPECT_FALSE(cfg.use_quantized_grad);
+    EXPECT_EQ(cfg.quant_mode, "none");
+  }
+  // Depth-limited + feature_fraction_bynode < 1.0 under multi-GPU must NOT auto-promote.
+  {
+    const auto cfg = parse({{"device_type", "cuda"}, {"num_gpu", "2"}, {"tree_learner", "data"},
+                            {"max_depth", "6"}, {"num_leaves", "63"}, {"feature_fraction_bynode", "0.7"},
+                            {"deterministic", "true"}});
+    EXPECT_FALSE(cfg.use_quantized_grad);
+    EXPECT_EQ(cfg.quant_mode, "none");
+  }
+  // Depth-limited + CEGB under multi-GPU must NOT auto-promote.
+  {
+    const auto cfg = parse({{"device_type", "cuda"}, {"num_gpu", "2"}, {"tree_learner", "data"},
+                            {"max_depth", "6"}, {"num_leaves", "63"}, {"cegb_penalty_split", "1.0"},
+                            {"deterministic", "true"}});
+    EXPECT_FALSE(cfg.use_quantized_grad);
+    EXPECT_EQ(cfg.quant_mode, "none");
+  }
+  // Depth-limited + cuda_plan=auto,hybrid:off under multi-GPU must NOT auto-promote.
+  {
+    const auto cfg = parse({{"device_type", "cuda"}, {"num_gpu", "2"}, {"tree_learner", "data"},
+                            {"max_depth", "6"}, {"num_leaves", "63"}, {"cuda_plan", "auto,hybrid:off"},
+                            {"deterministic", "true"}});
+    EXPECT_FALSE(cfg.use_quantized_grad);
+    EXPECT_EQ(cfg.quant_mode, "none");
+  }
+  // Depth-limited multi-GPU (max_depth=6, num_leaves=63) STILL auto-promotes to fixedpoint!
+  {
+    const auto cfg = parse({{"device_type", "cuda"}, {"num_gpu", "2"}, {"tree_learner", "data"},
+                            {"max_depth", "6"}, {"num_leaves", "63"}, {"deterministic", "true"}});
+    EXPECT_TRUE(cfg.use_quantized_grad);
+    EXPECT_EQ(cfg.quant_mode, "fixedpoint");
+  }
+  // Quantized stumps (num_leaves=2, any max_depth) STILL auto-promote to fixedpoint!
+  {
+    const auto cfg1 = parse({{"device_type", "cuda"}, {"num_gpu", "2"}, {"tree_learner", "data"},
+                             {"max_depth", "-1"}, {"num_leaves", "2"}, {"deterministic", "true"}});
+    EXPECT_TRUE(cfg1.use_quantized_grad);
+    EXPECT_EQ(cfg1.quant_mode, "fixedpoint");
+    const auto cfg2 = parse({{"device_type", "cuda"}, {"num_gpu", "2"}, {"tree_learner", "data"},
+                             {"max_depth", "1"}, {"deterministic", "true"}});
+    EXPECT_TRUE(cfg2.use_quantized_grad);
+    EXPECT_EQ(cfg2.quant_mode, "fixedpoint");
+  }
+  // Explicit quant_mode=none stays authoritative even on depth-limited multi-GPU.
+  {
+    const auto cfg = parse({{"device_type", "cuda"}, {"num_gpu", "2"}, {"tree_learner", "data"},
+                            {"max_depth", "6"}, {"num_leaves", "63"}, {"deterministic", "true"},
+                            {"quant_mode", "none"}});
+    EXPECT_FALSE(cfg.use_quantized_grad);
+    EXPECT_EQ(cfg.quant_mode, "none");
+  }
+  // Feature-parallel multi-GPU (tree_learner=feature) keeps normal auto-quant promotion.
+  {
+    const auto cfg = parse({{"device_type", "cuda"}, {"num_gpu", "2"}, {"tree_learner", "feature"},
+                            {"max_depth", "-1"}, {"num_leaves", "31"}, {"deterministic", "true"}});
+    EXPECT_TRUE(cfg.use_quantized_grad);
+    EXPECT_EQ(cfg.quant_mode, "fixedpoint");
+  }
+  // linear_tree=true with num_gpu > 1 is rejected cleanly at config time.
+  {
+    EXPECT_THROW(parse({{"device_type", "cuda"}, {"num_gpu", "2"}, {"linear_tree", "true"}}),
+                 std::runtime_error);
   }
 }
 

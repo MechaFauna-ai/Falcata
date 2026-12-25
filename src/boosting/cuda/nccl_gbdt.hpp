@@ -38,6 +38,10 @@ class NCCLGBDT: public GBDT_T {
             const ObjectiveFunction* objective_function,
             const std::vector<const Metric*>& training_metrics) override;
 
+ protected:
+  bool DeferTreeLearnerInit() const override { return true; }
+
+ public:
   void Boosting() override;
 
   void RefitTree(const int* /*tree_leaf_prediction*/, const size_t /*nrow*/, const size_t /*ncol*/) override {

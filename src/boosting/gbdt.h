@@ -1209,6 +1209,10 @@ class GBDT : public GBDTBase {
                                         std::vector<double>* init_scores);
   #endif  // USE_CUDA
 
+  /*! \brief Subclasses (e.g. NCCLGBDT) that own per-GPU learners/buffers skip allocating the
+   *  base single-GPU tree_learner_ and gradient buffers inside GBDT::Init. */
+  virtual bool DeferTreeLearnerInit() const { return false; }
+
   /*! \brief current iteration */
   int iter_;
   /*! \brief Pointer to training data */
