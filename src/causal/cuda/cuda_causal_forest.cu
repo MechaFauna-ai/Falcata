@@ -215,9 +215,9 @@ struct DeviceSplitCandidate {
   CausalMath::BinStats right_stats;
 };
 
-// Fused Histogram Build + Prefix Scan + Split Scoring kernel across all active nodes in the B-tree batch.
-// Uses a tiled 1-D grid over 64-bit candidate indices so wide feature matrices (mtry > 65535)
-// never hit CUDA's 65535 Y-dimension grid limit. Uses 12 KB shared memory per block.
+// Fused Histogram Build + Exact 6-Lane Serial Prefix Scan + Parallel 256-Thread Split Scoring
+// kernel across all active nodes in the B-tree batch. Uses a tiled 1-D grid over 64-bit candidate
+// indices so wide feature matrices (mtry > 65535) never hit CUDA's 65535 Y-dimension grid limit.
 __global__ void BuildHistAndScoreSplitKernel(
     const uint8_t* __restrict__ binned_cols,
     int32_t nrow,
@@ -249,19 +249,23 @@ __global__ void BuildHistAndScoreSplitKernel(
   __shared__ double s_sww[256];
   __shared__ double s_swy[256];
   __shared__ double s_st[256];
+  __shared__ double s_best_gain[256];
+  __shared__ int32_t s_best_bin[256];
+  __shared__ uint8_t s_best_dl[256];
 
   const int64_t cand_idx = pair_offset + static_cast<int64_t>(blockIdx.x);
   if (cand_idx >= total_pairs) return;
   const int32_t node_slot = static_cast<int32_t>(cand_idx / static_cast<int64_t>(mtry));
   const int32_t f = sampled_feats[cand_idx];
   const int32_t n_bins = feat_bin_counts[f];
+  const int32_t tid = static_cast<int32_t>(threadIdx.x);
 
   const CausalMath::ParentSplitInfo pinfo = CausalMath::PrepareParent(
       level_parent_stats[node_slot], criterion, has_binary_arm, var_w_tol,
       min_samples_leaf, min_treatment_leaf);
 
   if (!pinfo.splittable) {
-    if (threadIdx.x == 0) {
+    if (tid == 0) {
       out_cands[cand_idx].gain = -1.0;
       out_cands[cand_idx].feat = -1;
       out_cands[cand_idx].bin = -1;
@@ -270,19 +274,19 @@ __global__ void BuildHistAndScoreSplitKernel(
     return;
   }
 
-  s_s1[threadIdx.x] = 0.0;
-  s_sw[threadIdx.x] = 0.0;
-  s_sy[threadIdx.x] = 0.0;
-  s_sww[threadIdx.x] = 0.0;
-  s_swy[threadIdx.x] = 0.0;
-  s_st[threadIdx.x] = 0.0;
+  s_s1[tid] = 0.0;
+  s_sw[tid] = 0.0;
+  s_sy[tid] = 0.0;
+  s_sww[tid] = 0.0;
+  s_swy[tid] = 0.0;
+  s_st[tid] = 0.0;
   __syncthreads();
 
   const int64_t r_begin = level_node_starts[node_slot];
   const int64_t r_end = level_node_ends[node_slot];
   const uint8_t* col_bins = binned_cols + static_cast<size_t>(f) * static_cast<size_t>(nrow);
 
-  for (int64_t idx = r_begin + static_cast<int64_t>(threadIdx.x); idx < r_end; idx += kCFBlock) {
+  for (int64_t idx = r_begin + static_cast<int64_t>(tid); idx < r_end; idx += kCFBlock) {
     const int32_t r = struct_rows[idx];
     const uint8_t b = col_bins[r];
     const double wi = (sw != nullptr) ? sw[r] : 1.0;
@@ -298,70 +302,129 @@ __global__ void BuildHistAndScoreSplitKernel(
   }
   __syncthreads();
 
-  if (threadIdx.x == 0) {
-    CausalMath::BinStats miss_st;
-    miss_st.s1 = s_s1[kCausalMissingBin];
-    miss_st.sw = s_sw[kCausalMissingBin];
-    miss_st.sy = s_sy[kCausalMissingBin];
-    miss_st.sww = s_sww[kCausalMissingBin];
-    miss_st.swy = s_swy[kCausalMissingBin];
-    miss_st.st = s_st[kCausalMissingBin];
+  // Save missing-bin stats and non-empty bin mask before scanning s_* in place.
+  CausalMath::BinStats miss_st;
+  miss_st.s1 = s_s1[kCausalMissingBin];
+  miss_st.sw = s_sw[kCausalMissingBin];
+  miss_st.sy = s_sy[kCausalMissingBin];
+  miss_st.sww = s_sww[kCausalMissingBin];
+  miss_st.swy = s_swy[kCausalMissingBin];
+  miss_st.st = s_st[kCausalMissingBin];
+  const int32_t n_splits = n_bins - 1;
+  const bool finite_bin = (tid < n_splits);
+  const bool bin_non_empty = finite_bin && (s_s1[tid] > 0.0);
+  __syncthreads();
 
-    double best_gain = -1.0;
-    int32_t best_bin = -1;
-    uint8_t best_def_left = 1u;
-    CausalMath::BinStats best_left;
-    CausalMath::BinStats best_right;
+  // Exact left-to-right serial prefix sums across the 6 histograms in parallel (6 lanes of warp 0),
+  // matching CPU serial bin-prefix accumulation order (preserving eligibility boundaries and empty-bin ties).
+  if (tid < 6) {
+    double* arr = (tid == 0) ? s_s1
+                : (tid == 1) ? s_sw
+                : (tid == 2) ? s_sy
+                : (tid == 3) ? s_sww
+                : (tid == 4) ? s_swy
+                             : s_st;
+    double acc = 0.0;
+    for (int32_t b = 0; b < n_splits; ++b) {
+      acc += arr[b];
+      arr[b] = acc;
+    }
+  }
+  __syncthreads();
 
+  double my_gain = -1.0;
+  int32_t my_bin = -1;
+  uint8_t my_dl = 1u;
+
+  if (finite_bin && (tid == 0 || bin_non_empty)) {
     CausalMath::BinStats prefix;
-    for (int32_t b = 0; b < n_bins - 1; ++b) {
-      prefix.s1 += s_s1[b];
-      prefix.sw += s_sw[b];
-      prefix.sy += s_sy[b];
-      prefix.sww += s_sww[b];
-      prefix.swy += s_swy[b];
-      prefix.st += s_st[b];
+    prefix.s1 = s_s1[tid];
+    prefix.sw = s_sw[tid];
+    prefix.sy = s_sy[tid];
+    prefix.sww = s_sww[tid];
+    prefix.swy = s_swy[tid];
+    prefix.st = s_st[tid];
 
-      const double g0 = CausalMath::ScoreSplit(
-          pinfo, prefix, criterion, has_binary_arm, var_w_tol,
+    const double g0 = CausalMath::ScoreSplit(
+        pinfo, prefix, criterion, has_binary_arm, var_w_tol,
+        min_samples_leaf, min_treatment_leaf, alpha_imbalance,
+        stabilize_splits, normalization_penalty);
+    if (g0 > my_gain) {
+      my_gain = g0;
+      my_bin = tid;
+      my_dl = 0u;
+    }
+    if (miss_st.s1 > 0.0) {
+      CausalMath::BinStats l_miss = prefix;
+      l_miss.Add(miss_st);
+      const double g1 = CausalMath::ScoreSplit(
+          pinfo, l_miss, criterion, has_binary_arm, var_w_tol,
           min_samples_leaf, min_treatment_leaf, alpha_imbalance,
           stabilize_splits, normalization_penalty);
-      if (g0 > best_gain) {
-        best_gain = g0;
-        best_bin = b;
-        best_def_left = 0u;
-        best_left = prefix;
-        best_right = pinfo.total.Sub(prefix);
-      }
-      if (miss_st.s1 > 0.0) {
-        CausalMath::BinStats l_miss = prefix;
-        l_miss.Add(miss_st);
-        const double g1 = CausalMath::ScoreSplit(
-            pinfo, l_miss, criterion, has_binary_arm, var_w_tol,
-            min_samples_leaf, min_treatment_leaf, alpha_imbalance,
-            stabilize_splits, normalization_penalty);
-        if (g1 > best_gain) {
-          best_gain = g1;
-          best_bin = b;
-          best_def_left = 1u;
-          best_left = l_miss;
-          best_right = pinfo.total.Sub(l_miss);
-        }
+      if (g1 > my_gain) {
+        my_gain = g1;
+        my_bin = tid;
+        my_dl = 1u;
       }
     }
+  } else if (tid == n_bins - 1 && miss_st.s1 > 0.0) {
     // Missing-vs-present split (all finite bins left, NaN right).
-    if (miss_st.s1 > 0.0) {
-      const CausalMath::BinStats finite_all = pinfo.total.Sub(miss_st);
-      const double gm = CausalMath::ScoreSplit(
-          pinfo, finite_all, criterion, has_binary_arm, var_w_tol,
-          min_samples_leaf, min_treatment_leaf, alpha_imbalance,
-          stabilize_splits, normalization_penalty);
-      if (gm > best_gain) {
-        best_gain = gm;
-        best_bin = n_bins - 1;
-        best_def_left = 0u;
-        best_left = finite_all;
+    const CausalMath::BinStats finite_all = pinfo.total.Sub(miss_st);
+    const double gm = CausalMath::ScoreSplit(
+        pinfo, finite_all, criterion, has_binary_arm, var_w_tol,
+        min_samples_leaf, min_treatment_leaf, alpha_imbalance,
+        stabilize_splits, normalization_penalty);
+    if (gm > my_gain) {
+      my_gain = gm;
+      my_bin = n_bins - 1;
+      my_dl = 0u;
+    }
+  }
+
+  s_best_gain[tid] = my_gain;
+  s_best_bin[tid] = my_bin;
+  s_best_dl[tid] = my_dl;
+  __syncthreads();
+
+  // Exact tie-breaking tree reduction: higher gain wins; on tie, smaller bin wins (matching serial loop).
+  for (int off = kCFBlock >> 1; off > 0; off >>= 1) {
+    if (tid < off) {
+      const double og = s_best_gain[tid + off];
+      const int32_t ob = s_best_bin[tid + off];
+      const uint8_t odl = s_best_dl[tid + off];
+      const double cg = s_best_gain[tid];
+      const int32_t cb = s_best_bin[tid];
+      const uint8_t cdl = s_best_dl[tid];
+      if (og > cg || (og == cg && ob >= 0 && (cb < 0 || ob < cb || (ob == cb && odl < cdl)))) {
+        s_best_gain[tid] = og;
+        s_best_bin[tid] = ob;
+        s_best_dl[tid] = odl;
+      }
+    }
+    __syncthreads();
+  }
+
+  if (tid == 0) {
+    const double best_gain = s_best_gain[0];
+    const int32_t best_bin = s_best_bin[0];
+    const uint8_t best_def_left = s_best_dl[0];
+    CausalMath::BinStats best_left;
+    CausalMath::BinStats best_right;
+    if (best_gain > 0.0 && best_bin >= 0) {
+      if (best_bin == n_bins - 1) {
+        best_left = pinfo.total.Sub(miss_st);
         best_right = miss_st;
+      } else {
+        best_left.s1 = s_s1[best_bin];
+        best_left.sw = s_sw[best_bin];
+        best_left.sy = s_sy[best_bin];
+        best_left.sww = s_sww[best_bin];
+        best_left.swy = s_swy[best_bin];
+        best_left.st = s_st[best_bin];
+        if (best_def_left != 0u && miss_st.s1 > 0.0) {
+          best_left.Add(miss_st);
+        }
+        best_right = pinfo.total.Sub(best_left);
       }
     }
 
@@ -433,6 +496,9 @@ __global__ void PartitionNodeRowsKernel(
   }
   __syncthreads();
 
+  const int lane = static_cast<int>(threadIdx.x & 31u);
+  const uint32_t lane_mask = (lane == 0) ? 0u : ((1u << lane) - 1u);
+
   for (int64_t base = r_begin; base < r_end; base += kCFBlock) {
     if (threadIdx.x == 0) {
       s_tile_l = 0;
@@ -441,15 +507,30 @@ __global__ void PartitionNodeRowsKernel(
     __syncthreads();
 
     const int64_t idx = base + static_cast<int64_t>(threadIdx.x);
+    const bool valid = (idx < r_end);
     int32_t row = -1;
     bool go_left = false;
-    int32_t slot = 0;
-    if (idx < r_end) {
+    if (valid) {
       row = struct_rows_in[idx];
       const uint8_t b = col_bins[row];
       go_left = (b == kCausalMissingBin) ? (def_l != 0u) : (static_cast<int32_t>(b) <= sbin);
-      slot = go_left ? atomicAdd(&s_tile_l, 1) : atomicAdd(&s_tile_r, 1);
     }
+    // Warp-aggregated ballot reduces SMEM atomics by 16x vs per-thread atomicAdd.
+    const uint32_t l_mask = __ballot_sync(0xFFFFFFFFu, valid && go_left);
+    const uint32_t r_mask = __ballot_sync(0xFFFFFFFFu, valid && !go_left);
+    int32_t warp_base_l = 0;
+    int32_t warp_base_r = 0;
+    if (lane == 0) {
+      const int32_t nl = __popc(l_mask);
+      const int32_t nr = __popc(r_mask);
+      if (nl > 0) warp_base_l = atomicAdd(&s_tile_l, nl);
+      if (nr > 0) warp_base_r = atomicAdd(&s_tile_r, nr);
+    }
+    warp_base_l = __shfl_sync(0xFFFFFFFFu, warp_base_l, 0);
+    warp_base_r = __shfl_sync(0xFFFFFFFFu, warp_base_r, 0);
+    const int32_t slot = go_left
+                             ? (warp_base_l + __popc(l_mask & lane_mask))
+                             : (warp_base_r + __popc(r_mask & lane_mask));
     __syncthreads();
 
     if (threadIdx.x == 0) {
@@ -460,7 +541,7 @@ __global__ void PartitionNodeRowsKernel(
     }
     __syncthreads();
 
-    if (idx < r_end) {
+    if (valid) {
       if (go_left) {
         struct_rows_out[r_begin + s_base_l + static_cast<int64_t>(slot)] = row;
       } else {
@@ -889,23 +970,49 @@ void FitCausalForestCUDA(const CausalBinnedData& binned,
     CopyFromHostToCUDADevice<uint8_t>(d_arm.RawData(), treatment_arm, static_cast<size_t>(nrow), __FILE__, __LINE__);
   }
 
-  // Lockstep multi-tree batch size B: bounds total per-batch workspace (row buffers + candidate
-  // buffers + tree node buffers) to ~192 MB while saturating GPU SMs.
+  // Lockstep multi-tree batch size B: account for ALL allocated per-tree buffers and scale
+  // multi-tree batches with free VRAM (target min(1 GiB, free_vram / 4), capped at free_vram / 2
+  // for multi-tree batches, minimum 1 tree, <= 128 trees).
   const int32_t mtry = std::max<int32_t>(
       1, std::min<int32_t>(ncol, static_cast<int32_t>(std::lround(cfg.colsample_fraction * ncol))));
-  const int64_t max_nodes_per_tree_i64 = 2LL * static_cast<int64_t>(cfg.max_leaves) + 1LL;
+  const int64_t max_leaves_reachable = std::max<int64_t>(
+      1LL, std::min<int64_t>(static_cast<int64_t>(cfg.max_leaves), static_cast<int64_t>(nrow)));
+  const int64_t depth_cap_i64 =
+      (cfg.max_depth >= 30) ? max_leaves_reachable
+                            : (1LL << std::max<int32_t>(0, cfg.max_depth - 1));
+  const int32_t max_active_per_tree = static_cast<int32_t>(
+      std::max<int64_t>(1LL, std::min<int64_t>(max_leaves_reachable, depth_cap_i64)));
+  const int64_t max_nodes_per_tree_i64 = 2LL * max_leaves_reachable + 1LL;
   const size_t bytes_per_tree_rows =
       static_cast<size_t>(nrow) * sizeof(int32_t) * (cfg.honest != 0 ? 3u : 2u);
   const size_t bytes_per_tree_cands =
-      static_cast<size_t>(cfg.max_leaves) * static_cast<size_t>(mtry) *
+      static_cast<size_t>(max_active_per_tree) * static_cast<size_t>(mtry) *
       (sizeof(DeviceSplitCandidate) + sizeof(int32_t));
+  const size_t bytes_per_tree_level =
+      static_cast<size_t>(max_active_per_tree) *
+      (5u * sizeof(int64_t) + 2u * sizeof(int32_t) + sizeof(uint8_t) +
+       sizeof(CausalMath::BinStats) + sizeof(DeviceSplitCandidate));
   const size_t bytes_per_tree_nodes =
-      static_cast<size_t>(max_nodes_per_tree_i64) * (4u * sizeof(int32_t) + sizeof(uint8_t) + sizeof(CausalMath::BinStats));
-  const size_t bytes_per_tree = std::max<size_t>(1u, bytes_per_tree_rows + bytes_per_tree_cands + bytes_per_tree_nodes);
+      (cfg.honest != 0)
+          ? (static_cast<size_t>(max_nodes_per_tree_i64) *
+             (4u * sizeof(int32_t) + sizeof(uint8_t) + sizeof(CausalMath::BinStats)))
+          : 0u;
+  const size_t bytes_per_tree_misc =
+      3u * sizeof(int32_t) + sizeof(CausalMath::BinStats);
+  const size_t bytes_per_tree = std::max<size_t>(
+      1u, bytes_per_tree_rows + bytes_per_tree_cands + bytes_per_tree_level +
+              bytes_per_tree_nodes + bytes_per_tree_misc);
+  size_t free_vram = 0, total_vram = 0;
+  CUDASUCCESS_OR_FATAL(cudaMemGetInfo(&free_vram, &total_vram));
+  const size_t safe_vram_cap = free_vram / 2;
+  const size_t target_budget = std::min<size_t>(size_t(1) << 30, free_vram / 4);
+  const size_t batch_mem_budget = std::min<size_t>(
+      safe_vram_cap, std::max<size_t>(target_budget, std::min<size_t>(size_t(192) << 20, safe_vram_cap)));
   const int32_t max_batch_by_mem =
-      std::max<int32_t>(1, static_cast<int32_t>((size_t(192) << 20) / bytes_per_tree));
-  const int32_t B_cap = std::min<int32_t>(cfg.num_trees, std::min<int32_t>(64, max_batch_by_mem));
-  const size_t max_level_nodes_total = static_cast<size_t>(B_cap) * static_cast<size_t>(cfg.max_leaves);
+      std::max<int32_t>(1, static_cast<int32_t>(batch_mem_budget / bytes_per_tree));
+  const int32_t B_cap = std::min<int32_t>(cfg.num_trees, std::min<int32_t>(128, max_batch_by_mem));
+  const size_t max_level_nodes_total =
+      static_cast<size_t>(B_cap) * static_cast<size_t>(max_active_per_tree);
 
   CUDAVector<int32_t> d_struct_a(static_cast<size_t>(B_cap) * static_cast<size_t>(nrow));
   CUDAVector<int32_t> d_struct_b(static_cast<size_t>(B_cap) * static_cast<size_t>(nrow));
@@ -927,8 +1034,11 @@ void FitCausalForestCUDA(const CausalBinnedData& binned,
   CUDAVector<uint8_t> d_split_def_lefts(max_level_nodes_total);
   CUDAVector<int64_t> d_split_mids(max_level_nodes_total);
 
-  const size_t max_batch_nodes = static_cast<size_t>(B_cap) * static_cast<size_t>(max_nodes_per_tree_i64);
-  CUDAVector<int32_t> d_batch_node_offsets(static_cast<size_t>(B_cap) + 1u);
+  const size_t max_batch_nodes =
+      (cfg.honest != 0)
+          ? (static_cast<size_t>(B_cap) * static_cast<size_t>(max_nodes_per_tree_i64))
+          : 1u;
+  CUDAVector<int32_t> d_batch_node_offsets((cfg.honest != 0) ? (static_cast<size_t>(B_cap) + 1u) : 1u);
   CUDAVector<int32_t> d_batch_feat(max_batch_nodes);
   CUDAVector<int32_t> d_batch_left(max_batch_nodes);
   CUDAVector<int32_t> d_batch_right(max_batch_nodes);
@@ -975,8 +1085,10 @@ void FitCausalForestCUDA(const CausalBinnedData& binned,
 
   const int blocks_n = CUDABlockCount(static_cast<int64_t>(nrow), kCFBlock);
 
-  for (int32_t t_beg = 0; t_beg < cfg.num_trees; t_beg += B_cap) {
-    const int32_t B = std::min<int32_t>(B_cap, cfg.num_trees - t_beg);
+  for (int64_t t_beg64 = 0; t_beg64 < static_cast<int64_t>(cfg.num_trees); t_beg64 += B_cap) {
+    const int32_t t_beg = static_cast<int32_t>(t_beg64);
+    const int32_t B = static_cast<int32_t>(
+        std::min<int64_t>(static_cast<int64_t>(B_cap), static_cast<int64_t>(cfg.num_trees) - t_beg64));
 
     // 1. Batched subsample + honest split for all B trees in one kernel launch.
     CUDASUCCESS_OR_FATAL(cudaMemset(d_counts.RawData(), 0, static_cast<size_t>(B) * 2u * sizeof(int32_t)));
