@@ -30,7 +30,7 @@
 // fatal error if one is ever reached at runtime.
 typedef void* ncclComm_t;
 enum ncclResult_t { ncclSuccess = 0, ncclNoNCCLSupport = 1 };
-enum ncclDataType_t { ncclFloat32, ncclFloat64, ncclInt32, ncclInt64 };
+enum ncclDataType_t { ncclFloat32, ncclFloat64, ncclInt32, ncclInt64, ncclUint8 };
 enum ncclRedOp_t { ncclSum, ncclMin, ncclMax };
 inline const char* ncclGetErrorString(ncclResult_t) {
   return "NCCL support was not compiled in; rebuild with -DUSE_NCCL=ON to use multi-GPU training";
@@ -38,7 +38,17 @@ inline const char* ncclGetErrorString(ncclResult_t) {
 inline ncclResult_t ncclGroupStart() { return ncclNoNCCLSupport; }
 inline ncclResult_t ncclGroupEnd() { return ncclNoNCCLSupport; }
 inline ncclResult_t ncclCommAbort(ncclComm_t) { return ncclNoNCCLSupport; }
+inline ncclResult_t ncclCommCount(ncclComm_t, int* count) {
+  if (count != nullptr) *count = 1;
+  return ncclNoNCCLSupport;
+}
 inline ncclResult_t ncclAllReduce(const void*, void*, size_t, ncclDataType_t, ncclRedOp_t, ncclComm_t, cudaStream_t) {
+  return ncclNoNCCLSupport;
+}
+inline ncclResult_t ncclReduceScatter(const void*, void*, size_t, ncclDataType_t, ncclRedOp_t, ncclComm_t, cudaStream_t) {
+  return ncclNoNCCLSupport;
+}
+inline ncclResult_t ncclAllGather(const void*, void*, size_t, ncclDataType_t, ncclComm_t, cudaStream_t) {
   return ncclNoNCCLSupport;
 }
 #endif  // USE_NCCL
@@ -537,6 +547,28 @@ void NCCLGroupEnd();
 template <typename T>
 void NCCLAllReduce(const T* send_buffer, T* recv_buffer, size_t count, ncclDataType_t datatype, ncclRedOp_t op, ncclComm_t comm, cudaStream_t stream) {
   NCCLCHECK(ncclAllReduce(reinterpret_cast<const void*>(send_buffer), reinterpret_cast<void*>(recv_buffer), count, datatype, op, comm, stream));
+}
+
+template <typename T>
+void NCCLReduceScatter(const T* send_buffer, T* recv_buffer, size_t recv_count, ncclDataType_t datatype, ncclRedOp_t op, ncclComm_t comm, cudaStream_t stream) {
+  NCCLCHECK(ncclReduceScatter(reinterpret_cast<const void*>(send_buffer), reinterpret_cast<void*>(recv_buffer), recv_count, datatype, op, comm, stream));
+}
+
+template <typename T>
+void NCCLAllGather(const T* send_buffer, T* recv_buffer, size_t send_count, ncclDataType_t datatype, ncclComm_t comm, cudaStream_t stream) {
+  NCCLCHECK(ncclAllGather(reinterpret_cast<const void*>(send_buffer), reinterpret_cast<void*>(recv_buffer), send_count, datatype, comm, stream));
+}
+
+inline int NCCLCommCount(ncclComm_t comm) {
+  int count = 1;
+#if defined(USE_NCCL)
+  if (comm != nullptr) {
+    NCCLCHECK(ncclCommCount(comm, &count));
+  }
+#else
+  (void)comm;
+#endif
+  return count;
 }
 
 template <typename T>

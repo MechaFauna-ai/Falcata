@@ -57,8 +57,32 @@ void WholeMapOnlyFaultCheckpoint(CUDASingleGPUTreeLearner* learner, WholeMapOnly
 CUDASingleGPUTreeLearner::CUDASingleGPUTreeLearner(const Config* config, const bool boosting_on_cuda): SerialTreeLearner(config), boosting_on_cuda_(boosting_on_cuda) {}
 
 CUDASingleGPUTreeLearner::~CUDASingleGPUTreeLearner() {
+  if (nccl_communicator_ != nullptr && nccl_trees_trained_ > 0 && nccl_gpu_rank_ == 0 &&
+      (FalcataDebug().diag || std::getenv("FALCATA_NCCL_STATS") != nullptr)) {
+    const uint64_t total_bytes = nccl_hist_bytes_sent_ + nccl_split_bytes_sent_ + nccl_meta_bytes_sent_;
+    const double ring_factor = (nccl_num_ranks_ > 1)
+        ? (static_cast<double>(nccl_num_ranks_ - 1) / static_cast<double>(nccl_num_ranks_))
+        : 0.0;
+    const double wire_bytes = ring_factor * (2.0 * static_cast<double>(nccl_allreduce_bytes_) +
+                                             static_cast<double>(nccl_rs_ag_bytes_));
+    fprintf(stderr,
+            "[nccl-traffic] ranks=%d trees=%" PRIu64 " collectives=%" PRIu64
+            " hist_bytes=%" PRIu64 " split_bytes=%" PRIu64 " meta_bytes=%" PRIu64
+            " payload_MB=%.3f wire_MB=%.3f wire_KB_per_tree=%.2f\n",
+            nccl_num_ranks_, nccl_trees_trained_, nccl_collectives_count_,
+            nccl_hist_bytes_sent_, nccl_split_bytes_sent_, nccl_meta_bytes_sent_,
+            static_cast<double>(total_bytes) / (1024.0 * 1024.0),
+            wire_bytes / (1024.0 * 1024.0),
+            wire_bytes / (1024.0 * static_cast<double>(nccl_trees_trained_)));
+  }
   if (nccl_reduce_done_event_ != nullptr) {
     (void)cudaEventDestroy(nccl_reduce_done_event_);
+  }
+  if (nccl_caller_ready_event_ != nullptr) {
+    (void)cudaEventDestroy(nccl_caller_ready_event_);
+  }
+  if (nccl_splits_done_event_ != nullptr) {
+    (void)cudaEventDestroy(nccl_splits_done_event_);
   }
   if (nccl_stream_ != nullptr) {
     (void)cudaStreamDestroy(nccl_stream_);
@@ -229,7 +253,15 @@ void CUDASingleGPUTreeLearner::Init(const Dataset* train_data, bool is_constant_
       cuda_histogram_constructor_->ShareViews(forest_row_data_source_->cuda_histogram_constructor_.get());
     }
   }
+  cuda_histogram_constructor_->SetNCCLActive(nccl_communicator_ != nullptr);
   cuda_histogram_constructor_->Init(train_data_, share_state_.get());
+  if (nccl_communicator_ != nullptr && train_data_->num_features() > 0) {
+    std::vector<int> inner_to_real(static_cast<size_t>(train_data_->num_features()));
+    for (int f = 0; f < train_data_->num_features(); ++f) {
+      inner_to_real[static_cast<size_t>(f)] = train_data_->RealFeatureIndex(f);
+    }
+    cuda_nccl_inner_to_real_feature_.InitFromHostVector(inner_to_real);
+  }
   // cuda_plan key forest_count_hist: a forest slot shares the booster learner's codes (same gradient arrays)
   count_hist_cache_ = forest_row_data_source_ != nullptr && forest_row_data_source_->count_hist_cache_ != nullptr ?
     forest_row_data_source_->count_hist_cache_ : std::make_shared<CUDACountHistCache>();
@@ -529,22 +561,29 @@ void CUDASingleGPUTreeLearner::SyncHistFP32() {
     const char* nccl_fp32_env = std::getenv("FALCATA_NCCL_FP32_HIST");
     const bool allow_nccl_fp32 =
         nccl_fp32_env != nullptr && nccl_fp32_env[0] == '1' && nccl_fp32_env[1] == '\0';
-    int32_t local_fp32 = (allow_nccl_fp32 && cuda_histogram_constructor_->hist_fp32()) ? 1 : 0;
-    int32_t global_fp32 = local_fp32;
-    if (cuda_nccl_scalar_i32_buf_.Size() < 1) {
-      cuda_nccl_scalar_i32_buf_.Resize(1);
+    int32_t local_flags[2] = {
+        (allow_nccl_fp32 && cuda_histogram_constructor_->hist_fp32()) ? 1 : 0,
+        cuda_histogram_constructor_->NonquantClassicFallback() ? 0 : 1,
+    };
+    int32_t global_flags[2] = {local_flags[0], local_flags[1]};
+    if (cuda_nccl_scalar_i32_buf_.Size() < 2) {
+      cuda_nccl_scalar_i32_buf_.Resize(2);
     }
     CopyFromHostToCUDADeviceAsync<int32_t>(
-        cuda_nccl_scalar_i32_buf_.RawData(), &local_fp32, 1, nccl_stream_, __FILE__, __LINE__);
+        cuda_nccl_scalar_i32_buf_.RawData(), local_flags, 2, nccl_stream_, __FILE__, __LINE__);
     NCCLAllReduce<int32_t>(
         cuda_nccl_scalar_i32_buf_.RawDataReadOnly(),
         cuda_nccl_scalar_i32_buf_.RawData(),
-        1, ncclInt32, ncclMin, nccl_communicator_, nccl_stream_);
+        2, ncclInt32, ncclMin, nccl_communicator_, nccl_stream_);
+    RecordNCCLTraffic(&nccl_meta_bytes_sent_, 2 * sizeof(int32_t), /*is_allreduce=*/true);
     CopyFromCUDADeviceToHostAsync<int32_t>(
-        &global_fp32, cuda_nccl_scalar_i32_buf_.RawDataReadOnly(), 1, nccl_stream_, __FILE__, __LINE__);
+        global_flags, cuda_nccl_scalar_i32_buf_.RawDataReadOnly(), 2, nccl_stream_, __FILE__, __LINE__);
     SynchronizeCUDAStream(nccl_stream_, __FILE__, __LINE__);
-    if (global_fp32 == 0 && cuda_histogram_constructor_->hist_fp32()) {
+    if (global_flags[0] == 0 && cuda_histogram_constructor_->hist_fp32()) {
       cuda_histogram_constructor_->DisableHistFP32();
+    }
+    if (global_flags[1] == 0) {
+      cuda_histogram_constructor_->ForceNonquantClassicFallback();
     }
   }
   cuda_best_split_finder_->SetHistFP32(cuda_histogram_constructor_->hist_fp32());
@@ -887,9 +926,16 @@ void CUDASingleGPUTreeLearner::BeforeTrain() {
     const bool bagged_code_view = FalcataPlan::Get().bagged_code_view && cuda_data_partition_->use_bagging();
     const bool allow_code5 = !BuildsOneByteSplitView();
     const std::vector<int8_t>& bytree_mask = col_sampler_.is_feature_used_bytree();
+    nccl_rs_active_this_tree_ = false;
+    if (nccl_communicator_ != nullptr) {
+      PrepareNCCLReduceScatterPlan(bytree_mask);
+    }
+    const std::vector<int8_t>& finder_mask =
+        nccl_rs_active_this_tree_ ? nccl_rs_finder_mask_ : bytree_mask;
     const bool use_prefill_meta = prefill_meta_ready_ && !multiclass_stream_active_ &&
       FalcataPlan::Get().compact_prefill_dt && AsyncTreeStart() &&
       !cuda_histogram_constructor_->view_mask_regime() &&
+      nccl_communicator_ == nullptr &&
       prefill_meta_bitmap_ == bytree_mask;
     prefill_meta_ready_ = false;
     if (use_prefill_meta) {
@@ -912,7 +958,7 @@ void CUDASingleGPUTreeLearner::BeforeTrain() {
       TreeStartMetaBatchScope meta_batch_scope(
         FalcataPlan::Get().tree_meta_batch && AsyncTreeStart() && nccl_communicator_ == nullptr ?
           &tree_meta_batch_ : nullptr);
-      cuda_best_split_finder_->BeforeTrain(bytree_mask);
+      cuda_best_split_finder_->BeforeTrain(finder_mask);
       cuda_histogram_constructor_->SetFeatureUsedBytree(bytree_mask);
       cuda_histogram_constructor_->RequestFusedRootHist(
         fused_root_shape && (root_is_every_row || bagged_code_view),
@@ -926,10 +972,11 @@ void CUDASingleGPUTreeLearner::BeforeTrain() {
     }
   }
   if (nccl_communicator_ != nullptr) {
-    // this tree's feature sample decides which histogram bins the all-reduce
-    // has to carry; everything else is dead storage no kernel of this tree
-    // reads (see BuildNCCLReduceBinIndex)
+    // Always refresh the compacted AllReduce bin index on every NCCL tree (even when
+    // ReduceScatter is active for levels) so any non-quantized leaf-wise tail never reads
+    // a stale bin index from a previous tree.
     BuildNCCLReduceBinIndex();
+    ++nccl_trees_trained_;
   }
   // Build per-tree compact column data for the partition kernels.
   BuildCompactColumnView();
@@ -1888,11 +1935,11 @@ bool CUDASingleGPUTreeLearner::UseOneSyncPrefix() const {
 
 bool CUDASingleGPUTreeLearner::NonquantDeviceTreeShape() const {
   // depth-limited non-quantized complete device tree (the device select applies a binding final level's top-K in the
-  // host arbitration order): single GPU, scalar leaves, no debug hooks, not a forest slot; categorical features and
+  // host arbitration order): scalar leaves, no debug hooks, not a forest slot; categorical features and
   // keyed per-node masks are gated in DeviceLevelsToRun / PlanDeviceTreeChunks, as for quantized complete trees, and
   // any depth supported by DeviceTreeRequested() uses global bitonic select past depth 12 and pair chunking under
-  // tight VRAM.
-  if (config_->use_quantized_grad || nccl_communicator_ != nullptr || fp_merge_state_ != nullptr ||
+  // tight VRAM. Supported on both single GPU and NCCL data-parallel multi-GPU.
+  if (config_->use_quantized_grad || fp_merge_state_ != nullptr ||
       vec_num_targets_ > 1 || ForestSlotShared() || forest_slot_ ||
       FalcataDebug().debug || FalcataDebug().dump) {
     return false;
@@ -1909,7 +1956,11 @@ bool CUDASingleGPUTreeLearner::NonquantDeviceTreeShape() const {
 
 bool CUDASingleGPUTreeLearner::NonquantDeviceTreeUsable() const {
 #ifdef FALCATA_HYBRID_GRAPH_SUPPORTED
-  return NonquantDeviceTreeShape() && UseOneSyncPrefix() && DeviceTreeRequested() && !device_levels_disabled_ &&
+  const bool batched_ok = UseOneSyncPrefix() ||
+      (nccl_communicator_ != nullptr &&
+       cuda_histogram_constructor_->SupportsBatchedLevel() &&
+       cuda_best_split_finder_->SupportsBatchedLevel());
+  return NonquantDeviceTreeShape() && batched_ok && DeviceTreeRequested() && !device_levels_disabled_ &&
     !device_tree_scratch_refused_ &&
     cuda_best_split_finder_->num_used_tasks() > 0;
 #else
@@ -2096,6 +2147,13 @@ void CUDASingleGPUTreeLearner::EnqueuePairBestSplitSearch(const CUDATree* tree,
       larger_leaf_constraint_min, larger_leaf_constraint_max,
       synchronize,
       smaller_monotone_penalty_factor, larger_monotone_penalty_factor);
+  }
+  if (nccl_rs_active_this_tree_) {
+    NCCLAllGatherPairBestSplitsDevice(smaller_leaf_index, larger_leaf_index,
+                                      cuda_best_split_finder_->find_stream());
+    if (synchronize) {
+      SynchronizeCUDAStream(cuda_best_split_finder_->find_stream(), __FILE__, __LINE__);
+    }
   }
   global_timer.Stop("CUDASingleGPUTreeLearner::FindBestSplitsForLeaf");
   cuda_histogram_constructor_->SetActivePipeline(0);
@@ -2893,6 +2951,11 @@ void CUDASingleGPUTreeLearner::EnqueueLevelBestSplitSearch(const CUDATree* tree,
     config_->use_quantized_grad ? cuda_gradient_discretizer_->grad_scale_ptr() : nullptr,
     config_->use_quantized_grad ? cuda_gradient_discretizer_->hess_scale_ptr() : nullptr,
     /*gate_on_desc_counts=*/nccl_communicator_ != nullptr);
+  if (nccl_rs_active_this_tree_) {
+    NCCLAllGatherLevelBestSplitsDevice(cuda_hybrid_pair_descs_.RawDataReadOnly(),
+                                       /*dls=*/nullptr, num_pairs,
+                                       cuda_best_split_finder_->find_stream());
+  }
       if (FalcataDebug().dump) {
         SynchronizeCUDADevice(__FILE__, __LINE__);
         Log::Warning("[stage] find-sync clean");
@@ -3485,6 +3548,7 @@ void CUDASingleGPUTreeLearner::SyncNCCLGlobalLeafCounts(const std::vector<data_s
   NCCLAllReduce<data_size_t>(cuda_nccl_leaf_counts_buf_.RawDataReadOnly(),
                              cuda_nccl_leaf_counts_buf_.RawData(),
                              n, ncclInt32, ncclSum, nccl_communicator_, nccl_stream_);
+  RecordNCCLTraffic(&nccl_meta_bytes_sent_, static_cast<uint64_t>(n) * sizeof(data_size_t), /*is_allreduce=*/true);
   CopyFromCUDADeviceToHostAsync<data_size_t>(global_counts->data(), cuda_nccl_leaf_counts_buf_.RawDataReadOnly(), n,
                                              nccl_stream_, __FILE__, __LINE__);
   SynchronizeCUDAStream(nccl_stream_, __FILE__, __LINE__);
@@ -3494,10 +3558,12 @@ void CUDASingleGPUTreeLearner::FinishLevelBookkeeping(
     const std::vector<HybridAppliedSplit>& applied,
     const int* batch_info,
     std::vector<HybridPendingPair>* next_pairs,
-    int* num_splits) {
+    int* num_splits,
+    const data_size_t* precomputed_global_counts) {
   CHECK(!whole_host_leaf_cache_stale_);
   std::vector<data_size_t> exact_global_counts;
-  if (nccl_communicator_ != nullptr && !applied.empty()) {
+  const data_size_t* global_counts_ptr = precomputed_global_counts;
+  if (nccl_communicator_ != nullptr && !applied.empty() && global_counts_ptr == nullptr) {
     std::vector<data_size_t> local_counts(2 * applied.size());
     for (size_t k = 0; k < applied.size(); ++k) {
       const int* info = batch_info + 18 * k;
@@ -3505,6 +3571,7 @@ void CUDASingleGPUTreeLearner::FinishLevelBookkeeping(
       local_counts[2 * k + 1] = info[4];
     }
     SyncNCCLGlobalLeafCounts(local_counts, &exact_global_counts);
+    global_counts_ptr = exact_global_counts.data();
   }
   for (size_t k = 0; k < applied.size(); ++k) {
     const HybridAppliedSplit& a = applied[k];
@@ -3525,8 +3592,8 @@ void CUDASingleGPUTreeLearner::FinishLevelBookkeeping(
     // exact even for non-constant-Hessian objectives (e.g. survival_cox) and bagging.
     int smaller, larger;
     if (nccl_communicator_ != nullptr) {
-      global_num_data_in_leaf_[a.left] = exact_global_counts[2 * k];
-      global_num_data_in_leaf_[a.right] = exact_global_counts[2 * k + 1];
+      global_num_data_in_leaf_[a.left] = global_counts_ptr[2 * k];
+      global_num_data_in_leaf_[a.right] = global_counts_ptr[2 * k + 1];
       smaller = info[16] < info[17] ? a.left : a.right;
       larger = smaller == a.left ? a.right : a.left;
       if (FalcataDebug().dump) {
@@ -3641,13 +3708,36 @@ int CUDASingleGPUTreeLearner::TrainLevelWisePrefix(CUDATree* tree) {
   if (device_levels > 0 && !device_levels_ready_ && !SetupDeviceLevels(device_levels, /*record_tree=*/true)) {
     device_levels_disabled_ = true;
   }
+  if (nccl_communicator_ != nullptr && device_levels > 0) {
+    // Communicator-wide setup readiness vote: if any rank failed SetupDeviceLevels (e.g. cudaHostAlloc),
+    // all ranks disable device levels together so collective sequences can never diverge.
+    int32_t local_disabled = (device_levels_disabled_ || !device_levels_ready_) ? 1 : 0;
+    int32_t global_disabled = local_disabled;
+    if (cuda_nccl_scalar_i32_buf_.Size() < 1) {
+      SynchronizeCUDAStream(nccl_stream_, __FILE__, __LINE__);
+      cuda_nccl_scalar_i32_buf_.Resize(1);
+    }
+    CopyFromHostToCUDADeviceAsync<int32_t>(
+        cuda_nccl_scalar_i32_buf_.RawData(), &local_disabled, 1, nccl_stream_, __FILE__, __LINE__);
+    NCCLAllReduce<int32_t>(
+        cuda_nccl_scalar_i32_buf_.RawDataReadOnly(), cuda_nccl_scalar_i32_buf_.RawData(),
+        1, ncclInt32, ncclMax, nccl_communicator_, nccl_stream_);
+    RecordNCCLTraffic(&nccl_meta_bytes_sent_, sizeof(int32_t), /*is_allreduce=*/true);
+    CopyFromCUDADeviceToHostAsync<int32_t>(
+        &global_disabled, cuda_nccl_scalar_i32_buf_.RawDataReadOnly(), 1, nccl_stream_, __FILE__, __LINE__);
+    SynchronizeCUDAStream(nccl_stream_, __FILE__, __LINE__);
+    if (global_disabled != 0) {
+      device_levels_disabled_ = true;
+      device_levels_ready_ = false;
+    }
+  }
   const bool whole_device_tree = DeviceTreeRequested() && device_levels > 0 && device_levels_ready_;
   if (UseOneSyncPrefix() && !whole_device_tree) {
     // a non-quantized device tree whose setup failed: the one-sync flow grows it
     growth_route_ = GrowthRoute::kOneSync;
     return TrainLevelWisePrefixOneSync(tree);
   }
-  if (!whole_device_tree) {
+  if (!whole_device_tree || nccl_communicator_ != nullptr) {
     EnsureRootSumsReadBack(tree);
   }
 #else
@@ -3696,7 +3786,13 @@ int CUDASingleGPUTreeLearner::TrainLevelWisePrefix(CUDATree* tree) {
         // cuda_plan key device_bynode_masks (DeviceLevelsToRun admitted the per-node masks only for it)
         BeginDeviceBynode();
       }
-      EnqueueRootLevelSearchOneSync(/*reuse_fused_root=*/true);
+      if (nccl_communicator_ != nullptr) {
+        // Multi-GPU root search runs the batched level search (construct -> NCCL reduce ->
+        // fix/subtract -> find -> optional ReduceScatter SplitInfo AllGather) into leaf_best_split_info[0].
+        EnqueueLevelBestSplitSearch(tree, pairs, vec_plane_slab);
+      } else {
+        EnqueueRootLevelSearchOneSync(/*reuse_fused_root=*/true);
+      }
     } else {
       EnqueueLevelBestSplitSearch(tree, pairs, vec_plane_slab);
     }
@@ -4300,7 +4396,9 @@ int CUDASingleGPUTreeLearner::DeviceLevelsToRun(const bool batched_level_kernels
   DeviceTreeReason refusal = DeviceTreeReason::kNone;
   if (FalcataDebug().debug || FalcataDebug().dump) {
     refusal = DeviceTreeReason::kDebugHook;
-  } else if (nccl_communicator_ != nullptr) {
+  } else if (nccl_communicator_ != nullptr && !device_tree) {
+    // Multi-GPU admits complete depth-limited device trees; partial prefixes and selective
+    // device trees keep the host level loop (which already uses ReduceScatter + SplitInfo AllGather).
     refusal = DeviceTreeReason::kMultiGpu;
   } else if (fp_merge_state_ != nullptr) {
     refusal = DeviceTreeReason::kFeatureParallel;
@@ -4496,11 +4594,38 @@ void CUDASingleGPUTreeLearner::PlanDeviceTreeChunks(const CUDATree* tree) {
   const auto bynode_bytes = [&](const int chunk) {
     return bynode ? bynode_fixed + (chunk < pairs ? 1 + 2 * static_cast<size_t>(chunk) : slots) * bynode_per_slot : 0;
   };
+  size_t nccl_staging_growth_bytes = 0;
+  if (nccl_communicator_ != nullptr) {
+    // Include full-level NCCL collective staging growth (reduce_buf, split send/recv, child counts)
+    // so the VRAM budget consensus reflects all device-tree buffers before any collective runs.
+    const size_t bins_unit = nccl_rs_active_this_tree_
+        ? static_cast<size_t>(nccl_num_ranks_) * static_cast<size_t>(nccl_rs_slice_bins_)
+        : static_cast<size_t>(num_total_bin_);
+    const size_t max_total_bins = static_cast<size_t>(pairs) * bins_unit;
+    const size_t req_doubles = config_->use_quantized_grad ? max_total_bins : (max_total_bins * 2);
+    if (req_doubles > cuda_nccl_reduce_buf_.Size()) {
+      nccl_staging_growth_bytes += req_doubles * sizeof(double);
+    }
+    if (nccl_rs_active_this_tree_) {
+      const size_t send_slots = static_cast<size_t>(2) * static_cast<size_t>(pairs);
+      const size_t recv_slots = send_slots * static_cast<size_t>(nccl_num_ranks_);
+      if (send_slots > cuda_nccl_split_send_buf_.Size()) {
+        nccl_staging_growth_bytes += send_slots * sizeof(NCCLCompactSplitInfo);
+      }
+      if (recv_slots > cuda_nccl_split_recv_buf_.Size()) {
+        nccl_staging_growth_bytes += recv_slots * sizeof(NCCLCompactSplitInfo);
+      }
+    }
+    const size_t child_cnt_need = static_cast<size_t>(2) * static_cast<size_t>(pairs);
+    if (child_cnt_need > cuda_nccl_child_counts_buf_.Size()) {
+      nccl_staging_growth_bytes += child_cnt_need * sizeof(data_size_t);
+    }
+  }
   const auto growth_bytes = [&](const int chunk) {
     const size_t chunks = static_cast<size_t>((pairs + chunk - 1) / chunk);
     return cuda_best_split_finder_->HybridLevelGrowthBytes(chunk) +
       cuda_histogram_constructor_->BitChangeScratchGrowthBytes(chunk) + other_bytes + bynode_bytes(chunk) +
-      (chunks > 1 ? chunks * sizeof(CUDADeviceLevelState) : 0) + cat_growth_bytes;
+      (chunks > 1 ? chunks * sizeof(CUDADeviceLevelState) : 0) + cat_growth_bytes + nccl_staging_growth_bytes;
   };
   size_t free_bytes = 0;
   size_t device_bytes = 0;
@@ -4534,6 +4659,34 @@ void CUDASingleGPUTreeLearner::PlanDeviceTreeChunks(const CUDATree* tree) {
   // pass int: the host level loop grows this learner's trees (reason scratch_too_large), no CUDA Fatal
   device_tree_scratch_refused_ = growth_bytes(chunk) > budget || bynode_cap < 1 || chunk > bynode_cap ||
     !cat_record_fits_int;
+  if (nccl_communicator_ != nullptr) {
+    // Consensus across ranks so heterogeneous free VRAM can never send one GPU down the device-tree
+    // route and another down the host level loop (or split levels into different chunk counts).
+    int32_t local_plan[2] = {device_tree_scratch_refused_ ? 1 : 0, device_tree_chunk_pairs_};
+    int32_t global_plan[2] = {0, 0};
+    if (cuda_nccl_scalar_i32_buf_.Size() < 2) {
+      SynchronizeCUDAStream(nccl_stream_, __FILE__, __LINE__);
+      cuda_nccl_scalar_i32_buf_.Resize(2);
+    }
+    CopyFromHostToCUDADeviceAsync<int32_t>(
+        cuda_nccl_scalar_i32_buf_.RawData(), local_plan, 2, nccl_stream_, __FILE__, __LINE__);
+    NCCLGroupStart();
+    NCCLAllReduce<int32_t>(cuda_nccl_scalar_i32_buf_.RawDataReadOnly(),
+                           cuda_nccl_scalar_i32_buf_.RawData(),
+                           1, ncclInt32, ncclMax, nccl_communicator_, nccl_stream_);
+    NCCLAllReduce<int32_t>(cuda_nccl_scalar_i32_buf_.RawDataReadOnly() + 1,
+                           cuda_nccl_scalar_i32_buf_.RawData() + 1,
+                           1, ncclInt32, ncclMin, nccl_communicator_, nccl_stream_);
+    NCCLGroupEnd();
+    RecordNCCLTraffic(&nccl_meta_bytes_sent_, sizeof(int32_t), /*is_allreduce=*/true);
+    RecordNCCLTraffic(&nccl_meta_bytes_sent_, sizeof(int32_t), /*is_allreduce=*/true);
+    CopyFromCUDADeviceToHostAsync<int32_t>(
+        global_plan, cuda_nccl_scalar_i32_buf_.RawDataReadOnly(), 2, nccl_stream_, __FILE__, __LINE__);
+    SynchronizeCUDAStream(nccl_stream_, __FILE__, __LINE__);
+    device_tree_scratch_refused_ = global_plan[0] != 0;
+    device_tree_chunk_pairs_ = global_plan[1];
+    chunk = device_tree_chunk_pairs_;
+  }
   if (device_tree_scratch_refused_ && FalcataDebug().diag) {
     // (selective trees: the capacity levels, ceil(log2 num_leaves), not a depth)
     fprintf(stderr, "[hybrid-diag] device_tree: scratch too large: %s %d needs %.1f MiB at one searched pair "
@@ -4785,11 +4938,38 @@ void CUDASingleGPUTreeLearner::EnqueueDeviceLevels(CUDATree* tree, const CUDADev
       // The apply has produced the final partition and tree records. No final child histogram or best-split
       // search can affect a depth-bounded tree. Join the record stream before the single end-of-tree journal.
       CUDASUCCESS_OR_FATAL(cudaStreamWaitEvent(find_stream, tree_record_done_event_, 0));
+      if (nccl_communicator_ != nullptr && cfg.global_leaf_num_data != nullptr &&
+          cfg.nccl_sync_final_leaf_counts != 0) {
+        // Reduce the final per-leaf row counts once on device (only when skip_host_cache is active;
+        // when !skip_host_cache, SyncNCCLGlobalLeafCounts reduces exact counts from the split batch).
+        const int max_final_leaves = std::min(1 << num_levels, config_->num_leaves);
+        CUDASUCCESS_OR_FATAL(cudaEventRecord(nccl_caller_ready_event_, find_stream));
+        CUDASUCCESS_OR_FATAL(cudaStreamWaitEvent(nccl_stream_, nccl_caller_ready_event_, 0));
+        NCCLAllReduce<data_size_t>(
+            cuda_data_partition_->cuda_leaf_num_data(),
+            cfg.global_leaf_num_data,
+            static_cast<size_t>(max_final_leaves),
+            ncclInt32, ncclSum, nccl_communicator_, nccl_stream_);
+        RecordNCCLTraffic(&nccl_meta_bytes_sent_,
+                          static_cast<uint64_t>(max_final_leaves) * sizeof(data_size_t),
+                          /*is_allreduce=*/true);
+        CUDASUCCESS_OR_FATAL(cudaEventRecord(nccl_reduce_done_event_, nccl_stream_));
+        CUDASUCCESS_OR_FATAL(cudaStreamWaitEvent(find_stream, nccl_reduce_done_event_, 0));
+      }
       break;
+    }
+    if (nccl_communicator_ != nullptr && cfg.nccl_child_counts != nullptr) {
+      // Non-constant-Hessian or weighted objectives: sync exact global child counts (2 * max_splits
+      // ints) on nccl_stream_ before building pair descriptors and quantized bit widths.
+      NCCLSyncDeviceLevelChildCounts(cfg.apply_descs, dls, max_splits, find_stream);
+      LaunchDeviceLevelPairs(cfg, level, max_splits, find_stream, indirect_cfg);
     }
     // the children's search behind the apply, inside the scratch SetupDeviceLevels presized (a growth here would
     // reallocate under in-flight or captured kernels)
     CHECK_LE(max_splits, device_level_max_pairs_);
+    const bool nccl_all_16bit = config_->use_quantized_grad &&
+        (static_cast<uint64_t>(cfg.global_root_num_data) *
+         static_cast<uint64_t>(cfg.num_grad_quant_bins) < 65536ULL);
     // cuda_plan key final_level_sub_in_find: on the final searched level of a complete quantized device_tree (no
     // descendant level reads the larger children's histograms), skip SubtractHistogram and CopyChangedNumBitHistogram
     // (only running FixHistogram on the smaller child when need-fix features exist) and compute parent - smaller on
@@ -4807,6 +4987,10 @@ void CUDASingleGPUTreeLearner::EnqueueDeviceLevels(CUDATree* tree, const CUDADev
       CHECK_LE(chunks, cfg.num_chunks);
       cuda_histogram_constructor_->ConstructHistogramsForLevelOnly(cuda_hybrid_pair_descs_.RawDataReadOnly(),
                                                                    max_splits);
+      if (nccl_communicator_ != nullptr) {
+        NCCLReduceLevelHistogramsDevice(cuda_hybrid_pair_descs_.RawDataReadOnly(), dls,
+                                        max_splits, nccl_all_16bit, find_stream);
+      }
       // (the record reads the split leaves' best-split entries, which the first chunk's sync starts overwriting)
       cuda_best_split_finder_->WaitOnCatSlabConsumers(nullptr, tree_record_done_event_);
       for (int c = 0; c < chunks; ++c) {
@@ -4827,10 +5011,15 @@ void CUDASingleGPUTreeLearner::EnqueueDeviceLevels(CUDATree* tree, const CUDADev
                                                                   /*any_pair_needs_bit_change_copy=*/true);
         }
         cuda_best_split_finder_->FindBestSplitsForLevel(chunk_descs, count, grad_scale, hess_scale,
-                                                        /*gate_on_desc_counts=*/false, sub_in_find);
+                                                        /*gate_on_desc_counts=*/nccl_communicator_ != nullptr,
+                                                        sub_in_find);
       }
       cuda_histogram_constructor_->SetDeviceLevelState(dls, /*whole_tree=*/true);
       cuda_best_split_finder_->SetDeviceLevelState(dls);
+      if (nccl_communicator_ != nullptr && nccl_rs_active_this_tree_) {
+        NCCLAllGatherLevelBestSplitsDevice(cuda_hybrid_pair_descs_.RawDataReadOnly(), dls,
+                                           max_splits, find_stream);
+      }
       select_ran = false;
       continue;
     }
@@ -4838,7 +5027,20 @@ void CUDASingleGPUTreeLearner::EnqueueDeviceLevels(CUDATree* tree, const CUDADev
     if (device_bynode_active_) {
       EnqueueDeviceBynodeMasks(find_stream, level, max_splits);
     }
-    if (sub_in_find) {
+    if (nccl_communicator_ != nullptr) {
+      cuda_histogram_constructor_->ConstructHistogramsForLevelOnly(
+        cuda_hybrid_pair_descs_.RawDataReadOnly(), max_splits);
+      NCCLReduceLevelHistogramsDevice(cuda_hybrid_pair_descs_.RawDataReadOnly(), dls,
+                                      max_splits, nccl_all_16bit, find_stream);
+      if (sub_in_find) {
+        cuda_histogram_constructor_->FixOnlyHistogramsForLevel(
+          cuda_hybrid_pair_descs_.RawDataReadOnly(), max_splits);
+      } else {
+        cuda_histogram_constructor_->SubtractHistogramsForLevel(
+          cuda_hybrid_pair_descs_.RawDataReadOnly(), max_splits,
+          /*any_pair_needs_bit_change_copy=*/true);
+      }
+    } else if (sub_in_find) {
       cuda_histogram_constructor_->ConstructHistogramsForLevelOnly(
         cuda_hybrid_pair_descs_.RawDataReadOnly(), max_splits);
       cuda_histogram_constructor_->FixOnlyHistogramsForLevel(
@@ -4854,7 +5056,11 @@ void CUDASingleGPUTreeLearner::EnqueueDeviceLevels(CUDATree* tree, const CUDADev
     cuda_best_split_finder_->SetDeviceLevelSelect(!cfg.whole_tree && level + 1 < num_levels ? cfg_device : nullptr);
     cuda_best_split_finder_->FindBestSplitsForLevel(
       cuda_hybrid_pair_descs_.RawDataReadOnly(), max_splits, grad_scale, hess_scale,
-      /*gate_on_desc_counts=*/false, sub_in_find);
+      /*gate_on_desc_counts=*/nccl_communicator_ != nullptr, sub_in_find);
+    if (nccl_communicator_ != nullptr && nccl_rs_active_this_tree_) {
+      NCCLAllGatherLevelBestSplitsDevice(cuda_hybrid_pair_descs_.RawDataReadOnly(), dls,
+                                         max_splits, find_stream);
+    }
     select_ran = cuda_best_split_finder_->LastSyncRanSelect();
     cuda_best_split_finder_->SetDeviceLevelSelect(nullptr);
   }
@@ -5257,7 +5463,9 @@ int CUDASingleGPUTreeLearner::TrainDeviceLevels(CUDATree* tree, const int num_le
   // Only pass root-init pointers to DeviceLevelResetKernel when the tree deferred root initialization, so
   // an already-initialized root is never overwritten even if deferred root init is decoupled from DeviceTreeRequested.
   const bool reset_root = cfg.whole_tree && !record_split_infos && !tree->root_initialized();
-  cfg.tree_leaf_value = config_->use_quantized_grad ? tree->cuda_leaf_value_ref() : nullptr;
+  cfg.tree_leaf_value = (config_->use_quantized_grad && nccl_communicator_ == nullptr)
+                            ? tree->cuda_leaf_value_ref()
+                            : nullptr;
   cfg.tree_leaf_value_zero = (reset_root && !config_->use_quantized_grad) ? tree->cuda_leaf_value_ref() : nullptr;
   cfg.tree_leaf_weight = reset_root ? tree->cuda_leaf_weight_ref() : nullptr;
   cfg.tree_leaf_parent = reset_root ? tree->cuda_leaf_parent_ref() : nullptr;
@@ -5360,7 +5568,7 @@ int CUDASingleGPUTreeLearner::TrainDeviceLevels(CUDATree* tree, const int num_le
     (lean_end || (config_->objective == "regression" && share_state_->is_constant_hessian)) &&
     boosting_on_cuda_ && (lean_end || train_data_->metadata().weights() == nullptr) &&
     config_->use_quantized_grad && vec_num_targets_ <= 1 &&
-    nccl_communicator_ == nullptr && fp_merge_state_ == nullptr && !forest_slot_ &&
+    fp_merge_state_ == nullptr && !forest_slot_ &&
     config_->data_sample_strategy == "bagging" && !config_->bagging_by_query &&
     // device_tree_lean_end: under row bagging too (the bag is partitioned on the device; the cache is not read)
     (lean_end ||
@@ -5380,7 +5588,8 @@ int CUDASingleGPUTreeLearner::TrainDeviceLevels(CUDATree* tree, const int num_le
   // Same conservative whole-L2 subset as V10; one mode feeds capture identity and both enqueue routes.
   // cuda_plan key device_tree_lean_end: a row bag's windows too (the tree-end full pass writes the same in-bag rows)
   const bool all_rows_root = cuda_data_partition_->root_num_data() == num_data_;
-  const bool inline_all_map = skip_host_cache && (all_rows_root || lean_end) &&
+  const bool inline_all_map = skip_host_cache && nccl_communicator_ == nullptr &&
+    (all_rows_root || lean_end) &&
     cuda_data_partition_->cuda_data_index_to_leaf_index() != nullptr;
   cfg.gap_block_dim = CUDADataPartition::DeviceLevelGapBlockDim();
   cfg.min_data_in_leaf = static_cast<data_size_t>(config_->min_data_in_leaf);
@@ -5396,6 +5605,59 @@ int CUDASingleGPUTreeLearner::TrainDeviceLevels(CUDATree* tree, const int num_le
   // (the non-quantized dense kernel has no rows-per-thread floor: each block row takes its pair's grid share)
   cfg.level_row_blocks = config_->use_quantized_grad && (cfg.shape.pair_mode == 0 ?
     FalcataPlan::Get().dense_level_row_blocks : FalcataPlan::Get().level_row_blocks) ? 1 : 0;
+  // Multi-GPU (NCCL) device-driven tree state: pre-allocate all collective staging buffers
+  // for the widest level before enqueueing so no level ever reallocates or stalls mid-tree.
+  const int max_final_leaves = std::min(1 << num_levels, config_->num_leaves);
+  if (nccl_communicator_ != nullptr) {
+    cfg.is_nccl = 1;
+    cfg.nccl_sync_final_leaf_counts = skip_host_cache ? 1 : 0;
+    cfg.global_root_num_data = global_num_data_in_leaf_[0];
+    if (cuda_nccl_global_leaf_counts_.Size() < static_cast<size_t>(max_final_leaves)) {
+      SynchronizeCUDAStream(nccl_stream_, __FILE__, __LINE__);
+      cuda_nccl_global_leaf_counts_.Resize(static_cast<size_t>(max_final_leaves));
+    }
+    cfg.global_leaf_num_data = cuda_nccl_global_leaf_counts_.RawData();
+    const bool need_exact_child_counts =
+        !(share_state_->is_constant_hessian && train_data_->metadata().weights() == nullptr);
+    if (need_exact_child_counts) {
+      const size_t child_cnt_need = static_cast<size_t>(2) * static_cast<size_t>(device_level_max_pairs_);
+      if (cuda_nccl_child_counts_buf_.Size() < child_cnt_need) {
+        SynchronizeCUDAStream(nccl_stream_, __FILE__, __LINE__);
+        cuda_nccl_child_counts_buf_.Resize(child_cnt_need);
+      }
+      cfg.nccl_child_counts = cuda_nccl_child_counts_buf_.RawData();
+    }
+    const bool hist_fp32 = !config_->use_quantized_grad && cuda_histogram_constructor_->hist_fp32();
+    const bool nccl_all_16bit = config_->use_quantized_grad &&
+        (static_cast<uint64_t>(cfg.global_root_num_data) *
+         static_cast<uint64_t>(cfg.num_grad_quant_bins) < 65536ULL);
+    const size_t bins_unit = nccl_rs_active_this_tree_
+        ? static_cast<size_t>(nccl_num_ranks_) * static_cast<size_t>(nccl_rs_slice_bins_)
+        : static_cast<size_t>(nccl_reduce_num_bins_ > 0 ? nccl_reduce_num_bins_ : num_total_bin_);
+    const size_t max_total_bins = static_cast<size_t>(device_level_max_pairs_) * bins_unit;
+    const size_t required_doubles =
+        config_->use_quantized_grad
+            ? (nccl_all_16bit ? (max_total_bins + 1) / 2 : max_total_bins)
+            : (hist_fp32 ? max_total_bins : max_total_bins * 2);
+    if (cuda_nccl_reduce_buf_.Size() < required_doubles) {
+      SynchronizeCUDAStream(nccl_stream_, __FILE__, __LINE__);
+      cuda_nccl_reduce_buf_.Resize(required_doubles);
+    }
+    if (nccl_rs_active_this_tree_) {
+      const size_t send_slots = static_cast<size_t>(2) * static_cast<size_t>(device_level_max_pairs_);
+      const size_t recv_slots = send_slots * static_cast<size_t>(nccl_num_ranks_);
+      if (cuda_nccl_split_send_buf_.Size() < send_slots ||
+          cuda_nccl_split_recv_buf_.Size() < recv_slots) {
+        SynchronizeCUDAStream(nccl_stream_, __FILE__, __LINE__);
+        if (cuda_nccl_split_send_buf_.Size() < send_slots) {
+          cuda_nccl_split_send_buf_.Resize(send_slots);
+        }
+        if (cuda_nccl_split_recv_buf_.Size() < recv_slots) {
+          cuda_nccl_split_recv_buf_.Resize(recv_slots);
+        }
+      }
+    }
+  }
   // cuda_plan key device_graph_indirect: populate per-tree runtime scalars uploaded with cfg
   cuda_histogram_constructor_->FillDeviceTreeGraphParams(&cfg.tree_params, cfg.shape);
   cuda_best_split_finder_->FillDeviceTreeGraphParams(&cfg.tree_params);
@@ -5428,7 +5690,8 @@ int CUDASingleGPUTreeLearner::TrainDeviceLevels(CUDATree* tree, const int num_le
   // cuda_plan key device_level_graph: capture or replay the levels as one cached CUDA graph when the layout pays;
   // otherwise enqueue the levels directly.
   bool launched = false;
-  if (FalcataPlan::Get().device_level_graph && !ForestSlotShared() && !device_level_graph_disabled_) {
+  if (FalcataPlan::Get().device_level_graph && !ForestSlotShared() && !device_level_graph_disabled_ &&
+      nccl_communicator_ == nullptr) {
     launched = LaunchDeviceLevelGraph(tree, cfg, num_levels, inline_all_map, final_map_only,
                                       /*body=*/false, skip_final_leaf_map);
   }
@@ -5470,6 +5733,15 @@ int CUDASingleGPUTreeLearner::TrainDeviceLevels(CUDATree* tree, const int num_le
     CopyFromCUDADeviceToHostAsync<int>(pinned_device_level_journal_, cuda_device_level_journal_.RawData(),
       static_cast<size_t>(kDeviceLevelJournalHeader) + kDeviceLevelJournalRecord * static_cast<size_t>(splits),
       find_stream, __FILE__, __LINE__);
+    if (nccl_communicator_ != nullptr && cfg.whole_tree && cfg.global_leaf_num_data != nullptr &&
+        cfg.nccl_sync_final_leaf_counts != 0) {
+      if (global_num_data_in_leaf_.size() < static_cast<size_t>(max_final_leaves)) {
+        global_num_data_in_leaf_.resize(static_cast<size_t>(max_final_leaves), 0);
+      }
+      CopyFromCUDADeviceToHostAsync<data_size_t>(
+        global_num_data_in_leaf_.data(), cfg.global_leaf_num_data,
+        static_cast<size_t>(max_final_leaves), find_stream, __FILE__, __LINE__);
+    }
     if (!skip_host_cache) {
       cuda_data_partition_->PrefetchSplitBatchAsync(splits, find_stream);
     }
@@ -5588,6 +5860,16 @@ int CUDASingleGPUTreeLearner::TrainDeviceLevels(CUDATree* tree, const int num_le
   if (!skip_host_cache) {
     cuda_data_partition_->ReadPrefetchedSplitBatch(total_splits, &device_level_batch_info_);
   }
+  std::vector<data_size_t> batched_nccl_global_counts;
+  if (!skip_host_cache && nccl_communicator_ != nullptr && total_splits > 0) {
+    std::vector<data_size_t> all_local_counts(2 * static_cast<size_t>(total_splits));
+    for (int s = 0; s < total_splits; ++s) {
+      const int* info = device_level_batch_info_.data() + 18 * static_cast<size_t>(s);
+      all_local_counts[2 * static_cast<size_t>(s)] = info[1];
+      all_local_counts[2 * static_cast<size_t>(s) + 1] = info[4];
+    }
+    SyncNCCLGlobalLeafCounts(all_local_counts, &batched_nccl_global_counts);
+  }
   // ---- the host bookkeeping of every applied level, in level order (ApplyLevelBatched's tree mirrors,
   // FinishLevelBookkeeping's leaf arrays, bit widths and pairs) ----
   int num_splits = 0;
@@ -5638,13 +5920,16 @@ int CUDASingleGPUTreeLearner::TrainDeviceLevels(CUDATree* tree, const int num_le
     }
     if (!skip_host_cache) {
       pairs->clear();
+      const data_size_t* pre_global = !batched_nccl_global_counts.empty()
+          ? batched_nccl_global_counts.data() + 2 * static_cast<size_t>(cursor)
+          : nullptr;
       if (lean_batch) {
         FinishLevelBookkeeping(device_level_applied_, device_level_batch_info_.data() + 18 * static_cast<size_t>(cursor),
-                               pairs, &num_splits);
+                               pairs, &num_splits, pre_global);
       } else {
         device_level_batch_slice_.assign(device_level_batch_info_.begin() + 18 * static_cast<size_t>(cursor),
                                          device_level_batch_info_.begin() + 18 * static_cast<size_t>(cursor + level_splits));
-        FinishLevelBookkeeping(device_level_applied_, device_level_batch_slice_, pairs, &num_splits);
+        FinishLevelBookkeeping(device_level_applied_, device_level_batch_slice_.data(), pairs, &num_splits, pre_global);
       }
     }
     cat_splits += level_cat_splits;
@@ -8904,6 +9189,7 @@ void CUDASingleGPUTreeLearner::ResetTrainingData(
   // cuda_plan key compact_prefill_dt: the last tree's prefill may still be running on its own stream and reading
   // the old data's buffers; it finishes before anything below resizes or frees them
   InvalidatePrefillMeta();
+  nccl_rs_plan_valid_ = false;
   SerialTreeLearner::ResetTrainingData(train_data, is_constant_hessian);
   CHECK_EQ(num_features_, train_data_->num_features());
   if (count_hist_cache_ != nullptr) {
@@ -9016,6 +9302,7 @@ void CUDASingleGPUTreeLearner::ResetIsConstantHessian(bool is_constant_hessian) 
 void CUDASingleGPUTreeLearner::ResetConfig(const Config* config) {
   // cuda_plan key compact_prefill_dt: the last tree's prefill finishes before any buffer below is resized
   InvalidatePrefillMeta();
+  nccl_rs_plan_valid_ = false;
   // Consume saved apply scratch before any config-dependent histogram/partition resize. No-op normally.
   seq_eval_deferred_leaf_map_ = false;
   seq_eval_deferred_num_leaves_ = 0;
@@ -11445,10 +11732,141 @@ void CUDASingleGPUTreeLearner::SetNCCLInfo(
   int gpu_device_id,
   data_size_t global_num_data) {
   NCCLInfo::SetNCCLInfo(nccl_communicator, nccl_gpu_rank, local_gpu_rank, gpu_device_id, global_num_data);
+  nccl_num_ranks_ = NCCLCommCount(nccl_communicator);
   leaf_to_hist_index_map_.resize(config_->num_leaves - 1);
   global_num_data_in_leaf_.resize(config_->num_leaves, 0);
   nccl_stream_ = CUDAStreamCreateNonBlocking();
   CUDASUCCESS_OR_FATAL(cudaEventCreateWithFlags(&nccl_reduce_done_event_, cudaEventDisableTiming));
+  CUDASUCCESS_OR_FATAL(cudaEventCreateWithFlags(&nccl_caller_ready_event_, cudaEventDisableTiming));
+  CUDASUCCESS_OR_FATAL(cudaEventCreateWithFlags(&nccl_splits_done_event_, cudaEventDisableTiming));
+}
+
+void CUDASingleGPUTreeLearner::PrepareNCCLReduceScatterPlan(const std::vector<int8_t>& bytree_mask) {
+  nccl_rs_active_this_tree_ = false;
+  if (nccl_communicator_ == nullptr || nccl_num_ranks_ < 2) {
+    return;
+  }
+  const char* rs_env = std::getenv("FALCATA_NCCL_REDUCE_SCATTER");
+  if (rs_env != nullptr && std::strcmp(rs_env, "0") == 0) {
+    return;
+  }
+  if (nccl_gpu_rank_ < 0 || nccl_gpu_rank_ >= nccl_num_ranks_ ||
+      !HybridGrowthUsable() ||
+      !cuda_histogram_constructor_->SupportsBatchedLevel() ||
+      !cuda_best_split_finder_->SupportsBatchedLevel() ||
+      has_categorical_feature_ || vec_num_targets_ > 1 ||
+      select_features_by_node_ || use_monotone_constraints_ ||
+      config_->extra_trees ||
+      fp_merge_state_ != nullptr ||
+      !config_->forcedsplits_filename.empty() ||
+      (forced_split_json_ != nullptr && !forced_split_json_->is_null()) ||
+      FalcataDebug().dump) {
+    return;
+  }
+  const int num_feat = static_cast<int>(bytree_mask.size());
+  if (num_feat < nccl_num_ranks_ || num_total_bin_ <= 0) {
+    return;
+  }
+  if (nccl_rs_plan_valid_ && nccl_rs_cached_bytree_mask_ == bytree_mask) {
+    nccl_rs_active_this_tree_ = true;
+    return;
+  }
+  const auto& offsets = share_state_->feature_hist_offsets();
+  if (static_cast<int>(offsets.size()) < num_feat) {
+    return;
+  }
+  std::vector<int> active_feats;
+  active_feats.reserve(static_cast<size_t>(num_feat));
+  int64_t total_active_bins = 0;
+  for (int f = 0; f < num_feat; ++f) {
+    if (bytree_mask[f]) {
+      const int f_begin = static_cast<int>(offsets[f]);
+      const int f_end = (f + 1 < num_feat) ? static_cast<int>(offsets[f + 1]) : num_total_bin_;
+      if (f_end > f_begin) {
+        active_feats.push_back(f);
+        total_active_bins += static_cast<int64_t>(f_end - f_begin);
+      }
+    }
+  }
+  const int n_active = static_cast<int>(active_feats.size());
+  if (n_active < nccl_num_ranks_ || total_active_bins <= 0) {
+    return;
+  }
+  // Contiguous bin-balanced partition of active_feats across nccl_num_ranks_ ranks,
+  // deterministic from bytree_mask (identical on every rank).
+  std::vector<std::vector<int>> rank_bins(static_cast<size_t>(nccl_num_ranks_));
+  nccl_rs_finder_mask_.assign(static_cast<size_t>(num_feat), 0);
+  int feat_cursor = 0;
+  int64_t rem_bins = total_active_bins;
+  int slice_bins = 0;
+  for (int r = 0; r < nccl_num_ranks_; ++r) {
+    const int rem_ranks = nccl_num_ranks_ - r;
+    const int max_end = n_active - (rem_ranks - 1);
+    const int64_t target = (rem_bins + rem_ranks - 1) / rem_ranks;
+    int64_t acc = 0;
+    int end = feat_cursor;
+    while (end < max_end) {
+      const int f = active_feats[end];
+      const int f_bins = ((f + 1 < num_feat) ? static_cast<int>(offsets[f + 1]) : num_total_bin_) -
+                         static_cast<int>(offsets[f]);
+      if (end > feat_cursor && acc >= target) {
+        break;
+      }
+      acc += f_bins;
+      ++end;
+      if (r == nccl_num_ranks_ - 1) {
+        continue;
+      }
+      if (acc >= target) {
+        break;
+      }
+    }
+    if (r == nccl_num_ranks_ - 1) {
+      end = n_active;
+    }
+    auto& rb = rank_bins[static_cast<size_t>(r)];
+    for (int idx_f = feat_cursor; idx_f < end; ++idx_f) {
+      const int f = active_feats[idx_f];
+      const int f_begin = static_cast<int>(offsets[f]);
+      const int f_end = (f + 1 < num_feat) ? static_cast<int>(offsets[f + 1]) : num_total_bin_;
+      for (int b = f_begin; b < f_end; ++b) {
+        rb.push_back(b);
+      }
+      if (r == nccl_gpu_rank_) {
+        nccl_rs_finder_mask_[f] = 1;
+      }
+    }
+    rem_bins -= static_cast<int64_t>(rb.size());
+    slice_bins = std::max(slice_bins, static_cast<int>(rb.size()));
+    feat_cursor = end;
+  }
+  const int my_bins = static_cast<int>(rank_bins[static_cast<size_t>(nccl_gpu_rank_)].size());
+  // Profitability guard: ring ReduceScatter wire cost is (P-1)/P * (P * slice_bins), whereas
+  // compact AllReduce wire cost is 2 * (P-1)/P * total_active_bins. Only enable ReduceScatter
+  // when padded slicing strictly reduces wire traffic (e.g. avoid padding blowup on 1 dominant feature).
+  if (slice_bins <= 0 || my_bins <= 0 ||
+      static_cast<int64_t>(slice_bins) * static_cast<int64_t>(nccl_num_ranks_) >= 2 * total_active_bins) {
+    return;
+  }
+  const size_t table_size = static_cast<size_t>(nccl_num_ranks_) * static_cast<size_t>(slice_bins);
+  host_nccl_rs_gather_idx_.assign(table_size, -1);
+  for (int r = 0; r < nccl_num_ranks_; ++r) {
+    const auto& rb = rank_bins[static_cast<size_t>(r)];
+    std::copy(rb.begin(), rb.end(),
+              host_nccl_rs_gather_idx_.begin() + static_cast<size_t>(r) * static_cast<size_t>(slice_bins));
+  }
+  if (cuda_nccl_rs_gather_idx_.Size() < table_size) {
+    SynchronizeCUDAStream(nccl_stream_, __FILE__, __LINE__);
+    cuda_nccl_rs_gather_idx_.Resize(table_size);
+  }
+  CopyFromHostToCUDADeviceAsync<int>(
+      cuda_nccl_rs_gather_idx_.RawData(), host_nccl_rs_gather_idx_.data(),
+      table_size, nccl_stream_, __FILE__, __LINE__);
+  nccl_rs_slice_bins_ = slice_bins;
+  nccl_rs_my_bins_ = my_bins;
+  nccl_rs_cached_bytree_mask_ = bytree_mask;
+  nccl_rs_plan_valid_ = true;
+  nccl_rs_active_this_tree_ = true;
 }
 
 void CUDASingleGPUTreeLearner::NCCLReduceLevelHistograms(const int num_pairs) {
@@ -11511,25 +11929,22 @@ void CUDASingleGPUTreeLearner::NCCLReduceLevelHistograms(const int num_pairs) {
       cuda_nccl_valid_pairs_.Resize(static_cast<size_t>(
           std::max(valid_pairs, config_->num_leaves / 2 + 2)));
     }
-    // Pageable async H2D stages host_nccl_valid_pairs_ before returning, so
-    // reusing it on the next level is race-free; runs in parallel with
-    // ConstructHistogramsForLevel on hist_stream().
     CopyFromHostToCUDADeviceAsync<int>(
         cuda_nccl_valid_pairs_.RawData(), host_nccl_valid_pairs_.data(),
         static_cast<size_t>(valid_pairs), nccl_stream_, __FILE__, __LINE__);
     valid_pair_idx = cuda_nccl_valid_pairs_.RawDataReadOnly();
   }
-  const int num_bins = nccl_reduce_num_bins_ > 0 ? nccl_reduce_num_bins_ : num_total_bin_;
-  const int* idx = nccl_reduce_num_bins_ > 0 ? cuda_nccl_reduce_bin_idx_.RawDataReadOnly() : nullptr;
   const bool hist_fp32 = !config_->use_quantized_grad && cuda_histogram_constructor_->hist_fp32();
-  const size_t total_bins = static_cast<size_t>(valid_pairs) * static_cast<size_t>(num_bins);
+  const size_t total_bins = nccl_rs_active_this_tree_
+      ? static_cast<size_t>(nccl_num_ranks_) * static_cast<size_t>(valid_pairs) *
+            static_cast<size_t>(nccl_rs_slice_bins_)
+      : static_cast<size_t>(valid_pairs) *
+            static_cast<size_t>(nccl_reduce_num_bins_ > 0 ? nccl_reduce_num_bins_ : num_total_bin_);
   const size_t required_doubles =
       config_->use_quantized_grad
           ? (all_valid_16bit ? (total_bins + 1) / 2 : total_bins)
           : (hist_fp32 ? total_bins : total_bins * 2);
   if (cuda_nccl_reduce_buf_.Size() < required_doubles) {
-    // growth frees the old buffer: the previous level's scatter must be done
-    // reading it. Rare (monotonic high-water growth), so a sync here is cheap.
     SynchronizeCUDAStream(nccl_stream_, __FILE__, __LINE__);
     cuda_nccl_reduce_buf_.Resize(required_doubles);
   }
@@ -11538,19 +11953,82 @@ void CUDASingleGPUTreeLearner::NCCLReduceLevelHistograms(const int num_pairs) {
   CUDASUCCESS_OR_FATAL(cudaStreamWaitEvent(
       nccl_stream_, cuda_histogram_constructor_->construct_done_events()[0], 0));
   const CUDAHybridPairDescriptor* descs = cuda_hybrid_pair_descs_.RawDataReadOnly();
+  if (nccl_rs_active_this_tree_) {
+    const int slice_bins = nccl_rs_slice_bins_;
+    const int my_bins = nccl_rs_my_bins_;
+    const int num_ranks = nccl_num_ranks_;
+    const size_t recv_bins = static_cast<size_t>(valid_pairs) * static_cast<size_t>(slice_bins);
+    const size_t elem_bytes = config_->use_quantized_grad
+        ? (all_valid_16bit ? sizeof(int32_t) : sizeof(int64_t))
+        : (hist_fp32 ? 2 * sizeof(float) : 2 * sizeof(double));
+    RecordNCCLTraffic(&nccl_hist_bytes_sent_,
+                      static_cast<uint64_t>(recv_bins) * static_cast<uint64_t>(num_ranks) * elem_bytes,
+                      /*is_allreduce=*/false);
+    const int* gather_idx = cuda_nccl_rs_gather_idx_.RawDataReadOnly();
+    const int* my_idx = gather_idx + static_cast<size_t>(nccl_gpu_rank_) * static_cast<size_t>(slice_bins);
+    if (config_->use_quantized_grad) {
+      if (all_valid_16bit) {
+        int32_t* ibuf32 = reinterpret_cast<int32_t*>(cuda_nccl_reduce_buf_.RawData());
+        int32_t* recv32 = ibuf32 + static_cast<size_t>(nccl_gpu_rank_) * recv_bins;
+        LaunchNCCLGatherLevelRSQuant16(descs, valid_pair_idx, gather_idx, ibuf32,
+                                       slice_bins, valid_pairs, num_ranks, nccl_stream_);
+        NCCLReduceScatter<int32_t>(ibuf32, recv32, recv_bins,
+                                   ncclInt32, ncclSum, nccl_communicator_, nccl_stream_);
+        LaunchNCCLScatterLevelRSQuant16(recv32, valid_pair_idx, my_idx, descs,
+                                        slice_bins, my_bins, valid_pairs, nccl_stream_);
+      } else {
+        int64_t* ibuf = reinterpret_cast<int64_t*>(cuda_nccl_reduce_buf_.RawData());
+        int64_t* recv64 = ibuf + static_cast<size_t>(nccl_gpu_rank_) * recv_bins;
+        LaunchNCCLGatherLevelRSQuant(descs, valid_pair_idx, gather_idx, ibuf,
+                                     slice_bins, valid_pairs, num_ranks, nccl_stream_);
+        NCCLReduceScatter<int64_t>(ibuf, recv64, recv_bins,
+                                   ncclInt64, ncclSum, nccl_communicator_, nccl_stream_);
+        LaunchNCCLScatterLevelRSQuant(recv64, valid_pair_idx, my_idx, descs,
+                                      slice_bins, my_bins, valid_pairs, nccl_stream_);
+      }
+    } else if (hist_fp32) {
+      float* fbuf = reinterpret_cast<float*>(cuda_nccl_reduce_buf_.RawData());
+      float* recvf = fbuf + static_cast<size_t>(nccl_gpu_rank_) * recv_bins * 2;
+      LaunchNCCLGatherLevelRSFP32(descs, valid_pair_idx, gather_idx, fbuf,
+                                  slice_bins, valid_pairs, num_ranks, nccl_stream_);
+      NCCLReduceScatter<float>(fbuf, recvf, recv_bins * 2,
+                               ncclFloat32, ncclSum, nccl_communicator_, nccl_stream_);
+      LaunchNCCLScatterLevelRSFP32(recvf, valid_pair_idx, my_idx, descs,
+                                   slice_bins, my_bins, valid_pairs, nccl_stream_);
+    } else {
+      double* dbuf = cuda_nccl_reduce_buf_.RawData();
+      double* recvd = dbuf + static_cast<size_t>(nccl_gpu_rank_) * recv_bins * 2;
+      LaunchNCCLGatherLevelRS(descs, valid_pair_idx, gather_idx, dbuf,
+                              slice_bins, valid_pairs, num_ranks, nccl_stream_);
+      NCCLReduceScatter<double>(dbuf, recvd, recv_bins * 2,
+                                ncclFloat64, ncclSum, nccl_communicator_, nccl_stream_);
+      LaunchNCCLScatterLevelRS(recvd, valid_pair_idx, my_idx, descs,
+                               slice_bins, my_bins, valid_pairs, nccl_stream_);
+    }
+    CUDASUCCESS_OR_FATAL(cudaEventRecord(nccl_reduce_done_event_, nccl_stream_));
+    CUDASUCCESS_OR_FATAL(cudaStreamWaitEvent(
+        cuda_histogram_constructor_->hist_stream(), nccl_reduce_done_event_, 0));
+    global_timer.Stop("CUDASingleGPUTreeLearner::NCCLReduceLevelHistograms");
+    return;
+  }
+  const int num_bins = nccl_reduce_num_bins_ > 0 ? nccl_reduce_num_bins_ : num_total_bin_;
+  const int* idx = nccl_reduce_num_bins_ > 0 ? cuda_nccl_reduce_bin_idx_.RawDataReadOnly() : nullptr;
+  {
+    const size_t elem_bytes = config_->use_quantized_grad
+        ? (all_valid_16bit ? sizeof(int32_t) : sizeof(int64_t))
+        : (hist_fp32 ? 2 * sizeof(float) : 2 * sizeof(double));
+    RecordNCCLTraffic(&nccl_hist_bytes_sent_,
+                      static_cast<uint64_t>(total_bins) * elem_bytes,
+                      /*is_allreduce=*/true);
+  }
   if (config_->use_quantized_grad) {
     if (all_valid_16bit) {
-      // All valid pairs use 16-bit packed (int16 grad << 16 | uint16 hess)
-      // under global N * bins < 65536 sizing: two's-complement ncclInt32 sum
-      // matches single-GPU packed 32-bit atomicAdd bit-for-bit at half the
-      // bandwidth of ncclInt64.
       int32_t* ibuf32 = reinterpret_cast<int32_t*>(cuda_nccl_reduce_buf_.RawData());
       LaunchNCCLGatherLevelQuant16(descs, valid_pair_idx, idx, ibuf32, num_bins, valid_pairs, nccl_stream_);
       NCCLAllReduce<int32_t>(ibuf32, ibuf32, total_bins,
                              ncclInt32, ncclSum, nccl_communicator_, nccl_stream_);
       LaunchNCCLScatterLevelQuant16(ibuf32, valid_pair_idx, idx, descs, num_bins, valid_pairs, nccl_stream_);
     } else {
-      // Mixed 16/32-bit or 32-bit pairs: widen to uniform int64 lanes (8 B/bin).
       int64_t* ibuf = reinterpret_cast<int64_t*>(cuda_nccl_reduce_buf_.RawData());
       LaunchNCCLGatherLevelQuant(descs, valid_pair_idx, idx, ibuf, num_bins, valid_pairs, nccl_stream_);
       NCCLAllReduce<int64_t>(ibuf, ibuf, total_bins,
@@ -11611,6 +12089,214 @@ void CUDASingleGPUTreeLearner::NCCLReduceLevelHistograms(const int num_pairs) {
   global_timer.Stop("CUDASingleGPUTreeLearner::NCCLReduceLevelHistograms");
 }
 
+void CUDASingleGPUTreeLearner::NCCLReduceLevelHistogramsDevice(
+    const CUDAHybridPairDescriptor* descs,
+    const CUDADeviceLevelState* dls,
+    const int max_splits,
+    const bool all_16bit,
+    cudaStream_t caller_stream) {
+  if (max_splits <= 0) return;
+  const bool hist_fp32 = !config_->use_quantized_grad && cuda_histogram_constructor_->hist_fp32();
+  // Hand off from blocking caller_stream (find_stream) to non-blocking nccl_stream_.
+  CUDASUCCESS_OR_FATAL(cudaEventRecord(nccl_caller_ready_event_, caller_stream));
+  CUDASUCCESS_OR_FATAL(cudaStreamWaitEvent(nccl_stream_, nccl_caller_ready_event_, 0));
+  if (nccl_rs_active_this_tree_) {
+    const int slice_bins = nccl_rs_slice_bins_;
+    const int my_bins = nccl_rs_my_bins_;
+    const int num_ranks = nccl_num_ranks_;
+    const size_t recv_bins = static_cast<size_t>(max_splits) * static_cast<size_t>(slice_bins);
+    const size_t elem_bytes = config_->use_quantized_grad
+        ? (all_16bit ? sizeof(int32_t) : sizeof(int64_t))
+        : (hist_fp32 ? 2 * sizeof(float) : 2 * sizeof(double));
+    RecordNCCLTraffic(&nccl_hist_bytes_sent_,
+                      static_cast<uint64_t>(recv_bins) * static_cast<uint64_t>(num_ranks) * elem_bytes,
+                      /*is_allreduce=*/false);
+    const int* gather_idx = cuda_nccl_rs_gather_idx_.RawDataReadOnly();
+    const int* my_idx = gather_idx + static_cast<size_t>(nccl_gpu_rank_) * static_cast<size_t>(slice_bins);
+    if (config_->use_quantized_grad) {
+      if (all_16bit) {
+        int32_t* ibuf32 = reinterpret_cast<int32_t*>(cuda_nccl_reduce_buf_.RawData());
+        int32_t* recv32 = ibuf32 + static_cast<size_t>(nccl_gpu_rank_) * recv_bins;
+        LaunchNCCLGatherLevelRSQuant16(descs, nullptr, gather_idx, ibuf32,
+                                       slice_bins, max_splits, num_ranks, nccl_stream_, dls);
+        NCCLReduceScatter<int32_t>(ibuf32, recv32, recv_bins,
+                                   ncclInt32, ncclSum, nccl_communicator_, nccl_stream_);
+        LaunchNCCLScatterLevelRSQuant16(recv32, nullptr, my_idx, descs,
+                                        slice_bins, my_bins, max_splits, nccl_stream_, dls);
+      } else {
+        int64_t* ibuf = reinterpret_cast<int64_t*>(cuda_nccl_reduce_buf_.RawData());
+        int64_t* recv64 = ibuf + static_cast<size_t>(nccl_gpu_rank_) * recv_bins;
+        LaunchNCCLGatherLevelRSQuant(descs, nullptr, gather_idx, ibuf,
+                                     slice_bins, max_splits, num_ranks, nccl_stream_, dls);
+        NCCLReduceScatter<int64_t>(ibuf, recv64, recv_bins,
+                                   ncclInt64, ncclSum, nccl_communicator_, nccl_stream_);
+        LaunchNCCLScatterLevelRSQuant(recv64, nullptr, my_idx, descs,
+                                      slice_bins, my_bins, max_splits, nccl_stream_, dls);
+      }
+    } else if (hist_fp32) {
+      float* fbuf = reinterpret_cast<float*>(cuda_nccl_reduce_buf_.RawData());
+      float* recvf = fbuf + static_cast<size_t>(nccl_gpu_rank_) * recv_bins * 2;
+      LaunchNCCLGatherLevelRSFP32(descs, nullptr, gather_idx, fbuf,
+                                  slice_bins, max_splits, num_ranks, nccl_stream_, dls);
+      NCCLReduceScatter<float>(fbuf, recvf, recv_bins * 2,
+                               ncclFloat32, ncclSum, nccl_communicator_, nccl_stream_);
+      LaunchNCCLScatterLevelRSFP32(recvf, nullptr, my_idx, descs,
+                                   slice_bins, my_bins, max_splits, nccl_stream_, dls);
+    } else {
+      double* dbuf = cuda_nccl_reduce_buf_.RawData();
+      double* recvd = dbuf + static_cast<size_t>(nccl_gpu_rank_) * recv_bins * 2;
+      LaunchNCCLGatherLevelRS(descs, nullptr, gather_idx, dbuf,
+                              slice_bins, max_splits, num_ranks, nccl_stream_, dls);
+      NCCLReduceScatter<double>(dbuf, recvd, recv_bins * 2,
+                                ncclFloat64, ncclSum, nccl_communicator_, nccl_stream_);
+      LaunchNCCLScatterLevelRS(recvd, nullptr, my_idx, descs,
+                               slice_bins, my_bins, max_splits, nccl_stream_, dls);
+    }
+  } else {
+    const int num_bins = nccl_reduce_num_bins_ > 0 ? nccl_reduce_num_bins_ : num_total_bin_;
+    const int* idx = nccl_reduce_num_bins_ > 0 ? cuda_nccl_reduce_bin_idx_.RawDataReadOnly() : nullptr;
+    const size_t total_bins = static_cast<size_t>(max_splits) * static_cast<size_t>(num_bins);
+    const size_t elem_bytes = config_->use_quantized_grad
+        ? (all_16bit ? sizeof(int32_t) : sizeof(int64_t))
+        : (hist_fp32 ? 2 * sizeof(float) : 2 * sizeof(double));
+    RecordNCCLTraffic(&nccl_hist_bytes_sent_,
+                      static_cast<uint64_t>(total_bins) * elem_bytes,
+                      /*is_allreduce=*/true);
+    if (config_->use_quantized_grad) {
+      if (all_16bit) {
+        int32_t* ibuf32 = reinterpret_cast<int32_t*>(cuda_nccl_reduce_buf_.RawData());
+        LaunchNCCLGatherLevelQuant16(descs, nullptr, idx, ibuf32, num_bins, max_splits, nccl_stream_, dls);
+        NCCLAllReduce<int32_t>(ibuf32, ibuf32, total_bins,
+                               ncclInt32, ncclSum, nccl_communicator_, nccl_stream_);
+        LaunchNCCLScatterLevelQuant16(ibuf32, nullptr, idx, descs, num_bins, max_splits, nccl_stream_, dls);
+      } else {
+        int64_t* ibuf = reinterpret_cast<int64_t*>(cuda_nccl_reduce_buf_.RawData());
+        LaunchNCCLGatherLevelQuant(descs, nullptr, idx, ibuf, num_bins, max_splits, nccl_stream_, dls);
+        NCCLAllReduce<int64_t>(ibuf, ibuf, total_bins,
+                               ncclInt64, ncclSum, nccl_communicator_, nccl_stream_);
+        LaunchNCCLScatterLevelQuant(ibuf, nullptr, idx, descs, num_bins, max_splits, nccl_stream_, dls);
+      }
+    } else if (hist_fp32) {
+      float* fbuf = reinterpret_cast<float*>(cuda_nccl_reduce_buf_.RawData());
+      LaunchNCCLGatherLevelFP32(descs, nullptr, idx, fbuf, num_bins, max_splits, nccl_stream_, dls);
+      NCCLAllReduce<float>(fbuf, fbuf, total_bins * 2,
+                           ncclFloat32, ncclSum, nccl_communicator_, nccl_stream_);
+      LaunchNCCLScatterLevelFP32(fbuf, nullptr, idx, descs, num_bins, max_splits, nccl_stream_, dls);
+    } else {
+      LaunchNCCLGatherLevel(descs, nullptr, idx, cuda_nccl_reduce_buf_.RawData(),
+                            num_bins, max_splits, nccl_stream_, dls);
+      NCCLAllReduce<double>(cuda_nccl_reduce_buf_.RawData(), cuda_nccl_reduce_buf_.RawData(),
+                            total_bins * 2, ncclFloat64, ncclSum, nccl_communicator_, nccl_stream_);
+      LaunchNCCLScatterLevel(cuda_nccl_reduce_buf_.RawDataReadOnly(), nullptr, idx, descs,
+                             num_bins, max_splits, nccl_stream_, dls);
+    }
+  }
+  CUDASUCCESS_OR_FATAL(cudaEventRecord(nccl_reduce_done_event_, nccl_stream_));
+  CUDASUCCESS_OR_FATAL(cudaStreamWaitEvent(caller_stream, nccl_reduce_done_event_, 0));
+}
+
+void CUDASingleGPUTreeLearner::NCCLAllGatherLevelBestSplitsDevice(
+    const CUDAHybridPairDescriptor* descs,
+    const CUDADeviceLevelState* dls,
+    const int num_pairs,
+    cudaStream_t caller_stream) {
+  if (num_pairs <= 0 || nccl_num_ranks_ < 2) return;
+  const size_t send_slots = static_cast<size_t>(2) * static_cast<size_t>(num_pairs);
+  const size_t recv_slots = send_slots * static_cast<size_t>(nccl_num_ranks_);
+  if (cuda_nccl_split_send_buf_.Size() < send_slots ||
+      cuda_nccl_split_recv_buf_.Size() < recv_slots) {
+    SynchronizeCUDAStream(nccl_stream_, __FILE__, __LINE__);
+    if (cuda_nccl_split_send_buf_.Size() < send_slots) {
+      cuda_nccl_split_send_buf_.Resize(send_slots);
+    }
+    if (cuda_nccl_split_recv_buf_.Size() < recv_slots) {
+      cuda_nccl_split_recv_buf_.Resize(recv_slots);
+    }
+  }
+  CUDASUCCESS_OR_FATAL(cudaEventRecord(nccl_caller_ready_event_, caller_stream));
+  CUDASUCCESS_OR_FATAL(cudaStreamWaitEvent(nccl_stream_, nccl_caller_ready_event_, 0));
+  CUDASplitInfo* leaf_splits = cuda_best_split_finder_->mutable_leaf_best_split_info_ptr(0);
+  const int* inner_to_real = cuda_nccl_inner_to_real_feature_.Size() == 0
+                                 ? nullptr
+                                 : cuda_nccl_inner_to_real_feature_.RawDataReadOnly();
+  LaunchNCCLPackLevelBestSplits(descs, dls, leaf_splits, inner_to_real,
+                                cuda_nccl_split_send_buf_.RawData(), num_pairs, nccl_stream_);
+  NCCLAllGather<uint8_t>(
+      reinterpret_cast<const uint8_t*>(cuda_nccl_split_send_buf_.RawDataReadOnly()),
+      reinterpret_cast<uint8_t*>(cuda_nccl_split_recv_buf_.RawData()),
+      send_slots * sizeof(NCCLCompactSplitInfo), ncclUint8, nccl_communicator_, nccl_stream_);
+  RecordNCCLTraffic(&nccl_split_bytes_sent_,
+                    static_cast<uint64_t>(send_slots) * sizeof(NCCLCompactSplitInfo) *
+                        static_cast<uint64_t>(nccl_num_ranks_),
+                    /*is_allreduce=*/false);
+  LaunchNCCLReduceLevelBestSplits(descs, dls, cuda_nccl_split_recv_buf_.RawDataReadOnly(),
+                                  nccl_num_ranks_, num_pairs, leaf_splits, nccl_stream_);
+  CUDASUCCESS_OR_FATAL(cudaEventRecord(nccl_splits_done_event_, nccl_stream_));
+  CUDASUCCESS_OR_FATAL(cudaStreamWaitEvent(caller_stream, nccl_splits_done_event_, 0));
+}
+
+void CUDASingleGPUTreeLearner::NCCLAllGatherPairBestSplitsDevice(
+    const int smaller_leaf,
+    const int larger_leaf,
+    cudaStream_t caller_stream) {
+  if (nccl_num_ranks_ < 2) return;
+  const size_t send_slots = 2;
+  const size_t recv_slots = send_slots * static_cast<size_t>(nccl_num_ranks_);
+  if (cuda_nccl_split_send_buf_.Size() < send_slots ||
+      cuda_nccl_split_recv_buf_.Size() < recv_slots) {
+    SynchronizeCUDAStream(nccl_stream_, __FILE__, __LINE__);
+    if (cuda_nccl_split_send_buf_.Size() < send_slots) {
+      cuda_nccl_split_send_buf_.Resize(send_slots);
+    }
+    if (cuda_nccl_split_recv_buf_.Size() < recv_slots) {
+      cuda_nccl_split_recv_buf_.Resize(recv_slots);
+    }
+  }
+  CUDASUCCESS_OR_FATAL(cudaEventRecord(nccl_caller_ready_event_, caller_stream));
+  CUDASUCCESS_OR_FATAL(cudaStreamWaitEvent(nccl_stream_, nccl_caller_ready_event_, 0));
+  CUDASplitInfo* leaf_splits = cuda_best_split_finder_->mutable_leaf_best_split_info_ptr(0);
+  const int* inner_to_real = cuda_nccl_inner_to_real_feature_.Size() == 0
+                                 ? nullptr
+                                 : cuda_nccl_inner_to_real_feature_.RawDataReadOnly();
+  LaunchNCCLPackPairBestSplits(smaller_leaf, larger_leaf, leaf_splits, inner_to_real,
+                               cuda_nccl_split_send_buf_.RawData(), nccl_stream_);
+  NCCLAllGather<uint8_t>(
+      reinterpret_cast<const uint8_t*>(cuda_nccl_split_send_buf_.RawDataReadOnly()),
+      reinterpret_cast<uint8_t*>(cuda_nccl_split_recv_buf_.RawData()),
+      send_slots * sizeof(NCCLCompactSplitInfo), ncclUint8, nccl_communicator_, nccl_stream_);
+  RecordNCCLTraffic(&nccl_split_bytes_sent_,
+                    static_cast<uint64_t>(send_slots) * sizeof(NCCLCompactSplitInfo) *
+                        static_cast<uint64_t>(nccl_num_ranks_),
+                    /*is_allreduce=*/false);
+  LaunchNCCLReducePairBestSplits(smaller_leaf, larger_leaf,
+                                 cuda_nccl_split_recv_buf_.RawDataReadOnly(),
+                                 nccl_num_ranks_, leaf_splits, nccl_stream_);
+  CUDASUCCESS_OR_FATAL(cudaEventRecord(nccl_splits_done_event_, nccl_stream_));
+  CUDASUCCESS_OR_FATAL(cudaStreamWaitEvent(caller_stream, nccl_splits_done_event_, 0));
+}
+
+void CUDASingleGPUTreeLearner::NCCLSyncDeviceLevelChildCounts(
+    const CUDAHybridApplyDescriptor* apply_descs,
+    const CUDADeviceLevelState* dls,
+    const int max_splits,
+    cudaStream_t caller_stream) {
+  if (max_splits <= 0) return;
+  CUDASUCCESS_OR_FATAL(cudaEventRecord(nccl_caller_ready_event_, caller_stream));
+  CUDASUCCESS_OR_FATAL(cudaStreamWaitEvent(nccl_stream_, nccl_caller_ready_event_, 0));
+  LaunchNCCLGatherLevelChildCounts(apply_descs, cuda_data_partition_->cuda_leaf_num_data(),
+                                   dls, cuda_nccl_child_counts_buf_.RawData(), max_splits,
+                                   nccl_stream_);
+  NCCLAllReduce<data_size_t>(cuda_nccl_child_counts_buf_.RawDataReadOnly(),
+                             cuda_nccl_child_counts_buf_.RawData(),
+                             static_cast<size_t>(2) * static_cast<size_t>(max_splits),
+                             ncclInt32, ncclSum, nccl_communicator_, nccl_stream_);
+  RecordNCCLTraffic(&nccl_meta_bytes_sent_,
+                    static_cast<uint64_t>(2 * max_splits) * sizeof(data_size_t),
+                    /*is_allreduce=*/true);
+  CUDASUCCESS_OR_FATAL(cudaEventRecord(nccl_reduce_done_event_, nccl_stream_));
+  CUDASUCCESS_OR_FATAL(cudaStreamWaitEvent(caller_stream, nccl_reduce_done_event_, 0));
+}
+
 bool CUDASingleGPUTreeLearner::BuildNCCLReduceBinIndex() {
   // Only worth it when feature_fraction sampling actually excludes features.
   if (!cuda_histogram_constructor_->any_feature_unused_bytree()) {
@@ -11659,6 +12345,7 @@ void CUDASingleGPUTreeLearner::NCCLReduceHistogram(const int pipeline) {
       leaf_to_hist_index_map_[smaller_leaf_index_] * num_total_bin_;
     const int8_t bit_size = cuda_gradient_discretizer_->GetHistBitsInNode<true>(smaller_leaf_index_);
     if (bit_size == 32) {
+      RecordNCCLTraffic(&nccl_hist_bytes_sent_, static_cast<uint64_t>(num_total_bin_) * sizeof(int64_t), true);
       NCCLAllReduce<int64_t>(
         reinterpret_cast<const int64_t*>(smaller_leaf_hist_pointer),
         reinterpret_cast<int64_t*>(smaller_leaf_hist_pointer),
@@ -11668,6 +12355,7 @@ void CUDASingleGPUTreeLearner::NCCLReduceHistogram(const int pipeline) {
         nccl_communicator_,
         nccl_stream_);
     } else if (bit_size <= 16) {
+      RecordNCCLTraffic(&nccl_hist_bytes_sent_, static_cast<uint64_t>(num_total_bin_) * sizeof(int32_t), true);
       NCCLAllReduce<int32_t>(
         reinterpret_cast<const int32_t*>(smaller_leaf_hist_pointer),
         reinterpret_cast<int32_t*>(smaller_leaf_hist_pointer),
@@ -11682,6 +12370,7 @@ void CUDASingleGPUTreeLearner::NCCLReduceHistogram(const int pipeline) {
         cuda_histogram_constructor_->cuda_hist_pointer() +
         leaf_to_hist_index_map_[smaller_leaf_index_] * num_total_bin_ * 2);
     if (nccl_reduce_num_bins_ > 0) {
+      RecordNCCLTraffic(&nccl_hist_bytes_sent_, static_cast<uint64_t>(nccl_reduce_num_bins_) * 2 * sizeof(float), true);
       float* fbuf = reinterpret_cast<float*>(cuda_nccl_reduce_buf_.RawData());
       LaunchNCCLGatherBinsFP32(smaller_leaf_hist_pointer, fbuf,
                                nccl_reduce_num_bins_, nccl_stream_);
@@ -11696,6 +12385,7 @@ void CUDASingleGPUTreeLearner::NCCLReduceHistogram(const int pipeline) {
       LaunchNCCLScatterBinsFP32(fbuf, smaller_leaf_hist_pointer,
                                 nccl_reduce_num_bins_, nccl_stream_);
     } else {
+      RecordNCCLTraffic(&nccl_hist_bytes_sent_, static_cast<uint64_t>(num_total_bin_) * 2 * sizeof(float), true);
       NCCLAllReduce<float>(
         smaller_leaf_hist_pointer,
         smaller_leaf_hist_pointer,
@@ -11709,6 +12399,7 @@ void CUDASingleGPUTreeLearner::NCCLReduceHistogram(const int pipeline) {
     hist_t* smaller_leaf_hist_pointer = cuda_histogram_constructor_->cuda_hist_pointer() +
         leaf_to_hist_index_map_[smaller_leaf_index_] * num_total_bin_ * 2;
     if (nccl_reduce_num_bins_ > 0) {
+      RecordNCCLTraffic(&nccl_hist_bytes_sent_, static_cast<uint64_t>(nccl_reduce_num_bins_) * 2 * sizeof(double), true);
       // ship only the bins this tree's feature sample can read
       LaunchNCCLGatherBins(smaller_leaf_hist_pointer, cuda_nccl_reduce_buf_.RawData(),
                            nccl_reduce_num_bins_, nccl_stream_);
@@ -11723,6 +12414,7 @@ void CUDASingleGPUTreeLearner::NCCLReduceHistogram(const int pipeline) {
       LaunchNCCLScatterBins(cuda_nccl_reduce_buf_.RawData(), smaller_leaf_hist_pointer,
                             nccl_reduce_num_bins_, nccl_stream_);
     } else {
+      RecordNCCLTraffic(&nccl_hist_bytes_sent_, static_cast<uint64_t>(num_total_bin_) * 2 * sizeof(hist_t), true);
       NCCLAllReduce<hist_t>(
         smaller_leaf_hist_pointer,
         smaller_leaf_hist_pointer,

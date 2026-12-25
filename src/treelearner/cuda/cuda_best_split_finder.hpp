@@ -784,6 +784,10 @@ class CUDABestSplitFinder {
     return cuda_leaf_best_split_info_.RawDataReadOnly() + leaf_index;
   }
 
+  CUDASplitInfo* mutable_leaf_best_split_info_ptr(const int leaf_index = 0) {
+    return cuda_leaf_best_split_info_.RawData() + leaf_index;
+  }
+
   /*! \brief order the NEXT best-split sync after the given events: the sync
    *  kernel deep-copies winning categorical thresholds into the PER-LEAF
    *  slabs, and the previous level's apply (bitset arena + tree recording,

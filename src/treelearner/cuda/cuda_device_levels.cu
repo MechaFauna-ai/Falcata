@@ -58,6 +58,9 @@ __device__ __forceinline__ void DeviceLevelResetBody(const CUDADeviceLevelConfig
     st->split_info_base = 0;
     st->num_leaves = num_leaves;
     st->root_num_data = cfg.leaf_num_data[0];
+    if (cfg.global_leaf_num_data != nullptr) {
+      cfg.global_leaf_num_data[0] = cfg.global_root_num_data;
+    }
     st->levels_applied = 0;
     st->done = 0;
     st->live_pairs = 0;

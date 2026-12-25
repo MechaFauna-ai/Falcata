@@ -32,6 +32,7 @@ namespace {
 
 using Falcata::CopyFromCUDADeviceToHost;
 using Falcata::CopyFromHostToCUDADevice;
+using Falcata::CopyFromHostToCUDADeviceAsync;
 using Falcata::CUDAHybridPairDescriptor;
 using Falcata::CUDALeafSplits;
 using Falcata::CUDALeafSplitsStruct;
@@ -215,6 +216,7 @@ TEST(CUDANCCLFoundations, LevelGatherScatterFP64CompactedAndBinSubset) {
   for (int p = 0; p < kNumPairs; ++p) {
     structs_host[p] = {};
     structs_host[p].leaf_index = p;
+    structs_host[p].num_data_in_leaf = 10;
     structs_host[p].hist_in_leaf = hists_dev.RawData() + static_cast<size_t>(p) * kFullBins * 2;
   }
   CUDAVector<CUDALeafSplitsStruct> structs_dev(kNumPairs);
@@ -308,6 +310,7 @@ TEST(CUDANCCLFoundations, LevelGatherScatterFP32CompactedAndBinSubset) {
   std::vector<CUDALeafSplitsStruct> structs_host(kNumPairs);
   for (int p = 0; p < kNumPairs; ++p) {
     structs_host[p] = {};
+    structs_host[p].num_data_in_leaf = 10;
     structs_host[p].hist_in_leaf = hists_dev.RawData() + static_cast<size_t>(p) * kFullBins * 2;
   }
   CUDAVector<CUDALeafSplitsStruct> structs_dev(kNumPairs);
@@ -411,6 +414,7 @@ TEST(CUDANCCLFoundations, LevelGatherScatterQuant16Int32MatchesInt64BitForBit) {
     std::vector<CUDALeafSplitsStruct> structs_host(kNumPairs);
     for (int p = 0; p < kNumPairs; ++p) {
       structs_host[p] = {};
+      structs_host[p].num_data_in_leaf = 10;
       structs_host[p].hist_in_leaf = hists_dev.RawData() + static_cast<size_t>(p) * kFullBins;
     }
     CUDAVector<CUDALeafSplitsStruct> structs_dev(kNumPairs);
@@ -471,6 +475,7 @@ TEST(CUDANCCLFoundations, LevelGatherScatterQuant16Int32MatchesInt64BitForBit) {
     std::vector<CUDALeafSplitsStruct> structs_host(kNumPairs);
     for (int p = 0; p < kNumPairs; ++p) {
       structs_host[p] = {};
+      structs_host[p].num_data_in_leaf = 10;
       structs_host[p].hist_in_leaf = hists_dev.RawData() + static_cast<size_t>(p) * kFullBins;
     }
     CUDAVector<CUDALeafSplitsStruct> structs_dev(kNumPairs);
@@ -556,6 +561,7 @@ TEST(CUDANCCLFoundations, LevelGatherScatterQuantMixed16And32BitCompacted) {
   std::vector<CUDALeafSplitsStruct> structs_host(kNumPairs);
   for (int p = 0; p < kNumPairs; ++p) {
     structs_host[p] = {};
+    structs_host[p].num_data_in_leaf = 10;
     structs_host[p].hist_in_leaf = hists_dev.RawData() + static_cast<size_t>(p) * kFullBins;
   }
   CUDAVector<CUDALeafSplitsStruct> structs_dev(kNumPairs);
@@ -609,7 +615,405 @@ TEST(CUDANCCLFoundations, LevelGatherScatterQuantMixed16And32BitCompacted) {
   }
 }
 
+TEST(CUDANCCLFoundations, ZeroLocalRowsPairGatherEmitsZero) {
+  // Under multi-GPU (especially 4-8 GPUs), a globally valid leaf (construct_valid == 1)
+  // can have 0 local rows on one rank. Gather kernels must emit 0 instead of reading
+  // stale histogram memory into peer ranks.
+  constexpr int kNumPairs = 2;
+  constexpr int kNumBins = 8;
+
+  CUDAVector<hist_t> hists_dev(static_cast<size_t>(kNumPairs) * kNumBins * 2);
+  std::vector<double> hists_host(static_cast<size_t>(kNumPairs) * kNumBins * 2, 0.0);
+  for (int b = 0; b < kNumBins; ++b) {
+    // Pair 0 has local rows -> real data; pair 1 has 0 local rows -> stale garbage.
+    hists_host[2 * b] = 1.0 + b;
+    hists_host[2 * b + 1] = 2.0 + b;
+    hists_host[kNumBins * 2 + 2 * b] = 99999.0;
+    hists_host[kNumBins * 2 + 2 * b + 1] = -88888.0;
+  }
+  CopyFromHostToCUDADevice<hist_t>(hists_dev.RawData(), hists_host.data(), hists_host.size(), __FILE__, __LINE__);
+
+  std::vector<CUDALeafSplitsStruct> structs_host(kNumPairs);
+  for (int p = 0; p < kNumPairs; ++p) {
+    structs_host[p] = {};
+    structs_host[p].leaf_index = p;
+    structs_host[p].num_data_in_leaf = (p == 0) ? 15 : 0;
+    structs_host[p].hist_in_leaf = hists_dev.RawData() + static_cast<size_t>(p) * kNumBins * 2;
+  }
+  CUDAVector<CUDALeafSplitsStruct> structs_dev(kNumPairs);
+  CopyFromHostToCUDADevice<CUDALeafSplitsStruct>(structs_dev.RawData(), structs_host.data(), kNumPairs, __FILE__, __LINE__);
+
+  std::vector<CUDAHybridPairDescriptor> descs_host(kNumPairs);
+  for (int p = 0; p < kNumPairs; ++p) {
+    descs_host[p] = {};
+    descs_host[p].construct_valid = 1;
+    descs_host[p].smaller_num_bits = 16;
+    descs_host[p].smaller_struct = structs_dev.RawDataReadOnly() + p;
+  }
+  CUDAVector<CUDAHybridPairDescriptor> descs_dev(kNumPairs);
+  CopyFromHostToCUDADevice<CUDAHybridPairDescriptor>(descs_dev.RawData(), descs_host.data(), kNumPairs, __FILE__, __LINE__);
+
+  cudaStream_t stream = CUDAStreamCreateNonBlocking();
+  CUDAVector<double> stage_f64(static_cast<size_t>(kNumPairs) * kNumBins * 2);
+  CUDASingleGPUTreeLearner::LaunchNCCLGatherLevel(
+      descs_dev.RawDataReadOnly(), nullptr, nullptr, stage_f64.RawData(), kNumBins, kNumPairs, stream);
+  ASSERT_EQ(cudaStreamSynchronize(stream), cudaSuccess);
+  std::vector<double> out_f64(stage_f64.Size(), -1.0);
+  CopyFromCUDADeviceToHost<double>(out_f64.data(), stage_f64.RawDataReadOnly(), out_f64.size(), __FILE__, __LINE__);
+  for (int b = 0; b < kNumBins; ++b) {
+    EXPECT_DOUBLE_EQ(out_f64[2 * b], 1.0 + b);
+    EXPECT_DOUBLE_EQ(out_f64[2 * b + 1], 2.0 + b);
+    EXPECT_DOUBLE_EQ(out_f64[kNumBins * 2 + 2 * b], 0.0);
+    EXPECT_DOUBLE_EQ(out_f64[kNumBins * 2 + 2 * b + 1], 0.0);
+  }
+  CUDAStreamDestroy(stream);
+}
+
+TEST(CUDANCCLFoundations, ReduceScatterGatherScatterRoundtrip) {
+  // Simulate P=4 ranks running LaunchNCCLGatherLevelRS* -> cross-rank ReduceScatter sum ->
+  // LaunchNCCLScatterLevelRS* with -1 slice padding, dls->live_pairs < max_splits,
+  // and one rank holding 0 local rows for pair 1.
+  constexpr int kNumRanks = 4;
+  constexpr int kMaxSplits = 4;
+  constexpr int kLivePairs = 2;
+  constexpr int kFullBins = 11;
+  constexpr int kSliceBins = 3;  // 4 * 3 = 12 >= 11, so rank 3 has one -1 pad bin.
+
+  std::vector<int> gather_idx(kNumRanks * kSliceBins, -1);
+  for (int b = 0; b < kFullBins; ++b) {
+    gather_idx[b] = b;  // r0: [0,1,2], r1: [3,4,5], r2: [6,7,8], r3: [9,10,-1]
+  }
+  const int rank_my_bins[kNumRanks] = {3, 3, 3, 2};
+  CUDAVector<int> gather_idx_dev(gather_idx.size());
+  CopyFromHostToCUDADevice<int>(gather_idx_dev.RawData(), gather_idx.data(), gather_idx.size(), __FILE__, __LINE__);
+
+  Falcata::CUDADeviceLevelState dls_host{};
+  dls_host.live_pairs = kLivePairs;
+  CUDAVector<Falcata::CUDADeviceLevelState> dls_dev(1);
+  CopyFromHostToCUDADevice<Falcata::CUDADeviceLevelState>(dls_dev.RawData(), &dls_host, 1, __FILE__, __LINE__);
+
+  cudaStream_t stream = CUDAStreamCreateNonBlocking();
+
+  // 1. Quantized mixed 16/32-bit ReduceScatter roundtrip.
+  {
+    std::vector<std::vector<int64_t>> rank_send(kNumRanks);
+    std::vector<std::vector<int64_t>> rank_hists_init(kNumRanks);
+    for (int r = 0; r < kNumRanks; ++r) {
+      CUDAVector<hist_t> hists_dev(static_cast<size_t>(kMaxSplits) * kFullBins);
+      rank_hists_init[r].assign(static_cast<size_t>(kMaxSplits) * kFullBins, 0);
+      // Pair 0: 16-bit packed int32s; Pair 1: 32-bit packed int64s (rank 2 has 0 local rows + garbage).
+      int32_t* p0 = reinterpret_cast<int32_t*>(rank_hists_init[r].data());
+      for (int b = 0; b < kFullBins; ++b) {
+        p0[b] = PackQuant16(static_cast<int16_t>((r + 1) * 10 - b), static_cast<uint16_t>((r + 1) * 5 + b));
+        rank_hists_init[r][kFullBins + b] = (r == 2)
+            ? PackQuant32(-777777, 888888u)  // must be zeroed by gather because local rows == 0
+            : PackQuant32((r + 1) * 1000 - b * 3, static_cast<uint32_t>((r + 1) * 500 + b));
+      }
+      CopyFromHostToCUDADevice<int64_t>(reinterpret_cast<int64_t*>(hists_dev.RawData()),
+                                        rank_hists_init[r].data(), rank_hists_init[r].size(), __FILE__, __LINE__);
+
+      std::vector<CUDALeafSplitsStruct> structs_host(kMaxSplits);
+      for (int p = 0; p < kMaxSplits; ++p) {
+        structs_host[p] = {};
+        structs_host[p].num_data_in_leaf = (p == 1 && r == 2) ? 0 : 25;
+        structs_host[p].hist_in_leaf = hists_dev.RawData() + static_cast<size_t>(p) * kFullBins;
+      }
+      CUDAVector<CUDALeafSplitsStruct> structs_dev(kMaxSplits);
+      CopyFromHostToCUDADevice<CUDALeafSplitsStruct>(structs_dev.RawData(), structs_host.data(), kMaxSplits, __FILE__, __LINE__);
+
+      std::vector<CUDAHybridPairDescriptor> descs_host(kMaxSplits);
+      for (int p = 0; p < kMaxSplits; ++p) {
+        descs_host[p] = {};
+        descs_host[p].construct_valid = (p < kLivePairs) ? 1 : 0;
+        descs_host[p].smaller_num_bits = (p == 1) ? 32 : 16;
+        descs_host[p].smaller_struct = (p >= kLivePairs) ? nullptr : (structs_dev.RawDataReadOnly() + p);
+      }
+      CUDAVector<CUDAHybridPairDescriptor> descs_dev(kMaxSplits);
+      CopyFromHostToCUDADevice<CUDAHybridPairDescriptor>(descs_dev.RawData(), descs_host.data(), kMaxSplits, __FILE__, __LINE__);
+
+      CUDAVector<int64_t> send_dev(static_cast<size_t>(kNumRanks) * kMaxSplits * kSliceBins);
+      CUDASingleGPUTreeLearner::LaunchNCCLGatherLevelRSQuant(
+          descs_dev.RawDataReadOnly(), nullptr, gather_idx_dev.RawDataReadOnly(),
+          send_dev.RawData(), kSliceBins, kMaxSplits, kNumRanks, stream, dls_dev.RawDataReadOnly());
+      ASSERT_EQ(cudaStreamSynchronize(stream), cudaSuccess);
+      rank_send[r].resize(send_dev.Size());
+      CopyFromCUDADeviceToHost<int64_t>(rank_send[r].data(), send_dev.RawDataReadOnly(), send_dev.Size(), __FILE__, __LINE__);
+    }
+
+    // ReduceScatter: rank dst receives sum over src=0..3 of chunk dst.
+    const size_t chunk_len = static_cast<size_t>(kMaxSplits) * kSliceBins;
+    for (int dst = 0; dst < kNumRanks; ++dst) {
+      std::vector<int64_t> recv_host(chunk_len, 0);
+      for (int src = 0; src < kNumRanks; ++src) {
+        for (size_t i = 0; i < chunk_len; ++i) {
+          recv_host[i] += rank_send[src][static_cast<size_t>(dst) * chunk_len + i];
+        }
+      }
+      CUDAVector<hist_t> hists_dev(static_cast<size_t>(kMaxSplits) * kFullBins);
+      std::vector<int64_t> sentinel(static_cast<size_t>(kMaxSplits) * kFullBins, -1);
+      CopyFromHostToCUDADevice<int64_t>(reinterpret_cast<int64_t*>(hists_dev.RawData()),
+                                        sentinel.data(), sentinel.size(), __FILE__, __LINE__);
+
+      std::vector<CUDALeafSplitsStruct> structs_host(kMaxSplits);
+      for (int p = 0; p < kMaxSplits; ++p) {
+        structs_host[p] = {};
+        structs_host[p].num_data_in_leaf = 25;
+        structs_host[p].hist_in_leaf = hists_dev.RawData() + static_cast<size_t>(p) * kFullBins;
+      }
+      CUDAVector<CUDALeafSplitsStruct> structs_dev(kMaxSplits);
+      CopyFromHostToCUDADevice<CUDALeafSplitsStruct>(structs_dev.RawData(), structs_host.data(), kMaxSplits, __FILE__, __LINE__);
+
+      std::vector<CUDAHybridPairDescriptor> descs_host(kMaxSplits);
+      for (int p = 0; p < kMaxSplits; ++p) {
+        descs_host[p] = {};
+        descs_host[p].construct_valid = (p < kLivePairs) ? 1 : 0;
+        descs_host[p].smaller_num_bits = (p == 1) ? 32 : 16;
+        descs_host[p].smaller_struct = (p >= kLivePairs) ? nullptr : (structs_dev.RawDataReadOnly() + p);
+      }
+      CUDAVector<CUDAHybridPairDescriptor> descs_dev(kMaxSplits);
+      CopyFromHostToCUDADevice<CUDAHybridPairDescriptor>(descs_dev.RawData(), descs_host.data(), kMaxSplits, __FILE__, __LINE__);
+
+      CUDAVector<int64_t> recv_dev(chunk_len);
+      CopyFromHostToCUDADeviceAsync<int64_t>(recv_dev.RawData(), recv_host.data(), chunk_len, stream, __FILE__, __LINE__);
+      CUDASingleGPUTreeLearner::LaunchNCCLScatterLevelRSQuant(
+          recv_dev.RawDataReadOnly(), nullptr,
+          gather_idx_dev.RawDataReadOnly() + static_cast<size_t>(dst) * kSliceBins,
+          descs_dev.RawDataReadOnly(), kSliceBins, rank_my_bins[dst], kMaxSplits, stream, dls_dev.RawDataReadOnly());
+      ASSERT_EQ(cudaStreamSynchronize(stream), cudaSuccess);
+
+      std::vector<int64_t> after(sentinel.size(), 0);
+      CopyFromCUDADeviceToHost<int64_t>(after.data(), reinterpret_cast<const int64_t*>(hists_dev.RawDataReadOnly()),
+                                        after.size(), __FILE__, __LINE__);
+      const int32_t* p0_after = reinterpret_cast<const int32_t*>(after.data());
+      for (int i = 0; i < rank_my_bins[dst]; ++i) {
+        const int b = gather_idx[static_cast<size_t>(dst) * kSliceBins + i];
+        // Pair 0 (16-bit): all 4 ranks contributed: sum(r+1) = 10
+        EXPECT_EQ(static_cast<int16_t>(p0_after[b] >> 16), static_cast<int16_t>(100 - 4 * b));
+        EXPECT_EQ(static_cast<uint16_t>(p0_after[b] & 0x0000ffff), static_cast<uint16_t>(50 + 4 * b));
+        // Pair 1 (32-bit): ranks 0, 1, 3 contributed (rank 2 had 0 local rows): sum(r+1) = 1+2+4 = 7
+        const int64_t v1 = after[kFullBins + b];
+        EXPECT_EQ(static_cast<int32_t>(v1 >> 32), 7000 - 9 * b);
+        EXPECT_EQ(static_cast<uint32_t>(v1 & 0xffffffffLL), static_cast<uint32_t>(3500 + 3 * b));
+      }
+    }
+  }
+  CUDAStreamDestroy(stream);
+}
+
+TEST(CUDANCCLFoundations, CompactSplitInfoPackReduceParity) {
+  // Verify exact single-GPU-matching tie-breaking (higher gain > smaller real_feature_index >
+  // smaller threshold), invalid leaves, larger_leaf_index == -1, and dls->live_pairs guard.
+  constexpr int kNumRanks = 4;
+  constexpr int kMaxPairs = 3;
+  constexpr int kLivePairs = 2;
+  constexpr int kNumLeaves = 8;
+
+  cudaStream_t stream = CUDAStreamCreateNonBlocking();
+  Falcata::CUDADeviceLevelState dls_host{};
+  dls_host.live_pairs = kLivePairs;
+  CUDAVector<Falcata::CUDADeviceLevelState> dls_dev(1);
+  CopyFromHostToCUDADeviceAsync<Falcata::CUDADeviceLevelState>(dls_dev.RawData(), &dls_host, 1, stream, __FILE__, __LINE__);
+
+  std::vector<CUDAHybridPairDescriptor> descs_host(kMaxPairs);
+  for (int p = 0; p < kMaxPairs; ++p) descs_host[p] = {};
+  descs_host[0].smaller_leaf_index = 0;
+  descs_host[0].larger_leaf_index = 1;
+  descs_host[1].smaller_leaf_index = 2;
+  descs_host[1].larger_leaf_index = -1;  // root-like single leaf
+  descs_host[2].smaller_leaf_index = 4;  // past live_pairs -> must not be touched
+  descs_host[2].larger_leaf_index = 5;
+  CUDAVector<CUDAHybridPairDescriptor> descs_dev(kMaxPairs);
+  CopyFromHostToCUDADeviceAsync<CUDAHybridPairDescriptor>(descs_dev.RawData(), descs_host.data(), kMaxPairs, stream, __FILE__, __LINE__);
+
+  // Permuted inner -> real feature map: inner=7 maps to real=1, while inner=2 maps to real=5.
+  // So on an equal-gain tie between inner=7 (real=1) and inner=2 (real=5), inner=7 MUST win!
+  std::vector<int> inner_to_real(10, 0);
+  for (int i = 0; i < 10; ++i) inner_to_real[i] = i;
+  inner_to_real[7] = 1;
+  inner_to_real[2] = 5;
+  CUDAVector<int> inner_to_real_dev(inner_to_real.size());
+  CopyFromHostToCUDADeviceAsync<int>(inner_to_real_dev.RawData(), inner_to_real.data(), inner_to_real.size(), stream, __FILE__, __LINE__);
+
+  auto make_split = [](int leaf, bool valid, double gain, int feat, uint32_t thr, int lc, int rc) {
+    Falcata::CUDASplitInfo s;
+    s.is_valid = valid;
+    s.leaf_index = leaf;
+    s.gain = gain;
+    s.inner_feature_index = feat;
+    s.threshold = thr;
+    s.default_left = (thr & 1u) != 0;
+    s.left_sum_gradients = -1.5 * feat;
+    s.left_sum_hessians = 10.0 + lc;
+    s.left_sum_of_gradients_hessians = static_cast<int64_t>(lc) * 100;
+    s.left_count = lc;
+    s.left_gain = gain * 0.4;
+    s.left_value = 0.25 * feat;
+    s.right_sum_gradients = 1.5 * feat;
+    s.right_sum_hessians = 20.0 + rc;
+    s.right_sum_of_gradients_hessians = static_cast<int64_t>(rc) * 100;
+    s.right_count = rc;
+    s.right_gain = gain * 0.6;
+    s.right_value = -0.25 * feat;
+    return s;
+  };
+
+  const int slots = 2 * kMaxPairs;
+  std::vector<CUDASingleGPUTreeLearner::NCCLCompactSplitInfo> gathered_host(static_cast<size_t>(kNumRanks) * slots);
+
+  // Build per-rank leaf caches and pack each rank on GPU.
+  for (int r = 0; r < kNumRanks; ++r) {
+    std::vector<Falcata::CUDASplitInfo> host_leaves(kNumLeaves);
+    for (int l = 0; l < kNumLeaves; ++l) {
+      host_leaves[l] = make_split(l, false, Falcata::kMinScore, -1, 0, 0, 0);
+    }
+    // Leaf 0: exact gain tie (12.5) between rank 1 (inner=7 -> real=1, thr=3) and rank 3 (inner=2 -> real=5, thr=9)
+    // -> rank 1 wins (smaller real_feature_index, matching CUDABestSplitFinder).
+    if (r == 0) host_leaves[0] = make_split(0, true, 10.0, 1, 1, 10, 20);
+    if (r == 1) host_leaves[0] = make_split(0, true, 12.5, 7, 3, 11, 19);
+    if (r == 2) host_leaves[0] = make_split(0, false, 99.0, 0, 0, 0, 0);  // invalid -> ignored
+    if (r == 3) host_leaves[0] = make_split(0, true, 12.5, 2, 9, 12, 18);
+
+    // Leaf 1: exact (gain=5.0, feat=4) tie between rank 0 (thr=8) and rank 2 (thr=3) -> rank 2 wins (smaller thr).
+    if (r == 0) host_leaves[1] = make_split(1, true, 5.0, 4, 8, 5, 15);
+    if (r == 2) host_leaves[1] = make_split(1, true, 5.0, 4, 3, 6, 14);
+
+    // Leaf 2: all ranks invalid -> stays invalid.
+
+    CUDAVector<Falcata::CUDASplitInfo> leaves_dev(kNumLeaves);
+    CopyFromHostToCUDADeviceAsync<Falcata::CUDASplitInfo>(leaves_dev.RawData(), host_leaves.data(), kNumLeaves, stream, __FILE__, __LINE__);
+    CUDAVector<CUDASingleGPUTreeLearner::NCCLCompactSplitInfo> send_dev(slots);
+    CUDASingleGPUTreeLearner::LaunchNCCLPackLevelBestSplits(
+        descs_dev.RawDataReadOnly(), dls_dev.RawDataReadOnly(),
+        leaves_dev.RawDataReadOnly(), inner_to_real_dev.RawDataReadOnly(),
+        send_dev.RawData(), kMaxPairs, stream);
+    ASSERT_EQ(cudaStreamSynchronize(stream), cudaSuccess);
+    CopyFromCUDADeviceToHost<CUDASingleGPUTreeLearner::NCCLCompactSplitInfo>(
+        gathered_host.data() + static_cast<size_t>(r) * slots, send_dev.RawDataReadOnly(), slots, __FILE__, __LINE__);
+  }
+
+  // Reduce on GPU into fresh output buffer (with sentinel on leaf 4 to ensure live_pairs guard works).
+  std::vector<Falcata::CUDASplitInfo> out_leaves(kNumLeaves);
+  for (int l = 0; l < kNumLeaves; ++l) {
+    out_leaves[l] = make_split(l, true, 777.0, 99, 99, 1, 1);
+  }
+  CUDAVector<Falcata::CUDASplitInfo> out_dev(kNumLeaves);
+  CopyFromHostToCUDADeviceAsync<Falcata::CUDASplitInfo>(out_dev.RawData(), out_leaves.data(), kNumLeaves, stream, __FILE__, __LINE__);
+  CUDAVector<CUDASingleGPUTreeLearner::NCCLCompactSplitInfo> gathered_dev(gathered_host.size());
+  CopyFromHostToCUDADeviceAsync<CUDASingleGPUTreeLearner::NCCLCompactSplitInfo>(
+      gathered_dev.RawData(), gathered_host.data(), gathered_host.size(), stream, __FILE__, __LINE__);
+
+  CUDASingleGPUTreeLearner::LaunchNCCLReduceLevelBestSplits(
+      descs_dev.RawDataReadOnly(), dls_dev.RawDataReadOnly(),
+      gathered_dev.RawDataReadOnly(), kNumRanks, kMaxPairs, out_dev.RawData(), stream);
+  ASSERT_EQ(cudaStreamSynchronize(stream), cudaSuccess);
+  CopyFromCUDADeviceToHost<Falcata::CUDASplitInfo>(out_leaves.data(), out_dev.RawDataReadOnly(), kNumLeaves, __FILE__, __LINE__);
+  for (auto& s : out_leaves) s.ScrubDevicePointers();
+
+  // Leaf 0 -> rank 1 (gain=12.5, inner=7 / real=1, thr=3, lc=11, rc=19)
+  EXPECT_TRUE(out_leaves[0].is_valid);
+  EXPECT_DOUBLE_EQ(out_leaves[0].gain, 12.5);
+  EXPECT_EQ(out_leaves[0].inner_feature_index, 7);
+  EXPECT_EQ(out_leaves[0].threshold, 3u);
+  EXPECT_EQ(out_leaves[0].left_count, 11);
+  EXPECT_EQ(out_leaves[0].right_count, 19);
+
+  // Leaf 1 -> rank 2 (gain=5.0, feat=4, thr=3, lc=6, rc=14)
+  EXPECT_TRUE(out_leaves[1].is_valid);
+  EXPECT_DOUBLE_EQ(out_leaves[1].gain, 5.0);
+  EXPECT_EQ(out_leaves[1].inner_feature_index, 4);
+  EXPECT_EQ(out_leaves[1].threshold, 3u);
+  EXPECT_EQ(out_leaves[1].left_count, 6);
+  EXPECT_EQ(out_leaves[1].right_count, 14);
+
+  // Leaf 2 -> all ranks invalid
+  EXPECT_FALSE(out_leaves[2].is_valid);
+
+  // Leaf 4 -> beyond dls->live_pairs, sentinel untouched
+  EXPECT_TRUE(out_leaves[4].is_valid);
+  EXPECT_DOUBLE_EQ(out_leaves[4].gain, 777.0);
+  EXPECT_EQ(out_leaves[4].inner_feature_index, 99);
+
+  CUDAStreamDestroy(stream);
+}
+
+TEST(CUDANCCLFoundations, DeviceLevelChildCountsGather) {
+  constexpr int kMaxSplits = 4;
+  constexpr int kLiveSplits = 2;
+  std::vector<Falcata::CUDAHybridApplyDescriptor> apply_host(kMaxSplits);
+  for (int k = 0; k < kMaxSplits; ++k) {
+    apply_host[k] = {};
+    apply_host[k].left_leaf_index = k;
+    apply_host[k].right_leaf_index = k + 4;
+  }
+  const std::vector<data_size_t> leaf_counts = {10, 20, 30, 40, 15, 25, 35, 45};
+  Falcata::CUDADeviceLevelState dls_host{};
+  dls_host.live_splits = kLiveSplits;
+  dls_host.done = 0;
+
+  CUDAVector<Falcata::CUDAHybridApplyDescriptor> apply_dev(kMaxSplits);
+  CUDAVector<data_size_t> counts_dev(leaf_counts.size());
+  CUDAVector<Falcata::CUDADeviceLevelState> dls_dev(1);
+  CUDAVector<data_size_t> out_dev(2 * kMaxSplits);
+  cudaStream_t stream = CUDAStreamCreateNonBlocking();
+  CopyFromHostToCUDADeviceAsync<Falcata::CUDAHybridApplyDescriptor>(apply_dev.RawData(), apply_host.data(), kMaxSplits, stream, __FILE__, __LINE__);
+  CopyFromHostToCUDADeviceAsync<data_size_t>(counts_dev.RawData(), leaf_counts.data(), leaf_counts.size(), stream, __FILE__, __LINE__);
+  CopyFromHostToCUDADeviceAsync<Falcata::CUDADeviceLevelState>(dls_dev.RawData(), &dls_host, 1, stream, __FILE__, __LINE__);
+  CUDASingleGPUTreeLearner::LaunchNCCLGatherLevelChildCounts(
+      apply_dev.RawDataReadOnly(), counts_dev.RawDataReadOnly(), dls_dev.RawDataReadOnly(),
+      out_dev.RawData(), kMaxSplits, stream);
+  ASSERT_EQ(cudaStreamSynchronize(stream), cudaSuccess);
+  std::vector<data_size_t> out_host(2 * kMaxSplits, -1);
+  CopyFromCUDADeviceToHost<data_size_t>(out_host.data(), out_dev.RawDataReadOnly(), out_host.size(), __FILE__, __LINE__);
+  EXPECT_EQ(out_host, (std::vector<data_size_t>{10, 15, 20, 25, 0, 0, 0, 0}));
+
+  // When dls->done == 1, all child counts must gather as 0.
+  dls_host.done = 1;
+  CopyFromHostToCUDADeviceAsync<Falcata::CUDADeviceLevelState>(dls_dev.RawData(), &dls_host, 1, stream, __FILE__, __LINE__);
+  CUDASingleGPUTreeLearner::LaunchNCCLGatherLevelChildCounts(
+      apply_dev.RawDataReadOnly(), counts_dev.RawDataReadOnly(), dls_dev.RawDataReadOnly(),
+      out_dev.RawData(), kMaxSplits, stream);
+  ASSERT_EQ(cudaStreamSynchronize(stream), cudaSuccess);
+  CopyFromCUDADeviceToHost<data_size_t>(out_host.data(), out_dev.RawDataReadOnly(), out_host.size(), __FILE__, __LINE__);
+  EXPECT_EQ(out_host, std::vector<data_size_t>(2 * kMaxSplits, 0));
+  CUDAStreamDestroy(stream);
+}
+
 #ifdef USE_NCCL
+
+TEST(CUDANCCLFoundations, SingleRankNCCLReduceScatterAndAllGatherSmoke) {
+  if (!Falcata::NcclShim::Available()) {
+    GTEST_SKIP() << "libnccl.so.2 is not discoverable on this host";
+  }
+  Falcata::NCCLTopology topology(0, 1, "", 128);
+  topology.InitNCCL();
+  ncclComm_t comm = topology.nccl_communicator(0);
+  ASSERT_NE(comm, nullptr);
+  EXPECT_EQ(Falcata::NCCLCommCount(comm), 1);
+
+  cudaStream_t nb = CUDAStreamCreateNonBlocking();
+  CUDAVector<int64_t> buf(4);
+  const std::vector<int64_t> in = {101, -202, 303, -404};
+  CopyFromHostToCUDADeviceAsync<int64_t>(buf.RawData(), in.data(), in.size(), nb, __FILE__, __LINE__);
+  Falcata::NCCLReduceScatter<int64_t>(buf.RawDataReadOnly(), buf.RawData(), in.size(),
+                                      ncclInt64, ncclSum, comm, nb);
+  ASSERT_EQ(cudaStreamSynchronize(nb), cudaSuccess);
+  std::vector<int64_t> out(4, 0);
+  CopyFromCUDADeviceToHost<int64_t>(out.data(), buf.RawDataReadOnly(), out.size(), __FILE__, __LINE__);
+  EXPECT_EQ(out, in);
+
+  CUDAVector<uint8_t> send_bytes(16);
+  CUDAVector<uint8_t> recv_bytes(16);
+  std::vector<uint8_t> in_bytes(16);
+  for (size_t i = 0; i < 16; ++i) in_bytes[i] = static_cast<uint8_t>(i * 7 + 3);
+  CopyFromHostToCUDADeviceAsync<uint8_t>(send_bytes.RawData(), in_bytes.data(), in_bytes.size(), nb, __FILE__, __LINE__);
+  Falcata::NCCLAllGather<uint8_t>(send_bytes.RawDataReadOnly(), recv_bytes.RawData(),
+                                  in_bytes.size(), ncclUint8, comm, nb);
+  ASSERT_EQ(cudaStreamSynchronize(nb), cudaSuccess);
+  std::vector<uint8_t> out_bytes(16, 0);
+  CopyFromCUDADeviceToHost<uint8_t>(out_bytes.data(), recv_bytes.RawDataReadOnly(), out_bytes.size(), __FILE__, __LINE__);
+  EXPECT_EQ(out_bytes, in_bytes);
+  CUDAStreamDestroy(nb);
+}
 
 TEST(CUDANCCLFoundations, SingleRankNCCLSmokeLeafSplitsAndDiscretizerParity) {
   if (!Falcata::NcclShim::Available()) {
