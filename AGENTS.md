@@ -33,6 +33,17 @@ Why: Falcata's value is low-latency, low-overhead training and inference. Logic
 in a binding is slower, gets duplicated (or goes missing) across languages, and
 cannot be used by C/C++ callers or embedded deployments.
 
+## Comparing Falcata with other systems
+
+Before you run, publish or repeat a comparison with AutoGluon, FLAML or any other
+AutoML system, read "Comparing against other AutoML systems" in
+[benchmarks/README.md](benchmarks/README.md). The rule most easily broken: **every
+system must optimise the same metric it is ranked by**, with the same time limit
+and hardware. Record results through `benchmarks/fair_comparison.py`, which
+refuses to tabulate runs made under different rules, and do not write "beats"
+unless its interval excludes zero. If an existing table breaks these rules, say so
+instead of quoting it.
+
 ## Building and testing
 
 - Lint and format with the repository's own configuration:

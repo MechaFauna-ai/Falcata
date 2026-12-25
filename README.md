@@ -190,15 +190,12 @@ TabM (tuned + ensembled) on **52.9%** (27/51); pure-tree `preset="standard"`
 breaks **1400 Elo** while beating CatBoost (tuned + ensembled) on **58.8%**
 (30/51) in **13.9 s/1K** median training time.
 
-On the 10-dataset **Imbalanced AutoML** benchmark (`selector="pr_auc_blend"`,
-matched `time_limit=240` s per dataset), `DiverseEnsemble` beats AutoGluon-Best
-(`0.50250`, 2,429.7 s fit, 46.1 s infer) on both `preset="max"` (**`0.50321`**
-mean PR-AUC, `+0.00071`, 1,576.9 s fit, 2.18 s infer — **21.1×** faster
-inference) and pure-tree `preset="standard"` (**`0.50295`** mean PR-AUC,
-`+0.00045`, 1,458.7 s fit, 0.87 s infer — **53.1×** faster inference), while
-`preset="fast"` reaches **`0.50188`** in **487.0 s** total fit (**5.0×** faster
-training and **94.7×** faster inference than AutoGluon-Best), well ahead of
-AutoGluon-Medium (`0.49216`) and FLAML (`0.48598`).
+On ten imbalanced datasets (`selector="pr_auc_blend"`, `time_limit=240` s,
+one split each), pure-tree `preset="standard"` has a higher PR-AUC than a single
+5-fold Falcata GBDT on **8 of 10** (median gain 1.0%). Falcata's presets were
+tuned on these datasets, so read this as a development result. A comparison with
+other AutoML systems is being rerun with every system optimising the same metric;
+see the [comparison rules](https://github.com/MechaFauna-ai/Falcata/blob/master/benchmarks/README.md#comparing-against-other-automl-systems).
 
 Correctness discipline
 ----------------------
