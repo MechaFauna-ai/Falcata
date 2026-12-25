@@ -16,40 +16,32 @@ namespace Falcata {
 
 namespace cuda_multiclass_detail {
 
-// cuda_plan key softmax_fp64_lean: cancellation-free reduced-FP64 multiclass softmax for num_class <= 32 when
-// score_t is float.
+// cuda_plan key softmax_fp64_lean: cancellation-free double-float (hi + lo, ~48 bits via strict round-to-nearest FP32
+// FMA) multiclass softmax for num_class <= 32 when score_t is float. Eliminates the FP64 pipe bottleneck on 1/32- and
+// 1/64-rate FP64 GPUs (sm_75/86/89/120): only the N-1 logit differences d = s[k] - wmax execute on the FP64 pipe
+// (preserving exact cancellation for arbitrary score offsets); the wmax scan and d range checks use order-preserving
+// integer bit operations, and exp(d), wsum, reciprocal Newton step, probabilities, gradients, hessians, and rounding
+// certification run entirely in zero-FP64 LeanDF.
 //
-// Why cancellation-free: the naive lean softmax loses precision in (1 - p[kmax]) and (p[kmax] - 1) as p[kmax] -> 1.
-// Instead we find kmax = argmax_k s[k] (e[kmax] = 1.0 exact), compute e[k] = exp(s[k] - wmax) for k != kmax, sum
-// S_other = sum_{k != kmax} e[k] >= 0, form wsum = 1.0 + S_other, and compute inv_wsum = 1 / wsum once per row via
-// __frcp_rn + one double Newton step. Then:
-//   - for k != kmax: p[k] = e[k] * inv_wsum <= 0.5, so 1 - p[k] >= 0.5 and |p[k] - 1| >= 0.5 (zero cancellation);
-//   - for k == kmax: 1 - p[kmax] = S_other * inv_wsum = qmax (zero cancellation in our evaluation!).
+// Why cancellation-free:
+//   - For k != kmax: p[k] = e[k] * inv_wsum <= 0.5, so 1 - p[k] >= 0.5 and |p[k] - 1| >= 0.5 (zero cancellation).
+//   - For k == kmax: 1 - p[kmax] = S_other * inv_wsum = qmax (zero cancellation in our evaluation).
 //
-// Error bounds vs the original double expression (N = num_class <= 32):
-//   - SoftmaxLeanExpNeg(d) for d in [-700, 0] uses a 512-entry table (k = rint(d_rn * 512/ln2), |k - d*512/ln2| <=
-//     0.545 accounting for float rounding of d near -700, so |r| <= 0.000738; single FMA reduction omitting lo:
-//     |k * lo| <= 2.34e-14 < 2^-45.27), fp32 tail = rf^2 * (1/2 + rf/6 + rf^2/24) (error <= 2^-22 * 2.73e-7 = 6.5e-14),
-//     dr = r + tail, scaled = fma(dr, tbl, tbl): ONLY 3 FP64 ops per exp, total relative error < 2^-43.1 (measured max
-//     2^-43.79).
-//   - S_other (<= 31 non-negative adds): < 2^-43.0; wsum = 1 + S_other: < 2^-43.0; inv_wsum (one Newton step from
-//     __frcp_rn(LeanRoundToFloat(wsum)), error <= 2^-46): < 2^-42.8 relative to 1 / wsum*.
-//   - Original kernel's wsum_orig has relative error < 2^-47.9 and absolute error <= (N - 1)*2^-53*wsum + 2^-51*S_other,
-//     so p_orig[k] for k != kmax is within 2^-41.9 (< 2200 double ulps) of our p[k]; margin 4096 ulps for p/g and
-//     6144 ulps for h (>2x slack).
-//   - For k == kmax:
-//     (1) If S_other < 2^-55, then sum_{k != kmax} e_orig[k] < 2^-54 < 0.5 * ulp(1.0), so wsum_orig == 1.0
-//         bit-for-bit, p_orig[kmax] == 1.0 exact, g_orig = (label == kmax ? +0.0 : weight), and h_orig = +0.0 exact.
-//     (2) Otherwise, original double cancellation in 1 - 1/wsum_orig satisfies |q_orig - q*| <= N * 2^-53 + 2^-50.5*q*,
-//         so margin = 4096 (or 6144 for h) + 1.25 * N / LeanRoundToFloat(qmax).
-//     (3) If that kmax margin fails (e.g. S_other in [2^-55, 1e-5]) and S_other < 0.25, we sum e[k] in exact class
-//         order using Dekker's FastTwoSum to certify wsum_ord == wsum_orig bit-for-bit (fails only when an addition
-//         lands within 2^-41 * S_other of a double midpoint of 1.0, < 0.5% at 1e-6 and < 1e-6 at 1e-10!), then run
-//         ONE exact FP64 division 1.0 / wsum_ord for kmax alone without recomputing any exp().
-//   - Underflow to +0.0f: for proven non-negative quantities with margin < 2^27 (relative error <= margin * 2^-52 <
-//     2^-25), any double in [0, 2^-151) implies original double in [0, 2^-151 * (1 + 2^-25) < 2^-150 = 0.5 *
-//     FLT_TRUE_MIN), which provably rounds to +0.0f.
-//   - Any row still failing a check runs MulticlassSoftmaxExactFallback (the exact original double expression).
+// Certified error bounds vs the original double expression (N = num_class <= 32, factor in (0, 16], d in [-40, 0]):
+//   - LeanExpDF(d) for d in [-40, -2^-50]: relative error < 2^-43.3 + 2^-44.5 * 40 < 2^-39.0 (measured max < 2^-40.5);
+//     for d in [-2^-50, 0]: e^d = 1 to within 2^-50.
+//   - Unweighted d < -115: e^d < 2^-165, so pk < 2^-165 and factor * pk * (1 - pk) < 2^-161 << 2^-150 = 0.5 *
+//     FLT_TRUE_MIN, provably rounding to +0.0f (and pk - 1 to -1.0f), with < 2^-160 effect on wsum >= 1.
+//   - S_other (<= 31 non-negative DF adds), wsum = 1 + S_other, one DF Newton step for inv_wsum, and pk/omp/h:
+//     certified with >= 2x analytical slack (and >5x vs measured max) by eps_g = 2^-38 and eps_h = 2^-37 (plus
+//     1.5 * N * 2^-53 / qmax for original double cancellation at k == kmax). LeanSettledDF enforces [2^-60, 2^97)
+//     for every accepted output (FTZ-safe; intermediate pk near d = -40 with N = 32 can reach ~2^-63 and falls back).
+//   - For high-confidence k == kmax:
+//     (1) S_other < 2^-55 proves wsum_orig == 1.0 exact -> p[kmax] == 1.0 exact, g_kmax = (label==kmax ? 0 : w), h = 0.
+//     (2) If kmax's cancellation margin fails while S_other < 0.25, exact class-order Dekker FastTwoSum certifies
+//         wsum_ord == wsum_orig bit-for-bit (widened error terms 2^-38 / 2^-39 for LeanExpDF), paying ONE FP64
+//         division for kmax alone without recomputing any exp().
+//   - Any row still failing a check runs MulticlassSoftmaxExactFallback (the original double expression).
 
 template <bool USE_WEIGHT, int MAX_CLASS>
 __device__ __noinline__ void MulticlassSoftmaxExactFallback(
@@ -120,6 +112,11 @@ GetGradientsKernel_MulticlassSoftmaxRegistersLean(
 
   [[maybe_unused]] uint32_t fallback_rows = 0;
 
+  // Factor is uniform across all rows in the grid; convert to LeanDF once outside the row loop.
+  LeanDF factor_df{0.0f, 0.0f};
+  const bool factor_ok = (num_class >= 2) && LeanDoubleToDF(factor, &factor_df) &&
+                         LeanDFInSafeRange(factor_df.hi) && (factor_df.hi > 0.0f) && (factor_df.hi <= 16.0f);
+
 #pragma unroll 1
   for (int r = 0; r < kRows; ++r) {
     const data_size_t row_offset = static_cast<data_size_t>(r * kSoftmaxLeanBlockSize);
@@ -136,99 +133,136 @@ GetGradientsKernel_MulticlassSoftmaxRegistersLean(
     }
     const data_size_t data_index = chunk_start + local_row;
     const int label = static_cast<int>(cuda_labels[data_index]);
-    const double weight = USE_WEIGHT ? static_cast<double>(cuda_weights[data_index]) : 1.0;
+    const label_t weight_raw = USE_WEIGHT ? cuda_weights[data_index] : static_cast<label_t>(1.0f);
 
-    bool ok = (num_class >= 2) && LeanWideNormal(factor);
+    bool ok = factor_ok;
+    float weight_f = 1.0f;
+    LeanDF weight_df{1.0f, 0.0f};
     if (USE_WEIGHT) {
-      ok = ok && LeanWideNormal(weight) && (weight > 0.0);
+      if constexpr (std::is_same<label_t, float>::value) {
+        weight_f = weight_raw;
+        ok = ok && (weight_f > 0.0f) && LeanDFInSafeRange(weight_f);
+      } else {
+        const double weight_d = static_cast<double>(weight_raw);
+        ok = ok && (weight_d > 0.0) && LeanDoubleToDF(weight_d, &weight_df) && LeanDFInSafeRange(weight_df.hi);
+      }
     }
 
-    double p[MAX_CLASS];
+    // Reuse the same 64-bit register slots for raw double scores (pass 1) and LeanDF exp values (passes 2-3).
+    union ScoreOrDF {
+      double d;
+      LeanDF df;
+    };
+    ScoreOrDF p[MAX_CLASS];
 #pragma unroll
     for (int k = 0; k < MAX_CLASS; ++k) {
       // Unconditionally define every p[k] so nvvm emits no loop-carried PHI nodes across the r-loop.
-      p[k] = (k < num_class) ? cuda_scores[stride * k + data_index] : 0.0;
+      p[k].d = (k < num_class) ? cuda_scores[stride * k + data_index] : 0.0;
     }
-    double wmax = p[0];
+    // Order-preserving integer key for finite IEEE-754 doubles (avoids FP64 DSETP instructions on sm_75/86/89/120).
+    // Reject any NaN or +-Inf score via biased exponent == 0x7ff.
+    auto score_key = [&](const double v) -> int64_t {
+      const int64_t b = static_cast<int64_t>(__double_as_longlong(v));
+      if ((static_cast<uint64_t>(b) & 0x7ff0000000000000ull) == 0x7ff0000000000000ull) {
+        ok = false;
+      }
+      return b ^ ((b >> 63) & 0x7fffffffffffffffll);
+    };
+    double wmax = p[0].d;
+    int64_t wmax_key = score_key(wmax);
     int kmax = 0;
 #pragma unroll
     for (int k = 1; k < MAX_CLASS; ++k) {
       if (k < num_class) {
-        if (p[k] > wmax) {
-          wmax = p[k];
+        const int64_t key = score_key(p[k].d);
+        if (key > wmax_key) {
+          wmax_key = key;
+          wmax = p[k].d;
           kmax = k;
         }
       }
     }
-    const unsigned long long wmax_exp =  // NOLINT(runtime/int)
-      static_cast<unsigned long long>(__double_as_longlong(wmax)) & 0x7ff0000000000000ull;  // NOLINT(runtime/int)
-    if (wmax_exp == 0x7ff0000000000000ull) {
-      ok = false;
-    }
 
-    double s_other = 0.0;
-    double e_label = 0.0;
+    LeanDF s_other{0.0f, 0.0f};
 #pragma unroll
     for (int k = 0; k < MAX_CLASS; ++k) {
       if (k < num_class && k != kmax) {
-        const double d = p[k] - wmax;
-        double ek = 0.0;
-        // Under USE_WEIGHT, require d >= -650.0 so e[k] >= exp(-650) > 2^-938 and pk, h stay strictly inside
-        // LeanWideNormal (>= 2^-959) before multiplying by weight (rows with d < -650 fall back so extreme
-        // weights like 1e300 cannot turn a clamped 0 into a wrong float). Unweighted rows safely clamp d < -700.0
-        // (e[k] < 2^-1009 << 0.5 * FLT_TRUE_MIN) to 0.0.
-        if (!(d <= 0.0)) {
+        const double d = p[k].d - wmax;
+        const unsigned long long dbits = static_cast<unsigned long long>(__double_as_longlong(d));  // NOLINT(runtime/int)
+        const unsigned long long dmag = dbits & 0x7fffffffffffffffull;  // NOLINT(runtime/int)
+        const bool is_neg_or_zero = (dbits == 0ull) || ((dbits >> 63) != 0ull);
+        LeanDF ek{0.0f, 0.0f};
+        if (!is_neg_or_zero || dmag >= 0x7ff0000000000000ull) {
           ok = false;
-        } else if (d >= (USE_WEIGHT ? -650.0 : -700.0)) {
-          ek = SoftmaxLeanExpNeg(d);
-          s_other += ek;
-        } else if (USE_WEIGHT) {
+        } else if (dmag <= 0x4044000000000000ull) {  // -40.0 <= d <= 0.0
+          if (dmag <= 0x3cd0000000000000ull) {       // -2^-50 <= d <= 0.0
+            ek = {1.0f, 0.0f};
+          } else {
+            LeanDF d_df;
+            if (!LeanDoubleToDF(d, &d_df)) {
+              ok = false;
+            } else {
+              ek = LeanExpDF(d_df);
+            }
+          }
+          s_other = LeanDFAdd(s_other, ek);
+        } else if (!USE_WEIGHT && dmag > 0x405cc00000000000ull) {  // d < -115.0 (finite)
+          // e^d < 2^-165 -> pk and factor * pk * (1 - pk) < 2^-161 << 0.5 * FLT_TRUE_MIN, provably +0.0f.
+          ek = {0.0f, 0.0f};
+        } else {
           ok = false;
         }
-        p[k] = ek;
-        if (k == label) {
-          e_label = ek;
-        }
+        p[k].df = ek;
       }
     }
 
     if (ok) {
-      const double wsum = 1.0 + s_other;
-      const double inv0 = LeanFloatToDouble(__frcp_rn(LeanRoundToFloat(wsum)));
-      const double inv_wsum = fma(fma(-wsum, inv0, 1.0), inv0, inv0);
-      const double f_inv = factor * inv_wsum;
+      const LeanDF wsum_s = LeanTwoSum(1.0f, s_other.hi);
+      const LeanDF wsum = LeanQuickTwoSum(wsum_s.hi, __fadd_rn(wsum_s.lo, s_other.lo));
+      const float inv0 = __frcp_rn(wsum.hi);
+      const LeanDF r_inv = LeanDFSub({1.0f, 0.0f}, LeanDFMulF(wsum, inv0));
+      const LeanDF inv_wsum = LeanTwoSum(inv0, __fmul_rn(r_inv.hi, inv0));
+      const LeanDF f_inv = LeanDFMul(factor_df, inv_wsum);
 
       // Precompute k == kmax ONCE per row (outside the unrolled class loop)
       float g_kmax_out = 0.0f;
       float h_kmax_out = 0.0f;
       bool kmax_ok = true;
-      if (s_other < 0x1.0p-55) {
-        // Proven wsum_orig == 1.0 exact -> p_max_orig == 1.0 exact -> (1 - p_max_orig) == +0.0 exact
-        g_kmax_out = (label == kmax) ? 0.0f : (USE_WEIGHT ? static_cast<float>(weight) : 1.0f);
+      if (s_other.hi < 0x1.0p-55f) {
+        // Proven sum e_orig[k] < 2^-54 < 0.5 * ulp(1.0) -> wsum_orig == 1.0 exact -> p_max_orig == 1.0 exact.
+        g_kmax_out = (label == kmax) ? 0.0f : (USE_WEIGHT ? static_cast<float>(weight_raw) : 1.0f);
         h_kmax_out = 0.0f;
       } else {
-        const double qmax = s_other * inv_wsum;
-        const float qmax_f = LeanRoundToFloat(qmax);
-        if (!(qmax_f > 0.0f)) {
+        const LeanDF qmax = LeanDFMul(s_other, inv_wsum);
+        if (!LeanDFInSafeRange(qmax.hi)) {
           kmax_ok = false;
         } else {
-          const float qmax_cancel_margin = 1.25f * static_cast<float>(num_class) / qmax_f;
-          const double g_val = (label == kmax) ? -qmax : inv_wsum;
-          const double h_val = f_inv * qmax;
-          const double gw = USE_WEIGHT ? (g_val * weight) : g_val;
-          const double hw = USE_WEIGHT ? (h_val * weight) : h_val;
-          const float g_margin = (label == kmax) ? (4096.0f + qmax_cancel_margin) : 4096.0f;
-          const float h_margin = 6144.0f + qmax_cancel_margin;
-          if (!LeanSettledFloat(gw, g_margin, &g_kmax_out) ||
-              !LeanSettledNonNegFloat(hw, h_margin, &h_kmax_out)) {
+          const float cancel_rel =
+            __fmul_rn(__fmul_rn(1.5f * static_cast<float>(num_class), 0x1.0p-53f), __frcp_rn(qmax.hi));
+          LeanDF gv = (label == kmax) ? LeanDF{-qmax.hi, -qmax.lo} : inv_wsum;
+          LeanDF hv = LeanDFMul(f_inv, qmax);
+          if (USE_WEIGHT) {
+            if (!LeanDFInSafeRange(gv.hi) || !LeanDFInSafeRange(hv.hi)) {
+              kmax_ok = false;
+            } else if constexpr (std::is_same<label_t, float>::value) {
+              gv = LeanDFMulF(gv, weight_f);
+              hv = LeanDFMulF(hv, weight_f);
+            } else {
+              gv = LeanDFMul(gv, weight_df);
+              hv = LeanDFMul(hv, weight_df);
+            }
+          }
+          const float eps_g = (label == kmax) ? __fadd_rn(0x1.0p-38f, cancel_rel) : 0x1.0p-38f;
+          const float eps_h = __fadd_rn(0x1.0p-37f, cancel_rel);
+          if (kmax_ok && (!LeanSettledDF(gv, eps_g, &g_kmax_out) || !LeanSettledDF(hv, eps_h, &h_kmax_out))) {
             kmax_ok = false;
           }
         }
       }
 
-      // If kmax failed the cancellation margin (e.g. S_other in [2^-55, 1e-5]), try to certify exact class-order
-      // wsum_ord == wsum_orig via Dekker's FastTwoSum so we only pay ONE FP64 division (zero exp() calls!).
-      if (!kmax_ok && s_other < 0.25) {
+      // If kmax failed the cancellation margin (e.g. S_other in [2^-55, 1e-5]) and S_other < 0.25, certify exact
+      // class-order wsum_ord == wsum_orig via Dekker's FastTwoSum so we pay ONE FP64 division (zero exp() calls!).
+      if (!kmax_ok && s_other.hi < 0.25f) {
         bool wsum_exact = true;
         double acc = 0.0;
         bool seen_kmax = false;
@@ -238,22 +272,25 @@ GetGradientsKernel_MulticlassSoftmaxRegistersLean(
             if (k == kmax) {
               const double s = __dadd_rn(1.0, acc);
               const double rem = __dsub_rn(acc, __dsub_rn(s, 1.0));
-              const double err = acc * 0x1.0p-41 + 0x1.0p-90;
+              const double err = acc * 0x1.0p-38 + 0x1.0p-90;
               if (!(fabs(rem) + err < 0x1.0p-53)) {
                 wsum_exact = false;
               }
               acc = s;
               seen_kmax = true;
-            } else if (!seen_kmax) {
-              acc = __dadd_rn(acc, p[k]);
             } else {
-              const double s = __dadd_rn(acc, p[k]);
-              const double rem = __dsub_rn(p[k], __dsub_rn(s, acc));
-              const double err = p[k] * 0x1.0p-42 + 0x1.0p-90;
-              if (!(fabs(rem) + err < 0x1.0p-53)) {
-                wsum_exact = false;
+              const double pk_d = static_cast<double>(p[k].df.hi) + static_cast<double>(p[k].df.lo);
+              if (!seen_kmax) {
+                acc = __dadd_rn(acc, pk_d);
+              } else {
+                const double s = __dadd_rn(acc, pk_d);
+                const double rem = __dsub_rn(pk_d, __dsub_rn(s, acc));
+                const double err = pk_d * 0x1.0p-38 + 0x1.0p-90;
+                if (!(fabs(rem) + err < 0x1.0p-53)) {
+                  wsum_exact = false;
+                }
+                acc = s;
               }
-              acc = s;
             }
           }
         }
@@ -263,24 +300,15 @@ GetGradientsKernel_MulticlassSoftmaxRegistersLean(
             g_kmax_out = static_cast<float>(label == kmax ? pk - 1.0f : pk);
             h_kmax_out = static_cast<float>(factor * pk * (1.0f - pk));
           } else {
-            g_kmax_out = static_cast<float>(label == kmax ? (pk - 1.0f) * weight : pk * weight);
-            h_kmax_out = static_cast<float>((factor * pk * (1.0f - pk)) * weight);
+            const double weight_d = static_cast<double>(weight_raw);
+            g_kmax_out = static_cast<float>(label == kmax ? (pk - 1.0f) * weight_d : pk * weight_d);
+            h_kmax_out = static_cast<float>((factor * pk * (1.0f - pk)) * weight_d);
           }
           kmax_ok = true;
         }
       }
       if (!kmax_ok) {
         ok = false;
-      }
-
-      // Precompute k == label (when label != kmax) ONCE per row (1 DFMA instead of num_class DADDs)
-      float g_label_out = 0.0f;
-      if (ok && label != kmax && label >= 0 && label < num_class) {
-        const double g_val = fma(e_label, inv_wsum, -1.0);
-        const double gw = USE_WEIGHT ? (g_val * weight) : g_val;
-        if (!LeanSettledFloat(gw, 4096.0f, &g_label_out)) {
-          ok = false;
-        }
       }
 
       if (ok) {
@@ -290,18 +318,30 @@ GetGradientsKernel_MulticlassSoftmaxRegistersLean(
             float g_out = g_kmax_out;
             float h_out = h_kmax_out;
             if (k != kmax) {
-              const double pk = p[k] * inv_wsum;
-              const double fp = p[k] * f_inv;
-              const double h_val = fma(-pk, fp, fp);
-              const double hw = USE_WEIGHT ? (h_val * weight) : h_val;
-              if (!LeanSettledNonNegFloat(hw, 6144.0f, &h_out)) {
-                ok = false;
-              }
-              if (k == label) {
-                g_out = g_label_out;
+              const LeanDF ek = p[k].df;
+              if (ek.hi == 0.0f) {
+                g_out = (k == label) ? -1.0f : 0.0f;
+                h_out = 0.0f;
               } else {
-                const double gw = USE_WEIGHT ? (pk * weight) : pk;
-                if (!LeanSettledNonNegFloat(gw, 4096.0f, &g_out)) {
+                const LeanDF pk = LeanDFMul(ek, inv_wsum);
+                const LeanDF fp = LeanDFMul(ek, f_inv);
+                // k != kmax implies pk <= 0.5 < 1.0, so 1.0 >= |pk.hi| holds strictly for QuickTwoSum.
+                const LeanDF omp_s = LeanQuickTwoSum(1.0f, -pk.hi);
+                const LeanDF omp = LeanQuickTwoSum(omp_s.hi, __fsub_rn(omp_s.lo, pk.lo));
+                LeanDF hv = LeanDFMul(fp, omp);
+                LeanDF gv = (k == label) ? LeanDF{-omp.hi, -omp.lo} : pk;
+                if (USE_WEIGHT) {
+                  if (!LeanDFInSafeRange(gv.hi) || !LeanDFInSafeRange(hv.hi)) {
+                    ok = false;
+                  } else if constexpr (std::is_same<label_t, float>::value) {
+                    gv = LeanDFMulF(gv, weight_f);
+                    hv = LeanDFMulF(hv, weight_f);
+                  } else {
+                    gv = LeanDFMul(gv, weight_df);
+                    hv = LeanDFMul(hv, weight_df);
+                  }
+                }
+                if (ok && (!LeanSettledDF(gv, 0x1.0p-38f, &g_out) || !LeanSettledDF(hv, 0x1.0p-37f, &h_out))) {
                   ok = false;
                 }
               }
@@ -316,8 +356,9 @@ GetGradientsKernel_MulticlassSoftmaxRegistersLean(
 
     if (!ok) {
       if constexpr (!FUSE_MINMAX) {
+        const double weight_d = USE_WEIGHT ? static_cast<double>(weight_raw) : 1.0;
         MulticlassSoftmaxExactFallback<USE_WEIGHT, MAX_CLASS>(
-          cuda_scores, label, weight, factor, num_class, num_data, data_index,
+          cuda_scores, label, weight_d, factor, num_class, num_data, data_index,
           cuda_out_gradients, cuda_out_hessians);
       } else {
         fallback_rows |= (1u << r);
