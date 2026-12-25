@@ -782,7 +782,7 @@ void CUDASingleGPUTreeLearner::BeforeTrain() {
           (!cuda_histogram_constructor_->is_4bit_rowdata() &&
            cuda_histogram_constructor_->num_feature_partitions() >= 4)));
       const bool pack_gh_want = pack_plan.partition_pack_gh && pack_gh_pays && use_hybrid_growth_ &&
-        vec_num_targets_ <= 1 && nccl_communicator_ == nullptr && fp_merge_state_ == nullptr && !config_->linear_tree;
+        vec_num_targets_ <= 1 && fp_merge_state_ == nullptr && !config_->linear_tree;
       const bool pack_gh_active = cuda_data_partition_->SetQuantizedGradHess(
         pack_gh_want ? reinterpret_cast<const int32_t*>(cuda_gradient_discretizer_->discretized_gradients_and_hessians())
                      : nullptr);
@@ -805,14 +805,14 @@ void CUDASingleGPUTreeLearner::BeforeTrain() {
                           fp_merge_state_ == nullptr && HybridGrowthUsable() &&
                           (!UseSelectiveGrowth() || selective_multiclass_defer);
     // cuda_plan key discretize_root_sums: fuse the per-1024-row chunk root sums (and plane scale snapshot) into
-    // DiscretizeGradientsKernel on unbagged scalar single-GPU trees, skipping CUDAInitValuesChunkWarpKernel and
-    // PDL-chaining directly into CUDAInitValuesKernel4 -> InitValuesEmptyKernel before the histogram memset
+    // DiscretizeGradientsKernel on unbagged scalar trees (both single-GPU and data-parallel NCCL), skipping
+    // CUDAInitValuesChunkWarpKernel (single-GPU PDL-chains into CUDAInitValuesKernel4; NCCL feeds ReduceGradKernel
+    // -> grouped AllReduce -> CUDAInitSetValuesKernel)
     const bool fuse_root_sums =
         FalcataPlan::Get().discretize_root_sums &&
         leaf_splits_init_indices == nullptr &&
         root_num_data == num_data_ &&
         vec_num_targets_ <= 1 &&
-        nccl_communicator_ == nullptr &&
         num_data_ > 0 &&
         cuda_gradient_discretizer_->num_reduce_blocks() ==
             cuda_smaller_leaf_splits_->num_blocks_init_from_gradients();
@@ -942,7 +942,7 @@ void CUDASingleGPUTreeLearner::BeforeTrain() {
     // discarded, but the fused fill still runs for the pair-joint code view it writes (pair_code5), which the bagged
     // levels' gathering construct reads like the unbagged ones
     const bool fused_root_shape = FalcataPlan::Get().fused_root_hist && config_->use_quantized_grad &&
-      use_hybrid_growth_ && vec_num_targets_ <= 1 && nccl_communicator_ == nullptr;
+      use_hybrid_growth_ && vec_num_targets_ <= 1;
     const bool root_is_every_row = !cuda_data_partition_->use_bagging() && root_num_data == num_data_;
     const bool bagged_code_view = FalcataPlan::Get().bagged_code_view && cuda_data_partition_->use_bagging();
     const bool allow_code5 = !BuildsOneByteSplitView();
@@ -977,13 +977,17 @@ void CUDASingleGPUTreeLearner::BeforeTrain() {
       // cuda_plan key tree_meta_batch: the uploads from here to the compact fill go out as one copy and one scatter
       // (flushed before the fill and any other GPU operation in between, and at the end of this block)
       TreeStartMetaBatchScope meta_batch_scope(
-        FalcataPlan::Get().tree_meta_batch && AsyncTreeStart() && nccl_communicator_ == nullptr ?
+        FalcataPlan::Get().tree_meta_batch && AsyncTreeStart() ?
           &tree_meta_batch_ : nullptr);
       cuda_best_split_finder_->BeforeTrain(finder_mask);
       cuda_histogram_constructor_->SetFeatureUsedBytree(bytree_mask);
+      const bool root_hist_16bit = config_->use_quantized_grad &&
+          (nccl_communicator_ != nullptr
+               ? cuda_gradient_discretizer_->GetHistBitsInLeaf<true>(0) <= 16
+               : cuda_gradient_discretizer_->GetHistBitsInLeaf<false>(0) <= 16);
       cuda_histogram_constructor_->RequestFusedRootHist(
         fused_root_shape && (root_is_every_row || bagged_code_view),
-        config_->use_quantized_grad && cuda_gradient_discretizer_->GetHistBitsInLeaf<false>(0) <= 16,
+        root_hist_16bit,
         !root_is_every_row);
       // cuda_plan key pair_code5: no code view for a tree whose split path reads the nibble view anyway
       cuda_histogram_constructor_->AllowCode5View(allow_code5);
@@ -1070,7 +1074,7 @@ void CUDASingleGPUTreeLearner::MaybePrefillNextCompactView() {
     return;
   }
   const bool fused_root_shape = plan.fused_root_hist && config_->use_quantized_grad &&
-    use_hybrid_growth_ && vec_num_targets_ <= 1 && nccl_communicator_ == nullptr;
+    use_hybrid_growth_ && vec_num_targets_ <= 1;
   const bool root_is_every_row = !cuda_data_partition_->use_bagging();
   const bool bagged_code_view = plan.bagged_code_view && cuda_data_partition_->use_bagging();
   const bool allow_code5 = !BuildsOneByteSplitView();
@@ -2920,8 +2924,8 @@ void CUDASingleGPUTreeLearner::EnqueueLevelBestSplitSearch(const CUDATree* tree,
   // classic flow: construct -> reduce -> fix/subtract -> find.
   // the root level reuses the root histogram this tree's compact fill accumulated, if it did
   const bool use_fused_root = num_pairs == 1 && pairs[0].smaller == 0 && pairs[0].larger < 0 &&
-    nccl_communicator_ == nullptr && config_->use_quantized_grad &&
-    host_hybrid_pair_descs_[0].num_data_in_smaller_leaf == num_data_ &&
+    config_->use_quantized_grad &&
+    !cuda_data_partition_->use_bagging() && leaf_num_data_[0] == num_data_ &&
     cuda_histogram_constructor_->ConsumeFusedRootHist(host_hybrid_pair_descs_[0].smaller_num_bits <= 16);
   // cuda_plan key pair_block_map: the host leaf counts are the device structs' (under NCCL the descriptors hold
   // global counts, so the constructor gets none)
@@ -3817,9 +3821,8 @@ int CUDASingleGPUTreeLearner::TrainLevelWisePrefix(CUDATree* tree) {
     cuda_best_split_finder_->SupportsBatchedLevel();
   const bool hybrid_diag = FalcataDebug().diag;
   if (hybrid_diag) {
-    static bool diag_logged = false;
-    if (!diag_logged) {
-      diag_logged = true;
+    static std::atomic<bool> diag_logged{false};
+    if (!diag_logged.exchange(true, std::memory_order_relaxed)) {
       fprintf(stderr, "[hybrid-diag] prefix: batched_level_kernels=%d one_sync=%d\n",
                    static_cast<int>(use_batched_level_kernels),
                    static_cast<int>(UseOneSyncPrefix()));
@@ -7012,9 +7015,8 @@ void CUDASingleGPUTreeLearner::TrainSelectiveTwoSync(CUDATree* tree) {
   CHECK(vec_num_targets_ <= 1 || use_batched_level_kernels);
   const bool hybrid_diag = FalcataDebug().diag;
   if (hybrid_diag) {
-    static bool diag_logged = false;
-    if (!diag_logged) {
-      diag_logged = true;
+    static std::atomic<bool> diag_logged{false};
+    if (!diag_logged.exchange(true, std::memory_order_relaxed)) {
       fprintf(stderr, "[hybrid-diag] selective-two-sync: batched_level_kernels=%d\n",
                    static_cast<int>(use_batched_level_kernels));
       fprintf(stderr, "[hybrid-diag] %s\n", cuda_histogram_constructor_->BatchedLevelGateDiag().c_str());
@@ -11994,7 +11996,7 @@ void CUDASingleGPUTreeLearner::PrepareNCCLReduceScatterPlan(const std::vector<in
   // Contiguous bin-balanced partition of active_feats across nccl_num_ranks_ ranks,
   // deterministic from bytree_mask (identical on every rank).
   std::vector<std::vector<int>> rank_bins(static_cast<size_t>(nccl_num_ranks_));
-  nccl_rs_finder_mask_.assign(static_cast<size_t>(num_feat), 0);
+  std::vector<int8_t> candidate_finder_mask(static_cast<size_t>(num_feat), 0);
   int feat_cursor = 0;
   int64_t rem_bins = total_active_bins;
   int slice_bins = 0;
@@ -12032,7 +12034,7 @@ void CUDASingleGPUTreeLearner::PrepareNCCLReduceScatterPlan(const std::vector<in
         rb.push_back(b);
       }
       if (r == nccl_gpu_rank_) {
-        nccl_rs_finder_mask_[f] = 1;
+        candidate_finder_mask[f] = 1;
       }
     }
     rem_bins -= static_cast<int64_t>(rb.size());
@@ -12061,6 +12063,7 @@ void CUDASingleGPUTreeLearner::PrepareNCCLReduceScatterPlan(const std::vector<in
   CopyFromHostToCUDADeviceAsync<int>(
       cuda_nccl_rs_gather_idx_.RawData(), host_nccl_rs_gather_idx_.data(),
       table_size, nccl_stream_, __FILE__, __LINE__);
+  nccl_rs_finder_mask_ = std::move(candidate_finder_mask);
   nccl_rs_slice_bins_ = slice_bins;
   nccl_rs_my_bins_ = my_bins;
   nccl_rs_cached_bytree_mask_ = bytree_mask;
@@ -12542,7 +12545,7 @@ void CUDASingleGPUTreeLearner::NCCLReduceHistogram(const int pipeline) {
   if (config_->use_quantized_grad) {
     hist_t* smaller_leaf_hist_pointer = cuda_histogram_constructor_->cuda_hist_pointer() +
       leaf_to_hist_index_map_[smaller_leaf_index_] * num_total_bin_;
-    const int8_t bit_size = cuda_gradient_discretizer_->GetHistBitsInNode<true>(smaller_leaf_index_);
+    const int8_t bit_size = cuda_gradient_discretizer_->GetHistBitsInLeaf<true>(smaller_leaf_index_);
     if (bit_size == 32) {
       RecordNCCLTraffic(&nccl_hist_bytes_sent_, static_cast<uint64_t>(num_total_bin_) * sizeof(int64_t), true);
       NCCLAllReduce<int64_t>(

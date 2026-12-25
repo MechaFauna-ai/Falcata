@@ -6213,7 +6213,7 @@ void CUDAHistogramConstructor::LaunchConstructHistogramBatchedQuantInner0(
         // cuda_plan key pair_code5_words: gathering whole-row levels over this tree's code view take the code-word
         // kernel at its own block height (occupancy API); the grid y is re-derived for that height by the same
         // formula and packed-cell guard
-        const bool level_all_rows = FalcataPlan::Get().all_rows_direct && num_pairs == 1 &&
+        const bool level_all_rows = !nccl_active_ && FalcataPlan::Get().all_rows_direct && num_pairs == 1 &&
           max_num_data_in_smaller_leaf == num_data_;
         int code5_word_rows = 0;
         // cuda_plan key pair_code5_flat: the branch-free adds' dummy cells past the joint tables, where the larger
@@ -6296,8 +6296,9 @@ void CUDAHistogramConstructor::LaunchConstructHistogramBatchedQuantInner0(
           static_cast<data_size_t>((static_cast<int64_t>(max_num_data_in_smaller_leaf) + pair_dim_y - 1) / pair_dim_y) : 0;
         const int pair_per_pair_min_grid = slot_rows_per_thread > 0 ? 0 :
           FalcataPlan::Get().per_pair_rows ? min_grid_dim_y_ : 0;
-        // all_rows_direct: the level's one leaf holds every row (the root without bagging)
-        const bool all_rows = FalcataPlan::Get().all_rows_direct && num_pairs == 1 &&
+        // all_rows_direct: the level's one leaf holds every row (the root without bagging; disabled under NCCL
+        // where max_num_data_in_smaller_leaf is a global count while num_data_ is the local shard size)
+        const bool all_rows = !nccl_active_ && FalcataPlan::Get().all_rows_direct && num_pairs == 1 &&
           max_num_data_in_smaller_leaf == num_data_;
         // cuda_plan key pair_block_map: launch only the blocks with rows. Each pair's count follows the kernel's own
         // per-pair sizing (per_pair_rows' formula at the pair's size, level_row_blocks' rows-per-thread floor, then

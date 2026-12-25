@@ -3446,7 +3446,8 @@ void CUDAHistogramConstructor::DeviceLevelConstructShape(CUDADeviceLevelConstruc
   if (whole_rows && code5_valid_ && plan.pair_code5 && plan.pair_code5_words &&
       Code5RowWords(compact_row_bytes_, code5_bits_) == code5_row_words_) {
     const PairJointCode5WordShape word_shape = PairJointCode5WordShapeFor(
-      code5_row_words_, launch_code5_word_smem_bytes, bins, code5_flat, code5_tall, code5_epilogue_mode, code5_bits_);
+      code5_row_words_, launch_code5_word_smem_bytes, bins, code5_flat, code5_tall, code5_epilogue_mode, code5_bits_,
+      /*all_rows=*/false, /*device_level=*/true);
     code5_word_rows = word_shape.rows;
     if (code5_word_rows > 0) {
       pair_y = code5_word_rows;
@@ -3466,8 +3467,8 @@ void CUDAHistogramConstructor::DeviceLevelConstructShape(CUDADeviceLevelConstruc
   if (code5_word_rows == 0) {
     shape->block_x = whole_rows ? compact_row_bytes_ : (cc + 1) / 2;
     shape->smem_bytes = static_cast<int>(launch_pair_smem_bytes);
-    const PairJointKernelFn code5_kernel = capped_y > 0 ? PairJointCapped().gather_code5 :
-      PairJointBatchedKernel(false, true);
+    const PairJointKernelFn code5_kernel = capped_y > 0 ? PairJointCappedDL().gather_code5 :
+      PairJointBatchedKernel(false, true, true);
     const bool code5 = whole_rows && code5_valid_ && plan.pair_code5 && code5_bits_ == 5 &&
       Code5RowWords(compact_row_bytes_) == code5_row_words_ &&
       shape->block_x * pair_y <= PairJointCode5MaxThreads(code5_kernel);
@@ -3558,13 +3559,10 @@ void CUDAHistogramConstructor::LaunchDeviceLevelPairJoint(const CUDAHybridPairDe
 }
 
 int CUDAHistogramConstructor::DeviceLevelConstructTargetBlocks() {
-  static const int target = []() {
-    int device = 0;
-    CUDASUCCESS_OR_FATAL(cudaGetDevice(&device));
-    const int num_sms = FalcataDeviceSMCount(device, kSMSiteLevelTargetBlocks);
-    return std::max(1, num_sms) * 4;
-  }();
-  return target;
+  int device = 0;
+  CUDASUCCESS_OR_FATAL(cudaGetDevice(&device));
+  const int num_sms = FalcataDeviceSMCount(device, kSMSiteLevelTargetBlocks);
+  return std::max(1, num_sms) * 4;
 }
 
 void CUDAHistogramConstructor::LaunchFixSubtractDiscretizedMaskedKernel(

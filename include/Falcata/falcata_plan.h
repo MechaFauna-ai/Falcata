@@ -964,9 +964,10 @@ struct FalcataPlan {
   // or intermediate device syncs), using a grid-stride shared-memory histogram kernel. Same integer counts and scale:
   // bit-identical.
   bool robust_scale_async = true;   // key: robust_scale_async
-  // unbagged scalar single-GPU quantized trees: fuse the root-leaf per-chunk int64 gradient/hessian sums (and plane
-  // scale snapshot) into DiscretizeGradientsKernel (same 1024-row chunks and exact int64 * score_t expressions),
-  // skipping CUDAInitValuesChunkWarpKernel and PDL-chaining straight into CUDAInitValuesKernel4. Bit-identical.
+  // unbagged scalar quantized trees (single-GPU and data-parallel NCCL): fuse the root-leaf per-chunk int64
+  // gradient/hessian sums (and plane scale snapshot) into DiscretizeGradientsKernel (same 1024-row chunks and exact
+  // int64 * score_t expressions), skipping CUDAInitValuesChunkWarpKernel (single-GPU PDL-chains straight into
+  // CUDAInitValuesKernel4; NCCL feeds ReduceGradKernel -> grouped AllReduce -> CUDAInitSetValuesKernel). Bit-identical.
   bool discretize_root_sums = true;  // key: discretize_root_sums
   // quantized CUDA objectives (L2, L1, Huber, Quantile, BinaryLogloss, MulticlassSoftmax, MulticlassOVA): compute the
   // 1024-row block min/max partials inside GetGradientsKernel (same warp/cross-warp reduction tree as
