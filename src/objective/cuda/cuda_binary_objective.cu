@@ -191,72 +191,148 @@ double CUDABinaryLogloss::LaunchCalcInitScoreKernel(const int /*class_id*/) cons
   return boost_from_score;
 }
 
-// cuda_plan key gradient_fp64_lean: the logloss response and hessian with ~16 FP64 operations per row instead of ~50
-// (libdevice exp + a correctly rounded division), stored only where the floats provably equal the original's.
-// Only the float casts of the double response and hessian are stored, and round-to-nearest is monotone: if every double
-// within the evaluation's error bound of an approximation rounds to the same float, the original double does too.
+// cuda_plan key gradient_fp64_lean: zero-FP64 double-float (hi + lo, ~48 bits via strict round-to-nearest FP32 FMA)
+// evaluation of the logloss response and hessian, stored only where every real value within the certified error bound
+// rounds to the exact same IEEE-754 float as the original double expression. Eliminates the FP64 pipe bottleneck on
+// 1/32- and 1/64-rate FP64 GPUs (sm_75/86/89/120).
 //
-// The lean evaluation for |x| <= 80, x = label * sigmoid * score (the original's double): e^x from LeanExp (< 2^-46.5
-// relative), 1 + e^x in double; the quotient from an fp32 reciprocal of the truncated 1 + e^x (< 1.5 * 2^-23 relative:
-// the correctly rounded __frcp_rn, whatever the build's -prec-div / fast-math flags) and one double Newton step
-// (< 2^-44.8). The response is within 2^-44.2 of the true value, the original's double (libdevice exp, 1 ulp; the rounded sum and division) within 2^-50: margin eps_r =
-// 2^-42, i.e. eps_r * 2^53 = 2^11 double ulps of the response's binade (|v| < 2^(e+1)). The hessian A (s - A), A =
-// |response|, inherits A's error amplified by s / (s - A) (the cancellation in s - A); both arms round s - A and the
-// product: eps_h = 1.02 eps_r s / (s - A) + 2^-49 (2^-48 with weights). Returns false (the caller evaluates the original expression)
-// whenever a check fails.
-// Weights (USE_LABEL_WEIGHT: label_weight, USE_WEIGHT: sample_weight) multiply the response and the hessian in the
-// original's order; each product is rounded in both arms (2^-52 more per product, inside the margins' slack) and must
-// stay in double's normal range (LeanWideNormal), where rounding is relative.
-// The lean path stores the response and hessian rounded to float, i.e. the original's static_cast<score_t> only when
-// score_t is float; with SCORE_T_USE_DOUBLE (meta.h) the original stores the unrounded double, so the key is compiled
-// out there (every row runs the original expression) rather than training a different model.
+// Certified error bounds for |x| <= 60, sigmoid in [2^-16, 2^16], all intermediate DF values in LeanDFInSafeRange
+// ([2^-60, 2^97), ensuring every intermediate product, residual, and error bound stays strictly normal even under
+// --ftz=true):
+//   - LeanDoubleToDF (unnormalized |lo| <= ulp(hi)): <= 2^-48 relative; x = LeanDFMul(ls, score_df): < 2^-44.7
+//     relative (absolute error < 2^-44.7 * |x|).
+//   - LeanExpDF(x): < 2^-43.3 + 2^-44.5 * |x| relative (512-entry table < 2^-49.0, 3-part ln2/512 reduction,
+//     fp32 r^2*(0.5 + r/6)); d = 1 + e and one DF Newton step from __frcp_rn(d.hi) (q = (-ls)/d):
+//     < 2^-43.1 + 2^-44.3 * |x| relative vs original double (libdevice exp 1 ulp + rounded add & div).
+//   - Optional label_weight and sample_weight multiplies keep total response error < 2^-42.7 + 2^-44.0 * |x|,
+//     certified with >3x slack by eps_q = 2^-41 + 2^-43 * |x|.
+//   - Hessian a * (sigmoid - a) (* weights) amplifies a's error by sigmoid / gap: certified by
+//     eps_h = 1.05 * eps_q * (sig.hi / gap.hi) + 2^-41.
+// Returns false (caller invokes BinaryLoglossExactFallback) whenever any range or LeanSettledDF certificate fails.
+// Compiled out when SCORE_T_USE_DOUBLE (kLeanScoreIsFloat == false).
 template <bool USE_LABEL_WEIGHT, bool USE_WEIGHT>
-__device__ __forceinline__ bool BinaryLoglossLean(const double score, const bool is_pos, const double sigmoid,
-                                                  const double label_weight, const double sample_weight,
-                                                  float* out_gradient, float* out_hessian) {
-  const double ls = is_pos ? sigmoid : -sigmoid;  // label * sigmoid, label = +-1: exact
-  const double x = ls * score;
-  const unsigned long long x_magnitude =  // NOLINT(runtime/int)
-    static_cast<unsigned long long>(__double_as_longlong(x)) & 0x7fffffffffffffffull;  // NOLINT(runtime/int)
-  if (!(x_magnitude <= 0x4054000000000000ull)) {  // |x| <= 80 (NaN fails)
+__device__ __forceinline__ bool BinaryLoglossLean(const double score, const bool is_pos, const LeanDF sig_df,
+                                                  const bool sig_ok, const double label_weight,
+                                                  const label_t sample_weight_raw, float* out_gradient,
+                                                  float* out_hessian) {
+  if (!sig_ok) {
     return false;
   }
-  const double e = LeanExp(x);
-  const double d = 1.0 + e;
-  const double inv0 = LeanFloatToDouble(__frcp_rn(LeanTruncateToFloat(d)));  // IEEE round-to-nearest: the bound's premise
-  const double num = -ls;
-  const double q0 = num * inv0;
-  const double q = fma(fma(-d, q0, num), inv0, q0);
-  const double a = fabs(q);
-  const double gap = sigmoid - a;
-  double g = q;
-  double h = a * gap;
+  LeanDF score_df;
+  if (!LeanDoubleToDF(score, &score_df)) {
+    return false;
+  }
+  const LeanDF ls = is_pos ? sig_df : LeanDF{-sig_df.hi, -sig_df.lo};
+  const LeanDF x = (sig_df.hi == 1.0f && sig_df.lo == 0.0f)
+                       ? (is_pos ? score_df : LeanDF{-score_df.hi, -score_df.lo})
+                       : LeanDFMul(ls, score_df);
+  const float ax = fabsf(x.hi);
+  if (!(ax <= 60.0f)) {  // NaN fails
+    return false;
+  }
+  const LeanDF e = LeanExpDF(x);
+  const LeanDF d_s = LeanTwoSum(1.0f, e.hi);
+  const LeanDF d = LeanQuickTwoSum(d_s.hi, __fadd_rn(d_s.lo, e.lo));
+  const float inv0 = __frcp_rn(d.hi);  // IEEE round-to-nearest: the bound's premise
+  const LeanDF num = {-ls.hi, -ls.lo};
+  const float q0 = __fmul_rn(num.hi, inv0);
+  if (!LeanDFInSafeRange(q0)) {
+    return false;
+  }
+  const LeanDF dq0 = LeanDFMulF(d, q0);
+  const LeanDF res = LeanDFSub(num, dq0);
+  const float dq = __fmul_rn(res.hi, inv0);
+  const LeanDF q = LeanTwoSum(q0, dq);
+  const unsigned int q_sign = static_cast<unsigned int>(__float_as_int(q.hi)) & 0x80000000u;
+  const LeanDF a = {fabsf(q.hi), q_sign ? -q.lo : q.lo};
+  const LeanDF gap = LeanDFSub(sig_df, a);
+  if (!(gap.hi > 0.0f) || !LeanDFInSafeRange(gap.hi)) {
+    return false;
+  }
+  LeanDF g = q;
+  LeanDF h = LeanDFMul(a, gap);
+  if (!LeanDFInSafeRange(g.hi) || !LeanDFInSafeRange(h.hi)) {
+    return false;
+  }
   if (USE_LABEL_WEIGHT) {
-    if (!LeanWideNormal(g) || !LeanWideNormal(h)) {
+    LeanDF lw_df;
+    if (!LeanDoubleToDF(label_weight, &lw_df) || !LeanDFInSafeRange(lw_df.hi)) {
       return false;
     }
-    g = g * label_weight;
-    h = h * label_weight;
+    g = LeanDFMul(g, lw_df);
+    h = LeanDFMul(h, lw_df);
+    if (!LeanDFInSafeRange(g.hi) || !LeanDFInSafeRange(h.hi)) {
+      return false;
+    }
   }
   if (USE_WEIGHT) {
-    if (!LeanWideNormal(g) || !LeanWideNormal(h)) {
+    if constexpr (std::is_same<label_t, float>::value) {
+      const float sw_f = sample_weight_raw;
+      if (!LeanDFInSafeRange(sw_f)) {
+        return false;
+      }
+      g = LeanDFMulF(g, sw_f);
+      h = LeanDFMulF(h, sw_f);
+    } else {
+      LeanDF sw_df;
+      if (!LeanDoubleToDF(static_cast<double>(sample_weight_raw), &sw_df) || !LeanDFInSafeRange(sw_df.hi)) {
+        return false;
+      }
+      g = LeanDFMul(g, sw_df);
+      h = LeanDFMul(h, sw_df);
+    }
+    if (!LeanDFInSafeRange(g.hi) || !LeanDFInSafeRange(h.hi)) {
       return false;
     }
-    g = g * sample_weight;
-    h = h * sample_weight;
   }
-  const float gap_f = LeanTruncateToFloat(gap);
-  if (!(gap_f > 0.0f)) {
-    return false;
-  }
-  const float ratio = LeanTruncateToFloat(sigmoid) / gap_f;
+  const float eps_q = __fmaf_rn(0x1.0p-43f, ax, 0x1.0p-41f);
+  const float ratio = __fmul_rn(sig_df.hi, __frcp_rn(gap.hi));
+  const float eps_h = __fmaf_rn(__fmul_rn(1.05f, eps_q), ratio, 0x1.0p-41f);
   float g_out, h_out;
-  if (!LeanSettledFloat(g, 2048.0f + 16.0f, &g_out) || !LeanSettledFloat(h, 1.03f * 2048.0f * ratio + 32.0f, &h_out)) {
+  if (!LeanSettledDF(g, eps_q, &g_out) || !LeanSettledDF(h, eps_h, &h_out)) {
     return false;
   }
   *out_gradient = g_out;
   *out_hessian = h_out;
   return true;
+}
+
+struct BinaryGradHessPair {
+  score_t grad;
+  score_t hess;
+};
+
+template <bool USE_LABEL_WEIGHT, bool USE_WEIGHT>
+__device__ __noinline__ BinaryGradHessPair BinaryLoglossExactFallback(
+    const double score, const int is_pos, const double sigmoid,
+    const double* cuda_label_weights, const label_t sample_weight_raw) {
+  const int label = is_pos ? 1 : -1;
+  const double response = -label * sigmoid / (1.0f + exp(label * sigmoid * score));
+  const double abs_response = fabs(response);
+  if (!USE_WEIGHT) {
+    if (USE_LABEL_WEIGHT) {
+      // label_weights is indexed {0,1} like the CPU's label_weights_[is_pos];
+      // indexing it with label {-1,+1} read one double BEFORE the allocation
+      // for every negative sample (is_unbalance /
+      // scale_pos_weight on device=cuda trained garbage, AUC 0.500 on fraud)
+      const double label_weight = cuda_label_weights[is_pos];
+      return {static_cast<score_t>(response * label_weight),
+              static_cast<score_t>(abs_response * (sigmoid - abs_response) * label_weight)};
+    } else {
+      return {static_cast<score_t>(response),
+              static_cast<score_t>(abs_response * (sigmoid - abs_response))};
+    }
+  } else {
+    const double sample_weight = sample_weight_raw;
+    if (USE_LABEL_WEIGHT) {
+      const double label_weight = cuda_label_weights[is_pos];
+      return {static_cast<score_t>(response * label_weight * sample_weight),
+              static_cast<score_t>(abs_response * (sigmoid - abs_response) * label_weight * sample_weight)};
+    } else {
+      return {static_cast<score_t>(response * sample_weight),
+              static_cast<score_t>(abs_response * (sigmoid - abs_response) * sample_weight)};
+    }
+  }
 }
 
 template <bool USE_LABEL_WEIGHT, bool USE_WEIGHT, bool FUSE_MINMAX = false>
@@ -275,49 +351,30 @@ __global__ void GetGradientsKernel_BinaryLogloss(const double* cuda_scores, cons
   if (data_index < num_data) {
     const label_t cuda_label = static_cast<int>(cuda_labels[data_index]);
     const int is_pos = cuda_label > 0 ? 1 : 0;
+    const double score = cuda_scores[data_index];
+    const label_t sample_weight_raw = USE_WEIGHT ? cuda_weights[data_index] : static_cast<label_t>(1.0f);
     score_t grad_val = 0.0f;
     score_t hess_val = 0.0f;
     bool computed = false;
     if (kLeanScoreIsFloat && lean) {
+      LeanDF sig_df{0.0f, 0.0f};
+      const bool sig_ok = LeanDoubleToDF(sigmoid, &sig_df) &&
+                          (sig_df.hi >= 0x1.0p-16f && sig_df.hi <= 0x1.0p+16f);
       float lean_gradient, lean_hessian;
       const double lean_label_weight = USE_LABEL_WEIGHT ? cuda_label_weights[is_pos] : 1.0;
-      const double lean_sample_weight = USE_WEIGHT ? static_cast<double>(cuda_weights[data_index]) : 1.0;
-      if (BinaryLoglossLean<USE_LABEL_WEIGHT, USE_WEIGHT>(cuda_scores[data_index], is_pos != 0, sigmoid,
-                                                          lean_label_weight, lean_sample_weight, &lean_gradient,
-                                                          &lean_hessian)) {
+      if (BinaryLoglossLean<USE_LABEL_WEIGHT, USE_WEIGHT>(score, is_pos != 0, sig_df, sig_ok,
+                                                          lean_label_weight, sample_weight_raw,
+                                                          &lean_gradient, &lean_hessian)) {
         grad_val = lean_gradient;
         hess_val = lean_hessian;
         computed = true;
       }
     }
     if (!computed) {
-      const int label = is_pos ? 1 : -1;
-      const double response = -label * sigmoid / (1.0f + exp(label * sigmoid * cuda_scores[data_index]));
-      const double abs_response = fabs(response);
-      if (!USE_WEIGHT) {
-        if (USE_LABEL_WEIGHT) {
-          // label_weights is indexed {0,1} like the CPU's label_weights_[is_pos];
-          // indexing it with label {-1,+1} read one double BEFORE the allocation
-          // for every negative sample (is_unbalance /
-          // scale_pos_weight on device=cuda trained garbage, AUC 0.500 on fraud)
-          const double label_weight = cuda_label_weights[is_pos];
-          grad_val = static_cast<score_t>(response * label_weight);
-          hess_val = static_cast<score_t>(abs_response * (sigmoid - abs_response) * label_weight);
-        } else {
-          grad_val = static_cast<score_t>(response);
-          hess_val = static_cast<score_t>(abs_response * (sigmoid - abs_response));
-        }
-      } else {
-        const double sample_weight = cuda_weights[data_index];
-        if (USE_LABEL_WEIGHT) {
-          const double label_weight = cuda_label_weights[is_pos];
-          grad_val = static_cast<score_t>(response * label_weight * sample_weight);
-          hess_val = static_cast<score_t>(abs_response * (sigmoid - abs_response) * label_weight * sample_weight);
-        } else {
-          grad_val = static_cast<score_t>(response * sample_weight);
-          hess_val = static_cast<score_t>(abs_response * (sigmoid - abs_response) * sample_weight);
-        }
-      }
+      const BinaryGradHessPair exact = BinaryLoglossExactFallback<USE_LABEL_WEIGHT, USE_WEIGHT>(
+          score, is_pos, sigmoid, cuda_label_weights, sample_weight_raw);
+      grad_val = exact.grad;
+      hess_val = exact.hess;
     }
     cuda_out_gradients[data_index] = grad_val;
     cuda_out_hessians[data_index] = hess_val;
@@ -368,6 +425,10 @@ __global__ void GetGradientsChunk256Kernel_BinaryLogloss(
   const int chunk = static_cast<int>(blockIdx.x);
   const data_size_t chunk_start = static_cast<data_size_t>(chunk) * GET_GRADIENTS_BLOCK_SIZE_BINARY;
   const bool full_chunk = chunk_start + GET_GRADIENTS_BLOCK_SIZE_BINARY <= num_data;
+  LeanDF sig_df{0.0f, 0.0f};
+  const bool sig_ok = (kLeanScoreIsFloat && lean) &&
+                      LeanDoubleToDF(sigmoid, &sig_df) &&
+                      (sig_df.hi >= 0x1.0p-16f && sig_df.hi <= 0x1.0p+16f);
   score_t g_min = kMaxScore;
   score_t g_max = kMinScore;
   score_t h_min = kMaxScore;
@@ -377,45 +438,27 @@ __global__ void GetGradientsChunk256Kernel_BinaryLogloss(
     if (full_chunk || data_index < num_data) {
       const label_t cuda_label = static_cast<int>(cuda_labels[data_index]);
       const int is_pos = cuda_label > 0 ? 1 : 0;
+      const double score = cuda_scores[data_index];
+      const label_t sample_weight_raw = USE_WEIGHT ? cuda_weights[data_index] : static_cast<label_t>(1.0f);
       score_t grad_val = 0.0f;
       score_t hess_val = 0.0f;
       bool computed = false;
-      if (kLeanScoreIsFloat && lean) {
+      if (sig_ok) {
         float lean_gradient, lean_hessian;
         const double lean_label_weight = USE_LABEL_WEIGHT ? cuda_label_weights[is_pos] : 1.0;
-        const double lean_sample_weight = USE_WEIGHT ? static_cast<double>(cuda_weights[data_index]) : 1.0;
-        if (BinaryLoglossLean<USE_LABEL_WEIGHT, USE_WEIGHT>(cuda_scores[data_index], is_pos != 0, sigmoid,
-                                                            lean_label_weight, lean_sample_weight, &lean_gradient,
-                                                            &lean_hessian)) {
+        if (BinaryLoglossLean<USE_LABEL_WEIGHT, USE_WEIGHT>(score, is_pos != 0, sig_df, true,
+                                                            lean_label_weight, sample_weight_raw,
+                                                            &lean_gradient, &lean_hessian)) {
           grad_val = lean_gradient;
           hess_val = lean_hessian;
           computed = true;
         }
       }
       if (!computed) {
-        const int label = is_pos ? 1 : -1;
-        const double response = -label * sigmoid / (1.0f + exp(label * sigmoid * cuda_scores[data_index]));
-        const double abs_response = fabs(response);
-        if (!USE_WEIGHT) {
-          if (USE_LABEL_WEIGHT) {
-            const double label_weight = cuda_label_weights[is_pos];
-            grad_val = static_cast<score_t>(response * label_weight);
-            hess_val = static_cast<score_t>(abs_response * (sigmoid - abs_response) * label_weight);
-          } else {
-            grad_val = static_cast<score_t>(response);
-            hess_val = static_cast<score_t>(abs_response * (sigmoid - abs_response));
-          }
-        } else {
-          const double sample_weight = cuda_weights[data_index];
-          if (USE_LABEL_WEIGHT) {
-            const double label_weight = cuda_label_weights[is_pos];
-            grad_val = static_cast<score_t>(response * label_weight * sample_weight);
-            hess_val = static_cast<score_t>(abs_response * (sigmoid - abs_response) * label_weight * sample_weight);
-          } else {
-            grad_val = static_cast<score_t>(response * sample_weight);
-            hess_val = static_cast<score_t>(abs_response * (sigmoid - abs_response) * sample_weight);
-          }
-        }
+        const BinaryGradHessPair exact = BinaryLoglossExactFallback<USE_LABEL_WEIGHT, USE_WEIGHT>(
+            score, is_pos, sigmoid, cuda_label_weights, sample_weight_raw);
+        grad_val = exact.grad;
+        hess_val = exact.hess;
       }
       cuda_out_gradients[data_index] = grad_val;
       cuda_out_hessians[data_index] = hess_val;
