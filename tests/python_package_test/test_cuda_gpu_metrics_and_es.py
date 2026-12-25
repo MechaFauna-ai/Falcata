@@ -9,8 +9,8 @@ from sklearn.metrics import average_precision_score, roc_auc_score
 import falcata as flc
 
 cuda_only = pytest.mark.skipif(
-    os.environ.get("TASK", "") != "cuda" and (not flc._lib_has_cuda() if hasattr(flc, "_lib_has_cuda") else False),
-    reason="CUDA not enabled",
+    os.environ.get("TASK", "") != "cuda",
+    reason="CUDA tests run only when TASK=cuda",
 )
 
 
