@@ -336,8 +336,13 @@ __device__ __forceinline__ uint32_t Code5WideWordDot(const uint32_t* lx, const u
   return s0 | (s1 << (6 * (p0 + 2 - B0))) | (s2 << (6 * (p0 + 4 - B0)));
 }
 
-template <bool SLOT_MAJOR, int CODE_BITS, bool FUSED_ROOT = true>
+template <bool SLOT_MAJOR, int CODE_BITS, bool FUSED_ROOT = true, int MAX_SLOTS = kFill4BitTiledMaxSlots>
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
+__global__ void __launch_bounds__(kFusedRootThreads, MAX_SLOTS <= kFill4BitTiledNarrowMaxSlots ? 2 : 1)
+CUDAFillCompactData4BitTiledRootHistKernel(
+#else
 __global__ void __launch_bounds__(kFusedRootThreads, 2) CUDAFillCompactData4BitTiledRootHistKernel(
+#endif
   const uint8_t* __restrict__ src_data,
   uint8_t* __restrict__ compact_data,
   const size_t* __restrict__ bs_src_nib0,
@@ -431,7 +436,11 @@ __global__ void __launch_bounds__(kFusedRootThreads, 2) CUDAFillCompactData4BitT
   // least one valid row is loaded whole; its rows past num_data land in tile rows past rows_valid, which are neither
   // written nor histogrammed.
   constexpr int kWordsPerColumn = kFill4BitTiledRows / 8;
-  constexpr int kPrefetchWords = kFill4BitTiledMaxSlots * kWordsPerColumn / kFusedRootThreads;
+  static_assert(MAX_SLOTS > 0 && MAX_SLOTS <= kFill4BitTiledMaxSlots && (MAX_SLOTS % 32) == 0,
+                "MAX_SLOTS must be a positive multiple of 32 up to kFill4BitTiledMaxSlots");
+  static_assert((MAX_SLOTS * kWordsPerColumn) % kFusedRootThreads == 0,
+                "MAX_SLOTS * kWordsPerColumn must be divisible by kFusedRootThreads");
+  constexpr int kPrefetchWords = MAX_SLOTS * kWordsPerColumn / kFusedRootThreads;
   const int tile_words = num_slots * kWordsPerColumn;
   uint32_t word0[kPrefetchWords];
   uint32_t word1[kPrefetchWords];
@@ -515,11 +524,12 @@ __global__ void __launch_bounds__(kFusedRootThreads, 2) CUDAFillCompactData4BitT
     }
     // stage the tile exactly as CUDAFillCompactData4BitTiledKernel does
     const size_t half_row_start = static_cast<size_t>(row_start >> 1);
-    for (int base = tid; !word_prefetch && base < tile_bytes; base += kFusedRootThreads * kFill4BitTiledUnroll) {
-      uint8_t b0[kFill4BitTiledUnroll];
-      uint8_t b1[kFill4BitTiledUnroll];
+    constexpr int kByteUnroll = MAX_SLOTS <= kFill4BitTiledNarrowMaxSlots ? 4 : kFill4BitTiledUnroll;
+    for (int base = tid; !word_prefetch && base < tile_bytes; base += kFusedRootThreads * kByteUnroll) {
+      uint8_t b0[kByteUnroll];
+      uint8_t b1[kByteUnroll];
 #pragma unroll
-      for (int u = 0; u < kFill4BitTiledUnroll; ++u) {
+      for (int u = 0; u < kByteUnroll; ++u) {
         b0[u] = 0;
         b1[u] = 0;
         const int t = base + u * kFusedRootThreads;
@@ -533,7 +543,7 @@ __global__ void __launch_bounds__(kFusedRootThreads, 2) CUDAFillCompactData4BitT
         }
       }
 #pragma unroll
-      for (int u = 0; u < kFill4BitTiledUnroll; ++u) {
+      for (int u = 0; u < kByteUnroll; ++u) {
         const int t = base + u * kFusedRootThreads;
         if (t < tile_bytes) {
           const int i = t / kHalfRows;
@@ -823,12 +833,12 @@ __global__ void __launch_bounds__(kFusedRootThreads, 2) CUDAFillCompactData4BitT
           // a slot without a high column stages nibble 0 there; the flush skips that cell. A lane's slots
           // s = lane + 32 i have the same nibble-0 cells (s_hist + s, + hist_half for the high nibble) in every row, so
           // a slot's cells are those plus nibble * hist_stride cells: one multiply-add per cell. A lane has at most
-          // kFill4BitTiledMaxSlots / 32 slots: the loop is unrolled whole (no remainder blocks for a lane's few slots)
+          // MAX_SLOTS / 32 slots: the loop is unrolled whole (no remainder blocks for a lane's few slots)
           unsigned char* lo_cell = reinterpret_cast<unsigned char*>(s_hist + lane);
           unsigned char* hi_cell = reinterpret_cast<unsigned char*>(s_hist + hist_half + lane);
           const uint32_t cell_stride_bytes = static_cast<uint32_t>(hist_stride) * sizeof(int32_t);
 #pragma unroll
-          for (int i = 0; i < kFill4BitTiledMaxSlots / 32; ++i) {
+          for (int i = 0; i < MAX_SLOTS / 32; ++i) {
             const int s = lane + 32 * i;
             if (s >= num_slots) break;
             const uint32_t b = tile_row[s];

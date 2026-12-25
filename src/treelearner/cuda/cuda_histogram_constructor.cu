@@ -806,15 +806,25 @@ bool LaunchFillCompactData4BitTiledRootHistKernel(
                                    int, data_size_t, const int*, const uint32_t*, int, int, int, bool, bool, bool, bool,
                                    const int32_t*, bool, hist_t*, uint32_t*, const uint8_t*, int, bool, bool, bool);
   const int fill_code_bits = code5 ? code_bits : 0;
-  const FusedFillKernel kernel = slot_major ?
-    (fill_code_bits == kCodeRadix ? CUDAFillCompactData4BitTiledRootHistKernel<true, kCodeRadix> :
-     fill_code_bits == 6 ? CUDAFillCompactData4BitTiledRootHistKernel<true, 6> :
-     fill_code_bits == 5 ? CUDAFillCompactData4BitTiledRootHistKernel<true, 5> :
-                           CUDAFillCompactData4BitTiledRootHistKernel<true, 0>) :
-    (fill_code_bits == kCodeRadix ? CUDAFillCompactData4BitTiledRootHistKernel<false, kCodeRadix> :
-     fill_code_bits == 6 ? CUDAFillCompactData4BitTiledRootHistKernel<false, 6> :
-     fill_code_bits == 5 ? CUDAFillCompactData4BitTiledRootHistKernel<false, 5> :
-                           CUDAFillCompactData4BitTiledRootHistKernel<false, 0>);
+  // Mixed-radix code packing only qualifies from 129 byte slots up, so narrow_slots skips kCodeRadix instantiations.
+  const bool narrow_slots = total_byte_slots <= kFill4BitTiledNarrowMaxSlots && fill_code_bits != kCodeRadix;
+  const FusedFillKernel kernel = narrow_slots ?
+    (slot_major ?
+      (fill_code_bits == 6 ? CUDAFillCompactData4BitTiledRootHistKernel<true, 6, true, kFill4BitTiledNarrowMaxSlots> :
+       fill_code_bits == 5 ? CUDAFillCompactData4BitTiledRootHistKernel<true, 5, true, kFill4BitTiledNarrowMaxSlots> :
+                             CUDAFillCompactData4BitTiledRootHistKernel<true, 0, true, kFill4BitTiledNarrowMaxSlots>) :
+      (fill_code_bits == 6 ? CUDAFillCompactData4BitTiledRootHistKernel<false, 6, true, kFill4BitTiledNarrowMaxSlots> :
+       fill_code_bits == 5 ? CUDAFillCompactData4BitTiledRootHistKernel<false, 5, true, kFill4BitTiledNarrowMaxSlots> :
+                             CUDAFillCompactData4BitTiledRootHistKernel<false, 0, true, kFill4BitTiledNarrowMaxSlots>)) :
+    (slot_major ?
+      (fill_code_bits == kCodeRadix ? CUDAFillCompactData4BitTiledRootHistKernel<true, kCodeRadix> :
+       fill_code_bits == 6 ? CUDAFillCompactData4BitTiledRootHistKernel<true, 6> :
+       fill_code_bits == 5 ? CUDAFillCompactData4BitTiledRootHistKernel<true, 5> :
+                             CUDAFillCompactData4BitTiledRootHistKernel<true, 0>) :
+      (fill_code_bits == kCodeRadix ? CUDAFillCompactData4BitTiledRootHistKernel<false, kCodeRadix> :
+       fill_code_bits == 6 ? CUDAFillCompactData4BitTiledRootHistKernel<false, 6> :
+       fill_code_bits == 5 ? CUDAFillCompactData4BitTiledRootHistKernel<false, 5> :
+                             CUDAFillCompactData4BitTiledRootHistKernel<false, 0>));
   const data_size_t num_tiles = (num_data + kFill4BitTiledRows - 1) / kFill4BitTiledRows;
   int tiles_per_block = max_tiles_per_block;
   const double block_rounds = FalcataPlan::Get().root_hist_block_rounds;
@@ -904,10 +914,13 @@ bool LaunchFillCompactData4BitTiledCodeKernel(
   using CodeFillKernel = void (*)(const uint8_t*, uint8_t*, const size_t*, const size_t*, const size_t*, const int*,
                                   int, data_size_t, const int*, const uint32_t*, int, int, int, bool, bool, bool, bool,
                                   const int32_t*, bool, hist_t*, uint32_t*, const uint8_t*, int, bool, bool, bool);
-  const CodeFillKernel kernel =
-    code_bits == kCodeRadix ? CUDAFillCompactData4BitTiledRootHistKernel<false, kCodeRadix, false> :
-    code_bits == 6 ? CUDAFillCompactData4BitTiledRootHistKernel<false, 6, false> :
-                     CUDAFillCompactData4BitTiledRootHistKernel<false, 5, false>;
+  const bool narrow_slots = total_byte_slots <= kFill4BitTiledNarrowMaxSlots && code_bits != kCodeRadix;
+  const CodeFillKernel kernel = narrow_slots ?
+    (code_bits == 6 ? CUDAFillCompactData4BitTiledRootHistKernel<false, 6, false, kFill4BitTiledNarrowMaxSlots> :
+                      CUDAFillCompactData4BitTiledRootHistKernel<false, 5, false, kFill4BitTiledNarrowMaxSlots>) :
+    (code_bits == kCodeRadix ? CUDAFillCompactData4BitTiledRootHistKernel<false, kCodeRadix, false> :
+     code_bits == 6 ? CUDAFillCompactData4BitTiledRootHistKernel<false, 6, false> :
+                      CUDAFillCompactData4BitTiledRootHistKernel<false, 5, false>);
   const data_size_t num_tiles = (num_data + kFill4BitTiledRows - 1) / kFill4BitTiledRows;
   // Short blocks (2..4 tiles per block): keeps word_prefetch/l2_lead active inside each block
   // while letting higher-priority device_tree CTAs preempt quickly between blocks on the low-priority stream.

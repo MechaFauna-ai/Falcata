@@ -413,3 +413,78 @@ def test_compact_prefill_dt_tight_vram_graceful_fallback_cuda():
     md5_tight, hits_tight = _run_diag(spec, "auto", debug_env="diag,vramfree=1")
     assert md5_tight == md5_ref
     assert hits_tight == [], hits_tight
+
+
+@_REQUIRES_CUDA
+@pytest.mark.parametrize(
+    ("cols", "ff", "bag_frac", "bag_freq"),
+    [
+        pytest.param(160, 0.8, 1.0, 0, id="slots64-unbagged"),
+        pytest.param(160, 0.8125, 1.0, 0, id="slots65-unbagged"),
+        pytest.param(160, 0.8, 0.8, 1, id="slots64-bagged"),
+        pytest.param(160, 0.8125, 0.8, 1, id="slots65-bagged"),
+    ],
+)
+def test_root_hist_narrow_max_slots_boundary_bit_identical_cuda(cols, ff, bag_frac, bag_freq):
+    """Exact 64-slot / 65-slot boundary of the MAX_SLOTS=64 specialized 4-bit tiled root-fill kernel
+    must match compact_quant:off bit-identically across word-prefetch and byte-fallback paths."""
+    X, y = _make_dataset("fewbin", rows=6000, cols=cols, seed=61)
+    params = {
+        "device_type": "cuda",
+        "objective": "regression",
+        "num_leaves": 31,
+        "max_depth": 5,
+        "min_data_in_leaf": 20,
+        "max_bin": 5,
+        "feature_fraction": ff,
+        "bagging_fraction": bag_frac,
+        "bagging_freq": bag_freq,
+        "quant_mode": "fixedpoint",
+        "verbosity": -1,
+        "seed": 42,
+    }
+    md5_ref, _ = _model_md5({**params, "cuda_plan": "auto,compact_quant:off"}, X, y, rounds=8)
+    md5_prefetch_on, _ = _model_md5({**params, "cuda_plan": "auto"}, X, y, rounds=8)
+    md5_prefetch_off, _ = _model_md5({**params, "cuda_plan": "auto,root_hist_prefetch:off"}, X, y, rounds=8)
+    md5_slot_major_off, _ = _model_md5({**params, "cuda_plan": "auto,root_hist_slot_major:off"}, X, y, rounds=8)
+    assert md5_prefetch_on == md5_ref
+    assert md5_prefetch_off == md5_ref
+    assert md5_slot_major_off == md5_ref
+
+
+@_REQUIRES_CUDA
+@pytest.mark.parametrize(
+    ("num_vals", "ff", "bag_frac", "bag_freq"),
+    [
+        pytest.param(5, 0.064, 1.0, 0, id="code5-38slots-unbagged"),
+        pytest.param(5, 0.064, 0.8, 1, id="code5-38slots-bagged"),
+        pytest.param(6, 0.064, 1.0, 0, id="code6-38slots-unbagged"),
+        pytest.param(6, 0.064, 0.8, 1, id="code6-38slots-bagged"),
+        pytest.param(5, 0.11, 1.0, 0, id="code5-66slots-unbagged"),
+    ],
+)
+def test_root_hist_narrow_code_views_bit_identical_cuda(num_vals, ff, bag_frac, bag_freq):
+    """Multi-partition narrow (<= 64 slots) and wide (> 64 slots) 5-bit and 6-bit code views must match
+    compact_quant:off bit-identically across both FUSED_ROOT=true (unbagged) and FUSED_ROOT=false (bagged)."""
+    rng = np.random.default_rng(71 + num_vals)
+    X = rng.integers(0, num_vals, size=(4000, 1200), dtype=np.int8).astype(np.float32)
+    y = (X[:, 0] - 0.5 * X[:, 1] + 0.25 * X[:, 2] + 0.1 * rng.standard_normal(4000)).astype(np.float32)
+    params = {
+        "device_type": "cuda",
+        "objective": "regression",
+        "num_leaves": 31,
+        "max_depth": 5,
+        "min_data_in_leaf": 20,
+        "max_bin": 15,
+        "feature_fraction": ff,
+        "bagging_fraction": bag_frac,
+        "bagging_freq": bag_freq,
+        "quant_mode": "fixedpoint",
+        "verbosity": -1,
+        "seed": 42,
+    }
+    md5_ref, _ = _model_md5({**params, "cuda_plan": "auto,compact_quant:off"}, X, y, rounds=6)
+    md5_on, _ = _model_md5({**params, "cuda_plan": "auto"}, X, y, rounds=6)
+    md5_prefetch_off, _ = _model_md5({**params, "cuda_plan": "auto,root_hist_prefetch:off"}, X, y, rounds=6)
+    assert md5_on == md5_ref
+    assert md5_prefetch_off == md5_ref
