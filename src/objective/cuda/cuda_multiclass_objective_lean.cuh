@@ -137,7 +137,7 @@ GetGradientsKernel_MulticlassSoftmaxRegistersLean(
 
     bool ok = factor_ok;
     float weight_f = 1.0f;
-    LeanDF weight_df{1.0f, 0.0f};
+    [[maybe_unused]] LeanDF weight_df{1.0f, 0.0f};
     if (USE_WEIGHT) {
       if constexpr (std::is_same<label_t, float>::value) {
         weight_f = weight_raw;
