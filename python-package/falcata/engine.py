@@ -1843,6 +1843,7 @@ def _try_batched_cuda_cv(
             _ES_NONE,
             _ES_PER_FOLD,
             _VALID_METRIC_BINARY_AP,
+            _VALID_METRIC_BINARY_AUC,
             _VALID_METRIC_BINARY_FOCAL,
             _VALID_METRIC_BINARY_LOGLOSS,
             _VALID_METRIC_L2,
@@ -1893,6 +1894,9 @@ def _try_batched_cuda_cv(
             elif is_bin and m0 in ("average_precision",):
                 metric_name = "average_precision"
                 valid_metric_kind = _VALID_METRIC_BINARY_AP
+            elif is_bin and m0 in ("auc",):
+                metric_name = "auc"
+                valid_metric_kind = _VALID_METRIC_BINARY_AUC
             elif is_mc and m0 in (
                 "multi_logloss",
                 "multiclass",
@@ -1929,25 +1933,47 @@ def _try_batched_cuda_cv(
             else:
                 _reject(f"metric={m0!r} is not supported for objective={obj!r}")
 
-        # Validate callbacks: only optional early_stopping (with min_delta == 0 and min_iterations == 0)
-        # is supported in batched path.
-        if float(canon_params.get("early_stopping_min_delta") or 0.0) != 0.0:
-            _reject("non-zero early_stopping_min_delta is not supported")
+        # Validate callbacks: optional early_stopping (supporting min_delta via base_config).
+        param_es_min_delta_set = "early_stopping_min_delta" in canon_params
+        param_es_min_delta = float(canon_params.get("early_stopping_min_delta") or 0.0)
+        if param_es_min_delta < 0.0:
+            _reject(f"negative early_stopping_min_delta={param_es_min_delta} is not supported")
         es_rounds = int(canon_params.get("early_stopping_round") or 0)
+        cb_min_deltas: List[float] = []
         if callbacks:
             for cb in callbacks:
                 if isinstance(cb, callback._EarlyStoppingCallback):
                     if not callback._should_enable_early_stopping(cb.stopping_rounds):
                         continue
-                    if cb.min_delta != 0.0:
-                        _reject("non-zero early_stopping min_delta is not supported")
+                    raw_md = cb.min_delta
+                    if isinstance(raw_md, list):
+                        if len(raw_md) == 0:
+                            cb_md = 0.0
+                        elif len(raw_md) == 1:
+                            cb_md = float(raw_md[0])
+                        else:
+                            _reject("multi-element list early_stopping min_delta is not supported")
+                    else:
+                        cb_md = float(raw_md)
+                    if cb_md < 0.0:
+                        _reject(f"negative early_stopping min_delta={cb_md} is not supported")
                     if cb.min_iterations != 0:
                         _reject("non-zero early_stopping min_iterations is not supported")
                     if es_rounds > 0 and es_rounds != int(cb.stopping_rounds):
                         _reject("conflicting early_stopping_round values are not supported")
                     es_rounds = int(cb.stopping_rounds)
+                    cb_min_deltas.append(cb_md)
                 else:
                     _reject(f"callback {type(cb).__name__} is not supported in batched CUDA CV")
+        if len(cb_min_deltas) > 1 and any(d != cb_min_deltas[0] for d in cb_min_deltas[1:]):
+            _reject("conflicting early_stopping min_delta values across callbacks are not supported")
+        if cb_min_deltas:
+            cb_md0 = cb_min_deltas[0]
+            if param_es_min_delta_set and param_es_min_delta != cb_md0:
+                _reject("conflicting params early_stopping_min_delta and callback min_delta are not supported")
+            es_min_delta = cb_md0
+        else:
+            es_min_delta = param_es_min_delta
 
         full_data = train_set.construct()
         if full_data.get_init_score() is not None:
@@ -2119,6 +2145,8 @@ def _try_batched_cuda_cv(
 
     base_p = dict(canon_params)
     base_p.pop("early_stopping_round", None)
+    if es_min_delta != 0.0:
+        base_p["early_stopping_min_delta"] = es_min_delta
     base_p.setdefault("device_type", "cuda")
     if base_p.get("objective") is None:
         base_p["objective"] = "regression"

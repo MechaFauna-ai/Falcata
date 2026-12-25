@@ -854,6 +854,9 @@ set(
       src/metric/cuda/cuda_multiclass_metric.cu
       src/metric/cuda/cuda_multi_quantile_metric.cu
       src/metric/cuda/cuda_pointwise_metric.cu
+      src/metric/cuda/cuda_rank_metric.cu
+      src/metric/cuda/cuda_ranking_binary_metric.cu
+      src/metric/cuda/cuda_xentropy_metric.cu
       src/metric/cuda/cuda_distributional_metric.cu
       src/metric/cuda/cuda_rmse_with_uncertainty_metric.cu
       src/metric/cuda/cuda_survival_metric.cu
@@ -1445,6 +1448,7 @@ if(BUILD_CPP_TEST)
         tests/cpp_tests/test_cuda_ensemble_slot_budget.cpp
         tests/cpp_tests/test_cuda_gradient_discretizer.cpp
         tests/cpp_tests/test_cuda_nccl_foundations.cpp
+        tests/cpp_tests/test_cuda_metrics_all.cpp
         tests/cpp_tests/test_cuda_selective_r3.cpp
         tests/cpp_tests/test_cuda_lambdarank_cpu_parity.cpp
         tests/cpp_tests/test_cuda_multiclass_convert.cpp

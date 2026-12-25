@@ -25,6 +25,7 @@
 #include "../../boosting/cuda/cuda_dart.hpp"
 #include "../../boosting/ensemble_imbalance.hpp"
 #include "../../boosting/gbdt.h"
+#include "../../metric/cuda/cuda_ranking_binary_metric.hpp"
 #include "../col_sampler.hpp"
 #include "cuda_single_gpu_tree_learner.hpp"
 
@@ -75,6 +76,7 @@ enum class EnsembleValidMetricKind : int {
   kMultiError = 7,
   kNDCG = 8,
   kBinaryAveragePrecision = 9,   // exact tie-aware weighted Average Precision (PR-AUC), higher is better
+  kBinaryAUC = 10,               // exact tie-aware weighted ROC-AUC on GPU, higher is better
 };
 
 /*! \brief Device-reduced per-member row_mult summary stats (avoids K x N D2H copies in InitMembers). */
@@ -271,7 +273,8 @@ class CUDAEnsembleTrainer {
     return m.spec.train_start >= 0 && m.spec.train_end > m.spec.train_start;
   }
   double ComputeMemberRankingNDCGSum(const MemberState& m, int slot_idx, cudaStream_t stream);
-  double ComputeMemberBinaryAveragePrecision(const MemberState& m, int slot_idx, cudaStream_t stream);
+  double ComputeMemberBinaryRankingMetric(const MemberState& m, int slot_idx, cudaStream_t stream,
+                                          bool compute_ap);
   void FinalizeMemberStatsAndInitScore(MemberState* m, const EnsembleMemberInitStats& st) const;
   void ConfigureSlotForMember(int slot_idx, int member_idx, cudaStream_t stream);
   void StartDynamicBagOnStreamAsync(MemberState* m, int iter, int slot_idx, cudaStream_t stream);
@@ -310,6 +313,7 @@ class CUDAEnsembleTrainer {
   std::deque<CUDAVector<double>> slot_valid_scores_dev_;
   std::vector<std::vector<double>> slot_valid_scores_host_;
   std::vector<std::vector<BinaryAPRow>> slot_ap_buf_;
+  std::vector<std::unique_ptr<CUDABinaryRankingWorkspace>> slot_binary_rank_ws_;
   size_t requested_ap_valid_cnt_ = 0;
 
   std::unique_ptr<ObjectiveFunction> template_objective_;

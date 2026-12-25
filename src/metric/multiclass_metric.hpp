@@ -754,7 +754,7 @@ class AucMuMetric : public Metric {
     return std::vector<double>(1, ans);
   }
 
- private:
+ protected:
   /*! \brief Number of data*/
   data_size_t num_data_;
   /*! \brief Pointer to label*/

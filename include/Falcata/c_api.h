@@ -1264,7 +1264,7 @@ FALCATA_C_EXPORT int FLC_CVBoostersUpdateManyItersWithEval(
  * \param oof_raw_score Non-zero to write raw margins instead of probabilities into out_oof_preds
  * \param valid_metric_kind 0=L2 (MSE), 1=RMSE, 2=binary_logloss, 3=binary_focal,
  *                          4=binary_logloss_calibrated, 5=binary_focal_calibrated,
- *                          6=multi_logloss, 7=multi_error, 8=ndcg, 9=binary_average_precision
+ *                          6=multi_logloss, 7=multi_error, 8=ndcg, 9=binary_average_precision, 10=binary_auc
  * \param[out] out_boosters Pre-allocated array of K BoosterHandles
  * \param[out] out_best_iterations Optional array of K ints receiving 1-based best iteration per member
  * \param[out] out_global_best_iteration Optional output receiving 1-based global best iteration
@@ -1349,7 +1349,7 @@ FALCATA_C_EXPORT int FLC_EnsembleTrainCUDA(
  * \param oof_raw_score Non-zero to write raw margins instead of probabilities into out_oof_preds
  * \param valid_metric_kind 0=L2 (MSE), 1=RMSE, 2=binary_logloss, 3=binary_focal,
  *                          4=binary_logloss_calibrated, 5=binary_focal_calibrated,
- *                          6=multi_logloss, 7=multi_error, 8=ndcg, 9=binary_average_precision
+ *                          6=multi_logloss, 7=multi_error, 8=ndcg, 9=binary_average_precision, 10=binary_auc
  * \param[out] out_boosters Pre-allocated array of K BoosterHandles
  * \param[out] out_best_iterations Optional array of K ints receiving 1-based best iteration per member
  * \param[out] out_global_best_iteration Optional output receiving 1-based global best iteration
@@ -1438,7 +1438,7 @@ FALCATA_C_EXPORT int FLC_EnsembleTrainCUDAEx(
  * \param oof_raw_score Non-zero to write raw margins instead of probabilities into out_oof_preds
  * \param valid_metric_kind 0=L2 (MSE), 1=RMSE, 2=binary_logloss, 3=binary_focal,
  *                          4=binary_logloss_calibrated, 5=binary_focal_calibrated,
- *                          6=multi_logloss, 7=multi_error, 8=ndcg, 9=binary_average_precision
+ *                          6=multi_logloss, 7=multi_error, 8=ndcg, 9=binary_average_precision, 10=binary_auc
  * \param[out] out_boosters Pre-allocated array of K BoosterHandles
  * \param[out] out_best_iterations Optional array of K ints receiving 1-based best iteration per member
  * \param[out] out_global_best_iteration Optional output receiving 1-based global best iteration
@@ -1529,7 +1529,7 @@ FALCATA_C_EXPORT int FLC_EnsembleTrainCUDAEx2(
  * \param oof_raw_score Non-zero to write raw margins instead of probabilities into out_oof_preds
  * \param valid_metric_kind 0=L2 (MSE), 1=RMSE, 2=binary_logloss, 3=binary_focal,
  *                          4=binary_logloss_calibrated, 5=binary_focal_calibrated,
- *                          6=multi_logloss, 7=multi_error, 8=ndcg, 9=binary_average_precision
+ *                          6=multi_logloss, 7=multi_error, 8=ndcg, 9=binary_average_precision, 10=binary_auc
  * \param time_limit_sec Wall-clock budget in seconds (``0`` = unlimited; must be finite and ``>= 0``).
  * \param[out] out_boosters Pre-allocated array of K BoosterHandles (caller must free with ``FLC_BoosterFree``)
  * \param[out] out_best_iterations Optional array of K ints receiving 1-based best iteration per member
@@ -1972,7 +1972,7 @@ FALCATA_C_EXPORT int FLC_EnsembleTrainCPUEx2(
  * \param early_stopping_mode 0=none, 1=mean across folds, 2=per fold.
  * \param return_oof Non-zero to write out-of-fold predictions to ``out_oof_preds``.
  * \param oof_raw_score Non-zero to return raw margins instead of probabilities/transformed predictions.
- * \param valid_metric_kind Validation metric kind (0=l2, 1=rmse, 2=binary_logloss, 3=binary_focal, 6=multi_logloss, 7=multi_error, 9=binary_ap).
+ * \param valid_metric_kind Validation metric kind (0=l2, 1=rmse, 2=binary_logloss, 3=binary_focal, 6=multi_logloss, 7=multi_error, 9=binary_ap, 10=binary_auc).
  * \param time_limit_sec Wall-clock budget in seconds (``<= 0`` disables).
  * \param out_boosters Output array of ``K`` newly allocated ``BoosterHandle``s.
  * \param out_best_iterations Optional length-``K`` output best iteration per member.
