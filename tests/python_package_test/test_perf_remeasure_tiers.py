@@ -3,6 +3,7 @@
 import importlib.util
 import json
 import sys
+import time
 from pathlib import Path
 
 import numpy as np
@@ -122,7 +123,14 @@ def test_bench_tier_only_runs_selected_cells(bench, tmp_path, monkeypatch):
         lambda cid, *_: ran.append(cid) or {"id": cid, "ok": True, "construct_sec": 0, "train_sec": 1},
     )
     out = tmp_path / "out.json"
+    gate = load("perf_gate", "perf_gate.py")  # where bench_tier imports its look from
+    monkeypatch.setitem(sys.modules, "perf_gate", gate)
+    monkeypatch.setattr(gate, "quiet_look", lambda: not ran)
+    before = time.time()
 
     assert bench.main(["--only", "bench/year-shallow-fp32", "--out", str(out)]) == 0
+    timing = json.loads(out.read_text())["timing"]
+    assert before <= timing["start"] <= timing["end"] <= time.time()
+    assert timing["quiet_at_start"] is True  # looked before the first cell ran
     assert ran == ["bench/year-shallow-fp32"]
     assert list(json.loads(out.read_text())["results"]) == ["bench/year-shallow-fp32"]
