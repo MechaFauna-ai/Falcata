@@ -18,6 +18,7 @@
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 #include <Falcata/cuda/cuda_driver_shim.hpp>
@@ -32,19 +33,231 @@ size_t CUDASideSizeOfConfig();
 bool CUDADeviceUsableByDefault(int device_id);
 #endif  // USE_CUDA
 
-void Config::KV2Map(std::unordered_map<std::string, std::vector<std::string>>* params, const char* kv) {
-  std::vector<std::string> tmp_strs = Common::Split(kv, '=');
-  if (tmp_strs.size() == 2 || tmp_strs.size() == 1) {
-    std::string key = Common::RemoveQuotationSymbol(Common::Trim(tmp_strs[0]));
-    std::string value = "";
-    if (tmp_strs.size() == 2) {
-      value = Common::RemoveQuotationSymbol(Common::Trim(tmp_strs[1]));
+namespace {
+
+size_t EditDistance(const std::string& a, const std::string& b) {
+  const size_t n = a.size();
+  const size_t m = b.size();
+  if (n == 0) return m;
+  if (m == 0) return n;
+  std::vector<size_t> prev(m + 1), curr(m + 1);
+  for (size_t j = 0; j <= m; ++j) prev[j] = j;
+  for (size_t i = 1; i <= n; ++i) {
+    curr[0] = i;
+    for (size_t j = 1; j <= m; ++j) {
+      const size_t cost = (a[i - 1] == b[j - 1]) ? 0 : 1;
+      curr[j] = std::min({prev[j] + 1, curr[j - 1] + 1, prev[j - 1] + cost});
     }
-    if (key.size() > 0) {
-      params->operator[](key).emplace_back(value);
-    }
+    std::swap(prev, curr);
+  }
+  return prev[m];
+}
+
+void KV2MapCollect(std::unordered_map<std::string, std::vector<std::string>>* params,
+                   std::vector<std::string>* malformed,
+                   const char* kv) {
+  if (kv == nullptr || kv[0] == '\0') {
+    return;
+  }
+  const std::string raw(kv);
+  const size_t eq_count = static_cast<size_t>(std::count(raw.begin(), raw.end(), '='));
+  if (eq_count > 1 || raw[0] == '=') {
+    malformed->emplace_back(raw);
+    return;
+  }
+  const size_t eq_pos = raw.find('=');
+  std::string key = Common::RemoveQuotationSymbol(
+      Common::Trim(eq_pos == std::string::npos ? raw : raw.substr(0, eq_pos)));
+  std::string value = (eq_pos == std::string::npos)
+                          ? ""
+                          : Common::RemoveQuotationSymbol(Common::Trim(raw.substr(eq_pos + 1)));
+  if (key.size() > 0) {
+    params->operator[](key).emplace_back(value);
   } else {
-    Log::Warning("Unknown parameter %s", kv);
+    malformed->emplace_back(raw);
+  }
+}
+
+std::string FormatUnknownKeyEntries(std::vector<std::pair<std::string, std::string>> entries) {
+  std::sort(entries.begin(), entries.end(),
+            [](const std::pair<std::string, std::string>& a, const std::pair<std::string, std::string>& b) {
+              return a.first < b.first;
+            });
+  entries.erase(std::unique(entries.begin(), entries.end(),
+                            [](const std::pair<std::string, std::string>& a,
+                               const std::pair<std::string, std::string>& b) {
+                              return a.first == b.first;
+                            }),
+                entries.end());
+  std::string out;
+  for (size_t i = 0; i < entries.size(); ++i) {
+    if (i > 0) {
+      out += "; ";
+    }
+    out += "'" + entries[i].first + "'";
+    const std::string hint = Config::UnknownParameterHint(entries[i].first, entries[i].second);
+    if (!hint.empty()) {
+      out += " (" + hint + ")";
+    }
+  }
+  return out;
+}
+
+}  // namespace
+
+bool Config::IsStrictParamsEnabled(const std::unordered_map<std::string, std::string>& params) {
+  bool strict = false;
+  if (params.count("strict_params") > 0) {
+    GetBool(params, "strict_params", &strict);
+    return strict;
+  }
+  if (params.count("strict_parameter_validation") > 0) {
+    GetBool(params, "strict_parameter_validation", &strict);
+    return strict;
+  }
+  return false;
+}
+
+std::string Config::UnknownParameterHint(const std::string& key, const std::string& value) {
+  std::string lower = key;
+  std::transform(lower.begin(), lower.end(), lower.begin(),
+                 [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+  std::string lower_val = value;
+  std::transform(lower_val.begin(), lower_val.end(), lower_val.begin(),
+                 [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+  if (lower == "oblivious_tree" || lower == "oblivious" || lower == "oblivious_trees" ||
+      lower == "symmetric_tree" || lower == "symmetric_trees") {
+    return "use tree_growth=\"oblivious\" for symmetric/oblivious trees";
+  }
+  if (lower == "grow_policy" || lower == "growth_policy") {
+    if (lower_val == "lossguide" || lower_val == "depthwise") {
+      return "use tree_growth=\"leaf_wise\" or tree_growth=\"oblivious\"";
+    }
+    return "use tree_growth=\"oblivious\" for symmetric/oblivious trees";
+  }
+  if (lower.size() < 3) {
+    return "";
+  }
+  size_t best_dist = std::numeric_limits<size_t>::max();
+  std::string best_match;
+  auto consider = [&](const std::string& cand) {
+    const size_t max_len = std::max(lower.size(), cand.size());
+    const size_t len_diff = (lower.size() > cand.size()) ? (lower.size() - cand.size()) : (cand.size() - lower.size());
+    if (len_diff > 2 || len_diff >= best_dist) {
+      return;
+    }
+    const size_t d = EditDistance(lower, cand);
+    if (d <= 2 && d * 3 <= max_len && (d < best_dist || (d == best_dist && cand < best_match))) {
+      best_dist = d;
+      best_match = cand;
+    }
+  };
+  for (const auto& canonical : parameter_set()) {
+    consider(canonical);
+  }
+  for (const auto& kv : alias_table()) {
+    consider(kv.first);
+  }
+  if (best_match.empty()) {
+    return "";
+  }
+  auto alias_it = alias_table().find(best_match);
+  if (alias_it != alias_table().end()) {
+    return "did you mean '" + best_match + "' (alias of '" + alias_it->second + "')?";
+  }
+  return "did you mean '" + best_match + "'?";
+}
+
+void Config::CheckStrictUnknownKeys(const std::unordered_map<std::string, std::string>& params) {
+  if (!IsStrictParamsEnabled(params)) {
+    return;
+  }
+  std::vector<std::pair<std::string, std::string>> unknown_entries;
+  for (const auto& pair : params) {
+    if (alias_table().find(pair.first) == alias_table().end() &&
+        parameter_set().find(pair.first) == parameter_set().end()) {
+      unknown_entries.emplace_back(pair.first, pair.second);
+    }
+  }
+  if (!unknown_entries.empty()) {
+    const std::string details = FormatUnknownKeyEntries(std::move(unknown_entries));
+    Log::Fatal("Unknown parameter%s (strict_params=true): %s",
+               details.find("; ") != std::string::npos ? "s" : "", details.c_str());
+  }
+}
+
+void Config::ValidateParameterKeys(const int32_t num_keys, const char* const* keys,
+                                   const char* const* values, const int32_t strict_flag) {
+  if (strict_flag == 0 || num_keys <= 0 || keys == nullptr) {
+    return;
+  }
+  std::vector<std::pair<std::string, std::string>> unknown_entries;
+  for (int32_t i = 0; i < num_keys; ++i) {
+    const std::string k = (keys[i] != nullptr) ? std::string(keys[i]) : std::string();
+    const std::string v = (values != nullptr && values[i] != nullptr) ? std::string(values[i]) : std::string();
+    if (alias_table().find(k) == alias_table().end() &&
+        parameter_set().find(k) == parameter_set().end()) {
+      unknown_entries.emplace_back(k, v);
+    }
+  }
+  if (!unknown_entries.empty()) {
+    const std::string details = FormatUnknownKeyEntries(std::move(unknown_entries));
+    Log::Fatal("Unknown parameter%s (strict_params=true): %s",
+               details.find("; ") != std::string::npos ? "s" : "", details.c_str());
+  }
+}
+
+void Config::ValidateParameters(const char* parameters) {
+  if (parameters == nullptr || parameters[0] == '\0') {
+    return;
+  }
+  std::unordered_map<std::string, std::vector<std::string>> all_params;
+  std::vector<std::string> malformed;
+  auto args = Common::Split(parameters, " \t\n\r");
+  for (const auto& arg : args) {
+    const std::string trimmed = Common::Trim(arg);
+    if (!trimmed.empty()) {
+      KV2MapCollect(&all_params, &malformed, trimmed.c_str());
+    }
+  }
+  std::unordered_map<std::string, std::string> first_params;
+  first_params.reserve(all_params.size());
+  for (const auto& pair : all_params) {
+    if (!pair.second.empty()) {
+      first_params.emplace(pair.first, pair.second[0]);
+    }
+  }
+  if (!IsStrictParamsEnabled(first_params)) {
+    // Reject malformed strict_params / strict_parameter_validation tokens even if not parsed into map.
+    for (const auto& tok : malformed) {
+      if (tok.rfind("strict_params=", 0) == 0 || tok.rfind("strict_parameter_validation=", 0) == 0) {
+        Log::Fatal("Malformed strict parameter token: '%s'", tok.c_str());
+      }
+    }
+    return;
+  }
+  std::vector<std::pair<std::string, std::string>> unknown_entries;
+  for (const auto& tok : malformed) {
+    unknown_entries.emplace_back(tok, "");
+  }
+  for (const auto& pair : first_params) {
+    if (alias_table().find(pair.first) == alias_table().end() &&
+        parameter_set().find(pair.first) == parameter_set().end()) {
+      unknown_entries.emplace_back(pair.first, pair.second);
+    }
+  }
+  if (!unknown_entries.empty()) {
+    const std::string details = FormatUnknownKeyEntries(std::move(unknown_entries));
+    Log::Fatal("Unknown parameter%s (strict_params=true): %s",
+               details.find("; ") != std::string::npos ? "s" : "", details.c_str());
+  }
+}
+
+void Config::KV2Map(std::unordered_map<std::string, std::vector<std::string>>* params, const char* kv) {
+  std::vector<std::string> malformed;
+  KV2MapCollect(params, &malformed, kv);
+  for (const auto& tok : malformed) {
+    Log::Warning("Unknown parameter %s", tok.c_str());
   }
 }
 
@@ -105,12 +318,34 @@ void Config::KeepFirstValues(const std::unordered_map<std::string, std::vector<s
 std::unordered_map<std::string, std::string> Config::Str2Map(const char* parameters) {
   std::unordered_map<std::string, std::vector<std::string>> all_params;
   std::unordered_map<std::string, std::string> params;
+  std::vector<std::string> malformed;
   auto args = Common::Split(parameters, " \t\n\r");
   for (auto arg : args) {
-    KV2Map(&all_params, Common::Trim(arg).c_str());
+    const std::string trimmed = Common::Trim(arg);
+    if (!trimmed.empty()) {
+      KV2MapCollect(&all_params, &malformed, trimmed.c_str());
+    }
   }
   SetVerbosity(all_params);
   KeepFirstValues(all_params, &params);
+  if (!malformed.empty()) {
+    if (IsStrictParamsEnabled(params)) {
+      std::vector<std::pair<std::string, std::string>> entries;
+      entries.reserve(malformed.size());
+      for (const auto& tok : malformed) {
+        entries.emplace_back(tok, "");
+      }
+      const std::string details = FormatUnknownKeyEntries(std::move(entries));
+      Log::Fatal("Unknown parameter%s (strict_params=true): %s",
+                 details.find("; ") != std::string::npos ? "s" : "", details.c_str());
+    }
+    for (const auto& tok : malformed) {
+      if (tok.rfind("strict_params=", 0) == 0 || tok.rfind("strict_parameter_validation=", 0) == 0) {
+        Log::Fatal("Malformed strict parameter token: '%s'", tok.c_str());
+      }
+      Log::Warning("Unknown parameter %s", tok.c_str());
+    }
+  }
   ParameterAlias::KeyAliasTransform(&params);
   return params;
 }
@@ -332,6 +567,8 @@ void CheckConfigLayoutOnce() {
 #endif  // USE_CUDA
 
 void Config::Set(const std::unordered_map<std::string, std::string>& params) {
+  // Enforce opt-in strict unknown-key validation before device probing or any allocation.
+  CheckStrictUnknownKeys(params);
   // generate seeds by seed.
   if (GetInt(params, "seed", &seed)) {
     Random rand(seed);

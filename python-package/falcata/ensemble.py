@@ -23,6 +23,7 @@ from .basic import (
     _ConfigAliases,
     _param_dict_to_str,
     _safe_call,
+    _validate_params_if_strict,
 )
 from .compat import PANDAS_INSTALLED, pd_DataFrame
 from .imbalance import (
@@ -2193,6 +2194,11 @@ class Ensemble:
         if rounds <= 0:
             raise ValueError(f"num_boost_round must be > 0, got {rounds}")
         per_member_ov, override_classes = self._resolve_overrides()
+        ens_strict = _validate_params_if_strict(self.params)
+        for ov in per_member_ov:
+            _validate_params_if_strict(ov, inherited_strict=ens_strict)
+        if isinstance(X, Dataset) and X._handle is None:
+            _validate_params_if_strict({**(X.params or {}), **self.params}, inherited_strict=ens_strict)
         needs_raw_oblique = any(
             str(m.get("split_axis", self.params.get("split_axis", ""))).strip().lower()
             in ("sparse_oblique", "sparse-oblique", "oblique")

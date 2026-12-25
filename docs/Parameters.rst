@@ -951,6 +951,12 @@ Learning Control Parameters
 
    -  ``< 0``: Fatal, ``= 0``: Error (Warning), ``= 1``: Info, ``> 1``: Debug
 
+-  ``strict_params`` :raw-html:`<a id="strict_params" title="Permalink to this parameter" href="#strict_params">&#x1F517;&#xFE0E;</a>`, default = ``false``, type = bool, aliases: ``strict_parameter_validation``
+
+   -  if ``true``, reject unknown parameter keys with a fatal error even when ``verbosity`` is ``-1``
+
+   -  instead of emitting a warning; suggests canonical keys for common mistakes (such as ``tree_growth="oblivious"`` for ``oblivious_tree`` or ``grow_policy``)
+
 -  ``input_model`` :raw-html:`<a id="input_model" title="Permalink to this parameter" href="#input_model">&#x1F517;&#xFE0E;</a>`, default = ``""``, type = string, aliases: ``model_input``, ``model_in``
 
    -  filename of input model

@@ -55,33 +55,16 @@ inline int ClassifyEnsembleOverrideKey(const std::string& raw_key) {
       "feature_fraction",
   };
 
-  std::unordered_map<std::string, std::string> tmp;
-  tmp.emplace(raw_key, "1");
-  ParameterAlias::KeyAliasTransform(&tmp);
+  const auto alias_it = Config::alias_table().find(raw_key);
+  const std::string& canon_key = (alias_it != Config::alias_table().end()) ? alias_it->second : raw_key;
 
-  // Check both canonical transformed key(s) and raw key for exact compatibility.
-  for (const auto& kv : tmp) {
-    if (kImmutable.count(kv.first) > 0) {
-      return C_API_ENSEMBLE_OVERRIDE_IMMUTABLE;
-    }
-  }
-  if (kImmutable.count(raw_key) > 0) {
+  if (kImmutable.count(canon_key) > 0 || kImmutable.count(raw_key) > 0) {
     return C_API_ENSEMBLE_OVERRIDE_IMMUTABLE;
   }
-  for (const auto& kv : tmp) {
-    if (kShape.count(kv.first) > 0) {
-      return C_API_ENSEMBLE_OVERRIDE_SHAPE;
-    }
-  }
-  if (kShape.count(raw_key) > 0) {
+  if (kShape.count(canon_key) > 0 || kShape.count(raw_key) > 0) {
     return C_API_ENSEMBLE_OVERRIDE_SHAPE;
   }
-  for (const auto& kv : tmp) {
-    if (kWork.count(kv.first) > 0) {
-      return C_API_ENSEMBLE_OVERRIDE_WORK;
-    }
-  }
-  if (kWork.count(raw_key) > 0) {
+  if (kWork.count(canon_key) > 0 || kWork.count(raw_key) > 0) {
     return C_API_ENSEMBLE_OVERRIDE_WORK;
   }
   return C_API_ENSEMBLE_OVERRIDE_FREE;

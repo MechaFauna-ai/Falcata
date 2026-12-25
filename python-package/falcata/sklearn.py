@@ -29,6 +29,7 @@ from .basic import (
     _FALCATA_PredictReturnType,
     _FALCATA_WeightType,
     _log_warning,
+    _validate_params_if_strict,
 )
 from .callback import _EvalResultDict, record_evaluation
 from .compat import (
@@ -1082,6 +1083,9 @@ class FalcataModel(_FalcataModelBase):
         params["metric"] = [params["metric"]] if isinstance(params["metric"], (str, type(None))) else params["metric"]
         params["metric"] = [e for e in eval_metrics_builtin if e not in params["metric"]] + params["metric"]
         params["metric"] = [metric for metric in params["metric"] if metric is not None]
+
+        # Validate parameter keys after sklearn wrapper options are consumed and before Dataset/GPU work.
+        _validate_params_if_strict(params)
 
         if isinstance(X, pd_DataFrame):
             _X, _y = X, y

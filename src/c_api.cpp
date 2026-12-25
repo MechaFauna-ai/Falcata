@@ -333,6 +333,10 @@ void Booster::ResetConfig(const char* parameters) {
   if (param.count("linear_tree") == 0 && train_data_ != nullptr && config_.linear_tree) {
     param["linear_tree"] = "true";
   }
+  // Carry strict_params so a strict booster continues rejecting unknown keys on reset_parameter unless overridden.
+  if (param.count("strict_params") == 0 && config_.strict_params) {
+    param["strict_params"] = "true";
+  }
   Config new_config;
   new_config.Set(param);
   if (train_data_ == nullptr && !new_config.forcedsplits_filename.empty()) {
@@ -1459,6 +1463,21 @@ int FLC_DumpParamAliases(int64_t buffer_len,
   if (*out_len <= buffer_len) {
     std::memcpy(out_str, aliases.c_str(), *out_len);
   }
+  API_END();
+}
+
+int FLC_ValidateParameters(const char* parameters) {
+  API_BEGIN();
+  Config::ValidateParameters(parameters != nullptr ? parameters : "");
+  API_END();
+}
+
+int FLC_ValidateParameterKeys(int32_t num_keys,
+                              const char* const* keys,
+                              const char* const* values,
+                              int32_t strict_flag) {
+  API_BEGIN();
+  Config::ValidateParameterKeys(num_keys, keys, values, strict_flag);
   API_END();
 }
 
