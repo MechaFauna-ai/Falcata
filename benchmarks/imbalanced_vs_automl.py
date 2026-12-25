@@ -254,8 +254,9 @@ def run_falcata(
     lat = {
         "n1_cpu1_ms": bench_ms(lambda: bst.predict(x1, device="cpu", num_threads=1)),
         "full_cpu24_ms": bench_ms(lambda: bst.predict(X_te_f32, device="cpu", num_threads=THREADS), min_repeats=3),
-        "full_cuda_ms": bench_ms(lambda: bst.predict(X_te_f32, device="cuda"), min_repeats=3),
     }
+    if not bst.is_composite:  # a merge of different tree types predicts on the CPU only
+        lat["full_cuda_ms"] = bench_ms(lambda: bst.predict(X_te_f32, device="cuda"), min_repeats=3)
     t_c = time.perf_counter()
     cal = np.ascontiguousarray(to_f32(X_tr.iloc[: min(4096, len(X_tr))]))
     dyn = bst.compress("dynamic", X_sample=cal, device="auto", target_threads=THREADS)
