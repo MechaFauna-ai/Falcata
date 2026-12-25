@@ -143,6 +143,18 @@ class CUDAEnsembleTrainer {
                       const uint8_t* base_exempt_fold = nullptr);
   ~CUDAEnsembleTrainer();
 
+  /*! \brief True only when a categorical feature exceeds the 256-bin SMEM split-finder limit
+   *         (matching CUDABestSplitFinder::use_global_memory_). */
+  static bool HasHighCardCatBins(const Dataset* ds);
+
+  /*! \brief Compute VRAM-safe concurrent giant-leaf (>256 leaves) slot cap across all scheduler paths. */
+  static int ComputeGiantSlotLimit(int total_slots, size_t avail_vram, size_t total_bins,
+                                   int max_giant_leaves, bool has_hc_cat);
+
+  /*! \brief Compute VRAM headroom reserved during EnsureSlots() for at least one giant-leaf slot. */
+  static size_t ComputeGiantHeadroomBytes(size_t total_vram, size_t total_bins,
+                                          int max_giant_leaves, bool has_hc_cat);
+
   /*! \brief Train all K members concurrently up to num_iterations (with dynamic slot work-stealing when K > S). */
   EnsembleTrainResult Train(int num_iterations,
                             int early_stopping_rounds,
