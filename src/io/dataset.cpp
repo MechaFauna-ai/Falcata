@@ -2425,6 +2425,7 @@ void Dataset::CopyFeatureMapperFrom(const Dataset* dataset) {
   bin_construct_sample_cnt_ = dataset->bin_construct_sample_cnt_;
   use_missing_ = dataset->use_missing_;
   zero_as_missing_ = dataset->zero_as_missing_;
+  parser_config_str_ = dataset->parser_config_str_;
 }
 
 void Dataset::CreateValid(const Dataset* dataset) {

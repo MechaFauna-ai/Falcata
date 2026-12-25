@@ -1751,9 +1751,6 @@ def _try_batched_cuda_cv(
                 _reject("bagging_by_query=True is not supported")
         if int(params.get("trees_per_gradient", 1)) > 1:
             _reject("trees_per_gradient > 1 is not supported")
-        for alias in _ConfigAliases.get("num_gpu"):
-            if alias in params and int(params[alias]) > 1:
-                _reject("num_gpu > 1 is not supported")
         for alias in _ConfigAliases.get("interaction_constraints"):
             if params.get(alias):
                 _reject("interaction_constraints is not supported")
@@ -2168,29 +2165,41 @@ def _try_batched_cuda_cv(
         else:
             member_ov.append({})
 
-    res = _run_ensemble_train_cuda(
-        train_set=full_data,
-        base_params=base_p,
-        member_overrides=member_ov,
-        member_row_policies=[_POLICY_FOLD_MASK] * k,
-        member_fold_ids=list(range(k)),
-        member_row_params=[1.0] * k,
-        member_row_stochastic=[1] * k,
-        member_seeds=[seed] * k,
-        member_max_iterations=[-1] * k,
-        fold_ids=fold_ids,
-        base_row_mult=None,
-        shared_feature_sampling=(seeds == "shared"),
-        num_boost_round=num_boost_round,
-        early_stopping_rounds=es_rounds,
-        early_stopping_mode=es_mode_int,
-        return_oof=return_oof,
-        oof_raw_score=False,
-        valid_metric_kind=valid_metric_kind,
-        member_train_starts=member_train_starts,
-        member_train_ends=member_train_ends,
-        num_class=num_class,
-    )
+    num_gpu_req = 1
+    for alias in _ConfigAliases.get("num_gpu"):
+        if alias in base_p:
+            num_gpu_req = max(num_gpu_req, int(base_p[alias]))
+
+    try:
+        res = _run_ensemble_train_cuda(
+            train_set=full_data,
+            base_params=base_p,
+            member_overrides=member_ov,
+            member_row_policies=[_POLICY_FOLD_MASK] * k,
+            member_fold_ids=list(range(k)),
+            member_row_params=[1.0] * k,
+            member_row_stochastic=[1] * k,
+            member_seeds=[seed] * k,
+            member_max_iterations=[-1] * k,
+            fold_ids=fold_ids,
+            base_row_mult=None,
+            shared_feature_sampling=(seeds == "shared"),
+            num_boost_round=num_boost_round,
+            early_stopping_rounds=es_rounds,
+            early_stopping_mode=es_mode_int,
+            return_oof=return_oof,
+            oof_raw_score=False,
+            valid_metric_kind=valid_metric_kind,
+            member_train_starts=member_train_starts,
+            member_train_ends=member_train_ends,
+            num_class=num_class,
+        )
+    except FalcataError as exc:
+        # In batched="auto" mode with num_gpu > 1, a dataset that exceeds a single GPU's VRAM
+        # cannot be replicated per fold; fall back cleanly to sequential row-partitioned NCCL CV.
+        if batched == "auto" and num_gpu_req > 1 and "out of memory" in str(exc).lower():
+            return None, str(exc)
+        raise
 
     vm = res["valid_metrics"]  # shape (completed, k) — exact requested metric (L2, RMSE, logloss, or focal)
 

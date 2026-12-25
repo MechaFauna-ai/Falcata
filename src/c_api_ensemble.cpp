@@ -998,11 +998,10 @@ int FLC_EnsembleTrainCUDAEx3(
       sp.train_end = static_cast<Falcata::data_size_t>(member_train_ends[k]);
     }
   }
-  CUDAEnsembleTrainer trainer(
-      ds, base_parameters != nullptr ? std::string(base_parameters) : std::string(),
-      specs, fold_ids, base_row_mult, shared_feature_sampling != 0, base_row_mult_exempt_fold);
   const int eff_oof_groups = (member_oof_groups != nullptr && num_oof_groups > 0) ? num_oof_groups : 1;
-  EnsembleTrainResult res = trainer.Train(
+  EnsembleTrainResult res = CUDAEnsembleTrainer::TrainMultiGPU(
+      ds, base_parameters != nullptr ? std::string(base_parameters) : std::string(),
+      specs, fold_ids, base_row_mult, shared_feature_sampling != 0, base_row_mult_exempt_fold,
       num_iterations, early_stopping_rounds,
       static_cast<EnsembleEarlyStoppingMode>(early_stopping_mode),
       return_oof != 0, oof_raw_score != 0,
