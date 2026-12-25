@@ -19,7 +19,12 @@ which defaults to ~/.cache/falcata-gates/perf_baseline.json. Warn/fail threshold
 a 95% prediction band from at least six dated clean windows and confirmation
 on a second eligible night govern clean jobs. The flat arrays remain readable
 for the parent publisher; undated history never contributes to the verdict.
-Contended jobs cannot change timing history or the per-cell pending latch. The
+Only a disturbance that touches the timed part voids the timings: from the start
+of a timed measurement to its end, with MARGIN_SEC on both sides (see
+disturbed()). The bench tier records that window in its results; results without
+one are judged against the whole log. A disturbed bench pass is measured once
+more when the job (FALCATA_JOB_DEADLINE_UNIX) has REPEAT_MIN_REMAINING_SEC left.
+Disturbed timings cannot change timing history or the per-cell pending latch. The
 log is reread after remeasurements and immediately before saving. A warning on
 remeasurement does not itself establish contention.
 
@@ -41,6 +46,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import xml.etree.ElementTree as ET
 from datetime import date
 from pathlib import Path
 
@@ -51,6 +57,87 @@ REMEASURE_TRIES = 3
 # Timed phases each result may carry, as (series suffix, result field).
 PHASES = (("construct", "construct_sec"), ("train", "train_sec"), ("predict", "predict_sec"))
 TOTAL = "construct+train"
+
+# The scheduler looks every 5 seconds, so a line can be that late.
+MARGIN_SEC = 10
+# The scheduler's own limit: a smaller holder (a browser, an unloaded service) is
+# not a disturbance.
+FOREIGN_MIB_FLOOR = 1024
+DESKTOP_GRAPHICS_MARKERS = (
+    "--type=gpu-process",
+    "/Xorg",
+    "Xwayland",
+    "gnome-shell",
+    "kwin_wayland",
+    "kwin_x11",
+    "plasmashell",
+    "mutter",
+    "gnome-remote-desktop",
+    "Hyprland",
+    "quickshell",
+    "hyprlock",
+    "omarchy-shell",
+)
+QUIET_LINE = "quiet again"
+GPU_LINE = "GPU in use by pid"
+REPEAT_MIN_REMAINING_SEC = 600
+WINDOW_PREFIX = "PERF_TIMING_WINDOW "
+DISCARDED_MARKER = "PERF_TIMING_DISCARDED"
+
+
+def disturbed(text, start, end, quiet_looks=()):
+    """Whether the contention log shows a disturbance touching [start, end].
+
+    A line "<unix seconds> <text>" starts or changes a disturbance. It lasts until
+    a "quiet again" line, or until a look of our own (quiet_looks: times at which
+    no other program held memory on the card) at or before start. Such a look
+    cannot end a disturbance of another kind (an awake desktop). A line without a
+    time counts as a disturbance.
+    """
+    low, high = start - MARGIN_SEC, end + MARGIN_SEC
+    events = []
+    for line in text.splitlines():
+        if not line.strip():
+            continue
+        stamp, _, what = line.strip().partition(" ")
+        if not (stamp.isascii() and stamp.isdigit()):
+            return True
+        events.append((int(stamp), 0, what.strip()))
+    events += [(look, 1, "") for look in quiet_looks if look <= start]
+    since, kind = None, None
+    for when, is_look, what in sorted(events, key=lambda event: event[:2]):
+        if is_look:
+            if kind == GPU_LINE:
+                if low <= since <= high:
+                    return True
+                since, kind = None, None
+            continue
+        if since is not None and since <= high and when >= low:
+            return True
+        if what == QUIET_LINE:
+            since, kind = None, None
+        else:
+            since, kind = when, GPU_LINE if what.startswith(GPU_LINE) else what
+    return since is not None and since <= high
+
+
+def quiet_look():
+    """True only if nvidia-smi shows no other program holding a relevant amount of card memory."""
+    try:
+        out = subprocess.run(["nvidia-smi", "-q", "-x"], capture_output=True, text=True, timeout=30, check=True)
+        own = Path("/proc/self/cgroup").read_text()
+        for proc in ET.fromstring(out.stdout).iter("process_info"):
+            pid = int(proc.findtext("pid"))
+            if int(proc.findtext("used_memory").split()[0]) < FOREIGN_MIB_FLOOR:
+                continue
+            if Path(f"/proc/{pid}/cgroup").read_text() == own:
+                continue
+            cmdline = Path(f"/proc/{pid}/cmdline").read_bytes().replace(b"\0", b" ").decode(errors="replace")
+            if not any(marker in cmdline for marker in DESKTOP_GRAPHICS_MARKERS):
+                return False
+    except (OSError, ValueError, AttributeError, IndexError, subprocess.SubprocessError, ET.ParseError):
+        return False
+    return True
 
 
 def valid_time(seconds):
@@ -133,6 +220,18 @@ class StrictGPUQ:
         self.path = Path(path)
         self.identity = None
         self.text = ""
+        self.windows = []
+        self.looks = []
+
+    def timed(self, start, end, quiet_at_start):
+        """Add a timed window; from then on only disturbances touching a window count."""
+        self.windows.append((start, end))
+        if quiet_at_start:
+            self.looks.append(start)
+        window = {"start": start, "end": end, "quiet_at_start": quiet_at_start}
+        print(WINDOW_PREFIX + json.dumps(window))
+        # A line about the end of the window can be written up to the margin later.
+        time.sleep(min(MARGIN_SEC, max(0.0, end + MARGIN_SEC - time.time())))
 
     def contended(self):
         try:
@@ -149,7 +248,9 @@ class StrictGPUQ:
         if (self.identity is not None and identity != self.identity) or not text.startswith(self.text):
             raise GPUQContextError(f"contention log was replaced or truncated: {self.path}")
         self.identity, self.text = identity, text
-        return bool(text.strip())
+        if not self.windows:
+            return bool(text.strip())
+        return any(disturbed(text, start, end, self.looks) for start, end in self.windows)
 
     def skip(self):
         print(f"  WARN strict gpuq job {self.job} is contended ({self.path}); timing history and pending unchanged")
@@ -288,13 +389,48 @@ def remeasure(cell_id, profile=None):
             return None
 
 
+def remaining_job_seconds():
+    try:
+        return float(os.environ["FALCATA_JOB_DEADLINE_UNIX"]) - time.time()
+    except (KeyError, ValueError):
+        return 0.0
+
+
+def repeat_bench_tier(queue, marker, results_path):
+    """Measure a disturbed bench pass again, once per job. True if new results were written."""
+    remaining = remaining_job_seconds()
+    if remaining < REPEAT_MIN_REMAINING_SEC or (marker.is_file() and marker.read_text() == queue.job):
+        return False
+    marker.parent.mkdir(parents=True, exist_ok=True)
+    marker.write_text(queue.job)
+    print(f"  WARN the timed part was disturbed; measuring it once more\n{DISCARDED_MARKER}", flush=True)
+    bench = Path(__file__).resolve().parent / "bench_tier.py"
+    proc = subprocess.Popen([sys.executable, str(bench), "--out", str(results_path)])
+    try:
+        proc.communicate(timeout=min(_remeasure_timeout(), remaining - 120))
+    except subprocess.TimeoutExpired as exc:
+        _stop_lattice_tree(proc)
+        raise UnresolvedCUDATimeout("CUDA timeout repeating the bench tier; stop GPU job") from exc
+    except BaseException:
+        _stop_lattice_tree(proc)
+        raise
+    if proc.returncode == 125:
+        raise UnresolvedCUDATimeout("tier reported an unresolved CUDA timeout; stop GPU job")
+    if proc.returncode != 0:
+        print(f"  note repeated bench tier failed (exit {proc.returncode})")
+    return proc.returncode == 0
+
+
 def confirm(queue, samples, profile, key, row, median, band, threshold):
     """Return whether all retries corroborate, or None if the job is contended."""
     for attempt in range(REMEASURE_TRIES):
         if attempt == len(samples):
             if queue.contended():
                 return None
+            quiet, start = queue.windows and quiet_look(), time.time()
             samples.append(remeasure(row["cell"], profile))
+            if queue.windows:
+                queue.timed(start, time.time(), quiet)
             if queue.contended():
                 return None
         again = (samples[attempt] or {}).get(key)
@@ -374,6 +510,24 @@ def same_window(queue, window, results):
     return 0
 
 
+def settle_timing(queue, baseline_file, results_file):
+    """Whether results_file holds undisturbed timings, after at most one repeat of the bench tier."""
+    timing = json.loads(results_file.read_text()).get("timing") if results_file.is_file() else None
+    if timing:
+        queue.timed(timing["start"], timing["end"], timing["quiet_at_start"])
+    if queue.contended():
+        if not (timing and repeat_bench_tier(queue, Path(f"{baseline_file}.repeated"), results_file)):
+            return False
+        timing = json.loads(results_file.read_text())["timing"]
+        queue.windows.clear()
+        queue.timed(timing["start"], timing["end"], timing["quiet_at_start"])
+        if queue.contended():
+            return False
+    if queue.text.strip():
+        print(f"  NOTE the GPU was disturbed outside the timed part ({queue.path}); timings stand")
+    return True
+
+
 def evaluate(args, queue):
     baseline_file = Path(args.baseline_file).expanduser()
     window = args.nightly_window
@@ -382,10 +536,11 @@ def evaluate(args, queue):
         f"window={window} warn={args.warn_pct:g}% fail={args.fail_pct:g}% repeat=2 "
         f"remeasure={REMEASURE_TRIES} record={args.record}"
     )
-    if queue.contended():
+    results_file = Path(args.results)
+    if not settle_timing(queue, baseline_file, results_file):
         return queue.skip()
 
-    results = json.loads(Path(args.results).read_text())["results"]
+    results = json.loads(results_file.read_text())["results"]
     history = json.loads(baseline_file.read_text()) if baseline_file.exists() else {}
     references = history.setdefault("_nightly", {})
     last_window = history.get("_last_window", "")

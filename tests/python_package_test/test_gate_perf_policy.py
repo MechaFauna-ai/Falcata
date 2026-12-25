@@ -1,11 +1,13 @@
 """CPU fixtures for strict-gpuq timing policy; never start a GPU workload."""
 
+import argparse
 import importlib.util
 import json
 import math
 import os
 import subprocess
 import sys
+import time
 from datetime import date, timedelta
 from pathlib import Path
 
@@ -664,3 +666,68 @@ def test_unresolved_remeasurement_never_updates_history(perf, queue, files, monk
     monkeypatch.setattr(perf, "remeasure", stalled)
     assert invoke(perf, monkeypatch, files) == 125
     assert files[1].read_bytes() == before
+
+
+WINDOW = (1000, 1090)
+GPU = "GPU in use by pid 7 (1200 MiB)"
+
+
+@pytest.mark.parametrize(
+    ("text", "looks", "expected"),
+    [
+        (f"800 {GPU}\n850 quiet again\n", (), False),  # ended before
+        (f"800 {GPU}\n", (), True),  # no end in the log: still going on
+        (f"800 {GPU}\n", (1000,), False),  # no end, but our own look found the card free
+        (f"800 {GPU}\n", (1200,), True),  # a later look says nothing about the window
+        ("800 desktop awake\n", (1000,), True),  # a look at the card cannot end this
+        (f"995 {GPU}\n", (1000,), True),  # inside the margin
+        (f"900 {GPU}\n1050 quiet again\n", (), True),  # began before, lasted into it
+        (f"1040 {GPU}\n1045 quiet again\n", (1000,), True),  # during
+        (f"1105 {GPU}\n", (), False),  # after
+        (f"1100 {GPU}\n", (), True),  # within the margin after
+        ("500 quiet again\n", (), False),
+        ("garbage\n", (1000,), True),
+        ("", (), False),
+    ],
+)
+def test_only_a_disturbance_touching_the_timed_part_counts(perf, text, looks, expected):
+    assert perf.disturbed(text, *WINDOW, looks) is expected
+
+
+def timed_results(files, start):
+    document = json.loads(files[0].read_text())
+    document["timing"] = {"start": start, "end": start + 90, "quiet_at_start": False}
+    files[0].write_text(json.dumps(document))
+
+
+@pytest.mark.parametrize("second_disturbed", [False, True])
+def test_disturbed_bench_pass_is_measured_once_more(perf, queue, files, monkeypatch, second_disturbed, capsys):
+    timed_results(files, 1000)
+    queue.write_text(f"1040 {GPU}\n1050 quiet again\n")
+    monkeypatch.setenv("FALCATA_JOB_DEADLINE_UNIX", str(time.time() + 3600))
+    runs = []
+
+    class Bench:
+        returncode = 0
+
+        def __init__(self, argv):
+            runs.append(argv)
+
+        def communicate(self, timeout=None):
+            timed_results(files, 1020 if second_disturbed else 2000)
+
+    monkeypatch.setattr(perf.subprocess, "Popen", Bench)
+    seeded = files[1].read_bytes()
+    args = argparse.Namespace(
+        results=str(files[0]),
+        baseline_file=str(files[1]),
+        nightly_window="2026-12-25",
+        record=True,
+        recovery_repeat=False,
+        warn_pct=4.0,
+        fail_pct=8.0,
+    )
+    assert perf.evaluate(args, perf.StrictGPUQ()) == 0
+    assert len(runs) == 1
+    assert (files[1].read_bytes() == seeded) is second_disturbed
+    assert perf.DISCARDED_MARKER in capsys.readouterr().out
