@@ -1520,7 +1520,7 @@ Objective Parameters
 
    -  used only in ``era_corr`` and ``era_sharpe`` applications
 
-   -  variance-smoothing floor ``eps`` in ``sqrt(var_e(score) + eps^2)`` for per-era Pearson correlation gradients
+   -  variance-smoothing floor ``eps`` (supported range ``[1e-12, 1e6]``) in ``sqrt(var_e(score) + eps^2)`` for per-era Pearson correlation gradients; from a zero start this also sets the output prediction scale (and gain-based thresholds such as ``min_gain_to_split`` scale with ``eps^2``)
 
 -  ``era_sharpe_eps`` :raw-html:`<a id="era_sharpe_eps" title="Permalink to this parameter" href="#era_sharpe_eps">&#x1F517;&#xFE0E;</a>`, default = ``1e-2``, type = double, constraints: ``era_sharpe_eps > 0.0``
 

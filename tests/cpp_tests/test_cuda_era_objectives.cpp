@@ -412,6 +412,159 @@ TEST(CUDAEraObjectives, FiniteDifferenceGradientsAndMultiBlockEras) {
   EXPECT_LT(max_dh, 1e-5);
 }
 
+TEST(CUDAEraObjectives, OrthogonalCurvatureHessianRatioAndNegativeCorrFloor) {
+  // 3 eras with distinct score scales and correlations, including r_e < 0 (floored at kCurvatureFloor).
+  const int32_t per_era = 120;
+  const int32_t n_eras = 3;
+  const int32_t n_rows = per_era * n_eras;
+  auto ds = MakeSyntheticEraDataset(n_rows, 4, n_eras, true, false, 909u);
+  const label_t* labels = ds->metadata().label();
+  const label_t* weights = ds->metadata().weights();
+  const data_size_t* eras = ds->metadata().eras();
+
+  std::mt19937 rng(42u);
+  std::normal_distribution<double> ndist(0.0, 1.0);
+  std::vector<double> scores(static_cast<size_t>(n_rows));
+  for (int32_t i = 0; i < n_rows; ++i) {
+    const int32_t e = eras[i];
+    const double y = static_cast<double>(labels[i]);
+    if (e == 0) {
+      // Strong positive correlation, small score spread (~0.05)
+      scores[static_cast<size_t>(i)] = 0.05 * (y + 0.3 * ndist(rng));
+    } else if (e == 1) {
+      // Moderate positive correlation, medium score spread (~0.5)
+      scores[static_cast<size_t>(i)] = 0.3 * y + 0.5 * ndist(rng);
+    } else {
+      // Negative correlation (r_e < 0 -> must floor at kCurvatureFloor=0.05), large spread (~2.0)
+      scores[static_cast<size_t>(i)] = -2.0 * y + 0.4 * ndist(rng);
+    }
+  }
+
+  Config cfg;
+  cfg.objective = "era_corr";
+  cfg.era_corr_eps = 1e-2;
+  EraCorrObjective cpu_obj(cfg);
+  CUDAEraCorrObjective gpu_obj(cfg);
+  cpu_obj.Init(ds->metadata(), n_rows);
+  gpu_obj.Init(ds->metadata(), n_rows);
+
+  std::vector<score_t> cg(static_cast<size_t>(n_rows)), ch(static_cast<size_t>(n_rows));
+  cpu_obj.GetGradients(scores.data(), cg.data(), ch.data());
+
+  CUDAVector<double> d_scores;
+  d_scores.InitFromHostVector(scores);
+  CUDAVector<score_t> dg(static_cast<size_t>(n_rows)), dh(static_cast<size_t>(n_rows));
+  gpu_obj.GetGradients(d_scores.RawDataReadOnly(), dg.RawData(), dh.RawData());
+  std::vector<score_t> gg(static_cast<size_t>(n_rows)), gh(static_cast<size_t>(n_rows));
+  CopyFromCUDADeviceToHost<score_t>(gg.data(), dg.RawDataReadOnly(), gg.size(), __FILE__, __LINE__);
+  CopyFromCUDADeviceToHost<score_t>(gh.data(), dh.RawDataReadOnly(), gh.size(), __FILE__, __LINE__);
+
+  // Independently compute expected per-era (h_i / w_i) = (global_norm * W_tot / (E * W_e)) * max(r_e, 0.05) / sstd_e^2.
+  double w_tot = 0.0;
+  std::vector<double> era_w(n_eras, 0.0), era_curv(n_eras, 0.0), era_r(n_eras, 0.0);
+  for (int32_t e = 0; e < n_eras; ++e) {
+    double sw = 0.0, sy = 0.0, ss = 0.0;
+    for (int32_t i = 0; i < n_rows; ++i) {
+      if (eras[i] != e) continue;
+      const double w = static_cast<double>(weights[i]);
+      sw += w;
+      sy += w * static_cast<double>(labels[i]);
+      ss += w * scores[static_cast<size_t>(i)];
+    }
+    const double ym = sy / sw;
+    const double sm = ss / sw;
+    double vy = 0.0, vs = 0.0, cov = 0.0;
+    for (int32_t i = 0; i < n_rows; ++i) {
+      if (eras[i] != e) continue;
+      const double w = static_cast<double>(weights[i]);
+      const double dy = static_cast<double>(labels[i]) - ym;
+      const double ds_val = scores[static_cast<size_t>(i)] - sm;
+      vy += w * dy * dy;
+      vs += w * ds_val * ds_val;
+      cov += w * ds_val * dy;
+    }
+    const double ystd = std::sqrt(vy / sw);
+    const double sstd = std::hypot(std::sqrt(vs / sw), cfg.era_corr_eps);
+    const double r_e = (cov / sw) / (ystd * sstd);
+    era_w[e] = sw;
+    era_r[e] = r_e;
+    era_curv[e] = std::max(r_e, 0.05) / (sstd * sstd);
+    w_tot += sw;
+  }
+  EXPECT_GT(era_r[0], 0.5);
+  EXPECT_LT(era_r[2], -0.5);  // Confirm era 2 exercises negative-correlation curvature floor
+
+  const double base_scale = w_tot / static_cast<double>(n_eras);
+  double raw_mass = 0.0;
+  for (int32_t e = 0; e < n_eras; ++e) raw_mass += base_scale * era_curv[e];
+  const double global_norm = w_tot / raw_mass;
+
+  double sum_ch = 0.0, sum_gh = 0.0;
+  for (int32_t i = 0; i < n_rows; ++i) {
+    const int32_t e = eras[i];
+    const double w = static_cast<double>(weights[i]);
+    const double expected_h = global_norm * (base_scale / era_w[e]) * era_curv[e] * w;
+    EXPECT_NEAR(static_cast<double>(ch[i]), expected_h, 1e-4 * expected_h);
+    EXPECT_NEAR(static_cast<double>(gh[i]), expected_h, 1e-4 * expected_h);
+    EXPECT_NEAR(static_cast<double>(cg[i]), static_cast<double>(gg[i]),
+                1e-4 * std::max(1e-6, std::fabs(static_cast<double>(cg[i]))));
+    sum_ch += static_cast<double>(ch[i]);
+    sum_gh += static_cast<double>(gh[i]);
+  }
+  EXPECT_NEAR(sum_ch, w_tot, 1e-3 * w_tot);
+  EXPECT_NEAR(sum_gh, w_tot, 1e-3 * w_tot);
+
+  // Constant large offset initial scores across eras at min era_corr_eps=1e-12 must stay bit-aligned CPU vs CUDA.
+  const int32_t off_n = 196;
+  auto off_ds = MakeSyntheticEraDataset(off_n, 4, 2, false, false, 1234u);
+  std::vector<double> off_scores(static_cast<size_t>(off_n), 0.0);
+  for (int32_t i = 0; i < off_n; ++i) {
+    off_scores[static_cast<size_t>(i)] = (off_ds->metadata().eras()[i] == 0) ? 1e6 : 0.0;
+  }
+  Config ocfg;
+  ocfg.objective = "era_corr";
+  ocfg.era_corr_eps = 1e-12;
+  EraCorrObjective cpu_off(ocfg);
+  CUDAEraCorrObjective gpu_off(ocfg);
+  cpu_off.Init(off_ds->metadata(), off_n);
+  gpu_off.Init(off_ds->metadata(), off_n);
+  std::vector<score_t> ocg(static_cast<size_t>(off_n)), och(static_cast<size_t>(off_n));
+  cpu_off.GetGradients(off_scores.data(), ocg.data(), och.data());
+  CUDAVector<double> d_off_scores;
+  d_off_scores.InitFromHostVector(off_scores);
+  CUDAVector<score_t> odg(static_cast<size_t>(off_n)), odh(static_cast<size_t>(off_n));
+  gpu_off.GetGradients(d_off_scores.RawDataReadOnly(), odg.RawData(), odh.RawData());
+  std::vector<score_t> ogg(static_cast<size_t>(off_n)), ogh(static_cast<size_t>(off_n));
+  CopyFromCUDADeviceToHost<score_t>(ogg.data(), odg.RawDataReadOnly(), ogg.size(), __FILE__, __LINE__);
+  CopyFromCUDADeviceToHost<score_t>(ogh.data(), odh.RawDataReadOnly(), ogh.size(), __FILE__, __LINE__);
+  for (int32_t i = 0; i < off_n; ++i) {
+    EXPECT_NEAR(static_cast<double>(och[i]), 1.0, 1e-5);
+    EXPECT_NEAR(static_cast<double>(ogh[i]), 1.0, 1e-5);
+    EXPECT_NEAR(static_cast<double>(ocg[i]), static_cast<double>(ogg[i]), 1e-15);
+  }
+
+  // Metric translation invariance: 1e6 + 2^-21 * sign(y) and 5e-13 * sign(y) must both report exact r = 1.0,
+  // while constant 1e6 must report exact r = 0.0 on both CPU and CUDA.
+  Config mcfg;
+  EraCorrMetric cpu_m(mcfg);
+  CUDAEraCorrMetric gpu_m(mcfg);
+  cpu_m.Init(off_ds->metadata(), off_n);
+  gpu_m.Init(off_ds->metadata(), off_n);
+  for (const auto& tc : std::vector<std::pair<double, double>>{{1e6, 0.0}, {1e6, std::ldexp(1.0, -21)}, {0.0, 5e-13}}) {
+    std::vector<double> ms(static_cast<size_t>(off_n));
+    for (int32_t i = 0; i < off_n; ++i) {
+      ms[static_cast<size_t>(i)] = tc.first + tc.second * static_cast<double>(off_ds->metadata().label()[i]);
+    }
+    CUDAVector<double> d_ms;
+    d_ms.InitFromHostVector(ms);
+    const double cm = cpu_m.Eval(ms.data(), nullptr)[0];
+    const double gm = gpu_m.Eval(d_ms.RawDataReadOnly(), nullptr)[0];
+    const double expected_r = (tc.second == 0.0) ? 0.0 : 1.0;
+    EXPECT_NEAR(cm, expected_r, 1e-6);
+    EXPECT_NEAR(gm, expected_r, 1e-6);
+  }
+}
+
 }  // namespace
 }  // namespace Falcata
 
