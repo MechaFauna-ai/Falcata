@@ -129,14 +129,8 @@ size_t TotalFeatureBins(const Dataset* ds) {
   return std::max<size_t>(1, total);
 }
 
-int MaxFeatureBins(const Dataset* ds) {
-  int max_b = 1;
-  const int nf = ds->num_features();
-  for (int f = 0; f < nf; ++f) {
-    max_b = std::max(max_b, ds->FeatureNumBin(f));
-  }
-  return max_b;
-}
+// Note: HasHighCardCatBins, ComputeGiantSlotLimit, and ComputeGiantHeadroomBytes are static members
+// of CUDAEnsembleTrainer so deterministic C++ unit tests can exercise all VRAM budgeting rules.
 
 bool IsLikelyCUDAMemoryExhaustion(const std::exception& ex) {
   if (dynamic_cast<const std::bad_alloc*>(&ex) != nullptr) {
@@ -199,6 +193,62 @@ std::string BuildTreeLearnerConfigKey(const std::unordered_map<std::string, std:
 }
 
 }  // namespace
+
+bool CUDAEnsembleTrainer::HasHighCardCatBins(const Dataset* ds) {
+  if (ds == nullptr) {
+    return false;
+  }
+  const int nf = ds->num_features();
+  for (int f = 0; f < nf; ++f) {
+    const BinMapper* bm = ds->FeatureBinMapper(f);
+    if (bm != nullptr && bm->bin_type() == BinType::CategoricalBin) {
+      const int num_bin_hist = bm->num_bin() - (bm->GetMostFreqBin() == 0 ? 1 : 0);
+      if (num_bin_hist > NUM_THREADS_PER_BLOCK_BEST_SPLIT_FINDER) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+int CUDAEnsembleTrainer::ComputeGiantSlotLimit(const int total_slots, const size_t avail_vram,
+                                               const size_t total_bins, const int max_giant_leaves,
+                                               const bool has_hc_cat) {
+  if (total_slots <= 1 || max_giant_leaves <= 256) {
+    return std::max(1, total_slots);
+  }
+  const size_t b_cnt = std::max<size_t>(1, total_bins);
+  const size_t b_stride = has_hc_cat ? 48ULL : 32ULL;
+  const size_t giant_est = std::max<size_t>(
+      1ULL << 20, static_cast<size_t>(max_giant_leaves) * b_cnt * b_stride);
+  if (has_hc_cat) {
+    const int by_vram = static_cast<int>(avail_vram / giant_est);
+    const int soft_cap = (giant_est > (400ULL << 20)) ? 1 : 3;
+    return std::max(1, std::min({total_slots, soft_cap, std::max(1, by_vram)}));
+  }
+  // Numerical SMEM path: keep half of available VRAM free for transient CUDAVector::Resize()
+  // growth and scratch. Narrow giant tables (<= 400 MiB) scale freely up to VRAM; wide giant
+  // tables (> 400 MiB) cap at 3 concurrent giant slots.
+  const int safe_by_vram = std::max(1, static_cast<int>((avail_vram / 2) / giant_est));
+  const int soft_cap = (giant_est > (400ULL << 20)) ? 3 : total_slots;
+  return std::max(1, std::min({total_slots, soft_cap, safe_by_vram}));
+}
+
+size_t CUDAEnsembleTrainer::ComputeGiantHeadroomBytes(const size_t total_vram, const size_t total_bins,
+                                                      const int max_giant_leaves, const bool has_hc_cat) {
+  if (max_giant_leaves <= 256) {
+    return 0ULL;
+  }
+  const size_t b_cnt = std::max<size_t>(1, total_bins);
+  const size_t b_stride = has_hc_cat ? 48ULL : 32ULL;
+  const size_t raw_giant_bytes = static_cast<size_t>(max_giant_leaves) * b_cnt * b_stride;
+  // Gate headroom directly on estimated giant-slot bytes (no bin-count cliff) and allow up to half
+  // of total VRAM so large giant-leaf slots on 8-12 GiB GPUs remain feasible without over-reserving.
+  if (!has_hc_cat && raw_giant_bytes < (128ULL << 20)) {
+    return 0ULL;
+  }
+  return std::min(raw_giant_bytes, total_vram / 2);
+}
 
 CUDAEnsembleTrainer::CUDAEnsembleTrainer(const Dataset* train_data, const std::string& base_params,
                                          const std::vector<EnsembleMemberSpec>& members,
@@ -1426,12 +1476,24 @@ int CUDAEnsembleTrainer::EnsureSlots(const int wanted) {
   const int capped = std::min(wanted, kMaxConcurrentSlots);
   SetCUDADevice(gpu_device_id_, __FILE__, __LINE__);
 
+  // Prefer initializing slots with a normal (<= 256 leaves) member config when one exists so
+  // EnsureSlots() never allocates idle giant-leaf histograms on slots >= max_large_slots.
+  int first_normal_member = -1;
+  for (size_t k = 0; k < members_.size(); ++k) {
+    if (members_[k]->config.num_leaves <= 256) {
+      first_normal_member = static_cast<int>(k);
+      break;
+    }
+  }
+  const int slot0_owner = (first_normal_member >= 0) ? first_normal_member : 0;
+
   // Always create slot 0 first (owns shared CUDARowData, uses private CUDAColumnData view so
   // train_data_->cuda_column_data() stays 100% immutable for concurrent per-stream OOB/OOF scoring).
   if (slots_.empty()) {
     std::unique_ptr<TreeLearner> created(
-        TreeLearner::CreateTreeLearner(members_[0]->config.tree_learner, members_[0]->config.device_type,
-                                       &members_[0]->config, /*boosting_on_gpu=*/true));
+        TreeLearner::CreateTreeLearner(members_[slot0_owner]->config.tree_learner,
+                                       members_[slot0_owner]->config.device_type,
+                                       &members_[slot0_owner]->config, /*boosting_on_gpu=*/true));
     CUDASingleGPUTreeLearner* slot0 = dynamic_cast<CUDASingleGPUTreeLearner*>(created.get());
     CHECK_NOTNULL(slot0);
     slot0->EnableEnsembleSlot(/*private_column_view=*/true, /*source=*/nullptr);
@@ -1439,8 +1501,8 @@ int CUDAEnsembleTrainer::EnsureSlots(const int wanted) {
     slot0->PresizeLevelBuffers();
     slot0->EnableMulticlassStream();
     slot0->DisableCountHistCache();
-    if (!members_[0]->spec.allowed_features.empty()) {
-      slot0->SetAllowedFeatures(members_[0]->spec.allowed_features);
+    if (!members_[slot0_owner]->spec.allowed_features.empty()) {
+      slot0->SetAllowedFeatures(members_[slot0_owner]->spec.allowed_features);
     }
 
     // Pre-reserve parallel vectors for slot 0 and create all events with RAII before committing.
@@ -1503,7 +1565,7 @@ int CUDAEnsembleTrainer::EnsureSlots(const int wanted) {
             SetCUDAMemory<int8_t>(mp->member_ef_residuals.RawData(), 0, ef_size, __FILE__, __LINE__);
           }
         }
-        slot0->BindDiscretizerErrorFeedbackView(members_[0]->member_ef_residuals.RawData(), ef_size);
+        slot0->BindDiscretizerErrorFeedbackView(members_[slot0_owner]->member_ef_residuals.RawData(), ef_size);
       }
       if (mc_member_done_events_.empty()) {
         mc_member_done_events_.reserve(members_.size());
@@ -1517,7 +1579,7 @@ int CUDAEnsembleTrainer::EnsureSlots(const int wanted) {
 
     slots_.push_back(slot0);
     owned_slots_.push_back(std::move(created));
-    slot_config_owner_.push_back(0);
+    slot_config_owner_.push_back(slot0_owner);
     slot_trained_.push_back(0u);
     slot_grads_.emplace_back();
     slot_grads_.back().Swap(&grads0);
@@ -1548,19 +1610,28 @@ int CUDAEnsembleTrainer::EnsureSlots(const int wanted) {
   // Account for leaf-count growth across normal (<= 256 leaves) heterogeneous members so EnsureSlots()
   // does not underestimate per-slot VRAM when members_[0] is a tiny 31-leaf shallow config. Giant-leaf
   // (> 256 leaves) families are restricted to a bounded subset of slots in the scheduler below.
-  int max_normal_leaves = members_[0]->config.num_leaves;
+  int max_normal_leaves = members_[slot0_owner]->config.num_leaves;
+  int max_giant_leaves_init = 0;
   for (const auto& mp : members_) {
     if (mp->config.num_leaves <= 256) {
       max_normal_leaves = std::max(max_normal_leaves, mp->config.num_leaves);
+    } else {
+      max_giant_leaves_init = std::max(max_giant_leaves_init, mp->config.num_leaves);
     }
   }
   const size_t bin_count = TotalFeatureBins(train_data_);
-  const bool has_high_card_bins = (MaxFeatureBins(train_data_) > 256);
-  const size_t bytes_per_bin_leaf = has_high_card_bins ? 48ULL : 32ULL;
+  const bool has_high_card_cat_bins = HasHighCardCatBins(train_data_);
+  const size_t bytes_per_bin_leaf = has_high_card_cat_bins ? 48ULL : 32ULL;
   const size_t normal_leaf_extra =
-      (max_normal_leaves > members_[0]->config.num_leaves)
-          ? static_cast<size_t>(max_normal_leaves - members_[0]->config.num_leaves) * bin_count * bytes_per_bin_leaf
-          : 0ULL;
+      (first_normal_member >= 0)
+          ? ((max_normal_leaves > members_[slot0_owner]->config.num_leaves)
+                 ? static_cast<size_t>(max_normal_leaves - members_[slot0_owner]->config.num_leaves) * bin_count *
+                       bytes_per_bin_leaf
+                 : 0ULL)
+          : ((max_giant_leaves_init > members_[slot0_owner]->config.num_leaves)
+                 ? static_cast<size_t>(max_giant_leaves_init - members_[slot0_owner]->config.num_leaves) * bin_count *
+                       bytes_per_bin_leaf
+                 : 0ULL);
   // Account for any deferred per-member ranking objective VRAM not yet initialized.
   size_t pending_ranking_obj_bytes = 0;
   if (obj_kind_ == ObjKind::kRanking && est_ranking_obj_bytes_ > 0) {
@@ -1580,30 +1651,34 @@ int CUDAEnsembleTrainer::EnsureSlots(const int wanted) {
           : size_t{0},
       requested_ap_valid_cnt_);
   const size_t fallback_valid_scores_bytes = slot_valid_cap * sizeof(double);
-  // When high-cardinality native categorical bins (> 256) are present alongside giant-leaf (> 256)
-  // members, reserve VRAM headroom for at least one giant-leaf slot so EnsureSlots() does not
-  // exhaust VRAM before the scheduler starts.
-  int max_giant_leaves_init = 0;
-  for (const auto& mp : members_) {
-    if (mp->config.num_leaves > 256) {
-      max_giant_leaves_init = std::max(max_giant_leaves_init, mp->config.num_leaves);
-    }
+  // When giant-leaf (> 256) members are present, reserve VRAM headroom for at least one giant-leaf
+  // slot (gated smoothly on bytes, not a bin-count cliff). When ALL members are giant, also cap the
+  // initial slot pool directly via ComputeGiantSlotLimit so no idle giant slots are ever created.
+  int slot_cap = capped;
+  if (first_normal_member < 0 && max_giant_leaves_init > 256 && slot_cap > 1) {
+    size_t f_init = 0, t_init = 0;
+    CUDASUCCESS_OR_FATAL(cudaMemGetInfo(&f_init, &t_init));
+    const size_t res_init = Reserve(t_init);
+    const size_t avail_init = (f_init > res_init) ? (f_init - res_init) : 0ULL;
+    const int giant_pool_cap =
+        ComputeGiantSlotLimit(slot_cap, avail_init, bin_count, max_giant_leaves_init, has_high_card_cat_bins);
+    slot_cap = std::min(slot_cap, giant_pool_cap);
   }
-  const size_t raw_high_card_giant_headroom =
-      (has_high_card_bins && max_giant_leaves_init > 256)
-          ? static_cast<size_t>(max_giant_leaves_init) * bin_count * bytes_per_bin_leaf
-          : 0ULL;
-  // Soft VRAM budget for high-cardinality wide tables: once at least 4 slots are allocated, avoid
-  // expanding to 16 full histogram slots when total estimated slot VRAM exceeds 2.5 GiB.
+  // Soft VRAM budget for global-memory high-cardinality categorical tables: once at least 4 slots
+  // are allocated, avoid expanding to 16 full histogram slots when estimated VRAM exceeds 2.5 GiB.
+  // Numerical wide-bin tables (e.g. auto_max_bin=511) use SMEM and scale freely up to real VRAM.
   constexpr size_t kWideSoftSlotBudget = 2560ULL << 20;
-  while (static_cast<int>(slots_.size()) < capped && !memory_bound_) {
+  while (static_cast<int>(slots_.size()) < slot_cap && !memory_bound_) {
     size_t free_before = 0, total = 0;
     CUDASUCCESS_OR_FATAL(cudaMemGetInfo(&free_before, &total));
-    const size_t high_card_giant_headroom = std::min(raw_high_card_giant_headroom, total / 4);
+    const size_t high_card_giant_headroom =
+        (first_normal_member >= 0)
+            ? ComputeGiantHeadroomBytes(total, bin_count, max_giant_leaves_init, has_high_card_cat_bins)
+            : 0ULL;
     const size_t reserve = Reserve(total) + high_card_giant_headroom;
     const size_t init_est = (slot_init_bytes_ > 0 ? slot_init_bytes_ : est_slot_bytes) + normal_leaf_extra;
     const size_t tree_bytes = slot_tree_bytes_ > 0 ? slot_tree_bytes_ : init_est / 2;
-    if (has_high_card_bins && slots_.size() >= 4 &&
+    if (has_high_card_cat_bins && slots_.size() >= 4 &&
         (slots_.size() + 1) * (init_est + tree_bytes) + high_card_giant_headroom > kWideSoftSlotBudget) {
       break;
     }
@@ -1618,7 +1693,9 @@ int CUDAEnsembleTrainer::EnsureSlots(const int wanted) {
       break;
     }
     const int s_idx = static_cast<int>(slots_.size());
-    const int owner = std::min(s_idx, static_cast<int>(members_.size()) - 1);
+    const int raw_owner = std::min(s_idx, static_cast<int>(members_.size()) - 1);
+    const int owner =
+        (members_[raw_owner]->config.num_leaves > 256 && first_normal_member >= 0) ? first_normal_member : raw_owner;
     // Reserve host container capacity up front so committing after GPU init cannot throw std::bad_alloc.
     const size_t next_cap = slots_.size() + 1;
     slots_.reserve(next_cap);
@@ -2738,10 +2815,46 @@ EnsembleTrainResult CUDAEnsembleTrainer::Train(const int num_iterations,
     }
   };
 
+  // Snapshot pre-growth available VRAM once before any giant-leaf (>256) slot expands, so every
+  // scheduler path (multiclass, Phase 1, Phase 2 oblivious, and lockstep mean-ES) uses a single
+  // consistent, non-oscillating giant concurrency limit. When all members are giant, EnsureSlots()
+  // already sized the pool S to the giant limit so all S slots remain usable.
+  constexpr int kTrainGiantLeafThreshold = 256;
+  bool any_normal_member_train = false;
+  int max_giant_leaves_any = 0;
+  int total_giant_members = 0;
+  for (int k = 0; k < K; ++k) {
+    if (members_[k]->config.num_leaves <= kTrainGiantLeafThreshold) {
+      any_normal_member_train = true;
+    } else {
+      ++total_giant_members;
+      max_giant_leaves_any = std::max(max_giant_leaves_any, members_[k]->config.num_leaves);
+    }
+  }
+  size_t train_avail_vram = 0;
+  if (total_giant_members > 0 && S > 1 && any_normal_member_train) {
+    size_t f_tr = 0, t_tr = 0;
+    CUDASUCCESS_OR_FATAL(cudaMemGetInfo(&f_tr, &t_tr));
+    const size_t res_tr = Reserve(t_tr);
+    train_avail_vram = (f_tr > res_tr) ? (f_tr - res_tr) : 0ULL;
+  }
+  const size_t train_total_bins = TotalFeatureBins(train_data_);
+  const bool train_has_hc_cat = HasHighCardCatBins(train_data_);
+  const auto resolve_giant_cap = [&](const int max_gl) -> int {
+    if (max_gl <= kTrainGiantLeafThreshold || S <= 1 || !any_normal_member_train) {
+      return S;
+    }
+    return ComputeGiantSlotLimit(S, train_avail_vram, train_total_bins, max_gl, train_has_hc_cat);
+  };
+  const int train_giant_cap = resolve_giant_cap(max_giant_leaves_any);
+
   // Use wave-outer scheduling whenever members do not need cross-wave mean-ES synchronization.
   // Keeping each member pinned to one slot for all its iterations avoids ResetConfig / CUDA graph
-  // teardown thrashing across waves when K > S.
-  const bool need_lockstep_waves = (K > S) && use_mean_es;
+  // teardown thrashing across waves when K > S. Also route mean-ES through lockstep waves whenever
+  // giant-leaf (>256 leaves) members exceed the VRAM-safe concurrent giant slot cap.
+  const bool mean_es_needs_giant_waves =
+      use_mean_es && obj_kind_ != ObjKind::kMulticlass && total_giant_members > train_giant_cap;
+  const bool need_lockstep_waves = ((K > S) || mean_es_needs_giant_waves) && use_mean_es;
 
   int completed_iters = 0;
 
@@ -2790,26 +2903,82 @@ EnsembleTrainResult CUDAEnsembleTrainer::Train(const int num_iterations,
       std::vector<int> member_last_slot(static_cast<size_t>(K), -1);
       const int num_active = static_cast<int>(active.size());
 
-      for (int batch_start = 0; batch_start < num_active; batch_start += max_mc_batch) {
-        const int B = std::min(max_mc_batch, num_active - batch_start);
-        std::vector<int> batch_members(active.begin() + batch_start, active.begin() + batch_start + B);
+      // Partition active members into giant (>256 leaves) and normal batches when train_giant_cap < S
+      // so giant multiclass members occupy at most train_giant_cap slots (strictly slots [0, cap))
+      // and never expand slots >= train_giant_cap into giant histograms.
+      std::vector<std::vector<int>> mc_batches;
+      if (train_giant_cap < S && total_giant_members > 0) {
+        std::vector<int> mc_giants;
+        std::vector<int> mc_normals;
+        for (const int k : active) {
+          if (members_[k]->config.num_leaves > kTrainGiantLeafThreshold) {
+            mc_giants.push_back(k);
+          } else {
+            mc_normals.push_back(k);
+          }
+        }
+        size_t gp = 0;
+        size_t np = 0;
+        while (gp < mc_giants.size() || np < mc_normals.size()) {
+          std::vector<int> batch;
+          int g_in_batch = 0;
+          while (g_in_batch < train_giant_cap && gp < mc_giants.size() &&
+                 static_cast<int>(batch.size()) < max_mc_batch) {
+            batch.push_back(mc_giants[gp++]);
+            ++g_in_batch;
+          }
+          const int max_n_slots = S - ((g_in_batch > 0) ? train_giant_cap : 0);
+          int n_in_batch = 0;
+          while (n_in_batch < max_n_slots && np < mc_normals.size() &&
+                 static_cast<int>(batch.size()) < max_mc_batch) {
+            batch.push_back(mc_normals[np++]);
+            ++n_in_batch;
+          }
+          mc_batches.push_back(std::move(batch));
+        }
+      } else {
+        for (int batch_start = 0; batch_start < num_active; batch_start += max_mc_batch) {
+          const int B = std::min(max_mc_batch, num_active - batch_start);
+          mc_batches.emplace_back(active.begin() + batch_start, active.begin() + batch_start + B);
+        }
+      }
+
+      for (const std::vector<int>& batch_members : mc_batches) {
+        const int B = static_cast<int>(batch_members.size());
 
         // 1. Deterministically partition S slots contiguously across the B active members in this batch.
         //    Members requiring sequential per-class execution (stateful CEGB or non-quantized oblivious
         //    with feature_fraction_bynode < 1) are capped at 1 slot so model-wide state & RNG stay exact.
+        //    Giant (>256 leaves) members are placed first in batch_members and collectively capped at
+        //    train_giant_cap slots so only slots [0, train_giant_cap) ever hold giant histograms.
         std::vector<int> slot_count(static_cast<size_t>(B), 1);
         std::vector<int> member_slot_cap(static_cast<size_t>(B), num_class_);
+        int giant_slots_used = 0;
         for (int b = 0; b < B; ++b) {
-          if (MemberNeedsSerialMulticlass(members_[batch_members[static_cast<size_t>(b)]]->config)) {
+          const auto& cfg_b = members_[batch_members[static_cast<size_t>(b)]]->config;
+          if (MemberNeedsSerialMulticlass(cfg_b)) {
             member_slot_cap[static_cast<size_t>(b)] = 1;
+          }
+          if (cfg_b.num_leaves > kTrainGiantLeafThreshold) {
+            member_slot_cap[static_cast<size_t>(b)] =
+                std::min(member_slot_cap[static_cast<size_t>(b)], train_giant_cap);
+            ++giant_slots_used;
           }
         }
         int extra_slots = S - B;
         while (extra_slots > 0) {
           bool added_any = false;
           for (int b = 0; b < B && extra_slots > 0; ++b) {
+            const bool is_giant_b =
+                members_[batch_members[static_cast<size_t>(b)]]->config.num_leaves > kTrainGiantLeafThreshold;
+            if (is_giant_b && giant_slots_used >= train_giant_cap) {
+              continue;
+            }
             if (slot_count[static_cast<size_t>(b)] < member_slot_cap[static_cast<size_t>(b)]) {
               ++slot_count[static_cast<size_t>(b)];
+              if (is_giant_b) {
+                ++giant_slots_used;
+              }
               --extra_slots;
               added_any = true;
             }
@@ -3358,20 +3527,7 @@ EnsembleTrainResult CUDAEnsembleTrainer::Train(const int num_iterations,
           max_giant_leaves = std::max(max_giant_leaves, members_[k]->config.num_leaves);
         }
       }
-      int max_large_slots = S;
-      if (max_giant_leaves > kGiantLeafThreshold && S > 1) {
-        size_t f_now = 0, t_now = 0;
-        CUDASUCCESS_OR_FATAL(cudaMemGetInfo(&f_now, &t_now));
-        const size_t res_bytes = Reserve(t_now);
-        const size_t avail = (f_now > res_bytes) ? (f_now - res_bytes) : 0ULL;
-        const size_t b_cnt = TotalFeatureBins(train_data_);
-        const size_t b_stride = (MaxFeatureBins(train_data_) > 256) ? 48ULL : 32ULL;
-        const size_t giant_est = std::max<size_t>(
-            1ULL << 20, static_cast<size_t>(max_giant_leaves) * b_cnt * b_stride);
-        const int by_vram = static_cast<int>(avail / giant_est);
-        const int soft_cap = (giant_est > (400ULL << 20)) ? 1 : 3;
-        max_large_slots = std::max(1, std::min({S, soft_cap, std::max(1, by_vram)}));
-      }
+      const int max_large_slots = resolve_giant_cap(max_giant_leaves);
 
       enum class SlotPhase { kEmpty, kWaitBag, kStepTree, kWaitTree, kWaitMetric };
       std::vector<int> slot_member(static_cast<size_t>(S), -1);
@@ -3390,6 +3546,20 @@ EnsembleTrainResult CUDAEnsembleTrainer::Train(const int num_iterations,
       const auto claim_next_member = [&](const int w) -> int {
         const bool can_take_giant = (w < max_large_slots);
         const int prev_k = slot_config_owner_[w];
+        const bool prev_is_giant =
+            (prev_k >= 0 && prev_k < K && members_[prev_k]->config.num_leaves > kGiantLeafThreshold);
+        // On giant-capable slots, launch unclaimed giant members first unless this slot already holds
+        // a giant config (which can pick a same-family giant via affinity first). This keeps the
+        // longest giant jobs running from iteration 0 instead of stranding them at the tail.
+        if (can_take_giant && !prev_is_giant && max_giant_leaves > kGiantLeafThreshold) {
+          for (int j = 0; j < K; ++j) {
+            if (member_claimed[static_cast<size_t>(j)] == 0u &&
+                members_[j]->config.num_leaves > kGiantLeafThreshold) {
+              member_claimed[static_cast<size_t>(j)] = 1u;
+              return j;
+            }
+          }
+        }
         if (prev_k >= 0 && prev_k < K) {
           for (int j = 0; j < K; ++j) {
             if (member_claimed[static_cast<size_t>(j)] != 0u) {
@@ -3724,7 +3894,14 @@ EnsembleTrainResult CUDAEnsembleTrainer::Train(const int num_iterations,
         for (int k = 0; k < K; ++k) {
           members_[k]->prefetched_bag_iter = -1;
         }
-        std::atomic<size_t> next_ob_idx{0};
+        int max_ob_giant_leaves = 0;
+        for (const int ok : oblivious_members) {
+          if (members_[ok]->config.num_leaves > kGiantLeafThreshold) {
+            max_ob_giant_leaves = std::max(max_ob_giant_leaves, members_[ok]->config.num_leaves);
+          }
+        }
+        const int ob_max_large_slots = resolve_giant_cap(max_ob_giant_leaves);
+        std::vector<uint8_t> ob_claimed(oblivious_members.size(), 0u);
         std::atomic<int> ob_completed_iters{completed_iters};
         std::mutex ob_cfg_mu;
         const int ob_workers = std::min<int>(S, static_cast<int>(oblivious_members.size()));
@@ -3739,18 +3916,42 @@ EnsembleTrainResult CUDAEnsembleTrainer::Train(const int num_iterations,
             SetCUDADevice(gpu_device_id_, __FILE__, __LINE__);
             cudaStream_t exec_stream = slots_[w]->multiclass_exec_stream();
             CUDASingleGPUTreeLearner::AsyncTrainState st;
+            const bool can_take_giant = (w < ob_max_large_slots);
             while (true) {
-              const size_t oi = next_ob_idx.fetch_add(1, std::memory_order_relaxed);
-              if (oi >= oblivious_members.size()) {
-                break;
-              }
-              if (check_and_mark_deadline()) {
-                break;
-              }
-              const int k = oblivious_members[oi];
+              int k = -1;
               {
                 std::lock_guard<std::mutex> lk(ob_cfg_mu);
-                ConfigureSlotForMember(w, k, exec_stream);
+                size_t chosen_oi = oblivious_members.size();
+                if (can_take_giant && max_ob_giant_leaves > kGiantLeafThreshold) {
+                  for (size_t oi = 0; oi < oblivious_members.size(); ++oi) {
+                    if (ob_claimed[oi] == 0u &&
+                        members_[oblivious_members[oi]]->config.num_leaves > kGiantLeafThreshold) {
+                      chosen_oi = oi;
+                      break;
+                    }
+                  }
+                }
+                if (chosen_oi == oblivious_members.size()) {
+                  for (size_t oi = 0; oi < oblivious_members.size(); ++oi) {
+                    if (ob_claimed[oi] != 0u) {
+                      continue;
+                    }
+                    const int cand = oblivious_members[oi];
+                    if (!can_take_giant && members_[cand]->config.num_leaves > kGiantLeafThreshold) {
+                      continue;
+                    }
+                    chosen_oi = oi;
+                    break;
+                  }
+                }
+                if (chosen_oi < oblivious_members.size() && !check_and_mark_deadline()) {
+                  ob_claimed[chosen_oi] = 1u;
+                  k = oblivious_members[chosen_oi];
+                  ConfigureSlotForMember(w, k, exec_stream);
+                }
+              }
+              if (k < 0) {
+                break;
               }
               MemberState& m = *members_[k];
               while (!m.finished && m.trained_iters < m.max_iters) {
@@ -4046,13 +4247,52 @@ EnsembleTrainResult CUDAEnsembleTrainer::Train(const int num_iterations,
 
       std::vector<bool> slot_has_metric_event(static_cast<size_t>(S), false);
       std::vector<bool> member_evaluated(static_cast<size_t>(K), false);
-      for (int wave_start = 0; wave_start < num_active; wave_start += S) {
-        const int wave_len = std::min(S, num_active - wave_start);
-        std::vector<int> wave_members(active.begin() + wave_start, active.begin() + wave_start + wave_len);
-        std::vector<int> slot_map(static_cast<size_t>(wave_len));
+      constexpr int kLockstepGiantThreshold = 256;
+      const int lockstep_max_large_slots = train_giant_cap;
+
+      // Pack waves so giant-leaf (>256 leaves) members run exclusively on slots [0, lockstep_max_large_slots)
+      // and never expand slots >= lockstep_max_large_slots into giant histograms.
+      std::vector<int> active_giants;
+      std::vector<int> active_normals;
+      if (lockstep_max_large_slots < S) {
+        for (const int k : active) {
+          if (members_[k]->config.num_leaves > kLockstepGiantThreshold) {
+            active_giants.push_back(k);
+          } else {
+            active_normals.push_back(k);
+          }
+        }
+      }
+      size_t g_pos = 0;
+      size_t n_pos = 0;
+      int flat_pos = 0;
+      while ((lockstep_max_large_slots < S)
+                 ? (g_pos < active_giants.size() || n_pos < active_normals.size())
+                 : (flat_pos < num_active)) {
+        std::vector<int> wave_members;
+        std::vector<int> slot_map;
+        if (lockstep_max_large_slots < S) {
+          int next_slot = 0;
+          while (next_slot < lockstep_max_large_slots && g_pos < active_giants.size()) {
+            wave_members.push_back(active_giants[g_pos++]);
+            slot_map.push_back(next_slot++);
+          }
+          while (next_slot < S && n_pos < active_normals.size()) {
+            wave_members.push_back(active_normals[n_pos++]);
+            slot_map.push_back(next_slot++);
+          }
+        } else {
+          const int wave_len = std::min(S, num_active - flat_pos);
+          wave_members.assign(active.begin() + flat_pos, active.begin() + flat_pos + wave_len);
+          slot_map.resize(static_cast<size_t>(wave_len));
+          for (int w = 0; w < wave_len; ++w) {
+            slot_map[static_cast<size_t>(w)] = w;
+          }
+          flat_pos += wave_len;
+        }
+        const int wave_len = static_cast<int>(wave_members.size());
         std::vector<std::vector<int>> per_member_samples(static_cast<size_t>(wave_len));
         for (int w = 0; w < wave_len; ++w) {
-          slot_map[static_cast<size_t>(w)] = w;
           member_evaluated[static_cast<size_t>(wave_members[w])] = true;
           if (has_shared_sample) {
             per_member_samples[static_cast<size_t>(w)] = shared_sample;

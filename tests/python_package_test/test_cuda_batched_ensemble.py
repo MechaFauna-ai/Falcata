@@ -1643,3 +1643,126 @@ def test_cpu_ensemble_train_and_override_classification():
             early_stopping_rounds=2,
             early_stopping_mode="per_fold",
         )
+
+
+@cuda_only
+def test_cuda_ensemble_wide_numerical_bins_and_high_card_cat():
+    """Numerical wide bins (max_bin=511/1023) must not trip high-card cat throttling; giant caps hold everywhere."""
+    rng = np.random.default_rng(1234)
+    n_rows, n_feat = 2048, 40
+    X = rng.standard_normal((n_rows, n_feat)).astype(np.float32)
+    y = (X[:, 0] + X[:, 1] ** 2 - 0.5 * X[:, 2] > 0.2).astype(np.float32)
+    fids = (np.arange(n_rows) % 5).astype(np.uint8)
+
+    # Heterogeneous normal (31 leaves) + giant (1024 leaves) + oblivious (512 leaves) members.
+    overrides = {
+        "num_leaves": [31] * 4 + [1024] * 4 + [512] * 2,
+        "max_depth": [6] * 4 + [12] * 4 + [9] * 2,
+        "extra_trees": [False] * 4 + [True] * 4 + [False] * 2,
+        "tree_growth": ["leaf_wise"] * 8 + ["oblivious"] * 2,
+    }
+
+    for max_bin in (511, 1023):
+        ens = flc.Ensemble(
+            params={
+                "objective": "binary",
+                "device_type": "cuda",
+                "max_bin": max_bin,
+                "learning_rate": 0.1,
+                "min_data_in_leaf": 5,
+                "verbose": -1,
+            },
+            members=flc.Bags(k=10, seeds="per_member", base_seed=77),
+            overrides=overrides,
+            num_boost_round=10,
+        ).fit(X, y)
+        preds = ens.predict(X[:256], device="cpu")
+        assert np.all(np.isfinite(preds))
+        assert preds.shape == (256,)
+        # Verify per-member booster predictions match ensemble member matrix.
+        mem_preds = ens.predict(X[:128], members=True, raw_score=True, device="cpu")
+        for m_idx, bst in enumerate(ens.boosters_):
+            np.testing.assert_allclose(
+                mem_preds[:, m_idx], bst.predict(X[:128], raw_score=True), rtol=1e-10, atol=1e-10
+            )
+
+    # Mean-ES lockstep path with giant-leaf (>256) members across 5 CV folds.
+    ens_mean_es = flc.Ensemble(
+        params={
+            "objective": "binary",
+            "device_type": "cuda",
+            "max_bin": 511,
+            "learning_rate": 0.1,
+            "min_data_in_leaf": 5,
+            "verbose": -1,
+        },
+        members=flc.Bags(k=5, seeds="per_member", base_seed=55),
+        overrides={"num_leaves": [31, 31, 1024, 1024, 1024], "max_depth": [6, 6, 12, 12, 12]},
+    ).fit(
+        X,
+        y,
+        num_boost_round=10,
+        fold_ids=fids,
+        early_stopping_rounds=4,
+        early_stopping_mode="mean",
+        return_oof=True,
+    )
+    assert np.all(np.isfinite(ens_mean_es.oof_predictions_))
+    for fold_idx, bst in enumerate(ens_mean_es.boosters_):
+        mask = fids == fold_idx
+        np.testing.assert_allclose(ens_mean_es.oof_predictions_[mask], bst.predict(X[mask]), rtol=1e-10, atol=1e-10)
+
+    # High-cardinality native categorical (> 256 categories) correlated with y alongside giant-leaf members.
+    cat_col = rng.integers(0, 320, size=n_rows)
+    cat_effect = ((cat_col % 7) - 3.0) * 0.4
+    X_cat = np.column_stack([cat_col.astype(np.float32), rng.standard_normal((n_rows, 7)).astype(np.float32)])
+    y_cat = (cat_effect + X_cat[:, 1] > 0.0).astype(np.float32)
+    ds_cat = flc.Dataset(
+        X_cat,
+        label=y_cat,
+        categorical_feature=[0],
+        params={"max_bin": 511, "max_bin_by_feature": [511] * 8, "min_data_per_group": 1, "verbose": -1},
+        free_raw_data=False,
+    ).construct()
+    assert ds_cat.feature_num_bin(0) > 256
+    ens_cat = flc.Ensemble(
+        params={
+            "objective": "binary",
+            "device_type": "cuda",
+            "max_bin": 511,
+            "learning_rate": 0.1,
+            "min_data_in_leaf": 5,
+            "verbose": -1,
+        },
+        members=flc.Bags(k=6, seeds="per_member", base_seed=91),
+        overrides={
+            "num_leaves": [31, 31, 31, 512, 512, 512],
+            "max_depth": [6, 6, 6, 10, 10, 10],
+            "extra_trees": [False, False, False, True, True, True],
+        },
+        num_boost_round=8,
+    ).fit(ds_cat)
+    mem_cat = ens_cat.predict(X_cat[:128], members=True, raw_score=True, device="cpu")
+    assert np.all(np.isfinite(mem_cat))
+    for m_idx, bst in enumerate(ens_cat.boosters_):
+        np.testing.assert_allclose(mem_cat[:, m_idx], bst.predict(X_cat[:128], raw_score=True), rtol=1e-10, atol=1e-10)
+
+    # Mixed normal + giant multiclass ensemble with max_bin=511 (verifies multiclass giant slot cap).
+    y_mc = (np.digitize(X[:, 0] + X[:, 1], bins=[-0.5, 0.5])).astype(np.int32)
+    ens_mc = flc.Ensemble(
+        params={
+            "objective": "multiclass",
+            "num_class": 3,
+            "device_type": "cuda",
+            "max_bin": 511,
+            "learning_rate": 0.1,
+            "min_data_in_leaf": 5,
+            "verbose": -1,
+        },
+        members=flc.Bags(k=4, seeds="per_member", base_seed=63),
+        overrides={"num_leaves": [31, 31, 512, 512], "max_depth": [6, 6, 10, 10]},
+        num_boost_round=6,
+    ).fit(X, y_mc)
+    mc_preds = ens_mc.predict(X[:64], device="cpu")
+    assert mc_preds.shape == (64, 3)
+    assert np.all(np.isfinite(mc_preds))
