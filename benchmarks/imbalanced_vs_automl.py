@@ -45,7 +45,7 @@ from typing import Any
 
 import numpy as np
 import pandas as pd
-from fair_comparison import METRICS, Metric, check_nothing_missing, package_versions, protocol, summarize
+from fair_comparison import METRICS, Metric, check_no_broken_models, package_versions, protocol, summarize
 from sklearn.metrics import (
     average_precision_score,
     brier_score_loss,
@@ -324,7 +324,7 @@ def run_autogluon(
             label="__target__", problem_type="binary", eval_metric=metric.autogluon, path=str(work), verbosity=0
         ).fit(train_data=tr, presets=preset, time_limit=time_limit, num_cpus=THREADS, num_gpus=1)
         fit_s = time.perf_counter() - t0
-        models_failed = check_nothing_missing(pred.model_failures().to_dict("records"))
+        models_failed = check_no_broken_models(pred.model_failures().to_dict("records"))
 
         def f(df: pd.DataFrame) -> np.ndarray:
             return np.asarray(pred.predict_proba(df, as_multiclass=False), dtype=np.float64)

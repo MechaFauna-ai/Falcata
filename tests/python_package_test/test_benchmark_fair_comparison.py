@@ -73,8 +73,12 @@ def test_a_mixed_result_is_not_called_clear():
     assert not fair.summarize(records, "other")["arms"]["falcata"]["clear"]
 
 
-def test_a_system_with_missing_packages_is_refused():
-    slow = {"model": "CatBoost", "exc_type": "TimeLimitExceeded"}
-    assert fair.check_nothing_missing([slow]) == ["CatBoost: TimeLimitExceeded"]
+@pytest.mark.parametrize("error", ["ImportError", "RayTaskError(AttributeError)", "NoGPUError"])
+def test_a_system_with_broken_models_is_refused(error):
+    slow = [
+        {"model": "CatBoost", "exc_type": "TimeLimitExceeded"},
+        {"model": "XGBoost", "exc_type": "RayTaskError(NotEnoughMemoryError)"},
+    ]
+    assert fair.check_no_broken_models(slow) == ["CatBoost: TimeLimitExceeded", "XGBoost: NotEnoughMemoryError"]
     with pytest.raises(RuntimeError, match="TabICL"):
-        fair.check_nothing_missing([slow, {"model": "TabICL", "exc_type": "ImportError"}])
+        fair.check_no_broken_models([*slow, {"model": "TabICL", "exc_type": error}])

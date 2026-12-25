@@ -66,16 +66,39 @@ def protocol(
     }
 
 
-def check_nothing_missing(failures: List[Dict[str, Any]]) -> List[str]:
-    """Return ``model: error`` for each model a system gave up on, and refuse a system that is not fully installed.
+# Reasons an AutoML system may drop a model that are part of the contest: its budget, or a model that does not fit the data
+_FAIR_DROPS = {
+    "ConstraintViolationError",
+    "InsufficientTime",
+    "MemoryError",
+    "NoStackFeatures",
+    "NoValidFeatures",
+    "NotEnoughCudaMemoryError",
+    "NotEnoughMemoryError",
+    "NotValidStacker",
+    "OutOfMemoryError",
+    "TimeLimitExceeded",
+}
 
-    AutoML systems skip a model whose package is missing and carry on, so the run looks fine but is handicapped.
-    Models dropped for time or memory are part of the contest; they are only recorded.
+
+def check_no_broken_models(failures: List[Dict[str, Any]]) -> List[str]:
+    """Return ``model: error`` for each model a system dropped, and refuse a system whose installation is broken.
+
+    AutoML systems skip a model that crashes (missing package, version clash, no GPU) and carry on, so the run looks fine
+    but is handicapped. Models dropped for time, memory or unsuitable data are only recorded.
     """
-    missing = [str(f["model"]) for f in failures if f["exc_type"] in {"ImportError", "ModuleNotFoundError"}]
-    if missing:
-        raise RuntimeError(f"not fully installed, models skipped for a missing package: {', '.join(missing)}")
-    return [f"{f['model']}: {f['exc_type']}" for f in failures]
+    dropped = []
+    broken = []
+    for f in failures:
+        error = str(f["exc_type"])
+        # a crash inside a Ray worker arrives as "RayTaskError(TheRealError)"
+        cause = error.removeprefix("RayTaskError(").removesuffix(")")
+        dropped.append(f"{f['model']}: {cause}")
+        if cause not in _FAIR_DROPS:
+            broken.append(dropped[-1])
+    if broken:
+        raise RuntimeError(f"broken installation, models crashed and were skipped: {', '.join(broken)}")
+    return dropped
 
 
 def check_same_rules(records: List[Dict[str, Any]]) -> Dict[str, Any]:
