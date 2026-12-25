@@ -85,6 +85,7 @@ from .imbalance import (
 )
 from .importers import from_catboost, from_xgboost
 from .isolation import IsolationForest
+from .many_target import many_target_importance
 from .neural_tabular import NeuralTabularModel
 from .oblique import ObliquePool
 from .rff_kernel import RFFKernelModel
@@ -164,6 +165,7 @@ if _version_path.is_file():
     __version__ = _version_path.read_text(encoding="utf-8").strip()
 
 __all__ = [
+    "many_target_importance",
     "from_catboost",
     "from_xgboost",
     "CatCTRPool",

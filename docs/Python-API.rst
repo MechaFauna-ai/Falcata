@@ -22,6 +22,7 @@ Training API
 
     train
     cv
+    many_target_importance
 
 Scikit-learn API
 ----------------

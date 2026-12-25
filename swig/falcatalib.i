@@ -155,6 +155,7 @@
 %ignore FLC_BoosterExportTreeliteJsonOwned;
 %ignore FLC_BoosterExportOnnxOwned;
 %ignore FLC_BoosterExportPmmlOwned;
+%ignore FLC_ManyTargetImportance;
 %{
 /* Includes the header in the wrapper code */
 #include "../include/Falcata/export.h"
