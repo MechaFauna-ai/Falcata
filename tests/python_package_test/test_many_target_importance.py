@@ -1,49 +1,19 @@
 """FLC_ManyTargetImportance: importances of many regression targets over one shared feature matrix."""
 
-import ctypes
 import os
 
 import numpy as np
 import pytest
 
 import falcata as flc
-from falcata.basic import _LIB, _safe_call
 
 DEVICES = ["cpu"] + (["cuda"] if os.environ.get("TASK") == "cuda" else [])
 
 
 def _run(X, Y, params, self_feature=None, sparse=False):
-    sp = pytest.importorskip("scipy.sparse")
-    X = np.ascontiguousarray(X, dtype=np.float32)
-    f32, i32, i64 = (ctypes.POINTER(t) for t in (ctypes.c_float, ctypes.c_int32, ctypes.c_int64))
     if sparse:
-        C = sp.csc_matrix(Y.astype(np.float32))
-        values, indptr, indices = C.data, C.indptr.astype(np.int64), C.indices.astype(np.int32)
-    else:
-        values, indptr, indices = np.asfortranarray(Y, dtype=np.float32), None, None
-    own = None if self_feature is None else np.asarray(self_feature, dtype=np.int32)
-    out = np.empty((Y.shape[1], X.shape[1]), dtype=np.float32)
-    trees = np.empty(Y.shape[1], dtype=np.int32)
-
-    def ptr(a, t):
-        return None if a is None else a.ctypes.data_as(t)
-
-    _safe_call(
-        _LIB.FLC_ManyTargetImportance(
-            ptr(X, f32),
-            ctypes.c_int32(X.shape[0]),
-            ctypes.c_int32(X.shape[1]),
-            ptr(values, f32),
-            ptr(indptr, i64),
-            ptr(indices, i32),
-            ctypes.c_int32(Y.shape[1]),
-            ptr(own, i32),
-            " ".join(f"{k}={v}" for k, v in params.items()).encode(),
-            ptr(out, f32),
-            ptr(trees, i32),
-        )
-    )
-    return out, trees
+        Y = pytest.importorskip("scipy.sparse").csc_matrix(Y)
+    return flc.many_target_importance(X, Y, params, self_feature=self_feature)
 
 
 def _count_data(rows=600, features=40, targets=70, seed=0):
@@ -126,6 +96,8 @@ def test_bad_input_is_rejected():
         _run(X, Y, dict(BOOST, no_such_parameter=1))
     with pytest.raises(flc.basic.FalcataError, match="max_depth"):
         _run(X, Y, dict(BOOST, max_depth=9))
+    with pytest.raises(ValueError, match="same rows"):
+        _run(X[1:], Y, BOOST)
     X[0, 0] = np.nan
     with pytest.raises(flc.basic.FalcataError, match="NaN"):
         _run(X, Y, BOOST)
