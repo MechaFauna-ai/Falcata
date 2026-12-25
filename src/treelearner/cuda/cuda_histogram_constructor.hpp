@@ -117,6 +117,9 @@ namespace Falcata {
 
 // Byte slots (pairs of compact columns) the tiled 4-bit compact fill handles in one shared-memory tile.
 constexpr int kFill4BitTiledMaxSlots = 256;
+// Narrow specialization threshold for the fused 4-bit tiled fill (keeps word prefetch + slot-major unroll <= 64 regs,
+// eliminating local-memory stack spills while preserving 2 blocks/SM occupancy on sm_75).
+constexpr int kFill4BitTiledNarrowMaxSlots = 64;
 
 /*! \brief the current device's launch limits that the pair-code view's shape rules read (cuda_plan key pair_code5:
  *  the code-view gate, the fused fill's code-pack slack, the code-word construct's block rows and grid), from the
