@@ -2100,6 +2100,8 @@ bool GBDT::GrowBatchRounds(int rounds) {
   if (per_round == 0) {
     return false;
   }
+  // Ensure any prior multiclass concurrent stream routing is disabled before borrowing tree_learner_.
+  multiclass_trainer_.reset();
   rounds = std::min(rounds, std::max(2, group / per_round));
   if (batch_trainer_ == nullptr) {
     batch_trainer_.reset(new CUDAForestTrainer(config_.get(), train_data_, is_constant_hessian_, boosting_on_gpu_,
@@ -2220,7 +2222,7 @@ bool GBDT::MulticlassConcurrentUsable() const {
     return false;
   }
   if (!boosting_on_gpu_ || config_ == nullptr || config_->device_type != std::string("cuda") ||
-      config_->boosting != std::string("gbdt")) {
+      config_->num_gpu > 1 || config_->boosting != std::string("gbdt")) {
     return false;
   }
   if (num_tree_per_iteration_ <= 1 || leaf_value_dim_ != 1 || train_data_ == nullptr ||
@@ -2232,13 +2234,36 @@ bool GBDT::MulticlassConcurrentUsable() const {
   }
   if (linear_tree_ || config_->linear_tree || !config_->forcedsplits_filename.empty() ||
       !forced_splits_json_.is_null() || config_->era_split_mode != std::string("none") ||
-      config_->nesterov) {
+      config_->nesterov || config_->split_axis != std::string("axis_aligned") ||
+      config_->trees_per_gradient > 1 || gradient_batch_left_ > 1 ||
+      !next_iter_shared_feature_samples_.empty()) {
     return false;
   }
   if (data_sample_strategy_ == nullptr || data_sample_strategy_->is_use_subset() ||
-      data_sample_strategy_->HasRowMult() ||
-      data_sample_strategy_->bag_data_cnt() != num_data_ || config_->bagging_by_query ||
-      config_->bagging_freq != 0) {
+      config_->bagging_by_query || data_sample_strategy_->IsHessianChange()) {
+    return false;
+  }
+  const data_size_t cur_bag_cnt = data_sample_strategy_->bag_data_cnt();
+  if (cur_bag_cnt != num_data_ &&
+      !(cur_bag_cnt > 0 &&
+        data_sample_strategy_->cuda_bag_data_indices().Size() >= static_cast<size_t>(num_data_))) {
+    return false;
+  }
+  bool need_orig_train_col_view = (cur_bag_cnt < num_data_);
+  for (const auto& vsu : valid_score_updater_) {
+    if (vsu == nullptr || vsu->mutable_cuda_score() == nullptr) {
+      return false;
+    }
+    if (vsu->num_data() > 0 && (vsu->data() == nullptr || !vsu->data()->has_cuda_column_data())) {
+      return false;
+    }
+    if (vsu->data() == train_data_) {
+      need_orig_train_col_view = true;
+    }
+  }
+  if (need_orig_train_col_view &&
+      (!FalcataPlan::Get().orig_split_view || !train_data_->has_cuda_column_data() ||
+       !train_data_->cuda_column_data()->has_original_column_view())) {
     return false;
   }
   if (!config_->interaction_constraints_vector.empty() || !config_->monotone_constraints.empty()) {
@@ -2273,11 +2298,22 @@ bool GBDT::TrainOneIterMulticlassConcurrent(const score_t* gradients, const scor
         config_.get(), train_data_, is_constant_hessian_, boosting_on_gpu_, tree_learner_.get()));
   }
   const bool is_first_iter = models_.size() < static_cast<size_t>(num_tree_per_iteration_);
-  const bool apply_bias_on_stream = valid_score_updater_.empty();
+  const data_size_t bag_cnt = data_sample_strategy_->bag_data_cnt();
+  const data_size_t* bag_indices_dev =
+      (bag_cnt < num_data_ && data_sample_strategy_->cuda_bag_data_indices().Size() >= static_cast<size_t>(num_data_))
+          ? data_sample_strategy_->cuda_bag_data_indices().RawData()
+          : nullptr;
+  if (bag_indices_dev != nullptr || !valid_score_updater_.empty()) {
+    RestoreTrainOriginalColumnView();
+  }
+  // Validation datasets are scored concurrently on each slot's stream inside TrainRound BEFORE AddBiasOnStream.
+  const bool apply_bias_on_stream = true;
   std::vector<std::unique_ptr<Tree>> trained_trees;
   multiclass_trainer_->TrainRound(gradients, hessians, class_need_train_, is_first_iter,
                                   TreeShrinkage(), *init_scores, apply_bias_on_stream,
-                                  train_score_updater_.get(), &trained_trees);
+                                  train_score_updater_.get(), &trained_trees,
+                                  bag_indices_dev, bag_cnt,
+                                  valid_score_updater_.empty() ? nullptr : &valid_score_updater_);
 
   bool should_continue = false;
   for (int cur_tree_id = 0; cur_tree_id < num_tree_per_iteration_; ++cur_tree_id) {
@@ -2288,22 +2324,13 @@ bool GBDT::TrainOneIterMulticlassConcurrent(const score_t* gradients, const scor
     if (new_tree->num_leaves() > 1) {
       should_continue = true;
       CHECK(new_tree->is_cuda_tree());
-      if (!valid_score_updater_.empty()) {
-        // Stream 0 already waited on every slot's score_done_event_ inside TrainRound;
-        // score validation sets BEFORE AddBias (matching GBDT::TrainOneIter order).
-        for (auto& score_updater : valid_score_updater_) {
-          score_updater->AddScore(new_tree.get(), cur_tree_id);
-        }
-        if (std::fabs((*init_scores)[cur_tree_id]) > kEpsilon) {
-          new_tree->AddBias((*init_scores)[cur_tree_id]);
-        }
-      }
     } else {
       if (is_first_iter) {
         const bool already_boosted_from_avg =
             config_->boost_from_average || (train_data_ != nullptr && train_data_->num_features() == 0);
         if (objective_function_ != nullptr && !already_boosted_from_avg && !train_score_updater_->has_init_score()) {
-          (*init_scores)[cur_tree_id] = ObtainAutomaticInitialScore(objective_function_, cur_tree_id);
+          (*init_scores)[cur_tree_id] = ObtainAutomaticInitialScore(
+              objective_function_, cur_tree_id, data_sample_strategy_->host_row_mult());
           if (static_cast<int>(boost_from_average_bias_.size()) < num_tree_per_iteration_) {
             boost_from_average_bias_.assign(static_cast<size_t>(num_tree_per_iteration_), 0.0);
           }
@@ -2340,6 +2367,232 @@ bool GBDT::TrainOneIterMulticlassConcurrent(const score_t* gradients, const scor
   CountBatchIteration();
   iter_birth_views_.push_back(train_data_);
   ++iter_;
+  return false;
+}
+
+bool GBDT::TryTrainManyItersDecoupled(int num_iters, bool stop_on_empty_tree,
+                                      int* out_completed_iters, bool* out_produced_empty) {
+  // Decline speculative decoupled execution when immediate stop_on_empty_tree is requested
+  // (avoids advancing RNG/counters/quant_ef residuals past an early stump stop).
+  if (num_iters < 2 || stop_on_empty_tree || !MulticlassConcurrentUsable()) {
+    return false;
+  }
+  if (objective_function_ == nullptr || !objective_function_->SupportsSingleTargetCUDAGradient()) {
+    return false;
+  }
+  if (train_score_updater_ == nullptr || train_score_updater_->mutable_cuda_score() == nullptr) {
+    return false;
+  }
+  if (Network::num_machines() > 1 || FalcataDebug().diag) {
+    return false;
+  }
+  // Require all targets active so quant_ef slot indexing (discretizer % num_classes) is strictly disjoint.
+  for (int c = 0; c < num_tree_per_iteration_; ++c) {
+    if (!class_need_train_[c]) {
+      return false;
+    }
+  }
+  // Decoupled multi-round path runs on full rows without bagging/row_mult/shrink/langevin/grad-batching.
+  const bool bagging_configured =
+      config_->bagging_freq > 0 &&
+      (config_->bagging_fraction < 1.0 || config_->pos_bagging_fraction < 1.0 ||
+       config_->neg_bagging_fraction < 1.0);
+  if (bagging_configured || data_sample_strategy_->HasRowMult() ||
+      data_sample_strategy_->bag_data_cnt() != num_data_ ||
+      config_->model_shrink_rate > 0.0 || config_->trees_per_gradient > 1 ||
+      gradient_batch_left_ > 0 || config_->langevin || IsFeatureNeutralActive() ||
+      config_->pgbm_leaf_variance) {
+    return false;
+  }
+
+  Common::FunctionTimer fun_timer("GBDT::TryTrainManyItersDecoupled", global_timer);
+  FlushLazyShrinkage();
+  if (!valid_score_updater_.empty()) {
+    RestoreTrainOriginalColumnView();
+  }
+
+  // Pre-allocate slots and decoupled grad/hess buffers BEFORE mutating any scores or running iters.
+  if (multiclass_trainer_ == nullptr) {
+    multiclass_trainer_.reset(new CUDAMulticlassTrainer(
+        config_.get(), train_data_, is_constant_hessian_, boosting_on_gpu_, tree_learner_.get()));
+  }
+  if (multiclass_trainer_->PrepareDecoupledSlots(num_tree_per_iteration_) < 1) {
+    return false;
+  }
+
+  const auto rebuild_scores_from_models = [&]() {
+    train_score_updater_ = CreateScoreUpdater(train_data_, boosting_on_gpu_);
+    for (int i = 0; i < iter_; ++i) {
+      for (int c = 0; c < num_tree_per_iteration_; ++c) {
+        const size_t curr_tree =
+            static_cast<size_t>(i + num_init_iteration_) * static_cast<size_t>(num_tree_per_iteration_) +
+            static_cast<size_t>(c);
+        train_score_updater_->AddScore(models_[curr_tree].get(), c);
+      }
+    }
+    for (size_t v = 0; v < valid_score_updater_.size(); ++v) {
+      const Dataset* vdata = valid_score_updater_[v]->data();
+      valid_score_updater_[v] = CreateScoreUpdater(vdata, boosting_on_gpu_);
+      for (int i = 0; i < iter_; ++i) {
+        for (int c = 0; c < num_tree_per_iteration_; ++c) {
+          const size_t curr_tree =
+              static_cast<size_t>(i + num_init_iteration_) * static_cast<size_t>(num_tree_per_iteration_) +
+              static_cast<size_t>(c);
+          valid_score_updater_[v]->AddScore(models_[curr_tree].get(), c);
+        }
+      }
+    }
+  };
+
+  const auto is_divergence_check_iter = [](const int cur_iter) {
+    return cur_iter >= kDivergenceWarmupIters &&
+           ((cur_iter + 1) / kDivergenceCheckEvery != cur_iter / kDivergenceCheckEvery);
+  };
+
+  int completed = 0;
+  bool produced_empty = false;
+  const auto publish_progress = [&]() {
+    if (out_completed_iters != nullptr) {
+      *out_completed_iters = completed;
+    }
+    if (out_produced_empty != nullptr) {
+      *out_produced_empty = produced_empty;
+    }
+  };
+
+  while (completed < num_iters) {
+    // 1. If iter 0 has boost_from_average=false & no init_score, or if the current iteration is a
+    //    scheduled CheckGradientNormForDivergence check point, execute that single iteration via
+    //    standard TrainOneIter so lazy stump init_scores and divergence monitoring match serial 100%.
+    const bool need_serial_iter0 =
+        models_.empty() && !config_->boost_from_average && !train_score_updater_->has_init_score();
+    if (need_serial_iter0 || is_divergence_check_iter(iter_)) {
+      produced_empty = TrainOneIter(nullptr, nullptr);
+      ++completed;
+      publish_progress();
+      continue;
+    }
+
+    // 2. Compute maximal contiguous decoupled sub-chunk up to the next divergence-check iteration.
+    int remaining = num_iters - completed;
+    int sub_chunk = remaining;
+    if (iter_ < kDivergenceWarmupIters) {
+      // First divergence check occurs at iter == kDivergenceWarmupIters + kDivergenceCheckEvery - 1
+      // (smallest iter >= kDivergenceWarmupIters where (iter + 1) % kDivergenceCheckEvery == 0).
+      const int first_check =
+          ((kDivergenceWarmupIters / kDivergenceCheckEvery) + 1) * kDivergenceCheckEvery - 1;
+      sub_chunk = std::min(sub_chunk, first_check - iter_);
+    } else {
+      const int next_check =
+          ((iter_ / kDivergenceCheckEvery) + 1) * kDivergenceCheckEvery - 1;
+      sub_chunk = std::min(sub_chunk, next_check - iter_);
+    }
+    if (sub_chunk < 2) {
+      produced_empty = TrainOneIter(nullptr, nullptr);
+      ++completed;
+      publish_progress();
+      continue;
+    }
+
+    if (multiclass_trainer_ == nullptr) {
+      multiclass_trainer_.reset(new CUDAMulticlassTrainer(
+          config_.get(), train_data_, is_constant_hessian_, boosting_on_gpu_, tree_learner_.get()));
+    }
+    if (multiclass_trainer_->PrepareDecoupledSlots(num_tree_per_iteration_) < 1) {
+      produced_empty = TrainOneIter(nullptr, nullptr);
+      ++completed;
+      publish_progress();
+      continue;
+    }
+
+    std::vector<double> init_scores(static_cast<size_t>(num_tree_per_iteration_), 0.0);
+    const bool is_first_iter_overall = models_.empty();
+    if (is_first_iter_overall) {
+      boost_from_average_bias_.assign(static_cast<size_t>(num_tree_per_iteration_), 0.0);
+      for (int cur_tree_id = 0; cur_tree_id < num_tree_per_iteration_; ++cur_tree_id) {
+        init_scores[static_cast<size_t>(cur_tree_id)] = BoostFromAverage(cur_tree_id, true);
+        boost_from_average_bias_[static_cast<size_t>(cur_tree_id)] = init_scores[static_cast<size_t>(cur_tree_id)];
+      }
+    }
+
+    std::vector<std::vector<std::unique_ptr<Tree>>> trees_by_iter;
+    try {
+      multiclass_trainer_->TrainDecoupledRounds(
+          sub_chunk, num_tree_per_iteration_, objective_function_, is_first_iter_overall,
+          TreeShrinkage(), init_scores, train_score_updater_.get(),
+          valid_score_updater_.empty() ? nullptr : &valid_score_updater_, &trees_by_iter);
+
+      for (int r = 0; r < sub_chunk; ++r) {
+        const bool is_first_iter = models_.size() < static_cast<size_t>(num_tree_per_iteration_);
+        bool should_continue = false;
+        auto& round_trees = trees_by_iter[static_cast<size_t>(r)];
+        // Validate every tree in this round BEFORE mutating models_ so a non-finite failure never
+        // leaves a partially committed target group.
+        for (int cur_tree_id = 0; cur_tree_id < num_tree_per_iteration_; ++cur_tree_id) {
+          std::unique_ptr<Tree>& new_tree = round_trees[static_cast<size_t>(cur_tree_id)];
+          if (new_tree == nullptr) {
+            new_tree.reset(new Tree(2, false, false));
+          }
+          if (new_tree->num_leaves() > 1) {
+            should_continue = true;
+            CHECK(new_tree->is_cuda_tree());
+          } else if (is_first_iter) {
+            new_tree->AsConstantTree(init_scores[static_cast<size_t>(cur_tree_id)], num_data_);
+          } else {
+            new_tree->AsConstantTree(0, num_data_);
+          }
+          CheckLeafOutputsAreFinite(new_tree.get(), iter_, cur_tree_id);
+        }
+
+        if (!should_continue) {
+          InvalidateGradientBatch();
+          Log::Warning("Stopped training because there are no more leaves that meet the split requirements");
+          if (is_first_iter) {
+            for (int cur_tree_id = 0; cur_tree_id < num_tree_per_iteration_; ++cur_tree_id) {
+              PushModelTree(std::move(round_trees[static_cast<size_t>(cur_tree_id)]));
+            }
+            InvalidateFlatForest();
+            shrink_factors_.push_back(1.0);
+            iter_birth_views_.push_back(train_data_);
+            ++iter_;
+            objective_function_->OnCommitIter();
+          }
+          ++completed;
+          produced_empty = true;
+          publish_progress();
+          continue;
+        }
+
+        for (int cur_tree_id = 0; cur_tree_id < num_tree_per_iteration_; ++cur_tree_id) {
+          PushModelTree(std::move(round_trees[static_cast<size_t>(cur_tree_id)]));
+        }
+        InvalidateFlatForest();
+        objective_function_->OnCommitIter();
+        CountBatchIteration();
+        shrink_factors_.push_back(1.0);
+        iter_birth_views_.push_back(train_data_);
+        ++iter_;
+        ++completed;
+        produced_empty = false;
+        publish_progress();
+      }
+    } catch (...) {
+      // Unwind safely: release multiclass trainer (which synchronizes streams) and rebuild
+      // train/valid scores strictly from the committed models_ prefix.
+      multiclass_trainer_.reset();
+      if (models_.empty()) {
+        boost_from_average_bias_.clear();
+      }
+      rebuild_scores_from_models();
+      publish_progress();
+      throw;
+    }
+  }
+
+  return true;
+}
+#else
+bool GBDT::TryTrainManyItersDecoupled(int, bool, int*, bool*) {
   return false;
 }
 #endif  // USE_CUDA

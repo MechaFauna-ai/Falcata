@@ -9697,6 +9697,24 @@ bool CUDASingleGPUTreeLearner::MulticlassConcurrentSupported() const {
       device_levels_disabled_ || device_tree_scratch_refused_) {
     return false;
   }
+  if (select_features_by_node_ && !bynode_keyed_) {
+    // Non-keyed bynode uses stateful ColSampler::GetByNode; disallow concurrent slot races.
+    return false;
+  }
+  const bool nonquant_selective_async =
+      !config_->use_quantized_grad && UseSelectiveGrowth() && vec_num_targets_ <= 1 &&
+      cuda_histogram_constructor_ != nullptr && cuda_best_split_finder_ != nullptr &&
+      cuda_histogram_constructor_->SupportsBatchedLevel() &&
+      cuda_best_split_finder_->SupportsBatchedLevel();
+  const bool quant_selective_async =
+      config_->use_quantized_grad && UseSelectiveGrowth() && SelectiveDeviceTree() &&
+      vec_num_targets_ <= 1 &&
+      cuda_histogram_constructor_ != nullptr && cuda_best_split_finder_ != nullptr &&
+      cuda_histogram_constructor_->SupportsBatchedLevel() &&
+      cuda_best_split_finder_->SupportsBatchedLevel();
+  if (nonquant_selective_async || quant_selective_async) {
+    return true;
+  }
   if (select_features_by_node_ && !(DeviceTreeRequested() && DeviceBynodeMasksUsable())) {
     return false;
   }

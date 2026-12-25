@@ -268,6 +268,11 @@ class GBDT : public GBDTBase {
   */
   bool TrainOneIter(const score_t* gradients, const score_t* hessians) override;
 
+  bool TryTrainManyItersDecoupled(int num_iters,
+                                  bool stop_on_empty_tree,
+                                  int* out_completed_iters,
+                                  bool* out_produced_empty) override;
+
   /*! \brief one vector-leaf multi-target boosting iteration: the objective's T
    *  gradient planes feed ONE shared-structure tree with T-vector leaves */
   bool VectorTrainOneIter();

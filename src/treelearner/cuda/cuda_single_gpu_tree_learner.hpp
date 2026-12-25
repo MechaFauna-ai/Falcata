@@ -605,6 +605,7 @@ class CUDASingleGPUTreeLearner: public SerialTreeLearner, public NCCLInfo {
   };
   TreeCounters tree_counters() const;
   void SetTreeCounters(const TreeCounters& counters);
+  bool bynode_keyed() const { return bynode_keyed_; }
   /*! \brief The next Train's feature_fraction sample (ColSampler::SetByTreeSample), drawn in tree order by the
    *  forest trainer from the booster learner's sampler, instead of this learner's own draw */
   void SetNextTreeSample(const std::vector<int>& used_feature_indices) {

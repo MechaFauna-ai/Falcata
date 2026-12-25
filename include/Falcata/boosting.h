@@ -120,6 +120,17 @@ class FALCATA_EXPORT Boosting {
   virtual bool TrainOneIter(const score_t* gradients, const score_t* hessians) = 0;
 
   /*!
+  * \brief Optional multi-iteration decoupled GPU fast path for independent multi-target objectives
+  *        (multi_regression, multi_label). Returns true if handled, false to fall back to TrainOneIter loop.
+  */
+  virtual bool TryTrainManyItersDecoupled(int /*num_iters*/,
+                                          bool /*stop_on_empty_tree*/,
+                                          int* /*out_completed_iters*/,
+                                          bool* /*out_produced_empty*/) {
+    return false;
+  }
+
+  /*!
   * \brief Rollback one iteration
   */
   virtual void RollbackOneIter() = 0;
