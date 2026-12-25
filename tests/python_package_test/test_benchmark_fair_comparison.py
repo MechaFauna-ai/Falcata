@@ -71,3 +71,10 @@ def test_a_mixed_result_is_not_called_clear():
     records = [_record("falcata", f"d{i}", 0.5 + g) for i, g in enumerate(gains)]
     records += [_record("other", f"d{i}", 0.5) for i in range(len(gains))]
     assert not fair.summarize(records, "other")["arms"]["falcata"]["clear"]
+
+
+def test_a_system_with_missing_packages_is_refused():
+    slow = {"model": "CatBoost", "exc_type": "TimeLimitExceeded"}
+    assert fair.check_nothing_missing([slow]) == ["CatBoost: TimeLimitExceeded"]
+    with pytest.raises(RuntimeError, match="TabICL"):
+        fair.check_nothing_missing([slow, {"model": "TabICL", "exc_type": "ImportError"}])

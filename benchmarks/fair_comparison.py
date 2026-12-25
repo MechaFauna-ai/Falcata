@@ -66,6 +66,18 @@ def protocol(
     }
 
 
+def check_nothing_missing(failures: List[Dict[str, Any]]) -> List[str]:
+    """Return ``model: error`` for each model a system gave up on, and refuse a system that is not fully installed.
+
+    AutoML systems skip a model whose package is missing and carry on, so the run looks fine but is handicapped.
+    Models dropped for time or memory are part of the contest; they are only recorded.
+    """
+    missing = [str(f["model"]) for f in failures if f["exc_type"] in {"ImportError", "ModuleNotFoundError"}]
+    if missing:
+        raise RuntimeError(f"not fully installed, models skipped for a missing package: {', '.join(missing)}")
+    return [f"{f['model']}: {f['exc_type']}" for f in failures]
+
+
 def check_same_rules(records: List[Dict[str, Any]]) -> Dict[str, Any]:
     """Return the shared rules of ``records``, or raise ``ValueError`` if they cannot share a table."""
     if not records:

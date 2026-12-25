@@ -129,6 +129,9 @@ Any table, plot or sentence that ranks Falcata against AutoGluon, FLAML or anoth
 6. **Uncertainty.** Publish wins and losses and the 95% interval next to every mean. Write "beats" only when the interval
    excludes zero (`clear? yes`). Otherwise write "level with".
 7. **Defaults for everyone.** Use each system's own preset, and do not tune Falcata's settings for the benchmark.
+8. **Fully installed (checked for AutoGluon).** AutoML systems skip a model whose package is missing and still exit
+   cleanly. Install every optional model (`pip install "autogluon.tabular[tabarena]"`), and do one untimed run first so
+   that model weights are not downloaded inside the time limit.
 
 Why: the first Falcata 1.5 imbalanced table said `DiverseEnsemble` beat AutoGluon `best_quality` by 0.0005 to 0.0007 mean
 PR-AUC. Falcata had selected its models on PR-AUC while AutoGluon and FLAML had selected on log loss, FLAML had half
