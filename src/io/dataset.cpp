@@ -1010,13 +1010,19 @@ std::vector<std::vector<int>> FastFeatureBundling(
 
 #ifdef USE_CUDA
 namespace {
-// Page-locked bins speed up synchronous host-to-device copies at or below
-// kCUDAPerColumnMaxBytes; above that bound page-locking thousands of group
-// buffers costs seconds of construct time. Controlled by FalcataPlan::pin_bins.
+// Page-locking individual FeatureGroup host buffers via cudaHostAlloc incurs
+// per-group OS/hypervisor DMA mapping overhead (hundreds of ms to >1s on wide
+// datasets on cloud GPU VMs). For num_groups >= 4, CUDAColumnData::TryInitDenseColumnBatches
+// batches dense columns (<= 64 MiB each, using a double-buffered pinned staging ring
+// from 32 MiB up), and even on fallback uploads avoiding dozens-to-thousands of
+// per-group cudaHostAlloc calls is a net construct + first-train win. pin_bins:auto
+// therefore page-locks only when num_groups < 4 (where TryInitDenseColumnBatches
+// skips batching) and total size <= kCUDAPerColumnMaxBytes.
 inline bool ShouldPinHostBins(size_t num_groups, data_size_t num_data) {
   const int pin_bins = FalcataPlan::Get().pin_bins;
   return pin_bins == FalcataPlan::kPinBinsAlways ||
          (pin_bins == FalcataPlan::kPinBinsAuto &&
+          num_groups < 4 &&
           num_groups * static_cast<size_t>(num_data) <= kCUDAPerColumnMaxBytes);
 }
 }  // namespace
