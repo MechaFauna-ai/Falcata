@@ -8,6 +8,9 @@
  * Boosting (shallow trees, any number of rows): every feature is stored presorted without its most frequent value.
  * One warp scans one (feature, node) for 32 targets, one per lane, so the 32 targets share each fetched entry and read
  * neighbouring words of the residual matrix. Splits are exact; the scan uses no histogram and no atomic.
+ * With many rows that matrix no longer fits the L2 cache, so features with few distinct values are scanned tile by tile
+ * of rows instead (TileKernel): one bin per distinct value keeps the splits exact, and every feature reads a tile while
+ * it is cached.
  * Forests (deep trees, few rows): one warp grows one whole tree depth first in shared memory, also with exact splits.
  *
  * Results are deterministic for a given configuration: float sums run in a fixed order, cross-thread sums are integers.
@@ -96,9 +99,13 @@ __device__ __forceinline__ uint32_t PermutedIndex(uint32_t k, uint32_t n, int ha
   return x;
 }
 
+constexpr int kTiledMinRows = 32768;   // below this a group's residuals fit the cache anyway
+constexpr int kTileRows = 8192;        // 8192 rows x 32 targets x 4 bytes = 1 MB per group
+constexpr uint32_t kMaxTiledBins = 256;  // features with more distinct values keep the presorted scan
+
 struct SplitOut {  // what one lane found for one (feature, node)
   float gain;      // left^2/n_left + right^2/n_right, or < 0 when there is no split
-  uint32_t entry;  // the last entry on the scanned side; bit 31: scanned from the top
+  uint32_t entry;  // the last entry on the scanned side, or its code (tiled scan); bit 31: scanned from the top
   float grad;      // sum on the scanned side
   int count;       // rows on the scanned side
 };
@@ -129,7 +136,19 @@ struct BoostView {
   int* cnt_bag;
   int* cnt_oob;  // per slot, filled by the advance pass
   uint64_t seed;
+  // tiled scan (tiles > 0): each tile's entries by feature, then by value, without the most frequent value
+  int tiles, bins;                // bins: the most distinct values of a tiled feature
+  const uint32_t* tile_entries;   // row | end-of-equal-values flag
+  const int64_t* tile_begin;      // [tile * (f + 1) + feature]
+  const uint16_t* num_values;     // per feature: distinct values
+  const uint16_t* common_value;   // per feature: the code left out
+  int64_t* bin_grad;              // [(item * bins + code) * b + slot]
+  int* bin_count;
 };
+
+__device__ __forceinline__ bool Tiled(const BoostView& v, const uint32_t feature) {
+  return v.tiles > 0 && v.num_values[feature] <= kMaxTiledBins;
+}
 
 __device__ __forceinline__ uint64_t SampleKey(const BoostView& v, uint64_t step, int level, int group, int node) {
   return Key(v.seed, (step << 4) | static_cast<uint64_t>(level),
@@ -151,6 +170,9 @@ __global__ void ScanKernel(const BoostView v, const uint64_t step, const int lev
   best.count = 0;
   const float total = v.node_grad[node * v.b + slot];
   const int count = v.node_count[node * v.b + slot];
+  if (Tiled(v, feature)) {
+    return;  // BinKernel fills this one in
+  }
   const bool on = v.active[slot] != 0 && count >= 2 && v.self_feature[slot] != static_cast<int>(feature);
   if (__any_sync(0xffffffffu, on)) {
     const float* words = v.words + slot;
@@ -203,6 +225,111 @@ __global__ void ScanKernel(const BoostView v, const uint64_t step, const int lev
   v.found[static_cast<int64_t>(item) * v.b + slot] = best;
 }
 
+/*! \brief Sums of one (feature, node) over one tile of rows, for the 32 targets of a group. */
+__global__ void TileKernel(const BoostView v, const uint64_t step, const int level) {
+  const int items = v.per_node << level;
+  const int item = blockIdx.x % items, tile = (blockIdx.x / items) % v.tiles, group = blockIdx.x / items / v.tiles;
+  const int node = item / v.per_node, k = item % v.per_node;
+  const int slot = group * 32 + threadIdx.x;
+  const uint32_t feature = PermutedIndex(k, v.f, v.half_bits, SampleKey(v, step, level, group, node));
+  if (!Tiled(v, feature)) {
+    return;
+  }
+  const bool on = v.active[slot] != 0 && v.node_count[node * v.b + slot] >= 2;
+  if (!__any_sync(0xffffffffu, on)) {
+    return;
+  }
+  const float* words = v.words + slot;
+  const uint16_t* codes = v.codes + static_cast<int64_t>(feature) * v.n;
+  const int64_t* range = v.tile_begin + static_cast<int64_t>(tile) * (v.f + 1) + feature;
+  const int64_t end = range[1];
+  float g = 0.0f;
+  int c = 0;
+  for (int64_t e = range[0]; e < end; e += 8) {
+    uint32_t ent[8];
+    float w[8];
+    const int m = static_cast<int>(end - e < 8 ? end - e : 8);
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+      ent[i] = i < m ? v.tile_entries[e + i] : 0u;
+    }
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+      w[i] = i < m ? words[static_cast<int64_t>(ent[i] & kRowMask) * v.b] : 0.0f;
+    }
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+      if (i >= m) {
+        break;
+      }
+      const uint32_t bits = __float_as_uint(w[i]);
+      const bool mine = (bits & kCodeMask) == static_cast<uint32_t>(node);
+      g += mine ? __uint_as_float(bits & ~kCodeMask) : 0.0f;
+      c += mine ? 1 : 0;
+      if ((ent[i] >> 31) != 0u) {
+        if (on && c > 0) {
+          const int64_t at = (static_cast<int64_t>(item) * v.bins + codes[ent[i] & kRowMask]) * v.b + slot;
+          AddFixed(v.bin_grad + at, g);
+          atomicAdd(v.bin_count + at, c);
+        }
+        g = 0.0f;
+        c = 0;
+      }
+    }
+  }
+}
+
+/*! \brief Best split of one (feature, node) from its bins, in the order ScanKernel visits them; clears the bins. */
+__global__ void BinKernel(const BoostView v, const uint64_t step, const int level) {
+  const int items = v.per_node << level;
+  const int group = blockIdx.x / items, item = blockIdx.x % items;
+  const int node = item / v.per_node, k = item % v.per_node;
+  const int slot = group * 32 + threadIdx.x;
+  const uint32_t feature = PermutedIndex(k, v.f, v.half_bits, SampleKey(v, step, level, group, node));
+  if (!Tiled(v, feature)) {
+    return;
+  }
+  SplitOut best;
+  best.gain = -1.0f;
+  best.entry = 0;
+  best.grad = 0.0f;
+  best.count = 0;
+  const float total = v.node_grad[node * v.b + slot];
+  const int count = v.node_count[node * v.b + slot];
+  if (v.active[slot] != 0 && count >= 2) {
+    const bool usable = v.self_feature[slot] != static_cast<int>(feature);
+    const int values = v.num_values[feature], common = v.common_value[feature];
+    const int64_t base = static_cast<int64_t>(item) * v.bins;
+    for (int side = 0; side < 2; ++side) {
+      int64_t sum = 0;
+      int c = 0;
+      const int stride = side == 0 ? 1 : -1;
+      for (int code = side == 0 ? 0 : values - 1; code != common; code += stride) {
+        const int64_t at = (base + code) * v.b + slot;
+        const int here = v.bin_count[at];
+        if (here == 0) {
+          continue;
+        }
+        sum += v.bin_grad[at];
+        c += here;
+        v.bin_grad[at] = 0;
+        v.bin_count[at] = 0;
+        if (usable && c < count) {
+          const float g = static_cast<float>(static_cast<double>(sum) / kFixedScale), rest = total - g;
+          const float gain = g * g / static_cast<float>(c) + rest * rest / static_cast<float>(count - c);
+          if (gain > best.gain) {
+            best.gain = gain;
+            best.entry = static_cast<uint32_t>(code) | (static_cast<uint32_t>(side) << 31);
+            best.grad = g;
+            best.count = c;
+          }
+        }
+      }
+    }
+  }
+  v.found[static_cast<int64_t>(item) * v.b + slot] = best;
+}
+
 /*! \brief Per target and node: the best of the sampled features, the children's sums, and the importance. */
 __global__ void PickKernel(const BoostView v, const uint64_t step, const int level) {
   const int slot = blockIdx.x * blockDim.x + threadIdx.x;
@@ -239,8 +366,11 @@ __global__ void PickKernel(const BoostView v, const uint64_t step, const int lev
     if (best_k >= 0 && improvement > 1e-7f * parent && improvement > 0.0f) {
       const uint32_t feature = PermutedIndex(best_k, v.f, v.half_bits, SampleKey(v, step, level, slot / 32, node));
       const bool top = (best.entry >> 31) != 0u;
-      const uint32_t row = v.entries[v.lo_begin[feature] + (best.entry & kRowMask)] & kRowMask;
-      const uint32_t code = v.codes[static_cast<int64_t>(feature) * v.n + row];
+      uint32_t code = best.entry & kRowMask;
+      if (!Tiled(v, feature)) {
+        const uint32_t row = v.entries[v.lo_begin[feature] + code] & kRowMask;
+        code = v.codes[static_cast<int64_t>(feature) * v.n + row];
+      }
       split.feature = static_cast<uint16_t>(feature);
       split.valid = 1;
       split.threshold = static_cast<uint16_t>(top ? code - 1u : code);
@@ -626,6 +756,79 @@ int HalfBits(int n) {
   return h;
 }
 
+/*! \brief The presorted entries of the features with few distinct values, regrouped by tiles of rows. */
+struct TiledEntries {
+  int tiles = 0, bins = 0;
+  bool all = true;  // no feature is left to the presorted scan
+  std::vector<uint32_t> entries;
+  std::vector<int64_t> begin;                    // [tile * (features + 1) + feature]
+  std::vector<uint16_t> num_values, common_value;
+  void Build(const RankedFeatures& x) {
+    const int n = x.num_rows, f = x.num_features;
+    num_values.resize(f);
+    common_value.resize(f);
+#pragma omp parallel for schedule(static) num_threads(OMP_NUM_THREADS())
+    for (int j = 0; j < f; ++j) {
+      const uint16_t* code = x.codes.data() + static_cast<size_t>(j) * n;
+      num_values[j] = static_cast<uint16_t>(*std::max_element(code, code + n) + 1);
+      // codes below the common one are in the ascending part, so the common one follows the last of them
+      common_value[j] = static_cast<uint16_t>(
+          x.lo_end[j] > x.lo_begin[j] ? code[x.entries[x.lo_end[j] - 1] & kRowMask] + 1 : 0);
+    }
+    for (int j = 0; j < f; ++j) {
+      if (num_values[j] <= kMaxTiledBins) {
+        bins = std::max<int>(bins, num_values[j]);
+      } else {
+        all = false;
+      }
+    }
+    if (n < kTiledMinRows || bins == 0) {
+      return;
+    }
+    tiles = (n + kTileRows - 1) / kTileRows;
+    begin.assign(static_cast<size_t>(tiles) * (f + 1) + 1, 0);
+    const auto cell = [&](int tile, int j) { return static_cast<size_t>(tile) * (f + 1) + j; };
+#pragma omp parallel for schedule(dynamic, 8) num_threads(OMP_NUM_THREADS())
+    for (int j = 0; j < f; ++j) {
+      if (num_values[j] <= kMaxTiledBins) {
+        for (int64_t e = x.lo_begin[j]; e < x.hi_end[j]; ++e) {
+          ++begin[cell((x.entries[e] & kRowMask) / kTileRows, j) + 1];
+        }
+      }
+    }
+    for (size_t i = 1; i < begin.size(); ++i) {
+      begin[i] += begin[i - 1];
+    }
+    entries.resize(begin.back());
+#pragma omp parallel num_threads(OMP_NUM_THREADS())
+    {
+      std::vector<int64_t> at(tiles);
+#pragma omp for schedule(dynamic, 8)
+      for (int j = 0; j < f; ++j) {
+        if (num_values[j] > kMaxTiledBins) {
+          continue;
+        }
+        const uint16_t* code = x.codes.data() + static_cast<size_t>(j) * n;
+        for (int t = 0; t < tiles; ++t) {
+          at[t] = begin[cell(t, j)];
+        }
+        for (int64_t e = x.lo_begin[j]; e < x.hi_end[j]; ++e) {
+          const uint32_t row = x.entries[e] & kRowMask;
+          entries[at[row / kTileRows]++] = row;
+        }
+        for (int t = 0; t < tiles; ++t) {
+          const int64_t end = begin[cell(t, j) + 1];
+          for (int64_t e = begin[cell(t, j)]; e < end; ++e) {
+            if (e + 1 == end || code[entries[e + 1]] != code[entries[e] & kRowMask]) {
+              entries[e] |= RankedFeatures::kEndOfRun;
+            }
+          }
+        }
+      }
+    }
+  }
+};
+
 void Launch1D(int threads, int* blocks, int per_block = 256) { *blocks = (threads + per_block - 1) / per_block; }
 
 }  // namespace
@@ -642,9 +845,15 @@ void BoostCUDA(const RankedFeatures& x, const TargetSource& y, const Params& p, 
   v.seed = p.seed;
   v.per_node = std::max(1, std::min(f, static_cast<int>(p.feature_fraction * f)));
   const int depth = p.max_depth, deepest = 1 << (depth - 1);
-  const size_t fixed = x.entries.size() * 4 + x.codes.size() * 2 + (size_t{1} << 30);
+  TiledEntries tiled;
+  tiled.Build(x);
+  v.tiles = tiled.tiles;
+  v.bins = tiled.bins;
+  const size_t bins_per_slot = tiled.tiles > 0 ? static_cast<size_t>(deepest) * v.per_node * tiled.bins : 0;
+  const size_t fixed = x.entries.size() * 4 + x.codes.size() * 2 + tiled.entries.size() * 4 + tiled.begin.size() * 8 +
+                       (size_t{1} << 30);
   const size_t per_slot = static_cast<size_t>(n) * 4 + static_cast<size_t>(f) * 8 +
-                          static_cast<size_t>(deepest) * v.per_node * sizeof(SplitOut) + 1024;
+                          static_cast<size_t>(deepest) * v.per_node * sizeof(SplitOut) + bins_per_slot * 12 + 1024;
   if (free_bytes < fixed + 32 * per_slot) {
     Log::Fatal("Not enough GPU memory for %d rows x %d features", n, f);
   }
@@ -673,6 +882,30 @@ void BoostCUDA(const RankedFeatures& x, const TargetSource& y, const Params& p, 
   lo_end.Upload(x.lo_end.data(), f);
   hi_end.Alloc(f);
   hi_end.Upload(x.hi_end.data(), f);
+  DeviceArray<uint32_t> tile_entries;
+  DeviceArray<int64_t> tile_begin, bin_grad;
+  DeviceArray<uint16_t> num_values, common_value;
+  DeviceArray<int> bin_count;
+  num_values.Alloc(f);
+  num_values.Upload(tiled.num_values.data(), f);
+  common_value.Alloc(f);
+  common_value.Upload(tiled.common_value.data(), f);
+  if (tiled.tiles > 0) {
+    tile_entries.Alloc(tiled.entries.size());
+    tile_entries.Upload(tiled.entries.data(), tiled.entries.size());
+    tile_begin.Alloc(tiled.begin.size());
+    tile_begin.Upload(tiled.begin.data(), tiled.begin.size());
+    bin_grad.Alloc(bins_per_slot * slots);
+    bin_grad.Zero();
+    bin_count.Alloc(bins_per_slot * slots);
+    bin_count.Zero();
+  }
+  v.tile_entries = tile_entries.p;
+  v.tile_begin = tile_begin.p;
+  v.num_values = num_values.p;
+  v.common_value = common_value.p;
+  v.bin_grad = bin_grad.p;
+  v.bin_count = bin_count.p;
   words.Alloc(static_cast<size_t>(n) * slots);
   node_grad.Alloc(16 * static_cast<size_t>(slots));
   node_count.Alloc(16 * static_cast<size_t>(slots));
@@ -776,7 +1009,13 @@ void BoostCUDA(const RankedFeatures& x, const TargetSource& y, const Params& p, 
   for (uint64_t step = 0; running > 0; ++step) {
     trees_dev.Upload(trees.data(), slots);
     for (int level = 0; level < depth; ++level) {
-      ScanKernel<<<groups*(v.per_node << level), 32>>>(v, step, level);
+      if (v.tiles > 0) {
+        TileKernel<<<groups * v.tiles*(v.per_node << level), 32>>>(v, step, level);
+        BinKernel<<<groups*(v.per_node << level), 32>>>(v, step, level);
+      }
+      if (v.tiles == 0 || !tiled.all) {
+        ScanKernel<<<groups*(v.per_node << level), 32>>>(v, step, level);
+      }
       PickKernel<<<slot_blocks, 256>>>(v, step, level);
       if (level + 1 < depth) {
         RouteKernel<<<dim3(groups, row_blocks), 32>>>(v, level);

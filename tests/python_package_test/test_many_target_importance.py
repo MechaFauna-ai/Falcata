@@ -51,9 +51,14 @@ def test_a_target_never_explains_itself(device, params):
 
 
 @pytest.mark.parametrize("device", DEVICES)
-def test_one_full_tree_matches_an_exhaustive_search(device):
-    """All rows, all features, one depth-1 tree: the split and nothing else must carry the importance."""
-    X, Y, _ = _count_data(rows=300, features=12, targets=40)
+@pytest.mark.parametrize("rows", [300, 40000])
+def test_one_full_tree_matches_an_exhaustive_search(device, rows):
+    """All rows, all features, one depth-1 tree: the split and nothing else must carry the importance.
+
+    From 32768 rows on, CUDA scans features with few distinct values by tiles of rows; the last two features have more.
+    """
+    X, Y, _ = _count_data(rows=rows, features=12, targets=40)
+    X[:, 10:] += np.random.default_rng(1).integers(0, 1000, size=(rows, 2)) / 1000
     p = {
         "boosting": "gbdt",
         "num_iterations": 1,
@@ -62,26 +67,28 @@ def test_one_full_tree_matches_an_exhaustive_search(device):
         "bagging_fraction": 1.0,
     }
     imp, _ = _run(X, Y, dict(p, device_type=device))
+    centred = Y.astype(np.float64) - Y.mean(axis=0, dtype=np.float64)
+    gains = np.zeros((X.shape[1], Y.shape[1]))
+    for f in range(X.shape[1]):
+        order = np.argsort(X[:, f], kind="stable")
+        cut = np.flatnonzero(np.diff(X[order, f]) > 0)  # a split falls after the last row of each value but the largest
+        left = np.cumsum(centred[order], axis=0)[cut]
+        n_left = (cut + 1.0)[:, None]
+        gains[f] = (left**2 * (1 / n_left + 1 / (rows - n_left))).max(axis=0)
     for t in range(Y.shape[1]):
-        y = Y[:, t] - Y[:, t].mean()
-        gains = [
-            max(
-                (
-                    y[X[:, f] <= v].sum() ** 2 * (1 / (X[:, f] <= v).sum() + 1 / (X[:, f] > v).sum())
-                    for v in np.unique(X[:, f])[:-1]
-                ),
-                default=0.0,
-            )
-            for f in range(X.shape[1])
-        ]
         assert np.count_nonzero(imp[t]) == 1
-        np.testing.assert_allclose(gains[int(imp[t].argmax())], max(gains), rtol=1e-4)
+        np.testing.assert_allclose(gains[int(imp[t].argmax()), t], gains[:, t].max(), rtol=1e-4)
 
 
 @pytest.mark.skipif(os.environ.get("TASK") != "cuda", reason="needs CUDA")
 @pytest.mark.parametrize("params", [BOOST, FOREST], ids=["boost", "forest"])
-def test_cuda_agrees_with_cpu_as_well_as_two_seeds_agree(params):
-    X, Y, _ = _count_data()
+@pytest.mark.parametrize("rows", [600, 40000])
+def test_cuda_agrees_with_cpu_as_well_as_two_seeds_agree(params, rows):
+    if params is FOREST and rows > 600:
+        pytest.skip("the CUDA forest keeps a tree in shared memory, which bounds the rows")
+    X, Y, _ = _count_data(rows=rows)
+    if rows > 600:
+        params = dict(params, num_iterations=60)
     cpu, cpu_trees = _run(X, Y, dict(params, device_type="cpu", seed=0))
     cpu2, _ = _run(X, Y, dict(params, device_type="cpu", seed=1))
     gpu, gpu_trees = _run(X, Y, dict(params, device_type="cuda", seed=0))
