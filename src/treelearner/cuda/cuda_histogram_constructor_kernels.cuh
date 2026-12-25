@@ -1527,12 +1527,12 @@ __device__ __forceinline__ void ConstructHistogramDenseBatchedBody(
   const int* fixed_scale,
   const CUDADeviceLevelState* dls,
   const longlong2* cuda_fixed_gh = nullptr) {
-  // the fixed-point table (8 bytes per item over the float table's partitions: up to 96 KB) is dynamic shared
-  // memory sized to the widest partition (NqFixedSmem); the float / double tables stay static
+  // Dynamic shared memory sized to the widest partition (NqBatchedSmem) for all non-quantized HIST_TYPEs
+  // (float, double, nq_fixed_t). Avoids a 48 KiB static allocation that caps 64 KiB-SMEM GPUs (e.g. T4 sm_75)
+  // to 1 block/SM (50% occupancy) even when partitions fit in <= 32 KiB (2 blocks/SM).
   constexpr bool kFixed = std::is_same<HIST_TYPE, nq_fixed_t>::value;
-  __shared__ HIST_TYPE static_hist[kFixed ? 1 : SHARED_HIST_SIZE];
-  extern __shared__ __align__(16) unsigned char nq_fixed_dyn_smem[];
-  HIST_TYPE* shared_hist = kFixed ? reinterpret_cast<HIST_TYPE*>(nq_fixed_dyn_smem) : static_hist;
+  extern __shared__ __align__(16) unsigned char hist_dyn_smem[];
+  HIST_TYPE* shared_hist = reinterpret_cast<HIST_TYPE*>(hist_dyn_smem);
   if (dls != nullptr) {
     // cuda_plan key device_tree (non-quantized): the level's block map and grid y from the device
     // (DeviceLevelPairsKernel, the dense kernel's host math at this launch's block rows); the launch's y extent is a
@@ -1546,7 +1546,7 @@ __device__ __forceinline__ void ConstructHistogramDenseBatchedBody(
     const int dim_y = dls->construct_grid_y * static_cast<int>(blockDim.y);
     // the map's block rows are claimed one at a time (one counter per launch column; wider launches stride); the
     // claimed row goes to the block through the shared table's first word, read before the inner body zeroes it
-    // (the double table fills the static 48 KB: no room for a separate shared word)
+    // (avoiding a separate static shared variable so a full 48 KB dynamic table still fits without opt-in)
     int* s_block_row = reinterpret_cast<int*>(shared_hist);
     int* claim = gridDim.x <= kDeviceLevelClaimColumns ?
       const_cast<CUDADeviceLevelState*>(dls)->construct_next_block + blockIdx.x : nullptr;
@@ -1874,10 +1874,8 @@ __device__ __forceinline__ void ConstructHistogramSparseBatchedBody(
   const int* fixed_scale,
   const CUDADeviceLevelState* dls,
   const longlong2* cuda_fixed_gh = nullptr) {
-  constexpr bool kFixed = std::is_same<HIST_TYPE, nq_fixed_t>::value;
-  __shared__ HIST_TYPE static_hist[kFixed ? 1 : SHARED_HIST_SIZE];
-  extern __shared__ __align__(16) unsigned char nq_fixed_dyn_smem[];
-  HIST_TYPE* shared_hist = kFixed ? reinterpret_cast<HIST_TYPE*>(nq_fixed_dyn_smem) : static_hist;
+  extern __shared__ __align__(16) unsigned char hist_dyn_smem[];
+  HIST_TYPE* shared_hist = reinterpret_cast<HIST_TYPE*>(hist_dyn_smem);
   if (dls != nullptr) {
     const int total = dls->construct_total_blocks;
     if (total == 0) {
@@ -6612,7 +6610,7 @@ void CUDAHistogramConstructor::LaunchConstructHistogramBatchedKernelInner0(
       if constexpr (std::is_same<HIST_TYPE, nq_fixed_t>::value && !USE_GH2) {
         if (nq_fixed_prescale_valid_) {
           auto kernel = &CUDAConstructHistogramSparseBatchedKernel<BIN_TYPE, PTR_TYPE, HIST_TYPE, SHARED_HIST_SIZE, false, true>;
-          kernel<<<grid_dim, block_dim, NqFixedSmem(reinterpret_cast<const void*>(kernel)), cuda_stream_>>>(
+          kernel<<<grid_dim, block_dim, NqBatchedSmem(reinterpret_cast<const void*>(kernel), sizeof(HIST_TYPE)), cuda_stream_>>>(
             pair_descs,
             cuda_gradients_, cuda_hessians_,
             nullptr,
@@ -6637,7 +6635,7 @@ void CUDAHistogramConstructor::LaunchConstructHistogramBatchedKernelInner0(
         }
       }
       auto kernel = &CUDAConstructHistogramSparseBatchedKernel<BIN_TYPE, PTR_TYPE, HIST_TYPE, SHARED_HIST_SIZE, USE_GH2, false>;
-      kernel<<<grid_dim, block_dim, NqFixedSmem(reinterpret_cast<const void*>(kernel)), cuda_stream_>>>(
+      kernel<<<grid_dim, block_dim, NqBatchedSmem(reinterpret_cast<const void*>(kernel), sizeof(HIST_TYPE)), cuda_stream_>>>(
         pair_descs,
         cuda_gradients_, cuda_hessians_,
         USE_GH2 ? cuda_gradients_hessians_.RawDataReadOnly() : nullptr,
@@ -6677,7 +6675,7 @@ void CUDAHistogramConstructor::LaunchConstructHistogramBatchedKernelInner0(
       if constexpr (std::is_same<HIST_TYPE, nq_fixed_t>::value && !USE_GH2) {
         if (nq_fixed_prescale_valid_) {
           auto kernel = &CUDAConstructHistogramDenseBatchedKernel<BIN_TYPE, HIST_TYPE, SHARED_HIST_SIZE, kReg, kIs4, false, true>;
-          kernel<<<grid_dim, block_dim, NqFixedSmem(reinterpret_cast<const void*>(kernel)), cuda_stream_>>>(
+          kernel<<<grid_dim, block_dim, NqBatchedSmem(reinterpret_cast<const void*>(kernel), sizeof(HIST_TYPE)), cuda_stream_>>>(
             pair_descs,
             cuda_gradients_, cuda_hessians_,
             nullptr,
@@ -6704,7 +6702,7 @@ void CUDAHistogramConstructor::LaunchConstructHistogramBatchedKernelInner0(
         }
       }
       auto kernel = &CUDAConstructHistogramDenseBatchedKernel<BIN_TYPE, HIST_TYPE, SHARED_HIST_SIZE, kReg, kIs4, USE_GH2, false>;
-      kernel<<<grid_dim, block_dim, NqFixedSmem(reinterpret_cast<const void*>(kernel)), cuda_stream_>>>(
+      kernel<<<grid_dim, block_dim, NqBatchedSmem(reinterpret_cast<const void*>(kernel), sizeof(HIST_TYPE)), cuda_stream_>>>(
         pair_descs,
         cuda_gradients_, cuda_hessians_,
         USE_GH2 ? cuda_gradients_hessians_.RawDataReadOnly() : nullptr,

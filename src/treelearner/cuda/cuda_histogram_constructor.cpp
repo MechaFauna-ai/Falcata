@@ -3599,9 +3599,24 @@ void CUDAHistogramConstructor::DecideNonquantHistograms() {
   // histograms. Vector leaves keep their fp64 histogram planes.
   const bool fp32_layout = FalcataFP32HistRequested() && num_hist_planes_ == 1 && !gpu_use_dp_ &&
     !cuda_row_data_->is_sparse() && cuda_row_data_->NumLargeBinPartition() == 0 && !has_categorical_feature_;
+  // On pre-Ampere GPUs (sm < 80, e.g. Turing T4 sm_75), shared-memory float atomicAdd is slower than
+  // 64-bit integer shared atomics (nq_fixed_t) even at full occupancy; pass cc_major into FalcataPlan's
+  // cost model so sm_80+ keeps the fp32 penalty while pre-Ampere uses the unpenalized threshold.
+  int cc_major = 0;
+  int device = gpu_device_id_;
+  if (device < 0) {
+    if (cudaGetDevice(&device) != cudaSuccess) {
+      cudaGetLastError();
+      device = 0;
+    }
+  }
+  if (cudaDeviceGetAttribute(&cc_major, cudaDevAttrComputeCapabilityMajor, device) != cudaSuccess) {
+    cudaGetLastError();
+    cc_major = 0;
+  }
   const double rho = FalcataPlan::NonquantHistRho(num_data_, num_features_, num_total_bin_, num_leaves_, max_depth_);
-  const double cost = FalcataPlan::NonquantOrderedCost(rho, num_total_bin_, fp32_layout);
-  const double threshold = FalcataPlan::NonquantOrderedMaxCost(fp32_layout);
+  const double cost = FalcataPlan::NonquantOrderedCost(rho, num_total_bin_, fp32_layout, cc_major);
+  const double threshold = FalcataPlan::NonquantOrderedMaxCost(fp32_layout, cc_major);
   const char* why = "float-atomic kernels (nonquant_hist_cost:off)";
   if (plan.nonquant_deterministic) {
     nonquant_ordered_ = true;
@@ -3628,10 +3643,11 @@ void CUDAHistogramConstructor::DecideNonquantHistograms() {
     }
   }
   hist_fp32_ = fp32_layout && !nonquant_ordered_;
+  const bool fp32_cost_model = FalcataPlan::NonquantOrderedUseFp32CostModel(fp32_layout, cc_major);
   Log::Info("non-quantized histograms: %s; rho %.6g (rows %d, features %d, bins %d, leaves %d, max_depth %d), "
             "cost %.6g, threshold %.6g (%s layout)", why, rho, num_data_, num_features_, num_total_bin_, num_leaves_,
             max_depth_, cost, threshold,
-            fp32_layout ? "fp32" : "fp64");
+            fp32_layout ? (fp32_cost_model ? "fp32" : "fp32/pre-sm80") : "fp64");
 }
 
 void CUDAHistogramConstructor::ResetConfig(const Config* config) {

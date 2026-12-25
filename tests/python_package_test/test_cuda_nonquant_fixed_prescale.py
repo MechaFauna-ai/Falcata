@@ -18,6 +18,7 @@ import sys
 
 import numpy as np
 import pytest
+from scipy import sparse
 
 import falcata as flc
 
@@ -337,3 +338,74 @@ def test_nonquant_fixed_prescale_graph_and_hist_cost_cuda():
     auto_off = _model_md5({**params, "cuda_plan": "auto,nonquant_fixed_prescale:off"}, X, y, 10)
     no_graph = _model_md5({**params, "cuda_plan": "auto,device_level_graph:off,nonquant_fixed_prescale:on"}, X, y, 10)
     assert auto_on == auto_off == no_graph, (auto_on, auto_off, no_graph)
+
+
+@_REQUIRES_CUDA
+def test_nonquant_batched_dynamic_smem_float_double_sparse_cuda():
+    """Dynamic shared memory for non-quantized float/double batched construct works cleanly across dense and sparse."""
+    X, y = _make_data("regression", 6000, 48, seed=41)
+    d_dense = flc.Dataset(X, label=y, params={"max_bin": 255, "verbose": -1, "device_type": "cuda"}).construct()
+    base = {
+        "device_type": "cuda",
+        "objective": "regression",
+        "quant_mode": "none",
+        "num_leaves": 31,
+        "max_depth": 5,
+        "learning_rate": 0.1,
+        "verbose": -1,
+        "seed": 11,
+    }
+    cpu_bst = flc.train(
+        {**base, "device_type": "cpu"},
+        flc.Dataset(X, label=y, params={"max_bin": 255, "verbose": -1}),
+        num_boost_round=8,
+    )
+    cpu_mse = float(np.mean((cpu_bst.predict(X) - y) ** 2))
+
+    for extra in [
+        {"cuda_precision": "fp32", "cuda_plan": "auto,nonquant_hist_cost:off"},
+        {"cuda_precision": "fp32"},
+        {"cuda_plan": "auto,nonquant_hist_cost:off"},
+        {"gpu_use_dp": True, "cuda_plan": "auto,nonquant_hist_cost:off"},
+    ]:
+        bst = flc.train({**base, **extra}, d_dense, num_boost_round=8)
+        preds = bst.predict(X)
+        assert np.all(np.isfinite(preds)), extra
+        gpu_mse = float(np.mean((preds - y) ** 2))
+        assert gpu_mse <= cpu_mse * 1.05, (extra, gpu_mse, cpu_mse)
+
+    rng = np.random.default_rng(43)
+    Xs = X.copy()
+    Xs[rng.random(Xs.shape) < 0.85] = 0.0
+    cpu_sp = flc.train(
+        {**base, "device_type": "cpu"},
+        flc.Dataset(sparse.csr_matrix(Xs), label=y, params={"max_bin": 255, "verbose": -1}),
+        num_boost_round=8,
+    )
+    cpu_sp_mse = float(np.mean((cpu_sp.predict(Xs) - y) ** 2))
+    d_sparse = flc.Dataset(
+        sparse.csr_matrix(Xs), label=y, params={"max_bin": 255, "verbose": -1, "device_type": "cuda"}
+    ).construct()
+    bst_sp = flc.train({**base, "cuda_plan": "auto,nonquant_hist_cost:off"}, d_sparse, num_boost_round=8)
+    preds_sp = bst_sp.predict(Xs)
+    assert np.all(np.isfinite(preds_sp))
+    gpu_sp_mse = float(np.mean((preds_sp - y) ** 2))
+    assert gpu_sp_mse <= cpu_sp_mse * 1.05, (gpu_sp_mse, cpu_sp_mse)
+
+    # ResetTrainingData on a fresh compatible dataset must cleanly re-initialize dynamic SMEM state.
+    X_narrow, y_narrow = _make_data("regression", 4000, 12, seed=47)
+    d_narrow = flc.Dataset(
+        X_narrow, label=y_narrow, params={"max_bin": 255, "verbose": -1, "device_type": "cuda"}
+    ).construct()
+    bst_reset = flc.Booster(
+        params={**base, "max_bin": 255, "cuda_precision": "fp32", "cuda_plan": "auto,nonquant_hist_cost:off"},
+        train_set=d_narrow,
+    )
+    for _ in range(4):
+        bst_reset.update()
+    X_next, y_next = _make_data("regression", 4000, 12, seed=53)
+    d_next = flc.Dataset(
+        X_next, label=y_next, reference=d_narrow, params={"max_bin": 255, "verbose": -1, "device_type": "cuda"}
+    ).construct()
+    bst_reset.update(train_set=d_next)
+    assert np.all(np.isfinite(bst_reset.predict(X_next)))

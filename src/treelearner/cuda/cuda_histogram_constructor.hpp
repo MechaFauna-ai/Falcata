@@ -1308,9 +1308,9 @@ class CUDAHistogramConstructor {
     const CUDAHybridPairDescriptor* pair_descs,
     const int num_pairs);
 
-  /*! \brief dynamic shared bytes for a batched construct launch: the fixed-point table's under a fixed-point launch
-   *  (raising the kernel's max-dynamic-shared attribute once), else 0 (static tables) */
-  size_t NqFixedSmem(const void* kernel);
+  /*! \brief dynamic shared bytes for a non-quantized batched construct launch: widest partition's (grad, hess)
+   *  items x elem_bytes, raising the kernel's max-dynamic-shared attribute when > 48 KB */
+  size_t NqBatchedSmem(const void* kernel, size_t elem_bytes);
 
   /*! \brief dynamic shared bytes for quantized dense_wide_hist_96k launches (widest partition's packed bins * 4 B,
    *  raising the kernel's max-dynamic-shared attribute when > 48 KB) */
@@ -1997,10 +1997,10 @@ class CUDAHistogramConstructor {
   void InitDense8BitColPtrs(const Dataset* train_data);
   /*! \brief resolves the non-quantized construct and storage layout after InitNonquantFixed */
   void DecideNonquantHistograms();
-  // dynamic shared bytes of the fixed-point table (the widest partition's items x 8) and the kernels whose
-  // max-dynamic-shared attribute is already raised to it
-  size_t nq_fixed_smem_bytes_ = 0;
-  std::vector<const void*> nq_fixed_smem_set_;
+  // widest partition's bin count and per-instance dynamic shared-memory opt-in records (NqBatchedSmem),
+  // cleared on InitNonquantFixed so context resets never see stale process-wide opt-in entries
+  uint32_t nq_max_partition_bins_ = 0;
+  std::vector<std::pair<const void*, size_t>> nq_smem_set_;
   size_t quant_dense_dyn_smem_bytes_ = 0;
   /*! \brief whether cuda_gradients_hessians_ holds this tree's gradients */
   bool gh_interleave_valid_ = false;

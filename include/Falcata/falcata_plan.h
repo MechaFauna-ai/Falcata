@@ -1211,8 +1211,15 @@ struct FalcataPlan {
    * multiclass training reuses the same histogram slab for each class, so the footprint is per leaf.
    * The thresholds are measured: docs/performance.md section 10v.
    */
-  static double NonquantOrderedCost(double rho, int64_t total_bins, bool fp32_layout) {
-    if (!fp32_layout) {
+  /*! \brief Whether a compute capability uses the sm_80+ fp32 histogram cost penalty. On pre-Ampere GPUs
+   *  (cc_major < 8, e.g. Turing T4 sm_75), shared-memory float atomicAdd is slower than 64-bit integer shared atomics
+   *  even at full occupancy, so fp32 training uses the unpenalized fp64 threshold (measured 1.20x-1.49x faster across
+   *  narrow, wide, and deep 255-bin shapes on T4). */
+  static constexpr bool NonquantOrderedUseFp32CostModel(bool fp32_layout, int cc_major = 8) {
+    return fp32_layout && !(cc_major > 0 && cc_major < 8);
+  }
+  static double NonquantOrderedCost(double rho, int64_t total_bins, bool fp32_layout, int cc_major = 8) {
+    if (!NonquantOrderedUseFp32CostModel(fp32_layout, cc_major)) {
       return rho;
     }
     // Use a shared-memory-sized reference footprint. The construct partitions wide leaf tables,
@@ -1237,8 +1244,8 @@ struct FalcataPlan {
     return static_cast<double>(num_leaves) * (static_cast<double>(total_bins) / num_features) /
            (static_cast<double>(num_data) * levels);
   }
-  static constexpr double NonquantOrderedMaxCost(bool fp32_layout) {
-    return fp32_layout ? 0.025 : 0.08;
+  static constexpr double NonquantOrderedMaxCost(bool fp32_layout, int cc_major = 8) {
+    return NonquantOrderedUseFp32CostModel(fp32_layout, cc_major) ? 0.025 : 0.08;
   }
 
   /*! \brief The process-global plan (mutable form, for the resolve points). */
