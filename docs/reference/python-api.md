@@ -828,6 +828,7 @@ Requires `falcata[plotting]` (`matplotlib` and, for tree graphs, `graphviz`):
 | Symbol | Description |
 | --- | --- |
 | `set_pickle_format(fmt)` / `get_pickle_format()` | Select `"falb"` (default) or `"text"` payload format for `pickle` serialization of `Booster`s. |
+| `get_version_info()` | Return a provenance dict (`version`, `version_source`, `version_file`, `library_path`) for the imported package (`__version__` falls back to `"unknown"` when no version file is available). |
 | `register_logger(logger, info_method_name="info", warning_method_name="warning")` | Route Falcata C++ log messages into a Python logger (such as `logging.getLogger(...)`). |
 | `Sequence` | Abstract base class (`__getitem__`, `__len__`, `batch_size`) for streaming chunked data into `Dataset`. |
 | `FalcataError` *(in `falcata.basic`)* | Base exception raised for native library errors. |
