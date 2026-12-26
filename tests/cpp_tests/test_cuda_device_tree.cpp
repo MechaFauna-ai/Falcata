@@ -18,6 +18,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 #include <map>
 #include <memory>
 #include <random>
@@ -33,6 +34,8 @@
 
 #ifdef USE_CUDA
 
+#include <cuda_runtime.h>
+
 namespace {
 
 using json11_internal_lightgbm::Json;
@@ -41,6 +44,28 @@ using train_harness::Data;
 using train_harness::Dataset;
 using Params = std::map<std::string, std::string>;
 using Match = std::vector<std::string>;  // the capture groups of one line
+
+bool HasCudaDevice() {
+  int count = 0;
+  if (cudaGetDeviceCount(&count) != cudaSuccess || count <= 0) {
+    (void)cudaGetLastError();
+    return false;
+  }
+  return true;
+}
+
+/*! \brief Every test that trains derives from this: without a visible card it is skipped. */
+template <typename Base>
+class NeedsCard : public Base {
+ protected:
+  void SetUp() override {
+    if (!HasCudaDevice()) {
+      GTEST_SKIP() << "no CUDA device is visible";
+    }
+  }
+};
+
+class DeviceTree : public NeedsCard<testing::Test> {};
 
 struct Case {
   Data data;
@@ -380,7 +405,7 @@ std::string CaseGraphName(const testing::TestParamInfo<CaseGraph>& info) {
   return std::string(std::get<0>(info.param)) + "_graph_" + std::get<1>(info.param);
 }
 
-class DeviceTreeComplete : public testing::TestWithParam<CaseGraph> {};
+class DeviceTreeComplete : public NeedsCard<testing::TestWithParam<CaseGraph>> {};
 
 TEST_P(DeviceTreeComplete, GrowsTheHostTree) {
   const std::string name = std::get<0>(GetParam());
@@ -510,7 +535,7 @@ INSTANTIATE_TEST_SUITE_P(
                      testing::Values("off", "on")),
     CaseGraphName);
 
-class DeviceTreeDeepLiveGrid : public testing::TestWithParam<CaseGraph> {};
+class DeviceTreeDeepLiveGrid : public NeedsCard<testing::TestWithParam<CaseGraph>> {};
 
 // device_tree_live_grid:1 (a budget of one block per SM) at depth 11 / 12: the widest searches (256 and 512 pairs, and
 // 1024 at depth 12) run the live fix/subtract and the live bit-change copy, with the host flow's model bytes.
@@ -551,7 +576,7 @@ struct LiveGrid {
   std::set<std::string> expect;
 };
 
-class DeviceTreeLiveGrid : public testing::TestWithParam<std::tuple<LiveGrid, const char*>> {};
+class DeviceTreeLiveGrid : public NeedsCard<testing::TestWithParam<std::tuple<LiveGrid, const char*>>> {};
 
 // cuda_plan key device_tree_live_grid: a level whose worst-case launch (grid_x * pairs blocks) exceeds
 // device_tree_live_grid blocks per SM runs the fix/subtract and the bit-change copy over its live pairs. The diag line
@@ -624,7 +649,7 @@ INSTANTIATE_TEST_SUITE_P(Cases, DeviceTreeLiveGrid,
 // Outside the depth bound the selective device levels grow the tree up to its first binding level (one hand-off line
 // per tree); unsupported configurations use the host flow; the reason line names why and which controller grew the
 // trees, once.
-TEST(DeviceTree, UnsupportedConfigurationsSayWhichFlowRuns) {
+TEST_F(DeviceTree, UnsupportedConfigurationsSayWhichFlowRuns) {
   const std::vector<std::tuple<const char*, const char*, std::string>> cases = {
       // selective trees: the device levels up to the first binding level, then the host's selective loop
       {"binding", "auto,selective_r3_device:off", "selective hand-off"},
@@ -675,7 +700,7 @@ std::pair<std::string, std::string> Train(const Case& c, const std::string& debu
 // FALCATA_DEBUG=vramfree=2 at depth 13: the tree's fixed scratch alone (descriptors, slots, journal, the global
 // select's scratch) exceeds the 2 MiB "free", so not even one searched pair per chunk fits. The host level loop grows
 // the trees, with the complete device tree's model bytes.
-TEST(DeviceTree, ScratchTooLargeFallsBackToTheHostLoop) {
+TEST_F(DeviceTree, ScratchTooLargeFallsBackToTheHostLoop) {
   const Case c = MakeCase("deep13");
   const auto [capped, diag] = Train(c, "diag,vramfree=2");
   EXPECT_EQ(FindAll(diag,
@@ -692,7 +717,7 @@ TEST(DeviceTree, ScratchTooLargeFallsBackToTheHostLoop) {
   EXPECT_EQ(capped, device);
 }
 
-class DeviceTreePairChunks : public testing::TestWithParam<CaseGraph> {};
+class DeviceTreePairChunks : public NeedsCard<testing::TestWithParam<CaseGraph>> {};
 
 // FALCATA_DEBUG=vramfree=2 (6 at depth 13) leaves a few MiB "free": the widest search's per-pair scratch (finder
 // output, bit-change scratch, bynode rows) does not fit half of it, so each wide level's fix/subtract and find run over
@@ -736,7 +761,7 @@ INSTANTIATE_TEST_SUITE_P(Cases, DeviceTreePairChunks,
                          CaseGraphName);
 
 // The L1 / smoothing level find over pair chunks (vramfree=2) gives the unchunked complete tree's model bytes.
-TEST(DeviceTree, PairChunksWithL1MatchUnchunked) {
+TEST_F(DeviceTree, PairChunksWithL1MatchUnchunked) {
   const Case c = MakeCase("fivebin_wide_l1");
   const auto [chunked, diag] = Train(c, "diag,vramfree=2");
   const std::vector<Match> plans = ScratchPlans(diag);
@@ -751,16 +776,21 @@ TEST(DeviceTree, PairChunksWithL1MatchUnchunked) {
   EXPECT_EQ(chunked, whole);
 }
 
-TEST(DeviceTree, RunsWithoutItsOptionalKernels) {
+TEST_F(DeviceTree, RunsWithoutItsOptionalKernels) {
   for (const std::string plan : {"auto,fused_root_hist:off", "auto,pdl_level_chain:off", "auto,skip_empty_tail:off"}) {
     SCOPED_TRACE(plan);
     const Probed data = CompareArms("fivebin", "on", plan);
     EXPECT_EQ(Count(data.diag, "device_tree: complete"), data.rounds);
     EXPECT_EQ(Fallbacks(data.diag), 0);
+    // the arms have to agree on grown trees, not on stumps
+    ASSERT_FALSE(data.counts.empty());
+    for (const int leaves : data.counts) {
+      EXPECT_GT(leaves, 1);
+    }
   }
 }
 
-class DeviceTreeRootOutput : public testing::TestWithParam<CaseGraph> {};
+class DeviceTreeRootOutput : public NeedsCard<testing::TestWithParam<CaseGraph>> {};
 
 TEST_P(DeviceTreeRootOutput, IsKept) {
   const Probed data = CompareArms(std::get<0>(GetParam()), std::get<1>(GetParam()));
@@ -779,7 +809,7 @@ INSTANTIATE_TEST_SUITE_P(Cases, DeviceTreeRootOutput,
 // No searchable feature is unreachable for the CUDA learner: the booster grows the one-leaf tree itself when the
 // Dataset keeps no feature, and otherwise every tree's feature sample keeps at least one. Pin that: one identical
 // one-leaf model under every controller, quantized or not, and no learner report at all.
-TEST(DeviceTree, ADatasetWithoutFeaturesGrowsOneLeafEverywhere) {
+TEST_F(DeviceTree, ADatasetWithoutFeaturesGrowsOneLeafEverywhere) {
   Case c = MakeCase("fivebin");
   std::fill(c.data.x.begin(), c.data.x.end(), 1.0f);  // every feature constant: the Dataset keeps none
   const train_harness::ScopedSwitch debug("FALCATA_DEBUG", "diag");
@@ -814,7 +844,7 @@ TEST(DeviceTree, ADatasetWithoutFeaturesGrowsOneLeafEverywhere) {
 // A depth-only reset to one automatically reduces the native leaf budget to two. Later depth-only resets do not raise
 // it again: this is the documented Config::Set adjustment. Two-leaf trees are complete device trees of depth 1 whatever
 // max_depth says.
-TEST(DeviceTree, ResetWithAnAutomaticLeafBudget) {
+TEST_F(DeviceTree, ResetWithAnAutomaticLeafBudget) {
   for (const char* graph : {"off", "on"}) {
     SCOPED_TRACE(graph);
     const Probed data = CompareArms("reset_auto_budget", graph);
@@ -836,16 +866,28 @@ struct Snapshot {
   std::vector<double> scores;
 };
 
+/*! \brief Positions where two score vectors are not within 1e-12 of each other; not-a-number never is. */
+size_t Differing(const std::vector<double>& a, const std::vector<double>& b) {
+  size_t differing = 0;
+  for (size_t i = 0; i < std::min(a.size(), b.size()); ++i) {
+    differing += !(std::abs(a[i] - b[i]) <= 1e-12);
+  }
+  return differing;
+}
+
+TEST(DeviceTreeScores, ANotANumberCountsAsDiffering) {
+  const double nan = std::numeric_limits<double>::quiet_NaN();
+  EXPECT_EQ(Differing({1.0, 2.0}, {1.0, nan}), 1u);
+  EXPECT_EQ(Differing({nan}, {nan}), 1u);
+  EXPECT_EQ(Differing({1.0, 2.0}, {1.0, 2.0}), 0u);
+}
+
 /*! \brief The model and the training scores, which have to be the scores the host predicts from that model. */
 Snapshot TakeSnapshot(const Booster& booster, const Data& data, bool empty = false) {
   Snapshot out{empty, booster.Model(), booster.TrainScores()};
   const std::vector<double> predicted = booster.Predict(data, C_API_PREDICT_RAW_SCORE);
   EXPECT_EQ(out.scores.size(), predicted.size());
-  size_t differing = 0;
-  for (size_t i = 0; i < std::min(out.scores.size(), predicted.size()); ++i) {
-    differing += std::abs(out.scores[i] - predicted[i]) > 1e-12;
-  }
-  EXPECT_EQ(differing, 0u) << "live training scores differ from the model's predictions";
+  EXPECT_EQ(Differing(out.scores, predicted), 0u) << "live training scores differ from the model's predictions";
   return out;
 }
 
@@ -875,7 +917,7 @@ std::string Reset(const Stage& s) {
   return out.str();
 }
 
-class DeviceTreeEndReadback : public testing::TestWithParam<CaseGraph> {};
+class DeviceTreeEndReadback : public NeedsCard<testing::TestWithParam<CaseGraph>> {};
 
 // publish/consume markers prove byte reuse; exact models and live training scores guard it. The gate is the second
 // parameter of CaseGraph here.
@@ -971,7 +1013,7 @@ INSTANTIATE_TEST_SUITE_P(Cases, DeviceTreeEndReadback,
                                                           ",async_tree_start:off")),
                          ReadbackName);
 
-class DeviceTreeHostCache : public testing::TestWithParam<CaseGraph> {};
+class DeviceTreeHostCache : public NeedsCard<testing::TestWithParam<CaseGraph>> {};
 
 // A real host-grown tree between complete device trees must rebuild all current child caches from its new root.
 // cuda_plan is resolved at learner Init, not at a parameter reset: each arm keeps its controller, and depth 11 at the
@@ -1255,7 +1297,7 @@ Mapped RunFinalMap(const std::string& graph, const std::string& scenario, std::s
   return out;
 }
 
-class DeviceTreeFinalAllMap : public testing::TestWithParam<std::tuple<const char*, FinalMap>> {};
+class DeviceTreeFinalAllMap : public NeedsCard<testing::TestWithParam<std::tuple<const char*, FinalMap>>> {};
 
 // Complete final mapping, including distinct nonzero-ID terminal gaps and fallback histories.
 TEST_P(DeviceTreeFinalAllMap, MapsEveryRow) {
@@ -1352,7 +1394,7 @@ struct MapOnly {
   const char* gate;
 };
 
-class DeviceTreeFinalMapOnly : public testing::TestWithParam<std::tuple<const char*, MapOnly>> {};
+class DeviceTreeFinalMapOnly : public NeedsCard<testing::TestWithParam<std::tuple<const char*, MapOnly>>> {};
 
 // The final map deferred to the receipt: what is deferred, and that the model, the scores and the terminal gaps stay
 // those of the host flow.
@@ -1439,7 +1481,7 @@ INSTANTIATE_TEST_SUITE_P(Cases, DeviceTreeFinalMapOnly,
 
 const char* const kActiveReadback = "device_tree_active_readback: queued=(\\d+) ready=(\\d+) leaves=(\\d+)";
 
-class DeviceTreeActiveReadback : public testing::TestWithParam<CaseGraph> {};
+class DeviceTreeActiveReadback : public NeedsCard<testing::TestWithParam<CaseGraph>> {};
 
 // The active whole-tree readback must preserve the model and the live score bytes. The second parameter of CaseGraph
 // is the setting here.
