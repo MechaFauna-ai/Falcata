@@ -1801,3 +1801,28 @@ def test_ensemble_early_stopping_sees_an_unchanged_loss_as_unchanged(objective):
     first, second = fit(), fit()
     assert [b.num_trees() for b in first] == [(1 + patience) * num_class] * len(first)
     assert [_tree_md5(b) for b in first] == [_tree_md5(b) for b in second]
+
+
+@cuda_only
+@pytest.mark.parametrize("case", ["binary", "multiclass", "rf_breiman"])
+def test_ensemble_weighted_fits_are_identical(case):
+    """Non-integer row weights: init score, class weights and forest leaf sums do not depend on addition order."""
+    X, z = _make_regression_data(n=200_000, f=8)
+    y = (z > 0).astype(np.float32)
+    weight = np.random.default_rng(3).uniform(0.001, 1000.0, len(y)).astype(np.float32)
+    params = {"objective": "binary", "device_type": "cuda", "deterministic": True, "num_leaves": 15, "verbose": -1}
+    params["cuda_plan"] = "auto,nonquant_deterministic:on"
+    if case == "multiclass":
+        y = np.digitize(z, np.quantile(z, [0.5, 0.8])).astype(np.float32)
+        params.update(objective="multiclass", num_class=3)
+    elif case == "rf_breiman":
+        params.update(boosting="rf", rf_breiman_leaves=True, bagging_freq=1, bagging_fraction=0.7)
+
+    def fit():
+        ens = flc.Ensemble(params, members=5, num_boost_round=5)
+        ens.fit(flc.Dataset(X, label=y, weight=weight, params=params), fold_ids=np.arange(len(y)) % 5)
+        return [_tree_md5(b) for b in ens.boosters_]
+
+    first = fit()
+    for _ in range(9):
+        assert fit() == first

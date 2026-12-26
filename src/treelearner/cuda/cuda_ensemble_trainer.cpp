@@ -378,6 +378,11 @@ CUDAEnsembleTrainer::CUDAEnsembleTrainer(const Dataset* train_data, const std::s
     cuda_weights_.Resize(static_cast<size_t>(num_data_));
     CopyFromHostToCUDADevice<label_t>(cuda_weights_.RawData(), host_weights, static_cast<size_t>(num_data_),
                                       __FILE__, __LINE__);
+    // A sum takes each row at most 255 times (the row multiplicity); the power of two keeps it below 2^62.
+    const double max_weight = static_cast<double>(*std::max_element(host_weights, host_weights + num_data_));
+    int exponent = 0;
+    std::frexp(std::max(max_weight, 1.0) * 255.0 * static_cast<double>(num_data_), &exponent);
+    weight_sum_scale_ = std::ldexp(1.0, 62 - exponent);
   }
 
   if (has_fold_masks_) {
@@ -634,7 +639,7 @@ CUDAEnsembleTrainer::CUDAEnsembleTrainer(const Dataset* train_data, const std::s
   CUDASUCCESS_OR_FATAL(cudaHostGetDevicePointer(reinterpret_cast<void**>(&mapped_bag_meta_dev_),
                                                 pinned_bag_meta_, 0));
   cuda_metric_buf_.Resize(members_.size());
-  cuda_loss_block_sums_.Resize(static_cast<size_t>(kMaxConcurrentSlots) * kEnsembleLossBlocks);
+  cuda_loss_block_sums_.Resize(static_cast<size_t>(kMaxConcurrentSlots) * kEnsembleSumBlocks);
   CUDASUCCESS_OR_FATAL(cudaHostAlloc(reinterpret_cast<void**>(&pinned_metric_sums_),
                                      sizeof(double) * members_.size(), cudaHostAllocDefault));
 }
@@ -1179,15 +1184,23 @@ void CUDAEnsembleTrainer::InitMembers(const uint8_t* fold_ids,
     d_class_weights.Resize(static_cast<size_t>(num_stat_slots) * static_cast<size_t>(num_class_));
   }
   const label_t* d_weights_ptr = has_dataset_weights_ ? cuda_weights_.RawDataReadOnly() : nullptr;
+  // Partial sums of one launch at a time: the launches below all run on the default stream.
+  CUDAVector<double> d_block_sums;
+  d_block_sums.Resize(static_cast<size_t>(2 * kEnsembleSumBlocks));
+  CUDAVector<FixedLimb> d_class_sums;
+  if (obj_kind_ == ObjKind::kMulticlass) {
+    d_class_sums.Resize(static_cast<size_t>(2 * num_class_));
+  }
 
   // Build shared masks ONCE per unique fold (plain & base-composed) and for kAll, zero intermediate host syncs!
   if (all_plain_slot >= 0) {
     EnsembleLaunchMemberRowMultStats(
         cuda_labels_.RawDataReadOnly(), d_weights_ptr, nullptr,
-        num_data_, obj_kind_ == ObjKind::kBinary, d_init_stats.RawData() + all_plain_slot, nullptr);
+        num_data_, obj_kind_ == ObjKind::kBinary, d_block_sums.RawData(),
+          d_init_stats.RawData() + all_plain_slot, nullptr);
     if (obj_kind_ == ObjKind::kMulticlass) {
       EnsembleLaunchMulticlassClassWeights(
-          cuda_labels_.RawDataReadOnly(), d_weights_ptr, nullptr, num_data_, num_class_,
+          cuda_labels_.RawDataReadOnly(), d_weights_ptr, nullptr, num_data_, num_class_, weight_sum_scale_, d_class_sums.RawData(),
           d_class_weights.RawData() + static_cast<size_t>(all_plain_slot) * static_cast<size_t>(num_class_), nullptr);
     }
   }
@@ -1198,10 +1211,11 @@ void CUDAEnsembleTrainer::InitMembers(const uint8_t* fold_ids,
         base_all_static_indices_.RawData(), d_compact_meta.RawData() + 2 * all_base_slot, nullptr);
     EnsembleLaunchMemberRowMultStats(
         cuda_labels_.RawDataReadOnly(), d_weights_ptr, cuda_base_row_mult_.RawDataReadOnly(),
-        num_data_, obj_kind_ == ObjKind::kBinary, d_init_stats.RawData() + all_base_slot, nullptr);
+        num_data_, obj_kind_ == ObjKind::kBinary, d_block_sums.RawData(),
+          d_init_stats.RawData() + all_base_slot, nullptr);
     if (obj_kind_ == ObjKind::kMulticlass) {
       EnsembleLaunchMulticlassClassWeights(
-          cuda_labels_.RawDataReadOnly(), d_weights_ptr, cuda_base_row_mult_.RawDataReadOnly(), num_data_, num_class_,
+          cuda_labels_.RawDataReadOnly(), d_weights_ptr, cuda_base_row_mult_.RawDataReadOnly(), num_data_, num_class_, weight_sum_scale_, d_class_sums.RawData(),
           d_class_weights.RawData() + static_cast<size_t>(all_base_slot) * static_cast<size_t>(num_class_), nullptr);
     }
   }
@@ -1217,10 +1231,11 @@ void CUDAEnsembleTrainer::InitMembers(const uint8_t* fold_ids,
           fold_static_indices_[fid].RawData(), d_compact_meta.RawData() + 2 * s_id, nullptr);
       EnsembleLaunchMemberRowMultStats(
           cuda_labels_.RawDataReadOnly(), d_weights_ptr, fold_row_mult_[fid].RawDataReadOnly(),
-          num_data_, obj_kind_ == ObjKind::kBinary, d_init_stats.RawData() + s_id, nullptr);
+          num_data_, obj_kind_ == ObjKind::kBinary, d_block_sums.RawData(),
+          d_init_stats.RawData() + s_id, nullptr);
       if (obj_kind_ == ObjKind::kMulticlass) {
         EnsembleLaunchMulticlassClassWeights(
-            cuda_labels_.RawDataReadOnly(), d_weights_ptr, fold_row_mult_[fid].RawDataReadOnly(), num_data_, num_class_,
+            cuda_labels_.RawDataReadOnly(), d_weights_ptr, fold_row_mult_[fid].RawDataReadOnly(), num_data_, num_class_, weight_sum_scale_, d_class_sums.RawData(),
             d_class_weights.RawData() + static_cast<size_t>(s_id) * static_cast<size_t>(num_class_), nullptr);
       }
     }
@@ -1240,11 +1255,12 @@ void CUDAEnsembleTrainer::InitMembers(const uint8_t* fold_ids,
           fold_base_static_indices_[fid].RawData(), d_compact_meta.RawData() + 2 * s_id, nullptr);
       EnsembleLaunchMemberRowMultStats(
           cuda_labels_.RawDataReadOnly(), d_weights_ptr, fold_base_row_mult_[fid].RawDataReadOnly(),
-          num_data_, obj_kind_ == ObjKind::kBinary, d_init_stats.RawData() + s_id, nullptr);
+          num_data_, obj_kind_ == ObjKind::kBinary, d_block_sums.RawData(),
+          d_init_stats.RawData() + s_id, nullptr);
       if (obj_kind_ == ObjKind::kMulticlass) {
         EnsembleLaunchMulticlassClassWeights(
             cuda_labels_.RawDataReadOnly(), d_weights_ptr, fold_base_row_mult_[fid].RawDataReadOnly(),
-            num_data_, num_class_,
+            num_data_, num_class_, weight_sum_scale_, d_class_sums.RawData(),
             d_class_weights.RawData() + static_cast<size_t>(s_id) * static_cast<size_t>(num_class_), nullptr);
       }
     }
@@ -1397,10 +1413,11 @@ void CUDAEnsembleTrainer::InitMembers(const uint8_t* fold_ids,
           m.static_indices.RawData(), d_compact_meta.RawData() + 2 * s_id, nullptr);
       EnsembleLaunchMemberRowMultStats(
           cuda_labels_.RawDataReadOnly(), d_weights_ptr, m.row_mult_ptr,
-          num_data_, obj_kind_ == ObjKind::kBinary, d_init_stats.RawData() + s_id, nullptr);
+          num_data_, obj_kind_ == ObjKind::kBinary, d_block_sums.RawData(),
+          d_init_stats.RawData() + s_id, nullptr);
       if (obj_kind_ == ObjKind::kMulticlass) {
         EnsembleLaunchMulticlassClassWeights(
-            cuda_labels_.RawDataReadOnly(), d_weights_ptr, m.row_mult_ptr, num_data_, num_class_,
+            cuda_labels_.RawDataReadOnly(), d_weights_ptr, m.row_mult_ptr, num_data_, num_class_, weight_sum_scale_, d_class_sums.RawData(),
             d_class_weights.RawData() + static_cast<size_t>(s_id) * static_cast<size_t>(num_class_), nullptr);
       }
     }
@@ -2245,7 +2262,8 @@ EnsembleTrainResult CUDAEnsembleTrainer::Train(const int num_iterations,
     for (int w = 0; w < S; ++w) {
       slots_[w]->EnsureLeafArenaCapacity(max_leaves_all);
       if (any_rf_breiman) {
-        const size_t need_rf_buf = std::max<size_t>(3, 2 * max_leaves_all);
+        // Four fixed-point limbs a leaf, and for a constant tree its value behind those of one leaf.
+        const size_t need_rf_buf = std::max<size_t>(5, 4 * max_leaves_all);
         if (slot_rf_leaf_buf_[w].Size() < need_rf_buf) {
           slot_rf_leaf_buf_[w].Resize(need_rf_buf);
         }
@@ -2438,8 +2456,9 @@ EnsembleTrainResult CUDAEnsembleTrainer::Train(const int num_iterations,
           EnsembleLaunchBreimanBinaryRFLeaves(
               leaf_map, rf_bag_idx, rf_bag_cnt, cuda_labels_.RawDataReadOnly(), d_w, rf_rm,
               breiman_prior, m.config.rf_leaf_smoothing, static_cast<double>(m.config.sigmoid),
-              m.label_w_neg, m.label_w_pos, cuda_tree->num_leaves(),
-              slot_rf_leaf_buf_[w].RawData(), cuda_tree->cuda_leaf_value_ref(), exec_stream);
+              m.label_w_neg, m.label_w_pos, cuda_tree->num_leaves(), weight_sum_scale_,
+              reinterpret_cast<FixedLimb*>(slot_rf_leaf_buf_[w].RawData()),
+              cuda_tree->cuda_leaf_value_ref(), exec_stream);
           cuda_tree->SyncLeafValuesToHostOnStream(exec_stream);
         } else if (std::fabs(m.init_score) > kEpsilon) {
           cuda_tree->AddBiasOnStream(m.init_score, exec_stream);
@@ -2531,10 +2550,11 @@ EnsembleTrainResult CUDAEnsembleTrainer::Train(const int num_iterations,
             EnsembleLaunchBreimanBinaryRFLeaves(
                 nullptr, rf_bag_idx, rf_bag_cnt, cuda_labels_.RawDataReadOnly(), d_w, rf_rm,
                 breiman_prior, m.config.rf_leaf_smoothing, static_cast<double>(m.config.sigmoid),
-                m.label_w_neg, m.label_w_pos, 1,
-                slot_rf_leaf_buf_[w].RawData(), slot_rf_leaf_buf_[w].RawData() + 2, exec_stream);
+                m.label_w_neg, m.label_w_pos, 1, weight_sum_scale_,
+                reinterpret_cast<FixedLimb*>(slot_rf_leaf_buf_[w].RawData()),
+                slot_rf_leaf_buf_[w].RawData() + 4, exec_stream);
             CUDASUCCESS_OR_FATAL(cudaMemcpyAsync(
-                &const_val, slot_rf_leaf_buf_[w].RawDataReadOnly() + 2, sizeof(double),
+                &const_val, slot_rf_leaf_buf_[w].RawDataReadOnly() + 4, sizeof(double),
                 cudaMemcpyDeviceToHost, exec_stream));
             SynchronizeCUDAStream(exec_stream, __FILE__, __LINE__);
           } else {
