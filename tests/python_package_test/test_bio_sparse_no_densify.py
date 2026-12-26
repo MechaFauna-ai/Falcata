@@ -1,6 +1,8 @@
 # coding: utf-8
 """Tests for Feature 6: Sparse input without densifying (CSR/CSC/sparray/AnnData, CPU & CUDA)."""
 
+import os
+
 import numpy as np
 import pytest
 from scipy import sparse
@@ -15,18 +17,7 @@ except ImportError:
     HAS_ANNDATA = False
 
 
-def _has_cuda() -> bool:
-    try:
-        X = sparse.random(64, 8, density=0.1, format="csr", random_state=0, dtype=np.float32)
-        y = np.linspace(0.0, 1.0, 64, dtype=np.float32)
-        d = flc.Dataset(X, label=y, params={"device_type": "cuda"})
-        flc.train({"objective": "regression", "device_type": "cuda", "verbose": -1}, d, num_boost_round=1)
-        return True
-    except Exception:
-        return False
-
-
-HAS_CUDA = _has_cuda()
+HAS_CUDA = os.environ.get("TASK") == "cuda"
 DEVICES = ["cpu", "cuda"] if HAS_CUDA else ["cpu"]
 
 
