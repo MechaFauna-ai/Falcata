@@ -181,12 +181,13 @@ def correctness_cells() -> List[Cell]:
     diverse("standard", "balanced_pruned")
     diverse("standard", "rare", tag="tomek_skipped", tomek_max_pairs=1)
     diverse("standard", "balanced", tag="time_limit", time_limit=3600)
-    # A limit that is reached: only that the fit returns and predicts is recorded.
-    cells.append(Cell("time-limit-reached", "balanced", {"time_limit": 1}, kind="time_limit_check"))
+    # Limits that are reached: only how the fit ends is recorded.
+    cells.append(Cell("time-limit-reached", "balanced", {}, kind="time_limit_check"))
 
     # The rare set has a categorical with more bins than CUDA takes with quantized gradients.
     for policy in ("none", "subsample", "bootstrap", "rus", "ros", "weighted"):
-        kw = {"policy": policy, "params": {"use_quantized_grad": False}}
+        # quant_mode too: deterministic=True on CUDA otherwise turns quantized gradients on again.
+        kw = {"policy": policy, "params": {"use_quantized_grad": False, "quant_mode": "none"}}
         cells.append(Cell(f"ensemble-{policy}", "rare", kw, kind="ensemble"))
     for policy in ("none", "rus"):
         cells.append(Cell(f"ensemble-sparse-{policy}", "sparse_binary", {"policy": policy}, kind="ensemble"))

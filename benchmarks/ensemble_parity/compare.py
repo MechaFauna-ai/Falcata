@@ -25,7 +25,7 @@ import numpy as np
 
 EXACT_ARRAYS = ("fold_ids", "oof")
 # Fields that are numbers computed from blended values; everything else is a decision.
-NUMERIC_FIELDS = ("losses", "l2_oof_metric", "intercept", "threshold")
+NUMERIC_FIELDS = ("losses", "l2_oof_metric", "blend_loss", "intercept", "threshold")
 IGNORED_FIELDS = ("seconds", "traceback")
 # Files of a run that are not the record of a fit.
 NOT_CELLS = ("speed", "record")

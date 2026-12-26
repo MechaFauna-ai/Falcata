@@ -71,6 +71,7 @@ def put_selection(prefix: str, ens: Any, X: Any, arrays: Dict[str, np.ndarray], 
     arrays[f"{prefix}weights"] = np.asarray(res.weights, dtype=np.float64)
     arrays[f"{prefix}pred_raw"] = np.asarray(ens.predict(X, raw_score=True), dtype=np.float64)
     arrays[f"{prefix}pred"] = np.asarray(ens.predict(X), dtype=np.float64)
+    meta[f"{prefix}blend_loss"] = float(res.oof_metric)
     meta[f"{prefix}intercept"] = np.asarray(res.intercept, dtype=np.float64).tolist()
     meta[f"{prefix}selected"] = np.flatnonzero(np.asarray(res.weights).reshape(len(ens.specs_), -1).any(1)).tolist()
     meta[f"{prefix}threshold"] = getattr(ens, "optimal_threshold_", None)
@@ -149,15 +150,29 @@ def run_ensemble(cell: C.Cell, data: C.Data, device: str, setting: str, arrays: 
 
 
 def run_time_limit_check(cell: C.Cell, data: C.Data, device: str, setting: str, arrays: dict, meta: dict) -> None:
-    """Fit under a limit that is reached; the numbers depend on the clock and are not recorded."""
-    ens = flc.DiverseEnsemble(
-        task=data.task,
-        device_type=device,
-        base_params=device_params(device, setting),
-        preset="standard",
-        **{**C.REDUCED, **cell.kwargs},
-    )
-    ens.fit(data.X, data.y)
+    """Fit under limits that are reached; the numbers depend on the clock and are not recorded."""
+
+    def fit(time_limit: "float | None") -> Any:
+        ens = flc.DiverseEnsemble(
+            task=data.task,
+            device_type=device,
+            base_params=device_params(device, setting),
+            preset="standard",
+            time_limit=time_limit,
+            **C.REDUCED,
+        )
+        return ens.fit(data.X, data.y)
+
+    # One second is over before any family has all its folds: a clear error.
+    try:
+        fit(1)
+        meta["one_second"] = "returned"
+    except flc.basic.FalcataError as exc:
+        meta["one_second"] = str(exc)
+    # Half of what the same fit takes on this machine now: it returns what it finished.
+    t0 = time.perf_counter()
+    fit(None)
+    ens = fit((time.perf_counter() - t0) / 2)
     meta["time_limit_reached"] = bool(ens.time_limit_reached_)
     meta["predicts"] = bool(np.isfinite(ens.predict(data.X)).all())
 
