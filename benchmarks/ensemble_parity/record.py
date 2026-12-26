@@ -15,6 +15,7 @@ is recorded for the base and before Python is switched over.
 import argparse
 import hashlib
 import json
+import resource
 import subprocess
 import sys
 import time
@@ -49,6 +50,9 @@ FLAGS = (
     "datetime_cols_parsed_",
 )
 EXACT_THREADS = 4
+# Address space of one fit on the processor. A fit that needs more ends with an
+# error in its own record and is not comparable there; the card covers it.
+CPU_ADDRESS_LIMIT = 38 * 1024**3
 
 
 def device_params(device: str, setting: str) -> Dict[str, Any]:
@@ -215,7 +219,13 @@ def correctness(args: argparse.Namespace) -> None:
             continue
         command = [sys.executable, __file__, "--out", str(args.out), "--device", args.device]
         done = subprocess.run([*command, "--setting", args.setting, "--cell", cell.name], check=False)
-        if done.returncode:
+        if done.returncode and args.device == "cpu":
+            # Out of address space can abort the process before it writes its record.
+            meta = {"cell": cell.name, "data": cell.data, "error": f"the process ended with {done.returncode}"}
+            np.savez_compressed(args.out / f"{cell.name}.npz")
+            (args.out / f"{cell.name}.json").write_text(json.dumps(meta, indent=1))
+            print(f"{cell.name}: {meta['error']}", flush=True)
+        elif done.returncode:
             sys.exit(f"{cell.name}: its process ended with {done.returncode}")
 
 
@@ -308,6 +318,8 @@ def main() -> None:
     args.out.mkdir(parents=True, exist_ok=True)
     if args.cell:
         cell = next(c for c in C.correctness_cells() if c.name == args.cell)
+        if args.device == "cpu":
+            resource.setrlimit(resource.RLIMIT_AS, (CPU_ADDRESS_LIMIT, CPU_ADDRESS_LIMIT))
         record_cell(args.out, cell, args.device, args.setting)
     elif args.speed:
         speed(args.out, args.device, args.sizes)
