@@ -7167,6 +7167,48 @@ FALCATA_C_EXPORT int FLC_IsolationForestFit(const float* data_row_major,
                                             IsolationForestHandle* out_handle);
 
 /*!
+ * \brief Fit a native CPU/CUDA IsolationForest with per-tree feature subsampling (``max_features``)
+ *        and optional with-replacement bootstrap sampling (``bootstrap``).
+ *
+ * When ``max_features <= 0`` (or ``>= ncol``) and ``bootstrap == 0``, produces bit-identical trees
+ * to ``FLC_IsolationForestFit``.
+ *
+ * \param data_row_major       Row-major float32 feature matrix of shape [nrow, ncol]
+ * \param nrow                 Number of training rows (>= 2)
+ * \param ncol                 Number of features (>= 1)
+ * \param num_trees            Number of isolation trees (>= 1)
+ * \param max_samples          Subsample size psi per tree (<= 0 defaults to 256)
+ * \param max_depth            Maximum tree depth (<= 0 defaults to ceil(log2(min(nrow, max_samples))), max 30)
+ * \param min_samples_leaf     Minimum number of samples per leaf (>= 1)
+ * \param split_axis           0 = axis-aligned, 1 = sparse-oblique
+ * \param oblique_num_features Number of features per oblique projection (<= 0 auto, max 8)
+ * \param max_features         Candidate features sampled without replacement per tree (<= 0 or >= ncol = all)
+ * \param bootstrap            0 = without-replacement Floyd sampling, 1 = with-replacement bootstrap sampling
+ * \param use_cuda             Non-zero to fit on CUDA GPU, 0 for CPU OpenMP
+ * \param gpu_device_id        CUDA device ordinal (>= 0)
+ * \param seed                 64-bit Philox4x32-10 random seed
+ * \param num_threads          CPU OpenMP threads (<= 0 uses default)
+ * \param[out] out_handle      Output handle; free with ``FLC_IsolationForestFree``
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_IsolationForestFitEx(const float* data_row_major,
+                                              int64_t nrow,
+                                              int32_t ncol,
+                                              int32_t num_trees,
+                                              int32_t max_samples,
+                                              int32_t max_depth,
+                                              int32_t min_samples_leaf,
+                                              int32_t split_axis,
+                                              int32_t oblique_num_features,
+                                              int32_t max_features,
+                                              int32_t bootstrap,
+                                              int32_t use_cuda,
+                                              int32_t gpu_device_id,
+                                              uint64_t seed,
+                                              int32_t num_threads,
+                                              IsolationForestHandle* out_handle);
+
+/*!
  * \brief Score rows with a fitted IsolationForestHandle, writing anomaly scores in (0, 1]
  *        (higher = more anomalous, matching Liu et al. 2008 / YDF IsolationForest).
  *

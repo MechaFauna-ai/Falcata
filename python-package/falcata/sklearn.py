@@ -46,6 +46,7 @@ from .compat import (
     _FalcataCpuCount,
     _FalcataLabelEncoder,
     _FalcataModelBase,
+    _FalcataOutlierBase,
     _FalcataRegressorBase,
     _FalcataValidateData,
     _is_arrow_dataframe,
@@ -2273,3 +2274,119 @@ class FalcataRanker(FalcataModel):
     fit.__doc__ = f"""{_before_feature_name}eval_at : list or tuple of int, optional (default=(1, 2, 3, 4, 5))
         The evaluation positions of the specified metric.
     {_feature_name}{_after_feature_name}"""
+
+
+class FalcataIsolationForest(_FalcataOutlierBase, _FalcataModelBase):
+    """Scikit-learn-compliant GPU/CPU Isolation Forest (drop-in for ``sklearn.ensemble.IsolationForest``).
+
+    Wraps Falcata's native C++/CUDA ``IsolationForest`` while strictly adhering to scikit-learn's
+    estimator contract (no parameter mutation or validation in ``__init__``, full ``validate_data``,
+    ``clone``, ``Pipeline``, ``GridSearchCV``, and ``check_estimator`` compliance).
+    """
+
+    def __init__(
+        self,
+        *,
+        n_estimators: int = 100,
+        max_samples: Union[str, int, float] = "auto",
+        contamination: Union[str, float] = "auto",
+        max_features: Union[int, float] = 1.0,
+        bootstrap: bool = False,
+        n_jobs: Optional[int] = None,
+        random_state: Any = None,
+        verbose: int = 0,
+        warm_start: bool = False,
+        max_depth: Optional[int] = None,
+        min_samples_leaf: int = 1,
+        split_axis: str = "axis_aligned",
+        oblique_num_features: Optional[int] = None,
+        device_type: str = "cpu",
+        gpu_device_id: int = 0,
+    ) -> None:
+        self.n_estimators = n_estimators
+        self.max_samples = max_samples
+        self.contamination = contamination
+        self.max_features = max_features
+        self.bootstrap = bootstrap
+        self.n_jobs = n_jobs
+        self.random_state = random_state
+        self.verbose = verbose
+        self.warm_start = warm_start
+        self.max_depth = max_depth
+        self.min_samples_leaf = min_samples_leaf
+        self.split_axis = split_axis
+        self.oblique_num_features = oblique_num_features
+        self.device_type = device_type
+        self.gpu_device_id = gpu_device_id
+
+    def __sklearn_tags__(self) -> Any:
+        tags = super().__sklearn_tags__()
+        tags.input_tags.sparse = True
+        tags.input_tags.allow_nan = True
+        return tags
+
+    def __sklearn_is_fitted__(self) -> bool:
+        return hasattr(self, "_impl_") and self._impl_.__sklearn_is_fitted__()
+
+    def fit(self, X: Any, y: Any = None, sample_weight: Any = None) -> "FalcataIsolationForest":
+        del y
+        X_val = _FalcataValidateData(
+            self,
+            X,
+            accept_sparse=True,
+            ensure_all_finite="allow-nan",
+            ensure_min_samples=2,
+            dtype="numeric",
+            reset=True,
+        )
+        if sample_weight is not None:
+            _FalcataCheckSampleWeight(sample_weight, X_val)
+        from .isolation import IsolationForest as _NativeIsolationForest  # noqa: PLC0415
+
+        impl = _NativeIsolationForest(
+            n_estimators=self.n_estimators,
+            max_samples=self.max_samples,
+            max_depth=self.max_depth,
+            min_samples_leaf=self.min_samples_leaf,
+            split_axis=self.split_axis,
+            oblique_num_features=self.oblique_num_features,
+            contamination=self.contamination,
+            max_features=self.max_features,
+            bootstrap=self.bootstrap,
+            device_type=self.device_type,
+            gpu_device_id=self.gpu_device_id,
+            n_jobs=self.n_jobs,
+            random_state=self.random_state,
+            verbose=self.verbose,
+            warm_start=self.warm_start,
+        )
+        impl.fit(X_val)
+        self._impl_ = impl
+        self.offset_ = impl.offset_
+        self.max_samples_ = impl.max_samples_
+        return self
+
+    def _validate_score_input(self, X: Any) -> Any:
+        if not self.__sklearn_is_fitted__():
+            raise FalcataNotFittedError("This FalcataIsolationForest instance is not fitted yet.")
+        return _FalcataValidateData(
+            self,
+            X,
+            accept_sparse=True,
+            ensure_all_finite="allow-nan",
+            ensure_min_samples=0,
+            dtype="numeric",
+            reset=False,
+        )
+
+    def score_samples(self, X: Any) -> np.ndarray:
+        X_val = self._validate_score_input(X)
+        return self._impl_.score_samples(X_val)
+
+    def decision_function(self, X: Any) -> np.ndarray:
+        X_val = self._validate_score_input(X)
+        return self._impl_.decision_function(X_val)
+
+    def predict(self, X: Any) -> np.ndarray:
+        X_val = self._validate_score_input(X)
+        return self._impl_.predict(X_val)

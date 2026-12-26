@@ -113,6 +113,7 @@ _LAZY_ATTRS = {
     "FalcataRegressor": ("sklearn", "FalcataRegressor"),
     "FalcataClassifier": ("sklearn", "FalcataClassifier"),
     "FalcataRanker": ("sklearn", "FalcataRanker"),
+    "FalcataIsolationForest": ("sklearn", "FalcataIsolationForest"),
     "LGBMModel": ("sklearn", "FalcataModel"),
     "LGBMRegressor": ("sklearn", "FalcataRegressor"),
     "LGBMClassifier": ("sklearn", "FalcataClassifier"),
@@ -129,7 +130,7 @@ _LAZY_SUBMODULES = frozenset({"sklearn", "dask"})
 if _TYPE_CHECKING:
     # let type checkers see the real classes
     from .dask import DaskFalcataClassifier, DaskFalcataRanker, DaskFalcataRegressor
-    from .sklearn import FalcataClassifier, FalcataModel, FalcataRanker, FalcataRegressor
+    from .sklearn import FalcataClassifier, FalcataIsolationForest, FalcataModel, FalcataRanker, FalcataRegressor
 
     LGBMModel = FalcataModel
     LGBMRegressor = FalcataRegressor
@@ -282,6 +283,7 @@ __all__ = [
     "FalcataClassifier",
     "LGBMClassifier",
     "FalcataRanker",
+    "FalcataIsolationForest",
     "LGBMRanker",
     "DaskFalcataRegressor",
     "DaskLGBMRegressor",

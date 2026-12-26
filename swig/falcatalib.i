@@ -70,6 +70,7 @@
 %ignore FLC_FitNonNegativeLogistic;
 %ignore FLC_FitCaruanaGreedy;
 %ignore FLC_IsolationForestSaveToFile;
+%ignore FLC_IsolationForestFitEx;
 %ignore FLC_IsolationForestSaveToBuffer;
 %ignore FLC_IsolationForestLoadFromFile;
 %ignore FLC_IsolationForestLoadFromBuffer;

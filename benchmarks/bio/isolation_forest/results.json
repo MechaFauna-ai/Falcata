@@ -1,0 +1,95 @@
+{
+    "feature": "11_isolation_forest",
+    "hardware": {
+        "cpu_model": "Intel(R) Core(TM) Ultra 9 285K",
+        "cpu_cores": 24,
+        "gpu": "NVIDIA GeForce RTX 5090, 32607 MiB",
+        "falcata_version": "1.5.0",
+        "sklearn_version": "1.9.1",
+        "numpy_version": "2.5.5"
+    },
+    "parity": {
+        "n_seeds": 10,
+        "datasets": [
+            {
+                "dataset": "breastw_like",
+                "shape": [
+                    396,
+                    30
+                ],
+                "outlier_frac": 0.0985,
+                "sklearn_auroc_mean": 0.9332,
+                "sklearn_auroc_std": 0.0032,
+                "falcata_cpu_auroc_mean": 0.9318,
+                "falcata_cuda_auroc_mean": 0.9318,
+                "spearman_vs_sklearn_mean": 0.983,
+                "sklearn_seed_to_seed_spearman": 0.9854
+            },
+            {
+                "dataset": "digits_outlier",
+                "shape": [
+                    1703,
+                    64
+                ],
+                "outlier_frac": 0.047,
+                "sklearn_auroc_mean": 0.3538,
+                "sklearn_auroc_std": 0.0129,
+                "falcata_cpu_auroc_mean": 0.355,
+                "falcata_cuda_auroc_mean": 0.355,
+                "spearman_vs_sklearn_mean": 0.9526,
+                "sklearn_seed_to_seed_spearman": 0.9545
+            },
+            {
+                "dataset": "wine_outlier",
+                "shape": [
+                    142,
+                    13
+                ],
+                "outlier_frac": 0.0845,
+                "sklearn_auroc_mean": 0.8766,
+                "sklearn_auroc_std": 0.0129,
+                "falcata_cpu_auroc_mean": 0.8838,
+                "falcata_cuda_auroc_mean": 0.8838,
+                "spearman_vs_sklearn_mean": 0.9744,
+                "sklearn_seed_to_seed_spearman": 0.972
+            },
+            {
+                "dataset": "gatk_variant_annotations_10k",
+                "shape": [
+                    10000,
+                    8
+                ],
+                "outlier_frac": 0.03,
+                "sklearn_auroc_mean": 0.999,
+                "sklearn_auroc_std": 0.0002,
+                "falcata_cpu_auroc_mean": 0.9989,
+                "falcata_cuda_auroc_mean": 0.9989,
+                "spearman_vs_sklearn_mean": 0.9785,
+                "sklearn_seed_to_seed_spearman": 0.9786
+            }
+        ]
+    },
+    "throughput": {
+        "n_train": 1000000,
+        "n_features": 8,
+        "n_estimators": 300,
+        "max_samples": 256,
+        "fit_1m_sec": {
+            "falcata_cuda": 0.0026,
+            "falcata_cpu": 0.002,
+            "sklearn_cpu_24t": 1.6479,
+            "speedup_cuda_vs_sklearn": 643.3
+        },
+        "score_100m": {
+            "falcata_cuda_actual_100m_sec": 1.192,
+            "falcata_cuda_rows_per_sec": 83864325.6,
+            "falcata_cpu_actual_10m_sec": 15.101,
+            "falcata_cpu_est_100m_sec": 151.01,
+            "falcata_cpu_rows_per_sec": 662200.2,
+            "sklearn_cpu_actual_1m_sec": 13.556,
+            "sklearn_cpu_est_100m_sec": 1355.6,
+            "sklearn_cpu_rows_per_sec": 73769.6,
+            "speedup_cuda_vs_sklearn": 1136.8
+        }
+    }
+}

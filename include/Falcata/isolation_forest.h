@@ -94,6 +94,23 @@ void FitIsolationForest(const float* data_row_major,
                         int32_t num_threads,
                         std::unique_ptr<IsolationForestModel>* out_model);
 
+void FitIsolationForestEx(const float* data_row_major,
+                          int64_t nrow,
+                          int32_t ncol,
+                          int32_t num_trees,
+                          int32_t max_samples,
+                          int32_t max_depth,
+                          int32_t min_samples_leaf,
+                          int32_t split_axis,
+                          int32_t oblique_num_features,
+                          int32_t max_features,
+                          int32_t bootstrap,
+                          int32_t use_cuda,
+                          int32_t gpu_device_id,
+                          uint64_t seed,
+                          int32_t num_threads,
+                          std::unique_ptr<IsolationForestModel>* out_model);
+
 void ScoreIsolationForest(const IsolationForestModel& model,
                           const float* data_row_major,
                           int64_t nrow,
@@ -149,6 +166,8 @@ void LoadIsolationForestFromFile(const char* filename,
 void FitIsolationForestCUDA(const float* data_row_major,
                             int64_t nrow,
                             const int32_t* sample_rows,
+                            const int32_t* tree_features,
+                            int32_t eff_max_features,
                             IsolationForestModel* model);
 
 void SyncIsolationForestToHostCUDA(const IsolationForestModel& model);

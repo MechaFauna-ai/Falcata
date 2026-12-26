@@ -28,6 +28,7 @@ IsolationForestModel::~IsolationForestModel() = default;
 namespace {
 
 constexpr uint32_t kIFDomainRowSample = 0x49534F53u;
+constexpr uint32_t kIFDomainFeatSample = 0x49534F43u;
 constexpr uint32_t kIFDomainSplit = 0x49534F46u;
 constexpr uint32_t kIFDomainNormal = 0x49534F4Eu;
 constexpr int32_t kIFMaxAxisRandomTries = 64;
@@ -132,6 +133,7 @@ inline int32_t SparseFYGet(const int32_t* sw_pos, const int32_t* sw_val, int32_t
 void SampleAllTreesRows(int64_t nrow,
                         int32_t num_trees,
                         int32_t psi,
+                        bool bootstrap,
                         uint64_t seed,
                         int num_threads,
                         std::vector<int32_t>* out_rows) {
@@ -146,7 +148,14 @@ void SampleAllTreesRows(int64_t nrow,
   for (int32_t t = 0; t < num_trees; ++t) {
     OMP_LOOP_EX_BEGIN();
     int32_t* dst = out_rows->data() + static_cast<size_t>(t) * static_cast<size_t>(psi);
-    if (psi >= nrow) {
+    if (bootstrap) {
+      uint32_t draw_step = 0u;
+      const uint32_t lim = static_cast<uint32_t>(nrow);
+      for (int32_t k = 0; k < psi; ++k) {
+        dst[k] = static_cast<int32_t>(
+            IFPhiloxBounded(key_lo, key_hi, static_cast<uint32_t>(t), &draw_step, 0u, kIFDomainRowSample, lim));
+      }
+    } else if (psi >= nrow) {
       for (int32_t i = 0; i < psi; ++i) {
         dst[i] = i;
       }
@@ -164,6 +173,46 @@ void SampleAllTreesRows(int64_t nrow,
         chosen.insert(cand);
         dst[k] = cand;
       }
+    }
+    OMP_LOOP_EX_END();
+  }
+  OMP_THROW_EX();
+}
+
+void SampleAllTreesFeatures(int32_t ncol,
+                            int32_t num_trees,
+                            int32_t eff_max_features,
+                            uint64_t seed,
+                            int num_threads,
+                            std::vector<int32_t>* out_feats) {
+  if (eff_max_features >= ncol) {
+    out_feats->clear();
+    return;
+  }
+  const size_t total =
+      CheckedMulSize(static_cast<size_t>(num_trees), static_cast<size_t>(eff_max_features), "tree_features");
+  out_feats->resize(total);
+  const uint32_t key_lo = static_cast<uint32_t>(seed & 0xFFFFFFFFULL);
+  const uint32_t key_hi = static_cast<uint32_t>(seed >> 32);
+
+  [[maybe_unused]] const int nthreads = EffectiveIFThreads(num_threads);
+  OMP_INIT_EX();
+  #pragma omp parallel for num_threads(nthreads) schedule(static)
+  for (int32_t t = 0; t < num_trees; ++t) {
+    OMP_LOOP_EX_BEGIN();
+    int32_t* dst = out_feats->data() + static_cast<size_t>(t) * static_cast<size_t>(eff_max_features);
+    std::unordered_set<int32_t> chosen;
+    chosen.reserve(static_cast<size_t>(eff_max_features) * 2u);
+    uint32_t draw_step = 0u;
+    const int32_t base_offset = ncol - eff_max_features;
+    for (int32_t k = 0; k < eff_max_features; ++k) {
+      const uint32_t lim = static_cast<uint32_t>(base_offset + k + 1);
+      const int32_t j = static_cast<int32_t>(
+          IFPhiloxBounded(key_lo, key_hi, static_cast<uint32_t>(t), &draw_step, 0u, kIFDomainFeatSample, lim));
+      const int32_t upper = base_offset + k;
+      const int32_t cand = (chosen.find(j) == chosen.end()) ? j : upper;
+      chosen.insert(cand);
+      dst[k] = cand;
     }
     OMP_LOOP_EX_END();
   }
@@ -280,6 +329,8 @@ bool TryAxisFeatureCPU(const float* data,
 void FitSingleTreeCPU(const float* data,
                       int32_t ncol,
                       const int32_t* tree_sample_rows,
+                      const int32_t* tree_feat_subset,
+                      int32_t eff_max_features,
                       int32_t tree_id,
                       IsolationForestModel* model) {
   const int32_t psi = model->effective_samples;
@@ -288,6 +339,10 @@ void FitSingleTreeCPU(const float* data,
   const int32_t stride = model->stride_nodes;
   const int32_t split_axis = model->split_axis;
   const int32_t k_obl = model->oblique_num_features;
+  const int32_t n_cand = (tree_feat_subset != nullptr) ? eff_max_features : ncol;
+  auto map_feat = [&](int32_t slot) -> int32_t {
+    return (tree_feat_subset != nullptr) ? tree_feat_subset[slot] : slot;
+  };
   const uint32_t key_lo = static_cast<uint32_t>(model->seed & 0xFFFFFFFFULL);
   const uint32_t key_hi = static_cast<uint32_t>(model->seed >> 32);
   const uint32_t u_tree = static_cast<uint32_t>(tree_id);
@@ -322,9 +377,9 @@ void FitSingleTreeCPU(const float* data,
     int32_t left_cnt = 0;
 
     if (split_axis == kIsolationSplitAxisAligned) {
-      // Phase 1: exact sparse Fisher-Yates without-replacement draw of up to min(ncol, 64) features
+      // Phase 1: exact sparse Fisher-Yates without-replacement draw of up to min(n_cand, 64) features
       // in uniformly random order.
-      const int32_t n_rand = std::min<int32_t>(ncol, kIFMaxAxisRandomTries);
+      const int32_t n_rand = std::min<int32_t>(n_cand, kIFMaxAxisRandomTries);
       int32_t picked[kIFMaxAxisRandomTries];
       int32_t sw_a[kIFMaxAxisRandomTries];
       int32_t sw_b[kIFMaxAxisRandomTries];
@@ -332,12 +387,13 @@ void FitSingleTreeCPU(const float* data,
       for (int32_t k = 0; k < n_rand; ++k) {
         const int32_t r = k + static_cast<int32_t>(IFPhiloxBounded(
             key_lo, key_hi, u_tree, &split_step, static_cast<uint32_t>(k), kIFDomainSplit,
-            static_cast<uint32_t>(ncol - k)));
-        const int32_t cand = SparseFYGet(sw_a, sw_b, n_swaps, r);
+            static_cast<uint32_t>(n_cand - k)));
+        const int32_t slot = SparseFYGet(sw_a, sw_b, n_swaps, r);
         sw_a[n_swaps] = k;
         sw_b[n_swaps] = r;
         ++n_swaps;
-        picked[k] = cand;
+        picked[k] = slot;
+        const int32_t cand = map_feat(slot);
         if (TryAxisFeatureCPU(data, ncol, rows.data(), frame.start, frame.count, min_leaf, cand,
                               key_lo, key_hi, u_tree, &split_step, &chosen_thresh, &chosen_miss_left)) {
           chosen_feat = cand;
@@ -347,14 +403,14 @@ void FitSingleTreeCPU(const float* data,
       }
 
       // Phase 2: if random subset missed all valid columns (e.g. wide sparse data), scan deterministically.
-      if (!split_found && n_rand < ncol) {
+      if (!split_found && n_rand < n_cand) {
         const int32_t start_f = static_cast<int32_t>(
-            IFPhiloxBounded(key_lo, key_hi, u_tree, &split_step, 0u, kIFDomainSplit, static_cast<uint32_t>(ncol)));
-        for (int32_t step = 0; step < ncol; ++step) {
-          const int32_t cand = (start_f + step) % ncol;
+            IFPhiloxBounded(key_lo, key_hi, u_tree, &split_step, 0u, kIFDomainSplit, static_cast<uint32_t>(n_cand)));
+        for (int32_t step = 0; step < n_cand; ++step) {
+          const int32_t slot = (start_f + step) % n_cand;
           bool tried = false;
           for (int32_t j = 0; j < n_rand; ++j) {
-            if (picked[j] == cand) {
+            if (picked[j] == slot) {
               tried = true;
               break;
             }
@@ -362,6 +418,7 @@ void FitSingleTreeCPU(const float* data,
           if (tried) {
             continue;
           }
+          const int32_t cand = map_feat(slot);
           if (TryAxisFeatureCPU(data, ncol, rows.data(), frame.start, frame.count, min_leaf, cand,
                                 key_lo, key_hi, u_tree, &split_step, &chosen_thresh, &chosen_miss_left)) {
             chosen_feat = cand;
@@ -403,8 +460,9 @@ void FitSingleTreeCPU(const float* data,
         for (int32_t j = 0; j < k_obl; ++j) {
           const int32_t r = j + static_cast<int32_t>(IFPhiloxBounded(
               key_lo, key_hi, u_tree, &split_step, static_cast<uint32_t>(j), kIFDomainSplit,
-              static_cast<uint32_t>(ncol - j)));
-          cols_buf[j] = SparseFYGet(sw_a, sw_b, j, r);
+              static_cast<uint32_t>(n_cand - j)));
+          const int32_t slot = SparseFYGet(sw_a, sw_b, j, r);
+          cols_buf[j] = map_feat(slot);
           sw_a[j] = j;
           sw_b[j] = r;
         }
@@ -572,6 +630,27 @@ void FitIsolationForest(const float* data_row_major,
                         uint64_t seed,
                         int32_t num_threads,
                         std::unique_ptr<IsolationForestModel>* out_model) {
+  FitIsolationForestEx(data_row_major, nrow, ncol, num_trees, max_samples, max_depth,
+                       min_samples_leaf, split_axis, oblique_num_features, /*max_features=*/0,
+                       /*bootstrap=*/0, use_cuda, gpu_device_id, seed, num_threads, out_model);
+}
+
+void FitIsolationForestEx(const float* data_row_major,
+                          int64_t nrow,
+                          int32_t ncol,
+                          int32_t num_trees,
+                          int32_t max_samples,
+                          int32_t max_depth,
+                          int32_t min_samples_leaf,
+                          int32_t split_axis,
+                          int32_t oblique_num_features,
+                          int32_t max_features,
+                          int32_t bootstrap,
+                          int32_t use_cuda,
+                          int32_t gpu_device_id,
+                          uint64_t seed,
+                          int32_t num_threads,
+                          std::unique_ptr<IsolationForestModel>* out_model) {
   CHECK_NOTNULL(data_row_major);
   CHECK_NOTNULL(out_model);
   if (nrow < 2) {
@@ -626,12 +705,14 @@ void FitIsolationForest(const float* data_row_major,
   model->seed = seed;
   model->avg_path_length_psi = IsolationAvgPathLength(model->effective_samples);
 
+  const int32_t eff_max_features = (max_features <= 0 || max_features >= ncol) ? ncol : max_features;
   if (split_axis == kIsolationSplitSparseOblique) {
     int32_t k = oblique_num_features;
     if (k <= 0) {
-      k = std::max<int32_t>(2, static_cast<int32_t>(std::ceil(std::sqrt(static_cast<double>(ncol)))));
+      k = std::max<int32_t>(2, static_cast<int32_t>(std::ceil(std::sqrt(static_cast<double>(eff_max_features)))));
     }
-    model->oblique_num_features = std::min<int32_t>(std::min<int32_t>(k, ncol), kIsolationMaxObliqueFeatures);
+    model->oblique_num_features =
+        std::min<int32_t>(std::min<int32_t>(k, eff_max_features), kIsolationMaxObliqueFeatures);
   } else {
     model->oblique_num_features = 0;
   }
@@ -652,9 +733,12 @@ void FitIsolationForest(const float* data_row_major,
     (void)CheckedMulSize(total_nodes, static_cast<size_t>(model->oblique_num_features), "total_proj");
   }
 
-  // Exact deterministic without-replacement row samples shared by CPU and CUDA.
+  // Exact deterministic row samples & optional per-tree feature subsets shared by CPU and CUDA.
   std::vector<int32_t> sample_rows;
-  SampleAllTreesRows(nrow, num_trees, model->effective_samples, seed, num_threads, &sample_rows);
+  SampleAllTreesRows(nrow, num_trees, model->effective_samples, bootstrap != 0, seed, num_threads, &sample_rows);
+  std::vector<int32_t> tree_features;
+  SampleAllTreesFeatures(ncol, num_trees, eff_max_features, seed, num_threads, &tree_features);
+  const int32_t* tree_feat_ptr = tree_features.empty() ? nullptr : tree_features.data();
 
 #ifdef USE_CUDA
   if (use_cuda != 0) {
@@ -662,7 +746,7 @@ void FitIsolationForest(const float* data_row_major,
       Log::Fatal("CUDA IsolationForest supports max_samples <= %d (got %d); set max_samples <= %d or device_type=cpu.",
                  kIsolationMaxSharedSamples, model->effective_samples, kIsolationMaxSharedSamples);
     }
-    FitIsolationForestCUDA(data_row_major, nrow, sample_rows.data(), model.get());
+    FitIsolationForestCUDA(data_row_major, nrow, sample_rows.data(), tree_feat_ptr, eff_max_features, model.get());
     model->trained_on_cuda = true;
     *out_model = std::move(model);
     return;
@@ -692,7 +776,10 @@ void FitIsolationForest(const float* data_row_major,
   for (int32_t t = 0; t < num_trees; ++t) {
     OMP_LOOP_EX_BEGIN();
     const int32_t* tree_rows = sample_rows.data() + static_cast<size_t>(t) * static_cast<size_t>(model->effective_samples);
-    FitSingleTreeCPU(data_row_major, ncol, tree_rows, t, model.get());
+    const int32_t* tree_feats =
+        (tree_feat_ptr != nullptr) ? (tree_feat_ptr + static_cast<size_t>(t) * static_cast<size_t>(eff_max_features))
+                                   : nullptr;
+    FitSingleTreeCPU(data_row_major, ncol, tree_rows, tree_feats, eff_max_features, t, model.get());
     OMP_LOOP_EX_END();
   }
   OMP_THROW_EX();
