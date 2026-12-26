@@ -276,6 +276,7 @@ struct Config {
   // desc = controls whether each tree leaf stores one output or a vector of outputs
   // desc = ``scalar`` is the production path and remains the default
   // desc = ``vector_leaf`` trains ONE shared-structure multi-output tree per iteration on CPU or CUDA for ``multi_regression``, ``multi_quantile``, ``multiclass``, ``multiclassova``, and ``multi_label`` (supporting arbitrary ``num_class > 1`` via SketchBoost gradient sketching when ``num_class > 16`` or ``sketch_method != "none"``); with ``objective=regression`` it exposes the T=1 model and prediction plumbing
+  // desc = with quantized training, multi-target ``vector_leaf`` classification gets no automatic ``max_delta_step`` limit
   std::string tree_mode = "scalar";
 
   // type = enum
@@ -552,13 +553,13 @@ struct Config {
   // alias = max_tree_output, max_leaf_output
   // save-as = max_delta_step_from_auto ? -1.0 : max_delta_step
   // desc = used to limit the max output of tree leaves
-  // desc = negative values select automatic stabilization: for non-quantized ``binary``, ``multiclass`` and ``multiclassova`` with GBDT (including GOSS) or DART, each constant-leaf tree's training step (excluding the initial class-prior offset) is limited to one unit of the sigmoid-scaled score (binary / OVA) or raw score (softmax)
+  // desc = negative values select automatic stabilization: for ``binary``, ``fairgbm``, ``multiclass`` and ``multiclassova`` with GBDT (including GOSS) or DART, each constant-leaf tree's training step (excluding the initial class-prior offset) is limited to one unit of the sigmoid-scaled score (binary / OVA) or raw score (softmax)
   // desc = automatic stabilization prevents enormous Newton updates when classification Hessians approach zero; it is applied in both leaf outputs and split gains, on CPU and CUDA
   // desc = ``0`` disables the constraint and restores the historical unbounded Newton update; use this explicitly to reproduce older classification benchmarks
   // desc = positive values specify a raw leaf-output limit, with final max output ``learning_rate * max_delta_step``, and override automatic stabilization
-  // desc = automatic stabilization leaves quantized training, regression, custom objectives, other objectives and random forests unconstrained
+  // desc = automatic stabilization covers full-precision and quantized training; it leaves regression, custom objectives, other objectives, random forests and quantized multi-target ``tree_mode=vector_leaf`` training unconstrained
   // desc = with ``linear_tree=true``, the limit applies to constant split outputs; fitted linear leaf predictions are not bounded
-  // desc = **Note**: this changes non-quantized classification training defaults; large steps may be reduced and more iterations may be needed. It does not guarantee monotonically decreasing loss
+  // desc = **Note**: this changes classification training defaults; large steps may be reduced and more iterations may be needed. It does not guarantee monotonically decreasing loss
   double max_delta_step = -1.0;
 
   // alias = reg_alpha, l1_regularization
