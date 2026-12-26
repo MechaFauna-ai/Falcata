@@ -7134,8 +7134,13 @@ FALCATA_C_EXPORT int FLC_DecompressLosslessEncoding(const char* data,
  * ``boosting``, ``device_type`` (cpu, cuda), ``num_iterations``, ``learning_rate``, ``max_depth`` (1 to 4, gbdt only; rf
  * grows to purity), ``feature_fraction_bynode``, ``bagging_fraction`` (gbdt only; rf draws bootstrap samples),
  * ``oob_early_stopping_window`` (gbdt: stop a target when the mean out-of-bag improvement of its last trees is
- * negative; 0 disables), ``seed``, ``num_threads``, ``gpu_device_id``, ``max_concurrent_targets``,
- * ``num_repeats`` (independent models per target, trained together; importances are averaged over them).
+ * negative; 0 disables), ``seed``, ``num_threads``, ``gpu_device_id``, ``max_concurrent_targets``
+ * (gbdt on cuda; 0, the default, picks 8192, or 2048 from 32768 rows on; also limited by free GPU memory),
+ * ``num_repeats`` (models per target with their own random streams, trained together; importances are averaged).
+ *
+ * With gbdt on cuda, the up to 32 targets trained side by side in a group share their draws of candidate features. The
+ * same seed therefore gives slightly different importances under another ``max_concurrent_targets``, and with fewer than
+ * 32 targets, repeats of one target can share those draws (never their bags of rows).
  *
  * \param features       Row-major feature matrix (num_rows * num_features), finite values only
  * \param num_rows       Number of rows

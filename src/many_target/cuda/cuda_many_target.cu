@@ -100,6 +100,9 @@ __device__ __forceinline__ uint32_t PermutedIndex(uint32_t k, uint32_t n, int ha
 }
 
 constexpr int kTiledMinRows = 32768;   // below this a group's residuals fit the cache anyway
+// Default number of targets trained at once. More keep the GPU busier on few rows (10 repeats x 12,182 targets on 11,537
+// rows: 130 s with 2048, 82 s with 8192) but cost time on many (11,923 targets on 161,764 rows: 340 s and 583 s).
+constexpr int kSlotsFewRows = 8192, kSlotsTiled = 2048;
 constexpr int kTileRows = 8192;        // 8192 rows x 32 targets x 4 bytes = 1 MB per group
 constexpr uint32_t kMaxTiledBins = 256;  // features with more distinct values keep the presorted scan
 
@@ -873,8 +876,10 @@ void BoostCUDA(const RankedFeatures& x, const TargetSource& y, const Params& p, 
   if (free_bytes < fixed + 32 * per_slot) {
     Log::Fatal("Not enough GPU memory for %d rows x %d features", n, f);
   }
-  int slots = static_cast<int>(
-      std::min<size_t>((free_bytes - fixed) / per_slot, static_cast<size_t>(p.max_concurrent_targets)));
+  const int wanted = p.max_concurrent_targets > 0 ? p.max_concurrent_targets
+                     : tiled.tiles > 0            ? kSlotsTiled
+                                                  : kSlotsFewRows;
+  int slots = static_cast<int>(std::min<size_t>((free_bytes - fixed) / per_slot, static_cast<size_t>(wanted)));
   slots = std::max(32, std::min(slots, (num_targets + 31) / 32 * 32) / 32 * 32);
   v.b = slots;
 

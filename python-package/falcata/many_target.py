@@ -39,6 +39,8 @@ def many_target_importance(
         ``max_concurrent_targets`` and ``num_repeats``. Other names are rejected.
         ``num_repeats=10`` trains ten independent models per target together and averages their importances, which
         makes the ranking of features much less dependent on the seed and is far cheaper than ten calls.
+        ``max_concurrent_targets`` (boosting on CUDA) defaults to a value chosen from the number of rows. Changing it
+        changes the random draws of features, so results differ slightly, as with another seed.
     self_feature : array-like of shape (n_targets,) or None, optional (default=None)
         For each target, the column of ``X`` that is the target itself and must not explain it (-1 for none).
 

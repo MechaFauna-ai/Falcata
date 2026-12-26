@@ -85,8 +85,8 @@ int FLC_ManyTargetImportance(const float* features, int32_t num_rows, int32_t nu
   Config::GetInt(given, "max_concurrent_targets", &p.max_concurrent_targets);
   Config::GetInt(given, "num_repeats", &p.num_repeats);
   p.seed = static_cast<uint64_t>(seed);
-  if (p.num_trees < 1 || p.max_concurrent_targets < 1 || p.early_stop_window < 0) {
-    Log::Fatal("num_iterations and max_concurrent_targets must be positive");
+  if (p.num_trees < 1 || p.max_concurrent_targets < 0 || p.early_stop_window < 0) {
+    Log::Fatal("num_iterations must be positive, max_concurrent_targets and oob_early_stopping_window not negative");
   }
   if (p.num_repeats < 1 || static_cast<int64_t>(p.num_repeats) * num_targets > INT32_MAX ||
       static_cast<int64_t>(p.num_repeats) * p.num_trees > INT32_MAX) {

@@ -21,7 +21,7 @@ struct Params {
   int early_stop_window = 25;     // stop when the mean out-of-bag improvement of this many trees is negative; 0 = off
   uint64_t seed = 0;
   int gpu_device_id = 0;
-  int max_concurrent_targets = 2048;
+  int max_concurrent_targets = 0;  // boosting on CUDA; 0 = chosen from the number of rows
   int num_repeats = 1;  // independent models per target; importances are averaged over them
   int num_threads = 0;
 };

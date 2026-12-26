@@ -119,6 +119,8 @@ def test_bad_input_is_rejected():
         _run(X, Y, dict(BOOST, max_depth=9))
     with pytest.raises(flc.basic.FalcataError, match="num_repeats"):
         _run(X, Y, dict(BOOST, num_repeats=0))
+    with pytest.raises(flc.basic.FalcataError, match="max_concurrent_targets"):
+        _run(X, Y, dict(BOOST, max_concurrent_targets=-1))
     with pytest.raises(ValueError, match="same rows"):
         _run(X[1:], Y, BOOST)
     X[0, 0] = np.nan
