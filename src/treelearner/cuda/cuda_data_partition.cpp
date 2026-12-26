@@ -733,7 +733,7 @@ void CUDADataPartition::SplitLevelBatched(const std::vector<CUDAHybridApplySplit
   }
   const bool no_gh_scatter = write_leaf_map || skip_gh_scatter;
   const bool do_pack_gh = cuda_raw_quant_gh_ != nullptr && !map_only && !no_gh_scatter &&
-    nccl_communicator_ == nullptr && use_quantized_grad_;
+    use_quantized_grad_;
   if (do_pack_gh && !leaf_gh_valid_ && num_gaps > 0) {
     // A GH_MODE=1 level (leaf_gh_valid_ == false) populates gaps from raw_quant_gh into out_leaf_gh
     // only (in_leaf_gh does not hold them), so clear level_shared_gaps_valid_ to force the next level

@@ -118,7 +118,7 @@ PairJointKernelFn PairJointCode5WordKernelDL(bool flat, int epilogue_mode, int c
 PairJointKernelFn PairJointCode5WordKernelDirect(bool flat, int epilogue_mode, int code_bits);
 PairJointCode5WordShape PairJointCode5WordShapeFor(int row_words, size_t smem_bytes, int num_grad_quant_bins,
                                                    bool flat, bool tallest, int epilogue_mode, int code_bits,
-                                                   bool all_rows = false);
+                                                   bool all_rows = false, bool device_level = false);
 data_size_t PairJointSlotRowsPerThread(const std::vector<data_size_t>& counts, int block_rows, int slots,
                                        data_size_t min_rows, data_size_t max_rows);
 int PairJointCappedRows(int row_bytes, size_t smem_bytes, int default_y, int num_grad_quant_bins);

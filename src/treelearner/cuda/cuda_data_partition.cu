@@ -2564,7 +2564,7 @@ void CUDADataPartition::LaunchSplitLevelBatchedKernels(const int num_splits, con
     // ping-pong buffer (level 0 reads raw_quant_gh; level >= 1 reads coalesced in_leaf_gh). Skipped on map_only /
     // final levels where no child histogram is constructed.
     const bool do_pack_gh = cuda_raw_quant_gh_ != nullptr && !map_only && !dl_map_only && !write_leaf_map &&
-      !skip_gh_scatter && !nccl && use_quantized_grad_;
+      !skip_gh_scatter && use_quantized_grad_;
     const int gh_mode = !do_pack_gh ? 0 : (leaf_gh_valid_ ? 2 : 1);
     const int32_t* in_leaf_gh = gh_mode == 2 ? cuda_leaf_gh_.RawDataReadOnly() : nullptr;
     const int32_t* raw_quant_gh = gh_mode == 1 ? cuda_raw_quant_gh_ : nullptr;
@@ -2579,35 +2579,40 @@ void CUDADataPartition::LaunchSplitLevelBatchedKernels(const int num_splits, con
                cuda_split_info_buffer_.RawData(), split_info_mirror, dls, dl_cfg,
                in_leaf_gh, raw_quant_gh, out_leaf_gh);
     };
+    auto launch_quant = [&](auto fn0, auto fn1, auto fn2) {
+      if (gh_mode == 2) {
+        launch(fn2);
+      } else if (gh_mode == 1) {
+        launch(fn1);
+      } else {
+        launch(fn0);
+      }
+    };
     if (apply_row_batch) {
       if (nccl && use_quantized_grad_) {
-        launch(LaunchHybridSplitInnerFusedBatchKernel<kApplyRows, true, true, 0>);
+        launch_quant(LaunchHybridSplitInnerFusedBatchKernel<kApplyRows, true, true, 0>,
+                     LaunchHybridSplitInnerFusedBatchKernel<kApplyRows, true, true, 1>,
+                     LaunchHybridSplitInnerFusedBatchKernel<kApplyRows, true, true, 2>);
       } else if (nccl) {
         launch(LaunchHybridSplitInnerFusedBatchKernel<kApplyRows, true, false, 0>);
       } else if (use_quantized_grad_) {
-        if (gh_mode == 2) {
-          launch(LaunchHybridSplitInnerFusedBatchKernel<kApplyRows, false, true, 2>);
-        } else if (gh_mode == 1) {
-          launch(LaunchHybridSplitInnerFusedBatchKernel<kApplyRows, false, true, 1>);
-        } else {
-          launch(LaunchHybridSplitInnerFusedBatchKernel<kApplyRows, false, true, 0>);
-        }
+        launch_quant(LaunchHybridSplitInnerFusedBatchKernel<kApplyRows, false, true, 0>,
+                     LaunchHybridSplitInnerFusedBatchKernel<kApplyRows, false, true, 1>,
+                     LaunchHybridSplitInnerFusedBatchKernel<kApplyRows, false, true, 2>);
       } else {
         launch(LaunchHybridSplitInnerFusedBatchKernel<kApplyRows, false, false, 0>);
       }
     } else {
       if (nccl && use_quantized_grad_) {
-        launch(LaunchHybridSplitInnerFusedBatchKernel<1, true, true, 0>);
+        launch_quant(LaunchHybridSplitInnerFusedBatchKernel<1, true, true, 0>,
+                     LaunchHybridSplitInnerFusedBatchKernel<1, true, true, 1>,
+                     LaunchHybridSplitInnerFusedBatchKernel<1, true, true, 2>);
       } else if (nccl) {
         launch(LaunchHybridSplitInnerFusedBatchKernel<1, true, false, 0>);
       } else if (use_quantized_grad_) {
-        if (gh_mode == 2) {
-          launch(LaunchHybridSplitInnerFusedBatchKernel<1, false, true, 2>);
-        } else if (gh_mode == 1) {
-          launch(LaunchHybridSplitInnerFusedBatchKernel<1, false, true, 1>);
-        } else {
-          launch(LaunchHybridSplitInnerFusedBatchKernel<1, false, true, 0>);
-        }
+        launch_quant(LaunchHybridSplitInnerFusedBatchKernel<1, false, true, 0>,
+                     LaunchHybridSplitInnerFusedBatchKernel<1, false, true, 1>,
+                     LaunchHybridSplitInnerFusedBatchKernel<1, false, true, 2>);
       } else {
         launch(LaunchHybridSplitInnerFusedBatchKernel<1, false, false, 0>);
       }
@@ -2661,7 +2666,7 @@ void CUDADataPartition::LaunchDeviceLevelApply(const int max_splits, const CUDAD
   const int max_num_blocks = static_cast<int>(root_chunks);
   const int flat_bound = static_cast<int>(root_chunks) + max_splits;
   const bool do_pack_gh = cuda_raw_quant_gh_ != nullptr && !dl_map_only && !write_leaf_map &&
-    !skip_gh_scatter && nccl_communicator_ == nullptr && use_quantized_grad_;
+    !skip_gh_scatter && use_quantized_grad_;
   LaunchSplitLevelBatchedKernels(max_splits, max_num_blocks, max_splits + 1, max_num_blocks, flat_bound,
                                  flat_bound + 1, write_leaf_map, /*map_only=*/false, dls, dl_cfg, dl_map_only, whole_joint_grid_bound,
                                  joint_leaves, skip_gh_scatter);
