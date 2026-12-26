@@ -30,7 +30,7 @@
 // fatal error if one is ever reached at runtime.
 typedef void* ncclComm_t;
 enum ncclResult_t { ncclSuccess = 0, ncclNoNCCLSupport = 1 };
-enum ncclDataType_t { ncclFloat32, ncclFloat64, ncclInt32, ncclInt64, ncclUint8 };
+enum ncclDataType_t { ncclFloat32, ncclFloat64, ncclInt32, ncclInt64, ncclUint8, ncclUint32 };
 enum ncclRedOp_t { ncclSum, ncclMin, ncclMax };
 inline const char* ncclGetErrorString(ncclResult_t) {
   return "NCCL support was not compiled in; rebuild with -DUSE_NCCL=ON to use multi-GPU training";
@@ -511,6 +511,7 @@ class NCCLInfo {
     local_gpu_rank_ = -1;
     gpu_device_id_ = -1;
     global_num_data_ = 0;
+    global_data_start_index_ = 0;
   }
 
   virtual void SetNCCLInfo(
@@ -526,12 +527,17 @@ class NCCLInfo {
     global_num_data_ = global_num_data;
   }
 
+  void SetGlobalDataStartIndex(data_size_t start_index) {
+    global_data_start_index_ = start_index;
+  }
+
  protected:
   ncclComm_t nccl_communicator_ = nullptr;
   int nccl_gpu_rank_ = -1;
   int local_gpu_rank_ = -1;
   int gpu_device_id_ = -1;
   data_size_t global_num_data_ = 0;
+  data_size_t global_data_start_index_ = 0;
 };
 
 cudaStream_t CUDAStreamCreate();

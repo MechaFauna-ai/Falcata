@@ -96,6 +96,7 @@ class NCCLGBDTComponent: public NCCLInfo {
 
     if (fp_state == nullptr) {
       tree_learner_->SetNCCLInfo(nccl_communicator_, nccl_gpu_rank_, local_gpu_rank_, gpu_device_id_, train_data->num_data());
+      tree_learner_->SetGlobalDataStartIndex(data_start_index_);
     } else {
       // no communicator: the learner runs the ordinary single-GPU flow on
       // its feature stripe on this rank's own GPU and merges winners host-side per level

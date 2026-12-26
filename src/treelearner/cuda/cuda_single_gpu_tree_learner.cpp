@@ -463,6 +463,7 @@ void CUDASingleGPUTreeLearner::Init(const Dataset* train_data, bool is_constant_
                                                                src_disc->ef_residuals_size());
     }
     cuda_gradient_discretizer_->SetNCCLInfo(nccl_communicator_, nccl_gpu_rank_, local_gpu_rank_, gpu_device_id_, global_num_data_);
+    cuda_gradient_discretizer_->SetGlobalDataStartIndex(global_data_start_index_);
     cuda_gradient_discretizer_->Init(num_data_, config_->num_leaves, train_data_->num_features(), train_data_);
   } else {
     cuda_gradient_discretizer_.reset(nullptr);
@@ -815,6 +816,9 @@ void CUDASingleGPUTreeLearner::BeforeTrain() {
         num_data_ > 0 &&
         cuda_gradient_discretizer_->num_reduce_blocks() ==
             cuda_smaller_leaf_splits_->num_blocks_init_from_gradients();
+    const int cur_ef_slot = next_quant_ef_slot_;
+    next_quant_ef_slot_ = -1;
+    cuda_gradient_discretizer_->SetNextEfSlot(cur_ef_slot);
     if (fuse_root_sums) {
       cuda_gradient_discretizer_->DiscretizeGradientsWithRootSums(
         num_data_, gradients_, hessians_,
@@ -8641,16 +8645,7 @@ Tree* CUDASingleGPUTreeLearner::Train(const score_t* gradients,
   bool node_counts_synced = early_to_host;
   bool gain_offset_done = false;
   bool post_prune_done = false;
-  if (config_->use_quantized_grad && config_->quant_train_renew_leaf &&
-      nccl_communicator_ != nullptr) {
-    static bool warned_renew = false;
-    if (!warned_renew) {
-      warned_renew = true;
-      Log::Warning("quant_train_renew_leaf is ignored under multi-GPU: the "
-                   "renewed outputs would use rank-LOCAL gradient sums and "
-                   "diverge across ranks.");
-    }
-  } else if (config_->use_quantized_grad && config_->quant_train_renew_leaf) {
+  if (config_->use_quantized_grad && config_->quant_train_renew_leaf) {
     if (config_->post_prune_gamma > 0.0) {
       if (!to_host_done) {
         tree_to_host(std::function<void()>(), false);
@@ -9274,9 +9269,6 @@ void CUDASingleGPUTreeLearner::ResolveQuantBins(bool is_constant_hessian) {
   // 1.0956 without, against a 1.0954 full-precision reference (7 classes,
   // max_bin 5). It does not fire at all for binary or regression, so nothing
   // it was designed for is lost here.
-  fixedpoint_robust_scale_ = fixedpoint_quant_ && FalcataPlan::Get().robust_scale &&
-      effective_quant_bins_ <= kRobustScaleMaxBins && config_->num_class <= 1 &&
-      nccl_communicator_ == nullptr;
   // INTERIM CLAMP (tracked): with NON-constant hessians (binary/multiclass),
   // high quant_bins corrupts training; the threshold is data-dependent
   // (covtype breaks at 2048, imbalanced fraud already at 1024 -- auc .4996;
@@ -9306,6 +9298,11 @@ void CUDASingleGPUTreeLearner::ResolveQuantBins(bool is_constant_hessian) {
                 "fixedpoint resolution for this dataset)", effective_quant_bins_);
     }
   }
+  // Evaluate robust-scale eligibility AFTER final bin resolution (clamps and
+  // deterministic auto-raise) so it matches CPU (cpu_gradient_discretizer.hpp)
+  // and respects kRobustScaleMaxBins on the actual bin count.
+  fixedpoint_robust_scale_ = fixedpoint_quant_ && FalcataPlan::Get().robust_scale &&
+      effective_quant_bins_ <= kRobustScaleMaxBins && config_->num_class <= 1;
   if (config_->use_quantized_grad && effective_quant_bins_ < 2) {
     Log::Fatal("quant_bins=%d is invalid for %d rows (at least 2 quantization bins are required); "
                "use quant_mode=none for datasets exceeding 1B rows.", effective_quant_bins_, guard_rows);
@@ -11796,6 +11793,33 @@ void CUDASingleGPUTreeLearner::RenewDiscretizedTreeLeaves(CUDATree* cuda_tree) {
     gradients_, hessians_, cuda_tree,
     cuda_leaf_gradient_stat_buffer_.RawData(),
     cuda_leaf_hessian_stat_buffer_.RawData());
+  if (nccl_communicator_ != nullptr && cuda_tree->num_leaves() > 0) {
+    // ReduceLeafGradStat sums rank-local rows only; all-reduce the exact leaf
+    // gradient and hessian sums across ranks so every GPU computes identical global
+    // renewed leaf values (matching single-GPU training up to FP64 summation order).
+    const size_t n_leaves = static_cast<size_t>(cuda_tree->num_leaves());
+    const size_t needed = 2 * n_leaves;
+    if (cuda_nccl_reduce_buf_.Size() < needed) {
+      SynchronizeCUDAStream(nccl_stream_, __FILE__, __LINE__);
+      cuda_nccl_reduce_buf_.ResizeDiscard(needed);
+    }
+    const cudaStream_t caller_stream = multiclass_stream_active_ ? multiclass_exec_stream_ : nullptr;
+    CUDASUCCESS_OR_FATAL(cudaEventRecord(nccl_caller_ready_event_, caller_stream));
+    CUDASUCCESS_OR_FATAL(cudaStreamWaitEvent(nccl_stream_, nccl_caller_ready_event_, 0));
+    double* rbuf = cuda_nccl_reduce_buf_.RawData();
+    CopyFromCUDADeviceToCUDADeviceAsync<double>(
+        rbuf, cuda_leaf_gradient_stat_buffer_.RawDataReadOnly(), n_leaves, nccl_stream_, __FILE__, __LINE__);
+    CopyFromCUDADeviceToCUDADeviceAsync<double>(
+        rbuf + n_leaves, cuda_leaf_hessian_stat_buffer_.RawDataReadOnly(), n_leaves, nccl_stream_, __FILE__, __LINE__);
+    NCCLAllReduce<double>(rbuf, rbuf, needed, ncclFloat64, ncclSum, nccl_communicator_, nccl_stream_);
+    RecordNCCLTraffic(&nccl_meta_bytes_sent_, static_cast<uint64_t>(needed) * sizeof(double), /*is_allreduce=*/true);
+    CopyFromCUDADeviceToCUDADeviceAsync<double>(
+        cuda_leaf_gradient_stat_buffer_.RawData(), rbuf, n_leaves, nccl_stream_, __FILE__, __LINE__);
+    CopyFromCUDADeviceToCUDADeviceAsync<double>(
+        cuda_leaf_hessian_stat_buffer_.RawData(), rbuf + n_leaves, n_leaves, nccl_stream_, __FILE__, __LINE__);
+    CUDASUCCESS_OR_FATAL(cudaEventRecord(nccl_reduce_done_event_, nccl_stream_));
+    CUDASUCCESS_OR_FATAL(cudaStreamWaitEvent(caller_stream, nccl_reduce_done_event_, 0));
+  }
   LaunchCalcLeafValuesGivenGradStat(cuda_tree);
   const cudaStream_t exec_stream = multiclass_stream_active_ ? multiclass_exec_stream_ : nullptr;
   if (exec_stream != nullptr) {
