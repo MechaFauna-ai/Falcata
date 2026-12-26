@@ -9144,7 +9144,17 @@ FALCATA_C_EXPORT int FLC_SurvivalIntegratedBrierScore(const double* train_time,
 
 /*!
  * \brief Compute exact O(N log N) Uno et al. (2011) IPCW Concordance Index.
- * \param tau Truncation time (<= 0 or NaN disables truncation).
+ *
+ * \param train_time   Training survival times of length ``nrow_train`` (used for censoring KM ``G(t)``)
+ * \param train_event  Training event indicators (1=event, 0=censored) of length ``nrow_train``
+ * \param nrow_train   Number of training rows
+ * \param test_time    Test survival times of length ``nrow_test``
+ * \param test_event   Test event indicators (1=event, 0=censored) of length ``nrow_test``
+ * \param risk_score   Finite predicted risk scores of length ``nrow_test``
+ * \param nrow_test    Number of test rows
+ * \param tau          Truncation time (<= 0 or NaN disables truncation)
+ * \param[out] out_c_index Output IPCW C-index in ``[0, 1]`` (0.5 if no comparable pairs)
+ * \return 0 when succeed, -1 when failure happens
  */
 FALCATA_C_EXPORT int FLC_SurvivalUnoConcordanceIndex(const double* train_time,
                                                      const uint8_t* train_event,
@@ -9159,6 +9169,18 @@ FALCATA_C_EXPORT int FLC_SurvivalUnoConcordanceIndex(const double* train_time,
 /*!
  * \brief Compute Breslow cumulative baseline hazard H_0(t) from Cox log-risk predictions.
  * Pass ``out_time_grid == nullptr`` / ``out_baseline_chf == nullptr`` to query ``*out_num_times``.
+ *
+ * \param train_time       Training survival times of length ``nrow_train``
+ * \param train_event      Training event indicators (1=event, 0=censored) of length ``nrow_train``
+ * \param train_log_risk   Training log-risk predictions of length ``nrow_train``
+ * \param sample_weight    Optional non-negative sample weights of length ``nrow_train`` (may be nullptr)
+ * \param nrow_train       Number of training rows
+ * \param max_time_grid    Maximum number of time grid points (<= 0 keeps all unique event times)
+ * \param buffer_len       Allocated length of ``out_time_grid`` and ``out_baseline_chf``
+ * \param[out] out_num_times    Number of unique event times written (or required when querying)
+ * \param[out] out_time_grid    Output unique event times of length ``*out_num_times`` (may be nullptr)
+ * \param[out] out_baseline_chf Output Breslow cumulative baseline hazard of length ``*out_num_times`` (may be nullptr)
+ * \return 0 when succeed, -1 when failure happens
  */
 FALCATA_C_EXPORT int FLC_SurvivalBreslowBaseline(const double* train_time,
                                                  const uint8_t* train_event,
