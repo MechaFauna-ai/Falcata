@@ -1367,6 +1367,7 @@ if(BUILD_CPP_TEST)
       tests/cpp_tests/test_ndcg_reinitialization.cpp
       tests/cpp_tests/test_nonquant_hist_cost.cpp
       tests/cpp_tests/test_cv_folds.cpp
+      tests/cpp_tests/test_train_harness.cpp
       tests/cpp_tests/test_oblique_transform.cpp
       tests/cpp_tests/test_embedded_oblique_booster.cpp
       tests/cpp_tests/test_ensemble_imbalance.cpp

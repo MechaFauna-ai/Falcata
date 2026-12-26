@@ -1362,6 +1362,12 @@ struct FalcataDebugOptions {
 
 FALCATA_EXPORT const FalcataDebugOptions& FalcataDebug();
 
+/*!
+ * \brief For the engine's tests: read FALCATA_DEBUG and FALCATA_VERIFY again, which are otherwise read once per
+ * process. Only between two uses of the library: nothing may be training or predicting in any thread.
+ */
+FALCATA_EXPORT void FalcataReloadSwitchesForTesting();
+
 }  // namespace Falcata
 
 #endif  // FALCATA_PLAN_H_
