@@ -107,12 +107,17 @@ def pairwise(values: List[np.ndarray]) -> float:
 
 def same_runs(runs: "List[tuple[dict, dict]]") -> bool:
     arrays, meta = runs[0]
-    keys = set(meta) - set(IGNORED_FIELDS)
+
+    def fields(m: dict) -> "set[str]":
+        # A first record made before the blend loss was written lacks it.
+        return {k for k in m if k not in IGNORED_FIELDS and not k.endswith("blend_loss")}
+
     return all(
         set(a) == set(arrays)
         and all(max_diff(a[k], arrays[k]) == 0.0 for k in arrays)
-        and set(m) - set(IGNORED_FIELDS) == keys
-        and all(m[k] == meta[k] for k in keys)
+        and fields(m) == fields(meta)
+        and all(m[k] == meta[k] for k in fields(meta))
+        and all(m[k] == meta[k] for k in m if k.endswith("blend_loss") and k in meta)
         for a, m in runs[1:]
     )
 
@@ -163,7 +168,7 @@ def compare_stored(name: str, bases: List[Path], head: Path) -> "tuple[List[str]
         if a == b:
             continue
         if is_numeric_field(key) and key.rsplit("/", 1)[-1] != "threshold":
-            allowed = limit([numbers(r[1].get(key)) for r in runs])
+            allowed = limit([numbers(r[1][key]) for r in runs if key in r[1]])
             diff = max_diff(numbers(a), numbers(b))
             if diff > allowed:
                 failures.append(f"{key}: differs by {diff:.3g}, allowed {allowed:.3g}")
