@@ -15,22 +15,22 @@
             "method": "altmann_cpu",
             "sensitivity": 1.0,
             "fdr": 0.4117647058823529,
-            "time_s": 3.0854572650277987,
-            "ref_sensitivity": 0.2,
-            "ref_fdr": 0.7142857142857143,
-            "ref_time_s": 9.166,
-            "speedup_vs_ref": 2.970710404545959
+            "time_s": 3.095147031941451,
+            "ref_sensitivity": 1.0,
+            "ref_fdr": 0.2857142857142857,
+            "ref_time_s": 8.592,
+            "speedup_vs_ref": 2.775958593027037
         },
         {
             "dataset": "degenhardt_500x200",
             "method": "altmann_cuda",
             "sensitivity": 1.0,
             "fdr": 0.4117647058823529,
-            "time_s": 9.788983862032183,
-            "ref_sensitivity": 0.2,
-            "ref_fdr": 0.7142857142857143,
-            "ref_time_s": 9.166,
-            "speedup_vs_ref": 0.9363586792242549
+            "time_s": 9.791869914974086,
+            "ref_sensitivity": 1.0,
+            "ref_fdr": 0.2857142857142857,
+            "ref_time_s": 8.592,
+            "speedup_vs_ref": 0.8774626373314866
         },
         {
             "dataset": "degenhardt_500x200",
@@ -38,7 +38,7 @@
             "sensitivity": 1.0,
             "fdr": 0.47368421052631576,
             "n_runs": 50,
-            "time_s": 28.262558097951114
+            "time_s": 28.146070747985505
         },
         {
             "dataset": "degenhardt_500x200",
@@ -46,36 +46,36 @@
             "sensitivity": 1.0,
             "fdr": 0.47368421052631576,
             "n_runs": 50,
-            "time_s": 35.52783771895338
+            "time_s": 35.51627957704477
         },
         {
             "dataset": "degenhardt_500x200",
             "method": "vita_cpu",
             "sensitivity": 1.0,
             "fdr": 0.6428571428571429,
-            "time_s": 4.872670148033649,
-            "ref_sensitivity": 0.0,
-            "ref_fdr": 1.0,
-            "ref_time_s": 0.098,
-            "speedup_vs_ref": 0.020112176080613133
+            "time_s": 4.881812436040491,
+            "ref_sensitivity": 1.0,
+            "ref_fdr": 0.6428571428571429,
+            "ref_time_s": 0.101,
+            "speedup_vs_ref": 0.020689037385860413
         },
         {
             "dataset": "degenhardt_500x200",
             "method": "vita_cuda",
             "sensitivity": 1.0,
             "fdr": 0.6428571428571429,
-            "time_s": 5.294298048014753,
-            "ref_sensitivity": 0.0,
-            "ref_fdr": 1.0,
-            "ref_time_s": 0.098,
-            "speedup_vs_ref": 0.018510480352867155
+            "time_s": 5.312951109954156,
+            "ref_sensitivity": 1.0,
+            "ref_fdr": 0.6428571428571429,
+            "ref_time_s": 0.101,
+            "speedup_vs_ref": 0.019010150462474614
         },
         {
             "dataset": "breast_cancer_569x30",
             "method": "altmann_cuda_vs_ranger",
-            "jaccard_selected": 0.08333333333333333,
+            "jaccard_selected": 0.9090909090909091,
             "n_selected_falcata": 11,
-            "n_selected_ranger": 2
+            "n_selected_ranger": 10
         }
     ]
 }

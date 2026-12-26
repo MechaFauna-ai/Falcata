@@ -71,7 +71,7 @@ def _run_r_ranger_pvalues(
     with tempfile.TemporaryDirectory() as td:
         xb = Path(td) / "x.bin"
         yb = Path(td) / "y.bin"
-        np.asfortranarray(X, dtype=np.float64).tofile(xb)
+        np.ascontiguousarray(X, dtype=np.float64).tofile(xb)
         np.asarray(y, dtype=np.float64).tofile(yb)
         if method == "altmann":
             fit_call = f"fit <- ranger(y ~ ., data=df, num.trees={n_trees}L, importance='impurity', seed=42L, num.threads={N_THREADS}L)"
@@ -81,7 +81,7 @@ def _run_r_ranger_pvalues(
             call = "p <- importance_pvalues(fit, method='janitza')[,'pvalue']"
         r_code = f"""
         suppressPackageStartupMessages(library(ranger))
-        x <- matrix(readBin('{xb}', 'double', n={X.size}), nrow={X.shape[0]}, ncol={X.shape[1]})
+        x <- matrix(readBin('{xb}', 'double', n={X.size}), nrow={X.shape[0]}, ncol={X.shape[1]}, byrow=TRUE)
         colnames(x) <- paste0('V', seq_len(ncol(x)))
         df <- as.data.frame(x)
         df$y <- readBin('{yb}', 'double', n={y.size})
