@@ -210,6 +210,9 @@ __global__ void EnsembleBinaryGradKernel(
   out_hess[idx] = h_val;
 }
 
+__global__ void EnsembleDeterministicSumDoubleKernel(
+    const double* __restrict__ in_vals, const data_size_t n, double* __restrict__ out_sum);
+
 __global__ void EnsembleValidLossSumKernel(
     const double* __restrict__ scores,
     const label_t* __restrict__ labels,
@@ -221,7 +224,7 @@ __global__ void EnsembleValidLossSumKernel(
     const double focal_gamma,
     const double focal_alpha,
     const double score_offset,
-    double* __restrict__ out_sum_loss) {
+    double* __restrict__ out_block_sums) {
   __shared__ double s_sum[kEnsembleBlock / 32];
   double acc = 0.0;
   const bool is_cal_logloss = (metric_kind == static_cast<int>(EnsembleValidMetricKind::kBinaryLoglossCalibrated));
@@ -274,7 +277,7 @@ __global__ void EnsembleValidLossSumKernel(
       v += __shfl_down_sync(0xffffffffu, v, off);
     }
     if (lane == 0) {
-      atomicAdd(out_sum_loss, v);
+      out_block_sums[blockIdx.x] = v;
     }
   }
 }
@@ -402,17 +405,21 @@ void EnsembleLaunchValidLossSum(
     const data_size_t* valid_indices, const data_size_t num_valid,
     const EnsembleValidMetricKind metric_kind, const double sigmoid,
     const double focal_gamma, const double focal_alpha, const double score_offset,
-    double* out_sum_loss, cudaStream_t stream, const bool zero_output) {
+    double* block_sums, double* out_sum_loss, cudaStream_t stream, const bool zero_output) {
   if (zero_output) {
     CUDASUCCESS_OR_FATAL(cudaMemsetAsync(out_sum_loss, 0, sizeof(double), stream));
   }
   if (num_valid <= 0) {
     return;
   }
-  const int blocks = std::min(512, CUDABlockCount(num_valid, kEnsembleBlock));
+  const int blocks = std::min(kEnsembleLossBlocks, CUDABlockCount(num_valid, kEnsembleBlock));
   EnsembleValidLossSumKernel<<<blocks, kEnsembleBlock, 0, stream>>>(
       scores, labels, data_weights, valid_indices, num_valid,
-      static_cast<int>(metric_kind), sigmoid, focal_gamma, focal_alpha, score_offset, out_sum_loss);
+      static_cast<int>(metric_kind), sigmoid, focal_gamma, focal_alpha, score_offset, block_sums);
+  CUDASUCCESS_OR_FATAL(cudaGetLastError());
+  // Summed in block order: atomics would round differently from run to run, and early stopping
+  // compares these sums strictly.
+  EnsembleDeterministicSumDoubleKernel<<<1, kEnsembleBlock, 0, stream>>>(block_sums, blocks, out_sum_loss);
   CUDASUCCESS_OR_FATAL(cudaGetLastError());
 }
 
@@ -1231,7 +1238,7 @@ __global__ void EnsembleMulticlassValidLossSumKernel(
     const int num_class,
     const data_size_t num_data,
     const int is_error_metric,
-    double* __restrict__ out_sum_loss) {
+    double* __restrict__ out_block_sums) {
   __shared__ double s_sum[kEnsembleBlock / 32];
   double acc = 0.0;
   const size_t stride = static_cast<size_t>(num_data);
@@ -1306,7 +1313,7 @@ __global__ void EnsembleMulticlassValidLossSumKernel(
       v += __shfl_down_sync(0xffffffffu, v, off);
     }
     if (lane == 0) {
-      atomicAdd(out_sum_loss, v);
+      out_block_sums[blockIdx.x] = v;
     }
   }
 }
@@ -1528,7 +1535,7 @@ void EnsembleLaunchMulticlassValidLossSum(
     const double* scores, const label_t* labels, const label_t* data_weights,
     const data_size_t* valid_indices, const data_size_t num_valid,
     const int num_class, const data_size_t num_data, const EnsembleValidMetricKind metric_kind,
-    double* out_sum_loss, cudaStream_t stream, const bool zero_output) {
+    double* block_sums, double* out_sum_loss, cudaStream_t stream, const bool zero_output) {
   if (zero_output) {
     CUDASUCCESS_OR_FATAL(cudaMemsetAsync(out_sum_loss, 0, sizeof(double), stream));
   }
@@ -1539,7 +1546,11 @@ void EnsembleLaunchMulticlassValidLossSum(
   const int is_error = (metric_kind == EnsembleValidMetricKind::kMultiError) ? 1 : 0;
   EnsembleMulticlassValidLossSumKernel<<<blocks, kEnsembleBlock, 0, stream>>>(
       scores, labels, data_weights, valid_indices, num_valid,
-      num_class, num_data, is_error, out_sum_loss);
+      num_class, num_data, is_error, block_sums);
+  CUDASUCCESS_OR_FATAL(cudaGetLastError());
+  // Summed in block order: atomics would round differently from run to run, and early stopping
+  // compares these sums strictly.
+  EnsembleDeterministicSumDoubleKernel<<<1, kEnsembleBlock, 0, stream>>>(block_sums, blocks, out_sum_loss);
   CUDASUCCESS_OR_FATAL(cudaGetLastError());
 }
 

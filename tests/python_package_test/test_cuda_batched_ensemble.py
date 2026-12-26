@@ -1766,3 +1766,38 @@ def test_cuda_ensemble_wide_numerical_bins_and_high_card_cat():
     mc_preds = ens_mc.predict(X[:64], device="cpu")
     assert mc_preds.shape == (64, 3)
     assert np.all(np.isfinite(mc_preds))
+
+
+@cuda_only
+@pytest.mark.parametrize("objective", ["binary", "regression", "multiclass"])
+def test_ensemble_early_stopping_sees_an_unchanged_loss_as_unchanged(objective):
+    """Members that cannot split stop after exactly the patience, the same way in every fit.
+
+    Their validation loss never changes, so a sum that rounds differently from one
+    iteration to the next would count as an improvement and restart the patience.
+    The rows are enough for the loss to be reduced over many blocks.
+    """
+    make = _make_binary_data if objective == "binary" else _make_regression_data
+    X, y = make(n=100_000, f=8)
+    num_class = 3 if objective == "multiclass" else 1
+    if num_class > 1:
+        y = np.digitize(y, np.quantile(y, [0.5, 0.8])).astype(np.float32)
+    params = {"objective": objective, "device_type": "cuda", "min_gain_to_split": 1e12, "verbose": -1}
+    if num_class > 1:
+        params["num_class"] = num_class
+    patience = 5
+
+    def fit():
+        members = [{"num_leaves": n} for n in (7, 15, 31, 63) for _ in range(5)]
+        ens = flc.Ensemble(params, members=members, num_boost_round=60)
+        ens.fit(
+            flc.Dataset(X, label=y, params=params),
+            fold_ids=np.arange(len(y)) % 5,
+            member_fold_ids=list(range(5)) * 4,
+            early_stopping_rounds=patience,
+        )
+        return ens.boosters_
+
+    first, second = fit(), fit()
+    assert [b.num_trees() for b in first] == [(1 + patience) * num_class] * len(first)
+    assert [_tree_md5(b) for b in first] == [_tree_md5(b) for b in second]
