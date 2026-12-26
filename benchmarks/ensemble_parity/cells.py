@@ -202,6 +202,9 @@ def processor_step_cell(cell: Cell) -> bool:
         return True
     if cell.name == "standard-rare-s0":
         return True
+    # The one cell in which the second level is applied: it is compared exactly here.
+    if cell.name == "standard-balanced-s0-weak_second_level":
+        return True
     return cell.name.startswith("fast-") and cell.name.endswith("-s0")
 
 
