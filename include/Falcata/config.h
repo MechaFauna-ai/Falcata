@@ -557,7 +557,7 @@ struct Config {
   // desc = automatic stabilization prevents enormous Newton updates when classification Hessians approach zero; it is applied in both leaf outputs and split gains, on CPU and CUDA
   // desc = ``0`` disables the constraint and restores the historical unbounded Newton update; use this explicitly to reproduce older classification benchmarks
   // desc = positive values specify a raw leaf-output limit, with final max output ``learning_rate * max_delta_step``, and override automatic stabilization
-  // desc = on CUDA, setting any limit, even one that never binds, can swap the two sides of an exactly tied categorical split; predictions for the categories that split saw in training agree up to rounding, but unseen categories and missing values still go right, so their predictions can change substantially
+  // desc = on CUDA, setting any limit, even one that never binds, can pick a different one of several categorical splits with equal gain, so the model can differ slightly
   // desc = automatic stabilization covers full-precision and quantized training; it leaves regression, custom objectives, other objectives, random forests and quantized multi-target ``tree_mode=vector_leaf`` training unconstrained
   // desc = with ``linear_tree=true``, the limit applies to constant split outputs; fitted linear leaf predictions are not bounded
   // desc = **Note**: this changes classification training defaults; large steps may be reduced and more iterations may be needed. It does not guarantee monotonically decreasing loss
