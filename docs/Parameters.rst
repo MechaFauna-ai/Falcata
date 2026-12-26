@@ -286,6 +286,8 @@ Core Parameters
 
    -  ``vector_leaf`` trains ONE shared-structure multi-output tree per iteration on CPU or CUDA for ``multi_regression``, ``multi_quantile``, ``multiclass``, ``multiclassova``, and ``multi_label`` (supporting arbitrary ``num_class > 1`` via SketchBoost gradient sketching when ``num_class > 16`` or ``sketch_method != "none"``); with ``objective=regression`` it exposes the T=1 model and prediction plumbing
 
+   -  with quantized training, multi-target ``vector_leaf`` classification gets no automatic ``max_delta_step`` limit
+
 -  ``sketch_method`` :raw-html:`<a id="sketch_method" title="Permalink to this parameter" href="#sketch_method">&#x1F517;&#xFE0E;</a>`, default = ``auto``, type = enum, options: ``auto``, ``none``, ``top_k``, ``random_proj``, ``random_sample``
 
    -  used only in ``tree_mode=vector_leaf`` multi-target training (CPU and CUDA)
@@ -609,7 +611,7 @@ Learning Control Parameters
 
    -  used to limit the max output of tree leaves
 
-   -  negative values select automatic stabilization: for ``binary``, ``multiclass`` and ``multiclassova`` with GBDT (including GOSS) or DART, each constant-leaf tree's training step (excluding the initial class-prior offset) is limited to one unit of the sigmoid-scaled score (binary / OVA) or raw score (softmax)
+   -  negative values select automatic stabilization: for ``binary``, ``fairgbm``, ``multiclass`` and ``multiclassova`` with GBDT (including GOSS) or DART, each constant-leaf tree's training step (excluding the initial class-prior offset) is limited to one unit of the sigmoid-scaled score (binary / OVA) or raw score (softmax)
 
    -  automatic stabilization prevents enormous Newton updates when classification Hessians approach zero; it is applied in both leaf outputs and split gains, on CPU and CUDA
 
