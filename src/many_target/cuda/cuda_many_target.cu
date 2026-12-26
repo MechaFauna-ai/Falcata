@@ -502,11 +502,26 @@ __global__ void RootKernel(const BoostView v, float* out_oob) {
   v.cnt_oob[slot] = 0;
 }
 
+/*! \brief Move the gains of finished slots into consecutive rows, each normalised to its scale, and clear them. */
+__global__ void CollectKernel(const BoostView v, const int* slot_of, const float* scale, float* out) {
+  double* gain = v.importance + static_cast<int64_t>(slot_of[blockIdx.x]) * v.f;
+  double sum = 0.0;  // one thread per row adds in feature order, so the result is reproducible
+  for (int i = 0; i < v.f; ++i) {
+    sum += gain[i];
+  }
+  out += static_cast<int64_t>(blockIdx.x) * v.f;
+  for (int i = 0; i < v.f; ++i) {
+    out[i] = sum > 0.0 ? static_cast<float>(gain[i] / sum * scale[blockIdx.x]) : 0.0f;
+    gain[i] = 0.0;
+  }
+}
+
 // ---------------------------------------------------------------- forests
 
 struct ForestView {
   int n, f, tries, trees;
   uint64_t seed;
+  int64_t key_offset;     // added to the target's number in its random stream
   const uint16_t* codes;  // [feature * n + row] dense ranks
   const float* targets;   // [target * n + row], standardised
   const float* max_abs;
@@ -534,7 +549,7 @@ __global__ void ForestKernel(const ForestView v, const int first_target, const i
   uint8_t* weight = reinterpret_cast<uint8_t*>(perm + v.f + (v.f & 1));
   uint32_t* small = reinterpret_cast<uint32_t*>(weight + ((smem_n + 3) & ~3));  // [32 * 3]
   uint32_t* stack = small + 96;                                                 // [24] begin | end << 16
-  const uint64_t key = Key(v.seed, target, tree);
+  const uint64_t key = Key(v.seed, target + v.key_offset, tree);
   const float* y = v.targets + static_cast<int64_t>(target) * n;
   const float scale = 1073741824.0f / (static_cast<float>(n) * v.max_abs[target]);
   for (int i = lane; i < n; i += 32) {
@@ -834,7 +849,8 @@ void Launch1D(int threads, int* blocks, int per_block = 256) { *blocks = (thread
 }  // namespace
 
 void BoostCUDA(const RankedFeatures& x, const TargetSource& y, const Params& p, float* out_importance, int* out_trees) {
-  const int n = x.num_rows, f = x.num_features, num_targets = y.num_targets();
+  const int n = x.num_rows, f = x.num_features, base_targets = y.num_targets(),
+            num_targets = base_targets * p.num_repeats;  // target t of repeat k is numbered t + k * base_targets
   SetCUDADevice(p.gpu_device_id, __FILE__, __LINE__);
   size_t free_bytes = 0, total_bytes = 0;
   CUDASUCCESS_OR_FATAL(cudaMemGetInfo(&free_bytes, &total_bytes));
@@ -852,7 +868,7 @@ void BoostCUDA(const RankedFeatures& x, const TargetSource& y, const Params& p, 
   const size_t bins_per_slot = tiled.tiles > 0 ? static_cast<size_t>(deepest) * v.per_node * tiled.bins : 0;
   const size_t fixed = x.entries.size() * 4 + x.codes.size() * 2 + tiled.entries.size() * 4 + tiled.begin.size() * 8 +
                        (size_t{1} << 30);
-  const size_t per_slot = static_cast<size_t>(n) * 4 + static_cast<size_t>(f) * 8 +
+  const size_t per_slot = static_cast<size_t>(n) * 4 + static_cast<size_t>(f) * 12 +
                           static_cast<size_t>(deepest) * v.per_node * sizeof(SplitOut) + bins_per_slot * 12 + 1024;
   if (free_bytes < fixed + 32 * per_slot) {
     Log::Fatal("Not enough GPU memory for %d rows x %d features", n, f);
@@ -865,7 +881,7 @@ void BoostCUDA(const RankedFeatures& x, const TargetSource& y, const Params& p, 
   DeviceArray<uint32_t> entries;
   DeviceArray<uint16_t> codes;
   DeviceArray<int64_t> lo_begin, lo_end, hi_end, sum_grad, sum_oob;
-  DeviceArray<float> words, node_grad, staged, oob_mean;
+  DeviceArray<float> words, node_grad, staged, oob_mean, finished, finished_scale;
   DeviceArray<int> node_count, self, root_count, cnt_bag, cnt_oob, trees_dev, slot_of_dev;
   DeviceArray<SplitOut> found;
   DeviceArray<NodeSplit> splits;
@@ -928,6 +944,15 @@ void BoostCUDA(const RankedFeatures& x, const TargetSource& y, const Params& p, 
   cnt_oob.Zero();
   trees_dev.Alloc(slots);
   oob_mean.Alloc(slots);
+  finished.Alloc(static_cast<size_t>(slots) * f);
+  finished_scale.Alloc(slots);
+  DeviceArray<int> finished_slot;
+  finished_slot.Alloc(slots);
+  std::vector<float> finished_host(static_cast<size_t>(slots) * f), scale_host(slots);
+  std::fill_n(out_importance, static_cast<size_t>(base_targets) * f, 0.0f);
+  if (out_trees != nullptr) {
+    std::fill_n(out_trees, base_targets, 0);
+  }
   const int stage_cap =
       std::max(1, std::min(slots, static_cast<int>((size_t{256} << 20) / (static_cast<size_t>(n) * 4))));
   staged.Alloc(static_cast<size_t>(stage_cap) * n);
@@ -965,7 +990,7 @@ void BoostCUDA(const RankedFeatures& x, const TargetSource& y, const Params& p, 
   std::vector<uint8_t> active_host(slots, 0);
   std::vector<uint64_t> key_host(slots, 0);
   std::vector<float> oob_host(slots);
-  std::vector<double> history(static_cast<size_t>(slots) * std::max(window, 1), 0.0), row(f);
+  std::vector<double> history(static_cast<size_t>(slots) * std::max(window, 1), 0.0);
   int next_target = 0, running = 0;
   const int groups = slots / 32, row_blocks = (n + kRowsPerBlock - 1) / kRowsPerBlock;
   int slot_blocks;
@@ -980,13 +1005,13 @@ void BoostCUDA(const RankedFeatures& x, const TargetSource& y, const Params& p, 
         const int s = empty[done + i], t = next_target + i;
         target_of[s] = t;
         trees[s] = 0;
-        self_host[s] = y.self_feature(t);
+        self_host[s] = y.self_feature(t % base_targets);
         active_host[s] = 1;
         key_host[s] = Key(p.seed, 0x7a26e7ULL, t);
       }
 #pragma omp parallel for schedule(static) num_threads(OMP_NUM_THREADS())
       for (int i = 0; i < count; ++i)
-        y.Standardized(next_target + i, stage_host + static_cast<size_t>(i) * n);
+        y.Standardized((next_target + i) % base_targets, stage_host + static_cast<size_t>(i) * n);
       staged.Upload(stage_host, static_cast<size_t>(count) * n);
       slot_of_dev.Upload(empty.data() + done, count);
       slot_key.Upload(key_host.data(), slots);
@@ -1050,20 +1075,24 @@ void BoostCUDA(const RankedFeatures& x, const TargetSource& y, const Params& p, 
     if (empty.empty()) {
       continue;
     }
-    for (const int s : empty) {
-      double* device_row = importance.p + static_cast<size_t>(s) * f;
-      CUDASUCCESS_OR_FATAL(cudaMemcpy(row.data(), device_row, sizeof(double) * f, cudaMemcpyDeviceToHost));
-      CUDASUCCESS_OR_FATAL(cudaMemset(device_row, 0, sizeof(double) * f));
-      double sum = 0.0;
-      for (const double g : row) {
-        sum += g;
-      }
-      float* out = out_importance + static_cast<size_t>(target_of[s]) * f;
+    const int count = static_cast<int>(empty.size());
+    for (int i = 0; i < count; ++i) {
+      scale_host[i] = static_cast<float>(static_cast<double>(trees[empty[i]]) / p.num_repeats);
+    }
+    finished_slot.Upload(empty.data(), count);
+    finished_scale.Upload(scale_host.data(), count);
+    CollectKernel<<<count, 1>>>(v, finished_slot.p, finished_scale.p, finished.p);
+    CUDASUCCESS_OR_FATAL(cudaGetLastError());
+    finished.Download(finished_host.data(), static_cast<size_t>(count) * f);
+    for (int j = 0; j < count; ++j) {
+      const int s = empty[j], t = target_of[s] % base_targets;
+      const float* in = finished_host.data() + static_cast<size_t>(j) * f;
+      float* out = out_importance + static_cast<size_t>(t) * f;
       for (int i = 0; i < f; ++i) {
-        out[i] = sum > 0.0 ? static_cast<float>(row[i] / sum * trees[s]) : 0.0f;
+        out[i] += in[i];
       }
       if (out_trees != nullptr) {
-        out_trees[target_of[s]] = trees[s];
+        out_trees[t] += trees[s];
       }
       active_host[s] = 0;
       --running;
@@ -1134,7 +1163,6 @@ void ForestCUDA(const RankedFeatures& x, const TargetSource& y, const Params& p,
   self.Alloc(num_targets);
   self.Upload(self_host.data(), num_targets);
   importance.Alloc(static_cast<size_t>(num_targets) * f);
-  importance.Zero();
   v.codes = codes.p;
   v.targets = targets.p;
   v.max_abs = max_abs.p;
@@ -1143,24 +1171,30 @@ void ForestCUDA(const RankedFeatures& x, const TargetSource& y, const Params& p,
   CUDASUCCESS_OR_FATAL(
       cudaFuncSetAttribute(ForestKernel, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(smem)));
   const int per_launch = std::max(1, 65536 / std::max(1, p.num_trees));  // short launches keep a display GPU responsive
-  for (int t = 0; t < num_targets; t += per_launch) {
-    ForestKernel<<<dim3(p.num_trees, std::min(per_launch, num_targets - t)), 32, smem>>>(v, t, smem_n);
-    CUDASUCCESS_OR_FATAL(cudaGetLastError());
-  }
   std::vector<int64_t> sums(static_cast<size_t>(num_targets) * f);
-  importance.Download(sums.data(), sums.size());
-  for (int t = 0; t < num_targets; ++t) {
-    double sum = 0.0;
-    const int64_t* in = sums.data() + static_cast<size_t>(t) * f;
-    for (int i = 0; i < f; ++i) {
-      sum += static_cast<double>(in[i]);
+  std::fill_n(out_importance, sums.size(), 0.0f);
+  for (int repeat = 0; repeat < p.num_repeats; ++repeat) {
+    v.key_offset = static_cast<int64_t>(repeat) * num_targets;
+    importance.Zero();
+    for (int t = 0; t < num_targets; t += per_launch) {
+      ForestKernel<<<dim3(p.num_trees, std::min(per_launch, num_targets - t)), 32, smem>>>(v, t, smem_n);
+      CUDASUCCESS_OR_FATAL(cudaGetLastError());
     }
-    for (int i = 0; i < f; ++i) {
-      out_importance[static_cast<size_t>(t) * f + i] = sum > 0.0 ? static_cast<float>(in[i] / sum) : 0.0f;
+    importance.Download(sums.data(), sums.size());
+#pragma omp parallel for schedule(static) num_threads(OMP_NUM_THREADS())
+    for (int t = 0; t < num_targets; ++t) {
+      double sum = 0.0;
+      const int64_t* in = sums.data() + static_cast<size_t>(t) * f;
+      for (int i = 0; i < f; ++i) {
+        sum += static_cast<double>(in[i]);
+      }
+      for (int i = 0; i < f && sum > 0.0; ++i) {
+        out_importance[static_cast<size_t>(t) * f + i] += static_cast<float>(in[i] / sum / p.num_repeats);
+      }
     }
-    if (out_trees != nullptr) {
-      out_trees[t] = p.num_trees;
-    }
+  }
+  if (out_trees != nullptr) {
+    std::fill_n(out_trees, num_targets, p.num_trees * p.num_repeats);
   }
 }
 

@@ -35,17 +35,20 @@ def many_target_importance(
         Targets, one per column. Sparse targets are passed on without making them dense.
     params : dict or None, optional (default=None)
         ``boosting``, ``device_type``, ``num_iterations``, ``learning_rate``, ``max_depth``, ``feature_fraction_bynode``,
-        ``bagging_fraction``, ``oob_early_stopping_window``, ``seed``, ``num_threads``, ``gpu_device_id`` and
-        ``max_concurrent_targets``. Other names are rejected.
+        ``bagging_fraction``, ``oob_early_stopping_window``, ``seed``, ``num_threads``, ``gpu_device_id``,
+        ``max_concurrent_targets`` and ``num_repeats``. Other names are rejected.
+        ``num_repeats=10`` trains ten independent models per target together and averages their importances, which
+        makes the ranking of features much less dependent on the seed and is far cheaper than ten calls.
     self_feature : array-like of shape (n_targets,) or None, optional (default=None)
         For each target, the column of ``X`` that is the target itself and must not explain it (-1 for none).
 
     Returns
     -------
     importance : numpy array of shape (n_targets, n_features)
-        Split gains. Each row sums to 1 for ``boosting="rf"`` and to the number of trees for ``boosting="gbdt"``.
+        Split gains. Each row sums to 1 for ``boosting="rf"`` and to the number of trees for ``boosting="gbdt"``,
+        averaged over the repeats.
     n_trees : numpy array of shape (n_targets,)
-        Trees grown for each target.
+        Trees grown for each target, summed over the repeats.
     """
     features = np.ascontiguousarray(X.toarray() if hasattr(X, "toarray") else X, dtype=np.float32)
     indptr = indices = None

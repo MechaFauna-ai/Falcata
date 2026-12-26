@@ -7134,7 +7134,8 @@ FALCATA_C_EXPORT int FLC_DecompressLosslessEncoding(const char* data,
  * ``boosting``, ``device_type`` (cpu, cuda), ``num_iterations``, ``learning_rate``, ``max_depth`` (1 to 4, gbdt only; rf
  * grows to purity), ``feature_fraction_bynode``, ``bagging_fraction`` (gbdt only; rf draws bootstrap samples),
  * ``oob_early_stopping_window`` (gbdt: stop a target when the mean out-of-bag improvement of its last trees is
- * negative; 0 disables), ``seed``, ``num_threads``, ``gpu_device_id``, ``max_concurrent_targets``.
+ * negative; 0 disables), ``seed``, ``num_threads``, ``gpu_device_id``, ``max_concurrent_targets``,
+ * ``num_repeats`` (independent models per target, trained together; importances are averaged over them).
  *
  * \param features       Row-major feature matrix (num_rows * num_features), finite values only
  * \param num_rows       Number of rows
@@ -7146,8 +7147,8 @@ FALCATA_C_EXPORT int FLC_DecompressLosslessEncoding(const char* data,
  * \param self_feature   Per target, the feature that is the target itself and must be left out (-1: none); nullable
  * \param parameters     Parameter string
  * \param[out] out_importance Row-major (num_targets * num_features). Each target's gains sum to 1 (rf) or to its number
- *                       of trees (gbdt)
- * \param[out] out_num_trees  Trees grown per target; nullable
+ *                       of trees (gbdt), averaged over the repeats
+ * \param[out] out_num_trees  Trees grown per target, summed over the repeats; nullable
  * \return 0 when succeed, -1 when failure happens
  */
 FALCATA_C_EXPORT int FLC_ManyTargetImportance(const float* features,

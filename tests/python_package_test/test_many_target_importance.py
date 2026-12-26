@@ -97,12 +97,28 @@ def test_cuda_agrees_with_cpu_as_well_as_two_seeds_agree(params, rows):
     assert abs(gpu_trees.mean() / cpu_trees.mean() - 1) < 0.1
 
 
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("params", [BOOST, FOREST], ids=["boost", "forest"])
+def test_repeats_equal_copies_of_the_targets(device, params):
+    X, Y, _ = _count_data()
+    own = np.arange(Y.shape[1]) % (X.shape[1] + 1) - 1
+    p = dict(params, device_type=device, seed=5)
+    copies, copy_trees = _run(X, np.hstack([Y] * 3), p, self_feature=np.tile(own, 3))
+    copies = copies.reshape(3, Y.shape[1], X.shape[1])
+    mean, trees = _run(X, Y, dict(p, num_repeats=3), self_feature=own, sparse=True)
+    np.testing.assert_allclose(mean, copies.mean(axis=0), rtol=1e-5, atol=1e-9)
+    np.testing.assert_array_equal(trees, copy_trees.reshape(3, -1).sum(axis=0))
+    assert not np.array_equal(copies[0], copies[1])
+
+
 def test_bad_input_is_rejected():
     X, Y, _ = _count_data()
     with pytest.raises(flc.basic.FalcataError, match="Unknown parameter"):
         _run(X, Y, dict(BOOST, no_such_parameter=1))
     with pytest.raises(flc.basic.FalcataError, match="max_depth"):
         _run(X, Y, dict(BOOST, max_depth=9))
+    with pytest.raises(flc.basic.FalcataError, match="num_repeats"):
+        _run(X, Y, dict(BOOST, num_repeats=0))
     with pytest.raises(ValueError, match="same rows"):
         _run(X[1:], Y, BOOST)
     X[0, 0] = np.nan

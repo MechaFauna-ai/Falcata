@@ -168,19 +168,25 @@ class FeatureOrder {
   int left_ = 0;
 };
 
-void WriteImportance(const std::vector<double>& gain, const double scale, float* out) {
+/*! \brief Add gains, normalised to sum to scale. */
+void AddImportance(const std::vector<double>& gain, const double scale, float* out) {
   double sum = 0.0;
   for (const double g : gain) {
     sum += g;
   }
   for (size_t i = 0; i < gain.size(); ++i) {
-    out[i] = sum > 0.0 ? static_cast<float>(gain[i] / sum * scale) : 0.0f;
+    out[i] += sum > 0.0 ? static_cast<float>(gain[i] / sum * scale) : 0.0f;
   }
 }
 
-}  // namespace
+/*! \brief The random stream of one repeat of a target. */
+std::mt19937_64 Stream(const Params& p, const TargetSource& y, const int t, const int repeat) {
+  return std::mt19937_64(p.seed * 0x9e3779b97f4a7c15ULL + static_cast<uint64_t>(t) +
+                         static_cast<uint64_t>(repeat) * static_cast<uint64_t>(y.num_targets()));
+}
 
-void BoostCPU(const RankedFeatures& x, const TargetSource& y, const Params& p, float* out_importance, int* out_trees) {
+void BoostOnce(const RankedFeatures& x, const TargetSource& y, const Params& p, const int repeat, float* out_importance,
+               int* out_trees) {
   const int n = x.num_rows, f = x.num_features,
             tries = std::max(1, std::min(f, static_cast<int>(p.feature_fraction * f)));
 #pragma omp parallel num_threads(NumThreads(p))
@@ -195,7 +201,7 @@ void BoostCPU(const RankedFeatures& x, const TargetSource& y, const Params& p, f
       std::fill(gain.begin(), gain.end(), 0.0);
       history.clear();
       order.Restart();
-      std::mt19937_64 rng(p.seed * 0x9e3779b97f4a7c15ULL + static_cast<uint64_t>(t));
+      std::mt19937_64 rng = Stream(p, y, t, repeat);
       const uint64_t keep = p.subsample >= 1.0 ? (1ULL << 32) : static_cast<uint64_t>(p.subsample * 4294967296.0);
       const int self = y.self_feature(t);
       int tree = 0;
@@ -290,15 +296,16 @@ void BoostCPU(const RankedFeatures& x, const TargetSource& y, const Params& p, f
           break;
         }
       }
-      WriteImportance(gain, tree, out_importance + static_cast<size_t>(t) * f);
+      AddImportance(gain, static_cast<double>(tree) / p.num_repeats, out_importance + static_cast<size_t>(t) * f);
       if (out_trees != nullptr) {
-        out_trees[t] = tree;
+        out_trees[t] += tree;
       }
     }
   }
 }
 
-void ForestCPU(const RankedFeatures& x, const TargetSource& y, const Params& p, float* out_importance, int* out_trees) {
+void ForestOnce(const RankedFeatures& x, const TargetSource& y, const Params& p, const int repeat, float* out_importance,
+                int* out_trees) {
   const int n = x.num_rows, f = x.num_features,
             tries = std::max(1, std::min(f, static_cast<int>(p.feature_fraction * f)));
 #pragma omp parallel num_threads(NumThreads(p))
@@ -320,7 +327,7 @@ void ForestCPU(const RankedFeatures& x, const TargetSource& y, const Params& p, 
       std::fill(gain.begin(), gain.end(), 0.0);
       const int self = y.self_feature(t);
       order.Restart();
-      std::mt19937_64 rng(p.seed * 0x9e3779b97f4a7c15ULL + static_cast<uint64_t>(t));
+      std::mt19937_64 rng = Stream(p, y, t, repeat);
       for (int tree = 0; tree < p.num_trees; ++tree) {
         std::fill(w.begin(), w.end(), 0);
         std::fill(tree_gain.begin(), tree_gain.end(), 0.0);
@@ -424,12 +431,34 @@ void ForestCPU(const RankedFeatures& x, const TargetSource& y, const Params& p, 
           }
         }
       }
-      WriteImportance(gain, 1.0, out_importance + static_cast<size_t>(t) * f);
+      AddImportance(gain, 1.0 / p.num_repeats, out_importance + static_cast<size_t>(t) * f);
       if (out_trees != nullptr) {
-        out_trees[t] = p.num_trees;
+        out_trees[t] += p.num_trees;
       }
     }
   }
+}
+
+template <typename Once>
+void Repeat(const Once& once, const RankedFeatures& x, const TargetSource& y, const Params& p, float* out_importance,
+            int* out_trees) {
+  std::fill_n(out_importance, static_cast<size_t>(y.num_targets()) * x.num_features, 0.0f);
+  if (out_trees != nullptr) {
+    std::fill_n(out_trees, y.num_targets(), 0);
+  }
+  for (int repeat = 0; repeat < p.num_repeats; ++repeat) {
+    once(x, y, p, repeat, out_importance, out_trees);
+  }
+}
+
+}  // namespace
+
+void BoostCPU(const RankedFeatures& x, const TargetSource& y, const Params& p, float* out_importance, int* out_trees) {
+  Repeat(BoostOnce, x, y, p, out_importance, out_trees);
+}
+
+void ForestCPU(const RankedFeatures& x, const TargetSource& y, const Params& p, float* out_importance, int* out_trees) {
+  Repeat(ForestOnce, x, y, p, out_importance, out_trees);
 }
 
 }  // namespace many_target

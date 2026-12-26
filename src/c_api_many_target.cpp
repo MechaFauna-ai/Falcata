@@ -5,6 +5,7 @@
 #include <Falcata/c_api.h>
 #include <Falcata/config.h>
 
+#include <cstdint>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -56,7 +57,8 @@ int FLC_ManyTargetImportance(const float* features, int32_t num_rows, int32_t nu
                                                          "seed",
                                                          "num_threads",
                                                          "gpu_device_id",
-                                                         "max_concurrent_targets"};
+                                                         "max_concurrent_targets",
+                                                         "num_repeats"};
   for (const auto& kv : given) {
     if (kKnown.count(kv.first) == 0) {
       Log::Fatal("Unknown parameter: %s", kv.first.c_str());
@@ -81,9 +83,14 @@ int FLC_ManyTargetImportance(const float* features, int32_t num_rows, int32_t nu
   Config::GetInt(given, "gpu_device_id", &p.gpu_device_id);
   Config::GetInt(given, "num_threads", &p.num_threads);
   Config::GetInt(given, "max_concurrent_targets", &p.max_concurrent_targets);
+  Config::GetInt(given, "num_repeats", &p.num_repeats);
   p.seed = static_cast<uint64_t>(seed);
   if (p.num_trees < 1 || p.max_concurrent_targets < 1 || p.early_stop_window < 0) {
     Log::Fatal("num_iterations and max_concurrent_targets must be positive");
+  }
+  if (p.num_repeats < 1 || static_cast<int64_t>(p.num_repeats) * num_targets > INT32_MAX ||
+      static_cast<int64_t>(p.num_repeats) * p.num_trees > INT32_MAX) {
+    Log::Fatal("num_repeats must be positive, and num_repeats times num_targets or num_iterations must fit 32 bits");
   }
   if (!p.forest && (p.max_depth < 1 || p.max_depth > 4)) {
     Log::Fatal("Boosted many-target trees support max_depth 1 to 4, got %d", p.max_depth);

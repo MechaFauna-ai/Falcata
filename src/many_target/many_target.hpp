@@ -22,6 +22,7 @@ struct Params {
   uint64_t seed = 0;
   int gpu_device_id = 0;
   int max_concurrent_targets = 2048;
+  int num_repeats = 1;  // independent models per target; importances are averaged over them
   int num_threads = 0;
 };
 
@@ -58,6 +59,11 @@ class TargetSource {
   int rows_, targets_;
 };
 
+/*
+ * All four write the mean importance over p.num_repeats independent models per target, and their total number of trees.
+ * Repeat k of target t draws from the same random stream as target t + k * num_targets would, so one call with repeats
+ * equals a call on that many copies of the targets.
+ */
 void BoostCPU(const RankedFeatures& x, const TargetSource& y, const Params& p, float* out_importance, int* out_trees);
 void ForestCPU(const RankedFeatures& x, const TargetSource& y, const Params& p, float* out_importance, int* out_trees);
 #ifdef USE_CUDA
