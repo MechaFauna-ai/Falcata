@@ -655,6 +655,12 @@ inline uint32_t ReadRawDenseBin(const DenseScoreNode& n, data_size_t row) {
     } else if (n.bit_kind == 4) {
       const uint8_t packed = static_cast<const uint8_t*>(n.data)[row >> 1];
       return static_cast<uint32_t>((packed >> ((row & 1) << 2)) & 0xf);
+    } else if (n.bit_kind == 2) {
+      const uint8_t packed = static_cast<const uint8_t*>(n.data)[row >> 2];
+      return static_cast<uint32_t>((packed >> ((row & 3) << 1)) & 0x3);
+    } else if (n.bit_kind == 1) {
+      const uint8_t packed = static_cast<const uint8_t*>(n.data)[row >> 3];
+      return static_cast<uint32_t>((packed >> (row & 7)) & 0x1);
     } else {
       return static_cast<uint32_t>(static_cast<const uint16_t*>(n.data)[row]);
     }
@@ -842,18 +848,19 @@ bool TryScoreDense(const Dataset* data,
     uint32_t max_bin = 0;
     uint32_t most_freq_bin = 0;
     const void* ptr = data->GetDenseFeatureData(fidx, &bit_type, &min_bin, &max_bin, &most_freq_bin);
-    if (ptr == nullptr || (bit_type != 4 && bit_type != 8 && bit_type != 16)) {
+    if (ptr == nullptr ||
+        (bit_type != 1 && bit_type != 2 && bit_type != 4 && bit_type != 8 && bit_type != 16)) {
       return false;
     }
     seen_bits |= bit_type;
 
     // Narrow min_bin, max_bin, and most_freq_bin to the backing DenseBin's VAL_T
-    // (uint8_t for 4/8-bit, uint16_t for 16-bit) before computing offset, matching
+    // (uint8_t for 1/2/4/8-bit, uint16_t for 16-bit) before computing offset, matching
     // DenseBinIterator<VAL_T, IS_4BIT>'s constructor verbatim for bit-identity.
     uint16_t min_b = 0;
     uint16_t max_b = 0;
     uint16_t mfb = 0;
-    if (bit_type == 4 || bit_type == 8) {
+    if (bit_type <= 8) {
       min_b = static_cast<uint8_t>(min_bin);
       max_b = static_cast<uint8_t>(max_bin);
       mfb = static_cast<uint8_t>(most_freq_bin);

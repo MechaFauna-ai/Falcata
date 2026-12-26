@@ -155,6 +155,10 @@
 %ignore FLC_BoosterExportTreeliteJsonOwned;
 %ignore FLC_BoosterExportOnnxOwned;
 %ignore FLC_BoosterExportPmmlOwned;
+%ignore FLC_DatasetCreateFromPackedBits;
+%ignore FLC_DatasetCreateFromPlinkBed;
+%ignore FLC_DatasetCreateFromPlinkPgen;
+%ignore FLC_DatasetGetFeatureBitWidths;
 %{
 /* Includes the header in the wrapper code */
 #include "../include/Falcata/export.h"

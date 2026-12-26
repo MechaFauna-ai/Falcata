@@ -1599,6 +1599,38 @@ class Dataset {
         sub_feature_index, bit_type, min_bin, max_bin, most_freq_bin);
   }
 
+  /*!
+  * \brief Construct a finalized Dataset directly from pre-populated dense sub-byte (1-bit/2-bit)
+  *        BinMappers and Bins without ever expanding values to bytes or floats on the host.
+  */
+  void ConstructFromPreloadedSubByte(
+      data_size_t num_data,
+      int num_total_features,
+      std::vector<std::unique_ptr<BinMapper>>&& mappers,
+      std::vector<std::unique_ptr<Bin>>&& bins,
+      const std::vector<std::string>& feature_names,
+      const Config& io_config);
+
+  /*!
+  * \brief Query per-feature stored bit width (1, 2, 4, 8, 16, 32; 0 if sparse or unused)
+  *        and total host bin bytes across all feature groups.
+  */
+  void GetFeatureBitWidths(std::vector<uint8_t>* out_bit_widths,
+                           uint64_t* out_host_bin_bytes) const;
+
+  static std::unique_ptr<Dataset> CreateFromPackedBits(
+      const uint8_t* data, int32_t nrow, int32_t ncol, int32_t bits_per_value,
+      int32_t row_major, int32_t bitorder_msb, int32_t missing_code, const char* parameters);
+
+  static std::unique_ptr<Dataset> CreateFromPlinkBed(
+      const char* bed_path, const char* bim_path, const char* fam_path,
+      int32_t n_samples, int32_t n_variants, int32_t a1_dosage,
+      int32_t load_fam_label, const char* parameters);
+
+  static std::unique_ptr<Dataset> CreateFromPlinkPgen(
+      const char* pgen_path, const char* pvar_path, const char* psam_path,
+      int32_t n_samples, int32_t n_variants, const char* parameters);
+
   #ifdef USE_CUDA
 
   /*! \brief Device columns for this dataset, uploaded on first use.

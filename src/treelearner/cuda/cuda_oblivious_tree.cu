@@ -110,6 +110,12 @@ __device__ __forceinline__ uint32_t ObliviousLoadBin(const ObliviousFeatureDesc&
   uint32_t bin = 0;
   if (d.bit_type == 8u) {
     bin = static_cast<uint32_t>(__ldg(col_ptr + data_idx));
+  } else if (d.bit_type == kBit1ColumnBitType) {
+    const uint8_t packed = __ldg(col_ptr + (data_idx >> 3));
+    bin = static_cast<uint32_t>((packed >> (data_idx & 7)) & 0x1u);
+  } else if (d.bit_type == kBit2ColumnBitType) {
+    const uint8_t packed = __ldg(col_ptr + (data_idx >> 2));
+    bin = static_cast<uint32_t>((packed >> ((data_idx & 3) << 1)) & 0x3u);
   } else if (d.bit_type == kNibbleColumnBitType) {
     const uint8_t packed = __ldg(col_ptr + (data_idx >> 1));
     bin = static_cast<uint32_t>((packed >> ((data_idx & 1) << 2)) & 0xfu);

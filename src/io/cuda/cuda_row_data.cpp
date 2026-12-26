@@ -127,9 +127,15 @@ int ConstructColumnCap() {
   return v;
 }
 
-// Read one bin value out of a raw host column (bit type 4/8/16/32).
+// Read one bin value out of a raw host column (bit type 1/2/4/8/16/32).
 inline uint8_t FetchColumnBin(const void* column_data, uint8_t column_bit_type, data_size_t row) {
-  if (column_bit_type == 4) {
+  if (column_bit_type == 1) {
+    const uint8_t* in = reinterpret_cast<const uint8_t*>(column_data);
+    return (in[row >> 3] >> (row & 7)) & 0x1;
+  } else if (column_bit_type == 2) {
+    const uint8_t* in = reinterpret_cast<const uint8_t*>(column_data);
+    return (in[row >> 2] >> ((row & 3) << 1)) & 0x3;
+  } else if (column_bit_type == 4) {
     const uint8_t* in = reinterpret_cast<const uint8_t*>(column_data);
     return (in[row >> 1] >> ((row & 1) << 2)) & 0xf;
   } else if (column_bit_type == 8) {
@@ -138,6 +144,26 @@ inline uint8_t FetchColumnBin(const void* column_data, uint8_t column_bit_type, 
     return static_cast<uint8_t>(reinterpret_cast<const uint16_t*>(column_data)[row]);
   } else {
     return static_cast<uint8_t>(reinterpret_cast<const uint32_t*>(column_data)[row]);
+  }
+}
+
+template <typename BIN_TYPE>
+void TransposeColumnTile1Bit(const void* column_data, data_size_t start, data_size_t end,
+                             int row_stride, BIN_TYPE* out_data) {
+  const uint8_t* in_data = reinterpret_cast<const uint8_t*>(column_data);
+  for (data_size_t row = start; row < end; ++row) {
+    out_data[static_cast<size_t>(row) * row_stride] =
+      static_cast<BIN_TYPE>((in_data[row >> 3] >> (row & 7)) & 0x1);
+  }
+}
+
+template <typename BIN_TYPE>
+void TransposeColumnTile2Bit(const void* column_data, data_size_t start, data_size_t end,
+                             int row_stride, BIN_TYPE* out_data) {
+  const uint8_t* in_data = reinterpret_cast<const uint8_t*>(column_data);
+  for (data_size_t row = start; row < end; ++row) {
+    out_data[static_cast<size_t>(row) * row_stride] =
+      static_cast<BIN_TYPE>((in_data[row >> 2] >> ((row & 3) << 1)) & 0x3);
   }
 }
 
@@ -197,6 +223,8 @@ CUDARowData::~CUDARowData() {}
 
 void CUDARowData::Init(const Dataset* train_data, TrainingShareStates* train_share_state) {
   used_device_transpose_ = false;
+  subbyte_columns_only_ = false;
+  dense_4bit_columns_only_ = false;
   if (num_feature_ == 0) {
     return;
   }
@@ -277,6 +305,37 @@ void CUDARowData::Init(const Dataset* train_data, TrainingShareStates* train_sha
     }
   }
   if (!is_sparse_) {
+    // Sub-byte 1-bit / 2-bit column-direct path: when any dense column uses 1-bit or 2-bit storage
+    // and resident per-feature CUDAColumnData is available, skip allocating a duplicate 4-bit/8-bit
+    // row-major matrix altogether. Each feature stays packed at its own optimal width (1/2/4/8/16/32 bits)
+    // on GPU, enabling mixed-width omics and fitting up to 8x larger matrices in VRAM.
+    if (bit_type_ == 8 && large_bin_partitions_.empty() && num_feature_partitions_ > 0 &&
+        train_data->device_type() == "cuda") {
+      std::vector<const void*> col_ptrs;
+      std::vector<uint8_t> col_bts;
+      if (CollectDenseColumnData(train_data, &col_ptrs, &col_bts)) {
+        int n1 = 0, n2 = 0, n4 = 0, n8p = 0;
+        size_t total_col_bytes = 0;
+        for (const uint8_t bt : col_bts) {
+          if (bt == 1) ++n1;
+          else if (bt == 2) ++n2;
+          else if (bt == 4) ++n4;
+          else ++n8p;
+          total_col_bytes += (static_cast<size_t>(num_data_) * static_cast<size_t>(bt) + 7) / 8;
+        }
+        const int num_total_cols = feature_partition_column_index_offsets_.back();
+        if ((n1 > 0 || n2 > 0) &&
+            TryGetColumnDataForDeviceTranspose(train_data, col_bts, num_total_cols) != nullptr) {
+          subbyte_columns_only_ = true;
+          is_4bit_packed_ = false;
+          dense_row_stride_ = 0;
+          Log::Info("CUDARowData: sub-byte column-direct mode (1-bit=%d, 2-bit=%d, 4-bit=%d, >=8-bit=%d cols), "
+                    "0.00 GiB row-major overhead, %.3f GiB resident column VRAM.",
+                    n1, n2, n4, n8p, static_cast<double>(total_col_bytes) / static_cast<double>(1ULL << 30));
+          return;
+        }
+      }
+    }
     if (is_4bit_packed_) {
       if (!(request_columns_only_ && InitDense4BitColumnsOnly(train_data))) {
         InitDense4BitData(train_data, reinterpret_cast<const uint8_t*>(host_data));
@@ -817,7 +876,11 @@ void CUDARowData::BuildDensePartitionedFromColumns(
             BIN_TYPE* column_out_data = partition_out_data + (column_index - partition_column_start);
             const void* one_column_data = column_data[column_index];
             const uint8_t column_bit_type = column_bit_types[column_index];
-            if (column_bit_type == 4) {
+            if (column_bit_type == 1) {
+              TransposeColumnTile1Bit<BIN_TYPE>(one_column_data, tile_start, tile_end, row_stride, column_out_data);
+            } else if (column_bit_type == 2) {
+              TransposeColumnTile2Bit<BIN_TYPE>(one_column_data, tile_start, tile_end, row_stride, column_out_data);
+            } else if (column_bit_type == 4) {
               TransposeColumnTile4Bit<BIN_TYPE>(one_column_data, tile_start, tile_end, row_stride, column_out_data);
             } else if (column_bit_type == 8) {
               TransposeColumnTile<BIN_TYPE, uint8_t>(one_column_data, tile_start, tile_end, row_stride, column_out_data);
@@ -850,8 +913,7 @@ const CUDAColumnData* CUDARowData::TryGetColumnDataForDeviceTranspose(
     size_t expected_total_bytes = 0;
     for (int c = 0; c < num_total_columns && c < static_cast<int>(column_bit_types.size()); ++c) {
       const uint8_t bt = column_bit_types[c];
-      const size_t bytes_per = (bt == 4 || bt == 8) ? 1 : (bt == 16 ? 2 : 4);
-      expected_total_bytes += static_cast<size_t>(num_data_) * bytes_per;
+      expected_total_bytes += (static_cast<size_t>(num_data_) * static_cast<size_t>(bt) + 7) / 8;
     }
     if (expected_total_bytes > kCUDAPerColumnMaxBytes) {
       return nullptr;
@@ -1043,7 +1105,7 @@ bool CUDARowData::InitDense4BitColumnsOnly(const Dataset* train_data) {
     return false;
   }
   for (const uint8_t bit_type : column_bit_types) {
-    if (bit_type != 4 && bit_type != 8) {
+    if (bit_type != 1 && bit_type != 2 && bit_type != 4 && bit_type != 8) {
       return false;
     }
   }
@@ -1087,11 +1149,13 @@ void CUDARowData::UploadDense4BitColumnsColMajor(uint8_t* dst, const int col_beg
         if (dense_column_bit_types_[c] == 4) {
           std::memcpy(out, dense_column_data_[c], column_bytes);
         } else {
-          const uint8_t* in = reinterpret_cast<const uint8_t*>(dense_column_data_[c]);
           for (size_t b = 0; b < column_bytes; ++b) {
             const data_size_t row = static_cast<data_size_t>(2 * b);
-            const uint8_t hi = row + 1 < num_data_ ? static_cast<uint8_t>(in[row + 1] & 0xf) : 0;
-            out[b] = static_cast<uint8_t>((in[row] & 0xf) | (hi << 4));
+            const uint8_t lo = FetchColumnBin(dense_column_data_[c], dense_column_bit_types_[c], row) & 0xf;
+            const uint8_t hi = row + 1 < num_data_
+                ? static_cast<uint8_t>(FetchColumnBin(dense_column_data_[c], dense_column_bit_types_[c], row + 1) & 0xf)
+                : 0;
+            out[b] = static_cast<uint8_t>(lo | (hi << 4));
           }
         }
       }

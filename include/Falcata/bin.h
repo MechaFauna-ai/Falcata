@@ -263,6 +263,29 @@ class BinMapper {
   inline BinType bin_type() const { return bin_type_; }
 
   /*!
+  * \brief Initialize a numerical BinMapper directly from known sub-byte (1-bit or 2-bit)
+  *        value bounds and counts without materializing float arrays on the host.
+  */
+  void InitSubByteNumerical(const std::vector<double>& upper_bounds,
+                            double min_val, double max_val,
+                            uint32_t default_bin, uint32_t most_freq_bin,
+                            MissingType missing_type, double sparse_rate,
+                            bool is_trivial) {
+    bin_type_ = BinType::NumericalBin;
+    bin_upper_bound_ = upper_bounds;
+    num_bin_ = static_cast<int>(upper_bounds.size());
+    min_val_ = min_val;
+    max_val_ = max_val;
+    default_bin_ = default_bin;
+    most_freq_bin_ = most_freq_bin;
+    missing_type_ = missing_type;
+    sparse_rate_ = sparse_rate;
+    is_trivial_ = is_trivial;
+    categorical_2_bin_.clear();
+    bin_2_categorical_.clear();
+  }
+
+  /*!
   * \brief Get bin info
   */
   inline std::string bin_info_string() const {
@@ -610,7 +633,7 @@ class Bin {
   virtual const void* GetColWiseData(uint8_t* bit_type, bool* is_sparse, BinIterator** bin_iterator) const = 0;
 
   /*!
-  * \brief Read-only access to raw contiguous storage for DenseBin (bit_type = 4, 8, 16, or 32).
+  * \brief Read-only access to raw contiguous storage for DenseBin (bit_type = 1, 2, 4, 8, 16, or 32).
   *        Returns nullptr for non-dense (e.g. SparseBin) implementations.
   */
   virtual const void* DenseData(uint8_t* /*bit_type*/) const { return nullptr; }
@@ -624,7 +647,25 @@ class Bin {
       const std::function<bool(data_size_t, uint32_t)>& fn) const {
     uint8_t bit_type = 0;
     if (const void* raw = DenseData(&bit_type); raw != nullptr) {
-      if (bit_type == 4) {
+      if (bit_type == 1) {
+        const uint8_t* ptr = reinterpret_cast<const uint8_t*>(raw);
+        for (data_size_t r = 0; r < num_data; ++r) {
+          const uint32_t v = (ptr[r >> 3] >> (r & 7)) & 0x1u;
+          if (v != 0u && !fn(r, v)) {
+            return false;
+          }
+        }
+        return true;
+      } else if (bit_type == 2) {
+        const uint8_t* ptr = reinterpret_cast<const uint8_t*>(raw);
+        for (data_size_t r = 0; r < num_data; ++r) {
+          const uint32_t v = (ptr[r >> 2] >> ((r & 3) << 1)) & 0x3u;
+          if (v != 0u && !fn(r, v)) {
+            return false;
+          }
+        }
+        return true;
+      } else if (bit_type == 4) {
         const uint8_t* ptr = reinterpret_cast<const uint8_t*>(raw);
         for (data_size_t r = 0; r < num_data; ++r) {
           const uint32_t v = (ptr[r >> 1] >> ((r & 1) << 2)) & 0xfu;

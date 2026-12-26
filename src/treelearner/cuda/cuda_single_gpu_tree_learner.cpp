@@ -1196,7 +1196,8 @@ void CUDASingleGPUTreeLearner::BuildCompactColumnView() {
   // compact_column_buffer_, blocking on cudaDeviceSynchronize(), and striding
   // 8-bit rows under split_packed_read8.
   CUDAColumnData* col_data = ColumnView();
-  if (FalcataPlan::Get().orig_split_view && col_data->has_original_column_view()) {
+  if (row_data->subbyte_columns_only() ||
+      (FalcataPlan::Get().orig_split_view && col_data->has_original_column_view())) {
     col_data->RestoreOriginalColumnView();
     compact_packed_view_active_ = false;
     static_packed_view_active_ = false;
@@ -1874,7 +1875,8 @@ void CUDASingleGPUTreeLearner::RefreshSeqEvalRowDataCompatible() {
   if (row_data == nullptr || col_data == nullptr) {
     return;
   }
-  if (row_data->is_sparse() || row_data->is_4bit_packed() || row_data->bit_type() != 8 ||
+  if (row_data->is_sparse() || row_data->is_4bit_packed() || row_data->subbyte_columns_only() ||
+      row_data->bit_type() != 8 ||
       row_data->num_feature_partitions() != 1 || row_data->NumLargeBinPartition() != 0) {
     return;
   }

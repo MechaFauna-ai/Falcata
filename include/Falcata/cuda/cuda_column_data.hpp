@@ -36,6 +36,24 @@ namespace Falcata {
  */
 constexpr uint8_t kNibbleColumnBitType = 5;
 
+/*! \brief 1-bit column-major packed encoding: 8 rows per byte, row r at bit (r & 7) of byte (r >> 3). */
+constexpr uint8_t kBit1ColumnBitType = 10;
+
+/*! \brief 2-bit column-major packed encoding: 4 rows per byte, row r at bits [(r & 3)*2 .. +1] of byte (r >> 2). */
+constexpr uint8_t kBit2ColumnBitType = 11;
+
+#ifdef __CUDACC__
+__device__ __forceinline__ uint32_t ReadSubByteColumnBin(const uint8_t* ptr, uint8_t bit_type, data_size_t row) {
+  if (bit_type == kBit1ColumnBitType) {
+    return static_cast<uint32_t>((ptr[row >> 3] >> (row & 7)) & 0x1u);
+  }
+  if (bit_type == kBit2ColumnBitType) {
+    return static_cast<uint32_t>((ptr[row >> 2] >> ((row & 3) << 1)) & 0x3u);
+  }
+  return static_cast<uint32_t>((ptr[row >> 1] >> ((row & 1) << 2)) & 0xfu);
+}
+#endif
+
 /*!
  * \brief Width code of a per-tree packed-view column read as one BYTE of an 8-bit row-major matrix: column c's
  * bin for row r is packed_column_data(c)[r * packed_column_stride(c)]. The 8-bit counterpart of the
@@ -323,6 +341,10 @@ class CUDAColumnData {
  private:
   template <bool IS_SPARSE, bool IS_4BIT, typename BIN_TYPE>
   void InitOneColumnData(const void* in_column_data, BinIterator* bin_iterator, CUDAVector<uint8_t>* out_column_data_pointer);
+
+  /*! \brief Upload a 1-, 2-, or 4-bit packed column without expanding it. */
+  void InitOneSubByteColumnData(const void* in_column_data, uint8_t bits_per_val,
+                                CUDAVector<uint8_t>* out_column_data_pointer);
 
   /*! \brief Upload a nibble-packed column without expanding it. */
   void InitOneNibbleColumnData(const void* in_column_data, CUDAVector<uint8_t>* out_column_data_pointer);

@@ -16,6 +16,7 @@ from typing import Optional as _Optional
 # and its dependencies as early as possible
 from ._version import _resolve_version_info
 from .basic import Booster, Dataset, Sequence, get_pickle_format, predict_many, register_logger, set_pickle_format
+from .bio_io import dataset_bit_widths, dataset_from_packed_bits, read_plink_bed, read_plink_pgen
 from .callback import EarlyStopException, early_stopping, log_evaluation, record_evaluation, reset_parameter
 from .cat_ctr import CatCTRPool
 from .catset_forest import CatSetForest
@@ -237,6 +238,10 @@ __all__ = [
     "QuickScorerModel",
     "available_compressors",
     "compress",
+    "dataset_bit_widths",
+    "dataset_from_packed_bits",
+    "read_plink_bed",
+    "read_plink_pgen",
     "export_fpga",
     "inspect_booster_structure",
     "predict_many",

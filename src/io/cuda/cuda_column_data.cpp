@@ -214,15 +214,18 @@ void CUDAColumnData::InitOneColumnData(const void* in_column_data, BinIterator* 
   out_column_data_pointer->MoveFrom(cuda_column_data, sizeof(BIN_TYPE) * cuda_column_data.Size());
 }
 
-void CUDAColumnData::InitOneNibbleColumnData(const void* in_column_data,
-                                             CUDAVector<uint8_t>* out_column_data_pointer) {
-  // Upload the nibbles as they already are. Expanding them to a byte per row
-  // here is what made a 4-bit dataset cost twice its size on the device; the
-  // readers understand kNibbleColumnBitType.
-  const size_t packed_bytes = (static_cast<size_t>(num_data_) + 1) / 2;
+void CUDAColumnData::InitOneSubByteColumnData(const void* in_column_data,
+                                              uint8_t bits_per_val,
+                                              CUDAVector<uint8_t>* out_column_data_pointer) {
+  const size_t packed_bytes = (static_cast<size_t>(num_data_) * static_cast<size_t>(bits_per_val) + 7) / 8;
   CUDAVector<uint8_t> cuda_column_data;
   cuda_column_data.InitFromHostMemory(reinterpret_cast<const uint8_t*>(in_column_data), packed_bytes);
   out_column_data_pointer->MoveFrom(cuda_column_data, packed_bytes);
+}
+
+void CUDAColumnData::InitOneNibbleColumnData(const void* in_column_data,
+                                             CUDAVector<uint8_t>* out_column_data_pointer) {
+  InitOneSubByteColumnData(in_column_data, 4, out_column_data_pointer);
 }
 
 bool CUDAColumnData::TryInitDenseColumnBatches(const std::vector<const void*>& column_data) {
@@ -246,7 +249,8 @@ bool CUDAColumnData::TryInitDenseColumnBatches(const std::vector<const void*>& c
   offsets.reserve(static_cast<size_t>(num_columns_) + 1);
   for (int c = 0; c < num_columns_; ++c) {
     const uint8_t bit_type = column_bit_type_[c];
-    if (column_data[c] == nullptr || (bit_type != 4 && bit_type != 8 && bit_type != 16 && bit_type != 32)) {
+    if (column_data[c] == nullptr ||
+        (bit_type != 1 && bit_type != 2 && bit_type != 4 && bit_type != 8 && bit_type != 16 && bit_type != 32)) {
       return false;
     }
     const size_t bytes = (static_cast<size_t>(num_data_) * bit_type + 7) / 8;
@@ -405,7 +409,11 @@ bool CUDAColumnData::TryInitDenseColumnBatches(const std::vector<const void*>& c
     }
     for (int c = first; c < end; ++c) {
       data_by_column_[c]->SetView(device + (offsets[c] - base), column_bytes[c]);
-      if (column_bit_type_[c] == 4) {
+      if (column_bit_type_[c] == 1) {
+        column_bit_type_[c] = kBit1ColumnBitType;
+      } else if (column_bit_type_[c] == 2) {
+        column_bit_type_[c] = kBit2ColumnBitType;
+      } else if (column_bit_type_[c] == 4) {
         column_bit_type_[c] = kNibbleColumnBitType;
       }
     }
@@ -448,12 +456,25 @@ void CUDAColumnData::Init(const int num_columns,
   // Skip when total size would exceed 8 GB; the caller (tree learner) will provide
   // a compact column view per tree via SetCompactColumnView.
   size_t expected_total_bytes = 0;
+  bool has_subbyte_1_or_2 = false;
   for (int c = 0; c < num_columns_; ++c) {
-    const int8_t bt = column_bit_type[c];
-    int bytes_per = (bt == 4 || bt == 8) ? 1 : (bt == 16 ? 2 : 4);
-    expected_total_bytes += static_cast<size_t>(num_data_) * bytes_per;
+    const uint8_t bt = column_bit_type[c];
+    if (bt == 1 || bt == 2) {
+      has_subbyte_1_or_2 = true;
+    }
+    expected_total_bytes += (static_cast<size_t>(num_data_) * static_cast<size_t>(bt) + 7) / 8;
   }
   size_t per_column_max_bytes = kCUDAPerColumnMaxBytes;
+  if (has_subbyte_1_or_2) {
+    // Sub-byte datasets skip allocating a duplicate row-major matrix in CUDARowData, so CUDAColumnData
+    // is the sole device copy and can safely utilize up to 80% of free VRAM (e.g. ~12.8 GiB on a 16 GiB GPU).
+    size_t free_vram = 0, total_vram = 0;
+    if (cudaMemGetInfo(&free_vram, &total_vram) == cudaSuccess) {
+      per_column_max_bytes = std::max<size_t>(per_column_max_bytes, (free_vram * 4) / 5);
+    } else {
+      (void)cudaGetLastError();
+    }
+  }
   if (const char* env = std::getenv("FALCATA_TEST_PER_COLUMN_MAX_BYTES");
       env != nullptr && std::isdigit(static_cast<unsigned char>(env[0]))) {
     char* endptr = nullptr;
@@ -487,11 +508,16 @@ void CUDAColumnData::Init(const int num_columns,
           // is dense column
           if (init_skipped_per_column_alloc_) {
             // (sparse columns take the other branch and are always materialized)
-            // Adjust column_bit_type_ for 4-bit case (which expanded to 8) and skip GPU alloc.
-            if (bit_type == 4) {
+            if (bit_type == 1 || bit_type == 2 || bit_type == 4) {
               column_bit_type_[column_index] = 8;
             }
             data_by_column_[column_index] = nullptr;
+          } else if (bit_type == 1) {
+            column_bit_type_[column_index] = kBit1ColumnBitType;
+            InitOneSubByteColumnData(column_data[column_index], 1, data_by_column_[column_index].get());
+          } else if (bit_type == 2) {
+            column_bit_type_[column_index] = kBit2ColumnBitType;
+            InitOneSubByteColumnData(column_data[column_index], 2, data_by_column_[column_index].get());
           } else if (bit_type == 4) {
             column_bit_type_[column_index] = kNibbleColumnBitType;
             InitOneNibbleColumnData(column_data[column_index], data_by_column_[column_index].get());
@@ -650,7 +676,15 @@ void CUDAColumnData::CopySubrow(
             continue;
           }
           const uint8_t bit_type = column_bit_type_[column_index];
-          if (bit_type == kNibbleColumnBitType) {
+          if (bit_type == kBit1ColumnBitType) {
+            CUDAVector<uint8_t> column_data;
+            column_data.Resize((num_used_indices_size + 7) / 8);
+            data_by_column_[column_index]->MoveFrom(column_data, column_data.Size());
+          } else if (bit_type == kBit2ColumnBitType) {
+            CUDAVector<uint8_t> column_data;
+            column_data.Resize((num_used_indices_size + 3) / 4);
+            data_by_column_[column_index]->MoveFrom(column_data, column_data.Size());
+          } else if (bit_type == kNibbleColumnBitType) {
             CUDAVector<uint8_t> column_data;
             column_data.Resize((num_used_indices_size + 1) / 2);
             data_by_column_[column_index]->MoveFrom(column_data, column_data.Size());
@@ -880,7 +914,11 @@ void CUDAColumnData::ResizeWhenCopySubrow(const data_size_t num_used_indices) {
         continue;
       }
       const uint8_t bit_type = column_bit_type_[column_index];
-      if (bit_type == kNibbleColumnBitType) {
+      if (bit_type == kBit1ColumnBitType) {
+        data_by_column_[column_index]->Resize((num_used_indices_size + 7) / 8);
+      } else if (bit_type == kBit2ColumnBitType) {
+        data_by_column_[column_index]->Resize((num_used_indices_size + 3) / 4);
+      } else if (bit_type == kNibbleColumnBitType) {
         data_by_column_[column_index]->Resize((num_used_indices_size + 1) / 2);
       } else if (bit_type == 8) {
         data_by_column_[column_index]->Resize(sizeof(uint8_t) * num_used_indices_size);
