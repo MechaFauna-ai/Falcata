@@ -261,7 +261,8 @@ __device__ __forceinline__ T ShuffleReduceMin(T value, T* shared_mem_buffer, con
 template <typename VAL_T, typename REDUCE_T>
 void ShuffleReduceMinGlobal(const VAL_T* values, size_t n, REDUCE_T* block_buffer);
 
-// Match ShuffleReduceMinWarp / ShuffleReduceMaxWarp comparison semantics (including NaN handling).
+// SelectMin compares as ShuffleReduceMinWarp does, NaN handling included. SelectMax ignores a NaN b but keeps a NaN a,
+// unlike the max() of ShuffleReduceMaxWarp, which drops either: callers must not pass a NaN a to SelectMax.
 template <typename T>
 __device__ __forceinline__ T SelectMin(const T a, const T b) {
   return (b < a) ? b : a;

@@ -1427,6 +1427,14 @@ def test_cuda_treeshap_bit_identical_comprehensive():
             12,
         ),
         (
+            "reg_zero_missing",
+            _base(objective="regression", max_depth=6, num_leaves=63, zero_as_missing=True),
+            X,
+            y,
+            {},
+            8,
+        ),
+        (
             "reg_d10",
             _base(objective="regression", max_depth=10, num_leaves=255, min_data_in_leaf=2),
             X,
@@ -1499,9 +1507,9 @@ def test_cuda_treeshap_bit_identical_comprehensive():
             X_mc_large = np.ascontiguousarray(rng.normal(size=(4_000, X_tr.shape[1])), dtype=np.float32)
             _assert_contrib_bit_identical(bst, X_mc_large)
 
-    # 2. Zero-cover tree edge case (internal_count / leaf_count == 0 -> exercises !no_zero_cover path)
+    # 2. Zero-as-missing tree with a zero-cover leaf (exercises !no_zero_cover and missing-value routing)
     bst_reg = lgb.train(
-        _base(objective="regression", max_depth=4, num_leaves=15),
+        _base(objective="regression", max_depth=4, num_leaves=15, zero_as_missing=True),
         lgb.Dataset(X, y),
         num_boost_round=4,
     )

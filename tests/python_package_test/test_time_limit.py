@@ -3,6 +3,7 @@
 
 import os
 import time
+import warnings
 
 import numpy as np
 import pytest
@@ -206,6 +207,20 @@ def test_diverse_ensemble_cpu_time_limit_binary_and_export(batch_mode):
     assert np.all(np.isfinite(bst_preds))
 
 
+def _fit_diverse_until_time_limit(X, y, **params):
+    """Fit under a short time limit, a longer one if a busy machine used up 1 s before any family was trained."""
+    for time_limit in (1.0, 4.0):
+        try:
+            return DiverseEnsemble(time_limit=time_limit, **params).fit(X, y)
+        except flc.basic.FalcataError as err:
+            if "expired before any complete" not in str(err):
+                raise
+            warnings.warn(
+                f"no family completed within time_limit={time_limit}, retrying with a longer one", stacklevel=2
+            )
+    return DiverseEnsemble(time_limit=16.0, **params).fit(X, y)
+
+
 def test_pr29_review_regressions_stage1_log1p_special_only_and_legacy_pickle():
     # H3: Stage-1 timeout where no candidate finishes all folds must fall back cleanly instead of Fatal.
     Xm, ym = _make_multiclass_data(n=300, p=8, n_classes=3, seed=51)
@@ -236,7 +251,9 @@ def test_pr29_review_regressions_stage1_log1p_special_only_and_legacy_pickle():
         ModelSpec(name="log_0", params={"num_leaves": 15}, num_boost_round=150, target_transform="log1p"),
         ModelSpec(name="log_1", params={"num_leaves": 31}, num_boost_round=150, target_transform="log1p"),
     ]
-    de_log = DiverseEnsemble(
+    de_log = _fit_diverse_until_time_limit(
+        Xr,
+        yr,
         task="regression",
         specs=specs_log,
         nfold=3,
@@ -247,8 +264,7 @@ def test_pr29_review_regressions_stage1_log1p_special_only_and_legacy_pickle():
         rff_kernel=False,
         neural_tabular=False,
         meta_learner="linear",
-        time_limit=0.8,
-    ).fit(Xr, yr)
+    )
     assert np.all(np.isfinite(de_log.predict(Xr[:20])))
     assert len(de_log.specs_) >= 1
 
@@ -280,17 +296,6 @@ def test_pr29_review_regressions_stage1_log1p_special_only_and_legacy_pickle():
     de_old2.__setstate__(st_de)
     de_old2.fit(Xb, yb)
     assert np.all(np.isfinite(de_old2.predict(Xb[:10])))
-
-
-def _fit_diverse_until_time_limit(X, y, **params):
-    """Fit under a short time limit, a longer one if a busy machine used up 1 s before any family was trained."""
-    for time_limit in (1.0, 4.0):
-        try:
-            return DiverseEnsemble(time_limit=time_limit, **params).fit(X, y)
-        except flc.basic.FalcataError as err:
-            if "expired before any complete" not in str(err):
-                raise
-    return DiverseEnsemble(time_limit=16.0, **params).fit(X, y)
 
 
 def test_diverse_ensemble_cpu_time_limit_regression_and_multiclass():

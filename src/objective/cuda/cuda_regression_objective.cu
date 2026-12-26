@@ -1246,9 +1246,10 @@ void CUDARegressionPoissonLoss::LaunchCheckLabelKernel() const {
 namespace {
 
 // cuda_plan key gradient_fp64_lean for Poisson regression: exp(x) from LeanExp (~6 FP64 ops vs libdevice exp's ~25),
-// relative error < 2^-46.5 (total vs libdevice exp < 2^-46 = 128 double ULPs of exp_score). Gradient cancellation in (exp_score - label) amplifies error by exp_score / |exp_score - label|; the
-// settled-float check guarantees every double within a >2x safety margin rounds to the exact same float as the
-// original double path, otherwise falling back to libdevice exp. Compiled out under SCORE_T_USE_DOUBLE.
+// relative error < 2^-46.5 (total vs libdevice exp < 2^-46 = 128 double ULPs of exp_score). Gradient cancellation in
+// (exp_score - label) amplifies error by exp_score / |exp_score - label|; the settled-float check guarantees every
+// double within a >2x safety margin rounds to the exact same float as the original double path, otherwise falling back
+// to libdevice exp. Compiled out under SCORE_T_USE_DOUBLE.
 template <bool USE_WEIGHT>
 __device__ __forceinline__ bool PoissonLean(const double score, const label_t label_raw, const double exp_max_delta_step,
                                             const score_t weight_raw, float* out_gradient, float* out_hessian) {
