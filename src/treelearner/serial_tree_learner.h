@@ -476,6 +476,8 @@ class SerialTreeLearner: public TreeLearner {
   std::vector<int8_t> is_feature_used_scratch_;
   std::vector<int8_t> smaller_node_used_features_scratch_;
   std::vector<int8_t> larger_node_used_features_scratch_;
+  std::vector<int> smaller_node_feature_list_scratch_;
+  std::vector<int> larger_node_feature_list_scratch_;
   std::vector<AlignedSplitInfo> smaller_best_splits_;
   std::vector<AlignedSplitInfo> larger_best_splits_;
   std::vector<AlignedSplitInfo> thread_split_scratch_;

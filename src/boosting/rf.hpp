@@ -716,6 +716,9 @@ class RF : public GBDT {
    *        trees fit.
    */
   bool GrowForestGroup() {
+    if (tree_learner_->IsWideColParallelMode()) {
+      return false;
+    }
     std::vector<int> trained;
     for (int c = 0; c < num_tree_per_iteration_; ++c) {
       if (class_need_train_[c]) {

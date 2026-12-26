@@ -173,6 +173,8 @@ void CUDASingleGPUTreeLearner::Init(const Dataset* train_data, bool is_constant_
   if (!skip_global_plan) {
     FalcataPlan::ResolveFromConfig(*config_);
   }
+  wide_mode_requested_ = !multi_gpu_worker && !forest_slot_ &&
+                         CUDAWideTreeLearner::CanUse(train_data, config_, col_sampler_);
   SerialTreeLearner::Init(train_data, is_constant_hessian);
   num_threads_ = OMP_NUM_THREADS();
   // use the first gpu by default (preserve rank-assigned device under NCCL or feature-parallel multi-GPU)
@@ -180,6 +182,11 @@ void CUDASingleGPUTreeLearner::Init(const Dataset* train_data, bool is_constant_
     gpu_device_id_ = config_->gpu_device_id >= 0 ? config_->gpu_device_id : 0;
   }
   SetCUDADevice(gpu_device_id_, __FILE__, __LINE__);
+  if (wide_mode_requested_) {
+    cuda_wide_tree_learner_.reset(new CUDAWideTreeLearner(config_, gpu_device_id_));
+    cuda_wide_tree_learner_->Init(train_data_, config_, col_sampler_, is_constant_hessian);
+    return;
+  }
   if (cuda_tree_stream_ == nullptr) {
     CUDASUCCESS_OR_FATAL(cudaStreamCreate(&cuda_tree_stream_));
   }
@@ -608,6 +615,7 @@ void CUDASingleGPUTreeLearner::SyncHistFP32() {
 }
 
 void CUDASingleGPUTreeLearner::BeforeTrain() {
+  if (cuda_wide_tree_learner_ != nullptr) return;
 #ifdef FALCATA_WHOLE_MAP_ONLY_FAULT_TEST
   WholeMapOnlyFaultCheckpoint(this, WholeMapOnlyFaultPoint::BeforeRootReuse);
 #endif
@@ -1661,6 +1669,10 @@ void CUDASingleGPUTreeLearner::EnsureClassicColumnView() {
 }
 
 void CUDASingleGPUTreeLearner::AddPredictionToScore(const Tree* tree, double* out_score) const {
+  if (cuda_wide_tree_learner_ != nullptr) {
+    cuda_wide_tree_learner_->AddPredictionToScore(tree, out_score, boosting_on_cuda_);
+    return;
+  }
   if (config_->linear_tree && last_tree_is_linear_ && tree->is_linear()) {
     EnsureLeafMapMaterialized();
     // Linear tree: score += leaf_const + sum(coeff * raw_feat), NaN -> leaf_output.
@@ -1700,10 +1712,14 @@ void CUDASingleGPUTreeLearner::AddPredictionToScore(const Tree* tree, double* ou
 }
 
 void CUDASingleGPUTreeLearner::RestoreBagOrder() {
+  if (cuda_wide_tree_learner_ != nullptr) return;
   cuda_data_partition_->RestoreBagOrder();
 }
 
 const int* CUDASingleGPUTreeLearner::CUDATrainingLeafMap() const {
+  if (cuda_wide_tree_learner_ != nullptr) {
+    return cuda_wide_tree_learner_->device_leaf_map();
+  }
   // Post-pruning merges leaves after partition; honest mode only partitions
   // structure rows in cuda_data_partition_ (estimation rows are routed
   // separately), so DART's training leaf cache must route all rows via the tree.
@@ -7916,6 +7932,10 @@ Tree* CUDASingleGPUTreeLearner::Train(const score_t* gradients,
     // the CPU learner
     return new Tree(2, false, false);
   }
+  if (cuda_wide_tree_learner_ != nullptr) {
+    col_sampler_.ResetByTree();
+    return cuda_wide_tree_learner_->Train(gradients, hessians, &col_sampler_, boosting_on_cuda_);
+  }
   // a forest slot sharing the booster learner's views follows a regime it chose anew since (a parameter reset)
   cuda_histogram_constructor_->FollowSourceViews();
   MaybeInitColMajorFill();
@@ -9317,6 +9337,11 @@ void CUDASingleGPUTreeLearner::ResolveQuantBins(bool is_constant_hessian) {
 void CUDASingleGPUTreeLearner::ResetTrainingData(
   const Dataset* train_data,
   bool is_constant_hessian) {
+  if (cuda_wide_tree_learner_ != nullptr) {
+    SerialTreeLearner::ResetTrainingData(train_data, is_constant_hessian);
+    cuda_wide_tree_learner_->Init(train_data_, config_, col_sampler_, is_constant_hessian);
+    return;
+  }
   // cuda_plan key compact_prefill_dt: the last tree's prefill may still be running on its own stream and reading
   // the old data's buffers; it finishes before anything below resizes or frees them
   InvalidatePrefillMeta();
@@ -9431,6 +9456,11 @@ void CUDASingleGPUTreeLearner::ResetIsConstantHessian(bool is_constant_hessian) 
 }
 
 void CUDASingleGPUTreeLearner::ResetConfig(const Config* config) {
+  if (cuda_wide_tree_learner_ != nullptr) {
+    SerialTreeLearner::ResetConfig(config);
+    cuda_wide_tree_learner_->ResetConfig(config, col_sampler_);
+    return;
+  }
   // cuda_plan key compact_prefill_dt: the last tree's prefill finishes before any buffer below is resized
   InvalidatePrefillMeta();
   nccl_rs_plan_valid_ = false;
@@ -11072,6 +11102,10 @@ Tree* CUDASingleGPUTreeLearner::FinalizeTrainAsync(AsyncTrainState* state) {
 
 void CUDASingleGPUTreeLearner::SetBaggingData(const Dataset* /*subset*/,
   const data_size_t* used_indices, data_size_t num_data) {
+  if (cuda_wide_tree_learner_ != nullptr) {
+    cuda_wide_tree_learner_->SetBaggingData(used_indices, num_data);
+    return;
+  }
   seq_eval_deferred_leaf_map_ = false;
   seq_eval_deferred_num_leaves_ = 0;
   oblivious_partition_deferred_ = false;
@@ -11102,6 +11136,7 @@ void CUDASingleGPUTreeLearner::RenewTreeOutputForClass(
     std::function<double(const label_t*, int)> residual_getter,
     data_size_t total_num_data, const data_size_t* bag_indices,
     data_size_t bag_cnt, const double* train_score) const {
+  if (cuda_wide_tree_learner_ != nullptr) return;
   CHECK(tree->is_cuda_tree());
   CUDATree* cuda_tree = reinterpret_cast<CUDATree*>(tree);
   if (obj != nullptr && obj->IsRenewTreeOutput()) {
@@ -11628,6 +11663,7 @@ const CUDACountHistCodes* CUDASingleGPUTreeLearner::CountHistCodesForTree() {
 
 void CUDASingleGPUTreeLearner::ResetBoostingOnGPU(const bool boosting_on_cuda) {
   boosting_on_cuda_ = boosting_on_cuda;
+  if (cuda_wide_tree_learner_ != nullptr) return;
   cuda_gradients_.Clear();
   cuda_hessians_.Clear();
   if (!boosting_on_cuda_) {

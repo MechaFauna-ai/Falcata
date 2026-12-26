@@ -573,6 +573,24 @@ Learning Control Parameters
 
    -  random seed for ``feature_fraction``
 
+-  ``split_select_weights`` :raw-html:`<a id="split_select_weights" title="Permalink to this parameter" href="#split_select_weights">&#x1F517;&#xFE0E;</a>`, default = ``None``, type = multi-double
+
+   -  per-feature non-negative sampling weights for ``feature_fraction`` and ``feature_fraction_bynode`` (matching ranger's ``split.select.weights``)
+
+   -  length must equal the number of input features; empty uses uniform sampling
+
+-  ``always_split_variables`` :raw-html:`<a id="always_split_variables" title="Permalink to this parameter" href="#always_split_variables">&#x1F517;&#xFE0E;</a>`, default = ``None``, type = multi-int
+
+   -  0-based feature indices always included in every node's candidate split set alongside sampled features (matching ranger's ``always.split.variables``)
+
+-  ``feature_groups`` :raw-html:`<a id="feature_groups" title="Permalink to this parameter" href="#feature_groups">&#x1F517;&#xFE0E;</a>`, default = ``None``, type = multi-int
+
+   -  0-based group/block ID per feature for blockForest-style per-group feature sampling at each node
+
+-  ``feature_group_weights`` :raw-html:`<a id="feature_group_weights" title="Permalink to this parameter" href="#feature_group_weights">&#x1F517;&#xFE0E;</a>`, default = ``None``, type = multi-double
+
+   -  optional per-group non-negative split gain multipliers (length equal to number of ``feature_groups``)
+
 -  ``extra_trees`` :raw-html:`<a id="extra_trees" title="Permalink to this parameter" href="#extra_trees">&#x1F517;&#xFE0E;</a>`, default = ``false``, type = bool, aliases: ``extra_tree``
 
    -  use extremely randomized trees

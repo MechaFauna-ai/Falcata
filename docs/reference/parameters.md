@@ -472,6 +472,31 @@ default = `2`, type = int
 
 - random seed for `feature_fraction`
 
+#### split_select_weights
+
+default = `None`, type = multi-double
+
+- per-feature non-negative sampling weights for `feature_fraction` and `feature_fraction_bynode` (matching ranger's `split.select.weights`)
+- length must equal the number of input features; empty uses uniform sampling
+
+#### always_split_variables
+
+default = `None`, type = multi-int
+
+- 0-based feature indices always included in every node's candidate split set alongside sampled features (matching ranger's `always.split.variables`)
+
+#### feature_groups
+
+default = `None`, type = multi-int
+
+- 0-based group/block ID per feature for blockForest-style per-group feature sampling at each node
+
+#### feature_group_weights
+
+default = `None`, type = multi-double
+
+- optional per-group non-negative split gain multipliers (length equal to number of `feature_groups`)
+
 #### extra_trees
 
 default = `false`, type = bool, aliases: `extra_tree`

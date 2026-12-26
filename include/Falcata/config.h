@@ -525,6 +525,27 @@ struct Config {
   // desc = random seed for ``feature_fraction``
   int feature_fraction_seed = 2;
 
+  // type = multi-double
+  // default = None
+  // desc = per-feature non-negative sampling weights for ``feature_fraction`` and ``feature_fraction_bynode`` (matching ranger's ``split.select.weights``)
+  // desc = length must equal the number of input features; empty uses uniform sampling
+  std::vector<double> split_select_weights;
+
+  // type = multi-int
+  // default = None
+  // desc = 0-based feature indices always included in every node's candidate split set alongside sampled features (matching ranger's ``always.split.variables``)
+  std::vector<int> always_split_variables;
+
+  // type = multi-int
+  // default = None
+  // desc = 0-based group/block ID per feature for blockForest-style per-group feature sampling at each node
+  std::vector<int> feature_groups;
+
+  // type = multi-double
+  // default = None
+  // desc = optional per-group non-negative split gain multipliers (length equal to number of ``feature_groups``)
+  std::vector<double> feature_group_weights;
+
   // alias = extra_tree
   // desc = use extremely randomized trees
   // desc = if set to ``true``, when evaluating node splits Falcata will check only one randomly-chosen threshold for each feature
