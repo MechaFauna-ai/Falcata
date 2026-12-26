@@ -27,6 +27,8 @@ EXACT_ARRAYS = ("fold_ids", "oof")
 # Fields that are numbers computed from blended values; everything else is a decision.
 NUMERIC_FIELDS = ("losses", "l2_oof_metric", "intercept", "threshold")
 IGNORED_FIELDS = ("seconds", "traceback")
+# Files of a run that are not the record of a fit.
+NOT_CELLS = ("speed", "record")
 
 
 def max_diff(a: np.ndarray, b: np.ndarray) -> float:
@@ -133,8 +135,8 @@ def main() -> None:
     if args.rule == "base-spread" and len(args.base) != 3:
         sys.exit("base-spread needs three base runs")
     head = args.head[0]
-    names = sorted(p.stem for p in args.base[0].glob("*.json") if p.stem != "speed")
-    missing = set(names) ^ {p.stem for p in head.glob("*.json") if p.stem != "speed"}
+    names = sorted(p.stem for p in args.base[0].glob("*.json") if p.stem not in NOT_CELLS)
+    missing = set(names) ^ {p.stem for p in head.glob("*.json") if p.stem not in NOT_CELLS}
     if not names or missing:
         sys.exit(f"base and head ran different cells: {sorted(missing)}")
     failed = 0

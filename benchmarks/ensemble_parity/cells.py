@@ -106,6 +106,18 @@ def sparse_binary() -> Data:
     return Data(X, (z + 0.5 * rng.standard_normal(5000) > 0).astype(np.float32), "binary")
 
 
+def balanced_pruned() -> Data:
+    """Return the balanced set plus 8 almost empty columns, so that sparse pruning applies."""
+    base = binary_balanced()
+    rng = np.random.default_rng(107)
+    X = base.X.copy()
+    for j in range(8):
+        col = rng.standard_normal(len(X))
+        col[rng.random(len(X)) < 0.99] = np.nan
+        X[f"empty{j}"] = col
+    return Data(X, base.y, base.task)
+
+
 DATASETS: Dict[str, Callable[[], Data]] = {
     "balanced": binary_balanced,
     "rare": binary_rare,
@@ -113,6 +125,7 @@ DATASETS: Dict[str, Callable[[], Data]] = {
     "multiclass": multiclass_uneven,
     "sparse": sparse_regression,
     "sparse_binary": sparse_binary,
+    "balanced_pruned": balanced_pruned,
 }
 DENSE = ("balanced", "rare", "regression", "multiclass")
 
@@ -133,7 +146,7 @@ class Cell(NamedTuple):
     name: str
     data: str
     kwargs: Dict[str, Any]
-    kind: str = "diverse"  # "diverse" or "ensemble"
+    kind: str = "diverse"  # "diverse", "ensemble" or "time_limit_check"
     select: bool = False  # also try every selector on the stored out-of-fold predictions
 
 
@@ -160,13 +173,35 @@ def correctness_cells() -> List[Cell]:
     diverse("standard", "balanced", tag="nested_ctr", cat_ctr=True, cat_ctr_nested=True)
     diverse("standard", "balanced", tag="repeats", n_repeats=2)
     diverse("standard", "balanced", tag="sigmoid2", base_params={"sigmoid": 2.0})
-    diverse("standard", "balanced", tag="compressed", compression="auto")
+    diverse("standard", "balanced", tag="compressed", compression="auto", parse_datetimes=True)
     diverse("standard", "balanced", tag="second_level", meta_learner="gbdt_residual")
     diverse("standard", "sparse_binary", tag="binary")
 
+    diverse("standard", "balanced", tag="weak_second_level", meta_learner="gbdt_residual", specs="weak")
+    diverse("standard", "balanced_pruned")
+    diverse("standard", "rare", tag="tomek_skipped", tomek_max_pairs=1)
+    diverse("standard", "balanced", tag="time_limit", time_limit=3600)
+    # A limit that is reached: only that the fit returns and predicts is recorded.
+    cells.append(Cell("time-limit-reached", "balanced", {"time_limit": 1}, kind="time_limit_check"))
+
+    # The rare set has a categorical with more bins than CUDA takes with quantized gradients.
     for policy in ("none", "subsample", "bootstrap", "rus", "ros", "weighted"):
-        cells.append(Cell(f"ensemble-{policy}", "rare", {"policy": policy}, kind="ensemble"))
+        kw = {"policy": policy, "params": {"use_quantized_grad": False}}
+        cells.append(Cell(f"ensemble-{policy}", "rare", kw, kind="ensemble"))
+    for policy in ("none", "rus"):
+        cells.append(Cell(f"ensemble-sparse-{policy}", "sparse_binary", {"policy": policy}, kind="ensemble"))
     return cells
+
+
+def processor_step_cell(cell: Cell) -> bool:
+    """Whether a cell is in the set that every step runs on the processor."""
+    if cell.kind == "ensemble":
+        return True
+    if cell.name.endswith("-user_specs"):
+        return True
+    if cell.name == "standard-rare-s0":
+        return True
+    return cell.name.startswith("fast-") and cell.name.endswith("-s0")
 
 
 SELECTORS_BINARY = (
@@ -193,6 +228,13 @@ SELECTORS_MULTICLASS = ("nn_logistic", "nn_logistic_simplex")
 
 # Speed block: (rows, member list, rounds, folds). "six"/"four" are fixed member lists.
 SPEED_SIZES = ((5_000, "six", 50, 5), (100_000, "standard", 50, 5), (1_000_000, "four", 50, 3))
+
+
+def weak_specs() -> List[Any]:
+    """Return two deliberately weak members, which leave the second level something to add."""
+    from falcata import ModelSpec  # noqa: PLC0415
+
+    return [ModelSpec(f"gbdt_depth{d}", {"max_depth": d, "learning_rate": 0.05}) for d in (1, 2)]
 
 
 def user_specs(n: int) -> List[Any]:
