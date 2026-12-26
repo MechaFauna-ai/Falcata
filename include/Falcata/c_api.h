@@ -9416,7 +9416,10 @@ FALCATA_C_EXPORT int falcata_export_fpga(BoosterHandle model,
                                          const char* options,
                                          const char* out_dir);
 
+/*! \brief Handle of a pre-binned shared feature matrix for fit_many. */
 typedef void* FitManyBinnedHandle;
+
+/*! \brief Handle of retained ensembles returned by FLC_FitManyRun with keep_models=1. */
 typedef void* FitManyModelHandle;
 
 /*!
