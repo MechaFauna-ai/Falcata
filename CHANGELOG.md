@@ -7,6 +7,10 @@ the dates each version was published on [PyPI](https://pypi.org/project/falcata/
 
 ## [1.5.0] - 2026-12-24
 
+- Fixed: two identical CUDA ensemble fits could give different models. The
+  validation loss was summed in varying order, so an unchanged model could count
+  as improved and restart the early-stopping patience. Folds with rounds that
+  find no split can now stop earlier than in 1.4.0.
 - Full binary, multiclass, regression, and imbalanced GPU AutoML in
   `DiverseEnsemble`: 2-stage GPU successive halving (`preset="max"` /
   `"tabarena"`), native zero-dependency C++/CUDA TabM-mini neural tabular zoo

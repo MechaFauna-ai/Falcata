@@ -634,6 +634,7 @@ CUDAEnsembleTrainer::CUDAEnsembleTrainer(const Dataset* train_data, const std::s
   CUDASUCCESS_OR_FATAL(cudaHostGetDevicePointer(reinterpret_cast<void**>(&mapped_bag_meta_dev_),
                                                 pinned_bag_meta_, 0));
   cuda_metric_buf_.Resize(members_.size());
+  cuda_loss_block_sums_.Resize(static_cast<size_t>(kMaxConcurrentSlots) * kEnsembleLossBlocks);
   CUDASUCCESS_OR_FATAL(cudaHostAlloc(reinterpret_cast<void**>(&pinned_metric_sums_),
                                      sizeof(double) * members_.size(), cudaHostAllocDefault));
 }
@@ -2627,14 +2628,15 @@ EnsembleTrainResult CUDAEnsembleTrainer::Train(const int num_iterations,
                 m.valid_indices_ptr, m.valid_cnt,
                 m.eff_valid_metric_kind, static_cast<double>(m.config.sigmoid),
                 static_cast<double>(m.config.focal_gamma), static_cast<double>(m.config.focal_alpha),
-                m.val_score_offset, out_slot, exec_stream, /*zero_output=*/false);
+                m.val_score_offset, LossBlockSums(w), out_slot, exec_stream, /*zero_output=*/false);
           } else {
             EnsembleLaunchValidLossSum(
                 m.cuda_scores.RawDataReadOnly(), cuda_labels_.RawDataReadOnly(), d_w,
                 m.valid_indices_ptr, m.valid_cnt,
                 m.eff_valid_metric_kind, static_cast<double>(m.config.sigmoid),
                 static_cast<double>(m.config.focal_gamma), static_cast<double>(m.config.focal_alpha),
-                m.val_score_offset, cuda_metric_buf_.RawData() + k, exec_stream, /*zero_output=*/true);
+                m.val_score_offset, LossBlockSums(w), cuda_metric_buf_.RawData() + k, exec_stream,
+                /*zero_output=*/true);
             CopyFromCUDADeviceToHostAsync<double>(
                 pinned_metric_sums_ + k, cuda_metric_buf_.RawDataReadOnly() + k,
                 1, exec_stream, __FILE__, __LINE__);
@@ -3433,12 +3435,13 @@ EnsembleTrainResult CUDAEnsembleTrainer::Train(const int num_iterations,
               EnsembleLaunchMulticlassValidLossSum(
                   m.cuda_scores.RawDataReadOnly(), cuda_labels_.RawDataReadOnly(), d_w,
                   m.valid_indices_ptr, m.valid_cnt, num_class_, num_data_,
-                  m.eff_valid_metric_kind, out_slot, eval_stream, /*zero_output=*/false);
+                  m.eff_valid_metric_kind, LossBlockSums(s0), out_slot, eval_stream, /*zero_output=*/false);
             } else {
               EnsembleLaunchMulticlassValidLossSum(
                   m.cuda_scores.RawDataReadOnly(), cuda_labels_.RawDataReadOnly(), d_w,
                   m.valid_indices_ptr, m.valid_cnt, num_class_, num_data_,
-                  m.eff_valid_metric_kind, cuda_metric_buf_.RawData() + k, eval_stream, /*zero_output=*/true);
+                  m.eff_valid_metric_kind, LossBlockSums(s0), cuda_metric_buf_.RawData() + k, eval_stream,
+                  /*zero_output=*/true);
               CopyFromCUDADeviceToHostAsync<double>(
                   pinned_metric_sums_ + k, cuda_metric_buf_.RawDataReadOnly() + k,
                   1, eval_stream, __FILE__, __LINE__);

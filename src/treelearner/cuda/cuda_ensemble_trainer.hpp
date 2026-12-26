@@ -129,6 +129,9 @@ struct EnsembleTrainResult {
   EnsembleRunStats stats;
 };
 
+/*! \brief Most blocks a validation loss reduction uses, and so the scratch one launch needs. */
+constexpr int kEnsembleLossBlocks = 512;
+
 /*!
  * \brief Batched single-GPU ensemble & all-folds-at-once CV trainer.
  *
@@ -625,6 +628,11 @@ class MultiGPUValidMeanBarrier {
 
   // Metric reduction buffers (pinned host + device partial buffer + deferred valid-loss history).
   CUDAVector<double> cuda_metric_buf_;
+  /*! \brief kEnsembleLossBlocks doubles per slot: a loss reduction's partial sums. */
+  CUDAVector<double> cuda_loss_block_sums_;
+  double* LossBlockSums(int slot) {
+    return cuda_loss_block_sums_.RawData() + static_cast<size_t>(slot) * kEnsembleLossBlocks;
+  }
   CUDAVector<double> cuda_valid_loss_history_;
   double* pinned_metric_sums_ = nullptr;
 };
@@ -660,7 +668,7 @@ void EnsembleLaunchValidLossSum(
     const double* scores, const label_t* labels, const label_t* data_weights,
     const data_size_t* valid_indices, data_size_t num_valid,
     EnsembleValidMetricKind metric_kind, double sigmoid, double focal_gamma, double focal_alpha,
-    double score_offset, double* out_sum_loss, cudaStream_t stream, bool zero_output = true);
+    double score_offset, double* block_sums, double* out_sum_loss, cudaStream_t stream, bool zero_output = true);
 
 void EnsembleLaunchMemberRowMultStats(
     const label_t* labels, const label_t* data_weights, const uint8_t* row_mult,
@@ -701,7 +709,7 @@ void EnsembleLaunchMulticlassValidLossSum(
     const double* scores, const label_t* labels, const label_t* data_weights,
     const data_size_t* valid_indices, data_size_t num_valid,
     int num_class, data_size_t num_data, EnsembleValidMetricKind metric_kind,
-    double* out_sum_loss, cudaStream_t stream, bool zero_output = true);
+    double* block_sums, double* out_sum_loss, cudaStream_t stream, bool zero_output = true);
 
 void EnsembleLaunchGatherMulticlassDouble(
     const double* src, const data_size_t* indices, data_size_t num_valid,
