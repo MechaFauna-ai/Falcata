@@ -31,6 +31,7 @@ exclude_docs: |
   /2026-12-13_diverse-tree-ensemble-automl-analysis.md
   /2026-12-13_diverse-trees-vs-sota-automl.md
   /2026-12-20_fpga-export-feasibility-report.md
+  /bio_audit.md
   /_static/**
   /_build/**
   /blog/**
