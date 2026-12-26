@@ -6,7 +6,7 @@
 Before anything is compared, every directory must hold exactly the cells its
 ``record.json`` names, and all directories must be made by the same scripts,
 device, setting and driver, the base runs by one build and the head runs by one
-build. A cell with an error, an incomplete record or an unused special path never
+build; no directory counts twice. A cell with an error, an incomplete record or an unused special path never
 passes. A cell that ran out of memory on the processor in every base run is
 counted as "not comparable: memory"; a selector refusal counts only where the
 cell declares it.
@@ -18,7 +18,8 @@ settings).
 base).
 ``stored``: the card with fixed settings, against 2 full base runs, plus a third
 for the cells on which the 2 differ. A cell on which the stored runs agree is
-``exact``. The list of members is equal in every run. Where tree models differ
+``exact``. The list of members and the number of fold models of each are equal in
+every run. Where tree models differ
 between base runs, those members are named and left out; the other members, their
 out-of-fold columns (every class) and losses, and every field that does not
 depend on the members' values are equal, and the rest is named as not compared.
@@ -253,8 +254,13 @@ def compare_stored(name: str, bases: List[Run], head: Run) -> "tuple[List[str], 
     if len(bases) < 3:
         return ["the stored runs differ: this cell needs a third one"], []
     runs = [*bases, head]
-    # The ordered list of members comes first.
-    for what, read in (("specs", lambda r: r.meta.get("specs")), ("members", lambda r: sorted(r.meta["members"]))):
+    # The ordered list of members comes first, with the number of fold models of each:
+    # a member whose trees vary is left out below, but none of its models may be lost.
+    for what, read in (
+        ("specs", lambda r: r.meta.get("specs")),
+        ("members", lambda r: sorted(r.meta["members"])),
+        ("fold models per member", lambda r: {k: len(v) for k, v in r.meta["members"].items()}),
+    ):
         if any(read(r) != read(first) for r in runs[1:]):
             return [f"the list of {what} is not the same in every run"], []
     specs = first.meta.get("specs") or []
@@ -468,6 +474,11 @@ def check_runs(bases: List[Path], heads: List[Path], rule: str) -> "tuple[List[d
     problems: List[str] = []
     notes: List[str] = []
     records = []
+    # One directory is one measurement, under whatever path it is given.
+    for what, runs in (("base", bases), ("head", heads)):
+        found = [run.stat() for run in runs if run.is_dir()]
+        if len({(s.st_dev, s.st_ino) for s in found}) != len(found):
+            problems.append(f"a {what} directory is given more than once")
     for run in [*bases, *heads]:
         record, wrong = read_record(run)
         problems += wrong

@@ -195,6 +195,56 @@ def test_a_varying_member_does_not_hide_a_field(judge, change):
     assert code == 1, text
 
 
+def folds(tag, count, member="0"):
+    """Return a cell whose ``member`` has ``count`` fold models that are its own."""
+    arrays, fields = varying(tag)
+    fields["members"] = {k: [f"tree{k}-{i}" for i in range(4)] for k in fields["members"]}
+    fields["members"][member] = [f"{tag}-{i}" for i in range(count)]
+    return arrays, fields
+
+
+@pytest.mark.parametrize(("count", "code"), [(4, 0), (0, 1), (3, 1), (5, 1)])
+def test_a_varying_member_keeps_its_fold_models(judge, count, code):
+    got, text = judge([folds("p", 4), folds("qq", 4), folds("rrr", 4)], [folds("ssss", count)], "stored")
+    assert got == code, text
+
+
+def test_a_member_without_models_passes_only_if_it_never_has_one(judge):
+    def run(tag, count):
+        arrays, fields = folds(tag, 4)
+        fields["members"]["1"] = ["x"] * count
+        return arrays, fields
+
+    bases = [run("p", 0), run("qq", 0), run("rrr", 0)]
+    code, text = judge(bases, [run("ssss", 0)], "stored")
+    assert code == 0, text
+
+
+@pytest.mark.parametrize("alias", ["same", "dotted", "link"])
+def test_a_directory_counts_only_once(tmp_path, monkeypatch, capsys, alias):
+    bases = [write(tmp_path / f"b{i}", {"x": varying(tag)}, device="cuda") for i, tag in enumerate(("p", "qq"))]
+    head = write(tmp_path / "h", {"x": varying("ssss")}, device="cuda", build="head")
+    again = {"same": bases[0], "dotted": tmp_path / "b1" / ".." / "b0", "link": tmp_path / "link"}[alias]
+    if alias == "link":
+        again.symlink_to(bases[0], target_is_directory=True)
+    code, text = run_judge(monkeypatch, capsys, [*bases, again], [head], "stored")
+    assert code == 1, text
+    assert "more than once" in text
+
+
+@pytest.mark.parametrize("group", ["base", "head"])
+def test_default_takes_no_directory_twice(tmp_path, monkeypatch, capsys, group):
+    bases = [write(tmp_path / f"b{i}", {"x": cell()}, setting="default") for i in range(5)]
+    heads = [write(tmp_path / "h", {"x": cell()}, setting="default", build="head")]
+    if group == "base":
+        bases[4] = bases[0]
+    else:
+        heads *= 2
+    code, text = run_judge(monkeypatch, capsys, bases, heads, "default")
+    assert code == 1, text
+    assert "more than once" in text
+
+
 def test_the_weak_second_level_cell_compares_its_members(tmp_path, monkeypatch, capsys):
     def run(name, tag, pred, **meta):
         arrays, fields = cell(**meta)

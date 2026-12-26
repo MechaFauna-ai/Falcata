@@ -320,8 +320,10 @@ def correctness(args: argparse.Namespace) -> None:
             sys.exit(f"{cell.name}: its process ended with {returncode}")
         # Out of address space can end the process before it writes its record.
         meta = cell_meta(cell)
-        if OUT_OF_MEMORY.search(errors):
+        found = [line for line in errors.splitlines() if OUT_OF_MEMORY.search(line)]
+        if found:
             meta["excluded"] = "memory"
+            meta["memory_error"] = found[-1][:500]
         else:
             meta["error"] = f"the process ended with {returncode}"
         np.savez_compressed(args.out / f"{cell.name}.npz")
