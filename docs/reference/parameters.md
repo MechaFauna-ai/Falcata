@@ -171,6 +171,7 @@ default = `scalar`, type = enum, options: `scalar`, `vector_leaf`
 - controls whether each tree leaf stores one output or a vector of outputs
 - `scalar` is the production path and remains the default
 - `vector_leaf` trains ONE shared-structure multi-output tree per iteration on CPU or CUDA for `multi_regression`, `multi_quantile`, `multiclass`, `multiclassova`, and `multi_label` (supporting arbitrary `num_class > 1` via SketchBoost gradient sketching when `num_class > 16` or `sketch_method != "none"`); with `objective=regression` it exposes the T=1 model and prediction plumbing
+- with quantized training, multi-target `vector_leaf` classification gets no automatic `max_delta_step` limit
 
 #### sketch_method
 
@@ -513,7 +514,7 @@ default = `false`, type = bool
 default = `-1.0`, type = double, aliases: `max_tree_output`, `max_leaf_output`
 
 - used to limit the max output of tree leaves
-- negative values select automatic stabilization: for `binary`, `multiclass` and `multiclassova` with GBDT (including GOSS) or DART, each constant-leaf tree's training step (excluding the initial class-prior offset) is limited to one unit of the sigmoid-scaled score (binary / OVA) or raw score (softmax)
+- negative values select automatic stabilization: for `binary`, `fairgbm`, `multiclass` and `multiclassova` with GBDT (including GOSS) or DART, each constant-leaf tree's training step (excluding the initial class-prior offset) is limited to one unit of the sigmoid-scaled score (binary / OVA) or raw score (softmax)
 - automatic stabilization prevents enormous Newton updates when classification Hessians approach zero; it is applied in both leaf outputs and split gains, on CPU and CUDA
 - `0` disables the constraint and restores the historical unbounded Newton update; use this explicitly to reproduce older classification benchmarks
 - positive values specify a raw leaf-output limit, with final max output `learning_rate * max_delta_step`, and override automatic stabilization
