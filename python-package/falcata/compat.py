@@ -123,21 +123,71 @@ except ImportError:
 
 
 def _is_scipy_spmatrix(obj: Any) -> "TypeGuard[scipy.sparse.spmatrix]":
-    """Check whether ``obj`` is a ``scipy.sparse.spmatrix`` without importing ``scipy``."""
+    """Check whether ``obj`` is a ``scipy.sparse`` matrix or sparse array without importing ``scipy``."""
     ss = sys.modules.get("scipy.sparse")
-    return ss is not None and isinstance(obj, ss.spmatrix)
+    if ss is None:
+        return False
+    sparray = getattr(ss, "sparray", None)
+    if sparray is not None:
+        return isinstance(obj, (ss.spmatrix, sparray))
+    return isinstance(obj, ss.spmatrix)
 
 
 def _is_scipy_csr(obj: Any) -> "TypeGuard[scipy.sparse.csr_matrix]":
-    """Check whether ``obj`` is a ``scipy.sparse.csr_matrix`` without importing ``scipy``."""
+    """Check whether ``obj`` is a ``scipy.sparse`` CSR matrix or CSR array without importing ``scipy``."""
     ss = sys.modules.get("scipy.sparse")
-    return ss is not None and isinstance(obj, ss.csr_matrix)
+    if ss is None:
+        return False
+    csr_array = getattr(ss, "csr_array", None)
+    if csr_array is not None:
+        return isinstance(obj, (ss.csr_matrix, csr_array))
+    return isinstance(obj, ss.csr_matrix)
 
 
 def _is_scipy_csc(obj: Any) -> "TypeGuard[scipy.sparse.csc_matrix]":
-    """Check whether ``obj`` is a ``scipy.sparse.csc_matrix`` without importing ``scipy``."""
+    """Check whether ``obj`` is a ``scipy.sparse`` CSC matrix or CSC array without importing ``scipy``."""
     ss = sys.modules.get("scipy.sparse")
-    return ss is not None and isinstance(obj, ss.csc_matrix)
+    if ss is None:
+        return False
+    csc_array = getattr(ss, "csc_array", None)
+    if csc_array is not None:
+        return isinstance(obj, (ss.csc_matrix, csc_array))
+    return isinstance(obj, ss.csc_matrix)
+
+
+"""anndata (lazy)"""
+
+
+def _is_anndata(obj: Any) -> bool:
+    """Check whether ``obj`` is an ``anndata.AnnData`` without eagerly importing ``anndata``."""
+    ad = sys.modules.get("anndata")
+    if ad is not None:
+        ad_cls = getattr(ad, "AnnData", None)
+        if ad_cls is not None and isinstance(obj, ad_cls):
+            return True
+    # Duck-type fallback for lightweight AnnData-compatible views / subclasses.
+    return (
+        type(obj).__name__ == "AnnData" and hasattr(obj, "X") and hasattr(obj, "var_names") and hasattr(obj, "layers")
+    )
+
+
+def _extract_anndata_matrix(
+    adata: Any,
+    layer: Optional[str] = None,
+) -> Tuple[Any, Optional[List[str]]]:
+    """Extract the matrix (``.X`` or ``.layers[layer]``) and ``var_names`` from AnnData without densifying."""
+    if layer is not None:
+        if layer not in adata.layers:
+            raise KeyError(f"Layer {layer!r} not found in AnnData.layers (available: {list(adata.layers.keys())}).")
+        mat = adata.layers[layer]
+    else:
+        mat = adata.X
+    if mat is None:
+        raise ValueError("AnnData matrix is None; pass a non-empty `.X` or specify `layer`.")
+    var_names: Optional[List[str]] = None
+    if hasattr(adata, "var_names") and adata.var_names is not None:
+        var_names = [str(v) for v in adata.var_names]
+    return mat, var_names
 
 
 """Arrow PyCapsule Interface"""

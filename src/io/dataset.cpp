@@ -2598,7 +2598,8 @@ void Dataset::CopySubrow(const Dataset* fullset,
 
   #ifdef USE_CUDA
   if (device_type_ == std::string("cuda")) {
-    if (fullset->has_cuda_column_data()) {
+    if (fullset->has_cuda_column_data() &&
+        !fullset->cuda_column_data()->has_compressed_sparse_columns()) {
       // Parent already resident: gather on the device and reuse this
       // subset's existing allocation. This is the bagging/GOSS steady
       // state, which re-subsets every iteration, so a host round trip
@@ -2609,9 +2610,9 @@ void Dataset::CopySubrow(const Dataset* fullset,
       }
       cuda_column_data_->CopySubrow(fullset->cuda_column_data(), used_indices, num_used_indices);
     } else {
-      // Parent is host-only: leave it that way. The child uploads its own
-      // rows on first device use, so subsetting a freshly loaded dataset
-      // never needs two copies resident.
+      // Parent is host-only or holds compressed sparse columns: upload the
+      // host-subsetted compressed sparse columns lazily on first use without
+      // densifying on GPU.
       metadata_.CreateCUDAMetadata(gpu_device_id_);
       ReleaseCUDAColumnData();
     }

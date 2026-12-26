@@ -1096,6 +1096,7 @@ default = `false`, type = bool
 
 - set this to `true` to treat all zero as missing values (including the unshown values in LibSVM / sparse matrices)
 - set this to `false` to use `na` for representing missing values
+- **Note on sparse inputs (CSR/CSC, AnnData, dgCMatrix)**: with the default `zero_as_missing=false`, both explicitly stored zeros and structurally absent entries mean numeric zero (`0.0`), never missing values (unlike XGBoost, which treats absent entries as missing)
 
 #### missing_sentinel
 

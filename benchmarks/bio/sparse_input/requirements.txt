@@ -1,0 +1,6 @@
+# Pinned reference environment for Feature 6 (Sparse input without densifying) benchmarks
+numpy==2.4.4
+scipy==1.17.1
+pandas==3.0.1
+anndata==0.13.5
+xgboost==3.5.0

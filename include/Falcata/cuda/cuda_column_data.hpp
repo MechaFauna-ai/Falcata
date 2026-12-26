@@ -34,6 +34,74 @@ namespace Falcata {
  * addresses the histogram constructor's packed MATRIX -- one nibble per row at
  * a fixed shift, rows a stride apart. Same width, different addressing.
  */
+/*!
+ * \brief Compressed sparse per-column GPU encoding for unbundled SparseBin columns.
+ *
+ * Buffer layout (8-byte header + sorted non-default entries, zero dense num_data allocation):
+ *   bytes [0..4):                          uint32_t nnz
+ *   bytes [4..8):                          uint32_t reserved (0)
+ *   bytes [8..8 + nnz*4):                  uint32_t row_indices[nnz] (strictly ascending)
+ *   bytes [8 + nnz*4 .. + nnz*sizeof(T)):  BIN_TYPE bin_values[nnz]  (T = uint8/16/32)
+ *
+ * Absent rows evaluate to 0 (the feature's most-frequent bin in SparseBin encoding).
+ */
+constexpr uint8_t kSparse8ColumnBitType = 1;
+constexpr uint8_t kSparse16ColumnBitType = 2;
+constexpr uint8_t kSparse32ColumnBitType = 3;
+
+inline bool IsSparseColumnBitType(uint8_t bit_type) {
+  return bit_type == kSparse8ColumnBitType ||
+         bit_type == kSparse16ColumnBitType ||
+         bit_type == kSparse32ColumnBitType;
+}
+
+#ifdef __CUDACC__
+template <typename BIN_TYPE>
+__device__ __forceinline__ uint32_t ReadCUDASparseColumnBin(const uint8_t* __restrict__ ptr,
+                                                            const data_size_t row) {
+  const uint32_t nnz = __ldg(reinterpret_cast<const uint32_t*>(ptr));
+  if (nnz == 0u) return 0u;
+  const uint32_t* rows = reinterpret_cast<const uint32_t*>(ptr + 8);
+  const uint32_t target = static_cast<uint32_t>(row);
+  uint32_t lo = 0u;
+  uint32_t hi = nnz;
+  while (lo < hi) {
+    const uint32_t mid = lo + ((hi - lo) >> 1);
+    const uint32_t r = __ldg(rows + mid);
+    if (r < target) {
+      lo = mid + 1u;
+    } else {
+      hi = mid;
+    }
+  }
+  if (lo < nnz && __ldg(rows + lo) == target) {
+    const BIN_TYPE* vals = reinterpret_cast<const BIN_TYPE*>(
+        ptr + 8 + static_cast<size_t>(nnz) * sizeof(uint32_t));
+    return static_cast<uint32_t>(__ldg(vals + lo));
+  }
+  return 0u;
+}
+
+__device__ __forceinline__ uint32_t ReadCUDASparseColumnBinByType(
+    const uint8_t* __restrict__ ptr, const uint8_t bit_type, const data_size_t row) {
+  if (bit_type == kSparse8ColumnBitType) {
+    return ReadCUDASparseColumnBin<uint8_t>(ptr, row);
+  } else if (bit_type == kSparse16ColumnBitType) {
+    return ReadCUDASparseColumnBin<uint16_t>(ptr, row);
+  } else {
+    return ReadCUDASparseColumnBin<uint32_t>(ptr, row);
+  }
+}
+
+template <typename BIN_TYPE>
+struct CUDASparseColumnReader {
+  const uint8_t* ptr;
+  __device__ __forceinline__ uint32_t operator[](const data_size_t i) const {
+    return ReadCUDASparseColumnBin<BIN_TYPE>(ptr, i);
+  }
+};
+#endif  // __CUDACC__
+
 constexpr uint8_t kNibbleColumnBitType = 5;
 
 /*!
@@ -117,6 +185,10 @@ class CUDAColumnData {
     return column_index < static_cast<int>(column_is_sparse_.size()) &&
            column_is_sparse_[column_index] != 0;
   }
+
+  bool has_compressed_sparse_columns() const { return has_compressed_sparse_columns_; }
+
+  size_t sparse_device_bytes() const { return sparse_device_bytes_; }
 
   void CopySubrow(const CUDAColumnData* full_set, const data_size_t* used_indices, const data_size_t num_used_indices);
 
@@ -327,6 +399,13 @@ class CUDAColumnData {
   /*! \brief Upload a nibble-packed column without expanding it. */
   void InitOneNibbleColumnData(const void* in_column_data, CUDAVector<uint8_t>* out_column_data_pointer);
 
+  template <typename BIN_TYPE>
+  void InitOneSparseColumnData(BinIterator* bin_iterator,
+                               CUDAVector<uint8_t>* out_column_data_pointer,
+                               uint8_t* out_bit_type,
+                               size_t* out_device_bytes,
+                               bool* out_compressed);
+
   bool TryInitDenseColumnBatches(const std::vector<const void*>& column_data);
 
   void LaunchCopySubrowKernel(uint8_t* const* in_cuda_data_by_column);
@@ -370,6 +449,8 @@ class CUDAColumnData {
   std::vector<uint8_t> original_column_bit_type_;
   /*! \brief per column: bins came from a sparse bin iterator (see column_is_sparse) */
   std::vector<uint8_t> column_is_sparse_;
+  bool has_compressed_sparse_columns_ = false;
+  size_t sparse_device_bytes_ = 0;
   std::vector<uint32_t> feature_min_bin_;
   std::vector<uint32_t> feature_max_bin_;
   std::vector<uint32_t> feature_offset_;

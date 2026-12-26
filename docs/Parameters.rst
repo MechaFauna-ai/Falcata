@@ -1165,6 +1165,8 @@ Dataset Parameters
 
    -  set this to ``false`` to use ``na`` for representing missing values
 
+   -  **Note on sparse inputs (CSR/CSC, AnnData, dgCMatrix)**: with the default ``zero_as_missing=false``, both explicitly stored zeros and structurally absent entries mean numeric zero (``0.0``), never missing values (unlike XGBoost, which treats absent entries as missing)
+
 -  ``missing_sentinel`` :raw-html:`<a id="missing_sentinel" title="Permalink to this parameter" href="#missing_sentinel">&#x1F517;&#xFE0E;</a>`, default = ``""``, type = string
 
    -  raw feature value to treat as missing in dense matrix inputs, e.g. ``missing_sentinel=-1``; the value is rewritten to NaN before bin boundaries are found and before rows are binned, exactly as if the caller had converted it to NaN in a float matrix

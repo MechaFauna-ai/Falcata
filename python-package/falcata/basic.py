@@ -43,6 +43,8 @@ from .compat import (
     _ArrowCStreamLike,
     _ArrowLike,
     _export_arrow_c_stream,
+    _extract_anndata_matrix,
+    _is_anndata,
     _is_arrow_dataframe,
     _is_arrow_object,
     _is_arrow_series,
@@ -1975,6 +1977,8 @@ class _InnerPredictor:
                 empty_leaf_range = True
                 predict_type = _C_API_PREDICT_RAW_SCORE
 
+        if _is_anndata(data):
+            data, _ = _extract_anndata_matrix(data)
         if isinstance(data, np.ndarray):
             preds, nrow = self.__pred_for_np2d(
                 mat=data,
@@ -2750,14 +2754,19 @@ class Dataset:
         label_upper_bound: Optional[_FALCATA_LabelType] = None,
         era: Optional[_FALCATA_PositionType] = None,
         constraint_group: Optional[_FALCATA_PositionType] = None,
+        layer: Optional[str] = None,
     ):
         """Initialize Dataset.
 
         Parameters
         ----------
-        data : str, pathlib.Path, numpy array, pandas DataFrame, scipy.sparse, Sequence, list of Sequence, list of numpy array, pyarrow Table or polars DataFrame
+        data : str, pathlib.Path, numpy array, pandas DataFrame, scipy.sparse, AnnData, Sequence, list of Sequence, list of numpy array, pyarrow Table or polars DataFrame
             Data source of Dataset.
             If str or pathlib.Path, it represents the path to a text file (CSV, TSV, or LibSVM) or a Falcata Dataset binary file.
+            For sparse inputs (``scipy.sparse`` CSR/CSC matrices and arrays, or sparse ``AnnData``), binning runs
+            directly on the sparse representation without densifying. Both stored zeros and absent entries represent
+            numeric zero (``0.0``), never missing values (unlike XGBoost, which treats absent entries as missing);
+            pass ``params={"zero_as_missing": True}`` only if zeros should explicitly be treated as missing.
         label : list, numpy 1-D array, pandas Series / one-column DataFrame, pyarrow ChunkedArray, polars Series or None, optional (default=None)
             Label of the data.
         reference : Dataset or None, optional (default=None)
@@ -2815,6 +2824,7 @@ class Dataset:
         self._era_cleared = False
         self.constraint_group = constraint_group
         self._constraint_group_cleared = False
+        self.layer = layer
         self.init_score = init_score
         self.feature_name: _FALCATA_FeatureNameConfiguration = feature_name
         self.categorical_feature: _FALCATA_CategoricalFeatureConfiguration = categorical_feature
@@ -3133,7 +3143,12 @@ class Dataset:
             self.pandas_categorical = reference.pandas_categorical
             categorical_feature = reference.categorical_feature
         data_obj: Union[_FALCATA_TrainDataType, _PandasColumnTable]
-        if isinstance(data, pd_DataFrame):
+        if _is_anndata(data):
+            ad_mat, ad_var_names = _extract_anndata_matrix(data, layer=self.layer)
+            data_obj = ad_mat
+            if feature_name == "auto" and ad_var_names is not None:
+                feature_name = ad_var_names
+        elif isinstance(data, pd_DataFrame):
             if _should_use_pandas_columnar(data, params=params):
                 data_obj, feature_name, categorical_feature, self.pandas_categorical = _columns_from_pandas(
                     data=data,
@@ -8393,6 +8408,9 @@ class Booster:
                 "predict() no longer takes use_fil: the Forest Inference Library path was removed; Falcata predicts "
                 "on the GPU with its own CUDA predictor (see the device argument)"
             )
+        if _is_anndata(data):
+            ad_layer = kwargs.pop("layer", None)
+            data, _ = _extract_anndata_matrix(data, layer=ad_layer)
         is_ndarray = type(data) is np.ndarray
         is_exact_df = type(data) is pd_DataFrame
         is_exact_csr = _is_scipy_csr(data) and type(data).__module__.startswith("scipy.sparse")
