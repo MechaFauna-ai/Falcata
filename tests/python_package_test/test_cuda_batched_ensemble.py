@@ -1801,3 +1801,81 @@ def test_ensemble_early_stopping_sees_an_unchanged_loss_as_unchanged(objective):
     first, second = fit(), fit()
     assert [b.num_trees() for b in first] == [(1 + patience) * num_class] * len(first)
     assert [_tree_md5(b) for b in first] == [_tree_md5(b) for b in second]
+
+
+@cuda_only
+@pytest.mark.parametrize("case", ["binary", "multiclass", "rf_breiman"])
+def test_ensemble_weighted_fits_are_identical(case):
+    """Non-integer row weights: init score, class weights and forest leaf sums do not depend on addition order."""
+    X, z = _make_regression_data(n=200_000, f=8)
+    y = (z > 0).astype(np.float32)
+    weight = np.random.default_rng(3).uniform(0.001, 1000.0, len(y)).astype(np.float32)
+    params = {"objective": "binary", "device_type": "cuda", "deterministic": True, "num_leaves": 15, "verbose": -1}
+    params["cuda_plan"] = "auto,nonquant_deterministic:on"
+    if case == "multiclass":
+        y = np.digitize(z, np.quantile(z, [0.5, 0.8])).astype(np.float32)
+        params.update(objective="multiclass", num_class=3)
+    elif case == "rf_breiman":
+        params.update(boosting="rf", rf_breiman_leaves=True, bagging_freq=1, bagging_fraction=0.7)
+
+    def fit():
+        ens = flc.Ensemble(params, members=5, num_boost_round=5)
+        ens.fit(flc.Dataset(X, label=y, weight=weight, params=params), fold_ids=np.arange(len(y)) % 5)
+        return [_tree_md5(b) for b in ens.boosters_]
+
+    first = fit()
+    for _ in range(9):
+        assert fit() == first
+
+
+def _weight_range_case(case, num_class):
+    """Rows and weights whose sums no common fixed-point scale can hold; folds are row index modulo 5."""
+    n = 199_998
+    X = np.random.default_rng(5).standard_normal((n, 4)).astype(np.float32)
+    y = (np.random.default_rng(6).permutation(n) % num_class).astype(np.float32)
+    if case == "tiny":
+        weight = np.full(n, 1e-25, dtype=np.float32)
+    else:
+        weight = np.ones(n, dtype=np.float32)
+        weight[0] = 1e30  # held out of member 0
+    return X, y, weight
+
+
+def _first_member_trees(params, X, y, weight):
+    ens = flc.Ensemble(params, members=5, num_boost_round=1)
+    ens.fit(flc.Dataset(X, label=y, weight=weight, params=params), fold_ids=np.arange(len(y)) % 5)
+    return ens.boosters_[0]
+
+
+@cuda_only
+@pytest.mark.parametrize("case", ["tiny", "huge_held_out"])
+def test_ensemble_class_weights_match_a_cpu_reference(case):
+    """A member that cannot split starts each class at the log of its share of the training weight."""
+    X, y, weight = _weight_range_case(case, 3)
+    params = {"objective": "multiclass", "num_class": 3, "device_type": "cuda", "min_gain_to_split": 1e12}
+    params["verbose"] = -1
+    booster = _first_member_trees(params, X, y, weight)
+    train = np.arange(len(y)) % 5 != 0
+    sums = np.bincount(y[train].astype(int), weights=weight[train].astype(np.float64), minlength=3)
+    values = [t["tree_structure"]["leaf_value"] for t in booster.dump_model()["tree_info"]]
+    np.testing.assert_allclose(values, np.log(sums / sums.sum()), rtol=1e-12)
+
+
+@cuda_only
+@pytest.mark.parametrize("case", ["tiny", "huge_held_out"])
+def test_ensemble_breiman_leaves_match_a_cpu_reference(case):
+    """An unsmoothed Breiman leaf is the log-odds of the weighted positive share of its training rows."""
+    X, y, weight = _weight_range_case(case, 2)
+    y = ((X[:, 0] + X[:, 1] * y) > 0).astype(np.float32)
+    params = {"objective": "binary", "boosting": "rf", "rf_breiman_leaves": True, "rf_leaf_smoothing": 0.0}
+    params.update(device_type="cuda", feature_fraction=0.75, num_leaves=7, min_sum_hessian_in_leaf=0.0, verbose=-1)
+    booster = _first_member_trees(params, X, y, weight)
+    train = np.arange(len(y)) % 5 != 0
+    leaves = booster.predict(X[train], pred_leaf=True).reshape(-1)
+    w = weight[train].astype(np.float64)
+    total = np.bincount(leaves, weights=w)
+    share = np.bincount(leaves, weights=w * y[train]) / total
+    share = np.clip(share, 1e-6, 1 - 1e-6)
+    expected = np.log(share / (1 - share))
+    got = [booster.get_leaf_output(0, leaf) for leaf in range(len(total))]
+    np.testing.assert_allclose(got, expected, rtol=1e-9, atol=1e-12)

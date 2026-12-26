@@ -412,7 +412,7 @@ void EnsembleLaunchValidLossSum(
   if (num_valid <= 0) {
     return;
   }
-  const int blocks = std::min(kEnsembleLossBlocks, CUDABlockCount(num_valid, kEnsembleBlock));
+  const int blocks = std::min(kEnsembleSumBlocks, CUDABlockCount(num_valid, kEnsembleBlock));
   EnsembleValidLossSumKernel<<<blocks, kEnsembleBlock, 0, stream>>>(
       scores, labels, data_weights, valid_indices, num_valid,
       static_cast<int>(metric_kind), sigmoid, focal_gamma, focal_alpha, score_offset, block_sums);
@@ -431,6 +431,7 @@ __global__ void EnsembleMemberRowMultStatsKernel(
     const uint8_t* __restrict__ row_mult,
     const data_size_t num_data,
     const int is_binary,
+    double* __restrict__ block_sums,
     EnsembleMemberInitStats* __restrict__ out_stats) {
   static_assert(kEnsembleBlock == 256, "Second-stage warp reduction assumes 8 warps (kEnsembleBlock == 256).");
   __shared__ double s_sum_l[kEnsembleBlock / 32];
@@ -506,8 +507,8 @@ __global__ void EnsembleMemberRowMultStatsKernel(
       vg |= __shfl_down_sync(0xffffffffu, vg, off);
     }
     if (lane == 0) {
-      atomicAdd(&out_stats->sum_l, vl);
-      atomicAdd(&out_stats->sum_w, vw);
+      block_sums[blockIdx.x] = vl;
+      block_sums[gridDim.x + blockIdx.x] = vw;
       if (vp > 0u) atomicAdd(&out_stats->cnt_pos, vp);
       if (vn > 0u) atomicAdd(&out_stats->cnt_neg, vn);
       if (vg != 0u) atomicOr(&out_stats->has_gt1, 1u);
@@ -520,18 +521,78 @@ __global__ void EnsembleMemberRowMultStatsKernel(
 void EnsembleLaunchMemberRowMultStats(
     const label_t* labels, const label_t* data_weights, const uint8_t* row_mult,
     const data_size_t num_data, const bool is_binary,
-    EnsembleMemberInitStats* out_stats, cudaStream_t stream) {
+    double* block_sums, EnsembleMemberInitStats* out_stats, cudaStream_t stream) {
   CUDASUCCESS_OR_FATAL(cudaMemsetAsync(out_stats, 0, sizeof(EnsembleMemberInitStats), stream));
   if (num_data <= 0) {
     return;
   }
-  const int blocks = std::min(512, CUDABlockCount(num_data, kEnsembleBlock));
+  const int blocks = std::min(kEnsembleSumBlocks, CUDABlockCount(num_data, kEnsembleBlock));
   EnsembleMemberRowMultStatsKernel<<<blocks, kEnsembleBlock, 0, stream>>>(
-      labels, data_weights, row_mult, num_data, is_binary ? 1 : 0, out_stats);
+      labels, data_weights, row_mult, num_data, is_binary ? 1 : 0, block_sums, out_stats);
+  CUDASUCCESS_OR_FATAL(cudaGetLastError());
+  EnsembleDeterministicSumDoubleKernel<<<1, kEnsembleBlock, 0, stream>>>(block_sums, blocks, &out_stats->sum_l);
+  EnsembleDeterministicSumDoubleKernel<<<1, kEnsembleBlock, 0, stream>>>(block_sums + blocks, blocks, &out_stats->sum_w);
   CUDASUCCESS_OR_FATAL(cudaGetLastError());
 }
 
 namespace {
+
+// Adds a finite value to a sum of kExactSumDigits digits (see ExactSumDigit).
+__device__ __forceinline__ void AtomicAddExact(ExactSumDigit* digits, const double value) {
+  if (value == 0.0) {
+    return;
+  }
+  int exponent = 0;
+  unsigned long long mantissa =  // NOLINT(runtime/int)
+      static_cast<unsigned long long>(ldexp(frexp(fabs(value), &exponent), 53));  // NOLINT(runtime/int)
+  const int zeros = __ffsll(static_cast<long long>(mantissa)) - 1;  // NOLINT(runtime/int)
+  mantissa >>= zeros;
+  const int position = exponent - 53 + zeros - kExactSumMinExponent;
+  const int shift = position & 31;
+  // value = mantissa * 2^position in three digits below 2^32; a float weight fills only the first two.
+  const unsigned long long low = (mantissa & 0xffffffffULL) << shift;  // NOLINT(runtime/int)
+  const unsigned long long high = (mantissa >> 32) << shift;  // NOLINT(runtime/int)
+  const unsigned long long middle = (low >> 32) + (high & 0xffffffffULL);  // NOLINT(runtime/int)
+  const unsigned long long parts[3] = {  // NOLINT(runtime/int)
+      low & 0xffffffffULL, middle & 0xffffffffULL, (high >> 32) + (middle >> 32)};
+  // atomicAdd has no signed 64-bit form; two's complement addition is the same bits.
+  unsigned long long* bits = reinterpret_cast<unsigned long long*>(digits + (position >> 5));  // NOLINT(runtime/int)
+#pragma unroll
+  for (int i = 0; i < 3; ++i) {
+    if (parts[i] != 0ULL) {
+      atomicAdd(bits + i, value < 0.0 ? 0ULL - parts[i] : parts[i]);
+    }
+  }
+}
+
+// Carries the digits into [0, 2^32), all but the last, which keeps the sign.
+__device__ __forceinline__ void CarryExactSum(ExactSumDigit* digits) {
+  for (int i = 0; i + 1 < kExactSumDigits; ++i) {
+    const ExactSumDigit carry = digits[i] >> 32;
+    digits[i] &= 0xffffffffLL;
+    digits[i + 1] += carry;
+  }
+}
+
+__device__ __forceinline__ double ExactSumValue(const ExactSumDigit* sum) {
+  ExactSumDigit digits[kExactSumDigits];
+  for (int i = 0; i < kExactSumDigits; ++i) {
+    digits[i] = sum[i];
+  }
+  CarryExactSum(digits);
+  const bool negative = digits[kExactSumDigits - 1] < 0;
+  if (negative) {
+    for (int i = 0; i < kExactSumDigits; ++i) {
+      digits[i] = -digits[i];
+    }
+    CarryExactSum(digits);
+  }
+  double value = 0.0;
+  for (int i = kExactSumDigits - 1; i >= 0; --i) {
+    value += ldexp(static_cast<double>(digits[i]), 32 * i + kExactSumMinExponent);
+  }
+  return negative ? -value : value;
+}
 
 __global__ void EnsembleBreimanAccumLeafKernel(
     const int* __restrict__ row_to_leaf,
@@ -540,11 +601,8 @@ __global__ void EnsembleBreimanAccumLeafKernel(
     const label_t* __restrict__ labels,
     const label_t* __restrict__ data_weights,
     const uint8_t* __restrict__ row_mult,
-    const double label_w_neg,
-    const double label_w_pos,
     const int num_leaves,
-    double* __restrict__ sum_wy,
-    double* __restrict__ sum_w) {
+    ExactSumDigit* __restrict__ sums) {
   const data_size_t i = static_cast<data_size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   if (i >= bag_cnt) {
     return;
@@ -558,24 +616,22 @@ __global__ void EnsembleBreimanAccumLeafKernel(
   if (leaf < 0 || leaf >= num_leaves) {
     return;
   }
-  const bool is_pos = (__ldg(labels + row) > 0);
+  const int cls = (__ldg(labels + row) > 0) ? 1 : 0;
   double w = (data_weights != nullptr) ? static_cast<double>(__ldg(data_weights + row)) : 1.0;
   if (rm > 1u) {
     w *= static_cast<double>(rm);
   }
-  w *= is_pos ? label_w_pos : label_w_neg;
   if (w <= 0.0) {
     return;
   }
-  atomicAdd(sum_w + leaf, w);
-  if (is_pos) {
-    atomicAdd(sum_wy + leaf, w);
-  }
+  // Per leaf: the negative rows' weight, then the positive rows'.
+  AtomicAddExact(sums + (2 * static_cast<size_t>(leaf) + cls) * kExactSumDigits, w);
 }
 
 __global__ void EnsembleBreimanFinalizeLeafKernel(
-    const double* __restrict__ sum_wy,
-    const double* __restrict__ sum_w,
+    const ExactSumDigit* __restrict__ sums,
+    const double label_w_neg,
+    const double label_w_pos,
     const double safe_prior,
     const double safe_alpha,
     const double inv_sig,
@@ -585,8 +641,12 @@ __global__ void EnsembleBreimanFinalizeLeafKernel(
   if (leaf >= num_leaves) {
     return;
   }
-  const double denom = sum_w[leaf] + safe_alpha;
-  const double p_hat = (denom > 0.0) ? ((sum_wy[leaf] + safe_alpha * safe_prior) / denom) : safe_prior;
+  const ExactSumDigit* leaf_sums = sums + 2 * static_cast<size_t>(leaf) * kExactSumDigits;
+  // A class whose label factor is not positive does not count.
+  const double sum_neg = fmax(label_w_neg, 0.0) * ExactSumValue(leaf_sums);
+  const double sum_pos = fmax(label_w_pos, 0.0) * ExactSumValue(leaf_sums + kExactSumDigits);
+  const double denom = sum_neg + sum_pos + safe_alpha;
+  const double p_hat = (denom > 0.0) ? ((sum_pos + safe_alpha * safe_prior) / denom) : safe_prior;
   const double pc = fmin(1.0 - 1e-6, fmax(1e-6, p_hat));
   out_leaf_values[leaf] = log(pc / (1.0 - pc)) * inv_sig;
 }
@@ -598,18 +658,16 @@ void EnsembleLaunchBreimanBinaryRFLeaves(
     const label_t* labels, const label_t* data_weights, const uint8_t* row_mult,
     const double prior, const double alpha, const double sigmoid,
     const double label_w_neg, const double label_w_pos,
-    const int num_leaves, double* scratch_2l, double* out_leaf_values, cudaStream_t stream) {
+    const int num_leaves, ExactSumDigit* digits, double* out_leaf_values, cudaStream_t stream) {
   if (num_leaves <= 0 || out_leaf_values == nullptr) {
     return;
   }
-  CUDASUCCESS_OR_FATAL(cudaMemsetAsync(scratch_2l, 0, sizeof(double) * 2 * static_cast<size_t>(num_leaves), stream));
-  double* sum_wy = scratch_2l;
-  double* sum_w = scratch_2l + num_leaves;
+  const size_t digit_bytes = sizeof(ExactSumDigit) * 2 * kExactSumDigits * static_cast<size_t>(num_leaves);
+  CUDASUCCESS_OR_FATAL(cudaMemsetAsync(digits, 0, digit_bytes, stream));
   if (bag_cnt > 0 && (num_leaves == 1 || row_to_leaf != nullptr)) {
     const int blocks = CUDABlockCount(bag_cnt, kEnsembleBlock);
     EnsembleBreimanAccumLeafKernel<<<blocks, kEnsembleBlock, 0, stream>>>(
-        row_to_leaf, bag_indices, bag_cnt, labels, data_weights, row_mult,
-        label_w_neg, label_w_pos, num_leaves, sum_wy, sum_w);
+        row_to_leaf, bag_indices, bag_cnt, labels, data_weights, row_mult, num_leaves, digits);
     CUDASUCCESS_OR_FATAL(cudaGetLastError());
   }
   const double safe_prior = std::min(1.0 - 1e-6, std::max(1e-6, prior));
@@ -617,7 +675,8 @@ void EnsembleLaunchBreimanBinaryRFLeaves(
   const double inv_sig = (std::fabs(sigmoid) > kEpsilon) ? (1.0 / sigmoid) : 1.0;
   const int leaf_blocks = CUDABlockCount(num_leaves, kEnsembleBlock);
   EnsembleBreimanFinalizeLeafKernel<<<leaf_blocks, kEnsembleBlock, 0, stream>>>(
-      sum_wy, sum_w, safe_prior, safe_alpha, inv_sig, num_leaves, out_leaf_values);
+      digits, label_w_neg, label_w_pos, safe_prior, safe_alpha, inv_sig, num_leaves,
+      out_leaf_values);
   CUDASUCCESS_OR_FATAL(cudaGetLastError());
 }
 
@@ -845,18 +904,13 @@ __global__ void EnsembleMulticlassGradLargeKernel(
   }
 }
 
-__global__ void EnsembleMulticlassClassWeightsSmemKernel(
+__global__ void EnsembleMulticlassClassWeightsKernel(
     const label_t* __restrict__ labels,
     const label_t* __restrict__ data_weights,
     const uint8_t* __restrict__ row_mult,
     const data_size_t num_data,
     const int num_class,
-    double* __restrict__ out_class_weights) {
-  extern __shared__ double s_cw[];
-  for (int c = static_cast<int>(threadIdx.x); c < num_class; c += static_cast<int>(blockDim.x)) {
-    s_cw[c] = 0.0;
-  }
-  __syncthreads();
+    ExactSumDigit* __restrict__ sums) {
   for (data_size_t i = static_cast<data_size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
        i < num_data;
        i += static_cast<data_size_t>(gridDim.x) * blockDim.x) {
@@ -870,40 +924,17 @@ __global__ void EnsembleMulticlassClassWeightsSmemKernel(
       if (rm > 1u) {
         w *= static_cast<double>(rm);
       }
-      atomicAdd(&s_cw[lbl], w);
-    }
-  }
-  __syncthreads();
-  for (int c = static_cast<int>(threadIdx.x); c < num_class; c += static_cast<int>(blockDim.x)) {
-    const double v = s_cw[c];
-    if (v != 0.0) {
-      atomicAdd(out_class_weights + c, v);
+      AtomicAddExact(sums + static_cast<size_t>(lbl) * kExactSumDigits, w);
     }
   }
 }
 
-__global__ void EnsembleMulticlassClassWeightsDirectKernel(
-    const label_t* __restrict__ labels,
-    const label_t* __restrict__ data_weights,
-    const uint8_t* __restrict__ row_mult,
-    const data_size_t num_data,
-    const int num_class,
+__global__ void EnsembleMulticlassClassWeightsFinalizeKernel(
+    const ExactSumDigit* __restrict__ sums, const int num_class,
     double* __restrict__ out_class_weights) {
-  for (data_size_t i = static_cast<data_size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-       i < num_data;
-       i += static_cast<data_size_t>(gridDim.x) * blockDim.x) {
-    const uint8_t rm = (row_mult != nullptr) ? row_mult[i] : 1u;
-    if (rm == 0u) {
-      continue;
-    }
-    const int lbl = static_cast<int>(labels[i]);
-    if (lbl >= 0 && lbl < num_class) {
-      double w = (data_weights != nullptr) ? static_cast<double>(data_weights[i]) : 1.0;
-      if (rm > 1u) {
-        w *= static_cast<double>(rm);
-      }
-      atomicAdd(out_class_weights + lbl, w);
-    }
+  const int c = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
+  if (c < num_class) {
+    out_class_weights[c] = ExactSumValue(sums + static_cast<size_t>(c) * kExactSumDigits);
   }
 }
 
@@ -1467,7 +1498,7 @@ void EnsembleLaunchMulticlassGradients(
 
 void EnsembleLaunchMulticlassClassWeights(
     const label_t* labels, const label_t* data_weights, const uint8_t* row_mult,
-    const data_size_t num_data, const int num_class, double* out_class_weights, cudaStream_t stream) {
+    const data_size_t num_data, const int num_class, ExactSumDigit* digits, double* out_class_weights, cudaStream_t stream) {
   if (num_class <= 0 || out_class_weights == nullptr) {
     return;
   }
@@ -1476,15 +1507,15 @@ void EnsembleLaunchMulticlassClassWeights(
   if (num_data <= 0) {
     return;
   }
-  const int blocks = std::min(512, CUDABlockCount(num_data, kEnsembleBlock));
-  if (num_class <= 1024) {
-    const size_t smem_bytes = static_cast<size_t>(num_class) * sizeof(double);
-    EnsembleMulticlassClassWeightsSmemKernel<<<blocks, kEnsembleBlock, smem_bytes, stream>>>(
-        labels, data_weights, row_mult, num_data, num_class, out_class_weights);
-  } else {
-    EnsembleMulticlassClassWeightsDirectKernel<<<blocks, kEnsembleBlock, 0, stream>>>(
-        labels, data_weights, row_mult, num_data, num_class, out_class_weights);
-  }
+  const size_t digit_bytes = sizeof(ExactSumDigit) * kExactSumDigits * static_cast<size_t>(num_class);
+  CUDASUCCESS_OR_FATAL(cudaMemsetAsync(digits, 0, digit_bytes, stream));
+  const int blocks = std::min(kEnsembleSumBlocks, CUDABlockCount(num_data, kEnsembleBlock));
+  EnsembleMulticlassClassWeightsKernel<<<blocks, kEnsembleBlock, 0, stream>>>(
+      labels, data_weights, row_mult, num_data, num_class, digits);
+  CUDASUCCESS_OR_FATAL(cudaGetLastError());
+  const int finalize_blocks = CUDABlockCount(num_class, kEnsembleBlock);
+  EnsembleMulticlassClassWeightsFinalizeKernel<<<finalize_blocks, kEnsembleBlock, 0, stream>>>(
+      digits, num_class, out_class_weights);
   CUDASUCCESS_OR_FATAL(cudaGetLastError());
 }
 
