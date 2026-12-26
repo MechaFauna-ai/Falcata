@@ -4,7 +4,7 @@ The sizes, counts and list of fits are fixed by the design of the move of the
 ensemble logic into the engine; later steps of that move do not change them.
 """
 
-from typing import Any, Callable, Dict, List, NamedTuple, Optional
+from typing import Any, Callable, Dict, List, NamedTuple, Optional, Tuple
 
 import numpy as np
 import pandas as pd
@@ -148,6 +148,31 @@ class Cell(NamedTuple):
     kwargs: Dict[str, Any]
     kind: str = "diverse"  # "diverse", "ensemble" or "time_limit_check"
     select: bool = False  # also try every selector on the stored out-of-fold predictions
+    paths: Tuple[str, ...] = ()  # the special paths the cell is for; compare.py fails a run that did not use them
+    refuses: Tuple[str, ...] = ()  # selectors that are expected to refuse this ensemble
+
+
+# Which special path a fit takes because of its data or of its tag.
+DATA_PATHS = {
+    "rare": ("small_n", "imbalance"),
+    "regression": ("skewed_target",),
+    "multiclass": ("small_n",),
+    "sparse": ("small_n",),
+    "sparse_binary": ("small_n",),
+    "balanced_pruned": ("sparse_pruning",),
+}
+TAG_PATHS = {
+    "by_family": ("by_family",),
+    "user_specs": ("user_specs",),
+    "nested_ctr": ("nested_ctr",),
+    "repeats": ("repeats",),
+    "sigmoid2": ("sigmoid2",),
+    "compressed": ("compressed", "datetimes"),
+    "second_level": ("second_level",),
+    "weak_second_level": ("second_level_applied",),
+    "tomek_skipped": ("tomek_skipped",),
+    "time_limit": ("time_limit_set",),
+}
 
 
 def correctness_cells() -> List[Cell]:
@@ -156,7 +181,12 @@ def correctness_cells() -> List[Cell]:
     def diverse(preset: str, data: str, seed: int = 0, tag: str = "", **kw: Any) -> None:
         name = f"{preset}-{data}-s{seed}" + (f"-{tag}" if tag else "")
         select = preset == "standard" and seed == 0 and not tag and data in DENSE
-        cells.append(Cell(name, data, {"preset": preset, "seed": seed, **kw}, select=select))
+        paths = DATA_PATHS.get(data, ()) + TAG_PATHS.get(tag, ())
+        if preset in ("max", "tabarena"):
+            paths += ("successive_halving", "rff", "neural")
+        if data == "rare" and preset != "fast" and tag != "tomek_skipped":
+            paths += ("tomek",)
+        cells.append(Cell(name, data, {"preset": preset, "seed": seed, **kw}, select=select, paths=paths))
 
     for data in (*DENSE, "sparse"):
         diverse("standard", data, 0)
@@ -182,7 +212,7 @@ def correctness_cells() -> List[Cell]:
     diverse("standard", "rare", tag="tomek_skipped", tomek_max_pairs=1)
     diverse("standard", "balanced", tag="time_limit", time_limit=3600)
     # Limits that are reached: only how the fit ends is recorded.
-    cells.append(Cell("time-limit-reached", "balanced", {}, kind="time_limit_check"))
+    cells.append(Cell("time-limit-reached", "balanced", {}, kind="time_limit_check", paths=("time_limit_reached",)))
 
     # The rare set has a categorical with more bins than CUDA takes with quantized gradients.
     for policy in ("none", "subsample", "bootstrap", "rus", "ros", "weighted"):
