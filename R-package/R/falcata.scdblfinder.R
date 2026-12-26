@@ -40,8 +40,8 @@ falcata.xgbtrain <- function(
   } else {
     y <- as.numeric(ctype)
   }
-  if (is.null(nrounds)) nrounds <- 0
-  if (!is.numeric(nrounds) || nrounds < 0) {
+  if (is.null(nrounds)) nrounds <- 0L
+  if (!is.numeric(nrounds) || nrounds < 0.0) {
     stop("If given, `nrounds` must be a non-negative number!")
   }
 
@@ -67,7 +67,7 @@ falcata.xgbtrain <- function(
   dtrain <- lgb.Dataset(data = x_mat, label = y)
 
   eff_rounds <- as.integer(nrounds)
-  if (nrounds <= 1) {
+  if (nrounds <= 1.0) {
     cv_res <- lgb.cv(
       params = params,
       data = dtrain,
@@ -79,7 +79,7 @@ falcata.xgbtrain <- function(
     vals <- unlist(cv_res$record_evals$valid[[flc_metric]]$eval)
     stds <- unlist(cv_res$record_evals$valid[[flc_metric]]$eval_err)
     best <- which.min(vals)
-    if (nrounds == 0) {
+    if (nrounds == 0.0) {
       eff_rounds <- as.integer(best)
     } else {
       thresh <- vals[best] + as.numeric(nrounds) * stds[best]
