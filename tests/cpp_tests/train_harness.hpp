@@ -32,6 +32,7 @@ struct Data {
   std::vector<float> x;    // empty for int8 data
   std::vector<int8_t> x8;  // for matrices too large to hold as float
   std::vector<float> y;
+  std::vector<float> weight = {};  // empty: unweighted
 };
 
 inline Data RandomData(int32_t rows, int32_t cols, int values, uint32_t seed, bool int8 = false) {
@@ -93,6 +94,12 @@ class Dataset {
       FLC_DatasetFree(handle_);
       throw std::runtime_error("FLC_DatasetSetField failed: " + error);
     }
+    if (!data.weight.empty() &&
+        FLC_DatasetSetField(handle_, "weight", data.weight.data(), data.rows, C_API_DTYPE_FLOAT32) != 0) {
+      const std::string error = FLC_GetLastError();
+      FLC_DatasetFree(handle_);
+      throw std::runtime_error("FLC_DatasetSetField failed: " + error);
+    }
   }
   ~Dataset() {
     if (handle_ != nullptr) {
@@ -126,11 +133,47 @@ class Booster {
   Booster(const Booster&) = delete;
   Booster& operator=(const Booster&) = delete;
 
-  void Update(int rounds) {
+  /*! \brief Trains `rounds` iterations; returns whether the last one found nothing to split. */
+  bool Update(int rounds) {
+    int finished = 0;
     for (int i = 0; i < rounds; ++i) {
-      int finished = 0;
-      ASSERT_EQ(FLC_BoosterUpdateOneIter(handle_, &finished), 0) << FLC_GetLastError();
+      EXPECT_EQ(FLC_BoosterUpdateOneIter(handle_, &finished), 0) << FLC_GetLastError();
     }
+    return finished != 0;
+  }
+  /*! \brief The scores the booster holds for its training rows. */
+  std::vector<double> TrainScores() const {
+    int64_t length = 0;
+    EXPECT_EQ(FLC_BoosterGetNumPredict(handle_, 0, &length), 0) << FLC_GetLastError();
+    std::vector<double> scores(static_cast<size_t>(length));
+    EXPECT_EQ(FLC_BoosterGetPredict(handle_, 0, &length, scores.data()), 0) << FLC_GetLastError();
+    return scores;
+  }
+  /*! \brief Predicts float rows on the host; `type` is one of C_API_PREDICT_*. */
+  std::vector<double> Predict(const Data& data, int type, const std::string& params = "") const {
+    int64_t length = 0;
+    EXPECT_EQ(FLC_BoosterCalcNumPredict(handle_, data.rows, type, 0, -1, &length), 0) << FLC_GetLastError();
+    std::vector<double> out(static_cast<size_t>(length));
+    EXPECT_EQ(FLC_BoosterPredictForMat(handle_, data.x.data(), C_API_DTYPE_FLOAT32, data.rows, data.cols, 1, type, 0,
+                                       -1, params.c_str(), &length, out.data()), 0) << FLC_GetLastError();
+    return out;
+  }
+  /*! \brief The model as the JSON of FLC_BoosterDumpModel. */
+  std::string Dump() const {
+    int64_t length = 0;
+    EXPECT_EQ(FLC_BoosterDumpModel(handle_, 0, -1, C_API_FEATURE_IMPORTANCE_SPLIT, 0, &length, nullptr), 0)
+        << FLC_GetLastError();
+    std::vector<char> text(static_cast<size_t>(length) + 1, '\0');
+    EXPECT_EQ(FLC_BoosterDumpModel(handle_, 0, -1, C_API_FEATURE_IMPORTANCE_SPLIT, length, &length, text.data()), 0)
+        << FLC_GetLastError();
+    return text.data();
+  }
+  /*! \brief Takes over `other`'s trees and refits their leaf values on this booster's data, as Booster.refit does. */
+  void MergeAndRefit(const Booster& other, const std::vector<double>& leaves, int32_t rows) {
+    EXPECT_EQ(FLC_BoosterMerge(handle_, other.handle_), 0) << FLC_GetLastError();
+    const std::vector<int32_t> indices(leaves.begin(), leaves.end());
+    const int32_t trees = static_cast<int32_t>(indices.size() / static_cast<size_t>(rows));
+    EXPECT_EQ(FLC_BoosterRefit(handle_, indices.data(), rows, trees), 0) << FLC_GetLastError();
   }
   void ResetTrainingData(const Dataset& train) {
     EXPECT_EQ(FLC_BoosterResetTrainingData(handle_, train.handle_), 0) << FLC_GetLastError();
@@ -193,6 +236,30 @@ class LogCapture {
   static void Append(const char* message) { Text() += message; }
 
   Falcata::Log::Callback previous_;
+};
+
+/*!
+ * \brief Collects what the process writes to stderr while it lives (the engine's [hybrid-diag] lines go there).
+ * Take() ends the capture and returns the text.
+ */
+class StderrCapture {
+ public:
+  StderrCapture() { testing::internal::CaptureStderr(); }
+  ~StderrCapture() {
+    if (!taken_) {
+      testing::internal::GetCapturedStderr();
+    }
+  }
+  StderrCapture(const StderrCapture&) = delete;
+  StderrCapture& operator=(const StderrCapture&) = delete;
+
+  std::string Take() {
+    taken_ = true;
+    return testing::internal::GetCapturedStderr();
+  }
+
+ private:
+  bool taken_ = false;
 };
 
 /*! \brief Sets FALCATA_DEBUG or FALCATA_VERIFY for as long as it lives, and has the library read them again. */
