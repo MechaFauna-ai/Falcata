@@ -13,7 +13,8 @@ second level that differs needs 3 runs: member models, folds and decisions stay
 equal; out-of-fold values, weights, blended predictions and losses may differ by
 10 x the largest difference among the runs, at most 1e-4. Where tree models
 differ between stored runs, only the member families that agree in all 3 are
-compared and the others are listed by name.
+compared and the others are listed by name. Of the cell with weak members and an
+applied second level only members, folds and out-of-fold columns are compared.
 ``default``: the card with default settings, against 5 stored runs. The final
 blended loss lies within 5 standard deviations of the mean of the 5, and a
 decision on which all 5 agree holds. A cell that fails is run once more and
@@ -131,6 +132,11 @@ def compare_stored(name: str, bases: List[Path], head: Path) -> "tuple[List[str]
     if len(runs) < 3:
         return ["the stored runs differ: this cell needs a third one"], []
     h_arrays, h_meta = load(head, name)
+    if name.endswith("weak_second_level"):
+        # The card does not repeat this cell's second level; the processor record of every step checks it.
+        failures = [f"{key} differs" for key in ("fold_ids", "oof") if max_diff(arrays[key], h_arrays[key])]
+        failures += [f"{key} differs" for key in ("members", "flags") if h_meta.get(key) != meta.get(key)]
+        return failures, ["not comparable on the card: second-level predictions and losses"]
     failures: List[str] = []
     notes: List[str] = []
     members = [r[1].get("members", {}) for r in runs]
@@ -167,7 +173,7 @@ def compare_stored(name: str, bases: List[Path], head: Path) -> "tuple[List[str]
         a, b = meta.get(key), h_meta.get(key)
         if a == b:
             continue
-        if is_numeric_field(key) and key.rsplit("/", 1)[-1] != "threshold":
+        if is_numeric_field(key):
             allowed = limit([numbers(r[1][key]) for r in runs if key in r[1]])
             diff = max_diff(numbers(a), numbers(b))
             if diff > allowed:
