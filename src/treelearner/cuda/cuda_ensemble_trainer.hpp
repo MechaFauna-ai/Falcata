@@ -129,8 +129,17 @@ struct EnsembleTrainResult {
   EnsembleRunStats stats;
 };
 
-/*! \brief Limb of the fixed-point weight sums: the type the 64-bit atomics take. */
-using FixedLimb = long long;  // NOLINT(runtime/int)
+/*!
+ * \brief A sum of row weights as digits of 32 bits each, held in 64-bit integers: exact for every finite weight
+ *        and in every order of addition. A row adds less than 2^32 to a digit, so 2^31 rows cannot overflow one.
+ */
+using ExactSumDigit = long long;  // NOLINT(runtime/int)
+
+/*! \brief Binary exponent of the lowest bit a weight can have. */
+constexpr int kExactSumMinExponent = sizeof(label_t) == sizeof(float) ? -149 : -1074;
+
+/*! \brief Digits from there to the largest weight times 255, and the carries of 2^31 rows. */
+constexpr int kExactSumDigits = sizeof(label_t) == sizeof(float) ? 10 : 67;
 
 /*! \brief Most blocks an order-fixed reduction uses, and so the partial sums one launch writes. */
 constexpr int kEnsembleSumBlocks = 512;
@@ -547,8 +556,6 @@ class MultiGPUValidMeanBarrier {
   bool has_fold_masks_ = false;
   bool has_base_row_mult_ = false;
   bool has_base_exempt_fold_ = false;
-  /*! \brief Fixed-point scale of the order-independent weight sums (see WeightSumScale). */
-  double weight_sum_scale_ = 1.0;
   bool has_dataset_weights_ = false;
   bool any_member_has_mask_ = false;
   bool is_multigpu_shard_ = false;
@@ -682,7 +689,7 @@ void EnsembleLaunchMemberRowMultStats(
 
 void EnsembleLaunchMulticlassClassWeights(
     const label_t* labels, const label_t* data_weights, const uint8_t* row_mult,
-    data_size_t num_data, int num_class, double weight_scale, FixedLimb* scratch_2c,
+    data_size_t num_data, int num_class, ExactSumDigit* digits,
     double* out_class_weights, cudaStream_t stream);
 
 void EnsembleLaunchRankingNDCGSum(
@@ -696,7 +703,7 @@ void EnsembleLaunchBreimanBinaryRFLeaves(
     const int* row_to_leaf, const data_size_t* bag_indices, data_size_t bag_cnt,
     const label_t* labels, const label_t* data_weights, const uint8_t* row_mult,
     double prior, double alpha, double sigmoid, double label_w_neg, double label_w_pos,
-    int num_leaves, double weight_scale, FixedLimb* scratch_4l,
+    int num_leaves, ExactSumDigit* digits,
     double* out_leaf_values, cudaStream_t stream);
 
 void EnsembleLaunchRangeRowMult(

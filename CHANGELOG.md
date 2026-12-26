@@ -13,7 +13,8 @@ the dates each version was published on [PyPI](https://pypi.org/project/falcata/
   find no split can now stop earlier than in 1.4.0.
 - Fixed: CUDA ensemble fits with non-integer row weights could differ in the last
   bits of the initial score, the multiclass class weights and Breiman forest leaves.
-  Weighted ensemble fits can change in the last digits.
+  Weighted ensemble fits can change in the last digits, and so can Breiman forest
+  leaves with unit weights when the class weight factors are fractional.
 - Full binary, multiclass, regression, and imbalanced GPU AutoML in
   `DiverseEnsemble`: 2-stage GPU successive halving (`preset="max"` /
   `"tabarena"`), native zero-dependency C++/CUDA TabM-mini neural tabular zoo
