@@ -2733,7 +2733,7 @@ void CUDAHistogramConstructor::Init(const Dataset* train_data, TrainingShareStat
 // INVARIANT (quantized training): both regimes feed every kernel the same bin values for the same sampled columns,
 // and the quantized histograms are integer sums (order-invariant), so a tree trains to the same bytes in either
 // regime. Switching regimes between trees -- a feature_fraction change does -- is therefore legal at any tree and
-// never changes the model (tests/python_package_test/test_colmajor_direct.py
+// never changes the model (tests/cpp_tests/test_colmajor_direct.cpp
 // checks it). Float histograms are not order-invariant: non-quantized training takes the mask regime only where every
 // tree samples every column (the same kernels either way), see ViewMaskWanted.
 // The tree learner chooses (ChooseViewRegime: FalcataPlan::view_mode / view_mask_ff / view_pair_rule, the memory
