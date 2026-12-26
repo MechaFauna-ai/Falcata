@@ -1,0 +1,81 @@
+{
+    "feature": "feature_selection",
+    "hardware": {
+        "cpu": "Intel(R) Core(TM) Ultra 9 285K",
+        "cpu_threads": 24,
+        "gpu": "NVIDIA GeForce RTX 5090"
+    },
+    "reference": {
+        "package": "ranger",
+        "env": "/mnt/drive2/bio-audit-r-env/bin/Rscript"
+    },
+    "records": [
+        {
+            "dataset": "degenhardt_500x200",
+            "method": "altmann_cpu",
+            "sensitivity": 1.0,
+            "fdr": 0.4117647058823529,
+            "time_s": 3.0854572650277987,
+            "ref_sensitivity": 0.2,
+            "ref_fdr": 0.7142857142857143,
+            "ref_time_s": 9.166,
+            "speedup_vs_ref": 2.970710404545959
+        },
+        {
+            "dataset": "degenhardt_500x200",
+            "method": "altmann_cuda",
+            "sensitivity": 1.0,
+            "fdr": 0.4117647058823529,
+            "time_s": 9.788983862032183,
+            "ref_sensitivity": 0.2,
+            "ref_fdr": 0.7142857142857143,
+            "ref_time_s": 9.166,
+            "speedup_vs_ref": 0.9363586792242549
+        },
+        {
+            "dataset": "degenhardt_500x200",
+            "method": "boruta_cpu",
+            "sensitivity": 1.0,
+            "fdr": 0.47368421052631576,
+            "n_runs": 50,
+            "time_s": 28.262558097951114
+        },
+        {
+            "dataset": "degenhardt_500x200",
+            "method": "boruta_cuda",
+            "sensitivity": 1.0,
+            "fdr": 0.47368421052631576,
+            "n_runs": 50,
+            "time_s": 35.52783771895338
+        },
+        {
+            "dataset": "degenhardt_500x200",
+            "method": "vita_cpu",
+            "sensitivity": 1.0,
+            "fdr": 0.6428571428571429,
+            "time_s": 4.872670148033649,
+            "ref_sensitivity": 0.0,
+            "ref_fdr": 1.0,
+            "ref_time_s": 0.098,
+            "speedup_vs_ref": 0.020112176080613133
+        },
+        {
+            "dataset": "degenhardt_500x200",
+            "method": "vita_cuda",
+            "sensitivity": 1.0,
+            "fdr": 0.6428571428571429,
+            "time_s": 5.294298048014753,
+            "ref_sensitivity": 0.0,
+            "ref_fdr": 1.0,
+            "ref_time_s": 0.098,
+            "speedup_vs_ref": 0.018510480352867155
+        },
+        {
+            "dataset": "breast_cancer_569x30",
+            "method": "altmann_cuda_vs_ranger",
+            "jaccard_selected": 0.08333333333333333,
+            "n_selected_falcata": 11,
+            "n_selected_ranger": 2
+        }
+    ]
+}
