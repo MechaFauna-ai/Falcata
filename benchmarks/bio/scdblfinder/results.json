@@ -1,0 +1,134 @@
+{
+    "feature": "scdblfinder_engine_swap",
+    "hardware": {
+        "cpu": "Intel(R) Core(TM) Ultra 9 285K",
+        "cpu_threads": 24,
+        "gpu": "NVIDIA GeForce RTX 5090"
+    },
+    "reference": {
+        "package": "xgboost",
+        "version": "3.5.0"
+    },
+    "records": [
+        {
+            "dataset": "sc_3k_pbmc_like",
+            "n_real": 3000,
+            "method": "xgboost_cpu",
+            "auprc": 0.8776276822718272,
+            "boost_time_s": 0.190940125961788,
+            "knn_time_s": 0.2658699209569022,
+            "e2e_time_s": 0.4568100469186902,
+            "boost_share_pct": 41.79858285730181
+        },
+        {
+            "dataset": "sc_3k_pbmc_like",
+            "n_real": 3000,
+            "method": "xgboost_cuda",
+            "auprc": 0.8867320036001504,
+            "boost_time_s": 0.22068271099124104,
+            "knn_time_s": 0.2658699209569022,
+            "e2e_time_s": 0.48655263194814324,
+            "boost_share_pct": 45.35639034725464
+        },
+        {
+            "dataset": "sc_3k_pbmc_like",
+            "n_real": 3000,
+            "method": "falcata_cpu",
+            "auprc": 0.8760572625978328,
+            "boost_time_s": 2.073704572976567,
+            "knn_time_s": 0.2658699209569022,
+            "e2e_time_s": 2.339574493933469,
+            "boost_share_pct": 88.63597112866871
+        },
+        {
+            "dataset": "sc_3k_pbmc_like",
+            "n_real": 3000,
+            "method": "falcata_cuda",
+            "auprc": 0.8694777029630688,
+            "boost_time_s": 0.07731449196580797,
+            "knn_time_s": 0.2658699209569022,
+            "e2e_time_s": 0.3431844129227102,
+            "boost_share_pct": 22.52855580105273
+        },
+        {
+            "dataset": "sc_15k_atlas_like",
+            "n_real": 15000,
+            "method": "xgboost_cpu",
+            "auprc": 0.9337925025090119,
+            "boost_time_s": 0.195903072017245,
+            "knn_time_s": 1.1471148539567366,
+            "e2e_time_s": 1.3430179259739816,
+            "boost_share_pct": 14.586780133643595
+        },
+        {
+            "dataset": "sc_15k_atlas_like",
+            "n_real": 15000,
+            "method": "xgboost_cuda",
+            "auprc": 0.9339388209945654,
+            "boost_time_s": 0.17361309193074703,
+            "knn_time_s": 1.1471148539567366,
+            "e2e_time_s": 1.3207279458874837,
+            "boost_share_pct": 13.14525769454246
+        },
+        {
+            "dataset": "sc_15k_atlas_like",
+            "n_real": 15000,
+            "method": "falcata_cpu",
+            "auprc": 0.9314124009259203,
+            "boost_time_s": 2.596624503028579,
+            "knn_time_s": 1.1471148539567366,
+            "e2e_time_s": 3.7437393569853157,
+            "boost_share_pct": 69.35911545721328
+        },
+        {
+            "dataset": "sc_15k_atlas_like",
+            "n_real": 15000,
+            "method": "falcata_cuda",
+            "auprc": 0.9382264292276533,
+            "boost_time_s": 0.10247539402917027,
+            "knn_time_s": 1.1471148539567366,
+            "e2e_time_s": 1.249590247985907,
+            "boost_share_pct": 8.20071973147521
+        },
+        {
+            "dataset": "sc_50k_large_like",
+            "n_real": 50000,
+            "method": "xgboost_cpu",
+            "auprc": 0.9094289340255148,
+            "boost_time_s": 0.3430792670696974,
+            "knn_time_s": 1.734560273005627,
+            "e2e_time_s": 2.0776395400753245,
+            "boost_share_pct": 16.51293501360968
+        },
+        {
+            "dataset": "sc_50k_large_like",
+            "n_real": 50000,
+            "method": "xgboost_cuda",
+            "auprc": 0.9083369611923794,
+            "boost_time_s": 0.17996215599123389,
+            "knn_time_s": 1.734560273005627,
+            "e2e_time_s": 1.914522428996861,
+            "boost_share_pct": 9.399845792641218
+        },
+        {
+            "dataset": "sc_50k_large_like",
+            "n_real": 50000,
+            "method": "falcata_cpu",
+            "auprc": 0.911952768434796,
+            "boost_time_s": 3.0354480339447036,
+            "knn_time_s": 1.734560273005627,
+            "e2e_time_s": 4.770008306950331,
+            "boost_share_pct": 63.63611630448909
+        },
+        {
+            "dataset": "sc_50k_large_like",
+            "n_real": 50000,
+            "method": "falcata_cuda",
+            "auprc": 0.9107633807984481,
+            "boost_time_s": 0.14314636297058314,
+            "knn_time_s": 1.734560273005627,
+            "e2e_time_s": 1.8777066359762102,
+            "boost_share_pct": 7.623467917082908
+        }
+    ]
+}
