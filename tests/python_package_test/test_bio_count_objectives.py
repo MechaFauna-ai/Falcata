@@ -1,6 +1,7 @@
 """Tests for Feature 14: Count objectives, deviance metrics, Negative Binomial & offset/exposure."""
 
 import math
+import os
 
 import numpy as np
 import pytest
@@ -9,23 +10,7 @@ from sklearn.metrics import mean_gamma_deviance, mean_poisson_deviance, mean_twe
 
 import falcata as flc
 
-
-def _has_cuda() -> bool:
-    try:
-        X = np.array([[0.0, 1.0], [1.0, 0.0], [0.5, 0.5], [1.5, 2.0]], dtype=np.float32)
-        y = np.array([1.0, 2.0, 3.0, 4.0], dtype=np.float32)
-        dtrain = flc.Dataset(X, label=y)
-        flc.train(
-            {"objective": "regression", "device_type": "cuda", "verbosity": -1, "min_data_in_leaf": 1},
-            dtrain,
-            num_boost_round=1,
-        )
-        return True
-    except Exception:
-        return False
-
-
-HAS_CUDA = _has_cuda()
+HAS_CUDA = os.environ.get("TASK") == "cuda"
 DEVICES = ["cpu", "cuda"] if HAS_CUDA else ["cpu"]
 
 
