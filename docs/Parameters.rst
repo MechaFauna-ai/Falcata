@@ -619,7 +619,7 @@ Learning Control Parameters
 
    -  positive values specify a raw leaf-output limit, with final max output ``learning_rate * max_delta_step``, and override automatic stabilization
 
-   -  on CUDA, setting any limit can swap the two sides of a split whose two orientations tie exactly, even where the limit never binds; predictions are the same up to rounding
+   -  on CUDA, setting any limit, even one that never binds, can swap the two sides of an exactly tied categorical split; predictions for the categories that split saw in training agree up to rounding, but unseen categories and missing values still go right, so their predictions can change substantially
 
    -  automatic stabilization covers full-precision and quantized training; it leaves regression, custom objectives, other objectives, random forests and quantized multi-target ``tree_mode=vector_leaf`` training unconstrained
 
