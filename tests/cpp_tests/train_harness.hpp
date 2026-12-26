@@ -19,6 +19,7 @@
 #include <optional>
 #include <random>
 #include <sstream>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -74,18 +75,23 @@ inline std::string WithoutPlanEcho(const std::string& model) {
   return out;
 }
 
-/*! \brief A Dataset of `data`; `reference` gives it another Dataset's bin mappers. A failing C API call fails the test. */
+/*!
+ * \brief A Dataset of `data`; `reference` gives it another Dataset's bin mappers. When it cannot be created, the
+ * constructor throws with the engine's message, which stops the test there.
+ */
 class Dataset {
  public:
   Dataset(const Data& data, const std::string& params, const Dataset* reference = nullptr) {
     const bool int8 = !data.x8.empty();
     const void* values = int8 ? static_cast<const void*>(data.x8.data()) : static_cast<const void*>(data.x.data());
-    EXPECT_EQ(FLC_DatasetCreateFromMat(values, int8 ? C_API_DTYPE_INT8 : C_API_DTYPE_FLOAT32, data.rows, data.cols, 1,
-                                       params.c_str(), reference != nullptr ? reference->handle_ : nullptr, &handle_),
-              0) << FLC_GetLastError();
-    if (handle_ != nullptr) {
-      EXPECT_EQ(FLC_DatasetSetField(handle_, "label", data.y.data(), data.rows, C_API_DTYPE_FLOAT32), 0)
-          << FLC_GetLastError();
+    if (FLC_DatasetCreateFromMat(values, int8 ? C_API_DTYPE_INT8 : C_API_DTYPE_FLOAT32, data.rows, data.cols, 1,
+                                 params.c_str(), reference != nullptr ? reference->handle_ : nullptr, &handle_) != 0) {
+      throw std::runtime_error(std::string("FLC_DatasetCreateFromMat failed: ") + FLC_GetLastError());
+    }
+    if (FLC_DatasetSetField(handle_, "label", data.y.data(), data.rows, C_API_DTYPE_FLOAT32) != 0) {
+      const std::string error = FLC_GetLastError();
+      FLC_DatasetFree(handle_);
+      throw std::runtime_error("FLC_DatasetSetField failed: " + error);
     }
   }
   ~Dataset() {
@@ -101,11 +107,16 @@ class Dataset {
   DatasetHandle handle_ = nullptr;
 };
 
-/*! \brief A booster on a Dataset, which has to outlive it. A failing C API call fails the test. */
+/*!
+ * \brief A booster on a Dataset, which has to outlive it. When it cannot be created, the constructor throws with the
+ * engine's message; any other failing C API call fails the test.
+ */
 class Booster {
  public:
   Booster(const Dataset& train, const std::string& params) {
-    EXPECT_EQ(FLC_BoosterCreate(train.handle_, params.c_str(), &handle_), 0) << FLC_GetLastError();
+    if (FLC_BoosterCreate(train.handle_, params.c_str(), &handle_) != 0) {
+      throw std::runtime_error(std::string("FLC_BoosterCreate failed: ") + FLC_GetLastError());
+    }
   }
   ~Booster() {
     if (handle_ != nullptr) {
