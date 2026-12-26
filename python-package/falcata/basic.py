@@ -8914,6 +8914,20 @@ class Booster:
         out_2d = out_buf.reshape((nrow, 2))
         return out_2d[:, 0].copy(), out_2d[:, 1].copy()
 
+    def partial_dependence(
+        self,
+        features: Any,
+        X: Optional[Any] = None,
+        **kwargs: Any,
+    ) -> Dict[str, Any]:
+        """Compute 1D, 2D, or k-D partial dependence using Falcata's native C++/CUDA engine.
+
+        See :func:`falcata.partial_dependence` for full parameter documentation.
+        """
+        from .explain import partial_dependence as _partial_dependence  # noqa: PLC0415
+
+        return _partial_dependence(self, features, X=X, **kwargs)
+
     def predict_pgbm_interval(
         self,
         data: _FALCATA_PredictDataType,

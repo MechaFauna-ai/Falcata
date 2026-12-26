@@ -107,6 +107,7 @@
 %ignore FLC_ConformalRegressionMetrics;
 %ignore FLC_ConformalClassificationMetrics;
 %ignore FLC_BoosterPredictPGBMForMat;
+%ignore FLC_BoosterPartialDependence;
 %ignore FLC_BoosterCalibratePGBM;
 %ignore FLC_BoosterDistributionalIntervals;
 %ignore FLC_IBUGCreate;

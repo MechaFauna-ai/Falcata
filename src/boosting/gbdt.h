@@ -559,6 +559,26 @@ class GBDT : public GBDTBase {
                                   const PredictRange& range) const override;
   void PredictInteractionsInRange(const double* features, double* output,
                                   const PredictRange& range) const override;
+  void PartialDependenceRecursion(const int32_t* target_features,
+                                  int num_target_features,
+                                  const double* grid_values,
+                                  int num_grid_points,
+                                  const PredictRange& range,
+                                  double* out) const override;
+  void PartialDependenceBrute(const int32_t* target_features,
+                              int num_target_features,
+                              const double* grid_values,
+                              int num_grid_points,
+                              const void* data,
+                              int data_type,
+                              int64_t nrow,
+                              int32_t ncol,
+                              int64_t row_stride,
+                              int64_t col_stride,
+                              const double* sample_weight,
+                              bool raw_score,
+                              const PredictRange& range,
+                              double* out) const override;
   void PredictDenseBatchInRange(const double* const* rows, int num_rows, double* output,
                                 bool is_raw_score, const PredictionEarlyStopInstance* early_stop,
                                 const PredictRange& range) const override;

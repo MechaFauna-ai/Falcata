@@ -68,6 +68,7 @@ from .ensemble import (
     merge_boosters,
     optimize_binary_threshold,
 )
+from .explain import GbmStepResult, gbm_step, partial_dependence
 from .feature_pool import FeaturePool
 from .fpga import export_fpga
 from .ibug import IBUGRegressor
@@ -245,6 +246,9 @@ __all__ = [
     "register_logger",
     "train",
     "cv",
+    "gbm_step",
+    "GbmStepResult",
+    "partial_dependence",
     "Bags",
     "LogUniform",
     "GroupKFold",

@@ -9,12 +9,12 @@
 namespace Falcata {
 
 template void LaunchPredictContribKernel<double, double>(const DeviceForestView<double>&, const DeviceRows<double>&,
-                                                         int, int, int, int, const ContribPlan&, double*, void*,
-                                                         cudaStream_t);
+                                                         int, int, int, int, const ContribPlan&, double, double*,
+                                                         void*, cudaStream_t);
 
 template void LaunchPredictInteractionsKernel<double, double>(const DeviceForestView<double>&,
                                                               const DeviceRows<double>&, int, int, int, int,
-                                                              const ContribPlan&, double*, void*, cudaStream_t);
+                                                              const ContribPlan&, double, double*, void*, cudaStream_t);
 
 }  // namespace Falcata
 

@@ -3127,6 +3127,13 @@ void GBDT::PredictContribInRange(const double* features, double* output, const P
           features, num_features, output + static_cast<size_t>(k) * stride);
     }
   }
+  if (average_output_ && range.num_iteration > 1) {
+    const double avg_div = static_cast<double>(range.num_iteration);
+    const size_t total = static_cast<size_t>(num_tree_per_iteration_) * stride;
+    for (size_t idx = 0; idx < total; ++idx) {
+      output[idx] /= avg_div;
+    }
+  }
 }
 
 void GBDT::PredictContribByMapInRange(const std::unordered_map<int, double>& features,
@@ -3142,6 +3149,14 @@ void GBDT::PredictContribByMapInRange(const std::unordered_map<int, double>& fea
     // predict all the trees for one iteration
     for (int k = 0; k < num_tree_per_iteration_; ++k) {
       models_[i * num_tree_per_iteration_ + k]->PredictContribByMap(features, num_features, &((*output)[k]));
+    }
+  }
+  if (average_output_ && range.num_iteration > 1) {
+    const double avg_div = static_cast<double>(range.num_iteration);
+    for (int k = 0; k < num_tree_per_iteration_; ++k) {
+      for (auto& kv : (*output)[k]) {
+        kv.second /= avg_div;
+      }
     }
   }
 }
@@ -3167,6 +3182,13 @@ void GBDT::PredictInteractionsInRange(const double* features, double* output, co
     for (int k = 0; k < num_tree_per_iteration_; ++k) {
       models_[i * num_tree_per_iteration_ + k]->PredictInteractions(
           features, num_features, output + static_cast<size_t>(k) * mat_elems);
+    }
+  }
+  if (average_output_ && range.num_iteration > 1) {
+    const double avg_div = static_cast<double>(range.num_iteration);
+    const size_t total = static_cast<size_t>(num_tree_per_iteration_) * mat_elems;
+    for (size_t idx = 0; idx < total; ++idx) {
+      output[idx] /= avg_div;
     }
   }
 }

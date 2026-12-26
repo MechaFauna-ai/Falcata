@@ -4645,6 +4645,167 @@ int FLC_BoosterPredictPGBMForMat(BoosterHandle handle,
   API_END();
 }
 
+void Booster::PartialDependenceMat(const int32_t* target_features,
+                                   int32_t num_target_features,
+                                   const double* grid_values,
+                                   int32_t num_grid_points,
+                                   const void* data,
+                                   int data_type,
+                                   int32_t nrow,
+                                   int32_t ncol,
+                                   int is_row_major,
+                                   const double* sample_weight,
+                                   int method,
+                                   bool raw_score,
+                                   int start_iteration,
+                                   int num_iteration,
+                                   int use_cuda,
+                                   const Config& config,
+                                   int64_t out_capacity,
+                                   int64_t* out_len,
+                                   double* out_result) const {
+  if (out_len == nullptr) {
+    Log::Fatal("FLC_BoosterPartialDependence: out_len must be non-null");
+  }
+  if (target_features == nullptr || num_target_features < 1 || num_target_features > 8) {
+    Log::Fatal("FLC_BoosterPartialDependence: num_target_features must be in [1, 8] (got %d)", num_target_features);
+  }
+  if (num_grid_points < 0) {
+    Log::Fatal("FLC_BoosterPartialDependence: num_grid_points must be >= 0 (got %d)", num_grid_points);
+  }
+  if (num_grid_points > 0 && (grid_values == nullptr || out_result == nullptr)) {
+    Log::Fatal("FLC_BoosterPartialDependence: grid_values and out_result must be non-null when num_grid_points > 0");
+  }
+  if (method != C_API_PDP_METHOD_RECURSION && method != C_API_PDP_METHOD_BRUTE) {
+    Log::Fatal("FLC_BoosterPartialDependence: method must be C_API_PDP_METHOD_RECURSION (0) or "
+               "C_API_PDP_METHOD_BRUTE (1), got %d",
+               method);
+  }
+  if (method == C_API_PDP_METHOD_RECURSION && !raw_score) {
+    Log::Fatal("FLC_BoosterPartialDependence: method=recursion only supports raw_score=1 (margin space); "
+               "use method=brute for transformed response partial dependence.");
+  }
+
+  const int num_feature = boosting_->MaxFeatureIdx() + 1;
+  for (int32_t t = 0; t < num_target_features; ++t) {
+    if (target_features[t] < 0 || target_features[t] >= num_feature) {
+      Log::Fatal("FLC_BoosterPartialDependence: target feature %d is out of range [0, %d)",
+                 target_features[t], num_feature);
+    }
+    for (int32_t s = 0; s < t; ++s) {
+      if (target_features[s] == target_features[t]) {
+        Log::Fatal("FLC_BoosterPartialDependence: duplicate target feature %d", target_features[t]);
+      }
+    }
+  }
+
+  const Boosting::PredictRange range = boosting_->ResolvePredictRange(start_iteration, num_iteration, false);
+  const int num_output = boosting_->RangeShape(range).num_output;
+  const int64_t required = static_cast<int64_t>(num_grid_points) * static_cast<int64_t>(num_output);
+  if (out_capacity < required) {
+    Log::Fatal("FLC_BoosterPartialDependence: out_capacity (%" PRId64 ") < required (%" PRId64 ")",
+               out_capacity, required);
+  }
+  *out_len = required;
+  if (num_grid_points == 0) {
+    return;
+  }
+
+  int64_t row_stride = 0;
+  int64_t col_stride = 0;
+  if (method == C_API_PDP_METHOD_BRUTE) {
+    if (data == nullptr || nrow <= 0 || ncol <= 0) {
+      Log::Fatal("FLC_BoosterPartialDependence: method=brute requires non-null data with nrow > 0 and ncol > 0");
+    }
+    if (data_type != C_API_DTYPE_FLOAT32 && data_type != C_API_DTYPE_FLOAT64) {
+      Log::Fatal("FLC_BoosterPartialDependence: data_type must be float32 or float64");
+    }
+    row_stride = is_row_major ? static_cast<int64_t>(ncol) : 1;
+    col_stride = is_row_major ? 1 : static_cast<int64_t>(nrow);
+  }
+
+  bool run_cuda = false;
+  if (use_cuda > 0) {
+#ifdef USE_CUDA
+    run_cuda = true;
+#else
+    Log::Fatal("FLC_BoosterPartialDependence: CUDA requested (use_cuda=1) in a CPU-only build.");
+#endif
+  } else if (use_cuda < 0) {
+#ifdef USE_CUDA
+    const int64_t work = (method == C_API_PDP_METHOD_BRUTE)
+                             ? (static_cast<int64_t>(num_grid_points) * static_cast<int64_t>(nrow) *
+                                std::max<int64_t>(1, range.num_iteration))
+                             : (static_cast<int64_t>(num_grid_points) * std::max<int64_t>(1, range.num_iteration));
+    const int64_t threshold = (method == C_API_PDP_METHOD_BRUTE) ? int64_t{2000000} : int64_t{50000};
+    if (work >= threshold) {
+      int dev_count = 0;
+      if (cudaGetDeviceCount(&dev_count) == cudaSuccess && dev_count > 0) {
+        run_cuda = true;
+      }
+    }
+#endif
+  }
+
+#ifdef USE_CUDA
+  if (run_cuda) {
+    const int dev_id = (config.gpu_device_id >= 0) ? config.gpu_device_id : -1;
+    cuda_predictor_->PartialDependence(boosting_.get(), range, target_features, num_target_features,
+                                       grid_values, num_grid_points, data, data_type, nrow, ncol,
+                                       row_stride, col_stride, sample_weight, method, raw_score,
+                                       dev_id, out_result);
+    return;
+  }
+#else
+  (void)run_cuda;
+  (void)config;
+#endif
+
+  if (method == C_API_PDP_METHOD_RECURSION) {
+    boosting_->PartialDependenceRecursion(target_features, num_target_features, grid_values,
+                                          num_grid_points, range, out_result);
+  } else {
+    boosting_->PartialDependenceBrute(target_features, num_target_features, grid_values, num_grid_points,
+                                      data, data_type, nrow, ncol, row_stride, col_stride, sample_weight,
+                                      raw_score, range, out_result);
+  }
+}
+
+int FLC_BoosterPartialDependence(BoosterHandle handle,
+                                 const int32_t* target_features,
+                                 int32_t num_target_features,
+                                 const double* grid_values,
+                                 int32_t num_grid_points,
+                                 const void* data,
+                                 int data_type,
+                                 int32_t nrow,
+                                 int32_t ncol,
+                                 int is_row_major,
+                                 const double* sample_weight,
+                                 int method,
+                                 int raw_score,
+                                 int start_iteration,
+                                 int num_iteration,
+                                 int use_cuda,
+                                 const char* parameter,
+                                 int64_t out_capacity,
+                                 int64_t* out_len,
+                                 double* out_result) {
+  API_BEGIN();
+  if (handle == nullptr) {
+    Log::Fatal("FLC_BoosterPartialDependence: handle must be non-null");
+  }
+  std::unique_ptr<Config> owned_config;
+  const Config& config = GetPredictionConfig(parameter, &owned_config);
+  OMP_SET_NUM_THREADS(config.num_threads);
+  Booster* ref_booster = reinterpret_cast<Booster*>(handle);
+  ref_booster->PartialDependenceMat(target_features, num_target_features, grid_values, num_grid_points,
+                                    data, data_type, nrow, ncol, is_row_major, sample_weight, method,
+                                    raw_score != 0, start_iteration, num_iteration, use_cuda, config,
+                                    out_capacity, out_len, out_result);
+  API_END();
+}
+
 int FLC_BoosterCalibratePGBM(BoosterHandle handle,
                              const void* data,
                              int data_type,

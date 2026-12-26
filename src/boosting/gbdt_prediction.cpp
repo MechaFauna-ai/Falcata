@@ -3,6 +3,7 @@
  * Copyright (c) 2017-2026 The LightGBM developers. All rights reserved.
  * Licensed under the MIT License. See LICENSE file in the project root for license information.
  */
+#include <Falcata/c_api.h>
 #include <Falcata/objective_function.h>
 #include <Falcata/prediction_early_stop.h>
 #include <Falcata/utils/openmp_wrapper.h>
@@ -1729,6 +1730,162 @@ void GBDT::PredictRaw(const double* features, double* output, const PredictionEa
 void GBDT::PredictRawByMap(const std::unordered_map<int, double>& features, double* output,
                            const PredictionEarlyStopInstance* early_stop) const {
   PredictRawByMapInRange(features, output, early_stop, InitializedPredictRange());
+}
+
+void GBDT::PartialDependenceRecursion(const int32_t* target_features,
+                                      int num_target_features,
+                                      const double* grid_values,
+                                      int num_grid_points,
+                                      const PredictRange& range,
+                                      double* out) const {
+  FlushLazyShrinkage();
+  const int num_output = NumOutputPerIteration();
+  const size_t total_elems = static_cast<size_t>(num_grid_points) * static_cast<size_t>(num_output);
+  std::memset(out, 0, sizeof(double) * total_elems);
+  if (num_grid_points <= 0 || range.num_iteration <= 0) {
+    return;
+  }
+  if (linear_tree_) {
+    Log::Fatal("Partial dependence (method='recursion') is not supported for linear trees; use method='brute'.");
+  }
+  const int end_iter = range.start_iteration + range.num_iteration;
+  for (int i = range.start_iteration; i < end_iter; ++i) {
+    for (int k = 0; k < num_tree_per_iteration_; ++k) {
+      if (models_[i * num_tree_per_iteration_ + k]->num_oblique() > 0) {
+        Log::Fatal("Partial dependence (method='recursion') is not supported for sparse oblique trees; "
+                   "use method='brute'.");
+      }
+    }
+  }
+  const double avg_div = (average_output_ && range.num_iteration > 1) ? static_cast<double>(range.num_iteration) : 1.0;
+
+  OMP_INIT_EX();
+  #pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(static)
+  for (int g = 0; g < num_grid_points; ++g) {
+    OMP_LOOP_EX_BEGIN();
+    const double* gp = grid_values + static_cast<size_t>(g) * static_cast<size_t>(num_target_features);
+    double* dst = out + static_cast<size_t>(g) * static_cast<size_t>(num_output);
+    for (int i = range.start_iteration; i < end_iter; ++i) {
+      if (leaf_value_dim_ > 1) {
+        models_[i]->PartialDependenceRecursion(target_features, gp, num_target_features, dst);
+      } else {
+        for (int k = 0; k < num_tree_per_iteration_; ++k) {
+          models_[i * num_tree_per_iteration_ + k]->PartialDependenceRecursion(
+              target_features, gp, num_target_features, dst + k);
+        }
+      }
+    }
+    if (avg_div > 1.0) {
+      for (int k = 0; k < num_output; ++k) {
+        dst[k] /= avg_div;
+      }
+    }
+    OMP_LOOP_EX_END();
+  }
+  OMP_THROW_EX();
+}
+
+void GBDT::PartialDependenceBrute(const int32_t* target_features,
+                                  int num_target_features,
+                                  const double* grid_values,
+                                  int num_grid_points,
+                                  const void* data,
+                                  int data_type,
+                                  int64_t nrow,
+                                  int32_t ncol,
+                                  int64_t row_stride,
+                                  int64_t col_stride,
+                                  const double* sample_weight,
+                                  bool raw_score,
+                                  const PredictRange& range,
+                                  double* out) const {
+  FlushLazyShrinkage();
+  const int num_output = NumOutputPerIteration();
+  const size_t total_elems = static_cast<size_t>(num_grid_points) * static_cast<size_t>(num_output);
+  std::memset(out, 0, sizeof(double) * total_elems);
+  if (num_grid_points <= 0 || nrow <= 0) {
+    return;
+  }
+  const int num_feature = max_feature_idx_ + 1;
+  const int copy_cols = std::min<int>(ncol, num_feature);
+  const bool is_double = (data_type == C_API_DTYPE_FLOAT64);
+  const float* f32 = is_double ? nullptr : reinterpret_cast<const float*>(data);
+  const double* f64 = is_double ? reinterpret_cast<const double*>(data) : nullptr;
+  const PredictionEarlyStopInstance early_stop = CreatePredictionEarlyStopInstance("none", PredictionEarlyStopConfig());
+
+  double total_weight = 0.0;
+  if (sample_weight != nullptr) {
+    for (int64_t r = 0; r < nrow; ++r) {
+      const double w = sample_weight[r];
+      if (!std::isfinite(w) || w < 0.0) {
+        Log::Fatal("Partial dependence: sample_weight must be finite and non-negative.");
+      }
+      total_weight += w;
+    }
+    if (!(total_weight > 0.0)) {
+      Log::Fatal("Partial dependence: sum of sample_weight must be positive.");
+    }
+  } else {
+    total_weight = static_cast<double>(nrow);
+  }
+
+  const int nthreads = std::max(1, std::min<int>(OMP_NUM_THREADS(), static_cast<int>(nrow)));
+  std::vector<std::vector<double>> thread_acc(static_cast<size_t>(nthreads));
+
+  OMP_INIT_EX();
+  #pragma omp parallel num_threads(nthreads)
+  {
+    const int tid = omp_get_thread_num();
+    std::vector<double>& acc = thread_acc[static_cast<size_t>(tid)];
+    acc.assign(total_elems, 0.0);
+    std::vector<double> row_buf(static_cast<size_t>(num_feature), 0.0);
+    std::vector<double> pred_buf(static_cast<size_t>(num_output), 0.0);
+
+    #pragma omp for schedule(static)
+    for (int64_t r = 0; r < nrow; ++r) {
+      OMP_LOOP_EX_BEGIN();
+      const double w = (sample_weight != nullptr) ? sample_weight[r] : 1.0;
+      if (w == 0.0) {
+        continue;
+      }
+      if (is_double) {
+        for (int c = 0; c < copy_cols; ++c) {
+          row_buf[static_cast<size_t>(c)] = f64[r * row_stride + static_cast<int64_t>(c) * col_stride];
+        }
+      } else {
+        for (int c = 0; c < copy_cols; ++c) {
+          row_buf[static_cast<size_t>(c)] = static_cast<double>(f32[r * row_stride + static_cast<int64_t>(c) * col_stride]);
+        }
+      }
+      for (int g = 0; g < num_grid_points; ++g) {
+        const double* gp = grid_values + static_cast<size_t>(g) * static_cast<size_t>(num_target_features);
+        for (int t = 0; t < num_target_features; ++t) {
+          row_buf[static_cast<size_t>(target_features[t])] = gp[t];
+        }
+        if (raw_score) {
+          PredictRawInRange(row_buf.data(), pred_buf.data(), &early_stop, range);
+        } else {
+          PredictInRange(row_buf.data(), pred_buf.data(), &early_stop, range);
+        }
+        double* dst = acc.data() + static_cast<size_t>(g) * static_cast<size_t>(num_output);
+        for (int k = 0; k < num_output; ++k) {
+          dst[k] += w * pred_buf[static_cast<size_t>(k)];
+        }
+      }
+      OMP_LOOP_EX_END();
+    }
+  }
+  OMP_THROW_EX();
+
+  for (int tid = 0; tid < nthreads; ++tid) {
+    const auto& acc = thread_acc[static_cast<size_t>(tid)];
+    for (size_t idx = 0; idx < total_elems; ++idx) {
+      out[idx] += acc[idx];
+    }
+  }
+  for (size_t idx = 0; idx < total_elems; ++idx) {
+    out[idx] /= total_weight;
+  }
 }
 
 void GBDT::Predict(const double* features, double* output, const PredictionEarlyStopInstance* early_stop) const {

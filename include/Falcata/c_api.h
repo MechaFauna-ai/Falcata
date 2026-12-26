@@ -61,6 +61,11 @@ typedef void* DatasetBuilderHandle; /*!< \brief Handle of a chunked device datas
 /*! \brief Predict pairwise SHAP interaction values (row-major [nrow][K][F+1][F+1], F = model feature count). */
 #define C_API_PREDICT_INTERACTIONS (4)
 
+/*! \brief Partial dependence: Friedman (2001) exact tree-based weighted traversal (no background data required). */
+#define C_API_PDP_METHOD_RECURSION (0)
+/*! \brief Partial dependence: exact empirical average over a background matrix without copying it. */
+#define C_API_PDP_METHOD_BRUTE     (1)
+
 #define C_API_VIRTUAL_ENSEMBLE_MEMBERS           (0)  /*!< \brief Predictions of each virtual ensemble member. */
 #define C_API_VIRTUAL_ENSEMBLE_TOTAL_UNCERTAINTY (1)  /*!< \brief Aggregated mean & knowledge/data uncertainty. */
 
@@ -4203,6 +4208,56 @@ FALCATA_C_EXPORT int FLC_BoosterPredictPGBMForMat(BoosterHandle handle,
                                                   const double* tree_correlation,
                                                   const double* init_var,
                                                   int raw_score,
+                                                  int use_cuda,
+                                                  const char* parameter,
+                                                  int64_t out_capacity,
+                                                  int64_t* out_len,
+                                                  double* out_result);
+
+/*!
+ * \brief Compute 1D, 2D, or k-D partial dependence for a fitted booster on CPU or CUDA.
+ *
+ * Supports both Friedman (2001) exact weighted-tree traversal (``C_API_PDP_METHOD_RECURSION``,
+ * no background data needed, raw margin output) and zero-copy empirical averaging over a
+ * background matrix (``C_API_PDP_METHOD_BRUTE``, raw margin or converted response output).
+ *
+ * \param handle Handle of booster
+ * \param target_features Array of ``num_target_features`` distinct 0-based feature indices (1 <= count <= 8)
+ * \param num_target_features Number of target features (e.g. 1 for 1D PDP, 2 for 2D PDP)
+ * \param grid_values Row-major ``[num_grid_points][num_target_features]`` grid coordinates
+ * \param num_grid_points Number of grid points to evaluate
+ * \param data Optional background dense host matrix (required when ``method == C_API_PDP_METHOD_BRUTE``, ignored for recursion)
+ * \param data_type ``C_API_DTYPE_FLOAT32`` or ``C_API_DTYPE_FLOAT64`` (ignored when ``data == nullptr``)
+ * \param nrow Number of rows in ``data`` (must be > 0 for brute method)
+ * \param ncol Number of columns in ``data``
+ * \param is_row_major 1 for row-major (C-contiguous), 0 for column-major (F-contiguous)
+ * \param sample_weight Optional pointer to ``nrow`` non-negative finite sample weights (brute method only; nullptr for uniform)
+ * \param method ``C_API_PDP_METHOD_RECURSION`` (0) or ``C_API_PDP_METHOD_BRUTE`` (1)
+ * \param raw_score Non-zero for raw margin output (required for recursion), 0 for transformed response output
+ * \param start_iteration First iteration (0-based)
+ * \param num_iteration Number of iterations (<= 0 for all remaining iterations)
+ * \param use_cuda 1 to run on GPU via ``CUDAPredictor``, 0 for CPU, -1 for automatic selection
+ * \param parameter Optional prediction parameter string (e.g. ``num_threads``, ``gpu_device_id``)
+ * \param out_capacity Capacity of ``out_result`` in doubles (must be >= ``num_grid_points * num_output``)
+ * \param[out] out_len Number of doubles written to ``out_result`` (``num_grid_points * num_output``)
+ * \param[out] out_result Row-major ``[num_grid_points][num_output]`` partial dependence values
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_BoosterPartialDependence(BoosterHandle handle,
+                                                  const int32_t* target_features,
+                                                  int32_t num_target_features,
+                                                  const double* grid_values,
+                                                  int32_t num_grid_points,
+                                                  const void* data,
+                                                  int data_type,
+                                                  int32_t nrow,
+                                                  int32_t ncol,
+                                                  int is_row_major,
+                                                  const double* sample_weight,
+                                                  int method,
+                                                  int raw_score,
+                                                  int start_iteration,
+                                                  int num_iteration,
                                                   int use_cuda,
                                                   const char* parameter,
                                                   int64_t out_capacity,
