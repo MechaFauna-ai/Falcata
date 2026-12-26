@@ -1426,6 +1426,7 @@ def test_cuda_treeshap_bit_identical_comprehensive():
             {},
             12,
         ),
+        # Parity of zero-as-missing routing. No node of a trained tree has zero cover, so section 2 checks that.
         (
             "reg_zero_missing",
             _base(objective="regression", max_depth=6, num_leaves=63, zero_as_missing=True),
@@ -1508,6 +1509,7 @@ def test_cuda_treeshap_bit_identical_comprehensive():
             _assert_contrib_bit_identical(bst, X_mc_large)
 
     # 2. Zero-as-missing tree with a zero-cover leaf (exercises !no_zero_cover and missing-value routing)
+    # TreeSHAP skips a child of zero weight: a kernel that walks it divides by zero and returns NaN where the CPU does not.
     bst_reg = lgb.train(
         _base(objective="regression", max_depth=4, num_leaves=15, zero_as_missing=True),
         lgb.Dataset(X, y),
