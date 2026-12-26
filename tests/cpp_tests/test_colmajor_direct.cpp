@@ -594,6 +594,11 @@ TEST(ColmajorDirect, MemoryCheckLeavesOutTheSplitViewUnderThePackedRead) {
   EXPECT_EQ(NeedOf(run.log).split_view, 0) << Tail(run.log);
 }
 
+#else
+
+// the checks above train on the card; a build without CUDA reports them as skipped instead of leaving them out
+TEST(ColmajorDirect, DeviceChecks) { GTEST_SKIP() << "requires a CUDA build (USE_CUDA)"; }
+
 #endif  // USE_CUDA
 
 // view_mode takes auto|compact|mask, view_mask_ff a number and view_pair_rule on|off; anything else is refused (the
