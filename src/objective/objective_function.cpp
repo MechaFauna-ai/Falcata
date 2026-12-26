@@ -84,6 +84,8 @@ ObjectiveFunction* ObjectiveFunction::CreateObjectiveFunctionCUDA(const std::str
     return new CUDARegressionGammaLoss(config);
   } else if (type == std::string("tweedie")) {
     return new CUDARegressionTweedieLoss(config);
+  } else if (type == std::string("negative_binomial")) {
+    return new CUDARegressionNegBinLoss(config);
   } else if (type == std::string("survival_aft")) {
     return new CUDASurvivalAFTLoss(config);
   } else if (type == std::string("survival_cox")) {
@@ -109,7 +111,7 @@ bool ObjectiveFunction::HasCUDAObjective(const std::string& type) {
   // the types CreateObjectiveFunctionCUDA builds a CUDA class for
   for (const char* cuda_type : {"regression", "regression_l1", "quantile", "multi_quantile", "huber", "fair", "poisson", "binary", "fairgbm",
                                 "lambdarank", "rank_xendcg", "query_softmax", "yetirank", "multi_regression", "multiclass", "multiclassova", "multi_label",
-                                "cross_entropy", "cross_entropy_lambda", "mape", "gamma", "tweedie",
+                                "cross_entropy", "cross_entropy_lambda", "mape", "gamma", "tweedie", "negative_binomial",
                                 "survival_aft", "survival_cox", "rmse_with_uncertainty", "distributional",
                                 "era_corr", "era_sharpe"}) {
     if (type == std::string(cuda_type)) {
@@ -205,6 +207,8 @@ ObjectiveFunction* ObjectiveFunction::CreateObjectiveFunction(const std::string&
       return new RegressionGammaLoss(config);
     } else if (type == std::string("tweedie")) {
       return new RegressionTweedieLoss(config);
+    } else if (type == std::string("negative_binomial")) {
+      return new RegressionNegBinLoss(config);
     } else if (type == std::string("survival_aft")) {
       return new SurvivalAFTLoss(config);
     } else if (type == std::string("survival_cox")) {
@@ -277,6 +281,8 @@ ObjectiveFunction* ObjectiveFunction::CreateObjectiveFunction(const std::string&
     return new RegressionGammaLoss(strs);
   } else if (type == std::string("tweedie")) {
     return new RegressionTweedieLoss(strs);
+  } else if (type == std::string("negative_binomial")) {
+    return new RegressionNegBinLoss(strs);
   } else if (type == std::string("survival_aft")) {
     return new SurvivalAFTLoss(strs);
   } else if (type == std::string("survival_cox")) {

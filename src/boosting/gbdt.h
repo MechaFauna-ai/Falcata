@@ -579,6 +579,21 @@ class GBDT : public GBDTBase {
   TreeRangeView TreesInRange(const PredictRange& range) const override;
   TreeRangeView RangeShape(const PredictRange& range) const override;
   void ConvertRawToPrediction(double* output, const PredictRange& range) const override;
+  void ConvertOutputScores(int64_t num_rows, const double* raw_scores, double* out_scores) const override {
+    const int k = num_class_;
+    if (objective_function_ == nullptr) {
+      const int64_t total = num_rows * static_cast<int64_t>(k);
+      #pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(static) if (total >= 4096)
+      for (int64_t i = 0; i < total; ++i) {
+        out_scores[i] = raw_scores[i];
+      }
+      return;
+    }
+    #pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(static) if (num_rows >= 1024)
+    for (int64_t i = 0; i < num_rows; ++i) {
+      objective_function_->ConvertOutput(raw_scores + i * k, out_scores + i * k);
+    }
+  }
   bool HasOutputConversion() const override { return average_output_ || objective_function_ != nullptr; }
   OutputConversion DescribeOutputConversion(const PredictRange& range) const override;
   /*! \brief the range set by the last InitPredict (the legacy, model-wide prediction state) */

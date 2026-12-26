@@ -1573,8 +1573,11 @@ double ObtainAutomaticInitialScore(const ObjectiveFunction* fobj, int class_id,
 double GBDT::BoostFromAverage(int class_id, bool update_scorer) {
   Common::FunctionTimer fun_timer("GBDT::BoostFromAverage", global_timer);
   // boosting from average label; or customized "average" if implemented for the current objective
-  if (models_.empty() && !train_score_updater_->has_init_score() && objective_function_ != nullptr) {
-    if (config_->boost_from_average || (train_data_ != nullptr && train_data_->num_features() == 0)) {
+  if (models_.empty() && objective_function_ != nullptr) {
+    const bool has_init = train_score_updater_->has_init_score();
+    const bool has_offset =
+        has_init && train_data_ != nullptr && train_data_->metadata().init_score_is_offset();
+    if (!has_init && (config_->boost_from_average || (train_data_ != nullptr && train_data_->num_features() == 0))) {
       const uint8_t* row_mult = (data_sample_strategy_ != nullptr) ? data_sample_strategy_->host_row_mult() : nullptr;
       double init_score = ObtainAutomaticInitialScore(objective_function_, class_id, row_mult);
       if (std::fabs(init_score) > kEpsilon) {
@@ -1587,10 +1590,27 @@ double GBDT::BoostFromAverage(int class_id, bool update_scorer) {
         Log::Info("Start training from score %lf", init_score);
         return init_score;
       }
-    } else if (std::string(objective_function_->GetName()) == std::string("regression_l1")
+    } else if (has_offset && config_->boost_from_average) {
+      const uint8_t* row_mult = (data_sample_strategy_ != nullptr) ? data_sample_strategy_->host_row_mult() : nullptr;
+      double init_score = objective_function_->BoostFromScoreWithOffset(
+          class_id, train_data_->metadata().init_score(), row_mult);
+      if (Network::num_machines() > 1) {
+        init_score = Network::GlobalSyncUpByMean(init_score);
+      }
+      if (std::fabs(init_score) > kEpsilon) {
+        if (update_scorer) {
+          train_score_updater_->AddScore(init_score, class_id);
+          for (auto& score_updater : valid_score_updater_) {
+            score_updater->AddScore(init_score, class_id);
+          }
+        }
+        Log::Info("Start training from offset-adjusted score %lf", init_score);
+        return init_score;
+      }
+    } else if (!has_init && (std::string(objective_function_->GetName()) == std::string("regression_l1")
                || std::string(objective_function_->GetName()) == std::string("quantile")
                || std::string(objective_function_->GetName()) == std::string("multi_quantile")
-               || std::string(objective_function_->GetName()) == std::string("mape")) {
+               || std::string(objective_function_->GetName()) == std::string("mape"))) {
       Log::Warning("Disabling boost_from_average in %s may cause the slow convergence", objective_function_->GetName());
     }
   }

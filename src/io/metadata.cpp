@@ -153,6 +153,7 @@ Metadata::Metadata() {
   position_load_from_file_ = false;
   query_load_from_file_ = false;
   init_score_load_from_file_ = false;
+  init_score_is_offset_ = false;
   #ifdef USE_CUDA
   cuda_metadata_ = nullptr;
   #endif  // USE_CUDA
@@ -205,6 +206,7 @@ void Metadata::InitByReference(data_size_t num_data, const Metadata* reference) 
   int has_queries = reference->num_queries_ > 0;
   int nclasses = reference->num_init_score_classes();
   Init(num_data, has_weights, has_init_scores, has_queries, nclasses);
+  init_score_is_offset_ = reference->init_score_is_offset_;
 }
 
 void Metadata::Init(data_size_t num_data, int32_t has_weights, int32_t has_init_scores, int32_t has_queries, int32_t nclasses) {
@@ -291,6 +293,7 @@ void Metadata::Init(const Metadata& fullset, const data_size_t* used_indices, da
     int num_class = static_cast<int>(fullset.num_init_score_ / fullset.num_data_);
     init_score_ = std::vector<double>(static_cast<size_t>(num_used_indices) * num_class);
     num_init_score_ = static_cast<int64_t>(num_used_indices) * num_class;
+    init_score_is_offset_ = fullset.init_score_is_offset_;
     #pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(static)
     for (int k = 0; k < num_class; ++k) {
       const size_t offset_dest = static_cast<size_t>(k) * num_data_;
@@ -301,6 +304,7 @@ void Metadata::Init(const Metadata& fullset, const data_size_t* used_indices, da
     }
   } else {
     num_init_score_ = 0;
+    init_score_is_offset_ = false;
   }
 
   if (!fullset.query_boundaries_.empty()) {
@@ -628,6 +632,7 @@ void Metadata::SetInitScoresFromIterator(It first, It last) {
     init_score_[i] = Common::AvoidInf(first[i]);
   }
   init_score_load_from_file_ = false;
+  init_score_is_offset_ = false;
 }
 
 void Metadata::SetInitScore(const double* init_score, data_size_t len) {
@@ -691,6 +696,7 @@ void Metadata::InsertInitScores(const double* init_scores, data_size_t start_ind
     }
   }
   init_score_load_from_file_ = false;
+  init_score_is_offset_ = false;
   // CUDA is handled after all insertions are complete
 }
 

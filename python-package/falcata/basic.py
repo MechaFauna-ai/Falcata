@@ -1016,6 +1016,8 @@ _FIELD_TYPE_MAPPER = {
     "label_upper_bound": _C_API_DTYPE_FLOAT32,
     "weight": _C_API_DTYPE_FLOAT32,
     "init_score": _C_API_DTYPE_FLOAT64,
+    "offset": _C_API_DTYPE_FLOAT64,
+    "exposure": _C_API_DTYPE_FLOAT64,
     "group": _C_API_DTYPE_INT32,
     "position": _C_API_DTYPE_INT32,
     "era": _C_API_DTYPE_INT32,
@@ -2750,6 +2752,8 @@ class Dataset:
         label_upper_bound: Optional[_FALCATA_LabelType] = None,
         era: Optional[_FALCATA_PositionType] = None,
         constraint_group: Optional[_FALCATA_PositionType] = None,
+        offset: Optional[_FALCATA_InitScoreType] = None,
+        exposure: Optional[_FALCATA_InitScoreType] = None,
     ):
         """Initialize Dataset.
 
@@ -2815,7 +2819,11 @@ class Dataset:
         self._era_cleared = False
         self.constraint_group = constraint_group
         self._constraint_group_cleared = False
+        if sum(x is not None for x in (init_score, offset, exposure)) > 1:
+            raise ValueError("Specify at most one of init_score, offset, or exposure.")
         self.init_score = init_score
+        self.offset = offset
+        self.exposure = exposure
         self.feature_name: _FALCATA_FeatureNameConfiguration = feature_name
         self.categorical_feature: _FALCATA_CategoricalFeatureConfiguration = categorical_feature
         self.params = deepcopy(params)
@@ -3270,6 +3278,10 @@ class Dataset:
             if self._predictor is None and init_score is not None:
                 _log_warning("The init_score will be overridden by the prediction of init_model.")
             self._set_init_score_by_predictor(predictor=predictor, data=data_obj, used_indices=None)
+        elif self.offset is not None:
+            self.set_offset(self.offset)
+        elif self.exposure is not None:
+            self.set_exposure(self.exposure)
         elif init_score is not None:
             self.set_init_score(init_score)
         elif predictor is not None:
@@ -4072,17 +4084,21 @@ class Dataset:
             return self
 
         dtype: "np.typing.DTypeLike"
-        if field_name == "init_score":
+        if field_name in {"init_score", "offset", "exposure"}:
             dtype = np.float64
             if _is_1d_collection(data):
                 data = _list_to_1d_numpy(data=data, dtype=dtype, name=field_name)
-            elif _is_2d_collection(data):
+            elif field_name == "init_score" and _is_2d_collection(data):
                 data = _data_to_2d_numpy(data=data, dtype=dtype, name=field_name)
                 data = data.ravel(order="F")
             else:
                 raise TypeError(
-                    "init_score must be list, numpy 1-D array or pandas Series.\n"
-                    "In multiclass classification init_score can also be a list of lists, numpy 2-D array or pandas DataFrame."
+                    f"{field_name} must be list, numpy 1-D array or pandas Series."
+                    + (
+                        "\nIn multiclass classification init_score can also be a list of lists, numpy 2-D array or pandas DataFrame."
+                        if field_name == "init_score"
+                        else ""
+                    )
                 )
         else:
             if field_name in {"era", "constraint_group"}:
@@ -4405,6 +4421,45 @@ class Dataset:
             self.set_field("init_score", init_score)
             self.init_score = self.get_field("init_score")  # original values can be modified at cpp side
         return self
+
+    def set_offset(
+        self,
+        offset: Optional[_FALCATA_InitScoreType],
+    ) -> "Dataset":
+        """Set additive link-scale offset (e.g. ``log(exposure)``) for count/GLM objectives.
+
+        Unlike ``init_score``, setting an offset preserves automatic intercept estimation
+        (``boost_from_average``) on log-link count objectives.
+        """
+        self.offset = offset
+        self.exposure = None
+        if self._handle is not None and offset is not None:
+            self.set_field("offset", offset)
+            self.offset = self.get_field("offset")
+            self.init_score = self.offset
+        return self
+
+    def set_exposure(
+        self,
+        exposure: Optional[_FALCATA_InitScoreType],
+    ) -> "Dataset":
+        """Set multiplicative strictly-positive exposure (e.g. library size or person-years).
+
+        Stored internally on the link scale as ``offset = log(exposure)``.
+        """
+        self.exposure = exposure
+        self.offset = None
+        if self._handle is not None and exposure is not None:
+            self.set_field("exposure", exposure)
+            self.offset = self.get_field("offset")
+            self.init_score = self.offset
+        return self
+
+    def get_offset(self) -> Optional[_FALCATA_InitScoreType]:
+        """Get the link-scale offset of the Dataset, if set."""
+        if self._handle is not None:
+            return self.get_field("offset")
+        return self.offset
 
     def set_group(
         self,
@@ -6784,6 +6839,23 @@ class Booster:
         )
         return num_trees.value
 
+    @property
+    def negbin_dispersion(self) -> Optional[float]:
+        """Return the Negative Binomial size/dispersion parameter ``r`` if trained with ``negative_binomial``, else ``None``."""
+        model_str = self.model_to_string(num_iteration=0)
+        for line in model_str.splitlines():
+            if line.startswith("objective="):
+                tokens = line[len("objective=") :].split()
+                if tokens and tokens[0] == "negative_binomial":
+                    for tok in tokens[1:]:
+                        if tok.startswith("dispersion:"):
+                            try:
+                                return float(tok.split(":", 1)[1])
+                            except ValueError:
+                                return None
+                return None
+        return None
+
     def upper_bound(self) -> float:
         """Get upper bound value of a model.
 
@@ -8268,7 +8340,67 @@ class Booster:
             raise FalcataError(msg)
         raise FalcataError(_decode_native_text(_LIB.FLC_GetLastError()))
 
-    def predict(
+    def _predict_with_offset(
+        self,
+        data: _FALCATA_PredictDataType,
+        start_iteration: int,
+        num_iteration: Optional[int],
+        raw_score: bool,
+        data_has_header: bool,
+        validate_features: bool,
+        device: Optional[str],
+        deterministic: Optional[bool],
+        offset: Optional[Any],
+        exposure: Optional[Any],
+        kwargs: Dict[str, Any],
+    ) -> np.ndarray:
+        if exposure is not None:
+            exp_arr = np.asarray(exposure, dtype=np.float64).ravel()
+            if not np.all(np.isfinite(exp_arr)) or np.any(exp_arr <= 0.0):
+                raise ValueError("exposure must contain finite strictly positive values.")
+            off_arr = np.log(exp_arr)
+        else:
+            off_arr = np.asarray(offset, dtype=np.float64).ravel()
+            if not np.all(np.isfinite(off_arr)):
+                raise ValueError("offset must contain finite values.")
+        raw_pred = np.asarray(
+            self.predict(
+                data=data,
+                start_iteration=start_iteration,
+                num_iteration=num_iteration,
+                raw_score=True,
+                pred_leaf=False,
+                pred_contrib=False,
+                data_has_header=data_has_header,
+                validate_features=validate_features,
+                device=device,
+                deterministic=deterministic,
+                **kwargs,
+            ),
+            dtype=np.float64,
+        )
+        n_rows = raw_pred.shape[0]
+        if off_arr.shape[0] == 1:
+            off_arr = np.broadcast_to(off_arr, (n_rows,))
+        elif off_arr.shape[0] != n_rows:
+            raise ValueError(f"offset/exposure length ({off_arr.shape[0]}) must match number of rows ({n_rows}).")
+        combined = np.ascontiguousarray(
+            raw_pred + (off_arr[:, None] if raw_pred.ndim == 2 else off_arr), dtype=np.float64
+        )
+        if raw_score:
+            return combined
+        out_conv = np.empty_like(combined, dtype=np.float64)
+        _safe_call(
+            _LIB.FLC_BoosterConvertOutput(
+                self._handle,
+                ctypes.c_int64(n_rows),
+                combined.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+                out_conv.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+            )
+        )
+        return out_conv
+
+    def predict(  # noqa: PLR0911
         self,
         data: _FALCATA_PredictDataType,
         start_iteration: int = 0,
@@ -8282,6 +8414,8 @@ class Booster:
         deterministic: Optional[bool] = None,
         *,
         pred_interactions: bool = False,
+        offset: Optional[Any] = None,
+        exposure: Optional[Any] = None,
         **kwargs: Any,
     ) -> _FALCATA_PredictReturnType:
         """Make a prediction.
@@ -8398,6 +8532,24 @@ class Booster:
         is_exact_csr = _is_scipy_csr(data) and type(data).__module__.startswith("scipy.sparse")
         if pred_interactions and (pred_leaf or pred_contrib):
             raise ValueError("pred_interactions cannot be combined with pred_leaf or pred_contrib")
+        if offset is not None and exposure is not None:
+            raise ValueError("Specify at most one of offset or exposure.")
+        if (offset is not None or exposure is not None) and (pred_leaf or pred_contrib or pred_interactions):
+            raise ValueError("offset/exposure cannot be combined with pred_leaf, pred_contrib, or pred_interactions.")
+        if offset is not None or exposure is not None:
+            return self._predict_with_offset(
+                data=data,
+                start_iteration=start_iteration,
+                num_iteration=num_iteration,
+                raw_score=raw_score,
+                data_has_header=data_has_header,
+                validate_features=validate_features,
+                device=device,
+                deterministic=deterministic,
+                offset=offset,
+                exposure=exposure,
+                kwargs=kwargs,
+            )
         predict_type = _C_API_PREDICT_NORMAL
         if raw_score:
             predict_type = _C_API_PREDICT_RAW_SCORE

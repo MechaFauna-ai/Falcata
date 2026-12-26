@@ -45,19 +45,20 @@ default = `train`, type = enum, options: `train`, `predict`, `convert_model`, `r
 
 #### objective
 
-default = `regression`, type = enum, options: `regression`, `regression_l1`, `huber`, `fair`, `poisson`, `quantile`, `multi_quantile`, `mape`, `gamma`, `tweedie`, `survival_aft`, `survival_cox`, `rmse_with_uncertainty`, `distributional`, `era_corr`, `era_sharpe`, `binary`, `fairgbm`, `multiclass`, `multiclassova`, `multi_label`, `cross_entropy`, `cross_entropy_lambda`, `lambdarank`, `rank_xendcg`, `query_softmax`, `yetirank`, aliases: `objective_type`, `app`, `application`, `loss`
+default = `regression`, type = enum, options: `regression`, `regression_l1`, `huber`, `fair`, `poisson`, `quantile`, `multi_quantile`, `mape`, `gamma`, `tweedie`, `negative_binomial`, `survival_aft`, `survival_cox`, `rmse_with_uncertainty`, `distributional`, `era_corr`, `era_sharpe`, `binary`, `fairgbm`, `multiclass`, `multiclassova`, `multi_label`, `cross_entropy`, `cross_entropy_lambda`, `lambdarank`, `rank_xendcg`, `query_softmax`, `yetirank`, aliases: `objective_type`, `app`, `application`, `loss`
 
 - regression application
     - `regression`, L2 loss, aliases: `regression_l2`, `l2`, `mean_squared_error`, `mse`, `l2_root`, `root_mean_squared_error`, `rmse`
     - `regression_l1`, L1 loss, aliases: `l1`, `mean_absolute_error`, `mae`
     - `huber`, [Huber loss](https://en.wikipedia.org/wiki/Huber_loss)
     - `fair`, [Fair loss](https://www.kaggle.com/c/allstate-claims-severity/discussion/24520)
-    - `poisson`, [Poisson regression](https://en.wikipedia.org/wiki/Poisson_regression)
+    - `poisson`, [Poisson regression](https://en.wikipedia.org/wiki/Poisson_regression), alias: `count:poisson`
     - `quantile`, [Quantile regression](https://en.wikipedia.org/wiki/Quantile_regression)
     - `multi_quantile`, joint multi-quantile pinball regression over a vector of levels `quantile_alpha` (aliases: `multiquantile`, `quantile_multi`); supports both `tree_mode="scalar"` and shared-structure GPU `tree_mode="vector_leaf"` with optional `quantile_non_crossing=true`
     - `mape`, [MAPE loss](https://en.wikipedia.org/wiki/Mean_absolute_percentage_error), aliases: `mean_absolute_percentage_error`
-    - `gamma`, Gamma regression with log-link. It might be useful, e.g., for modeling insurance claims severity, or for any target that might be [gamma-distributed](https://en.wikipedia.org/wiki/Gamma_distribution#Occurrence_and_applications)
-    - `tweedie`, Tweedie regression with log-link. It might be useful, e.g., for modeling total loss in insurance, or for any target that might be [tweedie-distributed](https://en.wikipedia.org/wiki/Tweedie_distribution#Occurrence_and_applications)
+    - `gamma`, Gamma regression with log-link (alias: `reg:gamma`). It might be useful, e.g., for modeling insurance claims severity, or for any target that might be [gamma-distributed](https://en.wikipedia.org/wiki/Gamma_distribution#Occurrence_and_applications)
+    - `tweedie`, Tweedie regression with log-link (alias: `reg:tweedie`). It might be useful, e.g., for modeling total loss in insurance, or for any target that might be [tweedie-distributed](https://en.wikipedia.org/wiki/Tweedie_distribution#Occurrence_and_applications)
+    - `negative_binomial`, Negative Binomial count regression with log-link and size/dispersion parameter `negbin_dispersion` (`Var(Y) = mu + mu^2 / r`, aliases: `negbin`, `nb`, `count:negbin`, `count:negative_binomial`); set `negbin_estimate_dispersion=true` to estimate `r` via profile MLE during training
     - `survival_aft`, Accelerated Failure Time survival regression with log-link (aliases: `survival:aft`, `aft`). Supports uncensored, right-, left-, and interval-censored targets via `label_upper_bound` or signed labels
     - `survival_cox`, Cox proportional hazards partial likelihood (aliases: `survival:cox`, `cox`) with Breslow ties and signed survival labels (`>0` event, `<0` right-censored)
     - `rmse_with_uncertainty`, Gaussian negative log-likelihood regression predicting both mean and aleatoric variance `[mean, variance]` with natural-gradient Hessians (aliases: `rmsewithuncertainty`, `gaussian_nll`); pairs with SGLB (`langevin=true`) and `predict_virtual_ensemble` for data/knowledge uncertainty decomposition
@@ -1542,6 +1543,20 @@ default = `1.5`, type = double, constraints: `1.0 <= tweedie_variance_power < 2.
 - set this closer to `2` to shift towards a **Gamma** distribution
 - set this closer to `1` to shift towards a **Poisson** distribution
 
+#### negbin_dispersion
+
+default = `1.0`, type = double, aliases: `negbin_theta`, `negbin_size`, `nb_dispersion`, constraints: `negbin_dispersion > 0.0`
+
+- used only in `negative_binomial` application and `negbin` / `negbin_deviance` metrics
+- size / shape parameter `r > 0` of the Negative Binomial distribution (`Var(Y) = mu + mu^2 / r`; larger values approach Poisson)
+
+#### negbin_estimate_dispersion
+
+default = `false`, type = bool, aliases: `estimate_negbin_dispersion`, `auto_negbin_dispersion`
+
+- used only in `negative_binomial` application
+- if `true`, initialize `negbin_dispersion` by method of moments and refine it via profile MLE during training
+
 #### aft_loss_distribution
 
 default = `normal`, type = string, options: `normal`, `logistic`, `extreme`
@@ -1648,9 +1663,14 @@ default = `""`, type = multi-enum, aliases: `metrics`, `metric_types`
     - `huber`, [Huber loss](https://en.wikipedia.org/wiki/Huber_loss)
     - `fair`, [Fair loss](https://www.kaggle.com/c/allstate-claims-severity/discussion/24520)
     - `poisson`, negative log-likelihood for [Poisson regression](https://en.wikipedia.org/wiki/Poisson_regression)
+    - `poisson_deviance`, mean residual deviance for Poisson regression (aliases: `poisson-deviance`, `mean_poisson_deviance`)
     - `gamma`, negative log-likelihood for **Gamma** regression
     - `gamma_deviance`, residual deviance for **Gamma** regression
+    - `mean_gamma_deviance`, mean residual deviance for **Gamma** regression
     - `tweedie`, negative log-likelihood for **Tweedie** regression
+    - `tweedie_deviance`, mean residual deviance for **Tweedie** regression (aliases: `tweedie-deviance`, `mean_tweedie_deviance`)
+    - `negbin`, negative log-likelihood for **Negative Binomial** regression (aliases: `negative_binomial`, `nb`, `negbin_nll`, `negative_binomial_nll`)
+    - `negbin_deviance`, mean residual deviance for **Negative Binomial** regression (aliases: `negative_binomial_deviance`, `nb_deviance`, `mean_negbin_deviance`)
     - `aft_nll`, negative log-likelihood for **survival_aft** regression (aliases: `aft-nloglik`, `aft_nloglik`)
     - `cox_nll`, Breslow negative partial log-likelihood for **survival_cox** (aliases: `cox-nloglik`, `cox_nloglik`)
     - `c_index`, Harrell's concordance index for survival models (aliases: `concordance_index`, `harrell_c`)

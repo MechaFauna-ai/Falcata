@@ -565,6 +565,14 @@ class FALCATA_EXPORT Boosting {
     Log::Fatal("This boosting type does not convert raw scores for device predictors");
   }
 
+  /*! \brief Apply the objective's link inverse transform to row-major raw scores (without RF averaging). */
+  virtual void ConvertOutputScores(int64_t num_rows, const double* raw_scores, double* out_scores) const {
+    const int64_t n = num_rows * static_cast<int64_t>(NumberOfClasses());
+    for (int64_t i = 0; i < n; ++i) {
+      out_scores[i] = raw_scores[i];
+    }
+  }
+
   /*! \brief Whether ConvertRawToPrediction can change a raw score (an average or an objective with a transform) */
   virtual bool HasOutputConversion() const { return true; }
 

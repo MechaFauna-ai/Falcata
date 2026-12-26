@@ -180,6 +180,7 @@ template void CUDARegressionObjectiveInterface<RegressionQuantileloss>::Init(con
 template void CUDARegressionObjectiveInterface<RegressionMAPELOSS>::Init(const Metadata& metadata, data_size_t num_data);
 template void CUDARegressionObjectiveInterface<RegressionGammaLoss>::Init(const Metadata& metadata, data_size_t num_data);
 template void CUDARegressionObjectiveInterface<RegressionTweedieLoss>::Init(const Metadata& metadata, data_size_t num_data);
+template void CUDARegressionObjectiveInterface<RegressionNegBinLoss>::Init(const Metadata& metadata, data_size_t num_data);
 
 template <typename HOST_OBJECTIVE>
 double CUDARegressionObjectiveInterface<HOST_OBJECTIVE>::LaunchCalcInitScoreKernel(const int /*class_id*/) const {
@@ -209,6 +210,7 @@ template double CUDARegressionObjectiveInterface<RegressionQuantileloss>::Launch
 template double CUDARegressionObjectiveInterface<RegressionMAPELOSS>::LaunchCalcInitScoreKernel(const int class_id) const;
 template double CUDARegressionObjectiveInterface<RegressionGammaLoss>::LaunchCalcInitScoreKernel(const int class_id) const;
 template double CUDARegressionObjectiveInterface<RegressionTweedieLoss>::LaunchCalcInitScoreKernel(const int class_id) const;
+template double CUDARegressionObjectiveInterface<RegressionNegBinLoss>::LaunchCalcInitScoreKernel(const int class_id) const;
 
 __global__ void ConvertOutputCUDAKernel_Regression(const bool sqrt, const data_size_t num_data, const double* input, double* output) {
   const int data_index = static_cast<data_size_t>(blockIdx.x * blockDim.x + threadIdx.x);
@@ -1900,6 +1902,197 @@ void CUDARegressionTweedieLoss::LaunchGetGradientsKernel(const double* score, sc
 }
 
 const double* CUDARegressionTweedieLoss::LaunchConvertOutputCUDAKernel(
+    const data_size_t num_data, const double* input, double* output) const {
+  if (num_data <= 0) {
+    return output;
+  }
+  const int num_blocks = CUDABlockCount(num_data, GET_GRADIENTS_BLOCK_SIZE_REGRESSION);
+  ConvertOutputCUDAKernel_Regression_Poisson<<<num_blocks, GET_GRADIENTS_BLOCK_SIZE_REGRESSION>>>(num_data, input, output);
+  return output;
+}
+
+template <bool USE_WEIGHT>
+__global__ void NegBinProfileMLEBlockReduceKernel(
+    const double* cuda_scores, const label_t* cuda_labels, const label_t* cuda_weights,
+    const data_size_t num_data, const double log_r, const double r,
+    const double psi_r, const double psi1_r, double* block_out) {
+  __shared__ double s_g[WARPSIZE];
+  __shared__ double s_h[WARPSIZE];
+  __shared__ double s_hf[WARPSIZE];
+  const data_size_t i = static_cast<data_size_t>(blockIdx.x * blockDim.x + threadIdx.x);
+  double gu = 0.0;
+  double hu = 0.0;
+  double hf = 0.0;
+  if (i < num_data) {
+    const double w = USE_WEIGHT ? static_cast<double>(cuda_weights[i]) : 1.0;
+    if (w > 0.0) {
+      const double y = static_cast<double>(cuda_labels[i]);
+      const double m = DistClamp(cuda_scores[i], -80.0, 80.0);
+      const double delta = m - log_r;
+      double p, q, log_inv_p;
+      if (delta >= 0.0) {
+        const double e = exp(-delta);
+        q = 1.0 / (1.0 + e);
+        p = e * q;
+        log_inv_p = delta + log1p(e);
+      } else {
+        const double e = exp(delta);
+        p = 1.0 / (1.0 + e);
+        q = e * p;
+        log_inv_p = log1p(e);
+      }
+      const double g_i = r * (psi_r - DistDigamma(y + r) + log_inv_p + (y * p / r) - q);
+      const double h_i = r * r * (psi1_r - DistTrigamma(y + r)) - r * q * q - y * p * p + g_i;
+      const double hf_i = DistNegBinFisherLogR(exp(m), r, p, q);
+      gu = w * g_i;
+      hu = w * h_i;
+      hf = w * hf_i;
+    }
+  }
+  const double bg = ShuffleReduceSum<double>(gu, s_g, blockDim.x);
+  const double bh = ShuffleReduceSum<double>(hu, s_h, blockDim.x);
+  const double bhf = ShuffleReduceSum<double>(hf, s_hf, blockDim.x);
+  if (threadIdx.x == 0) {
+    block_out[blockIdx.x * 3 + 0] = bg;
+    block_out[blockIdx.x * 3 + 1] = bh;
+    block_out[blockIdx.x * 3 + 2] = bhf;
+  }
+}
+
+__global__ void NegBinProfileMLEFinalReduceKernel(
+    const double* block_buf, const int num_blocks, double* out) {
+  __shared__ double s_g[WARPSIZE];
+  __shared__ double s_h[WARPSIZE];
+  __shared__ double s_hf[WARPSIZE];
+  double tg = 0.0;
+  double th = 0.0;
+  double thf = 0.0;
+  for (int b = static_cast<int>(threadIdx.x); b < num_blocks; b += static_cast<int>(blockDim.x)) {
+    tg += block_buf[b * 3 + 0];
+    th += block_buf[b * 3 + 1];
+    thf += block_buf[b * 3 + 2];
+  }
+  const double fg = ShuffleReduceSum<double>(tg, s_g, blockDim.x);
+  const double fh = ShuffleReduceSum<double>(th, s_h, blockDim.x);
+  const double fhf = ShuffleReduceSum<double>(thf, s_hf, blockDim.x);
+  if (threadIdx.x == 0) {
+    out[0] = fg;
+    out[1] = fh;
+    out[2] = fhf;
+  }
+}
+
+double CUDARegressionNegBinLoss::EstimateProfileMLEDispersionCUDA(const double* score, double init_r) const {
+  if (num_data_ <= 0) {
+    return init_r;
+  }
+  const int num_blocks = CUDABlockCount(num_data_, GET_GRADIENTS_BLOCK_SIZE_REGRESSION);
+  if (cuda_mle_block_buf_.Size() < static_cast<size_t>(num_blocks) * 3) {
+    cuda_mle_block_buf_.Resize(static_cast<size_t>(num_blocks) * 3);
+  }
+  if (cuda_mle_out_.Size() < 3) {
+    cuda_mle_out_.Resize(3);
+  }
+  double log_r = DistClamp(std::log(init_r > 0.0 ? init_r : 1.0), kMinLogDispersion, kMaxLogDispersion);
+  double h_res[3] = {0.0, 0.0, 0.0};
+  for (int step = 0; step < 8; ++step) {
+    const double r = std::exp(log_r);
+    const double psi_r = DistDigamma(r);
+    const double psi1_r = DistTrigamma(r);
+    if (cuda_weights_ == nullptr) {
+      NegBinProfileMLEBlockReduceKernel<false><<<num_blocks, GET_GRADIENTS_BLOCK_SIZE_REGRESSION>>>(
+          score, cuda_labels_, nullptr, num_data_, log_r, r, psi_r, psi1_r, cuda_mle_block_buf_.RawData());
+    } else {
+      NegBinProfileMLEBlockReduceKernel<true><<<num_blocks, GET_GRADIENTS_BLOCK_SIZE_REGRESSION>>>(
+          score, cuda_labels_, cuda_weights_, num_data_, log_r, r, psi_r, psi1_r, cuda_mle_block_buf_.RawData());
+    }
+    if (num_blocks == 1) {
+      CopyFromCUDADeviceToHost<double>(h_res, cuda_mle_block_buf_.RawData(), 3, __FILE__, __LINE__);
+    } else {
+      NegBinProfileMLEFinalReduceKernel<<<1, GET_GRADIENTS_BLOCK_SIZE_REGRESSION>>>(
+          cuda_mle_block_buf_.RawData(), num_blocks, cuda_mle_out_.RawData());
+      CopyFromCUDADeviceToHost<double>(h_res, cuda_mle_out_.RawData(), 3, __FILE__, __LINE__);
+    }
+    const double sum_g = h_res[0];
+    const double sum_h = h_res[1];
+    const double sum_hf = h_res[2];
+    const double denom = (std::isfinite(sum_h) && sum_h >= 0.1 * sum_hf && sum_h > 1e-12)
+                             ? sum_h
+                             : (sum_hf > 1e-12 ? sum_hf : 1e-12);
+    const double delta_u = DistClamp(sum_g / denom, -1.5, 1.5);
+    const double next_log_r = DistClamp(log_r - delta_u, kMinLogDispersion, kMaxLogDispersion);
+    if (std::fabs(next_log_r - log_r) < 1e-7) {
+      log_r = next_log_r;
+      break;
+    }
+    log_r = next_log_r;
+  }
+  return std::exp(log_r);
+}
+
+template <bool USE_WEIGHT>
+__global__ void GetGradientsKernel_RegressionNegBin(
+    const double* cuda_scores, const label_t* cuda_labels, const label_t* cuda_weights,
+    const data_size_t num_data, const double r, const double log_r,
+    score_t* cuda_out_gradients, score_t* cuda_out_hessians) {
+  const data_size_t i = static_cast<data_size_t>(blockIdx.x * blockDim.x + threadIdx.x);
+  if (i < num_data) {
+    double w = 1.0;
+    if (USE_WEIGHT) {
+      w = static_cast<double>(cuda_weights[i]);
+      if (w == 0.0) {
+        cuda_out_gradients[i] = static_cast<score_t>(0.0);
+        cuda_out_hessians[i] = static_cast<score_t>(0.0);
+        return;
+      }
+    }
+    const double y = static_cast<double>(cuda_labels[i]);
+    const double delta = cuda_scores[i] - log_r;
+    double p, q;
+    if (delta >= 0.0) {
+      const double e = exp(-delta);
+      q = 1.0 / (1.0 + e);
+      p = e * q;
+    } else {
+      const double e = exp(delta);
+      p = 1.0 / (1.0 + e);
+      q = e * p;
+    }
+    const double g = r * q - p * y;
+    const double h = p * q * (y + r);
+    if (USE_WEIGHT) {
+      const double hw = h * w;
+      cuda_out_gradients[i] = static_cast<score_t>(g * w);
+      cuda_out_hessians[i] = static_cast<score_t>(hw > 1e-16 * w ? hw : 1e-16 * w);
+    } else {
+      cuda_out_gradients[i] = static_cast<score_t>(g);
+      cuda_out_hessians[i] = static_cast<score_t>(h > 1e-16 ? h : 1e-16);
+    }
+  }
+}
+
+void CUDARegressionNegBinLoss::LaunchGetGradientsKernel(
+    const double* score, score_t* gradients, score_t* hessians) const {
+  if (num_data_ <= 0) {
+    return;
+  }
+  double active_r = dispersion_;
+  if (estimate_dispersion_ && iter_count_ > 0 && (iter_count_ % kDispersionUpdateInterval == 0)) {
+    active_r = EstimateProfileMLEDispersionCUDA(score, dispersion_);
+  }
+  staged_dispersion_ = active_r;
+  const double log_r = std::log(active_r);
+  const int num_blocks = CUDABlockCount(num_data_, GET_GRADIENTS_BLOCK_SIZE_REGRESSION);
+  if (cuda_weights_ == nullptr) {
+    GetGradientsKernel_RegressionNegBin<false><<<num_blocks, GET_GRADIENTS_BLOCK_SIZE_REGRESSION>>>(
+        score, cuda_labels_, nullptr, num_data_, active_r, log_r, gradients, hessians);
+  } else {
+    GetGradientsKernel_RegressionNegBin<true><<<num_blocks, GET_GRADIENTS_BLOCK_SIZE_REGRESSION>>>(
+        score, cuda_labels_, cuda_weights_, num_data_, active_r, log_r, gradients, hessians);
+  }
+}
+
+const double* CUDARegressionNegBinLoss::LaunchConvertOutputCUDAKernel(
     const data_size_t num_data, const double* input, double* output) const {
   if (num_data <= 0) {
     return output;
