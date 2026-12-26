@@ -9416,4 +9416,80 @@ FALCATA_C_EXPORT int falcata_export_fpga(BoosterHandle model,
                                          const char* options,
                                          const char* out_dir);
 
+typedef void* FitManyBinnedHandle;
+typedef void* FitManyModelHandle;
+
+/*!
+ * \brief Bin a row-major float32 feature matrix once for shared fit_many training.
+ */
+FALCATA_C_EXPORT int FLC_FitManyBinnedCreate(const float* x_row_major,
+                                             int32_t n_rows,
+                                             int32_t n_features,
+                                             int32_t max_bin,
+                                             int32_t num_threads,
+                                             FitManyBinnedHandle* out_handle);
+
+/*!
+ * \brief Free a FitManyBinnedHandle created by FLC_FitManyBinnedCreate.
+ */
+FALCATA_C_EXPORT int FLC_FitManyBinnedFree(FitManyBinnedHandle handle);
+
+/*!
+ * \brief Fit T independent GBDT / RF / Extra-Trees models in one batched call over a shared binned matrix.
+ */
+FALCATA_C_EXPORT int FLC_FitManyRun(FitManyBinnedHandle binned_handle,
+                                    int32_t n_models,
+                                    const float* y_model_major,
+                                    const int32_t* task_types,
+                                    const uint32_t* seeds,
+                                    const int32_t* feature_mask_indptr,
+                                    const int32_t* feature_mask_indices,
+                                    const int32_t* exclude_feature,
+                                    int32_t n_features_out,
+                                    const uint32_t* perm_seeds,
+                                    int32_t row_weights_mode,
+                                    const float* row_weights,
+                                    int32_t n_test,
+                                    const float* x_test,
+                                    int32_t learner_type,
+                                    int32_t n_estimators,
+                                    int32_t max_depth,
+                                    int32_t min_child_samples,
+                                    double learning_rate,
+                                    double reg_lambda,
+                                    double min_split_gain,
+                                    double subsample,
+                                    int32_t bootstrap,
+                                    double max_features,
+                                    int32_t early_stopping_window,
+                                    int32_t device_type,
+                                    int32_t gpu_device_id,
+                                    int32_t num_threads,
+                                    int32_t keep_models,
+                                    int32_t max_active_slots,
+                                    double* out_importances_gain,
+                                    double* out_importances_gain_raw,
+                                    double* out_importances_split,
+                                    int32_t* out_n_iters,
+                                    double* out_oob_preds,
+                                    double* out_train_preds,
+                                    double* out_test_preds,
+                                    double* out_peak_gpu_mb,
+                                    FitManyModelHandle* out_model_handle);
+
+/*!
+ * \brief Predict with a retained FitManyModelHandle on row-major float32 X[n_rows, n_features].
+ */
+FALCATA_C_EXPORT int FLC_FitManyModelPredict(FitManyModelHandle model_handle,
+                                             const float* x_row_major,
+                                             int32_t n_rows,
+                                             int32_t raw_score,
+                                             int32_t num_threads,
+                                             double* out_preds);
+
+/*!
+ * \brief Free a FitManyModelHandle created by FLC_FitManyRun with keep_models=1.
+ */
+FALCATA_C_EXPORT int FLC_FitManyModelFree(FitManyModelHandle handle);
+
 #endif  /* FALCATA_INCLUDE_FALCATA_C_API_H_ */
