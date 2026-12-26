@@ -85,7 +85,7 @@ Case MakeCase(const std::string& name) {
   Case out;
   out.params = {{"objective", "regression"}, {"device_type", "cuda"}, {"num_leaves", "1024"}, {"max_depth", "10"},
                 {"learning_rate", "0.001"}, {"min_data_in_leaf", "20"}, {"feature_fraction", "0.1"},
-                {"quant_mode", "stochastic"}, {"seed", "42"}, {"num_threads", "32"}, {"metric", "None"},
+                {"quant_mode", "stochastic"}, {"seed", "42"}, {"metric", "None"},
                 {"verbosity", "-1"}};
   out.rounds = 12;
   const Params exact = {{"feature_fraction", "1.0"}, {"min_data_in_leaf", "2"}, {"quant_mode", "fixedpoint"},
@@ -839,7 +839,7 @@ struct Snapshot {
 /*! \brief The model and the training scores, which have to be the scores the host predicts from that model. */
 Snapshot TakeSnapshot(const Booster& booster, const Data& data, bool empty = false) {
   Snapshot out{empty, booster.Model(), booster.TrainScores()};
-  const std::vector<double> predicted = booster.Predict(data, C_API_PREDICT_RAW_SCORE, "num_threads=32");
+  const std::vector<double> predicted = booster.Predict(data, C_API_PREDICT_RAW_SCORE);
   EXPECT_EQ(out.scores.size(), predicted.size());
   size_t differing = 0;
   for (size_t i = 0; i < std::min(out.scores.size(), predicted.size()); ++i) {
@@ -1023,7 +1023,7 @@ TEST_P(DeviceTreeHostCache, IsRebuiltAfterAHostTree) {
       for (int32_t r = 0; r < other.rows; ++r) {
         other.y[r] += 0.25f * At(other, r, 0);
       }
-      const std::vector<double> leaves = booster.Predict(other, C_API_PREDICT_LEAF_INDEX, "num_threads=32");
+      const std::vector<double> leaves = booster.Predict(other, C_API_PREDICT_LEAF_INDEX);
       Params refit_params = p;
       Set(&refit_params, {{"linear_tree", "false"}, {"refit_decay_rate", "0.4"}});
       const Dataset refit_data(other, ParamString(refit_params), &train);
