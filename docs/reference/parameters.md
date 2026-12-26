@@ -518,6 +518,7 @@ default = `-1.0`, type = double, aliases: `max_tree_output`, `max_leaf_output`
 - automatic stabilization prevents enormous Newton updates when classification Hessians approach zero; it is applied in both leaf outputs and split gains, on CPU and CUDA
 - `0` disables the constraint and restores the historical unbounded Newton update; use this explicitly to reproduce older classification benchmarks
 - positive values specify a raw leaf-output limit, with final max output `learning_rate * max_delta_step`, and override automatic stabilization
+- on CUDA, setting any limit can swap the two sides of a split whose two orientations tie exactly, even where the limit never binds; predictions are the same up to rounding
 - automatic stabilization covers full-precision and quantized training; it leaves regression, custom objectives, other objectives, random forests and quantized multi-target `tree_mode=vector_leaf` training unconstrained
 - with `linear_tree=true`, the limit applies to constant split outputs; fitted linear leaf predictions are not bounded
 - **Note**: this changes classification training defaults; large steps may be reduced and more iterations may be needed. It does not guarantee monotonically decreasing loss
