@@ -92,7 +92,13 @@ from .libpath import _LIB_PATH
 from .neural_tabular import NeuralTabularModel
 from .oblique import ObliquePool
 from .rff_kernel import RFFKernelModel
-from .survival_forest import RandomSurvivalForest, concordance_index, integrated_brier_score
+from .survival_forest import (
+    RandomSurvivalForest,
+    concordance_index,
+    cox_predict_survival_function,
+    integrated_brier_score,
+    uno_concordance_index,
+)
 
 try:
     from .plotting import create_tree_digraph, plot_importance, plot_metric, plot_split_value_histogram, plot_tree
@@ -218,7 +224,9 @@ __all__ = [
     "RFFKernelModel",
     "RandomSurvivalForest",
     "concordance_index",
+    "uno_concordance_index",
     "integrated_brier_score",
+    "cox_predict_survival_function",
     "get_pickle_format",
     "set_pickle_format",
     "Dataset",
