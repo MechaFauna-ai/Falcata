@@ -775,6 +775,7 @@ set(
       src/io/neural_tabular.cpp
       src/isolation/isolation_forest.cpp
       src/fit_many/fit_many.cpp
+      src/fit_many/fit_many_irf.cpp
       src/causal/causal_forest.cpp
       src/survival/survival_forest.cpp
       src/catset/catset_forest.cpp

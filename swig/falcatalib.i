@@ -77,8 +77,11 @@
 %ignore FLC_FitManyBinnedCreate;
 %ignore FLC_FitManyBinnedFree;
 %ignore FLC_FitManyRun;
+%ignore FLC_FitManyRunWeighted;
 %ignore FLC_FitManyModelPredict;
 %ignore FLC_FitManyModelFree;
+%ignore FLC_FitManyExportPaths;
+%ignore FLC_GeneralizedRIT;
 %ignore FLC_FitMulticlassTemperatureCV;
 %ignore FLC_SelectMulticlassEnsembleWeightsCVCalibrated;
 %ignore FLC_RFFKernelFitCV;
