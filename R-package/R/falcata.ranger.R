@@ -50,7 +50,7 @@ falcata.ranger <- function(
   min.node.size = NULL,
   max.depth = NULL,
   replace = TRUE,
-  sample.fraction = ifelse(replace, 1.0, 0.632),
+  sample.fraction = if (replace) 1.0 else 0.632,
   case.weights = NULL,
   class.weights = NULL,
   splitrule = NULL,
@@ -91,9 +91,10 @@ falcata.ranger <- function(
   col_names <- colnames(x_df)
   if (is.data.frame(x_df)) {
     is_cat <- as.integer(vapply(x_df, function(col) is.factor(col) && !is.ordered(col), logical(1L)))
-    x_mat <- do.call(cbind, lapply(x_df, function(col) {
+    x_cols <- lapply(x_df, function(col) {
       if (is.factor(col)) as.numeric(col) - 1.0 else as.numeric(col)
-    }))
+    })
+    x_mat <- matrix(unlist(x_cols, use.names = FALSE), nrow = nrow(x_df), ncol = ncol(x_df))
     colnames(x_mat) <- col_names
   } else {
     x_mat <- as.matrix(x_df)
@@ -145,7 +146,7 @@ falcata.ranger <- function(
   ssw_per_tree <- 0L
   ssw_vec <- NULL
   if (!is.null(split.select.weights)) {
-    if (is.list(split.select.weights)) {
+    if (identical(class(split.select.weights), "list")) {
       ssw_vec <- as.numeric(do.call(c, split.select.weights))
       ssw_per_tree <- 1L
     } else if (is.matrix(split.select.weights)) {
@@ -189,7 +190,13 @@ falcata.ranger <- function(
   }
   fit$num.trees <- as.integer(num.trees)
   fit$num.independent.variables <- ncol(x_mat)
-  fit$treetype <- if (task_code == 0L) "Regression" else if (task_code == 2L) "Probability estimation" else "Classification"
+  fit$treetype <- if (task_code == 0L) {
+    "Regression"
+  } else if (task_code == 2L) {
+    "Probability estimation"
+  } else {
+    "Classification"
+  }
   fit$class.levels <- class_levels
   fit$feature.names <- col_names
   class(fit) <- "falcata.ranger"
@@ -222,9 +229,10 @@ predict.falcata.ranger <- function(
     if (!is.null(object$feature.names) && all(object$feature.names %in% colnames(data))) {
       data <- data[, object$feature.names, drop = FALSE]
     }
-    x_mat <- do.call(cbind, lapply(data, function(col) {
+    x_cols <- lapply(data, function(col) {
       if (is.factor(col)) as.numeric(col) - 1.0 else as.numeric(col)
-    }))
+    })
+    x_mat <- matrix(unlist(x_cols, use.names = FALSE), nrow = nrow(data), ncol = ncol(data))
   } else {
     x_mat <- as.matrix(data)
     storage.mode(x_mat) <- "double"
@@ -265,17 +273,29 @@ predict.falcata.ranger <- function(
 #' @export
 falcata.treeInfo <- function(object, tree = 1L) {
   raw <- .Call(FLC_RangerForestGetTreeInfo_R, object$handle, as.integer(tree) - 1L)
+  lc <- raw$leftChild
+  rc <- raw$rightChild
+  sv <- raw$splitvarID
+  sval <- raw$splitval
+  is_term <- lc < 0L
+  lc[is_term] <- NA_integer_
+  rc[rc < 0L] <- NA_integer_
+  sv[sv < 0L] <- NA_integer_
+  sval[is_term] <- NA_real_
   df <- data.frame(
     nodeID = seq_along(raw$leftChild) - 1L,
-    leftChild = ifelse(raw$leftChild < 0L, NA_integer_, raw$leftChild),
-    rightChild = ifelse(raw$rightChild < 0L, NA_integer_, raw$rightChild),
-    splitvarID = ifelse(raw$splitvarID < 0L, NA_integer_, raw$splitvarID),
-    splitval = ifelse(raw$leftChild < 0L, NA_real_, raw$splitval),
-    terminal = raw$leftChild < 0L,
+    leftChild = lc,
+    rightChild = rc,
+    splitvarID = sv,
+    splitval = sval,
+    terminal = is_term,
     leafCount = raw$leafCount
   )
   if (!is.null(object$feature.names)) {
-    df$splitvarName <- ifelse(is.na(df$splitvarID), NA_character_, object$feature.names[df$splitvarID + 1L])
+    sname <- rep(NA_character_, length(sv))
+    non_na <- !is.na(sv)
+    sname[non_na] <- object$feature.names[sv[non_na] + 1L]
+    df$splitvarName <- sname
   }
   return(df)
 }

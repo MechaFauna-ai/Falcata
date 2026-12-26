@@ -13,7 +13,7 @@ falcata.ranger(
   min.node.size = NULL,
   max.depth = NULL,
   replace = TRUE,
-  sample.fraction = ifelse(replace, 1, 0.632),
+  sample.fraction = if (replace) 1 else 0.632,
   case.weights = NULL,
   class.weights = NULL,
   splitrule = NULL,
