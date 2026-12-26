@@ -82,6 +82,9 @@ reference:
       - '`predict.lgb.Booster`'
       - '`lgb.cv`'
       - '`lgb.configure_fast_predict`'
+      - '`falcata.ranger`'
+      - '`predict.falcata.ranger`'
+      - '`falcata.treeInfo`'
   - title: Saving / Loading Models
     desc: Save and load Falcata models
     contents:

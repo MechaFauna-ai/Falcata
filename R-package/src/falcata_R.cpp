@@ -1464,6 +1464,291 @@ SEXP FLC_SetMaxThreads_R(SEXP num_threads) {
   R_API_END();
 }
 
+static void FLC_RangerForestFinalizer_R(SEXP ptr) {
+  if (!R_ExternalPtrAddr(ptr)) return;
+  FLC_RangerForestFree(R_ExternalPtrAddr(ptr));
+  R_ClearExternalPtr(ptr);
+}
+
+static std::vector<float> RMatToRowMajorFloat(SEXP x_mat, int32_t* out_nrow, int32_t* out_ncol) {
+  SEXP dims = Rf_getAttrib(x_mat, R_DimSymbol);
+  const int32_t nrow = INTEGER(dims)[0];
+  const int32_t ncol = INTEGER(dims)[1];
+  *out_nrow = nrow;
+  *out_ncol = ncol;
+  std::vector<float> buf(static_cast<size_t>(nrow) * static_cast<size_t>(ncol));
+  const double* src = REAL(x_mat);
+  for (int32_t c = 0; c < ncol; ++c) {
+    const double* col = src + static_cast<size_t>(c) * static_cast<size_t>(nrow);
+    for (int32_t r = 0; r < nrow; ++r) {
+      const double v = col[r];
+      buf[static_cast<size_t>(r) * static_cast<size_t>(ncol) + static_cast<size_t>(c)] =
+          ISNA(v) ? std::numeric_limits<float>::quiet_NaN() : static_cast<float>(v);
+    }
+  }
+  return buf;
+}
+
+SEXP FLC_RangerForestFit_R(
+    SEXP x_mat,
+    SEXP y_vec,
+    SEXP int_params,
+    SEXP dbl_params,
+    SEXP case_weights,
+    SEXP class_weights,
+    SEXP per_class_sample_frac,
+    SEXP split_select_weights,
+    SEXP always_split_vars,
+    SEXP is_categorical) {
+  R_API_BEGIN();
+  int32_t nrow = 0, ncol = 0;
+  std::vector<float> x_buf = RMatToRowMajorFloat(x_mat, &nrow, &ncol);
+  std::vector<float> y_buf(static_cast<size_t>(nrow));
+  const double* y_src = REAL(y_vec);
+  for (int32_t r = 0; r < nrow; ++r) y_buf[static_cast<size_t>(r)] = static_cast<float>(y_src[r]);
+
+  const int* ip = INTEGER(int_params);
+  const double* dp = REAL(dbl_params);
+  // ip: [num_classes, task_type, split_rule, num_trees, mtry, min_node_size, max_depth, max_bin,
+  //      replace, num_random_splits, importance_mode, scale_perm, local_imp, quantreg, keep_inbag,
+  //      holdout, respect_unordered, seed, num_threads, device_type, gpu_device_id, ssw_per_tree]
+  std::vector<float> cw_buf;
+  const float* cw_ptr = nullptr;
+  if (!Rf_isNull(case_weights)) {
+    cw_buf.resize(static_cast<size_t>(nrow));
+    const double* s = REAL(case_weights);
+    for (int32_t r = 0; r < nrow; ++r) cw_buf[static_cast<size_t>(r)] = static_cast<float>(s[r]);
+    cw_ptr = cw_buf.data();
+  }
+  const double* clw_ptr = Rf_isNull(class_weights) ? nullptr : REAL(class_weights);
+  const double* pcsf_ptr = Rf_isNull(per_class_sample_frac) ? nullptr : REAL(per_class_sample_frac);
+  const double* ssw_ptr = Rf_isNull(split_select_weights) ? nullptr : REAL(split_select_weights);
+  const int32_t* asv_ptr = Rf_isNull(always_split_vars) ? nullptr : reinterpret_cast<const int32_t*>(INTEGER(always_split_vars));
+  const int32_t n_asv = Rf_isNull(always_split_vars) ? 0 : static_cast<int32_t>(Rf_length(always_split_vars));
+  std::vector<uint8_t> cat_buf;
+  const uint8_t* cat_ptr = nullptr;
+  if (!Rf_isNull(is_categorical)) {
+    cat_buf.resize(static_cast<size_t>(ncol));
+    const int* s = INTEGER(is_categorical);
+    for (int32_t c = 0; c < ncol; ++c) cat_buf[static_cast<size_t>(c)] = static_cast<uint8_t>(s[c] != 0 ? 1 : 0);
+    cat_ptr = cat_buf.data();
+  }
+
+  RangerForestHandle handle = nullptr;
+  CHECK_CALL(FLC_RangerForestFit(
+      x_buf.data(), y_buf.data(), nrow, ncol,
+      ip[0], ip[1], ip[2], ip[3], ip[4], ip[5], ip[6], ip[7], ip[8],
+      dp[0], ip[9], dp[1], dp[2], ip[10], ip[11], ip[12], ip[13], ip[14],
+      ip[15], ip[16], static_cast<uint32_t>(ip[17]), ip[18], ip[19], ip[20],
+      cw_ptr, clw_ptr, pcsf_ptr, ssw_ptr, ip[21], asv_ptr, n_asv, cat_ptr,
+      &handle));
+
+  SEXP ext_ptr = PROTECT(R_MakeExternalPtr(handle, R_NilValue, R_NilValue));
+  R_RegisterCFinalizerEx(ext_ptr, FLC_RangerForestFinalizer_R, TRUE);
+
+  int32_t out_n = 0, out_p = 0, out_c = 0, out_t = 0, out_cuda = 0;
+  double oob_err = 0.0;
+  CHECK_CALL(FLC_RangerForestGetMeta(handle, &out_n, &out_p, &out_c, &out_t, &out_cuda, &oob_err));
+
+  const int32_t is_reg = (ip[1] == 0) ? 1 : 0;
+  const int32_t oob_dim = is_reg ? 1 : out_c;
+  SEXP r_oob = PROTECT(is_reg ? Rf_allocVector(REALSXP, out_n) : Rf_allocMatrix(REALSXP, out_n, out_c));
+  SEXP r_imp = PROTECT(Rf_allocVector(REALSXP, out_p));
+  SEXP r_imp_norm = PROTECT(Rf_allocVector(REALSXP, out_p));
+  SEXP r_local = PROTECT(ip[12] != 0 ? Rf_allocMatrix(REALSXP, out_n, out_p) : R_NilValue);
+  SEXP r_inbag = PROTECT(ip[14] != 0 ? Rf_allocMatrix(INTSXP, out_n, out_t) : R_NilValue);
+
+  std::vector<double> oob_rm(static_cast<size_t>(out_n) * static_cast<size_t>(oob_dim));
+  std::vector<double> loc_rm;
+  if (ip[12] != 0) loc_rm.resize(static_cast<size_t>(out_n) * static_cast<size_t>(out_p));
+  std::vector<uint16_t> inbag_rm;
+  if (ip[14] != 0) inbag_rm.resize(static_cast<size_t>(out_n) * static_cast<size_t>(out_t));
+
+  CHECK_CALL(FLC_RangerForestGetOutputs(
+      handle, oob_rm.data(), REAL(r_imp), REAL(r_imp_norm),
+      ip[12] != 0 ? loc_rm.data() : nullptr,
+      ip[14] != 0 ? inbag_rm.data() : nullptr));
+
+  double* oob_dst = REAL(r_oob);
+  for (int32_t c = 0; c < oob_dim; ++c) {
+    for (int32_t r = 0; r < out_n; ++r) {
+      oob_dst[static_cast<size_t>(c) * static_cast<size_t>(out_n) + static_cast<size_t>(r)] =
+          oob_rm[static_cast<size_t>(r) * static_cast<size_t>(oob_dim) + static_cast<size_t>(c)];
+    }
+  }
+  if (ip[12] != 0) {
+    double* ldst = REAL(r_local);
+    for (int32_t c = 0; c < out_p; ++c) {
+      for (int32_t r = 0; r < out_n; ++r) {
+        ldst[static_cast<size_t>(c) * static_cast<size_t>(out_n) + static_cast<size_t>(r)] =
+            loc_rm[static_cast<size_t>(r) * static_cast<size_t>(out_p) + static_cast<size_t>(c)];
+      }
+    }
+  }
+  if (ip[14] != 0) {
+    int* idst = INTEGER(r_inbag);
+    for (int32_t t = 0; t < out_t; ++t) {
+      for (int32_t r = 0; r < out_n; ++r) {
+        idst[static_cast<size_t>(t) * static_cast<size_t>(out_n) + static_cast<size_t>(r)] =
+            static_cast<int>(inbag_rm[static_cast<size_t>(r) * static_cast<size_t>(out_t) + static_cast<size_t>(t)]);
+      }
+    }
+  }
+
+  SEXP res = PROTECT(Rf_allocVector(VECSXP, 8));
+  SEXP names = PROTECT(Rf_allocVector(STRSXP, 8));
+  SET_VECTOR_ELT(res, 0, ext_ptr);       SET_STRING_ELT(names, 0, Rf_mkChar("handle"));
+  SET_VECTOR_ELT(res, 1, r_oob);         SET_STRING_ELT(names, 1, Rf_mkChar("predictions"));
+  SET_VECTOR_ELT(res, 2, Rf_ScalarReal(oob_err)); SET_STRING_ELT(names, 2, Rf_mkChar("prediction.error"));
+  SET_VECTOR_ELT(res, 3, r_imp);         SET_STRING_ELT(names, 3, Rf_mkChar("variable.importance"));
+  SET_VECTOR_ELT(res, 4, r_imp_norm);    SET_STRING_ELT(names, 4, Rf_mkChar("variable.importance.normalized"));
+  SET_VECTOR_ELT(res, 5, r_local);       SET_STRING_ELT(names, 5, Rf_mkChar("variable.importance.local"));
+  SET_VECTOR_ELT(res, 6, r_inbag);       SET_STRING_ELT(names, 6, Rf_mkChar("inbag.counts"));
+  SET_VECTOR_ELT(res, 7, Rf_ScalarLogical(out_cuda != 0)); SET_STRING_ELT(names, 7, Rf_mkChar("used.cuda"));
+  Rf_setAttrib(res, R_NamesSymbol, names);
+  UNPROTECT(8);
+  return res;
+  R_API_END();
+}
+
+SEXP FLC_RangerForestPredict_R(SEXP handle, SEXP x_mat, SEXP se_mode, SEXP num_threads) {
+  R_API_BEGIN();
+  RangerForestHandle h = R_ExternalPtrAddr(handle);
+  int32_t out_n = 0, out_p = 0, out_c = 0, out_t = 0, out_cuda = 0;
+  double oob_err = 0.0;
+  CHECK_CALL(FLC_RangerForestGetMeta(h, &out_n, &out_p, &out_c, &out_t, &out_cuda, &oob_err));
+  int32_t nrow = 0, ncol = 0;
+  std::vector<float> x_buf = RMatToRowMajorFloat(x_mat, &nrow, &ncol);
+  const int32_t sm = Rf_asInteger(se_mode);
+  const int32_t nt = Rf_asInteger(num_threads);
+  const int32_t out_dim = out_c;
+  std::vector<double> preds_rm(static_cast<size_t>(nrow) * static_cast<size_t>(out_dim));
+  std::vector<double> se_rm;
+  if (sm != 0) se_rm.resize(static_cast<size_t>(nrow) * static_cast<size_t>(out_dim));
+  CHECK_CALL(FLC_RangerForestPredict(h, x_buf.data(), nrow, sm, nt, preds_rm.data(),
+                                     sm != 0 ? se_rm.data() : nullptr));
+
+  SEXP r_pred = PROTECT(out_dim == 1 ? Rf_allocVector(REALSXP, nrow) : Rf_allocMatrix(REALSXP, nrow, out_dim));
+  SEXP r_se = PROTECT(sm == 0 ? R_NilValue : (out_dim == 1 ? Rf_allocVector(REALSXP, nrow) : Rf_allocMatrix(REALSXP, nrow, out_dim)));
+  double* pdst = REAL(r_pred);
+  for (int32_t c = 0; c < out_dim; ++c) {
+    for (int32_t r = 0; r < nrow; ++r) {
+      pdst[static_cast<size_t>(c) * static_cast<size_t>(nrow) + static_cast<size_t>(r)] =
+          preds_rm[static_cast<size_t>(r) * static_cast<size_t>(out_dim) + static_cast<size_t>(c)];
+    }
+  }
+  if (sm != 0) {
+    double* sdst = REAL(r_se);
+    for (int32_t c = 0; c < out_dim; ++c) {
+      for (int32_t r = 0; r < nrow; ++r) {
+        sdst[static_cast<size_t>(c) * static_cast<size_t>(nrow) + static_cast<size_t>(r)] =
+            se_rm[static_cast<size_t>(r) * static_cast<size_t>(out_dim) + static_cast<size_t>(c)];
+      }
+    }
+  }
+  SEXP res = PROTECT(Rf_allocVector(VECSXP, 2));
+  SEXP names = PROTECT(Rf_allocVector(STRSXP, 2));
+  SET_VECTOR_ELT(res, 0, r_pred); SET_STRING_ELT(names, 0, Rf_mkChar("predictions"));
+  SET_VECTOR_ELT(res, 1, r_se);   SET_STRING_ELT(names, 1, Rf_mkChar("se"));
+  Rf_setAttrib(res, R_NamesSymbol, names);
+  UNPROTECT(4);
+  return res;
+  R_API_END();
+}
+
+SEXP FLC_RangerForestPredictTerminalNodes_R(SEXP handle, SEXP x_mat, SEXP num_threads) {
+  R_API_BEGIN();
+  RangerForestHandle h = R_ExternalPtrAddr(handle);
+  int32_t out_n = 0, out_p = 0, out_c = 0, out_t = 0, out_cuda = 0;
+  double oob_err = 0.0;
+  CHECK_CALL(FLC_RangerForestGetMeta(h, &out_n, &out_p, &out_c, &out_t, &out_cuda, &oob_err));
+  int32_t nrow = 0, ncol = 0;
+  std::vector<float> x_buf = RMatToRowMajorFloat(x_mat, &nrow, &ncol);
+  std::vector<int32_t> nodes_rm(static_cast<size_t>(nrow) * static_cast<size_t>(out_t));
+  CHECK_CALL(FLC_RangerForestPredictTerminalNodes(h, x_buf.data(), nrow, Rf_asInteger(num_threads), nodes_rm.data()));
+  SEXP r_mat = PROTECT(Rf_allocMatrix(INTSXP, nrow, out_t));
+  int* dst = INTEGER(r_mat);
+  for (int32_t t = 0; t < out_t; ++t) {
+    for (int32_t r = 0; r < nrow; ++r) {
+      dst[static_cast<size_t>(t) * static_cast<size_t>(nrow) + static_cast<size_t>(r)] =
+          nodes_rm[static_cast<size_t>(r) * static_cast<size_t>(out_t) + static_cast<size_t>(t)];
+    }
+  }
+  UNPROTECT(1);
+  return r_mat;
+  R_API_END();
+}
+
+SEXP FLC_RangerForestPredictQuantiles_R(SEXP handle, SEXP x_mat, SEXP quantiles, SEXP num_threads) {
+  R_API_BEGIN();
+  RangerForestHandle h = R_ExternalPtrAddr(handle);
+  int32_t nrow = 0, ncol = 0;
+  std::vector<float> x_buf = RMatToRowMajorFloat(x_mat, &nrow, &ncol);
+  const int32_t nq = static_cast<int32_t>(Rf_length(quantiles));
+  std::vector<double> q_rm(static_cast<size_t>(nrow) * static_cast<size_t>(nq));
+  CHECK_CALL(FLC_RangerForestPredictQuantiles(h, x_buf.data(), nrow, REAL(quantiles), nq,
+                                              Rf_asInteger(num_threads), q_rm.data()));
+  SEXP r_mat = PROTECT(Rf_allocMatrix(REALSXP, nrow, nq));
+  double* dst = REAL(r_mat);
+  for (int32_t q = 0; q < nq; ++q) {
+    for (int32_t r = 0; r < nrow; ++r) {
+      dst[static_cast<size_t>(q) * static_cast<size_t>(nrow) + static_cast<size_t>(r)] =
+          q_rm[static_cast<size_t>(r) * static_cast<size_t>(nq) + static_cast<size_t>(q)];
+    }
+  }
+  UNPROTECT(1);
+  return r_mat;
+  R_API_END();
+}
+
+SEXP FLC_RangerForestGetTreeInfo_R(SEXP handle, SEXP tree_idx) {
+  R_API_BEGIN();
+  RangerForestHandle h = R_ExternalPtrAddr(handle);
+  int32_t out_n = 0, out_p = 0, out_c = 0, out_t = 0, out_cuda = 0;
+  double oob_err = 0.0;
+  CHECK_CALL(FLC_RangerForestGetMeta(h, &out_n, &out_p, &out_c, &out_t, &out_cuda, &oob_err));
+  const int32_t tidx = Rf_asInteger(tree_idx);
+  int32_t nn = 0;
+  CHECK_CALL(FLC_RangerForestGetTreeInfo(h, tidx, &nn, nullptr, nullptr, nullptr, nullptr,
+                                         nullptr, nullptr, nullptr, nullptr));
+  SEXP r_left = PROTECT(Rf_allocVector(INTSXP, nn));
+  SEXP r_right = PROTECT(Rf_allocVector(INTSXP, nn));
+  SEXP r_sfeat = PROTECT(Rf_allocVector(INTSXP, nn));
+  SEXP r_sthr = PROTECT(Rf_allocVector(REALSXP, nn));
+  SEXP r_lcnt = PROTECT(Rf_allocVector(INTSXP, nn));
+  SEXP r_vals = PROTECT(out_c == 1 ? Rf_allocVector(REALSXP, nn) : Rf_allocMatrix(REALSXP, nn, out_c));
+  std::vector<uint8_t> defl(static_cast<size_t>(nn));
+  std::vector<uint8_t> iscat(static_cast<size_t>(nn));
+  std::vector<double> vals_rm(static_cast<size_t>(nn) * static_cast<size_t>(out_c));
+  CHECK_CALL(FLC_RangerForestGetTreeInfo(
+      h, tidx, &nn,
+      reinterpret_cast<int32_t*>(INTEGER(r_left)),
+      reinterpret_cast<int32_t*>(INTEGER(r_right)),
+      reinterpret_cast<int32_t*>(INTEGER(r_sfeat)),
+      REAL(r_sthr), defl.data(), iscat.data(),
+      reinterpret_cast<int32_t*>(INTEGER(r_lcnt)),
+      vals_rm.data()));
+  double* vdst = REAL(r_vals);
+  for (int32_t c = 0; c < out_c; ++c) {
+    for (int32_t r = 0; r < nn; ++r) {
+      vdst[static_cast<size_t>(c) * static_cast<size_t>(nn) + static_cast<size_t>(r)] =
+          vals_rm[static_cast<size_t>(r) * static_cast<size_t>(out_c) + static_cast<size_t>(c)];
+    }
+  }
+  SEXP res = PROTECT(Rf_allocVector(VECSXP, 6));
+  SEXP names = PROTECT(Rf_allocVector(STRSXP, 6));
+  SET_VECTOR_ELT(res, 0, r_left);  SET_STRING_ELT(names, 0, Rf_mkChar("leftChild"));
+  SET_VECTOR_ELT(res, 1, r_right); SET_STRING_ELT(names, 1, Rf_mkChar("rightChild"));
+  SET_VECTOR_ELT(res, 2, r_sfeat); SET_STRING_ELT(names, 2, Rf_mkChar("splitvarID"));
+  SET_VECTOR_ELT(res, 3, r_sthr);  SET_STRING_ELT(names, 3, Rf_mkChar("splitval"));
+  SET_VECTOR_ELT(res, 4, r_lcnt);  SET_STRING_ELT(names, 4, Rf_mkChar("leafCount"));
+  SET_VECTOR_ELT(res, 5, r_vals);  SET_STRING_ELT(names, 5, Rf_mkChar("prediction"));
+  Rf_setAttrib(res, R_NamesSymbol, names);
+  UNPROTECT(8);
+  return res;
+  R_API_END();
+}
+
 // .Call() calls
 static const R_CallMethodDef CallEntries[] = {
   {"FLC_HandleIsNull_R"                         , (DL_FUNC) &FLC_HandleIsNull_R                         , 1},
@@ -1524,6 +1809,11 @@ static const R_CallMethodDef CallEntries[] = {
   {"FLC_DumpParamAliases_R"                     , (DL_FUNC) &FLC_DumpParamAliases_R                     , 0},
   {"FLC_GetMaxThreads_R"                        , (DL_FUNC) &FLC_GetMaxThreads_R                        , 1},
   {"FLC_SetMaxThreads_R"                        , (DL_FUNC) &FLC_SetMaxThreads_R                        , 1},
+  {"FLC_RangerForestFit_R"                      , (DL_FUNC) &FLC_RangerForestFit_R                      , 10},
+  {"FLC_RangerForestPredict_R"                  , (DL_FUNC) &FLC_RangerForestPredict_R                  , 4},
+  {"FLC_RangerForestPredictTerminalNodes_R"     , (DL_FUNC) &FLC_RangerForestPredictTerminalNodes_R     , 3},
+  {"FLC_RangerForestPredictQuantiles_R"         , (DL_FUNC) &FLC_RangerForestPredictQuantiles_R         , 4},
+  {"FLC_RangerForestGetTreeInfo_R"              , (DL_FUNC) &FLC_RangerForestGetTreeInfo_R              , 2},
   {NULL, NULL, 0}
 };
 

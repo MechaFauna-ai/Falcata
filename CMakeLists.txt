@@ -776,6 +776,7 @@ set(
       src/isolation/isolation_forest.cpp
       src/causal/causal_forest.cpp
       src/survival/survival_forest.cpp
+      src/ranger/ranger_forest.cpp
       src/catset/catset_forest.cpp
       src/conformal/conformal.cpp
       src/io/config_auto.cpp
@@ -936,6 +937,7 @@ set(
       src/isolation/cuda/cuda_isolation_forest.cu
       src/causal/cuda/cuda_causal_forest.cu
       src/survival/cuda/cuda_survival_forest.cu
+      src/ranger/cuda/cuda_ranger_forest.cu
       src/catset/cuda/cuda_catset_forest.cu
       src/io/cuda/cuda_column_data.cu
       src/io/cuda/cuda_dense_binner.cu
@@ -1010,6 +1012,7 @@ set(
     src/c_api_isolation.cpp
     src/c_api_causal.cpp
     src/c_api_survival_forest.cpp
+    src/c_api_ranger.cpp
     src/c_api_catset.cpp
     src/c_api_conformal.cpp
     src/c_api_ibug.cpp

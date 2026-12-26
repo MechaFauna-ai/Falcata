@@ -9416,4 +9416,224 @@ FALCATA_C_EXPORT int falcata_export_fpga(BoosterHandle model,
                                          const char* options,
                                          const char* out_dir);
 
+/*! \brief Handle of a native CPU/CUDA ranger-parity RandomForest model. */
+typedef void* RangerForestHandle;
+
+/*!
+ * \brief Fit a ranger-parity Random Forest model on CPU or CUDA.
+ *
+ * \param x                            Row-major float32 feature matrix ``[n_rows, n_features]``
+ * \param y                            Target array ``[n_rows]`` (class indices for classification)
+ * \param n_rows                       Number of training rows
+ * \param n_features                   Number of features
+ * \param num_classes                  Number of classes (1 for regression, ``>= 2`` for classification)
+ * \param task_type                    Task code: 0=regression, 1=classification, 2=probability
+ * \param split_rule                   Split rule code (variance, gini, extratrees, hellinger, maxstat, beta, poisson)
+ * \param num_trees                    Number of trees in the forest
+ * \param mtry                         Candidate features sampled per split
+ * \param min_node_size                Minimum samples required in a split node
+ * \param max_depth                    Maximum tree depth (0 for unlimited)
+ * \param max_bin                      Maximum histogram bins per continuous feature
+ * \param replace                      Non-zero to sample with replacement
+ * \param sample_fraction              Subsample fraction per tree
+ * \param num_random_splits            Number of random thresholds per feature for extra-trees
+ * \param alpha                        Significance level for maxstat split rule
+ * \param minprop                      Lower quantile bound for maxstat split rule
+ * \param importance_mode              Importance mode: 0=none, 1=impurity, 2=impurity_corrected, 3=permutation
+ * \param scale_permutation_importance Non-zero to scale permutation importance by SD
+ * \param local_importance             Non-zero to compute per-sample local permutation importance
+ * \param quantreg                     Non-zero to store terminal leaf samples for quantile regression
+ * \param keep_inbag                   Non-zero to retain per-tree in-bag sample counts
+ * \param holdout                      Non-zero to use case_weights==0 rows as holdout validation
+ * \param respect_unordered_factors    Unordered categorical handling mode (0=ignore, 1=order, 2=partition)
+ * \param seed                         Deterministic RNG seed
+ * \param num_threads                  CPU OpenMP thread count (``<= 0`` for default)
+ * \param device_type                  Execution device: 0=auto, 1=cpu, 2=cuda
+ * \param gpu_device_id                CUDA device ordinal
+ * \param case_weights                 Optional non-negative row weights ``[n_rows]``
+ * \param class_weights                Optional class weights ``[num_classes]``
+ * \param per_class_sample_frac        Optional per-class sample fractions ``[num_classes]``
+ * \param split_select_weights         Optional feature sampling weights (``[n_features]`` or ``[num_trees, n_features]``)
+ * \param split_select_weights_per_tree Non-zero if ``split_select_weights`` is per-tree
+ * \param always_split_vars            Optional feature indices always considered at every split
+ * \param n_always_split               Length of ``always_split_vars``
+ * \param is_categorical               Optional binary flags ``[n_features]`` indicating unordered categoricals
+ * \param[out] out_handle          Created RangerForestHandle
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_RangerForestFit(
+    const float* x,
+    const float* y,
+    int32_t n_rows,
+    int32_t n_features,
+    int32_t num_classes,
+    int32_t task_type,
+    int32_t split_rule,
+    int32_t num_trees,
+    int32_t mtry,
+    int32_t min_node_size,
+    int32_t max_depth,
+    int32_t max_bin,
+    int32_t replace,
+    double sample_fraction,
+    int32_t num_random_splits,
+    double alpha,
+    double minprop,
+    int32_t importance_mode,
+    int32_t scale_permutation_importance,
+    int32_t local_importance,
+    int32_t quantreg,
+    int32_t keep_inbag,
+    int32_t holdout,
+    int32_t respect_unordered_factors,
+    uint32_t seed,
+    int32_t num_threads,
+    int32_t device_type,
+    int32_t gpu_device_id,
+    const float* case_weights,
+    const double* class_weights,
+    const double* per_class_sample_frac,
+    const double* split_select_weights,
+    int32_t split_select_weights_per_tree,
+    const int32_t* always_split_vars,
+    int32_t n_always_split,
+    const uint8_t* is_categorical,
+    RangerForestHandle* out_handle);
+
+/*!
+ * \brief Release a RangerForestHandle created by FLC_RangerForestFit.
+ *
+ * \param handle Forest handle to free
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_RangerForestFree(RangerForestHandle handle);
+
+/*!
+ * \brief Query metadata and OOB error from a fitted RangerForestHandle.
+ *
+ * \param handle               Fitted forest handle
+ * \param[out] out_n_rows      Training row count
+ * \param[out] out_n_features  Training feature count
+ * \param[out] out_num_classes Class count (1 for regression)
+ * \param[out] out_num_trees   Number of fitted trees
+ * \param[out] out_used_cuda   Non-zero if trained on CUDA
+ * \param[out] out_oob_error   Out-of-bag prediction error
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_RangerForestGetMeta(
+    RangerForestHandle handle,
+    int32_t* out_n_rows,
+    int32_t* out_n_features,
+    int32_t* out_num_classes,
+    int32_t* out_num_trees,
+    int32_t* out_used_cuda,
+    double* out_oob_error);
+
+/*!
+ * \brief Copy OOB predictions, variable importances, local importances, and in-bag counts.
+ *
+ * \param handle              Fitted forest handle
+ * \param[out] out_oob_preds  Optional OOB predictions buffer (may be NULL)
+ * \param[out] out_imp_raw    Optional unnormalized variable importances ``[n_features]`` (may be NULL)
+ * \param[out] out_imp_norm   Optional normalized variable importances ``[n_features]`` (may be NULL)
+ * \param[out] out_local_imp  Optional per-row local importances ``[n_rows, n_features]`` (may be NULL)
+ * \param[out] out_inbag      Optional in-bag counts ``[num_trees, n_rows]`` (may be NULL)
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_RangerForestGetOutputs(
+    RangerForestHandle handle,
+    double* out_oob_preds,
+    double* out_imp_raw,
+    double* out_imp_norm,
+    double* out_local_imp,
+    uint16_t* out_inbag);
+
+/*!
+ * \brief Predict with a fitted RangerForestHandle, optionally computing jackknife / infinitesimal jackknife SEs.
+ *
+ * \param handle         Fitted forest handle
+ * \param x              Row-major float32 feature matrix ``[n_test, n_features]``
+ * \param n_test         Number of test rows
+ * \param se_mode        Standard error mode: 0=none, 1=jackknife, 2=infinitesimal jackknife
+ * \param num_threads    CPU OpenMP thread count (``<= 0`` for default)
+ * \param[out] out_preds Output predictions buffer
+ * \param[out] out_se    Optional standard error buffer (may be NULL)
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_RangerForestPredict(
+    RangerForestHandle handle,
+    const float* x,
+    int32_t n_test,
+    int32_t se_mode,
+    int32_t num_threads,
+    double* out_preds,
+    double* out_se);
+
+/*!
+ * \brief Predict terminal node IDs for every sample and tree.
+ *
+ * \param handle         Fitted forest handle
+ * \param x              Row-major float32 feature matrix ``[n_test, n_features]``
+ * \param n_test         Number of test rows
+ * \param num_threads    CPU OpenMP thread count (``<= 0`` for default)
+ * \param[out] out_nodes Output terminal node IDs ``[n_test, num_trees]``
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_RangerForestPredictTerminalNodes(
+    RangerForestHandle handle,
+    const float* x,
+    int32_t n_test,
+    int32_t num_threads,
+    int32_t* out_nodes);
+
+/*!
+ * \brief Predict conditional quantiles from a quantreg-enabled RangerForestHandle.
+ *
+ * \param handle             Fitted quantreg forest handle
+ * \param x                  Row-major float32 feature matrix ``[n_test, n_features]``
+ * \param n_test             Number of test rows
+ * \param quantiles          Quantile levels in ``[0, 1]`` of length ``n_quantiles``
+ * \param n_quantiles        Number of requested quantiles
+ * \param num_threads        CPU OpenMP thread count (``<= 0`` for default)
+ * \param[out] out_quantiles Output quantile predictions ``[n_test, n_quantiles]``
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_RangerForestPredictQuantiles(
+    RangerForestHandle handle,
+    const float* x,
+    int32_t n_test,
+    const double* quantiles,
+    int32_t n_quantiles,
+    int32_t num_threads,
+    double* out_quantiles);
+
+/*!
+ * \brief Inspect the node arrays of a single tree in a fitted RangerForestHandle.
+ *
+ * \param handle                   Fitted forest handle
+ * \param tree_idx                 Zero-based tree index
+ * \param[out] out_n_nodes         Total number of nodes in the tree
+ * \param[out] out_left_child      Optional left child node indices ``[n_nodes]`` (may be NULL)
+ * \param[out] out_right_child     Optional right child node indices ``[n_nodes]`` (may be NULL)
+ * \param[out] out_split_feature   Optional split feature indices ``[n_nodes]`` (may be NULL)
+ * \param[out] out_split_threshold Optional split thresholds ``[n_nodes]`` (may be NULL)
+ * \param[out] out_default_left    Optional missing-value default-left flags ``[n_nodes]`` (may be NULL)
+ * \param[out] out_is_cat_split    Optional categorical split flags ``[n_nodes]`` (may be NULL)
+ * \param[out] out_leaf_count      Optional leaf sample counts ``[n_nodes]`` (may be NULL)
+ * \param[out] out_node_values     Optional node/leaf prediction values (may be NULL)
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_RangerForestGetTreeInfo(
+    RangerForestHandle handle,
+    int32_t tree_idx,
+    int32_t* out_n_nodes,
+    int32_t* out_left_child,
+    int32_t* out_right_child,
+    int32_t* out_split_feature,
+    double* out_split_threshold,
+    uint8_t* out_default_left,
+    uint8_t* out_is_cat_split,
+    int32_t* out_leaf_count,
+    double* out_node_values);
+
 #endif  /* FALCATA_INCLUDE_FALCATA_C_API_H_ */
