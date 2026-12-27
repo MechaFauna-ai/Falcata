@@ -6971,7 +6971,7 @@ FALCATA_C_EXPORT int FLC_BoosterCreateCompositeL2Stack(BoosterHandle l1_strided_
  *
  * \param handle Booster handle
  * \param[out] out_is_composite Set to 1 if composite, 0 otherwise (may be NULL)
- * \param[out] out_kind Set to 0 (additive_residual), 1 (l2_residual_stack), or -1 if non-composite (may be NULL)
+ * \param[out] out_kind Set to 0 (additive_residual), 1 (l2_residual_stack), 2 (hybrid_additive), or -1 if non-composite (may be NULL)
  * \return 0 when succeed, -1 when failure happens
  */
 FALCATA_C_EXPORT int FLC_BoosterIsComposite(BoosterHandle handle,
@@ -8329,6 +8329,94 @@ FALCATA_C_EXPORT int FLC_RFFKernelPredictMulticlass(
     int32_t num_threads,
     double* out_preds);
 
+/*!
+ * \brief Serialize a fitted RFFKernel model to a deterministic ``FLRF`` binary buffer.
+ *
+ * Call first with ``buffer_len == 0`` and ``out_buf == NULL`` to query the required byte length
+ * in ``*out_len``, then allocate and call again to populate ``out_buf``.
+ *
+ * \param task            Task code: 0 = regression, 1 = binary, 2 = multiclass
+ * \param num_classes     Number of classes (1 for regression/binary, ``2..64`` for multiclass)
+ * \param n_cols          Number of numeric input columns (>= 1)
+ * \param n_rff           Number of random Fourier features in ``[1, 2048]``
+ * \param mu              Feature means of length ``n_cols``
+ * \param inv_sd          Inverse feature standard deviations of length ``n_cols``
+ * \param W               Random Fourier frequencies ``(n_rff, n_cols)`` row-major
+ * \param b               Random Fourier phases of length ``n_rff``
+ * \param weights         Fitted weights of length ``num_classes * (1 + n_cols + n_rff)``
+ * \param col_indices     Optional column mapping indices of length ``num_col_indices`` (nullable when 0)
+ * \param num_col_indices Length of ``col_indices`` (0 or ``n_cols``)
+ * \param intercept       Optional additive scalar intercept (typically 0.0)
+ * \param buffer_len      Capacity of ``out_buf`` in bytes (0 to query required size)
+ * \param[out] out_len    Required byte length
+ * \param[out] out_buf    Output buffer (may be NULL when querying size)
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_RFFKernelToBytes(
+    int32_t task,
+    int32_t num_classes,
+    int32_t n_cols,
+    int32_t n_rff,
+    const double* mu,
+    const double* inv_sd,
+    const double* W,
+    const double* b,
+    const double* weights,
+    const int32_t* col_indices,
+    int32_t num_col_indices,
+    double intercept,
+    int64_t buffer_len,
+    int64_t* out_len,
+    uint8_t* out_buf);
+
+/*!
+ * \brief Query metadata of a serialized ``FLRF`` RFFKernel binary buffer produced by ``FLC_RFFKernelToBytes``.
+ *
+ * \param data                 Serialized ``FLRF`` byte buffer
+ * \param len                  Byte length of ``data``
+ * \param[out] out_task        Task code (0=regression, 1=binary, 2=multiclass; nullable)
+ * \param[out] out_num_classes Number of classes (nullable)
+ * \param[out] out_n_cols      Number of numeric input columns (nullable)
+ * \param[out] out_n_rff       Number of random Fourier features (nullable)
+ * \param[out] out_num_col_indices Number of stored column mapping indices (0 or ``n_cols``; nullable)
+ * \param[out] out_intercept   Stored additive scalar intercept (nullable)
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_RFFKernelFromBytesInfo(
+    const uint8_t* data,
+    int64_t len,
+    int32_t* out_task,
+    int32_t* out_num_classes,
+    int32_t* out_n_cols,
+    int32_t* out_n_rff,
+    int32_t* out_num_col_indices,
+    double* out_intercept);
+
+/*!
+ * \brief Deserialize arrays from a serialized ``FLRF`` RFFKernel binary buffer into caller-allocated arrays.
+ *
+ * Query array dimensions first via ``FLC_RFFKernelFromBytesInfo``.
+ *
+ * \param data                 Serialized ``FLRF`` byte buffer
+ * \param len                  Byte length of ``data``
+ * \param[out] out_mu          Caller-allocated buffer of length ``n_cols``
+ * \param[out] out_inv_sd      Caller-allocated buffer of length ``n_cols``
+ * \param[out] out_W           Caller-allocated buffer of length ``n_rff * n_cols``
+ * \param[out] out_b           Caller-allocated buffer of length ``n_rff``
+ * \param[out] out_weights     Caller-allocated buffer of length ``num_classes * (1 + n_cols + n_rff)``
+ * \param[out] out_col_indices Optional caller-allocated buffer of length ``num_col_indices`` (nullable when 0)
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_RFFKernelFromBytes(
+    const uint8_t* data,
+    int64_t len,
+    double* out_mu,
+    double* out_inv_sd,
+    double* out_W,
+    double* out_b,
+    double* out_weights,
+    int32_t* out_col_indices);
+
 /*! \brief Opaque handle for a CV-bagged native C++/CUDA TabM Periodic-Embedding BatchEnsemble MLP. */
 typedef void* NeuralTabularHandle;
 
@@ -8555,6 +8643,87 @@ FALCATA_C_EXPORT int FLC_NeuralTabularFromBytes(
  * \return 0 when succeed, -1 when failure happens
  */
 FALCATA_C_EXPORT int FLC_NeuralTabularFree(NeuralTabularHandle handle);
+
+/*!
+ * \brief Create a native C++ hybrid additive ``CompositeBoosting`` Booster (``FLCC`` v2) combining
+ *        an optional primary GBDT, optional clipped/weighted linear-tree GBDT, optional ``log1p``
+ *        Duan-smearing GBDT terms, optional serialized ``RFFKernel`` model, optional
+ *        ``NeuralTabularModel`` terms, scalar or per-class intercepts, and optional temperature scaling.
+ *
+ * Persists natively in both ``FLCC`` v2 binary and ``composite`` v2 text formats and supports
+ * ``FLC_CompressAuto`` compression.
+ *
+ * \param num_raw_features       Raw input feature count (> 0; may be <= 0 to infer from GBDT submodels)
+ * \param primary_handle         Optional primary GBDT ``BoosterHandle`` (may be NULL)
+ * \param linear_handle          Optional linear-tree GBDT ``BoosterHandle`` (may be NULL)
+ * \param linear_weight          Weight multiplied onto the (optionally clipped) linear booster output
+ * \param has_linear_clip        Non-zero to clamp linear raw margin to ``[linear_clip_lo, linear_clip_hi]``
+ * \param linear_clip_lo         Lower clip bound for linear booster (used when ``has_linear_clip != 0``)
+ * \param linear_clip_hi         Upper clip bound for linear booster (used when ``has_linear_clip != 0``)
+ * \param log1p_handles          Optional array of ``num_log1p`` GBDT handles trained on ``log1p(y)``
+ * \param log1p_weights          Optional array of ``num_log1p`` blend weights
+ * \param log1p_smearings        Optional array of ``num_log1p`` positive Duan smearing factors
+ * \param log1p_z_lo             Optional array of ``num_log1p`` lower log-space clip bounds
+ * \param log1p_z_hi             Optional array of ``num_log1p`` upper log-space clip bounds
+ * \param num_log1p              Number of ``log1p`` terms (>= 0; requires ``num_classes == 1`` when > 0)
+ * \param rff_bytes              Optional serialized ``FLRF`` RFFKernel buffer (nullable when ``rff_bytes_len == 0``)
+ * \param rff_bytes_len          Byte length of ``rff_bytes`` (0 if no RFF term)
+ * \param rff_weight             Blend weight for the RFF term
+ * \param rff_col_indices        Optional numeric column map of length ``num_rff_cols`` (nullable when 0)
+ * \param num_rff_cols           Number of RFF column indices (0 to use model default/identity, else ``n_cols``)
+ * \param neural_handles         Optional array of ``num_neural`` ``NeuralTabularHandle`` models
+ * \param neural_weights         Optional array of ``num_neural`` blend weights (or family weights when ``neural_group_ids != NULL``)
+ * \param neural_group_ids       Optional array of ``num_neural`` non-negative family group IDs; when non-NULL, each member's weight is divided natively by its group's member count (nullable)
+ * \param neural_num_col_indices Concatenated numeric raw column indices for neural terms (CSR-indexed by offsets)
+ * \param neural_num_col_offsets Optional CSR offsets of length ``num_neural + 1`` (nullable when all ``n_num == 0``)
+ * \param neural_cat_col_indices Concatenated categorical raw column indices for neural terms (CSR-indexed by offsets)
+ * \param neural_cat_col_offsets Optional CSR offsets of length ``num_neural + 1`` (nullable when all ``n_cat == 0``)
+ * \param num_neural             Number of neural terms (>= 0)
+ * \param scalar_intercept       Additive scalar intercept (used when ``num_class_intercepts == 0``)
+ * \param class_intercepts       Optional per-class intercept array of length ``num_class_intercepts`` (nullable when 0)
+ * \param num_class_intercepts   Length of ``class_intercepts`` (0 or ``num_classes``)
+ * \param temperature            Positive finite temperature divisor applied before objective conversion (1.0 = none)
+ * \param is_binary              Non-zero for binary classification (requires ``num_classes == 1``)
+ * \param num_classes            Number of output classes (1 for regression/binary, ``2..64`` for multiclass)
+ * \param objective_str          Optional objective string override (NULL/empty infers from ``is_binary`` / ``num_classes``)
+ * \param[out] out_handle        Newly allocated composite ``BoosterHandle`` (free with ``FLC_BoosterFree``)
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_BoosterCreateCompositeHybrid(
+    int32_t num_raw_features,
+    BoosterHandle primary_handle,
+    BoosterHandle linear_handle,
+    double linear_weight,
+    int has_linear_clip,
+    double linear_clip_lo,
+    double linear_clip_hi,
+    const BoosterHandle* log1p_handles,
+    const double* log1p_weights,
+    const double* log1p_smearings,
+    const double* log1p_z_lo,
+    const double* log1p_z_hi,
+    int32_t num_log1p,
+    const uint8_t* rff_bytes,
+    int64_t rff_bytes_len,
+    double rff_weight,
+    const int32_t* rff_col_indices,
+    int32_t num_rff_cols,
+    const NeuralTabularHandle* neural_handles,
+    const double* neural_weights,
+    const int32_t* neural_group_ids,
+    const int32_t* neural_num_col_indices,
+    const int32_t* neural_num_col_offsets,
+    const int32_t* neural_cat_col_indices,
+    const int32_t* neural_cat_col_offsets,
+    int32_t num_neural,
+    double scalar_intercept,
+    const double* class_intercepts,
+    int32_t num_class_intercepts,
+    double temperature,
+    int is_binary,
+    int32_t num_classes,
+    const char* objective_str,
+    BoosterHandle* out_handle);
 
 /*!
  * \brief Select up to ``top_k`` diverse finite candidate families from Stage-1 screening OOF losses.

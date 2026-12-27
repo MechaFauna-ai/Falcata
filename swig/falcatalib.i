@@ -94,6 +94,10 @@
 %ignore FLC_RFFKernelPredict;
 %ignore FLC_RFFKernelFitCVMulticlass;
 %ignore FLC_RFFKernelPredictMulticlass;
+%ignore FLC_RFFKernelToBytes;
+%ignore FLC_RFFKernelFromBytesInfo;
+%ignore FLC_RFFKernelFromBytes;
+%ignore FLC_BoosterCreateCompositeHybrid;
 %ignore FLC_NeuralTabularFitCV;
 %ignore FLC_NeuralTabularFitCVEx;
 %ignore FLC_NeuralTabularPredict;
