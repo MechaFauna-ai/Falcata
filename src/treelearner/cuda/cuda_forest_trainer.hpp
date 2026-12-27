@@ -41,6 +41,8 @@ class CUDAForestTrainer {
     data_size_t bag_cnt;
     const score_t* gradients;
     const score_t* hessians;
+    /*! \brief the tree's class: its quant_ef residuals (-1: by the discretizer counter) */
+    int quant_ef_slot = -1;
   };
 
   /*! \brief main_learner: the booster's learner (slot 0); nullptr unless it is the single-GPU CUDA learner */
@@ -81,6 +83,9 @@ class CUDAForestTrainer {
   /*! \brief The booster's new config (GBDT::ResetConfig gave it to the booster learner): every other slot's learner
    *  takes it too */
   void ResetConfig(const Config* config);
+
+  /*! \brief Propagate feature mask changes from GBDT::SetAllowedFeatures to secondary slots 1..S-1. */
+  void SetAllowedFeatures(const std::vector<uint8_t>& allowed_raw_mask);
 
   /*! \brief Whether the device had less than the reserve free after the last Train (the next group should shrink) */
   bool memory_low() const { return memory_low_; }

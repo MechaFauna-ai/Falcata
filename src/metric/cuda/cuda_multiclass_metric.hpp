@@ -82,6 +82,23 @@ class CUDAMultiRMSEMetric : public CUDAMetricInterface<MultiRMSEMetric> {
   CUDAVector<double> reduce_block_buffer_inner_;
 };
 
+class CUDAMultiBinaryLoglossMetric : public CUDAMetricInterface<MultiBinaryLoglossMetric> {
+ public:
+  explicit CUDAMultiBinaryLoglossMetric(const Config& config);
+
+  virtual ~CUDAMultiBinaryLoglossMetric() {}
+
+  void Init(const Metadata& metadata, data_size_t num_data) override;
+
+  std::vector<double> Eval(const double* score, const ObjectiveFunction* objective) const override;
+
+ private:
+  void LaunchEvalKernel(const double* score, bool use_logits, double sigmoid, double* sum_loss) const;
+
+  CUDAVector<double> reduce_block_buffer_;
+  CUDAVector<double> reduce_block_buffer_inner_;
+};
+
 }  // namespace Falcata
 
 #endif  // USE_CUDA

@@ -21,26 +21,26 @@ preds_cpu = booster.predict(X, device="cpu")
 
 ### Automatic Routing Rules (`device=None`)
 
-When `device=None`, Falcata decides on the host before initializing CUDA:
+When `device=None`, Falcata decides on the host before initializing CUDA via the C-ABI router (`FLC_BoosterChoosePredictDevice` / `FLC_BoosterPredictForMatAuto`):
 
 1. **GPU device array input** (CuPy, PyTorch CUDA tensor, or any 2-D `__cuda_array_interface__` array):
    - Always predicted on that array's GPU.
    - Returns a device array of the same library (PyTorch tensor for PyTorch input; CuPy array for CuPy or generic `__cuda_array_interface__` inputs).
-2. **Host 2-D NumPy array or eligible pandas DataFrame** on a model configured with `device_type="cuda"` (without `pred_early_stop` or `pred_contrib`):
+2. **Host 2-D NumPy array or eligible pandas DataFrame** on a model configured with `device_type="cuda"` (without `pred_contrib` or `pred_interactions`):
    - Evaluated by a host-side cost model weighing row count, average split depth, column count, PCIe H2D/D2H copy cost, CPU thread count (respecting `num_threads` / `OMP_NUM_THREADS`), whether the CUDA predictor is already loaded, and whether this model is already packed on the GPU.
    - Routes to the GPU only when:
      - the GPU is predicted to finish faster by a clear margin, **and**
      - the call's input+output buffers fit within `256 MiB` and `10%` of free device VRAM.
    - Returns a NumPy array that is **bit-identical** to `device="cpu"` (because auto-routed host calls default to `deterministic=True`).
    - If the cost model picks CPU, **CUDA is never initialized**.
-3. **Everything else** (sparse matrices, Arrow/Polars tables, text files, CPU-trained models, `pred_early_stop=True`, or `pred_contrib=True` on a host array):
+3. **Everything else** (sparse matrices, Arrow/Polars tables, text files, CPU-trained models, or `pred_contrib=True` / `pred_interactions=True` on a host array):
    - Uses the CPU predictor.
 
 !!! warning "Forking processes after GPU prediction"
     A call that runs on the GPU initializes a CUDA context in the current process. If your application forks child processes that use CUDA, pass `device="cpu"` for any predictions executed before `fork()`.
 
 !!! note "Errors never silently fall back"
-    If `device="cuda"` or a GPU device array encounters a CUDA failure (or an unsupported option like `pred_early_stop=True`), Falcata raises an error immediately rather than silently falling back to CPU.
+    If `device="cuda"` or a GPU device array encounters a CUDA failure, Falcata raises an error immediately rather than silently falling back to CPU.
 
 ---
 
@@ -54,9 +54,9 @@ When `device=None`, Falcata decides on the host before initializing CUDA:
 | `True` | **Strict tree order**: adds leaf values sequentially from `start_iteration` to `num_iteration`. | Slightly slower on small batches. | **Yes — bit-identical** to `device="cpu"` for raw scores and normal predictions. |
 | `None` *(default)* | Resolves to `True` when `device=None` auto-routes a host array to GPU; resolves to `False` for explicit `device="cuda"` and GPU device arrays. | Best default for each caller. | Matches caller expectation. |
 
-- **Leaf indices (`pred_leaf=True`)** and **TreeSHAP (`pred_contrib=True`)** are always bit-identical between CPU and CUDA predictors regardless of `deterministic`.
+- **Leaf indices (`pred_leaf=True`)**, **TreeSHAP (`pred_contrib=True`)**, and **pairwise SHAP interactions (`pred_interactions=True`)** are always bit-identical (within floating-point rounding for Quadrature-TreeSHAP) between CPU and CUDA predictors regardless of `deterministic`.
 - **Vector-leaf models** always accumulate in tree order.
-- **Device-side output transforms**: In default (`deterministic=False`) mode, the CUDA predictor applies objective transforms (`sigmoid`, `exp`, `log1p`, `softmax` — register-resident up to 32 classes, two-pass above — and multiclass RF `class_share` normalization) directly on the GPU, fused into the prediction kernel epilogue where possible. Under `deterministic=True`, transcendental transforms and custom objectives run on the host to guarantee bit-identity with CPU.
+- **Device-side output transforms**: In default (`deterministic=False`) mode, the CUDA predictor applies objective transforms (`sigmoid`, `multi_label` sigmoid, `exp`, `log1p`, `softmax` — register-resident up to 32 classes, two-pass above — `multi_quantile` non-crossing rearrangement, `rmse_with_uncertainty` mean/variance, `distributional` parameter transforms, and multiclass RF `class_share` normalization) directly on the GPU, fused into the prediction kernel epilogue where possible. Under `deterministic=True`, transcendental transforms and custom objectives run on the host to guarantee bit-identity with CPU.
 
 ---
 
@@ -75,9 +75,31 @@ leaves = booster.predict(X, pred_leaf=True, device="cuda")
 # 4. GPU TreeSHAP feature contributions (shape: [n_rows, n_features + 1] or per-class)
 shap_vals = booster.predict(X, pred_contrib=True, device="cuda")
 
-# 5. Slice iteration ranges without re-packing
+# 5. GPU pairwise SHAP interaction values (shape: [n_rows, n_features + 1, n_features + 1])
+shap_inter = booster.predict(X, pred_interactions=True, device="cuda")
+
+# 6. Slice iteration ranges without re-packing
 early_preds = booster.predict(X, start_iteration=0, num_iteration=200, device="cuda")
+
+# 7. Native GPU early-stopping prediction (exact parity with CPU)
+fast_preds = booster.predict(
+    X,
+    device="cuda",
+    pred_early_stop=True,
+    pred_early_stop_freq=10,
+    pred_early_stop_margin=10.0,
+)
 ```
+
+For probabilistic models, `Booster` also provides native GPU/CPU uncertainty methods: `predict_virtual_ensemble(...)` (`rmse_with_uncertainty` or virtual-ensemble total/knowledge uncertainty), `predict_pgbm(...)` / `predict_pgbm_interval(...)` (PGBM leaf variance propagation), and `predict_dist_interval(...)` (`distributional` analytical intervals).
+
+### Fused Embedded Feature Pools (`CatCTRPool`, `FeaturePool` & `ObliquePool`)
+
+When a `Booster` embeds a `CatCTRPool` (`booster.set_cat_ctr_pool(...)`), a `FeaturePool` (`booster.set_feature_pool(...)`), and/or an `ObliquePool` (`booster.set_oblique_pool(...)`, including optional missingness summaries — as exported by `DiverseEnsemble.to_booster()`), both the CPU and CUDA predictors fuse feature expansion (`raw -> CatCTRPool -> FeaturePool -> ObliquePool -> Trees`) into a single `booster.predict(X_raw)` call on raw inputs:
+
+- On CUDA, device-resident copies of all embedded pools (including the fused single-kernel CUDA `FeaturePool` transform and warp-cooperative `CatCTRPool` lookup) run directly on GPU without host round-trips.
+- On CPU, `FastConfig` handles and OpenMP threads expand rows in place before tree traversal.
+- All embedded pools persist automatically in `.txt` and `.falb` model files (and across direct compressors such as `quickscorer`, `v-quickscorer`, `rapidscorer`, `lossless-encoding`, and CUDA `fil`).
 
 ### Zero-Copy CuPy & PyTorch Tensor Prediction
 
@@ -147,7 +169,7 @@ checkpoint_preds = flc.predict_many(
 - **Inputs**: `data` can be a single 2-D array shared across all jobs, or a `list` of 2-D arrays (one per job). Inputs within a single call must be either all NumPy arrays (returns a `list` of NumPy arrays) or all GPU device arrays on the same GPU (returns a `list` of device arrays of that library). pandas DataFrames are not accepted directly (convert with `.to_numpy()` first).
 - **Dtypes & dimensions**: All inputs in a call must be float32 or all float64 (other dtypes are converted to float32); row and feature counts must fit in signed 32-bit integers.
 - **Iteration slicing**: `start_iteration` and `num_iteration` can each be a single scalar/None or a per-job `list`.
-- **Supported modes**: Raw scores (`raw_score=True`) and transformed predictions (`raw_score=False`). `pred_leaf` and `pred_contrib` are not supported in `predict_many`.
+- **Supported modes**: Raw scores (`raw_score=True`) and transformed predictions (`raw_score=False`). `pred_leaf`, `pred_contrib`, and `pred_interactions` are not supported in `predict_many`.
 - **Summation order**: `deterministic` defaults to `False` (shared batched launches); `deterministic=True` evaluates jobs sequentially in strict tree order.
 - **Shared kwargs**: Extra prediction options such as `predict_disable_shape_check` and `gpu_device_id` apply to all jobs.
 - **Requirement**: Requires a CUDA build and an NVIDIA GPU (raises an error otherwise).
@@ -159,6 +181,14 @@ checkpoint_preds = flc.predict_many(
 When running on CPU (`device="cpu"` or CPU-only builds), Falcata also includes major inference optimizations over stock LightGBM:
 
 - **Flat 16-byte node layout**: Lazily built contiguous array of 16-byte tree nodes; single-row calls walk 4 trees in lockstep, and batches tile 64 rows for L1 cache residency — covering numerical, categorical, linear trees, and `pred_leaf`.
+- **Cached `FastConfig` handles (1.4.0+)**: `Booster.predict()` caches native `FastConfig` handles across repeated dense (`FLC_BoosterPredictForMatFastInit`/`Fast`), CSR (`FLC_BoosterPredictForCSRFastInit`/`Fast`), columnar pandas DataFrame (`FLC_BoosterPredictForColumnArraysFastInit`/`Fast`), and `pred_leaf` calls, eliminating per-call config parsing overhead.
+- **Adaptive OpenMP barrier-wake threshold (1.4.0+)**: Small-batch CPU prediction replaces the fixed 8,192-row parallel cutoff with a one-time adaptive OpenMP barrier-wake probe in `[1024, 8192]`, accelerating small-batch and small-model scoring by 2.1×–8.6× on spinning OpenMP runtimes (such as manylinux wheels with `GOMP_SPINCOUNT=300000`) while keeping futex-sleeping runtimes clamped at 8,192 with bit-identical outputs.
 - **Native float32 comparison**: Dense `float32` inputs compare directly against exact float thresholds without widening the input buffer to `float64`.
-- **Zero-copy Arrow & fast sparse/Fortran paths**: PyArrow tables score in column-major tiles; CSR rows scatter into per-thread dense buffers; Fortran-ordered matrices stage via 8×8 transposes; small dense batches bypass OpenMP thread-team wakeups.
-- **Stack-allocated CPU TreeSHAP**: Keeps scratch buffers on the stack and caches expected values and cover ratios across rows.
+- **Zero-copy Arrow & fast sparse/Fortran paths**: PyArrow tables score in column-major tiles; CSR rows scatter into per-thread dense buffers; Fortran-ordered matrices stage via 8×8 transposes.
+- **Gauss-Legendre Quadrature-TreeSHAP (CPU & CUDA)**: Non-recursive $O(D)$-stack Quadrature-TreeSHAP (exact up to 64 distinct path features) computes both `pred_contrib=True` and pairwise `pred_interactions=True` with high numerical stability.
+
+---
+
+## Lossless Forest Compression for Faster Serving
+
+For even lower CPU latency (adaptive L1/L2-tiled AVX2 `v-QuickScorer` and `RapidScorer` with `block_size=0` auto chunking and bit-exact block-parallel small-batch execution, per-tree `Hybrid` CPU partitioning), cuML FIL-style GPU layouts, self-calibrated CPU↔CUDA routing (with small-batch CPU calibration below `crossover_rows`), and smaller `.flca`/`FENC` disk artifacts, see [Lossless Forest Compression](forest-compression.md).

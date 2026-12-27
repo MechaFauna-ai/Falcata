@@ -13,6 +13,7 @@
 #include <random>
 #include <vector>
 
+#include "piecewise_linear_tree.hpp"
 #include "serial_tree_learner.h"
 
 namespace Falcata {
@@ -29,6 +30,13 @@ class LinearTreeLearner: public TREE_LEARNER_TYPE {
   void ResetConfig(const Config* config) override;
 
   void ResetTrainingData(const Dataset* train_data, bool is_constant_hessian) override;
+
+  void SetBaggingData(const Dataset* subset, const data_size_t* used_indices, data_size_t num_data) override {
+    if (pl_trainer_ != nullptr) {
+      pl_trainer_->InvalidateCache();
+    }
+    TREE_LEARNER_TYPE::SetBaggingData(subset, used_indices, num_data);
+  }
 
   Tree* Train(const score_t* gradients, const score_t *hessians, bool is_first_tree) override;
 
@@ -158,6 +166,8 @@ class LinearTreeLearner: public TREE_LEARNER_TYPE {
   mutable std::vector<std::vector<int>> num_nonzero_by_thread_;
   /*! \brief reusable overflow scratch buffers when a leaf exceeds stack capacity */
   mutable std::vector<std::vector<double>> row_scratch_by_thread_;
+  /*! \brief split-time piecewise-linear tree grower (GBDT-PL, linear_split_gain=true) */
+  std::unique_ptr<PiecewiseLinearTreeCPU> pl_trainer_;
   mutable std::vector<std::vector<double>> agg_scratch_by_thread_;
   /*! \brief reusable per-tree metadata buffers (capacity retained across trees) */
   mutable std::vector<std::vector<int>> leaf_features_;

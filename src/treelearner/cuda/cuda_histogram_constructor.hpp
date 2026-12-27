@@ -117,6 +117,9 @@ namespace Falcata {
 
 // Byte slots (pairs of compact columns) the tiled 4-bit compact fill handles in one shared-memory tile.
 constexpr int kFill4BitTiledMaxSlots = 256;
+// Narrow specialization threshold for the fused 4-bit tiled fill (keeps word prefetch + slot-major unroll <= 64 regs,
+// eliminating local-memory stack spills while preserving 2 blocks/SM occupancy on sm_75).
+constexpr int kFill4BitTiledNarrowMaxSlots = 64;
 
 /*! \brief the current device's launch limits that the pair-code view's shape rules read (cuda_plan key pair_code5:
  *  the code-view gate, the fused fill's code-pack slack, the code-word construct's block rows and grid), from the
@@ -486,15 +489,12 @@ class CUDAHistogramConstructor {
     if (cuda_row_data_ == nullptr) {
       return DeviceTreeReason::kEmptyTaskList;  // no row data was built: no feature to search
     }
-    if (cuda_row_data_->is_sparse() &&
-        (!use_quantized_grad_ || !FalcataPlan::Get().sparse_batched_level)) {
+    if (cuda_row_data_->is_sparse() && !FalcataPlan::Get().sparse_batched_level) {
       return DeviceTreeReason::kSparseLayout;
     }
     if (cuda_row_data_->NumLargeBinPartition() != 0) {
-      // A large-bin partition is one column of more than a shared partition's bins (at least 2588). On CUDA a
-      // feature group of two or more features is capped at 256 bins (FindGroups), so that column is one feature of
-      // more than 256 bins: the split finder's global-memory search (non-quantized, the per-pair fallback) or the
-      // quantized Init refusal holds as well.
+      // A large-bin partition is one column exceeding a shared partition's bin budget (>= 2588 bins),
+      // so shared-memory batched-level histogram construction cannot cover it.
       return DeviceTreeReason::kNonquantGt256Bins;
     }
     return DeviceTreeReason::kNone;
@@ -522,7 +522,7 @@ class CUDAHistogramConstructor {
   void EnsureNibbleView();
   /*! \brief the column-major nibble store (colmajor_direct's compact regime, or colmajor_fill's copy): column c
    *  is the two-rows-per-byte run at byte c * colmajor_pad() / 2; null when absent (the mask regime, or no copy) */
-  const uint8_t* colmajor_bin() const { return colmajor_pad_ > 0 ? colmajor_bin_.RawDataReadOnly() : nullptr; }
+  const uint8_t* colmajor_bin() const { return colmajor_pad_ > 0 ? StoreBin() : nullptr; }
   size_t colmajor_pad() const { return colmajor_pad_; }
 
   /*! \brief colmajor_fill: whether this row data can take the column-major copy (plan key on, 4-bit packed rows
@@ -541,7 +541,7 @@ class CUDAHistogramConstructor {
   void PresizeBitChangeScratch(const int max_pairs, const size_t max_bytes) {
     const size_t bytes = BitChangeScratchGrowthBytes(max_pairs);
     if (bytes > 0 && bytes <= max_bytes) {
-      hist_buffer_for_num_bit_change_.Resize(bytes / sizeof(hist_t));
+      hist_buffer_for_num_bit_change_.ResizeDiscard(bytes / sizeof(hist_t));
     }
   }
 
@@ -553,7 +553,7 @@ class CUDAHistogramConstructor {
              "bit_type=%d",
              static_cast<int>(cuda_row_data_ != nullptr),
              cuda_row_data_ != nullptr ? static_cast<int>(cuda_row_data_->is_sparse()) : -1,
-             static_cast<int>(use_quantized_grad_ && FalcataPlan::Get().sparse_batched_level),
+             static_cast<int>(FalcataPlan::Get().sparse_batched_level),
              cuda_row_data_ != nullptr ? cuda_row_data_->NumLargeBinPartition() : -1,
              static_cast<int>(use_compact_view_),
              cuda_row_data_ != nullptr ? cuda_row_data_->bit_type() : -1);
@@ -674,6 +674,11 @@ class CUDAHistogramConstructor {
 
   // A scalar nonquantized run must never drop to float atomics when its fixed table cannot fit.
   bool NonquantClassicFallback() const { return NonquantDet() && num_hist_planes_ == 1 && !nq_fixed_supported_; }
+  /*! \brief Force classic nonquantized fallback (used for cross-rank NCCL consensus on heterogeneous GPUs). */
+  void ForceNonquantClassicFallback() { nq_fixed_supported_ = false; }
+  /*! \brief Mark whether this constructor participates in NCCL data-parallel multi-GPU training
+   *  (prevents dense-narrow all-rows shortcut from confusing global leaf count with rank-local rows). */
+  void SetNCCLActive(const bool active) { nccl_active_ = active; }
   /*! \brief the batched dense construct accumulates in 64-bit fixed point (nonquant_deterministic, scalar trees;
    *  the levels the deterministic batched construct does not take) */
   bool NonquantFixedActive() const { return NonquantDet() && num_hist_planes_ == 1 && nq_fixed_supported_; }
@@ -820,7 +825,7 @@ class CUDAHistogramConstructor {
     key->push_back(use_compact_view_ ?
       static_cast<const void*>(compact_packed_partition_byte_offsets_.RawDataReadOnly()) : nullptr);
     // colmajor_direct: a tree without a compact view reads the full view, which is refilled across regimes
-    key->push_back(use_compact_view_ ? nullptr : static_cast<const void*>(full_view_.RawDataReadOnly()));
+    key->push_back(use_compact_view_ ? nullptr : static_cast<const void*>(FullViewBuffer().RawDataReadOnly()));
     key->push_back(static_cast<const void*>(cuda_gradients_));
     key->push_back(static_cast<const void*>(cuda_hessians_));
     key->push_back(static_cast<const void*>(cuda_gradients_hessians_.RawDataReadOnly()));
@@ -971,7 +976,7 @@ class CUDAHistogramConstructor {
     }
     const size_t needed = BitChangeScratchEntries(max_pairs);
     if (hist_buffer_for_num_bit_change_.Size() < needed) {
-      hist_buffer_for_num_bit_change_.Resize(needed);
+      hist_buffer_for_num_bit_change_.ResizeDiscard(needed);
     }
   }
 
@@ -1088,6 +1093,15 @@ class CUDAHistogramConstructor {
   /*! \brief Before Init: take this row data (another constructor's of the same data and config, read-only after its
    *  Init) instead of building a copy (a forest slot shares the booster learner's) */
   void ShareRowData(const std::shared_ptr<CUDARowData>& row_data) { shared_row_data_ = row_data; }
+  /*! \brief Before Init, with colmajor_direct: read the bin matrix's one device copy (the column-major store of the
+   *  compact regime, the full view of the mask regime) from source, another constructor of the same data and config
+   *  (a forest slot's, the booster learner's), instead of building a copy: ChooseViewRegime takes the source's regime
+   *  (FollowSourceViews again when the source chose anew). The source changes these views only in its
+   *  ChooseViewRegime, which runs between trees. The compact regime's full view, filled on demand, stays this
+   *  constructor's own. */
+  void ShareViews(const CUDAHistogramConstructor* source) { view_source_ = source; }
+  /*! \brief ShareViews: take the source's regime again if it changed since (a parameter reset re-chose it) */
+  void FollowSourceViews();
 
   /*! \brief The bin matrix in the row-major layout, for every reader that reads it whole (the full-matrix construct
    *  kernels, the split view builder, colmajor_fill's transpose). Without colmajor_direct this is the row data's own
@@ -1099,10 +1113,10 @@ class CUDAHistogramConstructor {
     if (!colmajor_direct_) {
       return cuda_row_data_->GetBin<BIN_TYPE>();
     }
-    if (full_view_.Size() == 0) {
+    if (FullViewBuffer().Size() == 0) {
       Log::Fatal("colmajor_direct: the full view was read before it was built (EnsureFullView)");
     }
-    return reinterpret_cast<const BIN_TYPE*>(full_view_.RawDataReadOnly());
+    return reinterpret_cast<const BIN_TYPE*>(FullViewBuffer().RawDataReadOnly());
   }
   /*! \brief colmajor_direct: make sure the full view exists and return RowMajorBin. In the compact regime it is
    *  filled from the column-major store and kept while consecutive trees read it (ReleaseUnusedFullView). Host code
@@ -1111,7 +1125,7 @@ class CUDAHistogramConstructor {
   /*! \brief colmajor_direct, compact regime: free the full view if the tree just trained did not read it */
   void ReleaseUnusedFullView();
   /*! \brief the full view's device address (nullptr when absent), for the callers' cache keys */
-  const uint8_t* full_view_device() const { return full_view_.RawDataReadOnly(); }
+  const uint8_t* full_view_device() const { return FullViewBuffer().RawDataReadOnly(); }
   /*! \brief colmajor_direct: whether this training runs in the mask regime (see FalcataPlan::view_mode) */
   bool view_mask_regime() const { return colmajor_direct_ && view_mask_; }
   /*! \brief colmajor_direct: the bin matrix has no row-major copy; ChooseViewRegime decides which view holds it */
@@ -1297,9 +1311,9 @@ class CUDAHistogramConstructor {
     const CUDAHybridPairDescriptor* pair_descs,
     const int num_pairs);
 
-  /*! \brief dynamic shared bytes for a batched construct launch: the fixed-point table's under a fixed-point launch
-   *  (raising the kernel's max-dynamic-shared attribute once), else 0 (static tables) */
-  size_t NqFixedSmem(const void* kernel);
+  /*! \brief dynamic shared bytes for a non-quantized batched construct launch: widest partition's (grad, hess)
+   *  items x elem_bytes, raising the kernel's max-dynamic-shared attribute when > 48 KB */
+  size_t NqBatchedSmem(const void* kernel, size_t elem_bytes);
 
   /*! \brief dynamic shared bytes for quantized dense_wide_hist_96k launches (widest partition's packed bins * 4 B,
    *  raising the kernel's max-dynamic-shared attribute when > 48 KB) */
@@ -1537,6 +1551,20 @@ class CUDAHistogramConstructor {
   std::shared_ptr<CUDARowData> cuda_row_data_;
   /*! \brief ShareRowData: the row data Init takes instead of building its own (nullptr: build) */
   std::shared_ptr<CUDARowData> shared_row_data_;
+  /*! \brief ShareViews: the constructor whose views this one reads (nullptr: its own) */
+  const CUDAHistogramConstructor* view_source_ = nullptr;
+  /*! \brief ShareViews in force: colmajor_direct, and the views are the source's */
+  bool BorrowsViews() const { return view_source_ != nullptr && colmajor_direct_; }
+  /*! \brief the column-major store's device bytes (the source's under ShareViews) */
+  const uint8_t* StoreBin() const {
+    return BorrowsViews() ? view_source_->colmajor_bin_.RawDataReadOnly() : colmajor_bin_.RawDataReadOnly();
+  }
+  /*! \brief the full view in force: the source's in the mask regime under ShareViews, otherwise this one's */
+  const CUDAVector<uint8_t>& FullViewBuffer() const {
+    return BorrowsViews() && view_mask_ ? view_source_->full_view_ : full_view_;
+  }
+  /*! \brief ShareViews: take the source's regime (its store or full view read in place, none of this one's) */
+  void AdoptSourceViews(const char* why);
   /*! \brief number of bins per feature */
   CUDAVector<uint32_t> cuda_feature_num_bins_;
   /*! \brief offsets in histogram of all features */
@@ -1963,6 +1991,7 @@ class CUDAHistogramConstructor {
   // the device gives a block the fixed-point table (InitNonquantFixed); otherwise scalar nonquantized training
   // uses the deterministic classic loop for every layout (NonquantClassicFallback)
   bool nq_fixed_supported_ = true;
+  bool nccl_active_ = false;
   // non-quantized histograms from the deterministic constructs (NonquantDet): nonquant_deterministic, or the
   // nonquant_hist_cost rule's choice (DecideNonquantHistograms)
   bool nonquant_ordered_ = false;
@@ -1971,10 +2000,10 @@ class CUDAHistogramConstructor {
   void InitDense8BitColPtrs(const Dataset* train_data);
   /*! \brief resolves the non-quantized construct and storage layout after InitNonquantFixed */
   void DecideNonquantHistograms();
-  // dynamic shared bytes of the fixed-point table (the widest partition's items x 8) and the kernels whose
-  // max-dynamic-shared attribute is already raised to it
-  size_t nq_fixed_smem_bytes_ = 0;
-  std::vector<const void*> nq_fixed_smem_set_;
+  // widest partition's bin count and per-instance dynamic shared-memory opt-in records (NqBatchedSmem),
+  // cleared on InitNonquantFixed so context resets never see stale process-wide opt-in entries
+  uint32_t nq_max_partition_bins_ = 0;
+  std::vector<std::pair<const void*, size_t>> nq_smem_set_;
   size_t quant_dense_dyn_smem_bytes_ = 0;
   /*! \brief whether cuda_gradients_hessians_ holds this tree's gradients */
   bool gh_interleave_valid_ = false;

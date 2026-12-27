@@ -340,10 +340,23 @@ def test_non_contiguous_and_empty_inputs(zoo):
 
 
 @requires_cuda
-def test_early_stop_is_an_error_on_the_device(zoo):
-    booster, X = zoo["regression"]
-    with pytest.raises(lgb.basic.FalcataError, match="pred_early_stop"):
-        booster.predict(X, device="cuda", pred_early_stop=True)
+def test_early_stop_on_device_matches_cpu(zoo):
+    """pred_early_stop on device='cuda' matches CPU gating: no-op on regression, active on binary/multiclass."""
+    booster_reg, X_reg = zoo["regression"]
+    _assert_same(booster_reg, X_reg, pred_early_stop=True)
+    for name in ("binary", "multiclass"):
+        booster, X = zoo[name]
+        _assert_same(
+            booster, X, raw_score=True, pred_early_stop=True, pred_early_stop_freq=3, pred_early_stop_margin=0.5
+        )
+        _assert_same(booster, X, pred_early_stop=True, pred_early_stop_freq=3, pred_early_stop_margin=0.5)
+        for bad_kw in (
+            {"pred_early_stop": True, "pred_early_stop_freq": 0},
+            {"pred_early_stop": True, "pred_early_stop_margin": -1.0},
+        ):
+            for device in ("cpu", "cuda"):
+                with pytest.raises(lgb.basic.FalcataError, match="Check failed"):
+                    booster.predict(X[:10], device=device, **bad_kw)
 
 
 @requires_cuda
@@ -534,32 +547,23 @@ def test_cost_inputs_report_the_split_nodes_per_row(tmp_path):
 
 
 def test_auto_rule_touches_the_device_last(monkeypatch):
-    """A request over the buffer cap makes no cost-input call; one the CPU wins even against a warm GPU asks only for
-    the split nodes (no CUDA call); only a request the GPU could win reads the device."""
+    """A request over the buffer cap stops at Stage 0 (no tree walk, no CUDA); one the CPU wins even against a warm
+    GPU stops at Stage 1 (host splits only, no CUDA); only a request the GPU could win reaches Stage 2 (CUDA query)."""
     rng = np.random.default_rng(4)
     X = rng.normal(size=(600, 5)).astype(np.float32)
     booster = lgb.train(_base(objective="regression"), lgb.Dataset(X, X[:, 0]), num_boost_round=4)
-    calls = []
-    original = basic._LIB.FLC_BoosterCUDAPredictCostInputs
-
-    def recording(*args):
-        calls.append(args[4].value)
-        return original(*args)
-
-    monkeypatch.setattr(basic._LIB, "FLC_BoosterCUDAPredictCostInputs", recording)
     monkeypatch.setitem(basic._AUTO_CUDA_COST, "max_buffer_bytes", 1000)
     assert not booster._auto_predict_on_cuda(X, 0, -1, basic._C_API_PREDICT_NORMAL, {})
-    assert calls == []
     assert not booster._last_auto_predict["fits"]
+    assert booster._last_auto_predict["probe_stage"] == 0
     monkeypatch.setitem(basic._AUTO_CUDA_COST, "max_buffer_bytes", 256 << 20)
     monkeypatch.setitem(basic._AUTO_CUDA_COST, "margin", float("inf"))
     assert not booster._auto_predict_on_cuda(X, 0, -1, basic._C_API_PREDICT_NORMAL, {})
-    assert calls == [1]
-    calls.clear()
+    assert booster._last_auto_predict["probe_stage"] == 1
     monkeypatch.setitem(basic._AUTO_CUDA_COST, "margin", 0.0)
     on_cuda = booster._auto_predict_on_cuda(X, 0, -1, basic._C_API_PREDICT_NORMAL, {})
     usable = basic._cuda_predictor_usable()
-    assert calls == ([1, 2] if usable else [1])  # without a usable CUDA predictor, no device query
+    assert booster._last_auto_predict["probe_stage"] == (2 if usable else 1)
     assert on_cuda == usable
 
 
@@ -589,14 +593,17 @@ ref = trained.predict(X, device="cpu")
 ok = {}
 # a small request: the CPU wins even against a warm GPU with the model packed
 ok["small"] = bool(np.array_equal(loaded.predict(X), ref)) and loaded._last_auto_predict["device"] == "cpu"
+ok["small_es"] = (
+    bool(np.array_equal(loaded.predict(X, pred_early_stop=True), ref))
+    and loaded._last_auto_predict["device"] == "cpu"
+)
 # over the buffer cap, with a margin that would otherwise always choose the GPU
 basic._AUTO_CUDA_COST["margin"] = 0.0
 basic._AUTO_CUDA_COST["max_buffer_bytes"] = 1000
 ok["cap"] = bool(np.array_equal(loaded.predict(X), ref)) and not loaded._last_auto_predict["fits"]
 basic._AUTO_CUDA_COST["max_buffer_bytes"] = 256 << 20
-# contributions, early stopping and non-numpy inputs never reach the estimate
+# contributions and non-numpy inputs never reach the estimate
 loaded.predict(X[:20], pred_contrib=True)
-loaded.predict(X, pred_early_stop=True)
 loaded.predict(X[:20].tolist())
 # the CPU predictor itself, explicitly and for a CPU-configured model: no GPU probe of an unset device_type
 ok["cpu"] = bool(np.array_equal(loaded.predict(X, device="cpu"), ref)) and bool(np.array_equal(trained.predict(X), ref))
@@ -657,6 +664,7 @@ def test_cpu_routed_auto_predict_does_not_initialize_cuda():
     state = json.loads(lines[-1].removeprefix("PREDICT_STATE "))
     assert state["ok"] == {
         "small": True,
+        "small_es": True,
         "cap": True,
         "cpu": True,
         "gpu_device_id": True,
@@ -780,10 +788,12 @@ def test_auto_routing_follows_the_rules(zoo, monkeypatch):
         assert booster.cuda_predict_stats is None
         assert not booster._last_auto_predict["fits"]
         monkeypatch.setitem(basic._AUTO_CUDA_COST, "max_buffer_bytes", 256 << 20)
-        # early stopping stays on the CPU predictor
+        # early stopping uses the cost rule and runs on the GPU when margin allows
         booster.cuda_predict_stats = None
-        booster.predict(X, pred_early_stop=True)
-        assert booster.cuda_predict_stats is None
+        np.testing.assert_array_equal(
+            booster.predict(X, pred_early_stop=True), booster.predict(X, device="cpu", pred_early_stop=True)
+        )
+        assert booster.cuda_predict_stats is not None
         # other inputs (lists, 1-D, sparse) stay on the CPU predictor
         booster.cuda_predict_stats = None
         booster.predict(X[:5].tolist())
@@ -1259,17 +1269,17 @@ def test_dataframe_cuda_and_auto_routing(monkeypatch):
     reg = lgb.FalcataRegressor(n_estimators=10, device_type="cuda", verbose=-1, random_state=3).fit(df_f32, y)
     np.testing.assert_array_equal(reg.predict(df_f32), reg.predict(df_f32, device="cpu"))
 
-    # 6. Extra predict types (raw_score, pred_leaf, multiclass) on CUDA & pred_contrib/early_stop staying on CPU
-    for kw in ({"raw_score": True}, {"pred_leaf": True}):
+    # 6. Extra predict types (raw_score, pred_leaf, pred_early_stop, multiclass) on CUDA & pred_contrib staying on CPU
+    for kw in ({"raw_score": True}, {"pred_leaf": True}, {"pred_early_stop": True}):
         booster.cuda_predict_stats = None
         np.testing.assert_array_equal(booster.predict(df_f32, **kw), booster.predict(df_f32, device="cpu", **kw))
         assert booster.cuda_predict_stats is not None
-    for kw in ({"pred_contrib": True}, {"pred_early_stop": True}):
-        booster.cuda_predict_stats = None
-        np.testing.assert_array_equal(
-            booster.predict(df_f32.iloc[:32], **kw), booster.predict(df_f32.iloc[:32], device="cpu", **kw)
-        )
-        assert booster.cuda_predict_stats is None
+    booster.cuda_predict_stats = None
+    np.testing.assert_array_equal(
+        booster.predict(df_f32.iloc[:32], pred_contrib=True),
+        booster.predict(df_f32.iloc[:32], device="cpu", pred_contrib=True),
+    )
+    assert booster.cuda_predict_stats is None
 
     y_mc = np.digitize(X[:, 0], [-0.5, 0.5]).astype(np.int32)
     bst_mc = lgb.train(_base("cuda", objective="multiclass", num_class=3), lgb.Dataset(df_f32, y_mc), num_boost_round=8)
@@ -1416,6 +1426,15 @@ def test_cuda_treeshap_bit_identical_comprehensive():
             {},
             12,
         ),
+        # Parity of zero-as-missing routing. No node of a trained tree has zero cover, so section 2 checks that.
+        (
+            "reg_zero_missing",
+            _base(objective="regression", max_depth=6, num_leaves=63, zero_as_missing=True),
+            X,
+            y,
+            {},
+            8,
+        ),
         (
             "reg_d10",
             _base(objective="regression", max_depth=10, num_leaves=255, min_data_in_leaf=2),
@@ -1489,9 +1508,10 @@ def test_cuda_treeshap_bit_identical_comprehensive():
             X_mc_large = np.ascontiguousarray(rng.normal(size=(4_000, X_tr.shape[1])), dtype=np.float32)
             _assert_contrib_bit_identical(bst, X_mc_large)
 
-    # 2. Zero-cover tree edge case (internal_count / leaf_count == 0 -> exercises !no_zero_cover path)
+    # 2. Zero-as-missing tree with a zero-cover leaf (exercises !no_zero_cover and missing-value routing)
+    # TreeSHAP skips a child of zero weight: a kernel that walks it divides by zero and returns NaN where the CPU does not.
     bst_reg = lgb.train(
-        _base(objective="regression", max_depth=4, num_leaves=15),
+        _base(objective="regression", max_depth=4, num_leaves=15, zero_as_missing=True),
         lgb.Dataset(X, y),
         num_boost_round=4,
     )

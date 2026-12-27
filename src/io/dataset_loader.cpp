@@ -216,7 +216,7 @@ DatasetLoader::DatasetLoader(const Config& io_config, const PredictFunction& pre
   group_idx_ = NO_SPECIFIC;
   SetHeader(filename);
   store_raw_ = false;
-  if (io_config.linear_tree) {
+  if (io_config.linear_tree || io_config.split_axis == std::string("sparse_oblique")) {
     store_raw_ = true;
   }
 }
@@ -412,6 +412,9 @@ void DatasetLoader::CheckNotMonotoneCategorical(int feature_idx) const {
 }
 
 void CheckSampleSize(size_t sample_cnt, size_t num_data) {
+  if (num_data == 0) {
+    return;
+  }
   if (static_cast<double>(sample_cnt) / num_data < 0.2f &&
       sample_cnt < 100000) {
     Log::Warning(
@@ -432,6 +435,9 @@ Dataset* DatasetLoader::LoadFromFile(const char* filename, int rank, int num_mac
   auto dataset = std::unique_ptr<Dataset>(new Dataset());
   if (store_raw_) {
     dataset->SetHasRaw(true);
+    if (config_.split_axis == std::string("sparse_oblique")) {
+      dataset->SetHasRawDouble(true);
+    }
   }
   data_size_t num_global_data = 0;
   std::vector<data_size_t> used_data_indices;
@@ -559,6 +565,9 @@ Dataset* DatasetLoader::LoadFromFileAlignWithOtherDataset(const char* filename, 
   auto dataset = std::unique_ptr<Dataset>(new Dataset());
   if (store_raw_) {
     dataset->SetHasRaw(true);
+    if (config_.split_axis == std::string("sparse_oblique")) {
+      dataset->SetHasRawDouble(true);
+    }
   }
   auto bin_filename = CheckCanLoadFromBin(filename);
   if (bin_filename.size() == 0) {
@@ -1062,7 +1071,7 @@ Dataset* DatasetLoader::LoadFromBinFile(const char* data_filename, const char* b
           if (sz > 0) {
             if (!pin_host_bins && num_threads > 1 && sz >= 2 * kStripeBytes) {
               const int num_stripes = static_cast<int>((sz + kStripeBytes - 1) / kStripeBytes);
-              const int io_threads = std::min(num_threads, num_stripes);
+              [[maybe_unused]] const int io_threads = std::min(num_threads, num_stripes);
               std::atomic<size_t> total_read(0);
               #pragma omp parallel for num_threads(io_threads) schedule(static)
               for (int s = 0; s < num_stripes; ++s) {
@@ -1246,12 +1255,13 @@ void DatasetLoader::FindBinLocal(int i, double* values, int num_values,
     (*out)->FindBin(values, num_values, total_sample_size,
                     config_.max_bin, config_.min_data_in_bin, filter_cnt, config_.feature_pre_filter,
                     bin_type, config_.use_missing, config_.zero_as_missing,
-                    forced_bin_bounds[i]);
+                    forced_bin_bounds[i], config_.tail_bin_fraction, config_.max_cat_bins);
   } else {
     (*out)->FindBin(values, num_values, total_sample_size,
                     config_.max_bin_by_feature[i], config_.min_data_in_bin,
                     filter_cnt, config_.feature_pre_filter, bin_type, config_.use_missing,
-                    config_.zero_as_missing, forced_bin_bounds[i]);
+                    config_.zero_as_missing, forced_bin_bounds[i], config_.tail_bin_fraction,
+                    config_.max_cat_bins);
   }
 }
 
@@ -1325,8 +1335,10 @@ Dataset* DatasetLoader::ConstructFromSampleSource(const SampleColumnSource& sour
   std::string forced_bins_path = config_.forcedbins_filename;
   std::vector<std::vector<double>> forced_bin_bounds = DatasetLoader::GetForcedBins(forced_bins_path, num_col, categorical_features_);
   CheckFeatureIndexParams(categorical_features_, ignore_features_, num_total_features);
-  const data_size_t filter_cnt = static_cast<data_size_t>(
-    static_cast<double>(config_.min_data_in_leaf * total_sample_size) / num_dist_data);
+  const data_size_t filter_cnt = (num_dist_data > 0)
+      ? static_cast<data_size_t>(
+            static_cast<double>(config_.min_data_in_leaf * total_sample_size) / num_dist_data)
+      : 0;
 
   // One column at a time per thread: expand it from the source, find its bin
   // mapper, record what feature bundling needs later (its count and, where the
@@ -1411,8 +1423,10 @@ Dataset* DatasetLoader::ConstructFromSampleData(double** sample_values,
   // against the global count: in distributed construction a worker may lack trailing features the others have
   CheckFeatureIndexParams(categorical_features_, ignore_features_, num_total_features);
 
-  const data_size_t filter_cnt = static_cast<data_size_t>(
-    static_cast<double>(config_.min_data_in_leaf * total_sample_size) / num_dist_data);
+  const data_size_t filter_cnt = (num_dist_data > 0)
+      ? static_cast<data_size_t>(
+            static_cast<double>(config_.min_data_in_leaf * total_sample_size) / num_dist_data)
+      : 0;
   if (Network::num_machines() == 1) {
     // if only one machine, find bin locally
     OMP_INIT_EX();
@@ -1464,12 +1478,13 @@ Dataset* DatasetLoader::ConstructFromSampleData(double** sample_values,
         bin_mappers[i]->FindBin(sample_values[start[rank] + i], num_per_col[start[rank] + i],
                                 total_sample_size, config_.max_bin, config_.min_data_in_bin,
                                 filter_cnt, config_.feature_pre_filter, bin_type, config_.use_missing, config_.zero_as_missing,
-                                forced_bin_bounds[start[rank] + i]);
+                                forced_bin_bounds[start[rank] + i], config_.tail_bin_fraction, config_.max_cat_bins);
       } else {
         bin_mappers[i]->FindBin(sample_values[start[rank] + i], num_per_col[start[rank] + i],
                                 total_sample_size, config_.max_bin_by_feature[start[rank] + i],
                                 config_.min_data_in_bin, filter_cnt, config_.feature_pre_filter, bin_type, config_.use_missing,
-                                config_.zero_as_missing, forced_bin_bounds[start[rank] + i]);
+                                config_.zero_as_missing, forced_bin_bounds[start[rank] + i], config_.tail_bin_fraction,
+                                config_.max_cat_bins);
       }
       OMP_LOOP_EX_END();
     }
@@ -2020,8 +2035,10 @@ void DatasetLoader::ConstructBinMappersFromTextData(int rank, int num_machines,
   dataset->set_feature_names(feature_names_);
   CheckFeatureIndexParams(categorical_features_, ignore_features_, dataset->num_total_features_);
   std::vector<std::unique_ptr<BinMapper>> bin_mappers(dataset->num_total_features_);
-  const data_size_t filter_cnt = static_cast<data_size_t>(
-    static_cast<double>(config_.min_data_in_leaf* sample_data.size()) / dataset->num_data_);
+  const data_size_t filter_cnt = (dataset->num_data_ > 0)
+      ? static_cast<data_size_t>(
+            static_cast<double>(config_.min_data_in_leaf * sample_data.size()) / dataset->num_data_)
+      : 0;
   // start find bins
   if (num_machines == 1) {
     // if only one machine, find bin locally
@@ -2043,12 +2060,13 @@ void DatasetLoader::ConstructBinMappersFromTextData(int rank, int num_machines,
         bin_mappers[i]->FindBin(sample_values[i].data(), static_cast<int>(sample_values[i].size()),
                                 sample_data.size(), config_.max_bin, config_.min_data_in_bin,
                                 filter_cnt, config_.feature_pre_filter, bin_type, config_.use_missing, config_.zero_as_missing,
-                                forced_bin_bounds[i]);
+                                forced_bin_bounds[i], config_.tail_bin_fraction, config_.max_cat_bins);
       } else {
         bin_mappers[i]->FindBin(sample_values[i].data(), static_cast<int>(sample_values[i].size()),
                                 sample_data.size(), config_.max_bin_by_feature[i],
                                 config_.min_data_in_bin, filter_cnt, config_.feature_pre_filter, bin_type, config_.use_missing,
-                                config_.zero_as_missing, forced_bin_bounds[i]);
+                                config_.zero_as_missing, forced_bin_bounds[i], config_.tail_bin_fraction,
+                                config_.max_cat_bins);
       }
       OMP_LOOP_EX_END();
     }
@@ -2090,13 +2108,14 @@ void DatasetLoader::ConstructBinMappersFromTextData(int rank, int num_machines,
                                 static_cast<int>(sample_values[start[rank] + i].size()),
                                 sample_data.size(), config_.max_bin, config_.min_data_in_bin,
                                 filter_cnt, config_.feature_pre_filter, bin_type, config_.use_missing, config_.zero_as_missing,
-                                forced_bin_bounds[start[rank] + i]);
+                                forced_bin_bounds[start[rank] + i], config_.tail_bin_fraction, config_.max_cat_bins);
       } else {
         bin_mappers[i]->FindBin(sample_values[start[rank] + i].data(),
                                 static_cast<int>(sample_values[start[rank] + i].size()),
                                 sample_data.size(), config_.max_bin_by_feature[start[rank] + i],
                                 config_.min_data_in_bin, filter_cnt, config_.feature_pre_filter, bin_type,
-                                config_.use_missing, config_.zero_as_missing, forced_bin_bounds[start[rank] + i]);
+                                config_.use_missing, config_.zero_as_missing, forced_bin_bounds[start[rank] + i],
+                                config_.tail_bin_fraction, config_.max_cat_bins);
       }
       OMP_LOOP_EX_END();
     }
@@ -2232,7 +2251,8 @@ void DatasetLoader::ExtractFeaturesFromMemory(std::vector<std::string>* text_dat
     std::vector<std::pair<int, double>> oneline_features;
     Dataset::RowPushScratch scratch;
     std::vector<double> oneline_init_score(predict_fun_ ? static_cast<size_t>(num_class_) : 0);
-    std::vector<float> feature_row(has_raw ? static_cast<size_t>(num_features) : 0);
+    std::vector<double> feature_row(has_raw ? static_cast<size_t>(num_features) : 0);
+    const bool has_raw_double = dataset->has_raw_double();
     double tmp_label = 0.0;
 
     #pragma omp for schedule(static)
@@ -2257,7 +2277,7 @@ void DatasetLoader::ExtractFeaturesFromMemory(std::vector<std::string>* text_dat
         scratch.Prepare(num_features);
       }
       if (has_raw) {
-        std::fill(feature_row.begin(), feature_row.end(), 0.0f);
+        std::fill(feature_row.begin(), feature_row.end(), 0.0);
       }
       // push data
       for (const auto& inner_data : oneline_features) {
@@ -2274,7 +2294,7 @@ void DatasetLoader::ExtractFeaturesFromMemory(std::vector<std::string>* text_dat
             ci.target->Push(tid, i, b + ci.bin_add_offset);
           }
           if (has_raw) {
-            feature_row[static_cast<size_t>(ci.feature_idx)] = static_cast<float>(inner_data.second);
+            feature_row[static_cast<size_t>(ci.feature_idx)] = inner_data.second;
           }
         } else {
           if (inner_data.first == weight_idx_) {
@@ -2288,7 +2308,10 @@ void DatasetLoader::ExtractFeaturesFromMemory(std::vector<std::string>* text_dat
         for (size_t j = 0; j < feature_row.size(); ++j) {
           int feat_ind = dataset->numeric_feature_map_[j];
           if (feat_ind >= 0) {
-            dataset->raw_data_[feat_ind][i] = feature_row[j];
+            dataset->raw_data_[feat_ind][i] = static_cast<float>(feature_row[j]);
+            if (has_raw_double) {
+              dataset->raw_data_double_[feat_ind][i] = feature_row[j];
+            }
           }
         }
       }
@@ -2338,7 +2361,8 @@ void DatasetLoader::ExtractFeaturesFromFile(const char* filename, const Parser* 
       std::vector<std::pair<int, double>> oneline_features;
       Dataset::RowPushScratch scratch;
       std::vector<double> oneline_init_score(!init_score.empty() ? static_cast<size_t>(num_class_) : 0);
-      std::vector<float> feature_row(has_raw ? static_cast<size_t>(num_features) : 0);
+      std::vector<double> feature_row(has_raw ? static_cast<size_t>(num_features) : 0);
+      const bool has_raw_double = dataset->has_raw_double();
       double tmp_label = 0.0;
 
       #pragma omp for schedule(static)
@@ -2361,7 +2385,7 @@ void DatasetLoader::ExtractFeaturesFromFile(const char* filename, const Parser* 
           scratch.Prepare(num_features);
         }
         if (has_raw) {
-          std::fill(feature_row.begin(), feature_row.end(), 0.0f);
+          std::fill(feature_row.begin(), feature_row.end(), 0.0);
         }
         // push data
         for (const auto& inner_data : oneline_features) {
@@ -2378,7 +2402,7 @@ void DatasetLoader::ExtractFeaturesFromFile(const char* filename, const Parser* 
               ci.target->Push(tid, row_idx, b + ci.bin_add_offset);
             }
             if (has_raw) {
-              feature_row[static_cast<size_t>(ci.feature_idx)] = static_cast<float>(inner_data.second);
+              feature_row[static_cast<size_t>(ci.feature_idx)] = inner_data.second;
             }
           } else {
             if (inner_data.first == weight_idx_) {
@@ -2392,7 +2416,10 @@ void DatasetLoader::ExtractFeaturesFromFile(const char* filename, const Parser* 
           for (size_t j = 0; j < feature_row.size(); ++j) {
             int feat_ind = dataset->numeric_feature_map_[j];
             if (feat_ind >= 0) {
-              dataset->raw_data_[feat_ind][row_idx] = feature_row[j];
+              dataset->raw_data_[feat_ind][row_idx] = static_cast<float>(feature_row[j]);
+              if (has_raw_double) {
+                dataset->raw_data_double_[feat_ind][row_idx] = feature_row[j];
+              }
             }
           }
         }

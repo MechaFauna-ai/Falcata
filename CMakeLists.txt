@@ -782,6 +782,7 @@ endif()
 # stranding them at the tail of parallel builds.
 set(
     FLC_SOURCES
+      src/treelearner/serial_tree_learner.cpp
       src/io/dataset.cpp
       src/metric/metric.cpp
       src/treelearner/feature_histogram_numerical.cpp
@@ -792,13 +793,28 @@ set(
       src/io/multi_val_sparse_bin.cpp
       src/treelearner/feature_histogram.cpp
       src/boosting/boosting.cpp
+      src/boosting/composite_boosting.cpp
       src/boosting/gbdt_model_binary.cpp
+      src/boosting/gbdt_model_export.cpp
       src/boosting/gbdt_model_import.cpp
       src/boosting/gbdt_model_text.cpp
+      src/boosting/feature_neutral.cpp
       src/boosting/gbdt.cpp
       src/boosting/prediction_early_stop.cpp
       src/boosting/sample_strategy.cpp
+      src/boosting/ensemble_imbalance.cpp
+      src/boosting/ebm.cpp
       src/io/bin.cpp
+      src/io/cat_ctr_transform.cpp
+      src/io/datetime_parser.cpp
+      src/io/feature_pool_transform.cpp
+      src/io/sparse_svd.cpp
+      src/io/neural_tabular.cpp
+      src/isolation/isolation_forest.cpp
+      src/causal/causal_forest.cpp
+      src/survival/survival_forest.cpp
+      src/catset/catset_forest.cpp
+      src/conformal/conformal.cpp
       src/io/config_auto.cpp
       src/io/config.cpp
       src/io/dense_bin.cpp
@@ -808,6 +824,7 @@ set(
       src/io/multi_val_dense_bin.cpp
       src/io/parser.cpp
       src/io/sparse_bin.cpp
+      src/io/tomek_links.cpp
       src/io/train_share_states.cpp
       src/metric/dcg_calculator.cpp
       src/network/linker_topo.cpp
@@ -819,25 +836,44 @@ set(
       src/treelearner/gradient_discretizer.cpp
       src/treelearner/linear_leaf_solver.cpp
       src/treelearner/linear_tree_learner.cpp
-      src/treelearner/serial_tree_learner.cpp
+      src/treelearner/piecewise_linear_tree.cpp
       src/treelearner/tree_learner.cpp
       src/treelearner/voting_parallel_tree_learner.cpp
       src/utils/common.cpp
       src/utils/falcata_plan.cpp
       src/utils/openmp_wrapper.cpp
+      src/compressor/add.cpp
+      src/compressor/born_again.cpp
+      src/compressor/compilers.cpp
+      src/compressor/inspect.cpp
+      src/compressor/lossless_encoding.cpp
+      src/compressor/quickscorer.cpp
+      src/fpga/fpga_ir.cpp
+      src/fpga/fpga_export.cpp
 )
 set(
     FLC_CUDA_SOURCES
       src/boosting/cuda/cuda_score_updater.cpp
       src/boosting/cuda/cuda_bagging.cu
+      src/boosting/cuda/cuda_row_mult.cu
+      src/boosting/cuda/cuda_dart.cu
       src/boosting/cuda/cuda_score_updater.cu
+      src/boosting/cuda/cuda_feature_neutral.cu
+      src/boosting/cuda/cuda_ensemble_aggregate.cu
       src/boosting/cuda/cuda_predictor.cpp
       src/boosting/cuda/cuda_predictor.cu
       src/boosting/cuda/cuda_predictor_leaf.cu
+      src/boosting/cuda/cuda_predictor_pgbm.cu
+      src/boosting/cuda/cuda_ibug.cu
+      src/boosting/cuda/cuda_ebm.cu
       src/boosting/cuda/cuda_predictor_contrib_float.cu
       src/boosting/cuda/cuda_predictor_contrib_double.cu
       src/boosting/cuda/cuda_predictor_raw_float.cu
       src/boosting/cuda/cuda_predictor_raw_double.cu
+      src/boosting/cuda/cuda_predictor_early_stop_float.cu
+      src/boosting/cuda/cuda_predictor_early_stop_float_cat.cu
+      src/boosting/cuda/cuda_predictor_early_stop_double.cu
+      src/boosting/cuda/cuda_predictor_early_stop_double_cat.cu
       src/boosting/cuda/cuda_predictor_vector_float.cu
       src/boosting/cuda/cuda_predictor_vector_float_cat.cu
       src/boosting/cuda/cuda_predictor_vector_double.cu
@@ -853,24 +889,52 @@ set(
       src/metric/cuda/cuda_pointwise_metric.cpp
       src/metric/cuda/cuda_regression_metric.cpp
       src/metric/cuda/cuda_multiclass_metric.cu
+      src/metric/cuda/cuda_multi_quantile_metric.cu
       src/metric/cuda/cuda_pointwise_metric.cu
+      src/metric/cuda/cuda_rank_metric.cu
+      src/metric/cuda/cuda_ranking_binary_metric.cu
+      src/metric/cuda/cuda_xentropy_metric.cu
+      src/metric/cuda/cuda_distributional_metric.cu
+      src/metric/cuda/cuda_rmse_with_uncertainty_metric.cu
+      src/metric/cuda/cuda_survival_metric.cu
+      src/metric/cuda/cuda_fairness_metric.cu
+      src/metric/cuda/cuda_era_metric.cu
       src/objective/cuda/cuda_binary_objective.cpp
+      src/objective/cuda/cuda_era_objective.cpp
+      src/objective/cuda/cuda_fairgbm_objective.cpp
       src/objective/cuda/cuda_multiclass_objective.cpp
+      src/objective/cuda/cuda_multi_quantile_objective.cpp
       src/objective/cuda/cuda_rank_objective.cpp
       src/objective/cuda/cuda_regression_objective.cpp
+      src/objective/cuda/cuda_distributional_objective.cpp
+      src/objective/cuda/cuda_rmse_with_uncertainty_objective.cpp
+      src/objective/cuda/cuda_survival_objective.cpp
       src/objective/cuda/cuda_binary_objective.cu
+      src/objective/cuda/cuda_era_objective.cu
+      src/objective/cuda/cuda_fairgbm_objective.cu
       src/objective/cuda/cuda_multiclass_objective.cu
       src/objective/cuda/cuda_multiclass_objective_registers.cu
       src/objective/cuda/cuda_multiclass_objective_lean_unweighted.cu
       src/objective/cuda/cuda_multiclass_objective_lean_weighted.cu
+      src/objective/cuda/cuda_multi_quantile_objective.cu
       src/objective/cuda/cuda_rank_objective.cu
       src/objective/cuda/cuda_regression_objective.cu
+      src/objective/cuda/cuda_distributional_objective.cu
+      src/objective/cuda/cuda_rmse_with_uncertainty_objective.cu
+      src/objective/cuda/cuda_survival_objective.cu
       src/treelearner/cuda/cuda_best_split_finder.cpp
       src/treelearner/cuda/cuda_data_partition.cpp
+      src/treelearner/cuda/cuda_ensemble_trainer.cpp
+      src/treelearner/cuda/cuda_ensemble_trainer.cu
       src/treelearner/cuda/cuda_forest_trainer.cpp
       src/treelearner/cuda/cuda_multiclass_trainer.cpp
       src/treelearner/cuda/cuda_histogram_constructor.cpp
       src/treelearner/cuda/cuda_leaf_splits.cpp
+      src/treelearner/cuda/cuda_oblivious_tree.cu
+      src/treelearner/cuda/cuda_sparse_oblique.cu
+      src/treelearner/cuda/cuda_era_tree.cu
+      src/treelearner/cuda/cuda_piecewise_linear_tree.cu
+      src/treelearner/cuda/cuda_pgbm_leaf_var.cu
       src/treelearner/cuda/cuda_single_gpu_tree_learner.cpp
       src/treelearner/cuda/cuda_best_split_finder_vector.cu
       src/treelearner/cuda/cuda_best_split_finder_warp_fp64.cu
@@ -884,6 +948,7 @@ set(
       src/treelearner/cuda/cuda_best_split_finder_level_reg.cu
       src/treelearner/cuda/cuda_best_split_finder_level_nonquant.cu
       src/treelearner/cuda/cuda_data_partition.cu
+      src/treelearner/cuda/cuda_honest_tree.cu
       src/treelearner/cuda/cuda_gradient_discretizer.cu
       src/treelearner/cuda/cuda_histogram_constructor.cu
       src/treelearner/cuda/cuda_histogram_constructor_pair_joint.cu
@@ -900,8 +965,18 @@ set(
       src/treelearner/cuda/cuda_leaf_splits.cu
       src/treelearner/cuda/cuda_linear_gram_ozaki2.cu
       src/treelearner/cuda/cuda_single_gpu_tree_learner.cu
+      src/treelearner/cuda/cuda_tomek_links.cu
+      src/io/cuda/cuda_cat_ctr_transform.cu
+      src/io/cuda/cuda_cat_ctr_fit.cu
+      src/io/cuda/cuda_feature_pool_transform.cu
+      src/io/cuda/cuda_neural_tabular.cu
+      src/isolation/cuda/cuda_isolation_forest.cu
+      src/causal/cuda/cuda_causal_forest.cu
+      src/survival/cuda/cuda_survival_forest.cu
+      src/catset/cuda/cuda_catset_forest.cu
       src/io/cuda/cuda_column_data.cu
       src/io/cuda/cuda_dense_binner.cu
+      src/io/cuda/cuda_oblique_transform.cu
       src/io/cuda/cuda_tree.cu
       src/io/cuda/cuda_column_data.cpp
       src/io/cuda/cuda_dense_binner.cpp
@@ -910,7 +985,9 @@ set(
       src/io/cuda/cuda_tree.cpp
       src/cuda/cuda_utils.cpp
       src/cuda/cuda_driver_shim.cpp
+      src/cuda/cuda_device_probe.cu
       src/cuda/cuda_algorithms.cu
+      src/compressor/fil_cuda.cu
 )
 
 if(USE_NCCL)
@@ -945,11 +1022,13 @@ if(USE_CUDA)
     CONCAT _flc_cuda_mid_re
     "^src/("
     "(treelearner/cuda/(cuda_selective_r3|cuda_device_levels|cuda_single_gpu_tree_learner"
-    "|cuda_gradient_discretizer|cuda_linear_gram_ozaki2)"
-    "|objective/cuda/cuda_regression_objective"
-    "|io/cuda/(cuda_tree|cuda_dense_binner)"
+    "|cuda_gradient_discretizer|cuda_linear_gram_ozaki2|cuda_sparse_oblique"
+    "|cuda_piecewise_linear_tree|cuda_oblivious_tree|cuda_ensemble_trainer)"
+    "|objective/cuda/(cuda_regression_objective|cuda_survival_objective)"
+    "|metric/cuda/cuda_survival_metric"
+    "|io/cuda/(cuda_tree|cuda_dense_binner|cuda_cat_ctr_fit)"
     "|cuda/cuda_algorithms)\\.cu"
-    "|treelearner/cuda/cuda_single_gpu_tree_learner\\.cpp"
+    "|treelearner/cuda/(cuda_single_gpu_tree_learner|cuda_ensemble_trainer)\\.cpp"
     ")$"
   )
   set(_flc_cuda_heavy_cu "")
@@ -974,8 +1053,22 @@ set(
   API_SOURCES
     src/c_api_dataset.cpp
     src/c_api_predict.cpp
+    src/c_api_cat_ctr.cpp
+    src/c_api_feature_pool.cpp
+    src/c_api_isolation.cpp
+    src/c_api_causal.cpp
+    src/c_api_survival_forest.cpp
+    src/c_api_catset.cpp
+    src/c_api_conformal.cpp
+    src/c_api_ibug.cpp
+    src/c_api_ebm.cpp
+    src/c_api_fpga.cpp
     src/c_api_oblique.cpp
     src/c_api.cpp
+    src/c_api_ensemble.cpp
+    src/c_api_ensemble_select.cpp
+    src/c_api_compressor.cpp
+    src/compressor/auto_compressor.cpp
 )
 # Only build the R part of the library if building for
 # use with the R-package
@@ -1127,7 +1220,7 @@ if(USE_CUDA)
   )
   if(_falcata_arch_kinds_known)
     set_property(
-      SOURCE src/cuda/cuda_algorithms.cu
+      SOURCE src/cuda/cuda_device_probe.cu
       APPEND PROPERTY COMPILE_DEFINITIONS
         "FALCATA_CUDA_SASS_ARCHS=${FALCATA_CUDA_SASS_ARCH_LIST}"
         "FALCATA_CUDA_PTX_ARCHS=${FALCATA_CUDA_PTX_ARCH_LIST}"
@@ -1280,20 +1373,24 @@ if(BUILD_CPP_TEST)
       tests/cpp_tests/test_colwise_iterators.cpp
       tests/cpp_tests/test_common.cpp
       tests/cpp_tests/test_csc_row_iterator.cpp
+      tests/cpp_tests/test_csr_csc_bounds_and_empty.cpp
       tests/cpp_tests/test_dataset_constructor_init.cpp
       tests/cpp_tests/test_dataset_subset.cpp
+      tests/cpp_tests/test_ensemble_aggregate.cpp
       tests/cpp_tests/test_dense_bin.cpp
       tests/cpp_tests/test_device_check_once.cpp
       tests/cpp_tests/test_discretizer_zero_scale.cpp
       tests/cpp_tests/test_empty_binary_ranking_metrics.cpp
       tests/cpp_tests/test_empty_global_leaf.cpp
       tests/cpp_tests/test_extreme_int_params.cpp
+      tests/cpp_tests/test_strict_params.cpp
       tests/cpp_tests/test_falb_unaligned_view.cpp
       tests/cpp_tests/test_falb_writer_alignment.cpp
       tests/cpp_tests/test_fast_model_serialization.cpp
       tests/cpp_tests/test_find_groups.cpp
       tests/cpp_tests/test_flat_forest.cpp
       tests/cpp_tests/test_flat_forest_f32.cpp
+      tests/cpp_tests/test_fpga_export.cpp
       tests/cpp_tests/test_histogram_pool_move.cpp
       tests/cpp_tests/test_host_quantization.cpp
       tests/cpp_tests/test_if_else_linear_tree.cpp
@@ -1321,13 +1418,27 @@ if(BUILD_CPP_TEST)
       tests/cpp_tests/test_nccl_row_split.cpp
       tests/cpp_tests/test_ndcg_reinitialization.cpp
       tests/cpp_tests/test_nonquant_hist_cost.cpp
+      tests/cpp_tests/test_cv_folds.cpp
+      tests/cpp_tests/test_train_harness.cpp
+      tests/cpp_tests/test_colmajor_direct.cpp
+      tests/cpp_tests/test_cuda_device_tree.cpp
       tests/cpp_tests/test_oblique_transform.cpp
+      tests/cpp_tests/test_embedded_oblique_booster.cpp
+      tests/cpp_tests/test_ensemble_imbalance.cpp
+      tests/cpp_tests/test_composite_boosting.cpp
+      tests/cpp_tests/test_security_deserialization.cpp
+      tests/cpp_tests/test_ensemble_selector.cpp
+      tests/cpp_tests/test_cat_ctr_pool.cpp
+      tests/cpp_tests/test_cuda_feature_pool_transform.cpp
+      tests/cpp_tests/test_vector_df_and_ensemble_cpu.cpp
       tests/cpp_tests/test_partition_leaf_predictions.cpp
       tests/cpp_tests/test_predict_batch_leaf_index.cpp
       tests/cpp_tests/test_predict_colmajor_arrow_batch.cpp
       tests/cpp_tests/test_predict_fast_csr_cols.cpp
       tests/cpp_tests/test_predict_mat_fast.cpp
+      tests/cpp_tests/test_predict_auto_route.cpp
       tests/cpp_tests/test_predictor_threads.cpp
+      tests/cpp_tests/test_quadrature_treeshap.cpp
       tests/cpp_tests/test_quantized_index.cpp
       tests/cpp_tests/test_random.cpp
       tests/cpp_tests/test_owned_model_dump.cpp
@@ -1341,6 +1452,14 @@ if(BUILD_CPP_TEST)
       tests/cpp_tests/test_swig_string_array.cpp
       tests/cpp_tests/test_tcp_socket.cpp
       tests/cpp_tests/test_text_reader.cpp
+      tests/cpp_tests/test_conformal.cpp
+      tests/cpp_tests/test_ibug.cpp
+      tests/cpp_tests/test_ebm.cpp
+      tests/cpp_tests/test_survival_forest.cpp
+      tests/cpp_tests/test_catset_forest.cpp
+      tests/cpp_tests/test_cuda_oblivious_cegb.cpp
+      tests/cpp_tests/test_model_export.cpp
+      tests/cpp_tests/test_distributional_math.cpp
       tests/cpp_tests/test_threshold_dictionary_bounds.cpp
       tests/cpp_tests/test_trees_to_dataframe.cpp
       tests/cpp_tests/test_update_many_iters.cpp
@@ -1381,7 +1500,11 @@ if(BUILD_CPP_TEST)
         tests/cpp_tests/test_cuda_metadata_kernel.cu
         tests/cpp_tests/test_cuda_copy_subrow.cpp
         tests/cpp_tests/test_cuda_device_level_budget.cpp
+        tests/cpp_tests/test_cuda_ensemble_slot_budget.cpp
+        tests/cpp_tests/test_cuda_ensemble_multigpu.cpp
         tests/cpp_tests/test_cuda_gradient_discretizer.cpp
+        tests/cpp_tests/test_cuda_nccl_foundations.cpp
+        tests/cpp_tests/test_cuda_metrics_all.cpp
         tests/cpp_tests/test_cuda_selective_r3.cpp
         tests/cpp_tests/test_cuda_lambdarank_cpu_parity.cpp
         tests/cpp_tests/test_cuda_multiclass_convert.cpp
@@ -1398,14 +1521,32 @@ if(BUILD_CPP_TEST)
         tests/cpp_tests/test_cuda_random_advance.cpp
         tests/cpp_tests/test_cuda_rank_xendcg_query_bounds.cpp
         tests/cpp_tests/test_cuda_rank_xendcg_parity.cu
+        tests/cpp_tests/test_cuda_query_softmax_yetirank.cpp
         tests/cpp_tests/test_cuda_binary_init_score.cpp
         tests/cpp_tests/test_cuda_row_data_partitions.cpp
         tests/cpp_tests/test_cuda_compact_fill_from_cols.cpp
         tests/cpp_tests/test_cuda_interleave_grad_hess.cpp
         tests/cpp_tests/test_cuda_split_packed_read8_cost.cpp
         tests/cpp_tests/test_cuda_bagging_parity.cpp
+        tests/cpp_tests/test_cuda_ensemble_aggregate.cpp
         tests/cpp_tests/test_cuda_linear_gram_ozaki2.cu
+        tests/cpp_tests/test_cuda_cat_ctr_transform.cpp
+        tests/cpp_tests/test_cuda_oblique_transform.cpp
         tests/cpp_tests/test_cuda_pack_radix32.cu
+        tests/cpp_tests/test_cuda_pred_early_stop.cpp
+        tests/cpp_tests/test_cuda_vector_leaf_sketchboost.cpp
+        tests/cpp_tests/test_cuda_era_splitting.cpp
+        tests/cpp_tests/test_cuda_nesterov.cpp
+        tests/cpp_tests/test_cuda_fairgbm.cpp
+        tests/cpp_tests/test_cuda_pgbm.cpp
+        tests/cpp_tests/test_cuda_distributional.cpp
+        tests/cpp_tests/test_cuda_ibug.cpp
+        tests/cpp_tests/test_cuda_ebm.cpp
+        tests/cpp_tests/test_cuda_survival_forest.cpp
+        tests/cpp_tests/test_cuda_oblique_adaptive_mhld.cpp
+        tests/cpp_tests/test_cuda_catset_forest.cpp
+        tests/cpp_tests/test_cuda_era_objectives.cpp
+        tests/cpp_tests/test_cuda_piecewise_linear_tree.cpp
     )
     set_target_properties(
       testfalcata

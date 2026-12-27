@@ -9,6 +9,7 @@
 #include <Falcata/dataset.h>
 #include <Falcata/meta.h>
 
+#include <algorithm>
 #include <cstdint>
 #include <string>
 #include <map>
@@ -33,14 +34,24 @@ namespace ModelImport {
 struct TreeBuilder;
 }  // namespace ModelImport
 
+namespace ModelExport {
+// Native zero-dependency model exporters (Treelite JSON, ONNX, PMML).
+struct Exporter;
+}  // namespace ModelExport
+
 // The CUDA predictor packs the tree arrays into its device layout; a friend
 // for the same reason as FALB::TreeIO: read-only access to the raw arrays
 // without widening the public interface.
 struct TreeDevicePacker;
 struct TreeFlatPacker;
 
+namespace Compressor {
+struct TreeAccess;
+}  // namespace Compressor
+
 #define kCategoricalMask (1)
 #define kDefaultLeftMask (2)
+#define kObliqueMask (16)
 
 /*! \brief Summary flags emitted by Tree/GBDT columnar dataframe export. */
 constexpr uint32_t kTreeDataFrameFlagHasSplit = 1u << 0;
@@ -70,6 +81,8 @@ struct TreeDataFrameBuffers {
   double* value = nullptr;
   double* weight = nullptr;
   int64_t* count = nullptr;
+  int32_t leaf_value_dim = 1;
+  double* vector_leaf_values = nullptr;
 };
 
 /*!
@@ -146,8 +159,52 @@ class Tree {
                        const uint32_t* threshold, int num_threshold, double left_value, double right_value,
                        int left_cnt, int right_cnt, double left_weight, double right_weight, float gain, MissingType missing_type);
 
+  /*!
+  * \brief Performing a sparse oblique split on tree leaves:
+  *        sum_k weights[k] * (isnan(x[real_features[k]]) ? imputes[k] : x[real_features[k]]) <= threshold_double.
+  */
+  int SplitOblique(int leaf, int primary_inner_feature, int primary_real_feature,
+                   const std::vector<int>& real_features,
+                   const std::vector<double>& weights,
+                   const std::vector<double>& imputes,
+                   double threshold_double, double left_value, double right_value,
+                   int left_cnt, int right_cnt, double left_weight, double right_weight, float gain);
+
+  /*!
+  * \brief Bottom-up post-pruning (XGBoost-style min_split_loss) in Falcata's native split_gain units.
+  *        Collapses any internal node whose children are both leaves and whose split_gain_ < min_gain,
+  *        recursively exposing parents, and compacts surviving nodes/leaves into contiguous arrays.
+  * \param min_gain Threshold in split_gain_ units (<= 0.0 is a no-op).
+  * \param old_to_new_leaf Optional output mapping each original leaf index [0, L_orig) to its surviving
+  *        compacted leaf index [0, L_new).
+  * \return Number of internal splits pruned (0 if unchanged).
+  */
+  int PostPrune(double min_gain, std::vector<int>* old_to_new_leaf = nullptr);
+
   /*! \brief Get the output of one leaf */
   inline double LeafOutput(int leaf) const { return leaf_value_[leaf]; }
+
+  /*! \brief Whether this tree stores PGBM per-leaf variance estimates. */
+  inline bool has_leaf_var() const { return static_cast<int>(leaf_var_.size()) >= num_leaves_ && !leaf_var_.empty(); }
+
+  /*! \brief Get PGBM per-leaf variance vector (empty if not populated). */
+  inline const std::vector<double>& leaf_var() const { return leaf_var_; }
+
+  /*! \brief Get PGBM variance estimate for one leaf (0.0 if unset). */
+  inline double LeafVar(int leaf) const {
+    return (leaf >= 0 && static_cast<size_t>(leaf) < leaf_var_.size()) ? leaf_var_[static_cast<size_t>(leaf)] : 0.0;
+  }
+
+  /*! \brief Set PGBM per-leaf variance vector (empty clears variance metadata). */
+  inline void SetLeafVar(std::vector<double> vars) {
+    if (!vars.empty()) {
+      CHECK_EQ(static_cast<int>(vars.size()), num_leaves_);
+    }
+    leaf_var_ = std::move(vars);
+  }
+
+  /*! \brief Clear PGBM per-leaf variance metadata. */
+  inline void ClearLeafVar() { leaf_var_.clear(); }
 
   /*! \brief Get one target from a vector leaf. */
   inline double LeafOutput(int leaf, int target) const {
@@ -216,6 +273,17 @@ class Tree {
                             data_size_t num_data, double* score) const;
 
   /*!
+  * \brief Route binned training rows through this tree and write their leaf indices.
+  * \param data The dataset
+  * \param used_data_indices Row indices to route (must be non-null)
+  * \param num_data Number of rows in used_data_indices
+  * \param out_leaf_indices Output array of length num_data (out_leaf_indices[i] = leaf of used_data_indices[i])
+  */
+  void GetLeafIndices(const Dataset* data,
+                      const data_size_t* used_data_indices,
+                      data_size_t num_data, int* out_leaf_indices) const;
+
+  /*!
   * \brief Get upper bound leaf value of this tree model
   */
   double GetUpperBoundValue() const;
@@ -242,11 +310,39 @@ class Tree {
   inline int PredictLeafIndexByMap(const std::unordered_map<int, double>& feature_values) const;
 
   inline void PredictContrib(const double* feature_values, int num_features, double* output);
+  inline void PredictContribClassic(const double* feature_values, int num_features, double* output);
   inline void PredictContribByMap(const std::unordered_map<int, double>& feature_values,
                                   int num_features, std::unordered_map<int, double>* output);
+  inline void PredictInteractions(const double* feature_values, int num_features, double* output);
 
   /*! \brief Get Number of leaves*/
   inline int num_leaves() const { return num_leaves_; }
+
+  /*! \brief Get Number of categorical split nodes*/
+  inline int num_cat() const { return num_cat_; }
+
+  /*! \brief Get Number of sparse oblique split nodes*/
+  inline int num_oblique() const { return num_oblique_; }
+
+  inline bool IsObliqueSplit(int node_idx) const {
+    return GetDecisionType(decision_type_[node_idx], kObliqueMask);
+  }
+
+  /*! \brief Rebuild per-node oblique index map from decision_type_ after loading/mutation. */
+  void RebuildObliqueNodeMap();
+
+  /*!
+  * \brief Return true iff this tree is a complete oblivious (symmetric) binary tree of depth D >= 1
+  *        (exactly 2^D leaves all at depth D, and every internal node at depth d shares the identical
+  *        split feature, decision type, and numerical threshold / categorical bitset).
+  * \param out_depth Optional output receiving D.
+  * \param out_level_nodes Optional output receiving length-D representative internal node index per depth.
+  * \param out_bit_to_leaf Optional output receiving length-2^D map from bit-path index
+  *        (updated as idx = (idx << 1) | go_right across d = 0..D-1) to Tree leaf index.
+  */
+  bool IsOblivious(int* out_depth = nullptr,
+                   std::vector<int>* out_level_nodes = nullptr,
+                   std::vector<int>* out_bit_to_leaf = nullptr) const;
 
   /*!
   * \brief The split nodes a row passes on its way to a leaf, on average: the training rows through each split node over
@@ -288,6 +384,14 @@ class Tree {
     return decision_type_[node_idx];
   }
 
+  inline int cat_boundaries_inner(int cat_idx) const {
+    return cat_boundaries_inner_[cat_idx];
+  }
+
+  inline uint32_t cat_threshold_inner(int idx) const {
+    return cat_threshold_inner_[idx];
+  }
+
   /*! \brief Get the number of data points that fall at or below this node*/
   inline int data_count(int node) const { return node >= 0 ? internal_count_[node] : leaf_count_[~node]; }
 
@@ -322,6 +426,13 @@ class Tree {
         leaf_coeff_[num_leaves_ - 1][j] = MaybeRoundToZero(leaf_coeff_[num_leaves_ - 1][j] * rate);
       }
     }
+    if (!leaf_var_.empty()) {
+      const double rate2 = rate * rate;
+      const int n_var = std::min<int>(num_leaves_, static_cast<int>(leaf_var_.size()));
+      for (int i = 0; i < n_var; ++i) {
+        leaf_var_[static_cast<size_t>(i)] *= rate2;
+      }
+    }
     shrinkage_ *= rate;
     InvalidateShapCache();
   }
@@ -354,6 +465,28 @@ class Tree {
     InvalidateShapCache();
   }
 
+  virtual inline void AddBiasVec(const std::vector<double>& biases) {
+    CHECK_EQ(static_cast<int>(biases.size()), leaf_value_dim_);
+    if (leaf_value_dim_ > 1) {
+      for (int l = 0; l < num_leaves_; ++l) {
+        for (int t = 0; t < leaf_value_dim_; ++t) {
+          const size_t idx = static_cast<size_t>(l) * static_cast<size_t>(leaf_value_dim_) + static_cast<size_t>(t);
+          leaf_values_vec_[idx] = MaybeRoundToZero(leaf_values_vec_[idx] + biases[static_cast<size_t>(t)]);
+        }
+        leaf_value_[l] = leaf_values_vec_[static_cast<size_t>(l) * static_cast<size_t>(leaf_value_dim_)];
+      }
+      const double b0 = biases[0];
+      for (int i = 0; i < num_leaves_ - 1; ++i) {
+        internal_value_[i] = MaybeRoundToZero(internal_value_[i] + b0);
+      }
+    } else if (!biases.empty()) {
+      AddBias(biases[0]);
+      return;
+    }
+    shrinkage_ = 1.0f;
+    InvalidateShapCache();
+  }
+
   virtual inline void AsConstantTree(double val, int count = 0) {
     num_leaves_ = 1;
     shrinkage_ = 1.0f;
@@ -367,6 +500,67 @@ class Tree {
       leaf_const_[0] = val;
     }
     leaf_count_[0] = count;
+    if (!leaf_var_.empty()) {
+      leaf_var_.assign(1, 0.0);
+    }
+    InvalidateShapCache();
+  }
+
+  virtual inline void AsConstantTreeVec(const std::vector<double>& vals, int count = 0) {
+    CHECK_EQ(static_cast<int>(vals.size()), leaf_value_dim_);
+    num_leaves_ = 1;
+    shrinkage_ = 1.0f;
+    leaf_value_[0] = vals.empty() ? 0.0 : vals[0];
+    if (leaf_value_dim_ > 1) {
+      for (int target = 0; target < leaf_value_dim_; ++target) {
+        leaf_values_vec_[target] = vals[static_cast<size_t>(target)];
+      }
+    }
+    if (is_linear_) {
+      leaf_const_[0] = leaf_value_[0];
+    }
+    leaf_count_[0] = count;
+    if (!leaf_var_.empty()) {
+      leaf_var_.assign(1, 0.0);
+    }
+    InvalidateShapCache();
+  }
+
+  /*! \brief Recompute internal_value_ bottom-up as the count-weighted average of target-0 child values.
+   *  Used after GPU full-output vector-leaf refit so internal node values reflect target-0 refitted
+   *  leaf outputs rather than plane-0 sketched split-scoring projections. */
+  inline void RecomputeInternalValuesFromLeaves() {
+    const int num_internal = num_leaves_ - 1;
+    if (num_internal <= 0 || static_cast<int>(internal_value_.size()) < num_internal ||
+        static_cast<int>(leaf_value_.size()) < num_leaves_) {
+      return;
+    }
+    // Nodes are created in parent-before-child topological order, so reverse iteration visits
+    // every child before its parent.
+    std::vector<double> node_weight(static_cast<size_t>(num_internal), 0.0);
+    for (int node = num_internal - 1; node >= 0; --node) {
+      const auto child_val_weight = [&](int child, double* val, double* w) {
+        if (child < 0) {
+          const int leaf = ~child;
+          *val = (leaf < num_leaves_) ? leaf_value_[static_cast<size_t>(leaf)] : 0.0;
+          *w = (leaf < static_cast<int>(leaf_count_.size()) && leaf_count_[static_cast<size_t>(leaf)] > 0)
+                   ? static_cast<double>(leaf_count_[static_cast<size_t>(leaf)])
+                   : 1.0;
+        } else if (child < num_internal) {
+          *val = internal_value_[static_cast<size_t>(child)];
+          *w = node_weight[static_cast<size_t>(child)];
+        } else {
+          *val = 0.0;
+          *w = 0.0;
+        }
+      };
+      double lv = 0.0, lw = 0.0, rv = 0.0, rw = 0.0;
+      child_val_weight(left_child_[static_cast<size_t>(node)], &lv, &lw);
+      child_val_weight(right_child_[static_cast<size_t>(node)], &rv, &rw);
+      const double tw = lw + rw;
+      internal_value_[static_cast<size_t>(node)] = (tw > 0.0) ? ((lv * lw + rv * rw) / tw) : 0.0;
+      node_weight[static_cast<size_t>(node)] = tw;
+    }
     InvalidateShapCache();
   }
 
@@ -518,8 +712,10 @@ class Tree {
 
   friend struct FALB::TreeIO;
   friend struct ModelImport::TreeBuilder;
+  friend struct ModelExport::Exporter;
   friend struct TreeDevicePacker;
   friend struct TreeFlatPacker;
+  friend struct Compressor::TreeAccess;
 
  protected:
   std::string NumericalDecisionIfElse(int node) const;
@@ -591,6 +787,37 @@ class Tree {
     return right_child_[node];
   }
 
+  inline int ObliqueDecision(const double* feature_values, int node) const {
+    const int ob_idx = oblique_node_idx_[node];
+    const int start = oblique_boundaries_[ob_idx];
+    const int end = oblique_boundaries_[ob_idx + 1];
+    double acc = 0.0;
+    for (int k = start; k < end; ++k) {
+      double v = feature_values[oblique_features_[k]];
+      if (std::isnan(v)) {
+        v = oblique_imputes_[k];
+      }
+      acc += oblique_weights_[k] * v;
+    }
+    return (acc <= threshold_[node]) ? left_child_[node] : right_child_[node];
+  }
+
+  inline int ObliqueDecisionByMap(const std::unordered_map<int, double>& feature_values, int node) const {
+    const int ob_idx = oblique_node_idx_[node];
+    const int start = oblique_boundaries_[ob_idx];
+    const int end = oblique_boundaries_[ob_idx + 1];
+    double acc = 0.0;
+    for (int k = start; k < end; ++k) {
+      const auto it = feature_values.find(oblique_features_[k]);
+      double v = (it != feature_values.end()) ? it->second : 0.0;
+      if (std::isnan(v)) {
+        v = oblique_imputes_[k];
+      }
+      acc += oblique_weights_[k] * v;
+    }
+    return (acc <= threshold_[node]) ? left_child_[node] : right_child_[node];
+  }
+
   inline int Decision(double fval, int node) const {
     if (GetDecisionType(decision_type_[node], kCategoricalMask)) {
       return CategoricalDecision(fval, node);
@@ -645,6 +872,12 @@ class Tree {
     PathElement() {}
     PathElement(int i, double z, double o, double w) : feature_index(i), zero_fraction(z), one_fraction(o), pweight(w) {}
   };
+
+  /*! \brief Quadrature-TreeSHAP (Gauss-Legendre, arXiv:2605.04497) for O(L*n) SHAP values and O(L*D*n) interactions */
+  void TreeSHAPQuadrature(const double* feature_values, double* phi) const;
+  void TreeSHAPQuadratureByMap(const std::unordered_map<int, double>& feature_values,
+                               std::unordered_map<int, double>* phi) const;
+  void TreeSHAPInteractionsQuadrature(const double* feature_values, int num_features, double* interactions) const;
 
   /*! \brief Polynomial time algorithm for SHAP values (arXiv:1706.06060)*/
   void TreeSHAP(const double *feature_values, double *phi,
@@ -703,6 +936,12 @@ class Tree {
   std::vector<uint32_t> cat_threshold_inner_;
   std::vector<int> cat_boundaries_;
   std::vector<uint32_t> cat_threshold_;
+  int num_oblique_ = 0;
+  std::vector<int> oblique_boundaries_;
+  std::vector<int> oblique_features_;
+  std::vector<double> oblique_weights_;
+  std::vector<double> oblique_imputes_;
+  std::vector<int> oblique_node_idx_;
   /*! \brief Store the information for categorical feature handle and missing value handle. */
   std::vector<int8_t> decision_type_;
   /*! \brief A non-leaf node's split gain */
@@ -718,6 +957,8 @@ class Tree {
   std::vector<double> leaf_values_vec_;
   /*! \brief weight of leaves */
   std::vector<double> leaf_weight_;
+  /*! \brief Optional PGBM per-leaf variance estimates (scaled by tree shrinkage^2; empty when disabled). */
+  std::vector<double> leaf_var_;
   /*! \brief DataCount of leaves */
   std::vector<int> leaf_count_;
   /*! \brief Output of non-leaf nodes */
@@ -764,6 +1005,13 @@ class Tree {
     }
   }
 
+  template <int NQuad, bool HasCat, bool Interactions>
+  void TreeSHAPQuadDenseImpl(const double* feature_values, int num_features, double* out) const;
+
+  template <int NQuad, bool HasCat>
+  void TreeSHAPQuadByMapImpl(const std::unordered_map<int, double>& feature_values,
+                             std::unordered_map<int, double>* phi) const;
+
   template <bool HasCat>
   void TreeSHAPImpl(const double* feature_values, double* phi,
                     int node, int unique_depth,
@@ -804,7 +1052,6 @@ class Tree {
 inline void Tree::Split(int leaf, int feature, int real_feature,
                         double left_value, double right_value, int left_cnt, int right_cnt,
                         double left_weight, double right_weight, float gain) {
-  CHECK_EQ(leaf_value_dim_, 1);
   int new_node_idx = num_leaves_ - 1;
   // update parent info
   int parent = leaf_parent_[leaf];
@@ -944,6 +1191,20 @@ inline int Tree::PredictLeafIndexByMap(const std::unordered_map<int, double>& fe
 }
 
 inline void Tree::PredictContrib(const double* feature_values, int num_features, double* output) {
+  if (num_oblique_ > 0) {
+    Log::Fatal("Predicting SHAP feature contributions is not implemented for oblique trees.");
+  }
+  output[num_features] += ExpectedValue();
+  if (num_leaves_ > 1) {
+    CHECK_GE(max_depth_, 0);
+    TreeSHAPQuadrature(feature_values, output);
+  }
+}
+
+inline void Tree::PredictContribClassic(const double* feature_values, int num_features, double* output) {
+  if (num_oblique_ > 0) {
+    Log::Fatal("Predicting SHAP feature contributions is not implemented for oblique trees.");
+  }
   output[num_features] += ExpectedValue();
   // Run the recursion with stack scratch for typical depths (<=30) or bounded TLS scratch for deep trees
   if (num_leaves_ > 1) {
@@ -956,13 +1217,30 @@ inline void Tree::PredictContrib(const double* feature_values, int num_features,
 
 inline void Tree::PredictContribByMap(const std::unordered_map<int, double>& feature_values,
                                       int num_features, std::unordered_map<int, double>* output) {
+  if (num_oblique_ > 0) {
+    Log::Fatal("Predicting SHAP feature contributions is not implemented for oblique trees.");
+  }
   (*output)[num_features] += ExpectedValue();
-  // Run the recursion with stack scratch for typical depths (<=30) or bounded TLS scratch for deep trees
   if (num_leaves_ > 1) {
     CHECK_GE(max_depth_, 0);
-    WithShapPathScratch(max_depth_, [&](PathElement* scratch) {
-      TreeSHAPByMap(feature_values, output, 0, 0, scratch, 1, 1, -1);
-    });
+    TreeSHAPQuadratureByMap(feature_values, output);
+  }
+}
+
+inline void Tree::PredictInteractions(const double* feature_values, int num_features, double* output) {
+  if (num_oblique_ > 0) {
+    Log::Fatal("Predicting SHAP interaction values is not implemented for oblique trees.");
+  }
+  CHECK_GE(num_features, 0);
+  const size_t stride = static_cast<size_t>(num_features) + 1u;
+  output[static_cast<size_t>(num_features) * stride + static_cast<size_t>(num_features)] += ExpectedValue();
+  if (num_leaves_ > 1) {
+    CHECK_GE(max_depth_, 0);
+    for (int i = 0; i < num_leaves_ - 1; ++i) {
+      CHECK_GE(split_feature_[i], 0);
+      CHECK_LT(split_feature_[i], num_features);
+    }
+    TreeSHAPInteractionsQuadrature(feature_values, num_features, output);
   }
 }
 
@@ -984,7 +1262,15 @@ inline void Tree::RecomputeLeafDepths(int node, int depth) {
 
 inline int Tree::GetLeaf(const double* feature_values) const {
   int node = 0;
-  if (num_cat_ > 0) {
+  if (num_oblique_ > 0) {
+    while (node >= 0) {
+      if (GetDecisionType(decision_type_[node], kObliqueMask)) {
+        node = ObliqueDecision(feature_values, node);
+      } else {
+        node = Decision(feature_values[split_feature_[node]], node);
+      }
+    }
+  } else if (num_cat_ > 0) {
     while (node >= 0) {
       node = Decision(feature_values[split_feature_[node]], node);
     }
@@ -998,7 +1284,16 @@ inline int Tree::GetLeaf(const double* feature_values) const {
 
 inline int Tree::GetLeafByMap(const std::unordered_map<int, double>& feature_values) const {
   int node = 0;
-  if (num_cat_ > 0) {
+  if (num_oblique_ > 0) {
+    while (node >= 0) {
+      if (GetDecisionType(decision_type_[node], kObliqueMask)) {
+        node = ObliqueDecisionByMap(feature_values, node);
+      } else {
+        const auto it = feature_values.find(split_feature_[node]);
+        node = Decision(it != feature_values.end() ? it->second : 0.0, node);
+      }
+    }
+  } else if (num_cat_ > 0) {
     while (node >= 0) {
       const auto it = feature_values.find(split_feature_[node]);
       node = Decision(it != feature_values.end() ? it->second : 0.0, node);

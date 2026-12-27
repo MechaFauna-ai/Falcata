@@ -1343,7 +1343,7 @@ void CUDAHistogramConstructor::LaunchCompactFill(
     FlushTreeStartMetaBatch();  // cuda_plan key tree_meta_batch: the fill reads the batched metadata
     LaunchFillCompactCodecKernel(
       stream, layout.codec,
-      colmajor_direct_ ? colmajor_bin_.RawDataReadOnly() : RowMajorBin<uint8_t>(),
+      colmajor_direct_ ? StoreBin() : RowMajorBin<uint8_t>(),
       dst,
       cuda_col_src_nib_base_.RawData(),
       cuda_col_src_stride_nib_.RawData(),
@@ -1492,7 +1492,7 @@ void CUDAHistogramConstructor::LaunchCompactFill(
         // aligned 32-bit source words: the column-major store (column c at nibble c * colmajor_pad_) with every
         // column a multiple of 4 bytes long, so no word straddles a column end or the store's end
         bool word_prefetch = FalcataPlan::Get().root_hist_prefetch && colmajor_pad_ > 0 && colmajor_pad_ % 8 == 0 &&
-                             reinterpret_cast<uintptr_t>(colmajor_bin_.RawDataReadOnly()) % 4 == 0;
+                             reinterpret_cast<uintptr_t>(StoreBin()) % 4 == 0;
         for (int i = 0; word_prefetch && i < total_byte_slots; ++i) {
           word_prefetch = bs_src_nib0_h[i] % colmajor_pad_ == 0 &&
                           (bs_src_nib1_h[i] == ~static_cast<size_t>(0) || bs_src_nib1_h[i] % colmajor_pad_ == 0);
@@ -1506,7 +1506,7 @@ void CUDAHistogramConstructor::LaunchCompactFill(
         // high column) | has-high << 5. The nibble view is then pending (EnsureNibbleView at its readers), so only
         // where the split reads do not take it (the column-major store serves them) and no prefill swaps the live
         // buffer
-        const uint8_t* fill_src = colmajor_pad_ > 0 ? colmajor_bin_.RawDataReadOnly() : RowMajorBin<uint8_t>();
+        const uint8_t* fill_src = colmajor_pad_ > 0 ? StoreBin() : RowMajorBin<uint8_t>();
         const DeviceLaunchLimits device_limits = CurrentDeviceLaunchLimits();
         bool code5 = code5_allowed_ && FalcataPlan::Get().pair_code5 && FalcataPlan::Get().pair_hist &&
                      FalcataPlan::Get().pair_hist_rows && FalcataPlan::Get().colmajor_split &&
@@ -1640,7 +1640,7 @@ void CUDAHistogramConstructor::LaunchCompactFill(
             stream,
             // the same source as the plain tiled fill below: the column-major store (colmajor_direct's compact
             // regime, or colmajor_fill's copy), else the row-major matrix through the one accessor
-            colmajor_pad_ > 0 ? colmajor_bin_.RawDataReadOnly() : RowMajorBin<uint8_t>(),
+            colmajor_pad_ > 0 ? StoreBin() : RowMajorBin<uint8_t>(),
             dst,
             cuda_bs_src_nib0_.RawData(),
             cuda_bs_src_nib1_.RawData(),
@@ -1696,7 +1696,7 @@ void CUDAHistogramConstructor::LaunchCompactFill(
     FlushTreeStartMetaBatch();  // cuda_plan key tree_meta_batch
     LaunchFillCompactData4BitKernel(
       stream,
-      colmajor_pad_ > 0 ? colmajor_bin_.RawDataReadOnly() : RowMajorBin<uint8_t>(),
+      colmajor_pad_ > 0 ? StoreBin() : RowMajorBin<uint8_t>(),
       dst,
       cuda_bs_src_nib0_.RawData(),
       cuda_bs_src_nib1_.RawData(),
@@ -2119,7 +2119,7 @@ void CUDAHistogramConstructor::PrefillNextCompactView(
     next_host.fill_tiled = tiled;
     next_host.fill_byte_slots = total_byte_slots;
     next_host.fill_partitions = num_partitions;
-    fill_src_4bit = colmajor_pad_ > 0 ? colmajor_bin_.RawDataReadOnly() : RowMajorBin<uint8_t>();
+    fill_src_4bit = colmajor_pad_ > 0 ? StoreBin() : RowMajorBin<uint8_t>();
 
     // Check pair_code5 / pair_code_wide / pair_code_radix eligibility for prefilled code view
     // (kept aligned with live LaunchCompactFill's fused_root_hist + pair_code5 gate).
@@ -2193,7 +2193,7 @@ void CUDAHistogramConstructor::PrefillNextCompactView(
         }
         if (code5) {
           word_prefetch = plan.root_hist_prefetch && colmajor_pad_ > 0 && colmajor_pad_ % 8 == 0 &&
-                          reinterpret_cast<uintptr_t>(colmajor_bin_.RawDataReadOnly()) % 4 == 0;
+                          reinterpret_cast<uintptr_t>(StoreBin()) % 4 == 0;
           for (int i = 0; word_prefetch && i < total_byte_slots; ++i) {
             word_prefetch = bs_src_nib0_h[i] % colmajor_pad_ == 0 &&
                             (bs_src_nib1_h[i] == ~static_cast<size_t>(0) || bs_src_nib1_h[i] % colmajor_pad_ == 0);
@@ -2376,7 +2376,7 @@ void CUDAHistogramConstructor::PrefillNextCompactView(
     prefill_meta_pending_ = true;
     LaunchFillCompactCodecKernel(
       prefetch_stream_, layout.codec,
-      colmajor_direct_ ? colmajor_bin_.RawDataReadOnly() : RowMajorBin<uint8_t>(),
+      colmajor_direct_ ? StoreBin() : RowMajorBin<uint8_t>(),
       compact_data_uint8_t_alt_.RawData(),
       prefill_col_src_nib_base_.RawData(),
       prefill_col_src_stride_nib_.RawData(),
@@ -2733,7 +2733,7 @@ void CUDAHistogramConstructor::Init(const Dataset* train_data, TrainingShareStat
 // INVARIANT (quantized training): both regimes feed every kernel the same bin values for the same sampled columns,
 // and the quantized histograms are integer sums (order-invariant), so a tree trains to the same bytes in either
 // regime. Switching regimes between trees -- a feature_fraction change does -- is therefore legal at any tree and
-// never changes the model (tests/python_package_test/test_colmajor_direct.py
+// never changes the model (tests/cpp_tests/test_colmajor_direct.cpp
 // checks it). Float histograms are not order-invariant: non-quantized training takes the mask regime only where every
 // tree samples every column (the same kernels either way), see ViewMaskWanted.
 // The tree learner chooses (ChooseViewRegime: FalcataPlan::view_mode / view_mask_ff / view_pair_rule, the memory
@@ -2824,6 +2824,10 @@ size_t CUDAHistogramConstructor::HeldViewBytes() const {
 void CUDAHistogramConstructor::ChooseViewRegime(const size_t reserve_bytes, const bool one_byte_split_view,
                                                 const bool trees_read_full_matrix, const char* why) {
   if (!colmajor_direct_) {
+    return;
+  }
+  if (view_source_ != nullptr) {
+    AdoptSourceViews(why);
     return;
   }
   const bool initial = colmajor_bin_.Size() == 0 && full_view_.Size() == 0;
@@ -3029,11 +3033,41 @@ void CUDAHistogramConstructor::FillFullViewFromColumns() {
   }
 }
 
+void CUDAHistogramConstructor::AdoptSourceViews(const char* why) {
+  CHECK(view_source_->colmajor_direct_);
+  InvalidateCompactPrefill();
+  // cuda_plan key pair_code5: a pending nibble view refers to the store in force before
+  code5_valid_ = false;
+  nibble_pending_ = false;
+  colmajor_bin_.Clear();
+  full_view_.Clear();
+  view_mask_ = view_source_->view_mask_;
+  colmajor_pad_ = view_source_->colmajor_pad_;
+  compact_fits_ = view_source_->compact_fits_;
+  if (view_mask_) {
+    // no tree builds a compact view in this regime (EnterMaskRegime)
+    compact_data_uint8_t_.Clear();
+    compact_data_uint8_t_alt_.Clear();
+  }
+  LogDirectView("colmajor_direct: the %s regime of the learner this one shares the views of (%s): its %s read in "
+                "place", view_mask_ ? "mask" : "compact", why, view_mask_ ? "full view" : "column-major store");
+}
+
+void CUDAHistogramConstructor::FollowSourceViews() {
+  if (BorrowsViews() &&
+      (view_mask_ != view_source_->view_mask_ || colmajor_pad_ != view_source_->colmajor_pad_)) {
+    AdoptSourceViews("the shared views changed");
+  }
+}
+
 const uint8_t* CUDAHistogramConstructor::EnsureFullView(const char* reason) {
   if (!colmajor_direct_) {
     return RowMajorBin<uint8_t>();
   }
   full_view_used_ = true;
+  if (BorrowsViews() && view_mask_) {
+    return RowMajorBin<uint8_t>();  // the source's, resident in the mask regime
+  }
   if (full_view_.Size() == 0) {
     if (colmajor_pad_ > 0) {
       FillFullViewFromStore();
@@ -3565,9 +3599,24 @@ void CUDAHistogramConstructor::DecideNonquantHistograms() {
   // histograms. Vector leaves keep their fp64 histogram planes.
   const bool fp32_layout = FalcataFP32HistRequested() && num_hist_planes_ == 1 && !gpu_use_dp_ &&
     !cuda_row_data_->is_sparse() && cuda_row_data_->NumLargeBinPartition() == 0 && !has_categorical_feature_;
+  // On pre-Ampere GPUs (sm < 80, e.g. Turing T4 sm_75), shared-memory float atomicAdd is slower than
+  // 64-bit integer shared atomics (nq_fixed_t) even at full occupancy; pass cc_major into FalcataPlan's
+  // cost model so sm_80+ keeps the fp32 penalty while pre-Ampere uses the unpenalized threshold.
+  int cc_major = 0;
+  int device = gpu_device_id_;
+  if (device < 0) {
+    if (cudaGetDevice(&device) != cudaSuccess) {
+      cudaGetLastError();
+      device = 0;
+    }
+  }
+  if (cudaDeviceGetAttribute(&cc_major, cudaDevAttrComputeCapabilityMajor, device) != cudaSuccess) {
+    cudaGetLastError();
+    cc_major = 0;
+  }
   const double rho = FalcataPlan::NonquantHistRho(num_data_, num_features_, num_total_bin_, num_leaves_, max_depth_);
-  const double cost = FalcataPlan::NonquantOrderedCost(rho, num_total_bin_, fp32_layout);
-  const double threshold = FalcataPlan::NonquantOrderedMaxCost(fp32_layout);
+  const double cost = FalcataPlan::NonquantOrderedCost(rho, num_total_bin_, fp32_layout, cc_major);
+  const double threshold = FalcataPlan::NonquantOrderedMaxCost(fp32_layout, cc_major);
   const char* why = "float-atomic kernels (nonquant_hist_cost:off)";
   if (plan.nonquant_deterministic) {
     nonquant_ordered_ = true;
@@ -3594,10 +3643,11 @@ void CUDAHistogramConstructor::DecideNonquantHistograms() {
     }
   }
   hist_fp32_ = fp32_layout && !nonquant_ordered_;
+  const bool fp32_cost_model = FalcataPlan::NonquantOrderedUseFp32CostModel(fp32_layout, cc_major);
   Log::Info("non-quantized histograms: %s; rho %.6g (rows %d, features %d, bins %d, leaves %d, max_depth %d), "
             "cost %.6g, threshold %.6g (%s layout)", why, rho, num_data_, num_features_, num_total_bin_, num_leaves_,
             max_depth_, cost, threshold,
-            fp32_layout ? "fp32" : "fp64");
+            fp32_layout ? (fp32_cost_model ? "fp32" : "fp32/pre-sm80") : "fp64");
 }
 
 void CUDAHistogramConstructor::ResetConfig(const Config* config) {
@@ -3696,11 +3746,13 @@ std::unique_ptr<CUDACountHistCodes> BuildCountHistCodes(const score_t* gradients
       *why = "gradient not finite";
       return nullptr;
     }
-    if (g == 0.0f) {
-      g = 0.0f;
-    }
     uint32_t bits;
     std::memcpy(&bits, &g, sizeof(bits));
+    if (bits == 0x80000000u) {
+      // Canonicalize -0.0f to +0.0f so both map to the same distinct-value slot.
+      bits = 0u;
+      g = 0.0f;
+    }
     uint32_t h = (bits * 2654435761u) >> 23;  // 9 bits
     while (slot_index[h] >= 0 && slot_key[h] != bits) {
       h = (h + 1) & (kSlots - 1);

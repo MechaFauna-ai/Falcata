@@ -225,12 +225,12 @@ void FeatureHistogram::FindBestThresholdCategoricalInner(double sum_gradient,
   }
   if (USE_SMOOTHING) {
     gain_shift = GetLeafGainGivenOutput<USE_L1>(
-        sum_gradient, sum_hessian, lambda_l1, config->lambda_l2, parent_output);
+        sum_gradient, sum_hessian, lambda_l1, meta_->effective_l2(), parent_output);
   } else {
     // Need special case for no smoothing to preserve existing behaviour. If no smoothing, the parent output is calculated
     // with the larger categorical l2, whereas min_split_gain uses the original l2.
     gain_shift = GetLeafGain<USE_L1, USE_MAX_OUTPUT, false>(sum_gradient, sum_hessian,
-        lambda_l1, config->lambda_l2, max_delta_step, 0,
+        lambda_l1, meta_->effective_l2(), max_delta_step, 0,
         num_data, 0);
   }
 
@@ -240,7 +240,7 @@ void FeatureHistogram::FindBestThresholdCategoricalInner(double sum_gradient,
   const int bin_end = meta_->num_bin - offset;
   int used_bin = -1;
 
-  double l2 = config->lambda_l2;
+  double l2 = meta_->effective_l2();
   const bool use_onehot = meta_->num_bin <= config->max_cat_to_onehot;
   const bool use_random_search = !use_onehot && config->cat_random_search > 0;
   int best_threshold = -1;

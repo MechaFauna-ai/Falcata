@@ -28,6 +28,8 @@ class CUDAPointwiseMetricInterface: public CUDAMetricInterface<HOST_METRIC> {
 
   void Init(const Metadata& metadata, data_size_t num_data) override;
 
+  static constexpr bool kUseParam2 = false;
+
  protected:
   void LaunchEvalKernel(const double* score_convert, double* sum_loss, double* sum_weight) const;
 
@@ -36,6 +38,8 @@ class CUDAPointwiseMetricInterface: public CUDAMetricInterface<HOST_METRIC> {
   void LaunchEvalKernelFusedExp(const double* raw_score, double* sum_loss, double* sum_weight) const;
 
   virtual double GetParamFromConfig() const { return 0.0; }
+
+  virtual double GetParam2FromConfig() const { return -1.0; }
 
   mutable CUDAVector<double> score_convert_buffer_;
   CUDAVector<double> reduce_block_buffer_;

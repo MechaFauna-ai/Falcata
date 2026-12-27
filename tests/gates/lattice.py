@@ -474,37 +474,22 @@ def build_cells():
             equal_to=f"{profile}/fixedpoint-deep",
         )
 
-    # --- wide features: the GLOBAL-MEMORY split finder ---------------------- #
-    # Once a feature's histogram exceeds one block
-    # (NUM_THREADS_PER_BLOCK_BEST_SPLIT_FINDER == 256 bins) CUDA switches to a
-    # separate kernel family that stages histograms in global memory and scans
-    # them GRID-STRIDE -- several bin positions per thread instead of one.
-    # Every other cell here caps at max_bin=255 and therefore never launches
-    # it, which is how two whole defect clusters survived: the numeric scan
-    # kept the LAST qualifying bin rather than the best one and broke exact
-    # gain ties on threadIdx_x, and the NaN head scored the missing-mass
-    # position CPU never considers (plus a reduce shape, an epsilon sign and a
-    # missing-count rounding that all disagreed with CPU's forward scan).
+    # --- wide features: numerical histograms of more than 256 bins ----------- #
+    # The cells above cap at max_bin=255. Past one block of bins
+    # (NUM_THREADS_PER_BLOCK_BEST_SPLIT_FINDER == 256) a numerical feature is
+    # scanned in chunks by the block finder or whole by the per-thread scan;
+    # a categorical feature that wide sends the dataset, numerical features
+    # included, to the global-memory finder.
     # max_bin=511 is the smallest round budget past the boundary; deep trees
-    # are what expose it, because the divergence needs the small leaves where
-    # plateau gains and exact ties appear.
+    # are what expose a divergence, in the small leaves where plateau gains and
+    # exact ties appear.
     #
-    # These cells fingerprint despite being non-quant: quantized gradients are
-    # REFUSED on this path (the discretized finder has no global-memory
-    # variant), and the tree learner also disables the whole hybrid family and
-    # the fp32 histogram layout there, so a wide shape always runs the classic
-    # loop over the deterministic per-leaf constructs -- bit-stable, no
-    # device_tree:off needed.
+    # These cells fingerprint despite being non-quant: with the deterministic
+    # histograms (_pin_nonquant_deterministic) they repeat bit for bit.
     #
-    # Three cells because the wide kernel has three distinct entries and one
-    # shape covers only one of them (task counts confirmed against the tasks
-    # the finder builds): `dense` is numeric-only (20 wide tasks, no NaN
-    # tasks) and pins the running-maximum scan; `missing` adds the reverse
-    # na_as_missing scan (20 of its 40 tasks) whose gate had gone dead;
-    # `missing-mfb0-wide` is the only one that reaches the FORWARD
-    # na_as_missing head (20 forward-head + 20 reverse tasks), where the
-    # reduce shape, the epsilon sign and the missing-count rounding had to
-    # match CPU bit for bit.
+    # Three cells, one per scan shape: `dense` is numeric-only without NaN,
+    # `missing` adds the reverse na_as_missing scan, and `missing-mfb0-wide`
+    # also reaches the forward na_as_missing head.
     cell(
         "dense/nonquant-widebin",
         "dense",
@@ -887,16 +872,16 @@ def build_cells():
 
     # --- construction's host buffers ------------------------------------------ #
     # pin_bins, construct_staging_pool and construct_h2d_overlap only decide how construction from host arrays
-    # allocates and copies; each must build the base cell's Dataset and so train its model. The lattice's 6,400
-    # training rows are far below pin_bins:auto's bound, where the bins are page-locked as before: pin_bins:never
-    # makes them pageable (and the per-column copies read pageable memory). The cells run 30 to a worker process, so
+    # allocates and copies; each must build the base cell's Dataset and so train its model. Every lattice profile
+    # has >= 4 feature groups, where pin_bins:auto uses pageable host bins: pin_bins:always forces page-locked
+    # per-group bins so both allocation paths are exercised. The cells run 30 to a worker process, so
     # pooled staging blocks are reused across cells of other shapes. gpu_construct:off on the 4-bit profiles fills
     # the calloc'd odd-nibble buffer on the host (dense's flip above covers 8-bit bins). Profiles: dense (float64,
     # 8-bit bins), int8wide (the int8 LUT kernel, 4-bit), sampled (float64, 4-bit, a compact view).
     construct_off = "auto,pin_bins:always,construct_staging_pool:off,construct_h2d_overlap:off"
     for profile in ["dense", "int8wide", "sampled"]:
         for name, plan in [
-            ("pin_bins_never", "auto,pin_bins:never"),
+            ("pin_bins_always", "auto,pin_bins:always"),
             ("construct_staging_pool", "auto,construct_staging_pool:off"),
             ("construct_h2d_overlap", "auto,construct_h2d_overlap:off"),
             ("construct_buffers", construct_off),
@@ -1356,7 +1341,7 @@ def build_cells():
     # paths; each must keep every md5 below unless it is marked as a model change (CEGB: level-wise on the device, a
     # documented change; re-baseline with --update route/r18-cegb). Not here: multi-GPU (rows 10-11, the vast.ai
     # 2-GPU check), low shared memory (row 16, not reproducible on this GPU), the empty task list (row 23: the learner
-    # never sees one; test_cuda_device_tree.py pins the booster's one-leaf tree), debug hooks and routing keys (rows
+    # never sees one; tests/cpp_tests/test_cuda_device_tree.cpp pins the booster's one-leaf tree), debug hooks and routing keys (rows
     # 25-26, deleted). Bagging by query (r27c) needs a ranking profile; the lattice has none.
     route_ic = {"interaction_constraints": [[0, 1, 2, 3, 4], [5, 6, 7, 8, 9], list(range(10, 20))]}
     # monotone constraints are refused with quantized gradients on CUDA (Fatal): non-quantized, the classic loop
@@ -1404,12 +1389,11 @@ def build_cells():
         ("r13b-smooth", "dense", {"path_smooth": 5.0}, 25, {}),
         ("r13c-extra", "dense", {"extra_trees": True}, 25, {}),
         ("r13d-catrand", "categorical", {"cat_random_search": 4}, 25, {}),
-        # sparse row data: quantized sparse-mc trains on the dense row-wise bin (dense_rowdata) and takes the complete
-        # device tree; non-quantized it keeps the sparse (CSR) row data, which the batched level construct refuses
+        # sparse row data: quantized sparse-mc trains on the dense row-wise bin (dense_rowdata); non-quantized it keeps
+        # the CSR row data and uses the sparse batched fixed-point construct on the complete device tree
         ("r14a-sparse", "sparse-mc", {"num_leaves": 31, "max_depth": 5, "quant_mode": "none"}, 25, {}),
-        # r14b and r15: a feature of more than 256 bins takes the global-memory finder (row 15). r14b's 16-bit rows
-        # have no compact view (ScanCompactLayout builds one for 8-bit rows only), so no shape reaches a 16-bit
-        # compact read or a large-bin partition without that finder (P6; r14b was r14b-compact16 before, same md5)
+        # r14b and r15: non-quantized numerical features of more than 256 bins on the complete device tree. r14b's
+        # 16-bit rows have no compact view (ScanCompactLayout builds one for 8-bit rows only)
         ("r14b-gt256-nonquant", "dense", {"max_bin": 511, "feature_fraction": 0.5, "quant_mode": "none"}, 25, {}),
         ("r15-widebin", "missing-mfb0-wide", {"quant_mode": "none", "max_bin": 511}, 25, {}),
         ("r17-monotone", "dense", route_mono, 25, {}),
@@ -1463,16 +1447,20 @@ def build_cells():
     ]:
         cell(f"route/{cid}", profile, params, rounds=rounds, **extra)
 
-    # nonquant_host_fixed: the host-launched non-quantized levels (selective, one-sync past the device tree's bound)
+    # nonquant_host_fixed: the host-launched non-quantized levels (selective, or one-sync with device_tree:off)
     # construct in fixed point; off, the double-slot deterministic construct, which must train the same model
-    for cid, params in [
-        ("r05-nq-selective", {"quant_mode": "none", "num_leaves": 31, "max_depth": -1}),
-        ("r04b-nq-onesync", {"quant_mode": "none", "num_leaves": 4095, "max_depth": 12, "min_data_in_leaf": 1}),
+    for cid, params, off_plan in [
+        ("r05-nq-selective", {"quant_mode": "none", "num_leaves": 31, "max_depth": -1}, "auto,nonquant_host_fixed:off"),
+        (
+            "r04b-nq-onesync",
+            {"quant_mode": "none", "num_leaves": 4095, "max_depth": 12, "min_data_in_leaf": 1},
+            "auto,device_tree:off,nonquant_host_fixed:off",
+        ),
     ]:
         cell(
             f"dense/flip-nonquant_host_fixed-{cid}",
             "dense",
-            {**params, "cuda_plan": "auto,nonquant_host_fixed:off"},
+            {**params, "cuda_plan": off_plan},
             rounds=25 if cid == "r05-nq-selective" else 5,
             equal_to=f"route/{cid}",
         )
@@ -1726,10 +1714,10 @@ def build_profile(name):
         base["max_bin"] = 5
     elif name == "missing-mfb0-wide":
         # NaN features, MORE than 256 histogram bins, and a most-frequent bin
-        # of 0 -- the only shape that reaches the global-memory finder's
-        # FORWARD na_as_missing head (na_as_missing && mfb_offset == 1), where
-        # slot 0 is a missing pseudo-bin synthesised from the leaf totals
-        # minus every real bin. Non-negative values are what buy mfb 0: the
+        # of 0 -- the shape that reaches the split finder's FORWARD
+        # na_as_missing head (na_as_missing && mfb_offset == 1), where slot 0
+        # is a missing pseudo-bin synthesised from the leaf totals minus every
+        # real bin. Non-negative values are what buy mfb 0: the
         # binner keeps an arg-max bin only above the 0.7 sparse rate and
         # otherwise falls back to ValueToBin(0), which is bin 0 here.
         # `missing` at the same width only reaches the reverse NaN scan (its

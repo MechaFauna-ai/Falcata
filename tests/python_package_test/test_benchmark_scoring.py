@@ -185,7 +185,7 @@ def test_saturated_probability_model_still_fails_sanity_with_a_correct_raw_curve
     fake_lightgbm.raw = np.array([40.0, 41.0, 42.0, 43.0])
     record = run_fake_cell()
     assert record["status"] == "insane"
-    assert record["metrics"] == {"auc": 0.5, "sane": False}
+    assert record["metrics"] == {"auc": 0.5, "pr_auc": 0.5, "tpr_at_5fpr": 0.0, "sane": False}
     assert record["curve_auc_raw"] == 0.75
     assert bench.curve_metric_ok("binary", record["curve"], record["metrics"], record["curve_auc_raw"])
 

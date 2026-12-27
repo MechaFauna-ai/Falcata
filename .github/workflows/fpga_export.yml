@@ -1,0 +1,95 @@
+name: FPGA Export Verification
+
+on:
+  pull_request:
+    paths:
+      - 'src/fpga/**'
+      - 'src/c_api_fpga.cpp'
+      - 'include/Falcata/c_api.h'
+      - 'python-package/falcata/fpga.py'
+      - 'tests/python_package_test/test_fpga_export.py'
+      - '.github/workflows/fpga_export.yml'
+  push:
+    branches:
+      - master
+    paths:
+      - 'src/fpga/**'
+      - 'src/c_api_fpga.cpp'
+      - 'python-package/falcata/fpga.py'
+      - 'tests/python_package_test/test_fpga_export.py'
+  schedule:
+    # Nightly open-source synthesis check (04:30 UTC)
+    - cron: '30 4 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verilator-matrix:
+    name: Verilator & Icarus Bit-Exact Matrix
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd  # v6.0.2
+        with:
+          persist-credentials: false
+
+      - name: Install build & simulation dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            cmake ninja-build ccache verilator iverilog python3-venv python3-pip
+
+      - name: Build lib_falcata
+        run: |
+          cmake -S . -B build -GNinja -DUSE_CUDA=OFF -DBUILD_CLI=OFF -DCMAKE_BUILD_TYPE=Release
+          cmake --build build --target _falcata -j$(nproc)
+          mkdir -p python-package/falcata/lib
+          cp lib_falcata.so python-package/falcata/lib/lib_falcata.so
+
+      - name: Run FPGA export test matrix (C++ ref + Verilator + Icarus)
+        run: |
+          python3 -m venv .venv
+          .venv/bin/pip install --quiet numpy pytest
+          PYTHONPATH=python-package .venv/bin/pytest -v \
+            tests/python_package_test/test_fpga_export.py -k "not yosys"
+
+  nightly-open-synthesis:
+    name: Nightly Yosys + nextpnr Open Synthesis
+    runs-on: ubuntu-24.04
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd  # v6.0.2
+        with:
+          persist-credentials: false
+
+      - name: Install build dependencies & oss-cad-suite
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends cmake ninja-build python3-venv curl
+          API_URL="https://api.github.com/repos/YosysHQ/oss-cad-suite-build/releases/latest"
+          TAG=$(curl -fsSL "$API_URL" | python3 -c "import sys,json; print(json.load(sys.stdin)['tag_name'])")
+          COMPACT=$(echo "$TAG" | tr -d '-')
+          BASE_URL="https://github.com/YosysHQ/oss-cad-suite-build/releases/download"
+          curl -fsSL -o oss-cad-suite.tgz \
+            "${BASE_URL}/${TAG}/oss-cad-suite-linux-x64-${COMPACT}.tgz"
+          tar -xzf oss-cad-suite.tgz -C /tmp
+          echo "/tmp/oss-cad-suite/bin" >> "$GITHUB_PATH"
+
+      - name: Build lib_falcata
+        run: |
+          cmake -S . -B build -GNinja -DUSE_CUDA=OFF -DBUILD_CLI=OFF -DCMAKE_BUILD_TYPE=Release
+          cmake --build build --target _falcata -j$(nproc)
+          mkdir -p python-package/falcata/lib
+          cp lib_falcata.so python-package/falcata/lib/lib_falcata.so
+
+      - name: Run Yosys Xilinx-7 & open-source nextpnr P&R smoke
+        run: |
+          python3 -m venv .venv
+          .venv/bin/pip install --quiet numpy pytest
+          PYTHONPATH=python-package .venv/bin/pytest -v \
+            tests/python_package_test/test_fpga_export.py -k "yosys or open_pnr"

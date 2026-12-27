@@ -16,15 +16,14 @@ The shapes cover one-hot and many-vs-many splits, a high-cardinality feature who
 1 MiB presize, multiclass, DART, bagging and a random forest grown on concurrent forest slots (one learner, so one
 arena, per slot and host thread) and solo (one-tree groups).
 
-Every shape is trained quantized (stochastic) and non-quantized. Quantized, every depth-limited shape grows on the
-complete device tree: its select lists each level's categorical splits, one
-kernel per level builds their bitsets, the apply reads them there and the tree records the level with one kernel at
-offsets summed on the device, into record buffers presized for the tree's worst case; the record is read back once
-per tree. The host level loop (cuda_plan key device_tree:off, also the forest slots' flow) records each level with
-CUDATree::SplitLevel, growing its buffers when a level's worst case passes their capacity; every shape is also
-trained there and must give the same model text and predictions. Non-quantized, the trees grow on the one-sync host
-level loop (reason `categorical`), which records by level with SplitLevel too; they ask for the deterministic
-histograms (cuda_plan key nonquant_deterministic), since every comparison here is bit for bit. max_cat_32 and max_cat_64 have a categorical
+Every shape is trained quantized (stochastic) and non-quantized. Both quantized and non-quantized depth-limited shapes
+grow on the complete device tree: its select lists each level's categorical splits, one kernel per level builds their
+bitsets, the apply reads them there and the tree records the level with one kernel at offsets summed on the device,
+into record buffers presized for the tree's worst case; the record is read back once per tree. The host level loop
+(cuda_plan key device_tree:off, also the forest slots' flow) records each level with CUDATree::SplitLevel, growing its
+buffers when a level's worst case passes their capacity; every shape is also trained there and must give the same model
+text and predictions. Non-quantized shapes ask for the deterministic histograms (cuda_plan key nonquant_deterministic),
+since every comparison here is bit for bit. max_cat_32 and max_cat_64 have a categorical
 feature whose largest value is a multiple of 32 (its bitset needs max_cat_value / 32 + 1 words; with values 0..64 a
 bitset sized one word short failed training with an invalid-argument CUDA copy). FALCATA_DEBUG=diag reports per tree
 what the level record did; the test checks that the device tree grew the tree and the fast path ran: one tree-end
@@ -249,17 +248,13 @@ def test_cuda_categorical_record(shape, quant):
     assert all(levels > 0 and splits > 0 for levels, splits, _, _ in lines)
     if shape == "rf_forest_slots":
         assert routes == [("forest_slots", "forest_slots")], routes
-    elif quant == "none":
-        # the non-quantized one-sync host loop (its SplitLevel record grows past its capacity on high cardinality)
-        assert routes == [("categorical", "one_sync")], routes
-        if shape == "high_cardinality":
-            assert any(overflow > 0 for _, _, _, overflow in lines)
-            assert any(copies == 4 for _, _, copies, _ in lines)
-        else:
-            assert all(copies == 1 and overflow == 0 for _, _, copies, overflow in lines), lines
+    elif shape == "rf_solo" and quant == "none":
+        # NonquantDeviceTreeShape refuses forest_slot_ (even for a solo slot); one-sync host loop grows it
+        assert routes == [("forest_slots", "one_sync")], routes
+        assert all(copies == 1 and overflow == 0 for _, _, copies, overflow in lines), lines
         return
     else:
-        # quantized, every depth-limited shape grows on the complete device tree
+        # both quantized and non-quantized depth-limited shapes grow on the complete device tree
         assert routes == [("complete",)], routes
     # the device tree's record is presized for the whole tree: nothing grows inside it
     assert all(overflow == 0 for _, _, _, overflow in lines), lines
@@ -267,8 +262,10 @@ def test_cuda_categorical_record(shape, quant):
         # the stride-bound words pass the one-copy limit
         assert any(copies == 4 for _, _, copies, _ in lines)
         # the host level loop grows its buffers past their capacity while a tree records (exact-count readback)
-        host_lines, host_routes, _ = _diag_run({**params, "cuda_plan": "auto,device_tree:off"}, data_kw, 3)
-        assert host_routes == [("plan_off", "host_two_sync")], host_routes
+        host_plan = params.get("cuda_plan", "auto") + ",device_tree:off"
+        host_lines, host_routes, _ = _diag_run({**params, "cuda_plan": host_plan}, data_kw, 3)
+        expected_host_route = "one_sync" if quant == "none" else "host_two_sync"
+        assert host_routes == [("plan_off", expected_host_route)], host_routes
         assert any(overflow > 0 for _, _, _, overflow in host_lines)
         assert any(copies == 4 for _, _, copies, _ in host_lines)
     else:
@@ -282,17 +279,21 @@ def test_cuda_categorical_record(shape, quant):
 
 
 @_REQUIRES_CUDA
-def test_cuda_categorical_record_memory_fallback():
+@pytest.mark.parametrize("quant", ["stochastic", "none"])
+def test_cuda_categorical_record_memory_fallback(quant):
     """The device tree presizes the tree's categorical record for its worst case (every split categorical at the
     bitset stride: about 16 MB on the high-cardinality shape), as part of its fixed scratch. Under a device memory cap
     (FALCATA_DEBUG=vramfree=N MiB) in which that does not fit beside one pair's search scratch in half of the free
     memory, the tree takes the host level loop (reason scratch_too_large), and the model is the device tree's."""
     extra, data_kw, _ = SHAPES["high_cardinality"]
-    params = {**BASE, "quant_mode": "stochastic", **extra}
+    params = {**BASE, "quant_mode": quant, **extra}
+    if quant == "none":
+        params["cuda_plan"] = "auto,nonquant_deterministic:on"
     _, routes, md5 = _diag_run(params, data_kw, 3)
     assert routes == [("complete",)], routes
     _, capped_routes, capped_md5 = _diag_run(params, data_kw, 3, debug="diag,vramfree=16")
-    assert capped_routes == [("scratch_too_large", "host_two_sync")], capped_routes
+    expected_host_route = "one_sync" if quant == "none" else "host_two_sync"
+    assert capped_routes == [("scratch_too_large", expected_host_route)], capped_routes
     assert capped_md5 == md5
 
 

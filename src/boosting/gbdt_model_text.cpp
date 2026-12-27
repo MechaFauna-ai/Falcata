@@ -8,6 +8,7 @@
 #include <Falcata/objective_function.h>
 #include <Falcata/utils/array_args.h>
 #include <Falcata/utils/common.h>
+#include <Falcata/utils/openmp_wrapper.h>
 
 #include <algorithm>
 #include <cinttypes>
@@ -111,6 +112,7 @@ void GBDT::WriteModelJsonHeader(std::ostream* str_buf) const {
 }
 
 std::string GBDT::DumpModel(int start_iteration, int num_iteration, int feature_importance_type) const {
+  FlushLazyShrinkage();
   std::stringstream str_buf;
   Common::C_stringstream(str_buf);
 
@@ -204,6 +206,7 @@ std::string GBDT::DumpModel(int start_iteration, int num_iteration, int feature_
 }
 
 std::string GBDT::DumpSingleTree(int tree_index) const {
+  FlushLazyShrinkage();
   if (tree_index < 0 || static_cast<size_t>(tree_index) >= models_.size()) {
     Log::Fatal("Tree index %d is out of range (num_trees=%zu)", tree_index, models_.size());
   }
@@ -254,6 +257,7 @@ void GBDT::TreesToDataFrame(int start_iteration,
                             int64_t cat_threshold_buf_len,
                             const TreeDataFrameBuffers& bufs,
                             uint32_t* out_flags) const {
+  FlushLazyShrinkage();
   const auto model_range = ClampModelIterationRange(
       models_.size(), num_tree_per_iteration_, start_iteration, num_iteration);
   const int start_model = model_range.first;
@@ -333,6 +337,12 @@ void GBDT::TreesToDataFrame(int start_iteration,
     CHECK_NOTNULL(bufs.cat_threshold_offsets);
     CHECK_NOTNULL(bufs.cat_threshold_buf);
   }
+  if (bufs.leaf_value_dim < 1) {
+    Log::Fatal("TreesToDataFrame: leaf_value_dim (%d) must be >= 1", bufs.leaf_value_dim);
+  }
+  if (bufs.leaf_value_dim > 1) {
+    CHECK_NOTNULL(bufs.vector_leaf_values);
+  }
 
   std::vector<uint32_t> tree_flags(static_cast<size_t>(num_trees), 0);
   OMP_INIT_EX();
@@ -385,6 +395,19 @@ void GBDT::GetSplitThresholds(int start_iteration,
 }
 
 std::string GBDT::ModelToIfElse(int num_iteration) const {
+  FlushLazyShrinkage();
+  if (cat_ctr_pool_ != nullptr) {
+    Log::Fatal("if-else model export does not support embedded CatCTR pools. "
+               "Use native Falcata prediction instead.");
+  }
+  if (feature_pool_ != nullptr) {
+    Log::Fatal("if-else model export does not support embedded FeaturePools. "
+               "Use native Falcata prediction instead.");
+  }
+  if (oblique_pool_ != nullptr) {
+    Log::Fatal("if-else model export does not support embedded oblique pools. "
+               "Use native Falcata prediction instead.");
+  }
   if (leaf_value_dim_ > 1) {
     Log::Fatal(
         "if-else model export does not support vector leaves "
@@ -396,6 +419,10 @@ std::string GBDT::ModelToIfElse(int num_iteration) const {
   for (const auto& tree : models_) {
     if (tree->is_linear()) {
       Log::Fatal("if-else model export does not support linear trees (linear_tree=true). "
+                 "Use native Falcata prediction instead.");
+    }
+    if (tree->num_oblique() > 0) {
+      Log::Fatal("if-else model export does not support sparse oblique trees (split_axis=sparse_oblique). "
                  "Use native Falcata prediction instead.");
     }
   }
@@ -616,6 +643,14 @@ bool GBDT::SaveModelToIfElse(int num_iteration, const char* filename) const {
 }
 
 std::string GBDT::SaveModelToString(int start_iteration, int num_iteration, int feature_importance_type) const {
+  const int total_iters =
+      (num_tree_per_iteration_ > 0) ? static_cast<int>(models_.size()) / num_tree_per_iteration_ : 0;
+  if (nesterov_initialized_ && !nesterov_iter_betas_.empty() &&
+      start_iteration <= 0 && num_iteration > 0 && num_iteration < total_iters) {
+    auto prefix_clone = Clone(0, num_iteration);
+    return prefix_clone->SaveModelToString(0, -1, feature_importance_type);
+  }
+  FlushLazyShrinkage();
   auto append_joined_strings = [](const std::vector<std::string>& strs, std::string* out) {
     for (size_t i = 0; i < strs.size(); ++i) {
       if (i > 0) {
@@ -655,6 +690,36 @@ std::string GBDT::SaveModelToString(int start_iteration, int num_iteration, int 
     header.append("average_output\n");
   }
 
+  const auto model_range = ClampModelIterationRange(
+      models_.size(), num_tree_per_iteration_, start_iteration, num_iteration);
+  const int start_model = model_range.first;
+  const int num_used_model = model_range.second;
+  const int num_trees = std::max(0, num_used_model - start_model);
+
+  bool any_leaf_var = false;
+  for (const auto& t : models_) {
+    if (t != nullptr && t->has_leaf_var()) {
+      any_leaf_var = true;
+      break;
+    }
+  }
+  if (pgbm_init_var_ > 0.0 || any_leaf_var) {
+    std::stringstream pv_buf;
+    Common::C_stringstream(pv_buf);
+    const double save_iv = (start_model > 0 && start_model < num_used_model) ? 0.0 : pgbm_init_var_;
+    pv_buf << std::setprecision(std::numeric_limits<double>::max_digits10) << save_iv;
+    header.append("pgbm_init_var=");
+    header.append(pv_buf.str());
+    header.push_back('\n');
+
+    std::stringstream pc_buf;
+    Common::C_stringstream(pc_buf);
+    pc_buf << std::setprecision(std::numeric_limits<double>::max_digits10) << pgbm_tree_correlation_;
+    header.append("pgbm_tree_correlation=");
+    header.append(pc_buf.str());
+    header.push_back('\n');
+  }
+
   header.append("feature_names=");
   append_joined_strings(feature_names_, &header);
   header.push_back('\n');
@@ -668,12 +733,6 @@ std::string GBDT::SaveModelToString(int start_iteration, int num_iteration, int 
   header.append("feature_infos=");
   append_joined_strings(feature_infos_, &header);
   header.push_back('\n');
-
-  const auto model_range = ClampModelIterationRange(
-      models_.size(), num_tree_per_iteration_, start_iteration, num_iteration);
-  const int start_model = model_range.first;
-  const int num_used_model = model_range.second;
-  const int num_trees = std::max(0, num_used_model - start_model);
 
   // Pre-format the common shrinkage once on the main thread so worker threads
   // avoid per-tree std::stringstream + std::locale::classic() contention while
@@ -755,6 +814,15 @@ std::string GBDT::SaveModelToString(int start_iteration, int num_iteration, int 
     footer.append(parser_config_str_);
     footer.append("\nend of parser\n");
   }
+  if (cat_ctr_pool_ != nullptr) {
+    cat_ctr_pool_->AppendToModelString(&footer);
+  }
+  if (feature_pool_ != nullptr) {
+    feature_pool_->AppendToModelString(&footer);
+  }
+  if (oblique_pool_ != nullptr) {
+    oblique_pool_->AppendToModelString(&footer);
+  }
 
   size_t total_size = header.size() + footer.size();
   for (size_t sz : tree_sizes) {
@@ -796,14 +864,16 @@ int GBDT::CheckLeafValueDimensions(const std::vector<const Tree*>& models) const
   }
   if (models.empty()) {
     // no tree fixes the leaf dimension; a zero-tree model still predicts
-    // num_tree_per_iteration outputs into a num_class-wide buffer
+    // num_class outputs into a num_class-wide buffer. When num_tree_per_iteration==1
+    // and num_class>1 (an empty vector-leaf model), preserve leaf_value_dim=num_class
+    // so prediction initializes all num_class outputs per row.
     if (num_tree_per_iteration_ != num_class_ && num_tree_per_iteration_ != 1) {
       Log::Fatal(
           "Model metadata is inconsistent: num_tree_per_iteration=%d but "
           "num_class=%d",
           num_tree_per_iteration_, num_class_);
     }
-    return 1;
+    return (num_tree_per_iteration_ == 1 && num_class_ > 1) ? num_class_ : 1;
   }
   if (models.size() % static_cast<size_t>(num_tree_per_iteration_) != 0) {
     Log::Fatal(
@@ -837,12 +907,19 @@ int GBDT::CheckLeafValueDimensions(const std::vector<const Tree*>& models) const
           "requires num_tree_per_iteration=1 and num_class=%d, got %d and %d",
           leaf_value_dim, leaf_value_dim, num_tree_per_iteration_, num_class_);
     }
-    if (objective_function_ != nullptr &&
-        std::string(objective_function_->GetName()) != std::string("multi_regression")) {
-      Log::Fatal(
-          "Vector-leaf models require objective=multi_regression (or no stored "
-          "objective for raw-score-only models), got objective=%s",
-          objective_function_->GetName());
+    if (objective_function_ != nullptr) {
+      const std::string obj_name(objective_function_->GetName());
+      if (obj_name != std::string("multi_regression") &&
+          obj_name != std::string("multi_quantile") &&
+          obj_name != std::string("multiclass") &&
+          obj_name != std::string("multiclassova") &&
+          obj_name != std::string("multi_label") &&
+          obj_name != std::string("distributional")) {
+        Log::Fatal(
+            "Vector-leaf models require objective=multi_regression, multi_quantile, multiclass, "
+            "multiclassova, multi_label, or distributional (or no stored objective for raw-score-only models), got objective=%s",
+            objective_function_->GetName());
+      }
     }
   }
   return leaf_value_dim;
@@ -857,11 +934,22 @@ void GBDT::ValidateLeafValueDimensions() {
   }
   leaf_value_dim_ = CheckLeafValueDimensions(model_trees);
   vector_leaf_mode_ = leaf_value_dim_ > 1;
+  if (objective_function_ != nullptr && objective_function_->NumPredictOneRow() != num_class_) {
+    Log::Fatal("Model metadata is inconsistent: objective '%s' produces %d outputs per row, but num_class=%d",
+               objective_function_->GetName(), objective_function_->NumPredictOneRow(), num_class_);
+  }
 }
 
 bool GBDT::LoadModelFromString(const char* buffer, size_t len) {
   // use serialized string to restore this object
   models_.clear();
+  loaded_objective_.reset();
+  objective_function_ = nullptr;
+  cat_ctr_pool_.reset();
+  feature_pool_.reset();
+  oblique_pool_.reset();
+  pgbm_init_var_ = 0.0;
+  pgbm_tree_correlation_ = 0.03;
   InvalidateFlatForest();
   falb_without_diagnostics_ = false;
   // A serialized model is text and never contains a NUL byte. The line
@@ -1002,6 +1090,33 @@ bool GBDT::LoadModelFromString(const char* buffer, size_t len) {
     return false;
   }
 
+  auto parse_strict_double = [](const std::string& raw, const char* key) -> double {
+    const std::string trimmed = Common::Trim(raw);
+    if (trimmed.empty()) {
+      Log::Fatal("Model format error: empty %s", key);
+    }
+    char* end = nullptr;
+    const double val = std::strtod(trimmed.c_str(), &end);
+    if (end == trimmed.c_str() || *end != '\0' || !std::isfinite(val)) {
+      Log::Fatal("Model format error: invalid %s=%s", key, raw.c_str());
+    }
+    return val;
+  };
+  if (key_vals.count("pgbm_init_var")) {
+    const double loaded_iv = parse_strict_double(key_vals["pgbm_init_var"], "pgbm_init_var");
+    if (loaded_iv < 0.0) {
+      Log::Fatal("Model format error: invalid pgbm_init_var=%g", loaded_iv);
+    }
+    pgbm_init_var_ = loaded_iv;
+  }
+  if (key_vals.count("pgbm_tree_correlation")) {
+    const double loaded_corr = parse_strict_double(key_vals["pgbm_tree_correlation"], "pgbm_tree_correlation");
+    if (loaded_corr < -1.0 || loaded_corr > 0.5) {
+      Log::Fatal("Model format error: invalid pgbm_tree_correlation=%g", loaded_corr);
+    }
+    pgbm_tree_correlation_ = loaded_corr;
+  }
+
   if (key_vals.count("objective")) {
     auto str = key_vals["objective"];
     loaded_objective_.reset(ObjectiveFunction::CreateObjectiveFunction(ParseObjectiveAlias(str)));
@@ -1088,58 +1203,143 @@ bool GBDT::LoadModelFromString(const char* buffer, size_t len) {
     p += std::min(tree_boundaries[num_trees], last_tree_end);
   }
   ValidateLeafValueDimensions();
+  ResetLazyShrinkage();
   InvalidateFlatForest();
   num_iteration_for_pred_ = static_cast<int>(models_.size()) / num_tree_per_iteration_;
   num_init_iteration_ = num_iteration_for_pred_;
+  boost_from_average_bias_.clear();
+  shrink_factors_.clear();
   iter_ = 0;
-  bool is_inparameter = false, is_inparser = false;
-  std::stringstream ss;
-  Common::C_stringstream(ss);
+  enum FooterSection { kFooterNone, kFooterParameters, kFooterParser, kFooterOblique, kFooterCatCTR, kFooterFeaturePool };
+  FooterSection section = kFooterNone;
+  bool saw_oblique = false;
+  bool closed_oblique = false;
+  std::vector<std::string> oblique_lines;
+  bool saw_cat_ctr = false;
+  bool closed_cat_ctr = false;
+  std::vector<std::string> cat_ctr_lines;
+  bool saw_feature_pool = false;
+  bool closed_feature_pool = false;
+  std::vector<std::string> feature_pool_lines;
+  std::stringstream param_ss;
+  std::stringstream parser_ss;
+  Common::C_stringstream(param_ss);
+  Common::C_stringstream(parser_ss);
   while (p < end) {
     auto line_len = Common::GetLine(p);
     if (line_len > 0) {
       std::string cur_line(p, line_len);
-      if (cur_line == std::string("parameters:")) {
-        is_inparameter = true;
-      } else if (cur_line == std::string("end of parameters")) {
-        break;
-      } else if (is_inparameter) {
-        ss << cur_line << "\n";
-        if (Common::StartsWith(cur_line, "[linear_tree: ")) {
-          int is_linear = 0;
-          Common::Atoi(cur_line.substr(14, 1).c_str(), &is_linear);
-          linear_tree_ = static_cast<bool>(is_linear);
+      if (section == kFooterNone) {
+        if (cur_line == std::string("parameters:")) {
+          section = kFooterParameters;
+        } else if (cur_line == std::string("parser:")) {
+          section = kFooterParser;
+        } else if (cur_line == std::string("oblique_pool:")) {
+          if (saw_oblique) {
+            Log::Fatal("Model format error: duplicate oblique_pool section");
+          }
+          section = kFooterOblique;
+          saw_oblique = true;
+        } else if (cur_line == std::string("cat_ctr_pool:")) {
+          if (saw_cat_ctr) {
+            Log::Fatal("Model format error: duplicate cat_ctr_pool section");
+          }
+          section = kFooterCatCTR;
+          saw_cat_ctr = true;
+        } else if (cur_line == std::string("feature_pool:")) {
+          if (saw_feature_pool) {
+            Log::Fatal("Model format error: duplicate feature_pool section");
+          }
+          section = kFooterFeaturePool;
+          saw_feature_pool = true;
+        }
+      } else if (section == kFooterParameters) {
+        if (cur_line == std::string("end of parameters")) {
+          section = kFooterNone;
+        } else {
+          param_ss << cur_line << "\n";
+          if (Common::StartsWith(cur_line, "[linear_tree: ")) {
+            int is_linear = 0;
+            Common::Atoi(cur_line.substr(14, 1).c_str(), &is_linear);
+            linear_tree_ = static_cast<bool>(is_linear);
+          }
+        }
+      } else if (section == kFooterParser) {
+        if (cur_line == std::string("end of parser")) {
+          section = kFooterNone;
+        } else {
+          parser_ss << cur_line << "\n";
+        }
+      } else if (section == kFooterOblique) {
+        if (cur_line == std::string("end of oblique_pool")) {
+          section = kFooterNone;
+          closed_oblique = true;
+        } else {
+          oblique_lines.push_back(std::move(cur_line));
+        }
+      } else if (section == kFooterCatCTR) {
+        if (cur_line == std::string("end of cat_ctr_pool")) {
+          section = kFooterNone;
+          closed_cat_ctr = true;
+        } else {
+          cat_ctr_lines.push_back(std::move(cur_line));
+        }
+      } else if (section == kFooterFeaturePool) {
+        if (cur_line == std::string("end of feature_pool")) {
+          section = kFooterNone;
+          closed_feature_pool = true;
+        } else {
+          feature_pool_lines.push_back(std::move(cur_line));
         }
       }
     }
     p += line_len;
     p = Common::SkipNewLine(p);
   }
-  if (!ss.str().empty()) {
-    loaded_parameter_ = ss.str();
+  if (!param_ss.str().empty()) {
+    loaded_parameter_ = param_ss.str();
   }
-  ss.clear();
-  ss.str("");
-  while (p < end) {
-    auto line_len = Common::GetLine(p);
-    if (line_len > 0) {
-      std::string cur_line(p, line_len);
-      if (cur_line == std::string("parser:")) {
-        is_inparser = true;
-      } else if (cur_line == std::string("end of parser")) {
-        p += line_len;
-        p = Common::SkipNewLine(p);
+  parser_config_str_ = parser_ss.str();
+  if (saw_oblique) {
+    if (!closed_oblique) {
+      Log::Fatal("Model format error: unterminated oblique_pool section");
+    }
+    oblique_pool_ = EmbeddedObliquePool::ParseFromLines(oblique_lines, max_feature_idx_ + 1);
+  }
+  if (saw_feature_pool) {
+    if (!closed_feature_pool) {
+      Log::Fatal("Model format error: unterminated feature_pool section");
+    }
+    const int32_t expected_fp_out =
+        (oblique_pool_ != nullptr) ? oblique_pool_->num_raw_features : (max_feature_idx_ + 1);
+    feature_pool_ = EmbeddedFeaturePool::ParseFromLines(feature_pool_lines, expected_fp_out);
+    if (feature_pool_->TotalAugmentedFeatures() != expected_fp_out) {
+      Log::Fatal("Model format error: feature_pool augmented feature count (%d) does not match expected (%d)",
+                 feature_pool_->TotalAugmentedFeatures(), expected_fp_out);
+    }
+  }
+  if (saw_cat_ctr) {
+    if (!closed_cat_ctr) {
+      Log::Fatal("Model format error: unterminated cat_ctr_pool section");
+    }
+    const int32_t expected_ctr_out =
+        (feature_pool_ != nullptr)
+            ? feature_pool_->num_input_features
+            : ((oblique_pool_ != nullptr) ? oblique_pool_->num_raw_features : (max_feature_idx_ + 1));
+    cat_ctr_pool_ = EmbeddedCatCTRPool::ParseFromLines(cat_ctr_lines, expected_ctr_out);
+    if (cat_ctr_pool_->TotalAugmentedFeatures() != expected_ctr_out) {
+      Log::Fatal("Model format error: cat_ctr_pool augmented feature count (%d) does not match expected (%d)",
+                 cat_ctr_pool_->TotalAugmentedFeatures(), expected_ctr_out);
+    }
+  }
+  if (!linear_tree_) {
+    for (const auto& t : models_) {
+      if (t != nullptr && t->is_linear()) {
+        linear_tree_ = true;
         break;
-      } else if (is_inparser) {
-        ss << cur_line << "\n";
       }
     }
-    p += line_len;
-    p = Common::SkipNewLine(p);
   }
-  parser_config_str_ = ss.str();
-  ss.clear();
-  ss.str("");
   return true;
 }
 
@@ -1155,6 +1355,13 @@ std::string GBDT::FormatLoadedParameter() const {
         param_dump.replace(pos, from.size(), "[device_type: cpu]");
       }
     }
+    if (config_->trees_per_gradient > 1) {
+      // a [no-save] parameter, written only when it shaped the trees: refit needs their shrinkage
+      if (!param_dump.empty() && param_dump.back() != '\n') {
+        param_dump += '\n';
+      }
+      param_dump += "[trees_per_gradient: " + std::to_string(config_->trees_per_gradient) + "]\n";
+    }
     return param_dump;
   }
   return loaded_parameter_;
@@ -1162,6 +1369,11 @@ std::string GBDT::FormatLoadedParameter() const {
 
 std::unique_ptr<Boosting> GBDT::Clone(int start_iteration, int num_iteration) const {
   CHECK_GT(num_tree_per_iteration_, 0);
+  // Hold instance_mutex_ so a concurrent FlushLazyShrinkage() cannot mutate models_ or
+  // tree_birth_log_scale_ while we read them. Do NOT flush the source before cloning:
+  // computing prefix scale directly in log-space from unmaterialized trees avoids
+  // floating-point cancellation and MaybeRoundToZero loss under long-patience early stopping.
+  std::lock_guard<std::mutex> lock(instance_mutex_);
   std::unique_ptr<GBDT> cloned(new GBDT());
   cloned->num_data_ = 0;
   cloned->start_iteration_for_pred_ = 0;
@@ -1180,6 +1392,15 @@ std::unique_ptr<Boosting> GBDT::Clone(int start_iteration, int num_iteration) co
   cloned->linear_tree_ = linear_tree_;
   cloned->loaded_parameter_ = FormatLoadedParameter();
   cloned->parser_config_str_ = parser_config_str_;
+  if (cat_ctr_pool_ != nullptr) {
+    cloned->cat_ctr_pool_ = cat_ctr_pool_->Clone();
+  }
+  if (feature_pool_ != nullptr) {
+    cloned->feature_pool_ = feature_pool_->Clone();
+  }
+  if (oblique_pool_ != nullptr) {
+    cloned->oblique_pool_ = oblique_pool_->Clone();
+  }
   // Preserve FALB provenance flags so clones of models loaded without stats or
   // diagnostics keep the TreeSHAP guard and split-importance fallback.
   cloned->falb_without_stats_ = falb_without_stats_;
@@ -1199,15 +1420,116 @@ std::unique_ptr<Boosting> GBDT::Clone(int start_iteration, int num_iteration) co
   const int num_trees = std::max(0, end_model - start_model);
   cloned->models_.resize(static_cast<size_t>(num_trees));
 
+  // Compute the target log-scale for the cloned range directly in log-space:
+  // if cloning a prefix [0, end_iter) of a model trained with model_shrink_rate > 0
+  // (e.g. Python early stopping restoring best_iteration), subtract the discarded tail's log-shrink.
+  double target_log_scale = lazy_log_scale_;
+  if (start_model == 0 && !shrink_factors_.empty() && num_trees > 0 && num_tree_per_iteration_ > 0) {
+    const int end_iter = end_model / num_tree_per_iteration_;
+    const int total_recorded = static_cast<int>(shrink_factors_.size());
+    if (end_iter > 0 && end_iter < total_recorded) {
+      double tail_log_shrink = 0.0;
+      for (int it = end_iter; it < total_recorded; ++it) {
+        const double f = shrink_factors_[static_cast<size_t>(it)];
+        if (f > 0.0 && f != 1.0) {
+          tail_log_shrink += std::log(f);
+        }
+      }
+      target_log_scale -= tail_log_shrink;
+    }
+  }
+  // Compute exact historical Nesterov tree weights for the cloned prefix [0, end_iter)
+  // (e.g. Python early stopping restoring best_iteration), or current weights otherwise.
+  std::vector<double> target_nesterov_w;
+  if (nesterov_initialized_ && !nesterov_iter_betas_.empty()) {
+    RecomputeNesterovTreeWeights();
+  }
+  const bool has_nesterov_weights =
+      !nesterov_tree_applied_w_.empty() && nesterov_tree_applied_w_.size() == models_.size() &&
+      nesterov_tree_w_.size() == models_.size();
+  if (has_nesterov_weights) {
+    target_nesterov_w = nesterov_tree_w_;
+    const size_t per_iter = static_cast<size_t>(num_tree_per_iteration_);
+    if (start_model == 0 && per_iter > 0 && static_cast<size_t>(end_model) < models_.size()) {
+      const size_t end_m = static_cast<size_t>(end_model);
+      if (end_m <= nesterov_start_model_idx_) {
+        std::fill(target_nesterov_w.begin(), target_nesterov_w.begin() + end_m, 1.0);
+      } else {
+        const size_t end_nesterov_iters = (end_m - nesterov_start_model_idx_) / per_iter;
+        double w_next = 1.0;
+        for (size_t step = end_nesterov_iters; step-- > 0;) {
+          const double w_cur =
+              (step == end_nesterov_iters - 1) ? 1.0 : (1.0 + nesterov_iter_betas_[step] * w_next);
+          w_next = w_cur;
+          const size_t base = nesterov_start_model_idx_ + step * per_iter;
+          for (size_t c = 0; c < per_iter && base + c < end_m; ++c) {
+            target_nesterov_w[base + c] = w_cur;
+          }
+        }
+      }
+    }
+  }
+  const int num_outputs = NumOutputPerIteration();
+
   OMP_INIT_EX();
   #pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(static) if (num_trees >= 64)
   for (int i = 0; i < num_trees; ++i) {
     OMP_LOOP_EX_BEGIN();
-    cloned->models_[static_cast<size_t>(i)] =
-        models_[static_cast<size_t>(start_model + i)]->Clone();
+    const size_t src_idx = static_cast<size_t>(start_model + i);
+    auto copy = models_[src_idx]->Clone();
+    double ratio = 1.0;
+    const double birth = (src_idx < tree_birth_log_scale_.size()) ? tree_birth_log_scale_[src_idx] : 0.0;
+    const double log_ratio = target_log_scale - birth;
+    if (log_ratio != 0.0) {
+      if (log_ratio > 709.0) {
+        Log::Fatal("Clone prefix restoration overflow: model was already materialized and tail shrinkage "
+                   "cannot be inverted (log_ratio=%g).", log_ratio);
+      }
+      ratio *= std::exp(log_ratio);
+    }
+    if (has_nesterov_weights && target_nesterov_w[src_idx] != nesterov_tree_applied_w_[src_idx]) {
+      CHECK_GT(nesterov_tree_applied_w_[src_idx], 0.0);
+      ratio *= (target_nesterov_w[src_idx] / nesterov_tree_applied_w_[src_idx]);
+    }
+    if (std::fabs(ratio - 1.0) > 1e-15) {
+      copy->Shrinkage(ratio);
+      if (vector_leaf_mode_) {
+        if (src_idx == 0) {
+          RestoreVectorLeafLazyBias(copy.get(), ratio);
+        }
+      } else if (src_idx < static_cast<size_t>(num_outputs) && src_idx < boost_from_average_bias_.size()) {
+        const double bias = boost_from_average_bias_[src_idx];
+        if (std::fabs(bias) > kEpsilon) {
+          copy->AddBias(bias * (1.0 - ratio));
+        }
+      }
+    }
+    cloned->models_[static_cast<size_t>(i)] = std::move(copy);
     OMP_LOOP_EX_END();
   }
   OMP_THROW_EX();
+
+  bool cloned_any_linear = false;
+  for (const auto& t : cloned->models_) {
+    if (t != nullptr && t->is_linear()) {
+      cloned_any_linear = true;
+      break;
+    }
+  }
+  cloned->linear_tree_ = cloned_any_linear;
+  {
+    const std::string want = cloned_any_linear ? "[linear_tree: 1]" : "[linear_tree: 0]";
+    const std::string other = cloned_any_linear ? "[linear_tree: 0]" : "[linear_tree: 1]";
+    const size_t pos = cloned->loaded_parameter_.find(other);
+    if (pos != std::string::npos) {
+      cloned->loaded_parameter_.replace(pos, other.size(), want);
+    } else if (cloned_any_linear && cloned->loaded_parameter_.find(want) == std::string::npos) {
+      if (!cloned->loaded_parameter_.empty() && cloned->loaded_parameter_.back() != '\n') {
+        cloned->loaded_parameter_ += '\n';
+      }
+      cloned->loaded_parameter_ += want + "\n";
+    }
+  }
 
   // Preserve source output layout even when the cloned iteration range is empty
   // (e.g. a 0-tree or past-the-end slice of a vector-leaf model).
@@ -1218,9 +1540,345 @@ std::unique_ptr<Boosting> GBDT::Clone(int start_iteration, int num_iteration) co
   cloned->num_iteration_for_pred_ =
       static_cast<int>(cloned->models_.size()) / cloned->num_tree_per_iteration_;
   cloned->num_init_iteration_ = cloned->num_iteration_for_pred_;
+  cloned->pgbm_init_var_ = (start_model == 0) ? pgbm_init_var_ : 0.0;
+  cloned->pgbm_tree_correlation_ = pgbm_tree_correlation_;
+  cloned->ResetLazyShrinkage();
   cloned->iter_ = 0;
 
   return cloned;
+}
+
+std::unique_ptr<GBDT> GBDT::BuildFromTrainedTrees(
+    const Config& config, const Dataset& train_data, const ObjectiveFunction* objective_function,
+    std::vector<std::unique_ptr<Tree>>&& trees, int num_tree_per_iteration) {
+  CHECK_GT(num_tree_per_iteration, 0);
+  std::unique_ptr<GBDT> model(new GBDT());
+  model->num_data_ = 0;
+  model->start_iteration_for_pred_ = 0;
+  model->is_constant_hessian_ = false;
+  model->need_re_bagging_ = false;
+  model->balanced_bagging_ = false;
+
+  model->config_.reset(new Config(config));
+  model->num_class_ = num_tree_per_iteration;
+  model->num_tree_per_iteration_ = num_tree_per_iteration;
+  model->label_idx_ = train_data.label_idx();
+  model->max_feature_idx_ = train_data.num_total_features() - 1;
+  model->average_output_ = (config.boosting == "rf");
+  model->feature_names_ = train_data.feature_names();
+  model->monotone_constraints_ = config.monotone_constraints;
+  model->feature_infos_ = train_data.feature_infos();
+  model->linear_tree_ = config.linear_tree;
+  model->parser_config_str_ = train_data.parser_config_str();
+  model->loaded_parameter_ = model->FormatLoadedParameter();
+
+  if (objective_function != nullptr) {
+    const std::string obj_str = objective_function->ToString();
+    model->loaded_objective_.reset(
+        ObjectiveFunction::CreateObjectiveFunction(ParseObjectiveAlias(obj_str)));
+    model->objective_function_ = model->loaded_objective_.get();
+  }
+
+  model->models_ = std::move(trees);
+  model->leaf_value_dim_ =
+      model->models_.empty() ? 1 : model->models_.front()->leaf_value_dim();
+  model->vector_leaf_mode_ = model->leaf_value_dim_ > 1;
+  model->num_iteration_for_pred_ =
+      static_cast<int>(model->models_.size()) / model->num_tree_per_iteration_;
+  model->num_init_iteration_ = model->num_iteration_for_pred_;
+  model->ResetLazyShrinkage();
+  model->iter_ = 0;
+  return model;
+}
+
+std::unique_ptr<GBDT> GBDT::BuildMergedEnsemble(
+    const std::vector<const GBDT*>& members, const std::vector<double>& weights, const bool strided_members,
+    const std::vector<int>& num_iterations, const double intercept,
+    const std::vector<double>& class_intercepts) {
+  CHECK(!members.empty());
+  const int K = static_cast<int>(members.size());
+  CHECK_EQ(static_cast<int>(weights.size()), K);
+  if (!std::isfinite(intercept)) {
+    Log::Fatal("BuildMergedEnsemble: intercept must be finite.");
+  }
+  if (!num_iterations.empty() && static_cast<int>(num_iterations.size()) != K) {
+    Log::Fatal("BuildMergedEnsemble: num_iterations length (%zu) must be 0 or %d.",
+               num_iterations.size(), K);
+  }
+  const GBDT* ref = members[0];
+  CHECK_NOTNULL(ref);
+  const int ref_num_tree_per_iter = ref->num_tree_per_iteration_;
+  const int ref_num_class = ref->num_class_;
+  if (ref_num_tree_per_iter <= 0) {
+    Log::Fatal("BuildMergedEnsemble: reference member has invalid num_tree_per_iteration=%d.",
+               ref_num_tree_per_iter);
+  }
+  if (strided_members && ref_num_tree_per_iter != 1) {
+    Log::Fatal("BuildMergedEnsemble (strided): requires single-output boosters (got num_tree_per_iteration=%d).",
+               ref_num_tree_per_iter);
+  }
+  if (!class_intercepts.empty()) {
+    if (strided_members) {
+      Log::Fatal("BuildMergedEnsemble: class_intercepts is only supported when strided_members == false.");
+    }
+    if (static_cast<int>(class_intercepts.size()) != ref_num_tree_per_iter) {
+      Log::Fatal("BuildMergedEnsemble: class_intercepts length (%zu) must match num_tree_per_iteration (%d).",
+                 class_intercepts.size(), ref_num_tree_per_iter);
+    }
+    for (size_t c = 0; c < class_intercepts.size(); ++c) {
+      if (!std::isfinite(class_intercepts[c])) {
+        Log::Fatal("BuildMergedEnsemble: class_intercepts[%zu] must be finite.", c);
+      }
+    }
+  }
+  const std::string ref_obj_str =
+      (ref->objective_function_ != nullptr) ? ref->objective_function_->ToString() : std::string();
+  const std::string ref_obj_name =
+      (ref->objective_function_ != nullptr) ? std::string(ref->objective_function_->GetName()) : std::string();
+  auto is_identity_reg_obj = [](const ObjectiveFunction* obj) {
+    if (obj == nullptr) {
+      return false;
+    }
+    if (obj->DescribeOutputTransform().kind != ObjectiveFunction::OutputTransformKind::kNone) {
+      return false;
+    }
+    const std::string name(obj->GetName());
+    return name == "regression" || name == "huber" || name == "regression_l1" || name == "fair" ||
+           name == "quantile" || name == "mape";
+  };
+  const bool ref_is_id_reg = is_identity_reg_obj(ref->objective_function_);
+  std::vector<size_t> member_tree_counts(static_cast<size_t>(K), 0);
+  for (int k = 0; k < K; ++k) {
+    CHECK_NOTNULL(members[k]);
+    members[k]->FlushLazyShrinkage();
+    if (members[k]->leaf_value_dim_ != 1) {
+      Log::Fatal("BuildMergedEnsemble requires scalar-leaf boosters (member %d has leaf_value_dim=%d).",
+                 k, members[k]->leaf_value_dim_);
+    }
+    if (members[k]->num_tree_per_iteration_ != ref_num_tree_per_iter ||
+        members[k]->num_class_ != ref_num_class) {
+      Log::Fatal("BuildMergedEnsemble: member %d has (num_tree_per_iteration=%d, num_class=%d), "
+                 "expected (%d, %d).",
+                 k, members[k]->num_tree_per_iteration_, members[k]->num_class_,
+                 ref_num_tree_per_iter, ref_num_class);
+    }
+    if (members[k]->max_feature_idx_ != ref->max_feature_idx_) {
+      Log::Fatal("BuildMergedEnsemble: member %d has max_feature_idx=%d, expected %d.",
+                 k, members[k]->max_feature_idx_, ref->max_feature_idx_);
+    }
+    if (members[k]->feature_names_ != ref->feature_names_) {
+      Log::Fatal("BuildMergedEnsemble: member %d has mismatched feature_names.", k);
+    }
+    if ((members[k]->cat_ctr_pool_ == nullptr) != (ref->cat_ctr_pool_ == nullptr) ||
+        (ref->cat_ctr_pool_ != nullptr && *members[k]->cat_ctr_pool_ != *ref->cat_ctr_pool_)) {
+      Log::Fatal("BuildMergedEnsemble: member %d has incompatible embedded CatCTR pool.", k);
+    }
+    if ((members[k]->feature_pool_ == nullptr) != (ref->feature_pool_ == nullptr) ||
+        (ref->feature_pool_ != nullptr && *members[k]->feature_pool_ != *ref->feature_pool_)) {
+      Log::Fatal("BuildMergedEnsemble: member %d has incompatible embedded FeaturePool.", k);
+    }
+    if ((members[k]->oblique_pool_ == nullptr) != (ref->oblique_pool_ == nullptr) ||
+        (ref->oblique_pool_ != nullptr && *members[k]->oblique_pool_ != *ref->oblique_pool_)) {
+      Log::Fatal("BuildMergedEnsemble: member %d has incompatible embedded oblique pool.", k);
+    }
+    const std::string obj_name =
+        (members[k]->objective_function_ != nullptr) ? std::string(members[k]->objective_function_->GetName())
+                                                     : std::string();
+    const bool both_id_reg = ref_is_id_reg && is_identity_reg_obj(members[k]->objective_function_);
+    if (!strided_members) {
+      const std::string obj_str =
+          (members[k]->objective_function_ != nullptr) ? members[k]->objective_function_->ToString() : std::string();
+      if (obj_str != ref_obj_str && !both_id_reg) {
+        Log::Fatal("BuildMergedEnsemble (margin_mean): member %d has objective '%s', expected '%s'.",
+                   k, obj_str.c_str(), ref_obj_str.c_str());
+      }
+    } else {
+      if (obj_name != ref_obj_name && !both_id_reg) {
+        Log::Fatal("BuildMergedEnsemble (strided): member %d has objective family '%s', expected '%s'.",
+                   k, obj_name.c_str(), ref_obj_name.c_str());
+      }
+    }
+    if (!std::isfinite(weights[k])) {
+      Log::Fatal("BuildMergedEnsemble: weight[%d] must be finite.", k);
+    }
+    const size_t C = static_cast<size_t>(ref_num_tree_per_iter);
+    size_t n_iters = members[k]->models_.size() / C;
+    if (!num_iterations.empty() && num_iterations[static_cast<size_t>(k)] > 0) {
+      n_iters = std::min(n_iters, static_cast<size_t>(num_iterations[static_cast<size_t>(k)]));
+    }
+    member_tree_counts[static_cast<size_t>(k)] = n_iters * C;
+  }
+
+  std::unique_ptr<GBDT> merged(new GBDT());
+  merged->num_data_ = 0;
+  merged->start_iteration_for_pred_ = 0;
+  merged->is_constant_hessian_ = false;
+  merged->need_re_bagging_ = false;
+  merged->balanced_bagging_ = false;
+  merged->label_idx_ = ref->label_idx_;
+  merged->max_feature_idx_ = ref->max_feature_idx_;
+  merged->average_output_ = false;
+  merged->feature_names_ = ref->feature_names_;
+  merged->monotone_constraints_ = ref->monotone_constraints_;
+  merged->feature_infos_ = ref->feature_infos_;
+  merged->linear_tree_ = false;
+  merged->parser_config_str_ = ref->parser_config_str_;
+  if (ref->cat_ctr_pool_ != nullptr) {
+    merged->cat_ctr_pool_ = ref->cat_ctr_pool_->Clone();
+  }
+  if (ref->feature_pool_ != nullptr) {
+    merged->feature_pool_ = ref->feature_pool_->Clone();
+  }
+  if (ref->oblique_pool_ != nullptr) {
+    merged->oblique_pool_ = ref->oblique_pool_->Clone();
+  }
+  merged->loaded_parameter_ = ref->FormatLoadedParameter();
+  bool any_without_stats = false;
+  bool any_without_diag = false;
+  for (int k = 0; k < K; ++k) {
+    if ((strided_members || weights[k] != 0.0) && member_tree_counts[static_cast<size_t>(k)] > 0) {
+      any_without_stats = any_without_stats || members[k]->falb_without_stats_;
+      any_without_diag = any_without_diag || members[k]->falb_without_diagnostics_;
+    }
+  }
+  merged->falb_without_stats_ = any_without_stats;
+  merged->falb_without_diagnostics_ = any_without_diag;
+  merged->leaf_value_dim_ = 1;
+  merged->vector_leaf_mode_ = false;
+
+  if (!strided_members) {
+    if (ref->objective_function_ != nullptr) {
+      merged->loaded_objective_.reset(
+          ObjectiveFunction::CreateObjectiveFunction(ParseObjectiveAlias(ref_obj_str)));
+      merged->objective_function_ = merged->loaded_objective_.get();
+    }
+    const size_t C = static_cast<size_t>(ref_num_tree_per_iter);
+    merged->num_class_ = ref_num_class;
+    merged->num_tree_per_iteration_ = ref_num_tree_per_iter;
+    size_t total_trees = 0;
+    struct MergeJob {
+      int member_idx;
+      size_t tree_idx;
+      double eff_w;
+    };
+    for (int k = 0; k < K; ++k) {
+      if (weights[k] != 0.0) {
+        total_trees += member_tree_counts[static_cast<size_t>(k)];
+      }
+    }
+    if (total_trees == 0) {
+      for (size_t c = 0; c < C; ++c) {
+        const double b_c = !class_intercepts.empty() ? class_intercepts[c] : intercept;
+        std::unique_ptr<Tree> bias_tree(new Tree(2, false, false));
+        bias_tree->AsConstantTree(b_c, 1);
+        merged->models_.push_back(std::move(bias_tree));
+      }
+    } else {
+      std::vector<MergeJob> jobs;
+      jobs.reserve(total_trees);
+      for (int k = 0; k < K; ++k) {
+        const double w = weights[k];
+        const size_t n_trees = member_tree_counts[static_cast<size_t>(k)];
+        if (w == 0.0 || n_trees == 0) {
+          // Prune zero-weight members so selected ensembles carry zero dead trees.
+          continue;
+        }
+        const size_t n_iters_k = n_trees / C;
+        // Fold 1/n_iters directly into RF/average_output members so RF/ERT + GBDT/DART merge seamlessly.
+        const double eff_w = members[k]->average_output_ ? (w / static_cast<double>(n_iters_k)) : w;
+        for (size_t t = 0; t < n_trees; ++t) {
+          jobs.push_back(MergeJob{k, t, eff_w});
+        }
+      }
+      merged->models_.resize(jobs.size());
+      const int nthreads = (jobs.size() >= 256) ? OMP_NUM_THREADS() : 1;
+      OMP_INIT_EX();
+      #pragma omp parallel for num_threads(nthreads) schedule(static)
+      for (int64_t idx = 0; idx < static_cast<int64_t>(jobs.size()); ++idx) {
+        OMP_LOOP_EX_BEGIN();
+        const MergeJob& job = jobs[static_cast<size_t>(idx)];
+        std::unique_ptr<Tree> copy = members[job.member_idx]->models_[job.tree_idx]->Clone();
+        if (job.eff_w != 1.0) {
+          copy->Shrinkage(job.eff_w);
+        }
+        merged->models_[static_cast<size_t>(idx)] = std::move(copy);
+        OMP_LOOP_EX_END();
+      }
+      OMP_THROW_EX();
+      if (!class_intercepts.empty()) {
+        for (size_t c = 0; c < C; ++c) {
+          if (class_intercepts[c] != 0.0) {
+            merged->models_[c]->AddBias(class_intercepts[c]);
+          }
+        }
+      } else if (intercept != 0.0) {
+        for (size_t c = 0; c < C; ++c) {
+          merged->models_[c]->AddBias(intercept);
+        }
+      }
+    }
+  } else {
+    // Strided per-member layout outputs K raw margins per row (no single-class objective conversion).
+    merged->num_class_ = K;
+    merged->num_tree_per_iteration_ = K;
+    size_t max_iters = 0;
+    for (int k = 0; k < K; ++k) {
+      max_iters = std::max(max_iters, member_tree_counts[static_cast<size_t>(k)]);
+    }
+    const size_t total_strided = max_iters * static_cast<size_t>(K);
+    merged->models_.resize(total_strided);
+    const int nthreads = (total_strided >= 256) ? OMP_NUM_THREADS() : 1;
+    OMP_INIT_EX();
+    #pragma omp parallel for num_threads(nthreads) schedule(static)
+    for (int64_t pos = 0; pos < static_cast<int64_t>(total_strided); ++pos) {
+      OMP_LOOP_EX_BEGIN();
+      const size_t it = static_cast<size_t>(pos) / static_cast<size_t>(K);
+      const int k = static_cast<int>(static_cast<size_t>(pos) % static_cast<size_t>(K));
+      const size_t n_trees = member_tree_counts[static_cast<size_t>(k)];
+      if (it < n_trees) {
+        std::unique_ptr<Tree> copy = members[k]->models_[it]->Clone();
+        if (members[k]->average_output_ && n_trees > 0) {
+          copy->Shrinkage(1.0 / static_cast<double>(n_trees));
+        }
+        merged->models_[static_cast<size_t>(pos)] = std::move(copy);
+      } else {
+        std::unique_ptr<Tree> pad(new Tree(2, false, false));
+        pad->AsConstantTree(0.0, 1);
+        merged->models_[static_cast<size_t>(pos)] = std::move(pad);
+      }
+      OMP_LOOP_EX_END();
+    }
+    OMP_THROW_EX();
+  }
+
+  bool any_linear_kept = false;
+  for (const auto& t : merged->models_) {
+    if (t != nullptr && t->is_linear()) {
+      any_linear_kept = true;
+      break;
+    }
+  }
+  merged->linear_tree_ = any_linear_kept;
+  {
+    const std::string want = any_linear_kept ? "[linear_tree: 1]" : "[linear_tree: 0]";
+    const std::string other = any_linear_kept ? "[linear_tree: 0]" : "[linear_tree: 1]";
+    const size_t pos = merged->loaded_parameter_.find(other);
+    if (pos != std::string::npos) {
+      merged->loaded_parameter_.replace(pos, other.size(), want);
+    } else if (any_linear_kept && merged->loaded_parameter_.find(want) == std::string::npos) {
+      if (!merged->loaded_parameter_.empty() && merged->loaded_parameter_.back() != '\n') {
+        merged->loaded_parameter_ += '\n';
+      }
+      merged->loaded_parameter_ += want + "\n";
+    }
+  }
+
+  merged->num_iteration_for_pred_ =
+      static_cast<int>(merged->models_.size()) / merged->num_tree_per_iteration_;
+  merged->num_init_iteration_ = merged->num_iteration_for_pred_;
+  merged->ResetLazyShrinkage();
+  merged->iter_ = 0;
+  return merged;
 }
 
 std::vector<double> GBDT::FeatureImportance(int num_iteration, int importance_type) const {

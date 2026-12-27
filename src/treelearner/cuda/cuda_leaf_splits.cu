@@ -249,9 +249,9 @@ __global__ void InitValuesEmptyKernel(CUDALeafSplitsStruct* cuda_struct) {
 
 __global__ void ReduceGradKernel(
   const int num_blocks_to_reduce,
-  double* cuda_sum_of_gradients,
-  double* cuda_sum_of_hessians,
-  const data_size_t num_data) {
+  const double* cuda_sum_of_gradients,
+  const double* cuda_sum_of_hessians,
+  double* cuda_nccl_sum_buf) {
   __shared__ double shared_mem_buffer[WARPSIZE];
   double thread_sum_of_gradients = 0.0f;
   double thread_sum_of_hessians = 0.0f;
@@ -263,17 +263,17 @@ __global__ void ReduceGradKernel(
   __syncthreads();
   const double sum_of_hessians = ShuffleReduceSum<double>(thread_sum_of_hessians, shared_mem_buffer, blockDim.x);
   if (threadIdx.x == 0) {
-    cuda_sum_of_gradients[0] = sum_of_gradients;
-    cuda_sum_of_hessians[0] = sum_of_hessians;
+    cuda_nccl_sum_buf[0] = sum_of_gradients;
+    cuda_nccl_sum_buf[1] = sum_of_hessians;
   }
 }
 
 __global__ void ReduceGradKernel(
   const int num_blocks_to_reduce,
-  double* cuda_sum_of_gradients,
-  double* cuda_sum_of_hessians,
+  const double* cuda_sum_of_gradients,
+  const double* cuda_sum_of_hessians,
   int64_t* cuda_sum_of_gradients_hessians,
-  const data_size_t num_data) {
+  double* cuda_nccl_sum_buf) {
   __shared__ double shared_mem_buffer[WARPSIZE];
   double thread_sum_of_gradients = 0.0f;
   double thread_sum_of_hessians = 0.0f;
@@ -292,8 +292,8 @@ __global__ void ReduceGradKernel(
     reinterpret_cast<int64_t*>(shared_mem_buffer),
     blockDim.x);
   if (threadIdx.x == 0) {
-    cuda_sum_of_gradients[0] = sum_of_gradients;
-    cuda_sum_of_hessians[0] = sum_of_hessians;
+    cuda_nccl_sum_buf[0] = sum_of_gradients;
+    cuda_nccl_sum_buf[1] = sum_of_hessians;
     cuda_sum_of_gradients_hessians[0] = sum_of_gradients_hessians;
   }
 }
@@ -302,6 +302,7 @@ __global__ void CUDAInitSetValuesKernel(
   const double lambda_l1,
   const double lambda_l2,
   const double max_delta_step,
+  const double* cuda_nccl_sum_buf,
   double* cuda_sum_of_gradients,
   double* cuda_sum_of_hessians,
   const data_size_t num_data,
@@ -309,8 +310,10 @@ __global__ void CUDAInitSetValuesKernel(
   hist_t* cuda_hist_in_leaf,
   CUDALeafSplitsStruct* cuda_struct) {
   if (threadIdx.x == 0) {
-    const double sum_of_gradients = cuda_sum_of_gradients[0];
-    const double sum_of_hessians = cuda_sum_of_hessians[0];
+    const double sum_of_gradients = cuda_nccl_sum_buf[0];
+    const double sum_of_hessians = cuda_nccl_sum_buf[1];
+    cuda_sum_of_gradients[0] = sum_of_gradients;
+    cuda_sum_of_hessians[0] = sum_of_hessians;
     cuda_struct->leaf_index = 0;
     cuda_struct->sum_of_gradients = sum_of_gradients;
     cuda_struct->sum_of_hessians = sum_of_hessians;
@@ -342,17 +345,20 @@ __global__ void CUDAInitSetValuesKernel(
   const double lambda_l1,
   const double lambda_l2,
   const double max_delta_step,
+  const double* cuda_nccl_sum_buf,
   double* cuda_sum_of_gradients,
   double* cuda_sum_of_hessians,
-  int64_t* cuda_sum_of_gradients_hessians,
+  const int64_t* cuda_sum_of_gradients_hessians,
   const data_size_t num_data,
   const data_size_t* cuda_data_indices_in_leaf,
   hist_t* cuda_hist_in_leaf,
   CUDALeafSplitsStruct* cuda_struct) {
   if (threadIdx.x == 0) {
-    const double sum_of_gradients = cuda_sum_of_gradients[0];
-    const double sum_of_hessians = cuda_sum_of_hessians[0];
+    const double sum_of_gradients = cuda_nccl_sum_buf[0];
+    const double sum_of_hessians = cuda_nccl_sum_buf[1];
     const int64_t sum_of_gradients_hessians = cuda_sum_of_gradients_hessians[0];
+    cuda_sum_of_gradients[0] = sum_of_gradients;
+    cuda_sum_of_hessians[0] = sum_of_hessians;
     cuda_struct->leaf_index = 0;
     cuda_struct->sum_of_gradients = sum_of_gradients;
     cuda_struct->sum_of_hessians = sum_of_hessians;
@@ -404,19 +410,26 @@ void CUDALeafSplits::LaunchInitValuesKernel(
   }
 
   if (nccl_communicator_ != nullptr) {
-    SynchronizeCUDADevice(__FILE__, __LINE__);
-    ReduceGradKernel<<<1, NUM_THREADS_PER_BLOCK_LEAF_SPLITS>>>(num_blocks_init_from_gradients_, cuda_sum_of_gradients_buffer_.RawData(),
-      cuda_sum_of_hessians_buffer_.RawData(), num_used_indices);
-    SynchronizeCUDADevice(__FILE__, __LINE__);
-    cudaStream_t cuda_stream = CUDAStreamCreate();
-    NCCLGroupStart();
-    NCCLAllReduce<double>(cuda_sum_of_gradients_buffer_.RawData(), cuda_sum_of_gradients_buffer_.RawData(), 1, ncclFloat64, ncclSum, nccl_communicator_, cuda_stream);
-    NCCLAllReduce<double>(cuda_sum_of_hessians_buffer_.RawData(), cuda_sum_of_hessians_buffer_.RawData(), 1, ncclFloat64, ncclSum, nccl_communicator_, cuda_stream);
-    NCCLGroupEnd();
-    SynchronizeCUDAStream(cuda_stream, __FILE__, __LINE__);
-    CUDAStreamDestroy(cuda_stream);
-    CUDAInitSetValuesKernel<<<1, 1>>>(lambda_l1, lambda_l2, max_delta_step, cuda_sum_of_gradients_buffer_.RawData(),
-      cuda_sum_of_hessians_buffer_.RawData(), num_used_indices,
+    EnsureNCCLResources();
+    ReduceGradKernel<<<1, NUM_THREADS_PER_BLOCK_LEAF_SPLITS, 0, stream_>>>(
+      num_blocks_init_from_gradients_,
+      cuda_sum_of_gradients_buffer_.RawDataReadOnly(),
+      cuda_sum_of_hessians_buffer_.RawDataReadOnly(),
+      cuda_nccl_sum_buf_.RawData());
+    CUDASUCCESS_OR_FATAL(cudaEventRecord(nccl_ready_event_, stream_));
+    CUDASUCCESS_OR_FATAL(cudaStreamWaitEvent(nccl_stream_, nccl_ready_event_, 0));
+    NCCLAllReduce<double>(
+      cuda_nccl_sum_buf_.RawDataReadOnly(),
+      cuda_nccl_sum_buf_.RawData(),
+      2, ncclFloat64, ncclSum, nccl_communicator_, nccl_stream_);
+    CUDASUCCESS_OR_FATAL(cudaEventRecord(nccl_done_event_, nccl_stream_));
+    CUDASUCCESS_OR_FATAL(cudaStreamWaitEvent(stream_, nccl_done_event_, 0));
+    CUDAInitSetValuesKernel<<<1, 1, 0, stream_>>>(
+      lambda_l1, lambda_l2, max_delta_step,
+      cuda_nccl_sum_buf_.RawDataReadOnly(),
+      cuda_sum_of_gradients_buffer_.RawData(),
+      cuda_sum_of_hessians_buffer_.RawData(),
+      num_used_indices,
       cuda_data_indices_in_leaf, cuda_hist_in_leaf, cuda_struct_.RawData());
   } else {
     CUDAInitValuesKernel2<<<1, NUM_THREADS_PER_BLOCK_LEAF_SPLITS, 0, stream_>>>(
@@ -472,22 +485,34 @@ void CUDALeafSplits::LaunchInitValuesKernel(
   }
 
   if (nccl_communicator_ != nullptr) {
-    SynchronizeCUDADevice(__FILE__, __LINE__);
-    ReduceGradKernel<<<1, NUM_THREADS_PER_BLOCK_LEAF_SPLITS>>>(num_blocks_init_from_gradients_,
-      cuda_sum_of_gradients_buffer_.RawData(), cuda_sum_of_hessians_buffer_.RawData(), cuda_sum_of_gradients_hessians_buffer_.RawData(),
-      num_used_indices);
-    SynchronizeCUDADevice(__FILE__, __LINE__);
-
-    cudaStream_t cuda_stream = CUDAStreamCreate();
+    EnsureNCCLResources();
+    ReduceGradKernel<<<1, NUM_THREADS_PER_BLOCK_LEAF_SPLITS, 0, stream_>>>(
+      num_blocks_init_from_gradients_,
+      cuda_sum_of_gradients_buffer_.RawDataReadOnly(),
+      cuda_sum_of_hessians_buffer_.RawDataReadOnly(),
+      cuda_sum_of_gradients_hessians_buffer_.RawData(),
+      cuda_nccl_sum_buf_.RawData());
+    CUDASUCCESS_OR_FATAL(cudaEventRecord(nccl_ready_event_, stream_));
+    CUDASUCCESS_OR_FATAL(cudaStreamWaitEvent(nccl_stream_, nccl_ready_event_, 0));
     NCCLGroupStart();
-    NCCLAllReduce<double>(cuda_sum_of_gradients_buffer_.RawData(), cuda_sum_of_gradients_buffer_.RawData(), 1, ncclFloat64, ncclSum, nccl_communicator_, cuda_stream);
-    NCCLAllReduce<double>(cuda_sum_of_hessians_buffer_.RawData(), cuda_sum_of_hessians_buffer_.RawData(), 1, ncclFloat64, ncclSum, nccl_communicator_, cuda_stream);
-    NCCLAllReduce<int64_t>(cuda_sum_of_gradients_hessians_buffer_.RawData(), cuda_sum_of_gradients_hessians_buffer_.RawData(), 1, ncclInt64, ncclSum, nccl_communicator_, cuda_stream);
+    NCCLAllReduce<double>(
+      cuda_nccl_sum_buf_.RawDataReadOnly(),
+      cuda_nccl_sum_buf_.RawData(),
+      2, ncclFloat64, ncclSum, nccl_communicator_, nccl_stream_);
+    NCCLAllReduce<int64_t>(
+      cuda_sum_of_gradients_hessians_buffer_.RawDataReadOnly(),
+      cuda_sum_of_gradients_hessians_buffer_.RawData(),
+      1, ncclInt64, ncclSum, nccl_communicator_, nccl_stream_);
     NCCLGroupEnd();
-    SynchronizeCUDAStream(cuda_stream, __FILE__, __LINE__);
-    CUDAStreamDestroy(cuda_stream);
-    CUDAInitSetValuesKernel<<<1, 1>>>(lambda_l1, lambda_l2, max_delta_step, cuda_sum_of_gradients_buffer_.RawData(),
-      cuda_sum_of_hessians_buffer_.RawData(), cuda_sum_of_gradients_hessians_buffer_.RawData(), num_used_indices,
+    CUDASUCCESS_OR_FATAL(cudaEventRecord(nccl_done_event_, nccl_stream_));
+    CUDASUCCESS_OR_FATAL(cudaStreamWaitEvent(stream_, nccl_done_event_, 0));
+    CUDAInitSetValuesKernel<<<1, 1, 0, stream_>>>(
+      lambda_l1, lambda_l2, max_delta_step,
+      cuda_nccl_sum_buf_.RawDataReadOnly(),
+      cuda_sum_of_gradients_buffer_.RawData(),
+      cuda_sum_of_hessians_buffer_.RawData(),
+      cuda_sum_of_gradients_hessians_buffer_.RawDataReadOnly(),
+      num_used_indices,
       cuda_data_indices_in_leaf, cuda_hist_in_leaf, cuda_struct_.RawData());
   } else {
     // cuda_plan key pdl_level_chain: a programmatic dependent of the per-chunk sums launched just before

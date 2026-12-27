@@ -13,13 +13,14 @@
 #include <Falcata/utils/openmp_wrapper.h>
 #include <Falcata/utils/text_reader.h>
 
-#include <string>
+#include <algorithm>
 #include <cstdio>
 #include <cstring>
 #include <functional>
 #include <map>
 #include <memory>
 #include <mutex>
+#include <string>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -42,7 +43,8 @@ class Predictor {
   */
   Predictor(Boosting* boosting, int start_iteration, int num_iteration, bool is_raw_score,
             bool predict_leaf_index, bool predict_contrib, bool early_stop,
-            int early_stop_freq, double early_stop_margin) {
+            int early_stop_freq, double early_stop_margin,
+            bool predict_interactions = false) {
     if (early_stop && !boosting->NeedAccuratePrediction()) {
       PredictionEarlyStopConfig pred_early_stop_config;
       CHECK_GT(early_stop_freq, 0);
@@ -64,17 +66,43 @@ class Predictor {
     if (predict_contrib && boosting->IsLinear()) {
       Log::Fatal("Predicting SHAP feature contributions is not implemented for linear trees.");
     }
+    if (predict_interactions && boosting->IsLinear()) {
+      Log::Fatal("Predicting SHAP interaction values is not implemented for linear trees.");
+    }
 
     // the range is resolved once and kept by this predictor: InitPredict would change the range shared by every
     // prediction on the booster, so a later or concurrent prediction with another range would change this one
-    range_ = boosting->ResolvePredictRange(start_iteration, num_iteration, predict_contrib);
+    const bool need_shap = predict_contrib || predict_interactions;
+    range_ = boosting->ResolvePredictRange(start_iteration, num_iteration, need_shap);
     boosting_ = boosting;
     is_raw_score_ = is_raw_score;
     predict_leaf_index_ = predict_leaf_index;
     predict_contrib_ = predict_contrib;
-    num_pred_one_row_ = boosting_->NumPredictOneRow(start_iteration,
-        num_iteration, predict_leaf_index, predict_contrib);
+    predict_interactions_ = predict_interactions;
+    num_pred_one_row_ = boosting_->NumPredictOneRow64(start_iteration,
+        num_iteration, predict_leaf_index, predict_contrib, predict_interactions);
     num_feature_ = boosting_->MaxFeatureIdx() + 1;
+    cat_ctr_pool_ = boosting_->GetCatCTRPool();
+    feature_pool_ = boosting_->GetFeaturePool();
+    oblique_pool_ = boosting_->GetObliquePool();
+    if (feature_pool_ != nullptr) {
+      const int32_t expected_fp_out =
+          (oblique_pool_ != nullptr) ? oblique_pool_->num_raw_features : num_feature_;
+      if (feature_pool_->TotalAugmentedFeatures() != expected_fp_out) {
+        Log::Fatal("EmbeddedFeaturePool: augmented features (%d) does not match expected feature count (%d).",
+                   feature_pool_->TotalAugmentedFeatures(), expected_fp_out);
+      }
+    }
+    if (cat_ctr_pool_ != nullptr) {
+      const int32_t expected_ctr_out =
+          (feature_pool_ != nullptr)
+              ? feature_pool_->num_input_features
+              : ((oblique_pool_ != nullptr) ? oblique_pool_->num_raw_features : num_feature_);
+      if (cat_ctr_pool_->TotalAugmentedFeatures() != expected_ctr_out) {
+        Log::Fatal("EmbeddedCatCTRPool: augmented features (%d) does not match expected feature count (%d).",
+                   cat_ctr_pool_->TotalAugmentedFeatures(), expected_ctr_out);
+      }
+    }
   }
 
   Predictor(const Predictor&) = delete;
@@ -102,7 +130,7 @@ class Predictor {
   static constexpr int kSparseFeatureThreshold = 100000;
 
   inline void PredictMapRow(const std::unordered_map<int, double>& features, double* output) const {
-    CHECK(!predict_contrib_);
+    CHECK(!predict_contrib_ && !predict_interactions_);
     if (predict_leaf_index_) {
       boosting_->PredictLeafIndexByMapInRange(features, output, range_);
     } else if (is_raw_score_) {
@@ -113,6 +141,30 @@ class Predictor {
   }
 
   inline bool is_predict_contrib() const { return predict_contrib_; }
+  inline bool is_predict_interactions() const { return predict_interactions_; }
+
+  inline const EmbeddedCatCTRPool* cat_ctr_pool() const { return cat_ctr_pool_; }
+
+  inline const EmbeddedFeaturePool* feature_pool() const { return feature_pool_; }
+
+  inline const EmbeddedObliquePool* oblique_pool() const { return oblique_pool_; }
+
+  inline bool has_embedded_transform() const {
+    return cat_ctr_pool_ != nullptr || feature_pool_ != nullptr || oblique_pool_ != nullptr;
+  }
+
+  inline int expected_raw_features() const {
+    if (cat_ctr_pool_ != nullptr) {
+      return cat_ctr_pool_->num_raw_features;
+    }
+    if (feature_pool_ != nullptr) {
+      return feature_pool_->num_input_features;
+    }
+    if (oblique_pool_ != nullptr) {
+      return oblique_pool_->num_raw_features;
+    }
+    return num_feature_;
+  }
 
   /*!
   * \brief Thread-safe direct prediction from a dense num_feature_-length row buffer
@@ -121,6 +173,8 @@ class Predictor {
   inline void PredictDenseRow(const double* features, double* output) const {
     if (predict_leaf_index_) {
       boosting_->PredictLeafIndexInRange(features, output, range_);
+    } else if (predict_interactions_) {
+      boosting_->PredictInteractionsInRange(features, output, range_);
     } else if (predict_contrib_) {
       boosting_->PredictContribInRange(features, output, range_);
     } else if (is_raw_score_) {
@@ -134,7 +188,7 @@ class Predictor {
   * \brief Thread-safe cache-blocked batch prediction for normal/raw_score/leaf_index dense rows.
   */
   inline void PredictDenseBatch(const double* const* rows, int num_rows, double* output) const {
-    CHECK(!predict_contrib_);
+    CHECK(!predict_contrib_ && !predict_interactions_);
     if (predict_leaf_index_) {
       boosting_->PredictLeafIndexBatchInRange(rows, num_rows, output, range_);
     } else {
@@ -148,7 +202,7 @@ class Predictor {
   inline bool SupportsDenseFloat() const {
     const bool use_early_stop =
         (early_stop_ptr_->round_period > 0 && early_stop_ptr_->round_period <= range_.num_iteration);
-    return !predict_leaf_index_ && !predict_contrib_ && !use_early_stop &&
+    return !predict_leaf_index_ && !predict_contrib_ && !predict_interactions_ && !use_early_stop &&
            boosting_->SupportsDenseFloatPredict();
   }
 
@@ -171,7 +225,7 @@ class Predictor {
   }
 
   inline int num_feature() const { return num_feature_; }
-  inline int num_pred_one_row() const { return num_pred_one_row_; }
+  inline int64_t num_pred_one_row() const { return num_pred_one_row_; }
   inline int num_trees_in_range() const {
     return range_.num_iteration * boosting_->NumModelPerIteration();
   }
@@ -189,13 +243,13 @@ class Predictor {
     if (!writer->Init()) {
       Log::Fatal("Prediction results file %s cannot be created", result_filename);
     }
-    const int num_pred = num_pred_one_row_;
+    const int64_t num_pred = num_pred_one_row_;
     PredictFileInBatches(data_filename, header, disable_shape_check, precise_float_parser,
                          [&writer, num_pred](data_size_t num_rows, const double* results) {
       std::vector<std::string> result_to_write(num_rows);
       #pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(static)
       for (data_size_t i = 0; i < num_rows; ++i) {
-        const double* row = results + static_cast<size_t>(i) * num_pred;
+        const double* row = results + static_cast<size_t>(i) * static_cast<size_t>(num_pred);
         result_to_write[i] = Common::Join<double>(std::vector<double>(row, row + num_pred), "\t");
       }
       for (data_size_t i = 0; i < num_rows; ++i) {
@@ -234,15 +288,21 @@ class Predictor {
   void PredictFileInBatches(const char* data_filename, bool header, bool disable_shape_check, bool precise_float_parser,
                             const std::function<void(data_size_t, const double*)>& sink) {
     auto label_idx = header ? -1 : boosting_->LabelIdx();
-    auto parser = std::unique_ptr<Parser>(Parser::CreateParser(data_filename, header, boosting_->MaxFeatureIdx() + 1, label_idx,
+    const int expected_cols = boosting_->ExpectedInputNumFeatures();
+    auto parser = std::unique_ptr<Parser>(Parser::CreateParser(data_filename, header, expected_cols, label_idx,
                                                                precise_float_parser, boosting_->ParserConfigStr()));
 
     if (parser == nullptr) {
       Log::Fatal("Could not recognize the data format of data file %s", data_filename);
     }
-    if (!header && !disable_shape_check && parser->NumFeatures() != boosting_->MaxFeatureIdx() + 1) {
+    if (!header && !disable_shape_check && parser->NumFeatures() != expected_cols) {
       Log::Fatal("The number of features in data (%d) is not the same as it was in training data (%d).\n" \
-                 "You can set ``predict_disable_shape_check=true`` to discard this error, but please be aware what you are doing.", parser->NumFeatures(), boosting_->MaxFeatureIdx() + 1);
+                 "You can set ``predict_disable_shape_check=true`` to discard this error, but please be aware what you are doing.", parser->NumFeatures(), expected_cols);
+    }
+    if (has_embedded_transform() && (!header || !boosting_->ParserConfigStr().empty()) &&
+        parser->NumFeatures() < expected_raw_features()) {
+      Log::Fatal("The number of features in data (%d) is fewer than the model's embedded transform raw features (%d).",
+                 parser->NumFeatures(), expected_raw_features());
     }
     TextReader<data_size_t> predict_data_reader(data_filename, header);
     std::vector<int> feature_remapper(parser->NumFeatures(), -1);
@@ -259,7 +319,13 @@ class Predictor {
         header_mapper[header_words[i]] = i;
       }
       const auto& fnames = boosting_->FeatureNames();
-      for (int i = 0; i < static_cast<int>(fnames.size()); ++i) {
+      const int map_limit = std::min<int>(static_cast<int>(fnames.size()), expected_cols);
+      std::vector<uint8_t> mapped_raw;
+      const int raw_limit = expected_raw_features();
+      if (has_embedded_transform()) {
+        mapped_raw.assign(static_cast<size_t>(raw_limit), 0);
+      }
+      for (int i = 0; i < map_limit; ++i) {
         // a header naming more columns than the data lines hold cannot place the extra names
         if (header_mapper.count(fnames[i]) > 0 &&
             header_mapper.at(fnames[i]) >= static_cast<int>(feature_remapper.size())) {
@@ -269,6 +335,52 @@ class Predictor {
           Log::Warning("Feature (%s) is missed in data file. If it is weight/query/group/ignore_column, you can ignore this warning.", fnames[i].c_str());
         } else {
           feature_remapper[header_mapper.at(fnames[i])] = i;
+          if (has_embedded_transform() && i < raw_limit) {
+            mapped_raw[static_cast<size_t>(i)] = 1;
+          }
+        }
+      }
+      if (has_embedded_transform()) {
+        if (cat_ctr_pool_ != nullptr) {
+          for (int32_t c : cat_ctr_pool_->referenced_cols) {
+            if (!mapped_raw[static_cast<size_t>(c)]) {
+              Log::Fatal("Embedded CatCTR pool raw feature index %d (%s) is missing from data file header.",
+                         c, (c < static_cast<int32_t>(fnames.size())) ? fnames[c].c_str() : "");
+            }
+          }
+        }
+        if (feature_pool_ != nullptr) {
+          for (int32_t c : feature_pool_->referenced_cols) {
+            if (c < raw_limit && !mapped_raw[static_cast<size_t>(c)]) {
+              Log::Fatal("Embedded FeaturePool raw feature index %d (%s) is missing from data file header.",
+                         c, (c < static_cast<int32_t>(fnames.size())) ? fnames[c].c_str() : "");
+            }
+          }
+        }
+        if (oblique_pool_ != nullptr) {
+          for (int32_t c : oblique_pool_->referenced_cols) {
+            if (c < raw_limit && !mapped_raw[static_cast<size_t>(c)]) {
+              Log::Fatal("Embedded oblique pool raw feature index %d (%s) is missing from data file header.",
+                         c, (c < static_cast<int32_t>(fnames.size())) ? fnames[c].c_str() : "");
+            }
+          }
+          if (oblique_pool_->na_summary_blocks > 0) {
+            const int32_t na_lim = std::min<int32_t>(oblique_pool_->EffectiveNaRawLimit(), raw_limit);
+            for (int32_t c = 0; c < na_lim; ++c) {
+              if (!mapped_raw[static_cast<size_t>(c)]) {
+                Log::Fatal("Embedded oblique NA summary feature index %d (%s) is missing from data file header.",
+                           c, (c < static_cast<int32_t>(fnames.size())) ? fnames[c].c_str() : "");
+              }
+            }
+          }
+        }
+        if (!disable_shape_check) {
+          for (int32_t c = 0; c < raw_limit; ++c) {
+            if (!mapped_raw[static_cast<size_t>(c)]) {
+              Log::Fatal("Embedded transform raw feature index %d (%s) is missing from data file header.",
+                         c, (c < static_cast<int32_t>(fnames.size())) ? fnames[c].c_str() : "");
+            }
+          }
         }
       }
       for (int i = 0; i < static_cast<int>(feature_remapper.size()); ++i) {
@@ -306,26 +418,34 @@ class Predictor {
     };
 
     std::vector<double> results;
+    const size_t row_bytes =
+        std::max<size_t>(1u, static_cast<size_t>(num_pred_one_row_)) * sizeof(double);
+    const data_size_t max_sub_rows = std::max<data_size_t>(
+        1, static_cast<data_size_t>((size_t(256) << 20) / row_bytes));
     std::function<void(data_size_t, const std::vector<std::string>&)>
-        process_fun = [&parser_fun, &sink, &results, this](
+        process_fun = [&parser_fun, &sink, &results, max_sub_rows, this](
                           data_size_t, const std::vector<std::string>& lines) {
       std::vector<std::pair<int, double>> oneline_features;
-      const data_size_t num_rows = static_cast<data_size_t>(lines.size());
-      // zeroed: contributions accumulate into the output
-      results.assign(static_cast<size_t>(num_rows) * num_pred_one_row_, 0.0);
-      OMP_INIT_EX();
-      #pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(static) firstprivate(oneline_features)
-      for (data_size_t i = 0; i < num_rows; ++i) {
-        OMP_LOOP_EX_BEGIN();
-        oneline_features.clear();
-        // parser
-        parser_fun(lines[i].c_str(), &oneline_features);
-        // predict
-        predict_fun_(oneline_features, results.data() + static_cast<size_t>(i) * num_pred_one_row_);
-        OMP_LOOP_EX_END();
+      const data_size_t total_rows = static_cast<data_size_t>(lines.size());
+      for (data_size_t offset = 0; offset < total_rows; offset += max_sub_rows) {
+        const data_size_t num_rows = std::min<data_size_t>(max_sub_rows, total_rows - offset);
+        // zeroed: contributions and interactions accumulate into the output
+        results.assign(static_cast<size_t>(num_rows) * static_cast<size_t>(num_pred_one_row_), 0.0);
+        OMP_INIT_EX();
+        #pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(static) firstprivate(oneline_features)
+        for (data_size_t i = 0; i < num_rows; ++i) {
+          OMP_LOOP_EX_BEGIN();
+          oneline_features.clear();
+          // parser
+          parser_fun(lines[offset + i].c_str(), &oneline_features);
+          // predict
+          predict_fun_(oneline_features,
+                       results.data() + static_cast<size_t>(i) * static_cast<size_t>(num_pred_one_row_));
+          OMP_LOOP_EX_END();
+        }
+        OMP_THROW_EX();
+        sink(num_rows, results.data());
       }
-      OMP_THROW_EX();
-      sink(num_rows, results.data());
     };
     EnsurePredictFunctions();
     predict_data_reader.ReadAllAndProcessParallel(process_fun);
@@ -347,7 +467,7 @@ class Predictor {
         predict_fun_ = [this, KSparseThreshold](
                            const std::vector<std::pair<int, double>>& features,
                            double* output) {
-          if (num_feature_ > kSparseFeatureThreshold &&
+          if (!has_embedded_transform() && num_feature_ > kSparseFeatureThreshold &&
               features.size() < KSparseThreshold) {
             auto buf = CopyToPredictMap(features);
             boosting_->PredictLeafIndexByMapInRange(buf, output, range_);
@@ -357,6 +477,13 @@ class Predictor {
               boosting_->PredictLeafIndexInRange(buf, output, range_);
             });
           }
+        };
+      } else if (predict_interactions_) {
+        predict_fun_ = [this](const std::vector<std::pair<int, double>>& features,
+                              double* output) {
+          WithPredictBuffer(features, [&](const double* buf) {
+            boosting_->PredictInteractionsInRange(buf, output, range_);
+          });
         };
       } else if (predict_contrib_) {
         predict_fun_ = [this](const std::vector<std::pair<int, double>>& features,
@@ -376,7 +503,7 @@ class Predictor {
         predict_fun_ = [this, KSparseThreshold](
                            const std::vector<std::pair<int, double>>& features,
                            double* output) {
-          if (num_feature_ > kSparseFeatureThreshold &&
+          if (!has_embedded_transform() && num_feature_ > kSparseFeatureThreshold &&
               features.size() < KSparseThreshold) {
             auto buf = CopyToPredictMap(features);
             boosting_->PredictRawByMapInRange(buf, output, early_stop_ptr_, range_);
@@ -390,7 +517,7 @@ class Predictor {
         predict_fun_ = [this, KSparseThreshold](
                            const std::vector<std::pair<int, double>>& features,
                            double* output) {
-          if (num_feature_ > kSparseFeatureThreshold &&
+          if (!has_embedded_transform() && num_feature_ > kSparseFeatureThreshold &&
               features.size() < KSparseThreshold) {
             auto buf = CopyToPredictMap(features);
             boosting_->PredictByMapInRange(buf, output, early_stop_ptr_, range_);
@@ -442,6 +569,24 @@ class Predictor {
   }
 
   void CopyToPredictBuffer(double* pred_buf, const std::vector<std::pair<int, double>>& features) const {
+    if (has_embedded_transform()) {
+      const int raw_limit = expected_raw_features();
+      for (const auto& feature : features) {
+        if (feature.first >= 0 && feature.first < raw_limit) {
+          pred_buf[feature.first] = feature.second;
+        }
+      }
+      if (cat_ctr_pool_ != nullptr) {
+        cat_ctr_pool_->ComputeCTRRow(pred_buf, pred_buf + cat_ctr_pool_->num_raw_features);
+      }
+      if (feature_pool_ != nullptr) {
+        feature_pool_->ComputeFeaturesRow(pred_buf, pred_buf + feature_pool_->num_input_features);
+      }
+      if (oblique_pool_ != nullptr) {
+        oblique_pool_->ComputeProjectionsRow(pred_buf, pred_buf + oblique_pool_->num_raw_features);
+      }
+      return;
+    }
     for (const auto &feature : features) {
       if (feature.first >= 0 && feature.first < num_feature_) {
         pred_buf[feature.first] = feature.second;
@@ -450,6 +595,22 @@ class Predictor {
   }
 
   void ClearPredictBuffer(double* pred_buf, size_t buf_size, const std::vector<std::pair<int, double>>& features) const {
+    if (has_embedded_transform()) {
+      const int raw_limit = expected_raw_features();
+      if (features.size() > static_cast<size_t>(raw_limit / 2)) {
+        std::memset(pred_buf, 0, sizeof(double) * static_cast<size_t>(raw_limit));
+      } else {
+        for (const auto& feature : features) {
+          if (feature.first >= 0 && feature.first < raw_limit) {
+            pred_buf[feature.first] = 0.0;
+          }
+        }
+      }
+      if (num_feature_ > raw_limit) {
+        std::memset(pred_buf + raw_limit, 0, sizeof(double) * static_cast<size_t>(num_feature_ - raw_limit));
+      }
+      return;
+    }
     if (features.size() > static_cast<size_t>(buf_size / 2)) {
       std::memset(pred_buf, 0, sizeof(double)*(buf_size));
     } else {
@@ -463,6 +624,31 @@ class Predictor {
 
   std::unordered_map<int, double> CopyToPredictMap(const std::vector<std::pair<int, double>>& features) const {
     std::unordered_map<int, double> buf;
+    if (has_embedded_transform()) {
+      const int raw_limit = expected_raw_features();
+      std::vector<double> full(static_cast<size_t>(num_feature_), 0.0);
+      for (const auto& feature : features) {
+        if (feature.first >= 0 && feature.first < raw_limit) {
+          full[static_cast<size_t>(feature.first)] = feature.second;
+          buf[feature.first] = feature.second;
+        }
+      }
+      if (cat_ctr_pool_ != nullptr) {
+        cat_ctr_pool_->ComputeCTRRow(full.data(), full.data() + cat_ctr_pool_->num_raw_features);
+      }
+      if (feature_pool_ != nullptr) {
+        feature_pool_->ComputeFeaturesRow(full.data(), full.data() + feature_pool_->num_input_features);
+      }
+      if (oblique_pool_ != nullptr) {
+        oblique_pool_->ComputeProjectionsRow(full.data(), full.data() + oblique_pool_->num_raw_features);
+      }
+      for (int j = raw_limit; j < num_feature_; ++j) {
+        if (full[static_cast<size_t>(j)] != 0.0) {
+          buf[j] = full[static_cast<size_t>(j)];
+        }
+      }
+      return buf;
+    }
     for (const auto &feature : features) {
       if (feature.first < num_feature_) {
         buf[feature.first] = feature.second;
@@ -484,8 +670,12 @@ class Predictor {
   bool is_raw_score_ = false;
   bool predict_leaf_index_ = false;
   bool predict_contrib_ = false;
+  bool predict_interactions_ = false;
   int num_feature_;
-  int num_pred_one_row_;
+  int64_t num_pred_one_row_;
+  const EmbeddedCatCTRPool* cat_ctr_pool_ = nullptr;
+  const EmbeddedFeaturePool* feature_pool_ = nullptr;
+  const EmbeddedObliquePool* oblique_pool_ = nullptr;
   mutable std::vector<std::vector<double, Common::AlignmentAllocator<double, kAlignedSize>>> predict_buf_;
 };
 

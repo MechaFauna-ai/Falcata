@@ -18,16 +18,23 @@ if [[ $OS_NAME == "macos" ]]; then
     # macOS 26 SDK from Xcode 26.
     xcode_path="/Applications/Xcode_26.6.app/Contents/Developer"
     sudo xcode-select -s "${xcode_path}" || exit 1
-    if  [[ $COMPILER == "clang" ]]; then
-        brew install libomp
-    else  # gcc
-        brew install 'gcc@14'
-    fi
-    if [[ $TASK == "mpi" ]]; then
-        brew install open-mpi
-    fi
-    if [[ $TASK == "swig" ]]; then
-        brew install swig
+    if [[ $ARCH == "x86_64" ]]; then
+        # Homebrew has no bottles for Intel Macs: 'brew install' compiles the
+        # formula and every outdated dependency of it, which outlasts the job
+        # shellcheck source=.ci/setup-macos-intel.sh
+        source "$(dirname "${BASH_SOURCE[0]}")/setup-macos-intel.sh"
+    else
+        if  [[ $COMPILER == "clang" ]]; then
+            brew install libomp
+        else  # gcc
+            brew install 'gcc@14'
+        fi
+        if [[ $TASK == "mpi" ]]; then
+            brew install open-mpi
+        fi
+        if [[ $TASK == "swig" ]]; then
+            brew install swig
+        fi
     fi
 else  # Linux
     if type -f apt > /dev/null 2>&1; then

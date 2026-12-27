@@ -60,3 +60,42 @@ def test_cuda_monotone_constraints_hold_with_categorical_features(seed, objectiv
     }
     booster = flc.train(params, flc.Dataset(X, y, categorical_feature=[0, 1, 2], params=params), num_boost_round=10)
     assert _worst_violation(booster, X, constraints) >= -1e-12
+
+
+@pytest.mark.parametrize("seed", range(3))
+@pytest.mark.parametrize("quant_mode", ["fixedpoint", "stochastic"])
+@pytest.mark.parametrize("objective", ["regression", "poisson"])
+def test_cuda_monotone_constraints_hold_with_categorical_quantized(seed, quant_mode, objective):
+    X, y, constraints = _data(seed, objective)
+    params = {
+        "objective": objective,
+        "device_type": "cuda",
+        "monotone_constraints": constraints,
+        "num_leaves": 31,
+        "max_bin": 255,
+        "learning_rate": 0.1,
+        "quant_mode": quant_mode,
+        "deterministic": True,
+        "verbose": -1,
+    }
+    booster = flc.train(params, flc.Dataset(X, y, categorical_feature=[0, 1, 2], params=params), num_boost_round=10)
+    assert _worst_violation(booster, X, constraints) >= -1e-12
+
+
+@pytest.mark.parametrize("quant_mode", ["none", "fixedpoint", "stochastic"])
+def test_cuda_monotone_intermediate_with_categorical_features(quant_mode):
+    X, y, constraints = _data(0, "poisson")
+    params = {
+        "objective": "poisson",
+        "device_type": "cuda",
+        "monotone_constraints": constraints,
+        "monotone_constraints_method": "intermediate",
+        "num_leaves": 31,
+        "max_bin": 255,
+        "learning_rate": 0.1,
+        "quant_mode": quant_mode,
+        "deterministic": True,
+        "verbose": -1,
+    }
+    booster = flc.train(params, flc.Dataset(X, y, categorical_feature=[0, 1, 2], params=params), num_boost_round=10)
+    assert _worst_violation(booster, X, constraints) >= -1e-12

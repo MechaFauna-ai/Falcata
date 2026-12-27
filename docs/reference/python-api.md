@@ -27,6 +27,9 @@ Dataset(
     params=None,
     free_raw_data=True,
     position=None,
+    label_upper_bound=None,
+    era=None,
+    constraint_group=None,
 )
 ```
 
@@ -36,16 +39,19 @@ Dataset(
 | Method | Description |
 | --- | --- |
 | `construct()` | Materialize bin mappers and binned columns immediately (otherwise constructed lazily on first `train()`). |
-| `create_valid(data, label=None, weight=None, group=None, init_score=None, params=None, position=None)` | Create a validation `Dataset` aligned to `self`'s bins. |
+| `create_valid(data, label=None, weight=None, group=None, init_score=None, params=None, position=None, label_upper_bound=None, era=None, constraint_group=None)` | Create a validation `Dataset` aligned to `self`'s bins. |
 | `subset(used_indices, params=None)` | Return a row subset `Dataset` referencing `self`. |
 | `add_features_from(other)` | Append features from another `Dataset` with matching row count. |
 | `save_binary(filename)` | Save binned dataset to a LightGBM-compatible binary `.dataset` cache. |
 | `free_device_data()` | Release cached CUDA device-side bin buffers owned by this `Dataset`. |
 | `set_label(label)` / `get_label()` | Set or retrieve target labels (1-D or 2-D for `multi_regression`). |
+| `set_label_upper_bound(label_upper_bound)` / `get_label_upper_bound()` | Set or retrieve upper survival bounds (float32, preserving `+inf`) for censored `survival_aft`. Pass `None` to clear. |
 | `set_weight(weight)` / `get_weight()` | Set or retrieve per-row sample weights. |
 | `set_init_score(init_score)` / `get_init_score()` | Set or retrieve base margin scores. |
 | `set_group(group)` / `get_group()` | Set or retrieve query group sizes (for ranking). |
 | `set_position(position)` / `get_position()` | Set or retrieve item positions (for position-debiased ranking). |
+| `set_era(era)` / `get_era()` | Set or retrieve integer era IDs (for era splitting, `era_corr` / `era_sharpe`, and per-era feature-neutral boosting). |
+| `set_constraint_group(constraint_group)` / `get_constraint_group()` | Set or retrieve binary protected-group indicators (for `fairgbm` fairness-constrained boosting and disparity metrics). |
 | `set_field(field_name, data)` / `get_field(field_name)` | Generic getter/setter for dataset metadata fields. |
 | `set_feature_name(feature_name)` / `get_feature_name()` | Set or retrieve feature names. |
 | `set_categorical_feature(categorical_feature)` | Declare categorical feature indices or names before construction. |
@@ -81,6 +87,12 @@ Booster(
 | `add_valid(data, name)` | Attach a validation `Dataset` under `name`. |
 | `set_train_data_name(name)` | Rename the training dataset label in evaluation logs. |
 | `reset_parameter(params)` | Dynamically update supported parameters mid-training. |
+| `set_row_mult(row_mult)` | Activate, replace, or clear (`None`) a 1-byte-per-row `uint8` sample multiplicity vector on this booster. |
+| `set_oblique_pool(pool, *, num_raw_features=None, raw_col_indices=None, zero_terms=False, na_summary_blocks=0, na_raw_limit=0)` | Embed a fitted `ObliquePool` (and/or row-missingness summary) natively inside the C++ `Booster`. |
+| `clear_oblique_pool()` / `has_oblique_pool` / `oblique_pool_info()` | Remove or query (`(num_raw_features, num_projections)` or `None`) an embedded `ObliquePool`. |
+| `set_cat_ctr_pool(pool)` / `clear_cat_ctr_pool()` / `has_cat_ctr_pool` / `cat_ctr_pool_info()` | Embed, remove, or query (`(num_raw_features, num_ctr_features)` or `None`) a fitted `CatCTRPool`. |
+| `set_feature_pool(pool)` / `clear_feature_pool()` / `has_feature_pool` / `feature_pool_info()` | Embed, remove, or query (`(num_input_features, num_generated_features)` or `None`) a fitted `FeaturePool`. |
+| `set_feature_views(datasets)` | Attach rotating per-tree `Dataset` feature views (for CatBoost-style ordered/per-tree views). |
 | `eval(data, name, feval=None)` / `eval_train(feval=None)` / `eval_valid(feval=None)` | Evaluate built-in and/or custom metrics. |
 | `refit(data, label, decay_rate=0.9, ...)` | Update leaf values of existing tree structures on new data. |
 | `shuffle_models(start_iteration=0, end_iteration=-1)` | Shuffle tree order within the specified iteration range. |
@@ -105,25 +117,44 @@ booster.predict(
     raw_score=False,
     pred_leaf=False,
     pred_contrib=False,
+    pred_interactions=False,  # pairwise TreeSHAP interaction tensor (N, F+1, F+1)
     data_has_header=False,
     validate_features=False,
-    device=None,          # None (auto) | "cuda" | "cpu"
-    deterministic=None,   # None | True (tree order) | False (pairwise GPU)
+    device=None,              # None (auto) | "cuda" | "cpu"
+    deterministic=None,       # None | True (tree order) | False (pairwise GPU)
     **kwargs,
 )
 ```
 
+Additional uncertainty prediction methods on `Booster`:
+
+| Method | Description |
+| --- | --- |
+| `predict_virtual_ensemble(data, virtual_ensembles_count=10, predict_type="total_uncertainty", ...)` | Single-pass virtual-ensemble uncertainty or member predictions: `predict_type="total_uncertainty"` (aliases `"TotalUncertainty"`, `"uncertainty"`) returns aggregated uncertainty summaries (e.g., `[mean, knowledge_var, data_var]` for `rmse_with_uncertainty` or `[mean, knowledge_var]` for scalar regression), and `"virt_ensembles"` (aliases `"VirtEnsembles"`, `"members"`) returns per-member predictions. |
+| `predict_pgbm(data, *, start_iteration=0, num_iteration=None, tree_correlation=None, init_var=None, ...)` | Return `(mean, variance)` via PGBM leaf variance propagation (`pgbm_leaf_variance=True`). |
+| `predict_pgbm_interval(data, *, alpha=0.1, ...)` | Return `(mean, lower, upper)` Gaussian prediction intervals from PGBM `(mean, variance)`. |
+| `calibrate_pgbm(data, label, *, sample_weight=None, ..., update_booster=True, ...)` | Optimize PGBM `tree_correlation` on a validation set by minimizing NLL. |
+| `predict_dist_interval(data, *, alpha=0.1, family=None, ...)` | Return `(point, lower, upper)` analytical prediction intervals for `objective="distributional"` models. |
+
 See [GPU Inference & `predict_many`](../guides/gpu-inference.md) for full details on `device`, `deterministic`, device arrays, and `Booster.cuda_predict_stats`.
 
-#### Serialization Methods
+#### Serialization & Native Export Methods
 
 | Method | Description |
 | --- | --- |
 | `save_model(filename, num_iteration=None, start_iteration=0, importance_type="split", format="auto", **binary_kwargs)` | Save to `.falb` or LightGBM text (`format="auto"|"falb"|"txt"`). |
-| `model_to_binary(num_iteration=None, start_iteration=0, importance_type="split", with_stats=False, with_diagnostics=False, f32_leaves=False, compress_level=6)` | Serialize to FALB `bytes`. |
-| `model_from_binary(model_bin)` | Load booster in-place from FALB `bytes`. |
-| `model_to_string(num_iteration=None, start_iteration=0, importance_type="split")` | Serialize to LightGBM `version=v4` text string. |
-| `model_from_string(model_str)` | Load booster in-place from a LightGBM text string. |
+| `model_to_binary(num_iteration=None, start_iteration=0, importance_type="split", with_stats=False, with_diagnostics=False, f32_leaves=False, compress_level=6)` | Serialize to FALB `bytes` (or `FLCC` for composite boosters; natively supports pure and mixed `linear_tree` models). |
+| `model_from_binary(model_bin)` | Load booster in-place from FALB or `FLCC` `bytes`. |
+| `model_to_string(num_iteration=None, start_iteration=0, importance_type="split")` | Serialize to LightGBM `version=v4` (or `composite`) text string. |
+| `model_from_string(model_str)` | Load booster in-place from a LightGBM or `composite` text string. |
+| `export_onnx(filename=None, start_iteration=0, num_iteration=None, model_name="falcata_model", raw_score=False)` | Zero-dependency native C++ ONNX-ML `TreeEnsemble` export (returns `bytes` and optionally writes `filename`). |
+| `export_treelite_json(filename=None, start_iteration=0, num_iteration=None, expand_pools=True, raw_score=False)` | Zero-dependency native C++ Treelite v4/v5 JSON export (returns `str` and optionally writes `filename`). |
+| `to_treelite(start_iteration=0, num_iteration=None, expand_pools=True, raw_score=False)` | Return a live `treelite.Model` constructed from `export_treelite_json()` (requires optional `treelite` package). |
+| `export_pmml(filename=None, start_iteration=0, num_iteration=None, model_name="falcata_model", raw_score=False)` | Zero-dependency native C++ PMML 4.4 XML export (returns `str` and optionally writes `filename`). |
+| `export_fpga(out_dir, *, target="generic", clock_ns=4.0, input="float32", frac_bits="auto", tolerance=1e-6, reload="none", share_comparators=True, axi_stream=False, emit_argmax=False, **kwargs)` | Compile to synthesisable Verilog-2001 FPGA RTL, golden testbench, and `report.json` (`FLC_BoosterExportFpga`). Also available as `falcata.export_fpga(booster, out_dir, ...)`. |
+| `is_composite` / `composite_kind` | Properties indicating whether the booster is a native C++ `CompositeBoosting` (`"additive_residual"` or `"l2_residual_stack"`). |
+| `Booster.create_composite_additive(primary, secondary, *, clip_bounds=None, fallback_intercept=0.0, objective=None)` | Compile an additive-residual (optionally clipped) `CompositeBoosting` booster in C++ with single-pass `ConvertOutput`. |
+| `Booster.create_composite_l2_stack(l1_strided, l2_residual, *, weights, intercept=0.0, sig_scale=1.0, top_col_indices=(), objective=None)` | Compile an L2 residual stacked `CompositeBoosting` booster in C++ with native L2 meta-feature assembly and single-pass `ConvertOutput`. |
 
 ---
 
@@ -143,11 +174,17 @@ falcata.train(
     keep_training_booster=False,
     callbacks=None,
     eval_freq=1,
-) -> Booster
+    row_mult=None,
+    compression=None,
+    compression_kwargs=None,
+    feature_views=None,
+) -> Union[Booster, CompressedModel]
 ```
 
 - `eval_freq`: Evaluate validation sets every `eval_freq` iterations (default `1`).
 - `init_model`: Path or `Booster` to continue training from.
+- `row_mult`: Optional 1-D `uint8` sample multiplicity vector (`0` = excluded, `1` = 1×, `2..255` = zero-copy multiplicity).
+- `compression` / `compression_kwargs`: Optional lossless compressor name (e.g. `"dynamic"`, `"optimal"`, `"v-quickscorer"`, `"lossless-encoding"`) and keyword arguments; when set, returns the `CompressedModel` directly (automatically sampling `X_sample` from `train_set` for `"dynamic"`/`"auto"`).
 
 ### `falcata.cv` & `falcata.CVBooster`
 
@@ -168,10 +205,15 @@ falcata.cv(
     callbacks=None,
     eval_train_metric=False,
     return_cvbooster=False,
+    *,
+    batched="auto",            # "auto" | True | False
+    early_stopping_mode="mean",# "mean" | "per_fold"
+    return_oof=False,
+    seeds="shared",            # "shared" | "per_member"
 ) -> Dict[str, Any]
 ```
 
-Returns a dictionary mapping `"<valid|train> <metric>-mean"` and `"<valid|train> <metric>-stdv"` to per-iteration lists, plus `"cvbooster"` (`CVBooster`) when `return_cvbooster=True`. `CVBooster` exposes `.boosters`, `save_model()`, `model_to_string()`, `model_from_string()`, and proxies `Booster` methods across all fold boosters.
+Uses native C++ `KFold`/`StratifiedKFold`/`GroupKFold` (`FLC_BuildFoldIds`) and `TimeSeriesSplit` without requiring `scikit-learn`. Under `batched="auto"` / `batched=True` on CUDA, supports regression L2 (`l2`/`rmse`), binary (`binary_logloss`), focal (`binary_focal`), multiclass (`multi_logloss`/`multi_error`), and ranking (`lambdarank`/`rank_xendcg` with a single `eval_at` cutoff) across both complete fold partitions and chronological contiguous training ranges (`TimeSeriesSplit`). Returns a dictionary mapping `"<valid|train> <metric>-mean"` and `"<valid|train> <metric>-stdv"` to per-iteration lists, plus `"cvbooster"` (`CVBooster`) when `return_cvbooster=True`, `"oof_predictions"` (`(N,)` or `(N, C)` for multiclass, with `NaN` on unvalidated burn-in/gap rows) when `return_oof=True`, and `"best_iterations"` when `early_stopping_mode="per_fold"`. `CVBooster` exposes `.boosters`, `save_model()`, `model_to_string()`, `model_from_string()`, and proxies `Booster` methods across all fold boosters.
 
 ### `falcata.predict_many`
 
@@ -224,6 +266,8 @@ FalcataRegressor(
     random_state=None,
     n_jobs=None,
     importance_type="split",
+    compression=None,
+    compression_kwargs=None,
     **kwargs,  # any Falcata parameter: quant_mode, quant_bins, cuda_precision, cuda_plan, num_gpu, ...
 )
 ```
@@ -244,34 +288,514 @@ Accept `client: distributed.Client` in `__init__` and expose `fit()`, `predict()
 
 ---
 
-## Foreign Importers & Oblique Projections
+## Diverse Ensembles, Pure-Tree AutoML & Batched Ensembles
 
-### `falcata.from_xgboost` & `falcata.from_catboost`
+### `falcata.DiverseEnsemble`, `ModelSpec` & `SelectionResult`
+
+```python
+falcata.DiverseEnsemble(
+    *,
+    task="binary",                         # "binary" | "regression" | "multiclass"
+    num_class=None,                        # inferred from y for multiclass when omitted
+    specs=None,                            # Optional[Sequence[ModelSpec]]
+    preset="standard",                     # "fast" | "standard" | "automl" | "max" | "tabarena"
+    base_params=None,
+    nfold=5,                               # int >= 2 or "auto"
+    num_boost_round=500,
+    early_stopping_rounds=50,
+    selector="nn_logistic",                # auto-switches to "nn_ridge" for regression
+    include_oblique=True,
+    oblique_projections=128,
+    oblique_density=(2.0, 3.0, 5.0),
+    oblique_supervised_fraction="auto",
+    oblique_ridge_lambda=10.0,
+    missing_summary="auto",                # "auto" | True | False
+    include_linear_trees="auto",           # "auto" | True | False
+    meta_learner=None,                     # None ("auto" on max/tabarena when compression=None, "linear" otherwise) | "linear" | "gbdt_residual" | "auto"
+    l2_eval_mode="fast",                   # "fast" (shared-L1 OOF gate) | "nested" (strictly outer-label-isolated nested CV gate, ~(nfold+1)x cost)
+    batch_mode="all_at_once",              # "all_at_once" | "by_family"
+    device_type="cuda",
+    seed=42,
+    compression=None,
+    compression_kwargs=None,
+    imbalance="auto",                      # "auto" | True | False
+    imbalance_threshold=0.15,
+    tomek_max_pairs=500_000_000,
+    threshold_metric="f1",
+    threshold_beta=1.0,
+    cat_ctr="auto",                        # "auto" | True | False
+    cat_ctr_max_order="auto",              # "auto" | 1 | 2
+    cat_ctr_max_pairs="auto",              # "auto" or int >= 0
+    cat_ctr_priors="auto",                 # "auto" or Sequence[float]
+    cat_ctr_nested="auto",                 # "auto" | True | False (schema-aligned nested fold-clean CatCTR)
+    cat_high_card_threshold=255,
+    small_n_scaling=True,
+    auto_max_bin=True,
+    skewed_target="auto",                  # "auto" | True | False (regression)
+    promote_binary_cats=True,
+    feature_interactions="auto",           # "auto" | True | False
+    groupby_aggs="auto",                   # "auto" | True | False
+    freq_encoding="auto",                  # "auto" | True | False
+    row_stats="auto",                      # "auto" | True | False
+    parse_datetimes="auto",                # "auto" | True | False
+    sparse_svd="auto",                     # "auto" | True | False (FeaturePool v4 embedded Sparse SVD)
+    sparse_svd_rank=16,
+    cat_ctr_rsfc=None,                     # None (False) | False | "auto" | True (CatCTRPool v3 RSFC)
+    oblique_rank_gauss=None,               # None ("auto" on max/tabarena, False otherwise) | "auto" | True | False
+    n_repeats=None,                        # None ("auto" on max/tabarena, 1 otherwise) | "auto" | int
+    sparse_pruning="auto",                 # "auto" | True | False
+    sparse_missing_threshold=0.95,
+    sparse_gain_threshold=0.25,
+    sparse_min_oof_gain=1e-4,
+    rff_kernel=None,                       # None ("auto" on max/tabarena when compression=None, False otherwise) | "auto" | True | False
+    rff_n_features=256,
+    neural_tabular=None,                   # None ("auto" up to 3-config TabM-mini zoo on max/tabarena when compression=None, False otherwise) | "auto" | True | False
+    neural_k=8,
+    neural_hidden_dim=0,
+    neural_max_epochs=120,
+    multiclass_temperature="auto",         # "auto" | True | False
+    successive_halving="auto",             # "auto" | True | False
+    stage1_nfold=3,
+    stage1_rounds=200,
+    stage1_early_stopping=30,
+    stage2_top_k=18,
+    time_limit=None,                       # Optional soft wall-clock budget in seconds
+    include_sparse_oblique=None,           # None ("auto" on max/tabarena when compression=None, False otherwise) | "auto" | True | False
+)
+```
+
+Key methods on `DiverseEnsemble`: `fit(X, y, *, fold_ids=None, alphas=None)`, `select(method="nn_ridge", *, alphas=None, top_k=5, caruana_steps=50)`, `optimize_threshold(metric="f1", *, beta=1.0)`, `predict(X, *, raw_score=False, **kwargs)`, `predict_proba(X, **kwargs)`, `predict_classes(X, *, threshold=None, **kwargs)`, `to_booster()`, `compress(method, **kwargs)`, `transform_features(X)`, and `selected_summary()`.
+
+| Symbol | Signature / Fields | Description |
+| --- | --- | --- |
+| `ModelSpec` | `ModelSpec(name, params={}, num_boost_round=None, oblique=False, early_stopping_rounds=None, rows=None, tomek=False, target_transform=None, sparse_pruned=False, archetype=None, mask_interactions=False)` | Candidate family specification for `DiverseEnsemble`. |
+| `SelectionResult` | `method`, `weights`, `intercept`, `alpha`, `oof_metric`, `prediction_space`, `n_selected`, `fit_time_s` | Dataclass returned by `select_ensemble_weights()` and `DiverseEnsemble.select()`. |
+| `default_diverse_specs` | `default_diverse_specs(task="binary", *, has_categoricals=False, include_oblique=True, include_imbalanced=False, preset="standard", na_rate=0.0, n_rows=0, nfold=5, min_class_count=0, num_boost_round=500, early_stopping_rounds=50, selector=None) -> List[ModelSpec]` | Built-in C++ adaptive diverse tree family catalog (`FLC_EnsembleDiverseFamiliesAdaptiveEx`). |
+| `imbalanced_diverse_specs` | `imbalanced_diverse_specs(preset="standard") -> List[ModelSpec]` | Built-in C++ imbalance-aware tree family catalog (`FLC_EnsembleImbalancedFamilies`, presets `"fast"`, `"standard"`, `"automl"`, `"max"`, `"tabarena"`). |
+| `select_ensemble_weights` | `select_ensemble_weights(oof_raw, y, *, task="binary", method="nn_ridge", fold_ids=None, alphas=None, top_k=5, caruana_steps=50, fit_intercept=True, sample_weight=None, num_threads=0) -> SelectionResult` | Fit sparse non-negative ensemble weights and optional intercept from an `(N, M)` OOF matrix. |
+
+See [Diverse Ensembles & AutoML](../guides/diverse-ensembles-automl.md).
+
+### `falcata.Ensemble`, `Bags`, `LogUniform`, `GroupKFold`, `TimeSeriesSplit` & Selection Helpers
+
+| Symbol | Signature | Description |
+| --- | --- | --- |
+| `Ensemble` | `Ensemble(params, members=4, overrides=None, feature_sampling="per_member", pack="lockstep", num_boost_round=None)` | Batched single-GPU / CPU multi-member ensemble trainer (`fit`, `predict`, `to_booster`, `cost_report`). |
+| `Bags` | `Bags(k, rows=None, seeds="per_member", base_seed=42, tomek_links=False, tomek_remove="majority", tomek_standardize=True)` | Member generator for `Ensemble`. |
+| `LogUniform` | `LogUniform(low, high)` (`.sample(k, rng)`) | Log-uniform continuous hyperparameter sampler for `Ensemble(overrides=...)`. |
+| `GroupKFold` | `GroupKFold(groups, k=5)` (`.fold_ids()`, `.split(...)`) | Native C++ balanced group cross-validation splitter (`FLC_BuildFoldIds`). |
+| `TimeSeriesSplit` | `TimeSeriesSplit(n_splits=5, *, max_train_size=None, test_size=None, gap=0)` (`.split(...)`, `.fold_ranges(n_samples)`) | Native chronological expanding/rolling-window cross-validation splitter matching `sklearn.model_selection.TimeSeriesSplit` without requiring `scikit-learn`. |
+| `merge_boosters` | `merge_boosters(boosters, *, weights=None, num_iterations=None, use_best_iteration=True, strided_members=False, intercept=0.0, class_intercepts=None) -> Booster` | Merge compatible single-output or multiclass Boosters into one native `Booster` with optional leaf scaling, strided multi-member output, and scalar or per-class intercept folding. |
+| `fit_non_negative_ridge` | `fit_non_negative_ridge(X, y, *, alpha=1.0, fit_intercept=True, simplex=False, sample_weight=None, max_iter=2000, tol=1e-10, num_threads=0)` | Native C++ non-negative L2 ridge solver. |
+| `fit_non_negative_logistic` | `fit_non_negative_logistic(X, y, *, alpha=0.01, fit_intercept=True, simplex=False, sample_weight=None, max_iter=500, tol=1e-8, num_threads=0)` | Native C++ Projected-Newton non-negative L2 logistic solver. |
+| `fit_caruana_greedy` | `fit_caruana_greedy(X, y, *, metric="mse", max_steps=50, init_top_k=0, sample_weight=None, num_threads=0)` | Native C++ Caruana greedy forward ensemble selection (`"mse"`, `"logloss"`, `"roc_auc"`, `"pr_auc"`). |
+| `fit_multiclass_temperature_cv` | `fit_multiclass_temperature_cv(logits, y, *, sample_weight=None, fold_ids=None, min_temperature=0.25, max_temperature=4.0, min_rel_improve=1e-4, max_iter=50, tol=1e-8, num_threads=0) -> Dict[str, Any]` | Native C++ CV-gated scalar temperature scaling for multiclass logits (`FLC_FitMulticlassTemperatureCV`). |
+| `optimize_binary_threshold` | `optimize_binary_threshold(scores, y, *, metric="f1", beta=1.0, sample_weight=None) -> Dict[str, float]` | Exact $O(N \log N)$ C++ binary decision threshold optimizer (`"f1"`, `"fbeta"`, `"youden"`, `"mcc"`). |
+
+See [Batched GPU Ensembles & All-Folds-at-Once CV](../guides/batched-ensembles.md).
+
+---
+
+## Imbalanced Learning & Unified Row Multiplicities
+
+| Symbol | Signature | Description |
+| --- | --- | --- |
+| `Subsample` | `Subsample(fraction=0.8)` | Bernoulli row subsampling policy (`{0, 1}`). |
+| `Bootstrap` | `Bootstrap()` | Poisson(1) bootstrap bagging policy (`0..255`). |
+| `FoldMask` | `FoldMask(fold_ids, holdout_fold)` | Cross-validation holdout mask (`{0, 1}`). |
+| `BalancedRUS` | `BalancedRUS(ratio=1.0, dynamic=False)` (`.resolve_ratio(y)`) | Random Undersampling policy (`ratio` float or `"auto"`; `dynamic=True` draws per-tree balanced subsets). |
+| `BalancedROS` | `BalancedROS(ratio=1.0, stochastic=True)` (`.resolve_ratio(y)`) | Zero-copy Random Oversampling policy (`1..255` integer multiplicities). |
+| `ImbalanceProfile` | `NamedTuple(minority_rate, minority_label, auto_ratio, is_imbalanced)` | Summary returned by `imbalance_profile()`. |
+| `imbalance_profile` | `imbalance_profile(y, *, sample_weight=None, threshold=0.15) -> ImbalanceProfile` | Summarize binary class imbalance natively (`FLC_EnsembleImbalanceProfile`). |
+| `build_row_mult` | `build_row_mult(y=None, *, num_data=None, rows=None, fold_ids=None, holdout_fold=None, base_mask=None, seed=42, stream_id=0, device="cpu") -> np.ndarray` | Build a unified `uint8` `row_mult` vector using stateless Philox4x32-10 RNG. |
+| `compose_row_mult` | `compose_row_mult(*mults) -> np.ndarray` | Saturating elementwise product ($\min(255, \prod_k m_k[i])$) of `uint8` multiplicity vectors. |
+| `find_tomek_links` | `find_tomek_links(X, y, *, standardize=True, remove="majority", device="auto") -> Tuple[np.ndarray, int, float]` | Exact 2-pass GPU/CPU Tomek-link detector returning `(keep_mult, num_links, elapsed_ms)`. |
+| `find_tomek_links_cv` | `find_tomek_links_cv(X, y, fold_ids, *, standardize=True, remove="majority", device="auto") -> Tuple[np.ndarray, np.ndarray, int, float]` | CV-clean single-pass Tomek-link detector returning `(keep_mult, exempt_fold, num_links, elapsed_ms)`. |
+| `prior_odds_shift` | `prior_odds_shift(true_prior, train_prior) -> float` | Exact Elkan (2001) log-odds shift $\log(\text{odds}(\pi_{\text{true}}) / \text{odds}(\pi_{\text{train}}))$. |
+| `recalibrate_prior` | `recalibrate_prior(preds, *, true_prior, train_prior, is_raw_score=False) -> np.ndarray` | Recalibrate resampled binary predictions back to `true_prior`. |
+
+See [Imbalanced Learning & Unified Row Multiplicities](../guides/imbalanced-learning.md).
+
+---
+
+## Lossless Forest Compression
+
+| Symbol | Signature / Role | Description |
+| --- | --- | --- |
+| `compress` | `compress(model, method, **kwargs) -> CompressedModel` | Compress a `Booster`, `DiverseEnsemble`, or fitted `FalcataModel` using any registered method. |
+| `available_compressors` | `available_compressors() -> Tuple[str, ...]` | Return sorted tuple of all registered compression method names and aliases. |
+| `inspect_booster_structure` | `inspect_booster_structure(booster) -> EnsembleProfile` | Sub-millisecond C++ structural profile (`FLC_BoosterInspectStructure`). |
+| `CompressedModel` | Base class (`.predict(...)`, `.stats`, `.method`, `.to_booster()`, `.save(path)`, `.load(path)`) | Common interface returned by all compressors. |
+| `CompressorStats` | Dataclass (`method`, `compress_time_s`, `original_num_trees`, `original_num_nodes`, `original_num_leaves`, `original_size_bytes`, `compressed_size_bytes`, `extra`, `.compression_ratio`) | Compression summary metrics. |
+| `EnsembleProfile` | Dataclass (`num_trees`, `total_nodes`, `total_leaves`, `min_leaves`, `max_leaves`, `max_depth`, `num_features`, `has_cat`, `has_oblique`, `is_linear`, `per_tree_leaves`, `is_single_output_axis_aligned`, `threshold_dedup_ratio`, `is_heterogeneous_for_hybrid`, ...) | Structural summary returned by `inspect_booster_structure()`. |
+| `AutoCompressedModel` | Returned by `"auto"`, `"dynamic"`, `"optimal"`, `"hybrid"` (`.cpu_method`, `.gpu_method`, `.crossover_rows`, `.last_device_`, `.plan`, `.to_booster()`, `.to_bytes()`, `.from_bytes()`, `.save()`, `.load()`) | Unified C++ auto-compressed model with calibrated CPU↔CUDA router and `.flca` persistence. |
+| `LosslessEncodedModel` | Returned by `"lossless-encoding"` (`.payload`, `.to_booster()`, `.clear_cache()`, `.to_bytes()`, `.from_bytes()`, `.save()`, `.load()`) | Painsky & Rosset entropy-coded `FENC` model (with `POOL` trailer for embedded pools). |
+| `QuickScorerModel` | Returned by `"quickscorer"`, `"v-quickscorer"`, `"rapidscorer"` (`.variant`) | Threshold-sorted bitvector / AVX2 SIMD CPU model (supports embedded pools natively). |
+| `AddModel` | Returned by `"add"` / `"algebraic-decision-diagram"` (`.mode`, `.to_bytes()`, `.from_bytes()`, `.save()`, `.load()`) | Reduced Ordered Algebraic Decision Diagram (`FADD`) model. |
+| `BornAgainModel` | Returned by `"born-again"` (`.booster`, `.mode`, `.to_booster()`, `.num_trees()`, `.trees_to_dataframe()`, `.dump_model()`, `.save()`, `.load()`) | Single functionally identical Born-Again tree backed by a 1-tree `Booster`. |
+| `CompiledFilGpuModel` | Returned by `"compiler-fil"` / `"fil"` (`.benchmark_device_kernel_ms(data, raw_score=False, repeats=30)`) | cuML FIL-style CUDA forest engine (supports embedded pools natively). |
+| `CompiledCModel` | Returned by `"compiler-c"` / `"tl2cgen"` | GCC/Clang-compiled native C shared-library model. |
+| `CompiledLlvmModel` | Returned by `"compiler-llvm"` / `"lleaves"` | Clang-compiled direct SSA LLVM IR model. |
+| `CompiledTensorModel` | Returned by `"compiler-tensor"` / `"hummingbird"` | BLAS GEMM tensor-ops model. |
+
+See [Lossless Forest Compression](../guides/forest-compression.md).
+
+---
+
+## Foreign Importers, Native Export & Embedded Feature Pools
+
+### `falcata.from_xgboost`, `falcata.from_catboost` & `falcata.export_fpga`
 
 ```python
 falcata.from_xgboost(model, feature_names=None) -> Booster
 falcata.from_catboost(model, feature_names=None) -> Booster
+falcata.export_fpga(
+    model,
+    out_dir,
+    *,
+    target="generic",          # "generic" | "xilinx_xc7" | "ecp5" | "gowin"
+    clock_ns=4.0,
+    input="float32",           # "float32" | "binned"
+    frac_bits="auto",
+    tolerance=1e-6,
+    reload="none",             # "none" | "leaves"
+    share_comparators=True,
+    calibration_data=None,
+    max_calib_rows=256,
+    num_synthetic_rows=256,
+    start_iteration=0,
+    num_iteration=None,
+    adder_levels_per_stage=1,
+    axi_stream=False,
+    emit_argmax=False,
+    seed=42,
+    write_test_vectors=True,
+) -> Dict[str, Any]
 ```
 
-Exact conversion of XGBoost (`gbtree`/`dart`) and CatBoost (oblivious numeric) models into native Falcata `Booster`s. See [Model Formats & Importers](../guides/formats-and-compatibility.md).
+Exact import of XGBoost (`gbtree`/`dart`) and CatBoost (oblivious numeric) models into native Falcata `Booster`s, plus first-class synthesisable Verilog-2001 FPGA RTL export (`FLC_BoosterExportFpga`). See [Model Formats, Importers & Native Export](../guides/formats-and-compatibility.md).
 
 ### `falcata.ObliquePool`
 
 ```python
 pool = falcata.ObliquePool(
     num_projections=256,
-    density=3.0,
+    density=3.0,              # scalar or sequence of densities e.g. (2.0, 3.0, 5.0)
     seed=0,
     sample_rows=100_000,
+    rank_gauss=False,         # False | "auto" | True (v2 RankGauss view)
 )
-X_aug = pool.fit_transform(X, dtype=None)
-X_new_aug = pool.transform(X_new, dtype=None, check_schema=True)
+pool.fit(X, y=None, *, supervised_fraction=0.0, ridge_lambda=10.0)
+X_aug = pool.fit_transform(X, dtype=None, *, y=None, supervised_fraction=0.0, ridge_lambda=10.0)
+X_new_aug = pool.transform(X_new, dtype=None, *, check_schema=True)
 pool.save(path)
 pool = falcata.ObliquePool.load(path)
 names = pool.feature_names(base_names=None)
 ```
 
-See [Sparse Oblique Projections](../guides/advanced-features.md#sparse-oblique-projections-obliquepool).
+Embed directly inside a `Booster` via `booster.set_oblique_pool(pool)`. See [Sparse Oblique Projections](../guides/advanced-features.md#sparse-oblique-projections-obliquepool).
+
+### `falcata.CatCTRPool`
+
+```python
+ctr = falcata.CatCTRPool(
+    max_order=2,                    # "auto", 0 (RSFC-only), 1 (1-way), or 2 (1-way + 2-way pairs)
+    max_pairs="auto",               # "auto" or int >= 0
+    pair_selection="supervised",    # "supervised" (target variance) or "unsupervised" (MI/joint-entropy)
+    priors=(1.0, 10.0),             # "auto" or sequence of positive floats
+    n_perms=1,
+    seed=0,
+    num_threads=0,
+    max_rsfc_specs=0,               # > 0 enables v3 k-way Random Subset Feature Compression
+    rsfc_min_gain=0.015,
+    device="cpu",                   # "cpu" | "cuda"
+    gpu_device_id=0,
+)
+X_tr_ctr = ctr.fit_transform(
+    X_train,
+    y_train,
+    categorical_cols=None,
+    numeric_cols=None,
+    num_classes=1,
+    sample_weight=None,
+    fold_ids=None,
+    copy_orig=True,
+    dtype=np.float32,
+    device=None,
+    gpu_device_id=None,
+)
+X_te_ctr = ctr.transform(X_test, copy_orig=True, dtype=np.float32)
+X_fold_ctr = ctr.transform_nested_fold(  # strictly nested fold-clean CTR aligned to pool schema
+    X_train,
+    y_train,
+    fold_ids=fold_ids,
+    target_fold=0,
+    inner_nfold=8,                # explicit override (default: 4)
+    sample_weight=None,
+    seed=None,
+    copy_orig=False,
+    dtype=np.float32,
+)
+ctr.save(path)                # or ctr.to_string()
+ctr = falcata.CatCTRPool.load(path)  # or falcata.CatCTRPool.from_string(text)
+```
+
+Embed directly inside a `Booster` via `booster.set_cat_ctr_pool(ctr)`. See [CatBoost-Style Categorical CTR Pools](../guides/advanced-features.md#catboost-style-categorical-ctr-pools-catctrpool).
+
+### `falcata.FeaturePool`
+
+```python
+fp = falcata.FeaturePool(
+    max_interactions=24,
+    max_groupby_pairs=8,
+    groupby_prior=5.0,
+    min_interaction_gain=0.015,
+    max_freq_cols=0,               # > 0 enables v3 fold-clean frequency encoding
+    min_freq_cardinality=2,
+    enable_row_stats=False,        # True or bitmask enables v3 row-wise summaries
+    enable_low_card_int_groupby=False,
+    svd_rank=0,                    # > 0 enables v4 embedded Sparse Truncated SVD
+    svd_max_terms=4096,
+    svd_seed=42,
+    num_threads=0,
+)
+X_tr_fe = fp.fit_transform(
+    X_train,
+    y_train,
+    numeric_cols=None,
+    categorical_cols=None,
+    num_classes=1,
+    fold_ids=None,
+    copy_orig=True,
+    dtype=np.float32,
+)
+if fp.is_fitted_:
+    X_te_fe = fp.transform(X_test, copy_orig=True, dtype=np.float32)
+    fp.save(path)             # or fp.to_string()
+    fp = falcata.FeaturePool.load(path)  # or falcata.FeaturePool.from_string(text)
+```
+
+Embed directly inside a `Booster` via `booster.set_feature_pool(fp)` (when `fp.is_fitted_` is `True`). See [Native Feature Engineering Pool](../guides/advanced-features.md#native-feature-engineering-pool-featurepool-and-multi-scale-rff-kernel-rffkernelmodel).
+
+### `falcata.RFFKernelModel`
+
+```python
+rff = falcata.RFFKernelModel(
+    task="regression",        # "regression" | "binary" | "multiclass"
+    num_class=1,              # 2..64 when task="multiclass"
+    n_rff=256,                # 8..2048
+    seed=42,
+    lambdas=None,             # optional L2 grid
+    max_iter=None,
+    num_threads=0,
+)
+rff.fit_cv(X_train, y_train, fold_ids, sample_weight=None)
+preds = rff.predict(X_test, raw_score=False, num_threads=None)
+```
+
+Native C++ multi-scale Random Fourier Feature Kernel Ridge / Kernel Logistic / Multiclass MM model (`FLC_RFFKernelFitCV` / `FLC_RFFKernelFitCVMulticlass` / `FLC_RFFKernelPredict` / `FLC_RFFKernelPredictMulticlass`).
+
+### `falcata.NeuralTabularModel`
+
+```python
+nn = falcata.NeuralTabularModel(
+    task="regression",        # "regression" | "binary" | "multiclass"
+    num_class=1,              # 2..64 when task="multiclass"
+    k_members=8,              # 1..16 BatchEnsemble sub-networks
+    hidden_dim=0,             # 0 = auto
+    max_epochs=120,
+    patience=16,
+    learning_rate=2e-3,
+    weight_decay=1e-3,
+    dropout=0.10,
+    device_type="cuda",       # "cuda" | "cpu"
+    seed=42,
+    num_threads=0,
+    time_limit=None,          # optional wall-clock budget in seconds
+)
+nn.fit_cv(X_num_train, X_cat_train, y_train, fold_ids)
+preds = nn.predict(X_num_test, X_cat_test)
+```
+
+Zero-dependency native C++/CUDA TabM-mini BatchEnsemble MLP with per-fold 64-knot RankGauss numeric preprocessing, Periodic Sinusoidal Embeddings (PLR), and learned categorical embeddings (`FLC_NeuralTabularFitCVEx` / `FLC_NeuralTabularPredictEx`). See [Diverse Ensembles & AutoML](../guides/diverse-ensembles-automl.md).
+
+---
+
+## Anomaly Detection
+
+### `falcata.IsolationForest`
+
+```python
+clf = falcata.IsolationForest(
+    n_estimators=300,
+    max_samples=256,
+    max_depth=None,
+    min_samples_leaf=1,
+    split_axis="axis_aligned",  # "axis_aligned" | "sparse_oblique"
+    oblique_num_features=None,
+    contamination="auto",       # "auto" | float in (0, 0.5]
+    device_type="cuda",         # "cuda" | "cpu"
+    gpu_device_id=0,
+    seed=42,
+    num_threads=0,
+)
+clf.fit(X)
+scores = clf.score_anomaly(X, device_type=None)      # (0, 1], higher = more anomalous
+neg = clf.score_samples(X, device_type=None)         # -score_anomaly (scikit-learn convention)
+dec = clf.decision_function(X, device_type=None)     # score_samples - offset_
+preds = clf.predict(X, device_type=None)             # +1 inlier, -1 outlier
+clf.save_model("detector.flif")                      # native FLIF binary file
+clf2 = falcata.IsolationForest.load_model("detector.flif", device_type="cuda")
+blob = clf.model_to_bytes()                          # in-memory FLIF bytes (also powers pickle & deepcopy)
+clf3 = falcata.IsolationForest.from_bytes(blob, device_type="cpu")
+clf.close()
+```
+
+See [GPU-Native Isolation Forests](../guides/advanced-features.md#7-gpu-native-isolation-forests-isolationforest).
+
+---
+
+## Specialized Native Models & Uncertainty Quantification
+
+### Glass-Box Explainable Boosting (`EBMRegressor` & `EBMClassifier`)
+
+```python
+ebm = falcata.EBMRegressor(  # or falcata.EBMClassifier(...)
+    *,
+    max_bins=256,
+    max_interaction_bins=32,
+    outer_bags=8,
+    validation_size=0.15,
+    max_rounds=2000,
+    max_interaction_rounds=500,
+    early_stopping_rounds=50,
+    learning_rate=0.01,
+    interaction_learning_rate=None,
+    max_leaves=3,
+    max_interaction_leaves=4,
+    min_samples_leaf=2,
+    min_hessian_leaf=0.001,
+    l2_reg=1.0,
+    interactions=10,
+    shuffle_features=True,
+    purify=True,
+    categorical_features=None,
+    monotone_constraints=None,
+    device="auto",            # "auto" | "cuda" | "cpu"
+    gpu_device_id=0,
+    random_state=42,
+    n_jobs=0,
+)
+```
+
+Key methods/properties: `fit()`, `predict()`, `score()`, `predict_proba()` / `decision_function()` / `classes_` (`EBMClassifier`), `explain_global()`, `explain_local()`, `save_model()`, `load_model()`, `close()`, `intercept_`, `term_names_`, `term_features_`, `term_importances_`.
+
+### Random Survival Forests (`RandomSurvivalForest`)
+
+```python
+rsf = falcata.RandomSurvivalForest(
+    n_estimators=100,
+    max_depth=10,
+    max_leaves=64,
+    max_bins=255,
+    max_time_grid=256,
+    min_samples_leaf=10,
+    min_events_leaf=3,
+    criterion="logrank",      # "logrank" | "logrank_score"
+    bootstrap=True,
+    subsample_fraction=0.632,
+    colsample_fraction=None,
+    honest=False,
+    honest_fraction=0.5,
+    oob_score=False,
+    device="cpu",             # "cpu" | "cuda"
+    gpu_device_id=0,
+    random_state=42,
+    n_jobs=0,
+)
+```
+
+Key methods/helpers: `fit(X, time, event)`, `predict(X)` (risk), `predict_cumulative_hazard_function(X)`, `predict_survival_function(X)`, `score(X, time, event)`, `save_model()`, `load_model()`, plus metrics `concordance_index(time, event, risk_score, sample_weight=None)` and `integrated_brier_score(train_time, train_event, test_time, test_event, survival_probs, time_grid)`.
+
+### Causal & Uplift Forests (`CausalForest` & `UpliftForest`)
+
+```python
+cf = falcata.CausalForest(
+    *,
+    n_estimators=200,
+    max_depth=8,
+    max_leaves=64,
+    max_bins=255,
+    min_samples_leaf=10,
+    min_treatment_leaf=5,
+    criterion="grf",          # UpliftForest defaults to criterion="kl", aggregation="tree_mean"
+    honest=True,
+    honest_fraction=0.5,
+    subsample_fraction=0.5,
+    colsample_fraction=1.0,
+    alpha_imbalance=0.05,
+    stabilize_splits=True,
+    normalization_penalty=False,
+    ci_group_size=2,
+    aggregation="grf",        # "grf" | "tree_mean"
+    orthogonalize=True,
+    nuisance_folds=5,
+    nuisance_params=None,
+    device_type="auto",
+    gpu_device_id=0,
+    seed=42,
+    num_threads=0,
+)
+```
+
+Key methods/helpers: `fit(X, y, treatment, *, sample_weight=None, y_hat=None, w_hat=None)`, `predict(X, *, return_std=False, aggregation=None, device=None)` (CATE / uplift), `predict_interval(X, *, alpha=0.05, aggregation=None, device=None)`, `ate(X, *, alpha=0.05, aggregation=None, device=None)`, `save()` / `load()` / `to_bytes()` / `from_bytes()`, plus uplift metrics `qini_auc_score(y_true, uplift_pred, treatment, *, normalize=True)`, `auuc_score(y_true, uplift_pred, treatment, *, normalize=True)`, and `uplift_at_k(y_true, uplift_pred, treatment, *, k=0.3)`.
+
+### Categorical-Set Decision Forests (`CatSetForest`)
+
+```python
+csf = falcata.CatSetForest(
+    *,
+    objective="regression",   # "regression" | "binary" | "multiclass"
+    boosting_type="gbdt",     # "gbdt" | "rf"
+    num_class=None,
+    n_estimators=100,
+    max_depth=6,
+    max_leaves=31,
+    max_bins=255,
+    min_samples_leaf=5,
+    min_sum_hessian_leaf=0.001,
+    min_gain_to_split=0.0,
+    learning_rate=0.1,
+    lambda_l1=0.0,
+    lambda_l2=1.0,
+    subsample=1.0,
+    colsample_bytree=1.0,
+    min_token_count=2,
+    max_selected_items=0,
+    item_sampling_ratio=1.0,
+    min_item_frequency=0.0,
+    device="auto",
+    gpu_device_id=0,
+    random_state=42,
+    n_jobs=0,
+)
+```
+
+Key methods: `fit(X_sets, y, *, X_num=None, sample_weight=None, vocab_sizes=None)`, `predict(X_sets, *, X_num=None, raw_score=False, device=None)`, `predict_proba(X_sets, *, X_num=None, device=None)`, `save_model()`, `load_model()`, `to_bytes()`, `from_bytes()`.
+
+### Conformal Prediction (`ConformalRegressor`, `ConformalClassifier`) & IBUG (`IBUGRegressor`)
+
+| Symbol | Signature | Description |
+| --- | --- | --- |
+| `ConformalRegressor` | `ConformalRegressor(model=None, *, method="split", eps=1e-6, sigma_source="auto", virtual_ensembles_count=10, quantile_columns=None, num_threads=0)` | Distribution-free regression intervals (`method`: `"split"`, `"normalized"`, `"cqr"`, `"cqr_r"`, `"cv_plus"`, `"normalized_cv_plus"`, `"cqr_cv_plus"`, `"cqr_r_cv_plus"`; NexCP exponential decay / weighted calibration is enabled via `decay` or `sample_weight` on `calibrate*` / `fit_cv`); methods: `calibrate`, `calibrate_predictions`, `calibrate_cv`, `fit_cv`, `quantile`, `predict_interval`, `predict_interval_from_predictions`. |
+| `ConformalClassifier` | `ConformalClassifier(model=None, *, method="aps", lambda_reg=0.01, k_reg=1, randomized=True, allow_empty_sets=True, seed=42, num_threads=0)` | Conformal prediction sets (`method`: `"lac"` / `"score"`, `"aps"`, `"raps"`; NexCP weighting via `decay` or `sample_weight` on `calibrate` / `calibrate_probs`); methods: `calibrate`, `calibrate_probs`, `quantile`, `predict_sets`, `predict_sets_from_probs`. |
+| `conformal_quantile` | `conformal_quantile(scores, alpha=0.1, *, sample_weight=None, decay=None, test_weight=1.0)` | Finite-sample weighted / exponentially-decayed conformal quantile (`FLC_ConformalQuantile`). |
+| `conformal_regression_metrics` | `conformal_regression_metrics(y_true, intervals, alpha=0.1)` | Empirical coverage, mean/median width, and Winkler interval score. |
+| `conformal_classification_metrics` | `conformal_classification_metrics(y_true, pred_sets)` | Empirical coverage, average set size, empty-set rate, and singleton rate. |
+| `conformal_group_coverage` | `conformal_group_coverage(y_true, intervals_or_sets, groups, *, alpha=0.1, task="auto")` | Per-group coverage diagnostics for regression intervals or classification sets. |
+| `IBUGRegressor` | `IBUGRegressor(booster, *, k=11, affinity="count", weighted=False, use_point_preds=True, gamma=1.0, delta=0.0, device=None, gpu_device_id=0, start_iteration=0, num_iteration=None)` | Instance-Based Uncertainty for GBDTs (`fit`, `calibrate`, `predict`, `predict_interval`, `close`). |
+
+See [Random Forests, Advanced Trees & Feature Pools](../guides/advanced-features.md).
 
 ---
 
@@ -305,6 +829,7 @@ Requires `falcata[plotting]` (`matplotlib` and, for tree graphs, `graphviz`):
 | Symbol | Description |
 | --- | --- |
 | `set_pickle_format(fmt)` / `get_pickle_format()` | Select `"falb"` (default) or `"text"` payload format for `pickle` serialization of `Booster`s. |
+| `get_version_info()` | Return a provenance dict (`version`, `version_source`, `version_file`, `library_path`) for the imported package (`__version__` falls back to `"unknown"` when no version file is available). |
 | `register_logger(logger, info_method_name="info", warning_method_name="warning")` | Route Falcata C++ log messages into a Python logger (such as `logging.getLogger(...)`). |
 | `Sequence` | Abstract base class (`__getitem__`, `__len__`, `batch_size`) for streaming chunked data into `Dataset`. |
 | `FalcataError` *(in `falcata.basic`)* | Base exception raised for native library errors. |

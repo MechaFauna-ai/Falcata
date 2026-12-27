@@ -17,8 +17,11 @@
 #include <string>
 #include <algorithm>
 #include <atomic>
+#include <cinttypes>
 #include <cstdio>
+#include <deque>
 #include <fstream>
+#include <limits>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -27,11 +30,13 @@
 #include <vector>
 
 #include "cuda/cuda_score_updater.hpp"
+#include "feature_neutral.hpp"
 #include "flat_forest.hpp"
 #include "score_updater.hpp"
 
 #ifdef USE_CUDA
 namespace Falcata {
+class CUDAForestTrainer;
 class CUDAMulticlassTrainer;
 }  // namespace Falcata
 #endif  // USE_CUDA
@@ -44,13 +49,33 @@ class MetalMulticlassTrainer;
 
 namespace Falcata {
 
+namespace Compressor {
+struct GBDTAccess;
+}  // namespace Compressor
+
 using json11_internal_lightgbm::Json;
+
+/*! \brief Shrinkage of a tree: the learning rate, under trees_per_gradient = K > 1 at most 1 / K (a batch of K trees
+ *  then moves at most one full step along its average tree) */
+inline double BatchedShrinkage(double learning_rate, int trees_per_gradient) {
+  return trees_per_gradient > 1 ? std::min(learning_rate, 1.0 / trees_per_gradient) : learning_rate;
+}
 
 /*!
 * \brief GBDT algorithm implementation. including Training, prediction, bagging.
 */
+namespace ModelExport {
+struct Exporter;
+}  // namespace ModelExport
+
 class GBDT : public GBDTBase {
  public:
+  /*! \brief trees_per_gradient > 1: refuse the settings that cannot reuse a batch's gradients or grow identical trees */
+  static void CheckTreesPerGradient(const Config& config);
+
+  /*! \brief CheckTreesPerGradient, and what this training holds (row_mult): before a parameter reset commits anything */
+  void CheckTreesPerGradientForTraining(const Config& config) const;
+
   /*!
   * \brief Constructor
   */
@@ -107,15 +132,40 @@ class GBDT : public GBDTBase {
       Log::Fatal("Cannot merge a model with %d features into one with %d",
                  other_gbdt->max_feature_idx_ + 1, max_feature_idx_ + 1);
     }
-    if (!other_gbdt->models_.empty() && other_gbdt->objective_function_ != nullptr && objective_function_ != nullptr &&
-        (other_gbdt->objective_function_->DescribeOutputTransform().kind ==
-         ObjectiveFunction::OutputTransformKind::kNormalize) !=
-            (objective_function_->DescribeOutputTransform().kind ==
-             ObjectiveFunction::OutputTransformKind::kNormalize)) {
-      Log::Fatal("Cannot merge models with incompatible objectives '%s' and '%s' "
-                 "(incompatible leaf output representation)",
-                 other_gbdt->objective_function_->ToString().c_str(), objective_function_->ToString().c_str());
+    if ((other_gbdt->cat_ctr_pool_ == nullptr) != (cat_ctr_pool_ == nullptr) ||
+        (cat_ctr_pool_ != nullptr && *other_gbdt->cat_ctr_pool_ != *cat_ctr_pool_)) {
+      Log::Fatal("Cannot merge models with incompatible embedded CatCTR pools");
     }
+    if ((other_gbdt->feature_pool_ == nullptr) != (feature_pool_ == nullptr) ||
+        (feature_pool_ != nullptr && *other_gbdt->feature_pool_ != *feature_pool_)) {
+      Log::Fatal("Cannot merge models with incompatible embedded FeaturePools");
+    }
+    if ((other_gbdt->oblique_pool_ == nullptr) != (oblique_pool_ == nullptr) ||
+        (oblique_pool_ != nullptr && *other_gbdt->oblique_pool_ != *oblique_pool_)) {
+      Log::Fatal("Cannot merge models with incompatible embedded oblique pools");
+    }
+    if (!other_gbdt->models_.empty() && other_gbdt->objective_function_ != nullptr && objective_function_ != nullptr) {
+      const auto other_t = other_gbdt->objective_function_->DescribeOutputTransform();
+      const auto this_t = objective_function_->DescribeOutputTransform();
+      if ((other_t.kind == ObjectiveFunction::OutputTransformKind::kNormalize) !=
+          (this_t.kind == ObjectiveFunction::OutputTransformKind::kNormalize)) {
+        Log::Fatal("Cannot merge models with incompatible objectives '%s' and '%s' "
+                   "(incompatible leaf output representation)",
+                   other_gbdt->objective_function_->ToString().c_str(), objective_function_->ToString().c_str());
+      }
+      if ((other_t.kind == ObjectiveFunction::OutputTransformKind::kDistributional) !=
+              (this_t.kind == ObjectiveFunction::OutputTransformKind::kDistributional) ||
+          (other_t.kind == ObjectiveFunction::OutputTransformKind::kDistributional &&
+           other_t.param != this_t.param)) {
+        Log::Fatal("Cannot merge models with incompatible objectives '%s' and '%s' "
+                   "(distributional family mismatch)",
+                   other_gbdt->objective_function_->ToString().c_str(), objective_function_->ToString().c_str());
+      }
+    }
+
+    // Ensure any pending lazy model_shrink_rate factors are materialized on both boosters before copying trees.
+    FlushLazyShrinkage();
+    other_gbdt->FlushLazyShrinkage();
 
     // tmp move to other vector
     auto original_models = std::move(models_);
@@ -132,11 +182,17 @@ class GBDT : public GBDTBase {
       models_.push_back(std::move(new_tree));
     }
     num_iteration_for_pred_ = static_cast<int>(models_.size()) / num_tree_per_iteration_;
+    if (other_gbdt->pgbm_init_var_ > 0.0) {
+      pgbm_init_var_ = other_gbdt->pgbm_init_var_;
+    }
     ValidateLeafValueDimensions();
+    ResetLazyShrinkage();
     InvalidateFlatForest();
+    SyncCEGBUsedFeaturesFromModels(false);
   }
 
   void ShuffleModels(int start_iter, int end_iter) override {
+    FlushLazyShrinkage();
     int total_iter = static_cast<int>(models_.size()) / num_tree_per_iteration_;
     start_iter = std::max(0, start_iter);
     if (end_iter <= 0) {
@@ -163,6 +219,7 @@ class GBDT : public GBDTBase {
         models_.push_back(std::move(new_tree));
       }
     }
+    ResetLazyShrinkage();
     InvalidateFlatForest();
   }
 
@@ -180,6 +237,10 @@ class GBDT : public GBDTBase {
   * \param gbdt_config Config for boosting
   */
   void ResetConfig(const Config* gbdt_config) override;
+
+  void SetRowMult(const uint8_t* row_mult, data_size_t num_data) override;
+
+  void SetFeatureViews(const std::vector<const Dataset*>& views) override;
 
   /*!
   * \brief Adding a validation dataset
@@ -213,6 +274,11 @@ class GBDT : public GBDTBase {
   */
   bool TrainOneIter(const score_t* gradients, const score_t* hessians) override;
 
+  bool TryTrainManyItersDecoupled(int num_iters,
+                                  bool stop_on_empty_tree,
+                                  int* out_completed_iters,
+                                  bool* out_produced_empty) override;
+
   /*! \brief one vector-leaf multi-target boosting iteration: the objective's T
    *  gradient planes feed ONE shared-structure tree with T-vector leaves */
   bool VectorTrainOneIter();
@@ -234,7 +300,8 @@ class GBDT : public GBDTBase {
     if (loaded_parameter_.empty()) {
       return std::string("{}");
     }
-    const auto param_types = Config::ParameterTypes();
+    auto param_types = Config::ParameterTypes();
+    param_types.emplace("trees_per_gradient", "int");  // [no-save], written only when above 1
     const auto lines = Common::Split(loaded_parameter_.c_str(), "\n");
     bool first = true;
     std::stringstream str_buf;
@@ -346,6 +413,31 @@ class GBDT : public GBDTBase {
   void GetPredictAt(int data_idx, double* out_result, int64_t* out_len) override;
 
   /*!
+  * \brief Get raw (pre-ConvertOutput) score pointer for a validation dataset
+  * \param valid_idx 0-based validation dataset index
+  * \param out_len length of returned score array
+  * \return pointer to raw validation scores (host memory for CPU boosting)
+  */
+  const double* GetValidRawScore(int valid_idx, int64_t* out_len) const {
+    CHECK(!boosting_on_gpu_);
+    CHECK(valid_idx >= 0 && valid_idx < static_cast<int>(valid_score_updater_.size()));
+    const data_size_t num_data = valid_score_updater_[valid_idx]->num_data();
+    *out_len = static_cast<int64_t>(num_data) * NumOutputPerIteration();
+    return valid_score_updater_[valid_idx]->score();
+  }
+
+  /*! \brief Copy raw (pre-ConvertOutput) validation scores to host vector (supports both CPU and CUDA). */
+  void CopyValidRawScores(int valid_idx, std::vector<double>* out_scores) const;
+
+  /*! \brief Restrict the underlying tree learner to a subset of raw features (empty clears restriction). */
+  virtual void SetAllowedFeatures(const std::vector<uint8_t>& allowed_raw_mask);
+
+  /*! \brief Provide per-tree ColSampler samples for the next TrainOneIter (used by shared_feature_sampling on CPU). */
+  void SetNextIterSharedFeatureSamples(const std::vector<std::vector<int>>& per_tree_samples) {
+    next_iter_shared_feature_samples_ = per_tree_samples;
+  }
+
+  /*!
   * \brief Get number of prediction for one data
   * \param start_iteration Start index of the iteration to predict
   * \param num_iteration number of used iterations
@@ -354,19 +446,43 @@ class GBDT : public GBDTBase {
   * \return number of prediction
   */
   inline int NumPredictOneRow(int start_iteration, int num_iteration, bool is_pred_leaf, bool is_pred_contrib) const override {
-    int num_pred_in_one_row = num_class_;
+    return static_cast<int>(NumPredictOneRow64(start_iteration, num_iteration, is_pred_leaf, is_pred_contrib, false));
+  }
+
+  inline int64_t NumPredictOneRow64(int start_iteration, int num_iteration, bool is_pred_leaf,
+                                     bool is_pred_contrib, bool is_pred_interactions = false) const override {
+    int64_t num_pred_in_one_row = num_class_;
     if (is_pred_leaf) {
       num_pred_in_one_row = num_tree_per_iteration_;
       int max_iteration = GetCurrentIteration();
       start_iteration = std::max(start_iteration, 0);
       start_iteration = std::min(start_iteration, max_iteration);
       if (num_iteration > 0) {
-        num_pred_in_one_row *= static_cast<int>(std::min(max_iteration - start_iteration, num_iteration));
+        num_pred_in_one_row *= static_cast<int64_t>(std::min(max_iteration - start_iteration, num_iteration));
       } else {
-        num_pred_in_one_row *= (max_iteration - start_iteration);
+        num_pred_in_one_row *= static_cast<int64_t>(max_iteration - start_iteration);
+      }
+    } else if (is_pred_interactions) {
+      const int64_t f1 = static_cast<int64_t>(max_feature_idx_) + 2LL;
+      if (f1 > 0 && f1 > std::numeric_limits<int64_t>::max() / f1) {
+        Log::Fatal("SHAP interaction matrix size overflow for %" PRId64 " features", f1 - 1);
+      }
+      const int64_t mat = f1 * f1;
+      const int64_t k = static_cast<int64_t>(num_tree_per_iteration_);
+      if (k > 0 && mat > std::numeric_limits<int64_t>::max() / k) {
+        Log::Fatal("SHAP interaction output width overflow (%" PRId64 " * %" PRId64 ")", k, mat);
+      }
+      num_pred_in_one_row = k * mat;
+      if (num_pred_in_one_row > std::numeric_limits<int64_t>::max() / static_cast<int64_t>(sizeof(double))) {
+        Log::Fatal("SHAP interaction row byte size overflow (%" PRId64 " doubles)", num_pred_in_one_row);
       }
     } else if (is_pred_contrib) {
-      num_pred_in_one_row = num_tree_per_iteration_ * (max_feature_idx_ + 2);  // +1 for 0-based indexing, +1 for baseline
+      const int64_t f1 = static_cast<int64_t>(max_feature_idx_) + 2LL;
+      const int64_t k = static_cast<int64_t>(num_tree_per_iteration_);
+      if (k > 0 && f1 > std::numeric_limits<int64_t>::max() / k) {
+        Log::Fatal("SHAP contribution output width overflow (%" PRId64 " * %" PRId64 ")", k, f1);
+      }
+      num_pred_in_one_row = k * f1;
     }
     return num_pred_in_one_row;
   }
@@ -392,6 +508,46 @@ class GBDT : public GBDTBase {
   void PredictContribByMap(const std::unordered_map<int, double>& features,
                            std::vector<std::unordered_map<int, double>>* output) const override;
 
+  void PredictInteractions(const double* features, double* output) const override;
+
+  double PGBMInitVar() const override { return pgbm_init_var_; }
+
+  double DefaultPGBMTreeCorrelation() const override {
+    return pgbm_tree_correlation_;
+  }
+
+  void SetPGBMTreeCorrelation(double corr) override {
+    if (!std::isfinite(corr) || corr < -1.0 || corr > 0.5) {
+      Log::Fatal("pgbm_tree_correlation must be finite and in [-1.0, 0.5] (got %g).", corr);
+    }
+    pgbm_tree_correlation_ = corr;
+  }
+
+  bool HasPGBMLeafVariance(int start_iteration, int num_iteration) const override;
+
+  void PackPGBMLeafTables(int start_iteration,
+                          int num_iteration,
+                          std::vector<int64_t>* out_leaf_offsets,
+                          std::vector<double>* out_leaf_values,
+                          std::vector<double>* out_leaf_vars) const override;
+
+  void PredictPGBMRow(const double* features,
+                      int start_iteration,
+                      int num_iteration,
+                      double tree_correlation,
+                      double init_var,
+                      bool raw_score,
+                      double* out_mean,
+                      double* out_var) const override;
+
+  void PredictPGBMRowUnchecked(const double* features,
+                               const PredictRange& range,
+                               double tree_correlation,
+                               double init_var,
+                               bool raw_score,
+                               double* out_mean,
+                               double* out_var) const override;
+
   void PredictRawInRange(const double* features, double* output, const PredictionEarlyStopInstance* early_stop,
                          const PredictRange& range) const override;
   void PredictRawByMapInRange(const std::unordered_map<int, double>& features, double* output,
@@ -406,6 +562,8 @@ class GBDT : public GBDTBase {
   void PredictContribInRange(const double* features, double* output, const PredictRange& range) const override;
   void PredictContribByMapInRange(const std::unordered_map<int, double>& features,
                                   std::vector<std::unordered_map<int, double>>* output,
+                                  const PredictRange& range) const override;
+  void PredictInteractionsInRange(const double* features, double* output,
                                   const PredictRange& range) const override;
   void PredictDenseBatchInRange(const double* const* rows, int num_rows, double* output,
                                 bool is_raw_score, const PredictionEarlyStopInstance* early_stop,
@@ -517,6 +675,19 @@ class GBDT : public GBDTBase {
                                 bool with_stats, bool with_diagnostics,
                                 bool f32_leaves, int compress_level) const override;
 
+  std::string ExportTreeliteJson(int start_iteration, int num_iterations,
+                                 bool expand_pools, bool raw_score) const override;
+
+  std::vector<char> ExportOnnx(int start_iteration, int num_iterations,
+                               const std::string& model_name,
+                               bool raw_score) const override;
+
+  std::string ExportPmml(int start_iteration, int num_iterations,
+                         const std::string& model_name,
+                         bool raw_score) const override;
+
+  friend struct ModelExport::Exporter;
+
   /*! \brief Load a FALB binary model. The buffer is treated as untrusted
   *          input: every offset and length is validated before use. */
   bool LoadModelFromBinary(const char* buffer, size_t len) override;
@@ -540,6 +711,25 @@ class GBDT : public GBDTBase {
   * \brief Deep-copy this model in memory, detached from training/validation datasets
   */
   std::unique_ptr<Boosting> Clone(int start_iteration, int num_iteration) const override;
+
+  /*!
+  * \brief Build a detached model-only GBDT from a trained sequence of trees (used by CUDAEnsembleTrainer).
+  */
+  static std::unique_ptr<GBDT> BuildFromTrainedTrees(
+      const Config& config, const Dataset& train_data, const ObjectiveFunction* objective_function,
+      std::vector<std::unique_ptr<Tree>>&& trees, int num_tree_per_iteration = 1);
+
+  /*!
+  * \brief Merge K single-output GBDT members into one detached GBDT:
+  *        - strided_members == false (margin_mean): concatenate trees with member k's leaves scaled by weights[k].
+  *        - strided_members == true  (per-member raw): num_tree_per_iteration = K, iteration-major layout
+  *          (padded with zero stumps for unequal member lengths) for single-pass (N, K) raw-margin prediction.
+  *        Optional num_iterations (empty or length K, <= 0 uses all trees) truncates each member's trees.
+  */
+  static std::unique_ptr<GBDT> BuildMergedEnsemble(
+      const std::vector<const GBDT*>& members, const std::vector<double>& weights, bool strided_members,
+      const std::vector<int>& num_iterations = {}, double intercept = 0.0,
+      const std::vector<double>& class_intercepts = {});
 
   /*!
   * \brief Calculate feature importances
@@ -631,6 +821,9 @@ class GBDT : public GBDTBase {
           "save_model(..., with_stats=True) (or format='txt').");
     }
     if (is_pred_contrib) {
+      // Flush any deferred lazy model_shrink_rate scaling BEFORE acquiring instance_mutex_
+      // and initializing TreeSHAP caches (Tree::Shrinkage/AddBias invalidate SHAP caches).
+      FlushLazyShrinkage();
       std::lock_guard<std::mutex> lock(instance_mutex_);
       // The first contribution prediction computes every tree's depth (a depth read from a model file is not
       // trusted). Later ones compute it for the trees added since (further training, a merge), which have none:
@@ -649,6 +842,7 @@ class GBDT : public GBDTBase {
   }
 
   inline double GetLeafValue(int tree_idx, int leaf_idx) const override {
+    FlushLazyShrinkage();
     CHECK(tree_idx >= 0 && static_cast<size_t>(tree_idx) < models_.size());
     CHECK(leaf_idx >= 0 && leaf_idx < models_[tree_idx]->num_leaves());
     if (models_[tree_idx]->leaf_value_dim() > 1) {
@@ -661,6 +855,7 @@ class GBDT : public GBDTBase {
   }
 
   inline void SetLeafValue(int tree_idx, int leaf_idx, double val) override {
+    FlushLazyShrinkage();
     CHECK(tree_idx >= 0 && static_cast<size_t>(tree_idx) < models_.size());
     CHECK(leaf_idx >= 0 && leaf_idx < models_[tree_idx]->num_leaves());
     if (models_[tree_idx]->leaf_value_dim() > 1) {
@@ -680,9 +875,85 @@ class GBDT : public GBDTBase {
 
   bool IsLinear() const override { return linear_tree_; }
 
+  std::string ObjectiveString() const {
+    return (objective_function_ != nullptr) ? objective_function_->ToString() : std::string();
+  }
+
   int LeafValueDim() const override { return leaf_value_dim_; }
 
   inline std::string ParserConfigStr() const override {return parser_config_str_;}
+
+  const EmbeddedCatCTRPool* GetCatCTRPool() const override { return cat_ctr_pool_.get(); }
+
+  void SetCatCTRPool(std::unique_ptr<EmbeddedCatCTRPool> pool) override {
+    if (pool != nullptr) {
+      const int32_t expected_out =
+          (feature_pool_ != nullptr)
+              ? feature_pool_->num_input_features
+              : ((oblique_pool_ != nullptr) ? oblique_pool_->num_raw_features : (max_feature_idx_ + 1));
+      pool->ValidateAndPrepare(expected_out);
+      if (pool->TotalAugmentedFeatures() != expected_out) {
+        Log::Fatal("EmbeddedCatCTRPool: augmented features (%d) must equal expected feature count (%d)"
+                   " (attach pools in reverse execution order: ObliquePool -> FeaturePool -> CatCTRPool)",
+                   pool->TotalAugmentedFeatures(), expected_out);
+      }
+    }
+    cat_ctr_pool_ = std::move(pool);
+  }
+
+  const EmbeddedFeaturePool* GetFeaturePool() const override { return feature_pool_.get(); }
+
+  void SetFeaturePool(std::unique_ptr<EmbeddedFeaturePool> pool) override {
+    if (pool != nullptr) {
+      const int32_t expected_out =
+          (oblique_pool_ != nullptr) ? oblique_pool_->num_raw_features : (max_feature_idx_ + 1);
+      pool->ValidateAndPrepare(expected_out);
+      if (pool->TotalAugmentedFeatures() != expected_out) {
+        Log::Fatal("EmbeddedFeaturePool: augmented features (%d) must equal expected feature count (%d)"
+                   " (when composing with an oblique pool, attach the oblique pool first)",
+                   pool->TotalAugmentedFeatures(), expected_out);
+      }
+      if (cat_ctr_pool_ != nullptr && pool->num_input_features != cat_ctr_pool_->TotalAugmentedFeatures()) {
+        Log::Fatal("EmbeddedFeaturePool: num_input_features (%d) must equal embedded CatCTR pool augmented features (%d)",
+                   pool->num_input_features, cat_ctr_pool_->TotalAugmentedFeatures());
+      }
+    } else if (cat_ctr_pool_ != nullptr) {
+      const int32_t expected_ctr_out =
+          (oblique_pool_ != nullptr) ? oblique_pool_->num_raw_features : (max_feature_idx_ + 1);
+      if (cat_ctr_pool_->TotalAugmentedFeatures() != expected_ctr_out) {
+        Log::Fatal("Cannot clear embedded FeaturePool while embedded CatCTR pool augmented features (%d) "
+                   "do not match expected feature count (%d)",
+                   cat_ctr_pool_->TotalAugmentedFeatures(), expected_ctr_out);
+      }
+    }
+    feature_pool_ = std::move(pool);
+  }
+
+  const EmbeddedObliquePool* GetObliquePool() const override { return oblique_pool_.get(); }
+
+  void SetObliquePool(std::unique_ptr<EmbeddedObliquePool> pool) override {
+    if (pool != nullptr) {
+      pool->ValidateAndPrepare(max_feature_idx_ + 1);
+      if (feature_pool_ != nullptr && pool->num_raw_features != feature_pool_->TotalAugmentedFeatures()) {
+        Log::Fatal("EmbeddedObliquePool: num_raw_features (%d) must equal embedded FeaturePool augmented features (%d)",
+                   pool->num_raw_features, feature_pool_->TotalAugmentedFeatures());
+      } else if (feature_pool_ == nullptr && cat_ctr_pool_ != nullptr &&
+                 pool->num_raw_features != cat_ctr_pool_->TotalAugmentedFeatures()) {
+        Log::Fatal("EmbeddedObliquePool: num_raw_features (%d) must equal embedded CatCTR pool augmented features (%d)",
+                   pool->num_raw_features, cat_ctr_pool_->TotalAugmentedFeatures());
+      }
+    } else if (feature_pool_ != nullptr && feature_pool_->TotalAugmentedFeatures() != max_feature_idx_ + 1) {
+      Log::Fatal("Cannot clear embedded oblique pool while embedded FeaturePool augmented features (%d) "
+                 "do not match model feature count (%d)",
+                 feature_pool_->TotalAugmentedFeatures(), max_feature_idx_ + 1);
+    } else if (feature_pool_ == nullptr && cat_ctr_pool_ != nullptr &&
+               cat_ctr_pool_->TotalAugmentedFeatures() != max_feature_idx_ + 1) {
+      Log::Fatal("Cannot clear embedded oblique pool while embedded CatCTR pool augmented features (%d) "
+                 "do not match model feature count (%d)",
+                 cat_ctr_pool_->TotalAugmentedFeatures(), max_feature_idx_ + 1);
+    }
+    oblique_pool_ = std::move(pool);
+  }
 
  protected:
   /*! \brief Stop training on a non-finite leaf output (a diverged or degenerate tree), as TrainOneIter does */
@@ -699,12 +970,111 @@ class GBDT : public GBDTBase {
     return vector_leaf_mode_ ? leaf_value_dim_ : num_tree_per_iteration_;
   }
 
+  bool IsFeatureNeutralActive() const {
+    return config_ != nullptr && config_->feature_neutral_lambda > 0.0 &&
+           feature_neutralizer_ != nullptr && feature_neutralizer_->active();
+  }
+
   virtual bool GetIsConstHessian(const ObjectiveFunction* objective_function) {
-    if (objective_function != nullptr && !data_sample_strategy_->IsHessianChange()) {
+    if (IsFeatureNeutralActive()) {
+      return false;
+    }
+    if (objective_function != nullptr && data_sample_strategy_ != nullptr &&
+        !data_sample_strategy_->IsHessianChange() &&
+        !data_sample_strategy_->RowMultHasGt1()) {
       return objective_function->IsConstantHessian();
     } else {
       return false;
     }
+  }
+
+  /*! \brief Build and validate a candidate FeatureNeutralizer without mutating GBDT state. */
+  std::unique_ptr<FeatureNeutralizer> PrepareFeatureNeutralizer(
+      const Dataset* ds, const Config& cfg, bool use_cuda) const;
+
+  /*! \brief Initialize or update in-training feature-neutral regularizer for current train_data_ and config_. */
+  void RefreshFeatureNeutralizer();
+
+  /*!
+  * \brief Apply active uint8_t row_mult multiplicities (and inactive-row fill) in-place to gradients and hessians.
+  */
+  void ApplyRowMultToGradients(score_t* gradients, score_t* hessians);
+
+  /*! \brief Inject calibrated SGLB Gaussian noise into gradient buffers (CPU or CUDA). */
+  void ApplyLangevinNoise(score_t* gradients);
+
+  /*! \brief Validate model_shrink_rate preconditions before mutating model state. */
+  void ValidateModelShrinkPreconditions(const Config& cfg) const;
+
+  /*! \brief Apply per-iteration model_shrink_rate to existing trees and score updaters. */
+  double ApplyModelShrinkage();
+
+  /*! \brief Scale existing trees (lazily in O(1) log-space) and score updaters by factor.
+   *  Must set has_pending_lazy_shrink_ BEFORE calling InvalidateFlatForest() so concurrent
+   *  flat-forest builders always observe pending shrinkage. */
+  void ScaleExistingModel(double factor);
+
+  /*! \brief Materialize any deferred lazy model_shrink_rate scaling onto stored trees (thread-safe).
+   *  Acquires instance_mutex_ (non-recursive); callers MUST NOT hold instance_mutex_. */
+  void FlushLazyShrinkage() const;
+
+  /*! \brief Restore per-target boost_from_average bias onto tree 0 of a vector-leaf model after Shrinkage(ratio). */
+  void RestoreVectorLeafLazyBias(Tree* tree, double ratio) const;
+
+  /*! \brief Create a ScoreUpdater matching train_score_updater_'s CPU/CUDA configuration. */
+  std::unique_ptr<ScoreUpdater> CreateScoreUpdater(const Dataset* data, bool on_cuda) const;
+
+  /*! \brief Initialize or re-sync Nesterov lookahead buffers from current train/valid score updaters. */
+  void InitNesterovBuffers();
+
+  /*! \brief Clear Nesterov lookahead buffers and reset momentum state (preserving flushed trees). */
+  void ResetNesterovState();
+
+  /*! \brief Recompute exact per-tree weights (nesterov_tree_w_, nesterov_tree_v_) from nesterov_iter_betas_. */
+  void RecomputeNesterovTreeWeights() const;
+
+  /*! \brief Rescore train/valid actual (f) and lookahead (G) buffers from models_ after rollback. */
+  void RescoreNesterovAfterRollback();
+
+  /*! \brief Reset lazy shrinkage tracking to identity after direct model replacement. */
+  inline void ResetLazyShrinkage() {
+    lazy_log_scale_ = 0.0;
+    tree_birth_log_scale_.assign(models_.size(), 0.0);
+    has_pending_lazy_shrink_.store(false, std::memory_order_release);
+    nesterov_initialized_ = false;
+    nesterov_use_lookahead_for_grad_ = false;
+    nesterov_k_ = 0;
+    nesterov_start_model_idx_ = models_.size();
+    nesterov_iter_betas_.clear();
+    nesterov_iter_ks_.clear();
+    nesterov_tree_applied_w_.clear();
+    nesterov_tree_w_.clear();
+    nesterov_tree_v_.clear();
+    nesterov_f0_train_.reset();
+    nesterov_g_train_.reset();
+    nesterov_f_prev_train_.reset();
+    nesterov_f0_valid_.clear();
+    nesterov_g_valid_.clear();
+    nesterov_f_prev_valid_.clear();
+    nesterov_raw_grad_host_.clear();
+    #ifdef USE_CUDA
+    nesterov_raw_grad_cuda_.Clear();
+    #endif  // USE_CUDA
+  }
+
+  /*! \brief Append a trained tree to models_ while recording its birth log-scale for lazy shrinkage. */
+  inline void PushModelTree(std::unique_ptr<Tree> tree) {
+    CHECK_EQ(tree_birth_log_scale_.size(), models_.size());
+    models_.push_back(std::move(tree));
+    tree_birth_log_scale_.push_back(lazy_log_scale_);
+  }
+
+  /*! \brief Remove the last tree from models_ while keeping tree_birth_log_scale_ aligned. */
+  inline void PopModelTree() {
+    CHECK(!models_.empty());
+    CHECK_EQ(tree_birth_log_scale_.size(), models_.size());
+    models_.pop_back();
+    tree_birth_log_scale_.pop_back();
   }
   /*!
   * \brief Print eval result and check early stopping
@@ -721,12 +1091,68 @@ class GBDT : public GBDTBase {
   *  (see the divergence constants in gbdt.cpp). */
   void CheckGradientNormForDivergence(const score_t* gradients);
 
+  /*! \brief Synchronize forest-wide CEGB coupled (first-use) feature history across learners from models_. */
+  void SyncCEGBUsedFeaturesFromModels(bool reset_existing);
+
   /*!
   * \brief updating score after tree was trained
   * \param tree Trained tree of this iteration
   * \param cur_tree_id Current tree for multiclass training
   */
   virtual void UpdateScore(const Tree* tree, const int cur_tree_id);
+
+  /*! \brief An iteration on the current gradients was added to the model */
+  void CountBatchIteration() {
+    if (gradient_batch_left_ > 0) {
+      --gradient_batch_left_;
+    }
+  }
+
+  /*! \brief The scores or the gradient buffers changed: the next iteration computes new gradients */
+  void InvalidateGradientBatch() {
+    gradient_batch_left_ = 0;
+#ifdef USE_CUDA
+    DropGrownRounds();
+#endif  // USE_CUDA
+  }
+
+#ifdef USE_CUDA
+  /*! \brief Whether this training's trees can be grown several at a time (CUDAForestTrainer): one CUDA device and the
+   *  single-GPU learner, the device objective, bagging by round (or no row sampling), and nothing that couples a tree to
+   *  the trees grown before it on the same learner or to a sampler's shared stream (CEGB, per-node draws from the shared
+   *  stream, compact prefill), no linear trees, forced splits or vector leaves. cuda_plan key forest_batched */
+  bool ForestGrowthUsable() const;
+
+  /*! \brief Put the train data's original per-column view back when a packed per-tree view is in force */
+  void RestoreTrainOriginalColumnView() const;
+
+  /*! \brief Forget the trees grown ahead on the current gradients; the booster learner's tree counters and feature
+   *  sampler go back to the first of them */
+  void DropGrownRounds();
+
+  /*! \brief Whether two configs differ in nothing but the learning rate */
+  static bool SameButLearningRate(const Config& a, const Config& b);
+
+  /*! \brief DropGrownRounds, and free the slots that grew them (the booster learner leaves slot mode) */
+  void ReleaseGrowthSlots();
+
+  /*! \brief trees_per_gradient > 1: grow the trees of the next \p rounds iterations together. False when device memory
+   *  holds less than two iterations' trees */
+  bool GrowBatchRounds(int rounds);
+
+  /*! \brief trees_per_gradient > 1: add the next grown iteration to the model; true when training cannot continue */
+  bool AddGrownRound();
+#endif  // USE_CUDA
+
+  /*! \brief Shrinkage of a new tree: the learning rate, under trees_per_gradient = K > 1 at most 1 / K */
+  double TreeShrinkage() const { return BatchedShrinkage(shrinkage_rate_, config_->trees_per_gradient); }
+
+  /*! \brief Iterations still to grow on the gradients in gradients_pointer_ (0: the next one computes them) */
+  int gradient_batch_left_ = 0;
+  /*! \brief trees_per_gradient > 1 with a bagging subset: the in-bag gradients of the tree being grown (the batch's
+   *  later trees need the whole buffers) */
+  std::vector<score_t, Common::AlignmentAllocator<score_t, kAlignedSize>> subset_gradients_;
+  std::vector<score_t, Common::AlignmentAllocator<score_t, kAlignedSize>> subset_hessians_;
 
   /*!
   * \brief eval results for one metric
@@ -796,6 +1222,10 @@ class GBDT : public GBDTBase {
   bool TrainOneIterMetalMulticlassConcurrent(const score_t* gradients, const score_t* hessians,
                                              std::vector<double>* init_scores);
   #endif  // USE_METAL
+
+  /*! \brief Subclasses (e.g. NCCLGBDT) that own per-GPU learners/buffers skip allocating the
+   *  base single-GPU tree_learner_ and gradient buffers inside GBDT::Init. */
+  virtual bool DeferTreeLearnerInit() const { return false; }
 
   /*! \brief current iteration */
   int iter_;
@@ -886,6 +1316,8 @@ class GBDT : public GBDTBase {
   CUDAVector<score_t> cuda_gradients_;
   /*! \brief Hessian vector on GPU */
   CUDAVector<score_t> cuda_hessians_;
+  /*! \brief Reusable 2 * num_classes device scratch for race-free row_mult inactive-row fill */
+  CUDAVector<score_t> cuda_row_mult_fill_scratch_;
   /*! \brief Buffer for scores when boosting is on GPU but evaluation is not, used only with device_type=cuda */
   mutable std::vector<double> host_score_;
   /*! \brief Buffer for scores when boosting is not on GPU but evaluation is, used only with device_type=cuda */
@@ -908,6 +1340,76 @@ class GBDT : public GBDTBase {
   int num_iteration_for_pred_;
   /*! \brief Start iteration of used model */
   int start_iteration_for_pred_;
+  /*! \brief Saved per-output boost_from_average bias so model_shrink_rate shrinks tree deviations, not the intercept. */
+  std::vector<double> boost_from_average_bias_;
+  /*! \brief Initial baseline variance V_0 for PGBM leaf variance propagation (0.0 when disabled or link-transformed). */
+  double pgbm_init_var_ = 0.0;
+  /*! \brief Default PGBM tree_correlation persisted across save/load and reset_parameter. */
+  double pgbm_tree_correlation_ = 0.03;
+  /*! \brief Per-committed-iteration model shrinkage factors (for exact rollback and early-stopping recovery). */
+  std::vector<double> shrink_factors_;
+  /*! \brief Owning CUDA device ordinal for CUDATree kernels launched during deferred flushes. */
+  int cuda_device_id_ = 0;
+  /*! \brief Whether lazy per-tree shrinkage factors need materialization before reading models_. */
+  mutable std::atomic<bool> has_pending_lazy_shrink_{false};
+  /*! \brief Cumulative log scale factor applied to existing trees since the last FlushLazyShrinkage(). */
+  mutable double lazy_log_scale_ = 0.0;
+  /*! \brief Value of lazy_log_scale_ when each tree in models_ was added; effective scale is exp(lazy_log_scale_ - tree_birth_log_scale_[i]). */
+  mutable std::vector<double> tree_birth_log_scale_;
+  /*! \brief Nesterov-accelerated boosting (AGB) state. */
+  bool nesterov_initialized_ = false;
+  bool nesterov_use_lookahead_for_grad_ = false;
+  int nesterov_k_ = 0;
+  size_t nesterov_start_model_idx_ = 0;
+  std::vector<double> nesterov_iter_betas_;
+  std::vector<int> nesterov_iter_ks_;
+  mutable std::vector<double> nesterov_tree_applied_w_;
+  mutable std::vector<double> nesterov_tree_w_;
+  mutable std::vector<double> nesterov_tree_v_;
+  std::unique_ptr<ScoreUpdater> nesterov_f0_train_;
+  std::unique_ptr<ScoreUpdater> nesterov_g_train_;
+  std::unique_ptr<ScoreUpdater> nesterov_f_prev_train_;
+  std::vector<std::unique_ptr<ScoreUpdater>> nesterov_f0_valid_;
+  std::vector<std::unique_ptr<ScoreUpdater>> nesterov_g_valid_;
+  std::vector<std::unique_ptr<ScoreUpdater>> nesterov_f_prev_valid_;
+  std::vector<score_t> nesterov_raw_grad_host_;
+  #ifdef USE_CUDA
+  CUDAVector<score_t> nesterov_raw_grad_cuda_;
+  #endif  // USE_CUDA
+  /*! \brief RAII helper that activates feature_view_datasets_[iter % M] and its warm TreeLearner
+   *  for the current boosting iteration without resetting or re-scoring train/valid scores. */
+  struct ScopedFeatureViewGuard {
+    GBDT* owner = nullptr;
+    size_t view_idx = 0;
+    bool active = false;
+    bool swapped_learner = false;
+    const Dataset* orig_train_data = nullptr;
+
+    ScopedFeatureViewGuard(GBDT* gbdt, int iter);
+    ~ScopedFeatureViewGuard();
+    ScopedFeatureViewGuard(const ScopedFeatureViewGuard&) = delete;
+    ScopedFeatureViewGuard& operator=(const ScopedFeatureViewGuard&) = delete;
+  };
+
+  /*! \brief Sync active bagging indices onto the current rotated feature-view learner when bagging_freq > 1. */
+  void SyncBaggingToActiveFeatureView();
+
+  /*! \brief Return the feature view Dataset used to grow iteration iter_idx (or train_data_ if none). */
+  const Dataset* FeatureViewForIteration(int iter_idx) const;
+
+  /*! \brief Aligned per-permutation training Dataset views for rotating Ordered Target Statistics. */
+  std::vector<const Dataset*> feature_view_datasets_;
+  /*! \brief Per-view Configs with distinct deterministic RNG seeds (slot is null when view == train_data_). */
+  std::vector<std::unique_ptr<Config>> feature_view_configs_;
+  /*! \brief Warm TreeLearners corresponding to feature_view_datasets_ (slot is null when view == train_data_). */
+  std::vector<std::unique_ptr<TreeLearner>> feature_view_learners_;
+  /*! \brief Birth Dataset pointer for each trained iteration (validated against live views before dereference). */
+  std::vector<const Dataset*> iter_birth_views_;
+  /*! \brief Last allowed-feature raw mask installed via SetAllowedFeatures (propagated to feature_view_learners_). */
+  std::vector<uint8_t> allowed_raw_mask_;
+  /*! \brief One-shot per-tree ColSampler samples for the next TrainOneIter call. */
+  std::vector<std::vector<int>> next_iter_shared_feature_samples_;
+
   /*! \brief Shrinkage rate for one iteration */
   double shrinkage_rate_;
   /*! \brief Number of loaded initial models */
@@ -916,7 +1418,7 @@ class GBDT : public GBDTBase {
   std::vector<std::string> feature_names_;
   std::vector<std::string> feature_infos_;
   std::vector<bool> class_need_train_;
-  bool is_constant_hessian_;
+  bool is_constant_hessian_ = false;
   std::unique_ptr<ObjectiveFunction> loaded_objective_;
   bool average_output_;
   bool need_re_bagging_;
@@ -929,10 +1431,31 @@ class GBDT : public GBDTBase {
   std::vector<int8_t> monotone_constraints_;
   Json forced_splits_json_;
   bool linear_tree_;
+  std::unique_ptr<EmbeddedCatCTRPool> cat_ctr_pool_;
+  std::unique_ptr<EmbeddedFeaturePool> feature_pool_;
+  std::unique_ptr<EmbeddedObliquePool> oblique_pool_;
+  std::unique_ptr<FeatureNeutralizer> feature_neutralizer_;
+  friend struct Compressor::GBDTAccess;
   std::unique_ptr<SampleStrategy> data_sample_strategy_;
 #ifdef USE_CUDA
   /*! \brief cuda_plan key multiclass_concurrent: declared after tree_learner_ so it destroys before slot 0 */
   std::unique_ptr<CUDAMulticlassTrainer> multiclass_trainer_;
+
+  /*! \brief One iteration grown ahead: its trees by class (null: class not trained), the slot that grew each and its
+   *  bag (nullptr: every row) */
+  struct GrownRound {
+    std::vector<std::unique_ptr<Tree>> trees;
+    std::vector<int> slots;
+    const data_size_t* bag = nullptr;
+    data_size_t bag_cnt = 0;
+    /*! \brief the group's job of its first tree, for CUDAForestTrainer::RewindTo */
+    int first_job = 0;
+  };
+  /*! \brief trees_per_gradient > 1: the slots that grow a batch's trees together; declared after tree_learner_ so it
+   *  destroys before slot 0 */
+  std::unique_ptr<CUDAForestTrainer> batch_trainer_;
+  std::deque<GrownRound> grown_rounds_;
+  std::vector<std::unique_ptr<CUDAVector<data_size_t>>> batch_bags_;
 #endif  // USE_CUDA
 #ifdef USE_METAL
   /*! \brief Declared after tree_learner_ so secondary slots destroy before slot 0 */

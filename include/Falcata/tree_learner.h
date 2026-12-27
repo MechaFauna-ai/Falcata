@@ -111,8 +111,71 @@ class TreeLearner {
   */
   virtual void RestoreBagOrder() {}
 
+  /*! \brief Device per-row leaf map for the most recently trained tree (CUDA learner only; nullptr otherwise). */
+  virtual const int* CUDATrainingLeafMap() const { return nullptr; }
+
   virtual void RenewTreeOutput(Tree* tree, const ObjectiveFunction* obj, std::function<double(const label_t*, int)> residual_getter,
                                data_size_t total_num_data, const data_size_t* bag_indices, data_size_t bag_cnt, const double* train_score) const = 0;
+
+  virtual void RenewTreeOutputForClass(int /*class_id*/, Tree* tree, const ObjectiveFunction* obj,
+                                       std::function<double(const label_t*, int)> residual_getter,
+                                       data_size_t total_num_data, const data_size_t* bag_indices,
+                                       data_size_t bag_cnt, const double* train_score) const {
+    RenewTreeOutput(tree, obj, residual_getter, total_num_data, bag_indices, bag_cnt, train_score);
+  }
+
+  virtual void RenewTreeOutputVector(Tree* /*tree*/, const ObjectiveFunction* /*obj*/,
+                                     const double* /*train_score*/) const {
+    Log::Fatal("RenewTreeOutputVector is not implemented for this tree learner.");
+  }
+
+  /*!
+   * \brief Restrict split search to a subset of raw features (length num_total_features, non-zero = allowed).
+   *        Passing an empty vector clears the restriction.
+   */
+  virtual void SetAllowedFeatures(const std::vector<uint8_t>& /*allowed_raw_mask*/) {}
+
+  /*!
+   * \brief Replace binary RF leaf outputs with prior-smoothed Breiman empirical log-odds:
+   *        p_hat = (sum_wy + alpha * prior) / (sum_w + alpha), output = log(p_hat / (1 - p_hat)) / sigmoid.
+   */
+  virtual void RenewTreeOutputBreimanBinary(Tree* /*tree*/,
+                                            const label_t* /*labels*/,
+                                            const label_t* /*weights*/,
+                                            const uint8_t* /*row_mult*/,
+                                            double /*prior*/,
+                                            double /*alpha*/,
+                                            double /*sigmoid*/,
+                                            double /*label_w_neg*/,
+                                            double /*label_w_pos*/,
+                                            data_size_t /*total_num_data*/,
+                                            const data_size_t* /*bag_indices*/,
+                                            data_size_t /*bag_cnt*/) const {}
+
+  /*!
+   * \brief Compute and attach PGBM (Sprangers et al., JMLR 2021) per-leaf delta-method variance
+   *        estimates on the just-grown tree using the learner's current leaf partition and gradients/hessians.
+   */
+  virtual void ComputePGBMLeafVariance(Tree* /*tree*/) const {}
+
+  /*!
+   * \brief Synchronize forest-wide CEGB first-use (coupled) feature history from existing trees
+   *        (used on model continuation / merge, refit, rollback, and rotating feature views).
+   */
+  virtual void SyncCEGBUsedFeatures(const std::vector<int>& /*used_real_features*/,
+                                    bool /*reset_existing*/) {}
+
+  /*!
+   * \brief Override the per-tree ColSampler feature subset for the next Train() call
+   *        (used by CPU Ensemble shared_feature_sampling).
+   */
+  virtual void SetNextTreeFeatureSample(const std::vector<int>& /*used_feature_indices*/) {}
+
+  /*!
+   * \brief Set the explicit error-feedback residual slot (e.g. multiclass class_id) for the
+   *        next CPU quantized Train() call so skipped classes never cross-contaminate slots.
+   */
+  virtual void SetNextQuantEfSlot(int /*slot_id*/) {}
 
   TreeLearner() = default;
   /*! \brief Disable copy */
@@ -122,11 +185,9 @@ class TreeLearner {
 
   /*!
   * \brief Create object of tree learner
-  * The CPU backend requires config->use_quantized_grad == false.
-  * Config::Set rejects CPU quantization. Callers
-  * constructing Config directly must also respect this constraint at creation
-  * and on subsequent configuration changes; the selected device_type controls
-  * the backend, independently of config->device_type.
+  * The selected device_type controls the backend independently of config->device_type.
+  * Both cpu and cuda backends support full-precision and quantized gradient training
+  * (quant_mode=none, stochastic, fixedpoint).
   * \param learner_type Type of tree learner
   * \param device_type Training backend
   * \param config config of tree

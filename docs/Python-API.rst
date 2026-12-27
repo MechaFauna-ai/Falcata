@@ -75,4 +75,5 @@ Utilities
 .. autosummary::
     :toctree: pythonapi/
 
+    get_version_info
     register_logger

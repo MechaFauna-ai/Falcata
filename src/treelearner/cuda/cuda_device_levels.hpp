@@ -90,11 +90,6 @@ constexpr int kDeviceLevelMaxPairs = 512;
  *  splits) keep the select's arrays in global scratch (CUDADeviceLevelConfig::select_*) and run the same sort network
  *  block-looped over them. */
 constexpr int kDeviceTreeSharedSplits = 2048;
-/*! \brief the complete device tree's bound under non-quantized training: the shapes the non-quantized graph loop
- *  (removed in 1.2) served, where the device tree's fixed-point levels train its models; deeper or wider shapes keep
- *  the one-sync host flow, whose double-slot deterministic construct equals the fixed-point one only empirically */
-constexpr int kNonquantDeviceTreeMaxDepth = 11;
-constexpr int kNonquantDeviceTreeMaxLeaves = 2047;
 /*! \brief launch columns of a device level's construct that claim block rows dynamically */
 constexpr int kDeviceLevelClaimColumns = 64;
 /*! \brief journal layout (ints): [0] applied levels, [1] total splits, [2] error flags, [3] 1 when a selective tree
@@ -274,7 +269,8 @@ struct alignas(16) CUDADeviceTreeGraphParams {
   // split finder (cuda_plan key warp_find_mixed): this tree's block-only tasks, the live blocks of the block finder's
   // bucketed launch over them beside the warp launch (0: no such launch)
   int num_block_only_tasks;
-  uint64_t warp_split_max_blocks;
+  uint32_t warp_split_max_blocks;
+  uint32_t extra_tree_counter;
   double hessian_ridge_quanta;
 };
 static_assert(sizeof(CUDADeviceTreeGraphParams) == 64, "CUDADeviceTreeGraphParams fits one 64-byte cache line");
@@ -291,6 +287,8 @@ struct CUDADeviceLevelConfig {
   double* tree_leaf_value_zero;
   double* tree_leaf_weight;
   int* tree_leaf_parent;
+  int* tree_leaf_depth;
+  data_size_t* tree_leaf_count;
   const data_size_t* leaf_num_data;
   const data_size_t* leaf_data_start;
   CUDATreeBatchSplit* tree_batch_splits;
@@ -352,6 +350,14 @@ struct CUDADeviceLevelConfig {
   int r1_binding;
   /*! \brief categorical datasets (complete device tree only) */
   CUDADeviceLevelCatConfig cat;
+  /*! \brief multi-GPU (NCCL) device-driven tree: global per-leaf row counts (num_leaves, maintained on device
+   *  from global_root_num_data) and optional per-level exact all-reduced child counts (2 * max_splits; non-null
+   *  for non-constant-Hessian or weighted objectives, which defers DeviceLevelPairsBlock past the count collective) */
+  data_size_t* global_leaf_num_data;
+  const data_size_t* nccl_child_counts;
+  data_size_t global_root_num_data;
+  int is_nccl;
+  int nccl_sync_final_leaf_counts;
   /*! \brief cuda_plan key device_graph_indirect: per-tree runtime scalars for captured level kernels */
   CUDADeviceTreeGraphParams tree_params;
 };

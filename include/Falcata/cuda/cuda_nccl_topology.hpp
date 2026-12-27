@@ -15,14 +15,19 @@
 #include <Falcata/network.h>
 #include <Falcata/utils/common.h>
 
+#include <algorithm>
+#include <condition_variable>
+#include <cstdint>
 #include <cstdlib>
-
+#include <exception>
+#include <functional>
 #include <memory>
+#include <mutex>
 #include <set>
 #include <string>
-#include <vector>
-#include <functional>
 #include <thread>
+#include <utility>
+#include <vector>
 
 #include <Falcata/cuda/nccl_shim.hpp>
 
@@ -96,11 +101,16 @@ class NCCLTopology {
         Log::Warning("Invalid gpu_device_id = %d for master GPU index, using gpu_device_id = 0 instead.", master_gpu_device_id_);
         master_gpu_device_id_ = 0;
         master_gpu_index_ = 0;
+      } else {
+        master_gpu_index_ = master_gpu_device_id_;
       }
       for (int i = 0; i < num_gpu_; ++i) {
         gpu_list_.push_back(i);
       }
     }
+    CHECK_GE(master_gpu_index_, 0);
+    CHECK_LT(master_gpu_index_, num_gpu_);
+    CHECK_EQ(gpu_list_[static_cast<size_t>(master_gpu_index_)], master_gpu_device_id_);
 
     Log::Info("Using GPU devices %s, and local master GPU device %d.", Common::Join<int>(gpu_list_, ",").c_str(), master_gpu_device_id_);
 
@@ -108,30 +118,21 @@ class NCCLTopology {
     if (num_gpu_ > num_threads) {
       Log::Fatal("Number of GPUs %d is greater than the number of threads %d. Please use more threads.", num_gpu_, num_threads);
     }
-
-    host_threads_.resize(num_gpu_);
   }
 
-  ~NCCLTopology() {}
+  NCCLTopology(const NCCLTopology&) = delete;
+  NCCLTopology& operator=(const NCCLTopology&) = delete;
+
+  ~NCCLTopology() {
+    StopWorkers();
+  }
 
   void InitNCCL() {
-    // NCCL's P2P/direct-pointer transport DEADLOCKS this trainer: with two
-    // ranks driven as threads of one process, enabling P2P makes the very
-    // first all-reduce hang (reproduced on 2x A100-SXM4, where NCCL picks
-    // "via P2P/direct pointer"; NCCL_P2P_DISABLE=1 trains fine, and a GeForce
-    // pair -- where the driver forbids P2P so NCCL stages through host -- also
-    // trains fine). Until that is root-caused, opt out by default so
-    // multi-GPU works on every topology rather than only where P2P happens to
-    // be unavailable. Set NCCL_P2P_DISABLE yourself to override.
-    if (std::getenv("NCCL_P2P_DISABLE") == nullptr) {
-      Log::Warning(
-          "multi-GPU: setting NCCL_P2P_DISABLE=1. NCCL's peer-to-peer "
-          "transport currently deadlocks this trainer; host-staged transport "
-          "is correct and is what the verified runs use. Export "
-          "NCCL_P2P_DISABLE=0 to override.");
-      // 0 = do not overwrite an existing value
-      setenv("NCCL_P2P_DISABLE", "1", 0);
-    }
+    // Persistent non-blocking NCCL streams with explicit cross-stream CUDA events
+    // (no stream-0 / blocking-stream NCCL ordering hazards) are verified with
+    // NCCL P2P enabled (20/20 repeated multi-GPU runs across 2x T4 PHB PCIe,
+    // 8x H100 NVLink NV18, and 8x RTX PRO 6000 cross-NUMA PCIe). Respect the
+    // user's NCCL_P2P_DISABLE if explicitly exported; do not force it to 1.
     nccl_gpu_rank_.resize(num_gpu_, -1);
     nccl_communicators_.resize(num_gpu_);
     ncclUniqueId nccl_unique_id;
@@ -205,14 +206,52 @@ class NCCLTopology {
 
   template <typename ARG_T>
   void DispatchPerDevice(std::vector<std::unique_ptr<ARG_T>>* objs, const std::function<void(ARG_T*)>& func) {
-    for (int i = 0; i < num_gpu_; ++i) {
-      host_threads_[i] = std::thread([this, i, &func, objs] () {
-        CUDASUCCESS_OR_FATAL(cudaSetDevice(gpu_list_[i]))
-        func(objs->operator[](i).get());
-      });
+    CHECK_NOTNULL(objs);
+    CHECK_GE(static_cast<int>(objs->size()), num_gpu_);
+    if (num_gpu_ <= 0) {
+      return;
     }
+    if (ActiveWorkerTopology() == this) {
+      Log::Fatal("NCCLTopology::DispatchPerDevice cannot be called reentrantly from a worker thread.");
+    }
+    if (nccl_aborted_) {
+      Log::Fatal("NCCLTopology: communicators were aborted after a prior worker error; cannot dispatch further work.");
+    }
+    EnsureWorkersStarted();
+    struct TaskCtx {
+      std::vector<std::unique_ptr<ARG_T>>* objs;
+      const std::function<void(ARG_T*)>* func;
+    };
+    TaskCtx ctx{objs, &func};
+    auto trampoline = [](void* raw_ctx, int rank_idx) {
+      TaskCtx* task_ctx = static_cast<TaskCtx*>(raw_ctx);
+      (*task_ctx->func)(task_ctx->objs->operator[](rank_idx).get());
+    };
+
+    {
+      std::unique_lock<std::mutex> lock(worker_mutex_);
+      std::fill(worker_exceptions_.begin(), worker_exceptions_.end(), nullptr);
+      current_task_fn_ = trampoline;
+      current_task_ctx_ = &ctx;
+      workers_remaining_ = num_gpu_;
+      ++worker_generation_;
+      worker_cv_.notify_all();
+      caller_cv_.wait(lock, [this]() { return workers_remaining_ == 0; });
+      current_task_fn_ = nullptr;
+      current_task_ctx_ = nullptr;
+    }
+
+    std::exception_ptr first_exception = nullptr;
     for (int i = 0; i < num_gpu_; ++i) {
-      host_threads_[i].join();
+      if (worker_exceptions_[i] != nullptr) {
+        first_exception = worker_exceptions_[i];
+        break;
+      }
+    }
+    if (first_exception != nullptr) {
+      // Best-effort restore of caller's master device without masking the worker exception.
+      (void)cudaSetDevice(master_gpu_device_id_);
+      std::rethrow_exception(first_exception);
     }
     CUDASUCCESS_OR_FATAL(cudaSetDevice(master_gpu_device_id_));
   }
@@ -234,11 +273,146 @@ class NCCLTopology {
     CUDASUCCESS_OR_FATAL(cudaSetDevice(master_gpu_device_id_));
   }
 
+  void SetErrorCallback(std::function<void()> cb) {
+    std::lock_guard<std::mutex> lock(worker_mutex_);
+    on_worker_error_ = std::move(cb);
+  }
+
   int num_gpu() const { return num_gpu_; }
+
+  int master_gpu_device_id() const { return master_gpu_device_id_; }
 
   const std::vector<int>& gpu_list() const { return gpu_list_; }
 
+  ncclComm_t nccl_communicator(const int gpu_index) const {
+    return nccl_communicators_[gpu_index];
+  }
+
+  bool nccl_aborted() const { return nccl_aborted_; }
+
  private:
+  static const NCCLTopology*& ActiveWorkerTopology() {
+    thread_local const NCCLTopology* active = nullptr;
+    return active;
+  }
+
+  void AbortCommunicatorsOnce() noexcept {
+    std::call_once(nccl_abort_once_, [this]() {
+      for (ncclComm_t comm : nccl_communicators_) {
+        if (comm != nullptr) {
+          (void)ncclCommAbort(comm);
+        }
+      }
+    });
+  }
+  void EnsureWorkersStarted() {
+    if (!host_threads_.empty() || num_gpu_ <= 0) {
+      return;
+    }
+    worker_stop_ = false;
+    worker_generation_ = 0;
+    workers_remaining_ = 0;
+    worker_exceptions_.assign(static_cast<size_t>(num_gpu_), nullptr);
+    host_threads_.reserve(static_cast<size_t>(num_gpu_));
+    try {
+      for (int i = 0; i < num_gpu_; ++i) {
+        host_threads_.emplace_back(&NCCLTopology::WorkerLoop, this, i);
+      }
+    } catch (...) {
+      StopWorkers();
+      throw;
+    }
+  }
+
+  void StopWorkers() {
+    if (host_threads_.empty()) {
+      return;
+    }
+    {
+      std::lock_guard<std::mutex> lock(worker_mutex_);
+      worker_stop_ = true;
+      worker_cv_.notify_all();
+    }
+    for (auto& t : host_threads_) {
+      if (t.joinable()) {
+        t.join();
+      }
+    }
+    host_threads_.clear();
+  }
+
+  void WorkerLoop(const int rank_idx) {
+    const int device_id = gpu_list_[rank_idx];
+    const cudaError_t init_err = cudaSetDevice(device_id);
+    uint64_t last_generation = 0;
+    while (true) {
+      void (*task_fn)(void*, int) = nullptr;
+      void* task_ctx = nullptr;
+      {
+        std::unique_lock<std::mutex> lock(worker_mutex_);
+        worker_cv_.wait(lock, [this, last_generation]() {
+          return worker_stop_ || worker_generation_ != last_generation;
+        });
+        if (worker_stop_) {
+          return;
+        }
+        last_generation = worker_generation_;
+        task_fn = current_task_fn_;
+        task_ctx = current_task_ctx_;
+      }
+
+      std::exception_ptr ex = nullptr;
+      try {
+        if (init_err != cudaSuccess) {
+          CUDASUCCESS_OR_FATAL(init_err);
+        }
+        int cur_device = -1;
+        CUDASUCCESS_OR_FATAL(cudaGetDevice(&cur_device));
+        if (cur_device != device_id) {
+          CUDASUCCESS_OR_FATAL(cudaSetDevice(device_id));
+        }
+        struct ActiveTopologyGuard {
+          const NCCLTopology* prev;
+          explicit ActiveTopologyGuard(const NCCLTopology* cur) : prev(ActiveWorkerTopology()) {
+            ActiveWorkerTopology() = cur;
+          }
+          ~ActiveTopologyGuard() { ActiveWorkerTopology() = prev; }
+        } active_guard(this);
+        task_fn(task_ctx, rank_idx);
+      } catch (...) {
+        ex = std::current_exception();
+      }
+
+      bool should_abort_nccl = false;
+      std::function<void()> error_cb;
+      {
+        std::lock_guard<std::mutex> lock(worker_mutex_);
+        if (ex != nullptr) {
+          worker_exceptions_[rank_idx] = ex;
+          error_cb = on_worker_error_;
+          if (!nccl_communicators_.empty()) {
+            nccl_aborted_ = true;
+            should_abort_nccl = true;
+          }
+        }
+      }
+      if (error_cb) {
+        error_cb();
+      }
+      if (should_abort_nccl) {
+        // Unblock peer ranks that may be waiting in an NCCL collective before
+        // signaling completion so the caller cannot hang on workers_remaining_.
+        AbortCommunicatorsOnce();
+      }
+      {
+        std::lock_guard<std::mutex> lock(worker_mutex_);
+        if (--workers_remaining_ == 0) {
+          caller_cv_.notify_one();
+        }
+      }
+    }
+  }
+
   int num_gpu_;
   int master_gpu_index_;
   int master_gpu_device_id_;
@@ -249,6 +423,19 @@ class NCCLTopology {
   std::vector<int> nccl_gpu_rank_;
   std::vector<ncclComm_t> nccl_communicators_;
   std::vector<std::thread> host_threads_;
+  std::function<void()> on_worker_error_;
+
+  std::mutex worker_mutex_;
+  std::condition_variable worker_cv_;
+  std::condition_variable caller_cv_;
+  uint64_t worker_generation_ = 0;
+  int workers_remaining_ = 0;
+  bool worker_stop_ = false;
+  bool nccl_aborted_ = false;
+  std::once_flag nccl_abort_once_;
+  void (*current_task_fn_)(void*, int) = nullptr;
+  void* current_task_ctx_ = nullptr;
+  std::vector<std::exception_ptr> worker_exceptions_;
 };
 
 }  // namespace Falcata

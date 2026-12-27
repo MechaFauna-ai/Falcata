@@ -53,6 +53,9 @@ const std::unordered_map<std::string, std::string>& Config::alias_table() {
   {"tree", "tree_learner"},
   {"tree_type", "tree_learner"},
   {"tree_learner_type", "tree_learner"},
+  {"sketch_dim", "sketch_outputs"},
+  {"era_splitting", "era_split_mode"},
+  {"growing_strategy", "tree_growth"},
   {"num_thread", "num_threads"},
   {"nthread", "num_threads"},
   {"nthreads", "num_threads"},
@@ -96,7 +99,13 @@ const std::unordered_map<std::string, std::string>& Config::alias_table() {
   {"lambda", "lambda_l2"},
   {"l2_regularization", "lambda_l2"},
   {"min_split_gain", "min_gain_to_split"},
+  {"min_split_loss", "post_prune_gamma"},
   {"rate_drop", "drop_rate"},
+  {"mvs_regularization", "mvs_reg"},
+  {"nesterov_boosting", "nesterov"},
+  {"nesterov_momentum", "nesterov_max_momentum"},
+  {"pgbm", "pgbm_leaf_variance"},
+  {"tree_correlation", "pgbm_tree_correlation"},
   {"topk", "top_k"},
   {"mc", "monotone_constraints"},
   {"monotone_constraint", "monotone_constraints"},
@@ -114,7 +123,11 @@ const std::unordered_map<std::string, std::string>& Config::alias_table() {
   {"forced_splits_filename", "forcedsplits_filename"},
   {"forced_splits_file", "forcedsplits_filename"},
   {"forced_splits", "forcedsplits_filename"},
+  {"penalties_coefficient", "cegb_tradeoff"},
+  {"per_object_feature_penalties", "cegb_penalty_feature_lazy"},
+  {"first_feature_use_penalties", "cegb_penalty_feature_coupled"},
   {"verbose", "verbosity"},
+  {"strict_parameter_validation", "strict_params"},
   {"model_input", "input_model"},
   {"model_in", "input_model"},
   {"model_output", "output_model"},
@@ -123,6 +136,7 @@ const std::unordered_map<std::string, std::string>& Config::alias_table() {
   {"quant_bins", "num_grad_quant_bins"},
   {"linear_trees", "linear_tree"},
   {"max_bins", "max_bin"},
+  {"cat_high_card_threshold", "max_cat_bins"},
   {"subsample_for_bin", "bin_construct_sample_cnt"},
   {"data_seed", "data_random_seed"},
   {"is_sparse", "is_enable_sparse"},
@@ -166,6 +180,14 @@ const std::unordered_map<std::string, std::string>& Config::alias_table() {
   {"num_classes", "num_class"},
   {"unbalance", "is_unbalance"},
   {"unbalanced_sets", "is_unbalance"},
+  {"multiplier_learning_rate", "fairness_multiplier_lr"},
+  {"fairness_decision_threshold", "fairness_threshold"},
+  {"fairness_tolerance", "fairness_slack"},
+  {"quantile_alphas", "quantile_alpha"},
+  {"distribution", "dist_family"},
+  {"dist_type", "dist_family"},
+  {"scoring_rule", "dist_scoring_rule"},
+  {"natural_gradient", "dist_natural_gradient"},
   {"metrics", "metric"},
   {"metric_types", "metric"},
   {"output_freq", "metric_freq"},
@@ -199,9 +221,30 @@ const std::unordered_set<std::string>& Config::parameter_set() {
   "valid",
   "num_iterations",
   "learning_rate",
+  "trees_per_gradient",
   "num_leaves",
   "tree_learner",
   "tree_mode",
+  "sketch_method",
+  "sketch_outputs",
+  "era_split_mode",
+  "era_split_beta",
+  "era_split_directional_power",
+  "era_split_buckets",
+  "era_split_min_eras",
+  "tree_growth",
+  "split_axis",
+  "sparse_oblique_num_projections_exponent",
+  "sparse_oblique_max_num_projections",
+  "sparse_oblique_projection_density_factor",
+  "sparse_oblique_normalization",
+  "sparse_oblique_weights",
+  "sparse_oblique_split_mode",
+  "sparse_oblique_exact_threshold",
+  "sparse_oblique_mhld",
+  "sparse_oblique_mhld_max_features",
+  "sparse_oblique_mhld_reg",
+  "sparse_oblique_seed",
   "num_threads",
   "device_type",
   "seed",
@@ -230,7 +273,16 @@ const std::unordered_set<std::string>& Config::parameter_set() {
   "lambda_l1",
   "lambda_l2",
   "linear_lambda",
+  "linear_split_gain",
+  "linear_pl_max_features",
   "min_gain_to_split",
+  "post_prune_gamma",
+  "honest",
+  "honest_ratio_leaf_examples",
+  "honest_fixed_separation",
+  "honest_seed",
+  "rf_breiman_leaves",
+  "rf_leaf_smoothing",
   "drop_rate",
   "max_drop",
   "skip_drop",
@@ -239,6 +291,17 @@ const std::unordered_set<std::string>& Config::parameter_set() {
   "drop_seed",
   "top_rate",
   "other_rate",
+  "mvs_reg",
+  "langevin",
+  "diffusion_temperature",
+  "model_shrink_rate",
+  "model_shrink_mode",
+  "nesterov",
+  "nesterov_max_momentum",
+  "nesterov_schedule",
+  "nesterov_restart",
+  "pgbm_leaf_variance",
+  "pgbm_tree_correlation",
   "min_data_per_group",
   "max_cat_threshold",
   "cat_l2",
@@ -259,6 +322,7 @@ const std::unordered_set<std::string>& Config::parameter_set() {
   "path_smooth",
   "interaction_constraints",
   "verbosity",
+  "strict_params",
   "input_model",
   "output_model",
   "saved_feature_importance_type",
@@ -270,13 +334,17 @@ const std::unordered_set<std::string>& Config::parameter_set() {
   "stochastic_rounding",
   "linear_tree",
   "max_bin",
+  "max_cat_bins",
   "max_bin_by_feature",
   "min_data_in_bin",
+  "tail_bin_fraction",
   "bin_construct_sample_cnt",
   "data_random_seed",
   "is_enable_sparse",
   "enable_bundle",
   "use_missing",
+  "missing_value_policy",
+  "missing_imputation_seed",
   "zero_as_missing",
   "missing_sentinel",
   "feature_pre_filter",
@@ -309,16 +377,42 @@ const std::unordered_set<std::string>& Config::parameter_set() {
   "is_unbalance",
   "scale_pos_weight",
   "sigmoid",
+  "focal_gamma",
+  "focal_alpha",
+  "asl_gamma_neg",
+  "binary_pos_margin",
+  "fairness_constraint",
+  "fairness_multiplier_lr",
+  "fairness_threshold",
+  "fairness_slack",
+  "fairness_multiplier_max",
+  "fairness_dual_mode",
+  "era_corr_eps",
+  "era_sharpe_eps",
+  "era_sharpe_min_weight",
+  "feature_neutral_lambda",
+  "feature_neutral_per_era",
+  "feature_neutral_max_features",
   "boost_from_average",
   "reg_sqrt",
   "alpha",
+  "quantile_alpha",
+  "quantile_non_crossing",
   "fair_c",
   "poisson_max_delta_step",
   "tweedie_variance_power",
+  "aft_loss_distribution",
+  "aft_loss_distribution_scale",
+  "dist_family",
+  "dist_scoring_rule",
+  "dist_natural_gradient",
   "lambdarank_truncation_level",
   "lambdarank_norm",
   "label_gain",
   "lambdarank_position_bias_regularization",
+  "query_softmax_beta",
+  "yetirank_permutations",
+  "yetirank_decay",
   "metric",
   "metric_freq",
   "is_provide_training_metric",
@@ -355,11 +449,66 @@ void Config::GetMembersFromString(const std::unordered_map<std::string, std::str
   GetDouble(params, "learning_rate", &learning_rate);
   CHECK_GT(learning_rate, 0.0);
 
+  GetInt(params, "trees_per_gradient", &trees_per_gradient);
+  CHECK_GT(trees_per_gradient, 0);
+
   GetInt(params, "num_leaves", &num_leaves);
   CHECK_GT(num_leaves, 1);
   CHECK_LE(num_leaves, 131072);
 
   GetString(params, "tree_mode", &tree_mode);
+
+  GetString(params, "sketch_method", &sketch_method);
+
+  GetInt(params, "sketch_outputs", &sketch_outputs);
+  CHECK_GE(sketch_outputs, 0);
+
+  GetString(params, "era_split_mode", &era_split_mode);
+
+  GetDouble(params, "era_split_beta", &era_split_beta);
+
+  GetDouble(params, "era_split_directional_power", &era_split_directional_power);
+  CHECK_GE(era_split_directional_power, 0.0);
+
+  GetInt(params, "era_split_buckets", &era_split_buckets);
+  CHECK_GE(era_split_buckets, 0);
+  CHECK_LE(era_split_buckets, 256);
+
+  GetInt(params, "era_split_min_eras", &era_split_min_eras);
+  CHECK_GE(era_split_min_eras, 1);
+
+  GetString(params, "tree_growth", &tree_growth);
+
+  GetString(params, "split_axis", &split_axis);
+
+  GetDouble(params, "sparse_oblique_num_projections_exponent", &sparse_oblique_num_projections_exponent);
+  CHECK_GT(sparse_oblique_num_projections_exponent, 0.0);
+
+  GetInt(params, "sparse_oblique_max_num_projections", &sparse_oblique_max_num_projections);
+  CHECK_GE(sparse_oblique_max_num_projections, 1);
+
+  GetDouble(params, "sparse_oblique_projection_density_factor", &sparse_oblique_projection_density_factor);
+  CHECK_GE(sparse_oblique_projection_density_factor, 1.0);
+
+  GetString(params, "sparse_oblique_normalization", &sparse_oblique_normalization);
+
+  GetString(params, "sparse_oblique_weights", &sparse_oblique_weights);
+
+  GetString(params, "sparse_oblique_split_mode", &sparse_oblique_split_mode);
+
+  GetInt(params, "sparse_oblique_exact_threshold", &sparse_oblique_exact_threshold);
+  CHECK_GE(sparse_oblique_exact_threshold, 2);
+
+  GetBool(params, "sparse_oblique_mhld", &sparse_oblique_mhld);
+
+  GetInt(params, "sparse_oblique_mhld_max_features", &sparse_oblique_mhld_max_features);
+  CHECK_GE(sparse_oblique_mhld_max_features, 2);
+  CHECK_LE(sparse_oblique_mhld_max_features, 32);
+
+  GetDouble(params, "sparse_oblique_mhld_reg", &sparse_oblique_mhld_reg);
+  CHECK_GE(sparse_oblique_mhld_reg, 1e-12);
+
+  GetInt(params, "sparse_oblique_seed", &sparse_oblique_seed);
 
   GetInt(params, "num_threads", &num_threads);
 
@@ -429,8 +578,32 @@ void Config::GetMembersFromString(const std::unordered_map<std::string, std::str
   GetDouble(params, "linear_lambda", &linear_lambda);
   CHECK_GE(linear_lambda, 0.0);
 
+  GetBool(params, "linear_split_gain", &linear_split_gain);
+
+  GetInt(params, "linear_pl_max_features", &linear_pl_max_features);
+  CHECK_GE(linear_pl_max_features, 1);
+  CHECK_LE(linear_pl_max_features, 12);
+
   GetDouble(params, "min_gain_to_split", &min_gain_to_split);
   CHECK_GE(min_gain_to_split, 0.0);
+
+  GetDouble(params, "post_prune_gamma", &post_prune_gamma);
+  CHECK_GE(post_prune_gamma, 0.0);
+
+  GetBool(params, "honest", &honest);
+
+  GetDouble(params, "honest_ratio_leaf_examples", &honest_ratio_leaf_examples);
+  CHECK_GT(honest_ratio_leaf_examples, 0.0);
+  CHECK_LT(honest_ratio_leaf_examples, 1.0);
+
+  GetBool(params, "honest_fixed_separation", &honest_fixed_separation);
+
+  GetInt(params, "honest_seed", &honest_seed);
+
+  GetBool(params, "rf_breiman_leaves", &rf_breiman_leaves);
+
+  GetDouble(params, "rf_leaf_smoothing", &rf_leaf_smoothing);
+  CHECK_GE(rf_leaf_smoothing, 0.0);
 
   GetDouble(params, "drop_rate", &drop_rate);
   CHECK_GE(drop_rate, 0.0);
@@ -455,6 +628,34 @@ void Config::GetMembersFromString(const std::unordered_map<std::string, std::str
   GetDouble(params, "other_rate", &other_rate);
   CHECK_GE(other_rate, 0.0);
   CHECK_LE(other_rate, 1.0);
+
+  GetDouble(params, "mvs_reg", &mvs_reg);
+
+  GetBool(params, "langevin", &langevin);
+
+  GetDouble(params, "diffusion_temperature", &diffusion_temperature);
+  CHECK_GT(diffusion_temperature, 0.0);
+
+  GetDouble(params, "model_shrink_rate", &model_shrink_rate);
+  CHECK_GE(model_shrink_rate, 0.0);
+
+  GetString(params, "model_shrink_mode", &model_shrink_mode);
+
+  GetBool(params, "nesterov", &nesterov);
+
+  GetDouble(params, "nesterov_max_momentum", &nesterov_max_momentum);
+  CHECK_GT(nesterov_max_momentum, 0.0);
+  CHECK_LT(nesterov_max_momentum, 1.0);
+
+  GetString(params, "nesterov_schedule", &nesterov_schedule);
+
+  GetBool(params, "nesterov_restart", &nesterov_restart);
+
+  GetBool(params, "pgbm_leaf_variance", &pgbm_leaf_variance);
+
+  GetDouble(params, "pgbm_tree_correlation", &pgbm_tree_correlation);
+  CHECK_GE(pgbm_tree_correlation, -1.0);
+  CHECK_LE(pgbm_tree_correlation, 0.5);
 
   GetInt(params, "min_data_per_group", &min_data_per_group);
   CHECK_GT(min_data_per_group, 0);
@@ -517,6 +718,8 @@ void Config::GetMembersFromString(const std::unordered_map<std::string, std::str
 
   GetInt(params, "verbosity", &verbosity);
 
+  GetBool(params, "strict_params", &strict_params);
+
   GetString(params, "input_model", &input_model);
 
   GetString(params, "output_model", &output_model);
@@ -541,12 +744,19 @@ void Config::GetMembersFromString(const std::unordered_map<std::string, std::str
   GetInt(params, "max_bin", &max_bin);
   CHECK_GT(max_bin, 1);
 
+  GetInt(params, "max_cat_bins", &max_cat_bins);
+  CHECK_GE(max_cat_bins, 0);
+
   if (GetString(params, "max_bin_by_feature", &tmp_str)) {
     max_bin_by_feature = Common::StringToArray<int32_t>(tmp_str, ',');
   }
 
   GetInt(params, "min_data_in_bin", &min_data_in_bin);
   CHECK_GT(min_data_in_bin, 0);
+
+  GetDouble(params, "tail_bin_fraction", &tail_bin_fraction);
+  CHECK_GE(tail_bin_fraction, 0.0);
+  CHECK_LE(tail_bin_fraction, 0.5);
 
   GetInt(params, "bin_construct_sample_cnt", &bin_construct_sample_cnt);
   CHECK_GT(bin_construct_sample_cnt, 0);
@@ -558,6 +768,10 @@ void Config::GetMembersFromString(const std::unordered_map<std::string, std::str
   GetBool(params, "enable_bundle", &enable_bundle);
 
   GetBool(params, "use_missing", &use_missing);
+
+  GetString(params, "missing_value_policy", &missing_value_policy);
+
+  GetInt(params, "missing_imputation_seed", &missing_imputation_seed);
 
   GetBool(params, "zero_as_missing", &zero_as_missing);
 
@@ -626,12 +840,66 @@ void Config::GetMembersFromString(const std::unordered_map<std::string, std::str
   GetDouble(params, "sigmoid", &sigmoid);
   CHECK_GT(sigmoid, 0.0);
 
+  GetDouble(params, "focal_gamma", &focal_gamma);
+  CHECK_GE(focal_gamma, 0.0);
+
+  GetDouble(params, "focal_alpha", &focal_alpha);
+  CHECK_LT(focal_alpha, 1.0);
+
+  GetDouble(params, "asl_gamma_neg", &asl_gamma_neg);
+  CHECK_GE(asl_gamma_neg, 0.0);
+  CHECK_LE(asl_gamma_neg, 50.0);
+
+  GetDouble(params, "binary_pos_margin", &binary_pos_margin);
+  CHECK_GE(binary_pos_margin, 0.0);
+  CHECK_LE(binary_pos_margin, 50.0);
+
+  GetString(params, "fairness_constraint", &fairness_constraint);
+
+  GetDouble(params, "fairness_multiplier_lr", &fairness_multiplier_lr);
+  CHECK_GE(fairness_multiplier_lr, 0.0);
+
+  GetDouble(params, "fairness_threshold", &fairness_threshold);
+  CHECK_GT(fairness_threshold, 0.0);
+  CHECK_LT(fairness_threshold, 1.0);
+
+  GetDouble(params, "fairness_slack", &fairness_slack);
+  CHECK_GE(fairness_slack, 0.0);
+
+  GetDouble(params, "fairness_multiplier_max", &fairness_multiplier_max);
+  CHECK_GT(fairness_multiplier_max, 0.0);
+
+  GetString(params, "fairness_dual_mode", &fairness_dual_mode);
+
+  GetDouble(params, "era_corr_eps", &era_corr_eps);
+  CHECK_GT(era_corr_eps, 0.0);
+
+  GetDouble(params, "era_sharpe_eps", &era_sharpe_eps);
+  CHECK_GT(era_sharpe_eps, 0.0);
+
+  GetDouble(params, "era_sharpe_min_weight", &era_sharpe_min_weight);
+  CHECK_GE(era_sharpe_min_weight, 0.0);
+
+  GetDouble(params, "feature_neutral_lambda", &feature_neutral_lambda);
+  CHECK_GE(feature_neutral_lambda, 0.0);
+
+  GetBool(params, "feature_neutral_per_era", &feature_neutral_per_era);
+
+  GetInt(params, "feature_neutral_max_features", &feature_neutral_max_features);
+  CHECK_GE(feature_neutral_max_features, 0);
+
   GetBool(params, "boost_from_average", &boost_from_average);
 
   GetBool(params, "reg_sqrt", &reg_sqrt);
 
   GetDouble(params, "alpha", &alpha);
   CHECK_GT(alpha, 0.0);
+
+  if (GetString(params, "quantile_alpha", &tmp_str)) {
+    quantile_alpha = Common::StringToArray<double>(tmp_str, ',');
+  }
+
+  GetBool(params, "quantile_non_crossing", &quantile_non_crossing);
 
   GetDouble(params, "fair_c", &fair_c);
   CHECK_GT(fair_c, 0.0);
@@ -642,6 +910,17 @@ void Config::GetMembersFromString(const std::unordered_map<std::string, std::str
   GetDouble(params, "tweedie_variance_power", &tweedie_variance_power);
   CHECK_GE(tweedie_variance_power, 1.0);
   CHECK_LT(tweedie_variance_power, 2.0);
+
+  GetString(params, "aft_loss_distribution", &aft_loss_distribution);
+
+  GetDouble(params, "aft_loss_distribution_scale", &aft_loss_distribution_scale);
+  CHECK_GT(aft_loss_distribution_scale, 0.0);
+
+  GetString(params, "dist_family", &dist_family);
+
+  GetString(params, "dist_scoring_rule", &dist_scoring_rule);
+
+  GetBool(params, "dist_natural_gradient", &dist_natural_gradient);
 
   GetInt(params, "lambdarank_truncation_level", &lambdarank_truncation_level);
   CHECK_GT(lambdarank_truncation_level, 0);
@@ -654,6 +933,16 @@ void Config::GetMembersFromString(const std::unordered_map<std::string, std::str
 
   GetDouble(params, "lambdarank_position_bias_regularization", &lambdarank_position_bias_regularization);
   CHECK_GE(lambdarank_position_bias_regularization, 0.0);
+
+  GetDouble(params, "query_softmax_beta", &query_softmax_beta);
+  CHECK_GT(query_softmax_beta, 0.0);
+
+  GetInt(params, "yetirank_permutations", &yetirank_permutations);
+  CHECK_GT(yetirank_permutations, 0);
+
+  GetDouble(params, "yetirank_decay", &yetirank_decay);
+  CHECK_GT(yetirank_decay, 0.0);
+  CHECK_LE(yetirank_decay, 1.0);
 
   GetInt(params, "metric_freq", &metric_freq);
   CHECK_GT(metric_freq, 0);
@@ -708,6 +997,26 @@ std::string Config::SaveMembersToString() const {
   str_buf << "[num_iterations: " << num_iterations << "]\n";
   str_buf << "[learning_rate: " << learning_rate << "]\n";
   str_buf << "[num_leaves: " << num_leaves << "]\n";
+  str_buf << "[sketch_method: " << sketch_method << "]\n";
+  str_buf << "[sketch_outputs: " << sketch_outputs << "]\n";
+  str_buf << "[era_split_mode: " << era_split_mode << "]\n";
+  str_buf << "[era_split_beta: " << era_split_beta << "]\n";
+  str_buf << "[era_split_directional_power: " << era_split_directional_power << "]\n";
+  str_buf << "[era_split_buckets: " << era_split_buckets << "]\n";
+  str_buf << "[era_split_min_eras: " << era_split_min_eras << "]\n";
+  str_buf << "[tree_growth: " << tree_growth << "]\n";
+  str_buf << "[split_axis: " << split_axis << "]\n";
+  str_buf << "[sparse_oblique_num_projections_exponent: " << sparse_oblique_num_projections_exponent << "]\n";
+  str_buf << "[sparse_oblique_max_num_projections: " << sparse_oblique_max_num_projections << "]\n";
+  str_buf << "[sparse_oblique_projection_density_factor: " << sparse_oblique_projection_density_factor << "]\n";
+  str_buf << "[sparse_oblique_normalization: " << sparse_oblique_normalization << "]\n";
+  str_buf << "[sparse_oblique_weights: " << sparse_oblique_weights << "]\n";
+  str_buf << "[sparse_oblique_split_mode: " << sparse_oblique_split_mode << "]\n";
+  str_buf << "[sparse_oblique_exact_threshold: " << sparse_oblique_exact_threshold << "]\n";
+  str_buf << "[sparse_oblique_mhld: " << sparse_oblique_mhld << "]\n";
+  str_buf << "[sparse_oblique_mhld_max_features: " << sparse_oblique_mhld_max_features << "]\n";
+  str_buf << "[sparse_oblique_mhld_reg: " << sparse_oblique_mhld_reg << "]\n";
+  str_buf << "[sparse_oblique_seed: " << sparse_oblique_seed << "]\n";
   str_buf << "[num_threads: " << num_threads << "]\n";
   str_buf << "[seed: " << seed << "]\n";
   str_buf << "[deterministic: " << deterministic << "]\n";
@@ -735,7 +1044,16 @@ std::string Config::SaveMembersToString() const {
   str_buf << "[lambda_l1: " << lambda_l1 << "]\n";
   str_buf << "[lambda_l2: " << lambda_l2 << "]\n";
   str_buf << "[linear_lambda: " << linear_lambda << "]\n";
+  str_buf << "[linear_split_gain: " << linear_split_gain << "]\n";
+  str_buf << "[linear_pl_max_features: " << linear_pl_max_features << "]\n";
   str_buf << "[min_gain_to_split: " << min_gain_to_split << "]\n";
+  str_buf << "[post_prune_gamma: " << post_prune_gamma << "]\n";
+  str_buf << "[honest: " << honest << "]\n";
+  str_buf << "[honest_ratio_leaf_examples: " << honest_ratio_leaf_examples << "]\n";
+  str_buf << "[honest_fixed_separation: " << honest_fixed_separation << "]\n";
+  str_buf << "[honest_seed: " << honest_seed << "]\n";
+  str_buf << "[rf_breiman_leaves: " << rf_breiman_leaves << "]\n";
+  str_buf << "[rf_leaf_smoothing: " << rf_leaf_smoothing << "]\n";
   str_buf << "[drop_rate: " << drop_rate << "]\n";
   str_buf << "[max_drop: " << max_drop << "]\n";
   str_buf << "[skip_drop: " << skip_drop << "]\n";
@@ -744,6 +1062,17 @@ std::string Config::SaveMembersToString() const {
   str_buf << "[drop_seed: " << drop_seed << "]\n";
   str_buf << "[top_rate: " << top_rate << "]\n";
   str_buf << "[other_rate: " << other_rate << "]\n";
+  str_buf << "[mvs_reg: " << mvs_reg << "]\n";
+  str_buf << "[langevin: " << langevin << "]\n";
+  str_buf << "[diffusion_temperature: " << diffusion_temperature << "]\n";
+  str_buf << "[model_shrink_rate: " << model_shrink_rate << "]\n";
+  str_buf << "[model_shrink_mode: " << model_shrink_mode << "]\n";
+  str_buf << "[nesterov: " << nesterov << "]\n";
+  str_buf << "[nesterov_max_momentum: " << nesterov_max_momentum << "]\n";
+  str_buf << "[nesterov_schedule: " << nesterov_schedule << "]\n";
+  str_buf << "[nesterov_restart: " << nesterov_restart << "]\n";
+  str_buf << "[pgbm_leaf_variance: " << pgbm_leaf_variance << "]\n";
+  str_buf << "[pgbm_tree_correlation: " << pgbm_tree_correlation << "]\n";
   str_buf << "[min_data_per_group: " << min_data_per_group << "]\n";
   str_buf << "[max_cat_threshold: " << max_cat_threshold << "]\n";
   str_buf << "[cat_l2: " << cat_l2 << "]\n";
@@ -772,13 +1101,17 @@ std::string Config::SaveMembersToString() const {
   str_buf << "[stochastic_rounding: " << stochastic_rounding << "]\n";
   str_buf << "[linear_tree: " << linear_tree << "]\n";
   str_buf << "[max_bin: " << max_bin << "]\n";
+  str_buf << "[max_cat_bins: " << max_cat_bins << "]\n";
   str_buf << "[max_bin_by_feature: " << Common::Join(max_bin_by_feature, ",") << "]\n";
   str_buf << "[min_data_in_bin: " << min_data_in_bin << "]\n";
+  str_buf << "[tail_bin_fraction: " << tail_bin_fraction << "]\n";
   str_buf << "[bin_construct_sample_cnt: " << bin_construct_sample_cnt << "]\n";
   str_buf << "[data_random_seed: " << data_random_seed << "]\n";
   str_buf << "[is_enable_sparse: " << is_enable_sparse << "]\n";
   str_buf << "[enable_bundle: " << enable_bundle << "]\n";
   str_buf << "[use_missing: " << use_missing << "]\n";
+  str_buf << "[missing_value_policy: " << missing_value_policy << "]\n";
+  str_buf << "[missing_imputation_seed: " << missing_imputation_seed << "]\n";
   str_buf << "[zero_as_missing: " << zero_as_missing << "]\n";
   str_buf << "[missing_sentinel: " << missing_sentinel << "]\n";
   str_buf << "[feature_pre_filter: " << feature_pre_filter << "]\n";
@@ -798,16 +1131,42 @@ std::string Config::SaveMembersToString() const {
   str_buf << "[is_unbalance: " << is_unbalance << "]\n";
   str_buf << "[scale_pos_weight: " << scale_pos_weight << "]\n";
   str_buf << "[sigmoid: " << sigmoid << "]\n";
+  str_buf << "[focal_gamma: " << focal_gamma << "]\n";
+  str_buf << "[focal_alpha: " << focal_alpha << "]\n";
+  str_buf << "[asl_gamma_neg: " << asl_gamma_neg << "]\n";
+  str_buf << "[binary_pos_margin: " << binary_pos_margin << "]\n";
+  str_buf << "[fairness_constraint: " << fairness_constraint << "]\n";
+  str_buf << "[fairness_multiplier_lr: " << fairness_multiplier_lr << "]\n";
+  str_buf << "[fairness_threshold: " << fairness_threshold << "]\n";
+  str_buf << "[fairness_slack: " << fairness_slack << "]\n";
+  str_buf << "[fairness_multiplier_max: " << fairness_multiplier_max << "]\n";
+  str_buf << "[fairness_dual_mode: " << fairness_dual_mode << "]\n";
+  str_buf << "[era_corr_eps: " << era_corr_eps << "]\n";
+  str_buf << "[era_sharpe_eps: " << era_sharpe_eps << "]\n";
+  str_buf << "[era_sharpe_min_weight: " << era_sharpe_min_weight << "]\n";
+  str_buf << "[feature_neutral_lambda: " << feature_neutral_lambda << "]\n";
+  str_buf << "[feature_neutral_per_era: " << feature_neutral_per_era << "]\n";
+  str_buf << "[feature_neutral_max_features: " << feature_neutral_max_features << "]\n";
   str_buf << "[boost_from_average: " << boost_from_average << "]\n";
   str_buf << "[reg_sqrt: " << reg_sqrt << "]\n";
   str_buf << "[alpha: " << alpha << "]\n";
+  str_buf << "[quantile_alpha: " << Common::Join(quantile_alpha, ",") << "]\n";
+  str_buf << "[quantile_non_crossing: " << quantile_non_crossing << "]\n";
   str_buf << "[fair_c: " << fair_c << "]\n";
   str_buf << "[poisson_max_delta_step: " << poisson_max_delta_step << "]\n";
   str_buf << "[tweedie_variance_power: " << tweedie_variance_power << "]\n";
+  str_buf << "[aft_loss_distribution: " << aft_loss_distribution << "]\n";
+  str_buf << "[aft_loss_distribution_scale: " << aft_loss_distribution_scale << "]\n";
+  str_buf << "[dist_family: " << dist_family << "]\n";
+  str_buf << "[dist_scoring_rule: " << dist_scoring_rule << "]\n";
+  str_buf << "[dist_natural_gradient: " << dist_natural_gradient << "]\n";
   str_buf << "[lambdarank_truncation_level: " << lambdarank_truncation_level << "]\n";
   str_buf << "[lambdarank_norm: " << lambdarank_norm << "]\n";
   str_buf << "[label_gain: " << Common::Join(label_gain, ",") << "]\n";
   str_buf << "[lambdarank_position_bias_regularization: " << lambdarank_position_bias_regularization << "]\n";
+  str_buf << "[query_softmax_beta: " << query_softmax_beta << "]\n";
+  str_buf << "[yetirank_permutations: " << yetirank_permutations << "]\n";
+  str_buf << "[yetirank_decay: " << yetirank_decay << "]\n";
   str_buf << "[eval_at: " << Common::Join(eval_at, ",") << "]\n";
   str_buf << "[multi_error_top_k: " << multi_error_top_k << "]\n";
   str_buf << "[auc_mu_weights: " << Common::Join(auc_mu_weights, ",") << "]\n";
@@ -837,9 +1196,30 @@ const std::unordered_map<std::string, std::vector<std::string>>& Config::paramet
     {"valid", {"test", "valid_data", "valid_data_file", "test_data", "test_data_file", "valid_filenames"}},
     {"num_iterations", {"num_iteration", "n_iter", "num_tree", "num_trees", "num_round", "num_rounds", "nrounds", "num_boost_round", "n_estimators", "max_iter"}},
     {"learning_rate", {"shrinkage_rate", "eta"}},
+    {"trees_per_gradient", {}},
     {"num_leaves", {"num_leaf", "max_leaves", "max_leaf", "max_leaf_nodes"}},
     {"tree_learner", {"tree", "tree_type", "tree_learner_type"}},
     {"tree_mode", {}},
+    {"sketch_method", {}},
+    {"sketch_outputs", {"sketch_dim"}},
+    {"era_split_mode", {"era_splitting"}},
+    {"era_split_beta", {}},
+    {"era_split_directional_power", {}},
+    {"era_split_buckets", {}},
+    {"era_split_min_eras", {}},
+    {"tree_growth", {"growing_strategy"}},
+    {"split_axis", {}},
+    {"sparse_oblique_num_projections_exponent", {}},
+    {"sparse_oblique_max_num_projections", {}},
+    {"sparse_oblique_projection_density_factor", {}},
+    {"sparse_oblique_normalization", {}},
+    {"sparse_oblique_weights", {}},
+    {"sparse_oblique_split_mode", {}},
+    {"sparse_oblique_exact_threshold", {}},
+    {"sparse_oblique_mhld", {}},
+    {"sparse_oblique_mhld_max_features", {}},
+    {"sparse_oblique_mhld_reg", {}},
+    {"sparse_oblique_seed", {}},
     {"num_threads", {"num_thread", "nthread", "nthreads", "n_jobs"}},
     {"device_type", {"device"}},
     {"seed", {"random_seed", "random_state"}},
@@ -868,7 +1248,16 @@ const std::unordered_map<std::string, std::vector<std::string>>& Config::paramet
     {"lambda_l1", {"reg_alpha", "l1_regularization"}},
     {"lambda_l2", {"reg_lambda", "lambda", "l2_regularization"}},
     {"linear_lambda", {}},
+    {"linear_split_gain", {}},
+    {"linear_pl_max_features", {}},
     {"min_gain_to_split", {"min_split_gain"}},
+    {"post_prune_gamma", {"min_split_loss"}},
+    {"honest", {}},
+    {"honest_ratio_leaf_examples", {}},
+    {"honest_fixed_separation", {}},
+    {"honest_seed", {}},
+    {"rf_breiman_leaves", {}},
+    {"rf_leaf_smoothing", {}},
     {"drop_rate", {"rate_drop"}},
     {"max_drop", {}},
     {"skip_drop", {}},
@@ -877,6 +1266,17 @@ const std::unordered_map<std::string, std::vector<std::string>>& Config::paramet
     {"drop_seed", {}},
     {"top_rate", {}},
     {"other_rate", {}},
+    {"mvs_reg", {"mvs_regularization"}},
+    {"langevin", {}},
+    {"diffusion_temperature", {}},
+    {"model_shrink_rate", {}},
+    {"model_shrink_mode", {}},
+    {"nesterov", {"nesterov_boosting"}},
+    {"nesterov_max_momentum", {"nesterov_momentum"}},
+    {"nesterov_schedule", {}},
+    {"nesterov_restart", {}},
+    {"pgbm_leaf_variance", {"pgbm"}},
+    {"pgbm_tree_correlation", {"tree_correlation"}},
     {"min_data_per_group", {}},
     {"max_cat_threshold", {}},
     {"cat_l2", {}},
@@ -890,13 +1290,14 @@ const std::unordered_map<std::string, std::vector<std::string>>& Config::paramet
     {"feature_contri", {"feature_contrib", "fc", "fp", "feature_penalty"}},
     {"forcedsplits_filename", {"fs", "forced_splits_filename", "forced_splits_file", "forced_splits"}},
     {"refit_decay_rate", {}},
-    {"cegb_tradeoff", {}},
+    {"cegb_tradeoff", {"penalties_coefficient"}},
     {"cegb_penalty_split", {}},
-    {"cegb_penalty_feature_lazy", {}},
-    {"cegb_penalty_feature_coupled", {}},
+    {"cegb_penalty_feature_lazy", {"per_object_feature_penalties"}},
+    {"cegb_penalty_feature_coupled", {"first_feature_use_penalties"}},
     {"path_smooth", {}},
     {"interaction_constraints", {}},
     {"verbosity", {"verbose"}},
+    {"strict_params", {"strict_parameter_validation"}},
     {"input_model", {"model_input", "model_in"}},
     {"output_model", {"model_output", "model_out"}},
     {"saved_feature_importance_type", {}},
@@ -908,13 +1309,17 @@ const std::unordered_map<std::string, std::vector<std::string>>& Config::paramet
     {"stochastic_rounding", {}},
     {"linear_tree", {"linear_trees"}},
     {"max_bin", {"max_bins"}},
+    {"max_cat_bins", {"cat_high_card_threshold"}},
     {"max_bin_by_feature", {}},
     {"min_data_in_bin", {}},
+    {"tail_bin_fraction", {}},
     {"bin_construct_sample_cnt", {"subsample_for_bin"}},
     {"data_random_seed", {"data_seed"}},
     {"is_enable_sparse", {"is_sparse", "enable_sparse", "sparse"}},
     {"enable_bundle", {"is_enable_bundle", "bundle"}},
     {"use_missing", {}},
+    {"missing_value_policy", {}},
+    {"missing_imputation_seed", {}},
     {"zero_as_missing", {}},
     {"missing_sentinel", {}},
     {"feature_pre_filter", {}},
@@ -947,16 +1352,42 @@ const std::unordered_map<std::string, std::vector<std::string>>& Config::paramet
     {"is_unbalance", {"unbalance", "unbalanced_sets"}},
     {"scale_pos_weight", {}},
     {"sigmoid", {}},
+    {"focal_gamma", {}},
+    {"focal_alpha", {}},
+    {"asl_gamma_neg", {}},
+    {"binary_pos_margin", {}},
+    {"fairness_constraint", {}},
+    {"fairness_multiplier_lr", {"multiplier_learning_rate"}},
+    {"fairness_threshold", {"fairness_decision_threshold"}},
+    {"fairness_slack", {"fairness_tolerance"}},
+    {"fairness_multiplier_max", {}},
+    {"fairness_dual_mode", {}},
+    {"era_corr_eps", {}},
+    {"era_sharpe_eps", {}},
+    {"era_sharpe_min_weight", {}},
+    {"feature_neutral_lambda", {}},
+    {"feature_neutral_per_era", {}},
+    {"feature_neutral_max_features", {}},
     {"boost_from_average", {}},
     {"reg_sqrt", {}},
     {"alpha", {}},
+    {"quantile_alpha", {"quantile_alphas"}},
+    {"quantile_non_crossing", {}},
     {"fair_c", {}},
     {"poisson_max_delta_step", {}},
     {"tweedie_variance_power", {}},
+    {"aft_loss_distribution", {}},
+    {"aft_loss_distribution_scale", {}},
+    {"dist_family", {"distribution", "dist_type"}},
+    {"dist_scoring_rule", {"scoring_rule"}},
+    {"dist_natural_gradient", {"natural_gradient"}},
     {"lambdarank_truncation_level", {}},
     {"lambdarank_norm", {}},
     {"label_gain", {}},
     {"lambdarank_position_bias_regularization", {}},
+    {"query_softmax_beta", {}},
+    {"yetirank_permutations", {}},
+    {"yetirank_decay", {}},
     {"metric", {"metrics", "metric_types"}},
     {"metric_freq", {"output_freq"}},
     {"is_provide_training_metric", {"training_metric", "is_training_metric", "train_metric"}},
@@ -989,9 +1420,30 @@ const std::unordered_map<std::string, std::string>& Config::ParameterTypes() {
     {"valid", "vector<string>"},
     {"num_iterations", "int"},
     {"learning_rate", "double"},
+    {"trees_per_gradient", "int"},
     {"num_leaves", "int"},
     {"tree_learner", "string"},
     {"tree_mode", "string"},
+    {"sketch_method", "string"},
+    {"sketch_outputs", "int"},
+    {"era_split_mode", "string"},
+    {"era_split_beta", "double"},
+    {"era_split_directional_power", "double"},
+    {"era_split_buckets", "int"},
+    {"era_split_min_eras", "int"},
+    {"tree_growth", "string"},
+    {"split_axis", "string"},
+    {"sparse_oblique_num_projections_exponent", "double"},
+    {"sparse_oblique_max_num_projections", "int"},
+    {"sparse_oblique_projection_density_factor", "double"},
+    {"sparse_oblique_normalization", "string"},
+    {"sparse_oblique_weights", "string"},
+    {"sparse_oblique_split_mode", "string"},
+    {"sparse_oblique_exact_threshold", "int"},
+    {"sparse_oblique_mhld", "bool"},
+    {"sparse_oblique_mhld_max_features", "int"},
+    {"sparse_oblique_mhld_reg", "double"},
+    {"sparse_oblique_seed", "int"},
     {"num_threads", "int"},
     {"device_type", "string"},
     {"seed", "int"},
@@ -1020,7 +1472,16 @@ const std::unordered_map<std::string, std::string>& Config::ParameterTypes() {
     {"lambda_l1", "double"},
     {"lambda_l2", "double"},
     {"linear_lambda", "double"},
+    {"linear_split_gain", "bool"},
+    {"linear_pl_max_features", "int"},
     {"min_gain_to_split", "double"},
+    {"post_prune_gamma", "double"},
+    {"honest", "bool"},
+    {"honest_ratio_leaf_examples", "double"},
+    {"honest_fixed_separation", "bool"},
+    {"honest_seed", "int"},
+    {"rf_breiman_leaves", "bool"},
+    {"rf_leaf_smoothing", "double"},
     {"drop_rate", "double"},
     {"max_drop", "int"},
     {"skip_drop", "double"},
@@ -1029,6 +1490,17 @@ const std::unordered_map<std::string, std::string>& Config::ParameterTypes() {
     {"drop_seed", "int"},
     {"top_rate", "double"},
     {"other_rate", "double"},
+    {"mvs_reg", "double"},
+    {"langevin", "bool"},
+    {"diffusion_temperature", "double"},
+    {"model_shrink_rate", "double"},
+    {"model_shrink_mode", "string"},
+    {"nesterov", "bool"},
+    {"nesterov_max_momentum", "double"},
+    {"nesterov_schedule", "string"},
+    {"nesterov_restart", "bool"},
+    {"pgbm_leaf_variance", "bool"},
+    {"pgbm_tree_correlation", "double"},
     {"min_data_per_group", "int"},
     {"max_cat_threshold", "int"},
     {"cat_l2", "double"},
@@ -1049,6 +1521,7 @@ const std::unordered_map<std::string, std::string>& Config::ParameterTypes() {
     {"path_smooth", "double"},
     {"interaction_constraints", "vector<vector<int>>"},
     {"verbosity", "int"},
+    {"strict_params", "bool"},
     {"input_model", "string"},
     {"output_model", "string"},
     {"saved_feature_importance_type", "int"},
@@ -1060,13 +1533,17 @@ const std::unordered_map<std::string, std::string>& Config::ParameterTypes() {
     {"stochastic_rounding", "bool"},
     {"linear_tree", "bool"},
     {"max_bin", "int"},
+    {"max_cat_bins", "int"},
     {"max_bin_by_feature", "vector<int>"},
     {"min_data_in_bin", "int"},
+    {"tail_bin_fraction", "double"},
     {"bin_construct_sample_cnt", "int"},
     {"data_random_seed", "int"},
     {"is_enable_sparse", "bool"},
     {"enable_bundle", "bool"},
     {"use_missing", "bool"},
+    {"missing_value_policy", "string"},
+    {"missing_imputation_seed", "int"},
     {"zero_as_missing", "bool"},
     {"missing_sentinel", "string"},
     {"feature_pre_filter", "bool"},
@@ -1099,16 +1576,42 @@ const std::unordered_map<std::string, std::string>& Config::ParameterTypes() {
     {"is_unbalance", "bool"},
     {"scale_pos_weight", "double"},
     {"sigmoid", "double"},
+    {"focal_gamma", "double"},
+    {"focal_alpha", "double"},
+    {"asl_gamma_neg", "double"},
+    {"binary_pos_margin", "double"},
+    {"fairness_constraint", "string"},
+    {"fairness_multiplier_lr", "double"},
+    {"fairness_threshold", "double"},
+    {"fairness_slack", "double"},
+    {"fairness_multiplier_max", "double"},
+    {"fairness_dual_mode", "string"},
+    {"era_corr_eps", "double"},
+    {"era_sharpe_eps", "double"},
+    {"era_sharpe_min_weight", "double"},
+    {"feature_neutral_lambda", "double"},
+    {"feature_neutral_per_era", "bool"},
+    {"feature_neutral_max_features", "int"},
     {"boost_from_average", "bool"},
     {"reg_sqrt", "bool"},
     {"alpha", "double"},
+    {"quantile_alpha", "vector<double>"},
+    {"quantile_non_crossing", "bool"},
     {"fair_c", "double"},
     {"poisson_max_delta_step", "double"},
     {"tweedie_variance_power", "double"},
+    {"aft_loss_distribution", "string"},
+    {"aft_loss_distribution_scale", "double"},
+    {"dist_family", "string"},
+    {"dist_scoring_rule", "string"},
+    {"dist_natural_gradient", "bool"},
     {"lambdarank_truncation_level", "int"},
     {"lambdarank_norm", "bool"},
     {"label_gain", "vector<double>"},
     {"lambdarank_position_bias_regularization", "double"},
+    {"query_softmax_beta", "double"},
+    {"yetirank_permutations", "int"},
+    {"yetirank_decay", "double"},
     {"metric", "vector<string>"},
     {"metric_freq", "int"},
     {"is_provide_training_metric", "bool"},

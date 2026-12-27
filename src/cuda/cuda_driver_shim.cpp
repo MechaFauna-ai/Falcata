@@ -7,6 +7,7 @@
 #include <Falcata/cuda/cuda_driver_shim.hpp>
 
 #include <dlfcn.h>
+#include <stdlib.h>
 
 #include <mutex>
 
@@ -19,6 +20,12 @@ bool Load() {
   static bool ok = false;
   static std::once_flag loaded;
   std::call_once(loaded, []() {
+    // Best-effort default to lazy module loading before Falcata initializes the
+    // CUDA driver (when no other library has initialized CUDA earlier in the
+    // process), so CUDA 11.7-12.1 runtimes (where EAGER was default) do not
+    // eagerly load all 60+ CUDA translation units on first GPU touch. Runs
+    // once via std::call_once and does not overwrite an explicit user setting.
+    setenv("CUDA_MODULE_LOADING", "LAZY", 0);
     // the soname the driver installs (the CUDA runtime loads the same name),
     // then the unversioned name for dev setups
     void* h = dlopen("libcuda.so.1", RTLD_NOW | RTLD_GLOBAL);

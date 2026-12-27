@@ -11,8 +11,10 @@
 
 #include <dlfcn.h>
 
+#include <atomic>
 #include <mutex>
 #include <string>
+#include <unordered_set>
 
 namespace Falcata {
 namespace NcclShim {
@@ -21,6 +23,10 @@ namespace {
 
 struct Fns {
   decltype(&::ncclAllReduce) all_reduce = nullptr;
+  decltype(&::ncclReduceScatter) reduce_scatter = nullptr;
+  decltype(&::ncclAllGather) all_gather = nullptr;
+  decltype(&::ncclCommCount) comm_count = nullptr;
+  decltype(&::ncclCommAbort) comm_abort = nullptr;
   decltype(&::ncclCommInitRank) comm_init_rank = nullptr;
   decltype(&::ncclGetUniqueId) get_unique_id = nullptr;
   decltype(&::ncclGroupStart) group_start = nullptr;
@@ -60,12 +66,21 @@ const Fns& Load() {
       return p;
     };
     fns.all_reduce = reinterpret_cast<decltype(fns.all_reduce)>(symbol("ncclAllReduce"));
+    fns.reduce_scatter = reinterpret_cast<decltype(fns.reduce_scatter)>(symbol("ncclReduceScatter"));
+    fns.all_gather = reinterpret_cast<decltype(fns.all_gather)>(symbol("ncclAllGather"));
+    fns.comm_count = reinterpret_cast<decltype(fns.comm_count)>(symbol("ncclCommCount"));
+    // Optional: used only to unblock peer ranks on worker exception; never fails load on older NCCL.
+    fns.comm_abort = reinterpret_cast<decltype(fns.comm_abort)>(dlsym(h, "ncclCommAbort"));
+    if (fns.comm_abort == nullptr) {
+      Log::Warning("NCCL shim: libnccl does not export ncclCommAbort; peer ranks may not unblock on worker failure.");
+    }
     fns.comm_init_rank = reinterpret_cast<decltype(fns.comm_init_rank)>(symbol("ncclCommInitRank"));
     fns.get_unique_id = reinterpret_cast<decltype(fns.get_unique_id)>(symbol("ncclGetUniqueId"));
     fns.group_start = reinterpret_cast<decltype(fns.group_start)>(symbol("ncclGroupStart"));
     fns.group_end = reinterpret_cast<decltype(fns.group_end)>(symbol("ncclGroupEnd"));
     fns.get_error_string = reinterpret_cast<decltype(fns.get_error_string)>(symbol("ncclGetErrorString"));
-    fns.ok = fns.all_reduce && fns.comm_init_rank && fns.get_unique_id &&
+    fns.ok = fns.all_reduce && fns.reduce_scatter && fns.all_gather && fns.comm_count &&
+             fns.comm_init_rank && fns.get_unique_id &&
              fns.group_start && fns.group_end && fns.get_error_string;
   });
   return fns;
@@ -81,6 +96,20 @@ void FatalIfMissing(const Fns& fns) {
   }
 }
 
+// Track aborted communicators so peer workers cannot pass a freed ncclComm_t
+// back into NCCL after AbortCommunicatorsOnce() unblocks a failed collective.
+std::atomic<bool> g_any_aborted_comm{false};
+std::mutex g_aborted_comms_mutex;
+std::unordered_set<ncclComm_t> g_aborted_comms;
+
+bool IsCommAborted(ncclComm_t comm) {
+  if (!g_any_aborted_comm.load(std::memory_order_acquire) || comm == nullptr) {
+    return false;
+  }
+  std::lock_guard<std::mutex> lock(g_aborted_comms_mutex);
+  return g_aborted_comms.find(comm) != g_aborted_comms.end();
+}
+
 }  // namespace
 
 bool Available() { return Load().ok; }
@@ -90,13 +119,69 @@ ncclResult_t AllReduce(const void* sendbuff, void* recvbuff, size_t count,
                        cudaStream_t stream) {
   const Fns& fns = Load();
   FatalIfMissing(fns);
+  if (IsCommAborted(comm)) {
+    return ncclInternalError;
+  }
   return fns.all_reduce(sendbuff, recvbuff, count, datatype, op, comm, stream);
+}
+
+ncclResult_t ReduceScatter(const void* sendbuff, void* recvbuff, size_t recvcount,
+                           ncclDataType_t datatype, ncclRedOp_t op, ncclComm_t comm,
+                           cudaStream_t stream) {
+  const Fns& fns = Load();
+  FatalIfMissing(fns);
+  if (IsCommAborted(comm)) {
+    return ncclInternalError;
+  }
+  return fns.reduce_scatter(sendbuff, recvbuff, recvcount, datatype, op, comm, stream);
+}
+
+ncclResult_t AllGather(const void* sendbuff, void* recvbuff, size_t sendcount,
+                       ncclDataType_t datatype, ncclComm_t comm,
+                       cudaStream_t stream) {
+  const Fns& fns = Load();
+  FatalIfMissing(fns);
+  if (IsCommAborted(comm)) {
+    return ncclInternalError;
+  }
+  return fns.all_gather(sendbuff, recvbuff, sendcount, datatype, comm, stream);
+}
+
+ncclResult_t CommCount(const ncclComm_t comm, int* count) {
+  const Fns& fns = Load();
+  FatalIfMissing(fns);
+  if (IsCommAborted(comm)) {
+    return ncclInternalError;
+  }
+  return fns.comm_count(comm, count);
+}
+
+ncclResult_t CommAbort(ncclComm_t comm) {
+  if (comm == nullptr) {
+    return ncclSuccess;
+  }
+  {
+    std::lock_guard<std::mutex> lock(g_aborted_comms_mutex);
+    g_aborted_comms.insert(comm);
+    g_any_aborted_comm.store(true, std::memory_order_release);
+  }
+  const Fns& fns = Load();
+  if (fns.comm_abort == nullptr) {
+    return ncclInternalError;
+  }
+  return fns.comm_abort(comm);
 }
 
 ncclResult_t CommInitRank(ncclComm_t* comm, int nranks, ncclUniqueId commId, int rank) {
   const Fns& fns = Load();
   FatalIfMissing(fns);
-  return fns.comm_init_rank(comm, nranks, commId, rank);
+  const ncclResult_t res = fns.comm_init_rank(comm, nranks, commId, rank);
+  if (res == ncclSuccess && comm != nullptr && *comm != nullptr &&
+      g_any_aborted_comm.load(std::memory_order_acquire)) {
+    std::lock_guard<std::mutex> lock(g_aborted_comms_mutex);
+    g_aborted_comms.erase(*comm);
+  }
+  return res;
 }
 
 ncclResult_t GetUniqueId(ncclUniqueId* uniqueId) {

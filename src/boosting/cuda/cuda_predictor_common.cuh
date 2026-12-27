@@ -28,9 +28,64 @@ void LaunchPredictPairwiseByCat(const DeviceForestView<TThr>& forest, const Devi
                                 cudaStream_t stream);
 
 template <typename TIn, typename TThr, bool HAS_CAT>
+void LaunchPredictEarlyStopByCat(const DeviceForestView<TThr>& forest, const DeviceRows<TIn>& rows, int tree_begin,
+                                 int num_iteration, int num_tree_per_iteration, const EarlyStopPlan& plan,
+                                 const EarlyStopConfig& early_stop, const ScalarOutputConversion& conv, double* out,
+                                 cudaStream_t stream);
+
+template <typename TIn, typename TThr, bool HAS_CAT>
 void LaunchPredictVectorByCat(const DeviceForestView<TThr>& forest, const DeviceRows<TIn>& rows, int tree_begin,
-                              int num_tree, int num_output, int sms, size_t max_shared, double* out,
-                              cudaStream_t stream);
+                              int num_tree, int num_output, int sms, size_t max_shared,
+                              const EarlyStopConfig& early_stop, double* out, cudaStream_t stream);
+
+__device__ __forceinline__ void ComputeFastDiv32(int d, uint32_t* out_mul, uint8_t* out_shift) {
+  if (d <= 1) {
+    *out_mul = 0u;
+    *out_shift = 0u;
+    return;
+  }
+  const int s = 32 - __clz(static_cast<unsigned>(d - 1));
+  const uint64_t num = (1ULL << (31 + s)) + static_cast<uint64_t>(d - 1);
+  *out_mul = static_cast<uint32_t>(num / static_cast<uint64_t>(d));
+  *out_shift = static_cast<uint8_t>(s - 1);
+}
+
+__device__ __forceinline__ void UpdateTop2(double v, double* top1, double* top2) {
+  if (v > *top1) {
+    *top2 = *top1;
+    *top1 = v;
+  } else if (v > *top2) {
+    *top2 = v;
+  }
+}
+
+__device__ __forceinline__ void WarpTop2Reduce(double top1, double top2, double* out_top1, double* out_top2) {
+  #pragma unroll
+  for (int offset = 16; offset > 0; offset >>= 1) {
+    const double o1 = __shfl_down_sync(0xffffffffu, top1, offset);
+    const double o2 = __shfl_down_sync(0xffffffffu, top2, offset);
+    if (o1 > top1) {
+      top2 = (top1 > o2) ? top1 : o2;
+      top1 = o1;
+    } else if (o1 > top2) {
+      top2 = o1;
+    }
+  }
+  *out_top1 = top1;
+  *out_top2 = top2;
+}
+
+// Exact CPU multiclass early-stop parity (src/boosting/prediction_early_stop.cpp), including NaN propagation:
+// - if pred[0] is NaN: largest stays NaN forever -> never stops;
+// - if pred[1] is NaN: second stays NaN unless some pred[i] > pred[0] (i.e. g1 > pred[0]) replaces largest;
+// - NaN at pred[i >= 2] fails both > checks and is ignored (already skipped by UpdateTop2).
+__device__ __forceinline__ int MulticlassWarpShouldStop(double g1, double g2, double p0, double p1,
+                                                        double margin_threshold) {
+  if (isnan(p0) || (isnan(p1) && !(g1 > p0))) {
+    return 0;
+  }
+  return (__dsub_rn(g1, g2) > margin_threshold) ? 1 : 0;
+}
 
 __host__ __device__ __forceinline__ bool HasScalarConversion(const ScalarOutputConversion& conv) {
   return conv.kind != Boosting::OutputConversion::kNone || conv.avg_div > 1.0;
@@ -267,12 +322,13 @@ __device__ __forceinline__ double LinearLeafValue(const DeviceForestView<TThr>& 
   return out;
 }
 
-template <typename TIn, typename TThr, bool HAS_LINEAR, typename Row>
-__device__ __forceinline__ double LeafValue(const DeviceForestView<TThr>& forest, const Row& row, int tree, int leaf) {
-  if constexpr (HAS_LINEAR) {
-    if (forest.tree_is_linear[tree]) {
-      return LinearLeafValue<TIn, TThr>(forest, row, leaf);
-    }
+// Runtime-checked linear leaf lookup used on non-compact paths to avoid duplicating every
+// non-compact kernel across HAS_LINEAR={false,true}. forest.has_linear is uniform per launch.
+template <typename TIn, typename TThr, typename Row>
+__device__ __forceinline__ double LeafValueRuntime(const DeviceForestView<TThr>& forest, const Row& row, int tree,
+                                                   int leaf) {
+  if (forest.has_linear && forest.tree_is_linear[tree]) {
+    return LinearLeafValue<TIn, TThr>(forest, row, leaf);
   }
   return forest.leaf_values[leaf];
 }

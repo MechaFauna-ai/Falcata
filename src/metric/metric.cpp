@@ -9,23 +9,38 @@
 #include <string>
 
 #include "binary_metric.hpp"
+#include "era_metric.hpp"
+#include "fairness_metric.hpp"
 #include "map_metric.hpp"
+#include "multi_quantile_metric.hpp"
 #include "multiclass_metric.hpp"
 #include "rank_metric.hpp"
 #include "regression_metric.hpp"
+#include "distributional_metric.hpp"
+#include "rmse_with_uncertainty_metric.hpp"
+#include "survival_metric.hpp"
 #include "xentropy_metric.hpp"
 
 #include "cuda/cuda_binary_metric.hpp"
+#include "cuda/cuda_era_metric.hpp"
+#include "cuda/cuda_fairness_metric.hpp"
+#include "cuda/cuda_multi_quantile_metric.hpp"
 #include "cuda/cuda_multiclass_metric.hpp"
+#include "cuda/cuda_rank_metric.hpp"
+#include "cuda/cuda_ranking_binary_metric.hpp"
 #include "cuda/cuda_regression_metric.hpp"
+#include "cuda/cuda_distributional_metric.hpp"
+#include "cuda/cuda_rmse_with_uncertainty_metric.hpp"
+#include "cuda/cuda_survival_metric.hpp"
+#include "cuda/cuda_xentropy_metric.hpp"
 
 namespace Falcata {
 
 Metric* Metric::CreateMetric(const std::string& type, const Config& config) {
   #ifdef USE_CUDA
-  // the CUDA metrics convert the score only through a CUDA objective (ConvertOutputCUDA): gbdt and rf get them
-  // exactly when the objective factory builds a CUDA objective for them (its own predicate). GOSS, the objectives
-  // without a CUDA kernel and custom objectives keep the host objective, and with it the host metrics.
+  // the CUDA metrics convert the score only through a CUDA objective (ConvertOutputCUDA): gbdt, dart, and rf get them
+  // exactly when the objective factory builds a CUDA objective for them (its own predicate). RF+GOSS, objectives
+  // without a CUDA kernel, and custom objectives keep the host objective, and with it the host metrics.
   if (ObjectiveFunction::BoostsOnDevice(config)) {
     if (type == std::string("l2")) {
       return new CUDAL2Metric(config);
@@ -35,6 +50,8 @@ Metric* Metric::CreateMetric(const std::string& type, const Config& config) {
       return new CUDAL1Metric(config);
     } else if (type == std::string("quantile")) {
       return new CUDAQuantileMetric(config);
+    } else if (type == std::string("multi_quantile")) {
+      return new CUDAMultiQuantileMetric(config);
     } else if (type == std::string("huber")) {
       return new CUDAHuberLossMetric(config);
     } else if (type == std::string("fair")) {
@@ -43,38 +60,42 @@ Metric* Metric::CreateMetric(const std::string& type, const Config& config) {
       return new CUDAPoissonMetric(config);
     } else if (type == std::string("binary_logloss")) {
       return new CUDABinaryLoglossMetric(config);
+    } else if (type == std::string("binary_focal")) {
+      return new CUDABinaryFocalMetric(config);
     } else if (type == std::string("binary_error")) {
       return new CUDABinaryErrorMetric(config);
+    } else if (type == std::string("fpr_diff")) {
+      return new CUDAFPRDiffMetric(config);
+    } else if (type == std::string("fnr_diff")) {
+      return new CUDAFNRDiffMetric(config);
+    } else if (type == std::string("equalized_odds_diff")) {
+      return new CUDAEqualizedOddsDiffMetric(config);
+    } else if (type == std::string("demographic_parity_diff")) {
+      return new CUDADemographicParityDiffMetric(config);
     } else if (type == std::string("auc")) {
-      Log::Warning("Metric auc is not implemented in cuda version. Fall back to evaluation on CPU.");
-      return new AUCMetric(config);
+      return new CUDAAUCMetric(config);
     } else if (type == std::string("average_precision")) {
-      Log::Warning("Metric average_precision is not implemented in cuda version. Fall back to evaluation on CPU.");
-      return new AveragePrecisionMetric(config);
+      return new CUDAAveragePrecisionMetric(config);
     } else if (type == std::string("auc_mu")) {
-      Log::Warning("Metric auc_mu is not implemented in cuda version. Fall back to evaluation on CPU.");
-      return new AucMuMetric(config);
+      return new CUDAAucMuMetric(config);
     } else if (type == std::string("ndcg")) {
-      Log::Warning("Metric ndcg is not implemented in cuda version. Fall back to evaluation on CPU.");
-      return new NDCGMetric(config);
+      return new CUDANDCGMetric(config);
     } else if (type == std::string("map")) {
-      Log::Warning("Metric map is not implemented in cuda version. Fall back to evaluation on CPU.");
-      return new MapMetric(config);
+      return new CUDAMapMetric(config);
     } else if (type == std::string("multi_logloss")) {
       return new CUDAMultiSoftmaxLoglossMetric(config);
     } else if (type == std::string("multi_error")) {
       return new CUDAMultiErrorMetric(config);
     } else if (type == std::string("multi_rmse") || type == std::string("multi_regression")) {
       return new CUDAMultiRMSEMetric(config);
+    } else if (type == std::string("multi_binary_logloss")) {
+      return new CUDAMultiBinaryLoglossMetric(config);
     } else if (type == std::string("cross_entropy")) {
-      Log::Warning("Metric cross_entropy is not implemented in cuda version. Fall back to evaluation on CPU.");
-      return new CrossEntropyMetric(config);
+      return new CUDACrossEntropyMetric(config);
     } else if (type == std::string("cross_entropy_lambda")) {
-      Log::Warning("Metric cross_entropy_lambda is not implemented in cuda version. Fall back to evaluation on CPU.");
-      return new CrossEntropyLambdaMetric(config);
+      return new CUDACrossEntropyLambdaMetric(config);
     } else if (type == std::string("kullback_leibler")) {
-      Log::Warning("Metric kullback_leibler is not implemented in cuda version. Fall back to evaluation on CPU.");
-      return new KullbackLeiblerDivergence(config);
+      return new CUDAKullbackLeiblerDivergence(config);
     } else if (type == std::string("mape")) {
       return new CUDAMAPEMetric(config);
     } else if (type == std::string("gamma")) {
@@ -84,8 +105,23 @@ Metric* Metric::CreateMetric(const std::string& type, const Config& config) {
     } else if (type == std::string("tweedie")) {
       return new CUDATweedieMetric(config);
     } else if (type == std::string("r2")) {
-      Log::Warning("Metric r2 is not implemented in cuda version. Fall back to evaluation on CPU.");
-      return new R2Metric(config);
+      return new CUDAR2Metric(config);
+    } else if (type == std::string("aft_nll")) {
+      return new CUDAAFTNLLMetric(config);
+    } else if (type == std::string("cox_nll")) {
+      return new CUDACoxNLLMetric(config);
+    } else if (type == std::string("c_index")) {
+      return new CUDACIndexMetric(config);
+    } else if (type == std::string("rmse_with_uncertainty")) {
+      return new CUDARMSEWithUncertaintyMetric(config);
+    } else if (type == std::string("dist_nll")) {
+      return new CUDADistributionalMetric(config, DistScoringRule::kNLL);
+    } else if (type == std::string("dist_crps")) {
+      return new CUDADistributionalMetric(config, DistScoringRule::kCRPS);
+    } else if (type == std::string("era_corr")) {
+      return new CUDAEraCorrMetric(config);
+    } else if (type == std::string("era_sharpe")) {
+      return new CUDAEraSharpeMetric(config);
     }
   } else {
   #endif  // USE_CUDA
@@ -97,6 +133,8 @@ Metric* Metric::CreateMetric(const std::string& type, const Config& config) {
       return new L1Metric(config);
     } else if (type == std::string("quantile")) {
       return new QuantileMetric(config);
+    } else if (type == std::string("multi_quantile")) {
+      return new MultiQuantileMetric(config);
     } else if (type == std::string("huber")) {
       return new HuberLossMetric(config);
     } else if (type == std::string("fair")) {
@@ -105,8 +143,18 @@ Metric* Metric::CreateMetric(const std::string& type, const Config& config) {
       return new PoissonMetric(config);
     } else if (type == std::string("binary_logloss")) {
       return new BinaryLoglossMetric(config);
+    } else if (type == std::string("binary_focal")) {
+      return new BinaryFocalMetric(config);
     } else if (type == std::string("binary_error")) {
       return new BinaryErrorMetric(config);
+    } else if (type == std::string("fpr_diff")) {
+      return new FPRDiffMetric(config);
+    } else if (type == std::string("fnr_diff")) {
+      return new FNRDiffMetric(config);
+    } else if (type == std::string("equalized_odds_diff")) {
+      return new EqualizedOddsDiffMetric(config);
+    } else if (type == std::string("demographic_parity_diff")) {
+      return new DemographicParityDiffMetric(config);
     } else if (type == std::string("auc")) {
       return new AUCMetric(config);
     } else if (type == std::string("average_precision")) {
@@ -123,6 +171,8 @@ Metric* Metric::CreateMetric(const std::string& type, const Config& config) {
       return new MultiErrorMetric(config);
     } else if (type == std::string("multi_rmse") || type == std::string("multi_regression")) {
       return new MultiRMSEMetric(config);
+    } else if (type == std::string("multi_binary_logloss")) {
+      return new MultiBinaryLoglossMetric(config);
     } else if (type == std::string("cross_entropy")) {
       return new CrossEntropyMetric(config);
     } else if (type == std::string("cross_entropy_lambda")) {
@@ -139,6 +189,22 @@ Metric* Metric::CreateMetric(const std::string& type, const Config& config) {
       return new TweedieMetric(config);
     } else if (type == std::string("r2")) {
       return new R2Metric(config);
+    } else if (type == std::string("aft_nll")) {
+      return new AFTNLLMetric(config);
+    } else if (type == std::string("cox_nll")) {
+      return new CoxNLLMetric(config);
+    } else if (type == std::string("c_index")) {
+      return new CIndexMetric(config);
+    } else if (type == std::string("rmse_with_uncertainty")) {
+      return new RMSEWithUncertaintyMetric(config);
+    } else if (type == std::string("dist_nll")) {
+      return new DistributionalMetric(config, DistScoringRule::kNLL);
+    } else if (type == std::string("dist_crps")) {
+      return new DistributionalMetric(config, DistScoringRule::kCRPS);
+    } else if (type == std::string("era_corr")) {
+      return new EraCorrMetric(config);
+    } else if (type == std::string("era_sharpe")) {
+      return new EraSharpeMetric(config);
     }
   #ifdef USE_CUDA
   }

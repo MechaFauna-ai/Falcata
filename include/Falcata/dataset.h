@@ -17,6 +17,7 @@
 #include <Falcata/utils/random.h>
 #include <Falcata/utils/text_reader.h>
 
+#include <atomic>
 #include <cstdint>
 #include <string>
 #include <functional>
@@ -176,6 +177,8 @@ class Metadata {
   void SetLabel(struct ArrowArrayStream* stream);
   void SetLabel(int64_t n_chunks, struct ArrowArray* chunks, struct ArrowSchema* schema);
 
+  void SetLabelUpperBound(const label_t* label_upper_bound, data_size_t len);
+
   void SetWeights(const label_t* weights, data_size_t len);
   void SetWeights(struct ArrowArrayStream* stream);
   void SetWeights(int64_t n_chunks, struct ArrowArray* chunks, struct ArrowSchema* schema);
@@ -185,6 +188,10 @@ class Metadata {
   void SetQuery(int64_t n_chunks, struct ArrowArray* chunks, struct ArrowSchema* schema);
 
   void SetPosition(const data_size_t* position, data_size_t len);
+
+  void SetEra(const data_size_t* era, data_size_t len);
+
+  void SetConstraintGroup(const data_size_t* constraint_group, data_size_t len);
 
   /*!
   * \brief Set initial scores
@@ -225,6 +232,9 @@ class Metadata {
   */
   inline void SetLabelAt(data_size_t idx, label_t value) {
     // as SetLabel: a NaN label is 0, +-inf is clamped (the text loaders set labels one by one)
+    if (!std::isfinite(static_cast<double>(value))) {
+      has_non_finite_label_.store(1, std::memory_order_relaxed);
+    }
     label_[idx] = Common::AvoidInf(value);
   }
 
@@ -235,8 +245,17 @@ class Metadata {
   */
   inline void SetWeightAt(data_size_t idx, label_t value) {
     // as SetWeights and the .weight file loader
+    if (!std::isfinite(static_cast<double>(value))) {
+      has_non_finite_weight_.store(1, std::memory_order_relaxed);
+    }
     weights_[idx] = Common::AvoidInf(value);
   }
+
+  /*! \brief True if any ingested label was NaN or +/-inf before AvoidInf sanitization. */
+  inline bool has_non_finite_label() const { return has_non_finite_label_.load(std::memory_order_relaxed) != 0; }
+
+  /*! \brief True if any ingested sample weight was NaN or +/-inf before AvoidInf sanitization. */
+  inline bool has_non_finite_weight() const { return has_non_finite_weight_.load(std::memory_order_relaxed) != 0; }
 
   /*!
   * \brief Set Query Id for one record
@@ -283,6 +302,17 @@ class Metadata {
   }
 
   /*!
+  * \brief Get upper label bounds for censored survival data, or nullptr if unset.
+  */
+  inline const label_t* label_upper_bound() const {
+    if (!label_upper_bound_.empty()) {
+      return label_upper_bound_.data();
+    } else {
+      return nullptr;
+    }
+  }
+
+  /*!
   * \brief Get positions, if does not exist then return nullptr
   * \return Pointer of positions
   */
@@ -312,6 +342,53 @@ class Metadata {
   */
   inline size_t num_position_ids() const {
       return position_ids_.size();
+  }
+
+  /*!
+  * \brief Get dense chronological era indices in [0, num_eras), or nullptr if unset
+  * \return Pointer of era indices
+  */
+  inline const data_size_t* eras() const {
+    if (!eras_.empty()) {
+      return eras_.data();
+    } else {
+      return nullptr;
+    }
+  }
+
+  /*!
+  * \brief Get number of distinct eras in metadata (0 if eras are unset)
+  * \return Number of distinct eras
+  */
+  inline int32_t num_eras() const {
+    return num_eras_;
+  }
+
+  /*!
+  * \brief Monotonic version counter incremented on every SetEra() call (for GPU bucket cache invalidation)
+  */
+  inline uint64_t era_version() const {
+    return era_version_;
+  }
+
+  /*!
+  * \brief Get dense sorted fairness constraint group indices in [0, num_constraint_groups), or nullptr if unset
+  * \return Pointer of constraint group indices
+  */
+  inline const data_size_t* constraint_groups() const {
+    if (!constraint_groups_.empty()) {
+      return constraint_groups_.data();
+    } else {
+      return nullptr;
+    }
+  }
+
+  /*!
+  * \brief Get number of distinct fairness constraint groups (0 if unset)
+  * \return Number of distinct constraint groups
+  */
+  inline int32_t num_constraint_groups() const {
+    return num_constraint_groups_;
   }
 
   /*!
@@ -426,12 +503,24 @@ class Metadata {
   data_size_t num_weights_;
   /*! \brief Number of positions, used to check correct position file */
   data_size_t num_positions_;
+  /*! \brief Number of distinct eras (0 when eras_ is empty) */
+  int32_t num_eras_ = 0;
+  /*! \brief Monotonic generation counter incremented whenever eras_ changes */
+  uint64_t era_version_ = 0;
+  /*! \brief Number of distinct fairness constraint groups (0 when constraint_groups_ is empty) */
+  int32_t num_constraint_groups_ = 0;
   /*! \brief Label data */
   std::vector<label_t> label_;
+  /*! \brief Optional upper label bounds for interval/right-censored survival targets */
+  std::vector<label_t> label_upper_bound_;
   /*! \brief Weights data */
   std::vector<label_t> weights_;
   /*! \brief Positions data */
   std::vector<data_size_t> positions_;
+  /*! \brief Dense sorted era indices in [0, num_eras_) for era-aware splitting */
+  std::vector<data_size_t> eras_;
+  /*! \brief Dense sorted fairness constraint group indices in [0, num_constraint_groups_) */
+  std::vector<data_size_t> constraint_groups_;
   /*! \brief Position identifiers */
   std::vector<std::string> position_ids_;
   /*! \brief Query boundaries */
@@ -452,6 +541,8 @@ class Metadata {
   bool position_load_from_file_;
   bool query_load_from_file_;
   bool init_score_load_from_file_;
+  std::atomic<int> has_non_finite_label_{0};
+  std::atomic<int> has_non_finite_weight_{0};
   #ifdef USE_CUDA
   std::unique_ptr<CUDAMetadata> cuda_metadata_;
   #endif  // USE_CUDA
@@ -727,6 +818,9 @@ class Dataset {
         auto feat_ind = numeric_feature_map_[feature_idx];
         if (feat_ind >= 0) {
           raw_data_[feat_ind][row_idx] = static_cast<float>(value);
+          if (this->has_raw_double_) {
+            raw_data_double_[feat_ind][row_idx] = value;
+          }
         }
       }
     }
@@ -855,6 +949,7 @@ class Dataset {
     uint32_t most_freq_bin = 0;
     uint32_t bin_add_offset = 0;
     float* raw_data = nullptr;
+    double* raw_data_double = nullptr;
     int group_id = -1;
 
     inline uint32_t EncodeValue(double value) const {
@@ -892,6 +987,9 @@ class Dataset {
       const int feat_ind = numeric_feature_map_[feature_idx];
       if (feat_ind >= 0) {
         h.raw_data = raw_data_[feat_ind].data();
+        if (has_raw_double_) {
+          h.raw_data_double = raw_data_double_[feat_ind].data();
+        }
       }
     }
     return h;
@@ -921,6 +1019,9 @@ class Dataset {
             const int feat_ind = numeric_feature_map_[feature_idx];
             if (feat_ind >= 0) {
               raw_data_[feat_ind][row_idx] = static_cast<float>(inner_data.second);
+              if (has_raw_double_) {
+                raw_data_double_[feat_ind][row_idx] = inner_data.second;
+              }
             }
           }
         }
@@ -963,6 +1064,9 @@ class Dataset {
           const int feat_ind = numeric_feature_map_[feature_idx];
           if (feat_ind >= 0) {
             raw_data_[feat_ind][row_idx] = static_cast<float>(inner_data.second);
+            if (has_raw_double_) {
+              raw_data_double_[feat_ind][row_idx] = inner_data.second;
+            }
           }
         }
       }
@@ -1005,6 +1109,9 @@ class Dataset {
           const int feat_ind = numeric_feature_map_[feature_idx];
           if (feat_ind >= 0) {
             raw_data_[feat_ind][row_idx] = static_cast<float>(val);
+            if (has_raw_double_) {
+              raw_data_double_[feat_ind][row_idx] = val;
+            }
           }
         }
       }
@@ -1030,6 +1137,9 @@ class Dataset {
       int feat_ind = numeric_feature_map_[feature_idx];
       if (feat_ind >= 0) {
         raw_data_[feat_ind][row_idx] = static_cast<float>(value);
+        if (has_raw_double_) {
+          raw_data_double_[feat_ind][row_idx] = value;
+        }
       }
     }
   }
@@ -1417,7 +1527,13 @@ class Dataset {
   /*! \brief Set has_raw_ */
   inline void SetHasRaw(bool has_raw) { has_raw_ = has_raw; }
 
-  /*! \brief Resize raw_data_ */
+  /*! \brief Get has_raw_double_ */
+  inline bool has_raw_double() const { return has_raw_double_; }
+
+  /*! \brief Set has_raw_double_ */
+  inline void SetHasRawDouble(bool has_raw_double) { has_raw_double_ = has_raw_double; }
+
+  /*! \brief Resize raw_data_ (and raw_data_double_ when enabled) */
   inline void ResizeRaw(int num_rows) {
     if (static_cast<int>(raw_data_.size()) > num_numeric_features_) {
       raw_data_.resize(num_numeric_features_);
@@ -1429,11 +1545,35 @@ class Dataset {
     for (int i = curr_size; i < num_numeric_features_; ++i) {
       raw_data_.push_back(std::vector<float>(num_rows, 0));
     }
+    if (has_raw_double_) {
+      if (static_cast<int>(raw_data_double_.size()) > num_numeric_features_) {
+        raw_data_double_.resize(num_numeric_features_);
+      }
+      for (size_t i = 0; i < raw_data_double_.size(); ++i) {
+        raw_data_double_[i].resize(num_rows);
+      }
+      int curr_d = static_cast<int>(raw_data_double_.size());
+      for (int i = curr_d; i < num_numeric_features_; ++i) {
+        raw_data_double_.push_back(std::vector<double>(num_rows, 0.0));
+      }
+    }
   }
 
   /*! \brief Get pointer to raw_data_ feature */
   inline const float* raw_index(int feat_ind) const {
     return raw_data_[numeric_feature_map_[feat_ind]].data();
+  }
+
+  /*! \brief Get pointer to double-precision raw feature data (nullptr if unavailable) */
+  inline const double* raw_index_double(int feat_ind) const {
+    if (!has_raw_double_) {
+      return nullptr;
+    }
+    const int num_idx = numeric_feature_map_[feat_ind];
+    if (num_idx < 0 || static_cast<size_t>(num_idx) >= raw_data_double_.size()) {
+      return nullptr;
+    }
+    return raw_data_double_[num_idx].data();
   }
 
   inline uint32_t feature_max_bin(const int inner_feature_index) const {
@@ -1564,6 +1704,7 @@ class Dataset {
   bool zero_as_missing_ = false;
   std::vector<int> feature_need_push_zeros_;
   std::vector<std::vector<float>> raw_data_;
+  std::vector<std::vector<double>> raw_data_double_;
   bool wait_for_manual_finish_ = false;
   int omp_max_threads_ = -1;
   /*! \brief External threads registered by InitStreaming; 0 when the Dataset was not initialized for streaming */
@@ -1571,6 +1712,7 @@ class Dataset {
   /*! \brief Incremented by every Set*Field call (label, weight, group, ...), see field_version() */
   uint64_t field_version_ = 0;
   bool has_raw_ = false;
+  bool has_raw_double_ = false;
   bool stage_efb_enable_sparse_ = true;
   bool force_dense_efb_output_ = false;
   /*! map feature (inner index) to its index in the list of numeric (non-categorical) features */

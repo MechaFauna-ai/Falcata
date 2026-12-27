@@ -11,7 +11,8 @@ namespace Falcata {
 namespace cuda_predictor_detail {
 
 template void LaunchPredictVectorByCat<float, float, true>(const DeviceForestView<float>&, const DeviceRows<float>&,
-                                                           int, int, int, int, size_t, double*, cudaStream_t);
+                                                           int, int, int, int, size_t, const EarlyStopConfig&, double*,
+                                                           cudaStream_t);
 
 }  // namespace cuda_predictor_detail
 

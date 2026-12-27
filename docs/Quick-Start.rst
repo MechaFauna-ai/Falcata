@@ -54,9 +54,10 @@ The most important parameters which new users should take a look at are located 
 and the top of `Learning Control Parameters <./Parameters.rst#learning-control-parameters>`__
 sections of the full detailed list of `Falcata's parameters <./Parameters.rst>`__.
 
-The one to set first is ``device_type=cuda``. It defaults to ``cpu`` because
-Falcata keeps LightGBM's parameter names and defaults, but the CUDA learner is
-what this project exists for; without it you get the inherited CPU code path.
+On CUDA builds, leaving ``device_type`` unset automatically selects
+``device_type=cuda`` whenever a usable NVIDIA GPU is present; pass
+``device_type=cpu`` explicitly to force the CPU code path (or
+``device_type=cuda`` to require a GPU and fail fast if none is available).
 
 Run Falcata
 ------------

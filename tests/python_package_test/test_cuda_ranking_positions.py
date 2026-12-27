@@ -1,8 +1,4 @@
-"""Positions in learning to rank: the CUDA build trains them on the CPU and refuses them on the GPU, clearly.
-
-Metadata::SetPosition used to refuse positions in every CUDA build, so the CUDA wheel could not train position-aware
-ranking at all, not even with device_type=cpu. Only the CUDA ranking objectives lack position support; they refuse.
-"""
+"""Positions in learning to rank: supported natively on both CPU and CUDA with parity."""
 
 import numpy as np
 import pytest
@@ -30,8 +26,26 @@ def test_positions_train_on_the_cpu(objective):
 
 @pytest.mark.skipif(not BuildInfo.has_cuda, reason="the CUDA ranking objectives exist only in CUDA builds")
 @pytest.mark.parametrize("objective", ["lambdarank", "rank_xendcg"])
-def test_positions_are_refused_on_the_gpu(objective):
+@pytest.mark.parametrize("weighted", [False, True])
+def test_positions_match_cpu_on_the_gpu(objective, weighted):
     x, y, position = _ranking_data()
-    params = {"device_type": "cuda", "objective": objective, "verbose": -1, "min_data_in_leaf": 5, "num_leaves": 7}
-    with pytest.raises(flc.basic.FalcataError, match="not supported with device_type=cuda"):
-        flc.train(params, flc.Dataset(x, y, group=[20] * 10, position=position), num_boost_round=1)
+    weights = np.linspace(0.5, 2.0, len(y)) if weighted else None
+    base = {
+        "objective": objective,
+        "verbose": -1,
+        "min_data_in_leaf": 5,
+        "num_leaves": 7,
+        "deterministic": True,
+        "seed": 7,
+    }
+    cpu_booster = flc.train(
+        {**base, "device_type": "cpu"},
+        flc.Dataset(x, y, group=[20] * 10, position=position, weight=weights),
+        num_boost_round=6,
+    )
+    gpu_booster = flc.train(
+        {**base, "device_type": "cuda", "quant_mode": "none"},
+        flc.Dataset(x, y, group=[20] * 10, position=position, weight=weights, params={"device_type": "cuda"}),
+        num_boost_round=6,
+    )
+    np.testing.assert_allclose(gpu_booster.predict(x), cpu_booster.predict(x), rtol=1e-5, atol=1e-5)

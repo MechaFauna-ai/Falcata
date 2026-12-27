@@ -2362,13 +2362,11 @@ buffers for every tree; the train and validation score updaters keep no host mir
 path (`Metric::CreateMetric` now gives rf the CUDA metrics too; metrics without a CUDA kernel read one host copy of
 the score per evaluation, as for gbdt). Leaf renewal (L1, quantile) renews against the init score, not the train
 score: the device path hands `RenewTreeOutputCUDA` a device column holding the init score (kept only for the
-objectives that renew). Objectives without a CUDA kernel, and GOSS, keep the host objective and the host metrics as
+objectives that renew). Objectives without a CUDA kernel, and RF with GOSS, keep the host objective and the host metrics as
 before: the objective and metric factories decide by one predicate, `ObjectiveFunction::RFBoostsOnDevice` (a CUDA
 metric converts the score only through a CUDA objective, so a CUDA metric beside a host objective would evaluate raw
-scores). gbdt follows the same rule: the metric factory gives the CUDA metrics only when
-`ObjectiveFunction::BoostsOnDevice` (no GOSS, an objective with a CUDA kernel), so gbdt with GOSS, with cross_entropy,
-tweedie, gamma, mape or a custom objective evaluates on the host (before, its CUDA metrics read the raw scores there,
-e.g. GOSS binary_logloss 0.999 for 0.324). A `reset_parameter` that changes the objective (or `update(fobj=...)`,
+scores). gbdt and dart follow `ObjectiveFunction::BoostsOnDevice` (any built-in CUDA objective, including GOSS via
+`CUDAGOSSSample`), so only custom objectives or RF+GOSS evaluate on the host. A `reset_parameter` that changes the objective (or `update(fobj=...)`,
 which resets it to `none`) rebuilds the objective and the train and valid metrics together, and switches the score
 updaters and gradient buffers when boosting moves between the device and the host. The key is read where the
 objective and the metrics are created, before the learner's `Init` resolves the plan (`FalcataPlan::FromConfig`
@@ -3681,21 +3679,21 @@ without an allocator change or speed claim. Separate `device_tree_final_all_map`
 
 ### Non-quantized trees on the complete device tree (FULL_DEVICE_PLAN P3)
 
-Depth-limited `quant_mode=none` trees with `max_depth <= 11` and `num_leaves <= 2047` (the bound the removed
-non-quantized graph loop served; single GPU, scalar leaves, no categorical features, no per-node masks, not a forest
-slot) take the complete device tree too. Each level constructs the smaller children's histograms over the device's
-block map (`DeviceLevelPairsKernel`: the dense formula's block rows of each live pair; a fixed launch claims them),
-with the float-atomic kernels by default (since 1.2) or in 64-bit fixed point with `nonquant_deterministic` (section
-10v), converted in place, and runs the non-quantized fix / subtract and level find over the level's live pairs. With
-the key these are the graph loop's kernels and sums, so the models are the graph loop's: bit-identical, and run-to-run
-deterministic (#122). The root output is not seeded on the device for these trees: like the one-sync flow, the first
-split records `internal_value[0] = 0`. The lattice's non-quantized cells and `route/r04a-nq-l15`, which ask for the
-key, pin the md5s; `dense/nonquant-atomic` (`nonquant_deterministic:off`, the default plan's float atomics) stays
-nondeterministic and metric-only.
+Depth-limited `quant_mode=none` trees at any depth (`max_depth >= 1` with `2^max_depth <= num_leaves + 1`; single GPU,
+scalar leaves, including categorical features, L1/path smoothing, and device per-node masks, not a forest slot) take
+the complete device tree too, using global bitonic select past depth 12 and pair chunking under tight VRAM. Each level constructs the smaller children's
+histograms over the device's block map (`DeviceLevelPairsKernel`: the dense formula's block rows of each live pair; a
+fixed launch claims them), with the float-atomic kernels by default (since 1.2) or in 64-bit fixed point with
+`nonquant_deterministic` (section 10v), converted in place, and runs the non-quantized fix / subtract and level find
+over the level's live pairs. With the key these are the graph loop's kernels and sums, so the models are the graph
+loop's: bit-identical, and run-to-run deterministic (#122). The root output is not seeded on the device for these trees:
+like the one-sync flow, the first split records `internal_value[0] = 0`. The lattice's non-quantized cells and
+`route/r04a-nq-l15` / `route/r04b-nq-onesync`, which ask for the key, pin the md5s; `dense/nonquant-atomic`
+(`nonquant_deterministic:off`, the default plan's float atomics) stays nondeterministic and metric-only.
 
-Deeper or wider depth-limited shapes keep the one-sync host flow (reason `nonquant_onesync`), budget-limited ones the
-selective one-sync flow (`nonquant_selective`), and `device_tree:off` (or `device_levels:off`) restores the one-sync
-flow for every non-quantized tree (`graph_loop:off`'s flow). The levels of these host flows construct in fixed point
+Budget-limited non-quantized shapes keep the selective one-sync flow (`nonquant_selective`), and `device_tree:off` (or
+`device_levels:off`) restores the one-sync flow for every non-quantized tree (`graph_loop:off`'s flow). The levels of
+these host flows construct in fixed point
 too wherever the training's histograms are the fixed-point ones (`nonquant_deterministic`, or `nonquant_hist_cost`'s
 choice): `nonquant_host_fixed` (default on). Before it they took the double-slot deterministic construct at every
 level: one private global-memory histogram row of doubles per thread lane, merged after the level, which is
@@ -3805,14 +3803,14 @@ Reasons, in their order (several can hold; the first is reported):
 | `vector_leaves` | `tree_mode=vector_leaf` | host two-sync / selective |
 | `forest_slots` | a forest group of two or more trees (slot threads) | forest_slots |
 | `no_shared_memory` | non-quantized fixed-point table larger than the device's shared memory | classic |
-| `nonquant_gt_256_bins` | non-quantized feature with more than 256 bins (global-memory finder; a column too wide for a shared-memory histogram partition is such a feature) | classic |
+| `nonquant_gt_256_bins` | quantized and non-quantized training alike: a categorical feature with more than 256 stored histogram bins (global-memory finder), or a column too wide for a shared-memory histogram partition | classic |
 | `sparse_layout` | sparse row data | host two-sync, per-pair kernels |
-| `extra_trees`, `cat_random_search` | the level finder has no batched variant | host two-sync, per-pair search |
+| `cat_random_search` | the level finder has no batched variant (`extra_trees` uses stateless Philox level finders since #834) | host two-sync, per-pair search |
 | `interaction_constraints` | interaction constraints (shared-stream per-node draws) | classic |
 | `monotone`, `cegb`, `forced_splits` | per-split constraints (monotone constraints need `quant_mode=none` on CUDA) | classic |
 | `linear_budget` | linear trees with a binding budget | classic |
 | `num_leaves_le_2` | non-quantized stumps (the level flows' fixed-point histograms would change their models) | classic |
-| `nonquant_selective`, `nonquant_onesync` | `quant_mode=none`: budget-limited; depth-limited with `max_depth > 11` or `num_leaves > 2047` (outside the bound of the removed L1.5 graph, which the device tree serves since P3) | selective one-sync / one-sync |
+| `nonquant_selective` | `quant_mode=none`: budget-limited (depth-limited shapes at any depth take the complete device tree) | selective one-sync |
 | `lambda_l1`, `path_smooth` | non-quantized (fixed-point level histograms), or with per-node feature sampling (the per-split loop's leaf numbering) | host two-sync, per-pair search / classic |
 | `categorical` | a categorical feature with `quant_mode=none` (quantized categorical trees take the device tree, their presized record counting as fixed scratch; a record past the memory budget or int word offsets is `scratch_too_large`); quantized, a categorical feature whose bin-range cap passes the inner bitset stride (a feature sharing a column, `num_bin` a multiple of 32, most frequent bin 0); as `prefix=`, the `device_levels` and selective prefixes, which take no categorical feature | one-sync / host two-sync |
 | `bynode_outside_bound`, `bynode_host_masks` | per-node masks outside the depth bound; inside it with device masks unusable | host two-sync / selective |

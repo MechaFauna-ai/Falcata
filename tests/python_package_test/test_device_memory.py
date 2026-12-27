@@ -13,7 +13,6 @@ import os
 import subprocess
 import sys
 import threading
-import time
 
 import numpy as np
 import pytest
@@ -411,20 +410,21 @@ _MEM_ROWS, _MEM_FEATS = 4_000_000, 400
 
 
 def peak_device_mib_while_training(rows, feats, max_bin, feature_fraction):
-    """Peak device memory used by THIS process while training, in MiB.
+    """Peak device memory sampled in this process while training, in MiB.
 
-    Sampled from a thread: the peak is a transient, and the end-of-run value
-    misses it entirely.
+    Poll for transient allocations and read once with the learner's buffers
+    still resident, so a slow poll cannot miss the training footprint.
     """
-    peak = [0]
-    stop = [False]
+    peak_bytes = 0
+    stop = threading.Event()
 
     def sample():
-        while not stop[0]:
+        nonlocal peak_bytes
+        while not stop.is_set():
             used = _gpu_used_bytes()
             if used:
-                peak[0] = max(peak[0], used // (1024 * 1024))
-            time.sleep(0.05)
+                peak_bytes = max(peak_bytes, used)
+            stop.wait(0.05)
 
     rng = np.random.default_rng(0)
     X = rng.integers(0, max_bin, size=(rows, feats)).astype(np.float32)
@@ -442,20 +442,20 @@ def peak_device_mib_while_training(rows, feats, max_bin, feature_fraction):
     }
     watcher = threading.Thread(target=sample, daemon=True)
     watcher.start()
-    ds = lgb.Dataset(X, label=y, params=params)
-    ds.construct()
-    lgb.train(params, ds, num_boost_round=5)
-    stop[0] = True
-    watcher.join(timeout=2)
-    return peak[0]
+    try:
+        ds = lgb.Dataset(X, label=y, params=params)
+        ds.construct()
+        booster = lgb.train(params, ds, num_boost_round=5, keep_training_booster=True)
+    finally:
+        stop.set()
+        watcher.join()
+    resident_bytes = _resident_gpu_used_bytes()
+    del booster
+    return max(peak_bytes, resident_bytes) // (1024 * 1024)
 
 
 def _feature_view_mib(max_bin):
-    """Device cost of the features the per-tree view adds, in MiB.
-
-    The difference between sampling every feature and a tenth of them is the
-    view and nothing else: same rows, same trees, same workspace.
-    """
+    """Estimate the feature view's GPU memory cost from two sampling rates."""
     snippet = f"print(dm.peak_device_mib_while_training({_MEM_ROWS}, {_MEM_FEATS}, {max_bin}, %s))"
     full = _isolated(snippet % "1.0")
     tenth = _isolated(snippet % "0.1")
@@ -465,12 +465,7 @@ def _feature_view_mib(max_bin):
 @_REQUIRES_CUDA
 @_HOST_PID_UNKNOWN
 def test_feature_view_costs_no_more_than_one_byte_per_value():
-    """An 8-bit dataset's feature view must stay at one byte per value.
-
-    This is the regression guard for a second copy: before columns uploaded
-    lazily, subsetting held parent and child at once and doubled exactly this.
-    Measured at 1214 MiB against the 1373 MiB the values themselves occupy.
-    """
+    """An 8-bit dataset's feature view must stay at one byte per value."""
     added_values = _MEM_ROWS * _MEM_FEATS * 0.9  # ff 1.0 vs 0.1
     one_byte_each_mib = added_values / (1024 * 1024)
     measured = _feature_view_mib(max_bin=200)

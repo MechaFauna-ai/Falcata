@@ -20,6 +20,7 @@
  */
 #include <Falcata/utils/json11.h>
 
+#include <Falcata/utils/common.h>
 #include <Falcata/utils/log.h>
 
 #include <algorithm>
@@ -62,8 +63,8 @@ static void dump(NullStruct, string *out) { *out += "null"; }
 
 static void dump(double value, string *out) {
   if (std::isfinite(value)) {
-    char buf[32];
-    snprintf(buf, sizeof buf, "%.17g", value);
+    char buf[64];
+    Falcata::CommonC::FormatDoubleToBuf(buf, sizeof(buf), "{:.17g}", value);
     *out += buf;
   } else {
     *out += "null";
@@ -641,7 +642,12 @@ struct JsonParser final {
       while (in_range(str[i], '0', '9')) i++;
     }
 
-    return Json(std::strtod(str + start_pos, nullptr));
+    double val = 0.0;
+    if (Falcata::CommonC::ParseDoubleToken(str + start_pos, &val) == nullptr) {
+      val = (str[start_pos] == '-') ? -std::numeric_limits<double>::infinity()
+                                    : std::numeric_limits<double>::infinity();
+    }
+    return Json(val);
   }
 
   /* expect(str, res)

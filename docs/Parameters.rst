@@ -116,7 +116,7 @@ Core Parameters
 
    -  **Note**: can be used only in CLI version; for language-specific packages you can use the correspondent functions
 
--  ``objective`` :raw-html:`<a id="objective" title="Permalink to this parameter" href="#objective">&#x1F517;&#xFE0E;</a>`, default = ``regression``, type = enum, options: ``regression``, ``regression_l1``, ``huber``, ``fair``, ``poisson``, ``quantile``, ``mape``, ``gamma``, ``tweedie``, ``binary``, ``multiclass``, ``multiclassova``, ``cross_entropy``, ``cross_entropy_lambda``, ``lambdarank``, ``rank_xendcg``, aliases: ``objective_type``, ``app``, ``application``, ``loss``
+-  ``objective`` :raw-html:`<a id="objective" title="Permalink to this parameter" href="#objective">&#x1F517;&#xFE0E;</a>`, default = ``regression``, type = enum, options: ``regression``, ``regression_l1``, ``huber``, ``fair``, ``poisson``, ``quantile``, ``multi_quantile``, ``mape``, ``gamma``, ``tweedie``, ``survival_aft``, ``survival_cox``, ``rmse_with_uncertainty``, ``distributional``, ``era_corr``, ``era_sharpe``, ``binary``, ``fairgbm``, ``multiclass``, ``multiclassova``, ``multi_label``, ``cross_entropy``, ``cross_entropy_lambda``, ``lambdarank``, ``rank_xendcg``, ``query_softmax``, ``yetirank``, aliases: ``objective_type``, ``app``, ``application``, ``loss``
 
    -  regression application
 
@@ -132,11 +132,25 @@ Core Parameters
 
       -  ``quantile``, `Quantile regression <https://en.wikipedia.org/wiki/Quantile_regression>`__
 
+      -  ``multi_quantile``, joint multi-quantile pinball regression over a vector of levels ``quantile_alpha`` (aliases: ``multiquantile``, ``quantile_multi``); supports both ``tree_mode="scalar"`` and shared-structure GPU ``tree_mode="vector_leaf"`` with optional ``quantile_non_crossing=true``
+
       -  ``mape``, `MAPE loss <https://en.wikipedia.org/wiki/Mean_absolute_percentage_error>`__, aliases: ``mean_absolute_percentage_error``
 
       -  ``gamma``, Gamma regression with log-link. It might be useful, e.g., for modeling insurance claims severity, or for any target that might be `gamma-distributed <https://en.wikipedia.org/wiki/Gamma_distribution#Occurrence_and_applications>`__
 
       -  ``tweedie``, Tweedie regression with log-link. It might be useful, e.g., for modeling total loss in insurance, or for any target that might be `tweedie-distributed <https://en.wikipedia.org/wiki/Tweedie_distribution#Occurrence_and_applications>`__
+
+      -  ``survival_aft``, Accelerated Failure Time survival regression with log-link (aliases: ``survival:aft``, ``aft``). Supports uncensored, right-, left-, and interval-censored targets via ``label_upper_bound`` or signed labels
+
+      -  ``survival_cox``, Cox proportional hazards partial likelihood (aliases: ``survival:cox``, ``cox``) with Breslow ties and signed survival labels (``>0`` event, ``<0`` right-censored)
+
+      -  ``rmse_with_uncertainty``, Gaussian negative log-likelihood regression predicting both mean and aleatoric variance ``[mean, variance]`` with natural-gradient Hessians (aliases: ``rmsewithuncertainty``, ``gaussian_nll``); pairs with SGLB (``langevin=true``) and ``predict_virtual_ensemble`` for data/knowledge uncertainty decomposition
+
+      -  ``distributional``, multi-parameter distributional gradient boosting (NGBoost / XGBoostLSS style, aliases: ``dist``, ``ngboost``, ``lss``) predicting full conditional distributions via ``dist_family`` (``normal``, ``student_t``, ``laplace``, ``lognormal``, ``gamma``, ``negbin``) with Fisher-information natural gradients or observed Hessians on scalar or vector leaves
+
+      -  ``era_corr``, per-era Pearson correlation boosting objective across ``Dataset.era`` strata (alias: ``era_correlation``) for temporally shifted / multi-era datasets such as Numerai and TabReD
+
+      -  ``era_sharpe``, per-era correlation Sharpe-ratio boosting objective across ``Dataset.era`` strata, up-weighting lagging eras via the exact Sharpe chain rule to reduce cross-era variance and drawdowns
 
    -  binary classification application
 
@@ -144,11 +158,15 @@ Core Parameters
 
       -  requires labels in {0, 1}; see ``cross-entropy`` application for general probability labels in [0, 1]
 
+      -  ``fairgbm``, fairness-constrained binary classification (alias ``fair_binary``) enforcing group fairness across ``Dataset.constraint_group`` via Proxy-Lagrangian dual ascent (`equalized_odds`, `fpr_parity`, `fnr_parity`, `demographic_parity`)
+
    -  multi-class classification application
 
       -  ``multiclass``, `softmax <https://en.wikipedia.org/wiki/Softmax_function>`__ objective function, aliases: ``softmax``
 
       -  ``multiclassova``, `One-vs-All <https://en.wikipedia.org/wiki/Multiclass_classification#One-vs.-rest>`__ binary objective function, aliases: ``multiclass_ova``, ``ova``, ``ovr``
+
+      -  ``multi_label``, independent multi-label binary logloss over a 2D ``[num_data, num_class]`` target matrix with labels in ``[0, 1]`` (aliases: ``multilabel``, ``multi_binary``, ``binary_multi``); supports both ``tree_mode="scalar"`` and shared-structure GPU ``tree_mode="vector_leaf"`` with SketchBoost
 
       -  ``num_class`` should be set as well
 
@@ -168,7 +186,11 @@ Core Parameters
 
       -  ``rank_xendcg`` is faster than and achieves the similar performance as ``lambdarank``
 
-      -  label should be ``int`` type, and larger number represents the higher relevance (e.g. 0:bad, 1:fair, 2:good, 3:perfect)
+      -  for ``lambdarank`` and the default ``ndcg`` metric, label should be ``int`` type, and larger number represents the higher relevance (e.g. 0:bad, 1:fair, 2:good, 3:perfect)
+
+      -  ``query_softmax``, CatBoost-style listwise query softmax cross-entropy ranking objective (aliases: ``querysmax``, ``query_smax``, ``listnet``); normalizes each query's target distribution by total relevance ``sum(y)`` (all-zero queries produce zero gradients), supports non-negative continuous or integer labels (set ``metric=None`` for fractional labels), and uses inverse temperature ``query_softmax_beta``
+
+      -  ``yetirank``, CatBoost-style `YetiRank <https://proceedings.mlr.press/v14/gulin11a.html>`__ stochastic adjacent-pair ranking objective (alias: ``yeti_rank``); supports finite continuous or integer labels (set ``metric=None`` for non-integer or negative labels) and is controlled by ``yetirank_permutations``, ``yetirank_decay``, ``sigmoid``, and ``objective_seed``
 
    -  custom objective function (gradients and hessians not computed directly by Falcata)
 
@@ -188,13 +210,15 @@ Core Parameters
 
       -  **Note**: internally, Falcata uses ``gbdt`` mode for the first ``1 / learning_rate`` iterations
 
--  ``data_sample_strategy`` :raw-html:`<a id="data_sample_strategy" title="Permalink to this parameter" href="#data_sample_strategy">&#x1F517;&#xFE0E;</a>`, default = ``bagging``, type = enum, options: ``bagging``, ``goss``
+-  ``data_sample_strategy`` :raw-html:`<a id="data_sample_strategy" title="Permalink to this parameter" href="#data_sample_strategy">&#x1F517;&#xFE0E;</a>`, default = ``bagging``, type = enum, options: ``bagging``, ``goss``, ``mvs``
 
    -  ``bagging``, Randomly Bagging Sampling
 
       -  **Note**: ``bagging`` is only effective when ``bagging_freq > 0`` and ``bagging_fraction < 1.0``
 
    -  ``goss``, Gradient-based One-Side Sampling
+
+   -  ``mvs``, Minimal Variance Sampling (gradient-norm importance sampling with unbiased ``1 / p`` reweighting, CPU and CUDA; requires ``bagging_fraction < 1.0`` and single GPU on CUDA)
 
    -  *New in version 4.0.0*
 
@@ -224,6 +248,20 @@ Core Parameters
 
    -  in ``dart``, it also affects on normalization weights of dropped trees
 
+-  ``trees_per_gradient`` :raw-html:`<a id="trees_per_gradient" title="Permalink to this parameter" href="#trees_per_gradient">&#x1F517;&#xFE0E;</a>`, default = ``1``, type = int, constraints: ``trees_per_gradient > 0``
+
+   -  number of boosting iterations grown on the same gradients and hessians (gradient-batched boosting)
+
+   -  ``1`` (default) computes new gradients for every iteration. With ``K > 1`` the gradients of one iteration are reused for the next ``K - 1``: every tree is a Newton step from the same point, and ``num_iterations`` still counts trees
+
+   -  each tree is shrunk by ``min(learning_rate, 1 / K)``, so a batch moves at most one full step along its average tree
+
+   -  the trees of a batch must differ: needs ``bagging_freq=1`` with a bagging fraction, ``feature_fraction``, ``feature_fraction_bynode``, ``extra_trees``, ``honest`` without ``honest_fixed_separation`` or ``split_axis=sparse_oblique`` (binary objectives: also ``pos_bagging_fraction`` / ``neg_bagging_fraction``)
+
+   -  only with ``boosting=gbdt``; not with a custom objective, GOSS, ``bagging_by_query``, ``row_mult``, ``tree_mode=vector_leaf`` or ``num_gpu>1``
+
+   -  a parameter reset keeps the current batch unless it changes the objective or ``trees_per_gradient``; the value is written to model files only when above ``1``
+
 -  ``num_leaves`` :raw-html:`<a id="num_leaves" title="Permalink to this parameter" href="#num_leaves">&#x1F517;&#xFE0E;</a>`, default = ``31``, type = int, aliases: ``num_leaf``, ``max_leaves``, ``max_leaf``, ``max_leaf_nodes``, constraints: ``1 < num_leaves <= 131072``
 
    -  max number of leaves in one tree
@@ -246,7 +284,91 @@ Core Parameters
 
    -  ``scalar`` is the production path and remains the default
 
-   -  ``vector_leaf`` with ``objective=multi_regression`` and ``num_class`` targets trains ONE shared-structure tree per iteration whose leaves hold a vector of outputs (CUDA only, L2 loss, up to 16 targets); with ``objective=regression`` it exposes the T=1 model and prediction plumbing
+   -  ``vector_leaf`` trains ONE shared-structure multi-output tree per iteration on CPU or CUDA for ``multi_regression``, ``multi_quantile``, ``multiclass``, ``multiclassova``, and ``multi_label`` (supporting arbitrary ``num_class > 1`` via SketchBoost gradient sketching when ``num_class > 16`` or ``sketch_method != "none"``); with ``objective=regression`` it exposes the T=1 model and prediction plumbing
+
+-  ``sketch_method`` :raw-html:`<a id="sketch_method" title="Permalink to this parameter" href="#sketch_method">&#x1F517;&#xFE0E;</a>`, default = ``auto``, type = enum, options: ``auto``, ``none``, ``top_k``, ``random_proj``, ``random_sample``
+
+   -  used only in ``tree_mode=vector_leaf`` multi-target training (CPU and CUDA)
+
+   -  SketchBoost gradient-matrix sketching strategy for split scoring (when sketching is active or Hessians vary per target, exact full-output Newton leaf values are refitted on all ``num_class`` outputs; unsketched shared-Hessian ``multi_regression`` and ``multi_quantile`` keep the exact split-finder leaf values directly): ``auto`` (exact when ``num_class <= 16``, ``random_proj`` when ``num_class > 16`` or ``sketch_outputs < num_class``), ``none`` (exact unsketched, requires ``num_class <= 16``), ``top_k`` (top-K outputs by gradient L2 energy), ``random_proj`` (Rademacher random projection), or ``random_sample`` (uniform random subset of K outputs per round)
+
+-  ``sketch_outputs`` :raw-html:`<a id="sketch_outputs" title="Permalink to this parameter" href="#sketch_outputs">&#x1F517;&#xFE0E;</a>`, default = ``0``, type = int, aliases: ``sketch_dim``, constraints: ``sketch_outputs >= 0``
+
+   -  used only in ``tree_mode=vector_leaf`` multi-target training (CPU and CUDA)
+
+   -  number of sketched gradient dimensions ``K`` in ``[2, min(num_class, 16)]`` used for split scoring under SketchBoost; ``0`` selects ``min(num_class, 16)`` automatically when sketching is active
+
+-  ``era_split_mode`` :raw-html:`<a id="era_split_mode" title="Permalink to this parameter" href="#era_split_mode">&#x1F517;&#xFE0E;</a>`, default = ``none``, type = enum, options: ``none``, ``mean``, ``boltzmann``, ``directional``, ``directional_gain``, aliases: ``era_splitting``
+
+   -  era-aware split scoring mode for temporally shifted / multi-era datasets such as Numerai and TabReD (requires ``Dataset(..., era=...)``): ``none`` (default pooled splitting), ``mean`` (equal-weighted mean of per-era gains), ``boltzmann`` (scale-invariant Boltzmann soft-min over per-era gains using ``era_split_beta``), ``directional`` (DeLise directional era splitting maximizing cross-era split-direction agreement), or ``directional_gain`` (mean per-era gain weighted by ``agreement ** era_split_directional_power``)
+
+-  ``era_split_beta`` :raw-html:`<a id="era_split_beta" title="Permalink to this parameter" href="#era_split_beta">&#x1F517;&#xFE0E;</a>`, default = ``-1.0``, type = double
+
+   -  Boltzmann temperature parameter ``beta`` for ``era_split_mode=boltzmann``; negative values act as a soft-min penalizing splits that fail in any era (default ``-1.0``), ``0.0`` recovers equal-weighted mean gain, and positive values act as a soft-max
+
+-  ``era_split_directional_power`` :raw-html:`<a id="era_split_directional_power" title="Permalink to this parameter" href="#era_split_directional_power">&#x1F517;&#xFE0E;</a>`, default = ``2.0``, type = double, constraints: ``era_split_directional_power >= 0.0``
+
+   -  directional agreement exponent ``p`` for ``era_split_mode=directional_gain`` (``mean_era_gain * agreement ** p``)
+
+-  ``era_split_buckets`` :raw-html:`<a id="era_split_buckets" title="Permalink to this parameter" href="#era_split_buckets">&#x1F517;&#xFE0E;</a>`, default = ``16``, type = int, constraints: ``0 <= era_split_buckets <= 256``
+
+   -  maximum number of chronological era buckets ``E`` used in per-era split histograms (``0`` uses all distinct eras up to 256; when ``num_eras > E``, chronological eras are merged into ``E`` contiguous equal-era-count blocks)
+
+-  ``era_split_min_eras`` :raw-html:`<a id="era_split_min_eras" title="Permalink to this parameter" href="#era_split_min_eras">&#x1F517;&#xFE0E;</a>`, default = ``2``, type = int, constraints: ``era_split_min_eras >= 1``
+
+   -  minimum number of active eras (with both left and right children non-empty) required for a split candidate to be accepted under era splitting
+
+-  ``tree_growth`` :raw-html:`<a id="tree_growth" title="Permalink to this parameter" href="#tree_growth">&#x1F517;&#xFE0E;</a>`, default = ``leaf_wise``, type = enum, options: ``leaf_wise``, ``oblivious``, aliases: ``growing_strategy``
+
+   -  tree growth strategy: ``leaf_wise`` (default LightGBM best-first) or ``oblivious`` (symmetric trees where all nodes at the same depth share one split condition, as in TF-DF/YDF ``OBLIVIOUS`` and CatBoost)
+
+-  ``split_axis`` :raw-html:`<a id="split_axis" title="Permalink to this parameter" href="#split_axis">&#x1F517;&#xFE0E;</a>`, default = ``axis_aligned``, type = enum, options: ``axis_aligned``, ``sparse_oblique``
+
+   -  split axis strategy: ``axis_aligned`` (default single-feature splits) or ``sparse_oblique`` (native per-node sparse random linear projections following TF-DF/YDF ``SPARSE_OBLIQUE`` and Tomita et al., JMLR 2020)
+
+-  ``sparse_oblique_num_projections_exponent`` :raw-html:`<a id="sparse_oblique_num_projections_exponent" title="Permalink to this parameter" href="#sparse_oblique_num_projections_exponent">&#x1F517;&#xFE0E;</a>`, default = ``1.0``, type = double, constraints: ``sparse_oblique_num_projections_exponent > 0.0``
+
+   -  exponent controlling the number of candidate sparse oblique projections evaluated per node: ``ceil(P ** exponent)`` capped by ``sparse_oblique_max_num_projections``
+
+-  ``sparse_oblique_max_num_projections`` :raw-html:`<a id="sparse_oblique_max_num_projections" title="Permalink to this parameter" href="#sparse_oblique_max_num_projections">&#x1F517;&#xFE0E;</a>`, default = ``256``, type = int, constraints: ``sparse_oblique_max_num_projections >= 1``
+
+   -  upper bound on the number of candidate sparse oblique projections evaluated per node
+
+-  ``sparse_oblique_projection_density_factor`` :raw-html:`<a id="sparse_oblique_projection_density_factor" title="Permalink to this parameter" href="#sparse_oblique_projection_density_factor">&#x1F517;&#xFE0E;</a>`, default = ``2.0``, type = double, constraints: ``sparse_oblique_projection_density_factor >= 1.0``
+
+   -  average number of non-zero numerical features per sparse oblique projection (minimum 2 when at least 2 numerical features are available)
+
+-  ``sparse_oblique_normalization`` :raw-html:`<a id="sparse_oblique_normalization" title="Permalink to this parameter" href="#sparse_oblique_normalization">&#x1F517;&#xFE0E;</a>`, default = ``min_max``, type = enum, options: ``min_max``, ``standard_deviation``, ``none``
+
+   -  per-feature normalization applied inside sparse oblique projections before combining features
+
+-  ``sparse_oblique_weights`` :raw-html:`<a id="sparse_oblique_weights" title="Permalink to this parameter" href="#sparse_oblique_weights">&#x1F517;&#xFE0E;</a>`, default = ``continuous``, type = enum, options: ``continuous``, ``binary``, ``mhld``
+
+   -  weight distribution for sparse oblique projections: ``continuous`` (uniform in [-1, 1]), ``binary`` ({-1, +1}), or ``mhld`` (supervised gradient-stratum Hellinger-weighted LDA + Fisher projections without random sparse projections; automatically enables MHLD even when ``sparse_oblique_mhld=false`` and keeps axis-aligned candidates as fallback)
+
+-  ``sparse_oblique_split_mode`` :raw-html:`<a id="sparse_oblique_split_mode" title="Permalink to this parameter" href="#sparse_oblique_split_mode">&#x1F517;&#xFE0E;</a>`, default = ``histogram``, type = enum, options: ``histogram``, ``adaptive``, ``exact``
+
+   -  per-node split-finding algorithm for sparse oblique projections: ``histogram`` (128-bin histogram on every node), ``adaptive`` (exact sorted splits for small nodes with ``count <= sparse_oblique_exact_threshold`` and 128-bin histograms for larger nodes, following arXiv:2603.00326), or ``exact`` (exact sorted splits on every node)
+
+-  ``sparse_oblique_exact_threshold`` :raw-html:`<a id="sparse_oblique_exact_threshold" title="Permalink to this parameter" href="#sparse_oblique_exact_threshold">&#x1F517;&#xFE0E;</a>`, default = ``256``, type = int, constraints: ``sparse_oblique_exact_threshold >= 2``
+
+   -  maximum node row count that uses exact sorted split evaluation when ``sparse_oblique_split_mode=adaptive`` (on CUDA, nodes with ``<= 512`` rows use a single-pass shared-memory bitonic sort kernel)
+
+-  ``sparse_oblique_mhld`` :raw-html:`<a id="sparse_oblique_mhld" title="Permalink to this parameter" href="#sparse_oblique_mhld">&#x1F517;&#xFE0E;</a>`, default = ``false``, type = bool
+
+   -  if ``true``, augments random sparse oblique projections with supervised gradient-stratum Hellinger-weighted LDA (MHLD) + Fisher oblique projections at every node; automatically enabled when ``sparse_oblique_weights=mhld``
+
+-  ``sparse_oblique_mhld_max_features`` :raw-html:`<a id="sparse_oblique_mhld_max_features" title="Permalink to this parameter" href="#sparse_oblique_mhld_max_features">&#x1F517;&#xFE0E;</a>`, default = ``16``, type = int, constraints: ``2 <= sparse_oblique_mhld_max_features <= 32``
+
+   -  maximum number of top gradient-correlated active features included in each per-node MHLD covariance/LDA solve
+
+-  ``sparse_oblique_mhld_reg`` :raw-html:`<a id="sparse_oblique_mhld_reg" title="Permalink to this parameter" href="#sparse_oblique_mhld_reg">&#x1F517;&#xFE0E;</a>`, default = ``1e-3``, type = double, constraints: ``sparse_oblique_mhld_reg >= 1e-12``
+
+   -  dimensionless relative ridge regularization (scaled by average diagonal feature variance) added during MHLD oblique projection solves
+
+-  ``sparse_oblique_seed`` :raw-html:`<a id="sparse_oblique_seed" title="Permalink to this parameter" href="#sparse_oblique_seed">&#x1F517;&#xFE0E;</a>`, default = ``17``, type = int
+
+   -  random seed for per-node sparse oblique projection generation
 
 -  ``num_threads`` :raw-html:`<a id="num_threads" title="Permalink to this parameter" href="#num_threads">&#x1F517;&#xFE0E;</a>`, default = ``0``, type = int, aliases: ``num_thread``, ``nthread``, ``nthreads``, ``n_jobs``
 
@@ -274,7 +396,7 @@ Core Parameters
 
    -  ``metal`` is Falcata's native Apple Silicon Metal GPU backend (requires macOS build with ``USE_METAL=ON``)
 
-   -  ``cpu`` is the portable full-precision backend and supports the widest range of operating systems and hardware; quantized training requires ``cuda`` or ``metal``
+   -  ``cpu`` is the portable backend supporting the widest range of operating systems and hardware (both full-precision and quantized training)
 
    -  ``gpu`` selected the legacy OpenCL backend inherited from LightGBM. That backend has been removed: ``gpu`` now logs a warning and behaves exactly as ``cuda``. It is deprecated and will be removed in a future version; use ``cuda``
 
@@ -294,7 +416,7 @@ Core Parameters
 
 -  ``deterministic`` :raw-html:`<a id="deterministic" title="Permalink to this parameter" href="#deterministic">&#x1F517;&#xFE0E;</a>`, default = ``false``, type = bool
 
-   -  on ``device_type=cuda``, quantized training (``quant_mode=fixedpoint`` or ``stochastic``) is run-to-run deterministic whatever this parameter says: it sums integer histograms, whose order does not matter. Non-quantized training (``quant_mode=none``) builds its histograms by default with whichever construct is expected to be faster for the training's shape (``cuda_plan`` key ``nonquant_hist_cost``): the float-atomic kernels, whose models can differ in the last bits from run to run, or the fixed-point construct; run-to-run identity there is opt-in and never the reason for the default's choice. What ``true`` does on ``cuda``: when ``quant_mode`` is not set and would resolve to ``none``, it selects near-lossless quantized training (``quant_mode=fixedpoint`` at the finest safe ``quant_bins`` for the dataset), whose models are also bit-identical across host machines and GPU models, at quality equal to full-precision training; with ``quant_mode=none`` set explicitly, or with a request the quantized mode does not serve (forced splits, monotone or interaction constraints, single-target vector-leaf trees), training stays non-quantized and uses its deterministic histograms (the ``cuda_plan`` key ``nonquant_deterministic``, which can also be set on its own; an explicit key wins), slower than the default where the default takes the float-atomic kernels. Exceptions, whose models can still vary from run to run with ``true``: ranking objectives (their gradients use float atomics), multi-target vector-leaf trees without quantization, multi-GPU training
+   -  on ``device_type=cuda``, quantized training (``quant_mode=fixedpoint`` or ``stochastic``) is run-to-run deterministic whatever this parameter says: it sums integer histograms, whose order does not matter. Non-quantized training (``quant_mode=none``) builds its histograms by default with whichever construct is expected to be faster for the training's shape (``cuda_plan`` key ``nonquant_hist_cost``): the float-atomic kernels, whose models can differ in the last bits from run to run, or the fixed-point construct; run-to-run identity there is opt-in and never the reason for the default's choice. What ``true`` does on ``cuda``: when ``quant_mode`` is not set and would resolve to ``none``, it selects near-lossless quantized training (``quant_mode=fixedpoint`` at the finest safe ``quant_bins`` for the dataset), whose models are also bit-identical across host machines and GPU models, at quality equal to full-precision training; with ``quant_mode=none`` set explicitly, or with a request the quantized mode does not serve (forced splits, monotone or interaction constraints, single-target vector-leaf trees, or multi-GPU data-parallel configurations outside the hybrid level flow), training stays non-quantized and uses its deterministic histograms (the ``cuda_plan`` key ``nonquant_deterministic``, which can also be set on its own; an explicit key wins), slower than the default where the default takes the float-atomic kernels. Exceptions, whose models can still vary from run to run with ``true``: ranking objectives (their gradients use float atomics), multi-target vector-leaf trees without quantization, multi-GPU training
 
    -  on ``cpu``, setting this to ``true`` should ensure the stable results when using the same data and the same parameters (and different ``num_threads``)
 
@@ -515,11 +637,59 @@ Learning Control Parameters
 
    -  linear tree regularization, corresponds to the parameter ``lambda`` in Eq. 3 of `Gradient Boosting with Piece-Wise Linear Regression Trees <https://arxiv.org/abs/1802.05640>`__
 
+-  ``linear_split_gain`` :raw-html:`<a id="linear_split_gain" title="Permalink to this parameter" href="#linear_split_gain">&#x1F517;&#xFE0E;</a>`, default = ``false``, type = bool
+
+   -  used only when ``linear_tree=true``
+
+   -  if ``true``, selects tree splits using split-time piecewise-linear residual gain of child ridge-regression models (`GBDT-PL <https://arxiv.org/abs/1802.05640>`__) instead of piecewise-constant split gain, targeting smooth continuous functions
+
+-  ``linear_pl_max_features`` :raw-html:`<a id="linear_pl_max_features" title="Permalink to this parameter" href="#linear_pl_max_features">&#x1F517;&#xFE0E;</a>`, default = ``5``, type = int, constraints: ``1 <= linear_pl_max_features <= 12``
+
+   -  used only when ``linear_split_gain=true``
+
+   -  maximum number of distinct numerical features (path ancestors plus candidate split feature) included in the split-time linear basis when scoring candidate splits
+
 -  ``min_gain_to_split`` :raw-html:`<a id="min_gain_to_split" title="Permalink to this parameter" href="#min_gain_to_split">&#x1F517;&#xFE0E;</a>`, default = ``0.0``, type = double, aliases: ``min_split_gain``, constraints: ``min_gain_to_split >= 0.0``
 
    -  the minimal gain to perform split
 
    -  can be used to speed up training
+
+-  ``post_prune_gamma`` :raw-html:`<a id="post_prune_gamma" title="Permalink to this parameter" href="#post_prune_gamma">&#x1F517;&#xFE0E;</a>`, default = ``0.0``, type = double, aliases: ``min_split_loss``, constraints: ``post_prune_gamma >= 0.0``
+
+   -  minimum split gain required to keep an internal node during bottom-up post-pruning (in Falcata's native ``split_gain`` units, matching XGBoost's ``gamma`` / ``min_split_loss`` 1:1)
+
+   -  ``0.0`` disables post-pruning with zero overhead
+
+   -  with ``monotone_constraints``, only ``monotone_constraints_method = basic`` is supported
+
+-  ``honest`` :raw-html:`<a id="honest" title="Permalink to this parameter" href="#honest">&#x1F517;&#xFE0E;</a>`, default = ``false``, type = bool
+
+   -  if ``true``, uses honest trees (Athey & Imbens 2016; TF-DF): partitions active training rows into a disjoint structure split (to choose tree splits) and estimation split (to re-estimate unbiased regularized leaf values)
+
+   -  reduces leaf-value overfitting, improves probability calibration (Brier/ECE), and lowers prediction correlation with standard greedy trees in ensembles
+
+-  ``honest_ratio_leaf_examples`` :raw-html:`<a id="honest_ratio_leaf_examples" title="Permalink to this parameter" href="#honest_ratio_leaf_examples">&#x1F517;&#xFE0E;</a>`, default = ``0.5``, type = double, constraints: ``0.0 < honest_ratio_leaf_examples < 1.0``
+
+   -  fraction of active training rows reserved for unbiased leaf-value estimation when ``honest = true``; the remaining ``1 - honest_ratio_leaf_examples`` rows determine split structure
+
+-  ``honest_fixed_separation`` :raw-html:`<a id="honest_fixed_separation" title="Permalink to this parameter" href="#honest_fixed_separation">&#x1F517;&#xFE0E;</a>`, default = ``false``, type = bool
+
+   -  if ``true``, reuses the same deterministic structure/estimation row partition across every tree when ``honest = true``; if ``false``, draws a fresh deterministic separation per tree
+
+-  ``honest_seed`` :raw-html:`<a id="honest_seed" title="Permalink to this parameter" href="#honest_seed">&#x1F517;&#xFE0E;</a>`, default = ``23``, type = int
+
+   -  random seed for honest tree structure/estimation row separation
+
+-  ``rf_breiman_leaves`` :raw-html:`<a id="rf_breiman_leaves" title="Permalink to this parameter" href="#rf_breiman_leaves">&#x1F517;&#xFE0E;</a>`, default = ``false``, type = bool
+
+   -  if ``true`` with ``boosting = rf`` and ``objective = binary``, replaces 1-step Newton RF leaf values with prior-smoothed Breiman empirical log-odds ``log(p_hat / (1 - p_hat)) / sigmoid``
+
+   -  removes the ``+-2`` logit saturation of standard Newton binary RF leaves and improves probability calibration
+
+-  ``rf_leaf_smoothing`` :raw-html:`<a id="rf_leaf_smoothing" title="Permalink to this parameter" href="#rf_leaf_smoothing">&#x1F517;&#xFE0E;</a>`, default = ``1.0``, type = double, constraints: ``rf_leaf_smoothing >= 0.0``
+
+   -  prior-centered Beta smoothing pseudo-count used when ``rf_breiman_leaves = true`` (shrinks small leaves smoothly toward the training positive rate)
 
 -  ``drop_rate`` :raw-html:`<a id="drop_rate" title="Permalink to this parameter" href="#drop_rate">&#x1F517;&#xFE0E;</a>`, default = ``0.1``, type = double, aliases: ``rate_drop``, constraints: ``0.0 <= drop_rate <= 1.0``
 
@@ -570,6 +740,52 @@ Learning Control Parameters
    -  used only in ``goss``
 
    -  the retain ratio of small gradient data
+
+-  ``mvs_reg`` :raw-html:`<a id="mvs_reg" title="Permalink to this parameter" href="#mvs_reg">&#x1F517;&#xFE0E;</a>`, default = ``-1.0``, type = double, aliases: ``mvs_regularization``
+
+   -  regularization parameter ``lambda`` for ``data_sample_strategy=mvs`` in per-row sampling weight ``sqrt(g^2 + lambda * h^2)`` (with minimum probability floor ``1e-4 * bagging_fraction``)
+
+   -  negative values (default ``-1.0``) auto-estimate ``lambda = max(sum(g^2) / max(sum(h^2), 1e-12), 1e-6)`` each iteration
+
+-  ``langevin`` :raw-html:`<a id="langevin" title="Permalink to this parameter" href="#langevin">&#x1F517;&#xFE0E;</a>`, default = ``false``, type = bool
+
+   -  enable Stochastic Gradient Langevin Boosting (SGLB), injecting calibrated zero-mean Gaussian noise ``sqrt(2 / (learning_rate * diffusion_temperature)) * N(0, 1)`` into per-row gradients each iteration (CPU and single-GPU CUDA, ``boosting=gbdt`` only)
+
+-  ``diffusion_temperature`` :raw-html:`<a id="diffusion_temperature" title="Permalink to this parameter" href="#diffusion_temperature">&#x1F517;&#xFE0E;</a>`, default = ``10000.0``, type = double, constraints: ``diffusion_temperature > 0.0``
+
+   -  inverse diffusion temperature ``T`` for ``langevin=true``; larger values inject less gradient noise
+
+-  ``model_shrink_rate`` :raw-html:`<a id="model_shrink_rate" title="Permalink to this parameter" href="#model_shrink_rate">&#x1F517;&#xFE0E;</a>`, default = ``0.0``, type = double, constraints: ``model_shrink_rate >= 0.0``
+
+   -  per-iteration model shrinkage (weight decay) rate ``gamma`` for SGLB / regularized boosting; ``0.0`` disables shrinkage (single-GPU on CUDA; incompatible with custom objectives, ``init_model``, and ``init_score``)
+
+-  ``model_shrink_mode`` :raw-html:`<a id="model_shrink_mode" title="Permalink to this parameter" href="#model_shrink_mode">&#x1F517;&#xFE0E;</a>`, default = ``constant``, type = string, options: ``constant``, ``decreasing``
+
+   -  schedule for ``model_shrink_rate``: ``constant`` multiplies existing trees by ``1 - learning_rate * model_shrink_rate`` each round, ``decreasing`` uses ``1 - model_shrink_rate / iter``
+
+-  ``nesterov`` :raw-html:`<a id="nesterov" title="Permalink to this parameter" href="#nesterov">&#x1F517;&#xFE0E;</a>`, default = ``false``, type = bool, aliases: ``nesterov_boosting``
+
+   -  if ``true``, enables Nesterov-accelerated gradient boosting (AGB; Biau et al. 2019 / Lu & Mazumder 2020) with exact lazy tree-weight materialization so inference uses a standard tree forest with zero overhead (opt-in; single-machine / single-GPU ``boosting=gbdt`` only)
+
+-  ``nesterov_max_momentum`` :raw-html:`<a id="nesterov_max_momentum" title="Permalink to this parameter" href="#nesterov_max_momentum">&#x1F517;&#xFE0E;</a>`, default = ``0.5``, type = double, aliases: ``nesterov_momentum``, constraints: ``0.0 < nesterov_max_momentum < 1.0``
+
+   -  maximum Nesterov momentum weight ``beta`` in ``(0, 1)`` used when ``nesterov=true``
+
+-  ``nesterov_schedule`` :raw-html:`<a id="nesterov_schedule" title="Permalink to this parameter" href="#nesterov_schedule">&#x1F517;&#xFE0E;</a>`, default = ``nesterov``, type = string, options: ``nesterov``, ``constant``
+
+   -  momentum schedule for ``nesterov=true``: ``nesterov`` uses ``min(nesterov_max_momentum, (k - 1) / (k + 2))`` since the last restart, ``constant`` uses ``nesterov_max_momentum`` after the first step
+
+-  ``nesterov_restart`` :raw-html:`<a id="nesterov_restart" title="Permalink to this parameter" href="#nesterov_restart">&#x1F517;&#xFE0E;</a>`, default = ``true``, type = bool
+
+   -  if ``true``, enables O'Donoghue-Candes adaptive gradient restart for ``nesterov=true``, resetting momentum whenever the combined step opposes the negative lookahead gradient
+
+-  ``pgbm_leaf_variance`` :raw-html:`<a id="pgbm_leaf_variance" title="Permalink to this parameter" href="#pgbm_leaf_variance">&#x1F517;&#xFE0E;</a>`, default = ``false``, type = bool, aliases: ``pgbm``
+
+   -  compute and store PGBM (Sprangers et al., JMLR 2021) per-leaf delta-method gradient/Hessian variance during single-output GBDT training for probabilistic ``(mean, variance)`` prediction via ``predict_pgbm()``
+
+-  ``pgbm_tree_correlation`` :raw-html:`<a id="pgbm_tree_correlation" title="Permalink to this parameter" href="#pgbm_tree_correlation">&#x1F517;&#xFE0E;</a>`, default = ``0.03``, type = double, aliases: ``tree_correlation``, constraints: ``-1.0 <= pgbm_tree_correlation <= 0.5``
+
+   -  default inter-tree correlation parameter ``rho`` in ``[-1.0, 0.5]`` used by PGBM leaf variance propagation when ``predict_pgbm()`` is called without an explicit ``tree_correlation`` override
 
 -  ``min_data_per_group`` :raw-html:`<a id="min_data_per_group" title="Permalink to this parameter" href="#min_data_per_group">&#x1F517;&#xFE0E;</a>`, default = ``100``, type = int, constraints: ``min_data_per_group > 0``
 
@@ -681,27 +897,25 @@ Learning Control Parameters
 
    -  used only in ``refit`` task in CLI version or as argument in ``refit`` function in language-specific package
 
--  ``cegb_tradeoff`` :raw-html:`<a id="cegb_tradeoff" title="Permalink to this parameter" href="#cegb_tradeoff">&#x1F517;&#xFE0E;</a>`, default = ``1.0``, type = double, constraints: ``cegb_tradeoff >= 0.0``
+-  ``cegb_tradeoff`` :raw-html:`<a id="cegb_tradeoff" title="Permalink to this parameter" href="#cegb_tradeoff">&#x1F517;&#xFE0E;</a>`, default = ``1.0``, type = double, aliases: ``penalties_coefficient``, constraints: ``cegb_tradeoff >= 0.0``
 
-   -  cost-effective gradient boosting multiplier for all penalties
+   -  cost-effective gradient boosting multiplier for all penalties (CatBoost-compatible alias: ``penalties_coefficient``)
 
 -  ``cegb_penalty_split`` :raw-html:`<a id="cegb_penalty_split" title="Permalink to this parameter" href="#cegb_penalty_split">&#x1F517;&#xFE0E;</a>`, default = ``0.0``, type = double, constraints: ``cegb_penalty_split >= 0.0``
 
    -  cost-effective gradient-boosting penalty for splitting a node
 
--  ``cegb_penalty_feature_lazy`` :raw-html:`<a id="cegb_penalty_feature_lazy" title="Permalink to this parameter" href="#cegb_penalty_feature_lazy">&#x1F517;&#xFE0E;</a>`, default = ``0,0,...,0``, type = multi-double
+-  ``cegb_penalty_feature_lazy`` :raw-html:`<a id="cegb_penalty_feature_lazy" title="Permalink to this parameter" href="#cegb_penalty_feature_lazy">&#x1F517;&#xFE0E;</a>`, default = ``0,0,...,0``, type = multi-double, aliases: ``per_object_feature_penalties``
 
-   -  cost-effective gradient boosting penalty for using a feature
+   -  cost-effective gradient boosting penalty for using a feature (CatBoost-compatible alias: ``per_object_feature_penalties``)
 
-   -  applied per data point
+   -  applied per data point (supported on CPU and single-GPU CUDA for both leaf-wise and oblivious trees)
 
-   -  **CUDA**: not supported with ``device_type=cuda``; use ``cegb_penalty_feature_coupled`` or ``cegb_penalty_split`` instead
+-  ``cegb_penalty_feature_coupled`` :raw-html:`<a id="cegb_penalty_feature_coupled" title="Permalink to this parameter" href="#cegb_penalty_feature_coupled">&#x1F517;&#xFE0E;</a>`, default = ``0,0,...,0``, type = multi-double, aliases: ``first_feature_use_penalties``
 
--  ``cegb_penalty_feature_coupled`` :raw-html:`<a id="cegb_penalty_feature_coupled" title="Permalink to this parameter" href="#cegb_penalty_feature_coupled">&#x1F517;&#xFE0E;</a>`, default = ``0,0,...,0``, type = multi-double
+   -  cost-effective gradient boosting penalty for using a feature (CatBoost-compatible alias: ``first_feature_use_penalties``)
 
-   -  cost-effective gradient boosting penalty for using a feature
-
-   -  applied once per forest
+   -  applied once per forest (supported on CPU and CUDA for both leaf-wise and oblivious trees)
 
 -  ``path_smooth`` :raw-html:`<a id="path_smooth" title="Permalink to this parameter" href="#path_smooth">&#x1F517;&#xFE0E;</a>`, default = ``0``, type = double, constraints: ``path_smooth >=  0.0``
 
@@ -738,6 +952,12 @@ Learning Control Parameters
    -  controls the level of Falcata's verbosity
 
    -  ``< 0``: Fatal, ``= 0``: Error (Warning), ``= 1``: Info, ``> 1``: Debug
+
+-  ``strict_params`` :raw-html:`<a id="strict_params" title="Permalink to this parameter" href="#strict_params">&#x1F517;&#xFE0E;</a>`, default = ``false``, type = bool, aliases: ``strict_parameter_validation``
+
+   -  if ``true``, reject unknown parameter keys with a fatal error even when ``verbosity`` is ``-1``
+
+   -  instead of emitting a warning; suggests canonical keys for common mistakes (such as ``tree_growth="oblivious"`` for ``oblivious_tree`` or ``grow_policy``)
 
 -  ``input_model`` :raw-html:`<a id="input_model" title="Permalink to this parameter" href="#input_model">&#x1F517;&#xFE0E;</a>`, default = ``""``, type = string, aliases: ``model_input``, ``model_in``
 
@@ -781,7 +1001,7 @@ Learning Control Parameters
 
    -  gradient quantization can accelerate training, with little accuracy drop in most cases
 
-   -  **Note**: works only with ``cuda`` device type; CPU quantized training is rejected because its split finder cannot recover exact row counts from quantized hessians
+   -  **Note**: supported on both ``cuda`` and ``cpu`` device types (CPU support added in Falcata 1.5.0)
 
    -  *New in version 4.0.0*
 
@@ -797,7 +1017,7 @@ Learning Control Parameters
 
    -  ``fixedpoint``: XGBoost-style deterministic fixed-point quantization with an outlier-robust, gap-gated gradient scale; near-lossless at the default 64 bins
 
-   -  **Note**: ``stochastic`` and ``fixedpoint`` work only with ``cuda`` device type; use ``none`` for CPU training
+   -  **Note**: ``stochastic`` and ``fixedpoint`` are supported on both ``cuda`` and ``cpu`` device types (CPU support added in Falcata 1.5.0)
 
 -  ``num_grad_quant_bins`` :raw-html:`<a id="num_grad_quant_bins" title="Permalink to this parameter" href="#num_grad_quant_bins">&#x1F517;&#xFE0E;</a>`, default = ``0``, type = int, aliases: ``quant_bins``, constraints: ``num_grad_quant_bins >= 0``
 
@@ -809,7 +1029,7 @@ Learning Control Parameters
 
    -  ``0`` means auto: ``4`` for ``stochastic`` (Falcata default), ``64`` for ``fixedpoint``
 
-   -  **Note**: quantized training works only with ``cuda`` device type
+   -  **Note**: supported on both ``cuda`` and ``cpu`` device types
 
    -  *New in version 4.0.0*
 
@@ -821,7 +1041,7 @@ Learning Control Parameters
 
    -  renewing is very helpful for good quantized training accuracy for ranking objectives
 
-   -  **Note**: works only with ``cuda`` device type
+   -  **Note**: supported on both ``cuda`` and ``cpu`` device types
 
    -  *New in version 4.0.0*
 
@@ -831,7 +1051,7 @@ Learning Control Parameters
 
    -  whether to use stochastic rounding in gradient quantization
 
-   -  **Note**: works only with ``cuda`` device type
+   -  **Note**: supported on both ``cuda`` and ``cpu`` device types
 
    -  *New in version 4.0.0*
 
@@ -845,11 +1065,11 @@ Dataset Parameters
 
    -  fit piecewise linear gradient boosting tree
 
-   -  tree splits are chosen in the usual way, but the model at each leaf is linear instead of constant
+   -  tree splits are chosen in the usual way unless ``linear_split_gain=true``, and the model at each leaf is linear instead of constant
 
    -  the linear model at each leaf includes all the numerical features in that leaf's branch
 
-   -  the first tree has constant leaf values
+   -  the first tree has constant leaf values when ``linear_split_gain=false``; with ``linear_split_gain=true`` linear leaf models are fitted from tree 0 onward
 
    -  categorical features are used for splits as normal but are not used in the linear models
 
@@ -863,7 +1083,7 @@ Dataset Parameters
 
    -  **Note**: setting ``linear_tree=true`` significantly increases the memory use of Falcata
 
-   -  **Note**: if you specify ``monotone_constraints``, constraints will be enforced when choosing the split points, but not when fitting the linear models on leaves
+   -  **Note**: if you specify ``monotone_constraints``, constraints will be enforced when choosing the split points (when ``linear_split_gain=false``), but not when fitting the linear models on leaves; ``linear_split_gain=true`` rejects ``monotone_constraints``
 
 -  ``max_bin`` :raw-html:`<a id="max_bin" title="Permalink to this parameter" href="#max_bin">&#x1F517;&#xFE0E;</a>`, default = ``255``, type = int, aliases: ``max_bins``, constraints: ``max_bin > 1``
 
@@ -872,6 +1092,12 @@ Dataset Parameters
    -  small number of bins may reduce training accuracy but may increase general power (deal with over-fitting)
 
    -  Falcata will auto compress memory according to ``max_bin``. For example, Falcata will use ``uint8_t`` for feature value if ``max_bin=255``
+
+-  ``max_cat_bins`` :raw-html:`<a id="max_cat_bins" title="Permalink to this parameter" href="#max_cat_bins">&#x1F517;&#xFE0E;</a>`, default = ``0``, type = int, aliases: ``cat_high_card_threshold``, constraints: ``max_cat_bins >= 0``
+
+   -  maximum total bins (including bin 0 for rare/missing values) for native categorical histograms (``0`` disables the cap)
+
+   -  caps native categorical features to the top ``max_cat_bins - 1`` most frequent categories plus bin 0 (subject to ``min_data_in_bin`` and the 99%% coverage rule), preserving Fisher categorical splits; sparse category IDs > 131072 fall back to numerical bins to bound split-bitset memory; values <= 255 keep 8-bit CUDA row storage and shared-memory histograms (values > 256 can exceed CUDA's 256-bin quantized categorical limit); bin 0 routes right, so pair with ``CatCTRPool`` when rare tails carry signal
 
 -  ``max_bin_by_feature`` :raw-html:`<a id="max_bin_by_feature" title="Permalink to this parameter" href="#max_bin_by_feature">&#x1F517;&#xFE0E;</a>`, default = ``None``, type = multi-int
 
@@ -884,6 +1110,12 @@ Dataset Parameters
    -  minimal number of data inside one bin
 
    -  use this to avoid one-data-one-bin (potential over-fitting)
+
+-  ``tail_bin_fraction`` :raw-html:`<a id="tail_bin_fraction" title="Permalink to this parameter" href="#tail_bin_fraction">&#x1F517;&#xFE0E;</a>`, default = ``0.0``, type = double, constraints: ``0.0 <= tail_bin_fraction <= 0.5``
+
+   -  fraction of ``max_bin`` budget dedicated to finer quantization of the extreme lower and upper 2% tails of each numerical feature (split evenly between both tails while keeping total bins <= ``max_bin``)
+
+   -  ``0.0`` disables tail-aware binning and preserves standard equal-frequency binning
 
 -  ``bin_construct_sample_cnt`` :raw-html:`<a id="bin_construct_sample_cnt" title="Permalink to this parameter" href="#bin_construct_sample_cnt">&#x1F517;&#xFE0E;</a>`, default = ``200000``, type = int, aliases: ``subsample_for_bin``, constraints: ``bin_construct_sample_cnt > 0``
 
@@ -914,6 +1146,20 @@ Dataset Parameters
 -  ``use_missing`` :raw-html:`<a id="use_missing" title="Permalink to this parameter" href="#use_missing">&#x1F517;&#xFE0E;</a>`, default = ``true``, type = bool
 
    -  set this to ``false`` to disable the special handle of missing value
+
+-  ``missing_value_policy`` :raw-html:`<a id="missing_value_policy" title="Permalink to this parameter" href="#missing_value_policy">&#x1F517;&#xFE0E;</a>`, default = ``default_direction``, type = string, options: ``default_direction``, ``local_imputation``, ``random_local_imputation``
+
+   -  policy for routing missing values at numerical splits (inspired by TF-DF ``missing_value_policy``)
+
+   -  ``default_direction`` learns the gradient-optimal direction (left or right) for missing values at each split
+
+   -  ``local_imputation`` imputes missing values using the node's Hessian-weighted observed mean bin (deterministic, robust to missingness shift; equals row frequency for unweighted L2)
+
+   -  ``random_local_imputation`` imputes missing values by sampling from the node's Hessian-weighted observed bin distribution (adds diversity across trees/ensembles)
+
+-  ``missing_imputation_seed`` :raw-html:`<a id="missing_imputation_seed" title="Permalink to this parameter" href="#missing_imputation_seed">&#x1F517;&#xFE0E;</a>`, default = ``29``, type = int
+
+   -  random seed used for ``missing_value_policy = random_local_imputation``
 
 -  ``zero_as_missing`` :raw-html:`<a id="zero_as_missing" title="Permalink to this parameter" href="#zero_as_missing">&#x1F517;&#xFE0E;</a>`, default = ``false``, type = bool
 
@@ -1182,7 +1428,7 @@ Objective Parameters
 
 -  ``objective_seed`` :raw-html:`<a id="objective_seed" title="Permalink to this parameter" href="#objective_seed">&#x1F517;&#xFE0E;</a>`, default = ``5``, type = int
 
-   -  used only in ``rank_xendcg`` objective
+   -  used only in ``rank_xendcg`` and ``yetirank`` objectives
 
    -  random seed for objectives, if random process is needed
 
@@ -1212,13 +1458,111 @@ Objective Parameters
 
 -  ``sigmoid`` :raw-html:`<a id="sigmoid" title="Permalink to this parameter" href="#sigmoid">&#x1F517;&#xFE0E;</a>`, default = ``1.0``, type = double, constraints: ``sigmoid > 0.0``
 
-   -  used only in ``binary`` and ``multiclassova`` classification and in ``lambdarank`` applications
+   -  used only in ``binary`` and ``multiclassova`` classification and in ``lambdarank`` and ``yetirank`` applications
 
    -  parameter for the sigmoid function
 
+-  ``focal_gamma`` :raw-html:`<a id="focal_gamma" title="Permalink to this parameter" href="#focal_gamma">&#x1F517;&#xFE0E;</a>`, default = ``0.0``, type = double, constraints: ``focal_gamma >= 0.0``
+
+   -  used only in ``binary``, ``focal``, and ``multiclassova`` applications
+
+   -  focusing parameter gamma for Focal Loss (0.0 reduces to standard binary logloss; ``objective=focal`` / ``binary_focal`` / ``focal_loss`` defaults this to 2.0)
+
+-  ``focal_alpha`` :raw-html:`<a id="focal_alpha" title="Permalink to this parameter" href="#focal_alpha">&#x1F517;&#xFE0E;</a>`, default = ``-1.0``, type = double, constraints: ``focal_alpha < 1.0``
+
+   -  used only in ``binary``, ``focal``, and ``multiclassova`` applications
+
+   -  optional class-balancing factor alpha in (0, 1) for Focal Loss (positive weight alpha, negative weight 1 - alpha; negative disables)
+
+   -  **Note**: this parameter cannot be used at the same time with ``is_unbalance`` or ``scale_pos_weight``
+
+-  ``asl_gamma_neg`` :raw-html:`<a id="asl_gamma_neg" title="Permalink to this parameter" href="#asl_gamma_neg">&#x1F517;&#xFE0E;</a>`, default = ``0.0``, type = double, constraints: ``0.0 <= asl_gamma_neg <= 50.0``
+
+   -  used only in ``binary``, ``focal``, and ``multiclassova`` applications
+
+   -  Asymmetric Loss (ASL) negative-class focusing exponent gamma_neg in [0, 50] (0.0 uses ``focal_gamma`` for both classes; >0.0 suppresses easy majority negatives while preserving full unweighted positive gradients when ``focal_gamma=0.0``)
+
+-  ``binary_pos_margin`` :raw-html:`<a id="binary_pos_margin" title="Permalink to this parameter" href="#binary_pos_margin">&#x1F517;&#xFE0E;</a>`, default = ``0.0``, type = double, constraints: ``0.0 <= binary_pos_margin <= 50.0``
+
+   -  used only in ``binary``, ``focal``, and ``multiclassova`` applications
+
+   -  LDAM positive-class margin shift delta_pos in [0, 50] (shifts the positive decision margin to ``sigmoid * score - binary_pos_margin``, preserving strict convexity when ``focal_gamma=0.0`` and ``asl_gamma_neg=0.0``)
+
+-  ``fairness_constraint`` :raw-html:`<a id="fairness_constraint" title="Permalink to this parameter" href="#fairness_constraint">&#x1F517;&#xFE0E;</a>`, default = ``equalized_odds``, type = string, options: ``equalized_odds``, ``fpr_parity``, ``fnr_parity``, ``demographic_parity``
+
+   -  used only in ``fairgbm`` binary fairness-constrained boosting
+
+   -  group fairness constraint enforced via Proxy-Lagrangian dual ascent: ``equalized_odds`` (FPR + FNR parity), ``fpr_parity`` (alias ``predictive_equality``), ``fnr_parity`` (alias ``equal_opportunity``), or ``demographic_parity`` (alias ``statistical_parity``)
+
+-  ``fairness_multiplier_lr`` :raw-html:`<a id="fairness_multiplier_lr" title="Permalink to this parameter" href="#fairness_multiplier_lr">&#x1F517;&#xFE0E;</a>`, default = ``0.1``, type = double, aliases: ``multiplier_learning_rate``, constraints: ``fairness_multiplier_lr >= 0.0``
+
+   -  used only in ``fairgbm`` application
+
+   -  dual ascent learning rate for Proxy-Lagrangian group fairness multipliers
+
+-  ``fairness_threshold`` :raw-html:`<a id="fairness_threshold" title="Permalink to this parameter" href="#fairness_threshold">&#x1F517;&#xFE0E;</a>`, default = ``0.5``, type = double, aliases: ``fairness_decision_threshold``, constraints: ``0.0 < fairness_threshold < 1.0``
+
+   -  used in ``fairgbm`` application (hard dual mode) and fairness disparity metrics (``fpr_diff``, ``fnr_diff``, ``equalized_odds_diff``, ``demographic_parity_diff``)
+
+   -  classification probability threshold in ``(0, 1)`` used to evaluate positive predictions
+
+-  ``fairness_slack`` :raw-html:`<a id="fairness_slack" title="Permalink to this parameter" href="#fairness_slack">&#x1F517;&#xFE0E;</a>`, default = ``0.0``, type = double, aliases: ``fairness_tolerance``, constraints: ``fairness_slack >= 0.0``
+
+   -  used only in ``fairgbm`` application
+
+   -  allowed group disparity tolerance slack before dual multipliers increase
+
+-  ``fairness_multiplier_max`` :raw-html:`<a id="fairness_multiplier_max" title="Permalink to this parameter" href="#fairness_multiplier_max">&#x1F517;&#xFE0E;</a>`, default = ``100.0``, type = double, constraints: ``fairness_multiplier_max > 0.0``
+
+   -  used only in ``fairgbm`` application
+
+   -  upper bound on each group Lagrange multiplier to keep primal Hessians well-conditioned
+
+-  ``fairness_dual_mode`` :raw-html:`<a id="fairness_dual_mode" title="Permalink to this parameter" href="#fairness_dual_mode">&#x1F517;&#xFE0E;</a>`, default = ``hard``, type = string, options: ``hard``, ``soft``
+
+   -  used only in ``fairgbm`` application
+
+   -  how the dual player evaluates group rates: ``hard`` uses thresholded decisions ``I[p >= fairness_threshold]`` (Proxy-Lagrangian), while ``soft`` uses expected probabilities ``p``
+
+-  ``era_corr_eps`` :raw-html:`<a id="era_corr_eps" title="Permalink to this parameter" href="#era_corr_eps">&#x1F517;&#xFE0E;</a>`, default = ``1e-2``, type = double, constraints: ``era_corr_eps > 0.0``
+
+   -  used only in ``era_corr`` and ``era_sharpe`` applications
+
+   -  variance-smoothing floor ``eps`` (supported range ``[1e-12, 1e6]``) in ``sqrt(var_e(score) + eps^2)`` for per-era Pearson correlation gradients; from a zero start this also sets the output prediction scale (and gain-based thresholds such as ``min_gain_to_split`` scale with ``eps^2``)
+
+-  ``era_sharpe_eps`` :raw-html:`<a id="era_sharpe_eps" title="Permalink to this parameter" href="#era_sharpe_eps">&#x1F517;&#xFE0E;</a>`, default = ``1e-2``, type = double, constraints: ``era_sharpe_eps > 0.0``
+
+   -  used only in ``era_sharpe`` application
+
+   -  variance-smoothing floor ``eps`` in ``sqrt(var_e(r_e) + eps^2)`` for the cross-era correlation Sharpe ratio
+
+-  ``era_sharpe_min_weight`` :raw-html:`<a id="era_sharpe_min_weight" title="Permalink to this parameter" href="#era_sharpe_min_weight">&#x1F517;&#xFE0E;</a>`, default = ``0.1``, type = double, constraints: ``era_sharpe_min_weight >= 0.0``
+
+   -  used only in ``era_sharpe`` application
+
+   -  minimum per-era weight floor applied to the Sharpe chain-rule weights before renormalizing to mean 1.0
+
+-  ``feature_neutral_lambda`` :raw-html:`<a id="feature_neutral_lambda" title="Permalink to this parameter" href="#feature_neutral_lambda">&#x1F517;&#xFE0E;</a>`, default = ``0.0``, type = double, constraints: ``feature_neutral_lambda >= 0.0``
+
+   -  in-training feature-neutral boosting penalty strength ``lambda`` (>= 0); ``0.0`` disables neutralization
+
+   -  adds a spectrally normalized quadratic exposure penalty over standardized numerical features to every boosting round (shrinking linear feature exposure by roughly ``1 / (1 + lambda)`` while preserving nonlinear interaction signal)
+
+-  ``feature_neutral_per_era`` :raw-html:`<a id="feature_neutral_per_era" title="Permalink to this parameter" href="#feature_neutral_per_era">&#x1F517;&#xFE0E;</a>`, default = ``false``, type = bool
+
+   -  used only when ``feature_neutral_lambda > 0``
+
+   -  if ``true``, computes feature standardization and exposure neutralization independently within each ``Dataset.era`` stratum
+
+-  ``feature_neutral_max_features`` :raw-html:`<a id="feature_neutral_max_features" title="Permalink to this parameter" href="#feature_neutral_max_features">&#x1F517;&#xFE0E;</a>`, default = ``0``, type = int, constraints: ``feature_neutral_max_features >= 0``
+
+   -  used only when ``feature_neutral_lambda > 0``
+
+   -  maximum number of non-constant numerical features included in the in-training neutralization basis (``0`` uses all numerical features; positive values select a deterministic evenly-spaced subset)
+
 -  ``boost_from_average`` :raw-html:`<a id="boost_from_average" title="Permalink to this parameter" href="#boost_from_average">&#x1F517;&#xFE0E;</a>`, default = ``true``, type = bool
 
-   -  used only in ``regression``, ``binary``, ``multiclassova`` and ``cross-entropy`` applications
+   -  used only in ``regression``, ``binary``, ``fairgbm``, ``multiclassova`` and ``cross-entropy`` applications
 
    -  adjusts initial score to the mean of labels for faster convergence
 
@@ -1235,6 +1579,18 @@ Objective Parameters
    -  used only in ``huber`` and ``quantile`` ``regression`` applications
 
    -  parameter for `Huber loss <https://en.wikipedia.org/wiki/Huber_loss>`__ and `Quantile regression <https://en.wikipedia.org/wiki/Quantile_regression>`__
+
+-  ``quantile_alpha`` :raw-html:`<a id="quantile_alpha" title="Permalink to this parameter" href="#quantile_alpha">&#x1F517;&#xFE0E;</a>`, default = ``None``, type = multi-double, aliases: ``quantile_alphas``
+
+   -  used only in ``multi_quantile`` application and ``multi_quantile`` metric
+
+   -  list of quantile levels in ``(0, 1)`` to fit jointly (at least 2 values, e.g. ``0.1,0.5,0.9``)
+
+-  ``quantile_non_crossing`` :raw-html:`<a id="quantile_non_crossing" title="Permalink to this parameter" href="#quantile_non_crossing">&#x1F517;&#xFE0E;</a>`, default = ``false``, type = bool
+
+   -  used only in ``multi_quantile`` application
+
+   -  if ``true``, enforce non-crossing quantile predictions by sorting each row's quantile outputs in ascending order (requires ascending ``quantile_alpha``)
 
 -  ``fair_c`` :raw-html:`<a id="fair_c" title="Permalink to this parameter" href="#fair_c">&#x1F517;&#xFE0E;</a>`, default = ``1.0``, type = double, constraints: ``fair_c > 0.0``
 
@@ -1257,6 +1613,36 @@ Objective Parameters
    -  set this closer to ``2`` to shift towards a **Gamma** distribution
 
    -  set this closer to ``1`` to shift towards a **Poisson** distribution
+
+-  ``aft_loss_distribution`` :raw-html:`<a id="aft_loss_distribution" title="Permalink to this parameter" href="#aft_loss_distribution">&#x1F517;&#xFE0E;</a>`, default = ``normal``, type = string, options: ``normal``, ``logistic``, ``extreme``
+
+   -  used only in ``survival_aft`` application
+
+   -  probability distribution for Accelerated Failure Time survival loss: ``normal``, ``logistic``, or ``extreme``
+
+-  ``aft_loss_distribution_scale`` :raw-html:`<a id="aft_loss_distribution_scale" title="Permalink to this parameter" href="#aft_loss_distribution_scale">&#x1F517;&#xFE0E;</a>`, default = ``1.0``, type = double, constraints: ``aft_loss_distribution_scale > 0.0``
+
+   -  used only in ``survival_aft`` application
+
+   -  scale parameter ``sigma`` of the AFT error distribution
+
+-  ``dist_family`` :raw-html:`<a id="dist_family" title="Permalink to this parameter" href="#dist_family">&#x1F517;&#xFE0E;</a>`, default = ``normal``, type = string, options: ``normal``, ``student_t``, ``laplace``, ``lognormal``, ``gamma``, ``negbin``, aliases: ``distribution``, ``dist_type``
+
+   -  used only in ``distributional`` application and ``dist_nll`` / ``dist_crps`` metrics
+
+   -  parametric probability distribution family: ``normal`` (``[loc, scale]``), ``student_t`` (``[loc, scale, df]`` with ``df > 2``), ``laplace`` (``[loc, scale]``), ``lognormal`` (``[loc, scale]`` of ``log(y)``), ``gamma`` (``[mean, shape]``), or ``negbin`` (``[mean, dispersion]``)
+
+-  ``dist_scoring_rule`` :raw-html:`<a id="dist_scoring_rule" title="Permalink to this parameter" href="#dist_scoring_rule">&#x1F517;&#xFE0E;</a>`, default = ``nll``, type = string, options: ``nll``, ``crps``, aliases: ``scoring_rule``
+
+   -  used only in ``distributional`` application
+
+   -  proper scoring rule to minimize: ``nll`` (negative log-likelihood, all families) or ``crps`` (closed-form Continuous Ranked Probability Score, supported for ``normal`` and ``laplace``)
+
+-  ``dist_natural_gradient`` :raw-html:`<a id="dist_natural_gradient" title="Permalink to this parameter" href="#dist_natural_gradient">&#x1F517;&#xFE0E;</a>`, default = ``true``, type = bool, aliases: ``natural_gradient``
+
+   -  used only in ``distributional`` application
+
+   -  if ``true``, use Fisher-information natural-gradient Hessians (NGBoost style); if ``false``, use observed second-derivative Hessians with positive floor (XGBoostLSS style)
 
 -  ``lambdarank_truncation_level`` :raw-html:`<a id="lambdarank_truncation_level" title="Permalink to this parameter" href="#lambdarank_truncation_level">&#x1F517;&#xFE0E;</a>`, default = ``30``, type = int, constraints: ``lambdarank_truncation_level > 0``
 
@@ -1290,6 +1676,24 @@ Objective Parameters
 
    -  *New in version 4.1.0*
 
+-  ``query_softmax_beta`` :raw-html:`<a id="query_softmax_beta" title="Permalink to this parameter" href="#query_softmax_beta">&#x1F517;&#xFE0E;</a>`, default = ``1.0``, type = double, constraints: ``query_softmax_beta > 0.0``
+
+   -  used only in ``query_softmax`` application
+
+   -  inverse-temperature scale beta applied to query scores inside the listwise softmax
+
+-  ``yetirank_permutations`` :raw-html:`<a id="yetirank_permutations" title="Permalink to this parameter" href="#yetirank_permutations">&#x1F517;&#xFE0E;</a>`, default = ``10``, type = int, constraints: ``yetirank_permutations > 0``
+
+   -  used only in ``yetirank`` application
+
+   -  number of stochastic score-perturbed permutations averaged per query at each boosting round
+
+-  ``yetirank_decay`` :raw-html:`<a id="yetirank_decay" title="Permalink to this parameter" href="#yetirank_decay">&#x1F517;&#xFE0E;</a>`, default = ``0.85``, type = double, constraints: ``0.0 < yetirank_decay <= 1.0``
+
+   -  used only in ``yetirank`` application
+
+   -  geometric rank-position decay factor in ``(0, 1]`` applied to adjacent pairs ``(r, r + 1)`` as ``yetirank_decay^r``
+
 Metric Parameters
 -----------------
 
@@ -1309,6 +1713,8 @@ Metric Parameters
 
       -  ``quantile``, `Quantile regression <https://en.wikipedia.org/wiki/Quantile_regression>`__
 
+      -  ``multi_quantile``, mean pinball loss across all ``quantile_alpha`` levels on raw (pre-rearrangement) quantile scores for ``multi_quantile`` regression (aliases: ``multiquantile``, ``quantile_multi``, ``multi_pinball``)
+
       -  ``mape``, `MAPE loss <https://en.wikipedia.org/wiki/Mean_absolute_percentage_error>`__, aliases: ``mean_absolute_percentage_error``
 
       -  ``huber``, `Huber loss <https://en.wikipedia.org/wiki/Huber_loss>`__
@@ -1323,7 +1729,23 @@ Metric Parameters
 
       -  ``tweedie``, negative log-likelihood for **Tweedie** regression
 
-      -  ``ndcg``, `NDCG <https://en.wikipedia.org/wiki/Discounted_cumulative_gain#Normalized_DCG>`__, aliases: ``lambdarank``, ``rank_xendcg``, ``xendcg``, ``xe_ndcg``, ``xe_ndcg_mart``, ``xendcg_mart``
+      -  ``aft_nll``, negative log-likelihood for **survival_aft** regression (aliases: ``aft-nloglik``, ``aft_nloglik``)
+
+      -  ``cox_nll``, Breslow negative partial log-likelihood for **survival_cox** (aliases: ``cox-nloglik``, ``cox_nloglik``)
+
+      -  ``c_index``, Harrell's concordance index for survival models (aliases: ``concordance_index``, ``harrell_c``)
+
+      -  ``rmse_with_uncertainty``, Gaussian negative log-likelihood for ``rmse_with_uncertainty`` regression (aliases: ``rmsewithuncertainty``, ``gaussian_nll``)
+
+      -  ``dist_nll``, negative log-likelihood for ``distributional`` regression (aliases: ``distributional``, ``dist``, ``ngboost``, ``lss``)
+
+      -  ``dist_crps``, closed-form Continuous Ranked Probability Score for ``distributional`` regression with ``normal`` or ``laplace`` family (alias: ``crps``)
+
+      -  ``era_corr``, mean per-era Pearson correlation across ``Dataset.era`` strata (higher is better, alias: ``era_correlation``)
+
+      -  ``era_sharpe``, per-era Pearson correlation Sharpe ratio ``mean(r_e) / std(r_e)`` across ``Dataset.era`` strata (higher is better)
+
+      -  ``ndcg``, `NDCG <https://en.wikipedia.org/wiki/Discounted_cumulative_gain#Normalized_DCG>`__, aliases: ``lambdarank``, ``rank_xendcg``, ``xendcg``, ``xe_ndcg``, ``xe_ndcg_mart``, ``xendcg_mart``, ``query_softmax``, ``querysmax``, ``query_smax``, ``listnet``, ``yetirank``, ``yeti_rank``
 
       -  ``map``, `MAP <https://makarandtapaswi.wordpress.com/2012/07/02/intuition-behind-average-precision-and-map/>`__, aliases: ``mean_average_precision``
 
@@ -1333,13 +1755,23 @@ Metric Parameters
 
       -  ``r2``, `R-squared <https://scikit-learn.org/stable/modules/generated/sklearn.metrics.r2_score.html>`__
 
-      -  ``binary_logloss``, `log loss <https://en.wikipedia.org/wiki/Cross_entropy>`__, aliases: ``binary``
+      -  ``binary_logloss``, `log loss <https://en.wikipedia.org/wiki/Cross_entropy>`__, aliases: ``binary``, ``fairgbm``, ``fair_binary``
 
       -  ``binary_error``, for one sample: ``0`` for correct classification, ``1`` for error classification
+
+      -  ``fpr_diff``, max-minus-min group False Positive Rate disparity across ``Dataset.constraint_group`` at ``fairness_threshold`` (aliases: ``fpr_parity``, ``predictive_equality``)
+
+      -  ``fnr_diff``, max-minus-min group False Negative Rate disparity across ``Dataset.constraint_group`` at ``fairness_threshold`` (aliases: ``fnr_parity``, ``equal_opportunity``)
+
+      -  ``equalized_odds_diff``, ``max(fpr_diff, fnr_diff)`` across ``Dataset.constraint_group`` at ``fairness_threshold`` (alias: ``equalized_odds``)
+
+      -  ``demographic_parity_diff``, max-minus-min group Positive Prediction Rate disparity across ``Dataset.constraint_group`` at ``fairness_threshold`` (aliases: ``demographic_parity``, ``statistical_parity``)
 
       -  ``auc_mu``, `AUC-mu <https://proceedings.mlr.press/v97/kleiman19a.html>`__
 
       -  ``multi_logloss``, log loss for multi-class classification, aliases: ``multiclass``, ``softmax``, ``multiclassova``, ``multiclass_ova``, ``ova``, ``ovr``
+
+      -  ``multi_binary_logloss``, mean binary log loss across all ``[num_data, num_class]`` targets for ``multi_label`` classification, aliases: ``multi_label``, ``multilabel``, ``multi_binary``, ``binary_multi``, ``multilabel_logloss``
 
       -  ``multi_error``, error rate for multi-class classification
 
@@ -1467,15 +1899,17 @@ GPU Parameters
 
    -  in distributed learning application, each machine can use different number of GPUs
 
+   -  **Note**: with ``device_type="cuda"``, ``num_gpu>1`` supports ``boosting=gbdt``, ``rf``, and ``dart`` (with GPU-native Philox row bagging), and does not support ``data_sample_strategy=goss``, ``data_sample_strategy=mvs``, ``rf_breiman_leaves=true``, or row-partitioned ``bagging_by_query=true`` (set ``num_gpu=1``, or ``tree_learner=feature`` for ``bagging_by_query``)
+
    -  **Note**: ``num_gpu>1`` loads ``libnccl.so.2`` at runtime; install it with the ``multigpu`` extra (``pip install "falcata[multigpu]"``, which pins ``nvidia-nccl-cu12``), or an NCCL 2.x wheel that installs into ``nvidia/nccl/lib`` (e.g. ``nvidia-nccl-cu13``), or a system ``libnccl.so.2`` on the loader path; both wheels verified on the CUDA 13 wheel
 
-   -  **Note**: if ``libnccl.so.2`` is not found, training logs a warning and continues on one GPU; it does not stop
+   -  **Note**: for supported ``boosting=gbdt``, ``rf``, and ``dart`` configurations, if ``libnccl.so.2`` is not found, training logs a warning and continues on one GPU; it does not stop
 
-   -  **Note**: with quantized gradients (``quant_mode`` other than ``none``, e.g. via ``use_quantized_grad=true`` or ``deterministic=true``; the default ``quant_mode=auto`` resolves to ``none`` otherwise) multi-GPU needs a depth-limited configuration (a positive ``max_depth`` with ``2^max_depth <= num_leaves + 1``, or ``num_leaves=2`` with any ``max_depth``) and no forced splits, and is unavailable with CEGB; otherwise training stops with the Fatal "multi-GPU + quantized gradients requires the hybrid level flow". Example: ``num_leaves=127`` needs ``max_depth<=7``
+   -  **Note**: with explicit quantized gradients (``quant_mode`` other than ``none`` or ``use_quantized_grad=true``), multi-GPU data-parallel training needs a depth-limited configuration (a positive ``max_depth`` with ``2^max_depth <= num_leaves + 1``, or ``num_leaves=2`` with any ``max_depth``), no forced splits, no per-node feature sampling, and no CEGB; otherwise training stops with the Fatal "multi-GPU + quantized gradients requires the hybrid level flow". With ``deterministic=true`` and ``quant_mode=auto``, unsupported multi-GPU data-parallel shapes stay non-quantized with a warning instead of failing. Example: ``num_leaves=127`` needs ``max_depth<=7``
 
-   -  **Note**: ranks exchange histograms over host-staged NCCL transport (the trainer sets ``NCCL_P2P_DISABLE=1`` and logs a warning); multi-GPU is for data that does not fit one card, not for speed: on small data it is several times slower than one GPU
+   -  **Note**: ranks exchange histograms via NCCL (ReduceScatter plus split AllGather when eligible, falling back to AllReduce) using NCCL's default transport unless you explicitly export ``NCCL_P2P_DISABLE=1``. Multi-GPU scaling is strongest on very large datasets (e.g., 50M–200M rows) or batched multi-model ensembles/CV; on small datasets or very fast single-GPU workloads, collective launch overhead dominates
 
-   -  **Note**: models from ``num_gpu>1`` differ from single-GPU models (histogram reduction order) and are not guaranteed run-to-run deterministic (see ``deterministic``)
+   -  **Note**: with quantized gradients (``quant_mode="fixedpoint"``) and constant-Hessian objectives (e.g., L2 regression), ``num_gpu>1`` typically matches ``num_gpu=1`` closely or bit-for-bit because integer histogram sums are order-invariant; per-chunk root-sum FP64 reduction, ``quant_train_renew_leaf=true`` (supported under multi-GPU via cross-rank leaf-stat all-reduce), and non-quantized floating-point reductions can differ slightly across rank counts due to cross-rank summation order (see ``deterministic``)
 
 -  ``cuda_precision`` :raw-html:`<a id="cuda_precision" title="Permalink to this parameter" href="#cuda_precision">&#x1F517;&#xFE0E;</a>`, default = ``fp64``, type = string
 

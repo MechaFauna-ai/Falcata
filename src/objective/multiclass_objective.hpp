@@ -214,6 +214,33 @@ class MulticlassSoftmax: public ObjectiveFunction {
     return std::log(std::max<double>(kEpsilon, class_init_probs_[class_id]));
   }
 
+  double BoostFromScoreWithRowMult(int class_id, const uint8_t* row_mult) const override {
+    if (row_mult == nullptr) {
+      return BoostFromScore(class_id);
+    }
+    double class_w = 0.0;
+    double sum_w = 0.0;
+    for (data_size_t i = 0; i < num_data_; ++i) {
+      const uint8_t m = row_mult[i];
+      if (m == 0u) continue;
+      const double w = (weights_ != nullptr) ? (static_cast<double>(weights_[i]) * static_cast<double>(m))
+                                             : static_cast<double>(m);
+      if (label_int_[i] == class_id) {
+        class_w += w;
+      }
+      sum_w += w;
+    }
+    if (Network::num_machines() > 1) {
+      class_w = Network::GlobalSyncUpBySum(class_w);
+      sum_w = Network::GlobalSyncUpBySum(sum_w);
+    }
+    const double prob = (sum_w > 0.0) ? (class_w / sum_w) : 0.0;
+    if (class_share_) {
+      return std::isfinite(prob) ? prob : 0.0;
+    }
+    return std::log(std::max<double>(kEpsilon, prob));
+  }
+
   bool ClassNeedTrain(int class_id) const override {
     if (std::fabs(class_init_probs_[class_id]) <= kEpsilon
         || std::fabs(class_init_probs_[class_id]) >= 1.0 - kEpsilon) {
@@ -221,6 +248,33 @@ class MulticlassSoftmax: public ObjectiveFunction {
     } else {
       return true;
     }
+  }
+
+  bool ClassNeedTrainWithRowMult(int class_id, const uint8_t* row_mult) const override {
+    if (row_mult == nullptr) {
+      return ClassNeedTrain(class_id);
+    }
+    double class_w = 0.0;
+    double sum_w = 0.0;
+    for (data_size_t i = 0; i < num_data_; ++i) {
+      const uint8_t m = row_mult[i];
+      if (m == 0u) continue;
+      const double w = (weights_ != nullptr) ? (static_cast<double>(weights_[i]) * static_cast<double>(m))
+                                             : static_cast<double>(m);
+      if (label_int_[i] == class_id) {
+        class_w += w;
+      }
+      sum_w += w;
+    }
+    if (Network::num_machines() > 1) {
+      class_w = Network::GlobalSyncUpBySum(class_w);
+      sum_w = Network::GlobalSyncUpBySum(sum_w);
+    }
+    if (sum_w <= 0.0) {
+      return false;
+    }
+    const double prob = class_w / sum_w;
+    return !(std::fabs(prob) <= kEpsilon || std::fabs(prob) >= 1.0 - kEpsilon);
   }
 
  protected:
@@ -245,7 +299,7 @@ class MulticlassSoftmax: public ObjectiveFunction {
     const double factor = factor_;
     const int* labels_data = label_int_.data();
     if (num_class_ > kMaxTiledClasses) {
-      const int num_threads = std::max(1, OMP_NUM_THREADS());
+      [[maybe_unused]] const int num_threads = std::max(1, OMP_NUM_THREADS());
       #pragma omp parallel num_threads(num_threads)
       {
         std::vector<double> rec(static_cast<size_t>(num_class_));
@@ -277,7 +331,7 @@ class MulticlassSoftmax: public ObjectiveFunction {
 
     const data_size_t tile_rows = SelectSoftmaxTileRows(num_class_);
     const data_size_t num_tiles = (num_data_ - 1) / tile_rows + 1;
-    const int num_threads = std::max(1, std::min<int>(OMP_NUM_THREADS(), static_cast<int>(num_tiles)));
+    [[maybe_unused]] const int num_threads = std::max(1, std::min<int>(OMP_NUM_THREADS(), static_cast<int>(num_tiles)));
     #pragma omp parallel num_threads(num_threads)
     {
       std::vector<double> exp_buf(static_cast<size_t>(tile_rows) * static_cast<size_t>(num_class_));
@@ -369,7 +423,7 @@ class MulticlassSoftmax: public ObjectiveFunction {
   void GetGradientsClassShareImpl(const double* score, score_t* gradients, score_t* hessians) const {
     const size_t stride = static_cast<size_t>(num_data_);
     const int* labels_data = label_int_.data();
-    const int num_threads = std::max(1, OMP_NUM_THREADS());
+    [[maybe_unused]] const int num_threads = std::max(1, OMP_NUM_THREADS());
     for (int k = 0; k < num_class_; ++k) {
       const size_t offset = stride * static_cast<size_t>(k);
       const double* score_k = score + offset;
@@ -429,14 +483,14 @@ class MulticlassOVA: public ObjectiveFunction {
         if (tokens[0] == std::string("num_class")) {
           Common::Atoi(tokens[1].c_str(), &num_class_);
         } else if (tokens[0] == std::string("sigmoid")) {
-          Common::Atof(tokens[1].c_str(), &sigmoid_);
+          Common::AtofPrecise(tokens[1].c_str(), &sigmoid_);
         }
       }
     }
     if (num_class_ < 0) {
       Log::Fatal("Objective should contain num_class field");
     }
-    if (sigmoid_ <= 0.0) {
+    if (!std::isfinite(sigmoid_) || sigmoid_ <= 0.0) {
       Log::Fatal("Sigmoid parameter %f should be greater than zero", sigmoid_);
     }
   }
@@ -476,7 +530,7 @@ class MulticlassOVA: public ObjectiveFunction {
     std::stringstream str_buf;
     str_buf << GetName() << " ";
     str_buf << "num_class:" << num_class_ << " ";
-    str_buf << "sigmoid:" << sigmoid_;
+    str_buf << "sigmoid:" << CommonC::DoubleToRoundTripString(sigmoid_);
     return str_buf.str();
   }
 
@@ -492,8 +546,16 @@ class MulticlassOVA: public ObjectiveFunction {
     return binary_loss_[class_id]->BoostFromScore(0);
   }
 
+  double BoostFromScoreWithRowMult(int class_id, const uint8_t* row_mult) const override {
+    return binary_loss_[class_id]->BoostFromScoreWithRowMult(0, row_mult);
+  }
+
   bool ClassNeedTrain(int class_id) const override {
     return binary_loss_[class_id]->ClassNeedTrain(0);
+  }
+
+  bool ClassNeedTrainWithRowMult(int class_id, const uint8_t* row_mult) const override {
+    return binary_loss_[class_id]->ClassNeedTrainWithRowMult(0, row_mult);
   }
 
  protected:

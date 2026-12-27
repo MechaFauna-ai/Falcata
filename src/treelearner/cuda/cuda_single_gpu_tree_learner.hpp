@@ -23,9 +23,14 @@
 #include "cuda_data_partition.hpp"
 #include "cuda_best_split_finder.hpp"
 #include "cuda_device_levels.hpp"
+#include "cuda_honest_tree.hpp"
 #include "cuda_linear_gram_ozaki2.hpp"
 
 #include "cuda_gradient_discretizer.hpp"
+#include "cuda_era_tree.hpp"
+#include "cuda_piecewise_linear_tree.hpp"
+#include "cuda_oblivious_tree.hpp"
+#include "cuda_sparse_oblique.hpp"
 #include "../serial_tree_learner.h"
 
 namespace Falcata {
@@ -55,14 +60,44 @@ class CUDASingleGPUTreeLearner: public SerialTreeLearner, public NCCLInfo {
 
   void SetBaggingData(const Dataset* subset, const data_size_t* used_indices, data_size_t num_data) override;
 
+  /*! \brief Under NCCL data-parallel row bagging, record the global in-bag row count across all ranks. */
+  void SetNCCLGlobalBagCount(data_size_t global_bag_cnt) { nccl_global_bag_cnt_ = global_bag_cnt; }
+
   void AddPredictionToScore(const Tree* tree, double* out_score) const override;
 
   void RestoreBagOrder() override;
 
+  const int* CUDATrainingLeafMap() const override;
+
   void RenewTreeOutput(Tree* tree, const ObjectiveFunction* obj, std::function<double(const label_t*, int)> residual_getter,
                        data_size_t total_num_data, const data_size_t* bag_indices, data_size_t bag_cnt, const double* train_score) const override;
 
+  void RenewTreeOutputForClass(int class_id, Tree* tree, const ObjectiveFunction* obj,
+                               std::function<double(const label_t*, int)> residual_getter,
+                               data_size_t total_num_data, const data_size_t* bag_indices,
+                               data_size_t bag_cnt, const double* train_score) const override;
+
+  void RenewTreeOutputVector(Tree* tree, const ObjectiveFunction* obj,
+                             const double* train_score) const override;
+
+  void RenewTreeOutputBreimanBinary(Tree* tree,
+                                    const label_t* labels,
+                                    const label_t* weights,
+                                    const uint8_t* row_mult,
+                                    double prior,
+                                    double alpha,
+                                    double sigmoid,
+                                    double label_w_neg,
+                                    double label_w_pos,
+                                    data_size_t total_num_data,
+                                    const data_size_t* bag_indices,
+                                    data_size_t bag_cnt) const override;
+
+  void ComputePGBMLeafVariance(Tree* tree) const override;
+
   void ResetConfig(const Config* config) override;
+
+  void SetAllowedFeatures(const std::vector<uint8_t>& allowed_raw_mask) override;
 
   Tree* FitByExistingTree(const Tree* old_tree, const score_t* gradients, const score_t* hessians) const override;
 
@@ -83,7 +118,7 @@ class CUDASingleGPUTreeLearner: public SerialTreeLearner, public NCCLInfo {
     const score_t* hess_min_blocks, const score_t* hess_max_blocks,
     const score_t* for_gradients, const score_t* for_hessians,
     data_size_t num_data, int num_blocks, int plane) override {
-    if (cuda_gradient_discretizer_ != nullptr) {
+    if (cuda_gradient_discretizer_ != nullptr && plane >= 0 && plane < std::max(1, vec_num_targets_)) {
       cuda_gradient_discretizer_->SetPrecomputedBlockMinMax(
         grad_min_blocks, grad_max_blocks, hess_min_blocks, hess_max_blocks,
         for_gradients, for_hessians, num_data, num_blocks, plane);
@@ -94,10 +129,23 @@ class CUDASingleGPUTreeLearner: public SerialTreeLearner, public NCCLInfo {
    *  searches only inner features with index %% num_ranks == rank; per-level
    *  winners are merged host-side through the shared state. Mutually
    *  exclusive with SetNCCLInfo (no communicator, full data per rank). */
-  void SetFeatureParallel(int rank, int num_ranks, FeatureParallelMergeState* state) {
+  void SetFeatureParallel(int rank, int num_ranks, FeatureParallelMergeState* state, int gpu_device_id = -1) {
     fp_rank_ = rank;
     fp_num_ranks_ = num_ranks;
     fp_merge_state_ = state;
+    if (gpu_device_id >= 0) {
+      gpu_device_id_ = gpu_device_id;
+    }
+  }
+
+  bool NonquantClassicFallback() const {
+    return cuda_histogram_constructor_ != nullptr && cuda_histogram_constructor_->NonquantClassicFallback();
+  }
+
+  void ForceNonquantClassicFallback() {
+    if (cuda_histogram_constructor_ != nullptr) {
+      cuda_histogram_constructor_->ForceNonquantClassicFallback();
+    }
   }
 
   // ---- cuda_plan key forest_batched: this learner grows trees of a random forest alongside other learners, one tree
@@ -111,6 +159,9 @@ class CUDASingleGPUTreeLearner: public SerialTreeLearner, public NCCLInfo {
     forest_private_column_view_ = private_column_view;
     forest_row_data_source_ = row_data_source;
   }
+  /*! \brief A forest slot beside the booster's learner grows every tree on the device (Train never takes the host
+   *  loop): its Init skips the host rows, ordered gradients and histogram cache (SerialTreeLearner::Init) */
+  bool HostGrowthStateUnused() const override { return forest_slot_ && forest_row_data_source_ != nullptr; }
   // ---- cuda_plan key multiclass_concurrent: single-host-thread multi-stream concurrent multiclass rounds ----
   /*! \brief Before Init: mark a secondary multiclass slot. Shares immutable CUDARowData and slot 0's quant_ef
    *  residual buffer, and uses a private CUDAColumnData::InitViewOf, without disabling device_tree or
@@ -120,10 +171,164 @@ class CUDASingleGPUTreeLearner: public SerialTreeLearner, public NCCLInfo {
     forest_row_data_source_ = source;
     multiclass_ef_source_ = source;
   }
+  /*! \brief Before Init: mark an ensemble slot. Shares immutable CUDARowData from source (when non-null) and uses
+   *  a private CUDAColumnData::InitViewOf, while keeping per-slot quant_ef residuals independent across members. */
+  void EnableEnsembleSlot(bool private_column_view, CUDASingleGPUTreeLearner* source = nullptr) {
+    forest_private_column_view_ = private_column_view;
+    forest_row_data_source_ = source;
+    multiclass_ef_source_ = nullptr;
+  }
+  /*! \brief Before Init: mark learner as belonging to a multi-GPU ensemble worker thread so
+   *  Init/Train skip mutating process-global FalcataPlan / FP32 flags (resolved once on caller thread).
+   *  When shared_gpu is true (multiple worker shards sharing one physical GPU), disable CUDA graph
+   *  capture so concurrent host threads cannot collide between blocking-stream capture and stream 0. */
+  void SetMultiGPUEnsembleShard(bool enabled, bool shared_gpu = false) {
+    multigpu_ensemble_shard_ = enabled;
+    disable_device_level_graph_ = shared_gpu;
+    if (shared_gpu) {
+      device_level_graph_disabled_ = true;
+    }
+  }
+  /*! \brief Size (in bytes/int8 elements) of this slot's discretizer error-feedback buffer (0 if disabled). */
+  size_t DiscretizerErrorFeedbackSize() const {
+    return (cuda_gradient_discretizer_ != nullptr) ? cuda_gradient_discretizer_->ef_residuals_size() : 0;
+  }
+  /*! \brief Bind this slot's discretizer to a member-owned error-feedback buffer (zero-copy view, preserves
+   *  per-class slices across class-parallel slots and slot migrations). */
+  void BindDiscretizerErrorFeedbackView(int8_t* ptr, const size_t size) {
+    if (cuda_gradient_discretizer_ != nullptr && ptr != nullptr && size > 0) {
+      cuda_gradient_discretizer_->BindErrorFeedbackView(ptr, size);
+    }
+  }
+  /*! \brief Zero private error-feedback residuals when reusing an ensemble slot for a new wave member. */
+  void ResetDiscretizerErrorFeedback(cudaStream_t stream = nullptr) {
+    if (cuda_gradient_discretizer_ != nullptr &&
+        cuda_gradient_discretizer_->ef_residuals_data() != nullptr &&
+        cuda_gradient_discretizer_->ef_residuals_size() > 0) {
+      CUDASUCCESS_OR_FATAL(cudaMemsetAsync(
+          cuda_gradient_discretizer_->ef_residuals_data(), 0,
+          cuda_gradient_discretizer_->ef_residuals_size() * sizeof(int8_t), stream));
+    }
+  }
+  /*! \brief Copy private error-feedback residuals from device to host before switching an ensemble slot's owner. */
+  void SaveDiscretizerErrorFeedback(std::vector<int8_t>* out, cudaStream_t stream = nullptr) const {
+    if (cuda_gradient_discretizer_ != nullptr &&
+        cuda_gradient_discretizer_->ef_residuals_data() != nullptr &&
+        cuda_gradient_discretizer_->ef_residuals_size() > 0) {
+      const size_t n = cuda_gradient_discretizer_->ef_residuals_size();
+      out->resize(n);
+      CUDASUCCESS_OR_FATAL(cudaMemcpyAsync(
+          out->data(), cuda_gradient_discretizer_->ef_residuals_data(),
+          n * sizeof(int8_t), cudaMemcpyDeviceToHost, stream));
+      SynchronizeCUDAStream(stream, __FILE__, __LINE__);
+    } else {
+      out->clear();
+    }
+  }
+  /*! \brief Restore private error-feedback residuals from host (or zero if empty) when resuming an ensemble member. */
+  void RestoreDiscretizerErrorFeedback(const std::vector<int8_t>& in, cudaStream_t stream = nullptr) {
+    if (cuda_gradient_discretizer_ != nullptr &&
+        cuda_gradient_discretizer_->ef_residuals_data() != nullptr &&
+        cuda_gradient_discretizer_->ef_residuals_size() > 0) {
+      const size_t n = cuda_gradient_discretizer_->ef_residuals_size();
+      if (in.size() == n) {
+        CUDASUCCESS_OR_FATAL(cudaMemcpyAsync(
+            cuda_gradient_discretizer_->ef_residuals_data(), in.data(),
+            n * sizeof(int8_t), cudaMemcpyHostToDevice, stream));
+        SynchronizeCUDAStream(stream, __FILE__, __LINE__);
+      } else {
+        ResetDiscretizerErrorFeedback(stream);
+      }
+    }
+  }
+  /*! \brief Snapshot of per-model CEGB coupled/lazy usage state for ensemble slot isolation/migration. */
+  struct CEGBHistorySnapshot {
+    bool valid = false;
+    std::vector<int8_t> leafwise_used_features;
+    std::vector<uint32_t> leafwise_lazy_bitset;
+    ObliviousCEGBState::Snapshot oblivious;
+  };
+
+  bool HasCEGBState() const {
+    return (cuda_best_split_finder_ != nullptr && cuda_best_split_finder_->HasCEGBState()) ||
+           (cuda_oblivious_trainer_ != nullptr && cuda_oblivious_trainer_->HasCEGBState());
+  }
+
+  void SaveCEGBHistory(CEGBHistorySnapshot* out, cudaStream_t stream = nullptr) const {
+    *out = CEGBHistorySnapshot{};
+    if (!HasCEGBState()) {
+      return;
+    }
+    out->valid = true;
+    if (cuda_best_split_finder_ != nullptr && cuda_best_split_finder_->HasCEGBState()) {
+      cuda_best_split_finder_->SaveCEGBHistory(&out->leafwise_used_features, &out->leafwise_lazy_bitset, stream);
+    }
+    if (cuda_oblivious_trainer_ != nullptr && cuda_oblivious_trainer_->HasCEGBState()) {
+      out->oblivious = cuda_oblivious_trainer_->SaveCEGBSnapshot();
+    }
+  }
+
+  void RestoreCEGBHistory(const CEGBHistorySnapshot& in, cudaStream_t stream = nullptr) {
+    if (!in.valid) {
+      ClearCEGBHistory(stream);
+      return;
+    }
+    if (cuda_best_split_finder_ != nullptr && cuda_best_split_finder_->HasCEGBState()) {
+      cuda_best_split_finder_->RestoreCEGBHistory(in.leafwise_used_features, in.leafwise_lazy_bitset, stream);
+    }
+    if (cuda_oblivious_trainer_ != nullptr && cuda_oblivious_trainer_->HasCEGBState()) {
+      cuda_oblivious_trainer_->RestoreCEGBSnapshot(in.oblivious);
+    }
+  }
+
+  void ClearCEGBHistory(cudaStream_t stream = nullptr) {
+    if (cuda_best_split_finder_ != nullptr && cuda_best_split_finder_->HasCEGBState()) {
+      cuda_best_split_finder_->ClearCEGBHistory(stream);
+    }
+    if (cuda_oblivious_trainer_ != nullptr && cuda_oblivious_trainer_->HasCEGBState()) {
+      cuda_oblivious_trainer_->ClearCEGBHistory();
+    }
+  }
+
+  void SyncCEGBUsedFeatures(const std::vector<int>& used_real_features,
+                            bool reset_existing) override {
+    SerialTreeLearner::SyncCEGBUsedFeatures(used_real_features, reset_existing);
+    if (cuda_best_split_finder_ != nullptr) {
+      cuda_best_split_finder_->SyncCEGBUsedFeatures(used_real_features, reset_existing);
+    }
+    if (cuda_oblivious_trainer_ != nullptr) {
+      cuda_oblivious_trainer_->SyncCEGBUsedFeatures(used_real_features, reset_existing);
+    }
+  }
+
+  /*! \brief Update the discretizer's stochastic-rounding seed when switching an ensemble slot's owner. */
+  void SetDiscretizerRandomSeed(const int seed) {
+    if (cuda_gradient_discretizer_ != nullptr) {
+      cuda_gradient_discretizer_->SetRandomSeed(seed);
+    }
+  }
+  /*! \brief Lightweight member-switch rebind when two members share an identical tree-learner config key:
+   *  clears per-chain prefill/leaf hints, rebinds config_ and col_sampler_ (refreshing feature_fraction_seed),
+   *  and keeps histogram/partition allocations and captured CUDA graphs hot across same-family folds. */
+  void RebindSameShapeConfig(const Config* config) {
+    InvalidatePrefillMeta();
+    last_tree_num_leaves_ = 0;
+    seq_eval_deferred_leaf_map_ = false;
+    seq_eval_deferred_num_leaves_ = 0;
+    if (cuda_data_partition_ != nullptr) {
+      cuda_data_partition_->EnsureLevelPartitioned();
+      cuda_data_partition_->SetLeafMapZeroDead(false);
+    }
+    config_ = config;
+    col_sampler_.SetConfig(config_);
+  }
   /*! \brief Redirect this learner's subcomponents onto a private non-blocking execution stream and tree stream. */
   void EnableMulticlassStream();
   /*! \brief Restore this learner's subcomponents to their default streams. */
   void DisableMulticlassStream();
+  /*! \brief Permanently disable pointer-keyed RF count-hist caching on slots whose gradient buffers
+   *  are overwritten across members or dynamic bags (e.g. CUDAEnsembleTrainer). */
+  void DisableCountHistCache() { count_hist_cache_.reset(); }
   /*! \brief Whether this learner's data layout and config support async multi-stream multiclass execution
    *  (batched level kernels + whole-device-tree or selective-device-tree route). */
   bool MulticlassConcurrentSupported() const;
@@ -137,6 +342,159 @@ class CUDASingleGPUTreeLearner: public SerialTreeLearner, public NCCLInfo {
     return multiclass_stream_active_ ? multiclass_exec_stream_ : nullptr;
   }
   cudaEvent_t multiclass_done_event() const { return multiclass_done_event_; }
+
+  /*! \brief Compact pointer-free split summary transferred across NCCL ranks
+   *  when ReduceScatter shards split finding across GPUs (120 bytes, trivially copyable).
+   *  Carries real_feature_index so equal-gain tie-breaking matches CUDABestSplitFinder's
+   *  canonical real-feature priority order identically to single-GPU training. */
+  struct alignas(8) NCCLCompactSplitInfo {
+    double gain;
+    double left_sum_gradients;
+    double left_sum_hessians;
+    int64_t left_sum_of_gradients_hessians;
+    double left_gain;
+    double left_value;
+    double right_sum_gradients;
+    double right_sum_hessians;
+    int64_t right_sum_of_gradients_hessians;
+    double right_gain;
+    double right_value;
+    int leaf_index;
+    int inner_feature_index;
+    int real_feature_index;
+    uint32_t threshold;
+    data_size_t left_count;
+    data_size_t right_count;
+    uint8_t is_valid;
+    uint8_t default_left;
+    uint8_t pad_[6];
+  };
+  static_assert(sizeof(NCCLCompactSplitInfo) == 120, "NCCLCompactSplitInfo must be 120 bytes");
+
+  /*! \brief Level-batched NCCL histogram gather/scatter launchers (exposed as
+   *  public static for direct GPU unit testing). valid_pairs (optional) maps
+   *  compact slot [0..num_valid_pairs) to pair index in descs; idx (optional)
+   *  maps compact bin [0..num_bins) to full histogram bin index; dls (optional)
+   *  guards pairs >= dls->live_pairs in device-driven multi-GPU levels. */
+  static void LaunchNCCLGatherLevel(const CUDAHybridPairDescriptor* descs,
+                                    const int* valid_pairs, const int* idx,
+                                    double* out, int num_bins, int num_valid_pairs,
+                                    cudaStream_t stream,
+                                    const CUDADeviceLevelState* dls = nullptr);
+  static void LaunchNCCLScatterLevel(const double* in, const int* valid_pairs,
+                                     const int* idx, const CUDAHybridPairDescriptor* descs,
+                                     int num_bins, int num_valid_pairs,
+                                     cudaStream_t stream,
+                                     const CUDADeviceLevelState* dls = nullptr);
+  static void LaunchNCCLGatherLevelFP32(const CUDAHybridPairDescriptor* descs,
+                                        const int* valid_pairs, const int* idx,
+                                        float* out, int num_bins, int num_valid_pairs,
+                                        cudaStream_t stream,
+                                        const CUDADeviceLevelState* dls = nullptr);
+  static void LaunchNCCLScatterLevelFP32(const float* in, const int* valid_pairs,
+                                         const int* idx, const CUDAHybridPairDescriptor* descs,
+                                         int num_bins, int num_valid_pairs,
+                                         cudaStream_t stream,
+                                         const CUDADeviceLevelState* dls = nullptr);
+  static void LaunchNCCLGatherLevelQuant(const CUDAHybridPairDescriptor* descs,
+                                         const int* valid_pairs, const int* idx,
+                                         int64_t* out, int num_bins, int num_valid_pairs,
+                                         cudaStream_t stream,
+                                         const CUDADeviceLevelState* dls = nullptr);
+  static void LaunchNCCLScatterLevelQuant(const int64_t* in, const int* valid_pairs,
+                                          const int* idx, const CUDAHybridPairDescriptor* descs,
+                                          int num_bins, int num_valid_pairs,
+                                          cudaStream_t stream,
+                                          const CUDADeviceLevelState* dls = nullptr);
+  static void LaunchNCCLGatherLevelQuant16(const CUDAHybridPairDescriptor* descs,
+                                           const int* valid_pairs, const int* idx,
+                                           int32_t* out, int num_bins, int num_valid_pairs,
+                                           cudaStream_t stream,
+                                           const CUDADeviceLevelState* dls = nullptr);
+  static void LaunchNCCLScatterLevelQuant16(const int32_t* in, const int* valid_pairs,
+                                            const int* idx, const CUDAHybridPairDescriptor* descs,
+                                            int num_bins, int num_valid_pairs,
+                                            cudaStream_t stream,
+                                            const CUDADeviceLevelState* dls = nullptr);
+
+  /*! \brief ReduceScatter gather/scatter launchers (layout: [dest_rank][slot][bin],
+   *  each rank slice has slice_bins entries with -1 padding). */
+  static void LaunchNCCLGatherLevelRS(const CUDAHybridPairDescriptor* descs,
+                                      const int* valid_pairs, const int* gather_idx,
+                                      double* out, int slice_bins, int num_slots, int num_ranks,
+                                      cudaStream_t stream,
+                                      const CUDADeviceLevelState* dls = nullptr);
+  static void LaunchNCCLScatterLevelRS(const double* in, const int* valid_pairs,
+                                       const int* my_idx, const CUDAHybridPairDescriptor* descs,
+                                       int slice_bins, int my_bins, int num_slots,
+                                       cudaStream_t stream,
+                                       const CUDADeviceLevelState* dls = nullptr);
+  static void LaunchNCCLGatherLevelRSFP32(const CUDAHybridPairDescriptor* descs,
+                                          const int* valid_pairs, const int* gather_idx,
+                                          float* out, int slice_bins, int num_slots, int num_ranks,
+                                          cudaStream_t stream,
+                                          const CUDADeviceLevelState* dls = nullptr);
+  static void LaunchNCCLScatterLevelRSFP32(const float* in, const int* valid_pairs,
+                                           const int* my_idx, const CUDAHybridPairDescriptor* descs,
+                                           int slice_bins, int my_bins, int num_slots,
+                                           cudaStream_t stream,
+                                           const CUDADeviceLevelState* dls = nullptr);
+  static void LaunchNCCLGatherLevelRSQuant(const CUDAHybridPairDescriptor* descs,
+                                           const int* valid_pairs, const int* gather_idx,
+                                           int64_t* out, int slice_bins, int num_slots, int num_ranks,
+                                           cudaStream_t stream,
+                                           const CUDADeviceLevelState* dls = nullptr);
+  static void LaunchNCCLScatterLevelRSQuant(const int64_t* in, const int* valid_pairs,
+                                            const int* my_idx, const CUDAHybridPairDescriptor* descs,
+                                            int slice_bins, int my_bins, int num_slots,
+                                            cudaStream_t stream,
+                                            const CUDADeviceLevelState* dls = nullptr);
+  static void LaunchNCCLGatherLevelRSQuant16(const CUDAHybridPairDescriptor* descs,
+                                             const int* valid_pairs, const int* gather_idx,
+                                             int32_t* out, int slice_bins, int num_slots, int num_ranks,
+                                             cudaStream_t stream,
+                                             const CUDADeviceLevelState* dls = nullptr);
+  static void LaunchNCCLScatterLevelRSQuant16(const int32_t* in, const int* valid_pairs,
+                                              const int* my_idx, const CUDAHybridPairDescriptor* descs,
+                                              int slice_bins, int my_bins, int num_slots,
+                                              cudaStream_t stream,
+                                              const CUDADeviceLevelState* dls = nullptr);
+
+  /*! \brief Device-tree exact child-counts gather for non-constant-Hessian NCCL levels. */
+  static void LaunchNCCLGatherLevelChildCounts(const CUDAHybridApplyDescriptor* apply_descs,
+                                               const data_size_t* leaf_num_data,
+                                               const CUDADeviceLevelState* dls,
+                                               data_size_t* out_counts,
+                                               int max_splits,
+                                               cudaStream_t stream);
+
+  /*! \brief ReduceScatter SplitInfo AllGather pack & deterministic merge launchers.
+   *  inner_to_real_feature (optional, length num_features) maps inner_feature_index -> real_feature_index
+   *  for canonical single-GPU-matching tie breaking; nullptr uses inner_feature_index directly. */
+  static void LaunchNCCLPackLevelBestSplits(const CUDAHybridPairDescriptor* descs,
+                                            const CUDADeviceLevelState* dls,
+                                            const CUDASplitInfo* leaf_best_split_info,
+                                            const int* inner_to_real_feature,
+                                            NCCLCompactSplitInfo* out_compact,
+                                            int num_pairs,
+                                            cudaStream_t stream);
+  static void LaunchNCCLReduceLevelBestSplits(const CUDAHybridPairDescriptor* descs,
+                                              const CUDADeviceLevelState* dls,
+                                              const NCCLCompactSplitInfo* gathered_compact,
+                                              int num_ranks,
+                                              int num_pairs,
+                                              CUDASplitInfo* leaf_best_split_info,
+                                              cudaStream_t stream);
+  static void LaunchNCCLPackPairBestSplits(int smaller_leaf, int larger_leaf,
+                                           const CUDASplitInfo* leaf_best_split_info,
+                                           const int* inner_to_real_feature,
+                                           NCCLCompactSplitInfo* out_compact,
+                                           cudaStream_t stream);
+  static void LaunchNCCLReducePairBestSplits(int smaller_leaf, int larger_leaf,
+                                             const NCCLCompactSplitInfo* gathered_compact,
+                                             int num_ranks,
+                                             CUDASplitInfo* leaf_best_split_info,
+                                             cudaStream_t stream);
 
   struct HybridPendingPair {
     int smaller;
@@ -156,6 +514,7 @@ class CUDASingleGPUTreeLearner: public SerialTreeLearner, public NCCLInfo {
     enum class Phase {
       kNone,
       kWholeDeviceTree,
+      kWholeDeviceOblivious,
       kSelectiveWaitRoot,
       kSelectivePrefix,
       kSelectiveBody,
@@ -194,11 +553,22 @@ class CUDASingleGPUTreeLearner: public SerialTreeLearner, public NCCLInfo {
     std::vector<HybridPendingPair> sel_pairs;
     std::vector<HybridAppliedSplit> sel_applied;
     HybridPendingPair sel_root_pair{};
+    ObliviousWholeState oblivious_state{};
+    bool honest_for_this_tree = false;
   };
 
+  /*! \brief Pre-ensure chunked leaf-value arena slab capacity before launching a concurrent wave
+   *  so StartTrainAsync(..., nullptr, 0, ...) + FinalizeTrainAsync perform zero cudaMalloc calls during the wave. */
+  void EnsureLeafArenaCapacity(size_t num_leaves) {
+    cuda_tree_leaf_arena_.EnsureCapacity(num_leaves);
+  }
+  /*! \brief Returns true if StartTrainAsync on this slot will fall back to legacy stream 0
+   *  (requiring mutual exclusion with other concurrent slots), false if it runs strictly on
+   *  multiclass_exec_stream_ (non-blocking stream). */
+  bool SlotWillUseLegacyStream0() const;
   /*! \brief Launch one tree asynchronously on this learner's multiclass_exec_stream_.
-   *  retained_leaf_buf (optional) is a pre-allocated device buffer of retained_leaf_size doubles adopted by the tree
-   *  so FinalizeTrainAsync performs zero cudaMalloc calls during concurrent wave execution. */
+   *  retained_leaf_buf (optional) is a pre-allocated device buffer of retained_leaf_size doubles adopted by the tree;
+   *  when nullptr, the tree sub-allocates from this learner's chunked cuda_tree_leaf_arena_. */
   void StartTrainAsync(const score_t* gradients, const score_t* hessians, bool is_first_tree,
                        double* retained_leaf_buf, size_t retained_leaf_size, AsyncTrainState* state);
   /*! \brief Advance an in-flight async tree by one wave step (used by selective trees).
@@ -228,9 +598,14 @@ class CUDASingleGPUTreeLearner: public SerialTreeLearner, public NCCLInfo {
   struct TreeCounters {
     uint64_t bynode = 0;
     int discretizer = 0;
+    uint32_t extra_trees = 0;
+    uint64_t oblivious = 0;
+    uint64_t honest = 0;
+    uint64_t sparse_oblique = 0;
   };
   TreeCounters tree_counters() const;
   void SetTreeCounters(const TreeCounters& counters);
+  bool bynode_keyed() const { return bynode_keyed_; }
   /*! \brief The next Train's feature_fraction sample (ColSampler::SetByTreeSample), drawn in tree order by the
    *  forest trainer from the booster learner's sampler, instead of this learner's own draw */
   void SetNextTreeSample(const std::vector<int>& used_feature_indices) {
@@ -257,9 +632,10 @@ class CUDASingleGPUTreeLearner: public SerialTreeLearner, public NCCLInfo {
 
   void BeforeTrain() override;
 
-  // ---- linear tree support ----
+  // ---- linear tree & sparse oblique raw-feature support ----
   // Upload raw (un-binned) numerical feature columns to the GPU (feature-major).
-  // Only done when config_->linear_tree is set; mirrors the host Dataset::raw_data_.
+  // Used when config_->linear_tree or config_->split_axis=="sparse_oblique"; mirrors host Dataset::raw_data_.
+  void InitRawDataCUDA(const Dataset* train_data);
   void InitLinearTreeCUDA(const Dataset* train_data);
   // Fit a linear model (const + sum coeff*rawfeat) at each leaf of the just-built
   // tree, matching the CPU LinearTreeLearner. Heavy XtHX/Xtg accumulation runs on
@@ -296,8 +672,9 @@ class CUDASingleGPUTreeLearner: public SerialTreeLearner, public NCCLInfo {
     const double* cuda_leaf_coeff, const int* cuda_leaf_coeff_offset, const int* cuda_leaf_coeff_col,
     const int* leaf_num_coeff, const double* cuda_leaf_output, double* score) const;
 
-  /*! \brief refit: sums the refit rows' gradients and hessians per leaf (by the partition's row -> leaf map) into the
-   *  first num_leaves entries of cuda_leaf_gradient_stat_buffer_ / cuda_leaf_hessian_stat_buffer_ */
+  /*! \brief refit: sums the refit rows' gradients, hessians, and row counts per leaf (by the partition's row -> leaf
+   *  map) into the first num_leaves entries of cuda_leaf_gradient_stat_buffer_ / cuda_leaf_hessian_stat_buffer_ /
+   *  cuda_leaf_count_stat_buffer_ */
   void LaunchReduceLeafStatKernel(const score_t* gradients, const score_t* hessians, const int num_leaves,
                                   const data_size_t num_data) const;
 
@@ -430,6 +807,9 @@ class CUDASingleGPUTreeLearner: public SerialTreeLearner, public NCCLInfo {
    *  rank threads (host buffers), then re-upload to the device leaf cache so
    *  the batched apply reads the winning split infos */
   void FeatureParallelMergeLevel(int num_leaves);
+  /*! \brief Feature-parallel 2-leaf winner merge for classic leaf-wise loop & tail
+   *  (including categorical threshold payloads and canonical real-feature tie-breaking). */
+  void FeatureParallelMergePair(int smaller_leaf, int larger_leaf);
   // Leaf-budget arbitration of one level: returns false when the budget binds
   // and the level must defer to the leaf-wise tail; truncates splittable to a
   // final partial level (*final_partial_level = true) when every child would sit
@@ -453,7 +833,8 @@ class CUDASingleGPUTreeLearner: public SerialTreeLearner, public NCCLInfo {
   void FinishLevelBookkeeping(const std::vector<HybridAppliedSplit>& applied,
     const int* batch_info,
     std::vector<HybridPendingPair>* next_pairs,
-    int* num_splits);
+    int* num_splits,
+    const data_size_t* precomputed_global_counts = nullptr);
   // Grow full levels until the next level could exceed num_leaves. Returns the
   // number of splits applied; afterwards every current leaf has a valid cached
   // best-split candidate and smaller_/larger_leaf_index_ name the last applied pair.
@@ -724,6 +1105,10 @@ class CUDASingleGPUTreeLearner: public SerialTreeLearner, public NCCLInfo {
 
   void LaunchCalcLeafValuesGivenGradStat(CUDATree* cuda_tree);
 
+  /*! \brief Bottom-up post-pruning hook after ToHost/RebuildFromHostSplits and AddSplitGainOffset.
+   *  Zero-cost no-op when config_->post_prune_gamma <= 0.0. */
+  void ApplyPostPruneCUDA(CUDATree* tree, cudaStream_t stream, bool force_merge_windows);
+
   void NCCLReduceHistogram(const int pipeline);
 
   /*! \brief (re)build the compacted list of histogram bins this tree can read,
@@ -732,11 +1117,13 @@ class CUDASingleGPUTreeLearner: public SerialTreeLearner, public NCCLInfo {
   bool BuildNCCLReduceBinIndex();
 
   /*! \brief gather the used bins of `hist` into `cuda_nccl_reduce_buf_`
-   *  (2 doubles per bin), and the inverse. */
+   *  (2 doubles per bin, or 2 floats in hist_fp32 mode), and the inverse. */
   void LaunchNCCLGatherBins(const hist_t* hist, double* out, int num_bins, cudaStream_t stream);
   void LaunchNCCLScatterBins(const double* in, hist_t* hist, int num_bins, cudaStream_t stream);
+  void LaunchNCCLGatherBinsFP32(const float* hist, float* out, int num_bins, cudaStream_t stream);
+  void LaunchNCCLScatterBinsFP32(const float* in, float* hist, int num_bins, cudaStream_t stream);
 
-  /*! \brief one grouped all-reduce for a whole level's smaller-leaf
+  /*! \brief one grouped all-reduce for a whole level's valid smaller-leaf
    *  histograms (replaces one collective per split; the level path is
    *  latency-bound, so this is the dominant multi-GPU optimization).
    *  Histogram locations are read on-device from the pair descriptors'
@@ -744,26 +1131,83 @@ class CUDASingleGPUTreeLearner: public SerialTreeLearner, public NCCLInfo {
    *  wrote through -- because the level flow does not maintain the host-side
    *  leaf_to_hist_index_map_. */
   void NCCLReduceLevelHistograms(const int num_pairs);
-  void LaunchNCCLGatherLevel(const CUDAHybridPairDescriptor* descs, const int* idx,
-                             double* out, int num_bins, int num_pairs, cudaStream_t stream);
-  void LaunchNCCLScatterLevel(const double* in, const int* idx,
-                              const CUDAHybridPairDescriptor* descs,
-                              int num_bins, int num_pairs, cudaStream_t stream);
-  /*! \brief integer (quantized) variants: per-pair 16/32-bit histograms are
-   *  widened into uniform int64 (grad32,hess32) lanes so one ncclInt64 sum
-   *  serves the level; half the payload of the fp64-pair reduce, exact sums */
-  void LaunchNCCLGatherLevelQuant(const CUDAHybridPairDescriptor* descs, const int* idx,
-                                  int64_t* out, int num_bins, int num_pairs,
-                                  cudaStream_t stream);
-  void LaunchNCCLScatterLevelQuant(const int64_t* in, const int* idx,
-                                   const CUDAHybridPairDescriptor* descs,
-                                   int num_bins, int num_pairs, cudaStream_t stream);
+
+  /*! \brief Device-driven multi-GPU level histogram reduction (ReduceScatter or AllReduce)
+   *  on nccl_stream_, handed off from/to caller_stream via events with zero host sync. */
+  void NCCLReduceLevelHistogramsDevice(const CUDAHybridPairDescriptor* descs,
+                                       const CUDADeviceLevelState* dls,
+                                       int max_splits,
+                                       bool all_16bit,
+                                       cudaStream_t caller_stream);
+
+  /*! \brief ReduceScatter SplitInfo AllGather + exact deterministic merge on nccl_stream_,
+   *  handed off from/to caller_stream via events with zero host sync. */
+  void NCCLAllGatherLevelBestSplitsDevice(const CUDAHybridPairDescriptor* descs,
+                                          const CUDADeviceLevelState* dls,
+                                          int num_pairs,
+                                          cudaStream_t caller_stream);
+
+  /*! \brief 2-leaf ReduceScatter SplitInfo AllGather for the leaf-wise tail. */
+  void NCCLAllGatherPairBestSplitsDevice(int smaller_leaf, int larger_leaf,
+                                         cudaStream_t caller_stream);
+
+  /*! \brief Device-driven multi-GPU exact child-counts AllReduce (2 * max_splits ints)
+   *  for non-constant-Hessian or weighted objectives, zero host sync. */
+  void NCCLSyncDeviceLevelChildCounts(const CUDAHybridApplyDescriptor* apply_descs,
+                                      const CUDADeviceLevelState* dls,
+                                      int max_splits,
+                                      cudaStream_t caller_stream);
+
+  /*! \brief Prepare per-tree ReduceScatter feature-slice plan from bytree_mask.
+   *  Populates nccl_rs_active_this_tree_, nccl_rs_finder_mask_, and device gather table. */
+  void PrepareNCCLReduceScatterPlan(const std::vector<int8_t>& bytree_mask);
 
   /*! \brief compacted bin indices this tree reads (empty = reduce everything) */
   CUDAVector<int> cuda_nccl_reduce_bin_idx_;
-  /*! \brief staging buffer for the compacted all-reduce (2 doubles per bin) */
+  /*! \brief compacted valid pair indices for level all-reduce (construct_valid == 1) */
+  std::vector<int> host_nccl_valid_pairs_;
+  CUDAVector<int> cuda_nccl_valid_pairs_;
+  /*! \brief persistent 1-int device staging buffer for scalar cross-rank NCCL consensus (e.g. hist_fp32) */
+  CUDAVector<int32_t> cuda_nccl_scalar_i32_buf_;
+  /*! \brief staging buffer for the compacted all-reduce / reduce-scatter (up to 2 doubles per bin) */
   CUDAVector<double> cuda_nccl_reduce_buf_;
   int nccl_reduce_num_bins_ = 0;
+
+  // ---- NCCL ReduceScatter + SplitInfo AllGather state ----
+  int nccl_num_ranks_ = 1;
+  bool nccl_rs_active_this_tree_ = false;
+  int nccl_rs_slice_bins_ = 0;
+  int nccl_rs_my_bins_ = 0;
+  std::vector<int8_t> nccl_rs_finder_mask_;
+  std::vector<int> host_nccl_rs_gather_idx_;
+  std::vector<int8_t> nccl_rs_cached_bytree_mask_;
+  bool nccl_rs_plan_valid_ = false;
+  CUDAVector<int> cuda_nccl_rs_gather_idx_;
+  CUDAVector<NCCLCompactSplitInfo> cuda_nccl_split_send_buf_;
+  CUDAVector<NCCLCompactSplitInfo> cuda_nccl_split_recv_buf_;
+  CUDAVector<int> cuda_nccl_inner_to_real_feature_;
+  CUDAVector<data_size_t> cuda_nccl_global_leaf_counts_;
+  CUDAVector<data_size_t> cuda_nccl_child_counts_buf_;
+  uint64_t nccl_hist_bytes_sent_ = 0;
+  uint64_t nccl_split_bytes_sent_ = 0;
+  uint64_t nccl_meta_bytes_sent_ = 0;
+  uint64_t nccl_allreduce_bytes_ = 0;
+  uint64_t nccl_rs_ag_bytes_ = 0;
+  uint64_t nccl_collectives_count_ = 0;
+  uint64_t nccl_trees_trained_ = 0;
+
+  // Per-rank ring wire-traffic accounting (tree-learner collectives; exact double division at print time):
+  //   AllReduce(msg_bytes)             -> 2 * (P-1)/P * msg_bytes
+  //   ReduceScatter/AllGather(tot_b)   -> 1 * (P-1)/P * tot_b
+  inline void RecordNCCLTraffic(uint64_t* category_bytes, uint64_t msg_bytes, bool is_allreduce) {
+    *category_bytes += msg_bytes;
+    ++nccl_collectives_count_;
+    if (is_allreduce) {
+      nccl_allreduce_bytes_ += msg_bytes;
+    } else {
+      nccl_rs_ag_bytes_ += msg_bytes;
+    }
+  }
 
   // Per-tree compact column data: transposes the on-GPU row-major bin matrix into
   // a column-major buffer for partition kernels, avoiding the 17 GB per-column
@@ -856,13 +1300,34 @@ class CUDASingleGPUTreeLearner: public SerialTreeLearner, public NCCLInfo {
     const int left_leaf, const int right_leaf, const int inner_feature_index,
     const double left_value, const double right_value, const bool is_numerical_split);
 
+  double ComputeMonotonePenaltyFactor(const CUDATree* tree, const int leaf_index) const;
+
+  void RecomputeBestSplitForMonotoneLeaf(CUDATree* tree, const int leaf_index);
+
   // ---- vector-leaf (multi-target) training ----
-  // Number of targets T; > 1 engages the vector flow: T histogram planes per
-  // leaf slot, the summed-gain vector finder, and per-target leaf outputs.
-  // Rides the classic per-split loop and both hybrid TWO-SYNC level flows: the
-  // exact-fit level-batched prefix and selective grow-then-prune (the one-sync
-  // and graph flows are excluded).
+  // Full model target count T (= num_class when tree_mode=vector_leaf and num_class > 1),
+  // and split-finding plane count K = vec_num_targets_ in [2, min(T, 16)].
+  // When K < T or the objective has per-target varying Hessians (multiclass, multiclassova,
+  // multi_label), SketchBoost projects/selects K gradient planes + a shared mean Hessian
+  // for split scoring, then refits exact full-T Newton leaf values on GPU.
+  enum class VecSketchMethod { kNone = 0, kTopK = 1, kRandomProj = 2, kRandomSample = 3 };
+  int vec_full_targets_ = 0;
   int vec_num_targets_ = 0;
+  VecSketchMethod vec_sketch_method_ = VecSketchMethod::kNone;
+  bool vec_varying_hessian_ = false;
+  bool vec_needs_full_refit_ = false;
+  bool vec_single_plane_hess_ = false;
+  uint64_t vec_sketch_iter_ = 0;
+  // Unsketched full-[T * num_data] device pointers for the active tree (valid when vec_needs_full_refit_).
+  const score_t* vec_full_gradients_ = nullptr;
+  const score_t* vec_full_hessians_ = nullptr;
+  CUDAVector<score_t> cuda_vec_sketch_gradients_;
+  CUDAVector<score_t> cuda_vec_sketch_hessians_;
+  CUDAVector<double> cuda_vec_target_energy_;
+  CUDAVector<int> cuda_vec_selected_targets_;
+  CUDAVector<float> cuda_vec_proj_matrix_;
+  std::vector<int> vec_sketch_host_selected_;
+  std::vector<float> vec_sketch_host_proj_;
   // Per-plane leaf-splits structs: slots [0, T) mirror the smaller leaf with
   // plane t's gradient sums / histogram pointer, slots [T, 2T) the larger leaf.
   // This is also the ROOT level's plane slab of the hybrid prefix (pair 0's
@@ -888,6 +1353,30 @@ class CUDASingleGPUTreeLearner: public SerialTreeLearner, public NCCLInfo {
   std::vector<double> vec_root_sum_hessians_;
   // Refuse dataset/config shapes the vector flow does not cover.
   void CheckVectorLeafSupported() const;
+  void ResolveVectorSketchConfig();
+  void PrepareVectorSketchBeforeTrain(const data_size_t* bag_indices, data_size_t root_num_data);
+  void RefitFullVectorLeavesCUDA(CUDATree* tree);
+  const score_t* VectorPlaneHessianPtr(int plane) const {
+    return vec_single_plane_hess_ ? hessians_ : (hessians_ + static_cast<size_t>(plane) * num_data_);
+  }
+  void LaunchVectorMeanHessianKernel(const score_t* full_hessians, score_t* out_mean_hessian,
+                                     data_size_t num_data, int num_targets);
+  void LaunchSketchTargetEnergyKernel(const score_t* full_gradients, const data_size_t* bag_indices,
+                                      data_size_t num_used, data_size_t num_data, int num_targets,
+                                      double* out_energy);
+  void LaunchSketchGatherTargetsKernel(const score_t* full_gradients, const int* selected_targets,
+                                       data_size_t num_data, int num_sketch, score_t* out_sketch_grad);
+  void LaunchSketchRandomProjKernel(const score_t* full_gradients, const float* proj_matrix,
+                                    data_size_t num_data, int num_targets, int num_sketch,
+                                    score_t* out_sketch_grad);
+  void LaunchVectorRefitFullLeafValuesKernel(const score_t* full_gradients, const score_t* full_hessians,
+                                             const data_size_t* data_indices,
+                                             const data_size_t* leaf_data_start,
+                                             const data_size_t* leaf_num_data,
+                                             data_size_t num_data, int num_leaves, int num_targets,
+                                             double lambda_l1, double lambda_l2, double max_delta_step,
+                                             double min_sum_hessian_in_leaf,
+                                             double* out_leaf_values_vec, double* out_leaf_value_scalar);
 
   /*! \brief resolve effective_quant_bins_ and fixedpoint_robust_scale_ for quantized training: both depend on
    *  whether the hessians are constant (Init, ResetIsConstantHessian) */
@@ -923,6 +1412,7 @@ class CUDASingleGPUTreeLearner: public SerialTreeLearner, public NCCLInfo {
    *  level flow then. */
   bool ForestSlotShared() const { return forest_slot_ && !forest_solo_; }
   bool forest_private_column_view_ = false;
+  bool multigpu_ensemble_shard_ = false;
   // the learner whose bin matrix (CUDARowData, read-only after its Init) this slot's histogram constructor shares
   const CUDASingleGPUTreeLearner* forest_row_data_source_ = nullptr;
   std::unique_ptr<CUDAColumnData> private_column_view_;
@@ -935,6 +1425,8 @@ class CUDASingleGPUTreeLearner: public SerialTreeLearner, public NCCLInfo {
   cudaEvent_t multiclass_done_event_ = nullptr;
   bool multiclass_stream_active_ = false;
   double* pinned_multiclass_root_sums_ = nullptr;
+  double* pinned_post_prune_leaf_val_ = nullptr;
+  size_t pinned_post_prune_leaf_val_cap_ = 0;
 #ifdef FALCATA_HYBRID_GRAPH_SUPPORTED
   void EnqueueSelectiveDeviceReadback(const CUDADeviceLevelConfig& cfg, int splits, cudaStream_t stream);
   void FinishSelectivePrefixAndStartHostLoop(AsyncTrainState* state);
@@ -1105,6 +1597,7 @@ class CUDASingleGPUTreeLearner: public SerialTreeLearner, public NCCLInfo {
   std::vector<std::unique_ptr<DeviceLevelGraph>> device_level_graphs_;
   std::vector<std::vector<const void*>> selective_graph_candidates_;
   bool device_level_graph_disabled_ = false;
+  bool disable_device_level_graph_ = false;
   int device_level_graph_hits_ = 0;
   int device_level_graph_misses_ = 0;
   // cuda_plan key device_level_graph_update: a cached exec refused an in-place update (a topology change)
@@ -1235,14 +1728,27 @@ class CUDASingleGPUTreeLearner: public SerialTreeLearner, public NCCLInfo {
   std::unique_ptr<CUDABestSplitFinder> cuda_best_split_finder_;
   // gradient discretizer for quantized training
   std::unique_ptr<CUDAGradientDiscretizer> cuda_gradient_discretizer_;
+  // native GPU oblivious (symmetric) tree trainer (lazily constructed when tree_growth=oblivious)
+  std::unique_ptr<CUDAObliviousTreeTrainer> cuda_oblivious_trainer_;
+  uint64_t cuda_oblivious_tree_counter_ = 0;
+  double oblivious_hessian_ridge_quanta_ = 0.0;
+  mutable bool oblivious_partition_deferred_ = false;
+  mutable int oblivious_partition_num_leaves_ = 0;
+  void EnsureObliviousPartitionMaterialized() const;
+  // native GPU per-node sparse oblique tree trainer (lazily constructed when split_axis=sparse_oblique)
+  std::unique_ptr<CUDASparseObliqueTrainer> cuda_sparse_oblique_trainer_;
+  uint64_t cuda_sparse_oblique_tree_counter_ = 0;
+  // native GPU era-aware / directional era tree trainer (lazily constructed when era_split_mode != none)
+  std::unique_ptr<CUDAEraTreeTrainer> cuda_era_trainer_;
+  std::unique_ptr<CUDAPiecewiseLinearTreeTrainer> cuda_pl_trainer_;
 
   std::vector<int> leaf_best_split_feature_;
   // FALCATA_DEBUG=bynode only: the per-node feature mask each leaf was last searched with
   std::vector<std::vector<int8_t>> debug_bynode_masks_;
   std::vector<uint32_t> leaf_best_split_threshold_;
   std::vector<uint8_t> leaf_best_split_default_left_;
-  std::vector<data_size_t> leaf_num_data_;
-  std::vector<data_size_t> leaf_data_start_;
+  mutable std::vector<data_size_t> leaf_num_data_;
+  mutable std::vector<data_size_t> leaf_data_start_;
   std::vector<double> leaf_sum_gradients_;
   std::vector<double> leaf_sum_hessians_;
   // A completed, narrowly gated whole tree may omit host child statistics and discretizer bit updates.
@@ -1257,6 +1763,11 @@ class CUDASingleGPUTreeLearner: public SerialTreeLearner, public NCCLInfo {
   // config_->monotone_constraints; empty when monotone_constraints is not set.
   std::vector<int8_t> monotone_constraints_;
   bool use_monotone_constraints_;
+  bool use_monotone_intermediate_ = false;
+  std::unique_ptr<LeafConstraintsBase> cuda_leaf_constraints_;
+  std::unique_ptr<Tree> monotone_shadow_tree_;
+  std::vector<SplitInfo> monotone_best_splits_;
+  CUDAVector<CUDALeafSplitsStruct> monotone_leaf_splits_cache_;
   int smaller_leaf_index_;
   int larger_leaf_index_;
   int best_leaf_index_;
@@ -1291,7 +1802,8 @@ class CUDASingleGPUTreeLearner: public SerialTreeLearner, public NCCLInfo {
 
   mutable CUDAVector<double> cuda_leaf_gradient_stat_buffer_;
   mutable CUDAVector<double> cuda_leaf_hessian_stat_buffer_;
-  mutable data_size_t refit_num_data_;
+  mutable CUDAVector<data_size_t> cuda_leaf_count_stat_buffer_;
+  mutable data_size_t refit_num_data_ = 0;
   uint32_t* cuda_bitset_;
   size_t cuda_bitset_len_;
   /*! \brief level-batched categorical bitset construction: per-split slab
@@ -1326,7 +1838,7 @@ class CUDASingleGPUTreeLearner: public SerialTreeLearner, public NCCLInfo {
 
   // members used in multi-GPU training
   /*! \brief cuda stream for nccl operations */
-  cudaStream_t nccl_stream_;
+  cudaStream_t nccl_stream_ = nullptr;
   // ---- feature-parallel multi-GPU (tree_learner=feature) ----
   /*! \brief rank of this learner's feature stripe; -1 = feature parallel off */
   int fp_rank_ = -1;
@@ -1337,10 +1849,17 @@ class CUDASingleGPUTreeLearner: public SerialTreeLearner, public NCCLInfo {
   std::vector<int8_t> fp_feature_mask_;
   /*! \brief scratch for the deterministic per-leaf winner merge */
   std::vector<CUDASplitInfo> fp_merge_tmp_;
+  std::vector<int> fp_inner_to_real_feature_;
+  std::vector<std::vector<uint32_t>> fp_cat_inner_local_;
+  std::vector<std::vector<int>> fp_cat_real_local_;
+  std::vector<std::vector<uint32_t>> fp_cat_inner_tmp_;
+  std::vector<std::vector<int>> fp_cat_real_tmp_;
   /*! \brief scatter-complete marker of the level all-reduce: the deferred
    *  fix/subtract on the histogram stream waits on this instead of a
    *  host-blocking stream sync (one host round trip per level saved) */
   cudaEvent_t nccl_reduce_done_event_ = nullptr;
+  cudaEvent_t nccl_caller_ready_event_ = nullptr;
+  cudaEvent_t nccl_splits_done_event_ = nullptr;
   /*! \brief categorical-slab consumption markers: recorded after the batched
    *  bitset build (legacy stream) and the tree's categorical recording (tree
    *  stream); the next level's best-split sync waits on both so its per-leaf
@@ -1357,8 +1876,17 @@ class CUDASingleGPUTreeLearner: public SerialTreeLearner, public NCCLInfo {
   std::vector<int> leaf_to_hist_index_map_;
   /*! \brief number of total histogram bins */
   int num_total_bin_;
+  /*! \brief Exact NCCL AllReduce (sum) of rank-local leaf row counts so global_num_data_in_leaf_
+   *  matches true partitioned counts even under non-constant Hessians (e.g. survival_cox) and row bagging. */
+  void SyncNCCLGlobalLeafCounts(const std::vector<data_size_t>& local_counts,
+                                std::vector<data_size_t>* global_counts);
+
   /*! \brief global number of data in the leaves across */
   std::vector<data_size_t> global_num_data_in_leaf_;
+  data_size_t nccl_global_bag_cnt_ = -1;
+  data_size_t nccl_last_est_left_count_ = 0;
+  data_size_t nccl_last_est_right_count_ = 0;
+  CUDAVector<data_size_t> cuda_nccl_leaf_counts_buf_;
 
   #ifdef DEBUG
   /*! \brief gradients on CPU */
@@ -1372,6 +1900,7 @@ class CUDASingleGPUTreeLearner: public SerialTreeLearner, public NCCLInfo {
   // cuda_raw_data_[col * num_data_ + row]. col indexes numerical features in
   // dataset feature order (== host Dataset::numeric_feature_map_ order).
   CUDAVector<float> cuda_raw_data_;
+  CUDAVector<double> cuda_raw_data_double_;
   int num_numeric_features_ = 0;
   // inner feature index -> numeric column in cuda_raw_data_ (-1 if categorical)
   std::vector<int> inner_feature_to_numeric_col_;
@@ -1407,6 +1936,15 @@ class CUDASingleGPUTreeLearner: public SerialTreeLearner, public NCCLInfo {
   bool seq_eval_score_diag_logged_ = false;
   mutable bool seq_eval_deferred_leaf_map_ = false;
   mutable int seq_eval_deferred_num_leaves_ = 0;
+
+  // Honest trees state on GPU
+  bool PrepareHonestSplitCUDA(cudaStream_t stream);
+  void ApplyHonestReestimateCUDA(CUDATree* tree, cudaStream_t stream);
+  std::unique_ptr<CUDAHonestTreeHelper> cuda_honest_helper_;
+  const data_size_t* cuda_honest_orig_used_indices_ = nullptr;
+  data_size_t cuda_honest_orig_num_used_ = 0;
+  uint64_t cuda_honest_tree_counter_ = 0;
+  bool cuda_honest_est_active_ = false;
 };
 
 }  // namespace Falcata

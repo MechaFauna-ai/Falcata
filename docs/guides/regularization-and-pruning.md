@@ -36,18 +36,15 @@ Falcata exposes the full LightGBM tree-regularization toolkit on both GPU and CP
 - If a node's best split falls below the threshold, that node stops splitting immediately — **descendant splits below it are never explored**.
 - Because stopped leaves are never expanded, `min_gain_to_split` also speeds up training.
 
-### Bottom-Up Post-Pruning (`post_prune_gamma`, upcoming — PR #826)
+### Bottom-Up Post-Pruning (`post_prune_gamma`)
 
-!!! info "Availability"
-    Bottom-up post-pruning (`post_prune_gamma` / `min_split_loss`) is implemented in [PR #826](https://github.com/MechaFauna-ai/Falcata/pull/826) (tracking [Issue #822](https://github.com/MechaFauna-ai/Falcata/issues/822)). Once merged, `post_prune_gamma` will also appear automatically in the [Parameters Reference](../reference/parameters.md).
-
-Unlike pre-pruning, **XGBoost-style bottom-up post-pruning** lets the tree grow first (discovering multi-step interaction splits such as XOR where a shallow split has near-zero immediate gain but unlocks high-gain child splits), and then **recursively collapses leaf-pair subtrees bottom-up at the end of each tree** whenever an internal node's split gain is below the threshold:
+Unlike pre-pruning, **XGBoost-style bottom-up post-pruning** (`post_prune_gamma` / `min_split_loss`, default `0.0`, shipped in Falcata 1.4.0 on both CPU and CUDA) lets the tree grow first (discovering multi-step interaction splits such as XOR where a shallow split has near-zero immediate gain but unlocks high-gain child splits), and then **recursively collapses leaf-pair subtrees bottom-up at the end of each tree** whenever an internal node's split gain is below the threshold:
 
 - **When it runs**: Automatically inside tree construction (`Train()`), immediately after tree growth finishes and *before* shrinkage, leaf renewal, and score updates — so subsequent boosting iterations train on the exact residuals of the pruned tree.
 - **How it differs from `min_gain_to_split`**:
   - `min_gain_to_split` prunes **top-down during growth** (cannot look past weak parent splits).
   - `post_prune_gamma` prunes **bottom-up after growth** (preserves weak parent splits if they lead to strong grandchildren, while collapsing dead branches that never paid off).
-- **Scale note**: `post_prune_gamma` is evaluated in Falcata's native `split_gain` units, matching XGBoost's `gamma` / `min_split_loss` **1:1**.
+- **Scale note**: `post_prune_gamma` is evaluated in Falcata's native `split_gain` units, matching XGBoost's `gamma` / `min_split_loss` **1:1**. With `monotone_constraints`, only `monotone_constraints_method="basic"` is supported.
 
 ---
 
@@ -72,7 +69,7 @@ Unlike pre-pruning, **XGBoost-style bottom-up post-pruning** lets the tree grow 
 | `bagging_freq` | `subsample_freq` | `0` | Perform bagging every `k` iterations (`0` disables bagging). Required to be non-zero for `boosting="rf"`. |
 | `bagging_seed` | — | `3` | Seed for row bagging. On CUDA, bagging uses a single-pass Philox4x32-10 ballot scan (`bagging_fused_scan`). |
 | `bagging_by_query` | — | `false` | Sample entire query groups together rather than individual rows (for ranking tasks). |
-| `data_sample_strategy` | — | `"bagging"` | `"bagging"` or `"goss"` (Gradient-based One-Side Sampling, configured with `top_rate` and `other_rate`). |
+| `data_sample_strategy` | — | `"bagging"` | `"bagging"`, `"goss"` (Gradient-based One-Side Sampling with `top_rate`/`other_rate`), or `"mvs"` (GPU/CPU Minimal Variance Sampling, see below). |
 
 ---
 
@@ -89,7 +86,23 @@ Falcata supports native optimal multi-way categorical partitioning (Fisher's exa
   - `min_data_per_group` (default `100`): Minimum rows per categorical group.
   - `max_cat_threshold` (default `32`): Maximum split points considered when partitioning sorted categories.
   - `max_cat_to_onehot` (default `4`): Categories with cardinality `<=` this value use one-vs-rest splits.
+  - `cat_random_search` (default `0`): When `> 0`, evaluates `cat_random_search` random category subsets (each drawing a uniform subset size in `[1, min(max_cat_threshold, (num_candidate_cats + 1) / 2)]` without replacement) instead of the exact sorted search — acting as a strong TF-DF-style regularizer on high-cardinality categorical features. Supported on CPU and CUDA (in 1.4.0, CUDA runs `cat_random_search` via stateless Philox RNG inside level-batched and complete `device_tree` flows).
 - **CUDA performance**: Mixed numerical + categorical datasets run numerical features on the warp split finder and categorical features in a compact block launch (`warp_find_mixed_cat`), using ordered integer category sorting and certified FP32 gain-bound pruning.
+
+---
+
+## Missing-Value Handling (`missing_value_policy`)
+
+By default (`missing_value_policy="default_direction"`), Falcata learns the gradient-optimal direction (left or right) for missing values at every split. Inspired by TF-DF, Falcata 1.4.0 adds local imputation policies natively on CPU and CUDA for datasets with missingness shift or high missing-value rates:
+
+| `missing_value_policy` | Behavior |
+| --- | --- |
+| `"default_direction"` *(default)* | Evaluates routing missing values left vs. right and picks the gradient-optimal direction at each split. |
+| `"local_imputation"` | Routes missing values according to the node's Hessian-weighted observed mean bin (deterministic, robust when missingness patterns shift at test time; equals row frequency for unweighted L2). |
+| `"random_local_imputation"` | Samples a routing bin from the node's Hessian-weighted observed bin distribution (controlled by `missing_imputation_seed`, default `29`), adding diversity across trees and ensembles. |
+
+!!! note "Supported tree modes for local imputation"
+    `missing_value_policy="local_imputation"` and `"random_local_imputation"` require `tree_growth="leaf_wise"`, `split_axis="axis_aligned"`, and scalar-leaf trees (`tree_mode="scalar"`). Combining them with `tree_growth="oblivious"`, `split_axis="sparse_oblique"`, or `tree_mode="vector_leaf"` raises `FalcataError`.
 
 ---
 
@@ -103,13 +116,13 @@ Enforce monotonic relationships between specific features and model predictions 
 params = {
     "objective": "regression",
     "monotone_constraints": [1, -1, 0, 0],
-    "monotone_constraints_method": "basic",  # CUDA supports "basic" only; CPU also supports "intermediate" / "advanced"
-    "monotone_penalty": 0.0,                 # CPU only (must be 0.0 on CUDA)
+    "monotone_constraints_method": "basic",  # CUDA supports "basic" & "intermediate"; CPU also supports "advanced"
+    "monotone_penalty": 0.0,                 # Supported on both CPU and CUDA (quantized & non-quantized)
 }
 ```
 
 !!! note "CUDA constraint limits"
-    On `device_type="cuda"`, `monotone_constraints_method` must be `"basic"`, `monotone_penalty` must be `0.0`, and `cegb_penalty_feature_lazy` is unsupported (use `device_type="cpu"` if you need those options).
+    On `device_type="cuda"`, `monotone_constraints_method` supports `"basic"` and `"intermediate"` (with both quantized and non-quantized gradients, plus `monotone_penalty`), and all CEGB options including `cegb_penalty_feature_lazy` are GPU-native on single-GPU training. Use `device_type="cpu"` if you need `monotone_constraints_method="advanced"` or `forcedsplits_filename` combined with `"intermediate"`. Note that `quant_train_renew_leaf=True` logs a warning and retains quantized leaf values under `"intermediate"` or `"basic"` with `post_prune_gamma > 0`, and `cegb_penalty_feature_lazy` / `mape` require single-GPU (`num_gpu=1`).
 
 ### Interaction Constraints
 
@@ -123,11 +136,51 @@ params = {
 
 Features `0` and `1` may interact with each other, and `2`, `3`, `4` may interact with each other, but splits from group 1 will never appear in the same branch as splits from group 2.
 
-### Feature Cost & Forced Splits
+### Feature Cost, Forced Splits, Feature Neutralization & Nesterov Acceleration
 
 - `feature_contri`: Per-feature split-gain multipliers (default `1.0` per feature).
-- `cegb_tradeoff`, `cegb_penalty_split`, `cegb_penalty_feature_lazy`, `cegb_penalty_feature_coupled`: Cost-Effective Gradient Boosting feature-acquisition penalties.
+- `cegb_tradeoff` (alias `penalties_coefficient`), `cegb_penalty_split`, `cegb_penalty_feature_lazy` (alias `per_object_feature_penalties`), `cegb_penalty_feature_coupled` (alias `first_feature_use_penalties`): Cost-Effective Gradient Boosting feature-acquisition penalties — supported on CPU and single-GPU CUDA for both leaf-wise and **oblivious** (`tree_growth="oblivious"`) trees (see [Advanced Features §25](advanced-features.md)).
 - `forcedsplits_filename`: Path to a JSON file prescribing fixed top-of-tree splits.
+- **In-training Feature-Neutral Boosting** (`feature_neutral_lambda`, `feature_neutral_per_era`, `feature_neutral_max_features`): Projects out linear feature exposure from gradients during training on CPU and CUDA (see [Advanced Features §23](advanced-features.md)).
+- **Nesterov-Accelerated Gradient Boosting (AGB)** (`nesterov=True` with adaptive restart): Lookahead momentum boosting on CPU and CUDA (see [Advanced Features §15](advanced-features.md)).
+
+---
+
+## Minimal Variance Sampling (MVS) & Langevin Boosting (SGLB)
+
+### Minimal Variance Sampling (`data_sample_strategy="mvs"`)
+
+GPU-native and CPU-native **Minimal Variance Sampling** (Ibragimov & Gusev, NeurIPS 2019) draws rows with probability proportional to their regularized gradient norm $w_i = \sqrt{\sum_k (g_{k,i}^2 + \lambda h_{k,i}^2)}$, solving the sampling threshold $\mu^*$ deterministically via a log-spaced 1,024-bin histogram and rescaling kept rows in place by $1 / p_i$:
+
+```python
+params = {
+    "objective": "regression",
+    "data_sample_strategy": "mvs",
+    "bagging_fraction": 0.5,  # target expected keep fraction (draws every iteration)
+    "mvs_reg": -1.0,          # < 0 auto-estimates lambda = max(sum(g^2)/max(sum(h^2), 1e-12), 1e-6)
+}
+```
+
+- Runs 100% on GPU when `device_type="cuda"` with zero PCIe gradient traffic and deterministic fixed-order reductions.
+- Requires single-GPU (`num_gpu=1`) and non-leaf-renewal objectives (not `regression_l1`, `quantile`, or `mape`).
+
+### Langevin Gradient Noise & Model Shrinkage (`langevin`, `model_shrink_rate`)
+
+Inject calibrated zero-mean Gaussian gradient noise $\mathcal{N}(0, 2 / (\eta T))$ and apply intercept-preserving per-iteration model shrinkage (SGLB-style regularization):
+
+```python
+params = {
+    "objective": "regression",
+    "learning_rate": 0.05,
+    "langevin": True,
+    "diffusion_temperature": 10000.0,  # larger = less gradient noise
+    "model_shrink_rate": 0.01,         # weight decay gamma (0.0 disables)
+    "model_shrink_mode": "constant",   # "constant": 1 - lr * gamma; "decreasing": 1 - gamma / iter
+}
+```
+
+- Zero-weight rows (`weight == 0`) receive zero Langevin noise.
+- `model_shrink_rate > 0` preserves the `boost_from_average` intercept, restores exact historical checkpoints on `rollback_one_iter()` and early stopping, and requires `boosting="gbdt"` without external `init_score`, custom objectives, or `init_model`.
 
 ---
 

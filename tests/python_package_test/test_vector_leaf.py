@@ -117,21 +117,27 @@ def test_scalar_model_text_has_stable_golden_hash():
     assert digest == "d8dee824265da52101440f75a37895c879c30389efc444f728c81b4f2dba65e9"
 
 
-def test_vector_leaf_training_fences_unimplemented_multi_target_path():
+def test_vector_leaf_cpu_multi_target_trains_and_predicts():
     X, y = _training_data()
     labels = np.column_stack((y, -y))
-    with pytest.raises(lgb.basic.FalcataError, match="T=1 plumbing milestone"):
-        lgb.train(
-            {
-                "objective": "multi_regression",
-                "metric": "multi_rmse",
-                "num_class": 2,
-                "tree_mode": "vector_leaf",
-                "device_type": "cpu",
-            },
-            lgb.Dataset(X, label=labels),
-            num_boost_round=1,
-        )
+    bst = lgb.train(
+        {
+            "objective": "multi_regression",
+            "metric": "multi_rmse",
+            "num_class": 2,
+            "tree_mode": "vector_leaf",
+            "device_type": "cpu",
+            "num_leaves": 7,
+            "learning_rate": 0.1,
+            "verbose": -1,
+        },
+        lgb.Dataset(X, label=labels, params={"device_type": "cpu", "verbose": -1}),
+        num_boost_round=5,
+    )
+    preds = bst.predict(X)
+    assert preds.shape == (X.shape[0], 2)
+    assert np.all(np.isfinite(preds))
+    np.testing.assert_allclose(preds[:, 0], -preds[:, 1], atol=1e-12)
 
 
 @_REQUIRES_CUDA

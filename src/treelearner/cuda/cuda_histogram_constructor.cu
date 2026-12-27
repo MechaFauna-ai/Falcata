@@ -806,15 +806,25 @@ bool LaunchFillCompactData4BitTiledRootHistKernel(
                                    int, data_size_t, const int*, const uint32_t*, int, int, int, bool, bool, bool, bool,
                                    const int32_t*, bool, hist_t*, uint32_t*, const uint8_t*, int, bool, bool, bool);
   const int fill_code_bits = code5 ? code_bits : 0;
-  const FusedFillKernel kernel = slot_major ?
-    (fill_code_bits == kCodeRadix ? CUDAFillCompactData4BitTiledRootHistKernel<true, kCodeRadix> :
-     fill_code_bits == 6 ? CUDAFillCompactData4BitTiledRootHistKernel<true, 6> :
-     fill_code_bits == 5 ? CUDAFillCompactData4BitTiledRootHistKernel<true, 5> :
-                           CUDAFillCompactData4BitTiledRootHistKernel<true, 0>) :
-    (fill_code_bits == kCodeRadix ? CUDAFillCompactData4BitTiledRootHistKernel<false, kCodeRadix> :
-     fill_code_bits == 6 ? CUDAFillCompactData4BitTiledRootHistKernel<false, 6> :
-     fill_code_bits == 5 ? CUDAFillCompactData4BitTiledRootHistKernel<false, 5> :
-                           CUDAFillCompactData4BitTiledRootHistKernel<false, 0>);
+  // Mixed-radix code packing only qualifies from 129 byte slots up, so narrow_slots skips kCodeRadix instantiations.
+  const bool narrow_slots = total_byte_slots <= kFill4BitTiledNarrowMaxSlots && fill_code_bits != kCodeRadix;
+  const FusedFillKernel kernel = narrow_slots ?
+    (slot_major ?
+      (fill_code_bits == 6 ? CUDAFillCompactData4BitTiledRootHistKernel<true, 6, true, kFill4BitTiledNarrowMaxSlots> :
+       fill_code_bits == 5 ? CUDAFillCompactData4BitTiledRootHistKernel<true, 5, true, kFill4BitTiledNarrowMaxSlots> :
+                             CUDAFillCompactData4BitTiledRootHistKernel<true, 0, true, kFill4BitTiledNarrowMaxSlots>) :
+      (fill_code_bits == 6 ? CUDAFillCompactData4BitTiledRootHistKernel<false, 6, true, kFill4BitTiledNarrowMaxSlots> :
+       fill_code_bits == 5 ? CUDAFillCompactData4BitTiledRootHistKernel<false, 5, true, kFill4BitTiledNarrowMaxSlots> :
+                             CUDAFillCompactData4BitTiledRootHistKernel<false, 0, true, kFill4BitTiledNarrowMaxSlots>)) :
+    (slot_major ?
+      (fill_code_bits == kCodeRadix ? CUDAFillCompactData4BitTiledRootHistKernel<true, kCodeRadix> :
+       fill_code_bits == 6 ? CUDAFillCompactData4BitTiledRootHistKernel<true, 6> :
+       fill_code_bits == 5 ? CUDAFillCompactData4BitTiledRootHistKernel<true, 5> :
+                             CUDAFillCompactData4BitTiledRootHistKernel<true, 0>) :
+      (fill_code_bits == kCodeRadix ? CUDAFillCompactData4BitTiledRootHistKernel<false, kCodeRadix> :
+       fill_code_bits == 6 ? CUDAFillCompactData4BitTiledRootHistKernel<false, 6> :
+       fill_code_bits == 5 ? CUDAFillCompactData4BitTiledRootHistKernel<false, 5> :
+                             CUDAFillCompactData4BitTiledRootHistKernel<false, 0>));
   const data_size_t num_tiles = (num_data + kFill4BitTiledRows - 1) / kFill4BitTiledRows;
   int tiles_per_block = max_tiles_per_block;
   const double block_rounds = FalcataPlan::Get().root_hist_block_rounds;
@@ -904,10 +914,13 @@ bool LaunchFillCompactData4BitTiledCodeKernel(
   using CodeFillKernel = void (*)(const uint8_t*, uint8_t*, const size_t*, const size_t*, const size_t*, const int*,
                                   int, data_size_t, const int*, const uint32_t*, int, int, int, bool, bool, bool, bool,
                                   const int32_t*, bool, hist_t*, uint32_t*, const uint8_t*, int, bool, bool, bool);
-  const CodeFillKernel kernel =
-    code_bits == kCodeRadix ? CUDAFillCompactData4BitTiledRootHistKernel<false, kCodeRadix, false> :
-    code_bits == 6 ? CUDAFillCompactData4BitTiledRootHistKernel<false, 6, false> :
-                     CUDAFillCompactData4BitTiledRootHistKernel<false, 5, false>;
+  const bool narrow_slots = total_byte_slots <= kFill4BitTiledNarrowMaxSlots && code_bits != kCodeRadix;
+  const CodeFillKernel kernel = narrow_slots ?
+    (code_bits == 6 ? CUDAFillCompactData4BitTiledRootHistKernel<false, 6, false, kFill4BitTiledNarrowMaxSlots> :
+                      CUDAFillCompactData4BitTiledRootHistKernel<false, 5, false, kFill4BitTiledNarrowMaxSlots>) :
+    (code_bits == kCodeRadix ? CUDAFillCompactData4BitTiledRootHistKernel<false, kCodeRadix, false> :
+     code_bits == 6 ? CUDAFillCompactData4BitTiledRootHistKernel<false, 6, false> :
+                      CUDAFillCompactData4BitTiledRootHistKernel<false, 5, false>);
   const data_size_t num_tiles = (num_data + kFill4BitTiledRows - 1) / kFill4BitTiledRows;
   // Short blocks (2..4 tiles per block): keeps word_prefetch/l2_lead active inside each block
   // while letting higher-priority device_tree CTAs preempt quickly between blocks on the low-priority stream.
@@ -1849,6 +1862,9 @@ __global__ void __launch_bounds__(256) FixSubtractDiscretizedWarpKernel(
           const int64_t* larger64 = reinterpret_cast<const int64_t*>(larger->hist_in_leaf) + bin_start;
           int32_t* buf32 = reinterpret_cast<int32_t*>(num_bit_change_buffer) +
               static_cast<size_t>(p) * pair_stride + bin_start;
+          if (f == 0 && bin_start == 1u && lane == 0u) {
+            *(buf32 - 1) = 0;
+          }
 #pragma unroll
           for (int k = 0; k < 8; ++k) {
             const uint32_t bin = static_cast<uint32_t>(k * 32) + lane;
@@ -2726,7 +2742,8 @@ void CUDAHistogramConstructor::LaunchConstructHistogramDenseDeterministic(
 }
 
 bool CUDAHistogramConstructor::DetDenseBatchedEligible(const int num_pairs) const {
-  if (use_quantized_grad_ || det_dense_dy_ <= 0 || hist_fp32_ || use_compact_view_) {
+  if (use_quantized_grad_ || det_dense_dy_ <= 0 || hist_fp32_ || use_compact_view_ ||
+      cuda_row_data_ == nullptr || cuda_row_data_->is_sparse()) {
     return false;
   }
   if (!det_batched_allowed_) {
@@ -2944,7 +2961,7 @@ bool CUDAHistogramConstructor::CountBatchedEligible() const {
   // needs one row per pair and the launcher chunks the level by the rows the slab holds
   // (the compact view too: the per-leaf deterministic arm serves it, the batched one leaves it to the float atomics)
   return count_codes_ != nullptr && !use_quantized_grad_ && det_dense_dy_ > 0 && !hist_fp32_ &&
-         det_batched_allowed_;
+         det_batched_allowed_ && cuda_row_data_ != nullptr && !cuda_row_data_->is_sparse();
 }
 
 template <typename BIN_TYPE>
@@ -3066,8 +3083,8 @@ int CUDAHistogramConstructor::LaunchConvertFixedHistBatched(
 }
 
 void CUDAHistogramConstructor::InitNonquantFixed() {
-  nq_fixed_smem_bytes_ = 0;
-  nq_fixed_smem_set_.clear();
+  nq_max_partition_bins_ = 0;
+  nq_smem_set_.clear();
   nq_fixed_supported_ = true;
   // whether the fixed-point table fits: read by nonquant_deterministic and by nonquant_hist_cost's choice
   // (DecideNonquantHistograms, which runs after this)
@@ -3108,26 +3125,33 @@ void CUDAHistogramConstructor::InitNonquantFixed() {
   }
 }
 
-size_t CUDAHistogramConstructor::NqFixedSmem(const void* kernel) {
-  if (!nq_fixed_launch_) {
-    return 0;
-  }
-  if (nq_fixed_smem_bytes_ == 0) {
-    // the widest partition's items (gradient + hessian per bin) x 8 bytes; the compact view's partitions are
-    // subsets of the source partitions
+size_t CUDAHistogramConstructor::NqBatchedSmem(const void* kernel, const size_t elem_bytes) {
+  if (nq_max_partition_bins_ == 0) {
+    // the widest partition's bins; the compact view's partitions are subsets of the source partitions
     const std::vector<uint32_t>& offsets = cuda_row_data_->host_partition_hist_offsets();
     uint32_t max_bins = 1;
     for (size_t p = 1; p < offsets.size(); ++p) {
       max_bins = std::max(max_bins, offsets[p] - offsets[p - 1]);
     }
-    nq_fixed_smem_bytes_ = static_cast<size_t>(max_bins) * 2 * sizeof(nq_fixed_t);
+    nq_max_partition_bins_ = max_bins;
   }
-  if (std::find(nq_fixed_smem_set_.begin(), nq_fixed_smem_set_.end(), kernel) == nq_fixed_smem_set_.end()) {
-    CUDASUCCESS_OR_FATAL(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                              static_cast<int>(nq_fixed_smem_bytes_)));
-    nq_fixed_smem_set_.push_back(kernel);
+  const size_t smem_bytes =
+      ((static_cast<size_t>(nq_max_partition_bins_) * 2 * elem_bytes) + 15) & ~static_cast<size_t>(15);
+  if (smem_bytes > 48 * 1024) {
+    bool already_set = false;
+    for (const auto& entry : nq_smem_set_) {
+      if (entry.first == kernel && entry.second >= smem_bytes) {
+        already_set = true;
+        break;
+      }
+    }
+    if (!already_set) {
+      CUDASUCCESS_OR_FATAL(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                                static_cast<int>(smem_bytes)));
+      nq_smem_set_.emplace_back(kernel, smem_bytes);
+    }
   }
-  return nq_fixed_smem_bytes_;
+  return smem_bytes;
 }
 
 size_t CUDAHistogramConstructor::QuantDenseDynSmem(const void* kernel) {
@@ -3229,11 +3253,13 @@ __global__ void ApplyFusedRootHistogramKernel(
     return;
   }
   const CUDALeafSplitsStruct* smaller_struct = desc->smaller_struct;
-  const data_size_t num_data_smaller = smaller_struct->num_data_in_leaf;
+  const data_size_t num_data_smaller = desc->num_data_in_smaller_leaf > 0 ?
+    desc->num_data_in_smaller_leaf : smaller_struct->num_data_in_leaf;
   const double sum_hessians_smaller = smaller_struct->sum_of_hessians;
   const CUDALeafSplitsStruct* larger_struct = desc->larger_struct;
   const bool has_larger = larger_struct->leaf_index >= 0;
-  const data_size_t num_data_larger = has_larger ? larger_struct->num_data_in_leaf : 0;
+  const data_size_t num_data_larger = has_larger ?
+    (desc->num_data_in_larger_leaf > 0 ? desc->num_data_in_larger_leaf : larger_struct->num_data_in_leaf) : 0;
   const double sum_hessians_larger = has_larger ? larger_struct->sum_of_hessians : 0.0;
   if ((num_data_smaller <= min_data_in_leaf || sum_hessians_smaller <= min_sum_hessian_in_leaf) &&
       (num_data_larger <= min_data_in_leaf || sum_hessians_larger <= min_sum_hessian_in_leaf)) {
@@ -3420,7 +3446,8 @@ void CUDAHistogramConstructor::DeviceLevelConstructShape(CUDADeviceLevelConstruc
   if (whole_rows && code5_valid_ && plan.pair_code5 && plan.pair_code5_words &&
       Code5RowWords(compact_row_bytes_, code5_bits_) == code5_row_words_) {
     const PairJointCode5WordShape word_shape = PairJointCode5WordShapeFor(
-      code5_row_words_, launch_code5_word_smem_bytes, bins, code5_flat, code5_tall, code5_epilogue_mode, code5_bits_);
+      code5_row_words_, launch_code5_word_smem_bytes, bins, code5_flat, code5_tall, code5_epilogue_mode, code5_bits_,
+      /*all_rows=*/false, /*device_level=*/true);
     code5_word_rows = word_shape.rows;
     if (code5_word_rows > 0) {
       pair_y = code5_word_rows;
@@ -3440,8 +3467,8 @@ void CUDAHistogramConstructor::DeviceLevelConstructShape(CUDADeviceLevelConstruc
   if (code5_word_rows == 0) {
     shape->block_x = whole_rows ? compact_row_bytes_ : (cc + 1) / 2;
     shape->smem_bytes = static_cast<int>(launch_pair_smem_bytes);
-    const PairJointKernelFn code5_kernel = capped_y > 0 ? PairJointCapped().gather_code5 :
-      PairJointBatchedKernel(false, true);
+    const PairJointKernelFn code5_kernel = capped_y > 0 ? PairJointCappedDL().gather_code5 :
+      PairJointBatchedKernel(false, true, true);
     const bool code5 = whole_rows && code5_valid_ && plan.pair_code5 && code5_bits_ == 5 &&
       Code5RowWords(compact_row_bytes_) == code5_row_words_ &&
       shape->block_x * pair_y <= PairJointCode5MaxThreads(code5_kernel);
@@ -3532,13 +3559,10 @@ void CUDAHistogramConstructor::LaunchDeviceLevelPairJoint(const CUDAHybridPairDe
 }
 
 int CUDAHistogramConstructor::DeviceLevelConstructTargetBlocks() {
-  static const int target = []() {
-    int device = 0;
-    CUDASUCCESS_OR_FATAL(cudaGetDevice(&device));
-    const int num_sms = FalcataDeviceSMCount(device, kSMSiteLevelTargetBlocks);
-    return std::max(1, num_sms) * 4;
-  }();
-  return target;
+  int device = 0;
+  CUDASUCCESS_OR_FATAL(cudaGetDevice(&device));
+  const int num_sms = FalcataDeviceSMCount(device, kSMSiteLevelTargetBlocks);
+  return std::max(1, num_sms) * 4;
 }
 
 void CUDAHistogramConstructor::LaunchFixSubtractDiscretizedMaskedKernel(

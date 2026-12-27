@@ -13,6 +13,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <limits>
 #include <vector>
 
 namespace Falcata {
@@ -132,6 +133,79 @@ class DataPartition {
     CHECK(leaf_count_[leaf] == 0 || leaf_count_[right_leaf] == 0);
     leaf_count_[leaf] += leaf_count_[right_leaf];
     leaf_count_[right_leaf] = 0;
+  }
+
+  /*! \brief Record a symmetric split of an already-empty leaf without scanning data. */
+  void SplitEmpty(int leaf, int right_leaf) {
+    leaf_begin_[right_leaf] = leaf_begin_[leaf];
+    leaf_count_[right_leaf] = 0;
+  }
+
+  /*! \brief Partition a leaf's indices in-place using a precomputed per-position mask (1=left, 0=right). */
+  void SplitByMask(int leaf, int right_leaf, const uint8_t* go_left_mask) {
+    const data_size_t begin = leaf_begin_[leaf];
+    const data_size_t cnt = leaf_count_[leaf];
+    data_size_t* base = indices_.data() + begin;
+    std::vector<data_size_t> tmp_right;
+    tmp_right.reserve(static_cast<size_t>(cnt));
+    data_size_t left_cnt = 0;
+    for (data_size_t i = 0; i < cnt; ++i) {
+      if (go_left_mask[i] != 0u) {
+        base[left_cnt++] = base[i];
+      } else {
+        tmp_right.push_back(base[i]);
+      }
+    }
+    if (!tmp_right.empty()) {
+      std::copy(tmp_right.begin(), tmp_right.end(), base + left_cnt);
+    }
+    leaf_count_[leaf] = left_cnt;
+    leaf_begin_[right_leaf] = begin + left_cnt;
+    leaf_count_[right_leaf] = cnt - left_cnt;
+  }
+
+  /*!
+  * \brief Merge leaf partitions after bottom-up post-pruning in O(num_leaves) with zero index copies.
+  *        Relies on the invariant that every split partitions [begin, begin + count) in place, so all
+  *        original leaves of any collapsed subtree occupy one contiguous slice of indices_.
+  */
+  void MergeLeaves(int orig_num_leaves, int new_num_leaves, const std::vector<int>& old_to_new_leaf) {
+    CHECK_EQ(static_cast<int>(old_to_new_leaf.size()), orig_num_leaves);
+    CHECK_GT(new_num_leaves, 0);
+    CHECK_LE(new_num_leaves, orig_num_leaves);
+    std::vector<data_size_t> new_begin(static_cast<size_t>(new_num_leaves), std::numeric_limits<data_size_t>::max());
+    std::vector<data_size_t> new_end(static_cast<size_t>(new_num_leaves), 0);
+    std::vector<data_size_t> new_count(static_cast<size_t>(new_num_leaves), 0);
+    for (int old_l = 0; old_l < orig_num_leaves; ++old_l) {
+      const int nl = old_to_new_leaf[old_l];
+      CHECK_GE(nl, 0);
+      CHECK_LT(nl, new_num_leaves);
+      const data_size_t cnt = leaf_count_[old_l];
+      if (cnt > 0) {
+        const data_size_t b = leaf_begin_[old_l];
+        if (b < new_begin[nl]) {
+          new_begin[nl] = b;
+        }
+        if (b + cnt > new_end[nl]) {
+          new_end[nl] = b + cnt;
+        }
+        new_count[nl] += cnt;
+      }
+    }
+    for (int nl = 0; nl < new_num_leaves; ++nl) {
+      if (new_count[nl] > 0) {
+        CHECK_EQ(new_end[nl] - new_begin[nl], new_count[nl]);
+        leaf_begin_[nl] = new_begin[nl];
+        leaf_count_[nl] = new_count[nl];
+      } else {
+        leaf_begin_[nl] = 0;
+        leaf_count_[nl] = 0;
+      }
+    }
+    for (int l = new_num_leaves; l < orig_num_leaves; ++l) {
+      leaf_begin_[l] = 0;
+      leaf_count_[l] = 0;
+    }
   }
 
   /*!

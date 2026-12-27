@@ -190,11 +190,11 @@ struct FalcataPlan {
   // GPU binning: the chunk upload runs on its own stream, overlapping the bin kernel
   bool construct_h2d_overlap = true;  // key: construct_h2d_overlap
   // page-locking of the Dataset's host bin storage on CUDA (key pin_bins):
-  //  - auto: only where CUDAColumnData copies it per column, i.e. when
-  //    num_groups x num_data <= kCUDAPerColumnMaxBytes. Above that bound only
-  //    the column-major store upload of the first train() reads the bins
-  //    (slower from pageable memory), while page-locking thousands of group
-  //    buffers costs seconds of construct time;
+  //  - auto: page-locks only when num_groups < 4 and
+  //    num_groups x num_data <= kCUDAPerColumnMaxBytes. For num_groups >= 4,
+  //    CUDAColumnData::TryInitDenseColumnBatches batches dense columns (<= 64 MiB
+  //    each, pinned staging ring from 32 MiB up), avoiding dozens-to-thousands
+  //    of per-group cudaHostAlloc calls during Dataset::Construct;
   //  - always: at every size (the behaviour before the key);
   //  - never: pageable at every size (per-column copies from pageable memory;
   //    reaches the pageable path at test scale).
@@ -964,9 +964,10 @@ struct FalcataPlan {
   // or intermediate device syncs), using a grid-stride shared-memory histogram kernel. Same integer counts and scale:
   // bit-identical.
   bool robust_scale_async = true;   // key: robust_scale_async
-  // unbagged scalar single-GPU quantized trees: fuse the root-leaf per-chunk int64 gradient/hessian sums (and plane
-  // scale snapshot) into DiscretizeGradientsKernel (same 1024-row chunks and exact int64 * score_t expressions),
-  // skipping CUDAInitValuesChunkWarpKernel and PDL-chaining straight into CUDAInitValuesKernel4. Bit-identical.
+  // unbagged scalar quantized trees (single-GPU and data-parallel NCCL): fuse the root-leaf per-chunk int64
+  // gradient/hessian sums (and plane scale snapshot) into DiscretizeGradientsKernel (same 1024-row chunks and exact
+  // int64 * score_t expressions), skipping CUDAInitValuesChunkWarpKernel (single-GPU PDL-chains straight into
+  // CUDAInitValuesKernel4; NCCL feeds ReduceGradKernel -> grouped AllReduce -> CUDAInitSetValuesKernel). Bit-identical.
   bool discretize_root_sums = true;  // key: discretize_root_sums
   // quantized CUDA objectives (L2, L1, Huber, Quantile, BinaryLogloss, MulticlassSoftmax, MulticlassOVA): compute the
   // 1024-row block min/max partials inside GetGradientsKernel (same warp/cross-warp reduction tree as
@@ -1059,13 +1060,13 @@ struct FalcataPlan {
   // (<reason>) route=<route>`, see Falcata/cuda/cuda_device_tree_reason.hpp); device_tree:off restores the prefix
   // everywhere. A changing sampled layout can disable graph caching, but never the device controller itself. The same
   // selector, kernels and order: bit-identical.
-  // Non-quantized training (FULL_DEVICE_PLAN P3): depth-limited trees with max_depth <= 11 and num_leaves <= 2047 (the
-  // bound the removed non-quantized graph loop served; single GPU, scalar leaves, no categorical features, no
-  // per-node masks) take the complete device tree too: its levels construct in 64-bit fixed point
-  // (nonquant_deterministic) and run the non-quantized fix / subtract and level find on the device's live pairs, the
-  // graph loop's kernels and models (bit-identical to it). Every other non-quantized shape keeps the one-sync host
-  // flow, whose double-slot deterministic construct equals the fixed-point one only empirically; device_tree:off
-  // restores that flow for every non-quantized tree (graph_loop:off's flow, removed with its key).
+  // Non-quantized training (FULL_DEVICE_PLAN P3 + cap lift): depth-limited trees at any depth (max_depth >= 1 with
+  // 2^max_depth <= num_leaves + 1; single GPU, scalar leaves, including categoricals, L1/path_smooth, and device
+  // per-node masks) take the complete device tree too, using global bitonic select past depth 12 and pair chunking
+  // under tight VRAM. Its levels
+  // construct with float atomics (default) or 64-bit fixed point (nonquant_deterministic) and run the non-quantized
+  // fix / subtract and level find on the device's live pairs. Budget-limited non-quantized shapes keep the selective
+  // one-sync host flow; device_tree:off restores the one-sync host flow for every non-quantized tree.
   // Selective trees (FULL_DEVICE_PLAN P7; quantized, a binding leaf budget 2^max_depth > num_leaves + 1 or unlimited
   // depth, single GPU, no categorical features, per-node masks or vector leaves): the device levels run every level
   // where applied splits + valid leaves <= num_leaves - 1 (there the host's greedy simulation provably selects every
@@ -1211,8 +1212,15 @@ struct FalcataPlan {
    * multiclass training reuses the same histogram slab for each class, so the footprint is per leaf.
    * The thresholds are measured: docs/performance.md section 10v.
    */
-  static double NonquantOrderedCost(double rho, int64_t total_bins, bool fp32_layout) {
-    if (!fp32_layout) {
+  /*! \brief Whether a compute capability uses the sm_80+ fp32 histogram cost penalty. On pre-Ampere GPUs
+   *  (cc_major < 8, e.g. Turing T4 sm_75), shared-memory float atomicAdd is slower than 64-bit integer shared atomics
+   *  even at full occupancy, so fp32 training uses the unpenalized fp64 threshold (measured 1.20x-1.49x faster across
+   *  narrow, wide, and deep 255-bin shapes on T4). */
+  static constexpr bool NonquantOrderedUseFp32CostModel(bool fp32_layout, int cc_major = 8) {
+    return fp32_layout && !(cc_major > 0 && cc_major < 8);
+  }
+  static double NonquantOrderedCost(double rho, int64_t total_bins, bool fp32_layout, int cc_major = 8) {
+    if (!NonquantOrderedUseFp32CostModel(fp32_layout, cc_major)) {
       return rho;
     }
     // Use a shared-memory-sized reference footprint. The construct partitions wide leaf tables,
@@ -1237,8 +1245,8 @@ struct FalcataPlan {
     return static_cast<double>(num_leaves) * (static_cast<double>(total_bins) / num_features) /
            (static_cast<double>(num_data) * levels);
   }
-  static constexpr double NonquantOrderedMaxCost(bool fp32_layout) {
-    return fp32_layout ? 0.025 : 0.08;
+  static constexpr double NonquantOrderedMaxCost(bool fp32_layout, int cc_major = 8) {
+    return NonquantOrderedUseFp32CostModel(fp32_layout, cc_major) ? 0.025 : 0.08;
   }
 
   /*! \brief The process-global plan (mutable form, for the resolve points). */
@@ -1353,6 +1361,12 @@ struct FalcataDebugOptions {
 };
 
 FALCATA_EXPORT const FalcataDebugOptions& FalcataDebug();
+
+/*!
+ * \brief For the engine's tests: read FALCATA_DEBUG and FALCATA_VERIFY again, which are otherwise read once per
+ * process. Only between two uses of the library: nothing may be training or predicting in any thread.
+ */
+FALCATA_EXPORT void FalcataReloadSwitchesForTesting();
 
 }  // namespace Falcata
 

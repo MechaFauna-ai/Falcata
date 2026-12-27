@@ -345,103 +345,120 @@ FalcataPlan FalcataPlan::FromConfig(const Config& config, bool* overridden_out) 
   return plan;
 }
 
-bool FalcataVerifyEnabled() {
-  static const bool enabled = []() {
-    const char* env = std::getenv("FALCATA_VERIFY");
-    return env != nullptr && std::string(env) == std::string("1");
-  }();
+namespace {
+
+bool VerifyFromEnv() {
+  const char* env = std::getenv("FALCATA_VERIFY");
+  return env != nullptr && std::string(env) == std::string("1");
+}
+
+FalcataDebugOptions DebugFromEnv() {
+  FalcataDebugOptions o;
+  const char* env = std::getenv("FALCATA_DEBUG");
+  if (env == nullptr) return o;
+  for (const std::string& raw : Common::Split(env, ',')) {
+    const std::string token = Common::Trim(raw);
+    if (token == std::string("diag")) {
+      o.diag = true;
+    } else if (token == std::string("debug")) {
+      o.debug = true;
+    } else if (token == std::string("dump")) {
+      o.dump = true;
+    } else if (token == std::string("bynode")) {
+      o.bynode = true;
+    } else if (token == std::string("r3shadow") || token == std::string("r3shadow=both")) {
+      o.r3shadow = o.r3seq = true;
+      o.r3par = token != std::string("r3shadow");
+    } else if (token == std::string("r3shadow=par")) {
+      o.r3shadow = o.r3par = true;
+    } else if (token == std::string("r3fault")) {
+      o.r3fault = true;
+    } else if (token == std::string("r3rebuild")) {
+      o.r3rebuild = true;
+    } else if (token.rfind("vramfree=", 0) == 0) {
+      o.vramfree_mib = std::min<int64_t>(std::max<int64_t>(0, std::atoll(token.c_str() + 9)), int64_t{1} << 40);
+    } else if (token.rfind("smcount=", 0) == 0) {
+      // an integer, clamped to [1, 65536] (with a warning); anything else is refused loudly and leaves the hook off
+      const char* v = token.c_str() + 8;
+      char* end = nullptr;
+      errno = 0;
+      const long n = std::strtol(v, &end, 10);  // NOLINT(runtime/int)
+      if (end == v || *end != '\0' || errno == ERANGE) {
+        Log::Warning("FALCATA_DEBUG: smcount=\"%s\" is not an integer; the token is ignored", v);
+      } else {
+        o.smcount = static_cast<int>(std::min<long>(std::max<long>(1, n), 65536));  // NOLINT(runtime/int)
+        if (o.smcount != n) {
+          Log::Warning("FALCATA_DEBUG: smcount=%ld clamped to %d", n, o.smcount);
+        }
+      }
+    } else if (token.rfind("smsites=", 0) == 0) {
+      // a bit mask of FalcataSMSite (decimal, 0x hex or 0 octal); garbage is refused loudly, 0 is warned about
+      const char* v = token.c_str() + 8;
+      char* end = nullptr;
+      errno = 0;
+      const unsigned long m = std::strtoul(v, &end, 0);  // NOLINT(runtime/int)
+      if (end == v || *end != '\0' || errno == ERANGE || *v == '-') {
+        Log::Warning("FALCATA_DEBUG: smsites=\"%s\" is not a bit mask; the token is ignored", v);
+      } else {
+        o.smsites = static_cast<unsigned>(m);
+        if (o.smsites == 0u) {
+          Log::Warning("FALCATA_DEBUG: smsites=0 applies smcount to no site");
+        }
+      }
+    } else if (token.rfind("predict_kernel=", 0) == 0) {
+      o.predict_kernel = token.substr(15);
+    } else if (token.rfind("predict_ilp=", 0) == 0) {
+      o.predict_ilp = std::atoi(token.c_str() + 12);
+    } else if (token.rfind("predict_tile_trees=", 0) == 0) {
+      o.predict_tile_trees = std::atoi(token.c_str() + 19);
+    } else if (token.rfind("predict_tile_rows=", 0) == 0) {
+      o.predict_tile_rows = std::atoi(token.c_str() + 18);
+    } else if (token.rfind("predict_wave_groups=", 0) == 0) {
+      o.predict_wave_groups = std::atoi(token.c_str() + 20);
+    } else if (token.rfind("predict_spans=", 0) == 0) {
+      o.predict_spans = std::atoi(token.c_str() + 14);
+    } else if (token.rfind("predict_target_blocks=", 0) == 0) {
+      o.predict_target_blocks = std::atoi(token.c_str() + 22);
+    } else if (token.rfind("predict_stage=", 0) == 0) {
+      o.predict_stage = std::atoi(token.c_str() + 14) != 0 ? 1 : 0;
+    } else if (token.rfind("predict_task_groups=", 0) == 0) {
+      o.predict_task_groups = std::atoi(token.c_str() + 20);
+    } else if (token.rfind("predict_out_chunk=", 0) == 0) {
+      o.predict_out_chunk = std::atoi(token.c_str() + 18);
+    } else if (token.rfind("predict_group_lanes=", 0) == 0) {
+      o.predict_group_lanes = std::atoi(token.c_str() + 20);
+    } else if (token.rfind("predict_threads=", 0) == 0) {
+      o.predict_threads = std::atoi(token.c_str() + 16);
+    } else if (token.rfind("predict_compact=", 0) == 0) {
+      o.predict_compact = std::atoi(token.c_str() + 16) != 0 ? 1 : 0;
+    } else if (token.rfind("predict_chunk_rows=", 0) == 0) {
+      o.predict_chunk_rows = std::max<int64_t>(0, std::atoll(token.c_str() + 19));
+    } else if (!token.empty()) {
+      Log::Warning("FALCATA_DEBUG: unknown token \"%s\" ignored", token.c_str());
+    }
+  }
+  return o;
+}
+
+bool& VerifySwitch() {
+  static bool enabled = VerifyFromEnv();
   return enabled;
 }
 
-const FalcataDebugOptions& FalcataDebug() {
-  static const FalcataDebugOptions opts = []() {
-    FalcataDebugOptions o;
-    const char* env = std::getenv("FALCATA_DEBUG");
-    if (env == nullptr) return o;
-    for (const std::string& raw : Common::Split(env, ',')) {
-      const std::string token = Common::Trim(raw);
-      if (token == std::string("diag")) {
-        o.diag = true;
-      } else if (token == std::string("debug")) {
-        o.debug = true;
-      } else if (token == std::string("dump")) {
-        o.dump = true;
-      } else if (token == std::string("bynode")) {
-        o.bynode = true;
-      } else if (token == std::string("r3shadow") || token == std::string("r3shadow=both")) {
-        o.r3shadow = o.r3seq = true;
-        o.r3par = token != std::string("r3shadow");
-      } else if (token == std::string("r3shadow=par")) {
-        o.r3shadow = o.r3par = true;
-      } else if (token == std::string("r3fault")) {
-        o.r3fault = true;
-      } else if (token == std::string("r3rebuild")) {
-        o.r3rebuild = true;
-      } else if (token.rfind("vramfree=", 0) == 0) {
-        o.vramfree_mib = std::min<int64_t>(std::max<int64_t>(0, std::atoll(token.c_str() + 9)), int64_t{1} << 40);
-      } else if (token.rfind("smcount=", 0) == 0) {
-        // an integer, clamped to [1, 65536] (with a warning); anything else is refused loudly and leaves the hook off
-        const char* v = token.c_str() + 8;
-        char* end = nullptr;
-        errno = 0;
-        const long n = std::strtol(v, &end, 10);  // NOLINT(runtime/int)
-        if (end == v || *end != '\0' || errno == ERANGE) {
-          Log::Warning("FALCATA_DEBUG: smcount=\"%s\" is not an integer; the token is ignored", v);
-        } else {
-          o.smcount = static_cast<int>(std::min<long>(std::max<long>(1, n), 65536));  // NOLINT(runtime/int)
-          if (o.smcount != n) {
-            Log::Warning("FALCATA_DEBUG: smcount=%ld clamped to %d", n, o.smcount);
-          }
-        }
-      } else if (token.rfind("smsites=", 0) == 0) {
-        // a bit mask of FalcataSMSite (decimal, 0x hex or 0 octal); garbage is refused loudly, 0 is warned about
-        const char* v = token.c_str() + 8;
-        char* end = nullptr;
-        errno = 0;
-        const unsigned long m = std::strtoul(v, &end, 0);  // NOLINT(runtime/int)
-        if (end == v || *end != '\0' || errno == ERANGE || *v == '-') {
-          Log::Warning("FALCATA_DEBUG: smsites=\"%s\" is not a bit mask; the token is ignored", v);
-        } else {
-          o.smsites = static_cast<unsigned>(m);
-          if (o.smsites == 0u) {
-            Log::Warning("FALCATA_DEBUG: smsites=0 applies smcount to no site");
-          }
-        }
-      } else if (token.rfind("predict_kernel=", 0) == 0) {
-        o.predict_kernel = token.substr(15);
-      } else if (token.rfind("predict_ilp=", 0) == 0) {
-        o.predict_ilp = std::atoi(token.c_str() + 12);
-      } else if (token.rfind("predict_tile_trees=", 0) == 0) {
-        o.predict_tile_trees = std::atoi(token.c_str() + 19);
-      } else if (token.rfind("predict_tile_rows=", 0) == 0) {
-        o.predict_tile_rows = std::atoi(token.c_str() + 18);
-      } else if (token.rfind("predict_wave_groups=", 0) == 0) {
-        o.predict_wave_groups = std::atoi(token.c_str() + 20);
-      } else if (token.rfind("predict_spans=", 0) == 0) {
-        o.predict_spans = std::atoi(token.c_str() + 14);
-      } else if (token.rfind("predict_target_blocks=", 0) == 0) {
-        o.predict_target_blocks = std::atoi(token.c_str() + 22);
-      } else if (token.rfind("predict_stage=", 0) == 0) {
-        o.predict_stage = std::atoi(token.c_str() + 14) != 0 ? 1 : 0;
-      } else if (token.rfind("predict_task_groups=", 0) == 0) {
-        o.predict_task_groups = std::atoi(token.c_str() + 20);
-      } else if (token.rfind("predict_out_chunk=", 0) == 0) {
-        o.predict_out_chunk = std::atoi(token.c_str() + 18);
-      } else if (token.rfind("predict_group_lanes=", 0) == 0) {
-        o.predict_group_lanes = std::atoi(token.c_str() + 20);
-      } else if (token.rfind("predict_threads=", 0) == 0) {
-        o.predict_threads = std::atoi(token.c_str() + 16);
-      } else if (token.rfind("predict_compact=", 0) == 0) {
-        o.predict_compact = std::atoi(token.c_str() + 16) != 0 ? 1 : 0;
-      } else if (token.rfind("predict_chunk_rows=", 0) == 0) {
-        o.predict_chunk_rows = std::max<int64_t>(0, std::atoll(token.c_str() + 19));
-      } else if (!token.empty()) {
-        Log::Warning("FALCATA_DEBUG: unknown token \"%s\" ignored", token.c_str());
-      }
-    }
-    return o;
-  }();
+FalcataDebugOptions& DebugSwitches() {
+  static FalcataDebugOptions opts = DebugFromEnv();
   return opts;
+}
+
+}  // namespace
+
+bool FalcataVerifyEnabled() { return VerifySwitch(); }
+
+const FalcataDebugOptions& FalcataDebug() { return DebugSwitches(); }
+
+void FalcataReloadSwitchesForTesting() {
+  VerifySwitch() = VerifyFromEnv();
+  DebugSwitches() = DebugFromEnv();
 }
 
 }  // namespace Falcata

@@ -8,15 +8,91 @@ import importlib as _importlib
 from pathlib import Path
 from typing import TYPE_CHECKING as _TYPE_CHECKING
 from typing import Any as _Any
+from typing import Dict as _Dict
 from typing import List as _List
+from typing import Optional as _Optional
 
 # .basic is intentionally loaded as early as possible, to dlopen() lib_falcata.{dll,dylib,so}
 # and its dependencies as early as possible
+from ._version import _resolve_version_info
 from .basic import Booster, Dataset, Sequence, get_pickle_format, predict_many, register_logger, set_pickle_format
 from .callback import EarlyStopException, early_stopping, log_evaluation, record_evaluation, reset_parameter
+from .cat_ctr import CatCTRPool
+from .catset_forest import CatSetForest
+from .causal import CausalForest, UpliftForest, auuc_score, qini_auc_score, uplift_at_k
+from .compressor import (
+    AddModel,
+    AutoCompressedModel,
+    BornAgainModel,
+    CompiledCModel,
+    CompiledFilGpuModel,
+    CompiledLlvmModel,
+    CompiledTensorModel,
+    CompressedModel,
+    CompressorStats,
+    EnsembleProfile,
+    LosslessEncodedModel,
+    QuickScorerModel,
+    available_compressors,
+    compress,
+    inspect_booster_structure,
+)
+from .conformal import (
+    ConformalClassifier,
+    ConformalRegressor,
+    conformal_classification_metrics,
+    conformal_group_coverage,
+    conformal_quantile,
+    conformal_regression_metrics,
+)
+from .diverse_ensemble import (
+    DiverseEnsemble,
+    ModelSpec,
+    SelectionResult,
+    default_diverse_specs,
+    imbalanced_diverse_specs,
+    select_ensemble_weights,
+)
+from .ebm import EBMClassifier, EBMRegressor
 from .engine import CVBooster, cv, train
+from .ensemble import (
+    Bags,
+    Ensemble,
+    GroupKFold,
+    LogUniform,
+    TimeSeriesSplit,
+    fit_caruana_greedy,
+    fit_multiclass_temperature_cv,
+    fit_non_negative_logistic,
+    fit_non_negative_ridge,
+    merge_boosters,
+    optimize_binary_threshold,
+)
+from .feature_pool import FeaturePool
+from .fpga import export_fpga
+from .ibug import IBUGRegressor
+from .imbalance import (
+    BalancedROS,
+    BalancedRUS,
+    Bootstrap,
+    FoldMask,
+    ImbalanceProfile,
+    Subsample,
+    build_row_mult,
+    compose_row_mult,
+    find_tomek_links,
+    find_tomek_links_cv,
+    imbalance_profile,
+    prior_odds_shift,
+    recalibrate_prior,
+)
 from .importers import from_catboost, from_xgboost
+from .isolation import IsolationForest
+from .libpath import _LIB_PATH
+from .neural_tabular import NeuralTabularModel
 from .oblique import ObliquePool
+from .rff_kernel import RFFKernelModel
+from .survival_forest import RandomSurvivalForest, concordance_index, integrated_brier_score
 
 try:
     from .plotting import create_tree_digraph, plot_importance, plot_metric, plot_split_value_histogram, plot_tree
@@ -87,24 +163,118 @@ def __dir__() -> _List[str]:
     return sorted(set(globals()) | _LAZY_SUBMODULES | set(_LAZY_ATTRS))
 
 
-_version_path = Path(__file__).resolve().parent / "VERSION.txt"
-if _version_path.is_file():
-    __version__ = _version_path.read_text(encoding="utf-8").strip()
+__version__, _VERSION_SOURCE, _VERSION_FILE = _resolve_version_info(Path(__file__).resolve().parent)
+
+
+def get_version_info() -> _Dict[str, _Optional[str]]:
+    """Return version and native-library provenance for the imported ``falcata`` package.
+
+    Returns
+    -------
+    info : dict of str to str or None
+        Dictionary with keys:
+
+        - ``"version"``: Package version string (same as ``falcata.__version__``),
+          or ``"unknown"`` if no authoritative ``VERSION.txt`` was found.
+        - ``"version_source"``: One of ``"packaged"`` (in-package ``VERSION.txt``),
+          ``"source_checkout"`` (repository-root ``VERSION.txt``), or ``"unknown"``.
+        - ``"version_file"``: Path to the ``VERSION.txt`` that supplied ``version``,
+          or ``None`` when ``version_source == "unknown"``.
+        - ``"library_path"``: Path to the loaded native ``lib_falcata`` shared library,
+          or ``None`` when running with ``FALCATA_BUILD_DOC=True``.
+    """
+    return {
+        "version": __version__,
+        "version_source": _VERSION_SOURCE,
+        "version_file": str(_VERSION_FILE) if _VERSION_FILE is not None else None,
+        "library_path": _LIB_PATH,
+    }
+
 
 __all__ = [
+    "get_version_info",
     "from_catboost",
     "from_xgboost",
+    "CatCTRPool",
+    "CatSetForest",
+    "CausalForest",
+    "UpliftForest",
+    "qini_auc_score",
+    "auuc_score",
+    "uplift_at_k",
+    "ConformalRegressor",
+    "ConformalClassifier",
+    "conformal_quantile",
+    "conformal_regression_metrics",
+    "conformal_classification_metrics",
+    "conformal_group_coverage",
+    "FeaturePool",
+    "EBMRegressor",
+    "EBMClassifier",
+    "IBUGRegressor",
+    "IsolationForest",
+    "NeuralTabularModel",
     "ObliquePool",
+    "RFFKernelModel",
+    "RandomSurvivalForest",
+    "concordance_index",
+    "integrated_brier_score",
     "get_pickle_format",
     "set_pickle_format",
     "Dataset",
     "Booster",
+    "AddModel",
+    "AutoCompressedModel",
+    "BornAgainModel",
+    "CompiledCModel",
+    "CompiledFilGpuModel",
+    "CompiledLlvmModel",
+    "CompiledTensorModel",
+    "CompressedModel",
+    "CompressorStats",
+    "EnsembleProfile",
+    "LosslessEncodedModel",
+    "QuickScorerModel",
+    "available_compressors",
+    "compress",
+    "export_fpga",
+    "inspect_booster_structure",
     "predict_many",
     "CVBooster",
     "Sequence",
     "register_logger",
     "train",
     "cv",
+    "Bags",
+    "LogUniform",
+    "GroupKFold",
+    "TimeSeriesSplit",
+    "Ensemble",
+    "merge_boosters",
+    "fit_non_negative_ridge",
+    "fit_non_negative_logistic",
+    "fit_caruana_greedy",
+    "fit_multiclass_temperature_cv",
+    "optimize_binary_threshold",
+    "ModelSpec",
+    "SelectionResult",
+    "DiverseEnsemble",
+    "default_diverse_specs",
+    "imbalanced_diverse_specs",
+    "select_ensemble_weights",
+    "Subsample",
+    "Bootstrap",
+    "FoldMask",
+    "BalancedRUS",
+    "BalancedROS",
+    "build_row_mult",
+    "imbalance_profile",
+    "ImbalanceProfile",
+    "compose_row_mult",
+    "find_tomek_links",
+    "find_tomek_links_cv",
+    "prior_odds_shift",
+    "recalibrate_prior",
     "FalcataModel",
     "LGBMModel",
     "FalcataRegressor",

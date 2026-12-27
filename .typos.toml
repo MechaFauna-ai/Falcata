@@ -9,6 +9,7 @@ extend-exclude = [
 [default]
 extend-ignore-re = [
   "\\b[0-9a-f]{8,40}\\b",
+  "0x[0-9a-fA-F]+\\.[0-9a-fA-F]+p[+-][0-9]+f?",
   "/Ot",
   "mis-[a-z]+",
   "posix-seh-rt",
@@ -18,6 +19,8 @@ extend-ignore-re = [
 
 [default.extend-words]
 MAPE = "MAPE"
+# false positive rate (ROC curve metric)
+fpr = "fpr"
 # threshold abbreviation (cat_thr, total_cat_thr, FALB array names, ROADMAP
 # debug dumps)
 thr = "thr"

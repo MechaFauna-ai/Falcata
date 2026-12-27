@@ -18,6 +18,7 @@ import importlib
 import inspect
 import io
 import json
+import math
 import operator
 import os
 import warnings
@@ -706,6 +707,74 @@ def _to_string(x: Union[int, float, str, List]) -> str:
         return str(x)
 
 
+_STRICT_PARAM_KEYS = frozenset({"strict_params", "strict_parameter_validation"})
+
+
+def _resolve_strict_flag(params: Optional[Dict[str, Any]], *, inherited_strict: bool = False) -> bool:
+    """Resolve effective strict_params bool honoring canonical > alias precedence and validating bool syntax."""
+    if not params:
+        return inherited_strict
+    raw_key: Optional[str] = None
+    raw_val: Any = None
+    if "strict_params" in params and params["strict_params"] is not None:
+        raw_key = "strict_params"
+        raw_val = params["strict_params"]
+    elif "strict_parameter_validation" in params and params["strict_parameter_validation"] is not None:
+        raw_key = "strict_parameter_validation"
+        raw_val = params["strict_parameter_validation"]
+    else:
+        return inherited_strict
+    if isinstance(raw_val, (bool, np.bool_)):
+        return bool(raw_val)
+    if isinstance(raw_val, str):
+        low = raw_val.strip().lower()
+        if low in ("true", "+"):
+            return True
+        if low in ("false", "-"):
+            return False
+    raise FalcataError(f'Parameter {raw_key} should be "true"/"+" or "false"/"-", got "{raw_val}"')
+
+
+def _validate_params_if_strict(
+    params: Optional[Dict[str, Any]],
+    *,
+    inherited_strict: bool = False,
+) -> bool:
+    """Invoke native C++ raw-key validation when ``strict_params=True`` (no-op otherwise).
+
+    Returns the resolved strict boolean so callers can remember it (e.g. on ``Booster``).
+    """
+    strict = _resolve_strict_flag(params, inherited_strict=inherited_strict)
+    if not strict or not params:
+        return strict
+    raw_keys: List[bytes] = []
+    raw_vals: List[bytes] = []
+    for key, val in params.items():
+        if not isinstance(key, str) or "\x00" in key:
+            raise FalcataError(f"Unknown parameter (strict_params=true): {key!r}")
+        raw_keys.append(key.encode("utf-8"))
+        if val is None:
+            raw_vals.append(b"")
+        elif callable(val):
+            raw_vals.append(b"none")
+        else:
+            val_str = str(val)
+            if "\x00" in val_str:
+                val_str = val_str.replace("\x00", "")
+            raw_vals.append(val_str.encode("utf-8"))
+    n = len(raw_keys)
+    keys_arr = (ctypes.c_char_p * n)(*raw_keys)
+    vals_arr = (ctypes.c_char_p * n)(*raw_vals)
+    _safe_call(_LIB.FLC_ValidateParameterKeys(ctypes.c_int32(n), keys_arr, vals_arr, ctypes.c_int32(1)))
+    return True
+
+
+def _strip_strict_keys(params: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    if not params:
+        return {}
+    return {k: v for k, v in params.items() if k not in _STRICT_PARAM_KEYS}
+
+
 def _param_dict_to_str(data: Optional[Dict[str, Any]]) -> str:
     """Convert Python dictionary to string, which is passed to C API."""
     if data is None or not data:
@@ -896,6 +965,18 @@ _C_API_PREDICT_NORMAL = 0
 _C_API_PREDICT_RAW_SCORE = 1
 _C_API_PREDICT_LEAF_INDEX = 2
 _C_API_PREDICT_CONTRIB = 3
+_C_API_PREDICT_INTERACTIONS = 4
+
+
+def _reshape_interactions(preds: Any, nrow: int, num_class: int, num_features: int) -> Any:
+    """Reshape flat SHAP interaction values into ``(nrow, F+1, F+1)`` or ``(nrow, K, F+1, F+1)``."""
+    stride = num_features + 1
+    shape = (nrow, stride, stride) if num_class == 1 else (nrow, num_class, stride, stride)
+    return preds.reshape(shape)
+
+
+_C_API_VIRTUAL_ENSEMBLE_MEMBERS = 0
+_C_API_VIRTUAL_ENSEMBLE_TOTAL_UNCERTAINTY = 1
 
 """Macro definition of sparse matrix type"""
 _C_API_MATRIX_TYPE_CSR = 0
@@ -912,13 +993,33 @@ _C_API_TREES_DF_FLAG_HAS_CATEGORICAL_SPLIT = 1 << 3
 _C_API_TREES_DF_FLAG_ALL_WEIGHTS_INT = 1 << 4
 _C_API_TREES_DF_FLAG_ALL_VALUES_INT = 1 << 5
 
+
+def _validate_int32_id_array(data: Any, name: str) -> None:
+    """Validate that a per-row integer identifier array is 1-D, integer-typed, and within int32 bounds."""
+    raw_arr = np.asarray(data)
+    if raw_arr.ndim != 1:
+        raise ValueError(f"{name} must be 1-D, got shape {raw_arr.shape}")
+    if not np.issubdtype(raw_arr.dtype, np.integer):
+        raise ValueError(f"{name} must have an integer dtype, got {raw_arr.dtype}")
+    if raw_arr.size > 0:
+        i32 = np.iinfo(np.int32)
+        if int(raw_arr.min()) < i32.min or int(raw_arr.max()) > i32.max:
+            raise ValueError(
+                f"{name} values must fit in int32 [{i32.min}, {i32.max}]; "
+                f"got [{int(raw_arr.min())}, {int(raw_arr.max())}]"
+            )
+
+
 """Data type of data field"""
 _FIELD_TYPE_MAPPER = {
     "label": _C_API_DTYPE_FLOAT32,
+    "label_upper_bound": _C_API_DTYPE_FLOAT32,
     "weight": _C_API_DTYPE_FLOAT32,
     "init_score": _C_API_DTYPE_FLOAT64,
     "group": _C_API_DTYPE_INT32,
     "position": _C_API_DTYPE_INT32,
+    "era": _C_API_DTYPE_INT32,
+    "constraint_group": _C_API_DTYPE_INT32,
 }
 
 """String name to int feature importance type mapper"""
@@ -1493,8 +1594,12 @@ def get_pickle_format() -> str:
     return _PICKLE_FORMAT
 
 
+_FALB_MAGIC = b"FALB"
+_FLCC_MAGIC = b"FLCC"
+
+
 def _is_falb(blob: bytes) -> bool:
-    return len(blob) >= 4 and blob[:4] == _FALB_MAGIC
+    return len(blob) >= 4 and blob[:4] in (_FALB_MAGIC, _FLCC_MAGIC)
 
 
 def _dump_pandas_categorical(
@@ -1509,7 +1614,28 @@ def _dump_pandas_categorical(
     return pandas_str
 
 
+def _flcc_payload_end(file: Any, size: int) -> Optional[int]:
+    # FLCC v1 (CompositeBoosting::SaveModelToBinary): 92-byte fixed header
+    # followed by objective_str, l2_weights (f64), l2_top_col_indices (i32),
+    # primary FALB, secondary FALB. Any pandas_categorical trailer follows.
+    if size < 92:
+        return None
+    file.seek(0)
+    flcc_hdr = file.read(92)
+    if len(flcc_hdr) != 92 or int.from_bytes(flcc_hdr[4:8], "little") != 1:
+        return None
+    obj_len = int.from_bytes(flcc_hdr[64:68], "little")
+    w_len = int.from_bytes(flcc_hdr[68:72], "little")
+    top_len = int.from_bytes(flcc_hdr[72:76], "little")
+    p_len = int.from_bytes(flcc_hdr[76:84], "little")
+    s_len = int.from_bytes(flcc_hdr[84:92], "little")
+    payload_end = 92 + obj_len + 8 * w_len + 4 * top_len + p_len + s_len
+    return payload_end if payload_end <= size else None
+
+
 def _falb_payload_end(file: Any, header: bytes, size: int) -> Optional[int]:
+    if len(header) >= 4 and header[:4] == _FLCC_MAGIC:
+        return _flcc_payload_end(file, size)
     # FALB v1 (FALB::kVersion in src/boosting/falb.h): 32-byte header
     # followed by 40-byte section entries.
     # Categories are appended after all stored section payloads.
@@ -1768,6 +1894,8 @@ class _InnerPredictor:
         pred_contrib: bool = False,
         data_has_header: bool = False,
         validate_features: bool = False,
+        *,
+        pred_interactions: bool = False,
     ) -> _FALCATA_PredictReturnType:
         """Predict logic.
 
@@ -1820,6 +1948,8 @@ class _InnerPredictor:
                     pandas_categorical=self.pandas_categorical,
                 )[0]
 
+        if pred_interactions and (pred_leaf or pred_contrib):
+            raise ValueError("pred_interactions cannot be combined with pred_leaf or pred_contrib")
         predict_type = _C_API_PREDICT_NORMAL
         if raw_score:
             predict_type = _C_API_PREDICT_RAW_SCORE
@@ -1827,6 +1957,8 @@ class _InnerPredictor:
             predict_type = _C_API_PREDICT_LEAF_INDEX
         if pred_contrib:
             predict_type = _C_API_PREDICT_CONTRIB
+        if pred_interactions:
+            predict_type = _C_API_PREDICT_INTERACTIONS
 
         # With pred_leaf the output size depends on the number of iterations. The C++ side resolves the range when it
         # predicts, so if another thread trains this Booster after the buffer was sized, a range resolved there
@@ -1922,6 +2054,10 @@ class _InnerPredictor:
             return np.empty((nrow, 0), dtype=np.int32)
         if pred_leaf:
             preds = preds.astype(np.int32)
+        if pred_interactions:
+            num_feat = ctypes.c_int(0)
+            _safe_call(_LIB.FLC_BoosterGetNumFeature(self._handle, ctypes.byref(num_feat)))
+            return _reshape_interactions(preds, nrow, self.num_class, num_feat.value)
         is_sparse = type(preds) is not np.ndarray and (isinstance(preds, list) or _is_scipy_spmatrix(preds))
         if not is_sparse and (nrow == 0 or preds.size != nrow or pred_leaf or pred_contrib):
             if nrow == 0:
@@ -2565,6 +2701,27 @@ class _InnerPredictor:
         )
         return out_cur_iter.value
 
+    @property
+    def has_cat_ctr_pool(self) -> bool:
+        """Return True if this predictor has an embedded CatBoost CTR pool."""
+        out_has = ctypes.c_int(0)
+        _safe_call(_LIB.FLC_BoosterHasCatCTRPool(self._handle, ctypes.byref(out_has), None, None))
+        return out_has.value != 0
+
+    @property
+    def has_feature_pool(self) -> bool:
+        """Return True if this predictor has an embedded FeaturePool."""
+        out_has = ctypes.c_int(0)
+        _safe_call(_LIB.FLC_BoosterHasFeaturePool(self._handle, ctypes.byref(out_has), None, None))
+        return out_has.value != 0
+
+    @property
+    def has_oblique_pool(self) -> bool:
+        """Return True if this predictor has an embedded oblique projection pool."""
+        out_has = ctypes.c_int(0)
+        _safe_call(_LIB.FLC_BoosterHasObliquePool(self._handle, ctypes.byref(out_has), None, None))
+        return out_has.value != 0
+
 
 class Dataset:
     """
@@ -2590,6 +2747,9 @@ class Dataset:
         params: Optional[Dict[str, Any]] = None,
         free_raw_data: bool = True,
         position: Optional[_FALCATA_PositionType] = None,
+        label_upper_bound: Optional[_FALCATA_LabelType] = None,
+        era: Optional[_FALCATA_PositionType] = None,
+        constraint_group: Optional[_FALCATA_PositionType] = None,
     ):
         """Initialize Dataset.
 
@@ -2631,6 +2791,16 @@ class Dataset:
             If True, raw data is freed after constructing inner Dataset.
         position : numpy 1-D array, pandas Series or None, optional (default=None)
             Position of items used in unbiased learning-to-rank task.
+        label_upper_bound : list, numpy 1-D array, pandas Series or None, optional (default=None)
+            Optional upper label bounds for right-, left-, or interval-censored ``survival_aft`` data.
+        era : list, numpy 1-D array, pandas Series or None, optional (default=None)
+            Optional 1-D integer era/time-period identifiers per row used for era-aware splitting
+            (``era_split_mode="mean" | "boltzmann" | "directional" | "directional_gain"``).
+            Unique integer IDs are remapped in sorted ascending order to dense ``0 .. num_eras - 1``.
+        constraint_group : list, numpy 1-D array, pandas Series or None, optional (default=None)
+            Optional 1-D integer sensitive/protected group identifiers per row used by
+            fairness-constrained boosting (``objective="fairgbm"``) and fairness disparity metrics.
+            Unique integer IDs are remapped in sorted ascending order to dense zero-based indices.
         """
         self._handle: Optional[_DatasetHandle] = None
         self.data = data
@@ -2639,6 +2809,12 @@ class Dataset:
         self.weight = weight
         self.group = group
         self.position = position
+        self.label_upper_bound = label_upper_bound
+        self._label_upper_bound_cleared = False
+        self.era = era
+        self._era_cleared = False
+        self.constraint_group = constraint_group
+        self._constraint_group_cleared = False
         self.init_score = init_score
         self.feature_name: _FALCATA_FeatureNameConfiguration = feature_name
         self.categorical_feature: _FALCATA_CategoricalFeatureConfiguration = categorical_feature
@@ -2847,9 +3023,12 @@ class Dataset:
                 "linear_tree",
                 "max_bin",
                 "max_bin_by_feature",
+                "max_cat_bins",
                 "min_data_in_bin",
                 "pre_partition",
                 "precise_float_parser",
+                "split_axis",
+                "tail_bin_fraction",
                 "two_round",
                 "use_missing",
                 "weight_column",
@@ -2943,6 +3122,9 @@ class Dataset:
         categorical_feature: _FALCATA_CategoricalFeatureConfiguration,
         params: Optional[Dict[str, Any]],
         position: Optional[_FALCATA_PositionType],
+        label_upper_bound: Optional[_FALCATA_LabelType] = None,
+        era: Optional[_FALCATA_PositionType] = None,
+        constraint_group: Optional[_FALCATA_PositionType] = None,
     ) -> "Dataset":
         if data is None:
             self._handle = None
@@ -3009,6 +3191,7 @@ class Dataset:
                         params.pop(cat_alias, None)
                 params["categorical_column"] = sorted(categorical_indices)
 
+        _validate_params_if_strict(params)
         params_str = _param_dict_to_str(params)
         self.params = params
         # process for reference dataset
@@ -3073,6 +3256,16 @@ class Dataset:
             self.set_group(group)
         if position is not None:
             self.set_position(position)
+        if label_upper_bound is not None:
+            self.set_label_upper_bound(label_upper_bound)
+        if era is not None:
+            self.set_era(era)
+        elif self._era_cleared:
+            self.set_field("era", None)
+        if constraint_group is not None:
+            self.set_constraint_group(constraint_group)
+        elif self._constraint_group_cleared:
+            self.set_field("constraint_group", None)
         if isinstance(predictor, _InnerPredictor):
             if self._predictor is None and init_score is not None:
                 _log_warning("The init_score will be overridden by the prediction of init_model.")
@@ -3575,6 +3768,9 @@ class Dataset:
                         weight=self.weight,
                         group=self.group,
                         position=self.position,
+                        label_upper_bound=self.label_upper_bound,
+                        era=self.era,
+                        constraint_group=self.constraint_group,
                         init_score=self.init_score,
                         predictor=self._predictor,
                         feature_name=self.feature_name,
@@ -3582,6 +3778,8 @@ class Dataset:
                         params=self.params,
                     )
                 else:
+                    # validate subset parameters before constructing reference dataset bins
+                    _validate_params_if_strict(self.params)
                     # construct subset
                     used_indices = _list_to_1d_numpy(
                         data=self.used_indices,
@@ -3611,6 +3809,18 @@ class Dataset:
                         self.set_group(self.group)
                     if self.position is not None:
                         self.set_position(self.position)
+                    if self.label_upper_bound is not None:
+                        self.set_label_upper_bound(self.label_upper_bound)
+                    elif self._label_upper_bound_cleared:
+                        self.set_field("label_upper_bound", None)
+                    if self.era is not None:
+                        self.set_era(self.era)
+                    elif self._era_cleared:
+                        self.set_field("era", None)
+                    if self.constraint_group is not None:
+                        self.set_constraint_group(self.constraint_group)
+                    elif self._constraint_group_cleared:
+                        self.set_field("constraint_group", None)
                     # Weights queued via set_weight() before construction were
                     # silently dropped on the subset path: group and position
                     # are re-applied here but weight never was (the fresh-
@@ -3643,6 +3853,9 @@ class Dataset:
                     categorical_feature=self.categorical_feature,
                     params=self.params,
                     position=self.position,
+                    label_upper_bound=self.label_upper_bound,
+                    era=self.era,
+                    constraint_group=self.constraint_group,
                 )
             if self.free_raw_data:
                 self.data = None
@@ -3658,6 +3871,9 @@ class Dataset:
         init_score: Optional[_FALCATA_InitScoreType] = None,
         params: Optional[Dict[str, Any]] = None,
         position: Optional[_FALCATA_PositionType] = None,
+        label_upper_bound: Optional[_FALCATA_LabelType] = None,
+        era: Optional[_FALCATA_PositionType] = None,
+        constraint_group: Optional[_FALCATA_PositionType] = None,
     ) -> "Dataset":
         """Create validation data align with current Dataset.
 
@@ -3682,6 +3898,12 @@ class Dataset:
             Other parameters for validation Dataset.
         position : numpy 1-D array, pandas Series or None, optional (default=None)
             Position of items used in unbiased learning-to-rank task.
+        label_upper_bound : list, numpy 1-D array, pandas Series or None, optional (default=None)
+            Optional upper label bounds for right-, left-, or interval-censored ``survival_aft`` data.
+        era : list, numpy 1-D array, pandas Series or None, optional (default=None)
+            Optional 1-D integer era identifiers per row.
+        constraint_group : list, numpy 1-D array, pandas Series or None, optional (default=None)
+            Optional 1-D integer fairness constraint group identifiers per row.
 
         Returns
         -------
@@ -3695,6 +3917,9 @@ class Dataset:
             weight=weight,
             group=group,
             position=position,
+            label_upper_bound=label_upper_bound,
+            era=era,
+            constraint_group=constraint_group,
             init_score=init_score,
             params=params,
             free_raw_data=self.free_raw_data,
@@ -3766,7 +3991,9 @@ class Dataset:
     def _update_params(self, params: Optional[Dict[str, Any]]) -> "Dataset":
         if not params:
             return self
-        params = deepcopy(params)
+        params = _strip_strict_keys(deepcopy(params))
+        if not params:
+            return self
 
         def update() -> None:
             if not self.params:
@@ -3858,7 +4085,10 @@ class Dataset:
                     "In multiclass classification init_score can also be a list of lists, numpy 2-D array or pandas DataFrame."
                 )
         else:
-            if field_name in {"group", "position"}:
+            if field_name in {"era", "constraint_group"}:
+                _validate_int32_id_array(data, field_name)
+                dtype = np.int32
+            elif field_name in {"group", "position"}:
                 dtype = np.int32
             else:
                 dtype = np.float32
@@ -4224,11 +4454,126 @@ class Dataset:
             Dataset with set position.
         """
         self.position = position
-        if self._handle is not None and position is not None:
-            position = _list_to_1d_numpy(data=position, dtype=np.int32, name="position")
-            self.set_field("position", position)
-            self.position = self.get_field("position")  # original values can be modified at cpp side
+        if self._handle is not None:
+            if position is not None:
+                position = _list_to_1d_numpy(data=position, dtype=np.int32, name="position")
+                self.set_field("position", position)
+                self.position = self.get_field("position")  # original values can be modified at cpp side
+            else:
+                self.set_field("position", None)
         return self
+
+    def set_label_upper_bound(
+        self,
+        label_upper_bound: Optional[_FALCATA_LabelType],
+    ) -> "Dataset":
+        """Set upper label bounds of Dataset (used for censored survival_aft)."""
+        self.label_upper_bound = label_upper_bound
+        self._label_upper_bound_cleared = label_upper_bound is None
+        if self._handle is not None:
+            if label_upper_bound is None:
+                self.set_field("label_upper_bound", None)
+            else:
+                arr = _list_to_1d_numpy(data=label_upper_bound, dtype=np.float32, name="label_upper_bound")
+                self.set_field("label_upper_bound", arr)
+                self.label_upper_bound = self.get_field("label_upper_bound")
+        return self
+
+    def get_label_upper_bound(self) -> Optional[np.ndarray]:
+        """Get upper label bounds of Dataset (used for censored survival_aft).
+
+        Returns
+        -------
+        label_upper_bound : numpy 1-D array or None
+            Upper label bounds of the Dataset, or None if unset.
+        """
+        if self._handle is not None:
+            self.label_upper_bound = self.get_field("label_upper_bound")
+        if self.label_upper_bound is None:
+            return None
+        return np.asarray(self.label_upper_bound, dtype=np.float32)
+
+    def set_era(
+        self,
+        era: Optional[_FALCATA_PositionType],
+    ) -> "Dataset":
+        """Set per-row integer era identifiers (used for era-aware tree splitting).
+
+        Inputs must be 1-D integer values within ``int32`` range (floats and out-of-range
+        64-bit integers raise ``ValueError`` rather than silently truncating or wrapping).
+        Unique IDs are remapped in sorted ascending order to dense ``0 .. num_eras - 1``
+        when the Dataset is constructed.
+        """
+        if era is not None:
+            raw_arr = np.asarray(era)
+            if raw_arr.ndim != 1:
+                raise ValueError(f"era must be 1-D, got shape {raw_arr.shape}")
+            if not np.issubdtype(raw_arr.dtype, np.integer):
+                raise ValueError(f"era must have an integer dtype, got {raw_arr.dtype}")
+            if raw_arr.size > 0:
+                i32 = np.iinfo(np.int32)
+                if int(raw_arr.min()) < i32.min or int(raw_arr.max()) > i32.max:
+                    raise ValueError(
+                        f"era values must fit in int32 [{i32.min}, {i32.max}]; "
+                        f"got [{int(raw_arr.min())}, {int(raw_arr.max())}]"
+                    )
+        self.era = era
+        self._era_cleared = era is None
+        if self._handle is not None:
+            if era is None:
+                self.set_field("era", None)
+            else:
+                arr = _list_to_1d_numpy(data=era, dtype=np.int32, name="era")
+                self.set_field("era", arr)
+                self.era = self.get_field("era")
+        return self
+
+    def get_era(self) -> Optional[np.ndarray]:
+        """Get era identifiers of Dataset, or None if unset.
+
+        Returns raw input before ``construct()`` and dense sorted ``0 .. num_eras - 1``
+        indices after ``construct()``.
+        """
+        if self._handle is not None:
+            self.era = self.get_field("era")
+        if self.era is None:
+            return None
+        return np.asarray(self.era, dtype=np.int32)
+
+    def set_constraint_group(
+        self,
+        constraint_group: Optional[_FALCATA_PositionType],
+    ) -> "Dataset":
+        """Set per-row integer fairness constraint group identifiers.
+
+        Inputs must be 1-D integer values within ``int32`` range. Unique group IDs are
+        remapped in sorted ascending order to dense zero-based indices on construction.
+        """
+        if constraint_group is not None:
+            _validate_int32_id_array(constraint_group, "constraint_group")
+        self.constraint_group = constraint_group
+        self._constraint_group_cleared = constraint_group is None
+        if self._handle is not None:
+            if constraint_group is None:
+                self.set_field("constraint_group", None)
+            else:
+                arr = _list_to_1d_numpy(data=constraint_group, dtype=np.int32, name="constraint_group")
+                self.set_field("constraint_group", arr)
+                self.constraint_group = self.get_field("constraint_group")
+        return self
+
+    def get_constraint_group(self) -> Optional[np.ndarray]:
+        """Get fairness constraint group identifiers of Dataset, or None if unset.
+
+        Returns raw input before ``construct()`` and dense sorted zero-based group
+        indices after ``construct()``.
+        """
+        if self._handle is not None:
+            self.constraint_group = self.get_field("constraint_group")
+        if self.constraint_group is None:
+            return None
+        _validate_int32_id_array(self.constraint_group, "constraint_group")
+        return np.asarray(self.constraint_group, dtype=np.int32)
 
     def get_feature_name(self) -> List[str]:
         """Get the names of columns (features) in the Dataset.
@@ -4596,9 +4941,6 @@ class Dataset:
 
 
 _CUDA_PREDICTOR_USABLE: Optional[bool] = None
-# the devices (gpu_device_id, -1 for the current one) a CUDA prediction has run on in this process: the first one on
-# a device loads the predictor's kernels there
-_CUDA_PREDICTOR_LOADED: Set[int] = set()
 
 # The cost model by which ``Booster.predict(device=None)`` chooses the predictor for a host numpy array of a
 # ``device_type="cuda"`` model (``_auto_predict_on_cuda``). The constants were measured on ONE machine -- an RTX 5090
@@ -4623,6 +4965,19 @@ _AUTO_CUDA_COST = {
     "max_buffer_bytes": 256 << 20,
     "max_free_fraction": 0.1,
 }
+
+_AUTO_CUDA_COST_KEYS = (
+    "cpu_s_per_split",
+    "cpu_s_per_value",
+    "gpu_load_s",
+    "gpu_pack_s_per_tree",
+    "gpu_call_s",
+    "gpu_copy_bytes_per_s",
+    "gpu_splits_per_s",
+    "margin",
+    "max_buffer_bytes",
+    "max_free_fraction",
+)
 
 
 def _cuda_predictor_usable() -> bool:
@@ -4880,6 +5235,7 @@ class Booster:
         self.__num_dataset = 0
         self._train_data_name = "training"
         self.__set_objective_to_none = False
+        self._strict_params = False
         self.best_iteration = -1
         self.best_score: _FALCATA_BoosterBestScoreType = {}
         params = {} if params is None else deepcopy(params)
@@ -4887,6 +5243,9 @@ class Booster:
             # Training task
             if not isinstance(train_set, Dataset):
                 raise TypeError(f"Training data should be Dataset instance, met {type(train_set).__name__}")
+            # Validate parameters BEFORE network init, dataset bin construction, or GPU allocation.
+            effective_params = {**(train_set.params or {}), **params} if train_set._handle is None else params
+            self._strict_params = _validate_params_if_strict(effective_params)
             params = _choose_param_value(
                 main_param_name="machines",
                 params=params,
@@ -4924,7 +5283,7 @@ class Booster:
             # construct booster object
             train_set.construct()
             # copy the parameters from train_set
-            params.update(train_set.get_params())
+            params.update(_strip_strict_keys(train_set.get_params()))
             params_str = _param_dict_to_str(params)
             _safe_call(
                 _LIB.FLC_BoosterCreate(
@@ -5127,14 +5486,11 @@ class Booster:
         this["_Booster__is_predicted_cur_iter"] = []
         this["_Booster__num_dataset"] = 0
         if handle is not None:
-            # FALB by default: same model, ~10x less to write and read. Opt out
-            # with set_pickle_format("text") or FALCATA_PICKLE_FORMAT=text when
-            # the pickle must be readable by stock LightGBM or older Falcata.
-            out_is_linear = ctypes.c_int(0)
-            _safe_call(_LIB.FLC_BoosterGetLinear(handle, ctypes.byref(out_is_linear)))
-            # FALB v1 cannot store linear trees, so they always take the text
-            # payload; unpickling accepts both.
-            if _PICKLE_FORMAT == "falb" and not out_is_linear.value:
+            # FALB/FLCC by default: same model, ~10x less to write and read (including linear trees
+            # via kFlagHasLinearTrees and CompositeBoosting via FLCC). Opt out with
+            # set_pickle_format("text") or FALCATA_PICKLE_FORMAT=text when the pickle must be
+            # readable by stock LightGBM or older Falcata.
+            if _PICKLE_FORMAT == "falb":
                 # stats and diagnostics are not optional here: the text format
                 # carries them, so leaving them out would make the choice of
                 # pickle format change results. Without them split_gain comes
@@ -5237,6 +5593,7 @@ class Booster:
     def _drop_datasets(self) -> None:
         self.__dict__.pop("train_set", None)
         self.__dict__.pop("valid_sets", None)
+        self.__dict__.pop("_feature_view_datasets", None)
         self.__num_dataset = 0
 
     def _free_buffer(self) -> "Booster":
@@ -5514,23 +5871,36 @@ class Booster:
         if self.num_trees() == 0:
             raise FalcataError("There are no trees in this Booster and thus nothing to parse")
 
-        if self._leaf_value_dim() > 1:
-            return self._trees_to_dataframe_from_dump()
-
+        leaf_dim = self._leaf_value_dim()
         num_iteration = self.best_iteration
         out_num_nodes = ctypes.c_int64(0)
         out_node_index_buf_len = ctypes.c_int64(0)
         out_cat_threshold_buf_len = ctypes.c_int64(0)
-        _safe_call(
-            _LIB.FLC_BoosterGetTreesToDataFrameSizes(
-                self._handle,
-                ctypes.c_int(0),
-                ctypes.c_int(num_iteration),
-                ctypes.byref(out_num_nodes),
-                ctypes.byref(out_node_index_buf_len),
-                ctypes.byref(out_cat_threshold_buf_len),
+        if leaf_dim > 1:
+            out_leaf_dim = ctypes.c_int32(0)
+            _safe_call(
+                _LIB.FLC_BoosterGetTreesToDataFrameVectorSizes(
+                    self._handle,
+                    ctypes.c_int(0),
+                    ctypes.c_int(num_iteration),
+                    ctypes.byref(out_num_nodes),
+                    ctypes.byref(out_node_index_buf_len),
+                    ctypes.byref(out_cat_threshold_buf_len),
+                    ctypes.byref(out_leaf_dim),
+                )
             )
-        )
+            leaf_dim = int(out_leaf_dim.value)
+        else:
+            _safe_call(
+                _LIB.FLC_BoosterGetTreesToDataFrameSizes(
+                    self._handle,
+                    ctypes.c_int(0),
+                    ctypes.c_int(num_iteration),
+                    ctypes.byref(out_num_nodes),
+                    ctypes.byref(out_node_index_buf_len),
+                    ctypes.byref(out_cat_threshold_buf_len),
+                )
+            )
         num_nodes = out_num_nodes.value
         node_index_buf_len = out_node_index_buf_len.value
         cat_threshold_buf_len = out_cat_threshold_buf_len.value
@@ -5563,39 +5933,73 @@ class Booster:
         missing_direction_code = np.empty(num_nodes, dtype=np.int8)
         missing_type_code = np.empty(num_nodes, dtype=np.int8)
         value = np.empty(num_nodes, dtype=np.float64)
+        vec_values: Optional[np.ndarray] = np.empty((num_nodes, leaf_dim), dtype=np.float64) if leaf_dim > 1 else None
         weight = np.empty(num_nodes, dtype=np.float64)
         count = np.empty(num_nodes, dtype=np.int64)
         flags = ctypes.c_uint32(0)
 
-        _safe_call(
-            _LIB.FLC_BoosterTreesToDataFrame(
-                self._handle,
-                ctypes.c_int(0),
-                ctypes.c_int(num_iteration),
-                ctypes.c_int64(num_nodes),
-                ctypes.c_int64(node_index_buf_len),
-                ctypes.c_int64(cat_threshold_buf_len),
-                tree_index.ctypes.data_as(ctypes.POINTER(ctypes.c_int64)),
-                node_depth.ctypes.data_as(ctypes.POINTER(ctypes.c_int64)),
-                node_index_offsets.ctypes.data_as(ctypes.POINTER(ctypes.c_int64)),
-                node_index_buf.ctypes.data_as(ctypes.c_char_p),
-                left_child_row.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
-                right_child_row.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
-                parent_row.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
-                split_feature_idx.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
-                split_gain.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
-                threshold.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
-                cat_offsets_ptr,
-                cat_buf_ptr,
-                decision_type_code.ctypes.data_as(ctypes.POINTER(ctypes.c_int8)),
-                missing_direction_code.ctypes.data_as(ctypes.POINTER(ctypes.c_int8)),
-                missing_type_code.ctypes.data_as(ctypes.POINTER(ctypes.c_int8)),
-                value.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
-                weight.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
-                count.ctypes.data_as(ctypes.POINTER(ctypes.c_int64)),
-                ctypes.byref(flags),
+        if vec_values is not None:
+            _safe_call(
+                _LIB.FLC_BoosterTreesToDataFrameVector(
+                    self._handle,
+                    ctypes.c_int(0),
+                    ctypes.c_int(num_iteration),
+                    ctypes.c_int64(num_nodes),
+                    ctypes.c_int64(node_index_buf_len),
+                    ctypes.c_int64(cat_threshold_buf_len),
+                    ctypes.c_int32(leaf_dim),
+                    tree_index.ctypes.data_as(ctypes.POINTER(ctypes.c_int64)),
+                    node_depth.ctypes.data_as(ctypes.POINTER(ctypes.c_int64)),
+                    node_index_offsets.ctypes.data_as(ctypes.POINTER(ctypes.c_int64)),
+                    node_index_buf.ctypes.data_as(ctypes.c_char_p),
+                    left_child_row.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+                    right_child_row.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+                    parent_row.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+                    split_feature_idx.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+                    split_gain.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+                    threshold.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+                    cat_offsets_ptr,
+                    cat_buf_ptr,
+                    decision_type_code.ctypes.data_as(ctypes.POINTER(ctypes.c_int8)),
+                    missing_direction_code.ctypes.data_as(ctypes.POINTER(ctypes.c_int8)),
+                    missing_type_code.ctypes.data_as(ctypes.POINTER(ctypes.c_int8)),
+                    value.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+                    vec_values.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+                    weight.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+                    count.ctypes.data_as(ctypes.POINTER(ctypes.c_int64)),
+                    ctypes.byref(flags),
+                )
             )
-        )
+        else:
+            _safe_call(
+                _LIB.FLC_BoosterTreesToDataFrame(
+                    self._handle,
+                    ctypes.c_int(0),
+                    ctypes.c_int(num_iteration),
+                    ctypes.c_int64(num_nodes),
+                    ctypes.c_int64(node_index_buf_len),
+                    ctypes.c_int64(cat_threshold_buf_len),
+                    tree_index.ctypes.data_as(ctypes.POINTER(ctypes.c_int64)),
+                    node_depth.ctypes.data_as(ctypes.POINTER(ctypes.c_int64)),
+                    node_index_offsets.ctypes.data_as(ctypes.POINTER(ctypes.c_int64)),
+                    node_index_buf.ctypes.data_as(ctypes.c_char_p),
+                    left_child_row.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+                    right_child_row.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+                    parent_row.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+                    split_feature_idx.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+                    split_gain.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+                    threshold.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+                    cat_offsets_ptr,
+                    cat_buf_ptr,
+                    decision_type_code.ctypes.data_as(ctypes.POINTER(ctypes.c_int8)),
+                    missing_direction_code.ctypes.data_as(ctypes.POINTER(ctypes.c_int8)),
+                    missing_type_code.ctypes.data_as(ctypes.POINTER(ctypes.c_int8)),
+                    value.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+                    weight.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+                    count.ctypes.data_as(ctypes.POINTER(ctypes.c_int64)),
+                    ctypes.byref(flags),
+                )
+            )
 
         flag_bits = flags.value
         has_split = bool(flag_bits & _C_API_TREES_DF_FLAG_HAS_SPLIT)
@@ -5618,7 +6022,16 @@ class Booster:
             except ImportError:
                 use_arrow_str = False
 
-        value_col: np.ndarray = value.astype(np.int64) if all_values_int else value
+        if vec_values is not None:
+            vec_lists = vec_values.tolist()
+            if not has_split:
+                value_col: Any = vec_lists
+            else:
+                val_list = value.tolist()
+                lc_list = left_child_row.tolist()
+                value_col = [vec_lists[i] if lc_list[i] < 0 else val_list[i] for i in range(num_nodes)]
+        else:
+            value_col = value.astype(np.int64) if all_values_int else value
 
         if not has_split:
             if use_arrow_str:
@@ -5866,6 +6279,9 @@ class Booster:
         self : Booster
             Booster with new parameters.
         """
+        self._strict_params = _validate_params_if_strict(
+            params, inherited_strict=getattr(self, "_strict_params", False)
+        )
         params_str = _param_dict_to_str(params)
         if params_str:
             _safe_call(
@@ -5878,6 +6294,115 @@ class Booster:
             # a reset can rebuild the metrics (objective, eval_at, ...), changing their number and names
             self.__need_reload_eval_info = True
         self.params.update(params)
+        return self
+
+    def set_row_mult(self, row_mult: Optional[np.ndarray]) -> "Booster":
+        """Set or clear a 1-byte-per-row ``uint8`` sample multiplicity vector on this Booster.
+
+        Parameters
+        ----------
+        row_mult : numpy 1-D array of uint8/int/bool, or None
+            Per-row integer multiplicities in ``[0, 255]`` matching the training dataset length:
+            ``0`` excludes the row, ``1`` includes it 1x, and ``2..255`` replicates its gradient
+            and hessian with zero data copying. Pass ``None`` to clear.
+
+        Returns
+        -------
+        self : Booster
+            Booster with updated row multiplicities.
+        """
+        if row_mult is None:
+            _safe_call(
+                _LIB.FLC_BoosterSetRowMult(
+                    self._handle,
+                    ctypes.POINTER(ctypes.c_uint8)(),
+                    ctypes.c_int32(0),
+                )
+            )
+            return self
+        arr = np.asarray(row_mult)
+        if arr.ndim != 1:
+            raise ValueError(f"row_mult must be a 1-D array, got shape {arr.shape}")
+        if arr.shape[0] > 0x7FFFFFFF:
+            raise ValueError(f"row_mult length ({arr.shape[0]}) exceeds int32 maximum")
+        if arr.dtype == np.bool_:
+            arr_u8 = np.ascontiguousarray(arr, dtype=np.uint8)
+        elif arr.dtype == np.uint8:
+            arr_u8 = np.ascontiguousarray(arr)
+        elif np.issubdtype(arr.dtype, np.integer):
+            if arr.size > 0 and (int(arr.min()) < 0 or int(arr.max()) > 255):
+                raise ValueError(f"row_mult entries must lie in [0, 255], got [{int(arr.min())}, {int(arr.max())}]")
+            arr_u8 = np.ascontiguousarray(arr, dtype=np.uint8)
+        else:
+            raise ValueError(f"row_mult must have integer or bool dtype, got {arr.dtype}")
+        _safe_call(
+            _LIB.FLC_BoosterSetRowMult(
+                self._handle,
+                arr_u8.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+                ctypes.c_int32(arr_u8.shape[0]),
+            )
+        )
+        return self
+
+    def set_feature_views(self, datasets: Optional[Iterable[Dataset]]) -> "Booster":
+        """Attach or clear aligned training Dataset views for per-tree rotating Ordered Target Statistics.
+
+        When ``M`` aligned training ``Dataset`` views are attached (for example, produced by
+        :meth:`CatCTRPool.fit_ordered_datasets`), boosting iteration ``t`` grows its tree on
+        ``datasets[t % M]`` while keeping accumulated training and validation scores intact
+        (no re-scoring of prior trees). Pass ``None`` or an empty iterable to clear.
+
+        Parameters
+        ----------
+        datasets : iterable of Dataset, or None
+            Sequence of bin-aligned training ``Dataset`` views (constructed with
+            ``reference=datasets[0]``). Pass ``None`` or ``[]`` to clear rotating views.
+
+        Returns
+        -------
+        self : Booster
+            Booster with updated rotating feature views.
+        """
+        if datasets is None:
+            _safe_call(
+                _LIB.FLC_BoosterSetFeatureViews(
+                    self._handle,
+                    ctypes.POINTER(ctypes.c_void_p)(),
+                    ctypes.c_int32(0),
+                )
+            )
+            self._feature_view_datasets: List[Dataset] = []
+            return self
+        views = list(datasets)
+        if not views:
+            _safe_call(
+                _LIB.FLC_BoosterSetFeatureViews(
+                    self._handle,
+                    ctypes.POINTER(ctypes.c_void_p)(),
+                    ctypes.c_int32(0),
+                )
+            )
+            self._feature_view_datasets = []
+            return self
+        handles = (ctypes.c_void_p * len(views))()
+        for i, ds in enumerate(views):
+            if not isinstance(ds, Dataset):
+                raise TypeError(
+                    f"Every element in feature_views must be a Dataset instance, got '{type(ds).__name__}' at index {i}."
+                )
+            ds_handle = ds.construct()._handle
+            if ds_handle is None:
+                raise FalcataError(f"feature_views[{i}] has a null Dataset handle.")
+            handles[i] = ds_handle
+        _safe_call(
+            _LIB.FLC_BoosterSetFeatureViews(
+                self._handle,
+                handles,
+                ctypes.c_int32(len(views)),
+            )
+        )
+        # Keep strong Python references so GC never frees Datasets while native C++ holds pointers.
+        self._feature_view_datasets = views
         return self
 
     def update(
@@ -5943,6 +6468,9 @@ class Booster:
             self._clear_fast_predict_cache()
             # The native reset checks alignment against the previous Dataset.
             # Keep its Python owner alive and commit bookkeeping only on success.
+            # C++ ResetTrainingData clears feature_view_datasets_ only when train_data changes.
+            if train_set is not self.train_set:
+                self._feature_view_datasets = []
             self.train_set = train_set
             self.__inner_predict_buffer[0] = None
             self.train_set_version = self.train_set.version
@@ -5960,6 +6488,9 @@ class Booster:
             self.__is_predicted_cur_iter = [False for _ in range(self.__num_dataset)]
             return produced_empty_tree.value == 1
         else:
+            if int(self.params.get("trees_per_gradient", 1)) > 1:
+                # before the objective is reset below, so that a refusal leaves the booster as it was
+                raise FalcataError("trees_per_gradient > 1 is not supported with a custom objective")
             if not self.__set_objective_to_none:
                 self.reset_parameter({"objective": "none"}).__set_objective_to_none = True
             grad, hess = fobj(self.__inner_predict(data_idx=0), self.train_set)
@@ -6607,6 +7138,288 @@ class Booster:
         finally:
             _LIB.FLC_FreeOwnedBuffer(out_buf)
 
+    def export_treelite_json(
+        self,
+        filename: Optional[Union[str, Path]] = None,
+        start_iteration: int = 0,
+        num_iteration: Optional[int] = None,
+        expand_pools: bool = True,
+        raw_score: bool = False,
+    ) -> str:
+        """Export the Booster to Treelite v4/v5 JSON (matching ``dump_as_json``).
+
+        When ``expand_pools=True``, splits on 1-way ``CatCTRPool`` features,
+        1-way ``FeaturePool`` frequency features (when missing/key-0 routes
+        identically to unseen categories), and 1-term affine ``ObliquePool``
+        projections are rewritten into native Treelite splits on raw features.
+        Vector-leaf models use Treelite ``leaf_vector_shape`` and array-valued
+        ``leaf_value`` nodes; multi-column pools and sparse oblique splits emit
+        complete ``falcata_preprocessing`` tables.
+
+        Parameters
+        ----------
+        filename : str, pathlib.Path, or None, optional (default=None)
+            If provided, write the UTF-8 JSON to this path in addition to returning it.
+        start_iteration : int, optional (default=0)
+            Start index of the iteration that should be exported.
+        num_iteration : int or None, optional (default=None)
+            Number of iterations to export. If None, uses ``best_iteration`` if set,
+            otherwise all iterations.
+        expand_pools : bool, optional (default=True)
+            Whether to eliminate eligible 1-way embedded pools into raw feature splits.
+        raw_score : bool, optional (default=False)
+            If True, emit ``identity`` postprocessor and un-averaged raw margins.
+
+        Returns
+        -------
+        json_str : str
+            Treelite v4/v5 JSON representation of the model.
+        """
+        if num_iteration is None:
+            num_iteration = self.best_iteration
+        out_len = ctypes.c_int64(0)
+        out_buf = ctypes.c_void_p()
+        _safe_call(
+            _LIB.FLC_BoosterExportTreeliteJsonOwned(
+                self._handle,
+                ctypes.c_int(start_iteration),
+                ctypes.c_int(num_iteration),
+                ctypes.c_int(1 if expand_pools else 0),
+                ctypes.c_int(1 if raw_score else 0),
+                ctypes.byref(out_len),
+                ctypes.byref(out_buf),
+            )
+        )
+        try:
+            text = ctypes.string_at(out_buf, out_len.value).decode("utf-8")
+        finally:
+            _LIB.FLC_FreeOwnedBuffer(out_buf)
+        if filename is not None:
+            Path(filename).write_text(text, encoding="utf-8")
+        return text
+
+    def to_treelite(
+        self,
+        start_iteration: int = 0,
+        num_iteration: Optional[int] = None,
+        expand_pools: bool = True,
+        raw_score: bool = False,
+    ) -> Any:
+        """Build a native ``treelite.Model`` object using the optional ``treelite`` package.
+
+        Requires ``treelite >= 4.0`` (optional dependency; not needed for Falcata runtime
+        or for :meth:`export_treelite_json`). Raises ``ValueError`` if the exported model
+        still requires external ``falcata_preprocessing`` (use :meth:`export_onnx` for
+        self-contained multi-column pool inference).
+
+        Parameters
+        ----------
+        start_iteration : int, optional (default=0)
+            Start index of the iteration that should be exported.
+        num_iteration : int or None, optional (default=None)
+            Number of iterations to export. If None, uses ``best_iteration`` if set.
+        expand_pools : bool, optional (default=True)
+            Whether to eliminate eligible 1-way embedded pools into raw feature splits.
+        raw_score : bool, optional (default=False)
+            If True, emit ``identity`` postprocessor and un-averaged raw margins.
+
+        Returns
+        -------
+        model : treelite.Model
+            Compiled Treelite model ready for ``treelite.gtil.predict`` or ``tl2cgen``.
+        """
+        try:
+            from treelite.model_builder import (  # noqa: PLC0415
+                Metadata,
+                ModelBuilder,
+                PostProcessorFunc,
+                TreeAnnotation,
+            )
+        except ImportError as exc:
+            raise ImportError(
+                "to_treelite() requires the optional 'treelite>=4.0' package. "
+                "Install it with `pip install treelite` or use export_treelite_json()."
+            ) from exc
+
+        doc = json.loads(
+            self.export_treelite_json(
+                start_iteration=start_iteration,
+                num_iteration=num_iteration,
+                expand_pools=expand_pools,
+                raw_score=raw_score,
+            )
+        )
+        if "falcata_preprocessing" in doc:
+            raise ValueError(
+                "This model requires multi-column or uneliminated preprocessing (falcata_preprocessing) "
+                "that standalone Treelite trees cannot express. Use export_onnx() for self-contained inference "
+                "or export_treelite_json() to inspect the trees alongside falcata_preprocessing."
+            )
+
+        pp_kwargs: Dict[str, Any] = {}
+        if doc["postprocessor"] in ("sigmoid", "multiclass_ova"):
+            pp_kwargs["sigmoid_alpha"] = float(doc.get("sigmoid_alpha", 1.0))
+        builder = ModelBuilder(
+            threshold_type=doc["threshold_type"],
+            leaf_output_type=doc["leaf_output_type"],
+            metadata=Metadata(
+                num_feature=int(doc["num_feature"]),
+                task_type=str(doc["task_type"]),
+                average_tree_output=bool(doc["average_tree_output"]),
+                num_target=int(doc["num_target"]),
+                num_class=[int(c) for c in doc["num_class"]],
+                leaf_vector_shape=tuple(int(x) for x in doc["leaf_vector_shape"]),
+            ),
+            tree_annotation=TreeAnnotation(
+                num_tree=len(doc["trees"]),
+                target_id=[int(x) for x in doc["target_id"]],
+                class_id=[int(x) for x in doc["class_id"]],
+            ),
+            postprocessor=PostProcessorFunc(name=str(doc["postprocessor"]), **pp_kwargs),
+            base_scores=[float(x) for x in doc["base_scores"]],
+        )
+        for tree in doc["trees"]:
+            builder.start_tree()
+            for node in tree["nodes"]:
+                builder.start_node(int(node["node_id"]))
+                if "leaf_value" in node:
+                    builder.leaf(node["leaf_value"])
+                elif node["node_type"] == "categorical_test_node":
+                    builder.categorical_test(
+                        feature_id=int(node["split_feature_id"]),
+                        category_list=[int(c) for c in node["category_list"]],
+                        default_left=bool(node["default_left"]),
+                        category_list_right_child=bool(node["category_list_right_child"]),
+                        left_child_key=int(node["left_child"]),
+                        right_child_key=int(node["right_child"]),
+                    )
+                else:
+                    builder.numerical_test(
+                        feature_id=int(node["split_feature_id"]),
+                        threshold=float(node["threshold"]),
+                        default_left=bool(node["default_left"]),
+                        opname=str(node["comparison_op"]),
+                        left_child_key=int(node["left_child"]),
+                        right_child_key=int(node["right_child"]),
+                    )
+                builder.end_node()
+            builder.end_tree()
+        return builder.commit()
+
+    def export_onnx(
+        self,
+        filename: Optional[Union[str, Path]] = None,
+        start_iteration: int = 0,
+        num_iteration: Optional[int] = None,
+        model_name: str = "falcata_model",
+        raw_score: bool = False,
+    ) -> bytes:
+        """Export the Booster to a standalone ONNX protobuf binary (``.onnx``).
+
+        Compiles embedded ``CatCTRPool`` (1-way/2-way), ``FeaturePool`` (interactions,
+        group-by, frequency), ``ObliquePool`` (v1 affine + NA summary blocks), sparse
+        oblique tree splits, scalar or vector-leaf trees (``ai.onnx.ml.TreeEnsembleRegressor``
+        opset 3), and output link transforms into a single self-contained ONNX graph
+        (IR v8, opset 18 + ``ai.onnx.ml`` v3) operating on raw ``float32[N, P_raw]`` inputs.
+
+        Parameters
+        ----------
+        filename : str, pathlib.Path, or None, optional (default=None)
+            If provided, write the binary ``.onnx`` protobuf to this path in addition
+            to returning it.
+        start_iteration : int, optional (default=0)
+            Start index of the iteration that should be exported.
+        num_iteration : int or None, optional (default=None)
+            Number of iterations to export. If None, uses ``best_iteration`` if set,
+            otherwise all iterations.
+        model_name : str, optional (default="falcata_model")
+            Graph name written into the ONNX protobuf.
+        raw_score : bool, optional (default=False)
+            If True, omit the objective link/post-transform and output raw margins.
+
+        Returns
+        -------
+        onnx_bytes : bytes
+            Serialized ONNX ``ModelProto`` protobuf bytes.
+        """
+        if num_iteration is None:
+            num_iteration = self.best_iteration
+        out_len = ctypes.c_int64(0)
+        out_buf = ctypes.c_void_p()
+        _safe_call(
+            _LIB.FLC_BoosterExportOnnxOwned(
+                self._handle,
+                ctypes.c_int(start_iteration),
+                ctypes.c_int(num_iteration),
+                _c_str(model_name),
+                ctypes.c_int(1 if raw_score else 0),
+                ctypes.byref(out_len),
+                ctypes.byref(out_buf),
+            )
+        )
+        try:
+            payload = ctypes.string_at(out_buf, out_len.value)
+        finally:
+            _LIB.FLC_FreeOwnedBuffer(out_buf)
+        if filename is not None:
+            Path(filename).write_bytes(payload)
+        return payload
+
+    def export_pmml(
+        self,
+        filename: Optional[Union[str, Path]] = None,
+        start_iteration: int = 0,
+        num_iteration: Optional[int] = None,
+        model_name: str = "falcata_model",
+        raw_score: bool = False,
+    ) -> str:
+        """Export the Booster to PMML 4.4 XML format.
+
+        Emits ``<DataDictionary>``, ``<TransformationDictionary>`` (for embedded pools
+        and sparse oblique hyperplanes), and ``<MiningModel>`` tree segmentation.
+
+        Parameters
+        ----------
+        filename : str, pathlib.Path, or None, optional (default=None)
+            If provided, write the UTF-8 XML to this path in addition to returning it.
+        start_iteration : int, optional (default=0)
+            Start index of the iteration that should be exported.
+        num_iteration : int or None, optional (default=None)
+            Number of iterations to export. If None, uses ``best_iteration`` if set,
+            otherwise all iterations.
+        model_name : str, optional (default="falcata_model")
+            Model name written into the PMML header and ``MiningModel``.
+        raw_score : bool, optional (default=False)
+            If True, omit the output link transformation.
+
+        Returns
+        -------
+        pmml_xml : str
+            PMML 4.4 XML representation of the model.
+        """
+        if num_iteration is None:
+            num_iteration = self.best_iteration
+        out_len = ctypes.c_int64(0)
+        out_buf = ctypes.c_void_p()
+        _safe_call(
+            _LIB.FLC_BoosterExportPmmlOwned(
+                self._handle,
+                ctypes.c_int(start_iteration),
+                ctypes.c_int(num_iteration),
+                _c_str(model_name),
+                ctypes.c_int(1 if raw_score else 0),
+                ctypes.byref(out_len),
+                ctypes.byref(out_buf),
+            )
+        )
+        try:
+            text = ctypes.string_at(out_buf, out_len.value).decode("utf-8")
+        finally:
+            _LIB.FLC_FreeOwnedBuffer(out_buf)
+        if filename is not None:
+            Path(filename).write_text(text, encoding="utf-8")
+        return text
+
     def model_from_binary(self, model_bin: bytes) -> "Booster":
         """Load the Booster from a FALB binary payload.
 
@@ -6753,6 +7566,57 @@ class Booster:
         ret += _dump_pandas_categorical(self.pandas_categorical)
         return ret
 
+    def compress(self, method: str, **kwargs: Any) -> Any:
+        """Losslessly compress this trained Booster using the specified compressor.
+
+        Parameters
+        ----------
+        method : str
+            Compression method name (e.g. ``"optimal"``, ``"dynamic"``,
+            ``"v-quickscorer"``, ``"rapidscorer"``, ``"compiler-fil"``,
+            ``"lossless-encoding"``, ``"born-again"``, ``"add"``).
+        **kwargs : Any
+            Compressor-specific keyword arguments.
+
+        Returns
+        -------
+        compressed : CompressedModel
+            Compressed representation exposing ``.predict(...)`` and ``.stats``.
+        """
+        from .compressor import compress as _compress  # noqa: PLC0415
+
+        return _compress(self, method=method, **kwargs)
+
+    def export_fpga(
+        self,
+        out_dir: Union[str, Path],
+        *,
+        target: str = "generic",
+        clock_ns: float = 4.0,
+        input: str = "float32",  # noqa: A002
+        frac_bits: Union[str, int] = "auto",
+        tolerance: float = 1e-6,
+        reload: str = "none",
+        **kwargs: Any,
+    ) -> Dict[str, Any]:
+        """Export this trained Booster to synthesisable Verilog-2001 and a bit-exact C++ reference header.
+
+        See :func:`falcata.fpga.export_fpga` for full parameter documentation.
+        """
+        from .fpga import export_fpga as _export_fpga  # noqa: PLC0415
+
+        return _export_fpga(
+            self,
+            out_dir,
+            target=target,
+            clock_ns=clock_ns,
+            input=input,
+            frac_bits=frac_bits,
+            tolerance=tolerance,
+            reload=reload,
+            **kwargs,
+        )
+
     def dump_model(
         self,
         num_iteration: Optional[int] = None,
@@ -6882,6 +7746,12 @@ class Booster:
         """
         if device is not None and device not in ("cpu", "cuda", "gpu", "metal"):
             raise ValueError(f"device must be None, 'cpu', 'cuda', or 'metal', got {device!r}")
+        if self.is_composite:
+            if on_device or device in ("cuda", "gpu", "metal"):
+                raise FalcataError(
+                    "CompositeBoosting does not support GPU prediction; pass device='cpu' or device=None."
+                )
+            return "cpu"
         if device == "cpu":
             if on_device:
                 raise ValueError("device='cpu' cannot read a device array: copy it to the host first")
@@ -6897,8 +7767,7 @@ class Booster:
         # can run it (see predict). Every check that can say "CPU" runs on the host first: only a request headed for
         # the GPU touches CUDA (_auto_predict_on_cuda), so a process that predicts on the CPU never initializes it
         self._last_auto_predict: Optional[Dict[str, Any]] = None
-        early_stop = bool(kwargs.get("pred_early_stop")) if kwargs else False
-        if not early_stop and predict_type != _C_API_PREDICT_CONTRIB and self._trained_on_cuda():
+        if predict_type not in (_C_API_PREDICT_CONTRIB, _C_API_PREDICT_INTERACTIONS) and self._trained_on_cuda():
             if isinstance(data, np.ndarray) and data.ndim == 2 and data.shape[0] > 0:
                 in_itemsize: Optional[int] = 8 if data.dtype == np.float64 else 4
                 nrow, ncol = data.shape
@@ -6912,7 +7781,12 @@ class Booster:
                 nrow, ncol, in_itemsize, start_iteration, num_iteration, predict_type, kwargs
             ):
                 return "cuda"
-        if not early_stop and predict_type != _C_API_PREDICT_CONTRIB and self._trained_on_metal():
+        early_stop = bool(kwargs.get("pred_early_stop", False))
+        if (
+            not early_stop
+            and predict_type not in (_C_API_PREDICT_CONTRIB, _C_API_PREDICT_INTERACTIONS)
+            and self._trained_on_metal()
+        ):
             if isinstance(data, np.ndarray) and data.ndim == 2 and data.shape[0] > 0:
                 metal_itemsize: Optional[int] = 8 if data.dtype == np.float64 else 4
                 metal_nrow, metal_ncol = data.shape
@@ -6988,41 +7862,44 @@ class Booster:
     ) -> bool:
         """Apply the cost rule of ``predict(device=None)`` from ``(nrow, ncol, in_itemsize)``.
 
-        Constants live in ``_AUTO_CUDA_COST``. Estimates both predictors' time for this call and the CUDA predictor's
-        device buffers, and picks the GPU only
-        when it is faster by the margin and its buffers fit. CUDA is touched last: a request over the fixed buffer cap,
-        or one the CPU wins even against a warm GPU with the model packed, is decided from the model and the array alone,
-        without any CUDA call (not even the device probe of ``_cuda_predictor_usable``); only then are the build and
-        device probed and the free memory read. A device whose free memory cannot be read (an invalid
-        ``gpu_device_id``, an exclusive-mode device in use) means the CPU. The estimate is kept in
-        ``self._last_auto_predict``.
+        Delegates the entire 3-stage lazy cost rule to native ``FLC_BoosterChoosePredictDevice`` in a single C-ABI
+        call. Constants live in ``_AUTO_CUDA_COST`` and are passed through as overrides so tests and callers can
+        tune them. CUDA is touched last (Stage 2): requests over the fixed buffer cap (Stage 0) or won by the CPU
+        even against a warm GPU with the model packed (Stage 1) never probe CUDA. The estimate and ``probe_stage``
+        are stored in ``self._last_auto_predict``.
         """
-        out_itemsize = 4 if predict_type == _C_API_PREDICT_LEAF_INDEX else 8
-        out_bytes_per_row = self._predict_output_width(predict_type, start_iteration, num_iteration) * out_itemsize
-        common: Dict[str, Any] = {
-            "nrow": nrow,
-            "ncol": ncol,
-            "in_itemsize": in_itemsize,
-            "out_bytes_per_row": out_bytes_per_row,
-            "num_trees": self.num_trees(),
-            "loaded": _gpu_device_key(kwargs) in _CUDA_PREDICTOR_LOADED,
-            "threads": _cpu_predict_threads(kwargs),
+        cost_arr = (ctypes.c_double * 10)(*(float(_AUTO_CUDA_COST[k]) for k in _AUTO_CUDA_COST_KEYS))
+        device_params = {k: v for k, v in kwargs.items() if k in _ConfigAliases.get("gpu_device_id")}
+        param_cstr = _c_str(_param_dict_to_str(device_params)) if device_params else _EMPTY_C_STR
+        use_cuda = ctypes.c_int(0)
+        diag = (ctypes.c_double * 6)()
+        _safe_call(
+            _LIB.FLC_BoosterChoosePredictDevice(
+                self._handle,
+                ctypes.c_int64(nrow),
+                ctypes.c_int32(ncol),
+                ctypes.c_int(in_itemsize),
+                ctypes.c_int(predict_type),
+                ctypes.c_int(start_iteration),
+                ctypes.c_int(num_iteration),
+                param_cstr,
+                ctypes.c_int(_cpu_predict_threads(kwargs)),
+                ctypes.c_int(-1),
+                cost_arr,
+                ctypes.byref(use_cuda),
+                diag,
+            )
+        )
+        self._last_auto_predict = {
+            "device": "cuda" if use_cuda.value != 0 else "cpu",
+            "cpu_s": float(diag[0]),
+            "cuda_s": float(diag[1]),
+            "buffer_bytes": float(diag[2]),
+            "free_device_bytes": float(diag[3]),
+            "fits": bool(diag[4] != 0.0),
+            "probe_stage": int(diag[5]),
         }
-        if float(nrow) * (ncol * in_itemsize + out_bytes_per_row) > _AUTO_CUDA_COST["max_buffer_bytes"]:
-            estimate = _auto_cuda_estimate(splits_per_row=0.0, free_device_bytes=-1.0, packed=False, **common)
-        else:
-            splits = self._cost_inputs(start_iteration, num_iteration, 1, kwargs)[0]
-            # the best case for the GPU (enough memory, the model packed): when the CPU still wins, no CUDA call
-            estimate = _auto_cuda_estimate(splits_per_row=splits, free_device_bytes=float("inf"), packed=True, **common)
-            if estimate["device"] == "cuda" and not _cuda_predictor_usable():
-                estimate = _auto_cuda_estimate(splits_per_row=splits, free_device_bytes=-1.0, packed=False, **common)
-            elif estimate["device"] == "cuda":
-                _, free, packed = self._cost_inputs(start_iteration, num_iteration, 2, kwargs)
-                estimate = _auto_cuda_estimate(
-                    splits_per_row=splits, free_device_bytes=free, packed=packed != 0, **common
-                )
-        self._last_auto_predict = estimate
-        return estimate["device"] == "cuda"
+        return use_cuda.value != 0
 
     def _auto_predict_on_metal_shape(
         self,
@@ -7117,7 +7994,14 @@ class Booster:
                 )
             )
             width = per_row.value
-        out_shape = (nrow, width) if (width != 1 or predict_type == _C_API_PREDICT_LEAF_INDEX) else (nrow,)
+        out_shape = (
+            (nrow, width)
+            if (
+                width != 1
+                or predict_type in (_C_API_PREDICT_LEAF_INDEX, _C_API_PREDICT_CONTRIB, _C_API_PREDICT_INTERACTIONS)
+            )
+            else (nrow,)
+        )
         if on_device:
             out: Any = _empty_like_device(data, out_shape, out_dtype, ptr)
             out_ptr = (
@@ -7154,13 +8038,14 @@ class Booster:
         )
         if out_len.value != nrow * width:
             raise FalcataError(f"CUDA predictor wrote {out_len.value} values, expected {nrow * width}")
-        _CUDA_PREDICTOR_LOADED.add(_gpu_device_key(kwargs))
         self.cuda_predict_stats = {
             "model_device_bytes": int(stats[0]),
             "buffer_device_bytes": int(stats[1]),
             "num_chunks": int(stats[2]),
             "chunk_rows": int(stats[3]),
         }
+        if predict_type == _C_API_PREDICT_INTERACTIONS:
+            out = _reshape_interactions(out, nrow, self.num_model_per_iteration(), self.num_feature())
         return out
 
     def _metal_predict(
@@ -7354,7 +8239,11 @@ class Booster:
                     ncol,
                 )
             out_width = entry.out_width
-            if out_width == 1 and predict_type != _C_API_PREDICT_CONTRIB and predict_type != _C_API_PREDICT_LEAF_INDEX:
+            if out_width == 1 and predict_type not in (
+                _C_API_PREDICT_CONTRIB,
+                _C_API_PREDICT_LEAF_INDEX,
+                _C_API_PREDICT_INTERACTIONS,
+            ):
                 preds = np.empty(nrow, _NP_FLOAT64)
             else:
                 preds = np.empty((nrow, out_width), _NP_FLOAT64)
@@ -7369,6 +8258,8 @@ class Booster:
             if ret == 0:
                 if predict_type == _C_API_PREDICT_LEAF_INDEX:
                     return preds.astype(np.int32)
+                if predict_type == _C_API_PREDICT_INTERACTIONS:
+                    return _reshape_interactions(preds, nrow, self.num_model_per_iteration(), self.num_feature())
                 return preds
             msg = _decode_native_text(_LIB.FLC_GetLastError())
             if attempt == 0 and predict_type == _C_API_PREDICT_LEAF_INDEX and "Create a new FastConfig" in msg:
@@ -7432,7 +8323,7 @@ class Booster:
                     ncol,
                 )
             out_width = entry.out_width
-            if out_width == 1 and predict_type != _C_API_PREDICT_LEAF_INDEX:
+            if out_width == 1 and predict_type not in (_C_API_PREDICT_LEAF_INDEX, _C_API_PREDICT_INTERACTIONS):
                 preds = np.empty(nrow, _NP_FLOAT64)
             else:
                 preds = np.empty((nrow, out_width), _NP_FLOAT64)
@@ -7451,6 +8342,8 @@ class Booster:
             if ret == 0:
                 if predict_type == _C_API_PREDICT_LEAF_INDEX:
                     return preds.astype(np.int32)
+                if predict_type == _C_API_PREDICT_INTERACTIONS:
+                    return _reshape_interactions(preds, nrow, self.num_model_per_iteration(), self.num_feature())
                 return preds
             msg = _decode_native_text(_LIB.FLC_GetLastError())
             if attempt == 0 and predict_type == _C_API_PREDICT_LEAF_INDEX and "Create a new FastConfig" in msg:
@@ -7492,7 +8385,11 @@ class Booster:
                     ncol,
                 )
             out_width = entry.out_width
-            if out_width == 1 and predict_type != _C_API_PREDICT_CONTRIB and predict_type != _C_API_PREDICT_LEAF_INDEX:
+            if out_width == 1 and predict_type not in (
+                _C_API_PREDICT_CONTRIB,
+                _C_API_PREDICT_LEAF_INDEX,
+                _C_API_PREDICT_INTERACTIONS,
+            ):
                 preds = np.empty(nrow, _NP_FLOAT64)
             else:
                 preds = np.empty((nrow, out_width), _NP_FLOAT64)
@@ -7511,6 +8408,8 @@ class Booster:
             if ret == 0:
                 if predict_type == _C_API_PREDICT_LEAF_INDEX:
                     return preds.astype(np.int32)
+                if predict_type == _C_API_PREDICT_INTERACTIONS:
+                    return _reshape_interactions(preds, nrow, self.num_model_per_iteration(), self.num_feature())
                 return preds
             msg = _decode_native_text(_LIB.FLC_GetLastError())
             if attempt == 0 and predict_type == _C_API_PREDICT_LEAF_INDEX and "Create a new FastConfig" in msg:
@@ -7531,6 +8430,8 @@ class Booster:
         validate_features: bool = False,
         device: Optional[str] = None,
         deterministic: Optional[bool] = None,
+        *,
+        pred_interactions: bool = False,
         **kwargs: Any,
     ) -> _FALCATA_PredictReturnType:
         """Make a prediction.
@@ -7553,15 +8454,21 @@ class Booster:
         pred_leaf : bool, optional (default=False)
             Whether to predict leaf index.
         pred_contrib : bool, optional (default=False)
-            Whether to predict feature contributions.
+            Whether to predict feature contributions using exact Gauss-Legendre Quadrature-TreeSHAP.
 
             .. note::
 
-                If you want to get more explanations for your model's predictions using SHAP values,
-                like SHAP interaction values,
-                you can install the shap package (https://github.com/slundberg/shap).
-                Note that unlike the shap package, with ``pred_contrib`` we return a matrix with an extra
+                Unlike the shap package, with ``pred_contrib`` we return a matrix with an extra
                 column, where the last column is the expected value.
+                Pass ``pred_interactions=True`` for native CPU and CUDA exact pairwise SHAP interaction values.
+        pred_interactions : bool, optional (default=False)
+            Whether to predict exact pairwise SHAP interaction values using Gauss-Legendre
+            Quadrature-TreeSHAP (supported on both CPU and ``device="cuda"``, bit-identical across both).
+            Returns a tensor of shape ``(n_samples, n_features + 1, n_features + 1)`` for single-output
+            models or ``(n_samples, n_classes, n_features + 1, n_features + 1)`` for multiclass models,
+            where entry ``[..., -1, -1]`` is the expected value, off-diagonal ``[..., i, j]`` is
+            ``phi_{i, j} / 2``, each row sums to the first-order SHAP contribution, and the grand sum
+            equals the raw margin prediction. Cannot be combined with ``pred_leaf`` or ``pred_contrib``.
 
         data_has_header : bool, optional (default=False)
             Whether the data has header.
@@ -7576,7 +8483,7 @@ class Booster:
             - a device array (CuPy, PyTorch, or any ``__cuda_array_interface__`` producer) is predicted on
               its GPU, and the result is a device array of the same library (CuPy for other producers);
             - a 2-D numpy array or eligible pandas DataFrame of a model configured with ``device_type="cuda"``,
-              without ``pred_early_stop`` or ``pred_contrib``, on a build and machine that can run the CUDA predictor,
+              without ``pred_contrib``, on a build and machine that can run the CUDA predictor,
               is predicted on the GPU only when a cost estimate expects the GPU to finish first by a clear margin and
               the call's device buffers fit (its rows and result, at most 256 MiB and at most a tenth of the free
               device memory; a device whose free memory cannot be read means the CPU). The estimate
@@ -7590,7 +8497,7 @@ class Booster:
               CUDA; a call the estimate sends to the GPU initializes CUDA in this process, like ``device="cuda"``.
               A process that forks children which use the GPU should predict with ``device="cpu"`` before
               forking;
-            - everything else (other inputs, ``pred_early_stop``, ``pred_contrib`` on a host array) uses the CPU
+            - everything else (other inputs, ``pred_contrib`` on a host array) uses the CPU
               predictor.
 
             Both predictors send every row to the same leaves: leaf indices and feature contributions of the
@@ -7599,8 +8506,8 @@ class Booster:
             of ``device="cuda"`` and of device arrays adds the leaf values in another fixed order, which changes
             the last digits (see ``deterministic``). A failure of the CUDA predictor is raised, never retried on
             the CPU.
-            ``pred_early_stop`` is not implemented on the GPU: with ``device="cuda"`` or a device array it is
-            an error. ``Booster.cuda_predict_stats`` reports the device memory of the last CUDA prediction (the
+            ``pred_early_stop`` is supported natively on the GPU with exact CPU-parity gating and in-order
+            accumulation. ``Booster.cuda_predict_stats`` reports the device memory of the last CUDA prediction (the
             cached model and the call's own buffers) and how a host input was split into row chunks.
         deterministic : bool or None, optional (default=None)
             How the CUDA predictor adds each output's leaf values; the CPU predictor always adds them in tree
@@ -7639,6 +8546,8 @@ class Booster:
         is_ndarray = type(data) is np.ndarray
         is_exact_df = type(data) is pd_DataFrame
         is_exact_csr = _is_scipy_csr(data) and type(data).__module__.startswith("scipy.sparse")
+        if pred_interactions and (pred_leaf or pred_contrib):
+            raise ValueError("pred_interactions cannot be combined with pred_leaf or pred_contrib")
         predict_type = _C_API_PREDICT_NORMAL
         if raw_score:
             predict_type = _C_API_PREDICT_RAW_SCORE
@@ -7646,6 +8555,8 @@ class Booster:
             predict_type = _C_API_PREDICT_LEAF_INDEX
         if pred_contrib:
             predict_type = _C_API_PREDICT_CONTRIB
+        if pred_interactions:
+            predict_type = _C_API_PREDICT_INTERACTIONS
         if is_ndarray or is_exact_df or is_exact_csr:
             cai = None
             if device == "cpu":
@@ -7797,9 +8708,643 @@ class Booster:
             raw_score=raw_score,
             pred_leaf=pred_leaf,
             pred_contrib=pred_contrib,
+            pred_interactions=pred_interactions,
             data_has_header=data_has_header,
             validate_features=validate_features,
         )
+
+    def predict_virtual_ensemble(
+        self,
+        data: _FALCATA_PredictDataType,
+        virtual_ensembles_count: int = 10,
+        predict_type: str = "total_uncertainty",
+        start_iteration: int = 0,
+        num_iteration: Optional[int] = None,
+        raw_score: bool = False,
+        validate_features: bool = False,
+        device: Optional[str] = None,
+        deterministic: Optional[bool] = None,
+        **kwargs: Any,
+    ) -> np.ndarray:
+        """Predict virtual ensemble members or epistemic/aleatoric uncertainty in a single pass.
+
+        Evaluates ``virtual_ensembles_count`` truncated prefix models spanning
+        ``[start_iteration, end_iteration]`` while walking every tree in the forest once.
+        Pairs with ``objective="rmse_with_uncertainty"`` and SGLB (``langevin=True``,
+        ``model_shrink_rate > 0``) to decompose total predictive uncertainty into
+        knowledge (epistemic) and data (aleatoric) uncertainty (Malinin et al., ICLR 2021).
+
+        Parameters
+        ----------
+        data : numpy array, pandas DataFrame, or scipy sparse matrix
+            Input features to predict on.
+        virtual_ensembles_count : int, optional (default=10)
+            Number of virtual ensemble prefix models (>= 2).
+        predict_type : str, optional (default="total_uncertainty")
+            - ``"total_uncertainty"`` (or ``"TotalUncertainty"``): aggregated summary per row:
+              * ``rmse_with_uncertainty``: ``(n, 3)`` -> ``[mean, knowledge_var, data_var]``
+              * binary classification: ``(n, 3)`` -> ``[mean_prob, knowledge_mi, data_entropy]``
+              * multiclass classification: ``(n, 3)`` -> ``[total_entropy, knowledge_mi, data_entropy]``
+              * scalar regression/survival/ranking: ``(n, 2)`` -> ``[mean, knowledge_var]``
+              * multi-target regression (``C > 1``): ``(n, C, 2)`` -> ``[mean_c, knowledge_var_c]``
+            - ``"virt_ensembles"`` (or ``"VirtEnsembles"`` / ``"members"``):
+              predictions of each virtual member, shape ``(n, K)`` (1 output) or ``(n, K, C)`` (``C > 1``).
+        start_iteration : int, optional (default=0)
+            First virtual prefix endpoint ``e_0`` (each virtual member sums trees ``0 .. e_m - 1``).
+            When ``<= 0``, defaults to ``max(1, end_iteration // 2)`` (burn-in cutoff). If fewer than
+            ``virtual_ensembles_count`` distinct iterations remain in ``[start_iteration, end_iteration]``,
+            ``e_0`` is shifted earlier so all ``K`` endpoints are strictly increasing.
+        num_iteration : int or None, optional (default=None)
+            Absolute final iteration endpoint ``end_iteration`` (unlike :meth:`predict`, this is an absolute
+            end rather than an offset from ``start_iteration``). If None, uses ``best_iteration`` if set,
+            else all iterations.
+        raw_score : bool, optional (default=False)
+            If True, skip the objective's output transform (for multi-output objectives such as
+            ``rmse_with_uncertainty``, ``total_uncertainty`` with ``raw_score=True`` returns shape
+            ``(n, C, 2)`` with mean and variance of each raw channel; not supported with
+            ``total_uncertainty`` on ``average_output`` Random Forests).
+        validate_features : bool, optional (default=False)
+            If True and ``data`` is a pandas DataFrame, verify feature names match training.
+        device : str or None, optional (default=None)
+            ``"cpu"``, ``"cuda"``/``"gpu"``, or ``None`` (auto-routes like :meth:`predict`).
+        deterministic : bool or None, optional (default=None)
+            When predicting on CUDA, forces exact tree-order summation (defaults to True under ``device=None``,
+            False under explicit ``device="cuda"``).
+        **kwargs
+            Additional prediction parameters (e.g. ``num_threads``, ``gpu_device_id``, ``predict_disable_shape_check``).
+
+        Returns
+        -------
+        result : numpy.ndarray
+            Virtual ensemble predictions or decomposed uncertainty estimates.
+        """
+        pt_norm = str(predict_type).strip().lower()
+        if pt_norm in ("total_uncertainty", "totaluncertainty", "uncertainty"):
+            ve_type = _C_API_VIRTUAL_ENSEMBLE_TOTAL_UNCERTAINTY
+        elif pt_norm in ("virt_ensembles", "virtensembles", "members"):
+            ve_type = _C_API_VIRTUAL_ENSEMBLE_MEMBERS
+        else:
+            raise ValueError(f"predict_type must be 'total_uncertainty' or 'virt_ensembles', got {predict_type!r}")
+        if virtual_ensembles_count < 2:
+            raise ValueError(f"virtual_ensembles_count must be >= 2, got {virtual_ensembles_count}")
+
+        if num_iteration is None:
+            num_iteration = self.best_iteration if self.best_iteration > 0 else -1
+
+        if isinstance(data, pd_DataFrame):
+            if validate_features:
+                _validate_dataframe_feature_names(self._handle, data)
+            if data.shape[0] == 0:
+                mat = np.empty((0, data.shape[1]), dtype=np.float32)
+            else:
+                mat = _data_from_pandas(
+                    data=data,
+                    feature_name=[],
+                    categorical_feature=[],
+                    pandas_categorical=self.pandas_categorical,
+                )[0]
+        elif _is_scipy_spmatrix(data):
+            mat = data.toarray()
+        else:
+            mat = np.asarray(data)
+
+        if mat.ndim != 2:
+            raise ValueError(f"Expected 2D input for predict_virtual_ensemble, got {mat.ndim}D array")
+
+        if device == "cpu":
+            chosen = "cpu"
+        elif device is None and not self._trained_on_cuda():
+            chosen = "cpu"
+        else:
+            chosen = self._predict_device(mat, device, kwargs, False, 0, num_iteration, _C_API_PREDICT_RAW_SCORE)
+        use_cuda = chosen == "cuda"
+        if deterministic is None:
+            deterministic = device is None if use_cuda else False
+
+        if mat.dtype not in (np.float32, np.float64):
+            mat = mat.astype(np.float32 if use_cuda else np.float64, copy=False)
+        if not (mat.flags.c_contiguous or mat.flags.f_contiguous):
+            mat = np.ascontiguousarray(mat)
+
+        nrow, ncol = mat.shape
+        is_row_major = 1 if mat.flags.c_contiguous else 0
+        ptr_data = mat.ctypes.data_as(ctypes.c_void_p)
+        type_ptr_data = _C_API_DTYPE_FLOAT32 if mat.dtype == np.float32 else _C_API_DTYPE_FLOAT64
+        param_str = _c_str(_param_dict_to_str(kwargs)) if kwargs else _EMPTY_C_STR
+
+        width_c = ctypes.c_int32(0)
+        _safe_call(
+            _LIB.FLC_BoosterVirtualEnsembleOutputWidth(
+                self._handle,
+                ctypes.c_int(virtual_ensembles_count),
+                ctypes.c_int(ve_type),
+                ctypes.c_int(start_iteration),
+                ctypes.c_int(num_iteration),
+                ctypes.c_int(1 if raw_score else 0),
+                ctypes.byref(width_c),
+            )
+        )
+        width = int(width_c.value)
+        out_preds = np.empty(nrow * width, dtype=np.float64)
+        out_len = ctypes.c_int64(0)
+        out_width = ctypes.c_int32(0)
+        _safe_call(
+            _LIB.FLC_BoosterPredictVirtualEnsembleForMat(
+                self._handle,
+                ptr_data,
+                ctypes.c_int(type_ptr_data),
+                ctypes.c_int32(nrow),
+                ctypes.c_int32(ncol),
+                ctypes.c_int(is_row_major),
+                ctypes.c_int(virtual_ensembles_count),
+                ctypes.c_int(ve_type),
+                ctypes.c_int(start_iteration),
+                ctypes.c_int(num_iteration),
+                ctypes.c_int(1 if raw_score else 0),
+                ctypes.c_int(1 if use_cuda else 0),
+                ctypes.c_int(1 if deterministic else 0),
+                param_str,
+                ctypes.c_int64(out_preds.size),
+                ctypes.byref(out_len),
+                ctypes.byref(out_width),
+                out_preds.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+            )
+        )
+        num_out = self._predict_output_width(_C_API_PREDICT_RAW_SCORE, 0, num_iteration)
+        if ve_type == _C_API_VIRTUAL_ENSEMBLE_MEMBERS:
+            if num_out == 1:
+                return out_preds.reshape((nrow, virtual_ensembles_count))
+            return out_preds.reshape((nrow, virtual_ensembles_count, num_out))
+        if num_out > 1 and width == 2 * num_out:
+            return out_preds.reshape((nrow, num_out, 2))
+        return out_preds.reshape((nrow, width))
+
+    @staticmethod
+    def _pgbm_norm_ppf(p: float) -> float:
+        """Inverse standard normal CDF (Acklam's rational approximation, |err| < 1.15e-9)."""
+        if not (0.0 < p < 1.0):
+            raise ValueError(f"Probability p must be strictly in (0, 1), got {p}")
+        a1 = -3.969683028665376e01
+        a2 = 2.209460984245205e02
+        a3 = -2.759285104469687e02
+        a4 = 1.383577518672690e02
+        a5 = -3.066479806614716e01
+        a6 = 2.506628277459239e00
+        b1 = -5.447609879822406e01
+        b2 = 1.615858368580409e02
+        b3 = -1.556989798598866e02
+        b4 = 6.680131188771972e01
+        b5 = -1.328068155288572e01
+        c1 = -7.784894002430293e-03
+        c2 = -3.223964580411365e-01
+        c3 = -2.400758277161838e00
+        c4 = -2.549732539343734e00
+        c5 = 4.374664141464968e00
+        c6 = 2.938163982698783e00
+        d1 = 7.784695709041462e-03
+        d2 = 3.224671290700398e-01
+        d3 = 2.445134137142996e00
+        d4 = 3.754408661907416e00
+        p_low = 0.02425
+        p_high = 1.0 - p_low
+        if p < p_low:
+            q = math.sqrt(-2.0 * math.log(p))
+            return (((((c1 * q + c2) * q + c3) * q + c4) * q + c5) * q + c6) / (
+                (((d1 * q + d2) * q + d3) * q + d4) * q + 1.0
+            )
+        if p <= p_high:
+            q = p - 0.5
+            r = q * q
+            return (
+                (((((a1 * r + a2) * r + a3) * r + a4) * r + a5) * r + a6)
+                * q
+                / (((((b1 * r + b2) * r + b3) * r + b4) * r + b5) * r + 1.0)
+            )
+        q = math.sqrt(-2.0 * math.log(1.0 - p))
+        return -(((((c1 * q + c2) * q + c3) * q + c4) * q + c5) * q + c6) / (
+            (((d1 * q + d2) * q + d3) * q + d4) * q + 1.0
+        )
+
+    def _prepare_pgbm_matrix(
+        self,
+        data: _FALCATA_PredictDataType,
+        validate_features: bool,
+        device: Optional[str],
+        start_iteration: int,
+        num_iteration: int,
+        kwargs: Dict[str, Any],
+    ) -> Tuple[np.ndarray, bool]:
+        if isinstance(data, pd_DataFrame):
+            if validate_features:
+                _validate_dataframe_feature_names(self._handle, data)
+            if data.shape[0] == 0:
+                mat = np.empty((0, data.shape[1]), dtype=np.float32)
+            else:
+                mat = _data_from_pandas(
+                    data=data,
+                    feature_name=[],
+                    categorical_feature=[],
+                    pandas_categorical=self.pandas_categorical,
+                )[0]
+        elif _is_scipy_spmatrix(data):
+            mat = data.toarray()
+        else:
+            mat = np.asarray(data)
+
+        if mat.ndim != 2:
+            raise ValueError(f"Expected 2D input for PGBM prediction/calibration, got {mat.ndim}D array")
+        if mat.shape[0] > 2_147_483_647 or mat.shape[1] > 2_147_483_647:
+            raise ValueError(f"Matrix shape {mat.shape} exceeds int32 C API limit")
+
+        if device == "cpu":
+            chosen = "cpu"
+        elif device is None and not self._trained_on_cuda():
+            chosen = "cpu"
+        else:
+            chosen = self._predict_device(
+                mat, device, kwargs, False, start_iteration, num_iteration, _C_API_PREDICT_LEAF_INDEX
+            )
+        use_cuda = chosen == "cuda"
+        if mat.dtype not in (np.float32, np.float64):
+            mat = mat.astype(np.float32 if use_cuda else np.float64, copy=False)
+        if not (mat.flags.c_contiguous or mat.flags.f_contiguous):
+            mat = np.ascontiguousarray(mat)
+        return mat, use_cuda
+
+    def predict_pgbm(
+        self,
+        data: _FALCATA_PredictDataType,
+        *,
+        start_iteration: int = 0,
+        num_iteration: Optional[int] = None,
+        tree_correlation: Optional[float] = None,
+        init_var: Optional[float] = None,
+        raw_score: bool = False,
+        validate_features: bool = False,
+        device: Optional[str] = None,
+        **kwargs: Any,
+    ) -> Tuple[np.ndarray, np.ndarray]:
+        """Predict PGBM-style propagated mean and variance for each row.
+
+        Requires a Booster trained with ``pgbm_leaf_variance=True``. Uses the
+        per-leaf delta-method variances recorded during training and propagates
+        predictive variance through the ensemble:
+        ``var_t = max(0, var_{t-1} + v_t - 2 * tree_correlation * sqrt(var_{t-1} * v_t))``.
+
+        Parameters
+        ----------
+        data : numpy.ndarray, pandas.DataFrame, or scipy.sparse matrix
+            2D feature matrix to predict.
+        start_iteration : int, optional (default=0)
+            First iteration index (0-based).
+        num_iteration : int or None, optional (default=None)
+            Number of iterations to evaluate. If None, uses ``best_iteration`` if set,
+            else all remaining iterations.
+        tree_correlation : float or None, optional (default=None)
+            Cross-tree correlation in ``[-1.0, 0.5]``. If None, uses the model's stored
+            ``pgbm_tree_correlation`` (default ``0.03`` or calibrated value).
+        init_var : float or None, optional (default=None)
+            Override for baseline variance ``V_0 >= 0.0``. If None, uses the model's
+            stored baseline variance (default ``0.0``).
+        raw_score : bool, optional (default=False)
+            If True, skip objective output transforms and return raw-space ``(mean, var)``.
+        validate_features : bool, optional (default=False)
+            If True and ``data`` is a pandas DataFrame, verify feature names match training.
+        device : str or None, optional (default=None)
+            ``"cpu"``, ``"cuda"``/``"gpu"``, or ``None`` (auto-routes like :meth:`predict`).
+        **kwargs
+            Additional prediction parameters (e.g. ``num_threads``, ``gpu_device_id``).
+
+        Returns
+        -------
+        mean : numpy.ndarray of shape (nrow,)
+            Predicted mean for each row.
+        variance : numpy.ndarray of shape (nrow,)
+            Propagated predictive variance for each row (always ``>= 0.0``).
+        """
+        if num_iteration is None:
+            num_iteration = self.best_iteration if self.best_iteration > 0 else -1
+        tc_c = None
+        tc_ptr = None
+        if tree_correlation is not None:
+            tc = float(tree_correlation)
+            if not math.isfinite(tc) or tc < -1.0 or tc > 0.5:
+                raise ValueError(f"tree_correlation must be finite and in [-1.0, 0.5], got {tree_correlation!r}")
+            tc_c = ctypes.c_double(tc)
+            tc_ptr = ctypes.byref(tc_c)
+        iv_c = None
+        iv_ptr = None
+        if init_var is not None:
+            iv = float(init_var)
+            if not math.isfinite(iv) or iv < 0.0:
+                raise ValueError(f"init_var must be finite and >= 0.0, got {init_var!r}")
+            iv_c = ctypes.c_double(iv)
+            iv_ptr = ctypes.byref(iv_c)
+
+        mat, use_cuda = self._prepare_pgbm_matrix(
+            data, validate_features, device, start_iteration, num_iteration, kwargs
+        )
+        nrow, ncol = mat.shape
+        is_row_major = 1 if mat.flags.c_contiguous else 0
+        ptr_data = mat.ctypes.data_as(ctypes.c_void_p)
+        type_ptr_data = _C_API_DTYPE_FLOAT32 if mat.dtype == np.float32 else _C_API_DTYPE_FLOAT64
+        param_str = _c_str(_param_dict_to_str(kwargs)) if kwargs else _EMPTY_C_STR
+
+        out_buf = np.empty(nrow * 2, dtype=np.float64)
+        out_len = ctypes.c_int64(0)
+        _safe_call(
+            _LIB.FLC_BoosterPredictPGBMForMat(
+                self._handle,
+                ptr_data,
+                ctypes.c_int(type_ptr_data),
+                ctypes.c_int32(nrow),
+                ctypes.c_int32(ncol),
+                ctypes.c_int(is_row_major),
+                ctypes.c_int(start_iteration),
+                ctypes.c_int(num_iteration),
+                tc_ptr,
+                iv_ptr,
+                ctypes.c_int(1 if raw_score else 0),
+                ctypes.c_int(1 if use_cuda else 0),
+                param_str,
+                ctypes.c_int64(out_buf.size),
+                ctypes.byref(out_len),
+                out_buf.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+            )
+        )
+        out_2d = out_buf.reshape((nrow, 2))
+        return out_2d[:, 0].copy(), out_2d[:, 1].copy()
+
+    def predict_pgbm_interval(
+        self,
+        data: _FALCATA_PredictDataType,
+        *,
+        alpha: float = 0.1,
+        start_iteration: int = 0,
+        num_iteration: Optional[int] = None,
+        tree_correlation: Optional[float] = None,
+        init_var: Optional[float] = None,
+        raw_score: bool = False,
+        validate_features: bool = False,
+        device: Optional[str] = None,
+        **kwargs: Any,
+    ) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """Predict symmetric Gaussian ``(1 - alpha)`` intervals from PGBM mean and variance.
+
+        Parameters
+        ----------
+        data : numpy.ndarray, pandas.DataFrame, or scipy.sparse matrix
+            2D feature matrix to predict.
+        alpha : float, optional (default=0.1)
+            Miscoverage level in ``(0, 1)`` (e.g. ``0.1`` for 90% intervals).
+        start_iteration : int, optional (default=0)
+            First iteration index (0-based).
+        num_iteration : int or None, optional (default=None)
+            Number of iterations to evaluate.
+        tree_correlation : float or None, optional (default=None)
+            Cross-tree correlation in ``[-1.0, 0.5]`` (None uses model default).
+        init_var : float or None, optional (default=None)
+            Baseline variance override ``>= 0.0`` (None uses model baseline variance, default ``0.0``).
+        raw_score : bool, optional (default=False)
+            If True, compute intervals in raw-score space.
+        validate_features : bool, optional (default=False)
+            If True and ``data`` is a pandas DataFrame, verify feature names match training.
+        device : str or None, optional (default=None)
+            ``"cpu"``, ``"cuda"``/``"gpu"``, or ``None``.
+        **kwargs
+            Additional prediction parameters.
+
+        Returns
+        -------
+        mean : numpy.ndarray of shape (nrow,)
+            Predicted mean.
+        lower : numpy.ndarray of shape (nrow,)
+            Lower interval bound ``mean - z_{1 - alpha/2} * sqrt(variance)``.
+        upper : numpy.ndarray of shape (nrow,)
+            Upper interval bound ``mean + z_{1 - alpha/2} * sqrt(variance)``.
+        """
+        alpha_f = float(alpha)
+        if not math.isfinite(alpha_f) or not (0.0 < alpha_f < 1.0):
+            raise ValueError(f"alpha must be finite and strictly in (0, 1), got {alpha!r}")
+        mean, var = self.predict_pgbm(
+            data,
+            start_iteration=start_iteration,
+            num_iteration=num_iteration,
+            tree_correlation=tree_correlation,
+            init_var=init_var,
+            raw_score=raw_score,
+            validate_features=validate_features,
+            device=device,
+            **kwargs,
+        )
+        z = self._pgbm_norm_ppf(1.0 - 0.5 * alpha_f)
+        half = z * np.sqrt(np.maximum(var, 0.0))
+        return mean, mean - half, mean + half
+
+    def calibrate_pgbm(
+        self,
+        data: _FALCATA_PredictDataType,
+        label: _FALCATA_LabelType,
+        *,
+        sample_weight: Optional[_FALCATA_WeightType] = None,
+        start_iteration: int = 0,
+        num_iteration: Optional[int] = None,
+        init_var: Optional[float] = None,
+        raw_score: bool = False,
+        validate_features: bool = False,
+        device: Optional[str] = None,
+        update_booster: bool = True,
+        **kwargs: Any,
+    ) -> Tuple[float, float]:
+        """Calibrate ``pgbm_tree_correlation`` in ``[-1.0, 0.5]`` by minimizing Gaussian NLL on validation data.
+
+        Parameters
+        ----------
+        data : numpy.ndarray, pandas.DataFrame, or scipy.sparse matrix
+            2D validation feature matrix.
+        label : array-like of shape (nrow,)
+            Validation target values.
+        sample_weight : array-like of shape (nrow,) or None, optional (default=None)
+            Optional non-negative sample weights.
+        start_iteration : int, optional (default=0)
+            First iteration index (0-based).
+        num_iteration : int or None, optional (default=None)
+            Number of iterations to evaluate.
+        init_var : float or None, optional (default=None)
+            Override for baseline variance ``V_0 >= 0.0`` (None uses model baseline variance).
+        raw_score : bool, optional (default=False)
+            If True, calibrate in raw-score space.
+        validate_features : bool, optional (default=False)
+            If True and ``data`` is a pandas DataFrame, verify feature names match training.
+        device : str or None, optional (default=None)
+            ``"cpu"``, ``"cuda"``/``"gpu"``, or ``None``.
+        update_booster : bool, optional (default=True)
+            If True, store the calibrated correlation as this Booster's default ``pgbm_tree_correlation``
+            (persisted across future :meth:`predict_pgbm` calls and model serialization).
+        **kwargs
+            Additional prediction parameters.
+
+        Returns
+        -------
+        tree_correlation : float
+            Calibrated ``tree_correlation`` in ``[-1.0, 0.5]``.
+        best_nll : float
+            Achieved validation Gaussian NLL at the calibrated correlation.
+        """
+        if num_iteration is None:
+            num_iteration = self.best_iteration if self.best_iteration > 0 else -1
+        iv_c = None
+        iv_ptr = None
+        if init_var is not None:
+            iv = float(init_var)
+            if not math.isfinite(iv) or iv < 0.0:
+                raise ValueError(f"init_var must be finite and >= 0.0, got {init_var!r}")
+            iv_c = ctypes.c_double(iv)
+            iv_ptr = ctypes.byref(iv_c)
+
+        mat, use_cuda = self._prepare_pgbm_matrix(
+            data, validate_features, device, start_iteration, num_iteration, kwargs
+        )
+        nrow, ncol = mat.shape
+        y = np.ascontiguousarray(np.asarray(label, dtype=np.float64)).ravel()
+        if y.shape[0] != nrow:
+            raise ValueError(f"label length ({y.shape[0]}) does not match data rows ({nrow})")
+        w_ptr = None
+        if sample_weight is not None:
+            w = np.ascontiguousarray(np.asarray(sample_weight, dtype=np.float64)).ravel()
+            if w.shape[0] != nrow:
+                raise ValueError(f"sample_weight length ({w.shape[0]}) does not match data rows ({nrow})")
+            w_ptr = w.ctypes.data_as(ctypes.POINTER(ctypes.c_double))
+
+        is_row_major = 1 if mat.flags.c_contiguous else 0
+        ptr_data = mat.ctypes.data_as(ctypes.c_void_p)
+        type_ptr_data = _C_API_DTYPE_FLOAT32 if mat.dtype == np.float32 else _C_API_DTYPE_FLOAT64
+        param_str = _c_str(_param_dict_to_str(kwargs)) if kwargs else _EMPTY_C_STR
+
+        out_corr = ctypes.c_double(0.0)
+        out_nll = ctypes.c_double(0.0)
+        _safe_call(
+            _LIB.FLC_BoosterCalibratePGBM(
+                self._handle,
+                ptr_data,
+                ctypes.c_int(type_ptr_data),
+                ctypes.c_int32(nrow),
+                ctypes.c_int32(ncol),
+                ctypes.c_int(is_row_major),
+                y.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+                w_ptr,
+                ctypes.c_int(start_iteration),
+                ctypes.c_int(num_iteration),
+                iv_ptr,
+                ctypes.c_int(1 if raw_score else 0),
+                ctypes.c_int(1 if use_cuda else 0),
+                ctypes.c_int(1 if update_booster else 0),
+                param_str,
+                ctypes.byref(out_corr),
+                ctypes.byref(out_nll),
+            )
+        )
+        return float(out_corr.value), float(out_nll.value)
+
+    def predict_dist_interval(
+        self,
+        data: _FALCATA_PredictDataType,
+        *,
+        alpha: float = 0.1,
+        family: Optional[str] = None,
+        start_iteration: int = 0,
+        num_iteration: Optional[int] = None,
+        validate_features: bool = False,
+        device: Optional[str] = None,
+        **kwargs: Any,
+    ) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """Predict exact ``(1 - alpha)`` central quantile intervals for a distributional Booster.
+
+        Delegates quantile inversion to the native C++ core (``FLC_BoosterDistributionalIntervals``)
+        using the Booster's authoritative stored objective metadata. Supports ``normal``,
+        ``laplace``, ``lognormal``, and ``student_t`` families with zero SciPy dependency.
+
+        Parameters
+        ----------
+        data : numpy.ndarray, pandas.DataFrame, or scipy.sparse matrix
+            2D feature matrix to predict.
+        alpha : float, optional (default=0.1)
+            Miscoverage level strictly in ``(0, 1)`` (e.g. ``0.1`` for 90% intervals).
+        family : str or None, optional (default=None)
+            Optional distribution family assertion; if provided, must match the Booster's
+            authoritative native distributional family.
+        start_iteration : int, optional (default=0)
+            Start index of iteration to predict.
+        num_iteration : int or None, optional (default=None)
+            Number of iterations to predict.
+        validate_features : bool, optional (default=False)
+            If True and ``data`` is a pandas DataFrame, verify feature names match training.
+        device : str or None, optional (default=None)
+            ``"cpu"``, ``"cuda"``/``"gpu"``, or ``None``.
+        **kwargs
+            Additional arguments forwarded to :meth:`predict` (excluding ``raw_score``,
+            ``pred_leaf``, ``pred_contrib``, and ``pred_early_stop``).
+
+        Returns
+        -------
+        point : numpy.ndarray of shape (nrow,)
+            Point prediction (location for normal/laplace/student_t; median ``exp(loc)`` for lognormal).
+        lower : numpy.ndarray of shape (nrow,)
+            Lower ``alpha / 2`` quantile bound.
+        upper : numpy.ndarray of shape (nrow,)
+            Upper ``1 - alpha / 2`` quantile bound.
+        """
+        if isinstance(alpha, bool) or not isinstance(alpha, (int, float, np.floating, np.integer)):
+            raise TypeError(f"alpha must be a finite real number in (0, 1), got {type(alpha).__name__}")
+        alpha_f = float(alpha)
+        if not math.isfinite(alpha_f) or not (0.0 < alpha_f < 1.0):
+            raise ValueError(f"alpha must be finite and strictly in (0, 1), got {alpha!r}")
+        for forbidden in ("raw_score", "pred_leaf", "pred_contrib", "pred_early_stop"):
+            if forbidden in kwargs and kwargs[forbidden]:
+                raise ValueError(f"predict_dist_interval does not support {forbidden}=True.")
+            kwargs.pop(forbidden, None)
+
+        raw_preds = self.predict(
+            data,
+            start_iteration=start_iteration,
+            num_iteration=num_iteration,
+            raw_score=False,
+            validate_features=validate_features,
+            device=device,
+            **kwargs,
+        )
+        if not isinstance(raw_preds, np.ndarray):
+            if hasattr(raw_preds, "get") and callable(raw_preds.get):
+                raw_preds = raw_preds.get()
+            elif hasattr(raw_preds, "detach") and hasattr(raw_preds, "cpu"):
+                raw_preds = raw_preds.detach().cpu().numpy()
+            else:
+                raise TypeError(
+                    f"predict_dist_interval expects host numpy predictions, got {type(raw_preds).__name__}; "
+                    "pass a host array or specify device='cpu'/'cuda' with host inputs."
+                )
+        preds = np.ascontiguousarray(raw_preds, dtype=np.float64)
+        if preds.ndim != 2:
+            raise ValueError(f"Expected 2D distributional parameter array, got shape {preds.shape}")
+        nrow, ncol = int(preds.shape[0]), int(preds.shape[1])
+        out_point = np.empty(nrow, dtype=np.float64)
+        out_lower = np.empty(nrow, dtype=np.float64)
+        out_upper = np.empty(nrow, dtype=np.float64)
+        fam_c = _c_str(str(family)) if family is not None else None
+        _safe_call(
+            _LIB.FLC_BoosterDistributionalIntervals(
+                self._handle,
+                preds.ctypes.data_as(ctypes.POINTER(ctypes.c_double)) if nrow > 0 else None,
+                ctypes.c_int64(nrow),
+                ctypes.c_int32(ncol),
+                ctypes.c_double(alpha_f),
+                fam_c,
+                out_point.ctypes.data_as(ctypes.POINTER(ctypes.c_double)) if nrow > 0 else None,
+                out_lower.ctypes.data_as(ctypes.POINTER(ctypes.c_double)) if nrow > 0 else None,
+                out_upper.ctypes.data_as(ctypes.POINTER(ctypes.c_double)) if nrow > 0 else None,
+            )
+        )
+        return out_point, out_lower, out_upper
 
     def refit(
         self,
@@ -7815,6 +9360,7 @@ class Booster:
         dataset_params: Optional[Dict[str, Any]] = None,
         free_raw_data: bool = True,
         validate_features: bool = False,
+        constraint_group: Optional[_FALCATA_PositionType] = None,
         **kwargs: Any,
     ) -> "Booster":
         """Refit the existing Booster by new data.
@@ -7884,6 +9430,21 @@ class Booster:
             # below would otherwise fail with an opaque metadata-inconsistency
             # error
             raise FalcataError("refit() is unsupported for vector-leaf models.")
+        if self.has_cat_ctr_pool:
+            raise FalcataError(
+                "refit() is not supported directly on a Booster with an embedded CatCTR pool; "
+                "call clear_cat_ctr_pool(), refit on the transformed features, and re-attach with set_cat_ctr_pool()."
+            )
+        if self.has_feature_pool:
+            raise FalcataError(
+                "refit() is not supported directly on a Booster with an embedded FeaturePool; "
+                "call clear_feature_pool(), refit on the transformed features, and re-attach with set_feature_pool()."
+            )
+        if self.has_oblique_pool:
+            raise FalcataError(
+                "refit() is not supported directly on a Booster with an embedded oblique pool; "
+                "call clear_oblique_pool(), refit on the transformed features, and re-attach with set_oblique_pool()."
+            )
         if self.__set_objective_to_none:
             raise FalcataError("Cannot refit due to null objective function.")
         if dataset_params is None:
@@ -7946,6 +9507,7 @@ class Booster:
             categorical_feature=categorical_feature,
             params=new_params,
             free_raw_data=free_raw_data,
+            constraint_group=constraint_group,
         )
         new_params["refit_decay_rate"] = decay_rate
         new_booster = Booster(new_params, train_set)
@@ -8057,6 +9619,497 @@ class Booster:
             )
         )
         return out_num_feature.value
+
+    @property
+    def is_composite(self) -> bool:
+        """Whether this Booster wraps a native C++ ``CompositeBoosting``."""
+        if self._handle is None:
+            return False
+        out_comp = ctypes.c_int(0)
+        _safe_call(_LIB.FLC_BoosterIsComposite(self._handle, ctypes.byref(out_comp), None))
+        return bool(out_comp.value)
+
+    @property
+    def composite_kind(self) -> Optional[str]:
+        """Return ``'additive_residual'``, ``'l2_residual_stack'``, or ``None`` if non-composite."""
+        if self._handle is None:
+            return None
+        out_comp = ctypes.c_int(0)
+        out_kind = ctypes.c_int(-1)
+        _safe_call(_LIB.FLC_BoosterIsComposite(self._handle, ctypes.byref(out_comp), ctypes.byref(out_kind)))
+        if not out_comp.value:
+            return None
+        if out_kind.value == 0:
+            return "additive_residual"
+        if out_kind.value == 1:
+            return "l2_residual_stack"
+        return None
+
+    @classmethod
+    def create_composite_additive(
+        cls,
+        primary: Optional["Booster"],
+        secondary: "Booster",
+        *,
+        clip_bounds: Optional[Tuple[float, float]] = None,
+        fallback_intercept: float = 0.0,
+        objective: Optional[str] = None,
+    ) -> "Booster":
+        """Create a native C++ additive-residual ``CompositeBoosting`` Booster.
+
+        Evaluates ``primary_raw(X) + clip(secondary_raw(X), clip_lo, clip_hi)`` natively in C++
+        and applies ``objective_function->ConvertOutput(...)`` once.
+        """
+        if secondary is None or secondary._handle is None:
+            raise ValueError("secondary must be a valid Booster")
+        if primary is not None and primary._handle is None:
+            raise ValueError("primary must be a valid Booster or None")
+        if primary is not None:
+            p_pcat = primary.pandas_categorical
+            s_pcat = secondary.pandas_categorical
+            if p_pcat is not None and s_pcat is not None and p_pcat != s_pcat:
+                raise ValueError(
+                    "primary and secondary have incompatible pandas_categorical schemas; "
+                    "both submodels must share the same categorical encoding."
+                )
+        has_clip = 0
+        clip_lo = 0.0
+        clip_hi = 0.0
+        if clip_bounds is not None:
+            bounds_tuple = tuple(clip_bounds)
+            if len(bounds_tuple) != 2:
+                raise ValueError(f"clip_bounds must be a 2-tuple (lo, hi), got length {len(bounds_tuple)}")
+            has_clip = 1
+            clip_lo = float(bounds_tuple[0])
+            clip_hi = float(bounds_tuple[1])
+        out_handle = ctypes.c_void_p()
+        _safe_call(
+            _LIB.FLC_BoosterCreateCompositeAdditive(
+                primary._handle if primary is not None else ctypes.c_void_p(0),
+                secondary._handle,
+                ctypes.c_int(has_clip),
+                ctypes.c_double(clip_lo),
+                ctypes.c_double(clip_hi),
+                ctypes.c_double(float(fallback_intercept)),
+                _c_str(objective) if objective else None,
+                ctypes.byref(out_handle),
+            )
+        )
+        bst = cls._from_handle(out_handle)
+        if primary is not None:
+            n_raw = bst.num_feature()
+            p_names = primary.feature_name()[:n_raw]
+            s_names = secondary.feature_name()[:n_raw]
+            if len(p_names) == n_raw and len(s_names) == n_raw and p_names != s_names:
+                raise ValueError(f"primary and secondary raw feature names do not match: {p_names!r} != {s_names!r}")
+        pcat = (
+            primary.pandas_categorical
+            if (primary is not None and primary.pandas_categorical is not None)
+            else secondary.pandas_categorical
+        )
+        if pcat is not None:
+            bst.pandas_categorical = deepcopy(pcat)
+        return bst
+
+    @classmethod
+    def create_composite_l2_stack(
+        cls,
+        l1_strided: "Booster",
+        l2_residual: "Booster",
+        *,
+        weights: Iterable[float],
+        intercept: float = 0.0,
+        sig_scale: float = 1.0,
+        top_col_indices: Iterable[int] = (),
+        objective: Optional[str] = None,
+    ) -> "Booster":
+        """Create a native C++ L2 residual stacked ``CompositeBoosting`` Booster.
+
+        Evaluates the L1 strided Booster, assembles L2 meta-features natively in C++, evaluates
+        the L2 residual Booster, adds ``(z_l1 / sig_scale) + delta``, and applies
+        ``objective_function->ConvertOutput(...)`` once.
+        """
+        if l1_strided is None or l1_strided._handle is None:
+            raise ValueError("l1_strided must be a valid Booster")
+        if l2_residual is None or l2_residual._handle is None:
+            raise ValueError("l2_residual must be a valid Booster")
+        w_arr = np.ascontiguousarray([float(v) for v in weights], dtype=np.float64)
+        if w_arr.ndim != 1 or w_arr.size == 0:
+            raise ValueError("weights must be a non-empty 1-D sequence")
+        parsed_top: List[int] = []
+        for c in top_col_indices:
+            if isinstance(c, (bool, np.bool_)):
+                raise ValueError(f"top_col_indices must contain integer column indices, got {c!r}")
+            try:
+                parsed_top.append(operator.index(c))
+            except TypeError as exc:
+                raise ValueError(f"top_col_indices must contain integer column indices, got {c!r}") from exc
+        top_arr = np.ascontiguousarray(parsed_top, dtype=np.int32)
+        top_ptr = top_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)) if top_arr.size > 0 else None
+        out_handle = ctypes.c_void_p()
+        _safe_call(
+            _LIB.FLC_BoosterCreateCompositeL2Stack(
+                l1_strided._handle,
+                l2_residual._handle,
+                w_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+                ctypes.c_int(int(w_arr.size)),
+                ctypes.c_double(float(intercept)),
+                ctypes.c_double(float(sig_scale)),
+                top_ptr,
+                ctypes.c_int(int(top_arr.size)),
+                _c_str(objective) if objective else None,
+                ctypes.byref(out_handle),
+            )
+        )
+        bst = cls._from_handle(out_handle)
+        if l1_strided.pandas_categorical is not None:
+            bst.pandas_categorical = deepcopy(l1_strided.pandas_categorical)
+        return bst
+
+    @property
+    def has_cat_ctr_pool(self) -> bool:
+        """Whether this Booster has an embedded native CatBoost-style categorical CTR pool."""
+        has_pool = ctypes.c_int(0)
+        _safe_call(_LIB.FLC_BoosterHasCatCTRPool(self._handle, ctypes.byref(has_pool), None, None))
+        return bool(has_pool.value)
+
+    def cat_ctr_pool_info(self) -> Optional[Tuple[int, int]]:
+        """Return ``(num_raw_features, num_ctr_features)`` if a CatCTR pool is embedded, else ``None``."""
+        has_pool = ctypes.c_int(0)
+        num_raw = ctypes.c_int32(0)
+        num_ctr = ctypes.c_int32(0)
+        _safe_call(
+            _LIB.FLC_BoosterHasCatCTRPool(
+                self._handle,
+                ctypes.byref(has_pool),
+                ctypes.byref(num_raw),
+                ctypes.byref(num_ctr),
+            )
+        )
+        if not has_pool.value:
+            return None
+        return (int(num_raw.value), int(num_ctr.value))
+
+    def set_cat_ctr_pool(self, pool: Any) -> "Booster":
+        """Embed a fitted ``CatCTRPool`` natively inside this C++ Booster.
+
+        Once attached, ``predict()`` on CPU and CUDA accepts raw ``num_raw_features`` input
+        columns directly (NumPy, pandas DataFrames with categoricals, CuPy/PyTorch CUDA
+        tensors, CSR/CSC) and computes 1-way & 2-way CTR lookup tables natively in C++/CUDA
+        before any embedded oblique pool. Persists across ``save_model()`` (text & ``.falb``),
+        ``model_to_string()``, and pickling.
+        """
+        handle = getattr(pool, "_handle", None) if pool is not None else None
+        if pool is not None and handle is None:
+            raise FalcataError("CatCTRPool must be fitted before attaching to a Booster.")
+        _safe_call(
+            _LIB.FLC_BoosterSetCatCTRPool(
+                self._handle,
+                handle if handle is not None else ctypes.c_void_p(0),
+            )
+        )
+        self._clear_fast_predict_cache()
+        return self
+
+    def clear_cat_ctr_pool(self) -> "Booster":
+        """Remove any embedded CatBoost CTR pool from this Booster."""
+        _safe_call(_LIB.FLC_BoosterSetCatCTRPool(self._handle, ctypes.c_void_p(0)))
+        self._clear_fast_predict_cache()
+        return self
+
+    @property
+    def has_feature_pool(self) -> bool:
+        """Whether this Booster has an embedded native FeaturePool (interactions + group-by aggregations)."""
+        has_pool = ctypes.c_int(0)
+        _safe_call(_LIB.FLC_BoosterHasFeaturePool(self._handle, ctypes.byref(has_pool), None, None))
+        return bool(has_pool.value)
+
+    def feature_pool_info(self) -> Optional[Tuple[int, int]]:
+        """Return ``(num_input_features, num_generated_features)`` if a FeaturePool is embedded, else ``None``."""
+        has_pool = ctypes.c_int(0)
+        num_in = ctypes.c_int32(0)
+        num_gen = ctypes.c_int32(0)
+        _safe_call(
+            _LIB.FLC_BoosterHasFeaturePool(
+                self._handle,
+                ctypes.byref(has_pool),
+                ctypes.byref(num_in),
+                ctypes.byref(num_gen),
+            )
+        )
+        if not has_pool.value:
+            return None
+        return (int(num_in.value), int(num_gen.value))
+
+    def set_feature_pool(self, pool: Any) -> "Booster":
+        """Embed a fitted ``FeaturePool`` natively inside this C++ Booster.
+
+        When composing multiple embedded pools, attach them in reverse execution order:
+        ``set_oblique_pool()`` -> ``set_feature_pool()`` -> ``set_cat_ctr_pool()``.
+        """
+        if pool is not None:
+            from .feature_pool import FeaturePool  # noqa: PLC0415
+
+            if not isinstance(pool, FeaturePool):
+                raise TypeError(f"pool must be a FeaturePool or None, got {type(pool).__name__}")
+            handle = pool._handle
+            if handle is None:
+                raise FalcataError("FeaturePool must be fitted before attaching to a Booster.")
+        else:
+            handle = None
+        _safe_call(
+            _LIB.FLC_BoosterSetFeaturePool(
+                self._handle,
+                handle if handle is not None else ctypes.c_void_p(0),
+            )
+        )
+        self._clear_fast_predict_cache()
+        return self
+
+    def clear_feature_pool(self) -> "Booster":
+        """Remove any embedded FeaturePool from this Booster."""
+        _safe_call(_LIB.FLC_BoosterSetFeaturePool(self._handle, ctypes.c_void_p(0)))
+        self._clear_fast_predict_cache()
+        return self
+
+    @property
+    def has_oblique_pool(self) -> bool:
+        """Whether this Booster has an embedded native sparse oblique projection pool."""
+        has_pool = ctypes.c_int(0)
+        _safe_call(_LIB.FLC_BoosterHasObliquePool(self._handle, ctypes.byref(has_pool), None, None))
+        return bool(has_pool.value)
+
+    def oblique_pool_info(self) -> Optional[Tuple[int, int]]:
+        """Return ``(num_raw_features, num_projections)`` if an oblique pool is embedded, else ``None``."""
+        has_pool = ctypes.c_int(0)
+        num_raw = ctypes.c_int32(0)
+        num_proj = ctypes.c_int32(0)
+        _safe_call(
+            _LIB.FLC_BoosterHasObliquePool(
+                self._handle,
+                ctypes.byref(has_pool),
+                ctypes.byref(num_raw),
+                ctypes.byref(num_proj),
+            )
+        )
+        if not has_pool.value:
+            return None
+        return (int(num_raw.value), int(num_proj.value))
+
+    def set_oblique_pool(
+        self,
+        pool: Any,
+        *,
+        num_raw_features: Optional[int] = None,
+        raw_col_indices: Optional[Union[List[int], Tuple[int, ...], np.ndarray]] = None,
+        zero_terms: bool = False,
+        na_summary_blocks: int = 0,
+        na_raw_limit: int = 0,
+    ) -> "Booster":
+        """Embed a fitted ``ObliquePool`` (and/or row-missingness summary) natively inside this C++ Booster.
+
+        Once attached, ``predict()`` on CPU and CUDA accepts raw ``num_raw_features`` input
+        columns directly (NumPy, pandas DataFrames with categoricals, CuPy/PyTorch CUDA
+        tensors, CSR/CSC) and computes oblique projections and optional NA summary counts
+        natively in C++/CUDA without any external sidecar or Python transform. Persists across
+        ``save_model()`` (text & ``.falb``), ``model_to_string()``, and pickling.
+
+        Parameters
+        ----------
+        pool : ObliquePool or None
+            Fitted ``ObliquePool`` instance (may be ``None`` when ``na_summary_blocks > 0``).
+        num_raw_features : int or None, optional (default=None)
+            Total raw input column count (including non-projected/categorical columns).
+            Defaults to ``pool.num_features_``.
+        raw_col_indices : sequence of int or None, optional (default=None)
+            Mapping from each pool numeric column ``0..pool.num_features_-1`` to its raw
+            input column index in ``0..num_raw_features-1`` (required when ``num_raw_features``
+            differs from ``pool.num_features_``).
+        zero_terms : bool, optional (default=False)
+            If True, attach a zero-term schema placeholder (zero projection compute) when
+            all oblique trees were pruned out of the model.
+        na_summary_blocks : int, optional (default=0)
+            Number of column-block missingness summary counts appended after projections
+            (``1 + na_summary_blocks`` features: ``[total_na, blk_0_na, ...]``). 0 disables.
+        na_raw_limit : int, optional (default=0)
+            Number of leading raw columns scanned for NaN (0 scans all ``num_raw_features``).
+        """
+        na_blocks = int(na_summary_blocks)
+        na_lim = int(na_raw_limit)
+        rg_offsets_raw: Optional[np.ndarray] = None
+        rg_knots_x_raw: Optional[np.ndarray] = None
+        rg_knots_z_raw: Optional[np.ndarray] = None
+        if pool is None:
+            if na_blocks <= 0:
+                raise ValueError("pool cannot be None unless na_summary_blocks > 0")
+            if num_raw_features is None or int(num_raw_features) < 1:
+                raise ValueError("num_raw_features (>= 1) is required when pool is None")
+            n_raw = int(num_raw_features)
+            n_proj = 0
+            center = np.zeros(n_raw, dtype=np.float64)
+            scale = np.ones(n_raw, dtype=np.float64)
+            offsets = np.zeros(1, dtype=np.int64)
+            cols = np.empty(0, dtype=np.int32)
+            weights = np.empty(0, dtype=np.float64)
+        else:
+            if getattr(pool, "feature_idx_", None) is None or getattr(pool, "weights_", None) is None:
+                raise FalcataError("ObliquePool must be fitted before attaching to a Booster.")
+            pool_n_feat = int(pool.num_features_)
+            n_proj = int(pool.num_projections)
+            n_raw = pool_n_feat if num_raw_features is None else int(num_raw_features)
+            if raw_col_indices is not None:
+                col_map = np.asarray(list(raw_col_indices), dtype=np.int32)
+                if col_map.ndim != 1 or len(col_map) != pool_n_feat:
+                    raise ValueError(
+                        f"raw_col_indices must have length {pool_n_feat} (pool.num_features_), got {col_map.shape}"
+                    )
+                if np.any(col_map < 0) or np.any(col_map >= n_raw):
+                    raise ValueError(f"raw_col_indices entries must lie in [0, {n_raw})")
+                if len(np.unique(col_map)) != pool_n_feat:
+                    raise ValueError("raw_col_indices must not contain duplicate column indices")
+            elif n_raw != pool_n_feat:
+                raise ValueError(
+                    f"raw_col_indices is required when num_raw_features ({n_raw}) != pool.num_features_ ({pool_n_feat})"
+                )
+            else:
+                col_map = None
+
+            center = np.zeros(n_raw, dtype=np.float64)
+            scale = np.ones(n_raw, dtype=np.float64)
+            if zero_terms:
+                split_imp = self.feature_importance(importance_type="split")
+                if n_raw + n_proj <= len(split_imp) and int(np.sum(split_imp[n_raw : n_raw + n_proj])) > 0:
+                    raise ValueError(
+                        "zero_terms=True cannot be used when trees still split on oblique projection columns."
+                    )
+                offsets = np.zeros(n_proj + 1, dtype=np.int64)
+                cols = np.empty(0, dtype=np.int32)
+                weights = np.empty(0, dtype=np.float64)
+            else:
+                pool_center = np.asarray(pool.center_, dtype=np.float64)
+                pool_scale = np.asarray(pool.scale_, dtype=np.float64)
+                if pool_center.shape != (pool_n_feat,) or pool_scale.shape != (pool_n_feat,):
+                    raise ValueError(
+                        f"pool.center_ {pool_center.shape} and pool.scale_ {pool_scale.shape} "
+                        f"must have shape ({pool_n_feat},)"
+                    )
+                if col_map is None:
+                    center[:] = pool_center
+                    scale[:] = pool_scale
+                else:
+                    center[col_map] = pool_center
+                    scale[col_map] = pool_scale
+                lengths = [len(idx) for idx in pool.feature_idx_]
+                offsets = np.zeros(n_proj + 1, dtype=np.int64)
+                np.cumsum(lengths, out=offsets[1:])
+                total_terms = int(offsets[-1])
+                if total_terms > 0:
+                    raw_idx = np.ascontiguousarray(np.concatenate(pool.feature_idx_), dtype=np.int32)
+                    cols = np.ascontiguousarray(col_map[raw_idx], dtype=np.int32) if col_map is not None else raw_idx
+                    weights = np.ascontiguousarray(np.concatenate(pool.weights_), dtype=np.float64)
+                else:
+                    cols = np.empty(0, dtype=np.int32)
+                    weights = np.empty(0, dtype=np.float64)
+                if getattr(pool, "has_rank_gauss_", False) and total_terms > 0:
+                    from .oblique import _validate_rank_gauss_arrays  # noqa: PLC0415
+
+                    p_rg_off, _, _ = _validate_rank_gauss_arrays(
+                        pool_n_feat,
+                        getattr(pool, "rg_offsets_", None),
+                        getattr(pool, "rg_knots_x_", None),
+                        getattr(pool, "rg_knots_z_", None),
+                    )
+                    p_rg_x = np.ascontiguousarray(pool.rg_knots_x_, dtype=np.float64)
+                    p_rg_z = np.ascontiguousarray(pool.rg_knots_z_, dtype=np.float64)
+                    if len(p_rg_x) == 0:
+                        pass
+                    elif col_map is None:
+                        rg_offsets_raw = p_rg_off
+                        rg_knots_x_raw = p_rg_x
+                        rg_knots_z_raw = p_rg_z
+                    else:
+                        raw_x_by_col: List[Optional[np.ndarray]] = [None] * n_raw
+                        raw_z_by_col: List[Optional[np.ndarray]] = [None] * n_raw
+                        for pi in range(pool_n_feat):
+                            lo, hi = int(p_rg_off[pi]), int(p_rg_off[pi + 1])
+                            if hi > lo:
+                                rc = int(col_map[pi])
+                                raw_x_by_col[rc] = p_rg_x[lo:hi]
+                                raw_z_by_col[rc] = p_rg_z[lo:hi]
+                        rg_offsets_raw = np.zeros(n_raw + 1, dtype=np.int64)
+                        x_chunks: List[np.ndarray] = []
+                        z_chunks: List[np.ndarray] = []
+                        acc_k = 0
+                        for rc in range(n_raw):
+                            xc = raw_x_by_col[rc]
+                            zc = raw_z_by_col[rc]
+                            if xc is not None and zc is not None:
+                                acc_k += len(xc)
+                                x_chunks.append(xc)
+                                z_chunks.append(zc)
+                            rg_offsets_raw[rc + 1] = acc_k
+                        if x_chunks:
+                            rg_knots_x_raw = np.ascontiguousarray(np.concatenate(x_chunks), dtype=np.float64)
+                            rg_knots_z_raw = np.ascontiguousarray(np.concatenate(z_chunks), dtype=np.float64)
+                        else:
+                            rg_offsets_raw = None
+
+        cols_ptr = ctypes.c_void_p(int(cols.ctypes.data) if len(cols) > 0 else 0)
+        weights_ptr = ctypes.c_void_p(int(weights.ctypes.data) if len(weights) > 0 else 0)
+        if rg_offsets_raw is not None and rg_knots_x_raw is not None and rg_knots_z_raw is not None:
+            _safe_call(
+                _LIB.FLC_BoosterSetObliquePoolV2(
+                    self._handle,
+                    ctypes.c_int32(n_raw),
+                    ctypes.c_int32(n_proj),
+                    ctypes.c_void_p(int(offsets.ctypes.data)),
+                    cols_ptr,
+                    weights_ptr,
+                    ctypes.c_void_p(int(center.ctypes.data)),
+                    ctypes.c_void_p(int(scale.ctypes.data)),
+                    ctypes.c_int32(na_blocks),
+                    ctypes.c_int32(na_lim),
+                    ctypes.c_void_p(int(rg_offsets_raw.ctypes.data)),
+                    ctypes.c_void_p(int(rg_knots_x_raw.ctypes.data)),
+                    ctypes.c_void_p(int(rg_knots_z_raw.ctypes.data)),
+                )
+            )
+        elif na_blocks > 0 or na_lim > 0 or n_proj == 0:
+            _safe_call(
+                _LIB.FLC_BoosterSetObliquePoolEx(
+                    self._handle,
+                    ctypes.c_int32(n_raw),
+                    ctypes.c_int32(n_proj),
+                    ctypes.c_void_p(int(offsets.ctypes.data)),
+                    cols_ptr,
+                    weights_ptr,
+                    ctypes.c_void_p(int(center.ctypes.data)),
+                    ctypes.c_void_p(int(scale.ctypes.data)),
+                    ctypes.c_int32(na_blocks),
+                    ctypes.c_int32(na_lim),
+                )
+            )
+        else:
+            _safe_call(
+                _LIB.FLC_BoosterSetObliquePool(
+                    self._handle,
+                    ctypes.c_int32(n_raw),
+                    ctypes.c_int32(n_proj),
+                    ctypes.c_void_p(int(offsets.ctypes.data)),
+                    cols_ptr,
+                    weights_ptr,
+                    ctypes.c_void_p(int(center.ctypes.data)),
+                    ctypes.c_void_p(int(scale.ctypes.data)),
+                )
+            )
+        self._clear_fast_predict_cache()
+        return self
+
+    def clear_oblique_pool(self) -> "Booster":
+        """Remove any embedded sparse oblique projection pool from this Booster."""
+        _safe_call(_LIB.FLC_BoosterClearObliquePool(self._handle))
+        self._clear_fast_predict_cache()
+        return self
 
     def feature_name(self) -> List[str]:
         """Get names of features.
@@ -8375,7 +10428,11 @@ class Booster:
                     )
                 self.__name_inner_eval = [string_buffers[i].value.decode("utf-8") for i in range(self.__num_inner_eval)]
                 self.__higher_better_inner_eval = [
-                    name.startswith(("auc", "ndcg@", "map@", "average_precision")) for name in self.__name_inner_eval
+                    name == "r2"
+                    or name.startswith(
+                        ("auc", "ndcg@", "map@", "average_precision", "c_index", "era_corr", "era_sharpe")
+                    )
+                    for name in self.__name_inner_eval
                 ]
 
 
@@ -8534,7 +10591,6 @@ def predict_many(
     for i in range(n):
         if c_len[i] != parts[i][3] * widths[i]:
             raise FalcataError(f"predict_many: job {i} wrote {c_len[i]} values, expected {parts[i][3] * widths[i]}")
-    _CUDA_PREDICTOR_LOADED.add(_gpu_device_key(kwargs))
     return outs
 
 

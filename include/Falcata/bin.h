@@ -147,6 +147,28 @@ class BinMapper {
     }
   }
 
+  inline double min_val() const { return min_val_; }
+  inline double max_val() const { return max_val_; }
+
+  /*! \brief Finite midpoint representative value for numerical bin \p bin (NaN for the missing bin). */
+  inline double BinRepresentativeValue(uint32_t bin) const {
+    if (bin_type_ != BinType::NumericalBin || num_bin_ <= 0) {
+      return BinToValue(bin);
+    }
+    const int valid_nb = (missing_type_ == MissingType::NaN) ? (num_bin_ - 1) : num_bin_;
+    if (static_cast<int>(bin) >= valid_nb) {
+      return std::numeric_limits<double>::quiet_NaN();
+    }
+    if (valid_nb <= 1) {
+      return min_val_;
+    }
+    const double lo = (bin == 0) ? min_val_ : bin_upper_bound_[bin - 1];
+    const double raw_hi = bin_upper_bound_[bin];
+    const double hi = std::isfinite(raw_hi) ? raw_hi : max_val_;
+    const double flo = std::isfinite(lo) ? lo : min_val_;
+    return 0.5 * (flo + hi);
+  }
+
   /*! \brief Numerical bin upper bounds (empty for categorical bins) */
   inline const std::vector<double>& bin_upper_bound() const {
     return bin_upper_bound_;
@@ -206,9 +228,11 @@ class BinMapper {
   * \param use_missing True to enable missing value handle
   * \param zero_as_missing True to use zero as missing value
   * \param forced_upper_bounds Vector of split points that must be used (if this has size less than max_bin, remaining splits are found by the algorithm)
+  * \param tail_bin_fraction Fraction of ``max_bin`` reserved for the bottom/top 2% tails (0.0 disables)
   */
   void FindBin(const double* values, int num_values, size_t total_sample_cnt, int max_bin, int min_data_in_bin, int min_split_data, bool pre_filter, BinType bin_type,
-               bool use_missing, bool zero_as_missing, const std::vector<double>& forced_upper_bounds);
+               bool use_missing, bool zero_as_missing, const std::vector<double>& forced_upper_bounds,
+               double tail_bin_fraction = 0.0, int max_cat_bins = 0);
 
   /*!
   * \brief Serializing this object to buffer

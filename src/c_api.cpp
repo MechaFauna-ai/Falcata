@@ -21,6 +21,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cinttypes>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -33,6 +34,9 @@
 #include <utility>
 #include <vector>
 
+
+#include "boosting/composite_boosting.hpp"
+#include "boosting/gbdt.h"
 #include "c_api_booster_internal.hpp"
 #include "c_api_internal.hpp"
 
@@ -188,6 +192,10 @@ void Booster::CheckDatasetResetConfig(
       new_config.max_bin != old_config.max_bin) {
     Log::Fatal("Cannot change max_bin after constructed Dataset handle.");
   }
+  if (new_param.count("max_cat_bins") &&
+      new_config.max_cat_bins != old_config.max_cat_bins) {
+    Log::Fatal("Cannot change max_cat_bins after constructed Dataset handle.");
+  }
   if (new_param.count("max_bin_by_feature") &&
       new_config.max_bin_by_feature != old_config.max_bin_by_feature) {
     Log::Fatal(
@@ -204,6 +212,11 @@ void Booster::CheckDatasetResetConfig(
       new_config.min_data_in_bin != old_config.min_data_in_bin) {
     Log::Fatal(
         "Cannot change min_data_in_bin after constructed Dataset handle.");
+  }
+  if (new_param.count("tail_bin_fraction") &&
+      new_config.tail_bin_fraction != old_config.tail_bin_fraction) {
+    Log::Fatal(
+        "Cannot change tail_bin_fraction after constructed Dataset handle.");
   }
   if (new_param.count("use_missing") &&
       new_config.use_missing != old_config.use_missing) {
@@ -285,6 +298,12 @@ void Booster::CheckDatasetResetConfig(
   if (new_param.count("linear_tree") && new_config.linear_tree != old_config.linear_tree) {
     Log::Fatal("Cannot change linear_tree after constructed Dataset handle.");
   }
+  if (new_param.count("split_axis") &&
+      new_config.split_axis == std::string("sparse_oblique") &&
+      old_config.split_axis != std::string("sparse_oblique") &&
+      !old_config.linear_tree) {
+    Log::Fatal("Cannot enable split_axis=sparse_oblique after constructed Dataset handle.");
+  }
   if (new_param.count("precise_float_parser") &&
       new_config.precise_float_parser != old_config.precise_float_parser) {
     Log::Fatal("Cannot change precise_float_parser after constructed Dataset handle.");
@@ -311,6 +330,14 @@ void Booster::ResetConfig(const char* parameters) {
   // gradient discretizer, crashed in BeforeTrain (Booster.update with a custom objective resets objective=none).
   if (param.count("quant_mode") == 0 && param.count("use_quantized_grad") == 0 && train_data_ != nullptr) {
     param["quant_mode"] = config_.quant_mode;
+  }
+  // Carry linear_tree so resetting linear_split_gain=true on an existing linear_tree=true booster validates cleanly.
+  if (param.count("linear_tree") == 0 && train_data_ != nullptr && config_.linear_tree) {
+    param["linear_tree"] = "true";
+  }
+  // Carry strict_params so a strict booster continues rejecting unknown keys on reset_parameter unless overridden.
+  if (param.count("strict_params") == 0 && config_.strict_params) {
+    param["strict_params"] = "true";
   }
   Config new_config;
   new_config.Set(param);
@@ -352,15 +379,40 @@ void Booster::ResetConfig(const char* parameters) {
                  config_.use_quantized_grad ? "true" : "false", config_.quant_mode.c_str(),
                  reset_config.use_quantized_grad ? "true" : "false", reset_config.quant_mode.c_str());
     }
+    if (boosting_->GetCurrentIteration() > 0 &&
+        reset_config.pgbm_leaf_variance != config_.pgbm_leaf_variance) {
+      Log::Fatal("Cannot change pgbm_leaf_variance after training has started; construct a new Booster instead.");
+    }
+    if (reset_config.num_class != config_.num_class) {
+      Log::Fatal("Cannot change num_class (%d -> %d) via ResetConfig; construct a new Booster instead.",
+                 config_.num_class, reset_config.num_class);
+    }
+    if (boosting_->GetCurrentIteration() > 0 &&
+        ((config_.objective == std::string("distributional")) !=
+             (reset_config.objective == std::string("distributional")) ||
+         (config_.objective == std::string("distributional") &&
+          reset_config.dist_family != config_.dist_family))) {
+      Log::Fatal("Cannot change distributional objective/family (%s:%s -> %s:%s) after training has started; "
+                 "construct a new Booster instead.",
+                 config_.objective.c_str(), config_.dist_family.c_str(),
+                 reset_config.objective.c_str(), reset_config.dist_family.c_str());
+    }
   }
 
   // a failed reset keeps the previous parameters: without this, the rejected keys stayed in
   // config_ and were merged into every later reset (and GBDT::ResetConfig rolls its own
   // state back to the config it keeps)
   const Config previous_config(config_);
-  config_.Set(param);
+  std::unique_ptr<ObjectiveFunction> prev_objective;
+  std::vector<std::unique_ptr<Metric>> prev_train_metric;
+  std::vector<std::vector<std::unique_ptr<Metric>>> prev_valid_metrics;
+  uint64_t prev_train_data_field_version = train_data_field_version_;
+  std::vector<uint64_t> prev_valid_data_field_versions = valid_data_field_versions_;
+  bool swapped_objective_or_metrics = false;
+  bool swapped_objective = false;
 
   try {
+    config_.Set(param);
     OMP_SET_NUM_THREADS(config_.num_threads);
 
     // The objective and the metrics are built from one config: a CUDA metric converts the score only through a
@@ -371,15 +423,37 @@ void Booster::ResetConfig(const char* parameters) {
     // only the metrics, so the objective keeps its state (ranking position biases, rank_xendcg generators). These
     // are the Objective and Metric parameters of docs/Parameters.rst; num_class and metric cannot change in a reset.
     static const char* const kObjectiveParameters[] = {
-        "objective_seed", "is_unbalance", "scale_pos_weight", "sigmoid", "boost_from_average", "reg_sqrt", "alpha",
-        "fair_c", "poisson_max_delta_step", "tweedie_variance_power", "lambdarank_truncation_level",
-        "lambdarank_norm", "label_gain", "lambdarank_position_bias_regularization"};
-    static const char* const kMetricParameters[] = {"eval_at", "multi_error_top_k", "auc_mu_weights"};
+        "objective_seed", "is_unbalance", "scale_pos_weight", "sigmoid", "focal_gamma", "focal_alpha",
+        "asl_gamma_neg", "binary_pos_margin",
+        "fairness_constraint", "fairness_multiplier_lr", "multiplier_learning_rate",
+        "fairness_threshold", "fairness_decision_threshold",
+        "fairness_slack", "fairness_tolerance",
+        "fairness_multiplier_max", "fairness_dual_mode",
+        "boost_from_average", "reg_sqrt", "alpha", "quantile_alpha", "quantile_non_crossing",
+        "fair_c", "poisson_max_delta_step", "tweedie_variance_power",
+        "lambdarank_truncation_level", "lambdarank_norm", "label_gain", "lambdarank_position_bias_regularization",
+        "query_softmax_beta", "yetirank_permutations", "yetirank_decay",
+        "aft_loss_distribution", "aft_loss_distribution_scale",
+        "dist_family", "distribution", "dist_type",
+        "dist_scoring_rule", "scoring_rule",
+        "dist_natural_gradient", "natural_gradient",
+        "era_corr_eps", "era_sharpe_eps", "era_sharpe_min_weight"};
+    static const char* const kMetricParameters[] = {
+        "eval_at", "multi_error_top_k", "auc_mu_weights",
+        "fairness_threshold", "fairness_decision_threshold",
+        "dist_family", "distribution", "dist_type"};
     // a model-loaded booster has no objective or metrics to rebuild: its parameter resets only update config_
     const bool rebuild_objective =
         param.count("objective") > 0 || (train_data_ != nullptr && ResetsAnyOf(param, kObjectiveParameters));
     const bool rebuild_metrics =
         rebuild_objective || (train_data_ != nullptr && ResetsAnyOf(param, kMetricParameters));
+    if (train_data_ != nullptr) {
+      // refuse before the new objective replaces the old one
+      const GBDT* gbdt = dynamic_cast<const GBDT*>(boosting_.get());
+      if (gbdt != nullptr) {
+        gbdt->CheckTreesPerGradientForTraining(config_);
+      }
+    }
     if (rebuild_metrics) {
       // recreating the objective requires training data to initialize
       // against; a model-loaded booster has none
@@ -395,6 +469,9 @@ void Booster::ResetConfig(const char* parameters) {
           Log::Info("Using self-defined objective function");
         } else {
           objective->Init(train_data_->metadata(), train_data_->num_data());
+          if (objective_fun_ != nullptr) {
+            objective->TransferStateFrom(objective_fun_.get());
+          }
         }
       }
       auto train_metric = CreateMetrics(train_data_);
@@ -402,17 +479,23 @@ void Booster::ResetConfig(const char* parameters) {
       for (const Dataset* valid_data : valid_data_) {
         valid_metrics.push_back(CreateMetrics(valid_data));
       }
-      // then commit: the new objects replace the old ones only after GBDT holds the new pointers
+      // then commit: retain previous owners until boosting_->ResetConfig(&config_) also succeeds so
+      // any later exception rolls back both GBDT and Booster atomically
       boosting_->ResetTrainingData(train_data_, rebuild_objective ? objective.get() : objective_fun_.get(),
                                    Common::ConstPtrInVectorWrapper<Metric>(train_metric));
       for (size_t i = 0; i < valid_metrics.size(); ++i) {
         boosting_->ResetValidMetrics(static_cast<int>(i), Common::ConstPtrInVectorWrapper<Metric>(valid_metrics[i]));
       }
       if (rebuild_objective) {
+        prev_objective = std::move(objective_fun_);
         objective_fun_ = std::move(objective);
+        swapped_objective = true;
       }
+      prev_train_metric = std::move(train_metric_);
       train_metric_ = std::move(train_metric);
+      prev_valid_metrics = std::move(valid_metrics_);
       valid_metrics_ = std::move(valid_metrics);
+      swapped_objective_or_metrics = true;
       if (rebuild_objective) {
         // a metric-only rebuild keeps the objective, which may still hold the old metadata
         train_data_field_version_ = train_data_->field_version();
@@ -423,9 +506,33 @@ void Booster::ResetConfig(const char* parameters) {
     }
 
     boosting_->ResetConfig(&config_);
+    if (param.count("pgbm_tree_correlation") > 0 || param.count("tree_correlation") > 0) {
+      boosting_->SetPGBMTreeCorrelation(config_.pgbm_tree_correlation);
+    }
   } catch (...) {
     config_ = previous_config;
     OMP_SET_NUM_THREADS(config_.num_threads);
+    if (swapped_objective_or_metrics && train_data_ != nullptr) {
+      // Restore previous objective and metrics back onto boosting_ before releasing the failed ones.
+      ObjectiveFunction* restore_obj = swapped_objective ? prev_objective.get() : objective_fun_.get();
+      try {
+        boosting_->ResetTrainingData(train_data_, restore_obj,
+                                     Common::ConstPtrInVectorWrapper<Metric>(prev_train_metric));
+        for (size_t i = 0; i < prev_valid_metrics.size(); ++i) {
+          boosting_->ResetValidMetrics(static_cast<int>(i),
+                                       Common::ConstPtrInVectorWrapper<Metric>(prev_valid_metrics[i]));
+        }
+        if (swapped_objective) {
+          objective_fun_ = std::move(prev_objective);
+        }
+        train_metric_ = std::move(prev_train_metric);
+        valid_metrics_ = std::move(prev_valid_metrics);
+        train_data_field_version_ = prev_train_data_field_version;
+        valid_data_field_versions_ = std::move(prev_valid_data_field_versions);
+      } catch (...) {
+        // Best-effort rollback; rethrow the original failure.
+      }
+    }
     throw;
   }
 }
@@ -442,6 +549,12 @@ void Booster::AddValidData(const Dataset* valid_data) {
   valid_data_.push_back(valid_data);
   valid_data_field_versions_.push_back(valid_data->field_version());
   valid_metrics_.push_back(std::move(metrics));
+}
+
+std::vector<double> Booster::GetEvalAt(int data_idx) {
+  UNIQUE_LOCK(mutex_)
+  RebuildObjectiveIfTrainFieldsChanged();
+  return boosting_->GetEvalAt(data_idx);
 }
 
 bool Booster::TrainOneIter() {
@@ -481,11 +594,13 @@ void Booster::TrainManyIters(int num_iters,
     RequireTrainData("train");
     CheckTrainDataUnchanged();
     RebuildObjectiveIfTrainFieldsChanged();
-    for (int i = 0; i < num_iters; ++i) {
-      produced_empty = boosting_->TrainOneIter(nullptr, nullptr);
-      ++completed;
-      if (stop_on_empty_tree && produced_empty) {
-        break;
+    if (!boosting_->TryTrainManyItersDecoupled(num_iters, stop_on_empty_tree, &completed, &produced_empty)) {
+      for (int i = 0; i < num_iters; ++i) {
+        produced_empty = boosting_->TrainOneIter(nullptr, nullptr);
+        ++completed;
+        if (stop_on_empty_tree && produced_empty) {
+          break;
+        }
       }
     }
   }
@@ -702,12 +817,35 @@ void Booster::TrainManyItersWithEval(
 
     std::vector<double> cur_eval(static_cast<size_t>(num_slots));
 
-    for (int local_iter = 0; local_iter < num_iters; ++local_iter) {
-      const int step = start_step + local_iter;
+    for (int local_iter = 0; local_iter < num_iters; ) {
+      // Find the contiguous run of iterations up to and including the next evaluation point in O(1).
+      const int remaining = num_iters - local_iter;
+      const int chunk =
+          (num_slots == 0)
+              ? remaining
+              : std::min(remaining, eval_freq - ((start_step + local_iter) % eval_freq));
+      int chunk_done = 0;
+      bool chunk_empty = false;
+      bool handled = false;
+      if (chunk >= 2) {
+        try {
+          handled = boosting_->TryTrainManyItersDecoupled(
+              chunk, /*stop_on_empty_tree=*/false, &chunk_done, &chunk_empty);
+        } catch (...) {
+          completed_iters += chunk_done;
+          throw;
+        }
+      }
+      if (handled) {
+        completed_iters += chunk_done;
+        local_iter += chunk_done;
+      } else {
+        boosting_->TrainOneIter(nullptr, nullptr);
+        ++completed_iters;
+        ++local_iter;
+      }
+      const int step = start_step + local_iter - 1;
       const int global_iter = init_iteration + step;
-
-      boosting_->TrainOneIter(nullptr, nullptr);
-      ++completed_iters;
 
       const bool is_final_iter = (step == total_iters - 1);
       const bool is_eval_iter =
@@ -1035,6 +1173,9 @@ void Booster::RebuildObjectiveIfTrainFieldsChanged() {
       ObjectiveFunction::CreateObjectiveFunction(config_.objective, config_));
   if (objective != nullptr) {
     objective->Init(train_data_->metadata(), train_data_->num_data());
+    if (objective_fun_ != nullptr) {
+      objective->TransferStateFrom(objective_fun_.get());
+    }
   }
   auto train_metric = CreateMetrics(train_data_);
   // same Dataset: GBDT only takes the new objective and metrics (after its checks, so a Fatal leaves the old ones)
@@ -1080,6 +1221,19 @@ void Booster::SaveModelToFile(int start_iteration, int num_iteration, int featur
 void Booster::LoadModelFromString(const char* model_str) {
   InvalidateDevicePredictor();
   size_t len = std::strlen(model_str);
+  const bool is_composite_text = (len >= 10 && std::memcmp(model_str, "composite\n", 10) == 0);
+  if (is_composite_text) {
+    std::unique_ptr<Boosting> tmp(new CompositeBoosting());
+    tmp->LoadModelFromString(model_str, len);
+    boosting_ = std::move(tmp);
+    return;
+  }
+  if (boosting_ == nullptr || boosting_->IsComposite()) {
+    std::unique_ptr<Boosting> tmp(new GBDT());
+    tmp->LoadModelFromString(model_str, len);
+    boosting_ = std::move(tmp);
+    return;
+  }
   boosting_->LoadModelFromString(model_str, len);
 }
 
@@ -1101,8 +1255,40 @@ std::string Booster::SaveModelToBinary(int start_iteration, int num_iteration,
                                       compress_level);
 }
 
+std::string Booster::ExportTreeliteJson(int start_iteration, int num_iteration,
+                                        bool expand_pools, bool raw_score) const {
+  SHARED_LOCK(mutex_)
+  return boosting_->ExportTreeliteJson(start_iteration, num_iteration, expand_pools, raw_score);
+}
+
+std::vector<char> Booster::ExportOnnx(int start_iteration, int num_iteration,
+                                      const std::string& model_name,
+                                      bool raw_score) const {
+  SHARED_LOCK(mutex_)
+  return boosting_->ExportOnnx(start_iteration, num_iteration, model_name, raw_score);
+}
+
+std::string Booster::ExportPmml(int start_iteration, int num_iteration,
+                                const std::string& model_name,
+                                bool raw_score) const {
+  SHARED_LOCK(mutex_)
+  return boosting_->ExportPmml(start_iteration, num_iteration, model_name, raw_score);
+}
+
 void Booster::LoadModelFromBinary(const char* buffer, size_t len) {
   InvalidateDevicePredictor();
+  if (len >= 4 && std::memcmp(buffer, CompositeBoosting::kBinaryMagic, 4) == 0) {
+    std::unique_ptr<Boosting> tmp(new CompositeBoosting());
+    tmp->LoadModelFromBinary(buffer, len);
+    boosting_ = std::move(tmp);
+    return;
+  }
+  if (boosting_ == nullptr || boosting_->IsComposite()) {
+    std::unique_ptr<Boosting> tmp(new GBDT());
+    tmp->LoadModelFromBinary(buffer, len);
+    boosting_ = std::move(tmp);
+    return;
+  }
   boosting_->LoadModelFromBinary(buffer, len);
 }
 
@@ -1185,13 +1371,21 @@ double Booster::LowerBoundValue() const {
 
 double Booster::GetLeafValue(int tree_idx, int leaf_idx) const {
   SHARED_LOCK(mutex_)
-  return dynamic_cast<GBDTBase*>(boosting_.get())->GetLeafValue(tree_idx, leaf_idx);
+  const auto* gbdt = dynamic_cast<const GBDTBase*>(boosting_.get());
+  if (gbdt == nullptr) {
+    Log::Fatal("FLC_BoosterGetLeafValue is not supported on CompositeBoosting");
+  }
+  return gbdt->GetLeafValue(tree_idx, leaf_idx);
 }
 
 void Booster::SetLeafValue(int tree_idx, int leaf_idx, double val) {
   UNIQUE_LOCK(mutex_)
   InvalidateDevicePredictor();
-  dynamic_cast<GBDTBase*>(boosting_.get())->SetLeafValue(tree_idx, leaf_idx, val);
+  auto* gbdt = dynamic_cast<GBDTBase*>(boosting_.get());
+  if (gbdt == nullptr) {
+    Log::Fatal("FLC_BoosterSetLeafValue is not supported on CompositeBoosting");
+  }
+  gbdt->SetLeafValue(tree_idx, leaf_idx, val);
 }
 
 void Booster::ShuffleModels(int start_iter, int end_iter) {
@@ -1296,6 +1490,21 @@ int FLC_DumpParamAliases(int64_t buffer_len,
   if (*out_len <= buffer_len) {
     std::memcpy(out_str, aliases.c_str(), *out_len);
   }
+  API_END();
+}
+
+int FLC_ValidateParameters(const char* parameters) {
+  API_BEGIN();
+  Config::ValidateParameters(parameters != nullptr ? parameters : "");
+  API_END();
+}
+
+int FLC_ValidateParameterKeys(int32_t num_keys,
+                              const char* const* keys,
+                              const char* const* values,
+                              int32_t strict_flag) {
+  API_BEGIN();
+  Config::ValidateParameterKeys(num_keys, keys, values, strict_flag);
   API_END();
 }
 
@@ -1414,6 +1623,43 @@ int FLC_BoosterResetParameter(BoosterHandle handle, const char* parameters) {
   API_BEGIN();
   Booster* ref_booster = reinterpret_cast<Booster*>(handle);
   ref_booster->ResetConfig(parameters);
+  API_END();
+}
+
+void Booster::SetRowMult(const uint8_t* row_mult, int32_t num_data) {
+  UNIQUE_LOCK(mutex_)
+  boosting_->SetRowMult(row_mult, static_cast<data_size_t>(num_data));
+}
+
+int FLC_BoosterSetRowMult(BoosterHandle handle, const uint8_t* row_mult, int32_t num_data) {
+  API_BEGIN();
+  Booster* ref_booster = reinterpret_cast<Booster*>(handle);
+  ref_booster->SetRowMult(row_mult, num_data);
+  API_END();
+}
+
+void Booster::SetFeatureViews(const std::vector<const Dataset*>& views) {
+  UNIQUE_LOCK(mutex_)
+  boosting_->SetFeatureViews(views);
+}
+
+int FLC_BoosterSetFeatureViews(BoosterHandle handle, const DatasetHandle* views, int num_views) {
+  API_BEGIN();
+  CHECK_NOTNULL(handle);
+  if (num_views < 0) {
+    Falcata::Log::Fatal("FLC_BoosterSetFeatureViews: num_views (%d) must be >= 0", num_views);
+  }
+  std::vector<const Dataset*> view_ptrs;
+  if (num_views > 0) {
+    CHECK_NOTNULL(views);
+    view_ptrs.reserve(static_cast<size_t>(num_views));
+    for (int i = 0; i < num_views; ++i) {
+      CHECK_NOTNULL(views[i]);
+      view_ptrs.push_back(reinterpret_cast<const Dataset*>(views[i]));
+    }
+  }
+  Booster* ref_booster = reinterpret_cast<Booster*>(handle);
+  ref_booster->SetFeatureViews(view_ptrs);
   API_END();
 }
 
@@ -1684,8 +1930,7 @@ int FLC_BoosterGetEval(BoosterHandle handle,
                         double* out_results) {
   API_BEGIN();
   Booster* ref_booster = reinterpret_cast<Booster*>(handle);
-  auto boosting = ref_booster->GetBoosting();
-  auto result_buf = boosting->GetEvalAt(data_idx);
+  auto result_buf = ref_booster->GetEvalAt(data_idx);
   *out_len = static_cast<int>(result_buf.size());
   for (size_t i = 0; i < result_buf.size(); ++i) {
     (out_results)[i] = static_cast<double>(result_buf[i]);
@@ -1715,22 +1960,35 @@ int FLC_BoosterValidateFeatureNames(BoosterHandle handle,
                                      const char** data_names,
                                      int data_num_features) {
   API_BEGIN();
+  Booster* ref_booster = reinterpret_cast<Booster*>(handle);
+  CHECK_NOTNULL(ref_booster);
+  int32_t cat_ctr_raw = 0;
+  int32_t cat_ctr_cols = 0;
+  const bool has_cat_ctr = ref_booster->GetCatCTRPoolInfo(&cat_ctr_raw, &cat_ctr_cols);
+  int32_t fp_in = 0;
+  int32_t fp_gen = 0;
+  const bool has_fp = ref_booster->GetFeaturePoolInfo(&fp_in, &fp_gen);
+  int32_t oblique_raw = 0;
+  int32_t oblique_proj = 0;
+  const bool has_oblique = ref_booster->GetObliquePoolInfo(&oblique_raw, &oblique_proj);
   int booster_num_features = 0;
   size_t out_buffer_len = 0;
   // the nested calls record their own error message; pass the failure on
   if (FLC_BoosterGetFeatureNames(handle, 0, &booster_num_features, 0, &out_buffer_len, nullptr) != 0) {
     return -1;
   }
-  if (booster_num_features != data_num_features) {
-    Log::Fatal("Model was trained on %d features, but got %d input features to predict.", booster_num_features, data_num_features);
+  const int expected_num_features =
+      has_cat_ctr ? cat_ctr_raw : (has_fp ? fp_in : (has_oblique ? oblique_raw : booster_num_features));
+  if (expected_num_features != data_num_features) {
+    Log::Fatal("Model was trained on %d features, but got %d input features to predict.", expected_num_features, data_num_features);
   }
   std::vector<std::vector<char>> tmp_names(booster_num_features, std::vector<char>(out_buffer_len));
   std::vector<char*> booster_names = Vector2Ptr(&tmp_names);
-  if (FLC_BoosterGetFeatureNames(handle, data_num_features, &booster_num_features, out_buffer_len, &out_buffer_len,
+  if (FLC_BoosterGetFeatureNames(handle, booster_num_features, &booster_num_features, out_buffer_len, &out_buffer_len,
                                  booster_names.data()) != 0) {
     return -1;
   }
-  for (int i = 0; i < booster_num_features; ++i) {
+  for (int i = 0; i < expected_num_features; ++i) {
     // training stored "a b" as "a_b" (Dataset::set_feature_names): the frame it was trained on must still validate
     if (Dataset::StoredFeatureName(data_names[i]) != booster_names[i]) {
       Log::Fatal("Expected '%s' at position %d but found '%s'", booster_names[i], i, data_names[i]);
@@ -1858,6 +2116,85 @@ int FLC_BoosterSaveModelToBinaryOwned(BoosterHandle handle,
 
 void FLC_FreeOwnedBuffer(char* buffer) {
   delete[] buffer;
+}
+
+int FLC_BoosterExportTreeliteJsonOwned(BoosterHandle handle,
+                                       int start_iteration,
+                                       int num_iteration,
+                                       int expand_pools,
+                                       int raw_score,
+                                       int64_t* out_len,
+                                       char** out_buf) {
+  API_BEGIN();
+  if (out_len != nullptr) *out_len = 0;
+  if (out_buf != nullptr) *out_buf = nullptr;
+  CHECK_NOTNULL(handle);
+  CHECK_NOTNULL(out_len);
+  CHECK_NOTNULL(out_buf);
+  Booster* ref_booster = reinterpret_cast<Booster*>(handle);
+  std::string payload = ref_booster->ExportTreeliteJson(
+      start_iteration, num_iteration, expand_pools != 0, raw_score != 0);
+  std::unique_ptr<char[]> owned(new char[payload.size()]);
+  if (!payload.empty()) {
+    std::memcpy(owned.get(), payload.data(), payload.size());
+  }
+  *out_len = static_cast<int64_t>(payload.size());
+  *out_buf = owned.release();
+  API_END();
+}
+
+int FLC_BoosterExportOnnxOwned(BoosterHandle handle,
+                               int start_iteration,
+                               int num_iteration,
+                               const char* model_name,
+                               int raw_score,
+                               int64_t* out_len,
+                               char** out_buf) {
+  API_BEGIN();
+  if (out_len != nullptr) *out_len = 0;
+  if (out_buf != nullptr) *out_buf = nullptr;
+  CHECK_NOTNULL(handle);
+  CHECK_NOTNULL(out_len);
+  CHECK_NOTNULL(out_buf);
+  Booster* ref_booster = reinterpret_cast<Booster*>(handle);
+  std::vector<char> payload = ref_booster->ExportOnnx(
+      start_iteration, num_iteration,
+      (model_name != nullptr) ? std::string(model_name) : std::string(),
+      raw_score != 0);
+  std::unique_ptr<char[]> owned(new char[payload.size()]);
+  if (!payload.empty()) {
+    std::memcpy(owned.get(), payload.data(), payload.size());
+  }
+  *out_len = static_cast<int64_t>(payload.size());
+  *out_buf = owned.release();
+  API_END();
+}
+
+int FLC_BoosterExportPmmlOwned(BoosterHandle handle,
+                               int start_iteration,
+                               int num_iteration,
+                               const char* model_name,
+                               int raw_score,
+                               int64_t* out_len,
+                               char** out_buf) {
+  API_BEGIN();
+  if (out_len != nullptr) *out_len = 0;
+  if (out_buf != nullptr) *out_buf = nullptr;
+  CHECK_NOTNULL(handle);
+  CHECK_NOTNULL(out_len);
+  CHECK_NOTNULL(out_buf);
+  Booster* ref_booster = reinterpret_cast<Booster*>(handle);
+  std::string payload = ref_booster->ExportPmml(
+      start_iteration, num_iteration,
+      (model_name != nullptr) ? std::string(model_name) : std::string(),
+      raw_score != 0);
+  std::unique_ptr<char[]> owned(new char[payload.size()]);
+  if (!payload.empty()) {
+    std::memcpy(owned.get(), payload.data(), payload.size());
+  }
+  *out_len = static_cast<int64_t>(payload.size());
+  *out_buf = owned.release();
+  API_END();
 }
 
 void FLC_FreeOwnedDoubleBuffer(double* buffer) {
@@ -2113,9 +2450,36 @@ int FLC_BoosterGetTreesToDataFrameSizes(BoosterHandle handle,
   CHECK_NOTNULL(out_node_index_buf_len);
   CHECK_NOTNULL(out_cat_threshold_buf_len);
   Booster* ref_booster = reinterpret_cast<Booster*>(handle);
+  if (ref_booster->GetBoosting()->LeafValueDim() > 1) {
+    Log::Fatal(
+        "FLC_BoosterGetTreesToDataFrameSizes does not support vector-leaf models (leaf_value_dim=%d); "
+        "use FLC_BoosterGetTreesToDataFrameVectorSizes and FLC_BoosterTreesToDataFrameVector.",
+        ref_booster->GetBoosting()->LeafValueDim());
+  }
   ref_booster->GetTreesToDataFrameSizes(
       start_iteration, num_iteration,
       out_num_nodes, out_node_index_buf_len, out_cat_threshold_buf_len);
+  API_END();
+}
+
+int FLC_BoosterGetTreesToDataFrameVectorSizes(BoosterHandle handle,
+                                              int start_iteration,
+                                              int num_iteration,
+                                              int64_t* out_num_nodes,
+                                              int64_t* out_node_index_buf_len,
+                                              int64_t* out_cat_threshold_buf_len,
+                                              int32_t* out_leaf_value_dim) {
+  API_BEGIN();
+  CHECK_NOTNULL(handle);
+  CHECK_NOTNULL(out_num_nodes);
+  CHECK_NOTNULL(out_node_index_buf_len);
+  CHECK_NOTNULL(out_cat_threshold_buf_len);
+  CHECK_NOTNULL(out_leaf_value_dim);
+  Booster* ref_booster = reinterpret_cast<Booster*>(handle);
+  ref_booster->GetTreesToDataFrameSizes(
+      start_iteration, num_iteration,
+      out_num_nodes, out_node_index_buf_len, out_cat_threshold_buf_len);
+  *out_leaf_value_dim = static_cast<int32_t>(ref_booster->GetBoosting()->LeafValueDim());
   API_END();
 }
 
@@ -2177,6 +2541,64 @@ int FLC_BoosterTreesToDataFrame(BoosterHandle handle,
   bufs.value = out_value;
   bufs.weight = out_weight;
   bufs.count = out_count;
+  Booster* ref_booster = reinterpret_cast<Booster*>(handle);
+  ref_booster->TreesToDataFrame(
+      start_iteration, num_iteration,
+      num_nodes, node_index_buf_len, cat_threshold_buf_len,
+      bufs, out_flags);
+  API_END();
+}
+
+int FLC_BoosterTreesToDataFrameVector(BoosterHandle handle,
+                                      int start_iteration,
+                                      int num_iteration,
+                                      int64_t num_nodes,
+                                      int64_t node_index_buf_len,
+                                      int64_t cat_threshold_buf_len,
+                                      int32_t leaf_value_dim,
+                                      int64_t* out_tree_index,
+                                      int64_t* out_node_depth,
+                                      int64_t* out_node_index_offsets,
+                                      char* out_node_index_buf,
+                                      int32_t* out_left_child_row,
+                                      int32_t* out_right_child_row,
+                                      int32_t* out_parent_row,
+                                      int32_t* out_split_feature,
+                                      double* out_split_gain,
+                                      double* out_threshold,
+                                      int64_t* out_cat_threshold_offsets,
+                                      char* out_cat_threshold_buf,
+                                      int8_t* out_decision_type,
+                                      int8_t* out_missing_direction,
+                                      int8_t* out_missing_type,
+                                      double* out_value,
+                                      double* out_vector_leaf_values,
+                                      double* out_weight,
+                                      int64_t* out_count,
+                                      uint32_t* out_flags) {
+  API_BEGIN();
+  CHECK_NOTNULL(handle);
+  Falcata::TreeDataFrameBuffers bufs;
+  bufs.tree_index = out_tree_index;
+  bufs.node_depth = out_node_depth;
+  bufs.node_index_offsets = out_node_index_offsets;
+  bufs.node_index_buf = out_node_index_buf;
+  bufs.left_child_row = out_left_child_row;
+  bufs.right_child_row = out_right_child_row;
+  bufs.parent_row = out_parent_row;
+  bufs.split_feature = out_split_feature;
+  bufs.split_gain = out_split_gain;
+  bufs.threshold = out_threshold;
+  bufs.cat_threshold_offsets = out_cat_threshold_offsets;
+  bufs.cat_threshold_buf = out_cat_threshold_buf;
+  bufs.decision_type = out_decision_type;
+  bufs.missing_direction = out_missing_direction;
+  bufs.missing_type = out_missing_type;
+  bufs.value = out_value;
+  bufs.weight = out_weight;
+  bufs.count = out_count;
+  bufs.leaf_value_dim = leaf_value_dim;
+  bufs.vector_leaf_values = out_vector_leaf_values;
   Booster* ref_booster = reinterpret_cast<Booster*>(handle);
   ref_booster->TreesToDataFrame(
       start_iteration, num_iteration,

@@ -160,6 +160,29 @@ class MultiRegressionL2 : public ObjectiveFunction {
     return target_means_[class_id];
   }
 
+  double BoostFromScoreWithRowMult(int class_id, const uint8_t* row_mult) const override {
+    if (row_mult == nullptr) {
+      return BoostFromScore(class_id);
+    }
+    const label_t* target_label = label_ + static_cast<size_t>(class_id) * static_cast<size_t>(num_data_);
+    auto sums = Threading::ParallelSum2<data_size_t>(
+        num_data_, deterministic_, [this, target_label, row_mult](data_size_t i, double* sl, double* sw) {
+          const uint8_t m = row_mult[i];
+          if (m == 0u) return;
+          const double w = (weights_ != nullptr) ? (static_cast<double>(weights_[i]) * static_cast<double>(m))
+                                                 : static_cast<double>(m);
+          *sl += static_cast<double>(target_label[i]) * w;
+          *sw += w;
+        });
+    double suml = sums.first;
+    double sumw = sums.second;
+    if (Network::num_machines() > 1) {
+      suml = Network::GlobalSyncUpBySum(suml);
+      sumw = Network::GlobalSyncUpBySum(sumw);
+    }
+    return (sumw > 0.0) ? (suml / sumw) : 0.0;
+  }
+
  protected:
   /*! \brief Number of targets (carried by num_class) */
   int num_target_;

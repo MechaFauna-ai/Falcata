@@ -17,11 +17,12 @@ change that moves a cell to another controller (a port to the device, a deleted 
 same change. ROUTES_EXPECTED_KEY_OFF holds the cells that a cuda_plan key moved between routes: the route with that key
 off, which must train the same model.
 
-sparse_layout is reached only non-quantized (r14a; quantized sparse data trains on the dense row bin); the 16-bit
-compact view and large-bin partitions have no token since P6 (a compact view exists for 8-bit rows only, and a
-large-bin column is a feature of more than 256 bins: r14b reports nonquant_gt_256_bins). Since P6 the device tree has no
+sparse_layout is reached only non-quantized (r14a; quantized sparse data trains on the dense row bin). The 16-bit
+compact view has no token (a compact view exists for 8-bit rows only). nonquant_gt_256_bins is reported for a large-bin
+partition (one column over a shared partition's bin budget) or a categorical feature of more than 256 stored histogram
+bins; no route cell has either. The device tree has no
 root tail (test_cuda_device_tree_root_tail.py); a tree without a searchable feature never reaches the learner
-(test_cuda_device_tree.py, empty task list).
+(tests/cpp_tests/test_cuda_device_tree.cpp, empty task list).
 """
 
 import importlib
@@ -80,9 +81,9 @@ ROUTES_EXPECTED = {
     # trees finish on the device levels (no valid leaf left: complete)
     "route/r03a-budget": [_DEVICE_R3, (_HANDOFF, "complete")],
     "route/r03b-unbounded": [_DEVICE_R3],
-    # the non-quantized L1.5 graph's shapes take the complete device tree (P3; same md5)
+    # non-quantized depth-limited shapes take the complete device tree at any depth (depth-11 / 2047-leaf cap lifted)
     "route/r04a-nq-l15": [_COMPLETE],
-    "route/r04b-nq-onesync": [("nonquant_onesync", "one_sync")],
+    "route/r04b-nq-onesync": [_COMPLETE],
     "route/r05-nq-selective": [("nonquant_selective", "selective_one_sync")],
     # quantized categorical datasets take the complete device tree (P5; same md5); the selective shapes keep the host
     # selective loop, whose device prefix refuses categorical splits
@@ -98,17 +99,18 @@ ROUTES_EXPECTED = {
     "route/r09a-rf-g4": [("forest_slots", "forest_slots"), _COMPLETE],
     "route/r09b-rf-mc": [("forest_slots", "forest_slots")],
     "route/r12-vector": [("vector_leaves", "selective_two_sync")],
-    # lambda_l1 and path_smooth take the level finder's L1 / smoothing instantiations (P6; same md5)
+    # lambda_l1, path_smooth, extra_trees, and cat_random_search take the level finders (P6 / #834 / PR 5)
     "route/r13a-l1": [_COMPLETE],
     "route/r13b-smooth": [_COMPLETE],
-    "route/r13c-extra": [("extra_trees", "host_two_sync")],
-    "route/r13d-catrand": [("cat_random_search", "host_two_sync")],
-    # non-quantized sparse-mc keeps the CSR row data
-    "route/r14a-sparse": [("sparse_layout", "host_two_sync")],
-    # max_bin 511 without quantization: the global-memory finder refuses (plan row 15; 16-bit rows have no compact
-    # view). Stays on nonquant_gt_256_bins / classic until P12 moves row 15 to the host level loop
-    "route/r14b-gt256-nonquant": [("nonquant_gt_256_bins", _CLASSIC)],
-    "route/r15-widebin": [("nonquant_gt_256_bins", _CLASSIC)],
+    "route/r13c-extra": [_COMPLETE],
+    "route/r13d-catrand": [_COMPLETE],
+    # non-quantized sparse-mc keeps CSR row data and uses the sparse batched fixed-point construct
+    "route/r14a-sparse": [_COMPLETE],
+    # max_bin 511 without quantization: multi-chunk 16-bit SMEM split finders (#929) keep
+    # >256-bin numerical features on the complete graph-captured device tree (level-wise node
+    # numbering; rebaselined in md5_lattice.json with identical holdout RMSE).
+    "route/r14b-gt256-nonquant": [_COMPLETE],
+    "route/r15-widebin": [_COMPLETE],
     "route/r17-monotone": [("monotone", _CLASSIC)],
     "route/r17b-monotone-sel": [("monotone", _CLASSIC)],
     "route/r18-cegb": [("cegb", _CLASSIC)],

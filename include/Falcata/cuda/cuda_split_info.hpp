@@ -78,6 +78,15 @@ class CUDASplitInfo {
     vec_payload = nullptr;
   }
 
+  /*! \brief Clear non-owning device slab pointers copied into a host CUDASplitInfo
+   *  by a raw D2H memcpy, keeping metadata counts (num_cat_threshold, num_vec_targets)
+   *  intact so ~CUDASplitInfo() never calls cudaFree() on finder-owned slab slots. */
+  void ScrubDevicePointers() {
+    cat_threshold = nullptr;
+    cat_threshold_real = nullptr;
+    vec_payload = nullptr;
+  }
+
   __host__ __device__ ~CUDASplitInfo() {
     // cudaFree is host-only; device instances live in device memory owned elsewhere
     // and are never destroyed through this destructor.

@@ -43,7 +43,15 @@ namespace FALB {
 struct TreeIO {
   static int NumLeaves(const Tree& t) { return t.num_leaves_; }
   static int NumCat(const Tree& t) { return t.num_cat_; }
+  static int NumOblique(const Tree& t) { return t.num_oblique_; }
+  static const std::vector<int>& ObliqueBoundaries(const Tree& t) { return t.oblique_boundaries_; }
+  static const std::vector<int>& ObliqueFeatures(const Tree& t) { return t.oblique_features_; }
+  static const std::vector<double>& ObliqueWeights(const Tree& t) { return t.oblique_weights_; }
+  static const std::vector<double>& ObliqueImputes(const Tree& t) { return t.oblique_imputes_; }
   static bool IsLinear(const Tree& t) { return t.is_linear_; }
+  static const std::vector<double>& LeafConst(const Tree& t) { return t.leaf_const_; }
+  static const std::vector<std::vector<int>>& LeafFeatures(const Tree& t) { return t.leaf_features_; }
+  static const std::vector<std::vector<double>>& LeafCoeffs(const Tree& t) { return t.leaf_coeff_; }
   static double Shrinkage(const Tree& t) { return t.shrinkage_; }
   static int MaxDepth(const Tree& t) { return t.max_depth_; }
 
@@ -63,6 +71,8 @@ struct TreeIO {
   static const std::vector<double>& InternalWeight(const Tree& t) { return t.internal_weight_; }
   static const std::vector<int>& InternalCount(const Tree& t) { return t.internal_count_; }
   static const std::vector<double>& LeafWeight(const Tree& t) { return t.leaf_weight_; }
+  static const std::vector<double>& LeafVar(const Tree& t) { return t.leaf_var_; }
+  static bool HasLeafVar(const Tree& t) { return t.has_leaf_var(); }
   static const std::vector<int>& LeafCount(const Tree& t) { return t.leaf_count_; }
 
   /*! \brief build an empty tree shell sized for `num_leaves`; the loader then
@@ -117,6 +127,32 @@ struct TreeIO {
     t->cat_threshold_inner_ = t->cat_threshold_;
   }
 
+  static void SetOblique(Tree* t, int num_oblique,
+                         std::vector<int>&& oblique_boundaries,
+                         std::vector<int>&& oblique_features,
+                         std::vector<double>&& oblique_weights,
+                         std::vector<double>&& oblique_imputes) {
+    t->num_oblique_ = num_oblique;
+    t->oblique_boundaries_ = std::move(oblique_boundaries);
+    t->oblique_features_ = std::move(oblique_features);
+    t->oblique_weights_ = std::move(oblique_weights);
+    t->oblique_imputes_ = std::move(oblique_imputes);
+    t->RebuildObliqueNodeMap();
+  }
+
+  static void SetLinear(Tree* t,
+                        std::vector<double>&& leaf_const,
+                        std::vector<std::vector<int>>&& leaf_features,
+                        std::vector<std::vector<double>>&& leaf_coeffs) {
+    t->is_linear_ = true;
+    t->leaf_const_ = std::move(leaf_const);
+    t->leaf_features_ = std::move(leaf_features);
+    // Match Tree(const char*, size_t*) and Tree::Clone: leave inner indices empty so
+    // HasLinearMetadata() stays true without mis-indexing pruned Datasets.
+    t->leaf_features_inner_.assign(t->leaf_features_.size(), std::vector<int>());
+    t->leaf_coeff_ = std::move(leaf_coeffs);
+  }
+
   static void SetStats(Tree* t, std::vector<double>&& leaf_weight,
                        std::vector<int>&& leaf_count,
                        std::vector<double>&& internal_weight,
@@ -131,6 +167,10 @@ struct TreeIO {
                              std::vector<double>&& internal_value) {
     t->split_gain_ = std::move(split_gain);
     t->internal_value_ = std::move(internal_value);
+  }
+
+  static void SetLeafVar(Tree* t, std::vector<double>&& leaf_var) {
+    t->leaf_var_ = std::move(leaf_var);
   }
 
   /*! \brief text-loaded trees leave these sized-but-zero; match that so a
@@ -251,7 +291,7 @@ class ThresholdDictionary {
     // preserves scan order among ThresholdEquiv values (-0.0 vs +0.0, distinct
     // NaN bit patterns), keeping the exact same first-seen entry as std::set.
     std::vector<size_t> unique_counts(num_slots_, 0);
-    const int n_threads = (total_raw >= 16384) ? std::max(1, OMP_NUM_THREADS()) : 1;
+    [[maybe_unused]] const int n_threads = (total_raw >= 16384) ? std::max(1, OMP_NUM_THREADS()) : 1;
     OMP_INIT_EX();
     #pragma omp parallel for num_threads(n_threads) schedule(dynamic, 16) if (n_threads > 1)
     for (int64_t f_signed = 0; f_signed < static_cast<int64_t>(num_slots_); ++f_signed) {
@@ -501,6 +541,15 @@ std::string GBDT::SaveModelToBinary(int start_iteration, int num_iteration,
                                     bool with_diagnostics,
                                     bool f32_leaves,
                                     int compress_level) const {
+  const int total_iters =
+      (num_tree_per_iteration_ > 0) ? static_cast<int>(models_.size()) / num_tree_per_iteration_ : 0;
+  if (nesterov_initialized_ && !nesterov_iter_betas_.empty() &&
+      start_iteration <= 0 && num_iteration > 0 && num_iteration < total_iters) {
+    auto prefix_clone = Clone(0, num_iteration);
+    return prefix_clone->SaveModelToBinary(0, -1, feature_importance_type, with_stats,
+                                           with_diagnostics, f32_leaves, compress_level);
+  }
+  FlushLazyShrinkage();
   if (compress_level < 0 || compress_level > 9) {
     Log::Fatal("FALB: compress_level must be in [0, 9] (0 = uncompressed), got %d",
                compress_level);
@@ -517,13 +566,24 @@ std::string GBDT::SaveModelToBinary(int start_iteration, int num_iteration,
   const int start_model = start_iteration * num_tree_per_iteration_;
   const int num_trees = std::max(0, num_used_model - start_model);
 
+  bool has_linear = false;
+  bool any_leaf_var = false;
+  bool all_leaf_var = (num_trees > 0);
   for (int i = start_model; i < num_used_model; ++i) {
     if (TreeIO::IsLinear(*models_[i])) {
-      Log::Fatal(
-          "FALB v1 cannot store linear trees (flag bit reserved). "
-          "Save this model with save_model(..., format='txt') instead.");
+      has_linear = true;
+    }
+    if (TreeIO::HasLeafVar(*models_[i])) {
+      any_leaf_var = true;
+    } else {
+      all_leaf_var = false;
     }
   }
+  if (any_leaf_var && !all_leaf_var) {
+    Log::Fatal("FALB does not support saving mixed models where only some trees carry PGBM leaf_var "
+               "metadata; save a homogeneous iteration range or use text format.");
+  }
+  const bool has_leaf_var = all_leaf_var;
 
   int leaf_value_dim = 1;
   if (start_model < num_used_model) {
@@ -546,6 +606,17 @@ std::string GBDT::SaveModelToBinary(int start_iteration, int num_iteration,
   // would produce. (Passing num_iteration = 0 instead would embed the WHOLE
   // model -- <= 0 is "to the end", not "none".)
   std::string meta = SaveModelToString(total_iteration, 0, feature_importance_type);
+  if (start_model > 0) {
+    const std::string iv_key = "\npgbm_init_var=";
+    const size_t pos = meta.find(iv_key);
+    if (pos != std::string::npos) {
+      const size_t val_start = pos + iv_key.size();
+      const size_t val_end = meta.find('\n', val_start);
+      if (val_end != std::string::npos) {
+        meta.replace(val_start, val_end - val_start, "0");
+      }
+    }
+  }
 
   // ---- per-array sizing ----
   // Everything here scans exactly the nodes the tree HAS: a Tree's vectors may
@@ -697,7 +768,7 @@ std::string GBDT::SaveModelToBinary(int start_iteration, int num_iteration,
     std::vector<char> rc_buf(total_nodes * child_width);
     std::vector<char> lv_buf(total_leaf_values * lv_width);
 
-    const int pack_threads = (total_nodes >= 16384) ? std::max(1, OMP_NUM_THREADS()) : 1;
+    [[maybe_unused]] const int pack_threads = (total_nodes >= 16384) ? std::max(1, OMP_NUM_THREADS()) : 1;
     OMP_INIT_EX();
     #pragma omp parallel for num_threads(pack_threads) schedule(static) if (pack_threads > 1)
     for (int idx = 0; idx < num_trees; ++idx) {
@@ -809,6 +880,77 @@ std::string GBDT::SaveModelToBinary(int start_iteration, int num_iteration,
     add_section(kSecCatBoundaries, kDTypeU32, std::move(cb_w), 4);
     add_section(kSecCatThreshold, kDTypeU32, std::move(ct_w), 4);
   }
+  bool has_oblique = false;
+  for (int i = start_model; i < num_used_model; ++i) {
+    if (TreeIO::NumOblique(*models_[i]) > 0) {
+      has_oblique = true;
+      break;
+    }
+  }
+  if (has_oblique) {
+    ByteWriter oc_w, ob_w, of_w, ow_w, oi_w;
+    for (int i = start_model; i < num_used_model; ++i) {
+      const Tree& t = *models_[i];
+      const uint32_t nob = static_cast<uint32_t>(std::max(0, TreeIO::NumOblique(t)));
+      oc_w.Write(nob);
+      if (nob > 0) {
+        const auto& bnd = TreeIO::ObliqueBoundaries(t);
+        const auto& feats = TreeIO::ObliqueFeatures(t);
+        const auto& wts = TreeIO::ObliqueWeights(t);
+        const auto& imps = TreeIO::ObliqueImputes(t);
+        RequireWidth(bnd.size(), static_cast<size_t>(nob) + 1, "oblique_boundaries", i);
+        const size_t n_terms = static_cast<size_t>(bnd[nob]);
+        RequireWidth(feats.size(), n_terms, "oblique_features", i);
+        RequireWidth(wts.size(), n_terms, "oblique_weights", i);
+        RequireWidth(imps.size(), n_terms, "oblique_imputes", i);
+        WriteNarrowed(&ob_w, bnd.data(), static_cast<size_t>(nob) + 1, kDTypeU32);
+        WriteNarrowed(&of_w, feats.data(), n_terms, kDTypeU32);
+        ow_w.WriteArray(wts.data(), n_terms);
+        oi_w.WriteArray(imps.data(), n_terms);
+      }
+    }
+    add_section(kSecObliqueTreeCounts, kDTypeU32, std::move(oc_w), 4);
+    add_section(kSecObliqueBoundaries, kDTypeU32, std::move(ob_w), 4);
+    add_section(kSecObliqueFeatures, kDTypeU32, std::move(of_w), 4);
+    add_section(kSecObliqueWeights, kDTypeF64, std::move(ow_w), 8);
+    add_section(kSecObliqueImputes, kDTypeF64, std::move(oi_w), 8);
+  }
+  if (has_linear) {
+    ByteWriter lf_w, lc_w, ln_w, lfeat_w, lcoeff_w;
+    lf_w.Reserve(static_cast<size_t>(num_trees));
+    for (int i = start_model; i < num_used_model; ++i) {
+      const Tree& t = *models_[i];
+      const uint8_t is_lin = TreeIO::IsLinear(t) ? 1u : 0u;
+      lf_w.Write(is_lin);
+      if (is_lin != 0u) {
+        const size_t n_leaf = static_cast<size_t>(std::max(0, TreeIO::NumLeaves(t)));
+        const auto& lconsts = TreeIO::LeafConst(t);
+        const auto& lfeats = TreeIO::LeafFeatures(t);
+        const auto& lcoeffs = TreeIO::LeafCoeffs(t);
+        RequireWidth(lconsts.size(), n_leaf, "linear leaf_const", i);
+        RequireWidth(lfeats.size(), n_leaf, "linear leaf_features", i);
+        RequireWidth(lcoeffs.size(), n_leaf, "linear leaf_coeff", i);
+        lc_w.WriteArray(lconsts.data(), n_leaf);
+        for (size_t l = 0; l < n_leaf; ++l) {
+          if (lfeats[l].size() != lcoeffs[l].size()) {
+            Log::Fatal("FALB: tree %d leaf %zu has mismatched linear feature/coeff sizes (%zu vs %zu)",
+                       i, l, lfeats[l].size(), lcoeffs[l].size());
+          }
+          const uint32_t nf = static_cast<uint32_t>(lfeats[l].size());
+          ln_w.Write(nf);
+          if (nf > 0) {
+            lfeat_w.WriteArray(lfeats[l].data(), nf);
+            lcoeff_w.WriteArray(lcoeffs[l].data(), nf);
+          }
+        }
+      }
+    }
+    add_section(kSecLinearTreeFlags, kDTypeU8, std::move(lf_w), 1);
+    add_section(kSecLinearLeafConsts, kDTypeF64, std::move(lc_w), 8);
+    add_section(kSecLinearLeafNumFeats, kDTypeU32, std::move(ln_w), 4);
+    add_section(kSecLinearFeatures, kDTypeI32, std::move(lfeat_w), 4);
+    add_section(kSecLinearCoeffs, kDTypeF64, std::move(lcoeff_w), 8);
+  }
   if (with_stats) {
     ByteWriter w;
     w.Reserve(total_leaves * (sizeof(double) + sizeof(int32_t)) +
@@ -851,6 +993,15 @@ std::string GBDT::SaveModelToBinary(int start_iteration, int num_iteration,
     }
     add_section(kSecDiagnostics, kDTypeBytes, std::move(w), 8);
   }
+  if (has_leaf_var) {
+    ByteWriter w;
+    w.Reserve(total_leaves * sizeof(double));
+    for (int i = start_model; i < num_used_model; ++i) {
+      const Tree& t = *models_[i];
+      WriteCounted(&w, TreeIO::LeafVar(t), TreeIO::NumLeaves(t));
+    }
+    add_section(kSecLeafVar, kDTypeF64, std::move(w), 8);
+  }
 
   // ---- parallel byte-plane shuffle + zlib compression across sections ----
   if (compress_level > 0 && !sections.empty()) {
@@ -862,7 +1013,7 @@ std::string GBDT::SaveModelToBinary(int start_iteration, int num_iteration,
     std::stable_sort(order.begin(), order.end(), [&sections](int a, int b) {
       return sections[a].payload.size() > sections[b].payload.size();
     });
-    const int n_threads = std::max(1, std::min(OMP_NUM_THREADS(), num_sec));
+    [[maybe_unused]] const int n_threads = std::max(1, std::min(OMP_NUM_THREADS(), num_sec));
     OMP_INIT_EX();
     #pragma omp parallel for num_threads(n_threads) schedule(dynamic, 1) if (n_threads > 1)
     for (int idx = 0; idx < num_sec; ++idx) {
@@ -908,6 +1059,9 @@ std::string GBDT::SaveModelToBinary(int start_iteration, int num_iteration,
   if (with_stats) flags |= kFlagHasStats;
   if (with_diagnostics) flags |= kFlagHasDiagnostics;
   if (has_cat) flags |= kFlagHasCategorical;
+  if (has_linear) flags |= kFlagHasLinearTrees;
+  if (has_oblique) flags |= kFlagHasOblique;
+  if (has_leaf_var) flags |= kFlagHasLeafVar;
 
   // Pre-compute section offsets and exact final size so the container writes
   // directly into the returned std::string with zero reallocations or copies.
@@ -1086,8 +1240,11 @@ bool GBDT::LoadModelFromBinary(const char* buffer, size_t len) {
   }
 
   const bool has_cat = (flags & kFlagHasCategorical) != 0;
+  const bool has_linear = (flags & kFlagHasLinearTrees) != 0;
+  const bool has_oblique = (flags & kFlagHasOblique) != 0;
   const bool has_stats = (flags & kFlagHasStats) != 0;
   const bool has_diag = (flags & kFlagHasDiagnostics) != 0;
+  const bool has_leaf_var = (flags & kFlagHasLeafVar) != 0;
 
   // Decode the compact tree index first so cheap metadata/leaf_dim/num_leaves
   // checks run before allocating bulk section buffers and so categorical
@@ -1124,8 +1281,10 @@ bool GBDT::LoadModelFromBinary(const char* buffer, size_t len) {
       if (has_cat && recs[i].num_cat > 0) {
         any_cat_tree = true;
       }
-      total_nodes += recs[i].num_leaves - 1;
-      total_leaves += recs[i].num_leaves;
+      if (!CheckedAddU64(total_nodes, recs[i].num_leaves - 1, &total_nodes) ||
+          !CheckedAddU64(total_leaves, recs[i].num_leaves, &total_leaves)) {
+        Log::Fatal("FALB: corrupt model -- aggregate tree counts overflow");
+      }
     }
   }
 
@@ -1141,30 +1300,48 @@ bool GBDT::LoadModelFromBinary(const char* buffer, size_t len) {
       section_ids.push_back(kSecCatBoundaries);
       section_ids.push_back(kSecCatThreshold);
     }
+    if (has_oblique) {
+      section_ids.push_back(kSecObliqueTreeCounts);
+      section_ids.push_back(kSecObliqueBoundaries);
+      section_ids.push_back(kSecObliqueFeatures);
+      section_ids.push_back(kSecObliqueWeights);
+      section_ids.push_back(kSecObliqueImputes);
+    }
+    if (has_linear) {
+      section_ids.push_back(kSecLinearTreeFlags);
+      section_ids.push_back(kSecLinearLeafConsts);
+      section_ids.push_back(kSecLinearLeafNumFeats);
+      section_ids.push_back(kSecLinearFeatures);
+      section_ids.push_back(kSecLinearCoeffs);
+    }
     if (has_stats) {
       section_ids.push_back(kSecStats);
     }
     if (has_diag) {
       section_ids.push_back(kSecDiagnostics);
     }
+    if (has_leaf_var) {
+      section_ids.push_back(kSecLeafVar);
+    }
     struct ZlibJob {
       SectionEntry entry;
-      const char* stored;
+      const char *stored;
     };
     std::vector<ZlibJob> jobs;
     for (uint32_t id : section_ids) {
       auto it = sec.find(id);
-      if (it == sec.end() || it->second.codec != kCodecZlib || owned.count(id)) {
+      if (it == sec.end() || it->second.codec != kCodecZlib ||
+          owned.count(id)) {
         continue;
       }
-      const SectionEntry& e = it->second;
-      const char* stored = r.Bytes(e.offset, e.stored_len, "section");
+      const SectionEntry &e = it->second;
+      const char *stored = r.Bytes(e.offset, e.stored_len, "section");
       jobs.push_back(ZlibJob{e, stored});
     }
     if (jobs.size() > 1 && OMP_NUM_THREADS() > 1) {
       std::vector<std::vector<char>> decoded(jobs.size());
       OMP_INIT_EX();
-      #pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(dynamic, 1)
+#pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(dynamic, 1)
       for (int j = 0; j < static_cast<int>(jobs.size()); ++j) {
         OMP_LOOP_EX_BEGIN();
         decoded[j] = decode_zlib_section(jobs[j].entry, jobs[j].stored);
@@ -1222,14 +1399,22 @@ bool GBDT::LoadModelFromBinary(const char* buffer, size_t len) {
     }
   };
   if (has_stats) {
-    check_by_count(section_reader(kSecStats),
-                   total_leaves * (sizeof(double) + sizeof(int32_t)) +
-                       total_nodes * (sizeof(double) + sizeof(int32_t)),
-                   "stats");
+    uint64_t leaf_bytes = 0, node_bytes = 0, stats_bytes = 0;
+    constexpr uint64_t kStatsBytesPerItem = sizeof(double) + sizeof(int32_t);
+    if (!CheckedMulU64(total_leaves, kStatsBytesPerItem, &leaf_bytes) ||
+        !CheckedMulU64(total_nodes, kStatsBytesPerItem, &node_bytes) ||
+        !CheckedAddU64(leaf_bytes, node_bytes, &stats_bytes)) {
+      Log::Fatal("FALB: corrupt model -- stats section size overflows");
+    }
+    check_by_count(section_reader(kSecStats), stats_bytes, "stats");
   }
   if (has_diag) {
-    check_by_count(section_reader(kSecDiagnostics),
-                   total_nodes * (sizeof(float) + sizeof(double)), "diagnostics");
+    uint64_t diagnostics_bytes = 0;
+    constexpr uint64_t kDiagnosticsBytesPerNode = sizeof(float) + sizeof(double);
+    if (!CheckedMulU64(total_nodes, kDiagnosticsBytesPerNode, &diagnostics_bytes)) {
+      Log::Fatal("FALB: corrupt model -- diagnostics section size overflows");
+    }
+    check_by_count(section_reader(kSecDiagnostics), diagnostics_bytes, "diagnostics");
   }
 
   auto elem_size = [](uint32_t d) -> size_t {
@@ -1249,8 +1434,98 @@ bool GBDT::LoadModelFromBinary(const char* buffer, size_t len) {
     cb_r = section_reader(kSecCatBoundaries);
     ct_r = section_reader(kSecCatThreshold);
   }
+  std::vector<uint32_t> ob_counts;
+  std::vector<size_t> ob_bnd_offsets;
+  std::vector<size_t> ob_term_offsets;
+  ByteReader ob_bnd_r(nullptr, 0), ob_feat_r(nullptr, 0), ob_wt_r(nullptr, 0), ob_imp_r(nullptr, 0);
+  if (has_oblique) {
+    ByteReader oc_r = section_reader(kSecObliqueTreeCounts);
+    const auto oc_view = oc_r.View<uint32_t>(0, num_trees, "oblique_tree_counts");
+    ob_counts.resize(num_trees);
+    oc_view.CopyTo(ob_counts.data());
+    ob_bnd_r = section_reader(kSecObliqueBoundaries);
+    ob_feat_r = section_reader(kSecObliqueFeatures);
+    ob_wt_r = section_reader(kSecObliqueWeights);
+    ob_imp_r = section_reader(kSecObliqueImputes);
+    ob_bnd_offsets.assign(num_trees, 0);
+    ob_term_offsets.assign(num_trees, 0);
+    size_t bnd_cur = 0;
+    size_t term_cur = 0;
+    for (uint64_t ti = 0; ti < num_trees; ++ti) {
+      ob_bnd_offsets[ti] = bnd_cur;
+      ob_term_offsets[ti] = term_cur;
+      const uint32_t nob = ob_counts[ti];
+      if (nob > 0) {
+        const size_t n_bound = static_cast<size_t>(nob) + 1;
+        const auto last_b = ob_bnd_r.View<uint32_t>((bnd_cur + nob) * sizeof(uint32_t), 1, "oblique_boundaries");
+        bnd_cur += n_bound;
+        term_cur += static_cast<size_t>(last_b[0]);
+      }
+    }
+  }
+  std::vector<uint8_t> lin_flags;
+  std::vector<size_t> lin_leaf_offsets;
+  std::vector<size_t> lin_term_offsets;
+  ByteReader lin_const_r(nullptr, 0), lin_nfeat_r(nullptr, 0), lin_feat_r(nullptr, 0), lin_coeff_r(nullptr, 0);
+  bool any_linear_tree = false;
+  if (has_linear) {
+    ByteReader lf_r = section_reader(kSecLinearTreeFlags);
+    const auto lf_view = lf_r.View<uint8_t>(0, num_trees, "linear_tree_flags");
+    lin_flags.resize(num_trees);
+    lf_view.CopyTo(lin_flags.data());
+    lin_const_r = section_reader(kSecLinearLeafConsts);
+    lin_nfeat_r = section_reader(kSecLinearLeafNumFeats);
+    lin_feat_r = section_reader(kSecLinearFeatures);
+    lin_coeff_r = section_reader(kSecLinearCoeffs);
+    lin_leaf_offsets.assign(num_trees, 0);
+    lin_term_offsets.assign(num_trees, 0);
+    size_t l_cur = 0;
+    size_t t_cur = 0;
+    const size_t max_terms = lin_feat_r.size() / sizeof(int32_t);
+    for (uint64_t ti = 0; ti < num_trees; ++ti) {
+      lin_leaf_offsets[ti] = l_cur;
+      lin_term_offsets[ti] = t_cur;
+      if (lin_flags[ti] > 1u) {
+        Log::Fatal("FALB: corrupt model -- linear_tree_flags[%llu]=%u (expected 0 or 1)",
+                   static_cast<unsigned long long>(ti), static_cast<unsigned>(lin_flags[ti]));  // NOLINT(runtime/int)
+      }
+      if (lin_flags[ti] != 0u) {
+        any_linear_tree = true;
+        if (recs[ti].leaf_dim != 1) {
+          Log::Fatal("FALB: corrupt model -- linear tree %llu has leaf_dim=%u (expected 1)",
+                     static_cast<unsigned long long>(ti), recs[ti].leaf_dim);  // NOLINT(runtime/int): %llu format
+        }
+        const size_t nl = static_cast<size_t>(recs[ti].num_leaves);
+        const auto nf_view = lin_nfeat_r.View<uint32_t>(l_cur * sizeof(uint32_t), nl, "linear_leaf_num_feats");
+        for (size_t l = 0; l < nl; ++l) {
+          const size_t nf = static_cast<size_t>(nf_view[l]);
+          if (nf > max_terms - t_cur) {
+            Log::Fatal("FALB: corrupt model -- linear tree %llu leaf %zu term count exceeds section size",
+                       static_cast<unsigned long long>(ti), l);  // NOLINT(runtime/int)
+          }
+          t_cur += nf;
+        }
+        l_cur += nl;
+      }
+    }
+    lin_const_r.Require(0, l_cur, sizeof(double), "linear_leaf_consts");
+    lin_feat_r.Require(0, t_cur, sizeof(int32_t), "linear_features");
+    lin_coeff_r.Require(0, t_cur, sizeof(double), "linear_coeffs");
+  }
   ByteReader st_r = has_stats ? section_reader(kSecStats) : ByteReader(nullptr, 0);
   ByteReader dg_r = has_diag ? section_reader(kSecDiagnostics) : ByteReader(nullptr, 0);
+  ByteReader lvar_r = has_leaf_var ? section_reader(kSecLeafVar) : ByteReader(nullptr, 0);
+  if (has_leaf_var) {
+    const auto lvar_it = sec.find(kSecLeafVar);
+    if (lvar_it == sec.end() || lvar_it->second.dtype != kDTypeF64) {
+      Log::Fatal("FALB: corrupt model -- kSecLeafVar must have dtype kDTypeF64");
+    }
+    lvar_r.Require(0, total_leaves, sizeof(double), "leaf_var");
+    if (lvar_r.size() != total_leaves * sizeof(double)) {
+      Log::Fatal("FALB: corrupt model -- kSecLeafVar byte length %zu != expected %zu",
+                 lvar_r.size(), total_leaves * sizeof(double));
+    }
+  }
 
   models_.resize(static_cast<size_t>(num_trees));
   OMP_INIT_EX();
@@ -1387,6 +1662,56 @@ bool GBDT::LoadModelFromBinary(const char* buffer, size_t len) {
       TreeIO::SetCategorical(tree.get(), std::move(cat_boundaries), std::move(cat_threshold));
     }
 
+    if (has_oblique && ob_counts[i] > 0) {
+      const uint32_t nob = ob_counts[i];
+      const size_t n_bound = static_cast<size_t>(nob) + 1;
+      std::vector<int> ob_bnd;
+      ReadWidened(ob_bnd_r, ob_bnd_offsets[i] * sizeof(uint32_t), n_bound, kDTypeU32, "oblique_boundaries", &ob_bnd);
+      if (ob_bnd.empty() || ob_bnd.front() != 0) {
+        Log::Fatal("FALB: corrupt model -- oblique_boundaries must start at 0");
+      }
+      for (size_t b = 1; b < ob_bnd.size(); ++b) {
+        if (ob_bnd[b] <= ob_bnd[b - 1]) {
+          Log::Fatal("FALB: corrupt model -- oblique_boundaries must be strictly increasing");
+        }
+      }
+      const size_t n_terms = static_cast<size_t>(ob_bnd.back());
+      std::vector<int> ob_feats;
+      ReadWidened(ob_feat_r, ob_term_offsets[i] * sizeof(uint32_t), n_terms, kDTypeU32, "oblique_features", &ob_feats);
+      std::vector<double> ob_wts(n_terms), ob_imps(n_terms);
+      ob_wt_r.View<double>(ob_term_offsets[i] * sizeof(double), n_terms, "oblique_weights").CopyTo(ob_wts.data());
+      ob_imp_r.View<double>(ob_term_offsets[i] * sizeof(double), n_terms, "oblique_imputes").CopyTo(ob_imps.data());
+      TreeIO::SetOblique(tree.get(), static_cast<int>(nob),
+                         std::move(ob_bnd), std::move(ob_feats), std::move(ob_wts), std::move(ob_imps));
+    }
+
+    if (has_linear && lin_flags[i] != 0u) {
+      const size_t l_off = lin_leaf_offsets[i];
+      size_t t_off = lin_term_offsets[i];
+      std::vector<double> lconsts(n_leaf);
+      lin_const_r.View<double>(l_off * sizeof(double), n_leaf, "linear_leaf_consts").CopyTo(lconsts.data());
+      const auto nf_view = lin_nfeat_r.View<uint32_t>(l_off * sizeof(uint32_t), n_leaf, "linear_leaf_num_feats");
+      std::vector<std::vector<int>> lfeats(n_leaf);
+      std::vector<std::vector<double>> lcoeffs(n_leaf);
+      for (size_t l = 0; l < n_leaf; ++l) {
+        const size_t nf = static_cast<size_t>(nf_view[l]);
+        if (nf > 0) {
+          lfeats[l].resize(nf);
+          lcoeffs[l].resize(nf);
+          lin_feat_r.View<int32_t>(t_off * sizeof(int32_t), nf, "linear_features").CopyTo(lfeats[l].data());
+          lin_coeff_r.View<double>(t_off * sizeof(double), nf, "linear_coeffs").CopyTo(lcoeffs[l].data());
+          for (size_t k = 0; k < nf; ++k) {
+            if (lfeats[l][k] < 0 || lfeats[l][k] > max_feature_idx_) {
+              Log::Fatal("FALB: corrupt model -- linear tree %zu leaf %zu feature %d out of range [0, %d]",
+                         i, l, lfeats[l][k], max_feature_idx_);
+            }
+          }
+          t_off += nf;
+        }
+      }
+      TreeIO::SetLinear(tree.get(), std::move(lconsts), std::move(lfeats), std::move(lcoeffs));
+    }
+
     if (has_stats) {
       const uint64_t lw_base = 0;
       const uint64_t lcnt_base = lw_base + total_leaves * sizeof(double);
@@ -1423,6 +1748,17 @@ bool GBDT::LoadModelFromBinary(const char* buffer, size_t len) {
       TreeIO::SetDiagnostics(tree.get(), std::move(split_gain), std::move(internal_value));
     }
 
+    if (has_leaf_var) {
+      std::vector<double> leaf_var(n_leaf);
+      lvar_r.View<double>(rec.leaf_offset * sizeof(double), n_leaf, "leaf_var").CopyTo(leaf_var.data());
+      for (size_t l = 0; l < n_leaf; ++l) {
+        if (!std::isfinite(leaf_var[l]) || leaf_var[l] < 0.0) {
+          Log::Fatal("FALB: corrupt model -- tree %zu leaf_var[%zu]=%g is invalid", i, l, leaf_var[l]);
+        }
+      }
+      TreeIO::SetLeafVar(tree.get(), std::move(leaf_var));
+    }
+
     TreeIO::ZeroFillMissing(tree.get());
     models_[i] = std::move(tree);
     OMP_LOOP_EX_END();
@@ -1430,9 +1766,13 @@ bool GBDT::LoadModelFromBinary(const char* buffer, size_t len) {
   OMP_THROW_EX();
 
   ValidateLeafValueDimensions();
+  linear_tree_ = any_linear_tree;
+  ResetLazyShrinkage();
   InvalidateFlatForest();
   num_iteration_for_pred_ = static_cast<int>(models_.size()) / num_tree_per_iteration_;
   num_init_iteration_ = num_iteration_for_pred_;
+  boost_from_average_bias_.clear();
+  shrink_factors_.clear();
   iter_ = 0;
   // TreeSHAP divides by each node's data_count, so a model saved without the
   // stats section would produce NaN/Inf contributions rather than fail. Record

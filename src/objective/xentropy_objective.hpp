@@ -183,7 +183,35 @@ class CrossEntropy: public ObjectiveFunction {
     return initscore;
   }
 
- private:
+  double BoostFromScoreWithRowMult(int class_id, const uint8_t* row_mult) const override {
+    if (row_mult == nullptr) {
+      return BoostFromScore(class_id);
+    }
+    auto sums = Threading::ParallelSum2<data_size_t>(
+        num_data_, deterministic_, [this, row_mult](data_size_t i, double* sl, double* sw) {
+          const uint8_t m = row_mult[i];
+          if (m == 0u) return;
+          const double w = (weights_ != nullptr) ? (static_cast<double>(weights_[i]) * static_cast<double>(m))
+                                                 : static_cast<double>(m);
+          *sl += static_cast<double>(label_[i]) * w;
+          *sw += w;
+        });
+    double suml = sums.first;
+    double sumw = sums.second;
+    if (Network::num_machines() > 1) {
+      suml = Network::GlobalSyncUpBySum(suml);
+      sumw = Network::GlobalSyncUpBySum(sumw);
+    }
+    if (sumw <= 0.0) {
+      return 0.0;
+    }
+    double pavg = suml / sumw;
+    pavg = std::min(pavg, 1.0 - kEpsilon);
+    pavg = std::max<double>(pavg, kEpsilon);
+    return std::log(pavg / (1.0f - pavg));
+  }
+
+ protected:
   /*! \brief Number of data points */
   data_size_t num_data_;
   /*! \brief Pointer for label */
@@ -329,7 +357,33 @@ class CrossEntropyLambda: public ObjectiveFunction {
     return initscore;
   }
 
- private:
+  double BoostFromScoreWithRowMult(int class_id, const uint8_t* row_mult) const override {
+    if (row_mult == nullptr) {
+      return BoostFromScore(class_id);
+    }
+    auto sums = Threading::ParallelSum2<data_size_t>(
+        num_data_, deterministic_, [this, row_mult](data_size_t i, double* sl, double* sw) {
+          const uint8_t m = row_mult[i];
+          if (m == 0u) return;
+          const double w = (weights_ != nullptr) ? (static_cast<double>(weights_[i]) * static_cast<double>(m))
+                                                 : static_cast<double>(m);
+          *sl += static_cast<double>(label_[i]) * w;
+          *sw += w;
+        });
+    double suml = sums.first;
+    double sumw = sums.second;
+    if (Network::num_machines() > 1) {
+      suml = Network::GlobalSyncUpBySum(suml);
+      sumw = Network::GlobalSyncUpBySum(sumw);
+    }
+    if (sumw <= 0.0) {
+      return 0.0;
+    }
+    const double havg = suml / sumw;
+    return std::log(std::expm1(havg));
+  }
+
+ protected:
   // z = 1 - exp(-u) with u = w * log1p(exp(s)) loses about -log10(u) digits as
   // u -> 0 and log10(e) * u digits as u grows, until it rounds to 0 or 1; the
   // expression in GetGradients is only used where u keeps it accurate.
@@ -349,19 +403,26 @@ class CrossEntropyLambda: public ObjectiveFunction {
     const double wp = w * p;
     const double a = wp * one_minus_p;
     if (z < std::numeric_limits<double>::min()) {
-      // limits as u -> 0, where w * p / z -> 1
-      *grad = wp - y;
-      *hess = a * (1.0 + y * (1.0 - w) / (2.0 * w));
+      // limits as u -> 0, where w * p / z -> p / hhat
+      const double wp_over_z = (hhat > 0.0) ? (p / hhat) : 1.0;
+      *grad = wp - y * wp_over_z;
+      if (hhat < 1e-4) {
+        *hess = a * (1.0 + y * (1.0 - w) / (2.0 * w));
+      } else {
+        *hess = a * (1.0 - y / std::max(z, std::numeric_limits<double>::min())) + y * wp_over_z * wp_over_z;
+      }
       return;
     }
     // 1 - y / z, with z - y formed without cancellation
     const double one_minus_y_over_z = (u < 1.0 ? z - y : (1.0 - y) - q) / z;
     *grad = wp * one_minus_y_over_z;
-    if (u < 1e-8) {
-      // leading term of the series in u; the closed form below cancels here
+    if (hhat < 1e-4 && u < 1e-8) {
+      // leading term of the series when both softplus(s) and u are tiny; the closed form cancels here
       *hess = a * (1.0 + y * (1.0 - w) / (2.0 * w));
     } else {
-      *hess = a * one_minus_y_over_z + y * wp * wp * q / (z * z);
+      const double z_over_u = (u > 1e-12) ? (z / u) : (1.0 - 0.5 * u);
+      const double wp_over_z = (hhat > 0.0) ? (p / (hhat * z_over_u)) : (wp / z);
+      *hess = a * one_minus_y_over_z + y * wp_over_z * wp_over_z * q;
     }
   }
 

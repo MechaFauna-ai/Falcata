@@ -17,6 +17,7 @@
 #include <type_traits>
 
 #include "../../treelearner/cuda/cuda_pdl_launch.hpp"
+#include "cuda_lean_fp64.cuh"
 
 namespace Falcata {
 
@@ -90,93 +91,7 @@ __device__ __forceinline__ void ReduceChunk256GradHessMinMax(
   }
 }
 
-constexpr bool kRegressionLeanScoreIsFloat = std::is_same<score_t, float>::value;
 constexpr bool kRegressionLeanLabelIsFloat = std::is_same<label_t, float>::value;
-
-__device__ __forceinline__ float RegressionLeanApproxFloat(const double v) {
-  const unsigned long long bits = static_cast<unsigned long long>(__double_as_longlong(v));  // NOLINT(runtime/int)
-  const int biased = static_cast<int>((bits >> 52) & 0x7ffu);
-  if (biased <= 1023 - 127) {
-    return 0.0f;
-  }
-  if (biased >= 1023 + 128) {
-    return (bits >> 63) ? -INFINITY : INFINITY;
-  }
-  const unsigned int sign = static_cast<unsigned int>(bits >> 63) << 31;
-  const unsigned int fbits = sign | (static_cast<unsigned int>(biased - 1023 + 127) << 23) |
-                             static_cast<unsigned int>((bits >> 29) & 0x7fffffu);
-  return __int_as_float(static_cast<int>(fbits));
-}
-
-// Round-to-nearest integer double -> float in float's normal range (relative error <= 2^-24); avoids F2F.F32.F64.
-__device__ __forceinline__ float RegressionLeanApproxFloatRN(const double v) {
-  const unsigned long long bits = static_cast<unsigned long long>(__double_as_longlong(v));  // NOLINT(runtime/int)
-  const int biased = static_cast<int>((bits >> 52) & 0x7ffu);
-  if (biased <= 1023 - 127) {
-    return 0.0f;
-  }
-  if (biased >= 1023 + 127) {
-    return (bits >> 63) ? -INFINITY : INFINITY;
-  }
-  const unsigned long long magnitude = (bits & 0x7fffffffffffffffull) + (1ull << 28);  // NOLINT(runtime/int)
-  const unsigned int fbits = (static_cast<unsigned int>(bits >> 63) << 31) |
-                             (static_cast<unsigned int>(magnitude >> 29) - (static_cast<unsigned int>(1023 - 127) << 23));
-  return __int_as_float(static_cast<int>(fbits));
-}
-
-// Exact float -> double for normal floats and +-0.0f only (not subnormals, NaN, or Inf); runs on the integer pipe.
-__device__ __forceinline__ double RegressionLeanFloatToDouble(const float f) {
-  const unsigned int fbits = static_cast<unsigned int>(__float_as_int(f));
-  const unsigned long long sign = static_cast<unsigned long long>(fbits >> 31) << 63;  // NOLINT(runtime/int)
-  if ((fbits & 0x7fffffffu) == 0) {
-    return __longlong_as_double(static_cast<long long>(sign));  // NOLINT(runtime/int)
-  }
-  const unsigned long long biased = ((fbits >> 23) & 0xffu) - 127 + 1023;  // NOLINT(runtime/int)
-  return __longlong_as_double(static_cast<long long>(sign | (biased << 52) |  // NOLINT(runtime/int)
-                                                     (static_cast<unsigned long long>(fbits & 0x7fffffu) << 29)));  // NOLINT(runtime/int)
-}
-
-// Exact float -> double on the integer pipe, returning false for subnormals, Inf, or NaN so the caller falls back.
-__device__ __forceinline__ bool RegressionLeanFloatToDoubleChecked(const float f, double* out) {
-  const unsigned int fbits = static_cast<unsigned int>(__float_as_int(f));
-  const unsigned int exp = (fbits >> 23) & 0xffu;
-  const unsigned long long sign = static_cast<unsigned long long>(fbits >> 31) << 63;  // NOLINT(runtime/int)
-  if (exp == 0) {
-    if ((fbits & 0x7fffffu) != 0) {
-      return false;
-    }
-    *out = __longlong_as_double(static_cast<long long>(sign));  // NOLINT(runtime/int)
-    return true;
-  }
-  if (exp == 0xffu) {
-    return false;
-  }
-  const unsigned long long biased = static_cast<unsigned long long>(exp) + (1023 - 127);  // NOLINT(runtime/int)
-  *out = __longlong_as_double(static_cast<long long>(  // NOLINT(runtime/int)
-      sign | (biased << 52) | (static_cast<unsigned long long>(fbits & 0x7fffffu) << 29)));  // NOLINT(runtime/int)
-  return true;
-}
-
-__device__ __forceinline__ bool RegressionLeanWideNormal(const double v) {
-  const int biased = static_cast<int>((static_cast<unsigned long long>(__double_as_longlong(v)) >> 52) & 0x7ffu);  // NOLINT(runtime/int)
-  return biased >= 64 && biased <= 2047 - 64;
-}
-
-__device__ __forceinline__ bool RegressionLeanSettledFloat(const double v, const float margin_ulps, float* out) {
-  const unsigned long long bits = static_cast<unsigned long long>(__double_as_longlong(v));  // NOLINT(runtime/int)
-  const int biased = static_cast<int>((bits >> 52) & 0x7ffu);
-  const int low = static_cast<int>(bits & ((1ull << 29) - 1));
-  const int dist = low >= (1 << 28) ? low - (1 << 28) : (1 << 28) - low;
-  if (biased < 1023 - 125 || biased > 1023 + 126 || !(margin_ulps < static_cast<float>(1 << 27)) ||
-      dist <= static_cast<int>(margin_ulps) + 1) {
-    return false;
-  }
-  const unsigned long long magnitude = (bits & 0x7fffffffffffffffull) + (1ull << 28);  // NOLINT(runtime/int)
-  const unsigned int fbits = static_cast<unsigned int>(bits >> 63) << 31 |
-                             (static_cast<unsigned int>(magnitude >> 29) - (static_cast<unsigned int>(1023 - 127) << 23));
-  *out = __int_as_float(static_cast<int>(fbits));
-  return true;
-}
 
 // cuda_plan key gradient_fp64_lean for Fair regression: replaces two full FP64 divisions
 // (c * diff / denom and c * c / (denom * denom)) with an FP32 IEEE reciprocal (__frcp_rn) of
@@ -189,7 +104,7 @@ __device__ __forceinline__ bool RegressionLeanSettledFloat(const double v, const
 //     overflow/underflow/subnormal divergence vs the original expressions).
 //   - g = r * diff (* weight) differs from original by < 4.3 * 2^-48 (< 138 double ULPs); margin 512 ULPs.
 //   - h = r * r (* weight) differs from original by < 8.5 * 2^-48 (< 272 double ULPs); margin 1024 ULPs.
-//   - RegressionLeanSettledFloat certifies that every double within the margin rounds to the exact same float,
+//   - LeanSettledFloat certifies that every double within the margin rounds to the exact same float,
 //     otherwise returning false so the caller runs the original FP64 division expression.
 template <bool USE_WEIGHT>
 __device__ __forceinline__ bool FairLean(const double score, const label_t label, const double c,
@@ -202,7 +117,7 @@ __device__ __forceinline__ bool FairLean(const double score, const label_t label
   }
   double label_d;
   if (kRegressionLeanLabelIsFloat) {
-    if (!RegressionLeanFloatToDoubleChecked(static_cast<float>(label), &label_d)) {
+    if (!LeanFloatToDoubleChecked(static_cast<float>(label), &label_d)) {
       return false;
     }
   } else {
@@ -216,25 +131,25 @@ __device__ __forceinline__ bool FairLean(const double score, const label_t label
   if ((d_bits >> 63) != 0 || d_biased < 1023 - 125 || d_biased > 1023 + 125) {
     return false;
   }
-  const float d_f = RegressionLeanApproxFloatRN(denom);
-  const double inv0 = RegressionLeanFloatToDouble(__frcp_rn(d_f));
+  const float d_f = LeanRoundToFloat(denom);
+  const double inv0 = LeanFloatToDouble(__frcp_rn(d_f));
   const double r0 = c * inv0;
   const double r = fma(fma(-denom, r0, c), inv0, r0);
   double g = r * diff;
   double h = r * r;
   if (USE_WEIGHT) {
     double weight_d;
-    if (!RegressionLeanFloatToDoubleChecked(static_cast<float>(weight_raw), &weight_d) ||
-        !RegressionLeanWideNormal(g) || !RegressionLeanWideNormal(h) ||
-        !RegressionLeanWideNormal(weight_d)) {
+    if (!LeanFloatToDoubleChecked(static_cast<float>(weight_raw), &weight_d) ||
+        !LeanWideNormal(g) || !LeanWideNormal(h) ||
+        !LeanWideNormal(weight_d)) {
       return false;
     }
     g = g * weight_d;
     h = h * weight_d;
   }
   float g_out, h_out;
-  if (!RegressionLeanSettledFloat(g, 512.0f, &g_out) ||
-      !RegressionLeanSettledFloat(h, 1024.0f, &h_out)) {
+  if (!LeanSettledFloat(g, 512.0f, &g_out) ||
+      !LeanSettledFloat(h, 1024.0f, &h_out)) {
     return false;
   }
   *out_gradient = g_out;
@@ -262,6 +177,9 @@ template void CUDARegressionObjectiveInterface<RegressionHuberLoss>::Init(const 
 template void CUDARegressionObjectiveInterface<RegressionFairLoss>::Init(const Metadata& metadata, data_size_t num_data);
 template void CUDARegressionObjectiveInterface<RegressionPoissonLoss>::Init(const Metadata& metadata, data_size_t num_data);
 template void CUDARegressionObjectiveInterface<RegressionQuantileloss>::Init(const Metadata& metadata, data_size_t num_data);
+template void CUDARegressionObjectiveInterface<RegressionMAPELOSS>::Init(const Metadata& metadata, data_size_t num_data);
+template void CUDARegressionObjectiveInterface<RegressionGammaLoss>::Init(const Metadata& metadata, data_size_t num_data);
+template void CUDARegressionObjectiveInterface<RegressionTweedieLoss>::Init(const Metadata& metadata, data_size_t num_data);
 
 template <typename HOST_OBJECTIVE>
 double CUDARegressionObjectiveInterface<HOST_OBJECTIVE>::LaunchCalcInitScoreKernel(const int /*class_id*/) const {
@@ -288,6 +206,9 @@ template double CUDARegressionObjectiveInterface<RegressionHuberLoss>::LaunchCal
 template double CUDARegressionObjectiveInterface<RegressionFairLoss>::LaunchCalcInitScoreKernel(const int class_id) const;
 template double CUDARegressionObjectiveInterface<RegressionPoissonLoss>::LaunchCalcInitScoreKernel(const int class_id) const;
 template double CUDARegressionObjectiveInterface<RegressionQuantileloss>::LaunchCalcInitScoreKernel(const int class_id) const;
+template double CUDARegressionObjectiveInterface<RegressionMAPELOSS>::LaunchCalcInitScoreKernel(const int class_id) const;
+template double CUDARegressionObjectiveInterface<RegressionGammaLoss>::LaunchCalcInitScoreKernel(const int class_id) const;
+template double CUDARegressionObjectiveInterface<RegressionTweedieLoss>::LaunchCalcInitScoreKernel(const int class_id) const;
 
 __global__ void ConvertOutputCUDAKernel_Regression(const bool sqrt, const data_size_t num_data, const double* input, double* output) {
   const int data_index = static_cast<data_size_t>(blockIdx.x * blockDim.x + threadIdx.x);
@@ -688,6 +609,49 @@ void CUDAMultiRegressionL2::LaunchGetGradientsKernel(const double* score, score_
   }
 }
 
+template <bool USE_WEIGHT, bool WRITE_HESS>
+__global__ void GetSingleTargetGradientsKernel_MultiRegressionL2(
+    const double* target_scores, const label_t* target_labels, const label_t* cuda_weights,
+    const data_size_t num_data, score_t* out_grad, score_t* out_hess) {
+  const data_size_t row = static_cast<data_size_t>(blockIdx.x * blockDim.x + threadIdx.x);
+  if (row >= num_data) {
+    return;
+  }
+  if constexpr (USE_WEIGHT) {
+    const score_t w = static_cast<score_t>(cuda_weights[row]);
+    out_grad[row] = static_cast<score_t>(target_scores[row] - target_labels[row]) * w;
+    out_hess[row] = w;
+  } else {
+    out_grad[row] = static_cast<score_t>(target_scores[row] - target_labels[row]);
+    if constexpr (WRITE_HESS) {
+      out_hess[row] = 1.0f;
+    }
+  }
+}
+
+void CUDAMultiRegressionL2::LaunchSingleTargetCUDAGradient(
+    const int target_id, const double* target_score,
+    score_t* target_grad, score_t* target_hess,
+    const bool write_hess, void* cuda_stream) const {
+  if (num_data_ <= 0 || target_id < 0 || target_id >= num_target_) {
+    return;
+  }
+  constexpr int kBlockSize = 256;
+  const int num_blocks = CUDABlockCount(num_data_, kBlockSize);
+  const label_t* target_labels = cuda_labels_ + MultiTargetElementIndex(target_id, num_data_, 0);
+  cudaStream_t stream = static_cast<cudaStream_t>(cuda_stream);
+  if (cuda_weights_ != nullptr) {
+    GetSingleTargetGradientsKernel_MultiRegressionL2<true, true><<<num_blocks, kBlockSize, 0, stream>>>(
+        target_score, target_labels, cuda_weights_, num_data_, target_grad, target_hess);
+  } else if (write_hess) {
+    GetSingleTargetGradientsKernel_MultiRegressionL2<false, true><<<num_blocks, kBlockSize, 0, stream>>>(
+        target_score, target_labels, nullptr, num_data_, target_grad, target_hess);
+  } else {
+    GetSingleTargetGradientsKernel_MultiRegressionL2<false, false><<<num_blocks, kBlockSize, 0, stream>>>(
+        target_score, target_labels, nullptr, num_data_, target_grad, target_hess);
+  }
+}
+
 
 double CUDARegressionL1loss::LaunchCalcInitScoreKernel(const int /*class_id*/) const {
   const double alpha = 0.5f;
@@ -871,6 +835,9 @@ __global__ void RenewTreeOutputCUDAKernel_RegressionL1(
   const int leaf_index = static_cast<int>(blockIdx.x);
   const data_size_t data_start = data_start_in_leaf[leaf_index];
   const data_size_t num_data = num_data_in_leaf[leaf_index];
+  if (num_data <= 0) {
+    return;
+  }
   data_size_t* data_indices_buffer_pointer = data_indices_buffer + data_start;
   const label_t* weight_by_leaf_pointer = weight_by_leaf + data_start;
   double* weight_prefix_sum_buffer_pointer = weight_prefix_sum_buffer + data_start;
@@ -1128,7 +1095,7 @@ __global__ void GetGradientsKernel_Fair(const double* cuda_scores, const label_t
     score_t grad_val = 0.0f;
     score_t hess_val = 0.0f;
     bool computed = false;
-    if (kRegressionLeanScoreIsFloat && lean) {
+    if (kLeanScoreIsFloat && lean) {
       float lean_gradient, lean_hessian;
       if (FairLean<USE_WEIGHT>(score, label, c, weight, &lean_gradient, &lean_hessian)) {
         grad_val = lean_gradient;
@@ -1192,7 +1159,7 @@ __global__ void GetGradientsChunk256Kernel_Fair(
       score_t grad_val = 0.0f;
       score_t hess_val = 0.0f;
       bool computed = false;
-      if (kRegressionLeanScoreIsFloat && lean) {
+      if (kLeanScoreIsFloat && lean) {
         float lean_gradient, lean_hessian;
         if (FairLean<USE_WEIGHT>(score, label, c, weight, &lean_gradient, &lean_hessian)) {
           grad_val = lean_gradient;
@@ -1278,30 +1245,11 @@ void CUDARegressionPoissonLoss::LaunchCheckLabelKernel() const {
 
 namespace {
 
-__device__ const double kPoissonLeanExp2Table[64] = {  // 2^(j/64), j = 0..63, rounded to nearest double
-  0x1.0000000000000p+0, 0x1.02c9a3e778061p+0, 0x1.059b0d3158574p+0, 0x1.0874518759bc8p+0,
-  0x1.0b5586cf9890fp+0, 0x1.0e3ec32d3d1a2p+0, 0x1.11301d0125b51p+0, 0x1.1429aaea92de0p+0,
-  0x1.172b83c7d517bp+0, 0x1.1a35beb6fcb75p+0, 0x1.1d4873168b9aap+0, 0x1.2063b88628cd6p+0,
-  0x1.2387a6e756238p+0, 0x1.26b4565e27cddp+0, 0x1.29e9df51fdee1p+0, 0x1.2d285a6e4030bp+0,
-  0x1.306fe0a31b715p+0, 0x1.33c08b26416ffp+0, 0x1.371a7373aa9cbp+0, 0x1.3a7db34e59ff7p+0,
-  0x1.3dea64c123422p+0, 0x1.4160a21f72e2ap+0, 0x1.44e086061892dp+0, 0x1.486a2b5c13cd0p+0,
-  0x1.4bfdad5362a27p+0, 0x1.4f9b2769d2ca7p+0, 0x1.5342b569d4f82p+0, 0x1.56f4736b527dap+0,
-  0x1.5ab07dd485429p+0, 0x1.5e76f15ad2148p+0, 0x1.6247eb03a5585p+0, 0x1.6623882552225p+0,
-  0x1.6a09e667f3bcdp+0, 0x1.6dfb23c651a2fp+0, 0x1.71f75e8ec5f74p+0, 0x1.75feb564267c9p+0,
-  0x1.7a11473eb0187p+0, 0x1.7e2f336cf4e62p+0, 0x1.82589994cce13p+0, 0x1.868d99b4492edp+0,
-  0x1.8ace5422aa0dbp+0, 0x1.8f1ae99157736p+0, 0x1.93737b0cdc5e5p+0, 0x1.97d829fde4e50p+0,
-  0x1.9c49182a3f090p+0, 0x1.a0c667b5de565p+0, 0x1.a5503b23e255dp+0, 0x1.a9e6b5579fdbfp+0,
-  0x1.ae89f995ad3adp+0, 0x1.b33a2b84f15fbp+0, 0x1.b7f76f2fb5e47p+0, 0x1.bcc1e904bc1d2p+0,
-  0x1.c199bdd85529cp+0, 0x1.c67f12e57d14bp+0, 0x1.cb720dcef9069p+0, 0x1.d072d4a07897cp+0,
-  0x1.d5818dcfba487p+0, 0x1.da9e603db3285p+0, 0x1.dfc97337b9b5fp+0, 0x1.e502ee78b3ff6p+0,
-  0x1.ea4afa2a490dap+0, 0x1.efa1bee615a27p+0, 0x1.f50765b6e4540p+0, 0x1.fa7c1819e90d8p+0
-};
-
-// cuda_plan key gradient_fp64_lean for Poisson regression: Cody-Waite range reduction + FP32 tail / FP64 Horner exp(x)
-// (~6 FP64 ops vs libdevice exp's ~25), relative error < 2^-46.5 (total vs libdevice exp < 2^-46 = 128 double ULPs of
-// exp_score). Gradient cancellation in (exp_score - label) amplifies error by exp_score / |exp_score - label|; the
-// settled-float check guarantees every double within a >2x safety margin rounds to the exact same float as the
-// original double path, otherwise falling back to libdevice exp. Compiled out under SCORE_T_USE_DOUBLE.
+// cuda_plan key gradient_fp64_lean for Poisson regression: exp(x) from LeanExp (~6 FP64 ops vs libdevice exp's ~25),
+// relative error < 2^-46.5 (total vs libdevice exp < 2^-46 = 128 double ULPs of exp_score). Gradient cancellation in
+// (exp_score - label) amplifies error by exp_score / |exp_score - label|; the settled-float check guarantees every
+// double within a >2x safety margin rounds to the exact same float as the original double path, otherwise falling back
+// to libdevice exp. Compiled out under SCORE_T_USE_DOUBLE.
 template <bool USE_WEIGHT>
 __device__ __forceinline__ bool PoissonLean(const double score, const label_t label_raw, const double exp_max_delta_step,
                                             const score_t weight_raw, float* out_gradient, float* out_hessian) {
@@ -1312,51 +1260,34 @@ __device__ __forceinline__ bool PoissonLean(const double score, const label_t la
   }
   double label;
   if (kRegressionLeanLabelIsFloat) {
-    if (!RegressionLeanFloatToDoubleChecked(static_cast<float>(label_raw), &label)) {
+    if (!LeanFloatToDoubleChecked(static_cast<float>(label_raw), &label)) {
       return false;
     }
   } else {
     label = static_cast<double>(label_raw);
   }
-  const float kf = rintf(RegressionLeanApproxFloat(score) * 92.3324826168936f);  // 64 / ln2
-  const int k = static_cast<int>(kf);
-  const double kd = RegressionLeanFloatToDouble(kf);
-  double r = fma(-kd, 0x1.62e42fefa39efp-7, score);  // ln2/64, high and low parts
-  r = fma(-kd, 0x1.abc9e3b39803fp-62, r);
-  const float rf = RegressionLeanApproxFloat(r);
-  float t = 1.38888888888888889e-03f;  // 1/6!
-  t = fmaf(t, rf, 8.33333333333333333e-03f);  // 1/5!
-  t = fmaf(t, rf, 4.16666666666666667e-02f);  // 1/4!
-  t = fmaf(t, rf, 1.66666666666666667e-01f);  // 1/3!
-  double p = fma(RegressionLeanFloatToDouble(t), r, 0.5);
-  p = fma(p, r, 1.0);
-  p = fma(p, r, 1.0);
-  const double scaled = p * kPoissonLeanExp2Table[k & 63];
-  const unsigned long long e_bits =  // NOLINT(runtime/int)
-      static_cast<unsigned long long>(__double_as_longlong(scaled)) +  // NOLINT(runtime/int)
-      (static_cast<unsigned long long>(static_cast<long long>(k >> 6)) << 52);  // NOLINT(runtime/int)
-  const double e = __longlong_as_double(static_cast<long long>(e_bits));  // NOLINT(runtime/int)
+  const double e = LeanExp(score);
   const double g_raw = e - label;
   double g = g_raw;
   double h = e * exp_max_delta_step;
   if (USE_WEIGHT) {
     double sample_weight;
-    if (!RegressionLeanFloatToDoubleChecked(static_cast<float>(weight_raw), &sample_weight) ||
-        !RegressionLeanWideNormal(g_raw) || !RegressionLeanWideNormal(h) ||
-        !RegressionLeanWideNormal(sample_weight)) {
+    if (!LeanFloatToDoubleChecked(static_cast<float>(weight_raw), &sample_weight) ||
+        !LeanWideNormal(g_raw) || !LeanWideNormal(h) ||
+        !LeanWideNormal(sample_weight)) {
       return false;
     }
     g = g * sample_weight;
     h = h * sample_weight;
   }
-  const float abs_g_raw_f = RegressionLeanApproxFloat(fabs(g_raw));
+  const float abs_g_raw_f = LeanTruncateToFloat(fabs(g_raw));
   if (!(abs_g_raw_f > 0.0f)) {
     return false;
   }
-  const float g_ratio = RegressionLeanApproxFloat(e) / abs_g_raw_f;
+  const float g_ratio = LeanTruncateToFloat(e) / abs_g_raw_f;
   float g_out, h_out;
-  if (!RegressionLeanSettledFloat(g, 256.0f * g_ratio + 16.0f, &g_out) ||
-      !RegressionLeanSettledFloat(h, 256.0f + 16.0f, &h_out)) {
+  if (!LeanSettledFloat(g, 256.0f * g_ratio + 16.0f, &g_out) ||
+      !LeanSettledFloat(h, 256.0f + 16.0f, &h_out)) {
     return false;
   }
   *out_gradient = g_out;
@@ -1399,7 +1330,7 @@ __global__ void GetGradientsKernel_Poisson(const double* cuda_scores, const labe
     score_t grad_val = 0.0f;
     score_t hess_val = 0.0f;
     bool computed = false;
-    if (kRegressionLeanScoreIsFloat && lean) {
+    if (kLeanScoreIsFloat && lean) {
       float lean_gradient, lean_hessian;
       if (PoissonLean<USE_WEIGHT>(score, label, exp_max_delta_step, weight, &lean_gradient, &lean_hessian)) {
         grad_val = lean_gradient;
@@ -1462,7 +1393,7 @@ __global__ void GetGradientsChunk256Kernel_Poisson(
       score_t grad_val = 0.0f;
       score_t hess_val = 0.0f;
       bool computed = false;
-      if (kRegressionLeanScoreIsFloat && lean) {
+      if (kLeanScoreIsFloat && lean) {
         float lean_gradient, lean_hessian;
         if (PoissonLean<USE_WEIGHT>(score, label, exp_max_delta_step, weight, &lean_gradient, &lean_hessian)) {
           grad_val = lean_gradient;
@@ -1574,6 +1505,9 @@ __global__ void RenewTreeOutputCUDAKernel_RegressionQuantile(
   const int leaf_index = static_cast<int>(blockIdx.x);
   const data_size_t data_start = data_start_in_leaf[leaf_index];
   const data_size_t num_data = num_data_in_leaf[leaf_index];
+  if (num_data <= 0) {
+    return;
+  }
   data_size_t* data_indices_buffer_pointer = data_indices_buffer + data_start;
   const label_t* weight_by_leaf_pointer = weight_by_leaf + data_start;
   double* weight_prefix_sum_buffer_pointer = weight_prefix_sum_buffer + data_start;
@@ -1784,6 +1718,195 @@ void CUDARegressionQuantileloss::LaunchGetGradientsKernel(const double* score, s
     GetGradientsChunk256Kernel_RegressionQuantile<true, true, false><<<num_blocks, kChunk256Threads>>>(
       score, cuda_labels_, cuda_weights_, num_data_, alpha_, gradients, hessians, nullptr, nullptr, nullptr, nullptr);
   }
+}
+
+template <bool USE_WEIGHT, bool WRITE_HESS>
+__global__ void GetGradientsKernel_RegressionMAPE(
+    const double* cuda_scores, const label_t* cuda_labels, const label_t* cuda_label_weights,
+    const label_t* cuda_weights, const data_size_t num_data,
+    score_t* cuda_out_gradients, score_t* cuda_out_hessians) {
+  const data_size_t i = static_cast<data_size_t>(blockIdx.x * blockDim.x + threadIdx.x);
+  if (i < num_data) {
+    const double diff = cuda_scores[i] - static_cast<double>(cuda_labels[i]);
+    const double sign = static_cast<double>((diff > 0.0) - (diff < 0.0));
+    cuda_out_gradients[i] = static_cast<score_t>(sign * static_cast<double>(cuda_label_weights[i]));
+    if (USE_WEIGHT) {
+      cuda_out_hessians[i] = cuda_weights[i];
+    } else if (WRITE_HESS) {
+      cuda_out_hessians[i] = 1.0f;
+    }
+  }
+}
+
+void CUDARegressionMAPELoss::LaunchGetGradientsKernel(const double* score, score_t* gradients, score_t* hessians) const {
+  if (num_data_ <= 0) {
+    return;
+  }
+  const int num_blocks = CUDABlockCount(num_data_, GET_GRADIENTS_BLOCK_SIZE_REGRESSION);
+  if (cuda_weights_ == nullptr) {
+    if (SkipConstantHessianWrite(hessians, static_cast<size_t>(num_data_))) {
+      GetGradientsKernel_RegressionMAPE<false, false><<<num_blocks, GET_GRADIENTS_BLOCK_SIZE_REGRESSION>>>(
+          score, cuda_labels_, cuda_label_weight_.RawData(), nullptr, num_data_, gradients, hessians);
+    } else {
+      GetGradientsKernel_RegressionMAPE<false, true><<<num_blocks, GET_GRADIENTS_BLOCK_SIZE_REGRESSION>>>(
+          score, cuda_labels_, cuda_label_weight_.RawData(), nullptr, num_data_, gradients, hessians);
+    }
+  } else {
+    GetGradientsKernel_RegressionMAPE<true, true><<<num_blocks, GET_GRADIENTS_BLOCK_SIZE_REGRESSION>>>(
+        score, cuda_labels_, cuda_label_weight_.RawData(), cuda_weights_, num_data_, gradients, hessians);
+  }
+}
+
+double CUDARegressionMAPELoss::LaunchCalcInitScoreKernel(const int /*class_id*/) const {
+  PercentileGlobal<label_t, data_size_t, label_t, double, true, true>(
+      cuda_labels_, cuda_label_weight_.RawData(), cuda_data_indices_buffer_.RawData(),
+      cuda_weights_prefix_sum_.RawData(), cuda_weights_prefix_sum_buffer_.RawData(),
+      0.5, num_data_, cuda_percentile_result_.RawData());
+  label_t percentile_result = 0.0f;
+  CopyFromCUDADeviceToHost<label_t>(&percentile_result, cuda_percentile_result_.RawData(), 1, __FILE__, __LINE__);
+  SynchronizeCUDADevice(__FILE__, __LINE__);
+  return static_cast<double>(percentile_result);
+}
+
+void CUDARegressionMAPELoss::LaunchRenewTreeOutputCUDAKernel(
+    const double* score, const data_size_t* data_indices_in_leaf, const data_size_t* num_data_in_leaf,
+    const data_size_t* data_start_in_leaf, const int num_leaves, double* leaf_value) const {
+  if (num_leaves <= 0) {
+    return;
+  }
+  RenewTreeOutputCUDAKernel_RegressionQuantile<true><<<num_leaves, GET_GRADIENTS_BLOCK_SIZE_REGRESSION / 4>>>(
+      score,
+      cuda_labels_,
+      cuda_label_weight_.RawData(),
+      cuda_residual_buffer_.RawData(),
+      cuda_weight_by_leaf_buffer_.RawData(),
+      cuda_weights_prefix_sum_.RawData(),
+      data_indices_in_leaf,
+      num_data_in_leaf,
+      data_start_in_leaf,
+      cuda_data_indices_buffer_.RawData(),
+      leaf_value,
+      0.5);
+}
+
+const double* CUDARegressionMAPELoss::LaunchConvertOutputCUDAKernel(
+    const data_size_t num_data, const double* input, double* output) const {
+  if (!sqrt_ || num_data <= 0) {
+    return input;
+  }
+  const int num_blocks = CUDABlockCount(num_data, GET_GRADIENTS_BLOCK_SIZE_REGRESSION);
+  ConvertOutputCUDAKernel_Regression<<<num_blocks, GET_GRADIENTS_BLOCK_SIZE_REGRESSION>>>(sqrt_, num_data, input, output);
+  return output;
+}
+
+template <bool USE_WEIGHT>
+__global__ void GetGradientsKernel_RegressionGamma(
+    const double* cuda_scores, const label_t* cuda_labels, const label_t* cuda_weights,
+    const data_size_t num_data, score_t* cuda_out_gradients, score_t* cuda_out_hessians) {
+  const data_size_t i = static_cast<data_size_t>(blockIdx.x * blockDim.x + threadIdx.x);
+  if (i < num_data) {
+    if (USE_WEIGHT) {
+      const double w = static_cast<double>(cuda_weights[i]);
+      if (w == 0.0) {
+        cuda_out_gradients[i] = static_cast<score_t>(0.0);
+        cuda_out_hessians[i] = static_cast<score_t>(0.0);
+        return;
+      }
+      const double exp_score = exp(-cuda_scores[i]);
+      const double label_exp = static_cast<double>(cuda_labels[i]) * exp_score;
+      cuda_out_gradients[i] = static_cast<score_t>((1.0 - label_exp) * w);
+      cuda_out_hessians[i] = static_cast<score_t>(label_exp * w);
+    } else {
+      const double exp_score = exp(-cuda_scores[i]);
+      const double label_exp = static_cast<double>(cuda_labels[i]) * exp_score;
+      cuda_out_gradients[i] = static_cast<score_t>(1.0 - label_exp);
+      cuda_out_hessians[i] = static_cast<score_t>(label_exp);
+    }
+  }
+}
+
+void CUDARegressionGammaLoss::LaunchGetGradientsKernel(const double* score, score_t* gradients, score_t* hessians) const {
+  if (num_data_ <= 0) {
+    return;
+  }
+  const int num_blocks = CUDABlockCount(num_data_, GET_GRADIENTS_BLOCK_SIZE_REGRESSION);
+  if (cuda_weights_ == nullptr) {
+    GetGradientsKernel_RegressionGamma<false><<<num_blocks, GET_GRADIENTS_BLOCK_SIZE_REGRESSION>>>(
+        score, cuda_labels_, nullptr, num_data_, gradients, hessians);
+  } else {
+    GetGradientsKernel_RegressionGamma<true><<<num_blocks, GET_GRADIENTS_BLOCK_SIZE_REGRESSION>>>(
+        score, cuda_labels_, cuda_weights_, num_data_, gradients, hessians);
+  }
+}
+
+const double* CUDARegressionGammaLoss::LaunchConvertOutputCUDAKernel(
+    const data_size_t num_data, const double* input, double* output) const {
+  if (num_data <= 0) {
+    return output;
+  }
+  const int num_blocks = CUDABlockCount(num_data, GET_GRADIENTS_BLOCK_SIZE_REGRESSION);
+  ConvertOutputCUDAKernel_Regression_Poisson<<<num_blocks, GET_GRADIENTS_BLOCK_SIZE_REGRESSION>>>(num_data, input, output);
+  return output;
+}
+
+template <bool USE_WEIGHT>
+__global__ void GetGradientsKernel_RegressionTweedie(
+    const double* cuda_scores, const label_t* cuda_labels, const label_t* cuda_weights,
+    const data_size_t num_data, const double rho,
+    score_t* cuda_out_gradients, score_t* cuda_out_hessians) {
+  const data_size_t i = static_cast<data_size_t>(blockIdx.x * blockDim.x + threadIdx.x);
+  if (i < num_data) {
+    double w = 1.0;
+    if (USE_WEIGHT) {
+      w = static_cast<double>(cuda_weights[i]);
+      if (w == 0.0) {
+        cuda_out_gradients[i] = static_cast<score_t>(0.0);
+        cuda_out_hessians[i] = static_cast<score_t>(0.0);
+        return;
+      }
+    }
+    const double s = cuda_scores[i];
+    const double exp_2_score = exp((2.0 - rho) * s);
+    const double y = static_cast<double>(cuda_labels[i]);
+    double g = exp_2_score;
+    double h = (2.0 - rho) * exp_2_score;
+    if (y != 0.0) {
+      const double exp_1_score = exp((1.0 - rho) * s);
+      g -= y * exp_1_score;
+      h -= y * (1.0 - rho) * exp_1_score;
+    }
+    if (USE_WEIGHT) {
+      cuda_out_gradients[i] = static_cast<score_t>(g * w);
+      cuda_out_hessians[i] = static_cast<score_t>(h * w);
+    } else {
+      cuda_out_gradients[i] = static_cast<score_t>(g);
+      cuda_out_hessians[i] = static_cast<score_t>(h);
+    }
+  }
+}
+
+void CUDARegressionTweedieLoss::LaunchGetGradientsKernel(const double* score, score_t* gradients, score_t* hessians) const {
+  if (num_data_ <= 0) {
+    return;
+  }
+  const int num_blocks = CUDABlockCount(num_data_, GET_GRADIENTS_BLOCK_SIZE_REGRESSION);
+  if (cuda_weights_ == nullptr) {
+    GetGradientsKernel_RegressionTweedie<false><<<num_blocks, GET_GRADIENTS_BLOCK_SIZE_REGRESSION>>>(
+        score, cuda_labels_, nullptr, num_data_, rho_, gradients, hessians);
+  } else {
+    GetGradientsKernel_RegressionTweedie<true><<<num_blocks, GET_GRADIENTS_BLOCK_SIZE_REGRESSION>>>(
+        score, cuda_labels_, cuda_weights_, num_data_, rho_, gradients, hessians);
+  }
+}
+
+const double* CUDARegressionTweedieLoss::LaunchConvertOutputCUDAKernel(
+    const data_size_t num_data, const double* input, double* output) const {
+  if (num_data <= 0) {
+    return output;
+  }
+  const int num_blocks = CUDABlockCount(num_data, GET_GRADIENTS_BLOCK_SIZE_REGRESSION);
+  ConvertOutputCUDAKernel_Regression_Poisson<<<num_blocks, GET_GRADIENTS_BLOCK_SIZE_REGRESSION>>>(num_data, input, output);
+  return output;
 }
 
 }  // namespace Falcata

@@ -11,6 +11,7 @@
 #include <Falcata/utils/common.h>
 #include <Falcata/utils/log.h>
 
+#include <cinttypes>
 #include <cstdint>
 #include <cstring>
 #include <functional>
@@ -55,16 +56,29 @@ std::unique_lock<yamc::alternate::shared_mutex> lock(mtx);
 #define SHARED_LOCK(mtx) \
 yamc::shared_lock<yamc::alternate::shared_mutex> lock(&mtx);
 
-const int PREDICTOR_TYPES = 4;
+const int PREDICTOR_TYPES = 5;
+static_assert(PREDICTOR_TYPES == C_API_PREDICT_INTERACTIONS + 1,
+              "PREDICTOR_TYPES must cover all C_API_PREDICT_* values");
+
+inline int64_t CheckedMulI64(int64_t a, int64_t b, const char* what) {
+  if (a < 0 || b < 0) {
+    Log::Fatal("%s: negative count (%" PRId64 " * %" PRId64 ")", what, a, b);
+  }
+  if (a != 0 && b > std::numeric_limits<int64_t>::max() / a) {
+    Log::Fatal("%s: element count overflow (%" PRId64 " * %" PRId64 ")", what, a, b);
+  }
+  return a * b;
+}
 
 
 // predict_type selects the kind of output and so its length (FLC_BoosterCalcNumPredict): an unknown value used to
 // predict as C_API_PREDICT_NORMAL silently
 inline void CheckPredictType(int predict_type) {
   if (predict_type != C_API_PREDICT_NORMAL && predict_type != C_API_PREDICT_RAW_SCORE &&
-      predict_type != C_API_PREDICT_LEAF_INDEX && predict_type != C_API_PREDICT_CONTRIB) {
+      predict_type != C_API_PREDICT_LEAF_INDEX && predict_type != C_API_PREDICT_CONTRIB &&
+      predict_type != C_API_PREDICT_INTERACTIONS) {
     Log::Fatal("Unknown predict_type %d (expected C_API_PREDICT_NORMAL, C_API_PREDICT_RAW_SCORE, "
-               "C_API_PREDICT_LEAF_INDEX or C_API_PREDICT_CONTRIB)", predict_type);
+               "C_API_PREDICT_LEAF_INDEX, C_API_PREDICT_CONTRIB or C_API_PREDICT_INTERACTIONS)", predict_type);
   }
 }
 
@@ -89,6 +103,10 @@ void CheckDatasetFinished(const Dataset* dataset, const char* what);
 
 void CheckDatasetResetConfig(const Config& old_config,
                              const std::unordered_map<std::string, std::string>& new_param);
+
+void ValidateCompressedPtrs(const void* ptr, int ptr_type, const int32_t* indices,
+                            const void* data, int64_t nptr, int64_t nelem, const char* what,
+                            bool allow_base_offset = false);
 
 void CheckCSCRowIndicesSorted(const void* col_ptr, int col_ptr_type, const int32_t* indices,
                               int64_t ncol_ptr, int64_t nelem, const char* what);

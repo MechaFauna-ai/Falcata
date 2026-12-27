@@ -13,6 +13,7 @@
 #include <algorithm>
 #include <type_traits>
 
+#include "cuda_lean_fp64.cuh"
 #include "cuda_multiclass_objective.hpp"
 
 #include "../../treelearner/cuda/cuda_pdl_launch.hpp"
@@ -32,7 +33,6 @@ constexpr int SoftmaxRegistersBlockSize() {
   return (MAX_CLASS >= 32 && !FUSE_MINMAX) ? 256 : GET_GRADIENTS_BLOCK_SIZE_MULTICLASS;
 }
 
-constexpr bool kSoftmaxLeanScoreIsFloat = std::is_same<score_t, float>::value;
 constexpr int kSoftmaxLeanBlockSize = 256;
 
 constexpr int kSoftmaxLeanRowsPerThread = GET_GRADIENTS_BLOCK_SIZE_MULTICLASS / kSoftmaxLeanBlockSize;  // 4
@@ -178,79 +178,6 @@ __device__ __forceinline__ void ReduceChunkGradHessMinMaxFromOutputs(
   }
 }
 
-// Integer round-to-nearest double -> float in float's normal range (relative error <= 2^-24); avoids the 1/64-rate
-// FP64 pipe's F2F.F32.F64 instruction.
-__device__ __forceinline__ float SoftmaxLeanApproxFloatRN(const double v) {
-  const unsigned long long bits = static_cast<unsigned long long>(__double_as_longlong(v));  // NOLINT(runtime/int)
-  const int biased = static_cast<int>((bits >> 52) & 0x7ffu);
-  if (biased <= 1023 - 127) {
-    return 0.0f;
-  }
-  if (biased >= 1023 + 127) {
-    return (bits >> 63) ? -INFINITY : INFINITY;
-  }
-  const unsigned long long magnitude = (bits & 0x7fffffffffffffffull) + (1ull << 28);  // NOLINT(runtime/int)
-  const unsigned int fbits = (static_cast<unsigned int>(bits >> 63) << 31) |
-                             (static_cast<unsigned int>(magnitude >> 29) - (static_cast<unsigned int>(1023 - 127) << 23));
-  return __int_as_float(static_cast<int>(fbits));
-}
-
-// Exact float -> double for normal floats and +-0.0f only (not float subnormals, NaN, or Inf); runs on the integer
-// pipe to avoid F2F.F64.F32 on the 1/64-rate FP64 pipe.
-__device__ __forceinline__ double SoftmaxLeanFloatToDouble(const float f) {
-  const unsigned int fbits = static_cast<unsigned int>(__float_as_int(f));
-  const unsigned long long sign = static_cast<unsigned long long>(fbits >> 31) << 63;  // NOLINT(runtime/int)
-  if ((fbits & 0x7fffffffu) == 0) {
-    return __longlong_as_double(static_cast<long long>(sign));  // NOLINT(runtime/int)
-  }
-  const unsigned long long biased = ((fbits >> 23) & 0xffu) - 127 + 1023;  // NOLINT(runtime/int)
-  return __longlong_as_double(static_cast<long long>(sign | (biased << 52) |  // NOLINT(runtime/int)
-                                                     (static_cast<unsigned long long>(fbits & 0x7fffffu) << 29)));  // NOLINT(runtime/int)
-}
-
-__device__ __forceinline__ bool SoftmaxLeanWideNormal(const double v) {
-  const int biased = static_cast<int>((static_cast<unsigned long long>(__double_as_longlong(v)) >> 52) & 0x7ffu);  // NOLINT(runtime/int)
-  return biased >= 64 && biased <= 2047 - 64;
-}
-
-__device__ __forceinline__ bool SoftmaxLeanSettledFloat(const double v, const float margin_ulps, float* out) {
-  const unsigned long long bits = static_cast<unsigned long long>(__double_as_longlong(v));  // NOLINT(runtime/int)
-  const int biased = static_cast<int>((bits >> 52) & 0x7ffu);
-  const int low = static_cast<int>(bits & ((1ull << 29) - 1));
-  const int dist = low >= (1 << 28) ? low - (1 << 28) : (1 << 28) - low;
-  if (biased < 1023 - 125 || biased > 1023 + 126 || !(margin_ulps < static_cast<float>(1 << 27)) ||
-      dist <= static_cast<int>(margin_ulps) + 1) {
-    return false;
-  }
-  const unsigned long long magnitude = (bits & 0x7fffffffffffffffull) + (1ull << 28);  // NOLINT(runtime/int)
-  const unsigned int fbits = static_cast<unsigned int>(bits >> 63) << 31 |
-                             (static_cast<unsigned int>(magnitude >> 29) - (static_cast<unsigned int>(1023 - 127) << 23));
-  *out = __int_as_float(static_cast<int>(fbits));
-  return true;
-}
-
-__device__ __forceinline__ bool SoftmaxLeanSettledNonNegFloat(const double v, const float margin_ulps, float* out) {
-  const unsigned long long bits = static_cast<unsigned long long>(__double_as_longlong(v));  // NOLINT(runtime/int)
-  if ((bits >> 63) != 0 || !(margin_ulps < static_cast<float>(1 << 27))) {
-    return false;
-  }
-  const int biased = static_cast<int>((bits >> 52) & 0x7ffu);
-  if (biased < 1023 - 151) {
-    *out = 0.0f;
-    return true;
-  }
-  const int low = static_cast<int>(bits & ((1ull << 29) - 1));
-  const int dist = low >= (1 << 28) ? low - (1 << 28) : (1 << 28) - low;
-  if (biased < 1023 - 125 || biased > 1023 + 126 || dist <= static_cast<int>(margin_ulps) + 1) {
-    return false;
-  }
-  const unsigned long long magnitude = bits + (1ull << 28);  // NOLINT(runtime/int)
-  const unsigned int fbits =
-    static_cast<unsigned int>(magnitude >> 29) - (static_cast<unsigned int>(1023 - 127) << 23);
-  *out = __int_as_float(static_cast<int>(fbits));
-  return true;
-}
-
 // Keep internal linkage per TU so no cross-TU device linkage is required with CUDA_SEPARABLE_COMPILATION OFF.
 static __device__ const double kSoftmaxLeanExp2Table512[512] = {  // 2^(j/512), j = 0..511, rounded to nearest double
   0x1.0000000000000p+0, 0x1.0058c86da1c0ap+0, 0x1.00b1afa5abcbfp+0, 0x1.010ab5b2cbd11p+0,
@@ -384,15 +311,15 @@ static __device__ const double kSoftmaxLeanExp2Table512[512] = {  // 2^(j/512), 
 };
 
 __device__ __forceinline__ double SoftmaxLeanExpNeg(const double d) {
-  const float kf = rintf(SoftmaxLeanApproxFloatRN(d) * 738.65985107421875f);  // 512 / ln2
+  const float kf = rintf(LeanRoundToFloat(d) * 738.65985107421875f);  // 512 / ln2
   const int k = static_cast<int>(kf);
-  const double kd = SoftmaxLeanFloatToDouble(kf);
+  const double kd = LeanFloatToDouble(kf);
   const double r = fma(-kd, 0x1.62e42fefa39efp-10, d);  // ln2 / 512
-  const float rf = SoftmaxLeanApproxFloatRN(r);
+  const float rf = LeanRoundToFloat(r);
   float u = fmaf(4.16666666666666667e-02f, rf, 1.66666666666666667e-01f);  // 1/3! + r/4!
   u = fmaf(u, rf, 0.5f);  // 1/2! + r/3! + r^2/4!
   const float tail_f = (rf * rf) * u;
-  const double dr = r + SoftmaxLeanFloatToDouble(tail_f);
+  const double dr = r + LeanFloatToDouble(tail_f);
   const double tbl = kSoftmaxLeanExp2Table512[k & 511];
   const double scaled = fma(dr, tbl, tbl);
   const unsigned long long scaled_bits = static_cast<unsigned long long>(__double_as_longlong(scaled));  // NOLINT(runtime/int)

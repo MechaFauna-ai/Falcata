@@ -728,3 +728,22 @@ TEST(CommonParseDoubleToken, TakesStrictDecimalNumbersOnly) {
     EXPECT_EQ(std::signbit(value), std::signbit(c.expected)) << c.text;
   }
 }
+
+TEST(CommonBitset, HandlesHighBitAndIgnoresNegativeValues) {
+  const int vals[] = {-5, -1, 0, 31, 63};
+  auto bits = Falcata::Common::ConstructBitset(vals, 5);
+  ASSERT_EQ(bits.size(), 2u);
+  EXPECT_EQ(bits[0], (1u << 0) | (1u << 31));
+  EXPECT_EQ(bits[1], (1u << 31));
+  EXPECT_TRUE(Falcata::Common::FindInBitset(bits.data(), bits.size(), 0));
+  EXPECT_TRUE(Falcata::Common::FindInBitset(bits.data(), bits.size(), 31));
+  EXPECT_TRUE(Falcata::Common::FindInBitset(bits.data(), bits.size(), 63));
+  EXPECT_FALSE(Falcata::Common::FindInBitset(bits.data(), bits.size(), -1));
+
+  std::vector<uint32_t> inserted;
+  Falcata::Common::InsertBitset(&inserted, -3);
+  EXPECT_TRUE(inserted.empty());
+  Falcata::Common::InsertBitset(&inserted, 31);
+  ASSERT_EQ(inserted.size(), 1u);
+  EXPECT_EQ(inserted[0], 1u << 31);
+}

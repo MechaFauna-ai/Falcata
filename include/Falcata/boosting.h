@@ -8,8 +8,14 @@
 
 #include <Falcata/config.h>
 #include <Falcata/meta.h>
+#include <Falcata/cat_ctr_pool.h>
+#include <Falcata/feature_pool.h>
+#include <Falcata/oblique_pool.h>
 #include <Falcata/utils/log.h>
 
+#include <algorithm>
+#include <cmath>
+#include <limits>
 #include <map>
 #include <memory>
 #include <string>
@@ -64,6 +70,23 @@ class FALCATA_EXPORT Boosting {
 
   virtual void ResetConfig(const Config* config) = 0;
 
+  /*!
+  * \brief Set a 1-byte-per-row sample multiplicity vector row_mult[0..num_data-1].
+  *        Pass nullptr to clear.
+  */
+  virtual void SetRowMult(const uint8_t* /*row_mult*/, data_size_t /*num_data*/) {
+    Log::Fatal("SetRowMult is not supported for this boosting type");
+  }
+
+  /*!
+  * \brief Register aligned training Dataset feature views for per-tree rotating Ordered Target
+  *        Statistics (iteration t trains on views[t % views.size()] without re-scoring prior trees).
+  *        Pass an empty vector to clear.
+  */
+  virtual void SetFeatureViews(const std::vector<const Dataset*>& /*views*/) {
+    Log::Fatal("SetFeatureViews is not supported for this boosting type");
+  }
+
 
 
   /*!
@@ -95,6 +118,17 @@ class FALCATA_EXPORT Boosting {
   * \return True if cannot train anymore
   */
   virtual bool TrainOneIter(const score_t* gradients, const score_t* hessians) = 0;
+
+  /*!
+  * \brief Optional multi-iteration decoupled GPU fast path for independent multi-target objectives
+  *        (multi_regression, multi_label). Returns true if handled, false to fall back to TrainOneIter loop.
+  */
+  virtual bool TryTrainManyItersDecoupled(int /*num_iters*/,
+                                          bool /*stop_on_empty_tree*/,
+                                          int* /*out_completed_iters*/,
+                                          bool* /*out_produced_empty*/) {
+    return false;
+  }
 
   /*!
   * \brief Rollback one iteration
@@ -288,6 +322,29 @@ class FALCATA_EXPORT Boosting {
   virtual bool LoadModelFromBinary(const char* /*buffer*/, size_t /*len*/) {
     Log::Fatal("FALB binary deserialization is not implemented for this boosting type");
     return false;
+  }
+
+  /*! \brief Export model to Treelite v4/v5 JSON (optionally expanding 1-way embedded pools). */
+  virtual std::string ExportTreeliteJson(int /*start_iteration*/, int /*num_iterations*/,
+                                         bool /*expand_pools*/, bool /*raw_score*/) const {
+    Log::Fatal("Treelite JSON export is not implemented for this boosting type");
+    return std::string();
+  }
+
+  /*! \brief Export model to standalone ONNX protobuf binary (.onnx). */
+  virtual std::vector<char> ExportOnnx(int /*start_iteration*/, int /*num_iterations*/,
+                                       const std::string& /*model_name*/,
+                                       bool /*raw_score*/) const {
+    Log::Fatal("ONNX export is not implemented for this boosting type");
+    return std::vector<char>();
+  }
+
+  /*! \brief Export model to PMML 4.4 XML (.pmml). */
+  virtual std::string ExportPmml(int /*start_iteration*/, int /*num_iterations*/,
+                                 const std::string& /*model_name*/,
+                                 bool /*raw_score*/) const {
+    Log::Fatal("PMML export is not implemented for this boosting type");
+    return std::string();
   }
 
   /*! \brief Import an XGBoost JSON model directly into memory. */
@@ -518,22 +575,29 @@ class FALCATA_EXPORT Boosting {
   */
   struct OutputConversion {
     enum Kind {
-      kNone = 0,       // identity (no objective transform)
-      kSigmoid = 1,    // 1.0 / (1.0 + exp(-param * x))
-      kSoftmax = 2,    // row-wise softmax over num_output classes
-      kExp = 3,        // exp(x)
-      kRegSqrt = 4,    // Sign(x) * x * x
-      kSoftplus = 5,   // max(x, 0.0) + log1p(exp(-fabs(x)))
-      kNormalize = 6,  // row-wise max(x, 0.0) / sum_j max(x_j, 0.0), uniform 1/K if sum <= 0
-      kHostOnly = 7,   // unsupported on device: fall back to host ConvertRawToPrediction
+      kNone = 0,           // identity (no objective transform)
+      kSigmoid = 1,        // 1.0 / (1.0 + exp(-param * x))
+      kSoftmax = 2,        // row-wise softmax over num_output classes
+      kExp = 3,            // exp(x)
+      kRegSqrt = 4,        // Sign(x) * x * x
+      kSoftplus = 5,       // max(x, 0.0) + log1p(exp(-fabs(x)))
+      kNormalize = 6,      // row-wise max(x, 0.0) / sum_j max(x_j, 0.0), uniform 1/K if sum <= 0
+      kMeanVariance = 7,   // 2-output [mu, log_std] -> [mu, exp(2 * clamp(log_std))]
+      kSortQuantiles = 8,  // row-wise ascending sort for non-crossing multi-quantile outputs
+      kHostOnly = 9,       // unsupported on device: fall back to host ConvertRawToPrediction
+      kDistributional = 10,  // multi-parameter distributional output transform (param encodes DistFamily)
     };
     Kind kind = kHostOnly;
     double param = 1.0;
     int average_divisor = 0;
     bool is_noop() const { return kind == kNone && average_divisor <= 1; }
-    bool is_rowwise() const { return kind == kSoftmax || kind == kNormalize; }
+    bool is_rowwise() const {
+      return kind == kSoftmax || kind == kNormalize || kind == kMeanVariance || kind == kSortQuantiles ||
+             kind == kDistributional;
+    }
     bool uses_transcendental() const {
-      return kind == kSigmoid || kind == kSoftmax || kind == kExp || kind == kSoftplus;
+      return kind == kSigmoid || kind == kSoftmax || kind == kExp || kind == kSoftplus || kind == kMeanVariance ||
+             kind == kDistributional;
     }
   };
 
@@ -541,6 +605,362 @@ class FALCATA_EXPORT Boosting {
     OutputConversion conv;
     conv.kind = HasOutputConversion() ? OutputConversion::kHostOnly : OutputConversion::kNone;
     return conv;
+  }
+
+  /*! \brief Stored PGBM initial variance V_0 (0.0 when unset). */
+  virtual double PGBMInitVar() const { return 0.0; }
+
+  /*! \brief Default PGBM tree_correlation persisted on the model (0.03 if unavailable). */
+  virtual double DefaultPGBMTreeCorrelation() const { return 0.03; }
+
+  /*! \brief Update the model's persisted PGBM tree_correlation without mutating training config. */
+  virtual void SetPGBMTreeCorrelation(double /*corr*/) {
+    Log::Fatal("SetPGBMTreeCorrelation is not supported for this boosting model.");
+  }
+
+  /*! \brief Whether all trees in [start_iteration, start_iteration + num_iteration) carry PGBM leaf_var_. */
+  virtual bool HasPGBMLeafVariance(int /*start_iteration*/, int /*num_iteration*/) const { return false; }
+
+  /*! \brief Pack flattened leaf_offsets[M+1], leaf_values[total_leaves], leaf_vars[total_leaves] for PGBM range. */
+  virtual void PackPGBMLeafTables(int /*start_iteration*/,
+                                  int /*num_iteration*/,
+                                  std::vector<int64_t>* /*out_leaf_offsets*/,
+                                  std::vector<double>* /*out_leaf_values*/,
+                                  std::vector<double>* /*out_leaf_vars*/) const {
+    Log::Fatal("PackPGBMLeafTables is not supported for this boosting model.");
+  }
+
+  /*! \brief Overflow-safe single-tree PGBM variance propagation step (Eq. 16). */
+  static inline double PropagatePGBMVarianceStep(double var, double lv, double tree_correlation) {
+    if (!(lv > 0.0)) {
+      return var;
+    }
+    double next_v;
+    if (tree_correlation == 0.0) {
+      next_v = var + lv;
+    } else {
+      const double cross = 2.0 * tree_correlation * (std::sqrt(var) * std::sqrt(lv));
+      next_v = var + lv - cross;
+    }
+    if (std::isnan(next_v) || next_v <= 0.0) {
+      return 0.0;
+    }
+    if (!std::isfinite(next_v)) {
+      return std::numeric_limits<double>::max();
+    }
+    return next_v;
+  }
+
+  /*! \brief Apply objective output conversion to PGBM (mean, var) in place (for device-known transforms). */
+  static inline void ApplyPGBMOutputConversion(const OutputConversion& conv, double* io_mu, double* io_var) {
+    const double kMaxDbl = std::numeric_limits<double>::max();
+    double v = 0.0;
+    if (*io_var > 0.0) {
+      v = std::isfinite(*io_var) ? *io_var : kMaxDbl;
+    }
+    switch (conv.kind) {
+      case OutputConversion::kNone:
+        *io_var = v;
+        break;
+      case OutputConversion::kExp: {
+        // Exact LogNormal moments for Y = exp(Z), Z ~ Normal(mu, var), evaluated in log space to avoid spurious 0.
+        const double m = *io_mu;
+        const double log_mean = m + 0.5 * v;
+        const double mean_y = (log_mean > 709.0) ? kMaxDbl : std::exp(log_mean);
+        double var_y = 0.0;
+        if (v > 0.0) {
+          const double log_expm1_v = (v > 700.0) ? v : std::log(std::expm1(v));
+          const double log_var = log_expm1_v + 2.0 * m + v;
+          if (std::isnan(log_var)) {
+            var_y = 0.0;
+          } else if (log_var > 709.0) {
+            var_y = kMaxDbl;
+          } else {
+            var_y = std::exp(log_var);
+          }
+        }
+        *io_mu = std::isfinite(mean_y) ? mean_y : kMaxDbl;
+        *io_var = (var_y >= 0.0) ? (std::isfinite(var_y) ? var_y : kMaxDbl) : 0.0;
+        break;
+      }
+      case OutputConversion::kSigmoid: {
+        const double z = conv.param * (*io_mu);
+        double p = 0.5;
+        if (z >= 0.0) {
+          p = 1.0 / (1.0 + std::exp(-z));
+        } else {
+          const double ez = std::exp(z);
+          p = ez / (1.0 + ez);
+        }
+        const double deriv = conv.param * p * (1.0 - p);
+        const double var_p = deriv * deriv * v;
+        *io_mu = p;
+        *io_var = (var_p >= 0.0) ? (std::isfinite(var_p) ? var_p : kMaxDbl) : 0.0;
+        break;
+      }
+      case OutputConversion::kRegSqrt: {
+        // Exact signed-square Gaussian moments for Y = sign(Z) * Z^2, Z ~ Normal(m, v).
+        const double m = *io_mu;
+        if (!(v > 0.0)) {
+          *io_mu = (m >= 0.0) ? (m * m) : (-m * m);
+          *io_var = 0.0;
+          break;
+        }
+        constexpr double kInvSqrt2 = 0.70710678118654752440;
+        constexpr double kInvSqrt2Pi = 0.39894228040143267794;
+        const double s = std::sqrt(v);
+        const double u = m / s;
+        const double erf_val = std::erf(u * kInvSqrt2);
+        const double phi_val = kInvSqrt2Pi * std::exp(-0.5 * u * u);
+        const double m2 = m * m;
+        const double ez = (m2 + v) * erf_val + 2.0 * m * s * phi_val;
+        const double ez2 = m2 * m2 + 6.0 * m2 * v + 3.0 * v * v;
+        const double var_y = ez2 - ez * ez;
+        *io_mu = std::isfinite(ez) ? ez : ((m >= 0.0) ? kMaxDbl : -kMaxDbl);
+        if (!std::isfinite(ez2) || (std::isfinite(var_y) == false && !std::isnan(var_y))) {
+          *io_var = kMaxDbl;
+        } else {
+          *io_var = (var_y > 0.0) ? var_y : 0.0;
+        }
+        break;
+      }
+      case OutputConversion::kSoftplus: {
+        const double m = *io_mu;
+        const double sp = (m > 0.0) ? (m + std::log1p(std::exp(-m))) : std::log1p(std::exp(m));
+        const double sig = (m >= 0.0) ? (1.0 / (1.0 + std::exp(-m))) : (std::exp(m) / (1.0 + std::exp(m)));
+        const double var_y = sig * sig * v;
+        *io_mu = sp;
+        *io_var = (var_y >= 0.0) ? (std::isfinite(var_y) ? var_y : kMaxDbl) : 0.0;
+        break;
+      }
+      default:
+        *io_var = v;
+        break;
+    }
+  }
+
+  /*! \brief Validated single-row CPU PGBM (mean, variance) evaluation over [start_iteration, start_iteration + num_iteration). */
+  virtual void PredictPGBMRow(const double* /*features*/,
+                              int /*start_iteration*/,
+                              int /*num_iteration*/,
+                              double /*tree_correlation*/,
+                              double /*init_var*/,
+                              bool /*raw_score*/,
+                              double* /*out_mean*/,
+                              double* /*out_var*/) const {
+    Log::Fatal("PredictPGBMRow is not supported for this boosting model.");
+  }
+
+  /*! \brief Unchecked inner-loop single-row CPU PGBM evaluation (caller must have validated & flushed shrinkage). */
+  virtual void PredictPGBMRowUnchecked(const double* /*features*/,
+                                       const PredictRange& /*range*/,
+                                       double /*tree_correlation*/,
+                                       double /*init_var*/,
+                                       bool /*raw_score*/,
+                                       double* /*out_mean*/,
+                                       double* /*out_var*/) const {
+    Log::Fatal("PredictPGBMRowUnchecked is not supported for this boosting model.");
+  }
+
+  /*! \brief Virtual ensemble uncertainty aggregation kind for C_API_VIRTUAL_ENSEMBLE_TOTAL_UNCERTAINTY. */
+  enum class VirtualUncertaintyKind : int {
+    kRegression = 0,       // [mean, knowledge_var] (width 2, C == 1)
+    kMeanVariance = 1,     // [mean, knowledge_var, data_var] (width 3, C == 2)
+    kBinary = 2,           // [mean_prob, knowledge_mi, data_entropy] (width 3, C == 1)
+    kMulticlass = 3,       // [total_entropy, knowledge_mi, data_entropy] (width 3, C >= 2)
+    kMultiRegression = 4,  // [mean_0, var_0, ..., mean_{C-1}, var_{C-1}] (width 2*C, C > 1)
+  };
+
+  /*! \brief Compute strictly increasing iteration endpoints e_0 < e_1 < ... < e_{K-1} == end_iter
+   *         for a virtual ensemble of K members. When start_iteration <= 0, defaults the first
+   *         endpoint to max(1, end_iter / 2) (CatBoost burn-in convention). */
+  static std::vector<int> ComputeVirtualEnsembleEndpoints(int total_iterations,
+                                                          int start_iteration,
+                                                          int num_iteration,
+                                                          int virtual_ensembles_count) {
+    if (virtual_ensembles_count < 2) {
+      Log::Fatal("virtual_ensembles_count must be >= 2, got %d", virtual_ensembles_count);
+    }
+    if (total_iterations <= 0) {
+      Log::Fatal("Cannot compute virtual ensemble on a model with 0 iterations.");
+    }
+    int end_iter = total_iterations;
+    if (num_iteration > 0) {
+      end_iter = std::min(total_iterations, num_iteration);
+    }
+    if (end_iter < virtual_ensembles_count) {
+      Log::Fatal("virtual_ensembles_count (%d) cannot exceed effective num_iteration (%d).",
+                 virtual_ensembles_count, end_iter);
+    }
+    int first_end = (start_iteration > 0) ? std::min(start_iteration, end_iter)
+                                          : std::max(1, end_iter / 2);
+    if (end_iter - first_end + 1 < virtual_ensembles_count) {
+      first_end = end_iter - virtual_ensembles_count + 1;
+    }
+    std::vector<int> endpoints(static_cast<size_t>(virtual_ensembles_count));
+    const int64_t span = static_cast<int64_t>(end_iter) - static_cast<int64_t>(first_end);
+    const int64_t denom = static_cast<int64_t>(virtual_ensembles_count - 1);
+    for (int m = 0; m < virtual_ensembles_count; ++m) {
+      endpoints[static_cast<size_t>(m)] =
+          first_end + static_cast<int>((span * static_cast<int64_t>(m)) / denom);
+    }
+    return endpoints;
+  }
+
+  static VirtualUncertaintyKind ResolveVirtualUncertaintyKind(const OutputConversion& conv,
+                                                              int num_output,
+                                                              bool raw_score) {
+    if (!raw_score) {
+      if (conv.kind == OutputConversion::kMeanVariance && num_output == 2) {
+        return VirtualUncertaintyKind::kMeanVariance;
+      }
+      if (conv.kind == OutputConversion::kSigmoid && num_output == 1) {
+        return VirtualUncertaintyKind::kBinary;
+      }
+      if ((conv.kind == OutputConversion::kSoftmax || conv.kind == OutputConversion::kNormalize) &&
+          num_output >= 2) {
+        return VirtualUncertaintyKind::kMulticlass;
+      }
+    }
+    return (num_output > 1) ? VirtualUncertaintyKind::kMultiRegression
+                            : VirtualUncertaintyKind::kRegression;
+  }
+
+  static int VirtualEnsembleOutputWidth(int predict_type,
+                                        int virtual_ensembles_count,
+                                        int num_output,
+                                        const OutputConversion& conv,
+                                        bool raw_score) {
+    int64_t width64 = 2;
+    if (predict_type == 0) {  // C_API_VIRTUAL_ENSEMBLE_MEMBERS
+      width64 = static_cast<int64_t>(virtual_ensembles_count) * static_cast<int64_t>(num_output);
+    } else {
+      const VirtualUncertaintyKind uk = ResolveVirtualUncertaintyKind(conv, num_output, raw_score);
+      switch (uk) {
+        case VirtualUncertaintyKind::kRegression:
+          width64 = 2;
+          break;
+        case VirtualUncertaintyKind::kMeanVariance:
+        case VirtualUncertaintyKind::kBinary:
+        case VirtualUncertaintyKind::kMulticlass:
+          width64 = 3;
+          break;
+        case VirtualUncertaintyKind::kMultiRegression:
+          width64 = 2 * static_cast<int64_t>(num_output);
+          break;
+      }
+    }
+    if (width64 <= 0 || width64 > static_cast<int64_t>(std::numeric_limits<int32_t>::max())) {
+      Log::Fatal("Virtual ensemble output width (%lld) exceeds 32-bit int range.",
+                 static_cast<long long>(width64));  // NOLINT(runtime/int)
+    }
+    return static_cast<int>(width64);
+  }
+
+  static void AggregateVirtualEnsembleRow(const double* members,
+                                          int num_members,
+                                          int num_output,
+                                          VirtualUncertaintyKind kind,
+                                          double* out) {
+    const double inv_k = 1.0 / static_cast<double>(num_members);
+    auto entropy_term = [](double p) -> double {
+      if (p <= 0.0) {
+        return 0.0;
+      }
+      return -p * std::log(p);
+    };
+    switch (kind) {
+      case VirtualUncertaintyKind::kRegression: {
+        double mean = 0.0;
+        for (int m = 0; m < num_members; ++m) {
+          mean += members[m];
+        }
+        mean *= inv_k;
+        double var = 0.0;
+        for (int m = 0; m < num_members; ++m) {
+          const double d = members[m] - mean;
+          var += d * d;
+        }
+        out[0] = mean;
+        out[1] = var * inv_k;
+        break;
+      }
+      case VirtualUncertaintyKind::kMeanVariance: {
+        double mean_mu = 0.0;
+        double mean_data_var = 0.0;
+        for (int m = 0; m < num_members; ++m) {
+          mean_mu += members[2 * m];
+          mean_data_var += members[2 * m + 1];
+        }
+        mean_mu *= inv_k;
+        mean_data_var *= inv_k;
+        double know_var = 0.0;
+        for (int m = 0; m < num_members; ++m) {
+          const double d = members[2 * m] - mean_mu;
+          know_var += d * d;
+        }
+        out[0] = mean_mu;
+        out[1] = know_var * inv_k;
+        out[2] = mean_data_var;
+        break;
+      }
+      case VirtualUncertaintyKind::kBinary: {
+        double mean_p = 0.0;
+        double data_ent = 0.0;
+        for (int m = 0; m < num_members; ++m) {
+          const double p = members[m];
+          mean_p += p;
+          data_ent += entropy_term(p) + entropy_term(1.0 - p);
+        }
+        mean_p *= inv_k;
+        data_ent *= inv_k;
+        const double total_ent = entropy_term(mean_p) + entropy_term(1.0 - mean_p);
+        out[0] = mean_p;
+        out[1] = std::max(0.0, total_ent - data_ent);
+        out[2] = data_ent;
+        break;
+      }
+      case VirtualUncertaintyKind::kMulticlass: {
+        double data_ent = 0.0;
+        for (int m = 0; m < num_members; ++m) {
+          const double* pm = members + static_cast<size_t>(m) * static_cast<size_t>(num_output);
+          for (int c = 0; c < num_output; ++c) {
+            data_ent += entropy_term(pm[c]);
+          }
+        }
+        data_ent *= inv_k;
+        double total_ent = 0.0;
+        for (int c = 0; c < num_output; ++c) {
+          double mean_pc = 0.0;
+          for (int m = 0; m < num_members; ++m) {
+            mean_pc += members[static_cast<size_t>(m) * static_cast<size_t>(num_output) + c];
+          }
+          mean_pc *= inv_k;
+          total_ent += entropy_term(mean_pc);
+        }
+        out[0] = total_ent;
+        out[1] = std::max(0.0, total_ent - data_ent);
+        out[2] = data_ent;
+        break;
+      }
+      case VirtualUncertaintyKind::kMultiRegression: {
+        for (int c = 0; c < num_output; ++c) {
+          double mean = 0.0;
+          for (int m = 0; m < num_members; ++m) {
+            mean += members[static_cast<size_t>(m) * static_cast<size_t>(num_output) + c];
+          }
+          mean *= inv_k;
+          double var = 0.0;
+          for (int m = 0; m < num_members; ++m) {
+            const double d = members[static_cast<size_t>(m) * static_cast<size_t>(num_output) + c] - mean;
+            var += d * d;
+          }
+          out[2 * c] = mean;
+          out[2 * c + 1] = var * inv_k;
+        }
+        break;
+      }
+    }
   }
 
   /*!
@@ -572,12 +992,53 @@ class FALCATA_EXPORT Boosting {
 
   virtual bool IsLinear() const { return false; }
 
+  /*! \brief Whether this boosting model is a native C++ CompositeBoosting. */
+  virtual bool IsComposite() const { return false; }
+
   /*!
   * \brief Number of values stored per leaf; > 1 marks a vector-leaf model
   */
   virtual int LeafValueDim() const { return 1; }
 
   virtual std::string ParserConfigStr() const = 0;
+
+  /*! \brief Return the embedded CatBoost-style categorical CTR pool, or nullptr if none is attached. */
+  virtual const EmbeddedCatCTRPool* GetCatCTRPool() const { return nullptr; }
+
+  /*! \brief Attach (or clear when nullptr) an embedded CatBoost-style categorical CTR pool. */
+  virtual void SetCatCTRPool(std::unique_ptr<EmbeddedCatCTRPool> /*pool*/) {
+    Log::Fatal("SetCatCTRPool is not implemented for this boosting type");
+  }
+
+  /*! \brief Return the embedded FeaturePool (interactions + group-by aggs), or nullptr if none is attached. */
+  virtual const EmbeddedFeaturePool* GetFeaturePool() const { return nullptr; }
+
+  /*! \brief Attach (or clear when nullptr) an embedded FeaturePool. */
+  virtual void SetFeaturePool(std::unique_ptr<EmbeddedFeaturePool> /*pool*/) {
+    Log::Fatal("SetFeaturePool is not implemented for this boosting type");
+  }
+
+  /*! \brief Return the embedded sparse oblique projection pool, or nullptr if none is attached. */
+  virtual const EmbeddedObliquePool* GetObliquePool() const { return nullptr; }
+
+  /*! \brief Attach (or clear when nullptr) an embedded sparse oblique projection pool. */
+  virtual void SetObliquePool(std::unique_ptr<EmbeddedObliquePool> /*pool*/) {
+    Log::Fatal("SetObliquePool is not implemented for this boosting type");
+  }
+
+  /*! \brief Expected raw input column count at predict time (accounts for embedded CatCTR, Feature, and/or oblique pools). */
+  inline int ExpectedInputNumFeatures() const {
+    const EmbeddedCatCTRPool* ctr = GetCatCTRPool();
+    if (ctr != nullptr) {
+      return ctr->num_raw_features;
+    }
+    const EmbeddedFeaturePool* fp = GetFeaturePool();
+    if (fp != nullptr) {
+      return fp->num_input_features;
+    }
+    const EmbeddedObliquePool* pool = GetObliquePool();
+    return (pool != nullptr) ? pool->num_raw_features : (MaxFeatureIdx() + 1);
+  }
 
   /*!
   * \brief Dump a single tree and minimal model metadata to json format string
@@ -600,6 +1061,32 @@ class FALCATA_EXPORT Boosting {
     (void)num_iteration;
     Log::Fatal("Clone is not implemented for this boosting type");
     return nullptr;
+  }
+
+  /*!
+  * \brief 64-bit count of prediction outputs per row (supports quadratic SHAP interaction width).
+  */
+  virtual int64_t NumPredictOneRow64(int start_iteration, int num_iteration, bool is_pred_leaf,
+                                     bool is_pred_contrib, bool is_pred_interactions = false) const {
+    if (is_pred_interactions) {
+      Log::Fatal("PredictInteractions is not implemented for this boosting type");
+    }
+    return static_cast<int64_t>(NumPredictOneRow(start_iteration, num_iteration, is_pred_leaf, is_pred_contrib));
+  }
+
+  /*!
+  * \brief Pairwise SHAP interaction values for one record: num_tree_per_iteration * (F + 1) * (F + 1).
+  */
+  virtual void PredictInteractions(const double* /*features*/, double* /*output*/) const {
+    Log::Fatal("PredictInteractions is not implemented for this boosting type");
+  }
+
+  /*!
+  * \brief Pairwise SHAP interaction values over an explicit iteration range.
+  */
+  virtual void PredictInteractionsInRange(const double* /*features*/, double* /*output*/,
+                                          const PredictRange& /*range*/) const {
+    Log::Fatal("PredictInteractionsInRange is not implemented for this boosting type");
   }
 };
 

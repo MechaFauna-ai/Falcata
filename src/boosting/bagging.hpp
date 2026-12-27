@@ -7,8 +7,10 @@
 #ifndef FALCATA_SRC_BOOSTING_BAGGING_HPP_
 #define FALCATA_SRC_BOOSTING_BAGGING_HPP_
 
+#include <Falcata/utils/row_mult.hpp>
 #ifdef USE_CUDA
 #include <Falcata/cuda/cuda_bagging.hpp>
+#include <Falcata/cuda/cuda_row_mult.hpp>
 #endif  // USE_CUDA
 
 #include <algorithm>
@@ -33,8 +35,196 @@ class BaggingSampleStrategy : public SampleStrategy {
 
   ~BaggingSampleStrategy() {}
 
+  void SetRowMult(const uint8_t* row_mult, data_size_t num_data) override {
+    if (row_mult == nullptr) {
+      ClearRowMult();
+      return;
+    }
+    if (num_data != num_data_) {
+      Log::Fatal("row_mult length (%d) must match training dataset rows (%d)", num_data, num_data_);
+    }
+    if (config_ != nullptr && config_->bagging_by_query) {
+      Log::Fatal("row_mult is not supported with bagging_by_query=true");
+    }
+    data_size_t active_cnt = 0;
+    data_size_t first_active = 0;
+    bool has_gt1 = false;
+    InspectRowMultCPU(row_mult, num_data_, &active_cnt, &first_active, &has_gt1);
+    if (active_cnt <= 0) {
+      Log::Fatal("row_mult must have at least one non-zero entry");
+    }
+    host_row_mult_.assign(row_mult, row_mult + num_data_);
+    row_mult_active_ = true;
+    row_mult_has_gt1_ = has_gt1;
+    row_mult_using_effective_buf_ = false;
+    effective_first_active_ = first_active;
+    bag_data_cnt_ = active_cnt;
+    is_use_subset_ = false;
+    need_release_bag_ = false;
+    need_re_bagging_ = true;
+    bag_data_indices_.resize(static_cast<size_t>(num_data_));
+    #ifdef USE_CUDA
+    cuda_effective_row_mult_dirty_host_ = false;
+    if (config_ != nullptr && config_->device_type == std::string("cuda")) {
+      cuda_row_mult_.Resize(static_cast<size_t>(num_data_));
+      CopyFromHostToCUDADevice<uint8_t>(cuda_row_mult_.RawData(), host_row_mult_.data(),
+                                        static_cast<size_t>(num_data_), __FILE__, __LINE__);
+      cuda_bag_data_indices_.Resize(static_cast<size_t>(num_data_));
+    }
+    #endif  // USE_CUDA
+  }
+
+  void ClearRowMult() override {
+    if (!row_mult_active_) {
+      return;
+    }
+    row_mult_active_ = false;
+    row_mult_has_gt1_ = false;
+    row_mult_using_effective_buf_ = false;
+    effective_first_active_ = 0;
+    host_row_mult_.clear();
+    host_effective_row_mult_.clear();
+    #ifdef USE_CUDA
+    cuda_row_mult_.Clear();
+    cuda_effective_row_mult_.Clear();
+    cuda_effective_row_mult_dirty_host_ = false;
+    #endif  // USE_CUDA
+    if (config_ != nullptr) {
+      const bool has_iter_bagging = ((config_->bagging_fraction < 1.0 || balanced_bagging_) && config_->bagging_freq > 0);
+      if (has_iter_bagging) {
+        need_re_bagging_ = true;
+      } else {
+        bag_data_cnt_ = num_data_;
+        need_re_bagging_ = false;
+        need_release_bag_ = true;
+        bag_data_indices_.clear();
+      }
+    }
+  }
+
   void Bagging(int iter, TreeLearner* tree_learner, score_t* /*gradients*/, score_t* /*hessians*/) override {
     Common::FunctionTimer fun_timer("GBDT::Bagging", global_timer);
+    if (row_mult_active_) {
+      const bool has_iter_bagging = ((config_->bagging_fraction < 1.0 || balanced_bagging_) && config_->bagging_freq > 0);
+      if (!has_iter_bagging) {
+        if (need_re_bagging_) {
+          need_re_bagging_ = false;
+          row_mult_using_effective_buf_ = false;
+          #ifdef USE_CUDA
+          if (config_->device_type == std::string("cuda")) {
+            if (cuda_bag_data_indices_.Size() < static_cast<size_t>(num_data_)) {
+              cuda_bag_data_indices_.Resize(static_cast<size_t>(num_data_));
+            }
+            if (cuda_row_mult_pinned_meta_ == nullptr) {
+              AllocatePinnedMappedHost(reinterpret_cast<void**>(&cuda_row_mult_pinned_meta_),
+                                       2 * sizeof(data_size_t), __FILE__, __LINE__);
+              cuda_row_mult_mapped_meta_device_ =
+                  static_cast<data_size_t*>(MappedHostDevicePointer(cuda_row_mult_pinned_meta_));
+            }
+            bag_data_cnt_ = CUDACompactRowMult(cuda_row_mult_.RawDataReadOnly(), num_data_,
+                                               &cuda_bag_scratch_, &cuda_bag_block_buffer_,
+                                               cuda_bag_data_indices_.RawData(),
+                                               cuda_row_mult_pinned_meta_,
+                                               cuda_row_mult_mapped_meta_device_,
+                                               &effective_first_active_);
+            tree_learner->SetBaggingData(nullptr, cuda_bag_data_indices_.RawData(), bag_data_cnt_);
+            return;
+          }
+          #endif  // USE_CUDA
+          if (bag_data_indices_.size() < static_cast<size_t>(num_data_)) {
+            bag_data_indices_.resize(static_cast<size_t>(num_data_));
+          }
+          bag_data_cnt_ = CompactRowMultCPU(host_row_mult_.data(), num_data_,
+                                            bag_data_indices_.data(), &effective_first_active_);
+          tree_learner->SetBaggingData(nullptr, bag_data_indices_.data(), bag_data_cnt_);
+        }
+        return;
+      }
+      // Compose base row_mult with per-iteration bagging.
+      if (iter % config_->bagging_freq == 0 || need_re_bagging_) {
+        need_re_bagging_ = false;
+        row_mult_using_effective_buf_ = true;
+        #ifdef USE_CUDA
+        if (config_->device_type == std::string("cuda") && tree_learner != nullptr) {
+          const CUDAMetadata* cuda_meta =
+              (train_data_ != nullptr) ? train_data_->metadata().cuda_metadata() : nullptr;
+          const label_t* d_labels = (cuda_meta != nullptr) ? cuda_meta->cuda_label() : nullptr;
+          if (!balanced_bagging_ || d_labels != nullptr) {
+            if (cuda_bag_data_indices_.Size() < static_cast<size_t>(num_data_)) {
+              cuda_bag_data_indices_.Resize(static_cast<size_t>(num_data_));
+            }
+            if (cuda_effective_row_mult_.Size() < static_cast<size_t>(num_data_)) {
+              cuda_effective_row_mult_.Resize(static_cast<size_t>(num_data_));
+            }
+            if (cuda_row_mult_pinned_meta_ == nullptr) {
+              AllocatePinnedMappedHost(reinterpret_cast<void**>(&cuda_row_mult_pinned_meta_),
+                                       2 * sizeof(data_size_t), __FILE__, __LINE__);
+              cuda_row_mult_mapped_meta_device_ =
+                  static_cast<data_size_t*>(MappedHostDevicePointer(cuda_row_mult_pinned_meta_));
+            }
+            if (balanced_bagging_) {
+              bag_data_cnt_ = CUDACompactRowMultWithBalancedBagging(
+                  cuda_row_mult_.RawDataReadOnly(), d_labels, num_data_,
+                  config_->pos_bagging_fraction, config_->neg_bagging_fraction, iter,
+                  config_->bagging_seed, cuda_effective_row_mult_.RawData(), &cuda_bag_scratch_,
+                  &cuda_bag_block_buffer_, cuda_bag_data_indices_.RawData(),
+                  cuda_row_mult_pinned_meta_, cuda_row_mult_mapped_meta_device_,
+                  &effective_first_active_);
+            } else {
+              bag_data_cnt_ = CUDACompactRowMultWithBagging(
+                  cuda_row_mult_.RawDataReadOnly(), num_data_, config_->bagging_fraction, iter,
+                  config_->bagging_seed, cuda_effective_row_mult_.RawData(), &cuda_bag_scratch_,
+                  &cuda_bag_block_buffer_, cuda_bag_data_indices_.RawData(),
+                  cuda_row_mult_pinned_meta_, cuda_row_mult_mapped_meta_device_,
+                  &effective_first_active_);
+            }
+            cuda_effective_row_mult_dirty_host_ = true;
+            tree_learner->SetBaggingData(nullptr, cuda_bag_data_indices_.RawData(), bag_data_cnt_);
+            return;
+          }
+        }
+        #endif  // USE_CUDA
+        if (bag_data_indices_.size() < static_cast<size_t>(num_data_)) {
+          bag_data_indices_.resize(static_cast<size_t>(num_data_));
+        }
+        auto iter_bag_cnt = bagging_runner_.Run<true>(
+            num_data_,
+            [=](int, data_size_t cur_start, data_size_t cur_cnt, data_size_t* left,
+                data_size_t*) {
+              if (balanced_bagging_) {
+                return BalancedBaggingHelper(cur_start, cur_cnt, left);
+              }
+              return BaggingHelper(cur_start, cur_cnt, left);
+            },
+            bag_data_indices_.data());
+        host_effective_row_mult_.assign(static_cast<size_t>(num_data_), 0u);
+        for (data_size_t k = 0; k < iter_bag_cnt; ++k) {
+          const data_size_t idx = bag_data_indices_[static_cast<size_t>(k)];
+          host_effective_row_mult_[static_cast<size_t>(idx)] = host_row_mult_[static_cast<size_t>(idx)];
+        }
+        bag_data_cnt_ = CompactRowMultCPU(host_effective_row_mult_.data(), num_data_,
+                                          bag_data_indices_.data(), &effective_first_active_);
+        #ifdef USE_CUDA
+        if (config_->device_type == std::string("cuda")) {
+          if (cuda_effective_row_mult_.Size() < static_cast<size_t>(num_data_)) {
+            cuda_effective_row_mult_.Resize(static_cast<size_t>(num_data_));
+          }
+          if (cuda_bag_data_indices_.Size() < static_cast<size_t>(num_data_)) {
+            cuda_bag_data_indices_.Resize(static_cast<size_t>(num_data_));
+          }
+          CopyFromHostToCUDADevice<uint8_t>(cuda_effective_row_mult_.RawData(), host_effective_row_mult_.data(),
+                                            static_cast<size_t>(num_data_), __FILE__, __LINE__);
+          CopyFromHostToCUDADevice<data_size_t>(cuda_bag_data_indices_.RawData(), bag_data_indices_.data(),
+                                                static_cast<size_t>(num_data_), __FILE__, __LINE__);
+          cuda_effective_row_mult_dirty_host_ = false;
+          tree_learner->SetBaggingData(nullptr, cuda_bag_data_indices_.RawData(), bag_data_cnt_);
+          return;
+        }
+        #endif  // USE_CUDA
+        tree_learner->SetBaggingData(nullptr, bag_data_indices_.data(), bag_data_cnt_);
+      }
+      return;
+    }
     if (need_release_bag_) {
       // a reset turned bagging off: the learner still holds the last bag (its row indices, or the
       // subset dataset), so hand it every row again before it trains
@@ -48,37 +238,80 @@ class BaggingSampleStrategy : public SampleStrategy {
       #endif  // USE_CUDA
     }
     // if need bagging
-    if ((bag_data_cnt_ < num_data_ && iter % config_->bagging_freq == 0) ||
+    const bool bagging_enabled = (config_->bagging_fraction < 1.0 || balanced_bagging_) && config_->bagging_freq > 0;
+    if ((bagging_enabled && iter % config_->bagging_freq == 0) ||
       need_re_bagging_) {
       need_re_bagging_ = false;
+      if (config_->bagging_by_query && train_data_ != nullptr) {
+        const data_size_t live_num_queries = train_data_->metadata().num_queries();
+        const data_size_t* live_qb = train_data_->metadata().query_boundaries();
+        if (live_num_queries != num_queries_ || live_qb != query_boundaries_) {
+          num_queries_ = live_num_queries;
+          query_boundaries_ = live_qb;
+          bagging_runner_.ReSize(num_queries_);
+          sampled_query_boundaries_.assign(static_cast<size_t>(num_queries_) + 1, 0);
+          bag_query_indices_.resize(static_cast<size_t>(num_queries_));
+          if (num_queries_ > 0) {
+            ResetBaggingRands(false, std::max(num_data_, num_queries_));
+          }
+        }
+      }
       #ifdef USE_CUDA
       // Device-side sampling. The host path below walks every row through a
       // stateful RNG and then copies the whole num_data index array over PCIe,
       // so its cost tracks the DATASET, not the sample, and grows with host
       // thread count. Philox is counter-based, so the device draws the same
       // kind of sample without any host state.
-      // Query bagging and balanced bagging keep the host path; neither is a
-      // plain per-row Bernoulli draw.
-      if (config_->device_type == std::string("cuda") && !config_->bagging_by_query &&
-          !balanced_bagging_) {
-        if (cuda_bag_data_indices_.Size() < static_cast<size_t>(num_data_)) {
-          cuda_bag_data_indices_.Resize(static_cast<size_t>(num_data_));
+      // When tree_learner == nullptr (multi-GPU NCCL host-partitioned path),
+      // fall through to populate host bag_data_indices_.
+      const bool use_cuda_philox_host = (config_->device_type == std::string("cuda"));
+      if (use_cuda_philox_host && tree_learner != nullptr) {
+        const CUDAMetadata* cuda_meta =
+            (train_data_ != nullptr) ? train_data_->metadata().cuda_metadata() : nullptr;
+        const bool can_query_cuda =
+            config_->bagging_by_query &&
+            objective_function_ != nullptr && objective_function_->IsCUDAObjective() &&
+            cuda_meta != nullptr && cuda_meta->cuda_query_boundaries() != nullptr && num_queries_ > 0;
+        const bool can_balanced_cuda =
+            !config_->bagging_by_query && balanced_bagging_ &&
+            cuda_meta != nullptr && cuda_meta->cuda_label() != nullptr;
+        const bool can_plain_cuda = !config_->bagging_by_query && !balanced_bagging_;
+        if (can_query_cuda || can_balanced_cuda || can_plain_cuda) {
+          if (cuda_bag_data_indices_.Size() < static_cast<size_t>(num_data_)) {
+            cuda_bag_data_indices_.Resize(static_cast<size_t>(num_data_));
+          }
+          if (cuda_bag_pinned_cnt_ == nullptr) {
+            AllocatePinnedMappedHost(reinterpret_cast<void**>(&cuda_bag_pinned_cnt_),
+                                     sizeof(data_size_t), __FILE__, __LINE__);
+            cuda_bag_mapped_cnt_device_ = static_cast<data_size_t*>(MappedHostDevicePointer(cuda_bag_pinned_cnt_));
+          }
+          if (can_query_cuda) {
+            num_sampled_queries_ = 0;
+            bag_data_cnt_ = CUDABaggingByQuerySample(
+                num_data_, num_queries_, cuda_meta->cuda_query_boundaries(),
+                config_->bagging_fraction, iter, config_->bagging_seed,
+                &cuda_bag_scratch_, &cuda_bag_block_buffer_,
+                cuda_bag_data_indices_.RawData(), cuda_bag_pinned_cnt_,
+                cuda_bag_mapped_cnt_device_);
+          } else if (can_balanced_cuda) {
+            bag_data_cnt_ = CUDABalancedBaggingSample(
+                num_data_, cuda_meta->cuda_label(),
+                config_->pos_bagging_fraction, config_->neg_bagging_fraction,
+                iter, config_->bagging_seed, &cuda_bag_scratch_,
+                &cuda_bag_block_buffer_, cuda_bag_data_indices_.RawData(),
+                cuda_bag_pinned_cnt_, cuda_bag_mapped_cnt_device_);
+          } else {
+            bag_data_cnt_ = CUDABaggingSample(
+                num_data_, config_->bagging_fraction, iter, config_->bagging_seed,
+                &cuda_bag_scratch_, &cuda_bag_block_buffer_,
+                cuda_bag_data_indices_.RawData(), cuda_bag_pinned_cnt_,
+                cuda_bag_mapped_cnt_device_);
+          }
+          // is_use_subset_ is always false on CUDA, so nothing reads the host
+          // bag_data_indices_ array; leaving it unfilled is what buys the win.
+          tree_learner->SetBaggingData(nullptr, cuda_bag_data_indices_.RawData(), bag_data_cnt_);
+          return;
         }
-        if (cuda_bag_pinned_cnt_ == nullptr) {
-          AllocatePinnedMappedHost(reinterpret_cast<void**>(&cuda_bag_pinned_cnt_),
-                                   sizeof(data_size_t), __FILE__, __LINE__);
-          cuda_bag_mapped_cnt_device_ = static_cast<data_size_t*>(MappedHostDevicePointer(cuda_bag_pinned_cnt_));
-        }
-        bag_data_cnt_ = CUDABaggingSample(num_data_, config_->bagging_fraction, iter,
-                                          config_->bagging_seed, &cuda_bag_scratch_,
-                                          &cuda_bag_block_buffer_,
-                                          cuda_bag_data_indices_.RawData(),
-                                          cuda_bag_pinned_cnt_,
-                                          cuda_bag_mapped_cnt_device_);
-        // is_use_subset_ is always false on CUDA, so nothing reads the host
-        // bag_data_indices_ array; leaving it unfilled is what buys the win.
-        tree_learner->SetBaggingData(nullptr, cuda_bag_data_indices_.RawData(), bag_data_cnt_);
-        return;
       }
       #endif  // USE_CUDA
       if (!config_->bagging_by_query) {
@@ -87,6 +320,16 @@ class BaggingSampleStrategy : public SampleStrategy {
           [=](int, data_size_t cur_start, data_size_t cur_cnt, data_size_t* left,
               data_size_t*) {
             data_size_t cur_left_count = 0;
+            #ifdef USE_CUDA
+            if (use_cuda_philox_host) {
+              if (balanced_bagging_) {
+                cur_left_count = PhiloxBaggingPartition<true>(iter, cur_start, cur_cnt, left);
+              } else {
+                cur_left_count = PhiloxBaggingPartition<false>(iter, cur_start, cur_cnt, left);
+              }
+              return cur_left_count;
+            }
+            #endif  // USE_CUDA
             if (balanced_bagging_) {
               cur_left_count =
                   BalancedBaggingHelper(cur_start, cur_cnt, left);
@@ -103,6 +346,12 @@ class BaggingSampleStrategy : public SampleStrategy {
           [=](int, data_size_t cur_start, data_size_t cur_cnt, data_size_t* left,
               data_size_t*) {
             data_size_t cur_left_count = 0;
+            #ifdef USE_CUDA
+            if (use_cuda_philox_host) {
+              cur_left_count = PhiloxBaggingPartition<false>(iter, cur_start, cur_cnt, left);
+              return cur_left_count;
+            }
+            #endif  // USE_CUDA
             cur_left_count = BaggingHelper(cur_start, cur_cnt, left);
             return cur_left_count;
           }, bag_query_indices_.data());
@@ -162,11 +411,15 @@ class BaggingSampleStrategy : public SampleStrategy {
       if (!is_use_subset_) {
         #ifdef USE_CUDA
         if (config_->device_type == std::string("cuda")) {
-          CopyFromHostToCUDADevice<data_size_t>(cuda_bag_data_indices_.RawData(), bag_data_indices_.data(), static_cast<size_t>(num_data_), __FILE__, __LINE__);
-          tree_learner->SetBaggingData(nullptr, cuda_bag_data_indices_.RawData(), bag_data_cnt_);
+          if (tree_learner != nullptr) {
+            CopyFromHostToCUDADevice<data_size_t>(cuda_bag_data_indices_.RawData(), bag_data_indices_.data(), static_cast<size_t>(num_data_), __FILE__, __LINE__);
+            tree_learner->SetBaggingData(nullptr, cuda_bag_data_indices_.RawData(), bag_data_cnt_);
+          }
         } else {
         #endif  // USE_CUDA
-          tree_learner->SetBaggingData(nullptr, bag_data_indices_.data(), bag_data_cnt_);
+          if (tree_learner != nullptr) {
+            tree_learner->SetBaggingData(nullptr, bag_data_indices_.data(), bag_data_cnt_);
+          }
         #ifdef USE_CUDA
         }
         #endif  // USE_CUDA
@@ -177,13 +430,17 @@ class BaggingSampleStrategy : public SampleStrategy {
                                 bag_data_cnt_, false);
         #ifdef USE_CUDA
         if (config_->device_type == std::string("cuda")) {
-          CopyFromHostToCUDADevice<data_size_t>(cuda_bag_data_indices_.RawData(), bag_data_indices_.data(), static_cast<size_t>(num_data_), __FILE__, __LINE__);
-          tree_learner->SetBaggingData(tmp_subset_.get(), cuda_bag_data_indices_.RawData(),
-                                       bag_data_cnt_);
+          if (tree_learner != nullptr) {
+            CopyFromHostToCUDADevice<data_size_t>(cuda_bag_data_indices_.RawData(), bag_data_indices_.data(), static_cast<size_t>(num_data_), __FILE__, __LINE__);
+            tree_learner->SetBaggingData(tmp_subset_.get(), cuda_bag_data_indices_.RawData(),
+                                         bag_data_cnt_);
+          }
         } else {
         #endif  // USE_CUDA
-          tree_learner->SetBaggingData(tmp_subset_.get(), bag_data_indices_.data(),
-                                       bag_data_cnt_);
+          if (tree_learner != nullptr) {
+            tree_learner->SetBaggingData(tmp_subset_.get(), bag_data_indices_.data(),
+                                         bag_data_cnt_);
+          }
         #ifdef USE_CUDA
         }
         #endif  // USE_CUDA
@@ -191,7 +448,26 @@ class BaggingSampleStrategy : public SampleStrategy {
     }
   }
 
+  void SetDisableSubsetBagging(bool disable) override {
+    disable_subset_bagging_ = disable;
+    if (disable && is_use_subset_) {
+      is_use_subset_ = false;
+      tmp_subset_.reset();
+      const bool bagging_enabled = (config_->bagging_fraction < 1.0 || balanced_bagging_) && config_->bagging_freq > 0;
+      if (bagging_enabled || bag_data_cnt_ < num_data_) {
+        need_re_bagging_ = true;
+      }
+    }
+  }
+
   void ResetSampleConfig(const Config* config, bool is_change_dataset) override {
+    if (is_change_dataset && row_mult_active_) {
+      ClearRowMult();
+      need_release_bag_ = false;
+    }
+    if (row_mult_active_ && config->bagging_by_query) {
+      Log::Fatal("row_mult is not supported with bagging_by_query=true");
+    }
     need_resize_gradients_ = false;
     num_queries_ = train_data_->metadata().num_queries();
     query_boundaries_ = train_data_->metadata().query_boundaries();
@@ -207,13 +483,21 @@ class BaggingSampleStrategy : public SampleStrategy {
         Log::Fatal("bagging_by_query requires query/group information (num_queries > 0).");
       }
       need_re_bagging_ = false;
-      if (!is_change_dataset && !need_release_bag_ &&
+      const bool need_no_subset =
+          row_mult_active_ || disable_subset_bagging_ ||
+          config->use_quantized_grad ||
+          (config->tree_mode == std::string("vector_leaf") && config->num_class > 1) ||
+          config->era_split_mode != std::string("none") ||
+          !config->cegb_penalty_feature_lazy.empty() ||
+          !config->cegb_penalty_feature_coupled.empty();
+      if (!is_change_dataset && !need_release_bag_ && !(is_use_subset_ && need_no_subset) &&
         config_ != nullptr && config_->bagging_fraction == config->bagging_fraction && config_->bagging_freq == config->bagging_freq
         && config_->pos_bagging_fraction == config->pos_bagging_fraction && config_->neg_bagging_fraction == config->neg_bagging_fraction
         && config_->bagging_seed == config->bagging_seed && config_->bagging_by_query == config->bagging_by_query) {
         config_ = config;
         return;
       }
+      const bool was_use_subset = is_use_subset_;
       config_ = config;
       need_release_bag_ = false;  // the re-bagging below hands the learner its new bag
       if (balance_bagging_cond) {
@@ -242,8 +526,21 @@ class BaggingSampleStrategy : public SampleStrategy {
       double average_bag_rate =
           (static_cast<double>(bag_data_cnt_) / num_data_) / config_->bagging_freq;
       is_use_subset_ = false;
-      if (config_->device_type != std::string("cuda") &&
-          config_->device_type != std::string("metal")) {
+      if (need_no_subset) {
+        // Keep zero-copy index-based bagging active across ResetConfig, rotating feature views,
+        // era-aware splitting, and coupled/per-object feature penalties (preserves original row indices
+        // and prevents subset ResetForNewData from wiping forest-wide coupled history).
+        is_use_subset_ = false;
+        if (was_use_subset) {
+          tmp_subset_.reset();
+          need_release_bag_ = true;
+          need_re_bagging_ = true;
+        }
+        if (row_mult_active_) {
+          need_re_bagging_ = true;
+        }
+      } else if (config_->device_type != std::string("cuda") &&
+                 config_->device_type != std::string("metal")) {
         const int group_threshold_usesubset = 100;
         const double average_bag_rate_threshold = 0.5;
         if (average_bag_rate <= average_bag_rate_threshold
@@ -269,16 +566,25 @@ class BaggingSampleStrategy : public SampleStrategy {
       // keep pointing at the current config: GBDT::ResetConfig frees the previous one, and the next reset that
       // enables bagging compares against config_ above (heap-use-after-free)
       config_ = config;
-      bag_data_cnt_ = num_data_;
-      // bagging was on until now: the learner must be given all rows back (see Bagging). That holds for the CUDA
-      // learner too, whose partition kept training on the last bag and read it from cuda_bag_data_indices_ after
-      // this branch had freed it; the buffer is released in Bagging once the learner has let go of it.
-      need_release_bag_ = need_release_bag_ || !bag_data_indices_.empty();
-      bag_data_indices_.clear();
-      bag_query_indices_.clear();
-      num_sampled_queries_ = 0;
-      bagging_runner_.ReSize(0);
-      is_use_subset_ = false;
+      if (row_mult_active_) {
+        need_release_bag_ = false;
+        need_re_bagging_ = true;
+        is_use_subset_ = false;
+        bag_query_indices_.clear();
+        num_sampled_queries_ = 0;
+        bagging_runner_.ReSize(0);
+      } else {
+        bag_data_cnt_ = num_data_;
+        // bagging was on until now: the learner must be given all rows back (see Bagging). That holds for the CUDA
+        // learner too, whose partition kept training on the last bag and read it from cuda_bag_data_indices_ after
+        // this branch had freed it; the buffer is released in Bagging once the learner has let go of it.
+        need_release_bag_ = need_release_bag_ || !bag_data_indices_.empty();
+        bag_data_indices_.clear();
+        bag_query_indices_.clear();
+        num_sampled_queries_ = 0;
+        bagging_runner_.ReSize(0);
+        is_use_subset_ = false;
+      }
     }
   }
 
@@ -295,6 +601,60 @@ class BaggingSampleStrategy : public SampleStrategy {
   }
 
  private:
+  #ifdef USE_CUDA
+  // Exact host mirror of BagKeep (Philox4x32-10) in src/boosting/cuda/cuda_bagging.cu so CUDA
+  // host fallbacks (e.g. rf_device_objective:off, custom CPU objectives, NCCL host-partitioned
+  // bagging) draw the exact same seeded bags as the GPU kernels.
+  static inline bool HostBagPhiloxKeep(data_size_t id, float fraction, int iter, uint32_t seed) {
+    uint32_t cx = static_cast<uint32_t>(id);
+    uint32_t cy = static_cast<uint32_t>(iter);
+    uint32_t cz = 0u;
+    uint32_t cw = 0u;
+    uint32_t kx = seed;
+    uint32_t ky = 0x9E3779B9u;
+    for (int r = 0; r < 10; ++r) {
+      const uint64_t p0 = static_cast<uint64_t>(0xD2511F53u) * static_cast<uint64_t>(cx);
+      const uint64_t p1 = static_cast<uint64_t>(0xCD9E8D57u) * static_cast<uint64_t>(cz);
+      const uint32_t hi0 = static_cast<uint32_t>(p0 >> 32);
+      const uint32_t lo0 = static_cast<uint32_t>(p0);
+      const uint32_t hi1 = static_cast<uint32_t>(p1 >> 32);
+      const uint32_t lo1 = static_cast<uint32_t>(p1);
+      cx = hi1 ^ cy ^ kx;
+      cy = lo1;
+      cz = hi0 ^ cw ^ ky;
+      cw = lo0;
+      kx += 0x9E3779B9u;
+      ky += 0xBB67AE85u;
+    }
+    const float u = static_cast<float>(cx >> 8) * 5.9604644775390625e-08f;
+    return u < fraction;
+  }
+
+  template <bool BALANCED>
+  data_size_t PhiloxBaggingPartition(int iter, data_size_t start, data_size_t cnt, data_size_t* buffer) {
+    if (cnt <= 0) {
+      return 0;
+    }
+    const auto* labels = BALANCED ? train_data_->metadata().label() : nullptr;
+    const float pos_f = static_cast<float>(config_->pos_bagging_fraction);
+    const float neg_f = static_cast<float>(config_->neg_bagging_fraction);
+    const float plain_f = static_cast<float>(config_->bagging_fraction);
+    const uint32_t seed = static_cast<uint32_t>(config_->bagging_seed);
+    data_size_t cur_left_cnt = 0;
+    data_size_t cur_right_pos = cnt;
+    for (data_size_t i = 0; i < cnt; ++i) {
+      const auto cur_idx = start + i;
+      const float fraction = BALANCED ? (labels[cur_idx] > 0 ? pos_f : neg_f) : plain_f;
+      if (HostBagPhiloxKeep(cur_idx, fraction, iter, seed)) {
+        buffer[cur_left_cnt++] = cur_idx;
+      } else {
+        buffer[--cur_right_pos] = cur_idx;
+      }
+    }
+    return cur_left_cnt;
+  }
+  #endif  // USE_CUDA
+
   template <bool BALANCED>
   data_size_t BaggingPartition(data_size_t start, data_size_t cnt, data_size_t* buffer) {
     if (cnt <= 0) {

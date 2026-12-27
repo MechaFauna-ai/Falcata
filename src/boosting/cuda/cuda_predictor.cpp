@@ -3,6 +3,10 @@
  * See LICENSE file in the project root for license information.
  */
 #include "cuda_predictor.hpp"
+#include <Falcata/utils/quadrature_shap.h>
+#include "../../io/cuda/cuda_cat_ctr_device.hpp"
+#include "../../io/cuda/cuda_feature_pool_device.hpp"
+#include "../../io/cuda/cuda_oblique_device.hpp"
 
 #ifdef USE_CUDA
 
@@ -31,6 +35,7 @@ namespace Falcata {
 struct TreeDevicePacker {
   static int NumLeaves(const Tree& t) { return t.num_leaves_; }
   static int NumCat(const Tree& t) { return t.num_cat_; }
+  static int NumOblique(const Tree& t) { return t.num_oblique_; }
   static int LeafDim(const Tree& t) { return t.leaf_value_dim_; }
   static bool IsLinear(const Tree& t) { return t.is_linear_; }
   static const std::vector<int>& SplitFeature(const Tree& t) { return t.split_feature_; }
@@ -210,7 +215,8 @@ class CUDAPackedForest {
     return VectorBytes(nodes_float_) + VectorBytes(nodes_double_) + VectorBytes(slots_float_) +
            VectorBytes(slots_double_) + VectorBytes(slot_start_) + VectorBytes(tree_root_) +
            VectorBytes(tree_leaf_begin_) + VectorBytes(leaf_values_) + VectorBytes(node_zero_frac_) +
-           VectorBytes(tree_has_zero_cover_) + VectorBytes(tree_expected_) + VectorBytes(cat_words_) +
+           VectorBytes(tree_has_zero_cover_) + VectorBytes(tree_quad_order_) + VectorBytes(tree_expected_) +
+           VectorBytes(cat_words_) +
            VectorBytes(cat_range_) + VectorBytes(tree_is_linear_) + VectorBytes(linear_begin_) +
            VectorBytes(linear_const_) + VectorBytes(linear_coeff_) + VectorBytes(linear_feature_);
   }
@@ -229,6 +235,7 @@ class CUDAPackedForest {
     std::vector<double> leaf_values;
     std::vector<double2> node_zero_frac;
     std::vector<uint8_t> tree_has_zero_cover;
+    std::vector<uint8_t> tree_quad_order;
     std::vector<double> tree_expected;
     std::vector<uint32_t> cat_words;
     std::vector<int64_t> cat_range;
@@ -240,6 +247,9 @@ class CUDAPackedForest {
     bool fast_nan_missing = true;
     for (const Tree* tree : view.trees) {
       const Tree& t = *tree;
+      if (P::NumOblique(t) > 0) {
+        Log::Fatal("CUDA predictor does not yet support sparse oblique trees; pass device='cpu'.");
+      }
       const int num_leaves = P::NumLeaves(t);
       const bool linear = P::IsLinear(t);
       if (P::LeafDim(t) != leaf_dim_) {
@@ -258,6 +268,7 @@ class CUDAPackedForest {
       tree_root.push_back(num_leaves > 1 ? static_cast<int32_t>(node_base) : static_cast<int32_t>(~leaf_base));
       tree_leaf_begin.push_back(static_cast<int32_t>(leaf_base));
       bool tree_zero_cover = false;
+      int tree_depth = 0;
       if (num_leaves > 1) {
         const auto& feature = P::SplitFeature(t);
         const auto& threshold = P::Threshold(t);
@@ -304,21 +315,22 @@ class CUDAPackedForest {
           const int lc = left[i] >= 0 ? P::NodeCount(t, left[i]) : P::LeafCount(t, ~left[i]);
           const int rc = right[i] >= 0 ? P::NodeCount(t, right[i]) : P::LeafCount(t, ~right[i]);
           const double w = static_cast<double>(ic);
-          node_zero_frac.push_back(double2{static_cast<double>(lc) / w, static_cast<double>(rc) / w});
+          node_zero_frac.push_back(double2{w > 0.0 ? (static_cast<double>(lc) / w) : 0.0,
+                                           w > 0.0 ? (static_cast<double>(rc) / w) : 0.0});
           if (ic <= 0 || lc <= 0 || rc <= 0) {
             tree_zero_cover = true;
           }
         }
-        // Exact maximum root-to-leaf edge count across all trees: used to size exact TreeSHAP path_len
-        // ((D+1)*(D+2)/2) and stack_len (D+1) buffers in shared/global memory, so an underestimate would OOB.
+        // Exact maximum root-to-leaf edge count for this tree and across all trees.
         std::vector<std::pair<int, int>> stack(1, std::make_pair(0, 1));
         while (!stack.empty()) {
           const auto cur = stack.back();
           stack.pop_back();
-          max_depth_ = std::max(max_depth_, cur.second);
+          tree_depth = std::max(tree_depth, cur.second);
           if (left[cur.first] >= 0) stack.emplace_back(left[cur.first], cur.second + 1);
           if (right[cur.first] >= 0) stack.emplace_back(right[cur.first], cur.second + 1);
         }
+        max_depth_ = std::max(max_depth_, tree_depth);
       }
       num_leaves_total += num_leaves;
       for (int leaf = 0; leaf < num_leaves; ++leaf) {
@@ -338,6 +350,7 @@ class CUDAPackedForest {
       }
       tree_is_linear.push_back(linear ? 1 : 0);
       tree_has_zero_cover.push_back(tree_zero_cover ? 1 : 0);
+      tree_quad_order.push_back(static_cast<uint8_t>(QuadSHAP::SelectQuadOrder(tree_depth)));
       // TreeSHAP's base value; vector-leaf trees have none (their contributions are refused before any kernel)
       tree_expected.push_back(leaf_dim_ == 1 ? P::ExpectedValue(t) : 0.0);
       has_linear_ = has_linear_ || linear;
@@ -362,6 +375,7 @@ class CUDAPackedForest {
     if (!leaf_values.empty()) leaf_values_.InitFromHostVector(leaf_values);
     if (!node_zero_frac.empty()) node_zero_frac_.InitFromHostVector(node_zero_frac);
     if (!tree_has_zero_cover.empty()) tree_has_zero_cover_.InitFromHostVector(tree_has_zero_cover);
+    if (!tree_quad_order.empty()) tree_quad_order_.InitFromHostVector(tree_quad_order);
     if (!tree_expected.empty()) tree_expected_.InitFromHostVector(tree_expected);
     if (has_categorical_) {
       if (!cat_words.empty()) cat_words_.InitFromHostVector(cat_words);
@@ -388,7 +402,7 @@ class CUDAPackedForest {
     }
     int max_feature = 0;
     for (const Tree* tree : view.trees) {
-      if (P::IsLinear(*tree)) {
+      if (P::IsLinear(*tree) || P::NumOblique(*tree) > 0) {
         return false;
       }
       const auto& feature = P::SplitFeature(*tree);
@@ -514,6 +528,7 @@ class CUDAPackedForest {
     v.leaf_values = leaf_values_.RawData();
     v.node_zero_frac = node_zero_frac_.RawData();
     v.tree_has_zero_cover = tree_has_zero_cover_.RawData();
+    v.tree_quad_order = tree_quad_order_.RawData();
     v.tree_expected = tree_expected_.RawData();
     v.cat_words = cat_words_.RawData();
     v.cat_range = cat_range_.RawData();
@@ -551,6 +566,7 @@ class CUDAPackedForest {
   CUDAVector<double> leaf_values_;
   CUDAVector<double2> node_zero_frac_;
   CUDAVector<uint8_t> tree_has_zero_cover_;
+  CUDAVector<uint8_t> tree_quad_order_;
   CUDAVector<double> tree_expected_;
   CUDAVector<uint32_t> cat_words_;
   CUDAVector<int64_t> cat_range_;
@@ -576,6 +592,11 @@ class CUDAPredictor::Scratch {
    */
   void* Get(size_t bytes, int lane, cudaStream_t stream, int use = 0) {
     Lock();
+    if (use >= 4) {
+      // Track caller streams that touch persistent embedded-transform scratch so abnormal
+      // cleanup drains in-flight kernels before releasing scratch_mutex_.
+      RecordContribStream(stream);
+    }
     std::unique_ptr<CUDAVector<char>>& buf = owner_->scratch_[std::make_tuple(device_, lane, use)];
     if (buf == nullptr) {
       buf.reset(new CUDAVector<char>());
@@ -689,6 +710,8 @@ class CUDAPredictor::Scratch {
       }
       // Cap persistently retained TreeSHAP global scratch (use == 3) at 128 MiB per lane so a one-off huge
       // deep-tree call does not pin up to 2 GiB of device memory across unrelated predictions.
+      // Oblique augmented input scratch (use == 4) is bounded by chunk budget like in_buf (use == 1) and
+      // released in Invalidate() / ~CUDAPredictor().
       constexpr size_t kMaxRetainedContribBytes = size_t(128) << 20;
       for (auto& kv : owner_->scratch_) {
         if (std::get<0>(kv.first) == device_ && std::get<2>(kv.first) == 3 && kv.second != nullptr &&
@@ -762,11 +785,15 @@ void CUDAPredictor::Invalidate() {
   {
     std::lock_guard<std::mutex> lock(mutex_);
     forests_.clear();
+    cat_ctr_pools_.clear();
+    feature_pools_.clear();
+    oblique_pools_.clear();
   }
-  // Release cached global TreeSHAP scratch when the model changes so stale deep-tree buffers are not kept.
+  // Release cached global TreeSHAP / oblique / CatCTR / FeaturePool scratch when the model changes.
   std::lock_guard<std::mutex> scratch_lock(scratch_mutex_);
   for (auto& kv : scratch_) {
-    if (std::get<2>(kv.first) == 3 && kv.second != nullptr) {
+    const int use = std::get<2>(kv.first);
+    if ((use == 3 || use == 4 || use == 5 || use == 6 || use == 7) && kv.second != nullptr) {
       kv.second->Clear();
     }
   }
@@ -822,6 +849,51 @@ std::shared_ptr<const CUDAPackedForest> CUDAPredictor::GetForest(const Boosting*
   auto& slot = forests_[std::make_tuple(device_id, double_thresholds, compact)];
   if (slot == nullptr) {
     slot = std::make_shared<const CUDAPackedForest>(boosting, double_thresholds, compact);
+    // InitFromHostVector uses cudaMemcpy on stream 0, which may return early via driver staging
+    // for <= 64 KB transfers; synchronize stream 0 before non-blocking predictor streams read it.
+    CUDASUCCESS_OR_FATAL(cudaStreamSynchronize(0));
+  }
+  return slot;
+}
+
+std::shared_ptr<const CUDADeviceCatCTRPool> CUDAPredictor::GetCatCTRPool(const Boosting* boosting, int device_id) {
+  const EmbeddedCatCTRPool* host_pool = boosting->GetCatCTRPool();
+  if (host_pool == nullptr) {
+    return nullptr;
+  }
+  std::lock_guard<std::mutex> lock(mutex_);
+  auto& slot = cat_ctr_pools_[device_id];
+  if (slot == nullptr) {
+    slot = std::make_shared<const CUDADeviceCatCTRPool>(*host_pool, device_id);
+    CUDASUCCESS_OR_FATAL(cudaStreamSynchronize(0));
+  }
+  return slot;
+}
+
+std::shared_ptr<const CUDADeviceFeaturePool> CUDAPredictor::GetFeaturePool(const Boosting* boosting, int device_id) {
+  const EmbeddedFeaturePool* host_pool = boosting->GetFeaturePool();
+  if (host_pool == nullptr) {
+    return nullptr;
+  }
+  std::lock_guard<std::mutex> lock(mutex_);
+  auto& slot = feature_pools_[device_id];
+  if (slot == nullptr) {
+    slot = std::make_shared<const CUDADeviceFeaturePool>(*host_pool, device_id);
+    CUDASUCCESS_OR_FATAL(cudaStreamSynchronize(0));
+  }
+  return slot;
+}
+
+std::shared_ptr<const CUDADeviceObliquePool> CUDAPredictor::GetObliquePool(const Boosting* boosting, int device_id) {
+  const EmbeddedObliquePool* host_pool = boosting->GetObliquePool();
+  if (host_pool == nullptr) {
+    return nullptr;
+  }
+  std::lock_guard<std::mutex> lock(mutex_);
+  auto& slot = oblique_pools_[device_id];
+  if (slot == nullptr) {
+    slot = std::make_shared<const CUDADeviceObliquePool>(*host_pool, device_id);
+    CUDASUCCESS_OR_FATAL(cudaStreamSynchronize(0));
   }
   return slot;
 }
@@ -1136,69 +1208,35 @@ PredictPlan ChoosePlan(int device, int64_t num_row, int num_col, int num_feature
   return plan;
 }
 
-ContribPlan ChooseContribPlan(int device, int max_depth, int64_t num_row, int num_feature,
-                              int num_tree_per_iteration, size_t input_elem) {
+ContribPlan ChooseContribPlan(int device, int max_depth, int num_feature, bool interactions = false) {
   ContribPlan plan;
   const DeviceLimits& limits = LimitsOf(device);
-  // Cap dynamic SMEM per block at min(opt-in max, 96 KiB): on Blackwell (228 KiB/SM) this keeps >= 2 blocks/SM and
-  // L1 cache headroom, while on Ampere/Ada (99 KiB/SM) large feature counts still fit in SMEM.
   const size_t budget = std::min<size_t>(limits.max_shared, size_t(96) << 10);
-  const int64_t path_len = static_cast<int64_t>(max_depth + 1) * (max_depth + 2) / 2;
-  const int64_t stack_len = static_cast<int64_t>(max_depth) + 1;
+  const int subwarp = QuadSHAP::SelectQuadOrder(max_depth);
+  const int groups_per_warp = 32 / subwarp;
+  const size_t stack_len = static_cast<size_t>(std::max(0, max_depth)) + 2u;
+  const size_t per_row_raw = stack_len * (56u + 24u * static_cast<size_t>(subwarp));
+  const size_t per_row_bytes = (per_row_raw + 15u) & ~size_t(15);
+  const size_t warp_smem = static_cast<size_t>(groups_per_warp) * per_row_bytes;
+
   plan.block_threads = 32;
-  size_t used = 0;
-  // Warp-cooperative mode (one 32-lane warp per (row, output), active path in 32 warp registers):
-  // wins decisively for deeper trees (max_depth >= 8, where 2D parallel UnwoundPathSum fills the warp and
-  // 32x smaller SMEM keeps even depth <= 31 in SMEM) and for small batches where thread-per-row leaves SMs idle.
-  // For shallow trees (max_depth <= 7) with large batches, thread-per-row SMEM SoA achieves higher lane efficiency.
-  const int64_t row_warps = ((num_row + 31) / 32) * static_cast<int64_t>(std::max(1, num_tree_per_iteration));
-  const bool want_warp_coop = max_depth > 0 && max_depth <= 31 &&
-                              (max_depth >= 8 || row_warps < 2 * static_cast<int64_t>(limits.sms));
-  if (want_warp_coop) {
-    const size_t pf = 20 * static_cast<size_t>(path_len + stack_len) + 64 * sizeof(double);
-    if (pf <= budget) {
-      plan.warp_coop = true;
-      plan.smem_path = true;
-      used = pf;
-      if (num_feature > 0) {
-        const size_t phi_b = static_cast<size_t>(num_feature) * sizeof(double);
-        if (used + phi_b <= budget) {
-          plan.stage_phi = true;
-          used += phi_b;
-        }
-        const size_t row_b = static_cast<size_t>(num_feature) * input_elem;
-        if (used + row_b <= budget) {
-          plan.stage_rows = true;
-          used += row_b;
-        }
+  plan.max_shared_limit = budget;
+  if (warp_smem <= budget) {
+    plan.smem_path = true;
+    size_t used = warp_smem;
+    if (!interactions && num_feature > 0 && max_depth > 0) {
+      const size_t phi_b = static_cast<size_t>(groups_per_warp) * static_cast<size_t>(num_feature) * sizeof(double);
+      if (used + phi_b <= budget) {
+        plan.stage_phi = true;
+        used += phi_b;
       }
-      plan.shared_bytes = used;
-      return plan;
     }
+    plan.shared_bytes = used;
+  } else {
+    plan.smem_path = false;
+    plan.stage_phi = false;
+    plan.shared_bytes = 0;
   }
-  // Thread-per-row mode: warp-coalesced SoA in SMEM (shallow large batches) or global scratch (max_depth > 31).
-  if (max_depth <= 255) {
-    const size_t pf = static_cast<size_t>(plan.block_threads) * 20 * static_cast<size_t>(path_len + stack_len);
-    if (pf <= budget) {
-      plan.smem_path = true;
-      used += pf;
-    }
-  }
-  if (num_feature > 0 && max_depth > 0) {
-    const size_t phi_b = static_cast<size_t>(plan.block_threads) * static_cast<size_t>(num_feature) * sizeof(double);
-    if (used + phi_b <= budget) {
-      plan.stage_phi = true;
-      used += phi_b;
-    }
-  }
-  if (num_feature > 0 && max_depth > 0) {
-    const size_t row_b = static_cast<size_t>(plan.block_threads) * static_cast<size_t>(num_feature) * input_elem;
-    if (used + row_b <= budget) {
-      plan.stage_rows = true;
-      used += row_b;
-    }
-  }
-  plan.shared_bytes = used;
   return plan;
 }
 
@@ -1302,6 +1340,7 @@ struct RunContext {
   int device = 0;
   int max_depth = 0;
   bool deterministic = false;
+  EarlyStopConfig early_stop;
   ContribPlan contrib_plan;
   ScalarOutputConversion scalar_conv;   // fused into the raw-score kernels' epilogues (kind kNone: none)
   void* contrib_scratch = nullptr;
@@ -1309,6 +1348,198 @@ struct RunContext {
   CUDAPredictor::Scratch* scratch = nullptr;   // the default mode's span sums
   int lane = 0;                                 // the stream lane of a chunked host input
 };
+
+EarlyStopPlan ChooseEarlyStopPlan(int device, int64_t num_row, int num_feature, int num_tree_per_iteration,
+                                  int num_iteration, int round_period, size_t elem) {
+  const DeviceLimits& limits = LimitsOf(device);
+  const FalcataDebugOptions& debug = FalcataDebug();
+  const int K = num_tree_per_iteration;
+  const int stage_cols = std::max(0, num_feature);
+  const size_t stage_budget = std::min<size_t>(limits.max_shared, size_t(48) << 10);
+  auto align16 = [](size_t n) -> size_t { return (n + 15u) & ~size_t(15u); };
+
+  auto make_warp_row_plan = [&]() {
+    EarlyStopPlan p;
+    p.kernel = EarlyStopPlan::kWarpRow;
+    const int warps = num_row <= static_cast<int64_t>(limits.sms) * 4 ? 4 : 8;
+    p.tile_rows = warps;
+    p.block_threads = warps * 32;
+    p.stage_cols = stage_cols;
+    const size_t x_bytes = static_cast<size_t>(warps) * (stage_cols | 1) * elem;
+    bool want_stage = stage_cols > 0 && x_bytes <= stage_budget &&
+                      static_cast<int64_t>(num_iteration) * K * 4 >= stage_cols;
+    if (debug.predict_stage == 0) {
+      want_stage = false;
+    } else if (debug.predict_stage == 1) {
+      want_stage = stage_cols > 0 && x_bytes <= limits.max_shared;
+    }
+    p.stage_rows = want_stage;
+    p.shared_bytes = want_stage ? x_bytes : 0;
+    return p;
+  };
+
+  if (K > 32) {
+    return make_warp_row_plan();
+  }
+
+  // Medium/large batches with K <= 32: independent warps owning w_rows <= 8 rows with class-outer loop so
+  // CompactSlot accesses stay physically contiguous per class, 4 lanes share every tree, SMEM-staged features,
+  // warp-local compaction, and zero __syncthreads().
+  if (num_row > static_cast<int64_t>(limits.sms) * 2) {
+    int w_rows = std::min(round_period, num_iteration) < 6 ? 8 : 4;
+    int sub_iters = std::max(1, std::min(std::min(round_period, num_iteration), 64 / w_rows));
+    auto warp_bytes_fn = [&](int wr, int si, bool stage) -> size_t {
+      const size_t vals_stride = static_cast<size_t>(si) | 1u;
+      const size_t vals_accs = static_cast<size_t>(wr) * (vals_stride + K) * sizeof(double);
+      const size_t xb = stage && stage_cols > 0 ? static_cast<size_t>(wr) * (stage_cols | 1) * elem : 0;
+      return align16(align16(vals_accs) + xb);
+    };
+    int warps = 4;
+    bool want_stage = stage_cols > 0 &&
+                      (static_cast<int64_t>(num_iteration) * K * 4 >= stage_cols ||
+                       static_cast<size_t>(stage_cols) * elem <= 512);
+    if (debug.predict_stage == 0) {
+      want_stage = false;
+    } else if (debug.predict_stage == 1) {
+      want_stage = stage_cols > 0;
+    }
+    bool use_stage = false;
+    if (want_stage) {
+      const size_t budget = debug.predict_stage == 1 ? limits.max_shared : stage_budget;
+      while (sub_iters > 1 && static_cast<size_t>(warps) * warp_bytes_fn(w_rows, sub_iters, true) > budget) {
+        sub_iters = std::max(1, sub_iters / 2);
+      }
+      while (warps > 1 && static_cast<size_t>(warps) * warp_bytes_fn(w_rows, sub_iters, true) > budget) {
+        warps /= 2;
+      }
+      while (w_rows > 1 && static_cast<size_t>(warps) * warp_bytes_fn(w_rows, sub_iters, true) > budget) {
+        w_rows /= 2;
+      }
+      if (static_cast<size_t>(warps) * warp_bytes_fn(w_rows, sub_iters, true) <= budget) {
+        use_stage = true;
+      } else {
+        warps = 4;
+        w_rows = std::min(round_period, num_iteration) < 6 ? 8 : 4;
+        sub_iters = std::max(1, std::min(std::min(round_period, num_iteration), 64 / w_rows));
+      }
+    }
+    if (!use_stage) {
+      while (sub_iters > 1 &&
+             static_cast<size_t>(warps) * warp_bytes_fn(w_rows, sub_iters, false) > limits.max_shared) {
+        sub_iters = std::max(1, sub_iters / 2);
+      }
+      while (warps > 1 && static_cast<size_t>(warps) * warp_bytes_fn(w_rows, sub_iters, false) > limits.max_shared) {
+        warps /= 2;
+      }
+    }
+    const size_t wb = warp_bytes_fn(w_rows, sub_iters, use_stage);
+    if (static_cast<size_t>(warps) * wb <= limits.max_shared) {
+      EarlyStopPlan p;
+      p.kernel = EarlyStopPlan::kWarpGroup;
+      p.tile_rows = w_rows;
+      p.sub_iters = sub_iters;
+      p.block_threads = warps * 32;
+      p.stage_cols = stage_cols;
+      p.stage_rows = use_stage;
+      p.warp_smem_bytes = wb;
+      p.shared_bytes = static_cast<size_t>(warps) * wb;
+      return p;
+    }
+  }
+
+  auto tile_shared = [&](int tr, int si, bool stage) -> size_t {
+    const size_t vals_elems = static_cast<size_t>(tr) * (static_cast<size_t>(si) * K + 1);
+    const size_t accs_elems = static_cast<size_t>(tr) * K;
+    size_t bytes = align16((vals_elems + accs_elems) * sizeof(double));
+    if (stage && stage_cols > 0) {
+      bytes += static_cast<size_t>(tr) * (stage_cols | 1) * elem;
+    }
+    return bytes;
+  };
+
+  EarlyStopPlan plan;
+  plan.kernel = EarlyStopPlan::kTile;
+  plan.stage_cols = stage_cols;
+
+  int tile_rows = K == 1 ? 32 : (K <= 8 ? 16 : 8);
+  tile_rows = std::max(1, std::min(tile_rows, CeilPow2(std::max<int64_t>(num_row, 1))));
+  while (tile_rows > 4 && (num_row + tile_rows - 1) / tile_rows < static_cast<int64_t>(2) * limits.sms) {
+    tile_rows /= 2;
+  }
+  if (num_row == 1) {
+    tile_rows = 1;
+  }
+
+  const int max_sub_trees = K == 1 ? 64 : std::max(K, 128);
+  const int base_sub_iters = std::max(1, std::min(std::min(round_period, num_iteration), max_sub_trees / K));
+
+  plan.tile_rows = tile_rows;
+  plan.sub_iters = base_sub_iters;
+
+  bool want_stage = stage_cols > 0 &&
+                    (static_cast<int64_t>(num_iteration) * K * 4 >= stage_cols ||
+                     static_cast<size_t>(stage_cols) * elem <= 512);
+  if (debug.predict_stage == 0) {
+    want_stage = false;
+  } else if (debug.predict_stage == 1) {
+    want_stage = stage_cols > 0;
+  }
+
+  // PredictTileEarlyStopKernel declares ~137 B of static __shared__ memory (s_active_rows + metadata);
+  // reserve 256 B so dynamic + static shared memory stays within the 48 KiB default budget (and device max).
+  constexpr size_t kTileStaticSmemBytes = 256;
+  const size_t tile_max_shared =
+      limits.max_shared > kTileStaticSmemBytes ? limits.max_shared - kTileStaticSmemBytes : 0;
+  const size_t tile_stage_budget =
+      stage_budget > kTileStaticSmemBytes ? stage_budget - kTileStaticSmemBytes : 0;
+
+  if (want_stage) {
+    const size_t budget = debug.predict_stage == 1 ? tile_max_shared : tile_stage_budget;
+    while (plan.sub_iters > 1 && tile_shared(plan.tile_rows, plan.sub_iters, true) > budget) {
+      plan.sub_iters = std::max(1, plan.sub_iters / 2);
+    }
+    while (plan.tile_rows > 1 && tile_shared(plan.tile_rows, plan.sub_iters, true) > budget) {
+      plan.tile_rows /= 2;
+    }
+    if (tile_shared(plan.tile_rows, plan.sub_iters, true) <= budget) {
+      plan.stage_rows = true;
+    } else {
+      plan.stage_rows = false;
+      plan.tile_rows = tile_rows;
+      plan.sub_iters = base_sub_iters;
+    }
+  } else {
+    plan.stage_rows = false;
+  }
+
+  if (!plan.stage_rows) {
+    while (plan.sub_iters > 1 && tile_shared(plan.tile_rows, plan.sub_iters, false) > tile_max_shared) {
+      plan.sub_iters = std::max(1, plan.sub_iters / 2);
+    }
+    while (plan.tile_rows > 1 && tile_shared(plan.tile_rows, plan.sub_iters, false) > tile_max_shared) {
+      plan.tile_rows /= 2;
+    }
+    if (tile_shared(plan.tile_rows, plan.sub_iters, false) > tile_max_shared) {
+      return make_warp_row_plan();
+    }
+  }
+
+  const int initial_pairs = plan.tile_rows * plan.sub_iters * K;
+  if (initial_pairs <= 64) {
+    plan.block_threads = 32;
+  } else if (initial_pairs <= 192) {
+    plan.block_threads = 64;
+  } else if (initial_pairs <= 512) {
+    plan.block_threads = 128;
+  } else {
+    plan.block_threads = 256;
+  }
+  if (plan.stage_rows && plan.tile_rows * stage_cols >= 512 && plan.block_threads < 128) {
+    plan.block_threads = 128;
+  }
+  plan.shared_bytes = tile_shared(plan.tile_rows, plan.sub_iters, plan.stage_rows);
+  return plan;
+}
 
 template <typename T>
 void RunRows(const CUDAPackedForest& forest, const Boosting::TreeRangeView& view, int tree_begin,
@@ -1320,21 +1551,36 @@ void RunRows(const CUDAPackedForest& forest, const Boosting::TreeRangeView& view
     const LeafPlan plan = ChooseLeafPlan(ctx.device, rows.num_row, forest.num_used_features(), num_tree, sizeof(T),
                                          ctx.max_depth);
     LaunchPredictLeafKernel<T, T>(fv, rows, tree_begin, num_tree, plan, reinterpret_cast<int32_t*>(out), stream);
-  } else if (predict_type == C_API_PREDICT_CONTRIB) {
-    const int64_t width = static_cast<int64_t>(view.num_tree_per_iteration) * (ctx.num_feature + 1);
+  } else if (predict_type == C_API_PREDICT_CONTRIB || predict_type == C_API_PREDICT_INTERACTIONS) {
+    const bool is_inter = (predict_type == C_API_PREDICT_INTERACTIONS);
+    const int64_t f1 = static_cast<int64_t>(ctx.num_feature) + 1;
+    const int64_t width = static_cast<int64_t>(view.num_tree_per_iteration) * (is_inter ? (f1 * f1) : f1);
     for (int64_t r0 = 0; r0 < rows.num_row; r0 += ctx.contrib_rows) {
       DeviceRows<T> part = rows;
       part.data = rows.data + r0 * rows.row_stride;
       part.num_row = std::min<int64_t>(ctx.contrib_rows, rows.num_row - r0);
-      LaunchPredictContribKernel<T, T>(fv, part, tree_begin, num_iteration, view.num_tree_per_iteration,
-                                       ctx.num_feature, ctx.contrib_plan, reinterpret_cast<double*>(out) + r0 * width,
-                                       ctx.contrib_scratch, stream);
+      if (is_inter) {
+        LaunchPredictInteractionsKernel<T, T>(fv, part, tree_begin, num_iteration, view.num_tree_per_iteration,
+                                              ctx.num_feature, ctx.contrib_plan,
+                                              reinterpret_cast<double*>(out) + r0 * width, ctx.contrib_scratch, stream);
+      } else {
+        LaunchPredictContribKernel<T, T>(fv, part, tree_begin, num_iteration, view.num_tree_per_iteration,
+                                         ctx.num_feature, ctx.contrib_plan,
+                                         reinterpret_cast<double*>(out) + r0 * width, ctx.contrib_scratch, stream);
+      }
     }
   } else if (view.vector_leaf) {
     // vector leaves always add in exact ascending tree order
     const DeviceLimits& limits = LimitsOf(ctx.device);
     LaunchPredictVectorKernel<T, T>(fv, rows, tree_begin, num_iteration, view.num_output, limits.sms,
-                                    limits.max_shared, reinterpret_cast<double*>(out), stream);
+                                    limits.max_shared, ctx.early_stop, reinterpret_cast<double*>(out), stream);
+  } else if (ctx.early_stop.IsActive(num_iteration)) {
+    EarlyStopPlan plan = ChooseEarlyStopPlan(ctx.device, rows.num_row, view.num_feature,
+                                             view.num_tree_per_iteration, num_iteration,
+                                             ctx.early_stop.round_period, sizeof(T));
+    plan.compact = forest.compact();
+    LaunchPredictEarlyStopKernel<T, T>(fv, rows, tree_begin, num_iteration, view.num_tree_per_iteration, plan,
+                                       ctx.early_stop, ctx.scalar_conv, reinterpret_cast<double*>(out), stream);
   } else if (ctx.deterministic) {
     PredictPlan plan = ChoosePlan(ctx.device, rows.num_row, rows.num_col, view.num_feature,
                                   view.num_tree_per_iteration, sizeof(T),
@@ -1370,10 +1616,12 @@ bool CanConvertOnDevice(const Boosting::OutputConversion& conv, bool determinist
     return false;
   }
   // deterministic=True requires bit-identity with host libm ConvertRawToPrediction: exact IEEE-754
-  // algebraic ops (average division, reg_sqrt) match bit-for-bit on device, while transcendentals
-  // (exp/log1p) and row-wise butterfly reductions (kNormalize) can differ by 1 ULP from host order
-  // and stay on the host in deterministic mode.
-  if (deterministic && (conv.uses_transcendental() || conv.is_rowwise())) {
+  // algebraic ops (average division, reg_sqrt, row-wise quantile sorting) match bit-for-bit on device,
+  // while transcendentals (exp/log1p) and row-wise butterfly reductions (kNormalize) can differ by 1 ULP
+  // from host order and stay on the host in deterministic mode.
+  if (deterministic &&
+      (conv.uses_transcendental() ||
+       (conv.is_rowwise() && conv.kind != Boosting::OutputConversion::kSortQuantiles))) {
     return false;
   }
   return true;
@@ -1395,13 +1643,18 @@ void CUDAPredictor::Predict(const Boosting* boosting, const Boosting::PredictRan
     Log::Fatal("CUDA predictor: the input must be float32 or float64");
   }
   const bool contrib = req.predict_type == C_API_PREDICT_CONTRIB;
+  const bool inter = req.predict_type == C_API_PREDICT_INTERACTIONS;
+  const bool shap_mode = contrib || inter;
   if (contrib && boosting->IsLinear()) {
     Log::Fatal("Predicting SHAP feature contributions is not implemented for linear trees.");
+  }
+  if (inter && boosting->IsLinear()) {
+    Log::Fatal("Predicting SHAP interaction values is not implemented for linear trees.");
   }
   const bool is_double = req.data_type == C_API_DTYPE_FLOAT64;
   const size_t elem = is_double ? sizeof(double) : sizeof(float);
   int device_id = req.device_id;
-  if (req.on_device) {
+  if (req.on_device && req.num_row > 0 && req.data != nullptr) {
     cudaPointerAttributes attr;
     CUDASUCCESS_OR_FATAL(cudaPointerGetAttributes(&attr, req.data));
     if (attr.type != cudaMemoryTypeDevice && attr.type != cudaMemoryTypeManaged) {
@@ -1413,14 +1666,37 @@ void CUDAPredictor::Predict(const Boosting* boosting, const Boosting::PredictRan
   device_id = guard.device();
   const Boosting::TreeRangeView view = boosting->RangeShape(range);
   const int tree_begin = range.start_iteration * view.num_tree_per_iteration;
-  const int num_output = req.predict_type == C_API_PREDICT_LEAF_INDEX
-                             ? range.num_iteration * view.num_tree_per_iteration
-                             : contrib ? view.num_tree_per_iteration * (view.num_feature + 1) : view.num_output;
+  const int64_t expected = boosting->NumPredictOneRow64(range.start_iteration, range.num_iteration,
+                                                        req.predict_type == C_API_PREDICT_LEAF_INDEX, contrib, inter);
+  const int64_t f1 = static_cast<int64_t>(view.num_feature) + 1;
+  int64_t num_output = 0;
+  if (req.predict_type == C_API_PREDICT_LEAF_INDEX) {
+    num_output = static_cast<int64_t>(range.num_iteration) * view.num_tree_per_iteration;
+  } else if (inter) {
+    if (f1 > 0 && f1 > std::numeric_limits<int64_t>::max() / f1) {
+      Log::Fatal("CUDA predictor: SHAP interaction matrix size overflow");
+    }
+    const int64_t mat = f1 * f1;
+    if (view.num_tree_per_iteration > 0 && mat > std::numeric_limits<int64_t>::max() / view.num_tree_per_iteration) {
+      Log::Fatal("CUDA predictor: SHAP interaction output width overflow");
+    }
+    num_output = static_cast<int64_t>(view.num_tree_per_iteration) * mat;
+  } else if (contrib) {
+    num_output = static_cast<int64_t>(view.num_tree_per_iteration) * f1;
+  } else {
+    num_output = static_cast<int64_t>(view.num_output);
+  }
   const size_t out_elem = req.predict_type == C_API_PREDICT_LEAF_INDEX ? sizeof(int32_t) : sizeof(double);
-  const int expected = boosting->NumPredictOneRow(range.start_iteration, range.num_iteration,
-                                                  req.predict_type == C_API_PREDICT_LEAF_INDEX, contrib);
   if (expected != num_output) {
-    Log::Fatal("CUDA predictor: %d values per row, the model's prediction has %d", num_output, expected);
+    Log::Fatal("CUDA predictor: %" PRId64 " values per row, the model's prediction has %" PRId64,
+               num_output, expected);
+  }
+  if (num_output > 0 && static_cast<uint64_t>(num_output) > std::numeric_limits<size_t>::max() / out_elem) {
+    Log::Fatal("CUDA predictor: output row byte size overflow");
+  }
+  if (req.num_row > 0 && num_output > 0 &&
+      static_cast<uint64_t>(req.num_row) > std::numeric_limits<size_t>::max() / (static_cast<uint64_t>(num_output) * out_elem)) {
+    Log::Fatal("CUDA predictor: total output byte size overflow");
   }
   Boosting::OutputConversion conv;
   conv.kind = Boosting::OutputConversion::kNone;
@@ -1452,6 +1728,39 @@ void CUDAPredictor::Predict(const Boosting* boosting, const Boosting::PredictRan
     forest = GetForest(boosting, device_id, is_double, false);
   }
   stats->forest_bytes = forest->Bytes();
+  std::shared_ptr<const CUDADeviceCatCTRPool> dev_cat_ctr = GetCatCTRPool(boosting, device_id);
+  std::shared_ptr<const CUDADeviceFeaturePool> dev_fp = GetFeaturePool(boosting, device_id);
+  std::shared_ptr<const CUDADeviceObliquePool> dev_oblique = GetObliquePool(boosting, device_id);
+  const int32_t ctr_cols = (dev_cat_ctr != nullptr)
+                               ? (dev_cat_ctr->num_raw_features() + dev_cat_ctr->num_ctr_features())
+                               : req.num_col;
+  const int32_t fp_cols = (dev_fp != nullptr)
+                              ? dev_fp->total_augmented_features()
+                              : ctr_cols;
+  const int32_t aug_cols = (dev_oblique != nullptr)
+                               ? dev_oblique->total_augmented_features()
+                               : fp_cols;
+  if (dev_cat_ctr != nullptr) {
+    const int32_t expected_ctr_out =
+        (dev_fp != nullptr) ? dev_fp->num_input_features()
+                            : ((dev_oblique != nullptr) ? dev_oblique->num_raw_features() : view.num_feature);
+    if (ctr_cols != expected_ctr_out) {
+      Log::Fatal("CUDA predictor: embedded CatCTR augmented features (%d) does not match expected (%d)",
+                 ctr_cols, expected_ctr_out);
+    }
+    stats->forest_bytes += dev_cat_ctr->Bytes();
+  }
+  if (dev_fp != nullptr) {
+    const int32_t expected_fp_out = (dev_oblique != nullptr) ? dev_oblique->num_raw_features() : view.num_feature;
+    if (fp_cols != expected_fp_out) {
+      Log::Fatal("CUDA predictor: embedded FeaturePool augmented features (%d) does not match expected (%d)",
+                 fp_cols, expected_fp_out);
+    }
+    stats->forest_bytes += dev_fp->Bytes();
+  }
+  if (dev_oblique != nullptr) {
+    stats->forest_bytes += dev_oblique->Bytes();
+  }
   const int range_trees = range.num_iteration * view.num_tree_per_iteration;
   if (forest->num_trees() < tree_begin + range_trees) {
     Log::Fatal("CUDA predictor: the packed model has %d trees, the prediction needs %d", forest->num_trees(),
@@ -1465,6 +1774,16 @@ void CUDAPredictor::Predict(const Boosting* boosting, const Boosting::PredictRan
   ctx.device = device_id;
   ctx.max_depth = forest->max_depth();
   ctx.deterministic = req.deterministic;
+  if ((req.predict_type == C_API_PREDICT_NORMAL || req.predict_type == C_API_PREDICT_RAW_SCORE) &&
+      req.early_stop.IsActive(range.num_iteration)) {
+    if (req.early_stop.mode == EarlyStopConfig::kBinary && view.num_output != 1) {
+      Log::Fatal("Binary early stopping needs predictions to be of length one");
+    }
+    if (req.early_stop.mode == EarlyStopConfig::kMulticlass && view.num_output < 2) {
+      Log::Fatal("Multiclass early stopping needs predictions to be of length two or larger");
+    }
+    ctx.early_stop = req.early_stop;
+  }
   if (fuse_convert) {
     ctx.scalar_conv = MakeScalarOutputConversion(conv);
   }
@@ -1474,9 +1793,104 @@ void CUDAPredictor::Predict(const Boosting* boosting, const Boosting::PredictRan
 
   if (req.on_device) {
     cudaStream_t stream = req.stream;
-    if (contrib) {
-      ctx.contrib_plan = ChooseContribPlan(device_id, forest->max_depth(), req.num_row, view.num_feature,
-                                           view.num_tree_per_iteration, elem);
+    if (dev_cat_ctr != nullptr || dev_fp != nullptr || dev_oblique != nullptr) {
+      const size_t ctr_row_bytes =
+          (dev_cat_ctr != nullptr) ? (std::max<size_t>(1, static_cast<size_t>(ctr_cols)) * elem) : size_t(0);
+      const size_t fp_row_bytes =
+          (dev_fp != nullptr) ? (std::max<size_t>(1, static_cast<size_t>(fp_cols)) * elem) : size_t(0);
+      const size_t ob_row_bytes =
+          (dev_oblique != nullptr) ? (std::max<size_t>(1, static_cast<size_t>(aug_cols)) * elem) : size_t(0);
+      const size_t total_aug_row_bytes = std::max<size_t>(1, ctr_row_bytes + fp_row_bytes + ob_row_bytes);
+      constexpr size_t kMaxDeviceObliqueChunkBytes = size_t(128) << 20;
+      int64_t dev_chunk_rows = std::max<int64_t>(
+          1, std::min<int64_t>(req.num_row,
+                               static_cast<int64_t>((kMaxDeviceObliqueChunkBytes - 1) / total_aug_row_bytes)));
+      if (FalcataDebug().predict_chunk_rows > 0) {
+        dev_chunk_rows = std::min<int64_t>(req.num_row, FalcataDebug().predict_chunk_rows);
+      }
+      char* ctr_buf = nullptr;
+      if (dev_cat_ctr != nullptr) {
+        const size_t ctr_bytes = static_cast<size_t>(dev_chunk_rows) * ctr_row_bytes + 1;
+        ctr_buf = reinterpret_cast<char*>(scratch.Get(ctr_bytes, 0, stream, 5));
+        stats->scratch_bytes += static_cast<int64_t>(ctr_bytes);
+      }
+      char* fp_buf = nullptr;
+      if (dev_fp != nullptr) {
+        const size_t fp_bytes = static_cast<size_t>(dev_chunk_rows) * fp_row_bytes + 1;
+        fp_buf = reinterpret_cast<char*>(scratch.Get(fp_bytes, 0, stream, 6));
+        stats->scratch_bytes += static_cast<int64_t>(fp_bytes);
+      }
+      char* aug_buf = nullptr;
+      if (dev_oblique != nullptr) {
+        const size_t aug_bytes = static_cast<size_t>(dev_chunk_rows) * ob_row_bytes + 1;
+        aug_buf = reinterpret_cast<char*>(scratch.Get(aug_bytes, 0, stream, 4));
+        stats->scratch_bytes += static_cast<int64_t>(aug_bytes);
+      }
+      if (shap_mode) {
+        ctx.contrib_plan = ChooseContribPlan(device_id, forest->max_depth(), view.num_feature, inter);
+        if (ctx.contrib_plan.smem_path) {
+          ctx.contrib_rows = dev_chunk_rows;
+        } else {
+          size_t contrib_bytes = 0;
+          ctx.contrib_scratch = scratch.GetContrib(dev_chunk_rows, view.num_tree_per_iteration,
+                                                   ContribScratchWarpBytes(forest->max_depth()), 0, stream,
+                                                   &ctx.contrib_rows, &contrib_bytes);
+          stats->scratch_bytes += static_cast<int64_t>(contrib_bytes);
+        }
+      }
+      int64_t n_dev_chunks = 0;
+      for (int64_t r0 = 0; r0 < req.num_row; r0 += dev_chunk_rows) {
+        const int64_t nr = std::min<int64_t>(dev_chunk_rows, req.num_row - r0);
+        const char* src_part = reinterpret_cast<const char*>(req.data) + r0 * req.row_stride * static_cast<int64_t>(elem);
+        char* out_part = reinterpret_cast<char*>(req.out) + r0 * num_output * static_cast<int64_t>(out_elem);
+        const void* stage_in = src_part;
+        int64_t stage_rs = req.row_stride;
+        int64_t stage_cs = req.col_stride;
+        if (dev_cat_ctr != nullptr) {
+          LaunchEmbeddedCatCTRTransformCUDA(*dev_cat_ctr, stage_in, req.data_type, nr, stage_rs, stage_cs,
+                                            ctr_buf, stream);
+          stage_in = ctr_buf;
+          stage_rs = ctr_cols;
+          stage_cs = 1;
+        }
+        if (dev_fp != nullptr) {
+          LaunchEmbeddedFeaturePoolTransformCUDA(*dev_fp, stage_in, req.data_type, nr, stage_rs, stage_cs,
+                                                 fp_buf, stream);
+          stage_in = fp_buf;
+          stage_rs = fp_cols;
+          stage_cs = 1;
+        }
+        if (dev_oblique != nullptr) {
+          LaunchEmbeddedObliqueTransformCUDA(*dev_oblique, stage_in, req.data_type, nr, stage_rs, stage_cs,
+                                             aug_buf, stream);
+          stage_in = aug_buf;
+        }
+        if (is_double) {
+          DeviceRows<double> rows{reinterpret_cast<const double*>(stage_in), nr, aug_cols, aug_cols, 1};
+          RunRows(*forest, view, tree_begin, range.num_iteration, req.predict_type, rows, out_part, stream, ctx);
+        } else {
+          DeviceRows<float> rows{reinterpret_cast<const float*>(stage_in), nr, aug_cols, aug_cols, 1};
+          RunRows(*forest, view, tree_begin, range.num_iteration, req.predict_type, rows, out_part, stream, ctx);
+        }
+        ++n_dev_chunks;
+      }
+      if (post_device_convert) {
+        LaunchConvertOutputKernel(reinterpret_cast<double*>(req.out), req.num_row, num_output, conv, stream);
+      } else if (host_convert) {
+        const size_t n = static_cast<size_t>(req.num_row) * num_output;
+        std::vector<double> host(n);
+        CUDASUCCESS_OR_FATAL(cudaMemcpyAsync(host.data(), req.out, n * sizeof(double), cudaMemcpyDeviceToHost, stream));
+        CUDASUCCESS_OR_FATAL(cudaStreamSynchronize(stream));
+        ConvertOnHost(boosting, range, host.data(), req.num_row, num_output);
+        CUDASUCCESS_OR_FATAL(cudaMemcpyAsync(req.out, host.data(), n * sizeof(double), cudaMemcpyHostToDevice, stream));
+      }
+      CUDASUCCESS_OR_FATAL(cudaStreamSynchronize(stream));
+      stats->num_chunks = n_dev_chunks;
+      stats->chunk_rows = dev_chunk_rows;
+      return;
+    }
+    if (shap_mode) {
+      ctx.contrib_plan = ChooseContribPlan(device_id, forest->max_depth(), view.num_feature, inter);
       if (ctx.contrib_plan.smem_path) {
         ctx.contrib_rows = req.num_row;
       } else {
@@ -1520,7 +1934,14 @@ void CUDAPredictor::Predict(const Boosting* boosting, const Boosting::PredictRan
   if (!row_major && !col_major) {
     Log::Fatal("CUDA predictor: a host input must be C- or F-contiguous");
   }
-  const size_t row_bytes = std::max<size_t>(1, static_cast<size_t>(req.num_col)) * elem + num_output * out_elem;
+  const size_t raw_in_row_bytes = std::max<size_t>(1, static_cast<size_t>(req.num_col)) * elem;
+  const size_t ctr_in_row_bytes =
+      (dev_cat_ctr != nullptr) ? (static_cast<size_t>(ctr_cols) * elem) : size_t(0);
+  const size_t fp_in_row_bytes =
+      (dev_fp != nullptr) ? (static_cast<size_t>(fp_cols) * elem) : size_t(0);
+  const size_t aug_in_row_bytes =
+      (dev_oblique != nullptr) ? (static_cast<size_t>(aug_cols) * elem) : size_t(0);
+  const size_t row_bytes = raw_in_row_bytes + ctr_in_row_bytes + fp_in_row_bytes + aug_in_row_bytes + num_output * out_elem;
   // two chunks in flight: the next chunk is copied while the kernel runs on the current one; an input of at most
   // 32 MiB is one chunk without asking the device for its free memory
   size_t budget = size_t(32) << 20;
@@ -1537,24 +1958,53 @@ void CUDAPredictor::Predict(const Boosting* boosting, const Boosting::PredictRan
   const int lanes = num_chunks > 1 ? 2 : 1;
   // the chunk buffers and streams are the predictor's, kept across calls (no allocation per call)
   char* in_buf[2] = {};
+  char* ctr_buf[2] = {};
+  char* fp_buf[2] = {};
+  char* aug_buf[2] = {};
   char* out_buf[2] = {};
   cudaStream_t streams[2] = {};
+  const bool out_on_device = req.out_on_device;
+  if (out_on_device) {
+    if (req.predict_type != C_API_PREDICT_RAW_SCORE) {
+      Log::Fatal("CUDA predictor: out_on_device with host input only supports C_API_PREDICT_RAW_SCORE");
+    }
+    if (out_elem != sizeof(double)) {
+      Log::Fatal("CUDA predictor: out_on_device requires double output elements");
+    }
+  }
   for (int l = 0; l < lanes; ++l) {
     streams[l] = scratch.Stream(l);
     const size_t in_bytes = static_cast<size_t>(chunk_rows) * req.num_col * elem + 1;
-    const size_t out_bytes = static_cast<size_t>(chunk_rows) * num_output * out_elem + 1;
     in_buf[l] = reinterpret_cast<char*>(scratch.Get(in_bytes, l, streams[l], 1));
-    out_buf[l] = reinterpret_cast<char*>(scratch.Get(out_bytes, l, streams[l], 2));
-    stats->scratch_bytes += static_cast<int64_t>(in_bytes + out_bytes);
+    stats->scratch_bytes += static_cast<int64_t>(in_bytes);
+    if (dev_cat_ctr != nullptr) {
+      const size_t ctr_bytes = static_cast<size_t>(chunk_rows) * static_cast<size_t>(ctr_cols) * elem + 1;
+      ctr_buf[l] = reinterpret_cast<char*>(scratch.Get(ctr_bytes, l, streams[l], 5));
+      stats->scratch_bytes += static_cast<int64_t>(ctr_bytes);
+    }
+    if (dev_fp != nullptr) {
+      const size_t fp_bytes = static_cast<size_t>(chunk_rows) * static_cast<size_t>(fp_cols) * elem + 1;
+      fp_buf[l] = reinterpret_cast<char*>(scratch.Get(fp_bytes, l, streams[l], 6));
+      stats->scratch_bytes += static_cast<int64_t>(fp_bytes);
+    }
+    if (dev_oblique != nullptr) {
+      const size_t aug_bytes = static_cast<size_t>(chunk_rows) * static_cast<size_t>(aug_cols) * elem + 1;
+      aug_buf[l] = reinterpret_cast<char*>(scratch.Get(aug_bytes, l, streams[l], 4));
+      stats->scratch_bytes += static_cast<int64_t>(aug_bytes);
+    }
+    if (!out_on_device) {
+      const size_t out_bytes = static_cast<size_t>(chunk_rows) * num_output * out_elem + 1;
+      out_buf[l] = reinterpret_cast<char*>(scratch.Get(out_bytes, l, streams[l], 2));
+      stats->scratch_bytes += static_cast<int64_t>(out_bytes);
+    }
   }
   // each lane keeps its own persistent TreeSHAP scratch buffer when global scratch is needed
-  if (contrib) {
-    ctx.contrib_plan = ChooseContribPlan(device_id, forest->max_depth(), chunk_rows, view.num_feature,
-                                         view.num_tree_per_iteration, elem);
+  if (shap_mode) {
+    ctx.contrib_plan = ChooseContribPlan(device_id, forest->max_depth(), view.num_feature, inter);
   }
   RunContext lane_ctx[2] = {ctx, ctx};
   lane_ctx[1].lane = 1;
-  if (contrib) {
+  if (shap_mode) {
     const size_t warp_bytes = ctx.contrib_plan.smem_path ? 0 : ContribScratchWarpBytes(forest->max_depth());
     for (int l = 0; l < lanes; ++l) {
       if (ctx.contrib_plan.smem_path) {
@@ -1572,6 +2022,9 @@ void CUDAPredictor::Predict(const Boosting* boosting, const Boosting::PredictRan
   const char* src = reinterpret_cast<const char*>(req.data);
   char* dst = reinterpret_cast<char*>(req.out);
   auto copy_out = [&](int64_t c) {
+    if (out_on_device) {
+      return;
+    }
     const int l = static_cast<int>(c % lanes);
     const int64_t r0 = c * chunk_rows;
     const int64_t nr = std::min<int64_t>(chunk_rows, req.num_row - r0);
@@ -1600,17 +2053,46 @@ void CUDAPredictor::Predict(const Boosting* boosting, const Boosting::PredictRan
     }
     const int64_t rs = row_major ? req.num_col : 1;
     const int64_t cs = row_major ? 1 : nr;
+    char* chunk_out = out_on_device ? (dst + r0 * num_output * out_elem) : out_buf[l];
+    const void* score_in = in_buf[l];
+    int32_t score_cols = req.num_col;
+    int64_t score_rs = rs;
+    int64_t score_cs = cs;
+    if (dev_cat_ctr != nullptr) {
+      LaunchEmbeddedCatCTRTransformCUDA(*dev_cat_ctr, score_in, req.data_type, nr, score_rs, score_cs,
+                                        ctr_buf[l], stream);
+      score_in = ctr_buf[l];
+      score_cols = ctr_cols;
+      score_rs = ctr_cols;
+      score_cs = 1;
+    }
+    if (dev_fp != nullptr) {
+      LaunchEmbeddedFeaturePoolTransformCUDA(*dev_fp, score_in, req.data_type, nr, score_rs, score_cs,
+                                             fp_buf[l], stream);
+      score_in = fp_buf[l];
+      score_cols = fp_cols;
+      score_rs = fp_cols;
+      score_cs = 1;
+    }
+    if (dev_oblique != nullptr) {
+      LaunchEmbeddedObliqueTransformCUDA(*dev_oblique, score_in, req.data_type, nr, score_rs, score_cs,
+                                         aug_buf[l], stream);
+      score_in = aug_buf[l];
+      score_cols = aug_cols;
+      score_rs = aug_cols;
+      score_cs = 1;
+    }
     if (is_double) {
-      DeviceRows<double> rows{reinterpret_cast<const double*>(in_buf[l]), nr, req.num_col, rs, cs};
-      RunRows(*forest, view, tree_begin, range.num_iteration, req.predict_type, rows, out_buf[l], stream,
+      DeviceRows<double> rows{reinterpret_cast<const double*>(score_in), nr, score_cols, score_rs, score_cs};
+      RunRows(*forest, view, tree_begin, range.num_iteration, req.predict_type, rows, chunk_out, stream,
               lane_ctx[l]);
     } else {
-      DeviceRows<float> rows{reinterpret_cast<const float*>(in_buf[l]), nr, req.num_col, rs, cs};
-      RunRows(*forest, view, tree_begin, range.num_iteration, req.predict_type, rows, out_buf[l], stream,
+      DeviceRows<float> rows{reinterpret_cast<const float*>(score_in), nr, score_cols, score_rs, score_cs};
+      RunRows(*forest, view, tree_begin, range.num_iteration, req.predict_type, rows, chunk_out, stream,
               lane_ctx[l]);
     }
     if (post_device_convert) {
-      LaunchConvertOutputKernel(reinterpret_cast<double*>(out_buf[l]), nr, num_output, conv, stream);
+      LaunchConvertOutputKernel(reinterpret_cast<double*>(chunk_out), nr, num_output, conv, stream);
     }
     // the previous chunk's result is read back only now, so its kernel overlapped this chunk's copy
     if (c > 0) {
@@ -1620,7 +2102,534 @@ void CUDAPredictor::Predict(const Boosting* boosting, const Boosting::PredictRan
   copy_out(num_chunks - 1);
   scratch.SynchronizeStreams();
   if (host_convert) {
-    ConvertOnHost(boosting, range, reinterpret_cast<double*>(req.out), req.num_row, num_output);
+    if (out_on_device) {
+      const size_t n = static_cast<size_t>(req.num_row) * num_output;
+      std::vector<double> host(n);
+      CUDASUCCESS_OR_FATAL(cudaMemcpy(host.data(), req.out, n * sizeof(double), cudaMemcpyDeviceToHost));
+      ConvertOnHost(boosting, range, host.data(), req.num_row, num_output);
+      CUDASUCCESS_OR_FATAL(cudaMemcpy(req.out, host.data(), n * sizeof(double), cudaMemcpyHostToDevice));
+    } else {
+      ConvertOnHost(boosting, range, reinterpret_cast<double*>(req.out), req.num_row, num_output);
+    }
+  }
+}
+
+void CUDAPredictor::PredictVirtualEnsemble(const Boosting* boosting,
+                                           const std::vector<int>& endpoints,
+                                           int ve_predict_type,
+                                           bool raw_score,
+                                           const CUDAPredictRequest& req,
+                                           CUDAPredictStats* stats) {
+  if (req.data_type != C_API_DTYPE_FLOAT32 && req.data_type != C_API_DTYPE_FLOAT64) {
+    Log::Fatal("CUDA virtual ensemble predictor: the input must be float32 or float64");
+  }
+  if (ve_predict_type != C_API_VIRTUAL_ENSEMBLE_MEMBERS &&
+      ve_predict_type != C_API_VIRTUAL_ENSEMBLE_TOTAL_UNCERTAINTY) {
+    Log::Fatal("CUDA virtual ensemble predictor: invalid predict_type %d", ve_predict_type);
+  }
+  const int num_members = static_cast<int>(endpoints.size());
+  if (num_members < 2) {
+    Log::Fatal("CUDA virtual ensemble predictor: requires at least 2 members");
+  }
+  const bool is_double = req.data_type == C_API_DTYPE_FLOAT64;
+  const size_t elem = is_double ? sizeof(double) : sizeof(float);
+  DeviceGuard guard(req.device_id);
+  const int device_id = guard.device();
+
+  Boosting::PredictRange full_range;
+  full_range.start_iteration = 0;
+  full_range.num_iteration = endpoints.back();
+  const Boosting::TreeRangeView view = boosting->RangeShape(full_range);
+  const int num_output = view.num_output;
+
+  Boosting::OutputConversion conv;
+  conv.kind = Boosting::OutputConversion::kNone;
+  if (!raw_score) {
+    conv = boosting->DescribeOutputConversion(full_range);
+  }
+  const bool need_convert = !raw_score && !conv.is_noop();
+  const bool device_convert = need_convert && CanConvertOnDevice(conv, req.deterministic);
+  const bool host_convert = need_convert && !device_convert;
+  const int out_width =
+      Boosting::VirtualEnsembleOutputWidth(ve_predict_type, num_members, num_output, conv, raw_score);
+  const Boosting::VirtualUncertaintyKind uq_kind =
+      Boosting::ResolveVirtualUncertaintyKind(conv, num_output, raw_score);
+
+  const bool want_compact = !view.vector_leaf && FalcataDebug().predict_compact != 0;
+  std::shared_ptr<const CUDAPackedForest> forest;
+  if (want_compact) {
+    forest = GetForest(boosting, device_id, is_double, true);
+    if (!forest->fits()) {
+      forest = nullptr;
+    }
+  }
+  if (forest == nullptr) {
+    forest = GetForest(boosting, device_id, is_double, false);
+  }
+  stats->forest_bytes = forest->Bytes();
+
+  std::shared_ptr<const CUDADeviceCatCTRPool> dev_cat_ctr = GetCatCTRPool(boosting, device_id);
+  std::shared_ptr<const CUDADeviceFeaturePool> dev_fp = GetFeaturePool(boosting, device_id);
+  std::shared_ptr<const CUDADeviceObliquePool> dev_oblique = GetObliquePool(boosting, device_id);
+  const int32_t ctr_cols = (dev_cat_ctr != nullptr)
+                               ? (dev_cat_ctr->num_raw_features() + dev_cat_ctr->num_ctr_features())
+                               : req.num_col;
+  const int32_t fp_cols = (dev_fp != nullptr) ? dev_fp->total_augmented_features() : ctr_cols;
+  const int32_t aug_cols = (dev_oblique != nullptr) ? dev_oblique->total_augmented_features() : fp_cols;
+  if (dev_cat_ctr != nullptr) stats->forest_bytes += dev_cat_ctr->Bytes();
+  if (dev_fp != nullptr) stats->forest_bytes += dev_fp->Bytes();
+  if (dev_oblique != nullptr) stats->forest_bytes += dev_oblique->Bytes();
+
+  const int total_trees = endpoints.back() * view.num_tree_per_iteration;
+  if (forest->num_trees() < total_trees) {
+    Log::Fatal("CUDA virtual ensemble predictor: packed model has %d trees, need %d",
+               forest->num_trees(), total_trees);
+  }
+  if (req.num_row == 0) {
+    return;
+  }
+
+  const bool row_major = req.col_stride == 1 && req.row_stride == req.num_col;
+  const bool col_major = req.row_stride == 1 && req.col_stride == req.num_row;
+  if (!row_major && !col_major) {
+    Log::Fatal("CUDA virtual ensemble predictor: host input must be C- or F-contiguous");
+  }
+
+  const size_t raw_in_row_bytes = std::max<size_t>(1, static_cast<size_t>(req.num_col)) * elem;
+  const size_t ctr_in_row_bytes = (dev_cat_ctr != nullptr) ? (static_cast<size_t>(ctr_cols) * elem) : size_t(0);
+  const size_t fp_in_row_bytes = (dev_fp != nullptr) ? (static_cast<size_t>(fp_cols) * elem) : size_t(0);
+  const size_t aug_in_row_bytes = (dev_oblique != nullptr) ? (static_cast<size_t>(aug_cols) * elem) : size_t(0);
+  const size_t seg_row_bytes = static_cast<size_t>(num_members) * static_cast<size_t>(num_output) * sizeof(double);
+  const size_t out_row_bytes = static_cast<size_t>(out_width) * sizeof(double);
+  const size_t row_bytes = raw_in_row_bytes + ctr_in_row_bytes + fp_in_row_bytes + aug_in_row_bytes +
+                           seg_row_bytes + out_row_bytes;
+
+  size_t budget = size_t(32) << 20;
+  if (static_cast<size_t>(req.num_row) * row_bytes > budget) {
+    size_t free_bytes = 0, total_bytes = 0;
+    CUDASUCCESS_OR_FATAL(cudaMemGetInfo(&free_bytes, &total_bytes));
+    budget = std::min<size_t>(std::max<size_t>(free_bytes / 8, size_t(32) << 20), size_t(512) << 20);
+  }
+  int64_t chunk_rows = std::max<int64_t>(1, std::min<int64_t>(req.num_row, static_cast<int64_t>(budget / row_bytes)));
+  if (FalcataDebug().predict_chunk_rows > 0) {
+    chunk_rows = std::min<int64_t>(req.num_row, FalcataDebug().predict_chunk_rows);
+  }
+  const int64_t num_chunks = (req.num_row + chunk_rows - 1) / chunk_rows;
+  stats->num_chunks = num_chunks;
+  stats->chunk_rows = chunk_rows;
+
+  Scratch scratch(this, device_id);
+  cudaStream_t stream = scratch.Stream(0);
+
+  const size_t in_bytes = static_cast<size_t>(chunk_rows) * static_cast<size_t>(req.num_col) * elem + 1;
+  char* in_buf = reinterpret_cast<char*>(scratch.Get(in_bytes, 0, stream, 1));
+  stats->scratch_bytes += static_cast<int64_t>(in_bytes);
+
+  char* ctr_buf = nullptr;
+  if (dev_cat_ctr != nullptr) {
+    const size_t bytes = static_cast<size_t>(chunk_rows) * static_cast<size_t>(ctr_cols) * elem + 1;
+    ctr_buf = reinterpret_cast<char*>(scratch.Get(bytes, 0, stream, 5));
+    stats->scratch_bytes += static_cast<int64_t>(bytes);
+  }
+  char* fp_buf = nullptr;
+  if (dev_fp != nullptr) {
+    const size_t bytes = static_cast<size_t>(chunk_rows) * static_cast<size_t>(fp_cols) * elem + 1;
+    fp_buf = reinterpret_cast<char*>(scratch.Get(bytes, 0, stream, 6));
+    stats->scratch_bytes += static_cast<int64_t>(bytes);
+  }
+  char* aug_buf = nullptr;
+  if (dev_oblique != nullptr) {
+    const size_t bytes = static_cast<size_t>(chunk_rows) * static_cast<size_t>(aug_cols) * elem + 1;
+    aug_buf = reinterpret_cast<char*>(scratch.Get(bytes, 0, stream, 4));
+    stats->scratch_bytes += static_cast<int64_t>(bytes);
+  }
+  const size_t seg_bytes = static_cast<size_t>(chunk_rows) * seg_row_bytes + 1;
+  double* seg_buf = reinterpret_cast<double*>(scratch.Get(seg_bytes, 0, stream, 7));
+  stats->scratch_bytes += static_cast<int64_t>(seg_bytes);
+
+  double* out_buf = nullptr;
+  if (!host_convert) {
+    const size_t out_bytes = static_cast<size_t>(chunk_rows) * out_row_bytes + 1;
+    out_buf = reinterpret_cast<double*>(scratch.Get(out_bytes, 0, stream, 2));
+    stats->scratch_bytes += static_cast<int64_t>(out_bytes);
+  }
+
+  RunContext ctx;
+  ctx.num_feature = view.num_feature;
+  ctx.device = device_id;
+  ctx.max_depth = forest->max_depth();
+  ctx.deterministic = req.deterministic;
+  ctx.scratch = &scratch;
+  ctx.lane = 0;
+
+  std::vector<double> host_seg;
+  if (host_convert) {
+    host_seg.resize(static_cast<size_t>(chunk_rows) * static_cast<size_t>(num_members) *
+                    static_cast<size_t>(num_output));
+  }
+
+  const char* src = reinterpret_cast<const char*>(req.data);
+  double* dst = reinterpret_cast<double*>(req.out);
+
+  for (int64_t c = 0; c < num_chunks; ++c) {
+    const int64_t r0 = c * chunk_rows;
+    const int64_t nr = std::min<int64_t>(chunk_rows, req.num_row - r0);
+    if (req.num_col > 0) {
+      if (row_major) {
+        CUDASUCCESS_OR_FATAL(cudaMemcpyAsync(in_buf, src + r0 * req.num_col * elem,
+                                             static_cast<size_t>(nr) * static_cast<size_t>(req.num_col) * elem,
+                                             cudaMemcpyHostToDevice, stream));
+      } else {
+        CUDASUCCESS_OR_FATAL(cudaMemcpy2DAsync(in_buf, static_cast<size_t>(nr) * elem, src + r0 * elem,
+                                               static_cast<size_t>(req.num_row) * elem,
+                                               static_cast<size_t>(nr) * elem, req.num_col,
+                                               cudaMemcpyHostToDevice, stream));
+      }
+    }
+    const int64_t rs = row_major ? req.num_col : 1;
+    const int64_t cs = row_major ? 1 : nr;
+    const void* score_in = in_buf;
+    int32_t score_cols = req.num_col;
+    int64_t score_rs = rs;
+    int64_t score_cs = cs;
+    if (dev_cat_ctr != nullptr) {
+      LaunchEmbeddedCatCTRTransformCUDA(*dev_cat_ctr, score_in, req.data_type, nr, score_rs, score_cs,
+                                        ctr_buf, stream);
+      score_in = ctr_buf;
+      score_cols = ctr_cols;
+      score_rs = ctr_cols;
+      score_cs = 1;
+    }
+    if (dev_fp != nullptr) {
+      LaunchEmbeddedFeaturePoolTransformCUDA(*dev_fp, score_in, req.data_type, nr, score_rs, score_cs,
+                                             fp_buf, stream);
+      score_in = fp_buf;
+      score_cols = fp_cols;
+      score_rs = fp_cols;
+      score_cs = 1;
+    }
+    if (dev_oblique != nullptr) {
+      LaunchEmbeddedObliqueTransformCUDA(*dev_oblique, score_in, req.data_type, nr, score_rs, score_cs,
+                                         aug_buf, stream);
+      score_in = aug_buf;
+      score_cols = aug_cols;
+      score_rs = aug_cols;
+      score_cs = 1;
+    }
+
+    // Single-pass forest walk: K disjoint iteration segments covering [0, endpoints.back()) once.
+    const int64_t member_stride = nr * static_cast<int64_t>(num_output);
+    int prev_end = 0;
+    for (int m = 0; m < num_members; ++m) {
+      const int seg_iters = endpoints[static_cast<size_t>(m)] - prev_end;
+      const int tree_begin = prev_end * view.num_tree_per_iteration;
+      double* seg_out = seg_buf + static_cast<int64_t>(m) * member_stride;
+      if (is_double) {
+        DeviceRows<double> rows{reinterpret_cast<const double*>(score_in), nr, score_cols, score_rs, score_cs};
+        RunRows(*forest, view, tree_begin, seg_iters, C_API_PREDICT_RAW_SCORE, rows, seg_out, stream, ctx);
+      } else {
+        DeviceRows<float> rows{reinterpret_cast<const float*>(score_in), nr, score_cols, score_rs, score_cs};
+        RunRows(*forest, view, tree_begin, seg_iters, C_API_PREDICT_RAW_SCORE, rows, seg_out, stream, ctx);
+      }
+      prev_end = endpoints[static_cast<size_t>(m)];
+    }
+
+    // Turn segment deltas [K][nr][C] into cumulative prefix raw scores [K][nr][C].
+    LaunchVirtualEnsemblePrefixSumKernel(seg_buf, nr, num_members, num_output, stream);
+
+    if (host_convert) {
+      const size_t total_elems = static_cast<size_t>(num_members) * static_cast<size_t>(member_stride);
+      CUDASUCCESS_OR_FATAL(cudaMemcpyAsync(host_seg.data(), seg_buf, total_elems * sizeof(double),
+                                           cudaMemcpyDeviceToHost, stream));
+      CUDASUCCESS_OR_FATAL(cudaStreamSynchronize(stream));
+      for (int m = 0; m < num_members; ++m) {
+        Boosting::PredictRange range_m;
+        range_m.start_iteration = 0;
+        range_m.num_iteration = endpoints[static_cast<size_t>(m)];
+        ConvertOnHost(boosting, range_m,
+                      host_seg.data() + static_cast<size_t>(m) * static_cast<size_t>(member_stride),
+                      nr, num_output);
+      }
+      double* chunk_dst = dst + r0 * static_cast<int64_t>(out_width);
+      #pragma omp parallel num_threads(OMP_NUM_THREADS())
+      {
+        std::vector<double> row_members;
+        if (ve_predict_type != C_API_VIRTUAL_ENSEMBLE_MEMBERS) {
+          row_members.resize(static_cast<size_t>(num_members) * static_cast<size_t>(num_output));
+        }
+        #pragma omp for schedule(static)
+        for (int64_t r = 0; r < nr; ++r) {
+          if (ve_predict_type == C_API_VIRTUAL_ENSEMBLE_MEMBERS) {
+            double* out_r = chunk_dst + r * static_cast<int64_t>(out_width);
+            for (int m = 0; m < num_members; ++m) {
+              const double* src_m = host_seg.data() +
+                                    (static_cast<size_t>(m) * static_cast<size_t>(nr) + static_cast<size_t>(r)) *
+                                        static_cast<size_t>(num_output);
+              std::memcpy(out_r + static_cast<size_t>(m) * static_cast<size_t>(num_output),
+                          src_m, static_cast<size_t>(num_output) * sizeof(double));
+            }
+          } else {
+            for (int m = 0; m < num_members; ++m) {
+              const double* src_m = host_seg.data() +
+                                    (static_cast<size_t>(m) * static_cast<size_t>(nr) + static_cast<size_t>(r)) *
+                                        static_cast<size_t>(num_output);
+              std::memcpy(row_members.data() + static_cast<size_t>(m) * static_cast<size_t>(num_output),
+                          src_m, static_cast<size_t>(num_output) * sizeof(double));
+            }
+            Boosting::AggregateVirtualEnsembleRow(row_members.data(), num_members, num_output, uq_kind,
+                                                  chunk_dst + r * static_cast<int64_t>(out_width));
+          }
+        }
+      }
+    } else {
+      if (device_convert) {
+        for (int m = 0; m < num_members; ++m) {
+          Boosting::OutputConversion conv_m = conv;
+          if (conv.average_divisor > 0) {
+            conv_m.average_divisor = (endpoints[static_cast<size_t>(m)] > 1) ? endpoints[static_cast<size_t>(m)] : 0;
+          }
+          LaunchConvertOutputKernel(seg_buf + static_cast<int64_t>(m) * member_stride,
+                                    nr, num_output, conv_m, stream);
+        }
+      }
+      if (ve_predict_type == C_API_VIRTUAL_ENSEMBLE_MEMBERS) {
+        LaunchVirtualEnsembleTransposeKernel(seg_buf, out_buf, nr, num_members, num_output, stream);
+      } else {
+        LaunchVirtualEnsembleUncertaintyKernel(seg_buf, out_buf, nr, num_members, num_output, uq_kind, stream);
+      }
+      CUDASUCCESS_OR_FATAL(cudaMemcpyAsync(dst + r0 * static_cast<int64_t>(out_width), out_buf,
+                                           static_cast<size_t>(nr) * static_cast<size_t>(out_width) * sizeof(double),
+                                           cudaMemcpyDeviceToHost, stream));
+      CUDASUCCESS_OR_FATAL(cudaStreamSynchronize(stream));
+    }
+  }
+}
+
+void CUDAPredictor::PredictPGBM(const Boosting* boosting,
+                                const Boosting::PredictRange& range,
+                                double tree_correlation,
+                                double init_var,
+                                bool raw_score,
+                                const CUDAPredictRequest& req,
+                                CUDAPredictStats* stats) {
+  if (req.data_type != C_API_DTYPE_FLOAT32 && req.data_type != C_API_DTYPE_FLOAT64) {
+    Log::Fatal("CUDA PGBM predictor: the input must be float32 or float64");
+  }
+  const Boosting::TreeRangeView view = boosting->RangeShape(range);
+  if (view.num_tree_per_iteration != 1 || view.num_output != 1 || view.vector_leaf) {
+    Log::Fatal("CUDA PGBM predictor: only single-output scalar-leaf models are supported.");
+  }
+  if (!boosting->HasPGBMLeafVariance(range.start_iteration, range.num_iteration)) {
+    Log::Fatal("CUDA PGBM predictor: model trees in [%d, %d) do not carry PGBM leaf variances; "
+               "train with pgbm_leaf_variance=true.",
+               range.start_iteration, range.start_iteration + range.num_iteration);
+  }
+  const int num_trees = range.num_iteration;
+  const bool is_double = req.data_type == C_API_DTYPE_FLOAT64;
+  const size_t elem = is_double ? sizeof(double) : sizeof(float);
+  DeviceGuard guard(req.device_id);
+  const int device_id = guard.device();
+
+  Boosting::OutputConversion conv;
+  conv.kind = Boosting::OutputConversion::kNone;
+  if (!raw_score) {
+    conv = boosting->DescribeOutputConversion(range);
+    if (conv.kind == Boosting::OutputConversion::kHostOnly) {
+      Log::Fatal("CUDA PGBM predictor: raw_score=false is not supported for custom or host-only output transforms; "
+                 "pass raw_score=true.");
+    }
+  }
+
+  if (req.num_row == 0) {
+    return;
+  }
+
+  double* dst = reinterpret_cast<double*>(req.out);
+  if (num_trees == 0) {
+    double mu = 0.0;
+    double var = init_var;
+    if (!raw_score) {
+      Boosting::ApplyPGBMOutputConversion(conv, &mu, &var);
+    }
+    for (int64_t r = 0; r < req.num_row; ++r) {
+      dst[r * 2] = mu;
+      dst[r * 2 + 1] = var;
+    }
+    return;
+  }
+
+  std::shared_ptr<const CUDAPackedForest> forest = GetForest(boosting, device_id, is_double, false);
+  stats->forest_bytes = forest->Bytes();
+
+  std::shared_ptr<const CUDADeviceCatCTRPool> dev_cat_ctr = GetCatCTRPool(boosting, device_id);
+  std::shared_ptr<const CUDADeviceFeaturePool> dev_fp = GetFeaturePool(boosting, device_id);
+  std::shared_ptr<const CUDADeviceObliquePool> dev_oblique = GetObliquePool(boosting, device_id);
+  const int32_t ctr_cols = (dev_cat_ctr != nullptr)
+                               ? (dev_cat_ctr->num_raw_features() + dev_cat_ctr->num_ctr_features())
+                               : req.num_col;
+  const int32_t fp_cols = (dev_fp != nullptr) ? dev_fp->total_augmented_features() : ctr_cols;
+  const int32_t aug_cols = (dev_oblique != nullptr) ? dev_oblique->total_augmented_features() : fp_cols;
+  if (dev_cat_ctr != nullptr) stats->forest_bytes += dev_cat_ctr->Bytes();
+  if (dev_fp != nullptr) stats->forest_bytes += dev_fp->Bytes();
+  if (dev_oblique != nullptr) stats->forest_bytes += dev_oblique->Bytes();
+
+  const int tree_begin = range.start_iteration;
+  if (forest->num_trees() < tree_begin + num_trees) {
+    Log::Fatal("CUDA PGBM predictor: packed model has %d trees, need %d",
+               forest->num_trees(), tree_begin + num_trees);
+  }
+
+  const bool row_major = req.col_stride == 1 && req.row_stride == req.num_col;
+  const bool col_major = req.row_stride == 1 && req.col_stride == req.num_row;
+  if (!row_major && !col_major) {
+    Log::Fatal("CUDA PGBM predictor: host input must be C- or F-contiguous");
+  }
+
+  std::vector<int64_t> h_leaf_offsets;
+  std::vector<double> h_leaf_values;
+  std::vector<double> h_leaf_vars;
+  boosting->PackPGBMLeafTables(range.start_iteration, range.num_iteration,
+                               &h_leaf_offsets, &h_leaf_values, &h_leaf_vars);
+
+  const size_t raw_in_row_bytes = std::max<size_t>(1, static_cast<size_t>(req.num_col)) * elem;
+  const size_t ctr_in_row_bytes = (dev_cat_ctr != nullptr) ? (static_cast<size_t>(ctr_cols) * elem) : size_t(0);
+  const size_t fp_in_row_bytes = (dev_fp != nullptr) ? (static_cast<size_t>(fp_cols) * elem) : size_t(0);
+  const size_t aug_in_row_bytes = (dev_oblique != nullptr) ? (static_cast<size_t>(aug_cols) * elem) : size_t(0);
+  const size_t leaf_row_bytes = static_cast<size_t>(num_trees) * sizeof(int32_t);
+  const size_t out_row_bytes = 2 * sizeof(double);
+  const size_t row_bytes = raw_in_row_bytes + ctr_in_row_bytes + fp_in_row_bytes + aug_in_row_bytes +
+                           leaf_row_bytes + out_row_bytes;
+
+  size_t budget = size_t(32) << 20;
+  if (static_cast<size_t>(req.num_row) * row_bytes > budget) {
+    size_t free_bytes = 0, total_bytes = 0;
+    CUDASUCCESS_OR_FATAL(cudaMemGetInfo(&free_bytes, &total_bytes));
+    budget = std::min<size_t>(std::max<size_t>(free_bytes / 8, size_t(32) << 20), size_t(512) << 20);
+  }
+  int64_t chunk_rows = std::max<int64_t>(1, std::min<int64_t>(req.num_row, static_cast<int64_t>(budget / row_bytes)));
+  if (FalcataDebug().predict_chunk_rows > 0) {
+    chunk_rows = std::min<int64_t>(req.num_row, FalcataDebug().predict_chunk_rows);
+  }
+  const int64_t num_chunks = (req.num_row + chunk_rows - 1) / chunk_rows;
+  stats->num_chunks = num_chunks;
+  stats->chunk_rows = chunk_rows;
+
+  Scratch scratch(this, device_id);
+  cudaStream_t stream = scratch.Stream(0);
+
+  CUDAVector<int64_t> d_leaf_offsets(h_leaf_offsets.size());
+  CUDAVector<double> d_leaf_values(h_leaf_values.size());
+  CUDAVector<double> d_leaf_vars(h_leaf_vars.size());
+  CUDASUCCESS_OR_FATAL(cudaMemcpyAsync(d_leaf_offsets.RawData(), h_leaf_offsets.data(),
+                                       h_leaf_offsets.size() * sizeof(int64_t),
+                                       cudaMemcpyHostToDevice, stream));
+  if (!h_leaf_values.empty()) {
+    CUDASUCCESS_OR_FATAL(cudaMemcpyAsync(d_leaf_values.RawData(), h_leaf_values.data(),
+                                         h_leaf_values.size() * sizeof(double),
+                                         cudaMemcpyHostToDevice, stream));
+    CUDASUCCESS_OR_FATAL(cudaMemcpyAsync(d_leaf_vars.RawData(), h_leaf_vars.data(),
+                                         h_leaf_vars.size() * sizeof(double),
+                                         cudaMemcpyHostToDevice, stream));
+  }
+
+  const size_t in_bytes = static_cast<size_t>(chunk_rows) * static_cast<size_t>(req.num_col) * elem + 1;
+  char* in_buf = reinterpret_cast<char*>(scratch.Get(in_bytes, 0, stream, 1));
+  stats->scratch_bytes += static_cast<int64_t>(in_bytes);
+
+  char* ctr_buf = nullptr;
+  if (dev_cat_ctr != nullptr) {
+    const size_t bytes = static_cast<size_t>(chunk_rows) * static_cast<size_t>(ctr_cols) * elem + 1;
+    ctr_buf = reinterpret_cast<char*>(scratch.Get(bytes, 0, stream, 5));
+    stats->scratch_bytes += static_cast<int64_t>(bytes);
+  }
+  char* fp_buf = nullptr;
+  if (dev_fp != nullptr) {
+    const size_t bytes = static_cast<size_t>(chunk_rows) * static_cast<size_t>(fp_cols) * elem + 1;
+    fp_buf = reinterpret_cast<char*>(scratch.Get(bytes, 0, stream, 6));
+    stats->scratch_bytes += static_cast<int64_t>(bytes);
+  }
+  char* aug_buf = nullptr;
+  if (dev_oblique != nullptr) {
+    const size_t bytes = static_cast<size_t>(chunk_rows) * static_cast<size_t>(aug_cols) * elem + 1;
+    aug_buf = reinterpret_cast<char*>(scratch.Get(bytes, 0, stream, 4));
+    stats->scratch_bytes += static_cast<int64_t>(bytes);
+  }
+  const size_t leaf_bytes = static_cast<size_t>(chunk_rows) * leaf_row_bytes + 1;
+  int32_t* leaf_buf = reinterpret_cast<int32_t*>(scratch.Get(leaf_bytes, 0, stream, 7));
+  stats->scratch_bytes += static_cast<int64_t>(leaf_bytes);
+
+  const size_t out_bytes = static_cast<size_t>(chunk_rows) * out_row_bytes + 1;
+  double* out_buf = reinterpret_cast<double*>(scratch.Get(out_bytes, 0, stream, 2));
+  stats->scratch_bytes += static_cast<int64_t>(out_bytes);
+
+  RunContext ctx;
+  ctx.num_feature = view.num_feature;
+  ctx.device = device_id;
+  ctx.max_depth = forest->max_depth();
+  ctx.deterministic = true;
+  ctx.scratch = &scratch;
+  ctx.lane = 0;
+
+  const char* src = reinterpret_cast<const char*>(req.data);
+
+  for (int64_t c = 0; c < num_chunks; ++c) {
+    const int64_t r0 = c * chunk_rows;
+    const int64_t nr = std::min<int64_t>(chunk_rows, req.num_row - r0);
+    if (req.num_col > 0) {
+      if (row_major) {
+        CUDASUCCESS_OR_FATAL(cudaMemcpyAsync(in_buf, src + r0 * req.num_col * elem,
+                                             static_cast<size_t>(nr) * static_cast<size_t>(req.num_col) * elem,
+                                             cudaMemcpyHostToDevice, stream));
+      } else {
+        CUDASUCCESS_OR_FATAL(cudaMemcpy2DAsync(in_buf, static_cast<size_t>(nr) * elem, src + r0 * elem,
+                                               static_cast<size_t>(req.num_row) * elem,
+                                               static_cast<size_t>(nr) * elem, req.num_col,
+                                               cudaMemcpyHostToDevice, stream));
+      }
+    }
+    const int64_t rs = row_major ? req.num_col : 1;
+    const int64_t cs = row_major ? 1 : nr;
+    const void* score_in = in_buf;
+    int32_t score_cols = req.num_col;
+    int64_t score_rs = rs;
+    int64_t score_cs = cs;
+    if (dev_cat_ctr != nullptr) {
+      LaunchEmbeddedCatCTRTransformCUDA(*dev_cat_ctr, score_in, req.data_type, nr, score_rs, score_cs,
+                                        ctr_buf, stream);
+      score_in = ctr_buf;
+      score_cols = ctr_cols;
+      score_rs = ctr_cols;
+      score_cs = 1;
+    }
+    if (dev_fp != nullptr) {
+      LaunchEmbeddedFeaturePoolTransformCUDA(*dev_fp, score_in, req.data_type, nr, score_rs, score_cs,
+                                             fp_buf, stream);
+      score_in = fp_buf;
+      score_cols = fp_cols;
+      score_rs = fp_cols;
+      score_cs = 1;
+    }
+    if (dev_oblique != nullptr) {
+      LaunchEmbeddedObliqueTransformCUDA(*dev_oblique, score_in, req.data_type, nr, score_rs, score_cs,
+                                         aug_buf, stream);
+      score_in = aug_buf;
+      score_cols = aug_cols;
+      score_rs = aug_cols;
+      score_cs = 1;
+    }
+    if (is_double) {
+      DeviceRows<double> rows{reinterpret_cast<const double*>(score_in), nr, score_cols, score_rs, score_cs};
+      RunRows(*forest, view, tree_begin, num_trees, C_API_PREDICT_LEAF_INDEX, rows, leaf_buf, stream, ctx);
+    } else {
+      DeviceRows<float> rows{reinterpret_cast<const float*>(score_in), nr, score_cols, score_rs, score_cs};
+      RunRows(*forest, view, tree_begin, num_trees, C_API_PREDICT_LEAF_INDEX, rows, leaf_buf, stream, ctx);
+    }
+    LaunchPGBMPropagateKernel(leaf_buf, d_leaf_offsets.RawData(), d_leaf_values.RawData(), d_leaf_vars.RawData(),
+                              nr, num_trees, tree_correlation, init_var, conv, out_buf, stream);
+    CUDASUCCESS_OR_FATAL(cudaMemcpyAsync(dst + r0 * 2, out_buf,
+                                         static_cast<size_t>(nr) * 2 * sizeof(double),
+                                         cudaMemcpyDeviceToHost, stream));
+    CUDASUCCESS_OR_FATAL(cudaStreamSynchronize(stream));
   }
 }
 
@@ -1833,7 +2842,11 @@ void CUDAPredictor::PredictMany(const std::vector<CUDAPredictJob>& jobs, const C
     if (job.num_row == 0) {
       continue;
     }
-    if (common.deterministic || view.vector_leaf || job.range.num_iteration == 0) {
+    if (common.deterministic || view.vector_leaf || job.range.num_iteration == 0 ||
+        job.boosting->GetCatCTRPool() != nullptr ||
+        job.boosting->GetFeaturePool() != nullptr ||
+        job.boosting->GetObliquePool() != nullptr ||
+        job.early_stop.IsActive(job.range.num_iteration)) {
       solo.push_back(i);
       continue;
     }
@@ -2047,6 +3060,7 @@ void CUDAPredictor::PredictMany(const std::vector<CUDAPredictJob>& jobs, const C
     r.col_stride = job.col_stride;
     r.out = job.out;
     r.device_id = device_id;
+    r.early_stop = job.early_stop;
     CUDAPredictStats s;
     job.predictor->Predict(job.boosting, job.range, r, &s);
     stats->scratch_bytes = std::max(stats->scratch_bytes, s.scratch_bytes);

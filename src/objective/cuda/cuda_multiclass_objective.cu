@@ -85,11 +85,10 @@ __device__ __noinline__ void MulticlassSoftmaxWideExactFallback(
 }
 
 // Zero-scratch reduced-FP64 multiclass softmax for num_class <= kMaxSoftmaxWideLeanClasses when
-// score_t is float (serving 33..256 when softmax_registers is on, or <= 256 when off). Uses the
-// same SoftmaxLeanExpNeg (3 FP64 ops/exp) + reciprocal Newton step + Dekker FastTwoSum case (3) +
-// settled-float certification as GetGradientsKernel_MulticlassSoftmaxRegistersLean, recomputing
-// exp in pass 3 to eliminate the O(num_data * num_class) double scratch buffer and its global R/W
-// traffic. Error bound for N classes: exp error <= 1024 ulps, sum/reciprocal error <= (1024 + 2N)
+// score_t is float (serving 33..256 when softmax_registers is on, or <= 256 when off). Uses
+// SoftmaxLeanExpNeg (3 FP64 ops/exp) + reciprocal Newton step + Dekker FastTwoSum case (3) +
+// settled-float certification, recomputing exp in pass 3 to eliminate the O(num_data * num_class)
+// double scratch buffer and its global R/W traffic. Error bound for N classes: exp error <= 1024 ulps, sum/reciprocal error <= (1024 + 2N)
 // ulps -> p/g error <= ~2048 + 2N ulps (margin 4096 + 4N) and h error <= ~3822 + 4N ulps (margin
 // 6144 + 4N). Capped at 256 classes so O(N^2) per-row fallback probability stays small; any
 // uncertified row falls back to MulticlassSoftmaxWideExactFallback, keeping outputs bit-identical.
@@ -141,10 +140,10 @@ __global__ void __launch_bounds__(kSoftmaxLeanBlockSize) GetGradientsKernel_Mult
     const int label = static_cast<int>(cuda_labels[data_index]);
     const double weight = USE_WEIGHT ? static_cast<double>(cuda_weights[data_index]) : 1.0;
 
-    bool ok = (num_class >= 2) && SoftmaxLeanWideNormal(factor) &&
+    bool ok = (num_class >= 2) && LeanWideNormal(factor) &&
               (base_h_margin < static_cast<float>(1 << 26));
     if (USE_WEIGHT) {
-      ok = ok && SoftmaxLeanWideNormal(weight) && (weight > 0.0);
+      ok = ok && LeanWideNormal(weight) && (weight > 0.0);
     }
 
     double wmax = cuda_scores[data_index];
@@ -189,7 +188,7 @@ __global__ void __launch_bounds__(kSoftmaxLeanBlockSize) GetGradientsKernel_Mult
 
     if (ok) {
       const double wsum = 1.0 + s_other;
-      const double inv0 = SoftmaxLeanFloatToDouble(__frcp_rn(SoftmaxLeanApproxFloatRN(wsum)));
+      const double inv0 = LeanFloatToDouble(__frcp_rn(LeanRoundToFloat(wsum)));
       const double inv_wsum = fma(fma(-wsum, inv0, 1.0), inv0, inv0);
       const double f_inv = factor * inv_wsum;
 
@@ -201,7 +200,7 @@ __global__ void __launch_bounds__(kSoftmaxLeanBlockSize) GetGradientsKernel_Mult
         h_kmax_out = 0.0f;
       } else {
         const double qmax = s_other * inv_wsum;
-        const float qmax_f = SoftmaxLeanApproxFloatRN(qmax);
+        const float qmax_f = LeanRoundToFloat(qmax);
         if (!(qmax_f > 0.0f)) {
           kmax_ok = false;
         } else {
@@ -212,8 +211,8 @@ __global__ void __launch_bounds__(kSoftmaxLeanBlockSize) GetGradientsKernel_Mult
           const double hw = USE_WEIGHT ? (h_val * weight) : h_val;
           const float g_margin = (label == kmax) ? (base_g_margin + qmax_cancel_margin) : base_g_margin;
           const float h_margin = base_h_margin + qmax_cancel_margin;
-          if (!SoftmaxLeanSettledFloat(gw, g_margin, &g_kmax_out) ||
-              !SoftmaxLeanSettledNonNegFloat(hw, h_margin, &h_kmax_out)) {
+          if (!LeanSettledFloat(gw, g_margin, &g_kmax_out) ||
+              !LeanSettledNonNegFloat(hw, h_margin, &h_kmax_out)) {
             kmax_ok = false;
           }
         }
@@ -273,7 +272,7 @@ __global__ void __launch_bounds__(kSoftmaxLeanBlockSize) GetGradientsKernel_Mult
       if (ok && label != kmax && label >= 0 && label < num_class) {
         const double g_val = fma(e_label, inv_wsum, -1.0);
         const double gw = USE_WEIGHT ? (g_val * weight) : g_val;
-        if (!SoftmaxLeanSettledFloat(gw, base_g_margin, &g_label_out)) {
+        if (!LeanSettledFloat(gw, base_g_margin, &g_label_out)) {
           ok = false;
         }
       }
@@ -290,7 +289,7 @@ __global__ void __launch_bounds__(kSoftmaxLeanBlockSize) GetGradientsKernel_Mult
             const double fp = ek * f_inv;
             const double h_val = fma(-pk, fp, fp);
             const double hw = USE_WEIGHT ? (h_val * weight) : h_val;
-            if (!SoftmaxLeanSettledNonNegFloat(hw, base_h_margin, &h_out)) {
+            if (!LeanSettledNonNegFloat(hw, base_h_margin, &h_out)) {
               ok = false;
               break;
             }
@@ -298,7 +297,7 @@ __global__ void __launch_bounds__(kSoftmaxLeanBlockSize) GetGradientsKernel_Mult
               g_out = g_label_out;
             } else {
               const double gw = USE_WEIGHT ? (pk * weight) : pk;
-              if (!SoftmaxLeanSettledNonNegFloat(gw, base_g_margin, &g_out)) {
+              if (!LeanSettledNonNegFloat(gw, base_g_margin, &g_out)) {
                 ok = false;
                 break;
               }
@@ -391,7 +390,7 @@ void CUDAMulticlassSoftmax::LaunchGetGradientsKernel(const double* scores, score
     // lean kernel uses 256-thread blocks (and 256 threads * 4 rows/thread = 1024-row chunks when fusing min/max) and
     // stays spill-free across 8 / 16 / 32; wider counts up to kMaxSoftmaxWideLeanClasses use the zero-scratch wide
     // lean kernel when softmax_fp64_lean is on, and larger counts take the 2-pass scratch kernel.
-    const bool lean = kSoftmaxLeanScoreIsFloat && plan.softmax_fp64_lean;
+    const bool lean = kLeanScoreIsFloat && plan.softmax_fp64_lean;
     const bool fuse_minmax = plan.grad_minmax_fuse && plan.quant_training && num_class_ <= 32;
     score_t* mm = nullptr;
     if (fuse_minmax) {
@@ -400,7 +399,7 @@ void CUDAMulticlassSoftmax::LaunchGetGradientsKernel(const double* scores, score
     }
     const bool use_weight = (cuda_weights_ != nullptr);
     bool launched = false;
-    if constexpr (kSoftmaxLeanScoreIsFloat) {
+    if constexpr (kLeanScoreIsFloat) {
       if (lean) {
         launched = use_weight
             ? cuda_multiclass_detail::LaunchMulticlassSoftmaxRegistersLeanByWeight<true>(
@@ -423,7 +422,7 @@ void CUDAMulticlassSoftmax::LaunchGetGradientsKernel(const double* scores, score
       return;
     }
   }
-  if constexpr (kSoftmaxLeanScoreIsFloat) {
+  if constexpr (kLeanScoreIsFloat) {
     if (plan.softmax_fp64_lean && num_class_ <= kMaxSoftmaxWideLeanClasses) {
       const bool fuse_minmax = plan.grad_minmax_fuse && plan.quant_training;
       if (fuse_minmax) {
@@ -618,6 +617,139 @@ const double* CUDAMulticlassSoftmax::LaunchConvertOutputCUDAKernel(
   const int num_blocks = CUDABlockCount(num_data, GET_GRADIENTS_BLOCK_SIZE_MULTICLASS);
   ConvertOutputCUDAKernel_MulticlassSoftmax<<<num_blocks, GET_GRADIENTS_BLOCK_SIZE_MULTICLASS>>>(
     num_class_, num_data, input, softmax_buffer, output);
+  return output;
+}
+
+template <bool USE_WEIGHTS>
+__global__ void GetGradientsKernel_MultiLabelBinaryLogloss(
+    const double* scores,
+    const label_t* labels,
+    const label_t* weights,
+    const data_size_t num_data,
+    const int num_target,
+    const double sigmoid,
+    score_t* out_gradients,
+    score_t* out_hessians) {
+  const data_size_t row = static_cast<data_size_t>(blockIdx.x * blockDim.x + threadIdx.x);
+  if (row >= num_data) {
+    return;
+  }
+  const double sig2 = sigmoid * sigmoid;
+  const double w = USE_WEIGHTS ? static_cast<double>(weights[row]) : 1.0;
+  const size_t stride = static_cast<size_t>(num_data);
+  for (int t = static_cast<int>(blockIdx.y); t < num_target; t += static_cast<int>(gridDim.y)) {
+    const size_t idx = static_cast<size_t>(t) * stride + static_cast<size_t>(row);
+    const double x = sigmoid * scores[idx];
+    const double abs_x = fabs(x);
+    const double em = exp(-abs_x);
+    const double denom = 1.0 + em;
+    const double p = (x >= 0.0) ? (1.0 / denom) : (em / denom);
+    const double cur = em / (denom * denom);
+    const double g = sigmoid * (p - static_cast<double>(labels[idx]));
+    const double h = fmax(static_cast<double>(kEpsilon), sig2 * cur);
+    out_gradients[idx] = static_cast<score_t>(USE_WEIGHTS ? (g * w) : g);
+    out_hessians[idx] = static_cast<score_t>(USE_WEIGHTS ? (h * w) : h);
+  }
+}
+
+__global__ void ConvertOutputKernel_MultiLabelSigmoid(
+    const double* input,
+    const data_size_t num_data,
+    const int num_target,
+    const double sigmoid,
+    double* output) {
+  const data_size_t row = static_cast<data_size_t>(blockIdx.x * blockDim.x + threadIdx.x);
+  if (row >= num_data) {
+    return;
+  }
+  const size_t stride = static_cast<size_t>(num_data);
+  for (int t = static_cast<int>(blockIdx.y); t < num_target; t += static_cast<int>(gridDim.y)) {
+    const size_t idx = static_cast<size_t>(t) * stride + static_cast<size_t>(row);
+    const double x = sigmoid * input[idx];
+    if (x >= 0.0) {
+      output[idx] = 1.0 / (1.0 + exp(-x));
+    } else {
+      const double ex = exp(x);
+      output[idx] = ex / (1.0 + ex);
+    }
+  }
+}
+
+void CUDAMultiLabelBinaryLogloss::LaunchGetGradientsKernel(
+    const double* scores, score_t* gradients, score_t* hessians) const {
+  if (num_data_ <= 0 || num_target_ <= 0) {
+    return;
+  }
+  constexpr int kBlockSize = 256;
+  const int grid_x = CUDABlockCount(num_data_, kBlockSize);
+  const int grid_y = std::min(num_target_, 65535);
+  const dim3 grid(static_cast<unsigned int>(grid_x), static_cast<unsigned int>(grid_y));
+  if (cuda_weights_ != nullptr) {
+    GetGradientsKernel_MultiLabelBinaryLogloss<true><<<grid, kBlockSize>>>(
+        scores, cuda_labels_, cuda_weights_, num_data_, num_target_, sigmoid_, gradients, hessians);
+  } else {
+    GetGradientsKernel_MultiLabelBinaryLogloss<false><<<grid, kBlockSize>>>(
+        scores, cuda_labels_, nullptr, num_data_, num_target_, sigmoid_, gradients, hessians);
+  }
+}
+
+template <bool USE_WEIGHTS>
+__global__ void GetSingleTargetGradientsKernel_MultiLabelBinaryLogloss(
+    const double* target_scores,
+    const label_t* target_labels,
+    const label_t* weights,
+    const data_size_t num_data,
+    const double sigmoid,
+    score_t* out_gradients,
+    score_t* out_hessians) {
+  const data_size_t row = static_cast<data_size_t>(blockIdx.x * blockDim.x + threadIdx.x);
+  if (row >= num_data) {
+    return;
+  }
+  const double sig2 = sigmoid * sigmoid;
+  const double w = USE_WEIGHTS ? static_cast<double>(weights[row]) : 1.0;
+  const double x = sigmoid * target_scores[row];
+  const double abs_x = fabs(x);
+  const double em = exp(-abs_x);
+  const double denom = 1.0 + em;
+  const double p = (x >= 0.0) ? (1.0 / denom) : (em / denom);
+  const double cur = em / (denom * denom);
+  const double g = sigmoid * (p - static_cast<double>(target_labels[row]));
+  const double h = fmax(static_cast<double>(kEpsilon), sig2 * cur);
+  out_gradients[row] = static_cast<score_t>(USE_WEIGHTS ? (g * w) : g);
+  out_hessians[row] = static_cast<score_t>(USE_WEIGHTS ? (h * w) : h);
+}
+
+void CUDAMultiLabelBinaryLogloss::LaunchSingleTargetCUDAGradient(
+    const int target_id, const double* target_score,
+    score_t* target_grad, score_t* target_hess,
+    const bool /*write_hess*/, void* cuda_stream) const {
+  if (num_data_ <= 0 || target_id < 0 || target_id >= num_target_) {
+    return;
+  }
+  constexpr int kBlockSize = 256;
+  const int num_blocks = CUDABlockCount(num_data_, kBlockSize);
+  const label_t* target_labels = cuda_labels_ + static_cast<size_t>(target_id) * static_cast<size_t>(num_data_);
+  cudaStream_t stream = static_cast<cudaStream_t>(cuda_stream);
+  if (cuda_weights_ != nullptr) {
+    GetSingleTargetGradientsKernel_MultiLabelBinaryLogloss<true><<<num_blocks, kBlockSize, 0, stream>>>(
+        target_score, target_labels, cuda_weights_, num_data_, sigmoid_, target_grad, target_hess);
+  } else {
+    GetSingleTargetGradientsKernel_MultiLabelBinaryLogloss<false><<<num_blocks, kBlockSize, 0, stream>>>(
+        target_score, target_labels, nullptr, num_data_, sigmoid_, target_grad, target_hess);
+  }
+}
+
+const double* CUDAMultiLabelBinaryLogloss::LaunchConvertOutputCUDAKernel(
+    const data_size_t num_data, const double* input, double* output) const {
+  if (num_data <= 0 || num_target_ <= 0) {
+    return output;
+  }
+  constexpr int kBlockSize = 256;
+  const int grid_x = CUDABlockCount(num_data, kBlockSize);
+  const int grid_y = std::min(num_target_, 65535);
+  const dim3 grid(static_cast<unsigned int>(grid_x), static_cast<unsigned int>(grid_y));
+  ConvertOutputKernel_MultiLabelSigmoid<<<grid, kBlockSize>>>(input, num_data, num_target_, sigmoid_, output);
   return output;
 }
 

@@ -694,13 +694,17 @@ __device__ __forceinline__ void PairJointBatchedBlock(FALCATA_PAIR_JOINT_BATCHED
   }
   const CUDALeafSplitsStruct* smaller_struct = desc->smaller_struct;
   const data_size_t num_data_smaller = smaller_struct->num_data_in_leaf;
+  const data_size_t gate_num_data_smaller = desc->num_data_in_smaller_leaf > 0 ?
+    desc->num_data_in_smaller_leaf : num_data_smaller;
   const double sum_hessians_smaller = smaller_struct->sum_of_hessians;
   const CUDALeafSplitsStruct* larger_struct = desc->larger_struct;
   const bool has_larger = larger_struct->leaf_index >= 0;
   const data_size_t num_data_larger = has_larger ? larger_struct->num_data_in_leaf : 0;
+  const data_size_t gate_num_data_larger = has_larger ?
+    (desc->num_data_in_larger_leaf > 0 ? desc->num_data_in_larger_leaf : num_data_larger) : 0;
   const double sum_hessians_larger = has_larger ? larger_struct->sum_of_hessians : 0.0;
-  if ((num_data_smaller <= min_data_in_leaf || sum_hessians_smaller <= min_sum_hessian_in_leaf) &&
-      (num_data_larger <= min_data_in_leaf || sum_hessians_larger <= min_sum_hessian_in_leaf)) {
+  if ((gate_num_data_smaller <= min_data_in_leaf || sum_hessians_smaller <= min_sum_hessian_in_leaf) &&
+      (gate_num_data_larger <= min_data_in_leaf || sum_hessians_larger <= min_sum_hessian_in_leaf)) {
     return;
   }
   // cuda_plan key per_pair_rows (per_pair_min_grid_dim_y > 0): the grid's y extent is the level formula at the

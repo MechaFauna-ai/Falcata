@@ -44,7 +44,111 @@ data_size_t CUDABaggingSample(data_size_t num_data,
                               CUDAVector<data_size_t>* block_buffer,
                               data_size_t* out_indices,
                               data_size_t* pinned_bag_cnt = nullptr,
-                              data_size_t* mapped_bag_cnt_device = nullptr);
+                              data_size_t* mapped_bag_cnt_device = nullptr,
+                              data_size_t row_offset = 0);
+
+/*!
+ * \brief Draw a class-balanced bagging sample on the device using separate positive
+ *        and negative keep probabilities (pos_bagging_fraction / neg_bagging_fraction).
+ */
+data_size_t CUDABalancedBaggingSample(data_size_t num_data,
+                                      const label_t* d_labels,
+                                      double pos_bagging_fraction,
+                                      double neg_bagging_fraction,
+                                      int iter,
+                                      int seed,
+                                      CUDAVector<data_size_t>* scratch,
+                                      CUDAVector<data_size_t>* block_buffer,
+                                      data_size_t* out_indices,
+                                      data_size_t* pinned_bag_cnt = nullptr,
+                                      data_size_t* mapped_bag_cnt_device = nullptr,
+                                      data_size_t row_offset = 0);
+
+/*!
+ * \brief Draw a query-grouped bagging sample on the device (bagging_by_query=true):
+ *        keeps or drops whole queries via Philox4x32-10 keyed by (query_id, iter, seed)
+ *        and scatters rows into [in-bag | out-of-bag] layout with zero O(num_data) PCIe traffic.
+ */
+data_size_t CUDABaggingByQuerySample(data_size_t num_data,
+                                     data_size_t num_queries,
+                                     const data_size_t* d_query_boundaries,
+                                     double bagging_fraction,
+                                     int iter,
+                                     int seed,
+                                     CUDAVector<data_size_t>* scratch,
+                                     CUDAVector<data_size_t>* block_buffer,
+                                     data_size_t* out_indices,
+                                     data_size_t* pinned_bag_cnt = nullptr,
+                                     data_size_t* mapped_bag_cnt_device = nullptr);
+
+/*!
+ * \brief Draw a Minimal Variance Sampling (MVS) sample on the device and apply
+ *        unbiased 1 / p_i importance reweighting to in-bag gradients and hessians in place.
+ *
+ * Computes regularized per-row weights w_i = sqrt(sum_k (g_{k,i}^2 + lambda * h_{k,i}^2)),
+ * solves the optimal threshold mu* deterministically via a log-spaced 1024-bin device
+ * histogram and scalar bisection with consistent probability floor p_floor = 1e-4 * f,
+ * draws rows with Philox4x32-10 probability p_i = max(p_floor, min(1, w_i / mu*)),
+ * rescales kept rows by 1 / p_i in double precision, and scatters indices into
+ * [in-bag | out-of-bag] layout with zero PCIe gradient traffic.
+ */
+data_size_t CUDAMVSSample(data_size_t num_data,
+                          int num_planes,
+                          double bagging_fraction,
+                          double mvs_reg,
+                          int iter,
+                          int seed,
+                          score_t* cuda_gradients,
+                          score_t* cuda_hessians,
+                          CUDAVector<data_size_t>* scratch,
+                          CUDAVector<data_size_t>* block_buffer,
+                          CUDAVector<double>* mvs_stats,
+                          CUDAVector<uint32_t>* mvs_hist_cnt,
+                          CUDAVector<double>* mvs_hist_sum,
+                          data_size_t* out_indices,
+                          data_size_t* pinned_bag_cnt = nullptr,
+                          data_size_t* mapped_bag_cnt_device = nullptr);
+
+/*!
+ * \brief Draw a Gradient-based One-Side Sampling (GOSS) sample on the device and
+ *        rescale kept small-gradient ("other") rows in place.
+ *
+ * Computes per-row importance a_i = sum_k |g_{k,i} * h_{k,i}|, finds the exact
+ * top_k-th threshold via a 3-pass 11-10-10 bit radix selection on non-negative
+ * IEEE-754 float keys, keeps all rows with key >= threshold_key unscaled (matching
+ * CPU GOSS parity and guaranteeing a non-empty bag), draws strictly-below-threshold
+ * rows with 53-bit Philox4x32-10 probability p_other = min(1, other_k / lt_cnt)
+ * rescaling kept "other" rows by 1 / p_other in double precision, and scatters
+ * indices into [in-bag | out-of-bag] layout with zero PCIe gradient traffic.
+ */
+data_size_t CUDAGOSSSample(data_size_t num_data,
+                           int num_planes,
+                           double top_rate,
+                           double other_rate,
+                           int iter,
+                           int seed,
+                           score_t* cuda_gradients,
+                           score_t* cuda_hessians,
+                           CUDAVector<uint32_t>* goss_keys,
+                           CUDAVector<uint32_t>* goss_hist,
+                           CUDAVector<uint32_t>* goss_meta,
+                           CUDAVector<data_size_t>* scratch,
+                           CUDAVector<data_size_t>* block_buffer,
+                           data_size_t* out_indices,
+                           data_size_t* pinned_bag_cnt = nullptr,
+                           data_size_t* mapped_bag_cnt_device = nullptr);
+
+/*!
+ * \brief Inject calibrated zero-mean Gaussian Langevin noise directly into
+ *        device gradients using Philox4x32-10 + Box-Muller, skipping zero-weight rows.
+ */
+void CUDALangevinAddNoise(data_size_t num_data,
+                          int num_planes,
+                          double noise_std,
+                          int iter,
+                          int seed,
+                          const label_t* cuda_weights,
+                          score_t* cuda_gradients);
 
 }  // namespace Falcata
 

@@ -4,6 +4,10 @@
  */
 #include "cuda_predictor.hpp"
 #include "cuda_predictor_common.cuh"
+#include <Falcata/utils/quadrature_shap.h>
+#include "../../objective/distributional_math.hpp"
+#include "../../objective/multi_quantile_math.hpp"
+#include "../../objective/rmse_with_uncertainty_math.hpp"
 
 #ifdef USE_CUDA
 
@@ -255,6 +259,194 @@ __global__ void ConvertNormalizeLargeKernel(double* out, int64_t num_row, int nu
   }
 }
 
+__global__ void ConvertMeanVarianceKernel(double* out, int64_t num_row, double avg_div) {
+  const int64_t row = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (row >= num_row) {
+    return;
+  }
+  double* p = out + row * 2;
+  double mu = p[0];
+  double log_std = p[1];
+  if (avg_div > 1.0) {
+    mu = __ddiv_rn(mu, avg_div);
+    log_std = __ddiv_rn(log_std, avg_div);
+  }
+  p[0] = mu;
+  p[1] = UncertaintyLogStdToVariance(log_std);
+}
+
+__global__ void ConvertSortQuantilesKernel(double* out, int64_t num_row, int num_output, double avg_div) {
+  const int64_t row = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (row >= num_row) {
+    return;
+  }
+  double* p = out + row * static_cast<int64_t>(num_output);
+  if (avg_div > 1.0) {
+    for (int c = 0; c < num_output; ++c) {
+      p[c] = __ddiv_rn(p[c], avg_div);
+    }
+  }
+  SortQuantilesInPlace(p, num_output);
+}
+
+__global__ void ConvertDistributionalKernel(double* out, int64_t num_row, int num_output, int family_int,
+                                            double avg_div) {
+  const int64_t stride = static_cast<int64_t>(gridDim.x) * static_cast<int64_t>(blockDim.x);
+  const DistFamily family = static_cast<DistFamily>(family_int);
+  for (int64_t row = static_cast<int64_t>(blockIdx.x) * static_cast<int64_t>(blockDim.x) +
+                     static_cast<int64_t>(threadIdx.x);
+       row < num_row; row += stride) {
+    double* p = out + row * static_cast<int64_t>(num_output);
+    double raw[3] = {0.0, 0.0, 0.0};
+    for (int c = 0; c < num_output && c < 3; ++c) {
+      raw[c] = (avg_div > 1.0) ? __ddiv_rn(p[c], avg_div) : p[c];
+    }
+    double conv_out[3] = {0.0, 0.0, 0.0};
+    DistConvertOutput(family, raw, conv_out);
+    for (int c = 0; c < num_output && c < 3; ++c) {
+      p[c] = conv_out[c];
+    }
+  }
+}
+
+__global__ void VirtualEnsemblePrefixSumKernel(double* segments, int64_t cells, int num_members) {
+  const int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (idx >= cells) {
+    return;
+  }
+  double acc = 0.0;
+  for (int m = 0; m < num_members; ++m) {
+    const int64_t pos = static_cast<int64_t>(m) * cells + idx;
+    acc = __dadd_rn(acc, segments[pos]);
+    segments[pos] = acc;
+  }
+}
+
+__global__ void VirtualEnsembleTransposeKernel(const double* __restrict__ in_kmc,
+                                               double* __restrict__ out_rmc,
+                                               int64_t num_row,
+                                               int num_members,
+                                               int num_output) {
+  const int64_t total = num_row * static_cast<int64_t>(num_members) * static_cast<int64_t>(num_output);
+  const int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (idx >= total) {
+    return;
+  }
+  const int c = static_cast<int>(idx % num_output);
+  const int64_t rm = idx / num_output;
+  const int m = static_cast<int>(rm % num_members);
+  const int64_t r = rm / num_members;
+  const int64_t src_pos = (static_cast<int64_t>(m) * num_row + r) * num_output + c;
+  out_rmc[idx] = in_kmc[src_pos];
+}
+
+__device__ __forceinline__ double VEEntropyTerm(double p) {
+  if (p <= 0.0) {
+    return 0.0;
+  }
+  return -p * log(p);
+}
+
+__global__ void VirtualEnsembleUncertaintyKernel(const double* __restrict__ in_kmc,
+                                                 double* __restrict__ out,
+                                                 int64_t num_row,
+                                                 int num_members,
+                                                 int num_output,
+                                                 int kind) {
+  const int64_t r = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (r >= num_row) {
+    return;
+  }
+  const double inv_k = 1.0 / static_cast<double>(num_members);
+  const int64_t member_stride = num_row * static_cast<int64_t>(num_output);
+  const int64_t row_base = r * static_cast<int64_t>(num_output);
+  if (kind == static_cast<int>(Boosting::VirtualUncertaintyKind::kRegression)) {
+    double mean = 0.0;
+    for (int m = 0; m < num_members; ++m) {
+      mean = __dadd_rn(mean, in_kmc[static_cast<int64_t>(m) * member_stride + row_base]);
+    }
+    mean = __dmul_rn(mean, inv_k);
+    double var = 0.0;
+    for (int m = 0; m < num_members; ++m) {
+      const double d = __dsub_rn(in_kmc[static_cast<int64_t>(m) * member_stride + row_base], mean);
+      var = __dadd_rn(var, __dmul_rn(d, d));
+    }
+    out[r * 2] = mean;
+    out[r * 2 + 1] = __dmul_rn(var, inv_k);
+  } else if (kind == static_cast<int>(Boosting::VirtualUncertaintyKind::kMeanVariance)) {
+    double mean_mu = 0.0;
+    double mean_data_var = 0.0;
+    for (int m = 0; m < num_members; ++m) {
+      const int64_t pos = static_cast<int64_t>(m) * member_stride + row_base;
+      mean_mu = __dadd_rn(mean_mu, in_kmc[pos]);
+      mean_data_var = __dadd_rn(mean_data_var, in_kmc[pos + 1]);
+    }
+    mean_mu = __dmul_rn(mean_mu, inv_k);
+    mean_data_var = __dmul_rn(mean_data_var, inv_k);
+    double know_var = 0.0;
+    for (int m = 0; m < num_members; ++m) {
+      const double d = __dsub_rn(in_kmc[static_cast<int64_t>(m) * member_stride + row_base], mean_mu);
+      know_var = __dadd_rn(know_var, __dmul_rn(d, d));
+    }
+    out[r * 3] = mean_mu;
+    out[r * 3 + 1] = __dmul_rn(know_var, inv_k);
+    out[r * 3 + 2] = mean_data_var;
+  } else if (kind == static_cast<int>(Boosting::VirtualUncertaintyKind::kBinary)) {
+    double mean_p = 0.0;
+    double data_ent = 0.0;
+    for (int m = 0; m < num_members; ++m) {
+      const double p = in_kmc[static_cast<int64_t>(m) * member_stride + row_base];
+      mean_p = __dadd_rn(mean_p, p);
+      data_ent = __dadd_rn(data_ent, __dadd_rn(VEEntropyTerm(p), VEEntropyTerm(__dsub_rn(1.0, p))));
+    }
+    mean_p = __dmul_rn(mean_p, inv_k);
+    data_ent = __dmul_rn(data_ent, inv_k);
+    const double total_ent = __dadd_rn(VEEntropyTerm(mean_p), VEEntropyTerm(__dsub_rn(1.0, mean_p)));
+    const double know_mi = __dsub_rn(total_ent, data_ent);
+    out[r * 3] = mean_p;
+    out[r * 3 + 1] = know_mi > 0.0 ? know_mi : 0.0;
+    out[r * 3 + 2] = data_ent;
+  } else if (kind == static_cast<int>(Boosting::VirtualUncertaintyKind::kMulticlass)) {
+    double data_ent = 0.0;
+    for (int m = 0; m < num_members; ++m) {
+      const int64_t pos = static_cast<int64_t>(m) * member_stride + row_base;
+      for (int c = 0; c < num_output; ++c) {
+        data_ent = __dadd_rn(data_ent, VEEntropyTerm(in_kmc[pos + c]));
+      }
+    }
+    data_ent = __dmul_rn(data_ent, inv_k);
+    double total_ent = 0.0;
+    for (int c = 0; c < num_output; ++c) {
+      double mean_pc = 0.0;
+      for (int m = 0; m < num_members; ++m) {
+        mean_pc = __dadd_rn(mean_pc, in_kmc[static_cast<int64_t>(m) * member_stride + row_base + c]);
+      }
+      mean_pc = __dmul_rn(mean_pc, inv_k);
+      total_ent = __dadd_rn(total_ent, VEEntropyTerm(mean_pc));
+    }
+    const double know_mi = __dsub_rn(total_ent, data_ent);
+    out[r * 3] = total_ent;
+    out[r * 3 + 1] = know_mi > 0.0 ? know_mi : 0.0;
+    out[r * 3 + 2] = data_ent;
+  } else {
+    double* dst = out + r * static_cast<int64_t>(2 * num_output);
+    for (int c = 0; c < num_output; ++c) {
+      double mean = 0.0;
+      for (int m = 0; m < num_members; ++m) {
+        mean = __dadd_rn(mean, in_kmc[static_cast<int64_t>(m) * member_stride + row_base + c]);
+      }
+      mean = __dmul_rn(mean, inv_k);
+      double var = 0.0;
+      for (int m = 0; m < num_members; ++m) {
+        const double d = __dsub_rn(in_kmc[static_cast<int64_t>(m) * member_stride + row_base + c], mean);
+        var = __dadd_rn(var, __dmul_rn(d, d));
+      }
+      dst[2 * c] = mean;
+      dst[2 * c + 1] = __dmul_rn(var, inv_k);
+    }
+  }
+}
+
 }  // namespace
 
 void LaunchPairwiseCombineKernel(const double* partials, int64_t cells, int num_spans,
@@ -324,6 +516,19 @@ void LaunchConvertOutputKernel(double* out, int64_t num_row, int num_output,
           out, num_row, num_output, avg_div);
     }
     CUDASUCCESS_OR_FATAL(cudaGetLastError());
+  } else if (conv.kind == Boosting::OutputConversion::kMeanVariance) {
+    ConvertMeanVarianceKernel<<<Blocks(num_row, kRowBlockSize), kRowBlockSize, 0, stream>>>(
+        out, num_row, avg_div);
+    CUDASUCCESS_OR_FATAL(cudaGetLastError());
+  } else if (conv.kind == Boosting::OutputConversion::kSortQuantiles) {
+    ConvertSortQuantilesKernel<<<Blocks(num_row, kRowBlockSize), kRowBlockSize, 0, stream>>>(
+        out, num_row, num_output, avg_div);
+    CUDASUCCESS_OR_FATAL(cudaGetLastError());
+  } else if (conv.kind == Boosting::OutputConversion::kDistributional) {
+    const unsigned int blocks = std::min(Blocks(num_row, kRowBlockSize), 65535u);
+    ConvertDistributionalKernel<<<blocks, kRowBlockSize, 0, stream>>>(
+        out, num_row, num_output, static_cast<int>(conv.param + 0.5), avg_div);
+    CUDASUCCESS_OR_FATAL(cudaGetLastError());
   } else {
     ScalarOutputConversion scalar;
     scalar.kind = static_cast<int>(conv.kind);
@@ -331,6 +536,41 @@ void LaunchConvertOutputKernel(double* out, int64_t num_row, int num_output,
     scalar.avg_div = avg_div;
     LaunchScalarConvertKernel(out, num_row * num_output, scalar, stream);
   }
+}
+
+void LaunchVirtualEnsemblePrefixSumKernel(double* segments, int64_t num_row, int num_members,
+                                          int num_output, cudaStream_t stream) {
+  const int64_t cells = num_row * static_cast<int64_t>(num_output);
+  if (cells <= 0 || num_members <= 1) {
+    return;
+  }
+  VirtualEnsemblePrefixSumKernel<<<Blocks(cells, kRowBlockSize), kRowBlockSize, 0, stream>>>(
+      segments, cells, num_members);
+  CUDASUCCESS_OR_FATAL(cudaGetLastError());
+}
+
+void LaunchVirtualEnsembleTransposeKernel(const double* members_kmc, double* out_rmc,
+                                          int64_t num_row, int num_members, int num_output,
+                                          cudaStream_t stream) {
+  const int64_t total = num_row * static_cast<int64_t>(num_members) * static_cast<int64_t>(num_output);
+  if (total <= 0) {
+    return;
+  }
+  VirtualEnsembleTransposeKernel<<<Blocks(total, kRowBlockSize), kRowBlockSize, 0, stream>>>(
+      members_kmc, out_rmc, num_row, num_members, num_output);
+  CUDASUCCESS_OR_FATAL(cudaGetLastError());
+}
+
+void LaunchVirtualEnsembleUncertaintyKernel(const double* members_kmc, double* out,
+                                            int64_t num_row, int num_members, int num_output,
+                                            Boosting::VirtualUncertaintyKind kind,
+                                            cudaStream_t stream) {
+  if (num_row <= 0 || num_members <= 0) {
+    return;
+  }
+  VirtualEnsembleUncertaintyKernel<<<Blocks(num_row, kRowBlockSize), kRowBlockSize, 0, stream>>>(
+      members_kmc, out, num_row, num_members, num_output, static_cast<int>(kind));
+  CUDASUCCESS_OR_FATAL(cudaGetLastError());
 }
 
 size_t TileWsSharedBytes(const PredictPlan& plan, int num_col, size_t input_elem, int num_tree_per_iteration) {
@@ -371,24 +611,26 @@ size_t LeafSharedBytes(const LeafPlan& plan, size_t input_elem) {
 }
 
 size_t ContribScratchWarpBytes(int max_depth) {
-  const int64_t path_len = static_cast<int64_t>(max_depth + 1) * (max_depth + 2) / 2;
-  const int64_t stack_len = static_cast<int64_t>(max_depth) + 1;
-  return static_cast<size_t>(32) * (20 * static_cast<size_t>(path_len) + 28 * static_cast<size_t>(stack_len));
+  const int subwarp = QuadSHAP::SelectQuadOrder(max_depth);
+  const size_t stack_len = static_cast<size_t>(std::max(0, max_depth)) + 2u;
+  // Per-row scratch: stack_len * (56B scalar frame + 24B * subwarp lane vectors), rounded to 16B.
+  const size_t per_row = AlignUp16(stack_len * (56u + 24u * static_cast<size_t>(subwarp)));
+  return static_cast<size_t>(32) * per_row;
 }
 
 template <typename TIn, typename TThr>
 void LaunchPredictVectorKernel(const DeviceForestView<TThr>& forest, const DeviceRows<TIn>& rows, int tree_begin,
-                               int num_tree, int num_output, int sms, size_t max_shared, double* out,
-                               cudaStream_t stream) {
+                               int num_tree, int num_output, int sms, size_t max_shared,
+                               const EarlyStopConfig& early_stop, double* out, cudaStream_t stream) {
   if (rows.num_row == 0) {
     return;
   }
   if (forest.has_categorical) {
     cuda_predictor_detail::LaunchPredictVectorByCat<TIn, TThr, true>(
-        forest, rows, tree_begin, num_tree, num_output, sms, max_shared, out, stream);
+        forest, rows, tree_begin, num_tree, num_output, sms, max_shared, early_stop, out, stream);
   } else {
     cuda_predictor_detail::LaunchPredictVectorByCat<TIn, TThr, false>(
-        forest, rows, tree_begin, num_tree, num_output, sms, max_shared, out, stream);
+        forest, rows, tree_begin, num_tree, num_output, sms, max_shared, early_stop, out, stream);
   }
   CUDASUCCESS_OR_FATAL(cudaGetLastError());
 }
@@ -415,10 +657,30 @@ void LaunchPredictPairwiseKernel(const DeviceForestView<TThr>& forest, const Dev
   CUDASUCCESS_OR_FATAL(cudaGetLastError());
 }
 
+template <typename TIn, typename TThr>
+void LaunchPredictEarlyStopKernel(const DeviceForestView<TThr>& forest, const DeviceRows<TIn>& rows, int tree_begin,
+                                  int num_iteration, int num_tree_per_iteration, const EarlyStopPlan& plan,
+                                  const EarlyStopConfig& early_stop, const ScalarOutputConversion& conv, double* out,
+                                  cudaStream_t stream) {
+  if (rows.num_row == 0) {
+    return;
+  }
+  if (forest.has_categorical) {
+    cuda_predictor_detail::LaunchPredictEarlyStopByCat<TIn, TThr, true>(
+        forest, rows, tree_begin, num_iteration, num_tree_per_iteration, plan, early_stop, conv, out, stream);
+  } else {
+    cuda_predictor_detail::LaunchPredictEarlyStopByCat<TIn, TThr, false>(
+        forest, rows, tree_begin, num_iteration, num_tree_per_iteration, plan, early_stop, conv, out, stream);
+  }
+  CUDASUCCESS_OR_FATAL(cudaGetLastError());
+}
+
 template void LaunchPredictVectorKernel<float, float>(const DeviceForestView<float>&, const DeviceRows<float>&, int,
-                                                      int, int, int, size_t, double*, cudaStream_t);
+                                                      int, int, int, size_t, const EarlyStopConfig&, double*,
+                                                      cudaStream_t);
 template void LaunchPredictVectorKernel<double, double>(const DeviceForestView<double>&, const DeviceRows<double>&, int,
-                                                        int, int, int, size_t, double*, cudaStream_t);
+                                                        int, int, int, size_t, const EarlyStopConfig&, double*,
+                                                        cudaStream_t);
 template void LaunchPredictPairwiseKernel<float, float>(const DeviceForestView<float>&, const DeviceRows<float>&, int,
                                                         int, int, const PairwisePlan&, const ScalarOutputConversion&,
                                                         double*, double*, cudaStream_t);
@@ -426,6 +688,12 @@ template void LaunchPredictPairwiseKernel<double, double>(const DeviceForestView
                                                           int, int, int, const PairwisePlan&,
                                                           const ScalarOutputConversion&, double*, double*,
                                                           cudaStream_t);
+template void LaunchPredictEarlyStopKernel<float, float>(const DeviceForestView<float>&, const DeviceRows<float>&, int,
+                                                         int, int, const EarlyStopPlan&, const EarlyStopConfig&,
+                                                         const ScalarOutputConversion&, double*, cudaStream_t);
+template void LaunchPredictEarlyStopKernel<double, double>(const DeviceForestView<double>&, const DeviceRows<double>&,
+                                                           int, int, int, const EarlyStopPlan&, const EarlyStopConfig&,
+                                                           const ScalarOutputConversion&, double*, cudaStream_t);
 
 }  // namespace Falcata
 

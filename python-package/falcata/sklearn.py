@@ -29,6 +29,7 @@ from .basic import (
     _FALCATA_PredictReturnType,
     _FALCATA_WeightType,
     _log_warning,
+    _validate_params_if_strict,
 )
 from .callback import _EvalResultDict, record_evaluation
 from .compat import (
@@ -83,6 +84,7 @@ def _predict_skip_aliases() -> "frozenset[str]":
             "num_iteration",
             "pred_leaf",
             "pred_contrib",
+            "pred_interactions",
         )
     )
 
@@ -502,15 +504,18 @@ _lgbmmodel_doc_predict = """
     pred_leaf : bool, optional (default=False)
         Whether to predict leaf index.
     pred_contrib : bool, optional (default=False)
-        Whether to predict feature contributions.
+        Whether to predict feature contributions using exact Gauss-Legendre Quadrature-TreeSHAP.
 
         .. note::
 
-            If you want to get more explanations for your model's predictions using SHAP values,
-            like SHAP interaction values,
-            you can install the shap package (https://github.com/slundberg/shap).
-            Note that unlike the shap package, with ``pred_contrib`` we return a matrix with an extra
+            Unlike the shap package, with ``pred_contrib`` we return a matrix with an extra
             column, where the last column is the expected value.
+            Pass ``pred_interactions=True`` for native CPU and CUDA exact pairwise SHAP interaction values.
+
+    pred_interactions : bool, optional (default=False)
+        Whether to predict exact pairwise SHAP interaction values (shape ``(n_samples, n_features + 1, n_features + 1)``
+        or ``(n_samples, n_classes, n_features + 1, n_features + 1)`` for multiclass). Supported on both CPU and
+        ``device="cuda"``. Cannot be combined with ``pred_leaf`` or ``pred_contrib``.
 
     validate_features : bool, optional (default=False)
         If True, ensure that the features used to predict match the ones used to train.
@@ -614,6 +619,8 @@ class FalcataModel(_FalcataModelBase):
         random_state: Optional[Union[int, np.random.RandomState, np.random.Generator]] = None,
         n_jobs: Optional[int] = None,
         importance_type: str = "split",
+        compression: Optional[str] = None,
+        compression_kwargs: Optional[Dict[str, Any]] = None,
         **kwargs: Any,
     ):
         r"""Construct a gradient boosting model.
@@ -756,7 +763,11 @@ class FalcataModel(_FalcataModelBase):
         self.random_state = random_state
         self.n_jobs = n_jobs
         self.importance_type = importance_type
+        self.compression = compression
+        self.compression_kwargs = compression_kwargs
         self._Booster: Optional[Booster] = None
+        self._compressed_model: Optional[Any] = None
+        self._compression_spec: Optional[Tuple[str, Dict[str, Any]]] = None
         self._evals_result: _EvalResultDict = {}
         self._best_score: _FALCATA_BoosterBestScoreType = {}
         self._best_iteration: int = -1
@@ -968,6 +979,8 @@ class FalcataModel(_FalcataModelBase):
         params.pop("importance_type", None)
         params.pop("n_estimators", None)
         params.pop("class_weight", None)
+        params.pop("compression", None)
+        params.pop("compression_kwargs", None)
 
         if isinstance(params["random_state"], np.random.RandomState):
             params["random_state"] = params["random_state"].randint(np.iinfo(np.int32).max)
@@ -1070,6 +1083,9 @@ class FalcataModel(_FalcataModelBase):
         params["metric"] = [params["metric"]] if isinstance(params["metric"], (str, type(None))) else params["metric"]
         params["metric"] = [e for e in eval_metrics_builtin if e not in params["metric"]] + params["metric"]
         params["metric"] = [metric for metric in params["metric"] if metric is not None]
+
+        # Validate parameter keys after sklearn wrapper options are consumed and before Dataset/GPU work.
+        _validate_params_if_strict(params)
 
         if isinstance(X, pd_DataFrame):
             _X, _y = X, y
@@ -1216,7 +1232,71 @@ class FalcataModel(_FalcataModelBase):
         # free dataset
         self._Booster.free_dataset()
         del train_set, valid_sets
+        self._compressed_model = None
+        self._compression_spec = None
+        if self.compression is not None:
+            from .compressor import compress as _compress  # noqa: PLC0415
+
+            comp_kw = dict(self.compression_kwargs or {})
+            canon = self.compression.strip().lower().replace("_", "-")
+            if canon in ("dynamic", "auto") and "X_sample" not in comp_kw:
+                import scipy.sparse  # noqa: PLC0415
+
+                if scipy.sparse.issparse(X):
+                    x_any: Any = X
+                    x_sparse = x_any.tocsr()
+                    comp_kw["X_sample"] = x_sparse[: min(x_sparse.shape[0], 4096)].toarray()
+                elif not _is_arrow_dataframe(X):
+                    comp_kw["X_sample"] = X
+            self._compressed_model = _compress(
+                self._Booster,
+                method=self.compression,
+                **comp_kw,
+            )
+            saved_kw = {k: v for k, v in comp_kw.items() if k != "X_sample"}
+            self._compression_spec = (self.compression, saved_kw)
         return self
+
+    def compress(self, method: str, **kwargs: Any) -> Any:
+        """Losslessly compress the fitted Booster of this estimator."""
+        if not self.__sklearn_is_fitted__():
+            raise FalcataNotFittedError("Estimator not fitted, call fit before compressing the model.")
+        from .compressor import compress as _compress  # noqa: PLC0415
+
+        self._compressed_model = _compress(self.booster_, method=method, **kwargs)
+        saved_kw = {k: v for k, v in kwargs.items() if k != "X_sample"}
+        self._compression_spec = (method, saved_kw)
+        return self._compressed_model
+
+    def __getstate__(self) -> Dict[str, Any]:
+        state = self.__dict__.copy()
+        cm = state.get("_compressed_model")
+        if cm is not None:
+            from .compressor.add import AddModel  # noqa: PLC0415
+            from .compressor.auto import AutoCompressedModel  # noqa: PLC0415
+            from .compressor.born_again import BornAgainModel  # noqa: PLC0415
+            from .compressor.lossless_encoding import LosslessEncodedModel  # noqa: PLC0415
+
+            natively_picklable = (
+                isinstance(cm, (AutoCompressedModel, AddModel, LosslessEncodedModel, BornAgainModel))
+                and getattr(cm, "_pre_transform", None) is None
+            )
+            if not natively_picklable:
+                state["_compressed_model"] = None
+        return state
+
+    def __setstate__(self, state: Dict[str, Any]) -> None:
+        self.__dict__.update(state)
+        if self._compressed_model is None and self._Booster is not None:
+            from .compressor import compress as _compress  # noqa: PLC0415
+
+            spec = getattr(self, "_compression_spec", None)
+            if spec is not None:
+                method, comp_kw = spec
+                self._compressed_model = _compress(self._Booster, method=method, **dict(comp_kw))
+            elif self.compression is not None:
+                comp_kw = {k: v for k, v in (self.compression_kwargs or {}).items() if k != "X_sample"}
+                self._compressed_model = _compress(self._Booster, method=self.compression, **comp_kw)
 
     fit.__doc__ = (
         _lgbmmodel_doc_fit.format(
@@ -1280,6 +1360,8 @@ class FalcataModel(_FalcataModelBase):
         pred_leaf: bool = False,
         pred_contrib: bool = False,
         validate_features: bool = False,
+        *,
+        pred_interactions: bool = False,
         **kwargs: Any,
     ) -> _FALCATA_PredictReturnType:
         """Docstring is set after definition, using a template."""
@@ -1341,6 +1423,27 @@ class FalcataModel(_FalcataModelBase):
         predict_params = _choose_param_value("num_threads", predict_params, self.n_jobs)
         predict_params["num_threads"] = self._process_n_jobs(predict_params["num_threads"])
 
+        if (
+            self._compressed_model is not None
+            and not pred_leaf
+            and not pred_contrib
+            and not pred_interactions
+            and not validate_features
+            and start_iteration == 0
+            and num_iteration is None
+            and not _is_arrow_dataframe(X)
+        ):
+            import scipy.sparse  # noqa: PLC0415
+
+            has_early_stop = any(bool(predict_params.get(a)) for a in _ConfigAliases.get("pred_early_stop"))
+            if not scipy.sparse.issparse(X) and not has_early_stop:
+                comp_pred_kw: Dict[str, Any] = {"raw_score": raw_score}
+                n_thr = predict_params.get("num_threads", 0)
+                if isinstance(n_thr, int) and n_thr > 0:
+                    comp_pred_kw["num_threads"] = n_thr
+                if "device" in kwargs:
+                    comp_pred_kw["device"] = kwargs["device"]
+                return self._compressed_model.predict(X, **comp_pred_kw)
         return self._Booster.predict(  # type: ignore[union-attr]
             X,
             raw_score=raw_score,
@@ -1348,6 +1451,7 @@ class FalcataModel(_FalcataModelBase):
             num_iteration=num_iteration,
             pred_leaf=pred_leaf,
             pred_contrib=pred_contrib,
+            pred_interactions=pred_interactions,
             validate_features=validate_features,
             **predict_params,
         )
@@ -1361,19 +1465,77 @@ class FalcataModel(_FalcataModelBase):
         X_SHAP_values_shape="array-like of shape = [n_samples, n_features + 1] or shape = [n_samples, (n_features + 1) * n_classes] or list with n_classes length of such objects",
     )
 
+    def predict_virtual_ensemble(
+        self,
+        X: _FALCATA_ScikitMatrixLike,
+        virtual_ensembles_count: int = 10,
+        predict_type: str = "total_uncertainty",
+        start_iteration: int = 0,
+        num_iteration: Optional[int] = None,
+        raw_score: bool = False,
+        validate_features: bool = False,
+        device: Optional[str] = None,
+        deterministic: Optional[bool] = None,
+        **kwargs: Any,
+    ) -> np.ndarray:
+        """Predict virtual ensemble members or epistemic/aleatoric uncertainty in a single pass.
+
+        Delegates to :meth:`falcata.Booster.predict_virtual_ensemble`.
+        """
+        if not self.__sklearn_is_fitted__():
+            raise FalcataNotFittedError("Estimator not fitted, call fit before exploiting the model.")
+        predict_params = self._get_base_predict_params()
+        if kwargs:
+            for alias in _ConfigAliases.get_by_alias(*kwargs.keys()):
+                predict_params.pop(alias, None)
+            predict_params.update(kwargs)
+        # Prevent keyword collisions with explicit arguments of Booster.predict_virtual_ensemble.
+        for alias in _ConfigAliases.get("device_type", "deterministic"):
+            predict_params.pop(alias, None)
+        predict_params.pop("device", None)
+        predict_params.pop("deterministic", None)
+        predict_params = _choose_param_value("num_threads", predict_params, self.n_jobs)
+        predict_params["num_threads"] = self._process_n_jobs(predict_params["num_threads"])
+        return self._Booster.predict_virtual_ensemble(  # type: ignore[union-attr]
+            X,
+            virtual_ensembles_count=virtual_ensembles_count,
+            predict_type=predict_type,
+            start_iteration=start_iteration,
+            num_iteration=num_iteration,
+            raw_score=raw_score,
+            validate_features=validate_features,
+            device=device,
+            deterministic=deterministic,
+            **predict_params,
+        )
+
     @property
     def n_features_(self) -> int:
         """:obj:`int`: The number of features of fitted model."""
         if not self.__sklearn_is_fitted__():
             raise FalcataNotFittedError("No n_features found. Need to call fit beforehand.")
-        return self._n_features
+        ctr_info = self._Booster.cat_ctr_pool_info() if self._Booster is not None else None
+        if ctr_info is not None:
+            return ctr_info[0]
+        fp_info = self._Booster.feature_pool_info() if self._Booster is not None else None
+        if fp_info is not None:
+            return fp_info[0]
+        pool_info = self._Booster.oblique_pool_info() if self._Booster is not None else None
+        return pool_info[0] if pool_info is not None else self._n_features
 
     @property
     def n_features_in_(self) -> int:
         """:obj:`int`: The number of features of fitted model."""
         if not self.__sklearn_is_fitted__():
             raise FalcataNotFittedError("No n_features_in found. Need to call fit beforehand.")
-        return self._n_features_in
+        ctr_info = self._Booster.cat_ctr_pool_info() if self._Booster is not None else None
+        if ctr_info is not None:
+            return ctr_info[0]
+        fp_info = self._Booster.feature_pool_info() if self._Booster is not None else None
+        if fp_info is not None:
+            return fp_info[0]
+        pool_info = self._Booster.oblique_pool_info() if self._Booster is not None else None
+        return pool_info[0] if pool_info is not None else self._n_features_in
 
     @n_features_in_.setter
     def n_features_in_(self, value: int) -> None:
@@ -1541,6 +1703,8 @@ class FalcataRegressor(_FalcataRegressorBase, FalcataModel):
         random_state: Optional[Union[int, np.random.RandomState, np.random.Generator]] = None,
         n_jobs: Optional[int] = None,
         importance_type: str = "split",
+        compression: Optional[str] = None,
+        compression_kwargs: Optional[Dict[str, Any]] = None,
         **kwargs: Any,
     ) -> None:
         super().__init__(
@@ -1563,6 +1727,8 @@ class FalcataRegressor(_FalcataRegressorBase, FalcataModel):
             random_state=random_state,
             n_jobs=n_jobs,
             importance_type=importance_type,
+            compression=compression,
+            compression_kwargs=compression_kwargs,
             **kwargs,
         )
 
@@ -1656,6 +1822,8 @@ class FalcataClassifier(_FalcataClassifierBase, FalcataModel):
         random_state: Optional[Union[int, np.random.RandomState, np.random.Generator]] = None,
         n_jobs: Optional[int] = None,
         importance_type: str = "split",
+        compression: Optional[str] = None,
+        compression_kwargs: Optional[Dict[str, Any]] = None,
         **kwargs: Any,
     ) -> None:
         super().__init__(
@@ -1678,6 +1846,8 @@ class FalcataClassifier(_FalcataClassifierBase, FalcataModel):
             random_state=random_state,
             n_jobs=n_jobs,
             importance_type=importance_type,
+            compression=compression,
+            compression_kwargs=compression_kwargs,
             **kwargs,
         )
 
@@ -1819,6 +1989,8 @@ class FalcataClassifier(_FalcataClassifierBase, FalcataModel):
         pred_leaf: bool = False,
         pred_contrib: bool = False,
         validate_features: bool = False,
+        *,
+        pred_interactions: bool = False,
         **kwargs: Any,
     ) -> _FALCATA_PredictReturnType:
         """Docstring is inherited from the FalcataModel."""
@@ -1829,10 +2001,11 @@ class FalcataClassifier(_FalcataClassifierBase, FalcataModel):
             num_iteration=num_iteration,
             pred_leaf=pred_leaf,
             pred_contrib=pred_contrib,
+            pred_interactions=pred_interactions,
             validate_features=validate_features,
             **kwargs,
         )
-        if callable(self._objective) or raw_score or pred_leaf or pred_contrib:
+        if callable(self._objective) or raw_score or pred_leaf or pred_contrib or pred_interactions:
             return result
         else:
             if hasattr(result, "__cuda_array_interface__"):
@@ -1856,6 +2029,8 @@ class FalcataClassifier(_FalcataClassifierBase, FalcataModel):
         pred_leaf: bool = False,
         pred_contrib: bool = False,
         validate_features: bool = False,
+        *,
+        pred_interactions: bool = False,
         **kwargs: Any,
     ) -> _FALCATA_PredictReturnType:
         """Docstring is set after definition, using a template."""
@@ -1866,17 +2041,18 @@ class FalcataClassifier(_FalcataClassifierBase, FalcataModel):
             num_iteration=num_iteration,
             pred_leaf=pred_leaf,
             pred_contrib=pred_contrib,
+            pred_interactions=pred_interactions,
             validate_features=validate_features,
             **kwargs,
         )
-        if callable(self._objective) and not (raw_score or pred_leaf or pred_contrib):
+        if callable(self._objective) and not (raw_score or pred_leaf or pred_contrib or pred_interactions):
             _log_warning(
                 "Cannot compute class probabilities or labels "
                 "due to the usage of customized objective function.\n"
                 "Returning raw scores instead."
             )
             return result
-        elif self.__is_multiclass or raw_score or pred_leaf or pred_contrib:  # type: ignore [operator]
+        elif self.__is_multiclass or raw_score or pred_leaf or pred_contrib or pred_interactions:  # type: ignore [operator]
             return result
         elif hasattr(result, "__cuda_array_interface__"):
             dev_result: Any = result
@@ -2004,6 +2180,8 @@ class FalcataRanker(FalcataModel):
         random_state: Optional[Union[int, np.random.RandomState, np.random.Generator]] = None,
         n_jobs: Optional[int] = None,
         importance_type: str = "split",
+        compression: Optional[str] = None,
+        compression_kwargs: Optional[Dict[str, Any]] = None,
         **kwargs: Any,
     ) -> None:
         super().__init__(
@@ -2026,6 +2204,8 @@ class FalcataRanker(FalcataModel):
             random_state=random_state,
             n_jobs=n_jobs,
             importance_type=importance_type,
+            compression=compression,
+            compression_kwargs=compression_kwargs,
             **kwargs,
         )
 

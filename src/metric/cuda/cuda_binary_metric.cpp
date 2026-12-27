@@ -36,6 +36,8 @@ std::vector<double> CUDABinaryMetricInterface<HOST_METRIC, CUDA_METRIC>::Eval(co
 
 CUDABinaryLoglossMetric::CUDABinaryLoglossMetric(const Config& config):CUDABinaryMetricInterface<BinaryLoglossMetric, CUDABinaryLoglossMetric>(config) {}
 
+CUDABinaryFocalMetric::CUDABinaryFocalMetric(const Config& config):CUDABinaryMetricInterface<BinaryFocalMetric, CUDABinaryFocalMetric>(config) {}
+
 CUDABinaryErrorMetric::CUDABinaryErrorMetric(const Config& config):CUDABinaryMetricInterface<BinaryErrorMetric, CUDABinaryErrorMetric>(config) {}
 
 }  // namespace Falcata

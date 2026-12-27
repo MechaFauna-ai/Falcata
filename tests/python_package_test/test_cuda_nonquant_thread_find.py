@@ -269,8 +269,8 @@ def test_nonquant_thread_missing_modes_and_shapes_bit_identical_cuda(zero_as_mis
     ],
 )
 def test_nonquant_thread_per_leaf_smcount1_vs_cpu_bit_identical_cuda(reg_params, num_cat, check_cpu):
-    """Force FindBestSplitsForLeafThreadKernel (via FALCATA_DEBUG=smcount=1) and verify both
-    the per-leaf thread kernel and block-kernel SplitGainBoundsF32 pruning match CPU bit-for-bit."""
+    """Verify non-quantized L1/path_smooth/max_delta_step thread and block finders (under
+    FALCATA_DEBUG=smcount=1) match CPU bit-for-bit across SplitGainBoundsF32 pruning."""
     code = (
         "import hashlib, json, sys, numpy as np, falcata as flc\n"
         "cfg = json.loads(sys.argv[1])\n"

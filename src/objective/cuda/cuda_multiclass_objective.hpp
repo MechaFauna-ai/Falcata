@@ -16,6 +16,7 @@
 
 #include "cuda_binary_objective.hpp"
 
+#include "../multi_label_objective.hpp"
 #include "../multiclass_objective.hpp"
 
 #define GET_GRADIENTS_BLOCK_SIZE_MULTICLASS (1024)
@@ -64,8 +65,16 @@ class CUDAMulticlassOVA: public CUDAObjectiveInterface<MulticlassOVA> {
     return cuda_binary_loss_[class_id]->BoostFromScore(0);
   }
 
+  double BoostFromScoreWithRowMult(int class_id, const uint8_t* row_mult) const override {
+    return cuda_binary_loss_[class_id]->BoostFromScoreWithRowMult(0, row_mult);
+  }
+
   bool ClassNeedTrain(int class_id) const override {
     return cuda_binary_loss_[class_id]->ClassNeedTrain(0);
+  }
+
+  bool ClassNeedTrainWithRowMult(int class_id, const uint8_t* row_mult) const override {
+    return cuda_binary_loss_[class_id]->ClassNeedTrainWithRowMult(0, row_mult);
   }
 
   ~CUDAMulticlassOVA();
@@ -90,6 +99,35 @@ class CUDAMulticlassOVA: public CUDAObjectiveInterface<MulticlassOVA> {
   void LaunchGetGradientsKernel(const double* /*scores*/, score_t* /*gradients*/, score_t* /*hessians*/) const {}
 
   std::vector<std::unique_ptr<CUDABinaryLogloss>> cuda_binary_loss_;
+};
+
+
+class CUDAMultiLabelBinaryLogloss : public CUDAObjectiveInterface<MultiLabelBinaryLogloss> {
+ public:
+  explicit CUDAMultiLabelBinaryLogloss(const Config& config);
+
+  explicit CUDAMultiLabelBinaryLogloss(const std::vector<std::string>& strs);
+
+  ~CUDAMultiLabelBinaryLogloss() override;
+
+  bool SupportsSingleTargetCUDAGradient() const override { return true; }
+
+  void LaunchSingleTargetCUDAGradient(
+      int target_id, const double* target_score,
+      score_t* target_grad, score_t* target_hess,
+      bool write_hess, void* cuda_stream) const override;
+
+  CUDAOutputTransform GetCUDAOutputTransform(double* param) const override {
+    if (param != nullptr) {
+      *param = sigmoid_;
+    }
+    return CUDAOutputTransform::kSigmoid;
+  }
+
+ private:
+  void LaunchGetGradientsKernel(const double* scores, score_t* gradients, score_t* hessians) const override;
+
+  const double* LaunchConvertOutputCUDAKernel(const data_size_t num_data, const double* input, double* output) const override;
 };
 
 

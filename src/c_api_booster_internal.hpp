@@ -104,7 +104,13 @@ class Booster {
 
   void ResetConfig(const char* parameters);
 
+  void SetRowMult(const uint8_t* row_mult, int32_t num_data);
+
+  void SetFeatureViews(const std::vector<const Dataset*>& views);
+
   void AddValidData(const Dataset* valid_data);
+
+  std::vector<double> GetEvalAt(int data_idx);
 
   bool TrainOneIter();
 
@@ -200,6 +206,32 @@ class Booster {
                        const void* data, int data_type, int32_t nrow, int32_t ncol, int is_row_major,
                        const Config& config, double* out_result, int64_t* out_len) const;
 
+  int32_t VirtualEnsembleOutputWidth(int virtual_ensembles_count, int predict_type,
+                                     int start_iteration, int num_iteration, bool raw_score) const;
+
+  void PredictVirtualEnsembleMat(const void* data, int data_type, int32_t nrow, int32_t ncol,
+                                 int is_row_major, int virtual_ensembles_count, int predict_type,
+                                 int start_iteration, int num_iteration, bool raw_score,
+                                 bool use_cuda, bool deterministic, const Config& config,
+                                 int64_t out_capacity, int64_t* out_len, int32_t* out_width,
+                                 double* out_result) const;
+
+  void PredictPGBMMat(const void* data, int data_type, int32_t nrow, int32_t ncol,
+                      int is_row_major, int start_iteration, int num_iteration,
+                      const double* tree_correlation, const double* init_var, bool raw_score,
+                      bool use_cuda, const Config& config,
+                      int64_t out_capacity, int64_t* out_len, double* out_result) const;
+
+  void CalibratePGBM(const void* data, int data_type, int32_t nrow, int32_t ncol,
+                     int is_row_major, const double* label, const double* weight,
+                     int start_iteration, int num_iteration, const double* init_var,
+                     bool raw_score, bool use_cuda, bool update_booster, const Config& config,
+                     double* out_tree_correlation, double* out_best_nll);
+
+  void DistributionalIntervals(const double* params, int64_t nrow, int32_t ncol,
+                               double alpha, const char* family_override,
+                               double* out_point, double* out_lower, double* out_upper) const;
+
   void PredictDenseRows(int start_iteration, int num_iteration, int predict_type,
                         const void** data, int data_type, int32_t nrow, int32_t ncol,
                         const Config& config, double* out_result, int64_t* out_len) const;
@@ -283,6 +315,17 @@ class Booster {
                                 bool with_diagnostics, bool f32_leaves,
                                 int compress_level) const;
 
+  std::string ExportTreeliteJson(int start_iteration, int num_iteration,
+                                 bool expand_pools, bool raw_score) const;
+
+  std::vector<char> ExportOnnx(int start_iteration, int num_iteration,
+                               const std::string& model_name,
+                               bool raw_score) const;
+
+  std::string ExportPmml(int start_iteration, int num_iteration,
+                         const std::string& model_name,
+                         bool raw_score) const;
+
   void LoadModelFromBinary(const char* buffer, size_t len);
 
   void LoadModelFromXGBoostJson(const char* buffer, size_t len,
@@ -339,7 +382,24 @@ class Booster {
 
   const Boosting* GetBoosting() const { return boosting_.get(); }
 
+  void SetCatCTRPool(std::unique_ptr<EmbeddedCatCTRPool> pool);
+
+  bool GetCatCTRPoolInfo(int32_t* out_num_raw_features, int32_t* out_num_ctr_features) const;
+
+  void SetFeaturePool(std::unique_ptr<EmbeddedFeaturePool> pool);
+
+  bool GetFeaturePoolInfo(int32_t* out_num_input_features, int32_t* out_num_generated_features) const;
+
+  void SetObliquePool(std::unique_ptr<EmbeddedObliquePool> pool);
+
+  bool GetObliquePoolInfo(int32_t* out_num_raw_features, int32_t* out_num_proj) const;
+
   void CUDAPredictCostInputs(int start_iteration, int num_iteration, int gpu_device_id, int what, double* out) const;
+
+  void ChoosePredictDevice(int64_t nrow, int32_t ncol, int in_itemsize, int predict_type,
+                           int start_iteration, int num_iteration, int gpu_device_id,
+                           int num_threads, int gpu_loaded_override, const double* cost_overrides,
+                           int* out_use_cuda, double* out_diagnostics) const;
 
 #ifdef USE_CUDA
   void PredictCUDA(int start_iteration, int num_iteration, const Config& config, CUDAPredictRequest request,
@@ -358,6 +418,15 @@ class Booster {
                     int is_row_major, const Config& config, double* out_result,
                     int64_t* out_len) const;
 #endif  // USE_METAL
+
+  void ExportFpga(const char* options_json,
+                  const char* out_dir,
+                  const float* calib_data,
+                  int32_t calib_nrow,
+                  int32_t calib_ncol,
+                  int64_t report_buf_len,
+                  int64_t* out_report_len,
+                  char* out_report_json) const;
 
  private:
   /*! \brief the model changed: device copies, cached single-row predictors, and external FastConfigs are stale */

@@ -5,21 +5,27 @@
 Falcata
 =======
 
-CUDA accelerated gradient boosted decision trees and random forests for NVIDIA GPUs.
+CUDA-native gradient boosted decision trees, random forests, diverse-tree
+AutoML ensembles, and lossless forest compression for NVIDIA GPUs.
 
 *Falcataria moluccana* — the falcata — is one of the fastest-growing trees on
 earth. This one grows them faster too.
 
-Falcata is a CUDA-native library for gradient boosted decision trees and random
-forests (`boosting="rf"`): a leaf-wise learner whose training loop was rebuilt
-around batched, level-parallel GPU kernels rather than one split at a time.
+Falcata is a CUDA-native library for gradient boosted decision trees, random
+forests (`boosting="rf"`), and pure-tree / hybrid tabular AutoML
+(`DiverseEnsemble`): a leaf-wise learner whose training loop was rebuilt around
+batched, level-parallel GPU kernels rather than one split at a time.
 
 For the story behind the design, see [Falcata: GPU gradient boosting](https://mechafauna.ai/blog/falcata-gpu-gradient-boosting)
 on the MechaFauna blog. [Falcata 1.3.0: four months on, measured again](https://mechafauna.ai/blog/falcata-1.3.0)
-benchmarks 1.3.0 against 1.0.0, XGBoost, LightGBM, CatBoost and cuML.
-Full documentation — covering installation, GPU training & quantized modes, GPU inference,
+benchmarks 1.3.0 against 1.0.0, XGBoost, LightGBM, CatBoost and cuML, and
+[Falcata 1.4.0: AutoML-level accuracy with microsecond inference](https://mechafauna.ai/blog/falcata-1.4.0)
+covers batched diverse ensembles, lossless compression, and multi-architecture
+GPU support.
+Full documentation — covering installation, GPU training & quantized modes, GPU
+inference, `DiverseEnsemble`, lossless forest compression, imbalanced learning,
 `cuda_plan`, parameters, and the Python/C/R/CLI APIs — is hosted at
-[mechafauna-ai.github.io/Falcata](https://mechafauna-ai.github.io/Falcata/).
+[docs.mechafauna.ai/Falcata](https://docs.mechafauna.ai/Falcata/).
 What changed in each version is in [CHANGELOG.md](CHANGELOG.md), with the full
 notes on the [releases page](https://github.com/MechaFauna-ai/Falcata/releases).
 
@@ -73,12 +79,126 @@ What makes it fast
   `cuda_plan` documentation says otherwise (`robust_scale`,
   `nonquant_deterministic`, `nonquant_hist_cost`), and individually
   overridable for experiments.
-- **Native GPU inference.** `Booster.predict()` scores dense rows with its own
-  CUDA predictor, faster than NVIDIA FIL's default configuration on all 113
-  benchmark cells with device input (median 2.84x; [docs/performance.md section 8](docs/performance.md#8-gpu-inference-the-native-cuda-predictor)),
+- **Native GPU inference & lossless forest compression.** `Booster.predict()`
+  scores dense rows with its own CUDA predictor, faster than NVIDIA FIL's
+  default configuration on all 113 benchmark cells with device input (median
+  2.84x; [docs/performance.md section 8](docs/performance.md#8-gpu-inference-the-native-cuda-predictor)),
   with an opt-in deterministic mode that gives the CPU predictor's results;
-  device arrays stay on the device end to end, and `falcata.predict_many`
-  scores many models in one call.
+  device arrays stay on the device end to end, `pred_contrib=True` and
+  `pred_interactions=True` compute Gauss-Legendre Quadrature-TreeSHAP values and
+  GPU pairwise SHAP interactions, and `falcata.predict_many` scores many models in
+  one call. For deployment, `falcata.compress()` compiles models natively in C++
+  via lossless QuickScorer / v-QuickScorer / RapidScorer (with L1 active-feature
+  tiling, adaptive L2 tree-chunking, and bit-exact block-parallel small-batch
+  execution), Painsky & Rosset entropy coding (`.flca` / `FENC`), Algebraic
+  Decision Diagrams, FIL/C/LLVM/Tensor backends, an empirical `dynamic`
+  CPU↔CUDA router (with small-batch CPU calibration below the GPU crossover),
+  and Born-Again single-tree compilation (preserving the binary decision
+  boundary in default `mode="sign"` or exact leaf values in `mode="exact"`).
+- **Batched diverse-tree AutoML (`DiverseEnsemble`).** Trains a structurally
+  diverse zoo of tree families (leaf-wise GBDT, Extra-Trees GBDT, oblivious
+  trees, GPU DART, Breiman RF/ERT, multi-scale oblique & supervised MHLD
+  per-node sparse-oblique trees, regularized extrapolation-guarded
+  piecewise-linear trees including GPU/CPU split-time `gbdt_pl_d4`,
+  interaction-masked families, and skewed-target Huber/`log1p` families) across
+  CV folds (sharing one GPU `Dataset` across all standard, oblique, and
+  imbalanced families, with dedicated datasets for `linear_tree`, `log1p`,
+  MHLD sparse-oblique, and per-fold nested CatCTR), selects a sparse subset
+  natively in OpenMP C++ (`nn_logistic`, `nn_ridge`, `auc_blend`,
+  `pr_auc_blend`, exact 11-bit LSD radix-sorted Caruana greedy, CV-gated
+  multiclass temperature calibration), supports native wall-clock `time_limit`
+  budgeting and pre-pipeline datetime string parsing, and compiles pure-tree
+  selections into one self-contained `Booster` with embedded `CatCTRPool`
+  (1-way/2-way, multiclass, schema-aligned strictly nested fold-clean
+  `cat_ctr_nested="auto"`, opt-in v3 RSFC), `FeaturePool` v4 (pairwise numeric
+  interactions, fold-clean relative group-by aggregations, frequency encoding,
+  row statistics, and embedded Sparse Truncated SVD), and `ObliquePool`
+  (multi-scale random + supervised Ridge + v2 RankGauss). `preset="max"` /
+  `"tabarena"` adds native C++ 2-stage GPU batched successive halving (up to 18
+  diverse champions), an up to 3-config native zero-dependency C++/CUDA
+  TabM-mini neural zoo (`tabm_neural`, `tabm_regularized`, `tabm_wide` where
+  eligible), multi-scale RFF kernel v2 blending (`RFFKernelModel`), supervised
+  MHLD sparse-oblique families, and CV-gated pure-tree / hybrid L2 residual
+  stacking.
+- **First-class imbalanced learning, survival, causal, uncertainty & glass-box models.**
+  Unified 1-byte `uint8` `row_mult` resampling (RUS, dynamic per-tree Balanced
+  RF/ERT, zero-copy ROS, Tomek Links via exact 2-pass $O(2 N_{\min} N F)$
+  GPU/CPU detection), native CPU/CUDA Focal Loss, Asymmetric Loss
+  (`asl_gamma_neg`), LDAM positive-margin (`binary_pos_margin`), 8-bit
+  tail-aware binning (`tail_bin_fraction`), Elkan prior recalibration,
+  GPU-native `IsolationForest` (axis-aligned & sparse-oblique), GPU
+  `survival_aft` / `survival_cox` (`c_index`) and `RandomSurvivalForest`,
+  `CausalForest` & `UpliftForest`, glass-box `EBMRegressor` / `EBMClassifier`
+  (GA2M), `CatSetForest`, `ConformalRegressor` / `ConformalClassifier` (Split,
+  CQR, CV+, NexCP, LAC/APS/RAPS), probabilistic uncertainty (`distributional`
+  boosting, PGBM leaf variance, `IBUGRegressor`, `rmse_with_uncertainty` /
+  virtual ensembles, non-crossing `multi_quantile`), `fairgbm` fairness-constrained
+  boosting, `multi_label` / GPU SketchBoost, `query_softmax` & `yetirank`
+  ranking, era splitting / `era_corr` / `era_sharpe` & feature-neutral boosting,
+  and Nesterov-accelerated gradient boosting (`nesterov=True`).
+- **Zero-dependency native model export & FPGA RTL compilation.** Export any
+  trained `Booster` directly from C++ with zero Python export dependencies to
+  **ONNX** (`export_onnx`), **Treelite v4/v5 JSON & `to_treelite`**
+  (`export_treelite_json`, `to_treelite`), **PMML 4.4** (`export_pmml`), and
+  synthesisable **FPGA Verilog-2001 RTL** (`export_fpga` / `FLC_BoosterExportFpga`
+  with exact float32 or binned datapaths, optional comparator sharing, runtime
+  leaf reload, AXI4-Stream wrapper, and bit-exact verification testbench).
+
+Diverse-tree AutoML quick start
+-------------------------------
+
+```python
+import falcata as flc
+
+# Binary GPU AutoML (use task="regression", selector="nn_ridge" or task="multiclass", selector="nn_logistic")
+ens = flc.DiverseEnsemble(
+    task="binary",
+    preset="standard",      # "fast" | "standard" | "automl" | "max" ("tabarena")
+    nfold="auto",
+    selector="auc_blend",   # or "pr_auc_blend" for imbalanced PR-AUC
+    include_linear_trees=False,  # guarantees single pure-tree Booster export via to_booster()
+    device_type="cuda",
+    seed=42,
+).fit(X_train, y_train)
+
+probs = ens.predict(X_test)
+booster = ens.to_booster()              # single self-contained native Booster
+cm = flc.compress(booster, "dynamic", X_sample=X_val)  # lossless CPU/CUDA auto-router
+```
+
+On the 51-dataset **TabArena-Lite (`r0f0`)** benchmark (NVIDIA RTX 5090, 0%
+imputed), `DiverseEnsemble` achieves:
+
+| System | Elo | Median Train (s/1K) | Median Predict (s/1K) |
+|---|---:|---:|---:|
+| **Falcata (`preset="max"`)** | **1458** | **50.50** | **0.107** |
+| RealMLP (tuned) | 1425 | 2,791.97 | 0.373 |
+| TabM-A (tuned) | 1408 | 6,015.85 | 0.176 |
+| **Falcata (`preset="standard"`, pure-tree)** | **1403** | **13.89** | **0.035** |
+| TabM (tuned + ensembled) | 1398 | 2,462.02 | 1.988 |
+| CatBoost (tuned) | 1391 | 1,347.32 | 0.037 |
+| LightGBM (tuned + ensembled) | 1383 | 416.63 | 2.236 |
+| CatBoost (tuned + ensembled) | 1382 | 1,347.32 | 0.364 |
+| **Falcata (`preset="fast"`, pure-tree)** | **1367** | **4.70** | **0.019** |
+| TabM (tuned) | 1365 | 2,462.02 | 0.231 |
+| XGBoost (tuned + ensembled) | 1344 | 700.96 | 1.438 |
+
+Head-to-head across all 51 TabArena-Lite datasets, `preset="max"` beats
+CatBoost (tuned + ensembled) on **72.5%** (37/51), XGBoost (tuned + ensembled)
+on **76.5%** (39/51), LightGBM (tuned + ensembled) on **66.7%** (34/51), and
+TabM (tuned + ensembled) on **52.9%** (27/51); pure-tree `preset="standard"`
+breaks **1400 Elo** while beating CatBoost (tuned + ensembled) on **58.8%**
+(30/51) in **13.9 s/1K** median training time.
+
+On the 10-dataset **Imbalanced AutoML** benchmark (`selector="pr_auc_blend"`,
+matched `time_limit=240` s per dataset), `DiverseEnsemble` beats AutoGluon-Best
+(`0.50250`, 2,429.7 s fit, 46.1 s infer) on both `preset="max"` (**`0.50321`**
+mean PR-AUC, `+0.00071`, 1,576.9 s fit, 2.18 s infer — **21.1×** faster
+inference) and pure-tree `preset="standard"` (**`0.50295`** mean PR-AUC,
+`+0.00045`, 1,458.7 s fit, 0.87 s infer — **53.1×** faster inference), while
+`preset="fast"` reaches **`0.50188`** in **487.0 s** total fit (**5.0×** faster
+training and **94.7×** faster inference than AutoGluon-Best), well ahead of
+AutoGluon-Medium (`0.49216`) and FLAML (`0.48598`).
 
 Correctness discipline
 ----------------------
@@ -165,12 +285,11 @@ outs = falcata.predict_many([m1, m2, m2], [X1, X2, X2], num_iteration=[None, 100
 - Host inputs go to the device in row chunks (any number of rows, 64-bit
   offsets); `Booster.cuda_predict_stats` reports the device memory of the last
   CUDA prediction (the cached model and the call's buffers) and its chunking.
-- Normal and raw-score predictions, leaf indices (`pred_leaf`), feature
+- Normal and raw-score predictions, prediction early stopping
+  (`pred_early_stop`, exact CPU parity), leaf indices (`pred_leaf`), feature
   contributions (`pred_contrib`, TreeSHAP, bit-identical too), iteration
   slices, multiclass, vector leaves, linear trees and categorical splits are
-  served. `pred_early_stop` is not implemented on the GPU: with `device=None`
-  and a numpy array it uses the CPU predictor; on a device array or with
-  `device="cuda"` it is an error.
+  served.
 - Training-time validation metrics (and early stopping) do not go through
   `predict()`: they use the booster's internal evaluation on the attached
   validation set, which is already GPU-resident under `device_type=cuda`.
@@ -214,9 +333,9 @@ fails if no detected GPU is left, so use CUDA 12.x for those cards. When no GPU 
 visible at build time — docker build stages, CPU-only CI — it instead targets
 every architecture the toolkit supports (sm_60 upward on CUDA 11/12, sm_75
 upward on CUDA 13+, plus PTX for the newest so future cards still run), which
-takes several times as long. That path was not timed for 1.1; for scale, the
-release wheel's seven architectures (sm_75 through sm_120, no PTX) take about
-2.5 minutes on the same machine. To build for a card other than the one
+takes several times as long. That path was not timed for 1.1; for scale, a 1.1-era
+build of seven architectures (`sm_75` through `sm_120`, no PTX) took about
+2.5 minutes on the same machine (current release wheels also include `compute_120` PTX). To build for a card other than the one
 present, or to pick one explicitly:
 
 ```bash
@@ -327,10 +446,11 @@ Compatibility with LightGBM
 Falcata began as a fork of LightGBM and deliberately stays interoperable at the
 data boundaries:
 
-- **Models** with scalar leaves written by Falcata load in stock LightGBM (and
+- **Models** with scalar leaves (without Falcata-specific extensions such as
+  vector leaves, multiclass RF `class_share`, per-node sparse-oblique splits,
+  or embedded feature pools) written by Falcata load in stock LightGBM (and
   vice versa) with bit-identical predictions — asserted by a production deploy
-  gate for scalar-leaf models, not by CI. Vector-leaf models use a format
-  extension stock LightGBM cannot read.
+  gate for scalar-leaf models, not by CI.
 - **Binary datasets** (`.dataset`) interchange in both directions.
 - **Parameter names** are unchanged; Falcata's additions (`quant_mode`,
   `cuda_precision`, `cuda_plan`) are new names that upstream simply ignores.

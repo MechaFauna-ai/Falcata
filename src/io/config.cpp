@@ -4,6 +4,7 @@
  * Licensed under the MIT License. See LICENSE file in the project root for license information.
  */
 #include <Falcata/config.h>
+#include <Falcata/falcata_plan.h>
 
 #include <Falcata/cuda/vector_cudahost.h>
 #include <Falcata/utils/common.h>
@@ -18,6 +19,7 @@
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 #include <Falcata/cuda/cuda_driver_shim.hpp>
@@ -28,26 +30,238 @@
 namespace Falcata {
 
 #ifdef USE_CUDA
-// Defined in src/cuda/cuda_algorithms.cu, i.e. compiled by nvcc. Declared here
+// Defined in src/cuda/cuda_device_probe.cu, i.e. compiled by nvcc. Declared here
 // rather than pulled in from a header because cuda_algorithms.hpp is device
 // code and will not compile in a host TU.
 size_t CUDASideSizeOfConfig();
 bool CUDADeviceUsableByDefault(int device_id);
 #endif  // USE_CUDA
 
-void Config::KV2Map(std::unordered_map<std::string, std::vector<std::string>>* params, const char* kv) {
-  std::vector<std::string> tmp_strs = Common::Split(kv, '=');
-  if (tmp_strs.size() == 2 || tmp_strs.size() == 1) {
-    std::string key = Common::RemoveQuotationSymbol(Common::Trim(tmp_strs[0]));
-    std::string value = "";
-    if (tmp_strs.size() == 2) {
-      value = Common::RemoveQuotationSymbol(Common::Trim(tmp_strs[1]));
+namespace {
+
+size_t EditDistance(const std::string& a, const std::string& b) {
+  const size_t n = a.size();
+  const size_t m = b.size();
+  if (n == 0) return m;
+  if (m == 0) return n;
+  std::vector<size_t> prev(m + 1), curr(m + 1);
+  for (size_t j = 0; j <= m; ++j) prev[j] = j;
+  for (size_t i = 1; i <= n; ++i) {
+    curr[0] = i;
+    for (size_t j = 1; j <= m; ++j) {
+      const size_t cost = (a[i - 1] == b[j - 1]) ? 0 : 1;
+      curr[j] = std::min({prev[j] + 1, curr[j - 1] + 1, prev[j - 1] + cost});
     }
-    if (key.size() > 0) {
-      params->operator[](key).emplace_back(value);
-    }
+    std::swap(prev, curr);
+  }
+  return prev[m];
+}
+
+void KV2MapCollect(std::unordered_map<std::string, std::vector<std::string>>* params,
+                   std::vector<std::string>* malformed,
+                   const char* kv) {
+  if (kv == nullptr || kv[0] == '\0') {
+    return;
+  }
+  const std::string raw(kv);
+  const size_t eq_count = static_cast<size_t>(std::count(raw.begin(), raw.end(), '='));
+  if (eq_count > 1 || raw[0] == '=') {
+    malformed->emplace_back(raw);
+    return;
+  }
+  const size_t eq_pos = raw.find('=');
+  std::string key = Common::RemoveQuotationSymbol(
+      Common::Trim(eq_pos == std::string::npos ? raw : raw.substr(0, eq_pos)));
+  std::string value = (eq_pos == std::string::npos)
+                          ? ""
+                          : Common::RemoveQuotationSymbol(Common::Trim(raw.substr(eq_pos + 1)));
+  if (key.size() > 0) {
+    params->operator[](key).emplace_back(value);
   } else {
-    Log::Warning("Unknown parameter %s", kv);
+    malformed->emplace_back(raw);
+  }
+}
+
+std::string FormatUnknownKeyEntries(std::vector<std::pair<std::string, std::string>> entries) {
+  std::sort(entries.begin(), entries.end(),
+            [](const std::pair<std::string, std::string>& a, const std::pair<std::string, std::string>& b) {
+              return a.first < b.first;
+            });
+  entries.erase(std::unique(entries.begin(), entries.end(),
+                            [](const std::pair<std::string, std::string>& a,
+                               const std::pair<std::string, std::string>& b) {
+                              return a.first == b.first;
+                            }),
+                entries.end());
+  std::string out;
+  for (size_t i = 0; i < entries.size(); ++i) {
+    if (i > 0) {
+      out += "; ";
+    }
+    out += "'" + entries[i].first + "'";
+    const std::string hint = Config::UnknownParameterHint(entries[i].first, entries[i].second);
+    if (!hint.empty()) {
+      out += " (" + hint + ")";
+    }
+  }
+  return out;
+}
+
+}  // namespace
+
+bool Config::IsStrictParamsEnabled(const std::unordered_map<std::string, std::string>& params) {
+  bool strict = false;
+  if (params.count("strict_params") > 0) {
+    GetBool(params, "strict_params", &strict);
+    return strict;
+  }
+  if (params.count("strict_parameter_validation") > 0) {
+    GetBool(params, "strict_parameter_validation", &strict);
+    return strict;
+  }
+  return false;
+}
+
+std::string Config::UnknownParameterHint(const std::string& key, const std::string& value) {
+  std::string lower = key;
+  std::transform(lower.begin(), lower.end(), lower.begin(),
+                 [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+  std::string lower_val = value;
+  std::transform(lower_val.begin(), lower_val.end(), lower_val.begin(),
+                 [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+  if (lower == "oblivious_tree" || lower == "oblivious" || lower == "oblivious_trees" ||
+      lower == "symmetric_tree" || lower == "symmetric_trees") {
+    return "use tree_growth=\"oblivious\" for symmetric/oblivious trees";
+  }
+  if (lower == "grow_policy" || lower == "growth_policy") {
+    if (lower_val == "lossguide" || lower_val == "depthwise") {
+      return "use tree_growth=\"leaf_wise\" or tree_growth=\"oblivious\"";
+    }
+    return "use tree_growth=\"oblivious\" for symmetric/oblivious trees";
+  }
+  if (lower.size() < 3) {
+    return "";
+  }
+  size_t best_dist = std::numeric_limits<size_t>::max();
+  std::string best_match;
+  auto consider = [&](const std::string& cand) {
+    const size_t max_len = std::max(lower.size(), cand.size());
+    const size_t len_diff = (lower.size() > cand.size()) ? (lower.size() - cand.size()) : (cand.size() - lower.size());
+    if (len_diff > 2 || len_diff >= best_dist) {
+      return;
+    }
+    const size_t d = EditDistance(lower, cand);
+    if (d <= 2 && d * 3 <= max_len && (d < best_dist || (d == best_dist && cand < best_match))) {
+      best_dist = d;
+      best_match = cand;
+    }
+  };
+  for (const auto& canonical : parameter_set()) {
+    consider(canonical);
+  }
+  for (const auto& kv : alias_table()) {
+    consider(kv.first);
+  }
+  if (best_match.empty()) {
+    return "";
+  }
+  auto alias_it = alias_table().find(best_match);
+  if (alias_it != alias_table().end()) {
+    return "did you mean '" + best_match + "' (alias of '" + alias_it->second + "')?";
+  }
+  return "did you mean '" + best_match + "'?";
+}
+
+void Config::CheckStrictUnknownKeys(const std::unordered_map<std::string, std::string>& params) {
+  if (!IsStrictParamsEnabled(params)) {
+    return;
+  }
+  std::vector<std::pair<std::string, std::string>> unknown_entries;
+  for (const auto& pair : params) {
+    if (alias_table().find(pair.first) == alias_table().end() &&
+        parameter_set().find(pair.first) == parameter_set().end()) {
+      unknown_entries.emplace_back(pair.first, pair.second);
+    }
+  }
+  if (!unknown_entries.empty()) {
+    const std::string details = FormatUnknownKeyEntries(std::move(unknown_entries));
+    Log::Fatal("Unknown parameter%s (strict_params=true): %s",
+               details.find("; ") != std::string::npos ? "s" : "", details.c_str());
+  }
+}
+
+void Config::ValidateParameterKeys(const int32_t num_keys, const char* const* keys,
+                                   const char* const* values, const int32_t strict_flag) {
+  if (strict_flag == 0 || num_keys <= 0 || keys == nullptr) {
+    return;
+  }
+  std::vector<std::pair<std::string, std::string>> unknown_entries;
+  for (int32_t i = 0; i < num_keys; ++i) {
+    const std::string k = (keys[i] != nullptr) ? std::string(keys[i]) : std::string();
+    const std::string v = (values != nullptr && values[i] != nullptr) ? std::string(values[i]) : std::string();
+    if (alias_table().find(k) == alias_table().end() &&
+        parameter_set().find(k) == parameter_set().end()) {
+      unknown_entries.emplace_back(k, v);
+    }
+  }
+  if (!unknown_entries.empty()) {
+    const std::string details = FormatUnknownKeyEntries(std::move(unknown_entries));
+    Log::Fatal("Unknown parameter%s (strict_params=true): %s",
+               details.find("; ") != std::string::npos ? "s" : "", details.c_str());
+  }
+}
+
+void Config::ValidateParameters(const char* parameters) {
+  if (parameters == nullptr || parameters[0] == '\0') {
+    return;
+  }
+  std::unordered_map<std::string, std::vector<std::string>> all_params;
+  std::vector<std::string> malformed;
+  auto args = Common::Split(parameters, " \t\n\r");
+  for (const auto& arg : args) {
+    const std::string trimmed = Common::Trim(arg);
+    if (!trimmed.empty()) {
+      KV2MapCollect(&all_params, &malformed, trimmed.c_str());
+    }
+  }
+  std::unordered_map<std::string, std::string> first_params;
+  first_params.reserve(all_params.size());
+  for (const auto& pair : all_params) {
+    if (!pair.second.empty()) {
+      first_params.emplace(pair.first, pair.second[0]);
+    }
+  }
+  if (!IsStrictParamsEnabled(first_params)) {
+    // Reject malformed strict_params / strict_parameter_validation tokens even if not parsed into map.
+    for (const auto& tok : malformed) {
+      if (tok.rfind("strict_params=", 0) == 0 || tok.rfind("strict_parameter_validation=", 0) == 0) {
+        Log::Fatal("Malformed strict parameter token: '%s'", tok.c_str());
+      }
+    }
+    return;
+  }
+  std::vector<std::pair<std::string, std::string>> unknown_entries;
+  for (const auto& tok : malformed) {
+    unknown_entries.emplace_back(tok, "");
+  }
+  for (const auto& pair : first_params) {
+    if (alias_table().find(pair.first) == alias_table().end() &&
+        parameter_set().find(pair.first) == parameter_set().end()) {
+      unknown_entries.emplace_back(pair.first, pair.second);
+    }
+  }
+  if (!unknown_entries.empty()) {
+    const std::string details = FormatUnknownKeyEntries(std::move(unknown_entries));
+    Log::Fatal("Unknown parameter%s (strict_params=true): %s",
+               details.find("; ") != std::string::npos ? "s" : "", details.c_str());
+  }
+}
+
+void Config::KV2Map(std::unordered_map<std::string, std::vector<std::string>>* params, const char* kv) {
+  std::vector<std::string> malformed;
+  KV2MapCollect(params, &malformed, kv);
+  for (const auto& tok : malformed) {
+    Log::Warning("Unknown parameter %s", tok.c_str());
   }
 }
 
@@ -108,12 +322,34 @@ void Config::KeepFirstValues(const std::unordered_map<std::string, std::vector<s
 std::unordered_map<std::string, std::string> Config::Str2Map(const char* parameters) {
   std::unordered_map<std::string, std::vector<std::string>> all_params;
   std::unordered_map<std::string, std::string> params;
+  std::vector<std::string> malformed;
   auto args = Common::Split(parameters, " \t\n\r");
   for (auto arg : args) {
-    KV2Map(&all_params, Common::Trim(arg).c_str());
+    const std::string trimmed = Common::Trim(arg);
+    if (!trimmed.empty()) {
+      KV2MapCollect(&all_params, &malformed, trimmed.c_str());
+    }
   }
   SetVerbosity(all_params);
   KeepFirstValues(all_params, &params);
+  if (!malformed.empty()) {
+    if (IsStrictParamsEnabled(params)) {
+      std::vector<std::pair<std::string, std::string>> entries;
+      entries.reserve(malformed.size());
+      for (const auto& tok : malformed) {
+        entries.emplace_back(tok, "");
+      }
+      const std::string details = FormatUnknownKeyEntries(std::move(entries));
+      Log::Fatal("Unknown parameter%s (strict_params=true): %s",
+                 details.find("; ") != std::string::npos ? "s" : "", details.c_str());
+    }
+    for (const auto& tok : malformed) {
+      if (tok.rfind("strict_params=", 0) == 0 || tok.rfind("strict_parameter_validation=", 0) == 0) {
+        Log::Fatal("Malformed strict parameter token: '%s'", tok.c_str());
+      }
+      Log::Warning("Unknown parameter %s", tok.c_str());
+    }
+  }
   ParameterAlias::KeyAliasTransform(&params);
   return params;
 }
@@ -144,6 +380,8 @@ void GetDataSampleStrategy(const std::unordered_map<std::string, std::string>& p
       *strategy = "goss";
     } else if (value == std::string("bagging")) {
       *strategy = "bagging";
+    } else if (value == std::string("mvs")) {
+      *strategy = "mvs";
     } else {
       Log::Fatal("Unknown sample strategy %s", value.c_str());
     }
@@ -335,6 +573,8 @@ void CheckConfigLayoutOnce() {
 #endif  // USE_CUDA
 
 void Config::Set(const std::unordered_map<std::string, std::string>& params) {
+  // Enforce opt-in strict unknown-key validation before device probing or any allocation.
+  CheckStrictUnknownKeys(params);
   // generate seeds by seed.
   if (GetInt(params, "seed", &seed)) {
     Random rand(seed);
@@ -350,8 +590,26 @@ void Config::Set(const std::unordered_map<std::string, std::string>& params) {
   GetTaskType(params, &task);
   GetBoostingType(params, &boosting);
   GetDataSampleStrategy(params, &data_sample_strategy);
+  std::string raw_objective;
+  if (Config::GetString(params, "objective", &raw_objective)) {
+    std::transform(raw_objective.begin(), raw_objective.end(), raw_objective.begin(),
+                   [](unsigned char c){ return std::tolower(c); });
+  }
+  const bool focal_alias = (raw_objective == std::string("focal") ||
+                            raw_objective == std::string("binary_focal") ||
+                            raw_objective == std::string("focal_loss"));
   GetObjectiveType(params, &objective);
-  GetMetricType(params, objective, &metric);
+  if (params.count("focal_gamma") != 0) {
+    focal_gamma_source = 2;
+  } else if (focal_alias && focal_gamma_source == 0) {
+    focal_gamma = 2.0;
+    focal_gamma_source = 1;
+  } else if (!raw_objective.empty() && !focal_alias && focal_gamma_source == 1) {
+    // Switching objective away from a focal alias clears only the implicit 2.0 default.
+    focal_gamma = 0.0;
+    focal_gamma_source = 0;
+  }
+  GetMetricType(params, focal_alias ? std::string("binary_focal") : objective, &metric);
   GetDeviceType(params, &device_type);
 #ifdef USE_CUDA
   CheckConfigLayoutOnce();
@@ -380,7 +638,9 @@ void Config::Set(const std::unordered_map<std::string, std::string>& params) {
       Log::Fatal("%s", missing_driver);
     }
 #endif
-    FLC_config_::current_device = lgbm_device_cuda;
+    if (FLC_config_::current_device != lgbm_device_cuda) {
+      FLC_config_::current_device = lgbm_device_cuda;
+    }
   } else if (device_type == std::string("metal")) {
 #if defined(USE_METAL)
     if (!metal::HasMetalDevice()) {
@@ -392,7 +652,43 @@ void Config::Set(const std::unordered_map<std::string, std::string>& params) {
   }
   GetTreeLearnerType(params, &tree_learner);
 
+  // Validate raw CEGB scalar/vector tokens before Common::Atof clamps "inf"/"infinity" to 1e308.
+  auto check_finite_raw_double = [](const std::string& token, const char* param_name) {
+    const std::string trimmed = Common::Trim(token);
+    if (trimmed.empty()) return;
+    char* endptr = nullptr;
+    const double val = std::strtod(trimmed.c_str(), &endptr);
+    if (endptr != trimmed.c_str() && (!std::isfinite(val) || val < 0.0)) {
+      Log::Fatal("%s must contain finite non-negative values (got \"%s\").",
+                 param_name, trimmed.c_str());
+    }
+  };
+  for (const char* scalar_key : {"cegb_tradeoff", "cegb_penalty_split"}) {
+    auto it = params.find(scalar_key);
+    if (it != params.end() && !it->second.empty()) {
+      check_finite_raw_double(it->second, scalar_key);
+    }
+  }
+  for (const char* vec_key : {"cegb_penalty_feature_coupled", "cegb_penalty_feature_lazy"}) {
+    auto it = params.find(vec_key);
+    if (it != params.end() && !it->second.empty()) {
+      for (const auto& tok : Common::Split(it->second.c_str(), ',')) {
+        check_finite_raw_double(tok, vec_key);
+      }
+    }
+  }
+
   GetMembersFromString(params);
+  // Allow reset_parameter with explicitly empty penalty vectors (e.g. []) to clear prior penalties.
+  if (params.count("cegb_penalty_feature_coupled") > 0 && params.at("cegb_penalty_feature_coupled").empty()) {
+    cegb_penalty_feature_coupled.clear();
+  }
+  if (params.count("cegb_penalty_feature_lazy") > 0 && params.at("cegb_penalty_feature_lazy").empty()) {
+    cegb_penalty_feature_lazy.clear();
+  }
+  if (focal_alpha == 0.0) {
+    Log::Fatal("focal_alpha should be in (0, 1) when enabled (or negative to disable)");
+  }
 
   if (params.count("max_delta_step") != 0 || max_delta_step < 0.0) {
     max_delta_step_from_auto = max_delta_step < 0.0;
@@ -429,7 +725,7 @@ void Config::Set(const std::unordered_map<std::string, std::string>& params) {
   // quantization promotion, so the policy follows the final training mode.
   if (max_delta_step_from_auto) {
     max_delta_step = 0.0;
-    const bool sigmoid_objective = objective == "binary" || objective == "multiclassova";
+    const bool sigmoid_objective = objective == "binary" || objective == "multiclassova" || objective == "fairgbm";
     const bool classification = sigmoid_objective || objective == "multiclass";
     if (!use_quantized_grad && classification &&
         (boosting == "gbdt" || boosting == "dart")) {
@@ -476,14 +772,10 @@ void Config::ResolveFalcataParams() {
                quant_mode.c_str());
   }
   quant_mode = mode;
-  if (mode == std::string("fixedpoint") && device_type != std::string("cuda") &&
-      device_type != std::string("metal")) {
-    Log::Fatal("quant_mode=fixedpoint works only with device_type=cuda or device_type=metal");
-  }
-  if (mode != std::string("none") && device_type == std::string("cpu")) {
-    Log::Fatal("Quantized training is not supported with device_type=cpu in Falcata because "
-               "the CPU split finder cannot recover exact row counts from quantized hessians. "
-               "Use device_type=cuda or device_type=metal, or set quant_mode=none.");
+  if (mode != std::string("none") && device_type != std::string("cuda") &&
+      device_type != std::string("cpu") && device_type != std::string("metal")) {
+    Log::Fatal("Quantized training (quant_mode=%s) is supported only with device_type=cuda, device_type=metal, or device_type=cpu.",
+               mode.c_str());
   }
   // quant_bins: 0 means auto (the Falcata-historical 4 for stochastic; 64 for
   // fixedpoint, whose deterministic rounding needs the finer scale). The CUDA
@@ -508,9 +800,9 @@ void Config::ResolveFalcataParams() {
 }
 
 bool CheckMultiClassObjective(const std::string& objective) {
-  // multi_regression rides the multiclass plumbing (num_class = target count)
+  // multi_regression and multi_label ride the multiclass plumbing (num_class = target count)
   return (objective == std::string("multiclass") || objective == std::string("multiclassova")
-          || objective == std::string("multi_regression"));
+          || objective == std::string("multi_regression") || objective == std::string("multi_label"));
 }
 
 Config Config::ForPrediction(const char* parameters) {
@@ -527,6 +819,9 @@ void Config::SetForPrediction(const std::unordered_map<std::string, std::string>
   GetDeviceType(params, &device_type);
   // every member, with the per-member checks of the generated parser (e.g. num_gpu > 0)
   GetMembersFromString(params);
+  if (focal_alpha == 0.0) {
+    Log::Fatal("focal_alpha should be in (0, 1) when enabled (or negative to disable)");
+  }
   CheckSharedParams();
 }
 
@@ -541,69 +836,238 @@ void Config::CheckParamConflict(const std::unordered_map<std::string, std::strin
     }
   }
   // check if objective, metric, and num_class match
+  if (objective == std::string("rmse_with_uncertainty")) {
+    if (num_class == 1) {
+      if (params.count("num_class") != 0) {
+        Log::Info("rmse_with_uncertainty produces 2 outputs (mean and variance); overriding num_class=1 to 2.");
+      }
+      num_class = 2;
+    } else if (num_class != 2) {
+      Log::Fatal("rmse_with_uncertainty always produces 2 outputs (mean and variance), got num_class=%d",
+                 num_class);
+    }
+  }
+  const bool objective_is_mq = (objective == std::string("multi_quantile"));
+  if (objective_is_mq) {
+    if (quantile_alpha.size() < 2) {
+      Log::Fatal("objective=multi_quantile requires quantile_alpha with at least 2 levels in (0, 1), got %zu. "
+                 "For a single quantile use objective=quantile with alpha.",
+                 quantile_alpha.size());
+    }
+    for (size_t k = 0; k < quantile_alpha.size(); ++k) {
+      if (!std::isfinite(quantile_alpha[k]) || !(quantile_alpha[k] > 0.0 && quantile_alpha[k] < 1.0)) {
+        Log::Fatal("multi_quantile requires every quantile_alpha in (0, 1), got quantile_alpha[%zu]=%g",
+                   k, quantile_alpha[k]);
+      }
+      if (quantile_non_crossing && k > 0 && quantile_alpha[k] < quantile_alpha[k - 1]) {
+        Log::Fatal("quantile_non_crossing=true requires quantile_alpha to be sorted in ascending order "
+                   "(got quantile_alpha[%zu]=%g < quantile_alpha[%zu]=%g).",
+                   k, quantile_alpha[k], k - 1, quantile_alpha[k - 1]);
+      }
+    }
+    const int k_quantiles = static_cast<int>(quantile_alpha.size());
+    if (num_class == 1) {
+      if (params.count("num_class") != 0) {
+        Log::Info("multi_quantile with %d quantile_alpha levels overrides num_class=1 to %d.",
+                  k_quantiles, k_quantiles);
+      }
+      num_class = k_quantiles;
+    } else if (num_class != k_quantiles) {
+      Log::Fatal("multi_quantile num_class (%d) must match len(quantile_alpha) (%d).",
+                 num_class, k_quantiles);
+    }
+  }
+  const bool objective_is_dist = (objective == std::string("distributional"));
+  auto normalize_dist_family = [](const std::string& raw) -> std::string {
+    std::string s = Common::Trim(raw);
+    std::transform(s.begin(), s.end(), s.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    if (s == "normal" || s == "gaussian") return "normal";
+    if (s == "student_t" || s == "studentt" || s == "t") return "student_t";
+    if (s == "laplace") return "laplace";
+    if (s == "lognormal" || s == "log_normal") return "lognormal";
+    if (s == "gamma") return "gamma";
+    if (s == "negbin" || s == "negative_binomial" || s == "nb") return "negbin";
+    return "";
+  };
+  auto normalize_dist_scoring = [](const std::string& raw) -> std::string {
+    std::string s = Common::Trim(raw);
+    std::transform(s.begin(), s.end(), s.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    if (s == "nll" || s == "logscore" || s == "log_score") return "nll";
+    if (s == "crps") return "crps";
+    return "";
+  };
+  bool any_dist_metric = false;
+  for (const auto& mt : metric) {
+    if (mt == std::string("dist_nll") || mt == std::string("dist_crps")) {
+      any_dist_metric = true;
+      break;
+    }
+  }
+  int dist_num_params = 2;
+  if (objective_is_dist || any_dist_metric) {
+    const std::string norm_fam = normalize_dist_family(dist_family);
+    if (norm_fam.empty()) {
+      Log::Fatal("Unknown dist_family '%s'; expected one of normal, student_t, laplace, lognormal, gamma, negbin.",
+                 dist_family.c_str());
+    }
+    dist_family = norm_fam;
+    dist_num_params = (dist_family == std::string("student_t")) ? 3 : 2;
+  }
+  if (objective_is_dist) {
+    const std::string norm_sr = normalize_dist_scoring(dist_scoring_rule);
+    if (norm_sr.empty()) {
+      Log::Fatal("Unknown dist_scoring_rule '%s'; expected nll or crps.", dist_scoring_rule.c_str());
+    }
+    dist_scoring_rule = norm_sr;
+    if (dist_scoring_rule == std::string("crps") &&
+        dist_family != std::string("normal") && dist_family != std::string("laplace")) {
+      Log::Fatal("dist_scoring_rule=crps is only supported for dist_family=normal or laplace (got %s).",
+                 dist_family.c_str());
+    }
+    if (dist_scoring_rule == std::string("crps") && params.count("metric") == 0 &&
+        metric.size() == 1 && metric[0] == std::string("dist_nll")) {
+      metric[0] = "dist_crps";
+    }
+    if (num_class == 1) {
+      if (params.count("num_class") != 0) {
+        Log::Info("distributional (%s) produces %d outputs; overriding num_class=1 to %d.",
+                  dist_family.c_str(), dist_num_params, dist_num_params);
+      }
+      num_class = dist_num_params;
+    } else if (num_class != dist_num_params) {
+      Log::Fatal("distributional (%s) always produces %d outputs, got num_class=%d.",
+                 dist_family.c_str(), dist_num_params, num_class);
+    }
+  }
   int num_class_check = num_class;
-  bool objective_type_multiclass = CheckMultiClassObjective(objective) || (objective == std::string("custom") && num_class_check > 1);
+  const bool objective_is_uq = (objective == std::string("rmse_with_uncertainty"));
+  bool objective_type_multiclass = CheckMultiClassObjective(objective) ||
+                                   (objective == std::string("custom") && num_class_check > 1);
 
   if (objective_type_multiclass) {
     if (num_class_check <= 1) {
       Log::Fatal("Number of classes should be specified and greater than 1 for multiclass training");
     }
-  } else {
+  } else if (!objective_is_uq && !objective_is_mq && !objective_is_dist) {
     if (task == TaskType::kTrain && num_class_check != 1) {
       Log::Fatal("Number of classes must be 1 for non-multiclass training");
     }
   }
   for (std::string metric_type : metric) {
+    const bool metric_is_uq = (metric_type == std::string("rmse_with_uncertainty"));
+    const bool metric_is_mq = (metric_type == std::string("multi_quantile"));
+    const bool metric_is_dist = (metric_type == std::string("dist_nll") || metric_type == std::string("dist_crps"));
     bool metric_type_multiclass = (CheckMultiClassObjective(metric_type)
                                    || metric_type == std::string("multi_logloss")
+                                   || metric_type == std::string("multi_binary_logloss")
                                    || metric_type == std::string("multi_error")
                                    || metric_type == std::string("multi_rmse")
                                    || metric_type == std::string("auc_mu")
                                    || (metric_type == std::string("custom") && num_class_check > 1));
-    if ((objective_type_multiclass && !metric_type_multiclass)
-        || (!objective_type_multiclass && metric_type_multiclass)) {
+    if (metric_type == std::string("dist_crps") &&
+        dist_family != std::string("normal") && dist_family != std::string("laplace")) {
+      Log::Fatal("metric=dist_crps is only supported for dist_family=normal or laplace (got %s).",
+                 dist_family.c_str());
+    }
+    if (objective_is_uq) {
+      if (!metric_is_uq && metric_type != std::string("custom")) {
+        Log::Fatal("rmse_with_uncertainty objective only supports rmse_with_uncertainty (or custom) metric, got '%s'",
+                   metric_type.c_str());
+      }
+    } else if (objective_is_mq) {
+      if (!metric_is_mq && metric_type != std::string("custom")) {
+        Log::Fatal("multi_quantile objective only supports multi_quantile (or custom) metric, got '%s'",
+                   metric_type.c_str());
+      }
+    } else if (objective_is_dist) {
+      if (!metric_is_dist && metric_type != std::string("custom")) {
+        Log::Fatal("distributional objective only supports dist_nll, dist_crps, or custom metric, got '%s'",
+                   metric_type.c_str());
+      }
+    } else if (metric_is_uq) {
+      if (!(objective == std::string("custom") && num_class_check == 2)) {
+        Log::Fatal("rmse_with_uncertainty metric requires objective=rmse_with_uncertainty (or custom with num_class=2)");
+      }
+    } else if (metric_is_mq) {
+      if (!(objective == std::string("custom") && num_class_check > 1 &&
+            static_cast<int>(quantile_alpha.size()) == num_class_check)) {
+        Log::Fatal("multi_quantile metric requires objective=multi_quantile (or custom with num_class == len(quantile_alpha))");
+      }
+    } else if (metric_is_dist) {
+      if (!(objective == std::string("custom") && num_class_check == dist_num_params)) {
+        Log::Fatal("%s metric requires objective=distributional (or custom with num_class=%d for dist_family=%s)",
+                   metric_type.c_str(), dist_num_params, dist_family.c_str());
+      }
+    } else if ((objective_type_multiclass && !metric_type_multiclass)
+               || (!objective_type_multiclass && metric_type_multiclass)) {
       Log::Fatal("Multiclass objective and metrics don't match");
     }
   }
 
+  {
+    std::string sm = Common::Trim(sketch_method);
+    std::transform(sm.begin(), sm.end(), sm.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    if (sm != std::string("auto") && sm != std::string("none") && sm != std::string("top_k") &&
+        sm != std::string("random_proj") && sm != std::string("random_sample")) {
+      Log::Fatal("Unknown sketch_method=%s (expected auto, none, top_k, random_proj, or random_sample).",
+                 sketch_method.c_str());
+    }
+    sketch_method = sm;
+  }
+
+  const auto is_vector_leaf_multi_obj = [](const std::string& obj) {
+    return obj == std::string("multi_regression") || obj == std::string("multi_quantile") ||
+           obj == std::string("multiclass") || obj == std::string("multiclassova") ||
+           obj == std::string("multi_label") || obj == std::string("distributional");
+  };
+
   if (tree_mode == std::string("vector_leaf") && task == TaskType::kTrain) {
-    const bool multi_target =
-        objective == std::string("multi_regression") && num_class > 1;
+    const bool multi_target = is_vector_leaf_multi_obj(objective) && num_class > 1;
     if (!multi_target && (objective != std::string("regression") || num_class != 1)) {
       Log::Fatal(
-          "tree_mode=vector_leaf training supports objective=multi_regression "
-          "with num_class>1 (vector-leaf multi-target) or objective=regression "
-          "with num_class=1 (the T=1 plumbing milestone). Use tree_mode=scalar "
-          "with objective=multi_regression for the round-robin baseline.");
+          "tree_mode=vector_leaf training supports objective=multi_regression, multi_quantile, "
+          "multiclass, multiclassova, multi_label, or distributional with num_class>1 (vector-leaf multi-target) "
+          "or objective=regression with num_class=1 (the T=1 plumbing milestone). Use tree_mode=scalar "
+          "for the round-robin baseline.");
     }
     if (device_type != std::string("cpu") && device_type != std::string("cuda")) {
       Log::Fatal(
-          "tree_mode=vector_leaf currently supports device_type=cpu for reference "
-          "parity and device_type=cuda for the target backend; device_type=%s is "
-          "not supported.",
-          device_type.c_str());
-    }
-    if (multi_target && device_type != std::string("cuda")) {
-      Log::Fatal(
-          "tree_mode=vector_leaf multi-target training is implemented for "
-          "device_type=cuda only; device_type=%s implements the T=1 plumbing milestone "
-          "only. Use tree_mode=scalar with objective=multi_regression for the "
-          "round-robin baseline.",
+          "tree_mode=vector_leaf supports device_type=cpu and device_type=cuda; "
+          "device_type=%s is not supported.",
           device_type.c_str());
     }
     if (quant_mode != std::string("none") && !multi_target) {
       Log::Fatal(
           "tree_mode=vector_leaf quantized training needs the multi-target "
-          "configuration (objective=multi_regression with num_class>1); the "
+          "configuration (num_class>1 with a vector-leaf objective); the "
           "T=1 plumbing milestone runs fp64 only. Set quant_mode=none.");
     }
     if (linear_tree) {
       Log::Fatal("tree_mode=vector_leaf does not support linear_tree=true.");
     }
+    if (multi_target && post_prune_gamma > 0.0) {
+      Log::Fatal("tree_mode=vector_leaf multi-target training does not yet support post_prune_gamma > 0.");
+    }
     if (multi_target) {
-      if (num_class > 16) {
-        Log::Fatal("tree_mode=vector_leaf supports at most 16 targets "
-                   "(num_class=%d requested).", num_class);
+      if (sketch_method == std::string("none")) {
+        if (num_class > 16) {
+          Log::Fatal("tree_mode=vector_leaf with sketch_method=none supports at most 16 targets "
+                     "(num_class=%d requested). Use sketch_method=auto, random_proj, top_k, or random_sample.",
+                     num_class);
+        }
+        if (sketch_outputs > 0 && sketch_outputs != num_class) {
+          Log::Fatal("sketch_outputs=%d conflicts with sketch_method=none and num_class=%d.",
+                     sketch_outputs, num_class);
+        }
+      } else if (sketch_outputs > 0) {
+        const int max_k = std::min(num_class, 16);
+        if (sketch_outputs < 2 || sketch_outputs > max_k) {
+          Log::Fatal("sketch_outputs must be in [2, min(num_class, 16)] = [2, %d] (got %d).",
+                     max_k, sketch_outputs);
+        }
       }
       if (boosting != std::string("gbdt")) {
         Log::Fatal("tree_mode=vector_leaf multi-target training requires "
@@ -614,7 +1078,7 @@ void Config::CheckParamConflict(const std::unordered_map<std::string, std::strin
       // plane); GOSS, query bagging and balanced (pos/neg) bagging are not
       if (data_sample_strategy != std::string("bagging")) {
         Log::Fatal("tree_mode=vector_leaf multi-target training does not "
-                   "support GOSS yet.");
+                   "support data_sample_strategy=%s yet.", data_sample_strategy.c_str());
       }
       if (bagging_by_query || pos_bagging_fraction < 1.0 ||
           neg_bagging_fraction < 1.0) {
@@ -628,6 +1092,11 @@ void Config::CheckParamConflict(const std::unordered_map<std::string, std::strin
                    "support lambda_l1, path_smooth, max_delta_step or "
                    "extra_trees yet.");
       }
+      if (missing_value_policy != std::string("default_direction")) {
+        Log::Fatal("tree_mode=vector_leaf multi-target training does not "
+                   "support missing_value_policy=%s yet.",
+                   missing_value_policy.c_str());
+      }
       if (!monotone_constraints.empty() || !interaction_constraints.empty() ||
           !forcedsplits_filename.empty() || feature_fraction_bynode < 1.0) {
         Log::Fatal("tree_mode=vector_leaf multi-target training does not "
@@ -640,7 +1109,7 @@ void Config::CheckParamConflict(const std::unordered_map<std::string, std::strin
         Log::Fatal("tree_mode=vector_leaf multi-target training does not "
                    "support CEGB penalties yet.");
       }
-      if (ResolvedCudaPrecision() != CudaPrecision::kFP64) {
+      if (device_type == std::string("cuda") && ResolvedCudaPrecision() != CudaPrecision::kFP64) {
         Log::Fatal("tree_mode=vector_leaf multi-target training requires "
                    "cuda_precision=fp64.");
       }
@@ -648,13 +1117,272 @@ void Config::CheckParamConflict(const std::unordered_map<std::string, std::strin
         Log::Fatal("tree_mode=vector_leaf multi-target training is "
                    "single-GPU, single-machine only.");
       }
-      if (boost_from_average) {
-        // per-target init scores would need a per-target AddBias on the first
-        // tree; the first trees fit the target means instead
+      if (boost_from_average && objective == std::string("multi_regression")) {
+        // Keep historical multi_regression vector-leaf default (trees fit means directly).
         Log::Warning("boost_from_average is disabled for vector-leaf "
-                     "multi-target training.");
+                     "multi_regression training.");
         boost_from_average = false;
       }
+    }
+  }
+
+  // Normalize and validate tree_growth (leaf_wise | oblivious).
+  {
+    std::string tg = tree_growth;
+    std::transform(tg.begin(), tg.end(), tg.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    if (tg == "leaf_wise" || tg == "leafwise" || tg == "best_first" || tg == "best_first_global") {
+      tree_growth = "leaf_wise";
+    } else if (tg == "oblivious" || tg == "symmetric" || tg == "oblivious_trees") {
+      tree_growth = "oblivious";
+    } else {
+      Log::Fatal("Unknown tree_growth=%s (expected \"leaf_wise\" or \"oblivious\").",
+                 tree_growth.c_str());
+    }
+  }
+  if (tree_growth == std::string("oblivious")) {
+    if (linear_tree) {
+      Log::Fatal("tree_growth=oblivious does not support linear_tree=true.");
+    }
+    if (tree_mode == std::string("vector_leaf")) {
+      Log::Fatal("tree_growth=oblivious does not support tree_mode=vector_leaf.");
+    }
+    if (!forcedsplits_filename.empty()) {
+      Log::Fatal("tree_growth=oblivious does not support forcedsplits_filename.");
+    }
+    if (!interaction_constraints.empty()) {
+      Log::Fatal("tree_growth=oblivious does not support interaction_constraints.");
+    }
+    if (!monotone_constraints.empty()) {
+      Log::Fatal("tree_growth=oblivious does not support monotone_constraints.");
+    }
+    if (num_gpu > 1 || num_machines > 1) {
+      Log::Fatal("tree_growth=oblivious currently requires single-machine single-GPU or CPU training.");
+    }
+    if (post_prune_gamma > 0.0) {
+      Log::Fatal("tree_growth=oblivious does not support post_prune_gamma > 0 (node-wise pruning breaks symmetric tree structure).");
+    }
+    if (!feature_contri.empty()) {
+      Log::Fatal("tree_growth=oblivious does not support feature_contri.");
+    }
+    if (missing_value_policy != std::string("default_direction")) {
+      Log::Fatal("tree_growth=oblivious does not support missing_value_policy=%s "
+                 "(only missing_value_policy=default_direction is supported).",
+                 missing_value_policy.c_str());
+    }
+    constexpr int kMaxObliviousDepth = 12;
+    constexpr int kDefaultObliviousDepth = 6;
+    if (max_depth <= 0) {
+      if (num_leaves == kDefaultNumLeaves) {
+        max_depth = kDefaultObliviousDepth;
+      } else {
+        int d = 1;
+        while ((1 << (d + 1)) <= num_leaves && d < kMaxObliviousDepth) {
+          ++d;
+        }
+        max_depth = d;
+      }
+    }
+    if (max_depth > kMaxObliviousDepth) {
+      Log::Fatal("tree_growth=oblivious supports max_depth <= %d (2^%d = %d leaves); got max_depth=%d.",
+                 kMaxObliviousDepth, kMaxObliviousDepth, 1 << kMaxObliviousDepth, max_depth);
+    }
+    const int needed_leaves = 1 << max_depth;
+    if (num_leaves < needed_leaves) {
+      num_leaves = needed_leaves;
+    }
+  }
+
+  // Normalize and validate era_split_mode (none | mean | boltzmann | directional | directional_gain).
+  {
+    std::string esm = era_split_mode;
+    std::transform(esm.begin(), esm.end(), esm.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    if (esm == "none" || esm == "off" || esm == "false") {
+      era_split_mode = "none";
+    } else if (esm == "mean" || esm == "era_mean") {
+      era_split_mode = "mean";
+    } else if (esm == "boltzmann" || esm == "softmin" || esm == "soft_min") {
+      era_split_mode = "boltzmann";
+    } else if (esm == "directional" || esm == "dir") {
+      era_split_mode = "directional";
+    } else if (esm == "directional_gain" || esm == "dir_gain" || esm == "hybrid") {
+      era_split_mode = "directional_gain";
+    } else {
+      Log::Fatal("Unknown era_split_mode=%s (expected \"none\", \"mean\", \"boltzmann\", "
+                 "\"directional\", or \"directional_gain\").",
+                 era_split_mode.c_str());
+    }
+    if (!std::isfinite(era_split_beta)) {
+      Log::Fatal("era_split_beta must be finite (got %g).", era_split_beta);
+    }
+    if (!std::isfinite(era_split_directional_power) || era_split_directional_power < 0.0) {
+      Log::Fatal("era_split_directional_power must be finite and >= 0 (got %g).",
+                 era_split_directional_power);
+    }
+  }
+  if (era_split_mode != std::string("none")) {
+    if (tree_growth == std::string("oblivious")) {
+      Log::Fatal("era_split_mode=%s does not support tree_growth=oblivious.", era_split_mode.c_str());
+    }
+    if (split_axis == std::string("sparse_oblique")) {
+      Log::Fatal("era_split_mode=%s does not support split_axis=sparse_oblique.", era_split_mode.c_str());
+    }
+    if (tree_mode == std::string("vector_leaf")) {
+      Log::Fatal("era_split_mode=%s does not support tree_mode=vector_leaf.", era_split_mode.c_str());
+    }
+    if (linear_tree) {
+      Log::Fatal("era_split_mode=%s does not support linear_tree=true.", era_split_mode.c_str());
+    }
+    if (!forcedsplits_filename.empty()) {
+      Log::Fatal("era_split_mode=%s does not support forcedsplits_filename.", era_split_mode.c_str());
+    }
+    if (!interaction_constraints.empty()) {
+      Log::Fatal("era_split_mode=%s does not support interaction_constraints.", era_split_mode.c_str());
+    }
+    if (num_gpu > 1 || num_machines > 1) {
+      Log::Fatal("era_split_mode=%s currently requires single-machine single-GPU or CPU training.",
+                 era_split_mode.c_str());
+    }
+    if (missing_value_policy != std::string("default_direction")) {
+      Log::Fatal("era_split_mode=%s only supports missing_value_policy=default_direction (got %s).",
+                 era_split_mode.c_str(), missing_value_policy.c_str());
+    }
+    if (!feature_contri.empty()) {
+      Log::Fatal("era_split_mode=%s does not support feature_contri.", era_split_mode.c_str());
+    }
+    if (cegb_penalty_split > 0.0 ||
+        !cegb_penalty_feature_coupled.empty() || !cegb_penalty_feature_lazy.empty() ||
+        std::fabs(cegb_tradeoff - 1.0) > kEpsilon) {
+      Log::Fatal("era_split_mode=%s does not support CEGB feature penalties or cegb_tradeoff != 1.0.",
+                 era_split_mode.c_str());
+    }
+    if (extra_trees) {
+      Log::Fatal("era_split_mode=%s does not support extra_trees=true yet.", era_split_mode.c_str());
+    }
+    if (!monotone_constraints.empty()) {
+      if (monotone_constraints_method != std::string("basic")) {
+        Log::Fatal("era_split_mode=%s only supports monotone_constraints_method=basic (got %s).",
+                   era_split_mode.c_str(), monotone_constraints_method.c_str());
+      }
+      if (monotone_penalty > 0.0) {
+        Log::Fatal("era_split_mode=%s does not support monotone_penalty > 0 (got %g).",
+                   era_split_mode.c_str(), monotone_penalty);
+      }
+    }
+    if (era_split_buckets > 0 && era_split_buckets < era_split_min_eras) {
+      Log::Fatal("era_split_buckets (%d) cannot be smaller than era_split_min_eras (%d).",
+                 era_split_buckets, era_split_min_eras);
+    }
+  }
+
+  // Normalize and validate split_axis (axis_aligned | sparse_oblique).
+  {
+    std::string sa = split_axis;
+    std::transform(sa.begin(), sa.end(), sa.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    if (sa == "axis_aligned" || sa == "axis-aligned") {
+      split_axis = "axis_aligned";
+    } else if (sa == "sparse_oblique" || sa == "sparse-oblique" || sa == "oblique") {
+      split_axis = "sparse_oblique";
+    } else {
+      Log::Fatal("Unknown split_axis=%s (expected \"axis_aligned\" or \"sparse_oblique\").",
+                 split_axis.c_str());
+    }
+  }
+  {
+    std::string sn = sparse_oblique_normalization;
+    std::transform(sn.begin(), sn.end(), sn.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    if (sn == "min_max" || sn == "minmax") {
+      sparse_oblique_normalization = "min_max";
+    } else if (sn == "standard_deviation" || sn == "std" || sn == "zscore") {
+      sparse_oblique_normalization = "standard_deviation";
+    } else if (sn == "none") {
+      sparse_oblique_normalization = "none";
+    } else {
+      Log::Fatal("Unknown sparse_oblique_normalization=%s (expected \"min_max\", \"standard_deviation\", or \"none\").",
+                 sparse_oblique_normalization.c_str());
+    }
+  }
+  {
+    std::string sw = sparse_oblique_weights;
+    std::transform(sw.begin(), sw.end(), sw.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    if (sw == "continuous" || sw == "binary" || sw == "mhld") {
+      sparse_oblique_weights = sw;
+    } else {
+      Log::Fatal("Unknown sparse_oblique_weights=%s (expected \"continuous\", \"binary\", or \"mhld\").",
+                 sparse_oblique_weights.c_str());
+    }
+  }
+  {
+    std::string sm = sparse_oblique_split_mode;
+    std::transform(sm.begin(), sm.end(), sm.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    if (sm == "histogram" || sm == "adaptive" || sm == "exact") {
+      sparse_oblique_split_mode = sm;
+    } else {
+      Log::Fatal("Unknown sparse_oblique_split_mode=%s (expected \"histogram\", \"adaptive\", or \"exact\").",
+                 sparse_oblique_split_mode.c_str());
+    }
+  }
+  if (split_axis == std::string("sparse_oblique")) {
+    if (era_split_mode != std::string("none")) {
+      Log::Fatal("split_axis=sparse_oblique does not support era_split_mode=%s.", era_split_mode.c_str());
+    }
+    if (linear_tree) {
+      Log::Fatal("split_axis=sparse_oblique does not support linear_tree=true.");
+    }
+    if (tree_mode == std::string("vector_leaf")) {
+      Log::Fatal("split_axis=sparse_oblique does not support tree_mode=vector_leaf.");
+    }
+    if (!forcedsplits_filename.empty()) {
+      Log::Fatal("split_axis=sparse_oblique does not support forcedsplits_filename.");
+    }
+    if (!interaction_constraints.empty()) {
+      Log::Fatal("split_axis=sparse_oblique does not support interaction_constraints.");
+    }
+    if (!monotone_constraints.empty()) {
+      Log::Fatal("split_axis=sparse_oblique does not support monotone_constraints.");
+    }
+    if (num_gpu > 1 || num_machines > 1) {
+      Log::Fatal("split_axis=sparse_oblique currently requires single-machine single-GPU or CPU training.");
+    }
+    if (zero_as_missing) {
+      Log::Fatal("split_axis=sparse_oblique does not support zero_as_missing=true.");
+    }
+    if (!missing_sentinel.empty()) {
+      Log::Fatal("split_axis=sparse_oblique does not support missing_sentinel.");
+    }
+    if (!feature_contri.empty()) {
+      Log::Fatal("split_axis=sparse_oblique does not support feature_contri.");
+    }
+    if (cegb_penalty_split > 0.0 ||
+        !cegb_penalty_feature_coupled.empty() || !cegb_penalty_feature_lazy.empty()) {
+      Log::Fatal("split_axis=sparse_oblique does not support CEGB feature penalties.");
+    }
+    if (extra_trees) {
+      Log::Fatal("split_axis=sparse_oblique does not support extra_trees=true.");
+    }
+    if (deterministic && device_type == std::string("cuda")) {
+      Log::Fatal("split_axis=sparse_oblique with device_type=cuda does not support deterministic=true yet.");
+    }
+    if (use_quantized_grad || quant_mode != std::string("none")) {
+      Log::Fatal("split_axis=sparse_oblique does not support quantized gradient training "
+                 "(quant_mode=%s). Set quant_mode=none.",
+                 quant_mode.c_str());
+    }
+    if (tree_growth == std::string("oblivious")) {
+      Log::Fatal("split_axis=sparse_oblique does not support tree_growth=oblivious.");
+    }
+    if (missing_value_policy != std::string("default_direction")) {
+      Log::Fatal("split_axis=sparse_oblique does not support missing_value_policy=%s "
+                 "(only default_direction is supported).",
+                 missing_value_policy.c_str());
+    }
+    if (honest) {
+      Log::Fatal("split_axis=sparse_oblique does not support honest=true yet.");
     }
   }
 
@@ -728,19 +1456,19 @@ void Config::CheckParamConflict(const std::unordered_map<std::string, std::strin
     force_col_wise = false;
     force_row_wise = true;
     // Requests that keep deterministic off the quantized path. Quantized CUDA
-    // training ignores forced splits (a tree-learner warning) and refuses
-    // monotone constraints (a Fatal below), so mapping deterministic onto it
-    // would silently drop the first or fail on the second -- forced splits
-    // used to vanish this way, with the warning hidden by the verbosity most
-    // callers run at. Interaction constraints do run quantized (per-node
-    // masks since the bynodequant fix) but stay on the non-quantized path,
-    // which matches CPU; single-target vector-leaf trees do not run
-    // quantized. An explicitly requested feature outranks an inferred
+    // training ignores forced splits (a tree-learner warning); monotone and
+    // interaction constraints are supported on the quantized path when
+    // requested explicitly, while deterministic=true keeps them on the
+    // non-quantized path so they match CPU. Single-target vector-leaf trees do
+    // not run quantized. An explicitly requested feature outranks an inferred
     // execution mode.
     const char* quant_incompatible_request = nullptr;
+    const char* quant_incompatible_multigpu_reason = nullptr;
     if (!forcedsplits_filename.empty()) {
       quant_incompatible_request = "forced splits";
     } else if (!monotone_constraints.empty()) {
+      // the quantized finder honours monotone constraints; deterministic still
+      // keeps them on the non-quantized path, which matches CPU exactly
       quant_incompatible_request = "monotone constraints";
     } else if (!interaction_constraints_vector.empty()) {
       // the quantized finder honours interaction constraints (per-node masks)
@@ -748,18 +1476,61 @@ void Config::CheckParamConflict(const std::unordered_map<std::string, std::strin
       // non-quantized path, which matches CPU exactly
       quant_incompatible_request = "interaction constraints";
     } else if (tree_mode == std::string("vector_leaf") &&
-               !(objective == std::string("multi_regression") && num_class > 1)) {
+               !(is_vector_leaf_multi_obj(objective) && num_class > 1)) {
       // multi-target vector-leaf trees DO run quantized (one discretized
       // gradient plane per target); the T=1 plumbing milestone does not
       quant_incompatible_request = "single-target vector-leaf trees";
+    } else if (num_gpu > 1 && tree_learner != std::string("feature")) {
+      // Multi-GPU quantized data-parallel training requires the hybrid level
+      // flow (depth-limited shape or quantized stump num_leaves=2, no per-node
+      // feature sampling, no CEGB, hybrid plan enabled, leaf count <= 131070).
+      // When the user requests deterministic=true without explicitly choosing
+      // quant_mode, keep unsupported multi-GPU configs on non-quantized
+      // histograms instead of auto-promoting to a mode that would Fatal.
+      const bool stump = (num_leaves == 2);
+      const bool depth_limited = stump ||
+          (max_depth > 0 && max_depth < 31 &&
+           (1LL << max_depth) <= static_cast<int64_t>(num_leaves) + 1);
+      const bool cegb_enabled = cegb_tradeoff > 0.0 &&
+          !(cegb_tradeoff >= 1.0 && cegb_penalty_split <= 0.0 &&
+            cegb_penalty_feature_coupled.empty() &&
+            cegb_penalty_feature_lazy.empty());
+      const bool hybrid_enabled = FalcataPlan::FromConfig(*this).hybrid;
+      if (!depth_limited) {
+        quant_incompatible_multigpu_reason =
+            "non-depth-limited tree shape (needs 2^max_depth <= num_leaves + 1 or num_leaves=2)";
+      } else if (feature_fraction_bynode < 1.0) {
+        quant_incompatible_multigpu_reason = "per-node feature sampling (feature_fraction_bynode < 1.0)";
+      } else if (cegb_enabled) {
+        quant_incompatible_multigpu_reason = "cost-effective gradient boosting (CEGB)";
+      } else if (!hybrid_enabled) {
+        quant_incompatible_multigpu_reason = "cuda_plan hybrid:off";
+      } else if (num_leaves > 2 * 65535) {
+        quant_incompatible_multigpu_reason = "num_leaves > 131070";
+      }
     }
     // Saying quant_mode explicitly settles it: the mapping below infers a mode
     // for callers who expressed no preference, and inferring over a stated one
     // means quant_mode=none cannot be asked for at all while deterministic is
     // set -- which silently turns any CPU-vs-CUDA comparison into a comparison
     // of two different algorithms.
-    const bool quant_mode_chosen_by_user = params.count("quant_mode") > 0;
-    if (deterministic && quant_incompatible_request != nullptr &&
+    auto qm_it = params.find("quant_mode");
+    std::string raw_qm = (qm_it != params.end()) ? qm_it->second : std::string();
+    std::transform(raw_qm.begin(), raw_qm.end(), raw_qm.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    const bool quant_mode_chosen_by_user =
+        (qm_it != params.end() && !raw_qm.empty() && raw_qm != std::string("auto"));
+    if (deterministic && quant_incompatible_multigpu_reason != nullptr &&
+        !quant_mode_chosen_by_user &&
+        ResolvedQuantMode() == QuantMode::kNone) {
+      Log::Warning("deterministic=true with device_type=cuda normally switches to "
+                   "quant_mode=fixedpoint; under multi-GPU data-parallel training with %s, "
+                   "fixedpoint quantization requires the hybrid level flow, so training stays "
+                   "non-quantized instead (note: multi-GPU models are not guaranteed run-to-run "
+                   "deterministic). Use a supported depth-limited shape or num_gpu=1 for "
+                   "quant_mode=fixedpoint.",
+                   quant_incompatible_multigpu_reason);
+    } else if (deterministic && quant_incompatible_request != nullptr &&
         !quant_mode_chosen_by_user &&
         ResolvedQuantMode() == QuantMode::kNone) {
       // deterministic=true also turns on the deterministic histograms of the non-quantized path (cuda_plan key
@@ -795,9 +1566,121 @@ void Config::CheckParamConflict(const std::unordered_map<std::string, std::strin
         num_grad_quant_bins = 0;
       }
     }
-    if (!cegb_penalty_feature_lazy.empty()) {
-      Log::Fatal("cegb_penalty_feature_lazy is not supported with device_type=\"cuda\". "
-                 "Use device_type=\"cpu\", or use cegb_penalty_feature_coupled / cegb_penalty_split instead.");
+    // cegb_penalty_feature_lazy is supported on single-GPU CUDA via per-(feature, row) device bitsets.
+    if (tree_growth == std::string("oblivious") && deterministic && ResolvedQuantMode() == QuantMode::kNone) {
+      Log::Fatal("tree_growth=oblivious with device_type=cuda and deterministic=true requires quantized gradients "
+                 "(omit quant_mode or set quant_mode=fixedpoint; explicit quant_mode=none uses non-deterministic "
+                 "floating-point atomics).");
+    }
+    if (era_split_mode != std::string("none")) {
+      if (deterministic) {
+        Log::Fatal("era_split_mode=%s with device_type=cuda does not support deterministic=true "
+                   "(GPU per-era histograms use FP64 floating-point atomics).",
+                   era_split_mode.c_str());
+      }
+      if (use_quantized_grad || quant_mode != std::string("none")) {
+        if (quant_mode_chosen_by_user) {
+          Log::Fatal("era_split_mode=%s with device_type=cuda does not support quantized gradient training "
+                     "(quant_mode=%s). Set quant_mode=none.",
+                     era_split_mode.c_str(), quant_mode.c_str());
+        }
+        quant_mode = std::string("none");
+        use_quantized_grad = false;
+      }
+    }
+    if (num_gpu > 1 && !cegb_penalty_feature_lazy.empty()) {
+      Log::Fatal("cegb_penalty_feature_lazy is not supported with multi-GPU training (num_gpu > 1).");
+    }
+    if (num_gpu > 1 && objective == std::string("mape")) {
+      Log::Fatal("objective=mape is not supported with multi-GPU training (num_gpu > 1).");
+    }
+  }
+  if (num_machines > 1 || is_data_based_parallel) {
+    if (objective == std::string("survival_cox")) {
+      Log::Fatal("objective=survival_cox is not supported with distributed / row-partitioned training "
+                 "(global Cox risk sets are not yet synchronized across workers).");
+    }
+    for (const auto& m : metric) {
+      if (m == std::string("cox_nll") || m == std::string("c_index") ||
+          m == std::string("fpr_diff") || m == std::string("fnr_diff") ||
+          m == std::string("equalized_odds_diff") || m == std::string("demographic_parity_diff")) {
+        Log::Fatal("metric=%s is not supported with distributed / row-partitioned training.", m.c_str());
+      }
+    }
+  }
+  if (objective == std::string("survival_aft") ||
+      std::find(metric.begin(), metric.end(), std::string("aft_nll")) != metric.end()) {
+    if (!std::isfinite(aft_loss_distribution_scale) || aft_loss_distribution_scale <= 0.0 ||
+        !std::isfinite(1.0 / (aft_loss_distribution_scale * aft_loss_distribution_scale))) {
+      Log::Fatal("Invalid aft_loss_distribution_scale=%g (must be finite, positive, and have finite 1/scale^2).",
+                 aft_loss_distribution_scale);
+    }
+  }
+  for (size_t i = 0; i < cegb_penalty_feature_coupled.size(); ++i) {
+    const double v = cegb_penalty_feature_coupled[i];
+    if (!std::isfinite(v) || v < 0.0) {
+      Log::Fatal("cegb_penalty_feature_coupled (first_feature_use_penalties) must contain finite non-negative values "
+                 "(got %g at index %zu).", v, i);
+    }
+  }
+  for (size_t i = 0; i < cegb_penalty_feature_lazy.size(); ++i) {
+    const double v = cegb_penalty_feature_lazy[i];
+    if (!std::isfinite(v) || v < 0.0) {
+      Log::Fatal("cegb_penalty_feature_lazy (per_object_feature_penalties) must contain finite non-negative values "
+                 "(got %g at index %zu).", v, i);
+    }
+  }
+  if (!std::isfinite(cegb_tradeoff) || cegb_tradeoff < 0.0) {
+    Log::Fatal("cegb_tradeoff (penalties_coefficient) must be finite and non-negative (got %g).", cegb_tradeoff);
+  }
+  if (!std::isfinite(cegb_penalty_split) || cegb_penalty_split < 0.0) {
+    Log::Fatal("cegb_penalty_split must be finite and non-negative (got %g).", cegb_penalty_split);
+  }
+  if (linear_split_gain) {
+    if (!linear_tree) {
+      Log::Fatal("linear_split_gain=true requires linear_tree=true.");
+    }
+    if (num_gpu > 1 || num_machines > 1) {
+      Log::Fatal("linear_split_gain=true currently requires single-machine single-GPU or CPU training.");
+    }
+    if (!forcedsplits_filename.empty()) {
+      Log::Fatal("linear_split_gain=true does not support forcedsplits_filename.");
+    }
+    if (!monotone_constraints.empty()) {
+      Log::Fatal("linear_split_gain=true does not support monotone_constraints.");
+    }
+    if (!interaction_constraints.empty()) {
+      Log::Fatal("linear_split_gain=true does not support interaction_constraints.");
+    }
+    if (honest) {
+      Log::Fatal("linear_split_gain=true does not support honest=true.");
+    }
+    if (trees_per_gradient > 1) {
+      Log::Fatal("linear_split_gain=true does not support trees_per_gradient > 1 (got %d).", trees_per_gradient);
+    }
+    if (lambda_l1 > 0.0) {
+      Log::Fatal("linear_split_gain=true does not support lambda_l1 > 0 (got %g).", lambda_l1);
+    }
+    if (path_smooth > 0.0) {
+      Log::Fatal("linear_split_gain=true does not support path_smooth > 0 (got %g).", path_smooth);
+    }
+    if (extra_trees) {
+      Log::Fatal("linear_split_gain=true does not support extra_trees=true.");
+    }
+    if (cegb_penalty_split > 0.0 ||
+        !cegb_penalty_feature_lazy.empty() || !cegb_penalty_feature_coupled.empty()) {
+      Log::Fatal("linear_split_gain=true does not support CEGB feature/split penalties.");
+    }
+    if (!feature_contri.empty()) {
+      Log::Fatal("linear_split_gain=true does not support feature_contri.");
+    }
+    if (missing_value_policy != std::string("default_direction")) {
+      Log::Fatal("linear_split_gain=true does not support missing_value_policy=%s.",
+                 missing_value_policy.c_str());
+    }
+    if (device_type == std::string("cuda") && data_sample_strategy == std::string("goss")) {
+      Log::Fatal("linear_split_gain=true on CUDA does not support data_sample_strategy=goss; "
+                 "use bagging or device_type=cpu.");
     }
   } else if (device_type == std::string("metal")) {
     // force row-wise for metal version
@@ -828,6 +1711,9 @@ void Config::CheckParamConflict(const std::unordered_map<std::string, std::strin
     if (tree_learner != std::string("serial")) {
       tree_learner = "serial";
       Log::Warning("Linear tree learner must be serial.");
+    }
+    if (device_type == std::string("cuda") && num_gpu > 1) {
+      Log::Fatal("linear_tree=true is not supported with multi-GPU training (num_gpu > 1); set num_gpu=1.");
     }
     if (zero_as_missing) {
       Log::Fatal("zero_as_missing must be false when fitting linear trees.");
@@ -864,22 +1750,53 @@ void Config::CheckParamConflict(const std::unordered_map<std::string, std::strin
     Log::Warning("Cannot use \"intermediate\" or \"advanced\" monotone constraints with feature fraction different from 1, auto set monotone constraints to \"basic\" method.");
     monotone_constraints_method = "basic";
   }
+  if (post_prune_gamma > 0.0 && !monotone_constraints.empty() && monotone_constraints_method != std::string("basic")) {
+    // intermediate/advanced fit other leaves against the outputs of a subtree's leaves, so collapsing that subtree to
+    // its internal value can break monotonicity; basic bounds are fixed when a node is created, so collapsing is safe
+    Log::Fatal("post_prune_gamma > 0 only supports the \"basic\" monotone_constraints_method. Got \"%s\".",
+               monotone_constraints_method.c_str());
+  }
+  if (device_type == std::string("cuda") && !forcedsplits_filename.empty() && !monotone_constraints.empty() &&
+      monotone_constraints_method == std::string("intermediate")) {
+    Log::Fatal("forcedsplits_filename with monotone_constraints_method=intermediate is not supported on CUDA.");
+  }
+  if (missing_value_policy != std::string("default_direction") &&
+      missing_value_policy != std::string("local_imputation") &&
+      missing_value_policy != std::string("random_local_imputation")) {
+    Log::Fatal("Unknown missing_value_policy '%s'; expected 'default_direction', 'local_imputation', or 'random_local_imputation'.",
+               missing_value_policy.c_str());
+  }
+  if (honest) {
+    if (linear_tree) {
+      Log::Fatal("honest=true is not yet supported with linear_tree=true.");
+    }
+    if (tree_mode == std::string("vector_leaf")) {
+      Log::Fatal("honest=true is not yet supported with tree_mode=vector_leaf.");
+    }
+    bool has_monotone = false;
+    for (int8_t mc : monotone_constraints) {
+      if (mc != 0) {
+        has_monotone = true;
+        break;
+      }
+    }
+    if (has_monotone) {
+      Log::Fatal("honest=true is not supported with monotone_constraints.");
+    }
+    if (honest_ratio_leaf_examples <= 0.0 || honest_ratio_leaf_examples >= 1.0) {
+      Log::Fatal("honest_ratio_leaf_examples must be strictly between 0 and 1, got %g.",
+                 honest_ratio_leaf_examples);
+    }
+  }
   if (max_depth > 0 && monotone_penalty >= max_depth) {
     Log::Warning("Monotone penalty greater than tree depth. Monotone features won't be used.");
   }
   if (device_type == std::string("cuda") && !monotone_constraints.empty()) {
-    if (monotone_constraints_method != std::string("basic")) {
-      Log::Fatal("CUDA only supports the \"basic\" monotone_constraints_method. "
-                 "Got \"%s\". Use device_type=cpu for intermediate/advanced methods.",
+    if (monotone_constraints_method != std::string("basic") &&
+        monotone_constraints_method != std::string("intermediate")) {
+      Log::Fatal("CUDA only supports the \"basic\" and \"intermediate\" monotone_constraints_method. "
+                 "Got \"%s\". Use device_type=cpu for the advanced method.",
                  monotone_constraints_method.c_str());
-    }
-    if (monotone_penalty > 0.0) {
-      Log::Fatal("monotone_penalty is not supported with device_type=cuda. "
-                 "Set monotone_penalty=0 or use device_type=cpu.");
-    }
-    if (use_quantized_grad) {
-      Log::Fatal("monotone_constraints is not supported with use_quantized_grad on "
-                 "device_type=cuda. Disable one of them or use device_type=cpu.");
     }
   }
   if (min_data_in_leaf <= 0 && min_sum_hessian_in_leaf <= kEpsilon) {
@@ -895,11 +1812,343 @@ void Config::CheckParamConflict(const std::unordered_map<std::string, std::strin
                  "To suppress this warning, set data_sample_strategy=goss instead.");
   }
 
+  if (task == TaskType::kTrain) {
+    CheckMultiGPUBoostingSupport();
+  }
+
   if (bagging_by_query && data_sample_strategy != std::string("bagging")) {
     Log::Warning("bagging_by_query=true is only compatible with data_sample_strategy=bagging. Setting bagging_by_query=false.");
     bagging_by_query = false;
   }
+  {
+    std::string dist_lower = aft_loss_distribution;
+    std::transform(dist_lower.begin(), dist_lower.end(), dist_lower.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    if (dist_lower != std::string("normal") && dist_lower != std::string("logistic") &&
+        dist_lower != std::string("extreme")) {
+      Log::Fatal("Unknown aft_loss_distribution '%s'; expected 'normal', 'logistic', or 'extreme'.",
+                 aft_loss_distribution.c_str());
+    }
+    aft_loss_distribution = dist_lower;
+  }
+  {
+    std::string mode_lower = model_shrink_mode;
+    std::transform(mode_lower.begin(), mode_lower.end(), mode_lower.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    if (mode_lower != std::string("constant") && mode_lower != std::string("decreasing")) {
+      Log::Fatal("Unknown model_shrink_mode '%s'; expected 'constant' or 'decreasing'.",
+                 model_shrink_mode.c_str());
+    }
+    model_shrink_mode = mode_lower;
+  }
+  if (!std::isfinite(mvs_reg)) {
+    Log::Fatal("mvs_reg must be finite (got %g).", mvs_reg);
+  }
+  if (!std::isfinite(diffusion_temperature) || !(diffusion_temperature > 0.0)) {
+    Log::Fatal("diffusion_temperature must be finite and > 0.0 (got %g).", diffusion_temperature);
+  }
+  if (!std::isfinite(model_shrink_rate) || model_shrink_rate < 0.0) {
+    Log::Fatal("model_shrink_rate must be finite and >= 0.0 (got %g).", model_shrink_rate);
+  }
+  if (num_gpu > 1) {
+    if (data_sample_strategy == std::string("mvs")) {
+      Log::Fatal("data_sample_strategy=mvs is not supported with multi-GPU training (num_gpu > 1).");
+    }
+    if (langevin) {
+      Log::Fatal("langevin=true is not supported with multi-GPU training (num_gpu > 1).");
+    }
+    if (model_shrink_rate > 0.0) {
+      Log::Fatal("model_shrink_rate > 0 is not supported with multi-GPU training (num_gpu > 1).");
+    }
+  }
+  if (model_shrink_rate > 0.0) {
+    if (boosting != std::string("gbdt")) {
+      Log::Fatal("model_shrink_rate > 0 is only supported with boosting=gbdt (got boosting=%s).",
+                 boosting.c_str());
+    }
+    if (model_shrink_mode == std::string("constant") && learning_rate * model_shrink_rate >= 1.0) {
+      Log::Fatal("For model_shrink_mode=constant, learning_rate * model_shrink_rate must be < 1.0 "
+                 "(got learning_rate=%g, model_shrink_rate=%g).",
+                 learning_rate, model_shrink_rate);
+    }
+    if (model_shrink_mode == std::string("decreasing") && model_shrink_rate >= 1.0) {
+      Log::Fatal("For model_shrink_mode=decreasing, model_shrink_rate must be < 1.0 (got %g).",
+                 model_shrink_rate);
+    }
+  }
+  if (langevin && (boosting == std::string("rf") || boosting == std::string("dart"))) {
+    Log::Fatal("langevin=true is not supported with boosting=%s.", boosting.c_str());
+  }
+  if (!std::isfinite(nesterov_max_momentum) || !(nesterov_max_momentum > 0.0) || !(nesterov_max_momentum < 1.0)) {
+    Log::Fatal("nesterov_max_momentum must be finite and strictly in (0, 1) (got %g).", nesterov_max_momentum);
+  }
+  {
+    std::string ns = nesterov_schedule;
+    std::transform(ns.begin(), ns.end(), ns.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    if (ns == "nesterov" || ns == "constant") {
+      nesterov_schedule = ns;
+    } else {
+      Log::Fatal("Unknown nesterov_schedule=%s (expected \"nesterov\" or \"constant\").", nesterov_schedule.c_str());
+    }
+  }
+  if (nesterov) {
+    if (boosting != std::string("gbdt")) {
+      Log::Fatal("nesterov=true is only supported with boosting=gbdt (got boosting=%s).", boosting.c_str());
+    }
+    if (num_gpu > 1) {
+      Log::Fatal("nesterov=true is not supported with multi-GPU training (num_gpu=%d > 1).", num_gpu);
+    }
+    if (trees_per_gradient > 1) {
+      Log::Fatal("nesterov=true is not supported with trees_per_gradient > 1 (got %d).", trees_per_gradient);
+    }
+    if (model_shrink_rate > 0.0) {
+      Log::Fatal("nesterov=true cannot be combined with model_shrink_rate > 0 (got %g).", model_shrink_rate);
+    }
+    if (linear_tree) {
+      Log::Fatal("nesterov=true is not supported with linear_tree=true.");
+    }
+    if (tree_mode == std::string("vector_leaf")) {
+      Log::Fatal("nesterov=true is not supported with tree_mode=vector_leaf.");
+    }
+    if (bagging_by_query) {
+      Log::Fatal("nesterov=true is not supported with bagging_by_query=true.");
+    }
+  }
+  // Normalize and validate FairGBM fairness parameters.
+  {
+    std::string fc = Common::Trim(fairness_constraint);
+    std::transform(fc.begin(), fc.end(), fc.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    if (fc == "equalized_odds" || fc == "eo") {
+      fairness_constraint = "equalized_odds";
+    } else if (fc == "fpr_parity" || fc == "predictive_equality" || fc == "fpr") {
+      fairness_constraint = "fpr_parity";
+    } else if (fc == "fnr_parity" || fc == "equal_opportunity" || fc == "fnr") {
+      fairness_constraint = "fnr_parity";
+    } else if (fc == "demographic_parity" || fc == "statistical_parity" || fc == "dp") {
+      fairness_constraint = "demographic_parity";
+    } else {
+      Log::Fatal("Unknown fairness_constraint=%s (expected \"equalized_odds\", \"fpr_parity\", "
+                 "\"fnr_parity\", or \"demographic_parity\").",
+                 fairness_constraint.c_str());
+    }
+
+    std::string dm = Common::Trim(fairness_dual_mode);
+    std::transform(dm.begin(), dm.end(), dm.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    if (dm == "hard" || dm == "soft") {
+      fairness_dual_mode = dm;
+    } else {
+      Log::Fatal("Unknown fairness_dual_mode=%s (expected \"hard\" or \"soft\").",
+                 fairness_dual_mode.c_str());
+    }
+  }
+  if (!std::isfinite(fairness_multiplier_lr) || fairness_multiplier_lr < 0.0) {
+    Log::Fatal("fairness_multiplier_lr must be finite and >= 0 (got %g).", fairness_multiplier_lr);
+  }
+  if (!std::isfinite(fairness_threshold) || fairness_threshold <= 0.0 || fairness_threshold >= 1.0) {
+    Log::Fatal("fairness_threshold must be finite and in (0, 1) (got %g).", fairness_threshold);
+  }
+  if (!std::isfinite(fairness_slack) || fairness_slack < 0.0) {
+    Log::Fatal("fairness_slack must be finite and >= 0 (got %g).", fairness_slack);
+  }
+  if (!std::isfinite(fairness_multiplier_max) || fairness_multiplier_max <= 0.0) {
+    Log::Fatal("fairness_multiplier_max must be finite and > 0 (got %g).", fairness_multiplier_max);
+  }
+  if (objective == std::string("fairgbm")) {
+    if (boosting != std::string("gbdt")) {
+      Log::Fatal("objective=fairgbm is only supported with boosting=gbdt (got boosting=%s).", boosting.c_str());
+    }
+    if (num_gpu > 1 || num_machines > 1) {
+      Log::Fatal("objective=fairgbm currently requires single-machine single-GPU or CPU training.");
+    }
+    if (trees_per_gradient > 1) {
+      Log::Fatal("objective=fairgbm is not supported with trees_per_gradient > 1 (got %d).",
+                 trees_per_gradient);
+    }
+    if (tree_mode == std::string("vector_leaf")) {
+      Log::Fatal("objective=fairgbm is not supported with tree_mode=vector_leaf.");
+    }
+    if (nesterov) {
+      Log::Fatal("objective=fairgbm cannot be combined with nesterov=true.");
+    }
+    if (bagging_by_query) {
+      Log::Fatal("objective=fairgbm cannot be combined with bagging_by_query=true.");
+    }
+    if (langevin) {
+      Log::Fatal("objective=fairgbm cannot be combined with langevin=true.");
+    }
+    if (is_unbalance || focal_gamma > 0.0 || asl_gamma_neg > 0.0 || binary_pos_margin > 0.0 || focal_alpha >= 0.0) {
+      Log::Fatal("objective=fairgbm cannot be combined with is_unbalance, focal_gamma, asl_gamma_neg, "
+                 "binary_pos_margin, or focal_alpha (use scale_pos_weight if needed).");
+    }
+  }
+  for (const auto& m : metric) {
+    if (m == std::string("fpr_diff") || m == std::string("fnr_diff") ||
+        m == std::string("equalized_odds_diff") || m == std::string("demographic_parity_diff")) {
+      if (num_gpu > 1) {
+        Log::Fatal("metric=%s is not supported with multi-GPU training (num_gpu=%d > 1).", m.c_str(), num_gpu);
+      }
+      if (num_class > 1 || objective == std::string("multiclass") || objective == std::string("multiclassova") ||
+          objective == std::string("multi_label") || objective == std::string("multi_regression") ||
+          objective == std::string("multi_quantile") || objective == std::string("rmse_with_uncertainty") ||
+          objective == std::string("distributional")) {
+        Log::Fatal("metric=%s is only supported for single-output binary classification (got objective=%s, num_class=%d).",
+                   m.c_str(), objective.c_str(), num_class);
+      }
+    }
+    if (m == std::string("era_corr") || m == std::string("era_sharpe")) {
+      if (num_gpu > 1) {
+        Log::Fatal("metric=%s is not supported with multi-GPU training (num_gpu=%d > 1).", m.c_str(), num_gpu);
+      }
+      if (num_class > 1 || objective == std::string("multiclass") || objective == std::string("multiclassova") ||
+          objective == std::string("multi_label") || objective == std::string("multi_regression") ||
+          objective == std::string("multi_quantile") || objective == std::string("rmse_with_uncertainty") ||
+          objective == std::string("distributional")) {
+        Log::Fatal("metric=%s is only supported for single-output objectives (got objective=%s, num_class=%d).",
+                   m.c_str(), objective.c_str(), num_class);
+      }
+    }
+  }
+  if (!std::isfinite(era_corr_eps) || era_corr_eps < 1e-12 || era_corr_eps > 1e6) {
+    Log::Fatal("era_corr_eps must be finite and in [1e-12, 1e6] (got %g).", era_corr_eps);
+  }
+  if (!std::isfinite(era_sharpe_eps) || era_sharpe_eps < 1e-12 || era_sharpe_eps > 1e6) {
+    Log::Fatal("era_sharpe_eps must be finite and in [1e-12, 1e6] (got %g).", era_sharpe_eps);
+  }
+  if (!std::isfinite(era_sharpe_min_weight) || era_sharpe_min_weight < 0.0 || era_sharpe_min_weight > 1e6) {
+    Log::Fatal("era_sharpe_min_weight must be finite and in [0, 1e6] (got %g).", era_sharpe_min_weight);
+  }
+  auto check_single_node_scalar_gbdt_or_dart = [&](const char* feat_name) {
+    if (boosting != std::string("gbdt") && boosting != std::string("dart")) {
+      Log::Fatal("%s is only supported with boosting=gbdt or dart (got boosting=%s).",
+                 feat_name, boosting.c_str());
+    }
+    if (num_gpu > 1 || num_machines > 1) {
+      Log::Fatal("%s currently requires single-machine single-GPU or CPU training.", feat_name);
+    }
+    if (trees_per_gradient > 1) {
+      Log::Fatal("%s is not supported with trees_per_gradient > 1 (got %d).",
+                 feat_name, trees_per_gradient);
+    }
+    if (tree_mode == std::string("vector_leaf")) {
+      Log::Fatal("%s is not supported with tree_mode=vector_leaf.", feat_name);
+    }
+    if (bagging_by_query) {
+      Log::Fatal("%s cannot be combined with bagging_by_query=true.", feat_name);
+    }
+  };
+  if (objective == std::string("era_corr") || objective == std::string("era_sharpe")) {
+    const std::string label = std::string("objective=") + objective;
+    check_single_node_scalar_gbdt_or_dart(label.c_str());
+  }
+  if (!std::isfinite(feature_neutral_lambda) || feature_neutral_lambda < 0.0 || feature_neutral_lambda > 1e6) {
+    Log::Fatal("feature_neutral_lambda must be finite and in [0, 1e6] (got %g).", feature_neutral_lambda);
+  }
+  if (feature_neutral_max_features < 0) {
+    Log::Fatal("feature_neutral_max_features must be >= 0 (got %d).", feature_neutral_max_features);
+  }
+  if (feature_neutral_lambda > 0.0) {
+    check_single_node_scalar_gbdt_or_dart("feature_neutral_lambda > 0");
+    if (num_class > 1 || objective == std::string("multiclass") || objective == std::string("multiclassova") ||
+        objective == std::string("multi_label") || objective == std::string("multi_regression") ||
+        objective == std::string("multi_quantile") || objective == std::string("rmse_with_uncertainty") ||
+        objective == std::string("distributional") || objective == std::string("custom")) {
+      Log::Fatal("feature_neutral_lambda > 0 is only supported for single-output built-in objectives "
+                 "(got objective=%s, num_class=%d).", objective.c_str(), num_class);
+    }
+    if (objective == std::string("regression_l1") || objective == std::string("quantile") ||
+        objective == std::string("mape")) {
+      Log::Fatal("feature_neutral_lambda > 0 is not supported with renewed-leaf objective '%s' "
+                 "whose leaf values overwrite Newton steps with residual quantiles.", objective.c_str());
+    }
+  }
+  if (!std::isfinite(pgbm_tree_correlation) || pgbm_tree_correlation < -1.0 || pgbm_tree_correlation > 0.5) {
+    Log::Fatal("pgbm_tree_correlation must be finite and in [-1.0, 0.5] (got %g).", pgbm_tree_correlation);
+  }
+  if (pgbm_leaf_variance) {
+    if (boosting != std::string("gbdt")) {
+      Log::Fatal("pgbm_leaf_variance=true is only supported with boosting=gbdt (got boosting=%s).", boosting.c_str());
+    }
+    if (num_class > 1 || objective == std::string("multiclass") || objective == std::string("multiclassova") ||
+        objective == std::string("multi_label") || objective == std::string("multi_regression") ||
+        objective == std::string("multi_quantile") || objective == std::string("rmse_with_uncertainty") ||
+        objective == std::string("distributional")) {
+      Log::Fatal("pgbm_leaf_variance=true is only supported for single-output objectives (got objective=%s, num_class=%d).",
+                 objective.c_str(), num_class);
+    }
+    if (objective == std::string("regression_l1") || objective == std::string("quantile") ||
+        objective == std::string("mape")) {
+      Log::Fatal("pgbm_leaf_variance=true is not supported for renewed-leaf objectives (%s) whose leaf outputs "
+                 "replace Newton steps with residual quantiles.",
+                 objective.c_str());
+    }
+    if (data_sample_strategy != std::string("bagging")) {
+      Log::Fatal("pgbm_leaf_variance=true is not supported with data_sample_strategy=%s (in-place gradient "
+                 "reweighting biases second moments; use bagging).",
+                 data_sample_strategy.c_str());
+    }
+    if (langevin) {
+      Log::Fatal("pgbm_leaf_variance=true is not supported with langevin=true (gradient noise inflates leaf variances).");
+    }
+    if (tree_mode == std::string("vector_leaf")) {
+      Log::Fatal("pgbm_leaf_variance=true is not supported with tree_mode=vector_leaf.");
+    }
+    if (linear_tree) {
+      Log::Fatal("pgbm_leaf_variance=true is not supported with linear_tree=true.");
+    }
+    if (post_prune_gamma > 0.0) {
+      Log::Fatal("pgbm_leaf_variance=true is not supported with post_prune_gamma > 0 (got %g).", post_prune_gamma);
+    }
+    if (honest) {
+      Log::Fatal("pgbm_leaf_variance=true is not supported with honest=true.");
+    }
+    if (num_gpu > 1 || num_machines > 1) {
+      Log::Fatal("pgbm_leaf_variance=true currently requires single-machine single-GPU or CPU training.");
+    }
+    if (trees_per_gradient > 1) {
+      Log::Fatal("pgbm_leaf_variance=true is not supported with trees_per_gradient > 1 (got %d).",
+                 trees_per_gradient);
+    }
+    if (bagging_by_query) {
+      Log::Fatal("pgbm_leaf_variance=true is not supported with bagging_by_query=true.");
+    }
+  }
   CheckSharedParams();
+}
+
+void Config::CheckMultiGPUBoostingSupport() const {
+  if (device_type == std::string("cuda") && num_gpu > 1) {
+    if (boosting != std::string("gbdt") && boosting != std::string("rf") &&
+        boosting != std::string("dart")) {
+      Log::Fatal("Multi-GPU training (num_gpu=%d > 1) is only supported with boosting=gbdt, rf, or dart, "
+                 "not boosting=%s; set num_gpu=1.",
+                 num_gpu, boosting.c_str());
+    }
+    if (data_sample_strategy == std::string("goss")) {
+      Log::Fatal("Multi-GPU training (num_gpu=%d > 1) is not supported with data_sample_strategy=goss; "
+                 "set num_gpu=1.",
+                 num_gpu);
+    }
+    if (rf_breiman_leaves) {
+      Log::Fatal("rf_breiman_leaves=true is not supported with multi-GPU (num_gpu > 1).");
+    }
+    if (bagging_by_query && tree_learner != std::string("feature")) {
+      Log::Fatal("bagging_by_query=true is not supported with row-partitioned multi-GPU training "
+                 "(num_gpu=%d > 1 with tree_learner=%s); use num_gpu=1 or tree_learner=feature.",
+                 num_gpu, tree_learner.c_str());
+    }
+    if (objective == std::string("multi_quantile")) {
+      Log::Fatal("Multi-GPU training (num_gpu=%d > 1) is not supported with objective=multi_quantile "
+                 "(per-leaf quantile renewal requires single-GPU); set num_gpu=1.",
+                 num_gpu);
+    }
+    if (objective == std::string("distributional")) {
+      Log::Fatal("Multi-GPU training (num_gpu=%d > 1) is not supported with objective=distributional "
+                 "(requires single-GPU); set num_gpu=1.",
+                 num_gpu);
+    }
+  }
 }
 
 void Config::CheckSharedParams() const {

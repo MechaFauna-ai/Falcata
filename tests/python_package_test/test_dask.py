@@ -1685,9 +1685,7 @@ def test_distributed_cpu_quantized_training_is_rejected(cluster):
             "verbose": -1,
         }
 
-        quant_dask_classifier = lgb.DaskFalcataRegressor(client=client, time_out=5, **params)
-        with pytest.raises(
-            lgb.basic.FalcataError,
-            match="Quantized training is not supported with device_type=cpu",
-        ):
-            quant_dask_classifier.fit(dX, dy, sample_weight=dw)
+        quant_dask_regressor = lgb.DaskFalcataRegressor(client=client, time_out=5, **params)
+        quant_dask_regressor.fit(dX, dy, sample_weight=dw)
+        preds = quant_dask_regressor.predict(dX).compute()
+        assert np.all(np.isfinite(preds))

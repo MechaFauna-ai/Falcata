@@ -38,6 +38,10 @@ class NCCLGBDT: public GBDT_T {
             const ObjectiveFunction* objective_function,
             const std::vector<const Metric*>& training_metrics) override;
 
+ protected:
+  bool DeferTreeLearnerInit() const override { return true; }
+
+ public:
   void Boosting() override;
 
   void RefitTree(const int* /*tree_leaf_prediction*/, const size_t /*nrow*/, const size_t /*ncol*/) override {
@@ -57,6 +61,18 @@ class NCCLGBDT: public GBDT_T {
 
   void ResetConfig(const Config* /*gbdt_config*/) override {
     Log::Fatal("ResetConfig is not supported for NCCLGBDT.");
+  }
+
+  void SetRowMult(const uint8_t* /*row_mult*/, data_size_t /*num_data*/) override {
+    Log::Fatal("row_mult is not supported with multi-GPU training (num_gpu > 1).");
+  }
+
+  void ShuffleModels(int /*start_iter*/, int /*end_iter*/) override {
+    Log::Fatal("ShuffleModels is not supported for NCCLGBDT.");
+  }
+
+  void MergeFrom(const Falcata::Boosting* /*other*/) override {
+    Log::Fatal("MergeFrom is not supported for NCCLGBDT.");
   }
 
  private:
@@ -111,11 +127,15 @@ class NCCLGBDT: public GBDT_T {
     }
   };
 
+  void InitNCCLComponents(const Config* gbdt_config, const Dataset* train_data);
+
+  data_size_t ApplyNCCLBagging(int iter);
+
   static void BoostingThread(NCCLGBDTComponent* thread_data);
 
   static void TrainTreeLearnerThread(NCCLGBDTComponent* thread_data, const int class_id, const bool is_first_tree);
 
-  static void UpdateScoreThread(NCCLGBDTComponent* thread_data, const int cur_tree_id, const double shrinkage_rate, const double init_score);
+  static void UpdateScoreThread(NCCLGBDTComponent* thread_data, const int cur_tree_id, const double shrinkage_rate);
 
   double BoostFromAverage(int class_id, bool update_scorer) override;
 
@@ -138,6 +158,8 @@ class NCCLGBDT: public GBDT_T {
   /*! \brief feature-parallel mode (tree_learner=feature): full rows per
    *  rank, feature stripes, host-side per-level winner merge */
   bool feature_parallel_ = false;
+  bool nccl_bagging_active_ = false;
+  data_size_t nccl_global_bag_cnt_ = 0;
   std::unique_ptr<FeatureParallelMergeState> fp_merge_state_;
 
   std::vector<int> nccl_gpu_rank_;

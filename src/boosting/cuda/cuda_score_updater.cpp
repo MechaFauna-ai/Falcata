@@ -269,6 +269,74 @@ inline void CUDAScoreUpdater::MultiplyScore(double val, int cur_tree_id) {
   }
 }
 
+void CUDAScoreUpdater::CopyFrom(const ScoreUpdater& other) {
+  const auto* other_cuda = dynamic_cast<const CUDAScoreUpdater*>(&other);
+  CHECK_NOTNULL(other_cuda);
+  CHECK_EQ(cuda_score_.Size(), other_cuda->cuda_score_.Size());
+  if (cuda_score_.Size() > 0) {
+    CopyFromCUDADeviceToCUDADevice<double>(cuda_score_.RawData(), other_cuda->cuda_score_.RawData(),
+                                           cuda_score_.Size(), __FILE__, __LINE__);
+    if (!boosting_on_cuda_) {
+      CHECK_EQ(score_.size(), cuda_score_.Size());
+      CopyFromCUDADeviceToHost<double>(score_.data(), cuda_score_.RawData(), cuda_score_.Size(), __FILE__, __LINE__);
+    }
+  }
+}
+
+void CUDAScoreUpdater::NesterovUpdateLookahead(const ScoreUpdater& cur_f, const ScoreUpdater& prev_f, double beta) {
+  const auto* cur_cuda = dynamic_cast<const CUDAScoreUpdater*>(&cur_f);
+  const auto* prev_cuda = dynamic_cast<const CUDAScoreUpdater*>(&prev_f);
+  CHECK_NOTNULL(cur_cuda);
+  CHECK_NOTNULL(prev_cuda);
+  const size_t total_size = cuda_score_.Size();
+  CHECK_EQ(cur_cuda->cuda_score_.Size(), total_size);
+  CHECK_EQ(prev_cuda->cuda_score_.Size(), total_size);
+  if (total_size == 0) {
+    return;
+  }
+  LaunchNesterovLookaheadKernel(cur_cuda->cuda_score_.RawData(), prev_cuda->cuda_score_.RawData(), beta, total_size);
+  if (!boosting_on_cuda_) {
+    CHECK_EQ(score_.size(), total_size);
+    CopyFromCUDADeviceToHost<double>(score_.data(), cuda_score_.RawData(), total_size, __FILE__, __LINE__);
+  }
+}
+
+double CUDAScoreUpdater::NesterovGradDot(const ScoreUpdater& prev_f, const score_t* gradients) const {
+  if (!boosting_on_cuda_) {
+    return ScoreUpdater::NesterovGradDot(prev_f, gradients);
+  }
+  const auto* prev_cuda = dynamic_cast<const CUDAScoreUpdater*>(&prev_f);
+  CHECK_NOTNULL(prev_cuda);
+  const size_t total_size = cuda_score_.Size();
+  CHECK_EQ(prev_cuda->cuda_score_.Size(), total_size);
+  CHECK_NOTNULL(gradients);
+  if (total_size == 0) {
+    return 0.0;
+  }
+  return LaunchNesterovGradDotKernel(cuda_score_.RawData(), prev_cuda->cuda_score_.RawData(), gradients, total_size);
+}
+
+void CUDAScoreUpdater::ResetToInitScore() {
+  const size_t total_size = cuda_score_.Size();
+  if (total_size == 0) {
+    return;
+  }
+  const double* init_score = data_->metadata().init_score();
+  if (init_score != nullptr) {
+    if (static_cast<size_t>(data_->metadata().num_init_score()) != total_size) {
+      Log::Fatal("CUDAScoreUpdater::ResetToInitScore: Dataset init_score size (%" PRId64 ") does not match expected score size (%zu).",
+                 data_->metadata().num_init_score(), total_size);
+    }
+    CopyFromHostToCUDADevice<double>(cuda_score_.RawData(), init_score, total_size, __FILE__, __LINE__);
+  } else {
+    SetCUDAMemory<double>(cuda_score_.RawData(), 0, total_size, __FILE__, __LINE__);
+  }
+  if (!boosting_on_cuda_) {
+    CHECK_EQ(score_.size(), total_size);
+    ScoreUpdater::ResetToInitScore();
+  }
+}
+
 }  // namespace Falcata
 
 #endif  // USE_CUDA

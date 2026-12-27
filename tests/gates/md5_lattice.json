@@ -292,8 +292,8 @@
    "metric_name": "rmse"
   },
   "missing-mfb0-wide/nonquant": {
-   "md5": "d4315ce8c385940d1dd5034aeef04064",
-   "metric": 0.900577,
+   "md5": "a11424add3cc7a27c75762284d132e45",
+   "metric": 0.900766,
    "metric_name": "rmse"
   },
   "missing-mfb0/fixedpoint": {
@@ -327,8 +327,8 @@
    "metric_name": "rmse"
   },
   "missing/nonquant-widebin": {
-   "md5": "ef890a5505beb12bc88eded7e21f0b6b",
-   "metric": 3.196301,
+   "md5": "f290c5fa1d056189bfd2f6dcb2d866bc",
+   "metric": 3.196242,
    "metric_name": "rmse"
   },
   "missing/quant": {
@@ -462,27 +462,27 @@
    "metric_name": "rmse"
   },
   "route/r13c-extra": {
-   "md5": "42f25655822efd4490be22853bc6ce1e",
-   "metric": 2.027846,
+   "md5": "d6cc9abf4001e1f08a086294aced5be1",
+   "metric": 2.070445,
    "metric_name": "rmse"
   },
   "route/r13d-catrand": {
-   "md5": "a7d58c98743299416073f3127af64f08",
+   "md5": "e2dc89f4e287695fc22854309f47c477",
    "metric": 6.37232,
    "metric_name": "rmse"
   },
   "route/r14a-sparse": {
-   "md5": "8b9000498bfbe0dc7b8c78975c5caf83",
+   "md5": "f2e82cc34bf4e6a00bf7ca81409064aa",
    "metric": 0.130565,
    "metric_name": "mlogloss"
   },
   "route/r14b-gt256-nonquant": {
-   "md5": "2267a847ee0ec8dfad3f166df9887d4e",
+   "md5": "cf081f8eb93f99d135ab86f631184af8",
    "metric": 2.127975,
    "metric_name": "rmse"
   },
   "route/r15-widebin": {
-   "md5": "184fd13cee9ae949bc5667e2f28151a0",
+   "md5": "2716d0cbe66d44b4c173c68b981232f8",
    "metric": 0.951895,
    "metric_name": "rmse"
   },
@@ -542,8 +542,8 @@
    "metric_name": "rmse"
   },
   "route/r20h-linear-goss": {
-   "md5": "89d33a98c6a4e0dc5a1a2db90358fde4",
-   "metric": 1.73334,
+   "md5": "d081b66f3838263b4403969811148ec0",
+   "metric": 1.529266,
    "metric_name": "rmse"
   },
   "route/r21-stump": {
@@ -562,8 +562,8 @@
    "metric_name": "rmse"
   },
   "route/r27a-goss": {
-   "md5": "6c46377bd0be8a33c63e24bf3494fe81",
-   "metric": 2.038312,
+   "md5": "64a8c7288506d364e0b0010fc7f59d66",
+   "metric": 1.882096,
    "metric_name": "rmse"
   },
   "route/r27b-renew": {

@@ -3,20 +3,22 @@
  * Licensed under the MIT License. See LICENSE file in the project root for license information.
  */
 // Batched per-level non-quantized split finders (block and 1-thread-per-task) and launcher.
-// Non-quantized L1 and path smoothing keep the per-pair search (BatchedLevelRefusal), and
-// extra_trees / cat_random_search are excluded by SupportsBatchedLevel, so only the default
-// fast variant (USE_SPECIAL=false) is instantiated here.
+// L1 and path smoothing dispatch USE_REG=true on the 1-thread-per-task finder and USE_SPECIAL=true
+// on the block finder; extra_trees and cat_random_search also take USE_SPECIAL=true (stateless
+// Philox seeding) on the block finder, while default non-quantized runs stay on USE_REG=false /
+// USE_SPECIAL=false.
 #ifdef USE_CUDA
 
 #include "cuda_best_split_finder_kernels.cuh"
 #include "cuda_device_levels.hpp"
 #include "cuda_device_levels.cuh"
 
+#include <algorithm>
 #include <cfloat>
 
 namespace Falcata {
 
-template <typename GAIN_T>
+template <bool USE_SPECIAL, typename GAIN_T>
 __global__ void FindBestSplitsForLevelKernel(
   const int8_t* is_feature_used_bytree,
   const int8_t* const* node_masks,
@@ -43,7 +45,13 @@ __global__ void FindBestSplitsForLevelKernel(
   const CUDADeviceLevelState* dls,
   const bool cat_prefix_fast,
   const CUDADeviceTreeGraphParams* graph_params = nullptr,
-  const bool block_only_list = false) {
+  const bool block_only_list = false,
+  const bool extra_trees = false,
+  const uint32_t extra_seed = 0,
+  const uint32_t extra_tree_counter = 0,
+  const int cat_random_search = 0,
+  const int missing_value_policy = 0,
+  const uint32_t missing_imputation_seed = 29) {
   PdlLaunchDependents();  // cuda_plan key pdl_level_chain: the next level-chain kernel may get resident
   // cuda_plan key device_levels: a worst-case launch's pair past the level's live pairs exits before any read
   // (stale descriptors)
@@ -101,14 +109,32 @@ __global__ void FindBestSplitsForLevelKernel(
   const double parent_output = leaf_splits->leaf_value;
   // Recompute the parent's gain from the leaf sums, matching CPU's gain_shift
   // (see FindBestSplitsForLeafKernel for the full rationale).
-  const double parent_gain = CUDALeafSplits::GetLeafGain<false, false>(
+  const double parent_gain = CUDALeafSplits::GetLeafGainReg<USE_SPECIAL>(
       sum_gradients, sum_hessians, lambda_l1, lambda_l2, path_smooth,
       max_delta_step, num_data, parent_output);
   const unsigned int output_offset = pair_index * (2 * static_cast<unsigned int>(num_tasks)) +
     (is_larger ? task_index + num_tasks : task_index);
   CUDASplitInfo* out = cuda_best_split_info + output_offset;
   (void)cuda_randoms;
-  CUDARandom* cuda_random = nullptr;
+  const bool use_rand = USE_SPECIAL && extra_trees;
+  const bool use_cat_rand = USE_SPECIAL && (cat_random_search > 0) && task->is_categorical;
+  const bool need_stateless_rng = use_rand || use_cat_rand;
+  CUDARandom local_random;
+  if constexpr (USE_SPECIAL) {
+    if (need_stateless_rng && threadIdx.x == 0) {
+      const uint32_t active_tree_id = (graph_params != nullptr) ? graph_params->extra_tree_counter : extra_tree_counter;
+      const int node_leaf = leaf_splits->leaf_index;
+      const int pair_split_id = max(desc->smaller_leaf_index, desc->larger_leaf_index);
+      const uint32_t seed = ExtraTreesPhiloxHash(extra_seed, active_tree_id, node_leaf, pair_split_id, task_index);
+      local_random.SetSeed(static_cast<int>(seed));
+    }
+  } else {
+    (void)extra_trees;
+    (void)extra_seed;
+    (void)extra_tree_counter;
+    (void)cat_random_search;
+  }
+  CUDARandom* cuda_random = need_stateless_rng ? &local_random : nullptr;
   // cuda_plan key level_bynode_masks: the leaf's own per-node mask row (a subset of the tree's); null otherwise
   const int8_t* is_feature_used = node_masks == nullptr ? is_feature_used_bytree : node_masks[leaf_splits->leaf_index];
   if (is_feature_used[task->inner_feature_index]) {
@@ -116,20 +142,31 @@ __global__ void FindBestSplitsForLevelKernel(
     if (task->is_categorical) {
       // fp32_hist is globally disabled for datasets with categorical features
       const CatHistReaderF64 hist_reader{hist_ptr};
-      FindBestSplitsForLeafKernelCategoricalInner<false, CatHistReaderF64>(
-        hist_reader, task, cuda_random, /*use_rand=*/false,
+      FindBestSplitsForLeafKernelCategoricalInner<USE_SPECIAL, CatHistReaderF64>(
+        hist_reader, task, cuda_random, use_rand,
         lambda_l1, lambda_l2, path_smooth, max_delta_step,
         min_data_in_leaf, min_sum_hessian_in_leaf, min_gain_to_split,
         cat_smooth, cat_l2, max_cat_threshold, min_data_per_group,
-        // SupportsBatchedLevel excludes cat_random_search: this launch covers
-        // every sibling pair of the level, so its blocks would share (and race
-        // on) the per-task CUDARandom the RANDOM search draws from.
-        /*cat_random_search=*/0,
+        USE_SPECIAL ? cat_random_search : 0,
         parent_gain, sum_gradients, sum_hessians, num_data, parent_output,
         /*sum_gradients_hessians_total=*/0, out, CatMonotoneBounds{-DBL_MAX, DBL_MAX}, cat_prefix_fast);
+    } else if (USE_SPECIAL && missing_value_policy > 0 && (task->skip_default_bin || task->na_as_missing || task->has_missing)) {
+      if (task->reverse) {
+        if (threadIdx.x == 0) out->is_valid = false;
+      } else {
+        const uint32_t active_tree_id = (graph_params != nullptr) ? graph_params->extra_tree_counter : extra_tree_counter;
+        const int node_leaf = leaf_splits->leaf_index;
+        const NumHistReaderF32F64 hist_reader{hist_ptr, fp32_hist};
+        FindBestSplitsNumericalLocalImputation<USE_SPECIAL, NumHistReaderF32F64, false>(
+            hist_reader, task, missing_value_policy, missing_imputation_seed, active_tree_id, node_leaf,
+            use_rand, cuda_random,
+            lambda_l1, lambda_l2, path_smooth, max_delta_step, min_data_in_leaf, min_sum_hessian_in_leaf,
+            min_gain_to_split, parent_gain, sum_gradients, sum_hessians, num_data, parent_output,
+            /*sum_gradients_hessians_total=*/0, -DBL_MAX, DBL_MAX, out);
+      }
     } else if (!task->reverse) {
-      FindBestSplitsForLeafKernelInner<false, false, GAIN_T, /*USE_MC=*/false>(
-        hist_ptr, fp32_hist, task, cuda_random, /*use_rand=*/false,
+      FindBestSplitsForLeafKernelInner<USE_SPECIAL, false, GAIN_T, /*USE_MC=*/false>(
+        hist_ptr, fp32_hist, task, cuda_random, use_rand,
         lambda_l1, lambda_l2, path_smooth, max_delta_step,
         min_data_in_leaf, min_sum_hessian_in_leaf, min_gain_to_split,
         parent_gain, sum_gradients, sum_hessians, num_data, parent_output,
@@ -138,8 +175,8 @@ __global__ void FindBestSplitsForLevelKernel(
         -DBL_MAX, DBL_MAX,
         out);
     } else {
-      FindBestSplitsForLeafKernelInner<false, true, GAIN_T, /*USE_MC=*/false>(
-        hist_ptr, fp32_hist, task, cuda_random, /*use_rand=*/false,
+      FindBestSplitsForLeafKernelInner<USE_SPECIAL, true, GAIN_T, /*USE_MC=*/false>(
+        hist_ptr, fp32_hist, task, cuda_random, use_rand,
         lambda_l1, lambda_l2, path_smooth, max_delta_step,
         min_data_in_leaf, min_sum_hessian_in_leaf, min_gain_to_split,
         parent_gain, sum_gradients, sum_hessians, num_data, parent_output,
@@ -153,6 +190,7 @@ __global__ void FindBestSplitsForLevelKernel(
   }
 }
 
+template <bool USE_REG>
 __global__ void __launch_bounds__(64) FindBestSplitsForLevelThreadKernel(
   const int8_t* is_feature_used_bytree,
   const int8_t* const* node_masks,
@@ -200,7 +238,7 @@ __global__ void __launch_bounds__(64) FindBestSplitsForLevelThreadKernel(
   __shared__ double s_min_gain_shift;
   __shared__ double s_cnt_factor;
   if (threadIdx.x == 0) {
-    const double parent_gain = CUDALeafSplits::GetLeafGain<false, false>(
+    const double parent_gain = CUDALeafSplits::GetLeafGainReg<USE_REG>(
         sum_gradients, sum_hessians, lambda_l1, lambda_l2, path_smooth,
         max_delta_step, num_data, parent_output);
     s_min_gain_shift = parent_gain + min_gain_to_split;
@@ -241,7 +279,7 @@ __global__ void __launch_bounds__(64) FindBestSplitsForLevelThreadKernel(
   }
 
   const hist_t* feature_hist_ptr = FeatureHistPtr(leaf_splits->hist_in_leaf, task->hist_offset, fp32_hist);
-  ScanNumericalTaskF64<false>(
+  ScanNumericalTaskF64<USE_REG>(
       feature_hist_ptr, fp32_hist, task,
       min_data_in_leaf, min_sum_hessian_in_leaf,
       lambda_l1, lambda_l2, path_smooth, max_delta_step,
@@ -253,8 +291,8 @@ void CUDABestSplitFinder::LaunchFindBestSplitsForLevelKernel(
   const CUDAHybridPairDescriptor* pair_descs,
   const int num_pairs,
   const bool use_desc_counts) {
-  // Non-quantized L1 and path smoothing keep the per-pair search (BatchedLevelRefusal).
-  CHECK(lambda_l1_ <= 0.0f && !use_smoothing_);
+  const bool use_reg = !(lambda_l1_ <= 0.0f) || use_smoothing_;
+  const bool use_special = use_reg || extra_trees_;
   const bool compact_tasks = num_used_tasks_ > 0 && num_used_tasks_ < num_tasks_;
   if (num_used_tasks_ == 0) {
     return;  // no usable feature this tree; the sync masks every lane not-found
@@ -265,7 +303,7 @@ void CUDABestSplitFinder::LaunchFindBestSplitsForLevelKernel(
     return;  // no leaf of the level has a task: the sync writes every leaf not-found
   }
   const bool cat_prefix_fast = FalcataPlan::Get().warp_find_mixed_cat;
-  if (FalcataPlan::Get().find_nonquant_thread && !FalcataFP32GainEnabled()) {
+  if (!extra_trees_ && missing_value_policy_ == 0 && FalcataPlan::Get().find_nonquant_thread && !FalcataFP32GainEnabled()) {
     constexpr int kThreadFindBlockSize = WARPSIZE;
     const int min_blocks = NonquantThreadMinBlocks();
     if (!has_categorical_feature_) {
@@ -285,28 +323,37 @@ void CUDABestSplitFinder::LaunchFindBestSplitsForLevelKernel(
         const int* task_indices = use_node_tasks ? nullptr :
           nonquant_task_order_used_ ? cuda_nonquant_task_order_.RawDataReadOnly() :
           compact_tasks ? cuda_used_task_indices_.RawDataReadOnly() : nullptr;
-        FindBestSplitsForLevelThreadKernel
-          <<<thread_grid, kThreadFindBlockSize, 0, cuda_streams_[0]>>>(
-            cuda_is_feature_used_bytree_.RawData(),
-            LevelNodeMaskTable(),
-            LevelNodeTaskLists(),
-            hist_fp32_,
-            num_tasks_,
-            num_slots,
-            cuda_split_find_tasks_.RawData(),
-            task_indices,
-            pair_descs,
-            min_data_in_leaf_,
-            min_sum_hessian_in_leaf_,
-            min_gain_to_split_,
-            lambda_l1_,
-            lambda_l2_,
-            path_smooth_,
-            max_delta_step_,
-            cuda_best_split_info_.RawData(),
-            use_desc_counts,
-            device_level_state_,
-            indirect ? device_tree_graph_params_ : nullptr);
+        #define FindBestSplitsForLevelThreadKernel_NUM_ARGS \
+            cuda_is_feature_used_bytree_.RawData(), \
+            LevelNodeMaskTable(), \
+            LevelNodeTaskLists(), \
+            hist_fp32_, \
+            num_tasks_, \
+            num_slots, \
+            cuda_split_find_tasks_.RawData(), \
+            task_indices, \
+            pair_descs, \
+            min_data_in_leaf_, \
+            min_sum_hessian_in_leaf_, \
+            min_gain_to_split_, \
+            lambda_l1_, \
+            lambda_l2_, \
+            path_smooth_, \
+            max_delta_step_, \
+            cuda_best_split_info_.RawData(), \
+            use_desc_counts, \
+            device_level_state_, \
+            indirect ? device_tree_graph_params_ : nullptr
+        if (use_reg) {
+          FindBestSplitsForLevelThreadKernel<true>
+            <<<thread_grid, kThreadFindBlockSize, 0, cuda_streams_[0]>>>(
+              FindBestSplitsForLevelThreadKernel_NUM_ARGS);
+        } else {
+          FindBestSplitsForLevelThreadKernel<false>
+            <<<thread_grid, kThreadFindBlockSize, 0, cuda_streams_[0]>>>(
+              FindBestSplitsForLevelThreadKernel_NUM_ARGS);
+        }
+        #undef FindBestSplitsForLevelThreadKernel_NUM_ARGS
         return;
       }
     } else if (nonquant_num_numerical_used_ > 0) {
@@ -325,61 +372,83 @@ void CUDABestSplitFinder::LaunchFindBestSplitsForLevelKernel(
         const int* num_task_indices = nonquant_task_order_used_ ?
           cuda_nonquant_task_order_.RawDataReadOnly() :
           (compact_tasks ? cuda_used_task_indices_.RawDataReadOnly() : nullptr);
-        FindBestSplitsForLevelThreadKernel
-          <<<thread_grid, kThreadFindBlockSize, 0, cuda_streams_[0]>>>(
-            cuda_is_feature_used_bytree_.RawData(),
-            LevelNodeMaskTable(),
-            nullptr,
-            hist_fp32_,
-            num_tasks_,
-            num_slots,
-            cuda_split_find_tasks_.RawData(),
-            num_task_indices,
-            pair_descs,
-            min_data_in_leaf_,
-            min_sum_hessian_in_leaf_,
-            min_gain_to_split_,
-            lambda_l1_,
-            lambda_l2_,
-            path_smooth_,
-            max_delta_step_,
-            cuda_best_split_info_.RawData(),
-            use_desc_counts,
-            device_level_state_,
-            indirect ? device_tree_graph_params_ : nullptr);
+        #define FindBestSplitsForLevelThreadKernel_MIXED_ARGS \
+            cuda_is_feature_used_bytree_.RawData(), \
+            LevelNodeMaskTable(), \
+            nullptr, \
+            hist_fp32_, \
+            num_tasks_, \
+            num_slots, \
+            cuda_split_find_tasks_.RawData(), \
+            num_task_indices, \
+            pair_descs, \
+            min_data_in_leaf_, \
+            min_sum_hessian_in_leaf_, \
+            min_gain_to_split_, \
+            lambda_l1_, \
+            lambda_l2_, \
+            path_smooth_, \
+            max_delta_step_, \
+            cuda_best_split_info_.RawData(), \
+            use_desc_counts, \
+            device_level_state_, \
+            indirect ? device_tree_graph_params_ : nullptr
+        if (use_reg) {
+          FindBestSplitsForLevelThreadKernel<true>
+            <<<thread_grid, kThreadFindBlockSize, 0, cuda_streams_[0]>>>(
+              FindBestSplitsForLevelThreadKernel_MIXED_ARGS);
+        } else {
+          FindBestSplitsForLevelThreadKernel<false>
+            <<<thread_grid, kThreadFindBlockSize, 0, cuda_streams_[0]>>>(
+              FindBestSplitsForLevelThreadKernel_MIXED_ARGS);
+        }
+        #undef FindBestSplitsForLevelThreadKernel_MIXED_ARGS
         if (nonquant_num_cat_used_ > 0) {
           const int cat_slots = indirect ?
             BucketBlockTasks(nonquant_num_cat_used_, nonquant_num_cat_tasks_) :
             nonquant_num_cat_used_;
           const dim3 cat_grid(cat_slots, num_pairs, 2);
-          FindBestSplitsForLevelKernel<double>
-            <<<cat_grid, NUM_THREADS_PER_BLOCK_BEST_SPLIT_FINDER, 0, cuda_streams_[0]>>>(
-              cuda_is_feature_used_bytree_.RawData(),
-              LevelNodeMaskTable(),
-              nullptr,
-              hist_fp32_,
-              num_tasks_,
-              cuda_split_find_tasks_.RawData(),
-              cuda_nonquant_cat_task_indices_.RawDataReadOnly(),
-              cuda_randoms_.RawData(),
-              pair_descs,
-              min_data_in_leaf_,
-              min_sum_hessian_in_leaf_,
-              min_gain_to_split_,
-              lambda_l1_,
-              lambda_l2_,
-              path_smooth_,
-              max_delta_step_,
-              cat_smooth_,
-              cat_l2_,
-              max_cat_threshold_,
-              min_data_per_group_,
-              cuda_best_split_info_.RawData(),
-              use_desc_counts,
-              device_level_state_,
-              cat_prefix_fast,
-              indirect ? device_tree_graph_params_ : nullptr,
-              /*block_only_list=*/true);
+          #define FindBestSplitsForLevelKernel_CAT_ARGS \
+              cuda_is_feature_used_bytree_.RawData(), \
+              LevelNodeMaskTable(), \
+              nullptr, \
+              hist_fp32_, \
+              num_tasks_, \
+              cuda_split_find_tasks_.RawData(), \
+              cuda_nonquant_cat_task_indices_.RawDataReadOnly(), \
+              cuda_randoms_.RawData(), \
+              pair_descs, \
+              min_data_in_leaf_, \
+              min_sum_hessian_in_leaf_, \
+              min_gain_to_split_, \
+              lambda_l1_, \
+              lambda_l2_, \
+              path_smooth_, \
+              max_delta_step_, \
+              cat_smooth_, \
+              cat_l2_, \
+              max_cat_threshold_, \
+              min_data_per_group_, \
+              cuda_best_split_info_.RawData(), \
+              use_desc_counts, \
+              device_level_state_, \
+              cat_prefix_fast, \
+              indirect ? device_tree_graph_params_ : nullptr, \
+              /*block_only_list=*/true, \
+              extra_trees_, \
+              static_cast<uint32_t>(extra_seed_), \
+              indirect ? 0u : active_extra_tree_counter_, \
+              cat_random_search_
+          if (use_reg || cat_random_search_ > 0) {
+            FindBestSplitsForLevelKernel<true, double>
+              <<<cat_grid, NUM_THREADS_PER_BLOCK_BEST_SPLIT_FINDER, 0, cuda_streams_[0]>>>(
+                FindBestSplitsForLevelKernel_CAT_ARGS);
+          } else {
+            FindBestSplitsForLevelKernel<false, double>
+              <<<cat_grid, NUM_THREADS_PER_BLOCK_BEST_SPLIT_FINDER, 0, cuda_streams_[0]>>>(
+                FindBestSplitsForLevelKernel_CAT_ARGS);
+          }
+          #undef FindBestSplitsForLevelKernel_CAT_ARGS
         }
         return;
       }
@@ -418,13 +487,29 @@ void CUDABestSplitFinder::LaunchFindBestSplitsForLevelKernel(
       device_level_state_, \
       cat_prefix_fast, \
       indirect ? device_tree_graph_params_ : nullptr, \
-      false
-  if (FalcataFP32GainEnabled()) {
-    FindBestSplitsForLevelKernel<float>
+      false, \
+      extra_trees_, \
+      static_cast<uint32_t>(extra_seed_), \
+      indirect ? 0u : active_extra_tree_counter_, \
+      cat_random_search_, \
+      missing_value_policy_, \
+      static_cast<uint32_t>(missing_imputation_seed_)
+  if (use_special || cat_random_search_ > 0 || missing_value_policy_ != 0) {
+    if (FalcataFP32GainEnabled()) {
+      FindBestSplitsForLevelKernel<true, float>
+        <<<grid_dim, NUM_THREADS_PER_BLOCK_BEST_SPLIT_FINDER, 0, cuda_streams_[0]>>>(
+          FindBestSplitsForLevelKernel_ARGS);
+    } else {
+      FindBestSplitsForLevelKernel<true, double>
+        <<<grid_dim, NUM_THREADS_PER_BLOCK_BEST_SPLIT_FINDER, 0, cuda_streams_[0]>>>(
+          FindBestSplitsForLevelKernel_ARGS);
+    }
+  } else if (FalcataFP32GainEnabled()) {
+    FindBestSplitsForLevelKernel<false, float>
       <<<grid_dim, NUM_THREADS_PER_BLOCK_BEST_SPLIT_FINDER, 0, cuda_streams_[0]>>>(
         FindBestSplitsForLevelKernel_ARGS);
   } else {
-    FindBestSplitsForLevelKernel<double>
+    FindBestSplitsForLevelKernel<false, double>
       <<<grid_dim, NUM_THREADS_PER_BLOCK_BEST_SPLIT_FINDER, 0, cuda_streams_[0]>>>(
         FindBestSplitsForLevelKernel_ARGS);
   }

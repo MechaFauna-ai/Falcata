@@ -36,6 +36,20 @@ namespace FALB {
 constexpr char kMagic[4] = {'F', 'A', 'L', 'B'};
 constexpr uint32_t kVersion = 1;
 
+inline bool CheckedAddU64(uint64_t a, uint64_t b, uint64_t *out) {
+  if (b > UINT64_MAX - a)
+    return false;
+  *out = a + b;
+  return true;
+}
+
+inline bool CheckedMulU64(uint64_t a, uint64_t b, uint64_t *out) {
+  if (a != 0 && b > UINT64_MAX / a)
+    return false;
+  *out = a * b;
+  return true;
+}
+
 inline size_t ThresholdFeatureIndex(int feature, size_t num_features) {
   if (feature < 0 || static_cast<size_t>(feature) >= num_features) {
     Log::Fatal("FALB: threshold feature %d outside dictionary range", feature);
@@ -50,10 +64,11 @@ enum Flags : uint64_t {
   kFlagHasStats = 1ULL << 0,        // structural stats section present
   kFlagHasDiagnostics = 1ULL << 1,  // training diagnostics section present
   kFlagHasCategorical = 1ULL << 2,
-  kFlagHasLinearTrees = 1ULL << 3,  // RESERVED: v1 writes never set it, v1
-                                    // readers reject it (roadmap item)
+  kFlagHasLinearTrees = 1ULL << 3,  // piecewise-linear leaf sections present
+  kFlagHasOblique = 1ULL << 4,      // sparse oblique split sections present
+  kFlagHasLeafVar = 1ULL << 5,      // PGBM per-leaf variance section present
   // every bit this build understands; anything else is "required unknown"
-  kFlagKnownMask = kFlagHasStats | kFlagHasDiagnostics | kFlagHasCategorical,
+  kFlagKnownMask = kFlagHasStats | kFlagHasDiagnostics | kFlagHasCategorical | kFlagHasLinearTrees | kFlagHasOblique | kFlagHasLeafVar,
 };
 
 enum SectionId : uint32_t {
@@ -71,6 +86,17 @@ enum SectionId : uint32_t {
   kSecCatThreshold = 12,
   kSecStats = 13,
   kSecDiagnostics = 14,
+  kSecObliqueTreeCounts = 15,
+  kSecObliqueBoundaries = 16,
+  kSecObliqueFeatures = 17,
+  kSecObliqueWeights = 18,
+  kSecObliqueImputes = 19,
+  kSecLinearTreeFlags = 20,
+  kSecLinearLeafConsts = 21,
+  kSecLinearLeafNumFeats = 22,
+  kSecLinearFeatures = 23,
+  kSecLinearCoeffs = 24,
+  kSecLeafVar = 25,
 };
 
 enum DType : uint32_t {
@@ -185,8 +211,9 @@ class ByteReader {
   ByteReader(const char* data, size_t len) : data_(data), len_(len) {}
 
   bool InRange(uint64_t offset, uint64_t count, size_t elem_size) const {
-    if (elem_size != 0 && count > (UINT64_MAX / elem_size)) return false;
-    const uint64_t bytes = count * elem_size;
+    uint64_t bytes = 0;
+    if (!CheckedMulU64(count, static_cast<uint64_t>(elem_size), &bytes))
+      return false;
     if (offset > len_) return false;
     return bytes <= static_cast<uint64_t>(len_) - offset;
   }

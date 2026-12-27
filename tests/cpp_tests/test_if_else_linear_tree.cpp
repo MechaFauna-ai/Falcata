@@ -63,6 +63,18 @@ TEST(IfElseExport, RejectsLinearTrees) {
   }
 }
 
+TEST(IfElseExport, RejectsObliqueTrees) {
+  auto boosting = Load(TrainModelText(
+      "split_axis=sparse_oblique verbose=-1",
+      "objective=regression split_axis=sparse_oblique num_leaves=4 verbose=-1"));
+  try {
+    boosting->ModelToIfElse(-1);
+    FAIL() << "sparse oblique trees were exported";
+  } catch (const std::runtime_error& e) {
+    EXPECT_NE(std::string(e.what()).find("does not support sparse oblique trees"), std::string::npos) << e.what();
+  }
+}
+
 TEST(IfElseExport, PlainTreesStillExport) {
   auto boosting = Load(TrainModelText("verbose=-1", "objective=regression num_leaves=4 verbose=-1"));
   const std::string code = boosting->ModelToIfElse(-1);

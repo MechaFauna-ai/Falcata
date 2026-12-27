@@ -305,3 +305,84 @@ def test_find_nonquant_thread_is_bit_identical_cuda(mode, extra):
     ref = _model_md5({**params, "cuda_plan": f"{base},find_nonquant_thread:off"}, X, y, rounds=8)
     opt = _model_md5({**params, "cuda_plan": f"{base},find_nonquant_thread:on"}, X, y, rounds=8)
     assert opt == ref, mode
+
+
+@_REQUIRES_CUDA
+@pytest.mark.parametrize(
+    "sigmoid", [1.0, 0.3, 4.0, 2.0**-15, 2.0**15, 2.0**-17, 2.0**17, float.fromhex("0x1.000002ff8p0")]
+)
+@pytest.mark.parametrize("is_unbalance", [False, True])
+@pytest.mark.parametrize("weight_mode", ["none", "moderate", "extreme"])
+@pytest.mark.parametrize("quantized", [False, True])
+def test_binary_logloss_lean_edge_cases_cuda(sigmoid, is_unbalance, weight_mode, quantized):
+    """Exercise every fast-path and fallback branch of the zero-FP64 double-float BinaryLoglossLean path:
+    score == 0, sub-2^-60 tiny scores, near-midpoint / power-of-2 boundaries (log(2), log(3), log(7)), normal
+    [-60, 60] scores, |x| > 60 fallback, strong hessian cancellation, sigmoid just inside and outside [2^-16, 2^16],
+    label weights, moderate weights (1-ULP sensitive) separated from extreme weights (0, 2^-93 FTZ edge, 1e-30, 1e12),
+    and both scalar (use_quantized_grad=False) and chunked 256-thread (use_quantized_grad=True, grad_minmax_fuse:on)
+    kernels."""
+    rows, cols = 4096, 4
+    rng = np.random.default_rng(900 + int(is_unbalance) * 7 + int(quantized) * 29)
+    X = rng.standard_normal((rows, cols)).astype(np.float32)
+    y = (np.arange(rows) % 3 == 0).astype(float)
+    init = np.zeros(rows, dtype=np.float64)
+    scale = 1.0 / sigmoid
+    for i in range(rows):
+        mode = i % 10
+        if mode == 0:
+            init[i] = 0.0
+        elif mode == 1:
+            init[i] = rng.choice([-1.0, 1.0]) * (2.0 ** rng.uniform(-75.0, -58.0))
+        elif mode == 2:
+            init[i] = rng.uniform(-1e-5, 1e-5) * scale
+        elif mode == 3:
+            init[i] = rng.uniform(-12.0, 12.0) * scale
+        elif mode == 4:
+            init[i] = rng.uniform(-60.0, 60.0) * scale
+        elif mode == 5:
+            init[i] = rng.choice([-1.0, 1.0]) * rng.uniform(60.5, 95.0) * scale
+        elif mode == 6:
+            init[i] = rng.choice([-1.0, 1.0]) * rng.uniform(200.0, 750.0) * scale
+        elif mode == 7:
+            # Exact power-of-2 / midpoint-adjacent logits (1/(1+e^x) = 1/3, 1/4, 1/8)
+            init[i] = rng.choice([np.log(2.0), np.log(3.0), np.log(7.0), -np.log(3.0)]) * scale
+        elif mode == 8:
+            init[i] = rng.choice([-1.0, 1.0]) * 60.0 * scale
+        else:
+            init[i] = rng.uniform(-3.0, 3.0) * scale
+
+    weight = None
+    if weight_mode == "moderate":
+        # Moderate dynamic range so every row's 1-ULP gradient difference registers in FP64 histogram sums.
+        weight = np.exp(rng.uniform(-4.0, 4.0, size=rows)).astype(np.float32)
+    elif weight_mode == "extreme":
+        # Keep max weight <= 1e12 so sigmoid=2^17 * 1e12 never overflows FP32 Hessians to Inf.
+        weight = np.exp(rng.uniform(-10.0, 10.0, size=rows)).astype(np.float32)
+        weight[::64] = 0.0
+        weight[1::64] = np.float32(float.fromhex("0x1.004p-93"))
+        weight[2::64] = 1e-30
+        weight[3::64] = 1e12
+
+    params = {
+        "device_type": "cuda",
+        "objective": "binary",
+        "sigmoid": sigmoid,
+        "is_unbalance": is_unbalance,
+        "num_leaves": 8,
+        "max_depth": 3,
+        "min_data_in_leaf": 1,
+        "min_sum_hessian_in_leaf": 0.0,
+        "learning_rate": 0.5,
+        "boost_from_average": False,
+        "use_quantized_grad": quantized,
+        "verbosity": -1,
+        "seed": 23,
+    }
+    base = "auto,grad_minmax_fuse:on" if quantized else "auto,nonquant_deterministic:on"
+    ref = _model_md5(
+        {**params, "cuda_plan": f"{base},gradient_fp64_lean:off"}, X, y, rounds=2, weight=weight, init_score=init
+    )
+    lean = _model_md5(
+        {**params, "cuda_plan": f"{base},gradient_fp64_lean:on"}, X, y, rounds=2, weight=weight, init_score=init
+    )
+    assert lean == ref, f"sigmoid={sigmoid} is_unbalance={is_unbalance} weight_mode={weight_mode} quantized={quantized}"

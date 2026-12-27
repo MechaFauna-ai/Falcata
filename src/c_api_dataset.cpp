@@ -122,6 +122,64 @@ void CheckDatasetFinished(const Dataset* dataset, const char* what) {
   }
 }
 
+// Validate compressed CSR/CSC pointer arrays before indexing into indices/data.
+// When allow_base_offset is true (streaming CSR push batches where indptr is
+// sliced into a larger CSR while indices/data stay at the base pointer and
+// nelem is the batch's non-zero count), checks monotonicity and batch width
+// (indptr[i] - indptr[0] <= nelem); otherwise enforces absolute [0, nelem] bounds.
+template <typename PtrT>
+static void ValidateCompressedPtrsTyped(const PtrT* ptr, int64_t n_major, int64_t nelem,
+                                        const int32_t* indices, const void* data, const char* what,
+                                        bool allow_base_offset) {
+  const int64_t base = static_cast<int64_t>(ptr[0]);
+  if (base < 0 || (!allow_base_offset && base > nelem)) {
+    Log::Fatal("%s: indptr[0] (%s) is out of range [0, %s].", what,
+               std::to_string(base).c_str(), std::to_string(nelem).c_str());
+  }
+  int64_t prev = base;
+  for (int64_t i = 0; i < n_major; ++i) {
+    const int64_t cur = static_cast<int64_t>(ptr[i + 1]);
+    // Short-circuit monotonicity first so cur >= prev >= base >= 0 before cur - base.
+    if (cur < prev || (allow_base_offset ? (cur - base > nelem) : (cur > nelem))) {
+      Log::Fatal("%s: invalid indptr[%s]=%s (prev=%s, base=%s, nelem=%s).",
+                 what, std::to_string(i + 1).c_str(), std::to_string(cur).c_str(),
+                 std::to_string(prev).c_str(), std::to_string(base).c_str(),
+                 std::to_string(nelem).c_str());
+    }
+    prev = cur;
+  }
+  if (prev > base && (indices == nullptr || data == nullptr)) {
+    Log::Fatal("%s: indices and data cannot be null when non-empty entries exist.", what);
+  }
+}
+
+void ValidateCompressedPtrs(const void* ptr, int ptr_type, const int32_t* indices,
+                            const void* data, int64_t nptr, int64_t nelem, const char* what,
+                            bool allow_base_offset) {
+  if (nelem < 0) {
+    Log::Fatal("%s: nelem (%s) must be non-negative.", what, std::to_string(nelem).c_str());
+  }
+  if (nptr < 1) {
+    Log::Fatal("%s: pointer array length (%s) must be at least 1.", what, std::to_string(nptr).c_str());
+  }
+  const int64_t n_major = nptr - 1;
+  if (n_major == 0) {
+    return;
+  }
+  if (ptr == nullptr) {
+    Log::Fatal("%s: pointer array cannot be null.", what);
+  }
+  if (ptr_type == C_API_DTYPE_INT32) {
+    ValidateCompressedPtrsTyped(reinterpret_cast<const int32_t*>(ptr), n_major, nelem, indices, data,
+                                what, allow_base_offset);
+  } else if (ptr_type == C_API_DTYPE_INT64) {
+    ValidateCompressedPtrsTyped(reinterpret_cast<const int64_t*>(ptr), n_major, nelem, indices, data,
+                                what, allow_base_offset);
+  } else {
+    Log::Fatal("%s: unknown indptr type %d.", what, ptr_type);
+  }
+}
+
 // CSC_RowIterator walks a column's stored rows in order and returns 0 for a row it has passed, so row
 // indices that are not strictly increasing within a column (unsorted, or a row stored twice) were read as
 // different values without any error: training and prediction silently used the wrong matrix.
@@ -366,15 +424,30 @@ static inline void PushColumnRangeTyped(const ColumnArrayDesc& col, const Datase
 
       if (handle.raw_data != nullptr) {
         float* raw = handle.raw_data + cur;
+        double* raw_d = (handle.raw_data_double != nullptr) ? (handle.raw_data_double + cur) : nullptr;
+        const double kNaN64 = std::numeric_limits<double>::quiet_NaN();
         if (mask == nullptr) {
           for (data_size_t k = 0; k < cnt; ++k) {
-            raw[k] = static_cast<float>(ConvertColumnVal<T, IsHalf, IsBool>(get_elem(cur + k), neg_is_na));
+            const double dv = ConvertColumnVal<T, IsHalf, IsBool>(get_elem(cur + k), neg_is_na);
+            raw[k] = static_cast<float>(dv);
+            if (raw_d != nullptr) {
+              raw_d[k] = dv;
+            }
           }
         } else {
           for (data_size_t k = 0; k < cnt; ++k) {
-            raw[k] = (mask[k] != 0)
-                         ? kNaNF
-                         : static_cast<float>(ConvertColumnVal<T, IsHalf, IsBool>(get_elem(cur + k), neg_is_na));
+            if (mask[k] != 0) {
+              raw[k] = kNaNF;
+              if (raw_d != nullptr) {
+                raw_d[k] = kNaN64;
+              }
+            } else {
+              const double dv = ConvertColumnVal<T, IsHalf, IsBool>(get_elem(cur + k), neg_is_na);
+              raw[k] = static_cast<float>(dv);
+              if (raw_d != nullptr) {
+                raw_d[k] = dv;
+              }
+            }
           }
         }
       }
@@ -908,6 +981,9 @@ static void PushCSCDirect(Dataset* dataset, const void* col_ptr, const int32_t* 
         if (handle.raw_data != nullptr) {
           handle.raw_data[row_idx] = static_cast<float>(val);
         }
+        if (handle.raw_data_double != nullptr) {
+          handle.raw_data_double[row_idx] = val;
+        }
       }
       if (buf_cnt > 0) {
         handle.target->PushIndexedBlock(tid, buf_cnt, row_buf, bin_buf);
@@ -924,12 +1000,18 @@ static void PushCSCDirect(Dataset* dataset, const void* col_ptr, const int32_t* 
         if (handle.raw_data != nullptr) {
           std::fill_n(handle.raw_data + r0, cnt, 0.0f);
         }
+        if (handle.raw_data_double != nullptr) {
+          std::fill_n(handle.raw_data_double + r0, cnt, 0.0);
+        }
         while (k < end && indices[k] < r1) {
           const data_size_t r = indices[k];
           const double val = static_cast<double>(data_typed[k]);
           bins[r - r0] = handle.EncodeValue(val);
           if (handle.raw_data != nullptr) {
             handle.raw_data[r] = static_cast<float>(val);
+          }
+          if (handle.raw_data_double != nullptr) {
+            handle.raw_data_double[r] = val;
           }
           ++k;
         }
@@ -1174,7 +1256,7 @@ int FLC_DatasetPushRows(DatasetHandle dataset,
   if (p_dataset->has_raw()) {
     p_dataset->ResizeRaw(p_dataset->num_data());
   }
-  const int push_threads = PreparePushThreads(p_dataset, 0);
+  [[maybe_unused]] const int push_threads = PreparePushThreads(p_dataset, 0);
   OMP_INIT_EX();
   #pragma omp parallel for num_threads(push_threads) schedule(static)
   for (int i = 0; i < nrow; ++i) {
@@ -1247,18 +1329,20 @@ int FLC_DatasetPushRowsByCSR(DatasetHandle dataset,
                               const void* data,
                               int data_type,
                               int64_t nindptr,
-                              int64_t /*nelem*/,
+                              int64_t nelem,
                               int64_t,
                               int64_t start_row) {
   API_BEGIN();
   auto p_dataset = reinterpret_cast<Dataset*>(dataset);
   Falcata::CheckCSRDataTypes(indptr_type, data_type, "Unknown data type in RowFunctionFromCSR");
   int32_t nrow = CheckedRowCount(nindptr - 1, "CSR rows to push");
+  Falcata::ValidateCompressedPtrs(indptr, indptr_type, indices, data, nindptr, nelem,
+                                  "FLC_DatasetPushRowsByCSR", true);
   CheckPushRowRange(p_dataset, start_row, nrow);
   if (p_dataset->has_raw()) {
     p_dataset->ResizeRaw(p_dataset->num_data());
   }
-  const int push_threads = PreparePushThreads(p_dataset, 0);
+  [[maybe_unused]] const int push_threads = PreparePushThreads(p_dataset, 0);
   PushCSRToDataset(p_dataset, indptr, indptr_type, indices, data, data_type,
                    nrow, static_cast<data_size_t>(start_row), push_threads);
   if (!p_dataset->wait_for_manual_finish() && (start_row + nrow == static_cast<int64_t>(p_dataset->num_data()))) {
@@ -1274,7 +1358,7 @@ int FLC_DatasetPushRowsByCSRWithMetadata(DatasetHandle dataset,
                                           const void* data,
                                           int data_type,
                                           int64_t nindptr,
-                                          int64_t /*nelem*/,
+                                          int64_t nelem,
                                           int64_t start_row,
                                           const float* labels,
                                           const float* weights,
@@ -1291,6 +1375,8 @@ int FLC_DatasetPushRowsByCSRWithMetadata(DatasetHandle dataset,
   auto p_dataset = reinterpret_cast<Dataset*>(dataset);
   Falcata::CheckCSRDataTypes(indptr_type, data_type, "Unknown data type in RowFunctionFromCSR");
   int32_t nrow = CheckedRowCount(nindptr - 1, "CSR rows to push");
+  Falcata::ValidateCompressedPtrs(indptr, indptr_type, indices, data, nindptr, nelem,
+                                  "FLC_DatasetPushRowsByCSRWithMetadata", true);
   CheckPushRowRange(p_dataset, start_row, nrow);
   if (p_dataset->has_raw()) {
     p_dataset->ResizeRaw(p_dataset->num_data());
@@ -2430,7 +2516,7 @@ int FLC_DatasetCreateFromCSR(const void* indptr,
                               const void* data,
                               int data_type,
                               int64_t nindptr,
-                              int64_t /*nelem*/,
+                              int64_t nelem,
                               int64_t num_col,
                               const char* parameters,
                               const DatasetHandle reference,
@@ -2449,6 +2535,7 @@ int FLC_DatasetCreateFromCSR(const void* indptr,
   std::unique_ptr<Dataset> ret;
   Falcata::CheckCSRDataTypes(indptr_type, data_type, "Unknown data type in RowFunctionFromCSR");
   int32_t nrow = CheckedRowCount(nindptr - 1, "FLC_DatasetCreateFromCSR");
+  Falcata::ValidateCompressedPtrs(indptr, indptr_type, indices, data, nindptr, nelem, "FLC_DatasetCreateFromCSR");
   if (reference == nullptr) {
     // sample data first
     auto sample_indices = CreateSampleIndices(nrow, config);
@@ -2579,10 +2666,11 @@ int FLC_DatasetCreateFromCSC(const void* col_ptr,
   CheckNoMissingSentinel(config, "CSC");
   std::unique_ptr<Dataset> ret;
   int32_t nrow = CheckedRowCount(num_row, "FLC_DatasetCreateFromCSC");
-  CheckCSCRowIndicesSorted(col_ptr, col_ptr_type, indices, ncol_ptr, nelem, "FLC_DatasetCreateFromCSC");
   if (ncol_ptr > 1) {
     Falcata::CheckCSRDataTypes(col_ptr_type, data_type, "Unknown data type in CSC matrix");
   }
+  Falcata::ValidateCompressedPtrs(col_ptr, col_ptr_type, indices, data, ncol_ptr, nelem, "FLC_DatasetCreateFromCSC");
+  CheckCSCRowIndicesSorted(col_ptr, col_ptr_type, indices, ncol_ptr, nelem, "FLC_DatasetCreateFromCSC");
   if (reference == nullptr) {
     // sample data first
     auto sample_indices = CreateSampleIndices(nrow, config);
@@ -2854,10 +2942,15 @@ void DatasetCreateFromArrowChunkedArray(ArrowChunkedArray& chunked_array,
               }
               if (handle.raw_data != nullptr) {
                 float* raw = handle.raw_data + cur;
+                double* raw_d = (handle.raw_data_double != nullptr) ? (handle.raw_data_double + cur) : nullptr;
                 for (data_size_t k = 0; k < cnt; ++k) {
-                  raw[k] = (!has_nulls || ArrowBitGet(validity, bit_off + local0 + k))
-                               ? static_cast<float>(ArrowBitGet(bits, bit_off + local0 + k))
-                               : static_cast<float>(kNaN);
+                  const double dv = (!has_nulls || ArrowBitGet(validity, bit_off + local0 + k))
+                                        ? static_cast<double>(ArrowBitGet(bits, bit_off + local0 + k))
+                                        : kNaN;
+                  raw[k] = static_cast<float>(dv);
+                  if (raw_d != nullptr) {
+                    raw_d[k] = dv;
+                  }
                 }
               }
             } else {
@@ -2900,16 +2993,25 @@ void DatasetCreateFromArrowChunkedArray(ArrowChunkedArray& chunked_array,
               }
               if (handle.raw_data != nullptr) {
                 float* raw = handle.raw_data + cur;
+                double* raw_d = (handle.raw_data_double != nullptr) ? (handle.raw_data_double + cur) : nullptr;
                 // Cast via double to match PushOneValue's ArrowT->double->float rounding for 64-bit ints.
                 if (!has_nulls) {
                   for (data_size_t k = 0; k < cnt; ++k) {
-                    raw[k] = static_cast<float>(static_cast<double>(ptr[k]));
+                    const double dv = static_cast<double>(ptr[k]);
+                    raw[k] = static_cast<float>(dv);
+                    if (raw_d != nullptr) {
+                      raw_d[k] = dv;
+                    }
                   }
                 } else {
                   for (data_size_t k = 0; k < cnt; ++k) {
-                    raw[k] = ArrowBitGet(validity, bit_off + local0 + k)
-                                 ? static_cast<float>(static_cast<double>(ptr[k]))
-                                 : static_cast<float>(kNaN);
+                    const double dv = ArrowBitGet(validity, bit_off + local0 + k)
+                                          ? static_cast<double>(ptr[k])
+                                          : kNaN;
+                    raw[k] = static_cast<float>(dv);
+                    if (raw_d != nullptr) {
+                      raw_d[k] = dv;
+                    }
                   }
                 }
               }

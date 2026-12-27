@@ -40,9 +40,30 @@ class RF : public GBDT {
 
   ~RF() {}
 
+  static void CheckBreimanConfig(const Config& config) {
+    if (!config.rf_breiman_leaves) {
+      return;
+    }
+    if (config.honest) {
+      Log::Fatal("rf_breiman_leaves=true is not supported with honest=true.");
+    }
+    if (config.linear_tree) {
+      Log::Fatal("rf_breiman_leaves=true is not supported with linear_tree=true.");
+    }
+    if (config.device_type == std::string("cuda") && config.num_gpu > 1) {
+      Log::Fatal("rf_breiman_leaves=true is not supported with multi-GPU (num_gpu > 1).");
+    }
+    for (const int8_t mc : config.monotone_constraints) {
+      if (mc != 0) {
+        Log::Fatal("rf_breiman_leaves=true is not supported with monotone_constraints.");
+      }
+    }
+  }
+
   void Init(const Config* config, const Dataset* train_data, const ObjectiveFunction* objective_function,
     const std::vector<const Metric*>& training_metrics) override {
     CheckSamplingConfig(*config);
+    CheckBreimanConfig(*config);
     GBDT::Init(config, train_data, objective_function, training_metrics);
 
     if (num_init_iteration_ > 0) {
@@ -69,7 +90,11 @@ class RF : public GBDT {
   /*! \brief A random forest needs each tree to see a different sample of rows or features */
   static void CheckSamplingConfig(const Config& config) {
     if (config.data_sample_strategy == std::string("bagging")) {
-      const bool row_bagging = config.bagging_freq > 0 && config.bagging_fraction < 1.0f && config.bagging_fraction > 0.0f;
+      const bool has_balanced_bagging =
+          (config.pos_bagging_fraction < 1.0 && config.pos_bagging_fraction > 0.0) ||
+          (config.neg_bagging_fraction < 1.0 && config.neg_bagging_fraction > 0.0);
+      const bool row_bagging = config.bagging_freq > 0 &&
+          ((config.bagging_fraction < 1.0f && config.bagging_fraction > 0.0f) || has_balanced_bagging);
       const bool feature_bagging = config.feature_fraction < 1.0f && config.feature_fraction > 0.0f;
       if (!row_bagging && !feature_bagging) {
         Log::Fatal("boosting=rf needs each tree to see a sample: set bagging_freq > 0 with 0 < bagging_fraction < 1, "
@@ -82,13 +107,22 @@ class RF : public GBDT {
   }
 
   void ResetConfig(const Config* config) override {
+    config->CheckMultiGPUBoostingSupport();
+    if (train_data_ != nullptr && config_ != nullptr &&
+        config->device_type == std::string("cuda") &&
+        config->num_gpu > 1 &&
+        (config_->device_type != std::string("cuda") || config_->num_gpu <= 1)) {
+      Log::Fatal("Cannot change num_gpu from %d to %d via ResetConfig; create a new Booster with num_gpu=%d.",
+                 config_->num_gpu, config->num_gpu, config->num_gpu);
+    }
     CheckSamplingConfig(*config);
+    CheckBreimanConfig(*config);
     // the rounds grown ahead were grown under the old config: dropped (and the slots take the new one below)
     ResetForest(true);
     GBDT::ResetConfig(config);
     #ifdef USE_CUDA
     if (forest_trainer_ != nullptr) {
-      if (ForestBatchedUsable()) {
+      if (ForestGrowthUsable()) {
         forest_trainer_->ResetConfig(config_.get());
       } else {
         forest_trainer_.reset();
@@ -97,14 +131,44 @@ class RF : public GBDT {
     #endif  // USE_CUDA
     // not shrinkage rate for the RF
     shrinkage_rate_ = 1.0f;
+    breiman_stats_cached_ = false;
+  }
+
+  void SetAllowedFeatures(const std::vector<uint8_t>& allowed_raw_mask) override {
+    // Rewind/drop any speculatively grown forest rounds before installing the new mask.
+    ResetForest(true);
+    GBDT::SetAllowedFeatures(allowed_raw_mask);
+    #ifdef USE_CUDA
+    if (forest_trainer_ != nullptr) {
+      forest_trainer_->SetAllowedFeatures(allowed_raw_mask);
+    }
+    #endif  // USE_CUDA
+  }
+
+  void SetRowMult(const uint8_t* row_mult, data_size_t num_data) override {
+    if (!models_.empty()) {
+      Log::Fatal("Cannot change row_mult on boosting=rf after trees have already been trained");
+    }
+    GBDT::SetRowMult(row_mult, num_data);
+    breiman_stats_cached_ = false;
+    ResetForest(true);
+    Boosting();
+  }
+
+  void SetFeatureViews(const std::vector<const Dataset*>& views) override {
+    FlushDeferredTrainTrees();
+    ResetForest(true);
+    GBDT::SetFeatureViews(views);
   }
 
   void ResetTrainingData(const Dataset* train_data, const ObjectiveFunction* objective_function,
     const std::vector<const Metric*>& training_metrics) override {
+    const bool train_data_changed = (train_data != train_data_);
     SyncTrainScore();
     ResetForest();
+    breiman_stats_cached_ = false;
     GBDT::ResetTrainingData(train_data, objective_function, training_metrics);
-    if (iter_ + num_init_iteration_ > 0) {
+    if (train_data_changed && iter_ + num_init_iteration_ > 0) {
       for (int cur_tree_id = 0; cur_tree_id < num_tree_per_iteration_; ++cur_tree_id) {
         train_score_updater_->MultiplyScore(1.0f / (iter_ + num_init_iteration_), cur_tree_id);
       }
@@ -142,7 +206,11 @@ class RF : public GBDT {
                                static_cast<size_t>(num_data_));
       }
       SynchronizeCUDADevice(__FILE__, __LINE__);  // as the synchronous upload did: the columns before any stream reads
+      if (data_sample_strategy_ != nullptr && data_sample_strategy_->RowMultHasGt1()) {
+        objective_function_->InvalidateConstHessCache();
+      }
       objective_function_->GetGradients(cuda_scores.RawData(), gradients_pointer_, hessians_pointer_);
+      ApplyRowMultToGradients(gradients_pointer_, hessians_pointer_);
       SynchronizeCUDADevice(__FILE__, __LINE__);
       return;
     }
@@ -157,20 +225,23 @@ class RF : public GBDT {
     }
     objective_function_->
       GetGradients(tmp_scores.data(), gradients_.data(), hessians_.data());
+    ApplyRowMultToGradients(gradients_.data(), hessians_.data());
   }
 
   bool TrainOneIter(const score_t* gradients, const score_t* hessians) override {
     CHECK_EQ(gradients, nullptr);
     CHECK_EQ(hessians, nullptr);
     #ifdef USE_CUDA
-    if (!forest_rounds_.empty() || ForestBatchedUsable()) {
+    if (!forest_rounds_.empty() || ForestGrowthUsable()) {
       if (TrainOneIterForest()) {
         return false;
       }
     }
     #endif  // USE_CUDA
+    ScopedFeatureViewGuard feature_view_guard(this, iter_);
     // bagging logic
     data_sample_strategy_ ->Bagging(iter_, tree_learner_.get(), gradients_.data(), hessians_.data());
+    SyncBaggingToActiveFeatureView();
     const bool is_use_subset = data_sample_strategy_->is_use_subset();
     const data_size_t bag_data_cnt = data_sample_strategy_->bag_data_cnt();
     const std::vector<data_size_t, Common::AlignmentAllocator<data_size_t, kAlignedSize>>& bag_data_indices = data_sample_strategy_->bag_data_indices();
@@ -215,6 +286,12 @@ class RF : public GBDT {
         // guard). The tree then keeps output 0 and carries the class bias alone.
         grown = global_bag_data_cnt > 0 && train_data_->num_features() > 0;
         if (grown) {
+          if (static_cast<size_t>(cur_tree_id) < next_iter_shared_feature_samples_.size() &&
+              !next_iter_shared_feature_samples_[static_cast<size_t>(cur_tree_id)].empty()) {
+            tree_learner_->SetNextTreeFeatureSample(
+                next_iter_shared_feature_samples_[static_cast<size_t>(cur_tree_id)]);
+          }
+          tree_learner_->SetNextQuantEfSlot(cur_tree_id);
           new_tree.reset(tree_learner_->Train(grad, hess, false));
           if (new_tree->num_leaves() == 1 && !std::isfinite(new_tree->LeafOutput(0))) {
             // a root that could not split and has no hessian mass (e.g. every in-bag weight
@@ -241,12 +318,18 @@ class RF : public GBDT {
           renew_score = cuda_init_score_.RawData() + offset;
         }
         #endif  // USE_CUDA
-        if (grown) {
-          tree_learner_->RenewTreeOutput(new_tree.get(), objective_function_, residual_getter,
-            num_data_, bag_data_indices.data(), bag_data_cnt, renew_score);
-        }
-        if (std::fabs(init_scores_[cur_tree_id]) > kEpsilon) {
-          new_tree->AddBias(init_scores_[cur_tree_id]);
+        const bool use_breiman = IsBreimanBinaryRF();
+        if (use_breiman) {
+          ApplyBreimanBinaryRFLeaves(tree_learner_.get(), new_tree.get(), cur_tree_id,
+                                     bag_data_indices.data(), bag_data_cnt, grown);
+        } else {
+          if (grown) {
+            tree_learner_->RenewTreeOutputForClass(cur_tree_id, new_tree.get(), objective_function_, residual_getter,
+              num_data_, bag_data_indices.data(), bag_data_cnt, renew_score);
+          }
+          if (std::fabs(init_scores_[cur_tree_id]) > kEpsilon) {
+            new_tree->AddBias(init_scores_[cur_tree_id]);
+          }
         }
         // update score
         // as GBDT: a non-finite leaf (e.g. every in-bag weight 0, so 0/0) stops training with
@@ -283,9 +366,11 @@ class RF : public GBDT {
         AddTreeToAveragedScores(new_tree.get(), cur_tree_id, iter_ + num_init_iteration_);
       }
       // add model
-      models_.push_back(std::move(new_tree));
+      PushModelTree(std::move(new_tree));
     }
+    next_iter_shared_feature_samples_.clear();
     InvalidateFlatForest();
+    iter_birth_views_.push_back(train_data_);
     ++iter_;
     return false;
   }
@@ -294,6 +379,8 @@ class RF : public GBDT {
     if (iter_ <= 0) {
       return;
     }
+    // Validate birth view BEFORE mutating any tree or score state (strong exception safety).
+    const Dataset* birth_view = FeatureViewForIteration(iter_ - 1);
     SyncTrainScore();
     ResetForest(true);  // the trees grown ahead belong to rounds after the one rolled back
     int cur_iter = iter_ + num_init_iteration_ - 1;
@@ -302,7 +389,14 @@ class RF : public GBDT {
       auto curr_tree = cur_iter * num_tree_per_iteration_ + cur_tree_id;
       models_[curr_tree]->Shrinkage(-1.0);
       MultiplyScore(cur_tree_id, (iter_ + num_init_iteration_));
+      const Dataset* prev_updater_data = train_score_updater_->data();
+      if (birth_view != prev_updater_data) {
+        train_score_updater_->SetData(birth_view);
+      }
       train_score_updater_->AddScore(models_[curr_tree].get(), cur_tree_id);
+      if (birth_view != prev_updater_data) {
+        train_score_updater_->SetData(prev_updater_data);
+      }
       for (auto& score_updater : valid_score_updater_) {
         score_updater->AddScore(models_[curr_tree].get(), cur_tree_id);
       }
@@ -311,10 +405,13 @@ class RF : public GBDT {
     }
     // remove model
     for (int cur_tree_id = 0; cur_tree_id < num_tree_per_iteration_; ++cur_tree_id) {
-      models_.pop_back();
+      PopModelTree();
     }
     InvalidateFlatForest();
     --iter_;
+    if (iter_birth_views_.size() > static_cast<size_t>(iter_)) {
+      iter_birth_views_.resize(static_cast<size_t>(iter_));
+    }
   }
 
   /*!
@@ -444,7 +541,8 @@ class RF : public GBDT {
    */
   bool DeferTrainScore() const {
     #ifdef USE_CUDA
-    return boosting_on_gpu_ && !train_score_read_ && FalcataPlan::Get().rf_lazy_train_score &&
+    return boosting_on_gpu_ && !train_score_read_ && feature_view_datasets_.empty() &&
+           FalcataPlan::Get().rf_lazy_train_score &&
            config_->num_gpu <= 1 && !linear_tree_ &&
            train_data_->has_cuda_column_data() && train_data_->cuda_column_data()->has_original_column_view();
     #else
@@ -517,46 +615,6 @@ class RF : public GBDT {
 
   #ifdef USE_CUDA
   /*!
-   * \brief cuda_plan key forest_batched: whether this training grows its rounds in groups (CUDAForestTrainer): one
-   *        CUDA device and the single-GPU learner, the device objective, bagging (or no row sampling), and nothing
-   *        that couples a tree to the trees grown before it on the same learner or to a sampler's shared stream
-   *        (CEGB's coupled feature penalty, per-node draws from the shared stream, compact prefill), no linear trees,
-   *        forced splits or vector leaves
-   */
-  bool ForestBatchedUsable() const {
-    const FalcataPlan& plan = FalcataPlan::Get();
-    const bool cegb = !(config_->cegb_tradeoff >= 1.0f && config_->cegb_penalty_split <= 0.0f &&
-                        config_->cegb_penalty_feature_coupled.empty() && config_->cegb_penalty_feature_lazy.empty());
-    const bool shared_stream_bynode = config_->feature_fraction_bynode < 1.0 &&
-      (!plan.level_bynode_masks || !config_->interaction_constraints_vector.empty());
-    // the device sampler keyed by the round (no state carried from one round's bag to the next): every round
-    // re-bags, or no round does; not by query, not balanced (the host sampler's stream)
-    const bool bagging = config_->bagging_freq > 0 && config_->bagging_fraction < 1.0;
-    const bool keyed_bags = !config_->bagging_by_query && config_->pos_bagging_fraction >= 1.0 &&
-      config_->neg_bagging_fraction >= 1.0 && (!bagging || config_->bagging_freq == 1);
-    // a round's out-of-bag rows are scored after the group is grown, against the original columns (see
-    // RestoreTrainOriginalColumnView); with every column in each tree's view any slot's view serves as well
-    const bool oob_view = config_->feature_fraction >= 1.0 ||
-      (train_data_->has_cuda_column_data() && train_data_->cuda_column_data()->has_original_column_view());
-    return plan.forest_batched && config_->device_type == std::string("cuda") && config_->num_gpu <= 1 && oob_view &&
-           boosting_on_gpu_ && config_->data_sample_strategy == std::string("bagging") && !config_->linear_tree &&
-           config_->forcedsplits_filename.empty() && config_->tree_mode != std::string("vector_leaf") && !cegb &&
-           !shared_stream_bynode && keyed_bags && !(plan.compact_prefill && !plan.compact_prefill_dt) &&
-           CUDAForestTrainer::Supports(tree_learner_.get());
-  }
-
-  /*! \brief Put the train data's original per-column view back when a packed per-tree view is in force */
-  void RestoreTrainOriginalColumnView() const {
-    if (!train_data_->has_cuda_column_data()) {
-      return;
-    }
-    CUDAColumnData* columns = const_cast<CUDAColumnData*>(train_data_->cuda_column_data());
-    if (columns->packed_column_view_active() && columns->has_original_column_view()) {
-      columns->RestoreOriginalColumnView();
-    }
-  }
-
-  /*!
    * \brief Train round iter_ from the trees grown ahead, growing the next group first when none are left (cuda_plan
    *        key forest_batched). Returns false when the group could not be grown in parallel (too little memory for a
    *        round's class trees): the caller trains the round sequentially.
@@ -585,12 +643,18 @@ class RF : public GBDT {
           renew_score = cuda_init_score_.RawData() + offset;
         }
         // the slot's partition still holds this tree's leaves: no slot grows a second tree before its group is used up
-        if (round.bag_cnt > 0 && train_data_->num_features() > 0) {
-          learner->RenewTreeOutput(new_tree.get(), objective_function_, residual_getter,
-            num_data_, nullptr, round.bag_cnt, renew_score);
-        }
-        if (std::fabs(init_scores_[cur_tree_id]) > kEpsilon) {
-          new_tree->AddBias(init_scores_[cur_tree_id]);
+        const bool use_breiman = IsBreimanBinaryRF();
+        const bool grown_slot = round.bag_cnt > 0 && train_data_->num_features() > 0;
+        if (use_breiman) {
+          ApplyBreimanBinaryRFLeaves(learner, new_tree.get(), cur_tree_id, nullptr, round.bag_cnt, grown_slot);
+        } else {
+          if (round.bag_cnt > 0 && train_data_->num_features() > 0) {
+            learner->RenewTreeOutputForClass(cur_tree_id, new_tree.get(), objective_function_, residual_getter,
+              num_data_, nullptr, round.bag_cnt, renew_score);
+          }
+          if (std::fabs(init_scores_[cur_tree_id]) > kEpsilon) {
+            new_tree->AddBias(init_scores_[cur_tree_id]);
+          }
         }
         CheckTreeOutputsAreFinite(new_tree.get(), iter_, cur_tree_id);
         const int num_averaged = iter_ + num_init_iteration_;
@@ -630,7 +694,7 @@ class RF : public GBDT {
         FlushDeferredTrainTrees();
         AddTreeToAveragedScores(new_tree.get(), cur_tree_id, iter_ + num_init_iteration_);
       }
-      models_.push_back(std::move(new_tree));
+      PushModelTree(std::move(new_tree));
     }
     InvalidateFlatForest();
     ++iter_;
@@ -723,7 +787,7 @@ class RF : public GBDT {
         const size_t offset = static_cast<size_t>(c) * num_data_;
         round.slots[c] = r * per_round + k;
         jobs.push_back({round.slots[c], round.bag, round.bag_cnt, gradients_pointer_ + offset,
-                        hessians_pointer_ + offset});
+                        hessians_pointer_ + offset, c});
       }
       forest_rounds_.push_back(std::move(round));
     }
@@ -849,7 +913,105 @@ class RF : public GBDT {
 
   std::vector<score_t> tmp_grad_;
   std::vector<score_t> tmp_hess_;
+  bool IsBreimanBinaryRF() const {
+    return config_->rf_breiman_leaves && num_tree_per_iteration_ == 1 &&
+           (config_->objective == std::string("binary") || config_->objective == std::string("binary_logloss")) &&
+           config_->focal_gamma <= 0.0 && config_->focal_alpha < 0.0 &&
+           config_->asl_gamma_neg <= 0.0 && config_->binary_pos_margin <= 0.0;
+  }
+
+  void ApplyBreimanBinaryRFLeaves(TreeLearner* learner, Tree* tree, int /*cur_tree_id*/,
+                                  const data_size_t* bag_indices, data_size_t bag_cnt, bool grown) const {
+    if (tree == nullptr || tree->num_leaves() <= 0) {
+      return;
+    }
+    const label_t* labels = train_data_->metadata().label();
+    const label_t* weights = train_data_->metadata().weights();
+    const uint8_t* base_rm = (data_sample_strategy_ != nullptr) ? data_sample_strategy_->host_row_mult() : nullptr;
+    const uint8_t* eff_rm =
+        (data_sample_strategy_ != nullptr) ? data_sample_strategy_->effective_host_row_mult() : nullptr;
+    // Cache class weights and weighted training positive rate once per (train_data_, base_rm, is_unbalance, scale_pos_weight)
+    // so we neither recount all n rows per tree nor depend on boost_from_average / init_scores_.
+    if (!breiman_stats_cached_ || breiman_stats_rm_ptr_ != base_rm || breiman_stats_data_ != train_data_ ||
+        breiman_stats_unbal_ != config_->is_unbalance || breiman_stats_spw_ != config_->scale_pos_weight) {
+      double w_neg = 1.0;
+      double w_pos = 1.0;
+      double sum_pos = 0.0;
+      double sum_neg = 0.0;
+      double cnt_pos = 0.0;
+      double cnt_neg = 0.0;
+      if (labels != nullptr) {
+        for (data_size_t i = 0; i < num_data_; ++i) {
+          const uint8_t rm = (base_rm != nullptr) ? base_rm[i] : 1u;
+          if (rm == 0u) continue;
+          double w = (weights != nullptr) ? static_cast<double>(weights[i]) : 1.0;
+          if (rm > 1u) w *= static_cast<double>(rm);
+          if (labels[i] > 0) {
+            cnt_pos += 1.0;
+            sum_pos += w;
+          } else {
+            cnt_neg += 1.0;
+            sum_neg += w;
+          }
+        }
+      }
+      if (Network::num_machines() > 1) {
+        std::vector<double> global_stats = {sum_pos, sum_neg, cnt_pos, cnt_neg};
+        global_stats = Network::GlobalSum(&global_stats);
+        sum_pos = global_stats[0];
+        sum_neg = global_stats[1];
+        cnt_pos = global_stats[2];
+        cnt_neg = global_stats[3];
+      }
+      if (config_->is_unbalance && cnt_pos > 0.0 && cnt_neg > 0.0) {
+        if (cnt_pos > cnt_neg) {
+          w_neg = cnt_pos / cnt_neg;
+        } else {
+          w_pos = cnt_neg / cnt_pos;
+        }
+      }
+      w_pos *= static_cast<double>(config_->scale_pos_weight);
+      const double wp_num = w_pos * sum_pos;
+      const double wp_den = wp_num + w_neg * sum_neg;
+      breiman_w_neg_ = w_neg;
+      breiman_w_pos_ = w_pos;
+      breiman_prior_ = (wp_den > 0.0) ? (wp_num / wp_den) : 0.5;
+      breiman_stats_rm_ptr_ = base_rm;
+      breiman_stats_data_ = train_data_;
+      breiman_stats_unbal_ = config_->is_unbalance;
+      breiman_stats_spw_ = config_->scale_pos_weight;
+      breiman_stats_cached_ = true;
+    }
+    const double sig = static_cast<double>(config_->sigmoid);
+    if (!grown) {
+      const double bp = std::min(1.0 - 1e-6, std::max(1e-6, breiman_prior_));
+      const double inv_sig = (std::fabs(sig) > kEpsilon) ? (1.0 / sig) : 1.0;
+      tree->SetLeafOutput(0, std::log(bp / (1.0 - bp)) * inv_sig);
+      #ifdef USE_CUDA
+      if (tree->is_cuda_tree()) {
+        static_cast<CUDATree*>(tree)->SyncLeafOutputFromHostToCUDA();
+      }
+      #endif  // USE_CUDA
+      return;
+    }
+    learner->RenewTreeOutputBreimanBinary(
+        tree, labels, weights, eff_rm, breiman_prior_, config_->rf_leaf_smoothing,
+        sig, breiman_w_neg_, breiman_w_pos_, num_data_, bag_indices, bag_cnt);
+  }
+
+  mutable bool breiman_stats_cached_ = false;
+  mutable const uint8_t* breiman_stats_rm_ptr_ = nullptr;
+  mutable const Dataset* breiman_stats_data_ = nullptr;
+  mutable bool breiman_stats_unbal_ = false;
+  mutable double breiman_stats_spw_ = 1.0;
+  mutable double breiman_w_neg_ = 1.0;
+  mutable double breiman_w_pos_ = 1.0;
+  mutable double breiman_prior_ = 0.5;
+
+ protected:
   std::vector<double> init_scores_;
+
+ private:
   /*! \brief Trees not yet added to the train score, oldest first (rf_lazy_train_score) */
   mutable std::vector<DeferredTrainTree> deferred_train_trees_;
   /*! \brief Whether the train score was read during training (rf_lazy_train_score: then no more deferral) */

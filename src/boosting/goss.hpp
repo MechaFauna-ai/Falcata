@@ -9,9 +9,13 @@
 
 #include <Falcata/utils/array_args.h>
 #include <Falcata/sample_strategy.h>
+#if defined(USE_CUDA) && !defined(SCORE_T_USE_DOUBLE)
+#include <Falcata/cuda/cuda_bagging.hpp>
+#endif  // USE_CUDA && !SCORE_T_USE_DOUBLE
 
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <string>
 #include <vector>
 
@@ -19,9 +23,11 @@ namespace Falcata {
 
 class GOSSStrategy : public SampleStrategy {
  public:
-  GOSSStrategy(const Config* config, const Dataset* train_data, int num_tree_per_iteration) {
+  GOSSStrategy(const Config* config, const Dataset* train_data,
+               const ObjectiveFunction* objective_function, int num_tree_per_iteration) {
     config_ = config;
     train_data_ = train_data;
+    objective_function_ = objective_function;
     num_tree_per_iteration_ = num_tree_per_iteration;
     num_data_ = train_data->num_data();
   }
@@ -35,8 +41,47 @@ class GOSSStrategy : public SampleStrategy {
     // the same truncated 1 / learning_rate, compared in double: it exceeds INT_MAX for learning_rate < ~4.7e-10, where the
     // cast to int was undefined behaviour (on x86 it gave INT_MIN, so GOSS sampled from the first iteration, not never)
     if (iter < std::floor(1.0 / config_->learning_rate)) {
+      // Always release any active bag on the current learner (important when rotating
+      // feature views switch between separate tree learners after a learning_rate reset).
+      tree_learner->SetBaggingData(nullptr, nullptr, num_data_);
       return;
     }
+    #if defined(USE_CUDA) && !defined(SCORE_T_USE_DOUBLE)
+    const bool gradients_on_cuda =
+        config_->device_type == std::string("cuda") &&
+        objective_function_ != nullptr &&
+        objective_function_->IsCUDAObjective() &&
+        config_->boosting != std::string("rf");
+    if (gradients_on_cuda) {
+      const data_size_t top_k = std::max<data_size_t>(1, static_cast<data_size_t>(num_data_ * config_->top_rate));
+      const data_size_t other_k = static_cast<data_size_t>(num_data_ * config_->other_rate);
+      if (num_data_ <= 0 || top_k >= num_data_ || other_k >= num_data_ - top_k) {
+        bag_data_cnt_ = num_data_;
+        tree_learner->SetBaggingData(nullptr, nullptr, num_data_);
+        return;
+      }
+      if (cuda_bag_data_indices_.Size() < static_cast<size_t>(num_data_)) {
+        cuda_bag_data_indices_.ResizeDiscard(static_cast<size_t>(num_data_));
+      }
+      if (cuda_bag_pinned_cnt_ == nullptr) {
+        AllocatePinnedMappedHost(reinterpret_cast<void**>(&cuda_bag_pinned_cnt_),
+                                 sizeof(data_size_t), __FILE__, __LINE__);
+        cuda_bag_mapped_cnt_device_ = static_cast<data_size_t*>(MappedHostDevicePointer(cuda_bag_pinned_cnt_));
+      }
+      bag_data_cnt_ = CUDAGOSSSample(
+          num_data_, num_tree_per_iteration_, config_->top_rate, config_->other_rate,
+          iter, config_->bagging_seed, gradients, hessians,
+          &cuda_goss_keys_, &cuda_goss_hist_, &cuda_goss_meta_,
+          &cuda_bag_scratch_, &cuda_bag_block_buffer_,
+          cuda_bag_data_indices_.RawData(),
+          cuda_bag_pinned_cnt_, cuda_bag_mapped_cnt_device_);
+      tree_learner->SetBaggingData(
+          nullptr,
+          (bag_data_cnt_ < num_data_) ? cuda_bag_data_indices_.RawData() : nullptr,
+          bag_data_cnt_);
+      return;
+    }
+    #endif  // USE_CUDA && !SCORE_T_USE_DOUBLE
     data_size_t left_cnt = 0;
     if (config_->deterministic) {
       // Helper picks the top_rate threshold and draws the other rows per block, and the
@@ -71,7 +116,10 @@ class GOSSStrategy : public SampleStrategy {
       #ifdef USE_CUDA
       if (config_->device_type == std::string("cuda")) {
         CopyFromHostToCUDADevice<data_size_t>(cuda_bag_data_indices_.RawData(), bag_data_indices_.data(), static_cast<size_t>(num_data_), __FILE__, __LINE__);
-        tree_learner->SetBaggingData(nullptr, cuda_bag_data_indices_.RawData(), bag_data_cnt_);
+        tree_learner->SetBaggingData(
+          nullptr,
+          (bag_data_cnt_ < num_data_) ? cuda_bag_data_indices_.RawData() : nullptr,
+          bag_data_cnt_);
       } else {
       #endif  // USE_CUDA
         tree_learner->SetBaggingData(nullptr, bag_data_indices_.data(), bag_data_cnt_);
@@ -117,8 +165,16 @@ class GOSSStrategy : public SampleStrategy {
     bag_data_indices_.resize(num_data_);
     bagging_runner_.ReSize(num_data_);
     ResetBaggingRands(is_change_dataset);
+    const bool was_use_subset = is_use_subset_;
     is_use_subset_ = false;
-    if (config_->device_type != std::string("metal") &&
+    const bool need_no_subset =
+        disable_subset_bagging_ ||
+        config_->device_type == std::string("cuda") ||
+        config_->device_type == std::string("metal") ||
+        config_->era_split_mode != std::string("none") ||
+        !config_->cegb_penalty_feature_lazy.empty() ||
+        !config_->cegb_penalty_feature_coupled.empty();
+    if (!need_no_subset &&
         config_->top_rate + config_->other_rate <= 0.5) {
       auto bag_data_cnt = static_cast<data_size_t>((config_->top_rate + config_->other_rate) * num_data_);
       bag_data_cnt = std::max(1, bag_data_cnt);
@@ -131,6 +187,8 @@ class GOSSStrategy : public SampleStrategy {
         tmp_subset_->CopyFeatureMapperFrom(train_data_);
       }
       is_use_subset_ = true;
+    } else if (was_use_subset) {
+      tmp_subset_.reset();
     }
     // flag to not bagging first
     bag_data_cnt_ = num_data_;
@@ -140,7 +198,20 @@ class GOSSStrategy : public SampleStrategy {
     return true;
   }
 
+  bool SupportsCUDABagging() const override {
+    #ifdef SCORE_T_USE_DOUBLE
+    return false;
+    #else
+    return true;
+    #endif  // SCORE_T_USE_DOUBLE
+  }
+
  private:
+#if defined(USE_CUDA) && !defined(SCORE_T_USE_DOUBLE)
+  CUDAVector<uint32_t> cuda_goss_keys_;
+  CUDAVector<uint32_t> cuda_goss_hist_;
+  CUDAVector<uint32_t> cuda_goss_meta_;
+#endif  // USE_CUDA && !SCORE_T_USE_DOUBLE
   data_size_t Helper(data_size_t start, data_size_t cnt, data_size_t* buffer, score_t* gradients, score_t* hessians) {
     if (cnt <= 0) {
       return 0;

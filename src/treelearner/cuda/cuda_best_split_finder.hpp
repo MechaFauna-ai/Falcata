@@ -48,6 +48,7 @@ inline bool FalcataFP32GainEnabled() { return FalcataFP32GainEnabledFlag(); }
 
 struct SplitFindTask {
   int inner_feature_index;
+  int real_feature_index;
   // monotone constraint for the (real) feature underlying this task:
   // -1 decreasing, +1 increasing, 0 none. Always 0 for categorical tasks.
   int8_t monotone_type;
@@ -57,6 +58,9 @@ struct SplitFindTask {
   bool assume_out_default_left;
   bool is_categorical;
   bool is_one_hot;
+  // True when feature_missing_type_ != MissingType::None (preserved even for <= 2-bin numerical
+  // features where skip_default_bin and na_as_missing are cleared).
+  bool has_missing;
   uint32_t hist_offset;
   uint8_t mfb_offset;
   uint32_t num_bin;
@@ -126,6 +130,10 @@ class CUDABestSplitFinder {
    *  decides the size */
   void SetHessianRidgeQuanta(const double quanta) { hessian_ridge_quanta_ = quanta; }
 
+  /*! \brief Per-tree counter for stateless Philox extra_trees draws on the level-batched / device_tree paths. */
+  uint32_t extra_tree_counter() const { return extra_tree_counter_; }
+  void SetExtraTreeCounter(const uint32_t counter) { extra_tree_counter_ = counter; }
+
   void UpdateWarpFindEligibility();
 
   /*! \brief whether LaunchFindBestSplitsDiscretizedForLevelKernel runs the warp-per-task kernel (required for
@@ -145,9 +153,13 @@ class CUDABestSplitFinder {
            num_block_only_used_ == 0 && (warp_find_num_narrow_used_ > 0 || warp_find_num_wide_used_ > 0);
   }
 
-  /*! \brief large-bin fallback stays fp64: the tree learner disables the fp32
-   *  histogram mode when this is set */
+  /*! \brief global-memory categorical fallback stays fp64: the tree learner disables
+   *  the fp32 histogram mode when a categorical feature exceeds 256 stored bins */
   bool use_global_memory() const { return use_global_memory_; }
+  int max_num_bin_in_feature() const { return max_num_bin_in_feature_; }
+  int max_raw_num_bin() const { return max_raw_num_bin_; }
+  int max_num_categorical_bin() const { return max_num_categorical_bin_; }
+  int max_num_categorical_bin_hist() const { return max_num_categorical_bin_hist_; }
 
   /*! \brief mark the given leaves' cached best splits invalid (device leaf
    *  cache). Used when a level is applied WITHOUT searching its children (the
@@ -164,10 +176,42 @@ class CUDABestSplitFinder {
     CHECK_GT(count, 0);
     CHECK_LE(count, max_num_categories_in_split_);
     inner_bins->resize(static_cast<size_t>(count));
-    CopyFromCUDADeviceToHost<uint32_t>(inner_bins->data(),
-      cuda_cat_threshold_leaf_.RawDataReadOnly() +
-        static_cast<size_t>(leaf_index) * static_cast<size_t>(max_num_categories_in_split_),
-      static_cast<size_t>(count), __FILE__, __LINE__);
+    const uint32_t* src = cuda_cat_threshold_leaf_.RawDataReadOnly() +
+      static_cast<size_t>(leaf_index) * static_cast<size_t>(max_num_categories_in_split_);
+    if (exec_stream_ != nullptr) {
+      CopyFromCUDADeviceToHostAsync<uint32_t>(inner_bins->data(), src,
+        static_cast<size_t>(count), exec_stream_, __FILE__, __LINE__);
+      SynchronizeCUDAStream(exec_stream_, __FILE__, __LINE__);
+    } else {
+      CopyFromCUDADeviceToHost<uint32_t>(inner_bins->data(), src,
+        static_cast<size_t>(count), __FILE__, __LINE__);
+    }
+  }
+
+  /*! \brief synchronous D2H snapshot of a leaf's categorical split thresholds (real bin values). */
+  void CopyLeafCatThresholdRealToHost(const int leaf_index, const int count,
+                                      std::vector<int>* real_bins) const {
+    CHECK_GT(count, 0);
+    CHECK_LE(count, max_num_categories_in_split_);
+    real_bins->resize(static_cast<size_t>(count));
+    const int* src = cuda_cat_threshold_real_leaf_.RawDataReadOnly() +
+      static_cast<size_t>(leaf_index) * static_cast<size_t>(max_num_categories_in_split_);
+    if (exec_stream_ != nullptr) {
+      CopyFromCUDADeviceToHostAsync<int>(real_bins->data(), src,
+        static_cast<size_t>(count), exec_stream_, __FILE__, __LINE__);
+      SynchronizeCUDAStream(exec_stream_, __FILE__, __LINE__);
+    } else {
+      CopyFromCUDADeviceToHost<int>(real_bins->data(), src,
+        static_cast<size_t>(count), __FILE__, __LINE__);
+    }
+  }
+
+  /*! \brief synchronous D2H snapshot of a single leaf's best-split entry (device pointers scrubbed). */
+  void DownloadLeafBestSplit(const int leaf_index, CUDASplitInfo* out) const {
+    CHECK_GE(leaf_index, 0);
+    CopyFromCUDADeviceToHost<CUDASplitInfo>(
+        out, cuda_leaf_best_split_info_.RawDataReadOnly() + leaf_index, 1, __FILE__, __LINE__);
+    out->ScrubDevicePointers();
   }
 
   /*! \brief vector-leaf mode: synchronous D2H snapshot of the per-leaf best-split
@@ -181,8 +225,14 @@ class CUDABestSplitFinder {
       static_cast<size_t>(kNumVecPayloadFields) * static_cast<size_t>(vec_num_targets_);
     CHECK_LE(count, cuda_vec_payload_leaf_.Size());
     out->resize(count);
-    CopyFromCUDADeviceToHost<double>(out->data(),
-      cuda_vec_payload_leaf_.RawDataReadOnly(), count, __FILE__, __LINE__);
+    if (exec_stream_ != nullptr) {
+      CopyFromCUDADeviceToHostAsync<double>(out->data(),
+        cuda_vec_payload_leaf_.RawDataReadOnly(), count, exec_stream_, __FILE__, __LINE__);
+      SynchronizeCUDAStream(exec_stream_, __FILE__, __LINE__);
+    } else {
+      CopyFromCUDADeviceToHost<double>(out->data(),
+        cuda_vec_payload_leaf_.RawDataReadOnly(), count, __FILE__, __LINE__);
+    }
   }
 
   // host-side penalty (feature_contri) for the given inner feature index
@@ -279,41 +329,28 @@ class CUDABestSplitFinder {
     const double smaller_leaf_constraint_max,
     const double larger_leaf_constraint_min,
     const double larger_leaf_constraint_max,
-    const bool synchronize = true);
+    const bool synchronize = true,
+    const double smaller_monotone_penalty_factor = 1.0,
+    const double larger_monotone_penalty_factor = 1.0);
 
   /*! \brief whether the batched per-level find+sync path supports the current
-   *  configuration (no extra_trees, shared-memory histograms, per-node masks only
-   *  as level masks; L1 and path smoothing take their own instantiations under
-   *  quantized training without per-node feature selection; categorical tasks
-   *  run the shared categorical body per block). Wide shapes
-   *  (num_tasks > one sync block) use the multi-block batched sync mirroring
-   *  the per-pair two-stage reduction.
+   *  configuration (shared-memory histograms, per-node masks only as level
+   *  masks; extra_trees uses stateless Philox seeding keyed on
+   *  (extra_seed, tree_id, node_leaf, pair_split_id, task_index); L1 and path
+   *  smoothing take their own regularized instantiations in both quantized and
+   *  non-quantized level finders; categorical tasks run the shared categorical
+   *  body per block). Wide shapes (num_tasks > one sync block) use the
+   *  multi-block batched sync mirroring the per-pair two-stage reduction.
    *
-   *  cat_random_search is excluded for the reason extra_trees is: one launch
-   *  covers every sibling pair of the level, so the blocks of a level share the
-   *  per-task CUDARandom and their draws would race. */
+   *  cat_random_search uses stateless Philox seeding keyed on
+   *  (extra_seed, tree_id, node_leaf, pair_split_id, task_index), matching
+   *  extra_trees so every sibling pair runs race-free on batched levels and
+   *  device_tree. */
   bool SupportsBatchedLevel() const { return BatchedLevelRefusal() == DeviceTreeReason::kNone; }
   /*! \brief why SupportsBatchedLevel() is false (kNone when it is true) */
   DeviceTreeReason BatchedLevelRefusal() const {
     if (use_global_memory_) {
       return DeviceTreeReason::kNonquantGt256Bins;
-    }
-    if (extra_trees_) {
-      return DeviceTreeReason::kExtraTrees;
-    }
-    if (cat_random_search_ != 0) {
-      return DeviceTreeReason::kCatRandomSearch;
-    }
-    // L1 and path smoothing take the level kernels' own instantiations under quantized training without per-node
-    // feature selection. Elsewhere moving them would change their models: non-quantized levels construct in 64-bit
-    // fixed point where the per-pair search's construct sums in double, and with per-node masks the per-split loop
-    // numbers the leaves (the level flows number them level by level); they keep the per-pair search.
-    const bool l1_smoothing_per_pair = !use_quantized_grad_ || select_features_by_node_;
-    if (!(lambda_l1_ <= 0.0f) && l1_smoothing_per_pair) {
-      return DeviceTreeReason::kLambdaL1;
-    }
-    if (use_smoothing_ && l1_smoothing_per_pair) {
-      return DeviceTreeReason::kPathSmooth;
     }
     if (select_features_by_node_ && !level_node_masks_) {
       return DeviceTreeReason::kBynodeHostMasks;  // shared-stream per-node draws (the per-split loop's)
@@ -381,6 +418,13 @@ class CUDABestSplitFinder {
     const std::vector<uint32_t>& feature_hist_offsets);
 
   void ResetConfig(const Config* config, const hist_t* cuda_hist);
+
+  void SetExtraSeed(const int seed) {
+    if (extra_seed_ != seed) {
+      extra_seed_ = seed;
+      extra_tree_counter_ = 0;
+    }
+  }
 
   void SetUsedFeatureByNode(const std::vector<int8_t>& is_feature_used_by_smaller_node,
                             const std::vector<int8_t>& is_feature_used_by_larger_node);
@@ -545,7 +589,7 @@ class CUDABestSplitFinder {
     if (!FalcataPlan::Get().device_graph_indirect) {
       return false;
     }
-    if (hessian_ridge_quanta_ > 0.0) {
+    if (hessian_ridge_quanta_ > 0.0 || extra_trees_ || cat_random_search_ > 0 || missing_value_policy_ == 2) {
       return true;
     }
     const bool compact_tasks = num_used_tasks_ > 0 && num_used_tasks_ < num_tasks_;
@@ -672,7 +716,13 @@ class CUDABestSplitFinder {
       // (its contents are rewritten per tree).
       key->push_back(reinterpret_cast<const void*>(static_cast<uintptr_t>(
         (warp_find_eligible_ ? 1u : 0u) | (warp_find_has_block_tasks_ ? 2u : 0u) | (use_warp ? 4u : 0u) |
-        (FalcataFP32GainEnabled() ? 8u : 0u))));
+        (FalcataFP32GainEnabled() ? 8u : 0u) | (extra_trees_ ? 16u : 0u))));
+      key->push_back(reinterpret_cast<const void*>(static_cast<uintptr_t>(
+        (extra_trees_ || cat_random_search_ > 0 || missing_value_policy_ == 2) ? static_cast<uint32_t>(extra_seed_) : 0u)));
+      key->push_back(reinterpret_cast<const void*>(static_cast<intptr_t>(cat_random_search_)));
+      key->push_back(reinterpret_cast<const void*>(static_cast<uintptr_t>(
+        (static_cast<uint64_t>(static_cast<uint32_t>(missing_value_policy_)) << 32) |
+        static_cast<uint64_t>(static_cast<uint32_t>(missing_imputation_seed_)))));
       key->push_back(reinterpret_cast<const void*>(static_cast<uintptr_t>(
         BucketBlockTasks(MixedBlockOnlyTasks(), warp_find_num_block_tasks_))));
       key->push_back(static_cast<const void*>(cuda_block_only_task_indices_.RawDataReadOnly()));
@@ -705,10 +755,21 @@ class CUDABestSplitFinder {
       return;
     }
     key->push_back(nullptr);  // the exact layout of this key
-    // GOSS changes the ridge after its unbagged warmup; kernel arguments are captured by value.
+    // GOSS changes the ridge after its unbagged warmup; extra_trees advances active_extra_tree_counter_ per tree.
+    // When device_graph_indirect is explicitly forced off, these kernel arguments are captured by value, so
+    // extra_trees recaptures per tree (normal runs take the indirect path and reuse one captured graph).
     uint64_t ridge_bits = 0;
     std::memcpy(&ridge_bits, &hessian_ridge_quanta_, sizeof(ridge_bits));
     key->push_back(reinterpret_cast<const void*>(static_cast<uintptr_t>(ridge_bits)));
+    key->push_back(reinterpret_cast<const void*>(static_cast<uintptr_t>(
+      (extra_trees_ || cat_random_search_ > 0 || missing_value_policy_ == 2)
+        ? (1ULL << 63) | (static_cast<uint64_t>(static_cast<uint32_t>(extra_seed_)) << 32) |
+          static_cast<uint64_t>(active_extra_tree_counter_)
+        : 0ULL)));
+    key->push_back(reinterpret_cast<const void*>(static_cast<intptr_t>(cat_random_search_)));
+    key->push_back(reinterpret_cast<const void*>(static_cast<uintptr_t>(
+      (static_cast<uint64_t>(static_cast<uint32_t>(missing_value_policy_)) << 32) |
+      static_cast<uint64_t>(static_cast<uint32_t>(missing_imputation_seed_)))));
     key->push_back(reinterpret_cast<const void*>(static_cast<uintptr_t>(num_used_tasks_)));
     key->push_back(reinterpret_cast<const void*>(static_cast<uintptr_t>(warp_find_order_used_ ? 1 : 0)));
     key->push_back(reinterpret_cast<const void*>(static_cast<uintptr_t>(warp_find_num_narrow_used_)));
@@ -749,6 +810,10 @@ class CUDABestSplitFinder {
     return cuda_leaf_best_split_info_.RawDataReadOnly() + leaf_index;
   }
 
+  CUDASplitInfo* mutable_leaf_best_split_info_ptr(const int leaf_index = 0) {
+    return cuda_leaf_best_split_info_.RawData() + leaf_index;
+  }
+
   /*! \brief order the NEXT best-split sync after the given events: the sync
    *  kernel deep-copies winning categorical thresholds into the PER-LEAF
    *  slabs, and the previous level's apply (bitset arena + tree recording,
@@ -775,13 +840,102 @@ class CUDABestSplitFinder {
            static_cast<size_t>(leaf_index) * static_cast<size_t>(max_num_categories_in_split_);
   }
 
-  /*! \brief feature-parallel: overwrite the device leaf cache's first
-   *  num_leaves entries with the host-merged winners (numerical splits only;
-   *  the categorical side-band pointers in these entries are unused because
-   *  feature-parallel mode fences categorical features) */
-  void UploadLeafBestSplits(const CUDASplitInfo* host_infos, const int num_leaves) {
+  /*! \brief feature-parallel: overwrite one leaf's device cache entry with the host-merged winner,
+   *  uploading categorical threshold arrays into THIS rank's local device slab and patching pointers
+   *  so foreign-GPU device pointers never leak across ranks while preserving slab pointers across
+   *  numerical/invalid -> categorical leaf reuse. Exception-safe: never frees finder-owned slabs. */
+  void UploadLeafBestSplit(const int leaf_index,
+                           const CUDASplitInfo& host_info,
+                           const std::vector<uint32_t>* cat_inner = nullptr,
+                           const std::vector<int>* cat_real = nullptr) {
+    CHECK_GE(leaf_index, 0);
+    CUDASplitInfo staged = host_info;
+    staged.ScrubDevicePointers();
+    struct ScrubGuard {
+      CUDASplitInfo* s;
+      ~ScrubGuard() { s->ScrubDevicePointers(); }
+    } scrub_guard{&staged};
+    const bool has_cat_slabs =
+        max_num_categories_in_split_ > 0 && cuda_cat_threshold_leaf_.Size() > 0 &&
+        cuda_cat_threshold_real_leaf_.Size() > 0;
+    if (has_cat_slabs) {
+      uint32_t* dst_inner = cuda_cat_threshold_leaf_.RawData() +
+          static_cast<size_t>(leaf_index) * static_cast<size_t>(max_num_categories_in_split_);
+      int* dst_real = cuda_cat_threshold_real_leaf_.RawData() +
+          static_cast<size_t>(leaf_index) * static_cast<size_t>(max_num_categories_in_split_);
+      staged.cat_threshold = dst_inner;
+      staged.cat_threshold_real = dst_real;
+      if (staged.is_valid && staged.num_cat_threshold > 0 &&
+          cat_inner != nullptr && cat_real != nullptr &&
+          static_cast<int>(cat_inner->size()) >= staged.num_cat_threshold &&
+          static_cast<int>(cat_real->size()) >= staged.num_cat_threshold) {
+        CHECK_LE(staged.num_cat_threshold, max_num_categories_in_split_);
+        CopyFromHostToCUDADevice<uint32_t>(dst_inner, cat_inner->data(),
+                                           static_cast<size_t>(staged.num_cat_threshold), __FILE__, __LINE__);
+        CopyFromHostToCUDADevice<int>(dst_real, cat_real->data(),
+                                      static_cast<size_t>(staged.num_cat_threshold), __FILE__, __LINE__);
+      } else {
+        staged.num_cat_threshold = 0;
+      }
+    } else {
+      staged.num_cat_threshold = 0;
+    }
     CopyFromHostToCUDADevice<CUDASplitInfo>(
-      cuda_leaf_best_split_info_.RawData(), host_infos,
+        cuda_leaf_best_split_info_.RawData() + leaf_index, &staged, 1, __FILE__, __LINE__);
+  }
+
+  /*! \brief feature-parallel: overwrite the device leaf cache's first num_leaves entries with the
+   *  host-merged winners, patching each leaf's threshold slab pointer on THIS rank's GPU.
+   *  Exception-safe: never frees finder-owned slabs. */
+  void UploadLeafBestSplits(const CUDASplitInfo* host_infos,
+                            const int num_leaves,
+                            const std::vector<std::vector<uint32_t>>* cat_inner_per_leaf = nullptr,
+                            const std::vector<std::vector<int>>* cat_real_per_leaf = nullptr) {
+    std::vector<CUDASplitInfo> staged(static_cast<size_t>(num_leaves));
+    struct ScrubVecGuard {
+      std::vector<CUDASplitInfo>* v;
+      ~ScrubVecGuard() {
+        for (auto& s : *v) {
+          s.ScrubDevicePointers();
+        }
+      }
+    } scrub_guard{&staged};
+    const bool has_cat_slabs =
+        max_num_categories_in_split_ > 0 && cuda_cat_threshold_leaf_.Size() > 0 &&
+        cuda_cat_threshold_real_leaf_.Size() > 0;
+    for (int leaf = 0; leaf < num_leaves; ++leaf) {
+      staged[static_cast<size_t>(leaf)] = host_infos[leaf];
+      staged[static_cast<size_t>(leaf)].ScrubDevicePointers();
+      const int ncat = staged[static_cast<size_t>(leaf)].num_cat_threshold;
+      if (has_cat_slabs) {
+        uint32_t* dst_inner = cuda_cat_threshold_leaf_.RawData() +
+            static_cast<size_t>(leaf) * static_cast<size_t>(max_num_categories_in_split_);
+        int* dst_real = cuda_cat_threshold_real_leaf_.RawData() +
+            static_cast<size_t>(leaf) * static_cast<size_t>(max_num_categories_in_split_);
+        staged[static_cast<size_t>(leaf)].cat_threshold = dst_inner;
+        staged[static_cast<size_t>(leaf)].cat_threshold_real = dst_real;
+        if (staged[static_cast<size_t>(leaf)].is_valid && ncat > 0 &&
+            cat_inner_per_leaf != nullptr && cat_real_per_leaf != nullptr &&
+            static_cast<size_t>(leaf) < cat_inner_per_leaf->size() &&
+            static_cast<size_t>(leaf) < cat_real_per_leaf->size() &&
+            static_cast<int>((*cat_inner_per_leaf)[static_cast<size_t>(leaf)].size()) >= ncat &&
+            static_cast<int>((*cat_real_per_leaf)[static_cast<size_t>(leaf)].size()) >= ncat) {
+          CHECK_LE(ncat, max_num_categories_in_split_);
+          CopyFromHostToCUDADevice<uint32_t>(
+              dst_inner, (*cat_inner_per_leaf)[static_cast<size_t>(leaf)].data(),
+              static_cast<size_t>(ncat), __FILE__, __LINE__);
+          CopyFromHostToCUDADevice<int>(
+              dst_real, (*cat_real_per_leaf)[static_cast<size_t>(leaf)].data(),
+              static_cast<size_t>(ncat), __FILE__, __LINE__);
+        } else {
+          staged[static_cast<size_t>(leaf)].num_cat_threshold = 0;
+        }
+      } else {
+        staged[static_cast<size_t>(leaf)].num_cat_threshold = 0;
+      }
+    }
+    CopyFromHostToCUDADevice<CUDASplitInfo>(
+      cuda_leaf_best_split_info_.RawData(), staged.data(),
       static_cast<size_t>(num_leaves), __FILE__, __LINE__);
   }
 
@@ -791,18 +945,41 @@ class CUDABestSplitFinder {
   // cegb_penalty_feature_coupled vector. tradeoff/penalty_split are the scalar
   // config values. When all CEGB knobs are at their defaults this is a no-op.
   void SetCEGB(const std::vector<double>& cegb_penalty_feature_coupled,
+               const std::vector<double>& cegb_penalty_feature_lazy,
                const double cegb_tradeoff,
                const double cegb_penalty_split,
-               const Dataset* train_data);
+               const Dataset* train_data,
+               const bool preserve_history = false);
 
-  // Called by the tree learner right after a split is committed, with the inner
-  // feature index that was used. If the coupled penalty is active and this is the
-  // first time the feature is used in the model, the per-task coupled penalty for
-  // all tasks of this feature is zeroed and the device copy is refreshed. Mirrors
-  // CostEfficientGradientBoosting::UpdateLeafBestSplits' is_feature_used_in_split_
-  // bookkeeping (the per-task split-finding penalty), but NOT the retroactive
-  // promotion of cached splits in already-existing leaves (see risk notes).
+  bool HasCEGBState() const {
+    return cegb_use_ && (!cegb_penalty_feature_coupled_.empty() || cegb_has_lazy_);
+  }
+
+  void SyncCEGBUsedFeatures(const std::vector<int>& used_real_features, bool reset_existing);
+
+  void SaveCEGBHistory(std::vector<int8_t>* out_used_features,
+                       std::vector<uint32_t>* out_lazy_bitset,
+                       cudaStream_t stream) const;
+
+  void RestoreCEGBHistory(const std::vector<int8_t>& used_features,
+                          const std::vector<uint32_t>& lazy_bitset,
+                          cudaStream_t stream);
+
+  void ClearCEGBHistory(cudaStream_t stream);
+
+  void UpdateMonotoneConstraints(const Config* config);
+
+  void RefreshLeafSplitsDataIndices(CUDALeafSplitsStruct* leaf_splits,
+                                    const data_size_t* data_indices,
+                                    const data_size_t num_data_in_leaf);
+
   void MarkFeatureUsedInSplit(const int inner_feature_index);
+
+  void MarkCEGBLazyFeatureUsed(const int inner_feature_index,
+                               const data_size_t* leaf_data_indices,
+                               const data_size_t num_data_in_leaf);
+
+  void GetLeafBestSplitInfo(const int leaf_index, CUDASplitInfo* out) const;
 
  private:
   void LaunchComputeForcedSplitKernel(
@@ -813,6 +990,12 @@ class CUDABestSplitFinder {
     CUDASplitInfo* out);
 
   void LaunchInvalidateLeafBestSplitKernel(const int left_leaf_index, const int right_leaf_index);
+
+  void LaunchComputeCEGBLazyCostKernel(
+    const CUDALeafSplitsStruct* leaf_splits,
+    const data_size_t num_data_in_leaf,
+    double* out_cost,
+    cudaStream_t stream);
 
   #define LaunchFindBestSplitsForLeafKernel_PARAMS \
     const CUDALeafSplitsStruct* smaller_leaf_splits, \
@@ -826,7 +1009,9 @@ class CUDABestSplitFinder {
     const double smaller_leaf_constraint_min, \
     const double smaller_leaf_constraint_max, \
     const double larger_leaf_constraint_min, \
-    const double larger_leaf_constraint_max
+    const double larger_leaf_constraint_max, \
+    const double smaller_monotone_penalty_factor, \
+    const double larger_monotone_penalty_factor
 
   void LaunchFindBestSplitsForLeafKernel(LaunchFindBestSplitsForLeafKernel_PARAMS);
 
@@ -858,7 +1043,13 @@ class CUDABestSplitFinder {
   const uint8_t smaller_num_bits_in_histogram_bins, \
   const uint8_t larger_num_bits_in_histogram_bins, \
   const data_size_t global_num_data_in_smaller_leaf, \
-  const data_size_t global_num_data_in_larger_leaf
+  const data_size_t global_num_data_in_larger_leaf, \
+  const double smaller_leaf_constraint_min, \
+  const double smaller_leaf_constraint_max, \
+  const double larger_leaf_constraint_min, \
+  const double larger_leaf_constraint_max, \
+  const double smaller_monotone_penalty_factor, \
+  const double larger_monotone_penalty_factor
 
   void LaunchFindBestSplitsDiscretizedForLeafKernel(LaunchFindBestSplitsDiscretizedForLeafKernel_PARAMS);
 
@@ -986,6 +1177,8 @@ class CUDABestSplitFinder {
   bool last_sync_ran_select_ = false;
   bool leaf_mirror_written_ = false;
   int max_num_bin_in_feature_;
+  int max_raw_num_bin_ = 0;
+  int max_num_categorical_bin_hist_ = 0;
   std::vector<uint32_t> feature_hist_offsets_;
   std::vector<uint8_t> feature_mfb_offsets_;
   std::vector<uint32_t> feature_default_bins_;
@@ -1002,8 +1195,12 @@ class CUDABestSplitFinder {
   int min_data_per_group_;
   int max_cat_to_onehot_;
   int cat_random_search_;
+  int missing_value_policy_ = 0;
+  int missing_imputation_seed_ = 29;
   bool extra_trees_;
   int extra_seed_;
+  uint32_t extra_tree_counter_ = 0;
+  uint32_t active_extra_tree_counter_ = 0;
   bool use_smoothing_;
   // training on quantized gradients (BatchedLevelRefusal: L1 / path smoothing take the level kernels only there)
   bool use_quantized_grad_ = false;
@@ -1232,6 +1429,14 @@ class CUDABestSplitFinder {
   // device per-task coupled penalty (length num_tasks_); nullptr-equivalent when
   // cegb_use_ is false.
   CUDAVector<double> cuda_task_cegb_penalty_;
+  // CEGB lazy per-(feature, row) tracking state.
+  bool cegb_has_lazy_ = false;
+  size_t cegb_lazy_words_per_feature_ = 0;
+  std::vector<double> cegb_penalty_feature_lazy_;
+  CUDAVector<uint32_t> cuda_cegb_lazy_bitset_;
+  CUDAVector<double> cuda_cegb_lazy_penalty_per_feature_;
+  CUDAVector<double> cuda_cegb_lazy_cost_smaller_;
+  CUDAVector<double> cuda_cegb_lazy_cost_larger_;
 };
 
 }  // namespace Falcata

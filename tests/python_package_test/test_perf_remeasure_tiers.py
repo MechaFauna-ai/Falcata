@@ -3,6 +3,7 @@
 import importlib.util
 import json
 import sys
+import time
 from pathlib import Path
 
 import numpy as np
@@ -29,6 +30,9 @@ class _Booster:
 
     def num_trees(self):
         return self.trees
+
+    def predict(self, data):
+        return [0.0] * len(data)
 
 
 def train(params, train_set, num_boost_round):
@@ -95,8 +99,10 @@ def test_bench_remeasurement_runs_the_real_tier(perf, tmp_path, monkeypatch):
 
     seconds = perf.remeasure("bench/covtype-shallow-nonquant")
 
-    assert seconds is not None
-    assert seconds >= 0
+    assert set(seconds) == {
+        f"bench/covtype-shallow-nonquant{phase}" for phase in ("", ":construct", ":train", ":predict")
+    }
+    assert all(s >= 0 for s in seconds.values())
 
 
 def test_unavailable_bench_remeasurement_says_why(perf, tmp_path, monkeypatch, capsys):
@@ -117,7 +123,14 @@ def test_bench_tier_only_runs_selected_cells(bench, tmp_path, monkeypatch):
         lambda cid, *_: ran.append(cid) or {"id": cid, "ok": True, "construct_sec": 0, "train_sec": 1},
     )
     out = tmp_path / "out.json"
+    gate = load("perf_gate", "perf_gate.py")  # where bench_tier imports its look from
+    monkeypatch.setitem(sys.modules, "perf_gate", gate)
+    monkeypatch.setattr(gate, "quiet_look", lambda: not ran)
+    before = time.time()
 
     assert bench.main(["--only", "bench/year-shallow-fp32", "--out", str(out)]) == 0
+    timing = json.loads(out.read_text())["timing"]
+    assert before <= timing["start"] <= timing["end"] <= time.time()
+    assert timing["quiet_at_start"] is True  # looked before the first cell ran
     assert ran == ["bench/year-shallow-fp32"]
     assert list(json.loads(out.read_text())["results"]) == ["bench/year-shallow-fp32"]

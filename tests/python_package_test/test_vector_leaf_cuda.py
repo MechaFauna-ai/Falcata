@@ -207,7 +207,7 @@ def test_vector_leaf_cuda_validation_metric_and_early_rounds():
 def test_vector_leaf_cuda_rejects_goss_and_query_bagging():
     X, y0, y1 = _make_data()
     labels = np.column_stack((y0, y1))
-    with pytest.raises(lgb.basic.FalcataError, match="GOSS"):
+    with pytest.raises(lgb.basic.FalcataError, match=r"tree_mode=vector_leaf.*data_sample_strategy=goss"):
         _train_vector(
             X,
             labels,

@@ -63,11 +63,41 @@ Structural caveat: the LightGBM family grows leaf-wise (`num_leaves` +
 `max_depth` cap), XGBoost depth-wise (`max_depth`), CatBoost symmetric
 (`depth`) — the regimes align the tree budget, not the tree shape.
 
-**On L2 regularization.** The engines ship different default L2 leaf penalties
-(XGBoost `lambda=1`, LightGBM `lambda_l2=0`, CatBoost `l2_leaf_reg=3`) and the
-gbm-bench convention does not align them, so every published number is measured
-on each engine's own default. `bench.py --align-l2` sets all three to 1.0 for
-the stricter comparison; results from it will **not** match `docs/performance.md`.
+**Check every engine's defaults before comparing engines.** Any parameter a
+regime leaves unset takes that engine's own default, and the engines disagree
+on settings that change model quality:
+
+| setting | Falcata | LightGBM | XGBoost | CatBoost |
+|---|---|---|---|---|
+| L2 leaf penalty | `lambda_l2=0` | `lambda_l2=0` | `lambda=1` | `l2_leaf_reg=3` |
+| minimum leaf size | `min_data_in_leaf=20`, `min_sum_hessian_in_leaf=1e-3` | same as Falcata | `min_child_weight=1` (Hessian sum; equals a row count only for squared error) | `min_data_in_leaf=1` (Depthwise/Lossguide only; ignored by default `SymmetricTree`) |
+
+These are not small. In the
+[Numerai ablation](../docs/2026-12-11_numerai-quality-ablation-vs-xgboost.md),
+the Falcata `noquant` vs. XGBoost 3-seed mean gap is 0.00049 on Falcata's
+defaults but 0.00027 on XGBoost's — aligning just these two shifts the measured
+gap by ~0.0002, on the same order as the cross-library differences being
+studied. So before any cross-library comparison, set them explicitly for every
+engine that honours them (or dump each engine's resolved config — the
+`parameters:` section of `Booster.model_to_string()` for Falcata/LightGBM,
+`Booster.save_config()` for XGBoost, and `get_all_params()` for CatBoost), diff
+the configs, and record them with the results. A quality gap is not a finding
+until the configs have been compared.
+
+The gbm-bench convention this suite follows does not align L2, so every number
+in `docs/performance.md` is measured on each engine's own default.
+`bench.py --align-l2` sets the L2 penalty to 1.0 for Falcata, LightGBM, XGBoost
+and CatBoost alike for the stricter comparison. It does not touch minimum leaf
+size: `numerai-deep` (`min_data: 10000`) and `numerai-leaf` (`min_data: 1000`)
+already set leaf size explicitly, while `shallow`, `deep`, and `numerai` leave
+it unset. On those unset regimes, you can pass `--set min_data=N` to align
+squared-error regression/Numerai leaf sizes across Falcata, LightGBM, and
+XGBoost (note that for classification log loss XGBoost's `min_child_weight` is
+a Hessian sum rather than a row count — per-row Hessian $p(1-p) \le 0.25$ for
+binary and $2p(1-p) \le 0.5$ for multiclass — and CatBoost ignores
+`min_data_in_leaf` under its default `SymmetricTree` growth policy). Results
+from `--align-l2` or non-default `--set` runs will **not** match
+`docs/performance.md` (`--set` runs are stamped with an `overrides` field).
 
 Each cell runs 1 discarded warmup + 3 timed repeats (median reported) + 1
 `curve` run that evaluates the held-out set periodically for time-to-quality
@@ -155,3 +185,20 @@ benchmarks/ablation.py --list                 # show the cells
 benchmarks/ablation.py                        # full sweep (JSONL + tables)
 benchmarks/ablation.py --cells covtype-deep-quant numerai-deep-quant
 ```
+
+## Numerai quality-gap ablation vs. XGBoost
+
+`numerai_quality_ablation.py` runs a controlled multi-seed and zero-sampling
+(`colsample=1.0`) ablation comparing Falcata (`none`, `stochastic` 4-bin /
+64-bin, `quant_train_renew_leaf`, `fixedpoint` 64-bin) against XGBoost
+(`tree_method=hist`, depth-wise and `lossguide`) across aligned and default
+`lambda_l2` / `min_data_in_leaf` settings on the shared float32 Numerai cache:
+
+```bash
+$FALCATA_BENCH_ROOT/env-falcata/bin/python benchmarks/numerai_quality_ablation.py --library falcata
+$FALCATA_BENCH_ROOT/env-competitors/bin/python benchmarks/numerai_quality_ablation.py --library xgboost
+```
+
+See the dated RTX 5090 Numerai v6.0 report and raw records in
+[`docs/2026-12-11_numerai-quality-ablation-vs-xgboost.md`](../docs/2026-12-11_numerai-quality-ablation-vs-xgboost.md)
+and [`docs/2026-12-11_numerai-quality-ablation-vs-xgboost.json`](../docs/2026-12-11_numerai-quality-ablation-vs-xgboost.json).

@@ -7,6 +7,7 @@
 
 #include <Falcata/dataset.h>
 #include <Falcata/utils/common.h>
+#include <Falcata/utils/quadrature_shap.h>
 #include <Falcata/utils/threading.h>
 
 #include <algorithm>
@@ -63,6 +64,8 @@ Tree::Tree(int max_leaves, bool track_branch_features, bool is_linear,
   num_cat_ = 0;
   cat_boundaries_.push_back(0);
   cat_boundaries_inner_.push_back(0);
+  num_oblique_ = 0;
+  oblique_boundaries_.push_back(0);
   max_depth_ = -1;
   is_linear_ = is_linear;
   if (is_linear_) {
@@ -123,6 +126,8 @@ Tree::Tree(int max_leaves, bool track_branch_features, bool is_linear,
   num_cat_ = 0;
   cat_boundaries_.push_back(0);
   cat_boundaries_inner_.push_back(0);
+  num_oblique_ = 0;
+  oblique_boundaries_.push_back(0);
   max_depth_ = -1;
   is_linear_ = is_linear;
   if (is_linear_) {
@@ -163,6 +168,10 @@ int Tree::SplitCategorical(int leaf, int feature, int real_feature, const uint32
   threshold_in_bin_[new_node_idx] = num_cat_;
   threshold_[new_node_idx] = num_cat_;
   ++num_cat_;
+  if (num_threshold < 0 || cat_boundaries_.back() > std::numeric_limits<int>::max() - num_threshold ||
+      num_threshold_bin < 0 || cat_boundaries_inner_.back() > std::numeric_limits<int>::max() - num_threshold_bin) {
+    Log::Fatal("Categorical threshold bitset size exceeds int32 limit.");
+  }
   cat_boundaries_.push_back(cat_boundaries_.back() + num_threshold);
   for (int i = 0; i < num_threshold; ++i) {
     cat_threshold_.push_back(threshold[i]);
@@ -173,6 +182,426 @@ int Tree::SplitCategorical(int leaf, int feature, int real_feature, const uint32
   }
   ++num_leaves_;
   return num_leaves_ - 1;
+}
+
+int Tree::SplitOblique(int leaf, int primary_inner_feature, int primary_real_feature,
+                       const std::vector<int>& real_features,
+                       const std::vector<double>& weights,
+                       const std::vector<double>& imputes,
+                       double threshold_double, double left_value, double right_value,
+                       data_size_t left_cnt, data_size_t right_cnt, double left_weight, double right_weight,
+                       float gain) {
+  CHECK_EQ(real_features.size(), weights.size());
+  CHECK_EQ(real_features.size(), imputes.size());
+  CHECK(!real_features.empty());
+  Split(leaf, primary_inner_feature, primary_real_feature, left_value, right_value,
+        left_cnt, right_cnt, left_weight, right_weight, gain);
+  const int new_node_idx = num_leaves_ - 1;
+  decision_type_[new_node_idx] = 0;
+  SetDecisionType(&decision_type_[new_node_idx], true, kObliqueMask);
+  threshold_in_bin_[new_node_idx] = static_cast<uint32_t>(num_oblique_);
+  threshold_[new_node_idx] = threshold_double;
+  if (static_cast<int>(oblique_node_idx_.size()) <= new_node_idx) {
+    oblique_node_idx_.resize(static_cast<size_t>(new_node_idx) + 1, -1);
+  }
+  oblique_node_idx_[new_node_idx] = num_oblique_;
+  ++num_oblique_;
+  if (oblique_boundaries_.empty()) {
+    oblique_boundaries_.push_back(0);
+  }
+  oblique_boundaries_.push_back(oblique_boundaries_.back() + static_cast<int>(real_features.size()));
+  oblique_features_.insert(oblique_features_.end(), real_features.begin(), real_features.end());
+  oblique_weights_.insert(oblique_weights_.end(), weights.begin(), weights.end());
+  oblique_imputes_.insert(oblique_imputes_.end(), imputes.begin(), imputes.end());
+  ++num_leaves_;
+  return num_leaves_ - 1;
+}
+
+void Tree::RebuildObliqueNodeMap() {
+  const int n_internal = std::max(0, num_leaves_ - 1);
+  if (num_oblique_ <= 0 || n_internal <= 0) {
+    oblique_node_idx_.clear();
+    return;
+  }
+  oblique_node_idx_.assign(static_cast<size_t>(n_internal), -1);
+  int cur = 0;
+  for (int node = 0; node < n_internal; ++node) {
+    if (GetDecisionType(decision_type_[node], kObliqueMask)) {
+      oblique_node_idx_[node] = cur++;
+    }
+  }
+}
+
+int Tree::PostPrune(double min_gain, std::vector<int>* old_to_new_leaf) {
+  const int orig_num_leaves = num_leaves_;
+  if (orig_num_leaves <= 1 || !(min_gain > 0.0)) {
+    if (old_to_new_leaf != nullptr) {
+      old_to_new_leaf->resize(static_cast<size_t>(std::max(orig_num_leaves, 0)));
+      for (int i = 0; i < orig_num_leaves; ++i) {
+        (*old_to_new_leaf)[i] = i;
+      }
+    }
+    return 0;
+  }
+  if (num_oblique_ > 0) {
+    // Rebuild oblique map cleanly after any compaction below.
+    if (static_cast<int>(oblique_node_idx_.size()) < orig_num_leaves - 1) {
+      RebuildObliqueNodeMap();
+    }
+  }
+  if (leaf_value_dim_ > 1) {
+    Log::Fatal("post_prune_gamma is not supported for vector-leaf multi-target trees.");
+  }
+
+  const int n_internal = orig_num_leaves - 1;
+
+  // Iterative post-order traversal from root 0 so children are always visited before parents.
+  std::vector<int> post_order;
+  post_order.reserve(static_cast<size_t>(n_internal));
+  {
+    std::vector<int> stack;
+    stack.reserve(static_cast<size_t>(n_internal));
+    stack.push_back(0);
+    while (!stack.empty()) {
+      const int u = stack.back();
+      stack.pop_back();
+      post_order.push_back(u);
+      if (left_child_[u] >= 0) {
+        stack.push_back(left_child_[u]);
+      }
+      if (right_child_[u] >= 0) {
+        stack.push_back(right_child_[u]);
+      }
+    }
+    std::reverse(post_order.begin(), post_order.end());
+  }
+
+  std::vector<uint8_t> pruned(static_cast<size_t>(n_internal), 0);
+  int num_pruned = 0;
+  for (const int u : post_order) {
+    const int lc = left_child_[u];
+    const int rc = right_child_[u];
+    const bool left_is_leaf = (lc < 0) || (pruned[lc] != 0);
+    const bool right_is_leaf = (rc < 0) || (pruned[rc] != 0);
+    if (left_is_leaf && right_is_leaf && !(static_cast<double>(split_gain_[u]) >= min_gain)) {
+      pruned[u] = 1;
+      ++num_pruned;
+    }
+  }
+
+  if (num_pruned == 0) {
+    if (old_to_new_leaf != nullptr) {
+      old_to_new_leaf->resize(static_cast<size_t>(orig_num_leaves));
+      for (int i = 0; i < orig_num_leaves; ++i) {
+        (*old_to_new_leaf)[i] = i;
+      }
+    }
+    return 0;
+  }
+
+  InvalidateShapCache();
+
+  // Case 1: entire tree collapses to root (single leaf).
+  if (pruned[0] != 0) {
+    const double root_val = internal_value_[0];
+    const double root_weight = internal_weight_[0];
+    const int root_count = internal_count_[0];
+
+    num_leaves_ = 1;
+    max_depth_ = 0;
+    left_child_.clear();
+    right_child_.clear();
+    split_feature_inner_.clear();
+    split_feature_.clear();
+    threshold_in_bin_.clear();
+    threshold_.clear();
+    decision_type_.clear();
+    split_gain_.clear();
+    internal_value_.clear();
+    internal_weight_.clear();
+    internal_count_.clear();
+
+    leaf_parent_.assign(1, -1);
+    leaf_value_.assign(1, root_val);
+    leaf_weight_.assign(1, root_weight);
+    leaf_count_.assign(1, root_count);
+    leaf_depth_.assign(1, 0);
+
+    num_cat_ = 0;
+    cat_boundaries_.assign(1, 0);
+    cat_boundaries_inner_.assign(1, 0);
+    num_oblique_ = 0;
+    oblique_boundaries_.assign(1, 0);
+    oblique_features_.clear();
+    oblique_weights_.clear();
+    oblique_imputes_.clear();
+    oblique_node_idx_.clear();
+    cat_threshold_.clear();
+    cat_threshold_inner_.clear();
+
+    if (track_branch_features_) {
+      branch_features_.assign(1, std::vector<int>());
+    }
+    if (is_linear_) {
+      leaf_coeff_.assign(1, std::vector<double>());
+      leaf_const_.assign(1, 0.0);
+      leaf_features_.assign(1, std::vector<int>());
+      leaf_features_inner_.assign(1, std::vector<int>());
+    }
+    if (old_to_new_leaf != nullptr) {
+      old_to_new_leaf->assign(static_cast<size_t>(orig_num_leaves), 0);
+    }
+    return num_pruned;
+  }
+
+  // Case 2: root survives. Assign compacted internal node IDs in pre-order (root stays 0, parent < child).
+  const int new_num_leaves = orig_num_leaves - num_pruned;
+  const int new_n_internal = new_num_leaves - 1;
+
+  std::vector<int> old_to_new_node(static_cast<size_t>(n_internal), -1);
+  std::vector<int> surviving_nodes;
+  surviving_nodes.reserve(static_cast<size_t>(new_n_internal));
+  std::vector<int> node_depth(static_cast<size_t>(n_internal), 0);
+  {
+    std::vector<int> stack;
+    stack.reserve(static_cast<size_t>(new_n_internal));
+    stack.push_back(0);
+    while (!stack.empty()) {
+      const int u = stack.back();
+      stack.pop_back();
+      old_to_new_node[u] = static_cast<int>(surviving_nodes.size());
+      surviving_nodes.push_back(u);
+      const int rc = right_child_[u];
+      const int lc = left_child_[u];
+      if (rc >= 0 && pruned[rc] == 0) {
+        node_depth[rc] = node_depth[u] + 1;
+        stack.push_back(rc);
+      }
+      if (lc >= 0 && pruned[lc] == 0) {
+        node_depth[lc] = node_depth[u] + 1;
+        stack.push_back(lc);
+      }
+    }
+  }
+  CHECK_EQ(static_cast<int>(surviving_nodes.size()), new_n_internal);
+
+  std::vector<int> new_left_child(static_cast<size_t>(new_n_internal));
+  std::vector<int> new_right_child(static_cast<size_t>(new_n_internal));
+  std::vector<int> new_split_feature_inner(static_cast<size_t>(new_n_internal));
+  std::vector<int> new_split_feature(static_cast<size_t>(new_n_internal));
+  std::vector<uint32_t> new_threshold_in_bin(static_cast<size_t>(new_n_internal));
+  std::vector<double> new_threshold(static_cast<size_t>(new_n_internal));
+  std::vector<int8_t> new_decision_type(static_cast<size_t>(new_n_internal));
+  std::vector<float> new_split_gain(static_cast<size_t>(new_n_internal));
+  std::vector<double> new_internal_value(static_cast<size_t>(new_n_internal));
+  std::vector<double> new_internal_weight(static_cast<size_t>(new_n_internal));
+  std::vector<int> new_internal_count(static_cast<size_t>(new_n_internal));
+
+  std::vector<int> new_leaf_parent(static_cast<size_t>(new_num_leaves));
+  std::vector<double> new_leaf_value(static_cast<size_t>(new_num_leaves));
+  std::vector<double> new_leaf_weight(static_cast<size_t>(new_num_leaves));
+  std::vector<int> new_leaf_count(static_cast<size_t>(new_num_leaves));
+  std::vector<int> new_leaf_depth(static_cast<size_t>(new_num_leaves));
+
+  int new_num_cat = 0;
+  std::vector<int> new_cat_boundaries;
+  std::vector<uint32_t> new_cat_threshold;
+  std::vector<int> new_cat_boundaries_inner;
+  std::vector<uint32_t> new_cat_threshold_inner;
+  new_cat_boundaries.push_back(0);
+  new_cat_boundaries_inner.push_back(0);
+  int new_num_oblique = 0;
+  std::vector<int> new_oblique_boundaries(1, 0);
+  std::vector<int> new_oblique_features;
+  std::vector<double> new_oblique_weights;
+  std::vector<double> new_oblique_imputes;
+  std::vector<int> new_oblique_node_idx(static_cast<size_t>(new_n_internal), -1);
+
+  if (old_to_new_leaf != nullptr) {
+    old_to_new_leaf->assign(static_cast<size_t>(orig_num_leaves), -1);
+  }
+
+  std::vector<int> subtree_stack;
+  int next_leaf = 0;
+  int max_leaf_depth = 0;
+
+  const auto map_child = [&](const int child_code, const int new_parent, const int parent_depth) -> int {
+    if (child_code >= 0 && pruned[child_code] == 0) {
+      return old_to_new_node[child_code];
+    }
+    const int nl = next_leaf++;
+    const int depth = parent_depth + 1;
+    if (depth > max_leaf_depth) {
+      max_leaf_depth = depth;
+    }
+    new_leaf_parent[nl] = new_parent;
+    new_leaf_depth[nl] = depth;
+    if (child_code < 0) {
+      const int old_leaf = ~child_code;
+      new_leaf_value[nl] = leaf_value_[old_leaf];
+      new_leaf_weight[nl] = leaf_weight_[old_leaf];
+      new_leaf_count[nl] = leaf_count_[old_leaf];
+      if (old_to_new_leaf != nullptr) {
+        (*old_to_new_leaf)[old_leaf] = nl;
+      }
+    } else {
+      // Maximal pruned subtree collapses to this leaf.
+      new_leaf_value[nl] = internal_value_[child_code];
+      new_leaf_weight[nl] = internal_weight_[child_code];
+      new_leaf_count[nl] = internal_count_[child_code];
+      if (old_to_new_leaf != nullptr) {
+        subtree_stack.clear();
+        subtree_stack.push_back(child_code);
+        while (!subtree_stack.empty()) {
+          const int s = subtree_stack.back();
+          subtree_stack.pop_back();
+          const int sl = left_child_[s];
+          const int sr = right_child_[s];
+          if (sl < 0) {
+            (*old_to_new_leaf)[~sl] = nl;
+          } else {
+            subtree_stack.push_back(sl);
+          }
+          if (sr < 0) {
+            (*old_to_new_leaf)[~sr] = nl;
+          } else {
+            subtree_stack.push_back(sr);
+          }
+        }
+      }
+    }
+    return ~nl;
+  };
+
+  for (int new_u = 0; new_u < new_n_internal; ++new_u) {
+    const int old_u = surviving_nodes[new_u];
+    const int u_depth = node_depth[old_u];
+    new_left_child[new_u] = map_child(left_child_[old_u], new_u, u_depth);
+    new_right_child[new_u] = map_child(right_child_[old_u], new_u, u_depth);
+    new_split_feature_inner[new_u] = split_feature_inner_[old_u];
+    new_split_feature[new_u] = split_feature_[old_u];
+    new_decision_type[new_u] = decision_type_[old_u];
+    new_split_gain[new_u] = split_gain_[old_u];
+    new_internal_value[new_u] = internal_value_[old_u];
+    new_internal_weight[new_u] = internal_weight_[old_u];
+    new_internal_count[new_u] = internal_count_[old_u];
+
+    if (GetDecisionType(decision_type_[old_u], kCategoricalMask)) {
+      const int old_cat_idx = static_cast<int>(threshold_in_bin_[old_u]);
+      const int new_cat_idx = new_num_cat++;
+      new_threshold_in_bin[new_u] = static_cast<uint32_t>(new_cat_idx);
+      new_threshold[new_u] = static_cast<double>(new_cat_idx);
+
+      const int real_begin = cat_boundaries_[old_cat_idx];
+      const int real_end = cat_boundaries_[old_cat_idx + 1];
+      new_cat_threshold.insert(new_cat_threshold.end(),
+                               cat_threshold_.begin() + real_begin,
+                               cat_threshold_.begin() + real_end);
+      new_cat_boundaries.push_back(static_cast<int>(new_cat_threshold.size()));
+
+      const int inner_begin = cat_boundaries_inner_[old_cat_idx];
+      const int inner_end = cat_boundaries_inner_[old_cat_idx + 1];
+      new_cat_threshold_inner.insert(new_cat_threshold_inner.end(),
+                                     cat_threshold_inner_.begin() + inner_begin,
+                                     cat_threshold_inner_.begin() + inner_end);
+      new_cat_boundaries_inner.push_back(static_cast<int>(new_cat_threshold_inner.size()));
+    } else if (num_oblique_ > 0 && GetDecisionType(decision_type_[old_u], kObliqueMask)) {
+      const int old_ob_idx = oblique_node_idx_[old_u];
+      const int new_ob_idx = new_num_oblique++;
+      new_threshold_in_bin[new_u] = static_cast<uint32_t>(new_ob_idx);
+      new_threshold[new_u] = threshold_[old_u];
+      new_oblique_node_idx[new_u] = new_ob_idx;
+      const int ob_begin = oblique_boundaries_[old_ob_idx];
+      const int ob_end = oblique_boundaries_[old_ob_idx + 1];
+      new_oblique_features.insert(new_oblique_features.end(),
+                                  oblique_features_.begin() + ob_begin,
+                                  oblique_features_.begin() + ob_end);
+      new_oblique_weights.insert(new_oblique_weights.end(),
+                                 oblique_weights_.begin() + ob_begin,
+                                 oblique_weights_.begin() + ob_end);
+      new_oblique_imputes.insert(new_oblique_imputes.end(),
+                                 oblique_imputes_.begin() + ob_begin,
+                                 oblique_imputes_.begin() + ob_end);
+      new_oblique_boundaries.push_back(static_cast<int>(new_oblique_features.size()));
+    } else {
+      new_threshold_in_bin[new_u] = threshold_in_bin_[old_u];
+      new_threshold[new_u] = threshold_[old_u];
+    }
+  }
+  CHECK_EQ(next_leaf, new_num_leaves);
+
+  if (old_to_new_leaf != nullptr) {
+    for (int i = 0; i < orig_num_leaves; ++i) {
+      CHECK_GE((*old_to_new_leaf)[i], 0);
+      CHECK_LT((*old_to_new_leaf)[i], new_num_leaves);
+    }
+  }
+
+  num_leaves_ = new_num_leaves;
+  max_depth_ = max_leaf_depth;
+  left_child_.swap(new_left_child);
+  right_child_.swap(new_right_child);
+  split_feature_inner_.swap(new_split_feature_inner);
+  split_feature_.swap(new_split_feature);
+  threshold_in_bin_.swap(new_threshold_in_bin);
+  threshold_.swap(new_threshold);
+  decision_type_.swap(new_decision_type);
+  split_gain_.swap(new_split_gain);
+  internal_value_.swap(new_internal_value);
+  internal_weight_.swap(new_internal_weight);
+  internal_count_.swap(new_internal_count);
+
+  leaf_parent_.swap(new_leaf_parent);
+  leaf_value_.swap(new_leaf_value);
+  leaf_weight_.swap(new_leaf_weight);
+  leaf_count_.swap(new_leaf_count);
+  leaf_depth_.swap(new_leaf_depth);
+  leaf_var_.clear();
+
+  num_cat_ = new_num_cat;
+  cat_boundaries_.swap(new_cat_boundaries);
+  cat_threshold_.swap(new_cat_threshold);
+  cat_boundaries_inner_.swap(new_cat_boundaries_inner);
+  cat_threshold_inner_.swap(new_cat_threshold_inner);
+  num_oblique_ = new_num_oblique;
+  oblique_boundaries_.swap(new_oblique_boundaries);
+  oblique_features_.swap(new_oblique_features);
+  oblique_weights_.swap(new_oblique_weights);
+  oblique_imputes_.swap(new_oblique_imputes);
+  if (num_oblique_ > 0) {
+    oblique_node_idx_.swap(new_oblique_node_idx);
+  } else {
+    oblique_node_idx_.clear();
+  }
+
+  if (track_branch_features_) {
+    std::vector<int> new_node_parent(static_cast<size_t>(new_n_internal), -1);
+    for (int u = 0; u < new_n_internal; ++u) {
+      if (left_child_[u] >= 0) {
+        new_node_parent[left_child_[u]] = u;
+      }
+      if (right_child_[u] >= 0) {
+        new_node_parent[right_child_[u]] = u;
+      }
+    }
+    std::vector<std::vector<int>> new_branch_features(static_cast<size_t>(new_num_leaves));
+    for (int nl = 0; nl < new_num_leaves; ++nl) {
+      std::vector<int>& path = new_branch_features[nl];
+      for (int p = leaf_parent_[nl]; p >= 0; p = new_node_parent[p]) {
+        path.push_back(split_feature_[p]);
+      }
+      std::reverse(path.begin(), path.end());
+    }
+    branch_features_.swap(new_branch_features);
+  }
+  if (is_linear_) {
+    leaf_coeff_.assign(static_cast<size_t>(new_num_leaves), std::vector<double>());
+    leaf_const_.assign(static_cast<size_t>(new_num_leaves), 0.0);
+    leaf_features_.assign(static_cast<size_t>(new_num_leaves), std::vector<int>());
+    leaf_features_inner_.assign(static_cast<size_t>(new_num_leaves), std::vector<int>());
+  }
+
+  return num_pruned;
 }
 
 namespace {
@@ -656,6 +1085,117 @@ void Tree::AddPredictionToScore(const Dataset* data, data_size_t num_data, doubl
   if (num_data <= 0) {
     return;
   }
+  if (num_oblique_ > 0) {
+    if (!data->has_raw()) {
+      Log::Fatal("Scoring a sparse oblique tree on a Dataset requires raw feature values "
+                 "(construct the Dataset with split_axis=sparse_oblique or reference=train_set).");
+    }
+    // Score oblique tree over Dataset raw numerical columns.
+    std::vector<int> used_real_feats;
+    std::unordered_map<int, int> real_to_slot;
+    auto reg_feat = [&](int rf) {
+      if (real_to_slot.find(rf) == real_to_slot.end()) {
+        const int slot = static_cast<int>(used_real_feats.size());
+        real_to_slot[rf] = slot;
+        used_real_feats.push_back(rf);
+      }
+    };
+    const int n_nodes = num_leaves_ - 1;
+    for (int u = 0; u < n_nodes; ++u) {
+      if (!GetDecisionType(decision_type_[u], kObliqueMask)) {
+        reg_feat(split_feature_[u]);
+      }
+    }
+    for (int rf : oblique_features_) {
+      reg_feat(rf);
+    }
+    const size_t n_slots = used_real_feats.size();
+    std::vector<int> slot_inner(n_slots, -1);
+    std::vector<const float*> slot_raw(n_slots, nullptr);
+    std::vector<const double*> slot_raw_double(n_slots, nullptr);
+    std::vector<std::vector<double>> slot_bin_val(n_slots);
+    std::vector<uint32_t> slot_default_bin(n_slots, 0);
+    std::vector<uint32_t> slot_max_bin(n_slots, 0);
+    for (size_t s = 0; s < n_slots; ++s) {
+      const int inner = data->InnerFeatureIndex(used_real_feats[s]);
+      slot_inner[s] = inner;
+      if (inner >= 0) {
+        const BinMapper* bm = data->FeatureBinMapper(inner);
+        const int nb = bm->num_bin();
+        slot_default_bin[s] = bm->GetDefaultBin();
+        slot_max_bin[s] = static_cast<uint32_t>(nb - 1);
+        if (data->has_raw() && bm->bin_type() == BinType::NumericalBin) {
+          slot_raw[s] = data->raw_index(inner);
+          slot_raw_double[s] = data->raw_index_double(inner);
+        } else {
+          slot_bin_val[s].resize(static_cast<size_t>(nb));
+          for (int b = 0; b < nb; ++b) {
+            if (bm->missing_type() == MissingType::NaN && b == nb - 1) {
+              slot_bin_val[s][static_cast<size_t>(b)] = std::numeric_limits<double>::quiet_NaN();
+            } else {
+              slot_bin_val[s][static_cast<size_t>(b)] = bm->BinRepresentativeValue(static_cast<uint32_t>(b));
+            }
+          }
+        }
+      }
+    }
+    std::vector<int> ob_term_slot(oblique_features_.size(), -1);
+    for (size_t k = 0; k < oblique_features_.size(); ++k) {
+      ob_term_slot[k] = real_to_slot[oblique_features_[k]];
+    }
+    std::vector<int> node_slot(static_cast<size_t>(n_nodes), -1);
+    for (int u = 0; u < n_nodes; ++u) {
+      if (!GetDecisionType(decision_type_[u], kObliqueMask)) {
+        node_slot[static_cast<size_t>(u)] = real_to_slot[split_feature_[u]];
+      }
+    }
+    Threading::For<data_size_t>(0, num_data, 512, [&](int, data_size_t start, data_size_t end) {
+      std::vector<std::unique_ptr<BinIterator>> iters(n_slots);
+      for (size_t s = 0; s < n_slots; ++s) {
+        if (slot_inner[s] >= 0) {
+          iters[s].reset(data->FeatureIterator(slot_inner[s]));
+          iters[s]->Reset(start);
+        }
+      }
+      for (data_size_t i = start; i < end; ++i) {
+        int node = 0;
+        while (node >= 0) {
+          if (GetDecisionType(decision_type_[node], kObliqueMask)) {
+            const int ob_idx = oblique_node_idx_[node];
+            const int b0 = oblique_boundaries_[ob_idx];
+            const int b1 = oblique_boundaries_[ob_idx + 1];
+            double acc = 0.0;
+            for (int k = b0; k < b1; ++k) {
+              const int s = ob_term_slot[static_cast<size_t>(k)];
+              double v = oblique_imputes_[static_cast<size_t>(k)];
+              if (slot_raw_double[static_cast<size_t>(s)] != nullptr) {
+                const double rv = slot_raw_double[static_cast<size_t>(s)][i];
+                if (!std::isnan(rv)) v = rv;
+              } else if (slot_raw[static_cast<size_t>(s)] != nullptr) {
+                const double rv = static_cast<double>(slot_raw[static_cast<size_t>(s)][i]);
+                if (!std::isnan(rv)) v = rv;
+              } else if (iters[static_cast<size_t>(s)] != nullptr) {
+                const uint32_t bin = iters[static_cast<size_t>(s)]->Get(i);
+                const double bv = slot_bin_val[static_cast<size_t>(s)][bin];
+                if (!std::isnan(bv)) v = bv;
+              }
+              acc += oblique_weights_[static_cast<size_t>(k)] * v;
+            }
+            node = (acc <= threshold_[node]) ? left_child_[node] : right_child_[node];
+          } else {
+            const int s = node_slot[static_cast<size_t>(node)];
+            const uint32_t bin = (iters[static_cast<size_t>(s)] != nullptr)
+                                     ? iters[static_cast<size_t>(s)]->Get(i)
+                                     : 0u;
+            node = DecisionInner(bin, node, slot_default_bin[static_cast<size_t>(s)],
+                                 slot_max_bin[static_cast<size_t>(s)]);
+          }
+        }
+        score[i] += leaf_value_[~node];
+      }
+    });
+    return;
+  }
   if (!is_linear_ && leaf_value_dim_ == 1 &&
       TryScoreDense(data, nullptr, num_data, score, num_leaves_,
                     split_feature_inner_, threshold_in_bin_, decision_type_,
@@ -797,6 +1337,117 @@ void Tree::AddPredictionToScore(const Dataset* data,
   if (num_data <= 0) {
     return;
   }
+  if (num_oblique_ > 0) {
+    if (!data->has_raw()) {
+      Log::Fatal("Scoring a sparse oblique tree on a Dataset requires raw feature values "
+                 "(construct the Dataset with split_axis=sparse_oblique or reference=train_set).");
+    }
+    std::vector<int> used_real_feats;
+    std::unordered_map<int, int> real_to_slot;
+    auto reg_feat = [&](int rf) {
+      if (real_to_slot.find(rf) == real_to_slot.end()) {
+        const int slot = static_cast<int>(used_real_feats.size());
+        real_to_slot[rf] = slot;
+        used_real_feats.push_back(rf);
+      }
+    };
+    const int n_nodes = num_leaves_ - 1;
+    for (int u = 0; u < n_nodes; ++u) {
+      if (!GetDecisionType(decision_type_[u], kObliqueMask)) {
+        reg_feat(split_feature_[u]);
+      }
+    }
+    for (int rf : oblique_features_) {
+      reg_feat(rf);
+    }
+    const size_t n_slots = used_real_feats.size();
+    std::vector<int> slot_inner(n_slots, -1);
+    std::vector<const float*> slot_raw(n_slots, nullptr);
+    std::vector<const double*> slot_raw_double(n_slots, nullptr);
+    std::vector<std::vector<double>> slot_bin_val(n_slots);
+    std::vector<uint32_t> slot_default_bin(n_slots, 0);
+    std::vector<uint32_t> slot_max_bin(n_slots, 0);
+    for (size_t s = 0; s < n_slots; ++s) {
+      const int inner = data->InnerFeatureIndex(used_real_feats[s]);
+      slot_inner[s] = inner;
+      if (inner >= 0) {
+        const BinMapper* bm = data->FeatureBinMapper(inner);
+        const int nb = bm->num_bin();
+        slot_default_bin[s] = bm->GetDefaultBin();
+        slot_max_bin[s] = static_cast<uint32_t>(nb - 1);
+        if (data->has_raw() && bm->bin_type() == BinType::NumericalBin) {
+          slot_raw[s] = data->raw_index(inner);
+          slot_raw_double[s] = data->raw_index_double(inner);
+        } else {
+          slot_bin_val[s].resize(static_cast<size_t>(nb));
+          for (int b = 0; b < nb; ++b) {
+            if (bm->missing_type() == MissingType::NaN && b == nb - 1) {
+              slot_bin_val[s][static_cast<size_t>(b)] = std::numeric_limits<double>::quiet_NaN();
+            } else {
+              slot_bin_val[s][static_cast<size_t>(b)] = bm->BinRepresentativeValue(static_cast<uint32_t>(b));
+            }
+          }
+        }
+      }
+    }
+    std::vector<int> ob_term_slot(oblique_features_.size(), -1);
+    for (size_t k = 0; k < oblique_features_.size(); ++k) {
+      ob_term_slot[k] = real_to_slot[oblique_features_[k]];
+    }
+    std::vector<int> node_slot(static_cast<size_t>(n_nodes), -1);
+    for (int u = 0; u < n_nodes; ++u) {
+      if (!GetDecisionType(decision_type_[u], kObliqueMask)) {
+        node_slot[static_cast<size_t>(u)] = real_to_slot[split_feature_[u]];
+      }
+    }
+    Threading::For<data_size_t>(0, num_data, 512, [&](int, data_size_t start, data_size_t end) {
+      std::vector<std::unique_ptr<BinIterator>> iters(n_slots);
+      for (size_t s = 0; s < n_slots; ++s) {
+        if (slot_inner[s] >= 0) {
+          iters[s].reset(data->FeatureIterator(slot_inner[s]));
+          iters[s]->Reset(used_data_indices[start]);
+        }
+      }
+      for (data_size_t i = start; i < end; ++i) {
+        const data_size_t row = used_data_indices[i];
+        int node = 0;
+        while (node >= 0) {
+          if (GetDecisionType(decision_type_[node], kObliqueMask)) {
+            const int ob_idx = oblique_node_idx_[node];
+            const int b0 = oblique_boundaries_[ob_idx];
+            const int b1 = oblique_boundaries_[ob_idx + 1];
+            double acc = 0.0;
+            for (int k = b0; k < b1; ++k) {
+              const int s = ob_term_slot[static_cast<size_t>(k)];
+              double v = oblique_imputes_[static_cast<size_t>(k)];
+              if (slot_raw_double[static_cast<size_t>(s)] != nullptr) {
+                const double rv = slot_raw_double[static_cast<size_t>(s)][row];
+                if (!std::isnan(rv)) v = rv;
+              } else if (slot_raw[static_cast<size_t>(s)] != nullptr) {
+                const double rv = static_cast<double>(slot_raw[static_cast<size_t>(s)][row]);
+                if (!std::isnan(rv)) v = rv;
+              } else if (iters[static_cast<size_t>(s)] != nullptr) {
+                const uint32_t bin = iters[static_cast<size_t>(s)]->Get(row);
+                const double bv = slot_bin_val[static_cast<size_t>(s)][bin];
+                if (!std::isnan(bv)) v = bv;
+              }
+              acc += oblique_weights_[static_cast<size_t>(k)] * v;
+            }
+            node = (acc <= threshold_[node]) ? left_child_[node] : right_child_[node];
+          } else {
+            const int s = node_slot[static_cast<size_t>(node)];
+            const uint32_t bin = (iters[static_cast<size_t>(s)] != nullptr)
+                                     ? iters[static_cast<size_t>(s)]->Get(row)
+                                     : 0u;
+            node = DecisionInner(bin, node, slot_default_bin[static_cast<size_t>(s)],
+                                 slot_max_bin[static_cast<size_t>(s)]);
+          }
+        }
+        score[row] += leaf_value_[~node];
+      }
+    });
+    return;
+  }
   if (!is_linear_ && leaf_value_dim_ == 1 &&
       TryScoreDense(data, used_data_indices, num_data, score, num_leaves_,
                     split_feature_inner_, threshold_in_bin_, decision_type_,
@@ -907,6 +1558,49 @@ void Tree::AddPredictionToScore(const Dataset* data,
 #undef PredictionFunVec
 #undef PredictionFunLinear
 
+void Tree::GetLeafIndices(const Dataset* data,
+                          const data_size_t* used_data_indices,
+                          data_size_t num_data, int* out_leaf_indices) const {
+  if (num_data <= 0) {
+    return;
+  }
+  if (num_leaves_ <= 1) {
+    std::fill(out_leaf_indices, out_leaf_indices + num_data, 0);
+    return;
+  }
+  CHECK_NOTNULL(data);
+  CHECK_NOTNULL(used_data_indices);
+  CHECK_NOTNULL(out_leaf_indices);
+  const int num_nodes = num_leaves_ - 1;
+  std::vector<uint32_t> default_bins(static_cast<size_t>(num_nodes));
+  std::vector<uint32_t> max_bins(static_cast<size_t>(num_nodes));
+  for (int i = 0; i < num_nodes; ++i) {
+    const int fidx = split_feature_inner_[i];
+    const BinMapper* bm = data->FeatureBinMapper(fidx);
+    default_bins[static_cast<size_t>(i)] = bm->GetDefaultBin();
+    max_bins[static_cast<size_t>(i)] = bm->num_bin() - 1;
+  }
+  Threading::For<data_size_t>(0, num_data, 512,
+      [this, data, used_data_indices, out_leaf_indices, num_nodes, &default_bins, &max_bins]
+      (int, data_size_t start, data_size_t end) {
+    std::vector<std::unique_ptr<BinIterator>> iter(static_cast<size_t>(num_nodes));
+    for (int i = 0; i < num_nodes; ++i) {
+      iter[static_cast<size_t>(i)].reset(data->FeatureIterator(split_feature_inner_[i]));
+      iter[static_cast<size_t>(i)]->Reset(used_data_indices[start]);
+    }
+    for (data_size_t i = start; i < end; ++i) {
+      const data_size_t row = used_data_indices[i];
+      int node = 0;
+      while (node >= 0) {
+        const uint32_t fval = iter[static_cast<size_t>(node)]->Get(row);
+        node = DecisionInner(fval, node, default_bins[static_cast<size_t>(node)],
+                             max_bins[static_cast<size_t>(node)]);
+      }
+      out_leaf_indices[i] = ~node;
+    }
+  });
+}
+
 double Tree::GetUpperBoundValue() const {
   double upper_bound = leaf_value_[0];
   for (int i = 1; i < num_leaves_; ++i) {
@@ -982,6 +1676,10 @@ void Tree::AppendToString(std::string* out, const std::string* preformatted_shri
   }
   out->append("\nleaf_weight=");
   AppendArrayToString<true>(leaf_weight_, n_leaves, out);
+  if (has_leaf_var()) {
+    out->append("\nleaf_var=");
+    AppendArrayToString<true>(leaf_var_, n_leaves, out);
+  }
   out->append("\nleaf_count=");
   AppendArrayToString(leaf_count_, n_leaves, out);
   out->append("\ninternal_value=");
@@ -995,6 +1693,18 @@ void Tree::AppendToString(std::string* out, const std::string* preformatted_shri
     AppendArrayToString(cat_boundaries_, static_cast<size_t>(num_cat_) + 1, out);
     out->append("\ncat_threshold=");
     AppendArrayToString(cat_threshold_, cat_threshold_.size(), out);
+  }
+  if (num_oblique_ > 0) {
+    out->append("\nnum_oblique=");
+    out->append(std::to_string(num_oblique_));
+    out->append("\noblique_boundaries=");
+    AppendArrayToString(oblique_boundaries_, static_cast<size_t>(num_oblique_) + 1, out);
+    out->append("\noblique_features=");
+    AppendArrayToString(oblique_features_, oblique_features_.size(), out);
+    out->append("\noblique_weights=");
+    AppendArrayToString<true>(oblique_weights_, oblique_weights_.size(), out);
+    out->append("\noblique_imputes=");
+    AppendArrayToString<true>(oblique_imputes_, oblique_imputes_.size(), out);
   }
   out->append(is_linear_ ? "\nis_linear=1\n" : "\nis_linear=0\n");
 
@@ -1117,7 +1827,31 @@ std::string Tree::NodeToJSON(int root) const {
     str_buf << "\"split_index\":" << index << "," << '\n';
     str_buf << "\"split_feature\":" << split_feature_[index] << "," << '\n';
     str_buf << "\"split_gain\":" << Common::AvoidInf(split_gain_[index]) << "," << '\n';
-    if (GetDecisionType(decision_type_[index], kCategoricalMask)) {
+    if (num_oblique_ > 0 && GetDecisionType(decision_type_[index], kObliqueMask)) {
+      const int ob_idx = oblique_node_idx_[index];
+      const int b0 = oblique_boundaries_[ob_idx];
+      const int b1 = oblique_boundaries_[ob_idx + 1];
+      str_buf << "\"threshold\":" << Common::AvoidInf(threshold_[index]) << "," << '\n';
+      str_buf << "\"decision_type\":\"oblique\"," << '\n';
+      str_buf << "\"oblique_features\":[";
+      for (int k = b0; k < b1; ++k) {
+        if (k > b0) str_buf << ",";
+        str_buf << oblique_features_[k];
+      }
+      str_buf << "]," << '\n';
+      str_buf << "\"oblique_weights\":[";
+      for (int k = b0; k < b1; ++k) {
+        if (k > b0) str_buf << ",";
+        str_buf << Common::AvoidInf(oblique_weights_[k]);
+      }
+      str_buf << "]," << '\n';
+      str_buf << "\"oblique_imputes\":[";
+      for (int k = b0; k < b1; ++k) {
+        if (k > b0) str_buf << ",";
+        str_buf << Common::AvoidInf(oblique_imputes_[k]);
+      }
+      str_buf << "]," << '\n';
+    } else if (GetDecisionType(decision_type_[index], kCategoricalMask)) {
       int cat_idx = static_cast<int>(threshold_[index]);
       std::vector<int> cats;
       for (int i = cat_boundaries_[cat_idx]; i < cat_boundaries_[cat_idx + 1]; ++i) {
@@ -1167,6 +1901,9 @@ std::string Tree::NodeToJSON(int root) const {
       str_buf << "]," << '\n';
     }
     str_buf << "\"leaf_weight\":" << leaf_weight_[index] << "," << '\n';
+    if (has_leaf_var()) {
+      str_buf << "\"leaf_var\":" << leaf_var_[index] << "," << '\n';
+    }
     if (is_linear_) {
       str_buf << "\"leaf_count\":" << leaf_count_[index] << "," << '\n';
       str_buf << LinearModelToJSON(index);
@@ -1298,10 +2035,8 @@ void Tree::GetDataFrameExportSizes(int tree_idx,
                                    int64_t* out_node_index_buf_len,
                                    int64_t* out_cat_threshold_buf_len) const {
   CHECK_GE(tree_idx, 0);
-  if (leaf_value_dim_ > 1) {
-    Log::Fatal(
-        "TreesToDataFrame does not support vector leaves (leaf_value_dim=%d).",
-        leaf_value_dim_);
+  if (num_oblique_ > 0) {
+    Log::Fatal("TreesToDataFrame does not support sparse oblique trees.");
   }
   const int tree_digits = UintDigits(static_cast<uint64_t>(tree_idx));
   if (num_leaves_ <= 1) {
@@ -1339,7 +2074,19 @@ uint32_t Tree::ExportToDataFrameColumns(int tree_idx,
                                         int64_t node_index_byte_offset,
                                         int64_t cat_threshold_byte_offset,
                                         const TreeDataFrameBuffers& bufs) const {
+  if (num_oblique_ > 0) {
+    Log::Fatal("TreesToDataFrame does not support sparse oblique trees.");
+  }
+  if (leaf_value_dim_ > 1) {
+    if (bufs.vector_leaf_values == nullptr || bufs.leaf_value_dim != leaf_value_dim_) {
+      Log::Fatal(
+          "TreesToDataFrame: vector-leaf model (leaf_value_dim=%d) requires FLC_BoosterTreesToDataFrameVector "
+          "with matching leaf_value_dim (got %d).",
+          leaf_value_dim_, bufs.leaf_value_dim);
+    }
+  }
   const double kNaN = std::numeric_limits<double>::quiet_NaN();
+  const int32_t vec_dim = bufs.leaf_value_dim;
   char prefix_buf[24];
   char* prefix_end = WriteUint(static_cast<uint64_t>(tree_idx), prefix_buf);
   *prefix_end++ = '-';
@@ -1369,6 +2116,17 @@ uint32_t Tree::ExportToDataFrameColumns(int tree_idx,
     bufs.missing_type[r] = 0;
     const double val = leaf_value_[0];
     bufs.value[r] = val;
+    if (bufs.vector_leaf_values != nullptr) {
+      double* vdst = bufs.vector_leaf_values + r * static_cast<int64_t>(vec_dim);
+      if (leaf_value_dim_ > 1) {
+        std::memcpy(vdst, leaf_values_vec_.data(), static_cast<size_t>(leaf_value_dim_) * sizeof(double));
+      } else {
+        vdst[0] = val;
+        for (int32_t t = 1; t < vec_dim; ++t) {
+          vdst[t] = kNaN;
+        }
+      }
+    }
     bufs.weight[r] = kNaN;
     bufs.count[r] = -1;
     return kTreeDataFrameFlagHasSingleNodeTree |
@@ -1452,6 +2210,12 @@ uint32_t Tree::ExportToDataFrameColumns(int tree_idx,
       const double val = internal_value_[s];
       const double wgt = internal_weight_[s];
       bufs.value[r] = val;
+      if (bufs.vector_leaf_values != nullptr) {
+        double* vdst = bufs.vector_leaf_values + r * static_cast<int64_t>(vec_dim);
+        for (int32_t t = 0; t < vec_dim; ++t) {
+          vdst[t] = kNaN;
+        }
+      }
       bufs.weight[r] = wgt;
       bufs.count[r] = static_cast<int64_t>(internal_count_[s]);
       if (all_values_int && !IsJsonIntegerDouble(val)) {
@@ -1483,6 +2247,18 @@ uint32_t Tree::ExportToDataFrameColumns(int tree_idx,
       const double val = leaf_value_[leaf];
       const double wgt = leaf_weight_[leaf];
       bufs.value[r] = val;
+      if (bufs.vector_leaf_values != nullptr) {
+        double* vdst = bufs.vector_leaf_values + r * static_cast<int64_t>(vec_dim);
+        if (leaf_value_dim_ > 1) {
+          std::memcpy(vdst, leaf_values_vec_.data() + static_cast<size_t>(leaf) * static_cast<size_t>(leaf_value_dim_),
+                      static_cast<size_t>(leaf_value_dim_) * sizeof(double));
+        } else {
+          vdst[0] = val;
+          for (int32_t t = 1; t < vec_dim; ++t) {
+            vdst[t] = kNaN;
+          }
+        }
+      }
       bufs.weight[r] = wgt;
       bufs.count[r] = static_cast<int64_t>(leaf_count_[leaf]);
       if (all_values_int && !IsJsonIntegerDouble(val)) {
@@ -1589,6 +2365,10 @@ std::string Tree::ToIfElse(int index, bool predict_leaf_index) const {
         "Use native Falcata prediction instead.",
         leaf_value_dim_);
   }
+  if (num_oblique_ > 0) {
+    Log::Fatal("if-else model export does not support sparse oblique trees (split_axis=sparse_oblique). "
+               "Use native Falcata prediction instead.");
+  }
   std::stringstream str_buf;
   Common::C_stringstream(str_buf);
   str_buf << std::setprecision(std::numeric_limits<double>::digits10 + 2);
@@ -1649,6 +2429,10 @@ std::string Tree::ToIfElse(int index, bool predict_leaf_index) const {
 }
 
 std::string Tree::NodeToIfElse(int root, bool predict_leaf_index) const {
+  if (num_oblique_ > 0) {
+    Log::Fatal("if-else model export does not support sparse oblique trees (split_axis=sparse_oblique). "
+               "Use native Falcata prediction instead.");
+  }
   // iterative for the same reason as NodeToJSON: recursion overflowed the stack on deep trees
   std::stringstream str_buf;
   Common::C_stringstream(str_buf);
@@ -1690,6 +2474,10 @@ std::string Tree::NodeToIfElse(int root, bool predict_leaf_index) const {
 }
 
 std::string Tree::NodeToIfElseByMap(int root, bool predict_leaf_index) const {
+  if (num_oblique_ > 0) {
+    Log::Fatal("if-else model export does not support sparse oblique trees (split_axis=sparse_oblique). "
+               "Use native Falcata prediction instead.");
+  }
   // iterative for the same reason as NodeToJSON: recursion overflowed the stack on deep trees
   std::stringstream str_buf;
   Common::C_stringstream(str_buf);
@@ -1853,6 +2641,23 @@ Tree::Tree(const char* str, size_t* used_len) {
     } else {
       leaf_weight_.resize(num_leaves_, 0.0);
     }
+    if (key_vals.count("leaf_var")) {
+      const auto tokens = Common::Split(key_vals["leaf_var"].c_str(), ' ');
+      if (static_cast<int>(tokens.size()) != num_leaves_) {
+        Log::Fatal("Tree model string format error: leaf_var expected %d entries, got %zu",
+                   num_leaves_, tokens.size());
+      }
+      leaf_var_.resize(static_cast<size_t>(num_leaves_));
+      for (int l = 0; l < num_leaves_; ++l) {
+        char* end = nullptr;
+        const double val = std::strtod(tokens[static_cast<size_t>(l)].c_str(), &end);
+        if (end == tokens[static_cast<size_t>(l)].c_str() || *end != '\0' || !std::isfinite(val) || val < 0.0) {
+          Log::Fatal("Tree model string format error: invalid leaf_var[%d]=%s",
+                     l, tokens[static_cast<size_t>(l)].c_str());
+        }
+        leaf_var_[static_cast<size_t>(l)] = val;
+      }
+    }
     return;
   }
 
@@ -1908,6 +2713,24 @@ Tree::Tree(const char* str, size_t* used_len) {
     leaf_weight_ = CommonC::StringToArray<double>(key_vals["leaf_weight"], num_leaves_);
   } else {
     leaf_weight_.resize(num_leaves_);
+  }
+
+  if (key_vals.count("leaf_var")) {
+    const auto tokens = Common::Split(key_vals["leaf_var"].c_str(), ' ');
+    if (static_cast<int>(tokens.size()) != num_leaves_) {
+      Log::Fatal("Tree model string format error: leaf_var expected %d entries, got %zu",
+                 num_leaves_, tokens.size());
+    }
+    leaf_var_.resize(static_cast<size_t>(num_leaves_));
+    for (int l = 0; l < num_leaves_; ++l) {
+      char* end = nullptr;
+      const double val = std::strtod(tokens[static_cast<size_t>(l)].c_str(), &end);
+      if (end == tokens[static_cast<size_t>(l)].c_str() || *end != '\0' || !std::isfinite(val) || val < 0.0) {
+        Log::Fatal("Tree model string format error: invalid leaf_var[%d]=%s",
+                   l, tokens[static_cast<size_t>(l)].c_str());
+      }
+      leaf_var_[static_cast<size_t>(l)] = val;
+    }
   }
 
   if (key_vals.count("decision_type")) {
@@ -1982,6 +2805,34 @@ Tree::Tree(const char* str, size_t* used_len) {
       Log::Fatal("Tree model should contain cat_threshold field");
     }
   }
+
+  num_oblique_ = 0;
+  if (key_vals.count("num_oblique")) {
+    Common::Atoi(key_vals["num_oblique"].c_str(), &num_oblique_);
+  }
+  if (num_oblique_ < 0) {
+    Log::Fatal("Tree model has invalid num_oblique=%d", num_oblique_);
+  }
+  if (num_oblique_ > 0) {
+    if (!key_vals.count("oblique_boundaries") || !key_vals.count("oblique_features") ||
+        !key_vals.count("oblique_weights") || !key_vals.count("oblique_imputes")) {
+      Log::Fatal("Tree model with num_oblique=%d is missing oblique split arrays.", num_oblique_);
+    }
+    oblique_boundaries_ = CommonC::StringToArrayFast<int>(key_vals["oblique_boundaries"], num_oblique_ + 1);
+    if (oblique_boundaries_.empty() || oblique_boundaries_.front() != 0) {
+      Log::Fatal("Tree model has invalid oblique_boundaries: must start at 0");
+    }
+    for (size_t i = 1; i < oblique_boundaries_.size(); ++i) {
+      if (oblique_boundaries_[i] < oblique_boundaries_[i - 1]) {
+        Log::Fatal("Tree model has invalid oblique_boundaries: must be non-decreasing");
+      }
+    }
+    const int n_terms = oblique_boundaries_.back();
+    oblique_features_ = CommonC::StringToArrayFast<int>(key_vals["oblique_features"], n_terms);
+    oblique_weights_ = CommonC::StringToArrayFast<double>(key_vals["oblique_weights"], n_terms);
+    oblique_imputes_ = CommonC::StringToArrayFast<double>(key_vals["oblique_imputes"], n_terms);
+    RebuildObliqueNodeMap();
+  }
 }
 
 namespace {
@@ -2037,6 +2888,9 @@ std::unique_ptr<Tree> Tree::Clone() const {
     }
   }
   ret->leaf_weight_ = CopyPrefixPadded(leaf_weight_, n_leaves);
+  if (has_leaf_var()) {
+    ret->leaf_var_ = CopyPrefixPadded(leaf_var_, n_leaves);
+  }
   ret->leaf_count_ = CopyPrefixPadded(leaf_count_, n_leaves);
 
   if (n_internal > 0) {
@@ -2068,6 +2922,19 @@ std::unique_ptr<Tree> Tree::Clone() const {
             ? static_cast<size_t>(ret->cat_boundaries_.back())
             : 0;
     ret->cat_threshold_ = CopyPrefixPadded(cat_threshold_, n_thresh);
+  }
+  ret->num_oblique_ = num_oblique_;
+  if (num_oblique_ > 0) {
+    const size_t n_bounds = static_cast<size_t>(num_oblique_) + 1;
+    ret->oblique_boundaries_ = CopyPrefixPadded(oblique_boundaries_, n_bounds);
+    const size_t n_terms =
+        (!ret->oblique_boundaries_.empty() && ret->oblique_boundaries_.back() > 0)
+            ? static_cast<size_t>(ret->oblique_boundaries_.back())
+            : 0;
+    ret->oblique_features_ = CopyPrefixPadded(oblique_features_, n_terms);
+    ret->oblique_weights_ = CopyPrefixPadded(oblique_weights_, n_terms);
+    ret->oblique_imputes_ = CopyPrefixPadded(oblique_imputes_, n_terms);
+    ret->RebuildObliqueNodeMap();
   }
 
   return ret;
@@ -2226,8 +3093,8 @@ void Tree::TreeSHAPImpl(const double *feature_values, double *phi,
       cold_zero_fraction = hot_is_left ? right_zero_fraction_[node] : left_zero_fraction_[node];
     } else {
       const double w = data_count(node);
-      hot_zero_fraction = data_count(hot_index) / w;
-      cold_zero_fraction = data_count(cold_index) / w;
+      hot_zero_fraction = w > 0.0 ? (data_count(hot_index) / w) : 0.0;
+      cold_zero_fraction = w > 0.0 ? (data_count(cold_index) / w) : 0.0;
     }
     double incoming_zero_fraction = 1;
     double incoming_one_fraction = 1;
@@ -2245,11 +3112,17 @@ void Tree::TreeSHAPImpl(const double *feature_values, double *phi,
       unique_depth -= 1;
     }
 
-    TreeSHAPImpl<HasCat>(feature_values, phi, hot_index, unique_depth + 1, unique_path,
-                         hot_zero_fraction * incoming_zero_fraction, incoming_one_fraction, split_feat);
+    const double hot_zf = hot_zero_fraction * incoming_zero_fraction;
+    if (hot_zf > 0.0 || incoming_one_fraction > 0.0) {
+      TreeSHAPImpl<HasCat>(feature_values, phi, hot_index, unique_depth + 1, unique_path,
+                           hot_zf, incoming_one_fraction, split_feat);
+    }
 
-    TreeSHAPImpl<HasCat>(feature_values, phi, cold_index, unique_depth + 1, unique_path,
-                         cold_zero_fraction * incoming_zero_fraction, 0, split_feat);
+    const double cold_zf = cold_zero_fraction * incoming_zero_fraction;
+    if (cold_zf > 0.0) {
+      TreeSHAPImpl<HasCat>(feature_values, phi, cold_index, unique_depth + 1, unique_path,
+                           cold_zf, 0, split_feat);
+    }
   }
 }
 
@@ -2307,8 +3180,8 @@ void Tree::TreeSHAPByMapImpl(const std::unordered_map<int, double>& feature_valu
       cold_zero_fraction = hot_is_left ? right_zero_fraction_[node] : left_zero_fraction_[node];
     } else {
       const double w = data_count(node);
-      hot_zero_fraction = data_count(hot_index) / w;
-      cold_zero_fraction = data_count(cold_index) / w;
+      hot_zero_fraction = w > 0.0 ? (data_count(hot_index) / w) : 0.0;
+      cold_zero_fraction = w > 0.0 ? (data_count(cold_index) / w) : 0.0;
     }
     double incoming_zero_fraction = 1;
     double incoming_one_fraction = 1;
@@ -2326,11 +3199,17 @@ void Tree::TreeSHAPByMapImpl(const std::unordered_map<int, double>& feature_valu
       unique_depth -= 1;
     }
 
-    TreeSHAPByMapImpl<HasCat>(feature_values, phi, hot_index, unique_depth + 1, unique_path,
-                              hot_zero_fraction * incoming_zero_fraction, incoming_one_fraction, split_feat);
+    const double hot_zf = hot_zero_fraction * incoming_zero_fraction;
+    if (hot_zf > 0.0 || incoming_one_fraction > 0.0) {
+      TreeSHAPByMapImpl<HasCat>(feature_values, phi, hot_index, unique_depth + 1, unique_path,
+                                hot_zf, incoming_one_fraction, split_feat);
+    }
 
-    TreeSHAPByMapImpl<HasCat>(feature_values, phi, cold_index, unique_depth + 1, unique_path,
-                              cold_zero_fraction * incoming_zero_fraction, 0, split_feat);
+    const double cold_zf = cold_zero_fraction * incoming_zero_fraction;
+    if (cold_zf > 0.0) {
+      TreeSHAPByMapImpl<HasCat>(feature_values, phi, cold_index, unique_depth + 1, unique_path,
+                                cold_zf, 0, split_feat);
+    }
   }
 }
 
@@ -2348,12 +3227,416 @@ void Tree::TreeSHAPByMap(const std::unordered_map<int, double>& feature_values, 
   }
 }
 
+namespace {
+
+template <int NQuad>
+struct QuadDFSFrame {
+  int node;
+  int stage;  // 0 = enter, 1 = returned from hot, 2 = returned from cold
+  int feat;
+  int hot_child;
+  int cold_child;
+  double hot_wf;
+  double cold_wf;
+  double old_z;
+  uint8_t old_o;
+  uint8_t has_old;
+  double edge_z;
+  uint8_t edge_o;
+  double P[NQuad];
+  double Q[NQuad];
+  double edge_delta[NQuad];
+};
+
+template <int NQuad>
+inline void ComputeQuadChildEdge(const double* t,
+                                 const double* P_parent,
+                                 double old_z,
+                                 bool old_o_is_one,
+                                 bool has_old,
+                                 double new_z,
+                                 bool new_o_is_one,
+                                 double* P_child,
+                                 double* delta_out) {
+  const double num_new = new_o_is_one ? (1.0 - new_z) : (-new_z);
+  if (has_old) {
+    const double num_old = old_o_is_one ? (1.0 - old_z) : (-old_z);
+    for (int q = 0; q < NQuad; ++q) {
+      const double tq = t[q];
+      const double omt = 1.0 - tq;
+      const double new_g = new_o_is_one ? ((omt * new_z) + tq) : (omt * new_z);
+      const double old_g = old_o_is_one ? ((omt * old_z) + tq) : (omt * old_z);
+      P_child[q] = P_parent[q] * (new_g / old_g);
+      delta_out[q] = (num_new / new_g) - (num_old / old_g);
+    }
+  } else {
+    for (int q = 0; q < NQuad; ++q) {
+      const double tq = t[q];
+      const double omt = 1.0 - tq;
+      const double new_g = new_o_is_one ? ((omt * new_z) + tq) : (omt * new_z);
+      P_child[q] = P_parent[q] * new_g;
+      delta_out[q] = num_new / new_g;
+    }
+  }
+}
+
+template <int NQuad, typename Fn>
+inline void WithQuadDFSStack(int max_depth, Fn&& fn) {
+  constexpr int kStackMaxDepth = 32;
+  const size_t needed = static_cast<size_t>(max_depth) + 2u;
+  if (max_depth <= kStackMaxDepth) {
+    QuadDFSFrame<NQuad> stack_buf[kStackMaxDepth + 2];
+    fn(stack_buf);
+  } else if (max_depth <= 256) {
+    thread_local std::vector<QuadDFSFrame<NQuad>> tl_buf;
+    if (tl_buf.size() < needed) {
+      tl_buf.resize(needed);
+    }
+    fn(tl_buf.data());
+  } else {
+    // Avoid permanently pinning large per-thread buffers for pathological deep chains.
+    std::vector<QuadDFSFrame<NQuad>> heap_buf(needed);
+    fn(heap_buf.data());
+  }
+}
+
+}  // namespace
+
+template <int NQuad, bool HasCat, bool Interactions>
+void Tree::TreeSHAPQuadDenseImpl(const double* feature_values, int num_features, double* out) const {
+  const double* t = QuadSHAP::HostQuadNodes<NQuad>();
+  const double* w = QuadSHAP::HostQuadWeights<NQuad>();
+  const size_t stride = static_cast<size_t>(num_features) + 1u;
+
+  WithQuadDFSStack<NQuad>(max_depth_, [&](QuadDFSFrame<NQuad>* st) {
+    int d = 0;
+    st[0].node = 0;
+    st[0].stage = 0;
+    for (int q = 0; q < NQuad; ++q) {
+      st[0].P[q] = 1.0;
+    }
+
+    auto accumulate_edge = [&](int cur_d) {
+      const QuadDFSFrame<NQuad>& cur = st[cur_d];
+      const QuadDFSFrame<NQuad>& child = st[cur_d + 1];
+      const int f = cur.feat;
+      double term[NQuad];
+      for (int q = 0; q < NQuad; ++q) {
+        term[q] = (w[q] * child.Q[q]) * cur.edge_delta[q];
+      }
+      const double first_order = QuadSHAP::PairwiseSumHost<NQuad>(term);
+      if (!Interactions) {
+        out[f] += first_order;
+      } else {
+        const size_t sf = static_cast<size_t>(f);
+        out[sf * stride + sf] += first_order;
+        for (int a = 0; a < cur_d; ++a) {
+          const int af = st[a].feat;
+          if (af == f) continue;
+          double inter_term[NQuad];
+          for (int q = 0; q < NQuad; ++q) {
+            inter_term[q] = term[q] * st[a].edge_delta[q];
+          }
+          const double val = 0.5 * QuadSHAP::PairwiseSumHost<NQuad>(inter_term);
+          const size_t saf = static_cast<size_t>(af);
+          out[saf * stride + sf] += val;
+          out[sf * stride + saf] += val;
+          out[saf * stride + saf] -= val;
+          out[sf * stride + sf] -= val;
+        }
+      }
+      for (int q = 0; q < NQuad; ++q) {
+        st[cur_d].Q[q] = st[cur_d].Q[q] + child.Q[q];
+      }
+    };
+
+    while (d >= 0) {
+      QuadDFSFrame<NQuad>& cur = st[d];
+      if (cur.stage == 0) {
+        if (cur.node < 0) {
+          const double leaf_val = leaf_value_[~cur.node];
+          for (int q = 0; q < NQuad; ++q) {
+            cur.Q[q] = leaf_val * cur.P[q];
+          }
+          --d;
+          continue;
+        }
+        const int u = cur.node;
+        const int f = split_feature_[u];
+        const int left = left_child_[u];
+        const int right = right_child_[u];
+        const int hot = HasCat ? Decision(feature_values[f], u)
+                               : NumericalDecision(feature_values[f], u);
+        const bool hot_is_left = (hot == left);
+        const int cold = hot_is_left ? right : left;
+        double hot_wf;
+        double cold_wf;
+        if (shap_cache_valid_) {
+          hot_wf = hot_is_left ? left_zero_fraction_[u] : right_zero_fraction_[u];
+          cold_wf = hot_is_left ? right_zero_fraction_[u] : left_zero_fraction_[u];
+        } else {
+          const double wt = data_count(u);
+          hot_wf = wt > 0.0 ? (data_count(hot) / wt) : 0.0;
+          cold_wf = wt > 0.0 ? (data_count(cold) / wt) : 0.0;
+        }
+
+        double old_z = 1.0;
+        uint8_t old_o = 1u;
+        uint8_t has_old = 0u;
+        for (int k = d - 1; k >= 0; --k) {
+          if (st[k].feat == f) {
+            old_z = st[k].edge_z;
+            old_o = st[k].edge_o;
+            has_old = 1u;
+            break;
+          }
+        }
+
+        cur.feat = f;
+        cur.hot_child = hot;
+        cur.cold_child = cold;
+        cur.hot_wf = hot_wf;
+        cur.cold_wf = cold_wf;
+        cur.old_z = old_z;
+        cur.old_o = old_o;
+        cur.has_old = has_old;
+        for (int q = 0; q < NQuad; ++q) {
+          cur.Q[q] = 0.0;
+        }
+
+        const double hot_zf = hot_wf * old_z;
+        if (hot_zf > 0.0 || old_o != 0u) {
+          ComputeQuadChildEdge<NQuad>(t, cur.P, old_z, old_o != 0u, has_old != 0u,
+                                      hot_zf, old_o != 0u, st[d + 1].P, cur.edge_delta);
+          cur.edge_z = hot_zf;
+          cur.edge_o = old_o;
+          cur.stage = 1;
+          ++d;
+          st[d].node = hot;
+          st[d].stage = 0;
+        } else {
+          const double cold_zf = cold_wf * old_z;
+          if (cold_zf > 0.0) {
+            ComputeQuadChildEdge<NQuad>(t, cur.P, old_z, old_o != 0u, has_old != 0u,
+                                        cold_zf, false, st[d + 1].P, cur.edge_delta);
+            cur.edge_z = cold_zf;
+            cur.edge_o = 0u;
+            cur.stage = 2;
+            ++d;
+            st[d].node = cold;
+            st[d].stage = 0;
+          } else {
+            --d;
+          }
+        }
+      } else if (cur.stage == 1) {
+        accumulate_edge(d);
+        const double cold_zf = cur.cold_wf * cur.old_z;
+        if (cold_zf > 0.0) {
+          ComputeQuadChildEdge<NQuad>(t, cur.P, cur.old_z, cur.old_o != 0u, cur.has_old != 0u,
+                                      cold_zf, false, st[d + 1].P, cur.edge_delta);
+          cur.edge_z = cold_zf;
+          cur.edge_o = 0u;
+          cur.stage = 2;
+          ++d;
+          st[d].node = cur.cold_child;
+          st[d].stage = 0;
+        } else {
+          --d;
+        }
+      } else {
+        accumulate_edge(d);
+        --d;
+      }
+    }
+  });
+}
+
+template <int NQuad, bool HasCat>
+void Tree::TreeSHAPQuadByMapImpl(const std::unordered_map<int, double>& feature_values,
+                                 std::unordered_map<int, double>* phi) const {
+  const double* t = QuadSHAP::HostQuadNodes<NQuad>();
+  const double* w = QuadSHAP::HostQuadWeights<NQuad>();
+
+  WithQuadDFSStack<NQuad>(max_depth_, [&](QuadDFSFrame<NQuad>* st) {
+    int d = 0;
+    st[0].node = 0;
+    st[0].stage = 0;
+    for (int q = 0; q < NQuad; ++q) {
+      st[0].P[q] = 1.0;
+    }
+
+    auto accumulate_edge = [&](int cur_d) {
+      const QuadDFSFrame<NQuad>& cur = st[cur_d];
+      const QuadDFSFrame<NQuad>& child = st[cur_d + 1];
+      double term[NQuad];
+      for (int q = 0; q < NQuad; ++q) {
+        term[q] = (w[q] * child.Q[q]) * cur.edge_delta[q];
+      }
+      (*phi)[cur.feat] += QuadSHAP::PairwiseSumHost<NQuad>(term);
+      for (int q = 0; q < NQuad; ++q) {
+        st[cur_d].Q[q] = st[cur_d].Q[q] + child.Q[q];
+      }
+    };
+
+    while (d >= 0) {
+      QuadDFSFrame<NQuad>& cur = st[d];
+      if (cur.stage == 0) {
+        if (cur.node < 0) {
+          const double leaf_val = leaf_value_[~cur.node];
+          for (int q = 0; q < NQuad; ++q) {
+            cur.Q[q] = leaf_val * cur.P[q];
+          }
+          --d;
+          continue;
+        }
+        const int u = cur.node;
+        const int f = split_feature_[u];
+        const auto val_it = feature_values.find(f);
+        const double fval = (val_it != feature_values.end()) ? val_it->second : 0.0;
+        const int left = left_child_[u];
+        const int right = right_child_[u];
+        const int hot = HasCat ? Decision(fval, u) : NumericalDecision(fval, u);
+        const bool hot_is_left = (hot == left);
+        const int cold = hot_is_left ? right : left;
+        double hot_wf;
+        double cold_wf;
+        if (shap_cache_valid_) {
+          hot_wf = hot_is_left ? left_zero_fraction_[u] : right_zero_fraction_[u];
+          cold_wf = hot_is_left ? right_zero_fraction_[u] : left_zero_fraction_[u];
+        } else {
+          const double wt = data_count(u);
+          hot_wf = wt > 0.0 ? (data_count(hot) / wt) : 0.0;
+          cold_wf = wt > 0.0 ? (data_count(cold) / wt) : 0.0;
+        }
+
+        double old_z = 1.0;
+        uint8_t old_o = 1u;
+        uint8_t has_old = 0u;
+        for (int k = d - 1; k >= 0; --k) {
+          if (st[k].feat == f) {
+            old_z = st[k].edge_z;
+            old_o = st[k].edge_o;
+            has_old = 1u;
+            break;
+          }
+        }
+
+        cur.feat = f;
+        cur.hot_child = hot;
+        cur.cold_child = cold;
+        cur.hot_wf = hot_wf;
+        cur.cold_wf = cold_wf;
+        cur.old_z = old_z;
+        cur.old_o = old_o;
+        cur.has_old = has_old;
+        for (int q = 0; q < NQuad; ++q) {
+          cur.Q[q] = 0.0;
+        }
+
+        const double hot_zf = hot_wf * old_z;
+        if (hot_zf > 0.0 || old_o != 0u) {
+          ComputeQuadChildEdge<NQuad>(t, cur.P, old_z, old_o != 0u, has_old != 0u,
+                                      hot_zf, old_o != 0u, st[d + 1].P, cur.edge_delta);
+          cur.edge_z = hot_zf;
+          cur.edge_o = old_o;
+          cur.stage = 1;
+          ++d;
+          st[d].node = hot;
+          st[d].stage = 0;
+        } else {
+          const double cold_zf = cold_wf * old_z;
+          if (cold_zf > 0.0) {
+            ComputeQuadChildEdge<NQuad>(t, cur.P, old_z, old_o != 0u, has_old != 0u,
+                                        cold_zf, false, st[d + 1].P, cur.edge_delta);
+            cur.edge_z = cold_zf;
+            cur.edge_o = 0u;
+            cur.stage = 2;
+            ++d;
+            st[d].node = cold;
+            st[d].stage = 0;
+          } else {
+            --d;
+          }
+        }
+      } else if (cur.stage == 1) {
+        accumulate_edge(d);
+        const double cold_zf = cur.cold_wf * cur.old_z;
+        if (cold_zf > 0.0) {
+          ComputeQuadChildEdge<NQuad>(t, cur.P, cur.old_z, cur.old_o != 0u, cur.has_old != 0u,
+                                      cold_zf, false, st[d + 1].P, cur.edge_delta);
+          cur.edge_z = cold_zf;
+          cur.edge_o = 0u;
+          cur.stage = 2;
+          ++d;
+          st[d].node = cur.cold_child;
+          st[d].stage = 0;
+        } else {
+          --d;
+        }
+      } else {
+        accumulate_edge(d);
+        --d;
+      }
+    }
+  });
+}
+
+void Tree::TreeSHAPQuadrature(const double* feature_values, double* phi) const {
+  const int nq = QuadSHAP::SelectQuadOrder(max_depth_);
+  if (num_cat_ > 0) {
+    if (nq == 4) TreeSHAPQuadDenseImpl<4, true, false>(feature_values, 0, phi);
+    else if (nq == 8) TreeSHAPQuadDenseImpl<8, true, false>(feature_values, 0, phi);
+    else if (nq == 16) TreeSHAPQuadDenseImpl<16, true, false>(feature_values, 0, phi);
+    else TreeSHAPQuadDenseImpl<32, true, false>(feature_values, 0, phi);
+  } else {
+    if (nq == 4) TreeSHAPQuadDenseImpl<4, false, false>(feature_values, 0, phi);
+    else if (nq == 8) TreeSHAPQuadDenseImpl<8, false, false>(feature_values, 0, phi);
+    else if (nq == 16) TreeSHAPQuadDenseImpl<16, false, false>(feature_values, 0, phi);
+    else TreeSHAPQuadDenseImpl<32, false, false>(feature_values, 0, phi);
+  }
+}
+
+void Tree::TreeSHAPQuadratureByMap(const std::unordered_map<int, double>& feature_values,
+                                   std::unordered_map<int, double>* phi) const {
+  const int nq = QuadSHAP::SelectQuadOrder(max_depth_);
+  if (num_cat_ > 0) {
+    if (nq == 4) TreeSHAPQuadByMapImpl<4, true>(feature_values, phi);
+    else if (nq == 8) TreeSHAPQuadByMapImpl<8, true>(feature_values, phi);
+    else if (nq == 16) TreeSHAPQuadByMapImpl<16, true>(feature_values, phi);
+    else TreeSHAPQuadByMapImpl<32, true>(feature_values, phi);
+  } else {
+    if (nq == 4) TreeSHAPQuadByMapImpl<4, false>(feature_values, phi);
+    else if (nq == 8) TreeSHAPQuadByMapImpl<8, false>(feature_values, phi);
+    else if (nq == 16) TreeSHAPQuadByMapImpl<16, false>(feature_values, phi);
+    else TreeSHAPQuadByMapImpl<32, false>(feature_values, phi);
+  }
+}
+
+void Tree::TreeSHAPInteractionsQuadrature(const double* feature_values,
+                                          int num_features,
+                                          double* interactions) const {
+  const int nq = QuadSHAP::SelectQuadOrder(max_depth_);
+  if (num_cat_ > 0) {
+    if (nq == 4) TreeSHAPQuadDenseImpl<4, true, true>(feature_values, num_features, interactions);
+    else if (nq == 8) TreeSHAPQuadDenseImpl<8, true, true>(feature_values, num_features, interactions);
+    else if (nq == 16) TreeSHAPQuadDenseImpl<16, true, true>(feature_values, num_features, interactions);
+    else TreeSHAPQuadDenseImpl<32, true, true>(feature_values, num_features, interactions);
+  } else {
+    if (nq == 4) TreeSHAPQuadDenseImpl<4, false, true>(feature_values, num_features, interactions);
+    else if (nq == 8) TreeSHAPQuadDenseImpl<8, false, true>(feature_values, num_features, interactions);
+    else if (nq == 16) TreeSHAPQuadDenseImpl<16, false, true>(feature_values, num_features, interactions);
+    else TreeSHAPQuadDenseImpl<32, false, true>(feature_values, num_features, interactions);
+  }
+}
+
 double Tree::ExpectedValue() const {
   if (shap_cache_valid_) {
     return expected_value_;
   }
   if (num_leaves_ == 1) return LeafOutput(0);
   const double total_count = internal_count_[0];
+  if (total_count <= 0.0) return 0.0;
   double exp_value = 0.0;
   for (int i = 0; i < num_leaves(); ++i) {
     exp_value += (leaf_count_[i] / total_count)*LeafOutput(i);
@@ -2469,6 +3752,49 @@ void Tree::CheckLoadedStructure(int num_features) const {
       }
     }
   }
+  if (num_oblique_ < 0) {
+    Log::Fatal("Tree model is corrupt: negative num_oblique=%d", num_oblique_);
+  }
+  if (num_oblique_ == 0) {
+    for (int node = 0; node < num_nodes; ++node) {
+      if (GetDecisionType(decision_type_[node], kObliqueMask)) {
+        Log::Fatal("Tree model is corrupt: node %d has oblique decision bit set, but num_oblique=0", node);
+      }
+    }
+  } else if (num_oblique_ > 0) {
+    if (oblique_boundaries_.size() != static_cast<size_t>(num_oblique_) + 1 ||
+        oblique_boundaries_.front() != 0 ||
+        static_cast<size_t>(oblique_boundaries_.back()) != oblique_features_.size() ||
+        oblique_weights_.size() != oblique_features_.size() ||
+        oblique_imputes_.size() != oblique_features_.size()) {
+      Log::Fatal("Tree model has inconsistent oblique split arrays");
+    }
+    for (size_t i = 1; i < oblique_boundaries_.size(); ++i) {
+      if (oblique_boundaries_[i] <= oblique_boundaries_[i - 1]) {
+        Log::Fatal("Tree model has invalid oblique_boundaries: each oblique split must have >= 1 term");
+      }
+    }
+    for (const int f : oblique_features_) {
+      if (f < 0 || f >= num_features) {
+        Log::Fatal("Tree model is corrupt: oblique split uses feature %d, model has %d features",
+                   f, num_features);
+      }
+    }
+    int ob_node_cnt = 0;
+    for (int node = 0; node < num_nodes; ++node) {
+      if (GetDecisionType(decision_type_[node], kObliqueMask)) {
+        if (static_cast<size_t>(node) >= oblique_node_idx_.size() ||
+            oblique_node_idx_[node] < 0 || oblique_node_idx_[node] >= num_oblique_) {
+          Log::Fatal("Tree model is corrupt: oblique node %d has invalid oblique_node_idx", node);
+        }
+        ++ob_node_cnt;
+      }
+    }
+    if (ob_node_cnt != num_oblique_) {
+      Log::Fatal("Tree model is corrupt: %d oblique nodes in decision_type, num_oblique=%d",
+                 ob_node_cnt, num_oblique_);
+    }
+  }
   if (is_linear_) {
     if (leaf_const_.size() < static_cast<size_t>(num_leaves_) ||
         leaf_features_.size() < static_cast<size_t>(num_leaves_) ||
@@ -2512,8 +3838,10 @@ void Tree::RecomputeMaxDepth() {
         static_cast<int>(leaf_value_.size()) >= num_leaves_) {
       const double total_count = internal_count_[0];
       double exp_value = 0.0;
-      for (int i = 0; i < num_leaves_; ++i) {
-        exp_value += (leaf_count_[i] / total_count) * leaf_value_[i];
+      if (total_count > 0.0) {
+        for (int i = 0; i < num_leaves_; ++i) {
+          exp_value += (leaf_count_[i] / total_count) * leaf_value_[i];
+        }
       }
       expected_value_ = exp_value;
       left_zero_fraction_.resize(static_cast<size_t>(num_nodes));
@@ -2524,8 +3852,8 @@ void Tree::RecomputeMaxDepth() {
         const int lc = data_count(left_child_[node]);
         const int rc = data_count(right_child_[node]);
         const double w = static_cast<double>(ic);
-        left_zero_fraction_[node] = lc / w;
-        right_zero_fraction_[node] = rc / w;
+        left_zero_fraction_[node] = w > 0.0 ? (lc / w) : 0.0;
+        right_zero_fraction_[node] = w > 0.0 ? (rc / w) : 0.0;
         if (ic <= 0 || lc <= 0 || rc <= 0) {
           zero_cover = true;
         }
@@ -2534,6 +3862,133 @@ void Tree::RecomputeMaxDepth() {
       shap_cache_valid_ = true;
     }
   }
+}
+
+bool Tree::IsOblivious(int* out_depth,
+                       std::vector<int>* out_level_nodes,
+                       std::vector<int>* out_bit_to_leaf) const {
+  if (num_leaves_ < 2 || is_linear_) {
+    return false;
+  }
+  // num_leaves_ must be a power of 2: 2^D with 1 <= D <= 12.
+  if ((num_leaves_ & (num_leaves_ - 1)) != 0) {
+    return false;
+  }
+  int depth = 0;
+  for (int v = num_leaves_; v > 1; v >>= 1) {
+    ++depth;
+  }
+  if (depth < 1 || depth > 12) {
+    return false;
+  }
+  const int num_nodes = num_leaves_ - 1;
+  if (static_cast<int>(left_child_.size()) < num_nodes ||
+      static_cast<int>(right_child_.size()) < num_nodes ||
+      static_cast<int>(split_feature_.size()) < num_nodes ||
+      static_cast<int>(decision_type_.size()) < num_nodes ||
+      static_cast<int>(threshold_.size()) < num_nodes) {
+    return false;
+  }
+
+  // BFS level by level, maintaining bit-path ordering.
+  std::vector<int> cur_nodes(1, 0);
+  std::vector<int> level_rep(static_cast<size_t>(depth), -1);
+  std::vector<int> next_nodes;
+  for (int d = 0; d < depth; ++d) {
+    const int expected_cnt = 1 << d;
+    if (static_cast<int>(cur_nodes.size()) != expected_cnt) {
+      return false;
+    }
+    const int rep = cur_nodes[0];
+    if (rep < 0 || rep >= num_nodes) {
+      return false;
+    }
+    level_rep[static_cast<size_t>(d)] = rep;
+    const int rep_feat = split_feature_[rep];
+    const int8_t rep_dt = decision_type_[rep];
+    const bool rep_is_cat = GetDecisionType(rep_dt, kCategoricalMask);
+    uint64_t rep_thr_bits = 0;
+    int rep_cat_start = 0, rep_cat_end = 0;
+    if (rep_is_cat) {
+      const int rep_ci = static_cast<int>(threshold_[rep]);
+      if (rep_ci < 0 || rep_ci + 1 >= static_cast<int>(cat_boundaries_.size())) {
+        return false;
+      }
+      rep_cat_start = cat_boundaries_[rep_ci];
+      rep_cat_end = cat_boundaries_[rep_ci + 1];
+      if (rep_cat_start < 0 || rep_cat_end < rep_cat_start ||
+          static_cast<size_t>(rep_cat_end) > cat_threshold_.size()) {
+        return false;
+      }
+    } else {
+      std::memcpy(&rep_thr_bits, &threshold_[rep], sizeof(uint64_t));
+    }
+
+    next_nodes.clear();
+    next_nodes.reserve(static_cast<size_t>(expected_cnt) * 2);
+    for (int i = 0; i < expected_cnt; ++i) {
+      const int node = cur_nodes[static_cast<size_t>(i)];
+      if (node < 0 || node >= num_nodes) {
+        return false;
+      }
+      if (split_feature_[node] != rep_feat || decision_type_[node] != rep_dt) {
+        return false;
+      }
+      if (rep_is_cat) {
+        const int ci = static_cast<int>(threshold_[node]);
+        if (ci < 0 || ci + 1 >= static_cast<int>(cat_boundaries_.size())) {
+          return false;
+        }
+        const int cs = cat_boundaries_[ci];
+        const int ce = cat_boundaries_[ci + 1];
+        if (ce - cs != rep_cat_end - rep_cat_start || cs < 0 ||
+            static_cast<size_t>(ce) > cat_threshold_.size()) {
+          return false;
+        }
+        for (int w = 0; w < ce - cs; ++w) {
+          if (cat_threshold_[cs + w] != cat_threshold_[rep_cat_start + w]) {
+            return false;
+          }
+        }
+      } else {
+        uint64_t thr_bits = 0;
+        std::memcpy(&thr_bits, &threshold_[node], sizeof(uint64_t));
+        if (thr_bits != rep_thr_bits) {
+          return false;
+        }
+      }
+      next_nodes.push_back(left_child_[node]);
+      next_nodes.push_back(right_child_[node]);
+    }
+    cur_nodes.swap(next_nodes);
+  }
+
+  // After D levels, all 2^D entries in cur_nodes must be distinct leaves (~leaf_idx < 0).
+  std::vector<int> bit_to_leaf(static_cast<size_t>(num_leaves_), -1);
+  std::vector<uint8_t> seen(static_cast<size_t>(num_leaves_), 0);
+  for (int b = 0; b < num_leaves_; ++b) {
+    const int child = cur_nodes[static_cast<size_t>(b)];
+    if (child >= 0) {
+      return false;
+    }
+    const int leaf = ~child;
+    if (leaf < 0 || leaf >= num_leaves_ || seen[static_cast<size_t>(leaf)]) {
+      return false;
+    }
+    seen[static_cast<size_t>(leaf)] = 1;
+    bit_to_leaf[static_cast<size_t>(b)] = leaf;
+  }
+
+  if (out_depth != nullptr) {
+    *out_depth = depth;
+  }
+  if (out_level_nodes != nullptr) {
+    *out_level_nodes = std::move(level_rep);
+  }
+  if (out_bit_to_leaf != nullptr) {
+    *out_bit_to_leaf = std::move(bit_to_leaf);
+  }
+  return true;
 }
 
 }  // namespace Falcata

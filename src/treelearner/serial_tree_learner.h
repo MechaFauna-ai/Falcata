@@ -24,11 +24,13 @@
 #include <set>
 
 #include "col_sampler.hpp"
+#include "cpu_gradient_discretizer.hpp"
 #include "data_partition.hpp"
 #include "feature_histogram.hpp"
 #include "gradient_discretizer.hpp"
 #include "leaf_splits.hpp"
 #include "monotone_constraints.hpp"
+#include "oblivious_cegb.hpp"
 #include "split_info.hpp"
 
 namespace Falcata {
@@ -58,6 +60,9 @@ class SerialTreeLearner: public TreeLearner {
 
   void ResetIsConstantHessian(bool is_constant_hessian) override {
     share_state_->is_constant_hessian = is_constant_hessian;
+    if (!IsCUDATreeLearner() && config_->use_quantized_grad) {
+      ConfigureCpuQuantizer(is_constant_hessian, /*preserve_state=*/true);
+    }
   }
 
   virtual void ResetTrainingDataInner(const Dataset* train_data,
@@ -65,6 +70,19 @@ class SerialTreeLearner: public TreeLearner {
                                       bool reset_multi_val_bin);
 
   void ResetConfig(const Config* config) override;
+
+  void SetAllowedFeatures(const std::vector<uint8_t>& allowed_raw_mask) override {
+    col_sampler_.SetAllowedFeatures(allowed_raw_mask);
+  }
+
+  void SetNextTreeFeatureSample(const std::vector<int>& used_feature_indices) override {
+    next_tree_feature_sample_ = used_feature_indices;
+    has_next_tree_feature_sample_ = true;
+  }
+
+  void SetNextQuantEfSlot(int slot_id) override {
+    next_quant_ef_slot_ = slot_id;
+  }
 
   inline void SetForcedSplit(const Json* forced_split_json) override {
     if (forced_split_json != nullptr && !forced_split_json->is_null()) {
@@ -82,7 +100,10 @@ class SerialTreeLearner: public TreeLearner {
                           const score_t* gradients, const score_t* hessians) const override;
 
   void SetBaggingData(const Dataset* subset, const data_size_t* used_indices, data_size_t num_data) override {
+    honest_est_active_ = false;
     if (subset == nullptr) {
+      honest_orig_used_indices_ = used_indices;
+      honest_orig_num_used_ = num_data;
       if (train_data_ != full_train_data_) {
         // the previous bag was a subset dataset (bagging changed by a reset): train on the full data again
         ResetTrainingDataInner(full_train_data_, share_state_->is_constant_hessian, false);
@@ -90,6 +111,8 @@ class SerialTreeLearner: public TreeLearner {
       data_partition_->SetUsedDataIndices(used_indices, num_data);
       share_state_->SetUseSubrow(false);
     } else {
+      honest_orig_used_indices_ = nullptr;
+      honest_orig_num_used_ = 0;
       // the subset holds exactly the bag; drop row indices an earlier index-based bag left behind
       data_partition_->SetUsedDataIndices(nullptr, 0);
       ResetTrainingDataInner(subset, share_state_->is_constant_hessian, false);
@@ -105,6 +128,30 @@ class SerialTreeLearner: public TreeLearner {
     const int num_leaves = tree->num_leaves();
     CHECK_LE(num_leaves, data_partition_->num_leaves());
     if (num_leaves <= 1) {
+      return;
+    }
+    const int leaf_dim = tree->leaf_value_dim();
+    if (leaf_dim > 1) {
+      const size_t plane_stride = static_cast<size_t>(num_data_);
+      const int num_threads = OMP_NUM_THREADS();
+#pragma omp parallel for num_threads(num_threads) schedule(static) if (num_leaves >= 4 && num_data_ >= 1024)
+      for (int i = 0; i < num_leaves; ++i) {
+        data_size_t cnt = 0;
+        const data_size_t* idx = data_partition_->GetIndexOnLeaf(i, &cnt);
+        if (cnt <= 0) {
+          continue;
+        }
+        const double* leaf_vec = tree->LeafOutputVector(i);
+        for (int t = 0; t < leaf_dim; ++t) {
+          const double val = leaf_vec[t];
+          if (val != 0.0) {
+            double* plane = out_score + static_cast<size_t>(t) * plane_stride;
+            for (data_size_t j = 0; j < cnt; ++j) {
+              plane[idx[j]] += val;
+            }
+          }
+        }
+      }
       return;
     }
     int64_t total_rows = 0;
@@ -126,6 +173,18 @@ class SerialTreeLearner: public TreeLearner {
         out_score[idx[j]] += output;
       }
     };
+    auto add_honest_est = [&]() {
+      if (!honest_est_active_ || honest_est_indices_.empty()) {
+        return;
+      }
+      const data_size_t n_est = static_cast<data_size_t>(honest_est_indices_.size());
+      const data_size_t* est_idx = honest_est_indices_.data();
+      const int* est_leaf = honest_est_leaf_ids_.data();
+#pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(static, 512) if (n_est >= 4096)
+      for (data_size_t i = 0; i < n_est; ++i) {
+        out_score[est_idx[i]] += static_cast<double>(tree->LeafOutput(est_leaf[i]));
+      }
+    };
     const int num_threads = OMP_NUM_THREADS();
     constexpr int64_t kMinParallelRows = 4096;
     if (num_threads <= 1 || total_rows < kMinParallelRows) {
@@ -136,6 +195,7 @@ class SerialTreeLearner: public TreeLearner {
           add_leaf_chunk(tmp_idx, cnt_leaf_data, static_cast<double>(tree->LeafOutput(i)));
         }
       }
+      add_honest_est();
       return;
     }
     const int64_t target_chunks = static_cast<int64_t>(num_threads) * 4;
@@ -191,16 +251,44 @@ class SerialTreeLearner: public TreeLearner {
       for (int64_t c = 0; c < num_chunks; ++c) {
         add_leaf_chunk(chunks[c].idx, chunks[c].cnt, chunks[c].output);
       }
+      add_honest_est();
       return;
     }
 #pragma omp parallel for num_threads(num_threads) schedule(static, 1)
     for (int64_t c = 0; c < num_chunks; ++c) {
       add_leaf_chunk(chunks[c].idx, chunks[c].cnt, chunks[c].output);
     }
+    add_honest_est();
   }
 
   void RenewTreeOutput(Tree* tree, const ObjectiveFunction* obj, std::function<double(const label_t*, int)> residual_getter,
                        data_size_t total_num_data, const data_size_t* bag_indices, data_size_t bag_cnt, const double* train_score) const override;
+
+  void RenewTreeOutputForClass(int class_id, Tree* tree, const ObjectiveFunction* obj,
+                               std::function<double(const label_t*, int)> residual_getter,
+                               data_size_t total_num_data, const data_size_t* bag_indices,
+                               data_size_t bag_cnt, const double* train_score) const override;
+
+  void RenewTreeOutputVector(Tree* tree, const ObjectiveFunction* obj,
+                             const double* train_score) const override;
+
+  void RenewTreeOutputBreimanBinary(Tree* tree,
+                                    const label_t* labels,
+                                    const label_t* weights,
+                                    const uint8_t* row_mult,
+                                    double prior,
+                                    double alpha,
+                                    double sigmoid,
+                                    double label_w_neg,
+                                    double label_w_pos,
+                                    data_size_t total_num_data,
+                                    const data_size_t* bag_indices,
+                                    data_size_t bag_cnt) const override;
+
+  void ComputePGBMLeafVariance(Tree* tree) const override;
+
+  void SyncCEGBUsedFeatures(const std::vector<int>& used_real_features,
+                            bool reset_existing) override;
 
   /*! \brief Get output of parent node, used for path smoothing */
   double GetParentOutput(const Tree* tree, const LeafSplits* leaf_splits) const;
@@ -228,6 +316,12 @@ class SerialTreeLearner: public TreeLearner {
   /*! \brief Whether this learner constructs histograms on the CUDA device
    *  (lets Dataset::GetShareStates skip the host multi-val bin build). */
   virtual bool IsCUDATreeLearner() const { return false; }
+
+  /*! \brief Whether the host-side growth state (row partition, ordered gradients, histogram cache) goes unused: a
+   *  learner that grows every tree on the device and never falls back to the host loop. Init then leaves it empty
+   *  (no rows, no ordered gradients, no histogram cache); ResetTrainingData sizes the rows and ordered gradients in
+   *  full as before. */
+  virtual bool HostGrowthStateUnused() const { return false; }
 
   void RecomputeBestSplitForLeaf(Tree* tree, int leaf, SplitInfo* split);
 
@@ -285,6 +379,9 @@ class SerialTreeLearner: public TreeLearner {
   /*! \brief Rows of the root for its (path-smoothed) output: the parallel learners use the global count */
   virtual data_size_t RootLeafCount() const { return num_data_; }
 
+  /*! \brief True when rows are partitioned across workers (data/voting parallel), false for serial/feature-parallel. */
+  virtual bool IsDataParallel() const { return false; }
+
   /* Force splits with forced_split_json dict and then return num splits forced.*/
   int32_t ForceSplits(Tree* tree, int* left_leaf, int* right_leaf,
                       int* cur_depth);
@@ -301,8 +398,18 @@ class SerialTreeLearner: public TreeLearner {
   */
   inline virtual data_size_t GetGlobalDataCountInLeaf(int leaf_idx) const;
 
+  /*! \brief Train an oblivious (symmetric) tree where every node at depth d shares one split condition. */
+  void TrainOblivious(Tree* tree);
+  /*! \brief Train a leaf-wise tree with native per-node sparse oblique splits (split_axis=sparse_oblique). */
+  void TrainSparseOblique(Tree* tree);
+
+  void TrainEraSplit(Tree* tree);
+
   /*! \brief number of data */
   data_size_t num_data_;
+  /*! \brief monotonic oblivious tree counter for stateless deterministic RNG (extra_trees / cat_random_search) */
+  uint64_t oblivious_tree_counter_ = 0;
+  uint64_t sparse_oblique_tree_counter_ = 0;
   /*! \brief number of features */
   int num_features_;
   /*! \brief training data */
@@ -374,7 +481,33 @@ class SerialTreeLearner: public TreeLearner {
   std::vector<AlignedSplitInfo> thread_split_scratch_;
   std::unique_ptr<TrainingShareStates> share_state_;
   std::unique_ptr<CostEfficientGradientBoosting> cegb_;
+  ObliviousCEGBState oblivious_cegb_;
   std::unique_ptr<GradientDiscretizer> gradient_discretizer_;
+  uint64_t missing_policy_tree_counter_ = 0;
+
+  // Honest trees state (Athey & Imbens 2016; TF-DF)
+  const data_size_t* honest_orig_used_indices_ = nullptr;
+  data_size_t honest_orig_num_used_ = 0;
+  std::vector<data_size_t> honest_struct_indices_;
+  std::vector<data_size_t> honest_est_indices_;
+  std::vector<int> honest_est_leaf_ids_;
+  uint64_t honest_tree_counter_ = 0;
+  bool honest_est_active_ = false;
+  std::vector<int> next_tree_feature_sample_;
+  bool has_next_tree_feature_sample_ = false;
+  uint64_t vec_sketch_iter_ = 0;
+
+  std::unique_ptr<CpuGradientDiscretizer> cpu_quantizer_;
+  std::vector<score_t> cpu_quant_gradients_;
+  std::vector<score_t> cpu_quant_hessians_;
+  int next_quant_ef_slot_ = -1;
+  double quant_hessian_ridge_ = 0.0;
+
+  void ConfigureCpuQuantizer(bool is_constant_hessian, bool preserve_state = false);
+  double ComputeCpuQuantHessianRidge(bool is_bagged, bool hessians_exact) const;
+  void RenewQuantizedLeafOutputsCPU(Tree* tree, const score_t* orig_gradients,
+                                    const score_t* orig_hessians) const;
+  Tree* TrainVectorLeaf(const score_t* gradients, const score_t* hessians);
 };
 
 inline data_size_t SerialTreeLearner::GetGlobalDataCountInLeaf(int leaf_idx) const {

@@ -46,9 +46,13 @@
 #endif  // USE_METAL
 
 #include "application/predictor.hpp"
+#include "boosting/predict_device_router.hpp"
 #include "c_api_booster_internal.hpp"
 #include "c_api_csc_row_iterator.hpp"
+#include "boosting/ensemble_aggregate.hpp"
 #include "c_api_internal.hpp"
+#include "objective/distributional_math.hpp"
+#include "c_api_predict_batch_threads.hpp"
 #ifndef LGB_R_BUILD
 #include "arrow/array.hpp"
 #endif  // LGB_R_BUILD
@@ -393,6 +397,163 @@ static inline void CheckDensePredictInput(int data_type, int32_t ncol) {
       return;
     default:
       Log::Fatal("Unknown data type in dense matrix prediction");
+  }
+}
+
+template <typename T>
+static inline void CopyDenseRawRowTyped(const T* src, int32_t nrow, int32_t ncol, int is_row_major,
+                                        int32_t row_idx, int raw_cols, double* dst) {
+  if (is_row_major) {
+    const T* row_ptr = src + static_cast<size_t>(row_idx) * static_cast<size_t>(ncol);
+    for (int j = 0; j < raw_cols; ++j) {
+      dst[j] = static_cast<double>(row_ptr[j]);
+    }
+  } else {
+    const size_t stride = static_cast<size_t>(nrow);
+    for (int j = 0; j < raw_cols; ++j) {
+      dst[j] = static_cast<double>(src[static_cast<size_t>(j) * stride + static_cast<size_t>(row_idx)]);
+    }
+  }
+}
+
+static inline void SanitizeDoubleRow(double* row, int n) {
+  for (int j = 0; j < n; ++j) {
+    const double v = row[j];
+    if (v != 0.0 && std::fabs(v) <= kZeroThreshold) {
+      row[j] = 0.0;
+    }
+  }
+}
+
+static inline void CopyDenseRawRowUnsanitized(const void* data, int data_type, int32_t nrow, int32_t ncol,
+                                              int is_row_major, int32_t row_idx, int raw_cols, double* dst) {
+  switch (data_type) {
+    case C_API_DTYPE_FLOAT64:
+      CopyDenseRawRowTyped(reinterpret_cast<const double*>(data), nrow, ncol, is_row_major, row_idx, raw_cols, dst);
+      break;
+    case C_API_DTYPE_FLOAT32:
+      CopyDenseRawRowTyped(reinterpret_cast<const float*>(data), nrow, ncol, is_row_major, row_idx, raw_cols, dst);
+      break;
+    case C_API_DTYPE_INT8:
+      CopyDenseRawRowTyped(reinterpret_cast<const int8_t*>(data), nrow, ncol, is_row_major, row_idx, raw_cols, dst);
+      break;
+    case C_API_DTYPE_INT16:
+      CopyDenseRawRowTyped(reinterpret_cast<const int16_t*>(data), nrow, ncol, is_row_major, row_idx, raw_cols, dst);
+      break;
+    case C_API_DTYPE_UINT8:
+      CopyDenseRawRowTyped(reinterpret_cast<const uint8_t*>(data), nrow, ncol, is_row_major, row_idx, raw_cols, dst);
+      break;
+    case C_API_DTYPE_UINT16:
+      CopyDenseRawRowTyped(reinterpret_cast<const uint16_t*>(data), nrow, ncol, is_row_major, row_idx, raw_cols, dst);
+      break;
+    case C_API_DTYPE_FLOAT16: {
+      const uint16_t* src = reinterpret_cast<const uint16_t*>(data);
+      if (is_row_major) {
+        const uint16_t* row_ptr = src + static_cast<size_t>(row_idx) * static_cast<size_t>(ncol);
+        for (int j = 0; j < raw_cols; ++j) {
+          dst[j] = static_cast<double>(Falcata::Common::HalfBitsToFloat(row_ptr[j]));
+        }
+      } else {
+        const size_t stride = static_cast<size_t>(nrow);
+        for (int j = 0; j < raw_cols; ++j) {
+          dst[j] = static_cast<double>(Falcata::Common::HalfBitsToFloat(
+              src[static_cast<size_t>(j) * stride + static_cast<size_t>(row_idx)]));
+        }
+      }
+      break;
+    }
+    default:
+      Log::Fatal("Unknown data type in dense matrix prediction");
+      break;
+  }
+}
+
+static inline void FillDenseEmbeddedRowDouble(const EmbeddedCatCTRPool* ctr_pool,
+                                              const EmbeddedFeaturePool* fp_pool,
+                                              const EmbeddedObliquePool* oblique_pool,
+                                              const void* data, int data_type,
+                                              int32_t nrow, int32_t ncol, int is_row_major, int32_t row_idx,
+                                              bool need_sanitize, int total_features, double* dst) {
+  const int p_raw = (ctr_pool != nullptr)
+                        ? ctr_pool->num_raw_features
+                        : ((fp_pool != nullptr) ? fp_pool->num_input_features : oblique_pool->num_raw_features);
+  CopyDenseRawRowUnsanitized(data, data_type, nrow, ncol, is_row_major, row_idx, p_raw, dst);
+  if (ctr_pool != nullptr) {
+    ctr_pool->ComputeCTRRow(dst, dst + ctr_pool->num_raw_features);
+  }
+  if (fp_pool != nullptr) {
+    fp_pool->ComputeFeaturesRow(dst, dst + fp_pool->num_input_features);
+  }
+  if (oblique_pool != nullptr) {
+    oblique_pool->ComputeProjectionsRow(dst, dst + oblique_pool->num_raw_features);
+  }
+  if (need_sanitize) {
+    SanitizeDoubleRow(dst, total_features);
+  }
+}
+
+static inline void FillDenseEmbeddedRowFloat(const EmbeddedCatCTRPool* ctr_pool,
+                                             const EmbeddedFeaturePool* fp_pool,
+                                             const EmbeddedObliquePool* oblique_pool,
+                                             const float* src,
+                                             int32_t nrow, int32_t ncol, int is_row_major, int32_t row_idx,
+                                             float* dst) {
+  const int p_raw = (ctr_pool != nullptr)
+                        ? ctr_pool->num_raw_features
+                        : ((fp_pool != nullptr) ? fp_pool->num_input_features : oblique_pool->num_raw_features);
+  if (is_row_major || nrow == 1) {
+    std::memcpy(dst, src + static_cast<size_t>(row_idx) * static_cast<size_t>(ncol),
+                static_cast<size_t>(p_raw) * sizeof(float));
+  } else {
+    const size_t stride = static_cast<size_t>(nrow);
+    for (int j = 0; j < p_raw; ++j) {
+      dst[j] = src[static_cast<size_t>(j) * stride + static_cast<size_t>(row_idx)];
+    }
+  }
+  if (ctr_pool != nullptr) {
+    ctr_pool->ComputeCTRRowFloat(dst, dst + ctr_pool->num_raw_features);
+  }
+  if (fp_pool != nullptr) {
+    fp_pool->ComputeFeaturesRowFloat(dst, dst + fp_pool->num_input_features);
+  }
+  if (oblique_pool != nullptr) {
+    oblique_pool->ComputeProjectionsRow(dst, dst + oblique_pool->num_raw_features);
+  }
+}
+
+static inline void CheckPredictInputCols(const Boosting* boosting, int ncol, bool disable_shape_check) {
+  const EmbeddedCatCTRPool* ctr_pool = boosting->GetCatCTRPool();
+  const EmbeddedFeaturePool* fp_pool = boosting->GetFeaturePool();
+  const EmbeddedObliquePool* oblique_pool = boosting->GetObliquePool();
+  if (ctr_pool != nullptr || fp_pool != nullptr || oblique_pool != nullptr) {
+    const int expected_raw =
+        (ctr_pool != nullptr)
+            ? ctr_pool->num_raw_features
+            : ((fp_pool != nullptr) ? fp_pool->num_input_features : oblique_pool->num_raw_features);
+    const int n_pools =
+        (ctr_pool != nullptr ? 1 : 0) + (fp_pool != nullptr ? 1 : 0) + (oblique_pool != nullptr ? 1 : 0);
+    const char* pool_label =
+        (n_pools > 1)
+            ? "embedded feature transform pools"
+            : ((ctr_pool != nullptr)
+                   ? "embedded CatCTR pool"
+                   : ((fp_pool != nullptr) ? "embedded FeaturePool" : "embedded oblique pool"));
+    if (!disable_shape_check && ncol != expected_raw) {
+      Log::Fatal("The number of features in data (%d) is not the same as the model's expected raw input features (%d) "
+                 "for %s.\n"
+                 "You can set ``predict_disable_shape_check=true`` to discard this error (must still supply >= %d columns).",
+                 ncol, expected_raw, pool_label, expected_raw);
+    }
+    if (ncol < expected_raw) {
+      Log::Fatal("The number of features in data (%d) is fewer than the model's %s raw features (%d).",
+                 ncol, pool_label, expected_raw);
+    }
+    return;
+  }
+  if (!disable_shape_check && ncol != boosting->MaxFeatureIdx() + 1) {
+    Log::Fatal("The number of features in data (%d) is not the same as it was in training data (%d).\n"
+               "You can set ``predict_disable_shape_check=true`` to discard this error, but please be aware what you are doing.",
+               ncol, boosting->MaxFeatureIdx() + 1);
   }
 }
 
@@ -754,8 +915,13 @@ static inline void PredictCSRRowTyped(const Predictor* predictor, const int32_t*
                                       int64_t start, int64_t end, std::vector<double>* dense_buf,
                                       std::unordered_map<int, double>* map_buf, double* out_row) {
   const int num_feature = predictor->num_feature();
+  const EmbeddedCatCTRPool* ctr_pool = predictor->cat_ctr_pool();
+  const EmbeddedFeaturePool* fp_pool = predictor->feature_pool();
+  const EmbeddedObliquePool* pool = predictor->oblique_pool();
+  const bool has_embed = (ctr_pool != nullptr || fp_pool != nullptr || pool != nullptr);
   const size_t row_nnz = static_cast<size_t>(std::max<int64_t>(0, end - start));
-  if (!predictor->is_predict_contrib() && num_feature > Predictor::kSparseFeatureThreshold &&
+  if (!has_embed && !predictor->is_predict_contrib() && !predictor->is_predict_interactions() &&
+      num_feature > Predictor::kSparseFeatureThreshold &&
       row_nnz < static_cast<size_t>(0.01 * num_feature)) {
     map_buf->clear();
     for (int64_t k = start; k < end; ++k) {
@@ -771,11 +937,35 @@ static inline void PredictCSRRowTyped(const Predictor* predictor, const int32_t*
     dense_buf->assign(static_cast<size_t>(num_feature), 0.0);
   }
   double* buf = dense_buf->data();
+  const int scatter_limit = predictor->expected_raw_features();
   for (int64_t k = start; k < end; ++k) {
     const int idx = indices[k];
-    if (idx >= 0 && idx < num_feature) {
+    if (idx >= 0 && idx < scatter_limit) {
       buf[idx] = static_cast<double>(data_ptr[k]);
     }
+  }
+  if (has_embed) {
+    if (ctr_pool != nullptr) {
+      ctr_pool->ComputeCTRRow(buf, buf + ctr_pool->num_raw_features);
+    }
+    if (fp_pool != nullptr) {
+      fp_pool->ComputeFeaturesRow(buf, buf + fp_pool->num_input_features);
+    }
+    if (pool != nullptr) {
+      pool->ComputeProjectionsRow(buf, buf + pool->num_raw_features);
+    }
+    struct ScopedEmbedClear {
+      double* tail;
+      int tail_len;
+      ~ScopedEmbedClear() {
+        if (tail_len > 0) {
+          std::memset(tail, 0, sizeof(double) * static_cast<size_t>(tail_len));
+        }
+      }
+    } tail_clearer{buf + scatter_limit, num_feature - scatter_limit};
+    ScopedSparseBufClear clearer{buf, scatter_limit, indices, start, end};
+    predictor->PredictDenseRow(buf, out_row);
+    return;
   }
   ScopedSparseBufClear clearer{buf, num_feature, indices, start, end};
   predictor->PredictDenseRow(buf, out_row);
@@ -803,7 +993,7 @@ static inline void PredictCSRRowDirect(const Predictor* predictor, const void* i
 //   - filters by (fabs(val) > kZeroThreshold || isnan(val)), matching FLC_BoosterPredictForCSC
 template <typename PtrT, typename DataT>
 static void TransposeCSCToCSRTyped(const PtrT* col_ptr, const int32_t* row_indices, const DataT* data,
-                                   int32_t nrow, int copy_cols, int n_threads,
+                                   int32_t nrow, int copy_cols, int n_threads, bool preserve_tiny,
                                    std::vector<int64_t>* csr_indptr,
                                    std::vector<int32_t>* csr_indices,
                                    std::vector<double>* csr_values) {
@@ -857,7 +1047,7 @@ static void TransposeCSCToCSRTyped(const PtrT* col_ptr, const int32_t* row_indic
           prev_row = r;
           if (r >= nrow) break;
           const double v = static_cast<double>(data[k]);
-          if (std::fabs(v) > kZeroThreshold || std::isnan(v)) {
+          if (preserve_tiny || std::fabs(v) > kZeroThreshold || std::isnan(v)) {
             ++cnt[static_cast<size_t>(r)];
           }
         }
@@ -902,7 +1092,7 @@ static void TransposeCSCToCSRTyped(const PtrT* col_ptr, const int32_t* row_indic
           prev_row = r;
           if (r >= nrow) break;
           const double v = static_cast<double>(data[k]);
-          if (std::fabs(v) > kZeroThreshold || std::isnan(v)) {
+          if (preserve_tiny || std::fabs(v) > kZeroThreshold || std::isnan(v)) {
             const int64_t pos = cur[static_cast<size_t>(r)]++;
             out_idx[pos] = j;
             out_val[pos] = v;
@@ -925,7 +1115,7 @@ static void TransposeCSCToCSRTyped(const PtrT* col_ptr, const int32_t* row_indic
       prev_row = r;
       if (r >= nrow) break;
       const double v = static_cast<double>(data[k]);
-      if (std::fabs(v) > kZeroThreshold || std::isnan(v)) {
+      if (preserve_tiny || std::fabs(v) > kZeroThreshold || std::isnan(v)) {
         ++counts[r];
       }
     }
@@ -953,7 +1143,7 @@ static void TransposeCSCToCSRTyped(const PtrT* col_ptr, const int32_t* row_indic
       prev_row = r;
       if (r >= nrow) break;
       const double v = static_cast<double>(data[k]);
-      if (std::fabs(v) > kZeroThreshold || std::isnan(v)) {
+      if (preserve_tiny || std::fabs(v) > kZeroThreshold || std::isnan(v)) {
         const int64_t pos = cursor[static_cast<size_t>(r)]++;
         out_idx[pos] = j;
         out_val[pos] = v;
@@ -964,30 +1154,30 @@ static void TransposeCSCToCSRTyped(const PtrT* col_ptr, const int32_t* row_indic
 
 static void TransposeCSCToCSR(const void* col_ptr, int col_ptr_type, const int32_t* row_indices,
                               const void* data, int data_type, int32_t nrow, int copy_cols,
-                              int n_threads, std::vector<int64_t>* csr_indptr,
+                              int n_threads, bool preserve_tiny, std::vector<int64_t>* csr_indptr,
                               std::vector<int32_t>* csr_indices,
                               std::vector<double>* csr_values) {
   if (data_type == C_API_DTYPE_FLOAT32) {
     if (col_ptr_type == C_API_DTYPE_INT32) {
       TransposeCSCToCSRTyped(reinterpret_cast<const int32_t*>(col_ptr), row_indices,
-                             reinterpret_cast<const float*>(data), nrow, copy_cols, n_threads,
+                             reinterpret_cast<const float*>(data), nrow, copy_cols, n_threads, preserve_tiny,
                              csr_indptr, csr_indices, csr_values);
       return;
     } else if (col_ptr_type == C_API_DTYPE_INT64) {
       TransposeCSCToCSRTyped(reinterpret_cast<const int64_t*>(col_ptr), row_indices,
-                             reinterpret_cast<const float*>(data), nrow, copy_cols, n_threads,
+                             reinterpret_cast<const float*>(data), nrow, copy_cols, n_threads, preserve_tiny,
                              csr_indptr, csr_indices, csr_values);
       return;
     }
   } else if (data_type == C_API_DTYPE_FLOAT64) {
     if (col_ptr_type == C_API_DTYPE_INT32) {
       TransposeCSCToCSRTyped(reinterpret_cast<const int32_t*>(col_ptr), row_indices,
-                             reinterpret_cast<const double*>(data), nrow, copy_cols, n_threads,
+                             reinterpret_cast<const double*>(data), nrow, copy_cols, n_threads, preserve_tiny,
                              csr_indptr, csr_indices, csr_values);
       return;
     } else if (col_ptr_type == C_API_DTYPE_INT64) {
       TransposeCSCToCSRTyped(reinterpret_cast<const int64_t*>(col_ptr), row_indices,
-                             reinterpret_cast<const double*>(data), nrow, copy_cols, n_threads,
+                             reinterpret_cast<const double*>(data), nrow, copy_cols, n_threads, preserve_tiny,
                              csr_indptr, csr_indices, csr_values);
       return;
     }
@@ -1012,6 +1202,52 @@ static inline void PredictDenseSingleRowWithPredictor(
     const Predictor& predictor, int predict_type, const void* data, int data_type, int32_t ncol,
     bool supports_dense_float, bool needs_zero_threshold_sanitize, double* out_result, int64_t* out_len) {
   const int num_feature = predictor.num_feature();
+  const EmbeddedCatCTRPool* ctr_pool = predictor.cat_ctr_pool();
+  const EmbeddedFeaturePool* fp_pool = predictor.feature_pool();
+  const EmbeddedObliquePool* pool = predictor.oblique_pool();
+  if (ctr_pool != nullptr || fp_pool != nullptr || pool != nullptr) {
+    CheckDensePredictInput(data_type, ncol);
+    if (data_type == C_API_DTYPE_FLOAT32 && supports_dense_float) {
+      constexpr int kStackF32 = 4096;
+      if (num_feature <= kStackF32) {
+        float aug_f32[kStackF32];
+        FillDenseEmbeddedRowFloat(ctr_pool, fp_pool, pool, reinterpret_cast<const float*>(data), 1, ncol, 1, 0, aug_f32);
+        predictor.PredictDenseRowFloat(aug_f32, out_result);
+      } else {
+        static thread_local std::vector<float> tl_f32_buf;
+        if (static_cast<int>(tl_f32_buf.size()) != num_feature) {
+          tl_f32_buf.resize(static_cast<size_t>(num_feature));
+        }
+        FillDenseEmbeddedRowFloat(ctr_pool, fp_pool, pool, reinterpret_cast<const float*>(data), 1, ncol, 1, 0, tl_f32_buf.data());
+        predictor.PredictDenseRowFloat(tl_f32_buf.data(), out_result);
+      }
+      if (out_len != nullptr) {
+        *out_len = predictor.num_pred_one_row();
+      }
+      return;
+    }
+    const bool need_sanitize =
+        (predict_type != C_API_PREDICT_NORMAL && predict_type != C_API_PREDICT_RAW_SCORE) ||
+        needs_zero_threshold_sanitize;
+    constexpr int kStackF64 = 2048;
+    if (num_feature <= kStackF64) {
+      double aug_f64[kStackF64];
+      FillDenseEmbeddedRowDouble(ctr_pool, fp_pool, pool, data, data_type, 1, ncol, 1, 0, need_sanitize, num_feature, aug_f64);
+      predictor.PredictDenseRow(aug_f64, out_result);
+    } else {
+      static thread_local std::vector<double> tl_row_buf;
+      if (static_cast<int>(tl_row_buf.size()) != num_feature) {
+        tl_row_buf.resize(static_cast<size_t>(num_feature));
+      }
+      FillDenseEmbeddedRowDouble(ctr_pool, fp_pool, pool, data, data_type, 1, ncol, 1, 0, need_sanitize, num_feature,
+                                 tl_row_buf.data());
+      predictor.PredictDenseRow(tl_row_buf.data(), out_result);
+    }
+    if (out_len != nullptr) {
+      *out_len = predictor.num_pred_one_row();
+    }
+    return;
+  }
   // For a single row (nrow == 1), row-major and column-major have identical contiguous layout.
   if (data_type == C_API_DTYPE_FLOAT32 && ncol >= num_feature && supports_dense_float) {
     predictor.PredictDenseRowFloat(reinterpret_cast<const float*>(data), out_result);
@@ -1053,10 +1289,73 @@ static void PredictDenseRowsWithPredictor(
     return;
   }
   const int num_feature = predictor.num_feature();
+  const EmbeddedCatCTRPool* ctr_pool = predictor.cat_ctr_pool();
+  const EmbeddedFeaturePool* fp_pool = predictor.feature_pool();
+  const EmbeddedObliquePool* pool = predictor.oblique_pool();
   const bool need_sanitize =
       (predict_type != C_API_PREDICT_NORMAL && predict_type != C_API_PREDICT_RAW_SCORE) ||
       needs_zero_threshold_sanitize;
   const int64_t work = static_cast<int64_t>(nrow) * std::max<int>(1, predictor.num_trees_in_range());
+  if (ctr_pool != nullptr || fp_pool != nullptr || pool != nullptr) {
+    CheckDensePredictInput(data_type, ncol);
+    if (data_type == C_API_DTYPE_FLOAT32 && supports_dense_float) {
+      const float* base = reinterpret_cast<const float*>(data);
+      if (nrow <= 1 || n_threads <= 1 || (nrow < 16 && work < 4096)) {
+        std::vector<float> row_buf(static_cast<size_t>(num_feature));
+        for (int32_t i = 0; i < nrow; ++i) {
+          FillDenseEmbeddedRowFloat(ctr_pool, fp_pool, pool, base, nrow, ncol, is_row_major, i, row_buf.data());
+          predictor.PredictDenseRowFloat(row_buf.data(),
+                                         out_result + static_cast<size_t>(num_pred_in_one_row) * i);
+        }
+      } else {
+        OMP_INIT_EX();
+        #pragma omp parallel num_threads(n_threads)
+        {
+          std::vector<float> row_buf(static_cast<size_t>(num_feature));
+          #pragma omp for schedule(static)
+          for (int32_t i = 0; i < nrow; ++i) {
+            OMP_LOOP_EX_BEGIN();
+            FillDenseEmbeddedRowFloat(ctr_pool, fp_pool, pool, base, nrow, ncol, is_row_major, i, row_buf.data());
+            predictor.PredictDenseRowFloat(row_buf.data(),
+                                           out_result + static_cast<size_t>(num_pred_in_one_row) * i);
+            OMP_LOOP_EX_END();
+          }
+        }
+        OMP_THROW_EX();
+      }
+      if (out_len != nullptr) {
+        *out_len = num_pred_in_one_row * static_cast<int64_t>(nrow);
+      }
+      return;
+    }
+    if (nrow <= 1 || n_threads <= 1 || (nrow < 16 && work < 4096)) {
+      std::vector<double> row_buf(static_cast<size_t>(num_feature));
+      for (int32_t i = 0; i < nrow; ++i) {
+        FillDenseEmbeddedRowDouble(ctr_pool, fp_pool, pool, data, data_type, nrow, ncol, is_row_major, i, need_sanitize,
+                                   num_feature, row_buf.data());
+        predictor.PredictDenseRow(row_buf.data(), out_result + static_cast<size_t>(num_pred_in_one_row) * i);
+      }
+    } else {
+      OMP_INIT_EX();
+      #pragma omp parallel num_threads(n_threads)
+      {
+        std::vector<double> row_buf(static_cast<size_t>(num_feature));
+        #pragma omp for schedule(static)
+        for (int32_t i = 0; i < nrow; ++i) {
+          OMP_LOOP_EX_BEGIN();
+          FillDenseEmbeddedRowDouble(ctr_pool, fp_pool, pool, data, data_type, nrow, ncol, is_row_major, i, need_sanitize,
+                                     num_feature, row_buf.data());
+          predictor.PredictDenseRow(row_buf.data(), out_result + static_cast<size_t>(num_pred_in_one_row) * i);
+          OMP_LOOP_EX_END();
+        }
+      }
+      OMP_THROW_EX();
+    }
+    if (out_len != nullptr) {
+      *out_len = num_pred_in_one_row * static_cast<int64_t>(nrow);
+    }
+    return;
+  }
   // For nrow == 1, column-major and row-major have identical contiguous layout (NumPy marks 1xM as F-contiguous).
   const bool direct_f32 = (data_type == C_API_DTYPE_FLOAT32 && (is_row_major || nrow == 1) &&
                            ncol >= num_feature && supports_dense_float);
@@ -1125,20 +1424,77 @@ static void PredictDenseBatchWithPredictor(
     return;
   }
   const int num_feature = predictor.num_feature();
-  // Batches below kSerialBatchWork row x tree evaluations run serially: waking the
-  // OpenMP team costs more than it saves (~100-500 us on hybrid CPUs vs ~65-120 us serial
-  // for 32-64 rows x 100 trees). Anything larger runs on the full team, never a smaller
-  // one: when a region asks libgomp for fewer threads than the previous one, the surplus
-  // pool threads exit and the next full-size region (e.g. a large batch) has to re-create
-  // them, so a per-call thread cap turns mixed batch sizes into thread churn.
-  constexpr int64_t kSerialBatchWork = 8192;
+  const EmbeddedCatCTRPool* ctr_pool = predictor.cat_ctr_pool();
+  const EmbeddedFeaturePool* fp_pool = predictor.feature_pool();
+  const EmbeddedObliquePool* pool = predictor.oblique_pool();
+  const bool has_embed = (ctr_pool != nullptr || fp_pool != nullptr || pool != nullptr);
   const int64_t work = static_cast<int64_t>(nrow) * std::max<int>(1, predictor.num_trees_in_range());
-  const int active_threads = (max_threads > 1 && work >= kSerialBatchWork) ? max_threads : 1;
-  const bool direct_f64 = (data_type == C_API_DTYPE_FLOAT64 && is_row_major && ncol >= num_feature);
+  const int active_threads = ChoosePredictBatchThreads(max_threads, nrow, work);
+  const bool direct_f64 = (!has_embed && data_type == C_API_DTYPE_FLOAT64 && is_row_major && ncol >= num_feature);
 
   constexpr int32_t kMaxRowBlock = 64;
 
-  if (data_type == C_API_DTYPE_FLOAT32 && is_row_major && ncol >= num_feature && supports_dense_float) {
+  if (has_embed && data_type == C_API_DTYPE_FLOAT32 && supports_dense_float) {
+    CheckDensePredictInput(data_type, ncol);
+    const size_t row_bytes = std::max<size_t>(1, static_cast<size_t>(num_feature)) * sizeof(float);
+    int32_t f32_row_block = std::max<int32_t>(
+        1, std::min<int32_t>(kMaxRowBlock, static_cast<int32_t>((512u * 1024u) / row_bytes)));
+    if (active_threads > 1 && static_cast<int64_t>(nrow) < static_cast<int64_t>(f32_row_block) * active_threads) {
+      f32_row_block = std::max<int32_t>(
+          1, static_cast<int32_t>((static_cast<int64_t>(nrow) + active_threads - 1) / active_threads));
+    }
+    const int64_t f32_num_blocks = (static_cast<int64_t>(nrow) + f32_row_block - 1) / f32_row_block;
+    const float* base_all = reinterpret_cast<const float*>(data);
+    constexpr size_t kStackF32Tile = 4096;
+    auto run_embed_f32_block = [&](int64_t blk, float* stack_tile, std::vector<float>* heap_tile) {
+      const int32_t row_start = static_cast<int32_t>(blk * f32_row_block);
+      const int32_t block_rows = std::min<int32_t>(f32_row_block, nrow - row_start);
+      const size_t needed = static_cast<size_t>(block_rows) * static_cast<size_t>(num_feature);
+      float* tile_base = stack_tile;
+      if (needed > kStackF32Tile) {
+        if (heap_tile->size() < needed) {
+          heap_tile->resize(needed);
+        }
+        tile_base = heap_tile->data();
+      }
+      const float* row_ptrs[kMaxRowBlock];
+      for (int32_t r = 0; r < block_rows; ++r) {
+        float* slot = tile_base + static_cast<size_t>(r) * static_cast<size_t>(num_feature);
+        FillDenseEmbeddedRowFloat(ctr_pool, fp_pool, pool, base_all, nrow, ncol, is_row_major, row_start + r, slot);
+        row_ptrs[r] = slot;
+      }
+      predictor.PredictDenseBatchFloat(
+          row_ptrs, block_rows,
+          out_result + static_cast<size_t>(num_pred_in_one_row) * static_cast<size_t>(row_start));
+    };
+    if (f32_num_blocks <= 1 || active_threads <= 1) {
+      float stack_tile[kStackF32Tile];
+      std::vector<float> heap_tile;
+      for (int64_t blk = 0; blk < f32_num_blocks; ++blk) {
+        run_embed_f32_block(blk, stack_tile, &heap_tile);
+      }
+    } else {
+      OMP_INIT_EX();
+      #pragma omp parallel num_threads(active_threads)
+      {
+        float stack_tile[kStackF32Tile];
+        std::vector<float> heap_tile;
+        #pragma omp for schedule(static)
+        for (int64_t blk = 0; blk < f32_num_blocks; ++blk) {
+          OMP_LOOP_EX_BEGIN();
+          run_embed_f32_block(blk, stack_tile, &heap_tile);
+          OMP_LOOP_EX_END();
+        }
+      }
+      OMP_THROW_EX();
+    }
+    if (out_len != nullptr) {
+      *out_len = num_pred_in_one_row * static_cast<int64_t>(nrow);
+    }
+    return;
+  }
+
+  if (!has_embed && data_type == C_API_DTYPE_FLOAT32 && is_row_major && ncol >= num_feature && supports_dense_float) {
     // Native float32: traverse the caller's rows in place (no staging, no sanitization).
     int32_t f32_row_block = kMaxRowBlock;
     if (active_threads > 1 && static_cast<int64_t>(nrow) < static_cast<int64_t>(kMaxRowBlock) * active_threads) {
@@ -1199,7 +1555,44 @@ static void PredictDenseBatchWithPredictor(
     const int32_t row_start = static_cast<int32_t>(blk * row_block);
     const int32_t block_rows = std::min<int32_t>(row_block, nrow - row_start);
     const double* row_ptrs[kMaxRowBlock];
-    if (direct_f64 && !need_sanitize) {
+    if (has_embed) {
+      const int raw_limit = predictor.expected_raw_features();
+      const size_t needed = static_cast<size_t>(block_rows) * static_cast<size_t>(col_stage_stride);
+      double* dst = stack_stage;
+      if (needed > kStackStageDoubles) {
+        if (stage_buf->size() < needed) {
+          stage_buf->resize(needed);
+        }
+        dst = stage_buf->data();
+      }
+      if (!is_row_major) {
+        StageColMajorDenseBlock(data, data_type, nrow, ncol, row_start, block_rows, raw_limit,
+                                col_stage_stride, /*need_sanitize=*/false, dst);
+        for (int32_t r = 0; r < block_rows; ++r) {
+          double* slot = dst + static_cast<size_t>(r) * static_cast<size_t>(col_stage_stride);
+          if (ctr_pool != nullptr) {
+            ctr_pool->ComputeCTRRow(slot, slot + ctr_pool->num_raw_features);
+          }
+          if (fp_pool != nullptr) {
+            fp_pool->ComputeFeaturesRow(slot, slot + fp_pool->num_input_features);
+          }
+          if (pool != nullptr) {
+            pool->ComputeProjectionsRow(slot, slot + pool->num_raw_features);
+          }
+          if (need_sanitize) {
+            SanitizeDoubleRow(slot, num_feature);
+          }
+          row_ptrs[r] = slot;
+        }
+      } else {
+        for (int32_t r = 0; r < block_rows; ++r) {
+          double* slot = dst + static_cast<size_t>(r) * static_cast<size_t>(col_stage_stride);
+          FillDenseEmbeddedRowDouble(ctr_pool, fp_pool, pool, data, data_type, nrow, ncol, /*is_row_major=*/1,
+                                     row_start + r, need_sanitize, num_feature, slot);
+          row_ptrs[r] = slot;
+        }
+      }
+    } else if (direct_f64 && !need_sanitize) {
       const double* base = reinterpret_cast<const double*>(data) +
                            static_cast<size_t>(row_start) * static_cast<size_t>(ncol);
       for (int32_t r = 0; r < block_rows; ++r) {
@@ -1310,16 +1703,14 @@ static inline void PredictDenseMatWithPredictor(
     return;
   }
   const int num_feature = predictor.num_feature();
-  // Preserve Predictor's sparse-map memory bound for very wide (>100K-feature) inputs unless the input is
-  // row-major float64, or flat-eligible row-major float32 (normal/raw, no early stopping), with
-  // ncol >= num_feature: those read the caller's rows in place with no staging buffer.
-  const bool direct_f64 = (data_type == C_API_DTYPE_FLOAT64 && is_row_major && ncol >= num_feature);
+  const bool has_embed = predictor.has_embedded_transform();
+  const bool direct_f64 = (!has_embed && data_type == C_API_DTYPE_FLOAT64 && is_row_major && ncol >= num_feature);
   const bool use_batch =
       (predict_type == C_API_PREDICT_NORMAL || predict_type == C_API_PREDICT_RAW_SCORE ||
        predict_type == C_API_PREDICT_LEAF_INDEX) &&
       nrow >= 4 &&
       (num_feature <= 100000 || direct_f64 ||
-       (data_type == C_API_DTYPE_FLOAT32 && is_row_major && ncol >= num_feature && supports_dense_float));
+       (!has_embed && data_type == C_API_DTYPE_FLOAT32 && is_row_major && ncol >= num_feature && supports_dense_float));
   if (use_batch) {
     PredictDenseBatchWithPredictor(
         predictor, data, data_type, nrow, ncol, is_row_major, supports_dense_float,
@@ -1391,9 +1782,8 @@ static void PredictCSRWithPredictor(
       }
     }
   }
-  constexpr int64_t kSerialBatchWork = 8192;
   const int64_t work = static_cast<int64_t>(nrow) * std::max<int>(1, predictor.num_trees_in_range());
-  const int active_threads = (max_threads > 1 && nrow > 1 && work >= kSerialBatchWork) ? max_threads : 1;
+  const int active_threads = ChoosePredictBatchThreads(max_threads, nrow, work);
   if (active_threads <= 1) {
     static thread_local std::vector<double> tl_csr_buf;
     static thread_local std::unordered_map<int, double> tl_csr_map;
@@ -1453,16 +1843,19 @@ static void PredictColumnArraysWithPredictor(
     Log::Fatal("out_result cannot be null when nrow (%d) > 0", nrow);
   }
   const int num_feature = predictor.num_feature();
-  const int copy_cols = std::min<int>(ncol, num_feature);
+  const EmbeddedCatCTRPool* ctr_pool = predictor.cat_ctr_pool();
+  const EmbeddedFeaturePool* fp_pool = predictor.feature_pool();
+  const EmbeddedObliquePool* pool = predictor.oblique_pool();
+  const bool has_embed = (ctr_pool != nullptr || fp_pool != nullptr || pool != nullptr);
+  const int copy_cols = has_embed ? predictor.expected_raw_features() : std::min<int>(ncol, num_feature);
 
-  constexpr int64_t kSerialBatchWork = 8192;
   const int64_t work = static_cast<int64_t>(nrow) * std::max<int>(1, predictor.num_trees_in_range());
-  const int active_threads = (max_threads > 1 && work >= kSerialBatchWork) ? max_threads : 1;
+  const int active_threads = ChoosePredictBatchThreads(max_threads, nrow, work);
 
   // Preserve Predictor's sparse-map memory bound when shape checks are disabled and a very wide
   // (>100K-feature) model receives a narrow table (<1% of features).
-  if (num_feature > 100000 && static_cast<size_t>(ncol) < static_cast<size_t>(0.01 * num_feature) &&
-      predict_type != C_API_PREDICT_CONTRIB) {
+  if (!has_embed && num_feature > 100000 && static_cast<size_t>(ncol) < static_cast<size_t>(0.01 * num_feature) &&
+      predict_type != C_API_PREDICT_CONTRIB && predict_type != C_API_PREDICT_INTERACTIONS) {
     auto pred_fun = predictor.GetPredictFunction();
     if (nrow <= 1 || active_threads <= 1) {
       std::vector<std::pair<int, double>> one_row;
@@ -1533,8 +1926,26 @@ static void PredictColumnArraysWithPredictor(
     }
     const int32_t row_start = static_cast<int32_t>(ti * tile_rows);
     const int32_t count = std::min<int32_t>(tile_rows, nrow - row_start);
+    const bool fill_sanitize = (!has_embed) && need_sanitize;
     for (int j = 0; j < copy_cols; ++j) {
-      FillColumnTile(cols[j], row_start, count, tile_stride, j, need_sanitize, buf);
+      FillColumnTile(cols[j], row_start, count, tile_stride, j, fill_sanitize, buf);
+    }
+    if (has_embed) {
+      for (int32_t r = 0; r < count; ++r) {
+        double* row_ptr = buf + static_cast<size_t>(r) * static_cast<size_t>(tile_stride);
+        if (ctr_pool != nullptr) {
+          ctr_pool->ComputeCTRRow(row_ptr, row_ptr + ctr_pool->num_raw_features);
+        }
+        if (fp_pool != nullptr) {
+          fp_pool->ComputeFeaturesRow(row_ptr, row_ptr + fp_pool->num_input_features);
+        }
+        if (pool != nullptr) {
+          pool->ComputeProjectionsRow(row_ptr, row_ptr + pool->num_raw_features);
+        }
+        if (need_sanitize) {
+          SanitizeDoubleRow(row_ptr, num_feature);
+        }
+      }
     }
     if (use_dense_batch && count >= 4) {
       const double* row_ptrs[kMaxColTileRows];
@@ -1597,12 +2008,15 @@ class SingleRowPredictorInner {
     bool is_predict_leaf = false;
     bool is_raw_score = false;
     bool predict_contrib = false;
+    bool predict_interactions = false;
     if (predict_type == C_API_PREDICT_LEAF_INDEX) {
       is_predict_leaf = true;
     } else if (predict_type == C_API_PREDICT_RAW_SCORE) {
       is_raw_score = true;
     } else if (predict_type == C_API_PREDICT_CONTRIB) {
       predict_contrib = true;
+    } else if (predict_type == C_API_PREDICT_INTERACTIONS) {
+      predict_interactions = true;
     }
     early_stop_ = config.pred_early_stop;
     early_stop_freq_ = config.pred_early_stop_freq;
@@ -1610,14 +2024,16 @@ class SingleRowPredictorInner {
     start_iter_ = start_iter;
     iter_ = num_iter;
     predictor_.reset(new Predictor(boosting, start_iter, iter_, is_raw_score, is_predict_leaf, predict_contrib,
-                                   early_stop_, early_stop_freq_, early_stop_margin_));
+                                   early_stop_, early_stop_freq_, early_stop_margin_, predict_interactions));
     num_pred_in_one_row = predictor_->num_pred_one_row();
     num_total_model_ = boosting->NumberOfTotalModel();
     model_generation_ = model_generation;
     // Only probe SupportsDenseFloat for dense float32 inputs so float64/CSR/columnar callers do not lazily build the f32 flat forest.
     supports_dense_float_ = probe_dense_float && (data_type == C_API_DTYPE_FLOAT32) && predictor_->SupportsDenseFloat();
     const bool always_direct_f32 =
-        supports_dense_float_ && is_row_major != 0 && num_cols >= predictor_->num_feature();
+        supports_dense_float_ && boosting->GetCatCTRPool() == nullptr && boosting->GetFeaturePool() == nullptr &&
+        boosting->GetObliquePool() == nullptr &&
+        is_row_major != 0 && num_cols >= predictor_->num_feature();
     needs_zero_threshold_sanitize_ = !always_direct_f32 && predictor_->needs_zero_threshold_sanitize();
   }
 
@@ -1690,10 +2106,7 @@ struct SingleRowPredictor {
         start_iter_(start_iter),
         num_iter_(num_iter),
         kind_(kind) {
-    if (!config.predict_disable_shape_check && num_cols != boosting->MaxFeatureIdx() + 1) {
-      Log::Fatal("The number of features in data (%d) is not the same as it was in training data (%d).\n"\
-                 "You can set ``predict_disable_shape_check=true`` to discard this error, but please be aware what you are doing.", num_cols, boosting->MaxFeatureIdx() + 1);
-    }
+    CheckPredictInputCols(boosting, num_cols, config.predict_disable_shape_check);
   }
 
   int64_t num_pred_in_one_row() const {
@@ -1707,10 +2120,7 @@ struct SingleRowPredictor {
     // The output size the caller sized its buffer for must not change, though.
     if (single_row_predictor_inner->model_generation() != current_generation ||
         !single_row_predictor_inner->IsPredictorEqual(config, start_iter_, num_iter_, boosting_)) {
-      if (!config.predict_disable_shape_check && num_cols != boosting_->MaxFeatureIdx() + 1) {
-        Log::Fatal("The number of features in data (%d) is not the same as it was in training data (%d).\n"\
-                   "You can set ``predict_disable_shape_check=true`` to discard this error, but please be aware what you are doing.", num_cols, boosting_->MaxFeatureIdx() + 1);
-      }
+      CheckPredictInputCols(boosting_, num_cols, config.predict_disable_shape_check);
       std::unique_ptr<SingleRowPredictorInner> fresh(
           new SingleRowPredictorInner(predict_type_, boosting_, config, start_iter_, num_iter_,
                                       current_generation, data_type, num_cols, is_row_major,
@@ -1935,10 +2345,7 @@ void Booster::PredictSingleRow(int predict_type, int ncol,
              std::function<std::vector<std::pair<int, double>>(int row_idx)> get_row_fun,
              const Config& config,
              double* out_result, int64_t* out_len) const {
-  if (!config.predict_disable_shape_check && ncol != boosting_->MaxFeatureIdx() + 1) {
-    Log::Fatal("The number of features in data (%d) is not the same as it was in training data (%d).\n"\
-               "You can set ``predict_disable_shape_check=true`` to discard this error, but please be aware what you are doing.", ncol, boosting_->MaxFeatureIdx() + 1);
-  }
+  CheckPredictInputCols(boosting_.get(), ncol, config.predict_disable_shape_check);
   UNIQUE_LOCK(mutex_)
   const auto& single_row_predictor = single_row_predictor_[predict_type];
   auto one_row = get_row_fun(0);
@@ -1956,7 +2363,7 @@ void Booster::PredictSingleRowDense(int start_iteration, int num_iteration, int 
   SHARED_LOCK(mutex_);
   auto predictor = CreatePredictor(start_iteration, num_iteration, predict_type, ncol, config);
   const bool supports_f32 = (data_type == C_API_DTYPE_FLOAT32) && predictor.SupportsDenseFloat();
-  const bool always_direct_f32 = supports_f32 && ncol >= predictor.num_feature();
+  const bool always_direct_f32 = supports_f32 && !predictor.has_embedded_transform() && ncol >= predictor.num_feature();
   const bool need_zero_sanitize = !always_direct_f32 && predictor.needs_zero_threshold_sanitize();
   PredictDenseSingleRowWithPredictor(
       predictor, predict_type, data, data_type, ncol, supports_f32, need_zero_sanitize, out_result, out_len);
@@ -1974,11 +2381,677 @@ void Booster::PredictDenseMat(int start_iteration, int num_iteration, int predic
   }
   const bool supports_f32 = (data_type == C_API_DTYPE_FLOAT32) && predictor.SupportsDenseFloat();
   const bool always_direct_f32 =
-      supports_f32 && (is_row_major || nrow == 1) && ncol >= predictor.num_feature();
+      supports_f32 && !predictor.has_embedded_transform() && (is_row_major || nrow == 1) && ncol >= predictor.num_feature();
   const bool need_zero_sanitize = !always_direct_f32 && predictor.needs_zero_threshold_sanitize();
   PredictDenseMatWithPredictor(
       predictor, predict_type, data, data_type, nrow, ncol, is_row_major,
       supports_f32, need_zero_sanitize, OMP_NUM_THREADS(), out_result, out_len);
+}
+
+int32_t Booster::VirtualEnsembleOutputWidth(int virtual_ensembles_count, int predict_type,
+                                            int start_iteration, int num_iteration, bool raw_score) const {
+  if (predict_type != C_API_VIRTUAL_ENSEMBLE_MEMBERS &&
+      predict_type != C_API_VIRTUAL_ENSEMBLE_TOTAL_UNCERTAINTY) {
+    Log::Fatal("Invalid virtual ensemble predict_type: %d", predict_type);
+  }
+  SHARED_LOCK(mutex_);
+  const Boosting::PredictRange all_range = boosting_->ResolvePredictRange(0, -1, false);
+  const std::vector<int> endpoints = Boosting::ComputeVirtualEnsembleEndpoints(
+      all_range.num_iteration, start_iteration, num_iteration, virtual_ensembles_count);
+  Boosting::PredictRange full_range;
+  full_range.start_iteration = 0;
+  full_range.num_iteration = endpoints.back();
+  const Boosting::TreeRangeView view = boosting_->RangeShape(full_range);
+  Boosting::OutputConversion conv;
+  conv.kind = Boosting::OutputConversion::kNone;
+  if (!raw_score) {
+    conv = boosting_->DescribeOutputConversion(full_range);
+  }
+  return Boosting::VirtualEnsembleOutputWidth(
+      predict_type, static_cast<int>(endpoints.size()), view.num_output, conv, raw_score);
+}
+
+void Booster::PredictVirtualEnsembleMat(const void* data, int data_type, int32_t nrow, int32_t ncol,
+                                        int is_row_major, int virtual_ensembles_count, int predict_type,
+                                        int start_iteration, int num_iteration, bool raw_score,
+                                        bool use_cuda, bool deterministic, const Config& config,
+                                        int64_t out_capacity, int64_t* out_len, int32_t* out_width,
+                                        double* out_result) const {
+  if (nrow < 0 || ncol < 0) {
+    Log::Fatal("FLC_BoosterPredictVirtualEnsembleForMat: negative shape (%d rows, %d columns)", nrow, ncol);
+  }
+  if (out_len == nullptr) {
+    Log::Fatal("FLC_BoosterPredictVirtualEnsembleForMat: out_len must be non-null");
+  }
+  if (nrow > 0 && out_result == nullptr) {
+    Log::Fatal("FLC_BoosterPredictVirtualEnsembleForMat: out_result must be non-null when nrow > 0");
+  }
+  if (predict_type != C_API_VIRTUAL_ENSEMBLE_MEMBERS &&
+      predict_type != C_API_VIRTUAL_ENSEMBLE_TOTAL_UNCERTAINTY) {
+    Log::Fatal("Invalid virtual ensemble predict_type: %d", predict_type);
+  }
+  CheckDensePredictInput(data_type, ncol);
+  SHARED_LOCK(mutex_);
+  CheckPredictInputCols(boosting_.get(), ncol, config.predict_disable_shape_check);
+  const Boosting::PredictRange all_range = boosting_->ResolvePredictRange(0, -1, false);
+  const std::vector<int> endpoints = Boosting::ComputeVirtualEnsembleEndpoints(
+      all_range.num_iteration, start_iteration, num_iteration, virtual_ensembles_count);
+  Boosting::PredictRange full_range;
+  full_range.start_iteration = 0;
+  full_range.num_iteration = endpoints.back();
+  const Boosting::TreeRangeView view = boosting_->RangeShape(full_range);
+  const int num_members = static_cast<int>(endpoints.size());
+  const int num_output = view.num_output;
+  const Boosting::OutputConversion full_conv = boosting_->DescribeOutputConversion(full_range);
+  if (raw_score && predict_type == C_API_VIRTUAL_ENSEMBLE_TOTAL_UNCERTAINTY &&
+      full_conv.average_divisor > 1) {
+    Log::Fatal("predict_virtual_ensemble with predict_type='total_uncertainty' and raw_score=True "
+               "is not supported for average_output models (e.g. Random Forests), because raw sums "
+               "scale linearly with each prefix's tree count. Use raw_score=False or predict_type='virt_ensembles'.");
+  }
+  Boosting::OutputConversion conv;
+  conv.kind = Boosting::OutputConversion::kNone;
+  if (!raw_score) {
+    conv = full_conv;
+  }
+  const int32_t width = Boosting::VirtualEnsembleOutputWidth(
+      predict_type, num_members, num_output, conv, raw_score);
+  if (out_width != nullptr) {
+    *out_width = width;
+  }
+  const int64_t required = static_cast<int64_t>(nrow) * static_cast<int64_t>(width);
+  if (out_capacity > 0 && out_capacity < required) {
+    Log::Fatal("FLC_BoosterPredictVirtualEnsembleForMat: out_capacity (%lld) < required (%lld)",
+               static_cast<long long>(out_capacity),   // NOLINT(runtime/int)
+               static_cast<long long>(required));      // NOLINT(runtime/int)
+  }
+  if (nrow == 0) {
+    *out_len = 0;
+    return;
+  }
+
+  if (use_cuda) {
+#ifdef USE_CUDA
+    if (data_type != C_API_DTYPE_FLOAT32 && data_type != C_API_DTYPE_FLOAT64) {
+      Log::Fatal("CUDA virtual ensemble prediction requires float32 or float64 input");
+    }
+    CUDAPredictRequest req;
+    req.data = data;
+    req.data_type = data_type;
+    req.num_row = nrow;
+    req.num_col = ncol;
+    req.row_stride = is_row_major ? ncol : 1;
+    req.col_stride = is_row_major ? 1 : nrow;
+    req.on_device = false;
+    req.predict_type = C_API_PREDICT_RAW_SCORE;
+    req.device_id = config.gpu_device_id;
+    req.deterministic = deterministic;
+    req.out = out_result;
+    CUDAPredictStats stats;
+    cuda_predictor_->PredictVirtualEnsemble(
+        boosting_.get(), endpoints, predict_type, raw_score, req, &stats);
+    int active_dev = -1;
+    if (cudaGetDevice(&active_dev) != cudaSuccess) {
+      cudaGetLastError();
+      active_dev = -1;
+    }
+    Falcata::CudaPredictorLoadedTracker::Instance().MarkLoaded(req.device_id, active_dev);
+    *out_len = static_cast<int64_t>(nrow) * static_cast<int64_t>(width);
+    return;
+#else
+    (void)deterministic;
+    Log::Fatal("CUDA virtual ensemble prediction requires a CUDA build of Falcata");
+#endif  // USE_CUDA
+  }
+
+  // CPU single-pass prefix evaluation: every tree in [0, endpoints.back()) walked once per row.
+  const int num_feature = view.num_feature;
+  const EmbeddedCatCTRPool* ctr_pool = boosting_->GetCatCTRPool();
+  const EmbeddedFeaturePool* fp_pool = boosting_->GetFeaturePool();
+  const EmbeddedObliquePool* oblique_pool = boosting_->GetObliquePool();
+  const bool has_embedded = (ctr_pool != nullptr || fp_pool != nullptr || oblique_pool != nullptr);
+  const bool need_sanitize = boosting_->NeedsZeroThresholdSanitize();
+  const Boosting::VirtualUncertaintyKind uq_kind =
+      Boosting::ResolveVirtualUncertaintyKind(conv, num_output, raw_score);
+  const PredictionEarlyStopInstance no_es = CreatePredictionEarlyStopInstance("none", PredictionEarlyStopConfig());
+  const int n_threads = OMP_NUM_THREADS();
+
+  OMP_INIT_EX();
+  #pragma omp parallel num_threads(n_threads)
+  {
+    std::vector<double> row_buf(static_cast<size_t>(std::max(num_feature, ncol)), 0.0);
+    std::vector<double> acc(static_cast<size_t>(num_output), 0.0);
+    std::vector<double> seg_delta(static_cast<size_t>(num_output), 0.0);
+    std::vector<double> member_preds(static_cast<size_t>(num_members) * static_cast<size_t>(num_output), 0.0);
+    #pragma omp for schedule(static)
+    for (int32_t i = 0; i < nrow; ++i) {
+      OMP_LOOP_EX_BEGIN();
+      if (has_embedded) {
+        FillDenseEmbeddedRowDouble(ctr_pool, fp_pool, oblique_pool, data, data_type,
+                                   nrow, ncol, is_row_major, i, need_sanitize, num_feature, row_buf.data());
+      } else {
+        const int copy_cols = std::min(ncol, num_feature);
+        if (copy_cols < num_feature) {
+          std::fill(row_buf.begin() + copy_cols, row_buf.begin() + num_feature, 0.0);
+        }
+        CopyDenseRawRowUnsanitized(data, data_type, nrow, ncol, is_row_major, i, copy_cols, row_buf.data());
+        if (need_sanitize) {
+          SanitizeDoubleRow(row_buf.data(), num_feature);
+        }
+      }
+      std::fill(acc.begin(), acc.end(), 0.0);
+      int prev_end = 0;
+      for (int m = 0; m < num_members; ++m) {
+        Boosting::PredictRange seg_range;
+        seg_range.start_iteration = prev_end;
+        seg_range.num_iteration = endpoints[static_cast<size_t>(m)] - prev_end;
+        boosting_->PredictRawInRange(row_buf.data(), seg_delta.data(), &no_es, seg_range);
+        double* dst_m = member_preds.data() + static_cast<size_t>(m) * static_cast<size_t>(num_output);
+        for (int c = 0; c < num_output; ++c) {
+          acc[static_cast<size_t>(c)] += seg_delta[static_cast<size_t>(c)];
+          dst_m[c] = acc[static_cast<size_t>(c)];
+        }
+        if (!raw_score) {
+          Boosting::PredictRange prefix_range;
+          prefix_range.start_iteration = 0;
+          prefix_range.num_iteration = endpoints[static_cast<size_t>(m)];
+          boosting_->ConvertRawToPrediction(dst_m, prefix_range);
+        }
+        prev_end = endpoints[static_cast<size_t>(m)];
+      }
+      double* out_row = out_result + static_cast<size_t>(i) * static_cast<size_t>(width);
+      if (predict_type == C_API_VIRTUAL_ENSEMBLE_MEMBERS) {
+        std::memcpy(out_row, member_preds.data(), static_cast<size_t>(width) * sizeof(double));
+      } else {
+        Boosting::AggregateVirtualEnsembleRow(member_preds.data(), num_members, num_output, uq_kind, out_row);
+      }
+      OMP_LOOP_EX_END();
+    }
+  }
+  OMP_THROW_EX();
+  *out_len = static_cast<int64_t>(nrow) * static_cast<int64_t>(width);
+}
+
+void Booster::PredictPGBMMat(const void* data, int data_type, int32_t nrow, int32_t ncol,
+                             int is_row_major, int start_iteration, int num_iteration,
+                             const double* tree_correlation, const double* init_var, bool raw_score,
+                             bool use_cuda, const Config& config,
+                             int64_t out_capacity, int64_t* out_len, double* out_result) const {
+  if (nrow < 0 || ncol < 0) {
+    Log::Fatal("FLC_BoosterPredictPGBMForMat: negative shape (%d rows, %d columns)", nrow, ncol);
+  }
+  if (out_len == nullptr) {
+    Log::Fatal("FLC_BoosterPredictPGBMForMat: out_len must be non-null");
+  }
+  if (nrow > 0 && out_result == nullptr) {
+    Log::Fatal("FLC_BoosterPredictPGBMForMat: out_result must be non-null when nrow > 0");
+  }
+  if (nrow > 0 && ncol > 0 && data == nullptr) {
+    Log::Fatal("FLC_BoosterPredictPGBMForMat: data must be non-null when nrow > 0 and ncol > 0");
+  }
+  CheckDensePredictInput(data_type, ncol);
+  SHARED_LOCK(mutex_);
+  CheckPredictInputCols(boosting_.get(), ncol, config.predict_disable_shape_check);
+  const Boosting::PredictRange range = boosting_->ResolvePredictRange(start_iteration, num_iteration, false);
+  const Boosting::TreeRangeView view = boosting_->RangeShape(range);
+  if (view.num_tree_per_iteration != 1 || view.num_output != 1 || view.vector_leaf) {
+    Log::Fatal("FLC_BoosterPredictPGBMForMat: only single-output scalar-leaf models are supported.");
+  }
+  if (!boosting_->HasPGBMLeafVariance(range.start_iteration, range.num_iteration)) {
+    Log::Fatal("FLC_BoosterPredictPGBMForMat: model trees in [%d, %d) do not carry PGBM leaf variances; "
+               "train with pgbm_leaf_variance=true.",
+               range.start_iteration, range.start_iteration + range.num_iteration);
+  }
+  if (!raw_score && boosting_->DescribeOutputConversion(range).kind == Boosting::OutputConversion::kHostOnly) {
+    Log::Fatal("FLC_BoosterPredictPGBMForMat: raw_score=false is not supported for custom or host-only output "
+               "transforms; pass raw_score=true.");
+  }
+  const double resolved_corr =
+      (tree_correlation != nullptr) ? *tree_correlation : boosting_->DefaultPGBMTreeCorrelation();
+  if (!std::isfinite(resolved_corr) || resolved_corr < -1.0 || resolved_corr > 0.5) {
+    Log::Fatal("FLC_BoosterPredictPGBMForMat: tree_correlation must be finite and in [-1.0, 0.5] (got %g).",
+               resolved_corr);
+  }
+  const double resolved_init_var =
+      (init_var != nullptr) ? *init_var : ((range.start_iteration == 0) ? boosting_->PGBMInitVar() : 0.0);
+  if (!std::isfinite(resolved_init_var) || resolved_init_var < 0.0) {
+    Log::Fatal("FLC_BoosterPredictPGBMForMat: init_var must be finite and >= 0.0 (got %g).", resolved_init_var);
+  }
+  const int64_t required = static_cast<int64_t>(nrow) * 2;
+  if (out_capacity > 0 && out_capacity < required) {
+    Log::Fatal("FLC_BoosterPredictPGBMForMat: out_capacity (%lld) < required (%lld)",
+               static_cast<long long>(out_capacity),   // NOLINT(runtime/int)
+               static_cast<long long>(required));      // NOLINT(runtime/int)
+  }
+  if (nrow == 0) {
+    *out_len = 0;
+    return;
+  }
+
+  if (use_cuda) {
+#ifdef USE_CUDA
+    if (data_type != C_API_DTYPE_FLOAT32 && data_type != C_API_DTYPE_FLOAT64) {
+      Log::Fatal("CUDA PGBM prediction requires float32 or float64 input");
+    }
+    CUDAPredictRequest req;
+    req.data = data;
+    req.data_type = data_type;
+    req.num_row = nrow;
+    req.num_col = ncol;
+    req.row_stride = is_row_major ? ncol : 1;
+    req.col_stride = is_row_major ? 1 : nrow;
+    req.on_device = false;
+    req.predict_type = C_API_PREDICT_LEAF_INDEX;
+    req.device_id = config.gpu_device_id;
+    req.deterministic = true;
+    req.out = out_result;
+    CUDAPredictStats stats;
+    cuda_predictor_->PredictPGBM(
+        boosting_.get(), range, resolved_corr, resolved_init_var, raw_score, req, &stats);
+    int active_dev = -1;
+    if (cudaGetDevice(&active_dev) != cudaSuccess) {
+      cudaGetLastError();
+      active_dev = -1;
+    }
+    Falcata::CudaPredictorLoadedTracker::Instance().MarkLoaded(req.device_id, active_dev);
+    *out_len = required;
+    return;
+#else
+    Log::Fatal("CUDA PGBM prediction requires a CUDA build of Falcata");
+#endif  // USE_CUDA
+  }
+
+  const int num_feature = view.num_feature;
+  const EmbeddedCatCTRPool* ctr_pool = boosting_->GetCatCTRPool();
+  const EmbeddedFeaturePool* fp_pool = boosting_->GetFeaturePool();
+  const EmbeddedObliquePool* oblique_pool = boosting_->GetObliquePool();
+  const bool has_embedded = (ctr_pool != nullptr || fp_pool != nullptr || oblique_pool != nullptr);
+  const bool need_sanitize = boosting_->NeedsZeroThresholdSanitize();
+  const int n_threads = OMP_NUM_THREADS();
+
+  OMP_INIT_EX();
+  #pragma omp parallel num_threads(n_threads)
+  {
+    std::vector<double> row_buf(static_cast<size_t>(std::max(num_feature, ncol)), 0.0);
+    #pragma omp for schedule(static)
+    for (int32_t i = 0; i < nrow; ++i) {
+      OMP_LOOP_EX_BEGIN();
+      if (has_embedded) {
+        FillDenseEmbeddedRowDouble(ctr_pool, fp_pool, oblique_pool, data, data_type,
+                                   nrow, ncol, is_row_major, i, need_sanitize, num_feature, row_buf.data());
+      } else {
+        const int copy_cols = std::min(ncol, num_feature);
+        if (copy_cols < num_feature) {
+          std::fill(row_buf.begin() + copy_cols, row_buf.begin() + num_feature, 0.0);
+        }
+        CopyDenseRawRowUnsanitized(data, data_type, nrow, ncol, is_row_major, i, copy_cols, row_buf.data());
+        if (need_sanitize) {
+          SanitizeDoubleRow(row_buf.data(), num_feature);
+        }
+      }
+      double mean = 0.0;
+      double var = 0.0;
+      boosting_->PredictPGBMRowUnchecked(row_buf.data(), range,
+                                         resolved_corr, resolved_init_var, raw_score, &mean, &var);
+      out_result[static_cast<size_t>(i) * 2] = mean;
+      out_result[static_cast<size_t>(i) * 2 + 1] = var;
+      OMP_LOOP_EX_END();
+    }
+  }
+  OMP_THROW_EX();
+  *out_len = required;
+}
+
+void Booster::CalibratePGBM(const void* data, int data_type, int32_t nrow, int32_t ncol,
+                            int is_row_major, const double* label, const double* weight,
+                            int start_iteration, int num_iteration, const double* init_var,
+                            bool raw_score, bool use_cuda, bool update_booster, const Config& config,
+                            double* out_tree_correlation, double* out_best_nll) {
+  if (nrow <= 0 || ncol < 0) {
+    Log::Fatal("FLC_BoosterCalibratePGBM: invalid shape (%d rows, %d columns); nrow must be > 0", nrow, ncol);
+  }
+  if (ncol > 0 && data == nullptr) {
+    Log::Fatal("FLC_BoosterCalibratePGBM: data must be non-null when nrow > 0 and ncol > 0");
+  }
+  if (label == nullptr) {
+    Log::Fatal("FLC_BoosterCalibratePGBM: label must be non-null");
+  }
+  if (out_tree_correlation == nullptr) {
+    Log::Fatal("FLC_BoosterCalibratePGBM: out_tree_correlation must be non-null");
+  }
+  double total_weight = 0.0;
+  for (int32_t i = 0; i < nrow; ++i) {
+    if (!std::isfinite(label[i])) {
+      Log::Fatal("FLC_BoosterCalibratePGBM: non-finite label at index %d", i);
+    }
+    const double w = (weight != nullptr) ? weight[i] : 1.0;
+    if (!std::isfinite(w) || w < 0.0) {
+      Log::Fatal("FLC_BoosterCalibratePGBM: invalid weight %g at index %d (must be finite and >= 0)", w, i);
+    }
+    total_weight += w;
+  }
+  if (!(total_weight > 0.0)) {
+    Log::Fatal("FLC_BoosterCalibratePGBM: sum of weights must be positive");
+  }
+  CheckDensePredictInput(data_type, ncol);
+
+  double final_best_rho = 0.03;
+  double final_best_nll = 0.0;
+  {
+    SHARED_LOCK(mutex_);
+    CheckPredictInputCols(boosting_.get(), ncol, config.predict_disable_shape_check);
+    const Boosting::PredictRange range = boosting_->ResolvePredictRange(start_iteration, num_iteration, false);
+    const Boosting::TreeRangeView view = boosting_->RangeShape(range);
+    if (view.num_tree_per_iteration != 1 || view.num_output != 1 || view.vector_leaf) {
+      Log::Fatal("FLC_BoosterCalibratePGBM: only single-output scalar-leaf models are supported.");
+    }
+    if (!boosting_->HasPGBMLeafVariance(range.start_iteration, range.num_iteration)) {
+      Log::Fatal("FLC_BoosterCalibratePGBM: model trees in [%d, %d) do not carry PGBM leaf variances; "
+                 "train with pgbm_leaf_variance=true.",
+                 range.start_iteration, range.start_iteration + range.num_iteration);
+    }
+    const double resolved_init_var =
+        (init_var != nullptr) ? *init_var : ((range.start_iteration == 0) ? boosting_->PGBMInitVar() : 0.0);
+    if (!std::isfinite(resolved_init_var) || resolved_init_var < 0.0) {
+      Log::Fatal("FLC_BoosterCalibratePGBM: init_var must be finite and >= 0.0 (got %g).", resolved_init_var);
+    }
+
+    constexpr double kVarFloor = 1e-12;
+    constexpr double kLog2Pi = 1.8378770664093453;
+    const int num_trees = range.num_iteration;
+    const Boosting::OutputConversion conv =
+        raw_score ? Boosting::OutputConversion{Boosting::OutputConversion::kNone, 1.0, 0}
+                  : boosting_->DescribeOutputConversion(range);
+    if (!raw_score && conv.kind == Boosting::OutputConversion::kHostOnly) {
+      Log::Fatal("FLC_BoosterCalibratePGBM: raw_score=false is not supported for custom or host-only output "
+                 "transforms; pass raw_score=true.");
+    }
+    const double default_corr = boosting_->DefaultPGBMTreeCorrelation();
+
+    if (num_trees == 0) {
+      double mu = 0.0;
+      double var = resolved_init_var;
+      if (!raw_score) {
+        Boosting::ApplyPGBMOutputConversion(conv, &mu, &var);
+      }
+      const double v_eff = std::max(var, kVarFloor);
+      const double log_term = kLog2Pi + std::log(v_eff);
+      double nll_sum = 0.0;
+      for (int32_t i = 0; i < nrow; ++i) {
+        const double w = (weight != nullptr) ? weight[i] : 1.0;
+        const double diff = label[i] - mu;
+        nll_sum += w * 0.5 * (log_term + (diff * diff) / v_eff);
+      }
+      final_best_rho = default_corr;
+      final_best_nll = nll_sum / total_weight;
+    } else {
+      const int num_feature = view.num_feature;
+      const EmbeddedCatCTRPool* ctr_pool = boosting_->GetCatCTRPool();
+      const EmbeddedFeaturePool* fp_pool = boosting_->GetFeaturePool();
+      const EmbeddedObliquePool* oblique_pool = boosting_->GetObliquePool();
+      const bool has_embedded = (ctr_pool != nullptr || fp_pool != nullptr || oblique_pool != nullptr);
+      const bool need_sanitize = boosting_->NeedsZeroThresholdSanitize();
+
+      const int64_t leaf_entries = static_cast<int64_t>(nrow) * static_cast<int64_t>(num_trees);
+      constexpr int64_t kMaxCachedLeafEntries = 50000000LL;  // ~200 MB int32 cap
+      const int n_threads = OMP_NUM_THREADS();
+
+      std::function<double(double)> eval_nll;
+      std::vector<int32_t> leaf_indices;
+      std::vector<int64_t> leaf_offsets;
+      std::vector<double> leaf_values;
+      std::vector<double> leaf_vars;
+      std::vector<double> mu_raw;
+      std::vector<double> fallback_preds;
+
+      if (leaf_entries <= kMaxCachedLeafEntries) {
+        boosting_->PackPGBMLeafTables(range.start_iteration, range.num_iteration,
+                                      &leaf_offsets, &leaf_values, &leaf_vars);
+        leaf_indices.resize(static_cast<size_t>(leaf_entries));
+        if (use_cuda) {
+#ifdef USE_CUDA
+          if (data_type != C_API_DTYPE_FLOAT32 && data_type != C_API_DTYPE_FLOAT64) {
+            Log::Fatal("CUDA PGBM calibration requires float32 or float64 input");
+          }
+          CUDAPredictRequest req;
+          req.data = data;
+          req.data_type = data_type;
+          req.num_row = nrow;
+          req.num_col = ncol;
+          req.row_stride = is_row_major ? ncol : 1;
+          req.col_stride = is_row_major ? 1 : nrow;
+          req.on_device = false;
+          req.predict_type = C_API_PREDICT_LEAF_INDEX;
+          req.device_id = config.gpu_device_id;
+          req.deterministic = true;
+          req.out = leaf_indices.data();
+          CUDAPredictStats stats;
+          cuda_predictor_->Predict(boosting_.get(), range, req, &stats);
+          int active_dev = -1;
+          if (cudaGetDevice(&active_dev) != cudaSuccess) {
+            cudaGetLastError();
+            active_dev = -1;
+          }
+          Falcata::CudaPredictorLoadedTracker::Instance().MarkLoaded(req.device_id, active_dev);
+#else
+          Log::Fatal("CUDA PGBM calibration requires a CUDA build of Falcata");
+#endif  // USE_CUDA
+        } else {
+          OMP_INIT_EX();
+          #pragma omp parallel num_threads(n_threads)
+          {
+            std::vector<double> row_buf(static_cast<size_t>(std::max(num_feature, ncol)), 0.0);
+            std::vector<double> row_leaves(static_cast<size_t>(num_trees), 0.0);
+            #pragma omp for schedule(static)
+            for (int32_t i = 0; i < nrow; ++i) {
+              OMP_LOOP_EX_BEGIN();
+              if (has_embedded) {
+                FillDenseEmbeddedRowDouble(ctr_pool, fp_pool, oblique_pool, data, data_type,
+                                           nrow, ncol, is_row_major, i, need_sanitize, num_feature, row_buf.data());
+              } else {
+                const int copy_cols = std::min(ncol, num_feature);
+                if (copy_cols < num_feature) {
+                  std::fill(row_buf.begin() + copy_cols, row_buf.begin() + num_feature, 0.0);
+                }
+                CopyDenseRawRowUnsanitized(data, data_type, nrow, ncol, is_row_major, i, copy_cols, row_buf.data());
+                if (need_sanitize) {
+                  SanitizeDoubleRow(row_buf.data(), num_feature);
+                }
+              }
+              boosting_->PredictLeafIndexInRange(row_buf.data(), row_leaves.data(), range);
+              int32_t* dst = leaf_indices.data() + static_cast<size_t>(i) * static_cast<size_t>(num_trees);
+              for (int t = 0; t < num_trees; ++t) {
+                dst[t] = static_cast<int32_t>(row_leaves[static_cast<size_t>(t)]);
+              }
+              OMP_LOOP_EX_END();
+            }
+          }
+          OMP_THROW_EX();
+        }
+
+        mu_raw.resize(static_cast<size_t>(nrow), 0.0);
+        #pragma omp parallel for num_threads(n_threads) schedule(static)
+        for (int32_t i = 0; i < nrow; ++i) {
+          const int32_t* row_l = leaf_indices.data() + static_cast<size_t>(i) * static_cast<size_t>(num_trees);
+          double m = 0.0;
+          for (int t = 0; t < num_trees; ++t) {
+            const int64_t idx = leaf_offsets[static_cast<size_t>(t)] + static_cast<int64_t>(row_l[t]);
+            m += leaf_values[static_cast<size_t>(idx)];
+          }
+          mu_raw[static_cast<size_t>(i)] = m;
+        }
+
+        eval_nll = [&](double rho) -> double {
+          double nll_sum = 0.0;
+          #pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(static) reduction(+:nll_sum)
+          for (int32_t i = 0; i < nrow; ++i) {
+            const int32_t* row_l = leaf_indices.data() + static_cast<size_t>(i) * static_cast<size_t>(num_trees);
+            double mu = mu_raw[static_cast<size_t>(i)];
+            double var = resolved_init_var;
+            for (int t = 0; t < num_trees; ++t) {
+              const int64_t idx = leaf_offsets[static_cast<size_t>(t)] + static_cast<int64_t>(row_l[t]);
+              var = Boosting::PropagatePGBMVarianceStep(var, leaf_vars[static_cast<size_t>(idx)], rho);
+            }
+            if (!raw_score) {
+              Boosting::ApplyPGBMOutputConversion(conv, &mu, &var);
+            }
+            const double v_eff = std::max(var, kVarFloor);
+            const double diff = label[i] - mu;
+            const double w = (weight != nullptr) ? weight[i] : 1.0;
+            nll_sum += w * 0.5 * (kLog2Pi + std::log(v_eff) + (diff * diff) / v_eff);
+          }
+          return nll_sum / total_weight;
+        };
+      } else {
+        fallback_preds.resize(static_cast<size_t>(nrow) * 2);
+        eval_nll = [&](double rho) -> double {
+          if (use_cuda) {
+#ifdef USE_CUDA
+            CUDAPredictRequest req;
+            req.data = data;
+            req.data_type = data_type;
+            req.num_row = nrow;
+            req.num_col = ncol;
+            req.row_stride = is_row_major ? ncol : 1;
+            req.col_stride = is_row_major ? 1 : nrow;
+            req.on_device = false;
+            req.predict_type = C_API_PREDICT_LEAF_INDEX;
+            req.device_id = config.gpu_device_id;
+            req.deterministic = true;
+            req.out = fallback_preds.data();
+            CUDAPredictStats stats;
+            cuda_predictor_->PredictPGBM(
+                boosting_.get(), range, rho, resolved_init_var, raw_score, req, &stats);
+#else
+            Log::Fatal("CUDA PGBM calibration requires a CUDA build of Falcata");
+#endif  // USE_CUDA
+          } else {
+            OMP_INIT_EX();
+            #pragma omp parallel num_threads(OMP_NUM_THREADS())
+            {
+              std::vector<double> row_buf(static_cast<size_t>(std::max(num_feature, ncol)), 0.0);
+              #pragma omp for schedule(static)
+              for (int32_t i = 0; i < nrow; ++i) {
+                OMP_LOOP_EX_BEGIN();
+                if (has_embedded) {
+                  FillDenseEmbeddedRowDouble(ctr_pool, fp_pool, oblique_pool, data, data_type,
+                                             nrow, ncol, is_row_major, i, need_sanitize, num_feature, row_buf.data());
+                } else {
+                  const int copy_cols = std::min(ncol, num_feature);
+                  if (copy_cols < num_feature) {
+                    std::fill(row_buf.begin() + copy_cols, row_buf.begin() + num_feature, 0.0);
+                  }
+                  CopyDenseRawRowUnsanitized(data, data_type, nrow, ncol, is_row_major, i, copy_cols, row_buf.data());
+                  if (need_sanitize) {
+                    SanitizeDoubleRow(row_buf.data(), num_feature);
+                  }
+                }
+                double mean = 0.0;
+                double var = 0.0;
+                boosting_->PredictPGBMRowUnchecked(row_buf.data(), range,
+                                                   rho, resolved_init_var, raw_score, &mean, &var);
+                fallback_preds[static_cast<size_t>(i) * 2] = mean;
+                fallback_preds[static_cast<size_t>(i) * 2 + 1] = var;
+                OMP_LOOP_EX_END();
+              }
+            }
+            OMP_THROW_EX();
+          }
+          double nll_sum = 0.0;
+          #pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(static) reduction(+:nll_sum)
+          for (int32_t i = 0; i < nrow; ++i) {
+            const double mu = fallback_preds[static_cast<size_t>(i) * 2];
+            const double v_eff = std::max(fallback_preds[static_cast<size_t>(i) * 2 + 1], kVarFloor);
+            const double diff = label[i] - mu;
+            const double w = (weight != nullptr) ? weight[i] : 1.0;
+            nll_sum += w * 0.5 * (kLog2Pi + std::log(v_eff) + (diff * diff) / v_eff);
+          }
+          return nll_sum / total_weight;
+        };
+      }
+
+      // Evaluate model's current default correlation first so flat objectives (e.g. 1 tree with init_var=0,
+      // or all-zero leaf variances) preserve default_corr instead of snapping arbitrarily to -1.0.
+      constexpr double kRhoMin = -1.0;
+      constexpr double kRhoMax = 0.5;
+      constexpr int kGridN = 31;
+      double best_rho = std::min(kRhoMax, std::max(kRhoMin, default_corr));
+      double best_nll = eval_nll(best_rho);
+      auto strictly_better = [](double cand, double ref) {
+        return cand + 1e-12 * (1.0 + std::fabs(ref)) < ref;
+      };
+      if (!(num_trees == 1 && resolved_init_var == 0.0)) {
+        int best_idx = 0;
+        double grid_best_nll = std::numeric_limits<double>::infinity();
+        for (int k = 0; k < kGridN; ++k) {
+          const double rho = kRhoMin + (kRhoMax - kRhoMin) * static_cast<double>(k) / static_cast<double>(kGridN - 1);
+          const double nll = eval_nll(rho);
+          if (nll < grid_best_nll) {
+            grid_best_nll = nll;
+            best_idx = k;
+          }
+          if (strictly_better(nll, best_nll)) {
+            best_nll = nll;
+            best_rho = rho;
+          }
+        }
+        double lo =
+            (best_idx > 0)
+                ? (kRhoMin + (kRhoMax - kRhoMin) * static_cast<double>(best_idx - 1) / static_cast<double>(kGridN - 1))
+                : kRhoMin;
+        double hi =
+            (best_idx + 1 < kGridN)
+                ? (kRhoMin + (kRhoMax - kRhoMin) * static_cast<double>(best_idx + 1) / static_cast<double>(kGridN - 1))
+                : kRhoMax;
+        const double inv_phi = 0.5 * (std::sqrt(5.0) - 1.0);
+        double x1 = hi - inv_phi * (hi - lo);
+        double x2 = lo + inv_phi * (hi - lo);
+        double f1 = eval_nll(x1);
+        double f2 = eval_nll(x2);
+        for (int it = 0; it < 35; ++it) {
+          if (f1 <= f2) {
+            if (strictly_better(f1, best_nll)) {
+              best_nll = f1;
+              best_rho = x1;
+            }
+            hi = x2;
+            x2 = x1;
+            f2 = f1;
+            x1 = hi - inv_phi * (hi - lo);
+            f1 = eval_nll(x1);
+          } else {
+            if (strictly_better(f2, best_nll)) {
+              best_nll = f2;
+              best_rho = x2;
+            }
+            lo = x1;
+            x1 = x2;
+            f1 = f2;
+            x2 = lo + inv_phi * (hi - lo);
+            f2 = eval_nll(x2);
+          }
+        }
+        const double mid = 0.5 * (lo + hi);
+        const double f_mid = eval_nll(mid);
+        if (strictly_better(f_mid, best_nll)) {
+          best_nll = f_mid;
+          best_rho = mid;
+        }
+      }
+      final_best_rho = std::min(kRhoMax, std::max(kRhoMin, best_rho));
+      final_best_nll = best_nll;
+    }
+  }
+
+  if (update_booster) {
+    UNIQUE_LOCK(mutex_);
+    boosting_->SetPGBMTreeCorrelation(final_best_rho);
+    config_.pgbm_tree_correlation = final_best_rho;
+  }
+  *out_tree_correlation = final_best_rho;
+  if (out_best_nll != nullptr) {
+    *out_best_nll = final_best_nll;
+  }
 }
 
 void Booster::PredictDenseRows(int start_iteration, int num_iteration, int predict_type,
@@ -1993,11 +3066,70 @@ void Booster::PredictDenseRows(int start_iteration, int num_iteration, int predi
     return;
   }
   const int num_feature = predictor.num_feature();
+  const EmbeddedCatCTRPool* ctr_pool = predictor.cat_ctr_pool();
+  const EmbeddedFeaturePool* fp_pool = predictor.feature_pool();
+  const EmbeddedObliquePool* pool = predictor.oblique_pool();
   const bool need_sanitize =
       (predict_type != C_API_PREDICT_NORMAL && predict_type != C_API_PREDICT_RAW_SCORE) ||
       predictor.needs_zero_threshold_sanitize();
   const int n_threads = OMP_NUM_THREADS();
   const int64_t work = static_cast<int64_t>(nrow) * std::max<int>(1, predictor.num_trees_in_range());
+  if (ctr_pool != nullptr || fp_pool != nullptr || pool != nullptr) {
+    if (data_type == C_API_DTYPE_FLOAT32 && predictor.SupportsDenseFloat()) {
+      if (nrow <= 1 || n_threads <= 1 || (nrow < 16 && work < 4096)) {
+        std::vector<float> row_buf(static_cast<size_t>(num_feature));
+        for (int32_t i = 0; i < nrow; ++i) {
+          FillDenseEmbeddedRowFloat(ctr_pool, fp_pool, pool, reinterpret_cast<const float*>(data[i]), 1, ncol, 1, 0,
+                                    row_buf.data());
+          predictor.PredictDenseRowFloat(row_buf.data(),
+                                         out_result + static_cast<size_t>(num_pred_in_one_row) * i);
+        }
+      } else {
+        OMP_INIT_EX();
+        #pragma omp parallel num_threads(n_threads)
+        {
+          std::vector<float> row_buf(static_cast<size_t>(num_feature));
+          #pragma omp for schedule(static)
+          for (int32_t i = 0; i < nrow; ++i) {
+            OMP_LOOP_EX_BEGIN();
+            FillDenseEmbeddedRowFloat(ctr_pool, fp_pool, pool, reinterpret_cast<const float*>(data[i]), 1, ncol, 1, 0,
+                                      row_buf.data());
+            predictor.PredictDenseRowFloat(row_buf.data(),
+                                           out_result + static_cast<size_t>(num_pred_in_one_row) * i);
+            OMP_LOOP_EX_END();
+          }
+        }
+        OMP_THROW_EX();
+      }
+      *out_len = num_pred_in_one_row * nrow;
+      return;
+    }
+    if (nrow <= 1 || n_threads <= 1 || (nrow < 16 && work < 4096)) {
+      std::vector<double> row_buf(static_cast<size_t>(num_feature));
+      for (int32_t i = 0; i < nrow; ++i) {
+        FillDenseEmbeddedRowDouble(ctr_pool, fp_pool, pool, data[i], data_type, 1, ncol, 1, 0, need_sanitize, num_feature,
+                                   row_buf.data());
+        predictor.PredictDenseRow(row_buf.data(), out_result + static_cast<size_t>(num_pred_in_one_row) * i);
+      }
+    } else {
+      OMP_INIT_EX();
+      #pragma omp parallel num_threads(n_threads)
+      {
+        std::vector<double> row_buf(static_cast<size_t>(num_feature));
+        #pragma omp for schedule(static)
+        for (int32_t i = 0; i < nrow; ++i) {
+          OMP_LOOP_EX_BEGIN();
+          FillDenseEmbeddedRowDouble(ctr_pool, fp_pool, pool, data[i], data_type, 1, ncol, 1, 0, need_sanitize, num_feature,
+                                     row_buf.data());
+          predictor.PredictDenseRow(row_buf.data(), out_result + static_cast<size_t>(num_pred_in_one_row) * i);
+          OMP_LOOP_EX_END();
+        }
+      }
+      OMP_THROW_EX();
+    }
+    *out_len = num_pred_in_one_row * nrow;
+    return;
+  }
   const bool direct_f32 = (data_type == C_API_DTYPE_FLOAT32 && ncol >= num_feature &&
                            predictor.SupportsDenseFloat());
   if (direct_f32) {
@@ -2050,25 +3182,26 @@ void Booster::PredictDenseRows(int start_iteration, int num_iteration, int predi
 
 Predictor Booster::CreatePredictor(int start_iteration, int num_iteration, int predict_type, int ncol, const Config& config) const {
   CheckPredictType(predict_type);
-  if (!config.predict_disable_shape_check && ncol != boosting_->MaxFeatureIdx() + 1) {
-    Log::Fatal("The number of features in data (%d) is not the same as it was in training data (%d).\n" \
-               "You can set ``predict_disable_shape_check=true`` to discard this error, but please be aware what you are doing.", ncol, boosting_->MaxFeatureIdx() + 1);
-  }
+  CheckPredictInputCols(boosting_.get(), ncol, config.predict_disable_shape_check);
   bool is_predict_leaf = false;
   bool is_raw_score = false;
   bool predict_contrib = false;
+  bool predict_interactions = false;
   if (predict_type == C_API_PREDICT_LEAF_INDEX) {
     is_predict_leaf = true;
   } else if (predict_type == C_API_PREDICT_RAW_SCORE) {
     is_raw_score = true;
   } else if (predict_type == C_API_PREDICT_CONTRIB) {
     predict_contrib = true;
+  } else if (predict_type == C_API_PREDICT_INTERACTIONS) {
+    predict_interactions = true;
   } else {
     is_raw_score = false;
   }
 
   return Predictor(boosting_.get(), start_iteration, num_iteration, is_raw_score, is_predict_leaf, predict_contrib,
-                   config.pred_early_stop, config.pred_early_stop_freq, config.pred_early_stop_margin);
+                   config.pred_early_stop, config.pred_early_stop_freq, config.pred_early_stop_margin,
+                   predict_interactions);
 }
 
 #ifndef LGB_R_BUILD
@@ -2087,13 +3220,17 @@ void Booster::PredictArrow(int start_iteration, int num_iteration, int predict_t
     return;
   }
   const int num_feature = predictor.num_feature();
-  const int copy_cols = std::min<int>(ncol, num_feature);
+  const EmbeddedCatCTRPool* ctr_pool = predictor.cat_ctr_pool();
+  const EmbeddedFeaturePool* fp_pool = predictor.feature_pool();
+  const EmbeddedObliquePool* pool = predictor.oblique_pool();
+  const bool has_embed = (ctr_pool != nullptr || fp_pool != nullptr || pool != nullptr);
+  const int copy_cols = has_embed ? predictor.expected_raw_features() : std::min<int>(ncol, num_feature);
   const int n_threads = OMP_NUM_THREADS();
 
   // Preserve Predictor's sparse-map memory bound when shape checks are disabled and a very wide
   // (>100K-feature) model receives a narrow Arrow table (<1% of features).
-  if (num_feature > 100000 && static_cast<size_t>(ncol) < static_cast<size_t>(0.01 * num_feature) &&
-      predict_type != C_API_PREDICT_CONTRIB) {
+  if (!has_embed && num_feature > 100000 && static_cast<size_t>(ncol) < static_cast<size_t>(0.01 * num_feature) &&
+      predict_type != C_API_PREDICT_CONTRIB && predict_type != C_API_PREDICT_INTERACTIONS) {
     auto pred_fun = predictor.GetPredictFunction();
     for (const auto& sc : chunks) {
       const int64_t chunk_len = sc.length;
@@ -2174,6 +3311,24 @@ void Booster::PredictArrow(int start_iteration, int num_iteration, int predict_t
       FillArrowColumnTile(col_types[static_cast<size_t>(j)], sc.columns[static_cast<size_t>(j)],
                           local_start, count, tile_stride, j, buf);
     }
+    if (has_embed) {
+      const bool arrow_sanitize = predictor.needs_zero_threshold_sanitize();
+      for (int32_t r = 0; r < count; ++r) {
+        double* row_ptr = buf + static_cast<size_t>(r) * static_cast<size_t>(tile_stride);
+        if (ctr_pool != nullptr) {
+          ctr_pool->ComputeCTRRow(row_ptr, row_ptr + ctr_pool->num_raw_features);
+        }
+        if (fp_pool != nullptr) {
+          fp_pool->ComputeFeaturesRow(row_ptr, row_ptr + fp_pool->num_input_features);
+        }
+        if (pool != nullptr) {
+          pool->ComputeProjectionsRow(row_ptr, row_ptr + pool->num_raw_features);
+        }
+        if (arrow_sanitize) {
+          SanitizeDoubleRow(row_ptr, num_feature);
+        }
+      }
+    }
     if (use_dense_batch && count >= 4) {
       const double* row_ptrs[kMaxArrowTileRows];
       for (int32_t r = 0; r < count; ++r) {
@@ -2249,12 +3404,7 @@ void Booster::PredictCSRSingleRow(int start_iteration, int num_iteration, int pr
   } tls_guard{&tl_csr_buf, &tl_csr_map};
   {
     SHARED_LOCK(mutex_);
-    if (!config.predict_disable_shape_check && ncol != boosting_->MaxFeatureIdx() + 1) {
-      Log::Fatal("The number of features in data (%d) is not the same as it was in training data (%d).\n"
-                 "You can set ``predict_disable_shape_check=true`` to discard this error, "
-                 "but please be aware what you are doing.",
-                 ncol, boosting_->MaxFeatureIdx() + 1);
-    }
+    CheckPredictInputCols(boosting_.get(), ncol, config.predict_disable_shape_check);
     const auto& cached = single_row_predictor_[predict_type];
     if (cached != nullptr && cached->IsPredictorEqual(config, start_iteration, num_iteration, boosting_.get())) {
       PredictCSRRowDirect(cached->predictor(), indptr, indptr_type, indices, data, data_type, 0,
@@ -2264,12 +3414,7 @@ void Booster::PredictCSRSingleRow(int start_iteration, int num_iteration, int pr
     }
   }
   UNIQUE_LOCK(mutex_);
-  if (!config.predict_disable_shape_check && ncol != boosting_->MaxFeatureIdx() + 1) {
-    Log::Fatal("The number of features in data (%d) is not the same as it was in training data (%d).\n"
-               "You can set ``predict_disable_shape_check=true`` to discard this error, "
-               "but please be aware what you are doing.",
-               ncol, boosting_->MaxFeatureIdx() + 1);
-  }
+  CheckPredictInputCols(boosting_.get(), ncol, config.predict_disable_shape_check);
   auto& slot = single_row_predictor_[predict_type];
   if (slot == nullptr || !slot->IsPredictorEqual(config, start_iteration, num_iteration, boosting_.get())) {
     slot.reset(new SingleRowPredictorInner(predict_type, boosting_.get(), config, start_iteration, num_iteration));
@@ -2304,13 +3449,15 @@ void Booster::PredictCSC(int start_iteration, int num_iteration, int predict_typ
     return;
   }
   const int num_feature = predictor.num_feature();
-  const int copy_cols = std::max<int>(0, std::min<int>(ncol, num_feature));
+  const bool has_embed = predictor.has_embedded_transform();
+  const int copy_cols =
+      has_embed ? predictor.expected_raw_features() : std::max<int>(0, std::min<int>(ncol, num_feature));
   const int n_threads = static_cast<int>(std::min<int64_t>(OMP_NUM_THREADS(), nrow));
   std::vector<int64_t> csr_indptr;
   std::vector<int32_t> csr_indices;
   std::vector<double> csr_values;
   TransposeCSCToCSR(col_ptr, col_ptr_type, row_indices, data, data_type, nrow, copy_cols,
-                    OMP_NUM_THREADS(), &csr_indptr, &csr_indices, &csr_values);
+                    OMP_NUM_THREADS(), has_embed, &csr_indptr, &csr_indices, &csr_values);
 
   if (nrow <= 1 || n_threads <= 1) {
     std::vector<double> dense_buf;
@@ -2350,12 +3497,16 @@ void Booster::Predict(int start_iteration, int num_iteration, int predict_type, 
   auto predictor = CreatePredictor(start_iteration, num_iteration, predict_type, ncol, config);
   bool is_predict_leaf = false;
   bool predict_contrib = false;
+  bool predict_interactions = false;
   if (predict_type == C_API_PREDICT_LEAF_INDEX) {
     is_predict_leaf = true;
   } else if (predict_type == C_API_PREDICT_CONTRIB) {
     predict_contrib = true;
+  } else if (predict_type == C_API_PREDICT_INTERACTIONS) {
+    predict_interactions = true;
   }
-  int64_t num_pred_in_one_row = boosting_->NumPredictOneRow(start_iteration, num_iteration, is_predict_leaf, predict_contrib);
+  int64_t num_pred_in_one_row = boosting_->NumPredictOneRow64(
+      start_iteration, num_iteration, is_predict_leaf, predict_contrib, predict_interactions);
   auto pred_fun = predictor.GetPredictFunction();
   const int n_threads = OMP_NUM_THREADS();
   if (nrow <= 1 || n_threads <= 1) {
@@ -2376,7 +3527,7 @@ void Booster::Predict(int start_iteration, int num_iteration, int predict_type, 
     }
     OMP_THROW_EX();
   }
-  *out_len = num_pred_in_one_row * nrow;
+  *out_len = CheckedMulI64(num_pred_in_one_row, static_cast<int64_t>(nrow), "Booster::Predict");
 }
 
 void Booster::PredictSparse(int start_iteration, int num_iteration, int predict_type, int64_t nrow, int ncol,
@@ -2385,6 +3536,9 @@ void Booster::PredictSparse(int start_iteration, int num_iteration, int predict_
                    std::vector<std::vector<std::unordered_map<int, double>>>* agg_ptr,
                    int32_t** out_indices, void** out_data, int data_type,
                    bool* is_data_float32_ptr, int num_matrices) const {
+  if (predict_type != C_API_PREDICT_CONTRIB) {
+    Log::Fatal("Sparse output prediction only supports C_API_PREDICT_CONTRIB (got predict_type=%d).", predict_type);
+  }
   auto predictor = CreatePredictor(start_iteration, num_iteration, predict_type, ncol, config);
   auto pred_sparse_fun = predictor.GetPredictSparseFunction();
   std::vector<std::vector<std::unordered_map<int, double>>>& agg = *agg_ptr;
@@ -2635,17 +3789,21 @@ void Booster::Predict(int start_iteration, int num_iteration, int predict_type, 
   bool is_predict_leaf = false;
   bool is_raw_score = false;
   bool predict_contrib = false;
+  bool predict_interactions = false;
   if (predict_type == C_API_PREDICT_LEAF_INDEX) {
     is_predict_leaf = true;
   } else if (predict_type == C_API_PREDICT_RAW_SCORE) {
     is_raw_score = true;
   } else if (predict_type == C_API_PREDICT_CONTRIB) {
     predict_contrib = true;
+  } else if (predict_type == C_API_PREDICT_INTERACTIONS) {
+    predict_interactions = true;
   } else {
     is_raw_score = false;
   }
   Predictor predictor(boosting_.get(), start_iteration, num_iteration, is_raw_score, is_predict_leaf, predict_contrib,
-                      config.pred_early_stop, config.pred_early_stop_freq, config.pred_early_stop_margin);
+                      config.pred_early_stop, config.pred_early_stop_freq, config.pred_early_stop_margin,
+                      predict_interactions);
   bool bool_data_has_header = data_has_header > 0 ? true : false;
   predictor.Predict(data_filename, result_filename, bool_data_has_header, config.predict_disable_shape_check,
                     config.precise_float_parser);
@@ -2658,16 +3816,38 @@ void Booster::PredictToArray(int start_iteration, int num_iteration, int predict
   CheckPredictType(predict_type);
   Predictor predictor(boosting_.get(), start_iteration, num_iteration, predict_type == C_API_PREDICT_RAW_SCORE,
                       predict_type == C_API_PREDICT_LEAF_INDEX, predict_type == C_API_PREDICT_CONTRIB,
-                      config.pred_early_stop, config.pred_early_stop_freq, config.pred_early_stop_margin);
+                      config.pred_early_stop, config.pred_early_stop_freq, config.pred_early_stop_margin,
+                      predict_type == C_API_PREDICT_INTERACTIONS);
   predictor.PredictToArray(data_filename, data_has_header > 0, config.predict_disable_shape_check,
                            config.precise_float_parser, out_result, out_num_row);
 }
 
 int64_t Booster::CalcNumPredict(int num_row, int predict_type, int start_iteration, int num_iteration) const {
   SHARED_LOCK(mutex_)
-  return static_cast<int64_t>(num_row) * boosting_->NumPredictOneRow(start_iteration, num_iteration,
-    predict_type == C_API_PREDICT_LEAF_INDEX, predict_type == C_API_PREDICT_CONTRIB);
+  const int64_t per_row = boosting_->NumPredictOneRow64(start_iteration, num_iteration,
+    predict_type == C_API_PREDICT_LEAF_INDEX, predict_type == C_API_PREDICT_CONTRIB,
+    predict_type == C_API_PREDICT_INTERACTIONS);
+  return CheckedMulI64(static_cast<int64_t>(num_row), per_row, "FLC_BoosterCalcNumPredict");
 }
+
+namespace {
+double ComputeMeanSplitsPerRow(const Boosting* boosting, int start_iteration, int num_iteration,
+                               bool* out_has_oblique = nullptr) {
+  const Boosting::PredictRange range = boosting->ResolvePredictRange(start_iteration, num_iteration, false);
+  double splits = 0.0;
+  bool has_oblique = false;
+  for (const Tree* tree : boosting->TreesInRange(range).trees) {
+    if (tree->num_oblique() > 0) {
+      has_oblique = true;
+    }
+    splits += tree->MeanSplitsPerRow();
+  }
+  if (out_has_oblique != nullptr) {
+    *out_has_oblique = has_oblique;
+  }
+  return has_oblique ? 0.0 : splits;
+}
+}  // namespace
 
 /*! \brief what FLC_BoosterCUDAPredictCostInputs reports (`what`: 1 the split nodes, 2 the device state) */
 void Booster::CUDAPredictCostInputs(int start_iteration, int num_iteration, int gpu_device_id, int what, double* out) const {
@@ -2675,16 +3855,15 @@ void Booster::CUDAPredictCostInputs(int start_iteration, int num_iteration, int 
   out[0] = -1.0;
   out[1] = -1.0;
   out[2] = 0.0;
-  if (what & 1) {
-    const Boosting::PredictRange range = boosting_->ResolvePredictRange(start_iteration, num_iteration, false);
-    double splits = 0.0;
-    for (const Tree* tree : boosting_->TreesInRange(range).trees) {
-      splits += tree->MeanSplitsPerRow();
+  bool has_oblique = false;
+  if (what & (1 | 2)) {
+    const double splits = ComputeMeanSplitsPerRow(boosting_.get(), start_iteration, num_iteration, &has_oblique);
+    if (what & 1) {
+      out[0] = splits;
     }
-    out[0] = splits;
   }
 #ifdef USE_CUDA
-  if (what & 2) {
+  if ((what & 2) && !has_oblique) {
     int usable = 0;
     FLC_HasCUDAPredictor(&usable);
     if (usable) {
@@ -2700,7 +3879,115 @@ void Booster::CUDAPredictCostInputs(int start_iteration, int num_iteration, int 
 #endif  // USE_CUDA
 }
 
+void Booster::ChoosePredictDevice(int64_t nrow, int32_t ncol, int in_itemsize, int predict_type,
+                                  int start_iteration, int num_iteration, int gpu_device_id,
+                                  int num_threads, int gpu_loaded_override, const double* cost_overrides,
+                                  int* out_use_cuda, double* out_diagnostics) const {
+  SHARED_LOCK(mutex_);
+  if (nrow < 0 || ncol < 0) {
+    Log::Fatal("FLC_BoosterChoosePredictDevice: negative shape (%" PRId64 " rows, %d columns)", nrow, ncol);
+  }
+  if (in_itemsize != 4 && in_itemsize != 8) {
+    Log::Fatal("FLC_BoosterChoosePredictDevice: in_itemsize (%d) must be 4 or 8", in_itemsize);
+  }
+  CheckPredictType(predict_type);
+  CHECK_NOTNULL(out_use_cuda);
+
+  const Falcata::AutoCudaCostParams cost = Falcata::AutoCudaCostParams::FromArrayOrDefault(cost_overrides);
+  const int threads = Falcata::ResolveEffectiveCpuPredictThreads(num_threads);
+  const bool loaded = (gpu_loaded_override >= 0)
+                          ? (gpu_loaded_override != 0)
+                          : Falcata::CudaPredictorLoadedTracker::Instance().IsLoaded(gpu_device_id);
+
+  const bool is_leaf = (predict_type == C_API_PREDICT_LEAF_INDEX);
+  const bool is_contrib = (predict_type == C_API_PREDICT_CONTRIB);
+  const bool is_inter = (predict_type == C_API_PREDICT_INTERACTIONS);
+  const int64_t out_itemsize = is_leaf ? 4 : 8;
+  const int64_t per_row = boosting_->NumPredictOneRow64(start_iteration, num_iteration, is_leaf, is_contrib, is_inter);
+  const int64_t out_bytes_per_row = per_row * out_itemsize;
+  const int32_t num_trees = boosting_->NumberOfTotalModel();
+
+  Falcata::AutoCudaEstimate est;
+  if (nrow == 0 || is_contrib || is_inter || boosting_->IsComposite()) {
+    est = Falcata::EvaluateAutoCudaCost(nrow, ncol, in_itemsize, out_bytes_per_row, 0.0, -1.0,
+                                        num_trees, false, loaded, threads, cost);
+    est.use_cuda = false;
+    est.probe_stage = 0;
+  } else {
+    const double buf_bytes =
+        static_cast<double>(nrow) * (static_cast<double>(ncol) * static_cast<double>(in_itemsize) +
+                                     static_cast<double>(out_bytes_per_row));
+    if (buf_bytes > cost.max_buffer_bytes) {
+      // Stage 0: exceeds fixed buffer cap — decide CPU without touching trees or CUDA.
+      est = Falcata::EvaluateAutoCudaCost(nrow, ncol, in_itemsize, out_bytes_per_row, 0.0, -1.0,
+                                          num_trees, false, loaded, threads, cost);
+      est.probe_stage = 0;
+    } else {
+      // Stage 1: compute host split count and check best-case GPU (free=+inf, packed=true).
+      bool has_oblique = false;
+      const double splits = ComputeMeanSplitsPerRow(boosting_.get(), start_iteration, num_iteration, &has_oblique);
+      est = Falcata::EvaluateAutoCudaCost(nrow, ncol, in_itemsize, out_bytes_per_row, splits,
+                                          std::numeric_limits<double>::infinity(), num_trees, true,
+                                          loaded, threads, cost);
+      est.probe_stage = 1;
+      if (has_oblique) {
+        est.use_cuda = false;
+      } else if (est.use_cuda) {
+        int usable = 0;
+        FLC_HasCUDAPredictor(&usable);
+        if (!usable) {
+          est = Falcata::EvaluateAutoCudaCost(nrow, ncol, in_itemsize, out_bytes_per_row, splits,
+                                              -1.0, num_trees, false, loaded, threads, cost);
+          est.probe_stage = 1;
+        } else {
 #ifdef USE_CUDA
+          // Stage 2: query CUDA device free memory and packed-forest status.
+          const int64_t free_bytes = CUDAPredictor::FreeDeviceBytes(gpu_device_id);
+          const bool packed = (free_bytes >= 0) && cuda_predictor_->HasForest(gpu_device_id);
+          est = Falcata::EvaluateAutoCudaCost(nrow, ncol, in_itemsize, out_bytes_per_row, splits,
+                                              static_cast<double>(free_bytes), num_trees, packed,
+                                              loaded, threads, cost);
+          est.probe_stage = 2;
+#else
+          est = Falcata::EvaluateAutoCudaCost(nrow, ncol, in_itemsize, out_bytes_per_row, splits,
+                                              -1.0, num_trees, false, loaded, threads, cost);
+          est.probe_stage = 1;
+#endif  // USE_CUDA
+        }
+      }
+    }
+  }
+
+  *out_use_cuda = est.use_cuda ? 1 : 0;
+  if (out_diagnostics != nullptr) {
+    out_diagnostics[0] = est.cpu_s;
+    out_diagnostics[1] = est.cuda_s;
+    out_diagnostics[2] = est.buffer_bytes;
+    out_diagnostics[3] = est.free_device_bytes;
+    out_diagnostics[4] = est.fits ? 1.0 : 0.0;
+    out_diagnostics[5] = static_cast<double>(est.probe_stage);
+  }
+}
+
+#ifdef USE_CUDA
+namespace {
+
+EarlyStopConfig BuildCUDAEarlyStopConfig(const Boosting* boosting, const Config& config, int predict_type) {
+  EarlyStopConfig es;
+  if (config.pred_early_stop && !boosting->NeedAccuratePrediction()) {
+    CHECK_GT(config.pred_early_stop_freq, 0);
+    CHECK_GE(config.pred_early_stop_margin, 0.0);
+    if (predict_type == C_API_PREDICT_NORMAL || predict_type == C_API_PREDICT_RAW_SCORE) {
+      es.mode = boosting->NumberOfClasses() == 1 ? EarlyStopConfig::kBinary : EarlyStopConfig::kMulticlass;
+      es.round_period = config.pred_early_stop_freq;
+      es.margin_threshold = config.pred_early_stop_margin;
+    }
+  }
+  return es;
+}
+
+}  // namespace
+
 /*!
 * \brief Predict dense rows with the native CUDA predictor (normal, raw score or leaf index); the result equals
 *        Predict's on the same rows (see CUDAPredictor)
@@ -2709,25 +3996,30 @@ void Booster::PredictCUDA(int start_iteration, int num_iteration, const Config& 
                  int64_t* out_len, CUDAPredictStats* stats) const {
   SHARED_LOCK(mutex_);
   CheckPredictType(request.predict_type);
-  if (config.pred_early_stop) {
-    Log::Fatal("pred_early_stop is not implemented by the CUDA predictor; predict with device='cpu' to use it");
-  }
-  if (!config.predict_disable_shape_check && request.num_col != boosting_->MaxFeatureIdx() + 1) {
-    Log::Fatal("The number of features in data (%d) is not the same as it was in training data (%d).\n" \
-               "You can set ``predict_disable_shape_check=true`` to discard this error, but please be aware what you are doing.",
-               request.num_col, boosting_->MaxFeatureIdx() + 1);
-  }
+  CheckPredictInputCols(boosting_.get(), request.num_col, config.predict_disable_shape_check);
   if (request.device_id < 0) {
     request.device_id = config.gpu_device_id;
   }
+  request.early_stop = BuildCUDAEarlyStopConfig(boosting_.get(), config, request.predict_type);
+  if (boosting_->IsComposite()) {
+    Log::Fatal("CUDA prediction is not supported on CompositeBoosting; use CPU prediction.");
+  }
   const bool is_leaf = request.predict_type == C_API_PREDICT_LEAF_INDEX;
   const bool is_contrib = request.predict_type == C_API_PREDICT_CONTRIB;
-  // with contributions this also checks the model (vector leaves, a FALB model without counts) and sets every
-  // tree's depth, as for the CPU predictor
-  const Boosting::PredictRange range = boosting_->ResolvePredictRange(start_iteration, num_iteration, is_contrib);
-  const int64_t per_row = boosting_->NumPredictOneRow(start_iteration, num_iteration, is_leaf, is_contrib);
+  const bool is_inter = request.predict_type == C_API_PREDICT_INTERACTIONS;
+  // with contributions/interactions this also checks the model (vector leaves, a FALB model without counts)
+  // and sets every tree's depth, as for the CPU predictor
+  const Boosting::PredictRange range = boosting_->ResolvePredictRange(start_iteration, num_iteration, is_contrib || is_inter);
+  const int64_t per_row = boosting_->NumPredictOneRow64(start_iteration, num_iteration, is_leaf, is_contrib, is_inter);
+  const int64_t total_out = CheckedMulI64(per_row, request.num_row, "FLC_BoosterPredictForMatCUDA");
   cuda_predictor_->Predict(boosting_.get(), range, request, stats);
-  *out_len = per_row * request.num_row;
+  int active_dev = -1;
+  if (cudaGetDevice(&active_dev) != cudaSuccess) {
+    cudaGetLastError();
+    active_dev = -1;
+  }
+  Falcata::CudaPredictorLoadedTracker::Instance().MarkLoaded(request.device_id, active_dev);
+  *out_len = total_out;
 }
 
 /*!
@@ -2738,14 +4030,7 @@ CUDAPredictJob Booster::CUDAJob(int start_iteration, int num_iteration, const Co
                        const void* data, int64_t nrow, int32_t ncol, int64_t row_stride, int64_t col_stride,
                        void* out, int64_t* out_len) const {
   CheckPredictType(predict_type);
-  if (config.pred_early_stop) {
-    Log::Fatal("pred_early_stop is not implemented by the CUDA predictor; predict with device='cpu' to use it");
-  }
-  if (!config.predict_disable_shape_check && ncol != boosting_->MaxFeatureIdx() + 1) {
-    Log::Fatal("The number of features in data (%d) is not the same as it was in training data (%d).\n" \
-               "You can set ``predict_disable_shape_check=true`` to discard this error, but please be aware what you are doing.",
-               ncol, boosting_->MaxFeatureIdx() + 1);
-  }
+  CheckPredictInputCols(boosting_.get(), ncol, config.predict_disable_shape_check);
   CUDAPredictJob job;
   job.boosting = boosting_.get();
   job.predictor = cuda_predictor_.get();
@@ -2755,6 +4040,7 @@ CUDAPredictJob Booster::CUDAJob(int start_iteration, int num_iteration, const Co
   job.num_col = ncol;
   job.row_stride = row_stride;
   job.col_stride = col_stride;
+  job.early_stop = BuildCUDAEarlyStopConfig(boosting_.get(), config, predict_type);
   job.out = out;
   *out_len = boosting_->NumPredictOneRow(start_iteration, num_iteration, false, false) * nrow;
   return job;
@@ -2833,6 +4119,87 @@ void Booster::InvalidateDevicePredictor() {
   for (int i = 0; i < PREDICTOR_TYPES; ++i) {
     single_row_predictor_[i].reset();
   }
+}
+
+void Booster::SetCatCTRPool(std::unique_ptr<EmbeddedCatCTRPool> pool) {
+  UNIQUE_LOCK(mutex_);
+  boosting_->SetCatCTRPool(std::move(pool));
+  InvalidateDevicePredictor();
+}
+
+bool Booster::GetCatCTRPoolInfo(int32_t* out_num_raw_features, int32_t* out_num_ctr_features) const {
+  SHARED_LOCK(mutex_);
+  const EmbeddedCatCTRPool* pool = boosting_->GetCatCTRPool();
+  if (pool == nullptr) {
+    if (out_num_raw_features != nullptr) {
+      *out_num_raw_features = 0;
+    }
+    if (out_num_ctr_features != nullptr) {
+      *out_num_ctr_features = 0;
+    }
+    return false;
+  }
+  if (out_num_raw_features != nullptr) {
+    *out_num_raw_features = pool->num_raw_features;
+  }
+  if (out_num_ctr_features != nullptr) {
+    *out_num_ctr_features = pool->num_ctr_features;
+  }
+  return true;
+}
+
+void Booster::SetFeaturePool(std::unique_ptr<EmbeddedFeaturePool> pool) {
+  UNIQUE_LOCK(mutex_);
+  boosting_->SetFeaturePool(std::move(pool));
+  InvalidateDevicePredictor();
+}
+
+bool Booster::GetFeaturePoolInfo(int32_t* out_num_input_features, int32_t* out_num_generated_features) const {
+  SHARED_LOCK(mutex_);
+  const EmbeddedFeaturePool* pool = boosting_->GetFeaturePool();
+  if (pool == nullptr) {
+    if (out_num_input_features != nullptr) {
+      *out_num_input_features = 0;
+    }
+    if (out_num_generated_features != nullptr) {
+      *out_num_generated_features = 0;
+    }
+    return false;
+  }
+  if (out_num_input_features != nullptr) {
+    *out_num_input_features = pool->num_input_features;
+  }
+  if (out_num_generated_features != nullptr) {
+    *out_num_generated_features = pool->num_generated_features;
+  }
+  return true;
+}
+
+void Booster::SetObliquePool(std::unique_ptr<EmbeddedObliquePool> pool) {
+  UNIQUE_LOCK(mutex_);
+  boosting_->SetObliquePool(std::move(pool));
+  InvalidateDevicePredictor();
+}
+
+bool Booster::GetObliquePoolInfo(int32_t* out_num_raw_features, int32_t* out_num_proj) const {
+  SHARED_LOCK(mutex_);
+  const EmbeddedObliquePool* pool = boosting_->GetObliquePool();
+  if (pool == nullptr) {
+    if (out_num_raw_features != nullptr) {
+      *out_num_raw_features = 0;
+    }
+    if (out_num_proj != nullptr) {
+      *out_num_proj = 0;
+    }
+    return false;
+  }
+  if (out_num_raw_features != nullptr) {
+    *out_num_raw_features = pool->num_raw_features;
+  }
+  if (out_num_proj != nullptr) {
+    *out_num_proj = pool->num_proj;
+  }
+  return true;
 }
 
 }  // namespace Falcata
@@ -2956,17 +4323,18 @@ int FLC_BoosterPredictForCSR(BoosterHandle handle,
                               int64_t* out_len,
                               double* out_result) {
   API_BEGIN();
-  (void)nelem;
   if (num_col <= 0) {
     Log::Fatal("The number of columns should be greater than zero.");
   } else if (num_col >= INT32_MAX) {
     Log::Fatal("The number of columns should be smaller than INT32_MAX.");
   }
+  Falcata::CheckCSRDataTypes(indptr_type, data_type, "Unknown data type in RowFunctionFromCSR");
+  int nrow = CheckedRowCount(nindptr - 1, "FLC_BoosterPredictForCSR");
+  Falcata::ValidateCompressedPtrs(indptr, indptr_type, indices, data, nindptr, nelem, "FLC_BoosterPredictForCSR");
   std::unique_ptr<Config> owned_config;
   const Config& config = Falcata::GetPredictionConfig(parameter, &owned_config);
   OMP_SET_NUM_THREADS(config.num_threads);
   Booster* ref_booster = reinterpret_cast<Booster*>(handle);
-  int nrow = CheckedRowCount(nindptr - 1, "FLC_BoosterPredictForCSR");
   ref_booster->PredictCSR(start_iteration, num_iteration, predict_type, nrow, static_cast<int32_t>(num_col),
                           indptr, indptr_type, indices, data, data_type, config, out_result, out_len);
   API_END();
@@ -3002,19 +4370,26 @@ int FLC_BoosterPredictSparseOutput(BoosterHandle handle,
     } else if (num_col_or_row >= INT32_MAX) {
       Log::Fatal("The number of columns should be smaller than INT32_MAX.");
     }
+    Falcata::CheckCSRDataTypes(indptr_type, data_type, "Unknown data type in RowFunctionFromCSR");
+    Falcata::ValidateCompressedPtrs(indptr, indptr_type, indices, data, nindptr, nelem, "FLC_BoosterPredictSparseOutput");
     auto get_row_fun = RowFunctionFromCSR<int64_t>(indptr, indptr_type, indices, data, data_type, nindptr, nelem);
     int64_t nrow = nindptr - 1;
     ref_booster->PredictSparseCSR(start_iteration, num_iteration, predict_type, nrow, static_cast<int>(num_col_or_row), get_row_fun,
                                   config, out_len, out_indptr, indptr_type, out_indices, out_data, data_type);
   } else if (matrix_type == C_API_MATRIX_TYPE_CSC) {
     int num_threads = OMP_NUM_THREADS();
+    Falcata::CheckCSRDataTypes(indptr_type, data_type, "Unknown data type in CSC matrix");
+    Falcata::ValidateCompressedPtrs(indptr, indptr_type, indices, data, nindptr, nelem, "FLC_BoosterPredictSparseOutput");
     int ncol = static_cast<int>(nindptr - 1);
     CheckCSCRowIndicesSorted(indptr, indptr_type, indices, nindptr, nelem, "FLC_BoosterPredictSparseOutput");
     // one iterator per column for each thread, built by the thread on its first row (in parallel, and only
     // for the threads that get rows)
+    const bool preserve_tiny_csc = ref_booster->GetCatCTRPoolInfo(nullptr, nullptr) ||
+                                   ref_booster->GetFeaturePoolInfo(nullptr, nullptr) ||
+                                   ref_booster->GetObliquePoolInfo(nullptr, nullptr);
     std::vector<std::vector<CSC_RowIterator>> iterators(num_threads, std::vector<CSC_RowIterator>());
     std::function<std::vector<std::pair<int, double>>(int64_t row_idx)> get_row_fun =
-      [&iterators, ncol, indptr, indptr_type, indices, data, data_type, nindptr, nelem](int64_t i) {
+      [&iterators, ncol, indptr, indptr_type, indices, data, data_type, nindptr, nelem, preserve_tiny_csc](int64_t i) {
       std::vector<std::pair<int, double>> one_row;
       one_row.reserve(ncol);
       const int tid = omp_get_thread_num();
@@ -3023,7 +4398,7 @@ int FLC_BoosterPredictSparseOutput(BoosterHandle handle,
       }
       for (int j = 0; j < ncol; ++j) {
         auto val = iterators[tid][j].Get(static_cast<int>(i));
-        if (std::fabs(val) > kZeroThreshold || std::isnan(val)) {
+        if (preserve_tiny_csc || std::fabs(val) > kZeroThreshold || std::isnan(val)) {
           one_row.emplace_back(j, val);
         }
       }
@@ -3073,13 +4448,16 @@ int FLC_BoosterPredictForCSRSingleRow(BoosterHandle handle,
                                        int64_t* out_len,
                                        double* out_result) {
   API_BEGIN();
-  (void)nindptr;
-  (void)nelem;
   if (num_col <= 0) {
     Log::Fatal("The number of columns should be greater than zero.");
   } else if (num_col >= INT32_MAX) {
     Log::Fatal("The number of columns should be smaller than INT32_MAX.");
   }
+  if (nindptr < 2) {
+    Log::Fatal("FLC_BoosterPredictForCSRSingleRow: nindptr must be at least 2.");
+  }
+  Falcata::CheckCSRDataTypes(indptr_type, data_type, "Unknown data type in RowFunctionFromCSR");
+  Falcata::ValidateCompressedPtrs(indptr, indptr_type, indices, data, 2, nelem, "FLC_BoosterPredictForCSRSingleRow");
   std::unique_ptr<Config> owned_config;
   const Config& config = Falcata::GetPredictionConfig(parameter, &owned_config);
   OMP_SET_NUM_THREADS(config.num_threads);
@@ -3133,11 +4511,13 @@ int FLC_BoosterPredictForCSRSingleRowFast(FastConfigHandle fastConfig_handle,
                                            int64_t* out_len,
                                            double* out_result) {
   API_BEGIN();
-  (void)nindptr;
-  (void)nelem;
   if (fastConfig_handle == nullptr) {
     Log::Fatal("FastConfig handle cannot be null.");
   }
+  if (nindptr < 2) {
+    Log::Fatal("FLC_BoosterPredictForCSRSingleRowFast: nindptr must be at least 2.");
+  }
+  Falcata::ValidateCompressedPtrs(indptr, indptr_type, indices, data, 2, nelem, "FLC_BoosterPredictForCSRSingleRowFast");
   SingleRowPredictor *single_row_predictor = reinterpret_cast<SingleRowPredictor*>(fastConfig_handle);
   single_row_predictor->PredictCSR(indptr, indptr_type, indices, data, out_result, out_len);
   API_END();
@@ -3222,6 +4602,8 @@ int FLC_BoosterPredictForCSC(BoosterHandle handle,
   std::unique_ptr<Config> owned_config;
   const Config& config = Falcata::GetPredictionConfig(parameter, &owned_config);
   OMP_SET_NUM_THREADS(config.num_threads);
+  Falcata::CheckCSRDataTypes(col_ptr_type, data_type, "Unknown data type in CSC matrix");
+  Falcata::ValidateCompressedPtrs(col_ptr, col_ptr_type, indices, data, ncol_ptr, nelem, "FLC_BoosterPredictForCSC");
   int ncol = static_cast<int>(ncol_ptr - 1);
   CheckCSCRowIndicesSorted(col_ptr, col_ptr_type, indices, ncol_ptr, nelem, "FLC_BoosterPredictForCSC");
   ref_booster->PredictCSC(start_iteration, num_iteration, predict_type,
@@ -3249,6 +4631,202 @@ int FLC_BoosterPredictForMat(BoosterHandle handle,
   Booster* ref_booster = reinterpret_cast<Booster*>(handle);
   ref_booster->PredictDenseMat(start_iteration, num_iteration, predict_type, data, data_type,
                                nrow, ncol, is_row_major, config, out_result, out_len);
+  API_END();
+}
+
+int FLC_BoosterVirtualEnsembleOutputWidth(BoosterHandle handle,
+                                           int virtual_ensembles_count,
+                                           int predict_type,
+                                           int start_iteration,
+                                           int num_iteration,
+                                           int raw_score,
+                                           int32_t* out_width) {
+  API_BEGIN();
+  if (out_width == nullptr) {
+    Log::Fatal("FLC_BoosterVirtualEnsembleOutputWidth: out_width must be non-null");
+  }
+  Booster* ref_booster = reinterpret_cast<Booster*>(handle);
+  *out_width = ref_booster->VirtualEnsembleOutputWidth(
+      virtual_ensembles_count, predict_type, start_iteration, num_iteration, raw_score != 0);
+  API_END();
+}
+
+int FLC_BoosterPredictVirtualEnsembleForMat(BoosterHandle handle,
+                                             const void* data,
+                                             int data_type,
+                                             int32_t nrow,
+                                             int32_t ncol,
+                                             int is_row_major,
+                                             int virtual_ensembles_count,
+                                             int predict_type,
+                                             int start_iteration,
+                                             int num_iteration,
+                                             int raw_score,
+                                             int use_cuda,
+                                             int deterministic,
+                                             const char* parameter,
+                                             int64_t out_capacity,
+                                             int64_t* out_len,
+                                             int32_t* out_width,
+                                             double* out_result) {
+  API_BEGIN();
+  std::unique_ptr<Config> owned_config;
+  const Config& config = GetPredictionConfig(parameter, &owned_config);
+  OMP_SET_NUM_THREADS(config.num_threads);
+  Booster* ref_booster = reinterpret_cast<Booster*>(handle);
+  ref_booster->PredictVirtualEnsembleMat(
+      data, data_type, nrow, ncol, is_row_major,
+      virtual_ensembles_count, predict_type, start_iteration, num_iteration,
+      raw_score != 0, use_cuda != 0, deterministic != 0, config,
+      out_capacity, out_len, out_width, out_result);
+  API_END();
+}
+
+int FLC_BoosterPredictPGBMForMat(BoosterHandle handle,
+                                 const void* data,
+                                 int data_type,
+                                 int32_t nrow,
+                                 int32_t ncol,
+                                 int is_row_major,
+                                 int start_iteration,
+                                 int num_iteration,
+                                 const double* tree_correlation,
+                                 const double* init_var,
+                                 int raw_score,
+                                 int use_cuda,
+                                 const char* parameter,
+                                 int64_t out_capacity,
+                                 int64_t* out_len,
+                                 double* out_result) {
+  API_BEGIN();
+  if (handle == nullptr) {
+    Log::Fatal("FLC_BoosterPredictPGBMForMat: handle must be non-null");
+  }
+  std::unique_ptr<Config> owned_config;
+  const Config& config = GetPredictionConfig(parameter, &owned_config);
+  OMP_SET_NUM_THREADS(config.num_threads);
+  Booster* ref_booster = reinterpret_cast<Booster*>(handle);
+  ref_booster->PredictPGBMMat(
+      data, data_type, nrow, ncol, is_row_major,
+      start_iteration, num_iteration, tree_correlation, init_var,
+      raw_score != 0, use_cuda != 0, config,
+      out_capacity, out_len, out_result);
+  API_END();
+}
+
+int FLC_BoosterCalibratePGBM(BoosterHandle handle,
+                             const void* data,
+                             int data_type,
+                             int32_t nrow,
+                             int32_t ncol,
+                             int is_row_major,
+                             const double* label,
+                             const double* weight,
+                             int start_iteration,
+                             int num_iteration,
+                             const double* init_var,
+                             int raw_score,
+                             int use_cuda,
+                             int update_booster,
+                             const char* parameter,
+                             double* out_tree_correlation,
+                             double* out_best_nll) {
+  API_BEGIN();
+  if (handle == nullptr) {
+    Log::Fatal("FLC_BoosterCalibratePGBM: handle must be non-null");
+  }
+  std::unique_ptr<Config> owned_config;
+  const Config& config = GetPredictionConfig(parameter, &owned_config);
+  OMP_SET_NUM_THREADS(config.num_threads);
+  Booster* ref_booster = reinterpret_cast<Booster*>(handle);
+  ref_booster->CalibratePGBM(
+      data, data_type, nrow, ncol, is_row_major, label, weight,
+      start_iteration, num_iteration, init_var,
+      raw_score != 0, use_cuda != 0, update_booster != 0, config,
+      out_tree_correlation, out_best_nll);
+  API_END();
+}
+
+void Booster::DistributionalIntervals(const double* params, int64_t nrow, int32_t ncol,
+                                      double alpha, const char* family_override,
+                                      double* out_point, double* out_lower, double* out_upper) const {
+  SHARED_LOCK(mutex_)
+  if (nrow < 0) {
+    Log::Fatal("FLC_BoosterDistributionalIntervals: nrow must be >= 0 (got %" PRId64 ").", nrow);
+  }
+  if (!std::isfinite(alpha) || !(alpha > 0.0 && alpha < 1.0)) {
+    Log::Fatal("FLC_BoosterDistributionalIntervals: alpha must be finite and strictly in (0, 1), got %g.", alpha);
+  }
+  const auto range = boosting_->ResolvePredictRange(0, 0, false);
+  const auto conv = boosting_->DescribeOutputConversion(range);
+  if (conv.kind != Boosting::OutputConversion::kDistributional) {
+    Log::Fatal("FLC_BoosterDistributionalIntervals: Booster objective is not distributional.");
+  }
+  const int fam_idx = static_cast<int>(std::llround(conv.param));
+  if (fam_idx < 0 || fam_idx > 5) {
+    Log::Fatal("FLC_BoosterDistributionalIntervals: invalid internal distributional family id %d.", fam_idx);
+  }
+  const DistFamily native_family = static_cast<DistFamily>(fam_idx);
+  if (family_override != nullptr && family_override[0] != '\0') {
+    DistFamily requested_family = DistFamily::kNormal;
+    if (!TryParseDistFamily(Common::Trim(std::string(family_override)), &requested_family)) {
+      Log::Fatal("FLC_BoosterDistributionalIntervals: unknown family override '%s'.", family_override);
+    }
+    if (requested_family != native_family) {
+      Log::Fatal("FLC_BoosterDistributionalIntervals: family='%s' does not match Booster's native "
+                 "distributional family '%s'.",
+                 DistFamilyToString(requested_family), DistFamilyToString(native_family));
+    }
+  }
+  if (native_family != DistFamily::kNormal && native_family != DistFamily::kLaplace &&
+      native_family != DistFamily::kLogNormal && native_family != DistFamily::kStudentT) {
+    Log::Fatal("FLC_BoosterDistributionalIntervals: quantile intervals are supported for normal, "
+               "laplace, lognormal, and student_t (got %s).",
+               DistFamilyToString(native_family));
+  }
+  const int expected_cols = DistFamilyNumParams(native_family);
+  if (ncol != expected_cols) {
+    Log::Fatal("FLC_BoosterDistributionalIntervals: family '%s' expects %d parameter columns, got %d.",
+               DistFamilyToString(native_family), expected_cols, ncol);
+  }
+  if (nrow == 0) {
+    return;
+  }
+  if (params == nullptr || out_point == nullptr || out_lower == nullptr || out_upper == nullptr) {
+    Log::Fatal("FLC_BoosterDistributionalIntervals: params and output buffers must be non-null when nrow > 0.");
+  }
+  std::atomic<int64_t> bad_row{-1};
+  #pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(static) if (nrow >= 512)
+  for (int64_t i = 0; i < nrow; ++i) {
+    const double* row = params + i * static_cast<int64_t>(ncol);
+    if (!DistPredictIntervalRow(native_family, row, alpha, &out_point[i], &out_lower[i], &out_upper[i])) {
+      bad_row.store(i, std::memory_order_relaxed);
+    }
+  }
+  const int64_t bad_idx = bad_row.load(std::memory_order_relaxed);
+  if (bad_idx >= 0) {
+    Log::Fatal("FLC_BoosterDistributionalIntervals: invalid or non-finite %s parameters at row %" PRId64
+               " (scale must be > 0, df must be > 2 for student_t).",
+               DistFamilyToString(native_family), bad_idx);
+  }
+}
+
+int FLC_BoosterDistributionalIntervals(BoosterHandle handle,
+                                       const double* params,
+                                       int64_t nrow,
+                                       int32_t ncol,
+                                       double alpha,
+                                       const char* family_override,
+                                       double* out_point,
+                                       double* out_lower,
+                                       double* out_upper) {
+  API_BEGIN();
+  if (handle == nullptr) {
+    Log::Fatal("FLC_BoosterDistributionalIntervals: handle must be non-null");
+  }
+  Booster* ref_booster = reinterpret_cast<Booster*>(handle);
+  ref_booster->DistributionalIntervals(params, nrow, ncol, alpha, family_override,
+                                       out_point, out_lower, out_upper);
   API_END();
 }
 
@@ -3413,6 +4991,199 @@ int FLC_BoostersPredictForMatCUDA(int num_jobs,
   common.deterministic = deterministic != 0;
   Falcata::CUDAPredictStats stats;
   Falcata::CUDAPredictor::PredictMany(jobs, common, &stats);
+  int active_dev = -1;
+  if (cudaGetDevice(&active_dev) != cudaSuccess) {
+    cudaGetLastError();
+    active_dev = -1;
+  }
+  Falcata::CudaPredictorLoadedTracker::Instance().MarkLoaded(common.device_id, active_dev);
+#endif  // USE_CUDA
+  API_END();
+}
+
+int FLC_EnsembleAggregatePredictions(const double* raw_margins,
+                                     int64_t nrow,
+                                     int32_t num_members,
+                                     int agg_mode,
+                                     int is_binary,
+                                     int raw_score,
+                                     const double* weights,
+                                     const double* prior_deltas,
+                                     const double* sigmoids,
+                                     int is_device,
+                                     int device_id,
+                                     void* cuda_stream,
+                                     int num_threads,
+                                     double* out) {
+  API_BEGIN();
+  Falcata::EnsembleAggregatePredictions(
+      raw_margins, nrow, num_members, agg_mode, is_binary, raw_score,
+      weights, prior_deltas, sigmoids, is_device, device_id, cuda_stream, num_threads, out);
+  API_END();
+}
+
+int FLC_BoosterPredictEnsembleAggCUDA(BoosterHandle handle,
+                                      const void* data,
+                                      int data_type,
+                                      int64_t nrow,
+                                      int32_t ncol,
+                                      int64_t row_stride,
+                                      int64_t col_stride,
+                                      int data_on_device,
+                                      void* stream,
+                                      int start_iteration,
+                                      int num_iteration,
+                                      const char* parameter,
+                                      int deterministic,
+                                      int agg_mode,
+                                      int is_binary,
+                                      int raw_score,
+                                      const double* weights,
+                                      const double* prior_deltas,
+                                      const double* sigmoids,
+                                      int out_on_device,
+                                      double* out_result,
+                                      int64_t* out_len) {
+  API_BEGIN();
+#ifndef USE_CUDA
+  (void)handle;
+  (void)data;
+  (void)data_type;
+  (void)nrow;
+  (void)ncol;
+  (void)row_stride;
+  (void)col_stride;
+  (void)data_on_device;
+  (void)stream;
+  (void)start_iteration;
+  (void)num_iteration;
+  (void)parameter;
+  (void)deterministic;
+  (void)agg_mode;
+  (void)is_binary;
+  (void)raw_score;
+  (void)weights;
+  (void)prior_deltas;
+  (void)sigmoids;
+  (void)out_on_device;
+  (void)out_result;
+  (void)out_len;
+  Log::Fatal("FLC_BoosterPredictEnsembleAggCUDA requires a CUDA build of Falcata");
+#else
+  if (handle == nullptr) {
+    Log::Fatal("FLC_BoosterPredictEnsembleAggCUDA: booster handle is null");
+  }
+  if (nrow < 0 || ncol < 0) {
+    Log::Fatal("FLC_BoosterPredictEnsembleAggCUDA: negative shape (%" PRId64 " rows, %d columns)", nrow, ncol);
+  }
+  if (data_on_device != 0 && data_on_device != 1) {
+    Log::Fatal("FLC_BoosterPredictEnsembleAggCUDA: data_on_device (%d) must be 0 or 1", data_on_device);
+  }
+  if (out_on_device != 0 && out_on_device != 1) {
+    Log::Fatal("FLC_BoosterPredictEnsembleAggCUDA: out_on_device (%d) must be 0 or 1", out_on_device);
+  }
+  using Falcata::gpuAssert;
+  Booster* ref_booster = reinterpret_cast<Booster*>(handle);
+  const int32_t num_members = ref_booster->GetBoosting()->NumberOfClasses();
+  Falcata::ensemble_agg_detail::ValidateEnsembleAggArgs(
+      "FLC_BoosterPredictEnsembleAggCUDA",
+      reinterpret_cast<const double*>(nrow > 0 ? static_cast<uintptr_t>(1) : uintptr_t{0}),
+      nrow, num_members, agg_mode, is_binary, raw_score, weights, prior_deltas, sigmoids, out_result);
+  const int64_t expected_out_len =
+      (agg_mode == Falcata::kEnsembleAggMembers) ? (nrow * static_cast<int64_t>(num_members)) : nrow;
+  if (out_len != nullptr) {
+    *out_len = expected_out_len;
+  }
+  if (nrow == 0) {
+    return 0;
+  }
+  if (const char* missing_driver = Falcata::CudaDriverShim::MissingDriverMessage()) {
+    Log::Fatal("%s", missing_driver);
+  }
+
+  static const Config default_config = Config::ForPrediction(nullptr);
+  std::unique_ptr<Config> parsed;
+  if (parameter != nullptr && parameter[0] != '\0') {
+    parsed.reset(new Config());
+    parsed->SetForPrediction(Config::Str2Map(parameter));
+  }
+  const Config& config = parsed != nullptr ? *parsed : default_config;
+  OMP_SET_NUM_THREADS(config.num_threads);
+
+  int device_id = config.gpu_device_id;
+  if (data_on_device != 0 && data != nullptr) {
+    cudaPointerAttributes attr;
+    if (cudaPointerGetAttributes(&attr, data) == cudaSuccess && attr.type == cudaMemoryTypeDevice) {
+      device_id = attr.device;
+    } else {
+      (void)cudaGetLastError();
+    }
+  }
+  int prev_dev = -1;
+  CUDASUCCESS_OR_FATAL(cudaGetDevice(&prev_dev));
+  if (device_id < 0) {
+    device_id = prev_dev;
+  }
+  struct DevGuard {
+    int prev;
+    bool switched;
+    ~DevGuard() {
+      if (switched && prev >= 0) {
+        (void)cudaSetDevice(prev);
+      }
+    }
+  } dev_guard{prev_dev, prev_dev != device_id};
+  if (dev_guard.switched) {
+    CUDASUCCESS_OR_FATAL(cudaSetDevice(device_id));
+  }
+
+  struct DevAlloc {
+    double* ptr = nullptr;
+    ~DevAlloc() {
+      if (ptr != nullptr) {
+        (void)cudaFree(ptr);
+      }
+    }
+  };
+
+  DevAlloc d_raw;
+  const size_t raw_bytes = static_cast<size_t>(nrow) * static_cast<size_t>(num_members) * sizeof(double);
+  CUDASUCCESS_OR_FATAL(cudaMalloc(reinterpret_cast<void**>(&d_raw.ptr), raw_bytes));
+
+  Falcata::CUDAPredictRequest request;
+  request.data = data;
+  request.data_type = data_type;
+  request.num_row = nrow;
+  request.num_col = ncol;
+  request.row_stride = row_stride;
+  request.col_stride = col_stride;
+  request.on_device = data_on_device != 0;
+  request.out_on_device = true;
+  request.device_id = device_id;
+  request.stream = reinterpret_cast<cudaStream_t>(stream);
+  request.predict_type = C_API_PREDICT_RAW_SCORE;
+  request.deterministic = deterministic != 0;
+  request.out = d_raw.ptr;
+
+  int64_t raw_out_len = 0;
+  Falcata::CUDAPredictStats stats;
+  ref_booster->PredictCUDA(start_iteration, num_iteration, config, request, &raw_out_len, &stats);
+
+  cudaStream_t agg_stream = (data_on_device != 0) ? reinterpret_cast<cudaStream_t>(stream) : nullptr;
+  if (out_on_device != 0) {
+    Falcata::EnsembleAggregatePredictionsCUDA(
+        d_raw.ptr, nrow, num_members, agg_mode, is_binary, raw_score,
+        weights, prior_deltas, sigmoids, device_id, agg_stream, out_result);
+  } else {
+    DevAlloc d_out;
+    const size_t out_bytes = static_cast<size_t>(expected_out_len) * sizeof(double);
+    CUDASUCCESS_OR_FATAL(cudaMalloc(reinterpret_cast<void**>(&d_out.ptr), out_bytes));
+    Falcata::EnsembleAggregatePredictionsCUDA(
+        d_raw.ptr, nrow, num_members, agg_mode, is_binary, raw_score,
+        weights, prior_deltas, sigmoids, device_id, agg_stream, d_out.ptr);
+    CUDASUCCESS_OR_FATAL(cudaMemcpyAsync(out_result, d_out.ptr, out_bytes, cudaMemcpyDeviceToHost, agg_stream));
+    CUDASUCCESS_OR_FATAL(cudaStreamSynchronize(agg_stream));
+  }
 #endif  // USE_CUDA
   API_END();
 }
@@ -3502,6 +5273,156 @@ int FLC_BoosterPredictForMatMetal(BoosterHandle handle,
   ref_booster->PredictMetal(start_iteration, num_iteration, predict_type, data, data_type,
                             nrow, ncol, is_row_major, config, out_result, out_len);
 #endif  // USE_METAL
+  API_END();
+}
+
+int FLC_BoosterChoosePredictDevice(BoosterHandle handle,
+                                   int64_t nrow,
+                                   int32_t ncol,
+                                   int in_itemsize,
+                                   int predict_type,
+                                   int start_iteration,
+                                   int num_iteration,
+                                   const char* parameter,
+                                   int num_threads,
+                                   int gpu_loaded_override,
+                                   const double* cost_overrides,
+                                   int* out_use_cuda,
+                                   double* out_diagnostics) {
+  API_BEGIN();
+  if (handle == nullptr) {
+    Log::Fatal("FLC_BoosterChoosePredictDevice: booster handle is null");
+  }
+  int gpu_device_id = -1;
+  int resolved_threads = num_threads;
+  if (parameter != nullptr && parameter[0] != '\0') {
+    auto param_map = Config::Str2Map(parameter);
+    Falcata::ParameterAlias::KeyAliasTransform(&param_map);
+    Config::GetInt(param_map, "gpu_device_id", &gpu_device_id);
+    if (resolved_threads <= 0) {
+      int param_threads = 0;
+      if (Config::GetInt(param_map, "num_threads", &param_threads) && param_threads > 0) {
+        resolved_threads = param_threads;
+      }
+    }
+  }
+  reinterpret_cast<const Booster*>(handle)->ChoosePredictDevice(
+      nrow, ncol, in_itemsize, predict_type, start_iteration, num_iteration,
+      gpu_device_id, resolved_threads, gpu_loaded_override, cost_overrides,
+      out_use_cuda, out_diagnostics);
+  API_END();
+}
+
+int FLC_BoosterPredictForMatAuto(BoosterHandle handle,
+                                 const void* data,
+                                 int data_type,
+                                 int64_t nrow,
+                                 int32_t ncol,
+                                 int is_row_major,
+                                 int predict_type,
+                                 int start_iteration,
+                                 int num_iteration,
+                                 const char* parameter,
+                                 int device_mode,
+                                 int deterministic,
+                                 const double* cost_overrides,
+                                 int* out_used_cuda,
+                                 double* out_diagnostics,
+                                 int64_t* out_len,
+                                 double* out_result) {
+  API_BEGIN();
+  if (handle == nullptr) {
+    Log::Fatal("FLC_BoosterPredictForMatAuto: booster handle is null");
+  }
+  if (device_mode < 0 || device_mode > 2) {
+    Log::Fatal("FLC_BoosterPredictForMatAuto: invalid device_mode %d (expected 0=auto, 1=cpu, 2=cuda)", device_mode);
+  }
+  if (data_type != C_API_DTYPE_FLOAT32 && data_type != C_API_DTYPE_FLOAT64) {
+    Log::Fatal("FLC_BoosterPredictForMatAuto: data_type must be C_API_DTYPE_FLOAT32 or C_API_DTYPE_FLOAT64");
+  }
+  if (nrow < 0 || ncol < 0) {
+    Log::Fatal("FLC_BoosterPredictForMatAuto: negative shape (%" PRId64 " rows, %d columns)", nrow, ncol);
+  }
+  CHECK_NOTNULL(out_len);
+  if (nrow > 0) {
+    CHECK_NOTNULL(out_result);
+  }
+  const int in_itemsize = (data_type == C_API_DTYPE_FLOAT64) ? 8 : 4;
+  int use_cuda = 0;
+  if (device_mode == 2) {
+    use_cuda = 1;
+  } else if (device_mode == 0) {
+    int gpu_device_id = -1;
+    int param_threads = 0;
+    if (parameter != nullptr && parameter[0] != '\0') {
+      auto param_map = Config::Str2Map(parameter);
+      Falcata::ParameterAlias::KeyAliasTransform(&param_map);
+      Config::GetInt(param_map, "gpu_device_id", &gpu_device_id);
+      Config::GetInt(param_map, "num_threads", &param_threads);
+    }
+    reinterpret_cast<const Booster*>(handle)->ChoosePredictDevice(
+        nrow, ncol, in_itemsize, predict_type, start_iteration, num_iteration,
+        gpu_device_id, param_threads, -1, cost_overrides, &use_cuda, out_diagnostics);
+  }
+  if (device_mode != 0 && out_diagnostics != nullptr) {
+    const double nan_val = std::numeric_limits<double>::quiet_NaN();
+    for (int i = 0; i < 5; ++i) {
+      out_diagnostics[i] = nan_val;
+    }
+    out_diagnostics[5] = -1.0;
+  }
+  if (out_used_cuda != nullptr) {
+    *out_used_cuda = use_cuda;
+  }
+  int ret = 0;
+  if (use_cuda != 0) {
+#ifndef USE_CUDA
+    (void)deterministic;
+    Log::Fatal("FLC_BoosterPredictForMatAuto: CUDA prediction requested, but Falcata was not built with CUDA support");
+#else
+    const int64_t row_stride = (is_row_major != 0) ? static_cast<int64_t>(ncol) : 1;
+    const int64_t col_stride = (is_row_major != 0) ? 1 : nrow;
+    if (predict_type == C_API_PREDICT_LEAF_INDEX) {
+      int64_t per_row = 0;
+      ret = FLC_BoosterCalcNumPredict(handle, 1, predict_type, start_iteration, num_iteration, &per_row);
+      if (ret == 0) {
+        if (per_row > 0 && nrow > std::numeric_limits<int64_t>::max() / per_row) {
+          Log::Fatal("FLC_BoosterPredictForMatAuto: leaf output size overflows int64");
+        }
+        const int64_t expected_len = per_row * nrow;
+        std::vector<int32_t> leaf_i32(static_cast<size_t>(expected_len));
+        int64_t written = 0;
+        ret = FLC_BoosterPredictForMatCUDA(
+            handle, data, data_type, nrow, ncol, row_stride, col_stride, 0, nullptr,
+            predict_type, start_iteration, num_iteration, parameter, deterministic,
+            &written, leaf_i32.data(), nullptr);
+        if (ret == 0) {
+          if (written != expected_len) {
+            Log::Fatal("FLC_BoosterPredictForMatAuto: CUDA leaf predictor wrote %" PRId64 " values, expected %" PRId64,
+                       written, expected_len);
+          }
+          *out_len = written;
+          for (int64_t i = 0; i < written; ++i) {
+            out_result[i] = static_cast<double>(leaf_i32[static_cast<size_t>(i)]);
+          }
+        }
+      }
+    } else {
+      ret = FLC_BoosterPredictForMatCUDA(
+          handle, data, data_type, nrow, ncol, row_stride, col_stride, 0, nullptr,
+          predict_type, start_iteration, num_iteration, parameter, deterministic,
+          out_len, out_result, nullptr);
+    }
+#endif  // USE_CUDA
+  } else {
+    if (nrow > static_cast<int64_t>(std::numeric_limits<int32_t>::max())) {
+      Log::Fatal("FLC_BoosterPredictForMatAuto: CPU prediction nrow (%" PRId64 ") exceeds int32 maximum", nrow);
+    }
+    ret = FLC_BoosterPredictForMat(
+        handle, data, data_type, static_cast<int32_t>(nrow), ncol, is_row_major,
+        predict_type, start_iteration, num_iteration, parameter, out_len, out_result);
+  }
+  return ret;
   API_END();
 }
 

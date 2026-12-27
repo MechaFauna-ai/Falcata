@@ -111,9 +111,11 @@ feature's contribution measurable by leave-one-out ablation.
 GPU Inference
 ~~~~~~~~~~~~~
 
-``Booster.predict()`` scores dense rows with Falcata's own CUDA predictor,
-bit-identical to the CPU predictor; device arrays stay on the device end to
-end. See the README's `GPU inference section
+``Booster.predict()`` scores dense rows with Falcata's own CUDA predictor;
+device arrays stay on the device end to end, with fast pairwise summation by
+default on CUDA (within ~1e-13 rounding of CPU) and ``deterministic=True``
+tree-order summation for bit-identical CPU parity (the default when host NumPy
+arrays auto-route to GPU). See the README's `GPU inference section
 <https://github.com/MechaFauna-ai/Falcata#gpu-inference>`__.
 
 The legacy OpenCL backend inherited from upstream LightGBM\ `[11] <#references>`__

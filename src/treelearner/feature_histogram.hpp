@@ -18,6 +18,7 @@
 #include <cstring>
 #include <limits>
 #include <memory>
+#include <string>
 #include <type_traits>
 #include <utility>
 #include <vector>
@@ -56,6 +57,9 @@ class FeatureMetainfo {
   double penalty = 1.0;
   /*! \brief pointer of tree config */
   const Config* config;
+  /*! \brief Additional L2 regularization ridge (e.g. CPU quantized Hessian ridge in quanta) */
+  double extra_l2 = 0.0;
+  inline double effective_l2() const { return config->lambda_l2 + extra_l2; }
   BinType bin_type;
   /*! \brief random number generator for extremely randomized trees */
   mutable Random rand;
@@ -106,6 +110,8 @@ class FeatureHistogram {
   }
 
   hist_t* RawData() { return data_; }
+  const hist_t* RawData() const { return data_; }
+  const FeatureMetainfo* meta() const { return meta_; }
 
   /*!
    * \brief Subtract current histograms with other
@@ -194,6 +200,243 @@ class FeatureHistogram {
     output->gain *= meta_->penalty;
   }
 
+  void FindBestThresholdLocalImputation(double sum_gradient, double sum_hessian,
+                                        data_size_t num_data,
+                                        const FeatureConstraint* constraints,
+                                        double parent_output,
+                                        uint64_t tree_id,
+                                        int leaf_id,
+                                        int feature_id,
+                                        SplitInfo* output) {
+    if (meta_->missing_type == MissingType::None ||
+        meta_->bin_type != BinType::NumericalBin) {
+      FindBestThreshold(sum_gradient, sum_hessian, num_data, constraints, parent_output, output);
+      return;
+    }
+    output->default_left = true;
+    output->gain = kMinScore;
+    output->monotone_type = meta_->monotone_type;
+    is_splittable_ = false;
+    if (meta_->num_bin <= 2) {
+      return;
+    }
+
+    const int num_bin = meta_->num_bin;
+    const int offset = meta_->offset;
+    const int mbin = (meta_->missing_type == MissingType::Zero)
+                         ? static_cast<int>(meta_->default_bin)
+                         : (num_bin - 1);
+    const double total_g = sum_gradient;
+    const double total_h_raw = sum_hessian;
+    const double total_h = sum_hessian + 2 * kEpsilon;
+
+    // Reconstruct per-bin (g, h) accounting for omitted bin 0 when offset == 1.
+    std::vector<double> bin_g(static_cast<size_t>(num_bin), 0.0);
+    std::vector<double> bin_h(static_cast<size_t>(num_bin), 0.0);
+    double stored_g = 0.0;
+    double stored_h = 0.0;
+    for (int b = offset; b < num_bin; ++b) {
+      const double g = GET_GRAD(data_, b - offset);
+      const double h = GET_HESS(data_, b - offset);
+      bin_g[static_cast<size_t>(b)] = g;
+      bin_h[static_cast<size_t>(b)] = h;
+      stored_g += g;
+      stored_h += h;
+    }
+    if (offset == 1) {
+      bin_g[0] = total_g - stored_g;
+      bin_h[0] = std::max(0.0, total_h_raw - stored_h);
+    }
+
+    const double mg = bin_g[static_cast<size_t>(mbin)];
+    const double mh = bin_h[static_cast<size_t>(mbin)];
+    double obs_h = 0.0;
+    double weighted_bin_sum = 0.0;
+    int first_obs_bin = -1;
+    int last_obs_bin = -1;
+    for (int b = 0; b < num_bin; ++b) {
+      if (b == mbin) continue;
+      const double hb = bin_h[static_cast<size_t>(b)];
+      if (hb > kEpsilon) {
+        if (first_obs_bin < 0) first_obs_bin = b;
+        last_obs_bin = b;
+      }
+      obs_h += hb;
+      weighted_bin_sum += static_cast<double>(b) * hb;
+    }
+    if (!(obs_h > kEpsilon)) {
+      return;
+    }
+
+    double imp_bin = 0.0;
+    const bool is_random = (meta_->config->missing_value_policy == std::string("random_local_imputation"));
+    if (!is_random) {
+      imp_bin = weighted_bin_sum / obs_h;
+    } else {
+      (void)leaf_id;
+      const uint64_t node_sig =
+          (static_cast<uint64_t>(static_cast<uint32_t>(num_data)) << 20) ^
+          (static_cast<uint64_t>(static_cast<uint32_t>(first_obs_bin + 1)) << 10) ^
+          static_cast<uint64_t>(static_cast<uint32_t>(last_obs_bin + 1));
+      uint64_t x = (static_cast<uint64_t>(static_cast<uint32_t>(meta_->config->missing_imputation_seed)) << 32) ^
+                   (tree_id * 0x9e3779b97f4a7c15ULL) ^
+                   (node_sig * 0x517cc1b727220a95ULL) ^
+                   static_cast<uint64_t>(static_cast<uint32_t>(feature_id));
+      x += 0x9e3779b97f4a7c15ULL;
+      x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
+      x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;
+      x ^= (x >> 31);
+      const double u = static_cast<double>((x >> 11) & ((1ULL << 53) - 1)) * (1.0 / static_cast<double>(1ULL << 53));
+      const double target = u * obs_h;
+      double cdf = 0.0;
+      int chosen = (mbin == 0) ? 1 : 0;
+      for (int b = 0; b < num_bin; ++b) {
+        if (b == mbin) continue;
+        cdf += bin_h[static_cast<size_t>(b)];
+        chosen = b;
+        if (cdf >= target) {
+          break;
+        }
+      }
+      imp_bin = static_cast<double>(chosen);
+    }
+
+    const double l1 = meta_->config->lambda_l1;
+    const double l2 = meta_->effective_l2();
+    const double max_delta = meta_->config->max_delta_step;
+    const double ps = meta_->config->path_smooth;
+    const bool use_max_out = (max_delta > 0.0);
+    const bool use_smooth = (ps > kEpsilon);
+    auto calc_output = [&](double g, double h, data_size_t cnt) -> double {
+      if (use_max_out) {
+        if (use_smooth) {
+          return CalculateSplittedLeafOutput<true, true, true>(g, h, l1, l2, max_delta, ps, cnt, parent_output);
+        }
+        return CalculateSplittedLeafOutput<true, true, false>(g, h, l1, l2, max_delta, ps, cnt, parent_output);
+      }
+      if (use_smooth) {
+        return CalculateSplittedLeafOutput<true, false, true>(g, h, l1, l2, max_delta, ps, cnt, parent_output);
+      }
+      return CalculateSplittedLeafOutput<true, false, false>(g, h, l1, l2, max_delta, ps, cnt, parent_output);
+    };
+    const double min_hess = meta_->config->min_sum_hessian_in_leaf;
+    const data_size_t min_data = meta_->config->min_data_in_leaf;
+    const double cnt_factor = num_data / total_h;
+    const double parent_out_eval = calc_output(total_g, total_h, num_data);
+    const double parent_gain = GetLeafGainGivenOutput<true>(total_g, total_h, l1, l2, parent_out_eval);
+    const double min_gain_shift = parent_gain + meta_->config->min_gain_to_split;
+
+    double best_gain = min_gain_shift;
+    int best_thr = -1;
+    bool best_default_left = true;
+    double best_lg = 0.0, best_lh = 0.0, best_rg = 0.0, best_rh = 0.0;
+    data_size_t best_lc = 0, best_rc = 0;
+    double best_lout = 0.0, best_rout = 0.0;
+
+    const int last_thr = (meta_->missing_type == MissingType::NaN) ? (num_bin - 3) : (num_bin - 2);
+    if (last_thr < 0) {
+      return;
+    }
+    const bool use_rand = meta_->config->extra_trees;
+    int rand_thr = 0;
+    if (use_rand && last_thr > 0) {
+      rand_thr = meta_->rand.NextInt(0, last_thr + 1);
+    }
+
+    // Precompute forward prefix sums so FP accumulation matches the CUDA
+    // forward sweep while letting us iterate thresholds in descending order
+    // (required by AdvancedFeatureConstraints / CumulativeFeatureConstraint).
+    std::vector<double> prefix_obs_g(static_cast<size_t>(last_thr + 1), 0.0);
+    std::vector<double> prefix_obs_h(static_cast<size_t>(last_thr + 1), 0.0);
+    double run_g = 0.0;
+    double run_h = 0.0;
+    for (int t = 0; t <= last_thr; ++t) {
+      if (t != mbin) {
+        run_g += bin_g[static_cast<size_t>(t)];
+        run_h += bin_h[static_cast<size_t>(t)];
+      }
+      prefix_obs_g[static_cast<size_t>(t)] = run_g;
+      prefix_obs_h[static_cast<size_t>(t)] = run_h;
+    }
+
+    const bool use_mc =
+        (constraints != nullptr && (meta_->monotone_type != 0 || !meta_->config->monotone_constraints.empty()));
+    const bool constraint_update_necessary = use_mc && constraints->ConstraintDifferentDependingOnThreshold();
+    if (use_mc) {
+      constraints->InitCumulativeConstraints(true);
+    }
+
+    for (int t = last_thr; t >= 0; --t) {
+      if (use_rand && t != rand_thr) {
+        continue;
+      }
+      const double obs_lg = prefix_obs_g[static_cast<size_t>(t)];
+      const double obs_lh = prefix_obs_h[static_cast<size_t>(t)];
+      const double obs_rh = obs_h - obs_lh;
+      if (!(obs_lh > kEpsilon) || !(obs_rh > kEpsilon)) {
+        continue;
+      }
+      const bool go_left = (static_cast<double>(t) >= imp_bin);
+      const double lg = go_left ? (obs_lg + mg) : obs_lg;
+      const double lh = (go_left ? (obs_lh + mh) : obs_lh) + kEpsilon;
+      const double rg = total_g - lg;
+      const double rh = total_h - lh;
+      const data_size_t lc = static_cast<data_size_t>(Common::RoundInt(lh * cnt_factor));
+      const data_size_t rc = num_data - lc;
+      if (lc < min_data || rc < min_data || lh < min_hess || rh < min_hess) {
+        continue;
+      }
+      if (constraint_update_necessary) {
+        constraints->Update(t + 1);
+      }
+      double lout = calc_output(lg, lh, lc);
+      double rout = calc_output(rg, rh, rc);
+      if (use_mc) {
+        const BasicConstraint lcons = constraints->LeftToBasicConstraint();
+        const BasicConstraint rcons = constraints->RightToBasicConstraint();
+        if (lcons.min > lcons.max || rcons.min > rcons.max) {
+          continue;
+        }
+        if (lout < lcons.min) lout = lcons.min;
+        if (lout > lcons.max) lout = lcons.max;
+        if (rout < rcons.min) rout = rcons.min;
+        if (rout > rcons.max) rout = rcons.max;
+        if ((meta_->monotone_type > 0 && lout > rout) || (meta_->monotone_type < 0 && lout < rout)) {
+          continue;
+        }
+      }
+      const double gain = GetLeafGainGivenOutput<true>(lg, lh, l1, l2, lout) +
+                          GetLeafGainGivenOutput<true>(rg, rh, l1, l2, rout);
+      if (gain > best_gain || (best_thr >= 0 && gain == best_gain && t < best_thr)) {
+        best_gain = gain;
+        best_thr = t;
+        best_default_left = go_left;
+        best_lg = lg;
+        best_lh = lh;
+        best_rg = rg;
+        best_rh = rh;
+        best_lc = lc;
+        best_rc = rc;
+        best_lout = lout;
+        best_rout = rout;
+      }
+    }
+    if (best_thr >= 0) {
+      is_splittable_ = true;
+      output->threshold = static_cast<uint32_t>(best_thr);
+      output->default_left = best_default_left;
+      output->gain = (best_gain - min_gain_shift) * meta_->penalty;
+      output->left_sum_gradient = best_lg;
+      output->left_sum_hessian = best_lh - kEpsilon;
+      output->left_count = best_lc;
+      output->left_output = best_lout;
+      output->right_sum_gradient = best_rg;
+      output->right_sum_hessian = best_rh - kEpsilon;
+      output->right_count = best_rc;
+      output->right_output = best_rout;
+    }
+  }
+
   template <bool USE_RAND, bool USE_L1, bool USE_MAX_OUTPUT, bool USE_SMOOTHING>
   double BeforeNumerical(double sum_gradient, double sum_hessian, double parent_output, data_size_t num_data,
                         SplitInfo* output, int* rand_threshold) {
@@ -201,7 +444,7 @@ class FeatureHistogram {
     output->monotone_type = meta_->monotone_type;
 
     double gain_shift = GetLeafGain<USE_L1, USE_MAX_OUTPUT, USE_SMOOTHING>(
-        sum_gradient, sum_hessian, meta_->config->lambda_l1, meta_->config->lambda_l2,
+        sum_gradient, sum_hessian, meta_->config->lambda_l1, meta_->effective_l2(),
         meta_->config->max_delta_step, meta_->config->path_smooth, num_data, parent_output);
     *rand_threshold = 0;
     if (USE_RAND) {
@@ -285,7 +528,7 @@ class FeatureHistogram {
                                             double parent_output, SplitInfo* output) {
     double gain_shift = GetLeafGainGivenOutput<true>(
         sum_gradient, sum_hessian, meta_->config->lambda_l1,
-        meta_->config->lambda_l2, parent_output);
+        meta_->effective_l2(), parent_output);
     double min_gain_shift = gain_shift + meta_->config->min_gain_to_split;
 
     // do stuff here
@@ -332,11 +575,11 @@ class FeatureHistogram {
     double current_gain =
         GetLeafGain<true, true, USE_SMOOTHING>(
             sum_left_gradient, sum_left_hessian, meta_->config->lambda_l1,
-            meta_->config->lambda_l2, meta_->config->max_delta_step,
+            meta_->effective_l2(), meta_->config->max_delta_step,
             meta_->config->path_smooth, left_count, parent_output) +
         GetLeafGain<true, true, USE_SMOOTHING>(
             sum_right_gradient, sum_right_hessian, meta_->config->lambda_l1,
-            meta_->config->lambda_l2, meta_->config->max_delta_step,
+            meta_->effective_l2(), meta_->config->max_delta_step,
             meta_->config->path_smooth, right_count, parent_output);
 
     // gain with split is worse than without split
@@ -351,14 +594,14 @@ class FeatureHistogram {
     output->threshold = threshold;
     output->left_output = CalculateSplittedLeafOutput<true, true, USE_SMOOTHING>(
         sum_left_gradient, sum_left_hessian, meta_->config->lambda_l1,
-        meta_->config->lambda_l2, meta_->config->max_delta_step,
+        meta_->effective_l2(), meta_->config->max_delta_step,
         meta_->config->path_smooth, left_count, parent_output);
     output->left_count = left_count;
     output->left_sum_gradient = sum_left_gradient;
     output->left_sum_hessian = sum_left_hessian - kEpsilon;
     output->right_output = CalculateSplittedLeafOutput<true, true, USE_SMOOTHING>(
         sum_gradient - sum_left_gradient, sum_hessian - sum_left_hessian,
-        meta_->config->lambda_l1, meta_->config->lambda_l2,
+        meta_->config->lambda_l1, meta_->effective_l2(),
         meta_->config->max_delta_step, meta_->config->path_smooth,
         right_count, parent_output);
     output->right_count = SaturatingCount(num_data, -static_cast<int64_t>(left_count));
@@ -389,7 +632,7 @@ class FeatureHistogram {
     // get SplitInfo for a given one-hot categorical split.
     output->default_left = false;
     double gain_shift = GetLeafGainGivenOutput<true>(
-        sum_gradient, sum_hessian, meta_->config->lambda_l1, meta_->config->lambda_l2, parent_output);
+        sum_gradient, sum_hessian, meta_->config->lambda_l1, meta_->effective_l2(), parent_output);
     double min_gain_shift = gain_shift + meta_->config->min_gain_to_split;
     if (threshold >= static_cast<uint32_t>(meta_->num_bin) || threshold == 0) {
       output->gain = kMinScore;
@@ -402,7 +645,7 @@ class FeatureHistogram {
     data_size_t cnt =
         static_cast<data_size_t>(Common::RoundInt(hess * cnt_factor));
 
-    double l2 = meta_->config->lambda_l2;
+    double l2 = meta_->effective_l2();
     data_size_t left_count = cnt;
     data_size_t right_count = SaturatingCount(num_data, -static_cast<int64_t>(left_count));
     double sum_left_hessian = hess + kEpsilon;
@@ -586,7 +829,7 @@ class FeatureHistogram {
     const data_size_t min_data_in_leaf = config->min_data_in_leaf;
     const double min_sum_hessian_in_leaf = config->min_sum_hessian_in_leaf;
     const double lambda_l1 = config->lambda_l1;
-    const double lambda_l2 = config->lambda_l2;
+    const double lambda_l2 = meta_->effective_l2();
     const double max_delta_step = config->max_delta_step;
     const double path_smooth = config->path_smooth;
     const int8_t monotone_type = meta_->monotone_type;
@@ -953,34 +1196,18 @@ class HistogramPool {
       data_.resize(cache_size);
     }
 
-    if (config->use_quantized_grad) {
-      OMP_INIT_EX();
-      #pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(static)
-      for (int i = old_cache_size; i < cache_size; ++i) {
-        OMP_LOOP_EX_BEGIN();
-        pool_[i].reset(new FeatureHistogram[train_data->num_features()]);
-        data_[i].resize(num_total_bin);
-        for (int j = 0; j < train_data->num_features(); ++j) {
-          int16_t* data_ptr = reinterpret_cast<int16_t*>(data_[i].data());
-          pool_[i][j].Init(data_[i].data() + offsets[j], data_ptr + 2 * offsets[j], &feature_metas_[j]);
-        }
-        OMP_LOOP_EX_END();
+    OMP_INIT_EX();
+    #pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(static)
+    for (int i = old_cache_size; i < cache_size; ++i) {
+      OMP_LOOP_EX_BEGIN();
+      pool_[i].reset(new FeatureHistogram[train_data->num_features()]);
+      data_[i].resize(num_total_bin * 2);
+      for (int j = 0; j < train_data->num_features(); ++j) {
+        pool_[i][j].Init(data_[i].data() + offsets[j] * 2, &feature_metas_[j]);
       }
-      OMP_THROW_EX();
-    } else {
-      OMP_INIT_EX();
-      #pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(static)
-      for (int i = old_cache_size; i < cache_size; ++i) {
-        OMP_LOOP_EX_BEGIN();
-        pool_[i].reset(new FeatureHistogram[train_data->num_features()]);
-        data_[i].resize(num_total_bin * 2);
-        for (int j = 0; j < train_data->num_features(); ++j) {
-          pool_[i][j].Init(data_[i].data() + offsets[j] * 2, &feature_metas_[j]);
-        }
-        OMP_LOOP_EX_END();
-      }
-      OMP_THROW_EX();
+      OMP_LOOP_EX_END();
     }
+    OMP_THROW_EX();
   }
 
   /*!
@@ -1002,9 +1229,10 @@ class HistogramPool {
   }
 
   void ResetConfig(const Dataset* train_data, const Config* config) {
-    if (train_data->num_features() == 0) {
+    if (train_data->num_features() == 0 || feature_metas_.empty()) {
       // nothing to re-point: a dataset without usable features has no histograms (training
-      // makes constant trees), and a parameter reset must not fail on it
+      // makes constant trees), and a parameter reset must not fail on it; nor has a pool its learner never filled
+      // (SerialTreeLearner::HostGrowthStateUnused)
       return;
     }
     const Config* old_config = feature_metas_[0].config;
@@ -1033,6 +1261,16 @@ class HistogramPool {
           pool_[i][j].ResetFunc();
         }
       }
+    }
+  }
+
+  /*!
+   * \brief Set additional per-tree L2 regularization ridge on every feature's metadata
+   *        (used for CPU quantized Hessian ridge stabilization matching CUDA).
+   */
+  void SetExtraL2(double extra_l2) {
+    for (auto& meta : feature_metas_) {
+      meta.extra_l2 = extra_l2;
     }
   }
 
@@ -1101,6 +1339,8 @@ class HistogramPool {
     last_used_time_[slot] = ++cur_time_;
     inverse_mapper_[slot] = dst_idx;
   }
+
+  int cache_size() const { return cache_size_; }
 
  private:
   std::vector<std::unique_ptr<FeatureHistogram[]>> pool_;

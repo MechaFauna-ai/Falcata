@@ -60,12 +60,81 @@ class ObjectiveFunction {
                                  const data_size_t*,
                                  data_size_t) const { return ori_output; }
 
+  virtual double RenewTreeOutputForClass(int /*class_id*/,
+                                         double ori_output,
+                                         std::function<double(const label_t*, int)> residual_getter,
+                                         const data_size_t* index_mapper,
+                                         const data_size_t* bagging_mapper,
+                                         data_size_t num_data_in_leaf) const {
+    return RenewTreeOutput(ori_output, residual_getter, index_mapper, bagging_mapper, num_data_in_leaf);
+  }
+
   virtual void RenewTreeOutputCUDA(const double* /*score*/, const data_size_t* /*data_indices_in_leaf*/, const data_size_t* /*num_data_in_leaf*/,
     const data_size_t* /*data_start_in_leaf*/, const int /*num_leaves*/, double* /*leaf_value*/) const {}
 
+  virtual void RenewTreeOutputCUDAForClass(int /*class_id*/,
+                                           const double* score,
+                                           const data_size_t* data_indices_in_leaf,
+                                           const data_size_t* num_data_in_leaf,
+                                           const data_size_t* data_start_in_leaf,
+                                           int num_leaves,
+                                           double* leaf_value) const {
+    RenewTreeOutputCUDA(score, data_indices_in_leaf, num_data_in_leaf, data_start_in_leaf, num_leaves, leaf_value);
+  }
+
+  virtual void RenewTreeOutputVectorCUDA(const double* /*score*/,
+                                         const data_size_t* /*data_indices_in_leaf*/,
+                                         const data_size_t* /*num_data_in_leaf*/,
+                                         const data_size_t* /*data_start_in_leaf*/,
+                                         int /*num_leaves*/,
+                                         int /*leaf_value_dim*/,
+                                         double* /*leaf_values_vec*/,
+                                         double* /*leaf_value_scalar*/ = nullptr) const {}
+
   virtual double BoostFromScore(int /*class_id*/) const { return 0.0; }
 
+  /*!
+  * \brief Initial score computed over the active row_mult[0..num_data-1] multiplicities.
+  *        When row_mult is nullptr, behaves identically to BoostFromScore(class_id).
+  */
+  virtual double BoostFromScoreWithRowMult(int class_id, const uint8_t* /*row_mult*/) const {
+    return BoostFromScore(class_id);
+  }
+
+  /*! \brief Return true if this CUDA objective has decoupled per-target gradients and implements
+   *  LaunchSingleTargetCUDAGradient() on an arbitrary non-blocking stream. */
+  virtual bool SupportsSingleTargetCUDAGradient() const { return false; }
+
+  /*! \brief Compute gradients (and optionally hessians when write_hess is true) for a single target
+   *  plane [0..num_data) on the caller-supplied CUDA stream (zero default-stream sync). */
+  virtual void LaunchSingleTargetCUDAGradient(
+      int /*target_id*/, const double* /*target_score*/,
+      score_t* /*target_grad*/, score_t* /*target_hess*/,
+      bool /*write_hess*/, void* /*cuda_stream*/) const {}
+
+  /*!
+  * \brief Clear any cached constant-hessian buffer optimization so the next GetGradients
+  *        call always writes fresh unscaled hessians.
+  */
+  virtual void InvalidateConstHessCache() const {}
+
+  /*!
+  * \brief Transactional lifecycle hooks invoked by GBDT for stateful objectives (such as FairGBM
+  *        dual Lagrange multipliers): commit staged state when an iteration is kept, discard staged
+  *        state when an iteration is rejected, roll back one committed iteration, reset state on
+  *        refit, or transfer compatible state across parameter/metadata rebuilds.
+  */
+  virtual void OnCommitIter() const {}
+  virtual void OnDiscardIter() const {}
+  virtual void OnRollbackIter() const {}
+  virtual void OnResetState() const {}
+  virtual void TransferStateFrom(const ObjectiveFunction* /*prev*/) const {}
+
   virtual bool ClassNeedTrain(int /*class_id*/) const { return true; }
+
+  virtual bool ClassNeedTrainWithRowMult(int class_id, const uint8_t* /*row_mult*/) const {
+    return ClassNeedTrain(class_id);
+  }
 
   virtual bool SkipEmptyClass() const { return false; }
 
@@ -89,14 +158,17 @@ class ObjectiveFunction {
   *        and fall back to ConvertOutput on the host.
   */
   enum class OutputTransformKind : int {
-    kNone = 0,       // identity (raw score is the prediction)
-    kSigmoid = 1,    // 1.0 / (1.0 + exp(-param * x))
-    kSoftmax = 2,    // row-wise softmax over num_output classes
-    kExp = 3,        // exp(x)
-    kRegSqrt = 4,    // Sign(x) * x * x
-    kSoftplus = 5,   // max(x, 0.0) + log1p(exp(-fabs(x)))
-    kNormalize = 6,  // row-wise max(x, 0.0) / sum_j max(x_j, 0.0), uniform 1/K if sum <= 0
-    kHostOnly = 7,   // custom or unsupported on device: fall back to host ConvertOutput
+    kNone = 0,           // identity (raw score is the prediction)
+    kSigmoid = 1,        // 1.0 / (1.0 + exp(-param * x))
+    kSoftmax = 2,        // row-wise softmax over num_output classes
+    kExp = 3,            // exp(x)
+    kRegSqrt = 4,        // Sign(x) * x * x
+    kSoftplus = 5,       // max(x, 0.0) + log1p(exp(-fabs(x)))
+    kNormalize = 6,      // row-wise max(x, 0.0) / sum_j max(x_j, 0.0), uniform 1/K if sum <= 0
+    kMeanVariance = 7,   // 2-output [mu, log_std] -> [mu, exp(2 * clamp(log_std))]
+    kSortQuantiles = 8,  // row-wise ascending sort for non-crossing multi-quantile outputs
+    kHostOnly = 9,       // custom or unsupported on device: fall back to host ConvertOutput
+    kDistributional = 10,  // multi-parameter distributional output transform (param encodes DistFamily)
   };
 
   struct OutputTransform {
@@ -144,11 +216,12 @@ class ObjectiveFunction {
   FALCATA_EXPORT static bool RFBoostsOnDevice(const Config& config);
 
   /*!
-  * \brief Whether gbdt or rf (not dart) gets a CUDA objective from CreateObjectiveFunction: device cuda, no GOSS, an
-  * objective with a CUDA kernel, and for rf RFBoostsOnDevice. The metric factory gives the CUDA metrics exactly then:
-  * a CUDA metric converts the score only through a CUDA objective (ConvertOutputCUDA), so beside a host objective
-  * (GOSS, objectives without a CUDA kernel, custom) it would evaluate the raw scores. Booster::ResetConfig rebuilds
-  * the objective and all metrics together when a reset names the objective (data_sample_strategy cannot change).
+  * \brief Whether gbdt, dart, or rf gets a CUDA objective from CreateObjectiveFunction: device cuda, an
+  * objective with a CUDA kernel, and for rf RFBoostsOnDevice (which excludes GOSS). The metric factory gives
+  * the CUDA metrics exactly then: a CUDA metric converts the score only through a CUDA objective
+  * (ConvertOutputCUDA), so beside a host objective (RF+GOSS, objectives without a CUDA kernel, custom) it
+  * would evaluate the raw scores. Booster::ResetConfig rebuilds the objective and all metrics together when
+  * a reset names the objective (data_sample_strategy cannot change).
   */
   FALCATA_EXPORT static bool BoostsOnDevice(const Config& config);
 

@@ -31,6 +31,7 @@ FAIL=0
 say() { printf '  %-42s %s\n' "$1" "$2"; }
 bad() { say "$1" "FAIL: $2"; FAIL=1; }
 
+HEAD_SHA=$(git rev-parse HEAD)
 echo "release preflight on $(git rev-parse --short HEAD)"
 
 # 1. clean tree, on master, in sync with origin
@@ -44,8 +45,9 @@ if [ "$(git branch --show-current)" = "master" ]; then
 else
   bad "on master" "on branch $(git branch --show-current)"
 fi
-git fetch --quiet origin
-if [ "$(git rev-parse HEAD)" = "$(git rev-parse origin/master)" ]; then
+if ! git fetch --quiet origin; then
+  bad "synced with origin" "git fetch origin failed"
+elif [ "$HEAD_SHA" = "$(git rev-parse origin/master)" ]; then
   say "synced with origin" ok
 else
   bad "synced with origin" "HEAD != origin/master"
@@ -60,58 +62,114 @@ if [ "$V" = "$PV" ]; then
 else
   bad "VERSION.txt == pyproject" "$V vs $PV"
 fi
-if curl -sf "https://pypi.org/pypi/falcata/$V/json" > /dev/null 2>&1; then
-  ON_PYPI=1
-else
-  ON_PYPI=0
-fi
+PYPI_HTTP=$(curl -sS -o /dev/null -w '%{http_code}' --max-time 20 "https://pypi.org/pypi/falcata/$V/json" 2>/dev/null || echo "000")
 if [ "$RELEASED" = 1 ]; then
-  if [ "$ON_PYPI" = 1 ]; then
+  if [ "$PYPI_HTTP" = "200" ]; then
     say "version $V on PyPI" ok
   else
-    bad "version $V on PyPI" "not found on prod (upload before tagging)"
+    bad "version $V on PyPI" "expected HTTP 200, got HTTP $PYPI_HTTP (upload before tagging)"
   fi
-elif [ "$ON_PYPI" = 1 ]; then
+elif [ "$PYPI_HTTP" = "404" ]; then
+  say "version $V unreleased on PyPI" ok
+elif [ "$PYPI_HTTP" = "200" ]; then
   bad "version $V unreleased on PyPI" "already exists on prod (after upload use --released)"
 else
-  say "version $V unreleased on PyPI" ok
+  bad "version $V unreleased on PyPI" "PyPI lookup failed (HTTP $PYPI_HTTP)"
 fi
 
 # 3. the pinned lint over the full tree (identical to CI's lint job)
-if pre-commit run --all-files > /tmp/preflight-lint.log 2>&1; then
+if pre-commit run --all-files >"${TMPDIR:-/tmp}/preflight-lint.log" 2>&1; then
   say "pre-commit --all-files" ok
 else
-  bad "pre-commit --all-files" "see /tmp/preflight-lint.log"
+  bad "pre-commit --all-files" "see ${TMPDIR:-/tmp}/preflight-lint.log"
 fi
 
-# 4. hosted CI green on this exact commit
-ci() {
-  gh run list --branch master --limit 8 \
-    --json headSha,status,conclusion,name \
-    --jq "[.[] | select(.headSha==\"$(git rev-parse HEAD)\")]"
+# 4. hosted CI green on this exact commit (the newest master run of each workflow:
+#    push runs, and for a required workflow also runs started by hand). Each
+#    required name must belong to exactly one workflow on GitHub, and runs count
+#    by that workflow's ID. A required workflow that is switched off
+#    (disabled_manually) is named and not checked.
+REQUIRED_WORKFLOWS='["Build","C++","CUDA Build","Python-package","Tests","R-package","Static Analysis","SWIG"]'
+# prints {name, count, id, off} for each required name
+required_workflows() {
+  local all
+  all=$(gh api --paginate 'repos/{owner}/{repo}/actions/workflows' \
+    --jq '.workflows[] | {id, name, state}') || return 1
+  echo "$all" | jq -sc --argjson req "$REQUIRED_WORKFLOWS" \
+    '. as $all | $req | map(. as $n | [$all[] | select(.name == $n and .state != "deleted")]
+       | {name: $n, count: length, id: .[0].id,
+          off: (length == 1 and .[0].state == "disabled_manually")})'
 }
-S=$(ci)
-if [ "$WAIT" = 1 ]; then
+ci() {
+  local runs
+  # --event takes one event only, so the events are picked here
+  runs=$(gh run list --branch master --commit "$HEAD_SHA" --limit 200 \
+    --json event,headSha,status,conclusion,workflowName,workflowDatabaseId,createdAt \
+    --jq '.') || return 1
+  echo "$runs" | jq -c --argjson req "$REQ" \
+    '[$req[] | .id] as $ids
+     | [$req[] | select(.off) | .id] as $off
+     | map(select(.workflowDatabaseId as $i
+         | (.event == "push" or (.event == "workflow_dispatch" and ($ids | index($i))))
+           and ($off | index($i) | not)))
+     | group_by(.workflowDatabaseId) | map(sort_by(.createdAt) | last)'
+}
+ci_missing_req() {
+  echo "$1" | jq -r --argjson req "$REQ" \
+    '[.[].workflowDatabaseId] as $seen
+     | [$req[] | select(.count == 1 and (.off | not))
+        | select(.id as $i | $seen | index($i) | not) | .name] | join(", ")'
+}
+if REQ=$(required_workflows); then
+  while IFS= read -r name; do
+    say "workflow $name" "switched off, not checked"
+  done < <(echo "$REQ" | jq -r '.[] | select(.off) | .name')
+  while IFS=$'\t' read -r name count; do
+    bad "workflow $name" "$count workflows of this name on GitHub, expected 1"
+  done < <(echo "$REQ" | jq -r '.[] | select(.count != 1) | [.name, .count] | @tsv')
+  S=$(ci 2>/dev/null || echo "GH_ERR")
+else
+  S="GH_ERR"
+fi
+if [ "$WAIT" = 1 ] && [ "$S" != "GH_ERR" ]; then
+  DEADLINE=$(( $(date +%s) + 3600 ))
   while [ "$(echo "$S" | jq '[.[] | select(.status!="completed")] | length')" != "0" ] \
-      || [ "$(echo "$S" | jq length)" -lt 4 ]; do
+      || [ -n "$(ci_missing_req "$S")" ]; do
+    if [ "$(date +%s)" -ge "$DEADLINE" ]; then
+      break
+    fi
     sleep 30
-    S=$(ci)
+    S=$(ci 2>/dev/null || echo "GH_ERR")
+    [ "$S" = "GH_ERR" ] && break
   done
 fi
-GREEN=$(echo "$S" | jq '[.[] | select(.conclusion=="success")] | length')
-TOTAL=$(echo "$S" | jq length)
-if [ "$TOTAL" -ge 4 ] && [ "$GREEN" = "$TOTAL" ]; then
-  say "hosted CI on HEAD ($GREEN/$TOTAL)" ok
+if [ "$S" = "GH_ERR" ]; then
+  bad "hosted CI on HEAD" "GitHub query failed"
 else
-  bad "hosted CI on HEAD" "$GREEN/$TOTAL green (use --wait for in-flight runs)"
+  MISSING_REQ=$(ci_missing_req "$S")
+  GREEN=$(echo "$S" | jq '[.[] | select(.conclusion=="success")] | length')
+  TOTAL=$(echo "$S" | jq length)
+  INCOMPLETE=$(echo "$S" | jq '[.[] | select(.status!="completed")] | length')
+  if [ -z "$MISSING_REQ" ] && [ "$INCOMPLETE" = "0" ] && [ "$TOTAL" -gt 0 ] && [ "$GREEN" = "$TOTAL" ]; then
+    say "hosted CI on HEAD ($GREEN/$TOTAL)" ok
+  elif [ -n "$MISSING_REQ" ]; then
+    bad "hosted CI on HEAD" "missing required workflows: $MISSING_REQ ($GREEN/$TOTAL green)"
+    # the one required workflow with a workflow_dispatch trigger
+    if [[ ", $MISSING_REQ, " == *", CUDA Build, "* ]]; then
+      echo '  start the missing CUDA build: gh workflow run "CUDA Build" --ref master'
+    fi
+  else
+    bad "hosted CI on HEAD" "$GREEN/$TOTAL green, $INCOMPLETE in-progress (use --wait for in-flight runs)"
+  fi
 fi
 
-# 5. the nightly gate suite has passed this exact commit
+# 5. the nightly gate suite has passed this exact commit. Only "PASSED <commit>"
+#    counts; the file also says when a run is unfinished or only partly passed.
 NIGHTLY=$(cat "$HOME/.cache/falcata-gates/last-status" 2>/dev/null || echo none)
 if [ "$NIGHTLY" = "PASSED $(git rev-parse --short HEAD)" ]; then
   say "nightly gates on HEAD" ok
 else
-  bad "nightly gates on HEAD" "last-status: '$NIGHTLY' (enqueue via gpuq, key falcata-nightly)"
+  bad "nightly gates on HEAD" "last-status: '${NIGHTLY%%$'\n'*}' (run the nightly gates through allot, key falcata-nightly)"
 fi
 
 if [ "$FAIL" = 0 ] && [ "$RELEASED" = 1 ]; then

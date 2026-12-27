@@ -336,8 +336,13 @@ __device__ __forceinline__ uint32_t Code5WideWordDot(const uint32_t* lx, const u
   return s0 | (s1 << (6 * (p0 + 2 - B0))) | (s2 << (6 * (p0 + 4 - B0)));
 }
 
-template <bool SLOT_MAJOR, int CODE_BITS, bool FUSED_ROOT = true>
+template <bool SLOT_MAJOR, int CODE_BITS, bool FUSED_ROOT = true, int MAX_SLOTS = kFill4BitTiledMaxSlots>
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
+__global__ void __launch_bounds__(kFusedRootThreads, MAX_SLOTS <= kFill4BitTiledNarrowMaxSlots ? 2 : 1)
+CUDAFillCompactData4BitTiledRootHistKernel(
+#else
 __global__ void __launch_bounds__(kFusedRootThreads, 2) CUDAFillCompactData4BitTiledRootHistKernel(
+#endif
   const uint8_t* __restrict__ src_data,
   uint8_t* __restrict__ compact_data,
   const size_t* __restrict__ bs_src_nib0,
@@ -431,7 +436,11 @@ __global__ void __launch_bounds__(kFusedRootThreads, 2) CUDAFillCompactData4BitT
   // least one valid row is loaded whole; its rows past num_data land in tile rows past rows_valid, which are neither
   // written nor histogrammed.
   constexpr int kWordsPerColumn = kFill4BitTiledRows / 8;
-  constexpr int kPrefetchWords = kFill4BitTiledMaxSlots * kWordsPerColumn / kFusedRootThreads;
+  static_assert(MAX_SLOTS > 0 && MAX_SLOTS <= kFill4BitTiledMaxSlots && (MAX_SLOTS % 32) == 0,
+                "MAX_SLOTS must be a positive multiple of 32 up to kFill4BitTiledMaxSlots");
+  static_assert((MAX_SLOTS * kWordsPerColumn) % kFusedRootThreads == 0,
+                "MAX_SLOTS * kWordsPerColumn must be divisible by kFusedRootThreads");
+  constexpr int kPrefetchWords = MAX_SLOTS * kWordsPerColumn / kFusedRootThreads;
   const int tile_words = num_slots * kWordsPerColumn;
   uint32_t word0[kPrefetchWords];
   uint32_t word1[kPrefetchWords];
@@ -515,11 +524,12 @@ __global__ void __launch_bounds__(kFusedRootThreads, 2) CUDAFillCompactData4BitT
     }
     // stage the tile exactly as CUDAFillCompactData4BitTiledKernel does
     const size_t half_row_start = static_cast<size_t>(row_start >> 1);
-    for (int base = tid; !word_prefetch && base < tile_bytes; base += kFusedRootThreads * kFill4BitTiledUnroll) {
-      uint8_t b0[kFill4BitTiledUnroll];
-      uint8_t b1[kFill4BitTiledUnroll];
+    constexpr int kByteUnroll = MAX_SLOTS <= kFill4BitTiledNarrowMaxSlots ? 4 : kFill4BitTiledUnroll;
+    for (int base = tid; !word_prefetch && base < tile_bytes; base += kFusedRootThreads * kByteUnroll) {
+      uint8_t b0[kByteUnroll];
+      uint8_t b1[kByteUnroll];
 #pragma unroll
-      for (int u = 0; u < kFill4BitTiledUnroll; ++u) {
+      for (int u = 0; u < kByteUnroll; ++u) {
         b0[u] = 0;
         b1[u] = 0;
         const int t = base + u * kFusedRootThreads;
@@ -533,7 +543,7 @@ __global__ void __launch_bounds__(kFusedRootThreads, 2) CUDAFillCompactData4BitT
         }
       }
 #pragma unroll
-      for (int u = 0; u < kFill4BitTiledUnroll; ++u) {
+      for (int u = 0; u < kByteUnroll; ++u) {
         const int t = base + u * kFusedRootThreads;
         if (t < tile_bytes) {
           const int i = t / kHalfRows;
@@ -823,12 +833,12 @@ __global__ void __launch_bounds__(kFusedRootThreads, 2) CUDAFillCompactData4BitT
           // a slot without a high column stages nibble 0 there; the flush skips that cell. A lane's slots
           // s = lane + 32 i have the same nibble-0 cells (s_hist + s, + hist_half for the high nibble) in every row, so
           // a slot's cells are those plus nibble * hist_stride cells: one multiply-add per cell. A lane has at most
-          // kFill4BitTiledMaxSlots / 32 slots: the loop is unrolled whole (no remainder blocks for a lane's few slots)
+          // MAX_SLOTS / 32 slots: the loop is unrolled whole (no remainder blocks for a lane's few slots)
           unsigned char* lo_cell = reinterpret_cast<unsigned char*>(s_hist + lane);
           unsigned char* hi_cell = reinterpret_cast<unsigned char*>(s_hist + hist_half + lane);
           const uint32_t cell_stride_bytes = static_cast<uint32_t>(hist_stride) * sizeof(int32_t);
 #pragma unroll
-          for (int i = 0; i < kFill4BitTiledMaxSlots / 32; ++i) {
+          for (int i = 0; i < MAX_SLOTS / 32; ++i) {
             const int s = lane + 32 * i;
             if (s >= num_slots) break;
             const uint32_t b = tile_row[s];
@@ -1527,12 +1537,12 @@ __device__ __forceinline__ void ConstructHistogramDenseBatchedBody(
   const int* fixed_scale,
   const CUDADeviceLevelState* dls,
   const longlong2* cuda_fixed_gh = nullptr) {
-  // the fixed-point table (8 bytes per item over the float table's partitions: up to 96 KB) is dynamic shared
-  // memory sized to the widest partition (NqFixedSmem); the float / double tables stay static
+  // Dynamic shared memory sized to the widest partition (NqBatchedSmem) for all non-quantized HIST_TYPEs
+  // (float, double, nq_fixed_t). Avoids a 48 KiB static allocation that caps 64 KiB-SMEM GPUs (e.g. T4 sm_75)
+  // to 1 block/SM (50% occupancy) even when partitions fit in <= 32 KiB (2 blocks/SM).
   constexpr bool kFixed = std::is_same<HIST_TYPE, nq_fixed_t>::value;
-  __shared__ HIST_TYPE static_hist[kFixed ? 1 : SHARED_HIST_SIZE];
-  extern __shared__ __align__(16) unsigned char nq_fixed_dyn_smem[];
-  HIST_TYPE* shared_hist = kFixed ? reinterpret_cast<HIST_TYPE*>(nq_fixed_dyn_smem) : static_hist;
+  extern __shared__ __align__(16) unsigned char hist_dyn_smem[];
+  HIST_TYPE* shared_hist = reinterpret_cast<HIST_TYPE*>(hist_dyn_smem);
   if (dls != nullptr) {
     // cuda_plan key device_tree (non-quantized): the level's block map and grid y from the device
     // (DeviceLevelPairsKernel, the dense kernel's host math at this launch's block rows); the launch's y extent is a
@@ -1546,7 +1556,7 @@ __device__ __forceinline__ void ConstructHistogramDenseBatchedBody(
     const int dim_y = dls->construct_grid_y * static_cast<int>(blockDim.y);
     // the map's block rows are claimed one at a time (one counter per launch column; wider launches stride); the
     // claimed row goes to the block through the shared table's first word, read before the inner body zeroes it
-    // (the double table fills the static 48 KB: no room for a separate shared word)
+    // (avoiding a separate static shared variable so a full 48 KB dynamic table still fits without opt-in)
     int* s_block_row = reinterpret_cast<int*>(shared_hist);
     int* claim = gridDim.x <= kDeviceLevelClaimColumns ?
       const_cast<CUDADeviceLevelState*>(dls)->construct_next_block + blockIdx.x : nullptr;
@@ -1581,12 +1591,16 @@ __device__ __forceinline__ void ConstructHistogramDenseBatchedBody(
   const CUDALeafSplitsStruct* smaller_struct = desc->smaller_struct;
   const CUDALeafSplitsStruct* larger_struct = desc->larger_struct;
   const data_size_t num_data_smaller = smaller_struct->num_data_in_leaf;
+  const data_size_t gate_num_data_smaller = desc->num_data_in_smaller_leaf > 0 ?
+    desc->num_data_in_smaller_leaf : num_data_smaller;
   const double sum_hessians_smaller = smaller_struct->sum_of_hessians;
   const bool has_larger = larger_struct->leaf_index >= 0;
   const data_size_t num_data_larger = has_larger ? larger_struct->num_data_in_leaf : 0;
+  const data_size_t gate_num_data_larger = has_larger ?
+    (desc->num_data_in_larger_leaf > 0 ? desc->num_data_in_larger_leaf : num_data_larger) : 0;
   const double sum_hessians_larger = has_larger ? larger_struct->sum_of_hessians : 0.0;
-  if ((num_data_smaller <= min_data_in_leaf || sum_hessians_smaller <= min_sum_hessian_in_leaf) &&
-      (num_data_larger <= min_data_in_leaf || sum_hessians_larger <= min_sum_hessian_in_leaf)) {
+  if ((gate_num_data_smaller <= min_data_in_leaf || sum_hessians_smaller <= min_sum_hessian_in_leaf) &&
+      (gate_num_data_larger <= min_data_in_leaf || sum_hessians_larger <= min_sum_hessian_in_leaf)) {
     return;
   }
   // small-leaf pairs (decided on-device from the ACTUAL smaller-leaf size, so
@@ -1703,6 +1717,307 @@ __global__ void __launch_bounds__(2 * NUM_THREADS_PER_BLOCK) CUDAConstructHistog
 /*! \brief Static shared-memory bytes of the compiled non-quantized fixed-point batched construct kernels
  *  (defined in cuda_histogram_constructor_bin8.cu to avoid duplicating instantiations in cuda_histogram_constructor.cu). */
 size_t NonquantFixedStaticSharedBytes();
+
+template <typename BIN_TYPE, typename DATA_PTR_TYPE, typename HIST_TYPE, bool USE_GH2, bool USE_FIXED_PRESCALE = false>
+__device__ __forceinline__ void ConstructHistogramSparseInner(
+  const CUDALeafSplitsStruct* smaller_leaf_splits,
+  HIST_TYPE* shared_hist,
+  const score_t* cuda_gradients,
+  const score_t* cuda_hessians,
+  const float2* cuda_gh,
+  const BIN_TYPE* data,
+  const DATA_PTR_TYPE* row_ptr,
+  const DATA_PTR_TYPE* partition_ptr,
+  const uint32_t* column_hist_offsets_full,
+  const data_size_t num_data,
+  const int dim_y,
+  const bool hist_fp32,
+  const uint8_t* bin_used,
+  const int* fixed_scale,
+  const int block_y_override,
+  const longlong2* cuda_fixed_gh) {
+  constexpr bool kFixedPrescale = std::is_same<HIST_TYPE, nq_fixed_t>::value && USE_FIXED_PRESCALE;
+  const data_size_t num_data_in_smaller_leaf = smaller_leaf_splits->num_data_in_leaf;
+  const data_size_t num_data_per_thread = (num_data_in_smaller_leaf + dim_y - 1) / dim_y;
+  const data_size_t* data_indices_ref = smaller_leaf_splits->data_indices_in_leaf;
+  const unsigned int blockIdx_y = block_y_override >= 0 ? static_cast<unsigned int>(block_y_override) : blockIdx.y;
+  const data_size_t block_start = (blockIdx_y * blockDim.y) * num_data_per_thread;
+  if (block_start >= num_data_in_smaller_leaf) {
+    return;
+  }
+  const unsigned int num_threads_per_block = blockDim.x * blockDim.y;
+  const DATA_PTR_TYPE* block_row_ptr = row_ptr + static_cast<size_t>(blockIdx.x) * (num_data + 1);
+  const BIN_TYPE* data_ptr = data + partition_ptr[blockIdx.x];
+  const uint32_t partition_hist_start = column_hist_offsets_full[blockIdx.x];
+  const uint32_t partition_hist_end = column_hist_offsets_full[blockIdx.x + 1];
+  const uint32_t num_items_in_partition = (partition_hist_end - partition_hist_start) << 1;
+  const unsigned int thread_idx = threadIdx.x + threadIdx.y * blockDim.x;
+  for (unsigned int i = thread_idx; i < num_items_in_partition; i += num_threads_per_block) {
+    shared_hist[i] = static_cast<HIST_TYPE>(0);
+  }
+  __syncthreads();
+  const data_size_t* data_indices_ref_this_block = data_indices_ref + block_start;
+  const data_size_t block_num_data =
+    max(0, min(num_data_in_smaller_leaf - block_start, num_data_per_thread * static_cast<data_size_t>(blockDim.y)));
+  const data_size_t by = static_cast<data_size_t>(blockDim.y);
+  const data_size_t num_iteration_total = (block_num_data + by - 1) / by;
+  const data_size_t remainder = block_num_data % by;
+  const data_size_t num_iteration_this =
+    remainder == 0 ? num_iteration_total
+                   : num_iteration_total - static_cast<data_size_t>(static_cast<data_size_t>(threadIdx.y) >= remainder);
+  int scale_g = 0, scale_h = 0;
+  if constexpr (std::is_same<HIST_TYPE, nq_fixed_t>::value && !kFixedPrescale) {
+    scale_g = fixed_scale[0];
+    scale_h = fixed_scale[1];
+  }
+  auto accum_row = [&](const data_size_t data_index, const DATA_PTR_TYPE row_start, const DATA_PTR_TYPE row_end) {
+    const size_t row_size = static_cast<size_t>(row_end - row_start);
+    if (static_cast<size_t>(threadIdx.x) < row_size) {
+      const size_t base = static_cast<size_t>(row_start);
+      if constexpr (kFixedPrescale) {
+        const longlong2 gh = __ldg(cuda_fixed_gh + data_index);
+        for (size_t e = static_cast<size_t>(threadIdx.x); e < row_size; e += static_cast<size_t>(blockDim.x)) {
+          const uint32_t bin = static_cast<uint32_t>(__ldg(data_ptr + base + e));
+          const uint32_t pos = bin << 1;
+          HistSharedAddFixed<true>(shared_hist + pos, static_cast<nq_fixed_t>(gh.x));
+          HistSharedAddFixed<true>(shared_hist + pos + 1, static_cast<nq_fixed_t>(gh.y));
+        }
+      } else {
+        score_t grad, hess;
+        if constexpr (USE_GH2) {
+          const float2 gh = __ldg(cuda_gh + data_index);
+          grad = gh.x;
+          hess = gh.y;
+        } else {
+          grad = __ldg(cuda_gradients + data_index);
+          hess = __ldg(cuda_hessians + data_index);
+        }
+        const HIST_TYPE g_add = HistAddend<HIST_TYPE>(grad, scale_g);
+        const HIST_TYPE h_add = HistAddend<HIST_TYPE>(hess, scale_h);
+        for (size_t e = static_cast<size_t>(threadIdx.x); e < row_size; e += static_cast<size_t>(blockDim.x)) {
+          const uint32_t bin = static_cast<uint32_t>(__ldg(data_ptr + base + e));
+          const uint32_t pos = bin << 1;
+          HistSharedAdd<HIST_TYPE>(shared_hist + pos, g_add);
+          HistSharedAdd<HIST_TYPE>(shared_hist + pos + 1, h_add);
+        }
+      }
+    }
+  };
+  data_size_t inner_data_index = static_cast<data_size_t>(threadIdx.y);
+  constexpr int kSparseBatch = 4;
+  data_size_t i = 0;
+  for (; i + kSparseBatch <= num_iteration_this; i += kSparseBatch) {
+    data_size_t idx[kSparseBatch];
+    DATA_PTR_TYPE r_start[kSparseBatch];
+    DATA_PTR_TYPE r_end[kSparseBatch];
+#pragma unroll
+    for (int j = 0; j < kSparseBatch; ++j) {
+      idx[j] = __ldg(data_indices_ref_this_block + inner_data_index + j * by);
+    }
+#pragma unroll
+    for (int j = 0; j < kSparseBatch; ++j) {
+      r_start[j] = __ldg(block_row_ptr + idx[j]);
+      r_end[j] = __ldg(block_row_ptr + idx[j] + 1);
+    }
+#pragma unroll
+    for (int j = 0; j < kSparseBatch; ++j) {
+      accum_row(idx[j], r_start[j], r_end[j]);
+    }
+    inner_data_index += kSparseBatch * by;
+  }
+  for (; i < num_iteration_this; ++i) {
+    const data_size_t data_index = __ldg(data_indices_ref_this_block + inner_data_index);
+    const DATA_PTR_TYPE row_start = __ldg(block_row_ptr + data_index);
+    const DATA_PTR_TYPE row_end = __ldg(block_row_ptr + data_index + 1);
+    accum_row(data_index, row_start, row_end);
+    inner_data_index += by;
+  }
+  __syncthreads();
+  if constexpr (!std::is_same<HIST_TYPE, nq_fixed_t>::value) {
+    if (hist_fp32) {
+      float* feature_histogram_ptr =
+        reinterpret_cast<float*>(smaller_leaf_splits->hist_in_leaf) + (partition_hist_start << 1);
+      for (unsigned int b = thread_idx; b < num_items_in_partition; b += num_threads_per_block) {
+        if (bin_used == nullptr || bin_used[partition_hist_start + (b >> 1)]) {
+          const float v = static_cast<float>(shared_hist[b]);
+          if (v != 0.0f) {
+            atomicAdd(feature_histogram_ptr + b, v);
+          }
+        }
+      }
+      return;
+    }
+  }
+  {
+    hist_t* feature_histogram_ptr = smaller_leaf_splits->hist_in_leaf + (partition_hist_start << 1);
+    for (unsigned int b = thread_idx; b < num_items_in_partition; b += num_threads_per_block) {
+      if (bin_used == nullptr || bin_used[partition_hist_start + (b >> 1)]) {
+        const HIST_TYPE v = shared_hist[b];
+        if (v != static_cast<HIST_TYPE>(0)) {
+          HistFlushAdd<HIST_TYPE>(feature_histogram_ptr + b, v);
+        }
+      }
+    }
+  }
+}
+
+template <typename BIN_TYPE, typename DATA_PTR_TYPE, typename HIST_TYPE, size_t SHARED_HIST_SIZE, bool USE_GH2, bool USE_FIXED_PRESCALE = false>
+__device__ __forceinline__ void ConstructHistogramSparseBatchedBody(
+  const CUDAHybridPairDescriptor* pair_descs,
+  const score_t* cuda_gradients,
+  const score_t* cuda_hessians,
+  const float2* cuda_gh,
+  const BIN_TYPE* data,
+  const DATA_PTR_TYPE* row_ptr,
+  const DATA_PTR_TYPE* partition_ptr,
+  const uint32_t* column_hist_offsets_full,
+  const data_size_t num_data,
+  const data_size_t min_data_in_leaf,
+  const double min_sum_hessian_in_leaf,
+  const int* level_dim_y,
+  const data_size_t* level_smaller_num_data,
+  const int min_grid_dim_y,
+  const int min_rows_per_thread,
+  const int saturation_floor_total,
+  const uint8_t* bin_used,
+  const bool hist_fp32,
+  const int* fixed_scale,
+  const CUDADeviceLevelState* dls,
+  const longlong2* cuda_fixed_gh = nullptr) {
+  extern __shared__ __align__(16) unsigned char hist_dyn_smem[];
+  HIST_TYPE* shared_hist = reinterpret_cast<HIST_TYPE*>(hist_dyn_smem);
+  if (dls != nullptr) {
+    const int total = dls->construct_total_blocks;
+    if (total == 0) {
+      return;
+    }
+    const int dim_y = dls->construct_grid_y * static_cast<int>(blockDim.y);
+    int* s_block_row = reinterpret_cast<int*>(shared_hist);
+    int* claim = gridDim.x <= kDeviceLevelClaimColumns ?
+      const_cast<CUDADeviceLevelState*>(dls)->construct_next_block + blockIdx.x : nullptr;
+    for (int k = 0;; ++k) {
+      if (threadIdx.x == 0 && threadIdx.y == 0) {
+        *s_block_row = claim != nullptr ? atomicAdd(claim, 1) :
+          static_cast<int>(blockIdx.y) + k * static_cast<int>(gridDim.y);
+      }
+      __syncthreads();
+      const int vb = *s_block_row;
+      __syncthreads();
+      if (vb >= total) {
+        break;
+      }
+      const int pair = DeviceLevelBlockPair(dls, vb);
+      const int block_y = vb - dls->construct_block_start[pair];
+      ConstructHistogramSparseInner<BIN_TYPE, DATA_PTR_TYPE, HIST_TYPE, USE_GH2, USE_FIXED_PRESCALE>(
+        pair_descs[pair].smaller_struct, shared_hist, cuda_gradients, cuda_hessians, cuda_gh,
+        data, row_ptr, partition_ptr, column_hist_offsets_full, num_data, dim_y,
+        hist_fp32, bin_used, fixed_scale, block_y, cuda_fixed_gh);
+      __syncthreads();
+    }
+    return;
+  }
+  const CUDAHybridPairDescriptor* desc = pair_descs + blockIdx.z;
+  if (!desc->construct_valid) {
+    return;
+  }
+  const CUDALeafSplitsStruct* smaller_struct = desc->smaller_struct;
+  const CUDALeafSplitsStruct* larger_struct = desc->larger_struct;
+  const data_size_t num_data_smaller = smaller_struct->num_data_in_leaf;
+  const data_size_t gate_num_data_smaller = desc->num_data_in_smaller_leaf > 0 ?
+    desc->num_data_in_smaller_leaf : num_data_smaller;
+  const double sum_hessians_smaller = smaller_struct->sum_of_hessians;
+  const bool has_larger = larger_struct->leaf_index >= 0;
+  const data_size_t num_data_larger = has_larger ? larger_struct->num_data_in_leaf : 0;
+  const data_size_t gate_num_data_larger = has_larger ?
+    (desc->num_data_in_larger_leaf > 0 ? desc->num_data_in_larger_leaf : num_data_larger) : 0;
+  const double sum_hessians_larger = has_larger ? larger_struct->sum_of_hessians : 0.0;
+  if ((gate_num_data_smaller <= min_data_in_leaf || sum_hessians_smaller <= min_sum_hessian_in_leaf) &&
+      (gate_num_data_larger <= min_data_in_leaf || sum_hessians_larger <= min_sum_hessian_in_leaf)) {
+    return;
+  }
+  int dim_y;
+  if (level_dim_y != nullptr) {
+    dim_y = level_dim_y[0];
+  } else if (level_smaller_num_data == nullptr) {
+    dim_y = static_cast<int>(gridDim.y * blockDim.y);
+  } else {
+    data_size_t max_num_data = 0;
+    const int num_pairs = static_cast<int>(gridDim.z);
+    for (int i = 0; i < num_pairs; ++i) {
+      const data_size_t n = level_smaller_num_data[i];
+      if (n > max_num_data) {
+        max_num_data = n;
+      }
+    }
+    dim_y = HybridBatchedConstructGridDimY(
+      max_num_data, num_pairs, static_cast<int>(blockDim.y),
+      min_grid_dim_y, min_rows_per_thread, saturation_floor_total) * static_cast<int>(blockDim.y);
+  }
+  ConstructHistogramSparseInner<BIN_TYPE, DATA_PTR_TYPE, HIST_TYPE, USE_GH2, USE_FIXED_PRESCALE>(
+    smaller_struct, shared_hist, cuda_gradients, cuda_hessians, cuda_gh,
+    data, row_ptr, partition_ptr, column_hist_offsets_full, num_data, dim_y,
+    hist_fp32, bin_used, fixed_scale, -1, cuda_fixed_gh);
+}
+
+template <typename BIN_TYPE, typename DATA_PTR_TYPE, typename HIST_TYPE, size_t SHARED_HIST_SIZE, bool USE_GH2 = false, bool USE_FIXED_PRESCALE = false, typename std::enable_if<!std::is_same<HIST_TYPE, nq_fixed_t>::value, int>::type = 0>
+__global__ void CUDAConstructHistogramSparseBatchedKernel(
+  const CUDAHybridPairDescriptor* pair_descs,
+  const score_t* cuda_gradients,
+  const score_t* cuda_hessians,
+  const float2* cuda_gh,
+  const BIN_TYPE* data,
+  const DATA_PTR_TYPE* row_ptr,
+  const DATA_PTR_TYPE* partition_ptr,
+  const uint32_t* column_hist_offsets_full,
+  const data_size_t num_data,
+  const data_size_t min_data_in_leaf,
+  const double min_sum_hessian_in_leaf,
+  const int* level_dim_y,
+  const data_size_t* level_smaller_num_data,
+  const int min_grid_dim_y,
+  const int min_rows_per_thread,
+  const int saturation_floor_total,
+  const uint8_t* bin_used,
+  const bool hist_fp32,
+  const int* fixed_scale,
+  const CUDADeviceLevelState* dls,
+  const longlong2* cuda_fixed_gh = nullptr) {
+  ConstructHistogramSparseBatchedBody<BIN_TYPE, DATA_PTR_TYPE, HIST_TYPE, SHARED_HIST_SIZE, USE_GH2, false>(
+    pair_descs, cuda_gradients, cuda_hessians, cuda_gh, data, row_ptr, partition_ptr,
+    column_hist_offsets_full, num_data, min_data_in_leaf, min_sum_hessian_in_leaf,
+    level_dim_y, level_smaller_num_data, min_grid_dim_y, min_rows_per_thread, saturation_floor_total,
+    bin_used, hist_fp32, fixed_scale, dls, cuda_fixed_gh);
+}
+
+template <typename BIN_TYPE, typename DATA_PTR_TYPE, typename HIST_TYPE, size_t SHARED_HIST_SIZE, bool USE_GH2 = false, bool USE_FIXED_PRESCALE = false, typename std::enable_if<std::is_same<HIST_TYPE, nq_fixed_t>::value, int>::type = 0>
+__global__ void __launch_bounds__(2 * NUM_THREADS_PER_BLOCK) CUDAConstructHistogramSparseBatchedKernel(
+  const CUDAHybridPairDescriptor* pair_descs,
+  const score_t* cuda_gradients,
+  const score_t* cuda_hessians,
+  const float2* cuda_gh,
+  const BIN_TYPE* data,
+  const DATA_PTR_TYPE* row_ptr,
+  const DATA_PTR_TYPE* partition_ptr,
+  const uint32_t* column_hist_offsets_full,
+  const data_size_t num_data,
+  const data_size_t min_data_in_leaf,
+  const double min_sum_hessian_in_leaf,
+  const int* level_dim_y,
+  const data_size_t* level_smaller_num_data,
+  const int min_grid_dim_y,
+  const int min_rows_per_thread,
+  const int saturation_floor_total,
+  const uint8_t* bin_used,
+  const bool hist_fp32,
+  const int* fixed_scale,
+  const CUDADeviceLevelState* dls,
+  const longlong2* cuda_fixed_gh = nullptr) {
+  ConstructHistogramSparseBatchedBody<BIN_TYPE, DATA_PTR_TYPE, HIST_TYPE, SHARED_HIST_SIZE, USE_GH2, USE_FIXED_PRESCALE>(
+    pair_descs, cuda_gradients, cuda_hessians, cuda_gh, data, row_ptr, partition_ptr,
+    column_hist_offsets_full, num_data, min_data_in_leaf, min_sum_hessian_in_leaf,
+    level_dim_y, level_smaller_num_data, min_grid_dim_y, min_rows_per_thread, saturation_floor_total,
+    bin_used, hist_fp32, fixed_scale, dls, cuda_fixed_gh);
+}
 
 template <typename BIN_TYPE, typename DATA_PTR_TYPE, typename HIST_TYPE, size_t SHARED_HIST_SIZE>
 __global__ void CUDAConstructHistogramSparseKernel(
@@ -2031,10 +2346,12 @@ __device__ __forceinline__ bool HybridPairConstructSkipped(
   if (!desc->construct_valid) {
     return true;
   }
-  const data_size_t num_data_smaller = desc->smaller_struct->num_data_in_leaf;
+  const data_size_t num_data_smaller = desc->num_data_in_smaller_leaf > 0 ?
+    desc->num_data_in_smaller_leaf : desc->smaller_struct->num_data_in_leaf;
   const double sum_hessians_smaller = desc->smaller_struct->sum_of_hessians;
   const bool has_larger = desc->larger_struct->leaf_index >= 0;
-  const data_size_t num_data_larger = has_larger ? desc->larger_struct->num_data_in_leaf : 0;
+  const data_size_t num_data_larger = has_larger ?
+    (desc->num_data_in_larger_leaf > 0 ? desc->num_data_in_larger_leaf : desc->larger_struct->num_data_in_leaf) : 0;
   const double sum_hessians_larger = has_larger ? desc->larger_struct->sum_of_hessians : 0.0;
   return (num_data_smaller <= min_data_in_leaf || sum_hessians_smaller <= min_sum_hessian_in_leaf) &&
          (num_data_larger <= min_data_in_leaf || sum_hessians_larger <= min_sum_hessian_in_leaf);
@@ -2926,12 +3243,14 @@ __device__ __forceinline__ void ConstructDiscretizedHistogramDenseBatchedBody(
   const CUDALeafSplitsStruct* smaller_struct = desc->smaller_struct;
   // device mirror of the host min_data/min_hessian construct gate: a no-op on
   // the host-launched path (construct_valid already encodes it from identical
-  // values)
-  const data_size_t num_data_smaller = smaller_struct->num_data_in_leaf;
+  // values); under NCCL gate on the descriptor's global counts
+  const data_size_t num_data_smaller = desc->num_data_in_smaller_leaf > 0 ?
+    desc->num_data_in_smaller_leaf : smaller_struct->num_data_in_leaf;
   const double sum_hessians_smaller = smaller_struct->sum_of_hessians;
   const CUDALeafSplitsStruct* larger_struct = desc->larger_struct;
   const bool has_larger = larger_struct->leaf_index >= 0;
-  const data_size_t num_data_larger = has_larger ? larger_struct->num_data_in_leaf : 0;
+  const data_size_t num_data_larger = has_larger ?
+    (desc->num_data_in_larger_leaf > 0 ? desc->num_data_in_larger_leaf : larger_struct->num_data_in_leaf) : 0;
   const double sum_hessians_larger = has_larger ? larger_struct->sum_of_hessians : 0.0;
   if ((num_data_smaller <= min_data_in_leaf || sum_hessians_smaller <= min_sum_hessian_in_leaf) &&
       (num_data_larger <= min_data_in_leaf || sum_hessians_larger <= min_sum_hessian_in_leaf)) {
@@ -3367,11 +3686,13 @@ __global__ void __launch_bounds__(512, 2) CUDAConstructDiscretizedHistogramDense
     return;
   }
   const CUDALeafSplitsStruct* smaller_struct = desc->smaller_struct;
-  const data_size_t num_data_smaller = smaller_struct->num_data_in_leaf;
+  const data_size_t num_data_smaller = desc->num_data_in_smaller_leaf > 0 ?
+    desc->num_data_in_smaller_leaf : smaller_struct->num_data_in_leaf;
   const double sum_hessians_smaller = smaller_struct->sum_of_hessians;
   const CUDALeafSplitsStruct* larger_struct = desc->larger_struct;
   const bool has_larger = larger_struct->leaf_index >= 0;
-  const data_size_t num_data_larger = has_larger ? larger_struct->num_data_in_leaf : 0;
+  const data_size_t num_data_larger = has_larger ?
+    (desc->num_data_in_larger_leaf > 0 ? desc->num_data_in_larger_leaf : larger_struct->num_data_in_leaf) : 0;
   const double sum_hessians_larger = has_larger ? larger_struct->sum_of_hessians : 0.0;
   if ((num_data_smaller <= min_data_in_leaf || sum_hessians_smaller <= min_sum_hessian_in_leaf) &&
       (num_data_larger <= min_data_in_leaf || sum_hessians_larger <= min_sum_hessian_in_leaf)) {
@@ -3425,11 +3746,13 @@ __global__ void CUDAConstructDiscretizedHistogramDenseSmallLeafBatchedKernel(
     return;
   }
   const CUDALeafSplitsStruct* smaller_struct = desc->smaller_struct;
-  const data_size_t num_data_smaller = smaller_struct->num_data_in_leaf;
+  const data_size_t num_data_smaller = desc->num_data_in_smaller_leaf > 0 ?
+    desc->num_data_in_smaller_leaf : smaller_struct->num_data_in_leaf;
   const double sum_hessians_smaller = smaller_struct->sum_of_hessians;
   const CUDALeafSplitsStruct* larger_struct = desc->larger_struct;
   const bool has_larger = larger_struct->leaf_index >= 0;
-  const data_size_t num_data_larger = has_larger ? larger_struct->num_data_in_leaf : 0;
+  const data_size_t num_data_larger = has_larger ?
+    (desc->num_data_in_larger_leaf > 0 ? desc->num_data_in_larger_leaf : larger_struct->num_data_in_leaf) : 0;
   const double sum_hessians_larger = has_larger ? larger_struct->sum_of_hessians : 0.0;
   if ((num_data_smaller <= min_data_in_leaf || sum_hessians_smaller <= min_sum_hessian_in_leaf) &&
       (num_data_larger <= min_data_in_leaf || sum_hessians_larger <= min_sum_hessian_in_leaf)) {
@@ -5682,7 +6005,7 @@ void CUDAHistogramConstructor::LaunchConstructHistogramBatchedQuantInner0(
         const uint32_t* col_offsets = cuda_row_data_->cuda_column_hist_offsets();
         const size_t smem_bytes = DenseVecNarrowSmemBytes();
         const bool all_rows = dense_dls == nullptr && FalcataPlan::Get().all_rows_direct &&
-          num_pairs == 1 && max_num_data_in_smaller_leaf == num_data_;
+          !nccl_active_ && num_pairs == 1 && max_num_data_in_smaller_leaf == num_data_;
         DiagConstructKernel(row_stride == 32 ? "dense_vec_narrow_32B" :
                             row_stride == 16 ? "dense_vec_narrow_16B" :
                             row_stride == 8 ? "dense_vec_narrow_8B" : "dense_vec_narrow_4B");
@@ -5890,7 +6213,7 @@ void CUDAHistogramConstructor::LaunchConstructHistogramBatchedQuantInner0(
         // cuda_plan key pair_code5_words: gathering whole-row levels over this tree's code view take the code-word
         // kernel at its own block height (occupancy API); the grid y is re-derived for that height by the same
         // formula and packed-cell guard
-        const bool level_all_rows = FalcataPlan::Get().all_rows_direct && num_pairs == 1 &&
+        const bool level_all_rows = !nccl_active_ && FalcataPlan::Get().all_rows_direct && num_pairs == 1 &&
           max_num_data_in_smaller_leaf == num_data_;
         int code5_word_rows = 0;
         // cuda_plan key pair_code5_flat: the branch-free adds' dummy cells past the joint tables, where the larger
@@ -5973,8 +6296,9 @@ void CUDAHistogramConstructor::LaunchConstructHistogramBatchedQuantInner0(
           static_cast<data_size_t>((static_cast<int64_t>(max_num_data_in_smaller_leaf) + pair_dim_y - 1) / pair_dim_y) : 0;
         const int pair_per_pair_min_grid = slot_rows_per_thread > 0 ? 0 :
           FalcataPlan::Get().per_pair_rows ? min_grid_dim_y_ : 0;
-        // all_rows_direct: the level's one leaf holds every row (the root without bagging)
-        const bool all_rows = FalcataPlan::Get().all_rows_direct && num_pairs == 1 &&
+        // all_rows_direct: the level's one leaf holds every row (the root without bagging; disabled under NCCL
+        // where max_num_data_in_smaller_leaf is a global count while num_data_ is the local shard size)
+        const bool all_rows = !nccl_active_ && FalcataPlan::Get().all_rows_direct && num_pairs == 1 &&
           max_num_data_in_smaller_leaf == num_data_;
         // cuda_plan key pair_block_map: launch only the blocks with rows. Each pair's count follows the kernel's own
         // per-pair sizing (per_pair_rows' formula at the pair's size, level_row_blocks' rows-per-thread floor, then
@@ -6289,6 +6613,70 @@ void CUDAHistogramConstructor::LaunchConstructHistogramBatchedKernelInner0(
     // gates; device levels never take it).
     LaunchConstructHistogramDenseBatchedDeterministic<BIN_TYPE>(
       pair_descs, num_pairs, max_num_data_in_smaller_leaf, grid_dim_x, block_dim_x);
+  } else if (cuda_row_data_->is_sparse()) {
+    auto launch_nq_sparse = [&](auto ptr_tag) {
+      using PTR_TYPE = decltype(ptr_tag);
+      const uint8_t* bin_used =
+        any_feature_unused_bytree_ ? cuda_bin_used_bytree_.RawDataReadOnly() : nullptr;
+      if constexpr (std::is_same<HIST_TYPE, nq_fixed_t>::value && !USE_GH2) {
+        if (nq_fixed_prescale_valid_) {
+          auto kernel = &CUDAConstructHistogramSparseBatchedKernel<BIN_TYPE, PTR_TYPE, HIST_TYPE, SHARED_HIST_SIZE, false, true>;
+          kernel<<<grid_dim, block_dim, NqBatchedSmem(reinterpret_cast<const void*>(kernel), sizeof(HIST_TYPE)), cuda_stream_>>>(
+            pair_descs,
+            cuda_gradients_, cuda_hessians_,
+            nullptr,
+            RowMajorBin<BIN_TYPE>(),
+            cuda_row_data_->GetRowPtr<PTR_TYPE>(),
+            cuda_row_data_->GetPartitionPtr<PTR_TYPE>(),
+            cuda_row_data_->cuda_partition_hist_offsets(),
+            num_data_,
+            static_cast<data_size_t>(min_data_in_leaf_),
+            min_sum_hessian_in_leaf_,
+            level_dim_y,
+            level_sizes_for_kernel,
+            min_grid_dim_y_,
+            BatchConstructMinRowsPerThread(),
+            BatchConstructSaturationFloor(),
+            bin_used,
+            hist_fp32_,
+            nq_fixed_launch_ ? nq_scale_.RawDataReadOnly() : nullptr,
+            nq_dls,
+            cuda_nonquant_fixed_gh_.RawDataReadOnly());
+          return;
+        }
+      }
+      auto kernel = &CUDAConstructHistogramSparseBatchedKernel<BIN_TYPE, PTR_TYPE, HIST_TYPE, SHARED_HIST_SIZE, USE_GH2, false>;
+      kernel<<<grid_dim, block_dim, NqBatchedSmem(reinterpret_cast<const void*>(kernel), sizeof(HIST_TYPE)), cuda_stream_>>>(
+        pair_descs,
+        cuda_gradients_, cuda_hessians_,
+        USE_GH2 ? cuda_gradients_hessians_.RawDataReadOnly() : nullptr,
+        RowMajorBin<BIN_TYPE>(),
+        cuda_row_data_->GetRowPtr<PTR_TYPE>(),
+        cuda_row_data_->GetPartitionPtr<PTR_TYPE>(),
+        cuda_row_data_->cuda_partition_hist_offsets(),
+        num_data_,
+        static_cast<data_size_t>(min_data_in_leaf_),
+        min_sum_hessian_in_leaf_,
+        level_dim_y,
+        level_sizes_for_kernel,
+        min_grid_dim_y_,
+        BatchConstructMinRowsPerThread(),
+        BatchConstructSaturationFloor(),
+        bin_used,
+        hist_fp32_,
+        nq_fixed_launch_ ? nq_scale_.RawDataReadOnly() : nullptr,
+        nq_dls,
+        nullptr);
+    };
+    if (cuda_row_data_->row_ptr_bit_type() == 16) {
+      launch_nq_sparse(uint16_t{});
+    } else if (cuda_row_data_->row_ptr_bit_type() == 32) {
+      launch_nq_sparse(uint32_t{});
+    } else if (cuda_row_data_->row_ptr_bit_type() == 64) {
+      launch_nq_sparse(uint64_t{});
+    } else {
+      Log::Fatal("Unknown row_ptr_bit_type = %d", cuda_row_data_->row_ptr_bit_type());
+    }
   } else {
     auto launch_nq_dense = [&](auto reg_tag, auto is4_tag, const BIN_TYPE* data_arg,
                                const uint32_t* col_off, const int* part_col_off,
@@ -6298,7 +6686,7 @@ void CUDAHistogramConstructor::LaunchConstructHistogramBatchedKernelInner0(
       if constexpr (std::is_same<HIST_TYPE, nq_fixed_t>::value && !USE_GH2) {
         if (nq_fixed_prescale_valid_) {
           auto kernel = &CUDAConstructHistogramDenseBatchedKernel<BIN_TYPE, HIST_TYPE, SHARED_HIST_SIZE, kReg, kIs4, false, true>;
-          kernel<<<grid_dim, block_dim, NqFixedSmem(reinterpret_cast<const void*>(kernel)), cuda_stream_>>>(
+          kernel<<<grid_dim, block_dim, NqBatchedSmem(reinterpret_cast<const void*>(kernel), sizeof(HIST_TYPE)), cuda_stream_>>>(
             pair_descs,
             cuda_gradients_, cuda_hessians_,
             nullptr,
@@ -6325,7 +6713,7 @@ void CUDAHistogramConstructor::LaunchConstructHistogramBatchedKernelInner0(
         }
       }
       auto kernel = &CUDAConstructHistogramDenseBatchedKernel<BIN_TYPE, HIST_TYPE, SHARED_HIST_SIZE, kReg, kIs4, USE_GH2, false>;
-      kernel<<<grid_dim, block_dim, NqFixedSmem(reinterpret_cast<const void*>(kernel)), cuda_stream_>>>(
+      kernel<<<grid_dim, block_dim, NqBatchedSmem(reinterpret_cast<const void*>(kernel), sizeof(HIST_TYPE)), cuda_stream_>>>(
         pair_descs,
         cuda_gradients_, cuda_hessians_,
         USE_GH2 ? cuda_gradients_hessians_.RawDataReadOnly() : nullptr,

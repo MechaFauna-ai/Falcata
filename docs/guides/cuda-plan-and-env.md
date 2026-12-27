@@ -46,7 +46,7 @@ The **only** keys that can change the trained model are explicitly marked below:
 | --- | --- | --- | --- |
 | `view_mode` | `auto` | `auto`, `compact`, `mask` | Choose between per-tree compact column views (`compact`), a single full row-major matrix with column masks (`mask`), or automatic selection (`auto`). |
 | `view_mask_ff` | `0.85` | float `>= 0` (`> 1` = never mask) | `feature_fraction` threshold at/above which `view_mode=auto` considers switching to `mask` (modulated by `view_pair_rule`). |
-| `pin_bins` | `auto` | `auto`, `always`, `never` | Page-locking policy for host `Dataset` bin buffers on CUDA (`auto` pins only when `num_groups * num_data <= 8 GiB`). |
+| `pin_bins` | `auto` | `auto`, `always`, `never` | Page-locking policy for host `Dataset` bin buffers on CUDA (`auto` pins only when `num_groups < 4` and `num_groups * num_data <= 8 GiB`; wider datasets use pageable huge-page-aligned buffers streamed via `CUDAColumnData`'s batched staging ring). |
 | `construct_tile_rows` | `64` | even int in `[2, 384]` | Input rows per block for the shared-memory int8/uint8 GPU binning tile kernel. |
 | `construct_tile_threads` | `256` | power of 2 in `[32, 1024]` | Threads per block for the GPU binning tile kernel. |
 | `root_hist_block_rounds` | `48.0` | float `>= 0` (`< 1` = off) | Resident-block round target for `root_hist_short_blocks` in fused root histogram fills. |
@@ -75,7 +75,7 @@ All boolean keys default to `on` (`true`) unless noted otherwise.
 | `device_level_graph_update` | `on` | Update cached `cudaGraphExec` in place via `cudaGraphExecUpdate` when keys churn. |
 | `device_graph_indirect` | `on` | Pass per-tree scalars in a device parameter block and bucket launch shapes so feature-sampled/GOSS trees hit one cached graph. |
 | `index_parity_canonical` | `on` | Canonicalize ping-pong index buffer pointer order at each tree start so odd-depth trees don't double graph cache entries. |
-| `multiclass_concurrent` | `on` | Grow up to `min(num_class, 8)` class trees concurrently on non-blocking CUDA streams per multiclass GBDT round. |
+| `multiclass_concurrent` | `on` | Grow up to `min(num_class, 8)` class trees concurrently on non-blocking CUDA streams per multiclass GBDT round (leaf-wise and whole-device zero-sync oblivious trees). |
 | `skip_unsplittable` | `on` | Skip split search and histogram construction for leaves/pairs too small to satisfy `min_data_in_leaf` on both sides. |
 | `skip_empty_tail` | `on` | Skip the leaf-wise tail search when the final batched level already completed all leaves at `max_depth`. |
 | `level_bynode_masks` | `on` | Keyed per-node RNG enabling `feature_fraction_bynode < 1` in level-batched flows *(changes RNG draw stream)*. |
@@ -249,7 +249,9 @@ Old plan strings containing keys removed in 1.2 or 2026-10-15 still parse withou
 | --- | --- | --- |
 | `FALCATA_PICKLE_FORMAT` | `falb` *(default)* \| `text` | Initial payload format used by Python `pickle` for `Booster` objects (overridable at runtime via `falcata.set_pickle_format()`). |
 | `FALCATA_LINEAR_GRAM_OZAKI2` | `auto` *(default)* \| `0`/`off`/`false` \| `force`/`all` | Controls Ozaki Scheme II INT8 Tensor Core Gram matrix computation for CUDA linear trees on `sm_80`+ GPUs. |
-| `NCCL_P2P_DISABLE` | unset *(auto-set to `1` by multi-GPU trainer)* | Standard NCCL variable. Falcata sets `NCCL_P2P_DISABLE=1` for host-staged transport if unset; **do not set `NCCL_P2P_DISABLE=0` in production** as NCCL P2P currently deadlocks the multi-GPU trainer on P2P-capable topologies (`cuda_nccl_topology.hpp`). |
+| `CUDA_MODULE_LOADING` | `LAZY` *(auto-defaulted by `CudaDriverShim::Load` if unset)* | Standard CUDA driver variable. Starting in Falcata 1.4.0, `CudaDriverShim::Load()` sets `CUDA_MODULE_LOADING=LAZY` (non-overwriting) before `dlopen("libcuda.so.1")` to avoid eager loading of unused fatbin kernels at startup; export `CUDA_MODULE_LOADING=EAGER` before launch to override. |
+| `FALCATA_NCCL_FP32_HIST` | unset *(default FP64)* \| `1` | Opt-in flag enabling FP32 histograms under multi-GPU NCCL when `cuda_precision="fp32"` (default stays on verified FP64 histograms). Ranks run an `ncclMin` consensus so mismatched per-node values cannot diverge or hang. |
+| `NCCL_P2P_DISABLE` | unset *(NCCL default: P2P enabled)* | Standard NCCL variable. Falcata leaves NCCL's default P2P/NVLink transport enabled (verified 20/20 on NVLink and cross-NUMA PCIe topologies with persistent non-blocking NCCL streams and explicit cross-stream events); export `NCCL_P2P_DISABLE=1` to force host-staged transport if debugging a broken PCIe fabric (`cuda_nccl_topology.hpp`). |
 | `OMP_NUM_THREADS` | system default | Controls OpenMP CPU thread count and feeds the CPU thread estimate used by `Booster.predict(device=None)` auto-routing. |
 | `FALCATA_WHEEL_ARCHS` | semicolon list (e.g. `80;89;90;120`) | Overrides target CUDA architectures in `tools/build-release-wheel.sh`. |
 | `CUDAARCHS` | semicolon list (e.g. `89`) | Target GPU architecture(s) when building via `build-python.sh`. |
@@ -284,4 +286,4 @@ Example: `FALCATA_DEBUG=diag,vramfree=4096`
 | `predict_chunk_rows=N` | Forces host-to-device prediction input chunking to `N` rows per chunk (result-preserving). |
 
 !!! note "Internal test-only variables"
-    Variables prefixed with `FALCATA_TEST_*` (such as `FALCATA_TEST_FOREST_OOM_GROUP`, `FALCATA_TEST_PER_COLUMN_MAX_BYTES`, `FALCATA_TEST_FORCE_DENSE_VEC_NARROW`, `FALCATA_TEST_DET_TILE_BUDGET_MB`, `FALCATA_TEST_FORCE_NONQUANT_64K`, `FALCATA_TEST_SIMULATE_64K_SMEM`, `FALCATA_TEST_FORCE_SEQ_EVAL_SCORE`, `FALCATA_TEST_FOREST_ABORT_TREE`) exist solely for unit-test fault injection and edge-path coverage and are not intended for production use.
+    Variables prefixed with `FALCATA_TEST_*` (such as `FALCATA_TEST_FOREST_OOM_GROUP`, `FALCATA_TEST_PER_COLUMN_MAX_BYTES`, `FALCATA_TEST_FORCE_DENSE_VEC_NARROW`, `FALCATA_TEST_DET_TILE_BUDGET_MB`, `FALCATA_TEST_FORCE_NONQUANT_64K`, `FALCATA_TEST_SIMULATE_64K_SMEM`, `FALCATA_TEST_FORCE_SEQ_EVAL_SCORE`, `FALCATA_TEST_FOREST_ABORT_TREE`, `FALCATA_TEST_OBLIVIOUS_FORCE_HOST`, `FALCATA_TEST_OBLIVIOUS_MAX_CHUNK_BYTES`) exist solely for unit-test fault injection and edge-path coverage and are not intended for production use.

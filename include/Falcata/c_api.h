@@ -50,10 +50,19 @@ typedef void* DatasetBuilderHandle; /*!< \brief Handle of a chunked device datas
 #define C_API_COLUMN_FLAG_NONE      (0) /*!< \brief No special per-column flags. */
 #define C_API_COLUMN_FLAG_NEG_IS_NA (1) /*!< \brief Signed negative values map to missing (NaN), e.g. pandas categorical codes. */
 
-#define C_API_PREDICT_NORMAL     (0)  /*!< \brief Normal prediction, with transform (if needed). */
-#define C_API_PREDICT_RAW_SCORE  (1)  /*!< \brief Predict raw score. */
-#define C_API_PREDICT_LEAF_INDEX (2)  /*!< \brief Predict leaf index. */
-#define C_API_PREDICT_CONTRIB    (3)  /*!< \brief Predict feature contributions (SHAP values). */
+/*! \brief Normal prediction, with transform (if needed). */
+#define C_API_PREDICT_NORMAL       (0)
+/*! \brief Predict raw score. */
+#define C_API_PREDICT_RAW_SCORE    (1)
+/*! \brief Predict leaf index. */
+#define C_API_PREDICT_LEAF_INDEX   (2)
+/*! \brief Predict feature contributions (SHAP values). */
+#define C_API_PREDICT_CONTRIB      (3)
+/*! \brief Predict pairwise SHAP interaction values (row-major [nrow][K][F+1][F+1], F = model feature count). */
+#define C_API_PREDICT_INTERACTIONS (4)
+
+#define C_API_VIRTUAL_ENSEMBLE_MEMBERS           (0)  /*!< \brief Predictions of each virtual ensemble member. */
+#define C_API_VIRTUAL_ENSEMBLE_TOTAL_UNCERTAINTY (1)  /*!< \brief Aggregated mean & knowledge/data uncertainty. */
 
 #define C_API_MATRIX_TYPE_CSR (0)  /*!< \brief CSR sparse matrix type. */
 #define C_API_MATRIX_TYPE_CSC (1)  /*!< \brief CSC sparse matrix type. */
@@ -68,6 +77,13 @@ typedef void* DatasetBuilderHandle; /*!< \brief Handle of a chunked device datas
 #define C_API_TREES_DF_FLAG_ALL_WEIGHTS_INT       (1U << 4)  /*!< \brief All non-null node weights are exact JSON integers. */
 #define C_API_TREES_DF_FLAG_ALL_VALUES_INT        (1U << 5)  /*!< \brief All node values are exact JSON integers. */
 
+#define C_API_CV_FOLD_KFOLD (0)       /*!< \brief Standard K-Fold split. */
+#define C_API_CV_FOLD_STRATIFIED (1)  /*!< \brief Stratified K-Fold split preserving class proportions. */
+#define C_API_CV_FOLD_GROUP (2)       /*!< \brief Group K-Fold split keeping groups intact and balanced. */
+#define C_API_ENSEMBLE_OVERRIDE_FREE      (0)  /*!< \brief Ensemble override parameter varies freely across members. */
+#define C_API_ENSEMBLE_OVERRIDE_WORK      (1)  /*!< \brief Ensemble override parameter affects per-member compute work. */
+#define C_API_ENSEMBLE_OVERRIDE_SHAPE     (2)  /*!< \brief Ensemble override parameter affects tree shape or iteration count. */
+#define C_API_ENSEMBLE_OVERRIDE_IMMUTABLE (3)  /*!< \brief Ensemble override parameter is dataset/global-immutable. */
 #if defined(_MSC_VER)
 #  define FALCATA_DEPRECATED(msg) __declspec(deprecated(msg))  /*!< \brief Deprecated function. */
 #elif defined(__GNUC__) || defined(__clang__)
@@ -92,6 +108,28 @@ FALCATA_C_EXPORT const char* FLC_GetLastError();
 FALCATA_C_EXPORT int FLC_DumpParamAliases(int64_t buffer_len,
                                             int64_t* out_len,
                                             char* out_str);
+
+/*!
+ * \brief Validate parameter keys when ``strict_params=true`` (no-op otherwise).
+ *        Runs before dataset binning or accelerator allocation and ignores verbosity.
+ * \param parameters Space-separated parameter string (``key=value``)
+ * \return 0 when valid (or strict mode disabled), -1 when unknown parameters are found
+ */
+FALCATA_C_EXPORT int FLC_ValidateParameters(const char* parameters);
+
+/*!
+ * \brief Validate raw parameter keys (and optional values for hint context) when ``strict_flag != 0``.
+ *        Avoids string tokenization so keys containing spaces, quotes, or ``=`` are never split.
+ * \param num_keys Number of keys in ``keys``
+ * \param keys Array of ``num_keys`` NUL-terminated raw key strings
+ * \param values Optional array of ``num_keys`` NUL-terminated value strings (may be NULL)
+ * \param strict_flag Non-zero to enforce strict unknown-key rejection
+ * \return 0 when valid (or strict_flag == 0), -1 when unknown parameters are found
+ */
+FALCATA_C_EXPORT int FLC_ValidateParameterKeys(int32_t num_keys,
+                                               const char* const* keys,
+                                               const char* const* values,
+                                               int32_t strict_flag);
 
 /*!
  * \brief Register a callback function for log redirecting.
@@ -772,11 +810,12 @@ FALCATA_C_EXPORT int FLC_DatasetDumpText(DatasetHandle handle,
 /*!
  * \brief Set vector to a content in info.
  * \note
- * - \a group only works for ``C_API_DTYPE_INT32``;
- * - \a label and \a weight only work for ``C_API_DTYPE_FLOAT32``;
+ * - \a group, \a position, \a era and \a constraint_group only work for ``C_API_DTYPE_INT32``;
+ * - \a label, \a label_upper_bound and \a weight only work for ``C_API_DTYPE_FLOAT32``;
  * - \a init_score only works for ``C_API_DTYPE_FLOAT64``.
+ * Passing ``field_data == NULL`` or ``num_element == 0`` for \a label_upper_bound, \a era or \a constraint_group clears any previously set values.
  * \param handle Handle of dataset
- * \param field_name Field name, can be \a label, \a weight, \a init_score, \a group
+ * \param field_name Field name, can be \a label, \a label_upper_bound, \a weight, \a init_score, \a group, \a position, \a era, \a constraint_group
  * \param field_data Pointer to data vector
  * \param num_element Number of elements in ``field_data``
  * \param type Type of ``field_data`` pointer, can be ``C_API_DTYPE_INT32``, ``C_API_DTYPE_FLOAT32`` or ``C_API_DTYPE_FLOAT64``
@@ -827,7 +866,7 @@ FALCATA_C_EXPORT int FLC_DatasetSetFieldFromArrowStream(DatasetHandle handle,
 /*!
  * \brief Get info vector from dataset.
  * \param handle Handle of dataset
- * \param field_name Field name
+ * \param field_name Field name, can be \a label, \a label_upper_bound, \a weight, \a init_score, \a group, \a position, \a era, \a constraint_group
  * \param[out] out_len Used to set result length
  * \param[out] out_ptr Pointer to the result
  * \param[out] out_type Type of result pointer, can be ``C_API_DTYPE_INT32``, ``C_API_DTYPE_FLOAT32`` or ``C_API_DTYPE_FLOAT64``
@@ -1019,6 +1058,19 @@ FALCATA_C_EXPORT int FLC_BoosterResetParameter(BoosterHandle handle,
                                                  const char* parameters);
 
 /*!
+ * \brief Set a unified 1-byte-per-row sample multiplicity vector ``row_mult[0..num_data-1]``
+ *        on a Booster (0 = excluded, 1 = active 1x, 2..255 = integer multiplicity).
+ *        Pass ``row_mult == NULL`` to clear.
+ * \param handle Handle of booster
+ * \param row_mult Array of ``num_data`` uint8 multiplicities, or NULL to clear
+ * \param num_data Number of rows (must match training dataset rows when ``row_mult != NULL``)
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_BoosterSetRowMult(BoosterHandle handle,
+                                           const uint8_t* row_mult,
+                                           int32_t num_data);
+
+/*!
  * \brief Get number of classes.
  * \param handle Handle of booster
  * \param[out] out_len Number of classes
@@ -1182,6 +1234,1212 @@ FALCATA_C_EXPORT int FLC_CVBoostersUpdateManyItersWithEval(
     double* out_eval_stds,
     double* out_last_eval_means,
     double* out_last_eval_stds);
+
+/*!
+ * \brief Train K independent GBDT chains (ensemble or all-folds-at-once CV) concurrently on one GPU
+ *        sharing one immutable Dataset and unified uint8 row_mult sample multiplicities.
+ * \param train_data Handle of training Dataset
+ * \param base_parameters Shared base parameters string
+ * \param num_members Number of ensemble members K (>= 1)
+ * \param member_param_overrides Array of K per-member override parameter strings (nullable)
+ * \param member_row_policies Array of K RowMultPolicy codes (0=all, 1=subsample, 2=bootstrap,
+ *        3=fold_mask, 4=balanced_rus, 5=balanced_ros; nullable => all)
+ * \param member_fold_ids Array of K holdout fold indices (-1 = none; nullable). A member with a fold index
+ *        is a CV member whatever its row policy: policy 3 trains on all non-held-out rows, and any other
+ *        policy is applied to the member's training rows only (held-out rows stay unresampled for
+ *        validation and OOF; RUS/ROS class counts exclude the held-out fold)
+ * \param member_row_params Array of K floats/doubles: subsample fraction or RUS/ROS target ratio
+ *        (<= 0 = auto, resolved from the member's own training rows; nullable)
+ * \param member_row_stochastic Array of K ints: non-zero for stochastic Poisson ROS (nullable => 1)
+ * \param member_seeds Array of K uint32 seeds for Philox row_mult generation (nullable)
+ * \param member_max_iterations Array of K per-member max rounds (<=0 uses num_iterations; nullable)
+ * \param fold_ids Optional uint8 array of length num_data assigning each row to a CV fold (nullable)
+ * \param base_row_mult Optional uint8 array of length num_data composed into every member's row_mult
+ *        (e.g. Tomek Links keep mask from FLC_FindTomekLinks; nullable)
+ * \param shared_feature_sampling Non-zero to share feature_fraction mask across members per iteration
+ * \param num_iterations Global maximum boosting iterations
+ * \param early_stopping_rounds Patience rounds (0 disables early stopping)
+ * \param early_stopping_mode 0=none, 1=mean across folds, 2=per-fold independent early stopping
+ * \param return_oof Non-zero to populate out_oof_preds for CV fold members
+ * \param oof_raw_score Non-zero to write raw margins instead of probabilities into out_oof_preds
+ * \param valid_metric_kind 0=L2 (MSE), 1=RMSE, 2=binary_logloss, 3=binary_focal,
+ *                          4=binary_logloss_calibrated, 5=binary_focal_calibrated,
+ *                          6=multi_logloss, 7=multi_error, 8=ndcg, 9=binary_average_precision, 10=binary_auc
+ * \param[out] out_boosters Pre-allocated array of K BoosterHandles
+ * \param[out] out_best_iterations Optional array of K ints receiving 1-based best iteration per member
+ * \param[out] out_global_best_iteration Optional output receiving 1-based global best iteration
+ * \param[out] out_completed_iterations Optional output receiving completed iterations count
+ * \param[out] out_valid_metrics Optional buffer of size ``max_member_iters * K`` receiving row-major valid metrics
+ * \param[out] out_oof_preds Optional row-major buffer of size ``num_data * num_class`` receiving OOF predictions
+ * \param[out] out_member_train_priors Optional buffer of size K receiving effective positive training priors
+ * \param[out] out_stats_ints Optional buffer of 7 ints receiving run diagnostics
+ * \param[out] out_stats_doubles Optional buffer of 3 doubles receiving VRAM/timing diagnostics
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_EnsembleTrainCUDA(
+    DatasetHandle train_data,
+    const char* base_parameters,
+    int num_members,
+    const char* const* member_param_overrides,
+    const int* member_row_policies,
+    const int* member_fold_ids,
+    const double* member_row_params,
+    const int* member_row_stochastic,
+    const uint32_t* member_seeds,
+    const int* member_max_iterations,
+    const uint8_t* fold_ids,
+    const uint8_t* base_row_mult,
+    int shared_feature_sampling,
+    int num_iterations,
+    int early_stopping_rounds,
+    int early_stopping_mode,
+    int return_oof,
+    int oof_raw_score,
+    int valid_metric_kind,
+    BoosterHandle* out_boosters,
+    int* out_best_iterations,
+    int* out_global_best_iteration,
+    int* out_completed_iterations,
+    double* out_valid_metrics,
+    double* out_oof_preds,
+    double* out_member_train_priors,
+    int* out_stats_ints,
+    double* out_stats_doubles);
+
+/*!
+ * \brief Extended ``FLC_EnsembleTrainCUDA`` adding optional per-member raw-feature masks and 2-D multi-family OOF output.
+ *
+ * \param train_data Constructed training Dataset handle
+ * \param base_parameters LightGBM-style base parameter string
+ * \param num_members Number of ensemble members K (> 0)
+ * \param member_param_overrides Optional length-K array of per-member parameter override strings
+ * \param member_row_policies Optional length-K array of ``RowMultPolicy`` codes
+ * \param member_fold_ids Array of K holdout fold indices (-1 = none; nullable). A member with a fold index
+ *        is a CV member whatever its row policy: policy 3 trains on all non-held-out rows, and any other
+ *        policy is applied to the member's training rows only (held-out rows stay unresampled for
+ *        validation and OOF; RUS/ROS class counts exclude the held-out fold)
+ * \param member_row_params Array of K floats/doubles: subsample fraction or RUS/ROS target ratio
+ *        (<= 0 = auto, resolved from the member's own training rows; nullable)
+ * \param member_row_stochastic Array of K ints: non-zero for stochastic Poisson ROS (nullable => 1)
+ * \param member_seeds Array of K uint32 seeds for Philox row_mult generation (nullable)
+ * \param member_max_iterations Array of K per-member max rounds (<=0 uses num_iterations; nullable)
+ * \param member_feature_masks Optional row-major uint8 array of shape ``(num_members, num_total_features)``
+ *                             where non-zero allows a raw feature for member ``k`` and 0 excludes it.
+ *                             Pass ``nullptr`` to allow all features for every member.
+ * \param member_oof_groups Optional length-``num_members`` array of group indices in ``[0, num_oof_groups)``.
+ *                          When non-null and ``num_oof_groups > 1``, ``out_oof_preds`` receives a row-major
+ *                          ``(num_oof_groups, num_data)`` OOF matrix.
+ * \param num_oof_groups Number of OOF output rows (``<= 1`` for legacy 1-D ``num_data`` output).
+ * \param member_apply_base_row_mult Optional length-K uint8 flags (non-zero applies ``base_row_mult`` to member k;
+ *                                   nullptr applies ``base_row_mult`` to all members when provided)
+ * \param member_early_stopping_rounds Optional length-K per-member patience overrides (< 0 inherits
+ *                                     ``early_stopping_rounds``; 0 disables ES for that member)
+ * \param member_valid_metric_kinds Optional length-K per-member validation metric kind overrides (< 0 inherits
+ *                                  ``valid_metric_kind``)
+ * \param fold_ids Optional uint8 array of length num_data assigning each row to a CV fold (nullable)
+ * \param base_row_mult Optional uint8 array of length num_data composed into every member's row_mult
+ *        (e.g. Tomek Links keep mask from FLC_FindTomekLinks; nullable)
+ * \param base_row_mult_exempt_fold Optional uint8 array of length num_data recording per-row exempt fold IDs
+ *                                  (255 = no exemption; prevents held-out-label-driven removals)
+ * \param shared_feature_sampling Non-zero to share feature_fraction mask across members per iteration
+ * \param num_iterations Global maximum boosting iterations
+ * \param early_stopping_rounds Patience rounds (0 disables early stopping)
+ * \param early_stopping_mode 0=none, 1=mean across folds, 2=per-fold independent early stopping
+ * \param return_oof Non-zero to populate out_oof_preds for CV fold members
+ * \param oof_raw_score Non-zero to write raw margins instead of probabilities into out_oof_preds
+ * \param valid_metric_kind 0=L2 (MSE), 1=RMSE, 2=binary_logloss, 3=binary_focal,
+ *                          4=binary_logloss_calibrated, 5=binary_focal_calibrated,
+ *                          6=multi_logloss, 7=multi_error, 8=ndcg, 9=binary_average_precision, 10=binary_auc
+ * \param[out] out_boosters Pre-allocated array of K BoosterHandles
+ * \param[out] out_best_iterations Optional array of K ints receiving 1-based best iteration per member
+ * \param[out] out_global_best_iteration Optional output receiving 1-based global best iteration
+ * \param[out] out_completed_iterations Optional output receiving completed iterations count
+ * \param[out] out_valid_metrics Optional buffer of size ``max_member_iters * K`` receiving row-major valid metrics
+ * \param[out] out_oof_preds Optional row-major buffer receiving OOF predictions of size
+ *                           ``eff_oof_groups * num_data * num_class`` (``eff_oof_groups = num_oof_groups`` if
+ *                           ``member_oof_groups != NULL && num_oof_groups > 0``, else ``1``)
+ * \param[out] out_member_train_priors Optional buffer of size K receiving effective positive training priors
+ * \param[out] out_stats_ints Optional buffer of 7 ints receiving run diagnostics
+ * \param[out] out_stats_doubles Optional buffer of 3 doubles receiving VRAM/timing diagnostics
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_EnsembleTrainCUDAEx(
+    DatasetHandle train_data,
+    const char* base_parameters,
+    int num_members,
+    const char* const* member_param_overrides,
+    const int* member_row_policies,
+    const int* member_fold_ids,
+    const double* member_row_params,
+    const int* member_row_stochastic,
+    const uint32_t* member_seeds,
+    const int* member_max_iterations,
+    const uint8_t* member_feature_masks,
+    const int* member_oof_groups,
+    int num_oof_groups,
+    const uint8_t* member_apply_base_row_mult,
+    const int* member_early_stopping_rounds,
+    const int* member_valid_metric_kinds,
+    const uint8_t* fold_ids,
+    const uint8_t* base_row_mult,
+    const uint8_t* base_row_mult_exempt_fold,
+    int shared_feature_sampling,
+    int num_iterations,
+    int early_stopping_rounds,
+    int early_stopping_mode,
+    int return_oof,
+    int oof_raw_score,
+    int valid_metric_kind,
+    BoosterHandle* out_boosters,
+    int* out_best_iterations,
+    int* out_global_best_iteration,
+    int* out_completed_iterations,
+    double* out_valid_metrics,
+    double* out_oof_preds,
+    double* out_member_train_priors,
+    int* out_stats_ints,
+    double* out_stats_doubles);
+
+/*!
+ * \brief Extended ``FLC_EnsembleTrainCUDAEx`` adding optional per-member contiguous training row ranges
+ *        ``[member_train_starts[k], member_train_ends[k])`` for expanding/rolling time-series CV splits,
+ *        checked OOF buffer capacity, and multiclass (``multi_logloss``/``multi_error``) / ranking (``ndcg``)
+ *        batched CUDA CV.
+ *
+ * \param train_data Constructed training Dataset handle
+ * \param base_parameters LightGBM-style base parameter string
+ * \param num_members Number of ensemble members K (> 0)
+ * \param member_param_overrides Optional length-K array of per-member parameter override strings
+ * \param member_row_policies Optional length-K array of ``RowMultPolicy`` codes
+ * \param member_fold_ids Array of K holdout fold indices (-1 = none; nullable)
+ * \param member_row_params Array of K floats/doubles: subsample fraction or RUS/ROS target ratio (nullable)
+ * \param member_row_stochastic Array of K ints: non-zero for stochastic Poisson ROS (nullable => 1)
+ * \param member_seeds Array of K uint32 seeds for Philox row_mult generation (nullable)
+ * \param member_max_iterations Array of K per-member max rounds (<=0 uses num_iterations; nullable)
+ * \param member_feature_masks Optional row-major uint8 array of shape ``(num_members, num_total_features)``
+ * \param member_oof_groups Optional length-``num_members`` array of group indices in ``[0, num_oof_groups)``
+ * \param num_oof_groups Number of OOF output groups (``<= 1`` for single-group output)
+ * \param member_apply_base_row_mult Optional length-K uint8 flags controlling ``base_row_mult`` per member
+ * \param member_early_stopping_rounds Optional length-K per-member patience overrides (< 0 inherits global)
+ * \param member_valid_metric_kinds Optional length-K per-member validation metric kind overrides (< 0 inherits global)
+ * \param member_train_starts Optional length-K array of inclusive training row starts; sentinel ``(-1, -1)``
+ *                            for ``(start, end)`` falls back to ``fold_ids != fold_id``. Any non-negative
+ *                            entry requires ``0 <= start < end <= num_data`` and ``row_policy == kFoldMask``.
+ * \param member_train_ends Optional length-K array of exclusive training row ends (``-1`` paired with
+ *                          ``start == -1`` falls back to ``fold_ids != fold_id``).
+ * \param fold_ids Optional uint8 array of length num_data assigning each row to a CV fold (nullable)
+ * \param base_row_mult Optional uint8 array of length num_data composed into every member's row_mult (nullable)
+ * \param base_row_mult_exempt_fold Optional uint8 array of length num_data recording per-row exempt fold IDs (nullable)
+ * \param shared_feature_sampling Non-zero to share feature_fraction mask across members per iteration
+ * \param num_iterations Global maximum boosting iterations
+ * \param early_stopping_rounds Patience rounds (0 disables early stopping)
+ * \param early_stopping_mode 0=none, 1=mean across folds, 2=per-fold independent early stopping
+ * \param return_oof Non-zero to populate out_oof_preds for CV fold members
+ * \param oof_raw_score Non-zero to write raw margins instead of probabilities into out_oof_preds
+ * \param valid_metric_kind 0=L2 (MSE), 1=RMSE, 2=binary_logloss, 3=binary_focal,
+ *                          4=binary_logloss_calibrated, 5=binary_focal_calibrated,
+ *                          6=multi_logloss, 7=multi_error, 8=ndcg, 9=binary_average_precision, 10=binary_auc
+ * \param[out] out_boosters Pre-allocated array of K BoosterHandles
+ * \param[out] out_best_iterations Optional array of K ints receiving 1-based best iteration per member
+ * \param[out] out_global_best_iteration Optional output receiving 1-based global best iteration
+ * \param[out] out_completed_iterations Optional output receiving completed iterations count
+ * \param[out] out_valid_metrics Optional buffer of size ``max_member_iters * K`` receiving row-major valid metrics
+ * \param[out] out_oof_preds Optional row-major buffer receiving OOF predictions of size
+ *                           ``eff_oof_groups * num_data * num_class``
+ * \param out_oof_preds_cap Capacity in doubles of ``out_oof_preds`` (must be >= ``eff_oof_groups * num_data * num_class``
+ *                          when ``return_oof != 0`` and ``out_oof_preds != NULL``; negative skips capacity check).
+ * \param[out] out_member_train_priors Optional buffer of size K receiving effective positive training priors
+ * \param[out] out_stats_ints Optional buffer of 7 ints receiving run diagnostics
+ * \param[out] out_stats_doubles Optional buffer of 3 doubles receiving VRAM/timing diagnostics
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_EnsembleTrainCUDAEx2(
+    DatasetHandle train_data,
+    const char* base_parameters,
+    int num_members,
+    const char* const* member_param_overrides,
+    const int* member_row_policies,
+    const int* member_fold_ids,
+    const double* member_row_params,
+    const int* member_row_stochastic,
+    const uint32_t* member_seeds,
+    const int* member_max_iterations,
+    const uint8_t* member_feature_masks,
+    const int* member_oof_groups,
+    int num_oof_groups,
+    const uint8_t* member_apply_base_row_mult,
+    const int* member_early_stopping_rounds,
+    const int* member_valid_metric_kinds,
+    const int32_t* member_train_starts,
+    const int32_t* member_train_ends,
+    const uint8_t* fold_ids,
+    const uint8_t* base_row_mult,
+    const uint8_t* base_row_mult_exempt_fold,
+    int shared_feature_sampling,
+    int num_iterations,
+    int early_stopping_rounds,
+    int early_stopping_mode,
+    int return_oof,
+    int oof_raw_score,
+    int valid_metric_kind,
+    BoosterHandle* out_boosters,
+    int* out_best_iterations,
+    int* out_global_best_iteration,
+    int* out_completed_iterations,
+    double* out_valid_metrics,
+    double* out_oof_preds,
+    int64_t out_oof_preds_cap,
+    double* out_member_train_priors,
+    int* out_stats_ints,
+    double* out_stats_doubles);
+
+/*!
+ * \brief Extended ``FLC_EnsembleTrainCUDAEx2`` adding an optional native wall-clock time limit.
+ *
+ * When ``time_limit_sec > 0``, Phase 1/2 GPU slot schedulers and lockstep loops stop launching new
+ * iterations cleanly at the deadline, preserving each trained member's best validation checkpoint.
+ * Unstarted zero-tree CV members report NaN OOF entries.
+ *
+ * \param train_data Constructed training Dataset handle
+ * \param base_parameters LightGBM-style base parameter string
+ * \param num_members Number of ensemble members K (> 0)
+ * \param member_param_overrides Optional length-K array of per-member parameter override strings
+ * \param member_row_policies Optional length-K array of ``RowMultPolicy`` codes
+ * \param member_fold_ids Array of K holdout fold indices (-1 = none; nullable)
+ * \param member_row_params Array of K floats/doubles: subsample fraction or RUS/ROS target ratio (nullable)
+ * \param member_row_stochastic Array of K ints: non-zero for stochastic Poisson ROS (nullable => 1)
+ * \param member_seeds Array of K uint32 seeds for Philox row_mult generation (nullable)
+ * \param member_max_iterations Array of K per-member max rounds (<=0 uses num_iterations; nullable)
+ * \param member_feature_masks Optional row-major uint8 array of shape ``(num_members, num_total_features)``
+ * \param member_oof_groups Optional length-``num_members`` array of group indices in ``[0, num_oof_groups)``
+ * \param num_oof_groups Number of OOF output groups (``<= 1`` for single-group output)
+ * \param member_apply_base_row_mult Optional length-K uint8 flags controlling ``base_row_mult`` per member
+ * \param member_early_stopping_rounds Optional length-K per-member patience overrides (< 0 inherits global)
+ * \param member_valid_metric_kinds Optional length-K per-member validation metric kind overrides (< 0 inherits global)
+ * \param member_train_starts Optional length-K array of inclusive training row starts (sentinel ``-1``)
+ * \param member_train_ends Optional length-K array of exclusive training row ends (sentinel ``-1``)
+ * \param fold_ids Optional uint8 array of length num_data assigning each row to a CV fold (nullable)
+ * \param base_row_mult Optional uint8 array of length num_data composed into every member's row_mult (nullable)
+ * \param base_row_mult_exempt_fold Optional uint8 array of length num_data recording per-row exempt fold IDs (nullable)
+ * \param shared_feature_sampling Non-zero to share feature_fraction mask across members per iteration
+ * \param num_iterations Global maximum boosting iterations
+ * \param early_stopping_rounds Patience rounds (0 disables early stopping)
+ * \param early_stopping_mode 0=none, 1=mean across folds, 2=per-fold independent early stopping
+ * \param return_oof Non-zero to populate out_oof_preds for CV fold members
+ * \param oof_raw_score Non-zero to write raw margins instead of probabilities into out_oof_preds
+ * \param valid_metric_kind 0=L2 (MSE), 1=RMSE, 2=binary_logloss, 3=binary_focal,
+ *                          4=binary_logloss_calibrated, 5=binary_focal_calibrated,
+ *                          6=multi_logloss, 7=multi_error, 8=ndcg, 9=binary_average_precision, 10=binary_auc
+ * \param time_limit_sec Wall-clock budget in seconds (``0`` = unlimited; must be finite and ``>= 0``).
+ * \param[out] out_boosters Pre-allocated array of K BoosterHandles (caller must free with ``FLC_BoosterFree``)
+ * \param[out] out_best_iterations Optional array of K ints receiving 1-based best iteration per member
+ * \param[out] out_global_best_iteration Optional output receiving 1-based global best iteration
+ * \param[out] out_completed_iterations Optional output receiving completed iterations count
+ * \param[out] out_valid_metrics Optional buffer of size ``max_member_iters * K`` receiving row-major valid metrics
+ * \param[out] out_oof_preds Optional row-major buffer receiving OOF predictions of size
+ *                           ``eff_oof_groups * num_data * num_class``
+ * \param out_oof_preds_cap Capacity in doubles of ``out_oof_preds`` (must be >= ``eff_oof_groups * num_data * num_class``
+ *                          when ``return_oof != 0`` and ``out_oof_preds != NULL``; negative skips capacity check).
+ * \param[out] out_member_train_priors Optional buffer of size K receiving effective positive training priors
+ * \param[out] out_stats_ints Optional buffer of 7 ints receiving run diagnostics
+ * \param[out] out_stats_doubles Optional buffer of 3 doubles receiving VRAM/timing diagnostics
+ * \param[out] out_time_limit_reached Optional int receiving ``1`` if the deadline stopped training early, else ``0``.
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_EnsembleTrainCUDAEx3(
+    DatasetHandle train_data,
+    const char* base_parameters,
+    int num_members,
+    const char* const* member_param_overrides,
+    const int* member_row_policies,
+    const int* member_fold_ids,
+    const double* member_row_params,
+    const int* member_row_stochastic,
+    const uint32_t* member_seeds,
+    const int* member_max_iterations,
+    const uint8_t* member_feature_masks,
+    const int* member_oof_groups,
+    int num_oof_groups,
+    const uint8_t* member_apply_base_row_mult,
+    const int* member_early_stopping_rounds,
+    const int* member_valid_metric_kinds,
+    const int32_t* member_train_starts,
+    const int32_t* member_train_ends,
+    const uint8_t* fold_ids,
+    const uint8_t* base_row_mult,
+    const uint8_t* base_row_mult_exempt_fold,
+    int shared_feature_sampling,
+    int num_iterations,
+    int early_stopping_rounds,
+    int early_stopping_mode,
+    int return_oof,
+    int oof_raw_score,
+    int valid_metric_kind,
+    double time_limit_sec,
+    BoosterHandle* out_boosters,
+    int* out_best_iterations,
+    int* out_global_best_iteration,
+    int* out_completed_iterations,
+    double* out_valid_metrics,
+    double* out_oof_preds,
+    int64_t out_oof_preds_cap,
+    double* out_member_train_priors,
+    int* out_stats_ints,
+    double* out_stats_doubles,
+    int* out_time_limit_reached);
+
+/*!
+ * \brief Merge K single-output boosters into one booster:
+ *        strided_members == 0: margin_mean (concatenated trees with member k leaves scaled by weights[k]).
+ *        strided_members == 1: per-member raw outputs (num_tree_per_iteration = K, zero-stump padded).
+ *        num_iterations: optional array of length K (<= 0 uses all trees of member k).
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_EnsembleMergeBoosters(
+    const BoosterHandle* member_handles,
+    int num_members,
+    const double* weights,
+    const int* num_iterations,
+    int strided_members,
+    BoosterHandle* out_booster);
+
+/*!
+ * \brief Assign each row to a cross-validation fold in ``[0, nfold - 1]`` natively in C++.
+ *
+ * Supports K-Fold (``C_API_CV_FOLD_KFOLD``), Stratified K-Fold (``C_API_CV_FOLD_STRATIFIED``),
+ * and Group K-Fold (``C_API_CV_FOLD_GROUP``) with deterministic cross-platform MT19937 shuffling
+ * matching NumPy's ``RandomState(seed).permutation`` bit-for-bit.
+ *
+ * \param num_data Number of rows (>= 2)
+ * \param nfold Number of folds in ``[2, num_data]``
+ * \param mode Fold strategy: ``C_API_CV_FOLD_KFOLD``, ``C_API_CV_FOLD_STRATIFIED``, or ``C_API_CV_FOLD_GROUP``
+ * \param shuffle Non-zero to shuffle deterministically with ``seed``
+ * \param seed 64-bit random seed used when ``shuffle != 0``
+ * \param labels Optional array of ``num_data`` finite discrete integer class labels (required for ``C_API_CV_FOLD_STRATIFIED``)
+ * \param groups Optional array of ``num_data`` int64 group IDs (required for ``C_API_CV_FOLD_GROUP``)
+ * \param[out] out_fold_ids Pre-allocated array of ``num_data`` int32 fold indices in ``[0, nfold - 1]``
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_BuildFoldIds(int64_t num_data,
+                                      int32_t nfold,
+                                      int mode,
+                                      int shuffle,
+                                      uint64_t seed,
+                                      const double* labels,
+                                      const int64_t* groups,
+                                      int32_t* out_fold_ids);
+
+/*!
+ * \brief Build cross-validation fold IDs directly from a constructed Dataset handle.
+ *
+ * Reads labels (for ``C_API_CV_FOLD_STRATIFIED``) or query group boundaries (for ``C_API_CV_FOLD_GROUP``)
+ * directly from the Dataset metadata natively in C++ without external dependencies.
+ *
+ * \param handle Handle of Dataset
+ * \param nfold Number of folds in ``[2, num_data]``
+ * \param mode Fold strategy: ``C_API_CV_FOLD_KFOLD``, ``C_API_CV_FOLD_STRATIFIED``, or ``C_API_CV_FOLD_GROUP``
+ * \param shuffle Non-zero to shuffle deterministically with ``seed``
+ * \param seed 64-bit random seed used when ``shuffle != 0``
+ * \param[out] out_fold_ids Pre-allocated array of ``num_data`` int32 fold indices in ``[0, nfold - 1]``
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_BuildFoldIdsFromDataset(DatasetHandle handle,
+                                                 int32_t nfold,
+                                                 int mode,
+                                                 int shuffle,
+                                                 uint64_t seed,
+                                                 int32_t* out_fold_ids);
+
+/*!
+ * \brief Compute expanding or rolling chronological time-series CV split ranges natively in C++.
+ *
+ * Matches ``sklearn.model_selection.TimeSeriesSplit`` boundaries exactly.
+ *
+ * \param num_data Number of rows (must be > n_splits)
+ * \param n_splits Number of chronological splits (>= 2)
+ * \param max_train_size Maximum rolling training window size (> 0), or <= 0 for expanding window
+ * \param test_size Explicit validation window size (> 0), or <= 0 for automatic ``num_data / (n_splits + 1)``
+ * \param gap Number of rows excluded between the end of each training window and start of its validation window (>= 0)
+ * \param[out] out_train_starts Pre-allocated int32 array of length ``n_splits`` (inclusive)
+ * \param[out] out_train_ends Pre-allocated int32 array of length ``n_splits`` (exclusive)
+ * \param[out] out_test_starts Pre-allocated int32 array of length ``n_splits`` (inclusive)
+ * \param[out] out_test_ends Pre-allocated int32 array of length ``n_splits`` (exclusive)
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_BuildTimeSeriesSplits(int32_t num_data,
+                                               int32_t n_splits,
+                                               int32_t max_train_size,
+                                               int32_t test_size,
+                                               int32_t gap,
+                                               int32_t* out_train_starts,
+                                               int32_t* out_train_ends,
+                                               int32_t* out_test_starts,
+                                               int32_t* out_test_ends);
+
+/*!
+ * \brief Classify a single ensemble member parameter override key (resolving all Falcata aliases).
+ *
+ * The ``C_API_ENSEMBLE_OVERRIDE_*`` policy implemented in ``ensemble_override_policy.hpp`` is
+ * the single source of truth shared across C++ and Python bindings.
+ *
+ * \param param_name Parameter name or alias
+ * \param[out] out_class Receives ``C_API_ENSEMBLE_OVERRIDE_{FREE,WORK,SHAPE,IMMUTABLE}``
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_EnsembleClassifyOverride(const char* param_name, int* out_class);
+
+/*!
+ * \brief Classify multiple ensemble member parameter override keys in a single call.
+ * \param num_keys Number of keys (>= 0)
+ * \param keys Array of ``num_keys`` parameter names/aliases
+ * \param[out] out_classes Array of ``num_keys`` ints receiving ``C_API_ENSEMBLE_OVERRIDE_*`` codes
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_EnsembleClassifyOverrides(int num_keys,
+                                                   const char* const* keys,
+                                                   int* out_classes);
+
+/*!
+ * \brief Train K single-output GBDT/RF/DART ensemble members natively on CPU sharing one Dataset.
+ *
+ * Uses the same row-multiplicity policies, early stopping modes (0=none, 1=mean across folds,
+ * 2=per fold), OOF snapshotting, and output contract as ``FLC_EnsembleTrainCUDA`` so CPU and
+ * CUDA ensembles share a unified C ABI. Supports regression (L2), binary, and focal objectives.
+ *
+ * \param train_data Constructed training Dataset handle
+ * \param base_parameters LightGBM-style base parameter string
+ * \param num_members Number of ensemble members K (> 0)
+ * \param member_param_overrides Optional length-K array of per-member parameter override strings
+ * \param member_row_policies Optional length-K array of ``RowMultPolicy`` codes
+ * \param member_fold_ids Optional length-K holdout fold indices (-1 = none); composes with any row policy
+ *        exactly as in ``FLC_EnsembleTrainCUDA``
+ * \param member_row_params Optional length-K policy parameters (subsample fraction or target ratio; <= 0 = auto
+ *        for RUS/ROS)
+ * \param member_row_stochastic Optional length-K flags for stochastic ROS
+ * \param member_seeds Optional length-K RNG seeds for member row multiplicity generation
+ * \param member_max_iterations Optional length-K per-member iteration caps (<= 0 uses ``num_iterations``)
+ * \param fold_ids Optional length-N uint8 fold assignments for CV holdout & OOF
+ * \param base_row_mult Optional length-N uint8 base row multiplicities composed with member policies
+ * \param num_iterations Maximum boosting iterations (> 0)
+ * \param early_stopping_rounds Early stopping patience (0 disables early stopping)
+ * \param early_stopping_mode 0 = none, 1 = mean across folds, 2 = per fold
+ * \param return_oof Non-zero to write OOF predictions into ``out_oof_preds``
+ * \param oof_raw_score Non-zero to write raw margins instead of probabilities for binary/focal
+ * \param valid_metric_kind 0 = L2, 1 = RMSE, 2 = binary logloss, 3 = binary focal,
+ *                          4 = calibrated binary logloss, 5 = calibrated binary focal,
+ *                          9 = binary average precision (PR-AUC)
+ * \param[out] out_boosters Pre-allocated length-K array receiving trained Booster handles
+ * \param[out] out_best_iterations Optional length-K array receiving 1-based best iterations (0 if no ES)
+ * \param[out] out_global_best_iteration Optional 1-based best iteration when ``early_stopping_mode == 1``
+ * \param[out] out_completed_iterations Optional number of completed iterations
+ * \param[out] out_valid_metrics Optional row-major validation metric grid; caller must allocate
+ *                               ``num_iterations * K`` doubles (only the first
+ *                               ``completed_iterations * K`` entries are written)
+ * \param[out] out_oof_preds Optional length-N out-of-fold prediction buffer (rows outside every
+ *                           validation fold are zero-initialized)
+ * \param[out] out_member_train_priors Optional length-K effective positive training priors
+ * \param[out] out_stats_ints Optional length-7 integer run statistics array
+ * \param[out] out_stats_doubles Optional length-3 floating-point run statistics array
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_EnsembleTrainCPU(
+    DatasetHandle train_data,
+    const char* base_parameters,
+    int num_members,
+    const char* const* member_param_overrides,
+    const int* member_row_policies,
+    const int* member_fold_ids,
+    const double* member_row_params,
+    const int* member_row_stochastic,
+    const uint32_t* member_seeds,
+    const int* member_max_iterations,
+    const uint8_t* fold_ids,
+    const uint8_t* base_row_mult,
+    int num_iterations,
+    int early_stopping_rounds,
+    int early_stopping_mode,
+    int return_oof,
+    int oof_raw_score,
+    int valid_metric_kind,
+    BoosterHandle* out_boosters,
+    int* out_best_iterations,
+    int* out_global_best_iteration,
+    int* out_completed_iterations,
+    double* out_valid_metrics,
+    double* out_oof_preds,
+    double* out_member_train_priors,
+    int* out_stats_ints,
+    double* out_stats_doubles);
+
+/*!
+ * \brief Extended ``FLC_EnsembleTrainCPU`` adding optional per-member raw-feature masks and 2-D multi-family OOF output.
+ *
+ * \param train_data Constructed training Dataset handle
+ * \param base_parameters LightGBM-style base parameter string
+ * \param num_members Number of ensemble members K (> 0)
+ * \param member_param_overrides Optional length-K array of per-member parameter override strings
+ * \param member_row_policies Optional length-K array of ``RowMultPolicy`` codes
+ * \param member_fold_ids Optional length-K holdout fold indices (-1 = none); composes with any row policy
+ *        exactly as in ``FLC_EnsembleTrainCUDA``
+ * \param member_row_params Optional length-K policy parameters (subsample fraction or target ratio; <= 0 = auto
+ *        for RUS/ROS)
+ * \param member_row_stochastic Optional length-K flags for stochastic ROS
+ * \param member_seeds Optional length-K RNG seeds for member row multiplicity generation
+ * \param member_max_iterations Optional length-K per-member iteration caps (<= 0 uses ``num_iterations``)
+ * \param member_feature_masks Optional row-major uint8 array of shape ``(num_members, num_total_features)``
+ *                             where non-zero allows a raw feature for member ``k`` and 0 excludes it.
+ *                             Pass ``nullptr`` to allow all features for every member.
+ * \param member_oof_groups Optional length-``num_members`` array of group indices in ``[0, num_oof_groups)``.
+ *                          When non-null and ``num_oof_groups > 1``, ``out_oof_preds`` receives a row-major
+ *                          ``(num_oof_groups, num_data)`` OOF matrix.
+ * \param num_oof_groups Number of OOF output rows (``<= 1`` for legacy 1-D ``num_data`` output).
+ * \param member_apply_base_row_mult Optional length-K uint8 flags (non-zero applies ``base_row_mult`` to member k;
+ *                                   nullptr applies ``base_row_mult`` to all members when provided)
+ * \param member_early_stopping_rounds Optional length-K per-member patience overrides (< 0 inherits
+ *                                     ``early_stopping_rounds``; 0 disables ES for that member)
+ * \param member_valid_metric_kinds Optional length-K per-member validation metric kind overrides (< 0 inherits
+ *                                  ``valid_metric_kind``)
+ * \param fold_ids Optional length-N uint8 fold assignments for CV holdout & OOF
+ * \param base_row_mult Optional length-N uint8 base row multiplicities composed with member policies
+ * \param base_row_mult_exempt_fold Optional length-N uint8 per-row exempt fold IDs (255 = no exemption)
+ * \param num_iterations Maximum boosting iterations (> 0)
+ * \param early_stopping_rounds Early stopping patience (0 disables early stopping)
+ * \param early_stopping_mode 0 = none, 1 = mean across folds, 2 = per fold
+ * \param return_oof Non-zero to write OOF predictions into ``out_oof_preds``
+ * \param oof_raw_score Non-zero to write raw margins instead of probabilities for binary/focal
+ * \param valid_metric_kind 0 = L2, 1 = RMSE, 2 = binary logloss, 3 = binary focal,
+ *                          4 = calibrated binary logloss, 5 = calibrated binary focal,
+ *                          9 = binary average precision (PR-AUC)
+ * \param[out] out_boosters Pre-allocated length-K array receiving trained Booster handles
+ * \param[out] out_best_iterations Optional length-K array receiving 1-based best iterations (0 if no ES)
+ * \param[out] out_global_best_iteration Optional 1-based best iteration when ``early_stopping_mode == 1``
+ * \param[out] out_completed_iterations Optional number of completed iterations
+ * \param[out] out_valid_metrics Optional row-major validation metric grid; caller must allocate
+ *                               ``num_iterations * K`` doubles (only the first
+ *                               ``completed_iterations * K`` entries are written)
+ * \param[out] out_oof_preds Optional out-of-fold prediction buffer (``num_data`` or ``num_oof_groups * num_data``)
+ * \param[out] out_member_train_priors Optional length-K effective positive training priors
+ * \param[out] out_stats_ints Optional length-7 integer run statistics array
+ * \param[out] out_stats_doubles Optional length-3 floating-point run statistics array
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_EnsembleTrainCPUEx(
+    DatasetHandle train_data,
+    const char* base_parameters,
+    int num_members,
+    const char* const* member_param_overrides,
+    const int* member_row_policies,
+    const int* member_fold_ids,
+    const double* member_row_params,
+    const int* member_row_stochastic,
+    const uint32_t* member_seeds,
+    const int* member_max_iterations,
+    const uint8_t* member_feature_masks,
+    const int* member_oof_groups,
+    int num_oof_groups,
+    const uint8_t* member_apply_base_row_mult,
+    const int* member_early_stopping_rounds,
+    const int* member_valid_metric_kinds,
+    const uint8_t* fold_ids,
+    const uint8_t* base_row_mult,
+    const uint8_t* base_row_mult_exempt_fold,
+    int num_iterations,
+    int early_stopping_rounds,
+    int early_stopping_mode,
+    int return_oof,
+    int oof_raw_score,
+    int valid_metric_kind,
+    BoosterHandle* out_boosters,
+    int* out_best_iterations,
+    int* out_global_best_iteration,
+    int* out_completed_iterations,
+    double* out_valid_metrics,
+    double* out_oof_preds,
+    double* out_member_train_priors,
+    int* out_stats_ints,
+    double* out_stats_doubles);
+
+/*!
+ * \brief Extended ``FLC_EnsembleTrainCPUEx`` adding an optional native wall-clock time limit.
+ *
+ * \param train_data Constructed training Dataset handle
+ * \param base_parameters LightGBM-style base parameter string
+ * \param num_members Number of ensemble members K (> 0)
+ * \param member_param_overrides Optional length-K array of per-member parameter override strings
+ * \param member_row_policies Optional length-K array of ``RowMultPolicy`` codes
+ * \param member_fold_ids Optional length-K holdout fold indices (-1 = none)
+ * \param member_row_params Optional length-K policy parameters (subsample fraction or target ratio)
+ * \param member_row_stochastic Optional length-K flags for stochastic ROS
+ * \param member_seeds Optional length-K RNG seeds for member row multiplicity generation
+ * \param member_max_iterations Optional length-K per-member iteration caps (<= 0 uses ``num_iterations``)
+ * \param member_feature_masks Optional row-major uint8 array of shape ``(num_members, num_total_features)``
+ * \param member_oof_groups Optional length-``num_members`` array of group indices in ``[0, num_oof_groups)``
+ * \param num_oof_groups Number of OOF output rows (``<= 1`` for legacy 1-D ``num_data`` output)
+ * \param member_apply_base_row_mult Optional length-K uint8 flags controlling ``base_row_mult`` per member
+ * \param member_early_stopping_rounds Optional length-K per-member patience overrides (< 0 inherits global)
+ * \param member_valid_metric_kinds Optional length-K per-member validation metric kind overrides (< 0 inherits global)
+ * \param fold_ids Optional length-N uint8 fold assignments for CV holdout & OOF
+ * \param base_row_mult Optional length-N uint8 base row multiplicities composed with member policies
+ * \param base_row_mult_exempt_fold Optional length-N uint8 per-row exempt fold IDs (255 = no exemption)
+ * \param num_iterations Maximum boosting iterations (> 0)
+ * \param early_stopping_rounds Early stopping patience (0 disables early stopping)
+ * \param early_stopping_mode 0 = none, 1 = mean across folds, 2 = per fold
+ * \param return_oof Non-zero to write OOF predictions into ``out_oof_preds`` (NaN for 0-tree CV members)
+ * \param oof_raw_score Non-zero to write raw margins instead of probabilities for binary/focal
+ * \param valid_metric_kind 0 = L2, 1 = RMSE, 2 = binary logloss, 3 = binary focal,
+ *                          4 = calibrated binary logloss, 5 = calibrated binary focal,
+ *                          9 = binary average precision (PR-AUC)
+ * \param time_limit_sec Wall-clock budget in seconds (``0`` = unlimited; must be finite and ``>= 0``).
+ * \param[out] out_boosters Pre-allocated length-K array receiving trained Booster handles (caller frees with ``FLC_BoosterFree``)
+ * \param[out] out_best_iterations Optional length-K array receiving 1-based best iterations (0 if no ES)
+ * \param[out] out_global_best_iteration Optional 1-based best iteration when ``early_stopping_mode == 1``
+ * \param[out] out_completed_iterations Optional number of completed iterations
+ * \param[out] out_valid_metrics Optional row-major validation metric grid of capacity ``num_iterations * K`` doubles
+ * \param[out] out_oof_preds Optional out-of-fold prediction buffer (``num_data`` or ``num_oof_groups * num_data``)
+ * \param[out] out_member_train_priors Optional length-K effective positive training priors
+ * \param[out] out_stats_ints Optional length-7 integer run statistics array
+ * \param[out] out_stats_doubles Optional length-3 floating-point run statistics array
+ * \param[out] out_time_limit_reached Optional int receiving ``1`` if the deadline stopped training early, else ``0``.
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_EnsembleTrainCPUEx2(
+    DatasetHandle train_data,
+    const char* base_parameters,
+    int num_members,
+    const char* const* member_param_overrides,
+    const int* member_row_policies,
+    const int* member_fold_ids,
+    const double* member_row_params,
+    const int* member_row_stochastic,
+    const uint32_t* member_seeds,
+    const int* member_max_iterations,
+    const uint8_t* member_feature_masks,
+    const int* member_oof_groups,
+    int num_oof_groups,
+    const uint8_t* member_apply_base_row_mult,
+    const int* member_early_stopping_rounds,
+    const int* member_valid_metric_kinds,
+    const uint8_t* fold_ids,
+    const uint8_t* base_row_mult,
+    const uint8_t* base_row_mult_exempt_fold,
+    int num_iterations,
+    int early_stopping_rounds,
+    int early_stopping_mode,
+    int return_oof,
+    int oof_raw_score,
+    int valid_metric_kind,
+    double time_limit_sec,
+    BoosterHandle* out_boosters,
+    int* out_best_iterations,
+    int* out_global_best_iteration,
+    int* out_completed_iterations,
+    double* out_valid_metrics,
+    double* out_oof_preds,
+    double* out_member_train_priors,
+    int* out_stats_ints,
+    double* out_stats_doubles,
+    int* out_time_limit_reached);
+
+/*!
+ * \brief Extended ``FLC_EnsembleTrainCPUEx2`` adding explicit contiguous training row ranges
+ *        (``member_train_starts`` / ``member_train_ends``), ``shared_feature_sampling``,
+ *        multiclass support (``valid_metric_kind`` 6=multi_logloss, 7=multi_error), and
+ *        ``out_oof_preds_cap`` matching ``FLC_EnsembleTrainCUDAEx3``'s exact ABI.
+ * \param train_data Handle of training Dataset.
+ * \param base_parameters Space-separated base parameter string shared across members.
+ * \param num_members Number of ensemble members ``K >= 1``.
+ * \param member_param_overrides Array of ``K`` per-member parameter override strings (optional).
+ * \param member_row_policies Array of ``K`` row-sampling policy enum codes.
+ * \param member_fold_ids Array of ``K`` fold IDs (``-1`` for non-CV members).
+ * \param member_row_params Array of ``K`` row-policy parameters (subsample fraction or balance ratio).
+ * \param member_row_stochastic Array of ``K`` flags for stochastic ROS rounding.
+ * \param member_seeds Array of ``K`` per-member random seeds.
+ * \param member_max_iterations Array of ``K`` per-member iteration caps (``<= 0`` uses ``num_iterations``).
+ * \param member_feature_masks Optional ``K * num_total_features`` uint8 allowed-feature mask.
+ * \param member_oof_groups Optional length-``K`` OOF group index array.
+ * \param num_oof_groups Number of OOF groups ``G >= 1``.
+ * \param member_apply_base_row_mult Optional length-``K`` flags gating ``base_row_mult`` per member.
+ * \param member_early_stopping_rounds Optional length-``K`` per-member early-stopping overrides.
+ * \param member_valid_metric_kinds Optional length-``K`` per-member validation metric kind overrides.
+ * \param member_train_starts Optional length-``K`` inclusive training row starts (``< 0`` disables).
+ * \param member_train_ends Optional length-``K`` exclusive training row ends (``< 0`` disables).
+ * \param fold_ids Optional length-``num_data`` uint8 fold assignments (``255`` = unvalidated burn-in/gap).
+ * \param base_row_mult Optional length-``num_data`` uint8 base row multiplicities.
+ * \param base_row_mult_exempt_fold Optional length-``num_data`` uint8 fold exemption mask.
+ * \param shared_feature_sampling Non-zero to draw one shared feature subset per tree across members.
+ * \param num_iterations Maximum boosting iterations.
+ * \param early_stopping_rounds Early-stopping patience (``<= 0`` disables).
+ * \param early_stopping_mode 0=none, 1=mean across folds, 2=per fold.
+ * \param return_oof Non-zero to write out-of-fold predictions to ``out_oof_preds``.
+ * \param oof_raw_score Non-zero to return raw margins instead of probabilities/transformed predictions.
+ * \param valid_metric_kind Validation metric kind (0=l2, 1=rmse, 2=binary_logloss, 3=binary_focal, 6=multi_logloss, 7=multi_error, 9=binary_ap, 10=binary_auc).
+ * \param time_limit_sec Wall-clock budget in seconds (``<= 0`` disables).
+ * \param out_boosters Output array of ``K`` newly allocated ``BoosterHandle``s.
+ * \param out_best_iterations Optional length-``K`` output best iteration per member.
+ * \param out_global_best_iteration Optional output global best iteration.
+ * \param out_completed_iterations Optional output completed iteration count.
+ * \param out_valid_metrics Optional ``num_iterations * K`` row-major validation metric output.
+ * \param out_oof_preds Optional OOF prediction buffer of size ``num_oof_groups * num_data * num_class``.
+ * \param out_oof_preds_cap Capacity (in doubles) of ``out_oof_preds`` (``< 0`` disables check).
+ * \param out_member_train_priors Optional length-``K`` training positive prior output.
+ * \param out_stats_ints Optional length-7 integer telemetry array.
+ * \param out_stats_doubles Optional length-3 double telemetry array.
+ * \param out_time_limit_reached Optional output flag set to 1 if ``time_limit_sec`` stopped training.
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_EnsembleTrainCPUEx3(
+    DatasetHandle train_data,
+    const char* base_parameters,
+    int num_members,
+    const char* const* member_param_overrides,
+    const int* member_row_policies,
+    const int* member_fold_ids,
+    const double* member_row_params,
+    const int* member_row_stochastic,
+    const uint32_t* member_seeds,
+    const int* member_max_iterations,
+    const uint8_t* member_feature_masks,
+    const int* member_oof_groups,
+    int num_oof_groups,
+    const uint8_t* member_apply_base_row_mult,
+    const int* member_early_stopping_rounds,
+    const int* member_valid_metric_kinds,
+    const int32_t* member_train_starts,
+    const int32_t* member_train_ends,
+    const uint8_t* fold_ids,
+    const uint8_t* base_row_mult,
+    const uint8_t* base_row_mult_exempt_fold,
+    int shared_feature_sampling,
+    int num_iterations,
+    int early_stopping_rounds,
+    int early_stopping_mode,
+    int return_oof,
+    int oof_raw_score,
+    int valid_metric_kind,
+    double time_limit_sec,
+    BoosterHandle* out_boosters,
+    int* out_best_iterations,
+    int* out_global_best_iteration,
+    int* out_completed_iterations,
+    double* out_valid_metrics,
+    double* out_oof_preds,
+    int64_t out_oof_preds_cap,
+    double* out_member_train_priors,
+    int* out_stats_ints,
+    double* out_stats_doubles,
+    int* out_time_limit_reached);
+
+/*!
+ * \brief Merge K single-output boosters (GBDT, DART, RF/ERT) into one booster with optional
+ *        intercept folding and automatic zero-weight member pruning.
+ *
+ * In margin_mean mode (``strided_members == 0``), members with ``weights[k] == 0.0`` are pruned
+ * (zero trees cloned), RF/``average_output`` members automatically fold ``1 / n_trees`` into
+ * their leaf weights, and ``intercept`` is added to tree 0's leaves.
+ *
+ * \param member_handles Array of K Booster handles
+ * \param num_members Number of members K (> 0)
+ * \param weights Optional length-K array of member weights (NULL uses uniform ``1 / K``)
+ * \param num_iterations Optional length-K iteration caps (<= 0 uses all trees of member k)
+ * \param strided_members 0 = margin_mean (concatenated single-output), 1 = strided per-member raw outputs
+ * \param intercept Scalar bias folded into the merged booster (must be 0.0 when ``strided_members != 0``)
+ * \param[out] out_booster Receives the newly allocated merged Booster handle
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_EnsembleMergeBoostersWithIntercept(
+    const BoosterHandle* member_handles,
+    int num_members,
+    const double* weights,
+    const int* num_iterations,
+    int strided_members,
+    double intercept,
+    BoosterHandle* out_booster);
+
+/*!
+ * \brief Fit Non-Negative Ridge Regression natively in C++ on an ``(n_rows x n_models)`` OOF matrix.
+ *
+ * Minimizes ``(1/(2W)) sum_i w_i (X_i . w + b - y_i)^2 + (alpha/2) ||w||_2^2`` subject to
+ * ``w >= 0`` (and optionally ``sum(w) == 1`` when ``simplex != 0``).
+ *
+ * \param X Row-major ``n_rows * n_models`` OOF prediction matrix
+ * \param y Length-``n_rows`` target vector
+ * \param sample_weight Optional length-``n_rows`` non-negative sample weights (may be NULL)
+ * \param n_rows Number of rows (> 0)
+ * \param n_models Number of candidate models (> 0)
+ * \param alpha L2 regularization strength (>= 0)
+ * \param fit_intercept Non-zero to fit an unconstrained intercept ``b``
+ * \param simplex Non-zero to constrain weights onto the probability simplex ``{w >= 0, sum(w) = 1}``
+ * \param max_iter Maximum solver iterations (<= 0 uses default 2000)
+ * \param tol Convergence tolerance (<= 0 uses default 1e-10)
+ * \param num_threads Number of OpenMP threads (<= 0 uses default)
+ * \param[out] out_weights Pre-allocated length-``n_models`` output weights
+ * \param[out] out_intercept Optional scalar output intercept (0.0 when ``fit_intercept == 0``)
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_FitNonNegativeRidge(
+    const double* X,
+    const double* y,
+    const double* sample_weight,
+    int64_t n_rows,
+    int n_models,
+    double alpha,
+    int fit_intercept,
+    int simplex,
+    int max_iter,
+    double tol,
+    int num_threads,
+    double* out_weights,
+    double* out_intercept);
+
+/*!
+ * \brief Fit Non-Negative L2 Logistic Regression natively in C++ on raw-margin OOF predictions.
+ *
+ * Minimizes ``(1/W) sum_i w_i [softplus(z_i) - y_i z_i] + (alpha/2) ||w||_2^2`` with
+ * ``z_i = X_i . w + b`` subject to ``w >= 0`` (and optionally ``sum(w) == 1``).
+ *
+ * \param X Row-major ``n_rows * n_models`` raw-margin OOF matrix
+ * \param y Length-``n_rows`` binary labels (> 0 is positive)
+ * \param sample_weight Optional length-``n_rows`` non-negative sample weights (may be NULL)
+ * \param n_rows Number of rows (> 0)
+ * \param n_models Number of candidate models (> 0)
+ * \param alpha L2 regularization strength (>= 0)
+ * \param fit_intercept Non-zero to fit an unconstrained logit intercept ``b``
+ * \param simplex Non-zero to constrain weights onto the probability simplex ``{w >= 0, sum(w) = 1}``
+ * \param max_iter Maximum outer Newton iterations (<= 0 uses default 60; values > 60 are clamped to 60)
+ * \param tol Convergence tolerance (<= 0 uses default 1e-8)
+ * \param num_threads Number of OpenMP threads (<= 0 uses default)
+ * \param[out] out_weights Pre-allocated length-``n_models`` output weights
+ * \param[out] out_intercept Optional scalar output intercept (0.0 when ``fit_intercept == 0``)
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_FitNonNegativeLogistic(
+    const double* X,
+    const double* y,
+    const double* sample_weight,
+    int64_t n_rows,
+    int n_models,
+    double alpha,
+    int fit_intercept,
+    int simplex,
+    int max_iter,
+    double tol,
+    int num_threads,
+    double* out_weights,
+    double* out_intercept);
+
+/*!
+ * \brief Caruana et al. (2004) greedy forward ensemble selection with replacement.
+ *
+ * \param X Row-major ``n_rows * n_models`` OOF prediction matrix
+ * \param y Length-``n_rows`` target vector
+ * \param sample_weight Optional length-``n_rows`` non-negative sample weights (may be NULL)
+ * \param n_rows Number of rows (> 0)
+ * \param n_models Number of candidate models (> 0)
+ * \param metric_kind 0 = MSE, 1 = BinaryLogloss (raw margins), 2 = NegROCAUC (1 - AUC), 3 = NegPRAUC (1 - AP)
+ * \param max_steps Maximum greedy additions with replacement (<= 0 uses default 50)
+ * \param init_top_k Warm-start with the top-K single models (0 disables warm-start)
+ * \param num_threads Number of OpenMP threads (<= 0 uses default)
+ * \param[out] out_weights Pre-allocated length-``n_models`` simplex weights
+ * \param[out] out_best_loss Optional best OOF loss achieved across steps ``1..max_steps``
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_FitCaruanaGreedy(
+    const double* X,
+    const double* y,
+    const double* sample_weight,
+    int64_t n_rows,
+    int n_models,
+    int metric_kind,
+    int max_steps,
+    int init_top_k,
+    int num_threads,
+    double* out_weights,
+    double* out_best_loss);
+
+/*!
+ * \brief Native C++ cross-validated alpha selection + final fit for Non-Negative Ridge / Logistic selectors.
+ *
+ * \param X Row-major ``(n_rows, n_models)`` OOF prediction matrix
+ * \param y Length-``n_rows`` target vector
+ * \param sample_weight Optional length-``n_rows`` non-negative sample weights (nullable)
+ * \param fold_ids Optional length-``n_rows`` uint8 CV fold IDs (nullable)
+ * \param n_rows Number of rows (> 0)
+ * \param n_models Number of candidate models (> 0)
+ * \param solver_kind 0 = nn_ridge, 1 = nn_ridge_simplex, 2 = nn_logistic, 3 = nn_logistic_simplex
+ * \param eval_space 0 = MSE, 1 = binary logloss on probabilities, 2 = binary logloss on raw margins
+ * \param alphas Length-``num_alphas`` array of non-negative L2 regularization values
+ * \param num_alphas Number of candidate alpha values (> 0)
+ * \param fit_intercept Non-zero to fit an additive intercept term
+ * \param max_iter Maximum solver iterations per fit
+ * \param tol Convergence tolerance
+ * \param num_threads Number of OpenMP threads (<= 0 uses default)
+ * \param[out] out_weights Pre-allocated length-``n_models`` array receiving fitted non-negative weights
+ * \param[out] out_intercept Optional output receiving fitted intercept
+ * \param[out] out_best_alpha Optional output receiving selected alpha value
+ * \param[out] out_cv_loss Optional output receiving best cross-validated loss
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_SelectEnsembleWeightsCV(
+    const double* X,
+    const double* y,
+    const double* sample_weight,
+    const uint8_t* fold_ids,
+    int64_t n_rows,
+    int n_models,
+    int solver_kind,
+    int eval_space,
+    const double* alphas,
+    int num_alphas,
+    int fit_intercept,
+    int max_iter,
+    double tol,
+    int num_threads,
+    double* out_weights,
+    double* out_intercept,
+    double* out_best_alpha,
+    double* out_cv_loss);
+
+/*!
+ * \brief Native OpenMP C++ CV multiclass softmax ensemble selector over (n_rows, n_models, n_classes) logits.
+ */
+FALCATA_C_EXPORT int FLC_SelectMulticlassEnsembleWeightsCV(
+    const double* X,
+    const double* y,
+    const double* sample_weight,
+    const uint8_t* fold_ids,
+    int64_t n_rows,
+    int n_models,
+    int n_classes,
+    int simplex,
+    const double* alphas,
+    int num_alphas,
+    int fit_intercept,
+    int max_iter,
+    double tol,
+    int num_threads,
+    double* out_weights,
+    double* out_class_intercepts,
+    double* out_best_alpha,
+    double* out_cv_loss);
+
+/*!
+ * \brief Native OpenMP C++ CV-gated multiclass temperature scaling over (n_rows, n_classes) logits.
+ *
+ * Fits scalar temperature ``T`` in ``[min_temperature, max_temperature]`` such that calibrated logits
+ * are ``z_cal = z / T``. Only activates (``*out_applied = 1``) when ``fold_ids`` provides at least
+ * two usable CV folds and CV logloss strictly improves over ``T = 1.0`` by at least ``min_rel_improve``
+ * relative; otherwise returns ``T = 1.0`` and ``*out_applied = 0``.
+ *
+ * \param logits           Row-major float64 logits of shape ``(n_rows, n_classes)``
+ * \param y                Class labels in ``{0, ..., n_classes - 1}`` of length ``n_rows``
+ * \param sample_weight    Optional non-negative sample weights of length ``n_rows`` (may be nullptr)
+ * \param fold_ids         Optional uint8 CV fold IDs of length ``n_rows`` (may be nullptr)
+ * \param n_rows           Number of rows (>= 1)
+ * \param n_classes        Number of classes (>= 2)
+ * \param min_temperature  Lower temperature bound (<= 0 defaults to 0.25)
+ * \param max_temperature  Upper temperature bound (<= 0 defaults to 4.0)
+ * \param min_rel_improve  Minimum relative CV logloss reduction required to activate (< 0 defaults to 1e-4)
+ * \param max_iter         Maximum Newton iterations (<= 0 defaults to 50)
+ * \param tol              Convergence tolerance (<= 0 defaults to 1e-8)
+ * \param num_threads      Number of OpenMP threads (<= 0 uses default)
+ * \param[out] out_temperature  Fitted scalar temperature ``T`` (1.0 when not applied)
+ * \param[out] out_raw_cv_loss  Optional (may be nullptr) uncalibrated CV logloss at ``T = 1.0``
+ * \param[out] out_cal_cv_loss  Optional (may be nullptr) calibrated CV logloss achieved by temperature scaling
+ * \param[out] out_applied      Optional (may be nullptr) 1 if calibration passed the CV gate, 0 otherwise
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_FitMulticlassTemperatureCV(
+    const double* logits,
+    const double* y,
+    const double* sample_weight,
+    const uint8_t* fold_ids,
+    int64_t n_rows,
+    int n_classes,
+    double min_temperature,
+    double max_temperature,
+    double min_rel_improve,
+    int max_iter,
+    double tol,
+    int num_threads,
+    double* out_temperature,
+    double* out_raw_cv_loss,
+    double* out_cal_cv_loss,
+    int* out_applied);
+
+/*!
+ * \brief Select multiclass softmax ensemble weights with optional CV-gated post-hoc temperature calibration.
+ *
+ * When ``calibrate_temperature != 0`` and ``fold_ids`` defines at least two usable folds, evaluates
+ * out-of-fold ensemble logits from per-fold selector weights at the selected ``alpha`` and runs
+ * ``FLC_FitMulticlassTemperatureCV`` (up to 50 1-D Newton iterations) across the same fold partition.
+ * If CV logloss improves by at least ``min_rel_improve``, divides ``out_weights`` and
+ * ``out_class_intercepts`` by the fitted temperature ``T`` in place (note: simplex weights then sum
+ * to ``1 / T``).
+ *
+ * \param X                      Row-major float64 OOF logits of shape ``(n_rows, n_models, n_classes)``
+ * \param y                      Class labels in ``{0, ..., n_classes - 1}`` of length ``n_rows``
+ * \param sample_weight          Optional non-negative sample weights of length ``n_rows`` (may be nullptr)
+ * \param fold_ids               Optional uint8 CV fold IDs of length ``n_rows`` (may be nullptr)
+ * \param n_rows                 Number of rows (>= 1)
+ * \param n_models               Number of candidate models (>= 1)
+ * \param n_classes              Number of classes (>= 2)
+ * \param simplex                Non-zero to constrain uncalibrated weights to the probability simplex
+ * \param alphas                 Array of L2 regularization strengths (>= 0) of length ``num_alphas``
+ * \param num_alphas             Number of entries in ``alphas`` (>= 1)
+ * \param fit_intercept          Non-zero to fit centered per-class intercepts
+ * \param calibrate_temperature  Non-zero to run CV-gated nested temperature calibration
+ * \param min_temperature        Lower temperature bound (<= 0 defaults to 0.25)
+ * \param max_temperature        Upper temperature bound (<= 0 defaults to 4.0)
+ * \param min_rel_improve        Minimum relative CV logloss reduction (< 0 defaults to 1e-4)
+ * \param max_iter               Maximum optimizer iterations (<= 0 defaults to 200)
+ * \param tol                    Convergence tolerance (<= 0 defaults to 1e-8)
+ * \param num_threads            Number of OpenMP threads (<= 0 uses default)
+ * \param[out] out_weights           Output model weights of length ``n_models``
+ * \param[out] out_class_intercepts  Optional (may be nullptr) per-class intercepts of length ``n_classes``
+ * \param[out] out_best_alpha        Optional (may be nullptr) selected L2 regularization strength
+ * \param[out] out_cv_loss           Optional (may be nullptr) CV multiclass logloss (post-calibration if applied)
+ * \param[out] out_temperature       Optional (may be nullptr) fitted temperature ``T`` (1.0 if not applied)
+ * \param[out] out_temp_applied      Optional (may be nullptr) 1 if temperature scaling activated, 0 otherwise
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_SelectMulticlassEnsembleWeightsCVCalibrated(
+    const double* X,
+    const double* y,
+    const double* sample_weight,
+    const uint8_t* fold_ids,
+    int64_t n_rows,
+    int n_models,
+    int n_classes,
+    int simplex,
+    const double* alphas,
+    int num_alphas,
+    int fit_intercept,
+    int calibrate_temperature,
+    double min_temperature,
+    double max_temperature,
+    double min_rel_improve,
+    int max_iter,
+    double tol,
+    int num_threads,
+    double* out_weights,
+    double* out_class_intercepts,
+    double* out_best_alpha,
+    double* out_cv_loss,
+    double* out_temperature,
+    int* out_temp_applied);
+
+/*!
+ * \brief Merge K single-output or multiclass GBDT boosters into ONE native Booster with optional per-class bias.
+ */
+FALCATA_C_EXPORT int FLC_EnsembleMergeBoostersWithClassIntercepts(
+    const BoosterHandle* member_handles,
+    int num_members,
+    const double* weights,
+    const int* num_iterations,
+    int strided_members,
+    const double* class_intercepts,
+    int num_class_intercepts,
+    BoosterHandle* out_booster);
+
+/*!
+ * \brief Exact O(N log N) decision threshold optimizer for binary scores or probabilities.
+ *
+ * \param scores Length-``n_rows`` finite scores or probabilities
+ * \param y Length-``n_rows`` binary labels (> 0 treated as positive)
+ * \param sample_weight Optional length-``n_rows`` non-negative sample weights (nullable)
+ * \param n_rows Number of rows (> 0)
+ * \param metric_kind 0 = F1, 1 = F-beta, 2 = Youden-J (TPR - FPR), 3 = MCC
+ * \param beta Positive beta parameter (used when ``metric_kind == 1``)
+ * \param[out] out_threshold Output receiving optimal decision threshold
+ * \param[out] out_best_score Optional output receiving optimal metric score
+ * \param[out] out_precision Optional output receiving precision at ``*out_threshold``
+ * \param[out] out_recall Optional output receiving recall at ``*out_threshold``
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_OptimizeBinaryThreshold(
+    const double* scores,
+    const double* y,
+    const double* sample_weight,
+    int64_t n_rows,
+    int metric_kind,
+    double beta,
+    double* out_threshold,
+    double* out_best_score,
+    double* out_precision,
+    double* out_recall);
+
+/*!
+ * \brief Single-launch native C++ ensemble meta-selection, binary threshold optimization, and pruned Booster merge.
+ *
+ * Fits ensemble weights on the ``(n_rows, n_families)`` raw-margin OOF matrix, optionally optimizes the
+ * binary decision threshold on calibrated OOF predictions, and (when ``member_handles != nullptr`` and the
+ * selector operates in raw/additive space) compiles surviving non-zero-weight boosters into ONE pruned
+ * native ``BoosterHandle`` with OpenMP-parallel tree cloning.
+ *
+ * \param oof_raw Row-major ``(n_rows, n_families)`` raw-margin OOF matrix
+ * \param y Length-``n_rows`` target vector
+ * \param sample_weight Optional length-``n_rows`` non-negative sample weights (nullable)
+ * \param fold_ids Optional length-``n_rows`` uint8 CV fold IDs for alpha selection and nested-CV
+ *                 ranking blend evaluation/bagging (methods 13..15 require >= 2 positive-weight folds
+ *                 with both classes in each complement, falling back to full-OOF otherwise; nullable)
+ * \param n_rows Number of rows (> 0)
+ * \param n_families Number of candidate families (> 0)
+ * \param is_binary Non-zero for binary classification, 0 for regression
+ * \param sigmoid Binary sigmoid scaling factor (> 0; defaults to 1.0)
+ * \param method_kind 0=best, 1=mean, 2=prob_mean, 3=top_k, 4=caruana, 5=caruana_auc, 6=caruana_pr_auc,
+ *                    7=nn_ridge, 8=nn_ridge_simplex, 9=nn_logistic, 10=nn_logistic_simplex,
+ *                    11=caruana_pr_auc_calibrated, 12=caruana_auc_calibrated, 13=pr_auc_blend, 14=auc_blend,
+ *                    15=roc_auc_optimal
+ * \param alphas Optional length-``num_alphas`` regularization grid (nullable for default grid)
+ * \param num_alphas Number of alpha candidates (0 uses default grid)
+ * \param top_k Number of top families for ``method_kind == 3``
+ * \param caruana_steps Greedy selection steps for ``method_kind`` in ``[4, 6]`` and ``[11, 15]``
+ * \param fit_intercept Non-zero to fit an additive intercept term
+ * \param threshold_metric -1=skip, 0=F1, 1=F-beta, 2=Youden-J, 3=MCC (binary only)
+ * \param threshold_beta Positive beta parameter for F-beta threshold optimization
+ * \param member_handles Optional length-``num_members`` array of trained Booster handles to merge
+ * \param member_family_ids Optional length-``num_members`` family index ``[0, n_families)`` per member
+ * \param member_num_iterations Optional length-``num_members`` tree caps (<= 0 uses all trees; nullable)
+ * \param num_members Number of trained member boosters (0 skips merge)
+ * \param num_threads Number of OpenMP threads (<= 0 uses default)
+ * \param[out] out_weights Pre-allocated length-``n_families`` array receiving fitted family weights
+ * \param[out] out_intercept Optional output receiving fitted intercept
+ * \param[out] out_best_alpha Optional output receiving selected alpha (NaN if non-CV method)
+ * \param[out] out_oof_loss Optional output receiving combined OOF metric (RMSE or binary logloss)
+ * \param[out] out_pred_space Optional output: 0=raw (additive margin/regression), 1=prob (probability space)
+ * \param[out] out_threshold_stats Optional 4-double buffer ``[threshold, score, precision, recall]``
+ * \param[out] out_merged_booster Optional output merged Booster handle (set to nullptr when not raw space)
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_EnsembleSelectAndMerge(
+    const double* oof_raw,
+    const double* y,
+    const double* sample_weight,
+    const uint8_t* fold_ids,
+    int64_t n_rows,
+    int n_families,
+    int is_binary,
+    double sigmoid,
+    int method_kind,
+    const double* alphas,
+    int num_alphas,
+    int top_k,
+    int caruana_steps,
+    int fit_intercept,
+    int threshold_metric,
+    double threshold_beta,
+    const BoosterHandle* member_handles,
+    const int* member_family_ids,
+    const int* member_num_iterations,
+    int num_members,
+    int num_threads,
+    double* out_weights,
+    double* out_intercept,
+    double* out_best_alpha,
+    double* out_oof_loss,
+    int* out_pred_space,
+    double* out_threshold_stats,
+    BoosterHandle* out_merged_booster);
 
 /*!
  * \brief Refit the tree model using the new data (online learning).
@@ -1883,6 +3141,800 @@ FALCATA_C_EXPORT int FLC_BoostersPredictForMatCUDA(int num_jobs,
                                                      int64_t* out_len);
 
 /*!
+ * \brief Aggregate a ``(nrow, num_members)`` float64 raw-margin matrix natively on CPU or CUDA.
+ *
+ * Supports ``agg_mode``:
+ * - ``0`` (``margin_mean``): weighted sum of shifted margins, then optional binary sigmoid (``sigmoids[0]``).
+ * - ``1`` (``prob_mean``): weighted sum of per-member probabilities (or shifted margins when ``is_binary == 0``).
+ * - ``2`` (``rank_mean``): weighted sum of per-member tie-averaged normalized ranks in ``[0, 1]``.
+ * - ``3`` (``members``): per-member shifted margins or probabilities, output shape ``(nrow, num_members)``.
+ *
+ * ``raw_margins`` and ``out`` must be non-overlapping; both reside on host when ``is_device == 0``
+ * or on CUDA device when ``is_device == 1``. Metadata arrays (``weights``, ``prior_deltas``,
+ * ``sigmoids``) are always host pointers (NULL uses uniform ``1/K``, ``0.0``, ``1.0`` respectively).
+ *
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_EnsembleAggregatePredictions(const double* raw_margins,
+                                                      int64_t nrow,
+                                                      int32_t num_members,
+                                                      int agg_mode,
+                                                      int is_binary,
+                                                      int raw_score,
+                                                      const double* weights,
+                                                      const double* prior_deltas,
+                                                      const double* sigmoids,
+                                                      int is_device,
+                                                      int device_id,
+                                                      void* cuda_stream,
+                                                      int num_threads,
+                                                      double* out);
+
+/*!
+ * \brief Predict with a strided ensemble Booster on CUDA and fuse aggregation on device.
+ *
+ * Runs ``PredictCUDA`` for the strided ``K``-class booster into an on-device ``(nrow, K)``
+ * buffer, executes ``EnsembleAggregatePredictionsCUDA`` on the same stream, and copies only
+ * the reduced ``(nrow,)`` result (or ``(nrow, K)`` for ``agg_mode == 3``) back to host when
+ * ``out_on_device == 0`` — avoiding any ``(nrow, K)`` PCIe transfer for aggregated predictions.
+ *
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_BoosterPredictEnsembleAggCUDA(BoosterHandle handle,
+                                                       const void* data,
+                                                       int data_type,
+                                                       int64_t nrow,
+                                                       int32_t ncol,
+                                                       int64_t row_stride,
+                                                       int64_t col_stride,
+                                                       int data_on_device,
+                                                       void* stream,
+                                                       int start_iteration,
+                                                       int num_iteration,
+                                                       const char* parameter,
+                                                       int deterministic,
+                                                       int agg_mode,
+                                                       int is_binary,
+                                                       int raw_score,
+                                                       const double* weights,
+                                                       const double* prior_deltas,
+                                                       const double* sigmoids,
+                                                       int out_on_device,
+                                                       double* out_result,
+                                                       int64_t* out_len);
+
+/*!
+ * \brief Summarise binary labels for imbalance-aware ensembling.
+ *
+ * Computes the (optionally weighted) minority-class rate, which label is the minority, the adaptive
+ * BalancedRUS/ROS "auto" ratio ``min(0.5, max(0.05, 5 * minority_rate))``, and whether imbalance-aware
+ * ensemble families apply (``minority_rate < threshold``). Labels ``> 0`` are positive.
+ *
+ * \param labels Length-``num_data`` binary labels
+ * \param weights Optional length-``num_data`` sample weights (nullable)
+ * \param num_data Number of rows (>= 0)
+ * \param threshold Imbalance threshold in (0, 0.5]
+ * \param[out] out_minority_rate Optional minority-class share in [0, 0.5]
+ * \param[out] out_minority_label Optional minority label (1 = positives are rarer, 0 = negatives)
+ * \param[out] out_auto_ratio Optional adaptive minority:majority target ratio
+ * \param[out] out_apply Optional flag: 1 when ``minority_rate < threshold``
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_EnsembleImbalanceProfile(const float* labels,
+                                                  const float* weights,
+                                                  int64_t num_data,
+                                                  double threshold,
+                                                  double* out_minority_rate,
+                                                  int* out_minority_label,
+                                                  double* out_auto_ratio,
+                                                  int* out_apply);
+
+/*!
+ * \brief JSON catalog of the imbalance-aware ensemble families for a preset.
+ *
+ * Writes a JSON array; each entry is ``{"name": str, "params": {...}, "row_policy": int (RowMultPolicy),
+ * "row_param": float (<= 0 = auto), "row_stochastic": bool, "tomek": bool, "num_boost_round": int,
+ * "early_stopping_rounds": int}`` (``-1`` inherits the ensemble default). Each family pairs a tree type
+ * (GBDT, Extra-Trees GBDT, RF, ERT) with one remedy (BalancedRUS, BalancedROS, Tomek-link cleaning,
+ * focal loss or ``is_unbalance``). Train them as CV members of ``FLC_EnsembleTrainCUDAEx`` /
+ * ``FLC_EnsembleTrainCPUEx`` (``member_fold_ids`` plus the family's row policy).
+ *
+ * \param preset "fast" (7 families), "standard" (15), "automl" (18), or "max"/"tabarena" (23)
+ * \param buffer_len Size of ``out_str`` in bytes
+ * \param[out] out_len Required size including the terminating NUL
+ * \param[out] out_str Output buffer (written only when ``buffer_len >= *out_len``)
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_EnsembleImbalancedFamilies(const char* preset,
+                                                    int64_t buffer_len,
+                                                    int64_t* out_len,
+                                                    char* out_str);
+
+/*!
+ * \brief Unified JSON catalog of all diverse ensemble families (standard + oblique + optional imbalanced).
+ *
+ * Single C++ source of truth shared across all bindings.
+ * \param task "binary", "regression", or "multiclass"
+ * \param preset "fast", "standard", "automl", "max", or "tabarena"
+ * \param has_categoricals Non-zero to include ``cat_random_search`` families
+ * \param include_oblique Non-zero to include ``ObliquePool`` sparse oblique families
+ * \param include_imbalanced Non-zero to append imbalance-aware families (binary only)
+ * \param buffer_len Size of ``out_str`` in bytes
+ * \param[out] out_len Required size including the terminating NUL
+ * \param[out] out_str Output buffer (written only when ``buffer_len >= *out_len``)
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_EnsembleDiverseFamilies(const char* task,
+                                                 const char* preset,
+                                                 int has_categoricals,
+                                                 int include_oblique,
+                                                 int include_imbalanced,
+                                                 int64_t buffer_len,
+                                                 int64_t* out_len,
+                                                 char* out_str);
+
+/*!
+ * \brief Extended diverse ensemble catalog adding missing-value local_imputation families when ``na_rate >= 0.01``.
+ */
+FALCATA_C_EXPORT int FLC_EnsembleDiverseFamiliesEx(const char* task,
+                                                   const char* preset,
+                                                   int has_categoricals,
+                                                   int include_oblique,
+                                                   int include_imbalanced,
+                                                   double na_rate,
+                                                   int64_t buffer_len,
+                                                   int64_t* out_len,
+                                                   char* out_str);
+
+/*!
+ * \brief Native C++ catalog of optional piecewise-linear leaf GBDT (``linear_tree=true``) families.
+ */
+FALCATA_C_EXPORT int FLC_EnsembleLinearFamilies(const char* task,
+                                                const char* preset,
+                                                int n_orig_num,
+                                                int64_t n_rows,
+                                                double na_rate,
+                                                int force,
+                                                int64_t buffer_len,
+                                                int64_t* out_len,
+                                                char* out_str);
+
+/*!
+ * \brief Native C++ CV ensemble trainer for general GBDT/RF/DART members (including ``linear_tree=true``
+ *        and ``objective=multiclass`` on both CUDA GPU and CPU) sharing one parent Dataset.
+ */
+FALCATA_C_EXPORT int FLC_EnsembleTrainFoldMembers(
+    DatasetHandle train_data,
+    const char* base_parameters,
+    int num_members,
+    const char* const* member_param_overrides,
+    const int* member_fold_ids,
+    const int* member_max_iterations,
+    const int* member_early_stopping_rounds,
+    const uint8_t* member_feature_masks,
+    int mask_cols,
+    const int* member_oof_groups,
+    int num_oof_groups,
+    const uint8_t* fold_ids,
+    int64_t fold_ids_len,
+    int num_iterations,
+    int early_stopping_rounds,
+    int return_oof,
+    BoosterHandle* out_boosters,
+    int* out_best_iterations,
+    double* out_oof_preds,
+    int64_t oof_capacity,
+    int64_t* out_total_trees,
+    double* out_train_ms);
+
+/*!
+ * \brief Extended native C++ CV ensemble trainer with optional strictly nested per-fold ``CatCTRPool``
+ *        fitting inside each outer CV fold.
+ *
+ * When ``raw_data != NULL`` (with ``num_cat_cols > 0``), each outer fold ``f`` fits its own
+ * ``EmbeddedCatCTRPool`` exclusively on the ``K - 1`` training rows (``fold_ids[i] != f``) using
+ * either Ordered Target Statistics (``ctr_inner_nfold == 0``; running causal prior for multiclass,
+ * fold-training global prior for scalar targets) or deterministic inner ``K``-fold OOF
+ * (``ctr_inner_nfold >= 2``), transforms fold ``f``'s validation rows with that fold's fitted pool,
+ * builds fold-specific binned train/valid Datasets (preserving parent categorical features and
+ * ``linear_tree`` raw storage), and embeds a clone of fold ``f``'s pool onto every returned
+ * fold-``f`` Booster so inference runs natively on raw inputs.
+ *
+ * Note: CTR fitting is strictly isolated from outer validation fold ``f``. When
+ * ``early_stopping_rounds > 0``, outer validation labels still select ``best_iteration``; pass
+ * ``early_stopping_rounds == 0`` for full outer-label invariance. Nested mode rejects ranking/query
+ * Datasets and supports at most 64 CTR targets (``num_class <= 64``).
+ *
+ * \param train_data Parent Dataset carrying labels, optional weights/init_score, and ``num_data``
+ * \param base_parameters Base LightGBM/Falcata parameter string
+ * \param num_members Number of ensemble members to train (> 0)
+ * \param member_param_overrides Array of ``num_members`` per-member parameter override strings (nullable)
+ * \param member_fold_ids Array of ``num_members`` outer fold IDs in ``[0, 255]`` (required >= 0 when nested CatCTR is active)
+ * \param member_max_iterations Optional array of ``num_members`` per-member iteration caps (<= 0 uses ``num_iterations``)
+ * \param member_early_stopping_rounds Optional array of ``num_members`` per-member early stopping rounds (< 0 uses ``early_stopping_rounds``)
+ * \param member_feature_masks Optional row-major uint8 mask of shape ``(num_members, mask_cols)`` (nullable)
+ * \param mask_cols Width of ``member_feature_masks`` (must equal ``raw_ncol`` when nested CatCTR is active, else ``train_data->num_total_features()``)
+ * \param member_oof_groups Optional array of ``num_members`` OOF group indices in ``[0, num_oof_groups)`` (nullable; NULL implies 1 effective OOF group)
+ * \param num_oof_groups Number of OOF groups (>= 1 when ``member_oof_groups != NULL``)
+ * \param fold_ids Array of ``fold_ids_len`` uint8 outer fold IDs (required when nested CatCTR or ``return_oof`` is active)
+ * \param fold_ids_len Length of ``fold_ids`` (must equal ``num_data`` when ``fold_ids != NULL``)
+ * \param num_iterations Default maximum boosting iterations (> 0)
+ * \param early_stopping_rounds Default early stopping rounds (<= 0 disables)
+ * \param return_oof Non-zero to fill ``out_oof_preds`` with out-of-fold raw margins
+ * \param raw_data Optional raw feature matrix of shape ``(raw_nrow, raw_ncol)`` in exact row order of ``train_data`` for nested per-fold CatCTR (NULL disables nested CatCTR)
+ * \param raw_data_type Data type of ``raw_data`` (``C_API_DTYPE_FLOAT32`` or ``C_API_DTYPE_FLOAT64``)
+ * \param raw_nrow Number of rows in ``raw_data`` (must equal ``train_data->num_data()`` when ``raw_data != NULL``)
+ * \param raw_ncol Number of raw columns in ``raw_data`` (> 0 when ``raw_data != NULL``)
+ * \param raw_is_row_major 1 if ``raw_data`` is row-major, 0 if column-major
+ * \param cat_cols Array of ``num_cat_cols`` 0-based categorical column indices in ``[0, raw_ncol)`` (must be non-null and ``num_cat_cols > 0`` when ``raw_data != NULL``)
+ * \param num_cat_cols Number of categorical columns (> 0 when ``raw_data != NULL``; 0 when ``raw_data == NULL``)
+ * \param ctr_max_order Maximum CTR combination order: 0 (auto), 1 (1-way), or 2 (1-way + 2-way)
+ * \param ctr_max_pairs Maximum 2-way categorical pairs (< 0 for auto)
+ * \param ctr_pair_selection_mode 0 for supervised target-variance ranking, 1 for strictly label-independent unsupervised MI/joint-entropy ranking
+ * \param ctr_priors Optional array of positive smoothing priors (nullable for auto/default)
+ * \param ctr_num_priors Number of smoothing priors (< 0 for auto, 0 for default ``{1.0, 10.0}``)
+ * \param ctr_inner_nfold 0 for Ordered Target Statistics, or ``2..255`` for inner K-fold OOF inside each outer fold (requires outer fold training size >= ``ctr_inner_nfold``)
+ * \param ctr_n_perms Number of permutations for OTS when ``ctr_inner_nfold == 0`` (>= 1)
+ * \param ctr_seed Deterministic RNG seed for inner folds / OTS permutations / pair subsampling
+ * \param ctr_use_cuda Non-zero to use GPU segmented prefix scan on CUDA builds (applies when ``ctr_inner_nfold == 0``; inner K-fold OOF always runs on CPU)
+ * \param ctr_gpu_device_id CUDA device ordinal when ``ctr_use_cuda != 0``
+ * \param[out] out_boosters Output array of ``num_members`` newly allocated ``BoosterHandle``s (caller must free each with ``FLC_BoosterFree``)
+ * \param[out] out_best_iterations Optional output array of ``num_members`` best iterations (nullable)
+ * \param[out] out_oof_preds Optional row-major output buffer for OOF predictions with shape ``[row][group][class]`` (nullable)
+ * \param oof_capacity Capacity of ``out_oof_preds`` in elements (must be >= ``num_data * eff_oof_groups * num_class`` when ``return_oof != 0`` and ``out_oof_preds != NULL``)
+ * \param[out] out_total_trees Optional total trees trained across all members (nullable)
+ * \param[out] out_train_ms Optional wall-clock elapsed time in milliseconds, including nested fold preprocessing (nullable)
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_EnsembleTrainFoldMembersEx(
+    DatasetHandle train_data,
+    const char* base_parameters,
+    int num_members,
+    const char* const* member_param_overrides,
+    const int* member_fold_ids,
+    const int* member_max_iterations,
+    const int* member_early_stopping_rounds,
+    const uint8_t* member_feature_masks,
+    int mask_cols,
+    const int* member_oof_groups,
+    int num_oof_groups,
+    const uint8_t* fold_ids,
+    int64_t fold_ids_len,
+    int num_iterations,
+    int early_stopping_rounds,
+    int return_oof,
+    const void* raw_data,
+    int raw_data_type,
+    int64_t raw_nrow,
+    int32_t raw_ncol,
+    int raw_is_row_major,
+    const int32_t* cat_cols,
+    int32_t num_cat_cols,
+    int ctr_max_order,
+    int ctr_max_pairs,
+    int ctr_pair_selection_mode,
+    const double* ctr_priors,
+    int ctr_num_priors,
+    int ctr_inner_nfold,
+    int ctr_n_perms,
+    uint64_t ctr_seed,
+    int ctr_use_cuda,
+    int ctr_gpu_device_id,
+    BoosterHandle* out_boosters,
+    int* out_best_iterations,
+    double* out_oof_preds,
+    int64_t oof_capacity,
+    int64_t* out_total_trees,
+    double* out_train_ms);
+
+/*!
+ * \brief Extended ``FLC_EnsembleTrainFoldMembersEx`` adding an optional native wall-clock time limit.
+ *
+ * Fairly slices remaining time across sequential members so earlier folds never starve later folds;
+ * unstarted zero-tree CV members report NaN OOF entries.
+ *
+ * \param train_data Parent Dataset carrying labels, optional weights/init_score, and ``num_data``
+ * \param base_parameters Base LightGBM/Falcata parameter string
+ * \param num_members Number of ensemble members to train (> 0)
+ * \param member_param_overrides Array of ``num_members`` per-member parameter override strings (nullable)
+ * \param member_fold_ids Array of ``num_members`` outer fold IDs in ``[0, 255]``
+ * \param member_max_iterations Optional array of ``num_members`` per-member iteration caps (<= 0 uses ``num_iterations``)
+ * \param member_early_stopping_rounds Optional array of ``num_members`` per-member early stopping rounds (< 0 inherits)
+ * \param member_feature_masks Optional row-major uint8 mask of shape ``(num_members, mask_cols)`` (nullable)
+ * \param mask_cols Width of ``member_feature_masks``
+ * \param member_oof_groups Optional array of ``num_members`` OOF group indices in ``[0, num_oof_groups)`` (nullable)
+ * \param num_oof_groups Number of OOF groups (>= 1 when ``member_oof_groups != NULL``)
+ * \param fold_ids Array of ``fold_ids_len`` uint8 outer fold IDs
+ * \param fold_ids_len Length of ``fold_ids`` (must equal ``num_data`` when ``fold_ids != NULL``)
+ * \param num_iterations Default maximum boosting iterations (> 0)
+ * \param early_stopping_rounds Default early stopping rounds (<= 0 disables)
+ * \param return_oof Non-zero to fill ``out_oof_preds`` with out-of-fold raw margins
+ * \param raw_data Optional raw feature matrix for nested per-fold CatCTR (NULL disables nested CatCTR)
+ * \param raw_data_type Data type of ``raw_data`` (``C_API_DTYPE_FLOAT32`` or ``C_API_DTYPE_FLOAT64``)
+ * \param raw_nrow Number of rows in ``raw_data``
+ * \param raw_ncol Number of raw columns in ``raw_data``
+ * \param raw_is_row_major 1 if ``raw_data`` is row-major, 0 if column-major
+ * \param cat_cols Array of ``num_cat_cols`` 0-based categorical column indices
+ * \param num_cat_cols Number of categorical columns
+ * \param ctr_max_order Maximum CTR combination order: 0 (auto), 1 (1-way), or 2 (1-way + 2-way)
+ * \param ctr_max_pairs Maximum 2-way categorical pairs (< 0 for auto)
+ * \param ctr_pair_selection_mode 0 for supervised target-variance ranking, 1 for unsupervised MI/joint-entropy
+ * \param ctr_priors Optional array of positive smoothing priors (nullable for auto/default)
+ * \param ctr_num_priors Number of smoothing priors (< 0 for auto, 0 for default ``{1.0, 10.0}``)
+ * \param ctr_inner_nfold 0 for Ordered Target Statistics, or ``2..255`` for inner K-fold OOF
+ * \param ctr_n_perms Number of permutations for OTS when ``ctr_inner_nfold == 0`` (>= 1)
+ * \param ctr_seed Deterministic RNG seed for inner folds / OTS permutations / pair subsampling
+ * \param ctr_use_cuda Non-zero to use GPU segmented prefix scan on CUDA builds
+ * \param ctr_gpu_device_id CUDA device ordinal when ``ctr_use_cuda != 0``
+ * \param time_limit_sec Wall-clock budget in seconds (``0`` = unlimited; must be finite and ``>= 0``).
+ * \param[out] out_boosters Output array of ``num_members`` newly allocated ``BoosterHandle``s (caller frees with ``FLC_BoosterFree``)
+ * \param[out] out_best_iterations Optional output array of ``num_members`` best iterations (nullable)
+ * \param[out] out_oof_preds Optional row-major output buffer for OOF predictions with shape ``[row][group][class]`` (nullable)
+ * \param oof_capacity Capacity of ``out_oof_preds`` in elements
+ * \param[out] out_total_trees Optional total trees trained across all members (nullable)
+ * \param[out] out_train_ms Optional wall-clock elapsed time in milliseconds (nullable)
+ * \param[out] out_time_limit_reached Optional int receiving ``1`` if the deadline stopped training early, else ``0``.
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_EnsembleTrainFoldMembersEx2(
+    DatasetHandle train_data,
+    const char* base_parameters,
+    int num_members,
+    const char* const* member_param_overrides,
+    const int* member_fold_ids,
+    const int* member_max_iterations,
+    const int* member_early_stopping_rounds,
+    const uint8_t* member_feature_masks,
+    int mask_cols,
+    const int* member_oof_groups,
+    int num_oof_groups,
+    const uint8_t* fold_ids,
+    int64_t fold_ids_len,
+    int num_iterations,
+    int early_stopping_rounds,
+    int return_oof,
+    const void* raw_data,
+    int raw_data_type,
+    int64_t raw_nrow,
+    int32_t raw_ncol,
+    int raw_is_row_major,
+    const int32_t* cat_cols,
+    int32_t num_cat_cols,
+    int ctr_max_order,
+    int ctr_max_pairs,
+    int ctr_pair_selection_mode,
+    const double* ctr_priors,
+    int ctr_num_priors,
+    int ctr_inner_nfold,
+    int ctr_n_perms,
+    uint64_t ctr_seed,
+    int ctr_use_cuda,
+    int ctr_gpu_device_id,
+    double time_limit_sec,
+    BoosterHandle* out_boosters,
+    int* out_best_iterations,
+    double* out_oof_preds,
+    int64_t oof_capacity,
+    int64_t* out_total_trees,
+    double* out_train_ms,
+    int* out_time_limit_reached);
+
+/*!
+ * \brief Return the diverse ensemble family catalog as JSON with native small-N adaptive scaling.
+ *
+ * When ``n_rows > 0`` and training fold size ``round(n_rows * (nfold - 1) / nfold) < 5000``,
+ * scales ``min_data_in_leaf``, sets ``min_sum_hessian_in_leaf=1e-4``, bumps default GBDT boost rounds
+ * and early stopping patience, and appends ``gbdt_small_n_fine``.
+ */
+FALCATA_C_EXPORT int FLC_EnsembleDiverseFamiliesAdaptive(const char* task,
+                                                         const char* preset,
+                                                         int has_categoricals,
+                                                         int include_oblique,
+                                                         int include_imbalanced,
+                                                         double na_rate,
+                                                         int64_t n_rows,
+                                                         int nfold,
+                                                         int64_t min_class_count,
+                                                         int default_num_boost_round,
+                                                         int default_early_stopping_rounds,
+                                                         int64_t buffer_len,
+                                                         int64_t* out_len,
+                                                         char* out_str);
+
+/*!
+ * \brief Extended ``FLC_EnsembleDiverseFamiliesAdaptive`` adding selector-aware gating of top-tail ASL families.
+ *
+ * When ``include_imbalanced != 0``, top-tail Asymmetric Loss (ASL) families are included only when
+ * ``selector`` exactly matches a PR-AUC selector (``"pr_auc_blend"``, ``"caruana_pr_auc"``,
+ * ``"caruana_pr_auc_calibrated"``) or is NULL/empty; all other non-empty selector strings (e.g.,
+ * ``"auc_blend"``, ``"roc_auc_optimal"``, ``"nn_logistic"``) omit ASL families to preserve
+ * full-curve ROC-AUC and probability calibration.
+ *
+ * \param task Task name (``"binary"``, ``"regression"``, or ``"multiclass"``).
+ * \param preset Preset name (``"fast"``, ``"standard"``, ``"automl"``, ``"max"``, or ``"tabarena"``).
+ * \param has_categoricals Non-zero to include categorical-specialized families.
+ * \param include_oblique Non-zero to include oblique projection families.
+ * \param include_imbalanced Non-zero to append imbalance-aware families (binary only).
+ * \param na_rate Observed missing-value rate in ``[0, 1]``.
+ * \param n_rows Training row count for small-N adaptive scaling (``0`` disables scaling).
+ * \param nfold Number of cross-validation folds.
+ * \param min_class_count Smallest class count for leaf-size capping (``0`` if regression/unused).
+ * \param default_num_boost_round Ensemble default boosting rounds.
+ * \param default_early_stopping_rounds Ensemble default early stopping patience.
+ * \param selector Optional selector name controlling ASL family gating (NULL or empty keeps ASL enabled).
+ * \param buffer_len Capacity in bytes of ``out_str`` (pass ``0`` to query required size via ``out_len``).
+ * \param[out] out_len Required byte length including trailing NUL terminator.
+ * \param[out] out_str Optional caller-allocated buffer receiving the JSON catalog.
+ * \return 0 when succeed, -1 when failure happens.
+ */
+FALCATA_C_EXPORT int FLC_EnsembleDiverseFamiliesAdaptiveEx(const char* task,
+                                                           const char* preset,
+                                                           int has_categoricals,
+                                                           int include_oblique,
+                                                           int include_imbalanced,
+                                                           double na_rate,
+                                                           int64_t n_rows,
+                                                           int nfold,
+                                                           int64_t min_class_count,
+                                                           int default_num_boost_round,
+                                                           int default_early_stopping_rounds,
+                                                           const char* selector,
+                                                           int64_t buffer_len,
+                                                           int64_t* out_len,
+                                                           char* out_str);
+
+/*!
+ * \brief Compute the adaptive histogram bin budget (``max_bin``) for a diverse ensemble dataset.
+ *
+ * On CPU (``is_cuda == 0``), returns 1023 for compact tables (``1 <= n_features <= 24`` and
+ * ``1000 <= n_rows <= 200000``), 511 for medium-width tables (``1 <= n_features <= 96`` and
+ * ``2000 <= n_rows <= 200000``), and 255 otherwise. On CUDA (``is_cuda != 0``), returns 1023
+ * for compact tables (``1 <= n_features <= 24`` and ``1000 <= n_rows <= 10000``), 511 for
+ * medium tables (``1 <= n_features <= 96`` and ``2000 <= n_rows <= 60000``), and 255 otherwise.
+ */
+FALCATA_C_EXPORT int FLC_EnsembleAutoMaxBin(int64_t n_rows, int n_features, int is_cuda, int* out_max_bin);
+
+/*!
+ * \brief Resolve ``nfold="auto"`` for a diverse ensemble given preset, row count, and rarest class count.
+ *
+ * Requires ``n_rows >= 2`` and ``0 <= min_class_count <= n_rows`` (use ``0`` for regression).
+ * Uses 8-fold CV for ``standard``/``automl``/``max``/``tabarena`` presets when ``40 <= n_rows <= 250000``
+ * and ``min_class_count == 0 || min_class_count >= 250`` (requiring at least ~31 minority samples per
+ * validation fold on classification tasks), and for ``fast`` regression (``min_class_count == 0``) when
+ * ``40 <= n_rows <= 3000``; otherwise uses 5-fold CV, clamped to ``min(target, n_rows)`` and
+ * ``max(2, min(target, min_class_count))`` when ``min_class_count > 0``.
+ */
+FALCATA_C_EXPORT int FLC_EnsembleAutoNFold(const char* preset,
+                                           int64_t n_rows,
+                                           int64_t min_class_count,
+                                           int* out_nfold);
+
+/*!
+ * \brief Resolve ``n_repeats="auto"`` for small-N repeated CV bagging.
+ *
+ * Returns ``3`` for ``standard``/``automl`` presets when ``n_rows <= 1000``, ``2`` when
+ * ``1000 < n_rows <= 3000``, ``2`` for ``max``/``tabarena`` presets when ``n_rows <= 2000``,
+ * and ``1`` otherwise (or when ``preset == "fast"`` or ``n_rows < 2 * nfold``).
+ *
+ * \param preset Ensemble preset name (``"fast"``, ``"standard"``, ``"automl"``, ``"max"``, or ``"tabarena"``).
+ * \param n_rows Number of training rows (must be ``>= 2``).
+ * \param nfold Number of cross-validation folds (must be ``>= 2``).
+ * \param[out] out_n_repeats Resolved number of CV repeats.
+ * \return 0 when succeed, -1 when failure happens.
+ */
+FALCATA_C_EXPORT int FLC_EnsembleAutoNRepeats(const char* preset,
+                                              int64_t n_rows,
+                                              int nfold,
+                                              int* out_n_repeats);
+
+/*!
+ * \brief Build ``n_repeats`` deterministic cross-validation fold-ID arrays in one native C++ call.
+ *
+ * Repeat ``r`` in ``[0, n_repeats)`` uses seed ``seed + r * 7919`` and writes ``num_data`` fold IDs
+ * in ``[0, nfold)`` to row ``r`` of the contiguous ``(n_repeats, num_data)`` output buffer. Repeat 0
+ * is bit-identical to ``FLC_BuildFoldIds(..., shuffle=1, seed=seed)``.
+ *
+ * \param num_data Number of rows (must be ``>= nfold``).
+ * \param nfold Number of folds (must be ``>= 2``).
+ * \param n_repeats Number of repeats (must be in ``[1, 100]``).
+ * \param mode Split mode: ``0`` = KFold, ``1`` = StratifiedKFold (requires ``labels``), ``2`` = GroupKFold (requires ``groups``).
+ * \param seed Base RNG seed.
+ * \param labels Optional length-``num_data`` class labels for ``mode == 1`` (nullable otherwise).
+ * \param groups Optional length-``num_data`` group IDs for ``mode == 2`` (nullable otherwise).
+ * \param[out] out_fold_ids Caller-allocated int32 buffer of length ``n_repeats * num_data``.
+ * \return 0 when succeed, -1 when failure happens.
+ */
+FALCATA_C_EXPORT int FLC_EnsembleRepeatedFoldIds(int64_t num_data,
+                                                 int32_t nfold,
+                                                 int32_t n_repeats,
+                                                 int mode,
+                                                 uint64_t seed,
+                                                 const double* labels,
+                                                 const int64_t* groups,
+                                                 int32_t* out_fold_ids);
+
+/*!
+ * \brief Compute a native binary feature keep mask over a constructed Dataset, pruning constant/trivial
+ *        features and features whose missing rate is ``>= max_missing_rate``.
+ *
+ * Handles both ``MissingType::NaN`` (counting the NaN bin for numerical features and bin 0—missing or
+ * rare unbinned categories—for categorical features) and ``MissingType::Zero`` (counting the default
+ * zero bin when ``zero_as_missing=true``), and inspects actual bin values so constant columns inside
+ * Dataset subsets sharing a parent bin mapper are also detected.
+ *
+ * \param handle Constructed Dataset handle.
+ * \param max_missing_rate Maximum tolerated missing rate in ``(0, 1]`` (features at or above are pruned).
+ * \param min_keep_features Minimum number of features guaranteed to remain kept (``>= 0``, clamped to ``limit``).
+ * \param feature_limit Optional prefix length of raw features to inspect (``0`` inspects all features; features at indices ``>= feature_limit`` are always kept).
+ * \param[out] out_mask Caller-allocated uint8 array of length ``num_total_features`` (1 = keep, 0 = prune).
+ * \param[out] out_num_pruned Optional output count of active (non-prefiltered) features newly pruned in ``[0, limit)`` (nullable).
+ * \param[out] out_pruned_ratio Optional output fraction of active features in ``[0, limit)`` newly pruned (nullable).
+ * \return 0 when succeed, -1 when failure happens.
+ */
+FALCATA_C_EXPORT int FLC_EnsembleSparseFeatureMask(DatasetHandle handle,
+                                                   double max_missing_rate,
+                                                   int min_keep_features,
+                                                   int feature_limit,
+                                                   uint8_t* out_mask,
+                                                   int* out_num_pruned,
+                                                   double* out_pruned_ratio);
+
+/*!
+ * \brief Extended native sparse + 2-fold OOF 1-feature histogram-gain feature mask over a constructed Dataset.
+ *
+ * Prunes constant/trivial columns, columns with missing rate ``>= max_missing_rate``, and (when ``labels`` is
+ * non-null, ``num_data >= 100``, and ``gain_missing_threshold < max_missing_rate``) sparse columns with missing rate
+ * in ``[gain_missing_threshold, max_missing_rate)`` whose 2-fold out-of-sample 1-feature histogram gain is
+ * ``<= min_oof_gain``.
+ *
+ * \param handle Constructed Dataset handle.
+ * \param max_missing_rate Maximum tolerated missing rate in ``(0, 1]`` (features at or above are pruned).
+ * \param gain_missing_threshold Minimum missing rate in ``[0, 1]`` at which 2-fold OOF gain screening applies.
+ * \param min_oof_gain Minimum normalized OOF variance/Brier reduction required to retain a sparse column (``>= 0``).
+ * \param labels Optional float32 label array of length ``num_data`` (nullable to disable gain screening).
+ * \param num_classes Number of classes (1 for binary/regression, ``2..64`` for multiclass).
+ * \param min_keep_features Minimum number of features guaranteed to remain kept (``>= 0``, clamped to ``limit``).
+ * \param feature_limit Optional prefix length of raw features to inspect (``0`` inspects all features).
+ * \param[out] out_mask Caller-allocated uint8 array of length ``num_total_features`` (1 = keep, 0 = prune).
+ * \param[out] out_num_pruned Optional output count of active features newly pruned (nullable).
+ * \param[out] out_pruned_ratio Optional output fraction of active features newly pruned (nullable).
+ * \return 0 when succeed, -1 when failure happens.
+ */
+FALCATA_C_EXPORT int FLC_EnsembleSparseFeatureMaskEx(DatasetHandle handle,
+                                                     double max_missing_rate,
+                                                     double gain_missing_threshold,
+                                                     double min_oof_gain,
+                                                     const float* labels,
+                                                     int num_classes,
+                                                     int min_keep_features,
+                                                     int feature_limit,
+                                                     uint8_t* out_mask,
+                                                     int* out_num_pruned,
+                                                     double* out_pruned_ratio);
+
+/*!
+ * \brief Return native C++ JSON catalog of family-masked sparse-pruned GBDT families.
+ *
+ * \param task Ensemble task (``"binary"``, ``"regression"``, or ``"multiclass"``).
+ * \param preset Ensemble preset (``"fast"``, ``"standard"``, ``"automl"``, ``"max"``, or ``"tabarena"``).
+ * \param include_imbalanced Non-zero to also include ``gbdt_imb_sparse_reg`` and (for standard+)
+ *                           ``oblivious_sparse_pruned`` (requires ``task == "binary"``).
+ * \param n_rows Training row count for optional small-N leaf scaling (``0`` disables scaling).
+ * \param nfold Cross-validation fold count used for small-N scaling.
+ * \param min_class_count Rarest class count for small-N leaf cap (``0`` for regression).
+ * \param default_num_boost_round Ensemble default boosting rounds (must be ``> 0``).
+ * \param default_early_stopping_rounds Ensemble default early-stopping patience.
+ * \param buffer_len Output buffer capacity in bytes (0 to query required length).
+ * \param[out] out_len Required byte length including trailing NUL terminator.
+ * \param[out] out_str Output UTF-8 JSON buffer (nullable when querying length).
+ * \return 0 when succeed, -1 when failure happens.
+ */
+FALCATA_C_EXPORT int FLC_EnsembleSparsePrunedFamilies(const char* task,
+                                                      const char* preset,
+                                                      int include_imbalanced,
+                                                      int64_t n_rows,
+                                                      int nfold,
+                                                      int64_t min_class_count,
+                                                      int default_num_boost_round,
+                                                      int default_early_stopping_rounds,
+                                                      int64_t buffer_len,
+                                                      int64_t* out_len,
+                                                      char* out_str);
+
+/*!
+ * \brief Return native C++ JSON catalog of interaction-masked (raw + CTR + group-by) GBDT families.
+ *
+ * Allows ``DiverseEnsemble`` to train clean raw-feature regularized families on the exact same
+ * shared ``Dataset`` whenever ``FeaturePool`` generates synthetic pairwise interactions, letting
+ * the OOF selector prune synthetic interactions cleanly when they overfit small or noisy tables.
+ * Callers enforcing ``"mask_interactions":true`` should zero feature-mask positions
+ * ``[n_after_ctr, n_after_ctr + num_interactions)`` while keeping raw, CatCTR, group-by,
+ * frequency, row-stats, and SVD columns enabled.
+ *
+ * \param task Task name (``"binary"``, ``"regression"``, or ``"multiclass"``).
+ * \param preset Preset name (``"fast"``, ``"standard"``, ``"automl"``, ``"max"``, or ``"tabarena"``).
+ * \param n_rows Training row count (0 disables small-N scaling).
+ * \param nfold Cross-validation fold count.
+ * \param min_class_count Minority class sample count (0 for regression).
+ * \param default_num_boost_round Default boosting round budget.
+ * \param default_early_stopping_rounds Default early-stopping patience.
+ * \param buffer_len Output buffer capacity in bytes (0 to query required length).
+ * \param[out] out_len Required byte length including trailing NUL terminator.
+ * \param[out] out_str Output UTF-8 JSON buffer (nullable when querying length).
+ * \return 0 when succeed, -1 when failure happens.
+ */
+FALCATA_C_EXPORT int FLC_EnsembleNoInteractionFamilies(const char* task,
+                                                       const char* preset,
+                                                       int64_t n_rows,
+                                                       int nfold,
+                                                       int64_t min_class_count,
+                                                       int default_num_boost_round,
+                                                       int default_early_stopping_rounds,
+                                                       int64_t buffer_len,
+                                                       int64_t* out_len,
+                                                       char* out_str);
+
+/*!
+ * \brief Return native C++ JSON catalog of in-tree GPU/CPU supervised MHLD sparse oblique GBDT families.
+ *
+ * Auto-enables on numeric-only datasets (``has_categoricals == 0`` and ``2 <= n_orig_num <= 64``) for
+ * ``standard`` (``100 <= n_rows <= 15000``) and ``automl``/``max``/``tabarena`` (``100 <= n_rows <= 30000``)
+ * with ``num_class <= 16``, or whenever ``force != 0`` (provided ``has_categoricals == 0`` and
+ * ``n_orig_num >= 2``). Families use ``split_axis="sparse_oblique"`` with ``sparse_oblique_split_mode="adaptive"``
+ * and merge directly with axis-aligned trees into one native ``Booster`` (note: sparse-oblique trees
+ * support CUDA and CPU training, while inference routes to CPU automatically via ``device=None``).
+ * Pass ``nfold < 2`` (e.g. ``0``) to disable small-N leaf scaling while retaining row-count eligibility.
+ *
+ * \param task Task name (``"binary"``, ``"regression"``, or ``"multiclass"``).
+ * \param preset Preset name (``"fast"``, ``"standard"``, ``"automl"``, ``"max"``, or ``"tabarena"``).
+ * \param has_categoricals Non-zero if any categorical column remains (returns ``"[]"`` when non-zero).
+ * \param n_orig_num Number of original numeric features (including promoted binary indicators).
+ * \param n_rows Training row count (0 disables small-N scaling).
+ * \param num_class Number of target classes (1 for binary/regression).
+ * \param nfold Cross-validation fold count.
+ * \param min_class_count Minority class sample count (0 for regression).
+ * \param default_num_boost_round Default boosting round budget.
+ * \param default_early_stopping_rounds Default early-stopping patience.
+ * \param force Non-zero to bypass preset/size auto-gating (still requires numeric-only ``n_orig_num >= 2``).
+ * \param buffer_len Output buffer capacity in bytes (0 to query required length).
+ * \param[out] out_len Required byte length including trailing NUL terminator.
+ * \param[out] out_str Output UTF-8 JSON buffer (nullable when querying length).
+ * \return 0 when succeed, -1 when failure happens.
+ */
+FALCATA_C_EXPORT int FLC_EnsembleSparseObliqueFamilies(const char* task,
+                                                       const char* preset,
+                                                       int has_categoricals,
+                                                       int n_orig_num,
+                                                       int64_t n_rows,
+                                                       int num_class,
+                                                       int nfold,
+                                                       int64_t min_class_count,
+                                                       int default_num_boost_round,
+                                                       int default_early_stopping_rounds,
+                                                       int force,
+                                                       int64_t buffer_len,
+                                                       int64_t* out_len,
+                                                       char* out_str);
+
+/*!
+ * \brief Query the native C++ JSON catalog of TabM-mini neural tabular zoo configurations.
+ *
+ * Always emits the baseline ``tabm_neural`` config using the caller's ``default_k_members``,
+ * ``default_hidden_dim``, and ``default_max_epochs``. On ``preset="max"`` / ``"tabarena"``
+ * when those defaults are not overridden, expands to a budget-aware multi-config zoo:
+ * adds ``tabm_regularized`` on CUDA or on CPU when ``n_rows <= 2000``, and adds
+ * ``tabm_wide`` on CUDA for smooth regression (``n_rows <= 50000``, ``n_num + n_cat <= 250``)
+ * and compact classification (``n_rows <= 25000``, ``n_num + n_cat <= 120``).
+ *
+ * \param task ``"binary"``, ``"regression"``, or ``"multiclass"``.
+ * \param preset ``"fast"``, ``"standard"``, ``"automl"``, ``"max"``, or ``"tabarena"``.
+ * \param n_rows Number of training rows (>= 0).
+ * \param n_num Number of numeric input columns (>= 0).
+ * \param n_cat Number of categorical input columns (>= 0).
+ * \param is_cuda Non-zero when training on CUDA.
+ * \param default_k_members Default BatchEnsemble member count in [1, 16].
+ * \param default_hidden_dim Default hidden width (0 = auto, or [16, 512]).
+ * \param default_max_epochs Default max epochs in [1, 1000].
+ * \param buffer_len Output buffer capacity in bytes (0 to query required length).
+ * \param[out] out_len Required byte length including trailing NUL terminator.
+ * \param[out] out_str Output UTF-8 JSON buffer (nullable when querying length).
+ * \return 0 when succeed, -1 when failure happens.
+ */
+FALCATA_C_EXPORT int FLC_EnsembleNeuralConfigs(const char* task,
+                                               const char* preset,
+                                               int64_t n_rows,
+                                               int n_num,
+                                               int n_cat,
+                                               int is_cuda,
+                                               int default_k_members,
+                                               int default_hidden_dim,
+                                               int default_max_epochs,
+                                               int64_t buffer_len,
+                                               int64_t* out_len,
+                                               char* out_str);
+
+/*!
+ * \brief Profile a continuous regression target for skewness, scale, and non-negativity.
+ *
+ * Computes exact sample minimum, third-moment skewness, robust scale-adaptive Huber threshold
+ * (``max(1e-6, 1.345 * MAD(y) / 0.6745)`` falling back to ``max(1e-6, 1.35 * std(y))`` when
+ * MAD is zero, or ``1.0`` for empty/constant targets), and recommendations for ``log1p``
+ * target-transformed families (``y_min >= 0 && y_max > y_min && skew > 1.0 && n_rows >= 30``)
+ * and Huber-loss families (``|skew| > 1.5 && y_max > y_min && n_rows >= 30``).
+ */
+FALCATA_C_EXPORT int FLC_RegressionTargetProfile(const float* y,
+                                                 int64_t n_rows,
+                                                 double* out_y_min,
+                                                 double* out_skewness,
+                                                 double* out_huber_alpha,
+                                                 int* out_recommend_log1p,
+                                                 int* out_recommend_huber);
+
+/*!
+ * \brief Return native C++ JSON catalog of skewed-target regression families (Huber and/or ``log1p`` GBDT).
+ */
+FALCATA_C_EXPORT int FLC_EnsembleSkewedRegressionFamilies(const char* preset,
+                                                          int recommend_huber,
+                                                          int recommend_log1p,
+                                                          int include_oblique,
+                                                          double huber_alpha,
+                                                          int default_num_boost_round,
+                                                          int default_early_stopping_rounds,
+                                                          int64_t buffer_len,
+                                                          int64_t* out_len,
+                                                          char* out_str);
+
+/*!
+ * \brief Compute CV-clean Duan's smearing inversion for a ``log1p``-trained regression family.
+ *
+ * Given ``y_log[i] = log1p(y[i])`` and out-of-fold log-scale predictions ``z_log_oof[i]``,
+ * computes leak-free leave-one-fold-out smearing factors and exponent clamp bounds strictly
+ * from complementary folds (``j: fold_ids[j] != fold_ids[i]``), writing
+ * ``out_oof_inverted[i] = exp(clamp(z_log_oof[i], z_lo_f, z_hi_f)) * s_f - 1.0``,
+ * alongside the global test-time smearing factor and safe test-time clamp bounds.
+ * Requires ``2 <= nfold <= min(256, n_rows)`` and every fold ``0..nfold-1`` populated.
+ */
+FALCATA_C_EXPORT int FLC_ComputeDuanSmearing(const double* y_log,
+                                             const double* z_log_oof,
+                                             const uint8_t* fold_ids,
+                                             int64_t n_rows,
+                                             int nfold,
+                                             double* out_global_smearing,
+                                             double* out_oof_inverted,
+                                             double* out_z_min_clamp,
+                                             double* out_z_max_clamp);
+
+/*!
+ * \brief Compose ``num_arrays`` uint8 row-multiplicity vectors via saturating multiplication.
+ *
+ * Computes ``out[i] = min(255, prod_k arrays[k][i])`` in a single OpenMP pass.
+ *
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_ComposeRowMult(int num_arrays,
+                                        const uint8_t* const* arrays,
+                                        int64_t num_data,
+                                        uint8_t* out,
+                                        int num_threads);
+
+/*!
+ * \brief Recalibrate binary predictions trained under a resampled prior back to ``true_prior``.
+ *
+ * Implements Elkan (2001): ``delta = log(odds(true_prior) / odds(train_prior))``.
+ * When ``is_raw_score != 0``, writes ``preds[i] + delta``; otherwise clips probabilities to
+ * ``[1e-15, 1 - 1e-15]``, shifts log-odds by ``delta``, and applies a numerically stable sigmoid.
+ *
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_RecalibratePrior(const double* preds,
+                                          int64_t n,
+                                          double true_prior,
+                                          double train_prior,
+                                          int is_raw_score,
+                                          double* out,
+                                          int num_threads);
+
+/*!
  * \brief Whether the native CUDA predictor can run here.
  * \param[out] out 1 for a CUDA build on a machine with the NVIDIA driver and at least one CUDA device, else 0
  * \return 0 when succeed, -1 when failure happens
@@ -1954,6 +4006,88 @@ FALCATA_C_EXPORT int FLC_BoosterPredictForMatMetal(BoosterHandle handle,
                                                    double* out_result);
 
 /*!
+ * \brief Choose CPU vs CUDA predictor for a host dense matrix using Falcata's canonical cost model.
+ *
+ * Implements the 3-stage lazy rule without touching CUDA when CPU wins:
+ * - Stage 0: checks fixed buffer cap from shape + output width alone.
+ * - Stage 1: computes mean splits/row on host and evaluates best-case GPU time.
+ * - Stage 2: only if GPU could win, checks driver/device availability, free memory, and packed state.
+ *
+ * \param handle Handle of booster
+ * \param nrow Number of rows (>= 0)
+ * \param ncol Number of columns (>= 0)
+ * \param in_itemsize Input element size in bytes (4 for float32, 8 for float64)
+ * \param predict_type Prediction type (C_API_PREDICT_NORMAL, _RAW_SCORE, _LEAF_INDEX, _CONTRIB)
+ * \param start_iteration Start iteration
+ * \param num_iteration Number of iterations (<= 0 means all)
+ * \param parameter Optional prediction parameters (reads ``gpu_device_id`` and ``num_threads``)
+ * \param num_threads Explicit CPU thread count (<= 0 uses ``parameter`` or OpenMP's ``omp_get_max_threads()`` capped by ``FLC_SetMaxThreads``)
+ * \param gpu_loaded_override -1 to use process tracker, 0 to assume cold GPU kernels, 1 to assume warm
+ * \param cost_overrides Optional array of 10 doubles overriding cost constants (NULL uses canonical defaults):
+ *                       ``[cpu_s_per_split, cpu_s_per_value, gpu_load_s, gpu_pack_s_per_tree, gpu_call_s,
+ *                       gpu_copy_bytes_per_s, gpu_splits_per_s, margin, max_buffer_bytes, max_free_fraction]``
+ * \param[out] out_use_cuda Receives 1 if CUDA predictor is chosen, else 0
+ * \param[out] out_diagnostics Optional array of 6 doubles receiving
+ *                             ``[cpu_s, cuda_s, buffer_bytes, free_device_bytes, fits (0/1), probe_stage (0/1/2)]``
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_BoosterChoosePredictDevice(BoosterHandle handle,
+                                                    int64_t nrow,
+                                                    int32_t ncol,
+                                                    int in_itemsize,
+                                                    int predict_type,
+                                                    int start_iteration,
+                                                    int num_iteration,
+                                                    const char* parameter,
+                                                    int num_threads,
+                                                    int gpu_loaded_override,
+                                                    const double* cost_overrides,
+                                                    int* out_use_cuda,
+                                                    double* out_diagnostics);
+
+/*!
+ * \brief Predict a dense host matrix with native C-ABI device routing (auto, CPU, or CUDA) in one call.
+ *
+ * \param handle Handle of booster
+ * \param data Pointer to dense 2-D float32 or float64 host matrix
+ * \param data_type C_API_DTYPE_FLOAT32 or C_API_DTYPE_FLOAT64
+ * \param nrow Number of rows (>= 0)
+ * \param ncol Number of columns (>= 0)
+ * \param is_row_major 1 for C-contiguous, 0 for Fortran-contiguous
+ * \param predict_type C_API_PREDICT_NORMAL, _RAW_SCORE, _LEAF_INDEX, or _CONTRIB
+ * \param start_iteration Start iteration
+ * \param num_iteration Number of iterations (<= 0 means all)
+ * \param parameter Optional prediction parameter string
+ * \param device_mode 0 = auto (cost-model routed; CUDA only for non-contrib when faster and fits),
+ *                    1 = force CPU, 2 = force CUDA
+ * \param deterministic Non-zero for bit-exact CPU parity on CUDA
+ * \param cost_overrides Optional 10-double cost override array (NULL uses canonical defaults)
+ * \param[out] out_used_cuda Optional output receiving 1 if CUDA executed, else 0
+ * \param[out] out_diagnostics Optional 6-double diagnostic array populated when ``device_mode == 0``
+ *                             (filled with ``[NaN, NaN, NaN, NaN, NaN, -1]`` when ``device_mode != 0``)
+ * \param[out] out_len Required non-null output receiving number of output elements written
+ * \param[out] out_result Pre-allocated output buffer of ``double`` (required non-null when ``nrow > 0``)
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_BoosterPredictForMatAuto(BoosterHandle handle,
+                                                  const void* data,
+                                                  int data_type,
+                                                  int64_t nrow,
+                                                  int32_t ncol,
+                                                  int is_row_major,
+                                                  int predict_type,
+                                                  int start_iteration,
+                                                  int num_iteration,
+                                                  const char* parameter,
+                                                  int device_mode,
+                                                  int deterministic,
+                                                  const double* cost_overrides,
+                                                  int* out_used_cuda,
+                                                  double* out_diagnostics,
+                                                  int64_t* out_len,
+                                                  double* out_result);
+
+/*!
  * \brief Make prediction for a new dataset.
  * \note
  * You should pre-allocate memory for ``out_result``:
@@ -1990,6 +4124,198 @@ FALCATA_C_EXPORT int FLC_BoosterPredictForMat(BoosterHandle handle,
                                                 const char* parameter,
                                                 int64_t* out_len,
                                                 double* out_result);
+
+/*!
+ * \brief Single-pass virtual ensemble prediction for a dense matrix (CPU or CUDA).
+ *
+ * Evaluates ``virtual_ensembles_count`` truncated prefix models (each summing trees
+ * ``0 .. e_m - 1``) at evenly spaced endpoints ``e_0 < e_1 < ... < e_{K-1} == end_iter``
+ * while walking every tree in the forest once. When ``start_iteration <= 0``, the first
+ * endpoint defaults to ``max(1, end_iter / 2)`` (skipping early burn-in); when
+ * ``start_iteration > 0``, it specifies the first endpoint (clamped down if fewer than
+ * ``virtual_ensembles_count`` distinct iterations remain). Unlike ``FLC_BoosterPredictForMat``,
+ * ``num_iteration > 0`` specifies the absolute final endpoint ``end_iter`` (``<= 0`` uses all
+ * iterations in the model).
+ *
+ * Call ``FLC_BoosterVirtualEnsembleOutputWidth`` first to determine ``out_width`` and
+ * pre-allocate ``out_result`` with at least ``nrow * out_width`` doubles.
+ * Output layout per row:
+ *   - ``C_API_VIRTUAL_ENSEMBLE_MEMBERS`` (0): ``K * C`` doubles (``[member][output]``).
+ *   - ``C_API_VIRTUAL_ENSEMBLE_TOTAL_UNCERTAINTY`` (1):
+ *       * ``rmse_with_uncertainty`` (non-raw): 3 doubles ``[mean, knowledge_var, data_var]``
+ *       * binary classification (non-raw): 3 doubles ``[mean_prob, knowledge_mi, data_entropy]``
+ *       * multiclass classification (non-raw): 3 doubles ``[total_entropy, knowledge_mi, data_entropy]``
+ *       * scalar regression/ranking/survival (or raw C=1): 2 doubles ``[mean, knowledge_var]``
+ *       * multi-output regression / raw C>1: ``2 * C`` doubles ``[mean_0, var_0, ..., mean_{C-1}, var_{C-1}]``
+ *
+ * \param handle Handle of booster
+ * \param data Pointer to dense host matrix
+ * \param data_type ``C_API_DTYPE_FLOAT32`` or ``C_API_DTYPE_FLOAT64`` (CUDA); CPU also accepts small integer/float16 types
+ * \param nrow Number of rows
+ * \param ncol Number of columns
+ * \param is_row_major 1 for row-major (C-contiguous), 0 for column-major (F-contiguous)
+ * \param virtual_ensembles_count Number of virtual ensemble prefix models (>= 2)
+ * \param predict_type ``C_API_VIRTUAL_ENSEMBLE_MEMBERS`` (0) or ``C_API_VIRTUAL_ENSEMBLE_TOTAL_UNCERTAINTY`` (1)
+ * \param start_iteration First virtual endpoint (<= 0 for automatic ``max(1, end_iter / 2)``)
+ * \param num_iteration Effective total iterations ``end_iter`` (<= 0 for all iterations)
+ * \param raw_score Non-zero to skip objective output transform (not supported with ``TOTAL_UNCERTAINTY`` on ``average_output`` forests)
+ * \param use_cuda Non-zero to run on GPU via ``CUDAPredictor``
+ * \param deterministic Non-zero for tree-order summation on CUDA (ignored on CPU)
+ * \param parameter Optional prediction parameter string (e.g. ``num_threads``, ``gpu_device_id``)
+ * \param out_capacity Capacity of ``out_result`` in doubles (``<= 0`` skips capacity check; ``> 0`` fails if ``< nrow * out_width``)
+ * \param[out] out_len Number of doubles written (``nrow * out_width``)
+ * \param[out] out_width Number of doubles per row (optional, may be nullptr)
+ * \param[out] out_result Caller-allocated output buffer of length at least ``nrow * out_width``
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_BoosterPredictVirtualEnsembleForMat(BoosterHandle handle,
+                                                              const void* data,
+                                                              int data_type,
+                                                              int32_t nrow,
+                                                              int32_t ncol,
+                                                              int is_row_major,
+                                                              int virtual_ensembles_count,
+                                                              int predict_type,
+                                                              int start_iteration,
+                                                              int num_iteration,
+                                                              int raw_score,
+                                                              int use_cuda,
+                                                              int deterministic,
+                                                              const char* parameter,
+                                                              int64_t out_capacity,
+                                                              int64_t* out_len,
+                                                              int32_t* out_width,
+                                                              double* out_result);
+
+/*!
+ * \brief Query output width per row for ``FLC_BoosterPredictVirtualEnsembleForMat``.
+ * \param handle Handle of booster
+ * \param virtual_ensembles_count Number of virtual ensemble prefix models (>= 2)
+ * \param predict_type ``C_API_VIRTUAL_ENSEMBLE_MEMBERS`` (0) or ``C_API_VIRTUAL_ENSEMBLE_TOTAL_UNCERTAINTY`` (1)
+ * \param start_iteration First virtual endpoint (<= 0 for automatic ``max(1, end_iter / 2)``)
+ * \param num_iteration Effective total iterations ``end_iter`` (<= 0 for all iterations)
+ * \param raw_score Non-zero to skip objective output transform
+ * \param[out] out_width Number of output doubles per row (must be non-null)
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_BoosterVirtualEnsembleOutputWidth(BoosterHandle handle,
+                                                            int virtual_ensembles_count,
+                                                            int predict_type,
+                                                            int start_iteration,
+                                                            int num_iteration,
+                                                            int raw_score,
+                                                            int32_t* out_width);
+
+/*!
+ * \brief Predict PGBM-style propagated mean and variance for a dense host matrix.
+ *
+ * Propagates per-leaf delta-method variances recorded during training with
+ * ``pgbm_leaf_variance=true`` through the boosting ensemble:
+ * ``var_t = max(0, var_{t-1} + v_t - 2 * tree_correlation * sqrt(var_{t-1} * v_t))``.
+ * Output layout per row is 2 doubles: ``[mean, variance]``.
+ *
+ * \param handle Handle of booster
+ * \param data Pointer to dense host matrix
+ * \param data_type ``C_API_DTYPE_FLOAT32`` or ``C_API_DTYPE_FLOAT64`` (CUDA); CPU also accepts small integer/float16 types
+ * \param nrow Number of rows
+ * \param ncol Number of columns
+ * \param is_row_major 1 for row-major (C-contiguous), 0 for column-major (F-contiguous)
+ * \param start_iteration First iteration (0-based)
+ * \param num_iteration Number of iterations (<= 0 for all remaining iterations)
+ * \param tree_correlation Optional pointer to cross-tree correlation in ``[-1.0, 0.5]`` (nullptr uses model default)
+ * \param init_var Optional pointer to initial variance override ``>= 0.0`` (nullptr uses model baseline variance, default 0.0)
+ * \param raw_score Non-zero to skip objective output transform and return raw-space ``(mean, variance)``
+ * \param use_cuda Non-zero to run on GPU via ``CUDAPredictor``
+ * \param parameter Optional prediction parameter string (e.g. ``num_threads``, ``gpu_device_id``)
+ * \param out_capacity Capacity of ``out_result`` in doubles (``<= 0`` skips capacity check; ``> 0`` fails if ``< nrow * 2``)
+ * \param[out] out_len Number of doubles written (``nrow * 2``)
+ * \param[out] out_result Caller-allocated output buffer of length at least ``nrow * 2``
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_BoosterPredictPGBMForMat(BoosterHandle handle,
+                                                  const void* data,
+                                                  int data_type,
+                                                  int32_t nrow,
+                                                  int32_t ncol,
+                                                  int is_row_major,
+                                                  int start_iteration,
+                                                  int num_iteration,
+                                                  const double* tree_correlation,
+                                                  const double* init_var,
+                                                  int raw_score,
+                                                  int use_cuda,
+                                                  const char* parameter,
+                                                  int64_t out_capacity,
+                                                  int64_t* out_len,
+                                                  double* out_result);
+
+/*!
+ * \brief Calibrate PGBM ``tree_correlation`` in ``[-1.0, 0.5]`` by minimizing Gaussian NLL on validation data.
+ *
+ * Performs a coarse grid bracket followed by golden-section refinement over ``[-1.0, 0.5]``.
+ *
+ * \param handle Handle of booster trained with ``pgbm_leaf_variance=true``
+ * \param data Pointer to dense host validation matrix
+ * \param data_type ``C_API_DTYPE_FLOAT32`` or ``C_API_DTYPE_FLOAT64`` (CUDA); CPU also accepts small integer/float16 types
+ * \param nrow Number of validation rows (must be > 0)
+ * \param ncol Number of columns
+ * \param is_row_major 1 for row-major (C-contiguous), 0 for column-major (F-contiguous)
+ * \param label Pointer to ``nrow`` finite target labels
+ * \param weight Optional pointer to ``nrow`` non-negative finite sample weights (may be nullptr)
+ * \param start_iteration First iteration (0-based)
+ * \param num_iteration Number of iterations (<= 0 for all remaining iterations)
+ * \param init_var Optional pointer to initial variance override ``>= 0.0`` (nullptr uses model baseline variance, default 0.0)
+ * \param raw_score Non-zero to calibrate against raw-space ``(mean, variance)``
+ * \param use_cuda Non-zero to collect leaves / score on GPU via ``CUDAPredictor``
+ * \param update_booster Non-zero to persist the calibrated correlation on the booster without altering other config parameters
+ * \param parameter Optional prediction parameter string (e.g. ``num_threads``, ``gpu_device_id``)
+ * \param[out] out_tree_correlation Optimal calibrated ``tree_correlation`` in ``[-1.0, 0.5]`` (must be non-null)
+ * \param[out] out_best_nll Achieved validation Gaussian NLL at the calibrated correlation (optional, may be nullptr)
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_BoosterCalibratePGBM(BoosterHandle handle,
+                                              const void* data,
+                                              int data_type,
+                                              int32_t nrow,
+                                              int32_t ncol,
+                                              int is_row_major,
+                                              const double* label,
+                                              const double* weight,
+                                              int start_iteration,
+                                              int num_iteration,
+                                              const double* init_var,
+                                              int raw_score,
+                                              int use_cuda,
+                                              int update_booster,
+                                              const char* parameter,
+                                              double* out_tree_correlation,
+                                              double* out_best_nll);
+
+/*!
+ * \brief Compute exact symmetric ``(1 - alpha)`` predictive quantile intervals from predicted
+ *        natural parameters of a distributional Booster (``objective=distributional``).
+ *        Supports ``normal``, ``laplace``, ``lognormal``, and ``student_t`` families natively in C++
+ *        using the Booster's authoritative stored objective metadata.
+ * \param handle Handle of booster (must have a distributional objective)
+ * \param params Row-major natural parameter array of shape ``(nrow, ncol)`` returned by normal prediction
+ * \param nrow Number of rows (``>= 0``)
+ * \param ncol Number of parameter columns (must match family width: 2 for normal/laplace/lognormal, 3 for student_t)
+ * \param alpha Miscoverage level strictly in ``(0, 1)`` (e.g. 0.1 for 90% central intervals)
+ * \param family_override Optional distribution family name; if non-empty, must match the Booster's native family
+ * \param[out] out_point Caller-allocated buffer of length ``nrow`` receiving point estimates (median for lognormal)
+ * \param[out] out_lower Caller-allocated buffer of length ``nrow`` receiving lower ``alpha / 2`` quantiles
+ * \param[out] out_upper Caller-allocated buffer of length ``nrow`` receiving upper ``1 - alpha / 2`` quantiles
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_BoosterDistributionalIntervals(BoosterHandle handle,
+                                                        const double* params,
+                                                        int64_t nrow,
+                                                        int32_t ncol,
+                                                        double alpha,
+                                                        const char* family_override,
+                                                        double* out_point,
+                                                        double* out_lower,
+                                                        double* out_upper);
 
 /*!
  * \brief Make prediction for a new dataset. This method re-uses the internal predictor structure
@@ -2459,6 +4785,84 @@ FALCATA_C_EXPORT int FLC_BoosterSaveModelToBinaryOwned(BoosterHandle handle,
 /*! \brief Release a buffer returned by an owned-buffer API. */
 FALCATA_C_EXPORT void FLC_FreeOwnedBuffer(char* buffer);
 
+/*!
+ * \brief Export a booster to Treelite v4/v5 JSON (matching ``dump_as_json``) in a library-owned UTF-8 buffer.
+ *
+ * When ``expand_pools`` is non-zero, splits on 1-way ``CatCTRPool`` features,
+ * 1-way ``FeaturePool`` frequency features (when missing/key-0 routes identically to unseen),
+ * and 1-term affine ``ObliquePool`` projections are rewritten into native Treelite splits on
+ * raw features. Multi-column pools and sparse oblique tree splits include complete
+ * ``falcata_preprocessing`` tables. Vector-leaf models are exported using Treelite
+ * ``leaf_vector_shape`` and array-valued ``leaf_value`` nodes.
+ * Free ``*out_buf`` with ``FLC_FreeOwnedBuffer``.
+ *
+ * \param handle Handle of booster
+ * \param start_iteration Start index of the iteration that should be exported
+ * \param num_iteration Number of iterations to export (``<= 0`` exports all iterations)
+ * \param expand_pools Non-zero to eliminate eligible 1-way embedded pools into raw feature splits
+ * \param raw_score Non-zero to emit ``identity`` postprocessor and un-averaged raw margins
+ * \param[out] out_len Actual output length in bytes (excluding any NUL terminator)
+ * \param[out] out_buf Newly allocated UTF-8 JSON buffer (free with ``FLC_FreeOwnedBuffer``)
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_BoosterExportTreeliteJsonOwned(BoosterHandle handle,
+                                                        int start_iteration,
+                                                        int num_iteration,
+                                                        int expand_pools,
+                                                        int raw_score,
+                                                        int64_t* out_len,
+                                                        char** out_buf);
+
+/*!
+ * \brief Export a booster to a standalone ONNX protobuf binary (``.onnx``, IR v8, opset 18 + ``ai.onnx.ml`` v3).
+ *
+ * Compiles embedded ``CatCTRPool`` (1-way/2-way), ``FeaturePool`` (interactions, group-by,
+ * frequency), ``ObliquePool`` (v1 affine + NA summary blocks), sparse oblique tree splits,
+ * scalar or vector-leaf trees (``TreeEnsembleRegressor``), and output transforms into a single
+ * self-contained ONNX graph operating on raw ``float32[N, P_raw]`` inputs.
+ * Free ``*out_buf`` with ``FLC_FreeOwnedBuffer``.
+ *
+ * \param handle Handle of booster
+ * \param start_iteration Start index of the iteration that should be exported
+ * \param num_iteration Number of iterations to export (``<= 0`` exports all iterations)
+ * \param model_name Optional graph/model name (NULL or empty defaults to ``"falcata_model"``)
+ * \param raw_score Non-zero to skip objective post-transform and emit raw margins
+ * \param[out] out_len Actual output length in bytes (raw binary protobuf)
+ * \param[out] out_buf Newly allocated binary protobuf buffer (free with ``FLC_FreeOwnedBuffer``)
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_BoosterExportOnnxOwned(BoosterHandle handle,
+                                                int start_iteration,
+                                                int num_iteration,
+                                                const char* model_name,
+                                                int raw_score,
+                                                int64_t* out_len,
+                                                char** out_buf);
+
+/*!
+ * \brief Export a booster to PMML 4.4 XML in a library-owned UTF-8 buffer.
+ *
+ * Emits ``<DataDictionary>``, ``<TransformationDictionary>`` (for embedded pools and
+ * sparse oblique hyperplanes), and ``<MiningModel>`` tree segmentation.
+ * Free ``*out_buf`` with ``FLC_FreeOwnedBuffer``.
+ *
+ * \param handle Handle of booster
+ * \param start_iteration Start index of the iteration that should be exported
+ * \param num_iteration Number of iterations to export (``<= 0`` exports all iterations)
+ * \param model_name Optional model name (NULL or empty defaults to ``"falcata_model"``)
+ * \param raw_score Non-zero to omit output link transformation
+ * \param[out] out_len Actual output length in bytes (excluding any NUL terminator)
+ * \param[out] out_buf Newly allocated UTF-8 XML buffer (free with ``FLC_FreeOwnedBuffer``)
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_BoosterExportPmmlOwned(BoosterHandle handle,
+                                                int start_iteration,
+                                                int num_iteration,
+                                                const char* model_name,
+                                                int raw_score,
+                                                int64_t* out_len,
+                                                char** out_buf);
+
 /*! \brief Release a double buffer returned by an owned-buffer API. */
 FALCATA_C_EXPORT void FLC_FreeOwnedDoubleBuffer(double* buffer);
 
@@ -2673,6 +5077,65 @@ FALCATA_C_EXPORT int FLC_BoosterTreesToDataFrame(BoosterHandle handle,
                                                  uint32_t* out_flags);
 
 /*!
+ * \brief Query exact buffer sizes required by ``FLC_BoosterTreesToDataFrameVector`` (supports both
+ *        scalar and vector-leaf models).
+ * \param handle Handle of booster
+ * \param start_iteration Start index of the iteration to export
+ * \param num_iteration Number of iterations to export; <= 0 means all remaining iterations
+ * \param[out] out_num_nodes Total number of nodes (rows in the exported dataframe)
+ * \param[out] out_node_index_buf_len Total bytes required for ``out_node_index_buf``
+ * \param[out] out_cat_threshold_buf_len Total bytes required for ``out_cat_threshold_buf``
+ * \param[out] out_leaf_value_dim Leaf value dimension of the booster (1 for scalar, > 1 for vector leaves)
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_BoosterGetTreesToDataFrameVectorSizes(BoosterHandle handle,
+                                                               int start_iteration,
+                                                               int num_iteration,
+                                                               int64_t* out_num_nodes,
+                                                               int64_t* out_node_index_buf_len,
+                                                               int64_t* out_cat_threshold_buf_len,
+                                                               int32_t* out_leaf_value_dim);
+
+/*!
+ * \brief Export scalar or vector-leaf booster trees directly into pre-allocated columnar arrays.
+ *
+ * Extends ``FLC_BoosterTreesToDataFrame`` with ``leaf_value_dim`` and ``out_vector_leaf_values``
+ * so vector-leaf models export directly in C++ without JSON dumps.
+ *
+ * \note Caller must allocate ``out_vector_leaf_values`` with at least
+ *       ``num_nodes * leaf_value_dim`` doubles (row-major) when ``leaf_value_dim > 1``.
+ *
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_BoosterTreesToDataFrameVector(BoosterHandle handle,
+                                                       int start_iteration,
+                                                       int num_iteration,
+                                                       int64_t num_nodes,
+                                                       int64_t node_index_buf_len,
+                                                       int64_t cat_threshold_buf_len,
+                                                       int32_t leaf_value_dim,
+                                                       int64_t* out_tree_index,
+                                                       int64_t* out_node_depth,
+                                                       int64_t* out_node_index_offsets,
+                                                       char* out_node_index_buf,
+                                                       int32_t* out_left_child_row,
+                                                       int32_t* out_right_child_row,
+                                                       int32_t* out_parent_row,
+                                                       int32_t* out_split_feature,
+                                                       double* out_split_gain,
+                                                       double* out_threshold,
+                                                       int64_t* out_cat_threshold_offsets,
+                                                       char* out_cat_threshold_buf,
+                                                       int8_t* out_decision_type,
+                                                       int8_t* out_missing_direction,
+                                                       int8_t* out_missing_type,
+                                                       double* out_value,
+                                                       double* out_vector_leaf_values,
+                                                       double* out_weight,
+                                                       int64_t* out_count,
+                                                       uint32_t* out_flags);
+
+/*!
  * \brief Collect all numeric split thresholds for a feature into a newly allocated buffer.
  * \param handle Handle of booster
  * \param start_iteration Start index of the iteration to scan
@@ -2847,6 +5310,1562 @@ FALCATA_C_EXPORT int FLC_ObliqueTransform(const void* data,
                                           void* out,
                                           int num_threads);
 
+/*!
+ * \brief Apply a sparse oblique projection pool to a 2-D GPU matrix natively in CUDA.
+ *
+ * ``data`` and ``out`` are non-overlapping CUDA device (or managed) pointers; the projection
+ * metadata (``proj_offsets``, ``proj_cols``, ``proj_weights``, ``center``, ``scale``) are host
+ * pointers uploaded in a single packed transfer. Writes ``[X, Z]`` (when ``copy_orig=1``)
+ * or ``Z`` (when ``copy_orig=0``) in one fused GPU pass with no CuPy or NVRTC dependency.
+ * Stream-ordered on ``cuda_stream``; fails cleanly if ``cuda_stream`` is actively capturing a CUDA graph.
+ *
+ * \param data Pointer to element (0, 0) of the 2-D input matrix on the CUDA device
+ * \param data_type Input element type (same 9 dtypes supported by ``FLC_ObliqueTransform``)
+ * \param nrow Number of rows (>= 0)
+ * \param ncol Number of original feature columns (>= 0)
+ * \param row_stride Stride between consecutive rows in elements (may be negative)
+ * \param col_stride Stride between consecutive columns in elements (may be negative)
+ * \param num_proj Number of oblique projections (>= 0)
+ * \param proj_offsets Host monotonic offset array of length ``num_proj + 1`` with ``proj_offsets[0] == 0``
+ * \param proj_cols Host flattened feature indices of length ``proj_offsets[num_proj]``, each in ``[0, ncol)``
+ * \param proj_weights Host flattened float32 projection weights of length ``proj_offsets[num_proj]``
+ * \param center Host per-feature float32 medians of length ``ncol``
+ * \param scale Host per-feature float32 robust scales of length ``ncol``
+ * \param copy_orig 1 to write ``[X, Z]`` of width ``ncol + num_proj``, 0 to write only ``Z`` of width ``num_proj``
+ * \param out_dtype Output element type (``C_API_DTYPE_FLOAT32`` or ``C_API_DTYPE_FLOAT64``)
+ * \param[out] out Pre-allocated C-contiguous CUDA device output buffer
+ * \param device_id CUDA device ordinal (< 0 infers from ``data``/``out`` or current device)
+ * \param cuda_stream Optional ``cudaStream_t`` cast to ``void*`` (NULL uses the default stream)
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_ObliqueTransformCUDA(const void* data,
+                                              int data_type,
+                                              int64_t nrow,
+                                              int32_t ncol,
+                                              int64_t row_stride,
+                                              int64_t col_stride,
+                                              int32_t num_proj,
+                                              const int64_t* proj_offsets,
+                                              const int32_t* proj_cols,
+                                              const float* proj_weights,
+                                              const float* center,
+                                              const float* scale,
+                                              int copy_orig,
+                                              int out_dtype,
+                                              void* out,
+                                              int device_id,
+                                              void* cuda_stream);
+
+/*!
+ * \brief Fit a sparse oblique projection pool natively in C++ (with optional CUDA sample gather).
+ *
+ * Samples up to ``sample_rows`` distinct rows without replacement, computes per-feature
+ * robust ``center`` (nanmedian) and ``scale`` (IQR, falling back to 1.0 when <= 0 or non-finite),
+ * and draws ``num_proj`` deterministic sparse projections (geometric around ``density``, floored
+ * at 2, capped at ``ncol``, sorted distinct feature indices, uniform weights in ``[-1, 1]``).
+ * Host and CUDA device inputs with the same values produce bit-identical pools.
+ *
+ * Call ``FLC_ObliquePoolFitFree`` to release ``*out_proj_cols`` and ``*out_proj_weights``.
+ *
+ * \param data Pointer to element (0, 0) of the 2-D input matrix (host or CUDA device)
+ * \param data_type Input element type (same 9 dtypes supported by ``FLC_ObliqueTransform``)
+ * \param nrow Number of rows (>= 0)
+ * \param ncol Number of original feature columns (>= 2)
+ * \param row_stride Stride between consecutive rows in elements (may be negative)
+ * \param col_stride Stride between consecutive columns in elements (may be negative)
+ * \param is_device_data 0 if ``data`` is host memory, 1 if ``data`` is CUDA device memory
+ * \param device_id CUDA device ordinal when ``is_device_data == 1`` (< 0 infers from ``data``)
+ * \param cuda_stream Optional ``cudaStream_t`` cast to ``void*`` when ``is_device_data == 1``
+ * \param num_proj Number of oblique projections (> 0)
+ * \param density Average number of features per projection (>= 1.0)
+ * \param seed Deterministic 64-bit PRNG seed
+ * \param sample_rows Maximum number of rows sampled to estimate median/IQR (> 0)
+ * \param num_threads Maximum OpenMP threads to use (<= 0 uses ``OMP_NUM_THREADS()``)
+ * \param[out] out_center Pre-allocated host float64 array of length ``ncol``
+ * \param[out] out_scale Pre-allocated host float64 array of length ``ncol``
+ * \param[out] out_proj_offsets Pre-allocated host int64 array of length ``num_proj + 1``
+ * \param[out] out_proj_cols Receives heap-allocated int32 array of length ``*out_total_terms``
+ * \param[out] out_proj_weights Receives heap-allocated float64 array of length ``*out_total_terms``
+ * \param[out] out_total_terms Receives total number of projection terms (``out_proj_offsets[num_proj]``)
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_ObliquePoolFit(const void* data,
+                                        int data_type,
+                                        int64_t nrow,
+                                        int32_t ncol,
+                                        int64_t row_stride,
+                                        int64_t col_stride,
+                                        int is_device_data,
+                                        int device_id,
+                                        void* cuda_stream,
+                                        int32_t num_proj,
+                                        double density,
+                                        uint64_t seed,
+                                        int64_t sample_rows,
+                                        int num_threads,
+                                        double* out_center,
+                                        double* out_scale,
+                                        int64_t* out_proj_offsets,
+                                        int32_t** out_proj_cols,
+                                        double** out_proj_weights,
+                                        int64_t* out_total_terms);
+
+/*!
+ * \brief Fit a hybrid supervised Ridge + sparse random oblique projection pool natively in C++.
+ *
+ * Fits the first ``round(num_proj * supervised_fraction)`` projections by solving small
+ * regularized Ridge subproblems ``(Z^T Z + (ridge_lambda * m) I) w = Z^T y_c`` on random sparse
+ * feature subsets and row subsamples against target ``y``, normalizing each weight vector to unit
+ * L2 norm; the remaining projections use uniform random weights in ``[-1, 1]``. When
+ * ``supervised_fraction == 0.0`` or ``y == NULL``, matches ``FLC_ObliquePoolFit`` bit-identically.
+ * Call ``FLC_ObliquePoolFitFree`` to release ``*out_proj_cols`` and ``*out_proj_weights``.
+ *
+ * \param data Pointer to element (0, 0) of the 2-D input matrix (host or CUDA device)
+ * \param data_type Input element type (same 9 dtypes supported by ``FLC_ObliqueTransform``)
+ * \param nrow Number of rows (>= 0)
+ * \param ncol Number of original feature columns (>= 2)
+ * \param row_stride Stride between consecutive rows in elements (may be negative)
+ * \param col_stride Stride between consecutive columns in elements (may be negative)
+ * \param is_device_data 0 if ``data`` is host memory, 1 if ``data`` is CUDA device memory
+ * \param device_id CUDA device ordinal when ``is_device_data == 1`` (< 0 infers from ``data``)
+ * \param cuda_stream Optional ``cudaStream_t`` cast to ``void*`` when ``is_device_data == 1``
+ * \param y Optional host float64 target array of length ``nrow`` (NULL falls back to unsupervised)
+ * \param num_proj Number of oblique projections (> 0)
+ * \param density Average number of features per projection (>= 1.0)
+ * \param supervised_fraction Fraction of projections fit via supervised Ridge in ``[0.0, 1.0]``
+ * \param ridge_lambda Positive Ridge regularization strength (> 0.0)
+ * \param seed Deterministic 64-bit PRNG seed
+ * \param sample_rows Maximum number of rows sampled to estimate median/IQR (> 0)
+ * \param num_threads Maximum OpenMP threads to use (<= 0 uses ``OMP_NUM_THREADS()``)
+ * \param[out] out_center Pre-allocated host float64 array of length ``ncol``
+ * \param[out] out_scale Pre-allocated host float64 array of length ``ncol``
+ * \param[out] out_proj_offsets Pre-allocated host int64 array of length ``num_proj + 1``
+ * \param[out] out_proj_cols Receives heap-allocated int32 array of length ``*out_total_terms``
+ * \param[out] out_proj_weights Receives heap-allocated float64 array of length ``*out_total_terms``
+ * \param[out] out_total_terms Receives total number of projection terms (``out_proj_offsets[num_proj]``)
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_ObliquePoolFitSupervised(const void* data,
+                                                  int data_type,
+                                                  int64_t nrow,
+                                                  int32_t ncol,
+                                                  int64_t row_stride,
+                                                  int64_t col_stride,
+                                                  int is_device_data,
+                                                  int device_id,
+                                                  void* cuda_stream,
+                                                  const double* y,
+                                                  int32_t num_proj,
+                                                  double density,
+                                                  double supervised_fraction,
+                                                  double ridge_lambda,
+                                                  uint64_t seed,
+                                                  int64_t sample_rows,
+                                                  int num_threads,
+                                                  double* out_center,
+                                                  double* out_scale,
+                                                  int64_t* out_proj_offsets,
+                                                  int32_t** out_proj_cols,
+                                                  double** out_proj_weights,
+                                                  int64_t* out_total_terms);
+
+/*!
+ * \brief Compute per-row missingness summary counts ``[total_na, block_0_na, ..., block_{B-1}_na]``.
+ *
+ * Matches the embedded NA summary computed by ``EmbeddedObliquePool`` on CPU and CUDA bit-for-bit.
+ *
+ * \param data Pointer to element (0, 0) of the 2-D host input matrix
+ * \param data_type Input element type (same 9 dtypes supported by ``FLC_ObliqueTransform``)
+ * \param nrow Number of rows (>= 0)
+ * \param ncol Number of input columns to scan for NaN (>= 1)
+ * \param row_stride Stride between consecutive rows in elements
+ * \param col_stride Stride between consecutive columns in elements
+ * \param na_blocks Number of equal column-index blocks in ``[1, 32]``
+ * \param out_dtype Output dtype (``C_API_DTYPE_FLOAT32`` or ``C_API_DTYPE_FLOAT64``)
+ * \param[out] out Pre-allocated contiguous row-major host output buffer of shape ``(nrow, 1 + na_blocks)``
+ * \param num_threads Maximum OpenMP threads to use (<= 0 uses ``OMP_NUM_THREADS()``)
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_ComputeMissingSummary(const void* data,
+                                               int data_type,
+                                               int64_t nrow,
+                                               int32_t ncol,
+                                               int64_t row_stride,
+                                               int64_t col_stride,
+                                               int32_t na_blocks,
+                                               int out_dtype,
+                                               void* out,
+                                               int num_threads);
+
+/*!
+ * \brief Free buffers allocated by ``FLC_ObliquePoolFit``, ``FLC_ObliquePoolFitSupervised``,
+ *        or ``FLC_ObliquePoolFitRankGauss``.
+ * \param proj_cols Pointer returned via ``out_proj_cols`` (may be NULL)
+ * \param proj_weights Pointer returned via ``out_proj_weights`` (may be NULL)
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_ObliquePoolFitFree(int32_t* proj_cols,
+                                            double* proj_weights);
+
+/*!
+ * \brief Free RankGauss knot buffers allocated by ``FLC_ObliquePoolFitRankGauss``.
+ * \param rg_knots_x Pointer returned via ``out_rg_knots_x`` (may be NULL)
+ * \param rg_knots_z Pointer returned via ``out_rg_knots_z`` (may be NULL)
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_ObliquePoolFitRankGaussFree(double* rg_knots_x,
+                                                     double* rg_knots_z);
+
+/*!
+ * \brief Fit an oblique projection pool with optional supervised Ridge hyperplanes and
+ *        per-column monotone piecewise-linear RankGauss quantile-normal knots (up to 64 knots per column).
+ *
+ * Call ``FLC_ObliquePoolFitFree`` to release ``*out_proj_cols`` / ``*out_proj_weights``, and
+ * ``FLC_ObliquePoolFitRankGaussFree`` to release ``*out_rg_knots_x`` / ``*out_rg_knots_z``.
+ *
+ * \param data Input matrix pointer (host or CUDA device when ``is_device_data == 1``)
+ * \param data_type Element type code (``C_API_DTYPE_*``)
+ * \param nrow Number of rows (>= 0)
+ * \param ncol Number of features (>= 2)
+ * \param row_stride Stride between consecutive rows in elements
+ * \param col_stride Stride between consecutive columns in elements
+ * \param is_device_data 0 for host memory, 1 for CUDA device memory
+ * \param device_id CUDA device ordinal (< 0 to infer from pointer)
+ * \param cuda_stream Optional CUDA stream handle (NULL for default stream)
+ * \param y Optional target vector of length ``nrow`` for supervised Ridge projections (may be NULL)
+ * \param num_proj Number of oblique projections to fit (> 0)
+ * \param density Target feature subset density per projection (>= 1.0)
+ * \param supervised_fraction Fraction of projections fitted via Ridge regression in ``[0, 1]``
+ * \param ridge_lambda Positive L2 regularization coefficient for supervised Ridge projections
+ * \param rank_gauss_mode RankGauss mode: 0 (off), 1 (auto for skewed/heavy-tailed/spiky columns), 2 (all continuous columns)
+ * \param sample_seed Deterministic PRNG seed for row sampling when ``nrow > sample_rows`` (use a common seed across multi-scale chunks so all chunks share identical normalization/knots; pass ``seed`` for single-chunk fits)
+ * \param seed Deterministic PRNG seed for projection subset and weight generation
+ * \param sample_rows Maximum rows sampled for quantile/RankGauss/median/IQR estimation (> 0)
+ * \param num_threads Number of OpenMP threads (<= 0 uses default)
+ * \param[out] out_center Preallocated buffer of length ``ncol`` receiving feature medians
+ * \param[out] out_scale Preallocated buffer of length ``ncol`` receiving feature IQRs
+ * \param[out] out_proj_offsets Preallocated buffer of length ``num_proj + 1`` receiving CSR offsets
+ * \param[out] out_proj_cols Output pointer receiving heap-allocated projection column indices
+ * \param[out] out_proj_weights Output pointer receiving heap-allocated projection weights
+ * \param[out] out_total_terms Output pointer receiving total projection term count
+ * \param[out] out_rg_offsets Preallocated buffer of length ``ncol + 1`` receiving RankGauss knot CSR offsets (all zeros when no column qualifies; nullable when ``rank_gauss_mode == 0``)
+ * \param[out] out_rg_knots_x Output pointer receiving heap-allocated RankGauss input x-knots (set to NULL when 0 columns qualify; nullable when ``rank_gauss_mode == 0``)
+ * \param[out] out_rg_knots_z Output pointer receiving heap-allocated RankGauss normal z-knots (set to NULL when 0 columns qualify; nullable when ``rank_gauss_mode == 0``)
+ * \param[out] out_total_rg_knots Output pointer receiving total RankGauss knot count (0 when no column qualifies; nullable when ``rank_gauss_mode == 0``)
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_ObliquePoolFitRankGauss(const void* data,
+                                                 int data_type,
+                                                 int64_t nrow,
+                                                 int32_t ncol,
+                                                 int64_t row_stride,
+                                                 int64_t col_stride,
+                                                 int is_device_data,
+                                                 int device_id,
+                                                 void* cuda_stream,
+                                                 const double* y,
+                                                 int32_t num_proj,
+                                                 double density,
+                                                 double supervised_fraction,
+                                                 double ridge_lambda,
+                                                 int rank_gauss_mode,
+                                                 uint64_t sample_seed,
+                                                 uint64_t seed,
+                                                 int64_t sample_rows,
+                                                 int num_threads,
+                                                 double* out_center,
+                                                 double* out_scale,
+                                                 int64_t* out_proj_offsets,
+                                                 int32_t** out_proj_cols,
+                                                 double** out_proj_weights,
+                                                 int64_t* out_total_terms,
+                                                 int64_t* out_rg_offsets,
+                                                 double** out_rg_knots_x,
+                                                 double** out_rg_knots_z,
+                                                 int64_t* out_total_rg_knots);
+
+/*!
+ * \brief Evaluate sparse oblique projections on CPU with optional per-column RankGauss knot normalization.
+ *
+ * \param data Input feature matrix pointer
+ * \param data_type Element type code (``C_API_DTYPE_*``)
+ * \param nrow Number of rows (>= 0)
+ * \param ncol Number of input columns (>= 0)
+ * \param row_stride Stride between consecutive rows in elements
+ * \param col_stride Stride between consecutive columns in elements
+ * \param num_proj Number of oblique projections (>= 0)
+ * \param proj_offsets CSR offsets of length ``num_proj + 1``
+ * \param proj_cols Projection column indices of length ``proj_offsets[num_proj]``
+ * \param proj_weights Projection float32 weights of length ``proj_offsets[num_proj]``
+ * \param center Per-column float32 medians of length ``ncol``
+ * \param scale Per-column float32 scales of length ``ncol``
+ * \param rg_offsets Optional CSR offsets of length ``ncol + 1`` for RankGauss knots (per-column count must be 0 or in ``[2, 64]``; nullable)
+ * \param rg_knots_x Optional float32 input x-knots of length ``rg_offsets[ncol]``, strictly ascending within each column (nullable only when ``rg_offsets == NULL`` or ``rg_offsets[ncol] == 0``)
+ * \param rg_knots_z Optional finite float32 normal z-knots of length ``rg_offsets[ncol]``, non-decreasing within each column (nullable only when ``rg_offsets == NULL`` or ``rg_offsets[ncol] == 0``)
+ * \param copy_orig 1 to write ``[raw | proj]``, 0 to write ``[proj]`` only
+ * \param out_dtype Output element type (``C_API_DTYPE_FLOAT32`` or ``C_API_DTYPE_FLOAT64``)
+ * \param[out] out Output row-major matrix pointer
+ * \param num_threads Number of OpenMP threads (<= 0 uses default)
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_ObliqueTransformRankGauss(const void* data,
+                                                   int data_type,
+                                                   int64_t nrow,
+                                                   int32_t ncol,
+                                                   int64_t row_stride,
+                                                   int64_t col_stride,
+                                                   int32_t num_proj,
+                                                   const int64_t* proj_offsets,
+                                                   const int32_t* proj_cols,
+                                                   const float* proj_weights,
+                                                   const float* center,
+                                                   const float* scale,
+                                                   const int64_t* rg_offsets,
+                                                   const float* rg_knots_x,
+                                                   const float* rg_knots_z,
+                                                   int copy_orig,
+                                                   int out_dtype,
+                                                   void* out,
+                                                   int num_threads);
+
+/*!
+ * \brief Evaluate sparse oblique projections on CUDA with optional per-column RankGauss knot normalization.
+ *
+ * \param data Input CUDA device matrix pointer
+ * \param data_type Element type code (``C_API_DTYPE_*``)
+ * \param nrow Number of rows (>= 0)
+ * \param ncol Number of input columns (>= 0)
+ * \param row_stride Stride between consecutive rows in elements
+ * \param col_stride Stride between consecutive columns in elements
+ * \param num_proj Number of oblique projections (>= 0)
+ * \param proj_offsets Host CSR offsets of length ``num_proj + 1``
+ * \param proj_cols Host projection column indices of length ``proj_offsets[num_proj]``
+ * \param proj_weights Host projection float32 weights of length ``proj_offsets[num_proj]``
+ * \param center Host per-column float32 medians of length ``ncol``
+ * \param scale Host per-column float32 scales of length ``ncol``
+ * \param rg_offsets Optional host CSR offsets of length ``ncol + 1`` for RankGauss knots (per-column count must be 0 or in ``[2, 64]``; nullable)
+ * \param rg_knots_x Optional host float32 input x-knots of length ``rg_offsets[ncol]``, strictly ascending within each column (nullable only when ``rg_offsets == NULL`` or ``rg_offsets[ncol] == 0``)
+ * \param rg_knots_z Optional host finite float32 normal z-knots of length ``rg_offsets[ncol]``, non-decreasing within each column (nullable only when ``rg_offsets == NULL`` or ``rg_offsets[ncol] == 0``)
+ * \param copy_orig 1 to write ``[raw | proj]``, 0 to write ``[proj]`` only
+ * \param out_dtype Output element type (``C_API_DTYPE_FLOAT32`` or ``C_API_DTYPE_FLOAT64``)
+ * \param[out] out Output CUDA device row-major matrix pointer
+ * \param device_id CUDA device ordinal (< 0 to infer from pointer)
+ * \param cuda_stream Optional CUDA stream handle (NULL for default stream)
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_ObliqueTransformCUDARankGauss(const void* data,
+                                                       int data_type,
+                                                       int64_t nrow,
+                                                       int32_t ncol,
+                                                       int64_t row_stride,
+                                                       int64_t col_stride,
+                                                       int32_t num_proj,
+                                                       const int64_t* proj_offsets,
+                                                       const int32_t* proj_cols,
+                                                       const float* proj_weights,
+                                                       const float* center,
+                                                       const float* scale,
+                                                       const int64_t* rg_offsets,
+                                                       const float* rg_knots_x,
+                                                       const float* rg_knots_z,
+                                                       int copy_orig,
+                                                       int out_dtype,
+                                                       void* out,
+                                                       int device_id,
+                                                       void* cuda_stream);
+
+/*!
+ * \brief Attach an embedded sparse oblique projection pool directly to a Booster.
+ *
+ * Once attached, CPU and CUDA prediction APIs accept ``num_raw_features`` raw input columns
+ * and compute the ``num_proj`` oblique projection columns natively inside C++/CUDA without
+ * external transforms or sidecar files. The pool is persisted automatically in both text
+ * and ``.falb`` binary model serialization, as well as ``Clone`` and compatible merges.
+ *
+ * \param handle Booster handle
+ * \param num_raw_features Number of raw input columns expected at predict time (>= 2)
+ * \param num_proj Number of oblique projection columns appended by the model (>= 1;
+ *        ``num_raw_features + num_proj`` must equal the booster's feature count)
+ * \param proj_offsets CSR offsets of length ``num_proj + 1`` (monotonic, starting at 0)
+ * \param proj_cols Raw input column indices of length ``proj_offsets[num_proj]`` in ``[0, num_raw_features)``
+ * \param proj_weights Projection weights of length ``proj_offsets[num_proj]``
+ * \param center Per-raw-feature robust center of length ``num_raw_features`` (finite)
+ * \param scale Per-raw-feature robust scale of length ``num_raw_features`` (finite, > 0)
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_BoosterSetObliquePool(BoosterHandle handle,
+                                               int32_t num_raw_features,
+                                               int32_t num_proj,
+                                               const int64_t* proj_offsets,
+                                               const int32_t* proj_cols,
+                                               const double* proj_weights,
+                                               const double* center,
+                                               const double* scale);
+
+/*!
+ * \brief Attach an embedded sparse oblique projection pool with optional row-missingness summaries.
+ *
+ * When ``na_summary_blocks > 0``, appends ``1 + na_summary_blocks`` columns
+ * ``[total_na, block_0_na, ..., block_{B-1}_na]`` immediately after the ``num_proj`` projections,
+ * scanning the leading ``na_raw_limit`` (or ``num_raw_features`` if 0) raw columns for NaN on both
+ * CPU and CUDA. Allows ``num_proj == 0`` when ``na_summary_blocks > 0``.
+ *
+ * \param handle Booster handle
+ * \param num_raw_features Number of raw input columns expected at predict time (>= 1; >= 2 if ``num_proj > 0``)
+ * \param num_proj Number of oblique projection columns appended (>= 0)
+ * \param proj_offsets CSR offsets of length ``num_proj + 1`` (monotonic, starting at 0)
+ * \param proj_cols Raw input column indices of length ``proj_offsets[num_proj]`` in ``[0, num_raw_features)``
+ * \param proj_weights Projection weights of length ``proj_offsets[num_proj]``
+ * \param center Per-raw-feature robust center of length ``num_raw_features`` (finite)
+ * \param scale Per-raw-feature robust scale of length ``num_raw_features`` (finite, > 0)
+ * \param na_summary_blocks Number of missingness summary blocks in ``[0, 32]`` (0 disables NA summary)
+ * \param na_raw_limit Number of leading raw columns scanned for NaN in ``[0, num_raw_features]`` (0 means all)
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_BoosterSetObliquePoolEx(BoosterHandle handle,
+                                                 int32_t num_raw_features,
+                                                 int32_t num_proj,
+                                                 const int64_t* proj_offsets,
+                                                 const int32_t* proj_cols,
+                                                 const double* proj_weights,
+                                                 const double* center,
+                                                 const double* scale,
+                                                 int32_t na_summary_blocks,
+                                                 int32_t na_raw_limit);
+
+/*!
+ * \brief Attach an embedded sparse oblique projection pool v2 with optional row-missingness
+ *        summaries and optional per-column monotone piecewise-linear RankGauss knots.
+ *
+ * When ``rg_offsets`` is non-NULL with ``rg_offsets[num_raw_features] > 0``, the pool persists as
+ * ``oblique_pool`` format ``version=2`` (requiring Falcata >= 1.5); otherwise it persists as
+ * backward-compatible ``version=1``.
+ *
+ * \param handle Booster handle
+ * \param num_raw_features Number of raw input columns expected at predict time (>= 1; >= 2 if ``num_proj > 0``)
+ * \param num_proj Number of oblique projection columns appended (>= 0)
+ * \param proj_offsets CSR offsets of length ``num_proj + 1`` (monotonic, starting at 0)
+ * \param proj_cols Raw input column indices of length ``proj_offsets[num_proj]`` in ``[0, num_raw_features)``
+ * \param proj_weights Projection weights of length ``proj_offsets[num_proj]``
+ * \param center Per-raw-feature robust center of length ``num_raw_features`` (finite)
+ * \param scale Per-raw-feature robust scale of length ``num_raw_features`` (finite, > 0)
+ * \param na_summary_blocks Number of missingness summary blocks in ``[0, 32]`` (0 disables NA summary)
+ * \param na_raw_limit Number of leading raw columns scanned for NaN in ``[0, num_raw_features]`` (0 means all)
+ * \param rg_offsets Optional CSR offsets of length ``num_raw_features + 1`` for RankGauss knots (per-column count must be 0 or in ``[2, 64]``; ignored when ``num_proj == 0`` or ``proj_offsets[num_proj] == 0``; nullable)
+ * \param rg_knots_x Optional input x-knots of length ``rg_offsets[num_raw_features]``, strictly ascending in float32 within each column (nullable only when ``rg_offsets == NULL`` or ``rg_offsets[num_raw_features] == 0``)
+ * \param rg_knots_z Optional finite normal z-knots of length ``rg_offsets[num_raw_features]``, non-decreasing within each column (nullable only when ``rg_offsets == NULL`` or ``rg_offsets[num_raw_features] == 0``)
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_BoosterSetObliquePoolV2(BoosterHandle handle,
+                                                 int32_t num_raw_features,
+                                                 int32_t num_proj,
+                                                 const int64_t* proj_offsets,
+                                                 const int32_t* proj_cols,
+                                                 const double* proj_weights,
+                                                 const double* center,
+                                                 const double* scale,
+                                                 int32_t na_summary_blocks,
+                                                 int32_t na_raw_limit,
+                                                 const int64_t* rg_offsets,
+                                                 const double* rg_knots_x,
+                                                 const double* rg_knots_z);
+
+/*!
+ * \brief Detach any embedded sparse oblique projection pool from a Booster.
+ * \param handle Booster handle
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_BoosterClearObliquePool(BoosterHandle handle);
+
+/*!
+ * \brief Query whether a Booster has an embedded sparse oblique projection pool.
+ * \param handle Booster handle
+ * \param[out] out_has_pool Set to 1 if a pool is attached, else 0 (may be NULL)
+ * \param[out] out_num_raw_features Set to raw input feature count when attached, else 0 (may be NULL)
+ * \param[out] out_num_proj Set to projection count when attached, else 0 (may be NULL)
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_BoosterHasObliquePool(BoosterHandle handle,
+                                               int* out_has_pool,
+                                               int32_t* out_num_raw_features,
+                                               int32_t* out_num_proj);
+
+/*! \brief Handle to a fitted CatBoost-style categorical CTR & combination pool. */
+typedef void* CatCTRPoolHandle;
+
+/*!
+ * \brief Fit a CatBoost-style 1-way / 2-way categorical CTR pool and optionally transform training rows.
+ *
+ * When ``fold_ids`` is provided with at least 2 distinct fold IDs, computes fold-clean out-of-fold
+ * target statistics (each row uses only statistics from other folds). When ``fold_ids`` is NULL (or
+ * contains only a single distinct fold ID), computes Ordered Target Statistics (CatBoost OTS). In
+ * both modes, the fitted pool stores full-dataset statistics for inference.
+ *
+ * \param data Pointer to dense input matrix (``C_API_DTYPE_FLOAT32`` or ``C_API_DTYPE_FLOAT64``)
+ * \param data_type Data type of ``data`` (``C_API_DTYPE_FLOAT32`` or ``C_API_DTYPE_FLOAT64``)
+ * \param nrow Number of rows
+ * \param ncol Number of columns
+ * \param is_row_major 1 if ``data`` is row-major, 0 if column-major
+ * \param cat_cols Array of 0-based categorical column indices of length ``num_cat_cols``
+ * \param num_cat_cols Number of categorical columns (must be >= 1)
+ * \param y Target values of length ``nrow``
+ * \param sample_weight Optional non-negative sample weights of length ``nrow`` (may be NULL)
+ * \param fold_ids Optional uint8 fold assignment array of length ``nrow`` for fold-clean OOF CTR (may be NULL)
+ * \param max_order Maximum combination order (1 for 1-way only, 2 for 1-way + 2-way pairs)
+ * \param max_pairs Maximum number of 2-way categorical pairs to include when ``max_order >= 2`` (< 0 defaults to 45)
+ * \param priors Optional smoothing priors of length ``num_priors`` (if NULL or ``num_priors <= 0``, defaults to {1.0, 10.0})
+ * \param num_priors Number of smoothing priors in ``priors`` (ignored if ``priors`` is NULL)
+ * \param n_perms Number of random permutations for Ordered Target Statistics when ``fold_ids`` is NULL (<= 0 defaults to 1; > 1 averages multiple permutations)
+ * \param seed Random seed for OTS permutations
+ * \param num_threads Number of OpenMP threads (<= 0 uses default)
+ * \param out_dtype Output data type (``C_API_DTYPE_FLOAT32`` or ``C_API_DTYPE_FLOAT64``)
+ * \param copy_orig Non-zero to write ``[raw | ctr]`` into ``out_ctr``; 0 to write CTR columns only
+ * \param out_ctr Optional output buffer for transformed training rows (may be NULL for fit-only)
+ * \param out_ctr_len Capacity of ``out_ctr`` in elements (must be >= ``nrow * (*out_num_cols)`` when ``out_ctr != NULL``)
+ * \param[out] out_num_cols Actual output column count written per row into ``out_ctr`` (may be NULL)
+ * \param[out] out_pool Output handle to the newly allocated ``CatCTRPoolHandle``; free with ``FLC_CatCTRPoolFree``
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_CatCTRFitTransform(const void* data,
+                                            int data_type,
+                                            int64_t nrow,
+                                            int32_t ncol,
+                                            int is_row_major,
+                                            const int32_t* cat_cols,
+                                            int32_t num_cat_cols,
+                                            const double* y,
+                                            const double* sample_weight,
+                                            const uint8_t* fold_ids,
+                                            int max_order,
+                                            int max_pairs,
+                                            const double* priors,
+                                            int num_priors,
+                                            int n_perms,
+                                            uint64_t seed,
+                                            int num_threads,
+                                            int out_dtype,
+                                            int copy_orig,
+                                            void* out_ctr,
+                                            int64_t out_ctr_len,
+                                            int32_t* out_num_cols,
+                                            CatCTRPoolHandle* out_pool);
+
+/*!
+ * \brief Fit a multiclass (or scalar when ``num_classes == 1``) CatBoost-style 1-way & 2-way categorical
+ *        CTR pool and transform training data using fold-clean out-of-fold (when ``fold_ids != NULL``) or
+ *        causal multi-permutation Ordered Target Statistics (when ``fold_ids == NULL``).
+ *
+ * For ``num_classes >= 2``, ``y`` must contain exact integer class indices in ``[0, num_classes)``, and each spec emits
+ * ``1 + num_classes * num_priors`` features in exact class-major, prior-minor order:
+ * ``[log1p(count), class0*prior0, ..., class0*prior_{P-1}, class1*prior0, ..., class_{C-1}*prior_{P-1}]``.
+ * Note: when candidate 2-way pairs exceed ``max_pairs``, pair ranking inspects training labels.
+ *
+ * \param data Pointer to dense input matrix (``C_API_DTYPE_FLOAT32`` or ``C_API_DTYPE_FLOAT64``)
+ * \param data_type Data type of ``data`` (``C_API_DTYPE_FLOAT32`` or ``C_API_DTYPE_FLOAT64``)
+ * \param nrow Number of rows
+ * \param ncol Number of columns
+ * \param is_row_major 1 if ``data`` is row-major, 0 if column-major
+ * \param cat_cols Array of 0-based categorical column indices of length ``num_cat_cols``
+ * \param num_cat_cols Number of categorical columns (must be >= 1)
+ * \param y Target values of length ``nrow`` (exact integers in ``[0, num_classes)`` when ``num_classes >= 2``)
+ * \param num_classes Number of target classes (``1`` for scalar binary/regression, or ``[2, 64]`` for multiclass)
+ * \param sample_weight Optional non-negative sample weights of length ``nrow`` (may be NULL)
+ * \param fold_ids Optional uint8 fold assignment array of length ``nrow`` for fold-clean OOF CTR (may be NULL)
+ * \param max_order Maximum combination order (0=auto, 1 for 1-way only, 2 for 1-way + 2-way pairs)
+ * \param max_pairs Maximum number of 2-way categorical pairs to include when ``max_order >= 2`` (< 0 uses auto policy)
+ * \param priors Optional smoothing priors of length ``num_priors`` (may be NULL)
+ * \param num_priors Number of smoothing priors in ``priors`` (< 0 uses auto policy; 0 defaults to {1.0, 10.0})
+ * \param n_perms Number of random permutations for Ordered Target Statistics when ``fold_ids`` is NULL (<= 0 defaults to 1)
+ * \param seed Random seed for OTS permutations
+ * \param num_threads Number of OpenMP threads (<= 0 uses default)
+ * \param out_dtype Output data type (``C_API_DTYPE_FLOAT32`` or ``C_API_DTYPE_FLOAT64``)
+ * \param copy_orig Non-zero to write ``[raw | ctr]`` into ``out_ctr``; 0 to write CTR columns only
+ * \param out_ctr Optional output buffer for transformed training rows (may be NULL for fit-only)
+ * \param out_ctr_len Capacity of ``out_ctr`` in elements (must be >= ``nrow * (*out_num_cols)`` when ``out_ctr != NULL``)
+ * \param[out] out_num_cols Actual output column count written per row into ``out_ctr`` (may be NULL)
+ * \param[out] out_pool Output handle to the newly allocated ``CatCTRPoolHandle``; free with ``FLC_CatCTRPoolFree``
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_CatCTRFitTransformMulticlass(const void* data,
+                                                      int data_type,
+                                                      int64_t nrow,
+                                                      int32_t ncol,
+                                                      int is_row_major,
+                                                      const int32_t* cat_cols,
+                                                      int32_t num_cat_cols,
+                                                      const double* y,
+                                                      int32_t num_classes,
+                                                      const double* sample_weight,
+                                                      const uint8_t* fold_ids,
+                                                      int max_order,
+                                                      int max_pairs,
+                                                      const double* priors,
+                                                      int num_priors,
+                                                      int n_perms,
+                                                      uint64_t seed,
+                                                      int num_threads,
+                                                      int out_dtype,
+                                                      int copy_orig,
+                                                      void* out_ctr,
+                                                      int64_t out_ctr_len,
+                                                      int32_t* out_num_cols,
+                                                      CatCTRPoolHandle* out_pool);
+
+/*!
+ * \brief Transform dense rows using a previously fitted ``CatCTRPoolHandle`` on CPU.
+ * \param pool_handle Fitted pool handle returned by ``FLC_CatCTRFitTransform`` or ``FLC_CatCTRFitTransformMulticlass``
+ * \param data Pointer to dense input matrix (``C_API_DTYPE_FLOAT32`` or ``C_API_DTYPE_FLOAT64``)
+ * \param data_type Data type of ``data`` (``C_API_DTYPE_FLOAT32`` or ``C_API_DTYPE_FLOAT64``)
+ * \param nrow Number of rows
+ * \param ncol Number of columns (must be >= pool's ``num_raw_features``)
+ * \param is_row_major 1 if ``data`` is row-major, 0 if column-major
+ * \param copy_orig Non-zero to write ``[raw | ctr]``; 0 to write CTR columns only
+ * \param out_dtype Output data type (``C_API_DTYPE_FLOAT32`` or ``C_API_DTYPE_FLOAT64``)
+ * \param out Pre-allocated row-major output buffer
+ * \param num_threads Number of OpenMP threads (<= 0 uses default)
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_CatCTRTransform(CatCTRPoolHandle pool_handle,
+                                         const void* data,
+                                         int data_type,
+                                         int64_t nrow,
+                                         int32_t ncol,
+                                         int is_row_major,
+                                         int copy_orig,
+                                         int out_dtype,
+                                         void* out,
+                                         int num_threads);
+
+/*!
+ * \brief Compute strictly nested fold-clean CatCTR features for a single outer CV fold
+ *        using the exact fixed 1-way/2-way/RSFC spec schema and priors of ``pool_handle``.
+ *
+ * Outer training rows (``outer_fold_ids[r] != target_fold``) receive inner ``inner_nfold``-fold
+ * OOF CTR statistics computed strictly from outer training rows, while validation rows
+ * (``outer_fold_ids[r] == target_fold``) receive full outer-training CTR lookups. Conditional on
+ * the fixed spec schema, priors, and any RSFC numeric bin edges stored in ``pool_handle``, neither
+ * labels ``y`` nor ``sample_weight`` on ``target_fold`` are ever read, keeping column schemas
+ * bit-for-bit aligned with ``pool_handle`` for single-booster merging and compression.
+ *
+ * \param pool_handle Fitted pool handle supplying the fixed spec schema and priors.
+ * \param data Pointer to dense input matrix (``C_API_DTYPE_FLOAT32`` or ``C_API_DTYPE_FLOAT64``).
+ * \param data_type Data type of ``data`` (``C_API_DTYPE_FLOAT32`` or ``C_API_DTYPE_FLOAT64``).
+ * \param nrow Number of rows (>= 2).
+ * \param ncol Number of columns (>= pool's ``num_raw_features``).
+ * \param is_row_major 1 if ``data`` is row-major, 0 if column-major.
+ * \param y Target vector of length ``nrow`` (values on ``target_fold`` are ignored).
+ * \param sample_weight Optional non-negative sample weights of length ``nrow`` (nullable).
+ * \param outer_fold_ids Outer CV fold labels of length ``nrow`` in ``[0, 255]``.
+ * \param target_fold Outer validation fold index in ``[0, 255]``.
+ * \param inner_nfold Number of inner CV folds in ``[2, 64]`` used to encode outer training rows.
+ * \param seed 64-bit RNG seed for inner fold shuffling.
+ * \param num_threads Number of OpenMP threads (<= 0 uses default).
+ * \param out_dtype Output data type (``C_API_DTYPE_FLOAT32`` or ``C_API_DTYPE_FLOAT64``).
+ * \param copy_orig Non-zero to write ``[raw | ctr]``; 0 to write CTR columns only.
+ * \param out_ctr Pre-allocated row-major output buffer.
+ * \param out_ctr_len Capacity of ``out_ctr`` in elements (must be >= ``nrow * out_width``).
+ * \return 0 when succeed, -1 when failure happens.
+ */
+FALCATA_C_EXPORT int FLC_CatCTRFitNestedFold(CatCTRPoolHandle pool_handle,
+                                             const void* data,
+                                             int data_type,
+                                             int64_t nrow,
+                                             int32_t ncol,
+                                             int is_row_major,
+                                             const double* y,
+                                             const double* sample_weight,
+                                             const uint8_t* outer_fold_ids,
+                                             int target_fold,
+                                             int inner_nfold,
+                                             uint64_t seed,
+                                             int num_threads,
+                                             int out_dtype,
+                                             int copy_orig,
+                                             void* out_ctr,
+                                             int64_t out_ctr_len);
+
+/*!
+ * \brief Fit a native CatCTRPool v3 supporting 1-way/2-way categorical CTR AND k-way Random Subset
+ *        Feature Compression (RSFC) over categorical and quantile-binned numeric columns.
+ *
+ * Each selected spec emits ``1 + num_targets * num_priors`` features (``log1p(count)`` plus one smoothed
+ * posterior per ``(target, prior)``). When ``num_cat_cols == 0`` (or ``max_order == -1``) and
+ * ``max_rsfc_specs > 0``, no 1-way/2-way categorical specs are emitted; if RSFC screening retains zero
+ * subsets (or ``nrow < 128``), ``*out_pool`` is set to ``NULL`` cleanly. When ``fold_ids`` is non-NULL
+ * with at least two distinct fold IDs, lookup statistics and RSFC numeric bin decisions/edges are computed
+ * strictly from each fold's complement; with fewer than two distinct fold IDs (or ``fold_ids == NULL``),
+ * training outputs fall back to Ordered Target Statistics (OTS). Note that supervised 2-way pair ranking
+ * (when candidate pairs exceed ``max_pairs``) and RSFC subset screening inspect positive-weight training
+ * labels globally before computing fold-complement statistics.
+ *
+ * Conservative output buffer preallocation width when ``out_ctr`` is non-NULL:
+ * ``(copy_orig ? ncol : 0) + (n_cat_specs + n_pair_specs + max_rsfc_specs) * (1 + num_classes * n_priors_eff)``,
+ * where ``n_cat_specs = (max_order == -1 ? 0 : num_cat_cols)``, ``n_pair_specs <= min(max_pairs_eff,
+ * n_cat_specs * (n_cat_specs - 1) / 2)``, and ``n_priors_eff`` is ``num_priors`` (or 3 for auto scalar,
+ * 1 for auto multiclass, 2 for default ``num_priors == 0``).
+ *
+ * \param data Input feature matrix (row-major or column-major)
+ * \param data_type Data type of ``data`` (``C_API_DTYPE_FLOAT32`` or ``C_API_DTYPE_FLOAT64``)
+ * \param nrow Number of rows (> 0)
+ * \param ncol Number of input columns (> 0)
+ * \param is_row_major 1 if ``data`` is row-major, 0 if column-major
+ * \param cat_cols Optional array of 0-based categorical column indices of length ``num_cat_cols`` (nullable when 0)
+ * \param num_cat_cols Number of categorical columns (>= 0)
+ * \param num_cols Optional array of 0-based numeric column indices eligible for RSFC binning (nullable when 0)
+ * \param num_num_cols Number of numeric columns (>= 0)
+ * \param y Target values of length ``nrow``
+ * \param num_classes Number of classes (1 for scalar binary/regression, 2..64 for multiclass)
+ * \param sample_weight Optional non-negative sample weights of length ``nrow`` (nullable)
+ * \param fold_ids Optional uint8 fold IDs of length ``nrow`` for fold-clean OOF CTR and fold-complement RSFC bins (nullable)
+ * \param max_order -1 (RSFC-only categorical hashing, no 1-way/2-way specs), 0 (auto), 1 (1-way only), or 2 (1-way + 2-way); ignored when ``num_cat_cols == 0``
+ * \param max_pairs Maximum 2-way categorical pairs (< 0 for auto); ignored when ``num_cat_cols == 0`` or ``max_order == -1``
+ * \param max_rsfc_specs Maximum number of k-way RSFC subsets to retain (0 disables RSFC; requires ``nrow >= 128``)
+ * \param rsfc_min_gain Minimum 2-fold CV gain above the strongest constituent required to keep an RSFC subset (>= 0)
+ * \param priors Optional array of positive smoothing priors (nullable for auto/default)
+ * \param num_priors Number of smoothing priors (< 0 for auto, 0 for default {1.0, 10.0})
+ * \param n_perms Number of random permutations for Ordered Target Statistics when ``fold_ids`` is NULL or has < 2 folds (>= 1)
+ * \param seed Deterministic RNG seed for OTS permutations and RSFC subset sampling
+ * \param num_threads Number of OpenMP threads (<= 0 uses default)
+ * \param out_dtype Output data type (``C_API_DTYPE_FLOAT32`` or ``C_API_DTYPE_FLOAT64``)
+ * \param copy_orig Non-zero to write ``[raw | ctr]`` into ``out_ctr``; 0 to write CTR columns only
+ * \param out_ctr Optional pre-allocated row-major output buffer (nullable for fit-only)
+ * \param out_ctr_len Capacity of ``out_ctr`` in elements (must be >= ``nrow * (*out_num_cols)`` when non-null)
+ * \param[out] out_num_cols Actual output column width written per row (nullable)
+ * \param[out] out_pool Output handle to newly allocated ``CatCTRPoolHandle`` (NULL if 0 specs selected; free with ``FLC_CatCTRPoolFree``)
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_CatCTRFitTransformV3(const void* data,
+                                              int data_type,
+                                              int64_t nrow,
+                                              int32_t ncol,
+                                              int is_row_major,
+                                              const int32_t* cat_cols,
+                                              int32_t num_cat_cols,
+                                              const int32_t* num_cols,
+                                              int32_t num_num_cols,
+                                              const double* y,
+                                              int32_t num_classes,
+                                              const double* sample_weight,
+                                              const uint8_t* fold_ids,
+                                              int max_order,
+                                              int max_pairs,
+                                              int32_t max_rsfc_specs,
+                                              double rsfc_min_gain,
+                                              const double* priors,
+                                              int num_priors,
+                                              int n_perms,
+                                              uint64_t seed,
+                                              int num_threads,
+                                              int out_dtype,
+                                              int copy_orig,
+                                              void* out_ctr,
+                                              int64_t out_ctr_len,
+                                              int32_t* out_num_cols,
+                                              CatCTRPoolHandle* out_pool);
+
+/*!
+ * \brief Extended ``FLC_CatCTRFitTransformV3`` adding ``pair_selection_mode`` (supervised target-variance
+ *        vs strictly unsupervised MI/joint-entropy pair ranking) and optional CUDA OTS execution.
+ *
+ * \param data Input feature matrix (row-major or column-major)
+ * \param data_type Data type of ``data`` (``C_API_DTYPE_FLOAT32`` or ``C_API_DTYPE_FLOAT64``)
+ * \param nrow Number of rows (> 0)
+ * \param ncol Number of input columns (> 0)
+ * \param is_row_major 1 if ``data`` is row-major, 0 if column-major
+ * \param cat_cols Optional array of 0-based categorical column indices of length ``num_cat_cols`` (nullable when 0)
+ * \param num_cat_cols Number of categorical columns (>= 0)
+ * \param num_cols Optional array of 0-based numeric column indices eligible for RSFC binning (nullable when 0)
+ * \param num_num_cols Number of numeric columns (>= 0)
+ * \param y Target values of length ``nrow``
+ * \param num_classes Number of classes (1 for scalar binary/regression, 2..64 for multiclass)
+ * \param sample_weight Optional non-negative sample weights of length ``nrow`` (nullable)
+ * \param fold_ids Optional uint8 fold IDs of length ``nrow`` for fold-clean OOF CTR and fold-complement RSFC bins (nullable)
+ * \param max_order -1 (RSFC-only), 0 (auto), 1 (1-way only), or 2 (1-way + 2-way)
+ * \param max_pairs Maximum 2-way categorical pairs (< 0 for auto)
+ * \param pair_selection_mode 0 for supervised target-variance ranking, 1 for strictly unsupervised MI/joint-entropy ranking
+ * \param max_rsfc_specs Maximum number of k-way RSFC subsets to retain (0 disables RSFC)
+ * \param rsfc_min_gain Minimum 2-fold CV gain above the strongest constituent required to keep an RSFC subset (>= 0)
+ * \param priors Optional array of positive smoothing priors (nullable for auto/default)
+ * \param num_priors Number of smoothing priors (< 0 for auto, 0 for default ``{1.0, 10.0}``)
+ * \param n_perms Number of random permutations for Ordered Target Statistics when ``fold_ids`` is NULL or has < 2 folds (>= 1)
+ * \param seed Deterministic RNG seed for OTS permutations, pair subsampling, and RSFC subset sampling
+ * \param num_threads Number of OpenMP threads (<= 0 uses default)
+ * \param use_cuda 1 to run GPU segmented prefix scan for causal OTS on CUDA builds, 0 for CPU
+ * \param gpu_device_id CUDA device ordinal (used when ``use_cuda != 0``)
+ * \param out_dtype Output data type (``C_API_DTYPE_FLOAT32`` or ``C_API_DTYPE_FLOAT64``)
+ * \param copy_orig Non-zero to write ``[raw | ctr]`` into ``out_ctr``; 0 to write CTR columns only
+ * \param out_ctr Optional pre-allocated row-major output buffer (nullable for fit-only)
+ * \param out_ctr_len Capacity of ``out_ctr`` in elements (must be >= ``nrow * (*out_num_cols)`` when non-null)
+ * \param[out] out_num_cols Actual output column width written per row (nullable)
+ * \param[out] out_pool Output handle to newly allocated ``CatCTRPoolHandle`` (NULL if 0 specs selected; free with ``FLC_CatCTRPoolFree``)
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_CatCTRFitTransformEx(const void* data,
+                                              int data_type,
+                                              int64_t nrow,
+                                              int32_t ncol,
+                                              int is_row_major,
+                                              const int32_t* cat_cols,
+                                              int32_t num_cat_cols,
+                                              const int32_t* num_cols,
+                                              int32_t num_num_cols,
+                                              const double* y,
+                                              int32_t num_classes,
+                                              const double* sample_weight,
+                                              const uint8_t* fold_ids,
+                                              int max_order,
+                                              int max_pairs,
+                                              int pair_selection_mode,
+                                              int32_t max_rsfc_specs,
+                                              double rsfc_min_gain,
+                                              const double* priors,
+                                              int num_priors,
+                                              int n_perms,
+                                              uint64_t seed,
+                                              int num_threads,
+                                              int use_cuda,
+                                              int gpu_device_id,
+                                              int out_dtype,
+                                              int copy_orig,
+                                              void* out_ctr,
+                                              int64_t out_ctr_len,
+                                              int32_t* out_num_cols,
+                                              CatCTRPoolHandle* out_pool);
+
+/*!
+ * \brief Fit a CatBoost-style 1-way + 2-way categorical CTR pool and emit ``n_perms`` separate
+ *        strictly causal Ordered Target Statistics training views (one per random permutation,
+ *        without cross-permutation LOO averaging). When ``use_cuda != 0`` on CUDA builds, runs
+ *        on GPU via CUB radix sort and segmented exclusive prefix scan.
+ *
+ * \param data Input feature matrix (``float32`` or ``float64``)
+ * \param data_type ``C_API_DTYPE_FLOAT32`` or ``C_API_DTYPE_FLOAT64``
+ * \param nrow Number of rows (> 0)
+ * \param ncol Number of columns (> 0)
+ * \param is_row_major 1 for C-contiguous row-major, 0 for column-major
+ * \param cat_cols Array of categorical column indices in ``[0, ncol)``
+ * \param num_cat_cols Number of categorical columns (> 0)
+ * \param y Target values of length ``nrow``
+ * \param num_classes 1 for binary/regression, or ``2..64`` for multiclass integer labels
+ * \param sample_weight Optional non-negative sample weights of length ``nrow`` (nullable)
+ * \param max_order 0 (auto), 1 (1-way), or 2 (1-way + 2-way)
+ * \param max_pairs Maximum number of 2-way pairs (-1 for auto)
+ * \param priors Smoothing priors array (each > 0), or NULL for default/auto
+ * \param num_priors Number of priors (-1 for auto, 0 for default ``{1.0, 10.0}``)
+ * \param n_perms Number of independent causal permutations (>= 1)
+ * \param seed Random seed for permutation generation
+ * \param num_threads OpenMP thread count (0 for default)
+ * \param use_cuda 1 to run GPU segmented prefix scan on CUDA builds, 0 for CPU
+ * \param gpu_device_id CUDA device ordinal (used when ``use_cuda != 0``)
+ * \param out_dtype ``C_API_DTYPE_FLOAT32`` or ``C_API_DTYPE_FLOAT64``
+ * \param copy_orig 1 to copy raw columns into ``[0, ncol)`` of every output buffer, 0 for CTR only
+ * \param out_perms Array of ``n_perms`` host output buffers (or NULL to fit pool only)
+ * \param out_perm_len Element capacity of each ``out_perms[p]`` buffer (>= ``nrow * (*out_num_cols)``)
+ * \param[out] out_num_cols Output column width written per row (nullable)
+ * \param[out] out_pool Output handle to fitted ``CatCTRPoolHandle`` (free with ``FLC_CatCTRPoolFree``)
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_CatCTRFitOrderedPerms(const void* data,
+                                               int data_type,
+                                               int64_t nrow,
+                                               int32_t ncol,
+                                               int is_row_major,
+                                               const int32_t* cat_cols,
+                                               int32_t num_cat_cols,
+                                               const double* y,
+                                               int32_t num_classes,
+                                               const double* sample_weight,
+                                               int max_order,
+                                               int max_pairs,
+                                               const double* priors,
+                                               int num_priors,
+                                               int n_perms,
+                                               uint64_t seed,
+                                               int num_threads,
+                                               int use_cuda,
+                                               int gpu_device_id,
+                                               int out_dtype,
+                                               int copy_orig,
+                                               void* const* out_perms,
+                                               int64_t out_perm_len,
+                                               int32_t* out_num_cols,
+                                               CatCTRPoolHandle* out_pool);
+
+/*!
+ * \brief Extended ``FLC_CatCTRFitOrderedPerms`` adding ``pair_selection_mode`` (0 for supervised
+ *        target-variance ranking, 1 for strictly unsupervised MI/joint-entropy ranking).
+ *
+ * \param data Input feature matrix (``float32`` or ``float64``)
+ * \param data_type ``C_API_DTYPE_FLOAT32`` or ``C_API_DTYPE_FLOAT64``
+ * \param nrow Number of rows (> 0)
+ * \param ncol Number of columns (> 0)
+ * \param is_row_major 1 for C-contiguous row-major, 0 for column-major
+ * \param cat_cols Array of categorical column indices in ``[0, ncol)``
+ * \param num_cat_cols Number of categorical columns (> 0)
+ * \param y Target values of length ``nrow``
+ * \param num_classes 1 for binary/regression, or ``2..64`` for multiclass integer labels
+ * \param sample_weight Optional non-negative sample weights of length ``nrow`` (nullable)
+ * \param max_order 0 (auto), 1 (1-way), or 2 (1-way + 2-way)
+ * \param max_pairs Maximum number of 2-way pairs (-1 for auto)
+ * \param pair_selection_mode 0 for supervised target-variance ranking, 1 for strictly unsupervised MI/joint-entropy ranking
+ * \param priors Smoothing priors array (each > 0), or NULL for default/auto
+ * \param num_priors Number of priors (-1 for auto, 0 for default ``{1.0, 10.0}``)
+ * \param n_perms Number of independent causal permutations (>= 1)
+ * \param seed Random seed for permutation generation and pair subsampling
+ * \param num_threads OpenMP thread count (0 for default)
+ * \param use_cuda 1 to run GPU segmented prefix scan on CUDA builds, 0 for CPU
+ * \param gpu_device_id CUDA device ordinal (used when ``use_cuda != 0``)
+ * \param out_dtype ``C_API_DTYPE_FLOAT32`` or ``C_API_DTYPE_FLOAT64``
+ * \param copy_orig 1 to copy raw columns into ``[0, ncol)`` of every output buffer, 0 for CTR only
+ * \param out_perms Array of ``n_perms`` host output buffers (or NULL to fit pool only)
+ * \param out_perm_len Element capacity of each ``out_perms[p]`` buffer (>= ``nrow * (*out_num_cols)``)
+ * \param[out] out_num_cols Output column width written per row (nullable)
+ * \param[out] out_pool Output handle to fitted ``CatCTRPoolHandle`` (free with ``FLC_CatCTRPoolFree``)
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_CatCTRFitOrderedPermsEx(const void* data,
+                                                 int data_type,
+                                                 int64_t nrow,
+                                                 int32_t ncol,
+                                                 int is_row_major,
+                                                 const int32_t* cat_cols,
+                                                 int32_t num_cat_cols,
+                                                 const double* y,
+                                                 int32_t num_classes,
+                                                 const double* sample_weight,
+                                                 int max_order,
+                                                 int max_pairs,
+                                                 int pair_selection_mode,
+                                                 const double* priors,
+                                                 int num_priors,
+                                                 int n_perms,
+                                                 uint64_t seed,
+                                                 int num_threads,
+                                                 int use_cuda,
+                                                 int gpu_device_id,
+                                                 int out_dtype,
+                                                 int copy_orig,
+                                                 void* const* out_perms,
+                                                 int64_t out_perm_len,
+                                                 int32_t* out_num_cols,
+                                                 CatCTRPoolHandle* out_pool);
+
+/*!
+ * \brief Register ``num_views`` aligned training Dataset feature views for per-tree rotating
+ *        Ordered Target Statistics (iteration ``t`` trains on ``views[t % num_views]`` without
+ *        re-scoring previous trees). Pass ``num_views == 0`` (or ``views == NULL``) to clear.
+ *
+ * \param handle Booster handle
+ * \param views Array of ``num_views`` Dataset handles aligned with the training dataset
+ * \param num_views Number of feature views (0 to clear, or >= 1)
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_BoosterSetFeatureViews(BoosterHandle handle,
+                                                const DatasetHandle* views,
+                                                int num_views);
+
+/*!
+ * \brief Query metadata of a ``CatCTRPoolHandle``.
+ * \param pool_handle Fitted pool handle
+ * \param[out] out_num_raw_features Number of raw input features (may be NULL)
+ * \param[out] out_num_ctr_features Number of generated CTR features (may be NULL)
+ * \param[out] out_num_specs Number of total 1-way, 2-way, and RSFC specs (may be NULL)
+ * \param[out] out_total_entries Total lookup table entries across all specs (may be NULL)
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_CatCTRPoolGetInfo(CatCTRPoolHandle pool_handle,
+                                           int32_t* out_num_raw_features,
+                                           int32_t* out_num_ctr_features,
+                                           int32_t* out_num_specs,
+                                           int64_t* out_total_entries);
+
+/*!
+ * \brief Query the number of target channels (``1`` for scalar, ``C`` for C-class multiclass) in a ``CatCTRPoolHandle``.
+ * \param pool_handle Fitted pool handle
+ * \param[out] out_num_targets Number of target channels (>= 1)
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_CatCTRPoolGetNumTargets(CatCTRPoolHandle pool_handle,
+                                                 int32_t* out_num_targets);
+
+/*!
+ * \brief Query the number of k-way RSFC specs stored in a ``CatCTRPoolHandle`` (0 for v1/v2 pools).
+ * \param pool_handle Fitted pool handle
+ * \param[out] out_num_rsfc_specs Number of k-way RSFC specs (>= 0)
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_CatCTRPoolGetNumRSFCSpecs(CatCTRPoolHandle pool_handle,
+                                                   int32_t* out_num_rsfc_specs);
+
+/*!
+ * \brief Free a ``CatCTRPoolHandle`` returned by ``FLC_CatCTRFitTransform``, ``FLC_CatCTRFitTransformMulticlass``,
+ *        or ``FLC_CatCTRFitTransformV3``.
+ * \param pool_handle Pool handle to free (NULL is a no-op)
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_CatCTRPoolFree(CatCTRPoolHandle pool_handle);
+
+/*!
+ * \brief Attach (or clear when ``pool_handle`` is NULL) an embedded CatBoost CTR pool on a Booster.
+ *
+ * The pool is cloned into the Booster, persisted automatically in ``.txt`` and ``.falb`` model files,
+ * and evaluated natively on raw inputs during both CPU and CUDA prediction (before any embedded oblique pool).
+ *
+ * \param handle Booster handle
+ * \param pool_handle Fitted ``CatCTRPoolHandle`` to attach, or NULL to detach
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_BoosterSetCatCTRPool(BoosterHandle handle,
+                                              CatCTRPoolHandle pool_handle);
+
+/*!
+ * \brief Query whether a Booster has an embedded CatBoost CTR pool.
+ * \param handle Booster handle
+ * \param[out] out_has_pool Set to 1 if a pool is attached, else 0 (may be NULL)
+ * \param[out] out_num_raw_features Set to raw input feature count when attached, else 0 (may be NULL)
+ * \param[out] out_num_ctr_features Set to generated CTR feature count when attached, else 0 (may be NULL)
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_BoosterHasCatCTRPool(BoosterHandle handle,
+                                              int* out_has_pool,
+                                              int32_t* out_num_raw_features,
+                                              int32_t* out_num_ctr_features);
+
+/*!
+ * \brief Create a native C++ additive-residual ``CompositeBoosting`` Booster combining an optional
+ *        primary Booster and a secondary Booster (e.g., piecewise-constant primary + clipped
+ *        ``linear_tree=true`` secondary) with a single final objective ``ConvertOutput`` call.
+ *
+ * The resulting Booster supports single-call CPU prediction, ``FLC_BoosterSaveModel`` (text),
+ * ``FLC_BoosterSaveModelToBinary`` / ``FLC_BoosterSaveModelToBinaryOwned`` (``FLCC`` binary),
+ * ``FLC_BoosterCreateFromModelfile``, ``FLC_BoosterCreateFromBinary``, and ``FLC_CompressAuto``.
+ * Unsupported operations (raising an error): ``pred_contrib`` / TreeSHAP, ``pred_leaf``, partial
+ * iteration slicing, CUDA prediction, training / refit, and ``FLC_BoosterGetLeafValue`` / ``SetLeafValue``.
+ *
+ * \param primary_handle Optional primary GBDT ``BoosterHandle`` (may be NULL for secondary-only)
+ * \param secondary_handle Secondary GBDT ``BoosterHandle`` (must be non-NULL)
+ * \param has_clip_bounds Non-zero to clamp the secondary raw margin to ``[clip_lo, clip_hi]``
+ * \param clip_lo Lower clip bound (used when ``has_clip_bounds != 0``; must be finite and <= ``clip_hi``)
+ * \param clip_hi Upper clip bound (used when ``has_clip_bounds != 0``; must be finite)
+ * \param fallback_intercept Constant margin baseline used when ``primary_handle == NULL`` (must be finite)
+ * \param objective_str Optional objective string override (e.g. ``"regression"``, ``"binary sigmoid:1"``, ``"poisson"``; NULL or empty inherits from primary/secondary)
+ * \param[out] out_handle Newly allocated composite ``BoosterHandle`` (free with ``FLC_BoosterFree``)
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_BoosterCreateCompositeAdditive(BoosterHandle primary_handle,
+                                                        BoosterHandle secondary_handle,
+                                                        int has_clip_bounds,
+                                                        double clip_lo,
+                                                        double clip_hi,
+                                                        double fallback_intercept,
+                                                        const char* objective_str,
+                                                        BoosterHandle* out_handle);
+
+/*!
+ * \brief Create a native C++ L2 residual stacked ``CompositeBoosting`` Booster combining an L1
+ *        strided GBDT (``K`` family margins per row, with any embedded feature pools) and an L2
+ *        residual GBDT with a single final objective ``ConvertOutput`` call.
+ *
+ * Evaluates ``fam_raw = l1(X)``, ``fam_scaled = fam_raw * sig_scale``,
+ * ``z_l1 = dot(fam_scaled, weights) + intercept``, assembles the L2 feature vector
+ * ``[z_l1, std(fam_scaled), min, max, spread, fam_scaled[0..K-1], X[top_col_indices]]`` natively
+ * in C++, evaluates ``delta = l2_residual(meta)``, adds ``(z_l1 / sig_scale) + delta``, and
+ * applies the objective transform once.
+ *
+ * Unsupported operations (raising an error): ``pred_contrib`` / TreeSHAP, ``pred_leaf``, partial
+ * iteration slicing, CUDA prediction, training / refit, and ``FLC_BoosterGetLeafValue`` / ``SetLeafValue``.
+ *
+ * \param l1_strided_handle L1 strided GBDT ``BoosterHandle`` outputting ``num_weights`` margins/row
+ * \param l2_residual_handle L2 residual scalar GBDT ``BoosterHandle`` expecting ``5 + num_weights + num_top_cols`` features
+ * \param weights Array of ``num_weights`` finite L1 blend weights
+ * \param num_weights Number of L1 families (> 0)
+ * \param intercept Finite L1 linear blend intercept
+ * \param sig_scale Positive finite sigmoid scale (1.0 for standard binary/regression)
+ * \param top_col_indices Optional array of ``num_top_cols`` raw column indices in ``[0, num_raw_features)`` (nullable when 0)
+ * \param num_top_cols Number of pass-through raw features (>= 0)
+ * \param objective_str Optional objective string override (NULL or empty inherits from ``l2_residual_handle``)
+ * \param[out] out_handle Newly allocated composite ``BoosterHandle`` (free with ``FLC_BoosterFree``)
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_BoosterCreateCompositeL2Stack(BoosterHandle l1_strided_handle,
+                                                       BoosterHandle l2_residual_handle,
+                                                       const double* weights,
+                                                       int num_weights,
+                                                       double intercept,
+                                                       double sig_scale,
+                                                       const int32_t* top_col_indices,
+                                                       int num_top_cols,
+                                                       const char* objective_str,
+                                                       BoosterHandle* out_handle);
+
+/*!
+ * \brief Query whether a ``BoosterHandle`` wraps a native C++ ``CompositeBoosting``.
+ *
+ * \param handle Booster handle
+ * \param[out] out_is_composite Set to 1 if composite, 0 otherwise (may be NULL)
+ * \param[out] out_kind Set to 0 (additive_residual), 1 (l2_residual_stack), or -1 if non-composite (may be NULL)
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_BoosterIsComposite(BoosterHandle handle,
+                                            int* out_is_composite,
+                                            int* out_kind);
+
+/*!
+ * \brief Serialize a ``CatCTRPoolHandle`` to a UTF-8 text string.
+ *
+ * Call first with ``buffer_len == 0`` (and ``out_str == NULL``) to query the required buffer
+ * length ``*out_len`` (including trailing NUL byte), then allocate and call again.
+ *
+ * \param pool_handle Fitted pool handle
+ * \param buffer_len Length of ``out_str`` buffer in bytes (0 to query required size)
+ * \param[out] out_len Required buffer length in bytes (including NUL terminator)
+ * \param[out] out_str Output buffer of length ``buffer_len`` (may be NULL when ``buffer_len == 0``)
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_CatCTRPoolToString(CatCTRPoolHandle pool_handle,
+                                            int64_t buffer_len,
+                                            int64_t* out_len,
+                                            char* out_str);
+
+/*!
+ * \brief Deserialize a ``CatCTRPoolHandle`` from a text string produced by ``FLC_CatCTRPoolToString``.
+ * \param pool_str NUL-terminated serialized CatCTR pool string
+ * \param[out] out_pool Output handle; free with ``FLC_CatCTRPoolFree``
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_CatCTRPoolFromString(const char* pool_str,
+                                              CatCTRPoolHandle* out_pool);
+
+/*! \brief Handle to a fitted embedded FeaturePool (pairwise numeric interactions + group-by aggregations). */
+typedef void* FeaturePoolHandle;
+
+/*!
+ * \brief Fit a native C++ FeaturePool (top-K pairwise numeric interactions + fold-clean empirical-Bayes
+ *        group-by aggregations) and optionally transform training rows.
+ *
+ * If no candidate interaction or group-by pair exceeds the signal threshold, ``*out_pool`` is set to NULL
+ * and ``*out_num_cols`` is set to ``copy_orig ? ncol : 0`` without error.
+ *
+ * \param data Pointer to dense input matrix (``C_API_DTYPE_FLOAT32`` or ``C_API_DTYPE_FLOAT64``)
+ * \param data_type Data type of ``data`` (``C_API_DTYPE_FLOAT32`` or ``C_API_DTYPE_FLOAT64``)
+ * \param nrow Number of rows (> 0)
+ * \param ncol Number of input columns (> 0)
+ * \param is_row_major 1 if ``data`` is row-major, 0 if column-major
+ * \param num_cols Optional array of 0-based numeric column indices of length ``num_num_cols`` (nullable when 0)
+ * \param num_num_cols Number of numeric columns (>= 0)
+ * \param cat_cols Optional array of 0-based categorical column indices of length ``num_cat_cols`` (nullable when 0)
+ * \param num_cat_cols Number of categorical columns (>= 0)
+ * \param y Optional target values of length ``nrow`` for supervised interaction selection (nullable)
+ * \param num_classes Number of classes (1 for scalar regression/binary, >= 2 for multiclass ANOVA scoring)
+ * \param fold_ids Optional uint8 fold assignment array of length ``nrow`` for fold-clean OOF group-by stats (nullable)
+ * \param max_interactions Maximum number of pairwise numeric interaction features to emit (>= 0)
+ * \param max_groupby_pairs Maximum number of ``(cat, num)`` group-by pairs to emit (5 features each in v2; >= 0)
+ * \param groupby_prior Positive empirical-Bayes shrinkage prior for group-by mean/std (> 0; e.g. 5.0)
+ * \param min_interaction_gain Minimum signal gain above main effects required to retain an interaction (>= 0)
+ * \param num_threads Number of OpenMP threads (<= 0 uses default)
+ * \param out_dtype Output data type (``C_API_DTYPE_FLOAT32`` or ``C_API_DTYPE_FLOAT64``)
+ * \param copy_orig Non-zero to write ``[input | generated]`` into ``out_buf``; 0 to write generated columns only
+ * \param out_buf Optional pre-allocated row-major output buffer (nullable for fit-only)
+ * \param out_buf_len Capacity of ``out_buf`` in elements (must be >= ``nrow * ((copy_orig ? ncol : 0) + max_interactions + 5 * max_groupby_pairs)`` in the worst case when non-null)
+ * \param[out] out_num_cols Actual output column count written per row (nullable)
+ * \param[out] out_pool Output handle to newly allocated ``FeaturePoolHandle`` (NULL if 0 features selected)
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_FeaturePoolFitTransform(const void* data,
+                                                 int data_type,
+                                                 int64_t nrow,
+                                                 int32_t ncol,
+                                                 int is_row_major,
+                                                 const int32_t* num_cols,
+                                                 int32_t num_num_cols,
+                                                 const int32_t* cat_cols,
+                                                 int32_t num_cat_cols,
+                                                 const double* y,
+                                                 int32_t num_classes,
+                                                 const uint8_t* fold_ids,
+                                                 int32_t max_interactions,
+                                                 int32_t max_groupby_pairs,
+                                                 double groupby_prior,
+                                                 double min_interaction_gain,
+                                                 int num_threads,
+                                                 int out_dtype,
+                                                 int copy_orig,
+                                                 void* out_buf,
+                                                 int64_t out_buf_len,
+                                                 int32_t* out_num_cols,
+                                                 FeaturePoolHandle* out_pool);
+
+/*!
+ * \brief Transform dense rows using a previously fitted ``FeaturePoolHandle`` on CPU.
+ * \param pool_handle Fitted pool handle returned by ``FLC_FeaturePoolFitTransform``
+ * \param data Pointer to dense input matrix (``C_API_DTYPE_FLOAT32`` or ``C_API_DTYPE_FLOAT64``)
+ * \param data_type Data type of ``data`` (``C_API_DTYPE_FLOAT32`` or ``C_API_DTYPE_FLOAT64``)
+ * \param nrow Number of rows
+ * \param ncol Number of columns (must be >= pool's ``num_input_features``)
+ * \param is_row_major 1 if ``data`` is row-major, 0 if column-major
+ * \param copy_orig Non-zero to write ``[input | generated]``; 0 to write generated columns only
+ * \param out_dtype Output data type (``C_API_DTYPE_FLOAT32`` or ``C_API_DTYPE_FLOAT64``)
+ * \param out Pre-allocated row-major output buffer
+ * \param out_len Capacity of ``out`` in elements (must be >= ``nrow * ((copy_orig ? num_in : 0) + num_gen)``)
+ * \param num_threads Number of OpenMP threads (<= 0 uses default)
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_FeaturePoolTransform(FeaturePoolHandle pool_handle,
+                                              const void* data,
+                                              int data_type,
+                                              int64_t nrow,
+                                              int32_t ncol,
+                                              int is_row_major,
+                                              int copy_orig,
+                                              int out_dtype,
+                                              void* out,
+                                              int64_t out_len,
+                                              int num_threads);
+
+/*!
+ * \brief Query metadata of a ``FeaturePoolHandle``.
+ * \param pool_handle Fitted pool handle
+ * \param[out] out_num_input_features Number of input features expected by this pool (nullable)
+ * \param[out] out_num_generated_features Number of generated features appended by this pool (nullable)
+ * \param[out] out_num_interactions Number of pairwise numeric interaction features (nullable)
+ * \param[out] out_num_groupby Number of ``(cat, num)`` group-by specs (5 features each in v2, 3 in v1; nullable)
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_FeaturePoolGetInfo(FeaturePoolHandle pool_handle,
+                                            int32_t* out_num_input_features,
+                                            int32_t* out_num_generated_features,
+                                            int32_t* out_num_interactions,
+                                            int32_t* out_num_groupby);
+
+/*!
+ * \brief Fit a native C++/CUDA ``EmbeddedFeaturePool`` v3 (2-stage top-48 pairwise interactions, fold-clean
+ *        empirical-Bayes group-by aggregations with optional low-cardinality integer dual-view, native
+ *        frequency encoding, and unsupervised binary/continuous row-wise summaries) and optionally transform data.
+ * \param data Pointer to dense input matrix (``C_API_DTYPE_FLOAT32`` or ``C_API_DTYPE_FLOAT64``)
+ * \param data_type Data type of ``data`` (``C_API_DTYPE_FLOAT32`` or ``C_API_DTYPE_FLOAT64``)
+ * \param nrow Number of rows
+ * \param ncol Number of input columns
+ * \param is_row_major 1 if ``data`` is row-major, 0 if column-major
+ * \param num_cols Array of numeric column indices in ``[0, ncol)`` (nullable when ``num_num_cols == 0``)
+ * \param num_num_cols Length of ``num_cols``
+ * \param cat_cols Array of categorical column indices in ``[0, ncol)`` (nullable when ``num_cat_cols == 0``)
+ * \param num_cat_cols Length of ``cat_cols``
+ * \param y Target array of length ``nrow`` (nullable when ``max_interactions == 0``)
+ * \param num_classes 1 for regression/binary, ``>= 2`` for multiclass
+ * \param fold_ids Optional fold assignments of length ``nrow`` (nullable for LOO fallback)
+ * \param max_interactions Maximum pairwise numeric interactions to retain (>= 0)
+ * \param max_groupby_pairs Maximum group-by pairs to retain (>= 0)
+ * \param groupby_prior Positive empirical-Bayes shrinkage prior (> 0)
+ * \param min_interaction_gain Minimum signal gain above stronger constituent feature (>= 0)
+ * \param max_freq_cols Maximum categorical / low-card integer frequency-encoding columns (>= 0)
+ * \param enable_row_stats Row-summary mode: 0 = off, 1 = binary-indicator + standardized numeric summaries, 2 = standardized numeric summaries only
+ * \param enable_low_card_int_groupby Non-zero to expose low-card discrete integers (3..32) as group-by keys
+ * \param num_threads Number of OpenMP threads (<= 0 uses default)
+ * \param out_dtype Output buffer dtype (``C_API_DTYPE_FLOAT32`` or ``C_API_DTYPE_FLOAT64``)
+ * \param copy_orig Non-zero to copy raw input columns into the leading columns of ``out_buf``
+ * \param out_buf Optional pre-allocated row-major output buffer (nullable)
+ * \param out_buf_len Capacity of ``out_buf`` in elements when non-null
+ * \param[out] out_num_cols Actual output column count written per row (nullable)
+ * \param[out] out_pool Output handle to newly allocated ``FeaturePoolHandle`` (NULL if 0 features selected)
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_FeaturePoolFitTransformV3(const void* data,
+                                                   int data_type,
+                                                   int64_t nrow,
+                                                   int32_t ncol,
+                                                   int is_row_major,
+                                                   const int32_t* num_cols,
+                                                   int32_t num_num_cols,
+                                                   const int32_t* cat_cols,
+                                                   int32_t num_cat_cols,
+                                                   const double* y,
+                                                   int32_t num_classes,
+                                                   const uint8_t* fold_ids,
+                                                   int32_t max_interactions,
+                                                   int32_t max_groupby_pairs,
+                                                   double groupby_prior,
+                                                   double min_interaction_gain,
+                                                   int32_t max_freq_cols,
+                                                   int enable_row_stats,
+                                                   int enable_low_card_int_groupby,
+                                                   int num_threads,
+                                                   int out_dtype,
+                                                   int copy_orig,
+                                                   void* out_buf,
+                                                   int64_t out_buf_len,
+                                                   int32_t* out_num_cols,
+                                                   FeaturePoolHandle* out_pool);
+
+/*!
+ * \brief Query extended v3 metadata of a ``FeaturePoolHandle``.
+ * \param pool_handle Fitted pool handle
+ * \param[out] out_num_input_features Number of input columns expected (nullable)
+ * \param[out] out_num_generated_features Total generated features appended (nullable)
+ * \param[out] out_num_interactions Number of pairwise interaction features (nullable)
+ * \param[out] out_num_groupby Number of group-by specs (nullable)
+ * \param[out] out_num_freq Number of frequency-encoding features (nullable)
+ * \param[out] out_num_row_stats Number of row-wise statistical summary features (nullable)
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_FeaturePoolGetInfoV3(FeaturePoolHandle pool_handle,
+                                              int32_t* out_num_input_features,
+                                              int32_t* out_num_generated_features,
+                                              int32_t* out_num_interactions,
+                                              int32_t* out_num_groupby,
+                                              int32_t* out_num_freq,
+                                              int32_t* out_num_row_stats);
+
+/*!
+ * \brief Fit a native EmbeddedFeaturePool v4 (adds per-column minimum cardinality filtering for
+ *        frequency encoding and unsupervised TF-IDF row-L2-normalized sparse Truncated SVD over
+ *        missingness + binary + top-frequency categorical one-hot indicators) and optionally transform ``data``.
+ *
+ * \param data Pointer to dense input matrix (float32 or float64)
+ * \param data_type ``C_API_DTYPE_FLOAT32`` or ``C_API_DTYPE_FLOAT64``
+ * \param nrow Number of rows (> 0)
+ * \param ncol Number of input columns (> 0)
+ * \param is_row_major Non-zero if row-major, 0 if column-major
+ * \param num_cols Array of numeric column indices (nullable when ``num_num_cols == 0``)
+ * \param num_num_cols Length of ``num_cols`` (>= 0)
+ * \param cat_cols Array of categorical column indices (nullable when ``num_cat_cols == 0``)
+ * \param num_cat_cols Length of ``cat_cols`` (>= 0)
+ * \param y Target vector of length ``nrow`` (nullable for unsupervised-only pools)
+ * \param num_classes Number of classes (1 for regression/binary, ``2..1024`` for multiclass)
+ * \param fold_ids Optional uint8 fold IDs of length ``nrow`` for fold-clean OOF statistics (nullable)
+ * \param max_interactions Maximum pairwise numeric interactions to retain (>= 0)
+ * \param max_groupby_pairs Maximum group-by pairs to retain (>= 0)
+ * \param groupby_prior Positive empirical-Bayes shrinkage prior (> 0)
+ * \param min_interaction_gain Minimum signal gain above stronger constituent feature (>= 0)
+ * \param max_freq_cols Maximum frequency-encoding columns (>= 0)
+ * \param min_freq_cardinality Minimum distinct-value cardinality per frequency-encoded column (>= 2)
+ * \param enable_row_stats Row-summary mode: 0 = off, 1 = binary-IDF + continuous z-score, 2 = continuous z-score only
+ * \param enable_low_card_int_groupby Non-zero to expose low-card discrete integers (3..32) as group-by keys
+ * \param svd_rank Target sparse Truncated SVD rank (0 = off, ``1..32``)
+ * \param svd_max_terms Maximum sparse indicator vocabulary size (0 uses default 4096)
+ * \param svd_seed Deterministic SplitMix64 seed for randomized SVD sketch
+ * \param num_threads Number of OpenMP threads (<= 0 uses default)
+ * \param out_dtype Output buffer dtype (``C_API_DTYPE_FLOAT32`` or ``C_API_DTYPE_FLOAT64``)
+ * \param copy_orig Non-zero to copy raw input columns into the leading columns of ``out_buf``
+ * \param out_buf Optional pre-allocated row-major output buffer (nullable)
+ * \param out_buf_len Capacity of ``out_buf`` in elements when non-null
+ * \param[out] out_num_cols Actual output column count written per row (nullable)
+ * \param[out] out_pool Output handle to newly allocated ``FeaturePoolHandle`` (NULL if 0 features selected)
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_FeaturePoolFitTransformV4(const void* data,
+                                                   int data_type,
+                                                   int64_t nrow,
+                                                   int32_t ncol,
+                                                   int is_row_major,
+                                                   const int32_t* num_cols,
+                                                   int32_t num_num_cols,
+                                                   const int32_t* cat_cols,
+                                                   int32_t num_cat_cols,
+                                                   const double* y,
+                                                   int32_t num_classes,
+                                                   const uint8_t* fold_ids,
+                                                   int32_t max_interactions,
+                                                   int32_t max_groupby_pairs,
+                                                   double groupby_prior,
+                                                   double min_interaction_gain,
+                                                   int32_t max_freq_cols,
+                                                   int32_t min_freq_cardinality,
+                                                   int enable_row_stats,
+                                                   int enable_low_card_int_groupby,
+                                                   int32_t svd_rank,
+                                                   int32_t svd_max_terms,
+                                                   uint64_t svd_seed,
+                                                   int num_threads,
+                                                   int out_dtype,
+                                                   int copy_orig,
+                                                   void* out_buf,
+                                                   int64_t out_buf_len,
+                                                   int32_t* out_num_cols,
+                                                   FeaturePoolHandle* out_pool);
+
+/*!
+ * \brief Query extended v4 metadata of a ``FeaturePoolHandle`` (including sparse SVD rank).
+ * \param pool_handle Fitted pool handle
+ * \param[out] out_num_input_features Number of input columns expected (nullable)
+ * \param[out] out_num_generated_features Total generated features appended (nullable)
+ * \param[out] out_num_interactions Number of pairwise interaction features (nullable)
+ * \param[out] out_num_groupby Number of group-by specs (nullable)
+ * \param[out] out_num_freq Number of frequency-encoding features (nullable)
+ * \param[out] out_num_row_stats Number of row-wise statistical summary features (nullable)
+ * \param[out] out_svd_rank Number of sparse Truncated SVD components (nullable)
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_FeaturePoolGetInfoV4(FeaturePoolHandle pool_handle,
+                                              int32_t* out_num_input_features,
+                                              int32_t* out_num_generated_features,
+                                              int32_t* out_num_interactions,
+                                              int32_t* out_num_groupby,
+                                              int32_t* out_num_freq,
+                                              int32_t* out_num_row_stats,
+                                              int32_t* out_svd_rank);
+
+/*!
+ * \brief Auto-detect and/or parse a column of UTF-8 datetime strings into 6 numeric calendar features natively in C++.
+ *
+ * Extracts ``[epoch_days, year, month, day, day_of_week, day_of_year]`` per row (writing NaN for missing,
+ * unparsable, or out-of-range years outside ``[1900, 2150]``). Supported formats: 1 = ``YYYY-MM-DD``/``YYYY/MM/DD``,
+ * 2 = ``DD-MM-YYYY``/``DD/MM/YYYY``, 3 = ``MM-DD-YYYY``/``MM/DD/YYYY`` (with optional ``HH:MM[:SS[.fff]]`` and
+ * ``Z``/``±HH:MM``/``±HHMM`` timezone offset converted to UTC in ``epoch_days``). When auto-detecting ambiguous
+ * ``DD-MM`` vs ``MM-DD`` dates where both parse equally well, day-first (format 2) is chosen.
+ * \param strings Array of ``n_rows`` NUL-terminated UTF-8 C strings (entries may be NULL or empty)
+ * \param n_rows Number of rows (>= 0)
+ * \param format_hint 0 to auto-detect, or fixed format ID in ``{1, 2, 3}``
+ * \param[out] out_detected_format Detected (or echoed) format ID (0 if auto-detect determined non-datetime)
+ * \param[out] out_features Pre-allocated row-major buffer of length >= ``6 * n_rows`` (nullable to probe format only)
+ * \param out_len Capacity of ``out_features`` in ``double`` elements
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_ParseDatetimeStrings(const char* const* strings,
+                                              int64_t n_rows,
+                                              int32_t format_hint,
+                                              int32_t* out_detected_format,
+                                              double* out_features,
+                                              int64_t out_len);
+
+/*!
+ * \brief Free a ``FeaturePoolHandle`` returned by ``FLC_FeaturePoolFitTransform``,
+ * ``FLC_FeaturePoolFitTransformV3``, or ``FLC_FeaturePoolFromString``.
+ * \param pool_handle Pool handle to free (NULL is a no-op)
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_FeaturePoolFree(FeaturePoolHandle pool_handle);
+
+/*!
+ * \brief Attach (or clear when ``pool_handle`` is NULL) an embedded FeaturePool on a Booster.
+ *
+ * When composing pools, attach in reverse execution order: ObliquePool -> FeaturePool -> CatCTRPool.
+ *
+ * \param handle Booster handle
+ * \param pool_handle Fitted ``FeaturePoolHandle`` to attach, or NULL to detach
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_BoosterSetFeaturePool(BoosterHandle handle,
+                                               FeaturePoolHandle pool_handle);
+
+/*!
+ * \brief Query whether a Booster has an embedded FeaturePool.
+ * \param handle Booster handle
+ * \param[out] out_has_pool Set to 1 if attached, else 0 (nullable)
+ * \param[out] out_num_input_features Set to input feature count when attached, else 0 (nullable)
+ * \param[out] out_num_generated_features Set to generated feature count when attached, else 0 (nullable)
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_BoosterHasFeaturePool(BoosterHandle handle,
+                                               int* out_has_pool,
+                                               int32_t* out_num_input_features,
+                                               int32_t* out_num_generated_features);
+
+/*!
+ * \brief Serialize a ``FeaturePoolHandle`` to a UTF-8 text string.
+ * \param pool_handle Fitted pool handle
+ * \param buffer_len Length of ``out_str`` buffer in bytes (0 to query required size)
+ * \param[out] out_len Required buffer length in bytes (including NUL terminator)
+ * \param[out] out_str Output buffer of length ``buffer_len`` (nullable when ``buffer_len == 0``)
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_FeaturePoolToString(FeaturePoolHandle pool_handle,
+                                             int64_t buffer_len,
+                                             int64_t* out_len,
+                                             char* out_str);
+
+/*!
+ * \brief Deserialize a ``FeaturePoolHandle`` from UTF-8 text produced by ``FLC_FeaturePoolToString``.
+ * \param pool_str NUL-terminated UTF-8 string containing a ``feature_pool:`` section
+ * \param[out] out_pool Output handle to newly allocated ``FeaturePoolHandle``; free with ``FLC_FeaturePoolFree``
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_FeaturePoolFromString(const char* pool_str,
+                                               FeaturePoolHandle* out_pool);
+
+/*!
+ * \brief Detect exact Tomek links (mutual opposite-class 1-NN pairs) on GPU or CPU.
+ *
+ * Writes a uint8_t ``row_mult`` keep vector ``out_keep_mult[0..num_rows-1]`` where
+ * 1 = keep row and 0 = removed Tomek link, ready to pass to ``FLC_BoosterSetRowMult``.
+ *
+ * \param X Row-major float32 feature matrix (``num_rows * num_features``)
+ * \param y Float32 binary labels (``num_rows``; values > 0.5 are positive)
+ * \param num_rows Number of rows
+ * \param num_features Number of features (> 0)
+ * \param standardize Non-zero to z-score each feature (ignoring non-finite entries)
+ * \param remove_mode 0 = remove majority endpoint only; 1 = remove both endpoints
+ * \param device_type 0 = auto (CUDA if available, else CPU), 1 = CPU, 2 = CUDA
+ * \param[out] out_keep_mult Output uint8_t buffer of length ``num_rows`` (1 = keep, 0 = remove)
+ * \param[out] out_num_links Optional output count of detected Tomek link pairs
+ * \param[out] out_elapsed_ms Optional output wall-clock time in milliseconds
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_FindTomekLinks(const float* X,
+                                        const float* y,
+                                        int32_t num_rows,
+                                        int32_t num_features,
+                                        int standardize,
+                                        int remove_mode,
+                                        int device_type,
+                                        uint8_t* out_keep_mult,
+                                        int32_t* out_num_links,
+                                        double* out_elapsed_ms);
+
+/*!
+ * \brief Single-pass Tomek Links detector on GPU or CPU with cross-fold exemption tracking.
+ *
+ * Identical to ``FLC_FindTomekLinks``, plus when ``fold_ids`` and ``out_exempt_fold`` are non-NULL,
+ * records the partner's fold in ``out_exempt_fold[q]`` for cross-fold dropped rows (255 = none) so
+ * CV members never suffer held-out-label-driven removals (note: does not re-run 1-NN per fold).
+ */
+FALCATA_C_EXPORT int FLC_FindTomekLinksCV(const float* X,
+                                          const float* y,
+                                          const uint8_t* fold_ids,
+                                          int32_t num_rows,
+                                          int32_t num_features,
+                                          int standardize,
+                                          int remove_mode,
+                                          int device_type,
+                                          uint8_t* out_keep_mult,
+                                          uint8_t* out_exempt_fold,
+                                          int32_t* out_num_links,
+                                          double* out_elapsed_ms);
+
+/*!
+ * \brief Generate a unified uint8_t ``row_mult[0..num_data-1]`` vector using Falcata's
+ *        stateless Philox4x32-10 generators (exact CPU/CUDA parity for all policies except
+ *        normal-approximation stochastic ROS with target multiplier > 21, which uses the same
+ *        Philox stream subject to single-precision transcendental rounding).
+ *
+ * \param policy 0 = all ones, 1 = subsample (param = fraction), 2 = bootstrap Poisson(1),
+ *               3 = fold mask (uses ``fold_ids`` & ``holdout_fold``),
+ *               4 = balanced RUS (uses ``labels`` & ``param`` = target min:maj ratio),
+ *               5 = balanced ROS (uses ``labels``, ``param`` = target min:maj ratio, ``stochastic``)
+ * \param num_data Number of rows
+ * \param labels Optional float32 binary labels (required for policies 4 and 5)
+ * \param fold_ids Optional uint8_t fold assignments (required for policy 3)
+ * \param holdout_fold Fold ID to exclude (for policy 3)
+ * \param param Policy parameter (fraction for policy 1, ratio for policies 4 and 5; for 4 and 5 a value <= 0
+ *              selects the adaptive auto ratio ``min(0.5, max(0.05, 5 * minority_rate))``)
+ * \param stochastic Non-zero for stochastic Poisson ROS (policy 5), 0 for deterministic floor/ceil
+ * \param seed RNG seed
+ * \param stream_id Stream/member index for independent draws
+ * \param device_type 0 = auto (CPU), 1 = CPU, 2 = CUDA
+ * \param[out] out_row_mult Output uint8_t buffer of length ``num_data``
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_BuildRowMult(int32_t policy,
+                                      int32_t num_data,
+                                      const float* labels,
+                                      const uint8_t* fold_ids,
+                                      uint8_t holdout_fold,
+                                      double param,
+                                      int stochastic,
+                                      uint32_t seed,
+                                      uint32_t stream_id,
+                                      int device_type,
+                                      uint8_t* out_row_mult);
+
 #if !defined(__cplusplus) && (!defined(__STDC__) || (__STDC_VERSION__ < 199901L))
 /*! \brief Inline specifier no-op in C using standards before C99. */
 #define INLINE_FUNCTION
@@ -2876,5 +6895,2565 @@ FALCATA_C_EXPORT int FLC_ObliqueTransform(const void* data,
  * \param msg Error message
  */
 FALCATA_C_EXPORT void FLC_SetLastError(const char* msg);
+
+/* ===== Model Compression APIs ===== */
+
+/*! \brief Handle of an Algebraic Decision Diagram (ADD) compressed model. */
+typedef void* AddModelHandle;
+/*! \brief Handle of a QuickScorer / v-QuickScorer / RapidScorer compressed model. */
+typedef void* QuickScorerHandle;
+/*! \brief Handle of a Forest Inference Library (FIL) GPU compiled model. */
+typedef void* FilModelHandle;
+/*! \brief Handle of an automatic optimal/dynamic compressed inference model. */
+typedef void* AutoModelHandle;
+
+/*! \brief Compress a booster using the unified C++ optimal/dynamic planner. */
+FALCATA_C_EXPORT int FLC_CompressAuto(BoosterHandle handle,
+                                      int mode,
+                                      int goal,
+                                      int device_policy,
+                                      int sign_only,
+                                      int target_threads,
+                                      int allow_aot,
+                                      int hybrid_leaf_cutoff,
+                                      int gpu_backend,
+                                      int eager_gpu,
+                                      double time_budget_s,
+                                      double parity_atol,
+                                      const float* cal_data,
+                                      int64_t cal_rows,
+                                      int32_t cal_cols,
+                                      AutoModelHandle* out_auto,
+                                      double* out_compress_time_s);
+
+/*! \brief Free an auto-compressed model handle. */
+FALCATA_C_EXPORT int FLC_AutoFree(AutoModelHandle handle);
+
+/*! \brief Run batch float32 prediction with an auto-compressed model. */
+FALCATA_C_EXPORT int FLC_AutoPredictFloat32(AutoModelHandle handle,
+                                            const float* data,
+                                            int64_t num_rows,
+                                            int32_t num_cols,
+                                            int raw_score,
+                                            int num_threads,
+                                            int device_override,
+                                            int data_on_device,
+                                            int* out_used_device,
+                                            int64_t* out_len,
+                                            double* out);
+
+/*! \brief Run batch float64 prediction with an auto-compressed model. */
+FALCATA_C_EXPORT int FLC_AutoPredictFloat64(AutoModelHandle handle,
+                                            const double* data,
+                                            int64_t num_rows,
+                                            int32_t num_cols,
+                                            int raw_score,
+                                            int num_threads,
+                                            int device_override,
+                                            int data_on_device,
+                                            int* out_used_device,
+                                            int64_t* out_len,
+                                            double* out);
+
+/*! \brief Export the auto-compressed model plan as a heap-allocated JSON string. */
+FALCATA_C_EXPORT int FLC_AutoGetPlanJsonOwned(AutoModelHandle handle,
+                                              int64_t* out_len,
+                                              char** out_buf);
+
+/*! \brief Retrieve a cloned BoosterHandle from an auto-compressed model. */
+FALCATA_C_EXPORT int FLC_AutoGetBooster(AutoModelHandle handle,
+                                        BoosterHandle* out_booster);
+
+/*! \brief Serialize an auto-compressed model into an owned FLCAUTO1 binary buffer. */
+FALCATA_C_EXPORT int FLC_AutoSerializeOwned(AutoModelHandle handle,
+                                            int64_t* out_len,
+                                            char** out_buf);
+
+/*! \brief Deserialize an FLCAUTO1 binary buffer into an AutoModelHandle. */
+FALCATA_C_EXPORT int FLC_AutoDeserialize(const char* data,
+                                         int64_t len,
+                                         int eager_gpu,
+                                         AutoModelHandle* out_auto);
+
+/*! \brief Inspect structural statistics of a booster's trees. */
+FALCATA_C_EXPORT int FLC_BoosterInspectStructure(BoosterHandle handle,
+                                                 int64_t* out_summary,
+                                                 int32_t* out_per_tree_leaves,
+                                                 int32_t max_trees);
+
+/*! \brief Extract a subset of trees from a booster into a new BoosterHandle. */
+FALCATA_C_EXPORT int FLC_BoosterExtractTreeSubset(BoosterHandle handle,
+                                                  const int32_t* tree_indices,
+                                                  int32_t num_indices,
+                                                  int average_output,
+                                                  BoosterHandle* out_booster);
+
+/*! \brief Apply the booster's objective output conversion to raw margin scores. */
+FALCATA_C_EXPORT int FLC_BoosterConvertRawScores(BoosterHandle handle,
+                                                 const double* raw_scores,
+                                                 int64_t nrow,
+                                                 int64_t num_iteration,
+                                                 int num_threads,
+                                                 double* out_scores);
+
+/*! \brief Compress a booster into a Born-Again single decision tree. */
+FALCATA_C_EXPORT int FLC_CompressBornAgain(BoosterHandle handle,
+                                           int mode,
+                                           int objective,
+                                           double decision_threshold,
+                                           double tolerance,
+                                           int64_t max_dp_states,
+                                           int64_t max_leaves,
+                                           double time_limit_s,
+                                           int fallback_to_heuristic,
+                                           int post_prune,
+                                           BoosterHandle* out_booster,
+                                           int64_t* out_stats_i64,
+                                           double* out_compress_time_s);
+
+/*! \brief Compress a booster into an Algebraic Decision Diagram (ADD). */
+FALCATA_C_EXPORT int FLC_CompressAdd(BoosterHandle handle,
+                                     int mode,
+                                     int var_order,
+                                     double decision_threshold,
+                                     double leaf_precision,
+                                     int64_t max_nodes,
+                                     int eliminate_infeasible,
+                                     AddModelHandle* out_add,
+                                     int64_t* out_stats_i64,
+                                     double* out_compress_time_s);
+
+/*! \brief Free an ADD model handle. */
+FALCATA_C_EXPORT int FLC_AddFree(AddModelHandle handle);
+
+/*! \brief Run batch float32 prediction on an ADD model. */
+FALCATA_C_EXPORT int FLC_AddPredictFloat32(AddModelHandle handle,
+                                           const float* data,
+                                           int64_t num_rows,
+                                           int num_cols,
+                                           int raw_score,
+                                           int num_threads,
+                                           double* out);
+
+/*! \brief Run batch float64 prediction on an ADD model. */
+FALCATA_C_EXPORT int FLC_AddPredictFloat64(AddModelHandle handle,
+                                           const double* data,
+                                           int64_t num_rows,
+                                           int num_cols,
+                                           int raw_score,
+                                           int num_threads,
+                                           double* out);
+
+/*! \brief Serialize an ADD model into an owned binary buffer. */
+FALCATA_C_EXPORT int FLC_AddSerializeOwned(AddModelHandle handle,
+                                           int64_t* out_len,
+                                           char** out_buf);
+
+/*! \brief Deserialize an ADD model from a binary buffer. */
+FALCATA_C_EXPORT int FLC_AddDeserialize(const char* data,
+                                        int64_t len,
+                                        AddModelHandle* out_add);
+
+/*!
+ * \brief Compile a booster into a QuickScorer / v-QuickScorer / RapidScorer model.
+ * \param handle Source Booster handle.
+ * \param variant Variant selector (`0` = QuickScorer, `1` = v-QuickScorer, `2` = RapidScorer).
+ * \param block_size Trees per bitvector block (`<= 0` selects an adaptive L2-friendly block size;
+ *        any positive value is honored explicitly).
+ * \param[out] out_qs Created QuickScorer model handle.
+ * \param[out] out_stats_i64 Optional 13-element summary stats array (may be NULL).
+ * \param[out] out_compress_time_s Optional compression duration in seconds (may be NULL).
+ * \return 0 when succeed, -1 when failure happens.
+ */
+FALCATA_C_EXPORT int FLC_CompressQuickScorer(BoosterHandle handle,
+                                             int variant,
+                                             int block_size,
+                                             QuickScorerHandle* out_qs,
+                                             int64_t* out_stats_i64,
+                                             double* out_compress_time_s);
+
+/*! \brief Free a QuickScorer model handle. */
+FALCATA_C_EXPORT int FLC_QuickScorerFree(QuickScorerHandle handle);
+
+/*! \brief Run batch float32 prediction on a QuickScorer model. */
+FALCATA_C_EXPORT int FLC_QuickScorerPredictFloat32(QuickScorerHandle handle,
+                                                   const float* data,
+                                                   int64_t num_rows,
+                                                   int num_cols,
+                                                   int raw_score,
+                                                   int num_threads,
+                                                   double* out);
+
+/*! \brief Run batch float64 prediction on a QuickScorer model. */
+FALCATA_C_EXPORT int FLC_QuickScorerPredictFloat64(QuickScorerHandle handle,
+                                                   const double* data,
+                                                   int64_t num_rows,
+                                                   int num_cols,
+                                                   int raw_score,
+                                                   int num_threads,
+                                                   double* out);
+
+/*! \brief Emit standalone Treelite-style C source code for a booster. */
+FALCATA_C_EXPORT int FLC_CompilerEmitCSourceOwned(BoosterHandle handle,
+                                                  int64_t* out_len,
+                                                  char** out_buf,
+                                                  int64_t* out_stats_i64,
+                                                  double* out_emit_time_s);
+
+/*! \brief Emit LLVM IR source code for a booster. */
+FALCATA_C_EXPORT int FLC_CompilerEmitLlvmIrOwned(BoosterHandle handle,
+                                                 int64_t* out_len,
+                                                 char** out_buf,
+                                                 int64_t* out_stats_i64,
+                                                 double* out_emit_time_s);
+
+/*! \brief Execute an LLVM JIT-compiled range prediction function across OpenMP threads. */
+FALCATA_C_EXPORT int FLC_CompilerRunLlvmRangeParallel(void* fn_ptr,
+                                                      const float* data,
+                                                      int64_t num_rows,
+                                                      int num_cols,
+                                                      int raw_score,
+                                                      int num_threads,
+                                                      double* out);
+
+/*! \brief Extract Hummingbird-style tensor/GEMM tables for a booster. */
+FALCATA_C_EXPORT int FLC_CompilerExtractHummingbirdOwned(BoosterHandle handle,
+                                                         int max_leaves_per_block,
+                                                         int64_t* out_len,
+                                                         char** out_buf,
+                                                         int64_t* out_stats_i64,
+                                                         double* out_emit_time_s);
+
+/*! \brief Compile a booster into a CUDA FIL GPU inference model. */
+FALCATA_C_EXPORT int FLC_CompileFilGpu(BoosterHandle handle,
+                                       FilModelHandle* out_fil,
+                                       int64_t* out_stats_i64,
+                                       double* out_compress_time_s);
+
+/*! \brief Free a FIL GPU model handle. */
+FALCATA_C_EXPORT int FLC_FilGpuFree(FilModelHandle handle);
+
+/*! \brief Run batch float32 prediction on a FIL GPU model. */
+FALCATA_C_EXPORT int FLC_FilGpuPredictFloat32(FilModelHandle handle,
+                                              const float* data,
+                                              int64_t num_rows,
+                                              int num_cols,
+                                              int raw_score,
+                                              double* out);
+
+/*! \brief Benchmark device-resident kernel latency on a FIL GPU model. */
+FALCATA_C_EXPORT int FLC_FilGpuBenchmarkDeviceMs(FilModelHandle handle,
+                                                 const float* data,
+                                                 int64_t num_rows,
+                                                 int num_cols,
+                                                 int raw_score,
+                                                 int repeats,
+                                                 double* out,
+                                                 double* out_kernel_ms);
+
+/*! \brief Encode a booster using Painsky & Rosset lossless entropy coding. */
+FALCATA_C_EXPORT int FLC_CompressLosslessEncodingOwned(BoosterHandle handle,
+                                                       int use_interval_narrowing,
+                                                       int use_depth_conditioning,
+                                                       int64_t* out_len,
+                                                       char** out_buf,
+                                                       int64_t* out_stats_i64,
+                                                       double* out_compress_time_s);
+
+/*! \brief Decode a lossless entropy-encoded booster buffer back into a BoosterHandle. */
+FALCATA_C_EXPORT int FLC_DecompressLosslessEncoding(const char* data,
+                                                    int64_t len,
+                                                    BoosterHandle* out_booster,
+                                                    double* out_decompress_time_s);
+
+/*! \brief Handle of a native CPU/CUDA IsolationForest model. */
+typedef void* IsolationForestHandle;
+
+/*!
+ * \brief Fit an axis-aligned or sparse-oblique Isolation Forest natively on CPU or CUDA.
+ *
+ * Row sampling uses exact deterministic without-replacement Floyd sampling with
+ * Philox4x32-10 and a full 64-bit seed. Supports up to INT32_MAX training rows.
+ *
+ * \param data_row_major       Row-major float32 feature matrix (nrow * ncol)
+ * \param nrow                 Number of training rows (2 <= nrow <= INT32_MAX)
+ * \param ncol                 Number of features (>= 1)
+ * \param num_trees            Number of isolation trees (>= 1)
+ * \param max_samples          Subsample size psi per tree (<= 0 defaults to 256; CUDA requires <= 1024)
+ * \param max_depth            Maximum tree depth (<= 0 defaults to ceil(log2(psi)); max 30)
+ * \param min_samples_leaf     Minimum rows required in each child leaf (>= 1)
+ * \param split_axis           0 = axis_aligned, 1 = sparse_oblique
+ * \param oblique_num_features Features per sparse-oblique projection (<= 0 auto; max 8)
+ * \param use_cuda             1 = train on CUDA GPU, 0 = train on CPU
+ * \param gpu_device_id        CUDA device ordinal (>= 0) when use_cuda != 0
+ * \param seed                 Deterministic 64-bit Philox4x32-10 seed
+ * \param num_threads          OpenMP threads on CPU (<= 0 uses default)
+ * \param out_handle           Output handle; free with FLC_IsolationForestFree
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_IsolationForestFit(const float* data_row_major,
+                                            int64_t nrow,
+                                            int32_t ncol,
+                                            int32_t num_trees,
+                                            int32_t max_samples,
+                                            int32_t max_depth,
+                                            int32_t min_samples_leaf,
+                                            int32_t split_axis,
+                                            int32_t oblique_num_features,
+                                            int32_t use_cuda,
+                                            int32_t gpu_device_id,
+                                            uint64_t seed,
+                                            int32_t num_threads,
+                                            IsolationForestHandle* out_handle);
+
+/*!
+ * \brief Score rows with a fitted IsolationForestHandle, writing anomaly scores in (0, 1]
+ *        (higher = more anomalous, matching Liu et al. 2008 / YDF IsolationForest).
+ *
+ * Thread-safe for concurrent scoring against the same handle; callers must not free
+ * \p handle concurrently with scoring. Empty input (\p nrow == 0) succeeds as a no-op
+ * after validating \p ncol and backend availability.
+ *
+ * \param handle         Fitted IsolationForestHandle
+ * \param data_row_major Row-major float32 feature matrix (nrow * ncol)
+ * \param nrow           Number of rows to score (>= 0)
+ * \param ncol           Number of features (must match fitted model)
+ * \param use_cuda       1 = score on CUDA GPU, 0 = score on CPU
+ * \param num_threads    OpenMP threads on CPU (<= 0 uses default)
+ * \param out_scores     Output buffer of length nrow receiving anomaly scores in (0, 1]
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_IsolationForestScore(IsolationForestHandle handle,
+                                              const float* data_row_major,
+                                              int64_t nrow,
+                                              int32_t ncol,
+                                              int32_t use_cuda,
+                                              int32_t num_threads,
+                                              double* out_scores);
+
+/*!
+ * \brief Compute the scikit-learn decision offset from training anomaly scores and contamination.
+ *
+ * Computes the ``100 * contamination`` linear-interpolated percentile of negated anomaly scores.
+ *
+ * \param anomaly_scores Input anomaly scores of length nrow
+ * \param nrow           Number of rows (>= 1)
+ * \param contamination  Expected outlier fraction in (0, 0.5]
+ * \param out_offset     Output decision offset
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_IsolationForestComputeOffset(const double* anomaly_scores,
+                                                      int64_t nrow,
+                                                      double contamination,
+                                                      double* out_offset);
+
+/*!
+ * \brief Save a fitted IsolationForestHandle and its decision offset to a native FLIF binary file.
+ *
+ * \param handle   Fitted IsolationForestHandle
+ * \param offset   Decision offset to persist (finite double, e.g. -0.5)
+ * \param filename Destination file path
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_IsolationForestSaveToFile(IsolationForestHandle handle,
+                                                   double offset,
+                                                   const char* filename);
+
+/*!
+ * \brief Serialize a fitted IsolationForestHandle and its decision offset into a caller-provided buffer.
+ *
+ * Uses a two-call contract:
+ * - Call with \p buffer_len == 0 (\p out_buffer may be nullptr) to query the exact required byte length
+ *   in \p out_len without serializing the payload.
+ * - Call with \p buffer_len >= required length and non-null \p out_buffer to write the little-endian
+ *   FLIF binary payload. Passing a positive \p buffer_len smaller than the required length fails with -1
+ *   after writing the required length into \p out_len.
+ *
+ * \param handle     Fitted IsolationForestHandle
+ * \param offset     Decision offset to persist (finite double, e.g. -0.5)
+ * \param buffer_len Capacity of \p out_buffer in bytes (0 to query size only)
+ * \param out_len    Required/written byte length
+ * \param out_buffer Output buffer (may be nullptr when \p buffer_len == 0)
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_IsolationForestSaveToBuffer(IsolationForestHandle handle,
+                                                     double offset,
+                                                     int64_t buffer_len,
+                                                     int64_t* out_len,
+                                                     char* out_buffer);
+
+/*!
+ * \brief Load an IsolationForestHandle and decision offset from a native FLIF binary file.
+ *
+ * \param filename      Path to FLIF binary file
+ * \param gpu_device_id CUDA device ordinal (>= 0) to associate with the loaded model
+ * \param out_handle    Output handle; free with FLC_IsolationForestFree
+ * \param out_offset    Output decision offset (may be nullptr if unused)
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_IsolationForestLoadFromFile(const char* filename,
+                                                     int32_t gpu_device_id,
+                                                     IsolationForestHandle* out_handle,
+                                                     double* out_offset);
+
+/*!
+ * \brief Deserialize an IsolationForestHandle and decision offset from a native FLIF binary buffer.
+ *
+ * \param buffer        Input buffer containing FLIF binary payload
+ * \param buffer_len    Length of \p buffer in bytes
+ * \param gpu_device_id CUDA device ordinal (>= 0) to associate with the loaded model
+ * \param out_handle    Output handle; free with FLC_IsolationForestFree
+ * \param out_offset    Output decision offset (may be nullptr if unused)
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_IsolationForestLoadFromBuffer(const char* buffer,
+                                                       int64_t buffer_len,
+                                                       int32_t gpu_device_id,
+                                                       IsolationForestHandle* out_handle,
+                                                       double* out_offset);
+
+/*!
+ * \brief Query metadata fields of a fitted or loaded IsolationForestHandle.
+ *
+ * Any output pointer may be nullptr if that field is not needed.
+ *
+ * \param handle                   Fitted or loaded IsolationForestHandle
+ * \param out_num_trees            Output number of trees
+ * \param out_max_samples          Output configured max_samples
+ * \param out_effective_samples    Output effective subsample size psi
+ * \param out_max_depth            Output maximum tree depth
+ * \param out_min_samples_leaf     Output minimum samples per leaf
+ * \param out_split_axis           Output split axis (0 = axis_aligned, 1 = sparse_oblique)
+ * \param out_oblique_num_features Output oblique feature count (0 when axis_aligned)
+ * \param out_num_features         Output number of input features
+ * \param out_seed                 Output 64-bit Philox seed
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_IsolationForestGetMetadata(IsolationForestHandle handle,
+                                                    int32_t* out_num_trees,
+                                                    int32_t* out_max_samples,
+                                                    int32_t* out_effective_samples,
+                                                    int32_t* out_max_depth,
+                                                    int32_t* out_min_samples_leaf,
+                                                    int32_t* out_split_axis,
+                                                    int32_t* out_oblique_num_features,
+                                                    int32_t* out_num_features,
+                                                    uint64_t* out_seed);
+
+/*!
+ * \brief Free an IsolationForestHandle returned by FLC_IsolationForestFit or Load.
+ *
+ * \param handle Handle to free (may be nullptr)
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_IsolationForestFree(IsolationForestHandle handle);
+
+/*!
+ * \brief Fit a native C++ multi-scale Random Fourier Feature Kernel Ridge (regression) or
+ *        Kernel Logistic (binary) model with cross-validated L2 regularization and exact OOF predictions.
+ *
+ * Standardizes numeric columns unsupervised over positive-weight training rows (ignoring non-finite
+ * entries, clipping to ``[-6, +6]``), expands features to ``[1, x_std, sqrt(2 / n_rff) * cos(W x_std + b)]``
+ * across three RBF bandwidth scales ``{0.25, 1.0, 4.0} / D_active``, selects the best L2 regularization
+ * strength across ``fold_ids``, writes out-of-fold predictions, and solves the final full-data weights.
+ *
+ * \param X                Row-major float32 feature matrix of shape ``(n_rows, n_cols)``
+ * \param n_rows           Number of training rows (>= 2)
+ * \param n_cols           Number of numeric columns (>= 1; ``1 + n_cols + n_rff <= 4096``)
+ * \param y                Target vector of length ``n_rows`` (continuous for task=0, binary for task=1)
+ * \param sample_weight    Optional non-negative sample weights of length ``n_rows`` (may be nullptr)
+ * \param fold_ids         CV fold IDs of length ``n_rows`` (at least 2 folds with positive train/val weight)
+ * \param task             0 = regression (Kernel Ridge), 1 = binary classification (Kernel Logistic)
+ * \param n_rff            Number of random Fourier features (in ``[8, 2048]``)
+ * \param seed             Deterministic 64-bit SplitMix64 seed
+ * \param n_lambdas        Number of candidate lambdas in ``lambdas`` (0 uses built-in default grid)
+ * \param lambdas          Optional positive candidate L2 strengths of length ``n_lambdas`` (may be nullptr if ``n_lambdas == 0``)
+ * \param max_iter         Maximum Newton iterations for binary logistic (<= 0 defaults to 20)
+ * \param num_threads      Number of OpenMP threads (<= 0 uses default)
+ * \param[out] out_mu          Output column means of length ``n_cols``
+ * \param[out] out_inv_sd      Output column inverse standard deviations of length ``n_cols``
+ * \param[out] out_W           Output row-major RFF frequency matrix of length ``n_rff * n_cols``
+ * \param[out] out_b           Output RFF phase offsets of length ``n_rff``
+ * \param[out] out_weights     Output final model weights of length ``1 + n_cols + n_rff``
+ * \param[out] out_oof         Output out-of-fold predictions (regression values or binary raw logits) of length ``n_rows``
+ * \param[out] out_best_lambda Optional (may be nullptr) selected L2 regularization strength
+ * \param[out] out_cv_loss     Optional (may be nullptr) CV OOF RMSE (task=0) or binary logloss (task=1)
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_RFFKernelFitCV(
+    const float* X,
+    int64_t n_rows,
+    int32_t n_cols,
+    const double* y,
+    const double* sample_weight,
+    const int32_t* fold_ids,
+    int32_t task,
+    int32_t n_rff,
+    uint64_t seed,
+    int32_t n_lambdas,
+    const double* lambdas,
+    int32_t max_iter,
+    int32_t num_threads,
+    double* out_mu,
+    double* out_inv_sd,
+    double* out_W,
+    double* out_b,
+    double* out_weights,
+    double* out_oof,
+    double* out_best_lambda,
+    double* out_cv_loss);
+
+/*!
+ * \brief Predict raw regression values or binary log-odds with a fitted multi-scale RFFKernel model.
+ *
+ * \param X            Row-major float32 feature matrix of shape ``(n_rows, n_cols)`` (may be nullptr if ``n_rows == 0``)
+ * \param n_rows       Number of rows to predict (>= 0)
+ * \param n_cols       Number of numeric features (>= 1)
+ * \param n_rff        Number of random Fourier features (>= 1)
+ * \param mu           Fitted column means of length ``n_cols``
+ * \param inv_sd       Fitted column inverse standard deviations of length ``n_cols``
+ * \param W            Fitted row-major RFF frequency matrix of length ``n_rff * n_cols``
+ * \param b            Fitted RFF phase offsets of length ``n_rff``
+ * \param weights      Fitted model weights of length ``1 + n_cols + n_rff``
+ * \param num_threads  Number of OpenMP threads (<= 0 uses default)
+ * \param[out] out_preds Output predictions of length ``n_rows`` (may be nullptr if ``n_rows == 0``)
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_RFFKernelPredict(
+    const float* X,
+    int64_t n_rows,
+    int32_t n_cols,
+    int32_t n_rff,
+    const double* mu,
+    const double* inv_sd,
+    const double* W,
+    const double* b,
+    const double* weights,
+    int32_t num_threads,
+    double* out_preds);
+
+/*!
+ * \brief Fit a multi-scale RFF Kernel Logistic model for multiclass classification via CV-selected Böhning MM.
+ *
+ * \param X                 Row-major float32 feature matrix of shape ``(n_rows, n_cols)``
+ * \param n_rows            Number of training rows (>= 2)
+ * \param n_cols            Number of numeric features (>= 1)
+ * \param y                 Integer class labels in ``[0, num_classes)`` of length ``n_rows``
+ * \param sample_weight     Optional non-negative sample weights of length ``n_rows`` (nullable)
+ * \param fold_ids          Integer CV fold labels of length ``n_rows`` (>= 2 distinct folds)
+ * \param num_classes       Number of classes in ``[2, 64]``
+ * \param n_rff             Number of random Fourier features in ``[8, 2048]`` (require ``1 + n_cols + n_rff <= 4096``)
+ * \param seed              64-bit deterministic RNG seed
+ * \param n_lambdas         Number of L2 candidates (0 uses built-in 6-point grid)
+ * \param lambdas           Optional positive L2 regularization grid of length ``n_lambdas`` (nullable when 0)
+ * \param max_iter          Maximum Böhning MM iterations per solve (<= 0 uses default 60)
+ * \param num_threads       Number of OpenMP threads (<= 0 uses default)
+ * \param[out] out_mu       Fitted column means of length ``n_cols``
+ * \param[out] out_inv_sd   Fitted inverse stds of length ``n_cols``
+ * \param[out] out_W        Fitted RFF frequency matrix of length ``n_rff * n_cols``
+ * \param[out] out_b        Fitted RFF phase offsets of length ``n_rff``
+ * \param[out] out_weights  Fitted class weight matrix of length ``num_classes * (1 + n_cols + n_rff)``
+ * \param[out] out_oof      Out-of-fold raw class logits of length ``n_rows * num_classes``
+ * \param[out] out_best_lambda Optional CV-selected L2 strength (nullable)
+ * \param[out] out_cv_loss  Optional CV multiclass logloss at ``best_lambda`` (nullable)
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_RFFKernelFitCVMulticlass(
+    const float* X,
+    int64_t n_rows,
+    int32_t n_cols,
+    const double* y,
+    const double* sample_weight,
+    const int32_t* fold_ids,
+    int32_t num_classes,
+    int32_t n_rff,
+    uint64_t seed,
+    int32_t n_lambdas,
+    const double* lambdas,
+    int32_t max_iter,
+    int32_t num_threads,
+    double* out_mu,
+    double* out_inv_sd,
+    double* out_W,
+    double* out_b,
+    double* out_weights,
+    double* out_oof,
+    double* out_best_lambda,
+    double* out_cv_loss);
+
+/*!
+ * \brief Predict raw multiclass logits with a fitted multiclass RFFKernel model.
+ *
+ * \param X            Row-major float32 feature matrix of shape ``(n_rows, n_cols)`` (nullable if ``n_rows == 0``)
+ * \param n_rows       Number of rows to predict (>= 0)
+ * \param n_cols       Number of numeric features (>= 1)
+ * \param num_classes  Number of classes in ``[2, 64]``
+ * \param n_rff        Number of random Fourier features (>= 1)
+ * \param mu           Fitted column means of length ``n_cols``
+ * \param inv_sd       Fitted inverse stds of length ``n_cols``
+ * \param W            Fitted RFF frequency matrix of length ``n_rff * n_cols``
+ * \param b            Fitted RFF phase offsets of length ``n_rff``
+ * \param weights      Fitted class weights of length ``num_classes * (1 + n_cols + n_rff)``
+ * \param num_threads  Number of OpenMP threads (<= 0 uses default)
+ * \param[out] out_preds Output raw logits of length ``n_rows * num_classes`` (nullable if ``n_rows == 0``)
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_RFFKernelPredictMulticlass(
+    const float* X,
+    int64_t n_rows,
+    int32_t n_cols,
+    int32_t num_classes,
+    int32_t n_rff,
+    const double* mu,
+    const double* inv_sd,
+    const double* W,
+    const double* b,
+    const double* weights,
+    int32_t num_threads,
+    double* out_preds);
+
+/*! \brief Opaque handle for a CV-bagged native C++/CUDA TabM Periodic-Embedding BatchEnsemble MLP. */
+typedef void* NeuralTabularHandle;
+
+/*!
+ * \brief Fit a CV-bagged TabM-mini Periodic-Embedding + Categorical-Embedding BatchEnsemble MLP natively on CUDA/CPU.
+ *
+ * \param X_num           Optional float32 row-major numeric matrix ``(n_rows, n_num)`` (nullable when ``n_num == 0``)
+ * \param n_rows          Number of training rows (>= 4)
+ * \param n_num           Number of numeric features (>= 0)
+ * \param X_cat           Optional int32 row-major categorical codes ``(n_rows, n_cat)`` (negative = missing; nullable when ``n_cat == 0``)
+ * \param n_cat           Number of categorical features (>= 0; require ``1 <= n_num + n_cat <= 65536``)
+ * \param y               Target values of length ``n_rows`` (regression float, binary > 0 vs <= 0, or integer class in ``[0, num_classes)``)
+ * \param fold_ids        Integer CV fold IDs of length ``n_rows`` (2..256 distinct folds; each fold must leave >= 2 training rows)
+ * \param task            Task code: 0 = regression, 1 = binary, 2 = multiclass
+ * \param num_classes     Number of classes (1 for regression/binary, ``2..64`` for multiclass)
+ * \param k_members       Number of BatchEnsemble members in ``[1, 16]``
+ * \param hidden_dim      Hidden layer width (0 = auto 128/192, or ``[16, 512]``)
+ * \param max_epochs      Maximum training epochs per fold in ``[1, 1000]``
+ * \param patience        Early-stopping patience in epochs ``[1, 500]``
+ * \param learning_rate   Peak AdamW learning rate (> 0)
+ * \param weight_decay    AdamW weight decay (>= 0)
+ * \param dropout         Hidden dropout rate in ``[0.0, 0.5]``
+ * \param seed            64-bit deterministic RNG seed
+ * \param use_cuda        Non-zero to run on GPU when CUDA is available (falls back to CPU otherwise)
+ * \param num_threads     OpenMP thread count (<= 0 uses default)
+ * \param[out] out_oof    Caller-allocated OOF raw predictions (length ``n_rows`` or ``n_rows * num_classes``)
+ * \param[out] out_cv_loss Optional mean CV validation loss (nullable)
+ * \param[out] out_handle Output ``NeuralTabularHandle``; free with ``FLC_NeuralTabularFree``
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_NeuralTabularFitCV(
+    const float* X_num,
+    int64_t n_rows,
+    int32_t n_num,
+    const int32_t* X_cat,
+    int32_t n_cat,
+    const double* y,
+    const int32_t* fold_ids,
+    int32_t task,
+    int32_t num_classes,
+    int32_t k_members,
+    int32_t hidden_dim,
+    int32_t max_epochs,
+    int32_t patience,
+    float learning_rate,
+    float weight_decay,
+    float dropout,
+    uint64_t seed,
+    int32_t use_cuda,
+    int32_t num_threads,
+    double* out_oof,
+    double* out_cv_loss,
+    NeuralTabularHandle* out_handle);
+
+/*!
+ * \brief Extended ``FLC_NeuralTabularFitCV`` adding an optional native wall-clock time limit.
+ *
+ * Divides remaining time across CV folds so every fold receives balanced epochs and valid OOF predictions.
+ *
+ * \param X_num           Optional float32 row-major numeric matrix ``(n_rows, n_num)`` (nullable when ``n_num == 0``)
+ * \param n_rows          Number of training rows (>= 4)
+ * \param n_num           Number of numeric features (>= 0)
+ * \param X_cat           Optional int32 row-major categorical codes ``(n_rows, n_cat)`` (nullable when ``n_cat == 0``)
+ * \param n_cat           Number of categorical features (>= 0; require ``1 <= n_num + n_cat <= 65536``)
+ * \param y               Target values of length ``n_rows``
+ * \param fold_ids        Integer CV fold IDs of length ``n_rows`` (2..256 distinct folds)
+ * \param task            Task code: 0 = regression, 1 = binary, 2 = multiclass
+ * \param num_classes     Number of classes (1 for regression/binary, ``2..64`` for multiclass)
+ * \param k_members       Number of BatchEnsemble members in ``[1, 16]``
+ * \param hidden_dim      Hidden layer width (0 = auto 128/192, or ``[16, 512]``)
+ * \param max_epochs      Maximum training epochs per fold in ``[1, 1000]``
+ * \param patience        Early-stopping patience in epochs ``[1, 500]``
+ * \param learning_rate   Peak AdamW learning rate (> 0)
+ * \param weight_decay    AdamW weight decay (>= 0)
+ * \param dropout         Hidden dropout rate in ``[0.0, 0.5]``
+ * \param seed            64-bit deterministic RNG seed
+ * \param use_cuda        Non-zero to run on GPU when CUDA is available (falls back to CPU otherwise)
+ * \param num_threads     OpenMP thread count (<= 0 uses default)
+ * \param time_limit_sec  Wall-clock budget in seconds (``0`` = unlimited; must be finite and ``>= 0``).
+ * \param[out] out_oof    Caller-allocated OOF raw predictions (length ``n_rows`` or ``n_rows * num_classes``)
+ * \param[out] out_cv_loss Optional mean CV validation loss (nullable)
+ * \param[out] out_handle Output ``NeuralTabularHandle``; free with ``FLC_NeuralTabularFree``
+ * \param[out] out_time_limit_reached Optional int receiving ``1`` if any fold stopped early due to the deadline, else ``0``.
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_NeuralTabularFitCVEx(
+    const float* X_num,
+    int64_t n_rows,
+    int32_t n_num,
+    const int32_t* X_cat,
+    int32_t n_cat,
+    const double* y,
+    const int32_t* fold_ids,
+    int32_t task,
+    int32_t num_classes,
+    int32_t k_members,
+    int32_t hidden_dim,
+    int32_t max_epochs,
+    int32_t patience,
+    float learning_rate,
+    float weight_decay,
+    float dropout,
+    uint64_t seed,
+    int32_t use_cuda,
+    int32_t num_threads,
+    double time_limit_sec,
+    double* out_oof,
+    double* out_cv_loss,
+    NeuralTabularHandle* out_handle,
+    int* out_time_limit_reached);
+
+/*!
+ * \brief Predict raw regression values, binary log-odds, or centered multiclass log-probs using a fitted NeuralTabularHandle.
+ *
+ * \param handle        Fitted ``NeuralTabularHandle``
+ * \param X_num         Optional float32 row-major numeric matrix ``(n_rows, n_num)`` (nullable if ``n_num == 0`` or ``n_rows == 0``)
+ * \param n_rows        Number of rows to predict (>= 0)
+ * \param n_num         Number of numeric features (must match fitted model)
+ * \param X_cat         Optional int32 row-major categorical codes ``(n_rows, n_cat)`` (nullable if ``n_cat == 0`` or ``n_rows == 0``)
+ * \param n_cat         Number of categorical features (must match fitted model)
+ * \param use_cuda      Non-zero to run inference on GPU when CUDA is available
+ * \param num_threads   OpenMP thread count (<= 0 uses default)
+ * \param[out] out_preds Caller-allocated output predictions (length ``n_rows`` or ``n_rows * num_classes``)
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_NeuralTabularPredict(
+    NeuralTabularHandle handle,
+    const float* X_num,
+    int64_t n_rows,
+    int32_t n_num,
+    const int32_t* X_cat,
+    int32_t n_cat,
+    int32_t use_cuda,
+    int32_t num_threads,
+    double* out_preds);
+
+/*!
+ * \brief Predict using a fitted ``NeuralTabularHandle`` with explicit output buffer capacity validation.
+ *
+ * \param handle        Fitted ``NeuralTabularHandle``
+ * \param X_num         Optional float32 row-major numeric matrix ``(n_rows, n_num)`` (nullable if ``n_num == 0`` or ``n_rows == 0``)
+ * \param n_rows        Number of rows to predict (>= 0)
+ * \param n_num         Number of numeric features (must match fitted model)
+ * \param X_cat         Optional int32 row-major categorical codes ``(n_rows, n_cat)`` (nullable if ``n_cat == 0`` or ``n_rows == 0``)
+ * \param n_cat         Number of categorical features (must match fitted model)
+ * \param use_cuda      Non-zero to run inference on GPU when CUDA is available
+ * \param num_threads   OpenMP thread count (<= 0 uses default)
+ * \param out_preds_len Caller-allocated length of ``out_preds`` in doubles (must be >= ``n_rows * num_classes``)
+ * \param[out] out_preds Caller-allocated output predictions (length >= ``n_rows * num_classes``)
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_NeuralTabularPredictEx(
+    NeuralTabularHandle handle,
+    const float* X_num,
+    int64_t n_rows,
+    int32_t n_num,
+    const int32_t* X_cat,
+    int32_t n_cat,
+    int32_t use_cuda,
+    int32_t num_threads,
+    int64_t out_preds_len,
+    double* out_preds);
+
+/*!
+ * \brief Query fitted metadata dimensions from a ``NeuralTabularHandle``.
+ *
+ * \param handle               Fitted ``NeuralTabularHandle``
+ * \param[out] out_task        Optional task code (0=regression, 1=binary, 2=multiclass; nullable)
+ * \param[out] out_num_classes Optional output class count (1 for scalar, 2..64 for multiclass; nullable)
+ * \param[out] out_n_num       Optional expected numeric feature count (nullable)
+ * \param[out] out_n_cat       Optional expected categorical feature count (nullable)
+ * \param[out] out_k_members   Optional BatchEnsemble member count K (nullable)
+ * \param[out] out_hidden_dim  Optional hidden layer width (nullable)
+ * \param[out] out_n_folds     Optional number of bagged CV folds (nullable)
+ * \param[out] out_cv_loss     Optional fitted CV loss (nullable)
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_NeuralTabularGetInfo(
+    NeuralTabularHandle handle,
+    int32_t* out_task,
+    int32_t* out_num_classes,
+    int32_t* out_n_num,
+    int32_t* out_n_cat,
+    int32_t* out_k_members,
+    int32_t* out_hidden_dim,
+    int32_t* out_n_folds,
+    double* out_cv_loss);
+
+/*!
+ * \brief Serialize a fitted ``NeuralTabularHandle`` to a compact binary byte buffer.
+ *
+ * Pass ``out_buf == nullptr`` (with ``buffer_len == 0``) to query the required byte length in ``out_len``.
+ * Passing a non-null ``out_buf`` with ``buffer_len < *out_len`` returns -1 (error) after writing ``*out_len``.
+ *
+ * \param handle          Fitted ``NeuralTabularHandle``
+ * \param buffer_len      Caller buffer capacity in bytes (0 when ``out_buf == nullptr``)
+ * \param[out] out_len    Required byte length
+ * \param[out] out_buf    Caller-allocated byte buffer (nullable when querying length)
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_NeuralTabularToBytes(
+    NeuralTabularHandle handle,
+    int64_t buffer_len,
+    int64_t* out_len,
+    uint8_t* out_buf);
+
+/*!
+ * \brief Deserialize a ``NeuralTabularHandle`` from bytes produced by ``FLC_NeuralTabularToBytes``.
+ *
+ * \param data            Serialized byte buffer
+ * \param len             Byte buffer length
+ * \param[out] out_handle Output ``NeuralTabularHandle``; free with ``FLC_NeuralTabularFree``
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_NeuralTabularFromBytes(
+    const uint8_t* data,
+    int64_t len,
+    NeuralTabularHandle* out_handle);
+
+/*!
+ * \brief Free a ``NeuralTabularHandle`` returned by ``FLC_NeuralTabularFitCV`` or ``FLC_NeuralTabularFromBytes``.
+ *
+ * \param handle Handle to free (nullable no-op)
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_NeuralTabularFree(NeuralTabularHandle handle);
+
+/*!
+ * \brief Select up to ``top_k`` diverse finite candidate families from Stage-1 screening OOF losses.
+ *
+ * Excludes non-finite candidate losses (failing if zero finite candidates exist), preserves the
+ * overall top ``max(1, eff_k / 2)`` finite families by lowest OOF loss, then makes best-effort
+ * archetype-quota passes (up to ``min_per_archetype`` per archetype, ordered by archetype champion
+ * loss, subject to remaining capacity), and fills remaining slots up to ``eff_k`` by lowest OOF
+ * loss. Selected indices are written in ascending order.
+ *
+ * \param n_families            Number of candidate families (>= 1)
+ * \param oof_losses            Stage-1 OOF loss per family of length ``n_families`` (lower is better)
+ * \param archetype_ids         Optional structural archetype ID per family of length ``n_families`` (may be nullptr)
+ * \param top_k                 Maximum number of families to promote (>= 1)
+ * \param min_per_archetype     Best-effort target per present structural archetype (>= 0)
+ * \param[out] out_selected_indices  Output buffer of length ``min(top_k, n_families)`` receiving sorted indices
+ * \param[out] out_num_selected      Optional (may be nullptr) actual number of selected indices written
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_EnsembleSelectDiverseTopK(
+    int n_families,
+    const double* oof_losses,
+    const int32_t* archetype_ids,
+    int top_k,
+    int min_per_archetype,
+    int32_t* out_selected_indices,
+    int* out_num_selected);
+
+/*!
+ * \brief Evaluate Stage-1 screening OOF losses across ``n_models`` candidate families natively in OpenMP C++.
+ *
+ * \param oof            Row-major float64 OOF predictions: shape ``(n_rows, n_models)`` for scalar tasks
+ *                       (``metric_kind`` in ``{0, 1, 2, 3}``) or ``(n_rows, n_models, n_classes)`` for
+ *                       multiclass (``metric_kind == 4``)
+ * \param y              Target labels of length ``n_rows``
+ * \param sample_weight  Optional non-negative sample weights of length ``n_rows`` (may be nullptr)
+ * \param n_rows         Number of rows (>= 1)
+ * \param n_models       Number of candidate families (>= 1)
+ * \param n_classes      Number of classes (>= 2 when ``metric_kind == 4``, ignored otherwise)
+ * \param metric_kind    0 = RMSE, 1 = binary logloss, 2 = ``1 - ROC-AUC``, 3 = ``1 - PR-AUC``, 4 = multiclass logloss
+ * \param sigmoid        Positive logit scale factor for binary tasks (1.0 default)
+ * \param num_threads    Number of OpenMP threads (<= 0 uses default)
+ * \param[out] out_losses Output Stage-1 OOF losses of length ``n_models`` (non-finite columns receive ``+inf``)
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_EnsembleScoreStage1OOF(
+    const double* oof,
+    const double* y,
+    const double* sample_weight,
+    int64_t n_rows,
+    int n_models,
+    int n_classes,
+    int metric_kind,
+    double sigmoid,
+    int num_threads,
+    double* out_losses);
+
+typedef void* CausalForestHandle;  /*!< \brief Handle of CausalForest / UpliftForest. */
+
+/*!
+ * \brief Fit a GPU/CPU GRF-style Causal Forest or YDF-style Uplift Forest.
+ *
+ * Uses quantile-binned treatment-stratified histograms (6-tuple sufficient statistics
+ * ``(s1, sw, sy, sww, swy, st)``), deterministic Philox4x32-10 half-sample and honest splitting,
+ * optional native C++ stratified K-fold Robinson/R-learner orthogonalization via Falcata GBDT,
+ * and fused shared-memory GPU split search matching CPU execution.
+ *
+ * When ``ci_group_size >= 2``, ``num_trees`` is rounded up to a multiple of ``ci_group_size``
+ * so every tree belongs to a complete half-sample BLB group, and ``subsample_fraction`` must
+ * satisfy ``0 < subsample_fraction <= 0.5``.
+ *
+ * \param data_row_major        Row-major float32 feature matrix (nrow * ncol)
+ * \param nrow                  Number of training rows (2 <= nrow <= INT32_MAX)
+ * \param ncol                  Number of features (>= 1)
+ * \param y                     Outcome vector of length nrow (finite float64)
+ * \param treatment             Treatment vector of length nrow (binary {0, 1} for uplift;
+ *                              arbitrary finite float64 with positive variance for GRF)
+ * \param sample_weight         Optional non-negative sample weights of length nrow (may be nullptr)
+ * \param treatment_arm         Optional binary {0, 1} original treatment arm indicator of length nrow
+ *                              (may be nullptr; preserves min_treatment_leaf when passing pre-residualized W)
+ * \param y_hat                 Optional precomputed nuisance outcome E[Y|X] of length nrow (may be nullptr)
+ * \param w_hat                 Optional precomputed nuisance propensity E[W|X] of length nrow (may be nullptr)
+ * \param num_trees             Requested number of trees (>= 1; rounded up to a multiple of ci_group_size when >= 2)
+ * \param max_depth             Maximum depth per tree (1..20)
+ * \param max_leaves            Maximum leaves per tree (>= 2; capped at 2^max_depth)
+ * \param max_bins              Maximum histogram bins per feature (2..255; bin 255 reserved for NaN)
+ * \param min_samples_leaf      Minimum weighted observations per child leaf (>= 1)
+ * \param min_treatment_leaf    Minimum treated & control weight per child leaf for binary treatment (>= 1)
+ * \param criterion             0 = grf, 1 = kl, 2 = euclidean, 3 = chi_squared
+ * \param honest                1 = strict honest disjoint structure/estimation split, 0 = in-sample leaf estimates
+ * \param honest_fraction       Fraction of each tree's subsample reserved for honest leaf estimation in (0, 1)
+ * \param subsample_fraction    Subsample fraction per tree in (0, 1] (must be <= 0.5 when ci_group_size >= 2)
+ * \param colsample_fraction    Fraction of candidate features sampled per node in (0, 1]
+ * \param alpha_imbalance       Minimum child weight (and stabilized variance) fraction of parent in [0, 0.5)
+ * \param stabilize_splits      1 = GRF treatment-variance balance constraint, 0 = weight balance only
+ * \param normalization_penalty 1 = Rzepakowski-Jaroszewicz uplift split normalization, 0 = raw divergence gain
+ * \param ci_group_size         Trees per Bootstrap-of-Little-Bags half-sample group (>= 1; >= 2 enables BLB variance)
+ * \param default_aggregation   Default inference aggregation saved in model: 0 = grf, 1 = tree_mean
+ * \param orthogonalize         1 = apply Robinson/R-learner centering (criterion == 0 only), 0 = raw W and Y
+ * \param nuisance_folds        Number of stratified cross-fitting folds (>= 2) when orthogonalize == 1
+ * \param nuisance_params       Optional space-separated Falcata parameter overrides for nuisance GBDT (may be nullptr)
+ * \param use_cuda              1 = train on CUDA GPU, 0 = train on CPU
+ * \param gpu_device_id         CUDA device ordinal (>= 0); preserved in the model for subsequent CUDA prediction
+ * \param seed                  Deterministic 64-bit Philox4x32-10 seed
+ * \param num_threads           OpenMP threads on CPU (<= 0 uses default)
+ * \param[out] out_y_hat        Optional output buffer of length nrow receiving used/fitted E[Y|X] (may be nullptr)
+ * \param[out] out_w_hat        Optional output buffer of length nrow receiving used/fitted E[W|X] (may be nullptr)
+ * \param[out] out_handle       Output CausalForestHandle; free with FLC_CausalForestFree
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_CausalForestFit(const float* data_row_major,
+                                         int64_t nrow,
+                                         int32_t ncol,
+                                         const double* y,
+                                         const double* treatment,
+                                         const double* sample_weight,
+                                         const uint8_t* treatment_arm,
+                                         const double* y_hat,
+                                         const double* w_hat,
+                                         int32_t num_trees,
+                                         int32_t max_depth,
+                                         int32_t max_leaves,
+                                         int32_t max_bins,
+                                         int32_t min_samples_leaf,
+                                         int32_t min_treatment_leaf,
+                                         int32_t criterion,
+                                         int32_t honest,
+                                         double honest_fraction,
+                                         double subsample_fraction,
+                                         double colsample_fraction,
+                                         double alpha_imbalance,
+                                         int32_t stabilize_splits,
+                                         int32_t normalization_penalty,
+                                         int32_t ci_group_size,
+                                         int32_t default_aggregation,
+                                         int32_t orthogonalize,
+                                         int32_t nuisance_folds,
+                                         const char* nuisance_params,
+                                         int32_t use_cuda,
+                                         int32_t gpu_device_id,
+                                         uint64_t seed,
+                                         int32_t num_threads,
+                                         double* out_y_hat,
+                                         double* out_w_hat,
+                                         CausalForestHandle* out_handle);
+
+/*!
+ * \brief Predict CATE / uplift (and optional exact GRF influence-function BLB standard error) on CPU or CUDA.
+ *
+ * \param handle           Fitted CausalForestHandle
+ * \param data_row_major   Row-major float32 feature matrix (nrow * ncol); may be nullptr when nrow == 0
+ * \param nrow             Number of rows to predict (>= 0)
+ * \param ncol             Number of features (must match fitted model)
+ * \param aggregation_mode -1 = model default, 0 = exact O(T*D) GRF forest-weighted CATE, 1 = tree-averaged leaf CATE
+ * \param use_cuda         1 = predict on CUDA GPU (uses model's gpu_device_id), 0 = predict on CPU
+ * \param num_threads      OpenMP threads on CPU (<= 0 uses default)
+ * \param[out] out_cate    Output CATE/uplift vector of length nrow (NaN if no valid tree contributes)
+ * \param[out] out_std     Optional (may be nullptr) output Bayes-debiased BLB standard error vector of length nrow
+ *                         (NaN when ci_group_size < 2 or fewer than 2 complete valid half-sample groups exist)
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_CausalForestPredict(CausalForestHandle handle,
+                                             const float* data_row_major,
+                                             int64_t nrow,
+                                             int32_t ncol,
+                                             int32_t aggregation_mode,
+                                             int32_t use_cuda,
+                                             int32_t num_threads,
+                                             double* out_cate,
+                                             double* out_std);
+
+/*!
+ * \brief Predict CATE / uplift and two-sided ``(1 - alpha)`` asymptotic confidence intervals natively.
+ *
+ * \param handle           Fitted CausalForestHandle
+ * \param data_row_major   Row-major float32 feature matrix (nrow * ncol); may be nullptr when nrow == 0
+ * \param nrow             Number of rows to predict (>= 0)
+ * \param ncol             Number of features (must match fitted model)
+ * \param aggregation_mode -1 = model default, 0 = grf, 1 = tree_mean
+ * \param alpha            Two-sided significance level in (0, 1) (e.g., 0.05 for 95% CI)
+ * \param use_cuda         1 = predict on CUDA GPU, 0 = predict on CPU
+ * \param num_threads      OpenMP threads on CPU (<= 0 uses default)
+ * \param[out] out_cate    Output CATE vector of length nrow
+ * \param[out] out_lower   Output lower CI bound vector of length nrow
+ * \param[out] out_upper   Output upper CI bound vector of length nrow
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_CausalForestPredictInterval(CausalForestHandle handle,
+                                                     const float* data_row_major,
+                                                     int64_t nrow,
+                                                     int32_t ncol,
+                                                     int32_t aggregation_mode,
+                                                     double alpha,
+                                                     int32_t use_cuda,
+                                                     int32_t num_threads,
+                                                     double* out_cate,
+                                                     double* out_lower,
+                                                     double* out_upper);
+
+/*!
+ * \brief Estimate Sample Average Treatment Effect (SATE = mean_{x in X} tau(x)) and its exact
+ *        joint half-sample BLB standard error and ``(1 - alpha)`` confidence interval.
+ *
+ * Accounts for cross-row correlation induced by shared trees and half-samples by aggregating
+ * per-tree influence functions across all rows before computing Bayes-debiased BLB variance.
+ *
+ * \param handle           Fitted CausalForestHandle
+ * \param data_row_major   Row-major float32 feature matrix (nrow * ncol); may be nullptr when nrow == 0
+ * \param nrow             Number of evaluation rows (>= 0)
+ * \param ncol             Number of features (must match fitted model)
+ * \param aggregation_mode -1 = model default, 0 = grf, 1 = tree_mean
+ * \param alpha            Two-sided significance level in (0, 1)
+ * \param use_cuda         1 = execute on CUDA GPU, 0 = execute on CPU
+ * \param num_threads      OpenMP threads on CPU (<= 0 uses default)
+ * \param[out] out_ate     Output SATE estimate (NaN if nrow == 0 or no valid predictions)
+ * \param[out] out_se      Optional output joint BLB standard error (may be nullptr)
+ * \param[out] out_lower   Optional output lower CI bound (may be nullptr)
+ * \param[out] out_upper   Optional output upper CI bound (may be nullptr)
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_CausalForestEstimateATE(CausalForestHandle handle,
+                                                 const float* data_row_major,
+                                                 int64_t nrow,
+                                                 int32_t ncol,
+                                                 int32_t aggregation_mode,
+                                                 double alpha,
+                                                 int32_t use_cuda,
+                                                 int32_t num_threads,
+                                                 double* out_ate,
+                                                 double* out_se,
+                                                 double* out_lower,
+                                                 double* out_upper);
+
+/*!
+ * \brief Compute tie-invariant uplift evaluation metrics (Qini, AUUC, Uplift-at-k) natively in C++.
+ *
+ * Cumulative curves are evaluated at distinct predicted score thresholds (tie blocks are aggregated
+ * as a unit) and boundary ties in Uplift-at-k use exact expected-value interpolation, guaranteeing
+ * strict permutation invariance and zero excess score for constant predictions.
+ *
+ * \param y_true            Finite outcome vector of length nrow
+ * \param uplift_pred       Finite predicted uplift vector of length nrow
+ * \param treatment         Binary {0, 1} treatment vector of length nrow (both arms required)
+ * \param nrow              Number of rows (>= 1)
+ * \param k_fraction        Top fraction in (0, 1] for Uplift-at-k
+ * \param normalize         1 = normalize Qini by total treated count and return excess AUUC above random;
+ *                          0 = return raw excess Qini area and raw AUUC area
+ * \param[out] out_qini     Optional output Qini score (may be nullptr)
+ * \param[out] out_auuc     Optional output AUUC score (may be nullptr)
+ * \param[out] out_uplift_k Optional output Uplift-at-k score (may be nullptr)
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_UpliftMetrics(const double* y_true,
+                                       const double* uplift_pred,
+                                       const double* treatment,
+                                       int64_t nrow,
+                                       double k_fraction,
+                                       int32_t normalize,
+                                       double* out_qini,
+                                       double* out_auuc,
+                                       double* out_uplift_k);
+
+/*!
+ * \brief Query complete fitted metadata and gain-weighted feature importances from a CausalForestHandle.
+ *
+ * All output pointers are optional (may be nullptr). When ``out_feature_importances`` is non-null,
+ * it must point to a caller-allocated buffer of at least ``num_features`` float64 elements.
+ *
+ * \param handle                      Fitted CausalForestHandle
+ * \param[out] out_num_trees          Actual number of fitted trees
+ * \param[out] out_num_features       Number of input features
+ * \param[out] out_max_depth          Configured max_depth
+ * \param[out] out_max_leaves         Configured max_leaves
+ * \param[out] out_max_bins           Configured max_bins
+ * \param[out] out_min_samples_leaf   Configured min_samples_leaf
+ * \param[out] out_min_treatment_leaf Configured min_treatment_leaf
+ * \param[out] out_criterion          Split criterion id (0..3)
+ * \param[out] out_honest             1 if honest, 0 otherwise
+ * \param[out] out_stabilize_splits   1 if stabilized, 0 otherwise
+ * \param[out] out_norm_penalty       1 if uplift normalization enabled, 0 otherwise
+ * \param[out] out_ci_group_size      BLB group size
+ * \param[out] out_default_agg        Default aggregation id (0 = grf, 1 = tree_mean)
+ * \param[out] out_seed               64-bit Philox seed
+ * \param[out] out_honest_fraction    Configured honest_fraction
+ * \param[out] out_subsample_fraction Configured subsample_fraction
+ * \param[out] out_colsample_fraction Configured colsample_fraction
+ * \param[out] out_alpha_imbalance    Configured alpha_imbalance
+ * \param[out] out_feature_importances Optional buffer of length num_features for raw gain importances
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_CausalForestGetInfo(CausalForestHandle handle,
+                                             int32_t* out_num_trees,
+                                             int32_t* out_num_features,
+                                             int32_t* out_max_depth,
+                                             int32_t* out_max_leaves,
+                                             int32_t* out_max_bins,
+                                             int32_t* out_min_samples_leaf,
+                                             int32_t* out_min_treatment_leaf,
+                                             int32_t* out_criterion,
+                                             int32_t* out_honest,
+                                             int32_t* out_stabilize_splits,
+                                             int32_t* out_norm_penalty,
+                                             int32_t* out_ci_group_size,
+                                             int32_t* out_default_agg,
+                                             uint64_t* out_seed,
+                                             double* out_honest_fraction,
+                                             double* out_subsample_fraction,
+                                             double* out_colsample_fraction,
+                                             double* out_alpha_imbalance,
+                                             double* out_feature_importances);
+
+/*!
+ * \brief Save a fitted CausalForestHandle to a native FLCF binary file.
+ *
+ * \param handle   Fitted CausalForestHandle
+ * \param filename Destination file path (UTF-8, non-null)
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_CausalForestSaveToFile(CausalForestHandle handle, const char* filename);
+
+/*!
+ * \brief Serialize a fitted CausalForestHandle to a caller-provided buffer (two-call contract).
+ *
+ * Call once with ``buffer_len == 0`` (and ``out_buffer == nullptr``) to obtain the required byte
+ * size in ``*out_len``, then call again with a buffer of at least ``*out_len`` bytes.
+ *
+ * \param handle          Fitted CausalForestHandle
+ * \param buffer_len      Size of out_buffer in bytes (0 to query required size)
+ * \param[out] out_len    Required/written byte length
+ * \param[out] out_buffer Destination buffer (may be nullptr when buffer_len == 0)
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_CausalForestSaveToBuffer(CausalForestHandle handle,
+                                                  int64_t buffer_len,
+                                                  int64_t* out_len,
+                                                  char* out_buffer);
+
+/*!
+ * \brief Load a CausalForestHandle from a native FLCF binary file.
+ *
+ * \param filename        Path to FLCF binary file (non-null)
+ * \param gpu_device_id   CUDA device ordinal for subsequent GPU prediction (>= 0; < 0 keeps stored ordinal)
+ * \param[out] out_handle Output CausalForestHandle; free with FLC_CausalForestFree
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_CausalForestLoadFromFile(const char* filename,
+                                                  int32_t gpu_device_id,
+                                                  CausalForestHandle* out_handle);
+
+/*!
+ * \brief Deserialize a CausalForestHandle from an FLCF binary buffer.
+ *
+ * \param buffer          Pointer to FLCF binary bytes
+ * \param buffer_len      Byte length of buffer (>= 0)
+ * \param gpu_device_id   CUDA device ordinal for subsequent GPU prediction (>= 0; < 0 keeps stored ordinal)
+ * \param[out] out_handle Output CausalForestHandle; free with FLC_CausalForestFree
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_CausalForestLoadFromBuffer(const char* buffer,
+                                                    int64_t buffer_len,
+                                                    int32_t gpu_device_id,
+                                                    CausalForestHandle* out_handle);
+
+/*!
+ * \brief Free a CausalForestHandle allocated by FLC_CausalForestFit or FLC_CausalForestLoad*.
+ *
+ * \param handle Handle to release (nullptr is a safe no-op)
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_CausalForestFree(CausalForestHandle handle);
+
+/* ============================================================================
+ * Native Conformal Prediction C API (Split, Normalized, CQR, CV+/Jackknife+,
+ * NexCP weighted conformal, and Multiclass LAC / APS / RAPS)
+ * ============================================================================ */
+
+/*!
+ * \brief Compute exponential recency weights ``w_i = decay^(n - 1 - i)`` for NexCP.
+ *
+ * \param n               Number of calibration rows (>= 1)
+ * \param decay           Exponential decay factor in (0, 1]
+ * \param[out] out_weights Pre-allocated array of length ``n``
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_ConformalExpDecayWeights(int64_t n, double decay, double* out_weights);
+
+/*!
+ * \brief Compute exact finite-sample conformal quantile(s) of nonconformity scores.
+ *
+ * When ``weights`` is nullptr, computes the ``ceil((1 - alpha) * (n + test_weight))``-th
+ * smallest score (with ``test_weight == 1.0`` giving the standard ``ceil((1 - alpha) * (n + 1))``
+ * conformal quantile, returning ``+inf`` when that rank exceeds ``n``).
+ * When ``weights`` is non-null, computes the exact non-exchangeable weighted conformal quantile
+ * (Barber et al., 2023) with test-point weight ``test_weight`` placed at ``+inf``.
+ *
+ * \param scores        Array of ``n`` finite calibration nonconformity scores
+ * \param n             Number of calibration scores (>= 1)
+ * \param weights       Optional array of ``n`` non-negative calibration weights (may be nullptr)
+ * \param test_weight   Positive test-point weight (default 1.0; finite and > 0)
+ * \param alphas        Array of ``num_alphas`` miscoverage levels strictly in (0, 1)
+ * \param num_alphas    Number of alpha levels (>= 1)
+ * \param[out] out_quantiles Pre-allocated array of length ``num_alphas`` for output quantiles
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_ConformalQuantile(const double* scores,
+                                           int64_t n,
+                                           const double* weights,
+                                           double test_weight,
+                                           const double* alphas,
+                                           int32_t num_alphas,
+                                           double* out_quantiles);
+
+/*!
+ * \brief Compute conformal regression nonconformity scores and optional conformal quantile(s).
+ *
+ * Modes:
+ *   - 0 (Split): ``|y - pred_a|`` (``pred_b`` ignored / may be nullptr)
+ *   - 1 (Normalized Split): ``|y - pred_a| / max(pred_b, eps)`` where ``pred_b`` is scale sigma >= 0
+ *   - 2 (CQR additive): ``max(pred_a - y, y - pred_b)`` where ``pred_a=q_lo, pred_b=q_hi``
+ *   - 3 (CQR-r multiplicative): ``max(pred_a - y, y - pred_b) / max(pred_b - pred_a, eps)``
+ *
+ * \param mode          Regression conformal mode (0..3)
+ * \param y_cal         Calibration targets (length ``n``)
+ * \param pred_a        Point predictions (modes 0, 1) or lower quantile predictions (modes 2, 3)
+ * \param pred_b        Scale estimates sigma >= 0 (mode 1) or upper quantile predictions (modes 2, 3);
+ *                      may be nullptr for mode 0
+ * \param n             Number of calibration rows (>= 1)
+ * \param eps           Positive floor for scale/width normalization (> 0)
+ * \param weights       Optional non-negative calibration weights (length ``n``, may be nullptr)
+ * \param test_weight   Positive test-point weight (> 0)
+ * \param alphas        Optional array of ``num_alphas`` miscoverage levels in (0, 1)
+ * \param num_alphas    Number of alpha levels (0 to skip quantile computation)
+ * \param[out] out_scores    Optional array of length ``n`` to receive per-row scores (may be nullptr)
+ * \param[out] out_quantiles Optional array of length ``num_alphas`` for quantiles (may be nullptr)
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_ConformalRegressionCalibrate(int32_t mode,
+                                                      const double* y_cal,
+                                                      const double* pred_a,
+                                                      const double* pred_b,
+                                                      int64_t n,
+                                                      double eps,
+                                                      const double* weights,
+                                                      double test_weight,
+                                                      const double* alphas,
+                                                      int32_t num_alphas,
+                                                      double* out_scores,
+                                                      double* out_quantiles);
+
+/*!
+ * \brief Predict conformal regression intervals ``[out_lower, out_upper]`` for ``n_test`` rows.
+ *
+ * \param mode        Regression conformal mode (0..3)
+ * \param pred_a      Test point predictions (modes 0, 1) or lower quantile predictions (modes 2, 3)
+ * \param pred_b      Test scale sigma >= 0 (mode 1) or upper quantile predictions (modes 2, 3);
+ *                    may be nullptr for mode 0
+ * \param n_test      Number of test rows (>= 0)
+ * \param q_hat       Calibrated conformal quantile (may be +inf)
+ * \param eps         Positive floor for scale/width normalization (> 0)
+ * \param num_threads OpenMP thread count (<= 0 uses default)
+ * \param[out] out_lower Pre-allocated lower bound array of length ``n_test``
+ * \param[out] out_upper Pre-allocated upper bound array of length ``n_test``
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_ConformalRegressionPredict(int32_t mode,
+                                                    const double* pred_a,
+                                                    const double* pred_b,
+                                                    int64_t n_test,
+                                                    double q_hat,
+                                                    double eps,
+                                                    int32_t num_threads,
+                                                    double* out_lower,
+                                                    double* out_upper);
+
+/*!
+ * \brief Prepare per-fold sorted OOF residuals and rescaled weight arrays for CV+ / Jackknife+ / CQR-CV+.
+ *
+ * Caller allocates:
+ *   - ``out_fold_offsets``: length ``num_folds + 1``
+ *   - ``out_sorted_scores``: length ``n`` (uses ``out_fold_offsets[num_folds]`` entries)
+ *   - ``out_sorted_weights``: length ``n`` (rescaled by ``1 / out_weight_scale``)
+ *   - ``out_prefix_weights``: length ``n + num_folds`` (one leading 0.0 sentinel per fold)
+ *
+ * \param mode                     Regression conformal mode (0..3)
+ * \param y_cal                    Calibration targets (length ``n``)
+ * \param oof_a                    Out-of-fold point predictions (modes 0, 1) or lower quantiles (modes 2, 3)
+ * \param oof_b                    Out-of-fold sigma >= 0 (mode 1) or upper quantiles (modes 2, 3); nullptr for mode 0
+ * \param fold_ids                 Fold assignment for each row in ``[0, num_folds)`` (length ``n``)
+ * \param n                        Number of calibration rows (>= 1)
+ * \param num_folds                Number of CV folds (>= 1)
+ * \param eps                      Positive floor for normalization (> 0)
+ * \param weights                  Optional non-negative calibration weights (length ``n``, may be nullptr)
+ * \param[out] out_fold_offsets    Per-fold start offsets (length ``num_folds + 1``)
+ * \param[out] out_sorted_scores   Sorted per-fold nonconformity scores (length ``n``)
+ * \param[out] out_sorted_weights  Rescaled per-fold positive weights (length ``n``)
+ * \param[out] out_prefix_weights  Cumulative rescaled weight prefix sums per fold (length ``n + num_folds``)
+ * \param[out] out_total_cal_weight Total rescaled positive calibration weight sum
+ * \param[out] out_weight_scale    Maximum calibration weight used for rescaling (1.0 when unweighted)
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_ConformalCVPlusPrepare(int32_t mode,
+                                                const double* y_cal,
+                                                const double* oof_a,
+                                                const double* oof_b,
+                                                const int32_t* fold_ids,
+                                                int64_t n,
+                                                int32_t num_folds,
+                                                double eps,
+                                                const double* weights,
+                                                int64_t* out_fold_offsets,
+                                                double* out_sorted_scores,
+                                                double* out_sorted_weights,
+                                                double* out_prefix_weights,
+                                                double* out_total_cal_weight,
+                                                double* out_weight_scale);
+
+/*!
+ * \brief Predict Barber et al. (2021) CV+ / Jackknife+ / CQR-CV+ intervals for ``n_test`` rows.
+ *
+ * Uses O(K log^2 n) weighted-median-of-midpoints selection across the K pre-sorted fold
+ * arrays (or O(n) expected-time weighted quickselect when ``num_folds > 256``), parallelized
+ * across test rows with OpenMP. Prepared arrays must be passed unmodified from
+ * ``FLC_ConformalCVPlusPrepare``.
+ *
+ * \param mode             Regression conformal mode (0..3)
+ * \param fold_offsets     Prepared fold offsets (length ``num_folds + 1``)
+ * \param sorted_scores    Prepared per-fold sorted scores (length ``num_scores``)
+ * \param sorted_weights   Prepared per-fold rescaled positive weights (length ``num_scores``)
+ * \param prefix_weights   Prepared per-fold cumulative weight prefix sums (length ``num_scores + num_folds``)
+ * \param num_scores       Number of active positive-weight scores (``fold_offsets[num_folds]``)
+ * \param total_cal_weight Total rescaled calibration weight from ``FLC_ConformalCVPlusPrepare``
+ * \param weight_scale     Weight scale factor from ``FLC_ConformalCVPlusPrepare``
+ * \param num_folds        Number of CV folds (>= 1)
+ * \param test_weight      Positive test-point weight (> 0; 1.0 for standard CV+)
+ * \param alpha            Target miscoverage rate strictly in (0, 1)
+ * \param eps              Positive floor for normalization (> 0)
+ * \param fold_pred_a      Row-major ``[n_test, num_folds]`` fold point (modes 0, 1) or lower quantile (modes 2, 3) predictions
+ * \param fold_pred_b      Row-major ``[n_test, num_folds]`` fold sigma (mode 1) or upper quantile (modes 2, 3) predictions; nullptr for mode 0
+ * \param n_test           Number of test rows (>= 0)
+ * \param num_threads      OpenMP thread count (<= 0 uses default, capped by FLC_SetMaxThreads)
+ * \param[out] out_lower   Pre-allocated lower bound array of length ``n_test``
+ * \param[out] out_upper   Pre-allocated upper bound array of length ``n_test``
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_ConformalCVPlusPredict(int32_t mode,
+                                                const int64_t* fold_offsets,
+                                                const double* sorted_scores,
+                                                const double* sorted_weights,
+                                                const double* prefix_weights,
+                                                int64_t num_scores,
+                                                double total_cal_weight,
+                                                double weight_scale,
+                                                int32_t num_folds,
+                                                double test_weight,
+                                                double alpha,
+                                                double eps,
+                                                const double* fold_pred_a,
+                                                const double* fold_pred_b,
+                                                int64_t n_test,
+                                                int32_t num_threads,
+                                                double* out_lower,
+                                                double* out_upper);
+
+/*!
+ * \brief Calibrate conformal classification (LAC, APS, or RAPS) and compute conformal quantile(s).
+ *
+ * Modes: 0 = LAC, 1 = APS (Romano et al., 2020), 2 = RAPS (Angelopoulos et al., 2021).
+ *
+ * \param mode            Classification conformal mode (0..2)
+ * \param probs_cal       Row-major ``[n, num_classes]`` predicted class probabilities (>= 0)
+ * \param y_cal           Integer calibration labels in ``[0, num_classes)`` (length ``n``)
+ * \param n               Number of calibration rows (>= 1)
+ * \param num_classes     Number of classes (>= 2)
+ * \param lambda_reg      RAPS size regularization weight (>= 0, used when mode == 2)
+ * \param k_reg           RAPS regularization rank threshold (>= 0, used when mode == 2)
+ * \param randomized      Non-zero enables randomized APS/RAPS scores for exact coverage
+ * \param seed            Deterministic 64-bit PRNG seed for randomized scores
+ * \param weights         Optional non-negative calibration weights (length ``n``, may be nullptr)
+ * \param test_weight     Positive test-point weight (> 0)
+ * \param alphas          Optional array of ``num_alphas`` miscoverage levels in (0, 1)
+ * \param num_alphas      Number of alpha levels (0 to skip quantile computation)
+ * \param num_threads     OpenMP thread count (<= 0 uses default)
+ * \param[out] out_scores    Optional array of length ``n`` for per-row scores (may be nullptr)
+ * \param[out] out_quantiles Optional array of length ``num_alphas`` for quantiles (may be nullptr)
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_ConformalClassifyCalibrate(int32_t mode,
+                                                    const double* probs_cal,
+                                                    const int32_t* y_cal,
+                                                    int64_t n,
+                                                    int32_t num_classes,
+                                                    double lambda_reg,
+                                                    int32_t k_reg,
+                                                    int32_t randomized,
+                                                    uint64_t seed,
+                                                    const double* weights,
+                                                    double test_weight,
+                                                    const double* alphas,
+                                                    int32_t num_alphas,
+                                                    int32_t num_threads,
+                                                    double* out_scores,
+                                                    double* out_quantiles);
+
+/*!
+ * \brief Predict conformal classification sets as a row-major ``[n_test, num_classes]`` uint8 mask.
+ *
+ * \param mode             Classification conformal mode (0..2)
+ * \param probs_test       Row-major ``[n_test, num_classes]`` predicted class probabilities (>= 0)
+ * \param n_test           Number of test rows (>= 0)
+ * \param num_classes      Number of classes (>= 2)
+ * \param q_hat            Calibrated conformal quantile (may be +inf)
+ * \param lambda_reg       RAPS size regularization weight (>= 0, used when mode == 2)
+ * \param k_reg            RAPS regularization rank threshold (>= 0, used when mode == 2)
+ * \param randomized       Non-zero enables randomized APS/RAPS boundary tie-breaking
+ * \param allow_empty_sets Non-zero permits empty prediction sets; 0 always includes argmax class
+ * \param seed             Deterministic 64-bit PRNG seed for randomized sets
+ * \param row_offset       Starting row index offset into the PRNG stream (useful for online/batched inference)
+ * \param num_threads      OpenMP thread count (<= 0 uses default, capped by FLC_SetMaxThreads)
+ * \param[out] out_sets    Pre-allocated row-major ``[n_test, num_classes]`` uint8 mask (1 = included)
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_ConformalClassifyPredict(int32_t mode,
+                                                  const double* probs_test,
+                                                  int64_t n_test,
+                                                  int32_t num_classes,
+                                                  double q_hat,
+                                                  double lambda_reg,
+                                                  int32_t k_reg,
+                                                  int32_t randomized,
+                                                  int32_t allow_empty_sets,
+                                                  uint64_t seed,
+                                                  uint64_t row_offset,
+                                                  int32_t num_threads,
+                                                  uint8_t* out_sets);
+
+/*!
+ * \brief Compute conformal regression interval diagnostics: coverage, mean/median width, Winkler score.
+ *
+ * \param y_true             True regression targets (length ``n``)
+ * \param lower              Lower interval bounds (length ``n``)
+ * \param upper              Upper interval bounds (length ``n``)
+ * \param n                  Number of samples (>= 1)
+ * \param alpha              Nominal miscoverage rate in (0, 1) for Winkler penalty (2 / alpha)
+ * \param[out] out_coverage     Optional empirical coverage fraction (may be nullptr)
+ * \param[out] out_mean_width   Optional mean interval width (may be nullptr)
+ * \param[out] out_median_width Optional median interval width (may be nullptr)
+ * \param[out] out_winkler      Optional mean Winkler interval score (may be nullptr)
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_ConformalRegressionMetrics(const double* y_true,
+                                                    const double* lower,
+                                                    const double* upper,
+                                                    int64_t n,
+                                                    double alpha,
+                                                    double* out_coverage,
+                                                    double* out_mean_width,
+                                                    double* out_median_width,
+                                                    double* out_winkler);
+
+/*!
+ * \brief Compute conformal classification set diagnostics: coverage, mean size, singleton and empty rates.
+ *
+ * \param y_true                True integer class labels in ``[0, num_classes)`` (length ``n``)
+ * \param pred_sets             Row-major ``[n, num_classes]`` uint8 prediction set mask
+ * \param n                     Number of samples (>= 1)
+ * \param num_classes           Number of classes (>= 2)
+ * \param[out] out_coverage       Optional empirical coverage fraction (may be nullptr)
+ * \param[out] out_mean_set_size  Optional average set cardinality (may be nullptr)
+ * \param[out] out_singleton_rate Optional fraction of sets with cardinality == 1 (may be nullptr)
+ * \param[out] out_empty_rate     Optional fraction of sets with cardinality == 0 (may be nullptr)
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_ConformalClassificationMetrics(const int32_t* y_true,
+                                                        const uint8_t* pred_sets,
+                                                        int64_t n,
+                                                        int32_t num_classes,
+                                                        double* out_coverage,
+                                                        double* out_mean_set_size,
+                                                        double* out_singleton_rate,
+                                                        double* out_empty_rate);
+
+/*! \brief Handle of a native CPU/CUDA IBUG (Instance-Based Uncertainty for GBDT) inverted leaf index. */
+typedef void* IBUGHandle;
+
+/*!
+ * \brief Build a native coordinate-compressed CSR inverted leaf index for Instance-Based Tree Uncertainty (IBUG).
+ *
+ * Concurrent read-only queries (``FLC_IBUGPredict``, ``FLC_IBUGCalibrate``) on the returned handle
+ * are thread-safe; callers must ensure no concurrent calls remain active when calling ``FLC_IBUGFree``.
+ *
+ * \param train_leaves Row-major int32 training leaf indices of shape ``(num_train, num_trees)`` (all >= 0)
+ * \param train_labels Training target values of length ``num_train`` (all finite)
+ * \param num_train    Number of training rows (>= 1)
+ * \param num_trees    Number of trees (>= 1)
+ * \param[out] out_handle Output IBUG handle (must be freed with ``FLC_IBUGFree``)
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_IBUGCreate(const int32_t* train_leaves,
+                                    const double* train_labels,
+                                    int32_t num_train,
+                                    int32_t num_trees,
+                                    IBUGHandle* out_handle);
+
+/*!
+ * \brief Free a native IBUG handle and any cached GPU buffers.
+ *
+ * \param handle IBUG handle returned by ``FLC_IBUGCreate`` (safe to pass nullptr)
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_IBUGFree(IBUGHandle handle);
+
+/*!
+ * \brief Query an IBUG index on CPU or CUDA to compute conditional predictive means, variances,
+ *        and optional Gaussian or non-parametric empirical quantile intervals.
+ *
+ * \param handle        IBUG handle returned by ``FLC_IBUGCreate``
+ * \param test_leaves   Row-major int32 test leaf indices of shape ``(num_test, num_trees)``
+ * \param point_preds   Optional base model point predictions of length ``num_test`` (nullptr uses k-neighbor mean)
+ * \param num_test      Number of test rows (>= 0)
+ * \param num_trees     Number of trees (must match fitted ``num_trees``)
+ * \param k             Number of highest-affinity training neighbors in ``[1, num_train]``
+ * \param affinity_mode 0 = leaf co-occurrence count, 1 = leaf-size-normalized proximity
+ * \param weighted      Non-zero to weight neighbor moments and empirical quantiles by affinity
+ * \param gamma         Multiplicative variance calibration factor (>= 0)
+ * \param delta         Additive variance calibration floor (>= 0)
+ * \param alpha         Miscoverage level in ``(0, 1)`` (used when ``out_lower`` / ``out_upper`` are non-null)
+ * \param interval_mode 0 = calibrated Gaussian interval, 1 = non-parametric empirical neighbor quantiles
+ * \param use_cuda      Non-zero to run leaf affinity and radix top-k selection on GPU
+ * \param gpu_device_id CUDA device ordinal (used when ``use_cuda != 0``)
+ * \param[out] out_mean     Optional output predictive mean buffer of length ``num_test`` (may be nullptr)
+ * \param[out] out_var      Optional output calibrated variance buffer of length ``num_test`` (may be nullptr)
+ * \param[out] out_knn_mean Optional output raw k-neighbor mean buffer of length ``num_test`` (may be nullptr)
+ * \param[out] out_knn_var  Optional output raw k-neighbor variance buffer of length ``num_test`` (may be nullptr)
+ * \param[out] out_lower    Optional output lower interval bound buffer of length ``num_test`` (must pair with ``out_upper``)
+ * \param[out] out_upper    Optional output upper interval bound buffer of length ``num_test`` (must pair with ``out_lower``)
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_IBUGPredict(IBUGHandle handle,
+                                     const int32_t* test_leaves,
+                                     const double* point_preds,
+                                     int32_t num_test,
+                                     int32_t num_trees,
+                                     int32_t k,
+                                     int32_t affinity_mode,
+                                     int32_t weighted,
+                                     double gamma,
+                                     double delta,
+                                     double alpha,
+                                     int32_t interval_mode,
+                                     int32_t use_cuda,
+                                     int32_t gpu_device_id,
+                                     double* out_mean,
+                                     double* out_var,
+                                     double* out_knn_mean,
+                                     double* out_knn_var,
+                                     double* out_lower,
+                                     double* out_upper);
+
+/*!
+ * \brief Calibrate IBUG hyperparameters ``(k, gamma, delta)`` on validation data minimizing
+ *        Gaussian NLL by computing top-``max(k_grid)`` affinities once and profiling exact MLE
+ *        ``gamma(rho)`` over ``rho = delta / gamma``.
+ *
+ * \param handle          IBUG handle returned by ``FLC_IBUGCreate``
+ * \param val_leaves      Row-major int32 validation leaf indices of shape ``(num_val, num_trees)``
+ * \param val_labels      Validation labels of length ``num_val`` (all finite)
+ * \param val_point_preds Optional base model validation predictions (required when ``use_point_preds != 0``)
+ * \param num_val         Number of validation rows (>= 1)
+ * \param num_trees       Number of trees (must match fitted ``num_trees``)
+ * \param k_grid          Candidate neighbor counts (each in ``[1, num_train]``, length ``num_k``)
+ * \param num_k           Number of candidates in ``k_grid`` (>= 1)
+ * \param affinity_mode   0 = leaf co-occurrence count, 1 = leaf-size-normalized proximity
+ * \param weighted        Non-zero to weight neighbor moments by affinity
+ * \param use_point_preds Non-zero to center residuals on ``val_point_preds`` instead of k-neighbor mean
+ * \param use_cuda        Non-zero to compute validation leaf affinities on GPU
+ * \param gpu_device_id   CUDA device ordinal (used when ``use_cuda != 0``)
+ * \param[out] out_best_k     Optimal neighbor count from ``k_grid`` (must be non-null)
+ * \param[out] out_best_gamma Optimal multiplicative variance factor >= 0 (must be non-null)
+ * \param[out] out_best_delta Optimal additive variance floor >= 0 (must be non-null)
+ * \param[out] out_best_nll   Optional achieved validation Gaussian NLL (may be nullptr)
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_IBUGCalibrate(IBUGHandle handle,
+                                       const int32_t* val_leaves,
+                                       const double* val_labels,
+                                       const double* val_point_preds,
+                                       int32_t num_val,
+                                       int32_t num_trees,
+                                       const int32_t* k_grid,
+                                       int32_t num_k,
+                                       int32_t affinity_mode,
+                                       int32_t weighted,
+                                       int32_t use_point_preds,
+                                       int32_t use_cuda,
+                                       int32_t gpu_device_id,
+                                       int32_t* out_best_k,
+                                       double* out_best_gamma,
+                                       double* out_best_delta,
+                                       double* out_best_nll);
+
+/*! \brief Handle of a native CPU/CUDA Explainable Boosting Machine (EBM / GA2M) glass-box model. */
+typedef void* EBMHandle;
+
+/*!
+ * \brief Fit a native CPU/CUDA Explainable Boosting Machine (EBM / GA2M) glass-box model.
+ *
+ * Concurrent read-only queries (``FLC_EBMPredict``, ``FLC_EBMExplainLocal``, metadata/term getters,
+ * and serialization) on the returned handle are thread-safe; callers must ensure no concurrent calls
+ * remain active when calling ``FLC_EBMFree``.
+ *
+ * \param data_row_major             Dense row-major float32 feature matrix of shape ``(nrow, ncol)``
+ * \param labels                     Target values of length ``nrow``
+ * \param weights                    Optional non-negative sample weights of length ``nrow`` (may be nullptr)
+ * \param nrow                       Number of training rows (> 0)
+ * \param ncol                       Number of features (> 0)
+ * \param objective                  0 = regression (L2), 1 = binary logloss, 2 = multiclass softmax
+ * \param num_class                  1 for regression/binary, >= 2 for multiclass
+ * \param max_bins                   Max main-effect bins per feature including missing bin in ``[2, 256]``
+ * \param max_interaction_bins       Max interaction bins per feature including missing bin in ``[2, 32]``
+ * \param outer_bags                 Number of outer bagging models (>= 1)
+ * \param validation_size            Validation split fraction per outer bag in ``[0, 1)``
+ * \param max_rounds                 Maximum cyclic boosting rounds for 1D main effects (>= 0)
+ * \param max_interaction_rounds     Maximum cyclic boosting rounds for 2D interactions (>= 0)
+ * \param early_stopping_rounds      Early stopping patience rounds (<= 0 disables early stopping)
+ * \param learning_rate              Main-effect boosting learning rate (> 0)
+ * \param interaction_learning_rate  Interaction boosting learning rate (> 0)
+ * \param max_leaves                 Max leaves per 1D tree in ``[2, 256]``
+ * \param max_interaction_leaves     Max leaves per 2D interaction tree in ``[2, 256]``
+ * \param min_samples_leaf           Minimum samples per leaf (>= 1)
+ * \param min_hessian_leaf           Minimum sum of hessians per leaf (>= 0)
+ * \param l2_reg                     L2 leaf regularisation parameter (>= 0)
+ * \param max_interactions           Number of top FAST-detected pairwise interactions (>= 0)
+ * \param shuffle_features           Non-zero to randomly permute term order each cyclic round
+ * \param purify                     Non-zero to run exact f-ANOVA purification on shape tables
+ * \param use_cuda                   Non-zero to run batched GPU training and FAST on CUDA
+ * \param gpu_device_id              CUDA device ordinal (used when ``use_cuda != 0``)
+ * \param seed                       Deterministic PRNG seed
+ * \param num_threads                CPU OpenMP threads (<= 0 uses default)
+ * \param is_categorical             Optional length-``ncol`` int8 flags (0 = numerical, 1 = categorical; may be nullptr)
+ * \param monotone_constraints       Optional length-``ncol`` int8 flags in ``{-1, 0, +1}`` (may be nullptr)
+ * \param explicit_interaction_pairs Optional flat array of ``2 * num_explicit_interactions`` feature index pairs
+ * \param num_explicit_interactions  Number of explicit interaction pairs (0 uses FAST auto-detection)
+ * \param[out] out_handle            Output EBM handle (must be freed with ``FLC_EBMFree``)
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_EBMFit(const float* data_row_major,
+                                const double* labels,
+                                const double* weights,
+                                int64_t nrow,
+                                int32_t ncol,
+                                int32_t objective,
+                                int32_t num_class,
+                                int32_t max_bins,
+                                int32_t max_interaction_bins,
+                                int32_t outer_bags,
+                                double validation_size,
+                                int32_t max_rounds,
+                                int32_t max_interaction_rounds,
+                                int32_t early_stopping_rounds,
+                                double learning_rate,
+                                double interaction_learning_rate,
+                                int32_t max_leaves,
+                                int32_t max_interaction_leaves,
+                                int32_t min_samples_leaf,
+                                double min_hessian_leaf,
+                                double l2_reg,
+                                int32_t max_interactions,
+                                int32_t shuffle_features,
+                                int32_t purify,
+                                int32_t use_cuda,
+                                int32_t gpu_device_id,
+                                uint64_t seed,
+                                int32_t num_threads,
+                                const int8_t* is_categorical,
+                                const int8_t* monotone_constraints,
+                                const int32_t* explicit_interaction_pairs,
+                                int32_t num_explicit_interactions,
+                                EBMHandle* out_handle);
+
+/*!
+ * \brief Free a native EBM handle.
+ *
+ * \param handle EBM handle returned by ``FLC_EBMFit`` or ``FLC_EBMLoadFrom*`` (safe to pass nullptr)
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_EBMFree(EBMHandle handle);
+
+/*!
+ * \brief Predict raw scores or probabilities from a fitted EBM model on CPU or CUDA.
+ *
+ * \param handle         EBM handle
+ * \param data_row_major Dense row-major float32 feature matrix of shape ``(nrow, ncol)``
+ * \param nrow           Number of rows (>= 0)
+ * \param ncol           Number of features (must match fitted model)
+ * \param raw_score      Non-zero for raw additive margins; 0 applies sigmoid/softmax link
+ * \param use_cuda       Non-zero to evaluate on CUDA GPU
+ * \param gpu_device_id  CUDA device ordinal (used when ``use_cuda != 0``)
+ * \param num_threads    CPU OpenMP threads (<= 0 uses default)
+ * \param[out] out_preds Output buffer of length ``nrow * num_score_cols``
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_EBMPredict(EBMHandle handle,
+                                    const float* data_row_major,
+                                    int64_t nrow,
+                                    int32_t ncol,
+                                    int32_t raw_score,
+                                    int32_t use_cuda,
+                                    int32_t gpu_device_id,
+                                    int32_t num_threads,
+                                    double* out_preds);
+
+/*!
+ * \brief Compute exact per-term local additive explanations for an EBM model on CPU or CUDA.
+ *
+ * \param handle            EBM handle
+ * \param data_row_major    Dense row-major float32 feature matrix of shape ``(nrow, ncol)``
+ * \param nrow              Number of rows (>= 0)
+ * \param ncol              Number of features (must match fitted model)
+ * \param use_cuda          Non-zero to evaluate on CUDA GPU
+ * \param gpu_device_id     CUDA device ordinal (used when ``use_cuda != 0``)
+ * \param num_threads       CPU OpenMP threads (<= 0 uses default)
+ * \param[out] out_contribs Output buffer of length ``nrow * num_terms * num_score_cols``
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_EBMExplainLocal(EBMHandle handle,
+                                         const float* data_row_major,
+                                         int64_t nrow,
+                                         int32_t ncol,
+                                         int32_t use_cuda,
+                                         int32_t gpu_device_id,
+                                         int32_t num_threads,
+                                         double* out_contribs);
+
+/*!
+ * \brief Query top-level metadata and intercept vectors from a fitted EBM model.
+ *
+ * \param handle                 EBM handle
+ * \param[out] out_objective     Optional output objective code (may be nullptr)
+ * \param[out] out_num_features  Optional output feature count (may be nullptr)
+ * \param[out] out_num_class     Optional output class count (may be nullptr)
+ * \param[out] out_num_score_cols Optional output score column count (may be nullptr)
+ * \param[out] out_outer_bags    Optional output outer bag count (may be nullptr)
+ * \param[out] out_num_terms     Optional output total additive term count (may be nullptr)
+ * \param[out] out_intercept     Optional output intercept array of length ``num_score_cols`` (may be nullptr)
+ * \param[out] out_intercept_std Optional output intercept outer-bag std array of length ``num_score_cols`` (may be nullptr)
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_EBMGetMetadata(EBMHandle handle,
+                                        int32_t* out_objective,
+                                        int32_t* out_num_features,
+                                        int32_t* out_num_class,
+                                        int32_t* out_num_score_cols,
+                                        int32_t* out_outer_bags,
+                                        int32_t* out_num_terms,
+                                        double* out_intercept,
+                                        double* out_intercept_std);
+
+/*!
+ * \brief Query feature binning metadata, bin edges/categories, and main-to-interaction map.
+ *
+ * \param handle                 EBM handle
+ * \param feature_idx            Feature index in ``[0, num_features)``
+ * \param[out] out_is_categorical Optional output categorical flag (may be nullptr)
+ * \param[out] out_num_main_bins  Optional output main bin count (may be nullptr)
+ * \param[out] out_num_inter_bins Optional output interaction bin count (may be nullptr)
+ * \param[out] out_num_edges      Optional output length of ``bin_edges`` (may be nullptr)
+ * \param[out] out_edges          Optional output buffer of length ``num_edges`` (may be nullptr)
+ * \param[out] out_main_to_inter  Optional output buffer of length ``num_main_bins`` (may be nullptr)
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_EBMGetFeatureBinning(EBMHandle handle,
+                                              int32_t feature_idx,
+                                              int32_t* out_is_categorical,
+                                              int32_t* out_num_main_bins,
+                                              int32_t* out_num_inter_bins,
+                                              int32_t* out_num_edges,
+                                              double* out_edges,
+                                              uint8_t* out_main_to_inter);
+
+/*!
+ * \brief Query global shape table, outer-bag standard deviations, bin weights, and importance for a term.
+ *
+ * \param handle              EBM handle
+ * \param term_idx            Term index in ``[0, num_terms)``
+ * \param[out] out_arity      Optional output term arity (1 or 2; may be nullptr)
+ * \param[out] out_features   Optional output feature index buffer of length ``arity`` (may be nullptr)
+ * \param[out] out_bin_dims   Optional output bin dimension buffer of length ``arity`` (may be nullptr)
+ * \param[out] out_num_cells  Optional output total cell count (may be nullptr)
+ * \param[out] out_importance Optional output global term importance (may be nullptr)
+ * \param[out] out_scores     Optional output shape scores buffer of length ``num_cells * num_score_cols`` (may be nullptr)
+ * \param[out] out_stds       Optional output outer-bag std buffer of length ``num_cells * num_score_cols`` (may be nullptr)
+ * \param[out] out_bin_weights Optional output training weight buffer of length ``num_cells`` (may be nullptr)
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_EBMGetTerm(EBMHandle handle,
+                                    int32_t term_idx,
+                                    int32_t* out_arity,
+                                    int32_t* out_features,
+                                    int32_t* out_bin_dims,
+                                    int32_t* out_num_cells,
+                                    double* out_importance,
+                                    double* out_scores,
+                                    double* out_stds,
+                                    double* out_bin_weights);
+
+/*!
+ * \brief Serialize a fitted EBM model to a binary file.
+ *
+ * \param handle   EBM handle
+ * \param filename Destination file path
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_EBMSaveToFile(EBMHandle handle, const char* filename);
+
+/*!
+ * \brief Serialize a fitted EBM model to an in-memory binary buffer (pass ``buffer_len == 0`` to query size).
+ *        Returns ``-1`` if ``0 < buffer_len < *out_len``.
+ *
+ * \param handle         EBM handle
+ * \param buffer_len     Capacity of ``out_buffer`` in bytes (0 to query required size)
+ * \param[out] out_len   Required serialized byte length
+ * \param[out] out_buffer Destination buffer (required when ``buffer_len > 0``)
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_EBMSaveToBuffer(EBMHandle handle,
+                                         int64_t buffer_len,
+                                         int64_t* out_len,
+                                         char* out_buffer);
+
+/*!
+ * \brief Load a serialized EBM model from a binary file.
+ *
+ * \param filename        Source file path
+ * \param[out] out_handle Output EBM handle (must be freed with ``FLC_EBMFree``)
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_EBMLoadFromFile(const char* filename, EBMHandle* out_handle);
+
+/*!
+ * \brief Load a serialized EBM model from an in-memory binary buffer.
+ *
+ * \param buffer          Serialized bytes
+ * \param buffer_len      Length of ``buffer`` in bytes
+ * \param[out] out_handle Output EBM handle (must be freed with ``FLC_EBMFree``)
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_EBMLoadFromBuffer(const char* buffer,
+                                           int64_t buffer_len,
+                                           EBMHandle* out_handle);
+
+/*!
+ * \brief Attach optional feature names and class labels to a fitted EBM handle before serialization.
+ *        Must be called only when no concurrent read calls are active on ``handle``.
+ *
+ * \param handle            EBM handle
+ * \param feature_names     Optional array of ``num_feature_names`` NUL-terminated UTF-8 strings
+ * \param num_feature_names 0 or ``num_features``
+ * \param class_label_type  0=none, 1=int64, 2=float64, 3=str, 4=bool
+ * \param class_labels      Optional array of ``num_class_labels`` NUL-terminated UTF-8 strings
+ * \param num_class_labels  0 or number of classes (2 for binary, ``num_class`` for multiclass)
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_EBMSetMetadataStrings(EBMHandle handle,
+                                               const char* const* feature_names,
+                                               int32_t num_feature_names,
+                                               int32_t class_label_type,
+                                               const char* const* class_labels,
+                                               int32_t num_class_labels);
+
+/*!
+ * \brief Query optional feature names and class labels stored on an EBM handle.
+ *        Strings are returned concatenated with NUL terminators (feature names first, then class labels).
+ *        Pass ``buffer_len == 0`` to query required length; returns ``-1`` if ``0 < buffer_len < *out_required_len``.
+ *
+ * \param handle                     EBM handle
+ * \param[out] out_num_feature_names Optional count of stored feature names (may be nullptr)
+ * \param[out] out_class_label_type  Optional class label type tag (may be nullptr)
+ * \param[out] out_num_class_labels  Optional count of stored class labels (may be nullptr)
+ * \param buffer_len                 Capacity of ``out_buffer`` in bytes (0 to query size)
+ * \param[out] out_required_len      Optional required byte length (may be nullptr)
+ * \param[out] out_buffer            Destination buffer (required when ``buffer_len > 0``)
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_EBMGetMetadataStrings(EBMHandle handle,
+                                               int32_t* out_num_feature_names,
+                                               int32_t* out_class_label_type,
+                                               int32_t* out_num_class_labels,
+                                               int64_t buffer_len,
+                                               int64_t* out_required_len,
+                                               char* out_buffer);
+
+/*! \brief Opaque handle for a fitted Random Survival Forest model. */
+typedef void* SurvivalForestHandle;
+
+/*!
+ * \brief Fit a CPU or CUDA Random Survival Forest (Ishwaran et al., 2008).
+ *
+ * \param data_row_major     Row-major float32 feature matrix of shape ``[nrow, ncol]``
+ * \param nrow               Number of rows
+ * \param ncol               Number of features
+ * \param time               Non-negative survival/censoring times of length ``nrow``
+ * \param event              Binary event indicators (1=event, 0=right-censored) of length ``nrow``
+ * \param sample_weight      Optional non-negative row weights of length ``nrow`` (may be nullptr)
+ * \param num_trees          Number of survival trees
+ * \param max_depth          Maximum tree depth in ``[1, 20]``
+ * \param max_leaves         Maximum leaves per tree
+ * \param max_bins           Maximum finite quantile bins per feature in ``[2, 255]``
+ * \param max_time_grid      Maximum knots in leaf CHF/survival curves (0 = all unique event times up to cap)
+ * \param min_samples_leaf   Minimum weighted sample count per leaf
+ * \param min_events_leaf    Minimum weighted event count per leaf
+ * \param criterion          Split criterion: 0=logrank, 1=logrank_score, 2=breslow
+ * \param bootstrap          1=bootstrap with replacement (size N), 0=subsample without replacement
+ * \param subsample_fraction Subsample fraction in ``(0, 1]`` when ``bootstrap == 0``
+ * \param colsample_fraction Feature subsample fraction (0 = default ``sqrt(P) / P``, else ``(0, 1]``)
+ * \param honest             1=disjoint structure/estimation split per tree, 0=standard
+ * \param honest_fraction    Estimation-set fraction in ``(0, 1)`` when ``honest == 1``
+ * \param compute_oob        1=compute OOB mortality risk and OOB Harrell C-index, 0=skip
+ * \param use_cuda           1=train on CUDA GPU, 0=train on CPU
+ * \param gpu_device_id      CUDA device index (>= 0)
+ * \param seed               Deterministic 64-bit random seed
+ * \param num_threads        CPU OpenMP thread count (<= 0 uses Falcata default)
+ * \param[out] out_handle    Output handle (must be freed with ``FLC_SurvivalForestFree``)
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_SurvivalForestFit(const float* data_row_major,
+                                           int64_t nrow,
+                                           int32_t ncol,
+                                           const double* time,
+                                           const uint8_t* event,
+                                           const double* sample_weight,
+                                           int32_t num_trees,
+                                           int32_t max_depth,
+                                           int32_t max_leaves,
+                                           int32_t max_bins,
+                                           int32_t max_time_grid,
+                                           int32_t min_samples_leaf,
+                                           int32_t min_events_leaf,
+                                           int32_t criterion,
+                                           int32_t bootstrap,
+                                           double subsample_fraction,
+                                           double colsample_fraction,
+                                           int32_t honest,
+                                           double honest_fraction,
+                                           int32_t compute_oob,
+                                           int32_t use_cuda,
+                                           int32_t gpu_device_id,
+                                           uint64_t seed,
+                                           int32_t num_threads,
+                                           SurvivalForestHandle* out_handle);
+
+/*!
+ * \brief Free a fitted Random Survival Forest handle. Caller must hold exclusive ownership
+ *        (no concurrent prediction, metadata, or serialization calls may be active).
+ *
+ * \param handle SurvivalForestHandle (nullptr is a no-op)
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_SurvivalForestFree(SurvivalForestHandle handle);
+
+/*!
+ * \brief Predict scalar ensemble mortality risk scores (higher = higher risk / shorter survival).
+ *
+ * \param handle         SurvivalForestHandle
+ * \param data_row_major Row-major float32 feature matrix of shape ``[nrow, ncol]``
+ * \param nrow           Number of rows
+ * \param ncol           Number of features
+ * \param use_cuda       1=predict on CUDA GPU, 0=predict on CPU
+ * \param num_threads    CPU OpenMP thread count (<= 0 uses default)
+ * \param[out] out_risk  Output risk scores of length ``nrow``
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_SurvivalForestPredictRisk(SurvivalForestHandle handle,
+                                                   const float* data_row_major,
+                                                   int64_t nrow,
+                                                   int32_t ncol,
+                                                   int32_t use_cuda,
+                                                   int32_t num_threads,
+                                                   double* out_risk);
+
+/*!
+ * \brief Predict ensemble Nelson-Aalen Cumulative Hazard Function on ``time_grid``.
+ *
+ * \param handle         SurvivalForestHandle
+ * \param data_row_major Row-major float32 feature matrix of shape ``[nrow, ncol]``
+ * \param nrow           Number of rows
+ * \param ncol           Number of features
+ * \param use_cuda       1=predict on CUDA GPU, 0=predict on CPU
+ * \param num_threads    CPU OpenMP thread count (<= 0 uses default)
+ * \param[out] out_chf   Row-major output array of shape ``[nrow, num_times]``
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_SurvivalForestPredictCHF(SurvivalForestHandle handle,
+                                                  const float* data_row_major,
+                                                  int64_t nrow,
+                                                  int32_t ncol,
+                                                  int32_t use_cuda,
+                                                  int32_t num_threads,
+                                                  double* out_chf);
+
+/*!
+ * \brief Predict ensemble Kaplan-Meier Survival Function ``S(t | x)`` on ``time_grid``.
+ *
+ * \param handle         SurvivalForestHandle
+ * \param data_row_major Row-major float32 feature matrix of shape ``[nrow, ncol]``
+ * \param nrow           Number of rows
+ * \param ncol           Number of features
+ * \param use_cuda       1=predict on CUDA GPU, 0=predict on CPU
+ * \param num_threads    CPU OpenMP thread count (<= 0 uses default)
+ * \param[out] out_surv  Row-major output array of shape ``[nrow, num_times]``
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_SurvivalForestPredictSurvival(SurvivalForestHandle handle,
+                                                       const float* data_row_major,
+                                                       int64_t nrow,
+                                                       int32_t ncol,
+                                                       int32_t use_cuda,
+                                                       int32_t num_threads,
+                                                       double* out_surv);
+
+/*!
+ * \brief Query metadata, evaluation time grid, feature importances, and OOB results of a fitted SurvivalForest.
+ *
+ * \param handle                       SurvivalForestHandle
+ * \param[out] out_num_trees           Optional number of trees
+ * \param[out] out_num_features        Optional number of features
+ * \param[out] out_num_times           Optional length of evaluation time grid
+ * \param[out] out_num_leaves_total    Optional total leaves across all trees
+ * \param[out] out_has_oob             Optional 1 if OOB predictions were computed, else 0
+ * \param[out] out_oob_len             Optional length of ``oob_risk``
+ * \param[out] out_oob_c_index         Optional OOB Harrell's C-index (NaN if unavailable)
+ * \param[out] out_time_grid           Optional buffer of length ``num_times``
+ * \param[out] out_feature_importances Optional buffer of length ``num_features``
+ * \param[out] out_oob_risk            Optional buffer of length ``oob_len``
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_SurvivalForestGetInfo(SurvivalForestHandle handle,
+                                               int32_t* out_num_trees,
+                                               int32_t* out_num_features,
+                                               int32_t* out_num_times,
+                                               int32_t* out_num_leaves_total,
+                                               int32_t* out_has_oob,
+                                               int32_t* out_oob_len,
+                                               double* out_oob_c_index,
+                                               double* out_time_grid,
+                                               double* out_feature_importances,
+                                               double* out_oob_risk);
+
+/*!
+ * \brief Query the training configuration stored on a fitted or deserialized SurvivalForest handle.
+ *
+ * \param handle                     SurvivalForestHandle
+ * \param[out] out_num_trees         Optional number of trees
+ * \param[out] out_max_depth         Optional max tree depth
+ * \param[out] out_max_leaves        Optional max leaves per tree
+ * \param[out] out_max_bins          Optional max quantile bins per feature
+ * \param[out] out_max_time_grid     Optional max evaluation time grid cap
+ * \param[out] out_min_samples_leaf  Optional min weighted samples per leaf
+ * \param[out] out_min_events_leaf   Optional min weighted events per leaf
+ * \param[out] out_criterion         Optional split criterion (0=logrank, 1=logrank_score, 2=breslow)
+ * \param[out] out_bootstrap         Optional bootstrap flag (0 or 1)
+ * \param[out] out_subsample_fraction Optional subsample fraction
+ * \param[out] out_colsample_fraction Optional feature subsample fraction (0=auto sqrt)
+ * \param[out] out_honest            Optional honest flag (0 or 1)
+ * \param[out] out_honest_fraction   Optional honest estimation fraction
+ * \param[out] out_has_oob           Optional OOB availability flag (0 or 1)
+ * \param[out] out_seed              Optional 64-bit random seed
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_SurvivalForestGetConfig(SurvivalForestHandle handle,
+                                                 int32_t* out_num_trees,
+                                                 int32_t* out_max_depth,
+                                                 int32_t* out_max_leaves,
+                                                 int32_t* out_max_bins,
+                                                 int32_t* out_max_time_grid,
+                                                 int32_t* out_min_samples_leaf,
+                                                 int32_t* out_min_events_leaf,
+                                                 int32_t* out_criterion,
+                                                 int32_t* out_bootstrap,
+                                                 double* out_subsample_fraction,
+                                                 double* out_colsample_fraction,
+                                                 int32_t* out_honest,
+                                                 double* out_honest_fraction,
+                                                 int32_t* out_has_oob,
+                                                 uint64_t* out_seed);
+
+/*!
+ * \brief Attach optional feature names to a fitted SurvivalForest handle before serialization.
+ *
+ * \param handle            SurvivalForestHandle
+ * \param feature_names     Array of ``num_feature_names`` NUL-terminated UTF-8 strings
+ * \param num_feature_names 0 or ``num_features``
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_SurvivalForestSetFeatureNames(SurvivalForestHandle handle,
+                                                       const char* const* feature_names,
+                                                       int32_t num_feature_names);
+
+/*!
+ * \brief Query optional feature names stored on a SurvivalForest handle (NUL-separated).
+ *
+ * \param handle                     SurvivalForestHandle
+ * \param[out] out_num_feature_names Optional count of stored names
+ * \param buffer_len                 Capacity of ``out_buffer`` in bytes (0 to query required size)
+ * \param[out] out_required_len      Optional required byte length
+ * \param[out] out_buffer            Destination buffer (required when ``buffer_len > 0``)
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_SurvivalForestGetFeatureNames(SurvivalForestHandle handle,
+                                                       int32_t* out_num_feature_names,
+                                                       int64_t buffer_len,
+                                                       int64_t* out_required_len,
+                                                       char* out_buffer);
+
+/*!
+ * \brief Serialize a fitted SurvivalForest model to a binary file ("FLSF" v1 format).
+ *
+ * \param handle   SurvivalForestHandle
+ * \param filename Destination file path
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_SurvivalForestSaveToFile(SurvivalForestHandle handle,
+                                                  const char* filename);
+
+/*!
+ * \brief Serialize a fitted SurvivalForest model to an in-memory binary buffer (pass ``buffer_len == 0`` to query size).
+ *
+ * \param handle         SurvivalForestHandle
+ * \param buffer_len     Capacity of ``out_buffer`` in bytes (0 to query size)
+ * \param[out] out_len   Required serialized byte length
+ * \param[out] out_buffer Destination buffer (required when ``buffer_len > 0``)
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_SurvivalForestSaveToBuffer(SurvivalForestHandle handle,
+                                                    int64_t buffer_len,
+                                                    int64_t* out_len,
+                                                    char* out_buffer);
+
+/*!
+ * \brief Load a serialized SurvivalForest model from a binary file.
+ *
+ * \param filename        Source file path
+ * \param gpu_device_id   CUDA device index for lazy GPU prediction upload
+ * \param[out] out_handle Output handle (must be freed with ``FLC_SurvivalForestFree``)
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_SurvivalForestLoadFromFile(const char* filename,
+                                                    int32_t gpu_device_id,
+                                                    SurvivalForestHandle* out_handle);
+
+/*!
+ * \brief Load a serialized SurvivalForest model from an in-memory binary buffer.
+ *
+ * \param buffer          Serialized bytes
+ * \param buffer_len      Length of ``buffer`` in bytes
+ * \param gpu_device_id   CUDA device index for lazy GPU prediction upload
+ * \param[out] out_handle Output handle (must be freed with ``FLC_SurvivalForestFree``)
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_SurvivalForestLoadFromBuffer(const char* buffer,
+                                                      int64_t buffer_len,
+                                                      int32_t gpu_device_id,
+                                                      SurvivalForestHandle* out_handle);
+
+/*!
+ * \brief Compute exact O(N log N) Harrell's Concordance Index (higher risk = shorter survival).
+ *        Follows Harrell / scikit-survival tie conventions: tied (event, censored) pairs at the
+ *        same time are comparable (censored outlives event); tied (event, event) pairs are excluded.
+ *
+ * \param time           Non-negative survival/censoring times of length ``nrow``
+ * \param event          Binary event indicators (1=event, 0=censored) of length ``nrow``
+ * \param risk_score     Finite predicted risk scores of length ``nrow``
+ * \param sample_weight  Optional non-negative sample weights (may be nullptr)
+ * \param nrow           Number of observations
+ * \param[out] out_c_index Output C-index in ``[0, 1]`` (0.5 if no comparable pairs)
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_SurvivalConcordanceIndex(const double* time,
+                                                  const uint8_t* event,
+                                                  const double* risk_score,
+                                                  const double* sample_weight,
+                                                  int64_t nrow,
+                                                  double* out_c_index);
+
+/*!
+ * \brief Compute Graf et al. (1999) IPCW Integrated Brier Score across ``time_grid``.
+ *
+ * \param train_time  Training survival times of length ``nrow_train`` (used for censoring KM ``G(t)``)
+ * \param train_event Training event indicators of length ``nrow_train``
+ * \param nrow_train  Number of training rows
+ * \param test_time   Test survival times of length ``nrow_test``
+ * \param test_event  Test event indicators of length ``nrow_test``
+ * \param nrow_test   Number of test rows
+ * \param surv_probs  Row-major predicted survival probabilities ``[nrow_test, num_times]``
+ * \param time_grid   Strictly increasing evaluation times of length ``num_times``
+ * \param num_times   Number of time grid points
+ * \param[out] out_ibs Output Integrated Brier Score
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_SurvivalIntegratedBrierScore(const double* train_time,
+                                                      const uint8_t* train_event,
+                                                      int64_t nrow_train,
+                                                      const double* test_time,
+                                                      const uint8_t* test_event,
+                                                      int64_t nrow_test,
+                                                      const double* surv_probs,
+                                                      const double* time_grid,
+                                                      int32_t num_times,
+                                                      double* out_ibs);
+
+/* ============================================================================
+ * Native CPU & CUDA Categorical-Set Forest (arXiv:2009.09991)
+ * ============================================================================ */
+
+/*! \brief Opaque handle to a fitted CatSetForest model. */
+typedef void* CatSetForestHandle;
+
+/*!
+ * \brief Fit a native CPU or CUDA Categorical-Set decision forest (GBDT or RF)
+ *        supporting mixed dense numerical features and multi-valued CSR categorical-set features.
+ *
+ * \param num_data_row_major   Optional row-major float32 matrix ``[nrow, num_num_features]`` (nullptr if ``num_num_features == 0``)
+ * \param nrow                 Number of training observations (``>= 1``)
+ * \param num_num_features     Number of dense numerical features (``>= 0``)
+ * \param set_offsets          Array of ``num_set_features`` pointers, each CSR offsets of length ``nrow + 1``
+ * \param set_tokens           Array of ``num_set_features`` pointers, each int32 token IDs of length ``offsets[nrow]``
+ * \param set_vocab_sizes      Array of ``num_set_features`` positive vocabulary sizes
+ * \param num_set_features     Number of categorical-set features (``>= 0``)
+ * \param label                Target vector of length ``nrow``
+ * \param sample_weight        Optional non-negative sample weights of length ``nrow`` (may be nullptr)
+ * \param objective            ``0`` = regression (L2), ``1`` = binary (logloss), ``2`` = multiclass (softmax)
+ * \param boosting_type        ``0`` = gbdt, ``1`` = rf
+ * \param num_class            Number of classes (``>= 2`` for multiclass, ``1`` otherwise)
+ * \param num_trees            Number of boosting rounds (GBDT) or trees (RF)
+ * \param max_depth            Maximum tree depth in ``[1, 32]``
+ * \param max_leaves           Maximum leaves per tree (``>= 2``)
+ * \param max_bins             Maximum quantile bins for numerical features in ``[2, 255]``
+ * \param min_samples_leaf     Minimum effective samples per child leaf (``>= 1``)
+ * \param min_sum_hessian_leaf Minimum sum of hessians per child leaf (``>= 0``)
+ * \param min_gain_to_split    Minimum split gain threshold (``>= 0``)
+ * \param learning_rate        GBDT shrinkage step size (``> 0``)
+ * \param lambda_l1            L1 leaf regularization (``>= 0``)
+ * \param lambda_l2            L2 leaf regularization (``>= 0``)
+ * \param subsample_fraction   Row sampling fraction in ``(0, 1]``
+ * \param colsample_fraction   Feature sampling fraction per tree in ``(0, 1]``
+ * \param min_token_count      Minimum rows containing a token in a node to enter candidate pool (``>= 1``)
+ * \param max_selected_items   Maximum cardinality of a learned token mask (``0`` = unlimited)
+ * \param item_sampling_ratio  Stochastic per-split token subsampling ratio in ``(0, 1]``
+ * \param min_item_frequency   Minimum fraction of node rows containing a token in ``[0, 1)``
+ * \param use_cuda             ``1`` to train on CUDA GPU, ``0`` for CPU
+ * \param gpu_device_id        CUDA device index
+ * \param seed                 PRNG seed
+ * \param num_threads          OpenMP thread count (``<= 0`` for default)
+ * \param[out] out_handle      Output handle (must be freed with ``FLC_CatSetForestFree``)
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_CatSetForestFit(const float* num_data_row_major,
+                                         int64_t nrow,
+                                         int32_t num_num_features,
+                                         const int64_t* const* set_offsets,
+                                         const int32_t* const* set_tokens,
+                                         const int32_t* set_vocab_sizes,
+                                         int32_t num_set_features,
+                                         const double* label,
+                                         const double* sample_weight,
+                                         int32_t objective,
+                                         int32_t boosting_type,
+                                         int32_t num_class,
+                                         int32_t num_trees,
+                                         int32_t max_depth,
+                                         int32_t max_leaves,
+                                         int32_t max_bins,
+                                         int32_t min_samples_leaf,
+                                         double min_sum_hessian_leaf,
+                                         double min_gain_to_split,
+                                         double learning_rate,
+                                         double lambda_l1,
+                                         double lambda_l2,
+                                         double subsample_fraction,
+                                         double colsample_fraction,
+                                         int32_t min_token_count,
+                                         int32_t max_selected_items,
+                                         double item_sampling_ratio,
+                                         double min_item_frequency,
+                                         int32_t use_cuda,
+                                         int32_t gpu_device_id,
+                                         uint64_t seed,
+                                         int32_t num_threads,
+                                         CatSetForestHandle* out_handle);
+
+/*!
+ * \brief Free a CatSetForest handle.
+ *
+ * \param handle CatSetForestHandle (nullptr is a no-op)
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_CatSetForestFree(CatSetForestHandle handle);
+
+/*!
+ * \brief Predict with a fitted CatSetForest model on CPU or CUDA.
+ *
+ * \param handle             CatSetForestHandle
+ * \param num_data_row_major Optional row-major float32 matrix ``[nrow, num_num_features]``
+ * \param nrow               Number of rows to predict
+ * \param num_num_features   Number of numerical features (must match model)
+ * \param set_offsets        Array of ``num_set_features`` CSR offset pointers
+ * \param set_tokens         Array of ``num_set_features`` CSR token pointers
+ * \param set_vocab_sizes    Array of ``num_set_features`` vocabulary sizes
+ * \param num_set_features   Number of categorical-set features (must match model)
+ * \param raw_score          ``1`` to return raw margin scores, ``0`` for probabilities / regression values
+ * \param use_cuda           ``1`` for CUDA batch prediction, ``0`` for CPU
+ * \param num_threads        OpenMP thread count (``<= 0`` for default)
+ * \param[out] out_preds     Output array of length ``nrow`` (or ``nrow * num_class`` for multiclass)
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_CatSetForestPredict(CatSetForestHandle handle,
+                                             const float* num_data_row_major,
+                                             int64_t nrow,
+                                             int32_t num_num_features,
+                                             const int64_t* const* set_offsets,
+                                             const int32_t* const* set_tokens,
+                                             const int32_t* set_vocab_sizes,
+                                             int32_t num_set_features,
+                                             int32_t raw_score,
+                                             int32_t use_cuda,
+                                             int32_t num_threads,
+                                             double* out_preds);
+
+/*!
+ * \brief Query metadata, vocabulary sizes, and normalized gain feature importances of a CatSetForest.
+ *
+ * \param handle                       CatSetForestHandle
+ * \param[out] out_num_trees           Optional output number of trees/rounds
+ * \param[out] out_num_num_features    Optional output numerical feature count
+ * \param[out] out_num_set_features    Optional output categorical-set feature count
+ * \param[out] out_num_class           Optional output number of classes
+ * \param[out] out_num_leaves_total    Optional output total leaf count across trees
+ * \param[out] out_vocab_sizes         Optional output buffer of length ``num_set_features``
+ * \param[out] out_feature_importances Optional output buffer of length ``num_num_features + num_set_features``
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_CatSetForestGetInfo(CatSetForestHandle handle,
+                                             int32_t* out_num_trees,
+                                             int32_t* out_num_num_features,
+                                             int32_t* out_num_set_features,
+                                             int32_t* out_num_class,
+                                             int32_t* out_num_leaves_total,
+                                             int32_t* out_vocab_sizes,
+                                             double* out_feature_importances);
+
+/*!
+ * \brief Query the training configuration stored on a fitted or deserialized CatSetForest handle.
+ *
+ * \param handle                       CatSetForestHandle
+ * \param[out] out_objective           Optional output objective code
+ * \param[out] out_boosting_type       Optional output boosting type code
+ * \param[out] out_num_class           Optional output number of classes
+ * \param[out] out_num_trees           Optional output number of trees/rounds
+ * \param[out] out_max_depth           Optional output max depth
+ * \param[out] out_max_leaves          Optional output max leaves
+ * \param[out] out_max_bins            Optional output max bins
+ * \param[out] out_min_samples_leaf    Optional output min samples per leaf
+ * \param[out] out_min_sum_hessian_leaf Optional output min sum hessian per leaf
+ * \param[out] out_min_gain_to_split   Optional output min gain to split
+ * \param[out] out_learning_rate       Optional output learning rate
+ * \param[out] out_lambda_l1           Optional output L1 regularization
+ * \param[out] out_lambda_l2           Optional output L2 regularization
+ * \param[out] out_subsample_fraction  Optional output subsample fraction
+ * \param[out] out_colsample_fraction  Optional output colsample fraction
+ * \param[out] out_min_token_count     Optional output min token count
+ * \param[out] out_max_selected_items  Optional output max selected items
+ * \param[out] out_item_sampling_ratio Optional output item sampling ratio
+ * \param[out] out_min_item_frequency  Optional output min item frequency
+ * \param[out] out_seed                Optional output seed
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_CatSetForestGetConfig(CatSetForestHandle handle,
+                                               int32_t* out_objective,
+                                               int32_t* out_boosting_type,
+                                               int32_t* out_num_class,
+                                               int32_t* out_num_trees,
+                                               int32_t* out_max_depth,
+                                               int32_t* out_max_leaves,
+                                               int32_t* out_max_bins,
+                                               int32_t* out_min_samples_leaf,
+                                               double* out_min_sum_hessian_leaf,
+                                               double* out_min_gain_to_split,
+                                               double* out_learning_rate,
+                                               double* out_lambda_l1,
+                                               double* out_lambda_l2,
+                                               double* out_subsample_fraction,
+                                               double* out_colsample_fraction,
+                                               int32_t* out_min_token_count,
+                                               int32_t* out_max_selected_items,
+                                               double* out_item_sampling_ratio,
+                                               double* out_min_item_frequency,
+                                               uint64_t* out_seed);
+
+/*!
+ * \brief Serialize a fitted CatSetForest model to a binary file ("FLCS" v1 format).
+ *
+ * \param handle   CatSetForestHandle
+ * \param filename Destination file path
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_CatSetForestSaveToFile(CatSetForestHandle handle,
+                                                const char* filename);
+
+/*!
+ * \brief Serialize a fitted CatSetForest model to an in-memory binary buffer (pass ``buffer_len == 0`` to query size).
+ *
+ * \param handle      CatSetForestHandle
+ * \param[out] buffer Destination buffer (may be nullptr when ``buffer_len == 0``)
+ * \param buffer_len  Capacity of ``buffer`` in bytes (``0`` to query required size)
+ * \param[out] out_len Required or written byte length
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_CatSetForestSaveToBuffer(CatSetForestHandle handle,
+                                                  char* buffer,
+                                                  int64_t buffer_len,
+                                                  int64_t* out_len);
+
+/*!
+ * \brief Load a serialized CatSetForest model from a binary file.
+ *
+ * \param filename        Source file path
+ * \param gpu_device_id   CUDA device index for GPU prediction
+ * \param[out] out_handle Output handle (must be freed with ``FLC_CatSetForestFree``)
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_CatSetForestLoadFromFile(const char* filename,
+                                                  int32_t gpu_device_id,
+                                                  CatSetForestHandle* out_handle);
+
+/*!
+ * \brief Load a serialized CatSetForest model from an in-memory binary buffer.
+ *
+ * \param buffer          Serialized bytes
+ * \param buffer_len      Length of ``buffer`` in bytes
+ * \param gpu_device_id   CUDA device index for GPU prediction
+ * \param[out] out_handle Output handle (must be freed with ``FLC_CatSetForestFree``)
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_CatSetForestLoadFromBuffer(const char* buffer,
+                                                    int64_t buffer_len,
+                                                    int32_t gpu_device_id,
+                                                    CatSetForestHandle* out_handle);
+
+/*!
+ * \brief Attach per-column string token vocabulary metadata to a CatSetForest handle for FLCS serialization.
+ *
+ * \param handle      CatSetForestHandle
+ * \param col_idx     Categorical-set column index in ``[0, num_set_features)``
+ * \param is_string   ``1`` if column uses string/object token mapping, ``0`` for integer token IDs
+ * \param tokens      Array of ``num_tokens`` NUL-terminated UTF-8 token strings (may be nullptr if ``num_tokens == 0``)
+ * \param num_tokens  Number of token strings (``<= vocab_size[col_idx]``)
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_CatSetForestSetVocab(CatSetForestHandle handle,
+                                              int32_t col_idx,
+                                              int32_t is_string,
+                                              const char* const* tokens,
+                                              int32_t num_tokens);
+
+/*!
+ * \brief Query per-column string token vocabulary metadata stored on a CatSetForest handle (NUL-separated).
+ *
+ * \param handle              CatSetForestHandle
+ * \param col_idx             Categorical-set column index in ``[0, num_set_features)``
+ * \param[out] out_is_string  Optional output flag (``1`` = string-mapped, ``0`` = integer IDs)
+ * \param[out] out_num_tokens Optional output number of stored token strings
+ * \param[out] buffer         Destination buffer for NUL-separated UTF-8 tokens (may be nullptr when ``buffer_len == 0``)
+ * \param buffer_len          Capacity of ``buffer`` in bytes (``0`` to query required size)
+ * \param[out] out_buffer_len Required or written byte length
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_CatSetForestGetVocab(CatSetForestHandle handle,
+                                              int32_t col_idx,
+                                              int32_t* out_is_string,
+                                              int32_t* out_num_tokens,
+                                              char* buffer,
+                                              int64_t buffer_len,
+                                              int64_t* out_buffer_len);
+
+/*!
+ * \brief Export a trained booster to synthesisable Verilog-2001, a bit-exact C++
+ *        reference header, self-checking testbench + edge-case vectors, and synthesis
+ *        scripts (Vivado, Quartus, Yosys+nextpnr).
+ *
+ * \param handle          Trained BoosterHandle
+ * \param options_json    Optional JSON object configuring target, clock_ns, input, frac_bits,
+ *                        tolerance, reload, share_comparators, etc. (NULL or "" uses defaults)
+ * \param out_dir         Destination directory path
+ * \param calib_data      Optional row-major float32 calibration matrix (may be NULL)
+ * \param calib_nrow      Number of calibration rows (0 if calib_data is NULL)
+ * \param calib_ncol      Number of calibration columns
+ * \param report_buf_len  Allocated byte length of out_report_json (0 to skip copying)
+ * \param[out] out_report_len Actual report JSON byte length including NUL terminator (may be NULL)
+ * \param[out] out_report_json Optional buffer receiving report.json content (may be NULL)
+ * \return 0 on success, -1 on error (query FLC_GetLastError())
+ */
+FALCATA_C_EXPORT int FLC_BoosterExportFpga(BoosterHandle handle,
+                                           const char* options_json,
+                                           const char* out_dir,
+                                           const float* calib_data,
+                                           int32_t calib_nrow,
+                                           int32_t calib_ncol,
+                                           int64_t report_buf_len,
+                                           int64_t* out_report_len,
+                                           char* out_report_json);
+
+/*!
+ * \brief Convenience C ABI entry point matching the Falcata FPGA export design spec.
+ *        Equivalent to FLC_BoosterExportFpga with no calibration matrix or report buffer.
+ */
+FALCATA_C_EXPORT int falcata_export_fpga(BoosterHandle model,
+                                         const char* options,
+                                         const char* out_dir);
 
 #endif  /* FALCATA_INCLUDE_FALCATA_C_API_H_ */

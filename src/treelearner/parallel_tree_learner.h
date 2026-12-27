@@ -123,6 +123,7 @@ class DataParallelTreeLearner: public TREELEARNER_T {
 
   // the root's rows on all machines (num_data_ is this machine's)
   data_size_t RootLeafCount() const override { return global_data_count_in_leaf_[0]; }
+  bool IsDataParallel() const override { return true; }
 
  protected:
   void BeforeTrain() override;
@@ -201,6 +202,7 @@ class VotingParallelTreeLearner: public TREELEARNER_T {
   // the root output from the global sums (smaller_leaf_splits_ holds this machine's)
   const LeafSplits* RootLeafSplits() const override { return smaller_leaf_splits_global_.get(); }
   data_size_t RootLeafCount() const override { return global_data_count_in_leaf_[0]; }
+  bool IsDataParallel() const override { return true; }
 
  protected:
   void BeforeTrain() override;

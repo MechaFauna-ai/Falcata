@@ -24,9 +24,6 @@ CUDALambdarankNDCG::CUDALambdarankNDCG(const std::vector<std::string>& strs): CU
 CUDALambdarankNDCG::~CUDALambdarankNDCG() {}
 
 void CUDALambdarankNDCG::Init(const Metadata& metadata, data_size_t num_data) {
-  if (metadata.positions() != nullptr) {
-    Log::Fatal("Positions in learning to rank are not supported with device_type=cuda yet; use device_type=cpu");
-  }
   CUDALambdaRankObjectiveInterface<LambdarankNDCG>::Init(metadata, num_data);
   cuda_inverse_max_dcgs_.Resize(this->inverse_max_dcgs_.size());
   CopyFromHostToCUDADevice(cuda_inverse_max_dcgs_.RawData(), this->inverse_max_dcgs_.data(), this->inverse_max_dcgs_.size(), __FILE__, __LINE__);
@@ -61,9 +58,6 @@ CUDARankXENDCG::CUDARankXENDCG(const std::vector<std::string>& strs): CUDALambda
 CUDARankXENDCG::~CUDARankXENDCG() {}
 
 void CUDARankXENDCG::Init(const Metadata& metadata, data_size_t num_data) {
-  if (metadata.positions() != nullptr) {
-    Log::Fatal("Positions in learning to rank are not supported with device_type=cuda yet; use device_type=cpu");
-  }
   CUDALambdaRankObjectiveInterface<RankXENDCG>::Init(metadata, num_data);
   // RankXENDCG::Init seeds rands_[q] with seed_ + q (Random(int) stores the seed as its unsigned state); the device
   // generators start from the same states, so every Init reseeds them
@@ -74,6 +68,57 @@ void CUDARankXENDCG::Init(const Metadata& metadata, data_size_t num_data) {
   cuda_query_rand_states_.InitFromHostVector(rand_states);
   if (max_items_in_query_aligned_ > 2048) {
     cuda_params_buffer_.Resize(static_cast<size_t>(num_data_));
+  }
+}
+
+
+CUDAQuerySoftMax::CUDAQuerySoftMax(const Config& config)
+    : CUDALambdaRankObjectiveInterface<QuerySoftMax>(config) {}
+
+CUDAQuerySoftMax::CUDAQuerySoftMax(const std::vector<std::string>& strs)
+    : CUDALambdaRankObjectiveInterface<QuerySoftMax>(strs) {}
+
+CUDAQuerySoftMax::~CUDAQuerySoftMax() {}
+
+void CUDAQuerySoftMax::Init(const Metadata& metadata, data_size_t num_data) {
+  CUDALambdaRankObjectiveInterface<QuerySoftMax>::Init(metadata, num_data);
+  if (max_items_in_query_aligned_ > 2048 && num_data_ > 0) {
+    cuda_exp_buffer_.Resize(static_cast<size_t>(num_data_));
+  } else {
+    cuda_exp_buffer_.Clear();
+  }
+}
+
+
+CUDAYetiRank::CUDAYetiRank(const Config& config)
+    : CUDALambdaRankObjectiveInterface<YetiRank>(config) {}
+
+CUDAYetiRank::CUDAYetiRank(const std::vector<std::string>& strs)
+    : CUDALambdaRankObjectiveInterface<YetiRank>(strs) {}
+
+CUDAYetiRank::~CUDAYetiRank() {}
+
+void CUDAYetiRank::Init(const Metadata& metadata, data_size_t num_data) {
+  CUDALambdaRankObjectiveInterface<YetiRank>::Init(metadata, num_data);
+  cuda_decay_powers_.InitFromHostVector(this->decay_powers_);
+  std::vector<uint32_t> rand_states(static_cast<size_t>(num_queries_));
+  for (data_size_t q = 0; q < num_queries_; ++q) {
+    rand_states[static_cast<size_t>(q)] = static_cast<uint32_t>(seed_) + static_cast<uint32_t>(q);
+  }
+  cuda_query_rand_states_.InitFromHostVector(rand_states);
+  if (max_items_in_query_aligned_ > 1024 && num_data_ > 0) {
+    cuda_acc_g_.Resize(static_cast<size_t>(num_data_));
+    cuda_acc_h_.Resize(static_cast<size_t>(num_data_));
+  } else {
+    cuda_acc_g_.Clear();
+    cuda_acc_h_.Clear();
+  }
+  if (max_items_in_query_aligned_ > 2048 && num_data_ > 0) {
+    cuda_perturbed_scores_.Resize(static_cast<size_t>(num_data_));
+    cuda_query_nonfinite_.Resize(static_cast<size_t>(std::max<data_size_t>(1, num_queries_)));
+  } else {
+    cuda_perturbed_scores_.Clear();
+    cuda_query_nonfinite_.Clear();
   }
 }
 

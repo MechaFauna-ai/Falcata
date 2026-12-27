@@ -130,6 +130,10 @@ struct CUDATreeHostSplit {
   int num_cat_threshold = 0;
   std::vector<uint32_t> cat_bitset;
   std::vector<uint32_t> cat_bitset_inner;
+  /*! \brief sparse oblique split payload: non-empty selects oblique split replay. */
+  std::vector<int> oblique_features;
+  std::vector<double> oblique_weights;
+  std::vector<double> oblique_imputes;
 };
 
 /*! \brief Refcounted device memory slab for sub-allocating retained per-tree arrays
@@ -170,9 +174,9 @@ struct CUDATreeDeviceArena {
   std::shared_ptr<CUDATreeDeviceSlab<T>> current_slab;
   size_t next_slab_elems = kMinSlabElems;
 
-  std::pair<T*, std::shared_ptr<CUDATreeDeviceSlab<T>>> Allocate(const size_t count) {
+  void EnsureCapacity(const size_t count) {
     if (count == 0) {
-      return {nullptr, nullptr};
+      return;
     }
     const size_t aligned = (count + kAlignElems - 1) & ~(kAlignElems - 1);
     if (!current_slab || current_slab->used + aligned > current_slab->capacity) {
@@ -195,6 +199,14 @@ struct CUDATreeDeviceArena {
         next_slab_elems = std::min(kMaxSlabElems, next_slab_elems * 2);
       }
     }
+  }
+
+  std::pair<T*, std::shared_ptr<CUDATreeDeviceSlab<T>>> Allocate(const size_t count) {
+    if (count == 0) {
+      return {nullptr, nullptr};
+    }
+    const size_t aligned = (count + kAlignElems - 1) & ~(kAlignElems - 1);
+    EnsureCapacity(count);
     T* ptr = current_slab->data + current_slab->used;
     current_slab->used += aligned;
     return {ptr, current_slab};
@@ -437,6 +449,22 @@ class CUDATree : public Tree {
                             data_size_t num_data, double* score) const override;
 
   /*!
+  * \brief Asynchronous stream-aware variant of AddPredictionToScore for concurrent multi-stream callers.
+  * \param data The dataset (its cuda_column_data() must remain immutable while the stream executes)
+  * \param used_data_indices Device indices of rows to score, or nullptr for [0, num_data)
+  * \param num_data Number of rows to score
+  * \param score Device score array to update
+  * \param stream CUDA stream to enqueue the H2D node-table copy and scoring kernel on
+  * \param score_staging Optional caller-owned per-stream ScoreNodeStaging (avoids cross-stream contention)
+  */
+  void AddPredictionToScoreOnStream(const Dataset* data,
+                                    const data_size_t* used_data_indices,
+                                    data_size_t num_data,
+                                    double* score,
+                                    cudaStream_t stream,
+                                    CUDAColumnData::ScoreNodeStaging* score_staging = nullptr) const;
+
+  /*!
   * \brief Write the leaf each row of data falls into, on the device: the same traversal as AddPredictionToScore
   *        (the linear-tree scorer evaluates the leaf regressions from it)
   * \param data The dataset
@@ -471,8 +499,13 @@ class CUDATree : public Tree {
 
   int* cuda_leaf_parent_ref() { return cuda_leaf_parent_.RawData(); }
 
-  /*! \brief DeviceLevelResetKernel fused root initialization (leaf_value[0], leaf_weight[0], leaf_parent[0]);
-   *  marks root initialized so no standalone InitTreeRootKernel launch is needed on the device-tree path. */
+  int* cuda_leaf_depth_ref() { return cuda_leaf_depth_.RawData(); }
+
+  data_size_t* cuda_leaf_count_ref() { return cuda_leaf_count_.RawData(); }
+
+  /*! \brief DeviceLevelResetKernel fused root initialization (leaf_value[0], leaf_weight[0], leaf_parent[0],
+   *  leaf_depth[0], leaf_count[0]); marks root initialized so no standalone InitTreeRootKernel launch is
+   *  needed on the device-tree path. */
   void MarkRootInitializedOnDevice() { root_initialized_ = true; }
 
   bool root_initialized() const { return root_initialized_; }
@@ -489,6 +522,7 @@ class CUDATree : public Tree {
    *  leaf outputs (empty when leaf_value_dim == 1). Retained after ToHost()
    *  like cuda_leaf_value_ so score updates and shrinkage can read it. */
   const double* cuda_leaf_values_vec() const { return cuda_leaf_values_vec_.RawData(); }
+  double* cuda_leaf_values_vec_ref() { return cuda_leaf_values_vec_.RawData(); }
 
   /*! \brief vector-leaf mode: write both children's per-target leaf outputs
    *  from the winning split's vector payload (called right after Split()) */
@@ -501,6 +535,45 @@ class CUDATree : public Tree {
   inline void AddBias(double val) override;
   void AddBiasOnStream(double val, cudaStream_t stream);
 
+  inline void AddBiasVec(const std::vector<double>& biases) override {
+    Tree::AddBiasVec(biases);
+    if (is_cuda_tree_) {
+      SyncLeafOutputFromHostToCUDA();
+    }
+  }
+
+  inline void AsConstantTreeVec(const std::vector<double>& vals, int count = 0) override {
+    if (leaf_value_.empty()) {
+      leaf_value_.resize(1);
+    }
+    if (leaf_count_.empty()) {
+      leaf_count_.resize(1);
+    }
+    if (leaf_value_dim_ > 1 && leaf_values_vec_.size() < static_cast<size_t>(leaf_value_dim_)) {
+      leaf_values_vec_.resize(static_cast<size_t>(leaf_value_dim_));
+    }
+    Tree::AsConstantTreeVec(vals, count);
+    if (is_cuda_tree_) {
+      if (cuda_leaf_value_.Size() == 0) {
+        cuda_leaf_value_.Resize(1);
+      }
+      CopyFromHostToCUDADevice<double>(cuda_leaf_value_.RawData(), leaf_value_.data(), 1, __FILE__, __LINE__);
+      if (leaf_value_dim_ > 1) {
+        if (cuda_leaf_values_vec_.Size() < static_cast<size_t>(leaf_value_dim_)) {
+          cuda_leaf_values_vec_.Resize(static_cast<size_t>(leaf_value_dim_));
+        }
+        CopyFromHostToCUDADevice<double>(cuda_leaf_values_vec_.RawData(), leaf_values_vec_.data(),
+                                         static_cast<size_t>(leaf_value_dim_), __FILE__, __LINE__);
+      }
+      if (cuda_leaf_count_.Size() > 0) {
+        CopyFromHostToCUDADevice<int>(cuda_leaf_count_.RawData(), &count, 1, __FILE__, __LINE__);
+      }
+    }
+  }
+
+  /*! \brief Async copy device cuda_leaf_value_ back into host leaf_value_ on stream (after in-place GPU leaf renewal). */
+  void SyncLeafValuesToHostOnStream(cudaStream_t stream);
+
   void ToHost(void* readback_staging_host = nullptr, void* readback_staging_device = nullptr,
               size_t readback_staging_bytes = 0,
               const std::function<void()>& after_device_copy = std::function<void()>(),
@@ -510,7 +583,8 @@ class CUDATree : public Tree {
    *  for a pooled tree's slab into readback_staging_device (the device alias of a mapped pinned buffer of
    *  readback_staging_bytes bytes) on the default stream; false, with nothing launched, if the tree is not pooled
    *  or the buffer is too small */
-  bool LaunchSlabReadback(void* readback_staging_device, size_t readback_staging_bytes) const;
+  bool LaunchSlabReadback(void* readback_staging_device, size_t readback_staging_bytes,
+                          cudaStream_t stream = nullptr) const;
 
   /*! \brief Whole-tree end only: one ordinary kernel on stream, outside growth capture,
    *  copies ToHost's active field prefixes at the original full-L staging offsets,
@@ -525,6 +599,10 @@ class CUDATree : public Tree {
   void SyncLeafOutputFromHostToCUDA(cudaStream_t stream = nullptr);
 
   void SyncLeafOutputFromCUDAToHost();
+
+  /*! \brief Re-upload compacted host leaf_value_ after Tree::PostPrune() and drop any stale retained
+   *  device categorical bitsets (oob_node_table reads compacted host arrays directly; fallback re-uploads on demand). */
+  void SyncPostPrunedToCUDA(int orig_num_cat, cudaStream_t stream = nullptr, double* pinned_staging = nullptr);
 
   /*! \brief cuda_plan key tree_end_prealloc: allocate the owned device buffer ToHost keeps the leaf values in, for
    *  a tree expected to end with num_leaves leaves; ToHost uses it only if the tree ends with exactly that many
@@ -607,7 +685,9 @@ class CUDATree : public Tree {
   void LaunchAddPredictionToScoreKernel(const Dataset* data,
                                         const data_size_t* used_data_indices,
                                         data_size_t num_data, double* score,
-                                        int* leaf_index_out = nullptr) const;
+                                        int* leaf_index_out = nullptr,
+                                        cudaStream_t stream = nullptr,
+                                        CUDAColumnData::ScoreNodeStaging* score_staging = nullptr) const;
 
   void LaunchShrinkageKernel(const double rate, cudaStream_t stream = nullptr);
 

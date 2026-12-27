@@ -29,6 +29,9 @@ DATASETS = {
     "covtype": {"task": "multiclass", "num_class": 7},
     "year": {"task": "regression"},
     "fraud": {"task": "binary"},
+    "baf": {"task": "binary"},
+    "porto-seguro": {"task": "binary"},
+    "home-credit": {"task": "binary"},
     "numerai": {"task": "numerai"},
     # same rows as airline, but UniqueCarrier/Origin/Dest are declared
     # CATEGORICAL instead of being read as ordered numbers, so the engines take

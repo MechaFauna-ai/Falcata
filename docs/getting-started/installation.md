@@ -22,7 +22,8 @@ The prebuilt Linux x86_64 wheel is compiled with **CUDA 13** and embeds native G
 
 - **Driver requirement**: an NVIDIA driver supporting CUDA 13 (**R580 or newer**).
 - **Older GPUs (Pascal `sm_6x`, Volta `sm_70`)**: CUDA 13 drops support for architectures below `sm_75`. The prebuilt wheel fails fast on those devices; build from source with a CUDA 12.x toolkit instead.
-- **Python versions**: Python **3.10 through 3.14** (`numpy>=1.21.3` is the only required runtime dependency).
+- **Python versions**: Python **3.10 through 3.14**. **`numpy>=1.21.3` is the sole required runtime dependency** (`scipy` is imported lazily only when sparse matrices are used; `narwhals` was removed in 1.4.0).
+- **Linux ARM64 support (1.4.0+)**: Source builds are verified in CI on native Linux ARM64 (`ubuntu-24.04-arm`) for both CPU and CUDA 13.5 toolkits.
 
 ---
 
@@ -63,7 +64,7 @@ On platforms without a prebuilt wheel (or with `pip install --no-binary falcata 
 - **C++17 compiler** (GCC, Clang, or MSVC; on macOS, macOS 26+ is required for `std::to_chars`/`std::from_chars` floating-point support)
 - **Python** ≥ 3.10
 
-All third-party C++ dependencies are vendored in the source distribution.
+All third-party C++ dependencies are vendored in the source distribution. Starting in 1.4.0, vendored `nanoarrow` has been removed in favor of self-contained C++17 Arrow C Data / Stream helpers.
 
 ### Targeting Specific GPU Architectures
 
@@ -157,4 +158,4 @@ Falcata follows **Intended Effort Versioning (EffVer)** (`{major}.{minor}.{patch
 - **`minor`**: may include small or targeted breaking changes (such as model-changing fixes or dependency updates).
 - **`patch`**: drop-in bug-fix releases.
 
-Unreleased builds from `master` append `.99` (e.g., `1.3.0.99`) so they sort newer than the previous release and older than the next.
+Unreleased builds from `master` append `.99` (e.g., `1.4.0.99`) so they sort newer than the previous release and older than the next.

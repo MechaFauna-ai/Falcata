@@ -900,14 +900,34 @@ __device__ __forceinline__ void DeviceLevelPairsBlock(const CUDADeviceLevelConfi
     const CUDAHybridApplyDescriptor& a = cfg.apply_descs[k];
     const int left = a.left_leaf_index;
     const int right = a.right_leaf_index;
-    const data_size_t num_left = cfg.leaf_num_data[left];
-    const data_size_t num_right = cfg.leaf_num_data[right];
+    const data_size_t local_left = cfg.leaf_num_data[left];
+    const data_size_t local_right = cfg.leaf_num_data[right];
+    const data_size_t parent_num = (cfg.is_nccl != 0 && cfg.global_leaf_num_data != nullptr)
+                                       ? cfg.global_leaf_num_data[left]
+                                       : a.num_data_in_leaf;
+    const data_size_t num_left = cfg.is_nccl != 0
+                                     ? (cfg.nccl_child_counts != nullptr ? cfg.nccl_child_counts[2 * k]
+                                                                         : a.best_split_info->left_count)
+                                     : local_left;
+    const data_size_t num_right = cfg.is_nccl != 0
+                                      ? (cfg.nccl_child_counts != nullptr ? cfg.nccl_child_counts[2 * k + 1]
+                                                                          : a.best_split_info->right_count)
+                                      : local_right;
+    if (cfg.is_nccl != 0 && cfg.global_leaf_num_data != nullptr) {
+      cfg.global_leaf_num_data[left] = num_left;
+      cfg.global_leaf_num_data[right] = num_right;
+    }
     const double hess_left = a.best_split_info->left_sum_hessians;
     const double hess_right = a.best_split_info->right_sum_hessians;
-    // FinishLevelBookkeeping: the left child is the smaller one only when strictly smaller
-    const bool left_smaller = num_left < num_right;
+    // FinishLevelBookkeeping: the left child is the smaller one only when strictly smaller.
+    // Under NCCL, WriteSplitTreeStructure<USE_NCCL_REDUCE=true> compares best_split_info->left_count
+    // vs right_count (global and identical on all ranks) to assign smaller/larger histogram slots.
+    const bool left_smaller = cfg.is_nccl != 0
+                                  ? (a.best_split_info->left_count < a.best_split_info->right_count)
+                                  : (num_left < num_right);
     const data_size_t num_smaller = left_smaller ? num_left : num_right;
     const data_size_t num_larger = left_smaller ? num_right : num_left;
+    const data_size_t local_smaller = left_smaller ? local_left : local_right;
     const double hess_smaller = left_smaller ? hess_left : hess_right;
     const double hess_larger = left_smaller ? hess_right : hess_left;
     const int64_t cs = static_cast<int64_t>(num_smaller);
@@ -932,12 +952,19 @@ __device__ __forceinline__ void DeviceLevelPairsBlock(const CUDADeviceLevelConfi
                           hess_smaller > cfg.min_sum_hessian_in_leaf && below_max_depth) ? 1 : 0;
     desc.larger_valid = (num_larger > cfg.min_data_in_leaf && !larger_unsplittable &&
                          hess_larger > cfg.min_sum_hessian_in_leaf && below_max_depth) ? 1 : 0;
-    // the parent's bit width is the one its leaf got at its creation, from its row count
-    desc.parent_num_bits = DeviceLevelHistBits(a.num_data_in_leaf, cfg.num_grad_quant_bins);
+    // the parent's bit width is the one its leaf got at its creation, from its row count.
+    // Enforce larger_num_bits >= smaller_num_bits so weighted quantized splits whose smaller-Hessian
+    // child holds more rows never produce an unsupported 32-bit-smaller / 16-bit-larger subtraction pair.
+    desc.parent_num_bits = DeviceLevelHistBits(parent_num, cfg.num_grad_quant_bins);
     desc.smaller_num_bits = DeviceLevelHistBits(num_smaller, cfg.num_grad_quant_bins);
     desc.larger_num_bits = DeviceLevelHistBits(num_larger, cfg.num_grad_quant_bins);
-    my_max_smaller = max(my_max_smaller, num_smaller);
-    if (construct_valid && num_smaller > 0) {
+    if (desc.larger_num_bits < desc.smaller_num_bits) {
+      desc.larger_num_bits = desc.smaller_num_bits;
+    }
+    // Construct grid geometry is sized to THIS rank's local smaller-leaf rows (under single-GPU,
+    // local_smaller == num_smaller; under NCCL, each rank constructs over its own local shard).
+    my_max_smaller = max(my_max_smaller, local_smaller);
+    if (construct_valid && local_smaller > 0) {
       my_has_rows = 1;
     }
   }
@@ -951,10 +978,15 @@ __device__ __forceinline__ void DeviceLevelPairsBlock(const CUDADeviceLevelConfi
   int grid_y = HybridBatchedConstructGridDimYQuant(
     max_smaller, n, block_y, cfg.construct_min_grid_dim_y, cfg.construct_min_rows_per_thread,
     cfg.construct_saturation_floor, cfg.num_grad_quant_bins);
-  // a pair's descriptor as this thread wrote it above: whether it has rows to construct, and their count
+  // a pair's descriptor as this thread wrote it above: whether it has local rows to construct, and their count
   const auto pair_rows = [&](const int k) -> data_size_t {
     const CUDAHybridPairDescriptor& desc = cfg.pair_descs[k];
-    return desc.construct_valid && desc.num_data_in_smaller_leaf > 0 ? desc.num_data_in_smaller_leaf : 0;
+    if (!desc.construct_valid) {
+      return 0;
+    }
+    const data_size_t rows = cfg.is_nccl != 0 ? cfg.leaf_num_data[desc.smaller_leaf_index]
+                                              : desc.num_data_in_smaller_leaf;
+    return rows > 0 ? rows : 0;
   };
   data_size_t min_rows = 0;
   if (sh.pair_mode == 0) {

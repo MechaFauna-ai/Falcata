@@ -15,6 +15,7 @@ import numpy as np
 
 from . import callback
 from .basic import (
+    _LIB,
     Booster,
     Dataset,
     FalcataError,
@@ -28,6 +29,9 @@ from .basic import (
     _InnerPredictor,
     _log_info,
     _log_warning,
+    _safe_call,
+    _strip_strict_keys,
+    _validate_params_if_strict,
 )
 
 if TYPE_CHECKING:
@@ -113,6 +117,32 @@ def _choose_num_iterations(*, num_boost_round_kwarg: int, params: Dict[str, Any]
     return params
 
 
+def _is_native_truthy(val: Any) -> bool:
+    if isinstance(val, str):
+        return val.strip().lower() in ("true", "1", "yes", "on", "+")
+    return bool(val)
+
+
+def _param_enables_nesterov(params: Dict[str, Any]) -> bool:
+    for alias in _ConfigAliases.get("nesterov"):
+        if alias in params and _is_native_truthy(params[alias]):
+            return True
+    return False
+
+
+def _param_is_fairgbm(params: Dict[str, Any]) -> bool:
+    for alias in _ConfigAliases.get("objective"):
+        if alias in params and str(params[alias]).strip().lower() in ("fairgbm", "fair_binary"):
+            return True
+    return False
+
+
+def _rollback_nesterov_to_best(booster: Booster, params: Dict[str, Any]) -> None:
+    if (_param_enables_nesterov(params) or _param_is_fairgbm(params)) and booster.best_iteration > 0:
+        while booster.current_iteration() > booster.best_iteration:
+            booster.rollback_one_iter()
+
+
 def train(
     params: Dict[str, Any],
     train_set: Dataset,
@@ -124,7 +154,11 @@ def train(
     keep_training_booster: bool = False,
     callbacks: Optional[List[Callable]] = None,
     eval_freq: int = 1,
-) -> Booster:
+    row_mult: Optional[np.ndarray] = None,
+    compression: Optional[str] = None,
+    compression_kwargs: Optional[Dict[str, Any]] = None,
+    feature_views: Optional[List[Dataset]] = None,
+) -> Any:
     """Perform the training with given parameters.
 
     Parameters
@@ -190,6 +224,15 @@ def train(
         ``eval_freq > 1`` early stopping tolerates ``stopping_rounds``
         EVALUATIONS without improvement, i.e. ``stopping_rounds * eval_freq``
         boosting iterations.
+    row_mult : numpy 1-D array of uint8/int/bool, or None, optional (default=None)
+        Unified 1-byte-per-row sample multiplicity vector ``row_mult[0..N-1]`` in ``[0, 255]``
+        (``0`` = excluded, ``1`` = active 1x, ``2..255`` = zero-copy integer multiplicity).
+        See :func:`build_row_mult` and :func:`find_tomek_links`.
+    feature_views : list of Dataset, or None, optional (default=None)
+        Aligned per-permutation training ``Dataset`` views (for example from
+        :meth:`CatCTRPool.fit_ordered_datasets`) for CatBoost-style rotating Ordered Target
+        Statistics. Iteration ``t`` grows its tree on ``feature_views[t % len(feature_views)]``
+        while preserving accumulated training and validation scores.
 
     Note
     ----
@@ -220,12 +263,32 @@ def train(
     if not isinstance(train_set, Dataset):
         raise TypeError(f"train() only accepts Dataset object, train_set has type '{type(train_set).__name__}'.")
 
+    _dynamic_x_sample: Any = None
+    if compression is not None:
+        _canon_comp = compression.strip().lower().replace("_", "-")
+        if _canon_comp in ("dynamic", "auto") and "X_sample" not in (compression_kwargs or {}):
+            _raw_data = getattr(train_set, "data", None)
+            if _raw_data is not None and not isinstance(_raw_data, (str, Path, bytes)):
+                try:
+                    _dynamic_x_sample = _raw_data[:16384] if hasattr(_raw_data, "__getitem__") else _raw_data
+                except Exception:
+                    _dynamic_x_sample = _raw_data
+
     if isinstance(valid_sets, list):
         for i, valid_item in enumerate(valid_sets):
             if not isinstance(valid_item, Dataset):
                 raise TypeError(
                     "Every item in valid_sets must be a Dataset object. "
                     f"Item {i} has type '{type(valid_item).__name__}'."
+                )
+
+    if feature_views is not None:
+        feature_views = list(feature_views)
+        for i, view_item in enumerate(feature_views):
+            if not isinstance(view_item, Dataset):
+                raise TypeError(
+                    "Every item in feature_views must be a Dataset object. "
+                    f"Item {i} has type '{type(view_item).__name__}'."
                 )
 
     # create predictor first
@@ -255,13 +318,52 @@ def train(
         params.pop("early_stopping_round")
     first_metric_only = params.get("first_metric_only", False)
 
+    # Validate parameter keys across params and any unconstructed datasets BEFORE predictor loading,
+    # dataset bin construction, or GPU allocation. Already-constructed datasets keep frozen params.
+    train_effective = {**(train_set.params or {}), **params} if train_set._handle is None else params
+    strict_enabled = _validate_params_if_strict(train_effective)
+    if valid_sets is not None:
+        _vs_iter = [valid_sets] if isinstance(valid_sets, Dataset) else valid_sets
+        for _vs in _vs_iter:
+            if _vs is not train_set and _vs._handle is None:
+                _validate_params_if_strict({**(_vs.params or {}), **params}, inherited_strict=strict_enabled)
+    if feature_views:
+        for _fv in feature_views:
+            if _fv is not train_set and _fv._handle is None:
+                _validate_params_if_strict({**(_fv.params or {}), **params}, inherited_strict=strict_enabled)
+
     predictor: Optional[_InnerPredictor] = None
     if isinstance(init_model, (str, Path)):
         predictor = _InnerPredictor.from_model_file(model_file=init_model, pred_parameter=params)
     elif isinstance(init_model, Booster):
-        predictor = _InnerPredictor.from_booster(booster=init_model, pred_parameter=dict(init_model.params, **params))
+        # Avoid letting legacy unknown keys from a permissive init_model break a strict continuation.
+        pred_params = params if strict_enabled else dict(_strip_strict_keys(init_model.params), **params)
+        predictor = _InnerPredictor.from_booster(booster=init_model, pred_parameter=pred_params)
 
     if predictor is not None:
+        if predictor.has_cat_ctr_pool:
+            raise FalcataError(
+                "Continuing training via init_model is not supported directly on a Booster with an embedded CatCTR "
+                "pool; call clear_cat_ctr_pool() on a copy, train on the transformed features, and re-attach with "
+                "set_cat_ctr_pool()."
+            )
+        if predictor.has_feature_pool:
+            raise FalcataError(
+                "Continuing training via init_model is not supported directly on a Booster with an embedded "
+                "FeaturePool; call clear_feature_pool() on a copy, train on the transformed features, and re-attach "
+                "with set_feature_pool()."
+            )
+        if predictor.has_oblique_pool:
+            raise FalcataError(
+                "Continuing training via init_model is not supported directly on a Booster with an embedded oblique "
+                "pool; call clear_oblique_pool() on a copy, train on the transformed features, and re-attach with "
+                "set_oblique_pool()."
+            )
+        if _param_is_fairgbm(params):
+            _log_warning(
+                "Continuing objective='fairgbm' from init_model restarts dual Lagrange multipliers from 0 "
+                "(multipliers are not persisted in serialized models)."
+            )
         init_iteration = predictor.current_iteration()
     else:
         init_iteration = 0
@@ -317,9 +419,24 @@ def train(
     callbacks_before_iter = sorted(callbacks_before_iter_set, key=attrgetter("order"))
     callbacks_after_iter = sorted(callbacks_after_iter_set, key=attrgetter("order"))
 
+    reduced_feature_views: List[Dataset] = []
+    updated_feature_views: List[Dataset] = []
+    if feature_views:
+        for view_data in feature_views:
+            if view_data is train_set:
+                reduced_feature_views.append(train_set)
+            else:
+                updated_view = view_data._update_params(params).set_reference(train_set)
+                reduced_feature_views.append(updated_view)
+                updated_feature_views.append(updated_view)
+
     # construct booster
     try:
         booster = Booster(params=params, train_set=train_set)
+        if row_mult is not None:
+            booster.set_row_mult(row_mult)
+        if reduced_feature_views:
+            booster.set_feature_views(reduced_feature_views)
         if is_valid_contain_train:
             booster.set_train_data_name(train_data_name)
         for valid_set, name_valid_set in zip(reduced_valid_sets, name_valid_sets, strict=True):
@@ -328,6 +445,8 @@ def train(
         train_set._reverse_update_params()
         for valid_set in reduced_valid_sets:
             valid_set._reverse_update_params()
+        for view_set in updated_feature_views:
+            view_set._reverse_update_params()
     booster.best_iteration = 0
 
     if eval_freq < 1:
@@ -399,6 +518,16 @@ def train(
         booster.best_score[dataset_name][metric_name] = metric_value
     if not keep_training_booster:
         booster._clone_in_place(start_iteration=0, num_iteration=booster.best_iteration).free_dataset()
+    else:
+        _rollback_nesterov_to_best(booster, params)
+    if compression is not None:
+        from .compressor import compress as _compress  # noqa: PLC0415
+
+        comp_kw = dict(compression_kwargs or {})
+        canon = compression.strip().lower().replace("_", "-")
+        if canon in ("dynamic", "auto") and "X_sample" not in comp_kw and _dynamic_x_sample is not None:
+            comp_kw["X_sample"] = _dynamic_x_sample
+        return _compress(booster, method=compression, **comp_kw)
     return booster
 
 
@@ -1040,6 +1169,34 @@ class CVBooster:
         return self
 
 
+_C_API_CV_FOLD_KFOLD = 0
+_C_API_CV_FOLD_STRATIFIED = 1
+_C_API_CV_FOLD_GROUP = 2
+
+
+def _build_fold_ids_from_dataset(
+    full_data: Dataset,
+    nfold: int,
+    mode: int,
+    shuffle: bool,
+    seed: int,
+) -> np.ndarray:
+    """Build deterministic fold IDs in ``[0, nfold - 1]`` natively in C++ from a constructed Dataset."""
+    num_data = full_data.num_data()
+    out = np.empty(num_data, dtype=np.int32)
+    _safe_call(
+        _LIB.FLC_BuildFoldIdsFromDataset(
+            full_data._handle,
+            ctypes.c_int32(int(nfold)),
+            ctypes.c_int(int(mode)),
+            ctypes.c_int(1 if shuffle else 0),
+            ctypes.c_uint64(int(seed) & 0xFFFFFFFFFFFFFFFF),
+            out.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+        )
+    )
+    return out
+
+
 def _make_n_folds(
     *,
     full_data: Dataset,
@@ -1055,6 +1212,7 @@ def _make_n_folds(
     """Make a n-fold list of Booster from random indices."""
     full_data = full_data.construct()
     num_data = full_data.num_data()
+    native_sorted = False
     if folds is not None:
         if not hasattr(folds, "__iter__") and not hasattr(folds, "split"):
             raise AttributeError(
@@ -1071,40 +1229,56 @@ def _make_n_folds(
             folds = folds.split(X=np.empty(num_data), y=full_data.get_label(), groups=flatted_group)
     else:
         if any(
-            params.get(obj_alias, "")
-            in {"lambdarank", "rank_xendcg", "xendcg", "xe_ndcg", "xe_ndcg_mart", "xendcg_mart"}
+            str(params.get(obj_alias, "")).strip().lower()
+            in {
+                "lambdarank",
+                "rank_xendcg",
+                "xendcg",
+                "xe_ndcg",
+                "xe_ndcg_mart",
+                "xendcg_mart",
+                "query_softmax",
+                "querysmax",
+                "query_smax",
+                "listnet",
+                "yetirank",
+                "yeti_rank",
+            }
             for obj_alias in _ConfigAliases.get("objective")
         ):
-            # imported here, not at module level, so that 'import falcata' does not import scikit-learn
-            from .compat import SKLEARN_INSTALLED, _FalcataGroupKFold  # noqa: PLC0415
-
-            if not SKLEARN_INSTALLED:
-                raise FalcataError("scikit-learn is required for ranking cv")
-            # ranking task, split according to groups
-            group_info = np.asarray(full_data.get_group(), dtype=np.int32)
-            flatted_group = np.repeat(range(len(group_info)), repeats=group_info)
-            group_kfold = _FalcataGroupKFold(n_splits=nfold)
-            folds = group_kfold.split(X=np.empty(num_data), groups=flatted_group)
+            fold_ids = _build_fold_ids_from_dataset(
+                full_data=full_data,
+                nfold=nfold,
+                mode=_C_API_CV_FOLD_GROUP,
+                shuffle=False,
+                seed=seed,
+            )
         elif stratified:
-            from .compat import SKLEARN_INSTALLED, _FalcataStratifiedKFold  # noqa: PLC0415
-
-            if not SKLEARN_INSTALLED:
-                raise FalcataError("scikit-learn is required for stratified cv")
-            skf = _FalcataStratifiedKFold(n_splits=nfold, shuffle=shuffle, random_state=seed)
-            folds = skf.split(X=np.empty(num_data), y=full_data.get_label())
+            fold_ids = _build_fold_ids_from_dataset(
+                full_data=full_data,
+                nfold=nfold,
+                mode=_C_API_CV_FOLD_STRATIFIED,
+                shuffle=shuffle,
+                seed=seed,
+            )
         else:
-            if shuffle:
-                randidx = np.random.RandomState(seed).permutation(num_data)
-            else:
-                randidx = np.arange(num_data)
-            test_id = np.array_split(randidx, nfold)
-            train_id = [np.concatenate([test_id[i] for i in range(nfold) if k != i]) for k in range(nfold)]
-            folds = zip(train_id, test_id, strict=True)
+            fold_ids = _build_fold_ids_from_dataset(
+                full_data=full_data,
+                nfold=nfold,
+                mode=_C_API_CV_FOLD_KFOLD,
+                shuffle=shuffle,
+                seed=seed,
+            )
+        idx = np.arange(num_data, dtype=np.int32)
+        folds = [(idx[fold_ids != f], idx[fold_ids == f]) for f in range(nfold)]
+        native_sorted = True
 
     ret = CVBooster()
     for train_idx, test_idx in folds:
-        train_set = full_data.subset(sorted(train_idx))
-        valid_set = full_data.subset(sorted(test_idx))
+        tr_indices: Any = train_idx if native_sorted else sorted(train_idx)
+        va_indices: Any = test_idx if native_sorted else sorted(test_idx)
+        train_set = full_data.subset(tr_indices)
+        valid_set = full_data.subset(va_indices)
         # run preprocessing on the data set if needed
         if fpreproc is not None:
             train_set, valid_set, tparam = fpreproc(train_set, valid_set, params.copy())
@@ -1464,6 +1638,594 @@ def _try_cpp_cv_loop(
     )
 
 
+class _BatchedCVIneligible(Exception):
+    """Internal sentinel raised when a cv() configuration must fall back to the legacy loop."""
+
+
+def _try_batched_cuda_cv(
+    *,
+    params: Dict[str, Any],
+    train_set: Dataset,
+    num_boost_round: int,
+    folds: Optional[Union[Iterable[Tuple[np.ndarray, np.ndarray]], "_FalcataBaseCrossValidator"]],
+    nfold: int,
+    stratified: bool,
+    shuffle: bool,
+    fobj: Optional[_FALCATA_CustomObjectiveFunction],
+    feval: Optional[Union[_FALCATA_CustomMetricFunction, List[_FALCATA_CustomMetricFunction]]],
+    init_model: Optional[Union[str, Path, Booster]],
+    fpreproc: Optional[_FALCATA_PreprocFunction],
+    seed: int,
+    callbacks: Optional[List[Callable]],
+    eval_train_metric: bool,
+    return_cvbooster: bool,
+    return_oof: bool,
+    early_stopping_mode: str,
+    seeds: str,
+    batched: Union[str, bool],
+) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
+    """Run all-folds-at-once shared-dataset GPU CV when eligible; return (None, reason) to fall back."""
+    if batched not in ("auto", True, False):
+        raise ValueError(f"batched must be 'auto', True, or False, got {batched!r}")
+    if early_stopping_mode not in ("mean", "per_fold"):
+        raise ValueError(f"early_stopping_mode must be 'mean' or 'per_fold', got {early_stopping_mode!r}")
+    if seeds not in ("shared", "per_member"):
+        raise ValueError(f"seeds must be 'shared' or 'per_member', got {seeds!r}")
+
+    if batched is False:
+        return None, "batched=False"
+
+    def _reject(reason: str) -> None:
+        if batched is True:
+            raise FalcataError(f"batched=True CUDA CV is not supported for this configuration: {reason}")
+        raise _BatchedCVIneligible(reason)
+
+    try:
+        # Canonicalize parameter aliases with C++-matching precedence (main name wins, then sorted aliases)
+        # so Python buffer sizing and eligibility checks always agree with C++ Config::Set.
+        canon_params = dict(params)
+        for _key in (
+            "device_type",
+            "boosting",
+            "data_sample_strategy",
+            "objective",
+            "num_class",
+            "eval_at",
+            "metric",
+            "multi_error_top_k",
+            "early_stopping_round",
+            "early_stopping_min_delta",
+            "langevin",
+            "model_shrink_rate",
+            "era_split_mode",
+            "nesterov",
+        ):
+            if any(a in canon_params for a in _ConfigAliases.get(_key)):
+                canon_params = _choose_param_value(_key, canon_params, None)
+
+        dev_raw = canon_params.get("device_type")
+        if dev_raw is not None:
+            dev = str(dev_raw).lower()
+            if dev != "cuda":
+                _reject(f"device_type={dev!r} is not CUDA")
+        elif batched == "auto":
+            raise _BatchedCVIneligible(
+                "device_type is unset under batched='auto' (pass device_type='cuda' or batched=True)"
+            )
+
+        if fobj is not None or feval is not None or fpreproc is not None or init_model is not None or eval_train_metric:
+            _reject("fobj, feval, fpreproc, init_model, and eval_train_metric require the legacy CV loop")
+        has_init_score = (
+            train_set.init_score is not None if train_set._handle is None else train_set.get_init_score() is not None
+        )
+        if has_init_score:
+            _reject("Dataset init_score is not supported in batched CUDA CV")
+
+        boosting = canon_params.get("boosting")
+        if boosting is not None and str(boosting).lower() != "gbdt":
+            _reject(f"boosting={boosting!r} (only 'gbdt' is supported)")
+
+        sample_strategy = canon_params.get("data_sample_strategy")
+        if sample_strategy is not None and str(sample_strategy).lower() != "bagging":
+            _reject(f"data_sample_strategy={sample_strategy!r} (only 'bagging' is supported)")
+
+        if canon_params.get("langevin"):
+            _reject("langevin=True is not supported in batched CUDA CV")
+        if float(canon_params.get("model_shrink_rate") or 0.0) > 0.0:
+            _reject("model_shrink_rate > 0 is not supported in batched CUDA CV")
+
+        for alias in _ConfigAliases.get("pos_bagging_fraction"):
+            if alias in params and abs(float(params[alias]) - 1.0) > 1e-12:
+                _reject("pos_bagging_fraction != 1.0 is not supported")
+        for alias in _ConfigAliases.get("neg_bagging_fraction"):
+            if alias in params and abs(float(params[alias]) - 1.0) > 1e-12:
+                _reject("neg_bagging_fraction != 1.0 is not supported")
+        for alias in _ConfigAliases.get("reg_sqrt"):
+            if params.get(alias, False):
+                _reject("reg_sqrt=True is not supported")
+        for alias in _ConfigAliases.get("linear_tree"):
+            if params.get(alias, False):
+                _reject("linear_tree=True is not supported")
+        for alias in _ConfigAliases.get("bagging_by_query"):
+            if params.get(alias, False):
+                _reject("bagging_by_query=True is not supported")
+        if int(params.get("trees_per_gradient", 1)) > 1:
+            _reject("trees_per_gradient > 1 is not supported")
+        for alias in _ConfigAliases.get("interaction_constraints"):
+            if params.get(alias):
+                _reject("interaction_constraints is not supported")
+        for alias in _ConfigAliases.get("forcedsplits_filename"):
+            if params.get(alias):
+                _reject("forcedsplits_filename is not supported")
+        if str(canon_params.get("tree_mode", "scalar")).strip().lower() == "vector_leaf":
+            _reject("tree_mode='vector_leaf' is not supported in batched CUDA CV")
+        era_mode = str(canon_params.get("era_split_mode", "none")).strip().lower()
+        if era_mode not in ("none", "off", "false", ""):
+            _reject(f"era_split_mode='{era_mode}' is not supported in batched CUDA CV")
+        nesterov_raw = canon_params.get("nesterov", False)
+        if _is_native_truthy(nesterov_raw):
+            _reject("nesterov=True is not supported in batched CUDA CV")
+        pgbm_raw = canon_params.get("pgbm_leaf_variance", False)
+        if _is_native_truthy(pgbm_raw):
+            _reject("pgbm_leaf_variance=True is not supported in batched CUDA CV")
+        fn_lambda_raw = canon_params.get("feature_neutral_lambda", 0.0)
+        if fn_lambda_raw is not None and float(fn_lambda_raw) > 0.0:
+            _reject("feature_neutral_lambda > 0 is not supported in batched CUDA CV")
+
+        obj_raw = canon_params.get("objective")
+        obj = "regression" if obj_raw is None else str(obj_raw).lower()
+        is_reg = obj in (
+            "regression",
+            "regression_l2",
+            "l2",
+            "mean_squared_error",
+            "mse",
+            "l2_root",
+            "root_mean_squared_error",
+            "rmse",
+        )
+        is_focal = obj in ("focal", "binary_focal", "focal_loss")
+        is_bin = obj in ("binary", "binary_logloss") or is_focal
+        is_mc = obj in ("multiclass", "softmax")
+        is_rank = obj in (
+            "lambdarank",
+            "rank_xendcg",
+            "xendcg",
+            "xe_ndcg",
+            "xe_ndcg_mart",
+            "xendcg_mart",
+            "query_softmax",
+            "querysmax",
+            "query_smax",
+            "listnet",
+            "yetirank",
+            "yeti_rank",
+        )
+        if not (is_reg or is_bin or is_mc or is_rank):
+            _reject(f"objective={obj!r} (only regression L2, binary, focal, multiclass, and ranking are supported)")
+
+        num_class = 1
+        if is_mc:
+            nc_raw = canon_params.get("num_class")
+            if nc_raw is None or int(nc_raw) < 2:
+                _reject("multiclass requires num_class >= 2")
+            assert nc_raw is not None
+            num_class = int(nc_raw)
+
+        # Parse eval_at for ranking objectives (single cutoff supported in batched CUDA CV;
+        # unset eval_at defaults to [1,2,3,4,5] in LightGBM/Falcata, which produces 5 metrics).
+        rank_eval_at = 1
+        if is_rank:
+            eval_at_raw = canon_params.get("eval_at")
+            if eval_at_raw is None:
+                _reject(
+                    "ranking batched CUDA CV requires a single eval_at cutoff (e.g. eval_at=[5]); "
+                    "unset eval_at defaults to [1, 2, 3, 4, 5]"
+                )
+            assert eval_at_raw is not None
+            if isinstance(eval_at_raw, str):
+                parts = [int(p.strip()) for p in eval_at_raw.split(",") if p.strip()]
+            elif isinstance(eval_at_raw, (int, np.integer)):
+                parts = [int(eval_at_raw)]
+            else:
+                parts = [int(p) for p in eval_at_raw]
+            if len(parts) != 1:
+                _reject("multiple eval_at positions are not supported in batched CUDA CV")
+            if parts[0] <= 0:
+                _reject(f"eval_at must be positive, got {parts[0]}")
+            rank_eval_at = parts[0]
+
+        from .ensemble import (  # noqa: PLC0415
+            _ES_MEAN,
+            _ES_NONE,
+            _ES_PER_FOLD,
+            _VALID_METRIC_BINARY_AP,
+            _VALID_METRIC_BINARY_AUC,
+            _VALID_METRIC_BINARY_FOCAL,
+            _VALID_METRIC_BINARY_LOGLOSS,
+            _VALID_METRIC_L2,
+            _VALID_METRIC_MULTI_ERROR,
+            _VALID_METRIC_MULTI_LOGLOSS,
+            _VALID_METRIC_NDCG,
+            _VALID_METRIC_RMSE,
+            TimeSeriesSplit,
+            _run_ensemble_train_cuda,
+        )
+        from .imbalance import _POLICY_FOLD_MASK  # noqa: PLC0415
+
+        # Validate metrics (including aliases like 'metrics'): single built-in loss matching objective.
+        metric_param = canon_params.get("metric")
+        if metric_param is None:
+            if is_reg:
+                metric_name = "l2"
+                valid_metric_kind = _VALID_METRIC_L2
+            elif is_focal:
+                metric_name = "binary_focal"
+                valid_metric_kind = _VALID_METRIC_BINARY_FOCAL
+            elif is_bin:
+                metric_name = "binary_logloss"
+                valid_metric_kind = _VALID_METRIC_BINARY_LOGLOSS
+            elif is_mc:
+                metric_name = "multi_logloss"
+                valid_metric_kind = _VALID_METRIC_MULTI_LOGLOSS
+            else:
+                metric_name = f"ndcg@{rank_eval_at}"
+                valid_metric_kind = _VALID_METRIC_NDCG
+        else:
+            m_list = [metric_param] if isinstance(metric_param, str) else list(metric_param)
+            if len(m_list) != 1:
+                _reject("multiple metrics are not supported")
+            m0 = str(m_list[0]).lower()
+            if is_reg and m0 in ("rmse", "l2_root", "root_mean_squared_error"):
+                metric_name = "rmse"
+                valid_metric_kind = _VALID_METRIC_RMSE
+            elif is_reg and m0 in ("l2", "regression", "regression_l2", "mse", "mean_squared_error"):
+                metric_name = "l2"
+                valid_metric_kind = _VALID_METRIC_L2
+            elif is_bin and m0 in ("binary_logloss", "binary"):
+                metric_name = "binary_logloss"
+                valid_metric_kind = _VALID_METRIC_BINARY_LOGLOSS
+            elif is_bin and m0 in ("binary_focal", "focal", "focal_loss"):
+                metric_name = "binary_focal"
+                valid_metric_kind = _VALID_METRIC_BINARY_FOCAL
+            elif is_bin and m0 in ("average_precision",):
+                metric_name = "average_precision"
+                valid_metric_kind = _VALID_METRIC_BINARY_AP
+            elif is_bin and m0 in ("auc",):
+                metric_name = "auc"
+                valid_metric_kind = _VALID_METRIC_BINARY_AUC
+            elif is_mc and m0 in (
+                "multi_logloss",
+                "multiclass",
+                "softmax",
+                "multiclassova",
+                "multiclass_ova",
+                "ova",
+                "ovr",
+            ):
+                metric_name = "multi_logloss"
+                valid_metric_kind = _VALID_METRIC_MULTI_LOGLOSS
+            elif is_mc and m0 in ("multi_error",):
+                if int(canon_params.get("multi_error_top_k") or 1) != 1:
+                    _reject("multi_error_top_k != 1 is not supported in batched CUDA CV")
+                metric_name = "multi_error"
+                valid_metric_kind = _VALID_METRIC_MULTI_ERROR
+            elif is_rank and m0 in (
+                "ndcg",
+                "lambdarank",
+                "rank_xendcg",
+                "xendcg",
+                "xe_ndcg",
+                "xe_ndcg_mart",
+                "xendcg_mart",
+                "query_softmax",
+                "querysmax",
+                "query_smax",
+                "listnet",
+                "yetirank",
+                "yeti_rank",
+            ):
+                metric_name = f"ndcg@{rank_eval_at}"
+                valid_metric_kind = _VALID_METRIC_NDCG
+            else:
+                _reject(f"metric={m0!r} is not supported for objective={obj!r}")
+
+        # Validate callbacks: optional early_stopping (supporting min_delta via base_config).
+        param_es_min_delta_set = "early_stopping_min_delta" in canon_params
+        param_es_min_delta = float(canon_params.get("early_stopping_min_delta") or 0.0)
+        if param_es_min_delta < 0.0:
+            _reject(f"negative early_stopping_min_delta={param_es_min_delta} is not supported")
+        es_rounds = int(canon_params.get("early_stopping_round") or 0)
+        cb_min_deltas: List[float] = []
+        if callbacks:
+            for cb in callbacks:
+                if isinstance(cb, callback._EarlyStoppingCallback):
+                    if not callback._should_enable_early_stopping(cb.stopping_rounds):
+                        continue
+                    raw_md = cb.min_delta
+                    if isinstance(raw_md, list):
+                        if len(raw_md) == 0:
+                            cb_md = 0.0
+                        elif len(raw_md) == 1:
+                            cb_md = float(raw_md[0])
+                        else:
+                            _reject("multi-element list early_stopping min_delta is not supported")
+                    else:
+                        cb_md = float(raw_md)
+                    if cb_md < 0.0:
+                        _reject(f"negative early_stopping min_delta={cb_md} is not supported")
+                    if cb.min_iterations != 0:
+                        _reject("non-zero early_stopping min_iterations is not supported")
+                    if es_rounds > 0 and es_rounds != int(cb.stopping_rounds):
+                        _reject("conflicting early_stopping_round values are not supported")
+                    es_rounds = int(cb.stopping_rounds)
+                    cb_min_deltas.append(cb_md)
+                else:
+                    _reject(f"callback {type(cb).__name__} is not supported in batched CUDA CV")
+        if len(cb_min_deltas) > 1 and any(d != cb_min_deltas[0] for d in cb_min_deltas[1:]):
+            _reject("conflicting early_stopping min_delta values across callbacks are not supported")
+        if cb_min_deltas:
+            cb_md0 = cb_min_deltas[0]
+            if param_es_min_delta_set and param_es_min_delta != cb_md0:
+                _reject("conflicting params early_stopping_min_delta and callback min_delta are not supported")
+            es_min_delta = cb_md0
+        else:
+            es_min_delta = param_es_min_delta
+
+        full_data = train_set.construct()
+        if full_data.get_init_score() is not None:
+            _reject("Dataset init_score is not supported in batched CUDA CV")
+        if is_rank:
+            q_info = full_data.get_group()
+            if q_info is None or len(q_info) == 0:
+                _reject("ranking objective requires Dataset group/query metadata")
+            if full_data.get_position() is not None:
+                _reject("ranking with position debiasing is not supported in batched CUDA CV")
+        num_data = full_data.num_data()
+        if num_data <= 0:
+            _reject("empty dataset")
+
+        # Build 1-byte fold_ids[num_data] (plus optional contiguous [train_start, train_end) ranges for
+        # TimeSeriesSplit / chronological CV where train_idx is a contiguous prefix/rolling window).
+        fold_ids: Optional[np.ndarray] = None
+        member_train_starts: Optional[List[int]] = None
+        member_train_ends: Optional[List[int]] = None
+        k = nfold
+        if folds is not None:
+            if isinstance(folds, TimeSeriesSplit):
+                tr_s, tr_e, te_s, te_e = folds.fold_ranges(num_data)
+                k = len(tr_s)
+                if k < 2 or k > 254:
+                    _reject(f"number of TimeSeriesSplit folds {k} outside [2, 254]")
+                fids = np.full(num_data, 255, dtype=np.uint8)
+                for f_idx in range(k):
+                    fids[int(te_s[f_idx]) : int(te_e[f_idx])] = f_idx
+                fold_ids = fids
+                member_train_starts = [int(v) for v in tr_s]
+                member_train_ends = [int(v) for v in tr_e]
+            elif hasattr(folds, "fold_ids"):
+                fold_ids = np.asarray(folds.fold_ids(), dtype=np.uint8)
+                if fold_ids.ndim != 1 or fold_ids.shape[0] != num_data:
+                    _reject("folds.fold_ids() length does not match dataset rows")
+                k = int(fold_ids.max()) + 1
+                counts = np.bincount(fold_ids, minlength=k)
+                if k < 2 or k > 255 or np.any(counts <= 0) or np.any(counts >= num_data):
+                    _reject("folds must form a valid partition with 2..255 non-empty folds")
+            else:
+                if hasattr(folds, "split"):
+                    group_info = full_data.get_group()
+                    if group_info is not None:
+                        group_info = np.asarray(group_info, dtype=np.int32)
+                        flatted_group = np.repeat(range(len(group_info)), repeats=group_info)
+                    else:
+                        flatted_group = np.zeros(num_data, dtype=np.int32)
+                    fold_iter = list(folds.split(X=np.empty(num_data), y=full_data.get_label(), groups=flatted_group))
+                else:
+                    fold_iter = list(folds)
+                k = len(fold_iter)
+                if k < 2 or k > 255:
+                    _reject(f"number of folds {k} outside [2, 255]")
+                # Accept either:
+                #   (a) a complete disjoint partition where train_idx is the exact unique complement of test_idx, OR
+                #   (b) disjoint validation folds where each train_idx is a contiguous range [tr_start, tr_end)
+                #       disjoint from its own test_idx (e.g. sklearn.model_selection.TimeSeriesSplit).
+                fids = np.full(num_data, 255, dtype=np.uint8)
+                assigned = 0
+                is_complete_partition = True
+                range_starts: List[int] = []
+                range_ends: List[int] = []
+                all_contiguous_ranges = True
+                for f_idx, (tr_idx, te_idx) in enumerate(fold_iter):
+                    tr_arr = np.asarray(tr_idx, dtype=np.int64).ravel()
+                    te_arr = np.asarray(te_idx, dtype=np.int64).ravel()
+                    if len(tr_arr) == 0 or len(te_arr) == 0:
+                        _reject("folds must have non-empty train and validation indices")
+                    if tr_arr.min() < 0 or tr_arr.max() >= num_data or te_arr.min() < 0 or te_arr.max() >= num_data:
+                        _reject("fold indices out of bounds")
+                    fold_mask = np.zeros(num_data, dtype=np.bool_)
+                    fold_mask[te_arr] = True
+                    if int(fold_mask.sum()) != len(te_arr):
+                        _reject("fold contains duplicate validation indices")
+                    if np.any(fold_mask[tr_arr]):
+                        _reject("fold has overlapping train and validation indices")
+                    if np.any(fids[te_arr] != 255):
+                        _reject("folds have overlapping validation indices across folds")
+                    fids[te_arr] = f_idx
+                    assigned += len(te_arr)
+
+                    # Check complete complement condition
+                    if len(tr_arr) + len(te_arr) == num_data:
+                        fold_mask[tr_arr] = True
+                        if not bool(np.all(fold_mask)):
+                            is_complete_partition = False
+                    else:
+                        is_complete_partition = False
+
+                    # Check contiguous range condition [tr_min, tr_max + 1)
+                    if all_contiguous_ranges:
+                        tr_sorted = np.sort(tr_arr)
+                        if tr_sorted[-1] - tr_sorted[0] + 1 == len(tr_sorted) and (
+                            len(tr_sorted) <= 1 or bool(np.all(np.diff(tr_sorted) == 1))
+                        ):
+                            range_starts.append(int(tr_sorted[0]))
+                            range_ends.append(int(tr_sorted[-1]) + 1)
+                        else:
+                            all_contiguous_ranges = False
+
+                if is_complete_partition and assigned == num_data:
+                    fold_ids = fids
+                elif all_contiguous_ranges and k <= 254:
+                    fold_ids = fids
+                    member_train_starts = range_starts
+                    member_train_ends = range_ends
+                else:
+                    _reject(
+                        "folds must either have train as the exact complement of disjoint validation folds, "
+                        "or use contiguous training ranges with disjoint validation folds (such as TimeSeriesSplit)"
+                    )
+        else:
+            if nfold < 2 or nfold > 255:
+                _reject(f"nfold={nfold} outside [2, 255]")
+            if nfold > num_data:
+                _reject(f"nfold={nfold} exceeds num_data={num_data}")
+            if is_rank:
+                q_info = full_data.get_group()
+                if q_info is not None and nfold > len(q_info):
+                    _reject(f"nfold={nfold} exceeds num_queries={len(q_info)}")
+                mode = _C_API_CV_FOLD_GROUP
+                eff_shuffle = False
+            else:
+                mode = _C_API_CV_FOLD_STRATIFIED if stratified else _C_API_CV_FOLD_KFOLD
+                eff_shuffle = shuffle
+            fold_ids = _build_fold_ids_from_dataset(
+                full_data=full_data,
+                nfold=nfold,
+                mode=mode,
+                shuffle=eff_shuffle,
+                seed=seed,
+            ).astype(np.uint8, copy=False)
+
+        if is_rank and fold_ids is not None:
+            # Vectorized query integrity check before entering C++ (gives a clean fallback under batched='auto'
+            # if a caller supplied a non-query-aligned splitter such as row-level TimeSeriesSplit).
+            q_sizes = np.asarray(full_data.get_group(), dtype=np.int64)
+            nz = q_sizes > 0
+            q_ends_all = np.cumsum(q_sizes)
+            q_starts = (q_ends_all - q_sizes)[nz]
+            q_ends = q_ends_all[nz]
+            if len(q_starts) > 0:
+                expected_fids = np.repeat(fold_ids[q_starts], q_sizes[nz])
+                if not bool(np.array_equal(fold_ids, expected_fids)):
+                    _reject("ranking folds split a query across multiple folds (use query-aligned folds)")
+                if member_train_starts is not None and member_train_ends is not None:
+                    for ts_i, te_i in zip(member_train_starts, member_train_ends, strict=True):
+                        overlaps = (q_starts < te_i) & (q_ends > ts_i)
+                        contained = (q_starts >= ts_i) & (q_ends <= te_i)
+                        if bool(np.any(overlaps & ~contained)):
+                            _reject(
+                                "ranking time-series train window splits a query (align test_size/gap to query size)"
+                            )
+        if valid_metric_kind == _VALID_METRIC_BINARY_AP and fold_ids is not None:
+            # Ordinary AveragePrecisionMetric returns 1.0 on folds with zero positive weight, whereas
+            # batched AP returns 0.0 (matching sklearn). Fall back when any fold has zero positive
+            # weight so batched='auto' preserves exact parity with ordinary CV.
+            y_all = np.asarray(full_data.get_label(), dtype=np.float64)
+            w_all = full_data.get_weight()
+            w_pos = (y_all > 0.0).astype(np.float64)
+            if w_all is not None:
+                w_pos *= np.asarray(w_all, dtype=np.float64)
+            for f_idx in range(k):
+                if float(np.sum(w_pos[fold_ids == f_idx])) <= 0.0:
+                    _reject("average_precision with zero-positive validation fold falls back to ordinary CV")
+    except _BatchedCVIneligible as exc:
+        return None, str(exc)
+
+    base_p = dict(canon_params)
+    base_p.pop("early_stopping_round", None)
+    if es_min_delta != 0.0:
+        base_p["early_stopping_min_delta"] = es_min_delta
+    base_p.setdefault("device_type", "cuda")
+    if base_p.get("objective") is None:
+        base_p["objective"] = "regression"
+
+    es_mode_int = _ES_NONE
+    if es_rounds > 0:
+        es_mode_int = _ES_PER_FOLD if early_stopping_mode == "per_fold" else _ES_MEAN
+
+    member_ov: List[Dict[str, Any]] = []
+    for f_idx in range(k):
+        if seeds == "per_member":
+            member_ov.append(
+                {
+                    "bagging_seed": seed + f_idx,
+                    "feature_fraction_seed": seed + f_idx,
+                    "extra_seed": seed + f_idx,
+                }
+            )
+        else:
+            member_ov.append({})
+
+    num_gpu_req = 1
+    for alias in _ConfigAliases.get("num_gpu"):
+        if alias in base_p:
+            num_gpu_req = max(num_gpu_req, int(base_p[alias]))
+
+    try:
+        res = _run_ensemble_train_cuda(
+            train_set=full_data,
+            base_params=base_p,
+            member_overrides=member_ov,
+            member_row_policies=[_POLICY_FOLD_MASK] * k,
+            member_fold_ids=list(range(k)),
+            member_row_params=[1.0] * k,
+            member_row_stochastic=[1] * k,
+            member_seeds=[seed] * k,
+            member_max_iterations=[-1] * k,
+            fold_ids=fold_ids,
+            base_row_mult=None,
+            shared_feature_sampling=(seeds == "shared"),
+            num_boost_round=num_boost_round,
+            early_stopping_rounds=es_rounds,
+            early_stopping_mode=es_mode_int,
+            return_oof=return_oof,
+            oof_raw_score=False,
+            valid_metric_kind=valid_metric_kind,
+            member_train_starts=member_train_starts,
+            member_train_ends=member_train_ends,
+            num_class=num_class,
+        )
+    except FalcataError as exc:
+        # In batched="auto" mode with num_gpu > 1, a dataset that exceeds a single GPU's VRAM
+        # cannot be replicated per fold; fall back cleanly to sequential row-partitioned NCCL CV.
+        if batched == "auto" and num_gpu_req > 1 and "out of memory" in str(exc).lower():
+            return None, str(exc)
+        raise
+
+    vm = res["valid_metrics"]  # shape (completed, k) — exact requested metric (L2, RMSE, logloss, or focal)
+
+    n_keep = res["completed_iterations"]
+    if es_rounds > 0 and es_mode_int == _ES_MEAN and res["global_best_iteration"] > 0:
+        n_keep = res["global_best_iteration"]
+
+    means = np.mean(vm[:n_keep], axis=1).tolist()
+    stds = np.std(vm[:n_keep], axis=1).tolist()
+
+    out: Dict[str, Any] = {
+        f"valid {metric_name}-mean": means,
+        f"valid {metric_name}-stdv": stds,
+    }
+    if return_cvbooster:
+        cvb = CVBooster()
+        cvb.boosters = res["boosters"]
+        cvb.best_iteration = res["global_best_iteration"] if res["global_best_iteration"] > 0 else -1
+        out["cvbooster"] = cvb
+    if return_oof:
+        out["oof_predictions"] = res["oof_predictions"]
+    if early_stopping_mode == "per_fold":
+        out["best_iterations"] = res["best_iterations"]
+    return out, None
+
+
 def cv(
     params: Dict[str, Any],
     train_set: Dataset,
@@ -1480,6 +2242,11 @@ def cv(
     callbacks: Optional[List[Callable]] = None,
     eval_train_metric: bool = False,
     return_cvbooster: bool = False,
+    *,
+    batched: Union[str, bool] = "auto",
+    early_stopping_mode: str = "mean",
+    return_oof: bool = False,
+    seeds: str = "shared",
 ) -> Dict[str, Union[List[float], CVBooster]]:
     """Perform the cross-validation with given parameters.
 
@@ -1609,18 +2376,43 @@ def cv(
         params.pop("early_stopping_round")
     first_metric_only = params.get("first_metric_only", False)
 
+    # Validate parameter keys before predictor loading, dataset bin construction, or GPU allocation.
+    cv_effective = {**(train_set.params or {}), **params} if train_set._handle is None else params
+    cv_strict = _validate_params_if_strict(cv_effective)
+
     if isinstance(init_model, (str, Path)):
         predictor = _InnerPredictor.from_model_file(
             model_file=init_model,
             pred_parameter=params,
         )
     elif isinstance(init_model, Booster):
+        pred_params = params if cv_strict else dict(_strip_strict_keys(init_model.params), **params)
         predictor = _InnerPredictor.from_booster(
             booster=init_model,
-            pred_parameter=dict(init_model.params, **params),
+            pred_parameter=pred_params,
         )
     else:
         predictor = None
+
+    if predictor is not None:
+        if predictor.has_cat_ctr_pool:
+            raise FalcataError(
+                "Continuing training via init_model in cv() is not supported directly on a Booster with an embedded "
+                "CatCTR pool; call clear_cat_ctr_pool() on a copy, train on the transformed features, and re-attach "
+                "with set_cat_ctr_pool()."
+            )
+        if predictor.has_feature_pool:
+            raise FalcataError(
+                "Continuing training via init_model in cv() is not supported directly on a Booster with an embedded "
+                "FeaturePool; call clear_feature_pool() on a copy, train on the transformed features, and re-attach "
+                "with set_feature_pool()."
+            )
+        if predictor.has_oblique_pool:
+            raise FalcataError(
+                "Continuing training via init_model in cv() is not supported directly on a Booster with an embedded "
+                "oblique pool; call clear_oblique_pool() on a copy, train on the transformed features, and re-attach "
+                "with set_oblique_pool()."
+            )
 
     if metrics is not None:
         for metric_alias in _ConfigAliases.get("metric"):
@@ -1628,6 +2420,44 @@ def cv(
         params["metric"] = metrics
 
     train_set._update_params(params)._set_predictor(predictor)
+
+    if (
+        batched is not False
+        and folds is not None
+        and not hasattr(folds, "fold_ids")
+        and not hasattr(folds, "split")
+        and not isinstance(folds, (list, tuple))
+    ):
+        folds = list(folds)
+
+    batched_results, batched_reject_reason = _try_batched_cuda_cv(
+        params=params,
+        train_set=train_set,
+        num_boost_round=num_boost_round,
+        folds=folds,
+        nfold=nfold,
+        stratified=stratified,
+        shuffle=shuffle,
+        fobj=fobj,
+        feval=feval,
+        init_model=init_model,
+        fpreproc=fpreproc,
+        seed=seed,
+        callbacks=callbacks,
+        eval_train_metric=eval_train_metric,
+        return_cvbooster=return_cvbooster,
+        return_oof=return_oof,
+        early_stopping_mode=early_stopping_mode,
+        seeds=seeds,
+        batched=batched,
+    )
+    if batched_results is not None:
+        return batched_results
+    if return_oof or early_stopping_mode != "mean" or seeds != "shared":
+        raise FalcataError(
+            "cv() options return_oof=True, early_stopping_mode='per_fold', and seeds='per_member' "
+            f"require the batched CUDA CV engine, which could not be used: {batched_reject_reason}"
+        )
 
     cvbooster = _make_n_folds(
         full_data=train_set,
@@ -1715,6 +2545,7 @@ def cv(
                 cvbooster.best_iteration = earlyStopException.best_iteration + 1
                 for bst in cvbooster.boosters:
                     bst.best_iteration = cvbooster.best_iteration
+                    _rollback_nesterov_to_best(bst, params)
                 for k in py_results:
                     py_results[k] = py_results[k][: cvbooster.best_iteration]
                 break

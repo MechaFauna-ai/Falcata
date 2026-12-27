@@ -41,7 +41,10 @@ trees, stumps, graph churn, GOSS and leaf renewal. A PR that moves one of these
 configurations onto the device controller, or deletes the host path that
 serves it, must keep its md5. A PR that changes a model on purpose (CEGB
 becomes level-wise: `route/r18-cegb`) re-baselines only its own cells and
-names its PR number in the commit:
+names its PR number in the commit. A move that only renumbers nodes and leaves may re-record its cell the same way
+if the trees match after renumbering (split feature, threshold, default direction, gain, counts, leaf values and
+weights; internal values may differ by rounding) and predictions are bit-identical, both shown in the pull request.
+#926 (`route/r14a-sparse`) is a precedent for such a re-recording:
 
     .gates-venv/bin/python tests/gates/lattice.py --update route/r18-cegb --only route/r18-cegb
     .gates-venv/bin/python tests/gates/lattice.py --check --only 'route/*'   # every route golden
@@ -60,6 +63,29 @@ object written to a temporary `forcedsplits_filename`).
 Waits for a free GPU, fast-forwards to `origin/master` (skips entirely if the
 tree is dirty), runs every tier below, and writes
 `~/.cache/falcata-gates/nightly-<date>.log` plus a one-line `last-status`.
+
+Each step has its own time limit (`step` in the script); a step that exceeds it
+is recorded as failed and the next one runs. In the Python suite, a test that
+passes its `--timeout` under `--forked` has its Python and native stacks printed
+to the log and is killed, which counts as one failure (`tests/conftest.py`).
+
+The nightly speed gate checks construction, training, prediction where raw rows
+are available, and the combined construction-plus-training time for each bench
+cell. It compares the primary timing with the median of up to 20 earlier
+published clean windows in the same timing context. After six such nights it
+also reports a per-series 95% Student-t prediction interval on log timings,
+converted to a relative shift band. The history is unpaired. A warning requires
+the point estimate and lower bound to exceed 4%. Failure requires both to
+exceed 8% on two eligible nights in succession, with all three confirmations
+on the second night above the same threshold. One batch of up to three retries
+serves all regressed series of a cell. The log shows the primary timing and
+each confirmation separately.
+
+A nightly date counts once. Recovery repetitions and undated legacy values do
+not increase the reference count. During warm-up the gate records eligible
+primaries without a performance verdict. The strict-job parent publishes
+history only after the job finishes cleanly. Start a new performance epoch
+when sustained host drift makes earlier timings incomparable.
 
 - `FALCATA_VERIFY=1` lattice sweep: ingestion fast paths self-verify
   byte-for-byte against their reference implementations.

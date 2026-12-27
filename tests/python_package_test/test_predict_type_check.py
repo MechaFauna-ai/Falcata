@@ -21,7 +21,7 @@ def _booster():
     return X, flc.train({"objective": "regression", "verbose": -1}, flc.Dataset(X, X[:, 0]), num_boost_round=2)
 
 
-@pytest.mark.parametrize("predict_type", [-1, 4, 100])
+@pytest.mark.parametrize("predict_type", [-1, 5, 100])
 def test_unknown_predict_type_is_rejected(predict_type):
     X, booster = _booster()
     X = np.ascontiguousarray(X[:5])
@@ -58,3 +58,33 @@ def test_known_predict_types_still_work():
     assert booster.predict(X, raw_score=True).shape == (40,)
     assert booster.predict(X, pred_leaf=True).shape == (40, booster.num_trees())
     assert booster.predict(X, pred_contrib=True).shape == (40, 4)
+    inter = booster.predict(X, pred_interactions=True)
+    assert inter.shape == (40, 4, 4)
+
+    # Exercise C_API_PREDICT_INTERACTIONS (4) through FLC_BoosterPredictForCSRSingleRow
+    # to verify single_row_predictor_[4] is in bounds and matches dense prediction.
+    indptr = np.array([0, 3], dtype=np.int32)
+    indices = np.array([0, 1, 2], dtype=np.int32)
+    data = np.ascontiguousarray(X[0], dtype=np.float64)
+    out_len = ctypes.c_int64(0)
+    out_row = np.zeros(16, dtype=np.float64)
+    rc = _LIB.FLC_BoosterPredictForCSRSingleRow(
+        booster._handle,
+        indptr.ctypes.data_as(ctypes.c_void_p),
+        ctypes.c_int(2),  # C_API_DTYPE_INT32
+        indices.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+        data.ctypes.data_as(ctypes.c_void_p),
+        ctypes.c_int(C_API_DTYPE_FLOAT64),
+        ctypes.c_int64(2),
+        ctypes.c_int64(3),
+        ctypes.c_int64(3),
+        ctypes.c_int(4),  # C_API_PREDICT_INTERACTIONS
+        ctypes.c_int(0),
+        ctypes.c_int(-1),
+        ctypes.c_char_p(b""),
+        ctypes.byref(out_len),
+        out_row.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+    )
+    assert rc == 0
+    assert out_len.value == 16
+    np.testing.assert_array_equal(out_row.reshape(4, 4).view(np.uint64), inter[0].view(np.uint64))

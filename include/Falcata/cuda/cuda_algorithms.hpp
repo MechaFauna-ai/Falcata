@@ -159,8 +159,13 @@ template <typename T>
 __device__ __forceinline__ T ShuffleReduceMaxWarp(T value, const data_size_t len) {
   if (len > 0) {
     const uint32_t mask = 0xffffffff;
+    const data_size_t lane = static_cast<data_size_t>(threadIdx.x % warpSize);
     for (int offset = warpSize / 2; offset > 0; offset >>= 1) {
-      value = max(value, __shfl_down_sync(mask, value, offset));
+      const T other_value = __shfl_down_sync(mask, value, offset);
+      if (lane + offset < len) {
+        // max() drops a NaN operand; `other_value > value` would keep a NaN and lose the larger values it meets.
+        value = max(value, other_value);
+      }
     }
   }
   return value;
@@ -182,7 +187,7 @@ __device__ __forceinline__ T ShuffleReduceMax(T value, T* shared_mem_buffer, con
   __syncthreads();
   const data_size_t num_warp = static_cast<data_size_t>((len + warpSize - 1) / warpSize);
   if (warpID == 0) {
-    value = (warpLane < num_warp ? shared_mem_buffer[warpLane] : 0);
+    value = (warpLane < num_warp ? shared_mem_buffer[warpLane] : shared_mem_buffer[0]);
     value = ShuffleReduceMaxWarp<T>(value, num_warp);
   }
   return value;
@@ -256,7 +261,8 @@ __device__ __forceinline__ T ShuffleReduceMin(T value, T* shared_mem_buffer, con
 template <typename VAL_T, typename REDUCE_T>
 void ShuffleReduceMinGlobal(const VAL_T* values, size_t n, REDUCE_T* block_buffer);
 
-// Match ShuffleReduceMinWarp / ShuffleReduceMaxWarp comparison semantics (including NaN handling).
+// SelectMin compares as ShuffleReduceMinWarp does, NaN handling included. SelectMax ignores a NaN b but keeps a NaN a,
+// unlike the max() of ShuffleReduceMaxWarp, which drops either: callers must not pass a NaN a to SelectMax.
 template <typename T>
 __device__ __forceinline__ T SelectMin(const T a, const T b) {
   return (b < a) ? b : a;
@@ -775,7 +781,8 @@ void BitonicArgSortItemsGlobal(
   const double* scores,
   const int num_queries,
   const data_size_t* cuda_query_boundaries,
-  data_size_t* out_indices);
+  data_size_t* out_indices,
+  cudaStream_t stream = nullptr);
 
 template <typename VAL_T, typename INDEX_T, bool ASCENDING>
 void BitonicArgSortGlobal(const VAL_T* values, INDEX_T* indices, const size_t len);

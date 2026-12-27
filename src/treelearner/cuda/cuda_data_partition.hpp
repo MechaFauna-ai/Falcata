@@ -441,6 +441,18 @@ class CUDADataPartition: public NCCLInfo {
                          const std::vector<data_size_t>& leaf_data_start,
                          int num_leaves);
 
+  /*! \brief Update device leaf_map and/or leaf windows after Tree::PostPrune().
+   *  When remap_leaf_map is true and eager_remap_leaf_map is false (default), folds old_to_new directly
+   *  into UpdateTrainScore's AddPredictionToScore kernel via shared memory (zero extra pass over num_data).
+   *  When eager_remap_leaf_map is true (linear_tree), rewrites cuda_data_index_to_leaf_index_ in place.
+   *  When level_partition_pending_ is true and merge_windows_now is false, defers merging
+   *  cuda_leaf_data_{start,num,end}_ until EnsureLevelPartitioned() runs. */
+  void RemapPostPrunedLeaves(const std::vector<int>& old_to_new_leaf,
+                             int new_num_leaves,
+                             bool remap_leaf_map,
+                             bool merge_windows_now,
+                             bool eager_remap_leaf_map = false);
+
   void UpdateTrainScore(const Tree* tree, double* cuda_scores);
 
   /*! \brief cuda_plan key seq_eval_score: update training scores directly by evaluating \p tree
@@ -463,6 +475,13 @@ class CUDADataPartition: public NCCLInfo {
 
   void ResetByLeafPred(const std::vector<int>& leaf_pred, int num_leaves);
 
+  // Materialize contiguous per-leaf row index windows (cuda_data_indices_, cuda_leaf_num_data_,
+  // cuda_leaf_data_start_, cuda_leaf_data_end_) from cuda_data_index_to_leaf_index_ on GPU,
+  // and populate the host leaf_num_data / leaf_data_start vectors (for RenewTreeOutput / oblivious trees).
+  void PartitionFromLeafMap(int num_leaves, cudaStream_t stream,
+                            std::vector<data_size_t>* host_leaf_num_data,
+                            std::vector<data_size_t>* host_leaf_data_start);
+
   void ReduceLeafGradStat(
     const score_t* gradients, const score_t* hessians,
     CUDATree* tree, double* leaf_grad_stat_buffer, double* leaf_hess_state_buffer) const;
@@ -476,6 +495,7 @@ class CUDADataPartition: public NCCLInfo {
   }
 
   const data_size_t* cuda_data_indices() const { return cuda_data_indices_.RawData(); }
+  data_size_t* mutable_cuda_data_indices() { return cuda_data_indices_.RawData(); }
 
   const data_size_t* cuda_leaf_num_data() const { return cuda_leaf_num_data_.RawData(); }
 
@@ -490,6 +510,7 @@ class CUDADataPartition: public NCCLInfo {
   const int* cuda_split_info_buffer() const { return cuda_split_info_buffer_.RawDataReadOnly(); }
 
   const int* cuda_data_index_to_leaf_index() const { return cuda_data_index_to_leaf_index_.RawData(); }
+  int* mutable_cuda_data_index_to_leaf_index() { return cuda_data_index_to_leaf_index_.RawData(); }
 
   bool use_bagging() const { return use_bagging_; }
 
@@ -895,6 +916,20 @@ class CUDADataPartition: public NCCLInfo {
    *  subtree windows and host staging (see CollapseLeafWindows) */
   CUDAVector<CUDACollapseWindow> cuda_collapse_windows_;
   std::vector<CUDACollapseWindow> host_collapse_windows_;
+
+  /*! \brief post-pruning leaf map remap & leaf window merge scratch (lazily allocated only when post_prune_gamma > 0) */
+  CUDAVector<int> cuda_post_prune_map_;
+  CUDAVector<data_size_t> cuda_post_prune_new_start_;
+  CUDAVector<data_size_t> cuda_post_prune_new_count_;
+  int* pinned_post_prune_map_ = nullptr;
+  size_t pinned_post_prune_map_cap_ = 0;
+  bool post_prune_leaf_map_active_ = false;
+  int post_prune_orig_num_leaves_ = 0;
+  std::vector<int> pending_post_prune_map_;
+  int pending_post_prune_new_leaves_ = 0;
+
+  void UploadPostPruneMapAsync(const std::vector<int>& old_to_new_leaf);
+  void LaunchMergePostPrunedLeafWindows(const std::vector<int>& old_to_new_leaf, int new_num_leaves);
 
   // split tree structure algorithm related
   /*! \brief buffer to store split information, prepared to be copied to cpu */

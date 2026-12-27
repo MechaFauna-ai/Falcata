@@ -16,8 +16,9 @@
 #include <cstdio>
 #include <cstdlib>
 #include <exception>
-#include <stdexcept>
 #include <memory>
+#include <stdexcept>
+#include <string>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -84,6 +85,9 @@ int CUDAForestTrainer::EnsureSlots(const int wanted) {
     const auto init_start = std::chrono::steady_clock::now();
     slot->Init(train_data_, is_constant_hessian_);
     slot->PresizeLevelBuffers();
+    if (slots_[0]->mutable_col_sampler()->has_allowed_features()) {
+      slot->SetAllowedFeatures(slots_[0]->mutable_col_sampler()->allowed_raw_mask());
+    }
     size_t free_after = 0;
     CUDASUCCESS_OR_FATAL(cudaMemGetInfo(&free_after, &total));
     const size_t init_bytes = free_before > free_after ? free_before - free_after : size_t{0};
@@ -118,6 +122,12 @@ void CUDAForestTrainer::Train(const std::vector<Job>& jobs, std::vector<std::uni
   job_counters_.assign(num_jobs, base);
   job_samplers_.clear();
   job_samplers_.resize(num_jobs);
+  const uint32_t extra_step =
+      (config_->extra_trees || config_->cat_random_search > 0 ||
+       config_->missing_value_policy == "random_local_imputation") ? 1u : 0u;
+  const uint64_t oblivious_step = (config_->tree_growth == std::string("oblivious")) ? 1ULL : 0ULL;
+  const uint64_t honest_step = config_->honest ? 1ULL : 0ULL;
+  const uint64_t oblique_step = (config_->split_axis == "sparse_oblique") ? 1ULL : 0ULL;
   for (int k = 0; k < num_jobs; ++k) {
     const Job& job = jobs[k];
     CHECK(job.slot >= 0 && job.slot < num_slots());
@@ -127,6 +137,10 @@ void CUDAForestTrainer::Train(const std::vector<Job>& jobs, std::vector<std::uni
     CUDASingleGPUTreeLearner::TreeCounters counters;
     counters.bynode = base.bynode + static_cast<uint64_t>(k);
     counters.discretizer = base.discretizer + k;
+    counters.extra_trees = base.extra_trees + extra_step * static_cast<uint32_t>(k);
+    counters.oblivious = base.oblivious + oblivious_step * static_cast<uint64_t>(k);
+    counters.honest = base.honest + honest_step * static_cast<uint64_t>(k);
+    counters.sparse_oblique = base.sparse_oblique + oblique_step * static_cast<uint64_t>(k);
     job_counters_[k] = counters;
     slot->SetTreeCounters(counters);
     if (sampler->need_reset_bytree()) {
@@ -172,6 +186,7 @@ void CUDAForestTrainer::Train(const std::vector<Job>& jobs, std::vector<std::uni
         // reports it
         throw std::runtime_error("[CUDA] out of memory allocating 0.00 GiB (injected for a test)");
       }
+      slot->SetNextQuantEfSlot(job.quant_ef_slot);
       (*trees)[k].reset(slot->Train(job.gradients, job.hessians, false));
     } catch (...) {
       errors[k] = std::current_exception();
@@ -199,6 +214,10 @@ void CUDAForestTrainer::Train(const std::vector<Job>& jobs, std::vector<std::uni
   CUDASingleGPUTreeLearner::TreeCounters next;
   next.bynode = base.bynode + static_cast<uint64_t>(num_jobs);
   next.discretizer = base.discretizer + num_jobs;
+  next.extra_trees = base.extra_trees + extra_step * static_cast<uint32_t>(num_jobs);
+  next.oblivious = base.oblivious + oblivious_step * static_cast<uint64_t>(num_jobs);
+  next.honest = base.honest + honest_step * static_cast<uint64_t>(num_jobs);
+  next.sparse_oblique = base.sparse_oblique + oblique_step * static_cast<uint64_t>(num_jobs);
   main->SetTreeCounters(next);
   SetCUDADevice(main->gpu_device_id(), __FILE__, __LINE__);
   last_first_trees_ = first_trees;
@@ -257,6 +276,12 @@ void CUDAForestTrainer::ResetConfig(const Config* config) {
   config_ = config;
   for (int slot = 1; slot < num_slots(); ++slot) {
     slots_[slot]->ResetConfig(config);
+  }
+}
+
+void CUDAForestTrainer::SetAllowedFeatures(const std::vector<uint8_t>& allowed_raw_mask) {
+  for (int slot = 1; slot < num_slots(); ++slot) {
+    slots_[slot]->SetAllowedFeatures(allowed_raw_mask);
   }
 }
 

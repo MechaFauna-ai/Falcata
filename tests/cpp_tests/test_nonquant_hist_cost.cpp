@@ -50,3 +50,19 @@ TEST(NonquantHistCost, Fp64ThresholdSeparatesDeepShapes) {
   EXPECT_LT(FalcataPlan::NonquantOrderedCost(year, 23027, false), FalcataPlan::NonquantOrderedMaxCost(false));
   EXPECT_GT(FalcataPlan::NonquantOrderedCost(fraud, 7423, false), FalcataPlan::NonquantOrderedMaxCost(false));
 }
+
+TEST(NonquantHistCost, PreAmpereFp32UsesUnpenalizedThreshold) {
+  // Year-shaped 255-bin workload: sm_80+ fp32 prefers float_atomic, while pre-Ampere (sm_75 T4) prefers fixed-point.
+  const double rho_year = FalcataPlan::NonquantHistRho(500000, 90, 23040, 63, 6);
+  EXPECT_TRUE(FalcataPlan::NonquantOrderedUseFp32CostModel(true, 8));
+  EXPECT_TRUE(FalcataPlan::NonquantOrderedUseFp32CostModel(true, 12));
+  EXPECT_FALSE(FalcataPlan::NonquantOrderedUseFp32CostModel(true, 7));
+  EXPECT_GT(FalcataPlan::NonquantOrderedCost(rho_year, 23040, true, 8),
+            FalcataPlan::NonquantOrderedMaxCost(true, 8));
+  EXPECT_LT(FalcataPlan::NonquantOrderedCost(rho_year, 23040, true, 7),
+            FalcataPlan::NonquantOrderedMaxCost(true, 7));
+  // High-rho shape still routes to float_atomic on pre-Ampere.
+  const double rho_high = FalcataPlan::NonquantHistRho(8000, 40, 10200, 255, 8);
+  EXPECT_GT(FalcataPlan::NonquantOrderedCost(rho_high, 10200, true, 7),
+            FalcataPlan::NonquantOrderedMaxCost(true, 7));
+}

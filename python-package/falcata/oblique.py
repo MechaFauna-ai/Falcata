@@ -51,10 +51,9 @@ Numerical design choices (documented because they differ from the papers):
 
 import ctypes
 import json
-from functools import lru_cache
 from os import environ
 from pathlib import Path
-from typing import Any, List, Optional, Tuple
+from typing import Any, List, Optional, Sequence, Tuple, Union
 
 import numpy as np
 
@@ -74,7 +73,7 @@ from .basic import (
 from .compat import PANDAS_INSTALLED, pd_DataFrame
 from .libpath import _LIB
 
-try:  # optional: only needed when the caller passes device matrices
+try:  # optional: only needed when the caller passes CuPy device matrices
     import cupy as _cupy
 except ImportError:
     _cupy = None
@@ -94,6 +93,15 @@ _NUMPY_TO_C_API_DTYPE = {
 }
 
 _FLC_OBLIQUE_TRANSFORM: Any = None
+_FLC_OBLIQUE_TRANSFORM_RANK_GAUSS: Any = None
+_FLC_OBLIQUE_TRANSFORM_CUDA: Any = None
+_FLC_OBLIQUE_TRANSFORM_CUDA_RANK_GAUSS: Any = None
+_FLC_OBLIQUE_POOL_FIT: Any = None
+_FLC_OBLIQUE_POOL_FIT_SUPERVISED: Any = None
+_FLC_OBLIQUE_POOL_FIT_RANK_GAUSS: Any = None
+_FLC_OBLIQUE_POOL_FIT_FREE: Any = None
+_FLC_OBLIQUE_POOL_FIT_RANK_GAUSS_FREE: Any = None
+_FLC_COMPUTE_MISSING_SUMMARY: Any = None
 if environ.get("FALCATA_BUILD_DOC", "False") != "True":
     _FLC_OBLIQUE_TRANSFORM = ctypes.CFUNCTYPE(
         ctypes.c_int,
@@ -114,6 +122,265 @@ if environ.get("FALCATA_BUILD_DOC", "False") != "True":
         ctypes.c_void_p,
         ctypes.c_int,
     )(("FLC_ObliqueTransform", _LIB))
+    _FLC_OBLIQUE_TRANSFORM_RANK_GAUSS = ctypes.CFUNCTYPE(
+        ctypes.c_int,
+        ctypes.c_void_p,
+        ctypes.c_int,
+        ctypes.c_int64,
+        ctypes.c_int32,
+        ctypes.c_int64,
+        ctypes.c_int64,
+        ctypes.c_int32,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_void_p,
+        ctypes.c_int,
+    )(("FLC_ObliqueTransformRankGauss", _LIB))
+    _FLC_OBLIQUE_TRANSFORM_CUDA = ctypes.CFUNCTYPE(
+        ctypes.c_int,
+        ctypes.c_void_p,
+        ctypes.c_int,
+        ctypes.c_int64,
+        ctypes.c_int32,
+        ctypes.c_int64,
+        ctypes.c_int64,
+        ctypes.c_int32,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_void_p,
+        ctypes.c_int,
+        ctypes.c_void_p,
+    )(("FLC_ObliqueTransformCUDA", _LIB))
+    _FLC_OBLIQUE_TRANSFORM_CUDA_RANK_GAUSS = ctypes.CFUNCTYPE(
+        ctypes.c_int,
+        ctypes.c_void_p,
+        ctypes.c_int,
+        ctypes.c_int64,
+        ctypes.c_int32,
+        ctypes.c_int64,
+        ctypes.c_int64,
+        ctypes.c_int32,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_void_p,
+        ctypes.c_int,
+        ctypes.c_void_p,
+    )(("FLC_ObliqueTransformCUDARankGauss", _LIB))
+    _FLC_OBLIQUE_POOL_FIT = ctypes.CFUNCTYPE(
+        ctypes.c_int,
+        ctypes.c_void_p,
+        ctypes.c_int,
+        ctypes.c_int64,
+        ctypes.c_int32,
+        ctypes.c_int64,
+        ctypes.c_int64,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_void_p,
+        ctypes.c_int32,
+        ctypes.c_double,
+        ctypes.c_uint64,
+        ctypes.c_int64,
+        ctypes.c_int,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.POINTER(ctypes.POINTER(ctypes.c_int32)),
+        ctypes.POINTER(ctypes.POINTER(ctypes.c_double)),
+        ctypes.POINTER(ctypes.c_int64),
+    )(("FLC_ObliquePoolFit", _LIB))
+    _FLC_OBLIQUE_POOL_FIT_SUPERVISED = ctypes.CFUNCTYPE(
+        ctypes.c_int,
+        ctypes.c_void_p,
+        ctypes.c_int,
+        ctypes.c_int64,
+        ctypes.c_int32,
+        ctypes.c_int64,
+        ctypes.c_int64,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_int32,
+        ctypes.c_double,
+        ctypes.c_double,
+        ctypes.c_double,
+        ctypes.c_uint64,
+        ctypes.c_int64,
+        ctypes.c_int,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.POINTER(ctypes.POINTER(ctypes.c_int32)),
+        ctypes.POINTER(ctypes.POINTER(ctypes.c_double)),
+        ctypes.POINTER(ctypes.c_int64),
+    )(("FLC_ObliquePoolFitSupervised", _LIB))
+    _FLC_OBLIQUE_POOL_FIT_RANK_GAUSS = ctypes.CFUNCTYPE(
+        ctypes.c_int,
+        ctypes.c_void_p,
+        ctypes.c_int,
+        ctypes.c_int64,
+        ctypes.c_int32,
+        ctypes.c_int64,
+        ctypes.c_int64,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_int32,
+        ctypes.c_double,
+        ctypes.c_double,
+        ctypes.c_double,
+        ctypes.c_int,
+        ctypes.c_uint64,
+        ctypes.c_uint64,
+        ctypes.c_int64,
+        ctypes.c_int,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.POINTER(ctypes.POINTER(ctypes.c_int32)),
+        ctypes.POINTER(ctypes.POINTER(ctypes.c_double)),
+        ctypes.POINTER(ctypes.c_int64),
+        ctypes.c_void_p,
+        ctypes.POINTER(ctypes.POINTER(ctypes.c_double)),
+        ctypes.POINTER(ctypes.POINTER(ctypes.c_double)),
+        ctypes.POINTER(ctypes.c_int64),
+    )(("FLC_ObliquePoolFitRankGauss", _LIB))
+    _FLC_OBLIQUE_POOL_FIT_FREE = ctypes.CFUNCTYPE(
+        ctypes.c_int,
+        ctypes.POINTER(ctypes.c_int32),
+        ctypes.POINTER(ctypes.c_double),
+    )(("FLC_ObliquePoolFitFree", _LIB))
+    _FLC_OBLIQUE_POOL_FIT_RANK_GAUSS_FREE = ctypes.CFUNCTYPE(
+        ctypes.c_int,
+        ctypes.POINTER(ctypes.c_double),
+        ctypes.POINTER(ctypes.c_double),
+    )(("FLC_ObliquePoolFitRankGaussFree", _LIB))
+    _FLC_COMPUTE_MISSING_SUMMARY = ctypes.CFUNCTYPE(
+        ctypes.c_int,
+        ctypes.c_void_p,
+        ctypes.c_int,
+        ctypes.c_int64,
+        ctypes.c_int32,
+        ctypes.c_int64,
+        ctypes.c_int64,
+        ctypes.c_int32,
+        ctypes.c_int,
+        ctypes.c_void_p,
+        ctypes.c_int,
+    )(("FLC_ComputeMissingSummary", _LIB))
+
+
+def compute_missing_summary(X: np.ndarray, na_blocks: int = 4, dtype: Any = np.float32) -> np.ndarray:
+    """Compute native per-row missingness counts ``[total_na, blk_0_na, ..., blk_{B-1}_na]``."""
+    arr = np.asarray(X)
+    if arr.ndim != 2:
+        raise ValueError(f"Expected 2-D array, got shape {arr.shape}")
+    blocks = int(na_blocks)
+    if blocks < 1 or blocks > 32:
+        raise ValueError(f"na_blocks must be in [1, 32], got {blocks}")
+    nrow, ncol = int(arr.shape[0]), int(arr.shape[1])
+    out_dt = np.dtype(dtype)
+    if out_dt not in (np.float32, np.float64):
+        out_dt = np.dtype(np.float32)
+    out = np.empty((nrow, 1 + blocks), dtype=out_dt)
+    if nrow == 0:
+        return out
+    if _FLC_COMPUTE_MISSING_SUMMARY is None:
+        raise RuntimeError("FLC_ComputeMissingSummary native symbol is unavailable")
+    kept_ref, in_dtype_code, row_stride, col_stride = _prepare_host_input_for_c(arr, allow_float32_fallback=True)
+    out_dtype_code = _NUMPY_TO_C_API_DTYPE[out_dt]
+    ret = _FLC_COMPUTE_MISSING_SUMMARY(
+        ctypes.c_void_p(int(kept_ref.ctypes.data)),
+        in_dtype_code,
+        nrow,
+        ncol,
+        row_stride,
+        col_stride,
+        blocks,
+        out_dtype_code,
+        ctypes.c_void_p(int(out.ctypes.data)),
+        0,
+    )
+    del kept_ref
+    if ret != 0:
+        raise FalcataError(_decode_native_text(_LIB.FLC_GetLastError()))
+    return out
+
+
+def _normalize_rank_gauss_mode(value: Any) -> Union[str, bool]:
+    """Validate and normalize a ``rank_gauss`` option to ``False``, ``True``, or ``'auto'``."""
+    if isinstance(value, (bool, np.bool_)):
+        return bool(value)
+    if isinstance(value, str) and value == "auto":
+        return "auto"
+    raise ValueError(f"rank_gauss must be False, True, or 'auto', got {value!r}")
+
+
+def _validate_rank_gauss_arrays(
+    num_features: int,
+    rg_offsets: Any,
+    rg_knots_x: Any,
+    rg_knots_z: Any,
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Strictly validate RankGauss CSR arrays before crossing any native ctypes boundary.
+
+    Returns contiguous ``(rg_offsets_i64, rg_knots_x_f32, rg_knots_z_f32)``.
+    """
+    if rg_offsets is None or rg_knots_x is None or rg_knots_z is None:
+        raise ValueError("incomplete RankGauss metadata: rg_offsets_, rg_knots_x_, and rg_knots_z_ must all be set")
+    off = np.ascontiguousarray(rg_offsets, dtype=np.int64)
+    if off.ndim != 1 or off.shape[0] != num_features + 1:
+        raise ValueError(f"rg_offsets_ must be 1-D of length {num_features + 1}, got shape {off.shape}")
+    if int(off[0]) != 0:
+        raise ValueError(f"rg_offsets_[0] must be 0, got {int(off[0])}")
+    counts = np.diff(off)
+    if np.any(counts < 0):
+        raise ValueError("rg_offsets_ must be non-decreasing")
+    bad_cnt = (counts != 0) & ((counts < 2) | (counts > 64))
+    if np.any(bad_cnt):
+        raise ValueError("per-column RankGauss knot count must be 0 or in [2, 64]")
+    total = int(off[-1])
+    kx_f64 = np.asarray(rg_knots_x, dtype=np.float64)
+    kz_f64 = np.asarray(rg_knots_z, dtype=np.float64)
+    if kx_f64.ndim != 1 or kz_f64.ndim != 1 or kx_f64.shape[0] != total or kz_f64.shape[0] != total:
+        raise ValueError(f"rg_knots_x_ {kx_f64.shape} and rg_knots_z_ {kz_f64.shape} must be 1-D of length {total}")
+    kx_f32 = np.ascontiguousarray(kx_f64, dtype=np.float32)
+    kz_f32 = np.ascontiguousarray(kz_f64, dtype=np.float32)
+    if not np.all(np.isfinite(kx_f64)) or not np.all(np.isfinite(kz_f64)):
+        raise ValueError("RankGauss knots must be finite")
+    if not np.all(np.isfinite(kx_f32)) or not np.all(np.isfinite(kz_f32)):
+        raise ValueError("RankGauss knots must be finite in float32")
+    for c in range(num_features):
+        lo, hi = int(off[c]), int(off[c + 1])
+        if hi > lo:
+            if np.any(kx_f32[lo + 1 : hi] <= kx_f32[lo : hi - 1]):
+                raise ValueError(f"rg_knots_x_ must be strictly ascending in float32 for column {c}")
+            if np.any(kz_f32[lo + 1 : hi] < kz_f32[lo : hi - 1]):
+                raise ValueError(f"rg_knots_z_ must be non-decreasing in float32 for column {c}")
+    return off, kx_f32, kz_f32
 
 
 def _pack_projection_metadata(
@@ -175,11 +442,223 @@ def _build_packed_projection_views(
     return offsets, packed_indices, packed_weights, idx_views, w_views, cache_key
 
 
-def _xp(mat: Any) -> Any:
-    """Return numpy or cupy, matching where the matrix lives."""
-    if _cupy is not None and type(mat).__module__.startswith("cupy"):
-        return _cupy
-    return np
+def _is_cuda_array(mat: Any) -> bool:
+    """Return whether mat exposes a CUDA device buffer via ``__cuda_array_interface__``."""
+    if _is_torch_tensor(mat):
+        return bool(mat.is_cuda)
+    return hasattr(mat, "__cuda_array_interface__")
+
+
+def _is_cupy_array(mat: Any) -> bool:
+    return _cupy is not None and type(mat).__module__.startswith("cupy")
+
+
+def _is_torch_tensor(mat: Any) -> bool:
+    return type(mat).__module__.startswith("torch")
+
+
+def _cuda_stream_and_device(mat: Any) -> Tuple[int, int]:
+    """Return (device_id, cuda_stream_ptr) for a CUDA device array."""
+    if _is_cupy_array(mat):
+        device_id = int(mat.device.id)
+        with mat.device:
+            stream_ptr = int(_cupy.cuda.get_current_stream().ptr)
+        return device_id, stream_ptr
+    if _is_torch_tensor(mat):
+        import torch  # noqa: PLC0415
+
+        device_id = int(mat.device.index) if mat.device.index is not None else int(torch.cuda.current_device())
+        stream_ptr = int(torch.cuda.current_stream(device_id).cuda_stream)
+        return device_id, stream_ptr
+    cai = mat.__cuda_array_interface__
+    stream = cai.get("stream")
+    if stream in (None, 1):
+        stream_ptr = 0
+    elif stream == 2:
+        stream_ptr = 2  # cudaStreamPerThread
+    else:
+        stream_ptr = int(stream)
+    return -1, stream_ptr
+
+
+def _prepare_cuda_input(mat: Any) -> Tuple[Any, int, int, int, int, int, int, int, int]:
+    """Normalize a 2-D CUDA device array for native FLC_Oblique*CUDA calls.
+
+    Returns ``(kept_ref, ptr, dtype_code, nrow, ncol, row_stride, col_stride, device_id, stream_ptr)``.
+    """
+    if _is_torch_tensor(mat) and getattr(mat, "requires_grad", False):
+        raise ValueError("ObliquePool does not support PyTorch tensors with requires_grad=True; call .detach() first")
+    cai = mat.__cuda_array_interface__
+    shape = cai["shape"]
+    if len(shape) != 2:
+        raise ValueError(f"Expected 2-D CUDA array, got shape {shape}")
+    dt = np.dtype(cai["typestr"])
+    mat_in = mat
+    if dt == np.bool_:
+        if _is_cupy_array(mat_in):
+            with mat_in.device:
+                mat_in = mat_in.astype(_cupy.uint8)
+        elif _is_torch_tensor(mat_in):
+            import torch  # noqa: PLC0415
+
+            mat_in = mat_in.to(torch.uint8)
+        else:
+            raise ValueError("Unsupported boolean CUDA array without CuPy or PyTorch cast support")
+        cai = mat_in.__cuda_array_interface__
+        dt = np.dtype(cai["typestr"])
+    elif dt == np.uint32:
+        if _is_cupy_array(mat_in):
+            with mat_in.device:
+                mat_in = mat_in.astype(_cupy.int64)
+        else:
+            raise ValueError("Unsupported uint32 CUDA array")
+        cai = mat_in.__cuda_array_interface__
+        dt = np.dtype(cai["typestr"])
+    elif dt == np.uint64:
+        if _is_cupy_array(mat_in):
+            with mat_in.device:
+                mat_in = mat_in.astype(_cupy.float64)
+        else:
+            raise ValueError("Unsupported uint64 CUDA array")
+        cai = mat_in.__cuda_array_interface__
+        dt = np.dtype(cai["typestr"])
+
+    dtype_code = _NUMPY_TO_C_API_DTYPE.get(dt)
+    if dtype_code is None:
+        native_dt = dt.newbyteorder("=")
+        dtype_code = _NUMPY_TO_C_API_DTYPE.get(native_dt)
+        if dtype_code is None:
+            raise ValueError(f"Unsupported CUDA array dtype: {dt}")
+        if not _is_cupy_array(mat_in):
+            raise ValueError(f"Byte-swapped CUDA array dtype {dt} is only supported for CuPy arrays")
+        with mat_in.device:
+            mat_in = _cupy.ascontiguousarray(mat_in, dtype=native_dt)
+        cai = mat_in.__cuda_array_interface__
+        dt = np.dtype(cai["typestr"])
+
+    nrow, ncol = int(cai["shape"][0]), int(cai["shape"][1])
+    itemsize = int(dt.itemsize)
+    strides = cai.get("strides")
+    if strides is None:
+        row_stride, col_stride = ncol, 1
+    else:
+        if strides[0] % itemsize != 0 or strides[1] % itemsize != 0:
+            if _is_cupy_array(mat_in):
+                with mat_in.device:
+                    mat_in = _cupy.ascontiguousarray(mat_in)
+            elif _is_torch_tensor(mat_in):
+                mat_in = mat_in.contiguous()
+            else:
+                raise ValueError("CUDA array strides must be multiples of itemsize")
+            cai = mat_in.__cuda_array_interface__
+            row_stride, col_stride = ncol, 1
+        else:
+            row_stride = int(strides[0]) // itemsize
+            col_stride = int(strides[1]) // itemsize
+
+    ptr = int(cai["data"][0])
+    device_id, stream_ptr = _cuda_stream_and_device(mat_in)
+    return mat_in, ptr, dtype_code, nrow, ncol, row_stride, col_stride, device_id, stream_ptr
+
+
+def _allocate_cuda_output(template: Any, shape: Tuple[int, int], out_dtype: np.dtype) -> Tuple[Any, int]:
+    """Allocate a C-contiguous CUDA output array matching ``template``'s array library and device."""
+    if _is_cupy_array(template):
+        with template.device:
+            out = _cupy.empty(shape, dtype=out_dtype)
+        return out, int(out.__cuda_array_interface__["data"][0])
+    if _is_torch_tensor(template):
+        import torch  # noqa: PLC0415
+
+        t_dtype = torch.float64 if out_dtype == np.dtype(np.float64) else torch.float32
+        out = torch.empty(shape, dtype=t_dtype, device=template.device)
+        return out, int(out.data_ptr())
+    raise TypeError(
+        f"Cannot allocate CUDA output for {type(template).__name__}; pass a CuPy array or PyTorch CUDA tensor"
+    )
+
+
+def _cast_cuda_output(arr: Any, requested_dtype: Any) -> Any:
+    """Cast a CUDA output array to a caller-requested non-float32/float64 dtype (e.g. float16)."""
+    if _is_cupy_array(arr):
+        with arr.device:
+            return arr.astype(requested_dtype)
+    if _is_torch_tensor(arr):
+        import torch  # noqa: PLC0415
+
+        if isinstance(requested_dtype, torch.dtype):
+            return arr.to(requested_dtype)
+        np_dt = np.dtype(requested_dtype)
+        torch_map = {
+            np.dtype(np.float16): torch.float16,
+            np.dtype(np.float32): torch.float32,
+            np.dtype(np.float64): torch.float64,
+            np.dtype(np.int8): torch.int8,
+            np.dtype(np.int16): torch.int16,
+            np.dtype(np.int32): torch.int32,
+            np.dtype(np.int64): torch.int64,
+            np.dtype(np.uint8): torch.uint8,
+            np.dtype(np.bool_): torch.bool,
+        }
+        if np_dt in torch_map:
+            return arr.to(torch_map[np_dt])
+        raise ValueError(f"Unsupported output dtype for PyTorch CUDA oblique transform: {requested_dtype}")
+    raise ValueError(f"Unsupported output dtype for CUDA oblique transform: {requested_dtype}")
+
+
+def _resolve_out_dtype_for_cuda(mat: Any, dtype: Any) -> Tuple[np.dtype, Any]:
+    """Return ``(native_out_dtype, final_cast_dtype_or_None)`` for CUDA oblique transforms."""
+    if dtype is None:
+        in_dt = np.dtype(mat.__cuda_array_interface__["typestr"])
+        return (in_dt if in_dt in (np.dtype(np.float32), np.dtype(np.float64)) else np.dtype(np.float32)), None
+    if _is_torch_tensor(mat):
+        import torch  # noqa: PLC0415
+
+        if dtype is torch.float64:
+            return np.dtype(np.float64), None
+        if dtype is torch.float32:
+            return np.dtype(np.float32), None
+        if isinstance(dtype, torch.dtype):
+            return np.dtype(np.float32), dtype
+    req_np = np.dtype(dtype)
+    if req_np in (np.dtype(np.float32), np.dtype(np.float64)):
+        return req_np, None
+    return np.dtype(np.float32), dtype
+
+
+def _prepare_host_input_for_c(
+    matrix: np.ndarray, *, allow_float32_fallback: bool = False
+) -> Tuple[np.ndarray, int, int, int]:
+    """Normalize a 2-D host NumPy array for native FLC_Oblique* C API calls.
+
+    Returns ``(mat_in, in_dtype_code, row_stride, col_stride)``.
+    """
+    mat_in = matrix
+    if mat_in.dtype == np.bool_:
+        mat_in = np.asarray(mat_in, dtype=np.uint8)
+    elif mat_in.dtype == np.uint32:
+        mat_in = np.ascontiguousarray(mat_in, dtype=np.int64)
+    elif mat_in.dtype == np.uint64:
+        mat_in = np.ascontiguousarray(mat_in, dtype=np.float64)
+    in_dtype_code = _NUMPY_TO_C_API_DTYPE.get(mat_in.dtype)
+    if in_dtype_code is None:
+        native_dt = mat_in.dtype.newbyteorder("=")
+        if native_dt in _NUMPY_TO_C_API_DTYPE:
+            mat_in = np.ascontiguousarray(mat_in, dtype=native_dt)
+            in_dtype_code = _NUMPY_TO_C_API_DTYPE[native_dt]
+        elif allow_float32_fallback:
+            mat_in = np.ascontiguousarray(np.asarray(mat_in, dtype=np.float32))
+            in_dtype_code = _C_API_DTYPE_FLOAT32
+        else:
+            raise ValueError(f"Unsupported input dtype for oblique operation: {mat_in.dtype}")
+    itemsize = mat_in.itemsize
+    if not mat_in.flags["ALIGNED"]:
+        mat_in = np.array(mat_in, copy=True, order="C")
+    elif mat_in.strides[0] % itemsize != 0 or mat_in.strides[1] % itemsize != 0:
+        mat_in = np.ascontiguousarray(mat_in)
+    row_stride = mat_in.strides[0] // itemsize
+    col_stride = mat_in.strides[1] // itemsize
+    return mat_in, in_dtype_code, row_stride, col_stride
 
 
 def _is_pandas_dataframe(mat: Any) -> bool:
@@ -228,77 +707,6 @@ def _validate_dataframe_columns(frame: Any, num_projections: int) -> tuple[List[
     return feature_names, [_column_schema_key(column) for column in frame.columns]
 
 
-@lru_cache(maxsize=1)
-def _cupy_projection_kernel(xp: Any) -> Any:
-    return xp.ElementwiseKernel(
-        "raw T data, raw int32 indices, raw int64 offsets, raw float32 weights, "
-        "raw float32 center, raw float32 scale, int64 projections",
-        "float32 projected",
-        """
-        const long long row = i / projections;
-        const long long projection = i % projections;
-        float total = 0.0f;
-        for (long long term = offsets[projection]; term < offsets[projection + 1]; ++term) {
-            const int feature = indices[term];
-            const long long position[2] = {row, static_cast<long long>(feature)};
-            float value = static_cast<float>(data[position]);
-            if (isnan(value)) value = center[feature];
-            const float normalized = (value - center[feature]) / scale[feature];
-            total += normalized * weights[term];
-        }
-        projected = total;
-        """,
-        "falcata_oblique_projection",
-        reduce_dims=False,
-    )
-
-
-def _fill_cupy_projections(
-    xp: Any,
-    matrix: Any,
-    *,
-    feature_indices: List[np.ndarray],
-    weights: List[np.ndarray],
-    center: Any,
-    scale: Any,
-    output: Any,
-) -> None:
-    if output.size == 0:
-        return
-    if (
-        len(feature_indices) != output.shape[1]
-        or len(weights) != len(feature_indices)
-        or any(np.ndim(indices) != 1 for indices in feature_indices)
-        or any(np.ndim(weight) != 1 for weight in weights)
-        or any(len(indices) != len(weight) for indices, weight in zip(feature_indices, weights, strict=True))
-        or center.shape != (matrix.shape[1],)
-        or scale.shape != (matrix.shape[1],)
-    ):
-        raise ValueError("projection metadata have inconsistent shapes")
-    # Ragged metadata avoids padding and keeps uploads constant in the number
-    # of projections. No device arrays are retained in the serialized pool.
-    offsets = np.zeros(len(feature_indices) + 1, dtype=np.int64)
-    np.cumsum([len(indices) for indices in feature_indices], out=offsets[1:])
-    indices = np.concatenate(feature_indices)
-    if indices.dtype.kind not in "iu" or np.any(indices < 0) or np.any(indices >= matrix.shape[1]):
-        raise ValueError("projection metadata contain invalid feature indices")
-    if np.any(indices > np.iinfo(np.int32).max):
-        raise ValueError("projection metadata exceed the int32 feature index limit")
-    indices = indices.astype(np.int32, copy=False)
-    packed_weights = np.concatenate(weights).astype(np.float32)
-    matrix = xp.asarray(matrix)
-    _cupy_projection_kernel(xp)(
-        matrix,
-        xp.asarray(indices),
-        xp.asarray(offsets),
-        xp.asarray(packed_weights),
-        center,
-        scale,
-        output.shape[1],
-        output.ravel(),
-    )
-
-
 class ObliquePool:
     """A fixed pool of sparse random linear projections over numerical columns.
 
@@ -306,37 +714,74 @@ class ObliquePool:
     ----------
     num_projections : int
         K, the number of z-columns appended.
-    density : float
-        Average number of features per projection (>= 2 enforced per draw).
+    density : float or sequence of float
+        Average number of features per projection (>= 2 enforced per draw). Passing a
+        sequence (e.g. ``(2.0, 3.0, 5.0)``) builds a multi-scale pool by partitioning
+        ``num_projections`` evenly across the specified sparsity scales.
     seed : int
         Generator seed; the pool is fully determined by (shape, params, seed).
     sample_rows : int
-        Row sample used to estimate per-feature median/IQR for scaling.
+        Row sample used to estimate per-feature median/IQR and optional RankGauss knots.
+    rank_gauss : bool or str, default=False
+        Monotone piecewise-linear RankGauss quantile-normal normalization (up to 64 knots per
+        column, mapped into ``[-3, +3]`` with test-time outliers clamped at each column's
+        learned endpoint z-values and ``NaN`` mapped to ``0``): ``False`` (standard robust
+        median/IQR), ``"auto"`` (activate on skewed, heavy-tailed, or zero-inflated spiky
+        continuous columns), or ``True`` (activate on all continuous columns). Columns require
+        at least 32 finite sampled values, at least 8 distinct float32 values, and at least 4
+        distinct merged knots to activate RankGauss; others fall back to median/IQR.
     """
 
+    RANK_GAUSS_FORMAT_VERSION = 3
     FORMAT_VERSION = 2
     LEGACY_FORMAT_VERSION = 1
 
     def __init__(
         self,
         num_projections: int = 256,
-        density: float = 3.0,
+        density: Union[float, Sequence[float]] = 3.0,
         seed: int = 0,
         sample_rows: int = 100_000,
+        rank_gauss: Union[str, bool] = False,
     ) -> None:
         if num_projections <= 0:
             raise ValueError("num_projections must be positive")
-        if density < 1:
-            raise ValueError("density must be >= 1")
+        rank_gauss_norm = _normalize_rank_gauss_mode(rank_gauss)
+        if isinstance(density, (int, float)) and not isinstance(density, bool):
+            d_val = float(density)
+            if not np.isfinite(d_val) or d_val < 1.0:
+                raise ValueError("density must be finite and >= 1")
+            self.density: Union[float, Tuple[float, ...]] = d_val
+            self._densities: Tuple[float, ...] = (d_val,)
+        elif isinstance(density, Sequence) and not isinstance(density, (str, bytes)):
+            if len(density) == 0:
+                raise ValueError("density sequence must be non-empty")
+            d_list: List[float] = []
+            for d_item in density:
+                if isinstance(d_item, bool) or not isinstance(d_item, (int, float)):
+                    raise ValueError(f"density entries must be numeric, got {d_item!r}")
+                d_f = float(d_item)
+                if not np.isfinite(d_f) or d_f < 1.0:
+                    raise ValueError("density entries must be finite and >= 1")
+                d_list.append(d_f)
+            self.density = d_list[0] if len(d_list) == 1 else tuple(d_list)
+            self._densities = tuple(d_list)
+        else:
+            raise ValueError("density must be a number >= 1 or a non-empty sequence of numbers >= 1")
+        if sample_rows <= 0:
+            raise ValueError("sample_rows must be positive")
         self.num_projections = int(num_projections)
-        self.density = float(density)
         self.seed = int(seed)
         self.sample_rows = int(sample_rows)
+        self.rank_gauss: Union[str, bool] = rank_gauss_norm
         # set by fit(): parallel lists, one entry per projection
         self.feature_idx_: Optional[List[np.ndarray]] = None
         self.weights_: Optional[List[np.ndarray]] = None
         self.center_: Optional[np.ndarray] = None  # per-feature median
         self.scale_: Optional[np.ndarray] = None  # per-feature robust scale
+        self.rg_offsets_: Optional[np.ndarray] = None  # [num_features + 1] int64 when RankGauss active
+        self.rg_knots_x_: Optional[np.ndarray] = None  # [total_rg_knots] float64
+        self.rg_knots_z_: Optional[np.ndarray] = None  # [total_rg_knots] float64
         self.num_features_: Optional[int] = None
         self.feature_names_: Optional[List[str]] = None
         self.feature_schema_: Optional[List[Any]] = None
@@ -346,11 +791,27 @@ class ObliquePool:
         self._packed_weights_: Optional[np.ndarray] = None
         self._packed_cache_key_: Optional[_PackedCacheKey] = None
 
+    @property
+    def has_rank_gauss_(self) -> bool:
+        """Whether this fitted pool carries RankGauss piecewise-linear knot tables."""
+        return (self.rg_offsets_ is not None or self.rg_knots_x_ is not None or self.rg_knots_z_ is not None) and not (
+            self.rg_offsets_ is not None
+            and self.rg_knots_x_ is not None
+            and self.rg_knots_z_ is not None
+            and len(self.rg_knots_x_) == 0
+            and int(np.asarray(self.rg_offsets_).ravel()[-1]) == 0
+        )
+
     def __getstate__(self) -> dict[str, Any]:
         return {k: v for k, v in self.__dict__.items() if not k.startswith("_packed_")}
 
     def __setstate__(self, state: dict[str, Any]) -> None:
         self.__dict__.update(state)
+        self.__dict__.setdefault("rank_gauss", False)
+        self.__dict__.setdefault("rg_offsets_", None)
+        self.__dict__.setdefault("rg_knots_x_", None)
+        self.__dict__.setdefault("rg_knots_z_", None)
+        self.rank_gauss = _normalize_rank_gauss_mode(self.rank_gauss)
         self._packed_offsets_ = None
         self._packed_indices_ = None
         self._packed_weights_ = None
@@ -373,60 +834,236 @@ class ObliquePool:
 
     # ---- fitting ----
 
-    def fit(self, X: Any) -> "ObliquePool":
+    def fit(
+        self,
+        X: Any,
+        y: Optional[Any] = None,
+        *,
+        supervised_fraction: float = 0.0,
+        ridge_lambda: float = 10.0,
+    ) -> "ObliquePool":
         """Draw the pool for a raw numerical feature matrix (rows x features).
 
+        Uses the native C++ (and CUDA sample-gather for device arrays) ``FLC_ObliquePoolFit`` /
+        ``FLC_ObliquePoolFitSupervised`` engine so host and CUDA matrices with identical values
+        produce bit-identical pools. When ``y`` is provided with ``supervised_fraction > 0``,
+        that fraction of projections uses regularized Ridge hyperplanes on sparse feature subsets.
         Pandas column names are retained as the fitted feature schema.
         """
         is_dataframe = _is_pandas_dataframe(X)
         matrix = _dataframe_to_numpy(X) if is_dataframe else X
-        xp = _xp(matrix)
-        n, p = matrix.shape
+        is_cuda = _is_cuda_array(matrix)
+        if not is_cuda and not isinstance(matrix, np.ndarray):
+            matrix = np.asarray(matrix)
+        if len(matrix.shape) != 2:
+            raise ValueError(f"Expected 2-D feature matrix, got shape {matrix.shape}")
+        n, p = int(matrix.shape[0]), int(matrix.shape[1])
         if p < 2:
             raise ValueError("need at least 2 features to form projections")
+
+        y_arr: Optional[np.ndarray] = None
+        use_sup = y is not None and float(supervised_fraction) > 0.0
+        if use_sup:
+            y_arr = np.ascontiguousarray(y, dtype=np.float64).ravel()
+            if y_arr.shape[0] != n:
+                raise ValueError(f"y length ({y_arr.shape[0]}) must match X rows ({n})")
+            if _FLC_OBLIQUE_POOL_FIT_SUPERVISED is None:
+                raise RuntimeError("FLC_ObliquePoolFitSupervised native symbol is unavailable")
 
         feature_names = None
         feature_schema = None
         if is_dataframe:
             feature_names, feature_schema = _validate_dataframe_columns(X, self.num_projections)
 
-        rng = np.random.default_rng(self.seed)
-        sample = matrix
-        if n > self.sample_rows:
-            take = np.sort(rng.choice(n, size=self.sample_rows, replace=False))
-            sample = matrix[xp.asarray(take)] if xp is not np else matrix[take]
-        sample = xp.asarray(sample, dtype=xp.float32)
-        # The statistics are computed on the host: CuPy has no nanpercentile, the sample is at most sample_rows
-        # rows, and the pool definition is host data regardless of device. It also makes a CuPy fit draw exactly
-        # the pool a NumPy fit of the same values draws.
-        if xp is not np:
-            sample = sample.get()
-        med = np.nanmedian(sample, axis=0)
-        med = np.nan_to_num(med, nan=0.0)  # all-NaN column: center 0
-        q75 = np.nanpercentile(sample, 75, axis=0)
-        q25 = np.nanpercentile(sample, 25, axis=0)
-        iqr = np.nan_to_num(q75 - q25, nan=0.0)
-        scale = np.where(iqr > 0, iqr, 1.0)
-        center = np.asarray(med, dtype=np.float64)
-        scale = np.asarray(scale, dtype=np.float64)
+        if _FLC_OBLIQUE_POOL_FIT is None or _FLC_OBLIQUE_POOL_FIT_FREE is None:
+            raise RuntimeError("FLC_ObliquePoolFit native symbol is unavailable")
 
-        feature_idx = []
-        weights = []
-        for _ in range(self.num_projections):
-            # geometric around `density`, floored at 2 (1-feature projections
-            # are just rescaled originals and waste a slot)
-            k = max(2, int(rng.geometric(1.0 / self.density)))
-            k = min(k, p)
-            idx = rng.choice(p, size=k, replace=False)
-            w = rng.uniform(-1.0, 1.0, size=k)
-            feature_idx.append(np.sort(idx).astype(np.int32))
-            # keep weights aligned with the sorted index order
-            order = np.argsort(idx)
-            weights.append(w[order].astype(np.float64))
+        if is_cuda:
+            (
+                kept_ref,
+                data_ptr,
+                in_dtype_code,
+                n,
+                p,
+                row_stride,
+                col_stride,
+                device_id,
+                stream_ptr,
+            ) = _prepare_cuda_input(matrix)
+            is_device_data = 1
+        else:
+            kept_ref, in_dtype_code, row_stride, col_stride = _prepare_host_input_for_c(
+                matrix, allow_float32_fallback=True
+            )
+            data_ptr = int(kept_ref.ctypes.data)
+            is_device_data = 0
+            device_id = -1
+            stream_ptr = 0
 
-        packed_offsets, packed_indices, packed_weights, idx_views, w_views, cache_key = _build_packed_projection_views(
-            feature_idx, weights, self.num_projections, int(p)
+        center = np.empty(p, dtype=np.float64)
+        scale = np.empty(p, dtype=np.float64)
+        rg_mode = 2 if self.rank_gauss is True else (1 if self.rank_gauss == "auto" else 0)
+        rg_offsets_fit: Optional[np.ndarray] = None
+        rg_knots_x_fit: Optional[np.ndarray] = None
+        rg_knots_z_fit: Optional[np.ndarray] = None
+
+        densities = getattr(
+            self,
+            "_densities",
+            (float(self.density),) if isinstance(self.density, (int, float)) else tuple(self.density),
         )
+        n_scales = len(densities)
+        base_k = self.num_projections // n_scales
+        rem_k = self.num_projections % n_scales
+        scale_chunks = [(densities[s], base_k + (1 if s < rem_k else 0), s) for s in range(n_scales)]
+        scale_chunks = [c for c in scale_chunks if c[1] > 0]
+
+        offset_parts: List[np.ndarray] = [np.zeros(1, dtype=np.int64)]
+        idx_parts: List[np.ndarray] = []
+        w_parts: List[np.ndarray] = []
+        running_terms = 0
+
+        try:
+            for chunk_density, chunk_k, scale_idx in scale_chunks:
+                chunk_offsets = np.empty(chunk_k + 1, dtype=np.int64)
+                out_cols_ptr = ctypes.POINTER(ctypes.c_int32)()
+                out_weights_ptr = ctypes.POINTER(ctypes.c_double)()
+                out_total_terms = ctypes.c_int64(0)
+                chunk_center = center if scale_idx == 0 else np.empty(p, dtype=np.float64)
+                chunk_scale = scale if scale_idx == 0 else np.empty(p, dtype=np.float64)
+                chunk_seed = (self.seed + scale_idx * 1_000_003) & 0xFFFFFFFFFFFFFFFF
+                chunk_rg_off = np.empty(p + 1, dtype=np.int64) if rg_mode > 0 else None
+                out_rg_x_ptr = ctypes.POINTER(ctypes.c_double)()
+                out_rg_z_ptr = ctypes.POINTER(ctypes.c_double)()
+                out_total_rg = ctypes.c_int64(0)
+                try:
+                    if rg_mode > 0:
+                        if _FLC_OBLIQUE_POOL_FIT_RANK_GAUSS is None or _FLC_OBLIQUE_POOL_FIT_RANK_GAUSS_FREE is None:
+                            raise RuntimeError("FLC_ObliquePoolFitRankGauss native symbol is unavailable")
+                        assert chunk_rg_off is not None
+                        ret = _FLC_OBLIQUE_POOL_FIT_RANK_GAUSS(
+                            ctypes.c_void_p(data_ptr),
+                            in_dtype_code,
+                            n,
+                            p,
+                            row_stride,
+                            col_stride,
+                            is_device_data,
+                            device_id,
+                            ctypes.c_void_p(stream_ptr),
+                            ctypes.c_void_p(int(y_arr.ctypes.data))
+                            if (use_sup and y_arr is not None)
+                            else ctypes.c_void_p(0),
+                            chunk_k,
+                            float(chunk_density),
+                            float(supervised_fraction) if use_sup else 0.0,
+                            float(ridge_lambda),
+                            int(rg_mode),
+                            ctypes.c_uint64(self.seed & 0xFFFFFFFFFFFFFFFF),
+                            ctypes.c_uint64(chunk_seed),
+                            self.sample_rows,
+                            0,
+                            chunk_center.ctypes.data,
+                            chunk_scale.ctypes.data,
+                            chunk_offsets.ctypes.data,
+                            ctypes.byref(out_cols_ptr),
+                            ctypes.byref(out_weights_ptr),
+                            ctypes.byref(out_total_terms),
+                            chunk_rg_off.ctypes.data,
+                            ctypes.byref(out_rg_x_ptr),
+                            ctypes.byref(out_rg_z_ptr),
+                            ctypes.byref(out_total_rg),
+                        )
+                    elif use_sup and y_arr is not None:
+                        assert _FLC_OBLIQUE_POOL_FIT_SUPERVISED is not None
+                        ret = _FLC_OBLIQUE_POOL_FIT_SUPERVISED(
+                            ctypes.c_void_p(data_ptr),
+                            in_dtype_code,
+                            n,
+                            p,
+                            row_stride,
+                            col_stride,
+                            is_device_data,
+                            device_id,
+                            ctypes.c_void_p(stream_ptr),
+                            ctypes.c_void_p(int(y_arr.ctypes.data)),
+                            chunk_k,
+                            float(chunk_density),
+                            float(supervised_fraction),
+                            float(ridge_lambda),
+                            ctypes.c_uint64(chunk_seed),
+                            self.sample_rows,
+                            0,
+                            chunk_center.ctypes.data,
+                            chunk_scale.ctypes.data,
+                            chunk_offsets.ctypes.data,
+                            ctypes.byref(out_cols_ptr),
+                            ctypes.byref(out_weights_ptr),
+                            ctypes.byref(out_total_terms),
+                        )
+                    else:
+                        ret = _FLC_OBLIQUE_POOL_FIT(
+                            ctypes.c_void_p(data_ptr),
+                            in_dtype_code,
+                            n,
+                            p,
+                            row_stride,
+                            col_stride,
+                            is_device_data,
+                            device_id,
+                            ctypes.c_void_p(stream_ptr),
+                            chunk_k,
+                            float(chunk_density),
+                            ctypes.c_uint64(chunk_seed),
+                            self.sample_rows,
+                            0,
+                            chunk_center.ctypes.data,
+                            chunk_scale.ctypes.data,
+                            chunk_offsets.ctypes.data,
+                            ctypes.byref(out_cols_ptr),
+                            ctypes.byref(out_weights_ptr),
+                            ctypes.byref(out_total_terms),
+                        )
+                    if ret != 0:
+                        msg = _decode_native_text(_LIB.FLC_GetLastError())
+                        raise FalcataError(msg)
+                    chunk_terms = int(out_total_terms.value)
+                    if chunk_terms > 0:
+                        idx_parts.append(np.ctypeslib.as_array(out_cols_ptr, shape=(chunk_terms,)).copy())
+                        w_parts.append(np.ctypeslib.as_array(out_weights_ptr, shape=(chunk_terms,)).copy())
+                    if rg_mode > 0 and scale_idx == 0:
+                        tot_rg = int(out_total_rg.value)
+                        if tot_rg > 0:
+                            assert chunk_rg_off is not None
+                            rg_offsets_fit = chunk_rg_off.copy()
+                            rg_knots_x_fit = np.ctypeslib.as_array(out_rg_x_ptr, shape=(tot_rg,)).copy()
+                            rg_knots_z_fit = np.ctypeslib.as_array(out_rg_z_ptr, shape=(tot_rg,)).copy()
+                    offset_parts.append(chunk_offsets[1:] + running_terms)
+                    running_terms += chunk_terms
+                finally:
+                    if out_cols_ptr or out_weights_ptr:
+                        _FLC_OBLIQUE_POOL_FIT_FREE(out_cols_ptr, out_weights_ptr)
+                    if out_rg_x_ptr or out_rg_z_ptr:
+                        assert _FLC_OBLIQUE_POOL_FIT_RANK_GAUSS_FREE is not None
+                        _FLC_OBLIQUE_POOL_FIT_RANK_GAUSS_FREE(out_rg_x_ptr, out_rg_z_ptr)
+        finally:
+            del kept_ref
+
+        packed_offsets = np.concatenate(offset_parts)
+        if idx_parts:
+            packed_indices = np.concatenate(idx_parts)
+            packed_weights = np.concatenate(w_parts)
+        else:
+            packed_indices = np.empty(0, dtype=np.int32)
+            packed_weights = np.empty(0, dtype=np.float64)
+
+        idx_views = [
+            packed_indices[int(packed_offsets[j]) : int(packed_offsets[j + 1])] for j in range(self.num_projections)
+        ]
+        w_views = [
+            packed_weights[int(packed_offsets[j]) : int(packed_offsets[j + 1])] for j in range(self.num_projections)
+        ]
+        cache_key: _PackedCacheKey = (idx_views, w_views, tuple(idx_views), tuple(w_views))
 
         # Commit the fitted state only after every validation and calculation
         # succeeds, so a rejected refit leaves the previous pool usable.
@@ -435,6 +1072,9 @@ class ObliquePool:
         self.feature_schema_ = feature_schema
         self.center_ = center
         self.scale_ = scale
+        self.rg_offsets_ = rg_offsets_fit
+        self.rg_knots_x_ = rg_knots_x_fit
+        self.rg_knots_z_ = rg_knots_z_fit
         self.feature_idx_ = idx_views
         self.weights_ = w_views
         self._packed_offsets_ = packed_offsets
@@ -482,7 +1122,9 @@ class ObliquePool:
         scale_f32 = np.ascontiguousarray(self.scale_, dtype=np.float32)
         return offsets, indices, weights_f32, center_f32, scale_f32
 
-    def _transform_cpu_native(self, matrix: np.ndarray, out_dtype: np.dtype) -> Optional[np.ndarray]:
+    def _transform_cpu_native(
+        self, matrix: np.ndarray, out_dtype: np.dtype, *, copy_orig: int = 1
+    ) -> Optional[np.ndarray]:
         if _FLC_OBLIQUE_TRANSFORM is None or matrix.ndim != 2:
             return None
         if out_dtype == np.dtype(np.float32):
@@ -518,31 +1160,140 @@ class ObliquePool:
 
         n, p = mat_in.shape
         offsets, indices, weights_f32, center_f32, scale_f32 = self._get_cpu_packed_metadata(p)
-        augmented = np.empty((n, p + self.num_projections), dtype=out_dtype)
-        ret = _FLC_OBLIQUE_TRANSFORM(
-            mat_in.ctypes.data,
-            in_dtype_code,
-            n,
-            p,
-            row_stride,
-            col_stride,
-            self.num_projections,
-            offsets.ctypes.data,
-            indices.ctypes.data,
-            weights_f32.ctypes.data,
-            center_f32.ctypes.data,
-            scale_f32.ctypes.data,
-            1,
-            out_dtype_code,
-            augmented.ctypes.data,
-            0,
-        )
+        out_cols = (p if copy_orig else 0) + self.num_projections
+        augmented = np.empty((n, out_cols), dtype=out_dtype)
+        if self.has_rank_gauss_:
+            assert _FLC_OBLIQUE_TRANSFORM_RANK_GAUSS is not None
+            rg_off, rg_x_f32, rg_z_f32 = _validate_rank_gauss_arrays(
+                p, self.rg_offsets_, self.rg_knots_x_, self.rg_knots_z_
+            )
+            ret = _FLC_OBLIQUE_TRANSFORM_RANK_GAUSS(
+                mat_in.ctypes.data,
+                in_dtype_code,
+                n,
+                p,
+                row_stride,
+                col_stride,
+                self.num_projections,
+                offsets.ctypes.data,
+                indices.ctypes.data,
+                weights_f32.ctypes.data,
+                center_f32.ctypes.data,
+                scale_f32.ctypes.data,
+                rg_off.ctypes.data,
+                rg_x_f32.ctypes.data,
+                rg_z_f32.ctypes.data,
+                copy_orig,
+                out_dtype_code,
+                augmented.ctypes.data,
+                0,
+            )
+        else:
+            ret = _FLC_OBLIQUE_TRANSFORM(
+                mat_in.ctypes.data,
+                in_dtype_code,
+                n,
+                p,
+                row_stride,
+                col_stride,
+                self.num_projections,
+                offsets.ctypes.data,
+                indices.ctypes.data,
+                weights_f32.ctypes.data,
+                center_f32.ctypes.data,
+                scale_f32.ctypes.data,
+                copy_orig,
+                out_dtype_code,
+                augmented.ctypes.data,
+                0,
+            )
         if ret != 0:
             msg = _decode_native_text(_LIB.FLC_GetLastError())
             if "projection metadata" in msg:
                 raise ValueError(msg)
             raise FalcataError(msg)
         return augmented
+
+    def _transform_cuda_native(self, matrix: Any, out_dtype: np.dtype, *, copy_orig: int = 1) -> Any:
+        if _FLC_OBLIQUE_TRANSFORM_CUDA is None:
+            raise RuntimeError("FLC_ObliqueTransformCUDA native symbol is unavailable")
+        if out_dtype == np.dtype(np.float32):
+            out_dtype_code = _C_API_DTYPE_FLOAT32
+        elif out_dtype == np.dtype(np.float64):
+            out_dtype_code = _C_API_DTYPE_FLOAT64
+        else:
+            raise ValueError(f"Unsupported output dtype for CUDA oblique transform: {out_dtype}")
+
+        (
+            kept_ref,
+            data_ptr,
+            in_dtype_code,
+            n,
+            p,
+            row_stride,
+            col_stride,
+            device_id,
+            stream_ptr,
+        ) = _prepare_cuda_input(matrix)
+
+        offsets, indices, weights_f32, center_f32, scale_f32 = self._get_cpu_packed_metadata(p)
+        out_cols = (p if copy_orig else 0) + self.num_projections
+        out_arr, out_ptr = _allocate_cuda_output(matrix, (n, out_cols), out_dtype)
+
+        if self.has_rank_gauss_:
+            assert _FLC_OBLIQUE_TRANSFORM_CUDA_RANK_GAUSS is not None
+            rg_off, rg_x_f32, rg_z_f32 = _validate_rank_gauss_arrays(
+                p, self.rg_offsets_, self.rg_knots_x_, self.rg_knots_z_
+            )
+            ret = _FLC_OBLIQUE_TRANSFORM_CUDA_RANK_GAUSS(
+                ctypes.c_void_p(data_ptr),
+                in_dtype_code,
+                n,
+                p,
+                row_stride,
+                col_stride,
+                self.num_projections,
+                offsets.ctypes.data,
+                indices.ctypes.data,
+                weights_f32.ctypes.data,
+                center_f32.ctypes.data,
+                scale_f32.ctypes.data,
+                rg_off.ctypes.data,
+                rg_x_f32.ctypes.data,
+                rg_z_f32.ctypes.data,
+                copy_orig,
+                out_dtype_code,
+                ctypes.c_void_p(out_ptr),
+                device_id,
+                ctypes.c_void_p(stream_ptr),
+            )
+        else:
+            ret = _FLC_OBLIQUE_TRANSFORM_CUDA(
+                ctypes.c_void_p(data_ptr),
+                in_dtype_code,
+                n,
+                p,
+                row_stride,
+                col_stride,
+                self.num_projections,
+                offsets.ctypes.data,
+                indices.ctypes.data,
+                weights_f32.ctypes.data,
+                center_f32.ctypes.data,
+                scale_f32.ctypes.data,
+                copy_orig,
+                out_dtype_code,
+                ctypes.c_void_p(out_ptr),
+                device_id,
+                ctypes.c_void_p(stream_ptr),
+            )
+        del kept_ref
+        if ret != 0:
+            msg = _decode_native_text(_LIB.FLC_GetLastError())
+            if "projection metadata" in msg:
+                raise ValueError(msg)
+            raise FalcataError(msg)
+        return out_arr
 
     # ---- applying ----
 
@@ -575,44 +1326,79 @@ class ObliquePool:
             if feature_schema != self.feature_schema_:
                 raise ValueError("pandas DataFrame columns must match the fitted columns in the same order")
         matrix = _dataframe_to_numpy(X) if is_dataframe else X
-        xp = _xp(matrix)
+        if _is_cuda_array(matrix):
+            native_out_dtype, cast_dtype = _resolve_out_dtype_for_cuda(matrix, dtype)
+            if cast_dtype is None:
+                return self._transform_cuda_native(matrix, native_out_dtype, copy_orig=1)
+            # Explicit non-float32/float64 output dtype (e.g. float16, int64):
+            # compute projections natively on device (copy_orig=0) and cast original columns directly
+            # so wide integer values (e.g. int64 > 2^24) do not lose precision via float32.
+            z_dev = self._transform_cuda_native(matrix, np.dtype(np.float32), copy_orig=0)
+            orig_cast = _cast_cuda_output(matrix, cast_dtype)
+            z_cast = _cast_cuda_output(z_dev, cast_dtype)
+            if _is_cupy_array(matrix):
+                cupy_dev: Any = matrix.device
+                with cupy_dev:
+                    return _cupy.concatenate([orig_cast, z_cast], axis=1)
+            if _is_torch_tensor(matrix):
+                import torch  # noqa: PLC0415
+
+                return torch.cat([orig_cast, z_cast], dim=1)
+            raise TypeError(f"Unsupported CUDA array type for explicit cast concatenation: {type(matrix).__name__}")
+
+        if not isinstance(matrix, np.ndarray):
+            matrix = np.asarray(matrix)
         n = matrix.shape[0]
-        out_dtype = dtype or (matrix.dtype if matrix.dtype in (xp.float32, xp.float64) else xp.float32)
-        augmented: Any = None
-        if xp is np and isinstance(matrix, np.ndarray):
-            augmented = self._transform_cpu_native(matrix, np.dtype(out_dtype))
+        if dtype is not None:
+            out_dtype = np.dtype(dtype)
+        elif matrix.dtype in (np.float32, np.float64):
+            out_dtype = matrix.dtype
+        else:
+            out_dtype = np.dtype(np.float32)
+        augmented: Any = self._transform_cpu_native(matrix, out_dtype)
         if augmented is None:
-            Z = xp.empty((n, self.num_projections), dtype=xp.float32)
-            center = xp.asarray(self.center_, dtype=xp.float32)
-            scale = xp.asarray(self.scale_, dtype=xp.float32)
-            if xp is not np and matrix.dtype.kind != "c":
-                _fill_cupy_projections(
-                    xp,
-                    matrix,
-                    feature_indices=self.feature_idx_,
-                    weights=self.weights_,
-                    center=center,
-                    scale=scale,
-                    output=Z,
+            # Explicit non-float32/float64 output dtype (e.g. float16, int) or exotic input dtype:
+            # compute projections via the native engine in float32 (copy_orig=0) so RankGauss and
+            # median/IQR match CPU/CUDA bit-for-bit, then cast and concatenate with original columns.
+            mat_native = matrix if matrix.dtype.kind in "biuf" else np.ascontiguousarray(matrix, dtype=np.float32)
+            z_native = self._transform_cpu_native(mat_native, np.dtype(np.float32), copy_orig=0)
+            if z_native is None:
+                z_native = self._transform_cpu_native(
+                    np.ascontiguousarray(matrix, dtype=np.float32), np.dtype(np.float32), copy_orig=0
                 )
+            if z_native is not None:
+                augmented = np.concatenate([np.asarray(matrix, dtype=out_dtype), z_native.astype(out_dtype)], axis=1)
             else:
+                if self.has_rank_gauss_:
+                    raise RuntimeError("Native RankGauss transform is unavailable for fallback evaluation")
+                Z = np.empty((n, self.num_projections), dtype=np.float32)
+                center = np.asarray(self.center_, dtype=np.float32)
+                scale = np.asarray(self.scale_, dtype=np.float32)
                 for j, (idx_h, w_h) in enumerate(zip(self.feature_idx_, self.weights_, strict=True)):
-                    idx = xp.asarray(idx_h)
-                    w = xp.asarray(w_h, dtype=xp.float32)
-                    cols = xp.asarray(matrix[:, idx], dtype=xp.float32)
-                    cols = xp.where(xp.isnan(cols), center[idx], cols)
-                    cols = (cols - center[idx]) / scale[idx]
-                    Z[:, j] = cols @ w
-            augmented = xp.concatenate([xp.asarray(matrix, dtype=out_dtype), Z.astype(out_dtype)], axis=1)
+                    cols = np.asarray(matrix[:, idx_h], dtype=np.float32)
+                    cols = np.where(np.isnan(cols), center[idx_h], cols)
+                    cols = (cols - center[idx_h]) / scale[idx_h]
+                    Z[:, j] = cols @ np.asarray(w_h, dtype=np.float32)
+                augmented = np.concatenate([np.asarray(matrix, dtype=out_dtype), Z.astype(out_dtype)], axis=1)
         if is_dataframe:
             assert feature_names is not None
             columns = feature_names + [f"oblique_{j}" for j in range(self.num_projections)]
             return pd_DataFrame(augmented, index=X.index, columns=columns)
         return augmented
 
-    def fit_transform(self, X: Any, dtype: Any = None) -> Any:
+    def fit_transform(
+        self,
+        X: Any,
+        dtype: Any = None,
+        *,
+        y: Optional[Any] = None,
+        supervised_fraction: float = 0.0,
+        ridge_lambda: float = 10.0,
+    ) -> Any:
         """Fit the pool on X and return X with the K z-columns appended."""
-        return self.fit(X).transform(X, dtype=dtype)
+        return self.fit(X, y=y, supervised_fraction=supervised_fraction, ridge_lambda=ridge_lambda).transform(
+            X, dtype=dtype
+        )
 
     def feature_names(self, base_names: Optional[List[str]] = None) -> List[str]:
         """Names for the augmented matrix: originals then oblique_<j>."""
@@ -633,11 +1419,17 @@ class ObliquePool:
         has_schema = self.feature_names_ is not None
         if has_schema and self.feature_schema_ is None:
             raise RuntimeError("fitted DataFrame schema is incomplete")
-        format_version = self.FORMAT_VERSION if has_schema else self.LEGACY_FORMAT_VERSION
-        blob = {
+        uses_rg_format = self.has_rank_gauss_ or (self.rank_gauss is not False)
+        if uses_rg_format:
+            format_version = self.RANK_GAUSS_FORMAT_VERSION
+        elif has_schema:
+            format_version = self.FORMAT_VERSION
+        else:
+            format_version = self.LEGACY_FORMAT_VERSION
+        blob: dict[str, Any] = {
             "format_version": format_version,
             "num_projections": self.num_projections,
-            "density": self.density,
+            "density": list(self.density) if isinstance(self.density, tuple) else self.density,
             "seed": self.seed,
             "num_features": self.num_features_,
             "center": self.center_.tolist(),
@@ -650,6 +1442,22 @@ class ObliquePool:
         if self.feature_names_ is not None:
             blob["feature_names"] = self.feature_names_
             blob["feature_schema"] = self.feature_schema_
+        if uses_rg_format:
+            if self.has_rank_gauss_:
+                assert self.num_features_ is not None
+                rg_off, _, _ = _validate_rank_gauss_arrays(
+                    int(self.num_features_), self.rg_offsets_, self.rg_knots_x_, self.rg_knots_z_
+                )
+                assert self.rg_knots_x_ is not None
+                assert self.rg_knots_z_ is not None
+                blob["rank_gauss"] = {
+                    "mode": self.rank_gauss,
+                    "offsets": rg_off.tolist(),
+                    "knots_x": np.asarray(self.rg_knots_x_, dtype=np.float64).tolist(),
+                    "knots_z": np.asarray(self.rg_knots_z_, dtype=np.float64).tolist(),
+                }
+            else:
+                blob["rank_gauss"] = {"mode": self.rank_gauss}
         Path(path).write_text(json.dumps(blob))
 
     @classmethod
@@ -657,14 +1465,24 @@ class ObliquePool:
         """Read a pool previously written by save()."""
         blob = json.loads(Path(path).read_text())
         format_version = blob["format_version"]
-        if format_version not in {cls.LEGACY_FORMAT_VERSION, cls.FORMAT_VERSION}:
+        if format_version not in {cls.LEGACY_FORMAT_VERSION, cls.FORMAT_VERSION, cls.RANK_GAUSS_FORMAT_VERSION}:
             raise ValueError(f"unsupported oblique pool format {blob['format_version']}")
+        rg_blob = blob.get("rank_gauss")
+        if format_version == cls.RANK_GAUSS_FORMAT_VERSION:
+            if not isinstance(rg_blob, dict) or "mode" not in rg_blob:
+                raise ValueError("invalid rank_gauss metadata in v3 oblique pool")
+            rg_mode = _normalize_rank_gauss_mode(rg_blob["mode"])
+        elif rg_blob is not None:
+            raise ValueError("unexpected rank_gauss metadata in legacy v1/v2 oblique pool")
+        else:
+            rg_mode = False
         pool = cls(
             num_projections=blob["num_projections"],
             density=blob["density"],
             seed=blob["seed"],
+            rank_gauss=rg_mode,
         )
-        pool.num_features_ = blob["num_features"]
+        pool.num_features_ = int(blob["num_features"])
         feature_names = blob.get("feature_names")
         if feature_names is not None:
             if (
@@ -675,7 +1493,9 @@ class ObliquePool:
                 raise ValueError("invalid feature_names in oblique pool")
             pool.feature_names_ = feature_names
         feature_schema = blob.get("feature_schema")
-        if format_version == cls.FORMAT_VERSION:
+        if format_version == cls.FORMAT_VERSION or (
+            format_version == cls.RANK_GAUSS_FORMAT_VERSION and feature_names is not None
+        ):
             if (
                 feature_names is None
                 or not isinstance(feature_schema, list)
@@ -689,6 +1509,17 @@ class ObliquePool:
             pool.feature_schema_ = [_column_schema_key(name) for name in feature_names]
         pool.center_ = np.asarray(blob["center"], dtype=np.float64)
         pool.scale_ = np.asarray(blob["scale"], dtype=np.float64)
+        if isinstance(rg_blob, dict) and any(k in rg_blob for k in ("offsets", "knots_x", "knots_z")):
+            if not all(k in rg_blob for k in ("offsets", "knots_x", "knots_z")):
+                raise ValueError("incomplete rank_gauss knot arrays in v3 oblique pool")
+            rg_off_arr = np.asarray(rg_blob["offsets"], dtype=np.int64)
+            rg_x_arr = np.asarray(rg_blob["knots_x"], dtype=np.float64)
+            rg_z_arr = np.asarray(rg_blob["knots_z"], dtype=np.float64)
+            _validate_rank_gauss_arrays(pool.num_features_, rg_off_arr, rg_x_arr, rg_z_arr)
+            if len(rg_x_arr) > 0:
+                pool.rg_offsets_ = rg_off_arr
+                pool.rg_knots_x_ = rg_x_arr
+                pool.rg_knots_z_ = rg_z_arr
         feature_idx = [np.asarray(p["features"], dtype=np.int32) for p in blob["projections"]]
         weights = [np.asarray(p["weights"], dtype=np.float64) for p in blob["projections"]]
         assert pool.num_features_ is not None

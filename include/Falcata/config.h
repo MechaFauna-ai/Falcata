@@ -151,7 +151,7 @@ struct Config {
   // [no-automatically-extract]
   // [no-save]
   // type = enum
-  // options = regression, regression_l1, huber, fair, poisson, quantile, mape, gamma, tweedie, binary, multiclass, multiclassova, cross_entropy, cross_entropy_lambda, lambdarank, rank_xendcg
+  // options = regression, regression_l1, huber, fair, poisson, quantile, multi_quantile, mape, gamma, tweedie, survival_aft, survival_cox, rmse_with_uncertainty, distributional, era_corr, era_sharpe, binary, fairgbm, multiclass, multiclassova, multi_label, cross_entropy, cross_entropy_lambda, lambdarank, rank_xendcg, query_softmax, yetirank
   // alias = objective_type, app, application, loss
   // desc = regression application
   // descl2 = ``regression``, L2 loss, aliases: ``regression_l2``, ``l2``, ``mean_squared_error``, ``mse``, ``l2_root``, ``root_mean_squared_error``, ``rmse``
@@ -160,15 +160,24 @@ struct Config {
   // descl2 = ``fair``, `Fair loss <https://www.kaggle.com/c/allstate-claims-severity/discussion/24520>`__
   // descl2 = ``poisson``, `Poisson regression <https://en.wikipedia.org/wiki/Poisson_regression>`__
   // descl2 = ``quantile``, `Quantile regression <https://en.wikipedia.org/wiki/Quantile_regression>`__
+  // descl2 = ``multi_quantile``, joint multi-quantile pinball regression over a vector of levels ``quantile_alpha`` (aliases: ``multiquantile``, ``quantile_multi``); supports both ``tree_mode="scalar"`` and shared-structure GPU ``tree_mode="vector_leaf"`` with optional ``quantile_non_crossing=true``
   // descl2 = ``mape``, `MAPE loss <https://en.wikipedia.org/wiki/Mean_absolute_percentage_error>`__, aliases: ``mean_absolute_percentage_error``
   // descl2 = ``gamma``, Gamma regression with log-link. It might be useful, e.g., for modeling insurance claims severity, or for any target that might be `gamma-distributed <https://en.wikipedia.org/wiki/Gamma_distribution#Occurrence_and_applications>`__
   // descl2 = ``tweedie``, Tweedie regression with log-link. It might be useful, e.g., for modeling total loss in insurance, or for any target that might be `tweedie-distributed <https://en.wikipedia.org/wiki/Tweedie_distribution#Occurrence_and_applications>`__
+  // descl2 = ``survival_aft``, Accelerated Failure Time survival regression with log-link (aliases: ``survival:aft``, ``aft``). Supports uncensored, right-, left-, and interval-censored targets via ``label_upper_bound`` or signed labels
+  // descl2 = ``survival_cox``, Cox proportional hazards partial likelihood (aliases: ``survival:cox``, ``cox``) with Breslow ties and signed survival labels (``>0`` event, ``<0`` right-censored)
+  // descl2 = ``rmse_with_uncertainty``, Gaussian negative log-likelihood regression predicting both mean and aleatoric variance ``[mean, variance]`` with natural-gradient Hessians (aliases: ``rmsewithuncertainty``, ``gaussian_nll``); pairs with SGLB (``langevin=true``) and ``predict_virtual_ensemble`` for data/knowledge uncertainty decomposition
+  // descl2 = ``distributional``, multi-parameter distributional gradient boosting (NGBoost / XGBoostLSS style, aliases: ``dist``, ``ngboost``, ``lss``) predicting full conditional distributions via ``dist_family`` (``normal``, ``student_t``, ``laplace``, ``lognormal``, ``gamma``, ``negbin``) with Fisher-information natural gradients or observed Hessians on scalar or vector leaves
+  // descl2 = ``era_corr``, per-era Pearson correlation boosting objective across ``Dataset.era`` strata (alias: ``era_correlation``) for temporally shifted / multi-era datasets such as Numerai and TabReD
+  // descl2 = ``era_sharpe``, per-era correlation Sharpe-ratio boosting objective across ``Dataset.era`` strata, up-weighting lagging eras via the exact Sharpe chain rule to reduce cross-era variance and drawdowns
   // desc = binary classification application
   // descl2 = ``binary``, binary `log loss <https://en.wikipedia.org/wiki/Cross_entropy>`__ classification (or logistic regression)
   // descl2 = requires labels in {0, 1}; see ``cross-entropy`` application for general probability labels in [0, 1]
+  // descl2 = ``fairgbm``, fairness-constrained binary classification (alias ``fair_binary``) enforcing group fairness across ``Dataset.constraint_group`` via Proxy-Lagrangian dual ascent (`equalized_odds`, `fpr_parity`, `fnr_parity`, `demographic_parity`)
   // desc = multi-class classification application
   // descl2 = ``multiclass``, `softmax <https://en.wikipedia.org/wiki/Softmax_function>`__ objective function, aliases: ``softmax``
   // descl2 = ``multiclassova``, `One-vs-All <https://en.wikipedia.org/wiki/Multiclass_classification#One-vs.-rest>`__ binary objective function, aliases: ``multiclass_ova``, ``ova``, ``ovr``
+  // descl2 = ``multi_label``, independent multi-label binary logloss over a 2D ``[num_data, num_class]`` target matrix with labels in ``[0, 1]`` (aliases: ``multilabel``, ``multi_binary``, ``binary_multi``); supports both ``tree_mode="scalar"`` and shared-structure GPU ``tree_mode="vector_leaf"`` with SketchBoost
   // descl2 = ``num_class`` should be set as well
   // desc = cross-entropy application
   // descl2 = ``cross_entropy``, objective function for cross-entropy (with optional linear weights), aliases: ``xentropy``
@@ -178,7 +187,9 @@ struct Config {
   // descl2 = ``lambdarank``, `lambdarank <https://proceedings.neurips.cc/paper/2006/hash/af44c4c56f385c43f2529f9b1b018f6a-Abstract.html>`__ objective. `label_gain <#label_gain>`__ can be used to set the gain (weight) of ``int`` label and all values in ``label`` must be smaller than number of elements in ``label_gain``
   // descl2 = ``rank_xendcg``, `XE_NDCG_MART <https://arxiv.org/abs/1911.09798>`__ ranking objective function, aliases: ``xendcg``, ``xe_ndcg``, ``xe_ndcg_mart``, ``xendcg_mart``
   // descl2 = ``rank_xendcg`` is faster than and achieves the similar performance as ``lambdarank``
-  // descl2 = label should be ``int`` type, and larger number represents the higher relevance (e.g. 0:bad, 1:fair, 2:good, 3:perfect)
+  // descl2 = for ``lambdarank`` and the default ``ndcg`` metric, label should be ``int`` type, and larger number represents the higher relevance (e.g. 0:bad, 1:fair, 2:good, 3:perfect)
+  // descl2 = ``query_softmax``, CatBoost-style listwise query softmax cross-entropy ranking objective (aliases: ``querysmax``, ``query_smax``, ``listnet``); normalizes each query's target distribution by total relevance ``sum(y)`` (all-zero queries produce zero gradients), supports non-negative continuous or integer labels (set ``metric=None`` for fractional labels), and uses inverse temperature ``query_softmax_beta``
+  // descl2 = ``yetirank``, CatBoost-style `YetiRank <https://proceedings.mlr.press/v14/gulin11a.html>`__ stochastic adjacent-pair ranking objective (alias: ``yeti_rank``); supports finite continuous or integer labels (set ``metric=None`` for non-integer or negative labels) and is controlled by ``yetirank_permutations``, ``yetirank_decay``, ``sigmoid``, and ``objective_seed``
   // desc = custom objective function (gradients and hessians not computed directly by Falcata)
   // descl2 = ``custom``
   // descl2 = must be passed through parameters explicitly in the C API
@@ -198,10 +209,11 @@ struct Config {
 
   // [no-automatically-extract]
   // type = enum
-  // options = bagging, goss
+  // options = bagging, goss, mvs
   // desc = ``bagging``, Randomly Bagging Sampling
   // descl2 = **Note**: ``bagging`` is only effective when ``bagging_freq > 0`` and ``bagging_fraction < 1.0``
   // desc = ``goss``, Gradient-based One-Side Sampling
+  // desc = ``mvs``, Minimal Variance Sampling (gradient-norm importance sampling with unbiased ``1 / p`` reweighting, CPU and CUDA; requires ``bagging_fraction < 1.0`` and single GPU on CUDA)
   // desc = *New in version 4.0.0*
   std::string data_sample_strategy = "bagging";
 
@@ -229,6 +241,16 @@ struct Config {
   // desc = in ``dart``, it also affects on normalization weights of dropped trees
   double learning_rate = 0.1;
 
+  // check = >0
+  // desc = number of boosting iterations grown on the same gradients and hessians (gradient-batched boosting)
+  // desc = ``1`` (default) computes new gradients for every iteration. With ``K > 1`` the gradients of one iteration are reused for the next ``K - 1``: every tree is a Newton step from the same point, and ``num_iterations`` still counts trees
+  // desc = each tree is shrunk by ``min(learning_rate, 1 / K)``, so a batch moves at most one full step along its average tree
+  // desc = the trees of a batch must differ: needs ``bagging_freq=1`` with a bagging fraction, ``feature_fraction``, ``feature_fraction_bynode``, ``extra_trees``, ``honest`` without ``honest_fixed_separation`` or ``split_axis=sparse_oblique`` (binary objectives: also ``pos_bagging_fraction`` / ``neg_bagging_fraction``)
+  // desc = only with ``boosting=gbdt``; not with a custom objective, GOSS, ``bagging_by_query``, ``row_mult``, ``tree_mode=vector_leaf`` or ``num_gpu>1``
+  // desc = a parameter reset keeps the current batch unless it changes the objective or ``trees_per_gradient``; the value is written to model files only when above ``1``
+  // [no-save]
+  int trees_per_gradient = 1;
+
   // default = 31
   // alias = num_leaf, max_leaves, max_leaf, max_leaf_nodes
   // check = >1
@@ -253,8 +275,99 @@ struct Config {
   // options = scalar, vector_leaf
   // desc = controls whether each tree leaf stores one output or a vector of outputs
   // desc = ``scalar`` is the production path and remains the default
-  // desc = ``vector_leaf`` with ``objective=multi_regression`` and ``num_class`` targets trains ONE shared-structure tree per iteration whose leaves hold a vector of outputs (CUDA only, L2 loss, up to 16 targets); with ``objective=regression`` it exposes the T=1 model and prediction plumbing
+  // desc = ``vector_leaf`` trains ONE shared-structure multi-output tree per iteration on CPU or CUDA for ``multi_regression``, ``multi_quantile``, ``multiclass``, ``multiclassova``, and ``multi_label`` (supporting arbitrary ``num_class > 1`` via SketchBoost gradient sketching when ``num_class > 16`` or ``sketch_method != "none"``); with ``objective=regression`` it exposes the T=1 model and prediction plumbing
   std::string tree_mode = "scalar";
+
+  // type = enum
+  // options = auto, none, top_k, random_proj, random_sample
+  // desc = used only in ``tree_mode=vector_leaf`` multi-target training (CPU and CUDA)
+  // desc = SketchBoost gradient-matrix sketching strategy for split scoring (when sketching is active or Hessians vary per target, exact full-output Newton leaf values are refitted on all ``num_class`` outputs; unsketched shared-Hessian ``multi_regression`` and ``multi_quantile`` keep the exact split-finder leaf values directly): ``auto`` (exact when ``num_class <= 16``, ``random_proj`` when ``num_class > 16`` or ``sketch_outputs < num_class``), ``none`` (exact unsketched, requires ``num_class <= 16``), ``top_k`` (top-K outputs by gradient L2 energy), ``random_proj`` (Rademacher random projection), or ``random_sample`` (uniform random subset of K outputs per round)
+  std::string sketch_method = "auto";
+
+  // check = >=0
+  // alias = sketch_dim
+  // desc = used only in ``tree_mode=vector_leaf`` multi-target training (CPU and CUDA)
+  // desc = number of sketched gradient dimensions ``K`` in ``[2, min(num_class, 16)]`` used for split scoring under SketchBoost; ``0`` selects ``min(num_class, 16)`` automatically when sketching is active
+  int sketch_outputs = 0;
+
+  // type = enum
+  // options = none, mean, boltzmann, directional, directional_gain
+  // alias = era_splitting
+  // desc = era-aware split scoring mode for temporally shifted / multi-era datasets such as Numerai and TabReD (requires ``Dataset(..., era=...)``): ``none`` (default pooled splitting), ``mean`` (equal-weighted mean of per-era gains), ``boltzmann`` (scale-invariant Boltzmann soft-min over per-era gains using ``era_split_beta``), ``directional`` (DeLise directional era splitting maximizing cross-era split-direction agreement), or ``directional_gain`` (mean per-era gain weighted by ``agreement ** era_split_directional_power``)
+  std::string era_split_mode = "none";
+
+  // desc = Boltzmann temperature parameter ``beta`` for ``era_split_mode=boltzmann``; negative values act as a soft-min penalizing splits that fail in any era (default ``-1.0``), ``0.0`` recovers equal-weighted mean gain, and positive values act as a soft-max
+  double era_split_beta = -1.0;
+
+  // check = >=0.0
+  // desc = directional agreement exponent ``p`` for ``era_split_mode=directional_gain`` (``mean_era_gain * agreement ** p``)
+  double era_split_directional_power = 2.0;
+
+  // check = >=0
+  // check = <=256
+  // desc = maximum number of chronological era buckets ``E`` used in per-era split histograms (``0`` uses all distinct eras up to 256; when ``num_eras > E``, chronological eras are merged into ``E`` contiguous equal-era-count blocks)
+  int era_split_buckets = 16;
+
+  // check = >=1
+  // desc = minimum number of active eras (with both left and right children non-empty) required for a split candidate to be accepted under era splitting
+  int era_split_min_eras = 2;
+
+  // alias = growing_strategy
+  // type = enum
+  // options = leaf_wise, oblivious
+  // desc = tree growth strategy: ``leaf_wise`` (default LightGBM best-first) or ``oblivious`` (symmetric trees where all nodes at the same depth share one split condition, as in TF-DF/YDF ``OBLIVIOUS`` and CatBoost)
+  std::string tree_growth = "leaf_wise";
+
+  // type = enum
+  // options = axis_aligned, sparse_oblique
+  // desc = split axis strategy: ``axis_aligned`` (default single-feature splits) or ``sparse_oblique`` (native per-node sparse random linear projections following TF-DF/YDF ``SPARSE_OBLIQUE`` and Tomita et al., JMLR 2020)
+  std::string split_axis = "axis_aligned";
+
+  // check = >0.0
+  // desc = exponent controlling the number of candidate sparse oblique projections evaluated per node: ``ceil(P ** exponent)`` capped by ``sparse_oblique_max_num_projections``
+  double sparse_oblique_num_projections_exponent = 1.0;
+
+  // check = >=1
+  // desc = upper bound on the number of candidate sparse oblique projections evaluated per node
+  int sparse_oblique_max_num_projections = 256;
+
+  // check = >=1.0
+  // desc = average number of non-zero numerical features per sparse oblique projection (minimum 2 when at least 2 numerical features are available)
+  double sparse_oblique_projection_density_factor = 2.0;
+
+  // type = enum
+  // options = min_max, standard_deviation, none
+  // desc = per-feature normalization applied inside sparse oblique projections before combining features
+  std::string sparse_oblique_normalization = "min_max";
+
+  // type = enum
+  // options = continuous, binary, mhld
+  // desc = weight distribution for sparse oblique projections: ``continuous`` (uniform in [-1, 1]), ``binary`` ({-1, +1}), or ``mhld`` (supervised gradient-stratum Hellinger-weighted LDA + Fisher projections without random sparse projections; automatically enables MHLD even when ``sparse_oblique_mhld=false`` and keeps axis-aligned candidates as fallback)
+  std::string sparse_oblique_weights = "continuous";
+
+  // type = enum
+  // options = histogram, adaptive, exact
+  // desc = per-node split-finding algorithm for sparse oblique projections: ``histogram`` (128-bin histogram on every node), ``adaptive`` (exact sorted splits for small nodes with ``count <= sparse_oblique_exact_threshold`` and 128-bin histograms for larger nodes, following arXiv:2603.00326), or ``exact`` (exact sorted splits on every node)
+  std::string sparse_oblique_split_mode = "histogram";
+
+  // check = >=2
+  // desc = maximum node row count that uses exact sorted split evaluation when ``sparse_oblique_split_mode=adaptive`` (on CUDA, nodes with ``<= 512`` rows use a single-pass shared-memory bitonic sort kernel)
+  int sparse_oblique_exact_threshold = 256;
+
+  // desc = if ``true``, augments random sparse oblique projections with supervised gradient-stratum Hellinger-weighted LDA (MHLD) + Fisher oblique projections at every node; automatically enabled when ``sparse_oblique_weights=mhld``
+  bool sparse_oblique_mhld = false;
+
+  // check = >=2
+  // check = <=32
+  // desc = maximum number of top gradient-correlated active features included in each per-node MHLD covariance/LDA solve
+  int sparse_oblique_mhld_max_features = 16;
+
+  // check = >=1e-12
+  // desc = dimensionless relative ridge regularization (scaled by average diagonal feature variance) added during MHLD oblique projection solves
+  double sparse_oblique_mhld_reg = 1e-3;
+
+  // desc = random seed for per-node sparse oblique projection generation
+  int sparse_oblique_seed = 17;
 
   // alias = num_thread, nthread, nthreads, n_jobs
   // desc = used only in ``train``, ``prediction`` and ``refit`` tasks or in correspondent functions of language-specific packages
@@ -275,7 +388,7 @@ struct Config {
   // desc = device for the tree learning
   // desc = ``cuda`` is Falcata's primary backend: the CUDA-native tree learner. This is where Falcata's speed lives -- see `Features <./Features.rst#the-cuda-native-training-pipeline>`__ and the related parameters ``quant_mode``, ``cuda_precision``, ``cuda_plan``
   // desc = ``metal`` is Falcata's native Apple Silicon Metal GPU backend (requires macOS build with ``USE_METAL=ON``)
-  // desc = ``cpu`` is the portable full-precision backend and supports the widest range of operating systems and hardware; quantized training requires ``cuda`` or ``metal``
+  // desc = ``cpu`` is the portable backend supporting the widest range of operating systems and hardware (both full-precision and quantized training)
   // desc = ``gpu`` selected the legacy OpenCL backend inherited from LightGBM. That backend has been removed: ``gpu`` now logs a warning and behaves exactly as ``cuda``. It is deprecated and will be removed in a future version; use ``cuda``
   // desc = **Note**: on CUDA builds, leaving ``device_type`` unset auto-selects ``cuda`` when a usable GPU is present (a one-time log line reports the choice); pass ``device_type=cpu`` to force CPU training
   // desc = **Note**: in the Python package, ``Booster.predict()`` of a numpy array with a model trained with ``device_type=cuda`` runs on the GPU only when a cost estimate expects the GPU to finish first by a clear margin and the call's device buffers are small (at most 256 MiB and a tenth of the free device memory; feature contributions stay on the CPU); otherwise on the CPU predictor, as in 1.1.0. Either way the result is the CPU predictor's bit for bit (unless ``deterministic=False`` is passed). The estimate's constants were measured on one RTX 5090; pass ``device="cuda"`` or ``device="cpu"`` to ``predict`` to choose (see its docstring and section 8 of `performance <https://github.com/MechaFauna-ai/Falcata/blob/master/docs/performance.md>`__)
@@ -290,7 +403,7 @@ struct Config {
   // desc = this seed has lower priority in comparison with other seeds, which means that it will be overridden, if you set other seeds explicitly
   int seed = 0;
 
-  // desc = on ``device_type=cuda``, quantized training (``quant_mode=fixedpoint`` or ``stochastic``) is run-to-run deterministic whatever this parameter says: it sums integer histograms, whose order does not matter. Non-quantized training (``quant_mode=none``) builds its histograms by default with whichever construct is expected to be faster for the training's shape (``cuda_plan`` key ``nonquant_hist_cost``): the float-atomic kernels, whose models can differ in the last bits from run to run, or the fixed-point construct; run-to-run identity there is opt-in and never the reason for the default's choice. What ``true`` does on ``cuda``: when ``quant_mode`` is not set and would resolve to ``none``, it selects near-lossless quantized training (``quant_mode=fixedpoint`` at the finest safe ``quant_bins`` for the dataset), whose models are also bit-identical across host machines and GPU models, at quality equal to full-precision training; with ``quant_mode=none`` set explicitly, or with a request the quantized mode does not serve (forced splits, monotone or interaction constraints, single-target vector-leaf trees), training stays non-quantized and uses its deterministic histograms (the ``cuda_plan`` key ``nonquant_deterministic``, which can also be set on its own; an explicit key wins), slower than the default where the default takes the float-atomic kernels. Exceptions, whose models can still vary from run to run with ``true``: ranking objectives (their gradients use float atomics), multi-target vector-leaf trees without quantization, multi-GPU training
+  // desc = on ``device_type=cuda``, quantized training (``quant_mode=fixedpoint`` or ``stochastic``) is run-to-run deterministic whatever this parameter says: it sums integer histograms, whose order does not matter. Non-quantized training (``quant_mode=none``) builds its histograms by default with whichever construct is expected to be faster for the training's shape (``cuda_plan`` key ``nonquant_hist_cost``): the float-atomic kernels, whose models can differ in the last bits from run to run, or the fixed-point construct; run-to-run identity there is opt-in and never the reason for the default's choice. What ``true`` does on ``cuda``: when ``quant_mode`` is not set and would resolve to ``none``, it selects near-lossless quantized training (``quant_mode=fixedpoint`` at the finest safe ``quant_bins`` for the dataset), whose models are also bit-identical across host machines and GPU models, at quality equal to full-precision training; with ``quant_mode=none`` set explicitly, or with a request the quantized mode does not serve (forced splits, monotone or interaction constraints, single-target vector-leaf trees, or multi-GPU data-parallel configurations outside the hybrid level flow), training stays non-quantized and uses its deterministic histograms (the ``cuda_plan`` key ``nonquant_deterministic``, which can also be set on its own; an explicit key wins), slower than the default where the default takes the float-atomic kernels. Exceptions, whose models can still vary from run to run with ``true``: ranking objectives (their gradients use float atomics), multi-target vector-leaf trees without quantization, multi-GPU training
   // desc = on ``cpu``, setting this to ``true`` should ensure the stable results when using the same data and the same parameters (and different ``num_threads``)
   // desc = when you use the different seeds, different Falcata versions, the binaries compiled by different compilers, or in different systems, the results are expected to be different
   // desc = you can `raise issues <https://github.com/MechaFauna-ai/Falcata/issues>`__ in Falcata GitHub repo when you meet the unstable results
@@ -463,11 +576,51 @@ struct Config {
   // desc = linear tree regularization, corresponds to the parameter ``lambda`` in Eq. 3 of `Gradient Boosting with Piece-Wise Linear Regression Trees <https://arxiv.org/abs/1802.05640>`__
   double linear_lambda = 0.0;
 
+  // desc = used only when ``linear_tree=true``
+  // desc = if ``true``, selects tree splits using split-time piecewise-linear residual gain of child ridge-regression models (`GBDT-PL <https://arxiv.org/abs/1802.05640>`__) instead of piecewise-constant split gain, targeting smooth continuous functions
+  bool linear_split_gain = false;
+
+  // check = >=1
+  // check = <=12
+  // desc = used only when ``linear_split_gain=true``
+  // desc = maximum number of distinct numerical features (path ancestors plus candidate split feature) included in the split-time linear basis when scoring candidate splits
+  int linear_pl_max_features = 5;
+
   // alias = min_split_gain
   // check = >=0.0
   // desc = the minimal gain to perform split
   // desc = can be used to speed up training
   double min_gain_to_split = 0.0;
+
+  // alias = min_split_loss
+  // check = >=0.0
+  // desc = minimum split gain required to keep an internal node during bottom-up post-pruning (in Falcata's native ``split_gain`` units, matching XGBoost's ``gamma`` / ``min_split_loss`` 1:1)
+  // desc = ``0.0`` disables post-pruning with zero overhead
+  // desc = with ``monotone_constraints``, only ``monotone_constraints_method = basic`` is supported
+  double post_prune_gamma = 0.0;
+
+  // desc = if ``true``, uses honest trees (Athey & Imbens 2016; TF-DF): partitions active training rows into a disjoint structure split (to choose tree splits) and estimation split (to re-estimate unbiased regularized leaf values)
+  // desc = reduces leaf-value overfitting, improves probability calibration (Brier/ECE), and lowers prediction correlation with standard greedy trees in ensembles
+  bool honest = false;
+
+  // check = >0.0
+  // check = <1.0
+  // desc = fraction of active training rows reserved for unbiased leaf-value estimation when ``honest = true``; the remaining ``1 - honest_ratio_leaf_examples`` rows determine split structure
+  double honest_ratio_leaf_examples = 0.5;
+
+  // desc = if ``true``, reuses the same deterministic structure/estimation row partition across every tree when ``honest = true``; if ``false``, draws a fresh deterministic separation per tree
+  bool honest_fixed_separation = false;
+
+  // desc = random seed for honest tree structure/estimation row separation
+  int honest_seed = 23;
+
+  // desc = if ``true`` with ``boosting = rf`` and ``objective = binary``, replaces 1-step Newton RF leaf values with prior-smoothed Breiman empirical log-odds ``log(p_hat / (1 - p_hat)) / sigmoid``
+  // desc = removes the ``+-2`` logit saturation of standard Newton binary RF leaves and improves probability calibration
+  bool rf_breiman_leaves = false;
+
+  // check = >=0.0
+  // desc = prior-centered Beta smoothing pseudo-count used when ``rf_breiman_leaves = true`` (shrinks small leaves smoothly toward the training positive rate)
+  double rf_leaf_smoothing = 1.0;
 
   // alias = rate_drop
   // check = >=0.0
@@ -510,6 +663,53 @@ struct Config {
   // desc = used only in ``goss``
   // desc = the retain ratio of small gradient data
   double other_rate = 0.1;
+
+  // alias = mvs_regularization
+  // desc = regularization parameter ``lambda`` for ``data_sample_strategy=mvs`` in per-row sampling weight ``sqrt(g^2 + lambda * h^2)`` (with minimum probability floor ``1e-4 * bagging_fraction``)
+  // desc = negative values (default ``-1.0``) auto-estimate ``lambda = max(sum(g^2) / max(sum(h^2), 1e-12), 1e-6)`` each iteration
+  double mvs_reg = -1.0;
+
+  // desc = enable Stochastic Gradient Langevin Boosting (SGLB), injecting calibrated zero-mean Gaussian noise ``sqrt(2 / (learning_rate * diffusion_temperature)) * N(0, 1)`` into per-row gradients each iteration (CPU and single-GPU CUDA, ``boosting=gbdt`` only)
+  bool langevin = false;
+
+  // check = >0.0
+  // desc = inverse diffusion temperature ``T`` for ``langevin=true``; larger values inject less gradient noise
+  double diffusion_temperature = 10000.0;
+
+  // check = >=0.0
+  // desc = per-iteration model shrinkage (weight decay) rate ``gamma`` for SGLB / regularized boosting; ``0.0`` disables shrinkage (single-GPU on CUDA; incompatible with custom objectives, ``init_model``, and ``init_score``)
+  double model_shrink_rate = 0.0;
+
+  // options = constant, decreasing
+  // desc = schedule for ``model_shrink_rate``: ``constant`` multiplies existing trees by ``1 - learning_rate * model_shrink_rate`` each round, ``decreasing`` uses ``1 - model_shrink_rate / iter``
+  std::string model_shrink_mode = "constant";
+
+  // alias = nesterov_boosting
+  // desc = if ``true``, enables Nesterov-accelerated gradient boosting (AGB; Biau et al. 2019 / Lu & Mazumder 2020) with exact lazy tree-weight materialization so inference uses a standard tree forest with zero overhead (opt-in; single-machine / single-GPU ``boosting=gbdt`` only)
+  bool nesterov = false;
+
+  // alias = nesterov_momentum
+  // check = >0.0
+  // check = <1.0
+  // desc = maximum Nesterov momentum weight ``beta`` in ``(0, 1)`` used when ``nesterov=true``
+  double nesterov_max_momentum = 0.5;
+
+  // options = nesterov, constant
+  // desc = momentum schedule for ``nesterov=true``: ``nesterov`` uses ``min(nesterov_max_momentum, (k - 1) / (k + 2))`` since the last restart, ``constant`` uses ``nesterov_max_momentum`` after the first step
+  std::string nesterov_schedule = "nesterov";
+
+  // desc = if ``true``, enables O'Donoghue-Candes adaptive gradient restart for ``nesterov=true``, resetting momentum whenever the combined step opposes the negative lookahead gradient
+  bool nesterov_restart = true;
+
+  // alias = pgbm
+  // desc = compute and store PGBM (Sprangers et al., JMLR 2021) per-leaf delta-method gradient/Hessian variance during single-output GBDT training for probabilistic ``(mean, variance)`` prediction via ``predict_pgbm()``
+  bool pgbm_leaf_variance = false;
+
+  // check = >=-1.0
+  // check = <=0.5
+  // alias = tree_correlation
+  // desc = default inter-tree correlation parameter ``rho`` in ``[-1.0, 0.5]`` used by PGBM leaf variance propagation when ``predict_pgbm()`` is called without an explicit ``tree_correlation`` override
+  double pgbm_tree_correlation = 0.03;
 
   // check = >0
   // desc = used for the categorical features
@@ -601,25 +801,27 @@ struct Config {
   // desc = used only in ``refit`` task in CLI version or as argument in ``refit`` function in language-specific package
   double refit_decay_rate = 0.9;
 
+  // alias = penalties_coefficient
   // check = >=0.0
-  // desc = cost-effective gradient boosting multiplier for all penalties
+  // desc = cost-effective gradient boosting multiplier for all penalties (CatBoost-compatible alias: ``penalties_coefficient``)
   double cegb_tradeoff = 1.0;
 
   // check = >=0.0
   // desc = cost-effective gradient-boosting penalty for splitting a node
   double cegb_penalty_split = 0.0;
 
+  // alias = per_object_feature_penalties
   // type = multi-double
   // default = 0,0,...,0
-  // desc = cost-effective gradient boosting penalty for using a feature
-  // desc = applied per data point
-  // desc = **CUDA**: not supported with ``device_type=cuda``; use ``cegb_penalty_feature_coupled`` or ``cegb_penalty_split`` instead
+  // desc = cost-effective gradient boosting penalty for using a feature (CatBoost-compatible alias: ``per_object_feature_penalties``)
+  // desc = applied per data point (supported on CPU and single-GPU CUDA for both leaf-wise and oblivious trees)
   std::vector<double> cegb_penalty_feature_lazy;
 
+  // alias = first_feature_use_penalties
   // type = multi-double
   // default = 0,0,...,0
-  // desc = cost-effective gradient boosting penalty for using a feature
-  // desc = applied once per forest
+  // desc = cost-effective gradient boosting penalty for using a feature (CatBoost-compatible alias: ``first_feature_use_penalties``)
+  // desc = applied once per forest (supported on CPU and CUDA for both leaf-wise and oblivious trees)
   std::vector<double> cegb_penalty_feature_coupled;
 
   // check = >= 0.0
@@ -644,6 +846,12 @@ struct Config {
   // desc = controls the level of Falcata's verbosity
   // desc = ``< 0``: Fatal, ``= 0``: Error (Warning), ``= 1``: Info, ``> 1``: Debug
   int verbosity = 1;
+
+  // [no-save]
+  // alias = strict_parameter_validation
+  // desc = if ``true``, reject unknown parameter keys with a fatal error even when ``verbosity`` is ``-1``
+  // desc = instead of emitting a warning; suggests canonical keys for common mistakes (such as ``tree_growth="oblivious"`` for ``oblivious_tree`` or ``grow_policy``)
+  bool strict_params = false;
 
   // [no-save]
   // alias = model_input, model_in
@@ -675,7 +883,7 @@ struct Config {
   // desc = enabling this will discretize (quantize) the gradients and hessians into bins of ``num_grad_quant_bins``
   // desc = with quantized training, most arithmetics in the training process will be integer operations
   // desc = gradient quantization can accelerate training, with little accuracy drop in most cases
-  // desc = **Note**: works only with ``cuda`` device type; CPU quantized training is rejected because its split finder cannot recover exact row counts from quantized hessians
+  // desc = **Note**: supported on both ``cuda`` and ``cpu`` device types (CPU support added in Falcata 1.5.0)
   // desc = *New in version 4.0.0*
   bool use_quantized_grad = false;
 
@@ -684,7 +892,7 @@ struct Config {
   // desc = ``none``: non-quantized gradients/hessians; on CUDA, histograms built by default with whichever construct is expected to be faster for the training's shape (``cuda_plan`` key ``nonquant_hist_cost``): float atomics (the summation order, and so the last bits of the model, can change from run to run) or deterministic fixed-point accumulation with fp64 storage; ``deterministic=true`` or the ``cuda_plan`` key ``nonquant_deterministic:on`` guarantee the deterministic constructs (fixed-point, or ordered fp64 kernels; see `performance <https://github.com/MechaFauna-ai/Falcata/blob/master/docs/performance.md>`__ for precision bounds and fallbacks)
   // desc = ``stochastic``: Falcata-native quantized training (same as ``use_quantized_grad=true``): stochastic rounding into ``quant_bins`` bins; aggressive speed end of the trade-off
   // desc = ``fixedpoint``: XGBoost-style deterministic fixed-point quantization with an outlier-robust, gap-gated gradient scale; near-lossless at the default 64 bins
-  // desc = **Note**: ``stochastic`` and ``fixedpoint`` work only with ``cuda`` device type; use ``none`` for CPU training
+  // desc = **Note**: ``stochastic`` and ``fixedpoint`` are supported on both ``cuda`` and ``cpu`` device types (CPU support added in Falcata 1.5.0)
   std::string quant_mode = "auto";
 
   // alias = quant_bins
@@ -693,7 +901,7 @@ struct Config {
   // desc = number of bins to quantization gradients and hessians
   // desc = with more bins, the quantized training will be closer to full precision training
   // desc = ``0`` means auto: ``4`` for ``stochastic`` (Falcata default), ``64`` for ``fixedpoint``
-  // desc = **Note**: quantized training works only with ``cuda`` device type
+  // desc = **Note**: supported on both ``cuda`` and ``cpu`` device types
   // desc = *New in version 4.0.0*
   int num_grad_quant_bins = 0;
 
@@ -701,13 +909,13 @@ struct Config {
   // desc = used only if ``use_quantized_grad=true``
   // desc = whether to renew the leaf values with original gradients when quantized training
   // desc = renewing is very helpful for good quantized training accuracy for ranking objectives
-  // desc = **Note**: works only with ``cuda`` device type
+  // desc = **Note**: supported on both ``cuda`` and ``cpu`` device types
   // desc = *New in version 4.0.0*
   bool quant_train_renew_leaf = false;
 
   // desc = used only if ``use_quantized_grad=true``
   // desc = whether to use stochastic rounding in gradient quantization
-  // desc = **Note**: works only with ``cuda`` device type
+  // desc = **Note**: supported on both ``cuda`` and ``cpu`` device types
   // desc = *New in version 4.0.0*
   bool stochastic_rounding = true;
 
@@ -721,16 +929,16 @@ struct Config {
 
   // alias = linear_trees
   // desc = fit piecewise linear gradient boosting tree
-  // desc = tree splits are chosen in the usual way, but the model at each leaf is linear instead of constant
+  // desc = tree splits are chosen in the usual way unless ``linear_split_gain=true``, and the model at each leaf is linear instead of constant
   // desc = the linear model at each leaf includes all the numerical features in that leaf's branch
-  // desc = the first tree has constant leaf values
+  // desc = the first tree has constant leaf values when ``linear_split_gain=false``; with ``linear_split_gain=true`` linear leaf models are fitted from tree 0 onward
   // desc = categorical features are used for splits as normal but are not used in the linear models
   // desc = missing values should not be encoded as ``0``. Use ``np.nan`` for Python, ``NA`` for the CLI, and ``NA``, ``NA_real_``, or ``NA_integer_`` for R
   // desc = it is recommended to rescale data before training so that features have similar mean and standard deviation
   // desc = **Note**: works only with ``cpu`` and ``cuda`` device type and ``serial`` tree learner
   // desc = **Note**: ``regression_l1`` objective is not supported with linear tree boosting
   // desc = **Note**: setting ``linear_tree=true`` significantly increases the memory use of Falcata
-  // desc = **Note**: if you specify ``monotone_constraints``, constraints will be enforced when choosing the split points, but not when fitting the linear models on leaves
+  // desc = **Note**: if you specify ``monotone_constraints``, constraints will be enforced when choosing the split points (when ``linear_split_gain=false``), but not when fitting the linear models on leaves; ``linear_split_gain=true`` rejects ``monotone_constraints``
   bool linear_tree = false;
 
   // alias = max_bins
@@ -739,6 +947,12 @@ struct Config {
   // desc = small number of bins may reduce training accuracy but may increase general power (deal with over-fitting)
   // desc = Falcata will auto compress memory according to ``max_bin``. For example, Falcata will use ``uint8_t`` for feature value if ``max_bin=255``
   int max_bin = 255;
+
+  // alias = cat_high_card_threshold
+  // check = >=0
+  // desc = maximum total bins (including bin 0 for rare/missing values) for native categorical histograms (``0`` disables the cap)
+  // desc = caps native categorical features to the top ``max_cat_bins - 1`` most frequent categories plus bin 0 (subject to ``min_data_in_bin`` and the 99%% coverage rule), preserving Fisher categorical splits; sparse category IDs > 131072 fall back to numerical bins to bound split-bitset memory; values <= 255 keep 8-bit CUDA row storage and shared-memory histograms (values > 256 can exceed CUDA's 256-bin quantized categorical limit); bin 0 routes right, so pair with ``CatCTRPool`` when rare tails carry signal
+  int max_cat_bins = 0;
 
   // type = multi-int
   // default = None
@@ -750,6 +964,12 @@ struct Config {
   // desc = minimal number of data inside one bin
   // desc = use this to avoid one-data-one-bin (potential over-fitting)
   int min_data_in_bin = 3;
+
+  // check = >=0.0
+  // check = <=0.5
+  // desc = fraction of ``max_bin`` budget dedicated to finer quantization of the extreme lower and upper 2% tails of each numerical feature (split evenly between both tails while keeping total bins <= ``max_bin``)
+  // desc = ``0.0`` disables tail-aware binning and preserves standard equal-frequency binning
+  double tail_bin_fraction = 0.0;
 
   // alias = subsample_for_bin
   // check = >0
@@ -775,6 +995,16 @@ struct Config {
 
   // desc = set this to ``false`` to disable the special handle of missing value
   bool use_missing = true;
+
+  // options = default_direction, local_imputation, random_local_imputation
+  // desc = policy for routing missing values at numerical splits (inspired by TF-DF ``missing_value_policy``)
+  // desc = ``default_direction`` learns the gradient-optimal direction (left or right) for missing values at each split
+  // desc = ``local_imputation`` imputes missing values using the node's Hessian-weighted observed mean bin (deterministic, robust to missingness shift; equals row frequency for unweighted L2)
+  // desc = ``random_local_imputation`` imputes missing values by sampling from the node's Hessian-weighted observed bin distribution (adds diversity across trees/ensembles)
+  std::string missing_value_policy = "default_direction";
+
+  // desc = random seed used for ``missing_value_policy = random_local_imputation``
+  int missing_imputation_seed = 29;
 
   // desc = set this to ``true`` to treat all zero as missing values (including the unshown values in LibSVM / sparse matrices)
   // desc = set this to ``false`` to use ``na`` for representing missing values
@@ -983,7 +1213,7 @@ struct Config {
   #pragma region Objective Parameters
   #endif  // __NVCC__
 
-  // desc = used only in ``rank_xendcg`` objective
+  // desc = used only in ``rank_xendcg`` and ``yetirank`` objectives
   // desc = random seed for objectives, if random process is needed
   int objective_seed = 5;
 
@@ -1007,11 +1237,97 @@ struct Config {
   double scale_pos_weight = 1.0;
 
   // check = >0.0
-  // desc = used only in ``binary`` and ``multiclassova`` classification and in ``lambdarank`` applications
+  // desc = used only in ``binary`` and ``multiclassova`` classification and in ``lambdarank`` and ``yetirank`` applications
   // desc = parameter for the sigmoid function
   double sigmoid = 1.0;
 
-  // desc = used only in ``regression``, ``binary``, ``multiclassova`` and ``cross-entropy`` applications
+  // check = >=0.0
+  // desc = used only in ``binary``, ``focal``, and ``multiclassova`` applications
+  // desc = focusing parameter gamma for Focal Loss (0.0 reduces to standard binary logloss; ``objective=focal`` / ``binary_focal`` / ``focal_loss`` defaults this to 2.0)
+  double focal_gamma = 0.0;
+
+  // check = <1.0
+  // desc = used only in ``binary``, ``focal``, and ``multiclassova`` applications
+  // desc = optional class-balancing factor alpha in (0, 1) for Focal Loss (positive weight alpha, negative weight 1 - alpha; negative disables)
+  // desc = **Note**: this parameter cannot be used at the same time with ``is_unbalance`` or ``scale_pos_weight``
+  double focal_alpha = -1.0;
+
+  // check = >=0.0
+  // check = <=50.0
+  // desc = used only in ``binary``, ``focal``, and ``multiclassova`` applications
+  // desc = Asymmetric Loss (ASL) negative-class focusing exponent gamma_neg in [0, 50] (0.0 uses ``focal_gamma`` for both classes; >0.0 suppresses easy majority negatives while preserving full unweighted positive gradients when ``focal_gamma=0.0``)
+  double asl_gamma_neg = 0.0;
+
+  // check = >=0.0
+  // check = <=50.0
+  // desc = used only in ``binary``, ``focal``, and ``multiclassova`` applications
+  // desc = LDAM positive-class margin shift delta_pos in [0, 50] (shifts the positive decision margin to ``sigmoid * score - binary_pos_margin``, preserving strict convexity when ``focal_gamma=0.0`` and ``asl_gamma_neg=0.0``)
+  double binary_pos_margin = 0.0;
+
+  // options = equalized_odds, fpr_parity, fnr_parity, demographic_parity
+  // desc = used only in ``fairgbm`` binary fairness-constrained boosting
+  // desc = group fairness constraint enforced via Proxy-Lagrangian dual ascent: ``equalized_odds`` (FPR + FNR parity), ``fpr_parity`` (alias ``predictive_equality``), ``fnr_parity`` (alias ``equal_opportunity``), or ``demographic_parity`` (alias ``statistical_parity``)
+  std::string fairness_constraint = "equalized_odds";
+
+  // check = >=0.0
+  // alias = multiplier_learning_rate
+  // desc = used only in ``fairgbm`` application
+  // desc = dual ascent learning rate for Proxy-Lagrangian group fairness multipliers
+  double fairness_multiplier_lr = 0.1;
+
+  // check = >0.0
+  // check = <1.0
+  // alias = fairness_decision_threshold
+  // desc = used in ``fairgbm`` application (hard dual mode) and fairness disparity metrics (``fpr_diff``, ``fnr_diff``, ``equalized_odds_diff``, ``demographic_parity_diff``)
+  // desc = classification probability threshold in ``(0, 1)`` used to evaluate positive predictions
+  double fairness_threshold = 0.5;
+
+  // check = >=0.0
+  // alias = fairness_tolerance
+  // desc = used only in ``fairgbm`` application
+  // desc = allowed group disparity tolerance slack before dual multipliers increase
+  double fairness_slack = 0.0;
+
+  // check = >0.0
+  // desc = used only in ``fairgbm`` application
+  // desc = upper bound on each group Lagrange multiplier to keep primal Hessians well-conditioned
+  double fairness_multiplier_max = 100.0;
+
+  // options = hard, soft
+  // desc = used only in ``fairgbm`` application
+  // desc = how the dual player evaluates group rates: ``hard`` uses thresholded decisions ``I[p >= fairness_threshold]`` (Proxy-Lagrangian), while ``soft`` uses expected probabilities ``p``
+  std::string fairness_dual_mode = "hard";
+
+  // check = >0.0
+  // desc = used only in ``era_corr`` and ``era_sharpe`` applications
+  // desc = variance-smoothing floor ``eps`` (supported range ``[1e-12, 1e6]``) in ``sqrt(var_e(score) + eps^2)`` for per-era Pearson correlation gradients; from a zero start this also sets the output prediction scale (and gain-based thresholds such as ``min_gain_to_split`` scale with ``eps^2``)
+  double era_corr_eps = 1e-2;
+
+  // check = >0.0
+  // desc = used only in ``era_sharpe`` application
+  // desc = variance-smoothing floor ``eps`` in ``sqrt(var_e(r_e) + eps^2)`` for the cross-era correlation Sharpe ratio
+  double era_sharpe_eps = 1e-2;
+
+  // check = >=0.0
+  // desc = used only in ``era_sharpe`` application
+  // desc = minimum per-era weight floor applied to the Sharpe chain-rule weights before renormalizing to mean 1.0
+  double era_sharpe_min_weight = 0.1;
+
+  // check = >=0.0
+  // desc = in-training feature-neutral boosting penalty strength ``lambda`` (>= 0); ``0.0`` disables neutralization
+  // desc = adds a spectrally normalized quadratic exposure penalty over standardized numerical features to every boosting round (shrinking linear feature exposure by roughly ``1 / (1 + lambda)`` while preserving nonlinear interaction signal)
+  double feature_neutral_lambda = 0.0;
+
+  // desc = used only when ``feature_neutral_lambda > 0``
+  // desc = if ``true``, computes feature standardization and exposure neutralization independently within each ``Dataset.era`` stratum
+  bool feature_neutral_per_era = false;
+
+  // check = >=0
+  // desc = used only when ``feature_neutral_lambda > 0``
+  // desc = maximum number of non-constant numerical features included in the in-training neutralization basis (``0`` uses all numerical features; positive values select a deterministic evenly-spaced subset)
+  int feature_neutral_max_features = 0;
+
+  // desc = used only in ``regression``, ``binary``, ``fairgbm``, ``multiclassova`` and ``cross-entropy`` applications
   // desc = adjusts initial score to the mean of labels for faster convergence
   bool boost_from_average = true;
 
@@ -1024,6 +1340,17 @@ struct Config {
   // desc = used only in ``huber`` and ``quantile`` ``regression`` applications
   // desc = parameter for `Huber loss <https://en.wikipedia.org/wiki/Huber_loss>`__ and `Quantile regression <https://en.wikipedia.org/wiki/Quantile_regression>`__
   double alpha = 0.9;
+
+  // type = multi-double
+  // default = None
+  // alias = quantile_alphas
+  // desc = used only in ``multi_quantile`` application and ``multi_quantile`` metric
+  // desc = list of quantile levels in ``(0, 1)`` to fit jointly (at least 2 values, e.g. ``0.1,0.5,0.9``)
+  std::vector<double> quantile_alpha;
+
+  // desc = used only in ``multi_quantile`` application
+  // desc = if ``true``, enforce non-crossing quantile predictions by sorting each row's quantile outputs in ascending order (requires ascending ``quantile_alpha``)
+  bool quantile_non_crossing = false;
 
   // check = >0.0
   // desc = used only in ``fair`` ``regression`` application
@@ -1042,6 +1369,33 @@ struct Config {
   // desc = set this closer to ``2`` to shift towards a **Gamma** distribution
   // desc = set this closer to ``1`` to shift towards a **Poisson** distribution
   double tweedie_variance_power = 1.5;
+
+  // options = normal, logistic, extreme
+  // desc = used only in ``survival_aft`` application
+  // desc = probability distribution for Accelerated Failure Time survival loss: ``normal``, ``logistic``, or ``extreme``
+  std::string aft_loss_distribution = "normal";
+
+  // check = >0.0
+  // desc = used only in ``survival_aft`` application
+  // desc = scale parameter ``sigma`` of the AFT error distribution
+  double aft_loss_distribution_scale = 1.0;
+
+  // options = normal, student_t, laplace, lognormal, gamma, negbin
+  // alias = distribution, dist_type
+  // desc = used only in ``distributional`` application and ``dist_nll`` / ``dist_crps`` metrics
+  // desc = parametric probability distribution family: ``normal`` (``[loc, scale]``), ``student_t`` (``[loc, scale, df]`` with ``df > 2``), ``laplace`` (``[loc, scale]``), ``lognormal`` (``[loc, scale]`` of ``log(y)``), ``gamma`` (``[mean, shape]``), or ``negbin`` (``[mean, dispersion]``)
+  std::string dist_family = "normal";
+
+  // options = nll, crps
+  // alias = scoring_rule
+  // desc = used only in ``distributional`` application
+  // desc = proper scoring rule to minimize: ``nll`` (negative log-likelihood, all families) or ``crps`` (closed-form Continuous Ranked Probability Score, supported for ``normal`` and ``laplace``)
+  std::string dist_scoring_rule = "nll";
+
+  // alias = natural_gradient
+  // desc = used only in ``distributional`` application
+  // desc = if ``true``, use Fisher-information natural-gradient Hessians (NGBoost style); if ``false``, use observed second-derivative Hessians with positive floor (XGBoostLSS style)
+  bool dist_natural_gradient = true;
 
   // check = >0
   // desc = used only in ``lambdarank`` application
@@ -1067,6 +1421,22 @@ struct Config {
   // desc = *New in version 4.1.0*
   double lambdarank_position_bias_regularization = 0.0;
 
+  // check = >0.0
+  // desc = used only in ``query_softmax`` application
+  // desc = inverse-temperature scale beta applied to query scores inside the listwise softmax
+  double query_softmax_beta = 1.0;
+
+  // check = >0
+  // desc = used only in ``yetirank`` application
+  // desc = number of stochastic score-perturbed permutations averaged per query at each boosting round
+  int yetirank_permutations = 10;
+
+  // check = >0.0
+  // check = <=1.0
+  // desc = used only in ``yetirank`` application
+  // desc = geometric rank-position decay factor in ``(0, 1]`` applied to adjacent pairs ``(r, r + 1)`` as ``yetirank_decay^r``
+  double yetirank_decay = 0.85;
+
   #ifndef __NVCC__
   #pragma endregion
 
@@ -1085,6 +1455,7 @@ struct Config {
   // descl2 = ``l2``, square loss, aliases: ``mean_squared_error``, ``mse``, ``regression_l2``, ``regression``
   // descl2 = ``rmse``, root square loss, aliases: ``root_mean_squared_error``, ``l2_root``
   // descl2 = ``quantile``, `Quantile regression <https://en.wikipedia.org/wiki/Quantile_regression>`__
+  // descl2 = ``multi_quantile``, mean pinball loss across all ``quantile_alpha`` levels on raw (pre-rearrangement) quantile scores for ``multi_quantile`` regression (aliases: ``multiquantile``, ``quantile_multi``, ``multi_pinball``)
   // descl2 = ``mape``, `MAPE loss <https://en.wikipedia.org/wiki/Mean_absolute_percentage_error>`__, aliases: ``mean_absolute_percentage_error``
   // descl2 = ``huber``, `Huber loss <https://en.wikipedia.org/wiki/Huber_loss>`__
   // descl2 = ``fair``, `Fair loss <https://www.kaggle.com/c/allstate-claims-severity/discussion/24520>`__
@@ -1092,15 +1463,28 @@ struct Config {
   // descl2 = ``gamma``, negative log-likelihood for **Gamma** regression
   // descl2 = ``gamma_deviance``, residual deviance for **Gamma** regression
   // descl2 = ``tweedie``, negative log-likelihood for **Tweedie** regression
-  // descl2 = ``ndcg``, `NDCG <https://en.wikipedia.org/wiki/Discounted_cumulative_gain#Normalized_DCG>`__, aliases: ``lambdarank``, ``rank_xendcg``, ``xendcg``, ``xe_ndcg``, ``xe_ndcg_mart``, ``xendcg_mart``
+  // descl2 = ``aft_nll``, negative log-likelihood for **survival_aft** regression (aliases: ``aft-nloglik``, ``aft_nloglik``)
+  // descl2 = ``cox_nll``, Breslow negative partial log-likelihood for **survival_cox** (aliases: ``cox-nloglik``, ``cox_nloglik``)
+  // descl2 = ``c_index``, Harrell's concordance index for survival models (aliases: ``concordance_index``, ``harrell_c``)
+  // descl2 = ``rmse_with_uncertainty``, Gaussian negative log-likelihood for ``rmse_with_uncertainty`` regression (aliases: ``rmsewithuncertainty``, ``gaussian_nll``)
+  // descl2 = ``dist_nll``, negative log-likelihood for ``distributional`` regression (aliases: ``distributional``, ``dist``, ``ngboost``, ``lss``)
+  // descl2 = ``dist_crps``, closed-form Continuous Ranked Probability Score for ``distributional`` regression with ``normal`` or ``laplace`` family (alias: ``crps``)
+  // descl2 = ``era_corr``, mean per-era Pearson correlation across ``Dataset.era`` strata (higher is better, alias: ``era_correlation``)
+  // descl2 = ``era_sharpe``, per-era Pearson correlation Sharpe ratio ``mean(r_e) / std(r_e)`` across ``Dataset.era`` strata (higher is better)
+  // descl2 = ``ndcg``, `NDCG <https://en.wikipedia.org/wiki/Discounted_cumulative_gain#Normalized_DCG>`__, aliases: ``lambdarank``, ``rank_xendcg``, ``xendcg``, ``xe_ndcg``, ``xe_ndcg_mart``, ``xendcg_mart``, ``query_softmax``, ``querysmax``, ``query_smax``, ``listnet``, ``yetirank``, ``yeti_rank``
   // descl2 = ``map``, `MAP <https://makarandtapaswi.wordpress.com/2012/07/02/intuition-behind-average-precision-and-map/>`__, aliases: ``mean_average_precision``
   // descl2 = ``auc``, `AUC <https://en.wikipedia.org/wiki/Receiver_operating_characteristic#Area_under_the_curve>`__
   // descl2 = ``average_precision``, `average precision score <https://scikit-learn.org/stable/modules/generated/sklearn.metrics.average_precision_score.html>`__
   // descl2 = ``r2``, `R-squared <https://scikit-learn.org/stable/modules/generated/sklearn.metrics.r2_score.html>`__
-  // descl2 = ``binary_logloss``, `log loss <https://en.wikipedia.org/wiki/Cross_entropy>`__, aliases: ``binary``
+  // descl2 = ``binary_logloss``, `log loss <https://en.wikipedia.org/wiki/Cross_entropy>`__, aliases: ``binary``, ``fairgbm``, ``fair_binary``
   // descl2 = ``binary_error``, for one sample: ``0`` for correct classification, ``1`` for error classification
+  // descl2 = ``fpr_diff``, max-minus-min group False Positive Rate disparity across ``Dataset.constraint_group`` at ``fairness_threshold`` (aliases: ``fpr_parity``, ``predictive_equality``)
+  // descl2 = ``fnr_diff``, max-minus-min group False Negative Rate disparity across ``Dataset.constraint_group`` at ``fairness_threshold`` (aliases: ``fnr_parity``, ``equal_opportunity``)
+  // descl2 = ``equalized_odds_diff``, ``max(fpr_diff, fnr_diff)`` across ``Dataset.constraint_group`` at ``fairness_threshold`` (alias: ``equalized_odds``)
+  // descl2 = ``demographic_parity_diff``, max-minus-min group Positive Prediction Rate disparity across ``Dataset.constraint_group`` at ``fairness_threshold`` (aliases: ``demographic_parity``, ``statistical_parity``)
   // descl2 = ``auc_mu``, `AUC-mu <https://proceedings.mlr.press/v97/kleiman19a.html>`__
   // descl2 = ``multi_logloss``, log loss for multi-class classification, aliases: ``multiclass``, ``softmax``, ``multiclassova``, ``multiclass_ova``, ``ova``, ``ovr``
+  // descl2 = ``multi_binary_logloss``, mean binary log loss across all ``[num_data, num_class]`` targets for ``multi_label`` classification, aliases: ``multi_label``, ``multilabel``, ``multi_binary``, ``binary_multi``, ``multilabel_logloss``
   // descl2 = ``multi_error``, error rate for multi-class classification
   // descl2 = ``cross_entropy``, cross-entropy (with optional linear weights), aliases: ``xentropy``
   // descl2 = ``cross_entropy_lambda``, "intensity-weighted" cross-entropy, aliases: ``xentlambda``
@@ -1208,11 +1592,12 @@ struct Config {
   // desc = if ``0``, only 1 GPU will be used
   // desc = used in both single-machine and distributed learning applications
   // desc = in distributed learning application, each machine can use different number of GPUs
+  // desc = **Note**: with ``device_type="cuda"``, ``num_gpu>1`` supports ``boosting=gbdt``, ``rf``, and ``dart`` (with GPU-native Philox row bagging), and does not support ``data_sample_strategy=goss``, ``data_sample_strategy=mvs``, ``rf_breiman_leaves=true``, or row-partitioned ``bagging_by_query=true`` (set ``num_gpu=1``, or ``tree_learner=feature`` for ``bagging_by_query``)
   // desc = **Note**: ``num_gpu>1`` loads ``libnccl.so.2`` at runtime; install it with the ``multigpu`` extra (``pip install "falcata[multigpu]"``, which pins ``nvidia-nccl-cu12``), or an NCCL 2.x wheel that installs into ``nvidia/nccl/lib`` (e.g. ``nvidia-nccl-cu13``), or a system ``libnccl.so.2`` on the loader path; both wheels verified on the CUDA 13 wheel
-  // desc = **Note**: if ``libnccl.so.2`` is not found, training logs a warning and continues on one GPU; it does not stop
-  // desc = **Note**: with quantized gradients (``quant_mode`` other than ``none``, e.g. via ``use_quantized_grad=true`` or ``deterministic=true``; the default ``quant_mode=auto`` resolves to ``none`` otherwise) multi-GPU needs a depth-limited configuration (a positive ``max_depth`` with ``2^max_depth <= num_leaves + 1``, or ``num_leaves=2`` with any ``max_depth``) and no forced splits, and is unavailable with CEGB; otherwise training stops with the Fatal "multi-GPU + quantized gradients requires the hybrid level flow". Example: ``num_leaves=127`` needs ``max_depth<=7``
-  // desc = **Note**: ranks exchange histograms over host-staged NCCL transport (the trainer sets ``NCCL_P2P_DISABLE=1`` and logs a warning); multi-GPU is for data that does not fit one card, not for speed: on small data it is several times slower than one GPU
-  // desc = **Note**: models from ``num_gpu>1`` differ from single-GPU models (histogram reduction order) and are not guaranteed run-to-run deterministic (see ``deterministic``)
+  // desc = **Note**: for supported ``boosting=gbdt``, ``rf``, and ``dart`` configurations, if ``libnccl.so.2`` is not found, training logs a warning and continues on one GPU; it does not stop
+  // desc = **Note**: with explicit quantized gradients (``quant_mode`` other than ``none`` or ``use_quantized_grad=true``), multi-GPU data-parallel training needs a depth-limited configuration (a positive ``max_depth`` with ``2^max_depth <= num_leaves + 1``, or ``num_leaves=2`` with any ``max_depth``), no forced splits, no per-node feature sampling, and no CEGB; otherwise training stops with the Fatal "multi-GPU + quantized gradients requires the hybrid level flow". With ``deterministic=true`` and ``quant_mode=auto``, unsupported multi-GPU data-parallel shapes stay non-quantized with a warning instead of failing. Example: ``num_leaves=127`` needs ``max_depth<=7``
+  // desc = **Note**: ranks exchange histograms via NCCL (ReduceScatter plus split AllGather when eligible, falling back to AllReduce) using NCCL's default transport unless you explicitly export ``NCCL_P2P_DISABLE=1``. Multi-GPU scaling is strongest on very large datasets (e.g., 50M–200M rows) or batched multi-model ensembles/CV; on small datasets or very fast single-GPU workloads, collective launch overhead dominates
+  // desc = **Note**: with quantized gradients (``quant_mode="fixedpoint"``) and constant-Hessian objectives (e.g., L2 regression), ``num_gpu>1`` typically matches ``num_gpu=1`` closely or bit-for-bit because integer histogram sums are order-invariant; per-chunk root-sum FP64 reduction, ``quant_train_renew_leaf=true`` (supported under multi-GPU via cross-rank leaf-stat all-reduce), and non-quantized floating-point reductions can differ slightly across rank counts due to cross-rank summation order (see ``deterministic``)
   int num_gpu = 1;
 
   // desc = floating-point precision of CUDA histogram accumulation and split-gain math (Falcata)
@@ -1257,6 +1642,10 @@ struct Config {
   // SaveModelToString: a model trained wherever stays device-portable)
   bool device_type_from_auto = false;
 
+  // Tracks focal_gamma provenance: 0 = unset default, 1 = implicit 2.0 from focal alias, 2 = explicit user value.
+  // Only an implicit alias default is cleared/filled across objective resets; explicit values (including 0.0) are preserved.
+  uint8_t focal_gamma_source = 0;
+
   size_t file_load_progress_interval_bytes = size_t(10) * 1024 * 1024 * 1024;
 
   bool is_parallel = false;
@@ -1288,6 +1677,19 @@ struct Config {
   std::vector<std::vector<int>> interaction_constraints_vector;
   static const std::unordered_map<std::string, std::string>& ParameterTypes();
   static const std::string DumpAliases();
+  /*! \brief Validate parameter keys without mutating log level or allocating bins/accelerator memory. */
+  FALCATA_EXPORT static void ValidateParameters(const char* parameters);
+  /*! \brief Validate an array of raw parameter keys (plus optional values) when strict_flag != 0. */
+  FALCATA_EXPORT static void ValidateParameterKeys(int32_t num_keys, const char* const* keys,
+                                                   const char* const* values, int32_t strict_flag);
+  /*! \brief Check all keys in an already-parsed map when strict_params is enabled; fatal on unknown keys. */
+  FALCATA_EXPORT static void CheckStrictUnknownKeys(const std::unordered_map<std::string, std::string>& params);
+  /*! \brief Return true if strict_params (or strict_parameter_validation) is enabled in params. */
+  FALCATA_EXPORT static bool IsStrictParamsEnabled(const std::unordered_map<std::string, std::string>& params);
+  /*! \brief Return a helpful suggestion for an unknown parameter key (optionally informed by its value). */
+  FALCATA_EXPORT static std::string UnknownParameterHint(const std::string& key, const std::string& value = "");
+  /*! \brief Validate that multi-GPU CUDA training is not paired with unsupported boosting or sampling modes. */
+  void CheckMultiGPUBoostingSupport() const;
 
  private:
   void CheckParamConflict(const std::unordered_map<std::string, std::string>& params);
@@ -1361,7 +1763,9 @@ inline bool Config::SortAlias(const std::string& x, const std::string& y) {
 
 struct ParameterAlias {
   static void KeyAliasTransform(std::unordered_map<std::string, std::string>* params) {
+    const bool strict_mode = Config::IsStrictParamsEnabled(*params);
     std::unordered_map<std::string, std::string> tmp_map;
+    std::vector<std::string> unknown_keys;
     for (const auto& pair : *params) {
       auto alias = Config::alias_table().find(pair.first);
       if (alias != Config::alias_table().end()) {  // found alias
@@ -1381,7 +1785,16 @@ struct ParameterAlias {
           tmp_map.emplace(alias->second, pair.first);
         }
       } else if (Config::parameter_set().find(pair.first) == Config::parameter_set().end()) {
-        Log::Warning("Unknown parameter: %s", pair.first.c_str());
+        unknown_keys.push_back(pair.first);
+      }
+    }
+    if (!unknown_keys.empty()) {
+      if (strict_mode) {
+        Config::CheckStrictUnknownKeys(*params);
+      } else {
+        for (const auto& k : unknown_keys) {
+          Log::Warning("Unknown parameter: %s", k.c_str());
+        }
       }
     }
     for (const auto& pair : tmp_map) {
@@ -1406,19 +1819,48 @@ inline std::string ParseObjectiveAlias(const std::string& type) {
   } else if (type == std::string("regression_l1") || type == std::string("mean_absolute_error")
     || type == std::string("l1") || type == std::string("mae")) {
     return "regression_l1";
+  } else if (type == std::string("focal") || type == std::string("binary_focal") || type == std::string("focal_loss")) {
+    return "binary";
+  } else if (type == std::string("fairgbm") || type == std::string("fair_binary")) {
+    return "fairgbm";
   } else if (type == std::string("multiclass") || type == std::string("softmax")) {
     return "multiclass";
   } else if (type == std::string("multiclassova") || type == std::string("multiclass_ova") || type == std::string("ova") || type == std::string("ovr")) {
     return "multiclassova";
+  } else if (type == std::string("multi_label") || type == std::string("multilabel")
+             || type == std::string("multi_binary") || type == std::string("binary_multi")) {
+    return "multi_label";
   } else if (type == std::string("xentropy") || type == std::string("cross_entropy")) {
     return "cross_entropy";
   } else if (type == std::string("xentlambda") || type == std::string("cross_entropy_lambda")) {
     return "cross_entropy_lambda";
   } else if (type == std::string("mean_absolute_percentage_error") || type == std::string("mape")) {
     return "mape";
+  } else if (type == std::string("survival_aft") || type == std::string("survival:aft") || type == std::string("aft")) {
+    return "survival_aft";
+  } else if (type == std::string("survival_cox") || type == std::string("survival:cox") || type == std::string("cox")) {
+    return "survival_cox";
+  } else if (type == std::string("rmse_with_uncertainty") || type == std::string("rmsewithuncertainty")
+             || type == std::string("gaussian_nll")) {
+    return "rmse_with_uncertainty";
+  } else if (type == std::string("distributional") || type == std::string("dist")
+             || type == std::string("ngboost") || type == std::string("lss")) {
+    return "distributional";
+  } else if (type == std::string("era_corr") || type == std::string("era_correlation")) {
+    return "era_corr";
+  } else if (type == std::string("era_sharpe")) {
+    return "era_sharpe";
+  } else if (type == std::string("multi_quantile") || type == std::string("multiquantile")
+             || type == std::string("quantile_multi")) {
+    return "multi_quantile";
   } else if (type == std::string("rank_xendcg") || type == std::string("xendcg") || type == std::string("xe_ndcg")
              || type == std::string("xe_ndcg_mart") || type == std::string("xendcg_mart")) {
     return "rank_xendcg";
+  } else if (type == std::string("query_softmax") || type == std::string("querysmax")
+             || type == std::string("query_smax") || type == std::string("listnet")) {
+    return "query_softmax";
+  } else if (type == std::string("yetirank") || type == std::string("yeti_rank")) {
+    return "yetirank";
   } else if (type == std::string("none") || type == std::string("null") || type == std::string("custom") || type == std::string("na")) {
     return "custom";
   }
@@ -1432,15 +1874,33 @@ inline std::string ParseMetricAlias(const std::string& type) {
     return "rmse";
   } else if (type == std::string("regression_l1") || type == std::string("l1") || type == std::string("mean_absolute_error") || type == std::string("mae")) {
     return "l1";
-  } else if (type == std::string("binary_logloss") || type == std::string("binary")) {
+  } else if (type == std::string("binary_logloss") || type == std::string("binary")
+             || type == std::string("fairgbm") || type == std::string("fair_binary")) {
     return "binary_logloss";
+  } else if (type == std::string("fpr_diff") || type == std::string("fpr_parity") || type == std::string("predictive_equality")) {
+    return "fpr_diff";
+  } else if (type == std::string("fnr_diff") || type == std::string("fnr_parity") || type == std::string("equal_opportunity")) {
+    return "fnr_diff";
+  } else if (type == std::string("equalized_odds_diff") || type == std::string("equalized_odds")) {
+    return "equalized_odds_diff";
+  } else if (type == std::string("demographic_parity_diff") || type == std::string("demographic_parity")
+             || type == std::string("statistical_parity")) {
+    return "demographic_parity_diff";
+  } else if (type == std::string("focal") || type == std::string("binary_focal") || type == std::string("focal_loss")) {
+    return "binary_focal";
   } else if (type == std::string("ndcg") || type == std::string("lambdarank") || type == std::string("rank_xendcg")
-             || type == std::string("xendcg") || type == std::string("xe_ndcg") || type == std::string("xe_ndcg_mart") || type == std::string("xendcg_mart")) {
+             || type == std::string("xendcg") || type == std::string("xe_ndcg") || type == std::string("xe_ndcg_mart") || type == std::string("xendcg_mart")
+             || type == std::string("query_softmax") || type == std::string("querysmax") || type == std::string("query_smax") || type == std::string("listnet")
+             || type == std::string("yetirank") || type == std::string("yeti_rank")) {
     return "ndcg";
   } else if (type == std::string("map") || type == std::string("mean_average_precision")) {
     return "map";
   } else if (type == std::string("multi_logloss") || type == std::string("multiclass") || type == std::string("softmax") || type == std::string("multiclassova") || type == std::string("multiclass_ova") || type == std::string("ova") || type == std::string("ovr")) {
     return "multi_logloss";
+  } else if (type == std::string("multi_binary_logloss") || type == std::string("multi_label")
+             || type == std::string("multilabel") || type == std::string("multi_binary")
+             || type == std::string("binary_multi") || type == std::string("multilabel_logloss")) {
+    return "multi_binary_logloss";
   } else if (type == std::string("xentropy") || type == std::string("cross_entropy")) {
     return "cross_entropy";
   } else if (type == std::string("xentlambda") || type == std::string("cross_entropy_lambda")) {
@@ -1449,6 +1909,29 @@ inline std::string ParseMetricAlias(const std::string& type) {
     return "kullback_leibler";
   } else if (type == std::string("mean_absolute_percentage_error") || type == std::string("mape")) {
     return "mape";
+  } else if (type == std::string("aft_nll") || type == std::string("aft-nloglik") || type == std::string("aft_nloglik")
+             || type == std::string("survival_aft") || type == std::string("survival:aft") || type == std::string("aft")) {
+    return "aft_nll";
+  } else if (type == std::string("cox_nll") || type == std::string("cox-nloglik") || type == std::string("cox_nloglik")
+             || type == std::string("survival_cox") || type == std::string("survival:cox") || type == std::string("cox")) {
+    return "cox_nll";
+  } else if (type == std::string("c_index") || type == std::string("concordance_index") || type == std::string("harrell_c")) {
+    return "c_index";
+  } else if (type == std::string("rmse_with_uncertainty") || type == std::string("rmsewithuncertainty")
+             || type == std::string("gaussian_nll")) {
+    return "rmse_with_uncertainty";
+  } else if (type == std::string("era_corr") || type == std::string("era_correlation")) {
+    return "era_corr";
+  } else if (type == std::string("era_sharpe")) {
+    return "era_sharpe";
+  } else if (type == std::string("dist_nll") || type == std::string("distributional")
+             || type == std::string("dist") || type == std::string("ngboost") || type == std::string("lss")) {
+    return "dist_nll";
+  } else if (type == std::string("dist_crps") || type == std::string("crps")) {
+    return "dist_crps";
+  } else if (type == std::string("multi_quantile") || type == std::string("multiquantile")
+             || type == std::string("quantile_multi") || type == std::string("multi_pinball")) {
+    return "multi_quantile";
   } else if (type == std::string("none") || type == std::string("null") || type == std::string("custom") || type == std::string("na")) {
     return "custom";
   }

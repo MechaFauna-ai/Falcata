@@ -26,7 +26,10 @@ size_t NonquantFixedStaticSharedBytes() {
   cudaFuncAttributes attrs_prescale;
   CUDASUCCESS_OR_FATAL(cudaFuncGetAttributes(&attrs_prescale,
     CUDAConstructHistogramDenseBatchedKernel<uint8_t, nq_fixed_t, DP_SHARED_HIST_SIZE, false, false, false, true>));
-  return std::max(attrs.sharedSizeBytes, attrs_prescale.sharedSizeBytes);
+  cudaFuncAttributes attrs_sparse;
+  CUDASUCCESS_OR_FATAL(cudaFuncGetAttributes(&attrs_sparse,
+    CUDAConstructHistogramSparseBatchedKernel<uint8_t, uint32_t, nq_fixed_t, DP_SHARED_HIST_SIZE, false, true>));
+  return std::max({attrs.sharedSizeBytes, attrs_prescale.sharedSizeBytes, attrs_sparse.sharedSizeBytes});
 }
 
 }  // namespace Falcata

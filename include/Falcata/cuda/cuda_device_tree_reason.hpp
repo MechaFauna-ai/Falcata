@@ -52,10 +52,10 @@ namespace Falcata {
   X(kLinearBudget, "linear_budget", "20")                 /* linear trees, budget-limited */           \
   X(kNumLeavesLe2, "num_leaves_le_2", "21")               /* non-quantized stumps */                   \
   X(kNonquantSelective, "nonquant_selective", "5")        /* quant_mode=none, budget-limited */        \
-  X(kNonquantOnesync, "nonquant_onesync", "4")   /* quant_mode=none, depth > 11 or num_leaves > 2047 */ \
-  X(kLambdaL1, "lambda_l1", "13")                         /* non-quantized, or per-node masks */       \
-  X(kPathSmooth, "path_smooth", "13")                     /* non-quantized, or per-node masks */       \
-  X(kCategorical, "categorical", "6")    /* non-quantized; a cap past the inner stride; prefix= */        \
+  X(kNonquantOnesync, "nonquant_onesync", "4")   /* retired: depth-limited quant_mode=none has no depth/leaf cap */ \
+  X(kLambdaL1, "lambda_l1", "13")                         /* retired: level finders handle L1 */       \
+  X(kPathSmooth, "path_smooth", "13")                     /* retired: level finders handle smooth */   \
+  X(kCategorical, "categorical", "6")                     /* cap past inner stride; selective prefix */ \
   X(kBynodeHostMasks, "bynode_host_masks", "7")           /* in the bound, device masks unusable */    \
   X(kBynodeOutsideBound, "bynode_outside_bound", "7")     /* per-node masks outside the depth bound */ \
   X(kSelectiveUnbounded, "selective_unbounded", "3")      /* max_depth <= 0 */                         \

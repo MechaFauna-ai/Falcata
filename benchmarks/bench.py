@@ -212,11 +212,20 @@ def numerai_metrics(preds, y, era):
 
 
 def quality_metrics(task, preds, y, extra):
-    from sklearn.metrics import accuracy_score, log_loss, roc_auc_score
+    from sklearn.metrics import accuracy_score, average_precision_score, log_loss, roc_auc_score, roc_curve
 
     if task == "binary":
-        auc = roc_auc_score(y, preds)
-        return {"auc": float(auc), "sane": bool(auc > 0.55)}
+        auc = float(roc_auc_score(y, preds))
+        pr_auc = float(average_precision_score(y, preds))
+        fpr, tpr, _ = roc_curve(y, preds)
+        idx = np.searchsorted(fpr, 0.05, side="right") - 1
+        tpr_at_5fpr = float(tpr[max(0, idx)]) if len(tpr) else 0.0
+        return {
+            "auc": auc,
+            "pr_auc": pr_auc,
+            "tpr_at_5fpr": tpr_at_5fpr,
+            "sane": bool(auc > 0.55),
+        }
     if task == "multiclass":
         acc = accuracy_score(y, preds.argmax(axis=1))
         ll = log_loss(y, preds, labels=list(range(preds.shape[1])))

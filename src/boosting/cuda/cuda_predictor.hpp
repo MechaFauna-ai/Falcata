@@ -106,6 +106,7 @@ struct DeviceForestView {
   const int32_t* linear_feature = nullptr;
   const double2* node_zero_frac = nullptr;       // [total_nodes]: {left, right} cover fractions (TreeSHAP)
   const uint8_t* tree_has_zero_cover = nullptr;  // [num_trees]: 1 if any node or child in the tree has count <= 0
+  const uint8_t* tree_quad_order = nullptr;      // [num_trees]: Gauss-Legendre order in {4, 8, 16, 32}
   const double* tree_expected = nullptr;         // [num_trees]: Tree::ExpectedValue (TreeSHAP)
   const CompactSlot<T>* slots = nullptr;      // the compact layout, or nullptr when the model does not fit it
   const int32_t* slot_start = nullptr;        // [num_trees]: the tree's first slot; ~slot for a single-leaf tree
@@ -219,9 +220,65 @@ struct ScalarOutputConversion {
   int kind = Boosting::OutputConversion::kNone;
 };
 
+/*!
+ * \brief Early-stopping configuration for GPU prediction (matches CPU CreatePredictionEarlyStopInstance).
+ *        Active iff mode != kNone && round_period > 0 && round_period <= num_iteration.
+ */
+struct EarlyStopConfig {
+  enum Mode : int { kNone = 0, kBinary = 1, kMulticlass = 2 };
+  Mode mode = kNone;
+  int round_period = 0;
+  double margin_threshold = 0.0;
+
+  __host__ __device__ bool IsActive(int num_iteration) const {
+    return mode != kNone && round_period > 0 && round_period <= num_iteration;
+  }
+};
+
+/*! \brief Launch plan for scalar-tree early-stopping prediction kernels */
+struct EarlyStopPlan {
+  enum Kernel { kTile, kWarpGroup, kWarpRow } kernel = kTile;
+  int tile_rows = 16;        // kTile: rows/block (<= 32); kWarpGroup: rows/warp (<= 8); kWarpRow: warps/block
+  int sub_iters = 10;        // kTile / kWarpGroup: iterations per sub-chunk (sub_trees = sub_iters * K)
+  int block_threads = 128;   // threads per block (multiple of 32)
+  int stage_cols = 0;        // model features to stage when stage_rows is true
+  bool stage_rows = true;
+  bool compact = false;      // walk CompactSlot layout when the model fits it
+  size_t warp_smem_bytes = 0;  // kWarpGroup: per-warp SMEM stride (16-byte aligned)
+  size_t shared_bytes = 0;   // dynamic shared memory bytes for the launch
+};
+
 /*! \brief in-place device-side output conversion for built-in objectives (cuda_predictor.cu) */
 void LaunchConvertOutputKernel(double* out, int64_t num_row, int num_output,
                                const Boosting::OutputConversion& conv, cudaStream_t stream);
+
+/*! \brief in-place cumulative prefix sum over K virtual ensemble segments stored as [K][num_row][num_output] */
+void LaunchVirtualEnsemblePrefixSumKernel(double* segments, int64_t num_row, int num_members,
+                                          int num_output, cudaStream_t stream);
+
+/*! \brief transpose virtual ensemble members from [K][num_row][num_output] to [num_row][K][num_output] */
+void LaunchVirtualEnsembleTransposeKernel(const double* members_kmc, double* out_rmc,
+                                          int64_t num_row, int num_members, int num_output,
+                                          cudaStream_t stream);
+
+/*! \brief reduce virtual ensemble members [K][num_row][num_output] into [num_row][out_width] uncertainty summary */
+void LaunchVirtualEnsembleUncertaintyKernel(const double* members_kmc, double* out,
+                                            int64_t num_row, int num_members, int num_output,
+                                            Boosting::VirtualUncertaintyKind kind,
+                                            cudaStream_t stream);
+
+/*! \brief propagate PGBM (mean, var) in exact tree order from [num_row][num_trees] leaf indices */
+void LaunchPGBMPropagateKernel(const int32_t* leaf_indices,
+                               const int64_t* leaf_offsets,
+                               const double* leaf_values,
+                               const double* leaf_vars,
+                               int64_t num_row,
+                               int num_trees,
+                               double tree_correlation,
+                               double init_var,
+                               const Boosting::OutputConversion& conv,
+                               double* out_mean_var,
+                               cudaStream_t stream);
 
 /*! \brief launchers (cuda_predictor*.cu); out is row-major [num_row][num_output] doubles */
 template <typename TIn, typename TThr>
@@ -231,9 +288,15 @@ void LaunchPredictRawKernel(const DeviceForestView<TThr>& forest, const DeviceRo
                             cudaStream_t stream);
 
 template <typename TIn, typename TThr>
+void LaunchPredictEarlyStopKernel(const DeviceForestView<TThr>& forest, const DeviceRows<TIn>& rows, int tree_begin,
+                                  int num_iteration, int num_tree_per_iteration, const EarlyStopPlan& plan,
+                                  const EarlyStopConfig& early_stop, const ScalarOutputConversion& conv, double* out,
+                                  cudaStream_t stream);
+
+template <typename TIn, typename TThr>
 void LaunchPredictVectorKernel(const DeviceForestView<TThr>& forest, const DeviceRows<TIn>& rows, int tree_begin,
-                               int num_tree, int num_output, int sms, size_t max_shared, double* out,
-                               cudaStream_t stream);
+                               int num_tree, int num_output, int sms, size_t max_shared,
+                               const EarlyStopConfig& early_stop, double* out, cudaStream_t stream);
 
 /*!
  * \brief One model's prediction in a batched launch (LaunchPredictPairwiseJobs): the default mode on rows of its own,
@@ -301,31 +364,42 @@ void LaunchPredictLeafKernel(const DeviceForestView<TThr>& forest, const DeviceR
                              int num_tree, const LeafPlan& plan, int32_t* out, cudaStream_t stream);
 size_t LeafSharedBytes(const LeafPlan& plan, size_t input_elem);
 
-/*! \brief launch plan for PredictContribKernel */
+/*! \brief launch plan for Quadrature-TreeSHAP PredictContrib / PredictInteractions kernels */
 struct ContribPlan {
-  int block_threads = 32;    // threads per block (one warp: 32)
-  bool warp_coop = false;    // one 32-lane warp cooperates on a single (row, output) (max_depth <= 31)
-  bool smem_path = false;    // path + DFS frame stack live in shared memory (no global scratch needed)
-  bool stage_rows = false;   // input rows staged in shared memory
-  bool stage_phi = false;    // per-thread feature contributions staged in shared memory
-  size_t shared_bytes = 0;   // total dynamic shared memory bytes for the launch
+  int block_threads = 32;        // threads per block (one warp: 32)
+  bool smem_path = false;        // DFS frame + quadrature vectors live in shared memory (no global scratch needed)
+  bool stage_phi = false;        // per-row first-order feature contributions staged in shared memory
+  size_t shared_bytes = 0;       // dynamic shared memory bytes for the launch
+  size_t max_shared_limit = 0;   // stable device dynamic shared memory ceiling for cudaFuncSetAttribute
 };
 
 /*!
- * \brief Feature contributions (TreeSHAP, Tree::PredictContrib) of rows [0, rows.num_row): out is row-major
- *        [num_row][num_tree_per_iteration][num_feature + 1]; when !plan.smem_path, scratch holds warp-coalesced
- *        SoA path and frame buffers (ContribScratchWarpBytes per 32-row warp and output).
+ * \brief Feature contributions (Quadrature-TreeSHAP, Tree::PredictContrib) of rows [0, rows.num_row): out is row-major
+ *        [num_row][num_tree_per_iteration][num_feature + 1]. Bit-identical to CPU Tree::PredictContrib.
  */
 template <typename TIn, typename TThr>
 void LaunchPredictContribKernel(const DeviceForestView<TThr>& forest, const DeviceRows<TIn>& rows, int tree_begin,
                                 int num_iteration, int num_tree_per_iteration, int num_feature,
                                 const ContribPlan& plan, double* out, void* scratch, cudaStream_t stream);
+
+/*!
+ * \brief Pairwise SHAP interaction values (Quadrature-TreeSHAP, Tree::PredictInteractions) of rows [0, rows.num_row):
+ *        out is row-major [num_row][num_tree_per_iteration][num_feature + 1][num_feature + 1].
+ *        Bit-identical to CPU Tree::PredictInteractions.
+ */
+template <typename TIn, typename TThr>
+void LaunchPredictInteractionsKernel(const DeviceForestView<TThr>& forest, const DeviceRows<TIn>& rows, int tree_begin,
+                                     int num_iteration, int num_tree_per_iteration, int num_feature,
+                                     const ContribPlan& plan, double* out, void* scratch, cudaStream_t stream);
 size_t ContribScratchWarpBytes(int max_depth);
 
 /*! \brief shared memory a kTileWs launch needs, and the most the device grants a block */
 size_t TileWsSharedBytes(const PredictPlan& plan, int num_col, size_t input_elem, int num_tree_per_iteration);
 size_t MaxSharedBytesPerBlock();
 
+class CUDADeviceCatCTRPool;
+class CUDADeviceFeaturePool;
+class CUDADeviceObliquePool;
 class CUDAPackedForest;
 class CUDAPredictor;
 
@@ -339,6 +413,7 @@ struct CUDAPredictJob {
   int32_t num_col = 0;
   int64_t row_stride = 0;
   int64_t col_stride = 0;
+  EarlyStopConfig early_stop;
   void* out = nullptr;                  // doubles [num_row][num_output], where the input is (host or device)
 };
 
@@ -351,10 +426,12 @@ struct CUDAPredictRequest {
   int64_t row_stride = 0;       // in elements; host inputs must be C or F contiguous
   int64_t col_stride = 0;
   bool on_device = false;       // data and out are device pointers (else host pointers)
+  bool out_on_device = false;   // when !on_device, write raw/normal output directly to a device pointer (no D2H copy)
   int predict_type = 0;         // C_API_PREDICT_NORMAL, _RAW_SCORE or _LEAF_INDEX
   int device_id = -1;           // host inputs: the device to use (-1: the current device)
   cudaStream_t stream = nullptr;  // device inputs: the stream the input was written on
   bool deterministic = false;   // raw scores: sum in tree order (bit-identical to the CPU), else the pairwise sum
+  EarlyStopConfig early_stop;
   void* out = nullptr;          // doubles [num_row][num_output], or int32 [num_row][num_tree] for leaf indices
 };
 
@@ -368,6 +445,12 @@ class CUDAPredictor {
   ~CUDAPredictor();
   void Predict(const Boosting* boosting, const Boosting::PredictRange& range, const CUDAPredictRequest& request,
                CUDAPredictStats* stats);
+  void PredictVirtualEnsemble(const Boosting* boosting, const std::vector<int>& endpoints,
+                              int ve_predict_type, bool raw_score,
+                              const CUDAPredictRequest& request, CUDAPredictStats* stats);
+  void PredictPGBM(const Boosting* boosting, const Boosting::PredictRange& range,
+                   double tree_correlation, double init_var, bool raw_score,
+                   const CUDAPredictRequest& request, CUDAPredictStats* stats);
   void Invalidate();
   /*!
    * \brief whether a packed copy of the model is kept for `device_id` (-1: the current device), in any layout; false
@@ -394,11 +477,22 @@ class CUDAPredictor {
  private:
   std::shared_ptr<const CUDAPackedForest> GetForest(const Boosting* boosting, int device_id, bool double_thresholds,
                                                     bool compact);
+  std::shared_ptr<const CUDADeviceCatCTRPool> GetCatCTRPool(const Boosting* boosting, int device_id);
+  std::shared_ptr<const CUDADeviceFeaturePool> GetFeaturePool(const Boosting* boosting, int device_id);
+  std::shared_ptr<const CUDADeviceObliquePool> GetObliquePool(const Boosting* boosting, int device_id);
   std::mutex mutex_;
   // (device, double thresholds, compact layout)
   std::map<std::tuple<int, bool, bool>, std::shared_ptr<const CUDAPackedForest>> forests_;
+  // device -> cached device-resident copy of boosting's EmbeddedCatCTRPool
+  std::map<int, std::shared_ptr<const CUDADeviceCatCTRPool>> cat_ctr_pools_;
+  // device -> cached device-resident copy of boosting's EmbeddedFeaturePool
+  std::map<int, std::shared_ptr<const CUDADeviceFeaturePool>> feature_pools_;
+  // device -> cached device-resident copy of boosting's EmbeddedObliquePool
+  std::map<int, std::shared_ptr<const CUDADeviceObliquePool>> oblique_pools_;
   std::mutex scratch_mutex_;
-  // (device, stream lane, use): 0=pairwise span sums, 1=host input chunk, 2=host output chunk, 3=TreeSHAP scratch
+  // (device, stream lane, use): 0=pairwise span sums, 1=host input chunk, 2=host output chunk,
+  // 3=TreeSHAP scratch, 4=augmented oblique input chunk, 5=augmented CatCTR input chunk,
+  // 6=augmented FeaturePool input chunk
   std::map<std::tuple<int, int, int>, std::unique_ptr<CUDAVector<char>>> scratch_;
   std::map<std::pair<int, int>, cudaStream_t> streams_;   // (device, lane): the chunk streams of host inputs
 };

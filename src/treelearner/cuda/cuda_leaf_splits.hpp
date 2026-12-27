@@ -266,6 +266,10 @@ class CUDALeafSplits: public NCCLInfo {
       return CalculateSplittedLeafOutput<false, false, T>(
           sum_gradients, sum_hessians, l1, l2, path_smooth, max_delta_step, num_data, parent_output);
     } else {
+      if (!(l1 > static_cast<T>(0)) && !(path_smooth > static_cast<T>(0))) {
+        return CalculateSplittedLeafOutput<false, false, T>(
+            sum_gradients, sum_hessians, l1, l2, path_smooth, max_delta_step, num_data, parent_output);
+      }
       const T g = (l1 > static_cast<T>(0)) ? SplitGainMath::ThresholdL1(sum_gradients, l1) : sum_gradients;
       T ret = CalculateSplittedLeafOutput<false, false, T>(
           g, sum_hessians, static_cast<T>(0), l2, static_cast<T>(0), max_delta_step, num_data, parent_output);
@@ -283,7 +287,10 @@ class CUDALeafSplits: public NCCLInfo {
     if constexpr (!USE_REG) {
       return GetLeafGainGivenOutput<false, T>(sum_gradients, sum_hessians, l1, l2, output);
     } else {
-      const T g = (l1 > static_cast<T>(0)) ? SplitGainMath::ThresholdL1(sum_gradients, l1) : sum_gradients;
+      if (!(l1 > static_cast<T>(0))) {
+        return GetLeafGainGivenOutput<false, T>(sum_gradients, sum_hessians, l1, l2, output);
+      }
+      const T g = SplitGainMath::ThresholdL1(sum_gradients, l1);
       return SplitGainMath::LeafGainGivenOutput<false, T>(g, sum_hessians, static_cast<T>(0), l2, output);
     }
   }
@@ -296,6 +303,10 @@ class CUDALeafSplits: public NCCLInfo {
       return GetLeafGain<false, false, T>(
           sum_gradients, sum_hessians, l1, l2, path_smooth, max_delta_step, num_data, parent_output);
     } else {
+      if (!(l1 > static_cast<T>(0)) && !(path_smooth > static_cast<T>(0))) {
+        return GetLeafGain<false, false, T>(
+            sum_gradients, sum_hessians, l1, l2, path_smooth, max_delta_step, num_data, parent_output);
+      }
       const T g = (l1 > static_cast<T>(0)) ? SplitGainMath::ThresholdL1(sum_gradients, l1) : sum_gradients;
       if (!(max_delta_step > static_cast<T>(0)) && !(path_smooth > static_cast<T>(0))) {
         return SplitGainMath::LeafGain<false, false, false, T>(
@@ -357,6 +368,14 @@ class CUDALeafSplits: public NCCLInfo {
                                               double parent_output,
                                               double constraint_min, double constraint_max,
                                               int8_t monotone_constraint) {
+    if constexpr (USE_REG) {
+      if (!(l1 > 0.0) && !(path_smooth > 0.0)) {
+        return GetSplitGainsMCReg<false>(
+            sum_left_gradients, sum_left_hessians, sum_right_gradients, sum_right_hessians,
+            l1, l2, path_smooth, max_delta_step, left_count, right_count, parent_output,
+            constraint_min, constraint_max, monotone_constraint);
+      }
+    }
     const double left_output = CalculateSplittedLeafOutputMCReg<USE_REG>(
         sum_left_gradients, sum_left_hessians, l1, l2, path_smooth, max_delta_step, left_count,
         parent_output, constraint_min, constraint_max);
@@ -391,6 +410,8 @@ class CUDALeafSplits: public NCCLInfo {
     const score_t* hess_scale,
     const bool precomputed_chunk_sums);
 
+  void EnsureNCCLResources();
+
   // Host memory
   data_size_t num_data_;
   int num_blocks_init_from_gradients_;
@@ -400,11 +421,15 @@ class CUDALeafSplits: public NCCLInfo {
   CUDAVector<double> cuda_sum_of_gradients_buffer_;
   CUDAVector<double> cuda_sum_of_hessians_buffer_;
   CUDAVector<int64_t> cuda_sum_of_gradients_hessians_buffer_;
+  CUDAVector<double> cuda_nccl_sum_buf_;
 
   // CUDA memory, held by other object
   const score_t* cuda_gradients_;
   const score_t* cuda_hessians_;
   cudaStream_t stream_ = nullptr;
+  cudaStream_t nccl_stream_ = nullptr;
+  cudaEvent_t nccl_ready_event_ = nullptr;
+  cudaEvent_t nccl_done_event_ = nullptr;
 };
 
 }  // namespace Falcata

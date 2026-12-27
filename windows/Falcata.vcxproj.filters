@@ -13,6 +13,12 @@
     <Filter Include="src\boosting">
       <UniqueIdentifier>{43be32f9-227b-4a15-9c0e-38dbf9747aeb}</UniqueIdentifier>
     </Filter>
+    <Filter Include="src\survival">
+      <UniqueIdentifier>{9d1c7b82-6c3e-4e8a-9f51-2a3d4b5e6f70}</UniqueIdentifier>
+    </Filter>
+    <Filter Include="src\catset">
+      <UniqueIdentifier>{3b5f8e1a-7c4d-4f9b-8e62-1a2c3d4e5f81}</UniqueIdentifier>
+    </Filter>
     <Filter Include="src\io">
       <UniqueIdentifier>{6fcdaf19-880a-45b0-80db-344be9498017}</UniqueIdentifier>
     </Filter>
@@ -231,7 +237,16 @@
     <ClInclude Include="..\src\treelearner\monotone_constraints.hpp">
       <Filter>src\treelearner</Filter>
     </ClInclude>
+    <ClInclude Include="..\src\treelearner\oblivious_cegb.hpp">
+      <Filter>src\treelearner</Filter>
+    </ClInclude>
+    <ClInclude Include="..\src\treelearner\linear_leaf_solver.h">
+      <Filter>src\treelearner</Filter>
+    </ClInclude>
     <ClInclude Include="..\src\treelearner\linear_tree_learner.h">
+      <Filter>src\treelearner</Filter>
+    </ClInclude>
+    <ClInclude Include="..\src\treelearner\piecewise_linear_tree.hpp">
       <Filter>src\treelearner</Filter>
     </ClInclude>
     <ClInclude Include="..\include\Falcata\utils\byte_buffer.h">
@@ -249,6 +264,9 @@
     <ClInclude Include="..\src\c_api_internal.hpp">
       <Filter>src</Filter>
     </ClInclude>
+    <ClInclude Include="..\src\boosting\ibug.hpp">
+      <Filter>src\boosting</Filter>
+    </ClInclude>
   </ItemGroup>
   <ItemGroup>
     <ClCompile Include="..\src\application\application.cpp">
@@ -265,6 +283,9 @@
     </ClCompile>
     <ClCompile Include="..\src\treelearner\tree_learner.cpp">
       <Filter>src\treelearner</Filter>
+    </ClCompile>
+    <ClCompile Include="..\src\boosting\feature_neutral.cpp">
+      <Filter>src\boosting</Filter>
     </ClCompile>
     <ClCompile Include="..\src\Boosting\gbdt.cpp">
       <Filter>src\boosting</Filter>
@@ -344,6 +365,27 @@
     <ClCompile Include="..\src\c_api_predict.cpp">
       <Filter>src</Filter>
     </ClCompile>
+    <ClCompile Include="..\src\c_api_ibug.cpp">
+      <Filter>src</Filter>
+    </ClCompile>
+    <ClCompile Include="..\src\c_api_ebm.cpp">
+      <Filter>src</Filter>
+    </ClCompile>
+    <ClCompile Include="..\src\c_api_survival_forest.cpp">
+      <Filter>src</Filter>
+    </ClCompile>
+    <ClCompile Include="..\src\c_api_catset.cpp">
+      <Filter>src</Filter>
+    </ClCompile>
+    <ClCompile Include="..\src\c_api_fpga.cpp">
+      <Filter>src</Filter>
+    </ClCompile>
+    <ClCompile Include="..\src\fpga\fpga_export.cpp">
+      <Filter>src</Filter>
+    </ClCompile>
+    <ClCompile Include="..\src\fpga\fpga_ir.cpp">
+      <Filter>src</Filter>
+    </ClCompile>
     <ClCompile Include="..\src\io\dataset_loader.cpp">
       <Filter>src\io</Filter>
     </ClCompile>
@@ -354,6 +396,18 @@
       <Filter>src\boosting</Filter>
     </ClCompile>
     <ClCompile Include="..\src\boosting\prediction_early_stop.cpp">
+      <Filter>src\boosting</Filter>
+    </ClCompile>
+    <ClCompile Include="..\src\boosting\ebm.cpp">
+      <Filter>src\boosting</Filter>
+    </ClCompile>
+    <ClCompile Include="..\src\survival\survival_forest.cpp">
+      <Filter>src\survival</Filter>
+    </ClCompile>
+    <ClCompile Include="..\src\catset\catset_forest.cpp">
+      <Filter>src\catset</Filter>
+    </ClCompile>
+    <ClCompile Include="..\src\boosting\gbdt_model_export.cpp">
       <Filter>src\boosting</Filter>
     </ClCompile>
     <ClCompile Include="..\src\boosting\gbdt_model_text.cpp">
@@ -374,7 +428,13 @@
     <ClCompile Include="..\src\io\train_share_states.cpp">
       <Filter>src\io</Filter>
     </ClCompile>
+    <ClCompile Include="..\src\treelearner\linear_leaf_solver.cpp">
+      <Filter>src\treelearner</Filter>
+    </ClCompile>
     <ClCompile Include="..\src\treelearner\linear_tree_learner.cpp">
+      <Filter>src\treelearner</Filter>
+    </ClCompile>
+    <ClCompile Include="..\src\treelearner\piecewise_linear_tree.cpp">
       <Filter>src\treelearner</Filter>
     </ClCompile>
     <ClCompile Include="..\src\treelearner\gradient_discretizer.cpp">

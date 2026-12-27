@@ -32,7 +32,7 @@ class CUDAGradientDiscretizer: public GradientDiscretizer, public NCCLInfo {
     GradientDiscretizer(num_grad_quant_bins, num_trees, random_seed, is_constant_hessian, stochastic_roudning) {
   }
 
-  ~CUDAGradientDiscretizer() {}
+  ~CUDAGradientDiscretizer();
 
   void DiscretizeGradients(
     const data_size_t num_data,
@@ -140,6 +140,7 @@ class CUDAGradientDiscretizer: public GradientDiscretizer, public NCCLInfo {
    *  follow, as the error-feedback residuals are in units of the old bins */
   void SetNumGradQuantBins(const int num_grad_quant_bins) { num_grad_quant_bins_ = num_grad_quant_bins; }
   void SetIteration(const int iter) { iter_ = iter; }
+  void SetRandomSeed(const int random_seed) { random_seed_ = random_seed; }
 
   // Error-feedback accumulation (fixed-point only). num_slots = trees per
   // boosting iteration: iter_ % num_slots addresses this tree's class, so
@@ -156,6 +157,14 @@ class CUDAGradientDiscretizer: public GradientDiscretizer, public NCCLInfo {
     shared_ef_residuals_ = ptr;
     shared_ef_residuals_size_ = size;
   }
+  /*! \brief Rebind the live error-feedback CUDAVector to a caller-owned per-member buffer (zero-copy view). */
+  void BindErrorFeedbackView(int8_t* ptr, const size_t size) {
+    if (error_feedback_ && ptr != nullptr && size > 0 && ef_residuals_.Size() == size) {
+      shared_ef_residuals_ = ptr;
+      shared_ef_residuals_size_ = size;
+      ef_residuals_.SetView(ptr, size);
+    }
+  }
 
   // Residuals may only move for in-bag rows: the kernel discretizes ALL rows,
   // and an out-of-bag row would accumulate corrections for values nothing
@@ -164,6 +173,8 @@ class CUDAGradientDiscretizer: public GradientDiscretizer, public NCCLInfo {
     ef_inbag_indices_ = inbag_indices;
     ef_inbag_count_ = inbag_count;
   }
+
+  void SetNextEfSlot(int slot_id) { next_ef_slot_ = slot_id; }
 
   /*! \brief Initialize only the host leaf-indexed histogram bit-width metadata
    *  used by the CUDA tree learner. Skips GradientDiscretizer::Init's per-row
@@ -205,11 +216,11 @@ class CUDAGradientDiscretizer: public GradientDiscretizer, public NCCLInfo {
     hess_min_block_buffer_.Resize(num_reduce_blocks_);
     hess_max_block_buffer_.Resize(num_reduce_blocks_);
     // Magnitude histogram for the outlier-robust grad scale (fixed-point mode).
-    // kNumMagBuckets log-spaced buckets over |grad| in (0, grad_abs_max]; a bucket
-    // scan then finds the percentile threshold. Allocated unconditionally (a few
-    // KB) so toggling the robust flag needs no re-Init.
-    grad_mag_hist_buffer_.Resize(kNumMagBuckets);
-    SetCUDAMemory<unsigned int>(grad_mag_hist_buffer_.RawData(), 0, kNumMagBuckets, __FILE__, __LINE__);
+    // kNumMagBuckets log-spaced buckets over |grad| in (0, grad_abs_max] plus 1 trailing
+    // slot storing local active row count for NCCL cross-rank robust-scale AllReduce.
+    // Allocated unconditionally (a few KB) so toggling the robust flag needs no re-Init.
+    grad_mag_hist_buffer_.Resize(kNumMagBuckets + 1);
+    SetCUDAMemory<unsigned int>(grad_mag_hist_buffer_.RawData(), 0, kNumMagBuckets + 1, __FILE__, __LINE__);
     mag_hist_zeroed_ = true;
     precomputed_minmax_.clear();
     if (error_feedback_) {
@@ -257,6 +268,12 @@ class CUDAGradientDiscretizer: public GradientDiscretizer, public NCCLInfo {
     double* out_block_sum_hess,
     int64_t* out_block_sum_grad_hess);
 
+  void EnsureNCCLResources();
+  CUDAVector<score_t> nccl_minmax_buf_;
+  cudaStream_t nccl_stream_ = nullptr;
+  cudaEvent_t nccl_ready_event_ = nullptr;
+  cudaEvent_t nccl_done_event_ = nullptr;
+
   int num_reduce_blocks_;
   int num_planes_ = 1;
   bool hessians_constant_ = false;
@@ -265,6 +282,7 @@ class CUDAGradientDiscretizer: public GradientDiscretizer, public NCCLInfo {
   bool mag_hist_zeroed_ = false;
   bool error_feedback_ = false;
   int ef_num_slots_ = 1;
+  int next_ef_slot_ = -1;
   const data_size_t* ef_inbag_indices_ = nullptr;
   data_size_t ef_inbag_count_ = 0;
   cudaStream_t stream_ = nullptr;

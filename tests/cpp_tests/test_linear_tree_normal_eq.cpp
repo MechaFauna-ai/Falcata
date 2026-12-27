@@ -84,7 +84,7 @@ void ReferenceCalculateLinear(Falcata::Tree* tree,
     }
   }
 
-  const bool parallel_rows = (num_data > 1024) && !deterministic;
+  [[maybe_unused]] const bool parallel_rows = (num_data > 1024) && !deterministic;
 #pragma omp parallel num_threads(num_threads) if (parallel_rows)
   {
     std::vector<float> curr_row(max_num_features + 1);

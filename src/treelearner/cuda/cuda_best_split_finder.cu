@@ -55,7 +55,9 @@ extern template void CUDABestSplitFinder::LaunchFindBestSplitsDiscretizedForLeve
   const double smaller_leaf_constraint_min, \
   const double smaller_leaf_constraint_max, \
   const double larger_leaf_constraint_min, \
-  const double larger_leaf_constraint_max
+  const double larger_leaf_constraint_max, \
+  const double smaller_monotone_penalty_factor, \
+  const double larger_monotone_penalty_factor
 
 #define LaunchFindBestSplitsForLeafKernel_ARGS \
   smaller_leaf_splits, \
@@ -69,7 +71,9 @@ extern template void CUDABestSplitFinder::LaunchFindBestSplitsDiscretizedForLeve
   smaller_leaf_constraint_min, \
   smaller_leaf_constraint_max, \
   larger_leaf_constraint_min, \
-  larger_leaf_constraint_max
+  larger_leaf_constraint_max, \
+  smaller_monotone_penalty_factor, \
+  larger_monotone_penalty_factor
 
 #define LaunchFindBestSplitsDiscretizedForLeafKernel_PARAMS \
   const CUDALeafSplitsStruct* smaller_leaf_splits, \
@@ -83,7 +87,13 @@ extern template void CUDABestSplitFinder::LaunchFindBestSplitsDiscretizedForLeve
   const uint8_t smaller_num_bits_in_histogram_bins, \
   const uint8_t larger_num_bits_in_histogram_bins, \
   const data_size_t global_num_data_in_smaller_leaf, \
-  const data_size_t global_num_data_in_larger_leaf
+  const data_size_t global_num_data_in_larger_leaf, \
+  const double smaller_leaf_constraint_min, \
+  const double smaller_leaf_constraint_max, \
+  const double larger_leaf_constraint_min, \
+  const double larger_leaf_constraint_max, \
+  const double smaller_monotone_penalty_factor, \
+  const double larger_monotone_penalty_factor
 
 #define LaunchFindBestSplitsDiscretizedForLeafKernel_ARGS \
   smaller_leaf_splits, \
@@ -97,7 +107,13 @@ extern template void CUDABestSplitFinder::LaunchFindBestSplitsDiscretizedForLeve
   smaller_num_bits_in_histogram_bins, \
   larger_num_bits_in_histogram_bins, \
   global_num_data_in_smaller_leaf, \
-  global_num_data_in_larger_leaf
+  global_num_data_in_larger_leaf, \
+  smaller_leaf_constraint_min, \
+  smaller_leaf_constraint_max, \
+  larger_leaf_constraint_min, \
+  larger_leaf_constraint_max, \
+  smaller_monotone_penalty_factor, \
+  larger_monotone_penalty_factor
 
 extern template void CUDABestSplitFinder::LaunchFindBestSplitsForLeafKernelInner<false, double>(
   LaunchFindBestSplitsForLeafKernel_PARAMS);
@@ -116,7 +132,8 @@ void CUDABestSplitFinder::LaunchFindBestSplitsForLeafKernel(LaunchFindBestSplits
   if (!is_smaller_leaf_valid && !is_larger_leaf_valid) {
     return;
   }
-  const bool use_special = extra_trees_ || !(lambda_l1_ <= 0.0f) || use_smoothing_;
+  const bool use_special = extra_trees_ || cat_random_search_ > 0 || missing_value_policy_ != 0 ||
+                           !(lambda_l1_ <= 0.0f) || use_smoothing_ || use_monotone_constraints_;
   // Global-memory fallback stays fp64 even when cuda_precision=fp32, so route it to GAIN_T=double.
   const bool fp32_gain = !use_global_memory_ && FalcataFP32GainEnabled();
   if (!use_special) {
@@ -139,7 +156,8 @@ void CUDABestSplitFinder::LaunchFindBestSplitsDiscretizedForLeafKernel(
   if (!is_smaller_leaf_valid && !is_larger_leaf_valid) {
     return;
   }
-  const bool use_special = extra_trees_ || !(lambda_l1_ <= 0.0f) || use_smoothing_;
+  const bool use_special = extra_trees_ || cat_random_search_ > 0 || missing_value_policy_ != 0 ||
+                           !(lambda_l1_ <= 0.0f) || use_smoothing_ || use_monotone_constraints_;
   if (!use_special) {
     LaunchFindBestSplitsDiscretizedForLeafKernelInner<false>(LaunchFindBestSplitsDiscretizedForLeafKernel_ARGS);
   } else {
@@ -151,6 +169,93 @@ void CUDABestSplitFinder::LaunchFindBestSplitsDiscretizedForLeafKernel(
 #undef LaunchFindBestSplitsForLeafKernel_ARGS
 #undef LaunchFindBestSplitsDiscretizedForLeafKernel_PARAMS
 #undef LaunchFindBestSplitsDiscretizedForLeafKernel_ARGS
+
+// ----- CEGB lazy per-(feature, row) tracking kernels -----
+__global__ void MarkCEGBLazyFeatureUsedKernel(
+    const data_size_t* leaf_data_indices,
+    const data_size_t num_data_in_leaf,
+    uint32_t* feature_bitset) {
+  const int64_t i = static_cast<int64_t>(blockIdx.x) * static_cast<int64_t>(blockDim.x) +
+                    static_cast<int64_t>(threadIdx.x);
+  if (i < static_cast<int64_t>(num_data_in_leaf)) {
+    const data_size_t row = (leaf_data_indices != nullptr) ? leaf_data_indices[i] : static_cast<data_size_t>(i);
+    atomicOr(feature_bitset + (row >> 5), 1u << (row & 31));
+  }
+}
+
+void CUDABestSplitFinder::MarkCEGBLazyFeatureUsed(
+    const int inner_feature_index,
+    const data_size_t* leaf_data_indices,
+    const data_size_t num_data_in_leaf) {
+  if (!cegb_has_lazy_ || num_data_in_leaf <= 0 || inner_feature_index < 0 ||
+      inner_feature_index >= num_features_) {
+    return;
+  }
+  uint32_t* bitset_ptr = cuda_cegb_lazy_bitset_.RawData() +
+                         static_cast<size_t>(inner_feature_index) * cegb_lazy_words_per_feature_;
+  const int num_blocks = CUDABlockCount(num_data_in_leaf, 256);
+  MarkCEGBLazyFeatureUsedKernel<<<num_blocks, 256, 0, exec_stream_>>>(leaf_data_indices, num_data_in_leaf, bitset_ptr);
+}
+
+__global__ void RefreshLeafSplitsDataIndicesKernel(
+    CUDALeafSplitsStruct* leaf_splits,
+    const data_size_t* data_indices,
+    const data_size_t num_data_in_leaf) {
+  if (threadIdx.x == 0 && blockIdx.x == 0) {
+    leaf_splits->data_indices_in_leaf = data_indices;
+    leaf_splits->num_data_in_leaf = num_data_in_leaf;
+  }
+}
+
+void CUDABestSplitFinder::RefreshLeafSplitsDataIndices(
+    CUDALeafSplitsStruct* leaf_splits,
+    const data_size_t* data_indices,
+    const data_size_t num_data_in_leaf) {
+  RefreshLeafSplitsDataIndicesKernel<<<1, 1, 0, exec_stream_>>>(leaf_splits, data_indices, num_data_in_leaf);
+}
+
+__global__ void ComputeCEGBLazyCostKernel(
+    const CUDALeafSplitsStruct* leaf_splits,
+    const uint32_t* lazy_bitset,
+    const size_t words_per_feature,
+    const double* lazy_penalty_per_feature,
+    double* out_cost) {
+  const int f = static_cast<int>(blockIdx.x);
+  const double penalty = lazy_penalty_per_feature[f];
+  const data_size_t cnt = leaf_splits->num_data_in_leaf;
+  if (penalty == 0.0 || cnt <= 0) {
+    if (threadIdx.x == 0) {
+      out_cost[f] = 0.0;
+    }
+    return;
+  }
+  const data_size_t* leaf_indices = leaf_splits->data_indices_in_leaf;
+  const uint32_t* bitset_f = lazy_bitset + static_cast<size_t>(f) * words_per_feature;
+  int64_t local_unused = 0;
+  for (int64_t i = static_cast<int64_t>(threadIdx.x); i < static_cast<int64_t>(cnt);
+       i += static_cast<int64_t>(blockDim.x)) {
+    const data_size_t row = (leaf_indices != nullptr) ? leaf_indices[i] : static_cast<data_size_t>(i);
+    local_unused += static_cast<int64_t>(((bitset_f[row >> 5] >> (row & 31)) & 1u) == 0u);
+  }
+  __shared__ int64_t shared_buf[WARPSIZE];
+  const int64_t total_unused = ShuffleReduceSum<int64_t>(local_unused, shared_buf, blockDim.x);
+  if (threadIdx.x == 0) {
+    out_cost[f] = penalty * static_cast<double>(total_unused);
+  }
+}
+
+void CUDABestSplitFinder::LaunchComputeCEGBLazyCostKernel(
+    const CUDALeafSplitsStruct* leaf_splits,
+    const data_size_t /*num_data_in_leaf*/,
+    double* out_cost,
+    cudaStream_t stream) {
+  if (!cegb_has_lazy_ || num_features_ <= 0) {
+    return;
+  }
+  ComputeCEGBLazyCostKernel<<<num_features_, 256, 0, stream>>>(
+      leaf_splits, cuda_cegb_lazy_bitset_.RawDataReadOnly(),
+      cegb_lazy_words_per_feature_, cuda_cegb_lazy_penalty_per_feature_.RawDataReadOnly(), out_cost);
+}
 
 // ----- Batched per-level find + sync (hybrid growth) -------------------------------
 // FindBestSplitsForLevelKernel & FindBestSplitsForLevelThreadKernel: cuda_best_split_finder_level_nonquant.cu
@@ -888,7 +993,8 @@ void CUDABestSplitFinder::FillDeviceTreeGraphParams(CUDADeviceTreeGraphParams* p
   }
   const double cap = static_cast<double>(split_block_cap) * FalcataPlan::Get().find_split_waves;
   params->warp_split_max_blocks = (FalcataPlan::Get().find_split_small && cap >= 4.0) ?
-    static_cast<uint64_t>(std::floor(cap / 4.0)) : 0u;
+    static_cast<uint32_t>(std::floor(cap / 4.0)) : 0u;
+  params->extra_tree_counter = active_extra_tree_counter_;
   params->hessian_ridge_quanta = hessian_ridge_quanta_;
 }
 
@@ -989,9 +1095,15 @@ void CUDABestSplitFinder::LaunchFindBestSplitsDiscretizedForLevelKernel(
     const dim3 block_grid(indirect ? BucketBlockTasks(num_block_only_used_, warp_find_num_block_tasks_) :
                                      num_block_only_used_, num_pairs, 2);
     CHECK_GE(static_cast<int>(block_grid.x), num_block_only_used_);
-    LaunchFindBestSplitsDiscretizedForLevelKernelInner<false>(
-      block_grid, cuda_block_only_task_indices_.RawDataReadOnly(), nullptr, pair_descs, grad_scale, hess_scale,
-      /*block_only_list=*/true);
+    if (extra_trees_ || cat_random_search_ > 0) {
+      LaunchFindBestSplitsDiscretizedForLevelKernelInner<true>(
+        block_grid, cuda_block_only_task_indices_.RawDataReadOnly(), nullptr, pair_descs, grad_scale, hess_scale,
+        /*block_only_list=*/true);
+    } else {
+      LaunchFindBestSplitsDiscretizedForLevelKernelInner<false>(
+        block_grid, cuda_block_only_task_indices_.RawDataReadOnly(), nullptr, pair_descs, grad_scale, hess_scale,
+        /*block_only_list=*/true);
+    }
     return;
   }
   const int grid_x = LevelNodeTaskLists() != nullptr ? LevelNodeGridX() :
@@ -1001,12 +1113,12 @@ void CUDABestSplitFinder::LaunchFindBestSplitsDiscretizedForLevelKernel(
   if (grid_dim.x == 0) {
     return;  // no leaf of the level has a task: the sync writes every leaf not-found
   }
-  // Default (fast) and regularized (L1 / path-smoothing) variants live in separate modules
+  // Default (fast) and regularized/extra_trees variants live in separate modules
   // (cuda_best_split_finder_level_fast.cu vs cuda_best_split_finder_level_reg.cu), so a run
-  // without L1/smoothing never loads the regularized module.
+  // without L1/smoothing/extra_trees never loads the regularized module.
   const int* task_indices = compact_tasks ? cuda_used_task_indices_.RawDataReadOnly() : nullptr;
   const int* node_tasks = LevelNodeTaskLists();
-  const bool use_reg = !(lambda_l1_ <= 0.0f) || use_smoothing_;
+  const bool use_reg = !(lambda_l1_ <= 0.0f) || use_smoothing_ || extra_trees_ || cat_random_search_ > 0 || missing_value_policy_ != 0;
   if (!use_reg) {
     LaunchFindBestSplitsDiscretizedForLevelKernelInner<false>(
       grid_dim, task_indices, node_tasks, pair_descs, grad_scale, hess_scale, /*block_only_list=*/false);
@@ -1205,13 +1317,14 @@ void CUDABestSplitFinder::LaunchComputeForcedSplitKernel(
   const uint32_t threshold,
   const data_size_t num_data_in_leaf,
   CUDASplitInfo* out) {
-  ComputeForcedSplitKernel<<<1, 1>>>(
+  ComputeForcedSplitKernel<<<1, 1, 0, exec_stream_>>>(
     leaf_splits, device_task, threshold, num_data_in_leaf,
     lambda_l1_, lambda_l2_, path_smooth_, max_delta_step_, min_gain_to_split_, out);
 }
 
 void CUDABestSplitFinder::LaunchInvalidateLeafBestSplitKernel(const int left_leaf_index, const int right_leaf_index) {
-  InvalidateLeafBestSplitKernel<<<1, 1>>>(left_leaf_index, right_leaf_index, cuda_leaf_best_split_info_.RawData());
+  InvalidateLeafBestSplitKernel<<<1, 1, 0, exec_stream_>>>(
+    left_leaf_index, right_leaf_index, cuda_leaf_best_split_info_.RawData());
 }
 
 __global__ void SyncBestSplitForLeafKernel(const int smaller_leaf_index, const int larger_leaf_index,
@@ -1333,7 +1446,7 @@ void CUDABestSplitFinder::LaunchSyncBestSplitForLeafKernel(
   const bool is_smaller_leaf_valid,
   const bool is_larger_leaf_valid) {
   if (!is_smaller_leaf_valid || !is_larger_leaf_valid) {
-    SetInvalidLeafSplitInfoKernel<<<1, 1>>>(
+    SetInvalidLeafSplitInfoKernel<<<1, 1, 0, exec_stream_>>>(
       cuda_leaf_best_split_info_.RawData(),
       is_smaller_leaf_valid, is_larger_leaf_valid,
       host_smaller_leaf_index, host_larger_leaf_index);
@@ -1395,7 +1508,7 @@ void CUDABestSplitFinder::LaunchSyncBestSplitForLeafKernel(
     }
   } else {
     const bool larger_only = (!is_smaller_leaf_valid && is_larger_leaf_valid);
-    SyncBestSplitForLeafKernel<<<num_blocks_per_leaf, NUM_TASKS_PER_SYNC_BLOCK>>>(
+    SyncBestSplitForLeafKernel<<<num_blocks_per_leaf, NUM_TASKS_PER_SYNC_BLOCK, 0, exec_stream_>>>(
       host_smaller_leaf_index,
       host_larger_leaf_index,
       cuda_leaf_best_split_info_.RawData(),
@@ -1407,8 +1520,7 @@ void CUDABestSplitFinder::LaunchSyncBestSplitForLeafKernel(
       larger_only,
       num_leaves_);
     if (num_blocks_per_leaf > 1) {
-      SynchronizeCUDADevice(__FILE__, __LINE__);
-      SyncBestSplitForLeafKernelAllBlocks<<<1, 1>>>(
+      SyncBestSplitForLeafKernelAllBlocks<<<1, 1, 0, exec_stream_>>>(
         host_smaller_leaf_index,
         host_larger_leaf_index,
         num_blocks_per_leaf,
@@ -1694,9 +1806,17 @@ void CUDABestSplitFinder::LaunchFindBestFromAllSplitsKernel(
     cuda_best_split_info_buffer_.RawData(),
     cuda_leaf_best_split_info_.RawData());
   std::vector<int> host_leaf_best_split_info_buffer(8, 0);
-  // the synchronous copy runs on the legacy default stream, which waits for both kernels above on the blocking
-  // cuda_streams_
-  CopyFromCUDADeviceToHost<int>(host_leaf_best_split_info_buffer.data(), cuda_best_split_info_buffer_.RawData(), 8, __FILE__, __LINE__);
+  if (exec_stream_ != nullptr) {
+    CopyFromCUDADeviceToHostAsync<int>(host_leaf_best_split_info_buffer.data(),
+                                       cuda_best_split_info_buffer_.RawData(), 8,
+                                       exec_stream_, __FILE__, __LINE__);
+    SynchronizeCUDAStream(exec_stream_, __FILE__, __LINE__);
+  } else {
+    // the synchronous copy runs on the legacy default stream, which waits for both kernels above on the blocking
+    // cuda_streams_
+    CopyFromCUDADeviceToHost<int>(host_leaf_best_split_info_buffer.data(),
+                                  cuda_best_split_info_buffer_.RawData(), 8, __FILE__, __LINE__);
+  }
   *smaller_leaf_best_split_feature = host_leaf_best_split_info_buffer[0];
   *smaller_leaf_best_split_threshold = static_cast<uint32_t>(host_leaf_best_split_info_buffer[1]);
   *smaller_leaf_best_split_default_left = static_cast<uint8_t>(host_leaf_best_split_info_buffer[2]);
@@ -1718,8 +1838,12 @@ __global__ void AllocateCatVectorsKernel(
   const size_t i = threadIdx.x + blockIdx.x * blockDim.x;
   if (i < len) {
     if (has_categorical_feature) {
-      cuda_split_infos[i].cat_threshold = cat_threshold_vec + i * max_num_categories_in_split;
-      cuda_split_infos[i].cat_threshold_real = cat_threshold_real_vec + i * max_num_categories_in_split;
+      cuda_split_infos[i].cat_threshold = cat_threshold_vec != nullptr
+          ? (cat_threshold_vec + i * max_num_categories_in_split)
+          : nullptr;
+      cuda_split_infos[i].cat_threshold_real = cat_threshold_real_vec != nullptr
+          ? (cat_threshold_real_vec + i * max_num_categories_in_split)
+          : nullptr;
       cuda_split_infos[i].num_cat_threshold = 0;
     } else {
       cuda_split_infos[i].cat_threshold = nullptr;
@@ -1744,7 +1868,7 @@ void CUDABestSplitFinder::LaunchAllocateCatVectorsKernel(
     return;
   }
   const int num_blocks = (static_cast<int>(len) + NUM_THREADS_PER_BLOCK_BEST_SPLIT_FINDER - 1) / NUM_THREADS_PER_BLOCK_BEST_SPLIT_FINDER;
-  AllocateCatVectorsKernel<<<num_blocks, NUM_THREADS_PER_BLOCK_BEST_SPLIT_FINDER>>>(
+  AllocateCatVectorsKernel<<<num_blocks, NUM_THREADS_PER_BLOCK_BEST_SPLIT_FINDER, 0, exec_stream_>>>(
     cuda_split_infos, len, max_num_categories_in_split_, has_categorical_feature_, cat_threshold_vec, cat_threshold_real_vec);
 }
 
@@ -1766,7 +1890,7 @@ void CUDABestSplitFinder::LaunchInitCUDARandomKernel() {
   }
   const int num_blocks = (static_cast<int>(cuda_randoms_.Size()) +
     NUM_THREADS_PER_BLOCK_BEST_SPLIT_FINDER - 1) / NUM_THREADS_PER_BLOCK_BEST_SPLIT_FINDER;
-  InitCUDARandomKernel<<<num_blocks, NUM_THREADS_PER_BLOCK_BEST_SPLIT_FINDER>>>(extra_seed_,
+  InitCUDARandomKernel<<<num_blocks, NUM_THREADS_PER_BLOCK_BEST_SPLIT_FINDER, 0, exec_stream_>>>(extra_seed_,
     static_cast<int>(cuda_randoms_.Size()), cuda_randoms_.RawData());
 }
 
