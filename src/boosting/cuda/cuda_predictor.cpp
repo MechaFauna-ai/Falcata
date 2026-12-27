@@ -2662,12 +2662,12 @@ struct PinnedHostBuffer {
   char* Reserve(size_t n) {
     if (n > bytes) {
       if (data != nullptr) {
-        CUDASUCCESS_OR_FATAL(cudaFreeHost(data));   // no copy of this call reads it yet (reserved first)
+        CUDASUCCESS_OR_FATAL(FreePinnedHost(data));   // no copy of this call reads it yet (reserved first)
         data = nullptr;
       }
       const size_t grown = std::max(n, 2 * bytes);
       bytes = 0;
-      CUDASUCCESS_OR_FATAL(cudaMallocHost(reinterpret_cast<void**>(&data), grown));
+      CUDASUCCESS_OR_FATAL(AllocatePinnedHost(reinterpret_cast<void**>(&data), grown));
       bytes = grown;
     }
     return data;
