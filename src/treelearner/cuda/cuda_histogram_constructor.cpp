@@ -193,13 +193,7 @@ void CUDAHistogramConstructor::InitFeatureMetaInfo(const Dataset* train_data, co
     }
   }
   construct_reg_bins_ = reg_hist_enabled && max_num_bin <= 8 && !feature_num_bins_.empty();
-  if (construct_reg_bins_) {
-    int device = 0;
-    int integrated = 0;
-    CUDASUCCESS_OR_FATAL(cudaGetDevice(&device));
-    CUDASUCCESS_OR_FATAL(cudaDeviceGetAttribute(&integrated, cudaDevAttrIntegrated, device));
-    fixed_reg_bins_ = integrated == 0;
-  }
+  fixed_hist_planes_ = GetCUDAHardware().integrated;
 }
 
 void LaunchInterleaveGradHessKernel(
