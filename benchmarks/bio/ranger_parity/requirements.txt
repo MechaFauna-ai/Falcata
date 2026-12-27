@@ -1,0 +1,6 @@
+# Pinned benchmark environment for Feature 2 (ranger parity)
+numpy==2.3.5
+scipy==1.17.1
+scikit-learn==1.9.1
+# R reference (in /mnt/drive2/bio-audit-r-env):
+#   R 4.6.2, ranger 0.18.0

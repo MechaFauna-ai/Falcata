@@ -11,7 +11,7 @@ from typing import Any, Dict, Optional, Sequence, Tuple, Union
 
 import numpy as np
 
-from .basic import FalcataError, _cuda_predictor_usable, _safe_call
+from .basic import FalcataError, _safe_call
 from .libpath import _LIB
 
 __all__ = [
@@ -390,9 +390,11 @@ def _resolve_device(device: str) -> int:
         return 0
     if d in ("cuda", "gpu"):
         return 1
+    if d == "metal":
+        return 2
     if d == "auto":
-        return 1 if _cuda_predictor_usable() else 0
-    raise ValueError(f"Unknown device {device!r}; expected 'cpu', 'cuda', or 'auto'.")
+        return 3
+    raise ValueError(f"Unknown device {device!r}; expected 'cpu', 'cuda', 'metal', or 'auto'.")
 
 
 def _read_config_from_handle(handle: ctypes.c_void_p) -> Dict[str, Any]:

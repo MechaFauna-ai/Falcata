@@ -130,6 +130,21 @@ struct EnsembleTrainResult {
 };
 
 /*!
+ * \brief A sum of row weights as digits of 32 bits each, held in 64-bit integers: exact for every finite weight
+ *        and in every order of addition. A row adds less than 2^32 to a digit, so 2^31 rows cannot overflow one.
+ */
+using ExactSumDigit = long long;  // NOLINT(runtime/int)
+
+/*! \brief Binary exponent of the lowest bit a weight can have. */
+constexpr int kExactSumMinExponent = sizeof(label_t) == sizeof(float) ? -149 : -1074;
+
+/*! \brief Digits from there to the largest weight times 255, and the carries of 2^31 rows. */
+constexpr int kExactSumDigits = sizeof(label_t) == sizeof(float) ? 10 : 67;
+
+/*! \brief Most blocks an order-fixed reduction uses, and so the partial sums one launch writes. */
+constexpr int kEnsembleSumBlocks = 512;
+
+/*!
  * \brief Batched single-GPU ensemble & all-folds-at-once CV trainer.
  *
  * Shares ONE immutable GPU Dataset (CUDARowData + base CUDAColumnData) across K independent
@@ -625,6 +640,11 @@ class MultiGPUValidMeanBarrier {
 
   // Metric reduction buffers (pinned host + device partial buffer + deferred valid-loss history).
   CUDAVector<double> cuda_metric_buf_;
+  /*! \brief kEnsembleSumBlocks doubles per slot: a loss reduction's partial sums. */
+  CUDAVector<double> cuda_loss_block_sums_;
+  double* LossBlockSums(int slot) {
+    return cuda_loss_block_sums_.RawData() + static_cast<size_t>(slot) * kEnsembleSumBlocks;
+  }
   CUDAVector<double> cuda_valid_loss_history_;
   double* pinned_metric_sums_ = nullptr;
 };
@@ -660,15 +680,17 @@ void EnsembleLaunchValidLossSum(
     const double* scores, const label_t* labels, const label_t* data_weights,
     const data_size_t* valid_indices, data_size_t num_valid,
     EnsembleValidMetricKind metric_kind, double sigmoid, double focal_gamma, double focal_alpha,
-    double score_offset, double* out_sum_loss, cudaStream_t stream, bool zero_output = true);
+    double score_offset, double* block_sums, double* out_sum_loss, cudaStream_t stream, bool zero_output = true);
 
 void EnsembleLaunchMemberRowMultStats(
     const label_t* labels, const label_t* data_weights, const uint8_t* row_mult,
-    data_size_t num_data, bool is_binary, EnsembleMemberInitStats* out_stats, cudaStream_t stream);
+    data_size_t num_data, bool is_binary, double* block_sums, EnsembleMemberInitStats* out_stats,
+    cudaStream_t stream);
 
 void EnsembleLaunchMulticlassClassWeights(
     const label_t* labels, const label_t* data_weights, const uint8_t* row_mult,
-    data_size_t num_data, int num_class, double* out_class_weights, cudaStream_t stream);
+    data_size_t num_data, int num_class, ExactSumDigit* digits,
+    double* out_class_weights, cudaStream_t stream);
 
 void EnsembleLaunchRankingNDCGSum(
     const double* scores, const label_t* labels,
@@ -681,7 +703,8 @@ void EnsembleLaunchBreimanBinaryRFLeaves(
     const int* row_to_leaf, const data_size_t* bag_indices, data_size_t bag_cnt,
     const label_t* labels, const label_t* data_weights, const uint8_t* row_mult,
     double prior, double alpha, double sigmoid, double label_w_neg, double label_w_pos,
-    int num_leaves, double* scratch_2l, double* out_leaf_values, cudaStream_t stream);
+    int num_leaves, ExactSumDigit* digits,
+    double* out_leaf_values, cudaStream_t stream);
 
 void EnsembleLaunchRangeRowMult(
     uint8_t* out, data_size_t num_data, data_size_t train_start, data_size_t train_end,
@@ -701,7 +724,7 @@ void EnsembleLaunchMulticlassValidLossSum(
     const double* scores, const label_t* labels, const label_t* data_weights,
     const data_size_t* valid_indices, data_size_t num_valid,
     int num_class, data_size_t num_data, EnsembleValidMetricKind metric_kind,
-    double* out_sum_loss, cudaStream_t stream, bool zero_output = true);
+    double* block_sums, double* out_sum_loss, cudaStream_t stream, bool zero_output = true);
 
 void EnsembleLaunchGatherMulticlassDouble(
     const double* src, const data_size_t* indices, data_size_t num_valid,

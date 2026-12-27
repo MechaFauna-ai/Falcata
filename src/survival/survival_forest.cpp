@@ -20,6 +20,7 @@
 #include <vector>
 
 #include "survival_split_math.hpp"
+#include "../metal/specialized_device.hpp"
 
 namespace Falcata {
 
@@ -2095,14 +2096,27 @@ void FitSurvivalForest(const float* data_row_major,
   model->time_grid = binned.time_grid;
   model->feature_importances.assign(static_cast<size_t>(ncol), 0.0);
 
+  [[maybe_unused]] SpecializedDevice resolved_dev = ResolveSpecializedDevice(cfg.use_cuda, "FitSurvivalForest");
+  if (resolved_dev == SpecializedDevice::kMetal &&
+      (cfg.criterion == kSurvivalCriterionCIndex || cfg.criterion == kSurvivalCriterionMaxstat ||
+       !cfg.feature_blocks.empty())) {
+    if (static_cast<SpecializedDevice>(cfg.use_cuda) == SpecializedDevice::kMetal) {
+      Log::Fatal("FitSurvivalForest: the C-index and maxstat split rules and feature blocks are not implemented on "
+                 "Metal yet; use device='cpu' or 'auto'.");
+    }
+    resolved_dev = SpecializedDevice::kCPU;
+  }
   std::vector<int32_t> tree_attempts(static_cast<size_t>(cfg.num_trees), 0);
 
-  if (cfg.use_cuda != 0) {
+  if (resolved_dev == SpecializedDevice::kCUDA) {
 #ifdef USE_CUDA
     model->trained_on_cuda = true;
     FitSurvivalForestCUDA(binned, cfg, num_threads, model.get(), &tree_attempts);
-#else
-    Log::Fatal("FitSurvivalForest: use_cuda=1 requested but Falcata was built without CUDA.");
+#endif
+  } else if (resolved_dev == SpecializedDevice::kMetal) {
+#ifdef USE_METAL
+    model->trained_on_cuda = false;
+    FitSurvivalForestMetal(binned, cfg, num_threads, model.get(), &tree_attempts);
 #endif
   } else {
     model->trained_on_cuda = false;
@@ -2207,16 +2221,20 @@ void PredictSurvivalForestRisk(const SurvivalForestModel& model,
     Log::Fatal("PredictSurvivalForestRisk: invalid shape (nrow=%lld, ncol=%d, expected ncol=%d).",
                static_cast<long long>(nrow), ncol, model.num_features);  // NOLINT(runtime/int)
   }
+  [[maybe_unused]] const SpecializedDevice resolved_dev = ResolveSpecializedDevice(use_cuda, "PredictSurvivalForestRisk");
   if (nrow == 0) return;
   if (data_row_major == nullptr || out_risk == nullptr) {
     Log::Fatal("PredictSurvivalForestRisk: null pointer argument.");
   }
-  if (use_cuda != 0) {
+  if (resolved_dev == SpecializedDevice::kCUDA) {
 #ifdef USE_CUDA
     PredictSurvivalForestRiskCUDA(model, data_row_major, nrow, ncol, out_risk);
     return;
-#else
-    Log::Fatal("PredictSurvivalForestRisk: use_cuda=1 requested without CUDA build.");
+#endif
+  } else if (resolved_dev == SpecializedDevice::kMetal) {
+#ifdef USE_METAL
+    PredictSurvivalForestRiskMetal(model, data_row_major, nrow, ncol, out_risk);
+    return;
 #endif
   }
 
@@ -2317,16 +2335,20 @@ void PredictSurvivalForestCHF(const SurvivalForestModel& model,
     Log::Fatal("PredictSurvivalForestCHF: invalid shape (nrow=%lld, ncol=%d, expected ncol=%d).",
                static_cast<long long>(nrow), ncol, model.num_features);  // NOLINT(runtime/int)
   }
+  [[maybe_unused]] const SpecializedDevice resolved_dev = ResolveSpecializedDevice(use_cuda, "PredictSurvivalForestCHF");
   if (nrow == 0) return;
   if (data_row_major == nullptr || out_chf == nullptr) {
     Log::Fatal("PredictSurvivalForestCHF: null pointer argument.");
   }
-  if (use_cuda != 0) {
+  if (resolved_dev == SpecializedDevice::kCUDA) {
 #ifdef USE_CUDA
     PredictSurvivalForestCurveCUDA(model, data_row_major, nrow, ncol, false, out_chf);
     return;
-#else
-    Log::Fatal("PredictSurvivalForestCHF: use_cuda=1 requested without CUDA build.");
+#endif
+  } else if (resolved_dev == SpecializedDevice::kMetal) {
+#ifdef USE_METAL
+    PredictSurvivalForestCurveMetal(model, data_row_major, nrow, ncol, false, out_chf);
+    return;
 #endif
   }
   PredictSurvivalForestCurveCPU(model, data_row_major, nrow, ncol, false, num_threads, out_chf);
@@ -2343,16 +2365,20 @@ void PredictSurvivalForestSurvival(const SurvivalForestModel& model,
     Log::Fatal("PredictSurvivalForestSurvival: invalid shape (nrow=%lld, ncol=%d, expected ncol=%d).",
                static_cast<long long>(nrow), ncol, model.num_features);  // NOLINT(runtime/int)
   }
+  [[maybe_unused]] const SpecializedDevice resolved_dev = ResolveSpecializedDevice(use_cuda, "PredictSurvivalForestSurvival");
   if (nrow == 0) return;
   if (data_row_major == nullptr || out_surv == nullptr) {
     Log::Fatal("PredictSurvivalForestSurvival: null pointer argument.");
   }
-  if (use_cuda != 0) {
+  if (resolved_dev == SpecializedDevice::kCUDA) {
 #ifdef USE_CUDA
     PredictSurvivalForestCurveCUDA(model, data_row_major, nrow, ncol, true, out_surv);
     return;
-#else
-    Log::Fatal("PredictSurvivalForestSurvival: use_cuda=1 requested without CUDA build.");
+#endif
+  } else if (resolved_dev == SpecializedDevice::kMetal) {
+#ifdef USE_METAL
+    PredictSurvivalForestCurveMetal(model, data_row_major, nrow, ncol, true, out_surv);
+    return;
 #endif
   }
   PredictSurvivalForestCurveCPU(model, data_row_major, nrow, ncol, true, num_threads, out_surv);

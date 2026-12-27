@@ -425,3 +425,36 @@ def test_quickscorer_constant_tree_accumulation_order_and_explicit_block_size(va
     assert qs_explicit.stats.extra["block_size"] == 64
     assert qs_explicit.stats.extra["num_blocks"] == 16
     np.testing.assert_array_equal(qs_auto.predict(Xw[:16], num_threads=4), qs_explicit.predict(Xw[:16], num_threads=4))
+
+
+@pytest.mark.parametrize("variant", ["v-quickscorer", "rapidscorer"])
+@pytest.mark.parametrize("missing", ["nan", "zero"])
+@pytest.mark.parametrize("data", ["normal", "one-float32-step", "near-zero"])
+def test_quickscorer_float64_matches_booster_exactly(variant: str, missing: str, data: str) -> None:
+    """float64 rows run on the float32 kernels, also where float32 cannot tell values and thresholds apart (#1149)."""
+    rng = np.random.default_rng(3)
+    X = rng.normal(size=(3000, 4))
+    if data == "one-float32-step":
+        X = 1.0 + rng.integers(0, 400, size=X.shape) * 2.0**-30  # float32 steps are 2**-23 here
+    elif data == "near-zero":
+        X = X * 1e-35  # around the |x| <= 1e-35 that counts as zero
+    y = np.argsort(np.argsort(X[:, 0])) / 1500.0 + rng.normal(size=3000) + (X[:, 1] > np.median(X[:, 1]))
+    params = {"objective": "regression", "num_leaves": 31, "min_data_in_leaf": 5, "min_data_in_bin": 1, "verbose": -1}
+    params.update({"device_type": "cpu", "num_threads": 2, "zero_as_missing": missing == "zero"})
+    X_train = X.copy()
+    X_train[rng.random(X.shape) < 0.05] = np.nan
+    bst = flc.train(params, flc.Dataset(X_train, label=y), num_boost_round=40)
+
+    # the thresholds themselves and their neighbours, then values float32 cannot hold
+    thresholds = bst.trees_to_dataframe()["threshold"].dropna().to_numpy(dtype=np.float64)
+    edges = np.concatenate([thresholds, np.nextafter(thresholds, np.inf), np.nextafter(thresholds, -np.inf)])
+    special = np.array([np.nan, np.inf, -np.inf, 1e300, -1e300, 3.5e38, 0.0, -0.0, 1e-35, -1e-35, 1e-320, 1e-46])
+    X_edges = rng.choice(edges, size=(4000, 4))
+    X_special = np.where(rng.random((400, 4)) < 0.3, rng.choice(special, size=(400, 4)), X[:400])
+    X_test = np.vstack([X_train, X_edges, X_special])
+
+    compressed = flc.compress(bst, method=variant)
+    expected = bst.predict(X_test, device="cpu", num_threads=2)
+    for num_threads in (1, 4):
+        np.testing.assert_array_equal(compressed.predict(X_test, num_threads=num_threads), expected)
+    np.testing.assert_array_equal(compressed.predict(X_test[:13], num_threads=1), expected[:13])

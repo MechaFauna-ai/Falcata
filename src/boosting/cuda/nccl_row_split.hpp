@@ -52,6 +52,81 @@ inline bool NCCLAnyEmptyRank(const data_size_t num_data, const int num_ranks) {
   return false;
 }
 
+// Query-aligned data-parallel row split: partitions whole queries across num_ranks ranks so no
+// query is ever cut in half across GPUs (required for ranking objectives and bagging_by_query).
+// Returns false if fewer than num_ranks non-empty queries exist (cannot give every rank >= 1 row
+// without splitting a query); otherwise fills rank's [start, end).
+inline bool NCCLRankRowRangeQueryAligned(const data_size_t num_data,
+                                         const data_size_t* query_boundaries,
+                                         const data_size_t num_queries,
+                                         const int num_ranks,
+                                         const int rank,
+                                         NCCLRowRange* out_range) {
+  if (num_ranks <= 1 || query_boundaries == nullptr || num_queries <= 0) {
+    *out_range = NCCLRankRowRange(num_data, num_ranks, rank);
+    return out_range->num_data() > 0;
+  }
+  // Collect non-empty query end indices.
+  data_size_t nonempty_q = 0;
+  for (data_size_t q = 0; q < num_queries; ++q) {
+    if (query_boundaries[q + 1] > query_boundaries[q]) {
+      ++nonempty_q;
+    }
+  }
+  if (nonempty_q < static_cast<data_size_t>(num_ranks)) {
+    return false;
+  }
+  // Assign whole queries greedily to balance row count while reserving >= 1 non-empty query
+  // for each remaining rank.
+  data_size_t cur_q = 0;
+  data_size_t rem_nonempty = nonempty_q;
+  data_size_t prev_end = 0;
+  for (int r = 0; r < num_ranks; ++r) {
+    const int ranks_left = num_ranks - r;
+    if (r == num_ranks - 1) {
+      if (r == rank) {
+        *out_range = {prev_end, num_data};
+      }
+      return (num_data > prev_end);
+    }
+    const data_size_t remaining_rows = num_data - prev_end;
+    const int64_t target_rows = (static_cast<int64_t>(remaining_rows) + ranks_left - 1) / ranks_left;
+    data_size_t taken_rows = 0;
+    data_size_t taken_nonempty = 0;
+    while (cur_q < num_queries) {
+      const data_size_t q_len = query_boundaries[cur_q + 1] - query_boundaries[cur_q];
+      const bool is_nonempty = (q_len > 0);
+      // Must leave at least (ranks_left - 1) non-empty queries for subsequent ranks.
+      if (is_nonempty && rem_nonempty - 1 < static_cast<data_size_t>(ranks_left - 1)) {
+        break;
+      }
+      // Once this rank has >= 1 non-empty query, stop before crossing target if already closer.
+      if (taken_nonempty > 0 && taken_rows + q_len > target_rows &&
+          (taken_rows + q_len - target_rows) > (target_rows - taken_rows)) {
+        break;
+      }
+      taken_rows += q_len;
+      if (is_nonempty) {
+        ++taken_nonempty;
+        --rem_nonempty;
+      }
+      ++cur_q;
+      if (taken_nonempty > 0 && taken_rows >= target_rows) {
+        break;
+      }
+    }
+    const data_size_t cur_end = query_boundaries[cur_q];
+    if (r == rank) {
+      *out_range = {prev_end, cur_end};
+    }
+    if (cur_end <= prev_end) {
+      return false;
+    }
+    prev_end = cur_end;
+  }
+  return true;
+}
+
 // Element offset of row `row` of class `class_id` in a class-major buffer holding `num_rows` rows per class (the
 // gradients, hessians and scores). Computed in size_t: num_class * num_data passes INT32_MAX on large multiclass data
 // (100M rows x 22 classes), where the int product wrapped.

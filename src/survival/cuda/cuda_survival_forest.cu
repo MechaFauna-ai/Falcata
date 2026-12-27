@@ -20,6 +20,7 @@
 #include <vector>
 
 #include "../survival_split_math.hpp"
+#include "../../boosting/predict_device_router.hpp"
 
 namespace Falcata {
 
@@ -69,6 +70,7 @@ struct ScopedSFDeviceGuard {
       CUDASUCCESS_OR_FATAL(cudaSetDevice(target_dev));
       switched = true;
     }
+    CudaPredictorLoadedTracker::Instance().MarkLoadedIfTegra(target_dev);
   }
   ~ScopedSFDeviceGuard() noexcept {
     if (switched && prev_dev >= 0) {

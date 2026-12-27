@@ -20,6 +20,7 @@
 
 #include "../col_sampler.hpp"
 #include "../oblivious_cegb.hpp"
+#include "cuda_feature_parallel.hpp"
 
 namespace Falcata {
 
@@ -144,7 +145,15 @@ class CUDAObliviousTreeTrainer {
              int* cuda_data_index_to_leaf_index,
              cudaStream_t stream,
              const ObliviousQuantizedGradInput* quant = nullptr,
-             bool allow_whole_device = true);
+             bool allow_whole_device = true,
+             FeatureParallelMergeState* fp_merge_state = nullptr,
+             int fp_rank = 0,
+#ifdef USE_NCCL
+             int fp_num_ranks = 1,
+             ncclComm_t nccl_comm = nullptr);
+#else
+             int fp_num_ranks = 1);
+#endif
 
   /*!
    * \brief Enqueue a full numerical oblivious tree asynchronously on \p stream with ZERO

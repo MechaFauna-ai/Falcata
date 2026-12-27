@@ -1644,6 +1644,11 @@ void FitCatCTRInternal(const void* data,
         std::vector<double> run_s(n_uniq * static_cast<size_t>(nt), 0.0);
         std::vector<double> run_global_s(static_cast<size_t>(nt), 0.0);
         const double inv_perms = separate_perms ? 1.0 : (1.0 / static_cast<double>(eff_perms));
+        const size_t n_val_feats = static_cast<size_t>(nt) * static_cast<size_t>(n_priors);
+        const size_t acc_elems = static_cast<size_t>(nrow) * n_val_feats;
+        const bool use_f64_acc = (!separate_perms && eff_perms > 1 && out_dtype == C_API_DTYPE_FLOAT32 &&
+                                  acc_elems <= (size_t(64) << 20) / sizeof(double));
+        std::vector<double> spec_acc(use_f64_acc ? acc_elems : size_t(0), 0.0);
         for (int p = 0; p < eff_perms; ++p) {
           void* dst_p = separate_perms ? out_perms[p] : out_ctr;
           CHECK_NOTNULL(dst_p);
@@ -1664,6 +1669,7 @@ void FitCatCTRInternal(const void* data,
                                 std::log1p(static_cast<double>(out_c[static_cast<size_t>(u)])));
             }
             size_t out_off = 1;
+            const size_t acc_base = use_f64_acc ? (static_cast<size_t>(r) * n_val_feats) : size_t(0);
             const double causal_denom = run_global_w + static_cast<double>(nt);
             for (int32_t t = 0; t < nt; ++t) {
               const double ps = run_s[rs_base + static_cast<size_t>(t)];
@@ -1672,11 +1678,17 @@ void FitCatCTRInternal(const void* data,
                                     : global_priors[static_cast<size_t>(t)];
               for (int32_t pi = 0; pi < n_priors; ++pi) {
                 const double a = eff_priors[static_cast<size_t>(pi)];
-                const double contrib = EmbeddedCatCTRPool::ComputeSmoothedCTR(ps, pc, a, gp) * inv_perms;
-                if (separate_perms || p == 0) {
-                  WriteOutputScalar(dst_p, out_dtype, base_idx + out_off++, contrib);
+                if (use_f64_acc) {
+                  const double val = EmbeddedCatCTRPool::ComputeSmoothedCTR(ps, pc, a, gp);
+                  spec_acc[acc_base + (out_off - 1)] += val;
+                  ++out_off;
                 } else {
-                  AddOutputScalar(dst_p, out_dtype, base_idx + out_off++, contrib);
+                  const double contrib = EmbeddedCatCTRPool::ComputeSmoothedCTR(ps, pc, a, gp) * inv_perms;
+                  if (separate_perms || p == 0) {
+                    WriteOutputScalar(dst_p, out_dtype, base_idx + out_off++, contrib);
+                  } else {
+                    AddOutputScalar(dst_p, out_dtype, base_idx + out_off++, contrib);
+                  }
                 }
               }
             }
@@ -1689,6 +1701,16 @@ void FitCatCTRInternal(const void* data,
               run_global_s[static_cast<size_t>(cls)] += wi;
             } else {
               run_s[rs_base] += wi * y[r];
+            }
+          }
+        }
+        if (use_f64_acc) {
+          for (int64_t r = 0; r < nrow; ++r) {
+            const size_t base_idx = static_cast<size_t>(r) * static_cast<size_t>(out_width) +
+                                    static_cast<size_t>(col_base);
+            const size_t acc_base = static_cast<size_t>(r) * n_val_feats;
+            for (size_t fi = 0; fi < n_val_feats; ++fi) {
+              WriteOutputScalar(out_ctr, out_dtype, base_idx + 1 + fi, spec_acc[acc_base + fi] * inv_perms);
             }
           }
         }

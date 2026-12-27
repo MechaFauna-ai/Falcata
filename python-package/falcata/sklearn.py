@@ -1061,6 +1061,10 @@ class FalcataModel(_FalcataModelBase):
         *,
         eval_X: Optional[Union[_FALCATA_ScikitMatrixLike, Tuple[_FALCATA_ScikitMatrixLike]]] = None,
         eval_y: Optional[Union[_FALCATA_LabelType, Tuple[_FALCATA_LabelType]]] = None,
+        offset: Optional[_FALCATA_InitScoreType] = None,
+        exposure: Optional[_FALCATA_InitScoreType] = None,
+        eval_offset: Optional[List[_FALCATA_InitScoreType]] = None,
+        eval_exposure: Optional[List[_FALCATA_InitScoreType]] = None,
     ) -> "FalcataModel":
         """Docstring is set after definition, using a template."""
         params = self._process_params(stage="fit")
@@ -1130,6 +1134,8 @@ class FalcataModel(_FalcataModelBase):
             weight=sample_weight,
             group=group,
             init_score=init_score,
+            offset=offset,
+            exposure=exposure,
             categorical_feature=categorical_feature,
             feature_name=feature_name,
             params=params,
@@ -1173,6 +1179,16 @@ class FalcataModel(_FalcataModelBase):
                         name="eval_init_score",
                         i=i,
                     )
+                    valid_offset = _extract_evaluation_meta_data(
+                        collection=eval_offset,
+                        name="eval_offset",
+                        i=i,
+                    )
+                    valid_exposure = _extract_evaluation_meta_data(
+                        collection=eval_exposure,
+                        name="eval_exposure",
+                        i=i,
+                    )
                     valid_group = _extract_evaluation_meta_data(
                         collection=eval_group,
                         name="eval_group",
@@ -1184,6 +1200,8 @@ class FalcataModel(_FalcataModelBase):
                         weight=valid_weight,
                         group=valid_group,
                         init_score=valid_init_score,
+                        offset=valid_offset,
+                        exposure=valid_exposure,
                         categorical_feature="auto",
                         params=params,
                     )
@@ -1362,6 +1380,8 @@ class FalcataModel(_FalcataModelBase):
         validate_features: bool = False,
         *,
         pred_interactions: bool = False,
+        offset: Optional[Any] = None,
+        exposure: Optional[Any] = None,
         **kwargs: Any,
     ) -> _FALCATA_PredictReturnType:
         """Docstring is set after definition, using a template."""
@@ -1428,6 +1448,8 @@ class FalcataModel(_FalcataModelBase):
             and not pred_leaf
             and not pred_contrib
             and not pred_interactions
+            and offset is None
+            and exposure is None
             and not validate_features
             and start_iteration == 0
             and num_iteration is None
@@ -1452,6 +1474,8 @@ class FalcataModel(_FalcataModelBase):
             pred_leaf=pred_leaf,
             pred_contrib=pred_contrib,
             pred_interactions=pred_interactions,
+            offset=offset,
+            exposure=exposure,
             validate_features=validate_features,
             **predict_params,
         )
@@ -1624,6 +1648,19 @@ class FalcataModel(_FalcataModelBase):
             raise FalcataNotFittedError("No feature_importances found. Need to call fit beforehand.")
         return self._Booster.feature_importance(importance_type=self.importance_type)  # type: ignore[union-attr]
 
+    def partial_dependence(
+        self,
+        features: Any,
+        X: Optional[Any] = None,
+        **kwargs: Any,
+    ) -> Dict[str, Any]:
+        """Compute 1D, 2D, or k-D partial dependence using Falcata's native C++/CUDA engine."""
+        if not self.__sklearn_is_fitted__():
+            raise FalcataNotFittedError("Model must be fitted before calling partial_dependence.")
+        from .explain import partial_dependence as _partial_dependence  # noqa: PLC0415
+
+        return _partial_dependence(self, features, X=X, **kwargs)
+
     @property
     def feature_name_(self) -> List[str]:
         """:obj:`list` of shape = [n_features]: The names of features.
@@ -1765,6 +1802,10 @@ class FalcataRegressor(_FalcataRegressorBase, FalcataModel):
         *,
         eval_X: Optional[Union[_FALCATA_ScikitMatrixLike, Tuple[_FALCATA_ScikitMatrixLike]]] = None,
         eval_y: Optional[Union[_FALCATA_LabelType, Tuple[_FALCATA_LabelType]]] = None,
+        offset: Optional[_FALCATA_InitScoreType] = None,
+        exposure: Optional[_FALCATA_InitScoreType] = None,
+        eval_offset: Optional[List[_FALCATA_InitScoreType]] = None,
+        eval_exposure: Optional[List[_FALCATA_InitScoreType]] = None,
     ) -> "FalcataRegressor":
         """Docstring is inherited from the FalcataModel."""
         super().fit(
@@ -1783,8 +1824,19 @@ class FalcataRegressor(_FalcataRegressorBase, FalcataModel):
             categorical_feature=categorical_feature,
             callbacks=callbacks,
             init_model=init_model,
+            offset=offset,
+            exposure=exposure,
+            eval_offset=eval_offset,
+            eval_exposure=eval_exposure,
         )
         return self
+
+    @property
+    def negbin_dispersion_(self) -> Optional[float]:
+        """Fitted or estimated Negative Binomial size/dispersion parameter ``r``, if applicable."""
+        if not self.__sklearn_is_fitted__():
+            raise FalcataNotFittedError("Estimator not fitted, call fit before accessing negbin_dispersion_.")
+        return self._Booster.negbin_dispersion  # type: ignore[union-attr]
 
     _base_doc = FalcataModel.fit.__doc__.replace("self : FalcataModel", "self : FalcataRegressor")  # type: ignore
     _base_doc = (
@@ -1991,6 +2043,8 @@ class FalcataClassifier(_FalcataClassifierBase, FalcataModel):
         validate_features: bool = False,
         *,
         pred_interactions: bool = False,
+        offset: Optional[Any] = None,
+        exposure: Optional[Any] = None,
         **kwargs: Any,
     ) -> _FALCATA_PredictReturnType:
         """Docstring is inherited from the FalcataModel."""
@@ -2031,6 +2085,8 @@ class FalcataClassifier(_FalcataClassifierBase, FalcataModel):
         validate_features: bool = False,
         *,
         pred_interactions: bool = False,
+        offset: Optional[Any] = None,
+        exposure: Optional[Any] = None,
         **kwargs: Any,
     ) -> _FALCATA_PredictReturnType:
         """Docstring is set after definition, using a template."""

@@ -136,6 +136,28 @@ class QuickScorerModel {
       const QuickScorerConfig& config,
       QuickScorerStats* out_stats);
 
+  /*!
+   * \brief Thresholds that float32 cannot represent, grouped by the float32 just below them, per active feature.
+   *
+   * PredictFloat64 rounds each value to a float32 that takes the same side of every threshold, so it can use the
+   * float32 AVX2 kernels with identical results. Rounding up is right unless a threshold lies between the value and
+   * the next float32 above it; these groups find those cases.
+   */
+  struct RoundingGroup {
+    float below;         // the thresholds' float32 value, as the float32 kernels compare it
+    double min_threshold;
+    double max_threshold;
+  };
+
+  void BuildRoundingGroups();
+  /*! \brief Round one row's active features for the float32 kernels; false if no float32 is right for some value. */
+  bool RoundRowToFloat32(const double* row, float* out) const;
+  /*! \brief PredictFloat32 / PredictFloat64 on rows that hold the model's own features (embedded transform applied) */
+  void PredictFloat32Features(const float* data, int64_t num_rows, int num_cols, bool raw_score, int num_threads,
+                              double* out) const;
+  void PredictFloat64Scalar(const double* data, int64_t num_rows, int num_cols, bool raw_score, int num_threads,
+                            double* out) const;
+
   int num_features_ = 0;
   double average_divisor_ = 1.0;
   double constant_bias_ = 0.0;
@@ -144,6 +166,8 @@ class QuickScorerModel {
   std::unique_ptr<ObjectiveFunction> objective_;
   std::vector<QuickScorerBlock> blocks_;
   std::vector<int32_t> model_active_features_;
+  std::vector<int32_t> rounding_group_begin_;  // CSR offsets into rounding_groups_, by active feature
+  std::vector<RoundingGroup> rounding_groups_;
   QuickScorerStats stats_;
   EmbeddedFeatureTransform embedded_transform_;
 };

@@ -101,6 +101,21 @@ class ObjectiveFunction {
     return BoostFromScore(class_id);
   }
 
+  /*!
+  * \brief Optimal constant intercept given a per-row GLM offset / log(exposure) vector.
+  *        Returns 0.0 by default; log-link count objectives return the exact MLE rate intercept.
+  */
+  virtual double BoostFromScoreWithOffset(int /*class_id*/, const double* /*offset*/,
+                                          const uint8_t* /*row_mult*/) const {
+    return 0.0;
+  }
+
+  /*!
+  * \brief Current Negative Binomial size/dispersion parameter r (Var = mu + mu^2 / r),
+  *        or a negative sentinel when not applicable.
+  */
+  virtual double GetNegBinDispersion() const { return -1.0; }
+
   /*! \brief Return true if this CUDA objective has decoupled per-target gradients and implements
    *  LaunchSingleTargetCUDAGradient() on an arbitrary non-blocking stream. */
   virtual bool SupportsSingleTargetCUDAGradient() const { return false; }
@@ -216,11 +231,12 @@ class ObjectiveFunction {
   FALCATA_EXPORT static bool RFBoostsOnDevice(const Config& config);
 
   /*!
-  * \brief Whether gbdt, dart, or rf gets a CUDA objective from CreateObjectiveFunction: device cuda, no GOSS, an
-  * objective with a CUDA kernel, and for rf RFBoostsOnDevice. The metric factory gives the CUDA metrics exactly then:
-  * a CUDA metric converts the score only through a CUDA objective (ConvertOutputCUDA), so beside a host objective
-  * (GOSS, objectives without a CUDA kernel, custom) it would evaluate the raw scores. Booster::ResetConfig rebuilds
-  * the objective and all metrics together when a reset names the objective (data_sample_strategy cannot change).
+  * \brief Whether gbdt, dart, or rf gets a CUDA objective from CreateObjectiveFunction: device cuda, an
+  * objective with a CUDA kernel, and for rf RFBoostsOnDevice (which excludes GOSS). The metric factory gives
+  * the CUDA metrics exactly then: a CUDA metric converts the score only through a CUDA objective
+  * (ConvertOutputCUDA), so beside a host objective (RF+GOSS, objectives without a CUDA kernel, custom) it
+  * would evaluate the raw scores. Booster::ResetConfig rebuilds the objective and all metrics together when
+  * a reset names the objective (data_sample_strategy cannot change).
   */
   FALCATA_EXPORT static bool BoostsOnDevice(const Config& config);
 

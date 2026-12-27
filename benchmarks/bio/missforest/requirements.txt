@@ -1,0 +1,5 @@
+# Pinned benchmark environment for Feature 4 (missForest / missRanger imputation)
+numpy==2.3.5
+scipy==1.17.1
+pandas==2.3.3
+scikit-learn==1.9.1

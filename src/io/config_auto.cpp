@@ -184,6 +184,11 @@ const std::unordered_map<std::string, std::string>& Config::alias_table() {
   {"fairness_decision_threshold", "fairness_threshold"},
   {"fairness_tolerance", "fairness_slack"},
   {"quantile_alphas", "quantile_alpha"},
+  {"negbin_theta", "negbin_dispersion"},
+  {"negbin_size", "negbin_dispersion"},
+  {"nb_dispersion", "negbin_dispersion"},
+  {"estimate_negbin_dispersion", "negbin_estimate_dispersion"},
+  {"auto_negbin_dispersion", "negbin_estimate_dispersion"},
   {"distribution", "dist_family"},
   {"dist_type", "dist_family"},
   {"scoring_rule", "dist_scoring_rule"},
@@ -401,6 +406,8 @@ const std::unordered_set<std::string>& Config::parameter_set() {
   "fair_c",
   "poisson_max_delta_step",
   "tweedie_variance_power",
+  "negbin_dispersion",
+  "negbin_estimate_dispersion",
   "aft_loss_distribution",
   "aft_loss_distribution_scale",
   "dist_family",
@@ -911,6 +918,11 @@ void Config::GetMembersFromString(const std::unordered_map<std::string, std::str
   CHECK_GE(tweedie_variance_power, 1.0);
   CHECK_LT(tweedie_variance_power, 2.0);
 
+  GetDouble(params, "negbin_dispersion", &negbin_dispersion);
+  CHECK_GT(negbin_dispersion, 0.0);
+
+  GetBool(params, "negbin_estimate_dispersion", &negbin_estimate_dispersion);
+
   GetString(params, "aft_loss_distribution", &aft_loss_distribution);
 
   GetDouble(params, "aft_loss_distribution_scale", &aft_loss_distribution_scale);
@@ -1155,6 +1167,8 @@ std::string Config::SaveMembersToString() const {
   str_buf << "[fair_c: " << fair_c << "]\n";
   str_buf << "[poisson_max_delta_step: " << poisson_max_delta_step << "]\n";
   str_buf << "[tweedie_variance_power: " << tweedie_variance_power << "]\n";
+  str_buf << "[negbin_dispersion: " << negbin_dispersion << "]\n";
+  str_buf << "[negbin_estimate_dispersion: " << negbin_estimate_dispersion << "]\n";
   str_buf << "[aft_loss_distribution: " << aft_loss_distribution << "]\n";
   str_buf << "[aft_loss_distribution_scale: " << aft_loss_distribution_scale << "]\n";
   str_buf << "[dist_family: " << dist_family << "]\n";
@@ -1376,6 +1390,8 @@ const std::unordered_map<std::string, std::vector<std::string>>& Config::paramet
     {"fair_c", {}},
     {"poisson_max_delta_step", {}},
     {"tweedie_variance_power", {}},
+    {"negbin_dispersion", {"negbin_theta", "negbin_size", "nb_dispersion"}},
+    {"negbin_estimate_dispersion", {"estimate_negbin_dispersion", "auto_negbin_dispersion"}},
     {"aft_loss_distribution", {}},
     {"aft_loss_distribution_scale", {}},
     {"dist_family", {"distribution", "dist_type"}},
@@ -1600,6 +1616,8 @@ const std::unordered_map<std::string, std::string>& Config::ParameterTypes() {
     {"fair_c", "double"},
     {"poisson_max_delta_step", "double"},
     {"tweedie_variance_power", "double"},
+    {"negbin_dispersion", "double"},
+    {"negbin_estimate_dispersion", "bool"},
     {"aft_loss_distribution", "string"},
     {"aft_loss_distribution_scale", "double"},
     {"dist_family", "string"},

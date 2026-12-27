@@ -39,6 +39,51 @@ __global__ void CUDAInitValuesKernel1(const score_t* cuda_gradients, const score
   }
 }
 
+// Sum of values(i), values(i + STRIDE), ... over 32 values, in the order in which lane 0 of ShuffleReduceSumWarp
+// adds 32 lanes: the first additions pair values 16 apart, the last one pairs the even with the odd values.
+template <int STRIDE, typename VALUES>
+__device__ __forceinline__ double WarpOrderSum(const VALUES& values, const int i) {
+  if constexpr (STRIDE == WARPSIZE) {
+    return values(i);
+  } else {
+    return WarpOrderSum<2 * STRIDE>(values, i) + WarpOrderSum<2 * STRIDE>(values, i + STRIDE);
+  }
+}
+
+// CUDAInitValuesKernel1 with one warp per chunk of NUM_THREADS_PER_BLOCK_LEAF_SPLITS rows (cuda_plan key
+// root_sums_warp, integrated GPUs only): lane w sums the 32 rows warp w of the block version held. A shuffle
+// reduction executes five fp64 additions in every lane to use 31 of the 160 results; summing in a lane executes only the 31. The order of
+// the additions is the block version's, so both partials are bit-identical to its partials.
+template <bool USE_INDICES>
+__global__ void CUDAInitValuesChunkWarpFP64Kernel(const score_t* cuda_gradients, const score_t* cuda_hessians,
+  const data_size_t num_data, const data_size_t* cuda_bagging_data_indices, const int num_chunks,
+  double* cuda_sum_of_gradients, double* cuda_sum_of_hessians) {
+  static_assert(NUM_THREADS_PER_BLOCK_LEAF_SPLITS == WARPSIZE * WARPSIZE, "a chunk is one warp of 32-row groups");
+  const int chunk = static_cast<int>((blockIdx.x * blockDim.x + threadIdx.x) / WARPSIZE);
+  if (chunk >= num_chunks) {
+    return;
+  }
+  const uint32_t lane = threadIdx.x % WARPSIZE;
+  const data_size_t group_start =
+    static_cast<data_size_t>(chunk) * NUM_THREADS_PER_BLOCK_LEAF_SPLITS + static_cast<data_size_t>(lane * WARPSIZE);
+  const auto sum_of = [=](const score_t* values) {
+    return WarpOrderSum<1>([=](const int i) -> double {
+      const data_size_t data_index = group_start + i;
+      if (data_index >= num_data) {
+        return 0.0;
+      }
+      return static_cast<double>(values[USE_INDICES ? cuda_bagging_data_indices[data_index] : data_index]);
+    }, 0);
+  };
+  const double chunk_sum_gradient = ShuffleReduceSumWarp<double>(sum_of(cuda_gradients), WARPSIZE);
+  const double chunk_sum_hessian = ShuffleReduceSumWarp<double>(sum_of(cuda_hessians), WARPSIZE);
+  if (lane == 0) {
+    // += : see CUDAInitValuesKernel1
+    cuda_sum_of_gradients[chunk] += chunk_sum_gradient;
+    cuda_sum_of_hessians[chunk] += chunk_sum_hessian;
+  }
+}
+
 __global__ void CUDAInitValuesKernel2(
   const double lambda_l1,
   const double lambda_l2,
@@ -399,7 +444,21 @@ void CUDALeafSplits::LaunchInitValuesKernel(
   const data_size_t* cuda_data_indices_in_leaf,
   const data_size_t num_used_indices,
   hist_t* cuda_hist_in_leaf) {
-  if (cuda_bagging_data_indices == nullptr) {
+  // integrated GPUs (Jetson) only: a discrete GPU keeps the block kernel
+  if (FalcataPlan::Get().root_sums_warp && GetCUDAHardware().integrated) {
+    // one warp per chunk, eight chunks per 256-thread block
+    constexpr int kChunkWarpThreads = 256;
+    const int chunk_grid = (num_blocks_init_from_gradients_ * WARPSIZE + kChunkWarpThreads - 1) / kChunkWarpThreads;
+    if (cuda_bagging_data_indices == nullptr) {
+      CUDAInitValuesChunkWarpFP64Kernel<false><<<chunk_grid, kChunkWarpThreads, 0, stream_>>>(
+        cuda_gradients_, cuda_hessians_, num_used_indices, nullptr, num_blocks_init_from_gradients_,
+        cuda_sum_of_gradients_buffer_.RawData(), cuda_sum_of_hessians_buffer_.RawData());
+    } else {
+      CUDAInitValuesChunkWarpFP64Kernel<true><<<chunk_grid, kChunkWarpThreads, 0, stream_>>>(
+        cuda_gradients_, cuda_hessians_, num_used_indices, cuda_bagging_data_indices, num_blocks_init_from_gradients_,
+        cuda_sum_of_gradients_buffer_.RawData(), cuda_sum_of_hessians_buffer_.RawData());
+    }
+  } else if (cuda_bagging_data_indices == nullptr) {
     CUDAInitValuesKernel1<false><<<num_blocks_init_from_gradients_, NUM_THREADS_PER_BLOCK_LEAF_SPLITS, 0, stream_>>>(
       cuda_gradients_, cuda_hessians_, num_used_indices, nullptr, cuda_sum_of_gradients_buffer_.RawData(),
       cuda_sum_of_hessians_buffer_.RawData());

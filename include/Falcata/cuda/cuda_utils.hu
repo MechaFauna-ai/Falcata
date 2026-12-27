@@ -14,6 +14,8 @@
 #include <cuda_runtime.h>
 #include <Falcata/cuda/cuda_driver_shim.hpp>
 
+#include <iosfwd>
+
 // CUDA warpSize is not a constexpr, but always 32
 #define WARPSIZE 32
 
@@ -100,6 +102,64 @@ inline void gpuAssert(cudaError_t code, const char *file, int line, bool abort =
 void SetCUDADevice(int gpu_device_id, const char* file, int line);
 
 int GetCUDADevice(const char* file, int line);
+
+/*! \brief What kind of GPU a device is. Detected once per device and process, when the device is first selected
+ *  (SetCUDADevice); every hardware-specific path is chosen from it. All false on a discrete GPU, which keeps the
+ *  default paths. */
+struct CUDAHardware {
+  /*! \brief the GPU sits on the CPU's chip (Jetson) */
+  bool integrated = false;
+  /*! \brief integrated, and kernels read and write malloc memory in place; see CUDADeviceSharesHostMemory */
+  bool shares_host_memory = false;
+};
+
+/*! \brief the hardware of a device; device_id < 0: the current device */
+const CUDAHardware& GetCUDAHardware(int device_id = -1);
+
+/*! \brief Whether kernels on the device read and write ordinary host memory (malloc, mmap) in place, through the host's
+ *  page tables, and the device shares that memory physically with the CPU: an integrated GPU with full pageable memory
+ *  access (Jetson AGX Thor). A host <-> device copy there moves bytes from one place in the DRAM to another. False on
+ *  every discrete GPU, on integrated GPUs without pageable access (Jetson Orin and older) and under cuda_plan key
+ *  unified_memory:off. device_id < 0: the current device. */
+bool CUDADeviceSharesHostMemory(int device_id = -1);
+
+// Page-rounded size of live AllocatePinnedHost registrations, excluding cudaHostAlloc.
+size_t CUDARegisteredHostBytes();
+
+/*! \brief cudaHostAlloc, except where CUDADeviceSharesHostMemory: there the block is ordinary page-aligned memory
+ *  registered with cudaHostRegister. It is page-locked host memory to every CUDA call either way (asynchronous copies,
+ *  MappedHostDevicePointer, cudaMemoryTypeHost), but on Jetson AGX Thor registering takes 11 us against 1.4 ms for a
+ *  small block and a fifteenth of the time for a large one, and the GPU caches its reads of it. The contents are
+ *  undefined. Free with FreePinnedHost only. Returns the CUDA error, as cudaHostAlloc does. */
+cudaError_t AllocatePinnedHost(void** host_ptr, size_t size_in_bytes, unsigned int flags = cudaHostAllocDefault);
+
+/*! \brief AllocatePinnedHost under a unified_memory value other than the process-wide plan's (a Dataset built with its
+ *  own cuda_plan) */
+cudaError_t AllocatePinnedHost(void** host_ptr, size_t size_in_bytes, unsigned int flags, bool unified_memory);
+
+template <typename T>
+cudaError_t AllocatePinnedHost(T** host_ptr, size_t size_in_bytes, unsigned int flags = cudaHostAllocDefault) {
+  return AllocatePinnedHost(reinterpret_cast<void**>(host_ptr), size_in_bytes, flags);
+}
+
+/*! \brief free a block of AllocatePinnedHost (or cudaHostAlloc) */
+cudaError_t FreePinnedHost(void* host_ptr);
+
+/*! \brief Parse Linux /proc/meminfo MemAvailable (in bytes) from a single MemAvailable line.
+ *  Rejects negative values, trailing garbage, and non-kB units. Saturates on size_t overflow. */
+bool ParseProcMemAvailableBytes(std::istream& meminfo, size_t* out_bytes);
+
+/*! \brief Clamp raw CUDA free memory against Linux MemAvailable minus a 1 GiB OS headroom floor. */
+size_t ClampUmaAvailableBytes(size_t cuda_free, size_t host_avail);
+
+/*! \brief Query available GPU memory on the current CUDA device for budgeting decisions.
+ *  On discrete GPUs, forwards directly to cudaMemGetInfo.
+ *  On Linux integrated/unified-memory GPUs (GetCUDAHardware().integrated, regardless of unified_memory plan),
+ *  caps free_bytes by Linux /proc/meminfo MemAvailable minus a 1 GiB OS headroom floor (when readable) so GPU
+ *  allocators account for shared host RAM pressure (Dataset bins, Arrow/NumPy buffers, OpenMP scratch).
+ *  Note: callers with an existing Reserve(total) keep their GPU reserve on top of this 1 GiB OS floor.
+ *  Pass raw_cuda_free to also obtain the uncapped cudaMemGetInfo free value from the same query (for allocation deltas). */
+cudaError_t QueryAvailableGPUMemory(size_t* free_bytes, size_t* total_bytes, size_t* raw_cuda_free = nullptr);
 
 template <typename T>
 void AllocateCUDAMemory(T** out_ptr, size_t size, const char* file, const int line) {

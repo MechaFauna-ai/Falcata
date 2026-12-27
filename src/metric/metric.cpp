@@ -38,9 +38,9 @@ namespace Falcata {
 
 Metric* Metric::CreateMetric(const std::string& type, const Config& config) {
   #ifdef USE_CUDA
-  // the CUDA metrics convert the score only through a CUDA objective (ConvertOutputCUDA): gbdt and rf get them
-  // exactly when the objective factory builds a CUDA objective for them (its own predicate). GOSS, the objectives
-  // without a CUDA kernel and custom objectives keep the host objective, and with it the host metrics.
+  // the CUDA metrics convert the score only through a CUDA objective (ConvertOutputCUDA): gbdt, dart, and rf get them
+  // exactly when the objective factory builds a CUDA objective for them (its own predicate). RF+GOSS, objectives
+  // without a CUDA kernel, and custom objectives keep the host objective, and with it the host metrics.
   if (ObjectiveFunction::BoostsOnDevice(config)) {
     if (type == std::string("l2")) {
       return new CUDAL2Metric(config);
@@ -58,6 +58,8 @@ Metric* Metric::CreateMetric(const std::string& type, const Config& config) {
       return new CUDAFairLossMetric(config);
     } else if (type == std::string("poisson")) {
       return new CUDAPoissonMetric(config);
+    } else if (type == std::string("poisson_deviance")) {
+      return new CUDAPoissonDevianceMetric(config);
     } else if (type == std::string("binary_logloss")) {
       return new CUDABinaryLoglossMetric(config);
     } else if (type == std::string("binary_focal")) {
@@ -102,8 +104,16 @@ Metric* Metric::CreateMetric(const std::string& type, const Config& config) {
       return new CUDAGammaMetric(config);
     } else if (type == std::string("gamma_deviance")) {
       return new CUDAGammaDevianceMetric(config);
+    } else if (type == std::string("mean_gamma_deviance")) {
+      return new CUDAMeanGammaDevianceMetric(config);
     } else if (type == std::string("tweedie")) {
       return new CUDATweedieMetric(config);
+    } else if (type == std::string("tweedie_deviance")) {
+      return new CUDATweedieDevianceMetric(config);
+    } else if (type == std::string("negbin")) {
+      return new CUDANegBinMetric(config);
+    } else if (type == std::string("negbin_deviance")) {
+      return new CUDANegBinDevianceMetric(config);
     } else if (type == std::string("r2")) {
       return new CUDAR2Metric(config);
     } else if (type == std::string("aft_nll")) {
@@ -141,6 +151,8 @@ Metric* Metric::CreateMetric(const std::string& type, const Config& config) {
       return new FairLossMetric(config);
     } else if (type == std::string("poisson")) {
       return new PoissonMetric(config);
+    } else if (type == std::string("poisson_deviance")) {
+      return new PoissonDevianceMetric(config);
     } else if (type == std::string("binary_logloss")) {
       return new BinaryLoglossMetric(config);
     } else if (type == std::string("binary_focal")) {
@@ -185,8 +197,16 @@ Metric* Metric::CreateMetric(const std::string& type, const Config& config) {
       return new GammaMetric(config);
     } else if (type == std::string("gamma_deviance")) {
       return new GammaDevianceMetric(config);
+    } else if (type == std::string("mean_gamma_deviance")) {
+      return new MeanGammaDevianceMetric(config);
     } else if (type == std::string("tweedie")) {
       return new TweedieMetric(config);
+    } else if (type == std::string("tweedie_deviance")) {
+      return new TweedieDevianceMetric(config);
+    } else if (type == std::string("negbin")) {
+      return new NegBinMetric(config);
+    } else if (type == std::string("negbin_deviance")) {
+      return new NegBinDevianceMetric(config);
     } else if (type == std::string("r2")) {
       return new R2Metric(config);
     } else if (type == std::string("aft_nll")) {
