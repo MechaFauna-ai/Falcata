@@ -4555,6 +4555,17 @@ FALCATA_C_EXPORT int FLC_BoosterChoosePredictDevice(BoosterHandle handle,
                                                     double* out_diagnostics);
 
 /*!
+ * \brief Get the cost constants that the CPU-vs-CUDA prediction router uses on this host by default.
+ *
+ * One set for discrete GPUs and one for NVIDIA Tegra SoCs (Jetson), whose GPU shares the CPU's memory. Never
+ * initializes CUDA.
+ *
+ * \param[out] out_costs Receives 10 doubles in the order of ``cost_overrides`` of ``FLC_BoosterChoosePredictDevice``
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_GetAutoCudaCostDefaults(double* out_costs);
+
+/*!
  * \brief Evaluate the native auto-CUDA prediction cost model directly from explicit inputs.
  *
  * \param nrow Number of rows (>= 0)

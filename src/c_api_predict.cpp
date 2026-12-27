@@ -5870,6 +5870,15 @@ int FLC_BoosterChoosePredictDevice(BoosterHandle handle,
   API_END();
 }
 
+int FLC_GetAutoCudaCostDefaults(double* out_costs) {
+  API_BEGIN();
+  if (out_costs == nullptr) {
+    Log::Fatal("FLC_GetAutoCudaCostDefaults: out_costs is null");
+  }
+  Falcata::AutoCudaCostParams::ForHost().ToArray(out_costs);
+  API_END();
+}
+
 int FLC_EvaluateAutoCudaCost(int64_t nrow,
                              int32_t ncol,
                              int in_itemsize,

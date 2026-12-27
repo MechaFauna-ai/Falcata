@@ -4958,29 +4958,7 @@ class Dataset:
 _CUDA_PREDICTOR_USABLE: Optional[bool] = None
 
 # The cost model by which ``Booster.predict(device=None)`` chooses the predictor for a host numpy array of a
-# ``device_type="cuda"`` model (``_auto_predict_on_cuda``). The constants were measured on ONE machine -- an RTX 5090
-# (driver 615) with an AMD Ryzen 9 9950X3D (16 cores) -- and say nothing exact about another; the margin makes the
-# GPU win clearly before it is chosen, so that a wrong guess costs a missed speedup rather than a slowdown against
-# the CPU predictor. See docs/performance.md, section 8 ("Host arrays and device=None").
-_AUTO_CUDA_COST = {
-    # the CPU predictor, per thread: seconds per split node a row passes and per input value it reads
-    "cpu_s_per_split": 11e-9,
-    "cpu_s_per_value": 3e-9,
-    # the CUDA predictor: the first prediction of a process loads its kernels; packing a model for the device, per
-    # tree; a call's fixed cost; host<->device copies of pageable memory; split nodes per second on the device
-    "gpu_load_s": 0.07,
-    "gpu_pack_s_per_tree": 10e-6,
-    "gpu_call_s": 0.003,
-    "gpu_copy_bytes_per_s": 10e9,
-    "gpu_splits_per_s": 1e11,
-    # the GPU is chosen only when its estimate times this is below the CPU's
-    "margin": 1.3,
-    # device memory: a call's input and output buffers at most this, and at most this fraction of the free memory (an
-    # eighth would be the predictor's single-chunk limit; a tenth leaves room for the model it packs first)
-    "max_buffer_bytes": 256 << 20,
-    "max_free_fraction": 0.1,
-}
-
+# ``device_type="cuda"`` model (``_auto_predict_on_cuda``): the constants' names, in the C API's order.
 _AUTO_CUDA_COST_KEYS = (
     "cpu_s_per_split",
     "cpu_s_per_value",
@@ -4993,6 +4971,17 @@ _AUTO_CUDA_COST_KEYS = (
     "max_buffer_bytes",
     "max_free_fraction",
 )
+
+
+def _auto_cuda_cost_defaults() -> Dict[str, float]:
+    """Return the core's cost constants for this host (``src/boosting/predict_device_router.hpp``)."""
+    values = (ctypes.c_double * len(_AUTO_CUDA_COST_KEYS))()
+    if environ.get("FALCATA_BUILD_DOC", "False") != "True":
+        _safe_call(_LIB.FLC_GetAutoCudaCostDefaults(values))
+    return {key: values[i] for i, key in enumerate(_AUTO_CUDA_COST_KEYS)}
+
+
+_AUTO_CUDA_COST = _auto_cuda_cost_defaults()
 
 
 def _cuda_predictor_usable() -> bool:
