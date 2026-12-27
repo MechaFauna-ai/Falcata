@@ -15,6 +15,7 @@ import json
 import os
 import subprocess
 import sys
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -388,8 +389,10 @@ def _estimate(**overrides):
     return basic._auto_cuda_estimate(**kwargs)
 
 
-def test_auto_estimate_both_sides_of_the_threshold():
+def test_auto_estimate_both_sides_of_the_threshold(monkeypatch):
     """More work per row tips a request to the GPU; less (or more bytes per unit of work) keeps it on the CPU."""
+    # copies at PCIe speed: within one shared memory the GPU can win this shape at any depth
+    monkeypatch.setitem(basic._AUTO_CUDA_COST, "gpu_copy_bytes_per_s", 10e9)
     assert _estimate(splits_per_row=20_000.0)["device"] == "cuda"
     assert _estimate(nrow=100, splits_per_row=50.0)["device"] == "cpu"
     # find the boundary in rows x splits for one shape and check both of its sides
@@ -404,6 +407,15 @@ def test_auto_estimate_both_sides_of_the_threshold():
     assert _estimate(splits_per_row=lo * 0.99)["device"] == "cpu"
     # the same work over wide rows: the copy outweighs it
     assert _estimate(splits_per_row=hi * 1.01, ncol=50_000, nrow=1000)["device"] == "cpu"
+
+
+def test_auto_estimate_uses_the_hosts_constants():
+    """A mid-size batch goes to a Tegra SoC's GPU, whose calls cost far less than the 3 ms of a discrete one."""
+    family = Path("/sys/devices/soc0/family")
+    tegra = family.is_file() and family.read_text().strip() == "Tegra"
+    assert (basic._AUTO_CUDA_COST["gpu_call_s"] < 0.001) == tegra
+    batch = {"nrow": 5000, "ncol": 30, "splits_per_row": 900.0, "threads": 14}
+    assert _estimate(**batch)["device"] == ("cuda" if tegra else "cpu")
 
 
 def test_auto_estimate_first_prediction_pays_the_kernel_load():
