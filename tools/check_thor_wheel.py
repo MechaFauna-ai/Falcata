@@ -4,20 +4,25 @@ import os
 import sys
 from pathlib import Path
 
-import numpy as np
-
 import falcata as flc
+import numpy as np
 
 
 def main():
-    if not os.environ.get("GPUQ_JOB_ID"):
+    if not os.environ.get("GPUQ_JOB_ID") or os.environ.get("GPUQ_EXCLUSIVE") != "1":
         raise RuntimeError("Run inside a strict GPUQ reservation")
     if not Path(flc.__file__).resolve().is_relative_to(Path(sys.prefix).resolve()):
         raise RuntimeError(f"Expected installed package, got {flc.__file__}")
     rng = np.random.default_rng(1197)
     x = rng.normal(size=(8192, 32)).astype(np.float32)
     y = x[:, 0] + x[:, 1] ** 2
-    params = dict(objective="regression", device_type="cuda", verbosity=2, num_threads=4, enable_bundle=False)
+    params = {
+        "objective": "regression",
+        "device_type": "cuda",
+        "verbosity": 2,
+        "num_threads": 4,
+        "enable_bundle": False,
+    }
     messages = []
 
     class Logger:
@@ -33,7 +38,7 @@ def main():
     model = flc.train(params, data, num_boost_round=16)
     cpu = model.predict(x, device="cpu")
     gpu = model.predict(x, device="cuda")
-    if not np.isfinite(cpu).all() or np.ptp(cpu) == 0:
+    if not np.isfinite(cpu).all() or np.mean((cpu - y) ** 2) >= np.var(y):
         raise RuntimeError("Invalid regression predictions")
     np.testing.assert_allclose(gpu, cpu, rtol=1e-5, atol=1e-6)
     print("CUDA wheel smoke test passed", flc.__file__)
