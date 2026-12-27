@@ -111,7 +111,7 @@ CASES = {
             "max_bin": 63,
             "cuda_plan": "auto,nonquant_deterministic:on",
         },
-        "sites": {"count_tiles"},
+        "sites": {"count_tiles", "saturation_floor"},
     },
     "unquantized_fp64": {
         "rows": 200_000,
@@ -126,7 +126,7 @@ CASES = {
             "max_bin": 63,
             "cuda_plan": "auto,nonquant_deterministic:on",
         },
-        "sites": {"count_tiles", "find_split_cap"},
+        "sites": {"count_tiles", "find_split_cap", "saturation_floor"},
     },
     # a random forest without quantization: the count histograms (cuda_plan key forest_count_hist)
     "random_forest_fp64": {
@@ -146,7 +146,7 @@ CASES = {
             "feature_fraction": 0.5,
             "cuda_plan": "auto,nonquant_deterministic:on",
         },
-        "sites": {"count_tiles", "find_split_cap"},
+        "sites": {"count_tiles", "find_split_cap", "saturation_floor"},
     },
     # 4-bit packed bins (max_bin 15) with quantized gradients and column sampling: the per-tree compact view, filled
     # by the fused root histogram fill, and the pair-joint construct on its 5-bit code view
@@ -190,11 +190,13 @@ ALL_SITES = {
     "find_split_cap",
     "pair_joint_shape",
     "live_grid_budget",
+    "ensemble_slots",
 }
 
-# Sites that no case reaches (searched 2026-11-17: 4-bit data with 3 to 5 levels per feature, 40 to 100 features, full
-# and half column sampling, 63 and 255 leaves; the fill logs "pair_code5 off ... no code"). Not covered by this test.
-NOT_REACHED = {"pair_joint_shape"}
+# Sites that no case reaches (pair_joint_shape searched 2026-11-17: 4-bit data with 3 to 5 levels per feature, 40 to
+# 100 features, full and half column sampling, 63 and 255 leaves; ensemble_slots is only queried by CUDAEnsembleTrainer
+# on integrated GPUs, not single-booster flc.train). Not covered by this test.
+NOT_REACHED = {"pair_joint_shape", "ensemble_slots"}
 
 # the real count, two cards of the architecture that ships (5090, PRO 6000), and the extremes of the schedule:
 # one multiprocessor (every per-device bound at its minimum) and far more than any card has

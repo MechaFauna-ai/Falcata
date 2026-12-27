@@ -80,6 +80,13 @@ class ColSampler {
 
   const std::vector<int>& valid_feature_indices() const { return valid_feature_indices_; }
 
+  Random GetRandom() const { return random_; }
+
+  void SetRandom(const Random& rng) {
+    InvalidatePeek();
+    random_ = rng;
+  }
+
   void SetConfig(const Config* config) {
     InvalidatePeek();
     fraction_bytree_ = config->feature_fraction;
@@ -94,9 +101,17 @@ class ColSampler {
       random_ = Random(seed_);
     }
     RebuildValidFeatures();
+    // no ResetByTree() here: every tree draws its sample in BeforeTrain, and an extra draw at a parameter reset
+    // advanced the feature_fraction stream, so even a reset that changes nothing gave later trees other features
   }
 
   double fraction_bynode() const { return fraction_bynode_; }
+
+  /*! \brief Whether to build histograms for a node's sampled features only: opt-in, or implied by the custom sampling */
+  bool use_node_feature_histograms(int num_features) const {
+    return has_custom_bynode_sampling() ||
+           (wide_bynode_histograms_ && fraction_bynode_ < 0.5 && num_features >= 1024);
+  }
 
   bool has_interaction_constraints() const { return !interaction_constraints_.empty(); }
 
@@ -346,6 +361,7 @@ class ColSampler {
   /*! \brief interaction constraints index in original (raw data) features */
   std::vector<std::unordered_set<int>> interaction_constraints_;
   // Bioinformatics p >> n sampling extensions: split_select_weights, always_split_variables, feature_groups.
+  bool wide_bynode_histograms_ = false;
   std::vector<double> split_select_weights_;
   std::vector<int> always_split_raw_;
   std::unordered_set<int> always_split_raw_set_;
@@ -363,6 +379,7 @@ class ColSampler {
   std::vector<double> group_pool_total_w_;
 
   void SetBioSamplingConfig(const Config* config) {
+    wide_bynode_histograms_ = config->wide_bynode_histograms;
     split_select_weights_ = config->split_select_weights;
     always_split_raw_ = config->always_split_variables;
     always_split_raw_set_.clear();

@@ -473,12 +473,13 @@ bool CUDAWideTreeLearner::CanUse(const Dataset* train_data, const Config* config
                                    !config->always_split_variables.empty() ||
                                    !config->feature_groups.empty() ||
                                    !config->feature_group_weights.empty();
-  // Trigger in the p >> n regime (wide omics) when per-node feature subsampling is active,
+  // Trigger in the p >> n regime (wide omics) when wide_bynode_histograms asks for it,
   // or whenever custom ranger/blockForest sampling is requested on CUDA.
   const bool wide_shape = (nf >= 1024) && ((nf > num_rows) ||
       (static_cast<uint64_t>(nf) * static_cast<uint64_t>(config->num_leaves) * 256ULL * 16ULL >
        (256ULL << 20)));
-  const bool bynode_active = (config->feature_fraction_bynode < 0.5) || custom_bio_sampling;
+  const bool bynode_active =
+      (config->wide_bynode_histograms && config->feature_fraction_bynode < 0.5) || custom_bio_sampling;
   if (!(wide_shape && bynode_active) && !custom_bio_sampling) return false;
   if (config->tree_growth == std::string("oblivious") ||
       config->tree_mode == std::string("vector_leaf") ||

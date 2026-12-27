@@ -1,0 +1,8 @@
+# Pinned reference environment for Feature 5 (Survival) benchmarks
+# Python 3.12 + R 4.6.2 (ranger 0.18.0, survival)
+numpy==2.4.4
+scipy==1.17.1
+pandas==3.0.1
+scikit-learn==1.9.1
+scikit-survival==0.28.0
+xgboost==3.5.0

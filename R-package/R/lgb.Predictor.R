@@ -109,7 +109,7 @@ Predictor <- R6::R6Class(
         num_row <- nrow(preds)
         preds <- as.vector(t(preds))
 
-      } else if (predcontrib && inherits(data, c("dsparseMatrix", "dsparseVector"))) {
+      } else if (identical(predcontrib, TRUE) && inherits(data, c("dsparseMatrix", "dsparseVector"))) {
 
         ncols <- .Call(FLC_BoosterGetNumFeature_R, private$handle)
         ncols_out <- integer(1L)

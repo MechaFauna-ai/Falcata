@@ -9,7 +9,7 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
 import numpy as np
 
-from .basic import FalcataError, _cuda_predictor_usable, _safe_call
+from .basic import FalcataError, _safe_call
 from .libpath import _LIB
 
 __all__ = ["CatSetForest"]
@@ -435,14 +435,16 @@ class CatSetForest:
         self.feature_importances_: Optional[np.ndarray] = None
 
     def _resolve_use_cuda(self) -> int:
-        dev = str(self.device).lower()
+        dev = str(self.device).strip().lower()
         if dev == "cpu":
             return 0
         if dev in ("cuda", "gpu"):
             return 1
+        if dev == "metal":
+            return 2
         if dev == "auto":
-            return 1 if _cuda_predictor_usable() else 0
-        raise ValueError(f"Unknown device={self.device!r}; expected 'auto', 'cpu', or 'cuda'")
+            return 3
+        raise ValueError(f"Unknown device={self.device!r}; expected 'auto', 'cpu', 'cuda', or 'metal'")
 
     def _set_handle(self, handle: ctypes.c_void_p) -> None:
         if self._finalizer is not None:
@@ -768,13 +770,15 @@ class CatSetForest:
         if device is None:
             use_cuda = self._resolve_use_cuda()
         else:
-            dev_l = str(device).lower()
+            dev_l = str(device).strip().lower()
             if dev_l == "cpu":
                 use_cuda = 0
             elif dev_l in ("cuda", "gpu"):
                 use_cuda = 1
+            elif dev_l == "metal":
+                use_cuda = 2
             elif dev_l == "auto":
-                use_cuda = 1 if _cuda_predictor_usable() else 0
+                use_cuda = 3
             else:
                 raise ValueError(f"Unknown device={device!r}")
 

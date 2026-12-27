@@ -508,7 +508,7 @@ def test_multi_quantile_invalid_configs():
 
     def _run(params, label=y, weight=None):
         d = flc.Dataset(X, label=label, weight=weight, params={"device_type": params.get("device_type", "cpu")})
-        flc.train({"verbose": -1, **params}, d, num_boost_round=2)
+        return flc.train({"verbose": -1, **params}, d, num_boost_round=2)
 
     # Missing quantile_alpha
     with pytest.raises(flc.basic.FalcataError, match="at least 2 levels"):
@@ -550,17 +550,17 @@ def test_multi_quantile_invalid_configs():
             "tree_mode": "vector_leaf",
         }
     )
-    # Multi-GPU guard for multi_quantile
+    # Multi-GPU multi_quantile is now supported (falls back cleanly to 1 GPU when only 1 GPU / no NCCL is present)
     if _HAS_CUDA:
-        with pytest.raises(flc.basic.FalcataError, match="num_gpu"):
-            _run(
-                {
-                    "device_type": "cuda",
-                    "num_gpu": 2,
-                    "objective": "multi_quantile",
-                    "quantile_alpha": [0.1, 0.5, 0.9],
-                }
-            )
+        bst_mgpu = _run(
+            {
+                "device_type": "cuda",
+                "num_gpu": 2,
+                "objective": "multi_quantile",
+                "quantile_alpha": [0.1, 0.5, 0.9],
+            }
+        )
+        assert np.all(np.isfinite(bst_mgpu.predict(X)))
     # Negative weight
     w_bad = np.ones(len(y), dtype=np.float32)
     w_bad[0] = -1.0

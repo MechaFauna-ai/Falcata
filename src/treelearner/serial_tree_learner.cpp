@@ -97,8 +97,7 @@ void SerialTreeLearner::Init(const Dataset* train_data, bool is_constant_hessian
   // In wide p >> n col-wise bynode mode, histograms are built directly for only mtry features per node
   // (no parent subtraction), so 2 pool slots suffice and avoid multi-GB host allocations at p >= 100k.
   if (!IsCUDATreeLearner() && !config_->force_row_wise && !config_->use_quantized_grad &&
-      (col_sampler_.fraction_bynode() < 0.5 || col_sampler_.has_custom_bynode_sampling()) &&
-      num_features_ >= 1024) {
+      col_sampler_.use_node_feature_histograms(num_features_) && num_features_ >= 1024) {
     max_cache_size = 2;
   }
   const bool host_state_unused = HostGrowthStateUnused();
@@ -167,8 +166,7 @@ void SerialTreeLearner::GetShareStates(const Dataset* dataset,
       const bool auto_col_wise_wide =
           IsWideColParallelMode() ||
           (!IsCUDATreeLearner() && !config_->force_row_wise &&
-           (col_sampler_.fraction_bynode() < 0.5 || col_sampler_.has_custom_bynode_sampling()) &&
-           dataset->num_features() >= 1024);
+           col_sampler_.use_node_feature_histograms(dataset->num_features()) && dataset->num_features() >= 1024);
       share_state_.reset(dataset->GetShareStates<false, 0>(
           ordered_gradients_.data(), ordered_hessians_.data(),
           col_sampler_.is_feature_used_bytree(), is_constant_hessian,
@@ -586,6 +584,7 @@ Tree* SerialTreeLearner::Train(const score_t* gradients, const score_t *hessians
 }
 
 Tree* SerialTreeLearner::FitByExistingTree(const Tree* old_tree, const score_t* gradients, const score_t *hessians) const {
+  honest_est_active_ = false;
   auto tree = std::unique_ptr<Tree>(new Tree(*old_tree));
   CHECK_GE(data_partition_->num_leaves(), tree->num_leaves());
   const int num_leaves = tree->num_leaves();
@@ -853,7 +852,7 @@ void SerialTreeLearner::FindBestSplits(const Tree* tree, const std::set<int>* fo
       force_features == nullptr &&
       share_state_->is_col_wise &&
       !config_->use_quantized_grad &&
-      (col_sampler_.fraction_bynode() < 0.5 || col_sampler_.has_custom_bynode_sampling()) &&
+      col_sampler_.use_node_feature_histograms(num_features_) &&
       (col_sampler_.fraction_bynode() < 0.5 || num_features_ >= 1024);
   if (use_bynode_only) {
     const int num_threads = share_state_->num_threads;
@@ -1621,7 +1620,8 @@ void SerialTreeLearner::RenewTreeOutputBreimanBinary(Tree* tree,
                                                      const double label_w_pos,
                                                      const data_size_t total_num_data,
                                                      const data_size_t* bag_indices,
-                                                     const data_size_t bag_cnt) const {
+                                                     const data_size_t bag_cnt,
+                                                     const uint8_t* /*cuda_row_mult*/) const {
   if (tree == nullptr || labels == nullptr || tree->num_leaves() <= 0) {
     return;
   }

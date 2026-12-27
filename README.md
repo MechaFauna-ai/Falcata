@@ -22,9 +22,10 @@ benchmarks 1.3.0 against 1.0.0, XGBoost, LightGBM, CatBoost and cuML, and
 [Falcata 1.4.0: AutoML-level accuracy with microsecond inference](https://mechafauna.ai/blog/falcata-1.4.0)
 covers batched diverse ensembles, lossless compression, and multi-architecture
 GPU support.
-Full documentation — covering installation, GPU training & quantized modes, GPU
-inference, `DiverseEnsemble`, lossless forest compression, imbalanced learning,
-`cuda_plan`, parameters, and the Python/C/R/CLI APIs — is hosted at
+Full documentation — covering installation, GPU training & quantized modes,
+[multi-GPU scaling & benchmarks](MULTI_GPU.md), GPU inference, `DiverseEnsemble`,
+lossless forest compression, imbalanced learning, `cuda_plan`, parameters, and
+the Python/C/R/CLI APIs — is hosted at
 [docs.mechafauna.ai/Falcata](https://docs.mechafauna.ai/Falcata/).
 What changed in each version is in [CHANGELOG.md](CHANGELOG.md), with the full
 notes on the [releases page](https://github.com/MechaFauna-ai/Falcata/releases).
@@ -36,16 +37,16 @@ What makes it fast
   synchronized, and applied in one launch each instead of per split — turning a
   latency-bound loop into a throughput-bound one, with leaf-wise-identical
   trees.
-- **Complete device trees.** Eligible single-GPU trees grow level by level on
-  the GPU (split search, apply and partition, with one readback per tree).
-  Eligible are quantized trees within the depth bound
-  (`2^max_depth <= num_leaves + 1`) at any depth (in chunks where device memory
-  is short), with per-node feature sampling, L1 and path smoothing, categorical
-  splits and single-tree random-forest groups; quantized leaf-budgeted or
-  unlimited-depth trees up to their first binding level; and non-quantized
-  trees within the depth bound up to depth 11 and 2,047 leaves, without
-  categorical features, per-node sampling, L1 or path smoothing. Multi-GPU,
-  vector-leaf and constrained training keep their earlier routes.
+- **Complete device trees.** Eligible CUDA trees (both single-GPU and eligible
+  multi-GPU NCCL trees) grow level by level on the GPU (split search, apply and
+  partition, with one readback per tree). Eligible are quantized trees within
+  the depth bound (`2^max_depth <= num_leaves + 1`) at any depth (in chunks
+  where device memory is short), with per-node feature sampling, L1 and path
+  smoothing, categorical splits and single-tree random-forest groups; quantized
+  leaf-budgeted or unlimited-depth trees up to their first binding level; and
+  non-quantized trees within the depth bound up to depth 11 and 2,047 leaves,
+  without categorical features, per-node sampling, L1 or path smoothing.
+  Vector-leaf and constrained training keep their earlier routes.
 - **Per-tree compact column view.** With any `feature_fraction < 1`, only the
   sampled columns are materialized and gathered for histogram construction.
   The win scales with the excluded fraction: on the Numerai deep regime
@@ -79,6 +80,16 @@ What makes it fast
   `cuda_plan` documentation says otherwise (`robust_scale`,
   `nonquant_deterministic`, `nonquant_hist_cost`), and individually
   overridable for experiments.
+- **Single-node multi-GPU scaling with full CUDA feature parity.** Set `num_gpu=N`
+  (`tree_learner="serial"` for row-split NCCL or `tree_learner="feature"` for
+  in-process feature-parallel) to scale across 1–8 GPUs with full single-GPU CUDA
+  feature parity (every boosting type, objective, sampler, tree structure
+  including oblivious, sparse-oblique, piecewise-linear, vector-leaf, and
+  rotating `feature_views`). On 200M × 64F (depth 8, quantized fixed-point),
+  8× RTX PRO 6000 PCIe scales **8.21×** (`17.27 s → 2.10 s`, no NVLink
+  required) and 8× H100 SXM NVLink scales **6.76×** (`13.44 s → 1.99 s`), both
+  with measured `pred_head_max_diff = 0.0`. See [MULTI_GPU.md](MULTI_GPU.md)
+  for full benchmarks, wire-traffic measurements, and setup instructions.
 - **Native GPU inference & lossless forest compression.** `Booster.predict()`
   scores dense rows with its own CUDA predictor, faster than NVIDIA FIL's
   default configuration on all 113 benchmark cells with device input (median
@@ -314,10 +325,9 @@ fail fast with a message pointing at the source build below; build with CUDA
 `libnccl.so.2` at runtime: install it with `pip install "falcata[multigpu]"`,
 or an NCCL 2.x wheel that installs into `nvidia/nccl/lib` (e.g.
 `nvidia-nccl-cu13`), or a system `libnccl.so.2` on the loader path (without
-it, training warns and continues on one GPU); with quantized gradients it
-needs at least a positive `max_depth` with `2^max_depth <= num_leaves + 1`,
-and it is meant for data that does not fit one GPU, not for speed (see
-`num_gpu` in [docs/Parameters.rst](docs/Parameters.rst#num_gpu)).
+it, training warns and continues on one GPU). See [MULTI_GPU.md](MULTI_GPU.md)
+and `num_gpu` in [docs/Parameters.rst](docs/Parameters.rst#num_gpu) for scaling
+benchmarks and guidance.
 
 Everywhere else (and with `pip install --no-binary falcata falcata`), pip
 builds from source, which needs the **CUDA toolkit (>= 11.0)**, CMake >= 3.28,
@@ -384,6 +394,60 @@ See [docs/Installation-Guide.rst](docs/Installation-Guide.rst) for the details �
 notably, use Ninja (not the VS generator), and if `nvcc` rejects your MSVC as an
 "unsupported Microsoft Visual Studio version" add
 `-DCMAKE_CUDA_FLAGS=-allow-unsupported-compiler`.
+
+### Apple Silicon (Metal)
+
+On macOS, Falcata requires Apple Silicon (M1 or newer); Intel Macs are not
+supported. With AppleClang, CMake enables the native Metal backend by default
+(`USE_METAL=ON`; `OFF` with other compilers and on other platforms).
+Embedded Metal Shading Language (MSL) kernels are compiled at runtime via
+`MTLDevice newLibraryWithSource:` and cached per process — only macOS Command
+Line Tools are required, with zero Xcode IDE or offline `xcrun metal` toolchain
+needed.
+
+```bash
+# Build and install the Python package with Metal enabled (or --nometal for CPU-only)
+sh build-python.sh install --metal
+sh build-python.sh install --nometal
+```
+
+Or build the shared library directly with CMake and install against it:
+
+```bash
+cmake -B build -S . -G Ninja -DUSE_METAL=ON -DCMAKE_BUILD_TYPE=Release
+cmake --build build -j
+sh ./build-python.sh install --precompile
+```
+
+Select Metal with `device_type="metal"` for training (supporting `quant_mode`
+`"none"`, `"fixedpoint"`, and `"stochastic"`, numerical and categorical
+features, regression, binary, multiclass, `boosting="rf"`, forced splits,
+`quant_train_renew_leaf`, and `post_prune_gamma`; `tree_learner=serial` only,
+and `linear_tree=true` falls back to CPU) and `device="metal"` for dense
+prediction (or `device=None` to auto-dispatch Metal-trained models; pass
+`deterministic=True` for exact IEEE-754 double tree-order summation that is
+bit-identical to `device="cpu"`):
+
+```python
+import falcata as flc
+
+ds = flc.Dataset(X_train, label=y_train, params={"device_type": "metal"})
+model = flc.train(
+    {
+        "objective": "regression",
+        "device_type": "metal",
+        "max_depth": 8,
+        "num_leaves": 255,
+        "quant_mode": "fixedpoint",
+    },
+    ds,
+    num_boost_round=100,
+)
+preds = model.predict(X_test, device="metal")
+```
+
+See `benchmarks/apple_silicon_bench.py` for Apple Silicon training and
+inference benchmarks comparing Metal against multi-threaded CPU.
 
 Falcata installs under its own name only, so it coexists with stock LightGBM in
 one environment; `import lightgbm` keeps resolving to LightGBM.

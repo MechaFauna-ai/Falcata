@@ -1,0 +1,507 @@
+# coding: utf-8
+"""Model explanation & ecological boosting helpers: Partial Dependence and gbm.step.
+
+Partial dependence computation lives in the C++/CUDA core (``FLC_BoosterPartialDependence``);
+this module provides thin Python bindings returning scikit-learn-compatible dictionaries,
+plus ``gbm_step`` (Elith, Leathwick & Hastie 2008) built on native ``falcata.cv`` and ``falcata.train``.
+"""
+
+from __future__ import annotations
+
+import ctypes
+from dataclasses import dataclass
+from itertools import product
+from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
+
+import numpy as np
+
+from .basic import (
+    _C_API_DTYPE_FLOAT32,
+    _C_API_DTYPE_FLOAT64,
+    _EMPTY_C_STR,
+    Booster,
+    Dataset,
+    _c_str,
+    _param_dict_to_str,
+    _safe_call,
+)
+from .callback import early_stopping as _early_stopping_cb
+from .engine import cv as _cv
+from .engine import train as _train
+from .libpath import _LIB
+
+__all__ = [
+    "GbmStepResult",
+    "gbm_step",
+    "partial_dependence",
+]
+
+_C_API_PDP_METHOD_RECURSION = 0
+_C_API_PDP_METHOD_BRUTE = 1
+
+
+def _unwrap_booster(model: Any) -> Booster:
+    if isinstance(model, Booster):
+        return model
+    if hasattr(model, "booster_"):
+        return model.booster_
+    raise TypeError(f"Expected a falcata.Booster or fitted FalcataModel estimator, got {type(model).__name__}.")
+
+
+def _resolve_features(
+    booster: Booster,
+    features: Union[int, str, Sequence[Union[int, str]]],
+) -> Tuple[Tuple[int, ...], Tuple[str, ...]]:
+    feat_names = booster.feature_name()
+    num_features = booster.num_feature()
+    if isinstance(features, (int, np.integer, str)):
+        raw_list: Sequence[Union[int, str]] = [features]
+    else:
+        raw_list = list(features)
+    if len(raw_list) < 1 or len(raw_list) > 8:
+        raise ValueError(f"features must contain between 1 and 8 features, got {len(raw_list)}.")
+    indices: List[int] = []
+    names: List[str] = []
+    seen = set()
+    for item in raw_list:
+        if isinstance(item, str):
+            try:
+                idx = feat_names.index(item)
+            except ValueError as exc:
+                raise ValueError(f"Feature name {item!r} not found in model feature names.") from exc
+        elif isinstance(item, (int, np.integer)):
+            idx = int(item)
+            if idx < 0:
+                idx += num_features
+            if idx < 0 or idx >= num_features:
+                raise ValueError(f"Feature index {item} out of range [0, {num_features}).")
+        else:
+            raise TypeError(f"Feature specifier must be int or str, got {type(item).__name__}.")
+        if idx in seen:
+            raise ValueError(f"Duplicate feature index {idx} in features.")
+        seen.add(idx)
+        indices.append(idx)
+        names.append(feat_names[idx] if idx < len(feat_names) else f"Column_{idx}")
+    return tuple(indices), tuple(names)
+
+
+def _as_dense_array(X: Any) -> np.ndarray:
+    if hasattr(X, "to_numpy"):
+        arr = X.to_numpy()
+    else:
+        arr = np.asarray(X)
+    if arr.ndim != 2:
+        raise ValueError(f"X must be 2-dimensional, got shape {arr.shape}.")
+    if arr.dtype == np.float32:
+        out = arr if (arr.flags.c_contiguous or arr.flags.f_contiguous) else np.ascontiguousarray(arr, dtype=np.float32)
+    else:
+        out = (
+            arr
+            if (arr.dtype == np.float64 and (arr.flags.c_contiguous or arr.flags.f_contiguous))
+            else np.ascontiguousarray(arr, dtype=np.float64)
+        )
+    return out
+
+
+def _build_grid_1d(col: np.ndarray, grid_resolution: int, percentiles: Tuple[float, float]) -> np.ndarray:
+    finite = col[np.isfinite(col)]
+    if finite.size == 0:
+        raise ValueError("Cannot construct partial dependence grid from an all-NaN/Inf feature column.")
+    uniq = np.unique(finite)
+    if uniq.size <= grid_resolution:
+        return uniq.astype(np.float64, copy=False)
+    lo_q, hi_q = float(percentiles[0]) * 100.0, float(percentiles[1]) * 100.0
+    if not (0.0 <= lo_q < hi_q <= 100.0):
+        raise ValueError(f"percentiles must satisfy 0 <= low < high <= 1, got {percentiles}.")
+    lo, hi = np.percentile(finite, [lo_q, hi_q])
+    if lo == hi:
+        return np.array([float(lo)], dtype=np.float64)
+    return np.linspace(float(lo), float(hi), int(grid_resolution), dtype=np.float64)
+
+
+def partial_dependence(
+    model: Any,
+    features: Union[int, str, Sequence[Union[int, str]]],
+    X: Optional[Any] = None,
+    *,
+    grid_values: Optional[Sequence[Sequence[float]]] = None,
+    grid_resolution: int = 100,
+    percentiles: Tuple[float, float] = (0.05, 0.95),
+    method: str = "auto",
+    raw_score: Optional[bool] = None,
+    sample_weight: Optional[np.ndarray] = None,
+    start_iteration: int = 0,
+    num_iteration: Optional[int] = None,
+    device: str = "auto",
+    gpu_device_id: Optional[int] = None,
+    num_threads: Optional[int] = None,
+) -> Dict[str, Any]:
+    """Compute 1D, 2D, or k-D partial dependence using Falcata's native C++/CUDA engine.
+
+    Parameters
+    ----------
+    model : Booster or fitted FalcataModel
+        Trained Falcata model (GBDT, Random Forest, multiclass, multi-target, etc.).
+    features : int, str, or sequence of int/str
+        1 to 8 target features (indices or feature names) for 1D, 2D, or k-D PDP.
+    X : array-like of shape (n_samples, n_features), optional
+        Background matrix. Required when ``method='brute'`` or when ``grid_values`` is omitted.
+    grid_values : sequence of 1D arrays, optional
+        Explicit per-feature grid points. If omitted, inferred from ``X`` using
+        ``grid_resolution`` and ``percentiles`` (matching scikit-learn).
+    grid_resolution : int, default=100
+        Maximum number of evenly-spaced grid points per continuous feature when ``grid_values`` is None.
+    percentiles : tuple of (float, float), default=(0.05, 0.95)
+        Lower and upper quantiles used to bound automatic grids.
+    method : {'auto', 'recursion', 'brute'}, default='auto'
+        - ``'recursion'``: Friedman (2001) exact weighted-tree traversal (margin space, no ``X`` pass).
+        - ``'brute'``: Exact zero-copy empirical average over ``X`` (supports raw margin or response).
+        - ``'auto'``: Uses ``'recursion'`` when ``raw_score`` is True or None, else ``'brute'``.
+    raw_score : bool, optional
+        If True, compute PDP in raw margin space; if False, apply model output transform
+        (e.g. probability, exp rate). Defaults to True for ``'recursion'`` and False for ``'brute'``.
+    sample_weight : array-like of shape (n_samples,), optional
+        Non-negative observation weights for ``method='brute'``.
+    start_iteration : int, default=0
+        First boosting iteration (0-based).
+    num_iteration : int, optional
+        Number of iterations to include (None or <= 0 uses all remaining iterations).
+    device : {'auto', 'cpu', 'cuda'}, default='auto'
+        Execution backend.
+    gpu_device_id : int, optional
+        CUDA device ID when ``device='cuda'``.
+    num_threads : int, optional
+        OpenMP thread count when running on CPU.
+
+    Returns
+    -------
+    dict
+        Dictionary matching ``sklearn.inspection.partial_dependence``:
+        - ``'grid_values'``: list of 1D ``np.ndarray`` of grid points per target feature.
+        - ``'average'``: ``np.ndarray`` of shape ``(n_outputs, g_0, g_1, ...)``.
+        - ``'feature_indices'``: tuple of integer feature indices.
+        - ``'feature_names'``: tuple of feature names.
+    """
+    booster = _unwrap_booster(model)
+    feat_indices, feat_names = _resolve_features(booster, features)
+    n_target = len(feat_indices)
+
+    method_lc = method.lower()
+    if method_lc not in ("auto", "recursion", "brute"):
+        raise ValueError(f"method must be 'auto', 'recursion', or 'brute', got {method!r}.")
+    if method_lc == "auto":
+        if raw_score is False:
+            method_lc = "brute"
+        else:
+            method_lc = "recursion"
+    if raw_score is None:
+        raw_score_bool = method_lc == "recursion"
+    else:
+        raw_score_bool = bool(raw_score)
+    if method_lc == "recursion" and not raw_score_bool:
+        raise ValueError("method='recursion' only supports raw_score=True; use method='brute' for response-space PDP.")
+
+    X_arr: Optional[np.ndarray] = None
+    if X is not None:
+        X_arr = _as_dense_array(X)
+
+    grids: List[np.ndarray] = []
+    if grid_values is not None:
+        if n_target == 1 and len(grid_values) > 0 and np.ndim(grid_values[0]) == 0:
+            grids = [np.asarray(grid_values, dtype=np.float64).ravel()]
+        else:
+            if len(grid_values) != n_target:
+                raise ValueError(f"Expected {n_target} grid arrays in grid_values, got {len(grid_values)}.")
+            grids = [np.asarray(g, dtype=np.float64).ravel() for g in grid_values]
+    else:
+        if X_arr is None:
+            raise ValueError("Either X or grid_values must be provided to construct the evaluation grid.")
+        for idx in feat_indices:
+            if idx >= X_arr.shape[1]:
+                raise ValueError(f"Feature index {idx} exceeds X.shape[1]={X_arr.shape[1]}.")
+            grids.append(_build_grid_1d(X_arr[:, idx], grid_resolution, percentiles))
+
+    grid_shape = tuple(len(g) for g in grids)
+    if any(sz == 0 for sz in grid_shape):
+        raise ValueError("Each feature grid must contain at least one value.")
+
+    if n_target == 1:
+        grid_mat = np.ascontiguousarray(grids[0].reshape(-1, 1), dtype=np.float64)
+    else:
+        grid_mat = np.ascontiguousarray(np.array(list(product(*grids)), dtype=np.float64))
+    n_grid = int(grid_mat.shape[0])
+
+    if method_lc == "brute" and X_arr is None:
+        raise ValueError("method='brute' requires background data X.")
+
+    w_arr: Optional[np.ndarray] = None
+    if sample_weight is not None:
+        if method_lc != "brute":
+            raise ValueError("sample_weight is only supported with method='brute'.")
+        w_arr = np.ascontiguousarray(sample_weight, dtype=np.float64).ravel()
+        assert X_arr is not None
+        if w_arr.shape[0] != X_arr.shape[0]:
+            raise ValueError(f"sample_weight length ({w_arr.shape[0]}) != X.shape[0] ({X_arr.shape[0]}).")
+
+    dev_lc = device.lower()
+    if dev_lc in ("cuda", "gpu"):
+        use_cuda = 1
+    elif dev_lc == "cpu":
+        use_cuda = 0
+    elif dev_lc == "auto":
+        use_cuda = -1
+    else:
+        raise ValueError(f"device must be 'auto', 'cpu', or 'cuda', got {device!r}.")
+
+    params_dict: Dict[str, Any] = {}
+    if gpu_device_id is not None:
+        params_dict["gpu_device_id"] = int(gpu_device_id)
+    if num_threads is not None:
+        params_dict["num_threads"] = int(num_threads)
+    param_str = _c_str(_param_dict_to_str(params_dict)) if params_dict else _EMPTY_C_STR
+
+    tf_arr = np.ascontiguousarray(feat_indices, dtype=np.int32)
+    n_iter = -1 if num_iteration is None else int(num_iteration)
+
+    # Determine output width cleanly from num_model_per_iteration / num_class
+    num_out = int(booster.num_model_per_iteration())
+    if num_out <= 0:
+        num_out = 1
+    # Vector-leaf boosters have num_model_per_iteration()==1 but multi-dim leaf outputs; query via dump/params if needed
+    n_cls = int(booster.params.get("num_class", 1))
+    if n_cls > num_out and booster.params.get("tree_mode") == "vector_leaf":
+        num_out = n_cls
+
+    out_buf = np.empty(n_grid * num_out, dtype=np.float64)
+    out_len = ctypes.c_int64(0)
+
+    if method_lc == "brute":
+        assert X_arr is not None
+        nrow, ncol = X_arr.shape
+        is_row_major = 1 if X_arr.flags.c_contiguous else 0
+        ptr_data = X_arr.ctypes.data_as(ctypes.c_void_p)
+        dtype_code = _C_API_DTYPE_FLOAT32 if X_arr.dtype == np.float32 else _C_API_DTYPE_FLOAT64
+    else:
+        nrow, ncol, is_row_major = 0, 0, 1
+        ptr_data = ctypes.c_void_p(0)
+        dtype_code = _C_API_DTYPE_FLOAT64
+
+    w_ptr = (
+        w_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_double))
+        if w_arr is not None
+        else ctypes.POINTER(ctypes.c_double)()
+    )
+
+    _safe_call(
+        _LIB.FLC_BoosterPartialDependence(
+            booster._handle,
+            tf_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+            ctypes.c_int32(n_target),
+            grid_mat.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+            ctypes.c_int32(n_grid),
+            ptr_data,
+            ctypes.c_int(dtype_code),
+            ctypes.c_int32(nrow),
+            ctypes.c_int32(ncol),
+            ctypes.c_int(is_row_major),
+            w_ptr,
+            ctypes.c_int(_C_API_PDP_METHOD_BRUTE if method_lc == "brute" else _C_API_PDP_METHOD_RECURSION),
+            ctypes.c_int(1 if raw_score_bool else 0),
+            ctypes.c_int(int(start_iteration)),
+            ctypes.c_int(n_iter),
+            ctypes.c_int(use_cuda),
+            param_str,
+            ctypes.c_int64(out_buf.size),
+            ctypes.byref(out_len),
+            out_buf.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+        )
+    )
+
+    written = int(out_len.value)
+    actual_out = written // n_grid if n_grid > 0 else num_out
+    # Reshape [n_grid, actual_out] -> [actual_out, g_0, g_1, ...] (matching sklearn.inspection.partial_dependence)
+    avg = out_buf[:written].reshape(n_grid, actual_out).T.reshape((actual_out,) + grid_shape)
+    return {
+        "grid_values": grids,
+        "average": avg,
+        "feature_indices": feat_indices,
+        "feature_names": feat_names,
+    }
+
+
+@dataclass
+class GbmStepResult:
+    """Result of ``gbm_step`` cross-validated tree-count selection and full-data refit."""
+
+    booster: Booster
+    best_iteration: int
+    one_se_iteration: int
+    best_cv_score: float
+    best_cv_se: float
+    metric_name: str
+    cv_trees: np.ndarray
+    cv_mean: np.ndarray
+    cv_std: np.ndarray
+    cv_se: np.ndarray
+    n_folds: int
+    cv_boosters: Optional[Any] = None
+
+
+def gbm_step(
+    X: Any,
+    y: Any,
+    params: Optional[Dict[str, Any]] = None,
+    *,
+    n_folds: int = 10,
+    init_trees: int = 50,
+    step_size: int = 50,
+    max_trees: int = 10000,
+    tolerance_method: str = "auto",
+    tolerance: float = 0.001,
+    stratified: Optional[bool] = None,
+    sample_weight: Optional[Any] = None,
+    init_score: Optional[Any] = None,
+    categorical_feature: Any = "auto",
+    seed: int = 0,
+    device_type: Optional[str] = None,
+    return_cv_boosters: bool = False,
+) -> GbmStepResult:
+    """Cross-validated step-wise tree-count selection mirroring R ``dismo::gbm.step`` (Elith et al. 2008).
+
+    Evaluates ``n_folds``-fold cross-validation using Falcata's native batched CV engine (CPU or CUDA),
+    tracks mean CV deviance and fold standard error at ``step_size`` milestones from ``init_trees`` up to
+    ``max_trees``, stops when CV loss ceases to improve past ``tolerance``, and refits a single final
+    ``Booster`` on the full dataset with ``best_iteration`` trees.
+    """
+    if n_folds < 2:
+        raise ValueError(f"n_folds must be >= 2, got {n_folds}.")
+    if init_trees < 1 or step_size < 1 or max_trees < init_trees:
+        raise ValueError(
+            f"Require 1 <= init_trees <= max_trees and step_size >= 1 "
+            f"(got init_trees={init_trees}, step_size={step_size}, max_trees={max_trees})."
+        )
+    if tolerance_method not in ("auto", "fixed"):
+        raise ValueError(f"tolerance_method must be 'auto' or 'fixed', got {tolerance_method!r}.")
+
+    cfg: Dict[str, Any] = dict(params) if params is not None else {}
+    cfg.setdefault("objective", "binary")
+    cfg.setdefault("learning_rate", 0.01)
+    cfg.setdefault("max_depth", 5)
+    cfg.setdefault("num_leaves", min(31, 1 << int(cfg["max_depth"])) if int(cfg["max_depth"]) > 0 else 31)
+    cfg.setdefault("bagging_fraction", 0.75)
+    cfg.setdefault("bagging_freq", 1)
+    cfg.setdefault("verbosity", -1)
+    cfg.setdefault("seed", int(seed))
+    if device_type is not None:
+        cfg["device_type"] = device_type
+
+    obj = str(cfg.get("objective", "binary")).lower()
+    if stratified is None:
+        stratified = obj in ("binary", "multiclass", "multiclassova", "cross_entropy")
+
+    if "metric" not in cfg:
+        if obj in ("binary", "cross_entropy"):
+            cfg["metric"] = "binary_logloss"
+        elif obj in ("multiclass", "multiclassova"):
+            cfg["metric"] = "multi_logloss"
+        elif obj in ("poisson",):
+            cfg["metric"] = "poisson"
+        elif obj in ("tweedie",):
+            cfg["metric"] = "tweedie"
+        elif obj in ("gamma",):
+            cfg["metric"] = "gamma_deviance"
+        else:
+            cfg["metric"] = "l2"
+
+    dtrain = Dataset(
+        X,
+        label=y,
+        weight=sample_weight,
+        init_score=init_score,
+        categorical_feature=categorical_feature,
+        free_raw_data=False,
+    )
+
+    # Use step_size * 2 patience so step-wise checks never terminate prematurely before checking a full step.
+    es_rounds = max(int(step_size) * 2, 10)
+    cv_out = _cv(
+        cfg,
+        dtrain,
+        num_boost_round=int(max_trees),
+        nfold=int(n_folds),
+        stratified=bool(stratified),
+        shuffle=True,
+        seed=int(seed),
+        callbacks=[_early_stopping_cb(stopping_rounds=es_rounds, first_metric_only=True, verbose=False)],
+        return_cvbooster=bool(return_cv_boosters),
+    )
+
+    cv_boosters = cv_out.pop("cvbooster", None) if return_cv_boosters else None
+    mean_keys = [k for k in cv_out if k.endswith("-mean")]
+    if not mean_keys:
+        raise RuntimeError(f"falcata.cv returned no '-mean' metric series; keys={list(cv_out.keys())}")
+    mean_key = mean_keys[0]
+    metric_name = mean_key[: -len("-mean")]
+    std_key = f"{metric_name}-stdv"
+
+    all_mean = np.asarray(cv_out[mean_key], dtype=np.float64)
+    all_std = np.asarray(cv_out.get(std_key, np.zeros_like(all_mean)), dtype=np.float64)
+    total_fitted = int(all_mean.shape[0])
+
+    # Evaluate at dismo-style step milestones: init_trees, init_trees + step_size, ...
+    milestones = list(range(min(init_trees, total_fitted), total_fitted + 1, int(step_size)))
+    if not milestones or milestones[-1] != total_fitted:
+        milestones.append(total_fitted)
+    step_idx = np.asarray(milestones, dtype=np.int32) - 1
+    cv_trees = np.asarray(milestones, dtype=np.int32)
+    cv_mean = all_mean[step_idx]
+    cv_std = all_std[step_idx]
+    cv_se = cv_std / np.sqrt(float(n_folds))
+
+    # Apply dismo tolerance rule along milestones (lower metric is better for deviance/loss metrics)
+    tol_val = (float(tolerance) * abs(float(cv_mean[0]))) if tolerance_method == "auto" else float(tolerance)
+    best_step = 0
+    for s in range(1, len(cv_mean)):
+        if cv_mean[s] < cv_mean[best_step] - tol_val:
+            best_step = s
+        elif cv_mean[s] < cv_mean[best_step]:
+            best_step = s
+        else:
+            # First step that worsens relative to running minimum ends step-wise expansion if followed by non-improvement
+            if s >= best_step + 2:
+                break
+
+    # Refine to exact best iteration within [1, cv_trees[best_step]] (or global min across evaluated milestones)
+    global_best_step = int(np.argmin(cv_mean))
+    best_iter = int(cv_trees[global_best_step])
+    best_score = float(cv_mean[global_best_step])
+    best_se = float(cv_se[global_best_step])
+
+    # 1-SE rule: smallest milestone whose mean CV loss is <= best_score + best_se
+    within_1se = np.where(cv_mean <= best_score + best_se)[0]
+    one_se_iter = int(cv_trees[int(within_1se[0])]) if within_1se.size > 0 else best_iter
+
+    # Refit single final model on the full dataset with best_iter trees
+    full_train = Dataset(
+        X,
+        label=y,
+        weight=sample_weight,
+        init_score=init_score,
+        categorical_feature=categorical_feature,
+    )
+    booster = _train(cfg, full_train, num_boost_round=best_iter)
+
+    return GbmStepResult(
+        booster=booster,
+        best_iteration=best_iter,
+        one_se_iteration=one_se_iter,
+        best_cv_score=best_score,
+        best_cv_se=best_se,
+        metric_name=metric_name,
+        cv_trees=cv_trees,
+        cv_mean=cv_mean,
+        cv_std=cv_std,
+        cv_se=cv_se,
+        n_folds=int(n_folds),
+        cv_boosters=cv_boosters,
+    )

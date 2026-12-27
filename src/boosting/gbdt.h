@@ -41,6 +41,12 @@ class CUDAMulticlassTrainer;
 }  // namespace Falcata
 #endif  // USE_CUDA
 
+#ifdef USE_METAL
+namespace Falcata {
+class MetalMulticlassTrainer;
+}  // namespace Falcata
+#endif  // USE_METAL
+
 namespace Falcata {
 
 namespace Compressor {
@@ -559,6 +565,26 @@ class GBDT : public GBDTBase {
                                   const PredictRange& range) const override;
   void PredictInteractionsInRange(const double* features, double* output,
                                   const PredictRange& range) const override;
+  void PartialDependenceRecursion(const int32_t* target_features,
+                                  int num_target_features,
+                                  const double* grid_values,
+                                  int num_grid_points,
+                                  const PredictRange& range,
+                                  double* out) const override;
+  void PartialDependenceBrute(const int32_t* target_features,
+                              int num_target_features,
+                              const double* grid_values,
+                              int num_grid_points,
+                              const void* data,
+                              int data_type,
+                              int64_t nrow,
+                              int32_t ncol,
+                              int64_t row_stride,
+                              int64_t col_stride,
+                              const double* sample_weight,
+                              bool raw_score,
+                              const PredictRange& range,
+                              double* out) const override;
   void PredictDenseBatchInRange(const double* const* rows, int num_rows, double* output,
                                 bool is_raw_score, const PredictionEarlyStopInstance* early_stop,
                                 const PredictRange& range) const override;
@@ -579,6 +605,21 @@ class GBDT : public GBDTBase {
   TreeRangeView TreesInRange(const PredictRange& range) const override;
   TreeRangeView RangeShape(const PredictRange& range) const override;
   void ConvertRawToPrediction(double* output, const PredictRange& range) const override;
+  void ConvertOutputScores(int64_t num_rows, const double* raw_scores, double* out_scores) const override {
+    const int k = num_class_;
+    if (objective_function_ == nullptr) {
+      const int64_t total = num_rows * static_cast<int64_t>(k);
+      #pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(static) if (total >= 4096)
+      for (int64_t i = 0; i < total; ++i) {
+        out_scores[i] = raw_scores[i];
+      }
+      return;
+    }
+    #pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(static) if (num_rows >= 1024)
+    for (int64_t i = 0; i < num_rows; ++i) {
+      objective_function_->ConvertOutput(raw_scores + i * k, out_scores + i * k);
+    }
+  }
   bool HasOutputConversion() const override { return average_output_ || objective_function_ != nullptr; }
   OutputConversion DescribeOutputConversion(const PredictRange& range) const override;
   /*! \brief the range set by the last InitPredict (the legacy, model-wide prediction state) */
@@ -1006,7 +1047,7 @@ class GBDT : public GBDTBase {
   /*! \brief Scale existing trees (lazily in O(1) log-space) and score updaters by factor.
    *  Must set has_pending_lazy_shrink_ BEFORE calling InvalidateFlatForest() so concurrent
    *  flat-forest builders always observe pending shrinkage. */
-  void ScaleExistingModel(double factor);
+  virtual void ScaleExistingModel(double factor);
 
   /*! \brief Materialize any deferred lazy model_shrink_rate scaling onto stored trees (thread-safe).
    *  Acquires instance_mutex_ (non-recursive); callers MUST NOT hold instance_mutex_. */
@@ -1209,6 +1250,14 @@ class GBDT : public GBDTBase {
                                         std::vector<double>* init_scores);
   #endif  // USE_CUDA
 
+  #ifdef USE_METAL
+  /*! \brief Whether this multiclass GBDT iteration can run concurrently across Metal command queues. */
+  bool MetalMulticlassConcurrentUsable() const;
+  /*! \brief Concurrent Metal multiclass body of TrainOneIter. */
+  bool TrainOneIterMetalMulticlassConcurrent(const score_t* gradients, const score_t* hessians,
+                                             std::vector<double>* init_scores);
+  #endif  // USE_METAL
+
   /*! \brief Subclasses (e.g. NCCLGBDT) that own per-GPU learners/buffers skip allocating the
    *  base single-GPU tree_learner_ and gradient buffers inside GBDT::Init. */
   virtual bool DeferTreeLearnerInit() const { return false; }
@@ -1369,6 +1418,7 @@ class GBDT : public GBDTBase {
     size_t view_idx = 0;
     bool active = false;
     bool swapped_learner = false;
+    bool sync_cegb_on_exit = false;
     const Dataset* orig_train_data = nullptr;
 
     ScopedFeatureViewGuard(GBDT* gbdt, int iter);
@@ -1443,6 +1493,10 @@ class GBDT : public GBDTBase {
   std::deque<GrownRound> grown_rounds_;
   std::vector<std::unique_ptr<CUDAVector<data_size_t>>> batch_bags_;
 #endif  // USE_CUDA
+#ifdef USE_METAL
+  /*! \brief Declared after tree_learner_ so secondary slots destroy before slot 0 */
+  std::unique_ptr<MetalMulticlassTrainer> metal_multiclass_trainer_;
+#endif  // USE_METAL
 };
 
 }  // namespace Falcata

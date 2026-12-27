@@ -1,0 +1,127 @@
+{
+    "feature": "ranger_parity",
+    "hardware": {
+        "cpu": "Intel(R) Core(TM) Ultra 9 285K",
+        "cpu_threads": 24,
+        "gpu": "NVIDIA GeForce RTX 5090"
+    },
+    "reference": {
+        "package": "ranger",
+        "version": "0.18.0"
+    },
+    "records": [
+        {
+            "dataset": "breast_cancer_prob",
+            "shape": [
+                569,
+                30
+            ],
+            "num_trees": 500,
+            "mtry": 5,
+            "n_seeds": 10,
+            "ranger_oob_err": 0.03181593,
+            "ranger_oob_sd": 0.00032115,
+            "falcata_cpu_oob_err": 0.06497863778660737,
+            "falcata_cuda_oob_err": 0.06530657720060813,
+            "imp_top100_spearman_cpu": 0.9893214682981089,
+            "imp_top100_spearman_cuda": 0.9933259176863181,
+            "ranger_time_s": 0.023,
+            "falcata_cpu_time_s": 0.008753539994359016,
+            "falcata_cuda_time_s": 0.11040917597711086,
+            "speedup_cuda_vs_ranger": 0.20831601899436486
+        },
+        {
+            "dataset": "digits_cls",
+            "shape": [
+                1797,
+                64
+            ],
+            "num_trees": 500,
+            "mtry": 8,
+            "n_seeds": 10,
+            "ranger_oob_err": 0.02125765,
+            "ranger_oob_sd": 0.00107523,
+            "falcata_cpu_oob_err": 0.022760155815247634,
+            "falcata_cuda_oob_err": 0.022370617696160267,
+            "imp_top100_spearman_cpu": 0.9910706108618005,
+            "imp_top100_spearman_cuda": 0.9910248191226302,
+            "ranger_time_s": 0.066,
+            "falcata_cpu_time_s": 0.02613766200374812,
+            "falcata_cuda_time_s": 0.3231697049923241,
+            "speedup_cuda_vs_ranger": 0.20422706392471915
+        },
+        {
+            "dataset": "diabetes_reg",
+            "shape": [
+                442,
+                10
+            ],
+            "num_trees": 500,
+            "mtry": 3,
+            "n_seeds": 10,
+            "ranger_oob_err": 3228.33516712,
+            "ranger_oob_sd": 27.24433759,
+            "falcata_cpu_oob_err": 3232.66513303951,
+            "falcata_cuda_oob_err": 3231.3185693471155,
+            "imp_top100_spearman_cpu": 0.9393939393939393,
+            "imp_top100_spearman_cuda": 0.9636363636363635,
+            "ranger_time_s": 0.019,
+            "falcata_cpu_time_s": 0.010484974016435444,
+            "falcata_cuda_time_s": 0.14906423399224877,
+            "speedup_cuda_vs_ranger": 0.1274618296498138
+        },
+        {
+            "dataset": "quantreg_80pct",
+            "shape": [
+                1200,
+                15
+            ],
+            "num_trees": 300,
+            "mtry": 4,
+            "ranger_cov80": 0.94,
+            "falcata_cpu_cov80": 0.9375,
+            "falcata_cuda_cov80": 0.9375,
+            "ranger_time_s": 0.122,
+            "falcata_cpu_time_s": 0.018769340007565916,
+            "falcata_cuda_time_s": 0.13090902392286807,
+            "speedup_cuda_vs_ranger": 0.9319449213209526
+        },
+        {
+            "dataset": "wide_expression_500x20k",
+            "shape": [
+                500,
+                20000
+            ],
+            "num_trees": 500,
+            "mtry": 141,
+            "n_seeds": 3,
+            "ranger_oob_err": 18.29845335,
+            "ranger_oob_sd": 0.07041573,
+            "falcata_cpu_oob_err": 18.321128088531882,
+            "falcata_cuda_oob_err": 18.290269416663126,
+            "imp_top100_spearman_cpu": 0.5551635163516352,
+            "imp_top100_spearman_cuda": 0.5328292829282927,
+            "ranger_time_s": 1.93,
+            "falcata_cpu_time_s": 0.5960802560439333,
+            "falcata_cuda_time_s": 1.0488193170167506,
+            "speedup_cuda_vs_ranger": 1.8401644293601203
+        },
+        {
+            "dataset": "genotype_10kx100k",
+            "shape": [
+                10000,
+                100000
+            ],
+            "num_trees": 100,
+            "mtry": 316,
+            "n_seeds": 1,
+            "ranger_oob_err": 6.327594,
+            "falcata_cpu_oob_err": 6.483174902749982,
+            "falcata_cuda_oob_err": 6.532540134493874,
+            "ranger_time_s": 53.097,
+            "falcata_cpu_time_s": 7.697675785049796,
+            "falcata_cuda_time_s": 5.814780545886606,
+            "speedup_cuda_vs_ranger": 9.131385024936321
+        }
+    ]
+}

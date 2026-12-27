@@ -30,6 +30,12 @@ class CUDAFairGBMLoss : public CUDAObjectiveInterface<FairGBMLoss> {
 
   void Init(const Metadata& metadata, data_size_t num_data) override;
 
+  void InitGlobalGroups(const Metadata& global_metadata,
+                        data_size_t global_num_data,
+                        const Metadata& local_metadata,
+                        data_size_t local_start,
+                        data_size_t local_num_data);
+
   bool NeedConvertOutputCUDA() const override { return true; }
 
   CUDAOutputTransform GetCUDAOutputTransform(double* param) const override {

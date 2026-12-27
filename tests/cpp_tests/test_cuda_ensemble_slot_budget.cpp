@@ -199,4 +199,27 @@ TEST(CUDAEnsembleSlotBudget, GiantSlotLimitAndHeadroomAcrossVRAMScenarios) {
   EXPECT_EQ(CUDAEnsembleTrainer::ComputeGiantSlotLimit(8, 0, 100000, 1024, false), 1);
 }
 
+TEST(CUDAEnsembleSlotBudget, MaxSlotsForSMCount) {
+  // Discrete GPUs always retain full kMaxConcurrentSlots (16) regardless of SM count.
+  for (const int sms : {-1, 0, 1, 15, 16, 19, 20, 23, 24, 63, 64, 170}) {
+    EXPECT_EQ(CUDAEnsembleTrainer::ComputeMaxSlotsForSMCount(sms, /*integrated=*/false),
+              CUDAEnsembleTrainer::kMaxConcurrentSlots)
+        << "discrete sms=" << sms;
+  }
+
+  // Integrated GPUs scale ~4 SMs/slot clamped to [4, 16], with <= 0 falling back to 16.
+  EXPECT_EQ(CUDAEnsembleTrainer::ComputeMaxSlotsForSMCount(-1, true), 16);
+  EXPECT_EQ(CUDAEnsembleTrainer::ComputeMaxSlotsForSMCount(0, true), 16);
+  EXPECT_EQ(CUDAEnsembleTrainer::ComputeMaxSlotsForSMCount(1, true), 4);
+  EXPECT_EQ(CUDAEnsembleTrainer::ComputeMaxSlotsForSMCount(15, true), 4);
+  EXPECT_EQ(CUDAEnsembleTrainer::ComputeMaxSlotsForSMCount(16, true), 4);
+  EXPECT_EQ(CUDAEnsembleTrainer::ComputeMaxSlotsForSMCount(19, true), 4);
+  EXPECT_EQ(CUDAEnsembleTrainer::ComputeMaxSlotsForSMCount(20, true), 5);
+  EXPECT_EQ(CUDAEnsembleTrainer::ComputeMaxSlotsForSMCount(23, true), 5);
+  EXPECT_EQ(CUDAEnsembleTrainer::ComputeMaxSlotsForSMCount(24, true), 6);
+  EXPECT_EQ(CUDAEnsembleTrainer::ComputeMaxSlotsForSMCount(63, true), 15);
+  EXPECT_EQ(CUDAEnsembleTrainer::ComputeMaxSlotsForSMCount(64, true), 16);
+  EXPECT_EQ(CUDAEnsembleTrainer::ComputeMaxSlotsForSMCount(170, true), 16);
+}
+
 #endif  // USE_CUDA

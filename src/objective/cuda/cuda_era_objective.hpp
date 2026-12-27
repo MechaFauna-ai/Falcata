@@ -29,6 +29,12 @@ class CUDAEraObjective : public CUDAObjectiveInterface<EraObjective> {
 
   void Init(const Metadata& metadata, data_size_t num_data) override;
 
+  void InitGlobalEras(const Metadata& global_metadata,
+                      data_size_t global_num_data,
+                      const Metadata& local_metadata,
+                      data_size_t local_start,
+                      data_size_t local_num_data);
+
  private:
   void LaunchGetGradientsKernel(const double* scores, score_t* gradients, score_t* hessians) const override;
 
@@ -45,7 +51,9 @@ class CUDAEraObjective : public CUDAObjectiveInterface<EraObjective> {
 
   mutable CUDAVector<double> cuda_block_partials_;  // [total_stats_blocks_ * 2]
   mutable CUDAVector<double> cuda_era_smean_;       // [num_eras_]
+  mutable CUDAVector<double> cuda_era_vc_;          // [num_eras_ * 2] for multi-GPU NCCL reduction
   mutable CUDAVector<double> cuda_era_params_;      // [num_eras_ * 4]
+  bool use_global_eras_ = false;
 };
 
 class CUDAEraCorrObjective : public CUDAEraObjective {

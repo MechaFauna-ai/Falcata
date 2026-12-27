@@ -159,6 +159,7 @@ def _bench_falcata_rf(
         "bagging_fraction": 0.632,
         "bagging_freq": 1,
         "feature_fraction_bynode": float(mtry) / float(p),
+        "wide_bynode_histograms": True,
         "device_type": device,
         "num_threads": N_THREADS,
         "verbose": -1,

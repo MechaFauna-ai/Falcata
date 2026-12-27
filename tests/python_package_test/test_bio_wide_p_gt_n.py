@@ -38,6 +38,7 @@ def test_wide_p_gt_n_recovery_and_nans(device, boosting):
         "max_depth": 5,
         "min_data_in_leaf": 10,
         "feature_fraction_bynode": 0.12,
+        "wide_bynode_histograms": True,
         "device_type": device,
         "verbose": -1,
         "seed": 42,
@@ -139,6 +140,7 @@ def test_cuda_wide_resident_vs_out_of_core_streaming_exact_parity():
         "max_depth": 5,
         "min_data_in_leaf": 10,
         "feature_fraction_bynode": 0.02,
+        "wide_bynode_histograms": True,
         "device_type": "cuda",
         "verbose": -1,
         "seed": 123,
@@ -161,3 +163,19 @@ def test_cuda_wide_resident_vs_out_of_core_streaming_exact_parity():
             os.environ["FALCATA_WIDE_GPU_COL_BUDGET_MB"] = old_env
 
     np.testing.assert_allclose(p_res, p_str, rtol=0.0, atol=0.0)
+
+
+@pytest.mark.skipif("cuda" not in DEVICES, reason="CUDA not available")
+def test_cuda_rejects_node_sampling_it_cannot_apply():
+    """Node sampling options raise when the learner would otherwise ignore them (here: a categorical feature)."""
+    rng = np.random.default_rng(0)
+    X = np.column_stack([rng.integers(0, 5, 300), rng.normal(size=(300, 4))])
+    y = X[:, 1] + 0.1 * rng.normal(size=300)
+    params = {
+        "objective": "regression",
+        "device_type": "cuda",
+        "split_select_weights": [1.0, 1.0, 0.0, 1.0, 1.0],
+        "verbose": -1,
+    }
+    with pytest.raises(flc.basic.FalcataError, match="split_select_weights"):
+        flc.train(params, flc.Dataset(X, label=y, categorical_feature=[0], params={"device_type": "cuda"}), 2)

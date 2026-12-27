@@ -1,6 +1,7 @@
 """Tests for batched single-GPU GBDT ensembles, all-folds-at-once GPU CV, and booster merging (#821)."""
 
 import hashlib
+import json
 import os
 import subprocess
 import sys
@@ -497,7 +498,8 @@ def test_inference_modes_and_lightgbm_format_roundtrip():
 @cuda_only
 @pytest.mark.parametrize("quant_mode", ["stochastic", "fixedpoint"])
 def test_ensemble_multi_wave_exact_parity(quant_mode):
-    """K=20 (> kMaxConcurrentSlots=16) runs in 2 balanced waves of 10 and matches standalone bit-identically."""
+    """K=20 runs in balanced waves (2 waves of 10 on discrete GPUs; scaled on low-SM integrated GPUs) and matches
+    standalone bit-identically."""
     X_all, y_all = _make_regression_data(n=3400, f=16, seed=77)
     X_tr, y_tr, X_te = X_all[:3000], y_all[:3000], X_all[3000:]
     base = {
@@ -521,8 +523,11 @@ def test_ensemble_multi_wave_exact_parity(quant_mode):
     ).fit(dtrain)
     rep = ens.cost_report()
     assert rep["num_members"] == 20
-    assert rep["slots_allocated"] == 10
-    assert rep["num_waves_initial"] == 2
+    # Discrete GPUs (cap 16) run 2 waves of 10; low-SM integrated GPUs (e.g. 20-SM Thor, cap 5) run 4 waves of 5.
+    assert 4 <= rep["slots_allocated"] <= 10
+    assert rep["num_waves_initial"] >= 2
+    assert rep["num_waves_initial"] == (20 + rep["slots_allocated"] - 1) // rep["slots_allocated"]
+    assert rep["slots_allocated"] == (20 + rep["num_waves_initial"] - 1) // rep["num_waves_initial"]
 
     for m_idx in (0, 10, 19):
         s = 300 + m_idx
@@ -1766,3 +1771,396 @@ def test_cuda_ensemble_wide_numerical_bins_and_high_card_cat():
     mc_preds = ens_mc.predict(X[:64], device="cpu")
     assert mc_preds.shape == (64, 3)
     assert np.all(np.isfinite(mc_preds))
+
+
+@cuda_only
+@pytest.mark.parametrize("objective", ["binary", "regression", "multiclass"])
+def test_ensemble_early_stopping_sees_an_unchanged_loss_as_unchanged(objective):
+    """Members that cannot split stop after exactly the patience, the same way in every fit.
+
+    Their validation loss never changes, so a sum that rounds differently from one
+    iteration to the next would count as an improvement and restart the patience.
+    The rows are enough for the loss to be reduced over many blocks.
+    """
+    make = _make_binary_data if objective == "binary" else _make_regression_data
+    X, y = make(n=100_000, f=8)
+    num_class = 3 if objective == "multiclass" else 1
+    if num_class > 1:
+        y = np.digitize(y, np.quantile(y, [0.5, 0.8])).astype(np.float32)
+    params = {"objective": objective, "device_type": "cuda", "min_gain_to_split": 1e12, "verbose": -1}
+    if num_class > 1:
+        params["num_class"] = num_class
+    patience = 5
+
+    def fit():
+        members = [{"num_leaves": n} for n in (7, 15, 31, 63) for _ in range(5)]
+        ens = flc.Ensemble(params, members=members, num_boost_round=60)
+        ens.fit(
+            flc.Dataset(X, label=y, params=params),
+            fold_ids=np.arange(len(y)) % 5,
+            member_fold_ids=list(range(5)) * 4,
+            early_stopping_rounds=patience,
+        )
+        return ens.boosters_
+
+    first, second = fit(), fit()
+    assert [b.num_trees() for b in first] == [(1 + patience) * num_class] * len(first)
+    assert [_tree_md5(b) for b in first] == [_tree_md5(b) for b in second]
+
+
+@cuda_only
+@pytest.mark.parametrize("case", ["binary", "multiclass", "rf_breiman"])
+def test_ensemble_weighted_fits_are_identical(case):
+    """Non-integer row weights: init score, class weights and forest leaf sums do not depend on addition order."""
+    X, z = _make_regression_data(n=200_000, f=8)
+    y = (z > 0).astype(np.float32)
+    weight = np.random.default_rng(3).uniform(0.001, 1000.0, len(y)).astype(np.float32)
+    params = {"objective": "binary", "device_type": "cuda", "deterministic": True, "num_leaves": 15, "verbose": -1}
+    params["cuda_plan"] = "auto,nonquant_deterministic:on"
+    if case == "multiclass":
+        y = np.digitize(z, np.quantile(z, [0.5, 0.8])).astype(np.float32)
+        params.update(objective="multiclass", num_class=3)
+    elif case == "rf_breiman":
+        params.update(boosting="rf", rf_breiman_leaves=True, bagging_freq=1, bagging_fraction=0.7)
+
+    def fit():
+        ens = flc.Ensemble(params, members=5, num_boost_round=5)
+        ens.fit(flc.Dataset(X, label=y, weight=weight, params=params), fold_ids=np.arange(len(y)) % 5)
+        return [_tree_md5(b) for b in ens.boosters_]
+
+    first = fit()
+    for _ in range(9):
+        assert fit() == first
+
+
+def _weight_range_case(case, num_class):
+    """Rows and weights whose sums no common fixed-point scale can hold; folds are row index modulo 5."""
+    n = 199_998
+    X = np.random.default_rng(5).standard_normal((n, 4)).astype(np.float32)
+    y = (np.random.default_rng(6).permutation(n) % num_class).astype(np.float32)
+    if case == "tiny":
+        weight = np.full(n, 1e-25, dtype=np.float32)
+    else:
+        weight = np.ones(n, dtype=np.float32)
+        weight[0] = 1e30  # held out of member 0
+    return X, y, weight
+
+
+def _first_member_trees(params, X, y, weight):
+    ens = flc.Ensemble(params, members=5, num_boost_round=1)
+    ens.fit(flc.Dataset(X, label=y, weight=weight, params=params), fold_ids=np.arange(len(y)) % 5)
+    return ens.boosters_[0]
+
+
+@cuda_only
+@pytest.mark.parametrize("case", ["tiny", "huge_held_out"])
+def test_ensemble_class_weights_match_a_cpu_reference(case):
+    """A member that cannot split starts each class at the log of its share of the training weight."""
+    X, y, weight = _weight_range_case(case, 3)
+    params = {"objective": "multiclass", "num_class": 3, "device_type": "cuda", "min_gain_to_split": 1e12}
+    params["verbose"] = -1
+    booster = _first_member_trees(params, X, y, weight)
+    train = np.arange(len(y)) % 5 != 0
+    sums = np.bincount(y[train].astype(int), weights=weight[train].astype(np.float64), minlength=3)
+    values = [t["tree_structure"]["leaf_value"] for t in booster.dump_model()["tree_info"]]
+    np.testing.assert_allclose(values, np.log(sums / sums.sum()), rtol=1e-12)
+
+
+@cuda_only
+@pytest.mark.parametrize("case", ["tiny", "huge_held_out"])
+def test_ensemble_breiman_leaves_match_a_cpu_reference(case):
+    """An unsmoothed Breiman leaf is the log-odds of the weighted positive share of its training rows."""
+    X, y, weight = _weight_range_case(case, 2)
+    y = ((X[:, 0] + X[:, 1] * y) > 0).astype(np.float32)
+    params = {"objective": "binary", "boosting": "rf", "rf_breiman_leaves": True, "rf_leaf_smoothing": 0.0}
+    params.update(device_type="cuda", feature_fraction=0.75, num_leaves=7, min_sum_hessian_in_leaf=0.0, verbose=-1)
+    booster = _first_member_trees(params, X, y, weight)
+    train = np.arange(len(y)) % 5 != 0
+    leaves = booster.predict(X[train], pred_leaf=True).reshape(-1)
+    w = weight[train].astype(np.float64)
+    total = np.bincount(leaves, weights=w)
+    share = np.bincount(leaves, weights=w * y[train]) / total
+    share = np.clip(share, 1e-6, 1 - 1e-6)
+    expected = np.log(share / (1 - share))
+    got = [booster.get_leaf_output(0, leaf) for leaf in range(len(total))]
+    np.testing.assert_allclose(got, expected, rtol=1e-9, atol=1e-12)
+
+
+def test_ensemble_rf_iteration_slice_and_non_scalar_guards():
+    """RF iteration slices match CPU/CUDA parity via native scales and reject non-scalar recalibration/slices."""
+    rng = np.random.default_rng(123)
+    X = rng.standard_normal((160, 6)).astype(np.float32)
+    y = ((X[:, 0] - 0.5 * X[:, 1]) > 0).astype(np.float32)
+    ens = flc.Ensemble(
+        params={
+            "objective": "binary",
+            "boosting": "rf",
+            "bagging_fraction": 0.75,
+            "bagging_freq": 1,
+            "feature_fraction": 0.8,
+            "num_leaves": 7,
+            "device_type": "cpu",
+            "verbose": -1,
+        },
+        members=flc.Bags(3, rows=flc.BalancedRUS(1.0)),
+    ).fit(X, y, num_boost_round=10)
+
+    # Non-scalar prediction modes reject recalibrate_prior=True and iteration slices cleanly.
+    with pytest.raises(ValueError, match="recalibrate_prior"):
+        ens.predict(X[:8], pred_contrib=True, recalibrate_prior=True)
+    with pytest.raises(ValueError, match="pred_interactions"):
+        ens.predict(X[:8], num_iteration=4, pred_interactions=True)
+    with pytest.raises(ValueError, match="pred_interactions"):
+        ens.predict(X[:8], pred_interactions=True, recalibrate_prior=True)
+
+    # RF iteration slice parity against manual per-member predictions across agg modes.
+    for agg in ("margin_mean", "prob_mean", "rank_mean"):
+        cpu_slice = ens.predict(X[:40], aggregate=agg, start_iteration=1, num_iteration=4, device="cpu")
+        if flc.basic._cuda_predictor_usable():
+            gpu_slice = ens.predict(
+                X[:40], aggregate=agg, start_iteration=1, num_iteration=4, device="cuda", deterministic=True
+            )
+            np.testing.assert_allclose(gpu_slice, cpu_slice, rtol=1e-11, atol=1e-11)
+        if agg == "prob_mean":
+            manual = np.mean(
+                [b.predict(X[:40], start_iteration=1, num_iteration=4, device="cpu") for b in ens.boosters_],
+                axis=0,
+            )
+            np.testing.assert_allclose(cpu_slice, manual, rtol=1e-11, atol=1e-11)
+
+
+@cuda_only
+def test_ensemble_sm_slot_cap_and_col_sampler_isolation():
+    """Verify SM-scaled integrated slot cap via FALCATA_DEBUG=smcount (smsites=0x80) and ColSampler RNG isolation:
+    1) Independent integrated-GPU check verifies K=20 uses 5 slots / 4 waves at smcount=20 vs 10 / 2 at smcount=64 on
+       integrated GPUs (and 10 / 2 for both on discrete GPUs), with bit-identical trees.
+    2) 10-fold scalar mean-ES CV retains single-wave 10 slots / 1 wave even at smcount=20, with identical OOF.
+    3) Stateful ColSampler isolation across slot eviction & migration:
+       - Scalar K=18 mean-ES non-quantized oblivious + feature_fraction_bynode=0.6 (member returning after eviction).
+       - Multiclass K=10 non-quantized oblivious + feature_fraction_bynode=0.6 + coupled CEGB penalties.
+       - Multiclass heterogeneous max_iterations=[1,6,6,6,6,6] forcing slot migration (verified against standalone).
+       - Multiclass leaf-wise + interaction_constraints + feature_fraction_bynode=0.6."""
+    script = r"""
+import ctypes, glob, hashlib, json, os, sys, numpy as np, falcata as flc
+
+def is_integrated_cuda0():
+    # Portable runtime/driver query for cudaDevAttrIntegrated / CU_DEVICE_ATTRIBUTE_INTEGRATED (18) on Linux & Windows.
+    rt_candidates = []
+    drv_candidates = []
+    if sys.platform == "win32":
+        cuda_path = os.environ.get("CUDA_PATH", "")
+        if cuda_path:
+            rt_candidates.extend(sorted(glob.glob(os.path.join(cuda_path, "bin", "cudart64_*.dll")), reverse=True))
+        rt_candidates.extend(("cudart64_13.dll", "cudart64_12.dll", "cudart64_110.dll"))
+        drv_candidates.append("nvcuda.dll")
+    else:
+        rt_candidates.extend(("libcudart.so", "libcudart.so.13", "libcudart.so.12", "libcudart.so.11.0"))
+        drv_candidates.extend(("libcuda.so.1", "libcuda.so"))
+    for name in rt_candidates:
+        try:
+            lib = ctypes.CDLL(name)
+            val = ctypes.c_int(0)
+            if lib.cudaDeviceGetAttribute(ctypes.byref(val), ctypes.c_int(18), ctypes.c_int(0)) == 0:
+                return bool(val.value)
+        except OSError:
+            continue
+    for name in drv_candidates:
+        try:
+            lib = ctypes.WinDLL(name) if sys.platform == "win32" else ctypes.CDLL(name)
+            if lib.cuInit(ctypes.c_uint(0)) != 0:
+                continue
+            dev = ctypes.c_int(0)
+            val = ctypes.c_int(0)
+            if lib.cuDeviceGet(ctypes.byref(dev), ctypes.c_int(0)) == 0 and \
+               lib.cuDeviceGetAttribute(ctypes.byref(val), ctypes.c_int(18), dev) == 0:
+                return bool(val.value)
+        except OSError:
+            continue
+    return None
+
+def md5_trees(boosters):
+    h = hashlib.md5()
+    for b in boosters:
+        txt = b.model_to_string()
+        h.update(txt[txt.find("Tree=0"):txt.find("feature_importances:")].encode())
+    return h.hexdigest()
+
+rng = np.random.default_rng(2026)
+n, f = 1440, 16
+X = rng.standard_normal((n, f)).astype(np.float32)
+y_reg = (X[:, 0] - 0.5 * X[:, 1] + 0.25 * X[:, 2]).astype(np.float32)
+# Structured 3-class signal so CV improves across multiple rounds instead of stopping at iter 1.
+logits = np.stack([X[:, 0] - X[:, 1], X[:, 1] - X[:, 2], X[:, 2] - X[:, 0]], axis=1)
+y_mc = np.argmax(logits + 0.2 * rng.standard_normal((n, 3)), axis=1).astype(np.float32)
+
+# 1. K=20 fixed-round ensemble (verbosity=1 so FALCATA_DEBUG smcount Info line is visible)
+base_fp = {
+    "objective": "regression", "device_type": "cuda", "max_depth": 4, "num_leaves": 15,
+    "learning_rate": 0.1, "quant_mode": "fixedpoint", "verbosity": 1,
+}
+d_reg = flc.Dataset(X, label=y_reg, params=base_fp, free_raw_data=False).construct()
+ens20 = flc.Ensemble(params=base_fp, members=flc.Bags(k=20, seeds="per_member", base_seed=50), num_boost_round=6).fit(d_reg)
+r20 = ens20.cost_report()
+
+# 2. 10-fold scalar mean-ES CV via Ensemble (exposes cost_report + OOF; must remain single-wave 10 slots / 1 wave)
+folds10 = (np.arange(n, dtype=np.uint8) % 10)
+ens_cv10 = flc.Ensemble(
+    params={**base_fp, "verbosity": -1},
+    members=10,
+    num_boost_round=8,
+).fit(d_reg, fold_ids=folds10, early_stopping_rounds=6, early_stopping_mode="mean", return_oof=True)
+r_cv10 = ens_cv10.cost_report()
+
+# 3. Scalar K=18 mean-ES with non-quantized oblivious + feature_fraction_bynode=0.6 (eviction & return!)
+base_ob = {
+    "objective": "regression", "device_type": "cuda", "tree_growth": "oblivious", "max_depth": 4,
+    "learning_rate": 0.1, "quant_mode": "none", "feature_fraction_bynode": 0.6,
+    "cuda_plan": "auto,nonquant_deterministic:on", "verbosity": -1,
+}
+folds18 = (np.arange(n, dtype=np.uint8) % 18)
+ens_ob18 = flc.Ensemble(
+    params=base_ob,
+    members=flc.Bags(k=18, seeds="shared", base_seed=77),
+    num_boost_round=6,
+).fit(d_reg, fold_ids=folds18, early_stopping_rounds=6, early_stopping_mode="mean", return_oof=True)
+
+# 4. Multiclass K=10 non-quantized oblivious + feature_fraction_bynode=0.6 + coupled CEGB penalties (fixed rounds)
+base_mc_cegb = {
+    "objective": "multiclass", "num_class": 3, "metric": "multi_logloss", "device_type": "cuda",
+    "tree_growth": "oblivious", "max_depth": 4, "learning_rate": 0.1, "quant_mode": "none",
+    "feature_fraction_bynode": 0.6, "cegb_penalty_feature_coupled": [0.05] * f,
+    "cuda_plan": "auto,nonquant_deterministic:on", "verbosity": -1,
+}
+d_mc = flc.Dataset(X, label=y_mc, params=base_mc_cegb, free_raw_data=False).construct()
+ens_mc_cegb = flc.Ensemble(
+    params=base_mc_cegb, members=flc.Bags(k=10, seeds="shared", base_seed=77), num_boost_round=6
+).fit(d_mc, fold_ids=folds10, return_oof=True)
+
+# 5. Multiclass heterogeneous num_iterations=[1,6,6,6,6,6] forcing slot migration (non-quant oblivious bynode)
+base_mc_mig = {
+    "objective": "multiclass", "num_class": 3, "device_type": "cuda",
+    "tree_growth": "oblivious", "max_depth": 4, "learning_rate": 0.1, "quant_mode": "none",
+    "feature_fraction_bynode": 0.6, "cuda_plan": "auto,nonquant_deterministic:on", "verbosity": -1,
+}
+ens_mc_mig = flc.Ensemble(
+    params=base_mc_mig,
+    members=flc.Bags(k=6, seeds="shared", base_seed=77),
+    overrides={"num_iterations": [1, 6, 6, 6, 6, 6]},
+    num_boost_round=6,
+).fit(d_mc)
+ref_mc_mig = flc.train({**base_mc_mig, "feature_fraction_seed": 77, "bagging_seed": 77, "extra_seed": 77}, d_mc, num_boost_round=6)
+mig_matches_ref = all(md5_trees([ens_mc_mig.boosters_[i]]) == md5_trees([ref_mc_mig]) for i in range(1, 6))
+
+# 6. Multiclass leaf-wise + interaction_constraints + feature_fraction_bynode=0.6 (unkeyed leafwise bynode)
+base_mc_ic = {
+    "objective": "multiclass", "num_class": 3, "device_type": "cuda",
+    "num_leaves": 15, "learning_rate": 0.1, "quant_mode": "fixedpoint",
+    "feature_fraction_bynode": 0.6, "interaction_constraints": [[0, 1, 2, 3, 4, 5, 6, 7], [8, 9, 10, 11, 12, 13, 14, 15]],
+    "verbosity": -1,
+}
+ens_mc_ic = flc.Ensemble(
+    params=base_mc_ic, members=flc.Bags(k=5, seeds="shared", base_seed=77), num_boost_round=6
+).fit(d_mc, fold_ids=(np.arange(n, dtype=np.uint8) % 5), return_oof=True)
+
+# 7. Multiclass sparse_oblique + feature_fraction_bynode=0.6 (stateful GetByNode; compare across caps AND standalone)
+base_mc_so = {
+    "objective": "multiclass", "num_class": 3, "device_type": "cuda",
+    "split_axis": "sparse_oblique", "num_leaves": 15, "learning_rate": 0.1,
+    "quant_mode": "none", "feature_fraction_bynode": 0.6,
+    "cuda_plan": "auto,nonquant_deterministic:on", "verbosity": -1,
+}
+d_mc_so = flc.Dataset(X, label=y_mc, params=base_mc_so, free_raw_data=False).construct()
+ens_mc_so = flc.Ensemble(
+    params=base_mc_so, members=flc.Bags(k=6, seeds="shared", base_seed=77), num_boost_round=5
+).fit(d_mc_so)
+ref_mc_so = flc.train({**base_mc_so, "feature_fraction_seed": 77, "bagging_seed": 77, "extra_seed": 77}, d_mc_so, num_boost_round=5)
+so_matches_ref = all(md5_trees([ens_mc_so.boosters_[i]]) == md5_trees([ref_mc_so]) for i in range(6))
+
+# 8. Plan-switch on reused dataset: level_bynode_masks:on (class-parallel) followed by level_bynode_masks:off (serial)
+base_mc_lbm_on = {
+    "objective": "multiclass", "num_class": 3, "device_type": "cuda",
+    "num_leaves": 15, "learning_rate": 0.1, "quant_mode": "fixedpoint",
+    "feature_fraction_bynode": 0.6, "cuda_plan": "auto,level_bynode_masks:on", "verbosity": -1,
+}
+base_mc_lbm_off = {**base_mc_lbm_on, "cuda_plan": "auto,level_bynode_masks:off"}
+d_mc_lbm = flc.Dataset(X, label=y_mc, params=base_mc_lbm_on, free_raw_data=False).construct()
+_ = flc.Ensemble(params=base_mc_lbm_on, members=flc.Bags(k=3, seeds="shared", base_seed=77), num_boost_round=3).fit(d_mc_lbm)
+ens_lbm_off = flc.Ensemble(params=base_mc_lbm_off, members=flc.Bags(k=3, seeds="shared", base_seed=77), num_boost_round=3).fit(d_mc_lbm)
+lbm_off_slots = ens_lbm_off.cost_report()["slots_allocated"]
+
+print(json.dumps({
+    "integrated": is_integrated_cuda0(),
+    "k20_slots": r20["slots_allocated"],
+    "k20_waves": r20["num_waves_initial"],
+    "k20_md5": md5_trees(ens20.boosters_),
+    "cv10_slots": r_cv10["slots_allocated"],
+    "cv10_waves": r_cv10["num_waves_initial"],
+    "cv10_md5": md5_trees(ens_cv10.boosters_),
+    "cv10_oof_md5": hashlib.md5(np.ascontiguousarray(ens_cv10.oof_predictions_).tobytes()).hexdigest(),
+    "ob18_md5": md5_trees(ens_ob18.boosters_),
+    "ob18_oof_md5": hashlib.md5(np.ascontiguousarray(ens_ob18.oof_predictions_).tobytes()).hexdigest(),
+    "mc_cegb_slots": ens_mc_cegb.cost_report()["slots_allocated"],
+    "mc_cegb_md5": md5_trees(ens_mc_cegb.boosters_),
+    "mc_cegb_oof_md5": hashlib.md5(np.ascontiguousarray(ens_mc_cegb.oof_predictions_).tobytes()).hexdigest(),
+    "mc_mig_matches_ref": mig_matches_ref,
+    "mc_mig_md5": md5_trees(ens_mc_mig.boosters_),
+    "mc_ic_md5": md5_trees(ens_mc_ic.boosters_),
+    "mc_ic_oof_md5": hashlib.md5(np.ascontiguousarray(ens_mc_ic.oof_predictions_).tobytes()).hexdigest(),
+    "mc_so_matches_ref": so_matches_ref,
+    "mc_so_md5": md5_trees(ens_mc_so.boosters_),
+    "lbm_off_slots": lbm_off_slots,
+}))
+"""
+
+    def _run_with_debug(dbg: str):
+        env = os.environ.copy()
+        env["FALCATA_DEBUG"] = dbg
+        proc = subprocess.run([sys.executable, "-c", script], env=env, capture_output=True, text=True, check=False)
+        assert proc.returncode == 0, f"subprocess failed (dbg={dbg}):\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+        return json.loads(proc.stdout.strip().splitlines()[-1]), proc.stdout + proc.stderr
+
+    r20, log20 = _run_with_debug("smcount=20,smsites=0x80")
+    r64, log64 = _run_with_debug("smcount=64,smsites=0x80")
+
+    assert r64["k20_slots"] == 10
+    assert r64["k20_waves"] == 2
+    assert r20["cv10_slots"] == 10
+    assert r20["cv10_waves"] == 1
+    assert r64["cv10_slots"] == 10
+    assert r64["cv10_waves"] == 1
+
+    integrated = r20["integrated"]
+    assert integrated is not None, "failed to query cudaDevAttrIntegrated via CUDA runtime/driver"
+    if integrated:
+        assert "site ensemble_slots sees 20 multiprocessors" in log20
+        assert r20["k20_slots"] == 5
+        assert r20["k20_waves"] == 4
+        assert r20["mc_cegb_slots"] == 5
+        assert r64["mc_cegb_slots"] == 10
+    else:
+        assert "site ensemble_slots" not in log20
+        assert "site ensemble_slots" not in log64
+        assert r20["k20_slots"] == 10
+        assert r20["k20_waves"] == 2
+
+    # Exact bit-for-bit parity across every workload regardless of slot cap and slot migrations!
+    assert r20["mc_mig_matches_ref"]
+    assert r64["mc_mig_matches_ref"]
+    assert r20["mc_so_matches_ref"]
+    assert r64["mc_so_matches_ref"]
+    assert r20["lbm_off_slots"] == 3
+    assert r64["lbm_off_slots"] == 3
+    for key in (
+        "k20_md5",
+        "cv10_md5",
+        "cv10_oof_md5",
+        "ob18_md5",
+        "ob18_oof_md5",
+        "mc_cegb_md5",
+        "mc_cegb_oof_md5",
+        "mc_mig_md5",
+        "mc_ic_md5",
+        "mc_ic_oof_md5",
+        "mc_so_md5",
+    ):
+        assert r20[key] == r64[key], f"parity mismatch for {key}: {r20[key]} != {r64[key]}"
