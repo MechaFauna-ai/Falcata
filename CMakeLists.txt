@@ -1010,6 +1010,7 @@ set(
       src/causal/cuda/cuda_causal_forest.cu
       src/survival/cuda/cuda_survival_forest.cu
       src/ranger/cuda/cuda_ranger_forest.cu
+      src/treelearner/cuda/cuda_wide_tree_learner.cu
       src/catset/cuda/cuda_catset_forest.cu
       src/io/cuda/cuda_column_data.cu
       src/io/cuda/cuda_dense_binner.cu

@@ -3115,6 +3115,118 @@ void Dataset::ConstructHistogramsMultiVal(const data_size_t* data_indices,
       data_indices, num_data, gradients, hessians, hist_data);
 }
 
+void Dataset::ConstructHistogramsForFeatureList(
+    const std::vector<int>& inner_features,
+    const data_size_t* data_indices, data_size_t num_data,
+    const score_t* gradients, const score_t* hessians,
+    score_t* ordered_gradients, score_t* ordered_hessians,
+    TrainingShareStates* share_state, hist_t* hist_data) const {
+  if (inner_features.empty() || num_data <= 0) return;
+  auto& used_dense_group = share_state->used_dense_group_scratch();
+  used_dense_group.clear();
+  int multi_val_group_id = -1;
+  for (int fidx : inner_features) {
+    const int group = feature2group_[fidx];
+    if (feature_groups_[group]->is_multi_val_) {
+      multi_val_group_id = group;
+    } else if (used_dense_group.empty() || used_dense_group.back() != group) {
+      used_dense_group.push_back(group);
+    }
+  }
+  if (used_dense_group.size() > 1) {
+    std::sort(used_dense_group.begin(), used_dense_group.end());
+    used_dense_group.erase(std::unique(used_dense_group.begin(), used_dense_group.end()),
+                           used_dense_group.end());
+  }
+  const int num_used_dense_group = static_cast<int>(used_dense_group.size());
+  const bool use_indices = (data_indices != nullptr);
+  const bool use_hessian = !share_state->is_constant_hessian;
+  const score_t* ptr_ordered_grad = gradients;
+  const score_t* ptr_ordered_hess = hessians;
+  if (num_used_dense_group > 0) {
+    if (use_indices) {
+      if (use_hessian) {
+        for (data_size_t i = 0; i < num_data; ++i) {
+          const data_size_t idx = data_indices[i];
+          ordered_gradients[i] = gradients[idx];
+          ordered_hessians[i] = hessians[idx];
+        }
+        ptr_ordered_grad = ordered_gradients;
+        ptr_ordered_hess = ordered_hessians;
+      } else {
+        for (data_size_t i = 0; i < num_data; ++i) {
+          ordered_gradients[i] = gradients[data_indices[i]];
+        }
+        ptr_ordered_grad = ordered_gradients;
+      }
+    }
+    const int hist_threads = share_state->num_threads;
+    OMP_INIT_EX();
+    #pragma omp parallel for schedule(static) num_threads(hist_threads) if (num_used_dense_group >= 4)
+    for (int gi = 0; gi < num_used_dense_group; ++gi) {
+      OMP_LOOP_EX_BEGIN();
+      const int group = used_dense_group[gi];
+      const int num_bin = feature_groups_[group]->num_total_bin_;
+      hist_t* data_ptr = hist_data + group_bin_boundaries_[group] * 2;
+      std::memset(reinterpret_cast<void*>(data_ptr), 0, num_bin * kHistEntrySize);
+      if (use_hessian) {
+        if (use_indices) {
+          feature_groups_[group]->bin_data_->ConstructHistogram(
+              data_indices, 0, num_data, ptr_ordered_grad, ptr_ordered_hess, data_ptr);
+        } else {
+          feature_groups_[group]->bin_data_->ConstructHistogram(
+              0, num_data, ptr_ordered_grad, ptr_ordered_hess, data_ptr);
+        }
+      } else {
+        bool used_double_count = false;
+        if (use_indices) {
+          used_double_count = feature_groups_[group]->bin_data_->ConstructHistogramDoubleCount(
+              data_indices, 0, num_data, ptr_ordered_grad, data_ptr);
+          if (!used_double_count) {
+            feature_groups_[group]->bin_data_->ConstructHistogram(
+                data_indices, 0, num_data, ptr_ordered_grad, data_ptr);
+          }
+        } else {
+          used_double_count = feature_groups_[group]->bin_data_->ConstructHistogramDoubleCount(
+              0, num_data, ptr_ordered_grad, data_ptr);
+          if (!used_double_count) {
+            feature_groups_[group]->bin_data_->ConstructHistogram(
+                0, num_data, ptr_ordered_grad, data_ptr);
+          }
+        }
+        if (used_double_count) {
+          const double const_hess = static_cast<double>(hessians[0]);
+          for (int i = 0; i < num_bin * 2; i += 2) {
+            data_ptr[i + 1] *= const_hess;
+          }
+        } else {
+          auto cnt_dst = reinterpret_cast<hist_cnt_t*>(data_ptr + 1);
+          for (int i = 0; i < num_bin * 2; i += 2) {
+            data_ptr[i + 1] = static_cast<double>(cnt_dst[i]) * hessians[0];
+          }
+        }
+      }
+      OMP_LOOP_EX_END();
+    }
+    OMP_THROW_EX();
+  }
+  if (multi_val_group_id >= 0) {
+    hist_t* mv_ptr = hist_data + group_bin_boundaries_[multi_val_group_id] * 2;
+    if (use_indices) {
+      if (num_used_dense_group > 0) {
+        ConstructHistogramsMultiVal<true, true, false, 0>(
+            data_indices, num_data, ptr_ordered_grad, ptr_ordered_hess, share_state, mv_ptr);
+      } else {
+        ConstructHistogramsMultiVal<true, false, false, 0>(
+            data_indices, num_data, gradients, hessians, share_state, mv_ptr);
+      }
+    } else {
+      ConstructHistogramsMultiVal<false, false, false, 0>(
+          data_indices, num_data, gradients, hessians, share_state, mv_ptr);
+    }
+  }
+}
+
 template <bool USE_INDICES, bool USE_HESSIAN, bool USE_QUANT_GRAD, int HIST_BITS>
 void Dataset::ConstructHistogramsInner(
     const std::vector<int8_t>& is_feature_used, const data_size_t* data_indices,

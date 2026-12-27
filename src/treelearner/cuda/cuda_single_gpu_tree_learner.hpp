@@ -31,6 +31,7 @@
 #include "cuda_piecewise_linear_tree.hpp"
 #include "cuda_oblivious_tree.hpp"
 #include "cuda_sparse_oblique.hpp"
+#include "cuda_wide_tree_learner.hpp"
 #include "../serial_tree_learner.h"
 
 namespace Falcata {
@@ -68,6 +69,10 @@ class CUDASingleGPUTreeLearner: public SerialTreeLearner, public NCCLInfo {
   void RestoreBagOrder() override;
 
   const int* CUDATrainingLeafMap() const override;
+
+  bool IsWideColParallelMode() const override {
+    return wide_mode_requested_ || cuda_wide_tree_learner_ != nullptr;
+  }
 
   void RenewTreeOutput(Tree* tree, const ObjectiveFunction* obj, std::function<double(const label_t*, int)> residual_getter,
                        data_size_t total_num_data, const data_size_t* bag_indices, data_size_t bag_cnt, const double* train_score) const override;
@@ -1737,6 +1742,8 @@ class CUDASingleGPUTreeLearner: public SerialTreeLearner, public NCCLInfo {
   std::unique_ptr<CUDADataPartition> cuda_data_partition_;
   // for histogram construction
   std::unique_ptr<CUDAHistogramConstructor> cuda_histogram_constructor_;
+  std::unique_ptr<CUDAWideTreeLearner> cuda_wide_tree_learner_;
+  bool wide_mode_requested_ = false;
   // cuda_plan key forest_count_hist: codes per gradient array (shared with the forest slots) and the diag line's state
   std::shared_ptr<CUDACountHistCache> count_hist_cache_;
   bool count_hist_logged_ = false;
