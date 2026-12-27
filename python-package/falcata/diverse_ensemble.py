@@ -6224,25 +6224,54 @@ class DiverseEnsemble:
         z_l1: np.ndarray,
         fam_margins: np.ndarray,
         x_top: np.ndarray,
+        *,
+        num_threads: int = 1,
     ) -> np.ndarray:
-        n_rows = fam_margins.shape[0]
+        fam_arr = np.ascontiguousarray(fam_margins, dtype=np.float64)
+        n_rows = int(fam_arr.shape[0])
+        n_fam = int(fam_arr.shape[1])
+        n_raw = int(x_top.shape[1])
         if n_rows == 0:
-            return np.empty((0, 5 + fam_margins.shape[1] + x_top.shape[1]), dtype=np.float32)
-        f_std = np.std(fam_margins, axis=1)
-        f_min = np.min(fam_margins, axis=1)
-        f_max = np.max(fam_margins, axis=1)
-        f_spread = f_max - f_min
-        parts = [
-            z_l1.reshape(n_rows, 1).astype(np.float32, copy=False),
-            f_std.reshape(n_rows, 1).astype(np.float32, copy=False),
-            f_min.reshape(n_rows, 1).astype(np.float32, copy=False),
-            f_max.reshape(n_rows, 1).astype(np.float32, copy=False),
-            f_spread.reshape(n_rows, 1).astype(np.float32, copy=False),
-            fam_margins.astype(np.float32, copy=False),
-        ]
-        if x_top.shape[1] > 0:
-            parts.append(x_top.astype(np.float32, copy=False))
-        return np.ascontiguousarray(np.hstack(parts), dtype=np.float32)
+            return np.empty((0, 5 + n_fam + n_raw), dtype=np.float32)
+        z_arr = np.ascontiguousarray(z_l1, dtype=np.float64).ravel()
+        if z_arr.shape[0] != n_rows:
+            raise ValueError(f"z_l1 length ({z_arr.shape[0]}) != fam_margins rows ({n_rows})")
+        if x_top.shape[0] != n_rows:
+            raise ValueError(f"x_top rows ({x_top.shape[0]}) != fam_margins rows ({n_rows})")
+        raw_arr: Optional[np.ndarray] = None
+        if n_raw > 0:
+            if x_top.dtype == np.float64:
+                raw_arr = np.ascontiguousarray(x_top, dtype=np.float64)
+                raw_dtype = 1  # C_API_DTYPE_FLOAT64
+            else:
+                raw_arr = np.ascontiguousarray(x_top, dtype=np.float32)
+                raw_dtype = 0  # C_API_DTYPE_FLOAT32
+            raw_ptr: Any = raw_arr.ctypes.data_as(ctypes.c_void_p)
+        else:
+            raw_dtype = 0
+            raw_ptr = ctypes.c_void_p(0)
+        out = np.empty((n_rows, 5 + n_fam + n_raw), dtype=np.float32)
+        _safe_call(
+            _LIB.FLC_EnsembleBuildL2Matrix(
+                fam_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+                ctypes.c_int64(n_rows),
+                ctypes.c_int(n_fam),
+                ctypes.c_void_p(0),
+                ctypes.c_double(0.0),
+                ctypes.c_double(1.0),
+                z_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+                raw_ptr,
+                ctypes.c_int(raw_dtype),
+                ctypes.c_int(n_raw),
+                ctypes.c_void_p(0),
+                ctypes.c_int(n_raw),
+                ctypes.c_int(int(num_threads)),
+                out.ctypes.data_as(ctypes.c_void_p),
+                ctypes.c_int(0),  # C_API_DTYPE_FLOAT32
+                ctypes.c_void_p(0),
+            )
+        )
+        return out
 
     @staticmethod
     def _slice_rows(X: Any, idx: np.ndarray) -> Any:
@@ -6265,44 +6294,53 @@ class DiverseEnsemble:
         tr_idx: np.ndarray,
         task: str,
         seed: int,
+        *,
+        outer_fold: int,
     ) -> Optional[Tuple[np.ndarray, int]]:
         """Build inner CV fold IDs on ``tr_idx`` without touching held-out outer rows.
 
-        When the outer partition has >= 3 folds, remapping ``fold_ids[tr_idx]`` to
-        ``0..(K-2)`` automatically preserves any group/time/stratified boundaries
-        encoded in ``fold_ids`` and depends on zero outer-fold labels. For 2-fold
-        outer CV, uses ``GroupKFold`` when ``groups`` is provided (returning ``None``
-        rather than splitting a single group if fewer than 2 groups exist in ``tr_idx``),
-        else stratified binary 2-fold or deterministic modulo 2-fold over ``tr_idx`` only.
+        Delegates to native C++ ``FLC_BuildNestedInnerFolds``: when >= 2 outer folds remain
+        in ``tr_idx``, remaps them to ``0..(K-2)`` preserving group/time/stratified boundaries
+        without inspecting held-out outer rows; for 2-fold outer CV, uses native ``GroupKFold``
+        when ``groups`` is provided (returning ``None`` if fewer than 2 groups exist in ``tr_idx``),
+        else native stratified binary 2-fold or deterministic modulo 2-fold.
         """
-        tr_fids = fold_ids[tr_idx]
         n_tr = int(tr_idx.shape[0])
         if n_tr < 2:
             return None
-        uniq_outer = np.unique(tr_fids)
-        if uniq_outer.size >= 2:
-            remapped = np.searchsorted(uniq_outer, tr_fids).astype(np.uint8)
-            return remapped, int(uniq_outer.size)
+        is_cls = 1 if task == "binary" else 0
+        out_inner = np.empty(n_tr, dtype=np.uint8)
+        out_nfold = ctypes.c_int(0)
+        fids_u8 = np.ascontiguousarray(fold_ids, dtype=np.uint8).ravel()
+        n_total = int(fids_u8.shape[0])
+        y_f64 = np.ascontiguousarray(y_arr, dtype=np.float64).ravel()
+        g64: Optional[np.ndarray] = None
         if groups is not None:
-            tr_groups = groups[tr_idx]
-            if np.unique(tr_groups).size < 2:
-                return None
-            return GroupKFold(tr_groups, k=2).fold_ids().astype(np.uint8), 2
-        if task == "binary":
-            y_tr = y_arr[tr_idx]
-            pos_n = int(np.sum(y_tr > 0.5))
-            neg_n = n_tr - pos_n
-            if pos_n >= 2 and neg_n >= 2:
-                inner = _build_fold_ids_native(
-                    n_tr,
-                    2,
-                    mode=1,
-                    shuffle=True,
-                    seed=seed,
-                    labels=y_tr.astype(np.float64),
-                ).astype(np.uint8)
-                return inner, 2
-        return (np.arange(n_tr, dtype=np.uint8) % 2), 2
+            if np.issubdtype(groups.dtype, np.integer) and groups.dtype != np.uint64:
+                g64 = np.ascontiguousarray(groups, dtype=np.int64).ravel()
+            else:
+                g64 = np.zeros(n_total, dtype=np.int64)
+                _, g64[tr_idx] = np.unique(groups[tr_idx], return_inverse=True)
+            g_ptr: Any = g64.ctypes.data_as(ctypes.POINTER(ctypes.c_int64))
+        else:
+            g_ptr = ctypes.c_void_p(0)
+        _safe_call(
+            _LIB.FLC_BuildNestedInnerFolds(
+                fids_u8.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+                ctypes.c_int64(n_total),
+                ctypes.c_int(int(outer_fold)),
+                ctypes.c_int(0),  # auto inner_nfold
+                y_f64.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+                g_ptr,
+                ctypes.c_int(is_cls),
+                ctypes.c_uint64(int(seed) & 0xFFFFFFFFFFFFFFFF),
+                out_inner.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+                ctypes.byref(out_nfold),
+            )
+        )
+        if int(out_nfold.value) < 2:
+            return None
+        return out_inner, int(out_nfold.value)
 
     def _clone_for_nested_l2(self, *, inner_nfold: int) -> "DiverseEnsemble":
         """Build an unfitted inner DiverseEnsemble for one outer fold of nested L2 evaluation.
@@ -6422,7 +6460,9 @@ class DiverseEnsemble:
             X_va = self._slice_rows(X_raw_input, va_idx)
             y_tr = y_arr[tr_idx]
             groups_tr = groups[tr_idx] if groups is not None else None
-            inner_split = self._build_nested_inner_folds(fold_ids, y_arr, groups, tr_idx, self.task, self.seed + k * 97)
+            inner_split = self._build_nested_inner_folds(
+                fold_ids, y_arr, groups, tr_idx, self.task, self.seed + k * 97, outer_fold=k
+            )
             if inner_split is None:
                 warnings.warn(
                     f"Skipping nested L2 evaluation: outer fold {k} training split has fewer than 2 unique groups.",
@@ -6558,10 +6598,7 @@ class DiverseEnsemble:
                 sp_i = self.specs_[idx]
                 if sp_i.target_transform is None and _is_linear_spec(sp_i, self.base_params):
                     fam_oof[:, pos] = np.clip(fam_oof[:, pos], lin_clip_single[0], lin_clip_single[1])
-        z_l1 = fam_oof @ w_surv + float(res.intercept)
-        l1_loss = _eval_oof_loss(z_l1, self.y_train_, task=self.task, space="raw")
-
-        # Select up to 12 top original raw numeric columns by L1 booster gain importance.
+        # Select up to 12 top original raw numeric columns by L1 booster gain importance (native C++).
         top_cols: List[int] = []
         gain_bst = self.unified_booster_
         if gain_bst is None:
@@ -6569,18 +6606,65 @@ class DiverseEnsemble:
         if gain_bst is None and self.log_target_boosters_:
             gain_bst = self.log_target_boosters_[0][0]
         if gain_bst is not None and self._n_raw_features is not None and self._n_raw_features > 0:
-            gains = np.asarray(gain_bst.feature_importance(importance_type="gain"), dtype=np.float64)
-            cat_set = {int(c) for c in cat_indices}
+            cat_set = {int(c) for c in cat_indices if int(c) >= 0}
             if PANDAS_INSTALLED and isinstance(X, pd_DataFrame):
                 for j in range(min(self._n_raw_features, X.shape[1])):
                     if str(X.iloc[:, j].dtype) == "category":
                         cat_set.add(j)
-            num_raw = [c for c in range(min(self._n_raw_features, len(gains))) if c not in cat_set]
-            num_raw.sort(key=lambda c: (-float(gains[c]), c))
-            top_cols = num_raw[:12]
+            excl_arr = np.asarray(sorted(cat_set), dtype=np.int32)
+            excl_ptr: Any = (
+                excl_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)) if excl_arr.size > 0 else ctypes.c_void_p(0)
+            )
+            bst_handles = (ctypes.c_void_p * 1)(gain_bst._handle)
+            out_cols = np.empty(12, dtype=np.int32)
+            out_num_cols = ctypes.c_int32(0)
+            _safe_call(
+                _LIB.FLC_EnsembleSelectTopRawColsByGain(
+                    bst_handles,
+                    ctypes.c_int(1),
+                    ctypes.c_int(int(self._n_raw_features)),
+                    excl_ptr,
+                    ctypes.c_int(int(excl_arr.size)),
+                    ctypes.c_int(12),
+                    out_cols.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+                    ctypes.byref(out_num_cols),
+                )
+            )
+            top_cols = [int(c) for c in out_cols[: int(out_num_cols.value)]]
 
+        # Compute z_l1 and L2 meta-feature matrix in one native C++ pass using the exact
+        # CompositeBoosting::ComputeL2Row dot-then-intercept order.
         x_top = self._extract_l2_raw_cols(X, top_cols)
-        m_oof = self._assemble_l2_matrix(z_l1, fam_oof, x_top)
+        l2_nthreads = int(base_params.get("num_threads", 0) or 0)
+        fam_oof_c = np.ascontiguousarray(fam_oof, dtype=np.float64)
+        w_surv_c = np.ascontiguousarray(w_surv, dtype=np.float64)
+        n_oof_rows, n_surv_fam = int(fam_oof_c.shape[0]), int(fam_oof_c.shape[1])
+        n_top_raw = int(x_top.shape[1])
+        z_l1 = np.empty(n_oof_rows, dtype=np.float64)
+        m_oof = np.empty((n_oof_rows, 5 + n_surv_fam + n_top_raw), dtype=np.float32)
+        if n_oof_rows > 0:
+            x_top_c = np.ascontiguousarray(x_top, dtype=np.float32) if n_top_raw > 0 else None
+            _safe_call(
+                _LIB.FLC_EnsembleBuildL2Matrix(
+                    fam_oof_c.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+                    ctypes.c_int64(n_oof_rows),
+                    ctypes.c_int(n_surv_fam),
+                    w_surv_c.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+                    ctypes.c_double(float(res.intercept)),
+                    ctypes.c_double(1.0),
+                    ctypes.c_void_p(0),
+                    x_top_c.ctypes.data_as(ctypes.c_void_p) if x_top_c is not None else ctypes.c_void_p(0),
+                    ctypes.c_int(0),  # C_API_DTYPE_FLOAT32
+                    ctypes.c_int(n_top_raw),
+                    ctypes.c_void_p(0),
+                    ctypes.c_int(n_top_raw),
+                    ctypes.c_int(l2_nthreads),
+                    m_oof.ctypes.data_as(ctypes.c_void_p),
+                    ctypes.c_int(0),  # C_API_DTYPE_FLOAT32
+                    z_l1.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+                )
+            )
+        l1_loss = _eval_oof_loss(z_l1, self.y_train_, task=self.task, space="raw")
         l1_init = z_l1 / sig_scale if sig_scale != 1.0 else z_l1
 
         n_rows = int(y_arr.shape[0])
@@ -6625,99 +6709,40 @@ class DiverseEnsemble:
             tr_idx = np.flatnonzero(fold_ids != k)
             va = fold_ids == k
             # Early-stop on an inner ~15% holdout of tr_idx (group-aware when groups are provided,
-            # stratified for binary) so outer fold va stays untouched.
-            inner_rng = np.random.default_rng(self.seed + 7919 + k * 97)
+            # stratified for binary) natively in C++ so outer fold va stays untouched.
+            n_tr_k = int(tr_idx.size)
+            y_tr_k = np.ascontiguousarray(y_arr[tr_idx], dtype=np.float64).ravel()
+            g_tr_k64: Optional[np.ndarray] = None
             if groups is not None:
                 tr_groups = groups[tr_idx]
-                uniq_g, g_inv, g_counts = np.unique(tr_groups, return_inverse=True, return_counts=True)
-                if uniq_g.size < 2:
-                    # Never split a single group across L2 training and early stopping.
-                    return
-                target_rows = max(1, int(round(0.15 * float(tr_idx.size))))
-                max_es_rows = max(1, tr_idx.size // 2)
-                g_order = inner_rng.permutation(uniq_g.size)
-                g_has_pos = np.zeros(uniq_g.size, dtype=bool)
-                g_has_neg = np.zeros(uniq_g.size, dtype=bool)
-                any_pos = False
-                any_neg = False
-                if self.task == "binary":
-                    y_tr_bin = y_arr[tr_idx] > 0.5
-                    np.logical_or.at(g_has_pos, g_inv, y_tr_bin)
-                    np.logical_or.at(g_has_neg, g_inv, ~y_tr_bin)
-                    any_pos = bool(np.any(g_has_pos))
-                    any_neg = bool(np.any(g_has_neg))
-
-                def _fit_keeps_classes(
-                    cand_es: set[int],
-                    *,
-                    n_groups: int = int(uniq_g.size),
-                    has_pos: np.ndarray = g_has_pos,
-                    has_neg: np.ndarray = g_has_neg,
-                    need_pos: bool = any_pos,
-                    need_neg: bool = any_neg,
-                ) -> bool:
-                    if len(cand_es) >= n_groups:
-                        return False
-                    if self.task != "binary":
-                        return True
-                    rem_pos = any(has_pos[r] for r in range(n_groups) if r not in cand_es)
-                    rem_neg = any(has_neg[r] for r in range(n_groups) if r not in cand_es)
-                    return (not need_pos or rem_pos) and (not need_neg or rem_neg)
-
-                chosen_set: set[int] = set()
-                es_rows = 0
-                if self.task == "binary":
-                    pos_gs = [int(g) for g in g_order if g_has_pos[g]]
-                    neg_gs = [int(g) for g in g_order if g_has_neg[g]]
-                    for cand_list in (pos_gs, neg_gs):
-                        for gi in cand_list:
-                            if gi in chosen_set:
-                                continue
-                            if (es_rows + int(g_counts[gi])) > max_es_rows:
-                                continue
-                            if _fit_keeps_classes(chosen_set | {gi}):
-                                chosen_set.add(gi)
-                                es_rows += int(g_counts[gi])
-                                break
-                for g in g_order:
-                    gi = int(g)
-                    if gi in chosen_set:
-                        continue
-                    if es_rows >= target_rows and chosen_set:
-                        break
-                    if (es_rows + int(g_counts[gi])) > max_es_rows:
-                        continue
-                    if _fit_keeps_classes(chosen_set | {gi}):
-                        chosen_set.add(gi)
-                        es_rows += int(g_counts[gi])
-                if not chosen_set:
-                    # Pick the smallest valid group preserving classes in fit_idx; fall back to smallest overall.
-                    by_size = [int(g) for g in np.argsort(g_counts, kind="stable")]
-                    valid_single = [g for g in by_size if _fit_keeps_classes({g})]
-                    chosen_set.add(valid_single[0] if valid_single else by_size[0])
-                es_mask_g = np.isin(g_inv, list(chosen_set))
-                es_idx = tr_idx[es_mask_g]
-                fit_idx = tr_idx[~es_mask_g]
-            elif self.task == "binary":
-                pos_tr = tr_idx[y_arr[tr_idx] > 0.5]
-                neg_tr = tr_idx[y_arr[tr_idx] <= 0.5]
-                pos_p = pos_tr[inner_rng.permutation(len(pos_tr))]
-                neg_p = neg_tr[inner_rng.permutation(len(neg_tr))]
-                n_pos_es = max(1, int(0.15 * len(pos_p))) if len(pos_p) >= 2 else 0
-                n_neg_es = max(1, int(0.15 * len(neg_p))) if len(neg_p) >= 2 else 0
-                es_idx = np.concatenate([pos_p[:n_pos_es], neg_p[:n_neg_es]])
-                fit_idx = np.concatenate([pos_p[n_pos_es:], neg_p[n_neg_es:]])
-                if es_idx.size == 0 or fit_idx.size == 0:
-                    perm = tr_idx[inner_rng.permutation(len(tr_idx))]
-                    split_pt = max(1, len(perm) // 5)
-                    es_idx = perm[:split_pt]
-                    fit_idx = perm[split_pt:]
+                if np.issubdtype(tr_groups.dtype, np.integer) and tr_groups.dtype != np.uint64:
+                    g_tr_k64 = np.ascontiguousarray(tr_groups, dtype=np.int64).ravel()
+                else:
+                    _, g_inv_k = np.unique(tr_groups, return_inverse=True)
+                    g_tr_k64 = np.ascontiguousarray(g_inv_k, dtype=np.int64)
+                g_tr_ptr: Any = g_tr_k64.ctypes.data_as(ctypes.POINTER(ctypes.c_int64))
             else:
-                perm = tr_idx[inner_rng.permutation(len(tr_idx))]
-                n_es = max(16, int(0.15 * len(perm)))
-                split_pt = n_es if len(perm) > n_es + 32 else max(1, len(perm) // 5)
-                es_idx = perm[:split_pt]
-                fit_idx = perm[split_pt:]
+                g_tr_ptr = ctypes.c_void_p(0)
+            es_mask_u8 = np.empty(n_tr_k, dtype=np.uint8)
+            n_es_c = ctypes.c_int64(0)
+            _safe_call(
+                _LIB.FLC_BuildL2InnerEarlyStopSplit(
+                    ctypes.c_int64(n_tr_k),
+                    y_tr_k.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+                    g_tr_ptr,
+                    ctypes.c_int(1 if self.task == "binary" else 0),
+                    ctypes.c_double(0.15),
+                    ctypes.c_uint64(int(self.seed + 7919 + k * 97) & 0xFFFFFFFFFFFFFFFF),
+                    es_mask_u8.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+                    ctypes.byref(n_es_c),
+                )
+            )
+            if int(n_es_c.value) <= 0 or int(n_es_c.value) >= n_tr_k:
+                # Never split a single group (or < 2 rows) across L2 training and early stopping.
+                return
+            es_mask_b = es_mask_u8 != 0
+            es_idx = tr_idx[es_mask_b]
+            fit_idx = tr_idx[~es_mask_b]
             dtr = Dataset(
                 m_oof[fit_idx], label=y_arr[fit_idx], init_score=l1_init[fit_idx], params=l2_params, free_raw_data=True
             )

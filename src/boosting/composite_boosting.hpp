@@ -84,18 +84,23 @@ class CompositeBoosting final : public Boosting {
   const std::string& objective_str() const { return objective_str_; }
   const ObjectiveFunction* objective_function() const { return objective_function_.get(); }
 
-  // Shared L2 meta-feature row assembler used by both CompositeBoosting and AutoCompressorModel.
-  // Matches DiverseEnsemble._assemble_l2_matrix exact dot-then-intercept order, NumPy NaN
-  // propagation, and float32 feature quantization. Returns z_l1 (in FP64).
+  // Shared L2 meta-feature row assembler used by CompositeBoosting, AutoCompressorModel,
+  // and FLC_EnsembleBuildL2Matrix. Matches DiverseEnsemble._assemble_l2_matrix exact
+  // dot-then-intercept order, NumPy NaN propagation, and float32 feature quantization.
+  // Returns z_l1 (in FP64). When weights != nullptr, computes z_l1 = dot(fam_raw * sig_scale, weights) + l2_intercept;
+  // when weights == nullptr, uses z_l1_override directly. When top_col_indices != nullptr, gathers
+  // raw_row[top_col_indices[i]]; otherwise reads raw_row[i] directly for i in [0, n_top_cols).
   template <typename OutT, typename RawT>
-  static inline double ComputeL2Row(const double* fam_raw,
-                                    const double* weights,
-                                    int k_families,
-                                    double l2_intercept,
-                                    double sig_scale,
-                                    const RawT* raw_row,
-                                    const std::vector<int32_t>& top_col_indices,
-                                    OutT* out_meta_row) {
+  static inline double ComputeL2RowCore(const double* fam_raw,
+                                        const double* weights,
+                                        int k_families,
+                                        double l2_intercept,
+                                        double sig_scale,
+                                        double z_l1_override,
+                                        const RawT* raw_row,
+                                        const int32_t* top_col_indices,
+                                        int n_top_cols,
+                                        OutT* out_meta_row) {
     double dot = 0.0;
     double f_sum = 0.0;
     double f_min = std::numeric_limits<double>::infinity();
@@ -110,10 +115,12 @@ class CompositeBoosting final : public Boosting {
         if (fs > f_max) f_max = fs;
       }
       f_sum += fs;
-      dot += fs * weights[j];
+      if (weights != nullptr) {
+        dot += fs * weights[j];
+      }
       out_meta_row[5 + j] = static_cast<OutT>(static_cast<float>(fs));
     }
-    const double z_l1 = dot + l2_intercept;
+    const double z_l1 = (weights != nullptr) ? (dot + l2_intercept) : z_l1_override;
     double f_std = std::numeric_limits<double>::quiet_NaN();
     double f_spread = std::numeric_limits<double>::quiet_NaN();
     if (any_nan) {
@@ -137,10 +144,32 @@ class CompositeBoosting final : public Boosting {
     out_meta_row[3] = static_cast<OutT>(static_cast<float>(f_max));
     out_meta_row[4] = static_cast<OutT>(static_cast<float>(f_spread));
     const size_t base = static_cast<size_t>(5 + k_families);
-    for (size_t i = 0; i < top_col_indices.size(); ++i) {
-      out_meta_row[base + i] = static_cast<OutT>(static_cast<float>(raw_row[top_col_indices[i]]));
+    if (top_col_indices != nullptr) {
+      for (int i = 0; i < n_top_cols; ++i) {
+        out_meta_row[base + static_cast<size_t>(i)] =
+            static_cast<OutT>(static_cast<float>(raw_row[top_col_indices[i]]));
+      }
+    } else {
+      for (int i = 0; i < n_top_cols; ++i) {
+        out_meta_row[base + static_cast<size_t>(i)] = static_cast<OutT>(static_cast<float>(raw_row[i]));
+      }
     }
     return z_l1;
+  }
+
+  template <typename OutT, typename RawT>
+  static inline double ComputeL2Row(const double* fam_raw,
+                                    const double* weights,
+                                    int k_families,
+                                    double l2_intercept,
+                                    double sig_scale,
+                                    const RawT* raw_row,
+                                    const std::vector<int32_t>& top_col_indices,
+                                    OutT* out_meta_row) {
+    return ComputeL2RowCore<OutT, RawT>(
+        fam_raw, weights, k_families, l2_intercept, sig_scale, 0.0, raw_row,
+        top_col_indices.empty() ? nullptr : top_col_indices.data(),
+        static_cast<int>(top_col_indices.size()), out_meta_row);
   }
 
   static void EvalGBDTOnRawBatch(const GBDT& sub,
