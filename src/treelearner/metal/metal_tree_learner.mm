@@ -347,46 +347,79 @@ data_size_t ParallelOmpPartitionImplicitRoot(data_size_t cnt, data_size_t* dst_i
 
 }  // namespace
 
+struct ScopedComputeEncoder {
+  id<MTLComputeCommandEncoder> enc = nil;
+  explicit ScopedComputeEncoder(id<MTLComputeCommandEncoder> e) : enc(e) {}
+  ~ScopedComputeEncoder() { end(); }
+  void end() {
+    if (enc != nil) {
+      [enc endEncoding];
+      enc = nil;
+    }
+  }
+  ScopedComputeEncoder(const ScopedComputeEncoder&) = delete;
+  ScopedComputeEncoder& operator=(const ScopedComputeEncoder&) = delete;
+};
+
+struct LazyMetalPSO {
+  const char* fn_name = nullptr;
+  mutable id<MTLComputePipelineState> cached = nil;
+
+  LazyMetalPSO() = default;
+  explicit LazyMetalPSO(const char* name) : fn_name(name) {}
+
+  id<MTLComputePipelineState> get() const {
+    if (cached == nil) {
+      auto& ctx = metal::MetalContext::Instance();
+      cached = (__bridge id<MTLComputePipelineState>)ctx.GetOrCreatePipeline(
+          kMetalTreeLibKey, metal::GetTreeLearnerMetalSource(), fn_name);
+    }
+    return cached;
+  }
+
+  operator id<MTLComputePipelineState>() const { return get(); }
+};
+
 struct MetalTreeLearner::MetalBuffers {
   id<MTLDevice> dev = nil;
   id<MTLCommandQueue> queue = nil;
   id<MTLCommandQueue> slot_queue = nil;
-  id<MTLComputePipelineState> pso_gather_compact_col = nil;
-  id<MTLComputePipelineState> pso_gather_compact_tiled = nil;
+  LazyMetalPSO pso_gather_compact_col{"gather_compact_tiled_from_col"};
+  LazyMetalPSO pso_gather_compact_tiled{"gather_compact_tiled_from_tiled"};
   // i32 fast-path pipelines
-  id<MTLComputePipelineState> pso_hist_col_vec4_i32 = nil;
-  id<MTLComputePipelineState> pso_hist_col_packed16_i32 = nil;
-  id<MTLComputePipelineState> pso_hist_col_idx_i32 = nil;
-  id<MTLComputePipelineState> pso_hist_tiled_8feat_i32 = nil;
-  id<MTLComputePipelineState> pso_hist_tiled_8feat_p16_i32 = nil;
-  id<MTLComputePipelineState> pso_hist_tiled_gather_i32 = nil;
-  id<MTLComputePipelineState> pso_reduce_partials_i32 = nil;
-  id<MTLComputePipelineState> pso_hist_sub_i32 = nil;
-  id<MTLComputePipelineState> pso_split_sg_i32 = nil;
-  id<MTLComputePipelineState> pso_hist_sub_and_split_pair_i32 = nil;
-  id<MTLComputePipelineState> pso_split_cat_i32 = nil;
+  LazyMetalPSO pso_hist_col_vec4_i32{"hist_col_vec4_i32"};
+  LazyMetalPSO pso_hist_col_packed16_i32{"hist_col_vec4_packed16_i32"};
+  LazyMetalPSO pso_hist_col_idx_i32{"hist_col_indexed_i32"};
+  LazyMetalPSO pso_hist_tiled_8feat_i32{"hist_tiled_8feat_i32"};
+  LazyMetalPSO pso_hist_tiled_8feat_p16_i32{"hist_tiled_8feat_packed16_i32"};
+  LazyMetalPSO pso_hist_tiled_gather_i32{"hist_tiled_gather_8feat_i32"};
+  LazyMetalPSO pso_reduce_partials_i32{"reduce_partials_i32"};
+  LazyMetalPSO pso_hist_sub_i32{"hist_subtract_i32"};
+  LazyMetalPSO pso_split_sg_i32{"split_find_numerical_simdgroup_i32"};
+  LazyMetalPSO pso_hist_sub_and_split_pair_i32{"hist_sub_and_split_pair_i32"};
+  LazyMetalPSO pso_split_cat_i32{"split_find_categorical_i32"};
   // i64 fallback pipelines (> 2M rows)
-  id<MTLComputePipelineState> pso_hist_col_vec4_long = nil;
-  id<MTLComputePipelineState> pso_hist_tiled_8feat_long = nil;
-  id<MTLComputePipelineState> pso_reduce_partials_long = nil;
-  id<MTLComputePipelineState> pso_hist_sub_long = nil;
-  id<MTLComputePipelineState> pso_split_sg_long = nil;
+  LazyMetalPSO pso_hist_col_vec4_long{"hist_col_vec4_long"};
+  LazyMetalPSO pso_hist_tiled_8feat_long{"hist_tiled_8feat_long"};
+  LazyMetalPSO pso_reduce_partials_long{"reduce_partials_long"};
+  LazyMetalPSO pso_hist_sub_long{"hist_subtract_long"};
+  LazyMetalPSO pso_split_sg_long{"split_find_numerical_simdgroup_long"};
   // Shared argmax reduction + Complete & Selective Leaf-Wise Device Tree pipelines
-  id<MTLComputePipelineState> pso_reduce_best_leaf = nil;
-  id<MTLComputePipelineState> pso_dev_part_plan = nil;
-  id<MTLComputePipelineState> pso_dev_part_count = nil;
-  id<MTLComputePipelineState> pso_dev_part_scan = nil;
-  id<MTLComputePipelineState> pso_dev_part_scatter = nil;
-  id<MTLComputePipelineState> pso_dev_sync_terminal = nil;
-  id<MTLComputePipelineState> pso_hist_tiled_8feat_lw_i32 = nil;
-  id<MTLComputePipelineState> pso_hist_tiled_8feat_p16_lw_i32 = nil;
-  id<MTLComputePipelineState> pso_hist_tiled_gather_lw_i32 = nil;
-  id<MTLComputePipelineState> pso_dev_lw_pick_plan = nil;
-  id<MTLComputePipelineState> pso_dev_part_count_lw = nil;
-  id<MTLComputePipelineState> pso_dev_lw_scan = nil;
-  id<MTLComputePipelineState> pso_dev_part_scatter_lw = nil;
-  id<MTLComputePipelineState> pso_hist_build_sub_and_split_lw_i32 = nil;
-  id<MTLComputePipelineState> pso_dev_lw_pick_part_advance = nil;
+  LazyMetalPSO pso_reduce_best_leaf{"reduce_best_split_per_leaf"};
+  LazyMetalPSO pso_dev_part_plan{"dev_part_plan_level"};
+  LazyMetalPSO pso_dev_part_count{"dev_part_count_level"};
+  LazyMetalPSO pso_dev_part_scan{"dev_part_scan_and_advance"};
+  LazyMetalPSO pso_dev_part_scatter{"dev_part_scatter_level"};
+  LazyMetalPSO pso_dev_sync_terminal{"dev_sync_terminal_indices"};
+  LazyMetalPSO pso_hist_tiled_8feat_lw_i32{"hist_tiled_8feat_lw_i32"};
+  LazyMetalPSO pso_hist_tiled_8feat_p16_lw_i32{"hist_tiled_8feat_p16_lw_i32"};
+  LazyMetalPSO pso_hist_tiled_gather_lw_i32{"hist_tiled_gather_lw_i32"};
+  LazyMetalPSO pso_dev_lw_pick_plan{"dev_lw_pick_and_plan"};
+  LazyMetalPSO pso_dev_part_count_lw{"dev_part_count_lw"};
+  LazyMetalPSO pso_dev_lw_scan{"dev_lw_scan_and_advance"};
+  LazyMetalPSO pso_dev_part_scatter_lw{"dev_part_scatter_lw"};
+  LazyMetalPSO pso_hist_build_sub_and_split_lw_i32{"hist_build_sub_and_split_lw_i32"};
+  LazyMetalPSO pso_dev_lw_pick_part_advance{"dev_lw_pick_part_and_advance"};
 
   id<MTLBuffer> tiled_bins = nil;
   id<MTLBuffer> col_bins = nil;
@@ -449,44 +482,6 @@ struct MetalTreeLearner::MetalBuffers {
     dev = (__bridge id<MTLDevice>)ctx.device();
     queue = (__bridge id<MTLCommandQueue>)ctx.command_queue();
     slot_queue = queue;
-    const char* src = metal::GetTreeLearnerMetalSource();
-    auto get_pso = [&](const char* name) {
-      return (__bridge id<MTLComputePipelineState>)ctx.GetOrCreatePipeline(
-          kMetalTreeLibKey, src, name);
-    };
-    pso_gather_compact_col = get_pso("gather_compact_tiled_from_col");
-    pso_gather_compact_tiled = get_pso("gather_compact_tiled_from_tiled");
-    pso_hist_col_vec4_i32 = get_pso("hist_col_vec4_i32");
-    pso_hist_col_packed16_i32 = get_pso("hist_col_vec4_packed16_i32");
-    pso_hist_col_idx_i32 = get_pso("hist_col_indexed_i32");
-    pso_hist_tiled_8feat_i32 = get_pso("hist_tiled_8feat_i32");
-    pso_hist_tiled_8feat_p16_i32 = get_pso("hist_tiled_8feat_packed16_i32");
-    pso_hist_tiled_gather_i32 = get_pso("hist_tiled_gather_8feat_i32");
-    pso_reduce_partials_i32 = get_pso("reduce_partials_i32");
-    pso_hist_sub_i32 = get_pso("hist_subtract_i32");
-    pso_split_sg_i32 = get_pso("split_find_numerical_simdgroup_i32");
-    pso_hist_sub_and_split_pair_i32 = get_pso("hist_sub_and_split_pair_i32");
-    pso_split_cat_i32 = get_pso("split_find_categorical_i32");
-    pso_hist_col_vec4_long = get_pso("hist_col_vec4_long");
-    pso_hist_tiled_8feat_long = get_pso("hist_tiled_8feat_long");
-    pso_reduce_partials_long = get_pso("reduce_partials_long");
-    pso_hist_sub_long = get_pso("hist_subtract_long");
-    pso_split_sg_long = get_pso("split_find_numerical_simdgroup_long");
-    pso_reduce_best_leaf = get_pso("reduce_best_split_per_leaf");
-    pso_dev_part_plan = get_pso("dev_part_plan_level");
-    pso_dev_part_count = get_pso("dev_part_count_level");
-    pso_dev_part_scan = get_pso("dev_part_scan_and_advance");
-    pso_dev_part_scatter = get_pso("dev_part_scatter_level");
-    pso_dev_sync_terminal = get_pso("dev_sync_terminal_indices");
-    pso_hist_tiled_8feat_lw_i32 = get_pso("hist_tiled_8feat_lw_i32");
-    pso_hist_tiled_8feat_p16_lw_i32 = get_pso("hist_tiled_8feat_p16_lw_i32");
-    pso_hist_tiled_gather_lw_i32 = get_pso("hist_tiled_gather_lw_i32");
-    pso_dev_lw_pick_plan = get_pso("dev_lw_pick_and_plan");
-    pso_dev_part_count_lw = get_pso("dev_part_count_lw");
-    pso_dev_lw_scan = get_pso("dev_lw_scan_and_advance");
-    pso_dev_part_scatter_lw = get_pso("dev_part_scatter_lw");
-    pso_hist_build_sub_and_split_lw_i32 = get_pso("hist_build_sub_and_split_lw_i32");
-    pso_dev_lw_pick_part_advance = get_pso("dev_lw_pick_part_and_advance");
   }
 };
 
@@ -496,6 +491,50 @@ MetalTreeLearner::MetalTreeLearner(const Config* config)
       adv_(new metal::MetalAdvancedModes()) {
   const char* env = std::getenv("FALCATA_METAL_PROFILE");
   prof_.enabled = (env != nullptr && env[0] != '\0' && env[0] != '0');
+}
+
+bool MetalTreeLearner::ValidateAllPipelines() {
+  if (!metal::MetalContext::Instance().IsAvailable()) {
+    return false;
+  }
+  MetalBuffers bufs;
+  try {
+    return bufs.pso_gather_compact_col.get() != nil &&
+           bufs.pso_gather_compact_tiled.get() != nil &&
+           bufs.pso_hist_col_vec4_i32.get() != nil &&
+           bufs.pso_hist_col_packed16_i32.get() != nil &&
+           bufs.pso_hist_col_idx_i32.get() != nil &&
+           bufs.pso_hist_tiled_8feat_i32.get() != nil &&
+           bufs.pso_hist_tiled_8feat_p16_i32.get() != nil &&
+           bufs.pso_hist_tiled_gather_i32.get() != nil &&
+           bufs.pso_reduce_partials_i32.get() != nil &&
+           bufs.pso_hist_sub_i32.get() != nil &&
+           bufs.pso_split_sg_i32.get() != nil &&
+           bufs.pso_hist_sub_and_split_pair_i32.get() != nil &&
+           bufs.pso_split_cat_i32.get() != nil &&
+           bufs.pso_hist_col_vec4_long.get() != nil &&
+           bufs.pso_hist_tiled_8feat_long.get() != nil &&
+           bufs.pso_reduce_partials_long.get() != nil &&
+           bufs.pso_hist_sub_long.get() != nil &&
+           bufs.pso_split_sg_long.get() != nil &&
+           bufs.pso_reduce_best_leaf.get() != nil &&
+           bufs.pso_dev_part_plan.get() != nil &&
+           bufs.pso_dev_part_count.get() != nil &&
+           bufs.pso_dev_part_scan.get() != nil &&
+           bufs.pso_dev_part_scatter.get() != nil &&
+           bufs.pso_dev_sync_terminal.get() != nil &&
+           bufs.pso_hist_tiled_8feat_lw_i32.get() != nil &&
+           bufs.pso_hist_tiled_8feat_p16_lw_i32.get() != nil &&
+           bufs.pso_hist_tiled_gather_lw_i32.get() != nil &&
+           bufs.pso_dev_lw_pick_plan.get() != nil &&
+           bufs.pso_dev_part_count_lw.get() != nil &&
+           bufs.pso_dev_lw_scan.get() != nil &&
+           bufs.pso_dev_part_scatter_lw.get() != nil &&
+           bufs.pso_hist_build_sub_and_split_lw_i32.get() != nil &&
+           bufs.pso_dev_lw_pick_part_advance.get() != nil;
+  } catch (const std::exception&) {
+    return false;
+  }
 }
 
 MetalTreeLearner::~MetalTreeLearner() {
@@ -1919,6 +1958,7 @@ void MetalTreeLearner::RunGpuHistAndSplit(
   @autoreleasepool {
     id<MTLCommandBuffer> cb = [metal_->queue commandBuffer];
     id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+    ScopedComputeEncoder enc_guard(enc);
 
     // 0. Optional per-tree compact striped-tile gather (reads ONLY active col_bins!)
     if (gather_compact_first && compact_active_) {
@@ -2339,7 +2379,7 @@ void MetalTreeLearner::RunGpuHistAndSplit(
       }
     }
 
-    [enc endEncoding];
+    enc_guard.end();
     [cb commit];
     [cb waitUntilCompleted];
     if (cb.status == MTLCommandBufferStatusError) {
@@ -2480,6 +2520,7 @@ void* MetalTreeLearner::EncodeCompleteDeviceTreeCB(
   @autoreleasepool {
     id<MTLCommandBuffer> cb = [metal_->slot_queue commandBuffer];
     id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+    ScopedComputeEncoder enc_guard(enc);
 
     // 0. Per-tree compact striped-tile gather (if active)
     if (compact_active_) {
@@ -2783,7 +2824,7 @@ void* MetalTreeLearner::EncodeCompleteDeviceTreeCB(
     [enc dispatchThreadgroups:MTLSizeMake(static_cast<NSUInteger>(config_->num_leaves), 1, 1)
         threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 
-    [enc endEncoding];
+    enc_guard.end();
     [cb commit];
     return (__bridge_retained void*)cb;
   }
@@ -2924,6 +2965,7 @@ void* MetalTreeLearner::EncodeSelectiveDeviceTreeCB(
   @autoreleasepool {
     id<MTLCommandBuffer> cb = [metal_->slot_queue commandBuffer];
     id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+    ScopedComputeEncoder enc_guard(enc);
 
     // 0. Per-tree compact striped-tile gather (only when a tiled-bin kernel will read it)
     if (need_compact_gather) {
@@ -3273,7 +3315,7 @@ void* MetalTreeLearner::EncodeSelectiveDeviceTreeCB(
     [enc dispatchThreadgroups:MTLSizeMake(static_cast<NSUInteger>(config_->num_leaves), 1, 1)
         threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 
-    [enc endEncoding];
+    enc_guard.end();
     [cb commit];
     return (__bridge_retained void*)cb;
   }

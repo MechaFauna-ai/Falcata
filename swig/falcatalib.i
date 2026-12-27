@@ -44,6 +44,7 @@
 %ignore FLC_BoosterPredictEnsembleAggCUDA;
 %ignore FLC_BoosterPredictEnsembleAggCUDAEx;
 %ignore FLC_BoosterPredictEnsembleAggMetal;
+%ignore FLC_BoostersPredictForMat;
 %ignore FLC_BoostersPredictForMatMetal;
 %ignore FLC_ResolveDeviceType;
 %ignore FLC_EnsembleResolveSpecDevice;

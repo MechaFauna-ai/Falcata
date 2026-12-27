@@ -21,6 +21,7 @@
 #include <utility>
 #include <vector>
 
+#include "../objective/rank_objective.hpp"
 #include "gbdt.h"
 
 namespace Falcata {
@@ -1652,6 +1653,12 @@ std::unique_ptr<GBDT> GBDT::BuildMergedEnsemble(
            name == "quantile" || name == "mape";
   };
   const bool ref_is_id_reg = is_identity_reg_obj(ref->objective_function_);
+  // Ranking objectives serialize parameters that only training reads (yetirank seed, query_softmax beta, ...).
+  auto is_identity_rank_obj = [](const ObjectiveFunction* obj) {
+    return obj != nullptr && obj->DescribeOutputTransform().kind == ObjectiveFunction::OutputTransformKind::kNone &&
+           dynamic_cast<const RankingObjective*>(obj) != nullptr;
+  };
+  const bool ref_is_id_rank = is_identity_rank_obj(ref->objective_function_);
   std::vector<size_t> member_tree_counts(static_cast<size_t>(K), 0);
   for (int k = 0; k < K; ++k) {
     CHECK_NOTNULL(members[k]);
@@ -1693,7 +1700,9 @@ std::unique_ptr<GBDT> GBDT::BuildMergedEnsemble(
     if (!strided_members) {
       const std::string obj_str =
           (members[k]->objective_function_ != nullptr) ? members[k]->objective_function_->ToString() : std::string();
-      if (obj_str != ref_obj_str && !both_id_reg) {
+      const bool same_id_rank =
+          ref_is_id_rank && obj_name == ref_obj_name && is_identity_rank_obj(members[k]->objective_function_);
+      if (obj_str != ref_obj_str && !both_id_reg && !same_id_rank) {
         Log::Fatal("BuildMergedEnsemble (margin_mean): member %d has objective '%s', expected '%s'.",
                    k, obj_str.c_str(), ref_obj_str.c_str());
       }

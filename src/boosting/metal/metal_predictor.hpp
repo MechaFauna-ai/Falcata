@@ -26,6 +26,7 @@ class MetalPredictor {
   ~MetalPredictor();
 
   static bool IsAvailable();
+  static bool ValidateAllPipelines();
 
   void Predict(const void* data, int data_type, int32_t nrow, int32_t ncol,
                int is_row_major, int predict_type, int start_iteration, int num_iteration,

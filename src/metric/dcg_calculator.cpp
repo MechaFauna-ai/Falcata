@@ -49,13 +49,12 @@ void DCGCalculator::DefaultLabelGain(std::vector<double>* label_gain) {
 void DCGCalculator::Init(const std::vector<double>& input_label_gain) {
   static std::mutex dcg_init_mutex;
   std::lock_guard<std::mutex> lock(dcg_init_mutex);
-  if (label_gain_ == input_label_gain &&
-      discount_.size() == static_cast<size_t>(kMaxPosition)) {
-    return;
+  if (label_gain_ != input_label_gain) {
+    label_gain_ = input_label_gain;
   }
-  label_gain_.resize(input_label_gain.size());
-  for (size_t i = 0; i < input_label_gain.size(); ++i) {
-    label_gain_[i] = static_cast<double>(input_label_gain[i]);
+  // The discounts never change: other trainings may be reading them.
+  if (discount_.size() == static_cast<size_t>(kMaxPosition)) {
+    return;
   }
   discount_.resize(kMaxPosition);
   for (data_size_t i = 0; i < kMaxPosition; ++i) {
@@ -63,14 +62,16 @@ void DCGCalculator::Init(const std::vector<double>& input_label_gain) {
   }
 }
 
-double DCGCalculator::CalMaxDCGAtK(data_size_t k, const label_t* label, data_size_t num_data) {
+double DCGCalculator::CalMaxDCGAtK(data_size_t k, const label_t* label, data_size_t num_data,
+                                   const std::vector<double>* label_gain) {
+  const std::vector<double>& gains = (label_gain != nullptr) ? *label_gain : label_gain_;
   double ret = 0.0f;
   // counts for all labels
-  std::vector<data_size_t> label_cnt(label_gain_.size(), 0);
+  std::vector<data_size_t> label_cnt(gains.size(), 0);
   for (data_size_t i = 0; i < num_data; ++i) {
     ++label_cnt[static_cast<int>(label[i])];
   }
-  int top_label = static_cast<int>(label_gain_.size()) - 1;
+  int top_label = static_cast<int>(gains.size()) - 1;
 
   if (k > num_data) {
     k = num_data;
@@ -83,7 +84,7 @@ double DCGCalculator::CalMaxDCGAtK(data_size_t k, const label_t* label, data_siz
     if (top_label < 0) {
       break;
     }
-    ret += discount_[j] * label_gain_[top_label];
+    ret += discount_[j] * gains[top_label];
     label_cnt[top_label] -= 1;
   }
   return ret;
@@ -92,15 +93,17 @@ double DCGCalculator::CalMaxDCGAtK(data_size_t k, const label_t* label, data_siz
 void DCGCalculator::CalMaxDCG(const std::vector<data_size_t>& ks,
                               const label_t* label,
                               data_size_t num_data,
-                              std::vector<double>* out) {
-  std::vector<data_size_t> label_cnt(label_gain_.size(), 0);
+                              std::vector<double>* out,
+                              const std::vector<double>* label_gain) {
+  const std::vector<double>& gains = (label_gain != nullptr) ? *label_gain : label_gain_;
+  std::vector<data_size_t> label_cnt(gains.size(), 0);
   // counts for all labels
   for (data_size_t i = 0; i < num_data; ++i) {
     ++label_cnt[static_cast<int>(label[i])];
   }
   double cur_result = 0.0f;
   data_size_t cur_left = 0;
-  int top_label = static_cast<int>(label_gain_.size()) - 1;
+  int top_label = static_cast<int>(gains.size()) - 1;
   // calculate k Max DCG by one pass
   for (size_t i = 0; i < ks.size(); ++i) {
     data_size_t cur_k = ks[i];
@@ -114,7 +117,7 @@ void DCGCalculator::CalMaxDCG(const std::vector<data_size_t>& ks,
       if (top_label < 0) {
         break;
       }
-      cur_result += discount_[j] * label_gain_[top_label];
+      cur_result += discount_[j] * gains[top_label];
       label_cnt[top_label] -= 1;
     }
     (*out)[i] = cur_result;
@@ -175,7 +178,9 @@ void DCGCalculator::CalDCG(const std::vector<data_size_t>& ks, const label_t* la
 
 void DCGCalculator::CalDCG(const std::vector<data_size_t>& ks, const label_t* label,
                            const double* score, data_size_t num_data, double* out,
-                           std::vector<ScoreIndex>* workspace) {
+                           std::vector<ScoreIndex>* workspace,
+                           const std::vector<double>* label_gains) {
+  const std::vector<double>& gains = (label_gains != nullptr) ? *label_gains : label_gain_;
   if (ks.empty()) {
     return;
   }
@@ -193,7 +198,7 @@ void DCGCalculator::CalDCG(const std::vector<data_size_t>& ks, const label_t* la
     return;
   }
 
-  const double* const label_gain = label_gain_.data();
+  const double* const label_gain = gains.data();
   const double* const discount = discount_.data();
 
   if (top_k == 1) {
@@ -209,7 +214,7 @@ void DCGCalculator::CalDCG(const std::vector<data_size_t>& ks, const label_t* la
       }
     }
     if (any_nan) {
-      CalDCGStableFallback(ks, label, score, num_data, label_gain_, discount_, out);
+      CalDCGStableFallback(ks, label, score, num_data, gains, discount_, out);
       return;
     }
     AccumulateMultiDCG(ks, num_data, label, label_gain, discount,
@@ -231,7 +236,7 @@ void DCGCalculator::CalDCG(const std::vector<data_size_t>& ks, const label_t* la
       small_idx[i] = i;
     }
     if (any_nan) {
-      CalDCGStableFallback(ks, label, score, num_data, label_gain_, discount_, out);
+      CalDCGStableFallback(ks, label, score, num_data, gains, discount_, out);
       return;
     }
     if (unsorted) {
@@ -267,7 +272,7 @@ void DCGCalculator::CalDCG(const std::vector<data_size_t>& ks, const label_t* la
       heap[i] = {s, i};
     }
     if (any_nan) {
-      CalDCGStableFallback(ks, label, score, num_data, label_gain_, discount_, out);
+      CalDCGStableFallback(ks, label, score, num_data, gains, discount_, out);
       return;
     }
     std::make_heap(heap, heap + top_k, cmp);
@@ -279,7 +284,7 @@ void DCGCalculator::CalDCG(const std::vector<data_size_t>& ks, const label_t* la
       // Using !(s <= root_score) catches both s > root_score and NaN in a single comparison.
       if (!(s <= root_score)) {
         if (std::isnan(s)) {
-          CalDCGStableFallback(ks, label, score, num_data, label_gain_, discount_, out);
+          CalDCGStableFallback(ks, label, score, num_data, gains, discount_, out);
           return;
         }
         const ScoreIndex item{s, i};
@@ -325,7 +330,7 @@ void DCGCalculator::CalDCG(const std::vector<data_size_t>& ks, const label_t* la
   }
 
   if (any_nan) {
-    CalDCGStableFallback(ks, label, score, num_data, label_gain_, discount_, out);
+    CalDCGStableFallback(ks, label, score, num_data, gains, discount_, out);
     return;
   }
 
@@ -354,14 +359,16 @@ void DCGCalculator::CheckMetadata(const Metadata& metadata, data_size_t num_quer
 }
 
 
-void DCGCalculator::CheckLabel(const label_t* label, data_size_t num_data) {
+void DCGCalculator::CheckLabel(const label_t* label, data_size_t num_data,
+                               const std::vector<double>* label_gain) {
+  const std::vector<double>& gains = (label_gain != nullptr) ? *label_gain : label_gain_;
   for (data_size_t i = 0; i < num_data; ++i) {
     // range first: casting a label beyond int (or NaN) to int is undefined behaviour
     if (!(label[i] >= 0)) {
       Log::Fatal("Label should be non-negative (met %f) for ranking task", label[i]);
     }
-    if (label[i] >= static_cast<label_t>(label_gain_.size())) {
-      Log::Fatal("Label %f is not less than the number of label mappings (%zu)", label[i], label_gain_.size());
+    if (label[i] >= static_cast<label_t>(gains.size())) {
+      Log::Fatal("Label %f is not less than the number of label mappings (%zu)", label[i], gains.size());
     }
 
     label_t delta = std::fabs(label[i] - static_cast<int>(label[i]));
@@ -370,10 +377,29 @@ void DCGCalculator::CheckLabel(const label_t* label, data_size_t num_data) {
                  "for the gain of label, please set the label_gain parameter", label[i]);
     }
 
-    if (static_cast<size_t>(label[i]) >= label_gain_.size()) {
-      Log::Fatal("Label %zu is not less than the number of label mappings (%zu)", static_cast<size_t>(label[i]), label_gain_.size());
+    if (static_cast<size_t>(label[i]) >= gains.size()) {
+      Log::Fatal("Label %zu is not less than the number of label mappings (%zu)", static_cast<size_t>(label[i]), gains.size());
     }
   }
+}
+
+// The signatures without label_gain, kept for code compiled against earlier headers.
+double DCGCalculator::CalMaxDCGAtK(data_size_t k, const label_t* label, data_size_t num_data) {
+  return CalMaxDCGAtK(k, label, num_data, nullptr);
+}
+
+void DCGCalculator::CalMaxDCG(const std::vector<data_size_t>& ks, const label_t* label, data_size_t num_data,
+                              std::vector<double>* out) {
+  CalMaxDCG(ks, label, num_data, out, nullptr);
+}
+
+void DCGCalculator::CalDCG(const std::vector<data_size_t>& ks, const label_t* label, const double* score,
+                           data_size_t num_data, double* out, std::vector<ScoreIndex>* workspace) {
+  CalDCG(ks, label, score, num_data, out, workspace, nullptr);
+}
+
+void DCGCalculator::CheckLabel(const label_t* label, data_size_t num_data) {
+  CheckLabel(label, num_data, nullptr);
 }
 
 }  // namespace Falcata

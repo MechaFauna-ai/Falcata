@@ -172,7 +172,8 @@ checkpoint_preds = flc.predict_many(
 - **Supported modes**: Raw scores (`raw_score=True`) and transformed predictions (`raw_score=False`). `pred_leaf`, `pred_contrib`, and `pred_interactions` are not supported in `predict_many`.
 - **Summation order**: `deterministic` defaults to `False` (shared batched launches); `deterministic=True` evaluates jobs sequentially in strict tree order.
 - **Shared kwargs**: Extra prediction options such as `predict_disable_shape_check` and `gpu_device_id` apply to all jobs.
-- **Requirement**: Requires a CUDA build and an NVIDIA GPU (raises an error otherwise).
+- **Device**: `device=None` picks CUDA when it is usable, else Metal, else the CPU. `device="cuda"` / `"metal"` / `"cpu"` force one, and raise an error where it cannot run.
+- **On the CPU** (`FLC_BoostersPredictForMat`, NumPy inputs only): each job gives exactly its `booster.predict(..., device="cpu")` result. Small jobs run side by side, one per thread; a job larger than one thread's share of the call uses every thread.
 
 ---
 

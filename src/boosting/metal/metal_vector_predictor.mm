@@ -12,6 +12,7 @@
 #include <Falcata/utils/openmp_wrapper.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -1036,18 +1037,61 @@ class MetalVecPredRuntime {
   id<MTLCommandQueue> queue() const { return queue_; }
   size_t page_size() const { return page_size_; }
 
-  id<MTLComputePipelineState> pso_n8_fast() const { return pso_n8_fast_; }
-  id<MTLComputePipelineState> pso_n16_f32_fast() const { return pso_n16_f32_fast_; }
-  id<MTLComputePipelineState> pso_n16_f64_fast() const { return pso_n16_f64_fast_; }
-  id<MTLComputePipelineState> pso_n8_det() const { return pso_n8_det_; }
-  id<MTLComputePipelineState> pso_n16_f32_det() const { return pso_n16_f32_det_; }
-  id<MTLComputePipelineState> pso_n16_f64_det() const { return pso_n16_f64_det_; }
-  id<MTLComputePipelineState> pso_leaf_n8() const { return pso_leaf_n8_; }
-  id<MTLComputePipelineState> pso_leaf_n16_f32() const { return pso_leaf_n16_f32_; }
-  id<MTLComputePipelineState> pso_leaf_n16_f64() const { return pso_leaf_n16_f64_; }
+  id<MTLComputePipelineState> pso_n8_fast() const { return GetPSO(kN8Fast, "vec_infer_n8_fast"); }
+  id<MTLComputePipelineState> pso_n16_f32_fast() const { return GetPSO(kN16F32Fast, "vec_infer_n16_f32_fast"); }
+  id<MTLComputePipelineState> pso_n16_f64_fast() const { return GetPSO(kN16F64Fast, "vec_infer_n16_f64_fast"); }
+  id<MTLComputePipelineState> pso_n8_det() const { return GetPSO(kN8Det, "vec_infer_n8_det"); }
+  id<MTLComputePipelineState> pso_n16_f32_det() const { return GetPSO(kN16F32Det, "vec_infer_n16_f32_det"); }
+  id<MTLComputePipelineState> pso_n16_f64_det() const { return GetPSO(kN16F64Det, "vec_infer_n16_f64_det"); }
+  id<MTLComputePipelineState> pso_leaf_n8() const { return GetPSO(kLeafN8, "vec_infer_leaf_n8"); }
+  id<MTLComputePipelineState> pso_leaf_n16_f32() const { return GetPSO(kLeafN16F32, "vec_infer_leaf_n16_f32"); }
+  id<MTLComputePipelineState> pso_leaf_n16_f64() const { return GetPSO(kLeafN16F64, "vec_infer_leaf_n16_f64"); }
+
+  bool ValidateAllPipelines() const {
+    return pso_n8_fast() != nil && pso_n16_f32_fast() != nil && pso_n16_f64_fast() != nil &&
+           pso_n8_det() != nil && pso_n16_f32_det() != nil && pso_n16_f64_det() != nil &&
+           pso_leaf_n8() != nil && pso_leaf_n16_f32() != nil && pso_leaf_n16_f64() != nil;
+  }
 
  private:
+  enum PSOSlot : int {
+    kN8Fast = 0,
+    kN16F32Fast,
+    kN16F64Fast,
+    kN8Det,
+    kN16F32Det,
+    kN16F64Det,
+    kLeafN8,
+    kLeafN16F32,
+    kLeafN16F64,
+    kNumPSOSlots,
+  };
+
+  id<MTLComputePipelineState> GetPSO(int slot, const char* name) const {
+    void* const kFailed = reinterpret_cast<void*>(static_cast<uintptr_t>(1));
+    void* cached = pso_cache_[slot].load(std::memory_order_acquire);
+    if (cached == kFailed) {
+      return nil;
+    }
+    if (cached != nullptr) {
+      return (__bridge id<MTLComputePipelineState>)cached;
+    }
+    try {
+      auto& ctx = metal::MetalContext::Instance();
+      void* ptr = ctx.GetOrCreatePipeline(kMetalVecPredLibKey, kMetalVecPredictShaders, name);
+      pso_cache_[slot].store(ptr, std::memory_order_release);
+      return (__bridge id<MTLComputePipelineState>)ptr;
+    } catch (const std::exception& ex) {
+      Log::Warning("MetalVectorPredictor: pipeline '%s' failed: %s", name, ex.what());
+      pso_cache_[slot].store(kFailed, std::memory_order_release);
+      return nil;
+    }
+  }
+
   MetalVecPredRuntime() {
+    for (auto& slot : pso_cache_) {
+      slot.store(nullptr, std::memory_order_relaxed);
+    }
     const long ps = sysconf(_SC_PAGESIZE);
     page_size_ = (ps > 0) ? static_cast<size_t>(ps) : 16384u;
     @autoreleasepool {
@@ -1057,22 +1101,7 @@ class MetalVecPredRuntime {
       }
       device_ = (__bridge id<MTLDevice>)ctx.device();
       queue_ = (__bridge id<MTLCommandQueue>)ctx.command_queue();
-      auto get_pso = [&](const char* name) {
-        return (__bridge id<MTLComputePipelineState>)ctx.GetOrCreatePipeline(
-            kMetalVecPredLibKey, kMetalVecPredictShaders, name);
-      };
-      pso_n8_fast_ = get_pso("vec_infer_n8_fast");
-      pso_n16_f32_fast_ = get_pso("vec_infer_n16_f32_fast");
-      pso_n16_f64_fast_ = get_pso("vec_infer_n16_f64_fast");
-      pso_n8_det_ = get_pso("vec_infer_n8_det");
-      pso_n16_f32_det_ = get_pso("vec_infer_n16_f32_det");
-      pso_n16_f64_det_ = get_pso("vec_infer_n16_f64_det");
-      pso_leaf_n8_ = get_pso("vec_infer_leaf_n8");
-      pso_leaf_n16_f32_ = get_pso("vec_infer_leaf_n16_f32");
-      pso_leaf_n16_f64_ = get_pso("vec_infer_leaf_n16_f64");
-      available_ = (pso_n8_fast_ != nil && pso_n16_f32_fast_ != nil && pso_n16_f64_fast_ != nil &&
-                    pso_n8_det_ != nil && pso_n16_f32_det_ != nil && pso_n16_f64_det_ != nil &&
-                    pso_leaf_n8_ != nil && pso_leaf_n16_f32_ != nil && pso_leaf_n16_f64_ != nil);
+      available_ = (device_ != nil && queue_ != nil);
     }
   }
 
@@ -1080,16 +1109,7 @@ class MetalVecPredRuntime {
   size_t page_size_ = 16384u;
   id<MTLDevice> device_ = nil;
   id<MTLCommandQueue> queue_ = nil;
-
-  id<MTLComputePipelineState> pso_n8_fast_ = nil;
-  id<MTLComputePipelineState> pso_n16_f32_fast_ = nil;
-  id<MTLComputePipelineState> pso_n16_f64_fast_ = nil;
-  id<MTLComputePipelineState> pso_n8_det_ = nil;
-  id<MTLComputePipelineState> pso_n16_f32_det_ = nil;
-  id<MTLComputePipelineState> pso_n16_f64_det_ = nil;
-  id<MTLComputePipelineState> pso_leaf_n8_ = nil;
-  id<MTLComputePipelineState> pso_leaf_n16_f32_ = nil;
-  id<MTLComputePipelineState> pso_leaf_n16_f64_ = nil;
+  mutable std::atomic<void*> pso_cache_[kNumPSOSlots];
 };
 
 void ConvertOnHost(const GBDT* gbdt, const Boosting::PredictRange& range, double* out,
@@ -1766,9 +1786,18 @@ struct MetalVectorPredictor::Impl {
         params.param_hi = param_dd.x;
         params.param_lo = param_dd.y;
 
-        id<MTLCommandBuffer> cb = [queue commandBuffer];
+        id<MTLComputePipelineState> pso = nil;
+        if (is_leaf) {
+          pso = use_n8 ? rt.pso_leaf_n8() : (is_f64 ? rt.pso_leaf_n16_f64() : rt.pso_leaf_n16_f32());
+        } else if (deterministic) {
+          pso = use_n8 ? rt.pso_n8_det() : (is_f64 ? rt.pso_n16_f64_det() : rt.pso_n16_f32_det());
+        } else {
+          pso = use_n8 ? rt.pso_n8_fast() : (is_f64 ? rt.pso_n16_f64_fast() : rt.pso_n16_f32_fast());
+        }
+
+        id<MTLCommandBuffer> cb = (pso != nil) ? [queue commandBuffer] : nil;
         id<MTLComputeCommandEncoder> enc = (cb != nil) ? [cb computeCommandEncoder] : nil;
-        if (cb == nil || enc == nil) {
+        if (pso == nil || cb == nil || enc == nil) {
           PredictOnCPU(gbdt_,
                        static_cast<const uint8_t*>(data) + static_cast<size_t>(r0) * row_in_bytes,
                        data_type, nr, ncol,
@@ -1776,10 +1805,22 @@ struct MetalVectorPredictor::Impl {
                        out_result + static_cast<size_t>(r0) * num_out);
           continue;
         }
+        struct ScopedComputeEncoder {
+          id<MTLComputeCommandEncoder> e;
+          ~ScopedComputeEncoder() {
+            if (e != nil) {
+              [e endEncoding];
+            }
+          }
+          void end() {
+            if (e != nil) {
+              [e endEncoding];
+              e = nil;
+            }
+          }
+        } enc_guard{enc};
 
         if (is_leaf) {
-          id<MTLComputePipelineState> pso =
-              use_n8 ? rt.pso_leaf_n8() : (is_f64 ? rt.pso_leaf_n16_f64() : rt.pso_leaf_n16_f32());
           [enc setComputePipelineState:pso];
           [enc setBuffer:buf_in offset:in_offset atIndex:0];
           if (use_n8) {
@@ -1804,12 +1845,6 @@ struct MetalVectorPredictor::Impl {
           [enc dispatchThreadgroups:MTLSizeMake(gx, gy, 1)
               threadsPerThreadgroup:MTLSizeMake(tx, ty, 1)];
         } else {
-          id<MTLComputePipelineState> pso = nil;
-          if (deterministic) {
-            pso = use_n8 ? rt.pso_n8_det() : (is_f64 ? rt.pso_n16_f64_det() : rt.pso_n16_f32_det());
-          } else {
-            pso = use_n8 ? rt.pso_n8_fast() : (is_f64 ? rt.pso_n16_f64_fast() : rt.pso_n16_f32_fast());
-          }
           [enc setComputePipelineState:pso];
           [enc setBuffer:buf_in offset:in_offset atIndex:0];
           if (use_n8) {
@@ -1832,7 +1867,7 @@ struct MetalVectorPredictor::Impl {
               threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
         }
 
-        [enc endEncoding];
+        enc_guard.end();
         [cb commit];
 
         if (!tail_computed && tail_rows > 0) {
@@ -1902,7 +1937,11 @@ MetalVectorPredictor::MetalVectorPredictor(const GBDT* gbdt)
 MetalVectorPredictor::~MetalVectorPredictor() = default;
 
 bool MetalVectorPredictor::IsAvailable() {
-  return MetalVecPredRuntime::Instance().available();
+  return metal::HasMetalDevice();
+}
+
+bool MetalVectorPredictor::ValidateAllPipelines() {
+  return MetalVecPredRuntime::Instance().ValidateAllPipelines();
 }
 
 bool MetalVectorPredictor::CanPredict(int predict_type, int num_iteration) const {

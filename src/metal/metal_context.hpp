@@ -25,9 +25,15 @@ std::string MetalDeviceName();
 
 #ifdef USE_METAL
 
+enum class MetalMathMode {
+  kSafe = 0,
+  kFast = 1,
+};
+
 /*!
  * \brief Thread-safe singleton managing the shared MTLDevice, MTLCommandQueue,
- * runtime-compiled MTLLibrary cache, and MTLComputePipelineState cache.
+ * runtime-compiled MTLLibrary cache, opt-in MTLBinaryArchive disk cache,
+ * and MTLComputePipelineState cache.
  */
 class MetalContext {
  public:
@@ -37,18 +43,26 @@ class MetalContext {
   const std::string& DeviceName() const;
   size_t RecommendedMaxWorkingSetSize() const;
   size_t MaxBufferLength() const;
+  size_t CurrentAllocatedSize() const;
+  bool BinaryArchiveEnabled() const;
 
   // Opaque Objective-C handles (bridged to id<MTLDevice> / id<MTLCommandQueue> in .mm files).
   void* device() const;
   void* command_queue() const;
 
   // Compiles (or retrieves cached) MTLLibrary from MSL source string.
-  void* GetOrCompileLibrary(const std::string& key, const char* msl_source);
+  void* GetOrCompileLibrary(const std::string& key,
+                            const char* msl_source,
+                            MetalMathMode math_mode = MetalMathMode::kSafe);
 
   // Creates (or retrieves cached) MTLComputePipelineState for fn_name in library key.
   void* GetOrCreatePipeline(const std::string& lib_key,
                             const char* msl_source,
-                            const char* fn_name);
+                            const char* fn_name,
+                            MetalMathMode math_mode = MetalMathMode::kSafe);
+
+  // Flushes any dirty opt-in binary archives to disk (also called on shutdown).
+  void FlushBinaryArchives();
 
   MetalContext(const MetalContext&) = delete;
   MetalContext& operator=(const MetalContext&) = delete;

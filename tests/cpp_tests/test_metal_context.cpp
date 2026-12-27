@@ -12,7 +12,10 @@
 #include <vector>
 
 #ifdef USE_METAL
+#include "../../src/boosting/metal/metal_predictor.hpp"
+#include "../../src/boosting/metal/metal_vector_predictor.hpp"
 #include "../../src/metal/metal_context.hpp"
+#include "../../src/treelearner/metal/metal_tree_learner.hpp"
 #endif
 
 namespace {
@@ -391,5 +394,53 @@ TEST(MetalContext, TrainMetalParityWhenDeviceAvailable) {
   for (int32_t i = 0; i < kRows; ++i) {
     EXPECT_NEAR(metal_pred[i], cpu_pred[i], 1e-4);
   }
+#endif
+}
+
+TEST(MetalContext, TelemetryAndFastMathLibraryCompile) {
+#ifndef USE_METAL
+  GTEST_SKIP() << "Built without USE_METAL=ON";
+#else
+  auto& ctx = Falcata::metal::MetalContext::Instance();
+  if (!ctx.IsAvailable()) {
+    GTEST_SKIP() << "No Apple Silicon Metal GPU attached to this host";
+  }
+  EXPECT_GT(ctx.RecommendedMaxWorkingSetSize(), 0u);
+  EXPECT_GT(ctx.MaxBufferLength(), 0u);
+  // CurrentAllocatedSize() must be callable without crashing.
+  (void)ctx.CurrentAllocatedSize();
+
+  static const char* kTinyTestMSL = R"MSL(
+#include <metal_stdlib>
+using namespace metal;
+kernel void tiny_add_one(device float* data [[buffer(0)]],
+                         uint tid [[thread_position_in_grid]]) {
+  data[tid] = data[tid] + 1.0f;
+}
+)MSL";
+  void* pso_safe = ctx.GetOrCreatePipeline("test_tiny_math_modes", kTinyTestMSL, "tiny_add_one",
+                                           Falcata::metal::MetalMathMode::kSafe);
+  void* pso_fast = ctx.GetOrCreatePipeline("test_tiny_math_modes", kTinyTestMSL, "tiny_add_one",
+                                           Falcata::metal::MetalMathMode::kFast);
+  EXPECT_NE(pso_safe, nullptr);
+  EXPECT_NE(pso_fast, nullptr);
+  // Cached repeat lookup must return the exact same pipeline handle.
+  EXPECT_EQ(ctx.GetOrCreatePipeline("test_tiny_math_modes", kTinyTestMSL, "tiny_add_one",
+                                    Falcata::metal::MetalMathMode::kFast),
+            pso_fast);
+  ctx.FlushBinaryArchives();
+#endif
+}
+
+TEST(MetalContext, AllLazyKernelNamesCompile) {
+#ifndef USE_METAL
+  GTEST_SKIP() << "Built without USE_METAL=ON";
+#else
+  if (!Falcata::metal::HasMetalDevice()) {
+    GTEST_SKIP() << "No Apple Silicon Metal GPU attached to this host";
+  }
+  EXPECT_TRUE(Falcata::MetalPredictor::ValidateAllPipelines());
+  EXPECT_TRUE(Falcata::MetalVectorPredictor::ValidateAllPipelines());
+  EXPECT_TRUE(Falcata::MetalTreeLearner::ValidateAllPipelines());
 #endif
 }
