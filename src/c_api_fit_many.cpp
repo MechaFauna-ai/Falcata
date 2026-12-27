@@ -13,7 +13,12 @@
 #ifdef USE_CUDA
 #include <Falcata/cuda/cuda_driver_shim.hpp>
 #endif  // USE_CUDA
+#ifdef USE_METAL
+#include "metal/metal_context.hpp"
+#endif  // USE_METAL
 
+#include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <memory>
@@ -38,6 +43,103 @@ using Falcata::RunGeneralizedRIT;
 #ifdef USE_CUDA
 using Falcata::RunFitManyCUDA;
 #endif  // USE_CUDA
+#ifdef USE_METAL
+using Falcata::RunFitManyMetal;
+#endif  // USE_METAL
+
+namespace {
+
+void DispatchFitManyBackend(const char* api_name,
+                            const FitManyBinnedMatrix& binned,
+                            const FitManyBatchInput& input,
+                            const FitManyParams& params,
+                            FitManyOutput* output) {
+  const int32_t device_type = params.device_type;
+  bool use_cuda = false;
+  bool use_metal = false;
+  if (device_type == 2) {
+#ifdef USE_CUDA
+    if (const char* missing = Falcata::CudaDriverShim::MissingDriverMessage()) {
+      Log::Fatal("%s", missing);
+    }
+    use_cuda = true;
+#else
+    Log::Fatal("%s: device_type=cuda requested but Falcata was built without USE_CUDA.", api_name);
+#endif  // USE_CUDA
+  } else if (device_type == 3) {
+#ifdef USE_METAL
+    if (!Falcata::metal::HasMetalDevice()) {
+      Log::Fatal("%s: device_type=metal requested but no Metal GPU device is available.", api_name);
+    }
+    use_metal = true;
+#else
+    Log::Fatal("%s: device_type=metal requested but Falcata was built without USE_METAL.", api_name);
+#endif  // USE_METAL
+  } else if (device_type == 0) {
+#ifdef USE_CUDA
+    int dev_cnt = 0;
+    if (Falcata::CudaDriverShim::MissingDriverMessage() == nullptr &&
+        cudaGetDeviceCount(&dev_cnt) == cudaSuccess && dev_cnt > 0) {
+      use_cuda = true;
+    }
+#endif  // USE_CUDA
+#ifdef USE_METAL
+    if (!use_cuda && Falcata::metal::HasMetalDevice() && params.n_estimators > 0 && input.n_models >= 8) {
+      const int64_t work = static_cast<int64_t>(input.n_models) *
+                           static_cast<int64_t>(binned.n_rows) *
+                           static_cast<int64_t>(params.n_estimators);
+      const int32_t eff_depth = std::max<int32_t>(1, std::min<int32_t>(params.max_depth, 10));
+      const int64_t max_lvl_nodes = int64_t{1} << (eff_depth - 1);
+      const int64_t single_slot_lvl_work =
+          static_cast<int64_t>(binned.n_rows) * static_cast<int64_t>(binned.n_features) * max_lvl_nodes;
+      if (work >= 1000000LL && single_slot_lvl_work <= 500000000LL) {
+        bool extreme_scale = false;
+        if (input.y != nullptr) {
+          const size_t total_y = static_cast<size_t>(input.n_models) * static_cast<size_t>(binned.n_rows);
+          const size_t step = std::max<size_t>(1, total_y / 4096);
+          for (size_t i = 0; i < total_y; i += step) {
+            const float v = input.y[i];
+            if (std::isfinite(v) && std::fabs(v) > 1e15f) {
+              extreme_scale = true;
+              break;
+            }
+          }
+        }
+        if (!extreme_scale && input.row_weights != nullptr && input.row_weights_mode != 0) {
+          const size_t total_w = (input.row_weights_mode == 2)
+                                     ? static_cast<size_t>(input.n_models) * static_cast<size_t>(binned.n_rows)
+                                     : static_cast<size_t>(binned.n_rows);
+          const size_t step = std::max<size_t>(1, total_w / 4096);
+          for (size_t i = 0; i < total_w; i += step) {
+            const float w = input.row_weights[i];
+            if (std::isfinite(w) && std::fabs(w) > 1e12f) {
+              extreme_scale = true;
+              break;
+            }
+          }
+        }
+        if (!extreme_scale) {
+          use_metal = true;
+        }
+      }
+    }
+#endif  // USE_METAL
+  }
+
+  if (use_cuda) {
+#ifdef USE_CUDA
+    RunFitManyCUDA(binned, input, params, output);
+#endif  // USE_CUDA
+  } else if (use_metal) {
+#ifdef USE_METAL
+    RunFitManyMetal(binned, input, params, output);
+#endif  // USE_METAL
+  } else {
+    RunFitManyCPU(binned, input, params, output);
+  }
+}
+
+}  // namespace
 
 int FLC_FitManyBinnedCreate(const float* x_row_major,
                             int32_t n_rows,
@@ -149,33 +251,7 @@ int FLC_FitManyRun(FitManyBinnedHandle binned_handle,
   output.out_test_preds = out_test_preds;
   output.out_peak_gpu_mb = out_peak_gpu_mb;
 
-  bool use_cuda = false;
-  if (device_type == 2) {
-#ifdef USE_CUDA
-    if (const char* missing = Falcata::CudaDriverShim::MissingDriverMessage()) {
-      Log::Fatal("%s", missing);
-    }
-    use_cuda = true;
-#else
-    Log::Fatal("FLC_FitManyRun: device_type=cuda requested but Falcata was built without USE_CUDA.");
-#endif  // USE_CUDA
-  } else if (device_type == 0) {
-#ifdef USE_CUDA
-    int dev_cnt = 0;
-    if (Falcata::CudaDriverShim::MissingDriverMessage() == nullptr &&
-        cudaGetDeviceCount(&dev_cnt) == cudaSuccess && dev_cnt > 0) {
-      use_cuda = true;
-    }
-#endif  // USE_CUDA
-  }
-
-  if (use_cuda) {
-#ifdef USE_CUDA
-    RunFitManyCUDA(*binned, input, params, &output);
-#endif  // USE_CUDA
-  } else {
-    RunFitManyCPU(*binned, input, params, &output);
-  }
+  DispatchFitManyBackend("FLC_FitManyRun", *binned, input, params, &output);
 
   if (out_model_handle != nullptr) {
     *out_model_handle = output.kept_models.release();
@@ -294,33 +370,7 @@ int FLC_FitManyRunWeighted(FitManyBinnedHandle binned_handle,
   output.out_test_preds = out_test_preds;
   output.out_peak_gpu_mb = out_peak_gpu_mb;
 
-  bool use_cuda = false;
-  if (device_type == 2) {
-#ifdef USE_CUDA
-    if (const char* missing = Falcata::CudaDriverShim::MissingDriverMessage()) {
-      Log::Fatal("%s", missing);
-    }
-    use_cuda = true;
-#else
-    Log::Fatal("FLC_FitManyRunWeighted: device_type=cuda requested but Falcata was built without USE_CUDA.");
-#endif  // USE_CUDA
-  } else if (device_type == 0) {
-#ifdef USE_CUDA
-    int dev_cnt = 0;
-    if (Falcata::CudaDriverShim::MissingDriverMessage() == nullptr &&
-        cudaGetDeviceCount(&dev_cnt) == cudaSuccess && dev_cnt > 0) {
-      use_cuda = true;
-    }
-#endif  // USE_CUDA
-  }
-
-  if (use_cuda) {
-#ifdef USE_CUDA
-    RunFitManyCUDA(*binned, input, params, &output);
-#endif  // USE_CUDA
-  } else {
-    RunFitManyCPU(*binned, input, params, &output);
-  }
+  DispatchFitManyBackend("FLC_FitManyRunWeighted", *binned, input, params, &output);
 
   if (out_model_handle != nullptr) {
     *out_model_handle = output.kept_models.release();

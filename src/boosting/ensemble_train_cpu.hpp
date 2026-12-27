@@ -28,6 +28,16 @@
 #include <utility>
 #include <vector>
 
+#ifdef USE_METAL
+#include <atomic>
+#include <condition_variable>
+#include <exception>
+#include <functional>
+#include <mutex>
+#include <thread>
+#include "../metal/metal_context.hpp"
+#endif  // USE_METAL
+
 #include <Falcata/utils/row_mult.hpp>
 
 #include "../objective/binary_objective.hpp"
@@ -173,7 +183,8 @@ inline double ComputeValidMetricCpu(const double* raw_preds,
                                     double focal_gamma,
                                     double focal_alpha,
                                     double score_offset = 0.0,
-                                    std::vector<BinaryAPRow>* ap_scratch = nullptr) {
+                                    std::vector<BinaryAPRow>* ap_scratch = nullptr,
+                                    bool clamp_binary_eps = false) {
   if (valid_metric_kind == 9) {
     return ComputeBinaryAveragePrecision(raw_preds, labels, weights, valid_rows, ap_scratch);
   }
@@ -201,8 +212,15 @@ inline double ComputeValidMetricCpu(const double* raw_preds,
       const double f_eff = is_cal_logloss ? (f + score_offset) : f;
       const double z = sigmoid * f_eff;
       const double label = (y > 0.0) ? 1.0 : 0.0;
-      const double softplus = (z > 0.0) ? (z + std::log1p(std::exp(-z))) : std::log1p(std::exp(z));
-      loss = softplus - label * z;
+      if (clamp_binary_eps) {
+        const double p = StableSigmoidCpu(z);
+        const double pt = (label > 0.5) ? p : (1.0 - p);
+        const double pt_safe = (pt > static_cast<double>(kEpsilon)) ? pt : static_cast<double>(kEpsilon);
+        loss = -std::log(pt_safe);
+      } else {
+        const double softplus = (z > 0.0) ? (z + std::log1p(std::exp(-z))) : std::log1p(std::exp(z));
+        loss = softplus - label * z;
+      }
     } else {
       // 3 = binary_focal, 5 = calibrated binary_focal
       const double f_eff = is_cal_focal ? (f + score_offset) : f;
@@ -210,10 +228,21 @@ inline double ComputeValidMetricCpu(const double* raw_preds,
       const double label = (y > 0.0) ? 1.0 : 0.0;
       const double p = StableSigmoidCpu(z);
       const double pt = (label > 0.5) ? p : (1.0 - p);
-      const double softplus = (z > 0.0) ? (z + std::log1p(std::exp(-z))) : std::log1p(std::exp(z));
-      const double bce = softplus - label * z;
       const double alpha_t = (focal_alpha >= 0.0) ? ((label > 0.5) ? focal_alpha : (1.0 - focal_alpha)) : 1.0;
-      loss = alpha_t * std::pow(std::max(0.0, 1.0 - pt), focal_gamma) * bce;
+      if (clamp_binary_eps) {
+        const double pt_safe = (pt > static_cast<double>(kEpsilon)) ? pt : static_cast<double>(kEpsilon);
+        const double qt = 1.0 - pt;
+        const double mod = (focal_gamma == 0.0)
+                               ? 1.0
+                               : (focal_gamma == 1.0
+                                      ? qt
+                                      : (focal_gamma == 2.0 ? qt * qt : std::pow(std::max(0.0, qt), focal_gamma)));
+        loss = -alpha_t * mod * std::log(pt_safe);
+      } else {
+        const double softplus = (z > 0.0) ? (z + std::log1p(std::exp(-z))) : std::log1p(std::exp(z));
+        const double bce = softplus - label * z;
+        loss = alpha_t * std::pow(std::max(0.0, 1.0 - pt), focal_gamma) * bce;
+      }
     }
     sum_loss += w * loss;
     sum_w += w;
@@ -236,6 +265,175 @@ inline bool IsBinaryObjectiveName(const std::string& obj) {
 inline bool IsMulticlassObjectiveName(const std::string& obj) {
   return obj == "multiclass" || obj == "softmax";
 }
+
+#ifdef USE_METAL
+// True when two Metal ensemble members can safely share immutable GPU bin buffers & feature metadata
+// without aliasing mutable fixed-point error-feedback state or per-member split constraints.
+inline bool AreMetalSharedDatasetConfigsCompatible(const Config& a, const Config& b) {
+  if (a.quant_mode == std::string("fixedpoint") || b.quant_mode == std::string("fixedpoint")) {
+    return false;
+  }
+  return a.monotone_constraints == b.monotone_constraints &&
+         a.monotone_constraints_method == b.monotone_constraints_method &&
+         a.monotone_penalty == b.monotone_penalty &&
+         a.feature_contri == b.feature_contri &&
+         a.lambda_l1 == b.lambda_l1 &&
+         a.lambda_l2 == b.lambda_l2 &&
+         a.min_data_in_leaf == b.min_data_in_leaf &&
+         a.min_sum_hessian_in_leaf == b.min_sum_hessian_in_leaf &&
+         a.min_gain_to_split == b.min_gain_to_split &&
+         a.max_delta_step == b.max_delta_step &&
+         a.cat_smooth == b.cat_smooth &&
+         a.cat_l2 == b.cat_l2 &&
+         a.max_bin == b.max_bin &&
+         a.max_bin_by_feature == b.max_bin_by_feature &&
+         a.min_data_per_group == b.min_data_per_group &&
+         a.max_cat_threshold == b.max_cat_threshold &&
+         a.cat_random_search == b.cat_random_search &&
+         a.max_cat_to_onehot == b.max_cat_to_onehot &&
+         a.extra_trees == b.extra_trees &&
+         a.extra_seed == b.extra_seed &&
+         a.missing_value_policy == b.missing_value_policy &&
+         a.missing_imputation_seed == b.missing_imputation_seed &&
+         a.cegb_tradeoff == b.cegb_tradeoff &&
+         a.cegb_penalty_split == b.cegb_penalty_split &&
+         a.cegb_penalty_feature_lazy == b.cegb_penalty_feature_lazy &&
+         a.cegb_penalty_feature_coupled == b.cegb_penalty_feature_coupled &&
+         a.linear_tree == b.linear_tree &&
+         a.tree_growth == b.tree_growth &&
+         a.path_smooth == b.path_smooth;
+}
+
+// Persistent worker pool for concurrent Metal ensemble training & dataset init.
+class MetalEnsembleWorkerPool {
+ public:
+  explicit MetalEnsembleWorkerPool(int num_workers) : num_workers_(std::max(1, num_workers)) {
+    if (num_workers_ <= 1) return;
+    threads_.reserve(static_cast<size_t>(num_workers_));
+    try {
+      for (int w = 0; w < num_workers_; ++w) {
+        threads_.emplace_back([this]() { WorkerLoop(); });
+      }
+    } catch (...) {
+      {
+        std::lock_guard<std::mutex> lk(mtx_);
+        stop_ = true;
+        ++gen_;
+      }
+      cv_start_.notify_all();
+      for (auto& t : threads_) {
+        if (t.joinable()) t.join();
+      }
+      threads_.clear();
+      throw;
+    }
+  }
+
+  ~MetalEnsembleWorkerPool() {
+    if (threads_.empty()) return;
+    {
+      std::lock_guard<std::mutex> lk(mtx_);
+      stop_ = true;
+      ++gen_;
+    }
+    cv_start_.notify_all();
+    for (auto& t : threads_) {
+      if (t.joinable()) t.join();
+    }
+  }
+
+  MetalEnsembleWorkerPool(const MetalEnsembleWorkerPool&) = delete;
+  MetalEnsembleWorkerPool& operator=(const MetalEnsembleWorkerPool&) = delete;
+
+  void Run(int num_tasks, std::function<void(int)> fn) {
+    if (num_tasks <= 0) return;
+    if (num_tasks == 1 || threads_.empty()) {
+      for (int i = 0; i < num_tasks; ++i) {
+        fn(i);
+      }
+      return;
+    }
+    {
+      std::lock_guard<std::mutex> lk(mtx_);
+      task_fn_ = std::move(fn);
+      num_tasks_ = num_tasks;
+      next_task_.store(0, std::memory_order_relaxed);
+      first_err_ = nullptr;
+      active_workers_ = num_workers_;
+      ++gen_;
+    }
+    cv_start_.notify_all();
+    {
+      std::unique_lock<std::mutex> lk(mtx_);
+      cv_done_.wait(lk, [this]() { return active_workers_ == 0; });
+    }
+    std::exception_ptr err = first_err_;
+    first_err_ = nullptr;
+    task_fn_ = nullptr;
+    if (err != nullptr) {
+      std::rethrow_exception(err);
+    }
+  }
+
+ private:
+  void WorkerLoop() {
+    uint64_t seen_gen = 0;
+    while (true) {
+      {
+        std::unique_lock<std::mutex> lk(mtx_);
+        cv_start_.wait(lk, [this, seen_gen]() { return stop_ || gen_ != seen_gen; });
+        if (stop_) return;
+        seen_gen = gen_;
+      }
+      while (true) {
+        const int idx = next_task_.fetch_add(1, std::memory_order_relaxed);
+        if (idx >= num_tasks_) break;
+        bool had_err = false;
+        {
+          std::lock_guard<std::mutex> lk(err_mtx_);
+          had_err = (first_err_ != nullptr);
+        }
+        if (had_err) break;
+        try {
+          task_fn_(idx);
+        } catch (...) {
+          std::lock_guard<std::mutex> lk(err_mtx_);
+          if (first_err_ == nullptr) {
+            first_err_ = std::current_exception();
+          }
+          break;
+        }
+      }
+      {
+        std::lock_guard<std::mutex> lk(mtx_);
+        if (--active_workers_ == 0) {
+          cv_done_.notify_one();
+        }
+      }
+    }
+  }
+
+  int num_workers_ = 1;
+  std::vector<std::thread> threads_;
+  std::mutex mtx_;
+  std::mutex err_mtx_;
+  std::condition_variable cv_start_;
+  std::condition_variable cv_done_;
+  uint64_t gen_ = 0;
+  bool stop_ = false;
+  int active_workers_ = 0;
+  int num_tasks_ = 0;
+  std::atomic<int> next_task_{0};
+  std::function<void(int)> task_fn_;
+  std::exception_ptr first_err_;
+};
+
+struct OmpThreadRestoreGuard {
+  int prev_threads = 0;
+  explicit OmpThreadRestoreGuard(int orig_threads) : prev_threads(orig_threads) {}
+  ~OmpThreadRestoreGuard() { OMP_SET_NUM_THREADS(prev_threads); }
+};
+#endif  // USE_METAL
 
 }  // namespace detail
 
@@ -825,7 +1023,8 @@ inline CpuEnsembleTrainResult TrainEnsembleHostOrMetal(
     }
   }
   const bool use_shared_col =
-      eff_shared_feature_sampling && shared_col_sampler != nullptr && shared_col_sampler->need_reset_bytree();
+      eff_shared_feature_sampling && shared_col_sampler != nullptr && shared_col_sampler->need_reset_bytree() &&
+      !(use_metal && base_config.feature_fraction_bynode < 1.0);
 
   CpuEnsembleTrainResult result;
   result.models.resize(static_cast<size_t>(num_members));
@@ -887,7 +1086,7 @@ inline CpuEnsembleTrainResult TrainEnsembleHostOrMetal(
   int64_t idle_steps = 0;
   std::vector<BinaryAPRow> ap_scratch;
 
-  auto init_member = [&](int m) {
+  auto init_member = [&](int m, const GBDT* metal_donor = nullptr) {
     const auto& sp = specs[static_cast<size_t>(m)];
     auto& st = members[static_cast<size_t>(m)];
     if (st.use_full_train_ds) {
@@ -922,6 +1121,15 @@ inline CpuEnsembleTrainResult TrainEnsembleHostOrMetal(
     }
     st.boosting.reset(Boosting::CreateBoosting(st.config.boosting, nullptr, st.config.device_type.c_str(), 1));
     std::vector<const Metric*> empty_metrics;
+#ifdef USE_METAL
+    if (metal_donor != nullptr && st.config.device_type == std::string("metal")) {
+      if (auto* g_pre = dynamic_cast<GBDT*>(st.boosting.get())) {
+        g_pre->SetSharedMetalDatasetFrom(metal_donor);
+      }
+    }
+#else
+    (void)metal_donor;
+#endif  // USE_METAL
     st.boosting->Init(&st.config, st.train_ds_ptr, st.objective.get(), empty_metrics);
     st.gbdt_ptr = dynamic_cast<GBDT*>(st.boosting.get());
     if (st.gbdt_ptr == nullptr || st.boosting->NumberOfClasses() != num_class ||
@@ -1057,13 +1265,347 @@ inline CpuEnsembleTrainResult TrainEnsembleHostOrMetal(
   };
 
   // On Metal, when members are independent (no mean ES, no shared col sampler, no deadline),
-  // train member-by-member so only one MetalTreeLearner's GPU buffers stay live at once
-  // (O(1) peak Metal RAM and better SLC cache locality) while producing identical outputs.
+  // train members concurrently across bounded Metal slots while sharing immutable GPU dataset buffers
+  // across members using the same Dataset (O(slots) peak Metal RAM, bit-identical outputs).
   const bool use_sequential_metal = use_metal && !use_es_mean && !use_shared_col && !has_deadline;
   double slot_init_ms = 0.0;
   double train_ms = 0.0;
+  int reported_slots = use_sequential_metal ? 1 : (use_metal ? num_members : 1);
+  int reported_waves = use_sequential_metal ? num_members : (use_metal ? 1 : num_members);
+
+#ifdef USE_METAL
+  int metal_slots = 1;
+  if (use_metal && num_members > 1) {
+    const size_t max_ws = metal::MetalContext::Instance().RecommendedMaxWorkingSetSize();
+    const size_t per_slot_est = std::max<size_t>(
+        32ULL << 20,
+        static_cast<size_t>(num_data) * 64ULL +
+            static_cast<size_t>(std::max(31, base_config.num_leaves)) *
+                static_cast<size_t>(std::max(1, train_data->num_features())) * 4096ULL);
+    const int mem_cap = (max_ws > 0) ? static_cast<int>(std::max<size_t>(1, (max_ws / 3) / per_slot_est)) : 4;
+    const int eff_threads = std::max(1, (base_config.num_threads > 0) ? base_config.num_threads : OMP_NUM_THREADS());
+    const int hw_threads = std::max(1, static_cast<int>(std::thread::hardware_concurrency()));
+    const int hw_cap = std::min(6, std::max(2, hw_threads / 3));
+    metal_slots = std::max(1, std::min({num_members, mem_cap, hw_cap, eff_threads}));
+  }
+
+  auto build_metal_shared_folds_and_donors = [&](detail::MetalEnsembleWorkerPool& pool,
+                                                 std::vector<int>* out_donor_for_member,
+                                                 std::vector<uint8_t>* out_is_donor,
+                                                 std::vector<int>* out_donor_list) {
+    // 1. Build all needed shared_fold_train_ds in parallel before member init.
+    std::vector<size_t> folds_to_build;
+    for (size_t fidx = 0; fidx < shared_fold_train_rows.size(); ++fidx) {
+      if (!shared_fold_train_rows[fidx].empty() && shared_fold_train_ds[fidx] == nullptr) {
+        folds_to_build.push_back(fidx);
+      }
+    }
+    if (!folds_to_build.empty()) {
+      pool.Run(static_cast<int>(folds_to_build.size()), [&](int idx) {
+        const size_t fidx = folds_to_build[static_cast<size_t>(idx)];
+        const auto& frows = shared_fold_train_rows[fidx];
+        auto ds = std::make_unique<Dataset>(static_cast<data_size_t>(frows.size()));
+        ds->CopyFeatureMapperFrom(train_data);
+        ds->CopySubrow(train_data, frows.data(), static_cast<data_size_t>(frows.size()), true);
+        shared_fold_train_ds[fidx] = std::move(ds);
+      });
+    }
+
+    // 2. Assign compatible donors per shared Dataset (full train_data or shared_fold_train_ds[fidx]).
+    //    Members with fixedpoint quantization or incompatible per-feature/split configs stay standalone
+    //    so they never alias error-feedback state or feature metadata.
+    out_donor_for_member->assign(static_cast<size_t>(num_members), -1);
+    out_is_donor->assign(static_cast<size_t>(num_members), 0u);
+    out_donor_list->clear();
+    std::vector<int> full_donors;
+    std::vector<std::vector<int>> fold_donors(shared_fold_train_ds.size());
+    for (int m = 0; m < num_members; ++m) {
+      const auto& st = members[static_cast<size_t>(m)];
+      if (st.config.quant_mode == std::string("fixedpoint")) {
+        continue;
+      }
+      if (st.use_full_train_ds) {
+        int matched = -1;
+        for (int dm : full_donors) {
+          if (detail::AreMetalSharedDatasetConfigsCompatible(members[static_cast<size_t>(dm)].config, st.config)) {
+            matched = dm;
+            break;
+          }
+        }
+        if (matched < 0) {
+          full_donors.push_back(m);
+        } else {
+          (*out_donor_for_member)[static_cast<size_t>(m)] = matched;
+          (*out_is_donor)[static_cast<size_t>(matched)] = 1u;
+        }
+      } else if (st.fold_train_cache_idx >= 0) {
+        const size_t fidx = static_cast<size_t>(st.fold_train_cache_idx);
+        int matched = -1;
+        for (int dm : fold_donors[fidx]) {
+          if (detail::AreMetalSharedDatasetConfigsCompatible(members[static_cast<size_t>(dm)].config, st.config)) {
+            matched = dm;
+            break;
+          }
+        }
+        if (matched < 0) {
+          fold_donors[fidx].push_back(m);
+        } else {
+          (*out_donor_for_member)[static_cast<size_t>(m)] = matched;
+          (*out_is_donor)[static_cast<size_t>(matched)] = 1u;
+        }
+      }
+    }
+    for (int m = 0; m < num_members; ++m) {
+      if ((*out_is_donor)[static_cast<size_t>(m)] != 0u) {
+        out_donor_list->push_back(m);
+      }
+    }
+  };
+#endif  // USE_METAL
 
   if (use_sequential_metal) {
+    bool ran_concurrent_metal = false;
+#ifdef USE_METAL
+    if (metal_slots > 1) {
+      ran_concurrent_metal = true;
+      reported_slots = metal_slots;
+      reported_waves = (num_members + metal_slots - 1) / metal_slots;
+      const int eff_omp = (base_config.num_threads > 0) ? base_config.num_threads : OMP_NUM_THREADS();
+      detail::OmpThreadRestoreGuard omp_guard(base_config.num_threads);
+      OMP_SET_NUM_THREADS(std::max(1, eff_omp / metal_slots));
+
+      detail::MetalEnsembleWorkerPool pool(metal_slots);
+      std::vector<int> donor_for_member;
+      std::vector<uint8_t> is_donor;
+      std::vector<int> donor_list;
+      build_metal_shared_folds_and_donors(pool, &donor_for_member, &is_donor, &donor_list);
+
+      const auto t_loop_start = std::chrono::steady_clock::now();
+      slot_init_ms = std::chrono::duration<double, std::milli>(t_loop_start - t_init_start).count();
+      std::vector<int> member_iters(static_cast<size_t>(num_members), 0);
+      std::vector<int64_t> member_trees(static_cast<size_t>(num_members), 0);
+      std::vector<int> member_final_cur_iter(static_cast<size_t>(num_members), 0);
+
+      auto train_and_snapshot_member = [&](int m, const GBDT* donor_gbdt, bool release_after) {
+        auto& st = members[static_cast<size_t>(m)];
+        if (st.boosting == nullptr) {
+          init_member(m, donor_gbdt);
+        }
+        std::vector<BinaryAPRow> local_ap_scratch;
+        const bool member_needs_valid_eval =
+            need_valid_metrics || (use_es_per_fold && st.eff_es_rounds > 0);
+        for (int iter = 1; iter <= st.max_iters; ++iter) {
+          const bool finished = st.boosting->TrainOneIter(nullptr, nullptr);
+          member_iters[static_cast<size_t>(m)] = iter;
+          if (!finished) {
+            member_trees[static_cast<size_t>(m)] += num_class;
+          }
+          if (st.has_valid && member_needs_valid_eval) {
+            int64_t pred_len = 0;
+            const double* raw_preds = st.gbdt_ptr->GetValidRawScore(0, &pred_len);
+            const int64_t expected_len =
+                static_cast<int64_t>(st.valid_rows_ptr->size()) * static_cast<int64_t>(num_class);
+            CHECK_EQ(pred_len, expected_len);
+            const double score =
+                st.is_multiclass
+                    ? detail::ComputeMulticlassValidMetricCpu(
+                          raw_preds, labels, orig_weights, *st.valid_rows_ptr, num_class, st.eff_valid_metric_kind)
+                    : detail::ComputeValidMetricCpu(
+                          raw_preds, labels, orig_weights, *st.valid_rows_ptr,
+                          st.eff_valid_metric_kind, st.config.sigmoid, st.config.focal_gamma, st.config.focal_alpha,
+                          st.val_score_offset, &local_ap_scratch, /*clamp_binary_eps=*/true);
+            st.last_metric = score;
+            if (need_valid_metrics) {
+              result.valid_metrics[static_cast<size_t>(iter - 1) * static_cast<size_t>(num_members) +
+                                   static_cast<size_t>(m)] = score;
+            }
+            if (use_es_per_fold && st.eff_es_rounds > 0) {
+              const double es_delta = st.config.early_stopping_min_delta;
+              const bool improved = std::isfinite(score) &&
+                                    (st.best_iter == 0 ||
+                                     (detail::IsHigherBetterMetricCpu(st.eff_valid_metric_kind)
+                                          ? (score > st.best_score + es_delta)
+                                          : (score < st.best_score - es_delta)));
+              if (improved) {
+                st.best_score = score;
+                st.best_iter = iter;
+                st.no_improve = 0;
+                if (return_oof) {
+                  st.best_valid_preds.assign(raw_preds, raw_preds + pred_len);
+                }
+              } else {
+                ++st.no_improve;
+                if (st.no_improve >= st.eff_es_rounds) {
+                  st.stopped = true;
+                }
+              }
+            }
+          }
+          if (st.stopped) {
+            break;
+          }
+        }
+        member_final_cur_iter[static_cast<size_t>(m)] = st.boosting->GetCurrentIteration();
+        if (return_oof && st.has_valid && oof_is_owner[static_cast<size_t>(m)] &&
+            st.best_valid_preds.empty() && member_final_cur_iter[static_cast<size_t>(m)] > 0) {
+          int64_t pred_len = 0;
+          const double* raw_preds = st.gbdt_ptr->GetValidRawScore(0, &pred_len);
+          st.best_valid_preds.assign(raw_preds, raw_preds + pred_len);
+        }
+        result.models[static_cast<size_t>(m)] = st.boosting->Clone(0, -1);
+        if (release_after) {
+          st.boosting.reset();
+          st.gbdt_ptr = nullptr;
+          st.objective.reset();
+          st.owned_train_ds.reset();
+        }
+      };
+
+      // Partition into standalone members and donor->followers groups.
+      std::vector<int> standalone_members;
+      std::unordered_map<int, std::vector<int>> donor_followers;
+      for (int m = 0; m < num_members; ++m) {
+        const int dm = donor_for_member[static_cast<size_t>(m)];
+        if (dm >= 0) {
+          donor_followers[dm].push_back(m);
+        } else if (is_donor[static_cast<size_t>(m)] == 0u) {
+          standalone_members.push_back(m);
+        }
+      }
+
+      // Phase 1: Train standalone members (bounded to metal_slots live learners).
+      if (!standalone_members.empty()) {
+        pool.Run(static_cast<int>(standalone_members.size()), [&](int idx) {
+          train_and_snapshot_member(standalone_members[static_cast<size_t>(idx)], nullptr, /*release_after=*/true);
+        });
+      }
+
+      // Phase 2: Process donor groups in waves of at most max(1, metal_slots/2) donors so:
+      //  (a) peak resident Metal learners stays O(metal_slots), and
+      //  (b) followers ALWAYS attach while their donor is idle (zero race on donor's use_i32_hist_).
+      const size_t donor_wave_cap = static_cast<size_t>(std::max(1, metal_slots / 2));
+      for (size_t d0 = 0; d0 < donor_list.size(); d0 += donor_wave_cap) {
+        const size_t d1 = std::min(donor_list.size(), d0 + donor_wave_cap);
+        const int n_wave_donors = static_cast<int>(d1 - d0);
+        // 2a. Init this wave's donors (do not train yet so their state stays immutable during follower attach).
+        pool.Run(n_wave_donors, [&](int idx) {
+          init_member(donor_list[d0 + static_cast<size_t>(idx)], nullptr);
+        });
+        // 2b. Collect and train all followers of this wave's donors concurrently, releasing each on finish.
+        std::vector<int> wave_followers;
+        for (size_t di = d0; di < d1; ++di) {
+          const auto& flist = donor_followers[donor_list[di]];
+          wave_followers.insert(wave_followers.end(), flist.begin(), flist.end());
+        }
+        if (!wave_followers.empty()) {
+          pool.Run(static_cast<int>(wave_followers.size()), [&](int idx) {
+            const int m = wave_followers[static_cast<size_t>(idx)];
+            const int dm = donor_for_member[static_cast<size_t>(m)];
+            const GBDT* donor_gbdt = members[static_cast<size_t>(dm)].gbdt_ptr;
+            train_and_snapshot_member(m, donor_gbdt, /*release_after=*/true);
+          });
+        }
+        // 2c. All followers are finished and released; now train & release the wave's donors.
+        pool.Run(n_wave_donors, [&](int idx) {
+          train_and_snapshot_member(donor_list[d0 + static_cast<size_t>(idx)], nullptr, /*release_after=*/true);
+        });
+      }
+
+      // Deterministically materialize OOF, best_iterations, and release any remaining state on main thread.
+      for (int m = 0; m < num_members; ++m) {
+        auto& st = members[static_cast<size_t>(m)];
+        total_trees += member_trees[static_cast<size_t>(m)];
+        int bi = 0;
+        if (use_es_per_fold && st.has_valid && st.eff_es_rounds > 0) {
+          bi = st.best_iter;
+        }
+        result.best_iterations[static_cast<size_t>(m)] = bi;
+        if (return_oof && st.has_valid && oof_is_owner[static_cast<size_t>(m)]) {
+          const size_t group_offset =
+              static_cast<size_t>(specs[static_cast<size_t>(m)].oof_group) * group_elems;
+          const auto& vr = *st.valid_rows_ptr;
+          const size_t n_valid = vr.size();
+          if (member_final_cur_iter[static_cast<size_t>(m)] == 0) {
+            const double kNan = std::numeric_limits<double>::quiet_NaN();
+            if (st.is_multiclass) {
+              for (size_t idx = 0; idx < n_valid; ++idx) {
+                double* dst = result.oof_predictions.data() + group_offset +
+                              static_cast<size_t>(vr[idx]) * static_cast<size_t>(num_class);
+                for (int c = 0; c < num_class; ++c) {
+                  dst[c] = kNan;
+                }
+              }
+            } else {
+              for (size_t idx = 0; idx < n_valid; ++idx) {
+                result.oof_predictions[group_offset + static_cast<size_t>(vr[idx])] = kNan;
+              }
+            }
+          } else {
+            const double* oof_src = st.best_valid_preds.data();
+            CHECK_EQ(st.best_valid_preds.size(), n_valid * static_cast<size_t>(num_class));
+            if (st.is_multiclass) {
+              for (size_t idx = 0; idx < n_valid; ++idx) {
+                double* dst = result.oof_predictions.data() + group_offset +
+                              static_cast<size_t>(vr[idx]) * static_cast<size_t>(num_class);
+                if (oof_raw_score) {
+                  for (int c = 0; c < num_class; ++c) {
+                    dst[c] = oof_src[static_cast<size_t>(c) * n_valid + idx];
+                  }
+                } else {
+                  double wmax = oof_src[idx];
+                  for (int c = 1; c < num_class; ++c) {
+                    const double sc = oof_src[static_cast<size_t>(c) * n_valid + idx];
+                    if (sc > wmax) wmax = sc;
+                  }
+                  double wsum = 0.0;
+                  for (int c = 0; c < num_class; ++c) {
+                    const double e = std::exp(oof_src[static_cast<size_t>(c) * n_valid + idx] - wmax);
+                    dst[c] = e;
+                    wsum += e;
+                  }
+                  const double inv_sum = 1.0 / wsum;
+                  for (int c = 0; c < num_class; ++c) {
+                    dst[c] *= inv_sum;
+                  }
+                }
+              }
+            } else {
+              for (size_t idx = 0; idx < n_valid; ++idx) {
+                double val = oof_src[idx];
+                if (st.is_binary && !oof_raw_score) {
+                  val = detail::StableSigmoidCpu(st.config.sigmoid * val);
+                }
+                result.oof_predictions[group_offset + static_cast<size_t>(vr[idx])] = val;
+              }
+            }
+          }
+        }
+        st.finalized = true;
+        st.boosting.reset();
+        st.gbdt_ptr = nullptr;
+        st.objective.reset();
+        st.owned_train_ds.reset();
+        std::vector<double>().swap(st.best_valid_preds);
+      }
+
+      for (int m = 0; m < num_members; ++m) {
+        completed_iters = std::max(completed_iters, member_iters[static_cast<size_t>(m)]);
+      }
+      for (int iter = 1; iter <= completed_iters; ++iter) {
+        for (int m = 0; m < num_members; ++m) {
+          if (iter > member_iters[static_cast<size_t>(m)]) {
+            ++idle_steps;
+            if (need_valid_metrics && members[static_cast<size_t>(m)].has_valid) {
+              result.valid_metrics[static_cast<size_t>(iter - 1) * static_cast<size_t>(num_members) +
+                                   static_cast<size_t>(m)] = members[static_cast<size_t>(m)].last_metric;
+            }
+          }
+        }
+      }
+      train_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_loop_start).count();
+    }
+#endif  // USE_METAL
+    if (!ran_concurrent_metal) {
     slot_init_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_init_start).count();
     double member_init_total_ms = 0.0;
     const auto t_loop_start = std::chrono::steady_clock::now();
@@ -1097,7 +1639,7 @@ inline CpuEnsembleTrainResult TrainEnsembleHostOrMetal(
                   : detail::ComputeValidMetricCpu(
                         raw_preds, labels, orig_weights, *st.valid_rows_ptr,
                         st.eff_valid_metric_kind, st.config.sigmoid, st.config.focal_gamma, st.config.focal_alpha,
-                        st.val_score_offset, &ap_scratch);
+                        st.val_score_offset, &ap_scratch, /*clamp_binary_eps=*/true);
           st.last_metric = score;
           if (need_valid_metrics) {
             result.valid_metrics[static_cast<size_t>(iter - 1) * static_cast<size_t>(num_members) +
@@ -1125,8 +1667,7 @@ inline CpuEnsembleTrainResult TrainEnsembleHostOrMetal(
             }
           }
         }
-        if (finished || st.stopped) {
-          st.stopped = true;
+        if (st.stopped) {
           break;
         }
       }
@@ -1150,7 +1691,213 @@ inline CpuEnsembleTrainResult TrainEnsembleHostOrMetal(
     const double total_loop_ms =
         std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_loop_start).count();
     train_ms = std::max(0.0, total_loop_ms - member_init_total_ms);
+    }
   } else {
+    bool ran_concurrent_lockstep_metal = false;
+#ifdef USE_METAL
+    if (use_metal && !has_deadline && metal_slots > 1) {
+      ran_concurrent_lockstep_metal = true;
+      reported_slots = metal_slots;
+      reported_waves = (num_members + metal_slots - 1) / metal_slots;
+      const int eff_omp = (base_config.num_threads > 0) ? base_config.num_threads : OMP_NUM_THREADS();
+      detail::OmpThreadRestoreGuard omp_guard(base_config.num_threads);
+      OMP_SET_NUM_THREADS(std::max(1, eff_omp / metal_slots));
+
+      detail::MetalEnsembleWorkerPool pool(metal_slots);
+      std::vector<int> donor_for_member;
+      std::vector<uint8_t> is_donor;
+      std::vector<int> donor_list;
+      build_metal_shared_folds_and_donors(pool, &donor_for_member, &is_donor, &donor_list);
+
+      if (!donor_list.empty()) {
+        pool.Run(static_cast<int>(donor_list.size()), [&](int idx) {
+          init_member(donor_list[static_cast<size_t>(idx)], nullptr);
+        });
+      }
+      std::vector<int> rest_members;
+      for (int m = 0; m < num_members; ++m) {
+        if (members[static_cast<size_t>(m)].boosting == nullptr) {
+          rest_members.push_back(m);
+        }
+      }
+      if (!rest_members.empty()) {
+        pool.Run(static_cast<int>(rest_members.size()), [&](int idx) {
+          const int m = rest_members[static_cast<size_t>(idx)];
+          const int dm = donor_for_member[static_cast<size_t>(m)];
+          const GBDT* donor_gbdt = (dm >= 0) ? members[static_cast<size_t>(dm)].gbdt_ptr : nullptr;
+          init_member(m, donor_gbdt);
+        });
+      }
+
+      const auto t_init_end = std::chrono::steady_clock::now();
+      slot_init_ms = std::chrono::duration<double, std::milli>(t_init_end - t_init_start).count();
+      const auto t_train_start = t_init_end;
+
+      std::vector<int> active_members;
+      active_members.reserve(static_cast<size_t>(num_members));
+      std::vector<uint8_t> iter_finished(static_cast<size_t>(num_members), 0u);
+      std::vector<double> iter_scores(static_cast<size_t>(num_members), 0.0);
+
+      for (int iter = 1; iter <= max_overall_iters; ++iter) {
+        active_members.clear();
+        for (int m = 0; m < num_members; ++m) {
+          auto& st = members[static_cast<size_t>(m)];
+          if (st.stopped || iter > st.max_iters) {
+            ++idle_steps;
+            if (st.has_valid && need_valid_metrics) {
+              result.valid_metrics[static_cast<size_t>(iter - 1) * static_cast<size_t>(num_members) +
+                                   static_cast<size_t>(m)] = st.last_metric;
+            }
+          } else {
+            active_members.push_back(m);
+          }
+        }
+        if (active_members.empty()) {
+          break;
+        }
+
+        std::vector<std::vector<int>> iter_shared_samples;
+        if (use_shared_col) {
+          iter_shared_samples.resize(static_cast<size_t>(num_class));
+          for (int c = 0; c < num_class; ++c) {
+            shared_col_sampler->ResetByTree();
+            iter_shared_samples[static_cast<size_t>(c)] = shared_col_sampler->used_feature_indices();
+          }
+        }
+
+        pool.Run(static_cast<int>(active_members.size()), [&](int idx) {
+          const int m = active_members[static_cast<size_t>(idx)];
+          auto& st = members[static_cast<size_t>(m)];
+          if (use_shared_col) {
+            st.gbdt_ptr->SetNextIterSharedFeatureSamples(iter_shared_samples);
+          }
+          const bool finished = st.boosting->TrainOneIter(nullptr, nullptr);
+          iter_finished[static_cast<size_t>(m)] = finished ? 1u : 0u;
+          const bool member_needs_valid_eval =
+              need_valid_metrics || use_es_mean || (use_es_per_fold && st.eff_es_rounds > 0);
+          if (st.has_valid && member_needs_valid_eval) {
+            std::vector<BinaryAPRow> local_ap;
+            int64_t pred_len = 0;
+            const double* raw_preds = st.gbdt_ptr->GetValidRawScore(0, &pred_len);
+            const int64_t expected_len =
+                static_cast<int64_t>(st.valid_rows_ptr->size()) * static_cast<int64_t>(num_class);
+            CHECK_EQ(pred_len, expected_len);
+            iter_scores[static_cast<size_t>(m)] =
+                st.is_multiclass
+                    ? detail::ComputeMulticlassValidMetricCpu(
+                          raw_preds, labels, orig_weights, *st.valid_rows_ptr, num_class, st.eff_valid_metric_kind)
+                    : detail::ComputeValidMetricCpu(
+                          raw_preds, labels, orig_weights, *st.valid_rows_ptr,
+                          st.eff_valid_metric_kind, st.config.sigmoid, st.config.focal_gamma, st.config.focal_alpha,
+                          st.val_score_offset, &local_ap, /*clamp_binary_eps=*/true);
+          }
+        });
+
+        // Deterministic sequential reduction across m = 0..num_members-1.
+        double iter_metric_sum = 0.0;
+        int iter_metric_cnt = 0;
+        size_t a_ptr = 0;
+        for (int m = 0; m < num_members; ++m) {
+          auto& st = members[static_cast<size_t>(m)];
+          const bool was_active = (a_ptr < active_members.size() && active_members[a_ptr] == m);
+          if (!was_active) {
+            if (st.has_valid && st.valid_wsum > 0.0) {
+              iter_metric_sum += st.last_metric;
+              ++iter_metric_cnt;
+            }
+            continue;
+          }
+          ++a_ptr;
+          const bool finished = (iter_finished[static_cast<size_t>(m)] != 0u);
+          if (!finished) {
+            total_trees += num_class;
+          }
+          const bool member_needs_valid_eval =
+              need_valid_metrics || use_es_mean || (use_es_per_fold && st.eff_es_rounds > 0);
+          if (st.has_valid && member_needs_valid_eval) {
+            const double score = iter_scores[static_cast<size_t>(m)];
+            st.last_metric = score;
+            if (need_valid_metrics) {
+              result.valid_metrics[static_cast<size_t>(iter - 1) * static_cast<size_t>(num_members) +
+                                   static_cast<size_t>(m)] = score;
+            }
+            if (st.valid_wsum > 0.0) {
+              iter_metric_sum += score;
+              ++iter_metric_cnt;
+            }
+            if (use_es_per_fold && st.eff_es_rounds > 0) {
+              const double es_delta = st.config.early_stopping_min_delta;
+              const bool improved = std::isfinite(score) &&
+                                    (st.best_iter == 0 ||
+                                     (detail::IsHigherBetterMetricCpu(st.eff_valid_metric_kind)
+                                          ? (score > st.best_score + es_delta)
+                                          : (score < st.best_score - es_delta)));
+              if (improved) {
+                st.best_score = score;
+                st.best_iter = iter;
+                st.no_improve = 0;
+                if (return_oof) {
+                  int64_t pred_len = 0;
+                  const double* raw_preds = st.gbdt_ptr->GetValidRawScore(0, &pred_len);
+                  st.best_valid_preds.assign(raw_preds, raw_preds + pred_len);
+                }
+              } else {
+                ++st.no_improve;
+                if (st.no_improve >= st.eff_es_rounds) {
+                  st.stopped = true;
+                }
+              }
+            }
+          }
+        }
+        completed_iters = iter;
+
+        if (use_es_mean && iter_metric_cnt > 0) {
+          const double mean_score = iter_metric_sum / static_cast<double>(iter_metric_cnt);
+          const double es_delta = base_config.early_stopping_min_delta;
+          const bool mean_improved = std::isfinite(mean_score) &&
+                                     (global_best_iter == 0 ||
+                                      (global_higher_better ? (mean_score > global_best_mean + es_delta)
+                                                            : (mean_score < global_best_mean - es_delta)));
+          if (mean_improved) {
+            global_best_mean = mean_score;
+            global_best_iter = iter;
+            global_no_improve = 0;
+            if (return_oof) {
+              for (int m = 0; m < num_members; ++m) {
+                auto& st = members[static_cast<size_t>(m)];
+                if (st.has_valid) {
+                  int64_t pred_len = 0;
+                  const double* raw_preds = st.gbdt_ptr->GetValidRawScore(0, &pred_len);
+                  CHECK_EQ(pred_len, static_cast<int64_t>(st.valid_rows_ptr->size()) * static_cast<int64_t>(num_class));
+                  st.best_valid_preds.assign(raw_preds, raw_preds + pred_len);
+                }
+              }
+            }
+          } else {
+            ++global_no_improve;
+            if (global_no_improve >= early_stopping_rounds) {
+              break;
+            }
+          }
+        }
+      }
+
+      // Finalize followers first, then donors (donors stay alive until followers are released).
+      for (int m = 0; m < num_members; ++m) {
+        if (!members[static_cast<size_t>(m)].finalized && is_donor[static_cast<size_t>(m)] == 0u) {
+          finalize_member(m, /*release_state=*/true);
+        }
+      }
+      for (int m = 0; m < num_members; ++m) {
+        if (!members[static_cast<size_t>(m)].finalized) {
+          finalize_member(m, /*release_state=*/true);
+        }
+      }
+      train_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_train_start).count();
+    }
+#endif  // USE_METAL
+    if (!ran_concurrent_lockstep_metal) {
     double lockstep_lazy_init_ms = 0.0;
     if (!has_deadline) {
       for (int m = 0; m < num_members; ++m) {
@@ -1243,7 +1990,7 @@ inline CpuEnsembleTrainResult TrainEnsembleHostOrMetal(
                   : detail::ComputeValidMetricCpu(
                         raw_preds, labels, orig_weights, *st.valid_rows_ptr,
                         st.eff_valid_metric_kind, st.config.sigmoid, st.config.focal_gamma, st.config.focal_alpha,
-                        st.val_score_offset, &ap_scratch);
+                        st.val_score_offset, &ap_scratch, /*clamp_binary_eps=*/use_metal);
           st.last_metric = score;
           if (need_valid_metrics) {
             result.valid_metrics[static_cast<size_t>(iter - 1) * static_cast<size_t>(num_members) +
@@ -1276,7 +2023,7 @@ inline CpuEnsembleTrainResult TrainEnsembleHostOrMetal(
             }
           }
         }
-        if (finished) {
+        if (finished && !use_metal) {
           st.stopped = true;
         }
         if (use_metal && !use_es_mean && (st.stopped || iter == st.max_iters)) {
@@ -1349,6 +2096,7 @@ inline CpuEnsembleTrainResult TrainEnsembleHostOrMetal(
         0.0,
         std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_train_start).count() -
             lockstep_lazy_init_ms);
+    }
   }
 
   // Trim valid_metrics to completed_iters rows if stopped early.
@@ -1358,8 +2106,8 @@ inline CpuEnsembleTrainResult TrainEnsembleHostOrMetal(
 
   result.global_best_iteration = use_es_mean ? global_best_iter : 0;
   result.stats.num_members = num_members;
-  result.stats.slots_allocated = use_sequential_metal ? 1 : (use_metal ? num_members : 1);
-  result.stats.num_waves_initial = use_sequential_metal ? num_members : (use_metal ? 1 : num_members);
+  result.stats.slots_allocated = reported_slots;
+  result.stats.num_waves_initial = reported_waves;
   result.stats.completed_iterations = completed_iters;
   result.stats.total_trees_trained = total_trees;
   result.stats.idle_member_steps = idle_steps;

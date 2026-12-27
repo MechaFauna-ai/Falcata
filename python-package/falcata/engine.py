@@ -1704,13 +1704,16 @@ def _try_batched_cuda_cv(
                 canon_params = _choose_param_value(_key, canon_params, None)
 
         dev_raw = canon_params.get("device_type")
+        use_metal_cv = False
         if dev_raw is not None:
             dev = str(dev_raw).lower()
-            if dev != "cuda":
-                _reject(f"device_type={dev!r} is not CUDA")
+            if dev == "metal":
+                use_metal_cv = True
+            elif dev != "cuda":
+                _reject(f"device_type={dev!r} is not CUDA or Metal")
         elif batched == "auto":
             raise _BatchedCVIneligible(
-                "device_type is unset under batched='auto' (pass device_type='cuda' or batched=True)"
+                "device_type is unset under batched='auto' (pass device_type='cuda'/'metal' or batched=True)"
             )
 
         if fobj is not None or feval is not None or fpreproc is not None or init_model is not None or eval_train_metric:
@@ -1801,8 +1804,14 @@ def _try_batched_cuda_cv(
             "yetirank",
             "yeti_rank",
         )
+        if use_metal_cv and return_cvbooster and batched == "auto":
+            _reject("return_cvbooster=True uses legacy Metal CV to preserve attached validation datasets")
         if not (is_reg or is_bin or is_mc or is_rank):
             _reject(f"objective={obj!r} (only regression L2, binary, focal, multiclass, and ranking are supported)")
+        if use_metal_cv and is_rank:
+            _reject("ranking is not supported in batched Metal CV")
+        if use_metal_cv and train_set.get_group() is not None:
+            _reject("grouped datasets are not supported in batched Metal CV")
 
         num_class = 1
         if is_mc:
@@ -2190,6 +2199,7 @@ def _try_batched_cuda_cv(
             return_oof=return_oof,
             oof_raw_score=False,
             valid_metric_kind=valid_metric_kind,
+            use_metal=use_metal_cv,
             member_train_starts=member_train_starts,
             member_train_ends=member_train_ends,
             num_class=num_class,

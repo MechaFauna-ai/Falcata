@@ -1041,12 +1041,14 @@ set(
       src/treelearner/metal/metal_oblivious_tree.mm
       src/boosting/metal/metal_predictor.mm
       src/boosting/metal/metal_vector_predictor.mm
+      src/boosting/metal/metal_ensemble_aggregate.mm
       src/isolation/metal/metal_isolation_forest.mm
       src/ebm/metal/metal_ebm.mm
       src/survival/metal/metal_survival_forest.mm
       src/causal/metal/metal_causal_forest.mm
       src/catset/metal/metal_catset_forest.mm
       src/io/metal/metal_oblique_transform.mm
+      src/fit_many/metal/metal_fit_many.mm
 )
 
 if(USE_METAL)

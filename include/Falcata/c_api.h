@@ -11389,7 +11389,7 @@ FALCATA_C_EXPORT int FLC_FitManyBinnedFree(FitManyBinnedHandle handle);
  * \param bootstrap              Non-zero to sample rows with replacement
  * \param max_features           Features sampled per split (``<= 0`` for sqrt, ``(0,1]`` fraction, ``>1`` count)
  * \param early_stopping_window  OOB rolling improvement window (``<= 0`` disables)
- * \param device_type            Execution device: 0=auto, 1=cpu, 2=cuda
+ * \param device_type            Execution device: 0=auto, 1=cpu, 2=cuda, 3=metal
  * \param gpu_device_id          CUDA device ordinal
  * \param num_threads            CPU OpenMP thread count (``<= 0`` for default)
  * \param keep_models            Non-zero to retain trained ensembles in ``out_model_handle``
@@ -11500,7 +11500,7 @@ FALCATA_C_EXPORT int FLC_FitManyModelFree(FitManyModelHandle handle);
  * \param bootstrap              Non-zero to sample rows with replacement
  * \param max_features           Features sampled per split
  * \param early_stopping_window  OOB rolling improvement window
- * \param device_type            Execution device: 0=auto, 1=cpu, 2=cuda
+ * \param device_type            Execution device: 0=auto, 1=cpu, 2=cuda, 3=metal
  * \param gpu_device_id          CUDA device ordinal
  * \param num_threads            CPU OpenMP thread count
  * \param keep_models            Non-zero to retain trained ensembles
