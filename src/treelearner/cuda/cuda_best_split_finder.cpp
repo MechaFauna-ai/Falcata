@@ -199,6 +199,18 @@ void CUDABestSplitFinder::SetTaskFeaturePenalties() {
   }
 }
 
+namespace {
+constexpr int ThreadSplitThreshold(int sm_count, bool integrated) {
+  return std::max(1, sm_count * (integrated ? 2 : 1));
+}
+
+// Compare identical SM counts to isolate the device property from the host architecture.
+static_assert(ThreadSplitThreshold(20, false) == 20);
+static_assert(ThreadSplitThreshold(20, true) == 40);
+static_assert(ThreadSplitThreshold(0, true) == 1);
+static_assert(ThreadSplitThreshold(8, true) == 16);
+}  // namespace
+
 int CUDABestSplitFinder::NonquantThreadMinBlocks() {
   if (nonquant_thread_min_blocks_ < 0) {
     int device = 0;
@@ -209,7 +221,7 @@ int CUDABestSplitFinder::NonquantThreadMinBlocks() {
     int integrated = 0;
     CUDASUCCESS_OR_FATAL(cudaDeviceGetAttribute(&integrated, cudaDevAttrIntegrated, device));
     nonquant_thread_min_blocks_ =
-        std::max(1, FalcataDeviceSMCount(device, kSMSiteFindSplitCap) * (integrated != 0 ? 2 : 1));
+        ThreadSplitThreshold(FalcataDeviceSMCount(device, kSMSiteFindSplitCap), integrated != 0);
   }
   return nonquant_thread_min_blocks_;
 }
