@@ -263,6 +263,7 @@ void PredictCausalForestMetal(const CausalForestModel& model,
                               int64_t nrow,
                               int32_t ncol,
                               int32_t aggregation_mode,
+                              int32_t num_threads,
                               double* out_cate,
                               double* out_std);
 

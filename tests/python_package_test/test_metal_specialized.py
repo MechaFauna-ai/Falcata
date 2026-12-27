@@ -379,6 +379,9 @@ def test_catset_forest_metal_exact_parity_and_roundtrip(objective, boosting_type
     p_mtl = m_mtl.predict([sets_a, sets_b], X_num=X_num)
     # 64-bit integer atomic histograms give exact parity!
     np.testing.assert_allclose(p_mtl, p_cpu, rtol=1e-6, atol=1e-6)
+    np.testing.assert_allclose(m_mtl.feature_importances_, m_cpu.feature_importances_, rtol=1e-6, atol=1e-6)
+    if float(np.sum(m_mtl.feature_importances_)) > 0.0:
+        assert abs(float(np.sum(m_mtl.feature_importances_)) - 1.0) < 1e-6
 
     # Cross-device inference parity
     np.testing.assert_allclose(
@@ -450,3 +453,39 @@ def test_oblique_pool_metal_parity_and_roundtrip(rank_gauss, in_dtype, out_dtype
             atol=1e-6,
             equal_nan=True,
         )
+
+
+def test_ebm_small_scale_targets_and_boundary_edges():
+    """Regression test: small-scale targets (~1e-4) must not stall early stopping,
+    and float32 bin-edge boundary rounding must match CPU upper_bound exactly."""
+    rng = np.random.default_rng(777)
+    n, p = 600, 4
+    X = rng.normal(size=(n, p)).astype(np.float32)
+    y = (2.0 * X[:, 0] - 1.5 * X[:, 1] + rng.normal(0.0, 0.1, size=n)) * 1e-4
+
+    kwargs = {
+        "max_bins": 32,
+        "outer_bags": 4,
+        "max_rounds": 80,
+        "early_stopping_rounds": 15,
+        "learning_rate": 0.05,
+        "interactions": 0,
+        "random_state": 11,
+    }
+    m_cpu = falcata.EBMRegressor(device="cpu", **kwargs).fit(X, y)
+    m_mtl = falcata.EBMRegressor(device="metal", **kwargs).fit(X, y)
+    p_cpu = m_cpu.predict(X)
+    p_mtl = m_mtl.predict(X)
+    # Must learn signal (not intercept-only) and match CPU closely
+    assert float(np.std(p_mtl)) > 1e-4
+    assert float(np.corrcoef(p_cpu, p_mtl)[0, 1]) > 0.99
+    # Exact cross-device inference parity including all bin-edge boundaries
+    np.testing.assert_allclose(m_mtl.predict(X, device="metal"), m_mtl.predict(X, device="cpu"), rtol=1e-5, atol=1e-9)
+
+
+def test_oblique_pool_cuda_on_numpy_raises():
+    rng = np.random.default_rng(13)
+    X = rng.normal(size=(64, 8)).astype(np.float32)
+    pool = falcata.ObliquePool(num_projections=8, density=2, seed=5).fit(X)
+    with pytest.raises(ValueError, match="CUDA device array"):
+        pool.transform(X, device="cuda")

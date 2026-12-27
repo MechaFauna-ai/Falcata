@@ -468,6 +468,10 @@ void FitCausalForestMetal(const CausalBinnedData& binned,
 
           const int32_t rb = tb.node_start[static_cast<size_t>(node_id)];
           const int32_t re = tb.node_end[static_cast<size_t>(node_id)];
+          if (flat_rows.size() + static_cast<size_t>(re - rb) >
+              static_cast<size_t>(std::numeric_limits<uint32_t>::max())) {
+            Log::Fatal("FitCausalForestMetal: active row batch exceeds uint32 capacity.");
+          }
           const uint32_t base_r = static_cast<uint32_t>(flat_rows.size());
           flat_rows.insert(flat_rows.end(), tb.struct_rows.begin() + rb, tb.struct_rows.begin() + re);
           const uint32_t end_r = static_cast<uint32_t>(flat_rows.size());
@@ -491,6 +495,9 @@ void FitCausalForestMetal(const CausalBinnedData& binned,
       id<MTLBuffer> rows_buf = [dev newBufferWithBytes:flat_rows.data()
                                                 length:std::max<size_t>(4, flat_rows.size() * sizeof(int32_t))
                                                options:MTLResourceStorageModeShared];
+      if (rows_buf == nil) {
+        Log::Fatal("FitCausalForestMetal: failed to allocate Metal rows buffer.");
+      }
 
       for (size_t j_off = 0; j_off < total_jobs; ) {
         // Align chunk boundary to complete node_ranges so each node is scored cleanly.
@@ -816,6 +823,7 @@ void PredictCausalForestMetal(const CausalForestModel& model,
                               int64_t nrow,
                               int32_t ncol,
                               int32_t aggregation_mode,
+                              int32_t num_threads,
                               double* out_cate,
                               double* out_std) {
   if (nrow <= 0) return;
@@ -871,8 +879,9 @@ void PredictCausalForestMetal(const CausalForestModel& model,
       CheckCFCmd(cmd, "PredictCausalForestMetal");
 
       const auto* leaf_idx = reinterpret_cast<const uint32_t*>([leaf_buf contents]);
+      const int32_t eff_threads = (num_threads > 0) ? num_threads : std::max(1, OMP_NUM_THREADS());
       OMP_INIT_EX();
-      #pragma omp parallel for schedule(static)
+      #pragma omp parallel for schedule(static) num_threads(eff_threads)
       for (int64_t r = 0; r < chunk; ++r) {
         OMP_LOOP_EX_BEGIN();
         const uint32_t* r_leaves = leaf_idx + static_cast<size_t>(r) * static_cast<size_t>(T);

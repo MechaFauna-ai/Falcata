@@ -941,6 +941,10 @@ void FitSurvivalForestMetal(const SurvivalBinnedData& binned,
               !SurvivalMath::MeetsMinBound(an.ev_total, 2.0 * min_events_leaf)) {
             continue;
           }
+          if (flat_rows.size() + static_cast<size_t>(n_rows) >
+              static_cast<size_t>(std::numeric_limits<uint32_t>::max())) {
+            Log::Fatal("FitSurvivalForestMetal: active row batch exceeds uint32 capacity.");
+          }
           const uint32_t base_row = static_cast<uint32_t>(flat_rows.size());
           flat_rows.insert(flat_rows.end(),
                            ts.struct_rows.begin() + an.start,
@@ -1017,6 +1021,9 @@ void FitSurvivalForestMetal(const SurvivalBinnedData& binned,
                                                  options:MTLResourceStorageModeShared];
         id<MTLBuffer> out_buf = [dev newBufferWithLength:num_jobs * sizeof(MetalSFSplitOut)
                                                  options:MTLResourceStorageModeShared];
+        if (rows_buf == nil || out_buf == nil) {
+          Log::Fatal("FitSurvivalForestMetal: failed to allocate Metal staging buffers.");
+        }
         MetalSFFitParams fp{};
         fp.nrow = static_cast<uint32_t>(nrow);
         fp.num_jobs = num_jobs;

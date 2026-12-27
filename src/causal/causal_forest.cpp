@@ -1239,7 +1239,8 @@ void PredictCausalForest(const CausalForestModel& model,
 #endif  // USE_CUDA
   } else if (resolved_dev == SpecializedDevice::kMetal) {
 #ifdef USE_METAL
-    PredictCausalForestMetal(model, data_row_major, nrow, ncol, eff_agg, out_cate, out_std);
+    PredictCausalForestMetal(model, data_row_major, nrow, ncol, eff_agg,
+                             EffectiveThreads(num_threads), out_cate, out_std);
 #endif  // USE_METAL
   } else {
     PredictCausalForestCPU(model, data_row_major, nrow, ncol, eff_agg,

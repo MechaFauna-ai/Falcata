@@ -1045,6 +1045,13 @@ void FitCatSetForestMetal(const float* num_data,
       }
     }
   }
+
+  // Normalize feature importances to sum to 1.0 (matching CPU and CUDA).
+  double imp_sum = 0.0;
+  for (double v : model->feature_importances) imp_sum += v;
+  if (imp_sum > 0.0) {
+    for (double& v : model->feature_importances) v /= imp_sum;
+  }
 }
 
 void PredictCatSetForestMetal(const CatSetForestModel& model,

@@ -823,15 +823,18 @@ kernel void ebm_val_loss_step(
         bag_state[bag].best_val_loss = val_loss;
         bag_state[bag].best_round = 0;
         bag_state[bag].no_improve = 0;
-      } else if (val_loss < bag_state[bag].best_val_loss - 1e-7f) {
-        bag_state[bag].best_val_loss = val_loss;
-        bag_state[bag].best_round = p.cur_round;
-        bag_state[bag].no_improve = 0;
-        improved = 1u;
       } else {
-        bag_state[bag].no_improve += 1;
-        if (bag_state[bag].no_improve >= p.early_stopping_rounds) {
-          bag_state[bag].active = 0u;
+        const float tol = max(1e-12f, 1e-7f * fabs(bag_state[bag].best_val_loss));
+        if (val_loss < bag_state[bag].best_val_loss - tol) {
+          bag_state[bag].best_val_loss = val_loss;
+          bag_state[bag].best_round = p.cur_round;
+          bag_state[bag].no_improve = 0;
+          improved = 1u;
+        } else {
+          bag_state[bag].no_improve += 1;
+          if (bag_state[bag].no_improve >= p.early_stopping_rounds) {
+            bag_state[bag].active = 0u;
+          }
         }
       }
     }
@@ -2215,11 +2218,11 @@ bool PredictOrExplainEBMMetal(const EBMModel& model,
     fmeta[static_cast<size_t>(f)].num_edges = static_cast<uint32_t>(fb.bin_edges.size());
     fmeta[static_cast<size_t>(f)].m2i_offset = static_cast<uint32_t>(all_m2i.size());
     for (double e : fb.bin_edges) {
-      // For numerical upper_bound(edges, v) with float32 raw_val: float(e) preserves comparison
-      // when using nextafter downward if float(e) > e.
+      // For numerical upper_bound(edges, double(raw_val)) with shader test (edges[mid] <= raw_val):
+      // double(x) >= e  <=>  x >= ceil_f32(e), so non-representable edges must round upward.
       float ef = static_cast<float>(e);
-      if (!fb.is_categorical && static_cast<double>(ef) > e) {
-        ef = std::nextafter(ef, -std::numeric_limits<float>::infinity());
+      if (!fb.is_categorical && std::isfinite(e) && static_cast<double>(ef) < e) {
+        ef = std::nextafter(ef, std::numeric_limits<float>::infinity());
       }
       all_edges.push_back(ef);
     }

@@ -7677,8 +7677,8 @@ typedef void* IsolationForestHandle;
  * \param min_samples_leaf     Minimum rows required in each child leaf (>= 1)
  * \param split_axis           0 = axis_aligned, 1 = sparse_oblique
  * \param oblique_num_features Features per sparse-oblique projection (<= 0 auto; max 8)
- * \param use_cuda             1 = train on CUDA GPU, 0 = train on CPU
- * \param gpu_device_id        CUDA device ordinal (>= 0) when use_cuda != 0
+ * \param use_cuda             Device mode: 0 = CPU, 1 = CUDA GPU, 2 = Metal GPU, 3 = auto (CUDA -> Metal -> CPU)
+ * \param gpu_device_id        GPU device ordinal (>= 0) when use_cuda != 0
  * \param seed                 Deterministic 64-bit Philox4x32-10 seed
  * \param num_threads          OpenMP threads on CPU (<= 0 uses default)
  * \param out_handle           Output handle; free with FLC_IsolationForestFree
@@ -7711,7 +7711,7 @@ FALCATA_C_EXPORT int FLC_IsolationForestFit(const float* data_row_major,
  * \param data_row_major Row-major float32 feature matrix (nrow * ncol)
  * \param nrow           Number of rows to score (>= 0)
  * \param ncol           Number of features (must match fitted model)
- * \param use_cuda       1 = score on CUDA GPU, 0 = score on CPU
+ * \param use_cuda       Device mode: 0 = CPU, 1 = CUDA GPU, 2 = Metal GPU, 3 = auto (CUDA -> Metal -> CPU)
  * \param num_threads    OpenMP threads on CPU (<= 0 uses default)
  * \param out_scores     Output buffer of length nrow receiving anomaly scores in (0, 1]
  * \return 0 when succeed, -1 when failure happens
@@ -8407,7 +8407,7 @@ typedef void* CausalForestHandle;  /*!< \brief Handle of CausalForest / UpliftFo
  * \param orthogonalize         1 = apply Robinson/R-learner centering (criterion == 0 only), 0 = raw W and Y
  * \param nuisance_folds        Number of stratified cross-fitting folds (>= 2) when orthogonalize == 1
  * \param nuisance_params       Optional space-separated Falcata parameter overrides for nuisance GBDT (may be nullptr)
- * \param use_cuda              1 = train on CUDA GPU, 0 = train on CPU
+ * \param use_cuda              Device mode: 0 = CPU, 1 = CUDA GPU, 2 = Metal GPU, 3 = auto (CUDA -> Metal -> CPU)
  * \param gpu_device_id         CUDA device ordinal (>= 0); preserved in the model for subsequent CUDA prediction
  * \param seed                  Deterministic 64-bit Philox4x32-10 seed
  * \param num_threads           OpenMP threads on CPU (<= 0 uses default)
@@ -8460,7 +8460,7 @@ FALCATA_C_EXPORT int FLC_CausalForestFit(const float* data_row_major,
  * \param nrow             Number of rows to predict (>= 0)
  * \param ncol             Number of features (must match fitted model)
  * \param aggregation_mode -1 = model default, 0 = exact O(T*D) GRF forest-weighted CATE, 1 = tree-averaged leaf CATE
- * \param use_cuda         1 = predict on CUDA GPU (uses model's gpu_device_id), 0 = predict on CPU
+ * \param use_cuda         Device mode: 0 = CPU, 1 = CUDA GPU, 2 = Metal GPU, 3 = auto (CUDA -> Metal -> CPU)
  * \param num_threads      OpenMP threads on CPU (<= 0 uses default)
  * \param[out] out_cate    Output CATE/uplift vector of length nrow (NaN if no valid tree contributes)
  * \param[out] out_std     Optional (may be nullptr) output Bayes-debiased BLB standard error vector of length nrow
@@ -8486,7 +8486,7 @@ FALCATA_C_EXPORT int FLC_CausalForestPredict(CausalForestHandle handle,
  * \param ncol             Number of features (must match fitted model)
  * \param aggregation_mode -1 = model default, 0 = grf, 1 = tree_mean
  * \param alpha            Two-sided significance level in (0, 1) (e.g., 0.05 for 95% CI)
- * \param use_cuda         1 = predict on CUDA GPU, 0 = predict on CPU
+ * \param use_cuda         Device mode: 0 = CPU, 1 = CUDA GPU, 2 = Metal GPU, 3 = auto (CUDA -> Metal -> CPU)
  * \param num_threads      OpenMP threads on CPU (<= 0 uses default)
  * \param[out] out_cate    Output CATE vector of length nrow
  * \param[out] out_lower   Output lower CI bound vector of length nrow
@@ -8518,7 +8518,7 @@ FALCATA_C_EXPORT int FLC_CausalForestPredictInterval(CausalForestHandle handle,
  * \param ncol             Number of features (must match fitted model)
  * \param aggregation_mode -1 = model default, 0 = grf, 1 = tree_mean
  * \param alpha            Two-sided significance level in (0, 1)
- * \param use_cuda         1 = execute on CUDA GPU, 0 = execute on CPU
+ * \param use_cuda         Device mode: 0 = CPU, 1 = CUDA GPU, 2 = Metal GPU, 3 = auto (CUDA -> Metal -> CPU)
  * \param num_threads      OpenMP threads on CPU (<= 0 uses default)
  * \param[out] out_ate     Output SATE estimate (NaN if nrow == 0 or no valid predictions)
  * \param[out] out_se      Optional output joint BLB standard error (may be nullptr)
@@ -9140,8 +9140,8 @@ typedef void* EBMHandle;
  * \param max_interactions           Number of top FAST-detected pairwise interactions (>= 0)
  * \param shuffle_features           Non-zero to randomly permute term order each cyclic round
  * \param purify                     Non-zero to run exact f-ANOVA purification on shape tables
- * \param use_cuda                   Non-zero to run batched GPU training and FAST on CUDA
- * \param gpu_device_id              CUDA device ordinal (used when ``use_cuda != 0``)
+ * \param use_cuda                   Device mode: 0 = CPU, 1 = CUDA GPU, 2 = Metal GPU, 3 = auto (CUDA -> Metal -> CPU)
+ * \param gpu_device_id              GPU device ordinal (used when ``use_cuda != 0``)
  * \param seed                       Deterministic PRNG seed
  * \param num_threads                CPU OpenMP threads (<= 0 uses default)
  * \param is_categorical             Optional length-``ncol`` int8 flags (0 = numerical, 1 = categorical; may be nullptr)
@@ -9201,8 +9201,8 @@ FALCATA_C_EXPORT int FLC_EBMFree(EBMHandle handle);
  * \param nrow           Number of rows (>= 0)
  * \param ncol           Number of features (must match fitted model)
  * \param raw_score      Non-zero for raw additive margins; 0 applies sigmoid/softmax link
- * \param use_cuda       Non-zero to evaluate on CUDA GPU
- * \param gpu_device_id  CUDA device ordinal (used when ``use_cuda != 0``)
+ * \param use_cuda       Device mode: 0 = CPU, 1 = CUDA GPU, 2 = Metal GPU, 3 = auto (CUDA -> Metal -> CPU)
+ * \param gpu_device_id  GPU device ordinal (used when ``use_cuda != 0``)
  * \param num_threads    CPU OpenMP threads (<= 0 uses default)
  * \param[out] out_preds Output buffer of length ``nrow * num_score_cols``
  * \return 0 when succeed, -1 when failure happens
@@ -9224,8 +9224,8 @@ FALCATA_C_EXPORT int FLC_EBMPredict(EBMHandle handle,
  * \param data_row_major    Dense row-major float32 feature matrix of shape ``(nrow, ncol)``
  * \param nrow              Number of rows (>= 0)
  * \param ncol              Number of features (must match fitted model)
- * \param use_cuda          Non-zero to evaluate on CUDA GPU
- * \param gpu_device_id     CUDA device ordinal (used when ``use_cuda != 0``)
+ * \param use_cuda          Device mode: 0 = CPU, 1 = CUDA GPU, 2 = Metal GPU, 3 = auto (CUDA -> Metal -> CPU)
+ * \param gpu_device_id     GPU device ordinal (used when ``use_cuda != 0``)
  * \param num_threads       CPU OpenMP threads (<= 0 uses default)
  * \param[out] out_contribs Output buffer of length ``nrow * num_terms * num_score_cols``
  * \return 0 when succeed, -1 when failure happens
@@ -9423,7 +9423,7 @@ typedef void* SurvivalForestHandle;
  * \param honest             1=disjoint structure/estimation split per tree, 0=standard
  * \param honest_fraction    Estimation-set fraction in ``(0, 1)`` when ``honest == 1``
  * \param compute_oob        1=compute OOB mortality risk and OOB Harrell C-index, 0=skip
- * \param use_cuda           1=train on CUDA GPU, 0=train on CPU
+ * \param use_cuda           Device mode: 0 = CPU, 1 = CUDA GPU, 2 = Metal GPU, 3 = auto (CUDA -> Metal -> CPU)
  * \param gpu_device_id      CUDA device index (>= 0)
  * \param seed               Deterministic 64-bit random seed
  * \param num_threads        CPU OpenMP thread count (<= 0 uses Falcata default)
@@ -9472,7 +9472,7 @@ FALCATA_C_EXPORT int FLC_SurvivalForestFree(SurvivalForestHandle handle);
  * \param data_row_major Row-major float32 feature matrix of shape ``[nrow, ncol]``
  * \param nrow           Number of rows
  * \param ncol           Number of features
- * \param use_cuda       1=predict on CUDA GPU, 0=predict on CPU
+ * \param use_cuda       Device mode: 0 = CPU, 1 = CUDA GPU, 2 = Metal GPU, 3 = auto (CUDA -> Metal -> CPU)
  * \param num_threads    CPU OpenMP thread count (<= 0 uses default)
  * \param[out] out_risk  Output risk scores of length ``nrow``
  * \return 0 when succeed, -1 when failure happens
@@ -9492,7 +9492,7 @@ FALCATA_C_EXPORT int FLC_SurvivalForestPredictRisk(SurvivalForestHandle handle,
  * \param data_row_major Row-major float32 feature matrix of shape ``[nrow, ncol]``
  * \param nrow           Number of rows
  * \param ncol           Number of features
- * \param use_cuda       1=predict on CUDA GPU, 0=predict on CPU
+ * \param use_cuda       Device mode: 0 = CPU, 1 = CUDA GPU, 2 = Metal GPU, 3 = auto (CUDA -> Metal -> CPU)
  * \param num_threads    CPU OpenMP thread count (<= 0 uses default)
  * \param[out] out_chf   Row-major output array of shape ``[nrow, num_times]``
  * \return 0 when succeed, -1 when failure happens
@@ -9512,7 +9512,7 @@ FALCATA_C_EXPORT int FLC_SurvivalForestPredictCHF(SurvivalForestHandle handle,
  * \param data_row_major Row-major float32 feature matrix of shape ``[nrow, ncol]``
  * \param nrow           Number of rows
  * \param ncol           Number of features
- * \param use_cuda       1=predict on CUDA GPU, 0=predict on CPU
+ * \param use_cuda       Device mode: 0 = CPU, 1 = CUDA GPU, 2 = Metal GPU, 3 = auto (CUDA -> Metal -> CPU)
  * \param num_threads    CPU OpenMP thread count (<= 0 uses default)
  * \param[out] out_surv  Row-major output array of shape ``[nrow, num_times]``
  * \return 0 when succeed, -1 when failure happens
@@ -9754,7 +9754,7 @@ typedef void* CatSetForestHandle;
  * \param max_selected_items   Maximum cardinality of a learned token mask (``0`` = unlimited)
  * \param item_sampling_ratio  Stochastic per-split token subsampling ratio in ``(0, 1]``
  * \param min_item_frequency   Minimum fraction of node rows containing a token in ``[0, 1)``
- * \param use_cuda             ``1`` to train on CUDA GPU, ``0`` for CPU
+ * \param use_cuda             Device mode: ``0`` for CPU, ``1`` for CUDA GPU, ``2`` for Metal GPU, ``3`` for auto (CUDA -> Metal -> CPU)
  * \param gpu_device_id        CUDA device index
  * \param seed                 PRNG seed
  * \param num_threads          OpenMP thread count (``<= 0`` for default)
@@ -9815,7 +9815,7 @@ FALCATA_C_EXPORT int FLC_CatSetForestFree(CatSetForestHandle handle);
  * \param set_vocab_sizes    Array of ``num_set_features`` vocabulary sizes
  * \param num_set_features   Number of categorical-set features (must match model)
  * \param raw_score          ``1`` to return raw margin scores, ``0`` for probabilities / regression values
- * \param use_cuda           ``1`` for CUDA batch prediction, ``0`` for CPU
+ * \param use_cuda           Device mode: ``0`` for CPU, ``1`` for CUDA GPU, ``2`` for Metal GPU, ``3`` for auto (CUDA -> Metal -> CPU)
  * \param num_threads        OpenMP thread count (``<= 0`` for default)
  * \param[out] out_preds     Output array of length ``nrow`` (or ``nrow * num_class`` for multiclass)
  * \return 0 when succeed, -1 when failure happens

@@ -1402,6 +1402,11 @@ class ObliquePool:
                 return torch.cat([orig_cast, z_cast], dim=1)
             raise TypeError(f"Unsupported CUDA array type for explicit cast concatenation: {type(matrix).__name__}")
 
+        if dev_key == "cuda":
+            raise ValueError(
+                "ObliquePool.transform(device='cuda') requires a CUDA device array "
+                "(e.g., CuPy array or CUDA PyTorch tensor); got a host array."
+            )
         if not isinstance(matrix, np.ndarray):
             matrix = np.asarray(matrix)
         n = matrix.shape[0]
