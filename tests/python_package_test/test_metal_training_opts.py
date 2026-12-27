@@ -12,30 +12,12 @@ import numpy as np
 import pytest
 
 import falcata as lgb
+from falcata.basic import _has_metal_predictor
 
-
-def _metal_available() -> bool:
-    try:
-        X = np.array([[0.0, 1.0], [1.0, 0.0], [2.0, 2.0], [3.0, 3.0]], dtype=np.float32)
-        y = np.array([0.0, 1.0, 0.0, 1.0], dtype=np.float32)
-        ds = lgb.Dataset(X, label=y, params={"device_type": "metal"}, free_raw_data=False).construct()
-        lgb.train(
-            {
-                "objective": "regression",
-                "device_type": "metal",
-                "min_data_in_leaf": 1,
-                "verbose": -1,
-                "metric": "None",
-            },
-            ds,
-            num_boost_round=1,
-        )
-        return True
-    except Exception:
-        return False
-
-
-pytestmark = pytest.mark.skipif(not _metal_available(), reason="Metal backend not available")
+pytestmark = pytest.mark.skipif(
+    not _has_metal_predictor(),
+    reason="Requires Apple Silicon Metal backend",
+)
 
 
 def _tree_md5(bst: lgb.Booster) -> str:
