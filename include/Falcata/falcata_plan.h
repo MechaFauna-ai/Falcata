@@ -184,6 +184,10 @@ struct FalcataPlan {
   bool rowdata_4bit = true;         // key: rowdata_4bit
   // GPU dense-matrix binning during dataset construction
   bool gpu_construct = true;        // key: gpu_construct
+  // integrated GPUs that read ordinary host memory in place (CUDADeviceSharesHostMemory: Jetson AGX Thor): page-locked
+  // host blocks are registered malloc memory instead of cudaHostAlloc's. No effect on any other device. Off: the
+  // discrete-GPU handling. Only where bytes live changes: bit-identical.
+  bool unified_memory = true;       // key: unified_memory
   // GPU binning: the page-locked staging blocks stay in a process-wide pool for
   // the next construct (off: page-locked and freed by every construct). Holds
   // the ring (~1.5 GB on the Numerai split) after the first construct.

@@ -89,7 +89,7 @@ CUDASingleGPUTreeLearner::~CUDASingleGPUTreeLearner() {
     (void)cudaStreamDestroy(nccl_stream_);
   }
   if (readback_staging_ != nullptr) {
-    cudaFreeHost(readback_staging_);
+    FreePinnedHost(readback_staging_);
   }
   if (tree_record_done_event_ != nullptr) {
     cudaEventDestroy(tree_record_done_event_);
@@ -97,17 +97,17 @@ CUDASingleGPUTreeLearner::~CUDASingleGPUTreeLearner() {
 #ifdef FALCATA_HYBRID_GRAPH_SUPPORTED
   device_level_graphs_.clear();
   if (pinned_device_level_journal_ != nullptr) {
-    cudaFreeHost(pinned_device_level_journal_);
+    FreePinnedHost(pinned_device_level_journal_);
   }
   if (pinned_selective_prefix_split_infos_ != nullptr) {
-    cudaFreeHost(pinned_selective_prefix_split_infos_);
+    FreePinnedHost(pinned_selective_prefix_split_infos_);
   }
   if (pinned_device_level_flag_ != nullptr) {
-    cudaFreeHost(pinned_device_level_flag_);
+    FreePinnedHost(pinned_device_level_flag_);
   }
   ReleaseSelectiveR3LiveBuffers();
   if (r3_live_flag_pinned_ != nullptr) {
-    cudaFreeHost(r3_live_flag_pinned_);
+    FreePinnedHost(r3_live_flag_pinned_);
   }
   if (device_level_select_event_ != nullptr) {
     cudaEventDestroy(device_level_select_event_);
@@ -137,7 +137,7 @@ CUDASingleGPUTreeLearner::~CUDASingleGPUTreeLearner() {
       cudaFree(r3_device_blob_[path]);
     }
     if (r3_pinned_blob_[path] != nullptr) {
-      cudaFreeHost(r3_pinned_blob_[path]);
+      FreePinnedHost(r3_pinned_blob_[path]);
     }
   }
   if (r3_par_state_ != nullptr) {
@@ -156,10 +156,10 @@ CUDASingleGPUTreeLearner::~CUDASingleGPUTreeLearner() {
     cudaStreamDestroy(multiclass_exec_stream_);
   }
   if (pinned_multiclass_root_sums_ != nullptr) {
-    cudaFreeHost(pinned_multiclass_root_sums_);
+    FreePinnedHost(pinned_multiclass_root_sums_);
   }
   if (pinned_post_prune_leaf_val_ != nullptr) {
-    cudaFreeHost(pinned_post_prune_leaf_val_);
+    FreePinnedHost(pinned_post_prune_leaf_val_);
   }
 }
 
@@ -2005,7 +2005,7 @@ bool CUDASingleGPUTreeLearner::EnsureReadbackStaging(const size_t bytes) {
   }
   if (readback_staging_bytes_ < bytes) {
     if (readback_staging_ != nullptr) {
-      CUDASUCCESS_OR_FATAL(cudaFreeHost(readback_staging_));
+      CUDASUCCESS_OR_FATAL(FreePinnedHost(readback_staging_));
     }
     // sized for the largest tree-end readback up front (the tree's pooled slab), so it is allocated once
     const size_t capacity = std::max(bytes, CUDATree::PooledDeviceBufferSize(config_->num_leaves));
@@ -4911,11 +4911,11 @@ bool CUDASingleGPUTreeLearner::SetupDeviceLevels(const int num_levels, const boo
   cuda_device_level_journal_.ResizeDiscard(device_level_journal_size_);
   SetCUDAMemory<int>(cuda_device_level_journal_.RawData(), 0, device_level_journal_size_, __FILE__, __LINE__);
   if (pinned_device_level_journal_ != nullptr) {
-    cudaFreeHost(pinned_device_level_journal_);
+    FreePinnedHost(pinned_device_level_journal_);
     pinned_device_level_journal_ = nullptr;
   }
-  if (cudaHostAlloc(reinterpret_cast<void**>(&pinned_device_level_journal_),
-                    device_level_journal_size_ * sizeof(int), cudaHostAllocDefault) != cudaSuccess) {
+  if (AllocatePinnedHost(reinterpret_cast<void**>(&pinned_device_level_journal_),
+                    device_level_journal_size_ * sizeof(int)) != cudaSuccess) {
     return false;
   }
   if (device_level_select_event_ == nullptr) {
@@ -6678,10 +6678,10 @@ void CUDASingleGPUTreeLearner::SelectiveR3ShadowLaunch(const std::vector<int>& c
     r3_record_capacity_ = std::max(4 * num_leaves, 2 * (num_records + num_leaves));
     for (int path = 0; path < 2; ++path) {
       CUDASUCCESS_OR_FATAL(cudaFree(r3_device_blob_[path]));
-      CUDASUCCESS_OR_FATAL(cudaFreeHost(r3_pinned_blob_[path]));
+      CUDASUCCESS_OR_FATAL(FreePinnedHost(r3_pinned_blob_[path]));
       SelectiveR3BlobConfig(nullptr, num_leaves, r3_record_capacity_, &bytes, path == 1);
       CUDASUCCESS_OR_FATAL(cudaMalloc(&r3_device_blob_[path], bytes));
-      CUDASUCCESS_OR_FATAL(cudaHostAlloc(&r3_pinned_blob_[path], bytes, cudaHostAllocDefault));
+      CUDASUCCESS_OR_FATAL(AllocatePinnedHost(&r3_pinned_blob_[path], bytes));
     }
   }
   const size_t order_bytes = 6 * (static_cast<size_t>(num_leaves) + 2) * sizeof(int);
@@ -7137,11 +7137,11 @@ bool CUDASingleGPUTreeLearner::TrainSelectiveDevicePrefix(CUDATree* tree, std::v
   }
   if (pinned_selective_prefix_split_infos_count_ < static_cast<size_t>(max_splits)) {
     if (pinned_selective_prefix_split_infos_ != nullptr) {
-      CUDASUCCESS_OR_FATAL(cudaFreeHost(pinned_selective_prefix_split_infos_));
+      CUDASUCCESS_OR_FATAL(FreePinnedHost(pinned_selective_prefix_split_infos_));
       pinned_selective_prefix_split_infos_ = nullptr;
     }
-    CUDASUCCESS_OR_FATAL(cudaHostAlloc(&pinned_selective_prefix_split_infos_,
-                                       static_cast<size_t>(max_splits) * sizeof(CUDASplitInfo), cudaHostAllocDefault));
+    CUDASUCCESS_OR_FATAL(AllocatePinnedHost(&pinned_selective_prefix_split_infos_,
+                                       static_cast<size_t>(max_splits) * sizeof(CUDASplitInfo)));
     pinned_selective_prefix_split_infos_count_ = static_cast<size_t>(max_splits);
   }
   if (!SetupSelectiveFlag()) {
@@ -7296,7 +7296,7 @@ void CUDASingleGPUTreeLearner::ReleaseSelectiveR3LiveBuffers() {
     r3_live_final_device_ = nullptr;
   }
   if (r3_live_final_pinned_ != nullptr) {
-    cudaFreeHost(r3_live_final_pinned_);
+    FreePinnedHost(r3_live_final_pinned_);
     r3_live_final_pinned_ = nullptr;
   }
   r3_live_rec_info_.Clear();
@@ -7356,12 +7356,12 @@ bool CUDASingleGPUTreeLearner::EnsureSelectiveR3LiveBuffers(const int num_leaves
       r3_live_final_device_ = nullptr;
     }
     if (r3_live_final_pinned_ != nullptr) {
-      CUDASUCCESS_OR_FATAL(cudaFreeHost(r3_live_final_pinned_));
+      CUDASUCCESS_OR_FATAL(FreePinnedHost(r3_live_final_pinned_));
       r3_live_final_pinned_ = nullptr;
     }
     SelectiveR3FinalPackConfig(nullptr, num_leaves, &r3_live_final_bytes_);
     if (cudaMalloc(&r3_live_final_device_, r3_live_final_bytes_) != cudaSuccess ||
-        cudaHostAlloc(&r3_live_final_pinned_, r3_live_final_bytes_, cudaHostAllocDefault) != cudaSuccess) {
+        AllocatePinnedHost(&r3_live_final_pinned_, r3_live_final_bytes_) != cudaSuccess) {
       return oom();
     }
     r3_live_num_leaves_ = num_leaves;
@@ -10458,10 +10458,10 @@ void CUDASingleGPUTreeLearner::StartTrainAsync(const score_t* gradients, const s
         }
         if (pinned_selective_prefix_split_infos_count_ < static_cast<size_t>(max_splits)) {
           if (pinned_selective_prefix_split_infos_ != nullptr) {
-            CUDASUCCESS_OR_FATAL(cudaFreeHost(pinned_selective_prefix_split_infos_));
+            CUDASUCCESS_OR_FATAL(FreePinnedHost(pinned_selective_prefix_split_infos_));
             pinned_selective_prefix_split_infos_ = nullptr;
           }
-          CUDASUCCESS_OR_FATAL(cudaHostAlloc(&pinned_selective_prefix_split_infos_,
+          CUDASUCCESS_OR_FATAL(AllocatePinnedHost(&pinned_selective_prefix_split_infos_,
                                              static_cast<size_t>(max_splits) * sizeof(CUDASplitInfo),
                                              cudaHostAllocDefault));
           pinned_selective_prefix_split_infos_count_ = static_cast<size_t>(max_splits);
@@ -10478,8 +10478,8 @@ void CUDASingleGPUTreeLearner::StartTrainAsync(const score_t* gradients, const s
     state->sel_max_total_splits = config_->num_leaves - 1;
     if (root_sums_deferred_) {
       if (pinned_multiclass_root_sums_ == nullptr) {
-        CUDASUCCESS_OR_FATAL(cudaHostAlloc(reinterpret_cast<void**>(&pinned_multiclass_root_sums_),
-                                           2 * sizeof(double), cudaHostAllocDefault));
+        CUDASUCCESS_OR_FATAL(AllocatePinnedHost(reinterpret_cast<void**>(&pinned_multiclass_root_sums_),
+                                           2 * sizeof(double)));
       }
       cuda_smaller_leaf_splits_->PrefetchRootSumsAsync(pinned_multiclass_root_sums_, exec_stream);
       CUDASUCCESS_OR_FATAL(cudaEventRecord(multiclass_done_event_, exec_stream));
@@ -11952,14 +11952,14 @@ void CUDASingleGPUTreeLearner::ApplyPostPruneCUDA(CUDATree* tree, cudaStream_t s
       } else {
         SynchronizeCUDADevice(__FILE__, __LINE__);
       }
-      CUDASUCCESS_OR_FATAL(cudaFreeHost(pinned_post_prune_leaf_val_));
+      CUDASUCCESS_OR_FATAL(FreePinnedHost(pinned_post_prune_leaf_val_));
       pinned_post_prune_leaf_val_ = nullptr;
       pinned_post_prune_leaf_val_cap_ = 0;
     }
     const size_t cap = std::max<size_t>(static_cast<size_t>(new_num_leaves),
                                         std::max<size_t>(static_cast<size_t>(config_->num_leaves), 256));
-    CUDASUCCESS_OR_FATAL(cudaHostAlloc(reinterpret_cast<void**>(&pinned_post_prune_leaf_val_),
-                                       cap * sizeof(double), cudaHostAllocDefault));
+    CUDASUCCESS_OR_FATAL(AllocatePinnedHost(reinterpret_cast<void**>(&pinned_post_prune_leaf_val_),
+                                       cap * sizeof(double)));
     pinned_post_prune_leaf_val_cap_ = cap;
   }
   tree->SyncPostPrunedToCUDA(orig_num_cat, stream, pinned_post_prune_leaf_val_);
