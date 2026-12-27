@@ -13,10 +13,9 @@ import resource
 import time
 from pathlib import Path
 
+import falcata as flc
 import numpy as np
 from scipy.sparse import csr_matrix
-
-import falcata as flc
 
 
 def timed(fn):
@@ -36,87 +35,87 @@ def run(args):
     y = np.load(args.data / "y_train.npy")[: len(x)].ravel()
     sparse = csr_matrix(np.where(np.abs(x) < 1, 0, x))
     for case in ("dense", "root", "rf", "sparse", "cv", "shap", "saved"):
-        config = dict(
-            objective="binary",
-            device_type=args.device,
-            num_threads=args.threads,
-            verbosity=-1,
-            seed=1197,
-            deterministic=args.device == "cpu",
+        run_case(args, job, x, y, sparse, case)
+
+
+def run_case(args, job, x, y, sparse, case):
+    config = {
+        "objective": "binary",
+        "device_type": args.device,
+        "num_threads": args.threads,
+        "verbosity": -1,
+        "seed": 1197,
+        "deterministic": args.device == "cpu",
+    }
+    if case == "rf":
+        config.update(
+            boosting_type="rf",
+            bagging_fraction=0.8,
+            bagging_freq=1,
+            feature_fraction=0.8,
         )
-        if case == "rf":
-            config.update(
-                boosting_type="rf",
-                bagging_fraction=0.8,
-                bagging_freq=1,
-                feature_fraction=0.8,
+    if case == "root":
+        config.update(use_quantized_grad=False)
+    features = sparse if case == "sparse" else x
+    data, construct = timed(
+        lambda: flc.Dataset(features, label=y, params=config).construct()
+    )
+    if case == "cv":
+        results, fit = timed(
+            lambda: flc.cv(
+                config,
+                data,
+                num_boost_round=args.rounds,
+                nfold=3,
+                return_cvbooster=True,
             )
-        if case == "root":
-            config.update(use_quantized_grad=False)
-        features = sparse if case == "sparse" else x
-        data, construct = timed(
-            lambda: flc.Dataset(features, label=y, params=config).construct()
         )
-        if case == "cv":
-            results, fit = timed(
-                lambda: flc.cv(
-                    config,
-                    data,
-                    num_boost_round=args.rounds,
-                    nfold=3,
-                    return_cvbooster=True,
-                )
+        models = results["cvbooster"].boosters
+    else:
+        model, fit = timed(lambda: flc.train(config, data, num_boost_round=args.rounds))
+        models = [model]
+    load = 0
+    if case == "saved":
+        path = str(args.output / "model.txt")
+        models[0].save_model(path)
+        models[0], load = timed(lambda: flc.Booster(model_file=path))
+    sample = x[:1024]
+    for state in ("first", "warm"):
+        pred, predict = timed(
+            lambda: np.mean(
+                [
+                    m.predict(sample, device=args.device, pred_contrib=case == "shap")
+                    for m in models
+                ],
+                axis=0,
             )
-            models = results["cvbooster"].boosters
-        else:
-            model, fit = timed(
-                lambda: flc.train(config, data, num_boost_round=args.rounds)
-            )
-            models = [model]
-        load = 0
-        if case == "saved":
-            path = str(args.output / "model.txt")
-            models[0].save_model(path)
-            models[0], load = timed(lambda: flc.Booster(model_file=path))
-        sample = x[:1024]
-        for state in ("first", "warm"):
-            pred, predict = timed(
-                lambda: np.mean(
-                    [
-                        m.predict(
-                            sample, device=args.device, pred_contrib=case == "shap"
-                        )
-                        for m in models
-                    ],
-                    axis=0,
-                )
-            )
-            if not np.isfinite(pred).all():
-                raise ValueError(case)
-            name = f"{case}-{state}.npy"
-            np.save(args.output / name, pred)
-            if args.reference:
-                expected = np.load(args.reference / name)
-                if args.device == "cpu":
-                    np.testing.assert_array_equal(pred, expected)
-                else:
-                    np.testing.assert_allclose(pred, expected, rtol=1e-5, atol=1e-6)
-            record = dict(
-                job=job,
-                revision=args.revision,
-                case=case,
-                route=args.device,
-                threads=args.threads,
-                rows=len(x),
-                rounds=args.rounds,
-                state=state,
-                construct_ms=construct,
-                fit_ms=fit,
-                load_ms=load,
-                predict_ms=predict,
-                peak_kib=resource.getrusage(resource.RUSAGE_SELF).ru_maxrss,
-            )
-            print(json.dumps(record), flush=True)
+        )
+        if not np.isfinite(pred).all():
+            raise ValueError(case)
+        name = f"{case}-{state}.npy"
+        np.save(args.output / name, pred)
+        if args.reference:
+            expected = np.load(args.reference / name)
+            if args.device == "cpu":
+                np.testing.assert_array_equal(pred, expected)
+            else:
+                np.testing.assert_allclose(pred, expected, rtol=1e-5, atol=1e-6)
+        record = {
+            "job": job,
+            "revision": args.revision,
+            "case": case,
+            "route": args.device,
+            "threads": args.threads,
+            "rows": len(x),
+            "rounds": args.rounds,
+            "state": state,
+            "construct_ms": construct,
+            "fit_ms": fit,
+            "load_ms": load,
+            "predict_ms": predict,
+            "peak_kib": resource.getrusage(resource.RUSAGE_SELF).ru_maxrss,
+        }
+        print(json.dumps(record), flush=True)
 
 
 if __name__ == "__main__":
