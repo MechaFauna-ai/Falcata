@@ -94,7 +94,7 @@ std::string ParseOutcome(const std::string& parameters, std::vector<std::string>
 // deterministic=true maps to quant_mode=fixedpoint only when the user chose no mode: use_quantized_grad is such a
 // choice as much as quant_mode is. Config only: no device is touched.
 TEST(HostQuantization, DeterministicKeepsExplicitUseQuantizedGrad) {
-  const std::string base = "device_type=cuda deterministic=true ";
+  const std::string base = "device_type=cuda deterministic=true verbosity=0 ";
   const auto expect_mode = [&base](const std::string& extra, const std::string& mode, int contradictions) {
     SCOPED_TRACE(extra);
     std::vector<std::string> warnings;
@@ -115,6 +115,36 @@ TEST(HostQuantization, DeterministicKeepsExplicitUseQuantizedGrad) {
   expect_mode("use_quantized_grad=false quant_mode=fixedpoint", "fixedpoint", 1);
   expect_mode("use_quantized_grad=true quant_mode=none", "none", 1);
   expect_mode("use_quantized_grad=false quant_mode=none", "none", 0);
+
+  // Partial Config::Set preserves an explicit use_quantized_grad=false under deterministic=true,
+  // including when a subsequent update repeats quant_mode=auto.
+  Config cfg;
+  cfg.Set({{"device_type", "cuda"}, {"deterministic", "true"}, {"quant_mode", "auto"}, {"use_quantized_grad", "false"}});
+  EXPECT_EQ(cfg.ResolvedQuantMode(), QuantMode::kNone);
+  EXPECT_FALSE(cfg.use_quantized_grad);
+  cfg.Set({{"device_type", "cuda"}, {"learning_rate", "0.2"}});
+  EXPECT_EQ(cfg.ResolvedQuantMode(), QuantMode::kNone);
+  EXPECT_FALSE(cfg.use_quantized_grad);
+  cfg.Set({{"quant_mode", "auto"}});
+  EXPECT_EQ(cfg.ResolvedQuantMode(), QuantMode::kNone);
+  EXPECT_FALSE(cfg.use_quantized_grad);
+
+  // A boolean-only partial Config::Set requesting the opposite quantization state switches mode so
+  // Booster::ResetConfig's immutability check catches it.
+  cfg.Set({{"use_quantized_grad", "true"}});
+  EXPECT_EQ(cfg.ResolvedQuantMode(), QuantMode::kStochastic);
+  EXPECT_TRUE(cfg.use_quantized_grad);
+}
+
+// Oblivious trees under deterministic=true need the quantized mode: asking for non-quantized training is refused.
+TEST(HostQuantization, DeterministicObliviousRefusesUseQuantizedGradOff) {
+  std::vector<std::string> warnings;
+  const std::string base = "device_type=cuda deterministic=true tree_growth=oblivious max_depth=3";
+  EXPECT_EQ(0u, ParseOutcome(base, &warnings).find("ok:"));
+  const std::string outcome = ParseOutcome(base + " use_quantized_grad=false", &warnings);
+  EXPECT_EQ(0u, outcome.find("error:")) << outcome.substr(0, 200);
+  EXPECT_NE(std::string::npos, outcome.find("tree_growth=oblivious")) << outcome;
+  EXPECT_NE(std::string::npos, outcome.find("requires quantized gradients")) << outcome;
 }
 #endif  // USE_CUDA
 

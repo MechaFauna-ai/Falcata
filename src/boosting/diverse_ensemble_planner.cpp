@@ -556,11 +556,26 @@ bool BaseParamsDisallowSparseOblique(const ParamMap& canon_base,
          GetBoolParam(canon_base, "honest", false);
 }
 
+bool QuantizationIsOff(const ParamMap& canon_base) {
+  const std::string qmode = GetLowerStrNonNull(canon_base, "quant_mode", "");
+  if (!qmode.empty() && qmode != "auto") {
+    return qmode == "none";
+  }
+  const auto it = canon_base.find("use_quantized_grad");
+  if (it == canon_base.end() || it->second.IsNull()) {
+    return false;
+  }
+  if (it->second.kind == ParamValue::Kind::kString && ToLowerTrimmed(it->second.str_val).empty()) {
+    return false;
+  }
+  return !it->second.ParseBool();
+}
+
 bool BaseParamsDisallowOblivious(const ParamMap& canon_base,
                                  const std::string& default_device_lower,
                                  const char* caller) {
   const std::string dev = GetLowerStrNonNull(canon_base, "device_type", default_device_lower);
-  const std::string qmode = GetLowerStr(canon_base, "quant_mode", "");
+  const std::string mvp = GetLowerStrNonNull(canon_base, "missing_value_policy", "");
   const bool det = GetBoolParam(canon_base, "deterministic", false);
   return GetBoolParam(canon_base, "linear_tree", false) ||
          GetLowerStr(canon_base, "tree_mode", "") == "vector_leaf" ||
@@ -568,8 +583,9 @@ bool BaseParamsDisallowOblivious(const ParamMap& canon_base,
          GetTruthy(canon_base, "interaction_constraints") ||
          GetTruthy(canon_base, "feature_contri") ||
          GetTruthy(canon_base, "forcedsplits_filename") ||
+         (!mvp.empty() && mvp != "default_direction") ||
          GetDoubleOrDefault(canon_base, "post_prune_gamma", 0.0, caller) > 0.0 ||
-         (det && dev != "cpu" && qmode == "none");
+         (det && IsCudaDeviceName(dev) && QuantizationIsOff(canon_base));
 }
 
 bool BaseParamsHaveFixedWidth(const ParamMap& canon_base) {

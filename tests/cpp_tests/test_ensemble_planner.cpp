@@ -328,6 +328,28 @@ TEST(EnsemblePlanner, ClassifySpecsArchetypesAliasesAndCompatRules) {
 
   EXPECT_NE(sflags[2] & Falcata::kSpecOutFilterOblivious, 0u);
   EXPECT_NE(sflags[4] & Falcata::kSpecOutHasRfBreimanLeaves, 0u);
+
+  // Deterministic non-quantized oblivious filtering applies to CUDA (via quant_mode or use_quantized_grad)
+  // and does NOT exclude oblivious members on Metal or CPU.
+  const auto disallow_obliv = [](const char* dev, const char* base) {
+    const char* n1[] = {"obliv"};
+    const char* p1[] = {"tree_growth=oblivious"};
+    int32_t a1[1] = {}, b1[1] = {};
+    uint32_t sf1[1] = {}, cf = 0u;
+    EXPECT_EQ(FLC_EnsembleClassifySpecs("binary", dev, base, 1, n1, p1, nullptr, nullptr, a1, b1, sf1, &cf), 0);
+    return (cf & Falcata::kCompatDisallowOblivious) != 0u && (sf1[0] & Falcata::kSpecOutFilterOblivious) != 0u;
+  };
+  EXPECT_FALSE(disallow_obliv("cuda", "deterministic=true"));
+  EXPECT_FALSE(disallow_obliv("cuda", "deterministic=true quant_mode=auto"));
+  EXPECT_FALSE(disallow_obliv("cuda", "deterministic=true use_quantized_grad="));
+  EXPECT_TRUE(disallow_obliv("cuda", "deterministic=true use_quantized_grad=false"));
+  EXPECT_TRUE(disallow_obliv("cuda", "deterministic=true quant_mode=auto use_quantized_grad=false"));
+  EXPECT_TRUE(disallow_obliv("cuda", "deterministic=true quant_mode=none use_quantized_grad=true"));
+  EXPECT_FALSE(disallow_obliv("cuda", "deterministic=true quant_mode=fixedpoint use_quantized_grad=false"));
+  EXPECT_FALSE(disallow_obliv("metal", "deterministic=true use_quantized_grad=false"));
+  EXPECT_FALSE(disallow_obliv("metal", "deterministic=true quant_mode=none"));
+  EXPECT_TRUE(disallow_obliv("metal", "deterministic=true quant_mode=none missing_value_policy=local_imputation"));
+  EXPECT_FALSE(disallow_obliv("cpu", "deterministic=true use_quantized_grad=false"));
   EXPECT_NE(sflags[11] & Falcata::kSpecOutIsSparseOblique, 0u);
   EXPECT_NE(sflags[11] & Falcata::kSpecOutGroupSparseOblique, 0u);
   EXPECT_NE(sflags[13] & Falcata::kSpecOutIsLinear, 0u);

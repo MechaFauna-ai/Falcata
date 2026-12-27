@@ -16,10 +16,18 @@ the dates each version was published on [PyPI](https://pypi.org/project/falcata/
 - Fixed: with `device_type=cuda` and `deterministic=true`, an explicit
   `use_quantized_grad=false` was ignored and the model was trained with
   `quant_mode=fixedpoint`. It now trains without quantization, on the deterministic
-  histograms. Models of runs that set both change; leave `use_quantized_grad` unset
-  to keep the fixed-point model. Such a run with `tree_growth=oblivious` now stops
-  with an error, as with `quant_mode=none`. A warning is logged when
-  `use_quantized_grad` contradicts `quant_mode`, which still wins.
+  histograms. Models change for runs on CUDA that set `deterministic=true` and
+  `use_quantized_grad=false` and leave `quant_mode` unset or `auto`; leave
+  `use_quantized_grad` unset too to keep the fixed-point model. This includes
+  `DiverseEnsemble`, which then also leaves oblivious members (including
+  `oblivious_sparse_pruned`) out of its automatic catalogue on CUDA, while Metal
+  keeps oblivious members when `missing_value_policy` is default. An oblivious tree
+  that you ask for yourself on CUDA now stops such a run with an error. Resetting
+  `use_quantized_grad` to the opposite value via `reset_parameter` now raises an
+  error on CPU and CUDA instead of being ignored, LightGBM model files without
+  `quant_mode` no longer expose their default `use_quantized_grad=0` in
+  `Booster.params`, and a warning is logged when `use_quantized_grad` contradicts
+  `quant_mode`, which still wins.
 
 ## [1.5.0] - 2026-12-24
 

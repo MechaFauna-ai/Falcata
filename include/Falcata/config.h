@@ -1744,6 +1744,11 @@ struct Config {
   // the guard.
   bool quant_bins_from_auto = false;
 
+  // Preserve whether the caller explicitly chose quant_mode or use_quantized_grad
+  // across partial Config::Set() calls so deterministic=true does not overwrite an
+  // explicit non-quantized choice on a subsequent unrelated parameter update.
+  bool quant_mode_from_user = false;
+
   // Preserve the automatic step-limit policy across partial parameter resets;
   // serialize the policy (-1), not the learning-rate-specific resolved cap.
   bool max_delta_step_from_auto = false;

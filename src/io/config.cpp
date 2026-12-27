@@ -697,6 +697,24 @@ void Config::Set(const std::unordered_map<std::string, std::string>& params) {
   if ((quant_bins_it != params.end() && !quant_bins_it->second.empty()) || num_grad_quant_bins == 0) {
     quant_bins_from_auto = (num_grad_quant_bins == 0);
   }
+  bool use_quantized_grad_requested = false;
+  const bool names_use_quantized_grad = GetBool(params, "use_quantized_grad", &use_quantized_grad_requested);
+  const auto qm_set_it = params.find("quant_mode");
+  std::string raw_qm_set = (qm_set_it != params.end()) ? Common::Trim(qm_set_it->second) : std::string();
+  std::transform(raw_qm_set.begin(), raw_qm_set.end(), raw_qm_set.begin(),
+                 [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+  const bool names_quant_mode_set = !raw_qm_set.empty() && raw_qm_set != std::string("auto");
+  if (names_use_quantized_grad && !names_quant_mode_set && raw_qm_set != std::string("auto")) {
+    // A partial Config::Set() naming only use_quantized_grad without quant_mode must be allowed to
+    // change away from a previously resolved quant_mode so Booster::ResetConfig rejects the switch.
+    const bool prev_quant = (quant_mode != std::string("none") && quant_mode != std::string("auto"));
+    if (use_quantized_grad_requested != prev_quant) {
+      quant_mode = std::string("auto");
+    }
+  }
+  if (names_quant_mode_set || names_use_quantized_grad) {
+    quant_mode_from_user = true;
+  }
   ResolveFalcataParams();
 
   GetAucMuWeights();
@@ -1635,7 +1653,7 @@ void Config::CheckParamConflict(const std::unordered_map<std::string, std::strin
   std::transform(raw_qm.begin(), raw_qm.end(), raw_qm.begin(),
                  [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
   const bool names_quant_mode = !raw_qm.empty() && raw_qm != std::string("auto");
-  const bool quant_mode_chosen_by_user = names_quant_mode || names_use_quantized_grad;
+  const bool quant_mode_chosen_by_user = quant_mode_from_user;
   if (names_quant_mode && names_use_quantized_grad &&
       use_quantized_grad_requested != (quant_mode != std::string("none"))) {
     Log::Warning("use_quantized_grad=%s contradicts quant_mode=%s: quant_mode wins.",

@@ -2464,3 +2464,69 @@ def test_diverse_ensemble_cuda_heterogeneous_selective_oblivious_giant_leaves():
         seed=42,
     ).fit(X, y)
     np.testing.assert_allclose(ens_sub2.predict(X), ens_sub1.predict(X), rtol=1e-5, atol=1e-5)
+
+
+@cuda_only
+def test_deterministic_cuda_use_quantized_grad_off_matches_quant_mode_none():
+    """Turning quantization off by either name gives one standard catalog, without its oblivious members."""
+    rng = np.random.default_rng(7)
+    X = rng.standard_normal((600, 5)).astype(np.float32)
+    y = (X[:, 0] + 0.5 * rng.standard_normal(600) > 0).astype(np.float32)
+    base = {"deterministic": True, "verbosity": -1}
+
+    def catalog(off):
+        ens = flc.DiverseEnsemble(
+            task="binary",
+            preset="standard",
+            nfold=2,
+            num_boost_round=5,
+            device_type="cuda",
+            base_params={**base, **off},
+        )
+        ens.fit(X, y)
+        return [sp.name for sp in ens.specs_]
+
+    by_mode = catalog({"quant_mode": "none"})
+    assert catalog({"use_quantized_grad": False}) == by_mode
+    assert not any("oblivious" in name for name in by_mode)
+    assert any("oblivious" in name for name in catalog({}))
+
+    # an oblivious member asked for explicitly is still refused
+    oblivious = [{"tree_growth": "oblivious", "max_depth": 3}]
+    for off in ({"quant_mode": "none"}, {"use_quantized_grad": False}):
+        with pytest.raises(flc.basic.FalcataError, match="requires quantized gradients"):
+            flc.Ensemble({**base, **off, "objective": "binary"}, members=oblivious, num_boost_round=3).fit(X, y)
+
+    # training twice with deterministic=True, use_quantized_grad=False is bit-identical and matches quant_mode="none"
+    train_base = {
+        "objective": "binary",
+        "device_type": "cuda",
+        "deterministic": True,
+        "num_leaves": 15,
+        "verbosity": -1,
+    }
+    m_off_1 = flc.train({**train_base, "use_quantized_grad": False}, flc.Dataset(X, label=y), num_boost_round=5)
+    m_off_2 = flc.train({**train_base, "use_quantized_grad": False}, flc.Dataset(X, label=y), num_boost_round=5)
+    m_none = flc.train({**train_base, "quant_mode": "none"}, flc.Dataset(X, label=y), num_boost_round=5)
+    assert m_off_1.model_to_string() == m_off_2.model_to_string()
+    assert m_off_1.model_to_string() == m_none.model_to_string()
+
+    # sparse-pruned imbalanced catalog must also filter out oblivious_sparse_pruned
+    X_sparse = np.full((len(X), 15), np.nan, dtype=np.float32)
+    X_sparse[:6, :] = 1.0
+    X_imb = np.hstack([X, X_sparse])
+    y_imb = np.zeros(len(X), dtype=np.float32)
+    y_imb[:40] = 1.0
+    ens_sp = flc.DiverseEnsemble(
+        task="binary",
+        preset="standard",
+        nfold=2,
+        num_boost_round=4,
+        device_type="cuda",
+        sparse_pruning=True,
+        imbalance=True,
+        base_params={**base, "use_quantized_grad": False},
+    ).fit(X_imb, y_imb)
+    assert ens_sp.sparse_pruning_applied_
+    assert any(sp.sparse_pruned for sp in ens_sp.specs_)
+    assert not any("oblivious" in sp.name for sp in ens_sp.specs_)

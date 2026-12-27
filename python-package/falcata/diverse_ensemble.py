@@ -3984,21 +3984,26 @@ class DiverseEnsemble:
                     for sp_so in so_specs:
                         sp_so.params.pop("min_sum_hessian_in_leaf", None)
                 self.specs_.extend(so_specs)
-            if (plan["disallow_oblivious"] or plan["strip_rf_breiman_leaves"]) and self.specs_:
+
+            def _filter_catalog_specs(specs: List[ModelSpec]) -> List[ModelSpec]:
+                if not (plan["disallow_oblivious"] or plan["strip_rf_breiman_leaves"]) or not specs:
+                    return specs
                 _, _, filt_sflags, _ = _classify_specs_native(
-                    self.specs_, base_params, task=self.task, default_device_type=self.effective_device_type_
+                    specs, base_params, task=self.task, default_device_type=self.effective_device_type_
                 )
-                cleaned_specs: List[ModelSpec] = []
-                for sp, sf in zip(self.specs_, filt_sflags, strict=True):
+                cleaned: List[ModelSpec] = []
+                for sp_item, sf in zip(specs, filt_sflags, strict=True):
                     sfi = int(sf)
                     if sfi & _SPEC_OUT_FILTER_OBLIVIOUS:
                         continue
                     if plan["strip_rf_breiman_leaves"] and (sfi & _SPEC_OUT_HAS_RF_BREIMAN_LEAVES):
-                        new_p = {k: v for k, v in sp.params.items() if k != "rf_breiman_leaves"}
-                        cleaned_specs.append(dataclasses.replace(sp, params=new_p))
+                        new_p = {k: v for k, v in sp_item.params.items() if k != "rf_breiman_leaves"}
+                        cleaned.append(dataclasses.replace(sp_item, params=new_p))
                     else:
-                        cleaned_specs.append(sp)
-                self.specs_ = cleaned_specs
+                        cleaned.append(sp_item)
+                return cleaned
+
+            self.specs_ = _filter_catalog_specs(self.specs_)
         if self.task != "binary" and any(
             isinstance(sp.rows, (BalancedRUS, BalancedROS)) or sp.tomek for sp in self.specs_
         ):
@@ -4431,6 +4436,7 @@ class DiverseEnsemble:
                     if plan["base_has_min_sum_hessian_in_leaf"]:
                         for sp_s in sp_specs:
                             sp_s.params.pop("min_sum_hessian_in_leaf", None)
+                    sp_specs = _filter_catalog_specs(sp_specs)
                     for sp_s in sp_specs:
                         new_idx = len(self.specs_)
                         self.specs_.append(sp_s)
