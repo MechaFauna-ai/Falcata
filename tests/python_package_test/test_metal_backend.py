@@ -482,19 +482,21 @@ def test_metal_multiclass_unsplittable_continues_cleanly() -> None:
     """Concurrent Metal multiclass must pop discarded trees via PopModelTree without crashing."""
     rng = np.random.default_rng(15)
     X = rng.normal(size=(4000, 6)).astype(np.float32)
-    y = rng.integers(0, 4, size=4000)
-    # High min_gain_to_split lets early rounds split or stop cleanly; flc.train continues calling update().
+    y = ((X[:, 0] > 0.0).astype(int) + 2 * (X[:, 1] > 0.0).astype(int)).astype(int)
+    # High min_gain_to_split lets initial rounds split, then stops cleanly while flc.train keeps calling update().
     b = _train(
         X,
         y,
         "metal",
-        rounds=10,
+        rounds=15,
         objective="multiclass",
         num_class=4,
         max_depth=4,
         num_leaves=15,
-        min_gain_to_split=5.0,
+        min_gain_to_split=50.0,
+        learning_rate=0.5,
     )
+    assert 0 < b.current_iteration() < 15
     preds = b.predict(X[:100], device="cpu")
     assert preds.shape == (100, 4)
     assert np.all(np.isfinite(preds))

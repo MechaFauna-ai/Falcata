@@ -2881,14 +2881,14 @@ void MetalTreeLearner::EvaluateCpuAndReduceSplits(
         const uint32_t* wcol = wide_cols_[wi].data();
         if (root_implicit_iota_ && leaf == 0) {
           for (data_size_t i = 0; i < leaf_cnt; ++i) {
-            uint16_t b = wcol[i];
+            uint32_t b = wcol[i];
             wide_hist[2 * b] += gradients_[i];
             wide_hist[2 * b + 1] += hessians_[i];
           }
         } else {
           for (data_size_t i = 0; i < leaf_cnt; ++i) {
             data_size_t r = idx_ptr[i];
-            uint16_t b = wcol[r];
+            uint32_t b = wcol[r];
             wide_hist[2 * b] += gradients_[r];
             wide_hist[2 * b + 1] += hessians_[r];
           }
@@ -3538,7 +3538,7 @@ void MetalTreeLearner::ApplyForcedSplits(Tree* tree_ptr,
       const uint32_t* wcol = wide_cols_[wi].data();
       if (root_implicit_iota_ && leaf == 0) {
         for (data_size_t i = 0; i < leaf_cnt; ++i) {
-          uint16_t b = wcol[i];
+          uint32_t b = wcol[i];
           local_hist[2 * b] += gradients_[i];
           local_hist[2 * b + 1] += hessians_[i];
         }
@@ -3546,7 +3546,7 @@ void MetalTreeLearner::ApplyForcedSplits(Tree* tree_ptr,
         const data_size_t* idx_ptr = metal_->indices_ptr + leaf_begin_[leaf];
         for (data_size_t i = 0; i < leaf_cnt; ++i) {
           data_size_t r = idx_ptr[i];
-          uint16_t b = wcol[r];
+          uint32_t b = wcol[r];
           local_hist[2 * b] += gradients_[r];
           local_hist[2 * b + 1] += hessians_[r];
         }
@@ -3837,11 +3837,9 @@ Tree* MetalTreeLearner::Train(const score_t* gradients, const score_t* hessians,
     ApplyForcedSplits(tree_ptr, active_gpu_feats, cat_act_indices, active_wide_feats,
                       skip_gpu_split, gpu_cat_split_valid, use_gpu_argmax, &cur_depth);
   }
-  const int batch_mult = (config_->max_depth > 0) ? 1 : 4;
-
-  // Phase 1: Level-Batched GPU Growth
+  // Phase 1: Level-Batched GPU Growth (only when max_depth <= 20 and 2^max_depth <= num_leaves + 1)
   while (allow_level_batch && !frontier.empty() &&
-         (tree_ptr->num_leaves() + batch_mult * static_cast<int>(frontier.size()) <= config_->num_leaves)) {
+         (tree_ptr->num_leaves() + static_cast<int>(frontier.size()) <= config_->num_leaves)) {
     std::vector<int> leaves_to_split;
     leaves_to_split.reserve(frontier.size());
     for (int lid : frontier) {
