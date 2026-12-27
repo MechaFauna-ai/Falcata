@@ -628,15 +628,15 @@ CUDAEnsembleTrainer::CUDAEnsembleTrainer(const Dataset* train_data, const std::s
   }
 
   // Pinned buffers for bag metadata ([2*w] = active_cnt, [2*w+1] = first_active) and metric reductions.
-  CUDASUCCESS_OR_FATAL(cudaHostAlloc(reinterpret_cast<void**>(&pinned_bag_meta_),
+  CUDASUCCESS_OR_FATAL(AllocatePinnedHost(reinterpret_cast<void**>(&pinned_bag_meta_),
                                      sizeof(data_size_t) * 2 * static_cast<size_t>(kMaxConcurrentSlots),
                                      cudaHostAllocMapped));
   CUDASUCCESS_OR_FATAL(cudaHostGetDevicePointer(reinterpret_cast<void**>(&mapped_bag_meta_dev_),
                                                 pinned_bag_meta_, 0));
   cuda_metric_buf_.Resize(members_.size());
   cuda_loss_block_sums_.Resize(static_cast<size_t>(kMaxConcurrentSlots) * kEnsembleSumBlocks);
-  CUDASUCCESS_OR_FATAL(cudaHostAlloc(reinterpret_cast<void**>(&pinned_metric_sums_),
-                                     sizeof(double) * members_.size(), cudaHostAllocDefault));
+  CUDASUCCESS_OR_FATAL(AllocatePinnedHost(reinterpret_cast<void**>(&pinned_metric_sums_),
+                                     sizeof(double) * members_.size()));
 }
 
 CUDAEnsembleTrainer::~CUDAEnsembleTrainer() {
@@ -677,10 +677,10 @@ CUDAEnsembleTrainer::~CUDAEnsembleTrainer() {
     }
   }
   if (pinned_bag_meta_ != nullptr) {
-    (void)cudaFreeHost(pinned_bag_meta_);
+    (void)FreePinnedHost(pinned_bag_meta_);
   }
   if (pinned_metric_sums_ != nullptr) {
-    (void)cudaFreeHost(pinned_metric_sums_);
+    (void)FreePinnedHost(pinned_metric_sums_);
   }
 }
 

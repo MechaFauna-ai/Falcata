@@ -139,7 +139,7 @@ CUDAHistogramConstructor::~CUDAHistogramConstructor() {
     gpuAssert(cudaEventDestroy(prev_tree_done_event_), __FILE__, __LINE__);
   }
   if (prefill_pinned_ != nullptr) {
-    gpuAssert(cudaFreeHost(prefill_pinned_), __FILE__, __LINE__);
+    gpuAssert(FreePinnedHost(prefill_pinned_), __FILE__, __LINE__);
   }
 }
 
@@ -202,13 +202,7 @@ void CUDAHistogramConstructor::InitFeatureMetaInfo(const Dataset* train_data, co
     }
   }
   construct_reg_bins_ = RegisterHistogramEligible(reg_hist_enabled, !feature_num_bins_.empty(), max_num_bin);
-  if (construct_reg_bins_) {
-    int device = 0;
-    int integrated = 0;
-    CUDASUCCESS_OR_FATAL(cudaGetDevice(&device));
-    CUDASUCCESS_OR_FATAL(cudaDeviceGetAttribute(&integrated, cudaDevAttrIntegrated, device));
-    fixed_reg_bins_ = integrated == 0;
-  }
+  fixed_hist_planes_ = GetCUDAHardware().integrated;
 }
 
 void LaunchInterleaveGradHessKernel(
@@ -1279,9 +1273,9 @@ void CUDAHistogramConstructor::LaunchCompactFill(
       // grow pinned staging (rare; sizes are KB-scale)
       const size_t need = ((*pin_off + bytes) * 2 + 4095) & ~static_cast<size_t>(4095);
       void* fresh = nullptr;
-      CUDASUCCESS_OR_FATAL(cudaHostAlloc(&fresh, need, cudaHostAllocDefault));
+      CUDASUCCESS_OR_FATAL(AllocatePinnedHost(&fresh, need));
       if (prefill_pinned_ != nullptr) {
-        CUDASUCCESS_OR_FATAL(cudaFreeHost(prefill_pinned_));
+        CUDASUCCESS_OR_FATAL(FreePinnedHost(prefill_pinned_));
       }
       prefill_pinned_ = fresh;
       prefill_pinned_bytes_ = need;
@@ -2346,9 +2340,9 @@ void CUDAHistogramConstructor::PrefillNextCompactView(
   if (total_pinned_bytes > prefill_pinned_bytes_) {
     const size_t need = (total_pinned_bytes * 2 + 4095) & ~static_cast<size_t>(4095);
     void* fresh = nullptr;
-    CUDASUCCESS_OR_FATAL(cudaHostAlloc(&fresh, need, cudaHostAllocDefault));
+    CUDASUCCESS_OR_FATAL(AllocatePinnedHost(&fresh, need));
     if (prefill_pinned_ != nullptr) {
-      CUDASUCCESS_OR_FATAL(cudaFreeHost(prefill_pinned_));
+      CUDASUCCESS_OR_FATAL(FreePinnedHost(prefill_pinned_));
     }
     prefill_pinned_ = fresh;
     prefill_pinned_bytes_ = need;

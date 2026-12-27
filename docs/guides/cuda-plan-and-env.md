@@ -168,6 +168,7 @@ All boolean keys default to `on` (`true`) unless noted otherwise.
 | Key | Default | Description |
 | --- | --- | --- |
 | `gpu_construct` | `on` | GPU dense-matrix binning during `Dataset` construction. |
+| `unified_memory` | `on` | On integrated GPUs that read ordinary host memory in place (Jetson AGX Thor): register malloc memory instead of calling `cudaHostAlloc`. No effect on discrete GPUs. |
 | `construct_staging_pool` | `on` | Reuse page-locked staging blocks across `Dataset` constructions. |
 | `construct_h2d_overlap` | `on` | Overlap H2D chunk uploads with GPU binning on a separate stream. |
 | `construct_tile_bin` | `on` | Coalesced shared-memory tile binning for row-major int8/uint8 inputs. |

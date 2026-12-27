@@ -33,7 +33,7 @@ class NCCLGBDTComponent: public NCCLInfo {
 
   ~NCCLGBDTComponent() {
     if (cuda_bag_pinned_cnt_ != nullptr) {
-      (void)cudaFreeHost(cuda_bag_pinned_cnt_);
+      (void)FreePinnedHost(cuda_bag_pinned_cnt_);
       cuda_bag_pinned_cnt_ = nullptr;
       cuda_bag_mapped_cnt_device_ = nullptr;
     }
