@@ -872,7 +872,7 @@ def test_nightly_shell_stops_reserved_timeout_but_continues_quality_failure(nigh
             "tests/gates/falb_compat.py",
             "tests/gates/falb_golden.py",
             "tests/gates/falb_fuzz.py",
-            "-m",  # pytest is handled by the same fake venv Python
+            "tests/gates/python_suite.py",  # pytest, in several processes
             "cpp_suite",
             "tests/gates/import_xgboost.py",
             "tests/gates/import_catboost.py",
@@ -933,7 +933,7 @@ CHECKS_WORKLOADS = [
     "tests/gates/falb_compat.py",
     "tests/gates/falb_golden.py",
     "tests/gates/falb_fuzz.py",
-    "-m",  # pytest
+    "tests/gates/python_suite.py",
     "cpp_suite",
     "tests/gates/import_xgboost.py",
     "tests/gates/import_catboost.py",

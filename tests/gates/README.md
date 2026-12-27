@@ -82,6 +82,14 @@ is recorded as failed and the next one runs. In the Python suite, a test that
 passes its `--timeout` under `--forked` has its Python and native stacks printed
 to the log and is killed, which counts as one failure (`tests/conftest.py`).
 
+The Python suite runs in several pytest processes side by side
+(`python_suite.py`), because one process leaves the card mostly idle. The test
+files are split by the seconds in `python_suite_times.json`; a new file without a
+record lands in the lightest group by itself. Files that measure wall time or card
+memory are listed in `ALONE` there and run afterwards, one process with nothing
+beside it. The step fails unless every collected test ran exactly once. A group's
+output is printed when all have ended.
+
 The nightly speed gate checks construction, training, prediction where raw rows
 are available, and the combined construction-plus-training time for each bench
 cell. It compares the primary timing with the median of up to 20 earlier
