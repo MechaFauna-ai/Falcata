@@ -70,8 +70,16 @@ fi
 if [[ "$TASK" == "cpp-tests" ]]; then
     cmake_args=(
         -DBUILD_CPP_TEST=ON
-        -DUSE_DEBUG=ON
     )
+    if [[ $METHOD == "metal" ]]; then
+        cmake_args+=(
+            -DCMAKE_BUILD_TYPE=Release
+            -DUSE_METAL=ON
+            -DUSE_WERROR=ON
+        )
+    else
+        cmake_args+=("-DUSE_DEBUG=ON")
+    fi
     if [[ $METHOD == "with-sanitizers" ]]; then
         cmake_args+=("-DUSE_SANITIZER=ON")
         if [[ -n $SANITIZERS ]]; then
@@ -79,7 +87,25 @@ if [[ "$TASK" == "cpp-tests" ]]; then
         fi
     fi
     cmake -B build -S . "${cmake_args[@]}"
+    if [[ $METHOD == "metal" ]]; then
+        grep -q '^USE_METAL:BOOL=ON$' build/CMakeCache.txt || {
+            echo "ERROR: Expected USE_METAL=ON in build/CMakeCache.txt" >&2
+            exit 1
+        }
+    fi
     cmake --build build --target testfalcata -j4 || exit 1
+    if [[ $METHOD == "metal" ]]; then
+        for obj in metal_context.mm.o metal_tree_learner.mm.o metal_predictor.mm.o; do
+            if ! find build -name "${obj}" -print -quit | grep -q .; then
+                echo "ERROR: Expected compiled Metal object '${obj}' not found under build/" >&2
+                exit 1
+            fi
+        done
+        if ! otool -L ./testfalcata | grep -q 'Metal\.framework'; then
+            echo "ERROR: Expected ./testfalcata to link against Metal.framework" >&2
+            exit 1
+        fi
+    fi
     ./testfalcata || exit 1
     exit 0
 fi

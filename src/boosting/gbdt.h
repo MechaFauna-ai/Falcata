@@ -41,6 +41,12 @@ class CUDAMulticlassTrainer;
 }  // namespace Falcata
 #endif  // USE_CUDA
 
+#ifdef USE_METAL
+namespace Falcata {
+class MetalMulticlassTrainer;
+}  // namespace Falcata
+#endif  // USE_METAL
+
 namespace Falcata {
 
 namespace Compressor {
@@ -1006,7 +1012,7 @@ class GBDT : public GBDTBase {
   /*! \brief Scale existing trees (lazily in O(1) log-space) and score updaters by factor.
    *  Must set has_pending_lazy_shrink_ BEFORE calling InvalidateFlatForest() so concurrent
    *  flat-forest builders always observe pending shrinkage. */
-  void ScaleExistingModel(double factor);
+  virtual void ScaleExistingModel(double factor);
 
   /*! \brief Materialize any deferred lazy model_shrink_rate scaling onto stored trees (thread-safe).
    *  Acquires instance_mutex_ (non-recursive); callers MUST NOT hold instance_mutex_. */
@@ -1208,6 +1214,14 @@ class GBDT : public GBDTBase {
   bool TrainOneIterMulticlassConcurrent(const score_t* gradients, const score_t* hessians,
                                         std::vector<double>* init_scores);
   #endif  // USE_CUDA
+
+  #ifdef USE_METAL
+  /*! \brief Whether this multiclass GBDT iteration can run concurrently across Metal command queues. */
+  bool MetalMulticlassConcurrentUsable() const;
+  /*! \brief Concurrent Metal multiclass body of TrainOneIter. */
+  bool TrainOneIterMetalMulticlassConcurrent(const score_t* gradients, const score_t* hessians,
+                                             std::vector<double>* init_scores);
+  #endif  // USE_METAL
 
   /*! \brief Subclasses (e.g. NCCLGBDT) that own per-GPU learners/buffers skip allocating the
    *  base single-GPU tree_learner_ and gradient buffers inside GBDT::Init. */
@@ -1443,6 +1457,10 @@ class GBDT : public GBDTBase {
   std::deque<GrownRound> grown_rounds_;
   std::vector<std::unique_ptr<CUDAVector<data_size_t>>> batch_bags_;
 #endif  // USE_CUDA
+#ifdef USE_METAL
+  /*! \brief Declared after tree_learner_ so secondary slots destroy before slot 0 */
+  std::unique_ptr<MetalMulticlassTrainer> metal_multiclass_trainer_;
+#endif  // USE_METAL
 };
 
 }  // namespace Falcata

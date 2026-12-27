@@ -3805,6 +3805,143 @@ RowFunctionFromDenseMatrix(const void* data, int num_row, int num_col, int data_
   return nullptr;
 }
 
+#if defined(__aarch64__)
+// Bin-mapper sampler for dense matrices: per column, the sampled values that `keep` accepts (as `convert` makes them)
+// and their sample positions, in sample order, exactly what the row-function sampling loop collects.
+//
+// Two passes. The first transposes the sampled rows into one column-major block, in tiles that stay in the L1/L2 cache,
+// so that the source is read once. The second compacts each column on its own. Scattering row by row into the per-column
+// vectors instead walks 2 * ncol output streams at once. Measured on ARM64 only, so other CPUs keep the samplers below.
+template <typename T, typename Convert, typename Keep>
+static void SampleDenseMatrix(const void** data, const std::vector<int32_t>& sample_indices,
+                              const int32_t* nrow, int32_t ncol, const int* is_row_major,
+                              const Convert& convert, const Keep& keep,
+                              std::vector<std::vector<double>>* sample_values,
+                              std::vector<std::vector<int>>* sample_idx) {
+  const int64_t n = static_cast<int64_t>(sample_indices.size());
+  if (n == 0 || ncol == 0) {
+    return;
+  }
+  std::vector<int> mat_of(n);
+  std::vector<int32_t> row_of(n);
+  int offset = 0;
+  int j = 0;
+  for (int64_t i = 0; i < n; ++i) {
+    const auto idx = sample_indices[i];
+    while ((idx - offset) >= nrow[j]) {
+      offset += nrow[j];
+      ++j;
+    }
+    mat_of[i] = j;
+    row_of[i] = idx - offset;
+  }
+  // [column][sample]
+  std::unique_ptr<T[]> columns(new T[static_cast<size_t>(n) * static_cast<size_t>(ncol)]);
+  constexpr int64_t kRowTile = 256;
+  constexpr int kColTile = 64;
+  const int64_t num_row_tiles = (n + kRowTile - 1) / kRowTile;
+  #pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(static)
+  for (int64_t tile = 0; tile < num_row_tiles; ++tile) {
+    const int64_t row_begin = tile * kRowTile;
+    const int row_cnt = static_cast<int>(std::min(kRowTile, n - row_begin));
+    // value of (row k of the tile, column c): base[k][c * step[k]]
+    const T* base[kRowTile];
+    size_t step[kRowTile];
+    bool unit_step = true;
+    for (int k = 0; k < row_cnt; ++k) {
+      const int m = mat_of[row_begin + k];
+      const T* mat = reinterpret_cast<const T*>(data[m]);
+      const size_t row = static_cast<size_t>(row_of[row_begin + k]);
+      base[k] = is_row_major[m] ? mat + row * static_cast<size_t>(ncol) : mat + row;
+      step[k] = is_row_major[m] ? 1 : static_cast<size_t>(nrow[m]);
+      unit_step = unit_step && step[k] == 1;
+    }
+    for (int c0 = 0; c0 < ncol; c0 += kColTile) {
+      const int c1 = std::min(c0 + kColTile, ncol);
+      for (int c = c0; c < c1; ++c) {
+        T* out = columns.get() + static_cast<size_t>(c) * static_cast<size_t>(n) + row_begin;
+        if (unit_step) {
+          for (int k = 0; k < row_cnt; ++k) {
+            out[k] = base[k][c];
+          }
+        } else {
+          for (int k = 0; k < row_cnt; ++k) {
+            out[k] = base[k][static_cast<size_t>(c) * step[k]];
+          }
+        }
+      }
+    }
+  }
+  OMP_INIT_EX();
+  #pragma omp parallel num_threads(OMP_NUM_THREADS())
+  {
+    std::vector<double> values;
+    std::vector<int> positions;
+    #pragma omp for schedule(static)
+    for (int col = 0; col < ncol; ++col) {
+      OMP_LOOP_EX_BEGIN();
+      values.resize(n);
+      positions.resize(n);
+      const T* in = columns.get() + static_cast<size_t>(col) * static_cast<size_t>(n);
+      double* v = values.data();
+      int* p = positions.data();
+      int64_t cnt = 0;
+      for (int64_t i = 0; i < n; ++i) {
+        cnt += keep(in[i]) ? 1 : 0;
+      }
+      if (cnt == n) {
+        for (int64_t i = 0; i < n; ++i) {
+          v[i] = convert(in[i]);
+          p[i] = static_cast<int>(i);
+        }
+      } else {
+        cnt = 0;
+        for (int64_t i = 0; i < n; ++i) {
+          v[cnt] = convert(in[i]);
+          p[cnt] = static_cast<int>(i);
+          cnt += keep(in[i]) ? 1 : 0;
+        }
+      }
+      (*sample_values)[col].assign(v, v + cnt);
+      (*sample_idx)[col].assign(p, p + cnt);
+      OMP_LOOP_EX_END();
+    }
+  }
+  OMP_THROW_EX();
+}
+
+// Ints are never NaN and pass the kZeroThreshold check iff nonzero. For halves every value except +-0 passes: NaNs via
+// isnan and the rest via the kZeroThreshold check (the smallest half subnormal is ~6e-8 >> kZeroThreshold).
+template <typename T, bool IS_FLOAT16>
+void SampleDenseSmallInt(const void** data, const std::vector<int32_t>& sample_indices,
+                         const int32_t* nrow, int32_t ncol, const int* is_row_major,
+                         std::vector<std::vector<double>>* sample_values,
+                         std::vector<std::vector<int>>* sample_idx) {
+  if (IS_FLOAT16) {
+    SampleDenseMatrix<T>(
+        data, sample_indices, nrow, ncol, is_row_major,
+        [](T x) { return static_cast<double>(HalfBitsToFloat(static_cast<uint16_t>(x))); },
+        [](T x) { return (static_cast<uint16_t>(x) & 0x7FFF) != 0; }, sample_values, sample_idx);
+  } else {
+    SampleDenseMatrix<T>(
+        data, sample_indices, nrow, ncol, is_row_major, [](T x) { return static_cast<double>(x); },
+        [](T x) { return x != 0; }, sample_values, sample_idx);
+  }
+}
+
+template <typename T>
+void SampleDenseFloat(const void** data, const std::vector<int32_t>& sample_indices,
+                      const int32_t* nrow, int32_t ncol, const int* is_row_major,
+                      std::vector<std::vector<double>>* sample_values,
+                      std::vector<std::vector<int>>* sample_idx) {
+  SampleDenseMatrix<T>(
+      data, sample_indices, nrow, ncol, is_row_major, [](T x) { return static_cast<double>(x); },
+      [](T x) { return std::fabs(static_cast<double>(x)) > kZeroThreshold || std::isnan(x); }, sample_values,
+      sample_idx);
+}
+
+#else  // !__aarch64__
+
 // Column-parallel bin-mapper sampler for dense small-int matrices. Produces exactly
 // what the row-function sampling loop would: ints are never NaN and pass the
 // kZeroThreshold check iff nonzero, and per-column appends stay in sample order.
@@ -4135,6 +4272,8 @@ void SampleDenseFloat(const void** data, const std::vector<int32_t>& sample_indi
     }
   }
 }
+
+#endif  // __aarch64__
 
 template <typename T1, typename T2>
 std::function<std::pair<int, double>(int idx)> IterateFunctionFromCSC_helper(const void* col_ptr, const int32_t* indices, const void* data, int col_idx) {

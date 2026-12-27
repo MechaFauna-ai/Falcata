@@ -27,6 +27,9 @@
 #ifdef USE_CUDA
 #include "../treelearner/cuda/cuda_forest_trainer.hpp"
 #endif  // USE_CUDA
+#ifdef USE_METAL
+#include "../treelearner/metal/metal_tree_learner.hpp"
+#endif  // USE_METAL
 
 namespace Falcata {
 /*!
@@ -49,9 +52,6 @@ class RF : public GBDT {
     }
     if (config.linear_tree) {
       Log::Fatal("rf_breiman_leaves=true is not supported with linear_tree=true.");
-    }
-    if (config.device_type == std::string("cuda") && config.num_gpu > 1) {
-      Log::Fatal("rf_breiman_leaves=true is not supported with multi-GPU (num_gpu > 1).");
     }
     for (const int8_t mc : config.monotone_constraints) {
       if (mc != 0) {
@@ -119,6 +119,11 @@ class RF : public GBDT {
     CheckBreimanConfig(*config);
     // the rounds grown ahead were grown under the old config: dropped (and the slots take the new one below)
     ResetForest(true);
+    #ifdef USE_METAL
+    // Release Metal worker slots before GBDT::ResetConfig frees the old config_ so no slot
+    // retains a dangling Config* (slot 0 is tree_learner_, which keeps error-feedback residuals).
+    metal_forest_trainer_.reset();
+    #endif  // USE_METAL
     GBDT::ResetConfig(config);
     #ifdef USE_CUDA
     if (forest_trainer_ != nullptr) {
@@ -143,6 +148,11 @@ class RF : public GBDT {
       forest_trainer_->SetAllowedFeatures(allowed_raw_mask);
     }
     #endif  // USE_CUDA
+    #ifdef USE_METAL
+    if (metal_forest_trainer_ != nullptr) {
+      metal_forest_trainer_->SetAllowedFeatures(allowed_raw_mask);
+    }
+    #endif  // USE_METAL
   }
 
   void SetRowMult(const uint8_t* row_mult, data_size_t num_data) override {
@@ -238,6 +248,13 @@ class RF : public GBDT {
       }
     }
     #endif  // USE_CUDA
+    #ifdef USE_METAL
+    if (!metal_forest_rounds_.empty() || MetalForestGrowthUsable()) {
+      if (TrainOneIterMetalForest()) {
+        return false;
+      }
+    }
+    #endif  // USE_METAL
     ScopedFeatureViewGuard feature_view_guard(this, iter_);
     // bagging logic
     data_sample_strategy_ ->Bagging(iter_, tree_learner_.get(), gradients_.data(), hessians_.data());
@@ -541,13 +558,21 @@ class RF : public GBDT {
    */
   bool DeferTrainScore() const {
     #ifdef USE_CUDA
-    return boosting_on_gpu_ && !train_score_read_ && feature_view_datasets_.empty() &&
-           FalcataPlan::Get().rf_lazy_train_score &&
-           config_->num_gpu <= 1 && !linear_tree_ &&
-           train_data_->has_cuda_column_data() && train_data_->cuda_column_data()->has_original_column_view();
-    #else
-    return false;
+    if (boosting_on_gpu_ && !train_score_read_ && feature_view_datasets_.empty() &&
+        FalcataPlan::Get().rf_lazy_train_score &&
+        config_->num_gpu <= 1 && !linear_tree_ &&
+        train_data_->has_cuda_column_data() && train_data_->cuda_column_data()->has_original_column_view()) {
+      return true;
+    }
     #endif  // USE_CUDA
+    #ifdef USE_METAL
+    if (config_ != nullptr && config_->device_type == std::string("metal") &&
+        !train_score_read_ && feature_view_datasets_.empty() &&
+        !linear_tree_ && !config_->honest) {
+      return true;
+    }
+    #endif  // USE_METAL
+    return false;
   }
 
   /*! \brief Bring the train score up to date for a reader; from then on it is updated per tree */
@@ -595,6 +620,38 @@ class RF : public GBDT {
     forest_auto_size_groups_ = 0;
     forest_auto_size_ms_ = 0.0;
     #endif  // USE_CUDA
+    #ifdef USE_METAL
+    if (!metal_forest_rounds_.empty()) {
+      const MetalForestRound& first = metal_forest_rounds_.front();
+      if (first.first_job >= 0 && metal_forest_trainer_ != nullptr) {
+        metal_forest_trainer_->RewindTo(first.first_job);
+      }
+      if (first.has_bag_snapshot && data_sample_strategy_ != nullptr) {
+        SampleStrategy::BaggingStateSnapshot snap;
+        snap.bagging_rands = first.pre_bag_rands;
+        snap.bagging_rands_seed = first.pre_bag_rands_seed;
+        snap.bag_data_cnt = first.pre_bag_cnt;
+        snap.need_re_bagging = first.pre_need_re_bagging;
+        snap.need_release_bag = first.pre_need_release_bag;
+        if (first.prev_bag_idx < 0) {
+          snap.bag_data_indices = metal_forest_initial_snap_.bag_data_indices;
+        } else {
+          const auto& prev_bag = metal_forest_bags_[static_cast<size_t>(first.prev_bag_idx)];
+          snap.bag_data_indices.assign(prev_bag.begin(), prev_bag.end());
+        }
+        data_sample_strategy_->RestoreBaggingState(snap, tree_learner_.get());
+      } else if (data_sample_strategy_ != nullptr) {
+        data_sample_strategy_->SyncLearnerBag(tree_learner_.get());
+      }
+    } else if (data_sample_strategy_ != nullptr && !metal_forest_bags_.empty()) {
+      data_sample_strategy_->SyncLearnerBag(tree_learner_.get());
+    }
+    metal_forest_rounds_.clear();
+    metal_forest_bags_.clear();
+    if (!keep_trainer) {
+      metal_forest_trainer_.reset();
+    }
+    #endif  // USE_METAL
   }
 
   /*! \brief The device memory of the forest slots back once the training's rounds are trained (the booster lives on
@@ -611,6 +668,18 @@ class RF : public GBDT {
       forest_bags_.clear();  // the per-round bag copies (num_data indices each)
     }
     #endif  // USE_CUDA
+    #ifdef USE_METAL
+    if (metal_forest_trainer_ != nullptr && metal_forest_rounds_.empty() &&
+        config_->quant_mode != std::string("fixedpoint")) {
+      metal_forest_trainer_.reset();
+    }
+    if (metal_forest_rounds_.empty()) {
+      if (data_sample_strategy_ != nullptr && !metal_forest_bags_.empty()) {
+        data_sample_strategy_->SyncLearnerBag(tree_learner_.get());
+      }
+      metal_forest_bags_.clear();
+    }
+    #endif  // USE_METAL
   }
 
   #ifdef USE_CUDA
@@ -911,8 +980,252 @@ class RF : public GBDT {
   std::vector<std::unique_ptr<CUDAVector<data_size_t>>> forest_bags_;
   #endif  // USE_CUDA
 
+  #ifdef USE_METAL
+  bool MetalForestGrowthUsable() const {
+    if (config_ == nullptr || config_->device_type != std::string("metal") ||
+        !feature_view_datasets_.empty() || !next_iter_shared_feature_samples_.empty() ||
+        config_->data_sample_strategy != std::string("bagging") ||
+        config_->linear_tree || config_->honest || config_->pgbm_leaf_variance ||
+        config_->era_split_mode != std::string("none") ||
+        config_->split_axis != std::string("axis_aligned") ||
+        config_->missing_value_policy != std::string("default_direction") ||
+        config_->tree_growth != std::string("leaf_wise") ||
+        config_->tree_mode == std::string("vector_leaf") ||
+        !config_->forcedsplits_filename.empty() || !forced_splits_json_.is_null() ||
+        config_->bagging_by_query || Network::num_machines() > 1) {
+      return false;
+    }
+    if (data_sample_strategy_ == nullptr || data_sample_strategy_->is_use_subset() ||
+        data_sample_strategy_->HasRowMult()) {
+      return false;
+    }
+    if (!MetalForestTrainer::Supports(tree_learner_.get())) {
+      return false;
+    }
+    return true;
+  }
+
+  bool TrainOneIterMetalForest() {
+    if (metal_forest_rounds_.empty() && !GrowMetalForestGroup()) {
+      return false;
+    }
+    MetalForestRound round = std::move(metal_forest_rounds_.front());
+    metal_forest_rounds_.pop_front();
+    for (int cur_tree_id = 0; cur_tree_id < num_tree_per_iteration_; ++cur_tree_id) {
+      std::unique_ptr<Tree> new_tree(
+          round.trees[static_cast<size_t>(cur_tree_id)]
+              ? round.trees[static_cast<size_t>(cur_tree_id)].release()
+              : new Tree(2, false, false));
+      const int slot_id = round.slots[static_cast<size_t>(cur_tree_id)];
+      TreeLearner* const learner = (slot_id >= 0) ? metal_forest_trainer_->learner(slot_id)
+                                                  : tree_learner_.get();
+      if (class_need_train_[cur_tree_id]) {
+        if (new_tree->num_leaves() == 1 && !std::isfinite(new_tree->LeafOutput(0))) {
+          new_tree->SetLeafOutput(0, 0.0);
+        }
+        double pred = init_scores_[cur_tree_id];
+        auto residual_getter = [pred](const label_t* label, int i) {
+          return static_cast<double>(label[i]) - pred;
+        };
+        const double* renew_score = train_score_updater_->score();
+        const bool use_breiman = IsBreimanBinaryRF();
+        const bool grown_slot = round.bag_cnt > 0 && train_data_->num_features() > 0;
+        if (use_breiman) {
+          ApplyBreimanBinaryRFLeaves(learner, new_tree.get(), cur_tree_id,
+                                     round.bag, round.bag_cnt, grown_slot);
+        } else {
+          if (grown_slot) {
+            learner->RenewTreeOutputForClass(cur_tree_id, new_tree.get(), objective_function_,
+                                             residual_getter, num_data_, round.bag, round.bag_cnt,
+                                             renew_score);
+          }
+          if (std::fabs(init_scores_[cur_tree_id]) > kEpsilon) {
+            new_tree->AddBias(init_scores_[cur_tree_id]);
+          }
+        }
+        CheckTreeOutputsAreFinite(new_tree.get(), iter_, cur_tree_id);
+        const int num_averaged = iter_ + num_init_iteration_;
+        if (new_tree->num_leaves() <= 1) {
+          FlushDeferredTrainTrees();
+          AddTreeToAveragedScores(new_tree.get(), cur_tree_id, num_averaged);
+        } else if (DeferTrainScore()) {
+          deferred_train_trees_.push_back({new_tree.get(), cur_tree_id, num_averaged});
+          for (auto& score_updater : valid_score_updater_) {
+            score_updater->MultiplyScore(num_averaged, cur_tree_id);
+            score_updater->AddScore(new_tree.get(), cur_tree_id);
+            score_updater->MultiplyScore(1.0 / (num_averaged + 1), cur_tree_id);
+          }
+        } else {
+          FlushDeferredTrainTrees();
+          MultiplyScore(cur_tree_id, num_averaged);
+          if (slot_id >= 0) {
+            train_score_updater_->AddScore(learner, new_tree.get(), cur_tree_id);
+            if (round.bag != nullptr && num_data_ - round.bag_cnt > 0) {
+              train_score_updater_->AddScore(new_tree.get(), round.bag + round.bag_cnt,
+                                             num_data_ - round.bag_cnt, cur_tree_id);
+            }
+          } else {
+            train_score_updater_->AddScore(new_tree.get(), cur_tree_id);
+          }
+          for (auto& score_updater : valid_score_updater_) {
+            score_updater->AddScore(new_tree.get(), cur_tree_id);
+          }
+          MultiplyScore(cur_tree_id, 1.0 / (num_averaged + 1));
+        }
+      } else {
+        new_tree->AsConstantTree(objective_function_->BoostFromScore(cur_tree_id), num_data_);
+        CheckTreeOutputsAreFinite(new_tree.get(), iter_, cur_tree_id);
+        FlushDeferredTrainTrees();
+        AddTreeToAveragedScores(new_tree.get(), cur_tree_id, iter_ + num_init_iteration_);
+      }
+      PushModelTree(std::move(new_tree));
+    }
+    InvalidateFlatForest();
+    iter_birth_views_.push_back(train_data_);
+    ++iter_;
+    if (metal_forest_rounds_.empty() && data_sample_strategy_ != nullptr) {
+      data_sample_strategy_->SyncLearnerBag(tree_learner_.get());
+    }
+    if (iter_ == config_->num_iterations && metal_forest_rounds_.empty()) {
+      ReleaseForestSlots();
+    }
+    return true;
+  }
+
+  bool GrowMetalForestGroup() {
+    std::vector<int> trained;
+    for (int c = 0; c < num_tree_per_iteration_; ++c) {
+      if (class_need_train_[c]) {
+        trained.push_back(c);
+      }
+    }
+    const int per_round = static_cast<int>(trained.size());
+    if (per_round == 0 || per_round > MetalForestTrainer::kMaxConcurrentSlots) {
+      return false;
+    }
+    if (metal_forest_trainer_ == nullptr) {
+      metal_forest_trainer_.reset(new MetalForestTrainer(
+          config_.get(), train_data_, is_constant_hessian_, tree_learner_.get()));
+    }
+    const bool error_feedback = (config_->quant_mode == std::string("fixedpoint"));
+    const bool need_slot_partition =
+        !DeferTrainScore() || IsBreimanBinaryRF() ||
+        (objective_function_ != nullptr && objective_function_->IsRenewTreeOutput());
+    const int remaining = std::max(1, config_->num_iterations - iter_);
+    // Never speculatively pre-advance stateful bagging when early stopping is active,
+    // or when fixedpoint error feedback carries per-class sequential residuals across rounds.
+    int wanted_slots = per_round;
+    int rounds = 1;
+    if (!error_feedback && early_stopping_round_ <= 0) {
+      if (need_slot_partition) {
+        wanted_slots = std::min(remaining * per_round, MetalForestTrainer::kMaxConcurrentSlots);
+      } else {
+        wanted_slots = std::min(remaining * per_round, MetalForestTrainer::kMaxConcurrentSlots);
+      }
+    }
+    const int slots = metal_forest_trainer_->EnsureSlots(wanted_slots);
+    if (slots < per_round) {
+      return false;
+    }
+    if (!error_feedback && early_stopping_round_ <= 0) {
+      if (need_slot_partition) {
+        rounds = std::max(1, std::min(remaining, slots / per_round));
+      } else {
+        // Ring-pipeline up to 32 rounds continuously over S concurrent Metal queues!
+        const int max_ring_rounds = std::max(1, 32 / per_round);
+        rounds = std::max(1, std::min(remaining, max_ring_rounds));
+      }
+    }
+    // If only 1 tree would run in this group, fall back cleanly to sequential path (zero overhead).
+    if (rounds * per_round <= 1) {
+      return false;
+    }
+
+    if (metal_forest_bags_.size() < static_cast<size_t>(rounds)) {
+      metal_forest_bags_.resize(static_cast<size_t>(rounds));
+    }
+    const bool has_initial_snap =
+        data_sample_strategy_->SnapshotBaggingState(&metal_forest_initial_snap_);
+    std::vector<MetalForestTrainer::Job> jobs;
+    jobs.reserve(static_cast<size_t>(rounds * per_round));
+    for (int r = 0; r < rounds; ++r) {
+      MetalForestRound round;
+      round.has_bag_snapshot =
+          has_initial_snap &&
+          data_sample_strategy_->SnapshotBaggingMeta(
+              &round.pre_bag_rands, &round.pre_bag_rands_seed, &round.pre_bag_cnt,
+              &round.pre_need_re_bagging, &round.pre_need_release_bag);
+      round.prev_bag_idx = r - 1;
+      data_sample_strategy_->Bagging(iter_ + r, tree_learner_.get(), gradients_.data(), hessians_.data());
+      round.bag_cnt = data_sample_strategy_->bag_data_cnt();
+      const auto& src_bag = data_sample_strategy_->bag_data_indices();
+      if (!src_bag.empty()) {
+        metal_forest_bags_[static_cast<size_t>(r)].assign(src_bag.begin(), src_bag.begin() + num_data_);
+        round.bag = (round.bag_cnt < num_data_) ? metal_forest_bags_[static_cast<size_t>(r)].data() : nullptr;
+      } else {
+        metal_forest_bags_[static_cast<size_t>(r)].clear();
+        round.bag = nullptr;
+      }
+      round.trees.resize(static_cast<size_t>(num_tree_per_iteration_));
+      round.slots.assign(static_cast<size_t>(num_tree_per_iteration_), -1);
+      round.first_job = static_cast<int>(jobs.size());
+      for (int k = 0; k < per_round; ++k) {
+        const int c = trained[static_cast<size_t>(k)];
+        const size_t offset = static_cast<size_t>(c) * static_cast<size_t>(num_data_);
+        const int slot_id = need_slot_partition ? (r * per_round + k) : -1;
+        round.slots[static_cast<size_t>(c)] = slot_id;
+        MetalForestTrainer::Job jb;
+        jb.slot = slot_id;
+        jb.bag = round.bag;
+        jb.bag_cnt = round.bag_cnt;
+        jb.gradients = gradients_pointer_ + offset;
+        jb.hessians = hessians_pointer_ + offset;
+        jb.quant_ef_slot = c;
+        jobs.push_back(jb);
+      }
+      metal_forest_rounds_.push_back(std::move(round));
+    }
+
+    std::vector<std::unique_ptr<Tree>> trees;
+    try {
+      metal_forest_trainer_->Train(jobs, &trees);
+    } catch (...) {
+      ResetForest(true);
+      throw;
+    }
+    size_t next = 0;
+    for (MetalForestRound& round : metal_forest_rounds_) {
+      for (const int c : trained) {
+        round.trees[static_cast<size_t>(c)] = std::move(trees[next++]);
+      }
+    }
+    return true;
+  }
+
+  struct MetalForestRound {
+    std::vector<std::unique_ptr<Tree>> trees;
+    std::vector<int> slots;
+    const data_size_t* bag = nullptr;
+    data_size_t bag_cnt = 0;
+    int first_job = -1;
+    bool has_bag_snapshot = false;
+    int prev_bag_idx = -1;
+    std::vector<Random> pre_bag_rands;
+    int pre_bag_rands_seed = 0;
+    data_size_t pre_bag_cnt = 0;
+    bool pre_need_re_bagging = false;
+    bool pre_need_release_bag = false;
+  };
+  std::unique_ptr<MetalForestTrainer> metal_forest_trainer_;
+  std::deque<MetalForestRound> metal_forest_rounds_;
+  std::vector<std::vector<data_size_t>> metal_forest_bags_;
+  SampleStrategy::BaggingStateSnapshot metal_forest_initial_snap_;
+  #endif  // USE_METAL
+
   std::vector<score_t> tmp_grad_;
   std::vector<score_t> tmp_hess_;
+
+ protected:
   bool IsBreimanBinaryRF() const {
     return config_->rf_breiman_leaves && num_tree_per_iteration_ == 1 &&
            (config_->objective == std::string("binary") || config_->objective == std::string("binary_logloss")) &&
@@ -920,26 +1233,10 @@ class RF : public GBDT {
            config_->asl_gamma_neg <= 0.0 && config_->binary_pos_margin <= 0.0;
   }
 
-  void ApplyBreimanBinaryRFLeaves(TreeLearner* learner, Tree* tree, int /*cur_tree_id*/,
-                                  const data_size_t* bag_indices, data_size_t bag_cnt, bool grown) const {
-    if (tree == nullptr || tree->num_leaves() <= 0) {
-      return;
-    }
+  void EnsureBreimanStats() const {
     const label_t* labels = train_data_->metadata().label();
     const label_t* weights = train_data_->metadata().weights();
     const uint8_t* base_rm = (data_sample_strategy_ != nullptr) ? data_sample_strategy_->host_row_mult() : nullptr;
-    const uint8_t* eff_rm = nullptr;
-    const uint8_t* cuda_eff_rm = nullptr;
-    if (data_sample_strategy_ != nullptr) {
-      #ifdef USE_CUDA
-      if (tree->is_cuda_tree()) {
-        cuda_eff_rm = data_sample_strategy_->effective_cuda_row_mult();
-      }
-      #endif  // USE_CUDA
-      if (cuda_eff_rm == nullptr) {
-        eff_rm = data_sample_strategy_->effective_host_row_mult();
-      }
-    }
     // Cache class weights and weighted training positive rate once per (train_data_, base_rm, is_unbalance, scale_pos_weight)
     // so we neither recount all n rows per tree nor depend on boost_from_average / init_scores_.
     if (!breiman_stats_cached_ || breiman_stats_rm_ptr_ != base_rm || breiman_stats_data_ != train_data_ ||
@@ -992,6 +1289,28 @@ class RF : public GBDT {
       breiman_stats_spw_ = config_->scale_pos_weight;
       breiman_stats_cached_ = true;
     }
+  }
+
+  void ApplyBreimanBinaryRFLeaves(TreeLearner* learner, Tree* tree, int /*cur_tree_id*/,
+                                  const data_size_t* bag_indices, data_size_t bag_cnt, bool grown) const {
+    if (tree == nullptr || tree->num_leaves() <= 0) {
+      return;
+    }
+    const label_t* labels = train_data_->metadata().label();
+    const label_t* weights = train_data_->metadata().weights();
+    const uint8_t* eff_rm = nullptr;
+    const uint8_t* cuda_eff_rm = nullptr;
+    if (data_sample_strategy_ != nullptr) {
+      #ifdef USE_CUDA
+      if (tree->is_cuda_tree()) {
+        cuda_eff_rm = data_sample_strategy_->effective_cuda_row_mult();
+      }
+      #endif  // USE_CUDA
+      if (cuda_eff_rm == nullptr) {
+        eff_rm = data_sample_strategy_->effective_host_row_mult();
+      }
+    }
+    EnsureBreimanStats();
     const double sig = static_cast<double>(config_->sigmoid);
     if (!grown) {
       const double bp = std::min(1.0 - 1e-6, std::max(1e-6, breiman_prior_));

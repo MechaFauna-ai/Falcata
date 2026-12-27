@@ -40,8 +40,9 @@ struct EBMConfig {
   int32_t max_interactions = 10;          // FAST auto-detected 2D interactions (>= 0)
   bool shuffle_features = true;           // permute term order each cyclic round
   bool purify = true;                     // exact f-ANOVA purification of 1D/2D shape tables
-  bool use_cuda = false;                  // execute training/FAST/prediction on CUDA GPU
-  int32_t gpu_device_id = 0;              // CUDA device id
+  bool use_cuda = false;                  // legacy bool: execute on CUDA GPU
+  int32_t device_mode = -1;               // -1=use use_cuda, 0=cpu, 1=cuda, 2=metal, 3=auto
+  int32_t gpu_device_id = 0;              // CUDA/GPU device id
   uint64_t seed = 42;                     // deterministic PRNG seed
   int32_t num_threads = 0;                // CPU OpenMP threads (<= 0 uses default; capped by FLC_SetMaxThreads)
   std::vector<int8_t> is_categorical;     // optional length ncol (0=num, 1=cat)
@@ -129,6 +130,16 @@ void PredictEBM(const EBMModel& model,
                 int32_t num_threads,
                 double* out_preds);
 
+void PredictEBMWithDevice(const EBMModel& model,
+                          const float* data_row_major,
+                          int64_t nrow,
+                          int32_t ncol,
+                          bool raw_score,
+                          int32_t device_mode,
+                          int32_t gpu_device_id,
+                          int32_t num_threads,
+                          double* out_preds);
+
 void ExplainLocalEBM(const EBMModel& model,
                      const float* data_row_major,
                      int64_t nrow,
@@ -137,6 +148,15 @@ void ExplainLocalEBM(const EBMModel& model,
                      int32_t gpu_device_id,
                      int32_t num_threads,
                      double* out_contribs);
+
+void ExplainLocalEBMWithDevice(const EBMModel& model,
+                               const float* data_row_major,
+                               int64_t nrow,
+                               int32_t ncol,
+                               int32_t device_mode,
+                               int32_t gpu_device_id,
+                               int32_t num_threads,
+                               double* out_contribs);
 
 size_t ComputeEBMSerializedBytes(const EBMModel& model);
 void SerializeEBM(const EBMModel& model, std::string* out_bytes);
@@ -204,6 +224,67 @@ void PredictOrExplainEBMCUDA(const EBMModel& model,
 
 }  // namespace cuda_ebm
 #endif  // USE_CUDA
+
+#ifdef USE_METAL
+namespace metal_ebm {
+
+bool FitEBMMainEffectsMetal(const uint8_t* x_main_col_major,
+                            const double* labels,
+                            const double* weights,
+                            const uint8_t* bag_is_train,
+                            const int32_t* num_main_bins,
+                            const int32_t* main_bin_offsets,
+                            const int8_t* is_categorical,
+                            const int8_t* monotone_constraints,
+                            const double* bag_init_scores,
+                            int64_t nrow,
+                            int32_t ncol,
+                            int32_t total_main_bins,
+                            const EBMConfig& config,
+                            std::vector<double>* out_bag_main_shapes,
+                            std::vector<int32_t>* out_best_rounds);
+
+bool DetectFastInteractionsMetal(const uint8_t* x_inter_col_major,
+                                 const double* residual_grad,
+                                 const double* residual_hess,
+                                 const double* weights,
+                                 const int32_t* num_inter_bins,
+                                 const std::vector<std::pair<int32_t, int32_t>>& candidate_pairs,
+                                 int64_t nrow,
+                                 int32_t ncol,
+                                 int32_t num_score_cols,
+                                 const EBMConfig& config,
+                                 std::vector<double>* out_pair_scores);
+
+bool FitEBMInteractionsMetal(const uint8_t* x_main_col_major,
+                             const uint16_t* x_inter_pairs_col_major,
+                             const double* labels,
+                             const double* weights,
+                             const uint8_t* bag_is_train,
+                             const int32_t* main_bin_offsets,
+                             const double* bag_init_scores,
+                             const double* bag_main_shapes,
+                             const std::vector<std::pair<int32_t, int32_t>>& interaction_pairs,
+                             const int32_t* inter_bins_a,
+                             const int32_t* inter_bins_b,
+                             const int32_t* inter_cell_offsets,
+                             int64_t nrow,
+                             int32_t ncol,
+                             int32_t total_main_bins,
+                             int32_t total_inter_cells,
+                             const EBMConfig& config,
+                             std::vector<double>* out_bag_inter_shapes,
+                             std::vector<int32_t>* out_best_rounds);
+
+bool PredictOrExplainEBMMetal(const EBMModel& model,
+                              const float* data_row_major,
+                              int64_t nrow,
+                              bool raw_score,
+                              bool explain_local,
+                              double* out_buf);
+
+}  // namespace metal_ebm
+#endif  // USE_METAL
 
 }  // namespace Falcata
 

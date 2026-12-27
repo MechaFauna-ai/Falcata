@@ -14,8 +14,10 @@
 %ignore FLC_BoosterPredictForColumnArraysFast;
 %ignore FLC_ObliqueTransform;
 %ignore FLC_ObliqueTransformCUDA;
+%ignore FLC_ObliqueTransformMetal;
 %ignore FLC_ObliqueTransformRankGauss;
 %ignore FLC_ObliqueTransformCUDARankGauss;
+%ignore FLC_ObliqueTransformMetalRankGauss;
 %ignore FLC_ObliquePoolFit;
 %ignore FLC_ObliquePoolFitSupervised;
 %ignore FLC_ObliquePoolFitRankGauss;
@@ -41,6 +43,14 @@
 %ignore FLC_EnsembleComputeRFSliceScales;
 %ignore FLC_BoosterPredictEnsembleAggCUDA;
 %ignore FLC_BoosterPredictEnsembleAggCUDAEx;
+%ignore FLC_BoosterPredictEnsembleAggMetal;
+%ignore FLC_BoostersPredictForMatMetal;
+%ignore FLC_ResolveDeviceType;
+%ignore FLC_EnsembleResolveSpecDevice;
+%ignore FLC_EnsembleAutoMaxBinEx;
+%ignore FLC_EnsembleDiverseFamiliesAdaptiveEx2;
+%ignore FLC_EnsembleSparsePrunedFamiliesEx;
+%ignore FLC_EnsembleNoInteractionFamiliesEx;
 %ignore FLC_ComposeRowMult;
 %ignore FLC_RecalibratePrior;
 %ignore FLC_BoosterChoosePredictDevice;
@@ -68,6 +78,8 @@
 %ignore FLC_EnsembleTrainCPUEx;
 %ignore FLC_EnsembleTrainCPUEx2;
 %ignore FLC_EnsembleTrainCPUEx3;
+%ignore FLC_EnsembleTrainMetal;
+%ignore FLC_EnsembleTrainMetalEx3;
 %ignore FLC_EnsembleTrainFoldMembersEx2;
 %ignore FLC_EnsembleMergeBoostersWithIntercept;
 %ignore FLC_FitNonNegativeRidge;
@@ -84,6 +96,10 @@
 %ignore FLC_RFFKernelPredict;
 %ignore FLC_RFFKernelFitCVMulticlass;
 %ignore FLC_RFFKernelPredictMulticlass;
+%ignore FLC_RFFKernelToBytes;
+%ignore FLC_RFFKernelFromBytesInfo;
+%ignore FLC_RFFKernelFromBytes;
+%ignore FLC_BoosterCreateCompositeHybrid;
 %ignore FLC_NeuralTabularFitCV;
 %ignore FLC_NeuralTabularFitCVEx;
 %ignore FLC_NeuralTabularPredict;
@@ -94,6 +110,16 @@
 %ignore FLC_NeuralTabularFree;
 %ignore FLC_EnsembleSelectDiverseTopK;
 %ignore FLC_EnsembleScoreStage1OOF;
+%ignore FLC_RankNormalizeCols;
+%ignore FLC_EnsembleEvalOOFLoss;
+%ignore FLC_EnsembleInterleaveByArchetype;
+%ignore FLC_EnsembleBuildL2Matrix;
+%ignore FLC_EnsembleSelectTopRawColsByGain;
+%ignore FLC_BuildNestedInnerFolds;
+%ignore FLC_BuildL2InnerEarlyStopSplit;
+%ignore FLC_EnsembleTrainGroup;
+%ignore FLC_EnsembleRunStage1Halving;
+%ignore FLC_EnsemblePruneIncompleteFamilies;
 %ignore FLC_FeaturePoolFitTransformV3;
 %ignore FLC_FeaturePoolGetInfoV3;
 %ignore FLC_FeaturePoolFitTransformV4;
@@ -160,6 +186,14 @@
 %ignore FLC_BoosterExportTreeliteJsonOwned;
 %ignore FLC_BoosterExportOnnxOwned;
 %ignore FLC_BoosterExportPmmlOwned;
+%ignore FLC_CompileTensorModel;
+%ignore FLC_TensorModelFree;
+%ignore FLC_TensorModelPredictFloat32;
+%ignore FLC_TensorModelSerializeOwned;
+%ignore FLC_TensorModelDeserialize;
+%ignore FLC_CompileNativeModel;
+%ignore FLC_CompiledNativeFree;
+%ignore FLC_CompiledNativePredictFloat32;
 %{
 /* Includes the header in the wrapper code */
 #include "../include/Falcata/export.h"

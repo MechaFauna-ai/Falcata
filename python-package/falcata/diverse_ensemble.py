@@ -13,7 +13,17 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
 import numpy as np
 
-from .basic import Booster, Dataset, FalcataError, _c_str, _ConfigAliases, _safe_call
+from .basic import (
+    Booster,
+    Dataset,
+    FalcataError,
+    _c_str,
+    _ConfigAliases,
+    _param_dict_to_str,
+    _resolve_device_type,
+    _safe_call,
+    _validate_params_if_strict,
+)
 from .callback import early_stopping
 from .cat_ctr import CatCTRPool, _encode_dataframe_for_ctr
 from .compat import PANDAS_INSTALLED, _is_scipy_spmatrix, pd_DataFrame
@@ -26,19 +36,16 @@ from .ensemble import (
     _VALID_METRIC_BINARY_LOGLOSS,
     _VALID_METRIC_BINARY_LOGLOSS_CALIBRATED,
     _VALID_METRIC_L2,
-    Bags,
-    Ensemble,
     GroupKFold,
     _stable_sigmoid,
     _validate_fold_ids_uint8,
     _validate_time_limit_sec,
-    fit_caruana_greedy,
+    eval_oof_loss,
     merge_boosters,
     optimize_binary_threshold,
+    rank_normalize_cols,
     select_and_merge_ensemble,
-    select_ensemble_weights_cv,
     select_multiclass_ensemble_weights_cv_calibrated,
-    train_fold_members,
 )
 from .feature_pool import FeaturePool, parse_datetime_column_native
 from .imbalance import (
@@ -50,6 +57,7 @@ from .imbalance import (
     Bootstrap,
     RowPolicy,
     Subsample,
+    _row_policy_args,
     find_tomek_links_cv,
     imbalance_profile,
 )
@@ -166,33 +174,6 @@ def _build_fold_ids_native(
     return out_i32
 
 
-def _weighted_mean(values: np.ndarray, sample_weight: Optional[np.ndarray]) -> float:
-    if sample_weight is None:
-        return float(np.mean(values))
-    w_sum = float(np.sum(sample_weight))
-    if not (w_sum > 0.0):
-        raise ValueError("sample_weight must have positive sum")
-    return float(np.sum(values * sample_weight) / w_sum)
-
-
-def _binary_logloss_raw(raw: np.ndarray, y: np.ndarray, sample_weight: Optional[np.ndarray] = None) -> float:
-    z = np.asarray(raw, dtype=np.float64)
-    yb = (np.asarray(y, dtype=np.float64) > 0.0).astype(np.float64)
-    sp = np.where(z >= 0.0, z + np.log1p(np.exp(-np.abs(z))), np.log1p(np.exp(-np.abs(z))))
-    return _weighted_mean(sp - yb * z, sample_weight)
-
-
-def _binary_logloss_prob(prob: np.ndarray, y: np.ndarray, sample_weight: Optional[np.ndarray] = None) -> float:
-    p = np.clip(np.asarray(prob, dtype=np.float64), 1e-15, 1.0 - 1e-15)
-    yb = (np.asarray(y, dtype=np.float64) > 0.0).astype(np.float64)
-    return _weighted_mean(-(yb * np.log(p) + (1.0 - yb) * np.log(1.0 - p)), sample_weight)
-
-
-def _rmse(pred: np.ndarray, y: np.ndarray, sample_weight: Optional[np.ndarray] = None) -> float:
-    diff = np.asarray(pred, dtype=np.float64) - np.asarray(y, dtype=np.float64)
-    return float(np.sqrt(_weighted_mean(diff * diff, sample_weight)))
-
-
 def _validate_l2_predict_kwargs(kwargs: Dict[str, Any]) -> None:
     unsupported = [
         k
@@ -251,14 +232,6 @@ class _CompressedL2Model:
         return _stable_sigmoid(self.sig_scale * margin) if (self.task == "binary" and not raw_score) else margin
 
 
-def _multiclass_logloss_raw(logits: np.ndarray, y: np.ndarray, sample_weight: Optional[np.ndarray] = None) -> float:
-    z = np.asarray(logits, dtype=np.float64)
-    yi = np.rint(np.asarray(y, dtype=np.float64)).astype(np.int64).ravel()
-    z_max = np.max(z, axis=1, keepdims=True)
-    losses = (z_max[:, 0] - z[np.arange(z.shape[0]), yi]) + np.log(np.sum(np.exp(z - z_max), axis=1))
-    return _weighted_mean(losses, sample_weight)
-
-
 def _eval_oof_loss(
     pred: np.ndarray,
     y: np.ndarray,
@@ -267,13 +240,7 @@ def _eval_oof_loss(
     space: str,
     sample_weight: Optional[np.ndarray] = None,
 ) -> float:
-    if task == "regression":
-        return _rmse(pred, y, sample_weight=sample_weight)
-    if task == "multiclass":
-        return _multiclass_logloss_raw(pred, y, sample_weight=sample_weight)
-    if space == "prob":
-        return _binary_logloss_prob(pred, y, sample_weight=sample_weight)
-    return _binary_logloss_raw(pred, y, sample_weight=sample_weight)
+    return eval_oof_loss(pred, y, task=task, space=space, sample_weight=sample_weight)
 
 
 _ALIAS_TO_CANON_CACHE: Optional[Dict[str, str]] = None
@@ -313,70 +280,9 @@ def _resolve_boosting_kind(base_params: Dict[str, Any], spec_params: Dict[str, A
     return kind
 
 
-def _rank_normalize_cols(mat: np.ndarray) -> np.ndarray:
-    """Tie-aware average-rank normalization to [0, 1] per column (batch ranking; not calibrated probabilities)."""
-    n, m = mat.shape
-    if n <= 1:
-        return np.full_like(mat, 0.5, dtype=np.float64)
-    out = np.empty_like(mat, dtype=np.float64)
-    denom = float(n - 1)
-    for j in range(m):
-        col = mat[:, j]
-        order = np.argsort(col, kind="mergesort")
-        sorted_vals = col[order]
-        change = np.empty(n + 1, dtype=bool)
-        change[0] = True
-        change[-1] = True
-        change[1:-1] = sorted_vals[1:] != sorted_vals[:-1]
-        bounds = np.flatnonzero(change)
-        starts = bounds[:-1]
-        ends = bounds[1:]
-        avg_ranks = 0.5 * (starts + ends - 1) / denom
-        sorted_ranks = np.repeat(avg_ranks, ends - starts)
-        ranks = np.empty(n, dtype=np.float64)
-        ranks[order] = sorted_ranks
-        out[:, j] = ranks
-    return out
-
-
-def _neg_roc_auc(scores: np.ndarray, y: np.ndarray, sample_weight: Optional[np.ndarray] = None) -> float:
-    """Tie-aware (optionally weighted) 1 - ROC-AUC for ranking diagnostics."""
-    sc = np.asarray(scores, dtype=np.float64).ravel()
-    yb = (np.asarray(y, dtype=np.float64).ravel() > 0.0).astype(np.float64)
-    sw = (
-        np.ones_like(yb, dtype=np.float64)
-        if sample_weight is None
-        else np.asarray(sample_weight, dtype=np.float64).ravel()
-    )
-    pos_w = float(np.sum(sw * yb))
-    neg_w = float(np.sum(sw * (1.0 - yb)))
-    if pos_w <= 0.0 or neg_w <= 0.0:
-        return 0.5
-    order = np.argsort(-sc, kind="mergesort")
-    sorted_sc = sc[order]
-    sorted_y = yb[order]
-    sorted_w = sw[order]
-    n = len(sc)
-    change = np.empty(n + 1, dtype=bool)
-    change[0] = True
-    change[-1] = True
-    change[1:-1] = sorted_sc[1:] != sorted_sc[:-1]
-    bounds = np.flatnonzero(change)
-    starts = bounds[:-1]
-    ends = bounds[1:]
-    # Trapezoidal integration over equal-score tie groups (matches C++ ComputeNegROCAUC).
-    tp_prev = 0.0
-    fp_prev = 0.0
-    area = 0.0
-    for s, e in zip(starts, ends, strict=True):
-        w_grp = sorted_w[s:e]
-        y_grp = sorted_y[s:e]
-        tp_cur = tp_prev + float(np.sum(w_grp * y_grp))
-        fp_cur = fp_prev + float(np.sum(w_grp * (1.0 - y_grp)))
-        area += (fp_cur - fp_prev) * 0.5 * (tp_cur + tp_prev)
-        tp_prev = tp_cur
-        fp_prev = fp_cur
-    return float(1.0 - area / (pos_w * neg_w))
+def _rank_normalize_cols(mat: np.ndarray, *, num_threads: int = 0) -> np.ndarray:
+    """Tie-aware average-rank normalization to [0, 1] per column via native C++ ``FLC_RankNormalizeCols``."""
+    return rank_normalize_cols(mat, num_threads=num_threads)
 
 
 def _score_stage1_oof_native(
@@ -622,9 +528,41 @@ def _has_nonfinite_inf(X: Any) -> bool:
     return bool(np.issubdtype(arr.dtype, np.floating) and np.isinf(arr).any())
 
 
+def _resolve_diverse_device_type(device_type: Any) -> str:
+    """Resolve ``device_type`` via native C API ``FLC_ResolveDeviceType``."""
+    return _resolve_device_type(device_type)
+
+
+def _resolve_spec_device_native(requested_device: Any, spec_params: Dict[str, Any]) -> str:
+    """Resolve effective device for a single family/spec via native C API ``FLC_EnsembleResolveSpecDevice``."""
+    req = "" if requested_device is None else str(requested_device)
+    pstr = _param_dict_to_str(spec_params)
+    out_len = ctypes.c_int64(0)
+    _safe_call(
+        _LIB.FLC_EnsembleResolveSpecDevice(
+            _c_str(req),
+            _c_str(pstr),
+            ctypes.c_int64(0),
+            ctypes.byref(out_len),
+            None,
+        )
+    )
+    buf = ctypes.create_string_buffer(int(out_len.value))
+    _safe_call(
+        _LIB.FLC_EnsembleResolveSpecDevice(
+            _c_str(req),
+            _c_str(pstr),
+            ctypes.c_int64(out_len.value),
+            ctypes.byref(out_len),
+            buf,
+        )
+    )
+    return buf.value.decode("utf-8")
+
+
 def _base_params_disallow_gbdt_pl(canon_base: Dict[str, Any], default_device_type: str) -> bool:
     """Return True when base_params set any option rejected by linear_split_gain=true in C++ Config."""
-    dev = str(canon_base.get("device_type", default_device_type)).strip().lower()
+    dev = _resolve_diverse_device_type(canon_base.get("device_type", default_device_type))
     mvp = str(canon_base.get("missing_value_policy", "default_direction")).strip().lower()
     dss = str(canon_base.get("data_sample_strategy", "bagging")).strip().lower()
     return (
@@ -649,7 +587,7 @@ def _base_params_disallow_gbdt_pl(canon_base: Dict[str, Any], default_device_typ
 
 def _base_params_disallow_sparse_oblique(canon_base: Dict[str, Any], default_device_type: str) -> bool:
     """Return True when base_params set any option rejected by split_axis=sparse_oblique in C++ Config."""
-    dev = str(canon_base.get("device_type", default_device_type)).strip().lower()
+    dev = _resolve_diverse_device_type(canon_base.get("device_type", default_device_type))
     mvp = str(canon_base.get("missing_value_policy", "default_direction")).strip().lower()
     era = str(canon_base.get("era_split_mode", "none")).strip().lower()
     qmode = str(canon_base.get("quant_mode", "none")).strip().lower()
@@ -672,7 +610,7 @@ def _base_params_disallow_sparse_oblique(canon_base: Dict[str, Any], default_dev
         or bool(canon_base.get("cegb_penalty_feature_lazy"))
         or bool(canon_base.get("cegb_penalty_feature_coupled"))
         or _parse_bool_param(canon_base.get("extra_trees", False))
-        or (_parse_bool_param(canon_base.get("deterministic", False)) and dev != "cpu")
+        or (_parse_bool_param(canon_base.get("deterministic", False)) and dev not in ("cpu", "metal"))
         or _parse_bool_param(canon_base.get("use_quantized_grad", False))
         or (qmode not in ("", "none"))
         or (mvp not in ("", "default_direction"))
@@ -1008,17 +946,29 @@ def _checked_c_int64(val: int, name: str) -> ctypes.c_int64:
     return ctypes.c_int64(iv)
 
 
-def _auto_max_bin_native(n_rows: int, n_features: int, *, is_cuda: bool = False) -> int:
-    """Query native C++ ``FLC_EnsembleAutoMaxBin`` for adaptive histogram bin count."""
+def _auto_max_bin_native(
+    n_rows: int, n_features: int, *, is_cuda: bool = False, device_type: Optional[str] = None
+) -> int:
+    """Query native C++ ``FLC_EnsembleAutoMaxBinEx`` / ``FLC_EnsembleAutoMaxBin`` for adaptive histogram bin count."""
     out = ctypes.c_int(255)
-    _safe_call(
-        _LIB.FLC_EnsembleAutoMaxBin(
-            _checked_c_int64(n_rows, "n_rows"),
-            _checked_c_int(n_features, "n_features"),
-            ctypes.c_int(1 if is_cuda else 0),
-            ctypes.byref(out),
+    if device_type is not None:
+        _safe_call(
+            _LIB.FLC_EnsembleAutoMaxBinEx(
+                _checked_c_int64(n_rows, "n_rows"),
+                _checked_c_int(n_features, "n_features"),
+                _c_str(str(device_type)),
+                ctypes.byref(out),
+            )
         )
-    )
+    else:
+        _safe_call(
+            _LIB.FLC_EnsembleAutoMaxBin(
+                _checked_c_int64(n_rows, "n_rows"),
+                _checked_c_int(n_features, "n_features"),
+                ctypes.c_int(1 if is_cuda else 0),
+                ctypes.byref(out),
+            )
+        )
     return int(out.value)
 
 
@@ -1165,11 +1115,13 @@ def _sparse_pruned_specs_native(
     min_class_count: int = 0,
     num_boost_round: int = 500,
     early_stopping_rounds: int = 50,
+    device_type: Optional[str] = None,
 ) -> List[ModelSpec]:
-    """Query native C++ ``FLC_EnsembleSparsePrunedFamilies`` for family-masked sparse-pruned specs."""
+    """Query native C++ ``FLC_EnsembleSparsePrunedFamiliesEx`` for family-masked sparse-pruned specs."""
+    dev_str = "" if device_type is None else str(device_type)
     out_len = ctypes.c_int64(0)
     _safe_call(
-        _LIB.FLC_EnsembleSparsePrunedFamilies(
+        _LIB.FLC_EnsembleSparsePrunedFamiliesEx(
             _c_str(task),
             _c_str(preset),
             ctypes.c_int(1 if include_imbalanced else 0),
@@ -1178,6 +1130,7 @@ def _sparse_pruned_specs_native(
             _checked_c_int64(min_class_count, "min_class_count"),
             _checked_c_int(num_boost_round, "num_boost_round"),
             _checked_c_int(early_stopping_rounds, "early_stopping_rounds"),
+            _c_str(dev_str),
             ctypes.c_int64(0),
             ctypes.byref(out_len),
             None,
@@ -1185,7 +1138,7 @@ def _sparse_pruned_specs_native(
     )
     buf = ctypes.create_string_buffer(int(out_len.value))
     _safe_call(
-        _LIB.FLC_EnsembleSparsePrunedFamilies(
+        _LIB.FLC_EnsembleSparsePrunedFamiliesEx(
             _c_str(task),
             _c_str(preset),
             ctypes.c_int(1 if include_imbalanced else 0),
@@ -1194,6 +1147,7 @@ def _sparse_pruned_specs_native(
             _checked_c_int64(min_class_count, "min_class_count"),
             _checked_c_int(num_boost_round, "num_boost_round"),
             _checked_c_int(early_stopping_rounds, "early_stopping_rounds"),
+            _c_str(dev_str),
             ctypes.c_int64(out_len.value),
             ctypes.byref(out_len),
             buf,
@@ -1211,11 +1165,13 @@ def _no_interaction_specs_native(
     min_class_count: int = 0,
     num_boost_round: int = 500,
     early_stopping_rounds: int = 50,
+    device_type: Optional[str] = None,
 ) -> List[ModelSpec]:
-    """Query native C++ ``FLC_EnsembleNoInteractionFamilies`` for interaction-masked specs."""
+    """Query native C++ ``FLC_EnsembleNoInteractionFamiliesEx`` for interaction-masked specs."""
+    dev_str = "" if device_type is None else str(device_type)
     out_len = ctypes.c_int64(0)
     _safe_call(
-        _LIB.FLC_EnsembleNoInteractionFamilies(
+        _LIB.FLC_EnsembleNoInteractionFamiliesEx(
             _c_str(task),
             _c_str(preset),
             _checked_c_int64(n_rows, "n_rows"),
@@ -1223,6 +1179,7 @@ def _no_interaction_specs_native(
             _checked_c_int64(min_class_count, "min_class_count"),
             _checked_c_int(num_boost_round, "num_boost_round"),
             _checked_c_int(early_stopping_rounds, "early_stopping_rounds"),
+            _c_str(dev_str),
             ctypes.c_int64(0),
             ctypes.byref(out_len),
             None,
@@ -1230,7 +1187,7 @@ def _no_interaction_specs_native(
     )
     buf = ctypes.create_string_buffer(int(out_len.value))
     _safe_call(
-        _LIB.FLC_EnsembleNoInteractionFamilies(
+        _LIB.FLC_EnsembleNoInteractionFamiliesEx(
             _c_str(task),
             _c_str(preset),
             _checked_c_int64(n_rows, "n_rows"),
@@ -1238,6 +1195,7 @@ def _no_interaction_specs_native(
             _checked_c_int64(min_class_count, "min_class_count"),
             _checked_c_int(num_boost_round, "num_boost_round"),
             _checked_c_int(early_stopping_rounds, "early_stopping_rounds"),
+            _c_str(dev_str),
             ctypes.c_int64(out_len.value),
             ctypes.byref(out_len),
             buf,
@@ -1469,12 +1427,14 @@ def default_diverse_specs(
     num_boost_round: int = 500,
     early_stopping_rounds: int = 50,
     selector: Optional[str] = None,
+    device_type: Optional[str] = None,
 ) -> List[ModelSpec]:
     """Return a curated diverse zoo of Falcata tree families from the C++ catalog.
 
     When ``n_rows > 0`` and training fold size ``round(n_rows * (nfold - 1) / nfold) < 5000``,
-    the C++ catalog (``FLC_EnsembleDiverseFamiliesAdaptiveEx``) applies native small-N leaf and
-    regularization scaling, appends ``gbdt_small_n_fine``, and gates top-tail ASL families by ``selector``.
+    the C++ catalog (``FLC_EnsembleDiverseFamiliesAdaptiveEx2``) applies native small-N leaf and
+    regularization scaling, appends ``gbdt_small_n_fine``, gates top-tail ASL families by ``selector``,
+    and filters families unsupported by ``device_type`` (e.g., oblivious/local-imputation on ``"metal"``).
 
     Parameters
     ----------
@@ -1505,15 +1465,18 @@ def default_diverse_specs(
         Selector name forwarded to native selector-aware ASL gating. ``None``, ``""``, or PR-AUC selectors
         (``"pr_auc_blend"``, ``"caruana_pr_auc"``, ``"caruana_pr_auc_calibrated"``) retain top-tail ASL
         families; ROC-AUC and LogLoss selectors omit them to preserve full-curve calibration.
+    device_type : str or None, default=None
+        Optional target device type forwarded to native C++ family filtering.
     """
     if task not in ("binary", "regression", "multiclass"):
         raise ValueError(f"task must be 'binary', 'regression', or 'multiclass', got {task!r}")
     if preset not in ("fast", "standard", "automl", "max", "tabarena"):
         raise ValueError(f"preset must be 'fast', 'standard', 'automl', 'max', or 'tabarena', got {preset!r}")
     sel_str = "" if selector is None else str(selector)
+    dev_str = "" if device_type is None else str(device_type)
     out_len = ctypes.c_int64(0)
     _safe_call(
-        _LIB.FLC_EnsembleDiverseFamiliesAdaptiveEx(
+        _LIB.FLC_EnsembleDiverseFamiliesAdaptiveEx2(
             _c_str(task),
             _c_str(preset),
             ctypes.c_int(1 if has_categoricals else 0),
@@ -1526,6 +1489,7 @@ def default_diverse_specs(
             ctypes.c_int(int(num_boost_round)),
             ctypes.c_int(int(early_stopping_rounds)),
             _c_str(sel_str),
+            _c_str(dev_str),
             ctypes.c_int64(0),
             ctypes.byref(out_len),
             None,
@@ -1533,7 +1497,7 @@ def default_diverse_specs(
     )
     buf = ctypes.create_string_buffer(int(out_len.value))
     _safe_call(
-        _LIB.FLC_EnsembleDiverseFamiliesAdaptiveEx(
+        _LIB.FLC_EnsembleDiverseFamiliesAdaptiveEx2(
             _c_str(task),
             _c_str(preset),
             ctypes.c_int(1 if has_categoricals else 0),
@@ -1546,6 +1510,7 @@ def default_diverse_specs(
             ctypes.c_int(int(num_boost_round)),
             ctypes.c_int(int(early_stopping_rounds)),
             _c_str(sel_str),
+            _c_str(dev_str),
             ctypes.c_int64(out_len.value),
             ctypes.byref(out_len),
             buf,
@@ -1657,6 +1622,23 @@ def _numeric_matrix_for_tomek(X: Any) -> Optional[np.ndarray]:
     return np.ascontiguousarray(arr, dtype=np.float32)
 
 
+_BINARY_ONLY_SELECTOR_METHODS = frozenset(
+    {
+        "prob_mean",
+        "rank_mean",
+        "caruana_auc",
+        "caruana_pr_auc",
+        "nn_logistic",
+        "nn_logistic_simplex",
+        "caruana_pr_auc_calibrated",
+        "caruana_auc_calibrated",
+        "pr_auc_blend",
+        "auc_blend",
+        "roc_auc_optimal",
+    }
+)
+
+
 def select_ensemble_weights(
     oof_raw: np.ndarray,
     y: np.ndarray,
@@ -1673,6 +1655,11 @@ def select_ensemble_weights(
 ) -> SelectionResult:
     """Select non-negative ensemble weights and optional intercept from an ``(N, M)`` raw OOF matrix.
 
+    Delegates all selection methods natively to C++ ``FLC_EnsembleSelectAndMerge``. For regression
+    selectors other than ``"mean"``, candidate columns whose positive-weight OOF predictions
+    extrapolate beyond ``[y_min - 1.5 * span, y_max + 1.5 * span]`` are excluded whenever at least
+    one well-behaved candidate remains (matching :meth:`DiverseEnsemble.select`).
+
     Supported ``method`` values:
     - ``"best"``: keep single best candidate by OOF metric
     - ``"mean"``: uniform mean across all M candidates (margin space)
@@ -1682,21 +1669,27 @@ def select_ensemble_weights(
     - ``"top_k"``: uniform margin mean of top-K candidates by OOF metric
     - ``"caruana"``: Caruana et al. (2004) greedy forward selection (MSE / binary logloss)
     - ``"caruana_auc"``: Caruana greedy optimizing ROC-AUC (binary only)
+    - ``"caruana_pr_auc"``: Caruana greedy optimizing PR-AUC (binary only)
     - ``"nn_ridge"``: native C++ Non-Negative Ridge (regression in raw space; binary in prob space)
     - ``"nn_ridge_simplex"``: native C++ simplex-constrained Non-Negative Ridge
     - ``"nn_logistic"``: native C++ Non-Negative L2 Logistic Regression in raw-margin space (binary)
     - ``"nn_logistic_simplex"``: native C++ simplex-constrained Non-Negative L2 Logistic (binary)
+    - ``"caruana_pr_auc_calibrated"``, ``"caruana_auc_calibrated"``, ``"pr_auc_blend"``,
+      ``"auc_blend"``, ``"roc_auc_optimal"``: binary ranking + Platt calibration selectors
     """
     t0 = time.perf_counter()
     X_raw = np.ascontiguousarray(oof_raw, dtype=np.float64)
     y_arr = np.ascontiguousarray(y, dtype=np.float64).ravel()
     if X_raw.ndim != 2 or X_raw.shape[0] != y_arr.shape[0]:
         raise ValueError(f"oof_raw shape {X_raw.shape} incompatible with y shape {y_arr.shape}")
-    _, m = X_raw.shape
-    if m <= 0:
+    if X_raw.shape[0] <= 0:
+        raise ValueError("oof_raw must have at least 1 row")
+    if X_raw.shape[1] <= 0:
         raise ValueError("oof_raw must have at least 1 candidate column")
-    if task not in ("binary", "regression", "multiclass"):
-        raise ValueError(f"task must be 'binary', 'regression', or 'multiclass', got {task!r}")
+    if task not in ("binary", "regression"):
+        raise ValueError(f"task must be 'binary' or 'regression', got {task!r}")
+    if method in _BINARY_ONLY_SELECTOR_METHODS and task != "binary":
+        raise ValueError(f"method={method!r} is only valid for binary classification")
 
     sw_arr: Optional[np.ndarray] = None
     if sample_weight is not None:
@@ -1708,164 +1701,28 @@ def select_ensemble_weights(
 
     fids_u8: Optional[np.ndarray] = _validate_fold_ids_uint8(fold_ids, y_arr.shape[0]) if fold_ids is not None else None
     fids_arg: Optional[np.ndarray] = fids_u8 if (fids_u8 is not None and fids_u8.size > 0) else None
-    alpha_grid = (
-        [float(a) for a in alphas]
-        if alphas is not None
-        else (
-            [0.0, 1e-4, 1e-3, 1e-2, 1e-1, 1.0, 10.0, 100.0]
-            if "ridge" in method
-            else [0.0, 1e-5, 1e-4, 1e-3, 1e-2, 1e-1, 1.0]
-        )
+
+    native = select_and_merge_ensemble(
+        X_raw,
+        y_arr,
+        task=task,
+        method=method,
+        fold_ids=fids_arg,
+        alphas=alphas,
+        top_k=max(1, min(int(top_k), int(X_raw.shape[1]))),
+        caruana_steps=caruana_steps,
+        fit_intercept=fit_intercept,
+        sample_weight=sw_arr,
+        num_threads=num_threads,
     )
-
-    single_losses: Optional[np.ndarray] = None
-    if method in ("best", "top_k"):
-        single_losses = np.array(
-            [_eval_oof_loss(X_raw[:, j], y_arr, task=task, space="raw", sample_weight=sw_arr) for j in range(m)],
-            dtype=np.float64,
-        )
-
-    weights = np.zeros(m, dtype=np.float64)
-    intercept = 0.0
-    chosen_alpha: Optional[float] = None
-    pred_space = "raw"
-
-    if method == "best":
-        assert single_losses is not None
-        best_j = int(np.argmin(single_losses))
-        weights[best_j] = 1.0
-    elif method == "mean":
-        weights[:] = 1.0 / m
-    elif method == "prob_mean":
-        if task != "binary":
-            raise ValueError("method='prob_mean' is only valid for binary classification")
-        weights[:] = 1.0 / m
-        pred_space = "prob"
-    elif method == "rank_mean":
-        if task != "binary":
-            raise ValueError("method='rank_mean' is only valid for binary classification")
-        weights[:] = 1.0 / m
-        pred_space = "rank"
-    elif method == "top_k":
-        assert single_losses is not None
-        k_use = max(1, min(int(top_k), m))
-        top_idx = np.argsort(single_losses)[:k_use]
-        weights[top_idx] = 1.0 / k_use
-    elif method in ("caruana", "caruana_auc", "caruana_pr_auc"):
-        if method in ("caruana_auc", "caruana_pr_auc") and task != "binary":
-            raise ValueError(f"method={method!r} is only valid for binary classification")
-        if method == "caruana_auc":
-            c_metric = "roc_auc"
-        elif method == "caruana_pr_auc":
-            c_metric = "pr_auc"
-        else:
-            c_metric = "logloss" if task == "binary" else "mse"
-        weights, _ = fit_caruana_greedy(
-            X_raw,
-            y_arr,
-            metric=c_metric,
-            max_steps=caruana_steps,
-            init_top_k=0,
-            sample_weight=sample_weight,
-            num_threads=num_threads,
-        )
-    elif method in ("nn_ridge", "nn_ridge_simplex"):
-        simplex = method == "nn_ridge_simplex"
-        if task == "binary":
-            # In binary classification, Ridge minimizes Brier score in probability space.
-            X_fit = _stable_sigmoid(X_raw)
-            y_fit = (y_arr > 0.0).astype(np.float64)
-            pred_space = "prob"
-            eval_space = 1
-        else:
-            X_fit = X_raw
-            y_fit = y_arr
-            pred_space = "raw"
-            eval_space = 0
-        use_intercept = fit_intercept and not (task == "binary" and simplex)
-        weights, intercept, chosen_alpha, _ = select_ensemble_weights_cv(
-            X_fit,
-            y_fit,
-            method=method,
-            eval_space=eval_space,
-            alphas=alpha_grid,
-            fold_ids=fids_arg,
-            fit_intercept=use_intercept,
-            sample_weight=sw_arr,
-            max_iter=2000,
-            tol=1e-10,
-            num_threads=num_threads,
-        )
-    elif method in ("nn_logistic", "nn_logistic_simplex"):
-        if task != "binary":
-            raise ValueError(f"method={method!r} is only valid for binary classification")
-        pred_space = "raw"
-        weights, intercept, chosen_alpha, _ = select_ensemble_weights_cv(
-            X_raw,
-            y_arr,
-            method=method,
-            eval_space=2,
-            alphas=alpha_grid,
-            fold_ids=fids_arg,
-            fit_intercept=fit_intercept,
-            sample_weight=sw_arr,
-            max_iter=500,
-            tol=1e-8,
-            num_threads=num_threads,
-        )
-    elif method in (
-        "caruana_pr_auc_calibrated",
-        "caruana_auc_calibrated",
-        "pr_auc_blend",
-        "auc_blend",
-        "roc_auc_optimal",
-    ):
-        if task != "binary":
-            raise ValueError(f"method={method!r} is only valid for binary classification")
-        native = select_and_merge_ensemble(
-            X_raw,
-            y_arr,
-            task=task,
-            method=method,
-            fold_ids=fids_arg,
-            alphas=alphas,
-            top_k=top_k,
-            caruana_steps=caruana_steps,
-            fit_intercept=fit_intercept,
-            sample_weight=sw_arr,
-            num_threads=num_threads,
-        )
-        return SelectionResult(
-            method=method,
-            weights=native["weights"],
-            intercept=float(native["intercept"]),
-            alpha=native["alpha"],
-            oof_metric=float(native["oof_metric"]),
-            prediction_space=str(native["prediction_space"]),
-            n_selected=int(np.sum(native["weights"] > 0.0)),
-            fit_time_s=float(time.perf_counter() - t0),
-        )
-    else:
-        raise ValueError(f"Unknown selector method={method!r}")
-
-    if pred_space == "prob":
-        oof_comb = _stable_sigmoid(X_raw) @ weights + intercept
-        oof_metric = _binary_logloss_prob(oof_comb, y_arr, sample_weight=sw_arr)
-    elif pred_space == "rank":
-        oof_comb = _rank_normalize_cols(X_raw) @ weights
-        oof_metric = _neg_roc_auc(oof_comb, y_arr, sample_weight=sw_arr)
-    else:
-        oof_comb = X_raw @ weights + intercept
-        oof_metric = _eval_oof_loss(oof_comb, y_arr, task=task, space="raw", sample_weight=sw_arr)
-
     return SelectionResult(
         method=method,
-        weights=weights,
-        intercept=float(intercept),
-        alpha=chosen_alpha,
-        oof_metric=float(oof_metric),
-        prediction_space=pred_space,
-        n_selected=int(np.sum(weights > 0.0)),
+        weights=native["weights"],
+        intercept=float(native["intercept"]),
+        alpha=native["alpha"],
+        oof_metric=float(native["oof_metric"]),
+        prediction_space=str(native["prediction_space"]),
+        n_selected=int(np.sum(native["weights"] > 0.0)),
         fit_time_s=float(time.perf_counter() - t0),
     )
 
@@ -2343,6 +2200,9 @@ class DiverseEnsemble:
         self.datetime_cols_parsed_: List[Any] = []
         self.log_target_boosters_: List[Tuple[Booster, float, float, float, float]] = []
         self._log_target_params: Dict[int, Any] = {}
+        self._hybrid_booster_: Optional[Booster] = None
+        self._train_pandas_categorical_: Optional[List[List[Any]]] = None
+        self.feature_names_: Optional[List[str]] = None
         self._log_target_only_intercept: float = 0.0
         self.minority_rate_: Optional[float] = None
         self.imbalance_applied_: bool = False
@@ -2924,663 +2784,362 @@ class DiverseEnsemble:
                 stacklevel=3,
             )
             return None, None
-        dev = "cpu" if str(self.device_type).strip().lower() == "cpu" else "auto"
+        dev = "cpu" if _resolve_diverse_device_type(self.device_type) in ("cpu", "metal") else "auto"
         keep, exempt, _, _ = find_tomek_links_cv(
             X_num, y_arr, fold_ids, standardize=True, remove="majority", device=dev
         )
         self.tomek_rows_removed_ = int(np.sum(keep == 0))
         return keep, exempt
 
-    def _interleave_positions_by_archetype(self, spec_indices: List[int], base_params: Dict[str, Any]) -> List[int]:
-        """Round-robin interleave spec positions across model archetypes (placing slow DART last)."""
-        buckets: Dict[int, List[int]] = {}
-        dart_positions: List[int] = []
-        for pos, si in enumerate(spec_indices):
-            sp = self.specs_[si]
-            if _resolve_boosting_kind(base_params, sp.params) == "dart":
-                dart_positions.append(pos)
-                continue
-            aid = _spec_archetype_id(sp, base_params)
-            buckets.setdefault(aid, []).append(pos)
-        order: List[int] = []
-        bucket_lists = list(buckets.values())
-        while any(bucket_lists):
-            for bl in bucket_lists:
-                if bl:
-                    order.append(bl.pop(0))
-        order.extend(dart_positions)
-        return order
-
-    def _train_group(
+    def _prepare_group_c_arrays(
         self,
         group_indices: List[int],
         ds: Dataset,
-        X_raw_data: Any,
-        fold_ids: np.ndarray,
-        base_params: Dict[str, Any],
-        spec_feature_masks: Optional[Dict[int, np.ndarray]] = None,
-        tomek_keep: Optional[np.ndarray] = None,
-        tomek_exempt: Optional[np.ndarray] = None,
-        seed_offset: int = 0,
-        time_limit: Optional[float] = None,
-        fold_datasets: Optional[Sequence[Dataset]] = None,
-    ) -> Tuple[List[List[Booster]], np.ndarray, List[Dict[str, Any]]]:
-        """Train all ModelSpecs sharing ONE constructed GPU Dataset (or per-fold nested CatCTR Datasets).
-
-        In ``batch_mode="all_at_once"`` (default), all standard, oblique, RF/ERT/DART, Focal, Tomek,
-        RUS/ROS, and ``is_unbalance`` families pack into a SINGLE native ``Ensemble.fit`` call with
-        per-member early-stopping patience, per-member calibrated validation metrics, and per-member
-        CV-clean Tomek gating — zero redundant ``CUDARowData`` rebuilds and full GPU slot saturation.
-        When ``fold_datasets`` is provided (strictly nested fold-clean CatCTR), each outer fold ``f``
-        batches all families in ONE native ``Ensemble.fit`` call on ``fold_datasets[f]``.
-        """
-        n_rows = ds.num_data()
-        n_grp = len(group_indices)
-        oof_grp = np.full((n_rows, n_grp), np.nan, dtype=np.float64)
-        boosters_grp: List[List[Booster]] = [[] for _ in range(n_grp)]
-        stats_grp: List[Dict[str, Any]] = [
-            {"name": self.specs_[si].name, "train_s": 0.0, "trees_trained": 0, "effective_trees": 0}
-            for si in group_indices
-        ]
-        grp_deadline: Optional[float] = (time.perf_counter() + float(time_limit)) if time_limit is not None else None
-
-        if fold_datasets is not None:
-            if self.batch_mode == "by_family" or n_grp == 1:
-                for pos, spec_idx in enumerate(group_indices):
-                    sp = self.specs_[spec_idx]
-                    t0 = time.perf_counter()
-                    fam_params = dict(base_params)
-                    fam_params.update(_canonicalize_params(sp.params))
-                    rounds = sp.num_boost_round if sp.num_boost_round is not None else self.num_boost_round
-                    es = (
-                        sp.early_stopping_rounds if sp.early_stopping_rounds is not None else self.early_stopping_rounds
-                    )
-                    if _resolve_boosting_kind(base_params, sp.params) in ("rf", "dart"):
-                        es = 0
-                    fam_mask_row: Optional[np.ndarray] = (
-                        spec_feature_masks[spec_idx][None, :]
-                        if (spec_feature_masks is not None and spec_idx in spec_feature_masks)
-                        else None
-                    )
-                    vmk = _member_valid_metric_kind(self.task, sp, fam_params, selector=self.selector)
-                    use_tomek = bool(sp.tomek and tomek_keep is not None)
-                    fam_bsts: List[Booster] = []
-                    trees_trained_fam = 0
-                    peak_vram_fam = 0.0
-                    for f in range(self.nfold_):
-                        rem_f_bf: Optional[float] = None
-                        if grp_deadline is not None:
-                            rem_left_bf = grp_deadline - time.perf_counter()
-                            if rem_left_bf <= 0.0:
-                                self.time_limit_reached_ = True
-                                break
-                            rem_f_bf = rem_left_bf / float(max(1, self.nfold_ - f))
-                        mem_seed = self.seed + seed_offset + spec_idx * 100 + f
-                        ov_bf = {
-                            "num_iterations": rounds,
-                            "bagging_seed": mem_seed,
-                            "extra_seed": mem_seed,
-                            "feature_fraction_seed": mem_seed,
-                            "drop_seed": mem_seed,
-                        }
-                        ens_bf = Ensemble(
-                            params=fam_params,
-                            members=[ov_bf],
-                            num_boost_round=rounds,
-                        ).fit(
-                            fold_datasets[f],
-                            fold_ids=fold_ids,
-                            member_fold_ids=[f],
-                            member_feature_masks=fam_mask_row,
-                            member_oof_groups=[0],
-                            member_rows=[sp.rows],
-                            member_seeds=[mem_seed],
-                            member_apply_base_row_mult=[1] if use_tomek else None,
-                            member_early_stopping_rounds=[es],
-                            member_valid_metric_kinds=[vmk],
-                            base_row_mult=tomek_keep if use_tomek else None,
-                            base_row_mult_exempt_fold=tomek_exempt if use_tomek else None,
-                            early_stopping_rounds=0,
-                            early_stopping_mode="per_fold",
-                            return_oof=True,
-                            oof_raw_score=True,
-                            collect_valid_metrics=False,
-                            time_limit=rem_f_bf,
-                        )
-                        if ens_bf.time_limit_reached_:
-                            self.time_limit_reached_ = True
-                        assert ens_bf.oof_predictions_ is not None
-                        oof_bf = ens_bf.oof_predictions_
-                        va_mask_bf = fold_ids == f
-                        oof_grp[va_mask_bf, pos] = oof_bf[va_mask_bf] if oof_bf.ndim == 1 else oof_bf[0, va_mask_bf]
-                        fam_bsts.append(ens_bf.boosters_[0])
-                        trees_trained_fam += int(ens_bf.cost_report().get("total_trees_trained", 0))
-                        peak_vram_fam = max(peak_vram_fam, float(ens_bf.cost_report().get("peak_vram_mb", 0.0)))
-                    dt_bf = time.perf_counter() - t0
-                    boosters_grp[pos] = fam_bsts
-                    n_trees_eff_bf = sum(b.best_iteration if b.best_iteration > 0 else b.num_trees() for b in fam_bsts)
-                    stats_grp[pos] = {
-                        "name": sp.name,
-                        "imbalance": _describe_imbalance(sp, fam_params),
-                        "boosting": fam_params.get("boosting", "gbdt"),
-                        "extra_trees": bool(fam_params.get("extra_trees", False)),
-                        "oblique": sp.oblique,
-                        "train_s": float(dt_bf),
-                        "trees_trained": int(trees_trained_fam or n_trees_eff_bf),
-                        "effective_trees": int(n_trees_eff_bf),
-                        "trees_per_sec": float((trees_trained_fam or n_trees_eff_bf) / max(dt_bf, 1e-9)),
-                        "peak_vram_mb": peak_vram_fam,
-                    }
-                return boosters_grp, oof_grp, stats_grp
-            if time_limit is not None and n_grp > 2:
-                exec_pos_order = self._interleave_positions_by_archetype(group_indices, base_params)
-            else:
-                exec_pos_order = list(range(n_grp))
-            total_wall_s = 0.0
-            total_trees_acc = 0
-            peak_vram_acc = 0.0
-            for f in range(self.nfold_):
-                rem_f: Optional[float] = None
-                if grp_deadline is not None:
-                    rem_left = grp_deadline - time.perf_counter()
-                    if rem_left <= 0.0:
-                        self.time_limit_reached_ = True
-                        break
-                    rem_f = rem_left / float(max(1, self.nfold_ - f))
-                member_dicts_f: List[Dict[str, Any]] = []
-                member_fids_f: List[int] = []
-                member_oof_grps_f: List[int] = []
-                member_rows_f: List[Optional[RowPolicy]] = []
-                member_row_seeds_f: List[int] = []
-                member_apply_base_f: List[int] = []
-                member_es_rounds_f: List[int] = []
-                member_vmks_f: List[int] = []
-                member_masks_f: List[np.ndarray] = []
-                max_rounds_f = 1
-                any_tomek_f = False
-                for pos in exec_pos_order:
-                    si = group_indices[pos]
-                    sp = self.specs_[si]
-                    boosting_kind = _resolve_boosting_kind(base_params, sp.params)
-                    if boosting_kind in ("rf", "dart"):
-                        eff_es = 0
-                    else:
-                        sp_es = sp.early_stopping_rounds
-                        eff_es = max(0, int(sp_es if sp_es is not None else self.early_stopping_rounds))
-                    fam_params = dict(base_params)
-                    fam_params.update(_canonicalize_params(sp.params))
-                    vmk = _member_valid_metric_kind(self.task, sp, fam_params, selector=self.selector)
-                    use_tomek = bool(sp.tomek and tomek_keep is not None)
-                    if use_tomek:
-                        any_tomek_f = True
-                    r_sp = sp.num_boost_round if sp.num_boost_round is not None else self.num_boost_round
-                    max_rounds_f = max(max_rounds_f, r_sp)
-                    ov = _canonicalize_params(sp.params)
-                    ov["num_iterations"] = r_sp
-                    mem_seed = self.seed + seed_offset + si * 100 + f
-                    ov.setdefault("bagging_seed", mem_seed)
-                    ov.setdefault("extra_seed", mem_seed)
-                    ov.setdefault("feature_fraction_seed", mem_seed)
-                    ov.setdefault("drop_seed", mem_seed)
-                    member_dicts_f.append(ov)
-                    member_fids_f.append(f)
-                    member_oof_grps_f.append(pos)
-                    member_rows_f.append(sp.rows)
-                    member_row_seeds_f.append(mem_seed)
-                    member_apply_base_f.append(1 if use_tomek else 0)
-                    member_es_rounds_f.append(eff_es)
-                    member_vmks_f.append(vmk)
-                    if spec_feature_masks is not None and si in spec_feature_masks:
-                        member_masks_f.append(spec_feature_masks[si])
-                wave_masks_f = (
-                    np.ascontiguousarray(np.vstack(member_masks_f), dtype=np.uint8)
-                    if member_masks_f and len(member_masks_f) == len(member_dicts_f)
-                    else None
-                )
-                t_f = time.perf_counter()
-                ens_f = Ensemble(
-                    params=dict(base_params),
-                    members=member_dicts_f,
-                    pack="bucketed",
-                    num_boost_round=max_rounds_f,
-                ).fit(
-                    fold_datasets[f],
-                    fold_ids=fold_ids,
-                    member_fold_ids=member_fids_f,
-                    member_feature_masks=wave_masks_f,
-                    member_oof_groups=member_oof_grps_f,
-                    member_rows=member_rows_f,
-                    member_seeds=member_row_seeds_f,
-                    member_apply_base_row_mult=member_apply_base_f if any_tomek_f else None,
-                    member_early_stopping_rounds=member_es_rounds_f,
-                    member_valid_metric_kinds=member_vmks_f,
-                    base_row_mult=tomek_keep if any_tomek_f else None,
-                    base_row_mult_exempt_fold=tomek_exempt if any_tomek_f else None,
-                    early_stopping_rounds=0,
-                    early_stopping_mode="per_fold",
-                    return_oof=True,
-                    oof_raw_score=True,
-                    collect_valid_metrics=False,
-                    time_limit=rem_f,
-                )
-                if ens_f.time_limit_reached_:
-                    self.time_limit_reached_ = True
-                total_wall_s += time.perf_counter() - t_f
-                if ens_f.oof_predictions_ is None:
-                    raise FalcataError("Expected native OOF predictions from Ensemble.fit(return_oof=True).")
-                oof_f = ens_f.oof_predictions_
-                va_mask = fold_ids == f
-                total_trees_acc += int(ens_f.cost_report().get("total_trees_trained", 0))
-                peak_vram_acc = max(peak_vram_acc, float(ens_f.cost_report().get("peak_vram_mb", 0.0)))
-                for exec_idx, pos in enumerate(exec_pos_order):
-                    boosters_grp[pos].append(ens_f.boosters_[exec_idx])
-                    if oof_f.ndim == 1:
-                        oof_grp[va_mask, pos] = oof_f[va_mask]
-                    else:
-                        oof_grp[va_mask, pos] = oof_f[pos, va_mask]
-            for pos in exec_pos_order:
-                si = group_indices[pos]
-                sp = self.specs_[si]
-                fam_params = dict(base_params)
-                fam_params.update(_canonicalize_params(sp.params))
-                fam_bsts = boosters_grp[pos]
-                n_trees_eff = sum(b.best_iteration if b.best_iteration > 0 else b.num_trees() for b in fam_bsts)
-                n_trees_all = sum(b.num_trees() for b in fam_bsts)
-                stats_grp[pos] = {
-                    "name": sp.name,
-                    "imbalance": _describe_imbalance(sp, fam_params),
-                    "boosting": fam_params.get("boosting", "gbdt"),
-                    "extra_trees": bool(fam_params.get("extra_trees", False)),
-                    "oblique": sp.oblique,
-                    "train_s": float(total_wall_s / max(1, n_grp)),
-                    "batch_wall_s": float(total_wall_s),
-                    "oof_predict_s": 0.0,
-                    "trees_trained": int(n_trees_all),
-                    "effective_trees": int(n_trees_eff),
-                    "trees_per_sec": float((total_trees_acc or n_trees_all) / max(total_wall_s, 1e-9)),
-                    "peak_vram_mb": peak_vram_acc,
-                }
-            return boosters_grp, oof_grp, stats_grp
-
-        if self.batch_mode == "by_family" or n_grp == 1:
-            for pos, spec_idx in enumerate(group_indices):
-                sp = self.specs_[spec_idx]
-                rem_fam: Optional[float] = None
-                if grp_deadline is not None:
-                    rem_fam = grp_deadline - time.perf_counter()
-                    if rem_fam <= 0.0:
-                        self.time_limit_reached_ = True
-                        break
-                t0 = time.perf_counter()
-                fam_params = dict(base_params)
-                fam_params.update(_canonicalize_params(sp.params))
-                rounds = sp.num_boost_round if sp.num_boost_round is not None else self.num_boost_round
-                es = sp.early_stopping_rounds if sp.early_stopping_rounds is not None else self.early_stopping_rounds
-                if _resolve_boosting_kind(base_params, sp.params) in ("rf", "dart"):
-                    es = 0
-                fam_masks: Optional[np.ndarray] = None
-                if spec_feature_masks is not None and spec_idx in spec_feature_masks:
-                    fam_masks = np.broadcast_to(
-                        spec_feature_masks[spec_idx][None, :],
-                        (self.nfold_, spec_feature_masks[spec_idx].shape[0]),
-                    )
-                vmk = _member_valid_metric_kind(self.task, sp, fam_params, selector=self.selector)
-                use_tomek = bool(sp.tomek and tomek_keep is not None)
-                ens = Ensemble(
-                    params=fam_params,
-                    members=Bags(k=self.nfold_, base_seed=self.seed + seed_offset + spec_idx * 100),
-                    num_boost_round=rounds,
-                ).fit(
-                    ds,
-                    fold_ids=fold_ids,
-                    member_feature_masks=fam_masks,
-                    member_rows=[sp.rows] * self.nfold_,
-                    member_valid_metric_kinds=[vmk] * self.nfold_,
-                    base_row_mult=tomek_keep if use_tomek else None,
-                    base_row_mult_exempt_fold=tomek_exempt if use_tomek else None,
-                    early_stopping_rounds=es,
-                    early_stopping_mode="per_fold",
-                    return_oof=True,
-                    oof_raw_score=True,
-                    collect_valid_metrics=False,
-                    time_limit=rem_fam,
-                )
-                if ens.time_limit_reached_:
-                    self.time_limit_reached_ = True
-                dt = time.perf_counter() - t0
-                assert ens.oof_predictions_ is not None
-                oof_grp[:, pos] = ens.oof_predictions_
-                boosters_grp[pos] = ens.boosters_
-                n_trees_fam = sum(b.best_iteration if b.best_iteration > 0 else b.num_trees() for b in ens.boosters_)
-                stats_grp[pos] = {
-                    "name": sp.name,
-                    "imbalance": _describe_imbalance(sp, fam_params),
-                    "boosting": fam_params.get("boosting", "gbdt"),
-                    "extra_trees": bool(fam_params.get("extra_trees", False)),
-                    "oblique": sp.oblique,
-                    "train_s": float(dt),
-                    "trees_trained": int(ens.cost_report().get("total_trees_trained", n_trees_fam)),
-                    "effective_trees": int(n_trees_fam),
-                    "trees_per_sec": float(ens.cost_report().get("total_trees_trained", n_trees_fam) / max(dt, 1e-9)),
-                    "peak_vram_mb": float(ens.cost_report().get("peak_vram_mb", 0.0)),
-                }
-            return boosters_grp, oof_grp, stats_grp
-
-        # batch_mode == "all_at_once": pack EVERY family x nfold into ONE SINGLE native Ensemble call!
-        # When time_limit is set, round-robin interleave execution order across family archetypes while
-        # preserving exact per-spec RNG seeds so any mid-run deadline leaves a diverse trained subset.
-        if time_limit is not None and n_grp > 2:
-            exec_pos_order = self._interleave_positions_by_archetype(group_indices, base_params)
-        else:
-            exec_pos_order = list(range(n_grp))
-
-        member_dicts: List[Dict[str, Any]] = []
-        member_fids: List[int] = []
-        member_oof_grps: List[int] = []
-        member_rows: List[Optional[RowPolicy]] = []
-        member_row_seeds: List[int] = []
-        member_apply_base: List[int] = []
-        member_es_rounds: List[int] = []
-        member_vmks: List[int] = []
-        member_masks_list: List[np.ndarray] = []
-        max_rounds = 1
-        any_tomek_used = False
-
-        for pos in exec_pos_order:
-            si = group_indices[pos]
-            sp = self.specs_[si]
-            boosting_kind = _resolve_boosting_kind(base_params, sp.params)
-            if boosting_kind in ("rf", "dart"):
-                eff_es = 0
-            else:
-                sp_es = sp.early_stopping_rounds
-                eff_es = max(0, int(sp_es if sp_es is not None else self.early_stopping_rounds))
-            fam_params = dict(base_params)
-            fam_params.update(_canonicalize_params(sp.params))
-            vmk = _member_valid_metric_kind(self.task, sp, fam_params, selector=self.selector)
-            use_tomek = bool(sp.tomek and tomek_keep is not None)
-            if use_tomek:
-                any_tomek_used = True
-            r_sp = sp.num_boost_round if sp.num_boost_round is not None else self.num_boost_round
-            max_rounds = max(max_rounds, r_sp)
-            for f in range(self.nfold_):
-                ov = _canonicalize_params(sp.params)
-                ov["num_iterations"] = r_sp
-                mem_seed = self.seed + seed_offset + si * 100 + f
-                ov.setdefault("bagging_seed", mem_seed)
-                ov.setdefault("extra_seed", mem_seed)
-                ov.setdefault("feature_fraction_seed", mem_seed)
-                ov.setdefault("drop_seed", mem_seed)
-                member_dicts.append(ov)
-                member_fids.append(f)
-                member_oof_grps.append(pos)
-                member_rows.append(sp.rows)
-                # Same row-sampling seed as by_family mode (Bags(base_seed=seed + seed_offset + 100 * spec) member f).
-                member_row_seeds.append(mem_seed)
-                member_apply_base.append(1 if use_tomek else 0)
-                member_es_rounds.append(eff_es)
-                member_vmks.append(vmk)
-                if spec_feature_masks is not None and si in spec_feature_masks:
-                    member_masks_list.append(spec_feature_masks[si])
-
-        wave_feature_masks = (
-            np.ascontiguousarray(np.vstack(member_masks_list), dtype=np.uint8)
-            if member_masks_list and len(member_masks_list) == len(member_dicts)
-            else None
-        )
-
-        t0 = time.perf_counter()
-        ens = Ensemble(
-            params=dict(base_params),
-            members=member_dicts,
-            pack="bucketed",
-            num_boost_round=max_rounds,
-        ).fit(
-            ds,
-            fold_ids=fold_ids,
-            member_fold_ids=member_fids,
-            member_feature_masks=wave_feature_masks,
-            member_oof_groups=member_oof_grps,
-            member_rows=member_rows,
-            member_seeds=member_row_seeds,
-            member_apply_base_row_mult=member_apply_base if any_tomek_used else None,
-            member_early_stopping_rounds=member_es_rounds,
-            member_valid_metric_kinds=member_vmks,
-            base_row_mult=tomek_keep if any_tomek_used else None,
-            base_row_mult_exempt_fold=tomek_exempt if any_tomek_used else None,
-            early_stopping_rounds=0,
-            early_stopping_mode="per_fold",
-            return_oof=True,
-            oof_raw_score=True,
-            collect_valid_metrics=False,
-            time_limit=time_limit,
-        )
-        if ens.time_limit_reached_:
-            self.time_limit_reached_ = True
-        dt_train = time.perf_counter() - t0
-        if ens.oof_predictions_ is None:
-            raise FalcataError("Expected native 2-D OOF predictions from Ensemble.fit(return_oof=True).")
-        oof_2d = ens.oof_predictions_
-        total_trees_report = ens.cost_report().get("total_trees_trained", 0)
-        peak_vram_mb = float(ens.cost_report().get("peak_vram_mb", 0.0))
-        for exec_idx, pos in enumerate(exec_pos_order):
-            si = group_indices[pos]
-            sp = self.specs_[si]
-            fam_params = dict(base_params)
-            fam_params.update(_canonicalize_params(sp.params))
-            fam_bsts = ens.boosters_[exec_idx * self.nfold_ : (exec_idx + 1) * self.nfold_]
-            boosters_grp[pos] = fam_bsts
-            oof_grp[:, pos] = oof_2d[pos]
-            n_trees_eff = sum(b.best_iteration if b.best_iteration > 0 else b.num_trees() for b in fam_bsts)
-            n_trees_all = sum(b.num_trees() for b in fam_bsts)
-            stats_grp[pos] = {
-                "name": sp.name,
-                "imbalance": _describe_imbalance(sp, fam_params),
-                "boosting": fam_params.get("boosting", "gbdt"),
-                "extra_trees": bool(fam_params.get("extra_trees", False)),
-                "oblique": sp.oblique,
-                "train_s": float(dt_train / max(1, n_grp)),
-                "batch_wall_s": float(dt_train),
-                "oof_predict_s": 0.0,
-                "trees_trained": int(n_trees_all),
-                "effective_trees": int(n_trees_eff),
-                "trees_per_sec": float((total_trees_report or n_trees_all) / max(dt_train, 1e-9)),
-                "peak_vram_mb": peak_vram_mb,
-            }
-
-        return boosters_grp, oof_grp, stats_grp
-
-    def _train_multiclass_native(
-        self,
-        spec_indices: List[int],
-        ds_unified: Dataset,
-        fids: np.ndarray,
         base_params: Dict[str, Any],
         *,
         spec_feature_masks: Optional[Dict[int, np.ndarray]] = None,
-        seed_offset: int = 0,
-        time_limit: Optional[float] = None,
-        fold_datasets: Optional[Sequence[Dataset]] = None,
-    ) -> Tuple[List[List[Booster]], np.ndarray, List[Dict[str, Any]]]:
-        """Train all multiclass families across all CV folds via native C++ ``FLC_EnsembleTrainFoldMembersEx2``."""
-        n_grp = len(spec_indices)
-        n_feat = ds_unified.num_feature()
-        has_masks = spec_feature_masks is not None
-        ones_mask = np.ones(n_feat, dtype=np.uint8) if has_masks else None
-
-        if time_limit is not None and n_grp > 2:
-            mc_exec_order = self._interleave_positions_by_archetype(spec_indices, base_params)
-        else:
-            mc_exec_order = list(range(n_grp))
-
-        if fold_datasets is not None:
-            n_rows_mc = ds_unified.num_data()
-            oof_mc = np.full((n_rows_mc, n_grp, self.num_class_), np.nan, dtype=np.float64)
-            boosters_mc: List[List[Booster]] = [[] for _ in range(n_grp)]
-            mc_deadline = (time.perf_counter() + float(time_limit)) if time_limit is not None else None
-            total_mc_s = 0.0
-            for fold in range(self.nfold_):
-                rem_mc_f: Optional[float] = None
-                if mc_deadline is not None:
-                    rem_left_mc = mc_deadline - time.perf_counter()
-                    if rem_left_mc <= 0.0:
-                        self.time_limit_reached_ = True
-                        break
-                    rem_mc_f = rem_left_mc / float(max(1, self.nfold_ - fold))
-                ovs_f: List[Dict[str, Any]] = []
-                fids_f: List[int] = []
-                iters_f: List[int] = []
-                es_f: List[int] = []
-                grps_f: List[int] = []
-                masks_f: List[np.ndarray] = []
-                for grp_pos in mc_exec_order:
-                    si = spec_indices[grp_pos]
-                    sp = self.specs_[si]
-                    ov = _canonicalize_params(dict(sp.params))
-                    ov.setdefault("seed", self.seed + seed_offset + si * 1009 + fold * 31)
-                    ovs_f.append(ov)
-                    fids_f.append(fold)
-                    iters_f.append(self.num_boost_round if sp.num_boost_round is None else int(sp.num_boost_round))
-                    es_f.append(
-                        self.early_stopping_rounds
-                        if sp.early_stopping_rounds is None
-                        else int(sp.early_stopping_rounds)
-                    )
-                    grps_f.append(grp_pos)
-                    if has_masks:
-                        assert spec_feature_masks is not None
-                        assert ones_mask is not None
-                        masks_f.append(spec_feature_masks.get(si, ones_mask))
-                t_f_mc = time.perf_counter()
-                out_f = train_fold_members(
-                    train_set=fold_datasets[fold],
-                    base_params=base_params,
-                    member_overrides=ovs_f,
-                    member_fold_ids=fids_f,
-                    member_max_iterations=iters_f,
-                    member_early_stopping_rounds=es_f,
-                    member_feature_masks=(
-                        np.ascontiguousarray(np.vstack(masks_f), dtype=np.uint8) if has_masks else None
-                    ),
-                    member_oof_groups=grps_f,
-                    num_oof_groups=n_grp,
-                    fold_ids=fids,
-                    num_boost_round=max(iters_f) if iters_f else self.num_boost_round,
-                    early_stopping_rounds=self.early_stopping_rounds,
-                    return_oof=True,
-                    time_limit=rem_mc_f,
-                )
-                total_mc_s += time.perf_counter() - t_f_mc
-                if out_f.get("time_limit_reached", False):
-                    self.time_limit_reached_ = True
-                va_mask_mc = fids == fold
-                oof_f_mc = out_f["oof_predictions"]
-                assert oof_f_mc is not None
-                for exec_i, grp_pos in enumerate(mc_exec_order):
-                    boosters_mc[grp_pos].append(out_f["boosters"][exec_i])
-                    oof_mc[va_mask_mc, grp_pos, :] = oof_f_mc[va_mask_mc, grp_pos, :]
-            stats_mc: List[Dict[str, Any]] = []
-            for grp_pos in range(n_grp):
-                si = spec_indices[grp_pos]
-                sp = self.specs_[si]
-                fam_bsts = boosters_mc[grp_pos]
-                n_all = sum(b.num_trees() for b in fam_bsts)
-                n_eff = sum(b.best_iteration if b.best_iteration > 0 else b.num_trees() for b in fam_bsts)
-                fam_p = dict(base_params)
-                fam_p.update(_canonicalize_params(sp.params))
-                stats_mc.append(
-                    {
-                        "name": sp.name,
-                        "imbalance": "standard",
-                        "boosting": fam_p.get("boosting", "gbdt"),
-                        "extra_trees": bool(fam_p.get("extra_trees", False)),
-                        "oblique": sp.oblique,
-                        "train_s": float(total_mc_s / max(1, n_grp)),
-                        "batch_wall_s": float(total_mc_s),
-                        "trees_trained": int(n_all),
-                        "effective_trees": int(n_eff),
-                        "trees_per_sec": float(n_all / max(total_mc_s, 1e-9)),
-                        "peak_vram_mb": 0.0,
-                    }
-                )
-            return boosters_mc, oof_mc, stats_mc
-
-        overrides: List[Dict[str, Any]] = []
-        m_fids: List[int] = []
-        m_iters: List[int] = []
-        m_es: List[int] = []
-        m_groups: List[int] = []
+        use_fold_members: bool = False,
+        tomek_available: bool = False,
+    ) -> Dict[str, Any]:
+        """Pack per-family metadata arrays for FLC_EnsembleTrainGroup / FLC_EnsembleRunStage1Halving."""
+        n_grp = len(group_indices)
+        n_feat = ds.num_feature()
+        strict = _validate_params_if_strict(base_params)
+        ov_bytes: List[ctypes.c_char_p] = []
+        fam_iters: List[int] = []
+        fam_es: List[int] = []
+        fam_archs: List[int] = []
+        fam_deferred: List[int] = []
+        row_policies: List[int] = []
+        row_params: List[float] = []
+        row_stoch: List[int] = []
+        apply_base: List[int] = []
+        vmks: List[int] = []
         mask_rows: List[np.ndarray] = []
+        any_mask_active = False
+        ones_mask = np.ones(n_feat, dtype=np.uint8) if spec_feature_masks is not None else None
 
-        for grp_pos in mc_exec_order:
-            si = spec_indices[grp_pos]
+        for si in group_indices:
             sp = self.specs_[si]
-            sp_params = _canonicalize_params(dict(sp.params))
-            sp_iters = self.num_boost_round if sp.num_boost_round is None else int(sp.num_boost_round)
-            sp_es = self.early_stopping_rounds if sp.early_stopping_rounds is None else int(sp.early_stopping_rounds)
-            for fold in range(self.nfold_):
-                ov = dict(sp_params)
-                ov.setdefault("seed", self.seed + seed_offset + si * 1009 + fold * 31)
-                overrides.append(ov)
-                m_fids.append(fold)
-                m_iters.append(sp_iters)
-                m_es.append(sp_es)
-                m_groups.append(grp_pos)
-                if has_masks:
-                    assert spec_feature_masks is not None
-                    assert ones_mask is not None
-                    mask_rows.append(spec_feature_masks.get(si, ones_mask))
+            _validate_params_if_strict(sp.params, inherited_strict=strict)
+            canon_sp = _canonicalize_params(sp.params)
+            ov_bytes.append(_c_str(_param_dict_to_str(canon_sp)))
+            fam_iters.append(int(sp.num_boost_round) if sp.num_boost_round is not None else -1)
+            fam_es.append(max(0, int(sp.early_stopping_rounds)) if sp.early_stopping_rounds is not None else -1)
+            fam_archs.append(_spec_archetype_id(sp, base_params))
+            fam_deferred.append(1 if _resolve_boosting_kind(base_params, sp.params) == "dart" else 0)
+            if not use_fold_members:
+                rp, rparam, rstoch = _row_policy_args(sp.rows)
+                row_policies.append(int(rp))
+                row_params.append(float(rparam))
+                row_stoch.append(int(rstoch))
+                apply_base.append(1 if (sp.tomek and tomek_available) else 0)
+                fam_params = dict(base_params)
+                fam_params.update(canon_sp)
+                vmks.append(int(_member_valid_metric_kind(self.task, sp, fam_params, selector=self.selector)))
+            if spec_feature_masks is not None:
+                assert ones_mask is not None
+                m_row = spec_feature_masks.get(si, ones_mask)
+                if int(m_row.sum()) < n_feat:
+                    any_mask_active = True
+                mask_rows.append(m_row)
 
-        t0 = time.perf_counter()
-        out = train_fold_members(
-            train_set=ds_unified,
-            base_params=base_params,
-            member_overrides=overrides,
-            member_fold_ids=m_fids,
-            member_max_iterations=m_iters,
-            member_early_stopping_rounds=m_es,
-            member_oof_groups=m_groups,
-            num_oof_groups=n_grp,
-            fold_ids=fids,
-            num_boost_round=self.num_boost_round,
-            early_stopping_rounds=self.early_stopping_rounds,
-            num_classes=self.num_class_,
-            member_feature_masks=np.vstack(mask_rows) if has_masks else None,
-            return_oof=True,
-            time_limit=time_limit,
+        feat_masks_arr = (
+            np.ascontiguousarray(np.vstack(mask_rows) != 0, dtype=np.uint8) if (any_mask_active and mask_rows) else None
         )
-        if out.get("time_limit_reached", False):
-            self.time_limit_reached_ = True
-        dt_train = float(time.perf_counter() - t0)
-        all_bsts: List[Booster] = out["boosters"]
-        oof_grp = out["oof_predictions"]
-        assert oof_grp is not None
+        dev_str = _resolve_diverse_device_type(_canonicalize_params(base_params).get("device_type", self.device_type))
+        return {
+            "base_str": _c_str(_param_dict_to_str(base_params)),
+            "ov_arr": (ctypes.c_char_p * n_grp)(*ov_bytes),
+            "ov_bytes": ov_bytes,
+            "spec_indices_arr": (ctypes.c_int * n_grp)(*[int(si) for si in group_indices]),
+            "iters_arr": (ctypes.c_int * n_grp)(*fam_iters),
+            "es_arr": (ctypes.c_int * n_grp)(*fam_es),
+            "archs_arr": np.ascontiguousarray(fam_archs, dtype=np.int32),
+            "deferred_arr": np.ascontiguousarray(fam_deferred, dtype=np.uint8),
+            "row_policies_arr": (ctypes.c_int * n_grp)(*row_policies) if not use_fold_members else None,
+            "row_params_arr": (ctypes.c_double * n_grp)(*row_params) if not use_fold_members else None,
+            "row_stoch_arr": (ctypes.c_int * n_grp)(*row_stoch) if not use_fold_members else None,
+            "apply_base_arr": (np.ascontiguousarray(apply_base, dtype=np.uint8) if not use_fold_members else None),
+            "vmks_arr": (ctypes.c_int * n_grp)(*vmks) if not use_fold_members else None,
+            "feat_masks_arr": feat_masks_arr,
+            "mask_cols": n_feat if feat_masks_arr is not None else 0,
+            "is_cuda": 1 if dev_str in ("cuda", "gpu") else 0,
+            "batch_mode": 1 if self.batch_mode == "by_family" else 0,
+        }
 
-        boosters_grp: List[List[Booster]] = [[] for _ in range(n_grp)]
-        stats_grp: List[Dict[str, Any]] = [{} for _ in range(n_grp)]
-        k_off = 0
-        for grp_pos in mc_exec_order:
-            si = spec_indices[grp_pos]
-            sp = self.specs_[si]
-            fam_bsts = all_bsts[k_off : k_off + self.nfold_]
-            k_off += self.nfold_
-            boosters_grp[grp_pos] = fam_bsts
-            n_trees_all = sum(b.num_trees() for b in fam_bsts)
-            n_trees_eff = sum(
-                (b.best_iteration * self.num_class_) if b.best_iteration > 0 else b.num_trees() for b in fam_bsts
+    def _train_group_repeated_native(
+        self,
+        group_indices: List[int],
+        ds: Dataset,
+        fids_list: Sequence[np.ndarray],
+        base_params: Dict[str, Any],
+        *,
+        spec_feature_masks: Optional[Dict[int, np.ndarray]] = None,
+        tomek_keeps: Optional[Sequence[Optional[np.ndarray]]] = None,
+        tomek_exempts: Optional[Sequence[Optional[np.ndarray]]] = None,
+        tomek_x: Optional[np.ndarray] = None,
+        tomek_device_type: int = 0,
+        seed_offset: int = 0,
+        seed_mode: int = 0,
+        use_fold_members: bool = False,
+        num_class: int = 1,
+        time_limit: Optional[float] = None,
+        min_repeat_remaining_s: float = 1.0,
+        fold_datasets: Optional[Sequence[Dataset]] = None,
+        repeat_use_nested: Optional[Sequence[bool]] = None,
+        apply_duan_smearing: bool = False,
+        y_log: Optional[np.ndarray] = None,
+        stats_kind: str = "standard",
+    ) -> Tuple[List[List[Booster]], np.ndarray, List[Dict[str, Any]], Dict[int, List[Tuple[float, float, float]]]]:
+        """Train a homogeneous group of families across repeated CV natively via ``FLC_EnsembleTrainGroup``."""
+        ds = ds.construct()
+        n_rows = int(ds.num_data())
+        n_grp = len(group_indices)
+        n_rep = len(fids_list)
+        nfold = int(self.nfold_)
+        eff_nc = max(1, int(num_class))
+        tl_sec = _validate_time_limit_sec(time_limit) if time_limit is not None else 0.0
+
+        fids_mat = np.ascontiguousarray(
+            np.vstack([_validate_fold_ids_uint8(f, n_rows) for f in fids_list]), dtype=np.uint8
+        )
+
+        # Pack optional per-repeat or shared Tomek masks
+        tomek_keep_arr: Optional[np.ndarray] = None
+        tomek_exempt_arr: Optional[np.ndarray] = None
+        num_tomek_masks = 0
+        if tomek_keeps is not None and any(tk is not None for tk in tomek_keeps):
+            if len(tomek_keeps) == 1 and tomek_keeps[0] is not None:
+                tomek_keep_arr = np.ascontiguousarray(tomek_keeps[0], dtype=np.uint8)
+                num_tomek_masks = 1
+                if tomek_exempts is not None and len(tomek_exempts) == 1 and tomek_exempts[0] is not None:
+                    tomek_exempt_arr = np.ascontiguousarray(tomek_exempts[0], dtype=np.uint8)
+            elif all(tk is not None for tk in tomek_keeps):
+                tomek_keep_arr = np.ascontiguousarray(
+                    np.vstack([np.asarray(tk, dtype=np.uint8) for tk in tomek_keeps]), dtype=np.uint8
+                )
+                num_tomek_masks = len(tomek_keeps)
+                if tomek_exempts is not None and all(te is not None for te in tomek_exempts):
+                    tomek_exempt_arr = np.ascontiguousarray(
+                        np.vstack([np.asarray(te, dtype=np.uint8) for te in tomek_exempts]), dtype=np.uint8
+                    )
+        tomek_x_arr = (
+            np.ascontiguousarray(tomek_x, dtype=np.float32)
+            if (tomek_x is not None and tomek_x.ndim == 2 and tomek_x.shape[1] > 0)
+            else None
+        )
+        tomek_nfeat = int(tomek_x_arr.shape[1]) if tomek_x_arr is not None else 0
+
+        nested_arr: Any = None
+        nested_cnt = 0
+        rep_nested_arr: Optional[np.ndarray] = None
+        if fold_datasets is not None:
+            constructed_nested = [d.construct() for d in fold_datasets]
+            nested_cnt = len(constructed_nested)
+            nested_arr = (ctypes.c_void_p * nested_cnt)(*[d._handle for d in constructed_nested])
+            if repeat_use_nested is not None:
+                rep_nested_arr = np.ascontiguousarray([1 if v else 0 for v in repeat_use_nested], dtype=np.uint8)
+
+        cargs = self._prepare_group_c_arrays(
+            group_indices,
+            ds,
+            base_params,
+            spec_feature_masks=spec_feature_masks,
+            use_fold_members=use_fold_members,
+            tomek_available=(tomek_keep_arr is not None or tomek_x_arr is not None),
+        )
+
+        y_log_arr = (
+            np.ascontiguousarray(y_log, dtype=np.float64).ravel()
+            if (apply_duan_smearing and y_log is not None)
+            else None
+        )
+        per_fam_stride = n_rep * nfold
+        total_slots = n_grp * per_fam_stride
+        out_handles = (ctypes.c_void_p * total_slots)()
+        out_best = (ctypes.c_int * total_slots)()
+        out_fam_nb = (ctypes.c_int * n_grp)()
+        oof_shape: Tuple[int, ...] = (n_rows, n_grp, eff_nc) if eff_nc > 1 else (n_rows, n_grp)
+        out_oof = np.empty(oof_shape, dtype=np.float64)
+        out_comp_reps = ctypes.c_int(0)
+        out_tl_reached = ctypes.c_int(0)
+        out_train_s = np.zeros(n_grp, dtype=np.float64)
+        out_trees = np.zeros(n_grp, dtype=np.int64)
+        out_eff_trees = np.zeros(n_grp, dtype=np.int64)
+        out_vram = np.zeros(n_grp, dtype=np.float64)
+        out_batch_wall = ctypes.c_double(0.0)
+        out_duan = np.zeros((n_grp, n_rep, 3), dtype=np.float64) if apply_duan_smearing else None
+        out_duan_cnt = np.zeros(n_grp, dtype=np.int32) if apply_duan_smearing else None
+
+        _safe_call(
+            _LIB.FLC_EnsembleTrainGroup(
+                ds._handle,
+                nested_arr,
+                ctypes.c_int(nested_cnt),
+                rep_nested_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)) if rep_nested_arr is not None else None,
+                cargs["base_str"],
+                ctypes.c_int(n_grp),
+                cargs["ov_arr"],
+                cargs["spec_indices_arr"],
+                cargs["iters_arr"],
+                cargs["es_arr"],
+                cargs["archs_arr"].ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+                cargs["deferred_arr"].ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+                cargs["row_policies_arr"],
+                cargs["row_params_arr"],
+                cargs["row_stoch_arr"],
+                (
+                    cargs["apply_base_arr"].ctypes.data_as(ctypes.POINTER(ctypes.c_uint8))
+                    if cargs["apply_base_arr"] is not None
+                    else None
+                ),
+                cargs["vmks_arr"],
+                (
+                    cargs["feat_masks_arr"].ctypes.data_as(ctypes.POINTER(ctypes.c_uint8))
+                    if cargs["feat_masks_arr"] is not None
+                    else None
+                ),
+                ctypes.c_int(cargs["mask_cols"]),
+                ctypes.c_int(nfold),
+                ctypes.c_int(n_rep),
+                fids_mat.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+                ctypes.c_int64(n_rows),
+                tomek_keep_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)) if tomek_keep_arr is not None else None,
+                (
+                    tomek_exempt_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8))
+                    if tomek_exempt_arr is not None
+                    else None
+                ),
+                ctypes.c_int(num_tomek_masks),
+                tomek_x_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_float)) if tomek_x_arr is not None else None,
+                ctypes.c_int32(tomek_nfeat),
+                ctypes.c_int(int(tomek_device_type)),
+                ctypes.c_int(cargs["batch_mode"]),
+                ctypes.c_int(cargs["is_cuda"]),
+                ctypes.c_int(1 if use_fold_members else 0),
+                ctypes.c_int(eff_nc),
+                ctypes.c_int(int(self.num_boost_round)),
+                ctypes.c_int(max(0, int(self.early_stopping_rounds))),
+                ctypes.c_int(int(self.seed)),
+                ctypes.c_int(int(seed_offset)),
+                ctypes.c_int(int(seed_mode)),
+                ctypes.c_double(tl_sec),
+                ctypes.c_double(float(min_repeat_remaining_s)),
+                ctypes.c_int(1 if apply_duan_smearing else 0),
+                y_log_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_double)) if y_log_arr is not None else None,
+                out_handles,
+                out_best,
+                out_fam_nb,
+                out_oof.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+                ctypes.c_int64(int(out_oof.size)),
+                ctypes.byref(out_comp_reps),
+                ctypes.byref(out_tl_reached),
+                out_train_s.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+                out_trees.ctypes.data_as(ctypes.POINTER(ctypes.c_int64)),
+                out_eff_trees.ctypes.data_as(ctypes.POINTER(ctypes.c_int64)),
+                out_vram.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+                ctypes.byref(out_batch_wall),
+                out_duan.ctypes.data_as(ctypes.POINTER(ctypes.c_double)) if out_duan is not None else None,
+                out_duan_cnt.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)) if out_duan_cnt is not None else None,
             )
-            stats_grp[grp_pos] = {
+        )
+
+        if out_tl_reached.value != 0:
+            self.time_limit_reached_ = True
+
+        pandas_categorical = getattr(ds, "pandas_categorical", None)
+        boosters_grp: List[List[Booster]] = [[] for _ in range(n_grp)]
+        # Take ownership of all non-null handles safely; free any remaining unowned handles on error.
+        owned_mask = [False] * total_slots
+        try:
+            for pos in range(n_grp):
+                cnt = int(out_fam_nb[pos])
+                base_slot = pos * per_fam_stride
+                fam_bsts: List[Booster] = []
+                for k in range(cnt):
+                    slot = base_slot + k
+                    raw_h = out_handles[slot]
+                    if raw_h:
+                        owned_mask[slot] = True
+                        bst = Booster._from_handle(ctypes.c_void_p(raw_h))
+                        if pandas_categorical is not None:
+                            bst.pandas_categorical = copy.deepcopy(pandas_categorical)
+                        if out_best[slot] > 0:
+                            bst.best_iteration = int(out_best[slot])
+                        fam_bsts.append(bst)
+                boosters_grp[pos] = fam_bsts
+        except Exception:
+            for slot in range(total_slots):
+                if not owned_mask[slot] and out_handles[slot]:
+                    _LIB.FLC_BoosterFree(ctypes.c_void_p(out_handles[slot]))
+            raise
+
+        batch_wall_s = float(out_batch_wall.value)
+        is_batched_stats = (not use_fold_members and self.batch_mode != "by_family" and n_grp > 1) or (
+            stats_kind == "multiclass"
+        )
+        total_trees_grp = int(np.sum(out_trees))
+        stats_grp: List[Dict[str, Any]] = []
+        duan_map: Dict[int, List[Tuple[float, float, float]]] = {}
+        for pos, si in enumerate(group_indices):
+            sp = self.specs_[si]
+            canon_sp = _canonicalize_params(sp.params)
+            fam_params = dict(base_params)
+            fam_params.update(canon_sp)
+            t_s = float(out_train_s[pos])
+            n_tr = int(out_trees[pos])
+            n_eff = int(out_eff_trees[pos])
+            vram = float(out_vram[pos])
+            if is_batched_stats and batch_wall_s > 0.0:
+                tps_num = total_trees_grp if (not use_fold_members and total_trees_grp > 0) else n_tr
+                tps = float(tps_num / max(batch_wall_s, 1e-9))
+            elif use_fold_members and batch_wall_s > 0.0:
+                tps = float(n_tr / max(batch_wall_s, 1e-9))
+            else:
+                tps = float(n_tr / max(t_s, 1e-9))
+            st: Dict[str, Any] = {
                 "name": sp.name,
-                "oblique": bool(sp.oblique),
-                "train_s": float(dt_train / max(1, n_grp)),
-                "batch_wall_s": float(dt_train),
-                "oof_predict_s": 0.0,
-                "trees_trained": int(n_trees_all),
-                "effective_trees": int(n_trees_eff),
-                "trees_per_sec": float(n_trees_all / max(dt_train, 1e-9)),
-                "peak_vram_mb": 0.0,
+                "imbalance": (
+                    _describe_imbalance(sp, fam_params) if stats_kind in ("standard", "log1p") else "standard"
+                ),
+                "boosting": (
+                    "gbdt" if stats_kind in ("sparse_oblique", "linear") else str(fam_params.get("boosting", "gbdt"))
+                ),
+                "extra_trees": (
+                    False if stats_kind in ("sparse_oblique", "linear") else bool(fam_params.get("extra_trees", False))
+                ),
+                "oblique": (
+                    True if stats_kind == "sparse_oblique" else (False if stats_kind == "linear" else bool(sp.oblique))
+                ),
+                "train_s": t_s,
+                "trees_trained": n_tr,
+                "effective_trees": n_eff,
+                "trees_per_sec": tps,
+                "peak_vram_mb": vram,
             }
-        return boosters_grp, oof_grp, stats_grp
+            if is_batched_stats:
+                st["batch_wall_s"] = batch_wall_s
+                st["oof_predict_s"] = 0.0
+            if stats_kind == "sparse_oblique":
+                st["linear_tree"] = False
+            elif stats_kind == "linear":
+                st["linear_tree"] = True
+            elif stats_kind == "log1p":
+                st["target_transform"] = "log1p"
+                assert out_duan is not None
+                assert out_duan_cnt is not None
+                d_cnt = int(out_duan_cnt[pos])
+                if d_cnt > 0:
+                    entries = [
+                        (float(out_duan[pos, r, 0]), float(out_duan[pos, r, 1]), float(out_duan[pos, r, 2]))
+                        for r in range(d_cnt)
+                    ]
+                    duan_map[si] = entries
+                    st["duan_smearing"] = float(np.mean([e[0] for e in entries]))
+            stats_grp.append(st)
+
+        return boosters_grp, out_oof, stats_grp, duan_map
 
     def fit(
         self,
@@ -3641,7 +3200,12 @@ class DiverseEnsemble:
         else:
             self.num_class_ = 1
             base_params.setdefault("objective", "binary" if self.task == "binary" else "regression")
-        base_params.setdefault("device_type", self.device_type)
+        eff_device = _resolve_diverse_device_type(self.device_type)
+        if "device_type" in base_params and str(base_params["device_type"]).strip().lower() == "auto":
+            base_params["device_type"] = eff_device
+        base_params.setdefault("device_type", eff_device)
+        self.effective_device_type_ = _resolve_diverse_device_type(base_params["device_type"])
+        base_params["device_type"] = self.effective_device_type_
         base_params.setdefault("feature_pre_filter", False)
         base_params.setdefault("verbose", -1)
         raw_has_cats, raw_cat_indices, raw_cat_cards, promotable_bin_indices, cat_spec_unparsed = (
@@ -3681,6 +3245,14 @@ class DiverseEnsemble:
 
         self.na_rate_ = self._detect_missing_rate(X)
         self._n_raw_features = int(X.shape[1]) if hasattr(X, "shape") and len(X.shape) == 2 else None
+        if PANDAS_INSTALLED and isinstance(X, pd_DataFrame):
+            self.feature_names_ = [str(c) for c in X.columns]
+            self._train_pandas_categorical_ = [
+                list(X[c].cat.categories) for c in X.columns if str(X[c].dtype) == "category"
+            ]
+        else:
+            self.feature_names_ = None
+            self._train_pandas_categorical_ = None
         orig_num_cols: Optional[List[Any]] = None
         orig_num_positions: Optional[List[int]] = None
         cat_set = set(cat_indices)
@@ -3827,6 +3399,7 @@ class DiverseEnsemble:
                 num_boost_round=self.num_boost_round,
                 early_stopping_rounds=self.early_stopping_rounds,
                 selector=self.selector,
+                device_type=self.effective_device_type_,
             )
             self.small_n_applied_ = any(sp.name == "gbdt_small_n_fine" for sp in self.specs_)
             lin_obj = (
@@ -3929,7 +3502,7 @@ class DiverseEnsemble:
                     for sp_so in so_specs:
                         sp_so.params.pop("min_sum_hessian_in_leaf", None)
                 self.specs_.extend(so_specs)
-            dev_str = str(canon_base.get("device_type", self.device_type)).strip().lower()
+            dev_str = _resolve_diverse_device_type(canon_base.get("device_type", self.device_type))
             qmode_str = str(canon_base.get("quant_mode", "")).strip().lower()
             det_flag = _parse_bool_param(canon_base.get("deterministic", False))
             disallow_oblivious = (
@@ -4484,13 +4057,13 @@ class DiverseEnsemble:
         has_explicit_max_bin = any(alias in ds_params for alias in _ConfigAliases.get("max_bin"))
         self.auto_max_bin_ = None
         if self.auto_max_bin and not has_explicit_max_bin and self._n_raw_features is not None:
-            eff_dev = str(self.device_type).strip().lower()
+            eff_dev = _resolve_diverse_device_type(self.device_type)
             for dev_alias in _ConfigAliases.get("device_type"):
                 if dev_alias in ds_params and ds_params[dev_alias] is not None:
-                    eff_dev = str(ds_params[dev_alias]).strip().lower()
+                    eff_dev = _resolve_diverse_device_type(ds_params[dev_alias])
                     break
             is_cuda_dev = eff_dev in ("cuda", "gpu")
-            auto_mb = _auto_max_bin_native(n_rows, self._n_raw_features, is_cuda=is_cuda_dev)
+            auto_mb = _auto_max_bin_native(n_rows, self._n_raw_features, device_type=eff_dev)
             if is_cuda_dev and auto_mb > 255 and cat_indices:
                 # Raising max_bin above 255 also raises categorical retention in BinMapper unless
                 # max_cat_bins caps categoricals to <= 255 (keeping 8-bit CUDARowData and <=256-bin
@@ -4577,6 +4150,7 @@ class DiverseEnsemble:
                         min_class_count=min_cls_n,
                         num_boost_round=self.num_boost_round,
                         early_stopping_rounds=self.early_stopping_rounds,
+                        device_type=self.effective_device_type_,
                     )
                     if "min_sum_hessian_in_leaf" in base_params:
                         for sp_s in sp_specs:
@@ -4603,6 +4177,7 @@ class DiverseEnsemble:
                     min_class_count=min_cls_n,
                     num_boost_round=self.num_boost_round,
                     early_stopping_rounds=self.early_stopping_rounds,
+                    device_type=self.effective_device_type_,
                 )
                 if "min_sum_hessian_in_leaf" in base_params:
                     for sp_ni in no_fi_specs:
@@ -4813,99 +4388,107 @@ class DiverseEnsemble:
                 if fids_s1 is fids:
                     cached_s1_tomek = (s1_tomek_keep, s1_tomek_exempt)
 
-            orig_specs_saved = list(self.specs_)
-            orig_nfold_saved = self.nfold_
-            orig_rounds_saved = self.num_boost_round
-            orig_es_saved = self.early_stopping_rounds
-            orig_tl_reached = self.time_limit_reached_
-            try:
-                s1_specs = list(orig_specs_saved)
-                for si in non_linear_indices:
-                    sp = orig_specs_saved[si]
-                    kind = _resolve_boosting_kind(base_params, sp.params)
-                    sp_r = sp.num_boost_round if sp.num_boost_round is not None else orig_rounds_saved
-                    sp_es = sp.early_stopping_rounds if sp.early_stopping_rounds is not None else orig_es_saved
-                    if kind in ("rf", "dart"):
-                        cap_r = min(sp_r, self.stage1_rounds, max(50, self.stage1_rounds // 2))
-                        cap_es = 0
-                    else:
-                        is_asl_sp = float(_canonicalize_params(sp.params).get("asl_gamma_neg", 0.0) or 0.0) > 0.0
-                        s1_cap = 350 if (is_asl_sp and self.stage1_rounds == 200) else self.stage1_rounds
-                        cap_r = min(sp_r, s1_cap)
-                        cap_es = (
-                            min(sp_es, self.stage1_early_stopping)
-                            if (sp_es > 0 and self.stage1_early_stopping > 0)
-                            else 0
-                        )
-                    s1_specs[si] = dataclasses.replace(
-                        sp,
-                        num_boost_round=cap_r,
-                        early_stopping_rounds=cap_es,
-                        tomek=(sp.tomek and s1_tomek_keep is not None),
-                    )
-                self.specs_ = s1_specs
-                self.nfold_ = s1_nfold
-                self.num_boost_round = min(orig_rounds_saved, self.stage1_rounds)
-                self.early_stopping_rounds = (
-                    min(orig_es_saved, self.stage1_early_stopping)
-                    if (orig_es_saved > 0 and self.stage1_early_stopping > 0)
-                    else 0
-                )
-                if self.task == "multiclass":
-                    s1_bsts, s1_oof, _ = self._train_multiclass_native(
-                        non_linear_indices,
-                        ds_unified,
-                        fids_s1,
-                        base_params,
-                        spec_feature_masks=spec_feature_masks,
-                        seed_offset=20011,
-                        time_limit=s1_time_limit,
-                        fold_datasets=(nested_fold_datasets if fids_s1 is fids else None),
-                    )
-                else:
-                    s1_bsts, s1_oof, _ = self._train_group(
-                        non_linear_indices,
-                        ds_unified,
-                        X_train_unified,
-                        fids_s1,
-                        base_params,
-                        spec_feature_masks=spec_feature_masks,
-                        tomek_keep=s1_tomek_keep,
-                        tomek_exempt=s1_tomek_exempt,
-                        seed_offset=20011,
-                        time_limit=s1_time_limit,
-                        fold_datasets=(nested_fold_datasets if fids_s1 is fids else None),
-                    )
-            finally:
-                self.specs_ = orig_specs_saved
-                self.nfold_ = orig_nfold_saved
-                self.num_boost_round = orig_rounds_saved
-                self.early_stopping_rounds = orig_es_saved
-                # Only the Stage-1 sub-budget may have triggered; overall fit_deadline has not necessarily been hit.
-                self.time_limit_reached_ = orig_tl_reached
-
+            s1_use_fm = self.task == "multiclass"
+            s1_nc = self.num_class_ if s1_use_fm else 1
+            if s1_use_fm:
+                s1_metric_kind = 4
+            elif self.task == "regression":
+                s1_metric_kind = 0
+            elif self.selector in ("pr_auc_blend", "caruana_pr_auc", "caruana_pr_auc_calibrated"):
+                s1_metric_kind = 3
+            elif self.selector in ("best", "top_k", "mean", "prob_mean", "nn_logistic_simplex", "caruana"):
+                s1_metric_kind = 1
+            else:
+                s1_metric_kind = 2
             s1_sig = float(base_params.get("sigmoid", 1.0)) if self.task == "binary" else 1.0
             s1_nt = int(base_params.get("num_threads", 0) or 0)
-            s1_losses_arr = _score_stage1_oof_native(
-                s1_oof,
-                self.y_train_,
-                task=self.task,
-                selector=self.selector,
-                sigmoid=s1_sig,
-                num_threads=s1_nt,
+            s1_n_cand = len(non_linear_indices)
+            s1_cargs = self._prepare_group_c_arrays(
+                non_linear_indices,
+                ds_unified,
+                base_params,
+                spec_feature_masks=spec_feature_masks,
+                use_fold_members=s1_use_fm,
+                tomek_available=(s1_tomek_keep is not None),
             )
-            if s1_time_limit is not None:
-                for pos in range(len(non_linear_indices)):
-                    fam_s1 = s1_bsts[pos]
-                    if not fam_s1 or any(b.num_trees() == 0 for b in fam_s1):
-                        s1_losses_arr[pos] = np.inf
-            if np.any(np.isfinite(s1_losses_arr)):
-                s1_archs = [_spec_archetype_id(self.specs_[si], base_params) for si in non_linear_indices]
-                promoted_pos = _select_diverse_top_k_native(
-                    s1_losses_arr, s1_archs, top_k=self.stage2_top_k, min_per_archetype=1
+            s1_fids_u8 = np.ascontiguousarray(fids_s1, dtype=np.uint8)
+            s1_y_f64 = np.ascontiguousarray(self.y_train_, dtype=np.float64).ravel()
+            s1_nested_arr: Any = None
+            s1_nested_cnt = 0
+            if nested_fold_datasets is not None and fids_s1 is fids:
+                s1_nested_cnt = len(nested_fold_datasets)
+                s1_nested_arr = (ctypes.c_void_p * s1_nested_cnt)(*[d._handle for d in nested_fold_datasets])
+            s1_tk_arr = np.ascontiguousarray(s1_tomek_keep, dtype=np.uint8) if s1_tomek_keep is not None else None
+            s1_te_arr = np.ascontiguousarray(s1_tomek_exempt, dtype=np.uint8) if s1_tomek_exempt is not None else None
+            s1_losses_arr = np.empty(s1_n_cand, dtype=np.float64)
+            s1_eff_k = min(int(self.stage2_top_k), s1_n_cand)
+            s1_sel_arr = np.empty(s1_eff_k, dtype=np.int32)
+            s1_n_sel = ctypes.c_int(0)
+            s1_wall_c = ctypes.c_double(0.0)
+            s1_tl_c = ctypes.c_int(0)
+            _safe_call(
+                _LIB.FLC_EnsembleRunStage1Halving(
+                    ds_unified._handle,
+                    s1_nested_arr,
+                    ctypes.c_int(s1_nested_cnt),
+                    s1_cargs["base_str"],
+                    ctypes.c_int(s1_n_cand),
+                    s1_cargs["ov_arr"],
+                    s1_cargs["spec_indices_arr"],
+                    s1_cargs["iters_arr"],
+                    s1_cargs["es_arr"],
+                    s1_cargs["archs_arr"].ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+                    s1_cargs["deferred_arr"].ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+                    s1_cargs["row_policies_arr"],
+                    s1_cargs["row_params_arr"],
+                    s1_cargs["row_stoch_arr"],
+                    (
+                        s1_cargs["apply_base_arr"].ctypes.data_as(ctypes.POINTER(ctypes.c_uint8))
+                        if s1_cargs["apply_base_arr"] is not None
+                        else None
+                    ),
+                    s1_cargs["vmks_arr"],
+                    (
+                        s1_cargs["feat_masks_arr"].ctypes.data_as(ctypes.POINTER(ctypes.c_uint8))
+                        if s1_cargs["feat_masks_arr"] is not None
+                        else None
+                    ),
+                    ctypes.c_int(s1_cargs["mask_cols"]),
+                    ctypes.c_int(int(s1_nfold)),
+                    s1_fids_u8.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+                    ctypes.c_int64(int(n_rows)),
+                    s1_y_f64.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+                    s1_tk_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)) if s1_tk_arr is not None else None,
+                    s1_te_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)) if s1_te_arr is not None else None,
+                    ctypes.c_int(s1_cargs["batch_mode"]),
+                    ctypes.c_int(s1_cargs["is_cuda"]),
+                    ctypes.c_int(1 if s1_use_fm else 0),
+                    ctypes.c_int(int(s1_nc)),
+                    ctypes.c_int(int(self.num_boost_round)),
+                    ctypes.c_int(max(0, int(self.early_stopping_rounds))),
+                    ctypes.c_int(int(self.stage1_rounds)),
+                    ctypes.c_int(max(0, int(self.stage1_early_stopping))),
+                    ctypes.c_int(int(self.seed)),
+                    ctypes.c_int(20011),
+                    ctypes.c_int(1 if s1_use_fm else 0),
+                    ctypes.c_double(float(s1_time_limit) if s1_time_limit is not None else 0.0),
+                    ctypes.c_int(s1_metric_kind),
+                    ctypes.c_double(s1_sig),
+                    ctypes.c_int(s1_eff_k),
+                    ctypes.c_int(1),
+                    ctypes.c_int(s1_nt),
+                    s1_losses_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+                    s1_sel_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+                    ctypes.byref(s1_n_sel),
+                    ctypes.byref(s1_wall_c),
+                    ctypes.byref(s1_tl_c),
                 )
+            )
+            if int(s1_n_sel.value) > 0:
+                promoted_pos = s1_sel_arr[: int(s1_n_sel.value)]
                 promoted_pos_set = {int(p) for p in promoted_pos.tolist()}
                 promoted_spec_set = {non_linear_indices[p] for p in promoted_pos_set}
+                s1_archs = s1_cargs["archs_arr"]
                 for pos, si in enumerate(non_linear_indices):
                     self.stage1_screened_stats_.append(
                         {
@@ -5012,296 +4595,129 @@ class DiverseEnsemble:
                 len(bsts) >= self.nfold_ and all(b.num_trees() > 0 for b in bsts) for bsts in self.family_boosters_
             )
 
-        def _accum_family_stats(si: int, st_new: Dict[str, Any], rep_idx: int) -> None:
-            if rep_idx == 0:
-                self.family_stats_[si] = dict(st_new)
-                return
-            cur = self.family_stats_[si]
-            cur["train_s"] = float(cur.get("train_s", 0.0)) + float(st_new.get("train_s", 0.0))
-            if "batch_wall_s" in st_new or "batch_wall_s" in cur:
-                cur["batch_wall_s"] = float(cur.get("batch_wall_s", 0.0)) + float(st_new.get("batch_wall_s", 0.0))
-            cur["trees_trained"] = int(cur.get("trees_trained", 0)) + int(st_new.get("trees_trained", 0))
-            cur["effective_trees"] = int(cur.get("effective_trees", 0)) + int(st_new.get("effective_trees", 0))
-            cur["peak_vram_mb"] = max(float(cur.get("peak_vram_mb", 0.0)), float(st_new.get("peak_vram_mb", 0.0)))
-            denom = float(cur.get("batch_wall_s", cur["train_s"]))
-            cur["trees_per_sec"] = float(cur["trees_trained"] / max(denom, 1e-9))
+        def _resolve_group_budget(
+            reserve_s: float, min_rep_s: float, *, skip_if_has_any: bool
+        ) -> Optional[Tuple[Optional[float], List[np.ndarray], bool]]:
+            if fit_deadline is None:
+                return None, fids_list, False
+            rem = _rem_budget(reserve_s)
+            assert rem is not None
+            if skip_if_has_any and rem < min_rep_s and _has_any_trained_family():
+                self.time_limit_reached_ = True
+                return None
+            if rem > 0.0:
+                return rem, fids_list, False
+            rem_zero = float(_rem_budget(0.0) or 0.0)
+            return max(1e-3, rem_zero), fids_list[:1], len(fids_list) > 1
+
+        def _store_group_result(
+            indices: List[int],
+            bsts: List[List[Booster]],
+            oof_g: np.ndarray,
+            stats_g: List[Dict[str, Any]],
+            *,
+            multiclass_out: bool = False,
+        ) -> None:
+            for pos, si in enumerate(indices):
+                self.family_boosters_[si] = bsts[pos]
+                if multiclass_out:
+                    oof_raw[:, si, :] = oof_g[:, pos, :]
+                else:
+                    oof_raw[:, si] = oof_g[:, pos]
+                self.family_stats_[si] = stats_g[pos]
 
         if non_linear_indices:
             assert ds_unified is not None
-            tomek_cache: Optional[Tuple[Optional[np.ndarray], Optional[np.ndarray]]] = None
-            nl_completed_reps = 0
-            for rep_idx, fids_r in enumerate(fids_list):
-                nl_tl: Optional[float] = None
-                if fit_deadline is not None:
-                    rem_nl = _rem_budget(downstream_reserve_s)
-                    assert rem_nl is not None
-                    if rep_idx > 0 and rem_nl < 1.0:
-                        self.time_limit_reached_ = True
-                        break
-                    nl_tl = max(1e-3, rem_nl if rem_nl > 0.0 else float(_rem_budget(0.0) or 0.0))
-                rep_seed_off = rep_idx * 10007
-                if self.task == "multiclass":
-                    bst_nl, oof_nl, st_nl = self._train_multiclass_native(
-                        non_linear_indices,
-                        ds_unified,
-                        fids_r,
-                        base_params,
-                        spec_feature_masks=spec_feature_masks,
-                        seed_offset=rep_seed_off,
-                        time_limit=nl_tl,
-                        fold_datasets=(nested_fold_datasets if fids_r is fids else None),
-                    )
-                    if rep_idx > 0 and any(
-                        len(bst_nl[p]) < self.nfold_
-                        or any(b.num_trees() == 0 for b in bst_nl[p])
-                        or not np.all(np.isfinite(oof_nl[:, p, :]))
-                        for p in range(len(non_linear_indices))
-                    ):
-                        self.time_limit_reached_ = True
-                        break
-                    for pos, si in enumerate(non_linear_indices):
-                        self.family_boosters_[si].extend(bst_nl[pos])
-                        oof_raw[:, si, :] += oof_nl[:, pos, :] * inv_n_repeats
-                        _accum_family_stats(si, st_nl[pos], rep_idx)
-                    nl_completed_reps += 1
-                else:
-                    if rep_idx > 0 and fids_r is fids_list[0] and tomek_cache is not None:
-                        tomek_keep, tomek_exempt = tomek_cache
-                    elif (
-                        fids_r is fids
-                        and cached_s1_tomek is not None
-                        and any(self.specs_[si].tomek for si in non_linear_indices)
-                    ):
-                        tomek_keep, tomek_exempt = cached_s1_tomek
-                        if rep_idx == 0:
-                            tomek_cache = cached_s1_tomek
+            if self.task == "multiclass":
+                nl_budget = _resolve_group_budget(downstream_reserve_s, 1.0, skip_if_has_any=False)
+                assert nl_budget is not None
+                nl_tl, nl_fids_list, nl_truncated = nl_budget
+                nl_rep_nested = [f_r is fids for f_r in nl_fids_list] if nested_fold_datasets is not None else None
+                bst_nl, oof_nl, st_nl, _ = self._train_group_repeated_native(
+                    non_linear_indices,
+                    ds_unified,
+                    nl_fids_list,
+                    base_params,
+                    spec_feature_masks=spec_feature_masks,
+                    seed_mode=1,
+                    use_fold_members=True,
+                    num_class=self.num_class_,
+                    time_limit=nl_tl,
+                    min_repeat_remaining_s=1.0,
+                    fold_datasets=nested_fold_datasets,
+                    repeat_use_nested=nl_rep_nested,
+                    stats_kind="multiclass",
+                )
+                _store_group_result(non_linear_indices, bst_nl, oof_nl, st_nl, multiclass_out=True)
+            else:
+                nl_tomek_keeps: Optional[List[Optional[np.ndarray]]] = None
+                nl_tomek_exempts: Optional[List[Optional[np.ndarray]]] = None
+                nl_tomek_x: Optional[np.ndarray] = None
+                nl_tomek_dev = 1 if _resolve_diverse_device_type(self.device_type) in ("cpu", "metal") else 0
+                if any(self.specs_[si].tomek for si in non_linear_indices):
+                    if fids_list[0] is fids and cached_s1_tomek is not None:
+                        tk0, te0 = cached_s1_tomek
                     else:
-                        tomek_keep, tomek_exempt = self._tomek_keep_mask(X, y_arr, fids_r)
-                        if rep_idx == 0:
-                            tomek_cache = (tomek_keep, tomek_exempt)
-                    bst_nl, oof_nl, st_nl = self._train_group(
-                        non_linear_indices,
-                        ds_unified,
-                        X_train_unified,
-                        fids_r,
-                        base_params,
-                        spec_feature_masks=spec_feature_masks,
-                        tomek_keep=tomek_keep,
-                        tomek_exempt=tomek_exempt,
-                        seed_offset=rep_seed_off,
-                        time_limit=nl_tl,
-                        fold_datasets=(nested_fold_datasets if fids_r is fids else None),
-                    )
-                    if rep_idx > 0 and any(
-                        len(bst_nl[p]) < self.nfold_
-                        or any(b.num_trees() == 0 for b in bst_nl[p])
-                        or not np.all(np.isfinite(oof_nl[:, p]))
-                        for p in range(len(non_linear_indices))
-                    ):
-                        self.time_limit_reached_ = True
-                        break
-                    for pos, si in enumerate(non_linear_indices):
-                        self.family_boosters_[si].extend(bst_nl[pos])
-                        oof_raw[:, si] += oof_nl[:, pos] * inv_n_repeats
-                        _accum_family_stats(si, st_nl[pos], rep_idx)
-                    nl_completed_reps += 1
-            if 0 < nl_completed_reps < len(fids_list):
-                rep_rescale = float(len(fids_list)) / float(nl_completed_reps)
-                for si in non_linear_indices:
-                    if self.task == "multiclass":
-                        oof_raw[:, si, :] *= rep_rescale
-                    else:
-                        oof_raw[:, si] *= rep_rescale
+                        tk0, te0 = self._tomek_keep_mask(X, y_arr, fids_list[0])
+                    if tk0 is not None:
+                        nl_tomek_keeps = [tk0]
+                        nl_tomek_exempts = [te0] if te0 is not None else None
+                        if len(fids_list) > 1 and not all(f_r is fids_list[0] for f_r in fids_list):
+                            # Pass numeric X for lazy deadline-aware per-repeat Tomek in C++ (repeats >= 1).
+                            nl_tomek_x = _numeric_matrix_for_tomek(X)
+                nl_budget = _resolve_group_budget(downstream_reserve_s, 1.0, skip_if_has_any=False)
+                assert nl_budget is not None
+                nl_tl, nl_fids_list, nl_truncated = nl_budget
+                nl_rep_nested = [f_r is fids for f_r in nl_fids_list] if nested_fold_datasets is not None else None
+                bst_nl, oof_nl, st_nl, _ = self._train_group_repeated_native(
+                    non_linear_indices,
+                    ds_unified,
+                    nl_fids_list,
+                    base_params,
+                    spec_feature_masks=spec_feature_masks,
+                    tomek_keeps=nl_tomek_keeps,
+                    tomek_exempts=nl_tomek_exempts,
+                    tomek_x=nl_tomek_x,
+                    tomek_device_type=nl_tomek_dev,
+                    seed_mode=0,
+                    use_fold_members=False,
+                    num_class=1,
+                    time_limit=nl_tl,
+                    min_repeat_remaining_s=1.0,
+                    fold_datasets=nested_fold_datasets,
+                    repeat_use_nested=nl_rep_nested,
+                    stats_kind="standard",
+                )
+                _store_group_result(non_linear_indices, bst_nl, oof_nl, st_nl, multiclass_out=False)
+            if nl_truncated:
+                self.time_limit_reached_ = True
 
         if alt_obj_indices:
-            rem_alt_check = _rem_budget(tail_reserve_s)
-            if rem_alt_check is not None and rem_alt_check < 0.5 and _has_any_trained_family():
-                self.time_limit_reached_ = True
+            alt_budget = _resolve_group_budget(tail_reserve_s, 0.5, skip_if_has_any=True)
+            if alt_budget is None:
                 alt_obj_indices = []
-        if alt_obj_indices:
-            assert ds_unified is not None
-            ones_mask_alt = (
-                np.ones(ds_unified.num_feature(), dtype=np.uint8) if spec_feature_masks is not None else None
-            )
-            alt_completed_reps = 0
-            for rep_idx, fids_r in enumerate(fids_list):
-                alt_tl: Optional[float] = None
-                if fit_deadline is not None:
-                    rem_alt = _rem_budget(tail_reserve_s)
-                    assert rem_alt is not None
-                    if (rep_idx > 0 or _has_any_trained_family()) and rem_alt < 0.5:
-                        self.time_limit_reached_ = True
-                        break
-                    alt_tl = max(1e-3, rem_alt if rem_alt > 0.0 else float(_rem_budget(0.0) or 0.0))
-                rep_seed_off = rep_idx * 10007
-                alt_ovs: List[Dict[str, Any]] = []
-                alt_fids: List[int] = []
-                alt_iters: List[int] = []
-                alt_es: List[int] = []
-                alt_grps: List[int] = []
-                alt_mask_rows: List[np.ndarray] = []
-                for pos, si in enumerate(alt_obj_indices):
-                    sp = self.specs_[si]
-                    r_sp = sp.num_boost_round if sp.num_boost_round is not None else self.num_boost_round
-                    es_sp = (
-                        sp.early_stopping_rounds if sp.early_stopping_rounds is not None else self.early_stopping_rounds
-                    )
-                    for f in range(self.nfold_):
-                        ov = _canonicalize_params(sp.params)
-                        ov["seed"] = self.seed + rep_seed_off + si * 100 + f
-                        alt_ovs.append(ov)
-                        alt_fids.append(f)
-                        alt_iters.append(r_sp)
-                        alt_es.append(es_sp)
-                        alt_grps.append(pos)
-                        if spec_feature_masks is not None:
-                            assert ones_mask_alt is not None
-                            alt_mask_rows.append(spec_feature_masks.get(si, ones_mask_alt))
-                if nested_fold_datasets is not None and fids_r is fids:
-                    alt_bsts_per_pos: List[List[Booster]] = [[] for _ in range(len(alt_obj_indices))]
-                    oof_alt = np.full((n_rows, len(alt_obj_indices)), np.nan, dtype=np.float64)
-                    dt_alt = 0.0
-                    alt_deadline_f = (time.perf_counter() + alt_tl) if alt_tl is not None else None
-                    for f in range(self.nfold_):
-                        rem_alt_f: Optional[float] = None
-                        if alt_deadline_f is not None:
-                            rem_left_af = alt_deadline_f - time.perf_counter()
-                            if rem_left_af <= 0.0:
-                                self.time_limit_reached_ = True
-                                break
-                            rem_alt_f = rem_left_af / float(max(1, self.nfold_ - f))
-                        f_ovs: List[Dict[str, Any]] = []
-                        f_iters: List[int] = []
-                        f_es: List[int] = []
-                        f_grps: List[int] = []
-                        f_masks: List[np.ndarray] = []
-                        for pos, si in enumerate(alt_obj_indices):
-                            sp = self.specs_[si]
-                            r_sp = sp.num_boost_round if sp.num_boost_round is not None else self.num_boost_round
-                            es_sp = (
-                                sp.early_stopping_rounds
-                                if sp.early_stopping_rounds is not None
-                                else self.early_stopping_rounds
-                            )
-                            ov = _canonicalize_params(sp.params)
-                            ov["seed"] = self.seed + rep_seed_off + si * 100 + f
-                            f_ovs.append(ov)
-                            f_iters.append(r_sp)
-                            f_es.append(es_sp)
-                            f_grps.append(pos)
-                            if spec_feature_masks is not None:
-                                assert ones_mask_alt is not None
-                                f_masks.append(spec_feature_masks.get(si, ones_mask_alt))
-                        res_af = train_fold_members(
-                            train_set=nested_fold_datasets[f],
-                            base_params=base_params,
-                            member_overrides=f_ovs,
-                            member_fold_ids=[f] * len(alt_obj_indices),
-                            member_max_iterations=f_iters,
-                            member_early_stopping_rounds=f_es,
-                            member_oof_groups=f_grps,
-                            num_oof_groups=len(alt_obj_indices),
-                            fold_ids=fids_r,
-                            num_boost_round=max(f_iters),
-                            early_stopping_rounds=self.early_stopping_rounds,
-                            member_feature_masks=np.vstack(f_masks) if f_masks else None,
-                            return_oof=True,
-                            time_limit=rem_alt_f,
-                        )
-                        if res_af.get("time_limit_reached", False):
-                            self.time_limit_reached_ = True
-                        dt_alt += float(res_af["train_ms"]) / 1000.0
-                        va_m_af = fids_r == f
-                        oof_af = res_af["oof_predictions"]
-                        assert oof_af is not None
-                        for pos in range(len(alt_obj_indices)):
-                            alt_bsts_per_pos[pos].append(res_af["boosters"][pos])
-                            oof_alt[va_m_af, pos] = oof_af[va_m_af, pos]
-                    if rep_idx > 0 and any(
-                        len(alt_bsts_per_pos[p]) < self.nfold_
-                        or any(b.num_trees() == 0 for b in alt_bsts_per_pos[p])
-                        or not np.all(np.isfinite(oof_alt[:, p]))
-                        for p in range(len(alt_obj_indices))
-                    ):
-                        self.time_limit_reached_ = True
-                        break
-                    for pos, si in enumerate(alt_obj_indices):
-                        sp = self.specs_[si]
-                        fam_bsts = alt_bsts_per_pos[pos]
-                        self.family_boosters_[si].extend(fam_bsts)
-                        oof_raw[:, si] += oof_alt[:, pos] * inv_n_repeats
-                        n_all = sum(b.num_trees() for b in fam_bsts)
-                        n_eff = sum(b.best_iteration if b.best_iteration > 0 else b.num_trees() for b in fam_bsts)
-                        _accum_family_stats(
-                            si,
-                            {
-                                "name": sp.name,
-                                "imbalance": "standard",
-                                "boosting": str(_canonicalize_params(sp.params).get("boosting", "gbdt")),
-                                "extra_trees": bool(_canonicalize_params(sp.params).get("extra_trees", False)),
-                                "oblique": sp.oblique,
-                                "train_s": dt_alt / max(1, len(alt_obj_indices)),
-                                "trees_trained": int(n_all),
-                                "effective_trees": int(n_eff),
-                                "trees_per_sec": float(n_all / max(dt_alt, 1e-9)),
-                                "peak_vram_mb": 0.0,
-                            },
-                            rep_idx,
-                        )
-                    alt_completed_reps += 1
-                    continue
-                res_alt = train_fold_members(
-                    train_set=ds_unified,
-                    base_params=base_params,
-                    member_overrides=alt_ovs,
-                    member_fold_ids=alt_fids,
-                    member_max_iterations=alt_iters,
-                    member_early_stopping_rounds=alt_es,
-                    member_oof_groups=alt_grps,
-                    num_oof_groups=len(alt_obj_indices),
-                    fold_ids=fids_r,
-                    num_boost_round=max(alt_iters),
-                    early_stopping_rounds=self.early_stopping_rounds,
-                    member_feature_masks=np.vstack(alt_mask_rows) if alt_mask_rows else None,
-                    return_oof=True,
+            else:
+                assert ds_unified is not None
+                alt_tl, alt_fids_list, alt_truncated = alt_budget
+                alt_rep_nested = [f_r is fids for f_r in alt_fids_list] if nested_fold_datasets is not None else None
+                bst_alt, oof_alt, st_alt, _ = self._train_group_repeated_native(
+                    alt_obj_indices,
+                    ds_unified,
+                    alt_fids_list,
+                    base_params,
+                    spec_feature_masks=spec_feature_masks,
+                    seed_mode=2,
+                    use_fold_members=True,
+                    num_class=1,
                     time_limit=alt_tl,
+                    min_repeat_remaining_s=0.5,
+                    fold_datasets=nested_fold_datasets,
+                    repeat_use_nested=alt_rep_nested,
+                    stats_kind="alt_obj",
                 )
-                if res_alt.get("time_limit_reached", False):
+                _store_group_result(alt_obj_indices, bst_alt, oof_alt, st_alt, multiclass_out=False)
+                if alt_truncated:
                     self.time_limit_reached_ = True
-                if rep_idx > 0 and any(b.num_trees() == 0 for b in res_alt["boosters"]):
-                    self.time_limit_reached_ = True
-                    break
-                oof_alt = res_alt["oof_predictions"]
-                assert oof_alt is not None
-                dt_alt = float(res_alt["train_ms"]) / 1000.0
-                for pos, si in enumerate(alt_obj_indices):
-                    sp = self.specs_[si]
-                    fam_bsts = res_alt["boosters"][pos * self.nfold_ : (pos + 1) * self.nfold_]
-                    self.family_boosters_[si].extend(fam_bsts)
-                    oof_raw[:, si] += oof_alt[:, pos] * inv_n_repeats
-                    n_all = sum(b.num_trees() for b in fam_bsts)
-                    n_eff = sum(b.best_iteration if b.best_iteration > 0 else b.num_trees() for b in fam_bsts)
-                    _accum_family_stats(
-                        si,
-                        {
-                            "name": sp.name,
-                            "imbalance": "standard",
-                            "boosting": str(_canonicalize_params(sp.params).get("boosting", "gbdt")),
-                            "extra_trees": bool(_canonicalize_params(sp.params).get("extra_trees", False)),
-                            "oblique": sp.oblique,
-                            "train_s": dt_alt / max(1, len(alt_obj_indices)),
-                            "trees_trained": int(n_all),
-                            "effective_trees": int(n_eff),
-                            "trees_per_sec": float(n_all / max(dt_alt, 1e-9)),
-                            "peak_vram_mb": 0.0,
-                        },
-                        rep_idx,
-                    )
-                alt_completed_reps += 1
-            if 0 < alt_completed_reps < len(fids_list):
-                rep_rescale = float(len(fids_list)) / float(alt_completed_reps)
-                for si in alt_obj_indices:
-                    oof_raw[:, si] *= rep_rescale
 
         if log1p_indices:
             rem_log_check = _rem_budget(tail_reserve_s)
@@ -5389,67 +4805,31 @@ class DiverseEnsemble:
             log_base_params = dict(base_params)
             log_base_params["objective"] = "regression"
             log_base_params.pop("reg_sqrt", None)
-            smear_per_rep: Dict[int, List[Tuple[float, float, float]]] = {si: [] for si in log1p_indices}
-            log_completed_reps = 0
-            for rep_idx, fids_r in enumerate(fids_list):
-                log_tl: Optional[float] = None
-                if fit_deadline is not None:
-                    rem_log = _rem_budget(tail_reserve_s)
-                    assert rem_log is not None
-                    if (rep_idx > 0 or _has_any_trained_family()) and rem_log < 0.5:
-                        self.time_limit_reached_ = True
-                        break
-                    log_tl = max(1e-3, rem_log if rem_log > 0.0 else float(_rem_budget(0.0) or 0.0))
-                rep_seed_off = rep_idx * 10007
-                bst_log, oof_log, st_log = self._train_group(
+            log_budget = _resolve_group_budget(tail_reserve_s, 0.5, skip_if_has_any=True)
+            if log_budget is not None:
+                log_tl, log_fids_list, log_truncated = log_budget
+                log_rep_nested = [f_r is fids for f_r in log_fids_list] if nested_log_datasets is not None else None
+                bst_log, oof_log, st_log, duan_map = self._train_group_repeated_native(
                     log1p_indices,
                     ds_log,
-                    X_train_unified,
-                    fids_r,
+                    log_fids_list,
                     log_base_params,
                     spec_feature_masks=log_spec_masks,
-                    seed_offset=rep_seed_off,
+                    seed_mode=0,
+                    use_fold_members=False,
+                    num_class=1,
                     time_limit=log_tl,
-                    fold_datasets=(nested_log_datasets if fids_r is fids else None),
+                    min_repeat_remaining_s=0.5,
+                    fold_datasets=nested_log_datasets,
+                    repeat_use_nested=log_rep_nested,
+                    apply_duan_smearing=True,
+                    y_log=y_log_f64,
+                    stats_kind="log1p",
                 )
-                if rep_idx > 0 and any(
-                    len(bst_log[p]) < self.nfold_
-                    or any(b.num_trees() == 0 for b in bst_log[p])
-                    or not np.all(np.isfinite(oof_log[:, p]))
-                    for p in range(len(log1p_indices))
-                ):
+                _store_group_result(log1p_indices, bst_log, oof_log, st_log, multiclass_out=False)
+                self._log_target_params.update(duan_map)
+                if log_truncated:
                     self.time_limit_reached_ = True
-                    break
-                any_log_valid = False
-                for pos, si in enumerate(log1p_indices):
-                    if (
-                        not bst_log[pos]
-                        or any(b.num_trees() == 0 for b in bst_log[pos])
-                        or not np.all(np.isfinite(oof_log[:, pos]))
-                    ):
-                        oof_raw[:, si] = np.nan
-                        continue
-                    smear_g, oof_inv, z_lo, z_hi = _duan_smearing_cv_native(
-                        y_log_f64, oof_log[:, pos], fids_r, self.nfold_
-                    )
-                    self.family_boosters_[si].extend(bst_log[pos])
-                    oof_raw[:, si] += oof_inv * inv_n_repeats
-                    smear_per_rep[si].append((smear_g, z_lo, z_hi))
-                    st_entry = dict(st_log[pos])
-                    st_entry["target_transform"] = "log1p"
-                    _accum_family_stats(si, st_entry, rep_idx)
-                    any_log_valid = True
-                if any_log_valid:
-                    log_completed_reps += 1
-            if 0 < log_completed_reps < len(fids_list):
-                rep_rescale = float(len(fids_list)) / float(log_completed_reps)
-                for si in log1p_indices:
-                    if smear_per_rep[si]:
-                        oof_raw[:, si] *= rep_rescale
-            for si in log1p_indices:
-                if smear_per_rep[si]:
-                    self._log_target_params[si] = smear_per_rep[si]
-                    self.family_stats_[si]["duan_smearing"] = float(np.mean([p[0] for p in smear_per_rep[si]]))
 
         if sparse_oblique_indices:
             if has_cats:
@@ -5477,6 +4857,9 @@ class DiverseEnsemble:
         if sparse_oblique_indices:
             so_ds_params = dict(ds_params)
             so_ds_params["split_axis"] = "sparse_oblique"
+            so_ds_params["device_type"] = _resolve_spec_device_native(
+                so_ds_params.get("device_type", self.device_type), {"split_axis": "sparse_oblique"}
+            )
             ds_so = Dataset(
                 X_train_unified,
                 label=y_arr,
@@ -5520,109 +4903,34 @@ class DiverseEnsemble:
                     self.sparse_pruned_ratio_ = pruned_ratio_so
                 if so_n_pruned > 0:
                     self.sparse_pruning_applied_ = True
-            so_completed_reps = 0
-            for rep_idx, fids_r in enumerate(fids_list):
-                so_tl: Optional[float] = None
-                if fit_deadline is not None:
-                    rem_so = _rem_budget(so_reserve_s)
-                    assert rem_so is not None
-                    if (rep_idx > 0 or _has_any_trained_family()) and rem_so < 1.0:
-                        self.time_limit_reached_ = True
-                        break
-                    so_tl = max(1e-3, rem_so if rem_so > 0.0 else float(_rem_budget(0.0) or 0.0))
-                rep_seed_off = rep_idx * 10007
-                so_ovs: List[Dict[str, Any]] = []
-                so_fids: List[int] = []
-                so_iters: List[int] = []
-                so_es: List[int] = []
-                so_grps: List[int] = []
-                so_mask_rows: List[np.ndarray] = []
-                any_so_mask_active = False
-                for pos, si in enumerate(sparse_oblique_indices):
-                    sp = self.specs_[si]
-                    r_sp = int(sp.num_boost_round if sp.num_boost_round is not None else self.num_boost_round)
-                    es_sp = int(
-                        sp.early_stopping_rounds if sp.early_stopping_rounds is not None else self.early_stopping_rounds
-                    )
-                    sp_so_mask = (
-                        np.ascontiguousarray(so_base_mask & so_sparse_mask, dtype=np.uint8)
-                        if (sp.sparse_pruned and so_sparse_mask is not None and so_n_pruned > 0)
-                        else so_base_mask
-                    )
-                    if int(sp_so_mask.sum()) < sp_so_mask.shape[0]:
-                        any_so_mask_active = True
-                    for f in range(self.nfold_):
-                        ov = _canonicalize_params(sp.params)
-                        ov["split_axis"] = "sparse_oblique"
-                        mem_seed = self.seed + rep_seed_off + si * 100 + f
-                        ov["seed"] = mem_seed
-                        ov["sparse_oblique_seed"] = mem_seed
-                        so_ovs.append(ov)
-                        so_fids.append(f)
-                        so_iters.append(r_sp)
-                        so_es.append(es_sp)
-                        so_grps.append(pos)
-                        so_mask_rows.append(sp_so_mask)
-                so_masks = np.ascontiguousarray(np.vstack(so_mask_rows), dtype=np.uint8) if any_so_mask_active else None
-                res_so = train_fold_members(
-                    train_set=ds_so,
-                    base_params=so_ds_params,
-                    member_overrides=so_ovs,
-                    member_fold_ids=so_fids,
-                    member_max_iterations=so_iters,
-                    member_early_stopping_rounds=so_es,
-                    member_oof_groups=so_grps,
-                    num_oof_groups=len(sparse_oblique_indices),
-                    fold_ids=fids_r,
-                    num_boost_round=max(so_iters),
-                    early_stopping_rounds=self.early_stopping_rounds,
-                    member_feature_masks=so_masks,
-                    return_oof=True,
-                    time_limit=so_tl,
+            so_spec_masks: Dict[int, np.ndarray] = {
+                si: (
+                    np.ascontiguousarray(so_base_mask & so_sparse_mask, dtype=np.uint8)
+                    if (self.specs_[si].sparse_pruned and so_sparse_mask is not None and so_n_pruned > 0)
+                    else so_base_mask
                 )
-                if res_so.get("time_limit_reached", False):
+                for si in sparse_oblique_indices
+            }
+            so_budget = _resolve_group_budget(so_reserve_s, 1.0, skip_if_has_any=True)
+            if so_budget is not None:
+                so_tl, so_fids_list, so_truncated = so_budget
+                so_is_mc = self.task == "multiclass"
+                bst_so, oof_so, st_so, _ = self._train_group_repeated_native(
+                    sparse_oblique_indices,
+                    ds_so,
+                    so_fids_list,
+                    so_ds_params,
+                    spec_feature_masks=so_spec_masks,
+                    seed_mode=3,
+                    use_fold_members=True,
+                    num_class=(self.num_class_ if so_is_mc else 1),
+                    time_limit=so_tl,
+                    min_repeat_remaining_s=1.0,
+                    stats_kind="sparse_oblique",
+                )
+                _store_group_result(sparse_oblique_indices, bst_so, oof_so, st_so, multiclass_out=so_is_mc)
+                if so_truncated:
                     self.time_limit_reached_ = True
-                if rep_idx > 0 and any(b.num_trees() == 0 for b in res_so["boosters"]):
-                    self.time_limit_reached_ = True
-                    break
-                oof_so = res_so["oof_predictions"]
-                assert oof_so is not None
-                dt_so = float(res_so["train_ms"]) / 1000.0
-                for pos, si in enumerate(sparse_oblique_indices):
-                    sp = self.specs_[si]
-                    fam_bsts = res_so["boosters"][pos * self.nfold_ : (pos + 1) * self.nfold_]
-                    self.family_boosters_[si].extend(fam_bsts)
-                    if self.task == "multiclass":
-                        oof_raw[:, si, :] += oof_so[:, pos, :] * inv_n_repeats
-                    else:
-                        oof_raw[:, si] += oof_so[:, pos] * inv_n_repeats
-                    n_all = sum(b.num_trees() for b in fam_bsts)
-                    n_eff = sum(b.best_iteration if b.best_iteration > 0 else b.num_trees() for b in fam_bsts)
-                    _accum_family_stats(
-                        si,
-                        {
-                            "name": sp.name,
-                            "imbalance": "standard",
-                            "boosting": "gbdt",
-                            "extra_trees": False,
-                            "oblique": True,
-                            "linear_tree": False,
-                            "train_s": dt_so / max(1, len(sparse_oblique_indices)),
-                            "trees_trained": int(n_all),
-                            "effective_trees": int(n_eff),
-                            "trees_per_sec": float(n_all / max(dt_so, 1e-9)),
-                            "peak_vram_mb": 0.0,
-                        },
-                        rep_idx,
-                    )
-                so_completed_reps += 1
-            if 0 < so_completed_reps < len(fids_list):
-                rep_rescale = float(len(fids_list)) / float(so_completed_reps)
-                for si in sparse_oblique_indices:
-                    if self.task == "multiclass":
-                        oof_raw[:, si, :] *= rep_rescale
-                    else:
-                        oof_raw[:, si] *= rep_rescale
 
         if linear_indices:
             rem_lin_check = _rem_budget(tail_reserve_s)
@@ -5638,6 +4946,9 @@ class DiverseEnsemble:
                     )
             lin_ds_params = dict(ds_params)
             lin_ds_params["linear_tree"] = True
+            lin_ds_params["device_type"] = _resolve_spec_device_native(
+                lin_ds_params.get("device_type", self.device_type), {"linear_tree": True}
+            )
             ds_lin = Dataset(
                 X_train_unified,
                 label=y_arr,
@@ -5712,205 +5023,37 @@ class DiverseEnsemble:
                             rr_col = gb_start + g * 5 + 4
                             if rr_col < int(ds_lin.num_feature()):
                                 lin_base_mask[rr_col] = 0
-            lin_completed_reps = 0
-            for rep_idx, fids_r in enumerate(fids_list):
-                lin_tl: Optional[float] = None
-                if fit_deadline is not None:
-                    rem_lin = _rem_budget(tail_reserve_s)
-                    assert rem_lin is not None
-                    if (rep_idx > 0 or _has_any_trained_family()) and rem_lin < 0.5:
-                        self.time_limit_reached_ = True
-                        break
-                    lin_tl = max(1e-3, rem_lin if rem_lin > 0.0 else float(_rem_budget(0.0) or 0.0))
-                rep_seed_off = rep_idx * 10007
-                mem_ovs: List[Dict[str, Any]] = []
-                mem_fids: List[int] = []
-                mem_iters: List[int] = []
-                mem_es: List[int] = []
-                mem_grps: List[int] = []
-                lin_mask_rows: List[np.ndarray] = []
-                any_lin_mask_active = int(lin_base_mask.sum()) < lin_base_mask.shape[0]
-                for pos, si in enumerate(linear_indices):
-                    sp = self.specs_[si]
-                    r_sp = sp.num_boost_round if sp.num_boost_round is not None else self.num_boost_round
-                    es_sp = (
-                        sp.early_stopping_rounds if sp.early_stopping_rounds is not None else self.early_stopping_rounds
-                    )
-                    sp_lin_mask = (
-                        np.ascontiguousarray(lin_base_mask & lin_sparse_mask, dtype=np.uint8)
-                        if (sp.sparse_pruned and lin_sparse_mask is not None and lin_n_pruned > 0)
-                        else lin_base_mask
-                    )
-                    if int(sp_lin_mask.sum()) < sp_lin_mask.shape[0]:
-                        any_lin_mask_active = True
-                    for f in range(self.nfold_):
-                        ov = _canonicalize_params(sp.params)
-                        ov["linear_tree"] = True
-                        ov["seed"] = self.seed + rep_seed_off + si * 100 + f
-                        mem_ovs.append(ov)
-                        mem_fids.append(f)
-                        mem_iters.append(r_sp)
-                        mem_es.append(es_sp)
-                        mem_grps.append(pos)
-                        lin_mask_rows.append(sp_lin_mask)
-                lin_masks = (
-                    np.ascontiguousarray(np.vstack(lin_mask_rows), dtype=np.uint8) if any_lin_mask_active else None
+            lin_spec_masks: Dict[int, np.ndarray] = {
+                si: (
+                    np.ascontiguousarray(lin_base_mask & lin_sparse_mask, dtype=np.uint8)
+                    if (self.specs_[si].sparse_pruned and lin_sparse_mask is not None and lin_n_pruned > 0)
+                    else lin_base_mask
                 )
-                if nested_lin_datasets is not None and fids_r is fids:
-                    lin_bsts_per_pos: List[List[Booster]] = [[] for _ in range(len(linear_indices))]
-                    oof_lin = np.full((n_rows, len(linear_indices)), np.nan, dtype=np.float64)
-                    dt_lin = 0.0
-                    lin_deadline_f = (time.perf_counter() + lin_tl) if lin_tl is not None else None
-                    for f in range(self.nfold_):
-                        rem_lin_f: Optional[float] = None
-                        if lin_deadline_f is not None:
-                            rem_left_lf = lin_deadline_f - time.perf_counter()
-                            if rem_left_lf <= 0.0:
-                                self.time_limit_reached_ = True
-                                break
-                            rem_lin_f = rem_left_lf / float(max(1, self.nfold_ - f))
-                        f_ovs_l: List[Dict[str, Any]] = []
-                        f_iters_l: List[int] = []
-                        f_es_l: List[int] = []
-                        f_grps_l: List[int] = []
-                        f_masks_l: List[np.ndarray] = []
-                        for pos, si in enumerate(linear_indices):
-                            sp = self.specs_[si]
-                            r_sp = int(sp.num_boost_round if sp.num_boost_round is not None else self.num_boost_round)
-                            es_sp = int(
-                                sp.early_stopping_rounds
-                                if sp.early_stopping_rounds is not None
-                                else self.early_stopping_rounds
-                            )
-                            sp_lin_mask = (
-                                np.ascontiguousarray(lin_base_mask & lin_sparse_mask, dtype=np.uint8)
-                                if (sp.sparse_pruned and lin_sparse_mask is not None and lin_n_pruned > 0)
-                                else lin_base_mask
-                            )
-                            ov = _canonicalize_params(sp.params)
-                            ov["linear_tree"] = True
-                            ov["seed"] = self.seed + rep_seed_off + si * 100 + f
-                            f_ovs_l.append(ov)
-                            f_iters_l.append(r_sp)
-                            f_es_l.append(es_sp)
-                            f_grps_l.append(pos)
-                            f_masks_l.append(sp_lin_mask)
-                        res_lf = train_fold_members(
-                            train_set=nested_lin_datasets[f],
-                            base_params=lin_ds_params,
-                            member_overrides=f_ovs_l,
-                            member_fold_ids=[f] * len(linear_indices),
-                            member_max_iterations=f_iters_l,
-                            member_early_stopping_rounds=f_es_l,
-                            member_oof_groups=f_grps_l,
-                            num_oof_groups=len(linear_indices),
-                            fold_ids=fids_r,
-                            num_boost_round=max(f_iters_l),
-                            early_stopping_rounds=self.early_stopping_rounds,
-                            member_feature_masks=(
-                                np.ascontiguousarray(np.vstack(f_masks_l), dtype=np.uint8)
-                                if any_lin_mask_active
-                                else None
-                            ),
-                            return_oof=True,
-                            time_limit=rem_lin_f,
-                        )
-                        if res_lf.get("time_limit_reached", False):
-                            self.time_limit_reached_ = True
-                        dt_lin += float(res_lf["train_ms"]) / 1000.0
-                        va_m_lf = fids_r == f
-                        oof_lf = res_lf["oof_predictions"]
-                        assert oof_lf is not None
-                        for pos in range(len(linear_indices)):
-                            lin_bsts_per_pos[pos].append(res_lf["boosters"][pos])
-                            oof_lin[va_m_lf, pos] = oof_lf[va_m_lf, pos]
-                    if rep_idx > 0 and any(
-                        len(lin_bsts_per_pos[p]) < self.nfold_
-                        or any(b.num_trees() == 0 for b in lin_bsts_per_pos[p])
-                        or not np.all(np.isfinite(oof_lin[:, p]))
-                        for p in range(len(linear_indices))
-                    ):
-                        self.time_limit_reached_ = True
-                        break
-                    for pos, si in enumerate(linear_indices):
-                        sp = self.specs_[si]
-                        fam_bsts = lin_bsts_per_pos[pos]
-                        self.family_boosters_[si].extend(fam_bsts)
-                        oof_raw[:, si] += oof_lin[:, pos] * inv_n_repeats
-                        n_all = sum(b.num_trees() for b in fam_bsts)
-                        n_eff = sum(b.best_iteration if b.best_iteration > 0 else b.num_trees() for b in fam_bsts)
-                        _accum_family_stats(
-                            si,
-                            {
-                                "name": sp.name,
-                                "imbalance": "standard",
-                                "boosting": "gbdt",
-                                "extra_trees": False,
-                                "oblique": False,
-                                "linear_tree": True,
-                                "train_s": dt_lin / max(1, len(linear_indices)),
-                                "trees_trained": int(n_all),
-                                "effective_trees": int(n_eff),
-                                "trees_per_sec": float(n_all / max(dt_lin, 1e-9)),
-                                "peak_vram_mb": 0.0,
-                            },
-                            rep_idx,
-                        )
-                    lin_completed_reps += 1
-                    continue
-                res_lin = train_fold_members(
-                    train_set=ds_lin,
-                    base_params=lin_ds_params,
-                    member_overrides=mem_ovs,
-                    member_fold_ids=mem_fids,
-                    member_max_iterations=mem_iters,
-                    member_early_stopping_rounds=mem_es,
-                    member_oof_groups=mem_grps,
-                    num_oof_groups=len(linear_indices),
-                    fold_ids=fids_r,
-                    num_boost_round=max(mem_iters),
-                    early_stopping_rounds=self.early_stopping_rounds,
-                    member_feature_masks=lin_masks,
-                    return_oof=True,
+                for si in linear_indices
+            }
+            lin_budget = _resolve_group_budget(tail_reserve_s, 0.5, skip_if_has_any=True)
+            if lin_budget is not None:
+                lin_tl, lin_fids_list, lin_truncated = lin_budget
+                lin_rep_nested = [f_r is fids for f_r in lin_fids_list] if nested_lin_datasets is not None else None
+                lin_is_mc = self.task == "multiclass"
+                bst_lin, oof_lin, st_lin, _ = self._train_group_repeated_native(
+                    linear_indices,
+                    ds_lin,
+                    lin_fids_list,
+                    lin_ds_params,
+                    spec_feature_masks=lin_spec_masks,
+                    seed_mode=2,
+                    use_fold_members=True,
+                    num_class=(self.num_class_ if lin_is_mc else 1),
                     time_limit=lin_tl,
+                    min_repeat_remaining_s=0.5,
+                    fold_datasets=nested_lin_datasets,
+                    repeat_use_nested=lin_rep_nested,
+                    stats_kind="linear",
                 )
-                if res_lin.get("time_limit_reached", False):
+                _store_group_result(linear_indices, bst_lin, oof_lin, st_lin, multiclass_out=lin_is_mc)
+                if lin_truncated:
                     self.time_limit_reached_ = True
-                if rep_idx > 0 and any(b.num_trees() == 0 for b in res_lin["boosters"]):
-                    self.time_limit_reached_ = True
-                    break
-                oof_lin = res_lin["oof_predictions"]
-                assert oof_lin is not None
-                dt_lin = float(res_lin["train_ms"]) / 1000.0
-                for pos, si in enumerate(linear_indices):
-                    sp = self.specs_[si]
-                    fam_bsts = res_lin["boosters"][pos * self.nfold_ : (pos + 1) * self.nfold_]
-                    self.family_boosters_[si].extend(fam_bsts)
-                    oof_raw[:, si] += oof_lin[:, pos] * inv_n_repeats
-                    n_all = sum(b.num_trees() for b in fam_bsts)
-                    n_eff = sum(b.best_iteration if b.best_iteration > 0 else b.num_trees() for b in fam_bsts)
-                    _accum_family_stats(
-                        si,
-                        {
-                            "name": sp.name,
-                            "imbalance": "standard",
-                            "boosting": "gbdt",
-                            "extra_trees": False,
-                            "oblique": False,
-                            "linear_tree": True,
-                            "train_s": dt_lin / max(1, len(linear_indices)),
-                            "trees_trained": int(n_all),
-                            "effective_trees": int(n_eff),
-                            "trees_per_sec": float(n_all / max(dt_lin, 1e-9)),
-                            "peak_vram_mb": 0.0,
-                        },
-                        rep_idx,
-                    )
-                lin_completed_reps += 1
-            if 0 < lin_completed_reps < len(fids_list):
-                rep_rescale = float(len(fids_list)) / float(lin_completed_reps)
-                for si in linear_indices:
-                    oof_raw[:, si] *= rep_rescale
         self.rff_model_ = None
         self.rff_applied_ = False
         self.rff_weight_ = 0.0
@@ -6240,41 +5383,65 @@ class DiverseEnsemble:
             neural_fit_s = float(time.perf_counter() - t_nt)
 
         # When time_limit is set, prune unstarted/incomplete tree families before selection
-        # so zero-tree or partially populated folds never corrupt the OOF matrix.
+        # natively in C++ so zero-tree or partially populated folds never corrupt the OOF matrix.
         if eff_time_limit is not None and m_total > 0:
             nt_idx_set = set(self._neural_spec_indices_)
-            complete_specs: List[int] = []
-            balanced_specs: List[int] = []
+            is_non_tree_arr = np.ascontiguousarray(
+                [1 if (si == self._rff_spec_idx_ or si in nt_idx_set) else 0 for si in range(m_total)],
+                dtype=np.uint8,
+            )
+            offsets_list = [0]
+            tree_cnts_flat: List[int] = []
             for si in range(m_total):
-                col_oof = oof_raw[:, si, :] if self.task == "multiclass" else oof_raw[:, si]
-                if not np.all(np.isfinite(col_oof)):
-                    continue
-                if si == self._rff_spec_idx_ or si in nt_idx_set:
-                    complete_specs.append(si)
-                    balanced_specs.append(si)
-                    continue
-                bsts_si = self.family_boosters_[si]
-                if len(bsts_si) >= self.nfold_ and all(b.num_trees() > 0 for b in bsts_si):
-                    complete_specs.append(si)
-                    tree_cnts = [b.num_trees() for b in bsts_si]
-                    med_trees = float(np.median(tree_cnts))
-                    if min(tree_cnts) >= max(1, int(0.25 * med_trees)):
-                        balanced_specs.append(si)
-            valid_specs = balanced_specs if balanced_specs else complete_specs
-            if not valid_specs:
+                if is_non_tree_arr[si] == 0:
+                    tree_cnts_flat.extend(int(b.num_trees()) for b in self.family_boosters_[si])
+                offsets_list.append(len(tree_cnts_flat))
+            offsets_arr = np.ascontiguousarray(offsets_list, dtype=np.int32)
+            tree_cnts_arr = (
+                np.ascontiguousarray(tree_cnts_flat, dtype=np.int32) if tree_cnts_flat else np.empty(0, dtype=np.int32)
+            )
+            oof_c = np.ascontiguousarray(oof_raw, dtype=np.float64)
+            prune_nc = self.num_class_ if self.task == "multiclass" else 1
+            prune_nt = int(base_params.get("num_threads", 0) or 0)
+            out_kept_arr = np.empty(m_total, dtype=np.int32)
+            out_num_kept = ctypes.c_int(0)
+            oof_ptr = oof_c.ctypes.data_as(ctypes.POINTER(ctypes.c_double))
+            _safe_call(
+                _LIB.FLC_EnsemblePruneIncompleteFamilies(
+                    oof_ptr,
+                    ctypes.c_int64(int(n_rows)),
+                    ctypes.c_int(m_total),
+                    ctypes.c_int(prune_nc),
+                    ctypes.c_int(int(self.nfold_)),
+                    is_non_tree_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+                    offsets_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+                    (tree_cnts_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)) if tree_cnts_arr.size > 0 else None),
+                    ctypes.c_double(0.25),
+                    ctypes.c_int(prune_nt),
+                    out_kept_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+                    ctypes.byref(out_num_kept),
+                    oof_ptr,
+                )
+            )
+            n_kept = int(out_num_kept.value)
+            if n_kept == 0:
                 raise FalcataError(
                     f"DiverseEnsemble time_limit={eff_time_limit:g}s expired before any complete "
                     f"{self.nfold_}-fold family finished training; increase time_limit or use preset='fast'."
                 )
-            if len(valid_specs) < m_total:
+            if n_kept < m_total:
+                valid_specs = [int(x) for x in out_kept_arr[:n_kept].tolist()]
                 old_to_compact = {old_i: new_i for new_i, old_i in enumerate(valid_specs)}
                 self.specs_ = [self.specs_[i] for i in valid_specs]
                 self.family_boosters_ = [self.family_boosters_[i] for i in valid_specs]
                 self.family_stats_ = [self.family_stats_[i] for i in valid_specs]
-                oof_raw = (
-                    np.ascontiguousarray(oof_raw[:, valid_specs, :], dtype=np.float64)
-                    if self.task == "multiclass"
-                    else np.ascontiguousarray(oof_raw[:, valid_specs], dtype=np.float64)
+                new_shape: Tuple[int, ...] = (
+                    (n_rows, n_kept, prune_nc) if self.task == "multiclass" else (n_rows, n_kept)
+                )
+                oof_raw = np.array(
+                    oof_c.ravel()[: int(n_rows) * n_kept * prune_nc].reshape(new_shape),
+                    dtype=np.float64,
+                    copy=True,
                 )
                 self._log_target_params = {
                     old_to_compact[k]: v for k, v in self._log_target_params.items() if k in old_to_compact
@@ -6301,7 +5468,7 @@ class DiverseEnsemble:
                     self.neural_models_ = []
                     self.neural_model_ = None
                     self.neural_applied_ = False
-                m_total = len(valid_specs)
+                m_total = n_kept
 
         self.oof_raw_ = oof_raw
         for si in range(m_total):
@@ -6445,25 +5612,54 @@ class DiverseEnsemble:
         z_l1: np.ndarray,
         fam_margins: np.ndarray,
         x_top: np.ndarray,
+        *,
+        num_threads: int = 1,
     ) -> np.ndarray:
-        n_rows = fam_margins.shape[0]
+        fam_arr = np.ascontiguousarray(fam_margins, dtype=np.float64)
+        n_rows = int(fam_arr.shape[0])
+        n_fam = int(fam_arr.shape[1])
+        n_raw = int(x_top.shape[1])
         if n_rows == 0:
-            return np.empty((0, 5 + fam_margins.shape[1] + x_top.shape[1]), dtype=np.float32)
-        f_std = np.std(fam_margins, axis=1)
-        f_min = np.min(fam_margins, axis=1)
-        f_max = np.max(fam_margins, axis=1)
-        f_spread = f_max - f_min
-        parts = [
-            z_l1.reshape(n_rows, 1).astype(np.float32, copy=False),
-            f_std.reshape(n_rows, 1).astype(np.float32, copy=False),
-            f_min.reshape(n_rows, 1).astype(np.float32, copy=False),
-            f_max.reshape(n_rows, 1).astype(np.float32, copy=False),
-            f_spread.reshape(n_rows, 1).astype(np.float32, copy=False),
-            fam_margins.astype(np.float32, copy=False),
-        ]
-        if x_top.shape[1] > 0:
-            parts.append(x_top.astype(np.float32, copy=False))
-        return np.ascontiguousarray(np.hstack(parts), dtype=np.float32)
+            return np.empty((0, 5 + n_fam + n_raw), dtype=np.float32)
+        z_arr = np.ascontiguousarray(z_l1, dtype=np.float64).ravel()
+        if z_arr.shape[0] != n_rows:
+            raise ValueError(f"z_l1 length ({z_arr.shape[0]}) != fam_margins rows ({n_rows})")
+        if x_top.shape[0] != n_rows:
+            raise ValueError(f"x_top rows ({x_top.shape[0]}) != fam_margins rows ({n_rows})")
+        raw_arr: Optional[np.ndarray] = None
+        if n_raw > 0:
+            if x_top.dtype == np.float64:
+                raw_arr = np.ascontiguousarray(x_top, dtype=np.float64)
+                raw_dtype = 1  # C_API_DTYPE_FLOAT64
+            else:
+                raw_arr = np.ascontiguousarray(x_top, dtype=np.float32)
+                raw_dtype = 0  # C_API_DTYPE_FLOAT32
+            raw_ptr: Any = raw_arr.ctypes.data_as(ctypes.c_void_p)
+        else:
+            raw_dtype = 0
+            raw_ptr = ctypes.c_void_p(0)
+        out = np.empty((n_rows, 5 + n_fam + n_raw), dtype=np.float32)
+        _safe_call(
+            _LIB.FLC_EnsembleBuildL2Matrix(
+                fam_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+                ctypes.c_int64(n_rows),
+                ctypes.c_int(n_fam),
+                ctypes.c_void_p(0),
+                ctypes.c_double(0.0),
+                ctypes.c_double(1.0),
+                z_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+                raw_ptr,
+                ctypes.c_int(raw_dtype),
+                ctypes.c_int(n_raw),
+                ctypes.c_void_p(0),
+                ctypes.c_int(n_raw),
+                ctypes.c_int(int(num_threads)),
+                out.ctypes.data_as(ctypes.c_void_p),
+                ctypes.c_int(0),  # C_API_DTYPE_FLOAT32
+                ctypes.c_void_p(0),
+            )
+        )
+        return out
 
     @staticmethod
     def _slice_rows(X: Any, idx: np.ndarray) -> Any:
@@ -6486,44 +5682,53 @@ class DiverseEnsemble:
         tr_idx: np.ndarray,
         task: str,
         seed: int,
+        *,
+        outer_fold: int,
     ) -> Optional[Tuple[np.ndarray, int]]:
         """Build inner CV fold IDs on ``tr_idx`` without touching held-out outer rows.
 
-        When the outer partition has >= 3 folds, remapping ``fold_ids[tr_idx]`` to
-        ``0..(K-2)`` automatically preserves any group/time/stratified boundaries
-        encoded in ``fold_ids`` and depends on zero outer-fold labels. For 2-fold
-        outer CV, uses ``GroupKFold`` when ``groups`` is provided (returning ``None``
-        rather than splitting a single group if fewer than 2 groups exist in ``tr_idx``),
-        else stratified binary 2-fold or deterministic modulo 2-fold over ``tr_idx`` only.
+        Delegates to native C++ ``FLC_BuildNestedInnerFolds``: when >= 2 outer folds remain
+        in ``tr_idx``, remaps them to ``0..(K-2)`` preserving group/time/stratified boundaries
+        without inspecting held-out outer rows; for 2-fold outer CV, uses native ``GroupKFold``
+        when ``groups`` is provided (returning ``None`` if fewer than 2 groups exist in ``tr_idx``),
+        else native stratified binary 2-fold or deterministic modulo 2-fold.
         """
-        tr_fids = fold_ids[tr_idx]
         n_tr = int(tr_idx.shape[0])
         if n_tr < 2:
             return None
-        uniq_outer = np.unique(tr_fids)
-        if uniq_outer.size >= 2:
-            remapped = np.searchsorted(uniq_outer, tr_fids).astype(np.uint8)
-            return remapped, int(uniq_outer.size)
+        is_cls = 1 if task == "binary" else 0
+        out_inner = np.empty(n_tr, dtype=np.uint8)
+        out_nfold = ctypes.c_int(0)
+        fids_u8 = np.ascontiguousarray(fold_ids, dtype=np.uint8).ravel()
+        n_total = int(fids_u8.shape[0])
+        y_f64 = np.ascontiguousarray(y_arr, dtype=np.float64).ravel()
+        g64: Optional[np.ndarray] = None
         if groups is not None:
-            tr_groups = groups[tr_idx]
-            if np.unique(tr_groups).size < 2:
-                return None
-            return GroupKFold(tr_groups, k=2).fold_ids().astype(np.uint8), 2
-        if task == "binary":
-            y_tr = y_arr[tr_idx]
-            pos_n = int(np.sum(y_tr > 0.5))
-            neg_n = n_tr - pos_n
-            if pos_n >= 2 and neg_n >= 2:
-                inner = _build_fold_ids_native(
-                    n_tr,
-                    2,
-                    mode=1,
-                    shuffle=True,
-                    seed=seed,
-                    labels=y_tr.astype(np.float64),
-                ).astype(np.uint8)
-                return inner, 2
-        return (np.arange(n_tr, dtype=np.uint8) % 2), 2
+            if np.issubdtype(groups.dtype, np.integer) and groups.dtype != np.uint64:
+                g64 = np.ascontiguousarray(groups, dtype=np.int64).ravel()
+            else:
+                g64 = np.zeros(n_total, dtype=np.int64)
+                _, g64[tr_idx] = np.unique(groups[tr_idx], return_inverse=True)
+            g_ptr: Any = g64.ctypes.data_as(ctypes.POINTER(ctypes.c_int64))
+        else:
+            g_ptr = ctypes.c_void_p(0)
+        _safe_call(
+            _LIB.FLC_BuildNestedInnerFolds(
+                fids_u8.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+                ctypes.c_int64(n_total),
+                ctypes.c_int(int(outer_fold)),
+                ctypes.c_int(0),  # auto inner_nfold
+                y_f64.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+                g_ptr,
+                ctypes.c_int(is_cls),
+                ctypes.c_uint64(int(seed) & 0xFFFFFFFFFFFFFFFF),
+                out_inner.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+                ctypes.byref(out_nfold),
+            )
+        )
+        if int(out_nfold.value) < 2:
+            return None
+        return out_inner, int(out_nfold.value)
 
     def _clone_for_nested_l2(self, *, inner_nfold: int) -> "DiverseEnsemble":
         """Build an unfitted inner DiverseEnsemble for one outer fold of nested L2 evaluation.
@@ -6643,7 +5848,9 @@ class DiverseEnsemble:
             X_va = self._slice_rows(X_raw_input, va_idx)
             y_tr = y_arr[tr_idx]
             groups_tr = groups[tr_idx] if groups is not None else None
-            inner_split = self._build_nested_inner_folds(fold_ids, y_arr, groups, tr_idx, self.task, self.seed + k * 97)
+            inner_split = self._build_nested_inner_folds(
+                fold_ids, y_arr, groups, tr_idx, self.task, self.seed + k * 97, outer_fold=k
+            )
             if inner_split is None:
                 warnings.warn(
                     f"Skipping nested L2 evaluation: outer fold {k} training split has fewer than 2 unique groups.",
@@ -6779,10 +5986,7 @@ class DiverseEnsemble:
                 sp_i = self.specs_[idx]
                 if sp_i.target_transform is None and _is_linear_spec(sp_i, self.base_params):
                     fam_oof[:, pos] = np.clip(fam_oof[:, pos], lin_clip_single[0], lin_clip_single[1])
-        z_l1 = fam_oof @ w_surv + float(res.intercept)
-        l1_loss = _eval_oof_loss(z_l1, self.y_train_, task=self.task, space="raw")
-
-        # Select up to 12 top original raw numeric columns by L1 booster gain importance.
+        # Select up to 12 top original raw numeric columns by L1 booster gain importance (native C++).
         top_cols: List[int] = []
         gain_bst = self.unified_booster_
         if gain_bst is None:
@@ -6790,18 +5994,65 @@ class DiverseEnsemble:
         if gain_bst is None and self.log_target_boosters_:
             gain_bst = self.log_target_boosters_[0][0]
         if gain_bst is not None and self._n_raw_features is not None and self._n_raw_features > 0:
-            gains = np.asarray(gain_bst.feature_importance(importance_type="gain"), dtype=np.float64)
-            cat_set = {int(c) for c in cat_indices}
+            cat_set = {int(c) for c in cat_indices if int(c) >= 0}
             if PANDAS_INSTALLED and isinstance(X, pd_DataFrame):
                 for j in range(min(self._n_raw_features, X.shape[1])):
                     if str(X.iloc[:, j].dtype) == "category":
                         cat_set.add(j)
-            num_raw = [c for c in range(min(self._n_raw_features, len(gains))) if c not in cat_set]
-            num_raw.sort(key=lambda c: (-float(gains[c]), c))
-            top_cols = num_raw[:12]
+            excl_arr = np.asarray(sorted(cat_set), dtype=np.int32)
+            excl_ptr: Any = (
+                excl_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)) if excl_arr.size > 0 else ctypes.c_void_p(0)
+            )
+            bst_handles = (ctypes.c_void_p * 1)(gain_bst._handle)
+            out_cols = np.empty(12, dtype=np.int32)
+            out_num_cols = ctypes.c_int32(0)
+            _safe_call(
+                _LIB.FLC_EnsembleSelectTopRawColsByGain(
+                    bst_handles,
+                    ctypes.c_int(1),
+                    ctypes.c_int(int(self._n_raw_features)),
+                    excl_ptr,
+                    ctypes.c_int(int(excl_arr.size)),
+                    ctypes.c_int(12),
+                    out_cols.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+                    ctypes.byref(out_num_cols),
+                )
+            )
+            top_cols = [int(c) for c in out_cols[: int(out_num_cols.value)]]
 
+        # Compute z_l1 and L2 meta-feature matrix in one native C++ pass using the exact
+        # CompositeBoosting::ComputeL2Row dot-then-intercept order.
         x_top = self._extract_l2_raw_cols(X, top_cols)
-        m_oof = self._assemble_l2_matrix(z_l1, fam_oof, x_top)
+        l2_nthreads = int(base_params.get("num_threads", 0) or 0)
+        fam_oof_c = np.ascontiguousarray(fam_oof, dtype=np.float64)
+        w_surv_c = np.ascontiguousarray(w_surv, dtype=np.float64)
+        n_oof_rows, n_surv_fam = int(fam_oof_c.shape[0]), int(fam_oof_c.shape[1])
+        n_top_raw = int(x_top.shape[1])
+        z_l1 = np.empty(n_oof_rows, dtype=np.float64)
+        m_oof = np.empty((n_oof_rows, 5 + n_surv_fam + n_top_raw), dtype=np.float32)
+        if n_oof_rows > 0:
+            x_top_c = np.ascontiguousarray(x_top, dtype=np.float32) if n_top_raw > 0 else None
+            _safe_call(
+                _LIB.FLC_EnsembleBuildL2Matrix(
+                    fam_oof_c.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+                    ctypes.c_int64(n_oof_rows),
+                    ctypes.c_int(n_surv_fam),
+                    w_surv_c.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+                    ctypes.c_double(float(res.intercept)),
+                    ctypes.c_double(1.0),
+                    ctypes.c_void_p(0),
+                    x_top_c.ctypes.data_as(ctypes.c_void_p) if x_top_c is not None else ctypes.c_void_p(0),
+                    ctypes.c_int(0),  # C_API_DTYPE_FLOAT32
+                    ctypes.c_int(n_top_raw),
+                    ctypes.c_void_p(0),
+                    ctypes.c_int(n_top_raw),
+                    ctypes.c_int(l2_nthreads),
+                    m_oof.ctypes.data_as(ctypes.c_void_p),
+                    ctypes.c_int(0),  # C_API_DTYPE_FLOAT32
+                    z_l1.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+                )
+            )
+        l1_loss = _eval_oof_loss(z_l1, self.y_train_, task=self.task, space="raw")
         l1_init = z_l1 / sig_scale if sig_scale != 1.0 else z_l1
 
         n_rows = int(y_arr.shape[0])
@@ -6824,7 +6075,7 @@ class DiverseEnsemble:
             "bagging_fraction": 0.8,
             "bagging_freq": 1,
             "boost_from_average": False,
-            "device_type": base_params.get("device_type", self.device_type),
+            "device_type": _resolve_diverse_device_type(base_params.get("device_type", self.device_type)),
             "seed": self.seed + 7919,
             "verbose": -1,
         }
@@ -6846,99 +6097,40 @@ class DiverseEnsemble:
             tr_idx = np.flatnonzero(fold_ids != k)
             va = fold_ids == k
             # Early-stop on an inner ~15% holdout of tr_idx (group-aware when groups are provided,
-            # stratified for binary) so outer fold va stays untouched.
-            inner_rng = np.random.default_rng(self.seed + 7919 + k * 97)
+            # stratified for binary) natively in C++ so outer fold va stays untouched.
+            n_tr_k = int(tr_idx.size)
+            y_tr_k = np.ascontiguousarray(y_arr[tr_idx], dtype=np.float64).ravel()
+            g_tr_k64: Optional[np.ndarray] = None
             if groups is not None:
                 tr_groups = groups[tr_idx]
-                uniq_g, g_inv, g_counts = np.unique(tr_groups, return_inverse=True, return_counts=True)
-                if uniq_g.size < 2:
-                    # Never split a single group across L2 training and early stopping.
-                    return
-                target_rows = max(1, int(round(0.15 * float(tr_idx.size))))
-                max_es_rows = max(1, tr_idx.size // 2)
-                g_order = inner_rng.permutation(uniq_g.size)
-                g_has_pos = np.zeros(uniq_g.size, dtype=bool)
-                g_has_neg = np.zeros(uniq_g.size, dtype=bool)
-                any_pos = False
-                any_neg = False
-                if self.task == "binary":
-                    y_tr_bin = y_arr[tr_idx] > 0.5
-                    np.logical_or.at(g_has_pos, g_inv, y_tr_bin)
-                    np.logical_or.at(g_has_neg, g_inv, ~y_tr_bin)
-                    any_pos = bool(np.any(g_has_pos))
-                    any_neg = bool(np.any(g_has_neg))
-
-                def _fit_keeps_classes(
-                    cand_es: set[int],
-                    *,
-                    n_groups: int = int(uniq_g.size),
-                    has_pos: np.ndarray = g_has_pos,
-                    has_neg: np.ndarray = g_has_neg,
-                    need_pos: bool = any_pos,
-                    need_neg: bool = any_neg,
-                ) -> bool:
-                    if len(cand_es) >= n_groups:
-                        return False
-                    if self.task != "binary":
-                        return True
-                    rem_pos = any(has_pos[r] for r in range(n_groups) if r not in cand_es)
-                    rem_neg = any(has_neg[r] for r in range(n_groups) if r not in cand_es)
-                    return (not need_pos or rem_pos) and (not need_neg or rem_neg)
-
-                chosen_set: set[int] = set()
-                es_rows = 0
-                if self.task == "binary":
-                    pos_gs = [int(g) for g in g_order if g_has_pos[g]]
-                    neg_gs = [int(g) for g in g_order if g_has_neg[g]]
-                    for cand_list in (pos_gs, neg_gs):
-                        for gi in cand_list:
-                            if gi in chosen_set:
-                                continue
-                            if (es_rows + int(g_counts[gi])) > max_es_rows:
-                                continue
-                            if _fit_keeps_classes(chosen_set | {gi}):
-                                chosen_set.add(gi)
-                                es_rows += int(g_counts[gi])
-                                break
-                for g in g_order:
-                    gi = int(g)
-                    if gi in chosen_set:
-                        continue
-                    if es_rows >= target_rows and chosen_set:
-                        break
-                    if (es_rows + int(g_counts[gi])) > max_es_rows:
-                        continue
-                    if _fit_keeps_classes(chosen_set | {gi}):
-                        chosen_set.add(gi)
-                        es_rows += int(g_counts[gi])
-                if not chosen_set:
-                    # Pick the smallest valid group preserving classes in fit_idx; fall back to smallest overall.
-                    by_size = [int(g) for g in np.argsort(g_counts, kind="stable")]
-                    valid_single = [g for g in by_size if _fit_keeps_classes({g})]
-                    chosen_set.add(valid_single[0] if valid_single else by_size[0])
-                es_mask_g = np.isin(g_inv, list(chosen_set))
-                es_idx = tr_idx[es_mask_g]
-                fit_idx = tr_idx[~es_mask_g]
-            elif self.task == "binary":
-                pos_tr = tr_idx[y_arr[tr_idx] > 0.5]
-                neg_tr = tr_idx[y_arr[tr_idx] <= 0.5]
-                pos_p = pos_tr[inner_rng.permutation(len(pos_tr))]
-                neg_p = neg_tr[inner_rng.permutation(len(neg_tr))]
-                n_pos_es = max(1, int(0.15 * len(pos_p))) if len(pos_p) >= 2 else 0
-                n_neg_es = max(1, int(0.15 * len(neg_p))) if len(neg_p) >= 2 else 0
-                es_idx = np.concatenate([pos_p[:n_pos_es], neg_p[:n_neg_es]])
-                fit_idx = np.concatenate([pos_p[n_pos_es:], neg_p[n_neg_es:]])
-                if es_idx.size == 0 or fit_idx.size == 0:
-                    perm = tr_idx[inner_rng.permutation(len(tr_idx))]
-                    split_pt = max(1, len(perm) // 5)
-                    es_idx = perm[:split_pt]
-                    fit_idx = perm[split_pt:]
+                if np.issubdtype(tr_groups.dtype, np.integer) and tr_groups.dtype != np.uint64:
+                    g_tr_k64 = np.ascontiguousarray(tr_groups, dtype=np.int64).ravel()
+                else:
+                    _, g_inv_k = np.unique(tr_groups, return_inverse=True)
+                    g_tr_k64 = np.ascontiguousarray(g_inv_k, dtype=np.int64)
+                g_tr_ptr: Any = g_tr_k64.ctypes.data_as(ctypes.POINTER(ctypes.c_int64))
             else:
-                perm = tr_idx[inner_rng.permutation(len(tr_idx))]
-                n_es = max(16, int(0.15 * len(perm)))
-                split_pt = n_es if len(perm) > n_es + 32 else max(1, len(perm) // 5)
-                es_idx = perm[:split_pt]
-                fit_idx = perm[split_pt:]
+                g_tr_ptr = ctypes.c_void_p(0)
+            es_mask_u8 = np.empty(n_tr_k, dtype=np.uint8)
+            n_es_c = ctypes.c_int64(0)
+            _safe_call(
+                _LIB.FLC_BuildL2InnerEarlyStopSplit(
+                    ctypes.c_int64(n_tr_k),
+                    y_tr_k.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+                    g_tr_ptr,
+                    ctypes.c_int(1 if self.task == "binary" else 0),
+                    ctypes.c_double(0.15),
+                    ctypes.c_uint64(int(self.seed + 7919 + k * 97) & 0xFFFFFFFFFFFFFFFF),
+                    es_mask_u8.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+                    ctypes.byref(n_es_c),
+                )
+            )
+            if int(n_es_c.value) <= 0 or int(n_es_c.value) >= n_tr_k:
+                # Never split a single group (or < 2 rows) across L2 training and early stopping.
+                return
+            es_mask_b = es_mask_u8 != 0
+            es_idx = tr_idx[es_mask_b]
+            fit_idx = tr_idx[~es_mask_b]
             dtr = Dataset(
                 m_oof[fit_idx], label=y_arr[fit_idx], init_score=l1_init[fit_idx], params=l2_params, free_raw_data=True
             )
@@ -7212,6 +6404,7 @@ class DiverseEnsemble:
         self._neural_only_intercept_ = 0.0
         self.multiclass_temperature_ = 1.0
         self.multiclass_temperature_applied_ = False
+        self._hybrid_booster_ = None
         selected_trees = 0
 
         if self.task == "multiclass":
@@ -7312,6 +6505,7 @@ class DiverseEnsemble:
                     self.oblique_booster_ = self.unified_booster_
                 else:
                     self.raw_booster_ = self.unified_booster_
+            self._hybrid_booster_ = self._build_hybrid_booster()
             self.selected_trees_ = int(selected_trees)
             self.timings_["compile_s"] = float(time.perf_counter() - t_comp)
             return res
@@ -7333,283 +6527,237 @@ class DiverseEnsemble:
             or has_neural_candidate
         )
 
-        if method != "rank_mean":
-            # Single-launch native C++ selection + binary threshold optimization + pruned Booster merge!
-            t0 = time.perf_counter()
-            flat_bsts: Optional[List[Booster]] = None
-            flat_fids: Optional[List[int]] = None
+        # Single-launch native C++ selection + binary threshold optimization + pruned Booster merge
+        # (covers all 17 scalar/binary selectors including rank_mean).
+        t0 = time.perf_counter()
+        flat_bsts: Optional[List[Booster]] = None
+        flat_fids: Optional[List[int]] = None
+        if not needs_split_merge and method != "rank_mean":
+            flat_bsts = []
+            flat_fids = []
+            for fam_idx, fold_bsts in enumerate(self.family_boosters_):
+                for b in fold_bsts:
+                    flat_bsts.append(b)
+                    flat_fids.append(fam_idx)
+        native = select_and_merge_ensemble(
+            self.oof_raw_,
+            self.y_train_,
+            task=self.task,
+            method=method,
+            sigmoid=sig_scale,
+            fold_ids=self.fold_ids_,
+            alphas=alphas,
+            top_k=top_k,
+            caruana_steps=caruana_steps,
+            fit_intercept=True,
+            threshold_metric=(
+                self.threshold_metric
+                if (self.task == "binary" and self.y_train_.size > 0 and method != "rank_mean")
+                else None
+            ),
+            threshold_beta=self.threshold_beta,
+            member_boosters=flat_bsts,
+            member_family_ids=flat_fids,
+            use_best_iteration=True,
+        )
+        dt_all = float(time.perf_counter() - t0)
+        res = SelectionResult(
+            method=method,
+            weights=native["weights"],
+            intercept=native["intercept"],
+            alpha=native["alpha"],
+            oof_metric=native["oof_metric"],
+            prediction_space=native["prediction_space"],
+            n_selected=int(np.sum(native["weights"] > 0.0)),
+            fit_time_s=dt_all,
+        )
+        self.selection_ = res
+        if native["threshold_stats"] is not None:
+            self.optimal_threshold_ = float(native["threshold_stats"]["threshold"])
+            self.threshold_stats_ = dict(native["threshold_stats"])
+
+        def _attach_pools(bst: Booster) -> None:
+            na_blocks = int(getattr(self, "na_summary_blocks_", 0))
+            if self.oblique_pool_ is not None or na_blocks > 0:
+                bst.set_oblique_pool(
+                    self.oblique_pool_,
+                    num_raw_features=self._n_after_fp_features,
+                    raw_col_indices=getattr(self, "_oblique_raw_col_indices", None),
+                    zero_terms=(self.oblique_pool_ is not None and not self.selected_uses_oblique_),
+                    na_summary_blocks=na_blocks,
+                    na_raw_limit=int(self._n_raw_features or 0) if na_blocks > 0 else 0,
+                )
+            if self.feature_pool_ is not None:
+                bst.set_feature_pool(self.feature_pool_)
+            if self.cat_ctr_pool_ is not None:
+                bst.set_cat_ctr_pool(self.cat_ctr_pool_)
+
+        t_comp = time.perf_counter()
+        if res.prediction_space == "raw":
+            any_oblique = any(sp.oblique and float(res.weights[idx]) != 0.0 for idx, sp in enumerate(self.specs_))
+            self.selected_uses_oblique_ = any_oblique and self.oblique_pool_ is not None
             if not needs_split_merge:
-                flat_bsts = []
-                flat_fids = []
-                for fam_idx, fold_bsts in enumerate(self.family_boosters_):
-                    for b in fold_bsts:
-                        flat_bsts.append(b)
-                        flat_fids.append(fam_idx)
-            native = select_and_merge_ensemble(
-                self.oof_raw_,
-                self.y_train_,
-                task=self.task,
-                method=method,
-                sigmoid=sig_scale,
-                fold_ids=self.fold_ids_,
-                alphas=alphas,
-                top_k=top_k,
-                caruana_steps=caruana_steps,
-                fit_intercept=True,
-                threshold_metric=self.threshold_metric if (self.task == "binary" and self.y_train_.size > 0) else None,
-                threshold_beta=self.threshold_beta,
-                member_boosters=flat_bsts,
-                member_family_ids=flat_fids,
-                use_best_iteration=True,
-            )
-            dt_all = float(time.perf_counter() - t0)
-            res = SelectionResult(
-                method=method,
-                weights=native["weights"],
-                intercept=native["intercept"],
-                alpha=native["alpha"],
-                oof_metric=native["oof_metric"],
-                prediction_space=native["prediction_space"],
-                n_selected=int(np.sum(native["weights"] > 0.0)),
-                fit_time_s=dt_all,
-            )
-            self.selection_ = res
-            if native["threshold_stats"] is not None:
-                self.optimal_threshold_ = float(native["threshold_stats"]["threshold"])
-                self.threshold_stats_ = dict(native["threshold_stats"])
-
-            def _attach_pools(bst: Booster) -> None:
-                na_blocks = int(getattr(self, "na_summary_blocks_", 0))
-                if self.oblique_pool_ is not None or na_blocks > 0:
-                    bst.set_oblique_pool(
-                        self.oblique_pool_,
-                        num_raw_features=self._n_after_fp_features,
-                        raw_col_indices=getattr(self, "_oblique_raw_col_indices", None),
-                        zero_terms=(self.oblique_pool_ is not None and not self.selected_uses_oblique_),
-                        na_summary_blocks=na_blocks,
-                        na_raw_limit=int(self._n_raw_features or 0) if na_blocks > 0 else 0,
-                    )
-                if self.feature_pool_ is not None:
-                    bst.set_feature_pool(self.feature_pool_)
-                if self.cat_ctr_pool_ is not None:
-                    bst.set_cat_ctr_pool(self.cat_ctr_pool_)
-
-            t_comp = time.perf_counter()
-            if res.prediction_space == "raw":
-                any_oblique = any(sp.oblique and float(res.weights[idx]) != 0.0 for idx, sp in enumerate(self.specs_))
-                self.selected_uses_oblique_ = any_oblique and self.oblique_pool_ is not None
-                if not needs_split_merge:
-                    self.unified_booster_ = native["merged_booster"]
-                    if self.unified_booster_ is not None:
-                        selected_trees += self.unified_booster_.num_trees()
-                        _attach_pools(self.unified_booster_)
-                else:
-                    folded_b = (
-                        float(res.intercept) / sig_scale
-                        if (self.task == "binary" and sig_scale != 1.0)
-                        else float(res.intercept)
-                    )
-                    nl_bsts: List[Booster] = []
-                    nl_ws: List[float] = []
-                    lin_bsts: List[Booster] = []
-                    lin_ws: List[float] = []
-                    log_entries: List[Tuple[Booster, float, float, float, float]] = []
-                    raw_nt_entries: List[Tuple[int, List[NeuralTabularModel], float]] = []
-                    for idx, sp in enumerate(self.specs_):
-                        wf = float(res.weights[idx])
-                        if has_rff_candidate and idx == rff_idx:
-                            if wf != 0.0:
-                                self.rff_weight_ = (
-                                    (wf / sig_scale) if (self.task == "binary" and sig_scale != 1.0) else wf
-                                )
-                            continue
-                        if idx in nt_zoo_map:
-                            if wf != 0.0:
-                                w_nt = (wf / sig_scale) if (self.task == "binary" and sig_scale != 1.0) else wf
-                                raw_nt_entries.append((idx, nt_zoo_map[idx], w_nt))
-                            continue
-                        if wf == 0.0 or not self.family_boosters_[idx]:
-                            continue
-                        if sp.target_transform == "log1p":
-                            fold_bsts = self.family_boosters_[idx]
-                            raw_ltp = self._log_target_params[idx]
-                            # Support both per-repeat list of (smear, z_lo, z_hi) and legacy single 3-tuple.
-                            rep_params: List[Tuple[float, float, float]] = (
-                                list(raw_ltp) if (isinstance(raw_ltp, list) and len(raw_ltp) > 0) else [tuple(raw_ltp)]  # type: ignore[list-item]
-                            )
-                            n_rep_lt = len(rep_params)
-                            if n_rep_lt > 1 and len(fold_bsts) % n_rep_lt == 0:
-                                k_per_rep = len(fold_bsts) // n_rep_lt
-                                w_rep = wf / float(n_rep_lt)
-                                for r_i, (smear_r, z_lo_r, z_hi_r) in enumerate(rep_params):
-                                    rep_bsts = fold_bsts[r_i * k_per_rep : (r_i + 1) * k_per_rep]
-                                    log_merged = merge_boosters(
-                                        rep_bsts,
-                                        weights=[1.0 / len(rep_bsts)] * len(rep_bsts),
-                                        use_best_iteration=True,
-                                        strided_members=False,
-                                        intercept=0.0,
-                                    )
-                                    _attach_pools(log_merged)
-                                    selected_trees += log_merged.num_trees()
-                                    log_entries.append((log_merged, w_rep, smear_r, z_lo_r, z_hi_r))
-                            else:
+                self.unified_booster_ = native["merged_booster"]
+                if self.unified_booster_ is not None:
+                    selected_trees += self.unified_booster_.num_trees()
+                    _attach_pools(self.unified_booster_)
+            else:
+                folded_b = (
+                    float(res.intercept) / sig_scale
+                    if (self.task == "binary" and sig_scale != 1.0)
+                    else float(res.intercept)
+                )
+                nl_bsts: List[Booster] = []
+                nl_ws: List[float] = []
+                lin_bsts: List[Booster] = []
+                lin_ws: List[float] = []
+                log_entries: List[Tuple[Booster, float, float, float, float]] = []
+                raw_nt_entries: List[Tuple[int, List[NeuralTabularModel], float]] = []
+                for idx, sp in enumerate(self.specs_):
+                    wf = float(res.weights[idx])
+                    if has_rff_candidate and idx == rff_idx:
+                        if wf != 0.0:
+                            self.rff_weight_ = (wf / sig_scale) if (self.task == "binary" and sig_scale != 1.0) else wf
+                        continue
+                    if idx in nt_zoo_map:
+                        if wf != 0.0:
+                            w_nt = (wf / sig_scale) if (self.task == "binary" and sig_scale != 1.0) else wf
+                            raw_nt_entries.append((idx, nt_zoo_map[idx], w_nt))
+                        continue
+                    if wf == 0.0 or not self.family_boosters_[idx]:
+                        continue
+                    if sp.target_transform == "log1p":
+                        fold_bsts = self.family_boosters_[idx]
+                        raw_ltp = self._log_target_params[idx]
+                        # Support both per-repeat list of (smear, z_lo, z_hi) and legacy single 3-tuple.
+                        rep_params: List[Tuple[float, float, float]] = (
+                            list(raw_ltp) if (isinstance(raw_ltp, list) and len(raw_ltp) > 0) else [tuple(raw_ltp)]  # type: ignore[list-item]
+                        )
+                        n_rep_lt = len(rep_params)
+                        if n_rep_lt > 1 and len(fold_bsts) % n_rep_lt == 0:
+                            k_per_rep = len(fold_bsts) // n_rep_lt
+                            w_rep = wf / float(n_rep_lt)
+                            for r_i, (smear_r, z_lo_r, z_hi_r) in enumerate(rep_params):
+                                rep_bsts = fold_bsts[r_i * k_per_rep : (r_i + 1) * k_per_rep]
                                 log_merged = merge_boosters(
-                                    fold_bsts,
-                                    weights=[1.0 / len(fold_bsts)] * len(fold_bsts),
+                                    rep_bsts,
+                                    weights=[1.0 / len(rep_bsts)] * len(rep_bsts),
                                     use_best_iteration=True,
                                     strided_members=False,
                                     intercept=0.0,
                                 )
                                 _attach_pools(log_merged)
                                 selected_trees += log_merged.num_trees()
-                                smear_g, z_lo, z_hi = rep_params[0]
-                                log_entries.append((log_merged, wf, smear_g, z_lo, z_hi))
-                            continue
-                        is_lin_sp = _is_linear_spec(sp, self.base_params)
-                        per_f = wf / len(self.family_boosters_[idx])
-                        if is_lin_sp:
-                            for b in self.family_boosters_[idx]:
-                                lin_bsts.append(b)
-                                lin_ws.append(per_f)
+                                log_entries.append((log_merged, w_rep, smear_r, z_lo_r, z_hi_r))
                         else:
-                            for b in self.family_boosters_[idx]:
-                                nl_bsts.append(b)
-                                nl_ws.append(per_f)
-                    self._finalize_selected_neural_entries(raw_nt_entries)
-                    self.log_target_boosters_ = log_entries
-                    self._linear_clip_bounds_ = None
+                            log_merged = merge_boosters(
+                                fold_bsts,
+                                weights=[1.0 / len(fold_bsts)] * len(fold_bsts),
+                                use_best_iteration=True,
+                                strided_members=False,
+                                intercept=0.0,
+                            )
+                            _attach_pools(log_merged)
+                            selected_trees += log_merged.num_trees()
+                            smear_g, z_lo, z_hi = rep_params[0]
+                            log_entries.append((log_merged, wf, smear_g, z_lo, z_hi))
+                        continue
+                    is_lin_sp = _is_linear_spec(sp, self.base_params)
+                    per_f = wf / len(self.family_boosters_[idx])
+                    if is_lin_sp:
+                        for b in self.family_boosters_[idx]:
+                            lin_bsts.append(b)
+                            lin_ws.append(per_f)
+                    else:
+                        for b in self.family_boosters_[idx]:
+                            nl_bsts.append(b)
+                            nl_ws.append(per_f)
+                self._finalize_selected_neural_entries(raw_nt_entries)
+                self.log_target_boosters_ = log_entries
+                self._linear_clip_bounds_ = None
 
-                    def _compute_lin_clip(w_sum: float, bias: float) -> Optional[Tuple[float, float]]:
-                        if (
-                            self.task != "regression"
-                            or w_sum <= 0.0
-                            or self.y_train_ is None
-                            or self.y_train_.size == 0
-                        ):
-                            return None
-                        y_fin = self.y_train_[np.isfinite(self.y_train_)]
-                        if y_fin.size == 0:
-                            return None
-                        y_lo = float(np.min(y_fin))
-                        y_hi = float(np.max(y_fin))
-                        y_span = y_hi - y_lo
-                        if y_span <= 0.0:
-                            return None
-                        return (w_sum * (y_lo - 0.5 * y_span) + bias, w_sum * (y_hi + 0.5 * y_span) + bias)
+                def _compute_lin_clip(w_sum: float, bias: float) -> Optional[Tuple[float, float]]:
+                    if self.task != "regression" or w_sum <= 0.0 or self.y_train_ is None or self.y_train_.size == 0:
+                        return None
+                    y_fin = self.y_train_[np.isfinite(self.y_train_)]
+                    if y_fin.size == 0:
+                        return None
+                    y_lo = float(np.min(y_fin))
+                    y_hi = float(np.max(y_fin))
+                    y_span = y_hi - y_lo
+                    if y_span <= 0.0:
+                        return None
+                    return (w_sum * (y_lo - 0.5 * y_span) + bias, w_sum * (y_hi + 0.5 * y_span) + bias)
 
-                    lin_weight_sum = float(sum(lin_ws))
-                    if nl_bsts:
+                lin_weight_sum = float(sum(lin_ws))
+                if nl_bsts:
+                    self.unified_booster_ = merge_boosters(
+                        nl_bsts, weights=nl_ws, use_best_iteration=True, strided_members=False, intercept=folded_b
+                    )
+                    _attach_pools(self.unified_booster_)
+                    selected_trees += self.unified_booster_.num_trees()
+                    if lin_bsts:
+                        self.linear_booster_ = merge_boosters(
+                            lin_bsts, weights=lin_ws, use_best_iteration=True, strided_members=False, intercept=0.0
+                        )
+                        _attach_pools(self.linear_booster_)
+                        self._linear_clip_bounds_ = _compute_lin_clip(lin_weight_sum, 0.0)
+                        selected_trees += self.linear_booster_.num_trees()
+                elif lin_bsts:
+                    if log_entries or self.task == "regression":
+                        # Keep linear trees in linear_booster_ on regression or alongside log1p
+                        # so the regression clip envelope and hybrid compress() path always apply.
+                        self.linear_booster_ = merge_boosters(
+                            lin_bsts,
+                            weights=lin_ws,
+                            use_best_iteration=True,
+                            strided_members=False,
+                            intercept=folded_b,
+                        )
+                        _attach_pools(self.linear_booster_)
+                        self._linear_clip_bounds_ = _compute_lin_clip(lin_weight_sum, folded_b)
+                        selected_trees += self.linear_booster_.num_trees()
+                    else:
                         self.unified_booster_ = merge_boosters(
-                            nl_bsts, weights=nl_ws, use_best_iteration=True, strided_members=False, intercept=folded_b
+                            lin_bsts,
+                            weights=lin_ws,
+                            use_best_iteration=True,
+                            strided_members=False,
+                            intercept=folded_b,
                         )
                         _attach_pools(self.unified_booster_)
                         selected_trees += self.unified_booster_.num_trees()
-                        if lin_bsts:
-                            self.linear_booster_ = merge_boosters(
-                                lin_bsts, weights=lin_ws, use_best_iteration=True, strided_members=False, intercept=0.0
-                            )
-                            _attach_pools(self.linear_booster_)
-                            self._linear_clip_bounds_ = _compute_lin_clip(lin_weight_sum, 0.0)
-                            selected_trees += self.linear_booster_.num_trees()
-                    elif lin_bsts:
-                        if log_entries or self.task == "regression":
-                            # Keep linear trees in linear_booster_ on regression or alongside log1p
-                            # so the regression clip envelope and hybrid compress() path always apply.
-                            self.linear_booster_ = merge_boosters(
-                                lin_bsts,
-                                weights=lin_ws,
-                                use_best_iteration=True,
-                                strided_members=False,
-                                intercept=folded_b,
-                            )
-                            _attach_pools(self.linear_booster_)
-                            self._linear_clip_bounds_ = _compute_lin_clip(lin_weight_sum, folded_b)
-                            selected_trees += self.linear_booster_.num_trees()
-                        else:
-                            self.unified_booster_ = merge_boosters(
-                                lin_bsts,
-                                weights=lin_ws,
-                                use_best_iteration=True,
-                                strided_members=False,
-                                intercept=folded_b,
-                            )
-                            _attach_pools(self.unified_booster_)
-                            selected_trees += self.unified_booster_.num_trees()
-                    elif log_entries:
-                        self._log_target_only_intercept = folded_b
-                    elif self.rff_weight_ != 0.0:
-                        self._rff_only_intercept_ = folded_b
-                    elif self.neural_weight_ != 0.0:
-                        self._neural_only_intercept_ = folded_b
-                    else:
-                        # Intercept-only constant Booster (e.g., constant labels with split-merge families).
-                        tmpl_bst = next((fb[0] for fb in self.family_boosters_ if fb), None)
-                        if tmpl_bst is not None:
-                            self.unified_booster_ = merge_boosters(
-                                [tmpl_bst],
-                                weights=[0.0],
-                                use_best_iteration=False,
-                                strided_members=False,
-                                intercept=folded_b,
-                            )
-                            _attach_pools(self.unified_booster_)
-                            selected_trees += self.unified_booster_.num_trees()
-                if self.selected_uses_oblique_:
-                    self.oblique_booster_ = self.unified_booster_
+                elif log_entries:
+                    self._log_target_only_intercept = folded_b
+                elif self.rff_weight_ != 0.0:
+                    self._rff_only_intercept_ = folded_b
+                elif self.neural_weight_ != 0.0:
+                    self._neural_only_intercept_ = folded_b
                 else:
-                    self.raw_booster_ = self.unified_booster_
-                self.selected_trees_ = int(selected_trees)
-                self.timings_["compile_s"] = float(time.perf_counter() - t_comp)
-                return res
-            # Probability space: merge each surviving family's K folds into 1 family Booster.
-            any_oblique = False
-            prob_nt_entries: List[Tuple[int, List[NeuralTabularModel], float]] = []
-            for idx, sp in enumerate(self.specs_):
-                w = float(res.weights[idx])
-                if has_rff_candidate and idx == rff_idx:
-                    self.rff_weight_ = w
-                    continue
-                if idx in nt_zoo_map:
-                    if w != 0.0:
-                        prob_nt_entries.append((idx, nt_zoo_map[idx], w))
-                    continue
-                if w == 0.0 or not self.family_boosters_[idx]:
-                    continue
-                fam_merged = merge_boosters(
-                    self.family_boosters_[idx],
-                    weights=[1.0 / len(self.family_boosters_[idx])] * len(self.family_boosters_[idx]),
-                    use_best_iteration=True,
-                    strided_members=False,
-                )
-                selected_trees += fam_merged.num_trees()
-                if sp.oblique:
-                    any_oblique = True
-                    self.oblique_prob_boosters_.append((fam_merged, w))
-                else:
-                    self.raw_prob_boosters_.append((fam_merged, w))
-            self._finalize_selected_neural_entries(prob_nt_entries)
-            self.selected_uses_oblique_ = any_oblique and self.oblique_pool_ is not None
+                    # Intercept-only constant Booster (e.g., constant labels with split-merge families).
+                    tmpl_bst = next((fb[0] for fb in self.family_boosters_ if fb), None)
+                    if tmpl_bst is not None:
+                        self.unified_booster_ = merge_boosters(
+                            [tmpl_bst],
+                            weights=[0.0],
+                            use_best_iteration=False,
+                            strided_members=False,
+                            intercept=folded_b,
+                        )
+                        _attach_pools(self.unified_booster_)
+                        selected_trees += self.unified_booster_.num_trees()
+            if self.selected_uses_oblique_:
+                self.oblique_booster_ = self.unified_booster_
+            else:
+                self.raw_booster_ = self.unified_booster_
+            self._hybrid_booster_ = self._build_hybrid_booster()
             self.selected_trees_ = int(selected_trees)
             self.timings_["compile_s"] = float(time.perf_counter() - t_comp)
             return res
 
-        # rank_mean diagnostic path
-        oof_for_sel = self.oof_raw_ * sig_scale if sig_scale != 1.0 else self.oof_raw_
-        res = select_ensemble_weights(
-            oof_for_sel,
-            self.y_train_,
-            task=self.task,
-            method=method,
-            fold_ids=self.fold_ids_,
-            alphas=alphas,
-            top_k=top_k,
-            caruana_steps=caruana_steps,
-        )
-        self.selection_ = res
-        t_comp = time.perf_counter()
+        # Probability or rank space: merge each surviving family's K folds into 1 family Booster.
         any_oblique = False
-        rank_nt_entries: List[Tuple[int, List[NeuralTabularModel], float]] = []
+        nonraw_nt_entries: List[Tuple[int, List[NeuralTabularModel], float]] = []
         for idx, sp in enumerate(self.specs_):
             w = float(res.weights[idx])
             if has_rff_candidate and idx == rff_idx:
@@ -7617,7 +6765,7 @@ class DiverseEnsemble:
                 continue
             if idx in nt_zoo_map:
                 if w != 0.0:
-                    rank_nt_entries.append((idx, nt_zoo_map[idx], w))
+                    nonraw_nt_entries.append((idx, nt_zoo_map[idx], w))
                 continue
             if w == 0.0 or not self.family_boosters_[idx]:
                 continue
@@ -7633,12 +6781,10 @@ class DiverseEnsemble:
                 self.oblique_prob_boosters_.append((fam_merged, w))
             else:
                 self.raw_prob_boosters_.append((fam_merged, w))
-        self._finalize_selected_neural_entries(rank_nt_entries)
+        self._finalize_selected_neural_entries(nonraw_nt_entries)
         self.selected_uses_oblique_ = any_oblique and self.oblique_pool_ is not None
         self.selected_trees_ = int(selected_trees)
         self.timings_["compile_s"] = float(time.perf_counter() - t_comp)
-        if self.task == "binary" and self.y_train_.size > 0 and res.prediction_space != "rank":
-            self.optimize_threshold(metric=self.threshold_metric, beta=self.threshold_beta)
         return res
 
     def optimize_threshold(self, metric: str = "f1", *, beta: float = 1.0) -> Dict[str, float]:
@@ -7697,35 +6843,245 @@ class DiverseEnsemble:
                     f"The number of features in data ({got}) is not the same as it was in training data ({expected})."
                 )
 
+    def _build_hybrid_booster(self) -> Optional[Booster]:  # noqa: PLR0911
+        """Compile selected raw-space hybrid members (log1p, RFF, TabM neural, clipped linear) into one native C++ CompositeBoosting Booster."""
+        if self.selection_ is None or self.selection_.prediction_space != "raw":
+            return None
+        if getattr(self, "l2_applied_", False):
+            return None
+        unified = getattr(self, "unified_booster_", None)
+        lin_bst = getattr(self, "linear_booster_", None)
+        log_bsts = list(getattr(self, "log_target_boosters_", ()))
+        rff_m = getattr(self, "rff_model_", None)
+        rff_w = float(getattr(self, "rff_weight_", 0.0))
+        has_rff = rff_m is not None and rff_w != 0.0
+        nt_entries = self._get_selected_neural_entries()
+        has_nt = bool(nt_entries)
+        if not log_bsts and not has_rff and not has_nt:
+            return None
+
+        n_raw = getattr(self, "_n_raw_features", None)
+        if n_raw is None:
+            if unified is not None:
+                n_raw = int(unified.num_feature())
+            elif lin_bst is not None:
+                n_raw = int(lin_bst.num_feature())
+            elif log_bsts:
+                n_raw = int(log_bsts[0][0].num_feature())
+            else:
+                return None
+
+        rff_pos: Optional[List[int]] = None
+        if has_rff:
+            pos_raw = getattr(self, "_rff_num_positions", None)
+            if pos_raw is not None:
+                rff_pos = [int(i) for i in pos_raw]
+            else:
+                rff_cols = getattr(self, "_rff_num_cols", None)
+                if rff_cols is not None and all(isinstance(c, (int, np.integer)) for c in rff_cols):
+                    rff_pos = [int(c) for c in rff_cols]
+                else:
+                    return None
+
+        neural_terms: List[Tuple[NeuralTabularModel, float, List[int], List[int]]] = []
+        neural_group_ids: List[int] = []
+        if has_nt:
+            num_pos_raw = getattr(self, "_neural_num_positions", None)
+            cat_pos_raw = getattr(self, "_neural_cat_positions", None)
+            if num_pos_raw is not None:
+                nt_num_pos = [int(i) for i in num_pos_raw]
+            else:
+                nt_num_cols = getattr(self, "_neural_num_cols", ())
+                if not nt_num_cols:
+                    nt_num_pos = []
+                elif all(isinstance(c, (int, np.integer)) for c in nt_num_cols):
+                    nt_num_pos = [int(c) for c in nt_num_cols]
+                else:
+                    return None
+            if cat_pos_raw is not None:
+                nt_cat_pos = [int(i) for i in cat_pos_raw]
+            else:
+                nt_cat_cols = getattr(self, "_neural_cat_cols", ())
+                if not nt_cat_cols:
+                    nt_cat_pos = []
+                elif all(isinstance(c, (int, np.integer)) for c in nt_cat_cols):
+                    nt_cat_pos = [int(c) for c in nt_cat_cols]
+                else:
+                    return None
+            for grp_idx, (nt_list, nt_w_e) in enumerate(nt_entries):
+                if not nt_list or float(nt_w_e) == 0.0:
+                    continue
+                for m_nt in nt_list:
+                    neural_terms.append((m_nt, float(nt_w_e), nt_num_pos, nt_cat_pos))
+                    neural_group_ids.append(grp_idx)
+
+        # Do not fail fit()/select() when term/class counts exceed the FLCC v2 export caps;
+        # leave _hybrid_booster_ = None so Python fallback remains usable.
+        nc_eff = int(getattr(self, "num_class_", 1)) if self.task == "multiclass" else 1
+        if len(log_bsts) > 256 or len(neural_terms) > 256 or nc_eff > 64:
+            return None
+
+        sig_scale = float(self.base_params.get("sigmoid", 1.0)) if self.task == "binary" else 1.0
+        scalar_intercept = 0.0
+        class_intercepts: Optional[np.ndarray] = None
+        if unified is None and lin_bst is None:
+            if self.task == "multiclass":
+                class_intercepts = self.class_intercepts_
+            else:
+                scalar_intercept = (
+                    float(getattr(self, "_log_target_only_intercept", 0.0))
+                    if log_bsts
+                    else (
+                        float(getattr(self, "_rff_only_intercept_", 0.0))
+                        if has_rff
+                        else float(getattr(self, "_neural_only_intercept_", 0.0))
+                    )
+                )
+
+        if self.task == "multiclass":
+            nc = nc_eff
+            obj_str: Optional[str] = f"multiclass num_class:{nc}"
+            is_bin = False
+        elif self.task == "binary":
+            nc = 1
+            obj_str = f"binary sigmoid:{sig_scale:.17g}"
+            is_bin = True
+        else:
+            nc = 1
+            obj_str = "regression"
+            is_bin = False
+
+        pcat_fallback = getattr(self, "_train_pandas_categorical_", None)
+        if unified is not None or lin_bst is not None or log_bsts:
+            pcat_arg = None
+        else:
+            if pcat_fallback is None:
+                # Older pickles without _train_pandas_categorical_: recover only if no ambiguous categorical vocabs exist.
+                nt_vocabs = getattr(self, "_neural_cat_vocabs", None) or {}
+                prom_vocabs = getattr(self, "_promoted_binary_cat_vocabs", None) or {}
+                if nt_vocabs or prom_vocabs:
+                    pos_to_vocab: Dict[int, List[Any]] = {}
+                    for cname, pos in zip(
+                        getattr(self, "_rff_num_cols", None) or (),
+                        getattr(self, "_rff_num_positions", None) or (),
+                        strict=False,
+                    ):
+                        if cname in prom_vocabs:
+                            pos_to_vocab[int(pos)] = list(prom_vocabs[cname])
+                    for cname, pos in zip(
+                        getattr(self, "_neural_num_cols", None) or (),
+                        getattr(self, "_neural_num_positions", None) or (),
+                        strict=False,
+                    ):
+                        if cname in prom_vocabs:
+                            pos_to_vocab[int(pos)] = list(prom_vocabs[cname])
+                    for cname, pos in zip(
+                        getattr(self, "_neural_cat_cols", None) or (),
+                        getattr(self, "_neural_cat_positions", None) or (),
+                        strict=False,
+                    ):
+                        if cname in nt_vocabs:
+                            pos_to_vocab[int(pos)] = list(nt_vocabs[cname])
+                    if len(pos_to_vocab) != len(set(nt_vocabs) | set(prom_vocabs)):
+                        return None
+                    pcat_fallback = [pos_to_vocab[p] for p in sorted(pos_to_vocab)]
+            pcat_arg = pcat_fallback if pcat_fallback else None
+
+        return Booster.create_composite_hybrid(
+            num_raw_features=int(n_raw),
+            primary=unified,
+            linear=lin_bst,
+            linear_weight=1.0,
+            linear_clip_bounds=getattr(self, "_linear_clip_bounds_", None),
+            log1p_terms=log_bsts,
+            rff_model=rff_m if has_rff else None,
+            rff_weight=rff_w if has_rff else 0.0,
+            rff_col_indices=rff_pos if has_rff else None,
+            neural_terms=neural_terms,
+            neural_group_ids=neural_group_ids if neural_terms else None,
+            scalar_intercept=scalar_intercept,
+            class_intercepts=class_intercepts,
+            temperature=1.0,
+            is_binary=is_bin,
+            num_classes=nc,
+            objective=obj_str,
+            pandas_categorical=pcat_arg,
+        )
+
+    def _has_cuda_hybrid_preference(self, X: Any, kwargs: Dict[str, Any]) -> bool:
+        """Whether this predict call should use the CUDA-capable path instead of CPU-only CompositeBoosting."""
+        req_dev = kwargs.get("device") or kwargs.get("device_type")
+        if isinstance(req_dev, str) and req_dev.strip().lower() in ("cuda", "gpu"):
+            return True
+        n_rows = int(X.shape[0]) if hasattr(X, "shape") else len(X)
+        if n_rows >= 256:
+            for nt_list, _ in self._get_selected_neural_entries():
+                if any(getattr(m, "device_type", "cpu") in ("cuda", "gpu") for m in nt_list):
+                    return True
+        return False
+
+    def _can_use_native_hybrid_predict(self, X: Any, kwargs: Optional[Dict[str, Any]] = None) -> bool:
+        """Check whether X can be passed directly to the native C++ CompositeBoosting hybrid Booster."""
+        if _is_scipy_spmatrix(X):
+            return False
+        kw = kwargs or {}
+        if self._has_cuda_hybrid_preference(X, kw):
+            return False
+        if PANDAS_INSTALLED and isinstance(X, pd_DataFrame):
+            # If DataFrame columns are reordered relative to training (and validate_features is False),
+            # fall back to name-based extraction so RFF/neural column lookup remains name-aligned.
+            expected_names = getattr(self, "feature_names_", None)
+            if expected_names is not None and not kw.get("validate_features"):
+                if [str(c) for c in X.columns] != list(expected_names):
+                    return False
+            # If any neural categorical or promoted binary categorical column is passed as non-category
+            # (e.g. object strings or plain 0/1 ints), fall back to the vocabulary-coercing extractor.
+            nt_cat_vocabs = getattr(self, "_neural_cat_vocabs", None) or {}
+            for cname in nt_cat_vocabs:
+                if cname in X.columns and str(X[cname].dtype) != "category":
+                    return False
+            prom_vocabs = getattr(self, "_promoted_binary_cat_vocabs", None) or {}
+            for cname in prom_vocabs:
+                if cname in X.columns and str(X[cname].dtype) != "category":
+                    return False
+        return True
+
+    def _prepare_df_for_compressed_hybrid(self, X: Any, *, validate_features: bool = False) -> Any:
+        """Align DataFrame column order and coerce string/non-category vocab columns for compressed native hybrids."""
+        if not (PANDAS_INSTALLED and isinstance(X, pd_DataFrame)):
+            return X
+        import pandas as _pd  # noqa: PLC0415
+
+        df = X
+        expected_names = getattr(self, "feature_names_", None)
+        if expected_names is not None and not validate_features:
+            got_names = [str(c) for c in df.columns]
+            if got_names != list(expected_names) and set(got_names) == set(expected_names):
+                str_to_col = {str(c): c for c in df.columns}
+                df = df[[str_to_col[n] for n in expected_names]]
+        nt_cat_vocabs = getattr(self, "_neural_cat_vocabs", None) or {}
+        prom_vocabs = getattr(self, "_promoted_binary_cat_vocabs", None) or {}
+        all_vocabs = {**prom_vocabs, **nt_cat_vocabs}
+        needs_coerce = any(c in df.columns and str(df[c].dtype) != "category" for c in all_vocabs)
+        if needs_coerce:
+            df = df.copy(deep=False)
+            for cname, cats in all_vocabs.items():
+                if cname in df.columns and str(df[cname].dtype) != "category":
+                    df[cname] = _pd.Categorical(df[cname], categories=cats)
+        return df
+
     def to_booster(self) -> Booster:
         """Return the single compiled pruned native ``Booster``.
 
         Flat pure-tree ensembles (including mixed ``linear_tree`` + piecewise-constant merges
         without clipping) export as a flat ``GBDT`` ``Booster`` supporting CPU and CUDA inference
-        plus ``.falb`` / text persistence. Clipped linear-tree hybrids and pure-tree L2 residual
-        stacked ensembles export as a native C++ ``CompositeBoosting`` ``Booster`` supporting
-        CPU inference, ``FLCC``/``.falb`` and text persistence, and ``compress("auto")``.
+        plus ``.falb`` / text persistence. Clipped linear-tree hybrids, pure-tree L2 residual
+        stacked ensembles, and raw-space ``log1p`` / RFF / TabM neural hybrids export as a native
+        C++ ``CompositeBoosting`` ``Booster`` supporting CPU inference, ``FLCC``/``.falb`` and text
+        persistence, and ``compress("auto")``.
         """
         if self.selection_ is None:
             raise FalcataError("DiverseEnsemble has not been fitted yet.")
-        if getattr(self, "log_target_boosters_", None):
-            raise FalcataError(
-                "DiverseEnsemble selected log1p-target Boosters (log_target_boosters_) which apply an "
-                "expm1/Duan-smearing output transform and cannot be merged into one flat additive Booster; "
-                "use DiverseEnsemble.predict(X) or set skewed_target=False for single-Booster export."
-            )
-        if getattr(self, "rff_model_", None) is not None and float(getattr(self, "rff_weight_", 0.0)) != 0.0:
-            raise FalcataError(
-                "DiverseEnsemble selected the native RFF kernel candidate (rff_model_) alongside or instead of "
-                "trees and cannot be collapsed into a pure-tree Booster; use DiverseEnsemble.predict(X) or set "
-                "rff_kernel=False for single-Booster export."
-            )
-        if self._get_selected_neural_entries():
-            raise FalcataError(
-                "DiverseEnsemble selected one or more native TabM neural candidates alongside or instead of "
-                "trees and cannot be collapsed into a pure-tree Booster; use DiverseEnsemble.predict(X) or set "
-                "neural_tabular=False for single-Booster export."
-            )
         if self.selection_.prediction_space != "raw":
             raise FalcataError(
                 f"Selection method {self.selection_.method!r} operates in {self.selection_.prediction_space!r} "
@@ -7751,6 +7107,28 @@ class DiverseEnsemble:
                 sig_scale=sig_scale,
                 top_col_indices=self._l2_top_col_indices,
                 objective=l2_obj,
+            )
+        hybrid_bst = getattr(self, "_hybrid_booster_", None)
+        if hybrid_bst is None:
+            hybrid_bst = self._build_hybrid_booster()
+            if hybrid_bst is not None:
+                self._hybrid_booster_ = hybrid_bst
+        if hybrid_bst is not None:
+            return hybrid_bst
+        if getattr(self, "log_target_boosters_", None):
+            raise FalcataError(
+                "DiverseEnsemble selected log1p-target Boosters (log_target_boosters_) that could not be compiled "
+                "into a native CompositeBoosting Booster."
+            )
+        if getattr(self, "rff_model_", None) is not None and float(getattr(self, "rff_weight_", 0.0)) != 0.0:
+            raise FalcataError(
+                "DiverseEnsemble selected the native RFF kernel candidate (rff_model_) without column positions "
+                "needed for native CompositeBoosting export."
+            )
+        if self._get_selected_neural_entries():
+            raise FalcataError(
+                "DiverseEnsemble selected native TabM neural candidates without column positions "
+                "needed for native CompositeBoosting export."
             )
         lin_bst = getattr(self, "linear_booster_", None)
         if lin_bst is not None:
@@ -7821,7 +7199,17 @@ class DiverseEnsemble:
                     l2_top_col_indices=self._l2_top_col_indices,
                     n_surviving=len(self._l2_surviving_indices),
                 )
-        elif lin_bst is not None and not log_bsts and not has_rff and not has_nt and method == "auto":
+        elif (
+            (lin_bst is not None or log_bsts or has_rff or has_nt)
+            and method == "auto"
+            and self.selection_ is not None
+            and self.selection_.prediction_space == "raw"
+            and (
+                (lin_bst is not None and not log_bsts and not has_rff and not has_nt)
+                or getattr(self, "_hybrid_booster_", None) is not None
+                or self._build_hybrid_booster() is not None
+            )
+        ):
             auto_kw = {k: v for k, v in kwargs.items() if k != "X_sample"}
             self.compressed_model_ = _compress(self.to_booster(), method="auto", **auto_kw)
         elif (
@@ -7881,6 +7269,7 @@ class DiverseEnsemble:
 
     def __getstate__(self) -> Dict[str, Any]:
         state = self.__dict__.copy()
+        state["_hybrid_booster_"] = None
         cm = state.get("compressed_model_")
         if cm is not None:
             from .compressor.add import AddModel  # noqa: PLC0415
@@ -8006,7 +7395,12 @@ class DiverseEnsemble:
         state.setdefault("_l2_log_entries", [])
         state.setdefault("_l2_rff_pos", None)
         state.setdefault("_l2_neural_pos", None)
+        state.setdefault("_hybrid_booster_", None)
+        state.setdefault("_train_pandas_categorical_", None)
+        state.setdefault("feature_names_", None)
         self.__dict__.update(state)
+        if self._hybrid_booster_ is None and self.selection_ is not None:
+            self._hybrid_booster_ = self._build_hybrid_booster()
         if self.compressed_model_ is None and self.selection_ is not None:
             spec = getattr(self, "_compression_spec", None)
             if spec is not None:
@@ -8038,9 +7432,15 @@ class DiverseEnsemble:
             raise FalcataError("DiverseEnsemble has not been fitted yet.")
         X = self._apply_parse_datetimes(X)
         if self.compressed_model_ is not None:
+            has_comp_hybrid = bool(
+                getattr(self, "linear_booster_", None) is not None
+                or getattr(self, "log_target_boosters_", ())
+                or (getattr(self, "rff_model_", None) is not None and float(getattr(self, "rff_weight_", 0.0)) != 0.0)
+                or self._get_selected_neural_entries()
+            )
             if getattr(self, "l2_applied_", False):
                 _validate_l2_predict_kwargs(kwargs)
-            elif getattr(self, "linear_booster_", None) is not None:
+            elif has_comp_hybrid:
                 _validate_hybrid_predict_kwargs(kwargs, context="hybrid linear_tree/log1p/RFF/Neural models")
             if kwargs.get("validate_features") and PANDAS_INSTALLED and isinstance(X, pd_DataFrame):
                 expected_names = getattr(self, "feature_names_", None)
@@ -8051,13 +7451,17 @@ class DiverseEnsemble:
                             "The feature names in data do not match training feature names: "
                             f"expected {list(expected_names)!r}, got {got_names!r}."
                         )
-            if _is_scipy_spmatrix(X):
-                from .compressor.auto import AutoCompressedModel  # noqa: PLC0415
+            from .compressor.auto import AutoCompressedModel  # noqa: PLC0415
 
-                if isinstance(self.compressed_model_, AutoCompressedModel):
+            if isinstance(self.compressed_model_, AutoCompressedModel):
+                if _is_scipy_spmatrix(X):
                     return np.asarray(
                         self.to_booster().predict(X, raw_score=raw_score, **kwargs),
                         dtype=np.float64,
+                    )
+                if has_comp_hybrid:
+                    X = self._prepare_df_for_compressed_hybrid(
+                        X, validate_features=bool(kwargs.get("validate_features", False))
                     )
             return np.asarray(self.compressed_model_.predict(X, raw_score=raw_score, **kwargs), dtype=np.float64)
         res = self.selection_
@@ -8179,6 +7583,19 @@ class DiverseEnsemble:
                     )
                 )
                 _validate_hybrid_predict_kwargs(kwargs, context=ctx)
+                hybrid_bst = getattr(self, "_hybrid_booster_", None)
+                if hybrid_bst is not None and self._can_use_native_hybrid_predict(X, kwargs):
+                    if kwargs.get("validate_features") and PANDAS_INSTALLED and isinstance(X, pd_DataFrame):
+                        expected_names = getattr(self, "feature_names_", None)
+                        if expected_names is not None:
+                            got_names = [str(c) for c in X.columns]
+                            if got_names != list(expected_names):
+                                raise FalcataError(
+                                    "The feature names in data do not match training feature names: "
+                                    f"expected {list(expected_names)!r}, got {got_names!r}."
+                                )
+                    h_kw = {k: v for k, v in kwargs.items() if k != "validate_features"}
+                    return np.asarray(hybrid_bst.predict(X, raw_score=raw_score, **h_kw), dtype=np.float64)
                 margin_acc: Optional[np.ndarray] = None
                 if unified is not None:
                     margin_acc = np.asarray(unified.predict(X, raw_score=True, **kwargs), dtype=np.float64)
@@ -8380,7 +7797,9 @@ class DiverseEnsemble:
                 return np.full(len(X), 0.5, dtype=np.float64)
             probs = np.full(len(X), float(np.clip(res.intercept, 1e-15, 1.0 - 1e-15)), dtype=np.float64)
         elif res.prediction_space == "rank":
-            return _rank_normalize_cols(np.column_stack(cols)) @ np.asarray(ws, dtype=np.float64)
+            return _rank_normalize_cols(
+                np.column_stack(cols), num_threads=int(kwargs.get("num_threads") or 0)
+            ) @ np.asarray(ws, dtype=np.float64)
         else:
             probs = np.clip(
                 np.column_stack(cols) @ np.asarray(ws, dtype=np.float64) + res.intercept, 1e-15, 1.0 - 1e-15

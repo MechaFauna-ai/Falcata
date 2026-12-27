@@ -68,6 +68,15 @@ class GradientDiscretizer {
   }
 
   template <bool IS_GLOBAL>
+  void SetHistBitsInLeaf(const int leaf_index, const int8_t num_bits) {
+    if (IS_GLOBAL) {
+      global_leaf_num_bits_in_histogram_bin_[leaf_index] = num_bits;
+    } else {
+      leaf_num_bits_in_histogram_bin_[leaf_index] = num_bits;
+    }
+  }
+
+  template <bool IS_GLOBAL>
   int8_t GetHistBitsInNode(const int node_index) {
     if (IS_GLOBAL) {
       return global_node_num_bits_in_histogram_bin_[node_index];

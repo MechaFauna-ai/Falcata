@@ -501,12 +501,26 @@ std::string DiverseEnsembleFamiliesAdaptiveJSON(const std::string& task,
                                                 int default_early_stopping_rounds,
                                                 double na_rate = 0.0,
                                                 bool enable_regression_convergence = true,
-                                                const std::string& selector = "");
+                                                const std::string& selector = "",
+                                                const std::string& device_type = "");
 
 /*!
  * \brief Compute the adaptive histogram bin count (``max_bin``) for a diverse ensemble table.
  */
 int ComputeEnsembleAutoMaxBin(int64_t n_rows, int n_features, bool is_cuda = false);
+
+/*!
+ * \brief Device-aware adaptive histogram bin count (``max_bin``) for a diverse ensemble table.
+ *
+ * Keeps ``max_bin = 255`` on ``"metal"`` so numerical features stay on 8-bit Metal GPU histogram kernels.
+ */
+int ComputeEnsembleAutoMaxBinForDevice(int64_t n_rows, int n_features, const std::string& device_type);
+
+/*!
+ * \brief Resolve the effective training device for a single member/family spec given an already-resolved
+ *        ensemble device type (e.g., routing Metal-unsupported ``linear_tree`` or ``sparse_oblique`` specs to ``"cpu"``).
+ */
+std::string ResolveSpecDeviceType(const std::string& effective_device, const std::string& spec_params);
 
 /*!
  * \brief Resolve ``nfold="auto"`` for a diverse ensemble given preset, row count, and rarest class count.
@@ -561,7 +575,8 @@ std::string SparsePrunedFamiliesJSON(const std::string& task,
                                      int nfold,
                                      int64_t min_class_count,
                                      int default_num_boost_round,
-                                     int default_early_stopping_rounds);
+                                     int default_early_stopping_rounds,
+                                     const std::string& device_type = "");
 
 /*!
  * \brief Native C++ JSON catalog of interaction-masked (raw+CTR+groupby) GBDT families.
@@ -572,7 +587,8 @@ std::string NoInteractionFamiliesJSON(const std::string& task,
                                       int nfold,
                                       int64_t min_class_count,
                                       int default_num_boost_round,
-                                      int default_early_stopping_rounds);
+                                      int default_early_stopping_rounds,
+                                      const std::string& device_type = "");
 
 /*!
  * \brief Native C++ JSON catalog of in-tree GPU/CPU supervised MHLD sparse oblique GBDT families.

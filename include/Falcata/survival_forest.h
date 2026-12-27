@@ -33,6 +33,13 @@ struct CUDADeviceSurvivalForestDeleter {
 };
 #endif  // USE_CUDA
 
+#ifdef USE_METAL
+struct MetalDeviceSurvivalForest;
+struct MetalDeviceSurvivalForestDeleter {
+  void operator()(MetalDeviceSurvivalForest* ptr) const noexcept;
+};
+#endif  // USE_METAL
+
 struct SurvivalForestConfig {
   int32_t num_trees = 100;
   int32_t max_depth = 10;
@@ -112,6 +119,9 @@ struct SurvivalForestModel {
 #ifdef USE_CUDA
   mutable std::unique_ptr<CUDADeviceSurvivalForest, CUDADeviceSurvivalForestDeleter> device_forest;
 #endif  // USE_CUDA
+#ifdef USE_METAL
+  mutable std::unique_ptr<MetalDeviceSurvivalForest, MetalDeviceSurvivalForestDeleter> metal_forest;
+#endif  // USE_METAL
 };
 
 // Preprocessed binned dataset sorted in descending survival time order (largest time first).
@@ -283,6 +293,27 @@ void PredictSurvivalForestCurveCUDA(const SurvivalForestModel& model,
                                     bool survival_mode,
                                     double* out_curve);
 #endif  // USE_CUDA
+
+#ifdef USE_METAL
+void FitSurvivalForestMetal(const SurvivalBinnedData& binned,
+                            const SurvivalForestConfig& cfg,
+                            int32_t num_threads,
+                            SurvivalForestModel* model,
+                            std::vector<int32_t>* out_tree_attempts);
+
+void PredictSurvivalForestRiskMetal(const SurvivalForestModel& model,
+                                    const float* data_row_major,
+                                    int64_t nrow,
+                                    int32_t ncol,
+                                    double* out_risk);
+
+void PredictSurvivalForestCurveMetal(const SurvivalForestModel& model,
+                                     const float* data_row_major,
+                                     int64_t nrow,
+                                     int32_t ncol,
+                                     bool survival_mode,
+                                     double* out_curve);
+#endif  // USE_METAL
 
 }  // namespace Falcata
 

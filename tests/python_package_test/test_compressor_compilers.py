@@ -1,6 +1,10 @@
 # coding: utf-8
 """Tests for Model Compilers (Treelite-C, LLVM IR / lleaves, Hummingbird Tensor/GEMM, GPU FIL)."""
 
+import copy
+import gc
+import pickle
+
 import numpy as np
 import pytest
 from sklearn.datasets import load_breast_cancer, make_classification, make_regression
@@ -159,3 +163,65 @@ def test_compilers_train_diverse_ensemble_and_sklearn() -> None:
         compression="compiler-c",
     ).fit(X_tr, y_tr.astype(int))
     np.testing.assert_allclose(clf.predict_proba(X_te)[:, 1], clf.booster_.predict(X_te), rtol=1e-6, atol=1e-6)
+
+
+def test_compilers_copy_pickle_nan_and_relative_tmpdir(tmp_path, monkeypatch) -> None:
+    rng = np.random.default_rng(77)
+    X = rng.standard_normal((120, 6)).astype(np.float32)
+    y = ((X[:, 0] + 0.5 * X[:, 1]) > 0).astype(np.float32)
+    bst = flc.train(
+        {"objective": "binary", "max_depth": 4, "num_leaves": 15, "verbosity": -1, "seed": 77},
+        flc.Dataset(X, label=y),
+        num_boost_round=12,
+    )
+    ref_prob = bst.predict(X, device="cpu", num_threads=1)
+
+    # Tensor model supports shallow copy, deepcopy, and pickle round-trip, plus max_leaves_per_block <= 0 default.
+    tm = bst.compress("compiler-tensor", max_leaves_per_block=0, batch_size=32)
+    assert tm.stats.extra["num_blocks"] == 1
+    tm_shallow = copy.copy(tm)
+    tm_deep = copy.deepcopy(tm)
+    tm_unpickled = pickle.loads(pickle.dumps(tm))
+    np.testing.assert_allclose(tm_shallow.predict(X), ref_prob, rtol=1e-6, atol=1e-6)
+    np.testing.assert_allclose(tm_deep.predict(X), ref_prob, rtol=1e-6, atol=1e-6)
+    np.testing.assert_allclose(tm_unpickled.predict(X), ref_prob, rtol=1e-6, atol=1e-6)
+    del tm_shallow
+    gc.collect()
+    np.testing.assert_allclose(tm.predict(X), ref_prob, rtol=1e-6, atol=1e-6)
+
+    # Native C model: shallow copy shares refcounted handle safely; pickle/deepcopy raise TypeError cleanly;
+    # relative TMPDIR + chdir still cleans up temporary directory on destruction.
+    rel_tmp = tmp_path / "rel_tmp"
+    other_dir = tmp_path / "other_cwd"
+    rel_tmp.mkdir()
+    other_dir.mkdir()
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("TMPDIR", "rel_tmp")
+    cm = bst.compress("compiler-c", opt_level=1)
+    cm_copy = copy.copy(cm)
+    np.testing.assert_allclose(cm_copy.predict(X), ref_prob, rtol=1e-6, atol=1e-6)
+    with pytest.raises(TypeError, match="cannot be pickled"):
+        pickle.dumps(cm)
+    with pytest.raises(TypeError, match="cannot be deep-copied"):
+        copy.deepcopy(cm)
+    monkeypatch.chdir(other_dir)
+    del cm_copy
+    gc.collect()
+    np.testing.assert_allclose(cm.predict(X), ref_prob, rtol=1e-6, atol=1e-6)
+    del cm
+    gc.collect()
+    assert list(rel_tmp.iterdir()) == []
+
+    # NaN leaf value propagates through binary sigmoid in CompiledTensorModel.
+    bst_nan = flc.train(
+        {"objective": "binary", "max_depth": 3, "num_leaves": 7, "verbosity": -1, "seed": 77},
+        flc.Dataset(X, label=y),
+        num_boost_round=5,
+    )
+    bst_nan.set_leaf_output(0, 0, float("nan"))
+    tm_nan = bst_nan.compress("compiler-tensor")
+    raw_nan = tm_nan.predict(X, raw_score=True)
+    prob_nan = tm_nan.predict(X, raw_score=False)
+    nan_mask = np.isnan(raw_nan)
+    assert np.any(nan_mask)
+    assert np.all(np.isnan(prob_nan[nan_mask]))

@@ -17,6 +17,8 @@
 
 #ifdef USE_CUDA
 
+#include <Falcata/era_split_math.h>
+
 #include <condition_variable>
 #include <cstdint>
 #include <mutex>
@@ -36,7 +38,9 @@ class FeatureParallelMergeState {
       : num_ranks_(num_ranks),
         rank_bufs_(num_ranks, nullptr),
         rank_cat_inner_(num_ranks, nullptr),
-        rank_cat_real_(num_ranks, nullptr) {}
+        rank_cat_real_(num_ranks, nullptr),
+        oblivious_cands_(static_cast<size_t>(num_ranks)),
+        era_cands_(static_cast<size_t>(num_ranks)) {}
 
   int num_ranks() const { return num_ranks_; }
 
@@ -133,11 +137,87 @@ class FeatureParallelMergeState {
     return a.threshold < b.threshold;
   }
 
+  /*! \brief broadcast a forced split computed by the rank owning the feature
+   *  to all sibling ranks. Exactly one rank (or none, if the feature was not
+   *  available on any rank) sets is_owner=true. */
+  void BroadcastForcedSplit(const int rank, const int leaf_index, const bool is_owner, CUDASplitInfo* info) {
+    if (rank == 0) {
+      forced_split_valid_ = false;
+    }
+    Arrive(/*phase=*/3, leaf_index, 0);
+    if (is_owner) {
+      forced_split_info_ = *info;
+      forced_split_valid_ = true;
+    }
+    Arrive(/*phase=*/4, leaf_index, 0);
+    if (!is_owner) {
+      if (forced_split_valid_) {
+        *info = forced_split_info_;
+      } else {
+        info->is_valid = false;
+        info->gain = kMinScore;
+      }
+    }
+    Arrive(/*phase=*/5, leaf_index, 0);
+  }
+
+  struct ObliviousCandidate {
+    double gain = kMinScore;
+    int inner_feature = -1;
+    int real_feature = -1;
+    uint32_t threshold = 0;
+    bool is_cat = false;
+    bool use_cat_l2 = false;
+    bool default_left = true;
+    std::vector<uint32_t> cat_bins;
+  };
+
+  void MergeObliviousSplit(const int rank, const int depth, ObliviousCandidate* cand) {
+    CHECK_GE(rank, 0);
+    CHECK_LT(rank, num_ranks_);
+    if (oblivious_cands_.size() != static_cast<size_t>(num_ranks_)) {
+      // Safe before barrier: initialized in constructor below.
+    }
+    oblivious_cands_[static_cast<size_t>(rank)] = *cand;
+    Arrive(/*phase=*/6, depth, 0);
+    const ObliviousCandidate* best = &oblivious_cands_[0];
+    for (int r = 1; r < num_ranks_; ++r) {
+      const ObliviousCandidate& c = oblivious_cands_[static_cast<size_t>(r)];
+      if (c.inner_feature < 0) continue;
+      if (best->inner_feature < 0 ||
+          c.gain > best->gain ||
+          (c.gain == best->gain && c.real_feature < best->real_feature)) {
+        best = &c;
+      }
+    }
+    *cand = *best;
+    Arrive(/*phase=*/7, depth, 0);
+  }
+
+  void MergeEraSplit(const int rank, const int leaf_idx, EraSplitCandidate* cand) {
+    CHECK_GE(rank, 0);
+    CHECK_LT(rank, num_ranks_);
+    era_cands_[static_cast<size_t>(rank)] = *cand;
+    Arrive(/*phase=*/8, leaf_idx, 0);
+    EraSplitCandidate best;
+    for (int r = 0; r < num_ranks_; ++r) {
+      if (EraSplitIsBetter(era_cands_[static_cast<size_t>(r)], best)) {
+        best = era_cands_[static_cast<size_t>(r)];
+      }
+    }
+    *cand = best;
+    Arrive(/*phase=*/9, leaf_idx, 0);
+  }
+
  private:
   const int num_ranks_;
   std::vector<const std::vector<CUDASplitInfo>*> rank_bufs_;
   std::vector<const std::vector<std::vector<uint32_t>>*> rank_cat_inner_;
   std::vector<const std::vector<std::vector<int>>*> rank_cat_real_;
+  std::vector<ObliviousCandidate> oblivious_cands_;
+  std::vector<EraSplitCandidate> era_cands_;
+  CUDASplitInfo forced_split_info_;
+  bool forced_split_valid_ = false;
   std::mutex mutex_;
   std::condition_variable cv_;
   int arrived_ = 0;

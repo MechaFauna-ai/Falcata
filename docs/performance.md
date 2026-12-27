@@ -1708,9 +1708,10 @@ f64 noise to an entropy coder.
 arrays instead of text, zlib-6 per section, a byte-plane shuffle before
 compression so the coder sees the near-constant high-order bytes first
 (worth ~4 MB alone), and thresholds stored as per-feature dictionaries of
-the distinct doubles. zlib over zstd deliberately: it links dynamically
-everywhere including rentals, and zstd's ~5–10% edge isn't worth a build
-dependency.
+the distinct doubles. zlib over zstd deliberately: standard RFC-1950/1951
+streams stay interoperable everywhere (now backed by Falcata's self-contained
+codec with zero external dependency), and zstd's ~5–10% edge isn't worth a
+build dependency.
 
 **Measured (real production artifact, 45k trees × 3555 features; August 2026,
 pre-launch FALB v1):**

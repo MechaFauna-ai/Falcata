@@ -5,6 +5,9 @@
 #ifdef USE_CUDA
 
 #include "cuda_multi_quantile_objective.hpp"
+#ifdef USE_NCCL
+#include "cuda_nccl_quantile_renew.hpp"
+#endif  // USE_NCCL
 
 #include <Falcata/cuda/cuda_algorithms.hpp>
 #include <Falcata/cuda/cuda_utils.hu>
@@ -202,6 +205,16 @@ void CUDAMultiQuantileLoss::LaunchRenewQuantileChannel(
   }
   CHECK(class_id >= 0 && class_id < static_cast<int>(alphas_.size()));
   const double alpha = alphas_[static_cast<size_t>(class_id)];
+#ifdef USE_NCCL
+  if (nccl_communicator_ != nullptr) {
+    NCCLRenewTreeOutputQuantileCUDA(
+        nccl_communicator_, score_k, cuda_labels_, cuda_weights_,
+        /*skip_nonpositive_weights=*/true, /*zero_if_empty=*/true,
+        data_indices_in_leaf, num_data_in_leaf, data_start_in_leaf,
+        num_leaves, alpha, leaf_out, leaf_stride, leaf_offset, leaf_scalar_out);
+    return;
+  }
+#endif  // USE_NCCL
   if (cuda_weights_ == nullptr) {
     RenewTreeOutputCUDAKernel_MultiQuantile<false><<<num_leaves, kMQRenewThreadsUnweighted>>>(
         score_k, cuda_labels_, nullptr,
