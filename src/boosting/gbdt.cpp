@@ -885,6 +885,7 @@ GBDT::ScopedFeatureViewGuard::ScopedFeatureViewGuard(GBDT* gbdt, int iter) : own
   view_idx = static_cast<size_t>(std::max(0, iter)) % n_views;
   const Dataset* target_ds = owner->feature_view_datasets_[view_idx];
   if (target_ds == nullptr || target_ds == owner->train_data_) {
+    sync_cegb_on_exit = !owner->feature_view_learners_.empty();
     return;
   }
   if (target_ds->num_data() != owner->num_data_ ||
@@ -907,7 +908,13 @@ GBDT::ScopedFeatureViewGuard::ScopedFeatureViewGuard(GBDT* gbdt, int iter) : own
 }
 
 GBDT::ScopedFeatureViewGuard::~ScopedFeatureViewGuard() {
-  if (!active || owner == nullptr) {
+  if (owner == nullptr) {
+    return;
+  }
+  if (!active) {
+    if (sync_cegb_on_exit) {
+      owner->SyncCEGBUsedFeaturesFromModels(false);
+    }
     return;
   }
   if (swapped_learner && view_idx < owner->feature_view_learners_.size()) {

@@ -1383,6 +1383,7 @@ class GBDT : public GBDTBase {
     size_t view_idx = 0;
     bool active = false;
     bool swapped_learner = false;
+    bool sync_cegb_on_exit = false;
     const Dataset* orig_train_data = nullptr;
 
     ScopedFeatureViewGuard(GBDT* gbdt, int iter);

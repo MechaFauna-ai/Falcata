@@ -80,7 +80,7 @@ bool Boosting::LoadFileToBoosting(Boosting* boosting, const char* filename) {
 Boosting* Boosting::CreateBoosting(const std::string& type, const char* filename,
   const std::string& device_type, const int num_gpu) {
   if (filename == nullptr || filename[0] == '\0') {
-    if (type == std::string("gbdt")) {
+    if (type == std::string("gbdt") || type == std::string("goss")) {
       #ifdef USE_CUDA
       if (device_type == std::string("cuda") && num_gpu > 1) {
       #ifdef USE_NCCL
@@ -140,15 +140,6 @@ Boosting* Boosting::CreateBoosting(const std::string& type, const char* filename
       }
       #endif  // USE_CUDA
       return new RF();
-    } else if (type == std::string("goss")) {
-      // Backstop for direct C++ callers that skip Config::Set() (canonical gbdt + data_sample_strategy=goss
-      // is also validated in GBDT::Init() and GBDT::ResetConfig()).
-      if (device_type == std::string("cuda") && num_gpu > 1) {
-        Log::Fatal("Multi-GPU training (num_gpu=%d > 1) is not supported with data_sample_strategy=goss; "
-                   "set num_gpu=1.",
-                   num_gpu);
-      }
-      return new GBDT();
     } else {
       return nullptr;
     }
