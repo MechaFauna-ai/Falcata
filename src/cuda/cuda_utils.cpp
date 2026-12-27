@@ -10,6 +10,7 @@
 #include <Falcata/falcata_plan.h>
 
 #if defined(__linux__)
+#include <sys/mman.h>
 #include <unistd.h>
 #endif
 
@@ -132,6 +133,13 @@ cudaError_t AllocatePinnedHost(void** host_ptr, size_t size_in_bytes, unsigned i
     const size_t bytes = (size_in_bytes + page - 1) / page * page;
     void* block = nullptr;
     if (posix_memalign(&block, alignment, bytes) == 0) {
+#ifdef MADV_HUGEPAGE
+      if (size_in_bytes >= kLargeAlignment) {
+        // Best-effort: request THP before cudaHostRegister faults and pins any untouched pages
+        // on systems using the madvise policy. Ineffective where THP is disabled or huge pages exceed the block.
+        (void)madvise(block, bytes, MADV_HUGEPAGE);
+      }
+#endif
       if (cudaHostRegister(block, bytes, cudaHostRegisterMapped | cudaHostRegisterPortable) == cudaSuccess) {
         try {
           RegisteredBlocks& registered = RegisteredBlocks::Get();
