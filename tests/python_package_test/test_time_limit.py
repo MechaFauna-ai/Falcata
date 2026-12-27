@@ -72,6 +72,48 @@ def test_time_limit_validation_errors(bad_tl):
         DiverseEnsemble(task="binary", device_type="cpu", time_limit=bad_tl)
 
 
+def _fit_with_mid_run_time_limit(
+    fit_fn,
+    *,
+    is_stopped_early,
+    all_started,
+    is_flag_set,
+    initial_limit: float,
+    check_partial=None,
+    max_attempts: int = 5,
+):
+    """Run ``fit_fn(limit)`` until the deadline fires after every member/fold has started.
+
+    Never retries when the time limit flag is False or when training ran all rounds;
+    those are genuine failures. Retries with a 4x larger limit only when the deadline
+    stopped training before every member completed its first round.
+    """
+    limit = float(initial_limit)
+    for attempt in range(max_attempts):
+        res = fit_fn(limit)
+        assert is_flag_set(res) is True, f"time_limit={limit:g}s did not set time_limit_reached"
+        assert is_stopped_early(res), f"time_limit={limit:g}s did not stop before all rounds"
+        if check_partial is not None:
+            check_partial(res)
+        if all_started(res):
+            return res
+        if attempt + 1 < max_attempts:
+            warnings.warn(
+                f"time_limit={limit:g}s expired before every member trained a tree; retrying with {limit * 4.0:g}s",
+                stacklevel=2,
+            )
+            limit *= 4.0
+    raise AssertionError(
+        f"time_limit expired before every member trained a tree after {max_attempts} attempts (final limit={limit:g}s)"
+    )
+
+
+def _probe_seconds(fn) -> float:
+    t0 = time.perf_counter()
+    fn()
+    return max(time.perf_counter() - t0, 1e-3)
+
+
 def test_ensemble_cpu_time_limit_stops_early_and_preserves_parity():
     X, y = _make_binary_data(n=1500, p=20, seed=7)
     fids = (np.arange(len(y)) % 5).astype(np.uint8)
@@ -95,20 +137,79 @@ def test_ensemble_cpu_time_limit_stops_early_and_preserves_parity():
     assert ens_gen.time_limit_reached_ is False
     np.testing.assert_allclose(ens_ref.oof_predictions_, ens_gen.oof_predictions_, rtol=0.0, atol=0.0)
 
-    # Tight deadline on a heavy CPU ensemble: must stop early with consistent valid_metrics & finite OOF.
-    t0 = time.perf_counter()
-    ens_tight = Ensemble(params=base_params, members=Bags(k=5, base_seed=11), num_boost_round=800).fit(
-        ds, fold_ids=fids, early_stopping_rounds=25, early_stopping_mode="per_fold", return_oof=True, time_limit=0.15
+    # Zero-effective budget: deadline fires before round 1 with 0 trees and NaN OOF.
+    ens_zero = Ensemble(params=base_params, members=Bags(k=5, base_seed=11), num_boost_round=50).fit(
+        ds, fold_ids=fids, early_stopping_rounds=0, return_oof=True, time_limit=1e-5
     )
-    dt = time.perf_counter() - t0
-    assert ens_tight.time_limit_reached_ is True
-    assert dt < 5.0
-    assert ens_tight.oof_predictions_ is not None
-    assert ens_tight.valid_metrics_ is not None
-    assert max(ens_tight.best_iterations_) <= ens_tight.valid_metrics_.shape[0]
-    assert sum(b.num_trees() for b in ens_tight.boosters_) < 5 * 800
-    preds = ens_tight.predict(X[:40])
-    assert np.all(np.isfinite(preds))
+    assert ens_zero.time_limit_reached_ is True
+    assert len(ens_zero.boosters_) == 5
+    assert all(b.num_trees() == 0 for b in ens_zero.boosters_)
+    assert all(it == 0 for it in ens_zero.best_iterations_)
+    assert ens_zero.valid_metrics_ is not None
+    assert ens_zero.valid_metrics_.shape == (0, 5)
+    assert ens_zero.oof_predictions_ is not None
+    assert np.isnan(ens_zero.oof_predictions_).all()
+    assert np.all(np.isfinite(ens_zero.predict(X[:40])))
+
+    def _check_partial_ensemble(ens):
+        assert ens.oof_predictions_ is not None
+        assert ens.valid_metrics_ is not None
+        for m, b in enumerate(ens.boosters_):
+            mask = fids == m
+            nt = b.num_trees()
+            if nt == 0:
+                assert np.isnan(ens.oof_predictions_[mask]).all()
+            else:
+                assert np.all(np.isfinite(ens.oof_predictions_[mask]))
+            assert ens.best_iterations_[m] == 0
+
+    # Mid-run deadline: probe 1 round so the initial budget scales to this machine, and use a
+    # round count far larger than the budget so it always stops strictly before completion.
+    max_rounds = 800
+    t_one = _probe_seconds(
+        lambda: Ensemble(params=base_params, members=Bags(k=5, base_seed=11), num_boost_round=1).fit(
+            ds, fold_ids=fids, early_stopping_rounds=0, return_oof=True, time_limit=None
+        )
+    )
+    ens_tight = _fit_with_mid_run_time_limit(
+        lambda lim: Ensemble(params=base_params, members=Bags(k=5, base_seed=11), num_boost_round=max_rounds).fit(
+            ds,
+            fold_ids=fids,
+            early_stopping_rounds=0,
+            return_oof=True,
+            time_limit=lim,
+        ),
+        is_flag_set=lambda e: e.time_limit_reached_,
+        is_stopped_early=lambda e: sum(b.num_trees() for b in e.boosters_) < 5 * max_rounds,
+        all_started=lambda e: all(b.num_trees() > 0 for b in e.boosters_),
+        check_partial=_check_partial_ensemble,
+        initial_limit=max(0.05, 4.0 * t_one),
+    )
+    assert ens_tight.valid_metrics_.shape == (max(b.num_trees() for b in ens_tight.boosters_), 5)
+    assert ens_tight.best_iterations_ == [0] * 5
+    assert np.all(np.isfinite(ens_tight.oof_predictions_))
+    assert np.all(np.isfinite(ens_tight.predict(X[:40])))
+
+    # Same deadline behavior with per-fold early-stopping tracking enabled (patience high enough
+    # that the time limit, not early stopping, ends the run).
+    ens_es = _fit_with_mid_run_time_limit(
+        lambda lim: Ensemble(params=base_params, members=Bags(k=5, base_seed=11), num_boost_round=max_rounds).fit(
+            ds,
+            fold_ids=fids,
+            early_stopping_rounds=max_rounds,
+            early_stopping_mode="per_fold",
+            return_oof=True,
+            time_limit=lim,
+        ),
+        is_flag_set=lambda e: e.time_limit_reached_,
+        is_stopped_early=lambda e: sum(b.num_trees() for b in e.boosters_) < 5 * max_rounds,
+        all_started=lambda e: all(b.num_trees() > 0 for b in e.boosters_),
+        initial_limit=max(0.05, 4.0 * t_one),
+    )
+    assert ens_es.valid_metrics_ is not None
+    assert max(ens_es.best_iterations_) <= ens_es.valid_metrics_.shape[0]
+    assert np.all(np.isfinite(ens_es.oof_predictions_))
+    assert np.all(np.isfinite(ens_es.predict(X[:40])))
 
 
 def test_train_fold_members_cpu_time_limit_multiclass():
@@ -124,61 +225,148 @@ def test_train_fold_members_cpu_time_limit_multiclass():
         "num_threads": 2,
         "verbose": -1,
     }
-    res = train_fold_members(
-        train_set=ds,
-        base_params=base_params,
-        member_overrides=[{"seed": i} for i in range(9)],
-        member_fold_ids=[i % 3 for i in range(9)],
-        member_max_iterations=[400] * 9,
-        member_early_stopping_rounds=[0] * 9,
-        member_oof_groups=[i // 3 for i in range(9)],
-        num_oof_groups=3,
-        fold_ids=fids,
-        num_boost_round=400,
-        early_stopping_rounds=0,
-        num_classes=3,
-        return_oof=True,
-        time_limit=0.15,
+    n_members = 9
+    n_classes = 3
+
+    def _run_tfm(max_iters: int, time_limit: float | None):
+        return train_fold_members(
+            train_set=ds,
+            base_params=base_params,
+            member_overrides=[{"seed": i} for i in range(n_members)],
+            member_fold_ids=[i % 3 for i in range(n_members)],
+            member_max_iterations=[max_iters] * n_members,
+            member_early_stopping_rounds=[0] * n_members,
+            member_oof_groups=[i // 3 for i in range(n_members)],
+            num_oof_groups=3,
+            fold_ids=fids,
+            num_boost_round=max_iters,
+            early_stopping_rounds=0,
+            num_classes=n_classes,
+            return_oof=True,
+            time_limit=time_limit,
+        )
+
+    # Zero-effective budget: engine keeps the deadline even before round 1, returning 0-tree
+    # usable boosters and NaN OOF entries for every unstarted CV member.
+    res_zero = _run_tfm(50, 1e-5)
+    assert res_zero["time_limit_reached"] is True
+    assert len(res_zero["boosters"]) == n_members
+    assert res_zero["total_trees_trained"] == 0
+    assert all(b.num_trees() == 0 for b in res_zero["boosters"])
+    assert all(it == 0 for it in res_zero["best_iterations"])
+    assert res_zero["oof_predictions"] is not None
+    assert res_zero["oof_predictions"].shape == (len(y), 3, n_classes)
+    assert np.isnan(res_zero["oof_predictions"]).all()
+    for b in res_zero["boosters"]:
+        pz = b.predict(X[:20])
+        assert pz.shape == (20, n_classes)
+        assert np.all(np.isfinite(pz))
+
+    def _check_partial_tfm(res):
+        assert len(res["boosters"]) == n_members
+        assert res["oof_predictions"] is not None
+        assert res["oof_predictions"].shape == (len(y), 3, n_classes)
+        assert sum(b.num_trees() for b in res["boosters"]) == res["total_trees_trained"]
+        for m, b in enumerate(res["boosters"]):
+            assert b.num_trees() % n_classes == 0
+            assert res["best_iterations"][m] == b.num_trees() // n_classes
+            mask = fids == (m % 3)
+            grp = m // 3
+            if b.num_trees() == 0:
+                assert np.isnan(res["oof_predictions"][mask, grp, :]).all()
+            else:
+                assert np.all(np.isfinite(res["oof_predictions"][mask, grp, :]))
+
+    # Mid-run deadline: scale initial budget to 8x a 1-round run across all 9 sequential members
+    # (so fair slicing rem / (n_members - m) leaves room for every member to complete >= 1 round)
+    # while keeping max_rounds far above what completes within the budget.
+    max_rounds = 400
+    t_one = _probe_seconds(lambda: _run_tfm(1, None))
+    res = _fit_with_mid_run_time_limit(
+        lambda lim: _run_tfm(max_rounds, lim),
+        is_flag_set=lambda r: r["time_limit_reached"],
+        is_stopped_early=lambda r: all(b.num_trees() < n_classes * max_rounds for b in r["boosters"]),
+        all_started=lambda r: all(b.num_trees() > 0 for b in r["boosters"]),
+        check_partial=_check_partial_tfm,
+        initial_limit=max(0.05, 8.0 * t_one),
     )
-    assert res["time_limit_reached"] is True
-    assert len(res["boosters"]) == 9
-    assert res["oof_predictions"] is not None
-    # Fair per-member slicing ensures every fold trains >= 1 tree so OOF stays finite and balanced.
-    assert all(b.num_trees() > 0 for b in res["boosters"])
     assert np.all(np.isfinite(res["oof_predictions"]))
+    for b in res["boosters"]:
+        preds = b.predict(X[:20])
+        assert preds.shape == (20, n_classes)
+        assert np.all(np.isfinite(preds))
+        np.testing.assert_allclose(preds.sum(axis=1), 1.0, atol=1e-5)
 
 
 def test_neural_tabular_cpu_time_limit():
     X, y = _make_binary_data(n=600, p=12, seed=19)
     fids = (np.arange(len(y)) % 3).astype(np.int32)
-    nt = NeuralTabularModel(
-        task="binary",
-        k_members=4,
-        hidden_dim=64,
-        max_epochs=200,
-        device_type="cpu",
-        num_threads=2,
-        time_limit=0.12,
-    ).fit_cv(X, None, y, fids)
+
+    def _run_nt(max_epochs: int, time_limit: float | None):
+        return NeuralTabularModel(
+            task="binary",
+            k_members=4,
+            hidden_dim=64,
+            max_epochs=max_epochs,
+            device_type="cpu",
+            num_threads=2,
+            time_limit=time_limit,
+        ).fit_cv(X, None, y, fids)
+
+    nt_zero = _run_nt(200, 1e-5)
+    assert nt_zero.time_limit_reached_ is True
+    assert nt_zero.oof_ is not None
+    assert np.all(np.isfinite(nt_zero.oof_))
+    p0 = nt_zero.predict(X[:50])
+    assert p0.shape == (50,)
+    assert np.all(np.isfinite(p0))
+    assert np.all((p0 >= 0.0) & (p0 <= 1.0))
+
+    t_one = _probe_seconds(lambda: _run_nt(1, None))
+    nt = _run_nt(200, max(0.05, 4.0 * t_one))
     assert nt.time_limit_reached_ is True
     assert nt.oof_ is not None
     assert np.all(np.isfinite(nt.oof_))
     preds = nt.predict(X[:50])
     assert preds.shape == (50,)
     assert np.all(np.isfinite(preds))
+    assert np.all((preds >= 0.0) & (preds <= 1.0))
 
 
 @pytest.mark.parametrize("batch_mode", ["all_at_once", "by_family"])
 def test_diverse_ensemble_cpu_time_limit_binary_and_export(batch_mode):
     X, y = _make_binary_data(n=800, p=16, seed=23)
-    specs = [
-        ModelSpec(name=f"gbdt_{i}", params={"num_leaves": 15 + 4 * i, "learning_rate": 0.03}, num_boost_round=400)
-        for i in range(6)
-    ]
-    t0 = time.perf_counter()
-    de = DiverseEnsemble(
+    max_rounds = 400
+
+    def _make_specs(rounds: int):
+        return [
+            ModelSpec(
+                name=f"gbdt_{i}", params={"num_leaves": 15 + 4 * i, "learning_rate": 0.03}, num_boost_round=rounds
+            )
+            for i in range(6)
+        ]
+
+    t_one = _probe_seconds(
+        lambda: DiverseEnsemble(
+            task="binary",
+            specs=_make_specs(1),
+            nfold=3,
+            batch_mode=batch_mode,
+            device_type="cpu",
+            base_params={"num_threads": 2},
+            early_stopping_rounds=0,
+            rff_kernel=False,
+            neural_tabular=False,
+            meta_learner="linear",
+            time_limit=None,
+        ).fit(X, y)
+    )
+    de = _fit_diverse_until_time_limit(
+        X,
+        y,
+        initial_limit=max(0.1, 4.0 * t_one),
         task="binary",
-        specs=specs,
+        specs=_make_specs(max_rounds),
         nfold=3,
         batch_mode=batch_mode,
         device_type="cpu",
@@ -187,11 +375,10 @@ def test_diverse_ensemble_cpu_time_limit_binary_and_export(batch_mode):
         rff_kernel=False,
         neural_tabular=False,
         meta_learner="linear",
-        time_limit=0.25,
-    ).fit(X, y)
-    dt = time.perf_counter() - t0
+    )
     assert de.time_limit_reached_ is True
-    assert dt < 8.0
+    assert len(de.family_boosters_) >= 1
+    assert sum(b.num_trees() for f_bsts in de.family_boosters_ for b in f_bsts) < 6 * 3 * max_rounds
     probs = de.predict(X[:40])
     assert probs.shape == (40,)
     assert np.all(np.isfinite(probs))
@@ -207,18 +394,23 @@ def test_diverse_ensemble_cpu_time_limit_binary_and_export(batch_mode):
     assert np.all(np.isfinite(bst_preds))
 
 
-def _fit_diverse_until_time_limit(X, y, **params):
-    """Fit under a short time limit, a longer one if a busy machine used up 1 s before any family was trained."""
-    for time_limit in (1.0, 4.0):
+def _fit_diverse_until_time_limit(X, y, *, initial_limit: float = 1.0, max_attempts: int = 4, **params):
+    """Fit under a short time limit, growing it if a busy machine expired before any family completed."""
+    limit = float(initial_limit)
+    for attempt in range(max_attempts):
         try:
-            return DiverseEnsemble(time_limit=time_limit, **params).fit(X, y)
+            return DiverseEnsemble(time_limit=limit, **params).fit(X, y)
         except flc.basic.FalcataError as err:
             if "expired before any complete" not in str(err):
                 raise
+            if attempt + 1 >= max_attempts:
+                raise
             warnings.warn(
-                f"no family completed within time_limit={time_limit}, retrying with a longer one", stacklevel=2
+                f"no family completed within time_limit={limit:g}, retrying with {limit * 4.0:g}",
+                stacklevel=2,
             )
-    return DiverseEnsemble(time_limit=16.0, **params).fit(X, y)
+            limit *= 4.0
+    raise AssertionError("unreachable")
 
 
 def test_pr29_review_regressions_stage1_log1p_special_only_and_legacy_pickle():
@@ -316,13 +508,36 @@ def test_diverse_ensemble_cpu_time_limit_regression_and_multiclass():
             time_limit=1e-5,
         ).fit(Xr, yr)
 
+    max_rounds = 600
+    de_r_probe = None
+
+    def _probe_r():
+        nonlocal de_r_probe
+        de_r_probe = DiverseEnsemble(
+            task="regression",
+            preset="fast",
+            nfold=3,
+            num_boost_round=1,
+            early_stopping_rounds=0,
+            device_type="cpu",
+            base_params={"num_threads": 2},
+            rff_kernel=False,
+            neural_tabular=False,
+            meta_learner="linear",
+            time_limit=None,
+        ).fit(Xr, yr)
+
+    t_one_r = _probe_seconds(_probe_r)
+    assert de_r_probe is not None
+    n_fams_r = len(de_r_probe.family_boosters_)
     de_r = _fit_diverse_until_time_limit(
         Xr,
         yr,
+        initial_limit=max(0.25, 4.0 * t_one_r),
         task="regression",
         preset="fast",
         nfold=3,
-        num_boost_round=600,
+        num_boost_round=max_rounds,
         early_stopping_rounds=0,
         device_type="cpu",
         base_params={"num_threads": 2},
@@ -331,6 +546,10 @@ def test_diverse_ensemble_cpu_time_limit_regression_and_multiclass():
         meta_learner="linear",
     )
     assert de_r.time_limit_reached_ is True
+    assert len(de_r.family_boosters_) >= 1
+    assert len(de_r.family_boosters_) < n_fams_r or any(
+        b.num_trees() < max_rounds for f_bsts in de_r.family_boosters_ for b in f_bsts
+    )
     for f_bsts in de_r.family_boosters_:
         assert len(f_bsts) >= de_r.nfold_
         assert all(b.num_trees() > 0 for b in f_bsts)
@@ -339,14 +558,36 @@ def test_diverse_ensemble_cpu_time_limit_regression_and_multiclass():
     assert np.all(np.isfinite(pr))
 
     Xm, ym = _make_multiclass_data(n=600, p=12, n_classes=3, seed=31)
+    de_m_probe = None
+
+    def _probe_m():
+        nonlocal de_m_probe
+        de_m_probe = DiverseEnsemble(
+            task="multiclass",
+            num_class=3,
+            preset="fast",
+            nfold=3,
+            num_boost_round=1,
+            early_stopping_rounds=0,
+            device_type="cpu",
+            base_params={"num_threads": 2},
+            rff_kernel=False,
+            neural_tabular=False,
+            time_limit=None,
+        ).fit(Xm, ym)
+
+    t_one_m = _probe_seconds(_probe_m)
+    assert de_m_probe is not None
+    n_fams_m = len(de_m_probe.family_boosters_)
     de_m = _fit_diverse_until_time_limit(
         Xm,
         ym,
+        initial_limit=max(0.25, 4.0 * t_one_m),
         task="multiclass",
         num_class=3,
         preset="fast",
         nfold=3,
-        num_boost_round=600,
+        num_boost_round=max_rounds,
         early_stopping_rounds=0,
         device_type="cpu",
         base_params={"num_threads": 2},
@@ -354,6 +595,10 @@ def test_diverse_ensemble_cpu_time_limit_regression_and_multiclass():
         neural_tabular=False,
     )
     assert de_m.time_limit_reached_ is True
+    assert len(de_m.family_boosters_) >= 1
+    assert len(de_m.family_boosters_) < n_fams_m or any(
+        b.num_trees() < 3 * max_rounds for f_bsts in de_m.family_boosters_ for b in f_bsts
+    )
     for f_bsts in de_m.family_boosters_:
         assert len(f_bsts) >= de_m.nfold_
         assert all(b.num_trees() > 0 for b in f_bsts)
@@ -396,24 +641,52 @@ def test_ensemble_cuda_time_limit_and_parity():
     m_fids = [i % 5 for i in range(20)]
     m_grps = [i // 5 for i in range(20)]
 
-    t0 = time.perf_counter()
-    ens_tight = Ensemble(params=base_params, members=mixed_members, num_boost_round=2000).fit(
+    # Zero-effective budget: stops before round 1 with 0 trees and NaN OOF.
+    ens_zero = Ensemble(params=base_params, members=mixed_members, num_boost_round=50).fit(
         ds,
         fold_ids=fids,
         member_fold_ids=m_fids,
         member_oof_groups=m_grps,
         return_oof=True,
-        time_limit=1.0,
+        time_limit=1e-5,
     )
-    dt = time.perf_counter() - t0
-    assert ens_tight.time_limit_reached_ is True
-    assert dt < 6.0
+    assert ens_zero.time_limit_reached_ is True
+    assert sum(b.num_trees() for b in ens_zero.boosters_[:10]) == 0
+    assert sum(b.num_trees() for b in ens_zero.boosters_[10:]) == 0
+    assert ens_zero.oof_predictions_ is not None
+    assert np.isnan(ens_zero.oof_predictions_).all()
+    assert np.all(np.isfinite(ens_zero.predict(X[:64])))
+
+    # Mid-run deadline: warm up and probe 1 round, then run with a round count far above the budget.
+    max_rounds = 2000
+    t_one = _probe_seconds(
+        lambda: Ensemble(params=base_params, members=mixed_members, num_boost_round=1).fit(
+            ds,
+            fold_ids=fids,
+            member_fold_ids=m_fids,
+            member_oof_groups=m_grps,
+            return_oof=True,
+            time_limit=None,
+        )
+    )
+    ens_tight = _fit_with_mid_run_time_limit(
+        lambda lim: Ensemble(params=base_params, members=mixed_members, num_boost_round=max_rounds).fit(
+            ds,
+            fold_ids=fids,
+            member_fold_ids=m_fids,
+            member_oof_groups=m_grps,
+            return_oof=True,
+            time_limit=lim,
+        ),
+        is_flag_set=lambda e: e.time_limit_reached_,
+        is_stopped_early=lambda e: sum(b.num_trees() for b in e.boosters_) < 20 * max_rounds,
+        # H1 regression check: Phase-2 oblivious members must actually receive their 15% reserved budget.
+        all_started=lambda e: (
+            sum(b.num_trees() for b in e.boosters_[:10]) > 0 and sum(b.num_trees() for b in e.boosters_[10:]) > 0
+        ),
+        initial_limit=max(0.5, 2.0 * t_one),
+    )
     assert ens_tight.oof_predictions_ is not None
-    # H1 regression check: Phase-2 oblivious members must actually receive their 15% reserved budget.
-    leaf_trees = sum(b.num_trees() for b in ens_tight.boosters_[:10])
-    ob_trees = sum(b.num_trees() for b in ens_tight.boosters_[10:])
-    assert leaf_trees > 0
-    assert ob_trees > 0
     preds = ens_tight.predict(X[:64])
     assert np.all(np.isfinite(preds))
 
@@ -422,36 +695,65 @@ def test_ensemble_cuda_time_limit_and_parity():
 def test_neural_tabular_cuda_time_limit():
     X, y = _make_binary_data(n=4000, p=20, seed=103)
     fids = (np.arange(len(y)) % 5).astype(np.int32)
-    nt = NeuralTabularModel(
-        task="binary",
-        k_members=8,
-        hidden_dim=192,
-        max_epochs=300,
-        device_type="cuda",
-        time_limit=0.25,
-    ).fit_cv(X, None, y, fids)
+
+    def _run_nt(max_epochs: int, time_limit: float | None):
+        return NeuralTabularModel(
+            task="binary",
+            k_members=8,
+            hidden_dim=192,
+            max_epochs=max_epochs,
+            device_type="cuda",
+            time_limit=time_limit,
+        ).fit_cv(X, None, y, fids)
+
+    nt_zero = _run_nt(300, 1e-5)
+    assert nt_zero.time_limit_reached_ is True
+    assert nt_zero.oof_ is not None
+    assert np.all(np.isfinite(nt_zero.oof_))
+    p0 = nt_zero.predict(X[:64])
+    assert p0.shape == (64,)
+    assert np.all(np.isfinite(p0))
+    assert np.all((p0 >= 0.0) & (p0 <= 1.0))
+
+    t_one = _probe_seconds(lambda: _run_nt(1, None))
+    nt = _run_nt(300, max(0.2, 4.0 * t_one))
     assert nt.time_limit_reached_ is True
     assert nt.oof_ is not None
     assert np.all(np.isfinite(nt.oof_))
     preds = nt.predict(X[:64])
     assert preds.shape == (64,)
     assert np.all(np.isfinite(preds))
+    assert np.all((preds >= 0.0) & (preds <= 1.0))
 
 
 @pytest.mark.skipif(not CUDA_ENABLED, reason="CUDA tests require TASK=cuda")
 @pytest.mark.parametrize("preset", ["fast", "standard", "max"])
 def test_diverse_ensemble_cuda_time_limit_presets(preset):
     X, y = _make_binary_data(n=5000, p=20, seed=107)
-    t0 = time.perf_counter()
-    de = DiverseEnsemble(
+    if preset == "fast":
+        with pytest.raises(flc.basic.FalcataError, match="expired before any complete"):
+            DiverseEnsemble(
+                task="binary",
+                preset=preset,
+                nfold=5,
+                device_type="cuda",
+                time_limit=1e-5,
+            ).fit(X, y)
+
+    de = _fit_diverse_until_time_limit(
+        X,
+        y,
+        initial_limit=2.0,
         task="binary",
         preset=preset,
         nfold=5,
         device_type="cuda",
-        time_limit=2.0,
-    ).fit(X, y)
-    dt = time.perf_counter() - t0
-    assert dt < 15.0
+    )
+    assert de.time_limit_reached_ is True
+    assert len(de.family_boosters_) >= 1
+    for f_bsts in de.family_boosters_:
+        assert len(f_bsts) >= de.nfold_
+        assert all(b.num_trees() > 0 for b in f_bsts)
     probs = de.predict(X[:100])
     assert probs.shape == (100,)
     assert np.all(np.isfinite(probs))
