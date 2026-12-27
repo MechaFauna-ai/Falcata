@@ -8856,6 +8856,284 @@ FALCATA_C_EXPORT int FLC_EnsembleInterleaveByArchetype(
     int n_items,
     int32_t* out_order);
 
+/*!
+ * \brief Train a homogeneous group of ensemble families across repeated K-fold CV natively in C++/CUDA.
+ *
+ * Orchestrates repeated-CV tree training for ``num_families`` candidate families sharing a constructed
+ * ``Dataset`` (or optional per-fold nested CatCTR ``Dataset``s). Dispatches to
+ * ``CUDAEnsembleTrainer::TrainMultiGPU`` (when ``is_cuda != 0`` and CUDA is compiled in),
+ * ``TrainEnsembleCPU`` (when ``is_cuda == 0`` or CUDA is unavailable), or ``TrainEnsembleFoldMembers``
+ * (when ``use_fold_members != 0``, covering multiclass, alternative regression objectives, sparse
+ * oblique trees, and linear trees). Handles archetype interleaving under wall-clock deadlines,
+ * LPT bucketed packing when unlimited, per-repeat Tomek masks, optional CV-clean Duan smearing for
+ * ``log1p`` regression, ``float64`` OOF averaging across completed repeats, abort-incomplete-repeat
+ * semantics under ``time_limit_sec``, and leak-free RAII ``BoosterHandle`` cleanup on error.
+ *
+ * \param train_data                    Constructed parent DatasetHandle (length ``num_data``)
+ * \param nested_fold_datasets          Optional array of ``nfold`` per-fold DatasetHandles (may be nullptr)
+ * \param num_nested_fold_datasets      Length of ``nested_fold_datasets`` (0 or ``nfold``)
+ * \param repeat_use_nested             Optional length-``n_repeats`` byte mask selecting which repeats use nested datasets
+ * \param base_parameters               Shared base parameter string (may be nullptr)
+ * \param num_families                  Number of candidate families (> 0)
+ * \param family_param_overrides        Optional length-``num_families`` array of per-family parameter override strings
+ * \param family_spec_indices           Optional length-``num_families`` original spec indices used in RNG seed derivation
+ * \param family_num_iterations         Optional length-``num_families`` per-family max iterations (<= 0 inherits default)
+ * \param family_early_stopping_rounds  Optional length-``num_families`` per-family ES rounds (< 0 inherits default)
+ * \param family_archetype_ids          Optional length-``num_families`` archetype IDs for time-limit interleaving
+ * \param family_is_deferred            Optional length-``num_families`` byte flags deferring slow families (e.g. DART)
+ * \param family_row_policies           Optional length-``num_families`` ``RowMultPolicy`` ints (batched mode only)
+ * \param family_row_params             Optional length-``num_families`` row policy parameters (batched mode only)
+ * \param family_row_stochastic         Optional length-``num_families`` row policy stochasticity flags
+ * \param family_apply_base_row_mult    Optional length-``num_families`` byte flags enabling ``tomek_keep`` per family
+ * \param family_valid_metric_kinds     Optional length-``num_families`` per-family validation metric kinds (< 0 inherits)
+ * \param family_feature_masks          Optional row-major ``[num_families, mask_cols]`` uint8 feature mask matrix
+ * \param mask_cols                     Number of columns in ``family_feature_masks`` (must equal ``num_total_features``)
+ * \param nfold                         Number of CV folds in ``[2, 256]`` (``<= 255`` when CV-clean Tomek exemption is used)
+ * \param n_repeats                     Number of CV repeats (>= 1)
+ * \param repeated_fold_ids             Row-major ``[n_repeats, num_data]`` uint8 CV fold assignments in ``[0, nfold)``
+ * \param num_data                      Number of rows (must equal ``train_data`` rows)
+ * \param tomek_keep                    Optional ``[num_tomek_masks, num_data]`` uint8 Tomek keep mask(s)
+ * \param tomek_exempt                  Optional ``[num_tomek_masks, num_data]`` uint8 CV-clean Tomek partner-fold masks
+ * \param num_tomek_masks               Number of Tomek masks: 0 (none), 1 (shared / rep-0 cache), or ``n_repeats`` (per-repeat)
+ * \param tomek_x                       Optional row-major ``[num_data, tomek_num_features]`` float32 numeric matrix for lazy
+ *                                      deadline-aware per-repeat CV-clean Tomek mask computation (may be nullptr)
+ * \param tomek_num_features            Number of columns in ``tomek_x`` (0 when ``tomek_x == nullptr``)
+ * \param tomek_device_type             Device selector for lazy Tomek computation: 0=auto, 1=cpu, 2=cuda
+ * \param batch_mode                    ``0`` = ``all_at_once`` (packed), ``1`` = ``by_family``
+ * \param is_cuda                       ``1`` = prefer CUDA (CPU fallback if unavailable), ``0`` = CPU
+ * \param use_fold_members              ``0`` = batched Ensemble trainer, ``1`` = ``TrainEnsembleFoldMembers``
+ * \param num_class                     Number of output classes (>= 1; 1 for regression/binary)
+ * \param default_num_iterations        Default boosting iterations (> 0)
+ * \param default_early_stopping_rounds Default early-stopping rounds (>= 0)
+ * \param seed                          Base RNG seed
+ * \param base_seed_offset              Additional seed offset (e.g. 0 for main training, 20011 for Stage-1)
+ * \param seed_mode                     Seed formula selector: 0=batched, 1=multiclass, 2=fold_members, 3=sparse_oblique
+ * \param time_limit_sec                Wall-clock time budget in seconds (0.0 = unlimited)
+ * \param min_repeat_remaining_sec      Minimum remaining seconds required to start repeat ``rep_idx > 0``
+ * \param apply_duan_smearing           Non-zero to apply CV-clean Duan smearing to ``log1p`` OOF predictions
+ * \param y_log                         Required when ``apply_duan_smearing != 0``: length-``num_data`` ``log1p(y)`` labels
+ * \param[out] out_boosters             Pre-allocated ``num_families * n_repeats * nfold`` BoosterHandle array;
+ *                                      family ``p`` occupies ``[p * n_repeats * nfold, +out_family_num_boosters[p])``
+ * \param[out] out_best_iterations      Optional ``num_families * n_repeats * nfold`` int array of best iterations
+ * \param[out] out_family_num_boosters  Optional length-``num_families`` int array of produced booster counts per family
+ * \param[out] out_oof_preds            Optional row-major ``[num_data, num_families, num_class]`` float64 OOF buffer
+ * \param out_oof_preds_cap             Element capacity of ``out_oof_preds`` (>= ``num_data * num_families * num_class``)
+ * \param[out] out_completed_reps       Optional int receiving count of completed CV repeats
+ * \param[out] out_time_limit_reached   Optional int set to 1 if any wall-clock deadline triggered, else 0
+ * \param[out] out_family_train_s       Optional length-``num_families`` double array of per-family training seconds
+ * \param[out] out_family_trees_trained Optional length-``num_families`` int64 array of total trees trained
+ * \param[out] out_family_effective_trees Optional length-``num_families`` int64 array of effective (early-stopped) trees
+ * \param[out] out_family_peak_vram_mb  Optional length-``num_families`` double array of peak GPU VRAM in MiB
+ * \param[out] out_batch_wall_s         Optional double receiving accumulated batched wall time in seconds
+ * \param[out] out_duan_params          Optional ``[num_families, n_repeats, 3]`` double array of ``(smear, z_lo, z_hi)``
+ * \param[out] out_duan_counts          Optional length-``num_families`` int array of valid Duan repeat counts
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_EnsembleTrainGroup(
+    DatasetHandle train_data,
+    const DatasetHandle* nested_fold_datasets,
+    int num_nested_fold_datasets,
+    const uint8_t* repeat_use_nested,
+    const char* base_parameters,
+    int num_families,
+    const char* const* family_param_overrides,
+    const int* family_spec_indices,
+    const int* family_num_iterations,
+    const int* family_early_stopping_rounds,
+    const int32_t* family_archetype_ids,
+    const uint8_t* family_is_deferred,
+    const int* family_row_policies,
+    const double* family_row_params,
+    const int* family_row_stochastic,
+    const uint8_t* family_apply_base_row_mult,
+    const int* family_valid_metric_kinds,
+    const uint8_t* family_feature_masks,
+    int mask_cols,
+    int nfold,
+    int n_repeats,
+    const uint8_t* repeated_fold_ids,
+    int64_t num_data,
+    const uint8_t* tomek_keep,
+    const uint8_t* tomek_exempt,
+    int num_tomek_masks,
+    const float* tomek_x,
+    int32_t tomek_num_features,
+    int tomek_device_type,
+    int batch_mode,
+    int is_cuda,
+    int use_fold_members,
+    int num_class,
+    int default_num_iterations,
+    int default_early_stopping_rounds,
+    int seed,
+    int base_seed_offset,
+    int seed_mode,
+    double time_limit_sec,
+    double min_repeat_remaining_sec,
+    int apply_duan_smearing,
+    const double* y_log,
+    BoosterHandle* out_boosters,
+    int* out_best_iterations,
+    int* out_family_num_boosters,
+    double* out_oof_preds,
+    int64_t out_oof_preds_cap,
+    int* out_completed_reps,
+    int* out_time_limit_reached,
+    double* out_family_train_s,
+    int64_t* out_family_trees_trained,
+    int64_t* out_family_effective_trees,
+    double* out_family_peak_vram_mb,
+    double* out_batch_wall_s,
+    double* out_duan_params,
+    int* out_duan_counts);
+
+/*!
+ * \brief Run Stage-1 successive-halving pilot training, OOF scoring, and diverse top-K family promotion natively.
+ *
+ * Applies per-family Stage-1 iteration/early-stopping caps (including RF/DART half-budget and ASL
+ * cap), trains all ``num_families`` pilot candidates in C++/CUDA without exporting pilot boosters,
+ * evaluates pilot OOF losses via ``FLC_EnsembleScoreStage1OOF`` (marking incomplete/zero-tree
+ * families as ``+inf`` under an active deadline), and selects surviving candidates via
+ * ``FLC_EnsembleSelectDiverseTopK``.
+ *
+ * \param train_data                    Constructed parent DatasetHandle
+ * \param nested_fold_datasets          Optional array of ``nfold`` per-fold DatasetHandles (may be nullptr)
+ * \param num_nested_fold_datasets      Length of ``nested_fold_datasets`` (0 or ``nfold``)
+ * \param base_parameters               Shared base parameter string (may be nullptr)
+ * \param num_families                  Number of candidate families (> 0)
+ * \param family_param_overrides        Optional length-``num_families`` array of per-family parameter overrides
+ * \param family_spec_indices           Optional length-``num_families`` original spec indices for RNG seeds
+ * \param family_num_iterations         Optional length-``num_families`` uncapped family iteration limits (<= 0 inherits)
+ * \param family_early_stopping_rounds  Optional length-``num_families`` uncapped family ES rounds (< 0 inherits)
+ * \param family_archetype_ids          Optional length-``num_families`` structural archetype IDs
+ * \param family_is_deferred            Optional length-``num_families`` byte flags deferring slow families
+ * \param family_row_policies           Optional length-``num_families`` ``RowMultPolicy`` ints
+ * \param family_row_params             Optional length-``num_families`` row policy parameters
+ * \param family_row_stochastic         Optional length-``num_families`` row policy stochasticity flags
+ * \param family_apply_base_row_mult    Optional length-``num_families`` byte flags enabling Tomek mask per family
+ * \param family_valid_metric_kinds     Optional length-``num_families`` validation metric kinds (< 0 inherits)
+ * \param family_feature_masks          Optional row-major ``[num_families, mask_cols]`` uint8 feature masks
+ * \param mask_cols                     Number of columns in ``family_feature_masks``
+ * \param nfold                         Number of Stage-1 CV folds in ``[2, 255]``
+ * \param fold_ids                      Length-``num_data`` uint8 Stage-1 fold assignments
+ * \param num_data                      Number of rows
+ * \param y_true                        Length-``num_data`` float64 ground-truth labels for OOF scoring
+ * \param tomek_keep                    Optional length-``num_data`` uint8 Tomek keep mask
+ * \param tomek_exempt                  Optional length-``num_data`` uint8 CV-clean Tomek partner-fold mask
+ * \param batch_mode                    ``0`` = ``all_at_once``, ``1`` = ``by_family``
+ * \param is_cuda                       ``1`` = prefer CUDA (CPU fallback if unavailable), ``0`` = CPU
+ * \param use_fold_members              ``0`` = batched Ensemble trainer, ``1`` = ``TrainEnsembleFoldMembers``
+ * \param num_class                     Number of classes (>= 1)
+ * \param default_num_iterations        Ensemble default uncapped iterations (> 0)
+ * \param default_early_stopping_rounds Ensemble default uncapped ES rounds (>= 0)
+ * \param stage1_rounds                 Stage-1 pilot iteration cap (> 0)
+ * \param stage1_early_stopping         Stage-1 pilot early-stopping cap (>= 0)
+ * \param seed                          Base RNG seed
+ * \param seed_offset                   Stage-1 seed offset (typically 20011)
+ * \param seed_mode                     Seed formula selector: 0=batched, 1=multiclass, 2=fold_members, 3=sparse_oblique
+ * \param time_limit_sec                Stage-1 wall-clock time budget in seconds (0.0 = unlimited)
+ * \param stage1_metric_kind            OOF metric kind matching ``FLC_EnsembleScoreStage1OOF`` (0..4)
+ * \param sigmoid                       Sigmoid scale for binary scoring (> 0)
+ * \param top_k                         Maximum number of families to promote (>= 1)
+ * \param min_per_archetype             Minimum guaranteed promoted families per archetype (>= 0)
+ * \param num_threads                   OpenMP threads for OOF scoring (0 = default)
+ * \param[out] out_pilot_losses         Optional length-``num_families`` double array of Stage-1 pilot losses
+ * \param[out] out_selected_indices     Pre-allocated length-``min(top_k, num_families)`` int32 array of promoted indices
+ * \param[out] out_num_selected         Number of promoted families written to ``out_selected_indices`` (0 if all non-finite)
+ * \param[out] out_wall_s               Optional double receiving total Stage-1 wall time in seconds
+ * \param[out] out_time_limit_reached   Optional int set to 1 if the Stage-1 deadline triggered, else 0
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_EnsembleRunStage1Halving(
+    DatasetHandle train_data,
+    const DatasetHandle* nested_fold_datasets,
+    int num_nested_fold_datasets,
+    const char* base_parameters,
+    int num_families,
+    const char* const* family_param_overrides,
+    const int* family_spec_indices,
+    const int* family_num_iterations,
+    const int* family_early_stopping_rounds,
+    const int32_t* family_archetype_ids,
+    const uint8_t* family_is_deferred,
+    const int* family_row_policies,
+    const double* family_row_params,
+    const int* family_row_stochastic,
+    const uint8_t* family_apply_base_row_mult,
+    const int* family_valid_metric_kinds,
+    const uint8_t* family_feature_masks,
+    int mask_cols,
+    int nfold,
+    const uint8_t* fold_ids,
+    int64_t num_data,
+    const double* y_true,
+    const uint8_t* tomek_keep,
+    const uint8_t* tomek_exempt,
+    int batch_mode,
+    int is_cuda,
+    int use_fold_members,
+    int num_class,
+    int default_num_iterations,
+    int default_early_stopping_rounds,
+    int stage1_rounds,
+    int stage1_early_stopping,
+    int seed,
+    int seed_offset,
+    int seed_mode,
+    double time_limit_sec,
+    int stage1_metric_kind,
+    double sigmoid,
+    int top_k,
+    int min_per_archetype,
+    int num_threads,
+    double* out_pilot_losses,
+    int32_t* out_selected_indices,
+    int* out_num_selected,
+    double* out_wall_s,
+    int* out_time_limit_reached);
+
+/*!
+ * \brief Prune incomplete, zero-tree, imbalanced-fold, or non-finite-OOF families and compact the OOF tensor.
+ *
+ * Identifies valid families after a wall-clock ``time_limit`` run: a family must have entirely finite
+ * OOF entries, and tree families (``is_non_tree == nullptr || is_non_tree[si] == 0``) must have at
+ * least ``nfold`` boosters all with ``> 0`` trees. Families whose minimum booster tree count is at
+ * least ``max(1, floor(min_median_ratio * median_trees))`` are preferred; if none qualify, all
+ * complete finite families are kept. When ``out_oof_compacted != nullptr``, compacts surviving columns
+ * in ``float64`` for both scalar ``[n_rows, n_families]`` (``num_classes == 1``) and multiclass
+ * ``[n_rows, n_families, num_classes]`` layouts (supports in-place ``out_oof_compacted == oof_raw``).
+ *
+ * \param oof_raw                Row-major float64 OOF tensor of shape ``[n_rows, n_families, num_classes]``
+ * \param n_rows                 Number of rows (>= 0)
+ * \param n_families             Number of candidate families (>= 0)
+ * \param num_classes            Number of classes per family (>= 1; 1 for scalar)
+ * \param nfold                  Minimum required boosters per tree family (>= 1)
+ * \param is_non_tree            Optional length-``n_families`` byte flags (1 = non-tree e.g. RFF/Neural, 0 = tree)
+ * \param family_booster_offsets CSR offsets of length ``n_families + 1`` into ``booster_tree_counts`` (required if any tree family)
+ * \param booster_tree_counts    Length-``family_booster_offsets[n_families]`` int array of per-booster tree counts
+ * \param min_median_ratio       Minimum fold tree-count ratio vs. median in ``[0.0, 1.0]`` (typically 0.25)
+ * \param num_threads            OpenMP thread count (0 = default)
+ * \param[out] out_kept_indices  Pre-allocated length-``n_families`` int32 array receiving surviving family indices
+ * \param[out] out_num_kept      Number of surviving families written to ``out_kept_indices``
+ * \param[out] out_oof_compacted Optional float64 buffer receiving compacted ``[n_rows, *out_num_kept, num_classes]`` OOF
+ *                               (may equal ``oof_raw`` for in-place compaction, or be non-overlapping, or nullptr)
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_EnsemblePruneIncompleteFamilies(
+    const double* oof_raw,
+    int64_t n_rows,
+    int n_families,
+    int num_classes,
+    int nfold,
+    const uint8_t* is_non_tree,
+    const int* family_booster_offsets,
+    const int* booster_tree_counts,
+    double min_median_ratio,
+    int num_threads,
+    int32_t* out_kept_indices,
+    int* out_num_kept,
+    double* out_oof_compacted);
+
 typedef void* CausalForestHandle;  /*!< \brief Handle of CausalForest / UpliftForest. */
 
 /*!
