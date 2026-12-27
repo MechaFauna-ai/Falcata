@@ -838,6 +838,7 @@ set(
       src/io/sparse_svd.cpp
       src/io/neural_tabular.cpp
       src/isolation/isolation_forest.cpp
+      src/fit_many/fit_many.cpp
       src/causal/causal_forest.cpp
       src/survival/survival_forest.cpp
       src/catset/catset_forest.cpp
@@ -1000,6 +1001,7 @@ set(
       src/io/cuda/cuda_feature_pool_transform.cu
       src/io/cuda/cuda_neural_tabular.cu
       src/isolation/cuda/cuda_isolation_forest.cu
+      src/fit_many/cuda/cuda_fit_many.cu
       src/causal/cuda/cuda_causal_forest.cu
       src/survival/cuda/cuda_survival_forest.cu
       src/catset/cuda/cuda_catset_forest.cu
@@ -1095,6 +1097,7 @@ set(
     src/c_api_cat_ctr.cpp
     src/c_api_feature_pool.cpp
     src/c_api_isolation.cpp
+    src/c_api_fit_many.cpp
     src/c_api_causal.cpp
     src/c_api_survival_forest.cpp
     src/c_api_catset.cpp

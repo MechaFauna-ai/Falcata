@@ -11091,4 +11091,146 @@ FALCATA_C_EXPORT int falcata_export_fpga(BoosterHandle model,
                                          const char* options,
                                          const char* out_dir);
 
+/*! \brief Handle of a pre-binned shared feature matrix for fit_many. */
+typedef void* FitManyBinnedHandle;
+
+/*! \brief Handle of retained ensembles returned by FLC_FitManyRun with keep_models=1. */
+typedef void* FitManyModelHandle;
+
+/*!
+ * \brief Bin a row-major float32 feature matrix once for shared fit_many training.
+ *
+ * \param x_row_major Row-major float32 feature matrix of shape ``[n_rows, n_features]``
+ * \param n_rows      Number of rows
+ * \param n_features  Number of features
+ * \param max_bin     Maximum number of non-missing bins per feature (``<= 254``)
+ * \param num_threads Number of OpenMP threads (``<= 0`` for default)
+ * \param[out] out_handle Created binned matrix handle
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_FitManyBinnedCreate(const float* x_row_major,
+                                             int32_t n_rows,
+                                             int32_t n_features,
+                                             int32_t max_bin,
+                                             int32_t num_threads,
+                                             FitManyBinnedHandle* out_handle);
+
+/*!
+ * \brief Free a FitManyBinnedHandle created by FLC_FitManyBinnedCreate.
+ *
+ * \param handle Binned matrix handle to release
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_FitManyBinnedFree(FitManyBinnedHandle handle);
+
+/*!
+ * \brief Fit T independent GBDT / RF / Extra-Trees models in one batched call over a shared binned matrix.
+ *
+ * \param binned_handle          Handle from FLC_FitManyBinnedCreate
+ * \param n_models               Number of models ``T`` to train
+ * \param y_model_major          Target array in model-major layout ``[T, n_rows]``
+ * \param task_types             Optional per-model task codes ``[T]`` (0=regression, 1=binary)
+ * \param seeds                  Optional per-model RNG seeds ``[T]``
+ * \param feature_mask_indptr    Optional CSR indptr ``[T + 1]`` of per-model allowed features
+ * \param feature_mask_indices   Optional CSR indices of allowed features (``>= n_features`` are virtual shadows)
+ * \param exclude_feature        Optional single excluded feature per model ``[T]`` (``< 0`` for none)
+ * \param n_features_out         Output importance width (``n_features`` or ``2 * n_features``)
+ * \param perm_seeds             Optional per-model virtual permutation seeds ``[T]``
+ * \param row_weights_mode       Row-weight layout: 0=none, 1=shared ``[n_rows]``, 2=per-model ``[T, n_rows]``
+ * \param row_weights            Optional continuous row weights matching ``row_weights_mode``
+ * \param n_test                 Number of streaming test rows (0 to skip)
+ * \param x_test                 Optional row-major float32 test matrix ``[n_test, n_features]``
+ * \param learner_type           Learner: 0=gbdt, 1=rf, 2=extra_trees
+ * \param n_estimators           Maximum trees per model
+ * \param max_depth              Maximum depth per tree
+ * \param min_child_samples      Minimum samples per leaf
+ * \param learning_rate          Shrinkage rate for GBDT
+ * \param reg_lambda             L2 regularization weight
+ * \param min_split_gain         Minimum gain required to split
+ * \param subsample              Row subsample fraction in ``(0, 1]``
+ * \param bootstrap              Non-zero to sample rows with replacement
+ * \param max_features           Features sampled per split (``<= 0`` for sqrt, ``(0,1]`` fraction, ``>1`` count)
+ * \param early_stopping_window  OOB rolling improvement window (``<= 0`` disables)
+ * \param device_type            Execution device: 0=auto, 1=cpu, 2=cuda
+ * \param gpu_device_id          CUDA device ordinal
+ * \param num_threads            CPU OpenMP thread count (``<= 0`` for default)
+ * \param keep_models            Non-zero to retain trained ensembles in ``out_model_handle``
+ * \param max_active_slots       Maximum concurrent GPU model slots (``<= 0`` for auto)
+ * \param[out] out_importances_gain     Normalized gain importances ``[T, n_features_out]``
+ * \param[out] out_importances_gain_raw Unnormalized gain importances ``[T, n_features_out]``
+ * \param[out] out_importances_split    Split-count importances ``[T, n_features_out]``
+ * \param[out] out_n_iters              Trees fitted per model ``[T]``
+ * \param[out] out_oob_preds            Optional OOB predictions ``[T, n_rows]`` (may be NULL)
+ * \param[out] out_train_preds          Optional training predictions ``[T, n_rows]`` (may be NULL)
+ * \param[out] out_test_preds           Optional test predictions ``[T, n_test]`` (may be NULL)
+ * \param[out] out_peak_gpu_mb          Optional peak GPU memory allocation in MiB (may be NULL)
+ * \param[out] out_model_handle         Optional handle for retained ensembles when ``keep_models != 0``
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_FitManyRun(FitManyBinnedHandle binned_handle,
+                                    int32_t n_models,
+                                    const float* y_model_major,
+                                    const int32_t* task_types,
+                                    const uint32_t* seeds,
+                                    const int32_t* feature_mask_indptr,
+                                    const int32_t* feature_mask_indices,
+                                    const int32_t* exclude_feature,
+                                    int32_t n_features_out,
+                                    const uint32_t* perm_seeds,
+                                    int32_t row_weights_mode,
+                                    const float* row_weights,
+                                    int32_t n_test,
+                                    const float* x_test,
+                                    int32_t learner_type,
+                                    int32_t n_estimators,
+                                    int32_t max_depth,
+                                    int32_t min_child_samples,
+                                    double learning_rate,
+                                    double reg_lambda,
+                                    double min_split_gain,
+                                    double subsample,
+                                    int32_t bootstrap,
+                                    double max_features,
+                                    int32_t early_stopping_window,
+                                    int32_t device_type,
+                                    int32_t gpu_device_id,
+                                    int32_t num_threads,
+                                    int32_t keep_models,
+                                    int32_t max_active_slots,
+                                    double* out_importances_gain,
+                                    double* out_importances_gain_raw,
+                                    double* out_importances_split,
+                                    int32_t* out_n_iters,
+                                    double* out_oob_preds,
+                                    double* out_train_preds,
+                                    double* out_test_preds,
+                                    double* out_peak_gpu_mb,
+                                    FitManyModelHandle* out_model_handle);
+
+/*!
+ * \brief Predict with a retained FitManyModelHandle on row-major float32 X[n_rows, n_features].
+ *
+ * \param model_handle Retained model set handle from FLC_FitManyRun
+ * \param x_row_major  Row-major float32 feature matrix ``[n_rows, n_features]``
+ * \param n_rows       Number of prediction rows
+ * \param raw_score    Non-zero to return raw margins instead of probabilities for binary tasks
+ * \param num_threads  CPU OpenMP thread count (``<= 0`` for default)
+ * \param[out] out_preds Output predictions in model-major layout ``[n_models, n_rows]``
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_FitManyModelPredict(FitManyModelHandle model_handle,
+                                             const float* x_row_major,
+                                             int32_t n_rows,
+                                             int32_t raw_score,
+                                             int32_t num_threads,
+                                             double* out_preds);
+
+/*!
+ * \brief Free a FitManyModelHandle created by FLC_FitManyRun with keep_models=1.
+ *
+ * \param handle Retained model set handle to release
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_FitManyModelFree(FitManyModelHandle handle);
+
 #endif  /* FALCATA_INCLUDE_FALCATA_C_API_H_ */

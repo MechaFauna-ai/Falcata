@@ -91,6 +91,11 @@
 %ignore FLC_IsolationForestLoadFromFile;
 %ignore FLC_IsolationForestLoadFromBuffer;
 %ignore FLC_IsolationForestGetMetadata;
+%ignore FLC_FitManyBinnedCreate;
+%ignore FLC_FitManyBinnedFree;
+%ignore FLC_FitManyRun;
+%ignore FLC_FitManyModelPredict;
+%ignore FLC_FitManyModelFree;
 %ignore FLC_FitMulticlassTemperatureCV;
 %ignore FLC_SelectMulticlassEnsembleWeightsCVCalibrated;
 %ignore FLC_RFFKernelFitCV;

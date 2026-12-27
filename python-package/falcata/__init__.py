@@ -69,6 +69,7 @@ from .ensemble import (
     optimize_binary_threshold,
 )
 from .feature_pool import FeaturePool
+from .fit_many import FitManyBinnedMatrix, FitManyResult, fit_many
 from .fpga import export_fpga
 from .ibug import IBUGRegressor
 from .imbalance import (
@@ -209,6 +210,9 @@ __all__ = [
     "conformal_classification_metrics",
     "conformal_group_coverage",
     "FeaturePool",
+    "FitManyBinnedMatrix",
+    "FitManyResult",
+    "fit_many",
     "EBMRegressor",
     "EBMClassifier",
     "IBUGRegressor",
