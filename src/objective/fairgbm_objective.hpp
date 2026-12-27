@@ -196,6 +196,47 @@ class FairGBMLoss : public ObjectiveFunction {
     ResetDualBuffers();
   }
 
+  void InitFromGlobalMetadata(const Metadata& global_metadata,
+                              const data_size_t global_num_data,
+                              const Metadata& local_metadata,
+                              const data_size_t local_start,
+                              const data_size_t local_num_data) {
+    CHECK_GE(local_start, 0);
+    CHECK_GE(local_num_data, 0);
+    CHECK_LE(local_start + local_num_data, global_num_data);
+    // Compute exact global group masses and validation on the full dataset.
+    Init(global_metadata, global_num_data);
+
+    // Replace row-level pointers & CSR schedule with this rank's local shard while
+    // keeping global num_groups_, group_*_mass_, total_mass_, base_weighted_mass_, need_train_.
+    num_data_ = local_num_data;
+    label_ = local_metadata.label();
+    weights_ = local_metadata.weights();
+    constraint_groups_ = local_metadata.constraint_groups();
+    if (local_num_data > 0 && constraint_groups_ == nullptr) {
+      Log::Fatal("FairGBMLoss::InitFromGlobalMetadata requires local constraint_group metadata.");
+    }
+    group_counts_.assign(static_cast<size_t>(num_groups_), 0);
+    for (data_size_t i = 0; i < num_data_; ++i) {
+      const int32_t g = constraint_groups_[i];
+      if (g < 0 || g >= num_groups_) {
+        Log::Fatal("FairGBMLoss: local constraint_group[%d]=%d out of [0, %d)", i, g, num_groups_);
+      }
+      ++group_counts_[static_cast<size_t>(g)];
+    }
+    group_offsets_.assign(static_cast<size_t>(num_groups_) + 1, 0);
+    for (int32_t g = 0; g < num_groups_; ++g) {
+      group_offsets_[static_cast<size_t>(g) + 1] =
+          group_offsets_[static_cast<size_t>(g)] + group_counts_[static_cast<size_t>(g)];
+    }
+    group_rows_.resize(static_cast<size_t>(num_data_));
+    std::vector<data_size_t> cursor = group_offsets_;
+    for (data_size_t i = 0; i < num_data_; ++i) {
+      const size_t g = static_cast<size_t>(constraint_groups_[i]);
+      group_rows_[static_cast<size_t>(cursor[g]++)] = i;
+    }
+  }
+
   void GetGradients(const double* score, score_t* gradients, score_t* hessians) const override {
     if (!need_train_) {
       return;

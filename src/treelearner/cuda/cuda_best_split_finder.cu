@@ -1227,12 +1227,27 @@ __global__ void ComputeForcedSplitKernel(
   const double path_smooth,
   const double max_delta_step,
   const double min_gain_to_split,
+  const bool fp32_hist,
+  const score_t* grad_scale_ptr,
+  const score_t* hess_scale_ptr,
+  const uint8_t num_bits_in_histogram_bins,
   CUDASplitInfo* out) {
-  const double sum_gradients = leaf_splits->sum_of_gradients;
-  const double sum_hessians = leaf_splits->sum_of_hessians + 2 * kEpsilon;
+  const bool is_quant = (grad_scale_ptr != nullptr && hess_scale_ptr != nullptr);
+  const double grad_scale = is_quant ? static_cast<double>(*grad_scale_ptr) : 1.0;
+  const double hess_scale = is_quant ? static_cast<double>(*hess_scale_ptr) : 1.0;
+  const int64_t parent_sgh = is_quant ? leaf_splits->sum_of_gradients_hessians : 0LL;
+  double sum_gradients = 0.0;
+  double sum_hessians = 0.0;
+  if (is_quant) {
+    sum_gradients = static_cast<double>(static_cast<int32_t>(parent_sgh >> 32)) * grad_scale;
+    sum_hessians = static_cast<double>(static_cast<uint32_t>(parent_sgh & 0xffffffffLL)) * hess_scale + 2 * kEpsilon;
+  } else {
+    sum_gradients = leaf_splits->sum_of_gradients;
+    sum_hessians = leaf_splits->sum_of_hessians + 2 * kEpsilon;
+  }
   const double parent_output = leaf_splits->leaf_value;
-  const hist_t* feature_hist_ptr = leaf_splits->hist_in_leaf + task->hist_offset * 2;
   out->num_cat_threshold = 0;
+  out->inner_feature_index = task->inner_feature_index;
   const double gain_shift = CUDALeafSplits::GetLeafGainGivenOutput<true>(
       sum_gradients, sum_hessians, lambda_l1, lambda_l2, parent_output);
   const double min_gain_shift = gain_shift + min_gain_to_split;
@@ -1240,12 +1255,18 @@ __global__ void ComputeForcedSplitKernel(
   const bool use_na_as_missing = task->na_as_missing;
   const bool skip_default_bin = task->skip_default_bin;
 
+  int64_t sum_right_g_int = 0;
+  int64_t sum_right_h_int = 0;
   double sum_right_gradient = 0.0f;
   double sum_right_hessian = kEpsilon;
   data_size_t right_count = 0;
   int t = task->num_bin - 1 - offset - (use_na_as_missing ? 1 : 0);
   const int t_end = 1 - offset;
   const double cnt_factor = num_data / sum_hessians;
+  const hist_t* feature_hist_f64 = leaf_splits->hist_in_leaf + (task->hist_offset << 1);
+  const float* feature_hist_f32 = reinterpret_cast<const float*>(leaf_splits->hist_in_leaf) + (task->hist_offset << 1);
+  const int32_t* feature_hist_q16 = reinterpret_cast<const int32_t*>(leaf_splits->hist_in_leaf) + task->hist_offset;
+  const int64_t* feature_hist_q32 = reinterpret_cast<const int64_t*>(leaf_splits->hist_in_leaf) + task->hist_offset;
   for (; t >= t_end; --t) {
     if (static_cast<uint32_t>(t + offset) <= threshold) {
       break;
@@ -1253,13 +1274,42 @@ __global__ void ComputeForcedSplitKernel(
     if (skip_default_bin && (t + offset) == static_cast<int>(task->default_bin)) {
       continue;
     }
-    const unsigned int bin_offset = static_cast<unsigned int>(t) << 1;
-    const double grad = feature_hist_ptr[bin_offset];
-    const double hess = feature_hist_ptr[bin_offset + 1];
+    double grad = 0.0;
+    double hess = 0.0;
+    if (is_quant) {
+      int64_t g_i = 0;
+      int64_t h_i = 0;
+      if (num_bits_in_histogram_bins <= 16) {
+        const int32_t packed = feature_hist_q16[t];
+        g_i = static_cast<int64_t>(static_cast<int16_t>(packed >> 16));
+        h_i = static_cast<int64_t>(static_cast<uint16_t>(packed & 0xffff));
+      } else {
+        const int64_t packed = feature_hist_q32[t];
+        g_i = static_cast<int64_t>(static_cast<int32_t>(packed >> 32));
+        h_i = static_cast<int64_t>(static_cast<uint32_t>(packed & 0xffffffffLL));
+      }
+      sum_right_g_int += g_i;
+      sum_right_h_int += h_i;
+      grad = static_cast<double>(g_i) * grad_scale;
+      hess = static_cast<double>(h_i) * hess_scale;
+    } else if (fp32_hist) {
+      const unsigned int bin_offset = static_cast<unsigned int>(t) << 1;
+      grad = static_cast<double>(feature_hist_f32[bin_offset]);
+      hess = static_cast<double>(feature_hist_f32[bin_offset + 1]);
+    } else {
+      const unsigned int bin_offset = static_cast<unsigned int>(t) << 1;
+      grad = feature_hist_f64[bin_offset];
+      hess = feature_hist_f64[bin_offset + 1];
+    }
     const data_size_t cnt = static_cast<data_size_t>(CUDARoundInt(hess * cnt_factor));
     sum_right_gradient += grad;
     sum_right_hessian += hess;
     right_count += cnt;
+  }
+  if (is_quant) {
+    sum_right_gradient = static_cast<double>(static_cast<int32_t>(sum_right_g_int)) * grad_scale;
+    sum_right_hessian = static_cast<double>(static_cast<uint32_t>(sum_right_h_int)) * hess_scale + kEpsilon;
+    right_count = static_cast<data_size_t>(CUDARoundInt((sum_right_hessian - kEpsilon) * cnt_factor));
   }
   const double sum_left_gradient = sum_gradients - sum_right_gradient;
   const double sum_left_hessian = sum_hessians - sum_right_hessian;
@@ -1284,6 +1334,18 @@ __global__ void ComputeForcedSplitKernel(
   out->right_sum_gradients = sum_right_gradient;
   out->right_sum_hessians = sum_right_hessian - kEpsilon;
   out->right_count = num_data - left_count;
+  if (is_quant) {
+    const int64_t right_sgh =
+        (static_cast<int64_t>(static_cast<int32_t>(sum_right_g_int)) << 32) |
+        static_cast<int64_t>(static_cast<uint32_t>(sum_right_h_int));
+    const int64_t parent_g_int = static_cast<int64_t>(static_cast<int32_t>(parent_sgh >> 32));
+    const int64_t parent_h_int = static_cast<int64_t>(static_cast<uint32_t>(parent_sgh & 0xffffffffLL));
+    const int64_t left_sgh =
+        (static_cast<int64_t>(static_cast<int32_t>(parent_g_int - sum_right_g_int)) << 32) |
+        static_cast<int64_t>(static_cast<uint32_t>(parent_h_int - sum_right_h_int));
+    out->right_sum_of_gradients_hessians = right_sgh;
+    out->left_sum_of_gradients_hessians = left_sgh;
+  }
   const double left_output = CUDALeafSplits::CalculateSplittedLeafOutput<true, false>(
       sum_left_gradient, sum_left_hessian, lambda_l1, lambda_l2, path_smooth, max_delta_step,
       left_count, parent_output);
@@ -1316,10 +1378,14 @@ void CUDABestSplitFinder::LaunchComputeForcedSplitKernel(
   const SplitFindTask* device_task,
   const uint32_t threshold,
   const data_size_t num_data_in_leaf,
+  const score_t* grad_scale,
+  const score_t* hess_scale,
+  const uint8_t num_bits_in_histogram_bins,
   CUDASplitInfo* out) {
   ComputeForcedSplitKernel<<<1, 1, 0, exec_stream_>>>(
     leaf_splits, device_task, threshold, num_data_in_leaf,
-    lambda_l1_, lambda_l2_, path_smooth_, max_delta_step_, min_gain_to_split_, out);
+    lambda_l1_, lambda_l2_, path_smooth_, max_delta_step_, min_gain_to_split_,
+    hist_fp32_, grad_scale, hess_scale, num_bits_in_histogram_bins, out);
 }
 
 void CUDABestSplitFinder::LaunchInvalidateLeafBestSplitKernel(const int left_leaf_index, const int right_leaf_index) {

@@ -388,11 +388,13 @@ Core Parameters
 
    -  **Note**: please **don't** change this during training, especially when running multiple jobs simultaneously by external packages, otherwise it may cause undesirable errors
 
--  ``device_type`` :raw-html:`<a id="device_type" title="Permalink to this parameter" href="#device_type">&#x1F517;&#xFE0E;</a>`, default = ``cpu``, type = enum, options: ``cpu``, ``cuda``, aliases: ``device``
+-  ``device_type`` :raw-html:`<a id="device_type" title="Permalink to this parameter" href="#device_type">&#x1F517;&#xFE0E;</a>`, default = ``cpu``, type = enum, options: ``cpu``, ``cuda``, ``metal``, aliases: ``device``
 
    -  device for the tree learning
 
    -  ``cuda`` is Falcata's primary backend: the CUDA-native tree learner. This is where Falcata's speed lives -- see `Features <./Features.rst#the-cuda-native-training-pipeline>`__ and the related parameters ``quant_mode``, ``cuda_precision``, ``cuda_plan``
+
+   -  ``metal`` is Falcata's native Apple Silicon Metal GPU backend (requires macOS build with ``USE_METAL=ON``)
 
    -  ``cpu`` is the portable backend supporting the widest range of operating systems and hardware (both full-precision and quantized training)
 
@@ -999,7 +1001,7 @@ Learning Control Parameters
 
    -  gradient quantization can accelerate training, with little accuracy drop in most cases
 
-   -  **Note**: supported on both ``cuda`` and ``cpu`` device types (CPU support added in Falcata 1.5.0)
+   -  **Note**: supported on ``cuda``, ``metal``, and ``cpu`` device types
 
    -  *New in version 4.0.0*
 
@@ -1015,7 +1017,7 @@ Learning Control Parameters
 
    -  ``fixedpoint``: XGBoost-style deterministic fixed-point quantization with an outlier-robust, gap-gated gradient scale; near-lossless at the default 64 bins
 
-   -  **Note**: ``stochastic`` and ``fixedpoint`` are supported on both ``cuda`` and ``cpu`` device types (CPU support added in Falcata 1.5.0)
+   -  **Note**: ``stochastic`` and ``fixedpoint`` are supported on ``cuda``, ``metal``, and ``cpu`` device types
 
 -  ``num_grad_quant_bins`` :raw-html:`<a id="num_grad_quant_bins" title="Permalink to this parameter" href="#num_grad_quant_bins">&#x1F517;&#xFE0E;</a>`, default = ``0``, type = int, aliases: ``quant_bins``, constraints: ``num_grad_quant_bins >= 0``
 
@@ -1027,7 +1029,7 @@ Learning Control Parameters
 
    -  ``0`` means auto: ``4`` for ``stochastic`` (Falcata default), ``64`` for ``fixedpoint``
 
-   -  **Note**: supported on both ``cuda`` and ``cpu`` device types
+   -  **Note**: supported on ``cuda``, ``metal``, and ``cpu`` device types
 
    -  *New in version 4.0.0*
 
@@ -1897,13 +1899,11 @@ GPU Parameters
 
    -  in distributed learning application, each machine can use different number of GPUs
 
-   -  **Note**: with ``device_type="cuda"``, ``num_gpu>1`` supports ``boosting=gbdt``, ``rf``, and ``dart`` (with GPU-native Philox row bagging), and does not support ``data_sample_strategy=goss``, ``data_sample_strategy=mvs``, ``rf_breiman_leaves=true``, or row-partitioned ``bagging_by_query=true`` (set ``num_gpu=1``, or ``tree_learner=feature`` for ``bagging_by_query``)
+   -  **Note**: with ``device_type="cuda"``, ``num_gpu>1`` supports ``boosting=gbdt``, ``rf``, and ``dart`` (with GPU-native Philox row bagging), quantized gradients across all tree shapes (both hybrid level flow and classic leaf-wise per-split flow, ``feature_fraction_bynode``, ``forcedsplits_filename``, and CEGB including ``cegb_penalty_feature_lazy``), leaf-output-renewing objectives (``regression_l1``, ``quantile``, ``mape``, ``multi_quantile`` via cross-rank GPU radix selection), custom objectives (``fobj``), ``langevin``, ``model_shrink_rate``, ``nesterov``, ``trees_per_gradient > 1``, and ``row_mult``. It does not yet support ``data_sample_strategy=goss``, ``data_sample_strategy=mvs``, ``rf_breiman_leaves=true``, or row-partitioned ``bagging_by_query=true`` (set ``num_gpu=1``, or ``tree_learner=feature`` for ``bagging_by_query``)
 
    -  **Note**: ``num_gpu>1`` loads ``libnccl.so.2`` at runtime; install it with the ``multigpu`` extra (``pip install "falcata[multigpu]"``, which pins ``nvidia-nccl-cu12``), or an NCCL 2.x wheel that installs into ``nvidia/nccl/lib`` (e.g. ``nvidia-nccl-cu13``), or a system ``libnccl.so.2`` on the loader path; both wheels verified on the CUDA 13 wheel
 
    -  **Note**: for supported ``boosting=gbdt``, ``rf``, and ``dart`` configurations, if ``libnccl.so.2`` is not found, training logs a warning and continues on one GPU; it does not stop
-
-   -  **Note**: with explicit quantized gradients (``quant_mode`` other than ``none`` or ``use_quantized_grad=true``), multi-GPU data-parallel training needs a depth-limited configuration (a positive ``max_depth`` with ``2^max_depth <= num_leaves + 1``, or ``num_leaves=2`` with any ``max_depth``), no forced splits, no per-node feature sampling, and no CEGB; otherwise training stops with the Fatal "multi-GPU + quantized gradients requires the hybrid level flow". With ``deterministic=true`` and ``quant_mode=auto``, unsupported multi-GPU data-parallel shapes stay non-quantized with a warning instead of failing. Example: ``num_leaves=127`` needs ``max_depth<=7``
 
    -  **Note**: ranks exchange histograms via NCCL (ReduceScatter plus split AllGather when eligible, falling back to AllReduce) using NCCL's default transport unless you explicitly export ``NCCL_P2P_DISABLE=1``. Multi-GPU scaling is strongest on very large datasets (e.g., 50M–200M rows) or batched multi-model ensembles/CV; on small datasets or very fast single-GPU workloads, collective launch overhead dominates
 

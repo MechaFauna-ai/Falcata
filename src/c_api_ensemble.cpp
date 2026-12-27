@@ -18,6 +18,7 @@
 #endif  // USE_CUDA
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -39,6 +40,11 @@
 #include "io/cv_folds.hpp"
 #ifdef USE_CUDA
 #include "treelearner/cuda/cuda_ensemble_trainer.hpp"
+
+namespace Falcata {
+// defined in src/cuda/cuda_device_probe.cu
+bool CUDADeviceUsableByDefault(int device_id);
+}  // namespace Falcata
 #endif  // USE_CUDA
 
 using Falcata::Booster;
@@ -574,6 +580,118 @@ int FLC_EnsembleDiverseFamiliesAdaptive(const char* task,
       min_class_count, default_num_boost_round, default_early_stopping_rounds, "", buffer_len, out_len, out_str);
 }
 
+namespace {
+
+std::string ResolveDeviceTypeImpl(const char* device_type, const char* api_name) {
+  std::string dev;
+  if (device_type != nullptr) {
+    dev = device_type;
+  }
+  size_t b = 0;
+  while (b < dev.size() && std::isspace(static_cast<unsigned char>(dev[b]))) {
+    ++b;
+  }
+  size_t e = dev.size();
+  while (e > b && std::isspace(static_cast<unsigned char>(dev[e - 1]))) {
+    --e;
+  }
+  dev = dev.substr(b, e - b);
+  for (char& ch : dev) {
+    ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+  }
+  if (dev.empty() || dev == "auto") {
+#ifdef USE_CUDA
+    // the same check as an unset device_type in training (Config::Set)
+    if (Falcata::CUDADeviceUsableByDefault(-1)) {
+      return "cuda";
+    }
+#endif  // USE_CUDA
+    int has_metal = 0;
+    if (FLC_HasMetalPredictor(&has_metal) == 0 && has_metal != 0) {
+      return "metal";
+    }
+    return "cpu";
+  }
+  if (dev == "cpu" || dev == "cuda" || dev == "gpu" || dev == "metal") {
+    return dev;
+  }
+  Log::Fatal("%s: unknown device_type '%s' (expected auto, cpu, cuda, gpu or metal)", api_name,
+             device_type != nullptr ? device_type : "");
+  return "cpu";
+}
+
+}  // namespace
+
+int FLC_ResolveDeviceType(const char* device_type,
+                          int64_t buffer_len,
+                          int64_t* out_len,
+                          char* out_str) {
+  API_BEGIN();
+  CHECK_NOTNULL(out_len);
+  const std::string resolved = ResolveDeviceTypeImpl(device_type, "FLC_ResolveDeviceType");
+  *out_len = static_cast<int64_t>(resolved.size()) + 1;
+  if (*out_len <= buffer_len && out_str != nullptr) {
+    std::memcpy(out_str, resolved.c_str(), static_cast<size_t>(*out_len));
+  }
+  API_END();
+}
+
+int FLC_EnsembleResolveSpecDevice(const char* requested_device,
+                                  const char* spec_params,
+                                  int64_t buffer_len,
+                                  int64_t* out_len,
+                                  char* out_str) {
+  API_BEGIN();
+  CHECK_NOTNULL(out_len);
+  const std::string base_dev = ResolveDeviceTypeImpl(requested_device, "FLC_EnsembleResolveSpecDevice");
+  const std::string spec_str = (spec_params != nullptr) ? std::string(spec_params) : std::string();
+  const std::string resolved = Falcata::ResolveSpecDeviceType(base_dev, spec_str);
+  *out_len = static_cast<int64_t>(resolved.size()) + 1;
+  if (*out_len <= buffer_len && out_str != nullptr) {
+    std::memcpy(out_str, resolved.c_str(), static_cast<size_t>(*out_len));
+  }
+  API_END();
+}
+
+int FLC_EnsembleDiverseFamiliesAdaptiveEx2(const char* task,
+                                           const char* preset,
+                                           int has_categoricals,
+                                           int include_oblique,
+                                           int include_imbalanced,
+                                           double na_rate,
+                                           int64_t n_rows,
+                                           int nfold,
+                                           int64_t min_class_count,
+                                           int default_num_boost_round,
+                                           int default_early_stopping_rounds,
+                                           const char* selector,
+                                           const char* device_type,
+                                           int64_t buffer_len,
+                                           int64_t* out_len,
+                                           char* out_str) {
+  API_BEGIN();
+  CHECK_NOTNULL(task);
+  CHECK_NOTNULL(preset);
+  CHECK_NOTNULL(out_len);
+  if (!std::isfinite(na_rate) || na_rate < 0.0 || na_rate > 1.0) {
+    Log::Fatal("FLC_EnsembleDiverseFamiliesAdaptiveEx2: na_rate must be finite and in [0, 1], got %g", na_rate);
+  }
+  const std::string sel_str = (selector != nullptr) ? std::string(selector) : std::string();
+  const std::string dev_str =
+      (device_type != nullptr && device_type[0] != '\0')
+          ? ResolveDeviceTypeImpl(device_type, "FLC_EnsembleDiverseFamiliesAdaptiveEx2")
+          : std::string();
+  const std::string json = Falcata::DiverseEnsembleFamiliesAdaptiveJSON(
+      task, preset, has_categoricals != 0, include_oblique != 0, include_imbalanced != 0, n_rows, nfold,
+      min_class_count, default_num_boost_round, default_early_stopping_rounds, na_rate,
+      /*enable_regression_convergence=*/true, sel_str, dev_str);
+  *out_len = static_cast<int64_t>(json.size()) + 1;
+  if (*out_len <= buffer_len && out_str != nullptr) {
+    std::memcpy(out_str, json.c_str(), static_cast<size_t>(*out_len));
+  }
+  API_END();
+}
+
 int FLC_EnsembleDiverseFamiliesAdaptiveEx(const char* task,
                                           const char* preset,
                                           int has_categoricals,
@@ -589,29 +707,27 @@ int FLC_EnsembleDiverseFamiliesAdaptiveEx(const char* task,
                                           int64_t buffer_len,
                                           int64_t* out_len,
                                           char* out_str) {
-  API_BEGIN();
-  CHECK_NOTNULL(task);
-  CHECK_NOTNULL(preset);
-  CHECK_NOTNULL(out_len);
-  if (!std::isfinite(na_rate) || na_rate < 0.0 || na_rate > 1.0) {
-    Log::Fatal("FLC_EnsembleDiverseFamiliesAdaptiveEx: na_rate must be finite and in [0, 1], got %g", na_rate);
-  }
-  const std::string sel_str = (selector != nullptr) ? std::string(selector) : std::string();
-  const std::string json = Falcata::DiverseEnsembleFamiliesAdaptiveJSON(
-      task, preset, has_categoricals != 0, include_oblique != 0, include_imbalanced != 0, n_rows, nfold,
-      min_class_count, default_num_boost_round, default_early_stopping_rounds, na_rate,
-      /*enable_regression_convergence=*/true, sel_str);
-  *out_len = static_cast<int64_t>(json.size()) + 1;
-  if (*out_len <= buffer_len && out_str != nullptr) {
-    std::memcpy(out_str, json.c_str(), static_cast<size_t>(*out_len));
-  }
-  API_END();
+  return FLC_EnsembleDiverseFamiliesAdaptiveEx2(
+      task, preset, has_categoricals, include_oblique, include_imbalanced, na_rate, n_rows, nfold,
+      min_class_count, default_num_boost_round, default_early_stopping_rounds, selector, "",
+      buffer_len, out_len, out_str);
 }
 
 int FLC_EnsembleAutoMaxBin(int64_t n_rows, int n_features, int is_cuda, int* out_max_bin) {
   API_BEGIN();
   CHECK_NOTNULL(out_max_bin);
   *out_max_bin = Falcata::ComputeEnsembleAutoMaxBin(n_rows, n_features, is_cuda != 0);
+  API_END();
+}
+
+int FLC_EnsembleAutoMaxBinEx(int64_t n_rows, int n_features, const char* device_type, int* out_max_bin) {
+  API_BEGIN();
+  CHECK_NOTNULL(out_max_bin);
+  const std::string dev_str =
+      (device_type != nullptr && device_type[0] != '\0')
+          ? ResolveDeviceTypeImpl(device_type, "FLC_EnsembleAutoMaxBinEx")
+          : std::string("cpu");
+  *out_max_bin = Falcata::ComputeEnsembleAutoMaxBinForDevice(n_rows, n_features, dev_str);
   API_END();
 }
 
@@ -714,6 +830,36 @@ int FLC_EnsembleSparseFeatureMaskEx(DatasetHandle handle,
   API_END();
 }
 
+int FLC_EnsembleSparsePrunedFamiliesEx(const char* task,
+                                       const char* preset,
+                                       int include_imbalanced,
+                                       int64_t n_rows,
+                                       int nfold,
+                                       int64_t min_class_count,
+                                       int default_num_boost_round,
+                                       int default_early_stopping_rounds,
+                                       const char* device_type,
+                                       int64_t buffer_len,
+                                       int64_t* out_len,
+                                       char* out_str) {
+  API_BEGIN();
+  CHECK_NOTNULL(task);
+  CHECK_NOTNULL(preset);
+  CHECK_NOTNULL(out_len);
+  const std::string dev_str =
+      (device_type != nullptr && device_type[0] != '\0')
+          ? ResolveDeviceTypeImpl(device_type, "FLC_EnsembleSparsePrunedFamiliesEx")
+          : std::string();
+  const std::string json = Falcata::SparsePrunedFamiliesJSON(
+      task, preset, include_imbalanced != 0, n_rows, nfold, min_class_count,
+      default_num_boost_round, default_early_stopping_rounds, dev_str);
+  *out_len = static_cast<int64_t>(json.size()) + 1;
+  if (*out_len <= buffer_len && out_str != nullptr) {
+    std::memcpy(out_str, json.c_str(), static_cast<size_t>(*out_len));
+  }
+  API_END();
+}
+
 int FLC_EnsembleSparsePrunedFamilies(const char* task,
                                      const char* preset,
                                      int include_imbalanced,
@@ -725,13 +871,33 @@ int FLC_EnsembleSparsePrunedFamilies(const char* task,
                                      int64_t buffer_len,
                                      int64_t* out_len,
                                      char* out_str) {
+  return FLC_EnsembleSparsePrunedFamiliesEx(
+      task, preset, include_imbalanced, n_rows, nfold, min_class_count,
+      default_num_boost_round, default_early_stopping_rounds, "", buffer_len, out_len, out_str);
+}
+
+int FLC_EnsembleNoInteractionFamiliesEx(const char* task,
+                                        const char* preset,
+                                        int64_t n_rows,
+                                        int nfold,
+                                        int64_t min_class_count,
+                                        int default_num_boost_round,
+                                        int default_early_stopping_rounds,
+                                        const char* device_type,
+                                        int64_t buffer_len,
+                                        int64_t* out_len,
+                                        char* out_str) {
   API_BEGIN();
   CHECK_NOTNULL(task);
   CHECK_NOTNULL(preset);
   CHECK_NOTNULL(out_len);
-  const std::string json = Falcata::SparsePrunedFamiliesJSON(
-      task, preset, include_imbalanced != 0, n_rows, nfold, min_class_count,
-      default_num_boost_round, default_early_stopping_rounds);
+  const std::string dev_str =
+      (device_type != nullptr && device_type[0] != '\0')
+          ? ResolveDeviceTypeImpl(device_type, "FLC_EnsembleNoInteractionFamiliesEx")
+          : std::string();
+  const std::string json = Falcata::NoInteractionFamiliesJSON(
+      task, preset, n_rows, nfold, min_class_count,
+      default_num_boost_round, default_early_stopping_rounds, dev_str);
   *out_len = static_cast<int64_t>(json.size()) + 1;
   if (*out_len <= buffer_len && out_str != nullptr) {
     std::memcpy(out_str, json.c_str(), static_cast<size_t>(*out_len));
@@ -749,18 +915,9 @@ int FLC_EnsembleNoInteractionFamilies(const char* task,
                                       int64_t buffer_len,
                                       int64_t* out_len,
                                       char* out_str) {
-  API_BEGIN();
-  CHECK_NOTNULL(task);
-  CHECK_NOTNULL(preset);
-  CHECK_NOTNULL(out_len);
-  const std::string json = Falcata::NoInteractionFamiliesJSON(
+  return FLC_EnsembleNoInteractionFamiliesEx(
       task, preset, n_rows, nfold, min_class_count,
-      default_num_boost_round, default_early_stopping_rounds);
-  *out_len = static_cast<int64_t>(json.size()) + 1;
-  if (*out_len <= buffer_len && out_str != nullptr) {
-    std::memcpy(out_str, json.c_str(), static_cast<size_t>(*out_len));
-  }
-  API_END();
+      default_num_boost_round, default_early_stopping_rounds, "", buffer_len, out_len, out_str);
 }
 
 int FLC_EnsembleSparseObliqueFamilies(const char* task,
@@ -1446,7 +1603,11 @@ int FLC_EnsembleClassifyOverrides(int num_keys,
   API_END();
 }
 
-int FLC_EnsembleTrainCPUEx3(
+namespace {
+
+int EnsembleTrainHostOrMetalEx3(
+    bool use_metal,
+    const char* api_name,
     DatasetHandle train_data,
     const char* base_parameters,
     int num_members,
@@ -1548,31 +1709,42 @@ int FLC_EnsembleTrainCPUEx3(
   if (out_oof_preds != nullptr && return_oof != 0 && fold_ids != nullptr && out_oof_preds_cap >= 0) {
     Config pre_cfg;
     if (base_parameters != nullptr && base_parameters[0] != '\0') {
-      pre_cfg.Set(Config::Str2Map(base_parameters));
+      auto pre_map = Config::Str2Map(base_parameters);
+      if (use_metal) {
+        Falcata::ParameterAlias::KeyAliasTransform(&pre_map);
+        pre_map["device_type"] = "metal";
+      }
+      pre_cfg.Set(pre_map);
     }
     const int pre_nc = (pre_cfg.objective == std::string("multiclass") ||
                         pre_cfg.objective == std::string("softmax"))
                            ? std::max(1, pre_cfg.num_class)
                            : 1;
-    const size_t req_oof = static_cast<size_t>(eff_oof_groups) *
-                           static_cast<size_t>(ds->num_data()) *
-                           static_cast<size_t>(pre_nc);
+    const size_t req_oof = Falcata::CheckedEnsembleOOFElements(
+        ds->num_data(), eff_oof_groups, pre_nc, api_name);
     if (static_cast<size_t>(out_oof_preds_cap) < req_oof) {
-      Log::Fatal("FLC_EnsembleTrainCPUEx3: out_oof_preds_cap=%" PRId64 " is smaller than required OOF size %zu.",
-                 out_oof_preds_cap, req_oof);
+      Log::Fatal("%s: out_oof_preds_cap=%" PRId64 " is smaller than required OOF size %zu.",
+                 api_name, out_oof_preds_cap, req_oof);
     }
   }
-  CpuEnsembleTrainResult res = Falcata::TrainEnsembleCPU(
-      ds, base_parameters != nullptr ? std::string(base_parameters) : std::string(),
-      specs, fold_ids, base_row_mult, num_iterations, early_stopping_rounds,
-      early_stopping_mode, return_oof != 0, oof_raw_score != 0, valid_metric_kind,
-      eff_oof_groups, base_row_mult_exempt_fold, /*need_valid_metrics=*/out_valid_metrics != nullptr,
-      time_limit_sec, shared_feature_sampling != 0);
+  const std::string base_str = (base_parameters != nullptr) ? std::string(base_parameters) : std::string();
+  CpuEnsembleTrainResult res =
+      use_metal
+          ? Falcata::TrainEnsembleMetal(
+                ds, base_str, specs, fold_ids, base_row_mult, num_iterations, early_stopping_rounds,
+                early_stopping_mode, return_oof != 0, oof_raw_score != 0, valid_metric_kind,
+                eff_oof_groups, base_row_mult_exempt_fold, /*need_valid_metrics=*/out_valid_metrics != nullptr,
+                time_limit_sec, shared_feature_sampling != 0)
+          : Falcata::TrainEnsembleCPU(
+                ds, base_str, specs, fold_ids, base_row_mult, num_iterations, early_stopping_rounds,
+                early_stopping_mode, return_oof != 0, oof_raw_score != 0, valid_metric_kind,
+                eff_oof_groups, base_row_mult_exempt_fold, /*need_valid_metrics=*/out_valid_metrics != nullptr,
+                time_limit_sec, shared_feature_sampling != 0);
 
   if (out_oof_preds != nullptr && !res.oof_predictions.empty() &&
       out_oof_preds_cap >= 0 && static_cast<size_t>(out_oof_preds_cap) < res.oof_predictions.size()) {
-    Log::Fatal("FLC_EnsembleTrainCPUEx3: out_oof_preds_cap=%" PRId64 " is smaller than required OOF size %zu.",
-               out_oof_preds_cap, res.oof_predictions.size());
+    Log::Fatal("%s: out_oof_preds_cap=%" PRId64 " is smaller than required OOF size %zu.",
+               api_name, out_oof_preds_cap, res.oof_predictions.size());
   }
 
   std::vector<std::unique_ptr<Booster>> wrapped(static_cast<size_t>(num_members));
@@ -1618,6 +1790,62 @@ int FLC_EnsembleTrainCPUEx3(
     *out_time_limit_reached = res.stats.time_limit_reached ? 1 : 0;
   }
   API_END();
+}
+
+}  // namespace
+
+int FLC_EnsembleTrainCPUEx3(
+    DatasetHandle train_data,
+    const char* base_parameters,
+    int num_members,
+    const char* const* member_param_overrides,
+    const int* member_row_policies,
+    const int* member_fold_ids,
+    const double* member_row_params,
+    const int* member_row_stochastic,
+    const uint32_t* member_seeds,
+    const int* member_max_iterations,
+    const uint8_t* member_feature_masks,
+    const int* member_oof_groups,
+    int num_oof_groups,
+    const uint8_t* member_apply_base_row_mult,
+    const int* member_early_stopping_rounds,
+    const int* member_valid_metric_kinds,
+    const int32_t* member_train_starts,
+    const int32_t* member_train_ends,
+    const uint8_t* fold_ids,
+    const uint8_t* base_row_mult,
+    const uint8_t* base_row_mult_exempt_fold,
+    int shared_feature_sampling,
+    int num_iterations,
+    int early_stopping_rounds,
+    int early_stopping_mode,
+    int return_oof,
+    int oof_raw_score,
+    int valid_metric_kind,
+    double time_limit_sec,
+    BoosterHandle* out_boosters,
+    int* out_best_iterations,
+    int* out_global_best_iteration,
+    int* out_completed_iterations,
+    double* out_valid_metrics,
+    double* out_oof_preds,
+    int64_t out_oof_preds_cap,
+    double* out_member_train_priors,
+    int* out_stats_ints,
+    double* out_stats_doubles,
+    int* out_time_limit_reached) {
+  return EnsembleTrainHostOrMetalEx3(
+      /*use_metal=*/false, "FLC_EnsembleTrainCPUEx3", train_data, base_parameters, num_members,
+      member_param_overrides, member_row_policies, member_fold_ids, member_row_params,
+      member_row_stochastic, member_seeds, member_max_iterations, member_feature_masks,
+      member_oof_groups, num_oof_groups, member_apply_base_row_mult, member_early_stopping_rounds,
+      member_valid_metric_kinds, member_train_starts, member_train_ends, fold_ids, base_row_mult,
+      base_row_mult_exempt_fold, shared_feature_sampling, num_iterations, early_stopping_rounds,
+      early_stopping_mode, return_oof, oof_raw_score, valid_metric_kind, time_limit_sec,
+      out_boosters, out_best_iterations, out_global_best_iteration, out_completed_iterations,
+      out_valid_metrics, out_oof_preds, out_oof_preds_cap, out_member_train_priors,
+      out_stats_ints, out_stats_doubles, out_time_limit_reached);
 }
 
 int FLC_EnsembleTrainCPUEx2(
@@ -1773,4 +2001,116 @@ int FLC_EnsembleTrainCPU(
       valid_metric_kind, out_boosters, out_best_iterations, out_global_best_iteration,
       out_completed_iterations, out_valid_metrics, out_oof_preds, out_member_train_priors,
       out_stats_ints, out_stats_doubles);
+}
+
+int FLC_EnsembleTrainMetalEx3(
+    DatasetHandle train_data,
+    const char* base_parameters,
+    int num_members,
+    const char* const* member_param_overrides,
+    const int* member_row_policies,
+    const int* member_fold_ids,
+    const double* member_row_params,
+    const int* member_row_stochastic,
+    const uint32_t* member_seeds,
+    const int* member_max_iterations,
+    const uint8_t* member_feature_masks,
+    const int* member_oof_groups,
+    int num_oof_groups,
+    const uint8_t* member_apply_base_row_mult,
+    const int* member_early_stopping_rounds,
+    const int* member_valid_metric_kinds,
+    const int32_t* member_train_starts,
+    const int32_t* member_train_ends,
+    const uint8_t* fold_ids,
+    const uint8_t* base_row_mult,
+    const uint8_t* base_row_mult_exempt_fold,
+    int shared_feature_sampling,
+    int num_iterations,
+    int early_stopping_rounds,
+    int early_stopping_mode,
+    int return_oof,
+    int oof_raw_score,
+    int valid_metric_kind,
+    double time_limit_sec,
+    BoosterHandle* out_boosters,
+    int* out_best_iterations,
+    int* out_global_best_iteration,
+    int* out_completed_iterations,
+    double* out_valid_metrics,
+    double* out_oof_preds,
+    int64_t out_oof_preds_cap,
+    double* out_member_train_priors,
+    int* out_stats_ints,
+    double* out_stats_doubles,
+    int* out_time_limit_reached) {
+#ifdef USE_METAL
+  return EnsembleTrainHostOrMetalEx3(
+      /*use_metal=*/true, "FLC_EnsembleTrainMetalEx3", train_data, base_parameters, num_members,
+      member_param_overrides, member_row_policies, member_fold_ids, member_row_params,
+      member_row_stochastic, member_seeds, member_max_iterations, member_feature_masks,
+      member_oof_groups, num_oof_groups, member_apply_base_row_mult, member_early_stopping_rounds,
+      member_valid_metric_kinds, member_train_starts, member_train_ends, fold_ids, base_row_mult,
+      base_row_mult_exempt_fold, shared_feature_sampling, num_iterations, early_stopping_rounds,
+      early_stopping_mode, return_oof, oof_raw_score, valid_metric_kind, time_limit_sec,
+      out_boosters, out_best_iterations, out_global_best_iteration, out_completed_iterations,
+      out_valid_metrics, out_oof_preds, out_oof_preds_cap, out_member_train_priors,
+      out_stats_ints, out_stats_doubles, out_time_limit_reached);
+#else
+  API_BEGIN();
+  (void)train_data; (void)base_parameters; (void)num_members; (void)member_param_overrides;
+  (void)member_row_policies; (void)member_fold_ids; (void)member_row_params;
+  (void)member_row_stochastic; (void)member_seeds; (void)member_max_iterations;
+  (void)member_feature_masks; (void)member_oof_groups; (void)num_oof_groups;
+  (void)member_apply_base_row_mult; (void)member_early_stopping_rounds; (void)member_valid_metric_kinds;
+  (void)member_train_starts; (void)member_train_ends;
+  (void)fold_ids; (void)base_row_mult; (void)base_row_mult_exempt_fold;
+  (void)shared_feature_sampling; (void)num_iterations;
+  (void)early_stopping_rounds; (void)early_stopping_mode; (void)return_oof; (void)oof_raw_score;
+  (void)valid_metric_kind; (void)time_limit_sec; (void)out_boosters; (void)out_best_iterations;
+  (void)out_global_best_iteration; (void)out_completed_iterations; (void)out_valid_metrics;
+  (void)out_oof_preds; (void)out_oof_preds_cap; (void)out_member_train_priors; (void)out_stats_ints;
+  (void)out_stats_doubles; (void)out_time_limit_reached;
+  Log::Fatal("FLC_EnsembleTrainMetalEx3 requires a Metal build.");
+  API_END();
+#endif  // USE_METAL
+}
+
+int FLC_EnsembleTrainMetal(
+    DatasetHandle train_data,
+    const char* base_parameters,
+    int num_members,
+    const char* const* member_param_overrides,
+    const int* member_row_policies,
+    const int* member_fold_ids,
+    const double* member_row_params,
+    const int* member_row_stochastic,
+    const uint32_t* member_seeds,
+    const int* member_max_iterations,
+    const uint8_t* fold_ids,
+    const uint8_t* base_row_mult,
+    int num_iterations,
+    int early_stopping_rounds,
+    int early_stopping_mode,
+    int return_oof,
+    int oof_raw_score,
+    int valid_metric_kind,
+    BoosterHandle* out_boosters,
+    int* out_best_iterations,
+    int* out_global_best_iteration,
+    int* out_completed_iterations,
+    double* out_valid_metrics,
+    double* out_oof_preds,
+    double* out_member_train_priors,
+    int* out_stats_ints,
+    double* out_stats_doubles) {
+  return FLC_EnsembleTrainMetalEx3(
+      train_data, base_parameters, num_members, member_param_overrides, member_row_policies,
+      member_fold_ids, member_row_params, member_row_stochastic, member_seeds,
+      member_max_iterations, nullptr, nullptr, 1, nullptr, nullptr, nullptr, nullptr, nullptr,
+      fold_ids, base_row_mult, nullptr, 0, num_iterations, early_stopping_rounds,
+      early_stopping_mode, return_oof, oof_raw_score, valid_metric_kind, 0.0,
+      out_boosters, out_best_iterations, out_global_best_iteration, out_completed_iterations,
+      out_valid_metrics, out_oof_preds, /*out_oof_preds_cap=*/-1, out_member_train_priors,
+      out_stats_ints, out_stats_doubles, nullptr);
 }

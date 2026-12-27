@@ -170,6 +170,7 @@ class GOSSStrategy : public SampleStrategy {
     const bool need_no_subset =
         disable_subset_bagging_ ||
         config_->device_type == std::string("cuda") ||
+        config_->device_type == std::string("metal") ||
         config_->era_split_mode != std::string("none") ||
         !config_->cegb_penalty_feature_lazy.empty() ||
         !config_->cegb_penalty_feature_coupled.empty();

@@ -60,7 +60,13 @@ class CUDAHonestTreeHelper {
       uint64_t sep_id,
       double est_ratio,
       bool fixed_separation,
-      cudaStream_t stream);
+      cudaStream_t stream,
+#ifdef USE_NCCL
+      data_size_t row_offset = 0,
+      ncclComm_t nccl_comm = nullptr);
+#else
+      data_size_t row_offset = 0);
+#endif
 
   // Route estimation_indices() through `tree` on `stream`, accumulate unbiased
   // (grad, hess, count) per leaf, compute regularized honest leaf outputs
@@ -73,7 +79,12 @@ class CUDAHonestTreeHelper {
       const score_t* gradients,
       const score_t* hessians,
       bool is_constant_hessian,
+#ifdef USE_NCCL
+      cudaStream_t stream,
+      ncclComm_t nccl_comm = nullptr);
+#else
       cudaStream_t stream);
+#endif
 
   // Add post-shrinkage leaf values to `out_score` for every row in estimation_indices()
   // using cached leaf IDs from ReestimateLeaves.
@@ -94,7 +105,12 @@ class CUDAHonestTreeHelper {
       std::vector<data_size_t>* out_bucket_starts,
       std::vector<data_size_t>* out_bucket_counts,
       std::vector<int>* out_leaf_to_bucket,
+#ifdef USE_NCCL
+      std::vector<std::vector<int>>* out_disjoint_batches,
+      ncclComm_t nccl_comm = nullptr);
+#else
       std::vector<std::vector<int>>* out_disjoint_batches);
+#endif
 
   // Upload one pairwise-disjoint batch of renewal buckets (indices into out_bucket_starts/counts)
   // to device buffers for RenewTreeOutputCUDA.
@@ -111,8 +127,10 @@ class CUDAHonestTreeHelper {
 
   const data_size_t* structure_indices() const { return d_struct_indices_.RawDataReadOnly(); }
   data_size_t num_structure() const { return num_struct_; }
+  data_size_t global_num_structure() const { return global_num_struct_; }
   const data_size_t* estimation_indices() const { return d_est_indices_.RawDataReadOnly(); }
   data_size_t num_estimation() const { return num_est_; }
+  data_size_t global_num_estimation() const { return global_num_est_; }
   const int32_t* estimation_leaf_ids() const { return d_est_leaf_ids_.RawDataReadOnly(); }
 
   void InvalidateCache() {
@@ -140,6 +158,8 @@ class CUDAHonestTreeHelper {
 
   data_size_t num_struct_ = 0;
   data_size_t num_est_ = 0;
+  data_size_t global_num_struct_ = 0;
+  data_size_t global_num_est_ = 0;
 
   // Fixed-separation unbagged cache.
   bool fixed_cache_valid_ = false;

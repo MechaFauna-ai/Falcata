@@ -2,13 +2,7 @@
 """Native Model Compilers: Treelite-C, LLVM IR (lleaves), Tensor/GEMM (Hummingbird), and GPU FIL."""
 
 import ctypes
-import os
-import shutil
 import struct
-import subprocess
-import tempfile
-import time
-from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import numpy as np
@@ -28,62 +22,92 @@ __all__ = [
     "compile_model",
 ]
 
-
-def _apply_scalar_output_transform(out: np.ndarray, kind: int, param: float) -> np.ndarray:
-    """Apply Falcata ObjectiveFunction::OutputTransformKind to a 1-D raw-score array."""
-    if kind == 1:  # kSigmoid
-        z = np.clip(-param * out, -500.0, 500.0)
-        return 1.0 / (1.0 + np.exp(z))
-    if kind == 3:  # kExp
-        return np.exp(out)
-    if kind == 4:  # kRegSqrt
-        return np.copysign(out * out, out)
-    if kind == 5:  # kSoftplus
-        return np.maximum(out, 0.0) + np.log1p(np.exp(-np.abs(out)))
-    return out
+_NATIVE_BACKEND_C = 0
+_NATIVE_BACKEND_LLVM = 1
 
 
-def _find_compiler(preferred: Tuple[str, ...]) -> str:
-    for cand in preferred:
-        found = shutil.which(cand)
-        if found:
-            return found
-    raise FalcataError(f"None of {preferred} found on PATH; cannot compile native model.")
+class _SharedHandle:
+    """Reference-counted owner for a raw native handle so shallow copies never double-free."""
+
+    def __init__(self, handle: ctypes.c_void_p, free_fn: Callable[[ctypes.c_void_p], Any]) -> None:
+        self.handle: Optional[ctypes.c_void_p] = handle
+        self._free_fn = free_fn
+
+    def __del__(self) -> None:
+        h = getattr(self, "handle", None)
+        if h is not None:
+            self.handle = None
+            try:
+                self._free_fn(h)
+            except Exception:
+                pass
 
 
-class CompiledCModel(CompressedModel):
-    """Treelite/TL2cgen-style native C codegen model compiled to a shared library."""
+def _serialize_legacy_tensor_blocks(state: Dict[str, Any]) -> bytes:
+    """Convert a legacy pre-v1.5 NumPy-backed ``CompiledTensorModel`` pickle dict into native binary bytes."""
+    blocks = state.get("_blocks", [])
+    nf = int(state.get("_num_features", 0))
+    nb = len(blocks)
+    xform_kind = int(state.get("_output_transform_kind", 0))
+    avg_div = float(state.get("_average_divisor", 1.0))
+    const_bias = float(state.get("_constant_bias", 0.0))
+    xform_param = float(state.get("_output_transform_param", 1.0))
+    parts: List[bytes] = [struct.pack("<iiiddd", nf, nb, xform_kind, avg_div, const_bias, xform_param)]
+    for blk in blocks:
+        feat_idx = np.ascontiguousarray(blk["feat_idx"], dtype=np.int32)
+        thresholds = np.ascontiguousarray(blk["thresholds"], dtype=np.float32)
+        def_left = np.asarray(blk["def_left"], dtype=bool)
+        zero_missing = np.asarray(blk.get("zero_missing", np.zeros_like(def_left)), dtype=bool)
+        packed_flags = (def_left.astype(np.uint8) | (zero_missing.astype(np.uint8) << 1)).astype(np.uint8)
+        c_matrix = np.ascontiguousarray(blk["c_matrix"], dtype=np.float32)
+        d_bias = np.ascontiguousarray(blk["d_bias"], dtype=np.float32)
+        leaf_values = np.ascontiguousarray(blk["leaf_values"], dtype=np.float64)
+        ni = int(feat_idx.size)
+        nl = int(leaf_values.size)
+        nt = max(1, nl - ni) if nl > 0 else 0
+        parts.append(struct.pack("<iii", nt, ni, nl))
+        if ni > 0:
+            parts.append(feat_idx.tobytes())
+            parts.append(thresholds.tobytes())
+            parts.append(packed_flags.tobytes())
+            parts.append(c_matrix.tobytes())
+        if nl > 0:
+            parts.append(d_bias.tobytes())
+            parts.append(leaf_values.tobytes())
+    return b"".join(parts)
+
+
+class _CompiledNativeBase(CompressedModel):
+    """Base thin wrapper over a C++ ``CompiledNativeHandle`` (Treelite-C or LLVM IR)."""
 
     def __init__(
         self,
-        so_path: Path,
-        tmpdir: tempfile.TemporaryDirectory[str],
+        handle: ctypes.c_void_p,
+        method: str,
         stats: CompressorStats,
         *,
-        num_features: int = 0,
         pre_transform: Optional[Callable[[Any], Any]] = None,
         pandas_categorical: Optional[List[List[Any]]] = None,
     ) -> None:
         super().__init__(
-            method="compiler-c",
+            method=method,
             stats=stats,
             pre_transform=pre_transform,
             pandas_categorical=pandas_categorical,
         )
-        self._tmpdir = tmpdir
-        self._so_path = so_path
-        self._num_features = int(num_features)
-        self._lib = ctypes.CDLL(str(so_path))
-        self._fn = self._lib.predict_batch_f32
-        self._fn.argtypes = [
-            ctypes.POINTER(ctypes.c_float),
-            ctypes.c_int64,
-            ctypes.c_int,
-            ctypes.c_int,
-            ctypes.c_int,
-            ctypes.POINTER(ctypes.c_double),
-        ]
-        self._fn.restype = None
+        self._owner: Optional[_SharedHandle] = _SharedHandle(handle, _LIB.FLC_CompiledNativeFree)
+
+    def __copy__(self) -> "_CompiledNativeBase":
+        cls = type(self)
+        dup = cls.__new__(cls)
+        dup.__dict__.update(self.__dict__)
+        return dup
+
+    def __getstate__(self) -> Dict[str, Any]:
+        raise TypeError(f"{type(self).__name__} wraps a loaded native shared library and cannot be pickled.")
+
+    def __deepcopy__(self, memo: Dict[int, Any]) -> Any:
+        raise TypeError(f"{type(self).__name__} wraps a loaded native shared library and cannot be deep-copied.")
 
     def predict(
         self,
@@ -93,79 +117,22 @@ class CompiledCModel(CompressedModel):
         num_threads: Optional[int] = None,
         **kwargs: Any,
     ) -> np.ndarray:
-        """Predict using the GCC/Clang-compiled native tree shared library."""
+        """Predict using the native compiled shared library via ``FLC_CompiledNativePredictFloat32``."""
+        owner = getattr(self, "_owner", None)
+        handle = owner.handle if owner is not None else None
+        if handle is None:
+            raise FalcataError(f"{type(self).__name__} handle has been freed.")
         X = _to_dense_host_matrix(
             self._prepare_input(data),
             pandas_categorical=self._pandas_categorical,
             dtype_policy="f32",
         )
         n_rows, n_cols = X.shape
-        if n_cols < self._num_features:
-            raise FalcataError(
-                f"CompiledCModel predict: input has {n_cols} columns, expected at least {self._num_features}."
-            )
-        out = np.empty(n_rows, dtype=np.float64)
-        nthreads = (os.cpu_count() or 1) if num_threads is None else int(num_threads)
-        self._fn(
-            X.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
-            ctypes.c_int64(n_rows),
-            ctypes.c_int(n_cols),
-            ctypes.c_int(1 if raw_score else 0),
-            ctypes.c_int(nthreads),
-            out.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
-        )
-        return out
-
-
-class CompiledLlvmModel(CompressedModel):
-    """lleaves-style direct LLVM IR (.ll) compiled to native code via Clang/LLVM."""
-
-    def __init__(
-        self,
-        so_path: Path,
-        tmpdir: tempfile.TemporaryDirectory[str],
-        stats: CompressorStats,
-        *,
-        num_features: int = 0,
-        pre_transform: Optional[Callable[[Any], Any]] = None,
-        pandas_categorical: Optional[List[List[Any]]] = None,
-    ) -> None:
-        super().__init__(
-            method="compiler-llvm",
-            stats=stats,
-            pre_transform=pre_transform,
-            pandas_categorical=pandas_categorical,
-        )
-        self._tmpdir = tmpdir
-        self._so_path = so_path
-        self._num_features = int(num_features)
-        self._lib = ctypes.CDLL(str(so_path))
-        self._fn_addr = ctypes.cast(self._lib.predict_range_f32, ctypes.c_void_p)
-
-    def predict(
-        self,
-        data: Any,
-        *,
-        raw_score: bool = False,
-        num_threads: Optional[int] = None,
-        **kwargs: Any,
-    ) -> np.ndarray:
-        """Predict using the LLVM-compiled native range kernel via OpenMP dispatch."""
-        X = _to_dense_host_matrix(
-            self._prepare_input(data),
-            pandas_categorical=self._pandas_categorical,
-            dtype_policy="f32",
-        )
-        n_rows, n_cols = X.shape
-        if n_cols < self._num_features:
-            raise FalcataError(
-                f"CompiledLlvmModel predict: input has {n_cols} columns, expected at least {self._num_features}."
-            )
         out = np.empty(n_rows, dtype=np.float64)
         nthreads = -1 if num_threads is None else int(num_threads)
         _safe_call(
-            _LIB.FLC_CompilerRunLlvmRangeParallel(
-                self._fn_addr,
+            _LIB.FLC_CompiledNativePredictFloat32(
+                handle,
                 X.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
                 ctypes.c_int64(n_rows),
                 ctypes.c_int(n_cols),
@@ -177,20 +144,55 @@ class CompiledLlvmModel(CompressedModel):
         return out
 
 
-class CompiledTensorModel(CompressedModel):
-    """Hummingbird-style GEMM tensor-ops model (X[:, A] <= B -> (I @ C == D) @ E)."""
+class CompiledCModel(_CompiledNativeBase):
+    """Treelite/TL2cgen-style native C codegen model compiled in C++."""
 
     def __init__(
         self,
-        blocks: List[Dict[str, np.ndarray]],
-        *,
-        num_features: int,
-        average_divisor: float,
-        constant_bias: float,
-        output_transform_kind: int,
-        output_transform_param: float,
-        batch_size: int,
+        handle: ctypes.c_void_p,
         stats: CompressorStats,
+        *,
+        pre_transform: Optional[Callable[[Any], Any]] = None,
+        pandas_categorical: Optional[List[List[Any]]] = None,
+    ) -> None:
+        super().__init__(
+            handle=handle,
+            method="compiler-c",
+            stats=stats,
+            pre_transform=pre_transform,
+            pandas_categorical=pandas_categorical,
+        )
+
+
+class CompiledLlvmModel(_CompiledNativeBase):
+    """lleaves-style direct LLVM IR (.ll) model compiled in C++."""
+
+    def __init__(
+        self,
+        handle: ctypes.c_void_p,
+        stats: CompressorStats,
+        *,
+        pre_transform: Optional[Callable[[Any], Any]] = None,
+        pandas_categorical: Optional[List[List[Any]]] = None,
+    ) -> None:
+        super().__init__(
+            handle=handle,
+            method="compiler-llvm",
+            stats=stats,
+            pre_transform=pre_transform,
+            pandas_categorical=pandas_categorical,
+        )
+
+
+class CompiledTensorModel(CompressedModel):
+    """Hummingbird-style GEMM tensor-ops model executed natively in C++."""
+
+    def __init__(
+        self,
+        handle: ctypes.c_void_p,
+        stats: CompressorStats,
+        *,
+        batch_size: int = 4096,
         pre_transform: Optional[Callable[[Any], Any]] = None,
         pandas_categorical: Optional[List[List[Any]]] = None,
     ) -> None:
@@ -200,13 +202,65 @@ class CompiledTensorModel(CompressedModel):
             pre_transform=pre_transform,
             pandas_categorical=pandas_categorical,
         )
-        self._blocks = blocks
-        self._num_features = int(num_features)
-        self._average_divisor = average_divisor
-        self._constant_bias = constant_bias
-        self._output_transform_kind = int(output_transform_kind)
-        self._output_transform_param = float(output_transform_param)
         self._batch_size = max(1, int(batch_size))
+        self._owner: Optional[_SharedHandle] = _SharedHandle(handle, _LIB.FLC_TensorModelFree)
+
+    def _serialize_native(self) -> bytes:
+        owner = getattr(self, "_owner", None)
+        handle = owner.handle if owner is not None else None
+        if handle is None:
+            raise FalcataError("CompiledTensorModel handle has been freed.")
+        out_len = ctypes.c_int64(0)
+        out_buf = ctypes.c_void_p()
+        _safe_call(_LIB.FLC_TensorModelSerializeOwned(handle, ctypes.byref(out_len), ctypes.byref(out_buf)))
+        try:
+            return ctypes.string_at(out_buf.value, out_len.value) if (out_len.value > 0 and out_buf.value) else b""
+        finally:
+            _LIB.FLC_FreeOwnedBuffer(out_buf)
+
+    @staticmethod
+    def _deserialize_native(payload: bytes, batch_size: int) -> _SharedHandle:
+        out_handle = ctypes.c_void_p()
+        buf = ctypes.create_string_buffer(payload, len(payload)) if payload else None
+        _safe_call(
+            _LIB.FLC_TensorModelDeserialize(
+                buf if buf is not None else ctypes.c_void_p(0),
+                ctypes.c_int64(len(payload)),
+                ctypes.c_int(max(1, int(batch_size))),
+                ctypes.byref(out_handle),
+            )
+        )
+        return _SharedHandle(out_handle, _LIB.FLC_TensorModelFree)
+
+    def __copy__(self) -> "CompiledTensorModel":
+        cls = type(self)
+        dup = cls.__new__(cls)
+        dup.__dict__.update(self.__dict__)
+        return dup
+
+    def __getstate__(self) -> Dict[str, Any]:
+        state = {k: v for k, v in self.__dict__.items() if k != "_owner"}
+        state["_native_tensor_bytes"] = self._serialize_native()
+        return state
+
+    def __setstate__(self, state: Dict[str, Any]) -> None:
+        raw_bytes = state.pop("_native_tensor_bytes", None)
+        batch_size = max(1, int(state.get("_batch_size", 4096)))
+        if raw_bytes is None:
+            # Backward-compatible load of legacy pre-v1.5 NumPy-backed CompiledTensorModel pickles.
+            raw_bytes = _serialize_legacy_tensor_blocks(state)
+            for legacy_key in (
+                "_blocks",
+                "_num_features",
+                "_average_divisor",
+                "_constant_bias",
+                "_output_transform_kind",
+                "_output_transform_param",
+            ):
+                state.pop(legacy_key, None)
+        self.__dict__.update(state)
+        self._batch_size = batch_size
+        self._owner = self._deserialize_native(raw_bytes, batch_size)
 
     def predict(
         self,
@@ -216,43 +270,30 @@ class CompiledTensorModel(CompressedModel):
         num_threads: Optional[int] = None,
         **kwargs: Any,
     ) -> np.ndarray:
-        """Evaluate the ensemble via BLAS matrix multiplications (Hummingbird GEMM)."""
+        """Evaluate the Hummingbird GEMM ensemble natively via ``FLC_TensorModelPredictFloat32``."""
+        owner = getattr(self, "_owner", None)
+        handle = owner.handle if owner is not None else None
+        if handle is None:
+            raise FalcataError("CompiledTensorModel handle has been freed.")
         X = _to_dense_host_matrix(
             self._prepare_input(data),
             pandas_categorical=self._pandas_categorical,
             dtype_policy="f32",
         )
         n_rows, n_cols = X.shape
-        if n_cols < self._num_features:
-            raise FalcataError(
-                f"CompiledTensorModel predict: input has {n_cols} columns, expected at least {self._num_features}."
+        out = np.empty(n_rows, dtype=np.float64)
+        nthreads = -1 if num_threads is None else int(num_threads)
+        _safe_call(
+            _LIB.FLC_TensorModelPredictFloat32(
+                handle,
+                X.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+                ctypes.c_int64(n_rows),
+                ctypes.c_int(n_cols),
+                ctypes.c_int(1 if raw_score else 0),
+                ctypes.c_int(nthreads),
+                out.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
             )
-        out = np.full(n_rows, self._constant_bias, dtype=np.float64)
-        bs = self._batch_size
-
-        for start in range(0, n_rows, bs):
-            end = min(n_rows, start + bs)
-            Xb = X[start:end]
-            acc = np.zeros(end - start, dtype=np.float64)
-            for blk in self._blocks:
-                vals = Xb[:, blk["feat_idx"]]
-                def_left = blk["def_left"]
-                base_ind = np.where(def_left, ~(vals > blk["thresholds"]), vals <= blk["thresholds"])
-                if blk["has_zero_missing"]:
-                    # include/Falcata/meta.h defines kZeroThreshold = 1e-35f (exact float32).
-                    z_lim = np.float32(1e-35)
-                    is_zero_missing = blk["zero_missing"] & (np.isnan(vals) | ((vals >= -z_lim) & (vals <= z_lim)))
-                    base_ind = np.where(is_zero_missing, def_left, base_ind)
-                ind = base_ind.astype(np.float32)
-                # Core Hummingbird GEMM: (B, N_int) @ (N_int, N_leaf) == D_bias
-                matches = (ind @ blk["c_matrix"]) >= (blk["d_bias"] - 0.5)
-                acc += matches.astype(np.float64) @ blk["leaf_values"]
-            out[start:end] += acc
-
-        if not raw_score:
-            if self._average_divisor > 1.0:
-                out /= self._average_divisor
-            out = _apply_scalar_output_transform(out, self._output_transform_kind, self._output_transform_param)
+        )
         return out
 
 
@@ -273,16 +314,19 @@ class CompiledFilGpuModel(CompressedModel):
             pre_transform=pre_transform,
             pandas_categorical=pandas_categorical,
         )
-        self._handle: Optional[ctypes.c_void_p] = handle
+        self._owner: Optional[_SharedHandle] = _SharedHandle(handle, _LIB.FLC_FilGpuFree)
 
-    def __del__(self) -> None:
-        h = getattr(self, "_handle", None)
-        if h is not None:
-            self._handle = None
-            try:
-                _LIB.FLC_FilGpuFree(h)
-            except Exception:
-                pass
+    def __copy__(self) -> "CompiledFilGpuModel":
+        cls = type(self)
+        dup = cls.__new__(cls)
+        dup.__dict__.update(self.__dict__)
+        return dup
+
+    def __getstate__(self) -> Dict[str, Any]:
+        raise TypeError("CompiledFilGpuModel wraps CUDA device memory and cannot be pickled.")
+
+    def __deepcopy__(self, memo: Dict[int, Any]) -> Any:
+        raise TypeError("CompiledFilGpuModel wraps CUDA device memory and cannot be deep-copied.")
 
     def predict(
         self,
@@ -293,7 +337,9 @@ class CompiledFilGpuModel(CompressedModel):
         **kwargs: Any,
     ) -> np.ndarray:
         """Run end-to-end GPU FIL inference (H2D + CUDA kernel + D2H)."""
-        if self._handle is None:
+        owner = getattr(self, "_owner", None)
+        handle = owner.handle if owner is not None else None
+        if handle is None:
             raise FalcataError("CompiledFilGpuModel handle has been freed.")
         X = _to_dense_host_matrix(
             self._prepare_input(data),
@@ -304,7 +350,7 @@ class CompiledFilGpuModel(CompressedModel):
         out = np.empty(n_rows, dtype=np.float64)
         _safe_call(
             _LIB.FLC_FilGpuPredictFloat32(
-                self._handle,
+                handle,
                 X.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
                 ctypes.c_int64(n_rows),
                 ctypes.c_int(n_cols),
@@ -322,7 +368,9 @@ class CompiledFilGpuModel(CompressedModel):
         repeats: int = 30,
     ) -> Tuple[float, np.ndarray]:
         """Measure pure GPU kernel latency (ms) excluding PCIe H2D/D2H transfers."""
-        if self._handle is None:
+        owner = getattr(self, "_owner", None)
+        handle = owner.handle if owner is not None else None
+        if handle is None:
             raise FalcataError("CompiledFilGpuModel handle has been freed.")
         X = _to_dense_host_matrix(
             self._prepare_input(data),
@@ -334,7 +382,7 @@ class CompiledFilGpuModel(CompressedModel):
         kernel_ms = ctypes.c_double(0.0)
         _safe_call(
             _LIB.FLC_FilGpuBenchmarkDeviceMs(
-                self._handle,
+                handle,
                 X.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
                 ctypes.c_int64(n_rows),
                 ctypes.c_int(n_cols),
@@ -347,6 +395,58 @@ class CompiledFilGpuModel(CompressedModel):
         return float(kernel_ms.value), out
 
 
+def _compile_native(
+    booster: Booster,
+    *,
+    backend_kind: int,
+    method: str,
+    opt_level: int,
+    compiler_override: Optional[str],
+    source_key: str,
+) -> Tuple[ctypes.c_void_p, CompressorStats]:
+    if booster._handle is None:
+        raise FalcataError("Cannot compile an uninitialized Booster.")
+    orig_size_bytes = len(booster.model_to_string().encode("utf-8"))
+    out_handle = ctypes.c_void_p()
+    stats_buf = (ctypes.c_int64 * 7)()
+    times_buf = (ctypes.c_double * 3)()
+    compiler_buf = ctypes.create_string_buffer(1024)
+    compiler_arg = compiler_override.encode("utf-8") if compiler_override is not None else None
+    _safe_call(
+        _LIB.FLC_CompileNativeModel(
+            booster._handle,
+            ctypes.c_int(backend_kind),
+            ctypes.c_int(int(opt_level)),
+            compiler_arg,
+            ctypes.byref(out_handle),
+            stats_buf,
+            times_buf,
+            compiler_buf,
+            ctypes.c_int64(len(compiler_buf)),
+        )
+    )
+    cc_used = compiler_buf.value.decode("utf-8", errors="replace")
+    stats = CompressorStats(
+        method=method,
+        compress_time_s=float(times_buf[2]),
+        original_num_trees=int(stats_buf[0]),
+        original_num_nodes=int(stats_buf[1]),
+        original_num_leaves=int(stats_buf[2]),
+        original_size_bytes=orig_size_bytes,
+        compressed_size_bytes=int(stats_buf[6]),
+        extra={
+            "backend": method,
+            "compiler": cc_used,
+            "opt_level": int(opt_level),
+            "emit_time_s": float(times_buf[0]),
+            "compile_time_s": float(times_buf[1]),
+            source_key: int(stats_buf[5]),
+            "so_bytes": int(stats_buf[6]),
+        },
+    )
+    return out_handle, stats
+
+
 def compile_c(
     booster: Booster,
     *,
@@ -354,79 +454,17 @@ def compile_c(
     compiler: Optional[str] = None,
 ) -> CompiledCModel:
     """Compile a Falcata ``Booster`` into native C code (Treelite/TL2cgen style)."""
-    if booster._handle is None:
-        raise FalcataError("Cannot compile an uninitialized Booster.")
-    t_all = time.perf_counter()
-    orig_size_bytes = len(booster.model_to_string().encode("utf-8"))
-
-    out_len = ctypes.c_int64(0)
-    out_buf = ctypes.c_void_p()
-    stats_buf = (ctypes.c_int64 * 6)()
-    emit_s = ctypes.c_double(0.0)
-    _safe_call(
-        _LIB.FLC_CompilerEmitCSourceOwned(
-            booster._handle,
-            ctypes.byref(out_len),
-            ctypes.byref(out_buf),
-            stats_buf,
-            ctypes.byref(emit_s),
-        )
-    )
-    try:
-        src = ctypes.string_at(out_buf.value, out_len.value) if (out_len.value > 0 and out_buf.value) else b""
-    finally:
-        _LIB.FLC_FreeOwnedBuffer(out_buf)
-
-    cc = compiler if compiler is not None else _find_compiler(("gcc", "clang", "cc"))
-    tmpdir = tempfile.TemporaryDirectory(prefix="falcata_tl2cgen_")
-    c_path = Path(tmpdir.name) / "model.c"
-    so_path = Path(tmpdir.name) / "model.so"
-    c_path.write_bytes(src)
-
-    t_cc = time.perf_counter()
-    cmd = [
-        cc,
-        f"-O{int(opt_level)}",
-        "-march=native",
-        "-fopenmp",
-        "-shared",
-        "-fPIC",
-        str(c_path),
-        "-lm",
-        "-o",
-        str(so_path),
-    ]
-    res = subprocess.run(cmd, capture_output=True, text=True, check=False)
-    if res.returncode != 0:
-        tmpdir.cleanup()
-        raise FalcataError(f"C compilation failed ({' '.join(cmd)}):\n{res.stderr}")
-    cc_s = time.perf_counter() - t_cc
-    total_s = time.perf_counter() - t_all
-    so_size = so_path.stat().st_size
-
-    stats = CompressorStats(
+    handle, stats = _compile_native(
+        booster,
+        backend_kind=_NATIVE_BACKEND_C,
         method="compiler-c",
-        compress_time_s=total_s,
-        original_num_trees=int(stats_buf[0]),
-        original_num_nodes=int(stats_buf[1]),
-        original_num_leaves=int(stats_buf[2]),
-        original_size_bytes=orig_size_bytes,
-        compressed_size_bytes=so_size,
-        extra={
-            "backend": "compiler-c",
-            "compiler": cc,
-            "opt_level": int(opt_level),
-            "emit_time_s": float(emit_s.value),
-            "compile_time_s": float(cc_s),
-            "source_bytes": int(stats_buf[5]),
-            "so_bytes": so_size,
-        },
+        opt_level=opt_level,
+        compiler_override=compiler,
+        source_key="source_bytes",
     )
     return CompiledCModel(
-        so_path=so_path,
-        tmpdir=tmpdir,
+        handle=handle,
         stats=stats,
-        num_features=int(stats_buf[4]),
         pandas_categorical=getattr(booster, "pandas_categorical", None),
     )
 
@@ -438,81 +476,17 @@ def compile_llvm(
     clang_bin: Optional[str] = None,
 ) -> CompiledLlvmModel:
     """Compile a Falcata ``Booster`` directly via SSA LLVM IR (lleaves style)."""
-    if booster._handle is None:
-        raise FalcataError("Cannot compile an uninitialized Booster.")
-    t_all = time.perf_counter()
-    orig_size_bytes = len(booster.model_to_string().encode("utf-8"))
-
-    out_len = ctypes.c_int64(0)
-    out_buf = ctypes.c_void_p()
-    stats_buf = (ctypes.c_int64 * 6)()
-    emit_s = ctypes.c_double(0.0)
-    _safe_call(
-        _LIB.FLC_CompilerEmitLlvmIrOwned(
-            booster._handle,
-            ctypes.byref(out_len),
-            ctypes.byref(out_buf),
-            stats_buf,
-            ctypes.byref(emit_s),
-        )
-    )
-    try:
-        ir = ctypes.string_at(out_buf.value, out_len.value) if (out_len.value > 0 and out_buf.value) else b""
-    finally:
-        _LIB.FLC_FreeOwnedBuffer(out_buf)
-
-    clang = clang_bin if clang_bin is not None else _find_compiler(("clang",))
-    tmpdir = tempfile.TemporaryDirectory(prefix="falcata_llvm_")
-    ll_path = Path(tmpdir.name) / "model.ll"
-    so_path = Path(tmpdir.name) / "model.so"
-    ll_path.write_bytes(ir)
-
-    t_cc = time.perf_counter()
-    cmd = [
-        clang,
-        f"-O{int(opt_level)}",
-        "-march=native",
-        "-Wno-override-module",
-        "-shared",
-        "-fPIC",
-        "-x",
-        "ir",
-        str(ll_path),
-        "-lm",
-        "-o",
-        str(so_path),
-    ]
-    res = subprocess.run(cmd, capture_output=True, text=True, check=False)
-    if res.returncode != 0:
-        tmpdir.cleanup()
-        raise FalcataError(f"LLVM IR compilation failed ({' '.join(cmd)}):\n{res.stderr}")
-    cc_s = time.perf_counter() - t_cc
-    total_s = time.perf_counter() - t_all
-    so_size = so_path.stat().st_size
-
-    stats = CompressorStats(
+    handle, stats = _compile_native(
+        booster,
+        backend_kind=_NATIVE_BACKEND_LLVM,
         method="compiler-llvm",
-        compress_time_s=total_s,
-        original_num_trees=int(stats_buf[0]),
-        original_num_nodes=int(stats_buf[1]),
-        original_num_leaves=int(stats_buf[2]),
-        original_size_bytes=orig_size_bytes,
-        compressed_size_bytes=so_size,
-        extra={
-            "backend": "compiler-llvm",
-            "compiler": clang,
-            "opt_level": int(opt_level),
-            "emit_time_s": float(emit_s.value),
-            "compile_time_s": float(cc_s),
-            "ir_bytes": int(stats_buf[5]),
-            "so_bytes": so_size,
-        },
+        opt_level=opt_level,
+        compiler_override=clang_bin,
+        source_key="ir_bytes",
     )
     return CompiledLlvmModel(
-        so_path=so_path,
-        tmpdir=tmpdir,
+        handle=handle,
         stats=stats,
-        num_features=int(stats_buf[4]),
         pandas_categorical=getattr(booster, "pandas_categorical", None),
     )
 
@@ -526,90 +500,41 @@ def compile_tensor(
     """Compile a Falcata ``Booster`` into Hummingbird-style GEMM tensor operations."""
     if booster._handle is None:
         raise FalcataError("Cannot compile an uninitialized Booster.")
-    t_all = time.perf_counter()
+    eff_batch_size = max(1, int(batch_size))
     orig_size_bytes = len(booster.model_to_string().encode("utf-8"))
-
-    out_len = ctypes.c_int64(0)
-    out_buf = ctypes.c_void_p()
-    stats_buf = (ctypes.c_int64 * 6)()
-    emit_s = ctypes.c_double(0.0)
+    out_handle = ctypes.c_void_p()
+    stats_buf = (ctypes.c_int64 * 7)()
+    compress_time = ctypes.c_double(0.0)
     _safe_call(
-        _LIB.FLC_CompilerExtractHummingbirdOwned(
+        _LIB.FLC_CompileTensorModel(
             booster._handle,
             ctypes.c_int(int(max_leaves_per_block)),
-            ctypes.byref(out_len),
-            ctypes.byref(out_buf),
+            ctypes.c_int(eff_batch_size),
+            ctypes.byref(out_handle),
             stats_buf,
-            ctypes.byref(emit_s),
+            ctypes.byref(compress_time),
         )
     )
-    try:
-        raw = ctypes.string_at(out_buf.value, out_len.value) if (out_len.value > 0 and out_buf.value) else b""
-    finally:
-        _LIB.FLC_FreeOwnedBuffer(out_buf)
-
-    pos = 0
-    nf, nb, xform_kind, avg_div, const_bias, xform_param = struct.unpack_from("<iiiddd", raw, pos)
-    pos += struct.calcsize("<iiiddd")
-    blocks: List[Dict[str, Any]] = []
-    mem_bytes = 0
-    for _ in range(nb):
-        _nt, ni, nl = struct.unpack_from("<iii", raw, pos)
-        pos += 12
-        feat_idx = np.frombuffer(raw, dtype=np.int32, count=ni, offset=pos).copy()
-        pos += ni * 4
-        thresholds = np.frombuffer(raw, dtype=np.float32, count=ni, offset=pos).copy()
-        pos += ni * 4
-        packed_flags = np.frombuffer(raw, dtype=np.uint8, count=ni, offset=pos).copy()
-        def_left = (packed_flags & 1) != 0
-        zero_missing = ((packed_flags >> 1) & 3) == 1
-        pos += ni
-        c_matrix = np.frombuffer(raw, dtype=np.float32, count=ni * nl, offset=pos).reshape(ni, nl).copy()
-        pos += ni * nl * 4
-        d_bias = np.frombuffer(raw, dtype=np.float32, count=nl, offset=pos).copy()
-        pos += nl * 4
-        leaf_values = np.frombuffer(raw, dtype=np.float64, count=nl, offset=pos).copy()
-        pos += nl * 8
-        mem_bytes += feat_idx.nbytes + thresholds.nbytes + c_matrix.nbytes + d_bias.nbytes + leaf_values.nbytes
-        blocks.append(
-            {
-                "feat_idx": feat_idx,
-                "thresholds": thresholds,
-                "def_left": def_left,
-                "zero_missing": zero_missing,
-                "has_zero_missing": bool(np.any(zero_missing)),
-                "c_matrix": c_matrix,
-                "d_bias": d_bias,
-                "leaf_values": leaf_values,
-            }
-        )
-
-    total_s = time.perf_counter() - t_all
     stats = CompressorStats(
         method="compiler-tensor",
-        compress_time_s=total_s,
+        compress_time_s=float(compress_time.value),
         original_num_trees=int(stats_buf[0]),
         original_num_nodes=int(stats_buf[1]),
         original_num_leaves=int(stats_buf[2]),
         original_size_bytes=orig_size_bytes,
-        compressed_size_bytes=mem_bytes,
+        compressed_size_bytes=int(stats_buf[6]),
         extra={
             "backend": "compiler-tensor",
-            "num_blocks": nb,
-            "max_leaves_per_block": int(max_leaves_per_block),
-            "batch_size": int(batch_size),
-            "matrix_bytes": mem_bytes,
+            "num_blocks": int(stats_buf[5]),
+            "max_leaves_per_block": int(max_leaves_per_block) if int(max_leaves_per_block) > 0 else 1024,
+            "batch_size": eff_batch_size,
+            "matrix_bytes": int(stats_buf[6]),
         },
     )
     return CompiledTensorModel(
-        blocks=blocks,
-        num_features=nf,
-        average_divisor=avg_div,
-        constant_bias=const_bias,
-        output_transform_kind=xform_kind,
-        output_transform_param=xform_param,
-        batch_size=batch_size,
+        handle=out_handle,
         stats=stats,
+        batch_size=eff_batch_size,
         pandas_categorical=getattr(booster, "pandas_categorical", None),
     )
 

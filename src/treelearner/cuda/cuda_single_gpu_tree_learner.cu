@@ -1093,6 +1093,20 @@ void CUDASingleGPUTreeLearner::LaunchCalcLinearGramKernel(
       cuda_linear_meta_.RawData(), cuda_linear_partial_.RawData(), cuda_linear_chunk_count_.RawData(),
       cuda_linear_gram_.RawData(), cuda_linear_nonzero_.RawData());
   }
+#ifdef USE_NCCL
+  if (nccl_communicator_ != nullptr) {
+    NCCLGroupStart();
+    if (total_gram > 0) {
+      NCCLAllReduce<double>(cuda_linear_gram_.RawDataReadOnly(), cuda_linear_gram_.RawData(),
+                            static_cast<size_t>(total_gram), ncclFloat64, ncclSum, nccl_communicator_, nullptr);
+    }
+    if (num_leaves > 0) {
+      NCCLAllReduce<int32_t>(cuda_linear_nonzero_.RawDataReadOnly(), cuda_linear_nonzero_.RawData(),
+                             static_cast<size_t>(num_leaves), ncclInt32, ncclSum, nccl_communicator_, nullptr);
+    }
+    NCCLGroupEnd();
+  }
+#endif
   gram->resize(std::max(total_gram, 1));
   CopyFromCUDADeviceToHost<double>(gram->data(), cuda_linear_gram_.RawData(), total_gram, __FILE__, __LINE__);
   CopyFromCUDADeviceToHost<int>(leaf_nonzero->data(), cuda_linear_nonzero_.RawData(), num_leaves,
@@ -2341,6 +2355,120 @@ void CUDASingleGPUTreeLearner::LaunchVectorRefitFullLeafValuesKernel(
       full_gradients, full_hessians, data_indices, leaf_data_start, leaf_num_data,
       num_data, num_leaves, num_targets, lambda_l1, lambda_l2, max_delta_step,
       min_sum_hessian_in_leaf, out_leaf_values_vec, out_leaf_value_scalar);
+}
+
+__global__ void VectorRefitFullLeafSumsKernel(
+    const score_t* __restrict__ full_gradients,
+    const score_t* __restrict__ full_hessians,
+    const data_size_t* __restrict__ data_indices,
+    const data_size_t* __restrict__ leaf_data_start,
+    const data_size_t* __restrict__ leaf_num_data,
+    const data_size_t num_data,
+    const int num_leaves,
+    const int num_targets,
+    double* __restrict__ out_gh_sums) {
+  __shared__ double shared_g[WARPSIZE];
+  __shared__ double shared_h[WARPSIZE];
+  const int leaf = static_cast<int>(blockIdx.x);
+  if (leaf >= num_leaves) return;
+  const data_size_t start = leaf_data_start[leaf];
+  const data_size_t cnt = leaf_num_data[leaf];
+  const size_t stride = static_cast<size_t>(num_data);
+  for (int t = static_cast<int>(blockIdx.y); t < num_targets; t += static_cast<int>(gridDim.y)) {
+    const score_t* g_plane = full_gradients + static_cast<size_t>(t) * stride;
+    const score_t* h_plane = full_hessians + static_cast<size_t>(t) * stride;
+    double local_g = 0.0;
+    double local_h = 0.0;
+    for (data_size_t j = static_cast<data_size_t>(threadIdx.x); j < cnt; j += static_cast<data_size_t>(blockDim.x)) {
+      const data_size_t row = data_indices[start + j];
+      local_g += static_cast<double>(g_plane[row]);
+      local_h += static_cast<double>(h_plane[row]);
+    }
+    const double sum_g = ShuffleReduceSum<double>(local_g, shared_g, blockDim.x);
+    const double sum_h = ShuffleReduceSum<double>(local_h, shared_h, blockDim.x);
+    if (threadIdx.x == 0) {
+      const size_t idx = (static_cast<size_t>(leaf) * static_cast<size_t>(num_targets) + static_cast<size_t>(t)) * 2;
+      out_gh_sums[idx] = sum_g;
+      out_gh_sums[idx + 1] = sum_h;
+    }
+    __syncthreads();
+  }
+}
+
+__global__ void VectorRefitApplyLeafValuesKernel(
+    const double* __restrict__ gh_sums,
+    const data_size_t* __restrict__ global_leaf_num_data,
+    const int num_leaves,
+    const int num_targets,
+    const double lambda_l1,
+    const double lambda_l2,
+    const double max_delta_step,
+    const double min_sum_hessian_in_leaf,
+    double* __restrict__ out_leaf_values_vec,
+    double* __restrict__ out_leaf_value_scalar) {
+  const size_t total = static_cast<size_t>(num_leaves) * static_cast<size_t>(num_targets);
+  const size_t pos = static_cast<size_t>(blockIdx.x) * static_cast<size_t>(blockDim.x) + threadIdx.x;
+  if (pos >= total) return;
+  const int leaf = static_cast<int>(pos / static_cast<size_t>(num_targets));
+  const int t = static_cast<int>(pos - static_cast<size_t>(leaf) * static_cast<size_t>(num_targets));
+  const data_size_t cnt = global_leaf_num_data[leaf];
+  const double sum_g = gh_sums[2 * pos];
+  const double sum_h = gh_sums[2 * pos + 1];
+  const double min_denom = fmax(min_sum_hessian_in_leaf, static_cast<double>(kEpsilon));
+  double out = 0.0;
+  if (cnt > 0 && sum_h > 0.0) {
+    double reg_g = sum_g;
+    if (lambda_l1 > 0.0) {
+      if (reg_g > lambda_l1) {
+        reg_g -= lambda_l1;
+      } else if (reg_g < -lambda_l1) {
+        reg_g += lambda_l1;
+      } else {
+        reg_g = 0.0;
+      }
+    }
+    const double denom = fmax(sum_h + lambda_l2, min_denom);
+    out = -reg_g / denom;
+    if (max_delta_step > 0.0) {
+      if (out > max_delta_step) out = max_delta_step;
+      else if (out < -max_delta_step) out = -max_delta_step;
+    }
+  }
+  out_leaf_values_vec[pos] = out;
+  if (t == 0) {
+    out_leaf_value_scalar[leaf] = out;
+  }
+}
+
+void CUDASingleGPUTreeLearner::LaunchVectorRefitFullLeafSumsKernel(
+    const score_t* full_gradients, const score_t* full_hessians,
+    const data_size_t* data_indices, const data_size_t* leaf_data_start,
+    const data_size_t* leaf_num_data, const data_size_t num_data,
+    const int num_leaves, const int num_targets,
+    double* out_gh_sums) {
+  if (num_leaves <= 0 || num_targets <= 0) return;
+  const int block = 256;
+  const dim3 grid(static_cast<unsigned int>(num_leaves),
+                  static_cast<unsigned int>(std::min(num_targets, 65535)));
+  VectorRefitFullLeafSumsKernel<<<grid, block>>>(
+      full_gradients, full_hessians, data_indices, leaf_data_start, leaf_num_data,
+      num_data, num_leaves, num_targets, out_gh_sums);
+}
+
+void CUDASingleGPUTreeLearner::LaunchVectorRefitApplyLeafValuesKernel(
+    const double* gh_sums, const data_size_t* global_leaf_num_data,
+    const int num_leaves, const int num_targets,
+    const double lambda_l1, const double lambda_l2, const double max_delta_step,
+    const double min_sum_hessian_in_leaf,
+    double* out_leaf_values_vec, double* out_leaf_value_scalar) {
+  if (num_leaves <= 0 || num_targets <= 0) return;
+  const size_t total = static_cast<size_t>(num_leaves) * static_cast<size_t>(num_targets);
+  const int block = 256;
+  const int grid = static_cast<int>((total + block - 1) / block);
+  VectorRefitApplyLeafValuesKernel<<<grid, block>>>(
+      gh_sums, global_leaf_num_data, num_leaves, num_targets,
+      lambda_l1, lambda_l2, max_delta_step, min_sum_hessian_in_leaf,
+      out_leaf_values_vec, out_leaf_value_scalar);
 }
 
 }  // namespace Falcata
