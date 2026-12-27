@@ -98,7 +98,7 @@ Most C API functions return `0` on success and `-1` on failure; call `FLC_GetLas
 - **Lossless entropy coding (`FENC`)**: `FLC_CompressLosslessEncodingOwned`, `FLC_DecompressLosslessEncoding`
 - **QuickScorer / v-QuickScorer / RapidScorer**: `FLC_CompressQuickScorer`, `FLC_QuickScorerFree`, `FLC_QuickScorerPredictFloat32`, `FLC_QuickScorerPredictFloat64`
 - **Algebraic Decision Diagrams (`FADD`) & Born-Again trees**: `FLC_CompressAdd`, `FLC_AddFree`, `FLC_AddPredictFloat32`, `FLC_AddPredictFloat64`, `FLC_AddSerializeOwned`, `FLC_AddDeserialize`, `FLC_CompressBornAgain`
-- **Native codegen & GPU FIL**: `FLC_CompilerEmitCSourceOwned`, `FLC_CompilerEmitLlvmIrOwned`, `FLC_CompilerRunLlvmRangeParallel`, `FLC_CompilerExtractHummingbirdOwned`, `FLC_CompileFilGpu`, `FLC_FilGpuFree`, `FLC_FilGpuPredictFloat32`, `FLC_FilGpuBenchmarkDeviceMs`
+- **Native codegen & GPU FIL**: `FLC_CompilerEmitCSourceOwned`, `FLC_CompilerEmitLlvmIrOwned`, `FLC_CompilerRunLlvmRangeParallel`, `FLC_CompilerExtractHummingbirdOwned`, `FLC_CompileTensorModel`, `FLC_TensorModelFree`, `FLC_TensorModelPredictFloat32`, `FLC_TensorModelSerializeOwned`, `FLC_TensorModelDeserialize`, `FLC_CompileNativeModel`, `FLC_CompiledNativeFree`, `FLC_CompiledNativePredictFloat32`, `FLC_CompileFilGpu`, `FLC_FilGpuFree`, `FLC_FilGpuPredictFloat32`, `FLC_FilGpuBenchmarkDeviceMs`
 
 ### Distributed Network
 
