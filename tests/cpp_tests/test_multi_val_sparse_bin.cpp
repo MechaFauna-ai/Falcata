@@ -402,3 +402,53 @@ TEST(MultiValBinWrapperHist, QuantizedSingleAndMultiBlockMatchesScalarReference)
     }
   }
 }
+
+TEST(MultiValBinWrapperHist, OddUnalignedDenseAndSparseMatchScalar) {
+  struct ThreadGuard {
+    int prev;
+    ~ThreadGuard() { OMP_SET_NUM_THREADS(prev); }
+  } guard{OMP_NUM_THREADS()};
+  constexpr int n = 4099;
+  for (int threads : {1, 14}) {
+    OMP_SET_NUM_THREADS(threads);
+    for (int width : {3, 5, 7, 9, 15}) {
+      for (bool sparse : {false, true}) {
+        const int bins = width * 8;
+        std::vector<uint32_t> offsets;
+        for (int j = 0; j <= width; ++j) {
+          offsets.push_back(j * 8);
+        }
+        auto* bin = sparse ? MultiValBin::CreateMultiValSparseBin(n, bins, width)
+                           : MultiValBin::CreateMultiValDenseBin(n, bins, width, offsets);
+        std::vector<score_t> grad(n + 1), hess(n + 1);
+        std::vector<hist_t> expected(2 * bins, 0);
+        for (int i = 0; i < n; ++i) {
+          // Dyadic values make the scalar reference independent of the parallel reduction order.
+          grad[i + 1] = static_cast<score_t>((i % 17 - 8) * 0.125);
+          hess[i + 1] = static_cast<score_t>((i % 13 + 1) * 0.25);
+          std::vector<uint32_t> row;
+          for (int j = 0; j < width; ++j) {
+            if (sparse && (i + j) % 7 == 0) {
+              continue;
+            }
+            const uint32_t value = 1 + (i * 31 + j * 13) % 7;
+            const uint32_t global = offsets[j] + value;
+            row.push_back(sparse ? global : value);
+            expected[2 * global] += grad[i + 1];
+            expected[2 * global + 1] += hess[i + 1];
+          }
+          bin->PushOneRow(0, i, row);
+        }
+        bin->FinishLoad();
+        Falcata::MultiValBinWrapper wrapper(bin, n, {}, 16);
+        std::vector<std::unique_ptr<Falcata::FeatureGroup>> groups;
+        wrapper.InitTrain({}, groups, {}, nullptr, 0);
+        std::vector<hist_t, Falcata::Common::AlignmentAllocator<hist_t, Falcata::kAlignedSize>> buffer;
+        std::vector<hist_t> actual(2 * bins);
+        wrapper.ConstructHistograms<false, false, false, 0>(
+            nullptr, n, grad.data() + 1, hess.data() + 1, &buffer, actual.data());
+        EXPECT_EQ(actual, expected) << threads << " threads, width=" << width << ", sparse=" << sparse;
+      }
+    }
+  }
+}
