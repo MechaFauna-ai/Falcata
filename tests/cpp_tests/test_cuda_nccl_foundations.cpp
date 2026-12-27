@@ -1162,7 +1162,34 @@ TEST(CUDANCCLFoundations, SingleRankNCCLSmokeLeafSplitsAndDiscretizerParity) {
     CopyFromCUDADeviceToHost<int8_t>(nccl_q.data(), nccl_disc.discretized_gradients_and_hessians(), nccl_q.size(), __FILE__, __LINE__);
     EXPECT_EQ(nccl_q, ref_q);
 
-    // Empty local bag (inbag_indices != nullptr, inbag_count == 0) must NOT histogram out-of-bag rows.
+    CUDALeafSplits ref_splits(kNumData);
+    ref_splits.Init(true);
+    double ref_g = 0.0, ref_h = 0.0;
+    ref_splits.InitValues(0.0, 1.0, 0.0,
+                          reinterpret_cast<const int16_t*>(ref_disc.discretized_gradients_and_hessians()),
+                          nullptr, nullptr, kNumData, nullptr, &ref_g, &ref_h,
+                          ref_disc.grad_scale_ptr(), ref_disc.hess_scale_ptr(), false, false);
+
+    CUDALeafSplits nccl_splits(kNumData);
+    nccl_splits.SetNCCLInfo(comm, 0, 0, topology.gpu_list()[0], kNumData);
+    nccl_splits.Init(true);
+    double nccl_g = 0.0, nccl_h = 0.0;
+    nccl_splits.InitValues(0.0, 1.0, 0.0,
+                           reinterpret_cast<const int16_t*>(nccl_disc.discretized_gradients_and_hessians()),
+                           nullptr, nullptr, kNumData, nullptr, &nccl_g, &nccl_h,
+                           nccl_disc.grad_scale_ptr(), nccl_disc.hess_scale_ptr(), false, false);
+
+    EXPECT_DOUBLE_EQ(nccl_g, ref_g);
+    EXPECT_DOUBLE_EQ(nccl_h, ref_h);
+    CUDALeafSplitsStruct ref_s{}, nccl_s{};
+    CopyFromCUDADeviceToHost<CUDALeafSplitsStruct>(&ref_s, ref_splits.GetCUDAStruct(), 1, __FILE__, __LINE__);
+    CopyFromCUDADeviceToHost<CUDALeafSplitsStruct>(&nccl_s, nccl_splits.GetCUDAStruct(), 1, __FILE__, __LINE__);
+    EXPECT_EQ(nccl_s.sum_of_gradients_hessians, ref_s.sum_of_gradients_hessians);
+    EXPECT_DOUBLE_EQ(nccl_s.gain, ref_s.gain);
+    EXPECT_DOUBLE_EQ(nccl_s.leaf_value, ref_s.leaf_value);
+
+    // Empty local bag (inbag_indices != nullptr, inbag_count == 0) must NOT histogram out-of-bag rows;
+    // with no active rows in the magnitude histogram, robust re-anchoring does not trigger and plain_gs is kept.
     CUDAVector<data_size_t> dummy_bag(1);
     nccl_disc.SetBagForThisTree(dummy_bag.RawDataReadOnly(), 0);
     nccl_disc.DiscretizeGradients(kNumData, rob_grads_dev.RawDataReadOnly(), rob_hess_dev.RawDataReadOnly());
@@ -1176,9 +1203,9 @@ TEST(CUDANCCLFoundations, SingleRankNCCLSmokeLeafSplitsAndDiscretizerParity) {
     // match a single full-dataset discretizer bit-for-bit across both fixedpoint EF dithering and stochastic rounding.
     const data_size_t kHalf = kNumData / 2;
     for (const bool stochastic : {false, true}) {
-      Falcata::CUDAGradientDiscretizer full_d(64, 1, 77, stochastic, false);
-      Falcata::CUDAGradientDiscretizer shard0_d(64, 1, 77, stochastic, false);
-      Falcata::CUDAGradientDiscretizer shard1_d(64, 1, 77, stochastic, false);
+      Falcata::CUDAGradientDiscretizer full_d(64, 1, 77, false, stochastic);
+      Falcata::CUDAGradientDiscretizer shard0_d(64, 1, 77, false, stochastic);
+      Falcata::CUDAGradientDiscretizer shard1_d(64, 1, 77, false, stochastic);
       if (!stochastic) {
         full_d.SetErrorFeedback(true, 1);
         shard0_d.SetErrorFeedback(true, 1);
@@ -1207,32 +1234,6 @@ TEST(CUDANCCLFoundations, SingleRankNCCLSmokeLeafSplitsAndDiscretizerParity) {
         EXPECT_EQ(sharded_out, full_out) << "stochastic=" << stochastic << " round=" << r;
       }
     }
-
-    CUDALeafSplits ref_splits(kNumData);
-    ref_splits.Init(true);
-    double ref_g = 0.0, ref_h = 0.0;
-    ref_splits.InitValues(0.0, 1.0, 0.0,
-                          reinterpret_cast<const int16_t*>(ref_disc.discretized_gradients_and_hessians()),
-                          nullptr, nullptr, kNumData, nullptr, &ref_g, &ref_h,
-                          ref_disc.grad_scale_ptr(), ref_disc.hess_scale_ptr(), false, false);
-
-    CUDALeafSplits nccl_splits(kNumData);
-    nccl_splits.SetNCCLInfo(comm, 0, 0, topology.gpu_list()[0], kNumData);
-    nccl_splits.Init(true);
-    double nccl_g = 0.0, nccl_h = 0.0;
-    nccl_splits.InitValues(0.0, 1.0, 0.0,
-                           reinterpret_cast<const int16_t*>(nccl_disc.discretized_gradients_and_hessians()),
-                           nullptr, nullptr, kNumData, nullptr, &nccl_g, &nccl_h,
-                           nccl_disc.grad_scale_ptr(), nccl_disc.hess_scale_ptr(), false, false);
-
-    EXPECT_DOUBLE_EQ(nccl_g, ref_g);
-    EXPECT_DOUBLE_EQ(nccl_h, ref_h);
-    CUDALeafSplitsStruct ref_s{}, nccl_s{};
-    CopyFromCUDADeviceToHost<CUDALeafSplitsStruct>(&ref_s, ref_splits.GetCUDAStruct(), 1, __FILE__, __LINE__);
-    CopyFromCUDADeviceToHost<CUDALeafSplitsStruct>(&nccl_s, nccl_splits.GetCUDAStruct(), 1, __FILE__, __LINE__);
-    EXPECT_EQ(nccl_s.sum_of_gradients_hessians, ref_s.sum_of_gradients_hessians);
-    EXPECT_DOUBLE_EQ(nccl_s.gain, ref_s.gain);
-    EXPECT_DOUBLE_EQ(nccl_s.leaf_value, ref_s.leaf_value);
   }
 
   // 4. Reentrant DispatchPerDevice fails loudly instead of deadlocking, and aborted comms are rejected by shim.

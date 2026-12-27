@@ -2780,7 +2780,7 @@ void CUDASingleGPUTreeLearner::EnqueueLevelBestSplitSearch(const CUDATree* tree,
   }
   global_timer.Start("CUDASingleGPUTreeLearner::EnqueueLevelBestSplitSearch");
   host_hybrid_pair_descs_.resize(static_cast<size_t>(num_pairs));
-  data_size_t max_num_data_in_smaller_leaf = 0;
+  data_size_t max_local_num_data_in_smaller_leaf = 0;
   bool any_bit_change_copy = false;
   const bool skip_unsplittable = FalcataPlan::Get().skip_unsplittable && config_->forcedsplits_filename.empty() &&
     (forced_split_json_ == nullptr || forced_split_json_->is_null());
@@ -2874,8 +2874,9 @@ void CUDASingleGPUTreeLearner::EnqueueLevelBestSplitSearch(const CUDATree* tree,
       desc.smaller_num_bits = 0;
       desc.larger_num_bits = 0;
     }
-    if (num_data_in_smaller_leaf > max_num_data_in_smaller_leaf) {
-      max_num_data_in_smaller_leaf = num_data_in_smaller_leaf;
+    const data_size_t local_num_data_in_smaller_leaf = leaf_num_data_[pair.smaller];
+    if (local_num_data_in_smaller_leaf > max_local_num_data_in_smaller_leaf) {
+      max_local_num_data_in_smaller_leaf = local_num_data_in_smaller_leaf;
     }
   }
   if (cuda_hybrid_pair_descs_.Size() < static_cast<size_t>(num_pairs)) {
@@ -2914,7 +2915,7 @@ void CUDASingleGPUTreeLearner::EnqueueLevelBestSplitSearch(const CUDATree* tree,
   WaitForInFlightApply();
   if (vec_num_targets_ > 1) {
     CHECK(vec_plane_slab != nullptr);
-    EnqueueLevelHistogramsAndFindVector(num_pairs, max_num_data_in_smaller_leaf,
+    EnqueueLevelHistogramsAndFindVector(num_pairs, max_local_num_data_in_smaller_leaf,
                                         any_bit_change_copy, vec_plane_slab);
     global_timer.Stop("CUDASingleGPUTreeLearner::EnqueueLevelBestSplitSearch");
     return;
@@ -2930,12 +2931,13 @@ void CUDASingleGPUTreeLearner::EnqueueLevelBestSplitSearch(const CUDATree* tree,
     !cuda_data_partition_->use_bagging() && leaf_num_data_[0] == num_data_ &&
     cuda_histogram_constructor_->ConsumeFusedRootHist(host_hybrid_pair_descs_[0].smaller_num_bits <= 16);
   // cuda_plan key pair_block_map: the host leaf counts are the device structs' (under NCCL the descriptors hold
-  // global counts, so the constructor gets none)
+  // global counts, so the constructor gets none). Construct grid geometry is sized to THIS rank's local smaller-leaf
+  // rows (max_local_num_data_in_smaller_leaf) so 8-GPU root/host levels do not launch 8x excess blocks.
   cuda_histogram_constructor_->SetLevelHostPairDescs(
     nccl_communicator_ == nullptr ? host_hybrid_pair_descs_.data() : nullptr, num_pairs);
   cuda_histogram_constructor_->ConstructHistogramsForLevel(
     cuda_hybrid_pair_descs_.RawDataReadOnly(), num_pairs,
-    max_num_data_in_smaller_leaf, any_bit_change_copy,
+    max_local_num_data_in_smaller_leaf, any_bit_change_copy,
     /*level_smaller_num_data=*/nullptr,
     /*defer_subtract=*/nccl_communicator_ != nullptr,
     use_fused_root);

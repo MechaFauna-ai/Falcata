@@ -1905,9 +1905,9 @@ GPU Parameters
 
    -  **Note**: with explicit quantized gradients (``quant_mode`` other than ``none`` or ``use_quantized_grad=true``), multi-GPU data-parallel training needs a depth-limited configuration (a positive ``max_depth`` with ``2^max_depth <= num_leaves + 1``, or ``num_leaves=2`` with any ``max_depth``), no forced splits, no per-node feature sampling, and no CEGB; otherwise training stops with the Fatal "multi-GPU + quantized gradients requires the hybrid level flow". With ``deterministic=true`` and ``quant_mode=auto``, unsupported multi-GPU data-parallel shapes stay non-quantized with a warning instead of failing. Example: ``num_leaves=127`` needs ``max_depth<=7``
 
-   -  **Note**: ranks exchange histograms over host-staged NCCL transport (the trainer sets ``NCCL_P2P_DISABLE=1`` and logs a warning); multi-GPU is for data that does not fit one card, not for speed: on small data it is several times slower than one GPU
+   -  **Note**: ranks exchange histograms via NCCL (ReduceScatter plus split AllGather when eligible, falling back to AllReduce) using NCCL's default transport unless you explicitly export ``NCCL_P2P_DISABLE=1``. Multi-GPU scaling is strongest on very large datasets (e.g., 50M–200M rows) or batched multi-model ensembles/CV; on small datasets or very fast single-GPU workloads, collective launch overhead dominates
 
-   -  **Note**: models from ``num_gpu>1`` differ from single-GPU models (histogram reduction order) and are not guaranteed run-to-run deterministic (see ``deterministic``)
+   -  **Note**: with quantized gradients (``quant_mode="fixedpoint"``) and constant-Hessian objectives (e.g., L2 regression), ``num_gpu>1`` typically matches ``num_gpu=1`` closely or bit-for-bit because integer histogram sums are order-invariant; per-chunk root-sum FP64 reduction, ``quant_train_renew_leaf=true`` (supported under multi-GPU via cross-rank leaf-stat all-reduce), and non-quantized floating-point reductions can differ slightly across rank counts due to cross-rank summation order (see ``deterministic``)
 
 -  ``cuda_precision`` :raw-html:`<a id="cuda_precision" title="Permalink to this parameter" href="#cuda_precision">&#x1F517;&#xFE0E;</a>`, default = ``fp64``, type = string
 
