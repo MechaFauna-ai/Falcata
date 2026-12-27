@@ -3635,6 +3635,107 @@ void Tree::TreeSHAPInteractionsQuadrature(const double* feature_values,
   }
 }
 
+void Tree::PartialDependenceRecursion(const int32_t* target_features,
+                                      const double* grid_point,
+                                      int num_target_features,
+                                      double* out) const {
+  if (is_linear_) {
+    Log::Fatal("Partial dependence (method='recursion') is not supported for linear trees; use method='brute'.");
+  }
+  if (num_oblique_ > 0) {
+    Log::Fatal("Partial dependence (method='recursion') is not supported for sparse oblique trees; use method='brute'.");
+  }
+  if (num_leaves_ <= 1) {
+    if (leaf_value_dim_ == 1) {
+      out[0] += leaf_value_[0];
+    } else {
+      for (int d = 0; d < leaf_value_dim_; ++d) {
+        out[d] += leaf_values_vec_[static_cast<size_t>(d)];
+      }
+    }
+    return;
+  }
+
+  constexpr int kStackCap = 128;
+  int32_t fixed_nodes[kStackCap];
+  double fixed_weights[kStackCap];
+  std::vector<int32_t> dyn_nodes;
+  std::vector<double> dyn_weights;
+  int32_t* stk_node = fixed_nodes;
+  double* stk_w = fixed_weights;
+  int stk_cap = kStackCap;
+  int sp = 0;
+
+  auto push = [&](int32_t node, double w) {
+    if (sp >= stk_cap) {
+      const int new_cap = stk_cap * 2;
+      if (dyn_nodes.empty()) {
+        dyn_nodes.assign(fixed_nodes, fixed_nodes + sp);
+        dyn_weights.assign(fixed_weights, fixed_weights + sp);
+      }
+      dyn_nodes.resize(static_cast<size_t>(new_cap));
+      dyn_weights.resize(static_cast<size_t>(new_cap));
+      stk_node = dyn_nodes.data();
+      stk_w = dyn_weights.data();
+      stk_cap = new_cap;
+    }
+    stk_node[sp] = node;
+    stk_w[sp] = w;
+    ++sp;
+  };
+
+  push(0, 1.0);
+  while (sp > 0) {
+    --sp;
+    const int32_t u = stk_node[sp];
+    const double w = stk_w[sp];
+    if (u < 0) {
+      const int leaf = ~u;
+      if (leaf_value_dim_ == 1) {
+        out[0] += w * leaf_value_[static_cast<size_t>(leaf)];
+      } else {
+        const size_t base = static_cast<size_t>(leaf) * static_cast<size_t>(leaf_value_dim_);
+        for (int d = 0; d < leaf_value_dim_; ++d) {
+          out[d] += w * leaf_values_vec_[base + static_cast<size_t>(d)];
+        }
+      }
+      continue;
+    }
+
+    const int feat = split_feature_[static_cast<size_t>(u)];
+    int matched = -1;
+    for (int t = 0; t < num_target_features; ++t) {
+      if (target_features[t] == feat) {
+        matched = t;
+        break;
+      }
+    }
+    if (matched >= 0) {
+      const double fval = grid_point[matched];
+      const int child = GetDecisionType(decision_type_[static_cast<size_t>(u)], kCategoricalMask)
+                            ? CategoricalDecision(fval, u)
+                            : NumericalDecision(fval, u);
+      push(child, w);
+    } else {
+      const int left = left_child_[static_cast<size_t>(u)];
+      const int right = right_child_[static_cast<size_t>(u)];
+      const int ic = internal_count_[static_cast<size_t>(u)];
+      const int lc = (left >= 0) ? internal_count_[static_cast<size_t>(left)] : leaf_count_[static_cast<size_t>(~left)];
+      const int rc =
+          (right >= 0) ? internal_count_[static_cast<size_t>(right)] : leaf_count_[static_cast<size_t>(~right)];
+      const double denom = static_cast<double>(ic);
+      const double lf = denom > 0.0 ? (static_cast<double>(lc) / denom) : 0.0;
+      const double rf = denom > 0.0 ? (static_cast<double>(rc) / denom) : 0.0;
+      if (rf > 0.0) {
+        push(right, w * rf);
+      }
+      if (lf > 0.0) {
+        push(left, w * lf);
+      }
+    }
+  }
+}
+
 double Tree::ExpectedValue() const {
   if (shap_cache_valid_) {
     return expected_value_;

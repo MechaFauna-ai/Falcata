@@ -3067,6 +3067,219 @@ void CUDAPredictor::PredictMany(const std::vector<CUDAPredictJob>& jobs, const C
   }
 }
 
+void CUDAPredictor::PartialDependence(const Boosting* boosting,
+                                      const Boosting::PredictRange& range,
+                                      const int32_t* target_features,
+                                      int32_t num_target_features,
+                                      const double* grid_values,
+                                      int32_t num_grid_points,
+                                      const void* data,
+                                      int data_type,
+                                      int64_t num_row,
+                                      int32_t num_col,
+                                      int64_t row_stride,
+                                      int64_t col_stride,
+                                      const double* sample_weight,
+                                      int method,
+                                      bool raw_score,
+                                      int device_id,
+                                      double* out) {
+  const Boosting::TreeRangeView view = boosting->RangeShape(range);
+  const int num_output = view.num_output;
+  const size_t out_elems = static_cast<size_t>(num_grid_points) * static_cast<size_t>(num_output);
+  if (num_grid_points <= 0) {
+    return;
+  }
+  if (range.num_iteration <= 0) {
+    std::memset(out, 0, out_elems * sizeof(double));
+    return;
+  }
+
+  // Check GPU kernel eligibility; fall back transparently to CPU for exotic models/conversions.
+  const bool has_embed = (boosting->GetCatCTRPool() != nullptr ||
+                          boosting->GetFeaturePool() != nullptr ||
+                          boosting->GetObliquePool() != nullptr);
+  const bool brute = (method == C_API_PDP_METHOD_BRUTE);
+
+  Boosting::OutputConversion conv;
+  conv.kind = Boosting::OutputConversion::kNone;
+  if (brute && !raw_score) {
+    conv = boosting->DescribeOutputConversion(range);
+  } else {
+    conv.average_divisor = boosting->DescribeOutputConversion(range).average_divisor;
+  }
+
+  const bool rowwise_conv = (brute && !raw_score && conv.is_rowwise());
+  const bool unsupported_conv =
+      (brute && !raw_score &&
+       (conv.kind == Boosting::OutputConversion::kHostOnly ||
+        (rowwise_conv && conv.kind != Boosting::OutputConversion::kSoftmax &&
+         conv.kind != Boosting::OutputConversion::kNormalize)));
+  const bool unsupported_shape =
+      (num_target_features > 8 || (brute && num_output > 64) || boosting->IsLinear() || has_embed ||
+       (brute && data_type != C_API_DTYPE_FLOAT32 && data_type != C_API_DTYPE_FLOAT64) || unsupported_conv);
+
+  if (unsupported_shape) {
+    if (brute) {
+      boosting->PartialDependenceBrute(target_features, num_target_features, grid_values, num_grid_points, data,
+                                       data_type, num_row, num_col, row_stride, col_stride, sample_weight, raw_score,
+                                       range, out);
+    } else {
+      boosting->PartialDependenceRecursion(target_features, num_target_features, grid_values, num_grid_points, range,
+                                           out);
+    }
+    return;
+  }
+
+  DeviceGuard guard(device_id);
+  const int dev = guard.device();
+  // Always pack with double thresholds so double-precision grid_values never lose precision.
+  std::shared_ptr<const CUDAPackedForest> forest = GetForest(boosting, dev, /*double_thresholds=*/true, false);
+  if (!brute && forest->max_depth() >= 63) {
+    boosting->PartialDependenceRecursion(target_features, num_target_features, grid_values, num_grid_points, range,
+                                         out);
+    return;
+  }
+  const int tree_begin = range.start_iteration * view.num_tree_per_iteration;
+  const DeviceForestView<double> fv = forest->View<double>();
+
+  Scratch scratch(this, dev);
+  cudaStream_t stream = scratch.Stream(0);
+
+  CUDAVector<int32_t> d_tf(static_cast<size_t>(num_target_features));
+  CUDAVector<double> d_grid(static_cast<size_t>(num_grid_points) * static_cast<size_t>(num_target_features));
+  CUDAVector<double> d_out(out_elems);
+  CUDASUCCESS_OR_FATAL(cudaMemcpyAsync(d_tf.RawData(), target_features,
+                                       static_cast<size_t>(num_target_features) * sizeof(int32_t),
+                                       cudaMemcpyHostToDevice, stream));
+  CUDASUCCESS_OR_FATAL(cudaMemcpyAsync(d_grid.RawData(), grid_values,
+                                       static_cast<size_t>(num_grid_points) *
+                                           static_cast<size_t>(num_target_features) * sizeof(double),
+                                       cudaMemcpyHostToDevice, stream));
+
+  if (!brute) {
+    const double avg_div = conv.average_divisor > 1 ? static_cast<double>(conv.average_divisor) : 1.0;
+    LaunchPredictPDPRecursionKernel(fv, tree_begin, range.num_iteration, view.num_tree_per_iteration,
+                                    d_tf.RawData(), num_target_features, d_grid.RawData(), num_grid_points,
+                                    avg_div, d_out.RawData(), stream);
+    CUDASUCCESS_OR_FATAL(cudaMemcpyAsync(out, d_out.RawData(), out_elems * sizeof(double),
+                                         cudaMemcpyDeviceToHost, stream));
+    CUDASUCCESS_OR_FATAL(cudaStreamSynchronize(stream));
+    return;
+  }
+
+  // Brute method: validate weights, zero d_out, stream X in chunks so huge datasets never OOM.
+  if (num_row <= 0) {
+    std::memset(out, 0, out_elems * sizeof(double));
+    return;
+  }
+  double total_weight = 0.0;
+  if (sample_weight != nullptr) {
+    for (int64_t r = 0; r < num_row; ++r) {
+      const double w = sample_weight[r];
+      if (!std::isfinite(w) || w < 0.0) {
+        Log::Fatal("Partial dependence: sample_weight must be finite and non-negative.");
+      }
+      total_weight += w;
+    }
+    if (!(total_weight > 0.0)) {
+      Log::Fatal("Partial dependence: sum of sample_weight must be positive.");
+    }
+  } else {
+    total_weight = static_cast<double>(num_row);
+  }
+
+  CUDASUCCESS_OR_FATAL(cudaMemsetAsync(d_out.RawData(), 0, out_elems * sizeof(double), stream));
+
+  const bool is_double = (data_type == C_API_DTYPE_FLOAT64);
+  const size_t elem = is_double ? sizeof(double) : sizeof(float);
+  const bool row_major = (col_stride == 1 && row_stride == num_col);
+  const bool col_major = (row_stride == 1 && col_stride == num_row);
+  if (!row_major && !col_major) {
+    Log::Fatal("CUDA partial dependence: host input must be C- or F-contiguous.");
+  }
+
+  const size_t row_bytes = std::max<size_t>(1, static_cast<size_t>(num_col)) * elem;
+  constexpr size_t kMaxChunkBytes = size_t(128) << 20;
+  int64_t chunk_rows = std::max<int64_t>(1, std::min<int64_t>(num_row, static_cast<int64_t>(kMaxChunkBytes / row_bytes)));
+  if (col_major) {
+    // Transpose column-major slices on host into contiguous row-major staging chunks.
+    chunk_rows = std::min<int64_t>(chunk_rows, num_row);
+  }
+
+  CUDAVector<char> d_chunk(static_cast<size_t>(chunk_rows) * row_bytes);
+  CUDAVector<double> d_w;
+  if (sample_weight != nullptr) {
+    d_w.Resize(static_cast<size_t>(chunk_rows));
+  }
+  std::vector<char> host_stage;
+  if (col_major) {
+    host_stage.resize(static_cast<size_t>(chunk_rows) * row_bytes);
+  }
+
+  const bool apply_convert = (!raw_score && !conv.is_noop());
+  const ScalarOutputConversion scalar_conv = MakeScalarOutputConversion(conv);
+
+  for (int64_t r0 = 0; r0 < num_row; r0 += chunk_rows) {
+    const int64_t nr = std::min<int64_t>(chunk_rows, num_row - r0);
+    const void* src_ptr = nullptr;
+    if (row_major) {
+      src_ptr = reinterpret_cast<const char*>(data) + r0 * static_cast<int64_t>(row_bytes);
+    } else {
+      if (is_double) {
+        const double* src = reinterpret_cast<const double*>(data);
+        double* dst = reinterpret_cast<double*>(host_stage.data());
+        for (int64_t r = 0; r < nr; ++r) {
+          for (int32_t c = 0; c < num_col; ++c) {
+            dst[r * num_col + c] = src[(r0 + r) + static_cast<int64_t>(c) * col_stride];
+          }
+        }
+      } else {
+        const float* src = reinterpret_cast<const float*>(data);
+        float* dst = reinterpret_cast<float*>(host_stage.data());
+        for (int64_t r = 0; r < nr; ++r) {
+          for (int32_t c = 0; c < num_col; ++c) {
+            dst[r * num_col + c] = src[(r0 + r) + static_cast<int64_t>(c) * col_stride];
+          }
+        }
+      }
+      src_ptr = host_stage.data();
+    }
+
+    CUDASUCCESS_OR_FATAL(cudaMemcpyAsync(d_chunk.RawData(), src_ptr, static_cast<size_t>(nr) * row_bytes,
+                                         cudaMemcpyHostToDevice, stream));
+    const double* d_w_ptr = nullptr;
+    if (sample_weight != nullptr) {
+      CUDASUCCESS_OR_FATAL(cudaMemcpyAsync(d_w.RawData(), sample_weight + r0, static_cast<size_t>(nr) * sizeof(double),
+                                           cudaMemcpyHostToDevice, stream));
+      d_w_ptr = d_w.RawData();
+    }
+
+    if (is_double) {
+      DeviceRows<double> rows{reinterpret_cast<const double*>(d_chunk.RawData()), nr, num_col, num_col, 1};
+      LaunchPredictPDPBruteKernel<double>(fv, rows, tree_begin, range.num_iteration, view.num_tree_per_iteration,
+                                          d_tf.RawData(), num_target_features, d_grid.RawData(), num_grid_points,
+                                          d_w_ptr, apply_convert, rowwise_conv, scalar_conv, d_out.RawData(), stream);
+    } else {
+      DeviceRows<float> rows{reinterpret_cast<const float*>(d_chunk.RawData()), nr, num_col, num_col, 1};
+      LaunchPredictPDPBruteKernel<float>(fv, rows, tree_begin, range.num_iteration, view.num_tree_per_iteration,
+                                         d_tf.RawData(), num_target_features, d_grid.RawData(), num_grid_points,
+                                         d_w_ptr, apply_convert, rowwise_conv, scalar_conv, d_out.RawData(), stream);
+    }
+    if (col_major) {
+      // Wait before reusing host_stage on the next chunk.
+      CUDASUCCESS_OR_FATAL(cudaStreamSynchronize(stream));
+    }
+  }
+
+  CUDASUCCESS_OR_FATAL(cudaMemcpyAsync(out, d_out.RawData(), out_elems * sizeof(double),
+                                       cudaMemcpyDeviceToHost, stream));
+  CUDASUCCESS_OR_FATAL(cudaStreamSynchronize(stream));
+  for (size_t idx = 0; idx < out_elems; ++idx) {
+    out[idx] /= total_weight;
+  }
+}
+
 }  // namespace Falcata
 
 #endif  // USE_CUDA

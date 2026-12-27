@@ -942,7 +942,10 @@ int GetPredictType(SEXP is_rawscore, SEXP is_leafidx, SEXP is_predcontrib) {
   if (Rf_asInteger(is_leafidx)) {
     pred_type = C_API_PREDICT_LEAF_INDEX;
   }
-  if (Rf_asInteger(is_predcontrib)) {
+  const int contrib_flag = Rf_asInteger(is_predcontrib);
+  if (contrib_flag == 2) {
+    pred_type = C_API_PREDICT_INTERACTIONS;
+  } else if (contrib_flag) {
     pred_type = C_API_PREDICT_CONTRIB;
   }
   return pred_type;

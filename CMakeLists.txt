@@ -900,6 +900,7 @@ set(
       src/boosting/cuda/cuda_ebm.cu
       src/boosting/cuda/cuda_predictor_contrib_float.cu
       src/boosting/cuda/cuda_predictor_contrib_double.cu
+      src/boosting/cuda/cuda_predictor_pdp.cu
       src/boosting/cuda/cuda_predictor_raw_float.cu
       src/boosting/cuda/cuda_predictor_raw_double.cu
       src/boosting/cuda/cuda_predictor_early_stop_float.cu

@@ -1,0 +1,7 @@
+# Pinned reference environment for Feature 13 (SHAP values, partial dependence, gbm.step) benchmarks
+numpy==2.5.5
+scipy==1.18.1
+pandas==3.1.2
+scikit-learn==1.9.1
+xgboost==3.5.0
+shap==0.54.1
