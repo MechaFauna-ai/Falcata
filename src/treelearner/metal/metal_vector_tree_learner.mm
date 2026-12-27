@@ -213,6 +213,16 @@ inline void EnsureSharedBuffer(id<MTLDevice> dev, __strong id<MTLBuffer>& buf, s
   }
 }
 
+inline void EnsurePrivateBuffer(id<MTLDevice> dev, __strong id<MTLBuffer>& buf, size_t bytes) {
+  size_t need = std::max<size_t>(bytes, 64);
+  if (buf == nil || buf.length < need) {
+    buf = [dev newBufferWithLength:need options:MTLResourceStorageModePrivate];
+    if (buf == nil) {
+      Log::Fatal("MetalVectorTreeLearner: failed to allocate %zu bytes private MTLBuffer.", need);
+    }
+  }
+}
+
 template <typename VAL_T, bool IS_4BIT>
 void DecodeDenseColumn(const void* raw_ptr, data_size_t num_data, uint32_t min_bin,
                        uint32_t max_bin, uint32_t most_freq_bin, uint8_t* dst) {
@@ -2306,7 +2316,7 @@ void MetalVectorTreeLearner::ExtractDatasetToMetal() {
 
     const size_t idx_bytes = static_cast<size_t>(std::max<data_size_t>(1, num_data_)) * sizeof(data_size_t);
     EnsureSharedBuffer(metal_->dev, metal_->indices_a, idx_bytes);
-    EnsureSharedBuffer(metal_->dev, metal_->indices_b, idx_bytes);
+    EnsurePrivateBuffer(metal_->dev, metal_->indices_b, idx_bytes);
     metal_->indices_a_ptr = reinterpret_cast<data_size_t*>(metal_->indices_a.contents);
   }
 }
@@ -2721,7 +2731,7 @@ Tree* MetalVectorTreeLearner::Train(const score_t* gradients, const score_t* hes
   @autoreleasepool {
     const size_t gh_bytes = static_cast<size_t>(n_used) * static_cast<size_t>(P) * sizeof(int32_t);
     EnsureSharedBuffer(metal_->dev, metal_->gh_a, gh_bytes);
-    EnsureSharedBuffer(metal_->dev, metal_->gh_b, gh_bytes);
+    EnsurePrivateBuffer(metal_->dev, metal_->gh_b, gh_bytes);
     metal_->gh_a_ptr = reinterpret_cast<int32_t*>(metal_->gh_a.contents);
 
     EnsureSharedBuffer(metal_->dev, metal_->active_feats, static_cast<size_t>(num_active) * sizeof(uint32_t));
@@ -2744,17 +2754,17 @@ Tree* MetalVectorTreeLearner::Train(const score_t* gradients, const score_t* hes
         static_cast<size_t>(max_leaves) * static_cast<size_t>(num_active) * 256ULL * static_cast<size_t>(P) * sizeof(int32_t);
     const size_t partial_bytes =
         static_cast<size_t>(num_active) * static_cast<size_t>(root_blocks) * 256ULL * static_cast<size_t>(P) * sizeof(int32_t);
-    EnsureSharedBuffer(metal_->dev, metal_->hist_buf, hist_bytes);
-    EnsureSharedBuffer(metal_->dev, metal_->partial_buf, partial_bytes);
-    EnsureSharedBuffer(metal_->dev, metal_->feat_splits, 2ULL * static_cast<size_t>(num_active) * sizeof(MetalVecFeatSplit));
+    EnsurePrivateBuffer(metal_->dev, metal_->hist_buf, hist_bytes);
+    EnsurePrivateBuffer(metal_->dev, metal_->partial_buf, partial_bytes);
+    EnsurePrivateBuffer(metal_->dev, metal_->feat_splits, 2ULL * static_cast<size_t>(num_active) * sizeof(MetalVecFeatSplit));
     EnsureSharedBuffer(metal_->dev, metal_->leaf_best, static_cast<size_t>(max_leaves) * sizeof(MetalVecFeatSplit));
     EnsureSharedBuffer(metal_->dev, metal_->leaf_states, static_cast<size_t>(max_leaves) * sizeof(MetalVecLeafState));
     EnsureSharedBuffer(metal_->dev, metal_->ctrl, sizeof(MetalVecTreeCtrl));
-    EnsureSharedBuffer(metal_->dev, metal_->part_task, sizeof(MetalVecPartTask));
-    EnsureSharedBuffer(metal_->dev, metal_->part_tiles, static_cast<size_t>(std::max<uint32_t>(1u, max_tiles)) * sizeof(MetalVecPartTile));
-    EnsureSharedBuffer(metal_->dev, metal_->part_bitmask, static_cast<size_t>(std::max<uint32_t>(1u, max_tiles)) * 64ULL * sizeof(uint32_t));
+    EnsurePrivateBuffer(metal_->dev, metal_->part_task, sizeof(MetalVecPartTask));
+    EnsurePrivateBuffer(metal_->dev, metal_->part_tiles, static_cast<size_t>(std::max<uint32_t>(1u, max_tiles)) * sizeof(MetalVecPartTile));
+    EnsurePrivateBuffer(metal_->dev, metal_->part_bitmask, static_cast<size_t>(std::max<uint32_t>(1u, max_tiles)) * 64ULL * sizeof(uint32_t));
     EnsureSharedBuffer(metal_->dev, metal_->split_records, static_cast<size_t>(max_leaves) * sizeof(MetalVecSplitRecord));
-    EnsureSharedBuffer(metal_->dev, metal_->indirect_args, 8ULL * sizeof(MetalVecIndirectArgs));
+    EnsurePrivateBuffer(metal_->dev, metal_->indirect_args, 8ULL * sizeof(MetalVecIndirectArgs));
 
     int32_t* gh_dst = metal_->gh_a_ptr;
     std::vector<int64_t> t_qh(static_cast<size_t>(nthreads), 0);

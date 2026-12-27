@@ -13,6 +13,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <type_traits>
 #include <vector>
 
 #include "../col_sampler.hpp"
@@ -75,16 +76,98 @@ struct MetalEraSubParams {
   uint32_t pad0;
 };
 
+struct MetalEraFeatMeta {
+  uint32_t num_bin;
+  int32_t skip_bin;
+  int32_t monotone_type;
+  int32_t inner_feature;
+};
+static_assert(sizeof(MetalEraFeatMeta) == 16, "MetalEraFeatMeta size mismatch");
+static_assert(std::is_trivially_copyable<MetalEraFeatMeta>::value, "MetalEraFeatMeta must be POD");
+
+struct MetalEraEvalLeaf {
+  uint32_t hist_slot;
+  uint32_t node_count;
+  float node_g_hi;
+  float node_g_lo;
+  float node_h_hi;
+  float node_h_lo;
+  float parent_out_hi;
+  float parent_out_lo;
+  float node_gain_hi;
+  float node_gain_lo;
+  float cmin_hi;
+  float cmin_lo;
+  float cmax_hi;
+  float cmax_lo;
+  uint32_t pad0;
+  uint32_t pad1;
+};
+static_assert(sizeof(MetalEraEvalLeaf) == 64, "MetalEraEvalLeaf size mismatch");
+static_assert(std::is_trivially_copyable<MetalEraEvalLeaf>::value, "MetalEraEvalLeaf must be POD");
+
+struct MetalEraScoreParams {
+  uint32_t num_eval_leaves;
+  uint32_t num_active;
+  uint32_t bin_stride;
+  uint32_t num_buckets;
+  uint32_t req_min_eras;
+  uint32_t mode;
+  uint32_t min_data_in_leaf;
+  uint32_t has_monotone;
+  uint32_t use_bynode;
+  uint32_t pad0;
+  float inv_scale_g_hi;
+  float inv_scale_g_lo;
+  float inv_scale_h_hi;
+  float inv_scale_h_lo;
+  float lambda_l1;
+  float lambda_l2;
+  float max_delta_step;
+  float path_smooth;
+  float min_sum_hessian_hi;
+  float min_sum_hessian_lo;
+  float min_gain_to_split_hi;
+  float min_gain_to_split_lo;
+  float era_split_beta;
+  float era_split_directional_power;
+};
+static_assert(sizeof(MetalEraScoreParams) == 96, "MetalEraScoreParams size mismatch");
+static_assert(std::is_trivially_copyable<MetalEraScoreParams>::value, "MetalEraScoreParams must be POD");
+
+struct MetalEraSplitOut {
+  float primary_hi;
+  float primary_lo;
+  float secondary_hi;
+  float secondary_lo;
+  float pooled_gain_hi;
+  float pooled_gain_lo;
+  uint32_t threshold_bin;
+  int32_t left_g_i;
+  int32_t left_h_i;
+  uint32_t left_count;
+  int32_t default_left;
+  int32_t valid;
+  int32_t inner_feature;
+  uint32_t pad0;
+  uint32_t pad1;
+  uint32_t pad2;
+};
+static_assert(sizeof(MetalEraSplitOut) == 64, "MetalEraSplitOut size mismatch");
+static_assert(std::is_trivially_copyable<MetalEraSplitOut>::value, "MetalEraSplitOut must be POD");
+
 struct MetalObliqueMinMaxParams {
   uint32_t begin;
   uint32_t count;
   uint32_t N_pad;
   uint32_t num_projs;
+  uint32_t blocks_per_proj;
   uint32_t implicit_iota;
   uint32_t pad0;
   uint32_t pad1;
-  uint32_t pad2;
 };
+static_assert(sizeof(MetalObliqueMinMaxParams) == 32, "MetalObliqueMinMaxParams size mismatch");
+static_assert(std::is_trivially_copyable<MetalObliqueMinMaxParams>::value, "MetalObliqueMinMaxParams must be POD");
 
 struct MetalObliqueHistParams {
   uint32_t begin;
@@ -96,6 +179,50 @@ struct MetalObliqueHistParams {
   uint32_t const_hess;
   uint32_t pad0;
 };
+static_assert(sizeof(MetalObliqueHistParams) == 32, "MetalObliqueHistParams size mismatch");
+static_assert(std::is_trivially_copyable<MetalObliqueHistParams>::value, "MetalObliqueHistParams must be POD");
+
+struct MetalObliqueScoreParams {
+  uint32_t num_projs;
+  uint32_t node_count;
+  uint32_t min_data_in_leaf;
+  uint32_t pad0;
+  float node_g_hi;
+  float node_g_lo;
+  float node_h_hi;
+  float node_h_lo;
+  float parent_out_hi;
+  float parent_out_lo;
+  float node_gain_hi;
+  float node_gain_lo;
+  float inv_scale_g_hi;
+  float inv_scale_g_lo;
+  float inv_scale_h_hi;
+  float inv_scale_h_lo;
+  float lambda_l1;
+  float lambda_l2;
+  float max_delta_step;
+  float path_smooth;
+  float min_sum_hessian_hi;
+  float min_sum_hessian_lo;
+  float min_gain_to_split_hi;
+  float min_gain_to_split_lo;
+};
+static_assert(sizeof(MetalObliqueScoreParams) == 96, "MetalObliqueScoreParams size mismatch");
+static_assert(std::is_trivially_copyable<MetalObliqueScoreParams>::value, "MetalObliqueScoreParams must be POD");
+
+struct MetalObliqueSplitOut {
+  float best_gain_hi;
+  float best_gain_lo;
+  float left_max;
+  float right_min;
+  int32_t best_bin;
+  uint32_t nonfin_or_zero_span;
+  uint32_t pad0;
+  uint32_t pad1;
+};
+static_assert(sizeof(MetalObliqueSplitOut) == 32, "MetalObliqueSplitOut size mismatch");
+static_assert(std::is_trivially_copyable<MetalObliqueSplitOut>::value, "MetalObliqueSplitOut must be POD");
 
 /*!
  * \brief Returns Metal Shading Language (MSL) source for advanced training modes:
