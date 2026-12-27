@@ -1816,7 +1816,7 @@ std::unique_ptr<AutoCompressorModel> CompressAuto(const Booster& ref_booster,
     model->cpu_kind_ = (prof.IsSingleOutputAxisAligned() || is_mixed_linear_hybrid)
                            ? CpuBackendKind::kHybrid
                            : CpuBackendKind::kNativeCpu;
-    model->hybrid_shallow_variant_ = (prof.ThresholdDedupRatio() >= 4.0) ? 2 : 1;
+    model->hybrid_shallow_variant_ = 1;
     model->gpu_kind_ = SelectGpuKind(prof, cfg.device_policy, cfg.gpu_backend, cfg.goal);
     model->BuildCpuBackendLocked();
     if (model->gpu_kind_ != GpuBackendKind::kNone &&
@@ -1850,7 +1850,7 @@ std::unique_ptr<AutoCompressorModel> CompressAuto(const Booster& ref_booster,
       // goal == kSpeed
       if (is_mixed_linear_hybrid) {
         model->cpu_kind_ = CpuBackendKind::kHybrid;
-        model->hybrid_shallow_variant_ = (prof.ThresholdDedupRatio() >= 4.0) ? 2 : 1;
+        model->hybrid_shallow_variant_ = 1;
         reason = "Mixed piecewise-constant + linear_tree ensemble: Hybrid CPU partitioning (QuickScorer const + native linear).";
       } else if (!prof.IsSingleOutputAxisAligned()) {
         model->cpu_kind_ = CpuBackendKind::kNativeCpu;
@@ -1861,7 +1861,7 @@ std::unique_ptr<AutoCompressorModel> CompressAuto(const Booster& ref_booster,
       } else if (prof.num_trees_gt_64 > 0) {
         if (prof.IsHeterogeneousForHybrid()) {
           model->cpu_kind_ = CpuBackendKind::kHybrid;
-          model->hybrid_shallow_variant_ = (prof.ThresholdDedupRatio() >= 4.0) ? 2 : 1;
+          model->hybrid_shallow_variant_ = 1;
           reason = "Heterogeneous forest (shallow <=64L + deep >64L): Hybrid CPU partitioning.";
         } else {
           model->cpu_kind_ = CpuBackendKind::kNativeCpu;
@@ -1877,10 +1877,9 @@ std::unique_ptr<AutoCompressorModel> CompressAuto(const Booster& ref_booster,
       } else if (prof.active_features >= 64 && prof.ThresholdDedupRatio() < 12.0) {
         model->cpu_kind_ = CpuBackendKind::kVQuickScorer;
         reason = "Wide forest with low threshold deduplication: AVX2 v-QuickScorer.";
-      } else if (prof.ThresholdDedupRatio() >= 4.0) {
-        model->cpu_kind_ = CpuBackendKind::kRapidScorer;
-        reason = "Shallow forest with high threshold deduplication (>=4.0x): RapidScorer.";
       } else {
+        // RapidScorer is never picked without measuring: v-QuickScorer was faster on every model shape tried,
+        // however many thresholds the trees share (#1149).
         model->cpu_kind_ = CpuBackendKind::kVQuickScorer;
         reason = "Shallow/medium forest: AVX2 v-QuickScorer.";
       }
