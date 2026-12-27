@@ -184,7 +184,9 @@ void CUDASingleGPUTreeLearner::Init(const Dataset* train_data, bool is_constant_
   if (HostIsTegra()) {
     // the load time the prediction router counts is CUDA's start and the library's; training has paid both, and the
     // first GPU prediction after it takes about 2 ms (measured on Thor; on a discrete GPU the router still counts it)
-    CudaPredictorLoadedTracker::Instance().MarkLoaded(gpu_device_id_, gpu_device_id_);
+    // Requests without a device run on the calling thread's current one, device 0 unless the caller chose another: only
+    // training on device 0 makes those warm too.
+    CudaPredictorLoadedTracker::Instance().MarkLoaded(gpu_device_id_, /*active_device_id=*/0);
   }
   if (cuda_tree_stream_ == nullptr) {
     CUDASUCCESS_OR_FATAL(cudaStreamCreate(&cuda_tree_stream_));
