@@ -125,10 +125,11 @@ _LAZY_ATTRS = {
     "DaskLGBMClassifier": ("dask", "DaskFalcataClassifier"),
     "DaskLGBMRanker": ("dask", "DaskFalcataRanker"),
 }
-_LAZY_SUBMODULES = frozenset({"sklearn", "dask", "select"})
+_LAZY_SUBMODULES = frozenset({"sklearn", "dask", "impute", "multilabel", "irf", "grn", "select"})
 
 if _TYPE_CHECKING:
     # let type checkers see the real classes
+    from . import irf
     from .dask import DaskFalcataClassifier, DaskFalcataRanker, DaskFalcataRegressor
     from .sklearn import FalcataClassifier, FalcataModel, FalcataRanker, FalcataRegressor
 
@@ -213,6 +214,9 @@ __all__ = [
     "FitManyBinnedMatrix",
     "FitManyResult",
     "fit_many",
+    "impute",
+    "multilabel",
+    "grn",
     "select",
     "EBMRegressor",
     "EBMClassifier",
@@ -304,4 +308,5 @@ __all__ = [
     "plot_metric",
     "plot_tree",
     "create_tree_digraph",
+    "irf",
 ]

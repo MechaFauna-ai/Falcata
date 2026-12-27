@@ -392,9 +392,35 @@ void RunFitManyCPU(const FitManyBinnedMatrix& binned,
           best.left_h = 0.0;
           best.left_cnt = 0;
 
-          for (int32_t ck = 0; ck < mtry; ++ck) {
-            const int32_t slot_idx = FMSampleNodeFeatureSlot(ck, n_avail, mtry, seed, tree_id, nid);
-            const int32_t feat_out = avail_feats[static_cast<size_t>(slot_idx)];
+          // Optional Efraimidis-Spirakis weighted without-replacement feature sampling for iRF.
+          std::vector<int32_t> weighted_cands;
+          int32_t n_cands_eff = mtry;
+          if (input.feature_weights != nullptr) {
+            std::vector<std::pair<double, int32_t>> keys;
+            keys.reserve(static_cast<size_t>(n_avail));
+            for (int32_t ai = 0; ai < n_avail; ++ai) {
+              const int32_t feat_idx = avail_feats[static_cast<size_t>(ai)];
+              const double w = (feat_idx >= 0 && feat_idx < n_feat_out) ? input.feature_weights[feat_idx] : 0.0;
+              if (w > 0.0) {
+                keys.emplace_back(FMWeightedFeatKey(feat_idx, w, seed, tree_id, nid), feat_idx);
+              }
+            }
+            const int32_t k_take = std::min<int32_t>(mtry, static_cast<int32_t>(keys.size()));
+            if (k_take > 0) {
+              std::partial_sort(keys.begin(), keys.begin() + k_take, keys.end());
+              weighted_cands.resize(static_cast<size_t>(k_take));
+              for (int32_t k = 0; k < k_take; ++k) {
+                weighted_cands[static_cast<size_t>(k)] = keys[static_cast<size_t>(k)].second;
+              }
+            }
+            n_cands_eff = k_take;
+          }
+
+          for (int32_t ck = 0; ck < n_cands_eff; ++ck) {
+            const int32_t feat_out =
+                (input.feature_weights != nullptr)
+                    ? weighted_cands[static_cast<size_t>(ck)]
+                    : avail_feats[static_cast<size_t>(FMSampleNodeFeatureSlot(ck, n_avail, mtry, seed, tree_id, nid))];
             const bool is_perm = (feat_out >= n_features);
             const int32_t real_f = is_perm ? (feat_out - n_features) : feat_out;
             const int32_t nbins = binned.num_bins[static_cast<size_t>(real_f)];
@@ -502,6 +528,7 @@ void RunFitManyCPU(const FitManyBinnedMatrix& binned,
         tree.bin_thr = node_thr;
         tree.default_left = node_def_left;
         tree.value = node_val;
+        tree.leaf_count = node_cnt;
         tree.split_threshold.assign(static_cast<size_t>(heap_size), 0.0);
         for (int32_t nid = 0; nid < heap_size; ++nid) {
           const int32_t f_out = node_feat[static_cast<size_t>(nid)];

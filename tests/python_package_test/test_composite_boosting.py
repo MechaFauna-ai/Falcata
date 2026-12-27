@@ -384,3 +384,189 @@ def test_composite_review_regressions(tmp_path):
     assert comp_l2.lower_bound() <= float(np.min(p_l2)) + 1e-9
     with pytest.raises(ValueError, match="integer"):
         flc.Booster.create_composite_l2_stack(b_l1, b_l2, weights=[0.5, 0.5], top_col_indices=[0.5])  # type: ignore[list-item]
+
+
+def test_rff_kernel_to_from_bytes_roundtrip():
+    """RFFKernelModel.to_bytes / from_bytes round-trip cleanly for regression, binary, and multiclass."""
+    X, y_reg, y_bin, _, y_mc = _make_data(220, 5, seed=1136)
+    fids = np.arange(len(X), dtype=np.int32) % 3
+    for task, y, nc in [("regression", y_reg, 1), ("binary", y_bin, 1), ("multiclass", y_mc, 3)]:
+        m = flc.RFFKernelModel(task=task, num_class=nc, n_rff=32, seed=17).fit_cv(X[:160], y[:160], fids[:160])
+        raw = m.to_bytes()
+        assert raw[:4] == b"FLRF"
+        assert raw == m.to_bytes()  # deterministic
+        rt = flc.RFFKernelModel.from_bytes(raw)
+        np.testing.assert_allclose(rt.predict(X[160:]), m.predict(X[160:]), rtol=1e-12, atol=1e-12)
+        np.testing.assert_allclose(
+            rt.predict(X[160:], raw_score=True), m.predict(X[160:], raw_score=True), rtol=1e-12, atol=1e-12
+        )
+    with pytest.raises(flc.basic.FalcataError, match="buffer too small"):
+        flc.RFFKernelModel.from_bytes(b"FLRF\x01\x00\x00\x00truncated")
+
+
+def test_composite_hybrid_all_terms_flcc_v2_and_pandas_cats(tmp_path):
+    """Native FLCC v2 kHybridAdditive combines GBDT + clipped linear + log1p + RFF + TabM neural + temperature."""
+    pd = pytest.importorskip("pandas")
+    rng = np.random.default_rng(11362)
+    n_tr, n_te = 220, 50
+    x_num = rng.standard_normal((n_tr + n_te, 4)).astype(np.float32)
+    c0_codes = rng.integers(0, 3, size=n_tr + n_te)
+    c0 = pd.Categorical([["A", "B", "C"][i] for i in c0_codes], categories=["A", "B", "C"])
+    df = pd.DataFrame({f"x{i}": x_num[:, i] for i in range(4)})
+    df["c0"] = c0
+    z = 0.7 * x_num[:, 0] - 0.5 * x_num[:, 1] + 0.3 * x_num[:, 2] * x_num[:, 3] + 0.4 * (c0_codes == 1)
+    y_pos = np.exp(np.clip(0.4 * z, -2.0, 2.0)).astype(np.float32)
+    y_log = np.log1p(y_pos).astype(np.float32)
+    df_tr, df_te = df.iloc[:n_tr].copy(), df.iloc[n_tr:].copy()
+    df_te.iloc[0, 1] = np.nan
+    df_te.iloc[1, 4] = np.nan
+
+    b_prim = flc.train(
+        {"objective": "regression", "num_leaves": 7, "verbosity": -1}, flc.Dataset(df_tr, label=y_pos[:n_tr]), 8
+    )
+    b_lin = flc.train(
+        {
+            "objective": "regression",
+            "linear_tree": True,
+            "linear_lambda": 0.2,
+            "num_leaves": 5,
+            "min_data_in_leaf": 15,
+            "verbosity": -1,
+        },
+        flc.Dataset(df_tr, label=y_pos[:n_tr], params={"linear_tree": True}),
+        5,
+    )
+    b_log = flc.train(
+        {"objective": "regression", "num_leaves": 6, "verbosity": -1}, flc.Dataset(df_tr, label=y_log[:n_tr]), 8
+    )
+    fids = np.arange(n_tr, dtype=np.int32) % 3
+    rff = flc.RFFKernelModel(task="regression", n_rff=24, seed=11).fit_cv(x_num[:n_tr], y_pos[:n_tr], fids)
+    nt = flc.NeuralTabularModel(
+        task="regression", k_members=2, hidden_dim=24, max_epochs=12, device_type="cpu", seed=13
+    ).fit_cv(x_num[:n_tr], c0_codes[:n_tr, None].astype(np.int32), y_pos[:n_tr], fids)
+
+    hyb = flc.Booster.create_composite_hybrid(
+        num_raw_features=5,
+        primary=b_prim,
+        linear=b_lin,
+        linear_weight=0.25,
+        linear_clip_bounds=(-0.5, 4.0),
+        log1p_terms=[(b_log, 0.3, 1.07, -1.5, 2.5)],
+        rff_model=rff,
+        rff_weight=0.2,
+        rff_col_indices=[0, 1, 2, 3],
+        neural_terms=[(nt, 0.15, [0, 1, 2, 3], [4])],
+        scalar_intercept=0.12,
+        objective="regression",
+    )
+    assert hyb.is_composite is True
+    assert hyb.composite_kind == "hybrid_additive"
+
+    te_codes = df_te["c0"].cat.codes.to_numpy(dtype=np.int32)[:, None]
+    te_num = df_te[["x0", "x1", "x2", "x3"]].to_numpy(dtype=np.float32)
+    ref = (
+        b_prim.predict(df_te, raw_score=True)
+        + 0.25 * np.clip(b_lin.predict(df_te, raw_score=True), -0.5, 4.0)
+        + 0.3 * (np.exp(np.clip(b_log.predict(df_te, raw_score=True), -1.5, 2.5)) * 1.07 - 1.0)
+        + 0.2 * rff.predict(te_num, raw_score=True)
+        + 0.15 * nt.predict(te_num, te_codes, raw_score=True)
+        + 0.12
+    )
+    p_hyb = hyb.predict(df_te)
+    np.testing.assert_allclose(p_hyb, ref, rtol=1e-10, atol=1e-10)
+
+    # FLCC v2 binary file save/load preserves pandas_categorical even when test categories are reordered.
+    bin_path = tmp_path / "hyb.falb"
+    txt_path = tmp_path / "hyb.txt"
+    hyb.save_model(str(bin_path), format="falb")
+    hyb.save_model(str(txt_path), format="txt")
+    raw_bin = bin_path.read_bytes()
+    assert raw_bin[:4] == b"FLCC"
+    assert int.from_bytes(raw_bin[4:8], "little") == 2
+
+    df_te_rev = df_te.copy()
+    df_te_rev["c0"] = pd.Categorical([None if pd.isna(v) else str(v) for v in df_te["c0"]], categories=["C", "B", "A"])
+    rt_bin = flc.Booster(model_file=str(bin_path))
+    rt_txt = flc.Booster(model_file=str(txt_path))
+    assert rt_bin.composite_kind == "hybrid_additive"
+    assert rt_bin.pandas_categorical == [["A", "B", "C"]]
+    np.testing.assert_allclose(rt_bin.predict(df_te_rev), p_hyb, rtol=1e-11, atol=1e-11)
+    np.testing.assert_allclose(rt_txt.predict(df_te_rev), p_hyb, rtol=1e-8, atol=1e-8)
+
+    # Pickle + AutoCompressor + .flca round-trip.
+    np.testing.assert_allclose(pickle.loads(pickle.dumps(hyb)).predict(df_te_rev), p_hyb, rtol=1e-11, atol=1e-11)
+    cm = flc.compress(hyb, method="auto")
+    assert cm.cpu_method == "composite"
+    assert cm.plan["composite_kind"] == "hybrid_additive"
+    np.testing.assert_allclose(cm.predict(df_te_rev), p_hyb, rtol=1e-5, atol=1e-5)
+    cm_rt = flc.AutoCompressedModel.from_bytes(cm.to_bytes())
+    np.testing.assert_allclose(cm_rt.predict(df_te_rev), p_hyb, rtol=1e-5, atol=1e-5)
+
+
+def test_composite_hybrid_review_regressions():
+    """Regression tests for dual-review findings (RFF col_indices/shape validation, handle type checks, DataFrame order/strings, compressed kwargs)."""
+    pd = pytest.importorskip("pandas")
+    rng = np.random.default_rng(11368)
+    n_tr, n_te = 160, 40
+    X = rng.standard_normal((n_tr + n_te, 4)).astype(np.float32)
+    y = (1.2 * X[:, 0] - 0.7 * X[:, 1] + 0.4 * X[:, 2]).astype(np.float32)
+    fids = np.arange(n_tr, dtype=np.int32) % 3
+
+    # 1) RFFKernelModel.to_bytes / from_bytes preserves col_indices_ and rejects mismatched shapes.
+    rff = flc.RFFKernelModel(task="regression", n_rff=16, seed=7).fit_cv(X[:n_tr, [2, 0, 1]], y[:n_tr], fids)
+    raw = rff.to_bytes(col_indices=[2, 0, 1])
+    rff_rt = flc.RFFKernelModel.from_bytes(raw)
+    assert rff_rt.col_indices_ == [2, 0, 1]
+    hyb_from_raw = flc.Booster.create_composite_hybrid(num_raw_features=4, rff_model=raw, rff_weight=1.0)
+    hyb_from_rt = flc.Booster.create_composite_hybrid(num_raw_features=4, rff_model=rff_rt, rff_weight=1.0)
+    np.testing.assert_allclose(hyb_from_rt.predict(X[n_tr:]), hyb_from_raw.predict(X[n_tr:]), rtol=1e-12, atol=1e-12)
+
+    rff_bad = flc.RFFKernelModel.from_bytes(raw)
+    rff_bad.mu_ = np.zeros(1, dtype=np.float64)
+    with pytest.raises(flc.basic.FalcataError, match="inconsistent shapes"):
+        rff_bad.to_bytes()
+
+    # 2) Passing a Booster instead of NeuralTabularModel as a neural term must raise TypeError.
+    b_reg = flc.train(
+        {"objective": "regression", "num_leaves": 5, "verbosity": -1}, flc.Dataset(X[:n_tr], label=y[:n_tr]), 4
+    )
+    with pytest.raises(TypeError, match="NeuralTabularModel"):
+        flc.Booster.create_composite_hybrid(num_raw_features=4, neural_terms=[(b_reg, 1.0, [0, 1, 2, 3], [])])
+
+    # 3) DiverseEnsemble with RFF/neural validates DataFrame feature names, handles reordered columns,
+    #    handles object-typed categorical strings before & after compress("auto"), and rejects pred_leaf after compress.
+    cats = pd.Categorical(rng.choice(["red", "green", "blue"], size=n_tr + n_te), categories=["red", "green", "blue"])
+    df = pd.DataFrame({"a": X[:, 0], "b": X[:, 1], "c": X[:, 2], "cat": cats})
+    ens = flc.DiverseEnsemble(
+        task="regression",
+        specs=[],
+        preset="fast",
+        nfold=3,
+        include_oblique=False,
+        include_linear_trees=False,
+        rff_kernel=True,
+        rff_n_features=24,
+        neural_tabular=True,
+        neural_k=2,
+        neural_hidden_dim=24,
+        neural_max_epochs=10,
+        device_type="cpu",
+        seed=42,
+    ).fit(df.iloc[:n_tr], y[:n_tr])
+    df_te = df.iloc[n_tr:].copy()
+    p_ref = ens.predict(df_te)
+    df_swapped = df_te[["b", "a", "c", "cat"]].copy()
+    with pytest.raises(flc.basic.FalcataError, match="feature names"):
+        ens.predict(df_swapped, validate_features=True)
+    np.testing.assert_allclose(ens.predict(df_swapped), p_ref, rtol=1e-10, atol=1e-10)
+
+    df_obj = df_te.copy()
+    df_obj["cat"] = df_obj["cat"].astype(object)
+    np.testing.assert_allclose(ens.predict(df_obj), p_ref, rtol=1e-10, atol=1e-10)
+
+    ens.compress("auto")
+    np.testing.assert_allclose(ens.predict(df_te), p_ref, rtol=1e-6, atol=1e-6)
+    np.testing.assert_allclose(ens.predict(df_obj), p_ref, rtol=1e-6, atol=1e-6)
+    np.testing.assert_allclose(ens.predict(df_swapped), p_ref, rtol=1e-6, atol=1e-6)
+    with pytest.raises(ValueError, match="pred_leaf"):
+        ens.predict(df_te, pred_leaf=True)

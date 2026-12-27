@@ -1214,3 +1214,39 @@ def test_sparse_oblique_mhld_cpu_cuda_parity_and_validation():
                 flc.Dataset(X, label=y),
                 num_boost_round=1,
             )
+
+
+def _oblique_model():
+    rng = np.random.default_rng(0)
+    X = rng.normal(size=(1500, 5))
+    y = (X[:, 0] * X[:, 1] + X[:, 2] > 0).astype(int)
+    params = {"objective": "binary", "split_axis": "sparse_oblique", "num_leaves": 7, "device_type": "cpu"}
+    return flc.train({**params, "num_threads": 2, "verbose": -1}, flc.Dataset(X, label=y), 15), X
+
+
+def test_sparse_oblique_text_model_is_refused_by_readers_without_oblique_support():
+    # LightGBM ignores lines it does not know but requires split_feature, so oblique trees must not write one (#1153)
+    booster, X = _oblique_model()
+    # with a tree_sizes line LightGBM parses in parallel, and the error would end the process instead of raising
+    assert "\ntree_sizes=" not in booster.model_to_string()
+    assert "\noblique_tree_sizes=" in booster.model_to_string()
+    trees = booster.model_to_string().split("\nend of trees")[0].split("\nTree=")[1:]
+    assert any("num_oblique=" in t for t in trees)
+    for tree in trees:
+        assert ("\nsplit_feature=" in tree) == ("\nnum_oblique=" not in tree)
+
+    lightgbm = pytest.importorskip("lightgbm")
+    with pytest.raises(lightgbm.basic.LightGBMError, match="split_feature"):
+        lightgbm.Booster(model_str=booster.model_to_string())
+
+
+def test_sparse_oblique_text_model_from_before_1_5_still_loads():
+    booster, X = _oblique_model()
+    text = booster.model_to_string()
+    # the old writer used split_feature= in every tree; without tree_sizes= the blocks are found by scanning
+    old = "\n".join(line for line in text.split("\n") if not line.startswith("oblique_tree_sizes="))
+    old = old.replace("\noblique_split_feature=", "\nsplit_feature=")
+    assert old.count("\nsplit_feature=") == booster.num_trees()
+    loaded = flc.Booster(model_str=old)
+    np.testing.assert_array_equal(loaded.predict(X), booster.predict(X))
+    assert loaded.model_to_string().count("\noblique_split_feature=") == text.count("\noblique_split_feature=")

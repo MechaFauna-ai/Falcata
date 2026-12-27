@@ -32,12 +32,12 @@ class SampleStrategy {
   virtual ~SampleStrategy() {
     #ifdef USE_CUDA
     if (cuda_bag_pinned_cnt_ != nullptr) {
-      (void)cudaFreeHost(cuda_bag_pinned_cnt_);
+      (void)FreePinnedHost(cuda_bag_pinned_cnt_);
       cuda_bag_pinned_cnt_ = nullptr;
       cuda_bag_mapped_cnt_device_ = nullptr;
     }
     if (cuda_row_mult_pinned_meta_ != nullptr) {
-      (void)cudaFreeHost(cuda_row_mult_pinned_meta_);
+      (void)FreePinnedHost(cuda_row_mult_pinned_meta_);
       cuda_row_mult_pinned_meta_ = nullptr;
       cuda_row_mult_mapped_meta_device_ = nullptr;
     }
@@ -57,6 +57,40 @@ class SampleStrategy {
   }
 
   virtual void ResetSampleConfig(const Config* config, bool is_change_dataset) = 0;
+
+  struct BaggingStateSnapshot {
+    std::vector<Random> bagging_rands;
+    int bagging_rands_seed = 0;
+    std::vector<data_size_t, Common::AlignmentAllocator<data_size_t, kAlignedSize>> bag_data_indices;
+    data_size_t bag_data_cnt = 0;
+    bool need_re_bagging = false;
+    bool need_release_bag = false;
+  };
+
+  virtual bool SnapshotBaggingState(BaggingStateSnapshot* /*out*/) const { return false; }
+
+  virtual bool SnapshotBaggingMeta(std::vector<Random>* /*out_rands*/,
+                                   int* /*out_seed*/,
+                                   data_size_t* /*out_bag_cnt*/,
+                                   bool* /*out_need_re_bagging*/,
+                                   bool* /*out_need_release_bag*/) const {
+    return false;
+  }
+
+  virtual void RestoreBaggingState(const BaggingStateSnapshot& /*snap*/, TreeLearner* /*tree_learner*/) {}
+
+  virtual void SyncLearnerBag(TreeLearner* tree_learner) {
+    if (tree_learner == nullptr) {
+      return;
+    }
+    if (!is_use_subset_) {
+      const data_size_t* ptr = (!bag_data_indices_.empty() && bag_data_cnt_ < num_data_)
+                                   ? bag_data_indices_.data()
+                                   : nullptr;
+      const data_size_t cnt = (ptr != nullptr) ? bag_data_cnt_ : num_data_;
+      tree_learner->SetBaggingData(nullptr, ptr, cnt);
+    }
+  }
 
   bool is_use_subset() const { return is_use_subset_; }
 

@@ -14,6 +14,7 @@
 #include <vector>
 
 #include "../ibug.hpp"
+#include "../predict_device_router.hpp"
 
 namespace Falcata {
 
@@ -334,6 +335,7 @@ void IBUGIndex::ComputeTopKCUDA(const int32_t* query_leaves,
   } restorer{prev_dev};
 
   CUDASUCCESS_OR_FATAL(cudaSetDevice(gpu_device_id));
+  CudaPredictorLoadedTracker::Instance().MarkLoadedIfTegra(gpu_device_id);
 
   // Acquire ref-counted immutable cache snapshot under mutex, then release immediately
   // so concurrent queries on the same IBUGIndex do not serialize on kernel execution or host sort.

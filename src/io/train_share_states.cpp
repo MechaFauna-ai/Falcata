@@ -6,6 +6,7 @@
  */
 
 #include <Falcata/train_share_states.h>
+#include <Falcata/utils/sse2_neon.h>
 
 #include <algorithm>
 #include <cstring>
@@ -29,10 +30,19 @@
 #define FALCATA_TSS_USE_AVX2_STATIC 0
 #define FALCATA_TSS_USE_AVX2_RUNTIME 0
 #define FALCATA_TSS_USE_SSE2 1
+#elif FALCATA_SSE2_NEON
+#define FALCATA_TSS_USE_AVX2_STATIC 0
+#define FALCATA_TSS_USE_AVX2_RUNTIME 0
+#define FALCATA_TSS_USE_SSE2 1
 #else
 #define FALCATA_TSS_USE_AVX2_STATIC 0
 #define FALCATA_TSS_USE_AVX2_RUNTIME 0
 #define FALCATA_TSS_USE_SSE2 0
+#endif
+
+#if defined(__aarch64__) && defined(__ARM_NEON) && !defined(__ARM_BIG_ENDIAN)
+static_assert(FALCATA_SSE2_NEON == 1 && FALCATA_TSS_USE_SSE2 == 1,
+              "ARM64 NEON SIMD path must be enabled for HistMergeDoubleRange");
 #endif
 
 #if defined(_MSC_VER)

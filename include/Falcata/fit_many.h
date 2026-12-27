@@ -67,6 +67,7 @@ struct FitManyTree {
   std::vector<uint8_t> default_left;
   std::vector<double> value;      // leaf value (or split threshold in original float64 space for external prediction)
   std::vector<double> split_threshold;  // float64 threshold for external X_new prediction
+  std::vector<int32_t> leaf_count;      // sample count reaching each node (used for iRF path weighting)
 };
 
 /*! \brief Optional retained ensemble collection returned when keep_models=1. */
@@ -106,6 +107,8 @@ struct FitManyBatchInput {
   // Optional test matrix (pre-binned or raw float32 row-major [n_test, n_features]) for streaming test predictions.
   int32_t n_test = 0;
   const float* x_test = nullptr;
+  // Optional per-feature non-negative sampling weights (length n_features_out); nullptr => uniform Feistel sampling.
+  const double* feature_weights = nullptr;
 };
 
 /*! \brief Streaming outputs filled by RunFitMany. */
@@ -151,6 +154,50 @@ void PredictFitManyModelSet(const FitManyModelSet& model_set,
                             int32_t raw_score,
                             int32_t num_threads,
                             double* out_preds);  // shape [n_models, n_rows]
+
+/*! \brief CSR representation of all root-to-leaf decision paths exported from a FitManyModelSet. */
+struct FitManyExportedPaths {
+  int32_t n_paths = 0;
+  std::vector<int32_t> model_idx;    // [n_paths] replicate / model index
+  std::vector<int32_t> tree_idx;     // [n_paths] tree index within model
+  std::vector<double> leaf_value;    // [n_paths] leaf prediction (probability for binary RF, mean for regression)
+  std::vector<int32_t> leaf_weight;  // [n_paths] leaf sample multiplicity (size)
+  std::vector<int32_t> indptr;       // [n_paths + 1] CSR offsets into features & signs
+  std::vector<int32_t> features;     // sorted unique feature indices (or (feat, sign) entries) along root-to-leaf path
+  std::vector<int8_t> signs;         // +1 for right branch (> threshold), -1 for left branch (<= threshold)
+};
+
+/*! \brief Candidate interaction recovered by Generalized Random Intersection Trees (gRIT). */
+struct GeneralizedRITInteraction {
+  std::vector<int32_t> items;  // feature indices (unsigned) or 2*f + (sign>0 ? 1 : 0) (signed)
+  double stability = 0.0;      // fraction of bootstrap replicates in which gRIT recovered this interaction
+  double prevalence = 0.0;     // weighted fraction of target-class leaf paths containing this interaction
+  double precision = 0.0;      // weighted mean leaf_value over all leaf paths containing this interaction
+};
+
+/*! \brief Export all reachable root-to-leaf decision paths from a retained FitManyModelSet. */
+void ExportFitManyPaths(const FitManyModelSet& model_set, FitManyExportedPaths* out);
+
+/*! \brief Run Generalized Random Intersection Trees (Basu et al. 2018 PNAS) across B bootstrap replicates. */
+void RunGeneralizedRIT(int32_t n_models,
+                       int32_t n_paths,
+                       const int32_t* path_model_idx,
+                       const int32_t* path_leaf_weight,
+                       const double* path_leaf_value,
+                       const int32_t* path_indptr,
+                       const int32_t* path_features,
+                       const int8_t* path_signs,
+                       double target_threshold,
+                       int32_t signed_interactions,
+                       int32_t n_rit_trees,
+                       int32_t rit_depth,
+                       int32_t n_child,
+                       int32_t min_inter_size,
+                       int32_t max_inter_size,
+                       int32_t max_interactions,
+                       uint32_t seed,
+                       int32_t num_threads,
+                       std::vector<GeneralizedRITInteraction>* out_interactions);
 
 }  // namespace Falcata
 

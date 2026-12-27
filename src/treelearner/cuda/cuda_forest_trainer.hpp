@@ -41,6 +41,8 @@ class CUDAForestTrainer {
     data_size_t bag_cnt;
     const score_t* gradients;
     const score_t* hessians;
+    /*! \brief the tree's class: its quant_ef residuals (-1: by the discretizer counter) */
+    int quant_ef_slot = -1;
   };
 
   /*! \brief main_learner: the booster's learner (slot 0); nullptr unless it is the single-GPU CUDA learner */

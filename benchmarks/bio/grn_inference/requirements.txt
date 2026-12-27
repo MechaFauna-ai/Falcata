@@ -1,0 +1,8 @@
+# Pinned benchmark environment for Feature 1 (GRN inference: GENIE3, GRNBoost2, SCENIC+)
+numpy==2.3.5
+scipy==1.17.1
+pandas==2.3.3
+scikit-learn==1.9.1
+anndata==0.13.5
+# Reference arboreto environment in /mnt/drive2/falcata-bio-envs/pyscenic-sk102:
+#   arboreto 0.1.6, scikit-learn 1.0.2, dask

@@ -175,60 +175,74 @@ __global__ void FairGBMConvertOutputKernel(const data_size_t num_data,
 void CUDAFairGBMLoss::LaunchGetGradientsKernel(const double* scores,
                                                score_t* gradients,
                                                score_t* hessians) const {
-  if (!need_train_ || num_data_ <= 0) {
+  if (!need_train_) {
     return;
   }
   // 1. Fused primal gradient & Hessian kernel using CURRENT COMMITTED cuda_primal_coeffs_.
-  const int num_blocks = CUDABlockCount(num_data_, kGradBlockSize);
-  if (cuda_weights_ == nullptr) {
-    FairGBMGetGradientsKernel<false><<<num_blocks, kGradBlockSize>>>(
-        scores, cuda_labels_, nullptr, cuda_constraint_groups_, cuda_primal_coeffs_.RawData(),
-        num_data_, sigmoid_, gradients, hessians);
-  } else {
-    FairGBMGetGradientsKernel<true><<<num_blocks, kGradBlockSize>>>(
-        scores, cuda_labels_, cuda_weights_, cuda_constraint_groups_, cuda_primal_coeffs_.RawData(),
-        num_data_, sigmoid_, gradients, hessians);
+  if (num_data_ > 0) {
+    const int num_blocks = CUDABlockCount(num_data_, kGradBlockSize);
+    if (cuda_weights_ == nullptr) {
+      FairGBMGetGradientsKernel<false><<<num_blocks, kGradBlockSize>>>(
+          scores, cuda_labels_, nullptr, cuda_constraint_groups_, cuda_primal_coeffs_.RawData(),
+          num_data_, sigmoid_, gradients, hessians);
+    } else {
+      FairGBMGetGradientsKernel<true><<<num_blocks, kGradBlockSize>>>(
+          scores, cuda_labels_, cuda_weights_, cuda_constraint_groups_, cuda_primal_coeffs_.RawData(),
+          num_data_, sigmoid_, gradients, hessians);
+    }
+    CUDASUCCESS_OR_FATAL(cudaGetLastError());
   }
-  CUDASUCCESS_OR_FATAL(cudaGetLastError());
 
   // 2. Stage dual ascent update lambda^(t+1) from current scores z^(t) (committed by OnCommitIter).
-  if (multiplier_lr_ <= 0.0 || total_stats_blocks_ <= 0) {
+  if (multiplier_lr_ <= 0.0 || (total_stats_blocks_ <= 0 && nccl_communicator_ == nullptr)) {
     has_staged_dual_ = false;
     return;
   }
   std::vector<double> host_group_stats(static_cast<size_t>(num_groups_) * 3, 0.0);
-  if (cuda_weights_ == nullptr) {
-    if (use_hard_dual_) {
-      FairGBMGroupStatsStage1Kernel<false, true><<<total_stats_blocks_, kStatsBlockSize>>>(
-          scores, cuda_labels_, nullptr, cuda_group_rows_.RawData(),
-          cuda_block_starts_.RawData(), cuda_block_ends_.RawData(),
-          sigmoid_, threshold_, cuda_block_partials_.RawData());
+  if (total_stats_blocks_ > 0) {
+    if (cuda_weights_ == nullptr) {
+      if (use_hard_dual_) {
+        FairGBMGroupStatsStage1Kernel<false, true><<<total_stats_blocks_, kStatsBlockSize>>>(
+            scores, cuda_labels_, nullptr, cuda_group_rows_.RawData(),
+            cuda_block_starts_.RawData(), cuda_block_ends_.RawData(),
+            sigmoid_, threshold_, cuda_block_partials_.RawData());
+      } else {
+        FairGBMGroupStatsStage1Kernel<false, false><<<total_stats_blocks_, kStatsBlockSize>>>(
+            scores, cuda_labels_, nullptr, cuda_group_rows_.RawData(),
+            cuda_block_starts_.RawData(), cuda_block_ends_.RawData(),
+            sigmoid_, threshold_, cuda_block_partials_.RawData());
+      }
     } else {
-      FairGBMGroupStatsStage1Kernel<false, false><<<total_stats_blocks_, kStatsBlockSize>>>(
-          scores, cuda_labels_, nullptr, cuda_group_rows_.RawData(),
-          cuda_block_starts_.RawData(), cuda_block_ends_.RawData(),
-          sigmoid_, threshold_, cuda_block_partials_.RawData());
+      if (use_hard_dual_) {
+        FairGBMGroupStatsStage1Kernel<true, true><<<total_stats_blocks_, kStatsBlockSize>>>(
+            scores, cuda_labels_, cuda_weights_, cuda_group_rows_.RawData(),
+            cuda_block_starts_.RawData(), cuda_block_ends_.RawData(),
+            sigmoid_, threshold_, cuda_block_partials_.RawData());
+      } else {
+        FairGBMGroupStatsStage1Kernel<true, false><<<total_stats_blocks_, kStatsBlockSize>>>(
+            scores, cuda_labels_, cuda_weights_, cuda_group_rows_.RawData(),
+            cuda_block_starts_.RawData(), cuda_block_ends_.RawData(),
+            sigmoid_, threshold_, cuda_block_partials_.RawData());
+      }
     }
+    CUDASUCCESS_OR_FATAL(cudaGetLastError());
+    const int stage2_threads = 128;
+    const int stage2_blocks = CUDABlockCount(num_groups_, stage2_threads);
+    FairGBMGroupStatsStage2Kernel<<<stage2_blocks, stage2_threads>>>(
+        cuda_block_partials_.RawData(), cuda_group_block_offsets_.RawData(),
+        num_groups_, cuda_group_stats_.RawData());
+    CUDASUCCESS_OR_FATAL(cudaGetLastError());
   } else {
-    if (use_hard_dual_) {
-      FairGBMGroupStatsStage1Kernel<true, true><<<total_stats_blocks_, kStatsBlockSize>>>(
-          scores, cuda_labels_, cuda_weights_, cuda_group_rows_.RawData(),
-          cuda_block_starts_.RawData(), cuda_block_ends_.RawData(),
-          sigmoid_, threshold_, cuda_block_partials_.RawData());
-    } else {
-      FairGBMGroupStatsStage1Kernel<true, false><<<total_stats_blocks_, kStatsBlockSize>>>(
-          scores, cuda_labels_, cuda_weights_, cuda_group_rows_.RawData(),
-          cuda_block_starts_.RawData(), cuda_block_ends_.RawData(),
-          sigmoid_, threshold_, cuda_block_partials_.RawData());
-    }
+    CUDASUCCESS_OR_FATAL(cudaMemset(cuda_group_stats_.RawData(), 0,
+                                    static_cast<size_t>(num_groups_) * 3 * sizeof(double)));
   }
-  CUDASUCCESS_OR_FATAL(cudaGetLastError());
-  const int stage2_threads = 128;
-  const int stage2_blocks = CUDABlockCount(num_groups_, stage2_threads);
-  FairGBMGroupStatsStage2Kernel<<<stage2_blocks, stage2_threads>>>(
-      cuda_block_partials_.RawData(), cuda_group_block_offsets_.RawData(),
-      num_groups_, cuda_group_stats_.RawData());
-  CUDASUCCESS_OR_FATAL(cudaGetLastError());
+#ifdef USE_NCCL
+  if (nccl_communicator_ != nullptr) {
+    NCCLAllReduce<double>(cuda_group_stats_.RawDataReadOnly(), cuda_group_stats_.RawData(),
+                          static_cast<size_t>(num_groups_) * 3, ncclFloat64, ncclSum,
+                          nccl_communicator_, nullptr);
+  }
+#endif  // USE_NCCL
   CopyFromCUDADeviceToHost<double>(host_group_stats.data(), cuda_group_stats_.RawData(),
                                    host_group_stats.size(), __FILE__, __LINE__);
   StageDualUpdate(host_group_stats);

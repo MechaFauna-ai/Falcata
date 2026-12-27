@@ -1620,7 +1620,7 @@ round: 0.05-0.13 s on the GPU against 0.2-1.4 s on the CPU, even on the first ca
 **The rule.** `predict(device=None)` on a host array of a `device_type="cuda"` model now estimates both predictors'
 time and picks the GPU only when its estimate times 1.3 is below the CPU's and the call's device buffers (its rows and
 result, one chunk) are at most 256 MiB and at most a tenth of the free device memory (`basic._auto_cuda_estimate`,
-constants in `basic._AUTO_CUDA_COST`). A tenth rather than the predictor's own single-chunk limit of an eighth leaves
+constants in `src/boosting/predict_device_router.hpp`). A tenth rather than the predictor's own single-chunk limit of an eighth leaves
 room for the model it packs before it sizes the chunk. CUDA is touched last: a request over 256 MiB, or one the
 CPU wins even against a warm GPU with the model packed, is decided from the model and the array without any CUDA call
 (not even the probe for a usable device), so a process that predicts on the CPU never initializes CUDA and can still
@@ -1636,7 +1636,11 @@ TreeSHAP's cost is not the split count, and its device scratch (up to 1 GiB) is 
 The split nodes per row come from the model (`FLC_BoosterCUDAPredictCostInputs`): per tree, the training rows through
 its split nodes over the rows at its root, summed over the predicted iterations. **These constants were measured on one
 machine** (an RTX 5090 with a 16-core Ryzen 9 9950X3D); on other hardware the rule can miss a speedup or, less likely
-with the margin, pick the slower side. `device="cuda"` and `device="cpu"` choose explicitly and are unchanged:
+with the margin, pick the slower side. NVIDIA Tegra SoCs (Jetson), recognized from sysfs without touching CUDA, have
+their own constants, measured on a Jetson AGX Thor: 8 ns per split node and 0.5 ns per value on the CPU; 200 ms for the
+first prediction of a process that has not trained on the GPU (2 ms after training, not counted), 0.3 ms per call
+(0.08 ms while the GPU is busy, about 1 ms once its clock has dropped between calls), 50 GB/s and 1e10 split nodes per
+second. `FLC_GetAutoCudaCostDefaults` returns the constants in use. `device="cuda"` and `device="cpu"` choose explicitly and are unchanged:
 `device="cuda"` runs on the GPU for any size, in the default (pairwise) mode.
 
 When the rule picks the GPU it uses the deterministic mode (in-order sum) unless `deterministic=False` is passed, so
@@ -1708,9 +1712,10 @@ f64 noise to an entropy coder.
 arrays instead of text, zlib-6 per section, a byte-plane shuffle before
 compression so the coder sees the near-constant high-order bytes first
 (worth ~4 MB alone), and thresholds stored as per-feature dictionaries of
-the distinct doubles. zlib over zstd deliberately: it links dynamically
-everywhere including rentals, and zstd's ~5–10% edge isn't worth a build
-dependency.
+the distinct doubles. zlib over zstd deliberately: standard RFC-1950/1951
+streams stay interoperable everywhere (now backed by Falcata's self-contained
+codec with zero external dependency), and zstd's ~5–10% edge isn't worth a
+build dependency.
 
 **Measured (real production artifact, 45k trees × 3555 features; August 2026,
 pre-launch FALB v1):**
@@ -2331,14 +2336,14 @@ Merged with §10j's construct keys and `fix_subtract_masked` (against master 233
 
 ---
 
-## 10l. Quantized sparse-ish data on the dense row-wise bin (`dense_rowdata`)
+## 10l. Sparse-ish CUDA data on the dense row-wise bin (`dense_rowdata`)
 
-The host builds the row-wise bin as a sparse multi-value bin when the features' average sparse rate (the share of each feature's rows in its zero bin) is at least 0.25, LightGBM's CPU heuristic. That is not only zero-heavy data: a uniform 4-value integer column alone sits at 0.25. On the CUDA learner the sparse bin routes the whole training off the batched level kernels (`SupportsBatchedLevel` needs the dense bin): every leaf gets its own sparse construct, fix, subtract, finder and sync launches (11,894 sync launches for 100 rounds of a 127-leaf tree), so a round of 800k x 200 with half the columns 90% zero cost 3.1 ms.
+The host builds the row-wise bin as a sparse multi-value bin when the features' average `sparse_rate` (the share of each feature's rows in its most frequent bin) is at least 0.25, LightGBM's CPU heuristic. That is not only zero-heavy data: a uniform 4-value integer column alone sits at 0.25. On the CUDA learner the sparse bin forces a host `MultiValSparseBin` build and routes training off the dense batched level, device-tree, and oblivious kernels (`SupportsBatchedLevel` needs the dense bin), costing both multi-second init overhead and slower per-round histograms on moderately sparse tabular matrices.
 
-**`dense_rowdata` (default on, bit-identical).** For quantized training (`quant_mode` stochastic or fixedpoint) on the CUDA learner, `Dataset::RowWiseSparseThreshold` returns +infinity (always dense) when the dense bin (rows x columns at the widest column's width: 1, 2 or 4 bytes) needs at most a quarter of the total memory of the Dataset's device (`kDenseRowDataMaxDeviceShare`; the device is the Dataset's `gpu_device_id_`, set from the config the Dataset is constructed with, not the Booster's `gpu_device_id`: a Dataset constructed for one card and trained on another reads the first card's memory, which can only change speed or cause an allocation failure, never the model), and the host's 0.25 otherwise. `GetShareStates` computes it once and hands the same value to the row-wise offsets, the host bin and the host-bin skip, so the layout and the fill always agree. It applies to the row-wise bin only: the feature groups keep their layout, and datasets below 0.25 already took the dense bin.
+**`dense_rowdata` (default on; bit-identical for quantized training).** On the CUDA learner, `Dataset::RowWiseSparseThreshold` raises the sparse cutoff when the dense bin (rows × columns at the widest column's width: 1, 2 or 4 bytes) needs at most a quarter of the total memory of the Dataset's device (`kDenseRowDataMaxDeviceShare`; the device is the Dataset's `gpu_device_id_`, set from the config the Dataset is constructed with, not the Booster's `gpu_device_id`): `+infinity` (always dense) for quantized training (`quant_mode` stochastic or fixedpoint), and `0.65` average `sparse_rate` for non-quantized training (`quant_mode="none"`). Above those thresholds (or when the dense bin exceeds `kDenseRowDataMaxDeviceShare`), training keeps the sparse row-wise bin. `GetShareStates` computes the threshold once and hands the same value to the row-wise offsets, the host bin and the host-bin skip, so the layout and the fill always agree. It applies to the row-wise bin only: the feature groups keep their layout, and datasets below 0.25 already took the dense bin.
 
-- Quantized only: integer histograms sum to the same values whichever kernel and row grouping builds them, so the model is the same on either layout. Non-quantized training keeps the sparse bin, whose construct is the deterministic float kernel (`CUDAConstructHistogramSparseDeterministicKernel`): the dense batched flow's default plan kept the atomic float construct, which was not run-to-run deterministic (the lattice's `dense/nonquant` and `graph/nonquant` cells were unfingerprinted for that reason; with `nonquant_deterministic`, section 10v, those levels accumulate in 64-bit fixed point and the cells, which ask for the key since it became opt-in in 1.2, are fingerprinted), and the deterministic dense kernels group the float sums differently from the sparse one where the sums are not exact.
-- The size rule reads the device's total memory, never the free memory: the layout is a function of the data, the config and the device, not of what else runs on the GPU. A dataset above the share keeps the sparse bin, which trains the same model on the per-leaf kernels; a dense bin within the share that does not fit next to another process's allocations fails its allocation like any other device buffer, it does not switch layout.
+- Quantized and moderately sparse non-quantized training: integer histograms sum to the same values whichever kernel and row grouping builds them, so quantized training takes the dense bin at any average `sparse_rate` while it fits within `kDenseRowDataMaxDeviceShare` (byte-identical with `dense_rowdata:off`). Non-quantized CUDA training (`quant_mode="none"`) also takes the dense bin when the average `sparse_rate` is below `0.65` and the dense bin fits—eliminating the costly host `MultiValSparseBin` build and enabling batched level, device-tree, and oblivious dense kernels on moderately sparse tabular matrices (such as 2.37M × 366 datasets with ~0.39 average `sparse_rate`), while keeping CSR sparse storage for genuinely sparse matrices (`>= 0.65` average `sparse_rate`). Under `nonquant_deterministic:on`, dense non-quantized training remains run-to-run deterministic via 64-bit fixed-point accumulation (section 10v), though dense and sparse layouts can group float sums differently when not exact.
+- The size rule reads the device's total memory, never the free memory: the layout is a function of the data, the config and the device, not of what else runs on the GPU. A dataset above the share keeps the sparse bin (bit-identical for quantized training); a dense bin within the share that does not fit next to another process's allocations fails its allocation like any other device buffer, it does not switch layout.
 - Multi-GPU (`num_gpu` > 1): the ranks must lay out the same row-wise bin, since the histogram all-reduce exchanges `num_total_bin_` values per rank and the dense layout runs the batched level flow, the sparse one the per-leaf flow (different collectives; on master and with the key off, quantized multi-GPU on the sparse bin stops with the Fatal "multi-GPU + quantized gradients requires the hybrid level flow"). Each rank trains its own Dataset (`CopySubrowToDevice`: its row share, its card), so the rule is not evaluated per rank: `NCCLGBDT::Init` decides it once, the largest rank's row count (ceil(rows / devices), all rows for feature-parallel) against the smallest total memory over the ranks' devices (and over the machines), and hands the outcome to every rank's Dataset (`Dataset::SetDenseRowDataFits`). Dense on one rank means dense on all. The one-GPU path computes it from the Dataset itself, unchanged. Checked on this one-GPU box through a single NCCL rank (`num_gpu=2` clamps to one device; `test_dense_rowdata_multi_gpu_decided_once`); two ranks not run.
 - Host memory and construct time: very sparse data is where the key gains most, and there the host still builds the row-wise bin (`CanSkipHostMultiValBinForCUDA` is false with a multi-val group or any sparse column bin), now the full dense one, rows x columns bytes and up to a quarter of the device's memory (8 GB on a 32 GB card), where the key off builds a sparse bin of a few MB; the device holds the same dense bin. Measured (same binary, key off vs on, 4 runs each, `runs/e006h/construct_sparse.sh`): `Dataset.construct` is unchanged (the layout is chosen at learner init): 300k x 1000 at 99% zeros 0.59 vs 0.59 s, 300k x 3000 at 99.8% zeros 0.98 vs 1.00 s; the first training round (learner init, host bin, device copy, one tree) is shorter with the key, 0.38 -> 0.21 s and 0.61 -> 0.38 s; the host RSS peak during it (above the RSS after construct, CUDA context included) 683 -> 649 MB and 791 -> 1135 MB, i.e. +0.34 GB host on the 900 MB dense bin of the wider shape.
 
@@ -2362,13 +2367,11 @@ buffers for every tree; the train and validation score updaters keep no host mir
 path (`Metric::CreateMetric` now gives rf the CUDA metrics too; metrics without a CUDA kernel read one host copy of
 the score per evaluation, as for gbdt). Leaf renewal (L1, quantile) renews against the init score, not the train
 score: the device path hands `RenewTreeOutputCUDA` a device column holding the init score (kept only for the
-objectives that renew). Objectives without a CUDA kernel, and GOSS, keep the host objective and the host metrics as
+objectives that renew). Objectives without a CUDA kernel, and RF with GOSS, keep the host objective and the host metrics as
 before: the objective and metric factories decide by one predicate, `ObjectiveFunction::RFBoostsOnDevice` (a CUDA
 metric converts the score only through a CUDA objective, so a CUDA metric beside a host objective would evaluate raw
-scores). gbdt follows the same rule: the metric factory gives the CUDA metrics only when
-`ObjectiveFunction::BoostsOnDevice` (no GOSS, an objective with a CUDA kernel), so gbdt with GOSS, with cross_entropy,
-tweedie, gamma, mape or a custom objective evaluates on the host (before, its CUDA metrics read the raw scores there,
-e.g. GOSS binary_logloss 0.999 for 0.324). A `reset_parameter` that changes the objective (or `update(fobj=...)`,
+scores). gbdt and dart follow `ObjectiveFunction::BoostsOnDevice` (any built-in CUDA objective, including GOSS via
+`CUDAGOSSSample`), so only custom objectives or RF+GOSS evaluate on the host. A `reset_parameter` that changes the objective (or `update(fobj=...)`,
 which resets it to `none`) rebuilds the objective and the train and valid metrics together, and switches the score
 updaters and gradient buffers when boosting moves between the device and the host. The key is read where the
 objective and the metrics are created, before the learner's `Init` resolves the plan (`FalcataPlan::FromConfig`

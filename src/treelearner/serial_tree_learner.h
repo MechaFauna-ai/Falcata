@@ -283,7 +283,8 @@ class SerialTreeLearner: public TreeLearner {
                                     double label_w_pos,
                                     data_size_t total_num_data,
                                     const data_size_t* bag_indices,
-                                    data_size_t bag_cnt) const override;
+                                    data_size_t bag_cnt,
+                                    const uint8_t* cuda_row_mult = nullptr) const override;
 
   void ComputePGBMLeafVariance(Tree* tree) const override;
 
@@ -492,7 +493,7 @@ class SerialTreeLearner: public TreeLearner {
   std::vector<data_size_t> honest_est_indices_;
   std::vector<int> honest_est_leaf_ids_;
   uint64_t honest_tree_counter_ = 0;
-  bool honest_est_active_ = false;
+  mutable bool honest_est_active_ = false;
   std::vector<int> next_tree_feature_sample_;
   bool has_next_tree_feature_sample_ = false;
   uint64_t vec_sketch_iter_ = 0;

@@ -88,7 +88,9 @@ than all previous releases, and "older" than all future releases.
 
 .. _nightly-builds:
 
-To download such artifacts, run the following from the root of this repository.
+To download the source archive and SWIG artifacts that CI built for a commit, run the following from the root of this repository.
+CI builds no Python or R packages, and keeps these artifacts for 3 days.
+The script requires ``release-artifacts/`` to be empty or absent.
 
 .. code:: sh
 
@@ -96,9 +98,6 @@ To download such artifacts, run the following from the root of this repository.
 
 Where ``COMMIT_ID`` is the full commit SHA pointing to a commit on ``master``.
 The artifacts can then be found in the ``release-artifacts/`` directory.
-
-For the Python package, nightly packages are also available via installers like ``pip``.
-See `the python-package documentation`_ for details.
 
 General Installation Notes
 ~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -264,8 +263,10 @@ Clang
 macOS
 ~~~~~
 
-macOS builds are CPU-only -- no CUDA toolkit exists for it, so a source build
-falls back to the CPU library there. The minimum supported version is macOS 26
+Falcata requires a Mac with Apple Silicon (M1 or newer); Intel Macs are not
+supported. No CUDA toolkit exists for macOS: builds with Apple Clang include the
+native Metal GPU backend by default, and builds with gcc are CPU-only.
+The minimum supported version is macOS 26
 (Tahoe), built with Xcode 26. Older versions still build, but read and write
 text models and text data more slowly (the faster standard-library number
 conversions need macOS 26). Falcata can be built using

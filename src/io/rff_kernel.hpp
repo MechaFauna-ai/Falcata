@@ -13,7 +13,9 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <limits>
+#include <memory>
 #include <numeric>
 #include <vector>
 
@@ -1658,6 +1660,249 @@ inline void RFFKernelPredictMulticlass(const float* X,
   }
   OMP_THROW_EX();
 }
+
+/*!
+ * \brief Serializable native C++ container for a fitted multi-scale RFFKernel model
+ *        (regression, binary, or multiclass).
+ *
+ * Binary format (``FLRF`` v1, all little-endian):
+ *   magic[4]="FLRF", version(i32)=1, task(i32), num_classes(i32), n_cols(i32), n_rff(i32),
+ *   intercept(f64), col_indices(i64 len + i32[]), mu(i64 len + f64[]), inv_sd(i64 len + f64[]),
+ *   W(i64 len + f64[]), b(i64 len + f64[]), weights(i64 len + f64[]).
+ */
+struct RFFKernelModelData {
+  static constexpr uint32_t kMagic = 0x46524C46u;  // "FLRF" little-endian
+  static constexpr int32_t kFormatVersion = 1;
+  static constexpr int32_t kMaxClasses = 64;
+  static constexpr size_t kMaxVecElems = static_cast<size_t>(1u) << 24;
+
+  int32_t task = 0;          // 0 = regression, 1 = binary, 2 = multiclass
+  int32_t num_classes = 1;   // 1 for regression/binary, 2..64 for multiclass
+  int32_t n_cols = 0;        // >= 1
+  int32_t n_rff = 0;         // [1, rff_detail::kMaxRff]
+  double intercept = 0.0;    // optional additive scalar bias (0.0 when bias is in weights[0])
+  std::vector<int32_t> col_indices;  // optional column mapping (empty or size n_cols, all >= 0)
+  std::vector<double> mu;            // [n_cols]
+  std::vector<double> inv_sd;        // [n_cols]
+  std::vector<double> W;             // [n_rff * n_cols]
+  std::vector<double> b;             // [n_rff]
+  std::vector<double> weights;       // [num_classes * (1 + n_cols + n_rff)]
+
+  void Validate() const {
+    if (task < 0 || task > 2) {
+      Log::Fatal("RFFKernelModelData: invalid task %d (expected 0=regression, 1=binary, 2=multiclass)", task);
+    }
+    if (task == 2) {
+      if (num_classes < 2 || num_classes > kMaxClasses) {
+        Log::Fatal("RFFKernelModelData: invalid multiclass num_classes %d (expected [2, %d])",
+                   num_classes, kMaxClasses);
+      }
+    } else if (num_classes != 1) {
+      Log::Fatal("RFFKernelModelData: num_classes must be 1 for scalar task %d, got %d", task, num_classes);
+    }
+    if (n_cols < 1 || n_rff < 1 || n_rff > rff_detail::kMaxRff) {
+      Log::Fatal("RFFKernelModelData: invalid dims n_cols=%d, n_rff=%d", n_cols, n_rff);
+    }
+    const int64_t P_i64 = 1 + static_cast<int64_t>(n_cols) + static_cast<int64_t>(n_rff);
+    if (P_i64 > rff_detail::kMaxTotalFeatures) {
+      Log::Fatal("RFFKernelModelData: 1 + n_cols + n_rff (%" PRId64 ") exceeds maximum %d",
+                 P_i64, rff_detail::kMaxTotalFeatures);
+    }
+    if (!std::isfinite(intercept)) {
+      Log::Fatal("RFFKernelModelData: non-finite intercept");
+    }
+    const size_t Du = static_cast<size_t>(n_cols);
+    const size_t Ku = static_cast<size_t>(n_rff);
+    const size_t Pu = static_cast<size_t>(P_i64);
+    const size_t Cu = static_cast<size_t>(num_classes);
+    if (!col_indices.empty()) {
+      if (col_indices.size() != Du) {
+        Log::Fatal("RFFKernelModelData: col_indices size (%zu) must be 0 or n_cols (%zu)",
+                   col_indices.size(), Du);
+      }
+      for (size_t i = 0; i < Du; ++i) {
+        if (col_indices[i] < 0) {
+          Log::Fatal("RFFKernelModelData: negative col_indices[%zu]=%d", i, col_indices[i]);
+        }
+      }
+    }
+    if (mu.size() != Du || inv_sd.size() != Du || W.size() != Ku * Du ||
+        b.size() != Ku || weights.size() != Cu * Pu) {
+      Log::Fatal("RFFKernelModelData: parameter array length mismatch "
+                 "(mu=%zu, inv_sd=%zu, W=%zu, b=%zu, weights=%zu for D=%d, K=%d, C=%d)",
+                 mu.size(), inv_sd.size(), W.size(), b.size(), weights.size(), n_cols, n_rff, num_classes);
+    }
+    for (size_t i = 0; i < Du; ++i) {
+      if (!std::isfinite(mu[i])) {
+        Log::Fatal("RFFKernelModelData: non-finite mu[%zu]", i);
+      }
+      if (!std::isfinite(inv_sd[i]) || inv_sd[i] < 0.0) {
+        Log::Fatal("RFFKernelModelData: invalid inv_sd[%zu]=%g (must be finite and >= 0)", i, inv_sd[i]);
+      }
+    }
+    for (size_t i = 0; i < W.size(); ++i) {
+      if (!std::isfinite(W[i])) {
+        Log::Fatal("RFFKernelModelData: non-finite W[%zu]", i);
+      }
+    }
+    for (size_t i = 0; i < b.size(); ++i) {
+      if (!std::isfinite(b[i])) {
+        Log::Fatal("RFFKernelModelData: non-finite b[%zu]", i);
+      }
+    }
+    for (size_t i = 0; i < weights.size(); ++i) {
+      if (!std::isfinite(weights[i])) {
+        Log::Fatal("RFFKernelModelData: non-finite weights[%zu]", i);
+      }
+    }
+  }
+
+  std::vector<uint8_t> ToBytes() const {
+    Validate();
+    auto write_pod = [](std::vector<uint8_t>* buf, auto v) {
+      const size_t pos = buf->size();
+      if (sizeof(v) > std::numeric_limits<size_t>::max() - pos) {
+        Log::Fatal("RFFKernelModelData::ToBytes: serialization buffer overflow");
+      }
+      buf->resize(pos + sizeof(v));
+      std::memcpy(buf->data() + pos, &v, sizeof(v));
+    };
+    auto write_vec = [&](std::vector<uint8_t>* buf, const auto& vec) {
+      using ElemT = typename std::decay_t<decltype(vec)>::value_type;
+      if (vec.size() > kMaxVecElems) {
+        Log::Fatal("RFFKernelModelData::ToBytes: vector size %zu exceeds limit", vec.size());
+      }
+      write_pod(buf, static_cast<int64_t>(vec.size()));
+      if (!vec.empty()) {
+        const size_t nbytes = vec.size() * sizeof(ElemT);
+        const size_t pos = buf->size();
+        if (nbytes / sizeof(ElemT) != vec.size() || nbytes > std::numeric_limits<size_t>::max() - pos) {
+          Log::Fatal("RFFKernelModelData::ToBytes: serialization buffer overflow");
+        }
+        buf->resize(pos + nbytes);
+        std::memcpy(buf->data() + pos, vec.data(), nbytes);
+      }
+    };
+
+    const size_t est_bytes = 32 + 6 * sizeof(int64_t) + col_indices.size() * sizeof(int32_t) +
+                             (mu.size() + inv_sd.size() + W.size() + b.size() + weights.size()) * sizeof(double);
+    std::vector<uint8_t> buf;
+    buf.reserve(est_bytes);
+    write_pod(&buf, kMagic);
+    write_pod(&buf, kFormatVersion);
+    write_pod(&buf, task);
+    write_pod(&buf, num_classes);
+    write_pod(&buf, n_cols);
+    write_pod(&buf, n_rff);
+    write_pod(&buf, intercept);
+    write_vec(&buf, col_indices);
+    write_vec(&buf, mu);
+    write_vec(&buf, inv_sd);
+    write_vec(&buf, W);
+    write_vec(&buf, b);
+    write_vec(&buf, weights);
+    return buf;
+  }
+
+  static std::unique_ptr<RFFKernelModelData> FromBytes(const uint8_t* data, int64_t len) {
+    CHECK_NOTNULL(data);
+    if (len < 32) {
+      Log::Fatal("RFFKernelModelData::FromBytes: buffer too small (%" PRId64 " bytes)", len);
+    }
+    const size_t ulen = static_cast<size_t>(len);
+    size_t pos = 0;
+    auto read_pod = [&](auto* out) {
+      if (pos > ulen || sizeof(*out) > ulen - pos) {
+        Log::Fatal("RFFKernelModelData::FromBytes: truncated buffer");
+      }
+      std::memcpy(out, data + pos, sizeof(*out));
+      pos += sizeof(*out);
+    };
+    auto read_vec = [&](auto* out, size_t max_elems) {
+      using ElemT = typename std::decay_t<decltype(*out)>::value_type;
+      int64_t n = 0;
+      read_pod(&n);
+      if (n < 0 || static_cast<size_t>(n) > max_elems) {
+        Log::Fatal("RFFKernelModelData::FromBytes: invalid vector length %" PRId64, n);
+      }
+      const size_t nu = static_cast<size_t>(n);
+      const size_t nbytes = nu * sizeof(ElemT);
+      if (nbytes / sizeof(ElemT) != nu || pos > ulen || nbytes > ulen - pos) {
+        Log::Fatal("RFFKernelModelData::FromBytes: truncated vector payload");
+      }
+      out->resize(nu);
+      if (nbytes > 0) {
+        std::memcpy(out->data(), data + pos, nbytes);
+        pos += nbytes;
+      }
+    };
+
+    uint32_t magic = 0;
+    int32_t ver = 0;
+    read_pod(&magic);
+    if (magic != kMagic) {
+      Log::Fatal("RFFKernelModelData::FromBytes: invalid magic header");
+    }
+    read_pod(&ver);
+    if (ver != kFormatVersion) {
+      Log::Fatal("RFFKernelModelData::FromBytes: unsupported version %d (expected %d)", ver, kFormatVersion);
+    }
+
+    auto m = std::make_unique<RFFKernelModelData>();
+    read_pod(&m->task);
+    read_pod(&m->num_classes);
+    read_pod(&m->n_cols);
+    read_pod(&m->n_rff);
+    read_pod(&m->intercept);
+
+    // Pre-validate header dimensions before reading vectors to prevent huge allocations on corrupt inputs.
+    if (m->task < 0 || m->task > 2) {
+      Log::Fatal("RFFKernelModelData::FromBytes: invalid task %d", m->task);
+    }
+    if (m->task == 2 ? (m->num_classes < 2 || m->num_classes > kMaxClasses) : (m->num_classes != 1)) {
+      Log::Fatal("RFFKernelModelData::FromBytes: invalid num_classes %d for task %d", m->num_classes, m->task);
+    }
+    if (m->n_cols < 1 || m->n_rff < 1 || m->n_rff > rff_detail::kMaxRff ||
+        1 + static_cast<int64_t>(m->n_cols) + static_cast<int64_t>(m->n_rff) > rff_detail::kMaxTotalFeatures) {
+      Log::Fatal("RFFKernelModelData::FromBytes: invalid dims n_cols=%d, n_rff=%d", m->n_cols, m->n_rff);
+    }
+
+    const size_t Du = static_cast<size_t>(m->n_cols);
+    const size_t Ku = static_cast<size_t>(m->n_rff);
+    const size_t Pu = 1 + Du + Ku;
+    const size_t Cu = static_cast<size_t>(m->num_classes);
+    read_vec(&m->col_indices, Du);
+    read_vec(&m->mu, Du);
+    read_vec(&m->inv_sd, Du);
+    read_vec(&m->W, Ku * Du);
+    read_vec(&m->b, Ku);
+    read_vec(&m->weights, Cu * Pu);
+    if (pos != ulen) {
+      Log::Fatal("RFFKernelModelData::FromBytes: unexpected trailing bytes (%zu unread)", ulen - pos);
+    }
+    m->Validate();
+    return m;
+  }
+
+  void PredictRaw(const float* X, int64_t n_rows, int32_t num_threads, double* out_preds) const {
+    if (n_rows <= 0) return;
+    if (task == 2) {
+      RFFKernelPredictMulticlass(
+          X, n_rows, n_cols, num_classes, n_rff,
+          mu.data(), inv_sd.data(), W.data(), b.data(), weights.data(), num_threads, out_preds);
+    } else {
+      RFFKernelPredict(
+          X, n_rows, n_cols, n_rff,
+          mu.data(), inv_sd.data(), W.data(), b.data(), weights.data(), num_threads, out_preds);
+    }
+    if (intercept != 0.0) {
+      const size_t total = static_cast<size_t>(n_rows) * static_cast<size_t>(num_classes);
+      for (size_t i = 0; i < total; ++i) {
+        out_preds[i] += intercept;
+      }
+    }
+  }
+};
 
 }  // namespace Falcata
 
