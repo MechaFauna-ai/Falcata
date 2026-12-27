@@ -58,9 +58,25 @@ def test_device_alias_is_respected(which):
     assert "device_type is unset" not in res.stdout + res.stderr
 
 
-@pytest.mark.skipif(os.environ.get("TASK", "") != "cuda", reason="requires a CUDA build")
 @pytest.mark.parametrize("which", ["ensemble", "diverse"])
-def test_explicit_cuda_still_fails_without_a_gpu(which):
-    res = _run_without_gpu(which, "cuda")
+@pytest.mark.parametrize("device", ["cuda", "gpu", "alias:cuda"])
+def test_explicit_cuda_fails_without_a_gpu(which, device):
+    # also in a build without CUDA, where DiverseEnsemble used to train on the CPU (#1230)
+    res = _run_without_gpu(which, device)
     assert res.returncode != 0
     assert "CUDA" in res.stderr
+
+
+@pytest.mark.skipif(sys.platform == "darwin", reason="a Metal build can train on Metal")
+@pytest.mark.parametrize("which", ["ensemble", "diverse"])
+def test_explicit_metal_fails_in_a_build_without_metal(which):
+    res = _run_without_gpu(which, "metal")
+    assert res.returncode != 0
+    assert "requires a Metal build" in res.stderr
+
+
+@pytest.mark.skipif(sys.platform == "darwin", reason="CUDA_VISIBLE_DEVICES does not hide a Metal GPU")
+@pytest.mark.parametrize("which", ["ensemble", "diverse"])
+def test_auto_uses_the_cpu_without_a_gpu(which):
+    res = _run_without_gpu(which, "auto")
+    assert res.returncode == 0, res.stderr[-2000:]
