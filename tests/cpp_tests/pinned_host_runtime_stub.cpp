@@ -7,6 +7,8 @@
 #include <random>
 
 namespace {
+void* registered = nullptr;
+size_t requested = 0;
 int missing = -1;
 bool fail_registration = false;
 int attempts = 0;
@@ -30,7 +32,12 @@ cudaError_t cudaDeviceGetAttribute(int* value, cudaDeviceAttr attr, int) {
   *value = attr != missing;
   return cudaSuccess;
 }
-cudaError_t cudaHostRegister(void*, size_t, unsigned int) {
+cudaError_t cudaHostRegister(void* ptr, size_t size, unsigned int flags) {
+  assert(!registered && size >= requested);
+  assert(flags == (cudaHostRegisterMapped | cudaHostRegisterPortable));
+  if (!fail_registration) {
+    registered = ptr;
+  }
   ++attempts;
   return fail_registration ? cudaErrorMemoryAllocation : cudaSuccess;
 }
@@ -48,7 +55,10 @@ cudaError_t cudaFreeHost(void* ptr) {
   std::free(ptr);
   return cudaSuccess;
 }
-cudaError_t cudaHostUnregister(void*) {
+cudaError_t cudaHostUnregister(void* ptr) {
+  assert(ptr == registered);
+  assert(static_cast<unsigned char*>(ptr)[requested - 1] == 42);
+  registered = nullptr;
   ++unregistered;
   return cudaSuccess;
 }
@@ -64,6 +74,7 @@ int main() {
       const int old_attempts = attempts;
       const int old_fallbacks = fallbacks;
       const size_t bytes = 1 + rng() % 65536;
+      requested = bytes;
       unsigned char* block = nullptr;
       assert(Falcata::AllocatePinnedHost(&block, bytes) == cudaSuccess);
       assert(attempts == old_attempts + (attr == -1));
