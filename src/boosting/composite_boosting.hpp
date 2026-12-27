@@ -143,6 +143,7 @@ class CompositeBoosting final : public Boosting {
 
   bool IsComposite() const override { return true; }
   CompositeKind kind() const { return kind_; }
+  int num_raw_features() const { return num_raw_features_; }
   const GBDT* primary_gbdt() const { return primary_.get(); }
   const GBDT* secondary_gbdt() const { return secondary_.get(); }
   bool has_clip_bounds() const { return has_clip_bounds_; }

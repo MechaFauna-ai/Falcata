@@ -16,7 +16,7 @@ namespace {
 using cuda_predictor_detail::Blocks;
 using cuda_predictor_detail::FastDiv;
 using cuda_predictor_detail::GlobalRow;
-using cuda_predictor_detail::SnapZero;
+using cuda_predictor_detail::MaybeSnapZero;
 using cuda_predictor_detail::StagedRow;
 using cuda_predictor_detail::Step;
 
@@ -66,17 +66,17 @@ __global__ void PredictLeafKernel(const DeviceForestView<TThr> forest, const Dev
             const int lead = static_cast<int>((4u - ((addr >> 2) & 3u)) & 3u);
             const int pre = min(lead, copy_cols);
             if (static_cast<int>(threadIdx.x) < pre) {
-              dst[threadIdx.x] = SnapZero(__ldg(src + threadIdx.x));
+              dst[threadIdx.x] = MaybeSnapZero(__ldg(src + threadIdx.x), rows.snap_zero);
             }
             const int vec_n = (copy_cols - pre) >> 2;
             const float4* src4 = reinterpret_cast<const float4*>(src + pre);
             for (int j = static_cast<int>(threadIdx.x); j < vec_n; j += static_cast<int>(blockDim.x)) {
               const float4 v = __ldg(src4 + j);
               const int base = pre + j * 4;
-              dst[base] = SnapZero(v.x);
-              dst[base + 1] = SnapZero(v.y);
-              dst[base + 2] = SnapZero(v.z);
-              dst[base + 3] = SnapZero(v.w);
+              dst[base] = MaybeSnapZero(v.x, rows.snap_zero);
+              dst[base + 1] = MaybeSnapZero(v.y, rows.snap_zero);
+              dst[base + 2] = MaybeSnapZero(v.z, rows.snap_zero);
+              dst[base + 3] = MaybeSnapZero(v.w, rows.snap_zero);
             }
             f0 = pre + vec_n * 4;
           }
@@ -86,21 +86,21 @@ __global__ void PredictLeafKernel(const DeviceForestView<TThr> forest, const Dev
             const int lead = static_cast<int>((addr >> 3) & 1u);
             const int pre = min(lead, copy_cols);
             if (static_cast<int>(threadIdx.x) < pre) {
-              dst[threadIdx.x] = SnapZero(__ldg(src + threadIdx.x));
+              dst[threadIdx.x] = MaybeSnapZero(__ldg(src + threadIdx.x), rows.snap_zero);
             }
             const int vec_n = (copy_cols - pre) >> 1;
             const double2* src2 = reinterpret_cast<const double2*>(src + pre);
             for (int j = static_cast<int>(threadIdx.x); j < vec_n; j += static_cast<int>(blockDim.x)) {
               const double2 v = __ldg(src2 + j);
               const int base = pre + j * 2;
-              dst[base] = SnapZero(v.x);
-              dst[base + 1] = SnapZero(v.y);
+              dst[base] = MaybeSnapZero(v.x, rows.snap_zero);
+              dst[base + 1] = MaybeSnapZero(v.y, rows.snap_zero);
             }
             f0 = pre + vec_n * 2;
           }
         }
         for (int f = f0 + static_cast<int>(threadIdx.x); f < copy_cols; f += static_cast<int>(blockDim.x)) {
-          dst[f] = SnapZero(__ldg(src + f));
+          dst[f] = MaybeSnapZero(__ldg(src + f), rows.snap_zero);
         }
         for (int f = copy_cols + static_cast<int>(threadIdx.x); f < stage_cols; f += static_cast<int>(blockDim.x)) {
           dst[f] = TIn(0);
@@ -116,7 +116,9 @@ __global__ void PredictLeafKernel(const DeviceForestView<TThr> forest, const Dev
           if (rr < valid_rows) {
             const int64_t r = row0 + rr;
             xs[static_cast<size_t>(rr) * x_stride + f] =
-                f < num_col ? SnapZero(__ldg(rows.data + r + static_cast<int64_t>(f) * rows.col_stride)) : TIn(0);
+                f < num_col
+                    ? MaybeSnapZero(__ldg(rows.data + r + static_cast<int64_t>(f) * rows.col_stride), rows.snap_zero)
+                    : TIn(0);
           }
         }
       } else {
@@ -127,7 +129,8 @@ __global__ void PredictLeafKernel(const DeviceForestView<TThr> forest, const Dev
           const int64_t r = row0 + rr;
           xs[static_cast<size_t>(rr) * x_stride + f] =
               f < num_col
-                  ? SnapZero(__ldg(rows.data + r * rows.row_stride + static_cast<int64_t>(f) * rows.col_stride))
+                  ? MaybeSnapZero(__ldg(rows.data + r * rows.row_stride + static_cast<int64_t>(f) * rows.col_stride),
+                                  rows.snap_zero)
                   : TIn(0);
         }
       }
@@ -174,7 +177,8 @@ __global__ void PredictLeafKernel(const DeviceForestView<TThr> forest, const Dev
             }
           }
         } else {
-          const GlobalRow<TIn> row{rows.data + (row0 + r) * rows.row_stride, num_col, rows.col_stride};
+          const GlobalRow<TIn> row{rows.data + (row0 + r) * rows.row_stride, num_col, rows.col_stride,
+                                   rows.snap_zero};
           while (active) {
             active = false;
             #pragma unroll

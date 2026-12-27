@@ -227,6 +227,10 @@
 %ignore FLC_DatasetCreateFromPlinkBed;
 %ignore FLC_DatasetCreateFromPlinkPgen;
 %ignore FLC_DatasetGetFeatureBitWidths;
+%ignore FLC_BoosterPredictForCSRCUDA;
+%ignore FLC_BoosterPredictForCSCCUDA;
+%ignore FLC_BoosterPredictSparseOutputCUDA;
+%ignore FLC_BoosterPredictForArrowStreamCUDA;
 %{
 /* Includes the header in the wrapper code */
 #include "../include/Falcata/export.h"

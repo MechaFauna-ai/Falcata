@@ -897,6 +897,7 @@ set(
       src/boosting/cuda/cuda_predictor.cu
       src/boosting/cuda/cuda_predictor_leaf.cu
       src/boosting/cuda/cuda_predictor_pgbm.cu
+      src/boosting/cuda/cuda_predictor_sparse.cu
       src/boosting/cuda/cuda_ibug.cu
       src/boosting/cuda/cuda_ebm.cu
       src/boosting/cuda/cuda_predictor_contrib_float.cu
@@ -1616,6 +1617,7 @@ if(BUILD_CPP_TEST)
         tests/cpp_tests/test_cuda_piecewise_linear_tree.cpp
         tests/cpp_tests/test_cuda_monotone_forced_cat.cpp
         tests/cpp_tests/test_cuda_iforest_catctr_fp.cpp
+        tests/cpp_tests/test_cuda_predict_parity.cpp
     )
     set_target_properties(
       testfalcata

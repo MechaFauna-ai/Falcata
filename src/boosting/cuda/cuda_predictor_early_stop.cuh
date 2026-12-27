@@ -32,7 +32,7 @@ __device__ __forceinline__ void StageEarlyStopTileRows(const DeviceRows<TIn>& ro
       const TIn* src = rows.data + (row0 + tr) * rows.row_stride;
       TIn* dst = xs + static_cast<size_t>(tr) * x_stride;
       for (int f = lane; f < load_cols; f += 32) {
-        dst[f] = SnapZero(__ldg(src + f));
+        dst[f] = MaybeSnapZero(__ldg(src + f), rows.snap_zero);
       }
       for (int f = load_cols + lane; f < stage_cols; f += 32) {
         dst[f] = TIn(0);
@@ -42,7 +42,7 @@ __device__ __forceinline__ void StageEarlyStopTileRows(const DeviceRows<TIn>& ro
     for (int f = warp_id; f < load_cols; f += num_warps) {
       const TIn* col_ptr = rows.data + static_cast<int64_t>(f) * rows.col_stride + row0;
       for (int tr = lane; tr < valid_rows; tr += 32) {
-        xs[static_cast<size_t>(tr) * x_stride + f] = SnapZero(__ldg(col_ptr + tr));
+        xs[static_cast<size_t>(tr) * x_stride + f] = MaybeSnapZero(__ldg(col_ptr + tr), rows.snap_zero);
       }
     }
     for (int f = load_cols + warp_id; f < stage_cols; f += num_warps) {
@@ -55,7 +55,7 @@ __device__ __forceinline__ void StageEarlyStopTileRows(const DeviceRows<TIn>& ro
       const TIn* src = rows.data + (row0 + tr) * rows.row_stride;
       TIn* dst = xs + static_cast<size_t>(tr) * x_stride;
       for (int f = lane; f < load_cols; f += 32) {
-        dst[f] = SnapZero(__ldg(src + static_cast<int64_t>(f) * rows.col_stride));
+        dst[f] = MaybeSnapZero(__ldg(src + static_cast<int64_t>(f) * rows.col_stride), rows.snap_zero);
       }
       for (int f = load_cols + lane; f < stage_cols; f += 32) {
         dst[f] = TIn(0);
@@ -170,7 +170,7 @@ __global__ void PredictTileEarlyStopKernel(const DeviceForestView<TThr> forest, 
                   const StagedRow<TIn> row{xs + static_cast<size_t>(rr[u]) * x_stride};
                   pos[u] = SlotStep<TIn, TThr, HAS_CAT>(forest, row, pos[u], &leaf);
                 } else {
-                  const GlobalRow<TIn> row{rows.data + (row0 + rr[u]) * rows.row_stride, num_col, rows.col_stride};
+                  const GlobalRow<TIn> row{rows.data + (row0 + rr[u]) * rows.row_stride, num_col, rows.col_stride, rows.snap_zero};
                   pos[u] = SlotStep<TIn, TThr, HAS_CAT>(forest, row, pos[u], &leaf);
                 }
                 if (leaf) {
@@ -221,7 +221,7 @@ __global__ void PredictTileEarlyStopKernel(const DeviceForestView<TThr> forest, 
                   const StagedRow<TIn> row{xs + static_cast<size_t>(rr[u]) * x_stride};
                   node[u] = Step<TIn, TThr, HAS_CAT>(forest, row, node[u]);
                 } else {
-                  const GlobalRow<TIn> row{rows.data + (row0 + rr[u]) * rows.row_stride, num_col, rows.col_stride};
+                  const GlobalRow<TIn> row{rows.data + (row0 + rr[u]) * rows.row_stride, num_col, rows.col_stride, rows.snap_zero};
                   node[u] = Step<TIn, TThr, HAS_CAT>(forest, row, node[u]);
                 }
                 active_walk |= (node[u] >= 0);
@@ -237,7 +237,7 @@ __global__ void PredictTileEarlyStopKernel(const DeviceForestView<TThr> forest, 
                 const StagedRow<TIn> row{xs + static_cast<size_t>(rr[u]) * x_stride};
                 v = LeafValueRuntime<TIn, TThr>(forest, row, tree, ~node[u]);
               } else {
-                const GlobalRow<TIn> row{rows.data + (row0 + rr[u]) * rows.row_stride, num_col, rows.col_stride};
+                const GlobalRow<TIn> row{rows.data + (row0 + rr[u]) * rows.row_stride, num_col, rows.col_stride, rows.snap_zero};
                 v = LeafValueRuntime<TIn, TThr>(forest, row, tree, ~node[u]);
               }
               vals[aa[u] * vals_stride + cc[u]] = v;
@@ -452,11 +452,11 @@ __global__ void PredictWarpRowEarlyStopKernel(const DeviceForestView<TThr> fores
     const TIn* src = rows.data + r * rows.row_stride;
     if (rows.col_stride == 1) {
       for (int f = lane; f < load_cols; f += 32) {
-        my_x[f] = SnapZero(__ldg(src + f));
+        my_x[f] = MaybeSnapZero(__ldg(src + f), rows.snap_zero);
       }
     } else {
       for (int f = lane; f < load_cols; f += 32) {
-        my_x[f] = SnapZero(__ldg(src + static_cast<int64_t>(f) * rows.col_stride));
+        my_x[f] = MaybeSnapZero(__ldg(src + static_cast<int64_t>(f) * rows.col_stride), rows.snap_zero);
       }
     }
     for (int f = load_cols + lane; f < stage_cols; f += 32) {
@@ -469,7 +469,7 @@ __global__ void PredictWarpRowEarlyStopKernel(const DeviceForestView<TThr> fores
     if constexpr (STAGE) {
       return StagedRow<TIn>{my_x};
     } else {
-      return GlobalRow<TIn>{rows.data + r * rows.row_stride, rows.num_col, rows.col_stride};
+      return GlobalRow<TIn>{rows.data + r * rows.row_stride, rows.num_col, rows.col_stride, rows.snap_zero};
     }
   };
   const auto row = make_row();
@@ -605,11 +605,11 @@ __global__ void PredictWarpGroupEarlyStopKernel(const DeviceForestView<TThr> for
       TIn* dst = xs + static_cast<size_t>(tr) * x_stride;
       if (rows.col_stride == 1) {
         for (int f = lane; f < load_cols; f += 32) {
-          dst[f] = SnapZero(__ldg(src + f));
+          dst[f] = MaybeSnapZero(__ldg(src + f), rows.snap_zero);
         }
       } else {
         for (int f = lane; f < load_cols; f += 32) {
-          dst[f] = SnapZero(__ldg(src + static_cast<int64_t>(f) * rows.col_stride));
+          dst[f] = MaybeSnapZero(__ldg(src + static_cast<int64_t>(f) * rows.col_stride), rows.snap_zero);
         }
       }
       for (int f = load_cols + lane; f < stage_cols; f += 32) {
@@ -689,7 +689,7 @@ __global__ void PredictWarpGroupEarlyStopKernel(const DeviceForestView<TThr> for
                     const StagedRow<TIn> row{xs + static_cast<size_t>(rr[u]) * x_stride};
                     pos[u] = SlotStep<TIn, TThr, HAS_CAT>(forest, row, pos[u], &leaf);
                   } else {
-                    const GlobalRow<TIn> row{rows.data + (row0 + rr[u]) * rows.row_stride, num_col, rows.col_stride};
+                    const GlobalRow<TIn> row{rows.data + (row0 + rr[u]) * rows.row_stride, num_col, rows.col_stride, rows.snap_zero};
                     pos[u] = SlotStep<TIn, TThr, HAS_CAT>(forest, row, pos[u], &leaf);
                   }
                   if (leaf) {
@@ -740,7 +740,7 @@ __global__ void PredictWarpGroupEarlyStopKernel(const DeviceForestView<TThr> for
                     const StagedRow<TIn> row{xs + static_cast<size_t>(rr[u]) * x_stride};
                     node[u] = Step<TIn, TThr, HAS_CAT>(forest, row, node[u]);
                   } else {
-                    const GlobalRow<TIn> row{rows.data + (row0 + rr[u]) * rows.row_stride, num_col, rows.col_stride};
+                    const GlobalRow<TIn> row{rows.data + (row0 + rr[u]) * rows.row_stride, num_col, rows.col_stride, rows.snap_zero};
                     node[u] = Step<TIn, TThr, HAS_CAT>(forest, row, node[u]);
                   }
                   active_walk |= (node[u] >= 0);
@@ -756,7 +756,7 @@ __global__ void PredictWarpGroupEarlyStopKernel(const DeviceForestView<TThr> for
                   const StagedRow<TIn> row{xs + static_cast<size_t>(rr[u]) * x_stride};
                   v = LeafValueRuntime<TIn, TThr>(forest, row, tree, ~node[u]);
                 } else {
-                  const GlobalRow<TIn> row{rows.data + (row0 + rr[u]) * rows.row_stride, num_col, rows.col_stride};
+                  const GlobalRow<TIn> row{rows.data + (row0 + rr[u]) * rows.row_stride, num_col, rows.col_stride, rows.snap_zero};
                   v = LeafValueRuntime<TIn, TThr>(forest, row, tree, ~node[u]);
                 }
                 vals[aa[u] * vals_stride + jj[u]] = v;

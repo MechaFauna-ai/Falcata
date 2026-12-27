@@ -2354,7 +2354,7 @@ class _InnerPredictor:
         ptr_indptr, type_ptr_indptr, _ = _c_int_array(csr.indptr)
         ptr_data, type_ptr_data, _ = _c_float_array(csr.data)
 
-        csr_indices = csr.indices.astype(np.int32, copy=False)
+        csr_indices = np.ascontiguousarray(csr.indices, dtype=np.int32)
 
         _safe_call(
             _LIB.FLC_BoosterPredictForCSR(
@@ -2388,7 +2388,7 @@ class _InnerPredictor:
     ) -> Tuple[_FALCATA_PredictSparseReturnType, int]:
         ptr_indptr, type_ptr_indptr, __ = _c_int_array(csr.indptr)
         ptr_data, type_ptr_data, _ = _c_float_array(csr.data)
-        csr_indices = csr.indices.astype(np.int32, copy=False)
+        csr_indices = np.ascontiguousarray(csr.indices, dtype=np.int32)
         matrix_type = _C_API_MATRIX_TYPE_CSR
         out_ptr_indptr: _ctypes_int_ptr
         if type_ptr_indptr == _C_API_DTYPE_INT32:
@@ -2512,7 +2512,7 @@ class _InnerPredictor:
     ) -> Tuple[_FALCATA_PredictSparseReturnType, int]:
         ptr_indptr, type_ptr_indptr, __ = _c_int_array(csc.indptr)
         ptr_data, type_ptr_data, _ = _c_float_array(csc.data)
-        csc_indices = csc.indices.astype(np.int32, copy=False)
+        csc_indices = np.ascontiguousarray(csc.indices, dtype=np.int32)
         matrix_type = _C_API_MATRIX_TYPE_CSC
         out_ptr_indptr: _ctypes_int_ptr
         if type_ptr_indptr == _C_API_DTYPE_INT32:
@@ -2596,7 +2596,7 @@ class _InnerPredictor:
         ptr_indptr, type_ptr_indptr, __ = _c_int_array(csc.indptr)
         ptr_data, type_ptr_data, _ = _c_float_array(csc.data)
 
-        csc_indices = csc.indices.astype(np.int32, copy=False)
+        csc_indices = np.ascontiguousarray(csc.indices, dtype=np.int32)
 
         _safe_call(
             _LIB.FLC_BoosterPredictForCSC(
@@ -3664,7 +3664,7 @@ class Dataset:
 
         if csr.shape[1] > _MAX_INT32:
             raise ValueError(f"CSR data cannot use more than {_MAX_INT32} columns")
-        csr_indices = csr.indices.astype(np.int32, copy=False)
+        csr_indices = np.ascontiguousarray(csr.indices, dtype=np.int32)
 
         _safe_call(
             _LIB.FLC_DatasetCreateFromCSR(
@@ -3700,7 +3700,7 @@ class Dataset:
 
         if csc.shape[0] > _MAX_INT32:
             raise ValueError(f"CSC data cannot use more than {_MAX_INT32} rows")
-        csc_indices = csc.indices.astype(np.int32, copy=False)
+        csc_indices = np.ascontiguousarray(csc.indices, dtype=np.int32)
 
         _safe_call(
             _LIB.FLC_DatasetCreateFromCSC(
@@ -7845,8 +7845,10 @@ class Booster:
 
         The choice never depends on a failure: once a device predictor is chosen, its errors are raised.
         """
+        if device == "auto":
+            device = None
         if device is not None and device not in ("cpu", "cuda", "gpu", "metal"):
-            raise ValueError(f"device must be None, 'cpu', 'cuda', or 'metal', got {device!r}")
+            raise ValueError(f"device must be None, 'auto', 'cpu', 'cuda', or 'metal', got {device!r}")
         is_mps = _is_mps_tensor(data)
         if is_mps:
             if device == "cpu":
@@ -7858,38 +7860,6 @@ class Booster:
                     "CompositeBoosting does not support MPS tensor input; copy to CPU (.cpu().numpy()) first."
                 )
             return "metal"
-        if self.is_composite:
-            if on_device or device in ("cuda", "gpu"):
-                raise FalcataError(
-                    "CompositeBoosting does not support GPU prediction; pass device='cpu' or device=None."
-                )
-            if device == "metal":
-                return "metal"
-            early_stop = bool(kwargs.get("pred_early_stop", False))
-            if (
-                not early_stop
-                and predict_type in (_C_API_PREDICT_NORMAL, _C_API_PREDICT_RAW_SCORE)
-                and self._trained_on_metal()
-            ):
-                if isinstance(data, np.ndarray) and data.ndim == 2 and data.shape[0] > 0:
-                    comp_itemsize: Optional[int] = 8 if data.dtype == np.float64 else 4
-                    comp_nrow, comp_ncol = data.shape
-                elif isinstance(data, pd_DataFrame):
-                    comp_itemsize = _pandas_cuda_itemsize(data, self.pandas_categorical)
-                    comp_nrow, comp_ncol = data.shape if comp_itemsize is not None else (0, 0)
-                else:
-                    comp_itemsize = None
-                    comp_nrow, comp_ncol = 0, 0
-                if comp_itemsize is not None and self._auto_predict_on_metal_shape(
-                    nrow=comp_nrow,
-                    ncol=comp_ncol,
-                    in_itemsize=comp_itemsize,
-                    predict_type=predict_type,
-                    start_iteration=start_iteration,
-                    num_iteration=num_iteration,
-                ):
-                    return "metal"
-            return "cpu"
         if device == "cpu":
             if on_device:
                 raise ValueError("device='cpu' cannot read a device array: copy it to the host first")
@@ -7921,12 +7891,12 @@ class Booster:
             ):
                 chosen = "cuda"
         early_stop = bool(kwargs.get("pred_early_stop", False))
-        if (
-            chosen == "cpu"
-            and not early_stop
-            and predict_type not in (_C_API_PREDICT_CONTRIB, _C_API_PREDICT_INTERACTIONS)
-            and self._trained_on_metal()
-        ):
+        metal_predict_ok = (
+            predict_type in (_C_API_PREDICT_NORMAL, _C_API_PREDICT_RAW_SCORE)
+            if self.is_composite
+            else predict_type not in (_C_API_PREDICT_CONTRIB, _C_API_PREDICT_INTERACTIONS)
+        )
+        if chosen == "cpu" and not early_stop and metal_predict_ok and self._trained_on_metal():
             if isinstance(data, np.ndarray) and data.ndim == 2 and data.shape[0] > 0:
                 metal_itemsize: Optional[int] = 8 if data.dtype == np.float64 else 4
                 metal_nrow, metal_ncol = data.shape
@@ -8087,8 +8057,9 @@ class Booster:
         else:
             if not isinstance(data, np.ndarray):
                 raise TypeError(
-                    "The CUDA predictor takes a 2-D numpy array, pandas DataFrame, or a device array "
-                    f"(__cuda_array_interface__), got {type(data).__name__}"
+                    "The CUDA predictor takes a 2-D numpy array, pandas DataFrame, SciPy CSR/CSC matrix, "
+                    "Arrow table/RecordBatch, or a device array (__cuda_array_interface__), "
+                    f"got {type(data).__name__}"
                 )
             if data.ndim != 2:
                 raise ValueError("Input numpy.ndarray or list must be 2 dimensional")
@@ -8175,6 +8146,335 @@ class Booster:
         )
         if out_len.value != nrow * width:
             raise FalcataError(f"CUDA predictor wrote {out_len.value} values, expected {nrow * width}")
+        self.cuda_predict_stats = {
+            "model_device_bytes": int(stats[0]),
+            "buffer_device_bytes": int(stats[1]),
+            "num_chunks": int(stats[2]),
+            "chunk_rows": int(stats[3]),
+        }
+        if predict_type == _C_API_PREDICT_INTERACTIONS:
+            out = _reshape_interactions(out, nrow, self.num_model_per_iteration(), self.num_feature())
+        return out
+
+    def _cuda_alloc_host_output(
+        self,
+        nrow: int,
+        start_iteration: int,
+        num_iteration: int,
+        predict_type: int,
+    ) -> Tuple[int, int, np.ndarray, bool]:
+        """Resolve output shape and allocate host buffer for CUDA CSR/CSC/Arrow prediction."""
+        if predict_type == _C_API_PREDICT_LEAF_INDEX and not self.is_composite:
+            num_class = self.num_model_per_iteration()
+            total = self.current_iteration()
+            remaining = total - min(max(start_iteration, 0), total)
+            num_iteration = min(num_iteration, remaining) if num_iteration > 0 else remaining
+            width = num_class * num_iteration
+            if num_iteration == 0:
+                return num_iteration, 0, np.empty((nrow, 0), dtype=np.int32), True
+            out_dtype: Any = np.int32
+        else:
+            out_dtype = np.int32 if predict_type == _C_API_PREDICT_LEAF_INDEX else np.float64
+            per_row = ctypes.c_int64(0)
+            _safe_call(
+                _LIB.FLC_BoosterCalcNumPredict(
+                    self._handle,
+                    ctypes.c_int(1),
+                    ctypes.c_int(predict_type),
+                    ctypes.c_int(start_iteration),
+                    ctypes.c_int(num_iteration),
+                    ctypes.byref(per_row),
+                )
+            )
+            width = int(per_row.value)
+        out_shape: Tuple[int, ...] = (
+            (nrow, width)
+            if (
+                width != 1
+                or predict_type in (_C_API_PREDICT_LEAF_INDEX, _C_API_PREDICT_CONTRIB, _C_API_PREDICT_INTERACTIONS)
+            )
+            else (nrow,)
+        )
+        return num_iteration, width, np.empty(out_shape, dtype=out_dtype), False
+
+    def _cuda_predict_sparse_contrib(
+        self,
+        cs: Any,
+        is_csr: bool,
+        start_iteration: int,
+        num_iteration: int,
+        kwargs: Dict[str, Any],
+        deterministic: bool = False,
+    ) -> Any:
+        """Predict sparse TreeSHAP contributions for CSR/CSC natively on CUDA, matching CPU sparse return types."""
+        import scipy.sparse  # noqa: PLC0415
+
+        nrow = cs.shape[0]
+        if nrow == 0:
+            num_model_features = self.num_feature()
+            num_output_cols = max(cs.shape[1], num_model_features) + 1
+            num_class = self.num_model_per_iteration()
+            cls = scipy.sparse.csr_matrix if is_csr else scipy.sparse.csc_matrix
+            dtype = cs.data.dtype if cs.data.dtype in (np.float32, np.float64) else np.float64
+            matrices = [cls((0, num_output_cols), dtype=dtype) for _ in range(num_class)]
+            return matrices[0] if num_class == 1 else matrices
+
+        cs_data = cs.data
+        if cs_data.dtype not in (np.float32, np.float64):
+            cs_data = cs_data.astype(np.float32)
+        ptr_indptr, type_ptr_indptr, _indptr_ref = _c_int_array(cs.indptr)
+        ptr_data, type_ptr_data, _data_ref = _c_float_array(cs_data)
+        cs_indices = np.ascontiguousarray(cs.indices, dtype=np.int32)
+        matrix_type = _C_API_MATRIX_TYPE_CSR if is_csr else _C_API_MATRIX_TYPE_CSC
+        out_ptr_indptr: _ctypes_int_ptr = (
+            ctypes.POINTER(ctypes.c_int32)()
+            if type_ptr_indptr == _C_API_DTYPE_INT32
+            else ctypes.POINTER(ctypes.c_int64)()
+        )
+        out_ptr_indices = ctypes.POINTER(ctypes.c_int32)()
+        out_ptr_data: _ctypes_float_ptr = (
+            ctypes.POINTER(ctypes.c_float)()
+            if type_ptr_data == _C_API_DTYPE_FLOAT32
+            else ctypes.POINTER(ctypes.c_double)()
+        )
+        out_shape = np.empty(2, dtype=np.int64)
+        stats = (ctypes.c_int64 * 4)()
+        param_cstr = _c_str(_param_dict_to_str(kwargs)) if kwargs else _EMPTY_C_STR
+        _safe_call(
+            _LIB.FLC_BoosterPredictSparseOutputCUDA(
+                self._handle,
+                ptr_indptr,
+                ctypes.c_int(type_ptr_indptr),
+                cs_indices.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+                ptr_data,
+                ctypes.c_int(type_ptr_data),
+                ctypes.c_int64(len(cs.indptr)),
+                ctypes.c_int64(len(cs_data)),
+                ctypes.c_int64(cs.shape[1] if is_csr else cs.shape[0]),
+                ctypes.c_int(_C_API_PREDICT_CONTRIB),
+                ctypes.c_int(start_iteration),
+                ctypes.c_int(num_iteration),
+                param_cstr,
+                ctypes.c_int(matrix_type),
+                ctypes.c_int(1 if deterministic else 0),
+                out_shape.ctypes.data_as(ctypes.POINTER(ctypes.c_int64)),
+                ctypes.byref(out_ptr_indptr),
+                ctypes.byref(out_ptr_indices),
+                ctypes.byref(out_ptr_data),
+                stats,
+            )
+        )
+        try:
+            data_indices_len = int(out_shape[0])
+            indptr_len = int(out_shape[1])
+            if type_ptr_indptr == _C_API_DTYPE_INT32:
+                out_indptr = _cint32_array_to_numpy(cptr=out_ptr_indptr, length=indptr_len)
+            else:
+                out_indptr = _cint64_array_to_numpy(cptr=out_ptr_indptr, length=indptr_len)
+            if type_ptr_data == _C_API_DTYPE_FLOAT32:
+                out_data = _cfloat32_array_to_numpy(cptr=out_ptr_data, length=data_indices_len)
+            else:
+                out_data = _cfloat64_array_to_numpy(cptr=out_ptr_data, length=data_indices_len)
+            out_indices = _cint32_array_to_numpy(cptr=out_ptr_indices, length=data_indices_len)
+            num_output_cols = max(cs.shape[1], self.num_feature()) + 1
+            per_class_indptr_shape = cs.indptr.shape[0] if is_csr else num_output_cols + 1
+            out_indptr_arrays = np.split(out_indptr, out_indptr.shape[0] // per_class_indptr_shape)
+            cs_output_matrices = []
+            offset = 0
+            for cs_indptr in out_indptr_arrays:
+                matrix_indptr_len = int(cs_indptr[cs_indptr.shape[0] - 1])
+                m_indices = out_indices[offset + int(cs_indptr[0]) : offset + matrix_indptr_len]
+                m_data = out_data[offset + int(cs_indptr[0]) : offset + matrix_indptr_len]
+                offset += matrix_indptr_len
+                cs_shape = (cs.shape[0], num_output_cols)
+                if is_csr:
+                    cs_output_matrices.append(
+                        scipy.sparse.csr_matrix((m_data.copy(), m_indices.copy(), cs_indptr.copy()), cs_shape)
+                    )
+                else:
+                    cs_output_matrices.append(
+                        scipy.sparse.csc_matrix((m_data.copy(), m_indices.copy(), cs_indptr.copy()), cs_shape)
+                    )
+        finally:
+            _safe_call(
+                _LIB.FLC_BoosterFreePredictSparse(
+                    out_ptr_indptr,
+                    out_ptr_indices,
+                    out_ptr_data,
+                    ctypes.c_int(type_ptr_indptr),
+                    ctypes.c_int(type_ptr_data),
+                )
+            )
+        self.cuda_predict_stats = {
+            "model_device_bytes": int(stats[0]),
+            "buffer_device_bytes": int(stats[1]),
+            "num_chunks": int(stats[2]),
+            "chunk_rows": int(stats[3]),
+        }
+        return cs_output_matrices[0] if len(cs_output_matrices) == 1 else cs_output_matrices
+
+    def _cuda_predict_csr(
+        self,
+        csr: Any,
+        start_iteration: int,
+        num_iteration: int,
+        predict_type: int,
+        kwargs: Dict[str, Any],
+        deterministic: bool = False,
+    ) -> Any:
+        """Predict a SciPy CSR sparse matrix natively on CUDA without host densification."""
+        csr = _canonical_sparse(csr)
+        if csr.shape[1] > _MAX_INT32:
+            raise ValueError(f"CSR prediction cannot use more than {_MAX_INT32} columns")
+        if predict_type == _C_API_PREDICT_CONTRIB:
+            return self._cuda_predict_sparse_contrib(csr, True, start_iteration, num_iteration, kwargs, deterministic)
+        nrow = len(csr.indptr) - 1
+        num_iteration, width, out, empty_leaf = self._cuda_alloc_host_output(
+            nrow, start_iteration, num_iteration, predict_type
+        )
+        if empty_leaf:
+            return out
+        csr_data = csr.data if csr.data.dtype in (np.float32, np.float64) else csr.data.astype(np.float32)
+        ptr_indptr, type_ptr_indptr, _indptr_ref = _c_int_array(csr.indptr)
+        ptr_data, type_ptr_data, _data_ref = _c_float_array(csr_data)
+        csr_indices = np.ascontiguousarray(csr.indices, dtype=np.int32)
+        out_len = ctypes.c_int64(0)
+        stats = (ctypes.c_int64 * 4)()
+        param_cstr = _c_str(_param_dict_to_str(kwargs)) if kwargs else _EMPTY_C_STR
+        _safe_call(
+            _LIB.FLC_BoosterPredictForCSRCUDA(
+                self._handle,
+                ptr_indptr,
+                ctypes.c_int(type_ptr_indptr),
+                csr_indices.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+                ptr_data,
+                ctypes.c_int(type_ptr_data),
+                ctypes.c_int64(len(csr.indptr)),
+                ctypes.c_int64(len(csr_data)),
+                ctypes.c_int64(csr.shape[1]),
+                ctypes.c_int(predict_type),
+                ctypes.c_int(start_iteration),
+                ctypes.c_int(num_iteration),
+                param_cstr,
+                ctypes.c_int(1 if deterministic else 0),
+                ctypes.byref(out_len),
+                ctypes.c_void_p(out.ctypes.data),
+                stats,
+            )
+        )
+        if out_len.value != nrow * width:
+            raise FalcataError(f"CUDA CSR predictor wrote {out_len.value} values, expected {nrow * width}")
+        self.cuda_predict_stats = {
+            "model_device_bytes": int(stats[0]),
+            "buffer_device_bytes": int(stats[1]),
+            "num_chunks": int(stats[2]),
+            "chunk_rows": int(stats[3]),
+        }
+        if predict_type == _C_API_PREDICT_INTERACTIONS:
+            out = _reshape_interactions(out, nrow, self.num_model_per_iteration(), self.num_feature())
+        return out
+
+    def _cuda_predict_csc(
+        self,
+        csc: Any,
+        start_iteration: int,
+        num_iteration: int,
+        predict_type: int,
+        kwargs: Dict[str, Any],
+        deterministic: bool = False,
+    ) -> Any:
+        """Predict a SciPy CSC sparse matrix natively on CUDA without host densification."""
+        csc = _canonical_sparse(csc)
+        nrow = csc.shape[0]
+        if nrow > _MAX_INT32:
+            return self._cuda_predict_csr(
+                csc.tocsr(), start_iteration, num_iteration, predict_type, kwargs, deterministic
+            )
+        if predict_type == _C_API_PREDICT_CONTRIB:
+            return self._cuda_predict_sparse_contrib(csc, False, start_iteration, num_iteration, kwargs, deterministic)
+        num_iteration, width, out, empty_leaf = self._cuda_alloc_host_output(
+            nrow, start_iteration, num_iteration, predict_type
+        )
+        if empty_leaf:
+            return out
+        csc_data = csc.data if csc.data.dtype in (np.float32, np.float64) else csc.data.astype(np.float32)
+        ptr_colptr, type_ptr_colptr, _colptr_ref = _c_int_array(csc.indptr)
+        ptr_data, type_ptr_data, _data_ref = _c_float_array(csc_data)
+        csc_indices = np.ascontiguousarray(csc.indices, dtype=np.int32)
+        out_len = ctypes.c_int64(0)
+        stats = (ctypes.c_int64 * 4)()
+        param_cstr = _c_str(_param_dict_to_str(kwargs)) if kwargs else _EMPTY_C_STR
+        _safe_call(
+            _LIB.FLC_BoosterPredictForCSCCUDA(
+                self._handle,
+                ptr_colptr,
+                ctypes.c_int(type_ptr_colptr),
+                csc_indices.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+                ptr_data,
+                ctypes.c_int(type_ptr_data),
+                ctypes.c_int64(len(csc.indptr)),
+                ctypes.c_int64(len(csc_data)),
+                ctypes.c_int64(nrow),
+                ctypes.c_int(predict_type),
+                ctypes.c_int(start_iteration),
+                ctypes.c_int(num_iteration),
+                param_cstr,
+                ctypes.c_int(1 if deterministic else 0),
+                ctypes.byref(out_len),
+                ctypes.c_void_p(out.ctypes.data),
+                stats,
+            )
+        )
+        if out_len.value != nrow * width:
+            raise FalcataError(f"CUDA CSC predictor wrote {out_len.value} values, expected {nrow * width}")
+        self.cuda_predict_stats = {
+            "model_device_bytes": int(stats[0]),
+            "buffer_device_bytes": int(stats[1]),
+            "num_chunks": int(stats[2]),
+            "chunk_rows": int(stats[3]),
+        }
+        if predict_type == _C_API_PREDICT_INTERACTIONS:
+            out = _reshape_interactions(out, nrow, self.num_model_per_iteration(), self.num_feature())
+        return out
+
+    def _cuda_predict_arrow(
+        self,
+        data: Any,
+        start_iteration: int,
+        num_iteration: int,
+        predict_type: int,
+        kwargs: Dict[str, Any],
+        deterministic: bool = False,
+    ) -> np.ndarray:
+        """Predict an Arrow-compatible Table/RecordBatch/DataFrame natively on CUDA via Arrow C Stream."""
+        shape = _arrow_dataframe_shape(data)
+        assert shape is not None
+        nrow = shape[0]
+        num_iteration, width, out, empty_leaf = self._cuda_alloc_host_output(
+            nrow, start_iteration, num_iteration, predict_type
+        )
+        if empty_leaf:
+            return out
+        pycapsule = _export_arrow_c_stream(data)
+        out_len = ctypes.c_int64(0)
+        stats = (ctypes.c_int64 * 4)()
+        param_cstr = _c_str(_param_dict_to_str(kwargs)) if kwargs else _EMPTY_C_STR
+        _safe_call(
+            _LIB.FLC_BoosterPredictForArrowStreamCUDA(
+                self._handle,
+                _extract_arrow_stream_capsule_pointer(pycapsule),
+                ctypes.c_int(predict_type),
+                ctypes.c_int(start_iteration),
+                ctypes.c_int(num_iteration),
+                param_cstr,
+                ctypes.c_int(1 if deterministic else 0),
+                ctypes.byref(out_len),
+                ctypes.c_void_p(out.ctypes.data),
+                stats,
+            )
+        )
+        if out_len.value != nrow * width:
+            raise FalcataError(f"CUDA Arrow predictor wrote {out_len.value} values, expected {nrow * width}")
         self.cuda_predict_stats = {
             "model_device_bytes": int(stats[0]),
             "buffer_device_bytes": int(stats[1]),
@@ -9032,6 +9332,8 @@ class Booster:
             predict_type = _C_API_PREDICT_CONTRIB
         if pred_interactions:
             predict_type = _C_API_PREDICT_INTERACTIONS
+        if device == "auto":
+            device = None
         if is_ndarray or is_exact_df or is_exact_csr:
             cai = None
             if device == "cpu":
@@ -9061,15 +9363,43 @@ class Booster:
                 # CPU predictor's bit for bit whichever predictor the cost rule picked
                 deterministic = device is None and cai is None and not _is_mps_tensor(data)
             if chosen == "cuda":
-                out: _FALCATA_PredictReturnType = self._cuda_predict(
-                    data=data,
-                    start_iteration=start_iteration,
-                    num_iteration=num_iteration,
-                    predict_type=predict_type,
-                    kwargs=kwargs,
-                    cai=cai,
-                    deterministic=deterministic,
-                )
+                if cai is None and _is_scipy_csr(data):
+                    out: _FALCATA_PredictReturnType = self._cuda_predict_csr(
+                        csr=data,
+                        start_iteration=start_iteration,
+                        num_iteration=num_iteration,
+                        predict_type=predict_type,
+                        kwargs=kwargs,
+                        deterministic=deterministic,
+                    )
+                elif cai is None and _is_scipy_csc(data):
+                    out = self._cuda_predict_csc(
+                        csc=data,
+                        start_iteration=start_iteration,
+                        num_iteration=num_iteration,
+                        predict_type=predict_type,
+                        kwargs=kwargs,
+                        deterministic=deterministic,
+                    )
+                elif cai is None and _is_arrow_dataframe(data):
+                    out = self._cuda_predict_arrow(
+                        data=data,
+                        start_iteration=start_iteration,
+                        num_iteration=num_iteration,
+                        predict_type=predict_type,
+                        kwargs=kwargs,
+                        deterministic=deterministic,
+                    )
+                else:
+                    out = self._cuda_predict(
+                        data=data,
+                        start_iteration=start_iteration,
+                        num_iteration=num_iteration,
+                        predict_type=predict_type,
+                        kwargs=kwargs,
+                        cai=cai,
+                        deterministic=deterministic,
+                    )
             else:
                 out = self._metal_predict(
                     data=data,
@@ -9286,6 +9616,8 @@ class Booster:
         if mat.ndim != 2:
             raise ValueError(f"Expected 2D input for predict_virtual_ensemble, got {mat.ndim}D array")
 
+        if device == "auto":
+            device = None
         if device == "cpu":
             chosen = "cpu"
         elif device is None and not self._trained_on_cuda():
@@ -9385,6 +9717,8 @@ class Booster:
         if mat.shape[0] > 2_147_483_647 or mat.shape[1] > 2_147_483_647:
             raise ValueError(f"Matrix shape {mat.shape} exceeds int32 C API limit")
 
+        if device == "auto":
+            device = None
         if device == "cpu":
             chosen = "cpu"
         elif device is None and not self._trained_on_cuda():

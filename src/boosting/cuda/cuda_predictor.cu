@@ -695,6 +695,394 @@ template void LaunchPredictEarlyStopKernel<double, double>(const DeviceForestVie
                                                            int, int, int, const EarlyStopPlan&, const EarlyStopConfig&,
                                                            const ScalarOutputConversion&, double*, cudaStream_t);
 
+// ------------------------------------------------------------------ CompositeBoosting device helpers
+
+namespace {
+
+__global__ void FillDoubleKernel(double* out, int64_t n, double value) {
+  const int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (i < n) {
+    out[i] = value;
+  }
+}
+
+__global__ void AddClippedScaledKernel(double* acc, const double* term, int64_t n, bool has_clip,
+                                       double clip_lo, double clip_hi, double weight, bool has_acc) {
+  const int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (i >= n) {
+    return;
+  }
+  double v = term[i];
+  if (has_clip) {
+    if (v < clip_lo) v = clip_lo;
+    if (v > clip_hi) v = clip_hi;
+  }
+  const double scaled = (weight == 1.0) ? v : __dmul_rn(weight, v);
+  acc[i] = has_acc ? __dadd_rn(acc[i], scaled) : scaled;
+}
+
+__global__ void AddLog1pTermKernel(double* acc, const double* z_in, int64_t n_rows, double weight,
+                                   double smearing, double z_lo, double z_hi, bool has_acc) {
+  const int64_t r = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (r >= n_rows) {
+    return;
+  }
+  double z = z_in[r];
+  if (z < z_lo) z = z_lo;
+  if (z > z_hi) z = z_hi;
+  const double y_inv = __dmul_rn(weight, __dsub_rn(__dmul_rn(exp(z), smearing), 1.0));
+  acc[r] = has_acc ? __dadd_rn(acc[r], y_inv) : y_inv;
+}
+
+template <typename TIn>
+__global__ void AssembleL2MetaKernel(const double* fam_raw, const double* weights, int k_families,
+                                     double l2_intercept, double sig_scale, const TIn* raw_data,
+                                     int32_t raw_num_col, int64_t raw_row_stride, int64_t raw_col_stride,
+                                     const int32_t* top_col_indices, int n_top_cols, int64_t num_row,
+                                     double* out_z_l1, float* out_meta_f32) {
+  const int64_t r = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (r >= num_row) {
+    return;
+  }
+  const int l2_width = 5 + k_families + n_top_cols;
+  const double* fraw = fam_raw + r * static_cast<int64_t>(k_families);
+  float* mrow = out_meta_f32 + r * static_cast<int64_t>(l2_width);
+
+  double dot = 0.0;
+  double f_sum = 0.0;
+  double f_min = static_cast<double>(INFINITY);
+  double f_max = -static_cast<double>(INFINITY);
+  bool any_nan = false;
+  for (int j = 0; j < k_families; ++j) {
+    const double fs = (sig_scale != 1.0) ? __dmul_rn(fraw[j], sig_scale) : fraw[j];
+    if (isnan(fs)) {
+      any_nan = true;
+    } else {
+      if (fs < f_min) f_min = fs;
+      if (fs > f_max) f_max = fs;
+    }
+    f_sum = __dadd_rn(f_sum, fs);
+    dot = __dadd_rn(dot, __dmul_rn(fs, weights[j]));
+    mrow[5 + j] = static_cast<float>(fs);
+  }
+  const double z_l1 = __dadd_rn(dot, l2_intercept);
+  double f_std = static_cast<double>(NAN);
+  double f_spread = static_cast<double>(NAN);
+  if (any_nan) {
+    f_min = static_cast<double>(NAN);
+    f_max = static_cast<double>(NAN);
+  } else {
+    const double f_mean = __ddiv_rn(f_sum, static_cast<double>(k_families));
+    double sq_sum = 0.0;
+    for (int j = 0; j < k_families; ++j) {
+      const double fs = (sig_scale != 1.0) ? __dmul_rn(fraw[j], sig_scale) : fraw[j];
+      const double d = __dsub_rn(fs, f_mean);
+      sq_sum = __dadd_rn(sq_sum, __dmul_rn(d, d));
+    }
+    const double var = __ddiv_rn(sq_sum, static_cast<double>(k_families));
+    f_std = isnan(var) ? static_cast<double>(NAN) : sqrt(var > 0.0 ? var : 0.0);
+    f_spread = __dsub_rn(f_max, f_min);
+  }
+  mrow[0] = static_cast<float>(z_l1);
+  mrow[1] = static_cast<float>(f_std);
+  mrow[2] = static_cast<float>(f_min);
+  mrow[3] = static_cast<float>(f_max);
+  mrow[4] = static_cast<float>(f_spread);
+  const int base = 5 + k_families;
+  const TIn* row_base = raw_data + r * raw_row_stride;
+  for (int i = 0; i < n_top_cols; ++i) {
+    const int32_t c = top_col_indices[i];
+    const TIn v = (c >= 0 && c < raw_num_col) ? row_base[static_cast<int64_t>(c) * raw_col_stride] : TIn(0);
+    mrow[base + i] = static_cast<float>(v);
+  }
+  out_z_l1[r] = z_l1;
+}
+
+__global__ void CombineL2Kernel(const double* z_l1, const double* delta, int64_t num_row,
+                                double sig_scale, double* out) {
+  const int64_t r = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (r >= num_row) {
+    return;
+  }
+  const double z = z_l1[r];
+  const double base_margin = (sig_scale != 1.0) ? __ddiv_rn(z, sig_scale) : z;
+  out[r] = __dadd_rn(base_margin, delta[r]);
+}
+
+__global__ void AddScalarInterceptKernel(double* acc, int64_t n, double intercept, bool has_acc) {
+  const int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (i >= n) {
+    return;
+  }
+  acc[i] = has_acc ? __dadd_rn(acc[i], intercept) : intercept;
+}
+
+__global__ void AddClassInterceptsKernel(double* acc, const double* class_intercepts, int64_t num_row,
+                                         int num_class, bool has_acc) {
+  const int64_t total = num_row * static_cast<int64_t>(num_class);
+  const int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (i >= total) {
+    return;
+  }
+  const int c = static_cast<int>(i % num_class);
+  const double b = class_intercepts[c];
+  acc[i] = has_acc ? __dadd_rn(acc[i], b) : b;
+}
+
+__global__ void DivDoubleKernel(double* out, int64_t n, double denom) {
+  const int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (i < n) {
+    out[i] = __ddiv_rn(out[i], denom);
+  }
+}
+
+template <typename TIn>
+__global__ void GatherFloatColsKernel(const TIn* raw_data, int32_t raw_num_col, int64_t raw_row_stride,
+                                      int64_t raw_col_stride, const int32_t* col_indices, int32_t num_cols,
+                                      int64_t num_row, float* out_f32) {
+  const int64_t total = num_row * static_cast<int64_t>(num_cols);
+  const int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (idx >= total) {
+    return;
+  }
+  const int64_t r = idx / num_cols;
+  const int32_t j = static_cast<int32_t>(idx - r * num_cols);
+  const int32_t c = col_indices[j];
+  const TIn v = (c >= 0 && c < raw_num_col)
+                    ? raw_data[r * raw_row_stride + static_cast<int64_t>(c) * raw_col_stride]
+                    : TIn(0);
+  out_f32[idx] = static_cast<float>(v);
+}
+
+template <typename TIn>
+__global__ void GatherCatColsKernel(const TIn* raw_data, int32_t raw_num_col, int64_t raw_row_stride,
+                                    int64_t raw_col_stride, const int32_t* col_indices, int32_t num_cols,
+                                    int64_t num_row, int32_t* out_i32) {
+  const int64_t total = num_row * static_cast<int64_t>(num_cols);
+  const int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (idx >= total) {
+    return;
+  }
+  const int64_t r = idx / num_cols;
+  const int32_t j = static_cast<int32_t>(idx - r * num_cols);
+  const int32_t c = col_indices[j];
+  const double v = (c >= 0 && c < raw_num_col)
+                       ? static_cast<double>(raw_data[r * raw_row_stride + static_cast<int64_t>(c) * raw_col_stride])
+                       : 0.0;
+  if (isfinite(v) && v >= 0.0 && v <= 2147483647.0) {
+    out_i32[idx] = static_cast<int32_t>(rint(v));
+  } else {
+    out_i32[idx] = -1;
+  }
+}
+
+template <typename TIn>
+__global__ void CopyPadMatrixKernel(const TIn* src, int64_t num_row, int32_t src_cols, int64_t src_row_stride,
+                                    int64_t src_col_stride, int32_t dst_cols, TIn* dst_row_major) {
+  const int64_t total = num_row * static_cast<int64_t>(dst_cols);
+  const int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (idx >= total) {
+    return;
+  }
+  const int64_t r = idx / dst_cols;
+  const int32_t c = static_cast<int32_t>(idx - r * dst_cols);
+  dst_row_major[idx] = (c < src_cols) ? src[r * src_row_stride + static_cast<int64_t>(c) * src_col_stride] : TIn(0);
+}
+
+// Device-resident RFF prediction matching rff_detail::TransformRow + RFFKernelModelData::PredictRaw.
+template <typename TIn>
+__global__ void PredictRFFKernel(const TIn* raw_data, int32_t raw_num_col, int64_t raw_row_stride,
+                                 int64_t raw_col_stride, const int32_t* col_indices, int32_t D, int32_t K, int32_t C,
+                                 const double* mu, const double* inv_sd, const double* W, const double* b,
+                                 const double* weights, double scale_rff, double intercept, double rff_weight,
+                                 bool has_acc, int64_t num_row, double* acc) {
+  const int64_t r = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (r >= num_row) {
+    return;
+  }
+  const int64_t P = 1 + static_cast<int64_t>(D) + static_cast<int64_t>(K);
+  const TIn* row_base = raw_data + r * raw_row_stride;
+  auto eval_x_std = [&](int32_t j) -> double {
+    const int32_t c = col_indices[j];
+    const float xf = (c >= 0 && c < raw_num_col)
+                         ? static_cast<float>(row_base[static_cast<int64_t>(c) * raw_col_stride])
+                         : 0.0f;
+    const double xv = static_cast<double>(xf);
+    const double isd = inv_sd[j];
+    if (!isfinite(xv) || isd == 0.0) {
+      return 0.0;
+    }
+    double s = __dmul_rn(__dsub_rn(xv, mu[j]), isd);
+    if (s > 6.0) s = 6.0;
+    else if (s < -6.0) s = -6.0;
+    return s;
+  };
+  double* out_row = acc + r * static_cast<int64_t>(C);
+  for (int32_t cls = 0; cls < C; ++cls) {
+    const double* wc = weights + static_cast<int64_t>(cls) * P;
+    double pred = wc[0];
+    for (int32_t j = 0; j < D; ++j) {
+      pred = __dadd_rn(pred, __dmul_rn(wc[1 + j], eval_x_std(j)));
+    }
+    for (int32_t k = 0; k < K; ++k) {
+      const double* Wk = W + static_cast<int64_t>(k) * static_cast<int64_t>(D);
+      double dot = b[k];
+      for (int32_t j = 0; j < D; ++j) {
+        dot = __dadd_rn(dot, __dmul_rn(Wk[j], eval_x_std(j)));
+      }
+      const double zr = __dmul_rn(scale_rff, cos(dot));
+      pred = __dadd_rn(pred, __dmul_rn(wc[1 + D + k], zr));
+    }
+    if (intercept != 0.0) {
+      pred = __dadd_rn(pred, intercept);
+    }
+    const double scaled = (rff_weight == 1.0) ? pred : __dmul_rn(rff_weight, pred);
+    out_row[cls] = has_acc ? __dadd_rn(out_row[cls], scaled) : scaled;
+  }
+}
+
+}  // namespace
+
+void LaunchFillDoubleKernel(double* out, int64_t n, double value, cudaStream_t stream) {
+  if (n <= 0) return;
+  FillDoubleKernel<<<Blocks(n, kRowBlockSize), kRowBlockSize, 0, stream>>>(out, n, value);
+  CUDASUCCESS_OR_FATAL(cudaGetLastError());
+}
+
+void LaunchAddClippedScaledKernel(double* acc, const double* term, int64_t n, bool has_clip,
+                                  double clip_lo, double clip_hi, double weight, bool has_acc,
+                                  cudaStream_t stream) {
+  if (n <= 0) return;
+  AddClippedScaledKernel<<<Blocks(n, kRowBlockSize), kRowBlockSize, 0, stream>>>(
+      acc, term, n, has_clip, clip_lo, clip_hi, weight, has_acc);
+  CUDASUCCESS_OR_FATAL(cudaGetLastError());
+}
+
+void LaunchAddLog1pTermKernel(double* acc, const double* z_in, int64_t n_rows, double weight,
+                              double smearing, double z_lo, double z_hi, bool has_acc,
+                              cudaStream_t stream) {
+  if (n_rows <= 0) return;
+  AddLog1pTermKernel<<<Blocks(n_rows, kRowBlockSize), kRowBlockSize, 0, stream>>>(
+      acc, z_in, n_rows, weight, smearing, z_lo, z_hi, has_acc);
+  CUDASUCCESS_OR_FATAL(cudaGetLastError());
+}
+
+template <typename TIn>
+void LaunchAssembleL2MetaKernel(const double* fam_raw, const double* weights, int k_families,
+                                double l2_intercept, double sig_scale, const TIn* raw_data,
+                                int32_t raw_num_col, int64_t raw_row_stride, int64_t raw_col_stride,
+                                const int32_t* top_col_indices, int n_top_cols, int64_t num_row,
+                                double* out_z_l1, float* out_meta_f32, cudaStream_t stream) {
+  if (num_row <= 0) return;
+  AssembleL2MetaKernel<TIn><<<Blocks(num_row, kRowBlockSize), kRowBlockSize, 0, stream>>>(
+      fam_raw, weights, k_families, l2_intercept, sig_scale, raw_data, raw_num_col,
+      raw_row_stride, raw_col_stride, top_col_indices, n_top_cols, num_row, out_z_l1, out_meta_f32);
+  CUDASUCCESS_OR_FATAL(cudaGetLastError());
+}
+
+void LaunchCombineL2Kernel(const double* z_l1, const double* delta, int64_t num_row,
+                           double sig_scale, double* out, cudaStream_t stream) {
+  if (num_row <= 0) return;
+  CombineL2Kernel<<<Blocks(num_row, kRowBlockSize), kRowBlockSize, 0, stream>>>(
+      z_l1, delta, num_row, sig_scale, out);
+  CUDASUCCESS_OR_FATAL(cudaGetLastError());
+}
+
+void LaunchAddScalarInterceptKernel(double* acc, int64_t n, double intercept, bool has_acc,
+                                    cudaStream_t stream) {
+  if (n <= 0) return;
+  AddScalarInterceptKernel<<<Blocks(n, kRowBlockSize), kRowBlockSize, 0, stream>>>(
+      acc, n, intercept, has_acc);
+  CUDASUCCESS_OR_FATAL(cudaGetLastError());
+}
+
+void LaunchAddClassInterceptsKernel(double* acc, const double* class_intercepts, int64_t num_row,
+                                    int num_class, bool has_acc, cudaStream_t stream) {
+  const int64_t total = num_row * static_cast<int64_t>(num_class);
+  if (total <= 0) return;
+  AddClassInterceptsKernel<<<Blocks(total, kRowBlockSize), kRowBlockSize, 0, stream>>>(
+      acc, class_intercepts, num_row, num_class, has_acc);
+  CUDASUCCESS_OR_FATAL(cudaGetLastError());
+}
+
+void LaunchDivDoubleKernel(double* out, int64_t n, double denom, cudaStream_t stream) {
+  if (n <= 0) return;
+  DivDoubleKernel<<<Blocks(n, kRowBlockSize), kRowBlockSize, 0, stream>>>(out, n, denom);
+  CUDASUCCESS_OR_FATAL(cudaGetLastError());
+}
+
+template <typename TIn>
+void LaunchGatherFloatColsKernel(const TIn* raw_data, int32_t raw_num_col, int64_t raw_row_stride,
+                                 int64_t raw_col_stride, const int32_t* col_indices, int32_t num_cols,
+                                 int64_t num_row, float* out_f32, cudaStream_t stream) {
+  const int64_t total = num_row * static_cast<int64_t>(num_cols);
+  if (total <= 0) return;
+  GatherFloatColsKernel<TIn><<<Blocks(total, kRowBlockSize), kRowBlockSize, 0, stream>>>(
+      raw_data, raw_num_col, raw_row_stride, raw_col_stride, col_indices, num_cols, num_row, out_f32);
+  CUDASUCCESS_OR_FATAL(cudaGetLastError());
+}
+
+template <typename TIn>
+void LaunchGatherCatColsKernel(const TIn* raw_data, int32_t raw_num_col, int64_t raw_row_stride,
+                               int64_t raw_col_stride, const int32_t* col_indices, int32_t num_cols,
+                               int64_t num_row, int32_t* out_i32, cudaStream_t stream) {
+  const int64_t total = num_row * static_cast<int64_t>(num_cols);
+  if (total <= 0) return;
+  GatherCatColsKernel<TIn><<<Blocks(total, kRowBlockSize), kRowBlockSize, 0, stream>>>(
+      raw_data, raw_num_col, raw_row_stride, raw_col_stride, col_indices, num_cols, num_row, out_i32);
+  CUDASUCCESS_OR_FATAL(cudaGetLastError());
+}
+
+template <typename TIn>
+void LaunchCopyPadMatrixKernel(const TIn* src, int64_t num_row, int32_t src_cols, int64_t src_row_stride,
+                               int64_t src_col_stride, int32_t dst_cols, TIn* dst_row_major, cudaStream_t stream) {
+  const int64_t total = num_row * static_cast<int64_t>(dst_cols);
+  if (total <= 0) return;
+  CopyPadMatrixKernel<TIn><<<Blocks(total, kRowBlockSize), kRowBlockSize, 0, stream>>>(
+      src, num_row, src_cols, src_row_stride, src_col_stride, dst_cols, dst_row_major);
+  CUDASUCCESS_OR_FATAL(cudaGetLastError());
+}
+
+template <typename TIn>
+void LaunchPredictRFFKernel(const TIn* raw_data, int32_t raw_num_col, int64_t raw_row_stride, int64_t raw_col_stride,
+                            const int32_t* col_indices, int32_t D, int32_t K, int32_t C, const double* mu,
+                            const double* inv_sd, const double* W, const double* b, const double* weights,
+                            double scale_rff, double intercept, double rff_weight, bool has_acc, int64_t num_row,
+                            double* acc, cudaStream_t stream) {
+  if (num_row <= 0 || C <= 0) return;
+  PredictRFFKernel<TIn><<<Blocks(num_row, kRowBlockSize), kRowBlockSize, 0, stream>>>(
+      raw_data, raw_num_col, raw_row_stride, raw_col_stride, col_indices, D, K, C, mu, inv_sd, W, b, weights,
+      scale_rff, intercept, rff_weight, has_acc, num_row, acc);
+  CUDASUCCESS_OR_FATAL(cudaGetLastError());
+}
+
+template void LaunchAssembleL2MetaKernel<float>(const double*, const double*, int, double, double, const float*,
+                                                int32_t, int64_t, int64_t, const int32_t*, int, int64_t,
+                                                double*, float*, cudaStream_t);
+template void LaunchAssembleL2MetaKernel<double>(const double*, const double*, int, double, double, const double*,
+                                                 int32_t, int64_t, int64_t, const int32_t*, int, int64_t,
+                                                 double*, float*, cudaStream_t);
+template void LaunchGatherFloatColsKernel<float>(const float*, int32_t, int64_t, int64_t, const int32_t*, int32_t,
+                                                 int64_t, float*, cudaStream_t);
+template void LaunchGatherFloatColsKernel<double>(const double*, int32_t, int64_t, int64_t, const int32_t*, int32_t,
+                                                  int64_t, float*, cudaStream_t);
+template void LaunchGatherCatColsKernel<float>(const float*, int32_t, int64_t, int64_t, const int32_t*, int32_t,
+                                               int64_t, int32_t*, cudaStream_t);
+template void LaunchGatherCatColsKernel<double>(const double*, int32_t, int64_t, int64_t, const int32_t*, int32_t,
+                                                int64_t, int32_t*, cudaStream_t);
+template void LaunchCopyPadMatrixKernel<float>(const float*, int64_t, int32_t, int64_t, int64_t, int32_t, float*,
+                                               cudaStream_t);
+template void LaunchCopyPadMatrixKernel<double>(const double*, int64_t, int32_t, int64_t, int64_t, int32_t, double*,
+                                                cudaStream_t);
+template void LaunchPredictRFFKernel<float>(const float*, int32_t, int64_t, int64_t, const int32_t*, int32_t, int32_t,
+                                            int32_t, const double*, const double*, const double*, const double*,
+                                            const double*, double, double, double, bool, int64_t, double*,
+                                            cudaStream_t);
+template void LaunchPredictRFFKernel<double>(const double*, int32_t, int64_t, int64_t, const int32_t*, int32_t, int32_t,
+                                             int32_t, const double*, const double*, const double*, const double*,
+                                             const double*, double, double, double, bool, int64_t, double*,
+                                             cudaStream_t);
+
 }  // namespace Falcata
 
 #endif  // USE_CUDA

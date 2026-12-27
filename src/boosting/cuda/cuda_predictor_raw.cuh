@@ -25,7 +25,7 @@ __global__ void PredictRowKernel(const DeviceForestView<TThr> forest, const Devi
   if (r >= rows.num_row) {
     return;
   }
-  const GlobalRow<TIn> row{rows.data + r * rows.row_stride, rows.num_col, rows.col_stride};
+  const GlobalRow<TIn> row{rows.data + r * rows.row_stride, rows.num_col, rows.col_stride, rows.snap_zero};
   const int k = blockIdx.y;  // output k sums tree k of every iteration, in iteration order
   const int stride = num_tree_per_iteration;
   double acc = 0.0;
@@ -131,7 +131,9 @@ __global__ void PredictTileWsKernel(const DeviceForestView<TThr> forest, const D
       const int f = column_major ? i / tile_rows : i - rr * staged_cols;
       const int64_t r = row0 + rr;
       xs[static_cast<size_t>(rr) * x_stride + f] = r < rows.num_row && f < num_col
-          ? SnapZero(__ldg(rows.data + r * rows.row_stride + static_cast<int64_t>(f) * rows.col_stride)) : TIn(0);
+          ? MaybeSnapZero(__ldg(rows.data + r * rows.row_stride + static_cast<int64_t>(f) * rows.col_stride),
+                          rows.snap_zero)
+          : TIn(0);
     }
   }
   for (int i = threadIdx.x; i < tile_rows * K; i += blockDim.x) {
@@ -207,7 +209,7 @@ __global__ void PredictTileWsKernel(const DeviceForestView<TThr> forest, const D
                   const StagedRow<TIn> row{xs + static_cast<int64_t>(rr[u]) * x_stride};
                   pos[u] = SlotStep<TIn, TThr, HAS_CAT>(forest, row, pos[u], &leaf);
                 } else {
-                  const GlobalRow<TIn> row{rows.data + (row0 + rr[u]) * rows.row_stride, num_col, rows.col_stride};
+                  const GlobalRow<TIn> row{rows.data + (row0 + rr[u]) * rows.row_stride, num_col, rows.col_stride, rows.snap_zero};
                   pos[u] = SlotStep<TIn, TThr, HAS_CAT>(forest, row, pos[u], &leaf);
                 }
                 if (leaf) {
@@ -247,7 +249,7 @@ __global__ void PredictTileWsKernel(const DeviceForestView<TThr> forest, const D
                   const StagedRow<TIn> row{xs + static_cast<int64_t>(rr[u]) * x_stride};
                   node[u] = Step<TIn, TThr, HAS_CAT>(forest, row, node[u]);
                 } else {
-                  const GlobalRow<TIn> row{rows.data + (row0 + rr[u]) * rows.row_stride, num_col, rows.col_stride};
+                  const GlobalRow<TIn> row{rows.data + (row0 + rr[u]) * rows.row_stride, num_col, rows.col_stride, rows.snap_zero};
                   node[u] = Step<TIn, TThr, HAS_CAT>(forest, row, node[u]);
                 }
                 active |= node[u] >= 0;
@@ -263,7 +265,7 @@ __global__ void PredictTileWsKernel(const DeviceForestView<TThr> forest, const D
                 const StagedRow<TIn> row{xs + static_cast<int64_t>(rr[u]) * x_stride};
                 v = LeafValueRuntime<TIn, TThr>(forest, row, tree, ~node[u]);
               } else {
-                const GlobalRow<TIn> row{rows.data + (row0 + rr[u]) * rows.row_stride, num_col, rows.col_stride};
+                const GlobalRow<TIn> row{rows.data + (row0 + rr[u]) * rows.row_stride, num_col, rows.col_stride, rows.snap_zero};
                 v = LeafValueRuntime<TIn, TThr>(forest, row, tree, ~node[u]);
               }
               buf[rr[u] * vals_stride + cc[u]] = v;

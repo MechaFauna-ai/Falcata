@@ -168,7 +168,7 @@ __global__ void PredictQuadShapKernel(const DeviceForestView<TThr> forest,
       }
       __syncwarp(sub_mask);
 
-      const GlobalRow<TIn> read_x{rows.data + row * rows.row_stride, rows.num_col, rows.col_stride};
+      const GlobalRow<TIn> read_x{rows.data + row * rows.row_stride, rows.num_col, rows.col_stride, rows.snap_zero};
 
       double bias = 0.0;
 

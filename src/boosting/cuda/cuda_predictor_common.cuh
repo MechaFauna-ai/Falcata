@@ -138,15 +138,22 @@ inline size_t CombineSharedBytes(int max_spans) {
 __device__ __forceinline__ uint32_t ThresholdBits(float t) { return __float_as_uint(t); }
 __device__ __forceinline__ uint32_t ThresholdBits(double t) { return static_cast<uint32_t>(__double2loint(t)); }
 
-// RowPairFunctionFromDenseMatrix keeps a value only if |x| > kZeroThreshold (1e-35f) or x is NaN: the CPU predictor
-// sees every other value as 0
-__device__ __forceinline__ float SnapZero(float x) { return fabsf(x) <= 1e-35f ? 0.0f : x; }
-__device__ __forceinline__ double SnapZero(double x) {
+// RowPairFunctionFromDenseMatrix keeps a value only if |x| > kZeroThreshold (1e-35f) or x is NaN: the CPU dense
+// predictor sees every other value as 0. CSR and Arrow inputs preserve tiny nonzeros except on MissingType::Zero splits
+// where Tree::NumericalDecision checks IsZero(x) (|x| <= kZeroThreshold).
+__device__ __forceinline__ bool IsZeroVal(float x) { return fabsf(x) <= 1e-35f; }
+__device__ __forceinline__ bool IsZeroVal(double x) {
   // Exact IEEE-754 integer check avoids 1/64-rate FP64 DSETP on consumer GPUs:
-  // NaN has |bits| > 0x7ff0000000000000ULL so it never snaps to 0.0.
+  // NaN has |bits| > 0x7ff0000000000000ULL so it never tests as zero.
   const uint64_t zero_bits = static_cast<uint64_t>(__double_as_longlong(static_cast<double>(1e-35f)));
   const uint64_t ax = static_cast<uint64_t>(__double_as_longlong(x)) & 0x7fffffffffffffffULL;
-  return ax <= zero_bits ? 0.0 : x;
+  return ax <= zero_bits;
+}
+__device__ __forceinline__ float SnapZero(float x) { return IsZeroVal(x) ? 0.0f : x; }
+__device__ __forceinline__ double SnapZero(double x) { return IsZeroVal(x) ? 0.0 : x; }
+template <typename T>
+__device__ __forceinline__ T MaybeSnapZero(T x, bool snap_zero) {
+  return snap_zero ? SnapZero(x) : x;
 }
 
 /*! \brief reads features of one row from global memory */
@@ -155,13 +162,14 @@ struct GlobalRow {
   const TIn* base;
   int32_t num_col;
   int64_t col_stride;
+  bool snap_zero = true;
   __device__ __forceinline__ TIn operator()(uint32_t feature) const {
     // with predict_disable_shape_check a model feature past the input's columns is 0, as in the CPU buffer
     if (feature >= static_cast<uint32_t>(num_col)) {
       return TIn(0);
     }
     const TIn v = col_stride == 1 ? __ldg(base + feature) : __ldg(base + static_cast<int64_t>(feature) * col_stride);
-    return SnapZero(v);
+    return MaybeSnapZero(v, snap_zero);
   }
 };
 
@@ -257,7 +265,8 @@ __device__ __forceinline__ int NumericalNext(const PackedNode<TThr>& node, TIn x
       }
       ux = 0ULL;
       ax = 0ULL;
-    } else if (missing == kMissingZero && ax == 0ULL) {
+    } else if (missing == kMissingZero &&
+               ax <= static_cast<uint64_t>(__double_as_longlong(static_cast<double>(1e-35f)))) {
       return (ff & kNodeDefaultLeft) ? node.left : node.right;
     }
     const uint64_t ut = static_cast<uint64_t>(__double_as_longlong(node.threshold));
@@ -278,16 +287,39 @@ __device__ __forceinline__ int NumericalNext(const PackedNode<TThr>& node, TIn x
         return (ff & kNodeDefaultLeft) ? node.left : node.right;
       }
       x = TIn(0);
-    } else if (missing == kMissingZero && x == TIn(0)) {
+    } else if (missing == kMissingZero && IsZeroVal(x)) {
       return (ff & kNodeDefaultLeft) ? node.left : node.right;
     }
     return x <= node.threshold ? node.left : node.right;
   }
 }
 
+// Tree::ObliqueDecision on the row: sum_k w_k * (isnan(x[f_k]) ? impute_k : x[f_k]) <= thr_double
+template <typename TIn, typename TThr, typename Row>
+__device__ __forceinline__ int ObliqueNext(const PackedNode<TThr>& node, const Row& row,
+                                           const DeviceForestView<TThr>& forest) {
+  const uint32_t ob_idx = ThresholdBits(node.threshold);
+  const int64_t start = __ldg(forest.oblique_begin + ob_idx);
+  const int64_t end = __ldg(forest.oblique_begin + ob_idx + 1);
+  double acc = 0.0;
+  for (int64_t k = start; k < end; ++k) {
+    const int32_t feat = __ldg(forest.oblique_feature + k);
+    double v = static_cast<double>(row(static_cast<uint32_t>(feat)));
+    if (isnan(v)) {
+      v = __ldg(forest.oblique_impute + k);
+    }
+    acc = __dadd_rn(acc, __dmul_rn(__ldg(forest.oblique_weight + k), v));
+  }
+  const double thr = __ldg(forest.oblique_threshold + ob_idx);
+  return (acc <= thr) ? node.left : node.right;
+}
+
 template <typename TIn, typename TThr, bool HAS_CAT, bool FAST_NAN = false, typename Row>
 __device__ __forceinline__ int Step(const DeviceForestView<TThr>& forest, const Row& row, int node) {
   const PackedNode<TThr> n = LoadPackedNode(forest.nodes, node);
+  if (forest.has_oblique && (n.feature_flags & kNodeOblique)) {
+    return ObliqueNext<TIn, TThr>(n, row, forest);
+  }
   const TIn x = row(n.feature_flags & kNodeFeatureMask);
   if constexpr (HAS_CAT) {
     if (n.feature_flags & kNodeCategorical) {
@@ -375,7 +407,7 @@ __device__ __forceinline__ bool GoesLeft(TIn x, TThr threshold, uint32_t meta, b
       return (meta & kSlotDefaultLeft) != 0;
     }
     x = TIn(0);
-  } else if (missing == kMissingZero && x == TIn(0)) {
+  } else if (missing == kMissingZero && IsZeroVal(x)) {
     return (meta & kSlotDefaultLeft) != 0;
   }
   return x <= threshold;

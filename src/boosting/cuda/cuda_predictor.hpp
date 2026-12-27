@@ -45,7 +45,8 @@ namespace Falcata {
 constexpr uint32_t kNodeCategorical = 1u << 31;
 constexpr uint32_t kNodeDefaultLeft = 1u << 30;
 constexpr int kNodeMissingShift = 28;           // two bits: MissingType::None / Zero / NaN
-constexpr uint32_t kNodeFeatureMask = (1u << 28) - 1;
+constexpr uint32_t kNodeOblique = 1u << 27;
+constexpr uint32_t kNodeFeatureMask = (1u << 27) - 1;
 
 /*!
  * \brief One internal node. Children are global indices into the forest: >= 0 an internal node, < 0 the leaf ~child
@@ -104,6 +105,11 @@ struct DeviceForestView {
   const double* linear_const = nullptr;       // [total_leaves]
   const double* linear_coeff = nullptr;
   const int32_t* linear_feature = nullptr;
+  const int64_t* oblique_begin = nullptr;       // [num_oblique_nodes + 1] into oblique_feature / weight / impute
+  const int32_t* oblique_feature = nullptr;     // [total_oblique_terms]
+  const double* oblique_weight = nullptr;       // [total_oblique_terms]
+  const double* oblique_impute = nullptr;       // [total_oblique_terms]
+  const double* oblique_threshold = nullptr;    // [num_oblique_nodes] exact FP64 split thresholds
   const double2* node_zero_frac = nullptr;       // [total_nodes]: {left, right} cover fractions (TreeSHAP)
   const uint8_t* tree_has_zero_cover = nullptr;  // [num_trees]: 1 if any node or child in the tree has count <= 0
   const uint8_t* tree_quad_order = nullptr;      // [num_trees]: Gauss-Legendre order in {4, 8, 16, 32}
@@ -117,6 +123,7 @@ struct DeviceForestView {
   int num_split_features = 0;                 // 1 + max split feature index in packed nodes (0 if all single-leaf)
   bool has_categorical = false;
   bool has_linear = false;
+  bool has_oblique = false;
   bool fast_nan_missing = false;              // every numerical split uses MissingType::NaN with non-NaN threshold
 };
 
@@ -128,6 +135,7 @@ struct DeviceRows {
   int32_t num_col = 0;
   int64_t row_stride = 0;
   int64_t col_stride = 0;
+  bool snap_zero = true;
 };
 
 /*! \brief what a CUDA prediction measured: device bytes it held and how it split a host input */
@@ -251,6 +259,118 @@ struct EarlyStopPlan {
 /*! \brief in-place device-side output conversion for built-in objectives (cuda_predictor.cu) */
 void LaunchConvertOutputKernel(double* out, int64_t num_row, int num_output,
                                const Boosting::OutputConversion& conv, cudaStream_t stream);
+
+/*! \brief composite-boosting device helper kernels (cuda_predictor.cu) */
+void LaunchFillDoubleKernel(double* out, int64_t n, double value, cudaStream_t stream);
+void LaunchAddClippedScaledKernel(double* acc, const double* term, int64_t n, bool has_clip,
+                                  double clip_lo, double clip_hi, double weight, bool has_acc,
+                                  cudaStream_t stream);
+void LaunchAddLog1pTermKernel(double* acc, const double* z_in, int64_t n_rows, double weight,
+                              double smearing, double z_lo, double z_hi, bool has_acc,
+                              cudaStream_t stream);
+template <typename TIn>
+void LaunchAssembleL2MetaKernel(const double* fam_raw, const double* weights, int k_families,
+                                double l2_intercept, double sig_scale, const TIn* raw_data,
+                                int32_t raw_num_col, int64_t raw_row_stride, int64_t raw_col_stride,
+                                const int32_t* top_col_indices, int n_top_cols, int64_t num_row,
+                                double* out_z_l1, float* out_meta_f32, cudaStream_t stream);
+void LaunchCombineL2Kernel(const double* z_l1, const double* delta, int64_t num_row,
+                           double sig_scale, double* out, cudaStream_t stream);
+void LaunchAddScalarInterceptKernel(double* acc, int64_t n, double intercept, bool has_acc,
+                                    cudaStream_t stream);
+void LaunchAddClassInterceptsKernel(double* acc, const double* class_intercepts, int64_t num_row,
+                                    int num_class, bool has_acc, cudaStream_t stream);
+void LaunchDivDoubleKernel(double* out, int64_t n, double denom, cudaStream_t stream);
+template <typename TIn>
+void LaunchGatherFloatColsKernel(const TIn* raw_data, int32_t raw_num_col, int64_t raw_row_stride,
+                                 int64_t raw_col_stride, const int32_t* col_indices, int32_t num_cols,
+                                 int64_t num_row, float* out_f32, cudaStream_t stream);
+template <typename TIn>
+void LaunchGatherCatColsKernel(const TIn* raw_data, int32_t raw_num_col, int64_t raw_row_stride,
+                               int64_t raw_col_stride, const int32_t* col_indices, int32_t num_cols,
+                               int64_t num_row, int32_t* out_i32, cudaStream_t stream);
+template <typename TIn>
+void LaunchCopyPadMatrixKernel(const TIn* src, int64_t num_row, int32_t src_cols, int64_t src_row_stride,
+                               int64_t src_col_stride, int32_t dst_cols, TIn* dst_row_major, cudaStream_t stream);
+template <typename TIn>
+void LaunchPredictRFFKernel(const TIn* raw_data, int32_t raw_num_col, int64_t raw_row_stride, int64_t raw_col_stride,
+                            const int32_t* col_indices, int32_t D, int32_t K, int32_t C, const double* mu,
+                            const double* inv_sd, const double* W, const double* b, const double* weights,
+                            double scale_rff, double intercept, double rff_weight, bool has_acc, int64_t num_row,
+                            double* acc, cudaStream_t stream);
+
+/*! \brief GPU-native CSR scatter, direct CSR evaluation, and Arrow column unpack kernels (cuda_predictor_sparse.cu) */
+enum class CUDAArrowColType : int32_t {
+  kInt8 = 0,
+  kInt16 = 1,
+  kInt32 = 2,
+  kInt64 = 3,
+  kUInt8 = 4,
+  kUInt16 = 5,
+  kUInt32 = 6,
+  kUInt64 = 7,
+  kFloat32 = 8,
+  kFloat64 = 9,
+  kBool = 10,
+};
+
+struct CUDAArrowColumnInput {
+  CUDAArrowColType type = CUDAArrowColType::kFloat64;
+  const void* data = nullptr;
+  const uint8_t* validity = nullptr;
+  int64_t offset = 0;
+};
+
+struct CUDAArrowChunkInput {
+  int64_t length = 0;
+  int64_t row_offset = 0;
+  std::vector<CUDAArrowColumnInput> columns;
+};
+
+struct CUDACSRPredictRequest {
+  const void* indptr = nullptr;
+  int indptr_type = 0;          // C_API_DTYPE_INT32 or C_API_DTYPE_INT64
+  const int32_t* indices = nullptr;
+  const void* data = nullptr;
+  int data_type = 0;            // C_API_DTYPE_FLOAT32 or C_API_DTYPE_FLOAT64
+  int64_t num_row = 0;
+  int32_t num_col = 0;
+  int64_t nelem = 0;
+  int predict_type = 0;
+  int device_id = -1;
+  bool deterministic = false;
+  EarlyStopConfig early_stop;
+  void* out = nullptr;
+};
+
+struct CUDAArrowPredictRequest {
+  const std::vector<CUDAArrowChunkInput>* chunks = nullptr;
+  int64_t total_rows = 0;
+  int32_t num_col = 0;
+  int predict_type = 0;
+  int device_id = -1;
+  bool deterministic = false;
+  EarlyStopConfig early_stop;
+  void* out = nullptr;
+};
+
+template <typename PtrT, typename TIn>
+void LaunchScatterCSRToDenseKernel(const PtrT* d_indptr, int64_t base_offset, const int32_t* d_indices,
+                                   const TIn* d_data, int64_t num_row, int32_t num_col, TIn* d_dense,
+                                   cudaStream_t stream);
+
+template <typename TIn, typename TThr>
+void LaunchPredictCSRDirectKernel(const DeviceForestView<TThr>& forest, const int64_t* d_indptr,
+                                  const int32_t* d_indices, const TIn* d_data, int64_t num_row,
+                                  int tree_begin, int num_iteration, int num_tree_per_iteration,
+                                  int num_output, int predict_type, bool vector_leaf, bool deterministic,
+                                  const EarlyStopConfig& early_stop, const ScalarOutputConversion& conv,
+                                  void* out, cudaStream_t stream);
+
+template <typename TOut>
+void LaunchUnpackArrowColumnKernel(const void* d_raw, const uint8_t* d_valid, CUDAArrowColType col_type,
+                                   int32_t data_bit_offset, int32_t valid_bit_offset, int64_t num_row,
+                                   TOut* d_out_col, cudaStream_t stream);
 
 /*! \brief in-place cumulative prefix sum over K virtual ensemble segments stored as [K][num_row][num_output] */
 void LaunchVirtualEnsemblePrefixSumKernel(double* segments, int64_t num_row, int num_members,
@@ -445,8 +565,19 @@ struct CUDAPredictRequest {
   int device_id = -1;           // host inputs: the device to use (-1: the current device)
   cudaStream_t stream = nullptr;  // device inputs: the stream the input was written on
   bool deterministic = false;   // raw scores: sum in tree order (bit-identical to the CPU), else the pairwise sum
+  bool snap_zero = true;        // snap |x| <= 1e-35f to 0.0 (true for dense matrices, false for CSR/Arrow)
   EarlyStopConfig early_stop;
   void* out = nullptr;          // doubles [num_row][num_output], or int32 [num_row][num_tree] for leaf indices
+};
+
+/*! \brief Sparse contribution output from CUDAPredictor::PredictCSRSparseContrib */
+struct CUDASparseContribResult {
+  int64_t num_row = 0;
+  int64_t num_col_out = 0;      // num_feature + 1
+  int num_matrices = 1;
+  std::vector<int64_t> indptr;  // [(num_row + 1) * num_matrices] per-matrix CSR indptr (or CSC colptr)
+  std::vector<int32_t> indices;
+  std::vector<double> data;
 };
 
 /*!
@@ -459,6 +590,13 @@ class CUDAPredictor {
   ~CUDAPredictor();
   void Predict(const Boosting* boosting, const Boosting::PredictRange& range, const CUDAPredictRequest& request,
                CUDAPredictStats* stats);
+  void PredictCSR(const Boosting* boosting, const Boosting::PredictRange& range, const CUDACSRPredictRequest& request,
+                  CUDAPredictStats* stats);
+  void PredictCSRSparseContrib(const Boosting* boosting, const Boosting::PredictRange& range,
+                               const CUDACSRPredictRequest& request, bool out_csc,
+                               CUDASparseContribResult* out_sparse, CUDAPredictStats* stats);
+  void PredictArrow(const Boosting* boosting, const Boosting::PredictRange& range,
+                    const CUDAArrowPredictRequest& request, CUDAPredictStats* stats);
   void PredictVirtualEnsemble(const Boosting* boosting, const std::vector<int>& endpoints,
                               int ve_predict_type, bool raw_score,
                               const CUDAPredictRequest& request, CUDAPredictStats* stats);
@@ -496,6 +634,9 @@ class CUDAPredictor {
   class Scratch;
 
  private:
+  void PredictComposite(const Boosting* boosting, const Boosting::PredictRange& range,
+                        const CUDAPredictRequest& request, CUDAPredictStats* stats);
+  CUDAPredictor* GetSubPredictor(const Boosting* sub);
   std::shared_ptr<const CUDAPackedForest> GetForest(const Boosting* boosting, int device_id, bool double_thresholds,
                                                     bool compact);
   std::shared_ptr<const CUDADeviceCatCTRPool> GetCatCTRPool(const Boosting* boosting, int device_id);
@@ -504,6 +645,8 @@ class CUDAPredictor {
   std::mutex mutex_;
   // (device, double thresholds, compact layout)
   std::map<std::tuple<int, bool, bool>, std::shared_ptr<const CUDAPackedForest>> forests_;
+  // sub-booster -> child predictor for CompositeBoosting sub-models
+  std::map<const Boosting*, std::unique_ptr<CUDAPredictor>> sub_predictors_;
   // device -> cached device-resident copy of boosting's EmbeddedCatCTRPool
   std::map<int, std::shared_ptr<const CUDADeviceCatCTRPool>> cat_ctr_pools_;
   // device -> cached device-resident copy of boosting's EmbeddedFeaturePool

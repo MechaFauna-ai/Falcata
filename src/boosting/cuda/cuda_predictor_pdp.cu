@@ -250,6 +250,19 @@ __global__ void PredictPDPBruteKernel(const DeviceForestView<double> forest,
     }
     return 0.0;
   };
+  auto step_node = [&](int64_t r, int32_t u) -> int32_t {
+    const PackedNode<double> n = forest.nodes[u];
+    const uint32_t ff = n.feature_flags;
+    if (forest.has_oblique && (ff & kNodeOblique)) {
+      const auto pdp_row = [&](uint32_t feat) -> double { return eval_x(r, static_cast<int>(feat)); };
+      return ObliqueNext<double, double>(n, pdp_row, forest);
+    }
+    const int feat = static_cast<int>(ff & kNodeFeatureMask);
+    const double x = eval_x(r, feat);
+    return (HAS_CAT && (ff & kNodeCategorical))
+               ? CategoricalNext(n, x, forest)
+               : NumericalNext<double, double, false>(n, x);
+  };
 
   if (!VECTOR_LEAF && num_out == 1) {
     double thread_sum = 0.0;
@@ -262,13 +275,7 @@ __global__ void PredictPDPBruteKernel(const DeviceForestView<double> forest,
       for (int i = 0; i < num_iteration; ++i) {
         int32_t u = forest.tree_root[tree_begin + i];
         while (u >= 0) {
-          const PackedNode<double> n = forest.nodes[u];
-          const uint32_t ff = n.feature_flags;
-          const int feat = static_cast<int>(ff & kNodeFeatureMask);
-          const double x = eval_x(r, feat);
-          u = (HAS_CAT && (ff & kNodeCategorical))
-                  ? CategoricalNext(n, x, forest)
-                  : NumericalNext<double, double, false>(n, x);
+          u = step_node(r, u);
         }
         score = __dadd_rn(score, forest.leaf_values[~u]);
       }
@@ -301,13 +308,7 @@ __global__ void PredictPDPBruteKernel(const DeviceForestView<double> forest,
       for (int i = 0; i < num_iteration; ++i) {
         int32_t u = forest.tree_root[tree_begin + i];
         while (u >= 0) {
-          const PackedNode<double> n = forest.nodes[u];
-          const uint32_t ff = n.feature_flags;
-          const int feat = static_cast<int>(ff & kNodeFeatureMask);
-          const double x = eval_x(r, feat);
-          u = (HAS_CAT && (ff & kNodeCategorical))
-                  ? CategoricalNext(n, x, forest)
-                  : NumericalNext<double, double, false>(n, x);
+          u = step_node(r, u);
         }
         const int64_t leaf_base = static_cast<int64_t>(~u) * forest.leaf_dim;
         for (int k = 0; k < num_out; ++k) {
@@ -319,13 +320,7 @@ __global__ void PredictPDPBruteKernel(const DeviceForestView<double> forest,
         for (int k = 0; k < num_out; ++k) {
           int32_t u = forest.tree_root[tree_begin + i * num_tree_per_iteration + k];
           while (u >= 0) {
-            const PackedNode<double> n = forest.nodes[u];
-            const uint32_t ff = n.feature_flags;
-            const int feat = static_cast<int>(ff & kNodeFeatureMask);
-            const double x = eval_x(r, feat);
-            u = (HAS_CAT && (ff & kNodeCategorical))
-                    ? CategoricalNext(n, x, forest)
-                    : NumericalNext<double, double, false>(n, x);
+            u = step_node(r, u);
           }
           vals[k] = __dadd_rn(vals[k], forest.leaf_values[~u]);
         }
