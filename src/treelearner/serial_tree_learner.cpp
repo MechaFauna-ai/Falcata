@@ -4847,8 +4847,11 @@ void SerialTreeLearner::ConfigureCpuQuantizer(bool is_constant_hessian,
   const int num_ef_slots = NumQuantizerSlots(plan);
   const bool disable_ef =
       (plan.full_targets > 1 && plan.sketch_method != vector_leaf_cpu::SketchMethod::kNone);
+  const Dataset* full_data = (full_train_data_ != nullptr) ? full_train_data_ : train_data_;
+  const data_size_t full_num = (full_data != nullptr) ? full_data->num_data() : num_data_;
   cpu_quantizer_->Configure(config_, train_data_, num_data_, is_constant_hessian,
-                            num_ef_slots, disable_ef, preserve_state, rescan_labels);
+                            num_ef_slots, disable_ef, preserve_state, rescan_labels,
+                            full_data, full_num);
 }
 
 double SerialTreeLearner::ComputeCpuQuantHessianRidge(bool is_bagged, bool hessians_exact) const {

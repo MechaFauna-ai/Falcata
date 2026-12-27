@@ -592,3 +592,75 @@ def test_rare_binary_objective_change_regression_to_binary_cpu():
 @_REQUIRES_CUDA
 def test_rare_binary_objective_change_regression_to_binary_cuda():
     _check_objective_change_regression_to_binary("cuda")
+
+
+def _check_set_label_transitions_with_sampling(
+    device: str, sampling_params: dict, seed: int, warmup_rounds: int = 1, learning_rate: float = 0.1
+):
+    """200 -> 50 -> 200 positives on the same Dataset under bagging/GOSS must count full_train_data_."""
+    rng = np.random.default_rng(seed)
+    n, m = 1000, 8
+    X = rng.standard_normal((n, m)).astype(np.float32)
+    order = np.argsort(X[:, 0] + 0.3 * X[:, 1])
+    y200 = np.zeros(n, dtype=np.float32)
+    y200[order[-200:]] = 1.0
+    y50 = np.zeros(n, dtype=np.float32)
+    y50[order[-50:]] = 1.0
+    base = {**_base_params(device), "num_leaves": 15, "max_depth": 4, "learning_rate": learning_rate, **sampling_params}
+    arm6 = {"quant_mode": "fixedpoint", "quant_bins": 256, "quant_train_renew_leaf": True}
+    old = {"quant_mode": "fixedpoint", "quant_bins": 64, "quant_train_renew_leaf": False}
+
+    def _run_sequence(step_params, init_plan="auto"):
+        p0 = {**base, "cuda_plan": init_plan, **step_params[0]}
+        ds = flc.Dataset(X, label=y200, params=p0).construct()
+        b = flc.Booster(p0, ds)
+        for _ in range(warmup_rounds):
+            b.update()
+        ds.set_label(y50)
+        if step_params[1] is not None:
+            b.reset_parameter(step_params[1])
+        b.update()
+        b.update()
+        ds.set_label(y200)
+        if step_params[2] is not None:
+            b.reset_parameter(step_params[2])
+        b.update()
+        b.update()
+        return _model_trees(b)
+
+    t_auto = _run_sequence(({"quant_mode": "fixedpoint"}, None, None), init_plan="auto")
+    if device == "cpu":
+        t_expected = _run_sequence(
+            (
+                {**old, "cuda_plan": "auto,robust_scale:on"},
+                {**arm6, "cuda_plan": "auto,robust_scale:off"},
+                {**old, "cuda_plan": "auto,robust_scale:on"},
+            ),
+            init_plan="auto",
+        )
+    else:
+        t_expected = _run_sequence((old, arm6, old), init_plan="auto,robust_scale:off")
+    t_stuck_old = _run_sequence((old, old, old), init_plan="auto,robust_scale:on")
+    assert t_auto == t_expected
+    assert t_auto != t_stuck_old
+
+
+def test_rare_binary_set_label_transitions_bagging_cpu():
+    _check_set_label_transitions_with_sampling("cpu", {"bagging_fraction": 0.4, "bagging_freq": 1}, seed=320)
+
+
+@_REQUIRES_CUDA
+def test_rare_binary_set_label_transitions_bagging_cuda():
+    _check_set_label_transitions_with_sampling("cuda", {"bagging_fraction": 0.4, "bagging_freq": 1}, seed=320)
+
+
+def test_rare_binary_set_label_transitions_goss_cpu():
+    # With learning_rate=0.5, GOSS skips bagging only for the first 1/0.5 = 2 rounds, so by round 4
+    # train_data_ is the materialized subset (need_meta_data=false, all-zero labels).
+    _check_set_label_transitions_with_sampling(
+        "cpu",
+        {"data_sample_strategy": "goss", "top_rate": 0.2, "other_rate": 0.1},
+        seed=321,
+        warmup_rounds=4,
+        learning_rate=0.5,
+    )

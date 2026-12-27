@@ -157,7 +157,9 @@ class CpuGradientDiscretizer {
                  int num_ef_slots,
                  bool disable_ef = false,
                  bool preserve_state = false,
-                 bool rescan_labels = true) {
+                 bool rescan_labels = true,
+                 const Dataset* full_train_data = nullptr,
+                 data_size_t full_num_data = -1) {
     const bool new_fixedpoint = (config->ResolvedQuantMode() == QuantMode::kFixedPoint);
     const bool new_stochastic = new_fixedpoint ? false : config->stochastic_rounding;
     if (rescan_labels || !configured_) {
@@ -167,8 +169,12 @@ class CpuGradientDiscretizer {
     const bool is_binary_single =
         (config->num_class <= 1 && config->objective == std::string("binary"));
     const bool is_distributed = (Network::num_machines() > 1) || (config->num_machines > 1);
+    const Dataset* count_data = (full_train_data != nullptr) ? full_train_data : train_data;
+    const data_size_t count_num = (full_train_data != nullptr)
+                                      ? ((full_num_data >= 0) ? full_num_data : full_train_data->num_data())
+                                      : num_data;
     if (new_fixedpoint && is_binary_single && rare_binary_labels_ < 0) {
-      rare_binary_labels_ = IsRareBinaryLabels(train_data, num_data) ? 1 : 0;
+      rare_binary_labels_ = IsRareBinaryLabels(count_data, count_num) ? 1 : 0;
     }
     if (new_fixedpoint && is_binary_single && is_distributed && rare_binary_labels_ == 1 &&
         !logged_rare_distributed_) {
