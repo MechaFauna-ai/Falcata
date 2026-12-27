@@ -652,6 +652,7 @@ def test_device_chunked_odd_parity_bit_identical_cuda(dtype, max_bin, tmp_path, 
             captured_log=captured_log,
             expect_gpu_binner=True,
         )
+
         def routes():
             return [
                 tuple(map(int, match))
@@ -664,7 +665,24 @@ def test_device_chunked_odd_parity_bit_identical_cuda(dtype, max_bin, tmp_path, 
 
         [(start, reads, writes, uploaded, downloaded)] = routes()
         assert start == 0
-        uma = reads == rows
+        # cudaDeviceAttr values from driver_types.h. Match the capability contract
+        # independently of the binner's observed route.
+        runtime = _CudaDeviceArray._rt()
+        device = ctypes.c_int()
+        assert runtime.cudaGetDevice(ctypes.byref(device)) == 0
+        value = ctypes.c_int()
+        uma = True
+        for attribute in (18, 88, 100, 99):
+            if (
+                runtime.cudaDeviceGetAttribute(ctypes.byref(value), attribute, device)
+                != 0
+            ):
+                runtime.cudaGetLastError()
+                uma = False
+                break
+            if not value.value:
+                uma = False
+                break
         if "FALCATA_TEST_EXPECT_UMA" in os.environ:
             assert uma == (os.environ["FALCATA_TEST_EXPECT_UMA"] == "1")
         assert (reads, writes, uploaded) == ((rows, rows, 0) if uma else (0, 0, X.nbytes))
