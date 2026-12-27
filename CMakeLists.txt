@@ -428,10 +428,17 @@ if(USE_CUDA)
             # version nor the compute_120 PTX below run on it. Ask nvcc, since toolkits before it lack the target.
             execute_process(
                 COMMAND ${CMAKE_CUDA_COMPILER} --list-gpu-code
+                RESULT_VARIABLE _falcata_gpu_codes_rc
                 OUTPUT_VARIABLE _falcata_gpu_codes
                 ERROR_QUIET
             )
-            if(_falcata_gpu_codes MATCHES "sm_110")
+            if(NOT _falcata_gpu_codes_rc EQUAL 0)
+                message(
+                    WARNING
+                    "${CMAKE_CUDA_COMPILER} --list-gpu-code exited with ${_falcata_gpu_codes_rc}; "
+                    "cannot probe sm_110 (Jetson Thor) support"
+                )
+            elseif(_falcata_gpu_codes MATCHES "(^|[ \t\r\n])sm_110([ \t\r\n]|$)")
                 list(APPEND CUDA_ARCHS "110")
             endif()
         endif()
@@ -441,6 +448,14 @@ if(USE_CUDA)
         # Generate PTX for the most recent architecture for forwards compatibility
         list(POP_BACK CUDA_ARCHS CUDA_LAST_SUPPORTED_ARCH)
         list(TRANSFORM CUDA_ARCHS APPEND "-real")
+        # Emit compute_110 PTX alongside sm_110 SASS so sm_11x Tegra derivatives can JIT
+        # (compute_120 PTX cannot JIT onto sm_11x). If 110 were the last arch, it was popped
+        # above and gets -real/-virtual below without duplication.
+        list(FIND CUDA_ARCHS "110-real" _sm110_idx)
+        if(_sm110_idx GREATER_EQUAL 0)
+            math(EXPR _sm110_ptx_idx "${_sm110_idx} + 1")
+            list(INSERT CUDA_ARCHS ${_sm110_ptx_idx} "110-virtual")
+        endif()
         list(APPEND CUDA_ARCHS "${CUDA_LAST_SUPPORTED_ARCH}-real" "${CUDA_LAST_SUPPORTED_ARCH}-virtual")
     endif()
     message(STATUS "CUDA_ARCHITECTURES: ${CUDA_ARCHS}")

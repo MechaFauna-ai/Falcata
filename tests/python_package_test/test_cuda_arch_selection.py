@@ -75,4 +75,6 @@ def test_portable_arm64_build_covers_jetson_thor(tmp_path):
     (fake_bin / "nvidia-smi").chmod(0o755)
     archs = _configure(tmp_path / "portable", path_prefix=fake_bin).split(";")
     assert "110-real" in archs
+    assert "110-virtual" in archs
+    assert archs.index("110-virtual") == archs.index("110-real") + 1
     assert archs[-1] == "120-virtual"
