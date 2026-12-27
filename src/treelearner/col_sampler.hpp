@@ -79,6 +79,13 @@ class ColSampler {
 
   const std::vector<int>& valid_feature_indices() const { return valid_feature_indices_; }
 
+  Random GetRandom() const { return random_; }
+
+  void SetRandom(const Random& rng) {
+    InvalidatePeek();
+    random_ = rng;
+  }
+
   void SetConfig(const Config* config) {
     InvalidatePeek();
     fraction_bytree_ = config->feature_fraction;
