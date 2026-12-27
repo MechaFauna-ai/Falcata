@@ -4,6 +4,13 @@
 # version and checksum. Sourced by setup.sh, which provides COMPILER, TASK
 # and 'retry'. CMake and GCC come with the runner image.
 
+if [[ $TASK == "mpi" ]]; then
+    # no prebuilt Open MPI is set up: programs built against the PyPI wheel's
+    # did not load its libmpi when run
+    echo "setup-macos-intel.sh: MPI is not provided on Intel macOS" >&2
+    exit 1
+fi
+
 tools_dir="${HOME}/ci-tools"
 mkdir -p "${tools_dir}"
 
@@ -40,12 +47,6 @@ if [[ $COMPILER == "clang" ]]; then
     codesign --force --sign - "${libomp_dir}/lib/libomp.dylib"
 else  # gcc
     command -v gcc-14 g++-14
-fi
-
-if [[ $TASK == "mpi" ]]; then
-    install_wheel openmpi 5.0.11 \
-        baa5c73e2bcd20a22e8c3ef81c3700abde6e70d262b8b553eb1c5c067fe00a0d \
-        mpicc mpicxx mpirun mpiexec
 fi
 
 if [[ $TASK == "swig" ]]; then
