@@ -1536,6 +1536,8 @@ if(BUILD_CPP_TEST)
       tests/cpp_tests/test_oob_early_stopping.cpp
       tests/cpp_tests/test_embedded_oblique_booster.cpp
       tests/cpp_tests/test_ensemble_imbalance.cpp
+      tests/cpp_tests/test_vector_leaf_cuda.cpp
+      tests/cpp_tests/test_warp_find.cpp
       tests/cpp_tests/test_ensemble_l2_stacker.cpp
       tests/cpp_tests/test_ensemble_planner.cpp
       tests/cpp_tests/test_composite_boosting.cpp
