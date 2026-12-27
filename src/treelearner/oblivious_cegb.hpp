@@ -269,6 +269,31 @@ class ObliviousCEGBState {
     }
   }
 
+  const std::vector<data_size_t>& cur_tree_unused() const { return cur_tree_unused_; }
+
+  void SyncGlobalCounts(data_size_t global_num_used, const data_size_t* global_unused) {
+    if (!active_ || tradeoff_ <= 0.0) {
+      return;
+    }
+    cur_tree_num_used_ = global_num_used;
+    const double scaled_split_pen =
+        (penalty_split_ > 0.0) ? (tradeoff_ * penalty_split_ * static_cast<double>(global_num_used)) : 0.0;
+    for (int rf = 0; rf < num_total_features_; ++rf) {
+      const size_t rf_u = static_cast<size_t>(rf);
+      const data_size_t unused_cnt = (global_unused != nullptr) ? global_unused[rf_u] : cur_tree_unused_[rf_u];
+      cur_tree_unused_[rf_u] = unused_cnt;
+      double total_pen = scaled_split_pen;
+      if (!coupled_.empty() && used_globally_[rf_u] == 0u && coupled_[rf_u] > 0.0) {
+        total_pen += tradeoff_ * coupled_[rf_u];
+      }
+      const double lazy_pen_rf = (!lazy_.empty()) ? lazy_[rf_u] : 0.0;
+      if (lazy_pen_rf > 0.0 && unused_cnt > 0) {
+        total_pen += tradeoff_ * lazy_pen_rf * static_cast<double>(unused_cnt);
+      }
+      cur_feature_penalty_[rf_u] = total_pen;
+    }
+  }
+
   inline double PenaltyForFeature(int real_feature) const {
     if (!active_ || tradeoff_ <= 0.0 || real_feature < 0 || real_feature >= num_total_features_) {
       return 0.0;

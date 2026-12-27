@@ -872,18 +872,19 @@ def build_cells():
 
     # --- construction's host buffers ------------------------------------------ #
     # pin_bins, construct_staging_pool and construct_h2d_overlap only decide how construction from host arrays
-    # allocates and copies; each must build the base cell's Dataset and so train its model. The lattice's 6,400
-    # training rows are far below pin_bins:auto's bound, where the bins are page-locked as before: pin_bins:never
-    # makes them pageable (and the per-column copies read pageable memory). The cells run 30 to a worker process, so
+    # allocates and copies; each must build the base cell's Dataset and so train its model. Every lattice profile
+    # has >= 4 feature groups, where pin_bins:auto uses pageable host bins: pin_bins:always forces page-locked
+    # per-group bins so both allocation paths are exercised. The cells run 30 to a worker process, so
     # pooled staging blocks are reused across cells of other shapes. gpu_construct:off on the 4-bit profiles fills
     # the calloc'd odd-nibble buffer on the host (dense's flip above covers 8-bit bins). Profiles: dense (float64,
     # 8-bit bins), int8wide (the int8 LUT kernel, 4-bit), sampled (float64, 4-bit, a compact view).
     construct_off = "auto,pin_bins:always,construct_staging_pool:off,construct_h2d_overlap:off"
     for profile in ["dense", "int8wide", "sampled"]:
         for name, plan in [
-            ("pin_bins_never", "auto,pin_bins:never"),
+            ("pin_bins_always", "auto,pin_bins:always"),
             ("construct_staging_pool", "auto,construct_staging_pool:off"),
             ("construct_h2d_overlap", "auto,construct_h2d_overlap:off"),
+            ("unified_memory", "auto,unified_memory:off"),
             ("construct_buffers", construct_off),
         ]:
             cell(f"{profile}/flip-{name}", profile, {"cuda_plan": plan}, equal_to=f"{profile}/quant")
@@ -1341,7 +1342,7 @@ def build_cells():
     # paths; each must keep every md5 below unless it is marked as a model change (CEGB: level-wise on the device, a
     # documented change; re-baseline with --update route/r18-cegb). Not here: multi-GPU (rows 10-11, the vast.ai
     # 2-GPU check), low shared memory (row 16, not reproducible on this GPU), the empty task list (row 23: the learner
-    # never sees one; test_cuda_device_tree.py pins the booster's one-leaf tree), debug hooks and routing keys (rows
+    # never sees one; tests/cpp_tests/test_cuda_device_tree.cpp pins the booster's one-leaf tree), debug hooks and routing keys (rows
     # 25-26, deleted). Bagging by query (r27c) needs a ranking profile; the lattice has none.
     route_ic = {"interaction_constraints": [[0, 1, 2, 3, 4], [5, 6, 7, 8, 9], list(range(10, 20))]}
     # monotone constraints are refused with quantized gradients on CUDA (Fatal): non-quantized, the classic loop

@@ -37,6 +37,7 @@ The **only** keys that can change the trained model are explicitly marked below:
 | `nonquant_host_fixed` | `on` | Uses fixed-point histograms for host-launched non-quantized levels instead of the slow double-slot construct (can differ in last bits). |
 | `warp_find_fp32` | `on` | Routes `cuda_precision=fp32` quantized split finding to the all-FP32 warp kernel instead of the block FP32 kernel (can differ in last bits under `fp32` only). |
 | `level_bynode_masks` | `on` | Uses keyed per-node RNG for `feature_fraction_bynode < 1.0` so level-batched flows apply; `off` restores the legacy shared-stream per-split loop. |
+| `dense_rowdata` | `on` | Bit-identical for quantized training; for non-quantized training (`quant_mode=none`) below `0.65` average `sparse_rate`, switches from sparse CSR to dense row-wise histograms (which can differ in last float bits). |
 
 ---
 
@@ -46,7 +47,7 @@ The **only** keys that can change the trained model are explicitly marked below:
 | --- | --- | --- | --- |
 | `view_mode` | `auto` | `auto`, `compact`, `mask` | Choose between per-tree compact column views (`compact`), a single full row-major matrix with column masks (`mask`), or automatic selection (`auto`). |
 | `view_mask_ff` | `0.85` | float `>= 0` (`> 1` = never mask) | `feature_fraction` threshold at/above which `view_mode=auto` considers switching to `mask` (modulated by `view_pair_rule`). |
-| `pin_bins` | `auto` | `auto`, `always`, `never` | Page-locking policy for host `Dataset` bin buffers on CUDA (`auto` pins only when `num_groups * num_data <= 8 GiB`). |
+| `pin_bins` | `auto` | `auto`, `always`, `never` | Page-locking policy for host `Dataset` bin buffers on CUDA (`auto` pins only when `num_groups < 4` and `num_groups * num_data <= 8 GiB`; wider datasets use pageable huge-page-aligned buffers streamed via `CUDAColumnData`'s batched staging ring). |
 | `construct_tile_rows` | `64` | even int in `[2, 384]` | Input rows per block for the shared-memory int8/uint8 GPU binning tile kernel. |
 | `construct_tile_threads` | `256` | power of 2 in `[32, 1024]` | Threads per block for the GPU binning tile kernel. |
 | `root_hist_block_rounds` | `48.0` | float `>= 0` (`< 1` = off) | Resident-block round target for `root_hist_short_blocks` in fused root histogram fills. |
@@ -90,7 +91,7 @@ All boolean keys default to `on` (`true`) unless noted otherwise.
 | `compact_prefill` | **`off`** | Legacy side-stream compact-view prefill (superseded by `compact_prefill_dt`). |
 | `compact_prefill_dt` | `on` | Modernized double-buffered async compact-view prefill compatible with `device_tree`, `pair_code5`, and `async_tree_start`. |
 | `row_batch` | `on` | Batch 8 rows of index/grad/bin loads per thread in quantized histogram construct. |
-| `batch_reghist` | `on` | Register-tiled batched histogram construct. |
+| `batch_reghist` | `on` | Register-tiled batched histogram construct (on an integrated GPU, not for the pre-scaled fixed-point construct, see `nonquant_fixed_prescale`). |
 | `gh_interleave` | `on` | Interleaved packed `(grad, hess)` layout. |
 | `partition_pack_gh` | `on` (auto) | Maintain a partition-ordered `(grad, hess)` ping-pong buffer alongside row indices for coalesced L2-spilling gathers (`:on` forces everywhere, `:off` disables). |
 | `small_leaf_construct` | `on` | Direct-kernel quantized construct for small leaves (≤ 1024 rows). |
@@ -167,6 +168,7 @@ All boolean keys default to `on` (`true`) unless noted otherwise.
 | Key | Default | Description |
 | --- | --- | --- |
 | `gpu_construct` | `on` | GPU dense-matrix binning during `Dataset` construction. |
+| `unified_memory` | `on` | On integrated GPUs that read ordinary host memory in place (Jetson AGX Thor): register malloc memory instead of calling `cudaHostAlloc`. No effect on discrete GPUs. |
 | `construct_staging_pool` | `on` | Reuse page-locked staging blocks across `Dataset` constructions. |
 | `construct_h2d_overlap` | `on` | Overlap H2D chunk uploads with GPU binning on a separate stream. |
 | `construct_tile_bin` | `on` | Coalesced shared-memory tile binning for row-major int8/uint8 inputs. |
@@ -174,7 +176,7 @@ All boolean keys default to `on` (`true`) unless noted otherwise.
 | `construct_tile_bin_f32_host` | **`off`** | Also enable `construct_tile_bin_f32` for host-resident inputs. |
 | `efb_precheck` | `on` | Fast host precheck skipping EFB bundling on provably unbundlable data. |
 | `fast_rowdata` | `on` | Build dense GPU row-data straight from column bins (skips host `MultiValBin`). |
-| `dense_rowdata` | `on` | Densify sparse-ish quantized datasets on GPU when dense matrix fits ≤25% VRAM. |
+| `dense_rowdata` | `on` | Densify sparse-ish CUDA datasets on GPU (any `sparse_rate` for quantized; up to `0.65` average `sparse_rate` for non-quantized) when the dense matrix fits ≤25% VRAM. |
 | `rowdata_4bit` | `on` | 4-bit packing for features with ≤16 bins. |
 | `colmajor_fill` | `on` | Maintain a column-major bin store as the coalesced gather source for compact fills. |
 | `colmajor_direct` | `on` | Build the device bin matrix straight from `Dataset` column buffers in the chosen `view_mode`. |
@@ -216,7 +218,7 @@ All boolean keys default to `on` (`true`) unless noted otherwise.
 | `shape_memo` | `on` | Memoize `pair_capped_rows` occupancy/carveout choices per launch shape. |
 | `oob_node_table` | `on` | Single-upload 48-byte/node packed table for validation, OOB, DART, and linear-tree leaf routing. |
 | `bagging_fused_scan` | `on` | 3-kernel Philox4x32-10 1-bit L2 ballot mask bagging pipeline. |
-| `root_sums_warp` | `on` | Warp-per-1024-row quantized root sum reduction. |
+| `root_sums_warp` | `on` | Warp-per-1024-row root sum reduction (quantized; on an integrated GPU also non-quantized fp64, in the same order of additions). |
 | `minmax_warp` | `on` | Warp-per-1024-row gradient discretizer min/max reduction. |
 | `const_hess_reads` | `on` | Read row 0's hessian once in discretizer for unweighted constant-hessian objectives. |
 | `const_hess_no_write` | `on` | Skip rewriting constant `1.0f` hessian buffer on subsequent iterations. |
@@ -250,8 +252,9 @@ Old plan strings containing keys removed in 1.2 or 2026-10-15 still parse withou
 | `FALCATA_PICKLE_FORMAT` | `falb` *(default)* \| `text` | Initial payload format used by Python `pickle` for `Booster` objects (overridable at runtime via `falcata.set_pickle_format()`). |
 | `FALCATA_LINEAR_GRAM_OZAKI2` | `auto` *(default)* \| `0`/`off`/`false` \| `force`/`all` | Controls Ozaki Scheme II INT8 Tensor Core Gram matrix computation for CUDA linear trees on `sm_80`+ GPUs. |
 | `CUDA_MODULE_LOADING` | `LAZY` *(auto-defaulted by `CudaDriverShim::Load` if unset)* | Standard CUDA driver variable. Starting in Falcata 1.4.0, `CudaDriverShim::Load()` sets `CUDA_MODULE_LOADING=LAZY` (non-overwriting) before `dlopen("libcuda.so.1")` to avoid eager loading of unused fatbin kernels at startup; export `CUDA_MODULE_LOADING=EAGER` before launch to override. |
-| `FALCATA_NCCL_FP32_HIST` | unset *(default FP64)* \| `1` | Opt-in flag enabling FP32 histograms under multi-GPU NCCL when `cuda_precision="fp32"` (default stays on verified FP64 histograms). Ranks run an `ncclMin` consensus so mismatched per-node values cannot diverge or hang. |
-| `NCCL_P2P_DISABLE` | unset *(auto-set to `1` by multi-GPU trainer)* | Standard NCCL variable. Falcata sets `NCCL_P2P_DISABLE=1` for host-staged transport if unset until full 2×GPU P2P hardware re-verification completes; export `NCCL_P2P_DISABLE=0` to override and test P2P transport on the 1.4.0 non-blocking stream architecture (`cuda_nccl_topology.hpp`). |
+| `FALCATA_NCCL_FP32_HIST` | unset *(default FP64)* \| `1` | Opt-in flag enabling FP32 histograms under multi-GPU NCCL when `cuda_precision="fp32"` on eligible dense scalar numerical histograms (default stays on verified FP64 histograms). Ranks run an `ncclMin` consensus so mismatched per-node values cannot diverge or hang. |
+| `FALCATA_NCCL_STATS` | unset *(off)* \| `1` | Prints instrumented tree-learner NCCL collective counts, payload totals, and estimated per-GPU ring wire traffic at the end of multi-GPU training (`MB`/`KB` labels denote MiB/KiB). |
+| `NCCL_P2P_DISABLE` | unset *(NCCL default: P2P enabled)* | Standard NCCL variable. Falcata leaves NCCL's default P2P/NVLink transport enabled (verified 20/20 on NVLink and cross-NUMA PCIe topologies with persistent non-blocking NCCL streams and explicit cross-stream events); export `NCCL_P2P_DISABLE=1` to force host-staged transport if debugging a broken PCIe fabric (`cuda_nccl_topology.hpp`). |
 | `OMP_NUM_THREADS` | system default | Controls OpenMP CPU thread count and feeds the CPU thread estimate used by `Booster.predict(device=None)` auto-routing. |
 | `FALCATA_WHEEL_ARCHS` | semicolon list (e.g. `80;89;90;120`) | Overrides target CUDA architectures in `tools/build-release-wheel.sh`. |
 | `CUDAARCHS` | semicolon list (e.g. `89`) | Target GPU architecture(s) when building via `build-python.sh`. |

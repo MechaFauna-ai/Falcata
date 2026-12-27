@@ -17,7 +17,7 @@ ens = flc.DiverseEnsemble(
     num_boost_round=500,
     early_stopping_rounds=50,
     selector="nn_logistic", # default; auto-switches to "nn_ridge" when task="regression"
-    device_type="cuda",     # or "cpu"
+    device_type="cuda",     # or "cpu"; unset uses a usable GPU, otherwise the CPU
     seed=42,
 )
 ens.fit(X_train, y_train)
@@ -120,12 +120,12 @@ The zoo spans genuinely distinct tree inductive biases natively inside Falcata:
   - When `sparse_pruning="auto"` detects `>= 15%` active ultra-sparse/constant/zero-gain raw columns (at least 2 active columns newly pruned) — or `sparse_pruning=True` with at least 1 newly pruned active column — C++ (`FLC_EnsembleSparsePrunedFamilies`) appends family-masked sparse-pruned GBDT candidates (`gbdt_sparse_pruned`, plus `gbdt_imb_sparse_reg` when binary imbalance handling is active). All other families keep the full feature set so rare-indicator columns are never lost, and the OOF selector keeps or prunes the sparse-masked families automatically (note: like `FeaturePool` pairwise interaction screening and `CatCTR` pair ranking, the optional 2-fold OOF histogram-gain screen inspects training labels globally to build the family mask for `sparse_pruned` candidates; pass `sparse_gain_threshold=1.0` to restrict pruning to strictly unsupervised missing-rate/constant checks). Inspect `ens.sparse_pruning_applied_`, `ens.sparse_features_pruned_`, and `ens.sparse_pruned_ratio_`, or mark any custom `ModelSpec(sparse_pruned=True)`.
 - **Regression convergence & adaptive binning (`auto_max_bin=True`, `nfold="auto"`)**:
   - In `standard` and `automl` presets on `task="regression"`, the C++ catalog appends fine continuous regression families (`gbdt_fine_deep` and `gbdt_lr015_reg`) and expands the default 500-round GBDT ceiling to `2,500–3,000` rounds (`1,000` for oblivious trees) with early stopping (`60–80` patience) whenever `num_boost_round == 500` and `early_stopping_rounds > 0`. Explicit non-default `num_boost_round` budgets or `early_stopping_rounds=0` disable the GBDT round expansion (while RF/DART/oblivious keep their family-specific defaults), and an explicit `min_sum_hessian_in_leaf` in `base_params` always overrides catalog defaults.
-  - When `auto_max_bin=True` (default) and `max_bin` is not pinned in `base_params`, C++ (`FLC_EnsembleAutoMaxBin`) automatically selects higher numerical histogram resolution: on CPU, `max_bin=1023` (`1 <= F <= 24`, `1,000 <= N <= 200,000`) and `max_bin=511` (`1 <= F <= 96`, `2,000 <= N <= 200,000`); on CUDA/GPU (powered by the multi-chunk 16-bit shared-memory split finders), `max_bin=1023` (`1 <= F <= 24`, `1,000 <= N <= 10,000`) and `max_bin=511` (`1 <= F <= 96`, `2,000 <= N <= 60,000`), falling back to `255` on larger/wider tables. Inspect `ens.auto_max_bin_` after `fit()`.
+  - When `auto_max_bin=True` (default) and `max_bin` is not pinned in `base_params`, C++ (`FLC_EnsembleAutoMaxBin`) automatically selects higher numerical histogram resolution: on CPU, `max_bin=1023` (`1 <= F <= 24`, `1,000 <= N <= 200,000`) and `max_bin=511` (`1 <= F <= 96`, `2,000 <= N <= 200,000`); on CUDA/GPU (powered by the multi-chunk 16-bit shared-memory split finders), `max_bin=1023` (`1 <= F <= 24`, `1,000 <= N <= 10,000`) and `max_bin=511` (`1 <= F <= 96`, `2,000 <= N <= 60,000`), falling back to `255` on larger/wider tables. This also applies with explicit `specs`: only `max_bin` in `base_params` (or `auto_max_bin=False`) switches it off, not a `max_bin` in a spec's own `params`. Inspect `ens.auto_max_bin_` after `fit()`.
   - Passing `nfold="auto"` queries C++ (`FLC_EnsembleAutoNFold`) to select 8-fold CV on `standard`/`automl`/`max`/`tabarena` presets when `40 <= N <= 250,000` (for regression, or classification with `min_class_count >= 250` so rare-minority classes keep sufficient positive examples per fold) and on `fast` regression when `40 <= N <= 3,000`, falling back to 5-fold (clamped by `min_class_count` and `n_rows`) otherwise. Inspect `ens.nfold_` after `fit()`.
 - **Skewed-target regression families (`skewed_target="auto"`)**:
   - Controlled by `skewed_target="auto"` (default for `task="regression"`), `True`, or `False`. C++ (`FLC_RegressionTargetProfile`) profiles target skewness and non-negativity in one pass (`ens.target_skewness_`).
   - When `|skewness| > 1.5` (`n_rows >= 30`), C++ (`FLC_EnsembleSkewedRegressionFamilies`) appends a robust `gbdt_huber` (`objective="huber"`) family trained on the shared `Dataset` via `FLC_EnsembleTrainFoldMembers` and merged directly into the single flat `Booster`.
-  - When `y_min >= 0` and `skewness > 1.0`, C++ appends `log1p`-target GBDT families (`gbdt_log1p`, plus `gbdt_log1p_deep` in `standard`/`automl` and `et_gbdt_log1p` in `automl`) whose out-of-fold predictions are inverted back to original scale via leak-free C++ CV-clean Duan's smearing (`FLC_ComputeDuanSmearing`: `exp(clip(z)) * smearing - 1`) before `nn_ridge` blending. If the selector assigns weight `0` to all `log1p` families, `to_booster()` still exports one flat native `Booster`; if any `log1p` family survives selection, `predict()` and `compress()` compose the primary and `log1p` boosters seamlessly (set `skewed_target=False` to force single-Booster export).
+  - When `y_min >= 0` and `skewness > 1.0`, C++ appends `log1p`-target GBDT families (`gbdt_log1p`, plus `gbdt_log1p_deep` in `standard`/`automl` and `et_gbdt_log1p` in `automl`) whose out-of-fold predictions are inverted back to original scale via leak-free C++ CV-clean Duan's smearing (`FLC_ComputeDuanSmearing`: `exp(clip(z)) * smearing - 1`) before `nn_ridge` blending. If the selector assigns weight `0` to all `log1p` families, `to_booster()` exports one flat native `Booster`; if any `log1p` family survives selection, `to_booster()`, `predict()`, and `compress("auto")` compile and evaluate the hybrid natively in C++ `CompositeBoosting` (`FLCC` v2; set `skewed_target=False` to force a flat single-GBDT export).
 - **Core GBDT spectrum**: shallow stumps through deep/wide regularized trees and slow-learning-rate bagged GBDTs
 - **Extra-Trees GBDT (`extra_trees=True`)**: stateless Philox randomized split thresholds
 - **Path-smoothed & bottom-up post-pruned GBDT**: `path_smooth` + `post_prune_gamma`
@@ -292,6 +292,19 @@ To control the optional second-level residual GBDT stacker over the surviving Le
 
 When activated (`ens.l2_applied_ == True`), `ens.predict(X)` evaluates Level-1 predictions followed by `ens.l2_booster_` automatically; pure-tree L2-stacked ensembles compile into a single native C++ `CompositeBoosting` `Booster` via `to_booster()` (supporting CPU inference, `FLCC`/`.falb` and text persistence, and native `compress("auto")`).
 
+### L2 Acceptance Gate Evaluation (`l2_eval_mode`)
+
+By default (`l2_eval_mode="fast"`), the L2 acceptance check fits L1 survival, weights, intercept, and gain-ranked columns once on the full outer OOF matrix before running the L2 fold loop (using an inner 15% holdout for L2 early stopping, group-aware when `groups=` is passed to `fit()`). This fast approximation is well suited for time-budgeted AutoML runs, but outer-fold labels still influence the shared L1 blend and meta-features evaluated on that fold.
+
+For strict outer-label isolation (e.g. comparing small stacking improvements on correlated or grouped observations), set `l2_eval_mode="nested"`:
+
+| `l2_eval_mode` | Behavior & Cost | Diagnostics |
+| --- | --- | --- |
+| `"fast"` *(default)* | Single outer L1 pass + K-fold L2 fit over the shared L1 blend (`~1x` cost). | `ens.l2_eval_mode_ == "fast"`, `ens.l2_oof_metric_` reports the fast shared-L1 OOF loss (`l2_nested_*` attributes are `None`). |
+| `"nested"` | For each outer fold `F`, fits an isolated inner `DiverseEnsemble` strictly on `fold_ids != F` (supervised transforms, L1 families, weights, intercept, gain selection, stopping, and L2 residual boosters), predicts both pre-gate L1 and L2 margins on `F`, compares them on identical outer rows, and refits deployment L2 separately if accepted. **Additional cost:** roughly `(nfold + 1)x` L1+L2 training time. | `ens.l2_eval_mode_ == "nested"`, `ens.l2_nested_l1_oof_` / `ens.l2_nested_l2_oof_` (pre-gate outer predictions), `ens.l2_nested_l1_metric_` / `ens.l2_nested_l2_metric_`, and `ens.l2_oof_metric_ == ens.l2_nested_l2_metric_`. |
+
+Supplying `groups=` to `ens.fit(X, y, groups=groups)` (with or without explicit `fold_ids=`) builds group-clean outer folds via `GroupKFold` when `fold_ids` is omitted and keeps inner CV folds and L2 early-stopping holdouts group-isolated in both modes. When `time_limit` is set, nested evaluation is skipped upfront if remaining budget is below the estimated outer L1 duration and checks the deadline between outer folds (each inner fold runs untruncated so outer-fold labels cannot affect inner stopping or screening via wall-clock timing; a tight budget can therefore overrun by up to one inner fold).
+
 ---
 
 ## Native TabM-mini Neural Tabular Model, RFF Kernel v2 & Multiclass Temperature Calibration
@@ -353,7 +366,7 @@ For `task="multiclass"`, `DiverseEnsemble` defaults to `multiclass_temperature="
 
 ## Exporting & Lossless Compression Handoff
 
-Any pure-tree raw-space `DiverseEnsemble` (including mixed `linear_tree` and pure-tree L2-stacked ensembles via `CompositeBoosting`, as long as no `log1p`/`rff_kernel`/`neural_tabular` hybrid components survive selection) exports directly to a single native `Booster` via `to_booster()` and plugs straight into `falcata.compress` (a *flat* single `GBDT` `Booster` requires `meta_learner="linear"` and no clipped `linear_tree` component):
+Any raw-space `DiverseEnsemble` (including mixed `linear_tree`, pure-tree L2-stacked ensembles, and `log1p` / `rff_kernel` / `neural_tabular` hybrids via native C++ `CompositeBoosting` / `FLCC` v2, excluding hybrid L2 stackers) exports directly to a single native `Booster` via `to_booster()` and plugs straight into `falcata.compress(..., "auto")` (a *flat* single `GBDT` `Booster` requires `meta_learner="linear"` and no clipped `linear_tree`, `log1p`, RFF, or neural components):
 
 ```python
 # Option 1: Compress automatically at the end of fit()

@@ -72,6 +72,13 @@ __global__ void WarpMinKernel(const float* values, const int len, float* out) {
   }
 }
 
+__global__ void WarpMaxKernel(const float* values, const int len, float* out) {
+  const float max_value = Falcata::ShuffleReduceMaxWarp<float>(values[threadIdx.x], len);
+  if (threadIdx.x == 0) {
+    *out = max_value;
+  }
+}
+
 }  // namespace
 
 TEST(CUDAAlgorithms, SortedPrefixSumIgnoresScratchAndScansEveryBlock) {
@@ -632,6 +639,37 @@ TEST(CUDAAlgorithms, ShuffleReduceMinWarpIgnoresLanesPastLen) {
     float result = 0.0f;
     ASSERT_EQ(cudaMemcpy(&result, d_out, sizeof(float), cudaMemcpyDeviceToHost), cudaSuccess);
     EXPECT_EQ(result, 100.0f) << "len " << len;
+  }
+  EXPECT_EQ(cudaFree(d_values), cudaSuccess);
+  EXPECT_EQ(cudaFree(d_out), cudaSuccess);
+}
+
+// ShuffleReduceMaxWarp(value, len): lane 0 returns the maximum over lanes [0, len). All real values are negative, so
+// neither a zero nor a padding value may stand in for them, and a NaN in lane 0 must not hide the values it meets.
+TEST(CUDAAlgorithms, ShuffleReduceMaxWarpIgnoresLanesPastLenAndNaN) {
+  float* d_values = nullptr;
+  float* d_out = nullptr;
+  ASSERT_EQ(cudaMalloc(&d_values, 32 * sizeof(float)), cudaSuccess);
+  ASSERT_EQ(cudaMalloc(&d_out, sizeof(float)), cudaSuccess);
+  for (const int len : {1, 2, 5, 16, 17, 31, 32}) {
+    for (const bool nan_in_lane_0 : {false, true}) {
+      if (nan_in_lane_0 && len == 1) {
+        continue;  // no real value is left
+      }
+      std::vector<float> values(32, 1000.0f);  // padding lanes hold larger values than any real one
+      for (int lane = 0; lane < len; ++lane) {
+        values[lane] = -100.0f - static_cast<float>(len - 1 - lane);  // maximum (-100) in the last real lane
+      }
+      if (nan_in_lane_0) {
+        values[0] = std::numeric_limits<float>::quiet_NaN();
+      }
+      ASSERT_EQ(cudaMemcpy(d_values, values.data(), 32 * sizeof(float), cudaMemcpyHostToDevice), cudaSuccess);
+      WarpMaxKernel<<<1, 32>>>(d_values, len, d_out);
+      ASSERT_EQ(cudaGetLastError(), cudaSuccess);
+      float result = 0.0f;
+      ASSERT_EQ(cudaMemcpy(&result, d_out, sizeof(float), cudaMemcpyDeviceToHost), cudaSuccess);
+      EXPECT_EQ(result, -100.0f) << "len " << len << " nan_in_lane_0 " << nan_in_lane_0;
+    }
   }
   EXPECT_EQ(cudaFree(d_values), cudaSuccess);
   EXPECT_EQ(cudaFree(d_out), cudaSuccess);

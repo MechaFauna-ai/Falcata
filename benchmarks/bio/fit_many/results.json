@@ -1,0 +1,134 @@
+{
+    "feature": "00_fit_many_primitive",
+    "hardware": {
+        "cpu_model": "Intel(R) Core(TM) Ultra 9 285K",
+        "cpu_cores": 24,
+        "gpu": "NVIDIA GeForce RTX 5090, 32607 MiB",
+        "falcata_version": "1.5.0",
+        "numpy_version": "2.5.5"
+    },
+    "suites": [
+        {
+            "name": "DREAM5-sized",
+            "shape": [
+                800,
+                300
+            ],
+            "n_estimators": 50,
+            "max_features": 0.1,
+            "bin_once_sec": 0.0077,
+            "per_model_parity_max_diff": 0.0,
+            "runs": [
+                {
+                    "T": 100,
+                    "bin_sec": 0.0077,
+                    "loop_cuda_e2e_sec": 3.373,
+                    "loop_cuda_prebinned_sec": 3.132,
+                    "fit_many_cpu_train_sec": 0.1558,
+                    "fit_many_cpu_e2e_sec": 0.1636,
+                    "fit_many_cpu_extrapolated": false,
+                    "fit_many_cpu_models_per_sec": 641.8,
+                    "fit_many_cuda_train_sec": 0.3737,
+                    "fit_many_cuda_e2e_sec": 0.3815,
+                    "fit_many_cuda_models_per_sec": 267.57,
+                    "peak_gpu_mb": 4.0,
+                    "speedup_cuda_vs_loop_e2e": 8.8,
+                    "speedup_cuda_vs_cpu_train": 0.42
+                },
+                {
+                    "T": 1000,
+                    "bin_sec": 0.0077,
+                    "loop_cuda_e2e_sec": 33.729,
+                    "loop_cuda_prebinned_sec": 31.324,
+                    "fit_many_cpu_train_sec": 1.4651,
+                    "fit_many_cpu_e2e_sec": 1.4728,
+                    "fit_many_cpu_extrapolated": false,
+                    "fit_many_cpu_models_per_sec": 682.56,
+                    "fit_many_cuda_train_sec": 3.572,
+                    "fit_many_cuda_e2e_sec": 3.5798,
+                    "fit_many_cuda_models_per_sec": 279.95,
+                    "peak_gpu_mb": 12.0,
+                    "speedup_cuda_vs_loop_e2e": 9.4,
+                    "speedup_cuda_vs_cpu_train": 0.41
+                },
+                {
+                    "T": 10000,
+                    "bin_sec": 0.0077,
+                    "loop_cuda_e2e_sec": 337.285,
+                    "loop_cuda_prebinned_sec": 313.237,
+                    "fit_many_cpu_train_sec": 14.8105,
+                    "fit_many_cpu_e2e_sec": 14.8183,
+                    "fit_many_cpu_extrapolated": false,
+                    "fit_many_cpu_models_per_sec": 675.19,
+                    "fit_many_cuda_train_sec": 35.1677,
+                    "fit_many_cuda_e2e_sec": 35.1754,
+                    "fit_many_cuda_models_per_sec": 284.35,
+                    "peak_gpu_mb": 12.0,
+                    "speedup_cuda_vs_loop_e2e": 9.6,
+                    "speedup_cuda_vs_cpu_train": 0.42
+                }
+            ]
+        },
+        {
+            "name": "Single-cell-sized",
+            "shape": [
+                50000,
+                2000
+            ],
+            "n_estimators": 20,
+            "max_features": 0.05,
+            "bin_once_sec": 0.8428,
+            "per_model_parity_max_diff": 0.0,
+            "runs": [
+                {
+                    "T": 100,
+                    "bin_sec": 0.8428,
+                    "loop_cuda_e2e_sec": 90.28,
+                    "loop_cuda_prebinned_sec": 4.369,
+                    "fit_many_cpu_train_sec": 16.7731,
+                    "fit_many_cpu_e2e_sec": 17.6159,
+                    "fit_many_cpu_extrapolated": false,
+                    "fit_many_cpu_models_per_sec": 5.96,
+                    "fit_many_cuda_train_sec": 0.9724,
+                    "fit_many_cuda_e2e_sec": 1.8151,
+                    "fit_many_cuda_models_per_sec": 102.84,
+                    "peak_gpu_mb": 210.0,
+                    "speedup_cuda_vs_loop_e2e": 49.7,
+                    "speedup_cuda_vs_cpu_train": 17.25
+                },
+                {
+                    "T": 1000,
+                    "bin_sec": 0.8428,
+                    "loop_cuda_e2e_sec": 902.802,
+                    "loop_cuda_prebinned_sec": 43.695,
+                    "fit_many_cpu_train_sec": 189.0263,
+                    "fit_many_cpu_e2e_sec": 189.8691,
+                    "fit_many_cpu_extrapolated": true,
+                    "fit_many_cpu_models_per_sec": 5.29,
+                    "fit_many_cuda_train_sec": 9.0681,
+                    "fit_many_cuda_e2e_sec": 9.9108,
+                    "fit_many_cuda_models_per_sec": 110.28,
+                    "peak_gpu_mb": 210.0,
+                    "speedup_cuda_vs_loop_e2e": 91.1,
+                    "speedup_cuda_vs_cpu_train": 20.85
+                },
+                {
+                    "T": 10000,
+                    "bin_sec": 0.8428,
+                    "loop_cuda_e2e_sec": 9028.017,
+                    "loop_cuda_prebinned_sec": 436.946,
+                    "fit_many_cpu_train_sec": 1879.7024,
+                    "fit_many_cpu_e2e_sec": 1880.5452,
+                    "fit_many_cpu_extrapolated": true,
+                    "fit_many_cpu_models_per_sec": 5.32,
+                    "fit_many_cuda_train_sec": 95.7514,
+                    "fit_many_cuda_e2e_sec": 96.5941,
+                    "fit_many_cuda_models_per_sec": 104.44,
+                    "peak_gpu_mb": 210.0,
+                    "speedup_cuda_vs_loop_e2e": 93.5,
+                    "speedup_cuda_vs_cpu_train": 19.63
+                }
+            ]
+        }
+    ]
+}

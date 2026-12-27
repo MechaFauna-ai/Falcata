@@ -98,7 +98,8 @@ int PairJointCode5MaxThreads(const PairJointKernelFn kernel) {
 PairJointCode5WordShape PairJointCode5WordShapeFor(const int row_words, const size_t smem_bytes,
                                                    const int num_grad_quant_bins, const bool flat,
                                                    const bool tallest, const int epilogue_mode,
-                                                   const int code_bits, const bool all_rows) {
+                                                   const int code_bits, const bool all_rows,
+                                                   const bool device_level) {
   struct Entry {
     int device;
     int code_bits;
@@ -109,6 +110,7 @@ PairJointCode5WordShape PairJointCode5WordShapeFor(const int row_words, const si
     bool tallest;
     int epilogue_mode;
     bool all_rows;
+    bool device_level;
     PairJointCode5WordShape shape;
   };
   static thread_local std::vector<Entry> entries;
@@ -118,13 +120,14 @@ PairJointCode5WordShape PairJointCode5WordShapeFor(const int row_words, const si
     if (e.device == device && e.code_bits == code_bits && e.flat == flat && e.row_words == row_words &&
         e.smem_bytes == smem_bytes &&
         e.bins == num_grad_quant_bins && e.tallest == tallest && e.epilogue_mode == epilogue_mode &&
-        e.all_rows == all_rows) {
+        e.all_rows == all_rows && e.device_level == device_level) {
       return e.shape;
     }
   }
-  const PairJointKernelFn kernel = all_rows ?
-    PairJointCode5WordKernelDirect(flat, epilogue_mode, code_bits) :
-    PairJointCode5WordKernel(flat, epilogue_mode, code_bits);
+  const PairJointKernelFn kernel = device_level ?
+    PairJointCode5WordKernelDL(flat, epilogue_mode, code_bits) :
+    (all_rows ? PairJointCode5WordKernelDirect(flat, epilogue_mode, code_bits) :
+                PairJointCode5WordKernel(flat, epilogue_mode, code_bits));
   cudaFuncAttributes attr;
   CUDASUCCESS_OR_FATAL(cudaFuncGetAttributes(&attr, kernel));
   // the kernel's largest block on this device (registers included), in warps of the device's width
@@ -146,7 +149,7 @@ PairJointCode5WordShape PairJointCode5WordShapeFor(const int row_words, const si
   }
   const int num_sms = FalcataDeviceSMCount(device, kSMSitePairJointShape);
   const PairJointCode5WordShape shape{best_rows, best_rows > 0 ? best_blocks * std::max(1, num_sms) : 0};
-  entries.push_back({device, code_bits, flat, row_words, smem_bytes, num_grad_quant_bins, tallest, epilogue_mode, all_rows, shape});
+  entries.push_back({device, code_bits, flat, row_words, smem_bytes, num_grad_quant_bins, tallest, epilogue_mode, all_rows, device_level, shape});
   return shape;
 }
 

@@ -8,6 +8,9 @@
 #ifdef USE_CUDA
 
 #include "cuda_regression_objective.hpp"
+#ifdef USE_NCCL
+#include "cuda_nccl_quantile_renew.hpp"
+#endif  // USE_NCCL
 
 #include <Falcata/cuda/cuda_algorithms.hpp>
 #include <Falcata/falcata_plan.h>
@@ -872,6 +875,16 @@ void CUDARegressionL1loss::LaunchRenewTreeOutputCUDAKernel(
   if (num_leaves <= 0) {
     return;
   }
+#ifdef USE_NCCL
+  if (nccl_communicator_ != nullptr) {
+    NCCLRenewTreeOutputQuantileCUDA(
+        nccl_communicator_, score, cuda_labels_, cuda_weights_,
+        /*skip_nonpositive_weights=*/false, /*zero_if_empty=*/false,
+        data_indices_in_leaf, num_data_in_leaf, data_start_in_leaf,
+        num_leaves, 0.5, leaf_value);
+    return;
+  }
+#endif  // USE_NCCL
   if (cuda_weights_ == nullptr) {
     RenewTreeOutputCUDAKernel_RegressionL1<false><<<num_leaves, GET_GRADIENTS_BLOCK_SIZE_REGRESSION / 2>>>(
       score,
@@ -1246,9 +1259,10 @@ void CUDARegressionPoissonLoss::LaunchCheckLabelKernel() const {
 namespace {
 
 // cuda_plan key gradient_fp64_lean for Poisson regression: exp(x) from LeanExp (~6 FP64 ops vs libdevice exp's ~25),
-// relative error < 2^-46.5 (total vs libdevice exp < 2^-46 = 128 double ULPs of exp_score). Gradient cancellation in (exp_score - label) amplifies error by exp_score / |exp_score - label|; the
-// settled-float check guarantees every double within a >2x safety margin rounds to the exact same float as the
-// original double path, otherwise falling back to libdevice exp. Compiled out under SCORE_T_USE_DOUBLE.
+// relative error < 2^-46.5 (total vs libdevice exp < 2^-46 = 128 double ULPs of exp_score). Gradient cancellation in
+// (exp_score - label) amplifies error by exp_score / |exp_score - label|; the settled-float check guarantees every
+// double within a >2x safety margin rounds to the exact same float as the original double path, otherwise falling back
+// to libdevice exp. Compiled out under SCORE_T_USE_DOUBLE.
 template <bool USE_WEIGHT>
 __device__ __forceinline__ bool PoissonLean(const double score, const label_t label_raw, const double exp_max_delta_step,
                                             const score_t weight_raw, float* out_gradient, float* out_hessian) {
@@ -1535,6 +1549,16 @@ void CUDARegressionQuantileloss::LaunchRenewTreeOutputCUDAKernel(
   if (num_leaves <= 0) {
     return;
   }
+#ifdef USE_NCCL
+  if (nccl_communicator_ != nullptr) {
+    NCCLRenewTreeOutputQuantileCUDA(
+        nccl_communicator_, score, cuda_labels_, cuda_weights_,
+        /*skip_nonpositive_weights=*/false, /*zero_if_empty=*/false,
+        data_indices_in_leaf, num_data_in_leaf, data_start_in_leaf,
+        num_leaves, alpha_, leaf_value);
+    return;
+  }
+#endif  // USE_NCCL
   if (cuda_weights_ == nullptr) {
     RenewTreeOutputCUDAKernel_RegressionQuantile<false><<<num_leaves, GET_GRADIENTS_BLOCK_SIZE_REGRESSION / 2>>>(
       score,
@@ -1773,6 +1797,16 @@ void CUDARegressionMAPELoss::LaunchRenewTreeOutputCUDAKernel(
   if (num_leaves <= 0) {
     return;
   }
+#ifdef USE_NCCL
+  if (nccl_communicator_ != nullptr) {
+    NCCLRenewTreeOutputQuantileCUDA(
+        nccl_communicator_, score, cuda_labels_, cuda_label_weight_.RawDataReadOnly(),
+        /*skip_nonpositive_weights=*/false, /*zero_if_empty=*/false,
+        data_indices_in_leaf, num_data_in_leaf, data_start_in_leaf,
+        num_leaves, 0.5, leaf_value);
+    return;
+  }
+#endif  // USE_NCCL
   RenewTreeOutputCUDAKernel_RegressionQuantile<true><<<num_leaves, GET_GRADIENTS_BLOCK_SIZE_REGRESSION / 4>>>(
       score,
       cuda_labels_,

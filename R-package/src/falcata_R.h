@@ -904,4 +904,42 @@ FALCATA_C_EXPORT SEXP FLC_SetMaxThreads_R(
   SEXP num_threads
 );
 
+FALCATA_C_EXPORT SEXP FLC_RangerForestFit_R(
+  SEXP x_mat,
+  SEXP y_vec,
+  SEXP int_params,
+  SEXP dbl_params,
+  SEXP case_weights,
+  SEXP class_weights,
+  SEXP per_class_sample_frac,
+  SEXP split_select_weights,
+  SEXP always_split_vars,
+  SEXP is_categorical
+);
+
+FALCATA_C_EXPORT SEXP FLC_RangerForestPredict_R(
+  SEXP handle,
+  SEXP x_mat,
+  SEXP se_mode,
+  SEXP num_threads
+);
+
+FALCATA_C_EXPORT SEXP FLC_RangerForestPredictTerminalNodes_R(
+  SEXP handle,
+  SEXP x_mat,
+  SEXP num_threads
+);
+
+FALCATA_C_EXPORT SEXP FLC_RangerForestPredictQuantiles_R(
+  SEXP handle,
+  SEXP x_mat,
+  SEXP quantiles,
+  SEXP num_threads
+);
+
+FALCATA_C_EXPORT SEXP FLC_RangerForestGetTreeInfo_R(
+  SEXP handle,
+  SEXP tree_idx
+);
+
 #endif  // FALCATA_R_PACKAGE_SRC_FALCATA_R_H_

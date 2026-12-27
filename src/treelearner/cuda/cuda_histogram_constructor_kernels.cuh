@@ -1118,22 +1118,52 @@ __device__ __forceinline__ void HistFlushAdd<nq_fixed_t>(hist_t* dst, const nq_f
   atomicAdd(reinterpret_cast<nq_fixed_t*>(dst), v);
 }
 
+// The pre-scaled fixed-point dense construct's block histogram of 32-bit words. Integer sums: the layout does not
+// change them.
+// PLANES false (discrete GPUs): cells of a (gradient, hessian) pair of 64-bit words, 16 bytes apart.
+// PLANES true (integrated GPUs): four planes, one word per bin of the partition in each (gradient low, gradient high,
+// hessian low, hessian high). A warp's lanes add to one plane at a time, each at its own feature's bin, so their
+// addresses spread over all 32 shared-memory banks; one step of the additions to cells can reach 8 banks only.
+template <bool PLANES>
+struct FixedHist {
+  uint32_t* words;
+  uint32_t num_bins;
+  __device__ __forceinline__ FixedHist Column(const uint32_t bin_offset) const {
+    return FixedHist{words + (PLANES ? bin_offset : 4 * bin_offset), num_bins};
+  }
+  __device__ __forceinline__ uint32_t* Low(const uint32_t bin, const uint32_t hess) const {
+    if constexpr (PLANES) {
+      return words + 2 * hess * num_bins + bin;
+    } else {
+      return words + 4 * bin + 2 * hess;
+    }
+  }
+  __device__ __forceinline__ uint32_t* High(const uint32_t bin, const uint32_t hess) const {
+    if constexpr (PLANES) {
+      return words + (2 * hess + 1) * num_bins + bin;
+    } else {
+      return words + 4 * bin + 2 * hess + 1;
+    }
+  }
+  __device__ __forceinline__ nq_fixed_t Load(const uint32_t bin, const uint32_t hess) const {
+    return static_cast<nq_fixed_t>(*Low(bin, hess)) | (static_cast<nq_fixed_t>(*High(bin, hess)) << 32);
+  }
+};
+
 // Helper: commit M pre-loaded (bin, gh) pairs using split lo/hi native 32-bit ATOMS.ADD.
 // Issuing all 2*M lo atomics before reading any returned old value overlaps shared-atomic latency;
 // exact carry per lo-atomic + commutative mod-2^32 hi-additions keep the 64-bit sum bit-identical.
-template <int M>
+template <int M, bool PLANES>
 __device__ __forceinline__ void HistSharedAddFixedBatch(
-    nq_fixed_t* shared_hist_ptr,
+    const FixedHist<PLANES>& hist,
     const uint32_t* bins,
     const longlong2 (&gh)[M]) {
-  uint32_t* w_ptr[M];
   uint32_t old_g[M];
   uint32_t old_h[M];
 #pragma unroll
   for (int j = 0; j < M; ++j) {
-    w_ptr[j] = reinterpret_cast<uint32_t*>(shared_hist_ptr + (bins[j] << 1));
-    old_g[j] = atomicAdd_block(w_ptr[j], static_cast<uint32_t>(static_cast<nq_fixed_t>(gh[j].x)));
-    old_h[j] = atomicAdd_block(w_ptr[j] + 2, static_cast<uint32_t>(static_cast<nq_fixed_t>(gh[j].y)));
+    old_g[j] = atomicAdd_block(hist.Low(bins[j], 0), static_cast<uint32_t>(static_cast<nq_fixed_t>(gh[j].x)));
+    old_h[j] = atomicAdd_block(hist.Low(bins[j], 1), static_cast<uint32_t>(static_cast<nq_fixed_t>(gh[j].y)));
   }
 #pragma unroll
   for (int j = 0; j < M; ++j) {
@@ -1141,21 +1171,21 @@ __device__ __forceinline__ void HistSharedAddFixedBatch(
     const nq_fixed_t hy = static_cast<nq_fixed_t>(gh[j].y);
     const uint32_t hi_g = HistSharedAddFixedCarryHi(old_g[j], static_cast<uint32_t>(gx), static_cast<uint32_t>(gx >> 32));
     const uint32_t hi_h = HistSharedAddFixedCarryHi(old_h[j], static_cast<uint32_t>(hy), static_cast<uint32_t>(hy >> 32));
-    atomicAdd_block(w_ptr[j] + 1, hi_g);
-    atomicAdd_block(w_ptr[j] + 3, hi_h);
+    atomicAdd_block(hist.High(bins[j], 0), hi_g);
+    atomicAdd_block(hist.High(bins[j], 1), hi_h);
   }
 }
 
 // cuda_plan key nonquant_fixed_prescale: batch N rows in flight for the fixed-point dense construct.
 // All N streaming bin loads issue first; for N=8, longlong2 loads + in-place next_idx prefetches +
 // split lo/hi ATOMS.ADD run in two 4-row halves so peak live registers stay <= 64 (zero stack spills).
-template <int N, bool PREFETCH, bool IS_4BIT, typename BIN_TYPE>
+template <int N, bool PREFETCH, bool IS_4BIT, typename BIN_TYPE, bool PLANES>
 __device__ __forceinline__ void ConstructNonquantFixedRowBatch(
     data_size_t (&idx)[N],
     const longlong2* cuda_fixed_gh,
     const BIN_TYPE* data_ptr,
     const int row_stride,
-    nq_fixed_t* shared_hist_ptr,
+    const FixedHist<PLANES>& column_hist,
     const data_size_t* next_src = nullptr,
     const data_size_t next_step = 0) {
   uint32_t bins[N];
@@ -1171,7 +1201,7 @@ __device__ __forceinline__ void ConstructNonquantFixedRowBatch(
 #pragma unroll
       for (int j = 0; j < 4; ++j) idx[j] = __ldg(next_src + j * next_step);
     }
-    HistSharedAddFixedBatch<4>(shared_hist_ptr, bins, gh0);
+    HistSharedAddFixedBatch<4>(column_hist, bins, gh0);
     longlong2 gh1[4];
 #pragma unroll
     for (int j = 0; j < 4; ++j) gh1[j] = __ldg(cuda_fixed_gh + idx[j + 4]);
@@ -1179,7 +1209,7 @@ __device__ __forceinline__ void ConstructNonquantFixedRowBatch(
 #pragma unroll
       for (int j = 4; j < 8; ++j) idx[j] = __ldg(next_src + j * next_step);
     }
-    HistSharedAddFixedBatch<4>(shared_hist_ptr, bins + 4, gh1);
+    HistSharedAddFixedBatch<4>(column_hist, bins + 4, gh1);
   } else {
     longlong2 gh[N];
 #pragma unroll
@@ -1188,11 +1218,11 @@ __device__ __forceinline__ void ConstructNonquantFixedRowBatch(
 #pragma unroll
       for (int j = 0; j < N; ++j) idx[j] = __ldg(next_src + j * next_step);
     }
-    HistSharedAddFixedBatch<N>(shared_hist_ptr, bins, gh);
+    HistSharedAddFixedBatch<N>(column_hist, bins, gh);
   }
 }
 
-template <typename BIN_TYPE, typename HIST_TYPE, bool USE_REG_BINS = false, bool IS_4BIT = false, bool USE_GH2 = false, bool USE_FIXED_PRESCALE = false>
+template <typename BIN_TYPE, typename HIST_TYPE, bool USE_REG_BINS = false, bool IS_4BIT = false, bool USE_GH2 = false, bool USE_FIXED_PRESCALE = false, bool FIXED_PLANES = false>
 __device__ __forceinline__ void ConstructHistogramDenseInner(
   const CUDALeafSplitsStruct* smaller_leaf_splits,
   HIST_TYPE* shared_hist,
@@ -1239,9 +1269,16 @@ __device__ __forceinline__ void ConstructHistogramDenseInner(
   // and global merge of histogram entries belonging to features outside this
   // tree's sample: only used columns accumulate into shared memory, and unused
   // global entries are dead storage this tree, so both loops may skip them.
+  constexpr bool kPlanes = kFixedPrescale && FIXED_PLANES;
+  const FixedHist<kPlanes> fixed_hist{reinterpret_cast<uint32_t*>(shared_hist), num_bins_in_partition};
   for (unsigned int i = thread_idx; i < num_items_in_partition; i += num_threads_per_block) {
     if (bin_used == nullptr || bin_used[partition_hist_start + (i >> 1)]) {
-      shared_hist[i] = static_cast<HIST_TYPE>(0);
+      if constexpr (kPlanes) {
+        *fixed_hist.Low(i >> 1, i & 1) = 0;
+        *fixed_hist.High(i >> 1, i & 1) = 0;
+      } else {
+        shared_hist[i] = static_cast<HIST_TYPE>(0);
+      }
     }
   }
   __syncthreads();
@@ -1261,6 +1298,7 @@ __device__ __forceinline__ void ConstructHistogramDenseInner(
   if (feat_used) {
     HIST_TYPE* shared_hist_ptr = shared_hist + (column_hist_offsets[column_index] << 1);
     if constexpr (kFixedPrescale) {
+      const FixedHist<kPlanes> column_hist = fixed_hist.Column(column_hist_offsets[column_index]);
       const data_size_t by = static_cast<data_size_t>(blockDim.y);
       const data_size_t num_iteration_total = (block_num_data + by - 1) / by;
       const data_size_t remainder = block_num_data % by;
@@ -1269,6 +1307,7 @@ __device__ __forceinline__ void ConstructHistogramDenseInner(
                          : num_iteration_total - static_cast<data_size_t>(static_cast<data_size_t>(threadIdx.y) >= remainder);
       data_size_t inner_data_index = static_cast<data_size_t>(threadIdx.y);
       if constexpr (USE_REG_BINS) {
+        static_assert(!kPlanes, "the register body adds to cells");
         nq_fixed_t reg_grad[kRegHistMaxBins];
         nq_fixed_t reg_hess[kRegHistMaxBins];
 #pragma unroll
@@ -1313,7 +1352,7 @@ __device__ __forceinline__ void ConstructHistogramDenseInner(
             const bool has_next = i + 16 <= num_iteration_this;
             const data_size_t* next_src = data_indices_ref_this_block + inner_data_index + (has_next ? 8 * by : 0);
             ConstructNonquantFixedRowBatch<8, true, IS_4BIT>(
-                idx, cuda_fixed_gh, data_ptr, row_stride, shared_hist_ptr, next_src, has_next ? by : 0);
+                idx, cuda_fixed_gh, data_ptr, row_stride, column_hist, next_src, has_next ? by : 0);
             inner_data_index += 8 * by;
           }
         }
@@ -1321,13 +1360,13 @@ __device__ __forceinline__ void ConstructHistogramDenseInner(
           data_size_t idx[4];
 #pragma unroll
           for (int j = 0; j < 4; ++j) idx[j] = __ldg(data_indices_ref_this_block + inner_data_index + j * by);
-          ConstructNonquantFixedRowBatch<4, false, IS_4BIT>(idx, cuda_fixed_gh, data_ptr, row_stride, shared_hist_ptr);
+          ConstructNonquantFixedRowBatch<4, false, IS_4BIT>(idx, cuda_fixed_gh, data_ptr, row_stride, column_hist);
           inner_data_index += 4 * by;
           i += 4;
         }
         for (; i < num_iteration_this; ++i) {
           data_size_t idx[1] = {__ldg(data_indices_ref_this_block + inner_data_index)};
-          ConstructNonquantFixedRowBatch<1, false, IS_4BIT>(idx, cuda_fixed_gh, data_ptr, row_stride, shared_hist_ptr);
+          ConstructNonquantFixedRowBatch<1, false, IS_4BIT>(idx, cuda_fixed_gh, data_ptr, row_stride, column_hist);
           inner_data_index += by;
         }
       }
@@ -1409,7 +1448,12 @@ __device__ __forceinline__ void ConstructHistogramDenseInner(
     hist_t* feature_histogram_ptr = smaller_leaf_splits->hist_in_leaf + (partition_hist_start << 1);
     for (unsigned int i = thread_idx; i < num_items_in_partition; i += num_threads_per_block) {
       if (bin_used == nullptr || bin_used[partition_hist_start + (i >> 1)]) {
-        const HIST_TYPE v = shared_hist[i];
+        HIST_TYPE v;
+        if constexpr (kPlanes) {
+          v = fixed_hist.Load(i >> 1, i & 1);
+        } else {
+          v = shared_hist[i];
+        }
         if (v != static_cast<HIST_TYPE>(0)) {
           HistFlushAdd<HIST_TYPE>(feature_histogram_ptr + i, v);
         }
@@ -1511,7 +1555,7 @@ __device__ __forceinline__ void ConstructHistogramDenseDirectInner(
   }
 }
 
-template <typename BIN_TYPE, typename HIST_TYPE, size_t SHARED_HIST_SIZE, bool USE_REG_BINS, bool IS_4BIT, bool USE_GH2, bool USE_FIXED_PRESCALE = false>
+template <typename BIN_TYPE, typename HIST_TYPE, size_t SHARED_HIST_SIZE, bool USE_REG_BINS, bool IS_4BIT, bool USE_GH2, bool USE_FIXED_PRESCALE = false, bool FIXED_PLANES = false>
 __device__ __forceinline__ void ConstructHistogramDenseBatchedBody(
   const CUDAHybridPairDescriptor* pair_descs,
   const score_t* cuda_gradients,
@@ -1573,7 +1617,7 @@ __device__ __forceinline__ void ConstructHistogramDenseBatchedBody(
       }
       const int pair = DeviceLevelBlockPair(dls, vb);
       const int block_y = vb - dls->construct_block_start[pair];
-      ConstructHistogramDenseInner<BIN_TYPE, HIST_TYPE, USE_REG_BINS, IS_4BIT, USE_GH2, USE_FIXED_PRESCALE>(
+      ConstructHistogramDenseInner<BIN_TYPE, HIST_TYPE, USE_REG_BINS, IS_4BIT, USE_GH2, USE_FIXED_PRESCALE, FIXED_PLANES && !USE_REG_BINS>(
         pair_descs[pair].smaller_struct, shared_hist, cuda_gradients, cuda_hessians, cuda_gh, data,
         column_hist_offsets, column_hist_offsets_full, feature_partition_column_index_offsets,
         packed_partition_byte_offsets,
@@ -1646,7 +1690,7 @@ __device__ __forceinline__ void ConstructHistogramDenseBatchedBody(
       packed_partition_byte_offsets,
       is_feature_used_bytree, num_data, dim_y, hist_fp32, bin_used, fixed_scale, -1, cuda_fixed_gh);
   } else {
-    ConstructHistogramDenseInner<BIN_TYPE, HIST_TYPE, false, IS_4BIT, USE_GH2, USE_FIXED_PRESCALE>(
+    ConstructHistogramDenseInner<BIN_TYPE, HIST_TYPE, false, IS_4BIT, USE_GH2, USE_FIXED_PRESCALE, FIXED_PLANES>(
       smaller_struct, shared_hist, cuda_gradients, cuda_hessians, cuda_gh, data,
       column_hist_offsets, column_hist_offsets_full, feature_partition_column_index_offsets,
       packed_partition_byte_offsets,
@@ -1654,7 +1698,7 @@ __device__ __forceinline__ void ConstructHistogramDenseBatchedBody(
   }
 }
 
-template <typename BIN_TYPE, typename HIST_TYPE, size_t SHARED_HIST_SIZE, bool USE_REG_BINS = false, bool IS_4BIT = false, bool USE_GH2 = false, bool USE_FIXED_PRESCALE = false, typename std::enable_if<!std::is_same<HIST_TYPE, nq_fixed_t>::value, int>::type = 0>
+template <typename BIN_TYPE, typename HIST_TYPE, size_t SHARED_HIST_SIZE, bool USE_REG_BINS = false, bool IS_4BIT = false, bool USE_GH2 = false, bool USE_FIXED_PRESCALE = false, bool FIXED_PLANES = false, typename std::enable_if<!std::is_same<HIST_TYPE, nq_fixed_t>::value, int>::type = 0>
 __global__ void CUDAConstructHistogramDenseBatchedKernel(
   const CUDAHybridPairDescriptor* pair_descs,
   const score_t* cuda_gradients,
@@ -1684,7 +1728,7 @@ __global__ void CUDAConstructHistogramDenseBatchedKernel(
     pair_descs, cuda_gradients, cuda_hessians, cuda_gh, data, column_hist_offsets, column_hist_offsets_full, feature_partition_column_index_offsets, packed_partition_byte_offsets, is_feature_used_bytree, num_data, min_data_in_leaf, min_sum_hessian_in_leaf, level_dim_y, level_smaller_num_data, min_grid_dim_y, min_rows_per_thread, saturation_floor_total, small_leaf_threshold, bin_used, hist_fp32, fixed_scale, dls, cuda_fixed_gh);
 }
 
-template <typename BIN_TYPE, typename HIST_TYPE, size_t SHARED_HIST_SIZE, bool USE_REG_BINS = false, bool IS_4BIT = false, bool USE_GH2 = false, bool USE_FIXED_PRESCALE = false, typename std::enable_if<std::is_same<HIST_TYPE, nq_fixed_t>::value, int>::type = 0>
+template <typename BIN_TYPE, typename HIST_TYPE, size_t SHARED_HIST_SIZE, bool USE_REG_BINS = false, bool IS_4BIT = false, bool USE_GH2 = false, bool USE_FIXED_PRESCALE = false, bool FIXED_PLANES = false, typename std::enable_if<std::is_same<HIST_TYPE, nq_fixed_t>::value, int>::type = 0>
 __global__ void __launch_bounds__(2 * NUM_THREADS_PER_BLOCK) CUDAConstructHistogramDenseBatchedKernel(
   const CUDAHybridPairDescriptor* pair_descs,
   const score_t* cuda_gradients,
@@ -1710,7 +1754,7 @@ __global__ void __launch_bounds__(2 * NUM_THREADS_PER_BLOCK) CUDAConstructHistog
   const int* fixed_scale,
   const CUDADeviceLevelState* dls,
   const longlong2* cuda_fixed_gh = nullptr) {
-  ConstructHistogramDenseBatchedBody<BIN_TYPE, HIST_TYPE, SHARED_HIST_SIZE, USE_REG_BINS, IS_4BIT, USE_GH2, USE_FIXED_PRESCALE>(
+  ConstructHistogramDenseBatchedBody<BIN_TYPE, HIST_TYPE, SHARED_HIST_SIZE, USE_REG_BINS, IS_4BIT, USE_GH2, USE_FIXED_PRESCALE, FIXED_PLANES>(
     pair_descs, cuda_gradients, cuda_hessians, cuda_gh, data, column_hist_offsets, column_hist_offsets_full, feature_partition_column_index_offsets, packed_partition_byte_offsets, is_feature_used_bytree, num_data, min_data_in_leaf, min_sum_hessian_in_leaf, level_dim_y, level_smaller_num_data, min_grid_dim_y, min_rows_per_thread, saturation_floor_total, small_leaf_threshold, bin_used, hist_fp32, fixed_scale, dls, cuda_fixed_gh);
 }
 
@@ -6213,7 +6257,7 @@ void CUDAHistogramConstructor::LaunchConstructHistogramBatchedQuantInner0(
         // cuda_plan key pair_code5_words: gathering whole-row levels over this tree's code view take the code-word
         // kernel at its own block height (occupancy API); the grid y is re-derived for that height by the same
         // formula and packed-cell guard
-        const bool level_all_rows = FalcataPlan::Get().all_rows_direct && num_pairs == 1 &&
+        const bool level_all_rows = !nccl_active_ && FalcataPlan::Get().all_rows_direct && num_pairs == 1 &&
           max_num_data_in_smaller_leaf == num_data_;
         int code5_word_rows = 0;
         // cuda_plan key pair_code5_flat: the branch-free adds' dummy cells past the joint tables, where the larger
@@ -6296,8 +6340,9 @@ void CUDAHistogramConstructor::LaunchConstructHistogramBatchedQuantInner0(
           static_cast<data_size_t>((static_cast<int64_t>(max_num_data_in_smaller_leaf) + pair_dim_y - 1) / pair_dim_y) : 0;
         const int pair_per_pair_min_grid = slot_rows_per_thread > 0 ? 0 :
           FalcataPlan::Get().per_pair_rows ? min_grid_dim_y_ : 0;
-        // all_rows_direct: the level's one leaf holds every row (the root without bagging)
-        const bool all_rows = FalcataPlan::Get().all_rows_direct && num_pairs == 1 &&
+        // all_rows_direct: the level's one leaf holds every row (the root without bagging; disabled under NCCL
+        // where max_num_data_in_smaller_leaf is a global count while num_data_ is the local shard size)
+        const bool all_rows = !nccl_active_ && FalcataPlan::Get().all_rows_direct && num_pairs == 1 &&
           max_num_data_in_smaller_leaf == num_data_;
         // cuda_plan key pair_block_map: launch only the blocks with rows. Each pair's count follows the kernel's own
         // per-pair sizing (per_pair_rows' formula at the pair's size, level_row_blocks' rows-per-thread floor, then
@@ -6685,6 +6730,11 @@ void CUDAHistogramConstructor::LaunchConstructHistogramBatchedKernelInner0(
       if constexpr (std::is_same<HIST_TYPE, nq_fixed_t>::value && !USE_GH2) {
         if (nq_fixed_prescale_valid_) {
           auto kernel = &CUDAConstructHistogramDenseBatchedKernel<BIN_TYPE, HIST_TYPE, SHARED_HIST_SIZE, kReg, kIs4, false, true>;
+          if constexpr (!kReg) {
+            if (fixed_hist_planes_) {
+              kernel = &CUDAConstructHistogramDenseBatchedKernel<BIN_TYPE, HIST_TYPE, SHARED_HIST_SIZE, false, kIs4, false, true, true>;
+            }
+          }
           kernel<<<grid_dim, block_dim, NqBatchedSmem(reinterpret_cast<const void*>(kernel), sizeof(HIST_TYPE)), cuda_stream_>>>(
             pair_descs,
             cuda_gradients_, cuda_hessians_,
@@ -6745,7 +6795,9 @@ void CUDAHistogramConstructor::LaunchConstructHistogramBatchedKernelInner0(
         const uint32_t* compact_col_off = compact_column_hist_offsets_.RawData();
         const int* compact_part_off = compact_feature_partition_column_index_offsets_.RawData();
         const int* compact_packed_off = compact_is_4bit_ ? compact_packed_partition_byte_offsets_.RawData() : nullptr;
-        if (construct_reg_bins_) {
+        const bool fixed_prescale =
+          std::is_same<HIST_TYPE, nq_fixed_t>::value && !USE_GH2 && nq_fixed_prescale_valid_;
+        if (construct_reg_bins_ && !(fixed_hist_planes_ && fixed_prescale)) {
           if (compact_is_4bit_) {
             launch_nq_dense(std::true_type{}, std::true_type{}, compact_data, compact_col_off, compact_part_off, compact_packed_off, nullptr);
           } else {

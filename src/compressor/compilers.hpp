@@ -76,6 +76,120 @@ struct HummingbirdModelData {
 
 HummingbirdModelData ExtractHummingbirdGemm(const GBDT& gbdt, int max_leaves_per_block = 1024);
 
+struct TensorStats {
+  int original_num_trees = 0;
+  int original_num_nodes = 0;
+  int original_num_leaves = 0;
+  int original_max_depth = 0;
+  int num_features = 0;
+  int num_blocks = 0;
+  int64_t matrix_bytes = 0;
+  double compress_time_s = 0.0;
+};
+
+class TensorModel {
+ public:
+  TensorModel() = default;
+  ~TensorModel() = default;
+
+  void PredictFloat32(const float* data,
+                      int64_t num_rows,
+                      int num_cols,
+                      bool raw_score,
+                      int num_threads,
+                      double* out) const;
+
+  std::string Serialize() const;
+  static std::unique_ptr<TensorModel> Deserialize(const char* data, size_t len, int batch_size = 4096);
+
+  const TensorStats& stats() const { return stats_; }
+
+ private:
+  friend std::unique_ptr<TensorModel> CompileTensorModel(const GBDT& gbdt,
+                                                         int max_leaves_per_block,
+                                                         int batch_size,
+                                                         TensorStats* out_stats);
+  void BuildExecutionIndex();
+
+  struct SparseBlockIndex {
+    uint8_t has_zero_missing = 0;
+    std::vector<int32_t> pos_offsets;  // [num_internal + 1]
+    std::vector<int32_t> pos_cols;
+    std::vector<int32_t> neg_offsets;  // [num_internal + 1]
+    std::vector<int32_t> neg_cols;
+  };
+
+  HummingbirdModelData data_;
+  std::vector<SparseBlockIndex> sparse_blocks_;
+  int max_block_leaves_ = 0;
+  int batch_size_ = 4096;
+  TensorStats stats_;
+};
+
+std::unique_ptr<TensorModel> CompileTensorModel(const GBDT& gbdt,
+                                                int max_leaves_per_block = 1024,
+                                                int batch_size = 4096,
+                                                TensorStats* out_stats = nullptr);
+
+enum class NativeCompilerKind : int {
+  kC = 0,
+  kLlvm = 1,
+};
+
+struct NativeCompileStats {
+  int original_num_trees = 0;
+  int original_num_nodes = 0;
+  int original_num_leaves = 0;
+  int original_max_depth = 0;
+  int num_features = 0;
+  int64_t source_bytes = 0;
+  int64_t so_bytes = 0;
+  double emit_time_s = 0.0;
+  double compile_time_s = 0.0;
+  double total_time_s = 0.0;
+  std::string compiler_used;
+};
+
+class CompiledNativeModel {
+ public:
+  CompiledNativeModel() = default;
+  ~CompiledNativeModel();
+
+  CompiledNativeModel(const CompiledNativeModel&) = delete;
+  CompiledNativeModel& operator=(const CompiledNativeModel&) = delete;
+
+  void PredictFloat32(const float* data,
+                      int64_t num_rows,
+                      int num_cols,
+                      bool raw_score,
+                      int num_threads,
+                      double* out) const;
+
+  const NativeCompileStats& stats() const { return stats_; }
+
+ private:
+  friend std::unique_ptr<CompiledNativeModel> CompileNativeModel(const GBDT& gbdt,
+                                                                 NativeCompilerKind kind,
+                                                                 int opt_level,
+                                                                 const char* compiler_override,
+                                                                 NativeCompileStats* out_stats);
+
+  NativeCompilerKind kind_ = NativeCompilerKind::kC;
+  int num_features_ = 0;
+  void* dl_handle_ = nullptr;
+  void* fn_ptr_ = nullptr;
+  std::string temp_dir_;
+  std::string src_path_;
+  std::string so_path_;
+  NativeCompileStats stats_;
+};
+
+std::unique_ptr<CompiledNativeModel> CompileNativeModel(const GBDT& gbdt,
+                                                        NativeCompilerKind kind,
+                                                        int opt_level = 2,
+                                                        const char* compiler_override = nullptr,
+                                                        NativeCompileStats* out_stats = nullptr);
+
 // Compact 16-byte GPU FIL node (4 nodes per 64-byte cache line, BFS-ordered).
 struct alignas(16) FilNode16 {
   float threshold;       // FloatThresholdBelow(double) for internal node

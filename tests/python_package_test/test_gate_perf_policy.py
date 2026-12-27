@@ -731,3 +731,76 @@ def test_disturbed_bench_pass_is_measured_once_more(perf, queue, files, monkeypa
     assert len(runs) == 1
     assert (files[1].read_bytes() == seeded) is second_disturbed
     assert perf.DISCARDED_MARKER in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(
+    ("memory", "cgroup", "cmdline", "free"),
+    [
+        ("1200 MiB", "other", "python train.py", False),
+        ("1023 MiB", "other", "python train.py", True),
+        ("1200 MiB", "own", "python bench_tier.py", True),
+        ("1200 MiB", "other", "chrome --type=gpu-process", True),
+        ("N/A", "other", "python train.py", False),
+    ],
+)
+def test_quiet_look_reports_only_a_relevant_foreign_holder(perf, tmp_path, monkeypatch, memory, cgroup, cmdline, free):
+    for pid, group in (("self", "own"), ("7", cgroup)):
+        (tmp_path / "proc" / pid).mkdir(parents=True)
+        (tmp_path / "proc" / pid / "cgroup").write_text(group)
+    (tmp_path / "proc" / "7" / "cmdline").write_bytes(cmdline.replace(" ", "\0").encode())
+    xml = f"<log><process_info><pid>7</pid><used_memory>{memory}</used_memory></process_info></log>"
+    monkeypatch.setattr(perf.subprocess, "run", lambda args, **_: subprocess.CompletedProcess(args, 0, xml, ""))
+    monkeypatch.setattr(perf, "Path", lambda path: tmp_path / str(path).lstrip("/"))
+    assert perf.quiet_look() is free
+
+
+def test_quiet_look_without_nvidia_smi_is_not_free(perf, monkeypatch):
+    def missing(*args, **kwargs):
+        raise FileNotFoundError("nvidia-smi")
+
+    monkeypatch.setattr(perf.subprocess, "run", missing)
+    assert perf.quiet_look() is False
+
+
+@pytest.mark.parametrize(("deadline_in", "repeated_by"), [(None, None), (500, None), (3600, "1234")])
+def test_bench_pass_is_not_repeated_without_time_or_twice_in_a_job(
+    perf, queue, tmp_path, monkeypatch, deadline_in, repeated_by
+):
+    marker = tmp_path / "baseline.json.repeated"
+    if repeated_by:
+        marker.write_text(repeated_by)
+    if deadline_in is None:
+        monkeypatch.delenv("FALCATA_JOB_DEADLINE_UNIX", raising=False)
+    else:
+        monkeypatch.setenv("FALCATA_JOB_DEADLINE_UNIX", str(time.time() + deadline_in))
+    runs = []
+    monkeypatch.setattr(perf.subprocess, "Popen", lambda *args, **kwargs: runs.append(args))
+    assert perf.repeat_bench_tier(perf.StrictGPUQ(), marker, tmp_path / "results.json") is False
+    assert runs == []
+
+
+def test_each_confirmation_run_is_its_own_timed_window(perf, queue, monkeypatch):
+    checked = perf.StrictGPUQ()
+    checked.timed(1000, 1090, False)
+    clock = iter([2000.0, 2060.0])
+    monkeypatch.setattr(perf.time, "time", lambda: next(clock, 3000.0))
+    monkeypatch.setattr(perf, "quiet_look", lambda: True)
+
+    def remeasure(cell, _profile):
+        queue.write_text("2030 GPU in use by pid 7 (1200 MiB)\n")
+        return {cell: 1.5}
+
+    monkeypatch.setattr(perf, "remeasure", remeasure)
+    row = {"cell": "a", "confirmations": []}
+    assert perf.confirm(checked, [], None, "a", row, 1.0, (0.0, 0.0), 8.0) is None
+    assert checked.windows == [(1000, 1090), (2000.0, 2060.0)]
+    assert checked.looks == [2000.0]
+
+
+@pytest.mark.parametrize("quiet", [False, True])
+def test_a_holder_the_log_never_named_is_reported(perf, queue, files, monkeypatch, capsys, quiet):
+    document = json.loads(files[0].read_text())
+    document["timing"] = {"start": 1000, "end": 1090, "quiet_at_start": quiet}
+    files[0].write_text(json.dumps(document))
+    assert invoke(perf, monkeypatch, files) == 0
+    assert ("not seen free before timing" in capsys.readouterr().out) is not quiet

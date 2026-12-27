@@ -174,6 +174,8 @@ class CUDAGradientDiscretizer: public GradientDiscretizer, public NCCLInfo {
     ef_inbag_count_ = inbag_count;
   }
 
+  void SetNextEfSlot(int slot_id) { next_ef_slot_ = slot_id; }
+
   /*! \brief Initialize only the host leaf-indexed histogram bit-width metadata
    *  used by the CUDA tree learner. Skips GradientDiscretizer::Init's per-row
    *  host gradient/hessian buffers and std::mt19937 random tables, which CUDA
@@ -214,11 +216,11 @@ class CUDAGradientDiscretizer: public GradientDiscretizer, public NCCLInfo {
     hess_min_block_buffer_.Resize(num_reduce_blocks_);
     hess_max_block_buffer_.Resize(num_reduce_blocks_);
     // Magnitude histogram for the outlier-robust grad scale (fixed-point mode).
-    // kNumMagBuckets log-spaced buckets over |grad| in (0, grad_abs_max]; a bucket
-    // scan then finds the percentile threshold. Allocated unconditionally (a few
-    // KB) so toggling the robust flag needs no re-Init.
-    grad_mag_hist_buffer_.Resize(kNumMagBuckets);
-    SetCUDAMemory<unsigned int>(grad_mag_hist_buffer_.RawData(), 0, kNumMagBuckets, __FILE__, __LINE__);
+    // kNumMagBuckets log-spaced buckets over |grad| in (0, grad_abs_max] plus 1 trailing
+    // slot storing local active row count for NCCL cross-rank robust-scale AllReduce.
+    // Allocated unconditionally (a few KB) so toggling the robust flag needs no re-Init.
+    grad_mag_hist_buffer_.Resize(kNumMagBuckets + 1);
+    SetCUDAMemory<unsigned int>(grad_mag_hist_buffer_.RawData(), 0, kNumMagBuckets + 1, __FILE__, __LINE__);
     mag_hist_zeroed_ = true;
     precomputed_minmax_.clear();
     if (error_feedback_) {
@@ -280,6 +282,7 @@ class CUDAGradientDiscretizer: public GradientDiscretizer, public NCCLInfo {
   bool mag_hist_zeroed_ = false;
   bool error_feedback_ = false;
   int ef_num_slots_ = 1;
+  int next_ef_slot_ = -1;
   const data_size_t* ef_inbag_indices_ = nullptr;
   data_size_t ef_inbag_count_ = 0;
   cudaStream_t stream_ = nullptr;

@@ -15,6 +15,7 @@ import json
 import os
 import subprocess
 import sys
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -388,8 +389,10 @@ def _estimate(**overrides):
     return basic._auto_cuda_estimate(**kwargs)
 
 
-def test_auto_estimate_both_sides_of_the_threshold():
+def test_auto_estimate_both_sides_of_the_threshold(monkeypatch):
     """More work per row tips a request to the GPU; less (or more bytes per unit of work) keeps it on the CPU."""
+    # copies at PCIe speed: within one shared memory the GPU can win this shape at any depth
+    monkeypatch.setitem(basic._AUTO_CUDA_COST, "gpu_copy_bytes_per_s", 10e9)
     assert _estimate(splits_per_row=20_000.0)["device"] == "cuda"
     assert _estimate(nrow=100, splits_per_row=50.0)["device"] == "cpu"
     # find the boundary in rows x splits for one shape and check both of its sides
@@ -404,6 +407,15 @@ def test_auto_estimate_both_sides_of_the_threshold():
     assert _estimate(splits_per_row=lo * 0.99)["device"] == "cpu"
     # the same work over wide rows: the copy outweighs it
     assert _estimate(splits_per_row=hi * 1.01, ncol=50_000, nrow=1000)["device"] == "cpu"
+
+
+def test_auto_estimate_uses_the_hosts_constants():
+    """A mid-size batch goes to a Tegra SoC's GPU, whose calls cost far less than the 3 ms of a discrete one."""
+    family = Path("/sys/devices/soc0/family")
+    tegra = family.is_file() and family.read_text().strip() == "Tegra"
+    assert (basic._AUTO_CUDA_COST["gpu_call_s"] < 0.001) == tegra
+    batch = {"nrow": 5000, "ncol": 30, "splits_per_row": 900.0, "threads": 14}
+    assert _estimate(**batch)["device"] == ("cuda" if tegra else "cpu")
 
 
 def test_auto_estimate_first_prediction_pays_the_kernel_load():
@@ -1426,6 +1438,15 @@ def test_cuda_treeshap_bit_identical_comprehensive():
             {},
             12,
         ),
+        # Parity of zero-as-missing routing. No node of a trained tree has zero cover, so section 2 checks that.
+        (
+            "reg_zero_missing",
+            _base(objective="regression", max_depth=6, num_leaves=63, zero_as_missing=True),
+            X,
+            y,
+            {},
+            8,
+        ),
         (
             "reg_d10",
             _base(objective="regression", max_depth=10, num_leaves=255, min_data_in_leaf=2),
@@ -1499,9 +1520,10 @@ def test_cuda_treeshap_bit_identical_comprehensive():
             X_mc_large = np.ascontiguousarray(rng.normal(size=(4_000, X_tr.shape[1])), dtype=np.float32)
             _assert_contrib_bit_identical(bst, X_mc_large)
 
-    # 2. Zero-cover tree edge case (internal_count / leaf_count == 0 -> exercises !no_zero_cover path)
+    # 2. Zero-as-missing tree with a zero-cover leaf (exercises !no_zero_cover and missing-value routing)
+    # TreeSHAP skips a child of zero weight: a kernel that walks it divides by zero and returns NaN where the CPU does not.
     bst_reg = lgb.train(
-        _base(objective="regression", max_depth=4, num_leaves=15),
+        _base(objective="regression", max_depth=4, num_leaves=15, zero_as_missing=True),
         lgb.Dataset(X, y),
         num_boost_round=4,
     )

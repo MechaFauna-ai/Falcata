@@ -64,7 +64,7 @@ class MVSStrategy : public SampleStrategy {
         cuda_bag_data_indices_.ResizeDiscard(static_cast<size_t>(num_data_));
       }
       if (cuda_bag_pinned_cnt_ == nullptr) {
-        CUDASUCCESS_OR_FATAL(cudaHostAlloc(&cuda_bag_pinned_cnt_, sizeof(data_size_t), cudaHostAllocMapped));
+        CUDASUCCESS_OR_FATAL(AllocatePinnedHost(&cuda_bag_pinned_cnt_, sizeof(data_size_t), cudaHostAllocMapped));
         cuda_bag_mapped_cnt_device_ = static_cast<data_size_t*>(MappedHostDevicePointer(cuda_bag_pinned_cnt_));
       }
       bag_data_cnt_ = CUDAMVSSample(

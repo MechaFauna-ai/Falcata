@@ -391,6 +391,8 @@ lightgbm.model
 # saved or dumped model/data
 *.model
 *.pkl
+# Ensembles pickled by releases, which the tests load.
+!tests/data/ensemble_pickles/**/*.pkl
 *.bin
 *.h5
 

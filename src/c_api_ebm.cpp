@@ -84,7 +84,8 @@ int FLC_EBMFit(const float* data_row_major,
   cfg.max_interactions = max_interactions;
   cfg.shuffle_features = (shuffle_features != 0);
   cfg.purify = (purify != 0);
-  cfg.use_cuda = (use_cuda != 0);
+  cfg.use_cuda = (use_cuda == 1);
+  cfg.device_mode = use_cuda;
   cfg.gpu_device_id = gpu_device_id;
   cfg.seed = seed;
   cfg.num_threads = num_threads;
@@ -128,8 +129,8 @@ int FLC_EBMPredict(EBMHandle handle,
   API_BEGIN();
   CHECK_NOTNULL(handle);
   const auto* model = reinterpret_cast<const Falcata::EBMModel*>(handle);
-  Falcata::PredictEBM(*model, data_row_major, nrow, ncol, raw_score != 0,
-                      use_cuda != 0, gpu_device_id, num_threads, out_preds);
+  Falcata::PredictEBMWithDevice(*model, data_row_major, nrow, ncol, raw_score != 0,
+                                use_cuda, gpu_device_id, num_threads, out_preds);
   API_END();
 }
 
@@ -144,8 +145,8 @@ int FLC_EBMExplainLocal(EBMHandle handle,
   API_BEGIN();
   CHECK_NOTNULL(handle);
   const auto* model = reinterpret_cast<const Falcata::EBMModel*>(handle);
-  Falcata::ExplainLocalEBM(*model, data_row_major, nrow, ncol,
-                           use_cuda != 0, gpu_device_id, num_threads, out_contribs);
+  Falcata::ExplainLocalEBMWithDevice(*model, data_row_major, nrow, ncol,
+                                     use_cuda, gpu_device_id, num_threads, out_contribs);
   API_END();
 }
 

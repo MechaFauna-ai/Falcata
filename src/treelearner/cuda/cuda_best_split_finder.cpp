@@ -80,17 +80,25 @@ CUDABestSplitFinder::~CUDABestSplitFinder() {
   cuda_streams_.clear();
   cuda_streams_.shrink_to_fit();
   if (pinned_leaf_best_split_info_ != nullptr) {
-    gpuAssert(cudaFreeHost(pinned_leaf_best_split_info_), __FILE__, __LINE__);
+    gpuAssert(FreePinnedHost(pinned_leaf_best_split_info_), __FILE__, __LINE__);
   }
   if (level_node_masks_copied_ != nullptr) {
     gpuAssert(cudaEventSynchronize(level_node_masks_copied_), __FILE__, __LINE__);
     gpuAssert(cudaEventDestroy(level_node_masks_copied_), __FILE__, __LINE__);
   }
   if (host_level_node_masks_ != nullptr) {
-    gpuAssert(cudaFreeHost(host_level_node_masks_), __FILE__, __LINE__);
+    gpuAssert(FreePinnedHost(host_level_node_masks_), __FILE__, __LINE__);
   }
   if (host_level_node_tasks_ != nullptr) {
-    gpuAssert(cudaFreeHost(host_level_node_tasks_), __FILE__, __LINE__);
+    gpuAssert(FreePinnedHost(host_level_node_tasks_), __FILE__, __LINE__);
+  }
+  for (int i = 0; i < 2; ++i) {
+    if (cegb_nccl_ready_events_[i] != nullptr) {
+      gpuAssert(cudaEventDestroy(cegb_nccl_ready_events_[i]), __FILE__, __LINE__);
+    }
+  }
+  if (cegb_nccl_done_event_ != nullptr) {
+    gpuAssert(cudaEventDestroy(cegb_nccl_done_event_), __FILE__, __LINE__);
   }
 }
 
@@ -199,11 +207,27 @@ void CUDABestSplitFinder::SetTaskFeaturePenalties() {
   }
 }
 
+namespace {
+constexpr int ThreadSplitThreshold(int sm_count, bool integrated) {
+  return std::max(1, sm_count * (integrated ? 2 : 1));
+}
+
+// Compare identical SM counts to isolate the device property from the host architecture.
+static_assert(ThreadSplitThreshold(20, false) == 20);
+static_assert(ThreadSplitThreshold(20, true) == 40);
+static_assert(ThreadSplitThreshold(0, true) == 1);
+static_assert(ThreadSplitThreshold(8, true) == 16);
+}  // namespace
+
 int CUDABestSplitFinder::NonquantThreadMinBlocks() {
   if (nonquant_thread_min_blocks_ < 0) {
     int device = 0;
     CUDASUCCESS_OR_FATAL(cudaGetDevice(&device));
-    nonquant_thread_min_blocks_ = std::max(1, FalcataDeviceSMCount(device, kSMSiteFindSplitCap));
+    // The thread kernel's launch takes the time of one serial scan over a feature's bins until its blocks outnumber
+    // what the SMs hold at once, while the block kernel's time grows with the launch. On an integrated GPU (Jetson
+    // Thor: 20 SMs) the two meet near two blocks per SM, not one.
+    nonquant_thread_min_blocks_ =
+        ThreadSplitThreshold(FalcataDeviceSMCount(device, kSMSiteFindSplitCap), GetCUDAHardware(device).integrated);
   }
   return nonquant_thread_min_blocks_;
 }
@@ -659,6 +683,9 @@ void CUDABestSplitFinder::ResetConfig(const Config* config, const hist_t* cuda_h
   if (cuda_best_leaf_split_info_buffer_size > old_leaf_capacity) {
     SetCUDAMemoryAsync<CUDASplitInfo>(cuda_leaf_best_split_info_.RawData() + old_leaf_capacity, 0,
       cuda_best_leaf_split_info_buffer_size - old_leaf_capacity, exec_stream_, __FILE__, __LINE__);
+  }
+  if (cuda_forced_split_info_.Size() < static_cast<size_t>(num_leaves_)) {
+    cuda_forced_split_info_.Resize(static_cast<size_t>(num_leaves_));
   }
   max_num_categories_in_split_ = std::min(max_cat_threshold_, max_num_categorical_bin_ / 2);
   size_t total_cat_threshold_size = max_num_categories_in_split_ * cuda_best_leaf_split_info_buffer_size;
@@ -1416,6 +1443,51 @@ void CUDABestSplitFinder::FindBestSplitsForLeaf(
       LaunchComputeCEGBLazyCostKernel(larger_leaf_splits, num_data_in_larger_leaf,
                                       cuda_cegb_lazy_cost_larger_.RawData(), cuda_streams_[1]);
     }
+    if (nccl_communicator_ != nullptr && num_features_ > 0 &&
+        (is_smaller_leaf_valid || is_larger_leaf_valid)) {
+      if (cegb_nccl_ready_events_[0] == nullptr) {
+        CUDASUCCESS_OR_FATAL(cudaEventCreateWithFlags(&cegb_nccl_ready_events_[0], cudaEventDisableTiming));
+        CUDASUCCESS_OR_FATAL(cudaEventCreateWithFlags(&cegb_nccl_ready_events_[1], cudaEventDisableTiming));
+        CUDASUCCESS_OR_FATAL(cudaEventCreateWithFlags(&cegb_nccl_done_event_, cudaEventDisableTiming));
+      }
+      cudaStream_t reduce_stream = (nccl_stream_ != nullptr) ? nccl_stream_ : cuda_streams_[0];
+      if (is_smaller_leaf_valid) {
+        CUDASUCCESS_OR_FATAL(cudaEventRecord(cegb_nccl_ready_events_[0], cuda_streams_[0]));
+        CUDASUCCESS_OR_FATAL(cudaStreamWaitEvent(reduce_stream, cegb_nccl_ready_events_[0], 0));
+      }
+      if (is_larger_leaf_valid) {
+        CUDASUCCESS_OR_FATAL(cudaEventRecord(cegb_nccl_ready_events_[1], cuda_streams_[1]));
+        CUDASUCCESS_OR_FATAL(cudaStreamWaitEvent(reduce_stream, cegb_nccl_ready_events_[1], 0));
+      }
+      const bool both_valid = is_smaller_leaf_valid && is_larger_leaf_valid;
+      if (both_valid) {
+        NCCLGroupStart();
+      }
+      if (is_smaller_leaf_valid) {
+        NCCLAllReduce<double>(
+            cuda_cegb_lazy_cost_smaller_.RawDataReadOnly(),
+            cuda_cegb_lazy_cost_smaller_.RawData(),
+            static_cast<size_t>(num_features_),
+            ncclFloat64, ncclSum, nccl_communicator_, reduce_stream);
+      }
+      if (is_larger_leaf_valid) {
+        NCCLAllReduce<double>(
+            cuda_cegb_lazy_cost_larger_.RawDataReadOnly(),
+            cuda_cegb_lazy_cost_larger_.RawData(),
+            static_cast<size_t>(num_features_),
+            ncclFloat64, ncclSum, nccl_communicator_, reduce_stream);
+      }
+      if (both_valid) {
+        NCCLGroupEnd();
+      }
+      CUDASUCCESS_OR_FATAL(cudaEventRecord(cegb_nccl_done_event_, reduce_stream));
+      if (is_smaller_leaf_valid) {
+        CUDASUCCESS_OR_FATAL(cudaStreamWaitEvent(cuda_streams_[0], cegb_nccl_done_event_, 0));
+      }
+      if (is_larger_leaf_valid) {
+        CUDASUCCESS_OR_FATAL(cudaStreamWaitEvent(cuda_streams_[1], cegb_nccl_done_event_, 0));
+      }
+    }
   }
   if (grad_scale != nullptr && hess_scale != nullptr) {
     LaunchFindBestSplitsDiscretizedForLeafKernel(smaller_leaf_splits, larger_leaf_splits,
@@ -1527,7 +1599,8 @@ void CUDABestSplitFinder::FindBestSplitsForLevelVector(
   const CUDAHybridPairDescriptor* pair_descs,
   const int num_pairs,
   const CUDALeafSplitsStruct* plane_slab,
-  const VectorQuantArgs& quant) {
+  const VectorQuantArgs& quant,
+  const bool gate_on_desc_counts) {
   CHECK_GT(vec_num_targets_, 1);
   if (num_pairs <= 0) {
     return;
@@ -1536,7 +1609,7 @@ void CUDABestSplitFinder::FindBestSplitsForLevelVector(
   // order the batched find after the whole batched histogram phase of this level
   CUDASUCCESS_OR_FATAL(cudaStreamWaitEvent(cuda_streams_[0], hist_subtract_done_events_[0], 0));
   LaunchFindBestSplitsForLevelKernelVector(pair_descs, num_pairs, plane_slab, quant);
-  LaunchSyncBestSplitForLevelKernel(pair_descs, num_pairs, /*gate_on_desc_counts=*/false);
+  LaunchSyncBestSplitForLevelKernel(pair_descs, num_pairs, gate_on_desc_counts);
 }
 
 void CUDABestSplitFinder::FindBestSplitsForLevel(
@@ -1607,7 +1680,10 @@ const CUDASplitInfo* CUDABestSplitFinder::ComputeForcedSplit(
   const uint32_t threshold,
   const data_size_t num_data_in_leaf,
   const int leaf_slot,
-  CUDASplitInfo* out_host) {
+  CUDASplitInfo* out_host,
+  const score_t* grad_scale,
+  const score_t* hess_scale,
+  const uint8_t num_bits_in_histogram_bins) {
   if (inner_feature_index < 0 || inner_feature_index >= num_features_ ||
       feature_to_task_index_[inner_feature_index] < 0 ||
       is_categorical_[inner_feature_index] ||
@@ -1622,6 +1698,9 @@ const CUDASplitInfo* CUDABestSplitFinder::ComputeForcedSplit(
                                  cuda_split_find_tasks_.RawDataReadOnly() + task_index,
                                  threshold,
                                  num_data_in_leaf,
+                                 grad_scale,
+                                 hess_scale,
+                                 num_bits_in_histogram_bins,
                                  device_slot);
   if (exec_stream_ != nullptr) {
     CopyFromCUDADeviceToHostAsync<CUDASplitInfo>(out_host, device_slot, 1, exec_stream_, __FILE__, __LINE__);
@@ -1631,6 +1710,18 @@ const CUDASplitInfo* CUDABestSplitFinder::ComputeForcedSplit(
     CopyFromCUDADeviceToHost<CUDASplitInfo>(out_host, device_slot, 1, __FILE__, __LINE__);
   }
   out_host->ScrubDevicePointers();
+  return device_slot;
+}
+
+const CUDASplitInfo* CUDABestSplitFinder::UploadForcedSplit(
+  const int leaf_slot,
+  const CUDASplitInfo& host_info) {
+  CHECK_GE(leaf_slot, 0);
+  CHECK_LT(leaf_slot, num_leaves_);
+  CUDASplitInfo staged = host_info;
+  staged.ScrubDevicePointers();
+  CUDASplitInfo* device_slot = cuda_forced_split_info_.RawData() + leaf_slot;
+  CopyFromHostToCUDADevice<CUDASplitInfo>(device_slot, &staged, 1, __FILE__, __LINE__);
   return device_slot;
 }
 
@@ -1658,10 +1749,10 @@ void CUDABestSplitFinder::EnsureLevelNodeMaskCapacity() {
     level_node_masks_copy_pending_ = false;
   }
   if (host_level_node_masks_ != nullptr) {
-    CUDASUCCESS_OR_FATAL(cudaFreeHost(host_level_node_masks_));
+    CUDASUCCESS_OR_FATAL(FreePinnedHost(host_level_node_masks_));
     host_level_node_masks_ = nullptr;
   }
-  CUDASUCCESS_OR_FATAL(cudaMallocHost(reinterpret_cast<void**>(&host_level_node_masks_), bytes));
+  CUDASUCCESS_OR_FATAL(AllocatePinnedHost(reinterpret_cast<void**>(&host_level_node_masks_), bytes));
   std::memset(host_level_node_masks_, 0, bytes);
   cuda_level_node_masks_.Resize(bytes);
   level_node_masks_capacity_ = bytes;
@@ -1703,10 +1794,10 @@ void CUDABestSplitFinder::CommitLevelNodeMasks(const std::vector<int>& leaves,
   const size_t task_ints = 2 * slots + total_tasks;
   if (level_node_tasks_capacity_ < task_ints) {
     if (host_level_node_tasks_ != nullptr) {
-      CUDASUCCESS_OR_FATAL(cudaFreeHost(host_level_node_tasks_));
+      CUDASUCCESS_OR_FATAL(FreePinnedHost(host_level_node_tasks_));
     }
     const size_t capacity = std::max(task_ints, 2 * level_node_tasks_capacity_);
-    CUDASUCCESS_OR_FATAL(cudaMallocHost(reinterpret_cast<void**>(&host_level_node_tasks_), capacity * sizeof(int)));
+    CUDASUCCESS_OR_FATAL(AllocatePinnedHost(reinterpret_cast<void**>(&host_level_node_tasks_), capacity * sizeof(int)));
     std::memset(host_level_node_tasks_, 0, capacity * sizeof(int));
     cuda_level_node_tasks_.ResizeDiscard(capacity);
     level_node_tasks_capacity_ = capacity;

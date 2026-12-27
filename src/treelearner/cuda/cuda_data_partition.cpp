@@ -71,10 +71,10 @@ CUDADataPartition::~CUDADataPartition() {
     CUDASUCCESS_OR_FATAL(cudaEventDestroy(aggregate_done_event_));
   }
   if (pinned_split_info_ != nullptr) {
-    CUDASUCCESS_OR_FATAL(cudaFreeHost(pinned_split_info_));
+    CUDASUCCESS_OR_FATAL(FreePinnedHost(pinned_split_info_));
   }
   if (pinned_post_prune_map_ != nullptr) {
-    CUDASUCCESS_OR_FATAL(cudaFreeHost(pinned_post_prune_map_));
+    CUDASUCCESS_OR_FATAL(FreePinnedHost(pinned_post_prune_map_));
   }
   ReleaseSeqEvalStaging();
 }
@@ -310,7 +310,7 @@ void CUDADataPartition::EnsurePinnedSplitInfoCapacity(const size_t num_ints) {
     return;
   }
   if (pinned_split_info_ != nullptr) {
-    CUDASUCCESS_OR_FATAL(cudaFreeHost(pinned_split_info_));
+    CUDASUCCESS_OR_FATAL(FreePinnedHost(pinned_split_info_));
   }
   const size_t capacity = std::max(num_ints, static_cast<size_t>(num_leaves_ / 2 + 2) * 18);
   AllocatePinnedMappedHost(reinterpret_cast<void**>(&pinned_split_info_), capacity * sizeof(int), __FILE__, __LINE__);
@@ -733,7 +733,7 @@ void CUDADataPartition::SplitLevelBatched(const std::vector<CUDAHybridApplySplit
   }
   const bool no_gh_scatter = write_leaf_map || skip_gh_scatter;
   const bool do_pack_gh = cuda_raw_quant_gh_ != nullptr && !map_only && !no_gh_scatter &&
-    nccl_communicator_ == nullptr && use_quantized_grad_;
+    use_quantized_grad_;
   if (do_pack_gh && !leaf_gh_valid_ && num_gaps > 0) {
     // A GH_MODE=1 level (leaf_gh_valid_ == false) populates gaps from raw_quant_gh into out_leaf_gh
     // only (in_leaf_gh does not hold them), so clear level_shared_gaps_valid_ to force the next level

@@ -85,11 +85,10 @@ __device__ __noinline__ void MulticlassSoftmaxWideExactFallback(
 }
 
 // Zero-scratch reduced-FP64 multiclass softmax for num_class <= kMaxSoftmaxWideLeanClasses when
-// score_t is float (serving 33..256 when softmax_registers is on, or <= 256 when off). Uses the
-// same SoftmaxLeanExpNeg (3 FP64 ops/exp) + reciprocal Newton step + Dekker FastTwoSum case (3) +
-// settled-float certification as GetGradientsKernel_MulticlassSoftmaxRegistersLean, recomputing
-// exp in pass 3 to eliminate the O(num_data * num_class) double scratch buffer and its global R/W
-// traffic. Error bound for N classes: exp error <= 1024 ulps, sum/reciprocal error <= (1024 + 2N)
+// score_t is float (serving 33..256 when softmax_registers is on, or <= 256 when off). Uses
+// SoftmaxLeanExpNeg (3 FP64 ops/exp) + reciprocal Newton step + Dekker FastTwoSum case (3) +
+// settled-float certification, recomputing exp in pass 3 to eliminate the O(num_data * num_class)
+// double scratch buffer and its global R/W traffic. Error bound for N classes: exp error <= 1024 ulps, sum/reciprocal error <= (1024 + 2N)
 // ulps -> p/g error <= ~2048 + 2N ulps (margin 4096 + 4N) and h error <= ~3822 + 4N ulps (margin
 // 6144 + 4N). Capped at 256 classes so O(N^2) per-row fallback probability stays small; any
 // uncertified row falls back to MulticlassSoftmaxWideExactFallback, keeping outputs bit-identical.

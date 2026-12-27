@@ -525,6 +525,9 @@ def settle_timing(queue, baseline_file, results_file):
             return False
     if queue.text.strip():
         print(f"  NOTE the GPU was disturbed outside the timed part ({queue.path}); timings stand")
+    elif timing and not timing["quiet_at_start"]:
+        # The scheduler's log decides; a holder it never wrote down is worth seeing.
+        print(f"  NOTE the card was not seen free before timing, yet {queue.path} is empty; timings stand")
     return True
 
 

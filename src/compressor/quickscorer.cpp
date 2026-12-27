@@ -1304,6 +1304,7 @@ std::unique_ptr<QuickScorerModel> CompressQuickScorer(
   };
   emit_blocks(single_trees, bs);
   emit_blocks(wide_trees, std::max(1, bs_base / 4));
+  model->BuildRoundingGroups();
 
   stats.num_blocks = static_cast<int>(model->blocks_.size());
   stats.used_avx2 = (config.variant != QuickScorerVariant::kQuickScorer) && CpuSupportsAvx2();
@@ -1318,8 +1319,78 @@ std::unique_ptr<QuickScorerModel> CompressQuickScorer(
   return model;
 }
 
+void QuickScorerModel::BuildRoundingGroups() {
+  std::vector<std::vector<double>> thresholds(model_active_features_.size());
+  for (const auto& blk : blocks_) {
+    for (size_t fi = 0; fi < blk.active_features.size(); ++fi) {
+      auto& dst = thresholds[static_cast<size_t>(blk.active_compact_features[fi])];
+      for (size_t k = static_cast<size_t>(blk.feat_entry_begin[fi]); std::isfinite(blk.thresholds_f64[k]); ++k) {
+        dst.push_back(blk.thresholds_f64[k]);
+      }
+    }
+  }
+  rounding_groups_.clear();
+  rounding_group_begin_.assign(1, 0);
+  for (auto& feature_thresholds : thresholds) {
+    std::sort(feature_thresholds.begin(), feature_thresholds.end());
+    for (size_t i = 0; i < feature_thresholds.size();) {
+      const float below = FloatThresholdBelow(feature_thresholds[i]);
+      size_t j = i + 1;
+      while (j < feature_thresholds.size() && FloatThresholdBelow(feature_thresholds[j]) == below) {
+        ++j;
+      }
+      if (feature_thresholds[j - 1] > static_cast<double>(below)) {
+        rounding_groups_.push_back({below, feature_thresholds[i], feature_thresholds[j - 1]});
+      }
+      i = j;
+    }
+    rounding_group_begin_.push_back(static_cast<int32_t>(rounding_groups_.size()));
+  }
+}
+
+bool QuickScorerModel::RoundRowToFloat32(const double* row, float* out) const {
+  constexpr float kInf = std::numeric_limits<float>::infinity();
+  for (size_t cf = 0; cf < model_active_features_.size(); ++cf) {
+    const int32_t feature = model_active_features_[cf];
+    const double v = row[feature];
+    if (std::isnan(v)) {
+      out[feature] = std::numeric_limits<float>::quiet_NaN();
+      continue;
+    }
+    if (std::fabs(v) > static_cast<double>(std::numeric_limits<float>::max())) {
+      return false;
+    }
+    const float nearest = static_cast<float>(v);
+    if (static_cast<double>(nearest) == v) {
+      out[feature] = nearest;
+      continue;
+    }
+    const bool rounded_up = static_cast<double>(nearest) > v;
+    const float below = rounded_up ? std::nextafter(nearest, -kInf) : nearest;
+    float rounded = rounded_up ? nearest : std::nextafter(nearest, kInf);
+    const auto begin = rounding_groups_.begin() + rounding_group_begin_[cf];
+    const auto end = rounding_groups_.begin() + rounding_group_begin_[cf + 1];
+    const auto group = std::lower_bound(begin, end, below,
+                                        [](const RoundingGroup& g, float value) { return g.below < value; });
+    if (group != end && group->below == below && v <= group->max_threshold) {
+      if (v > group->min_threshold) {
+        return false;  // thresholds on both sides of v share one float32
+      }
+      rounded = below;
+    }
+    // the kernels treat |x| <= kZeroThreshold as zero: rounding must not move a value into that range
+    if (std::fabs(static_cast<double>(rounded)) <= kZeroThreshold && std::fabs(v) > kZeroThreshold) {
+      return false;
+    }
+    out[feature] = rounded;
+  }
+  return true;
+}
+
 int64_t QuickScorerModel::MemoryBytes() const {
   int64_t bytes = static_cast<int64_t>(model_active_features_.size() * sizeof(int32_t));
+  bytes += static_cast<int64_t>(rounding_group_begin_.size() * sizeof(int32_t));
+  bytes += static_cast<int64_t>(rounding_groups_.size() * sizeof(RoundingGroup));
   for (const auto& b : blocks_) {
     bytes += static_cast<int64_t>(b.leaf_values.size() * sizeof(double));
     bytes += static_cast<int64_t>(b.active_features.size() * sizeof(int32_t));
@@ -1351,6 +1422,15 @@ void QuickScorerModel::PredictFloat32(const float* data,
     data = expanded.data();
     num_cols = num_features_;
   }
+  PredictFloat32Features(data, num_rows, num_cols, raw_score, num_threads, out);
+}
+
+void QuickScorerModel::PredictFloat32Features(const float* data,
+                                              int64_t num_rows,
+                                              int num_cols,
+                                              bool raw_score,
+                                              int num_threads,
+                                              double* out) const {
   int max_words = 1;
   for (const auto& b : blocks_) {
     if (b.total_words > max_words) max_words = b.total_words;
@@ -1710,6 +1790,44 @@ void QuickScorerModel::PredictFloat64(const double* data,
     data = expanded.data();
     num_cols = num_features_;
   }
+  if (variant_ == QuickScorerVariant::kQuickScorer || !CpuSupportsAvx2() || num_rows < 8) {
+    PredictFloat64Scalar(data, num_rows, num_cols, raw_score, num_threads, out);
+    return;
+  }
+  // Round the rows to float32 (see RoundingGroup) in chunks of at most 32 MB and run the float32 kernels.
+  const int64_t stride = static_cast<int64_t>(num_cols);
+  const int64_t max_chunk = (int64_t{32} << 20) / (stride * static_cast<int64_t>(sizeof(float)));
+  const int64_t chunk = std::min(num_rows, std::max<int64_t>(1024, max_chunk & ~int64_t{7}));
+  const std::unique_ptr<float[]> rounded(new float[static_cast<size_t>(chunk * stride)]);
+  std::vector<uint8_t> row_ok(static_cast<size_t>(chunk));
+  const int nthreads = (num_threads > 0) ? num_threads : OMP_NUM_THREADS();
+  for (int64_t begin = 0; begin < num_rows; begin += chunk) {
+    const int64_t n = std::min(chunk, num_rows - begin);
+    const double* rows = data + begin * stride;
+    const bool parallel = nthreads > 1 && n * static_cast<int64_t>(model_active_features_.size()) >= 4096;
+    #pragma omp parallel for num_threads(nthreads) schedule(static) if (parallel)
+    for (int64_t r = 0; r < n; ++r) {
+      float* dst = rounded.get() + r * stride;
+      row_ok[static_cast<size_t>(r)] = RoundRowToFloat32(rows + r * stride, dst) ? 1 : 0;
+      if (row_ok[static_cast<size_t>(r)] == 0) {
+        std::fill(dst, dst + stride, 0.0f);  // predicted below
+      }
+    }
+    PredictFloat32Features(rounded.get(), n, num_cols, raw_score, num_threads, out + begin);
+    for (int64_t r = 0; r < n; ++r) {
+      if (row_ok[static_cast<size_t>(r)] == 0) {
+        PredictFloat64Scalar(rows + r * stride, 1, num_cols, raw_score, 1, out + begin + r);
+      }
+    }
+  }
+}
+
+void QuickScorerModel::PredictFloat64Scalar(const double* data,
+                                            int64_t num_rows,
+                                            int num_cols,
+                                            bool raw_score,
+                                            int num_threads,
+                                            double* out) const {
   int max_words = 1;
   for (const auto& b : blocks_) {
     if (b.total_words > max_words) max_words = b.total_words;

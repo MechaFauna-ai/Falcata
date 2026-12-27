@@ -172,17 +172,22 @@ struct FalcataPlan {
   bool root_hist_short_blocks = true;  // key: root_hist_short_blocks
   // dense row-data build from column bins (skips host multi-val bin)
   bool fast_rowdata = true;         // key: fast_rowdata
-  // quantized training of sparse-ish data (average sparse rate of the features at least the host's 0.25) on the dense
-  // row-wise bin: the batched level kernels need it, the sparse bin falls back to per-leaf kernels. Taken while the
-  // dense bin needs at most a quarter of the total memory of the Dataset's device (its gpu_device_id_, not the Booster's;
-  // Dataset::RowWiseSparseThreshold); multi-GPU decides once for all ranks (largest rank's rows, smallest card:
-  // NCCLGBDT::Init -> Dataset::SetDenseRowDataFits); non-quantized training keeps the sparse bin (its deterministic
-  // float construct)
+  // dense row-wise bin for sparse-ish CUDA datasets (average sparse_rate >= host's 0.25): batched level, device-tree,
+  // and oblivious kernels read the dense bin and skip the host MultiValSparseBin build (transposing directly on device
+  // from CUDAColumnData). Taken while the dense bin needs at most a quarter of the total memory of the Dataset's device
+  // (its gpu_device_id_, not the Booster's; Dataset::RowWiseSparseThreshold): at any sparsity for quantized training,
+  // and up to 0.65 average sparse_rate (share of rows in each feature's most frequent bin) for non-quantized training
+  // (genuinely sparse >= 0.65 non-quantized matrices keep the sparse bin). Multi-GPU decides once for all ranks
+  // (largest rank's rows, smallest card: NCCLGBDT::Init -> Dataset::SetDenseRowDataFits).
   bool dense_rowdata = true;        // key: dense_rowdata
   // 4-bit packed row data for <=16-bin features
   bool rowdata_4bit = true;         // key: rowdata_4bit
   // GPU dense-matrix binning during dataset construction
   bool gpu_construct = true;        // key: gpu_construct
+  // integrated GPUs that read ordinary host memory in place (CUDADeviceSharesHostMemory: Jetson AGX Thor): page-locked
+  // host blocks are registered malloc memory instead of cudaHostAlloc's. No effect on any other device. Off: the
+  // discrete-GPU handling. Only where bytes live changes: bit-identical.
+  bool unified_memory = true;       // key: unified_memory
   // GPU binning: the page-locked staging blocks stay in a process-wide pool for
   // the next construct (off: page-locked and freed by every construct). Holds
   // the ring (~1.5 GB on the Numerai split) after the first construct.
@@ -190,11 +195,11 @@ struct FalcataPlan {
   // GPU binning: the chunk upload runs on its own stream, overlapping the bin kernel
   bool construct_h2d_overlap = true;  // key: construct_h2d_overlap
   // page-locking of the Dataset's host bin storage on CUDA (key pin_bins):
-  //  - auto: only where CUDAColumnData copies it per column, i.e. when
-  //    num_groups x num_data <= kCUDAPerColumnMaxBytes. Above that bound only
-  //    the column-major store upload of the first train() reads the bins
-  //    (slower from pageable memory), while page-locking thousands of group
-  //    buffers costs seconds of construct time;
+  //  - auto: page-locks only when num_groups < 4 and
+  //    num_groups x num_data <= kCUDAPerColumnMaxBytes. For num_groups >= 4,
+  //    CUDAColumnData::TryInitDenseColumnBatches batches dense columns (<= 64 MiB
+  //    each, pinned staging ring from 32 MiB up), avoiding dozens-to-thousands
+  //    of per-group cudaHostAlloc calls during Dataset::Construct;
   //  - always: at every size (the behaviour before the key);
   //  - never: pageable at every size (per-column copies from pageable memory;
   //    reaches the pageable path at test scale).
@@ -408,7 +413,7 @@ struct FalcataPlan {
   // Bit-identical to warp_find_mixed_cat:off.
   bool warp_find_mixed_cat = true;   // key: warp_find_mixed_cat
   // non-quantized fp64 split finder (level and per-leaf): run one thread per numerical (task, leaf) when the
-  // launch saturates the device SMs (total_blocks >= sm_count), with warp-padded direction-grouped task order
+  // launch saturates the device SMs (total_blocks >= sm_count, twice that on an integrated GPU), with warp-padded direction-grouped task order
   // and certified fp32 SplitGainBoundsF32 pruning (indirect device graphs, mixed numerical + categorical where
   // only categorical tasks run in the block kernel, max_delta_step, and L1/path_smooth on the per-leaf path).
   // Same scan order, tie-break and outputs: bit-identical.
@@ -813,7 +818,9 @@ struct FalcataPlan {
   // per 1024-row chunk sums 32 rows per lane, instead of one 1024-thread block
   // per chunk with one row per thread and two block reductions. Each chunk's
   // integer sums, and so every per-chunk partial the final reduction reads,
-  // are the same. Bit-identical.
+  // are the same. Bit-identical. Non-quantized fp64 root sums, on integrated GPUs only: a lane sums 32
+  // consecutive rows in the order the block's shuffle reduction adds them,
+  // with a fifth of its fp64 additions. Bit-identical.
   bool root_sums_warp = true;       // key: root_sums_warp
   // quantized gradient discretizer's per-chunk min/max: one warp per chunk of
   // 1024 rows runs the block reduction's shuffle trees itself (the 32 per-warp
@@ -964,9 +971,10 @@ struct FalcataPlan {
   // or intermediate device syncs), using a grid-stride shared-memory histogram kernel. Same integer counts and scale:
   // bit-identical.
   bool robust_scale_async = true;   // key: robust_scale_async
-  // unbagged scalar single-GPU quantized trees: fuse the root-leaf per-chunk int64 gradient/hessian sums (and plane
-  // scale snapshot) into DiscretizeGradientsKernel (same 1024-row chunks and exact int64 * score_t expressions),
-  // skipping CUDAInitValuesChunkWarpKernel and PDL-chaining straight into CUDAInitValuesKernel4. Bit-identical.
+  // unbagged scalar quantized trees (single-GPU and data-parallel NCCL): fuse the root-leaf per-chunk int64
+  // gradient/hessian sums (and plane scale snapshot) into DiscretizeGradientsKernel (same 1024-row chunks and exact
+  // int64 * score_t expressions), skipping CUDAInitValuesChunkWarpKernel (single-GPU PDL-chains straight into
+  // CUDAInitValuesKernel4; NCCL feeds ReduceGradKernel -> grouped AllReduce -> CUDAInitSetValuesKernel). Bit-identical.
   bool discretize_root_sums = true;  // key: discretize_root_sums
   // quantized CUDA objectives (L2, L1, Huber, Quantile, BinaryLogloss, MulticlassSoftmax, MulticlassOVA): compute the
   // 1024-row block min/max partials inside GetGradientsKernel (same warp/cross-warp reduction tree as
@@ -1157,8 +1165,8 @@ struct FalcataPlan {
 
   // --- baked tuning constants (no keys) ------------------------------------
   int batch_construct_min_rows_per_thread = 64;
-  // under quantized training the tree learner's Init scales the floor by the device's SM count / 170 (the RTX 5090
-  // it was tuned on), clamped to [10, 5120]; the runtime tuner that probed it per tree was removed 2026-10-15
+  // the tree learner's Init scales the floor by the device's SM count / 170 (the RTX 5090 it was tuned on),
+  // clamped to [10, 5120]; the runtime tuner that probed it per tree was removed 2026-10-15
   int batch_construct_saturation_floor = 160;
   // quant small-leaf direct-kernel row threshold (0 = off). Behavior-
   // preserving at any value (order-invariant integer atomics).
@@ -1360,6 +1368,12 @@ struct FalcataDebugOptions {
 };
 
 FALCATA_EXPORT const FalcataDebugOptions& FalcataDebug();
+
+/*!
+ * \brief For the engine's tests: read FALCATA_DEBUG and FALCATA_VERIFY again, which are otherwise read once per
+ * process. Only between two uses of the library: nothing may be training or predicting in any thread.
+ */
+FALCATA_EXPORT void FalcataReloadSwitchesForTesting();
 
 }  // namespace Falcata
 

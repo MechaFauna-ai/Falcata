@@ -1652,7 +1652,9 @@ void Tree::AppendToString(std::string* out, const std::string* preformatted_shri
   AppendIntToString(num_leaves_, out);
   out->append("\nnum_cat=");
   AppendIntToString(num_cat_, out);
-  out->append("\nsplit_feature=");
+  // Stock LightGBM ignores the oblique_* lines below and would predict wrongly without an error. It requires a
+  // split_feature line, so a tree with oblique nodes names it differently, and LightGBM refuses the model.
+  out->append(num_oblique_ > 0 ? "\noblique_split_feature=" : "\nsplit_feature=");
   AppendArrayToString(split_feature_, n_internal, out);
   out->append("\nsplit_gain=");
   AppendArrayToString(split_gain_, n_internal, out);
@@ -2673,7 +2675,10 @@ Tree::Tree(const char* str, size_t* used_len) {
     Log::Fatal("Tree model string format error, should contain right_child field");
   }
 
-  if (key_vals.count("split_feature")) {
+  // oblique_split_feature: the name in trees with oblique nodes; files written before 1.5 use split_feature there too
+  if (key_vals.count("oblique_split_feature")) {
+    split_feature_ = CommonC::StringToArrayFast<int>(key_vals["oblique_split_feature"], num_leaves_ - 1);
+  } else if (key_vals.count("split_feature")) {
     split_feature_ = CommonC::StringToArrayFast<int>(key_vals["split_feature"], num_leaves_ - 1);
   } else {
     Log::Fatal("Tree model string format error, should contain split_feature field");

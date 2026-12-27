@@ -201,14 +201,16 @@ def test_tabm_zoo_device_override_multiclass_neural_only_and_compress_parity():
     assert nt_names_cpu == ["tabm_neural", "tabm_regularized"]
     assert all(m.device_type == "cpu" for ms in de_cpu.neural_zoo_models_ for m in ms)
 
-    # Multi-neural compress('auto') parity & to_booster() rejection when mean selector weights all configs.
+    # Multi-neural compress('auto') parity & native CompositeBoosting export when mean selector weights all configs.
     de_cpu.select(method="mean")
     assert len(de_cpu._get_selected_neural_entries()) == 2
     p_mean = de_cpu.predict(X[:20])
     comp = de_cpu.compress("auto")
     np.testing.assert_allclose(comp.predict(X[:20]), p_mean, rtol=1e-6, atol=1e-6)
-    with pytest.raises(Exception, match="TabM neural"):
-        de_cpu.to_booster()
+    bst_zoo = de_cpu.to_booster()
+    assert bst_zoo.is_composite is True
+    assert bst_zoo.composite_kind == "hybrid_additive"
+    np.testing.assert_allclose(bst_zoo.predict(X[:20]), p_mean, rtol=1e-6, atol=1e-6)
 
     # Multiclass neural-only (specs=[]) must compile and predict cleanly without merge_boosters([]) crash.
     de_mc_only = DiverseEnsemble(

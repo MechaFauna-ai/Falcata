@@ -773,7 +773,11 @@ std::string GBDT::SaveModelToString(int start_iteration, int num_iteration, int 
   }
   OMP_THROW_EX();
 
-  header.append("tree_sizes=");
+  // Stock LightGBM must refuse trees with oblique nodes (see Tree::AppendToString). With a tree_sizes line it parses
+  // trees in parallel, where that error ends the process; without one it raises, so these models rename the line.
+  const bool any_oblique = std::any_of(models_.begin() + start_model, models_.begin() + start_model + num_trees,
+                                       [](const std::unique_ptr<Tree>& t) { return t->num_oblique() > 0; });
+  header.append(any_oblique ? "oblique_tree_sizes=" : "tree_sizes=");
   CommonC::AppendArrayToString(tree_sizes, tree_sizes.size(), &header);
   header.append("\n\n");
 
@@ -1130,7 +1134,8 @@ bool GBDT::LoadModelFromString(const char* buffer, size_t len) {
     }
   }
 
-  if (!key_vals.count("tree_sizes")) {
+  const std::string tree_sizes_key = key_vals.count("oblique_tree_sizes") ? "oblique_tree_sizes" : "tree_sizes";
+  if (!key_vals.count(tree_sizes_key)) {
     while (p < end) {
       auto line_len = Common::GetLine(p);
       if (line_len > 0) {
@@ -1148,7 +1153,7 @@ bool GBDT::LoadModelFromString(const char* buffer, size_t len) {
       p = Common::SkipNewLine(p);
     }
   } else {
-    std::vector<size_t> tree_sizes = CommonC::StringToArray<size_t>(key_vals["tree_sizes"].c_str(), ' ');
+    std::vector<size_t> tree_sizes = CommonC::StringToArray<size_t>(key_vals[tree_sizes_key].c_str(), ' ');
     std::vector<size_t> tree_boundaries(tree_sizes.size() + 1, 0);
     int num_trees = static_cast<int>(tree_sizes.size());
     const size_t remaining = static_cast<size_t>(end - p);
