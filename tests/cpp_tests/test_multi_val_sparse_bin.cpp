@@ -421,11 +421,18 @@ TEST(MultiValBinWrapperHist, OddUnalignedDenseAndSparseMatchScalar) {
         auto* bin = sparse ? MultiValBin::CreateMultiValSparseBin(n, bins, width)
                            : MultiValBin::CreateMultiValDenseBin(n, bins, width, offsets);
         std::vector<score_t> grad(n + 1), hess(n + 1);
-        std::vector<hist_t> expected(2 * bins, 0);
+        std::vector<hist_t> expected(2 * bins, 0), subset(2 * bins, 0);
+        std::vector<data_size_t> indices;
+        std::vector<score_t> ordered_grad(1), ordered_hess(1);
         for (int i = 0; i < n; ++i) {
           // Dyadic values make the scalar reference independent of the parallel reduction order.
           grad[i + 1] = static_cast<score_t>((i % 17 - 8) * 0.125);
           hess[i + 1] = static_cast<score_t>((i % 13 + 1) * 0.25);
+          if (i % 2 == 1) {
+            indices.push_back(i);
+            ordered_grad.push_back(grad[i + 1]);
+            ordered_hess.push_back(hess[i + 1]);
+          }
           std::vector<uint32_t> row;
           for (int j = 0; j < width; ++j) {
             if (sparse && (i + j) % 7 == 0) {
@@ -434,6 +441,10 @@ TEST(MultiValBinWrapperHist, OddUnalignedDenseAndSparseMatchScalar) {
             const uint32_t value = 1 + (i * 31 + j * 13) % 7;
             const uint32_t global = offsets[j] + value;
             row.push_back(sparse ? global : value);
+            if (i % 2 == 1) {
+              subset[2 * global] += grad[i + 1];
+              subset[2 * global + 1] += hess[i + 1];
+            }
             expected[2 * global] += grad[i + 1];
             expected[2 * global + 1] += hess[i + 1];
           }
@@ -448,6 +459,13 @@ TEST(MultiValBinWrapperHist, OddUnalignedDenseAndSparseMatchScalar) {
         wrapper.ConstructHistograms<false, false, false, 0>(
             nullptr, n, grad.data() + 1, hess.data() + 1, &buffer, actual.data());
         EXPECT_EQ(actual, expected) << threads << " threads, width=" << width << ", sparse=" << sparse;
+        const auto count = static_cast<data_size_t>(indices.size());
+        wrapper.ConstructHistograms<true, false, false, 0>(
+            indices.data(), count, grad.data() + 1, hess.data() + 1, &buffer, actual.data());
+        EXPECT_EQ(actual, subset);
+        wrapper.ConstructHistograms<true, true, false, 0>(
+            indices.data(), count, ordered_grad.data() + 1, ordered_hess.data() + 1, &buffer, actual.data());
+        EXPECT_EQ(actual, subset);
       }
     }
   }
