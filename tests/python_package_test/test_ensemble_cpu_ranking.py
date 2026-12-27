@@ -51,7 +51,9 @@ def _params(objective="lambdarank", **extra):
 
 
 def _dataset(X, y, group, w=None):
-    return flc.Dataset(X, label=y, group=group, weight=w, params={"min_data_in_leaf": 5, "verbose": -1})
+    return flc.Dataset(
+        X, label=y, group=group, weight=w, params={"device_type": "cpu", "min_data_in_leaf": 5, "verbose": -1}
+    )
 
 
 def _train_on_queries(params, X, y, group, qid, w, keep_queries, rounds, row_mult=None):
