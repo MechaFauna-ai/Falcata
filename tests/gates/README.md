@@ -64,6 +64,14 @@ Waits for a free GPU, fast-forwards to `origin/master` (skips entirely if the
 tree is dirty), runs every tier below, and writes
 `~/.cache/falcata-gates/nightly-<date>.log` plus a one-line `last-status`.
 
+`FALCATA_NIGHTLY_PART` splits the run, so that only the timing needs a quiet
+machine. `checks` builds and runs every gate that compares results, in any job
+that has the whole card. `timed` runs the gates that compare speeds (the sparse
+column view, the bench tier and the speed gate) in a strict job, on the build
+`checks` left in the checkout: it neither fetches nor builds. Unset runs both in
+one strict job. Each part also writes `last-status-<part>`. `last-status` says
+`PASSED <commit>` only once both parts of that commit passed.
+
 Each step has its own time limit (`step` in the script); a step that exceeds it
 is recorded as failed and the next one runs. In the Python suite, a test that
 passes its `--timeout` under `--forked` has its Python and native stacks printed

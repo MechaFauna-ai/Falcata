@@ -780,6 +780,8 @@ name = pathlib.Path(sys.argv[0]).name
 args = sys.argv[1:]
 with open(os.environ["NIGHTLY_TEST_CALLS"], "a") as output:
     output.write(json.dumps([name, *args]) + "\\n")
+if name == "git" and "status" in args and os.environ.get("NIGHTLY_TEST_DIRTY"):
+    print(" M src/a.cpp")
 if name == "git" and "rev-parse" in args:
     print("01234567")
 if name == "python" and args and args[0] == "tests/gates/lattice.py":
@@ -809,7 +811,7 @@ printf '%s\n' '["ci_build"]' >> "$NIGHTLY_TEST_CALLS"
         "NIGHTLY_TEST_CALLS": str(calls_file),
     }
 
-    def run(fuzz_status, lattice_status=0):
+    def run(fuzz_status, lattice_status=0, **updates):
         proc = subprocess.run(
             ["/bin/bash", str(nightly)],
             cwd=repo,
@@ -817,6 +819,7 @@ printf '%s\n' '["ci_build"]' >> "$NIGHTLY_TEST_CALLS"
                 **env,
                 "NIGHTLY_TEST_FUZZ_STATUS": str(fuzz_status),
                 "NIGHTLY_TEST_LATTICE_STATUS": str(lattice_status),
+                **updates,
             },
             capture_output=True,
             text=True,
@@ -902,6 +905,69 @@ def test_nightly_shell_goes_on_after_a_step_exceeds_its_time_limit(nightly_shell
     assert "FAIL: fuzz (45 min, corpus first): exceeded its 3600s time limit" in log
     assert "tests/gates/valid_metric.py" in [c[1] for c in calls if c[0] == "python"]
     assert status.startswith("FAILED ")
+
+
+SPEED_GATES = ["tests/gates/sparse_column_view.py", "tests/gates/bench_tier.py", "tests/gates/perf_gate.py"]
+
+
+def nightly_workloads(calls):
+    return [
+        call[1] if call[0] == "python" else call[0] for call in calls if call[0] in ("python", "ci_build", "cpp_suite")
+    ]
+
+
+@pytest.mark.parametrize("part", ["", "checks", "timed"])
+def test_nightly_parts_split_the_gates_between_results_and_speeds(nightly_shell, part):
+    proc, calls, log, status = nightly_shell(0, FALCATA_NIGHTLY_PART=part)
+    assert proc.returncode == 0, log + proc.stderr
+    # one part alone is not a passed night
+    assert status.startswith("PASSED ") is (not part)
+    assert f"part={part or 'all'}" in log
+    workloads = nightly_workloads(calls)
+    results = {"ci_build", "cpp_suite", "tests/gates/lattice.py", "tests/gates/canonical.py"}
+    if part == "checks":
+        assert results <= set(workloads)
+        assert not set(SPEED_GATES) & set(workloads)
+    elif part == "timed":
+        # the build of the checks run is timed as it is
+        assert workloads == SPEED_GATES
+        assert not any(call[0] == "git" and ("fetch" in call or "merge" in call) for call in calls)
+    else:
+        # a caller that does not know the parts gets every gate
+        assert results | set(SPEED_GATES) <= set(workloads)
+
+
+@pytest.mark.parametrize(("part", "passes"), [("checks", True), ("timed", False), ("", False)])
+def test_nightly_needs_a_contention_log_only_where_it_times(nightly_shell, part, passes):
+    proc, calls, log, _ = nightly_shell(0, FALCATA_NIGHTLY_PART=part, GPUQ_CONTENTION_LOG="")
+    assert (proc.returncode == 0) is passes, log + proc.stderr
+    assert bool(nightly_workloads(calls)) is passes
+
+
+@pytest.mark.parametrize("lattice_status", [0, 1])
+def test_nightly_green_timing_keeps_the_result_of_the_checks(nightly_shell, tmp_path, lattice_status):
+    nightly_shell(0, lattice_status, FALCATA_NIGHTLY_PART="checks")
+    proc, _, log, status = nightly_shell(0, FALCATA_NIGHTLY_PART="timed")
+    assert proc.returncode == 0, log + proc.stderr
+    logs = tmp_path / "home" / ".cache" / "falcata-gates"
+    assert (logs / "last-status-timed").read_text().startswith("PASSED ")
+    assert status == (logs / "last-status-checks").read_text() if lattice_status else status.startswith("PASSED ")
+    assert ("lattice" in status) is bool(lattice_status)
+
+
+@pytest.mark.parametrize(("part", "returncode"), [("checks", 0), ("timed", 1)])
+def test_nightly_a_dirty_tree_is_an_error_only_where_it_would_pass_as_timed(nightly_shell, part, returncode):
+    proc, calls, log, status = nightly_shell(0, FALCATA_NIGHTLY_PART=part, NIGHTLY_TEST_DIRTY="1")
+    assert proc.returncode == returncode, log + proc.stderr
+    assert status.startswith(("SKIPPED", "ABORTED", "FAILED"))
+    assert not nightly_workloads(calls)
+
+
+def test_nightly_refuses_an_unknown_part(nightly_shell):
+    proc, calls, log, _ = nightly_shell(0, FALCATA_NIGHTLY_PART="speed")
+    assert proc.returncode == 1
+    assert "FALCATA_NIGHTLY_PART" in log
+    assert not nightly_workloads(calls)
 
 
 def test_nightly_step_limits_leave_room_for_the_gates_own_cuda_deadlines():
