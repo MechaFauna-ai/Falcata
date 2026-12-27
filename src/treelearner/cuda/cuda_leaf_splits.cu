@@ -51,8 +51,8 @@ __device__ __forceinline__ double WarpOrderSum(const VALUES& values, const int i
 }
 
 // CUDAInitValuesKernel1 with one warp per chunk of NUM_THREADS_PER_BLOCK_LEAF_SPLITS rows (cuda_plan key
-// root_sums_warp): lane w sums the 32 rows warp w of the block version held. A shuffle reduction executes five
-// fp64 additions in every lane to use 31 of the 160 results; summing in a lane executes only the 31. The order of
+// root_sums_warp, integrated GPUs only): lane w sums the 32 rows warp w of the block version held. A shuffle
+// reduction executes five fp64 additions in every lane to use 31 of the 160 results; summing in a lane executes only the 31. The order of
 // the additions is the block version's, so both partials are bit-identical to its partials.
 template <bool USE_INDICES>
 __global__ void CUDAInitValuesChunkWarpFP64Kernel(const score_t* cuda_gradients, const score_t* cuda_hessians,
@@ -444,7 +444,8 @@ void CUDALeafSplits::LaunchInitValuesKernel(
   const data_size_t* cuda_data_indices_in_leaf,
   const data_size_t num_used_indices,
   hist_t* cuda_hist_in_leaf) {
-  if (FalcataPlan::Get().root_sums_warp) {
+  // integrated GPUs (Jetson) only: a discrete GPU keeps the block kernel
+  if (FalcataPlan::Get().root_sums_warp && GetCUDAHardware().integrated) {
     // one warp per chunk, eight chunks per 256-thread block
     constexpr int kChunkWarpThreads = 256;
     const int chunk_grid = (num_blocks_init_from_gradients_ * WARPSIZE + kChunkWarpThreads - 1) / kChunkWarpThreads;
