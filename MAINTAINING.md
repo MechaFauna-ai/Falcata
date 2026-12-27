@@ -62,9 +62,10 @@ On a clean checkout of the release commit, on `master`:
 ./tools/release-preflight.sh
 ```
 
-It requires successful `Python-package` and `R-package` runs, so its hosted CI check fails while
-those workflows are off. It also reads the result of the nightly gate suite from
-`~/.cache/falcata-gates/last-status`, which exists only on a machine that runs that suite.
+It requires a successful run of each workflow it lists as required. One that is switched off on
+GitHub is named as "switched off, not checked" and does not fail the check.
+It also requires `~/.cache/falcata-gates/last-status` to read `PASSED <commit>` for the release
+commit. The nightly gate suite writes that file, on the machine that runs it.
 
 ### Step 5: Build the Release Files
 
