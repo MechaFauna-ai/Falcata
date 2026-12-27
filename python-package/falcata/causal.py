@@ -11,7 +11,7 @@ from typing import Any, Dict, Optional, Tuple, Union
 
 import numpy as np
 
-from .basic import FalcataError, _cuda_predictor_usable, _safe_call
+from .basic import FalcataError, _safe_call
 from .libpath import _LIB
 
 __all__ = [
@@ -240,21 +240,23 @@ def _check_uint64(val: Any, name: str) -> int:
 
 def _resolve_device(device_type: str, gpu_device_id: int) -> Tuple[int, int]:
     if not isinstance(device_type, str):
-        raise ValueError(f"device_type must be 'auto', 'cpu', or 'cuda', got {device_type!r}")
+        raise ValueError(f"device_type must be 'auto', 'cpu', 'cuda', or 'metal', got {device_type!r}")
     dev = device_type.strip().lower()
     if dev == "gpu":
         dev = "cuda"
-    if dev not in ("auto", "cpu", "cuda"):
-        raise ValueError(f"device_type must be 'auto', 'cpu', or 'cuda', got {device_type!r}")
+    if dev not in ("auto", "cpu", "cuda", "metal"):
+        raise ValueError(f"device_type must be 'auto', 'cpu', 'cuda', or 'metal', got {device_type!r}")
     gid = _check_int32(gpu_device_id, "gpu_device_id")
     if gid < 0:
         raise ValueError(f"gpu_device_id must be >= 0, got {gid}")
-    # Preserve gpu_device_id even when executing on CPU so later CUDA prediction honors it.
+    # Preserve gpu_device_id even when executing on CPU so later GPU prediction honors it.
     if dev == "cpu":
         return 0, gid
     if dev == "cuda":
         return 1, gid
-    return (1, gid) if _cuda_predictor_usable() else (0, gid)
+    if dev == "metal":
+        return 2, gid
+    return 3, gid
 
 
 def _as_float32_2d(X: Any) -> np.ndarray:

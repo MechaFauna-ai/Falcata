@@ -20,9 +20,19 @@ second-class citizen: a thin convenience layer over that ABI.
   binding would have to re-implement. A useful test: could an R or C user get
   the same result without copying code out of the Python package? If not, the
   logic is in the wrong layer.
-- **CPU and CUDA parity.** When a feature has both a CPU and a CUDA path, change
-  both in the same pull request and keep their results consistent (exact where
-  the existing tests demand it).
+- **CUDA first, with CPU parity.** Falcata is a GPU library first. Build every
+  feature (objectives, metrics, sampling, training, prediction) as a
+  GPU-optimized CUDA path, with a CPU fallback. Do not add a feature for the CPU
+  only. Ship both paths in the same pull request and keep their results
+  consistent (exact where the existing tests demand it).
+- **Avoid copies between GPU and CPU memory at all costs.** Keep data on the
+  device from the first upload to the final result. In particular, do not copy
+  row-sized data (scores, gradients, row indices) per tree, per level or per
+  evaluation: compute on the device and read back only the final scalars.
+- **No silent CPU fallback.** If something still has to run on the CPU while
+  `device_type=cuda`, log a warning and file an issue for the CUDA version.
+  Existing cases, such as the CPU-only metrics (#1078) and GOSS (#1079), are
+  debt, not precedent.
 - **Existing Python-side logic is debt, not precedent.** Some features
   (for example the `DiverseEnsemble` orchestration in
   `python-package/falcata/diverse_ensemble.py`) still do real work in Python.

@@ -13,6 +13,7 @@
 #include <vector>
 
 #include <Falcata/cuda/cuda_bagging.hpp>
+#include <Falcata/cuda/cuda_row_mult.hpp>
 
 namespace {
 
@@ -23,11 +24,12 @@ struct ScopedFalcataPlan {
 };
 
 // Exact host-side mirror of Philox4x32-10 in src/boosting/cuda/cuda_bagging.cu.
-bool HostBagKeep(const Falcata::data_size_t row, const float bagging_fraction, const int iter, const uint32_t seed) {
+bool HostBagKeep(const Falcata::data_size_t row, const float bagging_fraction, const int iter, const uint32_t seed,
+                 const uint32_t domain = 0u) {
   uint32_t cx = static_cast<uint32_t>(row);
   uint32_t cy = static_cast<uint32_t>(iter);
   uint32_t cz = 0u;
-  uint32_t cw = 0u;
+  uint32_t cw = domain;
   uint32_t kx = seed;
   uint32_t ky = 0x9E3779B9u;
   for (int r = 0; r < 10; ++r) {
@@ -145,7 +147,7 @@ TEST(CUDABagging, BallotFusedMatchesHostAndUnfusedAcrossEdgeSizes) {
     ASSERT_EQ(out_fused.ToHost(), ref_indices) << "step=" << step << " n=" << n;
   }
 
-  (void)cudaFreeHost(pinned_cnt);
+  EXPECT_EQ(Falcata::FreePinnedHost(pinned_cnt), cudaSuccess);
 }
 
 TEST(CUDABagging, MultiPassBlockBaseCarryMatchesUnfused) {
@@ -178,5 +180,211 @@ TEST(CUDABagging, MultiPassBlockBaseCarryMatchesUnfused) {
     ASSERT_EQ(out_fused.ToHost(), ref_indices) << "frac=" << frac;
   }
 
-  (void)cudaFreeHost(pinned_cnt);
+  EXPECT_EQ(Falcata::FreePinnedHost(pinned_cnt), cudaSuccess);
+}
+
+TEST(CUDABagging, BalancedAndQueryBaggingMatchHostReferenceBitForBit) {
+  ScopedFalcataPlan plan_guard;
+  Falcata::CUDAVector<Falcata::data_size_t> scratch;
+  Falcata::CUDAVector<Falcata::data_size_t> block_buffer;
+  Falcata::CUDAVector<Falcata::data_size_t> out_fused;
+  Falcata::CUDAVector<Falcata::data_size_t> out_unfused;
+
+  Falcata::data_size_t* pinned_cnt = nullptr;
+  Falcata::AllocatePinnedMappedHost(reinterpret_cast<void**>(&pinned_cnt), sizeof(Falcata::data_size_t), __FILE__,
+                                    __LINE__);
+  Falcata::data_size_t* mapped_cnt =
+      static_cast<Falcata::data_size_t*>(Falcata::MappedHostDevicePointer(pinned_cnt));
+
+  // 0. Edge cases: num_data == 0 and nonzero row_offset
+  {
+    ASSERT_EQ(Falcata::CUDABalancedBaggingSample(0, nullptr, 0.5, 0.5, 0, 1, &scratch, &block_buffer, nullptr), 0);
+    ASSERT_EQ(Falcata::CUDABaggingByQuerySample(0, 0, nullptr, 0.5, 0, 1, &scratch, &block_buffer, nullptr), 0);
+    const Falcata::data_size_t n_off = 1300;
+    const Falcata::data_size_t row_off = 4097;
+    std::vector<Falcata::label_t> h_labels(static_cast<size_t>(n_off));
+    for (Falcata::data_size_t i = 0; i < n_off; ++i) {
+      h_labels[static_cast<size_t>(i)] = (i % 3 == 0) ? 1.0f : 0.0f;
+    }
+    Falcata::CUDAVector<Falcata::label_t> d_labels;
+    d_labels.InitFromHostVector(h_labels);
+    out_fused.ResizeDiscard(static_cast<size_t>(n_off));
+    out_unfused.ResizeDiscard(static_cast<size_t>(n_off));
+    std::vector<Falcata::data_size_t> ref_indices(static_cast<size_t>(n_off));
+    Falcata::data_size_t left = 0, right = n_off;
+    for (Falcata::data_size_t i = 0; i < n_off; ++i) {
+      const float frac = (h_labels[static_cast<size_t>(i)] > 0.0f) ? 0.85f : 0.35f;
+      if (HostBagKeep(i + row_off, frac, 2, 55u)) {
+        ref_indices[left++] = i;
+      } else {
+        ref_indices[--right] = i;
+      }
+    }
+    Falcata::FalcataPlan::Mutable().bagging_fused_scan = false;
+    ASSERT_EQ(Falcata::CUDABalancedBaggingSample(n_off, d_labels.RawDataReadOnly(), 0.85, 0.35, 2, 55, &scratch,
+                                                 &block_buffer, out_unfused.RawData(), nullptr, nullptr, row_off),
+              left);
+    ASSERT_EQ(out_unfused.ToHost(), ref_indices);
+    Falcata::FalcataPlan::Mutable().bagging_fused_scan = true;
+    ASSERT_EQ(Falcata::CUDABalancedBaggingSample(n_off, d_labels.RawDataReadOnly(), 0.85, 0.35, 2, 55, &scratch,
+                                                 &block_buffer, out_fused.RawData(), pinned_cnt, mapped_cnt, row_off),
+              left);
+    ASSERT_EQ(out_fused.ToHost(), ref_indices);
+  }
+
+  // 1. Balanced bagging across edge sizes and (pos_frac, neg_frac) combinations
+  const std::vector<Falcata::data_size_t> sizes = {1, 33, 513, 1024, 1025, 25000};
+  const std::vector<std::pair<double, double>> frac_pairs = {
+      {1.0, 0.25}, {0.3, 1.0}, {0.8, 0.2}, {0.0, 1.0}, {1.0, 0.0}, {0.0, 0.0}, {1.0, 1.0}};
+  for (const Falcata::data_size_t n : sizes) {
+    std::vector<Falcata::label_t> h_labels(static_cast<size_t>(n));
+    for (Falcata::data_size_t i = 0; i < n; ++i) {
+      h_labels[static_cast<size_t>(i)] = ((i * 7 + 3) % 5 == 0) ? 1.0f : 0.0f;
+    }
+    Falcata::CUDAVector<Falcata::label_t> d_labels;
+    d_labels.InitFromHostVector(h_labels);
+    out_fused.ResizeDiscard(static_cast<size_t>(n));
+    out_unfused.ResizeDiscard(static_cast<size_t>(n));
+    for (size_t fp = 0; fp < frac_pairs.size(); ++fp) {
+      const double pf = frac_pairs[fp].first;
+      const double nf = frac_pairs[fp].second;
+      const int iter = static_cast<int>(fp + 1);
+      const int seed = 101 + static_cast<int>(fp);
+      std::vector<Falcata::data_size_t> ref_indices(static_cast<size_t>(n));
+      Falcata::data_size_t left = 0;
+      Falcata::data_size_t right = n;
+      for (Falcata::data_size_t i = 0; i < n; ++i) {
+        const float frac = (h_labels[static_cast<size_t>(i)] > 0.0f) ? static_cast<float>(pf) : static_cast<float>(nf);
+        if (HostBagKeep(i, frac, iter, static_cast<uint32_t>(seed))) {
+          ref_indices[left++] = i;
+        } else {
+          ref_indices[--right] = i;
+        }
+      }
+      Falcata::FalcataPlan::Mutable().bagging_fused_scan = false;
+      const Falcata::data_size_t unfused_cnt = Falcata::CUDABalancedBaggingSample(
+          n, d_labels.RawDataReadOnly(), pf, nf, iter, seed, &scratch, &block_buffer, out_unfused.RawData());
+      ASSERT_EQ(unfused_cnt, left) << "n=" << n << " fp=" << fp;
+      ASSERT_EQ(out_unfused.ToHost(), ref_indices) << "n=" << n << " fp=" << fp;
+
+      Falcata::FalcataPlan::Mutable().bagging_fused_scan = true;
+      Falcata::FalcataPlan::Mutable().readback_kernel = true;
+      *pinned_cnt = -1;
+      const Falcata::data_size_t fused_cnt = Falcata::CUDABalancedBaggingSample(
+          n, d_labels.RawDataReadOnly(), pf, nf, iter, seed, &scratch, &block_buffer, out_fused.RawData(),
+          pinned_cnt, mapped_cnt);
+      ASSERT_EQ(fused_cnt, left) << "n=" << n << " fp=" << fp;
+      ASSERT_EQ(out_fused.ToHost(), ref_indices) << "n=" << n << " fp=" << fp;
+    }
+  }
+
+  // 2. Query bagging: single huge query (> 1024 rows), single-row queries, mixed sizes with empty queries
+  const std::vector<std::vector<Falcata::data_size_t>> query_layouts = {
+      {2500},
+      {1, 1, 1, 1, 1, 1, 1, 1, 1, 1},
+      {0, 5, 0, 1200, 0, 0, 33, 2100, 1, 0, 77, 513, 0},
+  };
+  for (size_t li = 0; li < query_layouts.size(); ++li) {
+    const auto& qsizes = query_layouts[li];
+    const Falcata::data_size_t num_q = static_cast<Falcata::data_size_t>(qsizes.size());
+    std::vector<Falcata::data_size_t> h_qb(static_cast<size_t>(num_q) + 1, 0);
+    for (Falcata::data_size_t q = 0; q < num_q; ++q) {
+      h_qb[static_cast<size_t>(q) + 1] = h_qb[static_cast<size_t>(q)] + qsizes[static_cast<size_t>(q)];
+    }
+    const Falcata::data_size_t n = h_qb.back();
+    Falcata::CUDAVector<Falcata::data_size_t> d_qb;
+    d_qb.InitFromHostVector(h_qb);
+    out_fused.ResizeDiscard(static_cast<size_t>(n));
+    out_unfused.ResizeDiscard(static_cast<size_t>(n));
+
+    for (const double frac : {0.0, 0.35, 0.7, 1.0}) {
+      const int iter = 3 + static_cast<int>(li);
+      const int seed = 77;
+      std::vector<Falcata::data_size_t> ref_indices(static_cast<size_t>(n));
+      Falcata::data_size_t left = 0;
+      Falcata::data_size_t right = n;
+      for (Falcata::data_size_t q = 0; q < num_q; ++q) {
+        const bool keep = HostBagKeep(q, static_cast<float>(frac), iter, static_cast<uint32_t>(seed));
+        for (Falcata::data_size_t i = h_qb[static_cast<size_t>(q)]; i < h_qb[static_cast<size_t>(q) + 1]; ++i) {
+          if (keep) {
+            ref_indices[left++] = i;
+          } else {
+            ref_indices[--right] = i;
+          }
+        }
+      }
+      Falcata::FalcataPlan::Mutable().bagging_fused_scan = false;
+      const Falcata::data_size_t unfused_cnt = Falcata::CUDABaggingByQuerySample(
+          n, num_q, d_qb.RawDataReadOnly(), frac, iter, seed, &scratch, &block_buffer, out_unfused.RawData());
+      ASSERT_EQ(unfused_cnt, left) << "layout=" << li << " frac=" << frac;
+      ASSERT_EQ(out_unfused.ToHost(), ref_indices) << "layout=" << li << " frac=" << frac;
+
+      Falcata::FalcataPlan::Mutable().bagging_fused_scan = true;
+      Falcata::FalcataPlan::Mutable().readback_kernel = true;
+      *pinned_cnt = -1;
+      const Falcata::data_size_t fused_cnt = Falcata::CUDABaggingByQuerySample(
+          n, num_q, d_qb.RawDataReadOnly(), frac, iter, seed, &scratch, &block_buffer, out_fused.RawData(),
+          pinned_cnt, mapped_cnt);
+      ASSERT_EQ(fused_cnt, left) << "layout=" << li << " frac=" << frac;
+      ASSERT_EQ(out_fused.ToHost(), ref_indices) << "layout=" << li << " frac=" << frac;
+    }
+  }
+
+  // 3. CUDACompactRowMultWithBalancedBagging bit-for-bit parity
+  {
+    const Falcata::data_size_t n = 4099;
+    std::vector<uint8_t> h_rm(static_cast<size_t>(n));
+    std::vector<Falcata::label_t> h_labels(static_cast<size_t>(n));
+    for (Falcata::data_size_t i = 0; i < n; ++i) {
+      h_rm[static_cast<size_t>(i)] = static_cast<uint8_t>(i % 4);
+      h_labels[static_cast<size_t>(i)] = (i % 5 == 0) ? 1.0f : 0.0f;
+    }
+    Falcata::CUDAVector<uint8_t> d_rm, d_eff(static_cast<size_t>(n));
+    Falcata::CUDAVector<Falcata::label_t> d_labels;
+    d_rm.InitFromHostVector(h_rm);
+    d_labels.InitFromHostVector(h_labels);
+    out_fused.ResizeDiscard(static_cast<size_t>(n));
+
+    Falcata::data_size_t* pinned_meta = nullptr;
+    Falcata::AllocatePinnedMappedHost(reinterpret_cast<void**>(&pinned_meta), 2 * sizeof(Falcata::data_size_t),
+                                      __FILE__, __LINE__);
+    Falcata::data_size_t* mapped_meta =
+        static_cast<Falcata::data_size_t*>(Falcata::MappedHostDevicePointer(pinned_meta));
+
+    const double pf = 0.9, nf = 0.3;
+    const int iter = 4, seed = 99;
+    std::vector<uint8_t> ref_eff(static_cast<size_t>(n), 0u);
+    std::vector<Falcata::data_size_t> ref_indices(static_cast<size_t>(n));
+    Falcata::data_size_t left = 0, right = n, ref_first = 0;
+    for (Falcata::data_size_t i = 0; i < n; ++i) {
+      const uint8_t bm = h_rm[static_cast<size_t>(i)];
+      const float frac = (h_labels[static_cast<size_t>(i)] > 0.0f) ? static_cast<float>(pf) : static_cast<float>(nf);
+      if (bm > 0u && HostBagKeep(i, frac, iter, static_cast<uint32_t>(seed), 0x42414C42u)) {
+        ref_eff[static_cast<size_t>(i)] = bm;
+        if (left == 0) ref_first = i;
+        ref_indices[left++] = i;
+      } else {
+        ref_indices[--right] = i;
+      }
+    }
+    Falcata::data_size_t got_first = -1;
+    const Falcata::data_size_t got_cnt = Falcata::CUDACompactRowMultWithBalancedBagging(
+        d_rm.RawDataReadOnly(), d_labels.RawDataReadOnly(), n, pf, nf, iter, seed, d_eff.RawData(),
+        &scratch, &block_buffer, out_fused.RawData(), pinned_meta, mapped_meta, &got_first);
+    ASSERT_EQ(got_cnt, left);
+    ASSERT_EQ(got_first, ref_first);
+    ASSERT_EQ(d_eff.ToHost(), ref_eff);
+    ASSERT_EQ(out_fused.ToHost(), ref_indices);
+
+    // Empty resulting bag (pos_frac = 0, neg_frac = 0)
+    Falcata::data_size_t empty_first = -1;
+    const Falcata::data_size_t empty_cnt = Falcata::CUDACompactRowMultWithBalancedBagging(
+        d_rm.RawDataReadOnly(), d_labels.RawDataReadOnly(), n, 0.0, 0.0, iter, seed, d_eff.RawData(),
+        &scratch, &block_buffer, out_fused.RawData(), pinned_meta, mapped_meta, &empty_first);
+    ASSERT_EQ(empty_cnt, 0);
+    ASSERT_EQ(d_eff.ToHost(), std::vector<uint8_t>(static_cast<size_t>(n), 0u));
+    EXPECT_EQ(Falcata::FreePinnedHost(pinned_meta), cudaSuccess);
+  }
+
+  EXPECT_EQ(Falcata::FreePinnedHost(pinned_cnt), cudaSuccess);
 }

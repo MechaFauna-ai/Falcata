@@ -9,6 +9,7 @@
 #include <Falcata/bin.h>
 #include <Falcata/utils/openmp_wrapper.h>
 #include <Falcata/utils/threading.h>
+#include <Falcata/utils/sse2_neon.h>
 
 #include <algorithm>
 #include <cstdint>
@@ -21,6 +22,8 @@
 #if defined(__SSE2__) || (defined(_M_X64) && !defined(_M_ARM64EC)) || \
     (defined(_M_IX86_FP) && _M_IX86_FP >= 2)
 #include <emmintrin.h>
+#define FALCATA_MVSB_USE_SSE2 1
+#elif FALCATA_SSE2_NEON
 #define FALCATA_MVSB_USE_SSE2 1
 #else
 #define FALCATA_MVSB_USE_SSE2 0

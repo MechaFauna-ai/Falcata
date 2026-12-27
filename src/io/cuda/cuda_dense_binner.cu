@@ -136,6 +136,24 @@ __device__ __forceinline__ uint32_t DeviceLutIndex(uint16_t v) {
   return static_cast<uint32_t>(v);
 }
 
+// where this chunk's bytes of a group start: its segment of the chunk's output block or, in direct mode, their final
+// place in the group's host bin storage
+__device__ __forceinline__ uint8_t* GroupOut(const CUDADenseBinnerTables& tables, int group, data_size_t pairs,
+                                             uint8_t* out) {
+  if (tables.group_direct != nullptr) {
+    const int64_t width = tables.group_width[group];
+    return tables.group_direct[group] + tables.direct_first_pair * (width == 0 ? 1 : 2 * width);
+  }
+  return out + tables.group_pair_off[group] * pairs;
+}
+
+// the slot an odd row count leaves over in the last pair: a zero in the chunk's output block, but past the end of the
+// bin storage in direct mode (parity 0: elem is the chunk's row)
+__device__ __forceinline__ bool IsDirectPadding(const CUDADenseBinnerTables& tables, data_size_t elem,
+                                                data_size_t rows) {
+  return tables.group_direct != nullptr && elem >= rows;
+}
+
 // one thread handles one row pair of one feature group: it walks the group's
 // columns in ascending column order with last-non-skip-wins semantics
 // (replicating the host push order) and writes the final packed value once.
@@ -199,7 +217,7 @@ __global__ void CUDADenseBinChunkKernel(const T* __restrict__ in,
     }
   }
   const uint8_t width = tables.group_width[group];
-  uint8_t* group_out = out + tables.group_pair_off[group] * pairs;
+  uint8_t* group_out = GroupOut(tables, group, pairs, out);
   if (width == 0) {
     group_out[pair] = static_cast<uint8_t>(vals[0] | (vals[1] << 4));
     return;
@@ -209,6 +227,9 @@ __global__ void CUDADenseBinChunkKernel(const T* __restrict__ in,
     // element index in chunk-aligned output space (row + parity == 2*pair + t);
     // out-of-range padding slots stay 0 (vals[t] == 0) so the D2H buffer has no uninitialized bytes
     const data_size_t elem = pair * 2 + t;
+    if (IsDirectPadding(tables, elem, rows)) {
+      continue;
+    }
     if (width == 1) {
       group_out[elem] = static_cast<uint8_t>(vals[t]);
     } else if (width == 2) {
@@ -326,7 +347,7 @@ CUDADenseBinTileKernel(const T* __restrict__ in, int64_t in_stride, int ncol,
       }
     }
     const uint8_t width = tables.group_width[group];
-    uint8_t* group_out = out + tables.group_pair_off[group] * pairs;
+    uint8_t* group_out = GroupOut(tables, group, pairs, out);
     if (width == 0) {
       group_out[pair] = static_cast<uint8_t>(vals[0] | (vals[1] << 4));
       continue;
@@ -334,6 +355,9 @@ CUDADenseBinTileKernel(const T* __restrict__ in, int64_t in_stride, int ncol,
     #pragma unroll
     for (int t = 0; t < 2; ++t) {
       const data_size_t elem = pair * 2 + t;
+      if (IsDirectPadding(tables, elem, rows)) {
+        continue;
+      }
       if (width == 1) {
         group_out[elem] = static_cast<uint8_t>(vals[t]);
       } else if (width == 2) {
@@ -485,7 +509,7 @@ CUDADenseBinTileI16Kernel(const T* __restrict__ in, int64_t in_stride, int ncol,
       }
     }
     const uint8_t width = tables.group_width[group];
-    uint8_t* group_out = out + tables.group_pair_off[group] * pairs;
+    uint8_t* group_out = GroupOut(tables, group, pairs, out);
     if (width == 0) {
       group_out[pair] = static_cast<uint8_t>(vals[0] | (vals[1] << 4));
       continue;
@@ -493,6 +517,9 @@ CUDADenseBinTileI16Kernel(const T* __restrict__ in, int64_t in_stride, int ncol,
     #pragma unroll
     for (int t = 0; t < 2; ++t) {
       const data_size_t elem = pair * 2 + t;
+      if (IsDirectPadding(tables, elem, rows)) {
+        continue;
+      }
       if (width == 1) {
         group_out[elem] = static_cast<uint8_t>(vals[t]);
       } else if (width == 2) {
@@ -544,7 +571,7 @@ constexpr int kF32SmemMaxBounds = 256;
 __device__ __forceinline__ void WriteTileF32WarpChunk(
     uint32_t val, uint8_t width, uint8_t* __restrict__ group_out,
     data_size_t pair_base, data_size_t row, data_size_t rows, data_size_t pairs,
-    int r_base, int lane) {
+    int r_base, int lane, bool direct) {
   if (width == 0) {
     const uint32_t hi = __shfl_down_sync(0xFFFFFFFFu, val, 1);
     if ((lane & 1) == 0) {
@@ -556,7 +583,7 @@ __device__ __forceinline__ void WriteTileF32WarpChunk(
     return;
   }
   const data_size_t elem = pair_base * 2 + r_base + lane;
-  if (elem < pairs * 2) {
+  if (elem < pairs * 2 && !(direct && elem >= rows)) {
     const uint32_t out_val = (row >= 0 && row < rows) ? val : 0u;
     if (width == 1) {
       group_out[elem] = static_cast<uint8_t>(out_val);
@@ -608,7 +635,7 @@ CUDADenseBinTileF32Kernel(const float* __restrict__ in, int64_t in_stride,
     }
     const CUDADenseBinnerColMeta meta = tables.col_meta[col];
     const uint8_t width = tables.group_width[group];
-    uint8_t* group_out = out + tables.group_pair_off[group] * pairs;
+    uint8_t* group_out = GroupOut(tables, group, pairs, out);
     if (meta.cat_size > 0) {
       #pragma unroll
       for (int r_base = 0; r_base < kF32TileRows; r_base += 32) {
@@ -623,7 +650,7 @@ CUDADenseBinTileF32Kernel(const float* __restrict__ in, int64_t in_stride,
           }
         }
         WriteTileF32WarpChunk(val, width, group_out, pair_base, row, rows,
-                              pairs, r_base, lane);
+                              pairs, r_base, lane, tables.group_direct != nullptr);
       }
       continue;
     }
@@ -665,7 +692,7 @@ CUDADenseBinTileF32Kernel(const float* __restrict__ in, int64_t in_stride,
           }
         }
         WriteTileF32WarpChunk(val, width, group_out, pair_base, row, rows,
-                              pairs, r_base, lane);
+                              pairs, r_base, lane, tables.group_direct != nullptr);
       }
     } else if (r_init <= kF32SmemMaxBounds) {
       // WAR barrier: all lanes of the warp must finish reading warp_ub from
@@ -706,7 +733,7 @@ CUDADenseBinTileF32Kernel(const float* __restrict__ in, int64_t in_stride,
           }
         }
         WriteTileF32WarpChunk(val, width, group_out, pair_base, row, rows,
-                              pairs, r_base, lane);
+                              pairs, r_base, lane, tables.group_direct != nullptr);
       }
     } else {
       #pragma unroll
@@ -722,7 +749,7 @@ CUDADenseBinTileF32Kernel(const float* __restrict__ in, int64_t in_stride,
           }
         }
         WriteTileF32WarpChunk(val, width, group_out, pair_base, row, rows,
-                              pairs, r_base, lane);
+                              pairs, r_base, lane, tables.group_direct != nullptr);
       }
     }
   }

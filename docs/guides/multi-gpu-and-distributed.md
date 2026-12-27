@@ -10,29 +10,29 @@ Falcata supports three scaling tiers beyond a single GPU:
 
 ## Single-Node Multi-GPU Training (`num_gpu > 1`)
 
-When a dataset exceeds the VRAM of a single GPU, partition it across multiple GPUs on the same host with `num_gpu` (and optionally `gpu_device_id` or `gpu_device_id_list`):
+Partition large datasets across 2–8 GPUs on a single host with `num_gpu` (and optionally `gpu_device_id` or `gpu_device_id_list`). For full 8× H100 NVLink vs. 8× RTX PRO 6000 PCIe scaling curves, Numerai batched-ensemble numbers, and wire-traffic diagnostics, see [`MULTI_GPU.md`](https://github.com/MechaFauna-ai/Falcata/blob/master/MULTI_GPU.md).
 
 ```python
 import falcata as flc
 
 params = {
     "device_type": "cuda",
-    "num_gpu": 4,                # number of GPUs on this node
+    "num_gpu": 4,                # number of GPUs on this node (requires num_threads >= num_gpu)
     "gpu_device_id": 0,          # master GPU ID (-1 = default device)
     # "gpu_device_id_list": "0,1,2,3",  # optional explicit GPU IDs
-    # "tree_learner": "serial",  # default: row-split across GPUs; "feature" = single-node feature-split
+    # "tree_learner": "serial",  # default: row-split NCCL; "feature" = single-node feature-split
     "objective": "binary",
     "num_leaves": 127,
-    "max_depth": 7,              # required when quantized gradients are active (2^7 <= 127 + 1)
+    "max_depth": 7,
     "quant_mode": "fixedpoint",
 }
 booster = flc.train(params, dtrain, num_boost_round=500)
 ```
 
-- **Row-split vs feature-split on a single node**: `tree_learner="serial"` (default) partitions rows across GPUs; `tree_learner="feature"` with `num_gpu > 1` selects Falcata's in-process single-node **feature-parallel** multi-GPU strategy (full rows on each GPU, feature stripes across GPUs, small per-level winner merge).
-- **1.4.0 NCCL execution overhaul**: Multi-GPU NCCL training runs on a persistent worker thread pool with dedicated non-blocking streams, packed collectives, and compacted level reductions, eliminating per-iteration thread spawn and legacy default-stream sync hazards.
-- **Opt-in FP32 NCCL histograms (`FALCATA_NCCL_FP32_HIST`)**: By default, multi-GPU NCCL keeps histograms in verified FP64. Set `FALCATA_NCCL_FP32_HIST=1` to opt into FP32 histograms when `cuda_precision="fp32"` (all ranks run a cross-rank `ncclMin` consensus so mismatched per-node environment variables cannot diverge or hang).
-- **Boosting types & row bagging**: Multi-GPU NCCL training supports `boosting="gbdt"`, `boosting="rf"`, and `boosting="dart"` (including standard and `xgboost_dart_mode`, uniform and weighted drop, GPU-native Philox row bagging, and balanced bagging; `bagging_by_query=True` is supported with `tree_learner="feature"` and rejected with row-partitioned `tree_learner="serial"`). Single-GPU-only features fail fast with `FalcataError` when `num_gpu > 1`, including `boosting="goss"` / `data_sample_strategy="goss"` / `"mvs"`, `rf_breiman_leaves=True`, `langevin=True`, `model_shrink_rate > 0`, `row_mult`, `nesterov=True`, `pgbm_leaf_variance=True`, `era_split_mode != "none"`, `feature_neutral_lambda > 0`, `linear_split_gain=True`, `tree_growth="oblivious"`, `split_axis="sparse_oblique"`, `tree_mode="vector_leaf"`, `cegb_penalty_feature_lazy` / `per_object_feature_penalties`, objectives `multi_quantile`, `distributional`, `fairgbm`, `era_corr`, `era_sharpe`, `mape`, and objectives requiring leaf-output renewal under `rf`/`dart`. Single-node multi-GPU also supports `objective="survival_cox"` (synchronizing global Breslow risk sets across ranks via time-bucket `NCCLAllReduce`) and `cox_nll` / `c_index`. Changing `num_gpu` from `<= 1` to `> 1` via `reset_parameter()` is rejected cleanly.
+- **Row-split vs. feature-split on a single node**: `tree_learner="serial"` (default) partitions rows across GPUs via NCCL (ReduceScatter + split AllGather when eligible, falling back to AllReduce); `tree_learner="feature"` with `num_gpu > 1` selects Falcata's in-process single-node **feature-parallel** multi-GPU strategy (full rows on each GPU, feature stripes across GPUs, lightweight host-side winner merge). Ensure `num_threads` is unset (auto) or at least `num_gpu`, or NCCL initialization will fail.
+- **Complete feature parity (v1.5)**: `num_gpu > 1` supports every single-GPU CUDA boosting type (`gbdt`, `rf` including `rf_breiman_leaves=True` and CLI continuation, `dart`), every sampling strategy (GPU Philox bagging, balanced bagging, `bagging_by_query=True` when each rank receives at least one nonempty query, `goss`, `mvs`, `row_mult`), quantized and non-quantized gradients everywhere single-GPU supports quantization (both hybrid level-wise flow and classic leaf-wise per-split flow, unlimited depth, `feature_fraction_bynode`, `forcedsplits_filename`, CEGB including `cegb_penalty_feature_lazy`), all tree families (`tree_growth="oblivious"`, `split_axis="sparse_oblique"`, `linear_tree=True` / `linear_split_gain=True`, `honest=True`, `tree_mode="vector_leaf"` with SketchBoost), all built-in CUDA objectives (including `regression_l1`, `quantile`, `mape`, `multi_quantile` via cross-rank GPU radix selection, `survival_cox`, `distributional`, `fairgbm`, `era_corr`, `era_sharpe`) plus custom `fobj`, all regularization/acceleration modes (`langevin`, `model_shrink_rate`, `nesterov`, `trees_per_gradient > 1`, `pgbm_leaf_variance=True`, `era_split_mode`, `feature_neutral_lambda`), GPU-computed metrics/early stopping (including GPU radix-sort AUC/PR-AUC), and full `Booster` lifecycle APIs (Python: `set_feature_views`, `refit`, `rollback_one_iter`, `reset_parameter`, `update(train_set=...)`, `shuffle_models`; C++ `Boosting`: `SetAllowedFeatures`, `MergeFrom`, `GetTrainingScore`). Changing `num_gpu` via `reset_parameter()` is rejected cleanly.
+- **NCCL P2P default & wire-traffic telemetry**: v1.5 enables NCCL P2P transport by default (previously forced `NCCL_P2P_DISABLE=1` in 1.4.0), improving 8× H100 NVLink fit time by 1.23×–1.63× while staying within ~5% on measured PCIe topologies. Export `NCCL_P2P_DISABLE=1` only if a host IOMMU/PCIe topology requires host staging. Export `FALCATA_NCCL_STATS=1` to print instrumented tree-learner collective counts, payload totals, and estimated per-GPU ring wire traffic (logger `MB`/`KB` labels denote MiB/KiB).
+- **Opt-in FP32 NCCL histograms (`FALCATA_NCCL_FP32_HIST`)**: By default, non-quantized multi-GPU NCCL keeps histograms in verified FP64. Set `FALCATA_NCCL_FP32_HIST=1` with `cuda_precision="fp32"` to halve non-quantized histogram traffic on eligible dense scalar numerical histograms (excluding forced splits, large-bin fallback, and ordered constructs; all ranks run an `ncclMin` consensus so mismatched env vars cannot diverge or hang).
 
 ### Installing the NCCL Runtime
 
@@ -48,15 +48,14 @@ booster = flc.train(params, dtrain, num_boost_round=500)
 
 If `libnccl.so.2` is not found at runtime, Falcata logs a warning and **continues training on 1 GPU** rather than crashing.
 
-### Important Constraints & Performance Characteristics
+### Scaling Guidance & Parity Notes
 
-!!! warning "Multi-GPU is for capacity, not small-data speed"
-    - **Host-staged NCCL transport (`NCCL_P2P_DISABLE`)**: By default, the multi-GPU trainer sets `NCCL_P2P_DISABLE=1` (unless already explicitly set in your environment) and exchanges histograms over host-staged transport until full 2×GPU P2P hardware re-verification completes. Following the 1.4.0 non-blocking stream and persistent worker-pool overhaul, you can export `NCCL_P2P_DISABLE=0` to test P2P transport on P2P-capable topologies. Multi-GPU is designed for **datasets that do not fit on one GPU** — on small/medium data that fits on a single card, `num_gpu > 1` is typically several times slower than `num_gpu=1`.
-    - **Quantized training requires depth-limited trees**: When `num_gpu > 1` and gradient quantization is active (`quant_mode` other than `"none"`, including via `use_quantized_grad=True` or `deterministic=True`), you **must** specify a depth-limited configuration:
-      - a positive `max_depth` with `2^max_depth <= num_leaves + 1` (e.g., `num_leaves=127, max_depth=7`), or `num_leaves=2`,
-      - no forced splits, and no CEGB.
-      - Otherwise training fails fast with `"multi-GPU + quantized gradients requires the hybrid level flow"`.
-    - **Determinism**: Models trained with `num_gpu > 1` differ from single-GPU models (due to cross-rank histogram reduction order) and are **not guaranteed run-to-run deterministic** even when `deterministic=True`.
+![Falcata v1.5 Multi-GPU Scaling: NVLink vs. PCIe Gen5](../assets/images/multigpu_scaling_nvlink_vs_pcie.png)
+
+!!! tip "When to use data-parallel `num_gpu > 1` vs. multi-model parallelism (and NVLink vs. PCIe)"
+    - **Large datasets (≥ 25M–200M rows, or exceeding single-GPU VRAM)**: Data-parallel NCCL scales near-linearly to super-linearly — **8.21×** on 8× RTX PRO 6000 PCIe (`17.27 s → 2.10 s`) and **6.76×** on 8× H100 SXM NVLink (`13.44 s → 1.99 s`) on 200M × 64F with measured `pred_head_max_diff = 0.0`. **NVLink is not required** for large datasets because per-tree histogram traffic is small and independent of row count (about `14.2 MiB/tree` per GPU on 64F depth-8 quantized; `1.23 MiB/tree` per GPU on 2,376F synthetic Numerai-shaped data with `feature_fraction=0.1`).
+    - **Small/fast single models (< 5 s on 1 GPU)**: Keep `num_gpu=1` per model and scale across GPUs over CV folds, seeds, or HPO trials (e.g., 16-fold batched CV on synthetic 2.7M × 2,376F Numerai-shaped data with 1,000 trees/fold scales **4.63×** from `38.11 s → 8.23 s` across 8 GPUs with full `oof_max_diff = 0.0`).
+    - **1-GPU parity**: Measured `pred_head_max_diff = 0.0` on quantized constant-Hessian data-parallel workloads (and full `oof_max_diff = 0.0` on CV) because integer histogram sums are order-invariant; root statistics and `quant_train_renew_leaf=True` still use FP64 reductions, non-quantized FP64 measured `2.1e-14` to `9.9e-14` on 10M rows, and variable-Hessian quantized objectives (binary/multiclass) can diverge on razor-thin split ties across rank counts due to cross-rank FP64 root-sum reduction order (see [`MULTI_GPU.md`](https://github.com/MechaFauna-ai/Falcata/blob/master/MULTI_GPU.md)).
     - **Sparse-to-dense threshold**: With `cuda_plan` key `dense_rowdata:on` (default), multi-GPU decides once across all ranks based on the largest rank's row count and the smallest GPU's VRAM.
 
 ---

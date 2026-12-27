@@ -7,8 +7,9 @@ branding** — changing them breaks interchange for no user-visible gain.
 
 ## 1. Model text format (`model_to_string` / `save_model`)
 
-**Status: identical to LightGBM for scalar-leaf models. Vector-leaf models use
-a self-describing Falcata extension.**
+**Status: identical to LightGBM for scalar-leaf models with ordinary splits.
+Vector-leaf trees and sparse oblique trees use self-describing Falcata
+extensions, which stock LightGBM refuses to load.**
 
 The serialized model contains no product name at all — it starts with `tree`,
 `version=v4`, `num_class=…`. So Falcata-trained models load in stock LightGBM
@@ -35,6 +36,22 @@ use scalar trees (including the round-robin multi-target baseline). There is no
 automatic downgrade because splitting a vector tree into scalar trees would
 change its structure and semantics. New Falcata versions read both the original
 scalar format and this extension.
+
+Trees with sparse oblique splits (`split_axis=sparse_oblique`) are the second
+exception. They add `num_oblique=` and `oblique_*=` lines, which stock LightGBM
+ignores, so it used to load such a model and predict wrongly without an error.
+A tree with at least one oblique node therefore writes its split features as
+`oblique_split_feature=` instead of `split_feature=`. LightGBM requires a
+`split_feature` line and refuses the model. The header of such a model has
+`oblique_tree_sizes=` instead of `tree_sizes=`: with `tree_sizes`, LightGBM
+parses trees in parallel, and the error there ends the process instead of
+raising an exception. Falcata reads both names of each line, so files
+written by 1.4 and earlier still load; Falcata 1.4 and earlier refuse the new
+files. Trees without an oblique node are written as before.
+
+**Rule for new extensions:** a model feature that changes predictions must make
+a reader that does not know it fail. An extra line is not enough, because
+LightGBM ignores lines it does not know.
 
 ## 2. Binary dataset tokens (`.dataset` files)
 

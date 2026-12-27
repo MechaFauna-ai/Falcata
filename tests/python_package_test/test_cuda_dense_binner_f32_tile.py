@@ -264,7 +264,8 @@ def test_construct_tile_bin_f32_key_parses():
 @pytest.mark.parametrize("dtype", [np.float32, np.int16])
 def test_tile_bin_f32_serves_device_input_and_host_only_on_request_cuda(dtype, tmp_path, captured_log):
     """The tiled float32 / 16-bit kernels run for device-resident input by default, for host-resident input only
-    under construct_tile_bin_f32_host, and never under construct_tile_bin_f32:off; the Dataset is the same."""
+    under construct_tile_bin_f32_host, and never under construct_tile_bin_f32:off; the Dataset is the same. (An
+    integrated GPU that reads host memory in place treats host input as device input: unified_memory:off here.)"""
     rng = np.random.default_rng(11)
     if dtype == np.float32:
         X = rng.standard_normal((999, 40)).astype(np.float32)
@@ -273,7 +274,7 @@ def test_tile_bin_f32_serves_device_input_and_host_only_on_request_cuda(dtype, t
     y = rng.standard_normal(999).astype(np.float32)
     dev = [_CudaDeviceArray(X)]
     cases = [
-        ("host", X, "auto", False),
+        ("host", X, "auto,unified_memory:off", False),
         ("host_on", X, HOST_ON, True),
         ("host_off", X, HOST_ON + ",construct_tile_bin_f32:off", False),
         ("dev", dev, "auto", True),
@@ -651,6 +652,50 @@ def test_device_chunked_odd_parity_bit_identical_cuda(dtype, max_bin, tmp_path, 
             captured_log=captured_log,
             expect_gpu_binner=True,
         )
+
+        def routes():
+            return [
+                tuple(map(int, match))
+                for match in re.findall(
+                    r"GPU construct route: start=(\d+) direct_read_rows=(\d+) direct_write_rows=(\d+) "
+                    r"staged_input_bytes=(\d+) staged_output_bytes=(\d+)",
+                    "\n".join(captured_log.lines),
+                )
+            ]
+
+        [(start, reads, writes, uploaded, downloaded)] = routes()
+        assert start == 0
+        # cudaDeviceAttr values from driver_types.h. Match the capability contract
+        # independently of the binner's observed route.
+        runtime = _CudaDeviceArray._rt()
+        device = ctypes.c_int()
+        assert runtime.cudaGetDevice(ctypes.byref(device)) == 0
+        value = ctypes.c_int()
+        uma = True
+        for attribute in (18, 88, 100, 99):
+            if runtime.cudaDeviceGetAttribute(ctypes.byref(value), attribute, device) != 0:
+                runtime.cudaGetLastError()
+                uma = False
+                break
+            if not value.value:
+                uma = False
+                break
+        if "FALCATA_TEST_EXPECT_UMA" in os.environ:
+            assert uma == (os.environ["FALCATA_TEST_EXPECT_UMA"] == "1")
+        assert (reads, writes, uploaded) == ((rows, rows, 0) if uma else (0, 0, X.nbytes))
+        assert (downloaded == 0) == uma
+        _, b_staged = _build_binary(
+            X,
+            y,
+            {**params, "cuda_plan": "auto,unified_memory:off"},
+            tmp_path / "staged.bin",
+            captured_log=captured_log,
+            expect_gpu_binner=True,
+        )
+        [(start, reads, writes, uploaded, downloaded)] = routes()
+        assert (start, reads, writes, uploaded) == (0, 0, 0, X.nbytes)
+        assert downloaded > 0
+        assert b_staged == b_single
         _, b_chunks_on = _build_binary(
             dev_chunks,
             y,
@@ -659,6 +704,12 @@ def test_device_chunked_odd_parity_bit_identical_cuda(dtype, max_bin, tmp_path, 
             captured_log=captured_log,
             expect_gpu_binner=True,
         )
+        records = routes()
+        assert [record[0] for record in records] == [0, 137, 290, 513]
+        for (start, reads, writes, uploaded, downloaded), part in zip(records, splits, strict=True):
+            direct = uma and start % 2 == 0
+            assert (reads, writes, uploaded) == (len(part), len(part) if direct else 0, 0)
+            assert (downloaded == 0) == direct
         _, b_chunks_off = _build_binary(
             dev_chunks,
             y,

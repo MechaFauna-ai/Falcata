@@ -123,9 +123,10 @@ def _same(
     assert all(isinstance(h, Handoff) for h in handoffs), handoffs
     if len(device) == 2:
         on_device = [h.level if h.kind == "binding" else h for h in handoffs]
-        # Concurrent multiclass rounds (iter >= 1, unbagged) run StartTrainAsync's lockstep host tail
-        # (emitting Handoff(kind="binding")) rather than synchronous device R3; serial trees still run DeviceR3.
-        concurrent_mc = params.get("objective") == "multiclass" and "bagging_freq" not in params
+        # Concurrent multiclass rounds (iter >= 1) run StartTrainAsync's lockstep host tail (emitting
+        # Handoff(kind="binding")) rather than synchronous device R3; serial trees still run DeviceR3. Bagged rounds
+        # run concurrently too since #1087 (984d3705a) dropped bagging_freq from MulticlassConcurrentUsable.
+        concurrent_mc = params.get("objective") == "multiclass"
         default = [
             h.r1_levels if isinstance(h, DeviceR3) else (h.level if concurrent_mc and h.kind == "binding" else h)
             for h in lines[plans[0]]

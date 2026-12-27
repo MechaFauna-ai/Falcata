@@ -141,25 +141,32 @@ __global__ void ReduceLeafStatKernel_SharedMemory(
   const data_size_t num_data,
   const int* data_index_to_leaf_index,
   double* leaf_grad_stat_buffer,
-  double* leaf_hess_stat_buffer) {
+  double* leaf_hess_stat_buffer,
+  data_size_t* leaf_count_stat_buffer) {
   extern __shared__ double shared_mem[];
   double* shared_grad_sum = shared_mem;
   double* shared_hess_sum = shared_mem + num_leaves;
+  data_size_t* shared_cnt_sum = reinterpret_cast<data_size_t*>(shared_hess_sum + num_leaves);
   const data_size_t data_index = static_cast<data_size_t>(threadIdx.x + blockIdx.x * blockDim.x);
   for (int leaf_index = static_cast<int>(threadIdx.x); leaf_index < num_leaves; leaf_index += static_cast<int>(blockDim.x)) {
-    shared_grad_sum[leaf_index] = 0.0f;
-    shared_hess_sum[leaf_index] = 0.0f;
+    shared_grad_sum[leaf_index] = 0.0;
+    shared_hess_sum[leaf_index] = 0.0;
+    shared_cnt_sum[leaf_index] = 0;
   }
   __syncthreads();
   if (data_index < num_data) {
     const int leaf_index = data_index_to_leaf_index[data_index];
-    atomicAdd_block(shared_grad_sum + leaf_index, gradients[data_index]);
-    atomicAdd_block(shared_hess_sum + leaf_index, hessians[data_index]);
+    if (leaf_index >= 0 && leaf_index < num_leaves) {
+      atomicAdd_block(shared_grad_sum + leaf_index, gradients[data_index]);
+      atomicAdd_block(shared_hess_sum + leaf_index, hessians[data_index]);
+      atomicAdd_block(shared_cnt_sum + leaf_index, static_cast<data_size_t>(1));
+    }
   }
   __syncthreads();
   for (int leaf_index = static_cast<int>(threadIdx.x); leaf_index < num_leaves; leaf_index += static_cast<int>(blockDim.x)) {
     atomicAdd(leaf_grad_stat_buffer + leaf_index, shared_grad_sum[leaf_index]);
     atomicAdd(leaf_hess_stat_buffer + leaf_index, shared_hess_sum[leaf_index]);
+    atomicAdd(leaf_count_stat_buffer + leaf_index, shared_cnt_sum[leaf_index]);
   }
 }
 
@@ -170,20 +177,24 @@ __global__ void ReduceLeafStatKernel_GlobalMemory(
   const data_size_t num_data,
   const int* data_index_to_leaf_index,
   double* leaf_grad_stat_buffer,
-  double* leaf_hess_stat_buffer) {
+  double* leaf_hess_stat_buffer,
+  data_size_t* leaf_count_stat_buffer) {
   const size_t offset = static_cast<size_t>(num_leaves) * (blockIdx.x + 1);
   double* grad_sum = leaf_grad_stat_buffer + offset;
   double* hess_sum = leaf_hess_stat_buffer + offset;
   const data_size_t data_index = static_cast<data_size_t>(threadIdx.x + blockIdx.x * blockDim.x);
   for (int leaf_index = static_cast<int>(threadIdx.x); leaf_index < num_leaves; leaf_index += static_cast<int>(blockDim.x)) {
-    grad_sum[leaf_index] = 0.0f;
-    hess_sum[leaf_index] = 0.0f;
+    grad_sum[leaf_index] = 0.0;
+    hess_sum[leaf_index] = 0.0;
   }
   __syncthreads();
   if (data_index < num_data) {
     const int leaf_index = data_index_to_leaf_index[data_index];
-    atomicAdd_block(grad_sum + leaf_index, gradients[data_index]);
-    atomicAdd_block(hess_sum + leaf_index, hessians[data_index]);
+    if (leaf_index >= 0 && leaf_index < num_leaves) {
+      atomicAdd_block(grad_sum + leaf_index, gradients[data_index]);
+      atomicAdd_block(hess_sum + leaf_index, hessians[data_index]);
+      atomicAdd(leaf_count_stat_buffer + leaf_index, static_cast<data_size_t>(1));
+    }
   }
   __syncthreads();
   for (int leaf_index = static_cast<int>(threadIdx.x); leaf_index < num_leaves; leaf_index += static_cast<int>(blockDim.x)) {
@@ -244,20 +255,128 @@ __global__ void CalcRefitLeafOutputKernel(
 
 void CUDASingleGPUTreeLearner::LaunchReduceLeafStatKernel(
   const score_t* gradients, const score_t* hessians, const int num_leaves, const data_size_t num_data) const {
-  if (num_data <= 0) {
-    return;  // no refit rows: every leaf sum stays 0
+  if (num_data <= 0 || num_leaves <= 0) {
+    return;  // no refit rows: every leaf sum and count stays 0
   }
   const cudaStream_t stream = multiclass_stream_active_ ? multiclass_exec_stream_ : nullptr;
   const int num_block = (num_data + CUDA_SINGLE_GPU_TREE_LEARNER_BLOCK_SIZE - 1) / CUDA_SINGLE_GPU_TREE_LEARNER_BLOCK_SIZE;
   if (num_leaves <= 2048) {
-    ReduceLeafStatKernel_SharedMemory<<<num_block, CUDA_SINGLE_GPU_TREE_LEARNER_BLOCK_SIZE, 2 * num_leaves * sizeof(double), stream>>>(
+    const size_t smem_bytes =
+        static_cast<size_t>(num_leaves) * (2 * sizeof(double) + sizeof(data_size_t));
+    ReduceLeafStatKernel_SharedMemory<<<num_block, CUDA_SINGLE_GPU_TREE_LEARNER_BLOCK_SIZE, smem_bytes, stream>>>(
       gradients, hessians, num_leaves, num_data, cuda_data_partition_->cuda_data_index_to_leaf_index(),
-      cuda_leaf_gradient_stat_buffer_.RawData(), cuda_leaf_hessian_stat_buffer_.RawData());
+      cuda_leaf_gradient_stat_buffer_.RawData(), cuda_leaf_hessian_stat_buffer_.RawData(),
+      cuda_leaf_count_stat_buffer_.RawData());
   } else {
     ReduceLeafStatKernel_GlobalMemory<<<num_block, CUDA_SINGLE_GPU_TREE_LEARNER_BLOCK_SIZE, 0, stream>>>(
       gradients, hessians, num_leaves, num_data, cuda_data_partition_->cuda_data_index_to_leaf_index(),
-      cuda_leaf_gradient_stat_buffer_.RawData(), cuda_leaf_hessian_stat_buffer_.RawData());
+      cuda_leaf_gradient_stat_buffer_.RawData(), cuda_leaf_hessian_stat_buffer_.RawData(),
+      cuda_leaf_count_stat_buffer_.RawData());
   }
+}
+
+namespace {
+
+constexpr int kBreimanLeafBlockSize = 256;
+
+__global__ void RenewTreeOutputBreimanBinaryKernel(
+    const data_size_t* __restrict__ data_indices,
+    const data_size_t* __restrict__ leaf_data_start,
+    const data_size_t* __restrict__ leaf_num_data,
+    const label_t* __restrict__ labels,
+    const label_t* __restrict__ weights,
+    const uint8_t* __restrict__ row_mult,
+    const int num_leaves,
+    const double safe_prior,
+    const double safe_alpha,
+    const double inv_sig,
+    const double label_w_neg,
+    const double label_w_pos,
+    double* __restrict__ out_leaf_values) {
+  const int leaf = static_cast<int>(blockIdx.x);
+  if (leaf >= num_leaves) {
+    return;
+  }
+  const int64_t start = static_cast<int64_t>(leaf_data_start[leaf]);
+  const int64_t end = start + static_cast<int64_t>(leaf_num_data[leaf]);
+  double l_wy = 0.0;
+  double l_w = 0.0;
+  for (int64_t j = start + static_cast<int64_t>(threadIdx.x); j < end; j += static_cast<int64_t>(blockDim.x)) {
+    const data_size_t r = data_indices[j];
+    const uint8_t rm = (row_mult != nullptr) ? row_mult[r] : 1u;
+    if (rm == 0u) {
+      continue;
+    }
+    const bool is_pos = (labels[r] > 0);
+    double w = (weights != nullptr) ? static_cast<double>(weights[r]) : 1.0;
+    if (rm > 1u) {
+      w *= static_cast<double>(rm);
+    }
+    w *= is_pos ? label_w_pos : label_w_neg;
+    if (w <= 0.0) {
+      continue;
+    }
+    l_w += w;
+    if (is_pos) {
+      l_wy += w;
+    }
+  }
+
+  __shared__ double s_wy[WARPSIZE];
+  __shared__ double s_w[WARPSIZE];
+  const uint32_t mask = 0xffffffffu;
+  const uint32_t lane = threadIdx.x & (WARPSIZE - 1);
+  const uint32_t warp_id = threadIdx.x / WARPSIZE;
+  const uint32_t num_warps = blockDim.x / WARPSIZE;
+
+  for (uint32_t off = WARPSIZE / 2; off >= 1; off >>= 1) {
+    l_wy += __shfl_down_sync(mask, l_wy, off);
+    l_w += __shfl_down_sync(mask, l_w, off);
+  }
+  if (lane == 0) {
+    s_wy[warp_id] = l_wy;
+    s_w[warp_id] = l_w;
+  }
+  __syncthreads();
+  if (warp_id == 0) {
+    l_wy = (lane < num_warps) ? s_wy[lane] : 0.0;
+    l_w = (lane < num_warps) ? s_w[lane] : 0.0;
+    for (uint32_t off = WARPSIZE / 2; off >= 1; off >>= 1) {
+      l_wy += __shfl_down_sync(mask, l_wy, off);
+      l_w += __shfl_down_sync(mask, l_w, off);
+    }
+    if (lane == 0) {
+      const double denom = l_w + safe_alpha;
+      const double p_hat = (denom > 0.0) ? ((l_wy + safe_alpha * safe_prior) / denom) : safe_prior;
+      const double p_clamped = fmin(1.0 - 1e-6, fmax(1e-6, p_hat));
+      out_leaf_values[leaf] = log(p_clamped / (1.0 - p_clamped)) * inv_sig;
+    }
+  }
+}
+
+}  // namespace
+
+void LaunchRenewTreeOutputBreimanBinaryCUDA(const data_size_t* data_indices,
+                                            const data_size_t* leaf_data_start,
+                                            const data_size_t* leaf_num_data,
+                                            const label_t* labels,
+                                            const label_t* weights,
+                                            const uint8_t* row_mult,
+                                            int num_leaves,
+                                            double safe_prior,
+                                            double safe_alpha,
+                                            double inv_sig,
+                                            double label_w_neg,
+                                            double label_w_pos,
+                                            cudaStream_t stream,
+                                            double* out_leaf_values) {
+  if (num_leaves <= 0 || out_leaf_values == nullptr) {
+    return;
+  }
+  RenewTreeOutputBreimanBinaryKernel<<<num_leaves, kBreimanLeafBlockSize, 0, stream>>>(
+      data_indices, leaf_data_start, leaf_num_data, labels, weights, row_mult, num_leaves,
+      safe_prior, safe_alpha, inv_sig, label_w_neg, label_w_pos, out_leaf_values);
+  CUDASUCCESS_OR_FATAL(cudaGetLastError());
 }
 
 template <typename T, bool IS_INNER>
@@ -974,6 +1093,20 @@ void CUDASingleGPUTreeLearner::LaunchCalcLinearGramKernel(
       cuda_linear_meta_.RawData(), cuda_linear_partial_.RawData(), cuda_linear_chunk_count_.RawData(),
       cuda_linear_gram_.RawData(), cuda_linear_nonzero_.RawData());
   }
+#ifdef USE_NCCL
+  if (nccl_communicator_ != nullptr) {
+    NCCLGroupStart();
+    if (total_gram > 0) {
+      NCCLAllReduce<double>(cuda_linear_gram_.RawDataReadOnly(), cuda_linear_gram_.RawData(),
+                            static_cast<size_t>(total_gram), ncclFloat64, ncclSum, nccl_communicator_, nullptr);
+    }
+    if (num_leaves > 0) {
+      NCCLAllReduce<int32_t>(cuda_linear_nonzero_.RawDataReadOnly(), cuda_linear_nonzero_.RawData(),
+                             static_cast<size_t>(num_leaves), ncclInt32, ncclSum, nccl_communicator_, nullptr);
+    }
+    NCCLGroupEnd();
+  }
+#endif
   gram->resize(std::max(total_gram, 1));
   CopyFromCUDADeviceToHost<double>(gram->data(), cuda_linear_gram_.RawData(), total_gram, __FILE__, __LINE__);
   CopyFromCUDADeviceToHost<int>(leaf_nonzero->data(), cuda_linear_nonzero_.RawData(), num_leaves,
@@ -2222,6 +2355,120 @@ void CUDASingleGPUTreeLearner::LaunchVectorRefitFullLeafValuesKernel(
       full_gradients, full_hessians, data_indices, leaf_data_start, leaf_num_data,
       num_data, num_leaves, num_targets, lambda_l1, lambda_l2, max_delta_step,
       min_sum_hessian_in_leaf, out_leaf_values_vec, out_leaf_value_scalar);
+}
+
+__global__ void VectorRefitFullLeafSumsKernel(
+    const score_t* __restrict__ full_gradients,
+    const score_t* __restrict__ full_hessians,
+    const data_size_t* __restrict__ data_indices,
+    const data_size_t* __restrict__ leaf_data_start,
+    const data_size_t* __restrict__ leaf_num_data,
+    const data_size_t num_data,
+    const int num_leaves,
+    const int num_targets,
+    double* __restrict__ out_gh_sums) {
+  __shared__ double shared_g[WARPSIZE];
+  __shared__ double shared_h[WARPSIZE];
+  const int leaf = static_cast<int>(blockIdx.x);
+  if (leaf >= num_leaves) return;
+  const data_size_t start = leaf_data_start[leaf];
+  const data_size_t cnt = leaf_num_data[leaf];
+  const size_t stride = static_cast<size_t>(num_data);
+  for (int t = static_cast<int>(blockIdx.y); t < num_targets; t += static_cast<int>(gridDim.y)) {
+    const score_t* g_plane = full_gradients + static_cast<size_t>(t) * stride;
+    const score_t* h_plane = full_hessians + static_cast<size_t>(t) * stride;
+    double local_g = 0.0;
+    double local_h = 0.0;
+    for (data_size_t j = static_cast<data_size_t>(threadIdx.x); j < cnt; j += static_cast<data_size_t>(blockDim.x)) {
+      const data_size_t row = data_indices[start + j];
+      local_g += static_cast<double>(g_plane[row]);
+      local_h += static_cast<double>(h_plane[row]);
+    }
+    const double sum_g = ShuffleReduceSum<double>(local_g, shared_g, blockDim.x);
+    const double sum_h = ShuffleReduceSum<double>(local_h, shared_h, blockDim.x);
+    if (threadIdx.x == 0) {
+      const size_t idx = (static_cast<size_t>(leaf) * static_cast<size_t>(num_targets) + static_cast<size_t>(t)) * 2;
+      out_gh_sums[idx] = sum_g;
+      out_gh_sums[idx + 1] = sum_h;
+    }
+    __syncthreads();
+  }
+}
+
+__global__ void VectorRefitApplyLeafValuesKernel(
+    const double* __restrict__ gh_sums,
+    const data_size_t* __restrict__ global_leaf_num_data,
+    const int num_leaves,
+    const int num_targets,
+    const double lambda_l1,
+    const double lambda_l2,
+    const double max_delta_step,
+    const double min_sum_hessian_in_leaf,
+    double* __restrict__ out_leaf_values_vec,
+    double* __restrict__ out_leaf_value_scalar) {
+  const size_t total = static_cast<size_t>(num_leaves) * static_cast<size_t>(num_targets);
+  const size_t pos = static_cast<size_t>(blockIdx.x) * static_cast<size_t>(blockDim.x) + threadIdx.x;
+  if (pos >= total) return;
+  const int leaf = static_cast<int>(pos / static_cast<size_t>(num_targets));
+  const int t = static_cast<int>(pos - static_cast<size_t>(leaf) * static_cast<size_t>(num_targets));
+  const data_size_t cnt = global_leaf_num_data[leaf];
+  const double sum_g = gh_sums[2 * pos];
+  const double sum_h = gh_sums[2 * pos + 1];
+  const double min_denom = fmax(min_sum_hessian_in_leaf, static_cast<double>(kEpsilon));
+  double out = 0.0;
+  if (cnt > 0 && sum_h > 0.0) {
+    double reg_g = sum_g;
+    if (lambda_l1 > 0.0) {
+      if (reg_g > lambda_l1) {
+        reg_g -= lambda_l1;
+      } else if (reg_g < -lambda_l1) {
+        reg_g += lambda_l1;
+      } else {
+        reg_g = 0.0;
+      }
+    }
+    const double denom = fmax(sum_h + lambda_l2, min_denom);
+    out = -reg_g / denom;
+    if (max_delta_step > 0.0) {
+      if (out > max_delta_step) out = max_delta_step;
+      else if (out < -max_delta_step) out = -max_delta_step;
+    }
+  }
+  out_leaf_values_vec[pos] = out;
+  if (t == 0) {
+    out_leaf_value_scalar[leaf] = out;
+  }
+}
+
+void CUDASingleGPUTreeLearner::LaunchVectorRefitFullLeafSumsKernel(
+    const score_t* full_gradients, const score_t* full_hessians,
+    const data_size_t* data_indices, const data_size_t* leaf_data_start,
+    const data_size_t* leaf_num_data, const data_size_t num_data,
+    const int num_leaves, const int num_targets,
+    double* out_gh_sums) {
+  if (num_leaves <= 0 || num_targets <= 0) return;
+  const int block = 256;
+  const dim3 grid(static_cast<unsigned int>(num_leaves),
+                  static_cast<unsigned int>(std::min(num_targets, 65535)));
+  VectorRefitFullLeafSumsKernel<<<grid, block>>>(
+      full_gradients, full_hessians, data_indices, leaf_data_start, leaf_num_data,
+      num_data, num_leaves, num_targets, out_gh_sums);
+}
+
+void CUDASingleGPUTreeLearner::LaunchVectorRefitApplyLeafValuesKernel(
+    const double* gh_sums, const data_size_t* global_leaf_num_data,
+    const int num_leaves, const int num_targets,
+    const double lambda_l1, const double lambda_l2, const double max_delta_step,
+    const double min_sum_hessian_in_leaf,
+    double* out_leaf_values_vec, double* out_leaf_value_scalar) {
+  if (num_leaves <= 0 || num_targets <= 0) return;
+  const size_t total = static_cast<size_t>(num_leaves) * static_cast<size_t>(num_targets);
+  const int block = 256;
+  const int grid = static_cast<int>((total + block - 1) / block);
+  VectorRefitApplyLeafValuesKernel<<<grid, block>>>(
+      gh_sums, global_leaf_num_data, num_leaves, num_targets,
+      lambda_l1, lambda_l2, max_delta_step, min_sum_hessian_in_leaf,
+      out_leaf_values_vec, out_leaf_value_scalar);
 }
 
 }  // namespace Falcata
