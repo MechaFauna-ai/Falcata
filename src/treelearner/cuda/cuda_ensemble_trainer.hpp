@@ -158,6 +158,16 @@ class CUDAEnsembleTrainer {
  public:
   static constexpr int kMaxConcurrentSlots = 16;
 
+  /*! \brief Scale the concurrent slot ceiling on integrated GPUs by SM count (`clamp(sm_count / 4, 4, 16)`).
+   *  Discrete GPUs and devices with >= 64 SMs keep all 16 slots; 20-SM integrated GPUs (Jetson Thor) cap at 5 slots
+   *  for wave-scheduled ensembles and multiclass runs to reduce per-slot memory and contention overhead. */
+  static int ComputeMaxSlotsForSMCount(int sm_count, bool integrated) {
+    if (!integrated || sm_count <= 0) {
+      return kMaxConcurrentSlots;
+    }
+    return std::max(4, std::min(kMaxConcurrentSlots, sm_count / 4));
+  }
+
   CUDAEnsembleTrainer(const Dataset* train_data, const std::string& base_params,
                       const std::vector<EnsembleMemberSpec>& members,
                       const uint8_t* fold_ids,
@@ -494,6 +504,11 @@ class MultiGPUValidMeanBarrier {
     CUDAVector<int8_t> member_ef_residuals;
     // Saved per-member CEGB coupled/lazy usage state so shared slots never leak penalty history across members.
     CUDASingleGPUTreeLearner::CEGBHistorySnapshot saved_cegb_history;
+    // Saved per-member ColSampler RNG state so stateful bynode sampling (e.g. non-quantized oblivious trees)
+    // stays isolated across slot reassignments and wave switches even when members share feature_fraction_seed.
+    Random saved_col_sampler_random{0};
+    // Cached MemberNeedsSerialMulticlass(config) resolved via FalcataPlan::FromConfig(config).
+    bool needs_serial_multiclass = false;
 
     // Dynamic per-iteration bagging buffers (when config.bagging_fraction < 1.0 && bagging_freq > 0).
     CUDAVector<uint8_t> d_eff_row_mult;
@@ -526,7 +541,7 @@ class MultiGPUValidMeanBarrier {
     std::unique_ptr<CUDADartLeafCache> dart_cache;
   };
 
-  int EnsureSlots(int wanted);
+  int EnsureSlots(int wanted, int max_slots_cap = -1);
   size_t Reserve(size_t total) const;
   void InitMembers(const uint8_t* fold_ids, const uint8_t* base_row_mult, const uint8_t* base_exempt_fold);
   /*! \brief True for CV members (fold_ids given and spec.fold_id in [0, 255]), whatever their row policy. */
@@ -547,6 +562,7 @@ class MultiGPUValidMeanBarrier {
   const Dataset* train_data_;
   data_size_t num_data_ = 0;
   int gpu_device_id_ = 0;
+  int max_slots_ = kMaxConcurrentSlots;
   std::string base_params_;
   Config base_config_;
   ObjKind obj_kind_ = ObjKind::kRegressionL2;

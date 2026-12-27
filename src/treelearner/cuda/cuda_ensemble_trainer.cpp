@@ -118,7 +118,13 @@ bool MemberNeedsSerialMulticlass(const Config& cfg) {
   const bool has_nonquant_oblivious_bynode =
       (cfg.tree_growth == std::string("oblivious") && !cfg.use_quantized_grad &&
        cfg.feature_fraction_bynode < 1.0 - kEpsilon);
-  return has_cegb || has_nonquant_oblivious_bynode;
+  const bool has_sparse_oblique_bynode =
+      (cfg.split_axis == std::string("sparse_oblique") &&
+       cfg.feature_fraction_bynode < 1.0 - kEpsilon);
+  const bool has_unkeyed_leafwise_bynode =
+      (cfg.tree_growth != std::string("oblivious") && cfg.feature_fraction_bynode < 1.0 &&
+       (!cfg.interaction_constraints_vector.empty() || !FalcataPlan::FromConfig(cfg).level_bynode_masks));
+  return has_cegb || has_nonquant_oblivious_bynode || has_sparse_oblique_bynode || has_unkeyed_leafwise_bynode;
 }
 
 bool IsValidMetricKindForObjective(const int vmk, const int obj_kind_int) {
@@ -362,6 +368,15 @@ CUDAEnsembleTrainer::CUDAEnsembleTrainer(const Dataset* train_data, const std::s
 
   gpu_device_id_ = base_config_.gpu_device_id >= 0 ? base_config_.gpu_device_id : 0;
   SetCUDADevice(gpu_device_id_, __FILE__, __LINE__);
+  if (GetCUDAHardware(gpu_device_id_).integrated) {
+    int sm_count = 0;
+    if (FalcataTryDeviceSMCount(gpu_device_id_, kSMSiteEnsembleSlots, &sm_count)) {
+      max_slots_ = ComputeMaxSlotsForSMCount(sm_count, /*integrated=*/true);
+    } else {
+      Log::Warning("CUDAEnsembleTrainer: failed to query SM count on integrated device %d; using %d max slots",
+                   gpu_device_id_, kMaxConcurrentSlots);
+    }
+  }
 
   if (IsRegressionL2Objective(base_config_.objective)) {
     obj_kind_ = ObjKind::kRegressionL2;
@@ -441,6 +456,7 @@ CUDAEnsembleTrainer::CUDAEnsembleTrainer(const Dataset* train_data, const std::s
     }
     ms.spec = members[k];
     ms.config.Set(m_map);
+    ms.needs_serial_multiclass = MemberNeedsSerialMulticlass(ms.config);
     ms.tree_learner_config_key = BuildTreeLearnerConfigKey(m_map, ms.config, k);
     if (ms.config.use_quantized_grad != base_config_.use_quantized_grad ||
         ms.config.quant_mode != base_config_.quant_mode ||
@@ -1300,6 +1316,7 @@ void CUDAEnsembleTrainer::InitMembers(const uint8_t* fold_ids,
     MemberState& m = *members_[k];
     m.col_sampler.reset(new ColSampler(&m.config));
     m.col_sampler->SetTrainingData(train_data_);
+    m.saved_col_sampler_random = m.col_sampler->GetRandom();
     if (!m.spec.allowed_features.empty()) {
       const size_t expected_feats = static_cast<size_t>(train_data_->num_total_features());
       if (m.spec.allowed_features.size() != expected_feats) {
@@ -1529,9 +1546,11 @@ size_t CUDAEnsembleTrainer::Reserve(const size_t total) const {
   return std::max({size_t{1} << 30, total / 8, 2 * slot_tree_bytes_});
 }
 
-int CUDAEnsembleTrainer::EnsureSlots(const int wanted) {
-  const int capped = std::min(wanted, kMaxConcurrentSlots);
+int CUDAEnsembleTrainer::EnsureSlots(const int wanted, const int max_slots_cap) {
   SetCUDADevice(gpu_device_id_, __FILE__, __LINE__);
+  const int effective_cap =
+      (max_slots_cap > 0) ? std::min(max_slots_cap, kMaxConcurrentSlots) : max_slots_;
+  const int capped = std::min(wanted, effective_cap);
 
   // Prefer initializing slots with a normal (<= 256 leaves) member config when one exists so
   // EnsureSlots() never allocates idle giant-leaf histograms on slots >= max_large_slots.
@@ -1925,12 +1944,18 @@ void CUDAEnsembleTrainer::ConfigureSlotForMember(const int slot_idx, const int m
   if (prev_had_prefetch) {
     members_[prev_k]->prefetched_bag_iter = -1;
   }
-  if (prev_k >= 0 && prev_k < static_cast<int>(members_.size()) && slot->HasCEGBState()) {
+  if (prev_k >= 0 && prev_k < static_cast<int>(members_.size())) {
     MemberState& prev_m = *members_[prev_k];
-    if (prev_m.need_train && !prev_m.finished && prev_m.trained_iters < prev_m.max_iters) {
-      slot->SaveCEGBHistory(&prev_m.saved_cegb_history, stream);
-    } else {
-      prev_m.saved_cegb_history = CUDASingleGPUTreeLearner::CEGBHistorySnapshot{};
+    if (slot_trained_[slot_idx] != 0u &&
+        (obj_kind_ != ObjKind::kMulticlass || prev_m.needs_serial_multiclass)) {
+      prev_m.saved_col_sampler_random = slot->mutable_col_sampler()->GetRandom();
+    }
+    if (slot->HasCEGBState()) {
+      if (prev_m.need_train && !prev_m.finished && prev_m.trained_iters < prev_m.max_iters) {
+        slot->SaveCEGBHistory(&prev_m.saved_cegb_history, stream);
+      } else {
+        prev_m.saved_cegb_history = CUDASingleGPUTreeLearner::CEGBHistorySnapshot{};
+      }
     }
   }
   const bool use_member_ef_view = (obj_kind_ == ObjKind::kMulticlass && m.member_ef_residuals.Size() > 0);
@@ -1951,6 +1976,9 @@ void CUDAEnsembleTrainer::ConfigureSlotForMember(const int slot_idx, const int m
     if (any_member_has_mask_) {
       slot->SetAllowedFeatures(m.spec.allowed_features);
     }
+  }
+  if (obj_kind_ != ObjKind::kMulticlass || m.needs_serial_multiclass) {
+    slot->mutable_col_sampler()->SetRandom(m.saved_col_sampler_random);
   }
   if (slot->HasCEGBState()) {
     if (m.saved_cegb_history.valid) {
@@ -2097,7 +2125,13 @@ EnsembleTrainResult CUDAEnsembleTrainer::Train(const int num_iterations,
                            (es_mode == EnsembleEarlyStoppingMode::kMeanAcrossFolds);
   const bool use_per_fold_es = has_fold_masks_ && any_member_es &&
                                (es_mode == EnsembleEarlyStoppingMode::kPerFold);
-  const bool may_need_lockstep = (K > kMaxConcurrentSlots) && use_mean_es;
+  // Keep full kMaxConcurrentSlots for scalar mean-ES CV when K <= 16 so common 5/10-fold CV stays on the
+  // single-wave path without per-iteration slot eviction (which resets CUDA graphs and copies EF residuals).
+  const int effective_max_slots =
+      (obj_kind_ != ObjKind::kMulticlass && use_mean_es && K <= kMaxConcurrentSlots)
+          ? kMaxConcurrentSlots
+          : max_slots_;
+  const bool may_need_lockstep = (K > effective_max_slots) && use_mean_es;
   bool heterogeneous_duration = use_per_fold_es;
   if (!heterogeneous_duration && K > 1) {
     const int mi0 = (members_[0]->spec.max_iterations > 0) ? members_[0]->spec.max_iterations : num_iterations;
@@ -2114,19 +2148,19 @@ EnsembleTrainResult CUDAEnsembleTrainer::Train(const int num_iterations,
       }
     }
   }
-  // Dynamic work-stealing saturates all min(K, kMaxConcurrentSlots) slots for heterogeneous runs
-  // (per-fold ES or mixed depths/iterations), class-parallel multiclass saturates min(K * C, kMaxConcurrentSlots)
-  // slots, while homogeneous fixed-round scalar runs use balanced waves (e.g. K=20 -> 2 full waves of 10).
-  const int min_waves = (K + kMaxConcurrentSlots - 1) / kMaxConcurrentSlots;
+  // Dynamic work-stealing saturates all min(K, effective_max_slots) slots for heterogeneous runs
+  // (per-fold ES or mixed depths/iterations), class-parallel multiclass saturates min(K * C, max_slots_)
+  // slots, while homogeneous fixed-round scalar runs use balanced waves (e.g. K=20 -> 2 waves of 10 or 4 of 5).
+  const int min_waves = (K + effective_max_slots - 1) / effective_max_slots;
   int wanted_slots = (!may_need_lockstep && heterogeneous_duration)
-                         ? std::min(K, kMaxConcurrentSlots)
+                         ? std::min(K, effective_max_slots)
                          : ((K + min_waves - 1) / min_waves);
   if (obj_kind_ == ObjKind::kMulticlass) {
     int64_t total_mc_slots = 0;
     for (int k = 0; k < K; ++k) {
-      total_mc_slots += MemberNeedsSerialMulticlass(members_[k]->config) ? 1 : num_class_;
+      total_mc_slots += members_[k]->needs_serial_multiclass ? 1 : num_class_;
     }
-    wanted_slots = static_cast<int>(std::min<int64_t>(total_mc_slots, kMaxConcurrentSlots));
+    wanted_slots = static_cast<int>(std::min<int64_t>(total_mc_slots, effective_max_slots));
   }
   // Compute AP evaluation requirements BEFORE EnsureSlots() so per-slot gather buffers participate
   // in VRAM budgeting and OOM rollback, and stay unallocated when no member evaluates AP.
@@ -2167,7 +2201,7 @@ EnsembleTrainResult CUDAEnsembleTrainer::Train(const int num_iterations,
       }
     }
   }
-  const int S = EnsureSlots(wanted_slots);
+  const int S = EnsureSlots(wanted_slots, effective_max_slots);
   if (requested_ap_valid_cnt_ > 0) {
     for (int s = 0; s < S; ++s) {
       slot_binary_rank_ws_[static_cast<size_t>(s)]->Reserve(static_cast<data_size_t>(requested_ap_valid_cnt_));
@@ -2757,6 +2791,7 @@ EnsembleTrainResult CUDAEnsembleTrainer::Train(const int num_iterations,
       cudaStream_t prev_stream = slots_[s]->multiclass_exec_stream();
       SynchronizeCUDAStream(prev_stream, __FILE__, __LINE__);
       MemberState& prev_m = *members_[prev_k];
+      prev_m.saved_col_sampler_random = slots_[s]->mutable_col_sampler()->GetRandom();
       if (prev_m.need_train && !prev_m.finished && prev_m.trained_iters < prev_m.max_iters) {
         slots_[s]->SaveDiscretizerErrorFeedback(&prev_m.saved_ef_residuals, prev_stream);
         if (slots_[s]->HasCEGBState()) {
@@ -2986,7 +3021,7 @@ EnsembleTrainResult CUDAEnsembleTrainer::Train(const int num_iterations,
   int completed_iters = 0;
 
   if (obj_kind_ == ObjKind::kMulticlass) {
-    // Class-parallel event-driven multi-stream multiclass execution across S = min(K * C, kMaxConcurrentSlots)
+    // Class-parallel event-driven multi-stream multiclass execution across S = min(K * C, effective_max_slots)
     // slots (supports K <= S and K > S, both mean and per-fold ES, deferred valid-loss D2H when ES is off,
     // dynamic bagging, oblivious & leaf-wise trees, and TimeSeriesSplit).
     const bool use_shared_col =
@@ -3090,8 +3125,9 @@ EnsembleTrainResult CUDAEnsembleTrainer::Train(const int num_iterations,
         std::vector<int> member_slot_cap(static_cast<size_t>(B), num_class_);
         int giant_slots_used = 0;
         for (int b = 0; b < B; ++b) {
-          const auto& cfg_b = members_[batch_members[static_cast<size_t>(b)]]->config;
-          if (MemberNeedsSerialMulticlass(cfg_b)) {
+          const auto& mb = *members_[batch_members[static_cast<size_t>(b)]];
+          const auto& cfg_b = mb.config;
+          if (mb.needs_serial_multiclass) {
             member_slot_cap[static_cast<size_t>(b)] = 1;
           }
           if (cfg_b.num_leaves > kTrainGiantLeafThreshold) {
@@ -3141,10 +3177,10 @@ EnsembleTrainResult CUDAEnsembleTrainer::Train(const int num_iterations,
           }
         }
 
-        // 2. Save CEGB history for any slot whose active CEGB member is being evicted or moved to a different slot,
-        //    then configure all used slots (preserving slot_config_owner_ across same-shape switches so
-        //    ConfigureSlotForMember keeps captured CUDA graphs hot via RebindSameShapeConfig, while
-        //    per-member member_ef_residuals views keep exact per-class EF residuals with zero copies).
+        // 2. Save CEGB history and serial ColSampler RNG state for any slot whose active member is being evicted or
+        //    moved to a different slot, then configure all used slots (preserving slot_config_owner_ across same-shape
+        //    non-serial switches so ConfigureSlotForMember keeps captured CUDA graphs hot via RebindSameShapeConfig,
+        //    while per-member member_ef_residuals views keep exact per-class EF residuals with zero copies).
         {
           const int num_slots_mc = static_cast<int>(slots_.size());
           std::vector<int> incoming_slot_mc(members_.size(), -1);
@@ -3156,7 +3192,13 @@ EnsembleTrainResult CUDAEnsembleTrainer::Train(const int num_iterations,
           }
           for (int s = 0; s < num_slots_mc; ++s) {
             const int prev_k = slot_config_owner_[s];
-            if (prev_k < 0 || prev_k >= static_cast<int>(members_.size()) || !slots_[s]->HasCEGBState()) {
+            if (prev_k < 0 || prev_k >= static_cast<int>(members_.size())) {
+              continue;
+            }
+            MemberState& prev_m = *members_[prev_k];
+            const bool serial = prev_m.needs_serial_multiclass;
+            const bool has_cegb = slots_[s]->HasCEGBState();
+            if (!serial && !has_cegb) {
               continue;
             }
             const int next_on_s = (s < used_slots) ? slot_to_member[static_cast<size_t>(s)] : -1;
@@ -3168,11 +3210,15 @@ EnsembleTrainResult CUDAEnsembleTrainer::Train(const int num_iterations,
             }
             cudaStream_t prev_stream = slots_[s]->multiclass_exec_stream();
             SynchronizeCUDAStream(prev_stream, __FILE__, __LINE__);
-            MemberState& prev_m = *members_[prev_k];
-            if (prev_m.need_train && !prev_m.finished && prev_m.trained_iters < prev_m.max_iters) {
-              slots_[s]->SaveCEGBHistory(&prev_m.saved_cegb_history, prev_stream);
-            } else {
-              prev_m.saved_cegb_history = CUDASingleGPUTreeLearner::CEGBHistorySnapshot{};
+            if (serial && slot_trained_[s] != 0u) {
+              prev_m.saved_col_sampler_random = slots_[s]->mutable_col_sampler()->GetRandom();
+            }
+            if (has_cegb) {
+              if (prev_m.need_train && !prev_m.finished && prev_m.trained_iters < prev_m.max_iters) {
+                slots_[s]->SaveCEGBHistory(&prev_m.saved_cegb_history, prev_stream);
+              } else {
+                prev_m.saved_cegb_history = CUDASingleGPUTreeLearner::CEGBHistorySnapshot{};
+              }
             }
             slot_config_owner_[s] = -1;
           }
