@@ -5018,6 +5018,16 @@ def _has_metal_predictor() -> bool:
     return _METAL_PREDICTOR_USABLE
 
 
+def _resolve_device_type(device_type: Any) -> str:
+    """Resolve and canonicalize ``device_type`` via native C API ``FLC_ResolveDeviceType``."""
+    raw = "" if device_type is None else str(device_type)
+    out_len = ctypes.c_int64(0)
+    _safe_call(_LIB.FLC_ResolveDeviceType(_c_str(raw), ctypes.c_int64(0), ctypes.byref(out_len), None))
+    buf = ctypes.create_string_buffer(int(out_len.value))
+    _safe_call(_LIB.FLC_ResolveDeviceType(_c_str(raw), ctypes.c_int64(out_len.value), ctypes.byref(out_len), buf))
+    return buf.value.decode("utf-8")
+
+
 def _gpu_device_key(kwargs: Dict[str, Any]) -> int:
     """Return the ``gpu_device_id`` of a prediction's parameters, or -1 (the current device) when none is given."""
     for alias in _ConfigAliases.get("gpu_device_id"):
@@ -10650,14 +10660,17 @@ def predict_many(
     num_iteration: Any = None,
     raw_score: bool = False,
     deterministic: bool = False,
+    device: Optional[str] = None,
     **kwargs: Any,
 ) -> List[Any]:
-    """Predict with several boosters on the GPU, in as few launches as possible.
+    """Predict with several boosters on the GPU (CUDA or Apple Silicon Metal).
 
     Each job is one booster on one input, and gets exactly what
-    ``booster.predict(data, device="cuda", start_iteration=..., num_iteration=..., raw_score=..., deterministic=...)``
-    returns for it; in the default summation mode the jobs share kernel launches, which is what makes many small
-    predictions fast. Needs a CUDA build and a GPU (an error otherwise).
+    ``booster.predict(data, device=..., start_iteration=..., num_iteration=..., raw_score=..., deterministic=...)``
+    returns for it. On CUDA, jobs share kernel launches in the default summation mode (minimizing launch
+    overhead for many small predictions). On Apple Silicon with a Metal build, ``device="metal"`` or
+    ``device=None`` (when CUDA is unavailable) runs each job natively on the Metal GPU through
+    ``FLC_BoostersPredictForMatMetal`` with zero-copy unified-memory input reads.
 
     Parameters
     ----------
@@ -10665,9 +10678,9 @@ def predict_many(
         The booster of each job; one booster may appear in several jobs (e.g. at several ``num_iteration``).
     data : 2-D array, or list of 2-D arrays
         One input for every job, or one per job: all numpy arrays (the results are numpy arrays), or all device
-        arrays (CuPy, PyTorch, any ``__cuda_array_interface__``) on one GPU (the results are device arrays of the
+        arrays (CuPy, PyTorch, any ``__cuda_array_interface__``) on one CUDA GPU (the results are device arrays of the
         same library). The inputs of one call are all float32 or all float64; other dtypes are read as float32.
-        An input given to several jobs is copied to the device once.
+        An input given to several jobs is copied to the device once on CUDA and read zero-copy on unified-memory Metal.
     start_iteration : int or list of int, optional (default=0)
         For every job, or per job, as in ``Booster.predict``.
     num_iteration : int, None, or list of them, optional (default=None)
@@ -10678,6 +10691,8 @@ def predict_many(
     deterministic : bool, optional (default=False)
         As in ``Booster.predict``: True adds each output's leaf values in tree order (bit-identical to the CPU
         predictor); its jobs then run one after the other.
+    device : {'cuda', 'gpu', 'metal', None}, optional (default=None)
+        GPU backend to use. ``None`` selects CUDA when usable, else Metal on Apple Silicon.
     **kwargs
         Other parameters for the prediction, shared by every job (``predict_disable_shape_check``,
         ``gpu_device_id``).
@@ -10687,12 +10702,12 @@ def predict_many(
     results : list
         One prediction per job, in the order of ``boosters``.
     """
+    if device is not None and device not in ("cuda", "gpu", "metal"):
+        raise ValueError(f"predict_many: device must be None, 'cuda', 'gpu', or 'metal', got {device!r}")
     boosters = list(boosters)
     n = len(boosters)
     if n == 0:
         return []
-    if not _cuda_predictor_usable():
-        raise FalcataError("predict_many needs the CUDA predictor: a CUDA build of Falcata and a usable GPU")
     inputs = list(data) if isinstance(data, (list, tuple)) else [data] * n
     starts = list(start_iteration) if isinstance(start_iteration, (list, tuple)) else [start_iteration] * n
     nums = list(num_iteration) if isinstance(num_iteration, (list, tuple)) else [num_iteration] * n
@@ -10703,6 +10718,27 @@ def predict_many(
         )
     first_cai = getattr(inputs[0], "__cuda_array_interface__", None)
     on_device = first_cai is not None
+    if device == "metal":
+        if on_device:
+            raise ValueError("predict_many(device='metal') cannot read a CUDA device array: copy it to the host first")
+        if not _has_metal_predictor():
+            raise FalcataError(
+                "predict_many(device='metal') needs the Metal predictor: a Metal build of Falcata and a Metal GPU"
+            )
+        backend = "metal"
+    elif device in ("cuda", "gpu") or on_device:
+        if not _cuda_predictor_usable():
+            raise FalcataError("predict_many needs the CUDA predictor: a CUDA build of Falcata and a usable GPU")
+        backend = "cuda"
+    else:
+        if _cuda_predictor_usable():
+            backend = "cuda"
+        elif _has_metal_predictor():
+            backend = "metal"
+        else:
+            raise FalcataError(
+                "predict_many needs the CUDA or Metal predictor: a CUDA/Metal build of Falcata and a usable GPU"
+            )
     prepared: Dict[int, Tuple[Any, int, int, int, int, int, int]] = {}
     parts = []
     stream = 0
@@ -10767,34 +10803,60 @@ def predict_many(
             )
     c_nrow = (ctypes.c_int32 * n)(*[p[3] for p in parts])
     c_ncol = (ctypes.c_int32 * n)(*[p[4] for p in parts])
-    c_rs = (ctypes.c_int32 * n)(*[p[5] for p in parts])
-    c_cs = (ctypes.c_int32 * n)(*[p[6] for p in parts])
     c_start = (ctypes.c_int * n)(*[r[0] for r in resolved])
     c_num = (ctypes.c_int * n)(*[r[1] for r in resolved])
-    ptrs = [int(o.__cuda_array_interface__["data"][0]) if on_device else o.ctypes.data for o in outs]
-    c_out = (ctypes.c_void_p * n)(*ptrs)
     c_len = (ctypes.c_int64 * n)()
-    _safe_call(
-        _LIB.FLC_BoostersPredictForMatCUDA(
-            ctypes.c_int(n),
-            c_handles,
-            c_data,
-            ctypes.c_int(codes.pop()),
-            c_nrow,
-            c_ncol,
-            c_rs,
-            c_cs,
-            ctypes.c_int(1 if on_device else 0),
-            ctypes.c_void_p(stream),
-            ctypes.c_int(predict_type),
-            c_start,
-            c_num,
-            _c_str(_param_dict_to_str(kwargs)),
-            ctypes.c_int(1 if deterministic else 0),
-            c_out,
-            c_len,
+    dtype_code = codes.pop()
+    param_cstr = _c_str(_param_dict_to_str(kwargs))
+    if backend == "metal":
+        c_is_row_major = (ctypes.c_int * n)(*[1 if p[0].flags["C_CONTIGUOUS"] else 0 for p in parts])
+        c_out_metal = (ctypes.POINTER(ctypes.c_double) * n)(
+            *[o.ctypes.data_as(ctypes.POINTER(ctypes.c_double)) for o in outs]
         )
-    )
+        _safe_call(
+            _LIB.FLC_BoostersPredictForMatMetal(
+                ctypes.c_int(n),
+                c_handles,
+                c_data,
+                ctypes.c_int(dtype_code),
+                c_nrow,
+                c_ncol,
+                c_is_row_major,
+                ctypes.c_int(predict_type),
+                c_start,
+                c_num,
+                param_cstr,
+                ctypes.c_int(1 if deterministic else 0),
+                c_out_metal,
+                c_len,
+            )
+        )
+    else:
+        c_rs = (ctypes.c_int32 * n)(*[p[5] for p in parts])
+        c_cs = (ctypes.c_int32 * n)(*[p[6] for p in parts])
+        ptrs = [int(o.__cuda_array_interface__["data"][0]) if on_device else o.ctypes.data for o in outs]
+        c_out = (ctypes.c_void_p * n)(*ptrs)
+        _safe_call(
+            _LIB.FLC_BoostersPredictForMatCUDA(
+                ctypes.c_int(n),
+                c_handles,
+                c_data,
+                ctypes.c_int(dtype_code),
+                c_nrow,
+                c_ncol,
+                c_rs,
+                c_cs,
+                ctypes.c_int(1 if on_device else 0),
+                ctypes.c_void_p(stream),
+                ctypes.c_int(predict_type),
+                c_start,
+                c_num,
+                param_cstr,
+                ctypes.c_int(1 if deterministic else 0),
+                c_out,
+                c_len,
+            )
+        )
     for i in range(n):
         if c_len[i] != parts[i][3] * widths[i]:
             raise FalcataError(f"predict_many: job {i} wrote {c_len[i]} values, expected {parts[i][3] * widths[i]}")

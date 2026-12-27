@@ -13,7 +13,16 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
 import numpy as np
 
-from .basic import Booster, Dataset, FalcataError, _c_str, _ConfigAliases, _safe_call
+from .basic import (
+    Booster,
+    Dataset,
+    FalcataError,
+    _c_str,
+    _ConfigAliases,
+    _param_dict_to_str,
+    _resolve_device_type,
+    _safe_call,
+)
 from .callback import early_stopping
 from .cat_ctr import CatCTRPool, _encode_dataframe_for_ctr
 from .compat import PANDAS_INSTALLED, _is_scipy_spmatrix, pd_DataFrame
@@ -521,9 +530,41 @@ def _has_nonfinite_inf(X: Any) -> bool:
     return bool(np.issubdtype(arr.dtype, np.floating) and np.isinf(arr).any())
 
 
+def _resolve_diverse_device_type(device_type: Any) -> str:
+    """Resolve ``device_type`` via native C API ``FLC_ResolveDeviceType``."""
+    return _resolve_device_type(device_type)
+
+
+def _resolve_spec_device_native(requested_device: Any, spec_params: Dict[str, Any]) -> str:
+    """Resolve effective device for a single family/spec via native C API ``FLC_EnsembleResolveSpecDevice``."""
+    req = "" if requested_device is None else str(requested_device)
+    pstr = _param_dict_to_str(spec_params)
+    out_len = ctypes.c_int64(0)
+    _safe_call(
+        _LIB.FLC_EnsembleResolveSpecDevice(
+            _c_str(req),
+            _c_str(pstr),
+            ctypes.c_int64(0),
+            ctypes.byref(out_len),
+            None,
+        )
+    )
+    buf = ctypes.create_string_buffer(int(out_len.value))
+    _safe_call(
+        _LIB.FLC_EnsembleResolveSpecDevice(
+            _c_str(req),
+            _c_str(pstr),
+            ctypes.c_int64(out_len.value),
+            ctypes.byref(out_len),
+            buf,
+        )
+    )
+    return buf.value.decode("utf-8")
+
+
 def _base_params_disallow_gbdt_pl(canon_base: Dict[str, Any], default_device_type: str) -> bool:
     """Return True when base_params set any option rejected by linear_split_gain=true in C++ Config."""
-    dev = str(canon_base.get("device_type", default_device_type)).strip().lower()
+    dev = _resolve_diverse_device_type(canon_base.get("device_type", default_device_type))
     mvp = str(canon_base.get("missing_value_policy", "default_direction")).strip().lower()
     dss = str(canon_base.get("data_sample_strategy", "bagging")).strip().lower()
     return (
@@ -548,7 +589,7 @@ def _base_params_disallow_gbdt_pl(canon_base: Dict[str, Any], default_device_typ
 
 def _base_params_disallow_sparse_oblique(canon_base: Dict[str, Any], default_device_type: str) -> bool:
     """Return True when base_params set any option rejected by split_axis=sparse_oblique in C++ Config."""
-    dev = str(canon_base.get("device_type", default_device_type)).strip().lower()
+    dev = _resolve_diverse_device_type(canon_base.get("device_type", default_device_type))
     mvp = str(canon_base.get("missing_value_policy", "default_direction")).strip().lower()
     era = str(canon_base.get("era_split_mode", "none")).strip().lower()
     qmode = str(canon_base.get("quant_mode", "none")).strip().lower()
@@ -571,7 +612,7 @@ def _base_params_disallow_sparse_oblique(canon_base: Dict[str, Any], default_dev
         or bool(canon_base.get("cegb_penalty_feature_lazy"))
         or bool(canon_base.get("cegb_penalty_feature_coupled"))
         or _parse_bool_param(canon_base.get("extra_trees", False))
-        or (_parse_bool_param(canon_base.get("deterministic", False)) and dev != "cpu")
+        or (_parse_bool_param(canon_base.get("deterministic", False)) and dev not in ("cpu", "metal"))
         or _parse_bool_param(canon_base.get("use_quantized_grad", False))
         or (qmode not in ("", "none"))
         or (mvp not in ("", "default_direction"))
@@ -907,17 +948,29 @@ def _checked_c_int64(val: int, name: str) -> ctypes.c_int64:
     return ctypes.c_int64(iv)
 
 
-def _auto_max_bin_native(n_rows: int, n_features: int, *, is_cuda: bool = False) -> int:
-    """Query native C++ ``FLC_EnsembleAutoMaxBin`` for adaptive histogram bin count."""
+def _auto_max_bin_native(
+    n_rows: int, n_features: int, *, is_cuda: bool = False, device_type: Optional[str] = None
+) -> int:
+    """Query native C++ ``FLC_EnsembleAutoMaxBinEx`` / ``FLC_EnsembleAutoMaxBin`` for adaptive histogram bin count."""
     out = ctypes.c_int(255)
-    _safe_call(
-        _LIB.FLC_EnsembleAutoMaxBin(
-            _checked_c_int64(n_rows, "n_rows"),
-            _checked_c_int(n_features, "n_features"),
-            ctypes.c_int(1 if is_cuda else 0),
-            ctypes.byref(out),
+    if device_type is not None:
+        _safe_call(
+            _LIB.FLC_EnsembleAutoMaxBinEx(
+                _checked_c_int64(n_rows, "n_rows"),
+                _checked_c_int(n_features, "n_features"),
+                _c_str(str(device_type)),
+                ctypes.byref(out),
+            )
         )
-    )
+    else:
+        _safe_call(
+            _LIB.FLC_EnsembleAutoMaxBin(
+                _checked_c_int64(n_rows, "n_rows"),
+                _checked_c_int(n_features, "n_features"),
+                ctypes.c_int(1 if is_cuda else 0),
+                ctypes.byref(out),
+            )
+        )
     return int(out.value)
 
 
@@ -1064,11 +1117,13 @@ def _sparse_pruned_specs_native(
     min_class_count: int = 0,
     num_boost_round: int = 500,
     early_stopping_rounds: int = 50,
+    device_type: Optional[str] = None,
 ) -> List[ModelSpec]:
-    """Query native C++ ``FLC_EnsembleSparsePrunedFamilies`` for family-masked sparse-pruned specs."""
+    """Query native C++ ``FLC_EnsembleSparsePrunedFamiliesEx`` for family-masked sparse-pruned specs."""
+    dev_str = "" if device_type is None else str(device_type)
     out_len = ctypes.c_int64(0)
     _safe_call(
-        _LIB.FLC_EnsembleSparsePrunedFamilies(
+        _LIB.FLC_EnsembleSparsePrunedFamiliesEx(
             _c_str(task),
             _c_str(preset),
             ctypes.c_int(1 if include_imbalanced else 0),
@@ -1077,6 +1132,7 @@ def _sparse_pruned_specs_native(
             _checked_c_int64(min_class_count, "min_class_count"),
             _checked_c_int(num_boost_round, "num_boost_round"),
             _checked_c_int(early_stopping_rounds, "early_stopping_rounds"),
+            _c_str(dev_str),
             ctypes.c_int64(0),
             ctypes.byref(out_len),
             None,
@@ -1084,7 +1140,7 @@ def _sparse_pruned_specs_native(
     )
     buf = ctypes.create_string_buffer(int(out_len.value))
     _safe_call(
-        _LIB.FLC_EnsembleSparsePrunedFamilies(
+        _LIB.FLC_EnsembleSparsePrunedFamiliesEx(
             _c_str(task),
             _c_str(preset),
             ctypes.c_int(1 if include_imbalanced else 0),
@@ -1093,6 +1149,7 @@ def _sparse_pruned_specs_native(
             _checked_c_int64(min_class_count, "min_class_count"),
             _checked_c_int(num_boost_round, "num_boost_round"),
             _checked_c_int(early_stopping_rounds, "early_stopping_rounds"),
+            _c_str(dev_str),
             ctypes.c_int64(out_len.value),
             ctypes.byref(out_len),
             buf,
@@ -1110,11 +1167,13 @@ def _no_interaction_specs_native(
     min_class_count: int = 0,
     num_boost_round: int = 500,
     early_stopping_rounds: int = 50,
+    device_type: Optional[str] = None,
 ) -> List[ModelSpec]:
-    """Query native C++ ``FLC_EnsembleNoInteractionFamilies`` for interaction-masked specs."""
+    """Query native C++ ``FLC_EnsembleNoInteractionFamiliesEx`` for interaction-masked specs."""
+    dev_str = "" if device_type is None else str(device_type)
     out_len = ctypes.c_int64(0)
     _safe_call(
-        _LIB.FLC_EnsembleNoInteractionFamilies(
+        _LIB.FLC_EnsembleNoInteractionFamiliesEx(
             _c_str(task),
             _c_str(preset),
             _checked_c_int64(n_rows, "n_rows"),
@@ -1122,6 +1181,7 @@ def _no_interaction_specs_native(
             _checked_c_int64(min_class_count, "min_class_count"),
             _checked_c_int(num_boost_round, "num_boost_round"),
             _checked_c_int(early_stopping_rounds, "early_stopping_rounds"),
+            _c_str(dev_str),
             ctypes.c_int64(0),
             ctypes.byref(out_len),
             None,
@@ -1129,7 +1189,7 @@ def _no_interaction_specs_native(
     )
     buf = ctypes.create_string_buffer(int(out_len.value))
     _safe_call(
-        _LIB.FLC_EnsembleNoInteractionFamilies(
+        _LIB.FLC_EnsembleNoInteractionFamiliesEx(
             _c_str(task),
             _c_str(preset),
             _checked_c_int64(n_rows, "n_rows"),
@@ -1137,6 +1197,7 @@ def _no_interaction_specs_native(
             _checked_c_int64(min_class_count, "min_class_count"),
             _checked_c_int(num_boost_round, "num_boost_round"),
             _checked_c_int(early_stopping_rounds, "early_stopping_rounds"),
+            _c_str(dev_str),
             ctypes.c_int64(out_len.value),
             ctypes.byref(out_len),
             buf,
@@ -1368,12 +1429,14 @@ def default_diverse_specs(
     num_boost_round: int = 500,
     early_stopping_rounds: int = 50,
     selector: Optional[str] = None,
+    device_type: Optional[str] = None,
 ) -> List[ModelSpec]:
     """Return a curated diverse zoo of Falcata tree families from the C++ catalog.
 
     When ``n_rows > 0`` and training fold size ``round(n_rows * (nfold - 1) / nfold) < 5000``,
-    the C++ catalog (``FLC_EnsembleDiverseFamiliesAdaptiveEx``) applies native small-N leaf and
-    regularization scaling, appends ``gbdt_small_n_fine``, and gates top-tail ASL families by ``selector``.
+    the C++ catalog (``FLC_EnsembleDiverseFamiliesAdaptiveEx2``) applies native small-N leaf and
+    regularization scaling, appends ``gbdt_small_n_fine``, gates top-tail ASL families by ``selector``,
+    and filters families unsupported by ``device_type`` (e.g., oblivious/local-imputation on ``"metal"``).
 
     Parameters
     ----------
@@ -1404,15 +1467,18 @@ def default_diverse_specs(
         Selector name forwarded to native selector-aware ASL gating. ``None``, ``""``, or PR-AUC selectors
         (``"pr_auc_blend"``, ``"caruana_pr_auc"``, ``"caruana_pr_auc_calibrated"``) retain top-tail ASL
         families; ROC-AUC and LogLoss selectors omit them to preserve full-curve calibration.
+    device_type : str or None, default=None
+        Optional target device type forwarded to native C++ family filtering.
     """
     if task not in ("binary", "regression", "multiclass"):
         raise ValueError(f"task must be 'binary', 'regression', or 'multiclass', got {task!r}")
     if preset not in ("fast", "standard", "automl", "max", "tabarena"):
         raise ValueError(f"preset must be 'fast', 'standard', 'automl', 'max', or 'tabarena', got {preset!r}")
     sel_str = "" if selector is None else str(selector)
+    dev_str = "" if device_type is None else str(device_type)
     out_len = ctypes.c_int64(0)
     _safe_call(
-        _LIB.FLC_EnsembleDiverseFamiliesAdaptiveEx(
+        _LIB.FLC_EnsembleDiverseFamiliesAdaptiveEx2(
             _c_str(task),
             _c_str(preset),
             ctypes.c_int(1 if has_categoricals else 0),
@@ -1425,6 +1491,7 @@ def default_diverse_specs(
             ctypes.c_int(int(num_boost_round)),
             ctypes.c_int(int(early_stopping_rounds)),
             _c_str(sel_str),
+            _c_str(dev_str),
             ctypes.c_int64(0),
             ctypes.byref(out_len),
             None,
@@ -1432,7 +1499,7 @@ def default_diverse_specs(
     )
     buf = ctypes.create_string_buffer(int(out_len.value))
     _safe_call(
-        _LIB.FLC_EnsembleDiverseFamiliesAdaptiveEx(
+        _LIB.FLC_EnsembleDiverseFamiliesAdaptiveEx2(
             _c_str(task),
             _c_str(preset),
             ctypes.c_int(1 if has_categoricals else 0),
@@ -1445,6 +1512,7 @@ def default_diverse_specs(
             ctypes.c_int(int(num_boost_round)),
             ctypes.c_int(int(early_stopping_rounds)),
             _c_str(sel_str),
+            _c_str(dev_str),
             ctypes.c_int64(out_len.value),
             ctypes.byref(out_len),
             buf,
@@ -2718,7 +2786,7 @@ class DiverseEnsemble:
                 stacklevel=3,
             )
             return None, None
-        dev = "cpu" if str(self.device_type).strip().lower() == "cpu" else "auto"
+        dev = "cpu" if _resolve_diverse_device_type(self.device_type) in ("cpu", "metal") else "auto"
         keep, exempt, _, _ = find_tomek_links_cv(
             X_num, y_arr, fold_ids, standardize=True, remove="majority", device=dev
         )
@@ -3423,7 +3491,12 @@ class DiverseEnsemble:
         else:
             self.num_class_ = 1
             base_params.setdefault("objective", "binary" if self.task == "binary" else "regression")
-        base_params.setdefault("device_type", self.device_type)
+        eff_device = _resolve_diverse_device_type(self.device_type)
+        if "device_type" in base_params and str(base_params["device_type"]).strip().lower() == "auto":
+            base_params["device_type"] = eff_device
+        base_params.setdefault("device_type", eff_device)
+        self.effective_device_type_ = _resolve_diverse_device_type(base_params["device_type"])
+        base_params["device_type"] = self.effective_device_type_
         base_params.setdefault("feature_pre_filter", False)
         base_params.setdefault("verbose", -1)
         raw_has_cats, raw_cat_indices, raw_cat_cards, promotable_bin_indices, cat_spec_unparsed = (
@@ -3617,6 +3690,7 @@ class DiverseEnsemble:
                 num_boost_round=self.num_boost_round,
                 early_stopping_rounds=self.early_stopping_rounds,
                 selector=self.selector,
+                device_type=self.effective_device_type_,
             )
             self.small_n_applied_ = any(sp.name == "gbdt_small_n_fine" for sp in self.specs_)
             lin_obj = (
@@ -3719,7 +3793,7 @@ class DiverseEnsemble:
                     for sp_so in so_specs:
                         sp_so.params.pop("min_sum_hessian_in_leaf", None)
                 self.specs_.extend(so_specs)
-            dev_str = str(canon_base.get("device_type", self.device_type)).strip().lower()
+            dev_str = _resolve_diverse_device_type(canon_base.get("device_type", self.device_type))
             qmode_str = str(canon_base.get("quant_mode", "")).strip().lower()
             det_flag = _parse_bool_param(canon_base.get("deterministic", False))
             disallow_oblivious = (
@@ -4274,13 +4348,13 @@ class DiverseEnsemble:
         has_explicit_max_bin = any(alias in ds_params for alias in _ConfigAliases.get("max_bin"))
         self.auto_max_bin_ = None
         if self.auto_max_bin and not has_explicit_max_bin and self._n_raw_features is not None:
-            eff_dev = str(self.device_type).strip().lower()
+            eff_dev = _resolve_diverse_device_type(self.device_type)
             for dev_alias in _ConfigAliases.get("device_type"):
                 if dev_alias in ds_params and ds_params[dev_alias] is not None:
-                    eff_dev = str(ds_params[dev_alias]).strip().lower()
+                    eff_dev = _resolve_diverse_device_type(ds_params[dev_alias])
                     break
             is_cuda_dev = eff_dev in ("cuda", "gpu")
-            auto_mb = _auto_max_bin_native(n_rows, self._n_raw_features, is_cuda=is_cuda_dev)
+            auto_mb = _auto_max_bin_native(n_rows, self._n_raw_features, device_type=eff_dev)
             if is_cuda_dev and auto_mb > 255 and cat_indices:
                 # Raising max_bin above 255 also raises categorical retention in BinMapper unless
                 # max_cat_bins caps categoricals to <= 255 (keeping 8-bit CUDARowData and <=256-bin
@@ -4367,6 +4441,7 @@ class DiverseEnsemble:
                         min_class_count=min_cls_n,
                         num_boost_round=self.num_boost_round,
                         early_stopping_rounds=self.early_stopping_rounds,
+                        device_type=self.effective_device_type_,
                     )
                     if "min_sum_hessian_in_leaf" in base_params:
                         for sp_s in sp_specs:
@@ -4393,6 +4468,7 @@ class DiverseEnsemble:
                     min_class_count=min_cls_n,
                     num_boost_round=self.num_boost_round,
                     early_stopping_rounds=self.early_stopping_rounds,
+                    device_type=self.effective_device_type_,
                 )
                 if "min_sum_hessian_in_leaf" in base_params:
                     for sp_ni in no_fi_specs:
@@ -5267,6 +5343,9 @@ class DiverseEnsemble:
         if sparse_oblique_indices:
             so_ds_params = dict(ds_params)
             so_ds_params["split_axis"] = "sparse_oblique"
+            so_ds_params["device_type"] = _resolve_spec_device_native(
+                so_ds_params.get("device_type", self.device_type), {"split_axis": "sparse_oblique"}
+            )
             ds_so = Dataset(
                 X_train_unified,
                 label=y_arr,
@@ -5428,6 +5507,9 @@ class DiverseEnsemble:
                     )
             lin_ds_params = dict(ds_params)
             lin_ds_params["linear_tree"] = True
+            lin_ds_params["device_type"] = _resolve_spec_device_native(
+                lin_ds_params.get("device_type", self.device_type), {"linear_tree": True}
+            )
             ds_lin = Dataset(
                 X_train_unified,
                 label=y_arr,
@@ -6698,7 +6780,7 @@ class DiverseEnsemble:
             "bagging_fraction": 0.8,
             "bagging_freq": 1,
             "boost_from_average": False,
-            "device_type": base_params.get("device_type", self.device_type),
+            "device_type": _resolve_diverse_device_type(base_params.get("device_type", self.device_type)),
             "seed": self.seed + 7919,
             "verbose": -1,
         }
