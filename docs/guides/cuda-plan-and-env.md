@@ -37,6 +37,7 @@ The **only** keys that can change the trained model are explicitly marked below:
 | `nonquant_host_fixed` | `on` | Uses fixed-point histograms for host-launched non-quantized levels instead of the slow double-slot construct (can differ in last bits). |
 | `warp_find_fp32` | `on` | Routes `cuda_precision=fp32` quantized split finding to the all-FP32 warp kernel instead of the block FP32 kernel (can differ in last bits under `fp32` only). |
 | `level_bynode_masks` | `on` | Uses keyed per-node RNG for `feature_fraction_bynode < 1.0` so level-batched flows apply; `off` restores the legacy shared-stream per-split loop. |
+| `dense_rowdata` | `on` | Bit-identical for quantized training; for non-quantized training (`quant_mode=none`) below `0.65` average `sparse_rate`, switches from sparse CSR to dense row-wise histograms (which can differ in last float bits). |
 
 ---
 
@@ -174,7 +175,7 @@ All boolean keys default to `on` (`true`) unless noted otherwise.
 | `construct_tile_bin_f32_host` | **`off`** | Also enable `construct_tile_bin_f32` for host-resident inputs. |
 | `efb_precheck` | `on` | Fast host precheck skipping EFB bundling on provably unbundlable data. |
 | `fast_rowdata` | `on` | Build dense GPU row-data straight from column bins (skips host `MultiValBin`). |
-| `dense_rowdata` | `on` | Densify sparse-ish quantized datasets on GPU when dense matrix fits ≤25% VRAM. |
+| `dense_rowdata` | `on` | Densify sparse-ish CUDA datasets on GPU (any `sparse_rate` for quantized; up to `0.65` average `sparse_rate` for non-quantized) when the dense matrix fits ≤25% VRAM. |
 | `rowdata_4bit` | `on` | 4-bit packing for features with ≤16 bins. |
 | `colmajor_fill` | `on` | Maintain a column-major bin store as the coalesced gather source for compact fills. |
 | `colmajor_direct` | `on` | Build the device bin matrix straight from `Dataset` column buffers in the chosen `view_mode`. |
