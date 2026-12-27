@@ -4533,6 +4533,150 @@ FALCATA_C_EXPORT int FLC_BoosterPredictForMatMetal(BoosterHandle handle,
                                                    double* out_result);
 
 /*!
+ * \brief Predict leaf indices directly into a native ``int32_t`` output array on Apple Silicon Metal.
+ *
+ * Avoids float64 conversion and halves output memory bandwidth relative to
+ * ``FLC_BoosterPredictForMatMetal(..., C_API_PREDICT_LEAF_INDEX, ...)``.
+ *
+ * \param handle Handle of booster
+ * \param data Pointer to dense input matrix
+ * \param data_type Type of ``data`` pointer, can be ``C_API_DTYPE_FLOAT32`` or ``C_API_DTYPE_FLOAT64``
+ * \param nrow Number of rows
+ * \param ncol Number of features
+ * \param is_row_major 1 for row-major, 0 for column-major
+ * \param start_iteration Start index of the iteration to predict
+ * \param num_iteration Number of iterations for prediction, <= 0 means no limit
+ * \param parameter Additional parameters for prediction
+ * \param[out] out_len Number of ``int32_t`` elements written to ``out_result``
+ * \param[out] out_result Caller-allocated ``int32_t`` array receiving leaf indices
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_BoosterPredictLeafForMatMetal(BoosterHandle handle,
+                                                       const void* data,
+                                                       int data_type,
+                                                       int32_t nrow,
+                                                       int32_t ncol,
+                                                       int is_row_major,
+                                                       int start_iteration,
+                                                       int num_iteration,
+                                                       const char* parameter,
+                                                       int64_t* out_len,
+                                                       int32_t* out_result);
+
+/*!
+ * \brief Make prediction for a CSR sparse matrix using the native Apple Silicon Metal predictor.
+ * \param handle Handle of booster
+ * \param indptr Pointer to row headers
+ * \param indptr_type Type of ``indptr``, can be ``C_API_DTYPE_INT32`` or ``C_API_DTYPE_INT64``
+ * \param indices Pointer to column indices
+ * \param data Pointer to the data space
+ * \param data_type Type of ``data`` pointer, can be ``C_API_DTYPE_FLOAT32`` or ``C_API_DTYPE_FLOAT64``
+ * \param nindptr Number of rows in the matrix + 1
+ * \param nelem Number of nonzero elements in the matrix
+ * \param num_col Number of columns
+ * \param predict_type What should be predicted (``C_API_PREDICT_NORMAL``, ``_RAW_SCORE``, ``_LEAF_INDEX``, ``_CONTRIB``)
+ * \param start_iteration Start index of the iteration to predict
+ * \param num_iteration Number of iterations for prediction, <= 0 means no limit
+ * \param parameter Additional parameters for prediction
+ * \param[out] out_len Length of output result
+ * \param[out] out_result Pointer to array with predictions
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_BoosterPredictForCSRMetal(BoosterHandle handle,
+                                                   const void* indptr,
+                                                   int indptr_type,
+                                                   const int32_t* indices,
+                                                   const void* data,
+                                                   int data_type,
+                                                   int64_t nindptr,
+                                                   int64_t nelem,
+                                                   int64_t num_col,
+                                                   int predict_type,
+                                                   int start_iteration,
+                                                   int num_iteration,
+                                                   const char* parameter,
+                                                   int64_t* out_len,
+                                                   double* out_result);
+
+/*!
+ * \brief Make prediction for a CSC sparse matrix using the native Apple Silicon Metal predictor.
+ * \param handle Handle of booster
+ * \param col_ptr Pointer to column headers
+ * \param col_ptr_type Type of ``col_ptr``, can be ``C_API_DTYPE_INT32`` or ``C_API_DTYPE_INT64``
+ * \param indices Pointer to row indices (sorted ascending per column)
+ * \param data Pointer to the data space
+ * \param data_type Type of ``data`` pointer, can be ``C_API_DTYPE_FLOAT32`` or ``C_API_DTYPE_FLOAT64``
+ * \param ncol_ptr Number of columns in the matrix + 1
+ * \param nelem Number of nonzero elements in the matrix
+ * \param num_row Number of rows
+ * \param predict_type What should be predicted (``C_API_PREDICT_NORMAL``, ``_RAW_SCORE``, ``_LEAF_INDEX``, ``_CONTRIB``)
+ * \param start_iteration Start index of the iteration to predict
+ * \param num_iteration Number of iterations for prediction, <= 0 means no limit
+ * \param parameter Additional parameters for prediction
+ * \param[out] out_len Length of output result
+ * \param[out] out_result Pointer to array with predictions
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_BoosterPredictForCSCMetal(BoosterHandle handle,
+                                                   const void* col_ptr,
+                                                   int col_ptr_type,
+                                                   const int32_t* indices,
+                                                   const void* data,
+                                                   int data_type,
+                                                   int64_t ncol_ptr,
+                                                   int64_t nelem,
+                                                   int64_t num_row,
+                                                   int predict_type,
+                                                   int start_iteration,
+                                                   int num_iteration,
+                                                   const char* parameter,
+                                                   int64_t* out_len,
+                                                   double* out_result);
+
+/*!
+ * \brief Make zero-copy prediction directly from an Apple Metal ``id<MTLBuffer>`` input.
+ *
+ * Accepts a bridged ``id<MTLBuffer>`` (for example, the underlying Metal buffer of a PyTorch MPS
+ * tensor or caller-allocated Metal buffer) and writes predictions either directly into a caller
+ * ``id<MTLBuffer>`` (``out_mtl_buffer != NULL``) or into a host array (``out_host_result != NULL``).
+ *
+ * \param handle Handle of booster
+ * \param in_mtl_buffer Bridged ``id<MTLBuffer>`` containing the dense feature matrix
+ * \param in_byte_offset Byte offset into ``in_mtl_buffer``
+ * \param data_type Input element type: ``C_API_DTYPE_FLOAT32`` or ``C_API_DTYPE_FLOAT64``
+ * \param nrow Number of rows
+ * \param ncol Number of features
+ * \param is_row_major 1 for row-major, 0 for column-major
+ * \param predict_type Prediction type (``C_API_PREDICT_NORMAL``, ``_RAW_SCORE``, ``_LEAF_INDEX``, ``_CONTRIB``)
+ * \param start_iteration Start index of the iteration to predict
+ * \param num_iteration Number of iterations for prediction, <= 0 means no limit
+ * \param parameter Additional parameters for prediction
+ * \param out_mtl_buffer Optional bridged ``id<MTLBuffer>`` receiving GPU output (mutually exclusive with ``out_host_result``)
+ * \param out_byte_offset Byte offset into ``out_mtl_buffer`` (ignored when ``out_mtl_buffer == NULL``)
+ * \param out_data_type Output element type: ``C_API_DTYPE_FLOAT64``, ``C_API_DTYPE_FLOAT32``,
+ *                      or ``C_API_DTYPE_INT32`` (when ``predict_type == C_API_PREDICT_LEAF_INDEX``)
+ * \param[out] out_len Number of output elements written
+ * \param[out] out_host_result Optional host output buffer (used when ``out_mtl_buffer == NULL``)
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_BoosterPredictForMTLBuffer(BoosterHandle handle,
+                                                    void* in_mtl_buffer,
+                                                    int64_t in_byte_offset,
+                                                    int data_type,
+                                                    int32_t nrow,
+                                                    int32_t ncol,
+                                                    int is_row_major,
+                                                    int predict_type,
+                                                    int start_iteration,
+                                                    int num_iteration,
+                                                    const char* parameter,
+                                                    void* out_mtl_buffer,
+                                                    int64_t out_byte_offset,
+                                                    int out_data_type,
+                                                    int64_t* out_len,
+                                                    void* out_host_result);
+
+/*!
  * \brief Choose CPU vs CUDA predictor for a host dense matrix using Falcata's canonical cost model.
  *
  * Implements the 3-stage lazy rule without touching CUDA when CPU wins:
@@ -5214,6 +5358,27 @@ FALCATA_C_EXPORT int FLC_BoosterPredictForArrowStream(BoosterHandle handle,
                                                         const char* parameter,
                                                         int64_t* out_len,
                                                         double* out_result);
+
+/*!
+ * \brief Make prediction for an Arrow C Stream using the native Apple Silicon Metal predictor.
+ * \param handle Handle of booster
+ * \param stream Pointer to ArrowArrayStream (consumed and released)
+ * \param predict_type What should be predicted (``C_API_PREDICT_NORMAL``, ``_RAW_SCORE``, ``_LEAF_INDEX``, ``_CONTRIB``)
+ * \param start_iteration Start index of the iteration to predict
+ * \param num_iteration Number of iterations for prediction, <= 0 means no limit
+ * \param parameter Other parameters for prediction
+ * \param[out] out_len Length of output result
+ * \param[out] out_result Pointer to array with predictions
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_BoosterPredictForArrowStreamMetal(BoosterHandle handle,
+                                                             struct ArrowArrayStream* stream,
+                                                             int predict_type,
+                                                             int start_iteration,
+                                                             int num_iteration,
+                                                             const char* parameter,
+                                                             int64_t* out_len,
+                                                             double* out_result);
 
 /*!
  * \brief Make prediction directly from per-column typed host buffers (e.g. mixed-dtype / categorical pandas DataFrames).

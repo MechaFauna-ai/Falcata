@@ -42,9 +42,14 @@ void TrainSmallRegressionBooster(int32_t nrow,
     y[static_cast<size_t>(i)] = 1.5f * X[base] - 0.75f * X[base + 1] + 0.25f * X[base + 2];
   }
 
+  std::string ds_params = "verbose=-1 min_data_in_bin=1";
+  if (extra_params != nullptr && extra_params[0] != '\0') {
+    ds_params.push_back(' ');
+    ds_params.append(extra_params);
+  }
   DatasetHandle ds = nullptr;
   ASSERT_EQ(FLC_DatasetCreateFromMat(X.data(), C_API_DTYPE_FLOAT32, nrow, ncol, 1,
-                                     "verbose=-1 min_data_in_bin=1", nullptr, &ds),
+                                     ds_params.c_str(), nullptr, &ds),
             0);
   ASSERT_EQ(FLC_DatasetSetField(ds, "label", y.data(), nrow, C_API_DTYPE_FLOAT32), 0);
 
@@ -221,6 +226,108 @@ TEST(MetalContext, PredictForMatMetalEndToEnd) {
     ASSERT_EQ(metal_leaf_len, cpu_leaf_len);
     for (int64_t i = 0; i < cpu_leaf_len; ++i) {
       EXPECT_EQ(metal_leaf[static_cast<size_t>(i)], cpu_leaf[static_cast<size_t>(i)]);
+    }
+
+    // Native int32 Metal leaf index prediction.
+    std::vector<int32_t> metal_leaf_i32(static_cast<size_t>(kEvalRows) * kRounds, -1);
+    int64_t metal_leaf_i32_len = 0;
+    ASSERT_EQ(FLC_BoosterPredictLeafForMatMetal(booster.handle, X_f32.data(), C_API_DTYPE_FLOAT32, kEvalRows, kCols, 1,
+                                                0, -1, "num_threads=2", &metal_leaf_i32_len, metal_leaf_i32.data()),
+              0);
+    ASSERT_EQ(metal_leaf_i32_len, cpu_leaf_len);
+    for (int64_t i = 0; i < cpu_leaf_len; ++i) {
+      EXPECT_EQ(metal_leaf_i32[static_cast<size_t>(i)], static_cast<int32_t>(cpu_leaf[static_cast<size_t>(i)]));
+    }
+
+    // CSR and CSC Metal prediction parity vs CPU.
+    std::vector<int64_t> indptr(static_cast<size_t>(kEvalRows) + 1, 0);
+    std::vector<int32_t> indices;
+    std::vector<float> csr_data;
+    for (int32_t i = 0; i < kEvalRows; ++i) {
+      for (int32_t j = 0; j < kCols; ++j) {
+        if ((i + j) % 2 == 0) {
+          indices.push_back(j);
+          csr_data.push_back(X_f32[static_cast<size_t>(i) * kCols + j]);
+        }
+      }
+      indptr[static_cast<size_t>(i) + 1] = static_cast<int64_t>(indices.size());
+    }
+    std::vector<double> cpu_csr(kEvalRows, 0.0);
+    std::vector<double> metal_csr(kEvalRows, 0.0);
+    int64_t cpu_csr_len = 0;
+    int64_t metal_csr_len = 0;
+    ASSERT_EQ(FLC_BoosterPredictForCSR(booster.handle, indptr.data(), C_API_DTYPE_INT64, indices.data(),
+                                       csr_data.data(), C_API_DTYPE_FLOAT32, static_cast<int64_t>(indptr.size()),
+                                       static_cast<int64_t>(csr_data.size()), kCols, C_API_PREDICT_NORMAL, 0, -1,
+                                       "num_threads=2", &cpu_csr_len, cpu_csr.data()),
+              0);
+    ASSERT_EQ(FLC_BoosterPredictForCSRMetal(booster.handle, indptr.data(), C_API_DTYPE_INT64, indices.data(),
+                                            csr_data.data(), C_API_DTYPE_FLOAT32, static_cast<int64_t>(indptr.size()),
+                                            static_cast<int64_t>(csr_data.size()), kCols, C_API_PREDICT_NORMAL, 0, -1,
+                                            "deterministic=true num_threads=2", &metal_csr_len, metal_csr.data()),
+              0);
+    ASSERT_EQ(metal_csr_len, cpu_csr_len);
+    for (int32_t i = 0; i < kEvalRows; ++i) {
+      EXPECT_DOUBLE_EQ(metal_csr[i], cpu_csr[i]);
+    }
+
+    std::vector<int64_t> col_ptr(static_cast<size_t>(kCols) + 1, 0);
+    std::vector<int32_t> row_indices;
+    std::vector<float> csc_data;
+    for (int32_t j = 0; j < kCols; ++j) {
+      for (int32_t i = 0; i < kEvalRows; ++i) {
+        if ((i + j) % 2 == 0) {
+          row_indices.push_back(i);
+          csc_data.push_back(X_f32[static_cast<size_t>(i) * kCols + j]);
+        }
+      }
+      col_ptr[static_cast<size_t>(j) + 1] = static_cast<int64_t>(row_indices.size());
+    }
+    std::vector<double> cpu_csc(kEvalRows, 0.0);
+    std::vector<double> metal_csc(kEvalRows, 0.0);
+    int64_t cpu_csc_len = 0;
+    int64_t metal_csc_len = 0;
+    ASSERT_EQ(FLC_BoosterPredictForCSC(booster.handle, col_ptr.data(), C_API_DTYPE_INT64, row_indices.data(),
+                                       csc_data.data(), C_API_DTYPE_FLOAT32, static_cast<int64_t>(col_ptr.size()),
+                                       static_cast<int64_t>(csc_data.size()), kEvalRows, C_API_PREDICT_NORMAL, 0, -1,
+                                       "num_threads=2", &cpu_csc_len, cpu_csc.data()),
+              0);
+    ASSERT_EQ(FLC_BoosterPredictForCSCMetal(booster.handle, col_ptr.data(), C_API_DTYPE_INT64, row_indices.data(),
+                                            csc_data.data(), C_API_DTYPE_FLOAT32, static_cast<int64_t>(col_ptr.size()),
+                                            static_cast<int64_t>(csc_data.size()), kEvalRows, C_API_PREDICT_NORMAL, 0,
+                                            -1, "deterministic=true num_threads=2", &metal_csc_len, metal_csc.data()),
+              0);
+    ASSERT_EQ(metal_csc_len, cpu_csc_len);
+    for (int32_t i = 0; i < kEvalRows; ++i) {
+      EXPECT_DOUBLE_EQ(metal_csc[i], cpu_csc[i]);
+    }
+
+    // INT8 dense input to a CompositeBoosting with linear secondary must not read past buffer.
+    ScopedBooster lin_sec;
+    TrainSmallRegressionBooster(kTrainRows, kCols, 5, "linear_tree=true", &lin_sec);
+    ScopedBooster comp_bst;
+    ASSERT_EQ(FLC_BoosterCreateCompositeAdditive(booster.handle, lin_sec.handle, 0, 0.0, 0.0, 0.0, "regression",
+                                                 &comp_bst.handle),
+              0);
+    std::vector<int8_t> X_i8(static_cast<size_t>(kEvalRows) * kCols);
+    for (size_t i = 0; i < X_i8.size(); ++i) {
+      X_i8[i] = static_cast<int8_t>((i % 7) - 3);
+    }
+    std::vector<double> cpu_comp_i8(kEvalRows, 0.0);
+    std::vector<double> met_comp_i8(kEvalRows, 0.0);
+    int64_t cpu_comp_len = 0;
+    int64_t met_comp_len = 0;
+    ASSERT_EQ(FLC_BoosterPredictForMat(comp_bst.handle, X_i8.data(), C_API_DTYPE_INT8, kEvalRows, kCols, 1,
+                                       C_API_PREDICT_NORMAL, 0, -1, "num_threads=2", &cpu_comp_len,
+                                       cpu_comp_i8.data()),
+              0);
+    ASSERT_EQ(FLC_BoosterPredictForMatMetal(comp_bst.handle, X_i8.data(), C_API_DTYPE_INT8, kEvalRows, kCols, 1,
+                                            C_API_PREDICT_NORMAL, 0, -1, "num_threads=2", &met_comp_len,
+                                            met_comp_i8.data()),
+              0);
+    ASSERT_EQ(met_comp_len, cpu_comp_len);
+    for (int32_t i = 0; i < kEvalRows; ++i) {
+      EXPECT_DOUBLE_EQ(met_comp_i8[i], cpu_comp_i8[i]);
     }
   } else {
 #ifdef USE_METAL

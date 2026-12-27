@@ -60,6 +60,7 @@ struct CUDAPredictorDeleter {
 #endif  // USE_CUDA
 
 #ifdef USE_METAL
+class GBDT;
 class MetalPredictor;
 class MetalVectorPredictor;
 
@@ -443,6 +444,33 @@ class Booster {
                             const void* data, int data_type, int32_t nrow, int32_t ncol,
                             int is_row_major, const Config& config, double* out_result,
                             int64_t* out_len) const;
+
+  void PredictLeafMetal(int start_iteration, int num_iteration,
+                        const void* data, int data_type, int32_t nrow, int32_t ncol,
+                        int is_row_major, const Config& config, int32_t* out_result,
+                        int64_t* out_len) const;
+
+  void PredictCSRMetal(int start_iteration, int num_iteration, int predict_type,
+                       int32_t nrow, int32_t ncol, const void* indptr, int indptr_type,
+                       const int32_t* indices, const void* data, int data_type,
+                       const Config& config, double* out_result, int64_t* out_len) const;
+
+  void PredictCSCMetal(int start_iteration, int num_iteration, int predict_type,
+                       int32_t nrow, int32_t ncol, const void* col_ptr, int col_ptr_type,
+                       const int32_t* row_indices, const void* data, int data_type,
+                       const Config& config, double* out_result, int64_t* out_len) const;
+
+  void PredictMTLBuffer(int start_iteration, int num_iteration, int predict_type,
+                        void* in_mtl_buffer, int64_t in_byte_offset, int data_type,
+                        int32_t nrow, int32_t ncol, int is_row_major, const Config& config,
+                        void* out_mtl_buffer, int64_t out_byte_offset, int out_data_type,
+                        void* out_host_result, int64_t* out_len) const;
+
+#ifndef LGB_R_BUILD
+  void PredictArrowMetal(int start_iteration, int num_iteration, int predict_type,
+                         int32_t total_rows, const ArrowChunkedArray& chunked_array,
+                         const Config& config, double* out_result, int64_t* out_len) const;
+#endif  // LGB_R_BUILD
 #endif  // USE_METAL
 
   void ExportFpga(const char* options_json,
@@ -472,6 +500,7 @@ class Booster {
   mutable std::mutex metal_predictor_mutex_;
   mutable std::unique_ptr<MetalPredictor, MetalPredictorDeleter> metal_predictor_;
   mutable std::unique_ptr<MetalVectorPredictor, MetalVectorPredictorDeleter> metal_vector_predictor_;
+  mutable std::unordered_map<const GBDT*, std::unique_ptr<MetalPredictor, MetalPredictorDeleter>> metal_sub_predictors_;
 #endif  // USE_METAL
 
   // nullptr for a model-loaded Booster: the filename constructor never
