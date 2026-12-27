@@ -13,11 +13,13 @@ import resource
 import time
 from pathlib import Path
 
-import falcata as flc
 import numpy as np
+
+import falcata as flc
 
 
 def native_auto(model, x, threads):
+    """Return the C API route and predictions for contiguous float32 binary input."""
     used = c.c_int()
     length = c.c_int64()
     out = np.empty(len(x), dtype=np.float64)
@@ -48,6 +50,7 @@ def native_auto(model, x, threads):
 
 
 def measure(args, train, x, saved):
+    """Measure all six predictor orders and verify native routing."""
     samples = {key: [] for key in ("auto", "cpu", "cuda")}
     routes = []
     for repeat in range(args.repeats):
@@ -66,9 +69,7 @@ def measure(args, train, x, saved):
                 chosen = model._last_auto_predict["device"]
                 routes.append(chosen)
         for key in ("cuda", "auto"):
-            np.testing.assert_allclose(
-                predictions[key], predictions["cpu"], rtol=1e-5, atol=1e-6
-            )
+            np.testing.assert_allclose(predictions[key], predictions["cpu"], rtol=1e-5, atol=1e-6)
     # Check on a separate model with the same initial packing state.
     other = train() if args.state == "trained" else flc.Booster(model_str=saved)
     if args.state == "idle":
@@ -99,6 +100,7 @@ def measure(args, train, x, saved):
 
 
 def main():
+    """Sweep batch sizes with a fixed model configuration."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("data", type=Path)
     parser.add_argument("--depth", type=int, required=True)
@@ -141,7 +143,7 @@ def main():
     ]
     np.random.default_rng(1197).shuffle(sizes)
     for rows in sizes:
-        print(json.dumps(measure(args, train, x[:rows], saved)), flush=True)
+        print(json.dumps(measure(args, train, x[:rows], saved)), flush=True)  # noqa: T201
 
 
 if __name__ == "__main__":
