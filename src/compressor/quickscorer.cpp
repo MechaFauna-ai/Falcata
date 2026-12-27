@@ -13,6 +13,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <memory>
@@ -20,6 +21,13 @@
 #include <unordered_map>
 #include <utility>
 #include <vector>
+
+#if defined(__linux__) && defined(__aarch64__) && defined(__GNUC__) && !defined(__clang__) && __GNUC__ >= 12
+#include <arm_sve.h>
+#include <asm/hwcap.h>
+#include <sys/auxv.h>
+#define FALCATA_QS_SVE_PROTOTYPE 1
+#endif
 
 #ifndef FALCATA_QS_HAS_X86
 #if defined(__x86_64__) || defined(_M_X64)
@@ -354,6 +362,33 @@ void BuildBlock(const std::vector<const Tree*>& block_trees,
   }
 }
 
+#ifdef FALCATA_QS_SVE_PROTOTYPE
+// Opt in before first prediction. The generic translation unit retains the baseline ISA.
+bool UseSVEThresholds() {
+  static const bool enabled = [] {
+    const char* value = std::getenv("FALCATA_EXPERIMENTAL_QS_SVE");
+    return value && std::strcmp(value, "1") == 0 && (getauxval(AT_HWCAP) & HWCAP_SVE) != 0;
+  }();
+  return enabled;
+}
+
+// Thresholds are sorted. Count only the leading matches and never read past this feature's sentinel.
+__attribute__((target("+sve"), noinline))
+int32_t ThresholdEndSVE(const float* thresholds, int32_t begin, int32_t end, float value) {
+  while (begin < end) {
+    const svbool_t active = svwhilelt_b32(begin, end);
+    const svbool_t less = svcmplt_n_f32(active, svld1_f32(active, thresholds + begin), value);
+    const svbool_t prefix = svbrkb_z(active, svnot_z(active, less));
+    const int32_t count = static_cast<int32_t>(svcntp_b32(active, prefix));
+    begin += count;
+    if (count < static_cast<int32_t>(svcntw())) {
+      break;
+    }
+  }
+  return begin;
+}
+#endif
+
 // Evaluate one block on a single float32 row (QuickScorer scalar path).
 // When WritePerTree == false, accumulates directly into *out_ptr in exact tree order.
 // When WritePerTree == true, stores per-tree leaf values into out_ptr[0..blk.num_trees-1].
@@ -395,6 +430,16 @@ inline void EvalBlockScalarF32Impl(const QuickScorerBlock& blk,
         }
         continue;
       }
+#ifdef FALCATA_QS_SVE_PROTOTYPE
+      if (UseSVEThresholds()) {
+        const int32_t end = fi + 1 < n_af ? fbeg[fi + 1] : static_cast<int32_t>(blk.thresholds_f32.size());
+        const int32_t stop = ThresholdEndSVE(thrs, fbeg[fi], end, v);
+        for (int32_t idx = fbeg[fi]; idx < stop; ++idx) {
+          bv[wids[idx]] &= masks[idx];
+        }
+        continue;
+      }
+#endif
       int32_t idx = fbeg[fi];
       while (v > thrs[idx]) {
         bv[wids[idx]] &= masks[idx];
