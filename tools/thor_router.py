@@ -1,0 +1,143 @@
+"""Profile one depth, thread count and state per exclusive GPUQ invocation.
+
+Use the fraud cache from the Thor report. Run depths 3 and 7 with 1 and 14 threads.
+Loaded means a new model in a process with an initialized CUDA context.
+"""
+
+import argparse
+import ctypes as c
+import json
+import os
+import resource
+import time
+from pathlib import Path
+
+import falcata as flc
+import numpy as np
+
+
+def native_auto(model, x, threads):
+    used = c.c_int()
+    length = c.c_int64()
+    out = np.empty(len(x), dtype=np.float64)
+    flc.basic._safe_call(
+        flc.basic._LIB.FLC_BoosterPredictForMatAuto(
+            model._handle,
+            c.c_void_p(x.ctypes.data),
+            0,
+            c.c_int64(len(x)),
+            x.shape[1],
+            1,
+            0,
+            0,
+            -1,
+            f"num_threads={threads}".encode(),
+            0,
+            0,
+            None,
+            c.byref(used),
+            None,
+            c.byref(length),
+            out.ctypes.data_as(c.POINTER(c.c_double)),
+        )
+    )
+    if length.value != len(x):
+        raise ValueError(length.value)
+    return ("cuda" if used.value else "cpu"), out
+
+
+def measure(args, train, x, saved):
+    samples = {key: [] for key in ("auto", "cpu", "cuda")}
+    routes = []
+    for repeat in range(args.repeats):
+        order = list(samples)
+        shift = repeat % 3
+        predictions = {}
+        for key in order[shift:] + order[:shift]:
+            model = train() if args.state == "trained" else flc.Booster(model_str=saved)
+            if args.state == "idle":
+                model.predict(x, device="cuda", num_threads=args.threads)
+                time.sleep(args.idle)
+            device = None if key == "auto" else key
+            start = time.perf_counter_ns()
+            predictions[key] = model.predict(x, device=device, num_threads=args.threads)
+            samples[key].append((time.perf_counter_ns() - start) / 1e6)
+            if device is None:
+                chosen = (model._last_auto_predict or {}).get("device", "cpu")
+                routes.append(chosen)
+                # Check on a separate model with the same initial packing state.
+                other = (
+                    train() if args.state == "trained" else flc.Booster(model_str=saved)
+                )
+                if args.state == "idle":
+                    other.predict(x, device="cuda", num_threads=args.threads)
+                    time.sleep(args.idle)
+                native, out = native_auto(other, x, args.threads)
+                if native != chosen:
+                    raise ValueError((native, chosen, len(x)))
+                np.testing.assert_allclose(out, predictions[key], rtol=1e-5, atol=1e-6)
+        for key in ("cuda", "auto"):
+            np.testing.assert_allclose(
+                predictions[key], predictions["cpu"], rtol=1e-5, atol=1e-6
+            )
+    med = {k: float(np.median(v)) for k, v in samples.items()}
+    return {
+        "job": os.environ["GPUQ_JOB_ID"],
+        "state": args.state,
+        "depth": args.depth,
+        "threads": args.threads,
+        "rows": len(x),
+        "routes": routes,
+        "median_ms": med,
+        "extra_ms": med["auto"] - min(med["cpu"], med["cuda"]),
+        "p95_ms": {k: float(np.percentile(v, 95)) for k, v in samples.items()},
+        "process_peak_rss_kib": resource.getrusage(resource.RUSAGE_SELF).ru_maxrss,
+    }
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("data", type=Path)
+    parser.add_argument("--depth", type=int, required=True)
+    parser.add_argument("--threads", type=int, required=True)
+    parser.add_argument("--state", choices=["loaded", "trained", "idle"], required=True)
+    parser.add_argument("--idle", type=float, default=1)
+    parser.add_argument("--repeats", type=int, default=21)
+    args = parser.parse_args()
+    if not os.environ.get("GPUQ_JOB_ID") or os.environ.get("GPUQ_EXCLUSIVE") != "1":
+        raise RuntimeError("Requires exclusive GPUQ")
+    x = np.ascontiguousarray(np.load(args.data / "X_train.npy"), dtype=np.float32)
+    y = np.load(args.data / "y_train.npy").ravel()
+    params = {
+        "objective": "binary",
+        "device_type": "cuda",
+        "num_threads": args.threads,
+        "max_depth": args.depth,
+        "num_leaves": 2**args.depth,
+        "verbosity": -1,
+        "cuda_plan": "auto,nonquant_deterministic:on",
+        "seed": 1197,
+    }
+    data = flc.Dataset(x, label=y, params=params).construct()
+
+    def train():
+        return flc.train(params, data, num_boost_round=30)
+
+    saved = train().model_to_string()
+    for rows in [
+        1,
+        10,
+        100,
+        500,
+        1000,
+        2000,
+        *range(2500, 3501, 50),
+        5000,
+        7500,
+        10000,
+    ]:
+        print(json.dumps(measure(args, train, x[:rows], saved)), flush=True)
+
+
+if __name__ == "__main__":
+    main()
