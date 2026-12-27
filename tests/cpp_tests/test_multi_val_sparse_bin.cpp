@@ -409,7 +409,9 @@ TEST(MultiValBinWrapperHist, OddUnalignedDenseAndSparseMatchScalar) {
     ~ThreadGuard() { OMP_SET_NUM_THREADS(prev); }
   } guard{OMP_NUM_THREADS()};
   constexpr int n = 4099;
-  for (int threads : {1, 14}) {
+  // Oversized teams leave LLVM libomp thread descriptors live at exit on small CI runners.
+  const int max_team = std::clamp(guard.prev, 1, 14);
+  for (int threads : {1, max_team}) {
     OMP_SET_NUM_THREADS(threads);
     for (int width : {3, 5, 7, 9, 15}) {
       for (bool sparse : {false, true}) {
