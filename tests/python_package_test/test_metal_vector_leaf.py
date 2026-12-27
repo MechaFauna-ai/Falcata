@@ -573,3 +573,55 @@ def test_metal_vector_leaf_multiclass_categorical_and_feature_contri_reset() -> 
     bst.reset_parameter({"feature_contri": [1.0] * 6})
     bst.update()
     assert np.all(np.isfinite(bst.predict(X_r, device="metal", deterministic=True)))
+
+
+def test_metal_vector_leaf_large_scale_targets_no_gain_overflow() -> None:
+    """Regression test: +/-1e17 targets must not overflow float32 dd_sqr() in split gain."""
+    rng = np.random.default_rng(909)
+    n = 1000
+    X = rng.normal(size=(n, 6)).astype(np.float32)
+    cat = (X[:, 0] > 0.0).astype(np.float32)
+    X = np.column_stack([X, cat]).astype(np.float32)
+    sign = np.where(X[:, 0] > 0.0, 1.0, -1.0)
+    Y = np.column_stack(
+        [
+            sign * 1e17,
+            -sign * 1e17,
+            np.where(X[:, 1] > 0.0, 1e17, -1e17),
+            (0.5 * sign + 0.5 * np.where(X[:, 1] > 0.0, 1.0, -1.0)) * 1e17,
+        ]
+    ).astype(np.float32)
+
+    # 1. Pure numerical + categorical with +/-1e17 targets: Metal must fit cleanly (not stop at constant)
+    params = {
+        "objective": "multi_regression",
+        "num_class": 4,
+        "tree_mode": "vector_leaf",
+        "num_leaves": 15,
+        "max_depth": 4,
+        "learning_rate": 0.2,
+        "seed": 7,
+    }
+    bc, bm = _train_pair(X, Y, params, rounds=10, categorical_feature=[6])
+    pc = bc.predict(X, device="cpu")
+    pm_cpu = bm.predict(X, device="cpu")
+    pm_det = bm.predict(X, device="metal", deterministic=True)
+
+    # Verify Metal actually split and reduced error dramatically (not stuck at constant ~0)
+    rmse_const = float(np.sqrt(np.mean(Y.astype(np.float64) ** 2)))
+    rmse_c = float(np.sqrt(np.mean((pc - Y.astype(np.float64)) ** 2)))
+    rmse_m = float(np.sqrt(np.mean((pm_cpu - Y.astype(np.float64)) ** 2)))
+    assert rmse_m < rmse_const * 0.25
+    assert abs(rmse_m - rmse_c) / rmse_const < 1e-3
+    np.testing.assert_array_equal(pm_det, pm_cpu)
+
+    # 2. Extreme cross-target dynamic range (1e17 vs 1e-17) falls back cleanly to CPU fp64
+    Y_mix = np.column_stack([sign * 1e17, sign * 1e-17]).astype(np.float32)
+    params_mix = {**params, "num_class": 2, "min_gain_to_split": 1.0}
+    bc_mix, bm_mix = _train_pair(X[:, :6], Y_mix, params_mix, rounds=5)
+    np.testing.assert_allclose(
+        bm_mix.predict(X[:, :6], device="cpu"),
+        bc_mix.predict(X[:, :6], device="cpu"),
+        rtol=1e-6,
+        atol=1e-6,
+    )

@@ -2520,6 +2520,7 @@ Tree* MetalVectorTreeLearner::Train(const score_t* gradients, const score_t* hes
   std::vector<score_t> sketch_grad_buf;
   const score_t* sketch_grad = nullptr;
   const score_t* shared_hess = nullptr;
+  const uint64_t saved_sketch_iter = vec_sketch_iter_;
   vector_leaf_cpu::PrepareSketch(plan, config_, gradients, hessians,
                                  root_idx_for_sketch, n_used, num_data_,
                                  &vec_sketch_iter_, &sketch_hess_buf, &sketch_grad_buf,
@@ -2649,6 +2650,74 @@ Tree* MetalVectorTreeLearner::Train(const score_t* gradients, const score_t* hes
   const uint32_t num_active_cat = static_cast<uint32_t>(cat_act_indices.size());
   const double eff_lambda_l2 = config_->lambda_l2 + quant_hessian_ridge_;
 
+  // Guard GPU float32/double-double split-gain arithmetic (dd_sqr, dd_mul, dd_inv) against
+  // float overflow/underflow for extreme target/Hessian scales (e.g., +/-1e17 targets).
+  // Power-of-2 gradient normalization keeps |sum_g * g_norm| in [1, 2) with zero rounding error;
+  // if Hessians, cross-target dynamic range, or scaled min_gain_to_split still exceed safe float32
+  // range, fall back cleanly to CPU fp64 TrainVectorLeaf without double-advancing RNG state.
+  double max_sum_abs_g = 0.0;
+  bool numeric_safe = std::isfinite(sum_abs_h) && std::isfinite(max_abs_h) &&
+                      std::isfinite(inv_scale_h) && std::isfinite(eff_lambda_l2) &&
+                      sum_abs_h <= 1.0e28 && (sum_abs_h == 0.0 || sum_abs_h >= 1.0e-28) &&
+                      inv_scale_h <= 1.0e28 && inv_scale_h >= 1.0e-28 &&
+                      eff_lambda_l2 <= 1.0e28 && config_->cat_l2 <= 1.0e28 &&
+                      config_->cat_smooth <= 1.0e28;
+  for (int k = 0; k < K; ++k) {
+    if (!std::isfinite(sum_abs_g[k]) || !std::isfinite(max_abs_g[k]) || !std::isfinite(inv_scale_g[k])) {
+      numeric_safe = false;
+    }
+    if (sum_abs_g[k] > max_sum_abs_g) {
+      max_sum_abs_g = sum_abs_g[k];
+    }
+  }
+
+  double g_norm = 1.0;
+  if (numeric_safe && max_sum_abs_g > 0.0) {
+    const double min_denom_est = std::max(eff_lambda_l2 + config_->min_sum_hessian_in_leaf, 1.0e-15);
+    const bool need_norm = (max_sum_abs_g > 1.0e9) || (max_sum_abs_g < 1.0e-9) ||
+                           ((max_sum_abs_g * max_sum_abs_g) / min_denom_est > 1.0e24);
+    if (need_norm) {
+      g_norm = std::ldexp(1.0, -std::ilogb(max_sum_abs_g));
+    }
+    const double g_norm_sq = g_norm * g_norm;
+    const double scaled_min_gain = config_->min_gain_to_split * g_norm_sq;
+    const double max_norm_g = max_sum_abs_g * g_norm;
+    if (!std::isfinite(g_norm) || g_norm <= 0.0 || !std::isfinite(g_norm_sq) || g_norm_sq <= 0.0 ||
+        !std::isfinite(scaled_min_gain) ||
+        (config_->min_gain_to_split > 0.0 && (scaled_min_gain < 1.0e-28 || scaled_min_gain > 1.0e28)) ||
+        (max_norm_g * max_norm_g) / min_denom_est > 1.0e28) {
+      numeric_safe = false;
+    }
+    for (int k = 0; k < K && numeric_safe; ++k) {
+      if (sum_abs_g[k] > 0.0) {
+        const double inv_sg_norm = inv_scale_g[k] * g_norm;
+        if (!std::isfinite(inv_sg_norm) || inv_sg_norm < 1.0e-28 || inv_sg_norm > 1.0e28) {
+          numeric_safe = false;
+        }
+      }
+    }
+  }
+
+  if (!numeric_safe) {
+    if (!warned_cpu_fallback_) {
+      warned_cpu_fallback_ = true;
+      Log::Warning("MetalVectorTreeLearner: falling back to CPU vector-leaf learner "
+                   "(gradient/hessian scale outside safe GPU float32 split-gain range).");
+    }
+    // Preserve already-sampled features and sketch iteration counter so CPU fallback does not
+    // consume an extra RNG draw.
+    std::vector<int> sampled_inner_feats;
+    sampled_inner_feats.reserve(num_active);
+    for (uint32_t gf : active_gpu_feats) {
+      sampled_inner_feats.push_back(gpu_to_feat_[gf]);
+    }
+    SetNextTreeFeatureSample(sampled_inner_feats);
+    vec_sketch_iter_ = saved_sketch_iter;
+    last_tree_used_cpu_fallback_ = true;
+    return SerialTreeLearner::TrainVectorLeaf(gradients, hessians);
+  }
+  const double g_norm_sq = g_norm * g_norm;
+
   @autoreleasepool {
     const size_t gh_bytes = static_cast<size_t>(n_used) * static_cast<size_t>(P) * sizeof(int32_t);
     EnsureSharedBuffer(metal_->dev, metal_->gh_a, gh_bytes);
@@ -2773,9 +2842,9 @@ Tree* MetalVectorTreeLearner::Train(const score_t* gradients, const score_t* hes
     vcfg.cat_l2 = static_cast<float>(config_->cat_l2);
     vcfg.cat_smooth = static_cast<float>(config_->cat_smooth);
     vcfg.min_sum_hessian = static_cast<float>(config_->min_sum_hessian_in_leaf);
-    vcfg.min_gain_to_split = static_cast<float>(config_->min_gain_to_split);
+    vcfg.min_gain_to_split = static_cast<float>(config_->min_gain_to_split * g_norm_sq);
     for (int k = 0; k < K; ++k) {
-      DoubleToDD(inv_scale_g[k], &vcfg.inv_scale_g_hi[k], &vcfg.inv_scale_g_lo[k]);
+      DoubleToDD(inv_scale_g[k] * g_norm, &vcfg.inv_scale_g_hi[k], &vcfg.inv_scale_g_lo[k]);
     }
 
     id<MTLCommandBuffer> cb = [metal_->queue commandBuffer];
@@ -3055,8 +3124,8 @@ Tree* MetalVectorTreeLearner::Train(const score_t* gradients, const score_t* hes
         const double rg0 = static_cast<double>(r.right_g_q[0]) * inv_scale_g[0];
         const double left_out0 = -lg0 / (lh + leaf_l2);
         const double right_out0 = -rg0 / (rh + leaf_l2);
-        const double net_gain = static_cast<double>(r.gain_hi) + static_cast<double>(r.gain_lo);
-        const float reported_gain = static_cast<float>(net_gain + config_->min_gain_to_split);
+        const double net_gain_norm = static_cast<double>(r.gain_hi) + static_cast<double>(r.gain_lo);
+        const float reported_gain = static_cast<float>((net_gain_norm / g_norm_sq) + config_->min_gain_to_split);
 
         int right_leaf = -1;
         if (r.is_categorical == 0u) {
