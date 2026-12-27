@@ -326,6 +326,9 @@ void CUDAMulticlassTrainer::TrainRound(
       }
       CUDASUCCESS_OR_FATAL(cudaStreamWaitEvent(slot->multiclass_exec_stream(), grad_ready_event_, 0));
       const size_t offset = static_cast<size_t>(class_id) * static_cast<size_t>(num_data);
+      // The class's own quant_ef residuals, as sequential training: the discretizer counter skips empty classes, so
+      // counter % num_class would hand this class the residuals of another one.
+      slot->SetNextQuantEfSlot(class_id);
       slot->StartTrainAsync(gradients + offset, hessians + offset, is_first_iter, nullptr, 0, &states[w]);
       active_step[w] = (states[w].phase != CUDASingleGPUTreeLearner::AsyncTrainState::Phase::kWholeDeviceTree &&
                         states[w].phase != CUDASingleGPUTreeLearner::AsyncTrainState::Phase::kWholeDeviceOblivious &&
@@ -591,6 +594,7 @@ void CUDAMulticlassTrainer::TrainDecoupledRounds(
       slot_const_hess_inited_[static_cast<size_t>(w)] = true;
     }
     const bool is_first_tree = is_first_iter_overall && (r == 0);
+    slot->SetNextQuantEfSlot(c);
     slot->StartTrainAsync(g_buf, h_buf, is_first_tree, nullptr, 0, &job.state);
     job.stepping =
         (job.state.phase != CUDASingleGPUTreeLearner::AsyncTrainState::Phase::kWholeDeviceTree &&

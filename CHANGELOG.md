@@ -15,6 +15,9 @@ the dates each version was published on [PyPI](https://pypi.org/project/falcata/
   bits of the initial score, the multiclass class weights and Breiman forest leaves.
   Weighted ensemble fits can change in the last digits, and so can Breiman forest
   leaves with unit weights when the class weight factors are fractional.
+- Fixed: CUDA `quant_mode=fixedpoint` training of a multiclass model with an empty
+  class carried one class's rounding residuals into another class's trees. Such
+  models can change; data with rows in every class is not affected.
 - Full binary, multiclass, regression, and imbalanced GPU AutoML in
   `DiverseEnsemble`: 2-stage GPU successive halving (`preset="max"` /
   `"tabarena"`), native zero-dependency C++/CUDA TabM-mini neural tabular zoo
