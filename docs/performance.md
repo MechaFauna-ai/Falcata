@@ -1620,7 +1620,7 @@ round: 0.05-0.13 s on the GPU against 0.2-1.4 s on the CPU, even on the first ca
 **The rule.** `predict(device=None)` on a host array of a `device_type="cuda"` model now estimates both predictors'
 time and picks the GPU only when its estimate times 1.3 is below the CPU's and the call's device buffers (its rows and
 result, one chunk) are at most 256 MiB and at most a tenth of the free device memory (`basic._auto_cuda_estimate`,
-constants in `basic._AUTO_CUDA_COST`). A tenth rather than the predictor's own single-chunk limit of an eighth leaves
+constants in `src/boosting/predict_device_router.hpp`). A tenth rather than the predictor's own single-chunk limit of an eighth leaves
 room for the model it packs before it sizes the chunk. CUDA is touched last: a request over 256 MiB, or one the
 CPU wins even against a warm GPU with the model packed, is decided from the model and the array without any CUDA call
 (not even the probe for a usable device), so a process that predicts on the CPU never initializes CUDA and can still
@@ -1636,7 +1636,11 @@ TreeSHAP's cost is not the split count, and its device scratch (up to 1 GiB) is 
 The split nodes per row come from the model (`FLC_BoosterCUDAPredictCostInputs`): per tree, the training rows through
 its split nodes over the rows at its root, summed over the predicted iterations. **These constants were measured on one
 machine** (an RTX 5090 with a 16-core Ryzen 9 9950X3D); on other hardware the rule can miss a speedup or, less likely
-with the margin, pick the slower side. `device="cuda"` and `device="cpu"` choose explicitly and are unchanged:
+with the margin, pick the slower side. NVIDIA Tegra SoCs (Jetson), recognized from sysfs without touching CUDA, have
+their own constants, measured on a Jetson AGX Thor: 8 ns per split node and 0.5 ns per value on the CPU; 200 ms for the
+first prediction of a process that has not trained on the GPU (2 ms after training, not counted), 0.3 ms per call
+(0.08 ms while the GPU is busy, about 1 ms once its clock has dropped between calls), 50 GB/s and 1e10 split nodes per
+second. `FLC_GetAutoCudaCostDefaults` returns the constants in use. `device="cuda"` and `device="cpu"` choose explicitly and are unchanged:
 `device="cuda"` runs on the GPU for any size, in the default (pairwise) mode.
 
 When the rule picks the GPU it uses the deterministic mode (in-order sum) unless `deterministic=False` is passed, so

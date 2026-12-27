@@ -36,6 +36,7 @@
 
 #include "cuda_single_gpu_tree_learner.hpp"
 #include "cuda_selective_r3.hpp"
+#include "../../boosting/predict_device_router.hpp"
 #include "../cost_effective_gradient_boosting.hpp"
 #include "../linear_leaf_solver.h"
 #ifdef FALCATA_WHOLE_MAP_ONLY_FAULT_TEST
@@ -180,6 +181,11 @@ void CUDASingleGPUTreeLearner::Init(const Dataset* train_data, bool is_constant_
     gpu_device_id_ = config_->gpu_device_id >= 0 ? config_->gpu_device_id : 0;
   }
   SetCUDADevice(gpu_device_id_, __FILE__, __LINE__);
+  if (HostIsTegra()) {
+    // the load time the prediction router counts is CUDA's start and the library's; training has paid both, and the
+    // first GPU prediction after it takes about 2 ms (measured on Thor; on a discrete GPU the router still counts it)
+    CudaPredictorLoadedTracker::Instance().MarkLoaded(gpu_device_id_, gpu_device_id_);
+  }
   if (cuda_tree_stream_ == nullptr) {
     CUDASUCCESS_OR_FATAL(cudaStreamCreate(&cuda_tree_stream_));
   }
