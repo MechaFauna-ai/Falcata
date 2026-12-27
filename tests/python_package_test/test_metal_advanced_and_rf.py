@@ -654,3 +654,43 @@ def test_metal_sparse_oblique_zero_hessian_guard() -> None:
     bm = _train(X, y, "metal", rounds=10, weight=w, **extra)
     pm = bm.predict(X, device="cpu")
     assert np.all(np.isfinite(pm))
+
+
+def test_metal_sparse_oblique_float64_large_offset_preserves_variation() -> None:
+    """Float64 features with large offsets (e.g. 1e12 + arange(1024)) must not collapse in GPU histogram mode."""
+    rng = np.random.default_rng(1006)
+    n = 1024
+    idx = np.arange(n, dtype=np.float64)
+    # 1e12 + arange(1024) collapses to a single float32 value without centering,
+    # and a column with an extreme 1e20 outlier tests the f64 CPU fallback path.
+    x0 = 1e12 + idx
+    x1 = -2e12 + rng.permutation(n).astype(np.float64)
+    x2 = 1e12 + 0.5 * idx + rng.normal(scale=10.0, size=n)
+    x3 = rng.normal(size=n).astype(np.float64)
+    x3[0] = 1e20
+    X = np.column_stack([x0, x1, x2, x3]).astype(np.float64)
+    y = ((idx - 512.0) / 100.0 + 0.5 * ((x1 + 2e12 - 512.0) / 100.0) + rng.normal(scale=0.1, size=n)).astype(np.float64)
+
+    extra = {
+        "split_axis": "sparse_oblique",
+        "oblique_split_method": "histogram",
+        "sparse_oblique_normalization": "none",
+        "num_leaves": 15,
+        "max_depth": 5,
+        "min_data_in_leaf": 20,
+        "learning_rate": 0.15,
+    }
+    bm1 = _train(X, y, "metal", rounds=15, **extra)
+    bm2 = _train(X, y, "metal", rounds=15, **extra)
+    bc = _train(X, y, "cpu", rounds=15, **extra)
+
+    assert _md5_trees(bm1) == _md5_trees(bm2)
+    pm = bm1.predict(X, device="cpu")
+    pc = bc.predict(X, device="cpu")
+    assert np.all(np.isfinite(pm))
+    # Must NOT collapse to a constant tree; must closely match CPU RMSE.
+    const_rmse = _rmse(y, np.full_like(y, float(np.mean(y))))
+    metal_rmse = _rmse(y, pm)
+    cpu_rmse = _rmse(y, pc)
+    assert metal_rmse < 0.25 * const_rmse
+    assert abs(metal_rmse - cpu_rmse) < 0.25

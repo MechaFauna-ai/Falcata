@@ -1173,6 +1173,9 @@ struct MetalAdvancedModes::Impl {
     int real_feature = -1;
     double center = 0.0;
     double scale = 1.0;
+    double gpu_center = 0.0;
+    double gpu_span = 0.0;
+    bool needs_f64 = false;
     const double* raw_col_d = nullptr;
     const float* raw_col_f = nullptr;
     inline double ValueAt(data_size_t row) const {
@@ -2420,6 +2423,9 @@ void MetalAdvancedModes::TrainSparseObliqueMetal(Tree* tree,
       cm.real_feature = train_data->RealFeatureIndex(f);
       cm.center = center;
       cm.scale = scale;
+      cm.gpu_center = (raw_col_d != nullptr) ? (0.5 * vmin + 0.5 * vmax) : 0.0;
+      cm.gpu_span = vmax - vmin;
+      cm.needs_f64 = false;
       cm.raw_col_d = raw_col_d;
       cm.raw_col_f = raw_col_f;
       impl_->ob_inner_to_col[static_cast<size_t>(f)] = static_cast<int>(impl_->ob_all_cols.size());
@@ -2435,13 +2441,39 @@ void MetalAdvancedModes::TrainSparseObliqueMetal(Tree* tree,
       #pragma omp parallel for num_threads(eval_threads) schedule(static) if (n_cols >= 2)
       for (size_t c = 0; c < n_cols; ++c) {
         float* col_dst = dst + c * static_cast<size_t>(impl_->ob_n_pad);
-        const auto& cm = impl_->ob_all_cols[c];
+        auto& cm = impl_->ob_all_cols[c];
         if (cm.raw_col_f != nullptr && cm.raw_col_d == nullptr) {
           std::memcpy(col_dst, cm.raw_col_f, static_cast<size_t>(num_data) * sizeof(float));
+          cm.gpu_center = 0.0;
+          cm.needs_f64 = false;
         } else {
+          // Center float64 columns before narrowing to float32 so large offsets with small variation
+          // (e.g. 1e12 + [0..1023]) preserve full variation on GPU; fall back to f64 CPU if the
+          // centered span still overflows, underflows, or collapses in float32.
+          const double gc = cm.gpu_center;
+          float fmin = std::numeric_limits<float>::infinity();
+          float fmax = -std::numeric_limits<float>::infinity();
+          bool nonfin_centered = false;
           for (data_size_t r = 0; r < num_data; ++r) {
-            col_dst[r] = static_cast<float>(cm.ValueAt(r));
+            const double v = cm.raw_col_d[r];
+            if (std::isnan(v)) {
+              col_dst[r] = std::numeric_limits<float>::quiet_NaN();
+            } else {
+              const float fv = static_cast<float>(v - gc);
+              col_dst[r] = fv;
+              if (!std::isfinite(fv)) {
+                nonfin_centered = true;
+              } else {
+                if (fv < fmin) fmin = fv;
+                if (fv > fmax) fmax = fv;
+              }
+            }
           }
+          const float fimp = static_cast<float>(cm.center - gc);
+          const float fspan = fmax - fmin;
+          cm.needs_f64 = nonfin_centered || !std::isfinite(gc) || !std::isfinite(cm.gpu_span) ||
+                         !(cm.gpu_span > 0.0) || !std::isfinite(fimp) || !(fmax > fmin) ||
+                         !std::isfinite(fspan) || fspan > 1e18f || fspan < 1e-30f;
         }
         for (uint32_t r = static_cast<uint32_t>(num_data); r < impl_->ob_n_pad; ++r) {
           col_dst[r] = 0.0f;
@@ -2789,135 +2821,46 @@ void MetalAdvancedModes::TrainSparseObliqueMetal(Tree* tree,
     std::vector<double> best_thrs(static_cast<size_t>(n_total), 0.0);
     const bool use_exact_node = split_exact_all || (split_adaptive && cnt <= exact_threshold);
 
-    if (can_gpu_ob && !use_exact_node && cnt >= kObliqueGpuMinRows) {
-      // Metal GPU binned projection minmax + 128-bin histograms in 1 command buffer!
-      std::vector<uint32_t> p_off(static_cast<size_t>(n_total));
-      std::vector<uint32_t> p_len(static_cast<size_t>(n_total));
-      std::vector<uint32_t> t_cols;
-      std::vector<float> t_wts;
-      std::vector<float> t_centers;
-      for (int p = 0; p < n_total; ++p) {
-        p_off[static_cast<size_t>(p)] = static_cast<uint32_t>(t_cols.size());
-        p_len[static_cast<size_t>(p)] = static_cast<uint32_t>(projs[static_cast<size_t>(p)].cols.size());
-        for (size_t j = 0; j < projs[static_cast<size_t>(p)].cols.size(); ++j) {
-          const int tree_slot = projs[static_cast<size_t>(p)].cols[j];
-          const int raw_col_idx = tree_col_indices[static_cast<size_t>(tree_slot)];
-          t_cols.push_back(static_cast<uint32_t>(raw_col_idx));
-          t_wts.push_back(static_cast<float>(projs[static_cast<size_t>(p)].wts_eff[j]));
-          t_centers.push_back(static_cast<float>(impl_->ob_all_cols[static_cast<size_t>(raw_col_idx)].center));
+    auto eval_cpu_proj = [&](int p) {
+      const ProjDef& pd = projs[static_cast<size_t>(p)];
+      const size_t k = pd.cols.size();
+      if (use_exact_node) {
+        struct ZEntry {
+          double z;
+          double g;
+          double h;
+        };
+        std::vector<ZEntry> entries(static_cast<size_t>(cnt));
+        bool all_finite = true;
+        for (data_size_t i = 0; i < cnt; ++i) {
+          const data_size_t row = row_at(i);
+          double z = 0.0;
+          for (size_t j = 0; j < k; ++j) {
+            const Impl::ObColMeta& ci = get_col(pd.cols[j]);
+            double v = ci.ValueAt(row);
+            if (std::isnan(v)) v = ci.center;
+            z += pd.wts_eff[j] * v;
+          }
+          if (!std::isfinite(z)) {
+            all_finite = false;
+            break;
+          }
+          entries[static_cast<size_t>(i)] = {
+              z, static_cast<double>(gradients[row]), static_cast<double>(hessians[row])};
         }
-      }
-      const size_t n_terms_tot = std::max<size_t>(1, t_cols.size());
-      const size_t hist_cells = static_cast<size_t>(n_total) * kObliqueHistBins;
-
-      EnsureSharedBuf(impl_->dev, impl_->ob_proj_offsets_buf, static_cast<size_t>(n_total) * sizeof(uint32_t));
-      EnsureSharedBuf(impl_->dev, impl_->ob_proj_lens_buf, static_cast<size_t>(n_total) * sizeof(uint32_t));
-      EnsureSharedBuf(impl_->dev, impl_->ob_term_cols_buf, n_terms_tot * sizeof(uint32_t));
-      EnsureSharedBuf(impl_->dev, impl_->ob_term_wts_buf, n_terms_tot * sizeof(float));
-      EnsureSharedBuf(impl_->dev, impl_->ob_term_centers_buf, n_terms_tot * sizeof(float));
-      EnsureSharedBuf(impl_->dev, impl_->ob_zmin_buf, static_cast<size_t>(n_total) * sizeof(float));
-      EnsureSharedBuf(impl_->dev, impl_->ob_zmax_buf, static_cast<size_t>(n_total) * sizeof(float));
-      EnsureSharedBuf(impl_->dev, impl_->ob_nonfin_buf, static_cast<size_t>(n_total) * sizeof(uint32_t));
-      EnsureSharedBuf(impl_->dev, impl_->ob_hist_g_buf, hist_cells * sizeof(int32_t));
-      EnsureSharedBuf(impl_->dev, impl_->ob_hist_h_buf, hist_cells * sizeof(int32_t));
-      EnsureSharedBuf(impl_->dev, impl_->ob_hist_c_buf, hist_cells * sizeof(uint32_t));
-      EnsureSharedBuf(impl_->dev, impl_->ob_hist_bmin_buf, hist_cells * sizeof(uint32_t));
-      EnsureSharedBuf(impl_->dev, impl_->ob_hist_bmax_buf, hist_cells * sizeof(uint32_t));
-
-      std::memcpy(impl_->ob_proj_offsets_buf.contents, p_off.data(), p_off.size() * sizeof(uint32_t));
-      std::memcpy(impl_->ob_proj_lens_buf.contents, p_len.data(), p_len.size() * sizeof(uint32_t));
-      if (!t_cols.empty()) {
-        std::memcpy(impl_->ob_term_cols_buf.contents, t_cols.data(), t_cols.size() * sizeof(uint32_t));
-        std::memcpy(impl_->ob_term_wts_buf.contents, t_wts.data(), t_wts.size() * sizeof(float));
-        std::memcpy(impl_->ob_term_centers_buf.contents, t_centers.data(), t_centers.size() * sizeof(float));
-      }
-
-      @autoreleasepool {
-        id<MTLCommandBuffer> cb = [impl_->queue commandBuffer];
-        id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
-        [blit fillBuffer:impl_->ob_hist_g_buf range:NSMakeRange(0, hist_cells * 4ULL) value:0];
-        [blit fillBuffer:impl_->ob_hist_h_buf range:NSMakeRange(0, hist_cells * 4ULL) value:0];
-        [blit fillBuffer:impl_->ob_hist_c_buf range:NSMakeRange(0, hist_cells * 4ULL) value:0];
-        [blit fillBuffer:impl_->ob_hist_bmin_buf range:NSMakeRange(0, hist_cells * 4ULL) value:0xFF];
-        [blit fillBuffer:impl_->ob_hist_bmax_buf range:NSMakeRange(0, hist_cells * 4ULL) value:0x00];
-        [blit endEncoding];
-
-        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
-        MetalObliqueMinMaxParams mp{};
-        mp.begin = static_cast<uint32_t>(begin);
-        mp.count = static_cast<uint32_t>(cnt);
-        mp.N_pad = impl_->ob_n_pad;
-        mp.num_projs = static_cast<uint32_t>(n_total);
-        mp.implicit_iota = is_iota ? 1u : 0u;
-        [enc setComputePipelineState:impl_->pso_oblique_minmax];
-        [enc setBuffer:impl_->ob_raw_f32_buf offset:0 atIndex:0];
-        [enc setBuffer:(__bridge id<MTLBuffer>)indices_a_buf offset:0 atIndex:1];
-        [enc setBuffer:impl_->ob_proj_offsets_buf offset:0 atIndex:2];
-        [enc setBuffer:impl_->ob_proj_lens_buf offset:0 atIndex:3];
-        [enc setBuffer:impl_->ob_term_cols_buf offset:0 atIndex:4];
-        [enc setBuffer:impl_->ob_term_wts_buf offset:0 atIndex:5];
-        [enc setBuffer:impl_->ob_term_centers_buf offset:0 atIndex:6];
-        [enc setBuffer:impl_->ob_zmin_buf offset:0 atIndex:7];
-        [enc setBuffer:impl_->ob_zmax_buf offset:0 atIndex:8];
-        [enc setBuffer:impl_->ob_nonfin_buf offset:0 atIndex:9];
-        [enc setBytes:&mp length:sizeof(mp) atIndex:10];
-        [enc dispatchThreadgroups:MTLSizeMake(static_cast<uint32_t>(n_total), 1, 1)
-            threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-
-        const uint32_t blocks = std::max<uint32_t>(
-            1u, std::min<uint32_t>(16u, static_cast<uint32_t>((cnt + 8191) / 8192)));
-        MetalObliqueHistParams hp{};
-        hp.begin = static_cast<uint32_t>(begin);
-        hp.count = static_cast<uint32_t>(cnt);
-        hp.N_pad = impl_->ob_n_pad;
-        hp.num_projs = static_cast<uint32_t>(n_total);
-        hp.blocks_per_proj = blocks;
-        hp.implicit_iota = is_iota ? 1u : 0u;
-        hp.const_hess = is_constant_hessian ? 1u : 0u;
-        [enc setComputePipelineState:impl_->pso_oblique_hist128];
-        [enc setBuffer:impl_->ob_raw_f32_buf offset:0 atIndex:0];
-        [enc setBuffer:impl_->ob_gh_buf offset:0 atIndex:1];
-        [enc setBuffer:(__bridge id<MTLBuffer>)indices_a_buf offset:0 atIndex:2];
-        [enc setBuffer:impl_->ob_proj_offsets_buf offset:0 atIndex:3];
-        [enc setBuffer:impl_->ob_proj_lens_buf offset:0 atIndex:4];
-        [enc setBuffer:impl_->ob_term_cols_buf offset:0 atIndex:5];
-        [enc setBuffer:impl_->ob_term_wts_buf offset:0 atIndex:6];
-        [enc setBuffer:impl_->ob_term_centers_buf offset:0 atIndex:7];
-        [enc setBuffer:impl_->ob_zmin_buf offset:0 atIndex:8];
-        [enc setBuffer:impl_->ob_zmax_buf offset:0 atIndex:9];
-        [enc setBuffer:impl_->ob_nonfin_buf offset:0 atIndex:10];
-        [enc setBuffer:impl_->ob_hist_g_buf offset:0 atIndex:11];
-        [enc setBuffer:impl_->ob_hist_h_buf offset:0 atIndex:12];
-        [enc setBuffer:impl_->ob_hist_c_buf offset:0 atIndex:13];
-        [enc setBuffer:impl_->ob_hist_bmin_buf offset:0 atIndex:14];
-        [enc setBuffer:impl_->ob_hist_bmax_buf offset:0 atIndex:15];
-        [enc setBytes:&hp length:sizeof(hp) atIndex:16];
-        [enc dispatchThreadgroups:MTLSizeMake(static_cast<uint32_t>(n_total) * blocks, 1, 1)
-            threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-        [enc endEncoding];
-        [cb commit];
-        [cb waitUntilCompleted];
-        CheckMetalCmdBuf(cb, "TrainSparseObliqueMetal");
-      }
-
-      const uint32_t* nf_ptr = reinterpret_cast<const uint32_t*>(impl_->ob_nonfin_buf.contents);
-      const int32_t* hg_ptr = reinterpret_cast<const int32_t*>(impl_->ob_hist_g_buf.contents);
-      const int32_t* hh_ptr = reinterpret_cast<const int32_t*>(impl_->ob_hist_h_buf.contents);
-      const uint32_t* hc_ptr = reinterpret_cast<const uint32_t*>(impl_->ob_hist_c_buf.contents);
-      const uint32_t* bmin_ptr = reinterpret_cast<const uint32_t*>(impl_->ob_hist_bmin_buf.contents);
-      const uint32_t* bmax_ptr = reinterpret_cast<const uint32_t*>(impl_->ob_hist_bmax_buf.contents);
-
-      for (int p = 0; p < n_total; ++p) {
-        if (nf_ptr[p] != 0u) continue;
-        const size_t base = static_cast<size_t>(p) * kObliqueHistBins;
+        if (!all_finite) return;
+        std::sort(entries.begin(), entries.end(),
+                  [](const ZEntry& a, const ZEntry& b) { return a.z < b.z; });
         double lg = 0.0, lh = 0.0;
-        data_size_t lc = 0;
         double bg = kMinScore;
-        int bb = -1;
-        for (int b = 0; b < kObliqueHistBins - 1; ++b) {
-          lg += static_cast<double>(hg_ptr[base + b]) * inv_scale_g;
-          lh += static_cast<double>(hh_ptr[base + b]) * inv_scale_h;
-          lc += static_cast<data_size_t>(hc_ptr[base + b]);
+        double bthr = 0.0;
+        for (data_size_t i = 0; i + 1 < cnt; ++i) {
+          lg += entries[static_cast<size_t>(i)].g;
+          lh += entries[static_cast<size_t>(i)].h;
+          const double zi = entries[static_cast<size_t>(i)].z;
+          const double znext = entries[static_cast<size_t>(i + 1)].z;
+          if (zi == znext) continue;
+          const data_size_t lc = i + 1;
           const data_size_t rc = cnt - lc;
           const double rh = ls.sum_h - lh;
           if (lc < config->min_data_in_leaf || rc < config->min_data_in_leaf ||
@@ -2929,75 +2872,284 @@ void MetalAdvancedModes::TrainSparseObliqueMetal(Tree* tree,
                                ObLeafGain(rg, rh, rc, ls.output, true, config) - ls.gain;
           if (delta > config->min_gain_to_split && delta > bg) {
             bg = delta;
-            bb = b;
+            double thr = 0.5 * zi + 0.5 * znext;
+            if (!std::isfinite(thr) || !(thr >= zi && thr < znext)) thr = zi;
+            bthr = thr;
           }
         }
-        if (bb >= 0) {
-          double left_max = -std::numeric_limits<double>::infinity();
-          for (int b = 0; b <= bb; ++b) {
-            if (hc_ptr[base + b] > 0u) {
-              const double mx = static_cast<double>(OrderedUintToFloat(bmax_ptr[base + b]));
-              if (mx > left_max) left_max = mx;
-            }
-          }
-          double right_min = std::numeric_limits<double>::infinity();
-          for (int b = bb + 1; b < kObliqueHistBins; ++b) {
-            if (hc_ptr[base + b] > 0u) {
-              const double mn = static_cast<double>(OrderedUintToFloat(bmin_ptr[base + b]));
-              if (mn < right_min) right_min = mn;
-            }
-          }
-          double thr = 0.5 * left_max + 0.5 * right_min;
-          if (!std::isfinite(thr) || !(thr >= left_max && thr < right_min)) {
-            thr = left_max;
-          }
+        if (bg > kMinScore) {
           best_gains[static_cast<size_t>(p)] = bg;
-          best_thrs[static_cast<size_t>(p)] = thr;
+          best_thrs[static_cast<size_t>(p)] = bthr;
+        }
+        return;
+      }
+
+      std::vector<double> zvals(static_cast<size_t>(cnt));
+      double z_min = std::numeric_limits<double>::infinity();
+      double z_max = -std::numeric_limits<double>::infinity();
+      bool all_finite = true;
+      for (data_size_t i = 0; i < cnt; ++i) {
+        const data_size_t row = row_at(i);
+        double z = 0.0;
+        for (size_t j = 0; j < k; ++j) {
+          const Impl::ObColMeta& ci = get_col(pd.cols[j]);
+          double v = ci.ValueAt(row);
+          if (std::isnan(v)) v = ci.center;
+          z += pd.wts_eff[j] * v;
+        }
+        zvals[static_cast<size_t>(i)] = z;
+        if (!std::isfinite(z)) {
+          all_finite = false;
+          break;
+        }
+        if (z < z_min) z_min = z;
+        if (z > z_max) z_max = z;
+      }
+      if (!all_finite) return;
+      const double span = z_max - z_min;
+      if (!std::isfinite(span) || !(span > 0.0)) return;
+      const double inv_span = static_cast<double>(kObliqueHistBins - 1) / span;
+      if (!std::isfinite(inv_span)) return;
+      double hg[kObliqueHistBins] = {};
+      double hh[kObliqueHistBins] = {};
+      data_size_t hc[kObliqueHistBins] = {};
+      double bin_max[kObliqueHistBins];
+      double bin_min[kObliqueHistBins];
+      for (int b = 0; b < kObliqueHistBins; ++b) {
+        bin_max[b] = -std::numeric_limits<double>::infinity();
+        bin_min[b] = std::numeric_limits<double>::infinity();
+      }
+      for (data_size_t i = 0; i < cnt; ++i) {
+        const double z = zvals[static_cast<size_t>(i)];
+        int b = static_cast<int>((z - z_min) * inv_span);
+        if (b < 0) b = 0;
+        if (b >= kObliqueHistBins) b = kObliqueHistBins - 1;
+        const data_size_t row = row_at(i);
+        hg[b] += static_cast<double>(gradients[row]);
+        hh[b] += static_cast<double>(hessians[row]);
+        ++hc[b];
+        if (z > bin_max[b]) bin_max[b] = z;
+        if (z < bin_min[b]) bin_min[b] = z;
+      }
+      double lg = 0.0, lh = 0.0;
+      data_size_t lc = 0;
+      double bg = kMinScore;
+      int bb = -1;
+      for (int b = 0; b < kObliqueHistBins - 1; ++b) {
+        lg += hg[b];
+        lh += hh[b];
+        lc += hc[b];
+        const data_size_t rc = cnt - lc;
+        const double rh = ls.sum_h - lh;
+        if (lc < config->min_data_in_leaf || rc < config->min_data_in_leaf ||
+            lh < config->min_sum_hessian_in_leaf || rh < config->min_sum_hessian_in_leaf) {
+          continue;
+        }
+        const double rg = ls.sum_g - lg;
+        const double delta = ObLeafGain(lg, lh, lc, ls.output, true, config) +
+                             ObLeafGain(rg, rh, rc, ls.output, true, config) - ls.gain;
+        if (delta > config->min_gain_to_split && delta > bg) {
+          bg = delta;
+          bb = b;
         }
       }
-    } else {
-      // Exact sort/scan or small-leaf (< 512 rows) CPU evaluation (zero GPU launch latency + exact parity)
-      #pragma omp parallel for num_threads(eval_threads) schedule(dynamic, 1) if (n_total >= 4 && eval_threads > 1)
+      if (bb >= 0) {
+        double left_max = -std::numeric_limits<double>::infinity();
+        for (int b = 0; b <= bb; ++b) {
+          if (hc[b] > 0 && bin_max[b] > left_max) left_max = bin_max[b];
+        }
+        double right_min = std::numeric_limits<double>::infinity();
+        for (int b = bb + 1; b < kObliqueHistBins; ++b) {
+          if (hc[b] > 0 && bin_min[b] < right_min) right_min = bin_min[b];
+        }
+        double thr = 0.5 * left_max + 0.5 * right_min;
+        if (!std::isfinite(thr) || !(thr >= left_max && thr < right_min)) thr = left_max;
+        best_gains[static_cast<size_t>(p)] = bg;
+        best_thrs[static_cast<size_t>(p)] = thr;
+      }
+    };
+
+    if (can_gpu_ob && !use_exact_node && cnt >= kObliqueGpuMinRows) {
+      // Metal GPU binned projection minmax + 128-bin histograms in 1 command buffer!
+      // Columns are centered by gpu_center on upload so dot(w, x) = dot(w, x - c) + dot(w, c);
+      // projections touching unsafe f64 columns or collapsing to zero span on GPU fall back to f64 CPU.
+      std::vector<int> gpu_projs;
+      std::vector<double> gpu_offsets;
+      std::vector<uint8_t> gpu_has_f64;
+      std::vector<int> cpu_fallback_projs;
+      gpu_projs.reserve(static_cast<size_t>(n_total));
+      gpu_offsets.reserve(static_cast<size_t>(n_total));
+      gpu_has_f64.reserve(static_cast<size_t>(n_total));
+
+      std::vector<uint32_t> p_off;
+      std::vector<uint32_t> p_len;
+      std::vector<uint32_t> t_cols;
+      std::vector<float> t_wts;
+      std::vector<float> t_centers;
+      p_off.reserve(static_cast<size_t>(n_total));
+      p_len.reserve(static_cast<size_t>(n_total));
+
       for (int p = 0; p < n_total; ++p) {
-        const ProjDef& pd = projs[static_cast<size_t>(p)];
-        const size_t k = pd.cols.size();
-        if (use_exact_node) {
-          struct ZEntry {
-            double z;
-            double g;
-            double h;
-          };
-          std::vector<ZEntry> entries(static_cast<size_t>(cnt));
-          bool all_finite = true;
-          for (data_size_t i = 0; i < cnt; ++i) {
-            const data_size_t row = row_at(i);
-            double z = 0.0;
-            for (size_t j = 0; j < k; ++j) {
-              const Impl::ObColMeta& ci = get_col(pd.cols[j]);
-              double v = ci.ValueAt(row);
-              if (std::isnan(v)) v = ci.center;
-              z += pd.wts_eff[j] * v;
-            }
-            if (!std::isfinite(z)) {
-              all_finite = false;
-              break;
-            }
-            entries[static_cast<size_t>(i)] = {
-                z, static_cast<double>(gradients[row]), static_cast<double>(hessians[row])};
+        const auto& pd = projs[static_cast<size_t>(p)];
+        bool proj_needs_f64 = false;
+        bool has_f64 = false;
+        double offset_d = 0.0;
+        for (size_t j = 0; j < pd.cols.size(); ++j) {
+          const int tree_slot = pd.cols[j];
+          const int raw_col_idx = tree_col_indices[static_cast<size_t>(tree_slot)];
+          const Impl::ObColMeta& cm = impl_->ob_all_cols[static_cast<size_t>(raw_col_idx)];
+          const double w = pd.wts_eff[j];
+          const float wf = static_cast<float>(w);
+          const double term_span = std::fabs(w) * cm.gpu_span;
+          if (cm.raw_col_d != nullptr) has_f64 = true;
+          offset_d += w * cm.gpu_center;
+          if (cm.needs_f64 || !std::isfinite(wf) || (w != 0.0 && wf == 0.0f) ||
+              !std::isfinite(term_span) || term_span > 1e18 || (term_span > 0.0 && term_span < 1e-30)) {
+            proj_needs_f64 = true;
+            break;
           }
-          if (!all_finite) continue;
-          std::sort(entries.begin(), entries.end(),
-                    [](const ZEntry& a, const ZEntry& b) { return a.z < b.z; });
+        }
+        if (proj_needs_f64 || !std::isfinite(offset_d)) {
+          cpu_fallback_projs.push_back(p);
+          continue;
+        }
+        gpu_projs.push_back(p);
+        gpu_offsets.push_back(offset_d);
+        gpu_has_f64.push_back(has_f64 ? 1u : 0u);
+        p_off.push_back(static_cast<uint32_t>(t_cols.size()));
+        p_len.push_back(static_cast<uint32_t>(pd.cols.size()));
+        for (size_t j = 0; j < pd.cols.size(); ++j) {
+          const int tree_slot = pd.cols[j];
+          const int raw_col_idx = tree_col_indices[static_cast<size_t>(tree_slot)];
+          const Impl::ObColMeta& cm = impl_->ob_all_cols[static_cast<size_t>(raw_col_idx)];
+          t_cols.push_back(static_cast<uint32_t>(raw_col_idx));
+          t_wts.push_back(static_cast<float>(pd.wts_eff[j]));
+          t_centers.push_back(static_cast<float>(cm.center - cm.gpu_center));
+        }
+      }
+
+      const int n_gpu = static_cast<int>(gpu_projs.size());
+      if (n_gpu > 0) {
+        const size_t n_terms_tot = std::max<size_t>(1, t_cols.size());
+        const size_t hist_cells = static_cast<size_t>(n_gpu) * kObliqueHistBins;
+
+        EnsureSharedBuf(impl_->dev, impl_->ob_proj_offsets_buf, static_cast<size_t>(n_gpu) * sizeof(uint32_t));
+        EnsureSharedBuf(impl_->dev, impl_->ob_proj_lens_buf, static_cast<size_t>(n_gpu) * sizeof(uint32_t));
+        EnsureSharedBuf(impl_->dev, impl_->ob_term_cols_buf, n_terms_tot * sizeof(uint32_t));
+        EnsureSharedBuf(impl_->dev, impl_->ob_term_wts_buf, n_terms_tot * sizeof(float));
+        EnsureSharedBuf(impl_->dev, impl_->ob_term_centers_buf, n_terms_tot * sizeof(float));
+        EnsureSharedBuf(impl_->dev, impl_->ob_zmin_buf, static_cast<size_t>(n_gpu) * sizeof(float));
+        EnsureSharedBuf(impl_->dev, impl_->ob_zmax_buf, static_cast<size_t>(n_gpu) * sizeof(float));
+        EnsureSharedBuf(impl_->dev, impl_->ob_nonfin_buf, static_cast<size_t>(n_gpu) * sizeof(uint32_t));
+        EnsureSharedBuf(impl_->dev, impl_->ob_hist_g_buf, hist_cells * sizeof(int32_t));
+        EnsureSharedBuf(impl_->dev, impl_->ob_hist_h_buf, hist_cells * sizeof(int32_t));
+        EnsureSharedBuf(impl_->dev, impl_->ob_hist_c_buf, hist_cells * sizeof(uint32_t));
+        EnsureSharedBuf(impl_->dev, impl_->ob_hist_bmin_buf, hist_cells * sizeof(uint32_t));
+        EnsureSharedBuf(impl_->dev, impl_->ob_hist_bmax_buf, hist_cells * sizeof(uint32_t));
+
+        std::memcpy(impl_->ob_proj_offsets_buf.contents, p_off.data(), p_off.size() * sizeof(uint32_t));
+        std::memcpy(impl_->ob_proj_lens_buf.contents, p_len.data(), p_len.size() * sizeof(uint32_t));
+        if (!t_cols.empty()) {
+          std::memcpy(impl_->ob_term_cols_buf.contents, t_cols.data(), t_cols.size() * sizeof(uint32_t));
+          std::memcpy(impl_->ob_term_wts_buf.contents, t_wts.data(), t_wts.size() * sizeof(float));
+          std::memcpy(impl_->ob_term_centers_buf.contents, t_centers.data(), t_centers.size() * sizeof(float));
+        }
+
+        @autoreleasepool {
+          id<MTLCommandBuffer> cb = [impl_->queue commandBuffer];
+          id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+          [blit fillBuffer:impl_->ob_hist_g_buf range:NSMakeRange(0, hist_cells * 4ULL) value:0];
+          [blit fillBuffer:impl_->ob_hist_h_buf range:NSMakeRange(0, hist_cells * 4ULL) value:0];
+          [blit fillBuffer:impl_->ob_hist_c_buf range:NSMakeRange(0, hist_cells * 4ULL) value:0];
+          [blit fillBuffer:impl_->ob_hist_bmin_buf range:NSMakeRange(0, hist_cells * 4ULL) value:0xFF];
+          [blit fillBuffer:impl_->ob_hist_bmax_buf range:NSMakeRange(0, hist_cells * 4ULL) value:0x00];
+          [blit endEncoding];
+
+          id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+          MetalObliqueMinMaxParams mp{};
+          mp.begin = static_cast<uint32_t>(begin);
+          mp.count = static_cast<uint32_t>(cnt);
+          mp.N_pad = impl_->ob_n_pad;
+          mp.num_projs = static_cast<uint32_t>(n_gpu);
+          mp.implicit_iota = is_iota ? 1u : 0u;
+          [enc setComputePipelineState:impl_->pso_oblique_minmax];
+          [enc setBuffer:impl_->ob_raw_f32_buf offset:0 atIndex:0];
+          [enc setBuffer:(__bridge id<MTLBuffer>)indices_a_buf offset:0 atIndex:1];
+          [enc setBuffer:impl_->ob_proj_offsets_buf offset:0 atIndex:2];
+          [enc setBuffer:impl_->ob_proj_lens_buf offset:0 atIndex:3];
+          [enc setBuffer:impl_->ob_term_cols_buf offset:0 atIndex:4];
+          [enc setBuffer:impl_->ob_term_wts_buf offset:0 atIndex:5];
+          [enc setBuffer:impl_->ob_term_centers_buf offset:0 atIndex:6];
+          [enc setBuffer:impl_->ob_zmin_buf offset:0 atIndex:7];
+          [enc setBuffer:impl_->ob_zmax_buf offset:0 atIndex:8];
+          [enc setBuffer:impl_->ob_nonfin_buf offset:0 atIndex:9];
+          [enc setBytes:&mp length:sizeof(mp) atIndex:10];
+          [enc dispatchThreadgroups:MTLSizeMake(static_cast<uint32_t>(n_gpu), 1, 1)
+              threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+          const uint32_t blocks = std::max<uint32_t>(
+              1u, std::min<uint32_t>(16u, static_cast<uint32_t>((cnt + 8191) / 8192)));
+          MetalObliqueHistParams hp{};
+          hp.begin = static_cast<uint32_t>(begin);
+          hp.count = static_cast<uint32_t>(cnt);
+          hp.N_pad = impl_->ob_n_pad;
+          hp.num_projs = static_cast<uint32_t>(n_gpu);
+          hp.blocks_per_proj = blocks;
+          hp.implicit_iota = is_iota ? 1u : 0u;
+          hp.const_hess = is_constant_hessian ? 1u : 0u;
+          [enc setComputePipelineState:impl_->pso_oblique_hist128];
+          [enc setBuffer:impl_->ob_raw_f32_buf offset:0 atIndex:0];
+          [enc setBuffer:impl_->ob_gh_buf offset:0 atIndex:1];
+          [enc setBuffer:(__bridge id<MTLBuffer>)indices_a_buf offset:0 atIndex:2];
+          [enc setBuffer:impl_->ob_proj_offsets_buf offset:0 atIndex:3];
+          [enc setBuffer:impl_->ob_proj_lens_buf offset:0 atIndex:4];
+          [enc setBuffer:impl_->ob_term_cols_buf offset:0 atIndex:5];
+          [enc setBuffer:impl_->ob_term_wts_buf offset:0 atIndex:6];
+          [enc setBuffer:impl_->ob_term_centers_buf offset:0 atIndex:7];
+          [enc setBuffer:impl_->ob_zmin_buf offset:0 atIndex:8];
+          [enc setBuffer:impl_->ob_zmax_buf offset:0 atIndex:9];
+          [enc setBuffer:impl_->ob_nonfin_buf offset:0 atIndex:10];
+          [enc setBuffer:impl_->ob_hist_g_buf offset:0 atIndex:11];
+          [enc setBuffer:impl_->ob_hist_h_buf offset:0 atIndex:12];
+          [enc setBuffer:impl_->ob_hist_c_buf offset:0 atIndex:13];
+          [enc setBuffer:impl_->ob_hist_bmin_buf offset:0 atIndex:14];
+          [enc setBuffer:impl_->ob_hist_bmax_buf offset:0 atIndex:15];
+          [enc setBytes:&hp length:sizeof(hp) atIndex:16];
+          [enc dispatchThreadgroups:MTLSizeMake(static_cast<uint32_t>(n_gpu) * blocks, 1, 1)
+              threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+          [enc endEncoding];
+          [cb commit];
+          [cb waitUntilCompleted];
+          CheckMetalCmdBuf(cb, "TrainSparseObliqueMetal");
+        }
+
+        const float* zmin_ptr = reinterpret_cast<const float*>(impl_->ob_zmin_buf.contents);
+        const float* zmax_ptr = reinterpret_cast<const float*>(impl_->ob_zmax_buf.contents);
+        const uint32_t* nf_ptr = reinterpret_cast<const uint32_t*>(impl_->ob_nonfin_buf.contents);
+        const int32_t* hg_ptr = reinterpret_cast<const int32_t*>(impl_->ob_hist_g_buf.contents);
+        const int32_t* hh_ptr = reinterpret_cast<const int32_t*>(impl_->ob_hist_h_buf.contents);
+        const uint32_t* hc_ptr = reinterpret_cast<const uint32_t*>(impl_->ob_hist_c_buf.contents);
+        const uint32_t* bmin_ptr = reinterpret_cast<const uint32_t*>(impl_->ob_hist_bmin_buf.contents);
+        const uint32_t* bmax_ptr = reinterpret_cast<const uint32_t*>(impl_->ob_hist_bmax_buf.contents);
+
+        for (int g = 0; g < n_gpu; ++g) {
+          const int orig_p = gpu_projs[static_cast<size_t>(g)];
+          const float span_g = zmax_ptr[g] - zmin_ptr[g];
+          if (nf_ptr[g] != 0u || !std::isfinite(span_g) || !(span_g > 0.0f)) {
+            if (gpu_has_f64[static_cast<size_t>(g)] != 0u) {
+              cpu_fallback_projs.push_back(orig_p);
+            }
+            continue;
+          }
+          const size_t base = static_cast<size_t>(g) * kObliqueHistBins;
           double lg = 0.0, lh = 0.0;
+          data_size_t lc = 0;
           double bg = kMinScore;
-          double bthr = 0.0;
-          for (data_size_t i = 0; i + 1 < cnt; ++i) {
-            lg += entries[static_cast<size_t>(i)].g;
-            lh += entries[static_cast<size_t>(i)].h;
-            const double zi = entries[static_cast<size_t>(i)].z;
-            const double znext = entries[static_cast<size_t>(i + 1)].z;
-            if (zi == znext) continue;
-            const data_size_t lc = i + 1;
+          int bb = -1;
+          for (int b = 0; b < kObliqueHistBins - 1; ++b) {
+            lg += static_cast<double>(hg_ptr[base + b]) * inv_scale_g;
+            lh += static_cast<double>(hh_ptr[base + b]) * inv_scale_h;
+            lc += static_cast<data_size_t>(hc_ptr[base + b]);
             const data_size_t rc = cnt - lc;
             const double rh = ls.sum_h - lh;
             if (lc < config->min_data_in_leaf || rc < config->min_data_in_leaf ||
@@ -3009,101 +3161,52 @@ void MetalAdvancedModes::TrainSparseObliqueMetal(Tree* tree,
                                  ObLeafGain(rg, rh, rc, ls.output, true, config) - ls.gain;
             if (delta > config->min_gain_to_split && delta > bg) {
               bg = delta;
-              double thr = 0.5 * zi + 0.5 * znext;
-              if (!std::isfinite(thr) || !(thr >= zi && thr < znext)) thr = zi;
-              bthr = thr;
+              bb = b;
             }
           }
-          if (bg > kMinScore) {
-            best_gains[static_cast<size_t>(p)] = bg;
-            best_thrs[static_cast<size_t>(p)] = bthr;
+          if (bb >= 0) {
+            double left_max = -std::numeric_limits<double>::infinity();
+            for (int b = 0; b <= bb; ++b) {
+              if (hc_ptr[base + b] > 0u) {
+                const double mx = static_cast<double>(OrderedUintToFloat(bmax_ptr[base + b]));
+                if (mx > left_max) left_max = mx;
+              }
+            }
+            double right_min = std::numeric_limits<double>::infinity();
+            for (int b = bb + 1; b < kObliqueHistBins; ++b) {
+              if (hc_ptr[base + b] > 0u) {
+                const double mn = static_cast<double>(OrderedUintToFloat(bmin_ptr[base + b]));
+                if (mn < right_min) right_min = mn;
+              }
+            }
+            const double lmax_d = left_max + gpu_offsets[static_cast<size_t>(g)];
+            const double rmin_d = right_min + gpu_offsets[static_cast<size_t>(g)];
+            if (!(rmin_d > lmax_d) && gpu_has_f64[static_cast<size_t>(g)] != 0u) {
+              cpu_fallback_projs.push_back(orig_p);
+              continue;
+            }
+            double thr = 0.5 * lmax_d + 0.5 * rmin_d;
+            if (!std::isfinite(thr) || !(thr >= lmax_d && thr < rmin_d)) {
+              thr = lmax_d;
+            }
+            best_gains[static_cast<size_t>(orig_p)] = bg;
+            best_thrs[static_cast<size_t>(orig_p)] = thr;
           }
-          continue;
         }
+      }
 
-        std::vector<double> zvals(static_cast<size_t>(cnt));
-        double z_min = std::numeric_limits<double>::infinity();
-        double z_max = -std::numeric_limits<double>::infinity();
-        bool all_finite = true;
-        for (data_size_t i = 0; i < cnt; ++i) {
-          const data_size_t row = row_at(i);
-          double z = 0.0;
-          for (size_t j = 0; j < k; ++j) {
-            const Impl::ObColMeta& ci = get_col(pd.cols[j]);
-            double v = ci.ValueAt(row);
-            if (std::isnan(v)) v = ci.center;
-            z += pd.wts_eff[j] * v;
-          }
-          zvals[static_cast<size_t>(i)] = z;
-          if (!std::isfinite(z)) {
-            all_finite = false;
-            break;
-          }
-          if (z < z_min) z_min = z;
-          if (z > z_max) z_max = z;
+      if (!cpu_fallback_projs.empty()) {
+        const int n_fb = static_cast<int>(cpu_fallback_projs.size());
+        #pragma omp parallel for num_threads(eval_threads) schedule(dynamic, 1) if (n_fb >= 4 && eval_threads > 1)
+        for (int fi = 0; fi < n_fb; ++fi) {
+          eval_cpu_proj(cpu_fallback_projs[static_cast<size_t>(fi)]);
         }
-        if (!all_finite) continue;
-        const double span = z_max - z_min;
-        if (!std::isfinite(span) || !(span > 0.0)) continue;
-        const double inv_span = static_cast<double>(kObliqueHistBins - 1) / span;
-        if (!std::isfinite(inv_span)) continue;
-        double hg[kObliqueHistBins] = {};
-        double hh[kObliqueHistBins] = {};
-        data_size_t hc[kObliqueHistBins] = {};
-        double bin_max[kObliqueHistBins];
-        double bin_min[kObliqueHistBins];
-        for (int b = 0; b < kObliqueHistBins; ++b) {
-          bin_max[b] = -std::numeric_limits<double>::infinity();
-          bin_min[b] = std::numeric_limits<double>::infinity();
-        }
-        for (data_size_t i = 0; i < cnt; ++i) {
-          const double z = zvals[static_cast<size_t>(i)];
-          int b = static_cast<int>((z - z_min) * inv_span);
-          if (b < 0) b = 0;
-          if (b >= kObliqueHistBins) b = kObliqueHistBins - 1;
-          const data_size_t row = row_at(i);
-          hg[b] += static_cast<double>(gradients[row]);
-          hh[b] += static_cast<double>(hessians[row]);
-          ++hc[b];
-          if (z > bin_max[b]) bin_max[b] = z;
-          if (z < bin_min[b]) bin_min[b] = z;
-        }
-        double lg = 0.0, lh = 0.0;
-        data_size_t lc = 0;
-        double bg = kMinScore;
-        int bb = -1;
-        for (int b = 0; b < kObliqueHistBins - 1; ++b) {
-          lg += hg[b];
-          lh += hh[b];
-          lc += hc[b];
-          const data_size_t rc = cnt - lc;
-          const double rh = ls.sum_h - lh;
-          if (lc < config->min_data_in_leaf || rc < config->min_data_in_leaf ||
-              lh < config->min_sum_hessian_in_leaf || rh < config->min_sum_hessian_in_leaf) {
-            continue;
-          }
-          const double rg = ls.sum_g - lg;
-          const double delta = ObLeafGain(lg, lh, lc, ls.output, true, config) +
-                               ObLeafGain(rg, rh, rc, ls.output, true, config) - ls.gain;
-          if (delta > config->min_gain_to_split && delta > bg) {
-            bg = delta;
-            bb = b;
-          }
-        }
-        if (bb >= 0) {
-          double left_max = -std::numeric_limits<double>::infinity();
-          for (int b = 0; b <= bb; ++b) {
-            if (hc[b] > 0 && bin_max[b] > left_max) left_max = bin_max[b];
-          }
-          double right_min = std::numeric_limits<double>::infinity();
-          for (int b = bb + 1; b < kObliqueHistBins; ++b) {
-            if (hc[b] > 0 && bin_min[b] < right_min) right_min = bin_min[b];
-          }
-          double thr = 0.5 * left_max + 0.5 * right_min;
-          if (!std::isfinite(thr) || !(thr >= left_max && thr < right_min)) thr = left_max;
-          best_gains[static_cast<size_t>(p)] = bg;
-          best_thrs[static_cast<size_t>(p)] = thr;
-        }
+      }
+    } else {
+      // Exact sort/scan or small-leaf (< 512 rows) CPU evaluation (zero GPU launch latency + exact parity)
+      #pragma omp parallel for num_threads(eval_threads) schedule(dynamic, 1) if (n_total >= 4 && eval_threads > 1)
+      for (int p = 0; p < n_total; ++p) {
+        eval_cpu_proj(p);
       }
     }
 
