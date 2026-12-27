@@ -125,7 +125,7 @@ _LAZY_ATTRS = {
     "DaskLGBMClassifier": ("dask", "DaskFalcataClassifier"),
     "DaskLGBMRanker": ("dask", "DaskFalcataRanker"),
 }
-_LAZY_SUBMODULES = frozenset({"sklearn", "dask", "impute"})
+_LAZY_SUBMODULES = frozenset({"sklearn", "dask", "impute", "multilabel"})
 
 if _TYPE_CHECKING:
     # let type checkers see the real classes
@@ -214,6 +214,7 @@ __all__ = [
     "FitManyResult",
     "fit_many",
     "impute",
+    "multilabel",
     "EBMRegressor",
     "EBMClassifier",
     "IBUGRegressor",
