@@ -11163,7 +11163,7 @@ void CUDASingleGPUTreeLearner::FinishSelectivePrefixAndStartHostLoop(AsyncTrainS
   }
   if (FalcataDebug().diag) {
     // TrainSelectiveDevicePrefix's hand-off line, so a concurrent multiclass round reports each selective tree as the
-    // serial rounds do (test_cuda_selective_device_prefix.py counts these lines)
+    // serial rounds do (test_cuda_selective_device_prefix.cpp counts these lines)
     int frontier = 0;
     for (const HybridPendingPair& pair : state->sel_pairs) {
       frontier += host_leaf_best_splits_[pair.smaller].is_valid ? 1 : 0;
