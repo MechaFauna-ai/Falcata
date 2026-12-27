@@ -1,0 +1,127 @@
+{
+    "feature": "14_count_objectives",
+    "hardware": {
+        "cpu_model": "Intel(R) Core(TM) Ultra 9 285K",
+        "cpu_cores": 24,
+        "gpu": "NVIDIA GeForce RTX 5090, 32607 MiB",
+        "falcata_version": "1.5.0",
+        "xgboost_version": "3.5.0",
+        "numpy_version": "2.5.5"
+    },
+    "synthetic_count_objectives": {
+        "poisson": {
+            "parity_10_seeds": {
+                "falcata_cpu_mean": 1.24104,
+                "falcata_cpu_std": 0.0027,
+                "falcata_cuda_mean": 1.24116,
+                "falcata_cuda_std": 0.00259,
+                "xgb_cpu_mean": 1.20087,
+                "xgb_cpu_std": 0.00555,
+                "xgb_cuda_mean": 1.19713,
+                "xgb_cuda_std": 0.00473
+            },
+            "timing_200k_x_30_200trees_sec": {
+                "falcata_cpu_e2e": 14.789,
+                "falcata_cpu_train_only": 15.1681,
+                "falcata_cuda_e2e": 0.1486,
+                "falcata_cuda_train_only": 0.1242,
+                "xgb_cpu_e2e": 2.2375,
+                "xgb_cpu_train_only": 0.8773,
+                "xgb_cuda_e2e": 0.2211,
+                "xgb_cuda_train_only": 0.1734,
+                "speedup_cuda_vs_xgb_cpu_e2e": 15.06,
+                "speedup_cuda_vs_xgb_cuda_train": 1.4
+            }
+        },
+        "tweedie": {
+            "parity_10_seeds": {
+                "falcata_cpu_mean": 1.47506,
+                "falcata_cpu_std": 0.00396,
+                "falcata_cuda_mean": 1.47455,
+                "falcata_cuda_std": 0.00267,
+                "xgb_cpu_mean": 1.4811,
+                "xgb_cpu_std": 0.00391,
+                "xgb_cuda_mean": 1.48242,
+                "xgb_cuda_std": 0.00334
+            },
+            "timing_200k_x_30_200trees_sec": {
+                "falcata_cpu_e2e": 12.7971,
+                "falcata_cpu_train_only": 12.6734,
+                "falcata_cuda_e2e": 0.1506,
+                "falcata_cuda_train_only": 0.1207,
+                "xgb_cpu_e2e": 1.0148,
+                "xgb_cpu_train_only": 0.9007,
+                "xgb_cuda_e2e": 0.2219,
+                "xgb_cuda_train_only": 0.173,
+                "speedup_cuda_vs_xgb_cpu_e2e": 6.74,
+                "speedup_cuda_vs_xgb_cuda_train": 1.43
+            }
+        },
+        "gamma": {
+            "parity_10_seeds": {
+                "falcata_cpu_mean": 0.38406,
+                "falcata_cpu_std": 0.00175,
+                "falcata_cuda_mean": 0.38482,
+                "falcata_cuda_std": 0.00146,
+                "xgb_cpu_mean": 0.39015,
+                "xgb_cpu_std": 0.00164,
+                "xgb_cuda_mean": 0.39004,
+                "xgb_cuda_std": 0.00176
+            },
+            "timing_200k_x_30_200trees_sec": {
+                "falcata_cpu_e2e": 12.8579,
+                "falcata_cpu_train_only": 12.4585,
+                "falcata_cuda_e2e": 0.1486,
+                "falcata_cuda_train_only": 0.1283,
+                "xgb_cpu_e2e": 2.8943,
+                "xgb_cpu_train_only": 0.9904,
+                "xgb_cuda_e2e": 0.2149,
+                "xgb_cuda_train_only": 0.1733,
+                "speedup_cuda_vs_xgb_cpu_e2e": 19.47,
+                "speedup_cuda_vs_xgb_cuda_train": 1.35
+            }
+        },
+        "negative_binomial": {
+            "parity_10_seeds": {
+                "falcata_cpu_mean": 1.16016,
+                "falcata_cpu_std": 0.0042,
+                "falcata_cuda_mean": 1.16024,
+                "falcata_cuda_std": 0.00304
+            },
+            "timing_200k_x_30_200trees_sec": {
+                "falcata_cpu_e2e": 12.0151,
+                "falcata_cpu_train_only": 8.0005,
+                "falcata_cuda_e2e": 0.2588,
+                "falcata_cuda_train_only": 0.1905
+            },
+            "estimated_dispersion": {
+                "true_r": 2.0,
+                "falcata_cpu_mean": 3.9245,
+                "falcata_cuda_mean": 3.9139
+            }
+        }
+    },
+    "scrna_offset_benchmark": {
+        "shape": "50000 train / 10000 test x 20 covariates",
+        "true_dispersion_r": 1.5,
+        "falcata_nb_estimated_r": 1.65,
+        "held_out_poisson_deviance": {
+            "falcata_poisson": 4.37844,
+            "falcata_negbin": 4.32385,
+            "xgb_poisson": 4.31495
+        },
+        "held_out_negbin_deviance": {
+            "falcata_poisson": 1.08291,
+            "falcata_negbin": 1.05849,
+            "xgb_poisson": 1.06248
+        },
+        "e2e_sec": {
+            "falcata_poisson_cpu": 6.3928,
+            "falcata_poisson_cuda": 0.1304,
+            "falcata_negbin_cpu": 6.0457,
+            "falcata_negbin_cuda": 0.1865,
+            "xgb_poisson_cpu": 0.6883,
+            "xgb_poisson_cuda": 0.1738
+        }
+    }
+}

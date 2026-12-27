@@ -2736,6 +2736,25 @@ bool Dataset::SetDoubleField(const char* field_name, const double* field_data,
   name = Common::Trim(name);
   if (name == std::string("init_score")) {
     metadata_.SetInitScore(field_data, num_element);
+    metadata_.SetInitScoreIsOffset(false);
+  } else if (name == std::string("offset")) {
+    for (data_size_t i = 0; i < num_element; ++i) {
+      if (!std::isfinite(field_data[i])) {
+        Log::Fatal("offset must contain finite values, found %g at index %d", field_data[i], i);
+      }
+    }
+    metadata_.SetInitScore(field_data, num_element);
+    metadata_.SetInitScoreIsOffset(num_element > 0);
+  } else if (name == std::string("exposure")) {
+    std::vector<double> log_exp(static_cast<size_t>(num_element));
+    for (data_size_t i = 0; i < num_element; ++i) {
+      if (!std::isfinite(field_data[i]) || !(field_data[i] > 0.0)) {
+        Log::Fatal("exposure must contain finite strictly positive values, found %g at index %d", field_data[i], i);
+      }
+      log_exp[static_cast<size_t>(i)] = std::log(field_data[i]);
+    }
+    metadata_.SetInitScore(log_exp.data(), num_element);
+    metadata_.SetInitScoreIsOffset(num_element > 0);
   } else {
     return false;
   }
@@ -2800,6 +2819,14 @@ bool Dataset::GetDoubleField(const char* field_name, data_size_t* out_len,
   if (name == std::string("init_score")) {
     *out_ptr = metadata_.init_score();
     *out_len = static_cast<data_size_t>(metadata_.num_init_score());
+  } else if (name == std::string("offset")) {
+    if (metadata_.init_score_is_offset()) {
+      *out_ptr = metadata_.init_score();
+      *out_len = static_cast<data_size_t>(metadata_.num_init_score());
+    } else {
+      *out_ptr = nullptr;
+      *out_len = 0;
+    }
   } else {
     return false;
   }

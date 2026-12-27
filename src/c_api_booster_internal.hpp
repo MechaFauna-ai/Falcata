@@ -454,6 +454,11 @@ class Booster {
                   int64_t* out_report_len,
                   char* out_report_json) const;
 
+  void ConvertOutputScores(int64_t num_rows, const double* raw_scores, double* out_scores) const {
+    yamc::shared_lock<yamc::alternate::shared_mutex> lock(&mutex_);
+    boosting_->ConvertOutputScores(num_rows, raw_scores, out_scores);
+  }
+
  private:
   /*! \brief the model changed: device copies, cached single-row predictors, and external FastConfigs are stale */
   void InvalidateDevicePredictor();

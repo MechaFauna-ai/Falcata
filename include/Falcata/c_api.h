@@ -949,6 +949,19 @@ FALCATA_C_EXPORT int FLC_BoosterGetLinear(BoosterHandle handle, int* out);
 FALCATA_C_EXPORT int FLC_BoosterGetLeafValueDim(BoosterHandle handle, int* out);
 
 /*!
+* \brief Apply the booster's objective inverse-link output conversion to raw margin scores.
+* \param handle Handle of booster
+* \param num_rows Number of rows in raw_scores
+* \param raw_scores Input row-major raw margin scores (length num_rows * num_class)
+* \param[out] out_scores Output row-major converted predictions (may alias raw_scores)
+* \return 0 when succeed, -1 when failure happens
+*/
+FALCATA_C_EXPORT int FLC_BoosterConvertOutput(BoosterHandle handle,
+                                              int64_t num_rows,
+                                              const double* raw_scores,
+                                              double* out_scores);
+
+/*!
  * \brief Create a new boosting learner.
  * \param train_data Training dataset
  * \param parameters Parameters in format 'key1=value1 key2=value2'

@@ -447,6 +447,12 @@ class Metadata {
   */
   inline int64_t num_init_score() const { return num_init_score_; }
 
+  /*! \brief True if init_score represents a GLM offset / log(exposure) rather than a warm-start prediction. */
+  inline bool init_score_is_offset() const { return init_score_is_offset_; }
+
+  /*! \brief Mark whether init_score represents a GLM offset / log(exposure). */
+  inline void SetInitScoreIsOffset(bool is_offset) { init_score_is_offset_ = is_offset; }
+
   /*!
   * \brief Get number of classes
   */
@@ -539,6 +545,8 @@ class Metadata {
   int64_t num_init_score_;
   /*! \brief Initial score */
   std::vector<double> init_score_;
+  /*! \brief True when init_score_ was populated as a GLM offset / log(exposure) */
+  bool init_score_is_offset_ = false;
   /*! \brief Queries data */
   std::vector<data_size_t> queries_;
   /*! \brief mutex for threading safe call */

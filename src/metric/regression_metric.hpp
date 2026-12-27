@@ -10,10 +10,12 @@
 #include <Falcata/utils/log.h>
 #include <Falcata/utils/threading.h>
 
-#include <string>
 #include <algorithm>
 #include <cmath>
+#include <string>
 #include <vector>
+
+#include "../objective/distributional_math.hpp"
 
 namespace Falcata {
 /*!
@@ -317,6 +319,230 @@ class TweedieMetric : public RegressionMetric<TweedieMetric> {
   }
   inline static const char* Name() {
     return "tweedie";
+  }
+};
+
+/*! \brief Mean Poisson residual deviance: mean(2 * (y * log(y / mu) - (y - mu))) */
+class PoissonDevianceMetric : public RegressionMetric<PoissonDevianceMetric> {
+ public:
+  explicit PoissonDevianceMetric(const Config& config) : RegressionMetric<PoissonDevianceMetric>(config) {
+  }
+
+  inline static double LossOnPoint(label_t label, double score, const Config&) {
+    const double eps = 1e-10;
+    const double mu = score < eps ? eps : score;
+    const double y = static_cast<double>(label);
+    const double log_term = (y > 0.0) ? y * std::log(y / mu) : 0.0;
+    const double dev = 2.0 * (log_term - (y - mu));
+    return dev > 0.0 ? dev : 0.0;
+  }
+
+  inline static const char* Name() {
+    return "poisson_deviance";
+  }
+
+  inline static void CheckLabel(label_t label) {
+    if (label < 0) {
+      Log::Fatal("Metric %s requires non-negative labels, but found %g", Name(), static_cast<double>(label));
+    }
+  }
+};
+
+/*! \brief Mean Gamma residual deviance: mean(2 * (log(mu / y) + y / mu - 1)) */
+class MeanGammaDevianceMetric : public RegressionMetric<MeanGammaDevianceMetric> {
+ public:
+  explicit MeanGammaDevianceMetric(const Config& config) : RegressionMetric<MeanGammaDevianceMetric>(config) {
+  }
+
+  inline static double LossOnPoint(label_t label, double score, const Config&) {
+    const double eps = 1e-10;
+    const double mu = score < eps ? eps : score;
+    const double y = static_cast<double>(label);
+    const double ratio = y / mu;
+    const double dev = 2.0 * (ratio - std::log(ratio) - 1.0);
+    return dev > 0.0 ? dev : 0.0;
+  }
+
+  inline static const char* Name() {
+    return "mean_gamma_deviance";
+  }
+
+  inline static void CheckLabel(label_t label) {
+    if (!(label > 0)) {
+      Log::Fatal("Metric %s requires positive labels, but found %g", Name(), static_cast<double>(label));
+    }
+  }
+};
+
+/*! \brief Mean Tweedie residual deviance matching sklearn.metrics.mean_tweedie_deviance */
+class TweedieDevianceMetric : public RegressionMetric<TweedieDevianceMetric> {
+ public:
+  explicit TweedieDevianceMetric(const Config& config) : RegressionMetric<TweedieDevianceMetric>(config) {
+  }
+
+  inline static double LossOnPoint(label_t label, double score, const Config& config) {
+    const double p = config.tweedie_variance_power;
+    const double eps = 1e-10;
+    const double mu = score < eps ? eps : score;
+    const double y = static_cast<double>(label);
+    if (std::fabs(p - 1.0) < 1e-12) {
+      const double log_term = (y > 0.0) ? y * std::log(y / mu) : 0.0;
+      const double dev = 2.0 * (log_term - (y - mu));
+      return dev > 0.0 ? dev : 0.0;
+    }
+    const double term1 = (y > 0.0) ? (std::pow(y, 2.0 - p) / ((1.0 - p) * (2.0 - p))) : 0.0;
+    const double term2 = (y * std::pow(mu, 1.0 - p)) / (1.0 - p);
+    const double term3 = std::pow(mu, 2.0 - p) / (2.0 - p);
+    const double dev = 2.0 * (term1 - term2 + term3);
+    return dev > 0.0 ? dev : 0.0;
+  }
+
+  inline static const char* Name() {
+    return "tweedie_deviance";
+  }
+
+  inline static void CheckLabel(label_t label) {
+    if (label < 0) {
+      Log::Fatal("Metric %s requires non-negative labels, but found %g", Name(), static_cast<double>(label));
+    }
+  }
+};
+
+/*! \brief Negative Binomial negative log-likelihood (mean per sample) */
+class NegBinMetric : public RegressionMetric<NegBinMetric> {
+ public:
+  explicit NegBinMetric(const Config& config) : RegressionMetric<NegBinMetric>(config) {
+  }
+
+  inline static double LossOnPointWithDispersion(label_t label, double score, double r) {
+    const double eps = 1e-10;
+    const double mu = score < eps ? eps : score;
+    const double y = static_cast<double>(label);
+    const double log_mu_r = std::log(mu + r);
+    double nll = DistLgamma(r) + DistLgamma(y + 1.0) - DistLgamma(y + r) + r * (log_mu_r - std::log(r));
+    if (y > 0.0) {
+      nll += y * (log_mu_r - std::log(mu));
+    }
+    return nll;
+  }
+
+  inline static double LossOnPoint(label_t label, double score, const Config& config) {
+    return LossOnPointWithDispersion(label, score, config.negbin_dispersion);
+  }
+
+  std::vector<double> Eval(const double* score, const ObjectiveFunction* objective) const override {
+    const double r = (objective != nullptr && objective->GetNegBinDispersion() > 0.0)
+                         ? objective->GetNegBinDispersion()
+                         : config_.negbin_dispersion;
+    double sum_loss = 0.0;
+    if (objective == nullptr) {
+      if (weights_ == nullptr) {
+        sum_loss = Threading::ParallelSumFixedChunks<data_size_t>(
+            num_data_, [this, score, r](data_size_t i) {
+              return LossOnPointWithDispersion(label_[i], score[i], r);
+            });
+      } else {
+        sum_loss = Threading::ParallelSumFixedChunks<data_size_t>(
+            num_data_, [this, score, r](data_size_t i) {
+              return LossOnPointWithDispersion(label_[i], score[i], r) * weights_[i];
+            });
+      }
+    } else {
+      if (weights_ == nullptr) {
+        sum_loss = Threading::ParallelSumFixedChunks<data_size_t>(
+            num_data_, [this, score, objective, r](data_size_t i) {
+              double t = 0.0;
+              objective->ConvertOutput(&score[i], &t);
+              return LossOnPointWithDispersion(label_[i], t, r);
+            });
+      } else {
+        sum_loss = Threading::ParallelSumFixedChunks<data_size_t>(
+            num_data_, [this, score, objective, r](data_size_t i) {
+              double t = 0.0;
+              objective->ConvertOutput(&score[i], &t);
+              return LossOnPointWithDispersion(label_[i], t, r) * weights_[i];
+            });
+      }
+    }
+    return std::vector<double>(1, AverageLoss(sum_loss, sum_weights_));
+  }
+
+  inline static const char* Name() {
+    return "negbin";
+  }
+
+  inline static void CheckLabel(label_t label) {
+    if (label < 0) {
+      Log::Fatal("Metric %s requires non-negative labels, but found %g", Name(), static_cast<double>(label));
+    }
+  }
+};
+
+/*! \brief Mean Negative Binomial residual deviance: mean(2 * (y*log(y/mu) - (y+r)*log((y+r)/(mu+r)))) */
+class NegBinDevianceMetric : public RegressionMetric<NegBinDevianceMetric> {
+ public:
+  explicit NegBinDevianceMetric(const Config& config) : RegressionMetric<NegBinDevianceMetric>(config) {
+  }
+
+  inline static double LossOnPointWithDispersion(label_t label, double score, double r) {
+    const double eps = 1e-10;
+    const double mu = score < eps ? eps : score;
+    const double y = static_cast<double>(label);
+    const double t1 = (y > 0.0) ? y * std::log(y / mu) : 0.0;
+    const double t2 = (y + r) * std::log((y + r) / (mu + r));
+    const double dev = 2.0 * (t1 - t2);
+    return dev > 0.0 ? dev : 0.0;
+  }
+
+  inline static double LossOnPoint(label_t label, double score, const Config& config) {
+    return LossOnPointWithDispersion(label, score, config.negbin_dispersion);
+  }
+
+  std::vector<double> Eval(const double* score, const ObjectiveFunction* objective) const override {
+    const double r = (objective != nullptr && objective->GetNegBinDispersion() > 0.0)
+                         ? objective->GetNegBinDispersion()
+                         : config_.negbin_dispersion;
+    double sum_loss = 0.0;
+    if (objective == nullptr) {
+      if (weights_ == nullptr) {
+        sum_loss = Threading::ParallelSumFixedChunks<data_size_t>(
+            num_data_, [this, score, r](data_size_t i) {
+              return LossOnPointWithDispersion(label_[i], score[i], r);
+            });
+      } else {
+        sum_loss = Threading::ParallelSumFixedChunks<data_size_t>(
+            num_data_, [this, score, r](data_size_t i) {
+              return LossOnPointWithDispersion(label_[i], score[i], r) * weights_[i];
+            });
+      }
+    } else {
+      if (weights_ == nullptr) {
+        sum_loss = Threading::ParallelSumFixedChunks<data_size_t>(
+            num_data_, [this, score, objective, r](data_size_t i) {
+              double t = 0.0;
+              objective->ConvertOutput(&score[i], &t);
+              return LossOnPointWithDispersion(label_[i], t, r);
+            });
+      } else {
+        sum_loss = Threading::ParallelSumFixedChunks<data_size_t>(
+            num_data_, [this, score, objective, r](data_size_t i) {
+              double t = 0.0;
+              objective->ConvertOutput(&score[i], &t);
+              return LossOnPointWithDispersion(label_[i], t, r) * weights_[i];
+            });
+      }
+    }
+    return std::vector<double>(1, AverageLoss(sum_loss, sum_weights_));
+  }
+
+  inline static const char* Name() {
+    return "negbin_deviance";
+  }
+
+  inline static void CheckLabel(label_t label) {
+    if (label < 0) {
+      Log::Fatal("Metric %s requires non-negative labels, but found %g", Name(), static_cast<double>(label));
+    }
   }
 };
 

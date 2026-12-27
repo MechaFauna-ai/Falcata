@@ -151,19 +151,20 @@ struct Config {
   // [no-automatically-extract]
   // [no-save]
   // type = enum
-  // options = regression, regression_l1, huber, fair, poisson, quantile, multi_quantile, mape, gamma, tweedie, survival_aft, survival_cox, rmse_with_uncertainty, distributional, era_corr, era_sharpe, binary, fairgbm, multiclass, multiclassova, multi_label, cross_entropy, cross_entropy_lambda, lambdarank, rank_xendcg, query_softmax, yetirank
+  // options = regression, regression_l1, huber, fair, poisson, quantile, multi_quantile, mape, gamma, tweedie, negative_binomial, survival_aft, survival_cox, rmse_with_uncertainty, distributional, era_corr, era_sharpe, binary, fairgbm, multiclass, multiclassova, multi_label, cross_entropy, cross_entropy_lambda, lambdarank, rank_xendcg, query_softmax, yetirank
   // alias = objective_type, app, application, loss
   // desc = regression application
   // descl2 = ``regression``, L2 loss, aliases: ``regression_l2``, ``l2``, ``mean_squared_error``, ``mse``, ``l2_root``, ``root_mean_squared_error``, ``rmse``
   // descl2 = ``regression_l1``, L1 loss, aliases: ``l1``, ``mean_absolute_error``, ``mae``
   // descl2 = ``huber``, `Huber loss <https://en.wikipedia.org/wiki/Huber_loss>`__
   // descl2 = ``fair``, `Fair loss <https://www.kaggle.com/c/allstate-claims-severity/discussion/24520>`__
-  // descl2 = ``poisson``, `Poisson regression <https://en.wikipedia.org/wiki/Poisson_regression>`__
+  // descl2 = ``poisson``, `Poisson regression <https://en.wikipedia.org/wiki/Poisson_regression>`__, alias: ``count:poisson``
   // descl2 = ``quantile``, `Quantile regression <https://en.wikipedia.org/wiki/Quantile_regression>`__
   // descl2 = ``multi_quantile``, joint multi-quantile pinball regression over a vector of levels ``quantile_alpha`` (aliases: ``multiquantile``, ``quantile_multi``); supports both ``tree_mode="scalar"`` and shared-structure GPU ``tree_mode="vector_leaf"`` with optional ``quantile_non_crossing=true``
   // descl2 = ``mape``, `MAPE loss <https://en.wikipedia.org/wiki/Mean_absolute_percentage_error>`__, aliases: ``mean_absolute_percentage_error``
-  // descl2 = ``gamma``, Gamma regression with log-link. It might be useful, e.g., for modeling insurance claims severity, or for any target that might be `gamma-distributed <https://en.wikipedia.org/wiki/Gamma_distribution#Occurrence_and_applications>`__
-  // descl2 = ``tweedie``, Tweedie regression with log-link. It might be useful, e.g., for modeling total loss in insurance, or for any target that might be `tweedie-distributed <https://en.wikipedia.org/wiki/Tweedie_distribution#Occurrence_and_applications>`__
+  // descl2 = ``gamma``, Gamma regression with log-link (alias: ``reg:gamma``). It might be useful, e.g., for modeling insurance claims severity, or for any target that might be `gamma-distributed <https://en.wikipedia.org/wiki/Gamma_distribution#Occurrence_and_applications>`__
+  // descl2 = ``tweedie``, Tweedie regression with log-link (alias: ``reg:tweedie``). It might be useful, e.g., for modeling total loss in insurance, or for any target that might be `tweedie-distributed <https://en.wikipedia.org/wiki/Tweedie_distribution#Occurrence_and_applications>`__
+  // descl2 = ``negative_binomial``, Negative Binomial count regression with log-link and size/dispersion parameter ``negbin_dispersion`` (``Var(Y) = mu + mu^2 / r``, aliases: ``negbin``, ``nb``, ``count:negbin``, ``count:negative_binomial``); set ``negbin_estimate_dispersion=true`` to estimate ``r`` via profile MLE during training
   // descl2 = ``survival_aft``, Accelerated Failure Time survival regression with log-link (aliases: ``survival:aft``, ``aft``). Supports uncensored, right-, left-, and interval-censored targets via ``label_upper_bound`` or signed labels
   // descl2 = ``survival_cox``, Cox proportional hazards partial likelihood (aliases: ``survival:cox``, ``cox``) with Breslow ties and signed survival labels (``>0`` event, ``<0`` right-censored)
   // descl2 = ``rmse_with_uncertainty``, Gaussian negative log-likelihood regression predicting both mean and aleatoric variance ``[mean, variance]`` with natural-gradient Hessians (aliases: ``rmsewithuncertainty``, ``gaussian_nll``); pairs with SGLB (``langevin=true``) and ``predict_virtual_ensemble`` for data/knowledge uncertainty decomposition
@@ -1370,6 +1371,17 @@ struct Config {
   // desc = set this closer to ``1`` to shift towards a **Poisson** distribution
   double tweedie_variance_power = 1.5;
 
+  // check = >0.0
+  // alias = negbin_theta, negbin_size, nb_dispersion
+  // desc = used only in ``negative_binomial`` application and ``negbin`` / ``negbin_deviance`` metrics
+  // desc = size / shape parameter ``r > 0`` of the Negative Binomial distribution (``Var(Y) = mu + mu^2 / r``; larger values approach Poisson)
+  double negbin_dispersion = 1.0;
+
+  // alias = estimate_negbin_dispersion, auto_negbin_dispersion
+  // desc = used only in ``negative_binomial`` application
+  // desc = if ``true``, initialize ``negbin_dispersion`` by method of moments and refine it via profile MLE during training
+  bool negbin_estimate_dispersion = false;
+
   // options = normal, logistic, extreme
   // desc = used only in ``survival_aft`` application
   // desc = probability distribution for Accelerated Failure Time survival loss: ``normal``, ``logistic``, or ``extreme``
@@ -1460,9 +1472,14 @@ struct Config {
   // descl2 = ``huber``, `Huber loss <https://en.wikipedia.org/wiki/Huber_loss>`__
   // descl2 = ``fair``, `Fair loss <https://www.kaggle.com/c/allstate-claims-severity/discussion/24520>`__
   // descl2 = ``poisson``, negative log-likelihood for `Poisson regression <https://en.wikipedia.org/wiki/Poisson_regression>`__
+  // descl2 = ``poisson_deviance``, mean residual deviance for Poisson regression (aliases: ``poisson-deviance``, ``mean_poisson_deviance``)
   // descl2 = ``gamma``, negative log-likelihood for **Gamma** regression
   // descl2 = ``gamma_deviance``, residual deviance for **Gamma** regression
+  // descl2 = ``mean_gamma_deviance``, mean residual deviance for **Gamma** regression
   // descl2 = ``tweedie``, negative log-likelihood for **Tweedie** regression
+  // descl2 = ``tweedie_deviance``, mean residual deviance for **Tweedie** regression (aliases: ``tweedie-deviance``, ``mean_tweedie_deviance``)
+  // descl2 = ``negbin``, negative log-likelihood for **Negative Binomial** regression (aliases: ``negative_binomial``, ``nb``, ``negbin_nll``, ``negative_binomial_nll``)
+  // descl2 = ``negbin_deviance``, mean residual deviance for **Negative Binomial** regression (aliases: ``negative_binomial_deviance``, ``nb_deviance``, ``mean_negbin_deviance``)
   // descl2 = ``aft_nll``, negative log-likelihood for **survival_aft** regression (aliases: ``aft-nloglik``, ``aft_nloglik``)
   // descl2 = ``cox_nll``, Breslow negative partial log-likelihood for **survival_cox** (aliases: ``cox-nloglik``, ``cox_nloglik``)
   // descl2 = ``c_index``, Harrell's concordance index for survival models (aliases: ``concordance_index``, ``harrell_c``)
@@ -1832,6 +1849,15 @@ inline std::string ParseObjectiveAlias(const std::string& type) {
     return "cross_entropy_lambda";
   } else if (type == std::string("mean_absolute_percentage_error") || type == std::string("mape")) {
     return "mape";
+  } else if (type == std::string("count:poisson")) {
+    return "poisson";
+  } else if (type == std::string("reg:tweedie")) {
+    return "tweedie";
+  } else if (type == std::string("reg:gamma")) {
+    return "gamma";
+  } else if (type == std::string("negative_binomial") || type == std::string("negbin") || type == std::string("nb")
+             || type == std::string("count:negbin") || type == std::string("count:negative_binomial")) {
+    return "negative_binomial";
   } else if (type == std::string("survival_aft") || type == std::string("survival:aft") || type == std::string("aft")) {
     return "survival_aft";
   } else if (type == std::string("survival_cox") || type == std::string("survival:cox") || type == std::string("cox")) {
@@ -1905,6 +1931,21 @@ inline std::string ParseMetricAlias(const std::string& type) {
     return "kullback_leibler";
   } else if (type == std::string("mean_absolute_percentage_error") || type == std::string("mape")) {
     return "mape";
+  } else if (type == std::string("poisson_deviance") || type == std::string("poisson-deviance")
+             || type == std::string("mean_poisson_deviance")) {
+    return "poisson_deviance";
+  } else if (type == std::string("tweedie_deviance") || type == std::string("tweedie-deviance")
+             || type == std::string("mean_tweedie_deviance")) {
+    return "tweedie_deviance";
+  } else if (type == std::string("mean_gamma_deviance")) {
+    return "mean_gamma_deviance";
+  } else if (type == std::string("negbin") || type == std::string("negative_binomial") || type == std::string("nb")
+             || type == std::string("negbin_nll") || type == std::string("negative_binomial_nll")
+             || type == std::string("count:negbin") || type == std::string("count:negative_binomial")) {
+    return "negbin";
+  } else if (type == std::string("negbin_deviance") || type == std::string("negative_binomial_deviance")
+             || type == std::string("nb_deviance") || type == std::string("mean_negbin_deviance")) {
+    return "negbin_deviance";
   } else if (type == std::string("aft_nll") || type == std::string("aft-nloglik") || type == std::string("aft_nloglik")
              || type == std::string("survival_aft") || type == std::string("survival:aft") || type == std::string("aft")) {
     return "aft_nll";

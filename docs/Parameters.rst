@@ -116,7 +116,7 @@ Core Parameters
 
    -  **Note**: can be used only in CLI version; for language-specific packages you can use the correspondent functions
 
--  ``objective`` :raw-html:`<a id="objective" title="Permalink to this parameter" href="#objective">&#x1F517;&#xFE0E;</a>`, default = ``regression``, type = enum, options: ``regression``, ``regression_l1``, ``huber``, ``fair``, ``poisson``, ``quantile``, ``multi_quantile``, ``mape``, ``gamma``, ``tweedie``, ``survival_aft``, ``survival_cox``, ``rmse_with_uncertainty``, ``distributional``, ``era_corr``, ``era_sharpe``, ``binary``, ``fairgbm``, ``multiclass``, ``multiclassova``, ``multi_label``, ``cross_entropy``, ``cross_entropy_lambda``, ``lambdarank``, ``rank_xendcg``, ``query_softmax``, ``yetirank``, aliases: ``objective_type``, ``app``, ``application``, ``loss``
+-  ``objective`` :raw-html:`<a id="objective" title="Permalink to this parameter" href="#objective">&#x1F517;&#xFE0E;</a>`, default = ``regression``, type = enum, options: ``regression``, ``regression_l1``, ``huber``, ``fair``, ``poisson``, ``quantile``, ``multi_quantile``, ``mape``, ``gamma``, ``tweedie``, ``negative_binomial``, ``survival_aft``, ``survival_cox``, ``rmse_with_uncertainty``, ``distributional``, ``era_corr``, ``era_sharpe``, ``binary``, ``fairgbm``, ``multiclass``, ``multiclassova``, ``multi_label``, ``cross_entropy``, ``cross_entropy_lambda``, ``lambdarank``, ``rank_xendcg``, ``query_softmax``, ``yetirank``, aliases: ``objective_type``, ``app``, ``application``, ``loss``
 
    -  regression application
 
@@ -128,7 +128,7 @@ Core Parameters
 
       -  ``fair``, `Fair loss <https://www.kaggle.com/c/allstate-claims-severity/discussion/24520>`__
 
-      -  ``poisson``, `Poisson regression <https://en.wikipedia.org/wiki/Poisson_regression>`__
+      -  ``poisson``, `Poisson regression <https://en.wikipedia.org/wiki/Poisson_regression>`__, alias: ``count:poisson``
 
       -  ``quantile``, `Quantile regression <https://en.wikipedia.org/wiki/Quantile_regression>`__
 
@@ -136,9 +136,11 @@ Core Parameters
 
       -  ``mape``, `MAPE loss <https://en.wikipedia.org/wiki/Mean_absolute_percentage_error>`__, aliases: ``mean_absolute_percentage_error``
 
-      -  ``gamma``, Gamma regression with log-link. It might be useful, e.g., for modeling insurance claims severity, or for any target that might be `gamma-distributed <https://en.wikipedia.org/wiki/Gamma_distribution#Occurrence_and_applications>`__
+      -  ``gamma``, Gamma regression with log-link (alias: ``reg:gamma``). It might be useful, e.g., for modeling insurance claims severity, or for any target that might be `gamma-distributed <https://en.wikipedia.org/wiki/Gamma_distribution#Occurrence_and_applications>`__
 
-      -  ``tweedie``, Tweedie regression with log-link. It might be useful, e.g., for modeling total loss in insurance, or for any target that might be `tweedie-distributed <https://en.wikipedia.org/wiki/Tweedie_distribution#Occurrence_and_applications>`__
+      -  ``tweedie``, Tweedie regression with log-link (alias: ``reg:tweedie``). It might be useful, e.g., for modeling total loss in insurance, or for any target that might be `tweedie-distributed <https://en.wikipedia.org/wiki/Tweedie_distribution#Occurrence_and_applications>`__
+
+      -  ``negative_binomial``, Negative Binomial count regression with log-link and size/dispersion parameter ``negbin_dispersion`` (``Var(Y) = mu + mu^2 / r``, aliases: ``negbin``, ``nb``, ``count:negbin``, ``count:negative_binomial``); set ``negbin_estimate_dispersion=true`` to estimate ``r`` via profile MLE during training
 
       -  ``survival_aft``, Accelerated Failure Time survival regression with log-link (aliases: ``survival:aft``, ``aft``). Supports uncensored, right-, left-, and interval-censored targets via ``label_upper_bound`` or signed labels
 
@@ -1614,6 +1616,18 @@ Objective Parameters
 
    -  set this closer to ``1`` to shift towards a **Poisson** distribution
 
+-  ``negbin_dispersion`` :raw-html:`<a id="negbin_dispersion" title="Permalink to this parameter" href="#negbin_dispersion">&#x1F517;&#xFE0E;</a>`, default = ``1.0``, type = double, aliases: ``negbin_theta``, ``negbin_size``, ``nb_dispersion``, constraints: ``negbin_dispersion > 0.0``
+
+   -  used only in ``negative_binomial`` application and ``negbin`` / ``negbin_deviance`` metrics
+
+   -  size / shape parameter ``r > 0`` of the Negative Binomial distribution (``Var(Y) = mu + mu^2 / r``; larger values approach Poisson)
+
+-  ``negbin_estimate_dispersion`` :raw-html:`<a id="negbin_estimate_dispersion" title="Permalink to this parameter" href="#negbin_estimate_dispersion">&#x1F517;&#xFE0E;</a>`, default = ``false``, type = bool, aliases: ``estimate_negbin_dispersion``, ``auto_negbin_dispersion``
+
+   -  used only in ``negative_binomial`` application
+
+   -  if ``true``, initialize ``negbin_dispersion`` by method of moments and refine it via profile MLE during training
+
 -  ``aft_loss_distribution`` :raw-html:`<a id="aft_loss_distribution" title="Permalink to this parameter" href="#aft_loss_distribution">&#x1F517;&#xFE0E;</a>`, default = ``normal``, type = string, options: ``normal``, ``logistic``, ``extreme``
 
    -  used only in ``survival_aft`` application
@@ -1723,11 +1737,21 @@ Metric Parameters
 
       -  ``poisson``, negative log-likelihood for `Poisson regression <https://en.wikipedia.org/wiki/Poisson_regression>`__
 
+      -  ``poisson_deviance``, mean residual deviance for Poisson regression (aliases: ``poisson-deviance``, ``mean_poisson_deviance``)
+
       -  ``gamma``, negative log-likelihood for **Gamma** regression
 
       -  ``gamma_deviance``, residual deviance for **Gamma** regression
 
+      -  ``mean_gamma_deviance``, mean residual deviance for **Gamma** regression
+
       -  ``tweedie``, negative log-likelihood for **Tweedie** regression
+
+      -  ``tweedie_deviance``, mean residual deviance for **Tweedie** regression (aliases: ``tweedie-deviance``, ``mean_tweedie_deviance``)
+
+      -  ``negbin``, negative log-likelihood for **Negative Binomial** regression (aliases: ``negative_binomial``, ``nb``, ``negbin_nll``, ``negative_binomial_nll``)
+
+      -  ``negbin_deviance``, mean residual deviance for **Negative Binomial** regression (aliases: ``negative_binomial_deviance``, ``nb_deviance``, ``mean_negbin_deviance``)
 
       -  ``aft_nll``, negative log-likelihood for **survival_aft** regression (aliases: ``aft-nloglik``, ``aft_nloglik``)
 

@@ -12,9 +12,15 @@
 #include <Falcata/utils/array_args.h>
 #include <Falcata/utils/threading.h>
 
-#include <string>
 #include <algorithm>
+#include <cmath>
+#include <iomanip>
+#include <limits>
+#include <sstream>
+#include <string>
 #include <vector>
+
+#include "distributional_math.hpp"
 
 namespace Falcata {
 
@@ -550,6 +556,38 @@ class RegressionPoissonLoss: public RegressionL2loss {
     return Common::SafeLog(RegressionL2loss::BoostFromScoreWithRowMult(0, row_mult));
   }
 
+  double BoostFromScoreWithOffset(int /*class_id*/, const double* offset,
+                                  const uint8_t* row_mult) const override {
+    if (offset == nullptr || num_data_ <= 0) {
+      return BoostFromScore(0);
+    }
+    double max_off = -std::numeric_limits<double>::infinity();
+    for (data_size_t i = 0; i < num_data_; ++i) {
+      const double rm = (row_mult != nullptr) ? static_cast<double>(row_mult[i]) : 1.0;
+      const double w = ((weights_ != nullptr) ? static_cast<double>(weights_[i]) : 1.0) * rm;
+      if (w > 0.0 && offset[i] > max_off) {
+        max_off = offset[i];
+      }
+    }
+    if (!std::isfinite(max_off)) {
+      return 0.0;
+    }
+    double sum_wy = 0.0;
+    double sum_we = 0.0;
+    for (data_size_t i = 0; i < num_data_; ++i) {
+      const double rm = (row_mult != nullptr) ? static_cast<double>(row_mult[i]) : 1.0;
+      const double w = ((weights_ != nullptr) ? static_cast<double>(weights_[i]) : 1.0) * rm;
+      if (w > 0.0) {
+        sum_wy += w * static_cast<double>(label_[i]);
+        sum_we += w * std::exp(offset[i] - max_off);
+      }
+    }
+    if (sum_wy <= 0.0 || sum_we <= 0.0) {
+      return 0.0;
+    }
+    return std::log(sum_wy) - (max_off + std::log(sum_we));
+  }
+
   bool IsConstantHessian() const override {
     return false;
   }
@@ -850,6 +888,38 @@ class RegressionGammaLoss : public RegressionPoissonLoss {
     }
   }
 
+  double BoostFromScoreWithOffset(int /*class_id*/, const double* offset,
+                                  const uint8_t* row_mult) const override {
+    if (offset == nullptr || num_data_ <= 0) {
+      return BoostFromScore(0);
+    }
+    double max_neg_off = -std::numeric_limits<double>::infinity();
+    for (data_size_t i = 0; i < num_data_; ++i) {
+      const double rm = (row_mult != nullptr) ? static_cast<double>(row_mult[i]) : 1.0;
+      const double w = ((weights_ != nullptr) ? static_cast<double>(weights_[i]) : 1.0) * rm;
+      if (w > 0.0 && -offset[i] > max_neg_off) {
+        max_neg_off = -offset[i];
+      }
+    }
+    if (!std::isfinite(max_neg_off)) {
+      return 0.0;
+    }
+    double sum_wye = 0.0;
+    double sum_w = 0.0;
+    for (data_size_t i = 0; i < num_data_; ++i) {
+      const double rm = (row_mult != nullptr) ? static_cast<double>(row_mult[i]) : 1.0;
+      const double w = ((weights_ != nullptr) ? static_cast<double>(weights_[i]) : 1.0) * rm;
+      if (w > 0.0) {
+        sum_wye += w * static_cast<double>(label_[i]) * std::exp(-offset[i] - max_neg_off);
+        sum_w += w;
+      }
+    }
+    if (sum_wye <= 0.0 || sum_w <= 0.0) {
+      return 0.0;
+    }
+    return (max_neg_off + std::log(sum_wye)) - std::log(sum_w);
+  }
+
   const char* GetName() const override {
     return "gamma";
   }
@@ -907,12 +977,340 @@ class RegressionTweedieLoss: public RegressionPoissonLoss {
     }
   }
 
+  double BoostFromScoreWithOffset(int /*class_id*/, const double* offset,
+                                  const uint8_t* row_mult) const override {
+    if (offset == nullptr || num_data_ <= 0) {
+      return BoostFromScore(0);
+    }
+    const double c1 = 1.0 - rho_;
+    const double c2 = 2.0 - rho_;
+    double max_a = -std::numeric_limits<double>::infinity();
+    double max_b = -std::numeric_limits<double>::infinity();
+    for (data_size_t i = 0; i < num_data_; ++i) {
+      const double rm = (row_mult != nullptr) ? static_cast<double>(row_mult[i]) : 1.0;
+      const double w = ((weights_ != nullptr) ? static_cast<double>(weights_[i]) : 1.0) * rm;
+      if (w > 0.0) {
+        const double a = c1 * offset[i];
+        const double b = c2 * offset[i];
+        if (a > max_a) max_a = a;
+        if (b > max_b) max_b = b;
+      }
+    }
+    if (!std::isfinite(max_a) || !std::isfinite(max_b)) {
+      return 0.0;
+    }
+    double sum_num = 0.0;
+    double sum_den = 0.0;
+    for (data_size_t i = 0; i < num_data_; ++i) {
+      const double rm = (row_mult != nullptr) ? static_cast<double>(row_mult[i]) : 1.0;
+      const double w = ((weights_ != nullptr) ? static_cast<double>(weights_[i]) : 1.0) * rm;
+      if (w > 0.0) {
+        sum_num += w * static_cast<double>(label_[i]) * std::exp(c1 * offset[i] - max_a);
+        sum_den += w * std::exp(c2 * offset[i] - max_b);
+      }
+    }
+    if (sum_num <= 0.0 || sum_den <= 0.0) {
+      return 0.0;
+    }
+    return (max_a + std::log(sum_num)) - (max_b + std::log(sum_den));
+  }
+
   const char* GetName() const override {
     return "tweedie";
   }
 
  protected:
   double rho_;
+};
+
+/*!
+* \brief Objective function for Negative Binomial count regression with log link.
+*        Parametrized by size/shape r = dispersion > 0 with Var(Y) = mu + mu^2 / r.
+*/
+class RegressionNegBinLoss : public RegressionPoissonLoss {
+ public:
+  static constexpr double kMinLogDispersion = -6.0;
+  static constexpr double kMaxLogDispersion = 14.0;
+  static constexpr int kDispersionUpdateInterval = 10;
+
+  explicit RegressionNegBinLoss(const Config& config) : RegressionPoissonLoss(config) {
+    dispersion_ = config.negbin_dispersion;
+    if (!(dispersion_ > 0.0) || !std::isfinite(dispersion_)) {
+      Log::Fatal("[negative_binomial]: negbin_dispersion must be finite and > 0, got %g", dispersion_);
+    }
+    estimate_dispersion_ = config.negbin_estimate_dispersion;
+    staged_dispersion_ = dispersion_;
+    iter_count_ = 0;
+  }
+
+  explicit RegressionNegBinLoss(const std::vector<std::string>& strs) : RegressionPoissonLoss(strs) {
+    dispersion_ = 1.0;
+    estimate_dispersion_ = false;
+    for (const auto& s : strs) {
+      auto tokens = Common::Split(s.c_str(), ':');
+      if (tokens.size() == 2 && tokens[0] == std::string("dispersion")) {
+        double parsed = 1.0;
+        Common::Atof(tokens[1].c_str(), &parsed);
+        if (std::isfinite(parsed) && parsed > 0.0) {
+          dispersion_ = parsed;
+        }
+      }
+    }
+    staged_dispersion_ = dispersion_;
+    iter_count_ = 0;
+  }
+
+  ~RegressionNegBinLoss() {}
+
+  void Init(const Metadata& metadata, data_size_t num_data) override {
+    RegressionPoissonLoss::Init(metadata, num_data);
+    iter_count_ = 0;
+    dispersion_history_.clear();
+    if (estimate_dispersion_) {
+      dispersion_ = EstimateMoMDispersion();
+    }
+    staged_dispersion_ = dispersion_;
+  }
+
+  double EstimateMoMDispersion() const {
+    if (num_data_ <= 0) {
+      return dispersion_;
+    }
+    double sum_w = 0.0;
+    double sum_wy = 0.0;
+    double sum_wy2 = 0.0;
+    for (data_size_t i = 0; i < num_data_; ++i) {
+      const double w = (weights_ != nullptr) ? static_cast<double>(weights_[i]) : 1.0;
+      const double y = static_cast<double>(label_[i]);
+      sum_w += w;
+      sum_wy += w * y;
+      sum_wy2 += w * y * y;
+    }
+    if (sum_w <= 0.0) {
+      return 1.0;
+    }
+    const double mean = sum_wy / sum_w;
+    const double var = (sum_wy2 / sum_w) - mean * mean;
+    const double excess = var - mean;
+    if (excess > 1e-12 && mean > 0.0) {
+      const double r0 = (mean * mean) / excess;
+      const double log_r = DistClamp(std::log(r0), kMinLogDispersion, kMaxLogDispersion);
+      return std::exp(log_r);
+    }
+    return 1.0e4;
+  }
+
+  double EstimateProfileMLEDispersionHost(const double* score, double init_r) const {
+    double log_r = DistClamp(std::log(init_r > 0.0 ? init_r : 1.0), kMinLogDispersion, kMaxLogDispersion);
+    for (int step = 0; step < 8; ++step) {
+      const double r = std::exp(log_r);
+      const double psi_r = DistDigamma(r);
+      const double psi1_r = DistTrigamma(r);
+      double sum_g = 0.0;
+      double sum_h = 0.0;
+      double sum_hf = 0.0;
+      #pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(static) reduction(+:sum_g, sum_h, sum_hf)
+      for (data_size_t i = 0; i < num_data_; ++i) {
+        const double w = (weights_ != nullptr) ? static_cast<double>(weights_[i]) : 1.0;
+        if (w <= 0.0) {
+          continue;
+        }
+        const double y = static_cast<double>(label_[i]);
+        const double m = DistClamp(score[i], -80.0, 80.0);
+        const double delta = m - log_r;
+        double p, q, log_inv_p;
+        if (delta >= 0.0) {
+          const double e = std::exp(-delta);
+          q = 1.0 / (1.0 + e);
+          p = e * q;
+          log_inv_p = delta + std::log1p(e);
+        } else {
+          const double e = std::exp(delta);
+          p = 1.0 / (1.0 + e);
+          q = e * p;
+          log_inv_p = std::log1p(e);
+        }
+        const double gu = r * (psi_r - DistDigamma(y + r) + log_inv_p + (y * p / r) - q);
+        const double hu = r * r * (psi1_r - DistTrigamma(y + r)) - r * q * q - y * p * p + gu;
+        const double hf = DistNegBinFisherLogR(std::exp(m), r, p, q);
+        sum_g += w * gu;
+        sum_h += w * hu;
+        sum_hf += w * hf;
+      }
+      const double denom = (std::isfinite(sum_h) && sum_h >= 0.1 * sum_hf && sum_h > 1e-12)
+                               ? sum_h
+                               : std::max(sum_hf, 1e-12);
+      const double delta_u = DistClamp(sum_g / denom, -1.5, 1.5);
+      const double next_log_r = DistClamp(log_r - delta_u, kMinLogDispersion, kMaxLogDispersion);
+      if (std::fabs(next_log_r - log_r) < 1e-7) {
+        log_r = next_log_r;
+        break;
+      }
+      log_r = next_log_r;
+    }
+    return std::exp(log_r);
+  }
+
+  void GetGradients(const double* score, score_t* gradients,
+                    score_t* hessians) const override {
+    double active_r = dispersion_;
+    if (estimate_dispersion_ && iter_count_ > 0 && (iter_count_ % kDispersionUpdateInterval == 0)) {
+      active_r = EstimateProfileMLEDispersionHost(score, dispersion_);
+    }
+    staged_dispersion_ = active_r;
+    const double r = active_r;
+    const double log_r = std::log(r);
+    if (weights_ == nullptr) {
+      #pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(static)
+      for (data_size_t i = 0; i < num_data_; ++i) {
+        const double y = static_cast<double>(label_[i]);
+        const double delta = score[i] - log_r;
+        double p, q;
+        if (delta >= 0.0) {
+          const double e = std::exp(-delta);
+          q = 1.0 / (1.0 + e);
+          p = e * q;
+        } else {
+          const double e = std::exp(delta);
+          p = 1.0 / (1.0 + e);
+          q = e * p;
+        }
+        const double g = r * q - p * y;
+        const double h = p * q * (y + r);
+        gradients[i] = static_cast<score_t>(g);
+        hessians[i] = static_cast<score_t>(h > 1e-16 ? h : 1e-16);
+      }
+    } else {
+      #pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(static)
+      for (data_size_t i = 0; i < num_data_; ++i) {
+        const double w = static_cast<double>(weights_[i]);
+        if (w == 0.0) {
+          gradients[i] = static_cast<score_t>(0.0);
+          hessians[i] = static_cast<score_t>(0.0);
+          continue;
+        }
+        const double y = static_cast<double>(label_[i]);
+        const double delta = score[i] - log_r;
+        double p, q;
+        if (delta >= 0.0) {
+          const double e = std::exp(-delta);
+          q = 1.0 / (1.0 + e);
+          p = e * q;
+        } else {
+          const double e = std::exp(delta);
+          p = 1.0 / (1.0 + e);
+          q = e * p;
+        }
+        const double g = (r * q - p * y) * w;
+        const double h = p * q * (y + r) * w;
+        gradients[i] = static_cast<score_t>(g);
+        hessians[i] = static_cast<score_t>(h > 1e-16 * w ? h : 1e-16 * w);
+      }
+    }
+  }
+
+  double BoostFromScoreWithOffset(int class_id, const double* offset,
+                                  const uint8_t* row_mult) const override {
+    double c = RegressionPoissonLoss::BoostFromScoreWithOffset(class_id, offset, row_mult);
+    if (offset == nullptr || num_data_ <= 0) {
+      return c;
+    }
+    const double r = dispersion_;
+    const double log_r = std::log(r);
+    for (int it = 0; it < 8; ++it) {
+      double g_sum = 0.0;
+      double h_sum = 0.0;
+      for (data_size_t i = 0; i < num_data_; ++i) {
+        const double rm = (row_mult != nullptr) ? static_cast<double>(row_mult[i]) : 1.0;
+        const double w = ((weights_ != nullptr) ? static_cast<double>(weights_[i]) : 1.0) * rm;
+        if (w <= 0.0) {
+          continue;
+        }
+        const double y = static_cast<double>(label_[i]);
+        const double delta = offset[i] + c - log_r;
+        double p, q;
+        if (delta >= 0.0) {
+          const double e = std::exp(-delta);
+          q = 1.0 / (1.0 + e);
+          p = e * q;
+        } else {
+          const double e = std::exp(delta);
+          p = 1.0 / (1.0 + e);
+          q = e * p;
+        }
+        g_sum += w * (r * q - p * y);
+        h_sum += w * p * q * (y + r);
+      }
+      if (!(h_sum > 1e-16)) {
+        break;
+      }
+      const double step = DistClamp(g_sum / h_sum, -2.0, 2.0);
+      c -= step;
+      if (std::fabs(step) < 1e-12) {
+        break;
+      }
+    }
+    return c;
+  }
+
+  void OnCommitIter() const override {
+    dispersion_history_.push_back(dispersion_);
+    dispersion_ = staged_dispersion_;
+    ++iter_count_;
+  }
+
+  void OnDiscardIter() const override {
+    staged_dispersion_ = dispersion_;
+  }
+
+  void OnRollbackIter() const override {
+    if (!dispersion_history_.empty()) {
+      dispersion_ = dispersion_history_.back();
+      dispersion_history_.pop_back();
+    }
+    staged_dispersion_ = dispersion_;
+    if (iter_count_ > 0) {
+      --iter_count_;
+    }
+  }
+
+  void OnResetState() const override {
+    iter_count_ = 0;
+    dispersion_history_.clear();
+    staged_dispersion_ = dispersion_;
+  }
+
+  void TransferStateFrom(const ObjectiveFunction* prev) const override {
+    if (prev == nullptr) {
+      return;
+    }
+    const double prev_r = prev->GetNegBinDispersion();
+    if (prev_r > 0.0 && std::isfinite(prev_r)) {
+      dispersion_ = prev_r;
+      staged_dispersion_ = prev_r;
+    }
+  }
+
+  double GetNegBinDispersion() const override {
+    return dispersion_;
+  }
+
+  const char* GetName() const override {
+    return "negative_binomial";
+  }
+
+  std::string ToString() const override {
+    std::ostringstream str_buf;
+    str_buf << GetName() << " dispersion:" << std::setprecision(17) << dispersion_;
+    return str_buf.str();
+  }
+
+ protected:
+  mutable double dispersion_ = 1.0;
+  mutable double staged_dispersion_ = 1.0;
+  mutable int iter_count_ = 0;
+  mutable std::vector<double> dispersion_history_;
+  bool estimate_dispersion_ = false;
 };
 
 #undef PercentileFun

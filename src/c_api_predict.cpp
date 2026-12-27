@@ -6497,3 +6497,25 @@ int FLC_BoosterPredictForColumnArraysFast(FastConfigHandle fastConfig_handle,
                                       col_flags, out_result, out_len);
   API_END();
 }
+
+int FLC_BoosterConvertOutput(BoosterHandle handle,
+                             int64_t num_rows,
+                             const double* raw_scores,
+                             double* out_scores) {
+  API_BEGIN();
+  if (handle == nullptr) {
+    Log::Fatal("Booster handle cannot be null.");
+  }
+  if (num_rows < 0) {
+    Log::Fatal("FLC_BoosterConvertOutput: num_rows (%" PRId64 ") must be non-negative", num_rows);
+  }
+  if (num_rows == 0) {
+    return 0;
+  }
+  if (raw_scores == nullptr || out_scores == nullptr) {
+    Log::Fatal("FLC_BoosterConvertOutput: raw_scores and out_scores must not be null.");
+  }
+  Booster* ref_booster = reinterpret_cast<Booster*>(handle);
+  ref_booster->ConvertOutputScores(num_rows, raw_scores, out_scores);
+  API_END();
+}
