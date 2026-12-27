@@ -26,6 +26,7 @@ inline __m128d _mm_set_pd(double high, double low) { return vsetq_lane_f64(high,
 inline __m128d _mm_loadu_pd(const double* p) { return vld1q_f64(p); }
 inline void _mm_storeu_pd(double* p, __m128d v) { vst1q_f64(p, v); }
 inline __m128d _mm_add_pd(__m128d a, __m128d b) { return vaddq_f64(a, b); }
+inline __m128d _mm_sub_pd(__m128d a, __m128d b) { return vsubq_f64(a, b); }
 inline __m128d _mm_unpacklo_pd(__m128d a, __m128d b) { return vzip1q_f64(a, b); }
 inline __m128d _mm_unpackhi_pd(__m128d a, __m128d b) { return vzip2q_f64(a, b); }
 

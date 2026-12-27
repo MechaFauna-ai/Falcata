@@ -1424,6 +1424,7 @@ if(BUILD_CPP_TEST)
       tests/cpp_tests/test_ensemble_aggregate.cpp
       tests/cpp_tests/test_dense_bin.cpp
       tests/cpp_tests/test_device_check_once.cpp
+      tests/cpp_tests/test_arm64_simd_parity.cpp
       tests/cpp_tests/test_discretizer_zero_scale.cpp
       tests/cpp_tests/test_empty_binary_ranking_metrics.cpp
       tests/cpp_tests/test_empty_global_leaf.cpp
