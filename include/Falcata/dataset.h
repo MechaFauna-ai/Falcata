@@ -1439,6 +1439,19 @@ class Dataset {
 
   inline Metadata* mutable_metadata() { return &metadata_; }
 
+  #ifdef USE_CUDA
+  /*! \brief Number of retired host FeatureGroups kept alive for aliased CUDA column views (testing/diagnostics). */
+  size_t num_retired_feature_groups() const {
+    std::lock_guard<std::mutex> lock(cuda_column_data_mutex_);
+    return retired_feature_groups_.size();
+  }
+  /*! \brief Number of retired CUDAColumnData objects kept alive for older consumers (testing/diagnostics). */
+  size_t num_retired_cuda_column_data() const {
+    std::lock_guard<std::mutex> lock(cuda_column_data_mutex_);
+    return retired_cuda_column_data_.size();
+  }
+  #endif  // USE_CUDA
+
   /*! \brief Get Number of used features */
   inline int num_features() const { return num_features_; }
 
@@ -1787,6 +1800,19 @@ class Dataset {
   std::mutex mutex_;
 
   #ifdef USE_CUDA
+  bool CurrentFeatureGroupsBorrowedLocked() const;
+  void RetireAliasedCUDAColumnDataLocked(bool replace_feature_groups,
+                                         data_size_t new_num_data,
+                                         bool preserve_prefix_rows);
+
+  /*! \brief Host FeatureGroups retired before mutation/replacement while an
+   *  active or retired CUDAColumnData aliases their THP buffers zero-copy.
+   *  Declared BEFORE cuda_column_data_ and retired_cuda_column_data_ so all
+   *  device views are destroyed before any borrowed host buffers are freed. */
+  std::vector<std::unique_ptr<FeatureGroup>> retired_feature_groups_;
+  /*! \brief True when at least one retired CUDAColumnData still borrows a host
+   *  bin buffer from the current feature_groups_ generation (e.g. after AddFeaturesFrom). */
+  mutable bool feature_groups_borrowed_by_retired_ = false;
   /*! \brief Device columns. Mutable and mutex-guarded: they are built on
    *  demand from the const accessor, concurrently on the NCCL path. */
   mutable std::unique_ptr<CUDAColumnData> cuda_column_data_;
