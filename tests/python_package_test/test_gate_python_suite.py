@@ -183,3 +183,85 @@ def test_ending_the_runner_ends_the_forked_tests(tmp_path):
     finally:
         process.kill()
     assert _gone(int((tmp_path / "pid").read_text()))
+
+
+# runs the runner with one of its parts replaced, so a moment that no timing can hit is reached every time
+_PATCHED = """
+import importlib.util, os, signal, subprocess, sys
+from pathlib import Path
+
+spec = importlib.util.spec_from_file_location("python_suite", sys.argv[1])
+runner = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(runner)
+{patch}
+sys.exit(runner.main(sys.argv[2:]))
+"""
+
+# SIGTERM arrives when the nth group's process exists and the runner has not yet noted it
+_SIGNAL_AT_START = """
+class Popen(subprocess.Popen):
+    started = 0
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        if kwargs.get("start_new_session"):
+            Popen.started += 1
+            if Popen.started == {nth}:
+                Path("pid").write_text(str(self.pid))
+                os.kill(os.getpid(), signal.SIGTERM)
+
+
+runner.subprocess.Popen = Popen
+"""
+
+
+def _run_patched(tmp_path, patch, files):
+    for name, source in files.items():
+        (tmp_path / name).write_text(source)
+    (tmp_path / "patched.py").write_text(_PATCHED.format(patch=patch))
+    options = ["--processes", "1", ".", "--", "-q", "--forked", "-p", "no:cacheprovider"]
+    # the output goes to a file: a process left running would hold a pipe open
+    with open(tmp_path / "output", "w") as output:
+        status = subprocess.run(
+            [sys.executable, "patched.py", str(_RUNNER), *options],
+            cwd=tmp_path,
+            stdout=output,
+            stderr=subprocess.STDOUT,
+            timeout=300,
+            check=False,
+        ).returncode
+    return status, (tmp_path / "output").read_text(errors="replace")
+
+
+@pytest.mark.parametrize("nth", [1, 2], ids=["beside", "alone"])
+def test_a_signal_while_a_group_is_being_started_ends_that_group(tmp_path, nth):
+    stays = "import time\n\n\ndef test_stays():\n    time.sleep(120)\n"
+    passes = "def test_passes():\n    pass\n"
+    status, output = _run_patched(
+        tmp_path,
+        _SIGNAL_AT_START.format(nth=nth),
+        {"test_a.py": stays if nth == 1 else passes, "test_time_limit.py": stays if nth == 2 else passes},
+    )
+    assert status == 128 + signal.SIGTERM, output
+    pid = int((tmp_path / "pid").read_text())
+    left = not _gone(pid)
+    if left:
+        os.killpg(pid, signal.SIGKILL)
+    assert not left, "the group outlived the runner"
+
+
+def test_a_group_that_cannot_be_ended_keeps_the_run_alone_from_starting(tmp_path):
+    patch = "end = runner.end_session\nrunner.end_session = lambda process: end(process) and False\n"
+    status, output = _run_patched(
+        tmp_path,
+        patch,
+        {
+            "test_a.py": "def test_passes():\n    pass\n",
+            "test_time_limit.py": "from pathlib import Path\n\n\ndef test_alone():\n    Path('ran').touch()\n",
+        },
+    )
+    assert status == 1, output
+    assert "group 1 left processes that did not end" in output, output
+    assert "the run alone was not started" in output, output
+    assert not (tmp_path / "ran").exists(), output
+    assert "===== group alone" not in output, output

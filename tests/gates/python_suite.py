@@ -6,7 +6,7 @@
 The test files under the paths are split into N groups of about equal time, by the seconds recorded in
 python_suite_times.json; a file without a record goes into the lightest group. The groups run side by side,
 each in one pytest process with T OpenMP threads and a session of their own, whose remaining processes are
-killed before anything else starts. The files in ALONE measure wall time, card memory or process state,
+killed before anything else starts; if they do not end, nothing else is started and the run fails. The files in ALONE measure wall time, card memory or process state,
 so they run afterwards in a process of their own, with the machine to themselves and the environment
 unchanged. A test can skip itself because the others left too little card memory, so every test that was
 skipped in a group runs once more in that last process, and its result there counts. The groups' output
@@ -149,14 +149,16 @@ def coverage_errors(collected, ran):
     return errors
 
 
-def end_session(pgid):
-    """Kill whatever is left of a group's session and wait until it is gone. False if something stays."""
+def end_session(process):
+    """Kill a group's whole session and wait until it is gone. False if something stays past END_SECONDS."""
     deadline = time.monotonic() + END_SECONDS
     while True:
         try:
-            os.killpg(pgid, signal.SIGKILL)
+            os.killpg(process.pid, signal.SIGKILL)
         except ProcessLookupError:
             return True
+        # reaps the leader without blocking: unreaped, it would keep the process group alive
+        process.poll()
         if time.monotonic() > deadline:
             return False
         time.sleep(0.05)
@@ -187,9 +189,7 @@ class Group:
 
     def end(self):
         """The group's pytest process and every test it forked; a fork can outlive a killed parent."""
-        self.process.kill()
-        self.process.wait()
-        self.ended = end_session(self.process.pid)
+        self.ended = end_session(self.process)
 
     def show(self):
         print(
@@ -207,6 +207,38 @@ def wait(groups):
                 g.end()
                 g.seconds = time.monotonic() - g.started
         time.sleep(0.2)
+
+
+class Groups(list):
+    """The started groups. A termination signal ends every one of them, also one that is just being started."""
+
+    def __init__(self):
+        super().__init__()
+        self.starting = False
+        self.held = None
+        for signum in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+            signal.signal(signum, self.stop)
+
+    def start(self, *args, **kwargs):
+        # a signal that arrives between the start of a process and its entry here would leave it running
+        self.starting = True
+        try:
+            self.append(Group(*args, **kwargs))
+        finally:
+            self.starting = False
+            if self.held is not None:
+                self.stop(self.held)
+
+    def stop(self, signum, frame=None):
+        # a step's time limit ends this process: end the groups, then show what they had written
+        if self.starting:
+            self.held = signum
+            return
+        for g in self:
+            g.end()
+        for g in self:
+            g.show()
+        sys.exit(128 + signum)
 
 
 def main(argv):
@@ -236,18 +268,7 @@ def main(argv):
         flush=True,
     )
 
-    groups = []
-
-    def stop(signum, frame):
-        # a step's time limit ends this process: end the groups, then show what they had written
-        for g in groups:
-            g.end()
-        for g in groups:
-            g.show()
-        sys.exit(128 + signum)
-
-    for signum in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
-        signal.signal(signum, stop)
+    groups = Groups()
 
     # what one run of everything would collect
     record = work / "collect.jsonl"
@@ -268,17 +289,19 @@ def main(argv):
 
     shared = dict(os.environ, OMP_NUM_THREADS=str(threads), OMP_WAIT_POLICY="PASSIVE", **{BESIDE: "1"})
     for i, part in enumerate(parts):
-        groups.append(Group(f"{i + 1}", part, options, shared, work))
+        groups.start(f"{i + 1}", part, options, shared, work)
     wait(groups)
 
     beside = [r for g in groups for r in read(g.record)]
     again = {test for test, outcome in outcomes(beside).items() if outcome == "skipped"}
     retried = []
-    if alone or again:
+    # a process that did not end would run beside the files that need the machine to themselves
+    stuck = not all(g.ended for g in groups)
+    if (alone or again) and not stuck:
         environment = {k: v for k, v in os.environ.items() if k != BESIDE}
         files_again = [f for f in files if f not in alone and any(same_file(test, f) for test in again)]
         # the listed tests of the other files, and the ALONE files whole
-        groups.append(Group("alone", alone + files_again, options, environment, work, only=again))
+        groups.start("alone", alone + files_again, options, environment, work, only=again)
         wait(groups[-1:])
         retried = read(groups[-1].record)
 
@@ -299,6 +322,8 @@ def main(argv):
         f"group {g.name} ended with exit {g.process.returncode}" for g in groups if g.process.returncode not in (0, 5)
     ]
     errors += [f"group {g.name} left processes that did not end" for g in groups if not g.ended]
+    if (alone or again) and stuck:
+        errors.append("the run alone was not started, because a group did not end")
     print("===== all groups =====")
     if again:
         print(f"{len(again)} tests skipped beside others ran again alone: " + counted(alone_again))
