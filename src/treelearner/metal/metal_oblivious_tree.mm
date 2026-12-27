@@ -2976,6 +2976,12 @@ struct MetalObliviousTreeTrainer::Impl {
   id<MTLComputePipelineState> pso_even_global_gh = nil;
   id<MTLComputePipelineState> pso_find_pingpong_gh = nil;
 
+  bool smem_ch_ok = false;
+  bool smem_vh_ok = false;
+  bool smem16_ch_ok = false;
+  bool even_smem_ch_ok = false;
+  bool even_smem_vh_ok = false;
+
   id<MTLBuffer> dummy_buf = nil;
   id<MTLBuffer> feat_meta_buf = nil;
   id<MTLBuffer> active_feats_buf = nil;
@@ -3046,6 +3052,13 @@ struct MetalObliviousTreeTrainer::Impl {
     pso_even_smem_gh_vh = get_pso("obliv_build_even_smem_gh_vh");
     pso_even_global_gh = get_pso("obliv_build_even_global_gh");
     pso_find_pingpong_gh = get_pso("obliv_find_best_num_pingpong_gh");
+
+    const NSUInteger max_tg_mem = dev.maxThreadgroupMemoryLength;
+    smem_ch_ok = (pso_hist_smem_ch.staticThreadgroupMemoryLength <= max_tg_mem);
+    smem_vh_ok = (pso_hist_smem_vh.staticThreadgroupMemoryLength <= max_tg_mem);
+    smem16_ch_ok = (pso_even_smem16_gh_ch.staticThreadgroupMemoryLength <= max_tg_mem);
+    even_smem_ch_ok = (pso_even_smem_gh_ch.staticThreadgroupMemoryLength <= max_tg_mem);
+    even_smem_vh_ok = (pso_even_smem_gh_vh.staticThreadgroupMemoryLength <= max_tg_mem);
 
     EnsureSharedBuf(dev, dummy_buf, 64);
     EnsureSharedBuf(dev, whole_meta_buf, sizeof(OblivWholeMeta));
@@ -3289,8 +3302,9 @@ struct MetalObliviousTreeTrainer::Impl {
       for (int d = 0; d < target_depth; ++d) {
         const uint32_t L = 1u << d;
         const uint32_t L_build = (d == 0) ? 1u : (L >> 1);
-        const bool use_smem8 = (L_build <= 8u);
-        const bool use_smem16 = (!use_smem8 && L_build == 16u && ctx.is_constant_hessian);
+        const bool smem8_avail = ctx.is_constant_hessian ? even_smem_ch_ok : even_smem_vh_ok;
+        const bool use_smem8 = (L_build <= 8u) && smem8_avail;
+        const bool use_smem16 = (!use_smem8 && L_build == 16u && ctx.is_constant_hessian && smem16_ch_ok);
         const bool use_smem = use_smem8 || use_smem16;
         const uint32_t f_tile = use_smem8 ? (8u / L_build) : (use_smem16 ? 1u : 8u);
         const uint32_t num_ft = (num_active + f_tile - 1u) / f_tile;
@@ -3799,7 +3813,8 @@ struct MetalObliviousTreeTrainer::Impl {
             const MTLSize tg256 = MTLSizeMake(256, 1, 1);
 
             const uint32_t L = static_cast<uint32_t>(num_level_leaves);
-            const bool use_smem = ctx.use_i32_hist && (L <= 8u);
+            const bool smem_avail = ctx.is_constant_hessian ? smem_ch_ok : smem_vh_ok;
+            const bool use_smem = ctx.use_i32_hist && (L <= 8u) && smem_avail;
             const uint32_t f_tile = use_smem ? (8u >> d) : 8u;
             const uint32_t num_ft = (chunk_n + f_tile - 1u) / f_tile;
             uint32_t blocks_per_tile = 1u;
@@ -4036,8 +4051,10 @@ struct MetalObliviousTreeTrainer::Impl {
         const int n_wf = static_cast<int>(level_wide_feats.size());
         const int nthreads = std::min<int>(n_wf, std::max(1, OMP_NUM_THREADS()));
         std::vector<OblivHostCandidate> wide_best(static_cast<size_t>(nthreads));
+        OMP_INIT_EX();
         #pragma omp parallel for num_threads(nthreads) schedule(dynamic, 1)
         for (int wi_pos = 0; wi_pos < n_wf; ++wi_pos) {
+          OMP_LOOP_EX_BEGIN();
           const int tid = omp_get_thread_num();
           const int inner_f = level_wide_feats[static_cast<size_t>(wi_pos)];
           const int wide_idx = inner_to_wide[static_cast<size_t>(inner_f)];
@@ -4091,7 +4108,9 @@ struct MetalObliviousTreeTrainer::Impl {
                 cur_g, cur_h, cur_c, cur_out, cur_gain,
                 ctx.config, ctx.tree_idx, d, feat_pen, &wide_best[static_cast<size_t>(tid)]);
           }
+          OMP_LOOP_EX_END();
         }
+        OMP_THROW_EX();
         for (int t = 0; t < nthreads; ++t) {
           if (wide_best[static_cast<size_t>(t)].BetterThan(best)) {
             best = std::move(wide_best[static_cast<size_t>(t)]);

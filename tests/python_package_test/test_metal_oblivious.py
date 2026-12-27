@@ -551,3 +551,55 @@ def test_metal_oblivious_predictor_shap_serialization_and_ensemble_routing() -> 
     pde = de.predict(X[600:700])
     assert pde.shape == (100,)
     assert np.all(np.isfinite(pde))
+
+
+def test_metal_multiclass_switch_oblivious_to_leaf_wise_mid_training() -> None:
+    """Switching a Metal multiclass booster from oblivious to leaf_wise must clear oblivious score state."""
+    rng = np.random.default_rng(707)
+    n = 1200
+    X = rng.normal(size=(n, 10)).astype(np.float32)
+    logits = np.column_stack(
+        [
+            1.3 * X[:, 0] - 0.7 * X[:, 1],
+            -1.1 * X[:, 0] + 1.0 * X[:, 2],
+            0.9 * X[:, 1] + 0.9 * X[:, 3],
+        ]
+    )
+    y = np.argmax(logits + rng.normal(scale=0.2, size=logits.shape), axis=1).astype(np.float32)
+
+    ds_met = flc.Dataset(X, label=y, params={"device_type": "metal", "verbose": -1}).construct()
+    ds_cpu = flc.Dataset(X, label=y, params={"device_type": "cpu", "verbose": -1}).construct()
+
+    base = {
+        "objective": "multiclass",
+        "num_class": 3,
+        "tree_growth": "oblivious",
+        "max_depth": 6,
+        "num_leaves": 64,
+        "learning_rate": 0.1,
+        "min_data_in_leaf": 10,
+        "verbose": -1,
+        "seed": 42,
+    }
+    b_met = flc.Booster(params={**base, "device_type": "metal"}, train_set=ds_met)
+    b_cpu = flc.Booster(params={**base, "device_type": "cpu"}, train_set=ds_cpu)
+    for _ in range(5):
+        b_met.update()
+        b_cpu.update()
+
+    # Switch mid-training to leaf_wise with num_leaves=31 (< 64) so concurrent MetalMulticlassTrainer engages.
+    leaf_params = {"tree_growth": "leaf_wise", "max_depth": 5, "num_leaves": 31}
+    b_met.reset_parameter(leaf_params)
+    b_cpu.reset_parameter(leaf_params)
+    for _ in range(5):
+        b_met.update()
+        b_cpu.update()
+
+    p_met = b_met.predict(X, device="cpu")
+    p_cpu = b_cpu.predict(X, device="cpu")
+    assert np.all(np.isfinite(p_met))
+    acc_met = float(np.mean(np.argmax(p_met, axis=1) == y))
+    acc_cpu = float(np.mean(np.argmax(p_cpu, axis=1) == y))
+    assert abs(acc_met - acc_cpu) < 0.03
+    assert acc_met > 0.80
+    np.testing.assert_array_equal(b_met.predict(X, device="metal", deterministic=True), p_met)
