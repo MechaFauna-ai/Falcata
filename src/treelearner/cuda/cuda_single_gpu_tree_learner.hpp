@@ -628,6 +628,8 @@ class CUDASingleGPUTreeLearner: public SerialTreeLearner, public NCCLInfo {
    *  std::thread and terminates the process instead of raising. A no-op for single-GPU training. */
   void CheckMultiGPUFlowUsable(int num_splits_done) const;
 
+  void SetGlobalNumEras(int global_num_eras) { global_num_eras_ = global_num_eras; }
+
  protected:
   bool IsCUDATreeLearner() const override { return true; }
 
@@ -1844,6 +1846,7 @@ class CUDASingleGPUTreeLearner: public SerialTreeLearner, public NCCLInfo {
   /*! \brief rank of this learner's feature stripe; -1 = feature parallel off */
   int fp_rank_ = -1;
   int fp_num_ranks_ = 0;
+  int global_num_eras_ = 0;
   FeatureParallelMergeState* fp_merge_state_ = nullptr;
   /*! \brief per-tree feature mask: col_sampler sample intersected with the
    *  rank stripe (inner feature %% fp_num_ranks_ == fp_rank_) */

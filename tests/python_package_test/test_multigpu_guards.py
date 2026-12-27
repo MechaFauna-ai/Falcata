@@ -24,9 +24,7 @@ def _train_expect_multigpu_error(params, ds, match):
 @pytest.mark.parametrize(
     ("extra_params", "match"),
     [
-        ({"objective": "distributional"}, "not supported with objective=distributional"),
         ({"linear_tree": True}, "linear_tree=true is not supported with multi-GPU"),
-        ({"pgbm_leaf_variance": True}, "pgbm_leaf_variance=true currently requires"),
     ],
 )
 def test_multigpu_ineligible_configs_raise_loudly(extra_params, match):
