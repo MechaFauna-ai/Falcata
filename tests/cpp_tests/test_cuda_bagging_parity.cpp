@@ -147,7 +147,7 @@ TEST(CUDABagging, BallotFusedMatchesHostAndUnfusedAcrossEdgeSizes) {
     ASSERT_EQ(out_fused.ToHost(), ref_indices) << "step=" << step << " n=" << n;
   }
 
-  (void)cudaFreeHost(pinned_cnt);
+  EXPECT_EQ(Falcata::FreePinnedHost(pinned_cnt), cudaSuccess);
 }
 
 TEST(CUDABagging, MultiPassBlockBaseCarryMatchesUnfused) {
@@ -180,7 +180,7 @@ TEST(CUDABagging, MultiPassBlockBaseCarryMatchesUnfused) {
     ASSERT_EQ(out_fused.ToHost(), ref_indices) << "frac=" << frac;
   }
 
-  (void)cudaFreeHost(pinned_cnt);
+  EXPECT_EQ(Falcata::FreePinnedHost(pinned_cnt), cudaSuccess);
 }
 
 TEST(CUDABagging, BalancedAndQueryBaggingMatchHostReferenceBitForBit) {
@@ -383,8 +383,8 @@ TEST(CUDABagging, BalancedAndQueryBaggingMatchHostReferenceBitForBit) {
         &scratch, &block_buffer, out_fused.RawData(), pinned_meta, mapped_meta, &empty_first);
     ASSERT_EQ(empty_cnt, 0);
     ASSERT_EQ(d_eff.ToHost(), std::vector<uint8_t>(static_cast<size_t>(n), 0u));
-    (void)cudaFreeHost(pinned_meta);
+    EXPECT_EQ(Falcata::FreePinnedHost(pinned_meta), cudaSuccess);
   }
 
-  (void)cudaFreeHost(pinned_cnt);
+  EXPECT_EQ(Falcata::FreePinnedHost(pinned_cnt), cudaSuccess);
 }

@@ -119,6 +119,26 @@ def test_staging_pool_reuse_across_shapes_cuda(tmp_path):
             assert pooled[i] == blob, f"construct {i} ({shape}) differs from its {plan} build"
 
 
+@_REQUIRES_CUDA
+def test_validation_dataset_follows_its_own_unified_memory_key_cuda(tmp_path):
+    """A Dataset with a reference takes unified_memory from its own cuda_plan, not from the plan its reference left
+    behind, and staging blocks allocated under the other value are not reused: every combination, in one process,
+    builds the host path's bytes."""
+    X, y = _data("byte")
+    Xv, yv = _data("byte", seed=1)
+    host = flc.Dataset(X, label=y, params=_params("byte", "auto,gpu_construct:off"), free_raw_data=False).construct()
+    ref_path = tmp_path / "ref.bin"
+    host.create_valid(Xv, label=yv, params=_params("byte", "auto,gpu_construct:off")).construct().save_binary(ref_path)
+    for i, train_plan in enumerate(["auto", "auto,unified_memory:off"]):
+        train = flc.Dataset(X, label=y, params=_params("byte", train_plan), free_raw_data=False).construct()
+        for j, plan in enumerate(
+            ["auto,unified_memory:off", "auto", "auto,unified_memory:off,construct_staging_pool:off", "auto"]
+        ):
+            path = tmp_path / f"{i}{j}.bin"
+            train.create_valid(Xv, label=yv, params=_params("byte", plan)).construct().save_binary(path)
+            assert path.read_bytes() == ref_path.read_bytes(), f"train {train_plan}, validation {plan}"
+
+
 def test_pin_bins_plan_key_parses():
     """pin_bins takes auto|always|never; anything else is refused (the plan is resolved at Dataset construction, so
     this needs no GPU)."""

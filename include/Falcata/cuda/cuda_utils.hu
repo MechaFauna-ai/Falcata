@@ -128,6 +128,10 @@ bool CUDADeviceSharesHostMemory(int device_id = -1);
  *  undefined. Free with FreePinnedHost only. Returns the CUDA error, as cudaHostAlloc does. */
 cudaError_t AllocatePinnedHost(void** host_ptr, size_t size_in_bytes, unsigned int flags = cudaHostAllocDefault);
 
+/*! \brief AllocatePinnedHost under a unified_memory value other than the process-wide plan's (a Dataset built with its
+ *  own cuda_plan) */
+cudaError_t AllocatePinnedHost(void** host_ptr, size_t size_in_bytes, unsigned int flags, bool unified_memory);
+
 template <typename T>
 cudaError_t AllocatePinnedHost(T** host_ptr, size_t size_in_bytes, unsigned int flags = cudaHostAllocDefault) {
   return AllocatePinnedHost(reinterpret_cast<void**>(host_ptr), size_in_bytes, flags);
