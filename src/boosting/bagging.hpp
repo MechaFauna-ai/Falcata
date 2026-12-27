@@ -539,7 +539,8 @@ class BaggingSampleStrategy : public SampleStrategy {
         if (row_mult_active_) {
           need_re_bagging_ = true;
         }
-      } else if (config_->device_type != std::string("cuda")) {
+      } else if (config_->device_type != std::string("cuda") &&
+                 config_->device_type != std::string("metal")) {
         const int group_threshold_usesubset = 100;
         const double average_bag_rate_threshold = 0.5;
         if (average_bag_rate <= average_bag_rate_threshold

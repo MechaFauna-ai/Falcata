@@ -65,6 +65,13 @@ endif()
 
 project(falcata LANGUAGES C CXX)
 
+if(APPLE AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(arm64|aarch64)$" AND CMAKE_CXX_COMPILER_ID STREQUAL "AppleClang")
+    set(FLC_USE_METAL_DEFAULT ON)
+else()
+    set(FLC_USE_METAL_DEFAULT OFF)
+endif()
+option(USE_METAL "Enable Apple Silicon Metal backend" ${FLC_USE_METAL_DEFAULT})
+
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
@@ -538,6 +545,19 @@ if(USE_CUDA)
     endif()
 endif()
 
+if(USE_METAL)
+    if(NOT APPLE)
+      message(FATAL_ERROR "USE_METAL=ON is only supported on Apple/macOS.")
+    endif()
+    if(NOT CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+      message(FATAL_ERROR "USE_METAL=ON requires AppleClang/Clang (Objective-C++ ARC); got ${CMAKE_CXX_COMPILER_ID}.")
+    endif()
+    enable_language(OBJCXX)
+    set(CMAKE_OBJCXX_STANDARD 17)
+    set(CMAKE_OBJCXX_STANDARD_REQUIRED ON)
+    add_definitions(-DUSE_METAL)
+endif()
+
 include(CheckCXXSourceCompiles)
 check_cxx_source_compiles("
 #include <xmmintrin.h>
@@ -655,6 +675,32 @@ if(UNIX OR MINGW OR CYGWIN)
   endif()
   if(USE_WERROR AND NOT __BUILD_FOR_R)
       set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -Werror")
+  endif()
+  if(USE_METAL)
+    set(
+      CMAKE_OBJCXX_FLAGS
+      "${CMAKE_OBJCXX_FLAGS} -fobjc-arc -pthread -Wextra -Wall -Wno-ignored-attributes"
+    )
+    set(
+      CMAKE_OBJCXX_FLAGS
+      "${CMAKE_OBJCXX_FLAGS} -Wno-unknown-pragmas -Wno-return-type -ffp-contract=off"
+    )
+    if(USE_DEBUG)
+      set(CMAKE_OBJCXX_FLAGS "${CMAKE_OBJCXX_FLAGS} -g -O0")
+    else()
+      set(CMAKE_OBJCXX_FLAGS "${CMAKE_OBJCXX_FLAGS} -O3 -funroll-loops")
+    endif()
+    if(NOT BUILD_STATIC_LIB)
+      set(CMAKE_OBJCXX_FLAGS "${CMAKE_OBJCXX_FLAGS} -fPIC")
+    endif()
+    if(USE_OPENMP)
+      set(CMAKE_OBJCXX_FLAGS "${CMAKE_OBJCXX_FLAGS} ${OpenMP_CXX_FLAGS}")
+    else()
+      set(CMAKE_OBJCXX_FLAGS "${CMAKE_OBJCXX_FLAGS} -Wno-unknown-pragmas -Wno-unused-private-field")
+    endif()
+    if(USE_WERROR AND NOT __BUILD_FOR_R)
+      set(CMAKE_OBJCXX_FLAGS "${CMAKE_OBJCXX_FLAGS} -Werror")
+    endif()
   endif()
 endif()
 
@@ -957,6 +1003,17 @@ if(USE_NCCL)
   list(APPEND FLC_CUDA_SOURCES src/boosting/cuda/nccl_gbdt.cpp src/cuda/nccl_shim.cpp)
 endif()
 
+set(
+    FLC_METAL_SOURCES
+      src/metal/metal_context.mm
+      src/treelearner/metal/metal_tree_learner.mm
+      src/boosting/metal/metal_predictor.mm
+)
+
+if(USE_METAL)
+  list(APPEND FLC_SOURCES ${FLC_METAL_SOURCES})
+endif()
+
 if(USE_CUDA)
   # Schedule the longest CUDA device TUs before CXX sources so Ninja starts
   # them at t=0 alongside cmake_pch.hxx.gch instead of stranding them behind the
@@ -1153,6 +1210,10 @@ if(USE_CUDA)
   # src/cuda/nccl_shim.cpp), which is why the build needs neither a driver nor
   # the toolkit's link-time stub.
   target_link_libraries(falcata_objs PUBLIC ${CMAKE_DL_LIBS})
+endif()
+
+if(USE_METAL)
+  target_link_libraries(falcata_objs PUBLIC "-framework Metal" "-framework Foundation")
 endif()
 
 if(USE_CUDA)

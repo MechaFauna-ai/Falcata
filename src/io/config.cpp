@@ -23,6 +23,9 @@
 #include <vector>
 
 #include <Falcata/cuda/cuda_driver_shim.hpp>
+#ifdef USE_METAL
+#include "../metal/metal_context.hpp"
+#endif  // USE_METAL
 
 namespace Falcata {
 
@@ -452,6 +455,8 @@ void GetDeviceType(const std::unordered_map<std::string, std::string>& params, s
       *device_type = "cuda";
     } else if (value == std::string("cuda")) {
       *device_type = "cuda";
+    } else if (value == std::string("metal")) {
+      *device_type = "metal";
     } else {
       Log::Fatal("Unknown device type %s", value.c_str());
     }
@@ -636,6 +641,14 @@ void Config::Set(const std::unordered_map<std::string, std::string>& params) {
     if (FLC_config_::current_device != lgbm_device_cuda) {
       FLC_config_::current_device = lgbm_device_cuda;
     }
+  } else if (device_type == std::string("metal")) {
+#if defined(USE_METAL)
+    if (!metal::HasMetalDevice()) {
+      Log::Fatal("device_type=metal requested, but no Metal-capable GPU device was found.");
+    }
+#else
+    Log::Fatal("device_type=metal requires a Metal build of Falcata (rebuild on macOS with -DUSE_METAL=ON).");
+#endif  // USE_METAL
   }
   GetTreeLearnerType(params, &tree_learner);
 
@@ -760,8 +773,8 @@ void Config::ResolveFalcataParams() {
   }
   quant_mode = mode;
   if (mode != std::string("none") && device_type != std::string("cuda") &&
-      device_type != std::string("cpu")) {
-    Log::Fatal("Quantized training (quant_mode=%s) is supported only with device_type=cuda or device_type=cpu.",
+      device_type != std::string("cpu") && device_type != std::string("metal")) {
+    Log::Fatal("Quantized training (quant_mode=%s) is supported only with device_type=cuda, device_type=metal, or device_type=cpu.",
                mode.c_str());
   }
   // quant_bins: 0 means auto (the Falcata-historical 4 for stochastic; 64 for
@@ -1668,6 +1681,48 @@ void Config::CheckParamConflict(const std::unordered_map<std::string, std::strin
     if (device_type == std::string("cuda") && data_sample_strategy == std::string("goss")) {
       Log::Fatal("linear_split_gain=true on CUDA does not support data_sample_strategy=goss; "
                  "use bagging or device_type=cpu.");
+    }
+  }
+  if (device_type == std::string("metal")) {
+    // force row-wise for metal version
+    force_col_wise = false;
+    force_row_wise = true;
+    if (!cegb_penalty_feature_lazy.empty()) {
+      Log::Fatal("cegb_penalty_feature_lazy is not supported with device_type=\"metal\". "
+                 "Use device_type=\"cpu\", or use cegb_penalty_feature_coupled / cegb_penalty_split instead.");
+    }
+    if (!monotone_constraints.empty()) {
+      if (monotone_constraints_method != std::string("basic")) {
+        Log::Fatal("Metal only supports the \"basic\" monotone_constraints_method. "
+                   "Got \"%s\". Use device_type=cpu for intermediate/advanced methods.",
+                   monotone_constraints_method.c_str());
+      }
+      if (monotone_penalty > 0.0) {
+        Log::Fatal("monotone_penalty is not supported with device_type=metal. "
+                   "Set monotone_penalty=0 or use device_type=cpu.");
+      }
+    }
+    if (tree_growth != std::string("leaf_wise")) {
+      Log::Fatal("tree_growth=%s is not yet supported with device_type=metal; use device_type=cpu or tree_growth=leaf_wise.",
+                 tree_growth.c_str());
+    }
+    if (era_split_mode != std::string("none")) {
+      Log::Fatal("era_split_mode=%s is not yet supported with device_type=metal; use device_type=cpu.",
+                 era_split_mode.c_str());
+    }
+    if (split_axis != std::string("axis_aligned")) {
+      Log::Fatal("split_axis=%s is not yet supported with device_type=metal; use device_type=cpu.",
+                 split_axis.c_str());
+    }
+    if (pgbm_leaf_variance) {
+      Log::Fatal("pgbm_leaf_variance=true is not yet supported with device_type=metal; use device_type=cpu.");
+    }
+    if (honest) {
+      Log::Fatal("honest=true is not yet supported with device_type=metal; use device_type=cpu.");
+    }
+    if (missing_value_policy != std::string("default_direction")) {
+      Log::Fatal("missing_value_policy=%s is not yet supported with device_type=metal; use device_type=cpu.",
+                 missing_value_policy.c_str());
     }
   }
   // linear tree learner must be serial type and run on CPU or CUDA device

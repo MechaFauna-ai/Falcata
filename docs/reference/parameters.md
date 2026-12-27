@@ -309,10 +309,11 @@ default = `0`, type = int, aliases: `num_thread`, `nthread`, `nthreads`, `n_jobs
 
 #### device_type
 
-default = `cpu`, type = enum, options: `cpu`, `cuda`, aliases: `device`
+default = `cpu`, type = enum, options: `cpu`, `cuda`, `metal`, aliases: `device`
 
 - device for the tree learning
 - `cuda` is Falcata's primary backend: the CUDA-native tree learner. This is where Falcata's speed lives -- see [Features](../guides/gpu-training.md) and the related parameters `quant_mode`, `cuda_precision`, `cuda_plan`
+- `metal` is Falcata's native Apple Silicon Metal GPU backend (requires macOS build with `USE_METAL=ON`)
 - `cpu` is the portable backend supporting the widest range of operating systems and hardware (both full-precision and quantized training)
 - `gpu` selected the legacy OpenCL backend inherited from LightGBM. That backend has been removed: `gpu` now logs a warning and behaves exactly as `cuda`. It is deprecated and will be removed in a future version; use `cuda`
 - **Note**: on CUDA builds, leaving `device_type` unset auto-selects `cuda` when a usable GPU is present (a one-time log line reports the choice); pass `device_type=cpu` to force CPU training
@@ -940,7 +941,7 @@ default = `false`, type = bool
 - enabling this will discretize (quantize) the gradients and hessians into bins of `num_grad_quant_bins`
 - with quantized training, most arithmetics in the training process will be integer operations
 - gradient quantization can accelerate training, with little accuracy drop in most cases
-- **Note**: supported on both `cuda` and `cpu` device types (CPU support added in Falcata 1.5.0)
+- **Note**: supported on `cuda`, `metal`, and `cpu` device types
 - *New in version 4.0.0*
 
 #### quant_mode
@@ -952,7 +953,7 @@ default = `auto`, type = string
 - `none`: non-quantized gradients/hessians; on CUDA, histograms built by default with whichever construct is expected to be faster for the training's shape (`cuda_plan` key `nonquant_hist_cost`): float atomics (the summation order, and so the last bits of the model, can change from run to run) or deterministic fixed-point accumulation with fp64 storage; `deterministic=true` or the `cuda_plan` key `nonquant_deterministic:on` guarantee the deterministic constructs (fixed-point, or ordered fp64 kernels; see [performance](https://github.com/MechaFauna-ai/Falcata/blob/master/docs/performance.md) for precision bounds and fallbacks)
 - `stochastic`: Falcata-native quantized training (same as `use_quantized_grad=true`): stochastic rounding into `quant_bins` bins; aggressive speed end of the trade-off
 - `fixedpoint`: XGBoost-style deterministic fixed-point quantization with an outlier-robust, gap-gated gradient scale; near-lossless at the default 64 bins
-- **Note**: `stochastic` and `fixedpoint` are supported on both `cuda` and `cpu` device types (CPU support added in Falcata 1.5.0)
+- **Note**: `stochastic` and `fixedpoint` are supported on `cuda`, `metal`, and `cpu` device types
 
 #### num_grad_quant_bins
 
@@ -962,7 +963,7 @@ default = `0`, type = int, aliases: `quant_bins`, constraints: `num_grad_quant_b
 - number of bins to quantization gradients and hessians
 - with more bins, the quantized training will be closer to full precision training
 - `0` means auto: `4` for `stochastic` (Falcata default), `64` for `fixedpoint`
-- **Note**: supported on both `cuda` and `cpu` device types
+- **Note**: supported on `cuda`, `metal`, and `cpu` device types
 - *New in version 4.0.0*
 
 #### quant_train_renew_leaf
