@@ -78,6 +78,12 @@ class SerialTreeLearner: public TreeLearner {
     }
   }
 
+  void ResetTrainFieldDependentState() override {
+    if (!IsCUDATreeLearner() && cpu_quantizer_ != nullptr) {
+      cpu_quantizer_->InvalidateRareBinaryCache();
+    }
+  }
+
   virtual void ResetTrainingDataInner(const Dataset* train_data,
                                       bool is_constant_hessian,
                                       bool reset_multi_val_bin);

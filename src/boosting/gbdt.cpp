@@ -630,6 +630,7 @@ void GBDT::Init(const Config* config, const Dataset* train_data, const Objective
                objective_function->GetName());
   }
   train_data_ = train_data;
+  train_data_field_version_ = (train_data_ != nullptr) ? train_data_->field_version() : 0;
   CheckPerFeatureParameters(*config, *train_data_);
   iter_ = 0;
   num_iteration_for_pred_ = 0;
@@ -4498,6 +4499,9 @@ void GBDT::ResetTrainingData(const Dataset* train_data, const ObjectiveFunction*
   } else {
     class_need_train_.assign(static_cast<size_t>(num_tree_per_iteration_), true);
   }
+  const uint64_t new_field_version = (train_data != nullptr) ? train_data->field_version() : 0;
+  const bool train_fields_changed = !train_data_changed && (new_field_version != train_data_field_version_);
+  train_data_field_version_ = new_field_version;
   is_constant_hessian_ = GetIsConstHessian(objective_function);
 
   // push training metrics
@@ -4567,6 +4571,14 @@ void GBDT::ResetTrainingData(const Dataset* train_data, const ObjectiveFunction*
     tree_learner_->ResetTrainingData(train_data, is_constant_hessian_);
     data_sample_strategy_->ResetSampleConfig(config_.get(), true);
   } else {
+    if (train_fields_changed || objective_spec_changed) {
+      tree_learner_->ResetTrainFieldDependentState();
+      for (auto& view_learner : feature_view_learners_) {
+        if (view_learner != nullptr) {
+          view_learner->ResetTrainFieldDependentState();
+        }
+      }
+    }
     tree_learner_->ResetIsConstantHessian(is_constant_hessian_);
     for (auto& view_learner : feature_view_learners_) {
       if (view_learner != nullptr) {

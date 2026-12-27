@@ -60,6 +60,8 @@ class CUDASingleGPUTreeLearner: public SerialTreeLearner, public NCCLInfo {
 
   void ResetIsConstantHessian(bool is_constant_hessian) override;
 
+  void ResetTrainFieldDependentState() override;
+
   Tree* Train(const score_t* gradients, const score_t *hessians, bool is_first_tree) override;
 
   void SetBaggingData(const Dataset* subset, const data_size_t* used_indices, data_size_t num_data) override;
@@ -1501,11 +1503,10 @@ class CUDASingleGPUTreeLearner: public SerialTreeLearner, public NCCLInfo {
                                               double min_sum_hessian_in_leaf,
                                               double* out_leaf_values_vec, double* out_leaf_value_scalar);
 
-  /*! \brief scan full training labels/weights once per dataset (Init, ResetTrainingData) to cache
-   *  whether the binary class is rare (<=10% of rows with weight > 0). */
+  /*! \brief invalidate cached label/weight rarity (Init, ResetTrainingData, field/objective change). */
   void RefreshRareBinaryClassCache();
   /*! \brief resolve effective_quant_bins_, fixedpoint_robust_scale_, and effective_quant_train_renew_leaf_
-   *  for quantized training using cached rare_binary_class_ (no label rescan). */
+   *  for quantized training using the lazy rare_binary_labels_ cache. */
   void ResolveQuantBins(bool is_constant_hessian);
   // Root init of the plane structs (BeforeTrain tail).
   void VectorInitRootPlanes(const data_size_t* leaf_splits_init_indices,
@@ -1581,9 +1582,9 @@ class CUDASingleGPUTreeLearner: public SerialTreeLearner, public NCCLInfo {
   // Resolved exact leaf renewal flag (config_->quant_train_renew_leaf, or
   // auto-enabled on rare binary fixedpoint data when not set explicitly).
   bool effective_quant_train_renew_leaf_ = false;
-  // Cached once per dataset (Init / ResetTrainingData) so ResetConfig and
-  // ResetIsConstantHessian never rescan labels.
-  bool rare_binary_class_ = false;
+  // Lazy cache of label/weight rarity only (-1 = unknown/invalidated, 0 = not rare, 1 = rare).
+  // Invalidated on Init / ResetTrainingData / in-place field or objective changes.
+  int8_t rare_binary_labels_ = -1;
   bool logged_rare_distributed_ = false;
 
   /*! \brief the batched construct's saturation floor for this device (160 x SM count / 170,

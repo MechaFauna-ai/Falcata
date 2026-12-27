@@ -53,6 +53,9 @@ class TreeLearner {
 
   virtual void ResetIsConstantHessian(bool is_constant_hessian) = 0;
 
+  /*! \brief Invalidate cached label/weight-derived state (e.g. after in-place field or objective updates). */
+  virtual void ResetTrainFieldDependentState() {}
+
   virtual void ResetTrainingData(const Dataset* train_data,
                                  bool is_constant_hessian) = 0;
 

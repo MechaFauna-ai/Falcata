@@ -145,6 +145,11 @@ class CpuGradientDiscretizer {
     return eff_bins;
   }
 
+  void InvalidateRareBinaryCache() {
+    rare_binary_labels_ = -1;
+    logged_rare_distributed_ = false;
+  }
+
   void Configure(const Config* config,
                  const Dataset* train_data,
                  data_size_t num_data,
@@ -156,11 +161,17 @@ class CpuGradientDiscretizer {
     const bool new_fixedpoint = (config->ResolvedQuantMode() == QuantMode::kFixedPoint);
     const bool new_stochastic = new_fixedpoint ? false : config->stochastic_rounding;
     if (rescan_labels || !configured_) {
-      rare_binary_class_ = IsRareBinaryClassForFixedpoint(config, train_data, num_data);
+      rare_binary_labels_ = -1;
       logged_rare_distributed_ = false;
     }
+    const bool is_binary_single =
+        (config->num_class <= 1 && config->objective == std::string("binary"));
     const bool is_distributed = (Network::num_machines() > 1) || (config->num_machines > 1);
-    if (new_fixedpoint && is_distributed && rare_binary_class_ && !logged_rare_distributed_) {
+    if (new_fixedpoint && is_binary_single && rare_binary_labels_ < 0) {
+      rare_binary_labels_ = IsRareBinaryLabels(train_data, num_data) ? 1 : 0;
+    }
+    if (new_fixedpoint && is_binary_single && is_distributed && rare_binary_labels_ == 1 &&
+        !logged_rare_distributed_) {
       Log::Info("rare binary class detected in distributed training (num_machines=%d): "
                 "automatic rare-class fixedpoint override is disabled; set "
                 "quant_bins=256, quant_train_renew_leaf=true, and robust_scale:off "
@@ -169,9 +180,7 @@ class CpuGradientDiscretizer {
       logged_rare_distributed_ = true;
     }
     const bool rare_binary_fixedpoint =
-        new_fixedpoint && !is_distributed &&
-        config->num_class <= 1 && config->objective == std::string("binary") &&
-        rare_binary_class_;
+        new_fixedpoint && is_binary_single && !is_distributed && (rare_binary_labels_ == 1);
     const int new_bins = ResolveEffectiveQuantBins(
         config, train_data, num_data, is_constant_hessian, rare_binary_fixedpoint);
     const std::string raw_plan = Common::Trim(config->cuda_plan);
@@ -608,7 +617,8 @@ class CpuGradientDiscretizer {
   bool stochastic_rounding_ = true;
   bool robust_scale_ = false;
   bool renew_leaf_ = false;
-  bool rare_binary_class_ = false;
+  // Lazy cache of label/weight rarity only (-1 = unknown/invalidated, 0 = not rare, 1 = rare).
+  int8_t rare_binary_labels_ = -1;
   bool logged_rare_distributed_ = false;
   bool error_feedback_ = false;
   int num_grad_quant_bins_ = 4;

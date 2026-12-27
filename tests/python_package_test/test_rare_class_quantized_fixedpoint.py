@@ -445,3 +445,150 @@ def test_rare_binary_reset_explicit_renew_leaf_false_cpu():
 @_REQUIRES_CUDA
 def test_rare_binary_reset_explicit_renew_leaf_false_cuda():
     _check_reset_explicit_renew_leaf_false("cuda")
+
+
+def _check_set_label_transitions(device: str):
+    """Replacing labels on the same Dataset (200 -> 50 -> 200 positives) must refresh the policy."""
+    rng = np.random.default_rng(310)
+    n, m = 1000, 8
+    X = rng.standard_normal((n, m)).astype(np.float32)
+    order = np.argsort(X[:, 0] + 0.3 * X[:, 1])
+    y200 = np.zeros(n, dtype=np.float32)
+    y200[order[-200:]] = 1.0
+    y50 = np.zeros(n, dtype=np.float32)
+    y50[order[-50:]] = 1.0
+    base = {**_base_params(device), "num_leaves": 15, "max_depth": 4}
+    arm6 = {
+        "quant_mode": "fixedpoint",
+        "quant_bins": 256,
+        "quant_train_renew_leaf": True,
+    }
+    old = {
+        "quant_mode": "fixedpoint",
+        "quant_bins": 64,
+        "quant_train_renew_leaf": False,
+    }
+
+    def _run_sequence(step_params, init_plan="auto"):
+        p0 = {**base, "cuda_plan": init_plan, **step_params[0]}
+        ds = flc.Dataset(X, label=y200, params=p0).construct()
+        b = flc.Booster(p0, ds)
+        b.update()
+        ds.set_label(y50)
+        if step_params[1] is not None:
+            b.reset_parameter(step_params[1])
+        b.update()
+        b.update()
+        ds.set_label(y200)
+        if step_params[2] is not None:
+            b.reset_parameter(step_params[2])
+        b.update()
+        b.update()
+        return _model_trees(b)
+
+    t_auto = _run_sequence(({"quant_mode": "fixedpoint"}, None, None), init_plan="auto")
+    # Pass robust_scale:off at init for the explicit reference (cuda_plan is resolved at Init, not ResetConfig);
+    # on the 20% balanced rounds robust_scale does not fire.
+    t_expected = _run_sequence((old, arm6, old), init_plan="auto,robust_scale:off")
+    t_stuck_old = _run_sequence((old, old, old), init_plan="auto,robust_scale:on")
+    t_stuck_arm6_at_end = _run_sequence((old, arm6, arm6), init_plan="auto,robust_scale:off")
+    assert t_auto == t_expected
+    assert t_auto != t_stuck_old
+    assert t_auto != t_stuck_arm6_at_end
+
+
+def test_rare_binary_set_label_transitions_cpu():
+    _check_set_label_transitions("cpu")
+
+
+@_REQUIRES_CUDA
+def test_rare_binary_set_label_transitions_cuda():
+    _check_set_label_transitions("cuda")
+
+
+def _check_set_weight_zero_transitions(device: str):
+    """Zeroing weights on the same Dataset so minority drops to <=10% must refresh the policy."""
+    rng = np.random.default_rng(311)
+    n, m = 1000, 8
+    X = rng.standard_normal((n, m)).astype(np.float32)
+    order = np.argsort(X[:, 0] + 0.3 * X[:, 1])
+    y = np.zeros(n, dtype=np.float32)
+    y[order[-200:]] = 1.0
+    w_zero = np.ones(n, dtype=np.float32)
+    w_zero[order[-200:-50]] = 0.0  # leaves 50 / 850 (5.9%) positive among positive-weight rows
+    base = {**_base_params(device), "num_leaves": 15, "max_depth": 4}
+    arm6 = {
+        "quant_mode": "fixedpoint",
+        "quant_bins": 256,
+        "quant_train_renew_leaf": True,
+    }
+    old = {
+        "quant_mode": "fixedpoint",
+        "quant_bins": 64,
+        "quant_train_renew_leaf": False,
+    }
+
+    def _run(p_start, p_after, init_plan="auto"):
+        p0 = {**base, "cuda_plan": init_plan, **p_start}
+        ds = flc.Dataset(X, label=y, params=p0).construct()
+        b = flc.Booster(p0, ds)
+        b.update()
+        ds.set_weight(w_zero)
+        if p_after is not None:
+            b.reset_parameter(p_after)
+        for _ in range(4):
+            b.update()
+        return _model_trees(b)
+
+    t_auto = _run({"quant_mode": "fixedpoint"}, None, init_plan="auto")
+    t_expected = _run(old, arm6, init_plan="auto,robust_scale:off")
+    t_stuck_old = _run(old, old, init_plan="auto,robust_scale:on")
+    assert t_auto == t_expected
+    assert t_auto != t_stuck_old
+
+
+def test_rare_binary_set_weight_zero_transitions_cpu():
+    _check_set_weight_zero_transitions("cpu")
+
+
+@_REQUIRES_CUDA
+def test_rare_binary_set_weight_zero_transitions_cuda():
+    _check_set_weight_zero_transitions("cuda")
+
+
+def _check_objective_change_regression_to_binary(device: str):
+    """Switching objective from regression to binary on rare 0/1 labels must activate rare-class policy."""
+    rng = np.random.default_rng(312)
+    n, m = 1000, 8
+    X = rng.standard_normal((n, m)).astype(np.float32)
+    order = np.argsort(X[:, 0] + 0.3 * X[:, 1])
+    y = np.zeros(n, dtype=np.float32)
+    # 10% ones: above robust_scale's 5% outlier cap during regression round 1,
+    # and inclusive of the 10% rare-class binary trigger after switching to binary.
+    y[order[-100:]] = 1.0
+    base = {**_base_params(device), "num_leaves": 15, "max_depth": 4}
+
+    def _run(p_after, init_plan="auto"):
+        p0 = {**base, "objective": "regression", "quant_mode": "fixedpoint", "cuda_plan": init_plan}
+        ds = flc.Dataset(X, label=y, params=p0).construct()
+        b = flc.Booster(p0, ds)
+        b.update()
+        b.reset_parameter({"objective": "binary", **p_after})
+        for _ in range(4):
+            b.update()
+        return _model_trees(b)
+
+    t_auto = _run({}, init_plan="auto")
+    t_arm6 = _run({"quant_bins": 256, "quant_train_renew_leaf": True}, init_plan="auto,robust_scale:off")
+    t_old = _run({"quant_bins": 64, "quant_train_renew_leaf": False}, init_plan="auto,robust_scale:on")
+    assert t_auto == t_arm6
+    assert t_auto != t_old
+
+
+def test_rare_binary_objective_change_regression_to_binary_cpu():
+    _check_objective_change_regression_to_binary("cpu")
+
+
+@_REQUIRES_CUDA
+def test_rare_binary_objective_change_regression_to_binary_cuda():
+    _check_objective_change_regression_to_binary("cuda")

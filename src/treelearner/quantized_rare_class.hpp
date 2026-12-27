@@ -32,17 +32,13 @@ namespace Falcata {
 constexpr int kRareClassQuantBins = 256;
 constexpr int64_t kRareClassShareDenom = 10;  // minority * 10 <= total (<= 10%)
 
-inline void CountBinaryClassRowsWithPositiveWeight(const Config* config,
-                                                   const Dataset* train_data,
+inline void CountBinaryClassRowsWithPositiveWeight(const Dataset* train_data,
                                                    data_size_t num_data,
                                                    int64_t* out_pos,
                                                    int64_t* out_total) {
   *out_pos = 0;
   *out_total = 0;
-  if (config == nullptr || train_data == nullptr || num_data <= 0) {
-    return;
-  }
-  if (config->num_class > 1 || config->objective != std::string("binary")) {
+  if (train_data == nullptr || num_data <= 0) {
     return;
   }
   const label_t* labels = train_data->metadata().label();
@@ -81,13 +77,20 @@ inline bool IsRareBinaryClassFromCounts(int64_t pos, int64_t total) {
   return minority > 0 && minority * kRareClassShareDenom <= total;
 }
 
+inline bool IsRareBinaryLabels(const Dataset* train_data, data_size_t num_data) {
+  int64_t pos = 0;
+  int64_t total = 0;
+  CountBinaryClassRowsWithPositiveWeight(train_data, num_data, &pos, &total);
+  return IsRareBinaryClassFromCounts(pos, total);
+}
+
 inline bool IsRareBinaryClassForFixedpoint(const Config* config,
                                            const Dataset* train_data,
                                            data_size_t num_data) {
-  int64_t pos = 0;
-  int64_t total = 0;
-  CountBinaryClassRowsWithPositiveWeight(config, train_data, num_data, &pos, &total);
-  return IsRareBinaryClassFromCounts(pos, total);
+  if (config == nullptr || config->num_class > 1 || config->objective != std::string("binary")) {
+    return false;
+  }
+  return IsRareBinaryLabels(train_data, num_data);
 }
 
 }  // namespace Falcata

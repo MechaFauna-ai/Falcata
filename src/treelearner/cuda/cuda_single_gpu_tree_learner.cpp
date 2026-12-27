@@ -10372,13 +10372,18 @@ void CUDASingleGPUTreeLearner::UpdateLeafConstraints(
 }
 
 void CUDASingleGPUTreeLearner::RefreshRareBinaryClassCache() {
-  rare_binary_class_ = IsRareBinaryClassForFixedpoint(config_, train_data_, num_data_);
+  rare_binary_labels_ = -1;
   logged_rare_distributed_ = false;
 }
 
+void CUDASingleGPUTreeLearner::ResetTrainFieldDependentState() {
+  RefreshRareBinaryClassCache();
+}
+
 // The gradient quantization resolution: the bin count (effective_quant_bins_),
-// the outlier-robust scale, and effective leaf renewal. Uses cached rare_binary_class_
-// so ResetIsConstantHessian and ResetConfig never rescan labels.
+// the outlier-robust scale, and effective leaf renewal. Uses the lazy
+// rare_binary_labels_ cache so ResetConfig / ResetIsConstantHessian never rescan
+// labels unless invalidated.
 void CUDASingleGPUTreeLearner::ResolveQuantBins(bool is_constant_hessian) {
   effective_quant_bins_ = config_->num_grad_quant_bins;
   // Use the global row count under data-parallel NCCL so every rank resolves the
@@ -10529,10 +10534,15 @@ void CUDASingleGPUTreeLearner::ResolveQuantBins(bool is_constant_hessian) {
   // quant_train_renew_leaf=true unless specified explicitly. Disabled in
   // distributed training (multi-GPU / multi-machine) so workers never split on
   // local shard counts.
+  const bool is_binary_single =
+      config_->num_class <= 1 && config_->objective == std::string("binary");
   const bool is_distributed =
       nccl_communicator_ != nullptr || fp_merge_state_ != nullptr ||
       Network::num_machines() > 1 || config_->num_machines > 1;
-  if (fixedpoint_quant_ && is_distributed && rare_binary_class_ &&
+  if (fixedpoint_quant_ && is_binary_single && rare_binary_labels_ < 0) {
+    rare_binary_labels_ = IsRareBinaryLabels(train_data_, num_data_) ? 1 : 0;
+  }
+  if (fixedpoint_quant_ && is_binary_single && is_distributed && rare_binary_labels_ == 1 &&
       !logged_rare_distributed_) {
     Log::Info("rare binary class detected in distributed CUDA training "
               "(num_machines=%d, num_gpu=%d): automatic rare-class fixedpoint "
@@ -10542,9 +10552,7 @@ void CUDASingleGPUTreeLearner::ResolveQuantBins(bool is_constant_hessian) {
     logged_rare_distributed_ = true;
   }
   const bool rare_binary_fixedpoint =
-      fixedpoint_quant_ && !is_distributed &&
-      config_->num_class <= 1 && config_->objective == std::string("binary") &&
-      rare_binary_class_;
+      fixedpoint_quant_ && is_binary_single && !is_distributed && (rare_binary_labels_ == 1);
   if (rare_binary_fixedpoint && config_->quant_bins_from_auto) {
     const int rare_cap = static_cast<int>(std::min<uint64_t>(guard_cap, kRareClassQuantBins));
     if (rare_cap > effective_quant_bins_) {
@@ -10685,8 +10693,9 @@ void CUDASingleGPUTreeLearner::ResetIsConstantHessian(bool is_constant_hessian) 
   // #533): the quantization resolution chosen at Init for the old hessians must follow, or training differs from a
   // Booster created with the new metadata (deterministic=true resolves 2048 bins for constant hessians, 256 otherwise)
   const bool changed = is_constant_hessian != share_state_->is_constant_hessian;
+  const bool cache_invalid = (rare_binary_labels_ < 0);
   SerialTreeLearner::ResetIsConstantHessian(is_constant_hessian);
-  if (!changed || cuda_gradient_discretizer_ == nullptr) {
+  if ((!changed && !cache_invalid) || cuda_gradient_discretizer_ == nullptr) {
     return;
   }
   const int old_quant_bins = effective_quant_bins_;
@@ -10698,16 +10707,19 @@ void CUDASingleGPUTreeLearner::ResetIsConstantHessian(bool is_constant_hessian) 
       effective_quant_train_renew_leaf_ == old_renew_leaf) {
     return;
   }
-  cuda_histogram_constructor_->SetNumGradQuantBins(effective_quant_bins_);
-  cuda_gradient_discretizer_->SetNumGradQuantBins(effective_quant_bins_);
-  cuda_gradient_discretizer_->SetRobustScale(fixedpoint_robust_scale_);
-  // the error-feedback residuals are in units of the old bins: start them again, keeping the Philox tree counter (as
-  // ResetTrainingData does)
-  const int iteration = cuda_gradient_discretizer_->iteration();
-  cuda_gradient_discretizer_->Init(num_data_, config_->num_leaves, train_data_->num_features(), train_data_);
-  cuda_gradient_discretizer_->SetIteration(iteration);
+  if (effective_quant_bins_ != old_quant_bins ||
+      fixedpoint_robust_scale_ != old_robust_scale) {
+    cuda_histogram_constructor_->SetNumGradQuantBins(effective_quant_bins_);
+    cuda_gradient_discretizer_->SetNumGradQuantBins(effective_quant_bins_);
+    cuda_gradient_discretizer_->SetRobustScale(fixedpoint_robust_scale_);
+    // the error-feedback residuals are in units of the old bins: start them again, keeping the Philox tree counter (as
+    // ResetTrainingData does)
+    const int iteration = cuda_gradient_discretizer_->iteration();
+    cuda_gradient_discretizer_->Init(num_data_, config_->num_leaves, train_data_->num_features(), train_data_);
+    cuda_gradient_discretizer_->SetIteration(iteration);
+  }
 #ifdef FALCATA_HYBRID_GRAPH_SUPPORTED
-  ReleaseDeviceLevelGraphs();  // a captured level bakes in the bin count
+  ReleaseDeviceLevelGraphs();  // a captured level bakes in the bin count / renewal mode
 #endif  // FALCATA_HYBRID_GRAPH_SUPPORTED
 }
 
