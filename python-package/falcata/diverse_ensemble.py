@@ -19,6 +19,7 @@ from .basic import (
     FalcataError,
     _c_str,
     _ConfigAliases,
+    _log_info,
     _param_dict_to_str,
     _resolve_device_type,
     _safe_call,
@@ -560,7 +561,7 @@ def _resolve_spec_device_native(requested_device: Any, spec_params: Dict[str, An
     return buf.value.decode("utf-8")
 
 
-def _base_params_disallow_gbdt_pl(canon_base: Dict[str, Any], default_device_type: str) -> bool:
+def _base_params_disallow_gbdt_pl(canon_base: Dict[str, Any], default_device_type: Optional[str]) -> bool:
     """Return True when base_params set any option rejected by linear_split_gain=true in C++ Config."""
     dev = _resolve_diverse_device_type(canon_base.get("device_type", default_device_type))
     mvp = str(canon_base.get("missing_value_policy", "default_direction")).strip().lower()
@@ -585,7 +586,7 @@ def _base_params_disallow_gbdt_pl(canon_base: Dict[str, Any], default_device_typ
     )
 
 
-def _base_params_disallow_sparse_oblique(canon_base: Dict[str, Any], default_device_type: str) -> bool:
+def _base_params_disallow_sparse_oblique(canon_base: Dict[str, Any], default_device_type: Optional[str]) -> bool:
     """Return True when base_params set any option rejected by split_axis=sparse_oblique in C++ Config."""
     dev = _resolve_diverse_device_type(canon_base.get("device_type", default_device_type))
     mvp = str(canon_base.get("missing_value_policy", "default_direction")).strip().lower()
@@ -1772,7 +1773,7 @@ class DiverseEnsemble:
         meta_learner: Optional[str] = None,
         l2_eval_mode: str = "fast",
         batch_mode: str = "all_at_once",
-        device_type: str = "cuda",
+        device_type: Optional[str] = None,
         seed: int = 42,
         compression: Optional[str] = None,
         compression_kwargs: Optional[Dict[str, Any]] = None,
@@ -3200,11 +3201,17 @@ class DiverseEnsemble:
         else:
             self.num_class_ = 1
             base_params.setdefault("objective", "binary" if self.task == "binary" else "regression")
+        # an unset device_type means auto, as in train()
+        if base_params.get("device_type") is None:
+            base_params.pop("device_type", None)
+        device_unset = self.device_type is None and "device_type" not in base_params
         eff_device = _resolve_diverse_device_type(self.device_type)
         if "device_type" in base_params and str(base_params["device_type"]).strip().lower() == "auto":
             base_params["device_type"] = eff_device
         base_params.setdefault("device_type", eff_device)
         self.effective_device_type_ = _resolve_diverse_device_type(base_params["device_type"])
+        if device_unset and int(base_params.get("verbosity", 1)) >= 1:
+            _log_info(f"device_type is unset: training the ensemble on {self.effective_device_type_}")
         base_params["device_type"] = self.effective_device_type_
         base_params.setdefault("feature_pre_filter", False)
         base_params.setdefault("verbose", -1)

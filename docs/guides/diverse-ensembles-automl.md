@@ -17,7 +17,7 @@ ens = flc.DiverseEnsemble(
     num_boost_round=500,
     early_stopping_rounds=50,
     selector="nn_logistic", # default; auto-switches to "nn_ridge" when task="regression"
-    device_type="cuda",     # or "cpu"
+    device_type="cuda",     # or "cpu"; unset uses a usable GPU, otherwise the CPU
     seed=42,
 )
 ens.fit(X_train, y_train)
