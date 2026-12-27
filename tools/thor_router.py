@@ -36,7 +36,7 @@ def native_auto(model, x, threads):
             -1,
             f"num_threads={threads}".encode(),
             0,
-            0,
+            1,
             None,
             c.byref(used),
             None,
@@ -51,19 +51,25 @@ def native_auto(model, x, threads):
 
 def measure(args, train, x, saved):
     """Measure all six predictor orders and verify native routing."""
+
+    def prepare():
+        model = train() if args.state == "trained" else flc.Booster(model_str=saved)
+        if args.state == "idle":
+            for device in ("cpu", "cuda"):
+                model.predict(x, device=device, num_threads=args.threads, deterministic=True)
+            time.sleep(args.idle)
+        return model
+
     samples = {key: [] for key in ("auto", "cpu", "cuda")}
     routes = []
     for repeat in range(args.repeats):
         order = list(itertools.permutations(samples))[repeat % 6]
         predictions = {}
         for key in order:
-            model = train() if args.state == "trained" else flc.Booster(model_str=saved)
-            if args.state == "idle":
-                model.predict(x, device="cuda", num_threads=args.threads)
-                time.sleep(args.idle)
+            model = prepare()
             device = None if key == "auto" else key
             start = time.perf_counter_ns()
-            predictions[key] = model.predict(x, device=device, num_threads=args.threads)
+            predictions[key] = model.predict(x, device=device, num_threads=args.threads, deterministic=True)
             samples[key].append((time.perf_counter_ns() - start) / 1e6)
             if device is None:
                 chosen = model._last_auto_predict["device"]
@@ -71,18 +77,13 @@ def measure(args, train, x, saved):
         for key in ("cuda", "auto"):
             np.testing.assert_allclose(predictions[key], predictions["cpu"], rtol=1e-5, atol=1e-6)
     # Check on a separate model with the same initial packing state.
-    other = train() if args.state == "trained" else flc.Booster(model_str=saved)
-    if args.state == "idle":
-        other.predict(x, device="cuda", num_threads=args.threads)
-        time.sleep(args.idle)
-    native, out = native_auto(other, x, args.threads)
-    if native != chosen:
-        raise ValueError((native, chosen, len(x)))
-    np.testing.assert_allclose(out, predictions["auto"], rtol=1e-5, atol=1e-6)
-    best = np.minimum(samples["cpu"], samples["cuda"])
-    paired = np.asarray(samples["auto"]) - best
-    losses = [samples[route][i] - best[i] for i, route in enumerate(routes)]
+    native, out = native_auto(prepare(), x, args.threads)
+    if any(route != native for route in routes):
+        raise ValueError((native, routes, len(x)))
+    np.testing.assert_array_equal(out, predictions["auto"])
     med = {k: float(np.median(v)) for k, v in samples.items()}
+    best = min(("cpu", "cuda"), key=med.get)
+    paired = np.asarray(samples["auto"]) - samples[best]
     return {
         "job": os.environ["GPUQ_JOB_ID"],
         "state": args.state,
@@ -92,7 +93,9 @@ def measure(args, train, x, saved):
         "routes": routes,
         "median_ms": med,
         "extra_ms": float(np.median(paired)),
-        "route_loss_ms": float(np.median(losses)),
+        "best_forced": best,
+        "route_loss_ms": med[native] - med[best],
+        "idle_seconds": args.idle if args.state == "idle" else 0,
         "extra_p95_ms": float(np.percentile(paired, 95)),
         "p95_ms": {k: float(np.percentile(v, 95)) for k, v in samples.items()},
         "process_peak_rss_kib": resource.getrusage(resource.RUSAGE_SELF).ru_maxrss,
@@ -107,11 +110,15 @@ def main():
     parser.add_argument("--threads", type=int, required=True)
     parser.add_argument("--state", choices=["loaded", "trained", "idle"], required=True)
     parser.add_argument("--idle", type=float, default=1)
-    parser.add_argument("--repeats", type=int, default=24)
+    parser.add_argument("--repeats", type=int, default=60)
     args = parser.parse_args()
+    if args.repeats < 6 or args.repeats % 6:
+        parser.error("--repeats must be a positive multiple of six")
     if not os.environ.get("GPUQ_JOB_ID") or os.environ.get("GPUQ_EXCLUSIVE") != "1":
         raise RuntimeError("Requires exclusive GPUQ")
     x = np.ascontiguousarray(np.load(args.data / "X_train.npy"), dtype=np.float32)
+    if len(x) < 10000:
+        parser.error("Need at least 10,000 training rows")
     y = np.load(args.data / "y_train.npy").ravel()
     params = {
         "objective": "binary",
