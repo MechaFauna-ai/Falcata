@@ -1,6 +1,7 @@
 # coding: utf-8
 """Diverse-tree GPU ensembling, native C++ ensemble selection, and pruned single-Booster export."""
 
+import copy
 import ctypes
 import dataclasses
 import json
@@ -27,6 +28,7 @@ from .ensemble import (
     _VALID_METRIC_L2,
     Bags,
     Ensemble,
+    GroupKFold,
     _stable_sigmoid,
     _validate_fold_ids_uint8,
     _validate_time_limit_sec,
@@ -1911,6 +1913,7 @@ class DiverseEnsemble:
         missing_summary: Union[str, bool] = "auto",
         include_linear_trees: Union[str, bool] = "auto",
         meta_learner: Optional[str] = None,
+        l2_eval_mode: str = "fast",
         batch_mode: str = "all_at_once",
         device_type: str = "cuda",
         seed: int = 42,
@@ -2180,6 +2183,8 @@ class DiverseEnsemble:
             raise ValueError(f"include_linear_trees must be 'auto', True or False, got {include_linear_trees!r}")
         if meta_learner not in ("linear", "gbdt_residual", "auto"):
             raise ValueError(f"meta_learner must be 'linear', 'gbdt_residual' or 'auto', got {meta_learner!r}")
+        if l2_eval_mode not in ("fast", "nested"):
+            raise ValueError(f"l2_eval_mode must be 'fast' or 'nested', got {l2_eval_mode!r}")
         if not 0.0 < float(imbalance_threshold) <= 0.5:
             raise ValueError(f"imbalance_threshold must lie in (0, 0.5], got {imbalance_threshold}")
         if batch_mode not in ("by_family", "all_at_once"):
@@ -2219,6 +2224,7 @@ class DiverseEnsemble:
         self.include_linear_trees = include_linear_trees
         self.include_sparse_oblique: Union[str, bool] = include_sparse_oblique_norm
         self.meta_learner = meta_learner
+        self.l2_eval_mode = l2_eval_mode
         if isinstance(oblique_density, (int, float)) and not isinstance(oblique_density, bool):
             self.oblique_density: Union[float, Tuple[float, ...]] = float(oblique_density)
         elif isinstance(oblique_density, Sequence) and not isinstance(oblique_density, (str, bytes)):
@@ -2367,7 +2373,12 @@ class DiverseEnsemble:
         self.raw_prob_boosters_: List[Tuple[Booster, float]] = []
         self.oblique_prob_boosters_: List[Tuple[Booster, float]] = []
         self.l2_applied_: bool = False
+        self.l2_eval_mode_: Optional[str] = None
         self.l2_oof_metric_: Optional[float] = None
+        self.l2_nested_l1_oof_: Optional[np.ndarray] = None
+        self.l2_nested_l2_oof_: Optional[np.ndarray] = None
+        self.l2_nested_l1_metric_: Optional[float] = None
+        self.l2_nested_l2_metric_: Optional[float] = None
         self.l2_booster_: Optional[Booster] = None
         self.l1_strided_booster_: Optional[Booster] = None
         self._l2_surviving_indices: List[int] = []
@@ -3578,14 +3589,21 @@ class DiverseEnsemble:
         *,
         fold_ids: Optional[np.ndarray] = None,
         alphas: Optional[Sequence[float]] = None,
+        groups: Optional[np.ndarray] = None,
     ) -> "DiverseEnsemble":
         """Train all diverse tree families, fit the ensemble selector, and compile the winning model."""
         t_total = time.perf_counter()
+        X_nested_input = X
         self.time_limit_reached_ = False
         eff_time_limit: Optional[float] = getattr(self, "time_limit", None)
         fit_deadline: Optional[float] = (t_total + eff_time_limit) if eff_time_limit is not None else None
         y_arr = np.asarray(y, dtype=np.float32).ravel()
         n_rows = y_arr.shape[0]
+        groups_arr: Optional[np.ndarray] = None
+        if groups is not None:
+            groups_arr = np.asarray(groups).ravel()
+            if groups_arr.shape[0] != n_rows:
+                raise ValueError(f"groups length ({groups_arr.shape[0]}) != n_rows ({n_rows})")
         if eff_time_limit is not None:
             tail_reserve_s = min(12.0, 0.06 * eff_time_limit)
             if (
@@ -3756,6 +3774,11 @@ class DiverseEnsemble:
                 self.nfold_ = resolved_nfold
             else:
                 self.nfold_ = _auto_nfold_native(self.preset, n_rows, min_cls_n)
+                if groups_arr is not None:
+                    n_uniq_groups = int(np.unique(groups_arr).size)
+                    if n_uniq_groups < 2:
+                        raise ValueError(f"groups must contain at least 2 unique groups, got {n_uniq_groups}")
+                    self.nfold_ = min(self.nfold_, n_uniq_groups)
         else:
             self.nfold_ = int(self.nfold)
 
@@ -3972,20 +3995,24 @@ class DiverseEnsemble:
                         f"got {sp_canon['objective']!r}."
                     )
 
-        # Build deterministic stratified (binary/multiclass) or KFold (regression) fold_ids natively in C++.
+        # Build deterministic GroupKFold (when groups is given), stratified (binary/multiclass),
+        # or KFold (regression) fold_ids natively in C++.
         if fold_ids is None:
             if self.nfold_ > 255:
                 raise ValueError(f"nfold must be <= 255 for uint8 fold_ids, got {self.nfold_}")
-            is_cls = self.task in ("binary", "multiclass")
-            mode = 1 if is_cls else 0
-            fids = _build_fold_ids_native(
-                n_rows,
-                self.nfold_,
-                mode=mode,
-                shuffle=True,
-                seed=self.seed,
-                labels=y_arr.astype(np.float64) if is_cls else None,
-            ).astype(np.uint8)
+            if groups_arr is not None:
+                fids = GroupKFold(groups_arr, k=self.nfold_).fold_ids().astype(np.uint8)
+            else:
+                is_cls = self.task in ("binary", "multiclass")
+                mode = 1 if is_cls else 0
+                fids = _build_fold_ids_native(
+                    n_rows,
+                    self.nfold_,
+                    mode=mode,
+                    shuffle=True,
+                    seed=self.seed,
+                    labels=y_arr.astype(np.float64) if is_cls else None,
+                ).astype(np.uint8)
         else:
             fids_i64 = np.asarray(fold_ids).ravel()
             if fids_i64.shape[0] != n_rows:
@@ -4003,8 +4030,22 @@ class DiverseEnsemble:
             counts = np.bincount(fids, minlength=self.nfold_)
             if np.any(counts <= 0) or np.any(counts >= n_rows):
                 raise ValueError("Every fold in fold_ids must have at least one validation and one training row.")
+            if groups_arr is not None and n_rows > 0:
+                _, g_inv = np.unique(groups_arr, return_inverse=True)
+                n_g = int(g_inv.max()) + 1
+                g_min_f = np.full(n_g, 256, dtype=np.int32)
+                g_max_f = np.full(n_g, -1, dtype=np.int32)
+                np.minimum.at(g_min_f, g_inv, fids.astype(np.int32))
+                np.maximum.at(g_max_f, g_inv, fids.astype(np.int32))
+                if np.any(g_min_f != g_max_f):
+                    raise ValueError(
+                        "Supplied fold_ids splits at least one group in groups across multiple folds; "
+                        "pass group-clean fold_ids or omit fold_ids to build GroupKFold partitions automatically."
+                    )
         self.fold_ids_ = fids
         self.y_train_ = y_arr.astype(np.float64)
+        self._l2_fit_base_params_: Dict[str, Any] = dict(base_params)
+        self._l2_fit_cat_indices_: List[int] = list(raw_cat_indices)
 
         base_sigmoid = float(base_params.get("sigmoid", 1.0))
         for sp in self.specs_:
@@ -4744,9 +4785,9 @@ class DiverseEnsemble:
             s1_time_limit: Optional[float] = (
                 min(rem_before_s1 * 0.25, max(5.0, rem_before_s1 - 5.0)) if rem_before_s1 is not None else None
             )
-            if fold_ids is not None or has_fold_oof_encoder:
-                # Reuse final CV folds whenever explicit folds or fold-OOF target encoders (CatCTR / GroupBy)
-                # are active so Stage-1 validation rows never leak through fold-dependent encodings.
+            if fold_ids is not None or groups_arr is not None or has_fold_oof_encoder:
+                # Reuse final CV folds whenever explicit folds, groups, or fold-OOF target encoders
+                # (CatCTR / GroupBy) are active so Stage-1 validation rows never leak across folds/groups.
                 fids_s1 = fids
                 s1_nfold = self.nfold_
             else:
@@ -4911,10 +4952,12 @@ class DiverseEnsemble:
         self.family_boosters_ = [[] for _ in range(m_total)]
         self.family_stats_ = [{} for _ in range(m_total)]
 
-        # Resolve native repeated CV (small-N variance reduction with zero-leakage guard for fold-OOF encoders).
+        # Resolve native repeated CV (small-N variance reduction with zero-leakage guard for fold-OOF encoders / groups).
         if isinstance(self.n_repeats, str):
             self.n_repeats_ = (
-                1 if (fold_ids is not None or n_rows < 2) else _auto_n_repeats_native(self.preset, n_rows, self.nfold_)
+                1
+                if (fold_ids is not None or groups_arr is not None or n_rows < 2)
+                else _auto_n_repeats_native(self.preset, n_rows, self.nfold_)
             )
         else:
             self.n_repeats_ = int(self.n_repeats)
@@ -4925,7 +4968,12 @@ class DiverseEnsemble:
             self.repeated_cv_mode_ = "single"
             self.repeated_fold_ids_ = None
             fids_list: List[np.ndarray] = [fids]
-        elif fold_ids is None and not has_fold_oof_encoder and not use_seed_bagging_for_explicit_l2:
+        elif (
+            fold_ids is None
+            and groups_arr is None
+            and not has_fold_oof_encoder
+            and not use_seed_bagging_for_explicit_l2
+        ):
             is_cls_rep = self.task in ("binary", "multiclass")
             fids_mat = _build_repeated_fold_ids_native(
                 n_rows,
@@ -6290,29 +6338,66 @@ class DiverseEnsemble:
             )
         )
         rem_l2 = _rem_budget(1.0)
-        l2_budget_ok = rem_l2 is None or rem_l2 >= 2.0
+        l1_elapsed_s = float(time.perf_counter() - t_total)
+        if self.l2_eval_mode == "nested":
+            l2_budget_ok = (not self.time_limit_reached_) and (rem_l2 is None or rem_l2 >= max(2.0, l1_elapsed_s))
+        else:
+            l2_budget_ok = rem_l2 is None or rem_l2 >= 2.0
         has_hybrid_l1 = (
             self.linear_booster_ is not None
             or bool(self.log_target_boosters_)
             or self.rff_weight_ != 0.0
             or self.neural_weight_ != 0.0
         )
-        if (
+        l2_eligible_common = (
             self.meta_learner in ("gbdt_residual", "auto")
             and (self.compression is None or (self.meta_learner == "gbdt_residual" and not has_hybrid_l1))
             and self.repeated_cv_mode_ != "true_repeated"
             and l2_obj_ok
             and self.selection_ is not None
             and self.selection_.prediction_space == "raw"
-            and self.selection_.n_selected >= 2
             and n_rows >= 200
-        ):
+        )
+        l2_can_run = l2_eligible_common and (
+            (self.l2_eval_mode == "nested" and len(self.specs_) >= 2)
+            or (self.l2_eval_mode == "fast" and self.selection_ is not None and self.selection_.n_selected >= 2)
+        )
+        if l2_can_run:
             if not l2_budget_ok:
                 self.time_limit_reached_ = True
             else:
                 t_l2 = time.perf_counter()
-                self._fit_l2_residual_stacker(X, y_arr, fids, base_params, raw_cat_indices, deadline=fit_deadline)
+                if self.l2_eval_mode == "nested":
+                    self._fit_l2_residual_stacker_nested(
+                        X_nested_input,
+                        X,
+                        y_arr,
+                        fids,
+                        base_params,
+                        raw_cat_indices,
+                        alphas=alphas,
+                        groups=groups_arr,
+                        deadline=fit_deadline,
+                    )
+                else:
+                    self._fit_l2_residual_stacker(
+                        X,
+                        y_arr,
+                        fids,
+                        base_params,
+                        raw_cat_indices,
+                        groups=groups_arr,
+                        deadline=fit_deadline,
+                    )
                 l2_fit_s = time.perf_counter() - t_l2
+        elif self.l2_eval_mode == "nested" and self.meta_learner in ("gbdt_residual", "auto"):
+            warnings.warn(
+                "DiverseEnsemble(l2_eval_mode='nested') was skipped because L2 residual stacking is "
+                "not eligible for this fit (e.g. true_repeated CV, n_rows < 200, non-raw selector, "
+                "fewer than 2 specs, or unsupported objective/compression).",
+                UserWarning,
+                stacklevel=2,
+            )
 
         self.compressed_model_ = None
         if self.compression is not None:
@@ -6348,7 +6433,11 @@ class DiverseEnsemble:
         if PANDAS_INSTALLED and isinstance(X, pd_DataFrame):
             return np.ascontiguousarray(X.iloc[:, list(col_indices)].to_numpy(dtype=np.float32, na_value=np.nan))
         if _is_scipy_spmatrix(X):
-            return np.ascontiguousarray(X[:, list(col_indices)].toarray(), dtype=np.float32)
+            X_sub = X.tocsc() if getattr(X, "format", None) == "coo" else X
+            try:
+                return np.ascontiguousarray(X_sub[:, list(col_indices)].toarray(), dtype=np.float32)
+            except TypeError:
+                return np.ascontiguousarray(X.tocsc()[:, list(col_indices)].toarray(), dtype=np.float32)
         return np.ascontiguousarray(np.asarray(X)[:, list(col_indices)], dtype=np.float32)
 
     @staticmethod
@@ -6376,6 +6465,279 @@ class DiverseEnsemble:
             parts.append(x_top.astype(np.float32, copy=False))
         return np.ascontiguousarray(np.hstack(parts), dtype=np.float32)
 
+    @staticmethod
+    def _slice_rows(X: Any, idx: np.ndarray) -> Any:
+        if PANDAS_INSTALLED and isinstance(X, pd_DataFrame):
+            return X.iloc[idx].reset_index(drop=True)
+        if _is_scipy_spmatrix(X):
+            if getattr(X, "format", None) == "coo" or not hasattr(X, "__getitem__"):
+                return X.tocsr()[idx]
+            try:
+                return X[idx]
+            except TypeError:
+                return X.tocsr()[idx]
+        return np.asarray(X)[idx]
+
+    @staticmethod
+    def _build_nested_inner_folds(
+        fold_ids: np.ndarray,
+        y_arr: np.ndarray,
+        groups: Optional[np.ndarray],
+        tr_idx: np.ndarray,
+        task: str,
+        seed: int,
+    ) -> Optional[Tuple[np.ndarray, int]]:
+        """Build inner CV fold IDs on ``tr_idx`` without touching held-out outer rows.
+
+        When the outer partition has >= 3 folds, remapping ``fold_ids[tr_idx]`` to
+        ``0..(K-2)`` automatically preserves any group/time/stratified boundaries
+        encoded in ``fold_ids`` and depends on zero outer-fold labels. For 2-fold
+        outer CV, uses ``GroupKFold`` when ``groups`` is provided (returning ``None``
+        rather than splitting a single group if fewer than 2 groups exist in ``tr_idx``),
+        else stratified binary 2-fold or deterministic modulo 2-fold over ``tr_idx`` only.
+        """
+        tr_fids = fold_ids[tr_idx]
+        n_tr = int(tr_idx.shape[0])
+        if n_tr < 2:
+            return None
+        uniq_outer = np.unique(tr_fids)
+        if uniq_outer.size >= 2:
+            remapped = np.searchsorted(uniq_outer, tr_fids).astype(np.uint8)
+            return remapped, int(uniq_outer.size)
+        if groups is not None:
+            tr_groups = groups[tr_idx]
+            if np.unique(tr_groups).size < 2:
+                return None
+            return GroupKFold(tr_groups, k=2).fold_ids().astype(np.uint8), 2
+        if task == "binary":
+            y_tr = y_arr[tr_idx]
+            pos_n = int(np.sum(y_tr > 0.5))
+            neg_n = n_tr - pos_n
+            if pos_n >= 2 and neg_n >= 2:
+                inner = _build_fold_ids_native(
+                    n_tr,
+                    2,
+                    mode=1,
+                    shuffle=True,
+                    seed=seed,
+                    labels=y_tr.astype(np.float64),
+                ).astype(np.uint8)
+                return inner, 2
+        return (np.arange(n_tr, dtype=np.uint8) % 2), 2
+
+    def _clone_for_nested_l2(self, *, inner_nfold: int) -> "DiverseEnsemble":
+        """Build an unfitted inner DiverseEnsemble for one outer fold of nested L2 evaluation.
+
+        Intentionally uses ``time_limit=None`` so inner fold F's pipeline (including
+        successive halving, family pruning, and stopping) never depends on how long
+        outer training or earlier folds took under fold F's labels.
+        """
+        specs_copy = copy.deepcopy(self.specs_input) if self.specs_input is not None else None
+        inner_parse_dt: Union[str, bool] = (
+            False if (self.parse_datetimes == "auto" and self.compression is not None) else self.parse_datetimes
+        )
+        return DiverseEnsemble(
+            task=self.task,
+            num_class=self.num_class,
+            specs=specs_copy,
+            preset=self.preset,
+            base_params=dict(self.base_params),
+            nfold=inner_nfold,
+            num_boost_round=self.num_boost_round,
+            early_stopping_rounds=self.early_stopping_rounds,
+            selector=self.selector,
+            include_oblique=self.include_oblique,
+            oblique_projections=self.oblique_projections,
+            oblique_density=self.oblique_density,
+            oblique_supervised_fraction=self.oblique_supervised_fraction,
+            oblique_ridge_lambda=self.oblique_ridge_lambda,
+            missing_summary=self.missing_summary,
+            include_linear_trees=self.include_linear_trees,
+            meta_learner="linear",
+            l2_eval_mode="fast",
+            batch_mode=self.batch_mode,
+            device_type=self.device_type,
+            seed=self.seed,
+            compression=None,
+            compression_kwargs=None,
+            imbalance=self.imbalance,
+            imbalance_threshold=self.imbalance_threshold,
+            tomek_max_pairs=self.tomek_max_pairs,
+            threshold_metric=self.threshold_metric,
+            threshold_beta=self.threshold_beta,
+            cat_ctr=self.cat_ctr,
+            cat_ctr_max_order=self.cat_ctr_max_order,
+            cat_ctr_max_pairs=self.cat_ctr_max_pairs,
+            cat_ctr_priors=self.cat_ctr_priors,
+            cat_ctr_nested=self.cat_ctr_nested,
+            cat_high_card_threshold=self.cat_high_card_threshold,
+            small_n_scaling=self.small_n_scaling,
+            auto_max_bin=self.auto_max_bin,
+            skewed_target=self.skewed_target,
+            promote_binary_cats=self.promote_binary_cats,
+            feature_interactions=self.feature_interactions,
+            groupby_aggs=self.groupby_aggs,
+            freq_encoding=self.freq_encoding,
+            row_stats=self.row_stats,
+            parse_datetimes=inner_parse_dt,
+            sparse_svd=self.sparse_svd,
+            sparse_svd_rank=self.sparse_svd_rank,
+            cat_ctr_rsfc=self.cat_ctr_rsfc,
+            oblique_rank_gauss=self.oblique_rank_gauss,
+            n_repeats=self.n_repeats_,
+            sparse_pruning=self.sparse_pruning,
+            sparse_missing_threshold=self.sparse_missing_threshold,
+            sparse_gain_threshold=self.sparse_gain_threshold,
+            sparse_min_oof_gain=self.sparse_min_oof_gain,
+            rff_kernel=self.rff_kernel,
+            rff_n_features=self.rff_n_features,
+            neural_tabular=self.neural_tabular,
+            neural_k=self.neural_k,
+            neural_hidden_dim=self.neural_hidden_dim,
+            neural_max_epochs=self.neural_max_epochs,
+            multiclass_temperature=self.multiclass_temperature,
+            successive_halving=self.successive_halving,
+            stage1_nfold=self.stage1_nfold,
+            stage1_rounds=self.stage1_rounds,
+            stage1_early_stopping=self.stage1_early_stopping,
+            stage2_top_k=self.stage2_top_k,
+            time_limit=None,
+            include_sparse_oblique=self.include_sparse_oblique,
+        )
+
+    def _fit_l2_residual_stacker_nested(
+        self,
+        X_raw_input: Any,
+        X_parsed: Any,
+        y_arr: np.ndarray,
+        fold_ids: np.ndarray,
+        base_params: Dict[str, Any],
+        cat_indices: Sequence[int],
+        *,
+        alphas: Optional[Sequence[float]] = None,
+        groups: Optional[np.ndarray] = None,
+        deadline: Optional[float] = None,
+    ) -> None:
+        """Strictly nested outer-fold evaluation for the scalar L2 residual stacker.
+
+        For each outer fold ``F``, fits an isolated inner :class:`DiverseEnsemble`
+        exclusively on ``fold_ids != F`` (including all supervised transforms, L1 family
+        training, selection weights/intercept, gain-ranked L2 features, and L2 residual
+        boosters) and predicts both pure L1 and L1+L2 margins on ``fold_ids == F``.
+        Compares L1 and L2 on identical outer rows; if accepted, refits the deployment
+        L2 residual stacker separately on the full outer L1 model.
+        """
+        assert self.y_train_ is not None
+        n_rows = int(y_arr.shape[0])
+        sig_scale = float(self.base_params.get("sigmoid", 1.0)) if self.task == "binary" else 1.0
+        z_l1_nested = np.empty(n_rows, dtype=np.float64)
+        z_l2_nested = np.empty(n_rows, dtype=np.float64)
+
+        for k in range(self.nfold_):
+            if deadline is not None and time.perf_counter() >= deadline:
+                self.time_limit_reached_ = True
+                return
+            tr_idx = np.flatnonzero(fold_ids != k)
+            va_idx = np.flatnonzero(fold_ids == k)
+            X_tr = self._slice_rows(X_raw_input, tr_idx)
+            X_va = self._slice_rows(X_raw_input, va_idx)
+            y_tr = y_arr[tr_idx]
+            groups_tr = groups[tr_idx] if groups is not None else None
+            inner_split = self._build_nested_inner_folds(fold_ids, y_arr, groups, tr_idx, self.task, self.seed + k * 97)
+            if inner_split is None:
+                warnings.warn(
+                    f"Skipping nested L2 evaluation: outer fold {k} training split has fewer than 2 unique groups.",
+                    UserWarning,
+                    stacklevel=2,
+                )
+                return
+            inner_fids, inner_nfold = inner_split
+            inner = self._clone_for_nested_l2(inner_nfold=inner_nfold)
+            try:
+                inner.fit(X_tr, y_tr, fold_ids=inner_fids, alphas=alphas, groups=groups_tr)
+            except (FalcataError, ValueError) as exc:
+                warnings.warn(
+                    f"Skipping nested L2 evaluation because inner fit for outer fold {k} failed: {exc}",
+                    UserWarning,
+                    stacklevel=2,
+                )
+                return
+            if deadline is not None and time.perf_counter() >= deadline:
+                self.time_limit_reached_ = True
+                return
+
+            m_l1_va = np.asarray(inner.predict(X_va, raw_score=True), dtype=np.float64).ravel()
+            z_l1_va = m_l1_va * sig_scale if (self.task == "binary" and sig_scale != 1.0) else m_l1_va
+            z_l1_nested[va_idx] = z_l1_va
+
+            if (
+                inner.selection_ is not None
+                and inner.selection_.prediction_space == "raw"
+                and inner.selection_.n_selected >= 2
+                and inner.fold_ids_ is not None
+            ):
+                inner_bp = dict(getattr(inner, "_l2_fit_base_params_", {}))
+                inner_cat_indices = list(getattr(inner, "_l2_fit_cat_indices_", ()))
+                X_tr_parsed = inner._apply_parse_datetimes(X_tr)
+                try:
+                    inner._fit_l2_residual_stacker(
+                        X_tr_parsed,
+                        y_tr,
+                        inner.fold_ids_,
+                        inner_bp,
+                        inner_cat_indices,
+                        groups=groups_tr,
+                        deadline=None,
+                        force_accept=True,
+                    )
+                except (FalcataError, ValueError) as exc:
+                    warnings.warn(
+                        f"Skipping nested L2 evaluation because inner L2 fit for outer fold {k} failed: {exc}",
+                        UserWarning,
+                        stacklevel=2,
+                    )
+                    return
+                if inner.l2_applied_:
+                    m_l2_va = np.asarray(inner.predict(X_va, raw_score=True), dtype=np.float64).ravel()
+                    z_l2_va = m_l2_va * sig_scale if (self.task == "binary" and sig_scale != 1.0) else m_l2_va
+                    z_l2_nested[va_idx] = z_l2_va
+                else:
+                    z_l2_nested[va_idx] = z_l1_va
+            else:
+                z_l2_nested[va_idx] = z_l1_va
+
+        nested_l1_loss = float(_eval_oof_loss(z_l1_nested, self.y_train_, task=self.task, space="raw"))
+        nested_l2_loss = float(_eval_oof_loss(z_l2_nested, self.y_train_, task=self.task, space="raw"))
+        self.l2_eval_mode_ = "nested"
+        self.l2_nested_l1_oof_ = z_l1_nested
+        self.l2_nested_l2_oof_ = z_l2_nested
+        self.l2_nested_l1_metric_ = nested_l1_loss
+        self.l2_nested_l2_metric_ = nested_l2_loss
+        self.l2_oof_metric_ = nested_l2_loss
+
+        rel_improve = (nested_l1_loss - nested_l2_loss) / max(abs(nested_l1_loss), 1e-12)
+        min_rel = 5e-4 if self.meta_learner == "auto" else 1e-4
+        if (
+            not (np.isfinite(nested_l2_loss) and nested_l2_loss < nested_l1_loss and rel_improve >= min_rel)
+            or self.selection_ is None
+            or self.selection_.prediction_space != "raw"
+            or self.selection_.n_selected < 2
+        ):
+            return
+
+        # Deployment refit on full outer L1 OOF matrix, keeping strictly nested OOF diagnostics.
+        self._fit_l2_residual_stacker(
+            X_parsed,
+            y_arr,
+            fold_ids,
+            base_params,
+            cat_indices,
+            groups=groups,
+            deadline=deadline,
+            force_accept=True,
+            eval_oof_override=z_l2_nested,
+        )
+
     def _fit_l2_residual_stacker(
         self,
         X: Any,
@@ -6383,7 +6745,11 @@ class DiverseEnsemble:
         fold_ids: np.ndarray,
         base_params: Dict[str, Any],
         cat_indices: Sequence[int],
+        *,
+        groups: Optional[np.ndarray] = None,
         deadline: Optional[float] = None,
+        force_accept: bool = False,
+        eval_oof_override: Optional[np.ndarray] = None,
     ) -> None:
         assert self.selection_ is not None
         assert self.oof_raw_ is not None
@@ -6467,6 +6833,9 @@ class DiverseEnsemble:
             l2_params["tail_bin_fraction"] = 0.2
         if self.task == "binary" and sig_scale != 1.0:
             l2_params["sigmoid"] = sig_scale
+        for passthrough_key in ("cuda_plan", "num_threads", "deterministic"):
+            if passthrough_key in base_params:
+                l2_params[passthrough_key] = base_params[passthrough_key]
 
         l2_oof_delta = np.zeros(n_rows, dtype=np.float64)
         l2_boosters: List[Booster] = []
@@ -6476,9 +6845,81 @@ class DiverseEnsemble:
                 return
             tr_idx = np.flatnonzero(fold_ids != k)
             va = fold_ids == k
-            # Early-stop on an inner 15% holdout of tr_idx (stratified for binary) so outer fold va stays untouched.
+            # Early-stop on an inner ~15% holdout of tr_idx (group-aware when groups are provided,
+            # stratified for binary) so outer fold va stays untouched.
             inner_rng = np.random.default_rng(self.seed + 7919 + k * 97)
-            if self.task == "binary":
+            if groups is not None:
+                tr_groups = groups[tr_idx]
+                uniq_g, g_inv, g_counts = np.unique(tr_groups, return_inverse=True, return_counts=True)
+                if uniq_g.size < 2:
+                    # Never split a single group across L2 training and early stopping.
+                    return
+                target_rows = max(1, int(round(0.15 * float(tr_idx.size))))
+                max_es_rows = max(1, tr_idx.size // 2)
+                g_order = inner_rng.permutation(uniq_g.size)
+                g_has_pos = np.zeros(uniq_g.size, dtype=bool)
+                g_has_neg = np.zeros(uniq_g.size, dtype=bool)
+                any_pos = False
+                any_neg = False
+                if self.task == "binary":
+                    y_tr_bin = y_arr[tr_idx] > 0.5
+                    np.logical_or.at(g_has_pos, g_inv, y_tr_bin)
+                    np.logical_or.at(g_has_neg, g_inv, ~y_tr_bin)
+                    any_pos = bool(np.any(g_has_pos))
+                    any_neg = bool(np.any(g_has_neg))
+
+                def _fit_keeps_classes(
+                    cand_es: set[int],
+                    *,
+                    n_groups: int = int(uniq_g.size),
+                    has_pos: np.ndarray = g_has_pos,
+                    has_neg: np.ndarray = g_has_neg,
+                    need_pos: bool = any_pos,
+                    need_neg: bool = any_neg,
+                ) -> bool:
+                    if len(cand_es) >= n_groups:
+                        return False
+                    if self.task != "binary":
+                        return True
+                    rem_pos = any(has_pos[r] for r in range(n_groups) if r not in cand_es)
+                    rem_neg = any(has_neg[r] for r in range(n_groups) if r not in cand_es)
+                    return (not need_pos or rem_pos) and (not need_neg or rem_neg)
+
+                chosen_set: set[int] = set()
+                es_rows = 0
+                if self.task == "binary":
+                    pos_gs = [int(g) for g in g_order if g_has_pos[g]]
+                    neg_gs = [int(g) for g in g_order if g_has_neg[g]]
+                    for cand_list in (pos_gs, neg_gs):
+                        for gi in cand_list:
+                            if gi in chosen_set:
+                                continue
+                            if (es_rows + int(g_counts[gi])) > max_es_rows:
+                                continue
+                            if _fit_keeps_classes(chosen_set | {gi}):
+                                chosen_set.add(gi)
+                                es_rows += int(g_counts[gi])
+                                break
+                for g in g_order:
+                    gi = int(g)
+                    if gi in chosen_set:
+                        continue
+                    if es_rows >= target_rows and chosen_set:
+                        break
+                    if (es_rows + int(g_counts[gi])) > max_es_rows:
+                        continue
+                    if _fit_keeps_classes(chosen_set | {gi}):
+                        chosen_set.add(gi)
+                        es_rows += int(g_counts[gi])
+                if not chosen_set:
+                    # Pick the smallest valid group preserving classes in fit_idx; fall back to smallest overall.
+                    by_size = [int(g) for g in np.argsort(g_counts, kind="stable")]
+                    valid_single = [g for g in by_size if _fit_keeps_classes({g})]
+                    chosen_set.add(valid_single[0] if valid_single else by_size[0])
+                es_mask_g = np.isin(g_inv, list(chosen_set))
+                es_idx = tr_idx[es_mask_g]
+                fit_idx = tr_idx[~es_mask_g]
+            elif self.task == "binary":
                 pos_tr = tr_idx[y_arr[tr_idx] > 0.5]
                 neg_tr = tr_idx[y_arr[tr_idx] <= 0.5]
                 pos_p = pos_tr[inner_rng.permutation(len(pos_tr))]
@@ -6487,6 +6928,11 @@ class DiverseEnsemble:
                 n_neg_es = max(1, int(0.15 * len(neg_p))) if len(neg_p) >= 2 else 0
                 es_idx = np.concatenate([pos_p[:n_pos_es], neg_p[:n_neg_es]])
                 fit_idx = np.concatenate([pos_p[n_pos_es:], neg_p[n_neg_es:]])
+                if es_idx.size == 0 or fit_idx.size == 0:
+                    perm = tr_idx[inner_rng.permutation(len(tr_idx))]
+                    split_pt = max(1, len(perm) // 5)
+                    es_idx = perm[:split_pt]
+                    fit_idx = perm[split_pt:]
             else:
                 perm = tr_idx[inner_rng.permutation(len(tr_idx))]
                 n_es = max(16, int(0.15 * len(perm)))
@@ -6521,12 +6967,19 @@ class DiverseEnsemble:
 
         z_l2 = z_l1 + l2_oof_delta * sig_scale
         l2_loss = _eval_oof_loss(z_l2, self.y_train_, task=self.task, space="raw")
-        self.l2_oof_metric_ = float(l2_loss)
+        if eval_oof_override is None:
+            self.l2_eval_mode_ = "fast"
+            self.l2_nested_l1_oof_ = None
+            self.l2_nested_l2_oof_ = None
+            self.l2_nested_l1_metric_ = None
+            self.l2_nested_l2_metric_ = None
+            self.l2_oof_metric_ = float(l2_loss)
 
-        rel_improve = (l1_loss - l2_loss) / max(abs(l1_loss), 1e-12)
-        min_rel = 5e-4 if self.meta_learner == "auto" else 1e-4
-        if not (np.isfinite(l2_loss) and l2_loss < l1_loss and rel_improve >= min_rel):
-            return
+        if not force_accept:
+            rel_improve = (l1_loss - l2_loss) / max(abs(l1_loss), 1e-12)
+            min_rel = 5e-4 if self.meta_learner == "auto" else 1e-4
+            if not (np.isfinite(l2_loss) and l2_loss < l1_loss and rel_improve >= min_rel):
+                return
 
         # Compile surviving L1 families: pure-tree families pack into ONE strided multi-output
         # native Booster; optional surviving linear_tree / log1p / RFF / TabM-mini members are
@@ -6664,7 +7117,8 @@ class DiverseEnsemble:
         self.selected_trees_ = int(total_l1_trees + l2_merged.num_trees())
 
         if self.task == "binary" and self.y_train_.size > 0:
-            oof_probs_l2 = _stable_sigmoid(z_l2)
+            z_for_thresh = eval_oof_override if eval_oof_override is not None else z_l2
+            oof_probs_l2 = _stable_sigmoid(z_for_thresh)
             stats = optimize_binary_threshold(
                 oof_probs_l2, self.y_train_, metric=self.threshold_metric, beta=self.threshold_beta
             )
@@ -6727,8 +7181,15 @@ class DiverseEnsemble:
         self.raw_prob_boosters_ = []
         self.oblique_prob_boosters_ = []
         self.l2_applied_ = False
+        self.l2_eval_mode_ = None
         self.l2_oof_metric_ = None
+        self.l2_nested_l1_oof_ = None
+        self.l2_nested_l2_oof_ = None
+        self.l2_nested_l1_metric_ = None
+        self.l2_nested_l2_metric_ = None
         self.l2_booster_ = None
+        self.optimal_threshold_ = 0.5
+        self.threshold_stats_ = None
         self.l1_strided_booster_ = None
         self._l2_surviving_indices = []
         self._l2_top_col_indices = []
@@ -7196,6 +7657,9 @@ class DiverseEnsemble:
             )
         if res.prediction_space == "prob":
             oof_probs = np.clip(_stable_sigmoid(oof_scaled) @ res.weights + res.intercept, 1e-15, 1.0 - 1e-15)
+        elif getattr(self, "l2_applied_", False) and getattr(self, "l2_nested_l2_oof_", None) is not None:
+            assert self.l2_nested_l2_oof_ is not None
+            oof_probs = _stable_sigmoid(self.l2_nested_l2_oof_)
         else:
             oof_probs = _stable_sigmoid(oof_scaled @ res.weights + res.intercept)
         stats = optimize_binary_threshold(oof_probs, self.y_train_, metric=metric, beta=beta)
@@ -7530,6 +7994,12 @@ class DiverseEnsemble:
         state.setdefault("stage1_screened_stats_", [])
         state.setdefault("time_limit", None)
         state.setdefault("time_limit_reached_", False)
+        state.setdefault("l2_eval_mode", "fast")
+        state.setdefault("l2_eval_mode_", "fast" if state.get("l2_oof_metric_") is not None else None)
+        state.setdefault("l2_nested_l1_oof_", None)
+        state.setdefault("l2_nested_l2_oof_", None)
+        state.setdefault("l2_nested_l1_metric_", None)
+        state.setdefault("l2_nested_l2_metric_", None)
         state.setdefault("_l2_is_hybrid_", False)
         state.setdefault("_l2_tree_positions", [])
         state.setdefault("_l2_linear_entries", [])

@@ -292,6 +292,19 @@ To control the optional second-level residual GBDT stacker over the surviving Le
 
 When activated (`ens.l2_applied_ == True`), `ens.predict(X)` evaluates Level-1 predictions followed by `ens.l2_booster_` automatically; pure-tree L2-stacked ensembles compile into a single native C++ `CompositeBoosting` `Booster` via `to_booster()` (supporting CPU inference, `FLCC`/`.falb` and text persistence, and native `compress("auto")`).
 
+### L2 Acceptance Gate Evaluation (`l2_eval_mode`)
+
+By default (`l2_eval_mode="fast"`), the L2 acceptance check fits L1 survival, weights, intercept, and gain-ranked columns once on the full outer OOF matrix before running the L2 fold loop (using an inner 15% holdout for L2 early stopping, group-aware when `groups=` is passed to `fit()`). This fast approximation is well suited for time-budgeted AutoML runs, but outer-fold labels still influence the shared L1 blend and meta-features evaluated on that fold.
+
+For strict outer-label isolation (e.g. comparing small stacking improvements on correlated or grouped observations), set `l2_eval_mode="nested"`:
+
+| `l2_eval_mode` | Behavior & Cost | Diagnostics |
+| --- | --- | --- |
+| `"fast"` *(default)* | Single outer L1 pass + K-fold L2 fit over the shared L1 blend (`~1x` cost). | `ens.l2_eval_mode_ == "fast"`, `ens.l2_oof_metric_` reports the fast shared-L1 OOF loss (`l2_nested_*` attributes are `None`). |
+| `"nested"` | For each outer fold `F`, fits an isolated inner `DiverseEnsemble` strictly on `fold_ids != F` (supervised transforms, L1 families, weights, intercept, gain selection, stopping, and L2 residual boosters), predicts both pre-gate L1 and L2 margins on `F`, compares them on identical outer rows, and refits deployment L2 separately if accepted. **Additional cost:** roughly `(nfold + 1)x` L1+L2 training time. | `ens.l2_eval_mode_ == "nested"`, `ens.l2_nested_l1_oof_` / `ens.l2_nested_l2_oof_` (pre-gate outer predictions), `ens.l2_nested_l1_metric_` / `ens.l2_nested_l2_metric_`, and `ens.l2_oof_metric_ == ens.l2_nested_l2_metric_`. |
+
+Supplying `groups=` to `ens.fit(X, y, groups=groups)` (with or without explicit `fold_ids=`) builds group-clean outer folds via `GroupKFold` when `fold_ids` is omitted and keeps inner CV folds and L2 early-stopping holdouts group-isolated in both modes. When `time_limit` is set, nested evaluation is skipped upfront if remaining budget is below the estimated outer L1 duration and checks the deadline between outer folds (each inner fold runs untruncated so outer-fold labels cannot affect inner stopping or screening via wall-clock timing; a tight budget can therefore overrun by up to one inner fold).
+
 ---
 
 ## Native TabM-mini Neural Tabular Model, RFF Kernel v2 & Multiclass Temperature Calibration
