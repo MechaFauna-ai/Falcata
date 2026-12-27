@@ -427,6 +427,7 @@ __global__ void ScoreExactLogRankKernel(
     const double* __restrict__ node_w_totals,
     const double* __restrict__ node_ev_totals,
     const int32_t* __restrict__ sampled_feats,
+    const double* __restrict__ feat_weight,
     int32_t mtry,
     int64_t pair_offset,
     int64_t total_pairs,
@@ -438,6 +439,7 @@ __global__ void ScoreExactLogRankKernel(
   const int32_t a = static_cast<int32_t>(pair_idx / static_cast<int64_t>(mtry));
   const int32_t feat = sampled_feats[pair_idx];
   const int32_t tid = static_cast<int32_t>(threadIdx.x);
+  const double fw = feat_weight[feat];
 
   const int64_t start = node_starts[a];
   const int64_t end = node_ends[a];
@@ -446,7 +448,7 @@ __global__ void ScoreExactLogRankKernel(
   const double node_w_total = node_w_totals[a];
   const double node_ev_total = node_ev_totals[a];
 
-  if (nbins < 2 || n_rows < 2 ||
+  if (nbins < 2 || n_rows < 2 || !(fw > 0.0) ||
       !SurvivalMath::MeetsMinBound(node_w_total, 2.0 * min_samples_leaf) ||
       !SurvivalMath::MeetsMinBound(node_ev_total, 2.0 * min_events_leaf)) {
     if (tid == 0) {
@@ -611,9 +613,10 @@ __global__ void ScoreExactLogRankKernel(
   uint8_t best_dl = 1u;
   if (eval_bin) {
     {
-      const double sc = SurvivalMath::FinalizeLogRankScore(
+      const double raw_sc = SurvivalMath::FinalizeLogRankScore(
           U_dr, V_dr, S_dr, pref_w, node_w_total - pref_w, pref_ev, node_ev_total - pref_ev,
           min_samples_leaf, min_events_leaf);
+      const double sc = (raw_sc > 0.0) ? (raw_sc * fw) : -1.0;
       const uint8_t dl = has_nan ? 0u : 1u;
       if (SurvivalMath::IsBetterSplit(sc, feat, tid, dl,
                                       best_sc, (best_bin >= 0) ? feat : -1, best_bin, best_dl)) {
@@ -625,9 +628,10 @@ __global__ void ScoreExactLogRankKernel(
     if (has_nan) {
       const double w_l = pref_w + nan_w;
       const double e_l = pref_ev + nan_ev;
-      const double sc = SurvivalMath::FinalizeLogRankScore(
+      const double raw_sc = SurvivalMath::FinalizeLogRankScore(
           U_dl, V_dl, S_dl, w_l, node_w_total - w_l, e_l, node_ev_total - e_l,
           min_samples_leaf, min_events_leaf);
+      const double sc = (raw_sc > 0.0) ? (raw_sc * fw) : -1.0;
       if (SurvivalMath::IsBetterSplit(sc, feat, tid, 1u,
                                       best_sc, (best_bin >= 0) ? feat : -1, best_bin, best_dl)) {
         best_sc = sc;
@@ -880,6 +884,7 @@ __global__ void ScoreLogRankScoreKernel(
     const double* __restrict__ node_var_m,
     const double* __restrict__ node_abs_scale,
     const int32_t* __restrict__ sampled_feats,
+    const double* __restrict__ feat_weight,
     int32_t mtry,
     int64_t pair_offset,
     int64_t total_pairs,
@@ -891,6 +896,7 @@ __global__ void ScoreLogRankScoreKernel(
   const int32_t a = static_cast<int32_t>(pair_idx / static_cast<int64_t>(mtry));
   const int32_t feat = sampled_feats[pair_idx];
   const int32_t tid = static_cast<int32_t>(threadIdx.x);
+  const double fw = feat_weight[feat];
 
   const int64_t start = node_starts[a];
   const int64_t end = node_ends[a];
@@ -901,7 +907,7 @@ __global__ void ScoreLogRankScoreKernel(
   const double parent_var_m = node_var_m[a];
   const double m_abs_scale = node_abs_scale[a];
 
-  if (nbins < 2 || n_rows < 2 || !(parent_var_m > SurvivalMath::kEps) ||
+  if (nbins < 2 || n_rows < 2 || !(parent_var_m > SurvivalMath::kEps) || !(fw > 0.0) ||
       !SurvivalMath::MeetsMinBound(node_w_total, 2.0 * min_samples_leaf) ||
       !SurvivalMath::MeetsMinBound(node_ev_total, 2.0 * min_events_leaf)) {
     if (tid == 0) out_cands[pair_idx] = {-1.0, -1, -1, 1u};
@@ -966,9 +972,10 @@ __global__ void ScoreLogRankScoreKernel(
 
   if (eval_bin) {
     {
-      const double sc = SurvivalMath::FinalizeLogRankScoreStat(
+      const double raw_sc = SurvivalMath::FinalizeLogRankScoreStat(
           pref_wm, m_abs_scale, pref_w, node_w_total - pref_w, node_w_total, parent_var_m,
           pref_ev, node_ev_total - pref_ev, min_samples_leaf, min_events_leaf);
+      const double sc = (raw_sc > 0.0) ? (raw_sc * fw) : -1.0;
       const uint8_t dl = has_nan ? 0u : 1u;
       if (SurvivalMath::IsBetterSplit(sc, feat, tid, dl,
                                       best_sc, (best_bin >= 0) ? feat : -1, best_bin, best_dl)) {
@@ -981,9 +988,10 @@ __global__ void ScoreLogRankScoreKernel(
       const double w_l = pref_w + nan_w;
       const double e_l = pref_ev + nan_ev;
       const double wm_l = pref_wm + nan_wm;
-      const double sc = SurvivalMath::FinalizeLogRankScoreStat(
+      const double raw_sc = SurvivalMath::FinalizeLogRankScoreStat(
           wm_l, m_abs_scale, w_l, node_w_total - w_l, node_w_total, parent_var_m,
           e_l, node_ev_total - e_l, min_samples_leaf, min_events_leaf);
+      const double sc = (raw_sc > 0.0) ? (raw_sc * fw) : -1.0;
       if (SurvivalMath::IsBetterSplit(sc, feat, tid, 1u,
                                       best_sc, (best_bin >= 0) ? feat : -1, best_bin, best_dl)) {
         best_sc = sc;
@@ -1018,6 +1026,566 @@ __global__ void ScoreLogRankScoreKernel(
   if (tid == 0) {
     if (s_best_bin[0] >= 0) {
       out_cands[pair_idx] = {s_best_sc[0], feat, s_best_bin[0], s_best_dl[0]};
+    } else {
+      out_cands[pair_idx] = {-1.0, -1, -1, 1u};
+    }
+  }
+}
+
+// Parallel 256-thread O(N) exact Harrell's C-index linear row scores c_i = delta_i * A_i - B_i,
+// total comparable pair weight C_total, and sum_i w_i |c_i| across all active nodes.
+__global__ void ComputeNodeCIndexScoresKernel(
+    const int32_t* __restrict__ time_group,
+    const uint8_t* __restrict__ event,
+    const double* __restrict__ weight,
+    const SurvivalRowMult* __restrict__ struct_rows,
+    const int64_t* __restrict__ node_starts,
+    const int64_t* __restrict__ node_ends,
+    double* __restrict__ out_row_c,
+    double* __restrict__ row_a_tmp,
+    double* __restrict__ out_node_c_total,
+    double* __restrict__ out_node_abs_scale) {
+  const int32_t a = static_cast<int32_t>(blockIdx.x);
+  const int32_t tid = static_cast<int32_t>(threadIdx.x);
+  const int64_t start = node_starts[a];
+  const int64_t end = node_ends[a];
+  const int64_t n_rows = end - start;
+  if (n_rows < 2) {
+    if (tid == 0) {
+      out_node_c_total[a] = 0.0;
+      out_node_abs_scale[a] = 0.0;
+    }
+    return;
+  }
+
+  __shared__ int32_t s_tg[kSFBlock + 1];
+  __shared__ double s_d_rev[kSFBlock];
+  __shared__ double s_a_rev[kSFBlock];
+  __shared__ double s_red[kSFBlock];
+  __shared__ double s_dwarp[8];
+  __shared__ int64_t s_lwarp[8];
+  __shared__ int32_t s_iwarp[8];
+
+  // Pass 1 (forward descending-time): compute group event weight d_k and A_ev = Y_here - d_k.
+  double Y_carry = 0.0;
+  double ev_carry = 0.0;
+  int64_t ev_cnt_carry = 0;
+  double local_c_total = 0.0;
+
+  for (int64_t tile = 0; tile < n_rows; tile += kSFBlock) {
+    const int32_t tile_len = static_cast<int32_t>(
+        min(static_cast<int64_t>(kSFBlock), n_rows - tile));
+    double w_i = 0.0;
+    double evw_i = 0.0;
+    int64_t ev_cnt_i = 0;
+    if (tid < tile_len) {
+      const SurvivalRowMult rm = struct_rows[start + tile + tid];
+      s_tg[tid] = time_group[rm.desc_row];
+      w_i = weight[rm.desc_row] * static_cast<double>(rm.mult);
+      if (event[rm.desc_row] != 0u) {
+        evw_i = w_i;
+        ev_cnt_i = 1;
+      }
+    }
+    if (tid == 0) {
+      s_tg[tile_len] = (tile + tile_len < n_rows)
+                           ? time_group[struct_rows[start + tile + tile_len].desc_row]
+                           : -1;
+    }
+    __syncthreads();
+
+    const bool is_end = (tid < tile_len) &&
+                        ((tile + tid + 1 == n_rows) || (s_tg[tid] != s_tg[tid + 1]));
+    const int32_t is_head =
+        (tid >= tile_len) ? 1 : ((tid > 0 && s_tg[tid] != s_tg[tid - 1]) ? 1 : 0);
+
+    const double y_pref = SFBlockInclusiveScanDouble(w_i, tid, s_dwarp);
+    double seg_ev = 0.0;
+    int32_t seg_has_head = 0;
+    SFBlockSegmentedInclusiveScan<double>(evw_i, is_head, tid, s_dwarp, s_iwarp,
+                                          &seg_ev, &seg_has_head);
+    int64_t seg_ev_cnt = 0;
+    int32_t seg_cnt_head = 0;
+    SFBlockSegmentedInclusiveScan<int64_t>(ev_cnt_i, is_head, tid, s_lwarp, s_iwarp,
+                                           &seg_ev_cnt, &seg_cnt_head);
+
+    if (tid < tile_len) {
+      const int64_t p = start + tile + tid;
+      if (is_end) {
+        const int64_t ev_cnt_k = (seg_cnt_head != 0) ? seg_ev_cnt : (ev_cnt_carry + seg_ev_cnt);
+        const double d_k = (ev_cnt_k > 0)
+                               ? ((seg_has_head != 0) ? seg_ev : (ev_carry + seg_ev))
+                               : 0.0;
+        const double y_here = Y_carry + y_pref;
+        const double a_ev = fmax(0.0, y_here - d_k);
+        local_c_total += d_k * a_ev;
+        out_row_c[p] = d_k;
+        row_a_tmp[p] = a_ev;
+      } else {
+        out_row_c[p] = 0.0;
+        row_a_tmp[p] = 0.0;
+      }
+    }
+
+    if (tid == tile_len - 1) {
+      s_dwarp[0] = y_pref;
+      s_dwarp[1] = is_end ? 0.0 : ((seg_has_head != 0) ? seg_ev : (ev_carry + seg_ev));
+      s_lwarp[1] = is_end ? 0LL : ((seg_cnt_head != 0) ? seg_ev_cnt : (ev_cnt_carry + seg_ev_cnt));
+    }
+    __syncthreads();
+    Y_carry += s_dwarp[0];
+    ev_carry = s_dwarp[1];
+    ev_cnt_carry = s_lwarp[1];
+    __syncthreads();
+  }
+
+  s_red[tid] = local_c_total;
+  __syncthreads();
+  for (int off = kSFBlock >> 1; off > 0; off >>= 1) {
+    if (tid < off) s_red[tid] += s_red[tid + off];
+    __syncthreads();
+  }
+  const double c_total = s_red[0];
+  __syncthreads();
+  if (!(c_total > SurvivalMath::kEps)) {
+    if (tid == 0) {
+      out_node_c_total[a] = 0.0;
+      out_node_abs_scale[a] = 0.0;
+    }
+    return;
+  }
+
+  // Pass 2 (backward ascending-time): suffix scan of d_k gives E_{<=g}, and nearest_end broadcasts
+  // (d_k, A_ev) across every row in group g.
+  double E_carry = 0.0;
+  double d_carry = 0.0;
+  double a_carry = 0.0;
+  double local_abs = 0.0;
+  const int64_t num_tiles = (n_rows + kSFBlock - 1) / kSFBlock;
+
+  for (int64_t t_idx = num_tiles - 1; t_idx >= 0; --t_idx) {
+    const int64_t tile = t_idx * kSFBlock;
+    const int32_t tile_len = static_cast<int32_t>(
+        min(static_cast<int64_t>(kSFBlock), n_rows - tile));
+    double d_rev = 0.0;
+    double a_rev = 0.0;
+    bool is_end_rev = false;
+    if (tid < tile_len) {
+      const int64_t p = start + tile + (tile_len - 1 - tid);
+      s_tg[tid] = time_group[struct_rows[p].desc_row];
+      d_rev = out_row_c[p];
+      a_rev = row_a_tmp[p];
+    }
+    if (tid == 0) {
+      s_tg[tile_len] = (tile + tile_len < n_rows)
+                           ? time_group[struct_rows[start + tile + tile_len].desc_row]
+                           : -1;
+    }
+    __syncthreads();
+
+    if (tid < tile_len) {
+      const int32_t next_fwd_tg = (tid == 0) ? s_tg[tile_len] : s_tg[tid - 1];
+      is_end_rev = (tid == 0 && (tile + tile_len == n_rows)) || (s_tg[tid] != next_fwd_tg);
+    }
+    const double e_suf = SFBlockInclusiveScanDouble(d_rev, tid, s_dwarp);
+    const int32_t nearest_end = SFBlockInclusiveMaxInt32(is_end_rev ? tid : -1, tid, s_iwarp);
+    s_d_rev[tid] = d_rev;
+    s_a_rev[tid] = a_rev;
+    __syncthreads();
+
+    if (tid < tile_len) {
+      const int64_t p = start + tile + (tile_len - 1 - tid);
+      const SurvivalRowMult rm = struct_rows[p];
+      const double e_le = E_carry + e_suf;
+      const double my_d = (nearest_end >= 0) ? s_d_rev[nearest_end] : d_carry;
+      const double my_a = (nearest_end >= 0) ? s_a_rev[nearest_end] : a_carry;
+      const bool is_ev = (event[rm.desc_row] != 0u);
+      const double ci = is_ev ? (my_a - (e_le - my_d)) : (-e_le);
+      out_row_c[p] = ci;
+      const double w = weight[rm.desc_row] * static_cast<double>(rm.mult);
+      local_abs += w * fabs(ci);
+    }
+
+    if (tid == tile_len - 1) {
+      s_dwarp[0] = e_suf;
+      s_dwarp[1] = (nearest_end >= 0) ? s_d_rev[nearest_end] : d_carry;
+      s_dwarp[2] = (nearest_end >= 0) ? s_a_rev[nearest_end] : a_carry;
+    }
+    __syncthreads();
+    E_carry += s_dwarp[0];
+    d_carry = s_dwarp[1];
+    a_carry = s_dwarp[2];
+    __syncthreads();
+  }
+
+  s_red[tid] = local_abs;
+  __syncthreads();
+  for (int off = kSFBlock >> 1; off > 0; off >>= 1) {
+    if (tid < off) s_red[tid] += s_red[tid + off];
+    __syncthreads();
+  }
+  if (tid == 0) {
+    out_node_c_total[a] = c_total;
+    out_node_abs_scale[a] = s_red[0];
+  }
+}
+
+// Parallel 256-thread O(N/256) histogram + split scorer for exact Harrell's C-index splitting.
+__global__ void ScoreCIndexKernel(
+    const uint8_t* __restrict__ binned_cols,
+    int32_t nrow,
+    const uint8_t* __restrict__ event,
+    const double* __restrict__ weight,
+    const int32_t* __restrict__ feat_bin_counts,
+    const SurvivalRowMult* __restrict__ struct_rows,
+    const double* __restrict__ row_c,
+    const int64_t* __restrict__ node_starts,
+    const int64_t* __restrict__ node_ends,
+    const double* __restrict__ node_w_totals,
+    const double* __restrict__ node_ev_totals,
+    const double* __restrict__ node_c_total,
+    const double* __restrict__ node_abs_scale,
+    const int32_t* __restrict__ sampled_feats,
+    const double* __restrict__ feat_weight,
+    int32_t mtry,
+    int64_t pair_offset,
+    int64_t total_pairs,
+    double min_samples_leaf,
+    double min_events_leaf,
+    DeviceSplitCand* __restrict__ out_cands) {
+  const int64_t pair_idx = pair_offset + static_cast<int64_t>(blockIdx.x);
+  if (pair_idx >= total_pairs) return;
+  const int32_t a = static_cast<int32_t>(pair_idx / static_cast<int64_t>(mtry));
+  const int32_t feat = sampled_feats[pair_idx];
+  const int32_t tid = static_cast<int32_t>(threadIdx.x);
+  const double fw = feat_weight[feat];
+
+  const int64_t start = node_starts[a];
+  const int64_t end = node_ends[a];
+  const int64_t n_rows = end - start;
+  const int32_t nbins = feat_bin_counts[feat];
+  const double node_w_total = node_w_totals[a];
+  const double node_ev_total = node_ev_totals[a];
+  const double c_total = node_c_total[a];
+  const double c_abs_scale = node_abs_scale[a];
+
+  if (nbins < 2 || n_rows < 2 || !(c_total > SurvivalMath::kEps) || !(fw > 0.0) ||
+      !SurvivalMath::MeetsMinBound(node_w_total, 2.0 * min_samples_leaf) ||
+      !SurvivalMath::MeetsMinBound(node_ev_total, 2.0 * min_events_leaf)) {
+    if (tid == 0) out_cands[pair_idx] = {-1.0, -1, -1, 1u};
+    return;
+  }
+
+  __shared__ double s_w[256];
+  __shared__ double s_ev[256];
+  __shared__ double s_wc[256];
+  __shared__ int32_t s_cnt[256];
+  __shared__ double s_best_sc[kSFBlock];
+  __shared__ int32_t s_best_bin[kSFBlock];
+  __shared__ uint8_t s_best_dl[kSFBlock];
+
+  s_w[tid] = 0.0;
+  s_ev[tid] = 0.0;
+  s_wc[tid] = 0.0;
+  s_cnt[tid] = 0;
+  __syncthreads();
+
+  const uint8_t* col = binned_cols + static_cast<size_t>(feat) * static_cast<size_t>(nrow);
+  for (int64_t i = tid; i < n_rows; i += kSFBlock) {
+    const int64_t p = start + i;
+    const SurvivalRowMult rm = struct_rows[p];
+    const uint8_t bin_r = col[rm.desc_row];
+    const double w = weight[rm.desc_row] * static_cast<double>(rm.mult);
+    const double ev = (event[rm.desc_row] != 0u) ? w : 0.0;
+    atomicAdd(&s_w[bin_r], w);
+    if (ev != 0.0) atomicAdd(&s_ev[bin_r], ev);
+    atomicAdd(&s_wc[bin_r], w * row_c[p]);
+    atomicAdd(&s_cnt[bin_r], 1);
+  }
+  __syncthreads();
+
+  const bool has_nan = (s_cnt[kSurvivalMissingBin] > 0);
+  const double nan_w = s_w[kSurvivalMissingBin];
+  const double nan_ev = s_ev[kSurvivalMissingBin];
+  const double nan_wc = s_wc[kSurvivalMissingBin];
+  const int32_t n_splits = nbins - 1;
+  const bool eval_bin = (tid < n_splits) && (tid == 0 || s_cnt[tid] > 0);
+  __syncthreads();
+
+  if (tid < 3) {
+    double* arr = (tid == 0) ? s_w : ((tid == 1) ? s_ev : s_wc);
+    double acc = 0.0;
+    for (int32_t b = 0; b < n_splits; ++b) {
+      acc += arr[b];
+      arr[b] = acc;
+    }
+  }
+  __syncthreads();
+
+  const double pref_w = eval_bin ? s_w[tid] : 0.0;
+  const double pref_ev = eval_bin ? s_ev[tid] : 0.0;
+  const double pref_wc = eval_bin ? s_wc[tid] : 0.0;
+
+  double best_sc = -1.0;
+  int32_t best_bin = -1;
+  uint8_t best_dl = 1u;
+
+  if (eval_bin) {
+    {
+      const double raw_sc = SurvivalMath::FinalizeCIndexScore(
+          pref_wc, c_abs_scale, c_total, pref_w, node_w_total - pref_w,
+          pref_ev, node_ev_total - pref_ev, min_samples_leaf, min_events_leaf);
+      const double sc = (raw_sc > 0.0) ? (raw_sc * fw) : -1.0;
+      const uint8_t dl = has_nan ? 0u : 1u;
+      if (SurvivalMath::IsBetterSplit(sc, feat, tid, dl,
+                                      best_sc, (best_bin >= 0) ? feat : -1, best_bin, best_dl)) {
+        best_sc = sc;
+        best_bin = tid;
+        best_dl = dl;
+      }
+    }
+    if (has_nan) {
+      const double w_l = pref_w + nan_w;
+      const double e_l = pref_ev + nan_ev;
+      const double wc_l = pref_wc + nan_wc;
+      const double raw_sc = SurvivalMath::FinalizeCIndexScore(
+          wc_l, c_abs_scale, c_total, w_l, node_w_total - w_l,
+          e_l, node_ev_total - e_l, min_samples_leaf, min_events_leaf);
+      const double sc = (raw_sc > 0.0) ? (raw_sc * fw) : -1.0;
+      if (SurvivalMath::IsBetterSplit(sc, feat, tid, 1u,
+                                      best_sc, (best_bin >= 0) ? feat : -1, best_bin, best_dl)) {
+        best_sc = sc;
+        best_bin = tid;
+        best_dl = 1u;
+      }
+    }
+  }
+
+  s_best_sc[tid] = best_sc;
+  s_best_bin[tid] = best_bin;
+  s_best_dl[tid] = best_dl;
+  __syncthreads();
+
+  for (int off = kSFBlock >> 1; off > 0; off >>= 1) {
+    if (tid < off) {
+      const double osc = s_best_sc[tid + off];
+      const int32_t obin = s_best_bin[tid + off];
+      const uint8_t odl = s_best_dl[tid + off];
+      const int32_t ofeat = (obin >= 0) ? feat : -1;
+      const int32_t cfeat = (s_best_bin[tid] >= 0) ? feat : -1;
+      if (ofeat >= 0 &&
+          SurvivalMath::IsBetterSplit(osc, ofeat, obin, odl,
+                                      s_best_sc[tid], cfeat, s_best_bin[tid], s_best_dl[tid])) {
+        s_best_sc[tid] = osc;
+        s_best_bin[tid] = obin;
+        s_best_dl[tid] = odl;
+      }
+    }
+    __syncthreads();
+  }
+  if (tid == 0) {
+    if (s_best_bin[0] >= 0) {
+      out_cands[pair_idx] = {s_best_sc[0], feat, s_best_bin[0], s_best_dl[0]};
+    } else {
+      out_cands[pair_idx] = {-1.0, -1, -1, 1u};
+    }
+  }
+}
+
+// Parallel 256-thread maximally selected rank statistics (Wright et al., 2017) split scorer.
+__global__ void ScoreMaxstatKernel(
+    const uint8_t* __restrict__ binned_cols,
+    int32_t nrow,
+    const uint8_t* __restrict__ event,
+    const double* __restrict__ weight,
+    const int32_t* __restrict__ feat_bin_counts,
+    const SurvivalRowMult* __restrict__ struct_rows,
+    const double* __restrict__ row_m,
+    const int64_t* __restrict__ node_starts,
+    const int64_t* __restrict__ node_ends,
+    const double* __restrict__ node_w_totals,
+    const double* __restrict__ node_ev_totals,
+    const double* __restrict__ node_var_m,
+    const double* __restrict__ node_abs_scale,
+    const int32_t* __restrict__ sampled_feats,
+    const double* __restrict__ feat_weight,
+    int32_t mtry,
+    int64_t pair_offset,
+    int64_t total_pairs,
+    double min_samples_leaf,
+    double min_events_leaf,
+    double minprop,
+    double min_neg_log_p,
+    DeviceSplitCand* __restrict__ out_cands) {
+  const int64_t pair_idx = pair_offset + static_cast<int64_t>(blockIdx.x);
+  if (pair_idx >= total_pairs) return;
+  const int32_t a = static_cast<int32_t>(pair_idx / static_cast<int64_t>(mtry));
+  const int32_t feat = sampled_feats[pair_idx];
+  const int32_t tid = static_cast<int32_t>(threadIdx.x);
+  const double fw = feat_weight[feat];
+
+  const int64_t start = node_starts[a];
+  const int64_t end = node_ends[a];
+  const int64_t n_rows = end - start;
+  const int32_t nbins = feat_bin_counts[feat];
+  const double node_w_total = node_w_totals[a];
+  const double node_ev_total = node_ev_totals[a];
+  const double parent_var_m = node_var_m[a];
+  const double m_abs_scale = node_abs_scale[a];
+
+  if (nbins < 2 || n_rows < 2 || !(parent_var_m > SurvivalMath::kEps) ||
+      !(node_w_total > SurvivalMath::kEps) || !(fw > 0.0) ||
+      !SurvivalMath::MeetsMinBound(node_w_total, 2.0 * min_samples_leaf) ||
+      !SurvivalMath::MeetsMinBound(node_ev_total, 2.0 * min_events_leaf)) {
+    if (tid == 0) out_cands[pair_idx] = {-1.0, -1, -1, 1u};
+    return;
+  }
+
+  __shared__ double s_w[256];
+  __shared__ double s_ev[256];
+  __shared__ double s_wm[256];
+  __shared__ int32_t s_cnt[256];
+  __shared__ double s_best_z[kSFBlock];
+  __shared__ int32_t s_best_bin[kSFBlock];
+  __shared__ uint8_t s_best_dl[kSFBlock];
+  __shared__ int32_t s_cuts[kSFBlock];
+  __shared__ double s_eps1[kSFBlock];
+  __shared__ double s_eps2[kSFBlock];
+
+  s_w[tid] = 0.0;
+  s_ev[tid] = 0.0;
+  s_wm[tid] = 0.0;
+  s_cnt[tid] = 0;
+  __syncthreads();
+
+  const uint8_t* col = binned_cols + static_cast<size_t>(feat) * static_cast<size_t>(nrow);
+  for (int64_t i = tid; i < n_rows; i += kSFBlock) {
+    const int64_t p = start + i;
+    const SurvivalRowMult rm = struct_rows[p];
+    const uint8_t bin_r = col[rm.desc_row];
+    const double w = weight[rm.desc_row] * static_cast<double>(rm.mult);
+    const double ev = (event[rm.desc_row] != 0u) ? w : 0.0;
+    atomicAdd(&s_w[bin_r], w);
+    if (ev != 0.0) atomicAdd(&s_ev[bin_r], ev);
+    atomicAdd(&s_wm[bin_r], w * row_m[p]);
+    atomicAdd(&s_cnt[bin_r], 1);
+  }
+  __syncthreads();
+
+  const bool has_nan = (s_cnt[kSurvivalMissingBin] > 0);
+  const double nan_w = s_w[kSurvivalMissingBin];
+  const double nan_ev = s_ev[kSurvivalMissingBin];
+  const double nan_wm = s_wm[kSurvivalMissingBin];
+  const int32_t n_splits = nbins - 1;
+  const bool eval_bin = (tid < n_splits) && (tid == 0 || s_cnt[tid] > 0);
+  __syncthreads();
+
+  if (tid < 3) {
+    double* arr = (tid == 0) ? s_w : ((tid == 1) ? s_ev : s_wm);
+    double acc = 0.0;
+    for (int32_t b = 0; b < n_splits; ++b) {
+      acc += arr[b];
+      arr[b] = acc;
+    }
+  }
+  __syncthreads();
+
+  const double pref_w = eval_bin ? s_w[tid] : 0.0;
+  const double pref_ev = eval_bin ? s_ev[tid] : 0.0;
+  const double pref_wm = eval_bin ? s_wm[tid] : 0.0;
+  const double prop_lo = minprop * (1.0 - SurvivalMath::kMinLeafRelSlack);
+  const double prop_hi = (1.0 - minprop) * (1.0 + SurvivalMath::kMinLeafRelSlack);
+
+  double best_z = -1.0;
+  int32_t best_bin = -1;
+  uint8_t best_dl = 1u;
+  int32_t local_cuts = 0;
+  double local_eps1 = 1.0;
+  double local_eps2 = 0.0;
+
+  if (eval_bin) {
+    {
+      const double prop = pref_w / node_w_total;
+      if (prop >= prop_lo && prop <= prop_hi) {
+        const double z = SurvivalMath::FinalizeLogRankScoreStat(
+            pref_wm, m_abs_scale, pref_w, node_w_total - pref_w, node_w_total, parent_var_m,
+            pref_ev, node_ev_total - pref_ev, min_samples_leaf, min_events_leaf);
+        if (z > 0.0) {
+          ++local_cuts;
+          if (prop < local_eps1) local_eps1 = prop;
+          if (prop > local_eps2) local_eps2 = prop;
+          const uint8_t dl = has_nan ? 0u : 1u;
+          if (SurvivalMath::IsBetterSplit(z, feat, tid, dl,
+                                          best_z, (best_bin >= 0) ? feat : -1, best_bin, best_dl)) {
+            best_z = z;
+            best_bin = tid;
+            best_dl = dl;
+          }
+        }
+      }
+    }
+    if (has_nan) {
+      const double w_l = pref_w + nan_w;
+      const double prop = w_l / node_w_total;
+      if (prop >= prop_lo && prop <= prop_hi) {
+        const double e_l = pref_ev + nan_ev;
+        const double wm_l = pref_wm + nan_wm;
+        const double z = SurvivalMath::FinalizeLogRankScoreStat(
+            wm_l, m_abs_scale, w_l, node_w_total - w_l, node_w_total, parent_var_m,
+            e_l, node_ev_total - e_l, min_samples_leaf, min_events_leaf);
+        if (z > 0.0) {
+          ++local_cuts;
+          if (prop < local_eps1) local_eps1 = prop;
+          if (prop > local_eps2) local_eps2 = prop;
+          if (SurvivalMath::IsBetterSplit(z, feat, tid, 1u,
+                                          best_z, (best_bin >= 0) ? feat : -1, best_bin, best_dl)) {
+            best_z = z;
+            best_bin = tid;
+            best_dl = 1u;
+          }
+        }
+      }
+    }
+  }
+
+  s_best_z[tid] = best_z;
+  s_best_bin[tid] = best_bin;
+  s_best_dl[tid] = best_dl;
+  s_cuts[tid] = local_cuts;
+  s_eps1[tid] = local_eps1;
+  s_eps2[tid] = local_eps2;
+  __syncthreads();
+
+  for (int off = kSFBlock >> 1; off > 0; off >>= 1) {
+    if (tid < off) {
+      const double oz = s_best_z[tid + off];
+      const int32_t obin = s_best_bin[tid + off];
+      const uint8_t odl = s_best_dl[tid + off];
+      const int32_t ofeat = (obin >= 0) ? feat : -1;
+      const int32_t cfeat = (s_best_bin[tid] >= 0) ? feat : -1;
+      if (ofeat >= 0 &&
+          SurvivalMath::IsBetterSplit(oz, ofeat, obin, odl,
+                                      s_best_z[tid], cfeat, s_best_bin[tid], s_best_dl[tid])) {
+        s_best_z[tid] = oz;
+        s_best_bin[tid] = obin;
+        s_best_dl[tid] = odl;
+      }
+      s_cuts[tid] += s_cuts[tid + off];
+      if (s_eps1[tid + off] < s_eps1[tid]) s_eps1[tid] = s_eps1[tid + off];
+      if (s_eps2[tid + off] > s_eps2[tid]) s_eps2[tid] = s_eps2[tid + off];
+    }
+    __syncthreads();
+  }
+  if (tid == 0) {
+    if (s_best_bin[0] >= 0 && s_cuts[0] > 0) {
+      const double nlp = SurvivalMath::ComputeMaxstatNegLogPValue(
+          s_best_z[0], s_eps1[0], s_eps2[0], s_cuts[0]);
+      if (nlp > SurvivalMath::kNullNumeratorRelTol &&
+          nlp >= min_neg_log_p * (1.0 - SurvivalMath::kMinLeafRelSlack)) {
+        out_cands[pair_idx] = {nlp * fw, feat, s_best_bin[0], s_best_dl[0]};
+      } else {
+        out_cands[pair_idx] = {-1.0, -1, -1, 1u};
+      }
     } else {
       out_cands[pair_idx] = {-1.0, -1, -1, 1u};
     }
@@ -1304,42 +1872,6 @@ void EnsureDeviceSurvivalForestUploaded(const SurvivalForestModel& model) {
   model.device_forest = std::move(df);
 }
 
-int32_t ResolveMtryCUDA(int32_t ncol, double colsample_fraction) {
-  if (colsample_fraction <= 0.0) {
-    const int32_t sq = static_cast<int32_t>(std::ceil(std::sqrt(static_cast<double>(ncol))));
-    return std::max<int32_t>(1, std::min<int32_t>(ncol, sq));
-  }
-  const int32_t m = static_cast<int32_t>(
-      std::ceil(colsample_fraction * static_cast<double>(ncol)));
-  return std::max<int32_t>(1, std::min<int32_t>(ncol, m));
-}
-
-void SampleNodeFeaturesHost(uint32_t key_lo, uint32_t key_hi,
-                            int32_t tree_id, int32_t node_id,
-                            int32_t ncol, int32_t mtry,
-                            int32_t* out_ptr,
-                            std::vector<std::pair<uint32_t, int32_t>>* scratch) {
-  if (mtry >= ncol) {
-    for (int32_t f = 0; f < ncol; ++f) out_ptr[f] = f;
-    return;
-  }
-  scratch->resize(static_cast<size_t>(ncol));
-  for (int32_t f = 0; f < ncol; ++f) {
-    const uint32_t h = SurvivalMath::SFPhiloxU32(
-        key_lo, key_hi,
-        static_cast<uint32_t>(tree_id),
-        static_cast<uint32_t>(node_id),
-        static_cast<uint32_t>(f),
-        SurvivalMath::kDomainColSample);
-    (*scratch)[static_cast<size_t>(f)] = {h, f};
-  }
-  std::nth_element(scratch->begin(), scratch->begin() + mtry, scratch->end());
-  for (int32_t i = 0; i < mtry; ++i) {
-    out_ptr[i] = (*scratch)[static_cast<size_t>(i)].second;
-  }
-  std::sort(out_ptr, out_ptr + mtry);
-}
-
 }  // namespace
 
 void FitSurvivalForestCUDA(const SurvivalBinnedData& binned,
@@ -1351,12 +1883,16 @@ void FitSurvivalForestCUDA(const SurvivalBinnedData& binned,
   const int32_t nrow = binned.nrow;
   const int32_t ncol = binned.ncol;
   const int32_t T = cfg.num_trees;
-  const int32_t mtry = ResolveMtryCUDA(ncol, cfg.colsample_fraction);
+  SurvivalBlockPlan block_plan;
+  BuildSurvivalBlockPlan(cfg, ncol, &block_plan);
+  const int32_t mtry = block_plan.total_mtry;
 
   const uint32_t key_lo = static_cast<uint32_t>(cfg.seed & 0xFFFFFFFFULL);
   const uint32_t key_hi = static_cast<uint32_t>(cfg.seed >> 32);
   const double min_samples_leaf = static_cast<double>(cfg.min_samples_leaf);
   const double min_events_leaf = static_cast<double>(cfg.min_events_leaf);
+  const double maxstat_min_nlp =
+      (cfg.maxstat_alpha < 1.0) ? -std::log(cfg.maxstat_alpha) : 0.0;
 
   out_tree_attempts->assign(static_cast<size_t>(T), 0);
 
@@ -1366,30 +1902,35 @@ void FitSurvivalForestCUDA(const SurvivalBinnedData& binned,
   CUDAVector<int32_t> d_time_group;
   CUDAVector<uint8_t> d_event;
   CUDAVector<double> d_weight;
+  CUDAVector<double> d_feat_weight;
 
   d_binned_cols.InitFromHostVector(binned.binned_cols);
   d_feat_bin_counts.InitFromHostVector(binned.feat_bin_counts);
   d_time_group.InitFromHostVector(binned.time_group);
   d_event.InitFromHostVector(binned.event);
   d_weight.InitFromHostVector(binned.weight);
+  d_feat_weight.InitFromHostVector(block_plan.feat_weight);
 
   // Scale batch size with available free VRAM (target min(1 GiB, free_vram / 4), capped at
   // free_vram / 2 for multi-tree batches, minimum 1 tree) and grow per-level buffers monotonically
   // on demand so unused levels never over-allocate while eliminating per-level malloc churn.
-  const bool is_lrs = (cfg.criterion == kSurvivalCriterionLogRankScore);
+  const bool is_lrs = (cfg.criterion == kSurvivalCriterionLogRankScore ||
+                       cfg.criterion == kSurvivalCriterionMaxstat);
+  const bool is_cindex = (cfg.criterion == kSurvivalCriterionCIndex);
+  const bool is_linear_node = is_lrs || is_cindex;
   const int64_t depth_cap_i64 =
       (cfg.max_depth >= 30) ? static_cast<int64_t>(cfg.max_leaves)
                             : (1LL << std::max<int32_t>(0, cfg.max_depth - 1));
   const int32_t max_active_per_tree = static_cast<int32_t>(std::max<int64_t>(
       1LL, std::min<int64_t>(static_cast<int64_t>(cfg.max_leaves),
                              std::min<int64_t>(static_cast<int64_t>(nrow), depth_cap_i64))));
-  const size_t row_aux_doubles = is_lrs ? 1u : 4u;
+  const size_t row_aux_doubles = is_lrs ? 1u : (is_cindex ? 2u : 4u);
   const size_t row_bytes_per_tree =
       static_cast<size_t>(nrow) * (2u * sizeof(SurvivalRowMult) + row_aux_doubles * sizeof(double));
   const size_t cand_bytes_per_tree =
       static_cast<size_t>(max_active_per_tree) * static_cast<size_t>(mtry) *
       (sizeof(DeviceSplitCand) + sizeof(int32_t));
-  const size_t node_double_arrays = is_lrs ? 4u : 2u;
+  const size_t node_double_arrays = is_linear_node ? 4u : 2u;
   const size_t node_bytes_per_tree =
       static_cast<size_t>(max_active_per_tree) *
       (2u * sizeof(int64_t) + node_double_arrays * sizeof(double) + sizeof(DeviceSplitCand) +
@@ -1410,12 +1951,16 @@ void FitSurvivalForestCUDA(const SurvivalBinnedData& binned,
   CUDAVector<SurvivalRowMult> d_struct_rows(max_batch_rows);
   CUDAVector<SurvivalRowMult> d_tmp_rows(max_batch_rows);
   CUDAVector<double> d_row_m;
+  CUDAVector<double> d_row_aux;
   CUDAVector<double> d_row_u_coef;
   CUDAVector<double> d_row_s_coef;
   CUDAVector<double> d_row_wdf;
   CUDAVector<double> d_row_inv_Y;
   if (is_lrs) {
     d_row_m.Resize(max_batch_rows);
+  } else if (is_cindex) {
+    d_row_m.Resize(max_batch_rows);
+    d_row_aux.Resize(max_batch_rows);
   } else {
     d_row_u_coef.Resize(max_batch_rows);
     d_row_s_coef.Resize(max_batch_rows);
@@ -1583,8 +2128,8 @@ void FitSurvivalForestCUDA(const SurvivalBinnedData& binned,
             h_ends[static_cast<size_t>(a)] = an.end;
             h_w[static_cast<size_t>(a)] = an.w_total;
             h_ev[static_cast<size_t>(a)] = an.ev_total;
-            SampleNodeFeaturesHost(
-                key_lo, key_hi, tree_base + an.batch_idx, an.local_node_id, ncol, mtry,
+            SampleNodeFeaturesDeterministic(
+                key_lo, key_hi, tree_base + an.batch_idx, an.local_node_id, block_plan,
                 h_sampled_feats.data() + static_cast<size_t>(a) * static_cast<size_t>(mtry),
                 &local_scratch);
             OMP_LOOP_EX_END();
@@ -1598,8 +2143,8 @@ void FitSurvivalForestCUDA(const SurvivalBinnedData& binned,
           h_ends[static_cast<size_t>(a)] = an.end;
           h_w[static_cast<size_t>(a)] = an.w_total;
           h_ev[static_cast<size_t>(a)] = an.ev_total;
-          SampleNodeFeaturesHost(
-              key_lo, key_hi, tree_base + an.batch_idx, an.local_node_id, ncol, mtry,
+          SampleNodeFeaturesDeterministic(
+              key_lo, key_hi, tree_base + an.batch_idx, an.local_node_id, block_plan,
               h_sampled_feats.data() + static_cast<size_t>(a) * static_cast<size_t>(mtry),
               &feat_scratch);
         }
@@ -1612,7 +2157,7 @@ void FitSurvivalForestCUDA(const SurvivalBinnedData& binned,
       ensure_capacity(&d_ends, n_act_sz);
       ensure_capacity(&d_node_w, n_act_sz);
       ensure_capacity(&d_node_ev, n_act_sz);
-      if (is_lrs) {
+      if (is_linear_node) {
         ensure_capacity(&d_node_var_m, n_act_sz);
         ensure_capacity(&d_node_abs_scale, n_act_sz);
       }
@@ -1635,12 +2180,39 @@ void FitSurvivalForestCUDA(const SurvivalBinnedData& binned,
             d_node_var_m.RawData(), d_node_abs_scale.RawData());
         for (int64_t off = 0; off < total_pairs; off += kMaxPairBlocksPerLaunch) {
           const int64_t chunk = std::min<int64_t>(kMaxPairBlocksPerLaunch, total_pairs - off);
-          ScoreLogRankScoreKernel<<<static_cast<unsigned>(chunk), kSFBlock>>>(
+          if (cfg.criterion == kSurvivalCriterionLogRankScore) {
+            ScoreLogRankScoreKernel<<<static_cast<unsigned>(chunk), kSFBlock>>>(
+                d_binned_cols.RawData(), nrow, d_event.RawData(), d_weight.RawData(),
+                d_feat_bin_counts.RawData(), d_struct_rows.RawData(), d_row_m.RawData(),
+                d_starts.RawData(), d_ends.RawData(), d_node_w.RawData(), d_node_ev.RawData(),
+                d_node_var_m.RawData(), d_node_abs_scale.RawData(),
+                d_sampled_feats.RawData(), d_feat_weight.RawData(), mtry, off, total_pairs,
+                min_samples_leaf, min_events_leaf, d_cands.RawData());
+          } else {
+            ScoreMaxstatKernel<<<static_cast<unsigned>(chunk), kSFBlock>>>(
+                d_binned_cols.RawData(), nrow, d_event.RawData(), d_weight.RawData(),
+                d_feat_bin_counts.RawData(), d_struct_rows.RawData(), d_row_m.RawData(),
+                d_starts.RawData(), d_ends.RawData(), d_node_w.RawData(), d_node_ev.RawData(),
+                d_node_var_m.RawData(), d_node_abs_scale.RawData(),
+                d_sampled_feats.RawData(), d_feat_weight.RawData(), mtry, off, total_pairs,
+                min_samples_leaf, min_events_leaf, cfg.maxstat_minprop, maxstat_min_nlp,
+                d_cands.RawData());
+          }
+        }
+      } else if (is_cindex) {
+        ComputeNodeCIndexScoresKernel<<<static_cast<unsigned>(num_act), kSFBlock>>>(
+            d_time_group.RawData(), d_event.RawData(), d_weight.RawData(),
+            d_struct_rows.RawData(), d_starts.RawData(), d_ends.RawData(),
+            d_row_m.RawData(), d_row_aux.RawData(),
+            d_node_var_m.RawData(), d_node_abs_scale.RawData());
+        for (int64_t off = 0; off < total_pairs; off += kMaxPairBlocksPerLaunch) {
+          const int64_t chunk = std::min<int64_t>(kMaxPairBlocksPerLaunch, total_pairs - off);
+          ScoreCIndexKernel<<<static_cast<unsigned>(chunk), kSFBlock>>>(
               d_binned_cols.RawData(), nrow, d_event.RawData(), d_weight.RawData(),
               d_feat_bin_counts.RawData(), d_struct_rows.RawData(), d_row_m.RawData(),
               d_starts.RawData(), d_ends.RawData(), d_node_w.RawData(), d_node_ev.RawData(),
               d_node_var_m.RawData(), d_node_abs_scale.RawData(),
-              d_sampled_feats.RawData(), mtry, off, total_pairs,
+              d_sampled_feats.RawData(), d_feat_weight.RawData(), mtry, off, total_pairs,
               min_samples_leaf, min_events_leaf, d_cands.RawData());
         }
       } else {
@@ -1659,7 +2231,7 @@ void FitSurvivalForestCUDA(const SurvivalBinnedData& binned,
                 d_row_u_coef.RawData(), d_row_s_coef.RawData(),
                 d_row_wdf.RawData(), d_row_inv_Y.RawData(),
                 d_starts.RawData(), d_ends.RawData(), d_node_w.RawData(), d_node_ev.RawData(),
-                d_sampled_feats.RawData(), mtry, off, total_pairs,
+                d_sampled_feats.RawData(), d_feat_weight.RawData(), mtry, off, total_pairs,
                 min_samples_leaf, min_events_leaf, d_cands.RawData());
           } else {
             ScoreExactLogRankKernel<false><<<static_cast<unsigned>(chunk), kSFBlock>>>(
@@ -1668,7 +2240,7 @@ void FitSurvivalForestCUDA(const SurvivalBinnedData& binned,
                 d_row_u_coef.RawData(), d_row_s_coef.RawData(),
                 d_row_wdf.RawData(), d_row_inv_Y.RawData(),
                 d_starts.RawData(), d_ends.RawData(), d_node_w.RawData(), d_node_ev.RawData(),
-                d_sampled_feats.RawData(), mtry, off, total_pairs,
+                d_sampled_feats.RawData(), d_feat_weight.RawData(), mtry, off, total_pairs,
                 min_samples_leaf, min_events_leaf, d_cands.RawData());
           }
         }

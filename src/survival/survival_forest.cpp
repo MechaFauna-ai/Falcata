@@ -90,8 +90,20 @@ void ValidateSurvivalForestConfig(const SurvivalForestConfig& cfg, int64_t nrow,
   }
   if (cfg.criterion != kSurvivalCriterionLogRank &&
       cfg.criterion != kSurvivalCriterionLogRankScore &&
-      cfg.criterion != kSurvivalCriterionBreslow) {
+      cfg.criterion != kSurvivalCriterionBreslow &&
+      cfg.criterion != kSurvivalCriterionCIndex &&
+      cfg.criterion != kSurvivalCriterionMaxstat) {
     Log::Fatal("FitSurvivalForest: unknown criterion %d.", cfg.criterion);
+  }
+  if (!std::isfinite(cfg.maxstat_minprop) ||
+      cfg.maxstat_minprop <= 0.0 || cfg.maxstat_minprop >= 0.5) {
+    Log::Fatal("FitSurvivalForest: maxstat_minprop must be in (0, 0.5) (got %g).",
+               cfg.maxstat_minprop);
+  }
+  if (!std::isfinite(cfg.maxstat_alpha) ||
+      cfg.maxstat_alpha <= 0.0 || cfg.maxstat_alpha > 1.0) {
+    Log::Fatal("FitSurvivalForest: maxstat_alpha must be in (0, 1] (got %g).",
+               cfg.maxstat_alpha);
   }
   if (cfg.bootstrap != 0 && cfg.bootstrap != 1) {
     Log::Fatal("FitSurvivalForest: bootstrap must be 0 or 1 (got %d).", cfg.bootstrap);
@@ -392,44 +404,19 @@ struct SplitChoice {
   uint8_t def_left = 1u;
 };
 
-void SampleNodeFeatures(uint32_t key_lo, uint32_t key_hi,
-                        int32_t tree_id, int32_t node_id,
-                        int32_t ncol, int32_t mtry,
-                        std::vector<int32_t>* out_feats) {
-  out_feats->resize(static_cast<size_t>(mtry));
-  if (mtry >= ncol) {
-    std::iota(out_feats->begin(), out_feats->end(), 0);
-    return;
-  }
-  std::vector<std::pair<uint32_t, int32_t>> keyed(static_cast<size_t>(ncol));
-  for (int32_t f = 0; f < ncol; ++f) {
-    const uint32_t h = SurvivalMath::SFPhiloxU32(
-        key_lo, key_hi,
-        static_cast<uint32_t>(tree_id),
-        static_cast<uint32_t>(node_id),
-        static_cast<uint32_t>(f),
-        SurvivalMath::kDomainColSample);
-    keyed[static_cast<size_t>(f)] = {h, f};
-  }
-  std::nth_element(keyed.begin(), keyed.begin() + mtry, keyed.end());
-  for (int32_t i = 0; i < mtry; ++i) {
-    (*out_feats)[static_cast<size_t>(i)] = keyed[static_cast<size_t>(i)].second;
-  }
-  std::sort(out_feats->begin(), out_feats->end());
-}
-
 void ScoreFeatureExactLogRankCPU(const SurvivalBinnedData& binned,
                                  const SurvivalRowMult* rows,
                                  int32_t n_rows,
                                  int32_t feat,
                                  int32_t criterion,
+                                 double feat_weight,
                                  double node_w_total,
                                  double node_ev_total,
                                  double min_samples_leaf,
                                  double min_events_leaf,
                                  SplitChoice* best) {
   const int32_t nbins = binned.feat_bin_counts[static_cast<size_t>(feat)];
-  if (nbins < 2 || n_rows < 2) return;
+  if (nbins < 2 || n_rows < 2 || !(feat_weight > 0.0)) return;
   const int32_t n_splits = nbins - 1;
   const uint8_t* col = binned.binned_cols.data() +
                        static_cast<size_t>(feat) * static_cast<size_t>(binned.nrow);
@@ -541,8 +528,9 @@ void ScoreFeatureExactLogRankCPU(const SurvivalBinnedData& binned,
       const double w_r = node_w_total - w_l;
       const double e_l = pref_ev;
       const double e_r = node_ev_total - e_l;
-      const double sc = SurvivalMath::FinalizeLogRankScore(
+      const double raw_sc = SurvivalMath::FinalizeLogRankScore(
           U_dr[b], V_dr[b], S_dr[b], w_l, w_r, e_l, e_r, min_samples_leaf, min_events_leaf);
+      const double sc = (raw_sc > 0.0) ? (raw_sc * feat_weight) : -1.0;
       const uint8_t dl = has_nan ? 0u : 1u;
       if (SurvivalMath::IsBetterSplit(sc, feat, b, dl,
                                       best->score, best->feat, best->bin, best->def_left)) {
@@ -557,8 +545,9 @@ void ScoreFeatureExactLogRankCPU(const SurvivalBinnedData& binned,
       const double w_r = node_w_total - w_l;
       const double e_l = pref_ev + ev_nan_tot;
       const double e_r = node_ev_total - e_l;
-      const double sc = SurvivalMath::FinalizeLogRankScore(
+      const double raw_sc = SurvivalMath::FinalizeLogRankScore(
           U_dl[b], V_dl[b], S_dl[b], w_l, w_r, e_l, e_r, min_samples_leaf, min_events_leaf);
+      const double sc = (raw_sc > 0.0) ? (raw_sc * feat_weight) : -1.0;
       if (SurvivalMath::IsBetterSplit(sc, feat, b, 1u,
                                       best->score, best->feat, best->bin, best->def_left)) {
         best->score = sc;
@@ -658,13 +647,16 @@ void ScoreFeatureLogRankScoreCPU(const SurvivalBinnedData& binned,
                                  double parent_var_m,
                                  double m_abs_scale,
                                  int32_t feat,
+                                 double feat_weight,
                                  double node_w_total,
                                  double node_ev_total,
                                  double min_samples_leaf,
                                  double min_events_leaf,
                                  SplitChoice* best) {
   const int32_t nbins = binned.feat_bin_counts[static_cast<size_t>(feat)];
-  if (nbins < 2 || n_rows < 2 || !(parent_var_m > SurvivalMath::kEps)) return;
+  if (nbins < 2 || n_rows < 2 || !(parent_var_m > SurvivalMath::kEps) || !(feat_weight > 0.0)) {
+    return;
+  }
   const int32_t n_splits = nbins - 1;
   const uint8_t* col = binned.binned_cols.data() +
                        static_cast<size_t>(feat) * static_cast<size_t>(binned.nrow);
@@ -708,9 +700,10 @@ void ScoreFeatureLogRankScoreCPU(const SurvivalBinnedData& binned,
     pref_ev += hist_ev[b];
     pref_wm += hist_wm[b];
     {
-      const double sc = SurvivalMath::FinalizeLogRankScoreStat(
+      const double raw_sc = SurvivalMath::FinalizeLogRankScoreStat(
           pref_wm, m_abs_scale, pref_w, node_w_total - pref_w, node_w_total, parent_var_m,
           pref_ev, node_ev_total - pref_ev, min_samples_leaf, min_events_leaf);
+      const double sc = (raw_sc > 0.0) ? (raw_sc * feat_weight) : -1.0;
       const uint8_t dl = has_nan ? 0u : 1u;
       if (SurvivalMath::IsBetterSplit(sc, feat, b, dl,
                                       best->score, best->feat, best->bin, best->def_left)) {
@@ -724,15 +717,309 @@ void ScoreFeatureLogRankScoreCPU(const SurvivalBinnedData& binned,
       const double w_l = pref_w + nan_w;
       const double e_l = pref_ev + nan_ev;
       const double wm_l = pref_wm + nan_wm;
-      const double sc = SurvivalMath::FinalizeLogRankScoreStat(
+      const double raw_sc = SurvivalMath::FinalizeLogRankScoreStat(
           wm_l, m_abs_scale, w_l, node_w_total - w_l, node_w_total, parent_var_m,
           e_l, node_ev_total - e_l, min_samples_leaf, min_events_leaf);
+      const double sc = (raw_sc > 0.0) ? (raw_sc * feat_weight) : -1.0;
       if (SurvivalMath::IsBetterSplit(sc, feat, b, 1u,
                                       best->score, best->feat, best->bin, best->def_left)) {
         best->score = sc;
         best->feat = feat;
         best->bin = b;
         best->def_left = 1u;
+      }
+    }
+  }
+}
+
+// Compute exact O(N) Harrell's C-index linear row scores c_i = delta_i * A_i - B_i,
+// total comparable pair weight C_total, and sum_i w_i |c_i| for a node.
+void ComputeNodeCIndexScoresCPU(const SurvivalBinnedData& binned,
+                                const SurvivalRowMult* rows,
+                                int32_t n_rows,
+                                std::vector<double>* out_c,
+                                double* out_c_total,
+                                double* out_abs_scale) {
+  out_c->assign(static_cast<size_t>(n_rows), 0.0);
+  *out_c_total = 0.0;
+  *out_abs_scale = 0.0;
+  if (n_rows < 2) return;
+
+  struct CGroupStat {
+    int32_t start;
+    int32_t end;
+    double w_ev;
+    double a_ev;
+  };
+  std::vector<CGroupStat> groups;
+  groups.reserve(64);
+
+  double Y_running = 0.0;
+  double c_total = 0.0;
+  int32_t i = 0;
+  while (i < n_rows) {
+    const int32_t tg = binned.time_group[static_cast<size_t>(rows[i].desc_row)];
+    int32_t end = i;
+    double w_ev = 0.0;
+    while (end < n_rows &&
+           binned.time_group[static_cast<size_t>(rows[end].desc_row)] == tg) {
+      const int32_t r = rows[end].desc_row;
+      const double w = binned.weight[static_cast<size_t>(r)] * static_cast<double>(rows[end].mult);
+      Y_running += w;
+      if (binned.event[static_cast<size_t>(r)] != 0u) w_ev += w;
+      ++end;
+    }
+    const double a_ev = std::max<double>(0.0, Y_running - w_ev);
+    c_total += w_ev * a_ev;
+    groups.push_back({i, end, w_ev, a_ev});
+    i = end;
+  }
+  if (!(c_total > SurvivalMath::kEps)) return;
+
+  double e_strictly_less = 0.0;
+  double abs_scale = 0.0;
+  for (int32_t g = static_cast<int32_t>(groups.size()) - 1; g >= 0; --g) {
+    const auto& gs = groups[static_cast<size_t>(g)];
+    const double e_le = e_strictly_less + gs.w_ev;
+    for (int32_t pos = gs.start; pos < gs.end; ++pos) {
+      const int32_t r = rows[pos].desc_row;
+      const bool is_ev = (binned.event[static_cast<size_t>(r)] != 0u);
+      const double ci = is_ev ? (gs.a_ev - e_strictly_less) : (-e_le);
+      (*out_c)[static_cast<size_t>(pos)] = ci;
+      const double w = binned.weight[static_cast<size_t>(r)] *
+                       static_cast<double>(rows[pos].mult);
+      abs_scale += w * std::fabs(ci);
+    }
+    e_strictly_less = e_le;
+  }
+  *out_c_total = c_total;
+  *out_abs_scale = abs_scale;
+}
+
+void ScoreFeatureCIndexCPU(const SurvivalBinnedData& binned,
+                           const SurvivalRowMult* rows,
+                           int32_t n_rows,
+                           const std::vector<double>& row_c,
+                           double c_total,
+                           double c_abs_scale,
+                           int32_t feat,
+                           double feat_weight,
+                           double node_w_total,
+                           double node_ev_total,
+                           double min_samples_leaf,
+                           double min_events_leaf,
+                           SplitChoice* best) {
+  const int32_t nbins = binned.feat_bin_counts[static_cast<size_t>(feat)];
+  if (nbins < 2 || n_rows < 2 || !(c_total > SurvivalMath::kEps) || !(feat_weight > 0.0)) return;
+  const int32_t n_splits = nbins - 1;
+  const uint8_t* col = binned.binned_cols.data() +
+                       static_cast<size_t>(feat) * static_cast<size_t>(binned.nrow);
+
+  double hist_w[256];
+  double hist_ev[256];
+  double hist_wc[256];
+  for (int32_t b = 0; b < nbins; ++b) {
+    hist_w[b] = 0.0;
+    hist_ev[b] = 0.0;
+    hist_wc[b] = 0.0;
+  }
+  double nan_w = 0.0;
+  double nan_ev = 0.0;
+  double nan_wc = 0.0;
+  bool has_nan = false;
+
+  for (int32_t i = 0; i < n_rows; ++i) {
+    const int32_t r = rows[i].desc_row;
+    const double w = binned.weight[static_cast<size_t>(r)] * static_cast<double>(rows[i].mult);
+    const double ev = (binned.event[static_cast<size_t>(r)] != 0u) ? w : 0.0;
+    const double wc = w * row_c[static_cast<size_t>(i)];
+    const uint8_t bin = col[r];
+    if (bin == kSurvivalMissingBin) {
+      has_nan = true;
+      nan_w += w;
+      nan_ev += ev;
+      nan_wc += wc;
+    } else {
+      hist_w[bin] += w;
+      hist_ev[bin] += ev;
+      hist_wc[bin] += wc;
+    }
+  }
+
+  double pref_w = 0.0;
+  double pref_ev = 0.0;
+  double pref_wc = 0.0;
+  for (int32_t b = 0; b < n_splits; ++b) {
+    pref_w += hist_w[b];
+    pref_ev += hist_ev[b];
+    pref_wc += hist_wc[b];
+    {
+      const double raw_sc = SurvivalMath::FinalizeCIndexScore(
+          pref_wc, c_abs_scale, c_total, pref_w, node_w_total - pref_w,
+          pref_ev, node_ev_total - pref_ev, min_samples_leaf, min_events_leaf);
+      const double sc = (raw_sc > 0.0) ? (raw_sc * feat_weight) : -1.0;
+      const uint8_t dl = has_nan ? 0u : 1u;
+      if (SurvivalMath::IsBetterSplit(sc, feat, b, dl,
+                                      best->score, best->feat, best->bin, best->def_left)) {
+        best->score = sc;
+        best->feat = feat;
+        best->bin = b;
+        best->def_left = dl;
+      }
+    }
+    if (has_nan) {
+      const double w_l = pref_w + nan_w;
+      const double e_l = pref_ev + nan_ev;
+      const double wc_l = pref_wc + nan_wc;
+      const double raw_sc = SurvivalMath::FinalizeCIndexScore(
+          wc_l, c_abs_scale, c_total, w_l, node_w_total - w_l,
+          e_l, node_ev_total - e_l, min_samples_leaf, min_events_leaf);
+      const double sc = (raw_sc > 0.0) ? (raw_sc * feat_weight) : -1.0;
+      if (SurvivalMath::IsBetterSplit(sc, feat, b, 1u,
+                                      best->score, best->feat, best->bin, best->def_left)) {
+        best->score = sc;
+        best->feat = feat;
+        best->bin = b;
+        best->def_left = 1u;
+      }
+    }
+  }
+}
+
+void ScoreFeatureMaxstatCPU(const SurvivalBinnedData& binned,
+                            const SurvivalRowMult* rows,
+                            int32_t n_rows,
+                            const std::vector<double>& row_m,
+                            double parent_var_m,
+                            double m_abs_scale,
+                            int32_t feat,
+                            double feat_weight,
+                            double node_w_total,
+                            double node_ev_total,
+                            double min_samples_leaf,
+                            double min_events_leaf,
+                            double minprop,
+                            double min_neg_log_p,
+                            SplitChoice* best) {
+  const int32_t nbins = binned.feat_bin_counts[static_cast<size_t>(feat)];
+  if (nbins < 2 || n_rows < 2 || !(parent_var_m > SurvivalMath::kEps) ||
+      !(node_w_total > SurvivalMath::kEps) || !(feat_weight > 0.0)) {
+    return;
+  }
+  const int32_t n_splits = nbins - 1;
+  const uint8_t* col = binned.binned_cols.data() +
+                       static_cast<size_t>(feat) * static_cast<size_t>(binned.nrow);
+
+  double hist_w[256];
+  double hist_ev[256];
+  double hist_wm[256];
+  int32_t hist_cnt[256];
+  for (int32_t b = 0; b < nbins; ++b) {
+    hist_w[b] = 0.0;
+    hist_ev[b] = 0.0;
+    hist_wm[b] = 0.0;
+    hist_cnt[b] = 0;
+  }
+  double nan_w = 0.0;
+  double nan_ev = 0.0;
+  double nan_wm = 0.0;
+  bool has_nan = false;
+
+  for (int32_t i = 0; i < n_rows; ++i) {
+    const int32_t r = rows[i].desc_row;
+    const double w = binned.weight[static_cast<size_t>(r)] * static_cast<double>(rows[i].mult);
+    const double ev = (binned.event[static_cast<size_t>(r)] != 0u) ? w : 0.0;
+    const double wm = w * row_m[static_cast<size_t>(i)];
+    const uint8_t bin = col[r];
+    if (bin == kSurvivalMissingBin) {
+      has_nan = true;
+      nan_w += w;
+      nan_ev += ev;
+      nan_wm += wm;
+    } else {
+      hist_w[bin] += w;
+      hist_ev[bin] += ev;
+      hist_wm[bin] += wm;
+      hist_cnt[bin] += 1;
+    }
+  }
+
+  const double prop_lo = minprop * (1.0 - SurvivalMath::kMinLeafRelSlack);
+  const double prop_hi = (1.0 - minprop) * (1.0 + SurvivalMath::kMinLeafRelSlack);
+
+  double feat_max_z = -1.0;
+  int32_t feat_best_bin = -1;
+  uint8_t feat_best_dl = 1u;
+  int32_t n_cutpoints = 0;
+  double eps1 = 1.0;
+  double eps2 = 0.0;
+
+  double pref_w = 0.0;
+  double pref_ev = 0.0;
+  double pref_wm = 0.0;
+  for (int32_t b = 0; b < n_splits; ++b) {
+    pref_w += hist_w[b];
+    pref_ev += hist_ev[b];
+    pref_wm += hist_wm[b];
+    if (b > 0 && hist_cnt[b] == 0) continue;
+    {
+      const double prop = pref_w / node_w_total;
+      if (prop >= prop_lo && prop <= prop_hi) {
+        const double z = SurvivalMath::FinalizeLogRankScoreStat(
+            pref_wm, m_abs_scale, pref_w, node_w_total - pref_w, node_w_total, parent_var_m,
+            pref_ev, node_ev_total - pref_ev, min_samples_leaf, min_events_leaf);
+        if (z > 0.0) {
+          ++n_cutpoints;
+          if (prop < eps1) eps1 = prop;
+          if (prop > eps2) eps2 = prop;
+          const uint8_t dl = has_nan ? 0u : 1u;
+          if (SurvivalMath::IsBetterSplit(z, feat, b, dl,
+                                          feat_max_z, (feat_best_bin >= 0) ? feat : -1,
+                                          feat_best_bin, feat_best_dl)) {
+            feat_max_z = z;
+            feat_best_bin = b;
+            feat_best_dl = dl;
+          }
+        }
+      }
+    }
+    if (has_nan) {
+      const double w_l = pref_w + nan_w;
+      const double prop = w_l / node_w_total;
+      if (prop >= prop_lo && prop <= prop_hi) {
+        const double e_l = pref_ev + nan_ev;
+        const double wm_l = pref_wm + nan_wm;
+        const double z = SurvivalMath::FinalizeLogRankScoreStat(
+            wm_l, m_abs_scale, w_l, node_w_total - w_l, node_w_total, parent_var_m,
+            e_l, node_ev_total - e_l, min_samples_leaf, min_events_leaf);
+        if (z > 0.0) {
+          ++n_cutpoints;
+          if (prop < eps1) eps1 = prop;
+          if (prop > eps2) eps2 = prop;
+          if (SurvivalMath::IsBetterSplit(z, feat, b, 1u,
+                                          feat_max_z, (feat_best_bin >= 0) ? feat : -1,
+                                          feat_best_bin, feat_best_dl)) {
+            feat_max_z = z;
+            feat_best_bin = b;
+            feat_best_dl = 1u;
+          }
+        }
+      }
+    }
+  }
+
+  if (feat_best_bin >= 0 && n_cutpoints > 0) {
+    const double nlp = SurvivalMath::ComputeMaxstatNegLogPValue(
+        feat_max_z, eps1, eps2, n_cutpoints);
+    if (nlp > SurvivalMath::kNullNumeratorRelTol &&
+        nlp >= min_neg_log_p * (1.0 - SurvivalMath::kMinLeafRelSlack)) {
+      const double sc = nlp * feat_weight;
+      if (SurvivalMath::IsBetterSplit(sc, feat, feat_best_bin, feat_best_dl,
+                                      best->score, best->feat, best->bin, best->def_left)) {
+        best->score = sc;
+        best->feat = feat;
+        best->bin = feat_best_bin;
+        best->def_left = feat_best_dl;
       }
     }
   }
@@ -776,8 +1063,8 @@ inline int32_t TraverseBinnedTreeByBin(const std::vector<int32_t>& node_feature,
 
 void BuildSingleTreeCPU(const SurvivalBinnedData& binned,
                         const SurvivalForestConfig& cfg,
+                        const SurvivalBlockPlan& block_plan,
                         int32_t tree_id,
-                        int32_t mtry,
                         BuiltTree* out) {
   const int32_t nrow = binned.nrow;
   const int32_t ncol = binned.ncol;
@@ -830,12 +1117,15 @@ void BuildSingleTreeCPU(const SurvivalBinnedData& binned,
   std::vector<ActiveNode> cur_level;
   cur_level.push_back({root_id, 0, static_cast<int32_t>(struct_rows.size()), root_w, root_ev});
   std::vector<SurvivalRowMult> next_rows(struct_rows.size());
-  std::vector<int32_t> sampled_feats;
+  std::vector<int32_t> sampled_feats(static_cast<size_t>(block_plan.total_mtry));
+  std::vector<std::pair<uint32_t, int32_t>> feat_scratch;
   std::vector<double> row_m;
   int32_t current_leaves = 1;
 
   const double min_samples_leaf = static_cast<double>(cfg.min_samples_leaf);
   const double min_events_leaf = static_cast<double>(cfg.min_events_leaf);
+  const double maxstat_min_nlp =
+      (cfg.maxstat_alpha < 1.0) ? -std::log(cfg.maxstat_alpha) : 0.0;
 
   // 3. Level-wise growth respecting max_depth and max_leaves (identical to CUDA).
   for (int32_t depth = 0; depth < cfg.max_depth && !cur_level.empty() && current_leaves < cfg.max_leaves;
@@ -851,26 +1141,57 @@ void BuildSingleTreeCPU(const SurvivalBinnedData& binned,
           !SurvivalMath::MeetsMinBound(an.ev_total, 2.0 * min_events_leaf)) {
         continue;
       }
-      SampleNodeFeatures(key_lo, key_hi, tree_id, an.node_id, ncol, mtry, &sampled_feats);
+      SampleNodeFeaturesDeterministic(key_lo, key_hi, tree_id, an.node_id, block_plan,
+                                      sampled_feats.data(), &feat_scratch);
       SplitChoice best;
-      if (cfg.criterion == kSurvivalCriterionLogRankScore) {
+      if (cfg.criterion == kSurvivalCriterionLogRankScore ||
+          cfg.criterion == kSurvivalCriterionMaxstat) {
         double parent_var_m = 0.0;
         double m_abs_scale = 0.0;
         ComputeNodeMartingaleResidualsCPU(
             binned, struct_rows.data() + an.start, n_rows, an.w_total,
             &row_m, &parent_var_m, &m_abs_scale);
         if (parent_var_m > SurvivalMath::kEps) {
+          if (cfg.criterion == kSurvivalCriterionLogRankScore) {
+            for (int32_t f : sampled_feats) {
+              ScoreFeatureLogRankScoreCPU(binned, struct_rows.data() + an.start, n_rows,
+                                          row_m, parent_var_m, m_abs_scale, f,
+                                          block_plan.feat_weight[static_cast<size_t>(f)],
+                                          an.w_total, an.ev_total,
+                                          min_samples_leaf, min_events_leaf, &best);
+            }
+          } else {
+            for (int32_t f : sampled_feats) {
+              ScoreFeatureMaxstatCPU(binned, struct_rows.data() + an.start, n_rows,
+                                     row_m, parent_var_m, m_abs_scale, f,
+                                     block_plan.feat_weight[static_cast<size_t>(f)],
+                                     an.w_total, an.ev_total,
+                                     min_samples_leaf, min_events_leaf,
+                                     cfg.maxstat_minprop, maxstat_min_nlp, &best);
+            }
+          }
+        }
+      } else if (cfg.criterion == kSurvivalCriterionCIndex) {
+        double c_total = 0.0;
+        double c_abs_scale = 0.0;
+        ComputeNodeCIndexScoresCPU(
+            binned, struct_rows.data() + an.start, n_rows,
+            &row_m, &c_total, &c_abs_scale);
+        if (c_total > SurvivalMath::kEps) {
           for (int32_t f : sampled_feats) {
-            ScoreFeatureLogRankScoreCPU(binned, struct_rows.data() + an.start, n_rows,
-                                        row_m, parent_var_m, m_abs_scale, f,
-                                        an.w_total, an.ev_total,
-                                        min_samples_leaf, min_events_leaf, &best);
+            ScoreFeatureCIndexCPU(binned, struct_rows.data() + an.start, n_rows,
+                                  row_m, c_total, c_abs_scale, f,
+                                  block_plan.feat_weight[static_cast<size_t>(f)],
+                                  an.w_total, an.ev_total,
+                                  min_samples_leaf, min_events_leaf, &best);
           }
         }
       } else {
         for (int32_t f : sampled_feats) {
           ScoreFeatureExactLogRankCPU(binned, struct_rows.data() + an.start, n_rows, f,
-                                      cfg.criterion, an.w_total, an.ev_total,
+                                      cfg.criterion,
+                                      block_plan.feat_weight[static_cast<size_t>(f)],
+                                      an.w_total, an.ev_total,
                                       min_samples_leaf, min_events_leaf, &best);
         }
       }
@@ -1125,6 +1446,156 @@ bool ReadVec(const char* buf, size_t len, size_t* pos, std::vector<T>* out) {
 }
 
 }  // namespace
+
+void BuildSurvivalBlockPlan(const SurvivalForestConfig& cfg,
+                            int32_t ncol,
+                            SurvivalBlockPlan* out_plan) {
+  out_plan->enabled = false;
+  out_plan->ncol = ncol;
+  out_plan->block_features.clear();
+  out_plan->block_mtry.clear();
+  out_plan->feat_weight.assign(static_cast<size_t>(ncol), 1.0);
+
+  if (cfg.feature_blocks.empty()) {
+    out_plan->total_mtry = ResolveMtry(ncol, cfg.colsample_fraction);
+    return;
+  }
+  if (static_cast<int32_t>(cfg.feature_blocks.size()) != ncol) {
+    Log::Fatal("FitSurvivalForest: feature_blocks length (%zu) must equal ncol (%d).",
+               cfg.feature_blocks.size(), ncol);
+  }
+  int32_t max_blk = -1;
+  for (int32_t f = 0; f < ncol; ++f) {
+    const int32_t b = cfg.feature_blocks[static_cast<size_t>(f)];
+    if (b < 0) {
+      Log::Fatal("FitSurvivalForest: feature_blocks[%d] must be >= 0 (got %d).", f, b);
+    }
+    if (b > max_blk) max_blk = b;
+  }
+  const int32_t num_blocks = max_blk + 1;
+  out_plan->block_features.resize(static_cast<size_t>(num_blocks));
+  for (int32_t f = 0; f < ncol; ++f) {
+    out_plan->block_features[static_cast<size_t>(cfg.feature_blocks[static_cast<size_t>(f)])]
+        .push_back(f);
+  }
+
+  std::vector<double> bw(static_cast<size_t>(num_blocks), 1.0);
+  if (!cfg.block_weights.empty()) {
+    if (static_cast<int32_t>(cfg.block_weights.size()) != num_blocks) {
+      Log::Fatal("FitSurvivalForest: block_weights length (%zu) must equal num_blocks (%d).",
+                 cfg.block_weights.size(), num_blocks);
+    }
+    bool any_pos = false;
+    for (int32_t b = 0; b < num_blocks; ++b) {
+      const double w = cfg.block_weights[static_cast<size_t>(b)];
+      if (!std::isfinite(w) || w < 0.0) {
+        Log::Fatal("FitSurvivalForest: block_weights[%d] must be finite and >= 0 (got %g).", b, w);
+      }
+      if (w > 0.0 && !out_plan->block_features[static_cast<size_t>(b)].empty()) {
+        any_pos = true;
+      }
+      bw[static_cast<size_t>(b)] = w;
+    }
+    if (!any_pos) {
+      Log::Fatal("FitSurvivalForest: at least one non-empty block must have block_weight > 0.");
+    }
+  }
+  for (int32_t f = 0; f < ncol; ++f) {
+    out_plan->feat_weight[static_cast<size_t>(f)] =
+        bw[static_cast<size_t>(cfg.feature_blocks[static_cast<size_t>(f)])];
+  }
+
+  out_plan->block_mtry.resize(static_cast<size_t>(num_blocks), 0);
+  if (!cfg.block_mtry.empty()) {
+    if (static_cast<int32_t>(cfg.block_mtry.size()) != num_blocks) {
+      Log::Fatal("FitSurvivalForest: block_mtry length (%zu) must equal num_blocks (%d).",
+                 cfg.block_mtry.size(), num_blocks);
+    }
+    for (int32_t b = 0; b < num_blocks; ++b) {
+      const int32_t bsz = static_cast<int32_t>(out_plan->block_features[static_cast<size_t>(b)].size());
+      const int32_t bm = cfg.block_mtry[static_cast<size_t>(b)];
+      if (bm < 0 || bm > bsz) {
+        Log::Fatal("FitSurvivalForest: block_mtry[%d] (%d) must be in [0, %d].", b, bm, bsz);
+      }
+      out_plan->block_mtry[static_cast<size_t>(b)] = bm;
+    }
+  } else {
+    for (int32_t b = 0; b < num_blocks; ++b) {
+      const int32_t bsz = static_cast<int32_t>(out_plan->block_features[static_cast<size_t>(b)].size());
+      if (bsz > 0) {
+        out_plan->block_mtry[static_cast<size_t>(b)] = ResolveMtry(bsz, cfg.colsample_fraction);
+      }
+    }
+  }
+
+  int32_t total_mtry = 0;
+  for (int32_t bm : out_plan->block_mtry) total_mtry += bm;
+  if (total_mtry <= 0) {
+    Log::Fatal("FitSurvivalForest: total sampled features across blocks must be > 0.");
+  }
+  out_plan->total_mtry = total_mtry;
+  out_plan->enabled = true;
+}
+
+void SampleNodeFeaturesDeterministic(uint32_t key_lo, uint32_t key_hi,
+                                     int32_t tree_id, int32_t node_id,
+                                     const SurvivalBlockPlan& plan,
+                                     int32_t* out_feats,
+                                     std::vector<std::pair<uint32_t, int32_t>>* scratch) {
+  if (!plan.enabled) {
+    const int32_t ncol = plan.ncol;
+    const int32_t mtry = plan.total_mtry;
+    if (mtry >= ncol) {
+      for (int32_t f = 0; f < ncol; ++f) out_feats[f] = f;
+      return;
+    }
+    scratch->resize(static_cast<size_t>(ncol));
+    for (int32_t f = 0; f < ncol; ++f) {
+      const uint32_t h = SurvivalMath::SFPhiloxU32(
+          key_lo, key_hi,
+          static_cast<uint32_t>(tree_id),
+          static_cast<uint32_t>(node_id),
+          static_cast<uint32_t>(f),
+          SurvivalMath::kDomainColSample);
+      (*scratch)[static_cast<size_t>(f)] = {h, f};
+    }
+    std::nth_element(scratch->begin(), scratch->begin() + mtry, scratch->end());
+    for (int32_t i = 0; i < mtry; ++i) {
+      out_feats[i] = (*scratch)[static_cast<size_t>(i)].second;
+    }
+    std::sort(out_feats, out_feats + mtry);
+    return;
+  }
+
+  int32_t pos = 0;
+  const size_t n_blocks = plan.block_features.size();
+  for (size_t b = 0; b < n_blocks; ++b) {
+    const auto& feats = plan.block_features[b];
+    const int32_t bm = plan.block_mtry[b];
+    if (bm <= 0 || feats.empty()) continue;
+    const int32_t bsz = static_cast<int32_t>(feats.size());
+    if (bm >= bsz) {
+      for (int32_t f : feats) out_feats[pos++] = f;
+    } else {
+      scratch->resize(static_cast<size_t>(bsz));
+      for (int32_t i = 0; i < bsz; ++i) {
+        const int32_t f = feats[static_cast<size_t>(i)];
+        const uint32_t h = SurvivalMath::SFPhiloxU32(
+            key_lo, key_hi,
+            static_cast<uint32_t>(tree_id),
+            static_cast<uint32_t>(node_id),
+            static_cast<uint32_t>(f),
+            SurvivalMath::kDomainColSample);
+        (*scratch)[static_cast<size_t>(i)] = {h, f};
+      }
+      std::nth_element(scratch->begin(), scratch->begin() + bm, scratch->end());
+      for (int32_t i = 0; i < bm; ++i) {
+        out_feats[pos++] = (*scratch)[static_cast<size_t>(i)].second;
+      }
+    }
+  }
+  std::sort(out_feats, out_feats + pos);
+}
 
 void ComputeExactSurvivalCurve(const SurvivalBinnedData& binned,
                                const SurvivalRowMult* rows,
@@ -1625,7 +2096,16 @@ void FitSurvivalForest(const float* data_row_major,
   model->time_grid = binned.time_grid;
   model->feature_importances.assign(static_cast<size_t>(ncol), 0.0);
 
-  [[maybe_unused]] const SpecializedDevice resolved_dev = ResolveSpecializedDevice(cfg.use_cuda, "FitSurvivalForest");
+  [[maybe_unused]] SpecializedDevice resolved_dev = ResolveSpecializedDevice(cfg.use_cuda, "FitSurvivalForest");
+  if (resolved_dev == SpecializedDevice::kMetal &&
+      (cfg.criterion == kSurvivalCriterionCIndex || cfg.criterion == kSurvivalCriterionMaxstat ||
+       !cfg.feature_blocks.empty())) {
+    if (static_cast<SpecializedDevice>(cfg.use_cuda) == SpecializedDevice::kMetal) {
+      Log::Fatal("FitSurvivalForest: the C-index and maxstat split rules and feature blocks are not implemented on "
+                 "Metal yet; use device='cpu' or 'auto'.");
+    }
+    resolved_dev = SpecializedDevice::kCPU;
+  }
   std::vector<int32_t> tree_attempts(static_cast<size_t>(cfg.num_trees), 0);
 
   if (resolved_dev == SpecializedDevice::kCUDA) {
@@ -1640,14 +2120,15 @@ void FitSurvivalForest(const float* data_row_major,
 #endif
   } else {
     model->trained_on_cuda = false;
-    const int32_t mtry = ResolveMtry(ncol, cfg.colsample_fraction);
+    SurvivalBlockPlan block_plan;
+    BuildSurvivalBlockPlan(cfg, ncol, &block_plan);
     std::vector<BuiltTree> trees(static_cast<size_t>(cfg.num_trees));
 
     OMP_INIT_EX();
     #pragma omp parallel for schedule(dynamic, 1) num_threads(num_threads)
     for (int32_t t = 0; t < cfg.num_trees; ++t) {
       OMP_LOOP_EX_BEGIN();
-      BuildSingleTreeCPU(binned, cfg, t, mtry, &trees[static_cast<size_t>(t)]);
+      BuildSingleTreeCPU(binned, cfg, block_plan, t, &trees[static_cast<size_t>(t)]);
       OMP_LOOP_EX_END();
     }
     OMP_THROW_EX();
@@ -2032,6 +2513,332 @@ double ComputeSurvivalConcordanceIndex(const double* time,
     idx = end;
   }
   return (comparable > 0.0) ? ((concordant + 0.5 * tied_risk) / comparable) : 0.5;
+}
+
+double ComputeSurvivalUnoConcordanceIndex(const double* train_time,
+                                          const uint8_t* train_event,
+                                          int64_t nrow_train,
+                                          const double* test_time,
+                                          const uint8_t* test_event,
+                                          const double* risk_score,
+                                          int64_t nrow_test,
+                                          double tau) {
+  if (nrow_train <= 0 || nrow_test <= 0) {
+    Log::Fatal("ComputeSurvivalUnoConcordanceIndex: sizes must be positive.");
+  }
+  if (train_time == nullptr || train_event == nullptr ||
+      test_time == nullptr || test_event == nullptr || risk_score == nullptr) {
+    Log::Fatal("ComputeSurvivalUnoConcordanceIndex: null pointer argument.");
+  }
+  if (nrow_test <= 1) return 0.5;
+
+  // 1. Estimate censoring survival distribution G(t) = P(C > t) from training data via
+  // reverse Kaplan-Meier (events drop out before censored observations at tied times).
+  std::vector<int64_t> ord_tr(static_cast<size_t>(nrow_train));
+  std::iota(ord_tr.begin(), ord_tr.end(), 0);
+  bool all_events = true;
+  for (int64_t i = 0; i < nrow_train; ++i) {
+    if (!std::isfinite(train_time[i]) || train_time[i] < 0.0) {
+      Log::Fatal("ComputeSurvivalUnoConcordanceIndex: invalid train_time[%lld].",
+                 static_cast<long long>(i));  // NOLINT(runtime/int)
+    }
+    if (train_event[i] != 0u && train_event[i] != 1u) {
+      Log::Fatal("ComputeSurvivalUnoConcordanceIndex: invalid train_event[%lld].",
+                 static_cast<long long>(i));  // NOLINT(runtime/int)
+    }
+    if (train_event[i] == 0u) all_events = false;
+  }
+  std::stable_sort(ord_tr.begin(), ord_tr.end(), [train_time](int64_t a, int64_t b) {
+    return train_time[a] < train_time[b];
+  });
+  const double max_train_time = train_time[ord_tr.back()];
+
+  std::vector<double> km_t;
+  std::vector<double> km_G;
+  km_t.reserve(static_cast<size_t>(nrow_train));
+  km_G.reserve(static_cast<size_t>(nrow_train));
+  double G_last = 1.0;
+  if (!all_events) {
+    double at_risk = static_cast<double>(nrow_train);
+    double G = 1.0;
+    int64_t pos = 0;
+    while (pos < nrow_train) {
+      const double t = train_time[ord_tr[static_cast<size_t>(pos)]];
+      int64_t end = pos;
+      double n_cens = 0.0;
+      double n_ev = 0.0;
+      while (end < nrow_train && train_time[ord_tr[static_cast<size_t>(end)]] == t) {
+        if (train_event[ord_tr[static_cast<size_t>(end)]] == 0u) {
+          n_cens += 1.0;
+        } else {
+          n_ev += 1.0;
+        }
+        ++end;
+      }
+      const double risk_for_cens = at_risk - n_ev;
+      if (n_cens > 0.0 && risk_for_cens > 0.0) {
+        G *= (1.0 - n_cens / risk_for_cens);
+        if (G < 0.0) G = 0.0;
+      }
+      km_t.push_back(t);
+      km_G.push_back(G);
+      G_last = G;
+      at_risk -= (n_ev + n_cens);
+      pos = end;
+    }
+  }
+
+  auto eval_G = [&](double t) -> double {
+    if (all_events) {
+      if (t > max_train_time) {
+        Log::Fatal("ComputeSurvivalUnoConcordanceIndex: test time %g exceeds max train time %g.",
+                   t, max_train_time);
+      }
+      return 1.0;
+    }
+    if (t > max_train_time) {
+      if (G_last > 0.0) {
+        Log::Fatal("ComputeSurvivalUnoConcordanceIndex: test time %g exceeds max train time %g.",
+                   t, max_train_time);
+      }
+      return 0.0;
+    }
+    auto it = std::upper_bound(km_t.begin(), km_t.end(), t);
+    if (it == km_t.begin()) return 1.0;
+    return km_G[static_cast<size_t>(it - km_t.begin() - 1)];
+  };
+
+  // 2. Validate test arrays and compute per-event IPCW weight w_i = 1 / G(T_i)^2.
+  const bool use_tau = std::isfinite(tau) && tau > 0.0;
+  for (int64_t i = 0; i < nrow_test; ++i) {
+    if (!std::isfinite(test_time[i]) || test_time[i] < 0.0) {
+      Log::Fatal("ComputeSurvivalUnoConcordanceIndex: invalid test_time[%lld].",
+                 static_cast<long long>(i));  // NOLINT(runtime/int)
+    }
+    if (test_event[i] != 0u && test_event[i] != 1u) {
+      Log::Fatal("ComputeSurvivalUnoConcordanceIndex: invalid test_event[%lld].",
+                 static_cast<long long>(i));  // NOLINT(runtime/int)
+    }
+    if (!std::isfinite(risk_score[i])) {
+      Log::Fatal("ComputeSurvivalUnoConcordanceIndex: non-finite risk_score[%lld].",
+                 static_cast<long long>(i));  // NOLINT(runtime/int)
+    }
+  }
+
+  const size_t n = static_cast<size_t>(nrow_test);
+  std::vector<double> uniq_risk(n);
+  for (size_t k = 0; k < n; ++k) uniq_risk[k] = risk_score[k];
+  std::sort(uniq_risk.begin(), uniq_risk.end());
+  uniq_risk.erase(std::unique(uniq_risk.begin(), uniq_risk.end()), uniq_risk.end());
+  const size_t m = uniq_risk.size();
+
+  std::vector<int64_t> ord_te(n);
+  std::iota(ord_te.begin(), ord_te.end(), 0);
+  std::stable_sort(ord_te.begin(), ord_te.end(), [test_time](int64_t a, int64_t b) {
+    return test_time[a] > test_time[b];
+  });
+
+  std::vector<int64_t> bit(m + 1, 0);
+  auto bit_add = [&](size_t idx, int64_t delta) {
+    while (idx <= m) {
+      bit[idx] += delta;
+      const size_t step = idx & (~idx + static_cast<size_t>(1));
+      if (step > m - idx) break;
+      idx += step;
+    }
+  };
+  auto bit_sum = [&](size_t idx) -> int64_t {
+    int64_t s = 0;
+    while (idx > 0) {
+      s += bit[idx];
+      idx -= idx & (~idx + static_cast<size_t>(1));
+    }
+    return s;
+  };
+
+  double numerator = 0.0;
+  double denominator = 0.0;
+  int64_t inserted_cnt = 0;
+
+  size_t idx = 0;
+  while (idx < n) {
+    const double cur_t = test_time[ord_te[idx]];
+    size_t end = idx;
+    while (end < n && test_time[ord_te[end]] == cur_t) ++end;
+
+    // 1. Insert censored rows at cur_t first (Harrell/sksurv tie convention).
+    for (size_t k = idx; k < end; ++k) {
+      const int64_t row = ord_te[k];
+      if (test_event[row] != 0u) continue;
+      const size_t rk = static_cast<size_t>(
+          std::lower_bound(uniq_risk.begin(), uniq_risk.end(), risk_score[row]) -
+          uniq_risk.begin()) + static_cast<size_t>(1);
+      bit_add(rk, 1);
+      ++inserted_cnt;
+    }
+
+    // 2. Query event rows at cur_t with weight w_i = 1 / G(cur_t)^2 (0 if cur_t >= tau).
+    if (!use_tau || cur_t < tau) {
+      bool has_ev_here = false;
+      for (size_t k = idx; k < end; ++k) {
+        if (test_event[ord_te[k]] != 0u) {
+          has_ev_here = true;
+          break;
+        }
+      }
+      if (has_ev_here) {
+        const double g_val = eval_G(cur_t);
+        if (!(g_val > 0.0)) {
+          Log::Fatal("ComputeSurvivalUnoConcordanceIndex: censoring survival function G(%g) == 0.",
+                     cur_t);
+        }
+        const double wi = 1.0 / (g_val * g_val);
+        for (size_t k = idx; k < end; ++k) {
+          const int64_t row = ord_te[k];
+          if (test_event[row] == 0u) continue;
+          const size_t rk = static_cast<size_t>(
+              std::lower_bound(uniq_risk.begin(), uniq_risk.end(), risk_score[row]) -
+              uniq_risk.begin()) + static_cast<size_t>(1);
+          const int64_t lower_cnt = bit_sum(rk - static_cast<size_t>(1));
+          const int64_t le_cnt = bit_sum(rk);
+          const int64_t eq_cnt = le_cnt - lower_cnt;
+          denominator += wi * static_cast<double>(inserted_cnt);
+          numerator += wi * (static_cast<double>(lower_cnt) + 0.5 * static_cast<double>(eq_cnt));
+        }
+      }
+    }
+
+    // 3. Insert event rows at cur_t for smaller-time events.
+    for (size_t k = idx; k < end; ++k) {
+      const int64_t row = ord_te[k];
+      if (test_event[row] == 0u) continue;
+      const size_t rk = static_cast<size_t>(
+          std::lower_bound(uniq_risk.begin(), uniq_risk.end(), risk_score[row]) -
+          uniq_risk.begin()) + static_cast<size_t>(1);
+      bit_add(rk, 1);
+      ++inserted_cnt;
+    }
+    idx = end;
+  }
+  return (denominator > 0.0) ? (numerator / denominator) : 0.5;
+}
+
+void ComputeSurvivalBreslowBaseline(const double* train_time,
+                                    const uint8_t* train_event,
+                                    const double* train_log_risk,
+                                    const double* sample_weight,
+                                    int64_t nrow_train,
+                                    int32_t max_time_grid,
+                                    std::vector<double>* out_time_grid,
+                                    std::vector<double>* out_baseline_chf) {
+  if (nrow_train <= 0) {
+    Log::Fatal("ComputeSurvivalBreslowBaseline: nrow_train must be > 0.");
+  }
+  if (train_time == nullptr || train_event == nullptr || train_log_risk == nullptr ||
+      out_time_grid == nullptr || out_baseline_chf == nullptr) {
+    Log::Fatal("ComputeSurvivalBreslowBaseline: null pointer argument.");
+  }
+  if (max_time_grid < 0) {
+    Log::Fatal("ComputeSurvivalBreslowBaseline: max_time_grid must be >= 0.");
+  }
+
+  std::vector<int64_t> ord;
+  ord.reserve(static_cast<size_t>(nrow_train));
+  double max_eta = -std::numeric_limits<double>::infinity();
+  for (int64_t i = 0; i < nrow_train; ++i) {
+    if (!std::isfinite(train_time[i]) || train_time[i] < 0.0) {
+      Log::Fatal("ComputeSurvivalBreslowBaseline: invalid train_time[%lld].",
+                 static_cast<long long>(i));  // NOLINT(runtime/int)
+    }
+    if (train_event[i] != 0u && train_event[i] != 1u) {
+      Log::Fatal("ComputeSurvivalBreslowBaseline: invalid train_event[%lld].",
+                 static_cast<long long>(i));  // NOLINT(runtime/int)
+    }
+    if (!std::isfinite(train_log_risk[i])) {
+      Log::Fatal("ComputeSurvivalBreslowBaseline: non-finite train_log_risk[%lld].",
+                 static_cast<long long>(i));  // NOLINT(runtime/int)
+    }
+    const double w = (sample_weight != nullptr) ? sample_weight[i] : 1.0;
+    if (!std::isfinite(w) || w < 0.0) {
+      Log::Fatal("ComputeSurvivalBreslowBaseline: invalid sample_weight[%lld].",
+                 static_cast<long long>(i));  // NOLINT(runtime/int)
+    }
+    if (w > 0.0) {
+      ord.push_back(i);
+      if (train_log_risk[i] > max_eta) max_eta = train_log_risk[i];
+    }
+  }
+  if (ord.empty()) {
+    Log::Fatal("ComputeSurvivalBreslowBaseline: no positive-weight rows.");
+  }
+
+  // Sort in descending survival time order so cumulative risk sum R_k = sum_{T_i >= t_k} w_i exp(eta_i)
+  // is computed accurately in a single pass with log-sum-exp shift to prevent overflow.
+  std::stable_sort(ord.begin(), ord.end(), [train_time](int64_t a, int64_t b) {
+    return train_time[a] > train_time[b];
+  });
+
+  struct BreslowStep {
+    double t;
+    double d_k;
+    double risk_shifted;
+  };
+  std::vector<BreslowStep> steps;
+  steps.reserve(ord.size());
+
+  double running_risk_shifted = 0.0;
+  size_t pos = 0;
+  while (pos < ord.size()) {
+    const double cur_t = train_time[ord[pos]];
+    double d_k = 0.0;
+    size_t end = pos;
+    while (end < ord.size() && train_time[ord[end]] == cur_t) {
+      const int64_t row = ord[end];
+      const double w = (sample_weight != nullptr) ? sample_weight[row] : 1.0;
+      running_risk_shifted += w * std::exp(train_log_risk[row] - max_eta);
+      if (train_event[row] != 0u) d_k += w;
+      ++end;
+    }
+    if (d_k > 0.0 && running_risk_shifted > SurvivalMath::kEps) {
+      steps.push_back({cur_t, d_k, running_risk_shifted});
+    }
+    pos = end;
+  }
+  if (steps.empty()) {
+    Log::Fatal("ComputeSurvivalBreslowBaseline: at least one positive-weight event is required.");
+  }
+
+  std::reverse(steps.begin(), steps.end());
+  const double inv_exp_max = std::exp(-max_eta);
+  std::vector<double> all_t(steps.size());
+  std::vector<double> all_h0(steps.size());
+  double cum_h0 = 0.0;
+  for (size_t k = 0; k < steps.size(); ++k) {
+    cum_h0 += (steps[k].d_k / steps[k].risk_shifted) * inv_exp_max;
+    all_t[k] = steps[k].t;
+    all_h0[k] = cum_h0;
+  }
+
+  if (max_time_grid <= 0 || static_cast<int32_t>(all_t.size()) <= max_time_grid) {
+    *out_time_grid = std::move(all_t);
+    *out_baseline_chf = std::move(all_h0);
+  } else {
+    out_time_grid->clear();
+    out_baseline_chf->clear();
+    out_time_grid->reserve(static_cast<size_t>(max_time_grid));
+    out_baseline_chf->reserve(static_cast<size_t>(max_time_grid));
+    const size_t K = all_t.size();
+    for (int32_t m = 0; m < max_time_grid; ++m) {
+      const size_t idx = (max_time_grid == 1)
+          ? (K - 1)
+          : static_cast<size_t>((static_cast<uint64_t>(m) * (K - 1)) /
+                                static_cast<uint64_t>(max_time_grid - 1));
+      if (out_time_grid->empty() || all_t[idx] > out_time_grid->back()) {
+        out_time_grid->push_back(all_t[idx]);
+        out_baseline_chf->push_back(all_h0[idx]);
+      }
+    }
+  }
 }
 
 double ComputeSurvivalIntegratedBrierScore(const double* train_time,

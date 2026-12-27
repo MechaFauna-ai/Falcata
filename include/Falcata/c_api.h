@@ -10634,6 +10634,41 @@ FALCATA_C_EXPORT int FLC_SurvivalForestFit(const float* data_row_major,
                                            SurvivalForestHandle* out_handle);
 
 /*!
+ * \brief Extended Survival Forest fit supporting maxstat parameters and multi-omics feature blocks (blockForest).
+ */
+FALCATA_C_EXPORT int FLC_SurvivalForestFitEx(const float* data_row_major,
+                                             int64_t nrow,
+                                             int32_t ncol,
+                                             const double* time,
+                                             const uint8_t* event,
+                                             const double* sample_weight,
+                                             int32_t num_trees,
+                                             int32_t max_depth,
+                                             int32_t max_leaves,
+                                             int32_t max_bins,
+                                             int32_t max_time_grid,
+                                             int32_t min_samples_leaf,
+                                             int32_t min_events_leaf,
+                                             int32_t criterion,
+                                             int32_t bootstrap,
+                                             double subsample_fraction,
+                                             double colsample_fraction,
+                                             int32_t honest,
+                                             double honest_fraction,
+                                             int32_t compute_oob,
+                                             int32_t use_cuda,
+                                             int32_t gpu_device_id,
+                                             uint64_t seed,
+                                             int32_t num_threads,
+                                             double maxstat_minprop,
+                                             double maxstat_alpha,
+                                             const int32_t* feature_blocks,
+                                             int32_t num_blocks,
+                                             const double* block_weights,
+                                             const int32_t* block_mtry,
+                                             SurvivalForestHandle* out_handle);
+
+/*!
  * \brief Free a fitted Random Survival Forest handle. Caller must hold exclusive ownership
  *        (no concurrent prediction, metadata, or serialization calls may be active).
  *
@@ -10891,6 +10926,57 @@ FALCATA_C_EXPORT int FLC_SurvivalIntegratedBrierScore(const double* train_time,
                                                       const double* time_grid,
                                                       int32_t num_times,
                                                       double* out_ibs);
+
+/*!
+ * \brief Compute exact O(N log N) Uno et al. (2011) IPCW Concordance Index.
+ *
+ * \param train_time   Training survival times of length ``nrow_train`` (used for censoring KM ``G(t)``)
+ * \param train_event  Training event indicators (1=event, 0=censored) of length ``nrow_train``
+ * \param nrow_train   Number of training rows
+ * \param test_time    Test survival times of length ``nrow_test``
+ * \param test_event   Test event indicators (1=event, 0=censored) of length ``nrow_test``
+ * \param risk_score   Finite predicted risk scores of length ``nrow_test``
+ * \param nrow_test    Number of test rows
+ * \param tau          Truncation time (<= 0 or NaN disables truncation)
+ * \param[out] out_c_index Output IPCW C-index in ``[0, 1]`` (0.5 if no comparable pairs)
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_SurvivalUnoConcordanceIndex(const double* train_time,
+                                                     const uint8_t* train_event,
+                                                     int64_t nrow_train,
+                                                     const double* test_time,
+                                                     const uint8_t* test_event,
+                                                     const double* risk_score,
+                                                     int64_t nrow_test,
+                                                     double tau,
+                                                     double* out_c_index);
+
+/*!
+ * \brief Compute Breslow cumulative baseline hazard H_0(t) from Cox log-risk predictions.
+ * Pass ``out_time_grid == nullptr`` / ``out_baseline_chf == nullptr`` to query ``*out_num_times``.
+ *
+ * \param train_time       Training survival times of length ``nrow_train``
+ * \param train_event      Training event indicators (1=event, 0=censored) of length ``nrow_train``
+ * \param train_log_risk   Training log-risk predictions of length ``nrow_train``
+ * \param sample_weight    Optional non-negative sample weights of length ``nrow_train`` (may be nullptr)
+ * \param nrow_train       Number of training rows
+ * \param max_time_grid    Maximum number of time grid points (<= 0 keeps all unique event times)
+ * \param buffer_len       Allocated length of ``out_time_grid`` and ``out_baseline_chf``
+ * \param[out] out_num_times    Number of unique event times written (or required when querying)
+ * \param[out] out_time_grid    Output unique event times of length ``*out_num_times`` (may be nullptr)
+ * \param[out] out_baseline_chf Output Breslow cumulative baseline hazard of length ``*out_num_times`` (may be nullptr)
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_SurvivalBreslowBaseline(const double* train_time,
+                                                 const uint8_t* train_event,
+                                                 const double* train_log_risk,
+                                                 const double* sample_weight,
+                                                 int64_t nrow_train,
+                                                 int32_t max_time_grid,
+                                                 int32_t buffer_len,
+                                                 int32_t* out_num_times,
+                                                 double* out_time_grid,
+                                                 double* out_baseline_chf);
 
 /* ============================================================================
  * Native CPU & CUDA Categorical-Set Forest (arXiv:2009.09991)

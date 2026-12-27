@@ -172,6 +172,7 @@
 %ignore FLC_EBMSetMetadataStrings;
 %ignore FLC_EBMGetMetadataStrings;
 %ignore FLC_SurvivalForestFit;
+%ignore FLC_SurvivalForestFitEx;
 %ignore FLC_SurvivalForestFree;
 %ignore FLC_SurvivalForestPredictRisk;
 %ignore FLC_SurvivalForestPredictCHF;
@@ -194,6 +195,8 @@
 %ignore FLC_RangerForestGetTreeInfo;
 %ignore FLC_SurvivalConcordanceIndex;
 %ignore FLC_SurvivalIntegratedBrierScore;
+%ignore FLC_SurvivalUnoConcordanceIndex;
+%ignore FLC_SurvivalBreslowBaseline;
 %ignore FLC_CatSetForestFit;
 %ignore FLC_CatSetForestFree;
 %ignore FLC_CatSetForestPredict;
