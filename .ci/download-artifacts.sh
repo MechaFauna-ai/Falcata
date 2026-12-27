@@ -5,8 +5,8 @@
 #     archive (build.yml) and the SWIG artifacts (swig.yml). These are not the
 #     release files; see MAINTAINING.md for those.
 #
-#     Fails without downloading anything unless each workflow has a successful push
-#     run for exactly that commit and the output directory is empty.
+#     Fails without downloading anything unless the newest push run of each workflow
+#     on 'master' for exactly that commit succeeded and the output directory is empty.
 #
 # [usage]
 #     ./download-artifacts.sh <COMMIT_ID>
@@ -27,7 +27,7 @@ if [[ -n "$(ls -A "${OUTPUT_DIR}" 2>/dev/null)" ]]; then
     exit 1
 fi
 
-# prints the ID of the newest successful push run of workflow $1 for the commit
+# prints the ID of the newest push run of workflow $1 for the commit, if it succeeded
 get-run-id() {
     local run_id
     run_id="$(
@@ -35,14 +35,14 @@ get-run-id() {
             --repo "${REPO}"        \
             --commit "${COMMIT_ID}" \
             --workflow "${1}"       \
+            --branch master         \
             --event push            \
-            --status success        \
             --limit 1               \
-            --json 'databaseId'     \
-            --jq '.[].databaseId'
+            --json 'databaseId,status,conclusion' \
+            --jq '.[] | select(.status == "completed" and .conclusion == "success") | .databaseId'
     )"
     if [[ -z "${run_id}" ]]; then
-        echo "ERROR: no successful '${1}' push run for commit '${COMMIT_ID}'" >&2
+        echo "ERROR: the newest '${1}' push run for commit '${COMMIT_ID}' is missing or not successful" >&2
         return 1
     fi
     echo "${run_id}"

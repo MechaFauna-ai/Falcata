@@ -62,23 +62,34 @@ On a clean checkout of the release commit, on `master`:
 ./tools/release-preflight.sh
 ```
 
-It requires a successful run of each workflow it lists as required. One that is switched off on
-GitHub is named as "switched off, not checked" and does not fail the check.
+It requires a successful run for the release commit of each workflow it lists as required, and
+exactly one workflow of each such name on GitHub. One that is switched off there is named as
+"switched off, not checked" and does not fail the check.
 It also requires `~/.cache/falcata-gates/last-status` to read `PASSED <commit>` for the release
 commit. The nightly gate suite writes that file, on the machine that runs it.
 
 ### Step 5: Build the Release Files
 
 A release consists of two files: the CUDA wheel for Linux x86_64 and the source distribution.
-From the root of the checkout, with Docker (no GPU needed):
+From the root of the checkout, with Docker (no GPU needed), build into a new directory for this
+version (`mkdir` fails if it exists, so no file of an earlier build can be uploaded):
 
 ```shell
+VERSION="$(cat VERSION.txt)"
+DIST="dist/release-${VERSION}"
+mkdir -p dist && mkdir "${DIST}"
+
 docker build -t falcata-manylinux tools/manylinux
-docker run --rm -v "$PWD":/src -w /src falcata-manylinux tools/build-release-wheel.sh
-docker run --rm -v "$PWD":/src -w /src falcata-manylinux sh build-python.sh sdist
+docker run --rm -v "$PWD":/src -w /src -e FALCATA_DIST_DIR="/src/${DIST}" \
+    falcata-manylinux tools/build-release-wheel.sh
+docker run --rm -v "$PWD":/src -w /src -e FALCATA_DIST_DIR="/src/${DIST}" \
+    falcata-manylinux sh build-python.sh sdist
+
+WHEEL="$(echo "${DIST}/falcata-${VERSION}"-py3-none-manylinux*.whl)"
+SDIST="${DIST}/falcata-${VERSION}.tar.gz"
+ls -l "${WHEEL}" "${SDIST}"
 ```
 
-Both files are written to `dist/`.
 The image (`tools/manylinux/Dockerfile`) is `manylinux_2_28_x86_64` with CUDA 13.3.
 The wheel script sets the GPU architectures, tags the wheel with `auditwheel`, and fails
 if device code for a listed architecture is missing.
@@ -92,8 +103,8 @@ Upload both files to TestPyPI, check them there, then upload the identical files
 The 1.4.0 files on TestPyPI, PyPI and the GitHub release are byte for byte the same.
 
 ```shell
-twine upload --repository testpypi dist/*
-twine upload dist/*
+twine upload --repository testpypi "${WHEEL}" "${SDIST}"
+twine upload "${WHEEL}" "${SDIST}"
 ./tools/release-preflight.sh --released
 ```
 
@@ -110,7 +121,7 @@ gh release create "${TAG}" \
     --verify-tag \
     --title "Falcata ${TAG#v}" \
     --notes-file "docs/release-notes/${TAG#v}.md" \
-    dist/*
+    "${WHEEL}" "${SDIST}"
 ```
 
 Where:

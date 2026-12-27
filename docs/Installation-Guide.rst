@@ -90,6 +90,7 @@ than all previous releases, and "older" than all future releases.
 
 To download the source archive and SWIG artifacts that CI built for a commit, run the following from the root of this repository.
 CI builds no Python or R packages, and keeps these artifacts for 3 days.
+The script requires ``release-artifacts/`` to be empty or absent.
 
 .. code:: sh
 

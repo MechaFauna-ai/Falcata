@@ -78,39 +78,49 @@ else
 fi
 
 # 3. the pinned lint over the full tree (identical to CI's lint job)
-if pre-commit run --all-files > /tmp/preflight-lint.log 2>&1; then
+if pre-commit run --all-files >"${TMPDIR:-/tmp}/preflight-lint.log" 2>&1; then
   say "pre-commit --all-files" ok
 else
-  bad "pre-commit --all-files" "see /tmp/preflight-lint.log"
+  bad "pre-commit --all-files" "see ${TMPDIR:-/tmp}/preflight-lint.log"
 fi
 
-# 4. hosted CI green on this exact commit (master push runs, deduplicated by
-#    workflow). A required workflow that is switched off on GitHub
-#    (disabled_manually) is named and not checked.
+# 4. hosted CI green on this exact commit (master push runs, the newest of each
+#    workflow). Each required name must belong to exactly one workflow on GitHub,
+#    and runs count by that workflow's ID. A required workflow that is switched
+#    off (disabled_manually) is named and not checked.
 REQUIRED_WORKFLOWS='["Build","C++","CUDA Build","Python-package","Tests","R-package","Static Analysis","SWIG"]'
-switched_off() {
-  local names
-  names=$(gh api --paginate 'repos/{owner}/{repo}/actions/workflows' \
-    --jq '.workflows[] | select(.state=="disabled_manually") | .name') || return 1
-  printf '%s\n' "$names" | jq -Rnc --argjson req "$REQUIRED_WORKFLOWS" \
-    '[inputs] as $off | $req - ($req - $off)'
+# prints {name, count, id, off} for each required name
+required_workflows() {
+  local all
+  all=$(gh api --paginate 'repos/{owner}/{repo}/actions/workflows' \
+    --jq '.workflows[] | {id, name, state}') || return 1
+  echo "$all" | jq -sc --argjson req "$REQUIRED_WORKFLOWS" \
+    '. as $all | $req | map(. as $n | [$all[] | select(.name == $n and .state != "deleted")]
+       | {name: $n, count: length, id: .[0].id,
+          off: (length == 1 and .[0].state == "disabled_manually")})'
 }
 ci() {
   local runs
   runs=$(gh run list --branch master --event push --commit "$HEAD_SHA" --limit 50 \
     --json headSha,status,conclusion,workflowName,workflowDatabaseId,createdAt \
     --jq 'group_by(.workflowDatabaseId) | map(sort_by(.createdAt) | last)') || return 1
-  echo "$runs" | jq -c --argjson off "$OFF" \
-    'map(select(.workflowName as $n | $off | index($n) | not))'
+  echo "$runs" | jq -c --argjson req "$REQ" \
+    '[$req[] | select(.off) | .id] as $off
+     | map(select(.workflowDatabaseId as $i | $off | index($i) | not))'
 }
 ci_missing_req() {
-  echo "$1" | jq -r --argjson req "$REQUIRED_WORKFLOWS" --argjson off "$OFF" \
-    '([.[].workflowName]) as $seen | $req - $off - $seen | join(", ")'
+  echo "$1" | jq -r --argjson req "$REQ" \
+    '[.[].workflowDatabaseId] as $seen
+     | [$req[] | select(.count == 1 and (.off | not))
+        | select(.id as $i | $seen | index($i) | not) | .name] | join(", ")'
 }
-if OFF=$(switched_off); then
+if REQ=$(required_workflows); then
   while IFS= read -r name; do
     say "workflow $name" "switched off, not checked"
-  done < <(echo "$OFF" | jq -r '.[]')
+  done < <(echo "$REQ" | jq -r '.[] | select(.off) | .name')
+  while IFS=$'\t' read -r name count; do
+    bad "workflow $name" "$count workflows of this name on GitHub, expected 1"
+  done < <(echo "$REQ" | jq -r '.[] | select(.count != 1) | [.name, .count] | @tsv')
   S=$(ci 2>/dev/null || echo "GH_ERR")
 else
   S="GH_ERR"
