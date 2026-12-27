@@ -18,18 +18,64 @@
 #include <vector>
 
 #include "gbdt.h"
+#include "../io/neural_tabular.hpp"
+#include "../io/rff_kernel.hpp"
 
 namespace Falcata {
 
 enum class CompositeKind : int {
   kAdditiveResidual = 0,
   kL2ResidualStack = 1,
+  kHybridAdditive = 2,
+};
+
+struct HybridLog1pTerm {
+  std::unique_ptr<GBDT> booster;
+  double weight = 1.0;
+  double smearing = 1.0;
+  double z_lo = -20.0;
+  double z_hi = 20.0;
+};
+
+struct HybridRFFTerm {
+  std::unique_ptr<RFFKernelModelData> model;
+  std::vector<int32_t> col_indices;
+  double weight = 1.0;
+};
+
+struct HybridNeuralTerm {
+  std::unique_ptr<NeuralTabularModelData> model;
+  std::vector<int32_t> num_col_indices;
+  std::vector<int32_t> cat_col_indices;
+  double weight = 1.0;
+};
+
+struct HybridLog1pSpec {
+  const GBDT* booster = nullptr;
+  double weight = 1.0;
+  double smearing = 1.0;
+  double z_lo = -20.0;
+  double z_hi = 20.0;
+};
+
+struct HybridRFFSpec {
+  const RFFKernelModelData* model = nullptr;
+  std::vector<int32_t> col_indices;
+  double weight = 1.0;
+};
+
+struct HybridNeuralSpec {
+  const NeuralTabularModelData* model = nullptr;
+  std::vector<int32_t> num_col_indices;
+  std::vector<int32_t> cat_col_indices;
+  double weight = 1.0;
+  int32_t group_id = -1;  // if >= 0, weight is divided natively by the number of specs sharing group_id
 };
 
 /*!
  * \brief Native C++ composite Boosting behind the Boosting / C ABI interface.
  *
- * Supports two single-Booster composite pipelines with ONE final ``objective_function_->ConvertOutput``
+ * Supports three single-Booster composite pipelines with ONE final ``objective_function_->ConvertOutput``
  * call (preserving full objective link support for regression, binary, poisson, gamma, tweedie,
  * huber, multiclass, etc.):
  *
@@ -39,14 +85,21 @@ enum class CompositeKind : int {
  *     ``z_l1 = (fam_raw * sig_scale) @ w + b`` and meta-features
  *     ``[z_l1, std, min, max, spread, fam_scaled[0..K-1], x_raw[top_cols]]``, evaluates the L2
  *     residual GBDT, and adds ``(z_l1 / sig_scale) + delta``.
+ *  3. ``kHybridAdditive``: combines an optional primary GBDT, optional clipped/weighted linear-tree
+ *     GBDT, optional ``log1p`` Duan-smearing GBDT terms, optional ``RFFKernelModelData`` term,
+ *     optional ``NeuralTabularModelData`` terms, scalar or per-class intercepts, and optional
+ *     temperature scaling before objective output conversion.
  *
- * Persists natively in both text (``composite\n...``) and binary (``FLCC`` magic wrapping FALB
- * sub-models) formats and integrates directly with ``AutoCompressorModel`` (``FLC_CompressAuto``).
+ * Persists natively in both text (``composite\n...`` v1/v2) and binary (``FLCC`` v1/v2 magic)
+ * formats and integrates directly with ``AutoCompressorModel`` (``FLC_CompressAuto``).
  */
 class CompositeBoosting final : public Boosting {
  public:
   static constexpr char kBinaryMagic[4] = {'F', 'L', 'C', 'C'};
-  static constexpr uint32_t kBinaryVersion = 1;
+  static constexpr uint32_t kBinaryVersionV1 = 1;
+  static constexpr uint32_t kBinaryVersion = 2;
+  static constexpr int32_t kMaxRawFeatures = 1 << 20;
+  static constexpr uint32_t kMaxHybridTerms = 256;
 
   CompositeBoosting() = default;
   ~CompositeBoosting() override = default;
@@ -69,6 +122,25 @@ class CompositeBoosting final : public Boosting {
       const std::vector<int32_t>& top_col_indices,
       const std::string& objective_str = std::string());
 
+  static std::unique_ptr<CompositeBoosting> CreateHybrid(
+      int32_t num_raw_features,
+      const GBDT* primary,
+      const GBDT* linear,
+      double linear_weight,
+      bool has_linear_clip,
+      double linear_clip_lo,
+      double linear_clip_hi,
+      const std::vector<HybridLog1pSpec>& log1p_specs,
+      const HybridRFFSpec* rff_spec,
+      const std::vector<HybridNeuralSpec>& neural_specs,
+      double scalar_intercept,
+      const std::vector<double>& class_intercepts,
+      double temperature,
+      bool is_binary,
+      int32_t num_classes,
+      const std::string& objective_str = std::string(),
+      const std::vector<std::string>& feature_names = {});
+
   bool IsComposite() const override { return true; }
   CompositeKind kind() const { return kind_; }
   const GBDT* primary_gbdt() const { return primary_.get(); }
@@ -76,11 +148,18 @@ class CompositeBoosting final : public Boosting {
   bool has_clip_bounds() const { return has_clip_bounds_; }
   double clip_lo() const { return clip_lo_; }
   double clip_hi() const { return clip_hi_; }
+  double linear_weight() const { return linear_weight_; }
   double fallback_intercept() const { return fallback_intercept_; }
   double sig_scale() const { return sig_scale_; }
   double l2_intercept() const { return l2_intercept_; }
   const std::vector<double>& l2_weights() const { return l2_weights_; }
   const std::vector<int32_t>& l2_top_col_indices() const { return l2_top_col_indices_; }
+  const std::vector<HybridLog1pTerm>& hybrid_log1p_terms() const { return log1p_terms_; }
+  const HybridRFFTerm* hybrid_rff_term() const { return rff_term_.get(); }
+  const std::vector<HybridNeuralTerm>& hybrid_neural_terms() const { return neural_terms_; }
+  double hybrid_scalar_intercept() const { return hybrid_scalar_intercept_; }
+  const std::vector<double>& hybrid_class_intercepts() const { return hybrid_class_intercepts_; }
+  double temperature() const { return temperature_; }
   const std::string& objective_str() const { return objective_str_; }
   const ObjectiveFunction* objective_function() const { return objective_function_.get(); }
 
@@ -239,6 +318,14 @@ class CompositeBoosting final : public Boosting {
   int NumModelPerIteration() const override { return num_class_; }
   int NumberOfClasses() const override { return num_class_; }
   bool NeedAccuratePrediction() const override { return true; }
+  bool NeedsZeroThresholdSanitize() const override {
+    if (kind_ == CompositeKind::kHybridAdditive && (rff_term_ != nullptr || !neural_terms_.empty())) {
+      // Preserve exact tiny numeric magnitudes (<= kZeroThreshold) for RFF/Neural terms;
+      // GBDT submodels sanitize locally inside EvalGBDTOnRawBatch when needed.
+      return false;
+    }
+    return true;
+  }
   bool IsLinear() const override;
   void InitPredict(int start_iteration, int num_iteration, bool is_pred_contrib) override;
   PredictRange ResolvePredictRange(int start_iteration, int num_iteration, bool is_pred_contrib) const override;
@@ -265,7 +352,9 @@ class CompositeBoosting final : public Boosting {
                                 const PredictRange& range) const override;
 
   void ConvertRawToPrediction(double* output, const PredictRange& range) const override;
-  bool HasOutputConversion() const override { return objective_function_ != nullptr; }
+  bool HasOutputConversion() const override {
+    return objective_function_ != nullptr || (kind_ == CompositeKind::kHybridAdditive && temperature_ != 1.0);
+  }
   OutputConversion DescribeOutputConversion(const PredictRange& range) const override;
 
   const char* SubModelName() const override { return "composite"; }
@@ -278,7 +367,13 @@ class CompositeBoosting final : public Boosting {
  private:
   void InitObjectiveFromString();
   void ValidateState() const;
+  void ResetAllFields();
   void ExpandMapRow(const std::unordered_map<int, double>& features, std::vector<double>* dense) const;
+  std::string SaveModelToStringV2(int feature_importance_type) const;
+  bool LoadModelFromStringV2(const char* buffer, size_t len);
+  std::string SaveModelToBinaryV2(int feature_importance_type, bool with_stats, bool with_diagnostics,
+                                  bool f32_leaves, int compress_level) const;
+  bool LoadModelFromBinaryV2(const char* buffer, size_t len);
 
   CompositeKind kind_ = CompositeKind::kAdditiveResidual;
   int num_raw_features_ = 0;
@@ -291,10 +386,11 @@ class CompositeBoosting final : public Boosting {
   std::unique_ptr<GBDT> primary_;
   std::unique_ptr<GBDT> secondary_;
 
-  // kAdditiveResidual fields
+  // kAdditiveResidual & kHybridAdditive linear-tree clip/weight fields
   bool has_clip_bounds_ = false;
   double clip_lo_ = 0.0;
   double clip_hi_ = 0.0;
+  double linear_weight_ = 1.0;
   double fallback_intercept_ = 0.0;
 
   // kL2ResidualStack fields
@@ -302,6 +398,14 @@ class CompositeBoosting final : public Boosting {
   double l2_intercept_ = 0.0;
   std::vector<double> l2_weights_;
   std::vector<int32_t> l2_top_col_indices_;
+
+  // kHybridAdditive fields
+  std::vector<HybridLog1pTerm> log1p_terms_;
+  std::unique_ptr<HybridRFFTerm> rff_term_;
+  std::vector<HybridNeuralTerm> neural_terms_;
+  double hybrid_scalar_intercept_ = 0.0;
+  std::vector<double> hybrid_class_intercepts_;
+  double temperature_ = 1.0;
 
   PredictionEarlyStopInstance no_early_stop_ =
       CreatePredictionEarlyStopInstance("none", PredictionEarlyStopConfig());

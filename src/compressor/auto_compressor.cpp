@@ -609,6 +609,7 @@ void AutoCompressorModel::BuildCpuBackendLocked() {
   lossless_payload_.clear();
   comp_primary_.reset();
   comp_secondary_.reset();
+  comp_log1p_.clear();
 
   compressed_size_bytes_ = original_size_bytes_;
 
@@ -632,6 +633,22 @@ void AutoCompressorModel::BuildCpuBackendLocked() {
       Booster s_wrap(comp->secondary_gbdt()->Clone(0, -1));
       comp_secondary_ = CompressAuto(s_wrap, sub_cfg, nullptr);
       comp_bytes += comp_secondary_->compressed_size_bytes_;
+    }
+    if (comp->kind() == CompositeKind::kHybridAdditive) {
+      const auto& log_terms = comp->hybrid_log1p_terms();
+      comp_log1p_.reserve(log_terms.size());
+      for (const auto& lt : log_terms) {
+        Booster l_wrap(lt.booster->Clone(0, -1));
+        auto cm = CompressAuto(l_wrap, sub_cfg, nullptr);
+        comp_bytes += cm->compressed_size_bytes_;
+        comp_log1p_.push_back(std::move(cm));
+      }
+      if (const HybridRFFTerm* rff = comp->hybrid_rff_term()) {
+        comp_bytes += static_cast<int64_t>(rff->model->ToBytes().size());
+      }
+      for (const auto& nt : comp->hybrid_neural_terms()) {
+        comp_bytes += static_cast<int64_t>(nt.model->ToBytes().size());
+      }
     }
     compressed_size_bytes_ = (comp_bytes > 0) ? comp_bytes : original_size_bytes_;
     return;
@@ -801,6 +818,147 @@ bool AutoCompressorModel::EnsureGpuBackend() const {
   }
 }
 
+namespace {
+
+template <typename ScalarT, typename SubPredictFn>
+void EvalHybridCompositeCompressed(const CompositeBoosting& comp,
+                                   const AutoCompressorModel* comp_primary,
+                                   const AutoCompressorModel* comp_secondary,
+                                   const std::vector<std::unique_ptr<AutoCompressorModel>>& comp_log1p,
+                                   const ScalarT* data,
+                                   int64_t num_rows,
+                                   int32_t num_cols,
+                                   int C,
+                                   bool raw_score,
+                                   int eff_threads,
+                                   SubPredictFn&& predict_sub,
+                                   double* out) {
+  const size_t n_elems = static_cast<size_t>(num_rows) * static_cast<size_t>(C);
+  bool has_acc = false;
+  if (comp_primary != nullptr) {
+    predict_sub(*comp_primary, data, num_rows, num_cols, eff_threads, out);
+    has_acc = true;
+  }
+  std::vector<double> tmp_raw;
+  if (comp_secondary != nullptr) {
+    tmp_raw.resize(n_elems);
+    predict_sub(*comp_secondary, data, num_rows, num_cols, eff_threads, tmp_raw.data());
+    const bool clip = comp.has_clip_bounds();
+    const double clo = comp.clip_lo();
+    const double chi = comp.clip_hi();
+    const double lw = comp.linear_weight();
+    for (size_t i = 0; i < n_elems; ++i) {
+      double v = tmp_raw[i];
+      if (clip) {
+        if (v < clo) v = clo;
+        if (v > chi) v = chi;
+      }
+      const double term = (lw == 1.0) ? v : (lw * v);
+      out[i] = has_acc ? (out[i] + term) : term;
+    }
+    has_acc = true;
+  }
+  const auto& log_terms = comp.hybrid_log1p_terms();
+  for (size_t li = 0; li < log_terms.size(); ++li) {
+    const auto& lt = log_terms[li];
+    if (lt.weight == 0.0) continue;
+    tmp_raw.resize(static_cast<size_t>(num_rows));
+    predict_sub(*comp_log1p[li], data, num_rows, num_cols, eff_threads, tmp_raw.data());
+    for (int64_t r = 0; r < num_rows; ++r) {
+      double z = tmp_raw[static_cast<size_t>(r)];
+      if (z < lt.z_lo) z = lt.z_lo;
+      if (z > lt.z_hi) z = lt.z_hi;
+      const double y_inv = lt.weight * (std::exp(z) * lt.smearing - 1.0);
+      out[r] = has_acc ? (out[r] + y_inv) : y_inv;
+    }
+    has_acc = true;
+  }
+  if (const HybridRFFTerm* rff = comp.hybrid_rff_term()) {
+    if (rff->weight != 0.0) {
+      const int32_t d_rff = rff->model->n_cols;
+      std::vector<float> rff_x(static_cast<size_t>(num_rows) * static_cast<size_t>(d_rff));
+      for (int64_t r = 0; r < num_rows; ++r) {
+        const ScalarT* src = data + static_cast<size_t>(r) * static_cast<size_t>(num_cols);
+        float* dst = rff_x.data() + static_cast<size_t>(r) * static_cast<size_t>(d_rff);
+        for (int32_t j = 0; j < d_rff; ++j) {
+          dst[j] = static_cast<float>(src[rff->col_indices[static_cast<size_t>(j)]]);
+        }
+      }
+      tmp_raw.resize(n_elems);
+      rff->model->PredictRaw(rff_x.data(), num_rows, eff_threads, tmp_raw.data());
+      for (size_t i = 0; i < n_elems; ++i) {
+        const double term = rff->weight * tmp_raw[i];
+        out[i] = has_acc ? (out[i] + term) : term;
+      }
+      has_acc = true;
+    }
+  }
+  for (const auto& nt : comp.hybrid_neural_terms()) {
+    if (nt.weight == 0.0) continue;
+    const int32_t n_num = nt.model->n_num;
+    const int32_t n_cat = nt.model->n_cat;
+    std::vector<float> x_num;
+    std::vector<int32_t> x_cat;
+    if (n_num > 0) {
+      x_num.resize(static_cast<size_t>(num_rows) * static_cast<size_t>(n_num));
+      for (int64_t r = 0; r < num_rows; ++r) {
+        const ScalarT* src = data + static_cast<size_t>(r) * static_cast<size_t>(num_cols);
+        float* dst = x_num.data() + static_cast<size_t>(r) * static_cast<size_t>(n_num);
+        for (int32_t j = 0; j < n_num; ++j) {
+          dst[j] = static_cast<float>(src[nt.num_col_indices[static_cast<size_t>(j)]]);
+        }
+      }
+    }
+    if (n_cat > 0) {
+      x_cat.resize(static_cast<size_t>(num_rows) * static_cast<size_t>(n_cat));
+      for (int64_t r = 0; r < num_rows; ++r) {
+        const ScalarT* src = data + static_cast<size_t>(r) * static_cast<size_t>(num_cols);
+        int32_t* dst = x_cat.data() + static_cast<size_t>(r) * static_cast<size_t>(n_cat);
+        for (int32_t j = 0; j < n_cat; ++j) {
+          const double v = static_cast<double>(src[nt.cat_col_indices[static_cast<size_t>(j)]]);
+          dst[j] = (std::isfinite(v) && v >= 0.0 && v <= 2147483647.0) ? static_cast<int32_t>(std::rint(v)) : -1;
+        }
+      }
+    }
+    tmp_raw.resize(n_elems);
+    PredictNeuralTabular(*nt.model, n_num > 0 ? x_num.data() : nullptr, num_rows, n_num,
+                         n_cat > 0 ? x_cat.data() : nullptr, n_cat, /*use_cuda=*/0, eff_threads,
+                         static_cast<int64_t>(n_elems), tmp_raw.data());
+    for (size_t i = 0; i < n_elems; ++i) {
+      const double term = nt.weight * tmp_raw[i];
+      out[i] = has_acc ? (out[i] + term) : term;
+    }
+    has_acc = true;
+  }
+  const auto& ci = comp.hybrid_class_intercepts();
+  const double si = comp.hybrid_scalar_intercept();
+  if (!has_acc) {
+    if (!ci.empty()) {
+      for (int64_t r = 0; r < num_rows; ++r) {
+        std::memcpy(out + static_cast<size_t>(r) * static_cast<size_t>(C),
+                    ci.data(), static_cast<size_t>(C) * sizeof(double));
+      }
+    } else {
+      std::fill(out, out + n_elems, si);
+    }
+  } else {
+    if (!ci.empty()) {
+      for (int64_t r = 0; r < num_rows; ++r) {
+        double* row_out = out + static_cast<size_t>(r) * static_cast<size_t>(C);
+        for (int c = 0; c < C; ++c) row_out[c] += ci[static_cast<size_t>(c)];
+      }
+    } else if (si != 0.0) {
+      for (size_t i = 0; i < n_elems; ++i) out[i] += si;
+    }
+  }
+  if (!raw_score && comp.temperature() != 1.0) {
+    const double temp = comp.temperature();
+    for (size_t i = 0; i < n_elems; ++i) out[i] /= temp;
+  }
+}
+
+}  // namespace
+
 void AutoCompressorModel::PredictCpuFloat32(const float* data,
                                             int64_t num_rows,
                                             int32_t num_cols,
@@ -884,7 +1042,7 @@ void AutoCompressorModel::PredictCpuFloat32(const float* data,
           }
           out[i] += v;
         }
-      } else {
+      } else if (comp->kind() == CompositeKind::kL2ResidualStack) {
         // kL2ResidualStack: multi-threaded compressed L1 -> parallel meta assembly -> compressed L2 residual -> combine.
         const int K = static_cast<int>(comp->l2_weights().size());
         const auto& top_cols = comp->l2_top_col_indices();
@@ -919,6 +1077,14 @@ void AutoCompressorModel::PredictCpuFloat32(const float* data,
             out[base + r] = ((sig_scale != 1.0) ? (z_l1 / sig_scale) : z_l1) + delta_buf[static_cast<size_t>(r)];
           }
         }
+      } else if (comp->kind() == CompositeKind::kHybridAdditive) {
+        EvalHybridCompositeCompressed(
+            *comp, comp_primary_.get(), comp_secondary_.get(), comp_log1p_,
+            data, num_rows, num_cols, C, raw_score, eff_threads,
+            [](const AutoCompressorModel& sub, const float* d, int64_t nr, int32_t nc, int nt, double* dst) {
+              sub.PredictFloat32(d, nr, nc, true, nt, 1, false, nullptr, nullptr, dst);
+            },
+            out);
       }
       if (!raw_score && comp->objective_function() != nullptr) {
         const ObjectiveFunction* obj = comp->objective_function();
@@ -1013,7 +1179,7 @@ void AutoCompressorModel::PredictCpuFloat64(const double* data,
           }
           out[i] += v;
         }
-      } else {
+      } else if (comp->kind() == CompositeKind::kL2ResidualStack) {
         const int K = static_cast<int>(comp->l2_weights().size());
         const auto& top_cols = comp->l2_top_col_indices();
         const int n_top = static_cast<int>(top_cols.size());
@@ -1047,6 +1213,14 @@ void AutoCompressorModel::PredictCpuFloat64(const double* data,
             out[base + r] = ((sig_scale != 1.0) ? (z_l1 / sig_scale) : z_l1) + delta_buf[static_cast<size_t>(r)];
           }
         }
+      } else if (comp->kind() == CompositeKind::kHybridAdditive) {
+        EvalHybridCompositeCompressed(
+            *comp, comp_primary_.get(), comp_secondary_.get(), comp_log1p_,
+            data, num_rows, num_cols, C, raw_score, eff_threads,
+            [](const AutoCompressorModel& sub, const double* d, int64_t nr, int32_t nc, int nt, double* dst) {
+              sub.PredictFloat64(d, nr, nc, true, nt, 1, false, nullptr, nullptr, dst);
+            },
+            out);
       }
       if (!raw_score && comp->objective_function() != nullptr) {
         const ObjectiveFunction* obj = comp->objective_function();
@@ -1553,18 +1727,30 @@ std::unique_ptr<AutoCompressorModel> CompressAuto(const Booster& ref_booster,
       total_nodes += s_prof.total_nodes;
       total_leaves += s_prof.total_leaves;
     }
+    for (const auto& lt : comp->hybrid_log1p_terms()) {
+      if (lt.booster != nullptr) {
+        const StructureProfile l_prof = InspectProfile(*lt.booster);
+        total_nodes += l_prof.total_nodes;
+        total_leaves += l_prof.total_leaves;
+      }
+    }
     model->BuildCpuBackendLocked();
     model->compress_time_s_ =
         std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     if (out_compress_time_s != nullptr) {
       *out_compress_time_s = model->compress_time_s_;
     }
+    const char* ckind_name = "additive_residual";
+    if (comp->kind() == CompositeKind::kL2ResidualStack) {
+      ckind_name = "l2_residual_stack";
+    } else if (comp->kind() == CompositeKind::kHybridAdditive) {
+      ckind_name = "hybrid_additive";
+    }
     std::ostringstream plan;
     plan << "{\"mode\":\"" << ModeName(model->mode_) << "\",\"goal\":\"" << GoalName(model->goal_)
          << "\",\"device_policy\":\"cpu\",\"cpu_method\":\"composite\",\"gpu_method\":\"none\""
          << ",\"crossover_rows\":null"
-         << ",\"composite_kind\":\""
-         << (comp->kind() == CompositeKind::kL2ResidualStack ? "l2_residual_stack" : "additive_residual")
+         << ",\"composite_kind\":\"" << ckind_name
          << "\",\"num_features\":" << model->num_features_
          << ",\"num_trees\":" << model->num_trees_
          << ",\"num_class\":" << model->num_class_
