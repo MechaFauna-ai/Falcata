@@ -310,31 +310,22 @@ def test_multigpu_empty_bag_and_renew_output_guards(capfd):
         )
         assert np.all(np.isfinite(model.predict(X)))
 
-    # A two-GPU request can fall back when NCCL is unavailable. In that case RF/DART
-    # correctly use the single-GPU renewal path; the unsupported-path error applies
-    # only when NCCL actually selects multi-GPU training.
+    # Renewal is now supported on both single-GPU and multi-GPU for GBDT, RF, and DART.
     for boosting, extra in [
+        ("gbdt", {}),
         ("rf", {"bagging_fraction": 0.8, "bagging_freq": 1}),
         ("dart", {}),
     ]:
-        try:
-            model = flc.train(
-                {
-                    "device_type": "cuda",
-                    "num_gpu": 2,
-                    "boosting": boosting,
-                    "objective": "regression_l1",
-                    "verbose": 1,
-                    **extra,
-                },
-                ds,
-                num_boost_round=2,
-            )
-        except flc.basic.FalcataError as exc:
-            error = exc
-        else:
-            error = None
-            assert "Falling back to a single GPU." in capfd.readouterr().out
-            assert np.all(np.isfinite(model.predict(X)))
-        if error is not None:
-            assert "does not support objectives requiring leaf output renewal" in str(error)
+        model = flc.train(
+            {
+                "device_type": "cuda",
+                "num_gpu": 2,
+                "boosting": boosting,
+                "objective": "regression_l1",
+                "verbose": -1,
+                **extra,
+            },
+            ds,
+            num_boost_round=2,
+        )
+        assert np.all(np.isfinite(model.predict(X)))

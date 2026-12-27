@@ -14,11 +14,13 @@
 
 #include <algorithm>
 #include <memory>
+#include <string>
 #include <utility>
 #include <vector>
 
 #include <Falcata/cuda/cuda_bagging.hpp>
 #include <Falcata/cuda/cuda_objective_function.hpp>
+#include <Falcata/cuda/cuda_row_mult.hpp>
 #include "cuda_score_updater.hpp"
 #include "nccl_row_split.hpp"
 #include "../../objective/cuda/cuda_survival_objective.hpp"
@@ -54,7 +56,8 @@ class NCCLGBDTComponent: public NCCLInfo {
   // rank's Dataset gets the same value, so every rank lays out the same row-wise bin (Dataset::SetDenseRowDataFits).
   // num_ranks: the ranks that train on this machine (NCCLTopology::num_gpu()), over which the rows are split.
   void Init(const Config* config, const Dataset* train_data, const int num_tree_per_iteration, const bool boosting_on_gpu, const bool is_constant_hessian,
-            const bool dense_rowdata_fits, const int num_ranks, FeatureParallelMergeState* fp_state = nullptr) {
+            const bool dense_rowdata_fits, const int num_ranks, FeatureParallelMergeState* fp_state = nullptr,
+            const Json* forced_splits_json = nullptr) {
     if (fp_state != nullptr) {
       // feature-parallel: every rank holds the FULL row set; the parallelism
       // is over feature stripes inside the tree learner
@@ -90,6 +93,7 @@ class NCCLGBDTComponent: public NCCLInfo {
     const size_t grad_elems = static_cast<size_t>(num_data_in_gpu_) * static_cast<size_t>(num_tree_per_iteration);
     gradients_.reset(new CUDAVector<score_t>(grad_elems));
     hessians_.reset(new CUDAVector<score_t>(grad_elems));
+    num_tree_per_iteration_ = num_tree_per_iteration;
     local_bag_cnt_ = num_data_in_gpu_;
     bagging_active_ = false;
     tree_learner_.reset(new CUDASingleGPUTreeLearner(config, boosting_on_gpu));
@@ -113,6 +117,9 @@ class NCCLGBDTComponent: public NCCLInfo {
       }
     }
     tree_learner_->Init(dataset_.get(), is_constant_hessian);
+    if (forced_splits_json != nullptr && !forced_splits_json->is_null()) {
+      tree_learner_->SetForcedSplit(forced_splits_json);
+    }
   }
 
   data_size_t DrawPhiloxBag(const double bagging_fraction, const int iter, const int seed,
@@ -164,6 +171,140 @@ class NCCLGBDTComponent: public NCCLInfo {
     tree_learner_->SetNCCLGlobalBagCount(global_bag_cnt);
   }
 
+  void SetRFInitScores(const std::vector<double>& init_scores) {
+    const int num_trees = static_cast<int>(init_scores.size());
+    const size_t total = static_cast<size_t>(num_data_in_gpu_) * static_cast<size_t>(num_trees);
+    cuda_rf_init_score_.Resize(total);
+    for (int j = 0; j < num_trees; ++j) {
+      LaunchFillDoubleKernel(
+          cuda_rf_init_score_.RawData() + static_cast<size_t>(j) * static_cast<size_t>(num_data_in_gpu_),
+          init_scores[static_cast<size_t>(j)], static_cast<size_t>(num_data_in_gpu_));
+    }
+    SynchronizeCUDADevice(__FILE__, __LINE__);
+  }
+
+  const double* rf_init_score(const int class_id) const {
+    return cuda_rf_init_score_.RawDataReadOnly() + NCCLClassMajorOffset(class_id, num_data_in_gpu_);
+  }
+
+  const double* rf_init_score_all() const {
+    return cuda_rf_init_score_.RawDataReadOnly();
+  }
+
+  void ApplyLangevinNoise(const double noise_std, const int iter, const int seed, const bool feature_parallel) {
+    const label_t* cuda_w =
+        (dataset_ != nullptr && dataset_->metadata().cuda_metadata() != nullptr)
+            ? dataset_->metadata().cuda_metadata()->cuda_weights()
+            : nullptr;
+    const data_size_t row_offset = feature_parallel ? 0 : data_start_index_;
+    CUDALangevinAddNoise(num_data_in_gpu_, num_tree_per_iteration_, noise_std, iter, seed,
+                         cuda_w, gradients_->RawData(), row_offset);
+  }
+
+  void InitNesterovBuffers() {
+    nesterov_g_train_.reset(new CUDAScoreUpdater(dataset_.get(), num_tree_per_iteration_, true));
+    nesterov_f_prev_train_.reset(new CUDAScoreUpdater(dataset_.get(), num_tree_per_iteration_, true));
+    nesterov_g_train_->CopyFrom(*train_score_updater_);
+    nesterov_f_prev_train_->CopyFrom(*train_score_updater_);
+  }
+
+  void ResetNesterovBuffers() {
+    nesterov_g_train_.reset();
+    nesterov_f_prev_train_.reset();
+    nesterov_raw_grad_.Clear();
+  }
+
+  void SnapshotNesterovRawGrad() {
+    const size_t n = gradients_->Size();
+    if (nesterov_raw_grad_.Size() < n) {
+      nesterov_raw_grad_.Resize(n);
+    }
+    if (n > 0) {
+      CopyFromCUDADeviceToCUDADevice<score_t>(nesterov_raw_grad_.RawData(), gradients_->RawDataReadOnly(),
+                                              n, __FILE__, __LINE__);
+    }
+  }
+
+  CUDAScoreUpdater* nesterov_g_train() { return nesterov_g_train_.get(); }
+  CUDAScoreUpdater* nesterov_f_prev_train() { return nesterov_f_prev_train_.get(); }
+  const score_t* nesterov_raw_grad() const { return nesterov_raw_grad_.RawDataReadOnly(); }
+
+  data_size_t SetRowMult(const uint8_t* local_row_mult) {
+    if (local_row_mult == nullptr) {
+      has_row_mult_ = false;
+      row_mult_has_gt1_ = false;
+      row_mult_first_active_ = 0;
+      cuda_row_mult_.Clear();
+      cuda_row_mult_eff_.Clear();
+      if (objective_function_ != nullptr) {
+        objective_function_->InvalidateConstHessCache();
+      }
+      return num_data_in_gpu_;
+    }
+    has_row_mult_ = true;
+    row_mult_has_gt1_ = false;
+    row_mult_first_active_ = 0;
+    data_size_t active = 0;
+    bool found_first = false;
+    for (data_size_t i = 0; i < num_data_in_gpu_; ++i) {
+      if (local_row_mult[i] > 0) {
+        if (!found_first) {
+          row_mult_first_active_ = i;
+          found_first = true;
+        }
+        if (local_row_mult[i] > 1) {
+          row_mult_has_gt1_ = true;
+        }
+        ++active;
+      }
+    }
+    cuda_row_mult_.Resize(static_cast<size_t>(num_data_in_gpu_));
+    if (num_data_in_gpu_ > 0) {
+      CopyFromHostToCUDADevice<uint8_t>(cuda_row_mult_.RawData(), local_row_mult,
+                                        static_cast<size_t>(num_data_in_gpu_), __FILE__, __LINE__);
+    }
+    if (objective_function_ != nullptr) {
+      objective_function_->InvalidateConstHessCache();
+    }
+    return active;
+  }
+
+  void SetEffectiveRowMult(const std::vector<uint8_t>& eff_mult, const data_size_t first_active) {
+    row_mult_first_active_ = first_active;
+    cuda_row_mult_eff_.Resize(static_cast<size_t>(num_data_in_gpu_));
+    if (num_data_in_gpu_ > 0) {
+      CopyFromHostToCUDADevice<uint8_t>(cuda_row_mult_eff_.RawData(), eff_mult.data(),
+                                        static_cast<size_t>(num_data_in_gpu_), __FILE__, __LINE__);
+    }
+  }
+
+  void ApplyRowMultToGradients() {
+    if (!has_row_mult_) {
+      return;
+    }
+    if (local_bag_cnt_ <= 0) {
+      // Zero excluded rank's gradients/hessians so cross-rank quantization max(|g|)/max(|h|)
+      // AllReduce is unaffected by excluded rows on an empty shard.
+      const size_t total = static_cast<size_t>(num_data_in_gpu_) * static_cast<size_t>(num_tree_per_iteration_);
+      if (total > 0) {
+        SetCUDAMemory<score_t>(gradients_->RawData(), 0, total, __FILE__, __LINE__);
+        SetCUDAMemory<score_t>(hessians_->RawData(), 0, total, __FILE__, __LINE__);
+      }
+      return;
+    }
+    const uint8_t* mult_ptr =
+        (cuda_row_mult_eff_.Size() == static_cast<size_t>(num_data_in_gpu_))
+            ? cuda_row_mult_eff_.RawDataReadOnly()
+            : cuda_row_mult_.RawDataReadOnly();
+    CUDAApplyRowMultToGradHess(mult_ptr, num_data_in_gpu_, row_mult_first_active_,
+                               num_tree_per_iteration_, gradients_->RawData(), hessians_->RawData(),
+                               &cuda_row_mult_fill_scratch_);
+  }
+
+  bool has_row_mult() const { return has_row_mult_; }
+  bool row_mult_has_gt1() const { return row_mult_has_gt1_; }
+  const uint8_t* cuda_row_mult() const { return cuda_row_mult_.RawDataReadOnly(); }
+
   void RestoreOriginalColumnView() const {
     if (dataset_ != nullptr && dataset_->has_cuda_column_data()) {
       CUDAColumnData* columns = const_cast<CUDAColumnData*>(dataset_->cuda_column_data());
@@ -192,6 +333,45 @@ class NCCLGBDTComponent: public NCCLInfo {
   Tree* rank_model(const size_t idx) { return rank_models_[idx].get(); }
   size_t num_rank_models() const { return rank_models_.size(); }
 
+  void ResetObjective(const Config* config, const Dataset* global_train_data, const bool feature_parallel) {
+    if (config->objective == std::string("none") || config->objective == std::string("custom")) {
+      objective_function_.reset(nullptr);
+      return;
+    }
+    objective_function_.reset(ObjectiveFunction::CreateObjectiveFunctionCUDA(config->objective, *config));
+    if (objective_function_ != nullptr) {
+      if (!feature_parallel) {
+        objective_function_->SetNCCLInfo(nccl_communicator_, nccl_gpu_rank_, local_gpu_rank_, gpu_device_id_,
+                                         global_train_data->num_data());
+      }
+      objective_function_->Init(dataset_->metadata(), dataset_->num_data());
+      if (!feature_parallel) {
+        if (auto* cox_obj = dynamic_cast<CUDASurvivalCoxLoss*>(objective_function_.get())) {
+          cox_obj->InitGlobalTimeGrid(global_train_data->metadata(), global_train_data->num_data(),
+                                      data_start_index_, num_data_in_gpu_);
+        }
+      }
+    }
+  }
+
+  void ResetConfig(const Config* config) {
+    if (tree_learner_ != nullptr) {
+      tree_learner_->ResetConfig(config);
+    }
+  }
+
+  void ResetIsConstantHessian(const bool is_constant_hessian) {
+    if (tree_learner_ != nullptr) {
+      tree_learner_->ResetIsConstantHessian(is_constant_hessian);
+    }
+  }
+
+  void InvalidateConstHessCache() {
+    if (objective_function_ != nullptr) {
+      objective_function_->InvalidateConstHessCache();
+    }
+  }
+
   ObjectiveFunction* objective_function() { return objective_function_.get(); }
 
   ScoreUpdater* train_score_updater() { return train_score_updater_.get(); }
@@ -219,8 +399,19 @@ class NCCLGBDTComponent: public NCCLInfo {
  private:
   std::unique_ptr<ObjectiveFunction> objective_function_;
   std::unique_ptr<ScoreUpdater> train_score_updater_;
+  std::unique_ptr<CUDAScoreUpdater> nesterov_g_train_;
+  std::unique_ptr<CUDAScoreUpdater> nesterov_f_prev_train_;
+  CUDAVector<score_t> nesterov_raw_grad_;
+  CUDAVector<double> cuda_rf_init_score_;
   std::unique_ptr<CUDAVector<score_t>> gradients_;
   std::unique_ptr<CUDAVector<score_t>> hessians_;
+  CUDAVector<uint8_t> cuda_row_mult_;
+  CUDAVector<uint8_t> cuda_row_mult_eff_;
+  CUDAVector<score_t> cuda_row_mult_fill_scratch_;
+  bool has_row_mult_ = false;
+  bool row_mult_has_gt1_ = false;
+  data_size_t row_mult_first_active_ = 0;
+  int num_tree_per_iteration_ = 1;
   std::unique_ptr<Dataset> dataset_;
   std::unique_ptr<CUDASingleGPUTreeLearner> tree_learner_;
   std::unique_ptr<Tree> new_tree_;

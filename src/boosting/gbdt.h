@@ -1006,7 +1006,7 @@ class GBDT : public GBDTBase {
   /*! \brief Scale existing trees (lazily in O(1) log-space) and score updaters by factor.
    *  Must set has_pending_lazy_shrink_ BEFORE calling InvalidateFlatForest() so concurrent
    *  flat-forest builders always observe pending shrinkage. */
-  void ScaleExistingModel(double factor);
+  virtual void ScaleExistingModel(double factor);
 
   /*! \brief Materialize any deferred lazy model_shrink_rate scaling onto stored trees (thread-safe).
    *  Acquires instance_mutex_ (non-recursive); callers MUST NOT hold instance_mutex_. */

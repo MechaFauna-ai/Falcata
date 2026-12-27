@@ -148,7 +148,8 @@ void CUDALangevinAddNoise(data_size_t num_data,
                           int iter,
                           int seed,
                           const label_t* cuda_weights,
-                          score_t* cuda_gradients);
+                          score_t* cuda_gradients,
+                          data_size_t row_offset = 0);
 
 }  // namespace Falcata
 

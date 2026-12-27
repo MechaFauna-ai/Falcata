@@ -133,11 +133,37 @@ class FeatureParallelMergeState {
     return a.threshold < b.threshold;
   }
 
+  /*! \brief broadcast a forced split computed by the rank owning the feature
+   *  to all sibling ranks. Exactly one rank (or none, if the feature was not
+   *  available on any rank) sets is_owner=true. */
+  void BroadcastForcedSplit(const int rank, const int leaf_index, const bool is_owner, CUDASplitInfo* info) {
+    if (rank == 0) {
+      forced_split_valid_ = false;
+    }
+    Arrive(/*phase=*/3, leaf_index, 0);
+    if (is_owner) {
+      forced_split_info_ = *info;
+      forced_split_valid_ = true;
+    }
+    Arrive(/*phase=*/4, leaf_index, 0);
+    if (!is_owner) {
+      if (forced_split_valid_) {
+        *info = forced_split_info_;
+      } else {
+        info->is_valid = false;
+        info->gain = kMinScore;
+      }
+    }
+    Arrive(/*phase=*/5, leaf_index, 0);
+  }
+
  private:
   const int num_ranks_;
   std::vector<const std::vector<CUDASplitInfo>*> rank_bufs_;
   std::vector<const std::vector<std::vector<uint32_t>>*> rank_cat_inner_;
   std::vector<const std::vector<std::vector<int>>*> rank_cat_real_;
+  CUDASplitInfo forced_split_info_;
+  bool forced_split_valid_ = false;
   std::mutex mutex_;
   std::condition_variable cv_;
   int arrived_ = 0;

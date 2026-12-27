@@ -1103,7 +1103,8 @@ __global__ void LangevinAddNoiseKernel(const data_size_t num_data,
                                        const int iter,
                                        const uint32_t seed,
                                        const label_t* __restrict__ weights,
-                                       score_t* __restrict__ gradients) {
+                                       score_t* __restrict__ gradients,
+                                       const data_size_t row_offset) {
   const int64_t total = static_cast<int64_t>(num_data) * static_cast<int64_t>(num_planes);
   const int64_t stride = static_cast<int64_t>(gridDim.x) * static_cast<int64_t>(blockDim.x);
   for (int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x; idx < total; idx += stride) {
@@ -1113,7 +1114,7 @@ __global__ void LangevinAddNoiseKernel(const data_size_t num_data,
       continue;
     }
     const uint4 rand = BagPhilox10(
-        make_uint4(static_cast<uint32_t>(row), static_cast<uint32_t>(iter), static_cast<uint32_t>(plane), 0x4C414E47u),
+        make_uint4(static_cast<uint32_t>(row + row_offset), static_cast<uint32_t>(iter), static_cast<uint32_t>(plane), 0x4C414E47u),
         make_uint2(seed, 0x9E3779B9u));
     const double u1 = (static_cast<double>(rand.x >> 8) + 0.5) * 5.9604644775390625e-08;
     const double u2 = static_cast<double>(rand.y >> 8) * 5.9604644775390625e-08;
@@ -1589,7 +1590,8 @@ void CUDALangevinAddNoise(const data_size_t num_data,
                           const int iter,
                           const int seed,
                           const label_t* cuda_weights,
-                          score_t* cuda_gradients) {
+                          score_t* cuda_gradients,
+                          const data_size_t row_offset) {
   if (num_data <= 0 || num_planes <= 0 || noise_std <= 0.0) {
     return;
   }
@@ -1598,7 +1600,7 @@ void CUDALangevinAddNoise(const data_size_t num_data,
   const int64_t raw_blocks = (total + kBlock - 1) / kBlock;
   const int num_blocks = static_cast<int>(std::min<int64_t>(raw_blocks, 65535));
   LangevinAddNoiseKernel<<<num_blocks, kBlock>>>(
-      num_data, num_planes, noise_std, iter, static_cast<uint32_t>(seed), cuda_weights, cuda_gradients);
+      num_data, num_planes, noise_std, iter, static_cast<uint32_t>(seed), cuda_weights, cuda_gradients, row_offset);
   CUDASUCCESS_OR_FATAL(cudaGetLastError());
 }
 
