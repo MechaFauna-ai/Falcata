@@ -12,6 +12,7 @@
 #include <cctype>
 #include <cerrno>
 #include <cstdlib>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -174,15 +175,31 @@ bool* FalcataPlan::KeySlot(const std::string& key) {
   return nullptr;
 }
 
+namespace {
+// Never destroyed: readers (e.g. AllocatePinnedHost / CUDADeviceSharesHostMemory) may run during shutdown.
+std::mutex& GlobalPlanMutex() {
+  static std::mutex* mu = new std::mutex();
+  return *mu;
+}
+}  // namespace
+
 FalcataPlan& FalcataPlan::Mutable() {
   static FalcataPlan plan;
   return plan;
 }
 
+bool FalcataPlan::ReadUnifiedMemory() {
+  std::lock_guard<std::mutex> lock(GlobalPlanMutex());
+  return Mutable().unified_memory;
+}
+
 void FalcataPlan::ResolveFromConfig(const Config& config) {
   bool overridden = false;
   const FalcataPlan plan = FromConfig(config, &overridden);
-  Mutable() = plan;
+  {
+    std::lock_guard<std::mutex> lock(GlobalPlanMutex());
+    Mutable() = plan;
+  }
   if (overridden) {
     Log::Info("cuda_plan: hybrid=%d one_sync=%d device_tree=%d "
               "compact_quant=%d row_batch=%d fast_rowdata=%d rowdata_4bit=%d "

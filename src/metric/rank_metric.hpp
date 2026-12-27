@@ -22,11 +22,11 @@ class NDCGMetric:public Metric {
   explicit NDCGMetric(const Config& config) {
     // get eval position
     eval_at_ = config.eval_at;
-    auto label_gain = config.label_gain;
+    label_gain_ = config.label_gain;
     DCGCalculator::DefaultEvalAt(&eval_at_);
-    DCGCalculator::DefaultLabelGain(&label_gain);
+    DCGCalculator::DefaultLabelGain(&label_gain_);
     // initialize DCG calculator
-    DCGCalculator::Init(label_gain);
+    DCGCalculator::Init(label_gain_);
   }
 
   ~NDCGMetric() {
@@ -41,7 +41,7 @@ class NDCGMetric:public Metric {
     label_ = metadata.label();
     num_queries_ = metadata.num_queries();
     DCGCalculator::CheckMetadata(metadata, num_queries_);
-    DCGCalculator::CheckLabel(label_, num_data_);
+    DCGCalculator::CheckLabel(label_, num_data_, &label_gain_);
     // get query boundaries
     query_boundaries_ = metadata.query_boundaries();
     if (query_boundaries_ == nullptr) {
@@ -67,7 +67,7 @@ class NDCGMetric:public Metric {
       for (data_size_t i = 0; i < num_queries_; ++i) {
         DCGCalculator::CalMaxDCG(eval_at_, label_ + query_boundaries_[i],
                                  query_boundaries_[i + 1] - query_boundaries_[i],
-                                 &tmp_max_dcg);
+                                 &tmp_max_dcg, &label_gain_);
         double* const dst = inverse_max_dcgs_.data() + static_cast<size_t>(i) * num_eval;
         for (size_t j = 0; j < num_eval; ++j) {
           if (tmp_max_dcg[j] > 0.0f) {
@@ -130,7 +130,7 @@ class NDCGMetric:public Metric {
             // calculate DCG
             const data_size_t start = query_boundaries_[i];
             const data_size_t cnt = query_boundaries_[i + 1] - start;
-            DCGCalculator::CalDCG(eval_at_, label_ + start, score + start, cnt, tmp_dcg, &dcg_ws);
+            DCGCalculator::CalDCG(eval_at_, label_ + start, score + start, cnt, tmp_dcg, &dcg_ws, &label_gain_);
             // calculate NDCG
             for (size_t j = 0; j < num_eval; ++j) {
               local_res[j] += tmp_dcg[j] * query_inv[j];
@@ -176,7 +176,7 @@ class NDCGMetric:public Metric {
             // calculate DCG
             const data_size_t start = query_boundaries_[i];
             const data_size_t cnt = query_boundaries_[i + 1] - start;
-            DCGCalculator::CalDCG(eval_at_, label_ + start, score + start, cnt, tmp_dcg, &dcg_ws);
+            DCGCalculator::CalDCG(eval_at_, label_ + start, score + start, cnt, tmp_dcg, &dcg_ws, &label_gain_);
             // calculate NDCG
             for (size_t j = 0; j < num_eval; ++j) {
               local_res[j] += tmp_dcg[j] * query_inv[j] * q_weight;
@@ -205,6 +205,8 @@ class NDCGMetric:public Metric {
   data_size_t num_data_;
   /*! \brief Pointer of label */
   const label_t* label_;
+  /*! \brief Gain of each label */
+  std::vector<double> label_gain_;
   /*! \brief Name of test set */
   std::vector<std::string> name_;
   /*! \brief Query boundaries information */

@@ -1961,7 +1961,9 @@ FALCATA_C_EXPORT int FLC_EnsembleTrainCPUEx2(
 /*!
  * \brief Extended ``FLC_EnsembleTrainCPUEx2`` adding explicit contiguous training row ranges
  *        (``member_train_starts`` / ``member_train_ends``), ``shared_feature_sampling``,
- *        multiclass support (``valid_metric_kind`` 6=multi_logloss, 7=multi_error), and
+ *        multiclass support (``valid_metric_kind`` 6=multi_logloss, 7=multi_error),
+ *        ranking support (query-group Datasets, ``valid_metric_kind`` 8=ndcg, which requires one
+ *        ``eval_at`` cutoff and folds that keep queries whole), and
  *        ``out_oof_preds_cap`` matching ``FLC_EnsembleTrainCUDAEx3``'s exact ABI.
  * \param train_data Handle of training Dataset.
  * \param base_parameters Space-separated base parameter string shared across members.
@@ -1990,7 +1992,7 @@ FALCATA_C_EXPORT int FLC_EnsembleTrainCPUEx2(
  * \param early_stopping_mode 0=none, 1=mean across folds, 2=per fold.
  * \param return_oof Non-zero to write out-of-fold predictions to ``out_oof_preds``.
  * \param oof_raw_score Non-zero to return raw margins instead of probabilities/transformed predictions.
- * \param valid_metric_kind Validation metric kind (0=l2, 1=rmse, 2=binary_logloss, 3=binary_focal, 6=multi_logloss, 7=multi_error, 9=binary_ap, 10=binary_auc).
+ * \param valid_metric_kind Validation metric kind (0=l2, 1=rmse, 2=binary_logloss, 3=binary_focal, 6=multi_logloss, 7=multi_error, 8=ndcg, 9=binary_ap, 10=binary_auc).
  * \param time_limit_sec Wall-clock budget in seconds (``0`` = unlimited; must be finite and ``>= 0``).
  * \param out_boosters Output array of ``K`` newly allocated ``BoosterHandle``s.
  * \param out_best_iterations Optional length-``K`` output best iteration per member.
@@ -3315,6 +3317,43 @@ FALCATA_C_EXPORT int FLC_BoostersPredictForMatCUDA(int num_jobs,
                                                      int deterministic,
                                                      void* const* out_result,
                                                      int64_t* out_len);
+
+/*!
+ * \brief Predict dense host matrices for multiple boosters on the CPU in a single call.
+ *
+ * Job ``i`` writes exactly what ``FLC_BoosterPredictForMat`` writes for ``handles[i]`` on ``data[i]`` with
+ * ``start_iteration[i]`` and ``num_iteration[i]``. The jobs share the threads (``num_threads``): a job larger than
+ * one thread's share of the call runs on every thread, the others run side by side, one per thread. All distinct
+ * booster handles are shared-locked once in pointer order before execution. Available in every build.
+ *
+ * \param num_jobs Number of prediction jobs (>= 0)
+ * \param handles Array of ``num_jobs`` Booster handles (one Booster may appear in several jobs)
+ * \param data Array of ``num_jobs`` dense host matrix pointers
+ * \param data_type Shared element type (``C_API_DTYPE_FLOAT32`` or ``C_API_DTYPE_FLOAT64``)
+ * \param nrow Array of ``num_jobs`` row counts (>= 0)
+ * \param ncol Array of ``num_jobs`` column counts (>= 0)
+ * \param is_row_major Array of ``num_jobs`` layout flags (1 = C-contiguous row-major, 0 = col-major)
+ * \param predict_type ``C_API_PREDICT_NORMAL`` or ``C_API_PREDICT_RAW_SCORE``
+ * \param start_iteration Array of ``num_jobs`` start iterations
+ * \param num_iteration Array of ``num_jobs`` iteration counts (<= 0 means all)
+ * \param parameter Other parameters for prediction, shared by the jobs (nullable)
+ * \param[out] out_result Array of ``num_jobs`` pre-allocated ``double`` output buffers, which must not overlap
+ * \param[out] out_len Array of ``num_jobs`` output element counts written
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_BoostersPredictForMat(int num_jobs,
+                                               const BoosterHandle* handles,
+                                               const void* const* data,
+                                               int data_type,
+                                               const int32_t* nrow,
+                                               const int32_t* ncol,
+                                               const int* is_row_major,
+                                               int predict_type,
+                                               const int* start_iteration,
+                                               const int* num_iteration,
+                                               const char* parameter,
+                                               double* const* out_result,
+                                               int64_t* out_len);
 
 /*!
  * \brief Predict dense host matrices for multiple boosters on Apple Silicon Metal in a single call.
@@ -11856,5 +11895,91 @@ FALCATA_C_EXPORT int FLC_RangerForestGetTreeInfo(
     uint8_t* out_is_cat_split,
     int32_t* out_leaf_count,
     double* out_node_values);
+/*!
+ * \brief Create a Dataset directly from a packed 1-bit or 2-bit byte buffer (e.g. ``np.packbits``)
+ *        without ever expanding values to bytes or floats on the host.
+ *
+ * \param data             Packed byte buffer
+ * \param nrow             Number of samples (rows)
+ * \param ncol             Number of features (columns)
+ * \param bits_per_value   Bit width per value: ``1`` (8 values/byte) or ``2`` (4 values/byte)
+ * \param row_major        ``1`` if each row is packed contiguously; ``0`` if each column is packed contiguously
+ * \param bitorder_msb     ``1`` for big-endian bit order (``np.packbits(..., bitorder='big')``); ``0`` for little-endian
+ * \param missing_code     For 2-bit inputs, raw code in ``{0,1,2,3}`` representing NaN (e.g. ``3``), or ``-1`` for none
+ * \param parameters       Optional Falcata Dataset parameters string (e.g. ``"device_type=cuda"``)
+ * \param[out] out         Created DatasetHandle
+ * \return 0 on success, -1 on error
+ */
+FALCATA_C_EXPORT int FLC_DatasetCreateFromPackedBits(const uint8_t* data,
+                                                     int32_t nrow,
+                                                     int32_t ncol,
+                                                     int32_t bits_per_value,
+                                                     int32_t row_major,
+                                                     int32_t bitorder_msb,
+                                                     int32_t missing_code,
+                                                     const char* parameters,
+                                                     DatasetHandle* out);
+
+/*!
+ * \brief Create a Dataset directly from a PLINK 1 ``.bed`` file (+ optional ``.bim``/``.fam``)
+ *        without expanding 2-bit genotypes to bytes on the host.
+ *
+ * \param bed_path         Path to ``.bed`` file
+ * \param bim_path         Optional path to ``.bim`` file (NULL/"" to infer variant count from ``.bed`` size)
+ * \param fam_path         Optional path to ``.fam`` file (NULL/"" if ``n_samples`` is provided)
+ * \param n_samples        Sample count (``<= 0`` to infer from ``.fam``)
+ * \param n_variants       Variant count (``<= 0`` to infer from ``.bim`` or ``.bed`` file size)
+ * \param a1_dosage        ``0`` for ALT/A2 dosage (00->0, 10->1, 11->2, 01->NaN); ``1`` for A1 dosage (00->2, 10->1, 11->0)
+ * \param load_fam_label   ``1`` to load ``.fam`` column 6 phenotype as Dataset label when available; ``0`` to skip
+ * \param parameters       Optional Falcata Dataset parameters string
+ * \param[out] out         Created DatasetHandle
+ * \return 0 on success, -1 on error
+ */
+FALCATA_C_EXPORT int FLC_DatasetCreateFromPlinkBed(const char* bed_path,
+                                                   const char* bim_path,
+                                                   const char* fam_path,
+                                                   int32_t n_samples,
+                                                   int32_t n_variants,
+                                                   int32_t a1_dosage,
+                                                   int32_t load_fam_label,
+                                                   const char* parameters,
+                                                   DatasetHandle* out);
+
+/*!
+ * \brief Create a Dataset directly from a PLINK 2 ``.pgen`` file (+ optional ``.pvar``/``.psam``)
+ *        without expanding 1-bit/2-bit genotypes to bytes on the host.
+ *
+ * \param pgen_path        Path to ``.pgen`` file
+ * \param pvar_path        Optional path to ``.pvar``/``.bim`` file for variant names/counts
+ * \param psam_path        Optional path to ``.psam``/``.fam`` file for sample counts
+ * \param n_samples        Sample count (``<= 0`` to read from ``.pgen`` header or ``.psam``)
+ * \param n_variants       Variant count (``<= 0`` to read from ``.pgen`` header or ``.pvar``)
+ * \param parameters       Optional Falcata Dataset parameters string
+ * \param[out] out         Created DatasetHandle
+ * \return 0 on success, -1 on error
+ */
+FALCATA_C_EXPORT int FLC_DatasetCreateFromPlinkPgen(const char* pgen_path,
+                                                    const char* pvar_path,
+                                                    const char* psam_path,
+                                                    int32_t n_samples,
+                                                    int32_t n_variants,
+                                                    const char* parameters,
+                                                    DatasetHandle* out);
+
+/*!
+ * \brief Query per-feature bin bit widths (1, 2, 4, 8, 16, 32; 0 if sparse/unused) and total host bin bytes.
+ *
+ * \param handle              DatasetHandle
+ * \param[out] out_bit_widths Buffer of length >= ``num_total_features`` (may be NULL to query bytes only)
+ * \param buffer_len          Length of ``out_bit_widths``
+ * \param[out] out_num_features Optional output total feature count
+ * \param[out] out_host_bytes Optional output total host bin bytes
+ * \return 0 on success, -1 on error
+ */
+FALCATA_C_EXPORT int FLC_DatasetGetFeatureBitWidths(DatasetHandle handle,
+                                                    uint8_t* out_bit_widths,
+                                                    int32_t buffer_len,
+                                                    int32_t* out_num_features,
+                                                    uint64_t* out_host_bytes);
 
 #endif  /* FALCATA_INCLUDE_FALCATA_C_API_H_ */

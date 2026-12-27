@@ -40,6 +40,7 @@
 
 #include <Falcata/utils/row_mult.hpp>
 
+#include "../metric/rank_metric.hpp"
 #include "../objective/binary_objective.hpp"
 #include "../treelearner/col_sampler.hpp"
 #include "ensemble_imbalance.hpp"
@@ -101,11 +102,11 @@ inline double StableSigmoidCpu(double x) {
 }
 
 inline bool IsValidMetricKindCpu(int valid_metric_kind) {
-  return (valid_metric_kind >= 0 && valid_metric_kind <= 7) || valid_metric_kind == 9 || valid_metric_kind == 10;
+  return valid_metric_kind >= 0 && valid_metric_kind <= 10;
 }
 
 inline bool IsHigherBetterMetricCpu(int valid_metric_kind) {
-  return valid_metric_kind == 9 || valid_metric_kind == 10;
+  return valid_metric_kind >= 8 && valid_metric_kind <= 10;
 }
 
 inline double ComputeMulticlassValidMetricCpu(const double* raw_preds,
@@ -435,11 +436,34 @@ struct OmpThreadRestoreGuard {
 };
 #endif  // USE_METAL
 
+// Same list as CUDAEnsembleTrainer's IsRankingObjective.
+inline bool IsRankingObjectiveName(const std::string& obj) {
+  return obj == "lambdarank" || obj == "rank_xendcg" || obj == "xe_ndcg" || obj == "xe_ndcg_mart" ||
+         obj == "xendcg" || obj == "xendcg_mart" || obj == "query_softmax" || obj == "querysmax" ||
+         obj == "query_smax" || obj == "listnet" || obj == "yetirank" || obj == "yeti_rank";
+}
+
+// Cutoffs and label gains as the ranking objectives and NDCGMetric resolve them (defaults filled in).
+inline std::vector<data_size_t> ResolvedEvalAt(const Config& config) {
+  std::vector<data_size_t> eval_at = config.eval_at;
+  DCGCalculator::DefaultEvalAt(&eval_at);
+  return eval_at;
+}
+
+inline std::vector<double> ResolvedLabelGain(const Config& config) {
+  std::vector<double> label_gain = config.label_gain;
+  DCGCalculator::DefaultLabelGain(&label_gain);
+  return label_gain;
+}
+
 }  // namespace detail
 
 /*!
  * \brief Train K single-output or multiclass ensemble members natively on CPU or Metal GPU
- *        sharing one parent Dataset.
+ *        sharing one parent Dataset. Ranking objectives and query Datasets are CPU-only here.
+ *
+ * Ranking members train on whole queries: rows a row policy or base_row_mult leaves out still take part in
+ * their query's gradients and are only masked out of the trees (GBDT::SetRowMult), as in CUDAEnsembleTrainer.
  */
 inline CpuEnsembleTrainResult TrainEnsembleHostOrMetal(
     const Dataset* train_data,
@@ -483,7 +507,7 @@ inline CpuEnsembleTrainResult TrainEnsembleHostOrMetal(
     Log::Fatal("%s: num_iterations (%d) must be > 0", api_name, num_iterations);
   }
   if (!detail::IsValidMetricKindCpu(valid_metric_kind)) {
-    Log::Fatal("%s: invalid valid_metric_kind %d (expected 0..7, 9, or 10)", api_name, valid_metric_kind);
+    Log::Fatal("%s: invalid valid_metric_kind %d (expected 0..10)", api_name, valid_metric_kind);
   }
   if (early_stopping_mode < 0 || early_stopping_mode > 2) {
     Log::Fatal("%s: invalid early_stopping_mode %d (expected 0..2)", api_name, early_stopping_mode);
@@ -497,7 +521,9 @@ inline CpuEnsembleTrainResult TrainEnsembleHostOrMetal(
   if (train_data->metadata().init_score() != nullptr) {
     Log::Fatal("%s: Dataset init_score is not supported", api_name);
   }
-  if (train_data->metadata().query_boundaries() != nullptr) {
+  const data_size_t* query_boundaries = train_data->metadata().query_boundaries();
+  const data_size_t num_queries = train_data->metadata().num_queries();
+  if (use_metal && query_boundaries != nullptr) {
     Log::Fatal("%s: ranking/query datasets are not supported", api_name);
   }
 
@@ -511,10 +537,44 @@ inline CpuEnsembleTrainResult TrainEnsembleHostOrMetal(
   const bool base_is_reg = detail::IsRegressionL2ObjectiveName(base_config.objective);
   const bool base_is_bin = detail::IsBinaryObjectiveName(base_config.objective);
   const bool base_is_multi = detail::IsMulticlassObjectiveName(base_config.objective);
-  if (!base_is_reg && !base_is_bin && !base_is_multi) {
+  const bool base_is_rank = !use_metal && detail::IsRankingObjectiveName(base_config.objective);
+  if (!base_is_reg && !base_is_bin && !base_is_multi && !base_is_rank) {
     Log::Fatal(
-        "%s: only regression (L2), binary, focal, and multiclass objectives are supported; got '%s'",
-        api_name, base_config.objective.c_str());
+        "%s: only regression (L2), binary, focal, %s objectives are supported; got '%s'",
+        api_name, use_metal ? "and multiclass" : "multiclass, and ranking", base_config.objective.c_str());
+  }
+  if (base_is_rank) {
+    if (query_boundaries == nullptr || num_queries <= 0) {
+      Log::Fatal("%s: ranking objective '%s' requires Dataset query group metadata",
+                 api_name, base_config.objective.c_str());
+    }
+    if (query_boundaries[num_queries] != num_data) {
+      Log::Fatal("%s: the query groups cover %d of the Dataset's %d rows",
+                 api_name, query_boundaries[num_queries], num_data);
+    }
+    if (train_data->metadata().positions() != nullptr && train_data->metadata().num_position_ids() > 0) {
+      Log::Fatal("%s: ranking objectives with position debiasing are not supported", api_name);
+    }
+    if (fold_ids != nullptr) {
+      if (base_config.eval_at.size() != 1) {
+        Log::Fatal("%s: ranking CV requires a single eval_at cutoff (got %zu)", api_name, base_config.eval_at.size());
+      }
+      // Every label, not only those of the folds this call validates on, as in CUDAEnsembleTrainer.
+      const std::vector<double> label_gain = detail::ResolvedLabelGain(base_config);
+      DCGCalculator::CheckMetadata(train_data->metadata(), num_queries);
+      DCGCalculator::CheckLabel(labels, num_data, &label_gain);
+      for (data_size_t q = 0; q < num_queries; ++q) {
+        for (data_size_t i = query_boundaries[q] + 1; i < query_boundaries[q + 1]; ++i) {
+          if (fold_ids[i] != fold_ids[query_boundaries[q]]) {
+            Log::Fatal("%s: ranking fold_ids split query %d across multiple folds "
+                       "(use query-grouped folds such as GroupKFold or query-aligned TimeSeriesSplit)", api_name, q);
+          }
+        }
+      }
+    }
+  } else if (query_boundaries != nullptr && base_config.bagging_by_query) {
+    // Row policies may cut through queries, which drops the groups of a member's Dataset.
+    Log::Fatal("%s: bagging_by_query=true requires a ranking objective", api_name);
   }
   const int num_class = base_is_multi ? base_config.num_class : 1;
   if (base_is_multi) {
@@ -554,6 +614,10 @@ inline CpuEnsembleTrainResult TrainEnsembleHostOrMetal(
     Log::Fatal("%s: valid_metric_kind=%d (multi_logloss/multi_error) requires a multiclass objective; got '%s'",
                api_name, valid_metric_kind, base_config.objective.c_str());
   }
+  if (valid_metric_kind == 8 && !base_is_rank) {
+    Log::Fatal("%s: valid_metric_kind=8 (ndcg) requires a ranking objective; got '%s'",
+               api_name, base_config.objective.c_str());
+  }
   OMP_SET_NUM_THREADS(base_config.num_threads);
 
   struct MemberState {
@@ -564,8 +628,11 @@ inline CpuEnsembleTrainResult TrainEnsembleHostOrMetal(
     int fold_train_cache_idx = -1;
     std::vector<data_size_t> active_rows;
     std::vector<label_t> scaled_weights;
+    // Ranking only: per-row multiplicities of the member's training Dataset, set on the Booster (empty = all 1).
+    std::vector<uint8_t> train_row_mult;
     const Dataset* valid_ds_ptr = nullptr;
     const std::vector<data_size_t>* valid_rows_ptr = nullptr;
+    const NDCGMetric* valid_ndcg = nullptr;
     std::unique_ptr<ObjectiveFunction> objective;
     std::unique_ptr<Boosting> boosting;
     GBDT* gbdt_ptr = nullptr;
@@ -590,6 +657,7 @@ inline CpuEnsembleTrainResult TrainEnsembleHostOrMetal(
   // Deduplicate held-out validation rows/Datasets and pure-fold training Datasets per unique fold_id.
   std::vector<std::vector<data_size_t>> shared_valid_rows;
   std::vector<std::unique_ptr<Dataset>> shared_valid_ds;
+  std::vector<std::unique_ptr<NDCGMetric>> shared_valid_ndcg;
   std::vector<std::vector<data_size_t>> shared_fold_train_rows;
   std::vector<std::unique_ptr<Dataset>> shared_fold_train_ds;
   if (fold_ids != nullptr) {
@@ -605,6 +673,7 @@ inline CpuEnsembleTrainResult TrainEnsembleHostOrMetal(
     if (max_fid >= 0) {
       shared_valid_rows.resize(static_cast<size_t>(max_fid + 1));
       shared_valid_ds.resize(static_cast<size_t>(max_fid + 1));
+      shared_valid_ndcg.resize(static_cast<size_t>(max_fid + 1));
       shared_fold_train_rows.resize(static_cast<size_t>(max_fid + 1));
       shared_fold_train_ds.resize(static_cast<size_t>(max_fid + 1));
       for (data_size_t i = 0; i < num_data; ++i) {
@@ -620,6 +689,11 @@ inline CpuEnsembleTrainResult TrainEnsembleHostOrMetal(
           shared_valid_ds[static_cast<size_t>(f)]->CopyFeatureMapperFrom(train_data);
           shared_valid_ds[static_cast<size_t>(f)]->CopySubrow(
               train_data, vr.data(), static_cast<data_size_t>(vr.size()), true);
+          if (base_is_rank) {
+            shared_valid_ndcg[static_cast<size_t>(f)].reset(new NDCGMetric(base_config));
+            shared_valid_ndcg[static_cast<size_t>(f)]->Init(
+                shared_valid_ds[static_cast<size_t>(f)]->metadata(), static_cast<data_size_t>(vr.size()));
+          }
         }
       }
     }
@@ -660,7 +734,8 @@ inline CpuEnsembleTrainResult TrainEnsembleHostOrMetal(
       const bool vmk_is_bin = (st.eff_valid_metric_kind >= 2 && st.eff_valid_metric_kind <= 5) ||
                               st.eff_valid_metric_kind == 9 || st.eff_valid_metric_kind == 10;
       const bool vmk_is_multi = (st.eff_valid_metric_kind == 6 || st.eff_valid_metric_kind == 7);
-      if ((base_is_reg && !vmk_is_reg) || (base_is_bin && !vmk_is_bin) || (base_is_multi && !vmk_is_multi)) {
+      if ((base_is_reg && !vmk_is_reg) || (base_is_bin && !vmk_is_bin) || (base_is_multi && !vmk_is_multi) ||
+          (base_is_rank && st.eff_valid_metric_kind != 8)) {
         Log::Fatal("%s: member %d valid_metric_kind %d incompatible with ensemble objective",
                    api_name, m, st.eff_valid_metric_kind);
       }
@@ -720,6 +795,26 @@ inline CpuEnsembleTrainResult TrainEnsembleHostOrMetal(
         Log::Fatal("%s: member %d multi_error_top_k=%d != 1 is not supported",
                    api_name, m, st.config.multi_error_top_k);
       }
+    } else if (base_is_rank) {
+      if (st.config.boosting != std::string("gbdt")) {
+        Log::Fatal("%s: member %d requires boosting=gbdt for ranking objectives; got '%s'",
+                   api_name, m, st.config.boosting.c_str());
+      }
+      if (st.config.num_class != 1) {
+        Log::Fatal("%s: member %d resolved to unsupported num_class=%d", api_name, m, st.config.num_class);
+      }
+      // Both rescale earlier trees in later rounds, so a best-iteration prefix would not be the early-stopped model.
+      if (st.config.model_shrink_rate > 0.0 || st.config.nesterov) {
+        Log::Fatal("%s: member %d: model_shrink_rate > 0 and nesterov=true are not supported for ranking objectives",
+                   api_name, m);
+      }
+      // One metric per fold serves every member of the fold.
+      if (detail::ResolvedEvalAt(st.config) != detail::ResolvedEvalAt(base_config)) {
+        Log::Fatal("%s: member %d eval_at must match base eval_at for ranking", api_name, m);
+      }
+      if (detail::ResolvedLabelGain(st.config) != detail::ResolvedLabelGain(base_config)) {
+        Log::Fatal("%s: member %d label_gain must match base label_gain for ranking", api_name, m);
+      }
     } else if (st.config.num_class != 1 ||
                (!detail::IsRegressionL2ObjectiveName(st.config.objective) &&
                 !detail::IsBinaryObjectiveName(st.config.objective))) {
@@ -767,6 +862,17 @@ inline CpuEnsembleTrainResult TrainEnsembleHostOrMetal(
       if (sp.row_policy != RowMultPolicy::kFoldMask) {
         Log::Fatal("%s: member %d explicit train range [%d, %d) requires row_policy=kFoldMask",
                    api_name, m, sp.train_start, sp.train_end);
+      }
+      if (base_is_rank) {
+        for (data_size_t q = 0; q < num_queries; ++q) {
+          const data_size_t q_start = query_boundaries[q];
+          const data_size_t q_end = query_boundaries[q + 1];
+          if (q_start < sp.train_end && q_end > sp.train_start &&
+              (q_start < sp.train_start || q_end > sp.train_end)) {
+            Log::Fatal("%s: member %d explicit train range [%d, %d) splits ranking query %d [%d, %d)",
+                       api_name, m, sp.train_start, sp.train_end, q, q_start, q_end);
+          }
+        }
       }
     }
     // A member with fold_id >= 0 is a CV member whatever its row policy (see EnsembleMemberSpec).
@@ -908,7 +1014,7 @@ inline CpuEnsembleTrainResult TrainEnsembleHostOrMetal(
     if (active_rows.empty()) {
       Log::Fatal("%s: member %d has 0 active training rows", api_name, m);
     }
-    st.train_prior = st.is_multiclass
+    st.train_prior = (st.is_multiclass || base_is_rank)
                          ? 0.0
                          : (is_dynamic_rus ? dynamic_rus_expected_prior
                                            : ((w_tot > 0.0) ? (w_pos / w_tot) : 0.0));
@@ -966,7 +1072,43 @@ inline CpuEnsembleTrainResult TrainEnsembleHostOrMetal(
         cv_member && !has_gt1 && !use_base && !has_explicit_train_range &&
         (sp.row_policy == RowMultPolicy::kFoldMask || sp.row_policy == RowMultPolicy::kBalancedRUSDynamic) &&
         static_cast<size_t>(sp.fold_id) < shared_fold_train_rows.size();
-    if (all_rows_unit) {
+    if (base_is_rank && !all_rows_unit && !pure_fold_mask) {
+      // Keep every query with a training row whole; its other rows are masked out of the trees only.
+      std::vector<data_size_t> query_rows;
+      bool all_unit = true;
+      for (data_size_t q = 0; q < num_queries; ++q) {
+        const bool any_active = std::any_of(row_mult.data() + query_boundaries[q],
+                                            row_mult.data() + query_boundaries[q + 1],
+                                            [](uint8_t mult) { return mult > 0u; });
+        if (!any_active) {
+          continue;
+        }
+        for (data_size_t i = query_boundaries[q]; i < query_boundaries[q + 1]; ++i) {
+          query_rows.push_back(i);
+          st.train_row_mult.push_back(row_mult[static_cast<size_t>(i)]);
+          all_unit = all_unit && row_mult[static_cast<size_t>(i)] == 1u;
+        }
+      }
+      if (all_unit) {
+        std::vector<uint8_t>().swap(st.train_row_mult);
+      } else if (st.config.data_sample_strategy != std::string("bagging") || st.config.bagging_by_query) {
+        Log::Fatal("%s: member %d: ranking with row sampling or a base_row_mult that cuts through queries requires "
+                   "data_sample_strategy=bagging and bagging_by_query=false", api_name, m);
+      }
+      const size_t fidx = cv_member ? static_cast<size_t>(sp.fold_id) : shared_fold_train_rows.size();
+      if (query_rows.size() == static_cast<size_t>(num_data)) {
+        st.use_full_train_ds = true;
+      } else if (!has_explicit_train_range && fidx < shared_fold_train_rows.size() &&
+                 query_rows.size() + shared_valid_rows[fidx].size() == static_cast<size_t>(num_data)) {
+        // every training row of the fold: share its Dataset
+        st.fold_train_cache_idx = sp.fold_id;
+        if (shared_fold_train_rows[fidx].empty()) {
+          shared_fold_train_rows[fidx] = std::move(query_rows);
+        }
+      } else {
+        st.active_rows = std::move(query_rows);
+      }
+    } else if (all_rows_unit) {
       st.use_full_train_ds = true;
     } else if (pure_fold_mask) {
       st.fold_train_cache_idx = sp.fold_id;
@@ -993,8 +1135,16 @@ inline CpuEnsembleTrainResult TrainEnsembleHostOrMetal(
       st.valid_rows_ptr = &shared_valid_rows[static_cast<size_t>(sp.fold_id)];
       st.valid_ds_ptr = shared_valid_ds[static_cast<size_t>(sp.fold_id)].get();
       double wsum = 0.0;
-      for (const data_size_t row : *st.valid_rows_ptr) {
-        wsum += (orig_weights != nullptr) ? static_cast<double>(orig_weights[row]) : 1.0;
+      if (base_is_rank) {
+        st.valid_ndcg = shared_valid_ndcg[static_cast<size_t>(sp.fold_id)].get();
+        const Metadata& valid_meta = st.valid_ds_ptr->metadata();
+        for (data_size_t q = 0; q < valid_meta.num_queries(); ++q) {
+          wsum += (valid_meta.query_weights() != nullptr) ? static_cast<double>(valid_meta.query_weights()[q]) : 1.0;
+        }
+      } else {
+        for (const data_size_t row : *st.valid_rows_ptr) {
+          wsum += (orig_weights != nullptr) ? static_cast<double>(orig_weights[row]) : 1.0;
+        }
       }
       st.valid_wsum = wsum;
     }
@@ -1086,6 +1236,21 @@ inline CpuEnsembleTrainResult TrainEnsembleHostOrMetal(
   int64_t idle_steps = 0;
   std::vector<BinaryAPRow> ap_scratch;
 
+  auto valid_metric = [&](const MemberState& st, const double* raw_preds,
+                          std::vector<BinaryAPRow>* ap_buf) -> double {
+    if (st.valid_ndcg != nullptr) {
+      return (st.valid_wsum > 0.0) ? st.valid_ndcg->Eval(raw_preds, nullptr)[0] : 0.0;
+    }
+    if (st.is_multiclass) {
+      return detail::ComputeMulticlassValidMetricCpu(
+          raw_preds, labels, orig_weights, *st.valid_rows_ptr, num_class, st.eff_valid_metric_kind);
+    }
+    return detail::ComputeValidMetricCpu(
+        raw_preds, labels, orig_weights, *st.valid_rows_ptr,
+        st.eff_valid_metric_kind, st.config.sigmoid, st.config.focal_gamma, st.config.focal_alpha,
+        st.val_score_offset, ap_buf, /*clamp_binary_eps=*/use_metal);
+  };
+
   auto init_member = [&](int m, const GBDT* metal_donor = nullptr) {
     const auto& sp = specs[static_cast<size_t>(m)];
     auto& st = members[static_cast<size_t>(m)];
@@ -1139,6 +1304,10 @@ inline CpuEnsembleTrainResult TrainEnsembleHostOrMetal(
     }
     if (!sp.allowed_features.empty()) {
       st.gbdt_ptr->SetAllowedFeatures(sp.allowed_features);
+    }
+    if (!st.train_row_mult.empty()) {
+      st.gbdt_ptr->SetRowMult(st.train_row_mult.data(), static_cast<data_size_t>(st.train_row_mult.size()));
+      std::vector<uint8_t>().swap(st.train_row_mult);
     }
     if (st.has_valid) {
       st.boosting->AddValidDataset(st.valid_ds_ptr, empty_metrics);
@@ -1632,14 +1801,7 @@ inline CpuEnsembleTrainResult TrainEnsembleHostOrMetal(
           const double* raw_preds = st.gbdt_ptr->GetValidRawScore(0, &pred_len);
           const int64_t expected_len = static_cast<int64_t>(st.valid_rows_ptr->size()) * static_cast<int64_t>(num_class);
           CHECK_EQ(pred_len, expected_len);
-          const double score =
-              st.is_multiclass
-                  ? detail::ComputeMulticlassValidMetricCpu(
-                        raw_preds, labels, orig_weights, *st.valid_rows_ptr, num_class, st.eff_valid_metric_kind)
-                  : detail::ComputeValidMetricCpu(
-                        raw_preds, labels, orig_weights, *st.valid_rows_ptr,
-                        st.eff_valid_metric_kind, st.config.sigmoid, st.config.focal_gamma, st.config.focal_alpha,
-                        st.val_score_offset, &ap_scratch, /*clamp_binary_eps=*/true);
+          const double score = valid_metric(st, raw_preds, &ap_scratch);
           st.last_metric = score;
           if (need_valid_metrics) {
             result.valid_metrics[static_cast<size_t>(iter - 1) * static_cast<size_t>(num_members) +
@@ -1983,14 +2145,7 @@ inline CpuEnsembleTrainResult TrainEnsembleHostOrMetal(
           const double* raw_preds = st.gbdt_ptr->GetValidRawScore(0, &pred_len);
           const int64_t expected_len = static_cast<int64_t>(st.valid_rows_ptr->size()) * static_cast<int64_t>(num_class);
           CHECK_EQ(pred_len, expected_len);
-          const double score =
-              st.is_multiclass
-                  ? detail::ComputeMulticlassValidMetricCpu(
-                        raw_preds, labels, orig_weights, *st.valid_rows_ptr, num_class, st.eff_valid_metric_kind)
-                  : detail::ComputeValidMetricCpu(
-                        raw_preds, labels, orig_weights, *st.valid_rows_ptr,
-                        st.eff_valid_metric_kind, st.config.sigmoid, st.config.focal_gamma, st.config.focal_alpha,
-                        st.val_score_offset, &ap_scratch, /*clamp_binary_eps=*/use_metal);
+          const double score = valid_metric(st, raw_preds, &ap_scratch);
           st.last_metric = score;
           if (need_valid_metrics) {
             result.valid_metrics[static_cast<size_t>(iter - 1) * static_cast<size_t>(num_members) +
@@ -2120,7 +2275,7 @@ inline CpuEnsembleTrainResult TrainEnsembleHostOrMetal(
 }
 
 /*!
- * \brief Train K single-output or multiclass ensemble members natively on CPU sharing one parent Dataset.
+ * \brief Train K single-output, multiclass or ranking ensemble members natively on CPU sharing one parent Dataset.
  */
 inline CpuEnsembleTrainResult TrainEnsembleCPU(
     const Dataset* train_data,

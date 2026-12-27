@@ -274,6 +274,7 @@ const std::unordered_set<std::string>& Config::parameter_set() {
   "feature_groups",
   "feature_group_weights",
   "wide_bynode_histograms",
+  "cuda_compressed_sparse_columns",
   "extra_trees",
   "extra_seed",
   "early_stopping_round",
@@ -585,6 +586,8 @@ void Config::GetMembersFromString(const std::unordered_map<std::string, std::str
   }
 
   GetBool(params, "wide_bynode_histograms", &wide_bynode_histograms);
+
+  GetBool(params, "cuda_compressed_sparse_columns", &cuda_compressed_sparse_columns);
 
   GetBool(params, "extra_trees", &extra_trees);
 
@@ -1075,6 +1078,7 @@ std::string Config::SaveMembersToString() const {
   str_buf << "[feature_groups: " << Common::Join(feature_groups, ",") << "]\n";
   str_buf << "[feature_group_weights: " << Common::Join(feature_group_weights, ",") << "]\n";
   str_buf << "[wide_bynode_histograms: " << wide_bynode_histograms << "]\n";
+  str_buf << "[cuda_compressed_sparse_columns: " << cuda_compressed_sparse_columns << "]\n";
   str_buf << "[extra_trees: " << extra_trees << "]\n";
   str_buf << "[extra_seed: " << extra_seed << "]\n";
   str_buf << "[early_stopping_round: " << early_stopping_round << "]\n";
@@ -1286,6 +1290,7 @@ const std::unordered_map<std::string, std::vector<std::string>>& Config::paramet
     {"feature_groups", {}},
     {"feature_group_weights", {}},
     {"wide_bynode_histograms", {}},
+    {"cuda_compressed_sparse_columns", {}},
     {"extra_trees", {"extra_tree"}},
     {"extra_seed", {}},
     {"early_stopping_round", {"early_stopping_rounds", "early_stopping", "n_iter_no_change"}},
@@ -1517,6 +1522,7 @@ const std::unordered_map<std::string, std::string>& Config::ParameterTypes() {
     {"feature_groups", "vector<int>"},
     {"feature_group_weights", "vector<double>"},
     {"wide_bynode_histograms", "bool"},
+    {"cuda_compressed_sparse_columns", "bool"},
     {"extra_trees", "bool"},
     {"extra_seed", "int"},
     {"early_stopping_round", "int"},

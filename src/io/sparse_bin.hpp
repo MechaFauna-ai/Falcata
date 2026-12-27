@@ -64,6 +64,25 @@ class SparseBinIterator : public BinIterator {
 
   inline void Reset(data_size_t idx) override;
 
+  bool ExtractSparseEntries(std::vector<uint32_t>* out_rows,
+                            std::vector<uint32_t>* out_vals) const override {
+    const data_size_t num_vals = bin_data_->num_vals_;
+    out_rows->clear();
+    out_vals->clear();
+    out_rows->reserve(static_cast<size_t>(num_vals));
+    out_vals->reserve(static_cast<size_t>(num_vals));
+    data_size_t cur_pos = 0;
+    for (data_size_t i = 0; i < num_vals; ++i) {
+      cur_pos += static_cast<data_size_t>(bin_data_->deltas_[i]);
+      const VAL_T v = bin_data_->vals_[i];
+      if (v != 0) {
+        out_rows->push_back(static_cast<uint32_t>(cur_pos));
+        out_vals->push_back(static_cast<uint32_t>(v));
+      }
+    }
+    return true;
+  }
+
  private:
   const SparseBin<VAL_T>* bin_data_;
   data_size_t cur_pos_;

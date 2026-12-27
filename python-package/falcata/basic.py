@@ -43,6 +43,8 @@ from .compat import (
     _ArrowCStreamLike,
     _ArrowLike,
     _export_arrow_c_stream,
+    _extract_anndata_matrix,
+    _is_anndata,
     _is_arrow_dataframe,
     _is_arrow_object,
     _is_arrow_series,
@@ -1992,6 +1994,8 @@ class _InnerPredictor:
                 empty_leaf_range = True
                 predict_type = _C_API_PREDICT_RAW_SCORE
 
+        if _is_anndata(data):
+            data, _ = _extract_anndata_matrix(data)
         if isinstance(data, np.ndarray):
             preds, nrow = self.__pred_for_np2d(
                 mat=data,
@@ -2769,14 +2773,19 @@ class Dataset:
         constraint_group: Optional[_FALCATA_PositionType] = None,
         offset: Optional[_FALCATA_InitScoreType] = None,
         exposure: Optional[_FALCATA_InitScoreType] = None,
+        layer: Optional[str] = None,
     ):
         """Initialize Dataset.
 
         Parameters
         ----------
-        data : str, pathlib.Path, numpy array, pandas DataFrame, scipy.sparse, Sequence, list of Sequence, list of numpy array, pyarrow Table or polars DataFrame
+        data : str, pathlib.Path, numpy array, pandas DataFrame, scipy.sparse, AnnData, Sequence, list of Sequence, list of numpy array, pyarrow Table or polars DataFrame
             Data source of Dataset.
             If str or pathlib.Path, it represents the path to a text file (CSV, TSV, or LibSVM) or a Falcata Dataset binary file.
+            For sparse inputs (``scipy.sparse`` CSR/CSC matrices and arrays, or sparse ``AnnData``), binning runs
+            directly on the sparse representation without densifying. Both stored zeros and absent entries represent
+            numeric zero (``0.0``), never missing values (unlike XGBoost, which treats absent entries as missing);
+            pass ``params={"zero_as_missing": True}`` only if zeros should explicitly be treated as missing.
         label : list, numpy 1-D array, pandas Series / one-column DataFrame, pyarrow ChunkedArray, polars Series or None, optional (default=None)
             Label of the data.
         reference : Dataset or None, optional (default=None)
@@ -2836,6 +2845,7 @@ class Dataset:
         self._constraint_group_cleared = False
         if sum(x is not None for x in (init_score, offset, exposure)) > 1:
             raise ValueError("Specify at most one of init_score, offset, or exposure.")
+        self.layer = layer
         self.init_score = init_score
         self.offset = offset
         self.exposure = exposure
@@ -3156,7 +3166,12 @@ class Dataset:
             self.pandas_categorical = reference.pandas_categorical
             categorical_feature = reference.categorical_feature
         data_obj: Union[_FALCATA_TrainDataType, _PandasColumnTable]
-        if isinstance(data, pd_DataFrame):
+        if _is_anndata(data):
+            ad_mat, ad_var_names = _extract_anndata_matrix(data, layer=self.layer)
+            data_obj = ad_mat
+            if feature_name == "auto" and ad_var_names is not None:
+                feature_name = ad_var_names
+        elif isinstance(data, pd_DataFrame):
             if _should_use_pandas_columnar(data, params=params):
                 data_obj, feature_name, categorical_feature, self.pandas_categorical = _columns_from_pandas(
                     data=data,
@@ -8686,6 +8701,9 @@ class Booster:
                 "predict() no longer takes use_fil: the Forest Inference Library path was removed; Falcata predicts "
                 "on the GPU with its own CUDA predictor (see the device argument)"
             )
+        if _is_anndata(data):
+            ad_layer = kwargs.pop("layer", None)
+            data, _ = _extract_anndata_matrix(data, layer=ad_layer)
         is_ndarray = type(data) is np.ndarray
         is_exact_df = type(data) is pd_DataFrame
         is_exact_csr = _is_scipy_csr(data) and type(data).__module__.startswith("scipy.sparse")
@@ -10814,14 +10832,15 @@ def predict_many(
     device: Optional[str] = None,
     **kwargs: Any,
 ) -> List[Any]:
-    """Predict with several boosters on the GPU (CUDA or Apple Silicon Metal).
+    """Predict with several boosters in one call, on the GPU (CUDA or Apple Silicon Metal) or the CPU.
 
     Each job is one booster on one input, and gets exactly what
     ``booster.predict(data, device=..., start_iteration=..., num_iteration=..., raw_score=..., deterministic=...)``
     returns for it. On CUDA, jobs share kernel launches in the default summation mode (minimizing launch
     overhead for many small predictions). On Apple Silicon with a Metal build, ``device="metal"`` or
     ``device=None`` (when CUDA is unavailable) runs each job natively on the Metal GPU through
-    ``FLC_BoostersPredictForMatMetal`` with zero-copy unified-memory input reads.
+    ``FLC_BoostersPredictForMatMetal`` with zero-copy unified-memory input reads. On the CPU
+    (``FLC_BoostersPredictForMat``), small jobs run side by side, one per thread, and large jobs use every thread.
 
     Parameters
     ----------
@@ -10841,9 +10860,10 @@ def predict_many(
         Whether to predict raw scores.
     deterministic : bool, optional (default=False)
         As in ``Booster.predict``: True adds each output's leaf values in tree order (bit-identical to the CPU
-        predictor); its jobs then run one after the other.
-    device : {'cuda', 'gpu', 'metal', None}, optional (default=None)
-        GPU backend to use. ``None`` selects CUDA when usable, else Metal on Apple Silicon.
+        predictor); its jobs then run one after the other. The CPU always adds in tree order.
+    device : {'cuda', 'gpu', 'metal', 'cpu', None}, optional (default=None)
+        Backend to use. ``None`` selects CUDA when usable, else Metal on Apple Silicon, else the CPU. ``'cpu'`` takes
+        numpy arrays only.
     **kwargs
         Other parameters for the prediction, shared by every job (``predict_disable_shape_check``,
         ``gpu_device_id``).
@@ -10853,8 +10873,8 @@ def predict_many(
     results : list
         One prediction per job, in the order of ``boosters``.
     """
-    if device is not None and device not in ("cuda", "gpu", "metal"):
-        raise ValueError(f"predict_many: device must be None, 'cuda', 'gpu', or 'metal', got {device!r}")
+    if device is not None and device not in ("cuda", "gpu", "metal", "cpu"):
+        raise ValueError(f"predict_many: device must be None, 'cuda', 'gpu', 'metal', or 'cpu', got {device!r}")
     boosters = list(boosters)
     n = len(boosters)
     if n == 0:
@@ -10877,6 +10897,10 @@ def predict_many(
                 "predict_many(device='metal') needs the Metal predictor: a Metal build of Falcata and a Metal GPU"
             )
         backend = "metal"
+    elif device == "cpu":
+        if on_device:
+            raise ValueError("predict_many(device='cpu') cannot read a CUDA device array: copy it to the host first")
+        backend = "cpu"
     elif device in ("cuda", "gpu") or on_device:
         if not _cuda_predictor_usable():
             raise FalcataError("predict_many needs the CUDA predictor: a CUDA build of Falcata and a usable GPU")
@@ -10887,9 +10911,12 @@ def predict_many(
         elif _has_metal_predictor():
             backend = "metal"
         else:
-            raise FalcataError(
-                "predict_many needs the CUDA or Metal predictor: a CUDA/Metal build of Falcata and a usable GPU"
-            )
+            requested = str(_choose_param_value("device_type", kwargs, "cpu")["device_type"]).strip().lower()
+            if requested in ("cuda", "gpu", "metal"):
+                raise FalcataError(
+                    f"predict_many: device_type={requested!r} was requested, but no GPU predictor is usable"
+                )
+            backend = "cpu"
     prepared: Dict[int, Tuple[Any, int, int, int, int, int, int]] = {}
     parts = []
     stream = 0
@@ -10959,11 +10986,30 @@ def predict_many(
     c_len = (ctypes.c_int64 * n)()
     dtype_code = codes.pop()
     param_cstr = _c_str(_param_dict_to_str(kwargs))
-    if backend == "metal":
+    if backend != "cuda":
         c_is_row_major = (ctypes.c_int * n)(*[1 if p[0].flags["C_CONTIGUOUS"] else 0 for p in parts])
-        c_out_metal = (ctypes.POINTER(ctypes.c_double) * n)(
+        c_out_host = (ctypes.POINTER(ctypes.c_double) * n)(
             *[o.ctypes.data_as(ctypes.POINTER(ctypes.c_double)) for o in outs]
         )
+    if backend == "cpu":
+        _safe_call(
+            _LIB.FLC_BoostersPredictForMat(
+                ctypes.c_int(n),
+                c_handles,
+                c_data,
+                ctypes.c_int(dtype_code),
+                c_nrow,
+                c_ncol,
+                c_is_row_major,
+                ctypes.c_int(predict_type),
+                c_start,
+                c_num,
+                param_cstr,
+                c_out_host,
+                c_len,
+            )
+        )
+    elif backend == "metal":
         _safe_call(
             _LIB.FLC_BoostersPredictForMatMetal(
                 ctypes.c_int(n),
@@ -10978,7 +11024,7 @@ def predict_many(
                 c_num,
                 param_cstr,
                 ctypes.c_int(1 if deterministic else 0),
-                c_out_metal,
+                c_out_host,
                 c_len,
             )
         )

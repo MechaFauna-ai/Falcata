@@ -553,6 +553,12 @@ struct Config {
   // desc = on by itself when ``split_select_weights``, ``always_split_variables``, ``feature_groups`` or ``feature_group_weights`` is set
   bool wide_bynode_histograms = false;
 
+  // desc = used only with ``cuda`` device type
+  // desc = store sparse columns on the GPU as (row, value) pairs instead of one value per row, which saves GPU memory on very sparse data such as single-cell counts
+  // desc = every read of such a column is a binary search, so training can be slower; the model is the same
+  // desc = set it in the ``Dataset`` parameters
+  bool cuda_compressed_sparse_columns = false;
+
   // alias = extra_tree
   // desc = use extremely randomized trees
   // desc = if set to ``true``, when evaluating node splits Falcata will check only one randomly-chosen threshold for each feature
@@ -1035,6 +1041,7 @@ struct Config {
 
   // desc = set this to ``true`` to treat all zero as missing values (including the unshown values in LibSVM / sparse matrices)
   // desc = set this to ``false`` to use ``na`` for representing missing values
+  // desc = **Note on sparse inputs (CSR/CSC, AnnData, dgCMatrix)**: with the default ``zero_as_missing=false``, both explicitly stored zeros and structurally absent entries mean numeric zero (``0.0``), never missing values (unlike XGBoost, which treats absent entries as missing)
   bool zero_as_missing = false;
 
   // desc = raw feature value to treat as missing in dense matrix inputs, e.g. ``missing_sentinel=-1``; the value is rewritten to NaN before bin boundaries are found and before rows are binned, exactly as if the caller had converted it to NaN in a float matrix

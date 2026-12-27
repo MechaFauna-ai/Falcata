@@ -589,6 +589,7 @@ class MultiGPUValidMeanBarrier {
   std::vector<std::vector<data_size_t>> fold_valid_queries_;
   std::deque<CUDAVector<RankingValidQueryMeta>> cuda_fold_valid_query_meta_;
   CUDAVector<double> cuda_ranking_label_gain_;
+  std::vector<double> ranking_label_gain_;  // host copy: the table in DCGCalculator is process-wide
   CUDAVector<double> cuda_ranking_discount_;
   std::deque<CUDAVector<double>> slot_ndcg_query_buf_;
   std::deque<CUDAVector<double>> slot_valid_scores_dev_;

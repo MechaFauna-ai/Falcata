@@ -766,7 +766,7 @@ bool CUDAHistogramConstructor::ScanCompactLayout(
     const std::vector<int8_t>& is_feature_used_bytree, CompactLayout* layout) const {
   // Gate: only support the standard dense path (uint8 bins, no large-bin partitions, no sparse).
   // This is what our Numerai workload uses; other paths fall back to the full kernel.
-  if (cuda_row_data_->is_sparse() || cuda_row_data_->bit_type() != 8 ||
+  if (subbyte_col_direct_ || cuda_row_data_->is_sparse() || cuda_row_data_->bit_type() != 8 ||
       cuda_row_data_->NumLargeBinPartition() > 0 ||
       (use_quantized_grad_ && !CompactQuantEnabled())) {
     return false;
@@ -2720,6 +2720,7 @@ void CUDAHistogramConstructor::Init(const Dataset* train_data, TrainingShareStat
   colmajor_pad_ = 0;
   full_view_.Clear();
   colmajor_direct_ = cuda_row_data_->dense_4bit_columns_only();
+  InitSubByteDirect(train_data, share_state);
   InitCountConstruct();
 
   // one 16-byte-aligned int32 region of BitChangePairStride(num_total_bin_) entries per histogram pipeline
@@ -3547,13 +3548,54 @@ void CUDAHistogramConstructor::ResetTrainingData(const Dataset* train_data, Trai
   InitFixMFBMask();
   // the tree learner chooses the regime for the new data (ChooseViewRegime)
   colmajor_direct_ = cuda_row_data_->dense_4bit_columns_only();
+  InitSubByteDirect(train_data, share_states);
   InitCountConstruct();
+}
+
+void CUDAHistogramConstructor::InitSubByteDirect(const Dataset* train_data,
+                                                 const TrainingShareStates* share_state) {
+  subbyte_col_direct_ = false;
+  sb_num_columns_ = 0;
+  d_sb_col_ptrs_.Clear();
+  d_sb_col_bt_.Clear();
+  d_sb_col_hist_off_.Clear();
+  d_sb_col_num_bin_.Clear();
+  if (cuda_row_data_ == nullptr || train_data == nullptr || share_state == nullptr ||
+      !cuda_row_data_->subbyte_columns_only() || !train_data->has_cuda_column_data()) {
+    return;
+  }
+  const CUDAColumnData* col_data = train_data->cuda_column_data();
+  const auto& col_hist_offsets = share_state->column_hist_offsets();
+  const int num_cols = col_data->num_columns();
+  if (num_cols <= 0 || static_cast<int>(col_hist_offsets.size()) < num_cols + 1) {
+    return;
+  }
+  std::vector<const uint8_t*> ptrs(static_cast<size_t>(num_cols), nullptr);
+  std::vector<uint8_t> bts(static_cast<size_t>(num_cols), 0u);
+  std::vector<uint32_t> hoffs(static_cast<size_t>(num_cols), 0u);
+  std::vector<uint32_t> nbins(static_cast<size_t>(num_cols), 0u);
+  for (int c = 0; c < num_cols; ++c) {
+    ptrs[static_cast<size_t>(c)] = col_data->OriginalColumnPointer(c);
+    bts[static_cast<size_t>(c)] = col_data->original_column_bit_type(c);
+    hoffs[static_cast<size_t>(c)] = col_hist_offsets[static_cast<size_t>(c)];
+    nbins[static_cast<size_t>(c)] = col_hist_offsets[static_cast<size_t>(c) + 1] - col_hist_offsets[static_cast<size_t>(c)];
+    if (ptrs[static_cast<size_t>(c)] == nullptr) {
+      return;
+    }
+  }
+  d_sb_col_ptrs_.InitFromHostVector(ptrs);
+  d_sb_col_bt_.InitFromHostVector(bts);
+  d_sb_col_hist_off_.InitFromHostVector(hoffs);
+  d_sb_col_num_bin_.InitFromHostVector(nbins);
+  sb_num_columns_ = num_cols;
+  subbyte_col_direct_ = true;
 }
 
 void CUDAHistogramConstructor::InitDense8BitColPtrs(const Dataset* train_data) {
   dense_8bit_col_ptrs_.clear();
   dense_8bit_col_bit_types_.clear();
   if (cuda_row_data_ == nullptr || train_data == nullptr || cuda_row_data_->is_sparse() ||
+      cuda_row_data_->subbyte_columns_only() ||
       cuda_row_data_->bit_type() != 8 || cuda_row_data_->is_4bit_packed() ||
       !train_data->has_cuda_column_data()) {
     return;

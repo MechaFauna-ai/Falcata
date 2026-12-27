@@ -136,6 +136,23 @@ class FeatureGroup {
       bin_mappers_.emplace_back(new BinMapper(*bin_mapper));
     }
     CreateBinData(num_data, is_multi_val_, !is_sparse_, is_sparse_, zero_init);
+    // CopySubrow copies between bins of one width, and packed input is stored in 1 or 2 bits
+    auto match_sub_byte = [num_data, zero_init](const Bin* source, std::unique_ptr<Bin>* bin) {
+      uint8_t bits = 0;
+      if (source != nullptr && source->DenseData(&bits) != nullptr && (bits == 1 || bits == 2)) {
+        uint8_t own_bits = 0;
+        if ((*bin)->DenseData(&own_bits) == nullptr || own_bits != bits) {
+          bin->reset(Bin::CreateSubByteDenseBin(num_data, bits, zero_init));
+        }
+      }
+    };
+    if (is_multi_val_) {
+      for (int i = 0; i < num_feature_; ++i) {
+        match_sub_byte(other.multi_bin_data_[i].get(), &multi_bin_data_[i]);
+      }
+    } else {
+      match_sub_byte(other.bin_data_.get(), &bin_data_);
+    }
   }
 
   FeatureGroup(std::vector<std::unique_ptr<BinMapper>>* bin_mappers,
@@ -975,7 +992,25 @@ class FeatureGroup {
   static bool VisitNonZeroFast(const Bin* bin, data_size_t num_data, Fn&& fn) {
     uint8_t bit_type = 0;
     if (const void* raw = bin->DenseData(&bit_type); raw != nullptr) {
-      if (bit_type == 4) {
+      if (bit_type == 1) {
+        const uint8_t* ptr = reinterpret_cast<const uint8_t*>(raw);
+        for (data_size_t r = 0; r < num_data; ++r) {
+          const uint32_t v = (ptr[r >> 3] >> (r & 7)) & 0x1u;
+          if (v != 0u && !fn(r, v)) {
+            return false;
+          }
+        }
+        return true;
+      } else if (bit_type == 2) {
+        const uint8_t* ptr = reinterpret_cast<const uint8_t*>(raw);
+        for (data_size_t r = 0; r < num_data; ++r) {
+          const uint32_t v = (ptr[r >> 2] >> ((r & 3) << 1)) & 0x3u;
+          if (v != 0u && !fn(r, v)) {
+            return false;
+          }
+        }
+        return true;
+      } else if (bit_type == 4) {
         const uint8_t* ptr = reinterpret_cast<const uint8_t*>(raw);
         for (data_size_t r = 0; r < num_data; ++r) {
           const uint32_t v = (ptr[r >> 1] >> ((r & 1) << 2)) & 0xfu;
@@ -1018,7 +1053,19 @@ class FeatureGroup {
     uint8_t dst_bit_type = 0;
     CHECK_NOTNULL(dst->DenseData(&dst_bit_type));
     void* raw_dst = dst->get_data();
-    if (dst_bit_type == 4) {
+    if (dst_bit_type == 1) {
+      uint8_t* out = reinterpret_cast<uint8_t*>(raw_dst);
+      VisitNonZeroFast(src, num_data, [out, offset](data_size_t r, uint32_t v) {
+        out[r >> 3] |= static_cast<uint8_t>((((v - 1u) + offset) & 0x1u) << (r & 7));
+        return true;
+      });
+    } else if (dst_bit_type == 2) {
+      uint8_t* out = reinterpret_cast<uint8_t*>(raw_dst);
+      VisitNonZeroFast(src, num_data, [out, offset](data_size_t r, uint32_t v) {
+        out[r >> 2] |= static_cast<uint8_t>((((v - 1u) + offset) & 0x3u) << ((r & 3) << 1));
+        return true;
+      });
+    } else if (dst_bit_type == 4) {
       uint8_t* out = reinterpret_cast<uint8_t*>(raw_dst);
       VisitNonZeroFast(src, num_data, [out, offset](data_size_t r, uint32_t v) {
         out[r >> 1] |= static_cast<uint8_t>(((v - 1u) + offset) << ((r & 1) << 2));

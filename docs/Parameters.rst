@@ -603,6 +603,16 @@ Learning Control Parameters
 
    -  on by itself when ``split_select_weights``, ``always_split_variables``, ``feature_groups`` or ``feature_group_weights`` is set
 
+-  ``cuda_compressed_sparse_columns`` :raw-html:`<a id="cuda_compressed_sparse_columns" title="Permalink to this parameter" href="#cuda_compressed_sparse_columns">&#x1F517;&#xFE0E;</a>`, default = ``false``, type = bool
+
+   -  used only with ``cuda`` device type
+
+   -  store sparse columns on the GPU as (row, value) pairs instead of one value per row, which saves GPU memory on very sparse data such as single-cell counts
+
+   -  every read of such a column is a binary search, so training can be slower; the model is the same
+
+   -  set it in the ``Dataset`` parameters
+
 -  ``extra_trees`` :raw-html:`<a id="extra_trees" title="Permalink to this parameter" href="#extra_trees">&#x1F517;&#xFE0E;</a>`, default = ``false``, type = bool, aliases: ``extra_tree``
 
    -  use extremely randomized trees
@@ -1194,6 +1204,8 @@ Dataset Parameters
    -  set this to ``true`` to treat all zero as missing values (including the unshown values in LibSVM / sparse matrices)
 
    -  set this to ``false`` to use ``na`` for representing missing values
+
+   -  **Note on sparse inputs (CSR/CSC, AnnData, dgCMatrix)**: with the default ``zero_as_missing=false``, both explicitly stored zeros and structurally absent entries mean numeric zero (``0.0``), never missing values (unlike XGBoost, which treats absent entries as missing)
 
 -  ``missing_sentinel`` :raw-html:`<a id="missing_sentinel" title="Permalink to this parameter" href="#missing_sentinel">&#x1F517;&#xFE0E;</a>`, default = ``""``, type = string
 

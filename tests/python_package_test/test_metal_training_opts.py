@@ -488,3 +488,150 @@ def test_metal_monotone_large_gradient_scale_and_l1_precision():
     rmse_cpu = float(np.sqrt(np.mean((bst_cpu.predict(X[3200:]) - y[3200:]) ** 2)))
     rmse_metal = float(np.sqrt(np.mean((bst_m1.predict(X[3200:]) - y[3200:]) ** 2)))
     assert abs(rmse_metal - rmse_cpu) / max(rmse_cpu, 1e-6) < 0.02
+
+
+@pytest.mark.parametrize(
+    ("n_rows", "n_feats", "extra_params"),
+    [
+        # Single-TG selective leaf-wise (n <= 8192) with high feature_fraction
+        (6000, 20, {"max_depth": -1, "num_leaves": 63, "feature_fraction": 0.85}),
+        # Multi-TG selective leaf-wise (n > 8192)
+        (10000, 20, {"max_depth": -1, "num_leaves": 63, "feature_fraction": 0.85}),
+        # Non-fused multi-block histogram path (active features < 16)
+        (10000, 10, {"max_depth": -1, "num_leaves": 45, "feature_fraction": 1.0}),
+        # Concurrent extra_trees
+        (
+            10000,
+            20,
+            {"max_depth": 7, "num_leaves": 127, "extra_trees": True, "extra_seed": 41, "feature_fraction": 0.8},
+        ),
+        # Concurrent basic monotone constraints on selective leaf-wise
+        (
+            10000,
+            20,
+            {
+                "max_depth": -1,
+                "num_leaves": 63,
+                "monotone_constraints": [1, -1] + [0] * 18,
+                "monotone_constraints_method": "basic",
+                "feature_fraction": 0.9,
+            },
+        ),
+        # Deep complete tree (max_depth=10 -> >256 tasks at depth 9, exercising Phase 2B s += tg_size wrap)
+        (
+            12000,
+            20,
+            {
+                "max_depth": 10,
+                "num_leaves": 1023,
+                "min_data_in_leaf": 5,
+                "feature_pre_filter": False,
+                "feature_fraction": 1.0,
+            },
+        ),
+    ],
+)
+def test_metal_multiclass_concurrent_leafwise_extratrees_and_monotone(n_rows, n_feats, extra_params):
+    """Verify concurrent MetalMulticlassTrainer matches sequential Metal bit-for-bit across
+    selective leaf-wise (<=8192 and >8192), <16-feature multi-block hist, extra_trees,
+    basic monotone constraints, and depth-10 complete trees (>256 partition tasks).
+    """
+    rng = np.random.default_rng(808)
+    num_class = 5
+    X = rng.standard_normal((n_rows, n_feats)).astype(np.float32)
+    X[:, 2] = rng.integers(0, 17, size=n_rows).astype(np.float32)
+    X[:, 5] = rng.integers(0, 65, size=n_rows).astype(np.float32)
+    X[rng.random((n_rows, n_feats)) < 0.03] = np.nan
+    w = rng.standard_normal(n_feats).astype(np.float32)
+    sig = np.nan_to_num(X, nan=0.0) @ w
+    qs = np.quantile(sig, np.linspace(1.0 / num_class, 1.0 - 1.0 / num_class, num_class - 1))
+    y = np.digitize(sig + 0.5 * rng.standard_normal(n_rows), qs).astype(np.float32)
+
+    params = {
+        "objective": "multiclass",
+        "num_class": num_class,
+        "min_data_in_leaf": 15,
+        "learning_rate": 0.1,
+        "feature_fraction_seed": 99,
+        **extra_params,
+    }
+    bst_conc = _train(X, y, "metal", params, rounds=6, cat_cols=[2, 5])
+    # bagging_freq=1 with bagging_fraction=1.0 disables MetalMulticlassConcurrentUsable without
+    # dropping rows or altering split pruning, giving an exact sequential baseline.
+    bst_seq = _train(X, y, "metal", {**params, "bagging_freq": 1, "bagging_fraction": 1.0}, rounds=6, cat_cols=[2, 5])
+    np.testing.assert_allclose(bst_conc.predict(X), bst_seq.predict(X), rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("card", [8, 17, 33, 65, 130])
+def test_metal_categorical_dynamic_bitonic_sort_cardinalities(card: int):
+    """Verify dynamic bitonic sort sizes across ordered categorical cardinalities (all > max_cat_to_onehot=4)
+    actually learn the categorical partition and match CPU AUC.
+    """
+    rng = np.random.default_rng(909 + card)
+    n, m = 6000, 8
+    X = rng.standard_normal((n, m)).astype(np.float32)
+    cats = rng.integers(0, card, size=n)
+    X[:, 0] = cats.astype(np.float32)
+    # Purely categorical target signal (odd vs even categories) so numerical features alone give ~0.5 AUC.
+    pos_cats = set(rng.choice(card, size=card // 2, replace=False).tolist())
+    sig = np.where(np.isin(cats, list(pos_cats)), 1.5, -1.5).astype(np.float32)
+    y = (sig + 0.8 * rng.standard_normal(n) > 0.0).astype(np.float32)
+
+    params = {
+        "objective": "binary",
+        "num_leaves": 31,
+        "max_depth": 5,
+        "min_data_in_leaf": 15,
+        "max_cat_to_onehot": 4,
+        "cat_smooth": 5.0,
+    }
+    bst_cpu = _train(X[:5000], y[:5000], "cpu", params, rounds=10, cat_cols=[0])
+    bst_m1 = _train(X[:5000], y[:5000], "metal", params, rounds=10, cat_cols=[0])
+    bst_m2 = _train(X[:5000], y[:5000], "metal", params, rounds=10, cat_cols=[0])
+
+    assert _tree_md5(bst_m1) == _tree_md5(bst_m2)
+    auc_cpu = _roc_auc(y[5000:], bst_cpu.predict(X[5000:]))
+    auc_mtl = _roc_auc(y[5000:], bst_m1.predict(X[5000:]))
+    assert auc_mtl > 0.90, f"Metal failed to learn ordered categorical split for card={card}: auc={auc_mtl:.5f}"
+    assert abs(auc_mtl - auc_cpu) < 0.015, f"cat AUC mismatch (card={card}): cpu={auc_cpu:.5f}, metal={auc_mtl:.5f}"
+
+
+def test_metal_deep_complete_tree_wide_frontier_parity():
+    """Verify dev_part_scan_and_advance parallel Phase 2B wraps cleanly past 256 partition tasks
+    at depth 9 (max_depth=10) and matches CPU accuracy.
+    """
+    rng = np.random.default_rng(1010)
+    n, m = 24000, 16
+    X = rng.standard_normal((n, m)).astype(np.float32)
+    w = rng.standard_normal(m).astype(np.float32)
+    y = ((X @ w) + 0.4 * rng.standard_normal(n) > 0.0).astype(np.float32)
+
+    params = {
+        "objective": "binary",
+        "max_depth": 10,
+        "num_leaves": 1023,
+        "min_data_in_leaf": 2,
+        "feature_pre_filter": False,
+        "min_gain_to_split": 0.0,
+    }
+    bst_cpu = _train(X[:20000], y[:20000], "cpu", params, rounds=3)
+    bst_mtl = _train(X[:20000], y[:20000], "metal", params, rounds=3)
+
+    # Confirm the Metal tree genuinely exercised >256 simultaneous splits at depth 9.
+    def count_splits_by_depth(node, depth, counts):
+        if "split_feature" not in node:
+            return
+        counts[depth] = counts.get(depth, 0) + 1
+        count_splits_by_depth(node["left_child"], depth + 1, counts)
+        count_splits_by_depth(node["right_child"], depth + 1, counts)
+
+    max_depth9_splits = 0
+    for ti in bst_mtl.dump_model()["tree_info"]:
+        counts = {}
+        count_splits_by_depth(ti["tree_structure"], 0, counts)
+        max_depth9_splits = max(max_depth9_splits, counts.get(9, 0))
+    assert max_depth9_splits > 256, f"Expected >256 depth-9 splits to test s += tg_size wrap, got {max_depth9_splits}"
+
+    auc_cpu = _roc_auc(y[20000:], bst_cpu.predict(X[20000:]))
+    auc_mtl = _roc_auc(y[20000:], bst_mtl.predict(X[20000:]))
+    assert abs(auc_mtl - auc_cpu) < 0.015, f"Deep tree AUC mismatch: cpu={auc_cpu:.5f}, metal={auc_mtl:.5f}"

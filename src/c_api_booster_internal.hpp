@@ -211,9 +211,14 @@ class Booster {
                        const void* data, int data_type, int32_t nrow, int32_t ncol, int is_row_major,
                        const Config& config, double* out_result, int64_t* out_len) const;
 
+  /*! \brief ``num_threads`` caps the threads of this prediction (<= 0: ``OMP_NUM_THREADS()``) */
   void PredictDenseMatUnlocked(int start_iteration, int num_iteration, int predict_type,
                                const void* data, int data_type, int32_t nrow, int32_t ncol, int is_row_major,
-                               const Config& config, double* out_result, int64_t* out_len) const;
+                               const Config& config, double* out_result, int64_t* out_len,
+                               int num_threads = 0) const;
+
+  /*! \brief Row-tree visits of a prediction: the work measure of ``ChoosePredictBatchThreads`` */
+  int64_t PredictWorkUnlocked(int start_iteration, int num_iteration, int32_t nrow) const;
 
   int32_t VirtualEnsembleOutputWidth(int virtual_ensembles_count, int predict_type,
                                      int start_iteration, int num_iteration, bool raw_score) const;

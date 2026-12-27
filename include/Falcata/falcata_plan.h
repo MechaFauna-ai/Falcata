@@ -185,8 +185,9 @@ struct FalcataPlan {
   // GPU dense-matrix binning during dataset construction
   bool gpu_construct = true;        // key: gpu_construct
   // integrated GPUs that read ordinary host memory in place (CUDADeviceSharesHostMemory: Jetson AGX Thor): page-locked
-  // host blocks are registered malloc memory instead of cudaHostAlloc's. No effect on any other device. Off: the
-  // discrete-GPU handling. Only where bytes live changes: bit-identical.
+  // host blocks are registered malloc memory instead of cudaHostAlloc's, and huge-page-aligned dense 8/16/32-bit host
+  // bin columns in Dataset are aliased zero-copy by CUDAColumnData instead of copied to device memory. No effect on any
+  // other device. Off: the discrete-GPU handling. Only where bytes live changes: bit-identical.
   bool unified_memory = true;       // key: unified_memory
   // GPU binning: the page-locked staging blocks stay in a process-wide pool for
   // the next construct (off: page-locked and freed by every construct). Holds
@@ -1260,6 +1261,8 @@ struct FalcataPlan {
   FALCATA_EXPORT static FalcataPlan& Mutable();
   /*! \brief The process-global plan, as consumers read it. */
   static const FalcataPlan& Get() { return Mutable(); }
+  /*! \brief Thread-safe read of the process-global unified_memory flag synchronized with ResolveFromConfig(). */
+  FALCATA_EXPORT static bool ReadUnifiedMemory();
 
   /*!
    * \brief Resolve the global plan from a parsed Config. Called from

@@ -1231,6 +1231,7 @@ void Dataset::Construct(std::vector<std::unique_ptr<BinMapper>>* bin_mappers,
   }
   device_type_ = io_config.device_type;
   gpu_device_id_ = io_config.gpu_device_id;
+  cuda_compressed_sparse_columns_ = io_config.cuda_compressed_sparse_columns;
 }
 
 template <typename T, bool IS_FLOAT16>
@@ -2393,7 +2394,79 @@ template TrainingShareStates* Dataset::GetShareStates<true, 32>(
     bool force_col_wise, bool force_row_wise,
     const int num_grad_quant_bins, bool is_cuda_tree_learner) const;
 
+#ifdef USE_CUDA
+bool Dataset::CurrentFeatureGroupsBorrowedLocked() const {
+  return feature_groups_borrowed_by_retired_ ||
+         (cuda_column_data_ != nullptr && cuda_column_data_->num_aliased_host_columns() > 0);
+}
+
+void Dataset::RetireAliasedCUDAColumnDataLocked(bool replace_feature_groups,
+                                                data_size_t new_num_data,
+                                                bool preserve_prefix_rows) {
+  if (!CurrentFeatureGroupsBorrowedLocked()) {
+    return;
+  }
+  const size_t old_count = feature_groups_.size();
+  // Build any replacement FeatureGroups and reserve retirement storage BEFORE
+  // mutating ownership so an allocation failure leaves Dataset state intact.
+  std::vector<std::unique_ptr<FeatureGroup>> replacement_groups;
+  if (replace_feature_groups && old_count > 0) {
+    const data_size_t target_rows = (new_num_data >= 0) ? new_num_data : num_data_;
+    const data_size_t keep_rows = preserve_prefix_rows ? std::min(num_data_, target_rows) : 0;
+    std::vector<data_size_t> prefix_indices;
+    if (keep_rows > 0) {
+      prefix_indices.resize(static_cast<size_t>(keep_rows));
+      for (data_size_t r = 0; r < keep_rows; ++r) {
+        prefix_indices[static_cast<size_t>(r)] = r;
+      }
+    }
+    const bool should_pin = ShouldPinHostBins(old_count, target_rows);
+    const bool use_parallel_alloc =
+        !(FLC_config_::current_device == lgbm_device_cuda && should_pin);
+    replacement_groups.resize(old_count);
+    OMP_INIT_EX();
+#pragma omp parallel num_threads(OMP_NUM_THREADS()) if (use_parallel_alloc)
+    {
+      FLC_config_::ScopedPinHostAllocs pin_guard(should_pin);
+#pragma omp for schedule(static)
+      for (int g = 0; g < static_cast<int>(old_count); ++g) {
+        OMP_LOOP_EX_BEGIN();
+        const FeatureGroup* old_fg = feature_groups_[static_cast<size_t>(g)].get();
+        replacement_groups[static_cast<size_t>(g)].reset(
+            new FeatureGroup(*old_fg, target_rows, /*zero_init=*/preserve_prefix_rows));
+        if (keep_rows > 0) {
+          replacement_groups[static_cast<size_t>(g)]->CopySubrow(old_fg, prefix_indices.data(), keep_rows);
+        }
+        OMP_LOOP_EX_END();
+      }
+    }
+    OMP_THROW_EX();
+  }
+  if (cuda_column_data_ != nullptr) {
+    retired_cuda_column_data_.reserve(retired_cuda_column_data_.size() + 1);
+  }
+  retired_feature_groups_.reserve(retired_feature_groups_.size() + old_count);
+
+  // Commit phase (noexcept moves only): keep every CUDAColumnData and its borrowed
+  // host FeatureGroup storage alive and immutable at its original address until ~Dataset()
+  // (so external consumers such as InitViewOf(), CUDADataPartition, and cached
+  // dense_8bit_col_ptrs_ never dangle).
+  if (cuda_column_data_ != nullptr) {
+    retired_cuda_column_data_.push_back(std::move(cuda_column_data_));
+  }
+  for (auto& fg : feature_groups_) {
+    retired_feature_groups_.push_back(std::move(fg));
+  }
+  feature_groups_ = std::move(replacement_groups);
+  feature_groups_borrowed_by_retired_ = false;
+}
+#endif  // USE_CUDA
+
 void Dataset::CopyFeatureMapperFrom(const Dataset* dataset) {
+#ifdef USE_CUDA
+  std::lock_guard<std::mutex> cuda_lock(cuda_column_data_mutex_);
+  RetireAliasedCUDAColumnDataLocked(/*replace_feature_groups=*/false, -1, false);
+#endif  // USE_CUDA
   feature_groups_.clear();
   num_features_ = dataset->num_features_;
   num_groups_ = dataset->num_groups_;
@@ -2450,6 +2523,10 @@ void Dataset::CopyFeatureMapperFrom(const Dataset* dataset) {
 }
 
 void Dataset::CreateValid(const Dataset* dataset, bool force_dense) {
+#ifdef USE_CUDA
+  std::lock_guard<std::mutex> cuda_lock(cuda_column_data_mutex_);
+  RetireAliasedCUDAColumnDataLocked(/*replace_feature_groups=*/false, -1, false);
+#endif  // USE_CUDA
   feature_groups_.clear();
   num_features_ = dataset->num_features_;
   num_groups_ = num_features_;
@@ -2524,10 +2601,19 @@ void Dataset::CreateValid(const Dataset* dataset, bool force_dense) {
   forced_bin_bounds_ = dataset->forced_bin_bounds_;
   device_type_ = dataset->device_type_;
   gpu_device_id_ = dataset->gpu_device_id_;
+  cuda_compressed_sparse_columns_ = dataset->cuda_compressed_sparse_columns_;
 }
 
 void Dataset::ReSize(data_size_t num_data) {
   if (num_data_ != num_data) {
+#ifdef USE_CUDA
+    std::lock_guard<std::mutex> cuda_lock(cuda_column_data_mutex_);
+    if (CurrentFeatureGroupsBorrowedLocked()) {
+      RetireAliasedCUDAColumnDataLocked(/*replace_feature_groups=*/true, num_data, /*preserve_prefix_rows=*/true);
+      num_data_ = num_data;
+      return;
+    }
+#endif  // USE_CUDA
     num_data_ = num_data;
     OMP_INIT_EX();
 #pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(static)
@@ -2542,7 +2628,14 @@ void Dataset::ReSize(data_size_t num_data) {
 
 
 void Dataset::CopySubrowHostPart(const Dataset* fullset, const data_size_t* used_indices, data_size_t num_used_indices, bool need_meta_data) {
+  CHECK(fullset != this);
   CHECK_EQ(num_used_indices, num_data_);
+#ifdef USE_CUDA
+  std::lock_guard<std::mutex> cuda_lock(cuda_column_data_mutex_);
+  if (CurrentFeatureGroupsBorrowedLocked()) {
+    RetireAliasedCUDAColumnDataLocked(/*replace_feature_groups=*/true, num_data_, /*preserve_prefix_rows=*/false);
+  }
+#endif  // USE_CUDA
 
   std::vector<int> group_ids, subfeature_ids;
   group_ids.reserve(num_features_);
@@ -2611,15 +2704,26 @@ void Dataset::CopySubrow(const Dataset* fullset,
   // update CUDA storage for column data and metadata
   device_type_ = fullset->device_type_;
   gpu_device_id_ = fullset->gpu_device_id_;
+  cuda_compressed_sparse_columns_ = fullset->cuda_compressed_sparse_columns_;
 
   #ifdef USE_CUDA
   if (device_type_ == std::string("cuda")) {
-    if (fullset->has_cuda_column_data()) {
+    if (fullset->has_cuda_column_data() &&
+        !fullset->cuda_column_data()->has_compressed_sparse_columns()) {
       // Parent already resident: gather on the device and reuse this
       // subset's existing allocation. This is the bagging/GOSS steady
       // state, which re-subsets every iteration, so a host round trip
       // here would be a full H2D transfer per iteration.
-      if (cuda_column_data_ == nullptr) {
+      // If cuda_column_data_ was previously populated via Init() rather than
+      // CopySubrow(), retire it first so CopySubrow() operates on a fresh target.
+      std::lock_guard<std::mutex> cuda_lock(cuda_column_data_mutex_);
+      if (cuda_column_data_ == nullptr || !cuda_column_data_->is_copy_subrow_target()) {
+        if (cuda_column_data_ != nullptr) {
+          if (cuda_column_data_->num_aliased_host_columns() > 0) {
+            feature_groups_borrowed_by_retired_ = true;
+          }
+          retired_cuda_column_data_.push_back(std::move(cuda_column_data_));
+        }
         cuda_column_data_.reset(new CUDAColumnData(num_used_indices, gpu_device_id_));
         metadata_.CreateCUDAMetadata(gpu_device_id_);
       }
@@ -2627,7 +2731,8 @@ void Dataset::CopySubrow(const Dataset* fullset,
     } else {
       // Parent is host-only: leave it that way. The child uploads its own
       // rows on first device use, so subsetting a freshly loaded dataset
-      // never needs two copies resident.
+      // never needs two copies resident. A parent with compressed sparse
+      // columns takes this path too: the device gather reads dense columns.
       metadata_.CreateCUDAMetadata(gpu_device_id_);
       ReleaseCUDAColumnData();
     }
@@ -2644,6 +2749,7 @@ void Dataset::CopySubrowToDevice(const Dataset* fullset,
   // update CUDA storage for column data and metadata
   device_type_ = fullset->device_type_;
   gpu_device_id_ = gpu_device_id;
+  cuda_compressed_sparse_columns_ = fullset->cuda_compressed_sparse_columns_;
 
   #ifdef USE_CUDA
   if (device_type_ == std::string("cuda")) {
@@ -2656,7 +2762,10 @@ void Dataset::CopySubrowToDevice(const Dataset* fullset,
     // device-to-device CopySubrow could never work across devices. It cost an
     // illegal access in cuda_column_data.cpp on the first real 2-GPU run.
     // (Single-device bagging keeps using the fast Dataset::CopySubrow.)
-    CreateCUDAColumnData();
+    {
+      std::lock_guard<std::mutex> cuda_lock(cuda_column_data_mutex_);
+      CreateCUDAColumnData();
+    }
     metadata_.CreateCUDAMetadata(gpu_device_id_);
   }
   #endif  // USE_CUDA
@@ -3830,6 +3939,9 @@ void Dataset::AddFeaturesFrom(Dataset* other) {
   {
     std::lock_guard<std::mutex> lock(cuda_column_data_mutex_);
     if (cuda_column_data_ != nullptr) {
+      if (cuda_column_data_->num_aliased_host_columns() > 0) {
+        feature_groups_borrowed_by_retired_ = true;
+      }
       retired_cuda_column_data_.push_back(std::move(cuda_column_data_));
     }
   }
@@ -3886,6 +3998,7 @@ void Dataset::CreateCUDAColumnData() const {
   // non-null object with no columns in it.
   std::unique_ptr<CUDAColumnData> column_data_holder(
       new CUDAColumnData(num_data_, gpu_device_id_));
+  column_data_holder->set_compress_sparse_columns(cuda_compressed_sparse_columns_);
   int num_columns = 0;
   std::vector<const void*> column_data;
   std::vector<BinIterator*> column_bin_iterator;
@@ -4015,7 +4128,8 @@ void Dataset::CreateCUDAColumnData() const {
                            feature_missing_is_na,
                            feature_mfb_is_zero,
                            feature_mfb_is_na,
-                           feature_to_column);
+                           feature_to_column,
+                           /*allow_zero_copy_host_alias=*/true);
   cuda_column_data_ = std::move(column_data_holder);
 }
 

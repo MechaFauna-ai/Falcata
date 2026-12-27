@@ -101,7 +101,14 @@ class DCGCalculator {
   * \param num_data Number of data
   * \param out Output result
   * \param workspace Reusable sort buffer (grown as needed, never shrinks)
+  * \param label_gain Gain of each label (nullptr: the process-wide table of the last Init, which a concurrent
+  *        training with another label_gain replaces)
   */
+  static void CalDCG(const std::vector<data_size_t>& ks,
+    const label_t* label, const double* score,
+    data_size_t num_data, double* out,
+    std::vector<ScoreIndex>* workspace,
+    const std::vector<double>* label_gain);
   static void CalDCG(const std::vector<data_size_t>& ks,
     const label_t* label, const double* score,
     data_size_t num_data, double* out,
@@ -112,8 +119,12 @@ class DCGCalculator {
   * \param k The position want to eval at
   * \param label Pointer of label
   * \param num_data Number of data
+  * \param label_gain Gain of each label (nullptr: as in CalDCG)
   * \return The max DCG score
   */
+  static double CalMaxDCGAtK(data_size_t k,
+    const label_t* label, data_size_t num_data,
+    const std::vector<double>* label_gain);
   static double CalMaxDCGAtK(data_size_t k,
     const label_t* label, data_size_t num_data);
 
@@ -129,7 +140,10 @@ class DCGCalculator {
   * \brief Check the label range for NDCG and LambdaRank
   * \param label Pointer of label
   * \param num_data Number of data
+  * \param label_gain Gain of each label (nullptr: as in CalDCG)
   */
+  static void CheckLabel(const label_t* label, data_size_t num_data,
+    const std::vector<double>* label_gain);
   static void CheckLabel(const label_t* label, data_size_t num_data);
 
   /*!
@@ -138,7 +152,11 @@ class DCGCalculator {
   * \param label Pointer of label
   * \param num_data Number of data
   * \param out Output result
+  * \param label_gain Gain of each label (nullptr: as in CalDCG)
   */
+  static void CalMaxDCG(const std::vector<data_size_t>& ks,
+    const label_t* label, data_size_t num_data, std::vector<double>* out,
+    const std::vector<double>* label_gain);
   static void CalMaxDCG(const std::vector<data_size_t>& ks,
     const label_t* label, data_size_t num_data, std::vector<double>* out);
 
