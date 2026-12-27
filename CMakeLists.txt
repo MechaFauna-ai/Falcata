@@ -840,6 +840,7 @@ set(
       src/isolation/isolation_forest.cpp
       src/fit_many/fit_many.cpp
       src/fit_many/fit_many_irf.cpp
+      src/many_target/many_target.cpp
       src/causal/causal_forest.cpp
       src/survival/survival_forest.cpp
       src/ranger/ranger_forest.cpp
@@ -1004,6 +1005,7 @@ set(
       src/io/cuda/cuda_neural_tabular.cu
       src/isolation/cuda/cuda_isolation_forest.cu
       src/fit_many/cuda/cuda_fit_many.cu
+      src/many_target/cuda/cuda_many_target.cu
       src/causal/cuda/cuda_causal_forest.cu
       src/survival/cuda/cuda_survival_forest.cu
       src/ranger/cuda/cuda_ranger_forest.cu
@@ -1101,6 +1103,7 @@ set(
     src/c_api_feature_pool.cpp
     src/c_api_isolation.cpp
     src/c_api_fit_many.cpp
+    src/c_api_many_target.cpp
     src/c_api_causal.cpp
     src/c_api_survival_forest.cpp
     src/c_api_ranger.cpp

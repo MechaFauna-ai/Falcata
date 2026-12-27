@@ -214,6 +214,7 @@
 %ignore FLC_CompileNativeModel;
 %ignore FLC_CompiledNativeFree;
 %ignore FLC_CompiledNativePredictFloat32;
+%ignore FLC_ManyTargetImportance;
 %{
 /* Includes the header in the wrapper code */
 #include "../include/Falcata/export.h"

@@ -90,6 +90,7 @@ from .imbalance import (
 from .importers import from_catboost, from_xgboost
 from .isolation import IsolationForest
 from .libpath import _LIB_PATH
+from .many_target import many_target_importance
 from .neural_tabular import NeuralTabularModel
 from .oblique import ObliquePool
 from .rff_kernel import RFFKernelModel
@@ -198,6 +199,7 @@ def get_version_info() -> _Dict[str, _Optional[str]]:
 
 __all__ = [
     "get_version_info",
+    "many_target_importance",
     "from_catboost",
     "from_xgboost",
     "CatCTRPool",
