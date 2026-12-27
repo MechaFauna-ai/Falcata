@@ -14,6 +14,8 @@
 #include <cuda_runtime.h>
 #include <Falcata/cuda/cuda_driver_shim.hpp>
 
+#include <iosfwd>
+
 // CUDA warpSize is not a constexpr, but always 32
 #define WARPSIZE 32
 
@@ -142,6 +144,22 @@ cudaError_t AllocatePinnedHost(T** host_ptr, size_t size_in_bytes, unsigned int 
 
 /*! \brief free a block of AllocatePinnedHost (or cudaHostAlloc) */
 cudaError_t FreePinnedHost(void* host_ptr);
+
+/*! \brief Parse Linux /proc/meminfo MemAvailable (in bytes) from a single MemAvailable line.
+ *  Rejects negative values, trailing garbage, and non-kB units. Saturates on size_t overflow. */
+bool ParseProcMemAvailableBytes(std::istream& meminfo, size_t* out_bytes);
+
+/*! \brief Clamp raw CUDA free memory against Linux MemAvailable minus a 1 GiB OS headroom floor. */
+size_t ClampUmaAvailableBytes(size_t cuda_free, size_t host_avail);
+
+/*! \brief Query available GPU memory on the current CUDA device for budgeting decisions.
+ *  On discrete GPUs, forwards directly to cudaMemGetInfo.
+ *  On Linux integrated/unified-memory GPUs (GetCUDAHardware().integrated, regardless of unified_memory plan),
+ *  caps free_bytes by Linux /proc/meminfo MemAvailable minus a 1 GiB OS headroom floor (when readable) so GPU
+ *  allocators account for shared host RAM pressure (Dataset bins, Arrow/NumPy buffers, OpenMP scratch).
+ *  Note: callers with an existing Reserve(total) keep their GPU reserve on top of this 1 GiB OS floor.
+ *  Pass raw_cuda_free to also obtain the uncapped cudaMemGetInfo free value from the same query (for allocation deltas). */
+cudaError_t QueryAvailableGPUMemory(size_t* free_bytes, size_t* total_bytes, size_t* raw_cuda_free = nullptr);
 
 template <typename T>
 void AllocateCUDAMemory(T** out_ptr, size_t size, const char* file, const int line) {
