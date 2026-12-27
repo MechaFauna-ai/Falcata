@@ -4052,6 +4052,60 @@ std::unique_ptr<yamc::shared_lock<yamc::alternate::shared_mutex>> Booster::Share
 }
 #endif  // USE_CUDA
 
+void Booster::ChoosePredictDeviceMetal(int64_t nrow, int32_t ncol, int in_itemsize, int predict_type,
+                                       int start_iteration, int num_iteration,
+                                       int* out_use_metal) const {
+  SHARED_LOCK(mutex_);
+  if (nrow < 0 || ncol < 0) {
+    Log::Fatal("FLC_BoosterChoosePredictDeviceMetal: negative shape (%" PRId64 " rows, %d columns)", nrow, ncol);
+  }
+  if (in_itemsize != 4 && in_itemsize != 8) {
+    Log::Fatal("FLC_BoosterChoosePredictDeviceMetal: in_itemsize (%d) must be 4 or 8", in_itemsize);
+  }
+  CheckPredictType(predict_type);
+  CHECK_NOTNULL(out_use_metal);
+  *out_use_metal = 0;
+#ifndef USE_METAL
+  (void)start_iteration;
+  (void)num_iteration;
+  return;
+#else
+  if (nrow <= 0 || ncol <= 0) {
+    return;
+  }
+  if (predict_type != C_API_PREDICT_NORMAL &&
+      predict_type != C_API_PREDICT_RAW_SCORE &&
+      predict_type != C_API_PREDICT_LEAF_INDEX) {
+    return;
+  }
+  const GBDT* gbdt = dynamic_cast<const GBDT*>(boosting_.get());
+  if (gbdt == nullptr || gbdt->IsLinear() || gbdt->LeafValueDim() != 1 ||
+      gbdt->GetCatCTRPool() != nullptr || gbdt->GetFeaturePool() != nullptr ||
+      gbdt->GetObliquePool() != nullptr) {
+    return;
+  }
+  const int total = gbdt->GetCurrentIteration();
+  const int clamped_start = std::max(0, start_iteration);
+  const int remaining = std::max(0, total - clamped_start);
+  const int n_iter = (num_iteration > 0) ? std::min(num_iteration, remaining) : remaining;
+  const int64_t n_trees = static_cast<int64_t>(gbdt->NumModelPerIteration()) * static_cast<int64_t>(n_iter);
+  if (n_trees <= 0) {
+    return;
+  }
+  const double work = static_cast<double>(nrow) * static_cast<double>(n_trees);
+  if (work < 50000.0) {
+    return;
+  }
+  const double input_bytes = static_cast<double>(nrow) * static_cast<double>(ncol) * static_cast<double>(in_itemsize);
+  const double metal_est_s = 0.0003 + input_bytes / 18e9 + work * 0.25e-9;
+  const double cpu_est_s = work * 1.5e-9;
+  if (metal_est_s * 1.3 >= cpu_est_s) {
+    return;
+  }
+  *out_use_metal = Falcata::MetalPredictor::IsAvailable() ? 1 : 0;
+#endif  // USE_METAL
+}
+
 #ifdef USE_METAL
 void Booster::PredictMetal(int start_iteration, int num_iteration, int predict_type,
                            const void* data, int data_type, int32_t nrow, int32_t ncol,
@@ -5229,6 +5283,23 @@ int FLC_HasMetalPredictor(int* out) {
 #else
   *out = 0;
 #endif  // USE_METAL
+  API_END();
+}
+
+int FLC_BoosterChoosePredictDeviceMetal(BoosterHandle handle,
+                                        int64_t nrow,
+                                        int32_t ncol,
+                                        int in_itemsize,
+                                        int predict_type,
+                                        int start_iteration,
+                                        int num_iteration,
+                                        int* out_use_metal) {
+  API_BEGIN();
+  if (handle == nullptr) {
+    Log::Fatal("FLC_BoosterChoosePredictDeviceMetal: booster handle is null");
+  }
+  reinterpret_cast<const Booster*>(handle)->ChoosePredictDeviceMetal(
+      nrow, ncol, in_itemsize, predict_type, start_iteration, num_iteration, out_use_metal);
   API_END();
 }
 

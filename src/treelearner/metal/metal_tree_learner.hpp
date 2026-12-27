@@ -154,7 +154,7 @@ class MetalTreeLearner : public SerialTreeLearner {
   std::vector<int32_t> feat_to_gpu_;
   std::vector<int32_t> gpu_to_feat_;
   std::vector<int32_t> wide_feats_;
-  std::vector<std::vector<uint16_t>> wide_cols_;
+  std::vector<std::vector<uint32_t>> wide_cols_;
 
   // Host FeatureMetainfo (offset = 0 since Metal histograms populate bin 0 too)
   std::vector<FeatureMetainfo> host_feat_metas_;

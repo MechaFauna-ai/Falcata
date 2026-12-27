@@ -48,6 +48,7 @@ Most C API functions return `0` on success and `-1` on failure; call `FLC_GetLas
   - `FLC_BoosterPredictEnsembleAggCUDA` — Fused GPU prediction and aggregation for strided multi-member ensemble Boosters.
 - **Native Metal Predictor (Apple Silicon)**:
   - `FLC_HasMetalPredictor` — Check whether the loaded library was built with Metal support and an Apple Silicon GPU (Apple7+) is available.
+  - `FLC_BoosterChoosePredictDeviceMetal` — Choose CPU vs Metal predictor for a host dense matrix using Falcata's native Metal cost model.
   - `FLC_BoosterPredictForMatMetal` — Single-booster Apple Silicon Metal GPU prediction for dense float32/float64 host matrices (raw/normal/leaf; `deterministic=true` uses exact IEEE-754 double summation in tree order for CPU bit-identity).
 - **CPU Dense / Sparse / Columnar / File**:
   - `FLC_BoosterPredictForMat`, `FLC_BoosterPredictForMats`, `FLC_BoosterPredictForMatSingleRow`, `FLC_BoosterPredictForMatFastInit`, `FLC_BoosterPredictForMatFast`, `FLC_BoosterPredictForMatSingleRowFastInit`, `FLC_BoosterPredictForMatSingleRowFast`

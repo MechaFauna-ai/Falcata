@@ -125,7 +125,7 @@ void ExtractSingleFeatureU8(const Dataset* ds, int inner_feat, data_size_t num_d
   }
 }
 
-void ExtractSingleFeatureU16(const Dataset* ds, int inner_feat, data_size_t num_data, uint16_t* dst) {
+void ExtractSingleFeatureU32(const Dataset* ds, int inner_feat, data_size_t num_data, uint32_t* dst) {
   uint8_t bit_type = 0;
   uint32_t min_bin = 0, max_bin = 0, most_freq_bin = 0;
   const void* ptr = ds->GetDenseFeatureData(inner_feat, &bit_type, &min_bin, &max_bin, &most_freq_bin);
@@ -134,7 +134,7 @@ void ExtractSingleFeatureU16(const Dataset* ds, int inner_feat, data_size_t num_
     const uint16_t* p16 = reinterpret_cast<const uint16_t*>(ptr);
     for (data_size_t i = 0; i < num_data; ++i) {
       uint32_t raw = p16[i];
-      dst[i] = static_cast<uint16_t>((raw >= min_bin && raw <= max_bin) ? (raw - min_bin + offset) : most_freq_bin);
+      dst[i] = (raw >= min_bin && raw <= max_bin) ? (raw - min_bin + offset) : most_freq_bin;
     }
     return;
   }
@@ -142,14 +142,14 @@ void ExtractSingleFeatureU16(const Dataset* ds, int inner_feat, data_size_t num_
     const uint32_t* p32 = reinterpret_cast<const uint32_t*>(ptr);
     for (data_size_t i = 0; i < num_data; ++i) {
       uint32_t raw = p32[i];
-      dst[i] = static_cast<uint16_t>((raw >= min_bin && raw <= max_bin) ? (raw - min_bin + offset) : most_freq_bin);
+      dst[i] = (raw >= min_bin && raw <= max_bin) ? (raw - min_bin + offset) : most_freq_bin;
     }
     return;
   }
   std::unique_ptr<BinIterator> iter(ds->FeatureIterator(inner_feat));
   iter->Reset(0);
   for (data_size_t i = 0; i < num_data; ++i) {
-    dst[i] = static_cast<uint16_t>(iter->Get(i));
+    dst[i] = iter->Get(i);
   }
 }
 
@@ -217,8 +217,9 @@ data_size_t ParallelOmpPartition(data_size_t* idx, data_size_t cnt,
   #pragma omp parallel num_threads(nthreads)
   {
     const int tid = omp_get_thread_num();
-    const data_size_t s = static_cast<data_size_t>((static_cast<int64_t>(tid) * cnt) / nthreads);
-    const data_size_t e = static_cast<data_size_t>((static_cast<int64_t>(tid + 1) * cnt) / nthreads);
+    const int nt = omp_get_num_threads();
+    const data_size_t s = static_cast<data_size_t>((static_cast<int64_t>(tid) * cnt) / nt);
+    const data_size_t e = static_cast<data_size_t>((static_cast<int64_t>(tid + 1) * cnt) / nt);
     data_size_t lc = 0;
     for (data_size_t i = s; i < e; ++i) {
       lc += static_cast<data_size_t>(go_left(idx[i]) ? 1 : 0);
@@ -227,10 +228,10 @@ data_size_t ParallelOmpPartition(data_size_t* idx, data_size_t cnt,
     #pragma omp barrier
     #pragma omp single
     {
-      for (int t = 0; t < nthreads; ++t) {
+      for (int t = 0; t < nt; ++t) {
         offsets[t + 1] = offsets[t] + counts[t];
       }
-      total_left = offsets[nthreads];
+      total_left = offsets[nt];
     }
     data_size_t lpos = offsets[tid];
     data_size_t rpos = total_left + (s - offsets[tid]);
@@ -269,8 +270,9 @@ data_size_t ParallelOmpPartitionImplicitRoot(data_size_t cnt, data_size_t* dst_i
   #pragma omp parallel num_threads(nthreads)
   {
     const int tid = omp_get_thread_num();
-    const data_size_t s = static_cast<data_size_t>((static_cast<int64_t>(tid) * cnt) / nthreads);
-    const data_size_t e = static_cast<data_size_t>((static_cast<int64_t>(tid + 1) * cnt) / nthreads);
+    const int nt = omp_get_num_threads();
+    const data_size_t s = static_cast<data_size_t>((static_cast<int64_t>(tid) * cnt) / nt);
+    const data_size_t e = static_cast<data_size_t>((static_cast<int64_t>(tid + 1) * cnt) / nt);
     data_size_t lc = 0;
     for (data_size_t i = s; i < e; ++i) {
       lc += static_cast<data_size_t>(go_left(i) ? 1 : 0);
@@ -279,10 +281,10 @@ data_size_t ParallelOmpPartitionImplicitRoot(data_size_t cnt, data_size_t* dst_i
     #pragma omp barrier
     #pragma omp single
     {
-      for (int t = 0; t < nthreads; ++t) {
+      for (int t = 0; t < nt; ++t) {
         offsets[t + 1] = offsets[t] + counts[t];
       }
-      total_left = offsets[nthreads];
+      total_left = offsets[nt];
     }
     data_size_t lpos = offsets[tid];
     data_size_t rpos = total_left + (s - offsets[tid]);
@@ -874,7 +876,7 @@ void MetalTreeLearner::ExtractDatasetToMetal() {
     #pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(dynamic, 1)
     for (size_t wi = 0; wi < wide_feats_.size(); ++wi) {
       wide_cols_[wi].resize(static_cast<size_t>(num_data_));
-      ExtractSingleFeatureU16(train_data_, wide_feats_[wi], num_data_, wide_cols_[wi].data());
+      ExtractSingleFeatureU32(train_data_, wide_feats_[wi], num_data_, wide_cols_[wi].data());
     }
   }
 }
@@ -997,11 +999,16 @@ void MetalTreeLearner::PrepareTreeGradients(const score_t* gradients, const scor
   std::vector<double> t_ag(nthreads, 0.0);
   std::vector<double> t_ah(nthreads, 0.0);
 
+  int actual_threads = 1;
   #pragma omp parallel num_threads(nthreads)
   {
     const int tid = omp_get_thread_num();
-    const data_size_t s = static_cast<data_size_t>((static_cast<int64_t>(tid) * n_used) / nthreads);
-    const data_size_t e = static_cast<data_size_t>((static_cast<int64_t>(tid + 1) * n_used) / nthreads);
+    const int nt = omp_get_num_threads();
+    if (tid == 0) {
+      actual_threads = nt;
+    }
+    const data_size_t s = static_cast<data_size_t>((static_cast<int64_t>(tid) * n_used) / nt);
+    const data_size_t e = static_cast<data_size_t>((static_cast<int64_t>(tid + 1) * n_used) / nt);
     double sg = 0.0, sh = 0.0, mg = 0.0, mh = 0.0, sag = 0.0, sah = 0.0;
     if (!has_bag) {
       data_size_t i = s;
@@ -1076,7 +1083,7 @@ void MetalTreeLearner::PrepareTreeGradients(const score_t* gradients, const scor
 
   double sum_g = 0.0, sum_h = 0.0, max_abs_g = 0.0, max_abs_h = 0.0;
   double sum_abs_g = 0.0, sum_abs_h = 0.0;
-  for (int t = 0; t < nthreads; ++t) {
+  for (int t = 0; t < actual_threads; ++t) {
     sum_g += t_sg[t];
     sum_h += t_sh[t];
     sum_abs_g += t_ag[t];
@@ -2871,7 +2878,7 @@ void MetalTreeLearner::EvaluateCpuAndReduceSplits(
         }
         int nb = host_feat_metas_[inner_f].num_bin;
         std::vector<hist_t> wide_hist(static_cast<size_t>(nb) * 2, 0.0);
-        const uint16_t* wcol = wide_cols_[wi].data();
+        const uint32_t* wcol = wide_cols_[wi].data();
         if (root_implicit_iota_ && leaf == 0) {
           for (data_size_t i = 0; i < leaf_cnt; ++i) {
             uint16_t b = wcol[i];
@@ -2970,7 +2977,7 @@ bool MetalTreeLearner::PartitionLeaf(int leaf, int inner_feat, uint32_t threshol
   } else {
     auto it = std::find(wide_feats_.begin(), wide_feats_.end(), inner_feat);
     size_t wi = static_cast<size_t>(it - wide_feats_.begin());
-    const uint16_t* wcol = wide_cols_[wi].data();
+    const uint32_t* wcol = wide_cols_[wi].data();
     const BinMapper* bm = train_data_->FeatureBinMapper(inner_feat);
     const MissingType mt = bm->missing_type();
     const uint32_t def_bin = bm->GetDefaultBin();
@@ -3085,7 +3092,7 @@ void MetalTreeLearner::PartitionLevelBatch(const std::vector<int>& leaves_to_spl
       } else {
         auto it = std::find(wide_feats_.begin(), wide_feats_.end(), inner_f);
         size_t wi = static_cast<size_t>(it - wide_feats_.begin());
-        const uint16_t* wcol = wide_cols_[wi].data();
+        const uint32_t* wcol = wide_cols_[wi].data();
         const BinMapper* bm = train_data_->FeatureBinMapper(inner_f);
         const MissingType mt = bm->missing_type();
         const uint32_t def_bin = bm->GetDefaultBin();
@@ -3212,8 +3219,8 @@ void MetalTreeLearner::ApplySingleLeafSplit(Tree* tree, int best_leaf,
 MetalTreeLearner::AsyncTreeJob::~AsyncTreeJob() {
   if (retained_cb != nullptr) {
     id<MTLCommandBuffer> cb = (__bridge_transfer id<MTLCommandBuffer>)retained_cb;
-    (void)cb;
     retained_cb = nullptr;
+    [cb waitUntilCompleted];
   }
 }
 
@@ -3230,7 +3237,8 @@ MetalTreeLearner::AsyncTreeJob& MetalTreeLearner::AsyncTreeJob::operator=(
   if (this != &other) {
     if (retained_cb != nullptr) {
       id<MTLCommandBuffer> cb = (__bridge_transfer id<MTLCommandBuffer>)retained_cb;
-      (void)cb;
+      retained_cb = nullptr;
+      [cb waitUntilCompleted];
     }
     tree = std::move(other.tree);
     active_gpu_feats = std::move(other.active_gpu_feats);
@@ -3268,9 +3276,16 @@ void MetalTreeLearner::PrepareTreeFeatureAndRootState(
   }
 
   const uint32_t num_active = static_cast<uint32_t>(active_gpu_feats->size());
-  const bool will_pack16 =
-      ((config_->quant_mode == "stochastic" || config_->quant_mode == "fixedpoint") &&
-       std::max(2, config_->num_grad_quant_bins) <= 128 && use_i32_hist_);
+  const data_size_t n_used_root = (used_data_indices_ == nullptr) ? num_data_ : used_data_count_;
+  const bool is_quant_mode = (config_->quant_mode == "stochastic" || config_->quant_mode == "fixedpoint");
+  const int qbins_root = std::max(2, config_->num_grad_quant_bins);
+  constexpr uint64_t kMaxI32SumRoot = (1ULL << 31) - 4194304ULL;
+  const bool will_use_i32_quant =
+      is_quant_mode && n_used_root <= kMaxI32HistRows &&
+      static_cast<uint64_t>(std::max<data_size_t>(0, n_used_root)) *
+              (static_cast<uint64_t>(qbins_root) + 2ULL) <
+          kMaxI32SumRoot;
+  const bool will_pack16 = is_quant_mode && qbins_root <= 128 && will_use_i32_quant;
   compact_active_ = (num_active > 0u && gpu_num_features_ > 0u &&
                      num_active < gpu_num_features_ && num_data_ > 0 &&
                      (num_active * 100u < gpu_num_features_ * 65u || will_pack16));
@@ -3520,7 +3535,7 @@ void MetalTreeLearner::ApplyForcedSplits(Tree* tree_ptr,
       auto wit = std::find(wide_feats_.begin(), wide_feats_.end(), inner_f);
       if (wit == wide_feats_.end()) return false;
       const size_t wi = static_cast<size_t>(wit - wide_feats_.begin());
-      const uint16_t* wcol = wide_cols_[wi].data();
+      const uint32_t* wcol = wide_cols_[wi].data();
       if (root_implicit_iota_ && leaf == 0) {
         for (data_size_t i = 0; i < leaf_cnt; ++i) {
           uint16_t b = wcol[i];
@@ -3715,8 +3730,9 @@ MetalTreeLearner::AsyncTreeJob MetalTreeLearner::StartCompleteDeviceTreeAsync(
 std::unique_ptr<Tree> MetalTreeLearner::FinalizeCompleteDeviceTreeAsync(AsyncTreeJob* job) {
   if (job == nullptr) return nullptr;
   if (job->retained_cb != nullptr) {
-    WaitAndReleaseDeviceTreeCB(job->retained_cb);
+    void* cb = job->retained_cb;
     job->retained_cb = nullptr;
+    WaitAndReleaseDeviceTreeCB(cb);
     int cur_depth = 0;
     CommitCompleteDeviceTreeSplits(job->tree.get(), &cur_depth);
   }
@@ -3757,8 +3773,12 @@ Tree* MetalTreeLearner::Train(const score_t* gradients, const score_t* hessians,
   const bool use_cegb = (cegb_ != nullptr);
   const bool has_per_node_col = (config_->feature_fraction_bynode < 1.0 - 1e-9) ||
                                 !config_->interaction_constraints_vector.empty();
+  const bool is_complete_depth_budget =
+      config_->max_depth > 0 && config_->max_depth <= 20 &&
+      ((1ULL << config_->max_depth) <= static_cast<uint64_t>(config_->num_leaves) + 1ULL);
   const bool allow_level_batch =
-      !use_mc && !use_cegb && !use_extra && (forced_split_json_ == nullptr);
+      !use_mc && !use_cegb && !use_extra && (forced_split_json_ == nullptr) &&
+      is_complete_depth_budget;
   const bool skip_gpu_split = use_mc || use_extra || use_cegb;
   const bool has_gpu_active = !active_gpu_feats.empty();
   const bool has_cat_active = !cat_act_indices.empty();

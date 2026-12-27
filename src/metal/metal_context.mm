@@ -97,6 +97,7 @@ void* MetalContext::GetOrCompileLibrary(const std::string& key, const char* msl_
   @autoreleasepool {
     NSString* src = [NSString stringWithUTF8String:msl_source];
     MTLCompileOptions* opts = [[MTLCompileOptions alloc] init];
+#if defined(__MAC_OS_X_VERSION_MAX_ALLOWED) && __MAC_OS_X_VERSION_MAX_ALLOWED >= 150000
     if (@available(macOS 15.0, *)) {
       opts.mathMode = MTLMathModeSafe;
     } else {
@@ -105,11 +106,20 @@ void* MetalContext::GetOrCompileLibrary(const std::string& key, const char* msl_
       opts.fastMathEnabled = NO;
 #pragma clang diagnostic pop
     }
+#else
+    opts.fastMathEnabled = NO;
+#endif
+#if defined(__MAC_OS_X_VERSION_MAX_ALLOWED) && __MAC_OS_X_VERSION_MAX_ALLOWED >= 140000
     if (@available(macOS 14.0, *)) {
       opts.languageVersion = MTLLanguageVersion3_1;
     } else if (@available(macOS 13.0, *)) {
       opts.languageVersion = MTLLanguageVersion3_0;
     }
+#elif defined(__MAC_OS_X_VERSION_MAX_ALLOWED) && __MAC_OS_X_VERSION_MAX_ALLOWED >= 130000
+    if (@available(macOS 13.0, *)) {
+      opts.languageVersion = MTLLanguageVersion3_0;
+    }
+#endif
     NSError* err = nil;
     id<MTLLibrary> lib = [impl_->device newLibraryWithSource:src options:opts error:&err];
     if (lib == nil) {

@@ -2719,6 +2719,10 @@ bool GBDT::TrainOneIterMetalMulticlassConcurrent(const score_t* gradients, const
       if (is_first_iter) {
         if (objective_function_ != nullptr && !config_->boost_from_average && !train_score_updater_->has_init_score()) {
           (*init_scores)[cur_tree_id] = ObtainAutomaticInitialScore(objective_function_, cur_tree_id);
+          if (static_cast<int>(boost_from_average_bias_.size()) < num_tree_per_iteration_) {
+            boost_from_average_bias_.assign(static_cast<size_t>(num_tree_per_iteration_), 0.0);
+          }
+          boost_from_average_bias_[cur_tree_id] = (*init_scores)[cur_tree_id];
           train_score_updater_->AddScore((*init_scores)[cur_tree_id], cur_tree_id);
           for (auto& score_updater : valid_score_updater_) {
             score_updater->AddScore((*init_scores)[cur_tree_id], cur_tree_id);
@@ -2735,15 +2739,21 @@ bool GBDT::TrainOneIterMetalMulticlassConcurrent(const score_t* gradients, const
   InvalidateFlatForest();
 
   if (!should_continue) {
+    InvalidateGradientBatch();
     Log::Warning("Stopped training because there are no more leaves that meet the split requirements");
     if (models_.size() > static_cast<size_t>(num_tree_per_iteration_)) {
       for (int cur_tree_id = 0; cur_tree_id < num_tree_per_iteration_; ++cur_tree_id) {
-        models_.pop_back();
+        PopModelTree();
+      }
+      if (objective_function_ != nullptr) {
+        objective_function_->OnDiscardIter();
       }
     } else {
+      if (objective_function_ != nullptr) {
+        objective_function_->OnCommitIter();
+      }
       iter_birth_views_.push_back(train_data_);
       ++iter_;
-      objective_function_->OnCommitIter();
     }
     return true;
   }

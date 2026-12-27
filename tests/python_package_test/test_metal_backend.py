@@ -476,3 +476,99 @@ def test_metal_unsupported_modes_error_cleanly() -> None:
     ):
         with pytest.raises(flc.basic.FalcataError, match="not yet supported with device_type=metal"):
             _train(X, y, "metal", rounds=2, **bad_params)
+
+
+def test_metal_multiclass_unsplittable_continues_cleanly() -> None:
+    """Concurrent Metal multiclass must pop discarded trees via PopModelTree without crashing."""
+    rng = np.random.default_rng(15)
+    X = rng.normal(size=(4000, 6)).astype(np.float32)
+    y = rng.integers(0, 4, size=4000)
+    # High min_gain_to_split lets early rounds split or stop cleanly; flc.train continues calling update().
+    b = _train(
+        X,
+        y,
+        "metal",
+        rounds=10,
+        objective="multiclass",
+        num_class=4,
+        max_depth=4,
+        num_leaves=15,
+        min_gain_to_split=5.0,
+    )
+    preds = b.predict(X[:100], device="cpu")
+    assert preds.shape == (100, 4)
+    assert np.all(np.isfinite(preds))
+
+
+def test_metal_predictor_sparse_oblique_fallback_parity() -> None:
+    """Sparse-oblique models must fall back cleanly to CPU on large batches instead of mis-evaluating."""
+    rng = np.random.default_rng(16)
+    X = rng.normal(size=(1500, 8)).astype(np.float32)
+    y = (X[:, 0] + X[:, 1] - X[:, 2] > 0.0).astype(float)
+    b = _train(
+        X,
+        y,
+        "cpu",
+        rounds=15,
+        objective="binary",
+        split_axis="sparse_oblique",
+        oblique_k=2,
+        max_depth=4,
+        num_leaves=15,
+    )
+    # Batch size > 4096 rows * trees to ensure we enter MetalPredictor::Predict GPU gate.
+    Xt = rng.normal(size=(2000, 8)).astype(np.float32)
+    cpu = b.predict(Xt, device="cpu", raw_score=True)
+    met = b.predict(Xt, device="metal", raw_score=True, deterministic=True)
+    assert np.array_equal(met, cpu)
+
+
+def test_metal_predictor_near_zero_kzero_threshold_parity() -> None:
+    """Inputs with |x| <= kZeroThreshold (1e-35) must match CPU PrepareDenseRow sanitization."""
+    rng = np.random.default_rng(17)
+    X = rng.normal(size=(8000, 4)).astype(np.float32)
+    y = (X[:, 0] > 0.0).astype(float) * 5.0
+    b = _train(X, y, "cpu", rounds=1, num_leaves=2, learning_rate=1.0)
+    s2 = re.sub(
+        r"(Tree=0\n(?:.*\n)*?threshold=)[^\n]+",
+        r"\g<1>0.0",
+        b.model_to_string(),
+        count=1,
+    )
+    b2 = flc.Booster(model_str=s2)
+    for dtype in (np.float32, np.float64):
+        probe = np.full((8000, 4), 5e-36, dtype=dtype)
+        cpu = b2.predict(probe, device="cpu", raw_score=True)
+        met_det = b2.predict(probe, device="metal", raw_score=True, deterministic=True)
+        met_fast = b2.predict(probe, device="metal", raw_score=True, deterministic=False)
+        assert np.array_equal(met_det, cpu)
+        np.testing.assert_allclose(met_fast, cpu, rtol=1e-6, atol=1e-6)
+
+
+def test_metal_predictor_interactions_shape_and_c_api_router() -> None:
+    """Explicit device='metal' pred_interactions must return 3D shape matching CPU, and C API router must work."""
+    rng = np.random.default_rng(18)
+    X = rng.normal(size=(500, 4)).astype(np.float32)
+    y = X[:, 0] * X[:, 1] + 0.1 * rng.normal(size=500)
+    b = _train(X, y, "cpu", rounds=5, max_depth=3, num_leaves=7)
+    inter_cpu = b.predict(X[:10], pred_interactions=True, device="cpu")
+    inter_met = b.predict(X[:10], pred_interactions=True, device="metal")
+    assert inter_met.shape == inter_cpu.shape == (10, 5, 5)
+    np.testing.assert_allclose(inter_met, inter_cpu, rtol=1e-12, atol=1e-12)
+    # Exercise C API Metal auto-routing decision via _auto_predict_on_metal_shape
+    assert not b._auto_predict_on_metal_shape(
+        nrow=10, ncol=4, in_itemsize=4, predict_type=0, start_iteration=0, num_iteration=-1
+    )
+    assert b._auto_predict_on_metal_shape(
+        nrow=500000, ncol=4, in_itemsize=4, predict_type=0, start_iteration=0, num_iteration=-1
+    )
+
+
+def test_metal_leaf_wise_unbounded_depth_structure() -> None:
+    """When num_leaves binds (max_depth=-1), Metal must grow strictly leaf-wise matching CPU."""
+    rng = np.random.default_rng(19)
+    X = rng.normal(size=(4000, 8)).astype(np.float32)
+    y = np.where(X[:, 0] > 0.0, 4.0 * X[:, 1] + 2.0 * np.maximum(X[:, 2], 0.0), 0.05 * X[:, 3])
+    b_cpu = _train(X, y, "cpu", rounds=5, max_depth=-1, num_leaves=15, deterministic=True)
+    b_met = _train(X, y, "metal", rounds=5, max_depth=-1, num_leaves=15, quant_mode="none", deterministic=True)
+    np.testing.assert_allclose(b_met.predict(X, device="cpu"), b_cpu.predict(X, device="cpu"), rtol=1e-3, atol=1e-2)

@@ -3973,6 +3973,27 @@ FALCATA_C_EXPORT int FLC_BoosterCUDAPredictCostInputs(BoosterHandle handle,
 FALCATA_C_EXPORT int FLC_HasMetalPredictor(int* out);
 
 /*!
+ * \brief Choose CPU vs Metal predictor for a host dense matrix using Falcata's native Metal cost model.
+ * \param handle Handle of booster
+ * \param nrow Number of rows (>= 0)
+ * \param ncol Number of columns (>= 0)
+ * \param in_itemsize Input element size in bytes (4 for float32, 8 for float64)
+ * \param predict_type Prediction type (C_API_PREDICT_NORMAL, _RAW_SCORE, _LEAF_INDEX, _CONTRIB, _INTERACTIONS)
+ * \param start_iteration Start iteration
+ * \param num_iteration Number of iterations (<= 0 means all)
+ * \param[out] out_use_metal Receives 1 if the native Metal predictor is chosen, else 0
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_BoosterChoosePredictDeviceMetal(BoosterHandle handle,
+                                                         int64_t nrow,
+                                                         int32_t ncol,
+                                                         int in_itemsize,
+                                                         int predict_type,
+                                                         int start_iteration,
+                                                         int num_iteration,
+                                                         int* out_use_metal);
+
+/*!
  * \brief Make prediction for a new dataset using the native Apple Silicon Metal predictor.
  * \param handle Handle of booster
  * \param data Pointer to the data space

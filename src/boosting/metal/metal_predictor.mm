@@ -36,6 +36,7 @@ namespace Falcata {
 struct TreeDevicePacker {
   static int NumLeaves(const Tree& t) { return t.num_leaves_; }
   static int NumCat(const Tree& t) { return t.num_cat_; }
+  static int NumOblique(const Tree& t) { return t.num_oblique_; }
   static int LeafDim(const Tree& t) { return t.leaf_value_dim_; }
   static bool IsLinear(const Tree& t) { return t.is_linear_; }
   static const std::vector<int>& SplitFeature(const Tree& t) { return t.split_feature_; }
@@ -164,11 +165,48 @@ inline double NowMs() {
   return std::chrono::duration<double, std::milli>(clk::now().time_since_epoch()).count();
 }
 
+inline void FoldNumericalThresholdF32(double thr, int8_t mtype, bool raw_def_left,
+                                      float* out_thr_f32, uint32_t* out_mtype,
+                                      bool* out_def_left) {
+  static constexpr float kZeroThrF32 = static_cast<float>(kZeroThreshold);
+  static const float kNegBelowZeroF32 =
+      std::nextafter(-kZeroThrF32, -std::numeric_limits<float>::infinity());
+  if (std::fabs(thr) <= kZeroThreshold) {
+    const bool zero_left = (mtype == MissingType::Zero) ? raw_def_left : (0.0 <= thr);
+    const bool nan_left = (mtype == MissingType::None) ? (0.0 <= thr) : raw_def_left;
+    *out_thr_f32 = zero_left ? kZeroThrF32 : kNegBelowZeroF32;
+    *out_mtype = static_cast<uint32_t>(MissingType::NaN);
+    *out_def_left = nan_left;
+  } else {
+    *out_thr_f32 = FloatThresholdBelow(thr);
+    *out_mtype = static_cast<uint32_t>(mtype);
+    *out_def_left = raw_def_left;
+  }
+}
+
+inline void FoldNumericalThresholdF64(double thr, int8_t mtype, bool raw_def_left,
+                                      double* out_thr_f64, uint32_t* out_mtype,
+                                      bool* out_def_left) {
+  static const double kNegBelowZeroF64 =
+      std::nextafter(-kZeroThreshold, -std::numeric_limits<double>::infinity());
+  if (std::fabs(thr) <= kZeroThreshold) {
+    const bool zero_left = (mtype == MissingType::Zero) ? raw_def_left : (0.0 <= thr);
+    const bool nan_left = (mtype == MissingType::None) ? (0.0 <= thr) : raw_def_left;
+    *out_thr_f64 = zero_left ? kZeroThreshold : kNegBelowZeroF64;
+    *out_mtype = static_cast<uint32_t>(MissingType::NaN);
+    *out_def_left = nan_left;
+  } else {
+    *out_thr_f64 = thr;
+    *out_mtype = static_cast<uint32_t>(mtype);
+    *out_def_left = raw_def_left;
+  }
+}
+
 inline void FastParallelMemcpy(void* dst, const void* src, size_t bytes) {
   if (bytes == 0) {
     return;
   }
-#ifdef USE_OPENMP
+#ifdef _OPENMP
   const int n_threads = OMP_NUM_THREADS();
   if (n_threads <= 1 || bytes < (size_t(2) << 20)) {
     std::memcpy(dst, src, bytes);
@@ -2864,7 +2902,7 @@ struct MetalPredictor::Impl {
 
     int64_t leaf_total = 0;
     for (const Tree* tree : view.trees) {
-      if (tree == nullptr || P::IsLinear(*tree) || P::LeafDim(*tree) != 1) {
+      if (tree == nullptr || P::IsLinear(*tree) || P::LeafDim(*tree) != 1 || P::NumOblique(*tree) > 0) {
         all_leaves_dd_safe_ = false;
         packed_common_valid_ = true;
         return false;
@@ -2910,22 +2948,13 @@ struct MetalPredictor::Impl {
           const auto& feat = P::SplitFeature(*tree);
           const auto& thr = P::Threshold(*tree);
           const auto& dec = P::DecisionType(*tree);
-          constexpr double kMinNormalF32 = static_cast<double>(std::numeric_limits<float>::min());
           for (int i = 0; i < n_leaves - 1; ++i) {
             if (feat[i] < 0 || feat[i] >= 16384 || std::isnan(thr[i])) {
               can_use_n8_ = false;
               break;
             }
-            const float fthr = FloatThresholdBelow(thr[i]);
-            if ((thr[i] != 0.0 && std::fabs(thr[i]) < kMinNormalF32) ||
-                (fthr != 0.0f && std::fabs(static_cast<double>(fthr)) < kMinNormalF32)) {
-              // Subnormal float32 thresholds can be flushed to zero by GPU FP compares;
-              // route to N16-f32 which uses exact ordered-integer bit comparisons.
-              can_use_n8_ = false;
-              break;
-            }
             const int8_t mtype = Tree::GetMissingType(dec[i]);
-            if (mtype == MissingType::Zero) {
+            if (mtype == MissingType::Zero && std::fabs(thr[i]) > kZeroThreshold) {
               const bool def_left = Tree::GetDecisionType(dec[i], kDefaultLeftMask);
               if (!((def_left && thr[i] >= kZeroThreshold) || (!def_left && thr[i] < -kZeroThreshold))) {
                 can_use_n8_ = false;
@@ -3024,11 +3053,16 @@ struct MetalPredictor::Impl {
           const int8_t mtype = Tree::GetMissingType(decision[cur]);
           const bool raw_def_left = Tree::GetDecisionType(decision[cur], kDefaultLeftMask);
           const double thr = threshold[cur];
-          const bool nan_goes_left = (mtype == MissingType::None) ? (0.0 <= thr) : raw_def_left;
+          float folded_thr = 0.0f;
+          uint32_t folded_mtype = 0u;
+          bool folded_def_left = false;
+          FoldNumericalThresholdF32(thr, mtype, raw_def_left, &folded_thr, &folded_mtype, &folded_def_left);
+          const bool nan_goes_left =
+              (folded_mtype == static_cast<uint32_t>(MissingType::None)) ? (0.0 <= thr) : folded_def_left;
 
           dst.left = static_cast<uint16_t>(child_left);
           dst.feat_flag = static_cast<uint16_t>(feature[cur]) | (nan_goes_left ? 0x4000u : 0u);
-          dst.val = FloatThresholdBelow(thr);
+          dst.val = folded_thr;
         }
       }
       slot_cursor += queue.size();
@@ -3108,10 +3142,15 @@ struct MetalPredictor::Impl {
           const int8_t mtype = Tree::GetMissingType(decision[e.src]);
           const bool raw_def_left = Tree::GetDecisionType(decision[e.src], kDefaultLeftMask);
           const double thr = threshold[e.src];
-          const bool nan_goes_left = (mtype == MissingType::None) ? (0.0 <= thr) : raw_def_left;
+          float folded_thr = 0.0f;
+          uint32_t folded_mtype = 0u;
+          bool folded_def_left = false;
+          FoldNumericalThresholdF32(thr, mtype, raw_def_left, &folded_thr, &folded_mtype, &folded_def_left);
+          const bool nan_goes_left =
+              (folded_mtype == static_cast<uint32_t>(MissingType::None)) ? (0.0 <= thr) : folded_def_left;
 
           en[e.eytz].feat_flag = static_cast<uint32_t>(feature[e.src]) | (nan_goes_left ? 0x4000u : 0u);
-          en[e.eytz].val = FloatThresholdBelow(thr);
+          en[e.eytz].val = folded_thr;
           stack.push_back(StackEntry{right[e.src], (e.eytz << 1) | 1u, e.depth + 1u});
           stack.push_back(StackEntry{left[e.src], e.eytz << 1, e.depth + 1u});
         }
@@ -3199,22 +3238,39 @@ struct MetalPredictor::Impl {
             dst.val_lo = w_begin;
             dst.val_hi = w_count;
           } else {
-            const uint32_t mtype = static_cast<uint32_t>(Tree::GetMissingType(decision[cur]));
-            ff |= (mtype << kN16MissingShift);
-            if (Tree::GetDecisionType(decision[cur], kDefaultLeftMask)) {
-              ff |= kN16FlagDefaultLeft;
-            }
+            const int8_t raw_mtype = Tree::GetMissingType(decision[cur]);
+            const bool raw_def_left = Tree::GetDecisionType(decision[cur], kDefaultLeftMask);
             const double thr = threshold[cur];
             if (std::isnan(thr)) {
+              ff |= (static_cast<uint32_t>(raw_mtype) << kN16MissingShift);
+              if (raw_def_left) {
+                ff |= kN16FlagDefaultLeft;
+              }
               ff |= kN16FlagThrNaN;
               dst.val_lo = 0u;
               dst.val_hi = 0u;
             } else if (is_f64) {
-              const uint64_t ord = DoubleToOrderedInt(thr);
+              double folded_thr = thr;
+              uint32_t folded_mtype = static_cast<uint32_t>(raw_mtype);
+              bool folded_def_left = raw_def_left;
+              FoldNumericalThresholdF64(thr, raw_mtype, raw_def_left, &folded_thr, &folded_mtype, &folded_def_left);
+              ff |= (folded_mtype << kN16MissingShift);
+              if (folded_def_left) {
+                ff |= kN16FlagDefaultLeft;
+              }
+              const uint64_t ord = DoubleToOrderedInt(folded_thr);
               dst.val_lo = static_cast<uint32_t>(ord & 0xFFFFFFFFULL);
               dst.val_hi = static_cast<uint32_t>(ord >> 32);
             } else {
-              dst.val_lo = FloatToBits(FloatThresholdBelow(thr));
+              float folded_thr = 0.0f;
+              uint32_t folded_mtype = static_cast<uint32_t>(raw_mtype);
+              bool folded_def_left = raw_def_left;
+              FoldNumericalThresholdF32(thr, raw_mtype, raw_def_left, &folded_thr, &folded_mtype, &folded_def_left);
+              ff |= (folded_mtype << kN16MissingShift);
+              if (folded_def_left) {
+                ff |= kN16FlagDefaultLeft;
+              }
+              dst.val_lo = FloatToBits(folded_thr);
               dst.val_hi = 0u;
             }
           }
@@ -3241,7 +3297,11 @@ struct MetalPredictor::Impl {
                                          options:MTLResourceStorageModeShared];
       }
     }
-    return target != nil && buf_cat_words_ != nil;
+    if (target == nil || buf_cat_words_ == nil) {
+      target = nil;
+      return false;
+    }
+    return true;
   }
 
   id<MTLBuffer> EnsureStaging(__strong id<MTLBuffer>& buf, size_t& cap, size_t need_bytes) {
@@ -3520,7 +3580,15 @@ struct MetalPredictor::Impl {
         params.pad1 = 0u;
 
         id<MTLCommandBuffer> cb = [queue commandBuffer];
-        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+        id<MTLComputeCommandEncoder> enc = (cb != nil) ? [cb computeCommandEncoder] : nil;
+        if (cb == nil || enc == nil) {
+          PredictOnCPU(gbdt_,
+                       static_cast<const uint8_t*>(data) + static_cast<size_t>(r0) * row_in_bytes,
+                       data_type, nr, ncol,
+                       need_host_convert ? C_API_PREDICT_RAW_SCORE : predict_type, range, view,
+                       out_result + static_cast<size_t>(r0) * num_out);
+          continue;
+        }
 
         if (is_leaf) {
           kernel_tag = use_n8 ? "leaf_n8" : (is_f64 ? "leaf_n16_f64" : "leaf_n16_f32");

@@ -7802,6 +7802,7 @@ class Booster:
                 nrow=metal_nrow,
                 ncol=metal_ncol,
                 in_itemsize=metal_itemsize,
+                predict_type=predict_type,
                 start_iteration=start_iteration,
                 num_iteration=num_iteration,
             ):
@@ -7909,29 +7910,25 @@ class Booster:
         nrow: int,
         ncol: int,
         in_itemsize: int,
+        predict_type: int,
         start_iteration: int,
         num_iteration: int,
     ) -> bool:
-        """Apply the cost rule of ``predict(device=None)`` for Metal from ``(nrow, ncol, in_itemsize)``.
-
-        Balances Metal GPU page-wiring/copy bandwidth against tree traversal work so wide, shallow
-        batches (where CPU FlatForest touches only split columns) stay on CPU.
-        """
-        total = self.current_iteration()
-        remaining = max(0, total - max(start_iteration, 0))
-        n_iter = min(num_iteration, remaining) if num_iteration > 0 else remaining
-        n_trees = self.num_model_per_iteration() * n_iter
-        if nrow <= 0 or ncol <= 0 or n_trees <= 0:
-            return False
-        work = nrow * n_trees
-        if work < 50000:
-            return False
-        input_bytes = float(nrow) * float(ncol) * float(in_itemsize)
-        metal_est_s = 0.0003 + input_bytes / 18e9 + float(work) * 0.25e-9
-        cpu_est_s = float(work) * 1.5e-9
-        if metal_est_s * 1.3 >= cpu_est_s:
-            return False
-        return _has_metal_predictor()
+        """Delegate ``predict(device=None)`` Metal routing to native ``FLC_BoosterChoosePredictDeviceMetal``."""
+        use_metal = ctypes.c_int(0)
+        _safe_call(
+            _LIB.FLC_BoosterChoosePredictDeviceMetal(
+                self._handle,
+                ctypes.c_int64(nrow),
+                ctypes.c_int32(ncol),
+                ctypes.c_int(in_itemsize),
+                ctypes.c_int(predict_type),
+                ctypes.c_int(start_iteration),
+                ctypes.c_int(num_iteration),
+                ctypes.byref(use_metal),
+            )
+        )
+        return use_metal.value != 0
 
     def _cuda_predict(
         self,
@@ -8118,6 +8115,8 @@ class Booster:
             raise FalcataError(f"Metal predictor wrote {out_len.value} values, expected {nrow * width}")
         if predict_type == _C_API_PREDICT_LEAF_INDEX:
             return out.astype(np.int32)
+        if predict_type == _C_API_PREDICT_INTERACTIONS:
+            return _reshape_interactions(out, nrow, self.num_model_per_iteration(), self.num_feature())
         return out
 
     def _create_fast_predict_config(

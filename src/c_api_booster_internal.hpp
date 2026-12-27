@@ -401,6 +401,10 @@ class Booster {
                            int num_threads, int gpu_loaded_override, const double* cost_overrides,
                            int* out_use_cuda, double* out_diagnostics) const;
 
+  void ChoosePredictDeviceMetal(int64_t nrow, int32_t ncol, int in_itemsize, int predict_type,
+                                int start_iteration, int num_iteration,
+                                int* out_use_metal) const;
+
 #ifdef USE_CUDA
   void PredictCUDA(int start_iteration, int num_iteration, const Config& config, CUDAPredictRequest request,
                    int64_t* out_len, CUDAPredictStats* stats) const;
