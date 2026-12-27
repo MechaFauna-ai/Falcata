@@ -163,6 +163,71 @@ struct Model {
     return m;
   }
 
+  static std::pair<Model, std::vector<double>> TrainWithEval(const Matrix& train, const Matrix* valid,
+                                                             const std::string& params, int rounds,
+                                                             const std::string& ds_extra = "") {
+    DatasetHandle ds = nullptr;
+    const std::string ds_p = ds_extra.empty() ? params : (params + " " + ds_extra);
+    if (FLC_DatasetCreateFromMat(train.x.data(), C_API_DTYPE_FLOAT64, train.rows, train.cols, 1, ds_p.c_str(), nullptr,
+                                 &ds) != 0) {
+      throw std::runtime_error(std::string("DatasetCreateFromMat failed: ") + FLC_GetLastError());
+    }
+    if (FLC_DatasetSetField(ds, "label", train.y.data(), train.rows * train.num_targets, C_API_DTYPE_FLOAT32) != 0) {
+      const std::string err = FLC_GetLastError();
+      FLC_DatasetFree(ds);
+      throw std::runtime_error("DatasetSetField failed: " + err);
+    }
+    DatasetHandle vds = nullptr;
+    if (valid != nullptr) {
+      if (FLC_DatasetCreateFromMat(valid->x.data(), C_API_DTYPE_FLOAT64, valid->rows, valid->cols, 1, ds_p.c_str(), ds,
+                                   &vds) != 0) {
+        const std::string err = FLC_GetLastError();
+        FLC_DatasetFree(ds);
+        throw std::runtime_error("Valid DatasetCreateFromMat failed: " + err);
+      }
+      if (FLC_DatasetSetField(vds, "label", valid->y.data(), valid->rows * valid->num_targets, C_API_DTYPE_FLOAT32) !=
+          0) {
+        const std::string err = FLC_GetLastError();
+        FLC_DatasetFree(vds);
+        FLC_DatasetFree(ds);
+        throw std::runtime_error("Valid DatasetSetField failed: " + err);
+      }
+    }
+    Model m;
+    if (FLC_BoosterCreate(ds, params.c_str(), &m.handle) != 0) {
+      const std::string err = FLC_GetLastError();
+      if (vds != nullptr) FLC_DatasetFree(vds);
+      FLC_DatasetFree(ds);
+      throw std::runtime_error("BoosterCreate failed: " + err);
+    }
+    if (vds != nullptr) {
+      EXPECT_EQ(FLC_BoosterAddValidData(m.handle, vds), 0) << FLC_GetLastError();
+    }
+    std::vector<double> curve;
+    const int eval_idx = vds != nullptr ? 1 : 0;
+    int finished = 0;
+    for (int i = 0; i < rounds; ++i) {
+      if (FLC_BoosterUpdateOneIter(m.handle, &finished) != 0) {
+        const std::string err = FLC_GetLastError();
+        if (vds != nullptr) FLC_DatasetFree(vds);
+        FLC_DatasetFree(ds);
+        throw std::runtime_error("UpdateOneIter failed: " + err);
+      }
+      int cnt = 0;
+      EXPECT_EQ(FLC_BoosterGetEvalCounts(m.handle, &cnt), 0) << FLC_GetLastError();
+      EXPECT_GE(cnt, 1);
+      std::vector<double> vals(static_cast<size_t>(cnt), 0.0);
+      int out_len = 0;
+      EXPECT_EQ(FLC_BoosterGetEval(m.handle, eval_idx, &out_len, vals.data()), 0) << FLC_GetLastError();
+      curve.push_back(vals[0]);
+    }
+    if (vds != nullptr) {
+      EXPECT_EQ(FLC_DatasetFree(vds), 0) << FLC_GetLastError();
+    }
+    EXPECT_EQ(FLC_DatasetFree(ds), 0) << FLC_GetLastError();
+    return {std::move(m), std::move(curve)};
+  }
+
   static Model Train(const Matrix& data, const std::string& params, int rounds, const std::string& ds_extra = "") {
     DatasetHandle ds = nullptr;
     const std::string ds_p = ds_extra.empty() ? params : (params + " " + ds_extra);
@@ -212,6 +277,17 @@ struct Model {
     std::vector<int> out;
     for (const Json& t : j["tree_info"].array_items()) out.push_back(t["num_leaves"].int_value());
     return out;
+  }
+
+  std::string TreeInfoJson() const {
+    int64_t len = 0;
+    EXPECT_EQ(FLC_BoosterDumpModel(handle, 0, -1, C_API_FEATURE_IMPORTANCE_SPLIT, 0, &len, nullptr), 0);
+    std::vector<char> buf(static_cast<size_t>(len) + 1, '\0');
+    EXPECT_EQ(FLC_BoosterDumpModel(handle, 0, -1, C_API_FEATURE_IMPORTANCE_SPLIT, len, &len, buf.data()), 0);
+    std::string err;
+    const Json j = Json::parse(std::string(buf.data()), &err);
+    EXPECT_TRUE(err.empty()) << err;
+    return j["tree_info"].dump();
   }
 
   std::vector<double> PredictCpu(const std::vector<double>& x, int32_t rows, int32_t cols,
@@ -569,25 +645,75 @@ TEST_F(VectorLeafCudaOnCard, DuplicatedAndNegatedTargetsMatchScalar) {
   }
 }
 
+int CountOccurrences(const std::string& text, const std::string& needle) {
+  int count = 0;
+  for (size_t pos = text.find(needle); pos != std::string::npos; pos = text.find(needle, pos + needle.size())) {
+    ++count;
+  }
+  return count;
+}
+
+Matrix SliceRows(const Matrix& src, int32_t begin, int32_t end) {
+  const int32_t rows = end - begin;
+  Matrix out{rows, src.cols, {}, {}, src.num_targets};
+  out.x.assign(src.x.begin() + static_cast<size_t>(begin) * src.cols,
+               src.x.begin() + static_cast<size_t>(end) * src.cols);
+  out.y.resize(static_cast<size_t>(rows) * src.num_targets);
+  for (int t = 0; t < src.num_targets; ++t) {
+    std::copy_n(src.y.begin() + static_cast<size_t>(t) * src.rows + begin, rows,
+                out.y.begin() + static_cast<size_t>(t) * rows);
+  }
+  return out;
+}
+
+void AssertVectorMatchesScalar(const std::vector<double>& vp, const std::vector<double>& sp, int32_t rows,
+                               int num_targets, double rtol = 1e-9, double atol = 1e-9) {
+  ASSERT_EQ(vp.size(), static_cast<size_t>(rows) * num_targets);
+  ASSERT_EQ(sp.size(), static_cast<size_t>(rows));
+  for (int32_t r = 0; r < rows; ++r) {
+    const double tol = atol + rtol * std::abs(sp[r]);
+    for (int t = 0; t < num_targets; ++t) {
+      EXPECT_NEAR(vp[static_cast<size_t>(r) * num_targets + t], sp[r], tol) << "row=" << r << " target=" << t;
+    }
+  }
+}
+
 TEST_F(VectorLeafCudaOnCard, CategoricalAndBagging) {
   const auto [cat, ds_extra] = MakeCatData();
   const Model cm = Model::Train(cat, VectorParams(2), 20, ds_extra);
   const auto cp = cm.PredictCpu(cat.x, cat.rows, cat.cols);
   for (int t = 0; t < 2; ++t) EXPECT_LT(MeanSq(cp, cat.y, cat.rows, 2, t), 0.25 * Variance(cat.y, cat.rows, t));
-  EXPECT_GT(SumNumCat(cm.Text()), 0);
+  const std::string ctext = cm.Text();
+  EXPECT_GT(SumNumCat(ctext), 0);
+  EXPECT_EQ(CountOccurrences(ctext, "leaf_value_dim=2"), static_cast<int>(cm.TreeNumLeaves().size()));
+  AssertBitEqual(Model::FromString(ctext).PredictCpu(cat.x, cat.rows, cat.cols), cp);
 
   const Matrix cdup = DuplicateTarget(cat, 2);
   const Model cvm = Model::Train(cdup, VectorParams(2), 20, ds_extra);
   const Model csm = Model::Train(ScalarOf(cat), ScalarParams(), 20, ds_extra);
   EXPECT_EQ(cvm.PredictCpu(cat.x, cat.rows, cat.cols, C_API_PREDICT_LEAF_INDEX),
             csm.PredictCpu(cat.x, cat.rows, cat.cols, C_API_PREDICT_LEAF_INDEX));
+  AssertVectorMatchesScalar(cvm.PredictCpu(cat.x, cat.rows, cat.cols), csm.PredictCpu(cat.x, cat.rows, cat.cols),
+                            cat.rows, 2);
 
   const Matrix base = MakeBaseData();
   const std::string bag = "bagging_fraction=0.7 bagging_freq=1";
+  // Bagging trains and validation loss strictly decreases over 20 rounds.
+  const Matrix tr = SliceRows(base, 0, base.rows / 2);
+  const Matrix va = SliceRows(base, base.rows / 2, base.rows);
+  const auto [btr, bcurve] = Model::TrainWithEval(tr, &va, VectorParams(2, bag), 20);
+  ASSERT_EQ(bcurve.size(), 20u);
+  EXPECT_LT(bcurve.back(), bcurve.front());
+  const auto bpred = btr.PredictCpu(base.x, base.rows, base.cols);
+  ASSERT_EQ(bpred.size(), static_cast<size_t>(base.rows) * 2);
+  for (double v : bpred) EXPECT_TRUE(std::isfinite(v));
+
   const Model bvm = Model::Train(DuplicateTarget(base, 2), VectorParams(2, bag), 20);
   const Model bsm = Model::Train(ScalarOf(base), ScalarParams(bag), 20);
   EXPECT_EQ(bvm.PredictCpu(base.x, base.rows, base.cols, C_API_PREDICT_LEAF_INDEX),
             bsm.PredictCpu(base.x, base.rows, base.cols, C_API_PREDICT_LEAF_INDEX));
+  AssertVectorMatchesScalar(bvm.PredictCpu(base.x, base.rows, base.cols), bsm.PredictCpu(base.x, base.rows, base.cols),
+                            base.rows, 2);
 }
 
 TEST_F(VectorLeafCudaOnCard, HybridAndSelectiveMatchClassicAndScalar) {
@@ -631,11 +757,17 @@ TEST_F(VectorLeafCudaOnCard, QuantizedQualityBaggingAndParity) {
        std::vector<std::pair<int, const char*>>{{2, kQuant16}, {4, kQuant16}, {4, kQuant32}}) {
     SCOPED_TRACE("T=" + std::to_string(t) + " " + qp);
     const Matrix data = MakeMultiTargetLabels(t);
-    const Model qm = Model::Train(data, VectorParams(t, qp), 30);
+    const auto [qm, curve] = Model::TrainWithEval(data, nullptr, VectorParams(t, qp), 30);
+    ASSERT_EQ(curve.size(), 30u);
+    EXPECT_LT(curve.back(), 0.5 * curve.front());
     const auto qp_pred = qm.PredictCpu(data.x, data.rows, data.cols);
     for (int k = 0; k < t; ++k) {
       EXPECT_LT(MeanSq(qp_pred, data.y, data.rows, t, k), 0.15 * Variance(data.y, data.rows, k));
     }
+    const std::string qtext = qm.Text();
+    EXPECT_EQ(CountOccurrences(qtext, "leaf_value_dim=" + std::to_string(t)),
+              static_cast<int>(qm.TreeNumLeaves().size()));
+    AssertBitEqual(Model::FromString(qtext).PredictCpu(data.x, data.rows, data.cols), qp_pred);
     if (std::string(qp) == kQuant16) {
       const Model ref = Model::Train(data, VectorParams(t), 30);
       const auto rp = ref.PredictCpu(data.x, data.rows, data.cols);
@@ -643,6 +775,16 @@ TEST_F(VectorLeafCudaOnCard, QuantizedQualityBaggingAndParity) {
         EXPECT_LT(MeanSq(qp_pred, data.y, data.rows, t, k), 1.25 * MeanSq(rp, data.y, data.rows, t, k) + 1e-12);
       }
     }
+  }
+  // Quantized duplicated target matches scalar exactly (leaf IDs and values).
+  {
+    const Matrix base = MakeBaseData();
+    const Model qv = Model::Train(DuplicateTarget(base, 2), VectorParams(2, kQuant16), 20);
+    const Model qs = Model::Train(ScalarOf(base), ScalarParams(kQuant16), 20);
+    EXPECT_EQ(qv.PredictCpu(base.x, base.rows, base.cols, C_API_PREDICT_LEAF_INDEX),
+              qs.PredictCpu(base.x, base.rows, base.cols, C_API_PREDICT_LEAF_INDEX));
+    AssertVectorMatchesScalar(qv.PredictCpu(base.x, base.rows, base.cols), qs.PredictCpu(base.x, base.rows, base.cols),
+                              base.rows, 2);
   }
   const Matrix d4 = MakeMultiTargetLabels(4);
   const std::string bag = "bagging_fraction=0.7 bagging_freq=1";
@@ -666,13 +808,37 @@ TEST_F(VectorLeafCudaOnCard, QuantizedQualityBaggingAndParity) {
       AssertSameLeafPartition(h.PredictCpu(d3.x, d3.rows, d3.cols, C_API_PREDICT_LEAF_INDEX),
                               c.PredictCpu(d3.x, d3.rows, d3.cols, C_API_PREDICT_LEAF_INDEX), d3.rows);
       AssertAllClose(h.PredictCpu(d3.x, d3.rows, d3.cols), c.PredictCpu(d3.x, d3.rows, d3.cols), 1e-12, 1e-12);
+      EXPECT_EQ(h.TreeNumLeaves(), c.TreeNumLeaves());
     }
+  }
+  {
+    const Matrix base = MakeBaseData();
+    const std::string sel_q = std::string("num_leaves=31 max_depth=10 ") + kQuant16 + " cuda_plan=auto";
+    const Model sv = Model::Train(DuplicateTarget(base, 2), VectorParams(2, sel_q), 20);
+    const Model ss = Model::Train(ScalarOf(base), ScalarParams(sel_q), 20);
+    EXPECT_EQ(sv.PredictCpu(base.x, base.rows, base.cols, C_API_PREDICT_LEAF_INDEX),
+              ss.PredictCpu(base.x, base.rows, base.cols, C_API_PREDICT_LEAF_INDEX));
+    AssertVectorMatchesScalar(sv.PredictCpu(base.x, base.rows, base.cols), ss.PredictCpu(base.x, base.rows, base.cols),
+                              base.rows, 2);
   }
 }
 
 TEST_F(VectorLeafCudaOnCard, TargetsSweepAndMissingAndTiesAndCompact) {
   for (int t : {2, 4, 5, 8, 16}) {
-    const Matrix data = MakeMultiTargetLabels(t, 20261128 + t);
+    std::mt19937 rng(20261128 + t);
+    std::normal_distribution<double> n(0.0, 1.0);
+    constexpr int32_t kR = 4000, kC = 16;
+    Matrix data{kR, kC, std::vector<double>(static_cast<size_t>(kR) * kC), {}, t};
+    std::vector<std::vector<float>> cols(t, std::vector<float>(kR));
+    for (int32_t r = 0; r < kR; ++r) {
+      double* row = data.x.data() + static_cast<size_t>(r) * kC;
+      for (int32_t c = 0; c < kC; ++c) row[c] = n(rng);
+      const double base = 2.0 * row[0] - 1.5 * row[3] + (row[5] > 0.2 ? 1.0 : -1.0);
+      for (int k = 0; k < t; ++k) {
+        cols[k][r] = static_cast<float>((base + 0.5 * row[(k + 1) % kC] + 0.05 * n(rng)) * (1.0 + 0.25 * k));
+      }
+    }
+    data.y = StackColMajor(cols);
     for (const std::string mode : {"fp64", "q16", "q32"}) {
       SCOPED_TRACE("T=" + std::to_string(t) + " " + mode);
       std::string extra = "num_leaves=15 max_depth=4 lambda_l2=1.0";
@@ -680,10 +846,15 @@ TEST_F(VectorLeafCudaOnCard, TargetsSweepAndMissingAndTiesAndCompact) {
       if (mode == "q32") extra += std::string(" ") + kQuant32;
       const Model h = Model::Train(data, VectorParams(t, extra + " cuda_plan=auto"), 12);
       const Model c = Model::Train(data, VectorParams(t, extra + " cuda_plan=auto,hybrid:off"), 12);
-      AssertSameLeafPartition(h.PredictCpu(data.x, data.rows, data.cols, C_API_PREDICT_LEAF_INDEX),
-                              c.PredictCpu(data.x, data.rows, data.cols, C_API_PREDICT_LEAF_INDEX), data.rows);
+      const auto hp = h.PredictCpu(data.x, kR, kC);
+      for (double v : hp) EXPECT_TRUE(std::isfinite(v));
+      for (int k = 0; k < t; ++k) {
+        EXPECT_LT(MeanSq(hp, data.y, kR, t, k), 0.35 * Variance(data.y, kR, k));
+      }
+      AssertSameLeafPartition(h.PredictCpu(data.x, kR, kC, C_API_PREDICT_LEAF_INDEX),
+                              c.PredictCpu(data.x, kR, kC, C_API_PREDICT_LEAF_INDEX), kR);
       const double tol = mode == "fp64" ? 1e-9 : 1e-12;
-      AssertAllClose(h.PredictCpu(data.x, data.rows, data.cols), c.PredictCpu(data.x, data.rows, data.cols), tol, tol);
+      AssertAllClose(hp, c.PredictCpu(data.x, kR, kC), tol, tol);
     }
   }
   // feature_fraction compact tasks
@@ -700,6 +871,7 @@ TEST_F(VectorLeafCudaOnCard, TargetsSweepAndMissingAndTiesAndCompact) {
   }
   // categorical many targets (T=5, 16)
   for (int t : {5, 16}) {
+    SCOPED_TRACE("cat many T=" + std::to_string(t));
     const auto [cat, ds_extra] = MakeCatData(20261131 + t);
     const Matrix cdup = DuplicateTarget(cat, t);
     const Model h = Model::Train(cdup, VectorParams(t, "max_depth=4 lambda_l2=1.0 cuda_plan=auto"), 12, ds_extra);
@@ -709,8 +881,13 @@ TEST_F(VectorLeafCudaOnCard, TargetsSweepAndMissingAndTiesAndCompact) {
                                  12, ds_extra);
     AssertSameLeafPartition(h.PredictCpu(cat.x, cat.rows, cat.cols, C_API_PREDICT_LEAF_INDEX),
                             c.PredictCpu(cat.x, cat.rows, cat.cols, C_API_PREDICT_LEAF_INDEX), cat.rows);
+    const auto hp = h.PredictCpu(cat.x, cat.rows, cat.cols);
+    const auto cp = c.PredictCpu(cat.x, cat.rows, cat.cols);
+    const auto sp = s.PredictCpu(cat.x, cat.rows, cat.cols);
+    AssertAllClose(hp, cp, 1e-9, 1e-9);
     EXPECT_EQ(c.PredictCpu(cat.x, cat.rows, cat.cols, C_API_PREDICT_LEAF_INDEX),
               s.PredictCpu(cat.x, cat.rows, cat.cols, C_API_PREDICT_LEAF_INDEX));
+    AssertVectorMatchesScalar(cp, sp, cat.rows, t);
     EXPECT_GT(SumNumCat(c.Text()), 0);
   }
 }
@@ -777,12 +954,14 @@ TEST_F(VectorLeafCudaOnCard, NanZeroMissingTiesAndPlateau) {
     Matrix sm_data{kR, kC, m.x, y0, 1};
     for (const std::string l2 : {"0.0", "1.0", "10.0"}) {
       for (const std::string mode : {"fp64", "q16"}) {
+        SCOPED_TRACE("ties T=" + std::to_string(t) + " l2=" + l2 + " " + mode);
         std::string extra = "num_leaves=15 max_depth=4 lambda_l2=" + l2 + " cuda_plan=auto,hybrid:off";
         if (mode == "q16") extra += std::string(" ") + kQuant16;
         const Model vm = Model::Train(m, VectorParams(t, extra), 12);
         const Model sc = Model::Train(sm_data, ScalarParams(extra), 12);
         EXPECT_EQ(vm.PredictCpu(m.x, kR, kC, C_API_PREDICT_LEAF_INDEX),
                   sc.PredictCpu(m.x, kR, kC, C_API_PREDICT_LEAF_INDEX));
+        AssertVectorMatchesScalar(vm.PredictCpu(m.x, kR, kC), sc.PredictCpu(m.x, kR, kC), kR, t);
       }
     }
   }
@@ -804,6 +983,7 @@ TEST_F(VectorLeafCudaOnCard, NanZeroMissingTiesAndPlateau) {
     m.y = StackColMajor(std::vector<std::vector<float>>(8, y0));
     Matrix sm_data{kR, kC, m.x, y0, 1};
     for (const std::string mode : {"fp64", "q16", "q32"}) {
+      SCOPED_TRACE("plateau mb=" + std::to_string(mb) + " " + mode);
       std::string extra =
           "max_bin=" + std::to_string(mb) + " min_data_in_bin=1 num_leaves=15 max_depth=4 lambda_l2=0.0";
       if (mode == "q16") extra += std::string(" ") + kQuant16;
@@ -812,14 +992,17 @@ TEST_F(VectorLeafCudaOnCard, NanZeroMissingTiesAndPlateau) {
       const Model vc0 = Model::Train(m, VectorParams(8, extra + " cuda_plan=auto,hybrid:off"), 4);
       AssertSameLeafPartition(vh0.PredictCpu(m.x, kR, kC, C_API_PREDICT_LEAF_INDEX),
                               vc0.PredictCpu(m.x, kR, kC, C_API_PREDICT_LEAF_INDEX), kR);
+      const double tol = mode == "fp64" ? 1e-9 : 1e-12;
+      AssertAllClose(vh0.PredictCpu(m.x, kR, kC), vc0.PredictCpu(m.x, kR, kC), tol, tol);
       const Model vc = Model::Train(m, VectorParams(8, extra + " min_gain_to_split=8e-5 cuda_plan=auto,hybrid:off"), 6);
       const Model sc =
           Model::Train(sm_data, ScalarParams(extra + " min_gain_to_split=1e-5 cuda_plan=auto,hybrid:off"), 6);
       EXPECT_EQ(vc.PredictCpu(m.x, kR, kC, C_API_PREDICT_LEAF_INDEX),
                 sc.PredictCpu(m.x, kR, kC, C_API_PREDICT_LEAF_INDEX));
+      AssertVectorMatchesScalar(vc.PredictCpu(m.x, kR, kC), sc.PredictCpu(m.x, kR, kC), kR, 8);
     }
   }
-  // Missing values across warp tiers (max_bin=15, 63, 255; T=2, 8, 16)
+  // Missing values across warp tiers (max_bin=15, 63, 255; T=2, 8, 16; fp64, q16, q32 -> 27 combinations)
   for (int mb : {15, 63, 255}) {
     for (int t : {2, 8, 16}) {
       std::mt19937 rng(20261214 + mb + t);
@@ -843,17 +1026,25 @@ TEST_F(VectorLeafCudaOnCard, NanZeroMissingTiesAndPlateau) {
       }
       m.y = StackColMajor(std::vector<std::vector<float>>(t, y0));
       Matrix sm_data{kR, kC, m.x, y0, 1};
-      for (bool zam : {false, true}) {
-        const std::string extra = "max_bin=" + std::to_string(mb) +
-                                  " num_leaves=15 max_depth=4 lambda_l2=0.5 zero_as_missing=" +
-                                  (zam ? "true" : "false") + " " + kQuant16;
-        const Model vh = Model::Train(m, VectorParams(t, extra + " cuda_plan=auto"), 5);
-        const Model vc = Model::Train(m, VectorParams(t, extra + " cuda_plan=auto,hybrid:off"), 5);
-        const Model sc = Model::Train(sm_data, ScalarParams(extra + " cuda_plan=auto,hybrid:off"), 5);
-        AssertSameLeafPartition(vh.PredictCpu(m.x, kR, kC, C_API_PREDICT_LEAF_INDEX),
-                                vc.PredictCpu(m.x, kR, kC, C_API_PREDICT_LEAF_INDEX), kR);
-        EXPECT_EQ(vc.PredictCpu(m.x, kR, kC, C_API_PREDICT_LEAF_INDEX),
-                  sc.PredictCpu(m.x, kR, kC, C_API_PREDICT_LEAF_INDEX));
+      for (const std::string mode : {"fp64", "q16", "q32"}) {
+        for (bool zam : {false, true}) {
+          SCOPED_TRACE("missing mb=" + std::to_string(mb) + " T=" + std::to_string(t) + " " + mode +
+                       " zam=" + (zam ? "1" : "0"));
+          std::string extra = "max_bin=" + std::to_string(mb) +
+                              " num_leaves=15 max_depth=4 lambda_l2=0.5 zero_as_missing=" +
+                              (zam ? "true" : "false");
+          if (mode == "q16") extra += std::string(" ") + kQuant16;
+          if (mode == "q32") extra += std::string(" ") + kQuant32;
+          const Model vh = Model::Train(m, VectorParams(t, extra + " cuda_plan=auto"), 5);
+          const Model vc = Model::Train(m, VectorParams(t, extra + " cuda_plan=auto,hybrid:off"), 5);
+          const Model sc = Model::Train(sm_data, ScalarParams(extra + " cuda_plan=auto,hybrid:off"), 5);
+          AssertSameLeafPartition(vh.PredictCpu(m.x, kR, kC, C_API_PREDICT_LEAF_INDEX),
+                                  vc.PredictCpu(m.x, kR, kC, C_API_PREDICT_LEAF_INDEX), kR);
+          EXPECT_EQ(vc.PredictCpu(m.x, kR, kC, C_API_PREDICT_LEAF_INDEX),
+                    sc.PredictCpu(m.x, kR, kC, C_API_PREDICT_LEAF_INDEX));
+          const double tol = mode == "fp64" ? 1e-9 : 1e-12;
+          AssertAllClose(vh.PredictCpu(m.x, kR, kC), vc.PredictCpu(m.x, kR, kC), tol, tol);
+        }
       }
     }
   }
@@ -981,6 +1172,7 @@ TEST_F(VectorLeafCudaOnCard, MaxBinMinGainPlateauExtremeAndMissing) {
     m.y = StackColMajor(std::vector<std::vector<float>>(8, y0));
     Matrix sm_data{3000, 10, m.x, y0, 1};
     for (const std::string mode : {"fp64", "q16", "q32"}) {
+      SCOPED_TRACE("max_bin=" + std::to_string(mb) + " " + mode);
       std::string extra = "max_bin=" + std::to_string(mb) + " num_leaves=15 max_depth=4 lambda_l2=1.0";
       if (mode == "q16") extra += std::string(" ") + kQuant16;
       if (mode == "q32") extra += std::string(" ") + kQuant32;
@@ -991,11 +1183,16 @@ TEST_F(VectorLeafCudaOnCard, MaxBinMinGainPlateauExtremeAndMissing) {
                               vc.PredictCpu(m.x, 3000, 10, C_API_PREDICT_LEAF_INDEX), 3000);
       EXPECT_EQ(vc.PredictCpu(m.x, 3000, 10, C_API_PREDICT_LEAF_INDEX),
                 sc.PredictCpu(m.x, 3000, 10, C_API_PREDICT_LEAF_INDEX));
+      const double tol = mode == "fp64" ? 1e-9 : 1e-12;
+      const auto vhp = vh.PredictCpu(m.x, 3000, 10);
+      const auto vcp = vc.PredictCpu(m.x, 3000, 10);
+      AssertAllClose(vhp, vcp, tol, tol);
+      AssertVectorMatchesScalar(vcp, sc.PredictCpu(m.x, 3000, 10), 3000, 8);
     }
   }
-  // Min-gain zero survivors
-  {
-    std::mt19937 rng(20261211);
+  // Min-gain partial pruning (scalar 5.0) and zero survivors (scalar 1e9) across max_bin and precision modes.
+  for (int mb : {15, 63, 255}) {
+    std::mt19937 rng(20261211 + mb);
     std::normal_distribution<double> n(0.0, 1.0);
     Matrix m{2500, 8, std::vector<double>(20000), {}, 4};
     std::vector<float> y0(2500);
@@ -1005,31 +1202,68 @@ TEST_F(VectorLeafCudaOnCard, MaxBinMinGainPlateauExtremeAndMissing) {
       y0[r] = static_cast<float>(1.5 * row[0] - 0.9 * row[2] + 0.05 * n(rng));
     }
     m.y = StackColMajor(std::vector<std::vector<float>>(4, y0));
-    const Model vh = Model::Train(m, VectorParams(4, "max_bin=63 max_depth=4 min_gain_to_split=4e9 cuda_plan=auto"), 6);
-    for (int nl : vh.TreeNumLeaves()) EXPECT_EQ(nl, 1);
-  }
-  // Extreme gradient scales
-  for (double scale : {1e-12, 1e13}) {
-    std::mt19937 rng(20261213);
-    std::normal_distribution<double> n(0.0, 1.0);
-    Matrix m{2000, 6, std::vector<double>(12000), {}, 4};
-    std::vector<float> y0(2000);
-    for (int32_t r = 0; r < 2000; ++r) {
-      double* row = m.x.data() + static_cast<size_t>(r) * 6;
-      for (int32_t c = 0; c < 6; ++c) row[c] = n(rng);
-      y0[r] = static_cast<float>((2.0 * row[0] - 1.5 * row[2] + (row[4] > 0.0 ? 1.0 : -1.0)) * scale);
+    Matrix sm_data{2500, 8, m.x, y0, 1};
+    for (const std::string mode : {"fp64", "q16", "q32"}) {
+      for (double scalar_mg : {5.0, 1e9}) {
+        SCOPED_TRACE("min_gain mb=" + std::to_string(mb) + " " + mode + " mg=" + std::to_string(scalar_mg));
+        std::ostringstream mg_s, mg_v;
+        mg_s << scalar_mg;
+        mg_v << (scalar_mg * 4.0);
+        std::string base_extra = "max_bin=" + std::to_string(mb) + " num_leaves=15 max_depth=4 lambda_l2=2.0";
+        if (mode == "q16") base_extra += std::string(" ") + kQuant16;
+        if (mode == "q32") base_extra += std::string(" ") + kQuant32;
+        const std::string ve = base_extra + " min_gain_to_split=" + mg_v.str();
+        const std::string se = base_extra + " min_gain_to_split=" + mg_s.str();
+        const Model vh = Model::Train(m, VectorParams(4, ve + " cuda_plan=auto"), 6);
+        const Model vc = Model::Train(m, VectorParams(4, ve + " cuda_plan=auto,hybrid:off"), 6);
+        const Model sc = Model::Train(sm_data, ScalarParams(se + " cuda_plan=auto,hybrid:off"), 6);
+        AssertSameLeafPartition(vh.PredictCpu(m.x, 2500, 8, C_API_PREDICT_LEAF_INDEX),
+                                vc.PredictCpu(m.x, 2500, 8, C_API_PREDICT_LEAF_INDEX), 2500);
+        const auto vhp = vh.PredictCpu(m.x, 2500, 8);
+        const auto vcp = vc.PredictCpu(m.x, 2500, 8);
+        if (scalar_mg >= 1e8) {
+          for (int nl : vh.TreeNumLeaves()) EXPECT_EQ(nl, 1);
+          EXPECT_EQ(vh.TreeInfoJson(), vc.TreeInfoJson());
+          AssertBitEqual(vhp, vcp);
+        } else {
+          int max_nl = 0;
+          for (int nl : vc.TreeNumLeaves()) max_nl = std::max(max_nl, nl);
+          EXPECT_GT(max_nl, 1);
+          EXPECT_EQ(vc.PredictCpu(m.x, 2500, 8, C_API_PREDICT_LEAF_INDEX),
+                    sc.PredictCpu(m.x, 2500, 8, C_API_PREDICT_LEAF_INDEX));
+          const auto scp = sc.PredictCpu(m.x, 2500, 8);
+          AssertVectorMatchesScalar(vhp, scp, 2500, 4);
+          AssertVectorMatchesScalar(vcp, scp, 2500, 4);
+        }
+      }
     }
-    m.y = StackColMajor(std::vector<std::vector<float>>(4, y0));
-    Matrix sm_data{2000, 6, m.x, y0, 1};
-    const Model vh = Model::Train(m, VectorParams(4, "max_bin=255 max_depth=4 lambda_l2=1.0 cuda_plan=auto"), 5);
-    const Model vc =
-        Model::Train(m, VectorParams(4, "max_bin=255 max_depth=4 lambda_l2=1.0 cuda_plan=auto,hybrid:off"), 5);
-    const Model sc =
-        Model::Train(sm_data, ScalarParams("max_bin=255 max_depth=4 lambda_l2=1.0 cuda_plan=auto,hybrid:off"), 5);
-    AssertSameLeafPartition(vh.PredictCpu(m.x, 2000, 6, C_API_PREDICT_LEAF_INDEX),
-                            vc.PredictCpu(m.x, 2000, 6, C_API_PREDICT_LEAF_INDEX), 2000);
-    EXPECT_EQ(vc.PredictCpu(m.x, 2000, 6, C_API_PREDICT_LEAF_INDEX),
-              sc.PredictCpu(m.x, 2000, 6, C_API_PREDICT_LEAF_INDEX));
+  }
+  // Extreme gradient scales across max_bin=15 and 255
+  for (double scale : {1e-12, 1e13}) {
+    for (int mb : {15, 255}) {
+      SCOPED_TRACE("scale=" + std::to_string(scale) + " mb=" + std::to_string(mb));
+      std::mt19937 rng(20261213 + mb);
+      std::normal_distribution<double> n(0.0, 1.0);
+      Matrix m{2000, 6, std::vector<double>(12000), {}, 4};
+      std::vector<float> y0(2000);
+      for (int32_t r = 0; r < 2000; ++r) {
+        double* row = m.x.data() + static_cast<size_t>(r) * 6;
+        for (int32_t c = 0; c < 6; ++c) row[c] = n(rng);
+        y0[r] = static_cast<float>((2.0 * row[0] - 1.5 * row[2] + (row[4] > 0.0 ? 1.0 : -1.0)) * scale);
+      }
+      m.y = StackColMajor(std::vector<std::vector<float>>(4, y0));
+      Matrix sm_data{2000, 6, m.x, y0, 1};
+      const std::string extra = "max_bin=" + std::to_string(mb) + " max_depth=4 lambda_l2=1.0";
+      const Model vh = Model::Train(m, VectorParams(4, extra + " cuda_plan=auto"), 5);
+      const Model vc = Model::Train(m, VectorParams(4, extra + " cuda_plan=auto,hybrid:off"), 5);
+      const Model sc = Model::Train(sm_data, ScalarParams(extra + " cuda_plan=auto,hybrid:off"), 5);
+      AssertSameLeafPartition(vh.PredictCpu(m.x, 2000, 6, C_API_PREDICT_LEAF_INDEX),
+                              vc.PredictCpu(m.x, 2000, 6, C_API_PREDICT_LEAF_INDEX), 2000);
+      EXPECT_EQ(vc.PredictCpu(m.x, 2000, 6, C_API_PREDICT_LEAF_INDEX),
+                sc.PredictCpu(m.x, 2000, 6, C_API_PREDICT_LEAF_INDEX));
+      AssertVectorMatchesScalar(vc.PredictCpu(m.x, 2000, 6), sc.PredictCpu(m.x, 2000, 6), 2000, 4, 1e-9,
+                                1e-9 * scale);
+    }
   }
 }
 
@@ -1148,7 +1382,11 @@ TEST_F(VectorLeafCudaOnCard, PredictExactParityTargetsBatchesMissingCatWideAndSl
       AssertCudaMatchesCpuExact(sm, xt, 500, kNFeatures, st, num, "", true, false);
       AssertCudaMatchesCpuExact(sm, xt, 17, kNFeatures, st, num, "", true, false);
     }
-    AssertCudaMatchesCpuExact(sm, xt, 500, 4, 0, -1, "predict_disable_shape_check=true", true, false);
+    std::vector<double> x_fewer(static_cast<size_t>(500) * 4);
+    for (int32_t r = 0; r < 500; ++r) {
+      std::copy_n(xt.begin() + static_cast<size_t>(r) * kNFeatures, 4, x_fewer.begin() + static_cast<size_t>(r) * 4);
+    }
+    AssertCudaMatchesCpuExact(sm, x_fewer, 500, 4, 0, -1, "predict_disable_shape_check=true", true, false);
     std::vector<double> x_extra(static_cast<size_t>(500) * (kNFeatures + 5), 1.0);
     for (int32_t r = 0; r < 500; ++r) {
       std::copy_n(xt.begin() + static_cast<size_t>(r) * kNFeatures, kNFeatures,

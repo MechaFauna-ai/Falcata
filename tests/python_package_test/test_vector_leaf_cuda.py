@@ -68,6 +68,7 @@ def test_vector_leaf_cuda_python_api_smoke():
         callbacks=[lgb.record_evaluation(evals)],
     )
     assert len(evals["valid"]["multi_rmse"]) == 4
+    assert evals["valid"]["multi_rmse"][-1] < evals["valid"]["multi_rmse"][0]
     prediction = booster.predict(X)
     assert prediction.shape == (240, 2)
     assert np.all(np.isfinite(prediction))
@@ -104,3 +105,45 @@ def test_vector_leaf_cuda_python_api_smoke():
             lgb.Dataset(X_cat, label=labels, categorical_feature=[7]),
             num_boost_round=1,
         )
+
+
+@_REQUIRES_CUDA
+def test_vector_leaf_cuda_explicit_cpu_cuda_parity_and_quantized_roundtrip():
+    rng = np.random.default_rng(20261227)
+    X = rng.normal(size=(240, 8))
+    base = 2.0 * X[:, 0] - 1.5 * X[:, 3] + np.where(X[:, 5] > 0.25, 1.0, -1.0)
+    labels4 = np.column_stack([base + 0.4 * X[:, (t + 1) % 8] + 0.05 * rng.normal(size=240) for t in range(4)])
+    booster4 = lgb.train(
+        {**_base_params(), "num_class": 4},
+        lgb.Dataset(X, label=labels4),
+        num_boost_round=6,
+    )
+    cpu_pred = np.ascontiguousarray(booster4.predict(X, device="cpu"))
+    assert cpu_pred.shape == (240, 4)
+    for det in (False, True):
+        gpu_pred = np.ascontiguousarray(booster4.predict(X, device="cuda", deterministic=det))
+        assert gpu_pred.shape == cpu_pred.shape
+        assert gpu_pred.dtype == cpu_pred.dtype
+        np.testing.assert_array_equal(gpu_pred, cpu_pred)
+
+    labels2 = labels4[:, :2]
+    qparams = {
+        **_base_params(),
+        "quant_mode": "fixedpoint",
+        "num_grad_quant_bins": 16,
+        "quant_hess_bits": 16,
+        "cuda_plan": "auto",
+    }
+    qbooster = lgb.train(qparams, lgb.Dataset(X, label=labels2), num_boost_round=6)
+    qpred = qbooster.predict(X)
+    assert qpred.shape == (240, 2)
+    assert np.all(np.isfinite(qpred))
+    qtext = qbooster.model_to_string()
+    assert qtext.count("leaf_value_dim=2") == qbooster.num_trees()
+    np.testing.assert_array_equal(lgb.Booster(model_str=qtext).predict(X), qpred)
+    qblob = qbooster.model_to_binary()
+    np.testing.assert_array_equal(lgb.Booster(model_str=qtext).model_from_binary(qblob).predict(X), qpred)
+    with tempfile.TemporaryDirectory() as tmpdir:
+        qpath = os.path.join(tmpdir, "vector_leaf_quant.txt")
+        qbooster.save_model(qpath)
+        np.testing.assert_array_equal(lgb.Booster(model_file=qpath).predict(X), qpred)
