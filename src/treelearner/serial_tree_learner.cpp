@@ -573,6 +573,7 @@ Tree* SerialTreeLearner::Train(const score_t* gradients, const score_t *hessians
 }
 
 Tree* SerialTreeLearner::FitByExistingTree(const Tree* old_tree, const score_t* gradients, const score_t *hessians) const {
+  honest_est_active_ = false;
   auto tree = std::unique_ptr<Tree>(new Tree(*old_tree));
   CHECK_GE(data_partition_->num_leaves(), tree->num_leaves());
   const int num_leaves = tree->num_leaves();
@@ -1508,7 +1509,8 @@ void SerialTreeLearner::RenewTreeOutputBreimanBinary(Tree* tree,
                                                      const double label_w_pos,
                                                      const data_size_t total_num_data,
                                                      const data_size_t* bag_indices,
-                                                     const data_size_t bag_cnt) const {
+                                                     const data_size_t bag_cnt,
+                                                     const uint8_t* /*cuda_row_mult*/) const {
   if (tree == nullptr || labels == nullptr || tree->num_leaves() <= 0) {
     return;
   }

@@ -19,6 +19,7 @@
 #include "Falcata/cuda/cuda_tree.hpp"
 #include "Falcata/cuda/cuda_utils.hu"
 #include "../col_sampler.hpp"
+#include "cuda_feature_parallel.hpp"
 
 namespace Falcata {
 
@@ -70,7 +71,16 @@ class CUDAEraTreeTrainer {
              data_size_t* out_cuda_leaf_counts,
              std::vector<data_size_t>* out_leaf_starts,
              std::vector<data_size_t>* out_leaf_counts,
-             cudaStream_t stream);
+             cudaStream_t stream,
+             int global_num_eras = 0,
+             FeatureParallelMergeState* fp_merge_state = nullptr,
+             int fp_rank = 0,
+#ifdef USE_NCCL
+             int fp_num_ranks = 1,
+             ncclComm_t nccl_comm = nullptr);
+#else
+             int fp_num_ranks = 1);
+#endif  // USE_NCCL
 
  private:
   CUDAVector<uint16_t> d_era_bucket_;
@@ -95,6 +105,7 @@ class CUDAEraTreeTrainer {
   CUDAVector<uint32_t> d_hist_c_;
 
   CUDAVector<double> d_root_gh_;
+  CUDAVector<int32_t> d_reduce_counts_;
 };
 
 }  // namespace Falcata

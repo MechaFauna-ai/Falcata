@@ -34,6 +34,13 @@ struct CUDADeviceCausalForestDeleter {
 };
 #endif  // USE_CUDA
 
+#ifdef USE_METAL
+struct MetalDeviceCausalForest;
+struct MetalDeviceCausalForestDeleter {
+  void operator()(MetalDeviceCausalForest* ptr) const noexcept;
+};
+#endif  // USE_METAL
+
 struct CausalForestConfig {
   int32_t num_trees = 200;
   int32_t max_depth = 8;
@@ -114,6 +121,9 @@ struct CausalForestModel {
 #ifdef USE_CUDA
   mutable std::unique_ptr<CUDADeviceCausalForest, CUDADeviceCausalForestDeleter> device_forest;
 #endif  // USE_CUDA
+#ifdef USE_METAL
+  mutable std::unique_ptr<MetalDeviceCausalForest, MetalDeviceCausalForestDeleter> metal_forest;
+#endif  // USE_METAL
 };
 
 // Fit a GRF-style Causal Forest or YDF-style Uplift Forest natively on CPU or CUDA.
@@ -235,6 +245,38 @@ void AccumulateATEInfluenceCUDA(const CausalForestModel& model,
                                 std::vector<double>* out_tree_psi_sum,
                                 std::vector<int64_t>* out_tree_valid_rows);
 #endif  // USE_CUDA
+
+#ifdef USE_METAL
+void FitCausalForestMetal(const CausalBinnedData& binned,
+                          const double* y_centered,
+                          const double* w_centered,
+                          const double* sample_weight,
+                          const uint8_t* treatment_arm,
+                          const CausalForestConfig& cfg,
+                          bool is_binary_raw,
+                          bool has_binary_arm,
+                          double var_w_tol,
+                          CausalForestModel* model);
+
+void PredictCausalForestMetal(const CausalForestModel& model,
+                              const float* data_row_major,
+                              int64_t nrow,
+                              int32_t ncol,
+                              int32_t aggregation_mode,
+                              int32_t num_threads,
+                              double* out_cate,
+                              double* out_std);
+
+void AccumulateATEInfluenceMetal(const CausalForestModel& model,
+                                 const float* data_row_major,
+                                 int64_t nrow,
+                                 int32_t ncol,
+                                 int32_t aggregation_mode,
+                                 double* out_cate_sum,
+                                 int64_t* out_valid_rows,
+                                 std::vector<double>* out_tree_psi_sum,
+                                 std::vector<int64_t>* out_tree_valid_rows);
+#endif  // USE_METAL
 
 }  // namespace Falcata
 

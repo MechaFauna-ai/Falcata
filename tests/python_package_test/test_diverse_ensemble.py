@@ -679,8 +679,8 @@ def test_cuda_sparse_batched_nonquant_exact_parity(num_leaves, max_depth, bynode
         "verbose": -1,
         **extra_params,
     }
-    p_on = {**base, "cuda_plan": f"auto{extra_plan}"}
-    p_off = {**base, "cuda_plan": f"auto{extra_plan},sparse_batched_level:off"}
+    p_on = {**base, "cuda_plan": f"auto,dense_rowdata:off{extra_plan}"}
+    p_off = {**base, "cuda_plan": f"auto,dense_rowdata:off{extra_plan},sparse_batched_level:off"}
     ds_on = flc.Dataset(X, label=y, categorical_feature=cat_cols, params=p_on).construct()
     bst_on = flc.train(p_on, ds_on, num_boost_round=15)
 
@@ -742,8 +742,8 @@ base = dict(
     min_data_in_leaf=15,
     verbose=-1,
 )
-p_on = {**base, "cuda_plan": "auto"}
-p_off = {**base, "cuda_plan": "auto,sparse_batched_level:off"}
+p_on = {**base, "cuda_plan": "auto,dense_rowdata:off"}
+p_off = {**base, "cuda_plan": "auto,dense_rowdata:off,sparse_batched_level:off"}
 flc.train(p_on, flc.Dataset(X, label=y, categorical_feature=[10, 11, 12, 13], params=p_on).construct(), num_boost_round=3)
 sys.stderr.write("\n===SPLIT===\n")
 sys.stderr.flush()

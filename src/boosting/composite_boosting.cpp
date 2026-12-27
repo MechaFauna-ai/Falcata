@@ -8,9 +8,11 @@
 #include <Falcata/utils/common.h>
 #include <Falcata/utils/file_io.h>
 #include <Falcata/utils/log.h>
+#include <Falcata/utils/openmp_wrapper.h>
 
 #include <algorithm>
 #include <cerrno>
+#include <cinttypes>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
@@ -176,10 +178,113 @@ std::string EscapeJsonComposite(const std::string& s) {
   return out;
 }
 
+std::string Base64Encode(const uint8_t* data, size_t len) {
+  static constexpr char kTable[65] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+  std::string out;
+  out.reserve(((len + 2) / 3) * 4);
+  size_t i = 0;
+  while (i + 3 <= len) {
+    const uint32_t v = (static_cast<uint32_t>(data[i]) << 16) |
+                       (static_cast<uint32_t>(data[i + 1]) << 8) |
+                       static_cast<uint32_t>(data[i + 2]);
+    out.push_back(kTable[(v >> 18) & 0x3Fu]);
+    out.push_back(kTable[(v >> 12) & 0x3Fu]);
+    out.push_back(kTable[(v >> 6) & 0x3Fu]);
+    out.push_back(kTable[v & 0x3Fu]);
+    i += 3;
+  }
+  const size_t rem = len - i;
+  if (rem == 1) {
+    const uint32_t v = static_cast<uint32_t>(data[i]) << 16;
+    out.push_back(kTable[(v >> 18) & 0x3Fu]);
+    out.push_back(kTable[(v >> 12) & 0x3Fu]);
+    out.push_back('=');
+    out.push_back('=');
+  } else if (rem == 2) {
+    const uint32_t v = (static_cast<uint32_t>(data[i]) << 16) |
+                       (static_cast<uint32_t>(data[i + 1]) << 8);
+    out.push_back(kTable[(v >> 18) & 0x3Fu]);
+    out.push_back(kTable[(v >> 12) & 0x3Fu]);
+    out.push_back(kTable[(v >> 6) & 0x3Fu]);
+    out.push_back('=');
+  }
+  return out;
+}
+
+bool Base64Decode(const char* data, size_t len, std::vector<uint8_t>* out) {
+  out->clear();
+  if (len == 0) return true;
+  if ((len & 3u) != 0) return false;
+  auto dec_char = [](unsigned char c) -> int {
+    if (c >= 'A' && c <= 'Z') return c - 'A';
+    if (c >= 'a' && c <= 'z') return 26 + (c - 'a');
+    if (c >= '0' && c <= '9') return 52 + (c - '0');
+    if (c == '+') return 62;
+    if (c == '/') return 63;
+    return -1;
+  };
+  out->reserve((len / 4) * 3);
+  for (size_t i = 0; i < len; i += 4) {
+    const bool is_last = (i + 4 == len);
+    const unsigned char c0 = static_cast<unsigned char>(data[i]);
+    const unsigned char c1 = static_cast<unsigned char>(data[i + 1]);
+    const unsigned char c2 = static_cast<unsigned char>(data[i + 2]);
+    const unsigned char c3 = static_cast<unsigned char>(data[i + 3]);
+    const int v0 = dec_char(c0);
+    const int v1 = dec_char(c1);
+    if (v0 < 0 || v1 < 0) return false;
+    if (c2 == '=' && c3 == '=') {
+      if (!is_last || (v1 & 0x0F) != 0) return false;
+      out->push_back(static_cast<uint8_t>((v0 << 2) | (v1 >> 4)));
+    } else if (c3 == '=') {
+      const int v2 = dec_char(c2);
+      if (!is_last || v2 < 0 || (v2 & 0x03) != 0) return false;
+      out->push_back(static_cast<uint8_t>((v0 << 2) | (v1 >> 4)));
+      out->push_back(static_cast<uint8_t>(((v1 & 0x0F) << 4) | (v2 >> 2)));
+    } else {
+      const int v2 = dec_char(c2);
+      const int v3 = dec_char(c3);
+      if (v2 < 0 || v3 < 0) return false;
+      out->push_back(static_cast<uint8_t>((v0 << 2) | (v1 >> 4)));
+      out->push_back(static_cast<uint8_t>(((v1 & 0x0F) << 4) | (v2 >> 2)));
+      out->push_back(static_cast<uint8_t>(((v2 & 0x03) << 6) | v3));
+    }
+  }
+  return true;
+}
+
 }  // namespace
 
 constexpr char CompositeBoosting::kBinaryMagic[4];
+constexpr uint32_t CompositeBoosting::kBinaryVersionV1;
 constexpr uint32_t CompositeBoosting::kBinaryVersion;
+
+void CompositeBoosting::ResetAllFields() {
+  kind_ = CompositeKind::kAdditiveResidual;
+  num_raw_features_ = 0;
+  num_class_ = 1;
+  feature_names_.clear();
+  objective_str_.clear();
+  loaded_parameter_.clear();
+  objective_function_.reset();
+  primary_.reset();
+  secondary_.reset();
+  has_clip_bounds_ = false;
+  clip_lo_ = 0.0;
+  clip_hi_ = 0.0;
+  linear_weight_ = 1.0;
+  fallback_intercept_ = 0.0;
+  sig_scale_ = 1.0;
+  l2_intercept_ = 0.0;
+  l2_weights_.clear();
+  l2_top_col_indices_.clear();
+  log1p_terms_.clear();
+  rff_term_.reset();
+  neural_terms_.clear();
+  hybrid_scalar_intercept_ = 0.0;
+  hybrid_class_intercepts_.clear();
+  temperature_ = 1.0;
+}
 
 void CompositeBoosting::InitObjectiveFromString() {
   objective_function_.reset();
@@ -195,16 +300,17 @@ void CompositeBoosting::InitObjectiveFromString() {
 }
 
 void CompositeBoosting::ValidateState() const {
-  if (num_raw_features_ <= 0) {
-    Log::Fatal("CompositeBoosting: num_raw_features (%d) must be > 0", num_raw_features_);
+  if (num_raw_features_ <= 0 || num_raw_features_ > kMaxRawFeatures) {
+    Log::Fatal("CompositeBoosting: num_raw_features (%d) must lie in [1, %d]",
+               num_raw_features_, kMaxRawFeatures);
   }
   if (num_class_ <= 0) {
     Log::Fatal("CompositeBoosting: num_class (%d) must be > 0", num_class_);
   }
-  if (secondary_ == nullptr) {
-    Log::Fatal("CompositeBoosting: secondary booster must be non-null");
-  }
   if (kind_ == CompositeKind::kAdditiveResidual) {
+    if (secondary_ == nullptr) {
+      Log::Fatal("CompositeBoosting: secondary booster must be non-null");
+    }
     if (!std::isfinite(fallback_intercept_)) {
       Log::Fatal("CompositeBoosting: fallback_intercept must be finite");
     }
@@ -236,6 +342,9 @@ void CompositeBoosting::ValidateState() const {
       }
     }
   } else if (kind_ == CompositeKind::kL2ResidualStack) {
+    if (secondary_ == nullptr) {
+      Log::Fatal("CompositeBoosting: secondary booster must be non-null");
+    }
     if (primary_ == nullptr) {
       Log::Fatal("CompositeBoosting (l2_stack): primary L1 strided booster must be non-null");
     }
@@ -280,6 +389,147 @@ void CompositeBoosting::ValidateState() const {
     if (secondary_->ExpectedInputNumFeatures() != expected_l2_cols) {
       Log::Fatal("CompositeBoosting (l2_stack): L2 residual booster expects %d features, expected 5 + %d + %zu = %d",
                  secondary_->ExpectedInputNumFeatures(), k_fam, l2_top_col_indices_.size(), expected_l2_cols);
+    }
+  } else if (kind_ == CompositeKind::kHybridAdditive) {
+    if (num_class_ <= 0 || num_class_ > 64) {
+      Log::Fatal("CompositeBoosting (hybrid): num_class (%d) must lie in [1, 64]", num_class_);
+    }
+    if (objective_str_.size() > 4096) {
+      Log::Fatal("CompositeBoosting (hybrid): objective string length (%zu) exceeds limit (4096)",
+                 objective_str_.size());
+    }
+    for (size_t i = 0; i < feature_names_.size(); ++i) {
+      if (feature_names_[i].size() > 4096) {
+        Log::Fatal("CompositeBoosting (hybrid): feature_names[%zu] length (%zu) exceeds limit (4096)",
+                   i, feature_names_[i].size());
+      }
+    }
+    if (!std::isfinite(hybrid_scalar_intercept_)) {
+      Log::Fatal("CompositeBoosting (hybrid): scalar_intercept must be finite");
+    }
+    if (!std::isfinite(linear_weight_)) {
+      Log::Fatal("CompositeBoosting (hybrid): linear_weight must be finite");
+    }
+    if (!std::isfinite(temperature_) || !(temperature_ > 0.0)) {
+      Log::Fatal("CompositeBoosting (hybrid): temperature (%g) must be finite and > 0", temperature_);
+    }
+    if (has_clip_bounds_) {
+      if (!std::isfinite(clip_lo_) || !std::isfinite(clip_hi_) || clip_lo_ > clip_hi_) {
+        Log::Fatal("CompositeBoosting (hybrid): invalid linear clip bounds [%g, %g]", clip_lo_, clip_hi_);
+      }
+    }
+    if (!hybrid_class_intercepts_.empty()) {
+      if (static_cast<int>(hybrid_class_intercepts_.size()) != num_class_) {
+        Log::Fatal("CompositeBoosting (hybrid): class_intercepts length (%zu) must be 0 or num_class (%d)",
+                   hybrid_class_intercepts_.size(), num_class_);
+      }
+      for (size_t c = 0; c < hybrid_class_intercepts_.size(); ++c) {
+        if (!std::isfinite(hybrid_class_intercepts_[c])) {
+          Log::Fatal("CompositeBoosting (hybrid): non-finite class_intercepts[%zu]", c);
+        }
+      }
+    }
+    auto check_gbdt = [&](const GBDT* g, int expected_classes, const char* role) {
+      if (g->ExpectedInputNumFeatures() != num_raw_features_) {
+        Log::Fatal("CompositeBoosting (hybrid): %s expects %d raw features, got %d",
+                   role, g->ExpectedInputNumFeatures(), num_raw_features_);
+      }
+      if (g->NumberOfClasses() != expected_classes ||
+          g->NumModelPerIteration() != expected_classes ||
+          g->LeafValueDim() != 1) {
+        Log::Fatal("CompositeBoosting (hybrid): %s output layout mismatch (num_class=%d, tpi=%d, leaf_dim=%d, expected=%d)",
+                   role, g->NumberOfClasses(), g->NumModelPerIteration(), g->LeafValueDim(), expected_classes);
+      }
+    };
+    if (primary_ != nullptr) {
+      check_gbdt(primary_.get(), num_class_, "primary");
+    }
+    if (secondary_ != nullptr) {
+      check_gbdt(secondary_.get(), num_class_, "linear");
+    }
+    if (log1p_terms_.size() > kMaxHybridTerms) {
+      Log::Fatal("CompositeBoosting (hybrid): too many log1p terms (%zu > %u)",
+                 log1p_terms_.size(), kMaxHybridTerms);
+    }
+    if (!log1p_terms_.empty() && num_class_ != 1) {
+      Log::Fatal("CompositeBoosting (hybrid): log1p terms are only supported for scalar num_class=1, got %d",
+                 num_class_);
+    }
+    for (size_t i = 0; i < log1p_terms_.size(); ++i) {
+      const auto& t = log1p_terms_[i];
+      if (t.booster == nullptr) {
+        Log::Fatal("CompositeBoosting (hybrid): log1p_terms[%zu].booster must be non-null", i);
+      }
+      check_gbdt(t.booster.get(), 1, "log1p");
+      if (!std::isfinite(t.weight) || !std::isfinite(t.smearing) || !(t.smearing > 0.0) ||
+          !std::isfinite(t.z_lo) || !std::isfinite(t.z_hi) || t.z_lo > t.z_hi) {
+        Log::Fatal("CompositeBoosting (hybrid): invalid log1p_terms[%zu] parameters (w=%g, smear=%g, z=[%g, %g])",
+                   i, t.weight, t.smearing, t.z_lo, t.z_hi);
+      }
+    }
+    if (rff_term_ != nullptr) {
+      if (rff_term_->model == nullptr) {
+        Log::Fatal("CompositeBoosting (hybrid): rff_term.model must be non-null");
+      }
+      rff_term_->model->Validate();
+      if (!std::isfinite(rff_term_->weight)) {
+        Log::Fatal("CompositeBoosting (hybrid): rff_term.weight must be finite");
+      }
+      if (rff_term_->model->num_classes != num_class_) {
+        Log::Fatal("CompositeBoosting (hybrid): rff_term num_classes (%d) != composite num_class (%d)",
+                   rff_term_->model->num_classes, num_class_);
+      }
+      if (static_cast<int32_t>(rff_term_->col_indices.size()) != rff_term_->model->n_cols) {
+        Log::Fatal("CompositeBoosting (hybrid): rff_term col_indices size (%zu) != model n_cols (%d)",
+                   rff_term_->col_indices.size(), rff_term_->model->n_cols);
+      }
+      for (size_t j = 0; j < rff_term_->col_indices.size(); ++j) {
+        const int32_t c = rff_term_->col_indices[j];
+        if (c < 0 || c >= num_raw_features_) {
+          Log::Fatal("CompositeBoosting (hybrid): rff_term col_indices[%zu]=%d out of range [0, %d)",
+                     j, c, num_raw_features_);
+        }
+      }
+    }
+    if (neural_terms_.size() > kMaxHybridTerms) {
+      Log::Fatal("CompositeBoosting (hybrid): too many neural terms (%zu > %u)",
+                 neural_terms_.size(), kMaxHybridTerms);
+    }
+    for (size_t i = 0; i < neural_terms_.size(); ++i) {
+      const auto& nt = neural_terms_[i];
+      if (nt.model == nullptr) {
+        Log::Fatal("CompositeBoosting (hybrid): neural_terms[%zu].model must be non-null", i);
+      }
+      nt.model->Validate();
+      if (!std::isfinite(nt.weight)) {
+        Log::Fatal("CompositeBoosting (hybrid): neural_terms[%zu].weight must be finite", i);
+      }
+      if (nt.model->num_classes != num_class_) {
+        Log::Fatal("CompositeBoosting (hybrid): neural_terms[%zu] num_classes (%d) != composite num_class (%d)",
+                   i, nt.model->num_classes, num_class_);
+      }
+      if (static_cast<int32_t>(nt.num_col_indices.size()) != nt.model->n_num) {
+        Log::Fatal("CompositeBoosting (hybrid): neural_terms[%zu] num_col_indices (%zu) != model n_num (%d)",
+                   i, nt.num_col_indices.size(), nt.model->n_num);
+      }
+      if (static_cast<int32_t>(nt.cat_col_indices.size()) != nt.model->n_cat) {
+        Log::Fatal("CompositeBoosting (hybrid): neural_terms[%zu] cat_col_indices (%zu) != model n_cat (%d)",
+                   i, nt.cat_col_indices.size(), nt.model->n_cat);
+      }
+      for (size_t j = 0; j < nt.num_col_indices.size(); ++j) {
+        const int32_t c = nt.num_col_indices[j];
+        if (c < 0 || c >= num_raw_features_) {
+          Log::Fatal("CompositeBoosting (hybrid): neural_terms[%zu].num_col_indices[%zu]=%d out of range [0, %d)",
+                     i, j, c, num_raw_features_);
+        }
+      }
+      for (size_t j = 0; j < nt.cat_col_indices.size(); ++j) {
+        const int32_t c = nt.cat_col_indices[j];
+        if (c < 0 || c >= num_raw_features_) {
+          Log::Fatal("CompositeBoosting (hybrid): neural_terms[%zu].cat_col_indices[%zu]=%d out of range [0, %d)",
+                     i, j, c, num_raw_features_);
+        }
+      }
     }
   } else {
     Log::Fatal("CompositeBoosting: unknown CompositeKind %d", static_cast<int>(kind_));
@@ -350,6 +600,122 @@ std::unique_ptr<CompositeBoosting> CompositeBoosting::CreateL2Stack(
   return comp;
 }
 
+std::unique_ptr<CompositeBoosting> CompositeBoosting::CreateHybrid(
+    int32_t num_raw_features,
+    const GBDT* primary,
+    const GBDT* linear,
+    double linear_weight,
+    bool has_linear_clip,
+    double linear_clip_lo,
+    double linear_clip_hi,
+    const std::vector<HybridLog1pSpec>& log1p_specs,
+    const HybridRFFSpec* rff_spec,
+    const std::vector<HybridNeuralSpec>& neural_specs,
+    double scalar_intercept,
+    const std::vector<double>& class_intercepts,
+    double temperature,
+    bool is_binary,
+    int32_t num_classes,
+    const std::string& objective_str,
+    const std::vector<std::string>& feature_names) {
+  if (is_binary && num_classes != 1) {
+    Log::Fatal("CompositeBoosting::CreateHybrid: is_binary=true requires num_classes=1, got %d", num_classes);
+  }
+  if (num_classes <= 0 || num_classes > 64) {
+    Log::Fatal("CompositeBoosting::CreateHybrid: num_classes (%d) must lie in [1, 64]", num_classes);
+  }
+  std::unique_ptr<CompositeBoosting> comp(new CompositeBoosting());
+  comp->kind_ = CompositeKind::kHybridAdditive;
+  comp->num_class_ = num_classes;
+  comp->primary_ = CloneGBDT(primary);
+  comp->secondary_ = CloneGBDT(linear);
+  comp->linear_weight_ = linear_weight;
+  comp->has_clip_bounds_ = (comp->secondary_ != nullptr) && has_linear_clip;
+  comp->clip_lo_ = comp->has_clip_bounds_ ? linear_clip_lo : 0.0;
+  comp->clip_hi_ = comp->has_clip_bounds_ ? linear_clip_hi : 0.0;
+  comp->hybrid_scalar_intercept_ = scalar_intercept;
+  comp->hybrid_class_intercepts_ = class_intercepts;
+  comp->temperature_ = temperature;
+
+  comp->log1p_terms_.reserve(log1p_specs.size());
+  for (const auto& sp : log1p_specs) {
+    CHECK_NOTNULL(sp.booster);
+    HybridLog1pTerm term;
+    term.booster = CloneGBDT(sp.booster);
+    term.weight = sp.weight;
+    term.smearing = sp.smearing;
+    term.z_lo = sp.z_lo;
+    term.z_hi = sp.z_hi;
+    comp->log1p_terms_.push_back(std::move(term));
+  }
+
+  const GBDT* schema_ref = comp->primary_.get();
+  if (schema_ref == nullptr) schema_ref = comp->secondary_.get();
+  if (schema_ref == nullptr && !comp->log1p_terms_.empty()) schema_ref = comp->log1p_terms_[0].booster.get();
+
+  if (num_raw_features > 0) {
+    comp->num_raw_features_ = num_raw_features;
+  } else if (schema_ref != nullptr) {
+    comp->num_raw_features_ = schema_ref->ExpectedInputNumFeatures();
+  } else {
+    Log::Fatal("CompositeBoosting::CreateHybrid: num_raw_features must be > 0 when no GBDT submodel is provided");
+  }
+
+  if (rff_spec != nullptr && rff_spec->model != nullptr) {
+    auto rt = std::make_unique<HybridRFFTerm>();
+    rt->model = std::make_unique<RFFKernelModelData>(*rff_spec->model);
+    rt->weight = rff_spec->weight;
+    if (!rff_spec->col_indices.empty()) {
+      rt->col_indices = rff_spec->col_indices;
+    } else if (!rt->model->col_indices.empty()) {
+      rt->col_indices = rt->model->col_indices;
+    } else if (rt->model->n_cols == comp->num_raw_features_) {
+      rt->col_indices.resize(static_cast<size_t>(rt->model->n_cols));
+      for (int32_t j = 0; j < rt->model->n_cols; ++j) rt->col_indices[static_cast<size_t>(j)] = j;
+    }
+    comp->rff_term_ = std::move(rt);
+  }
+
+  std::unordered_map<int32_t, int32_t> neural_group_counts;
+  for (const auto& sp : neural_specs) {
+    if (sp.group_id >= 0) {
+      ++neural_group_counts[sp.group_id];
+    }
+  }
+  comp->neural_terms_.reserve(neural_specs.size());
+  for (const auto& sp : neural_specs) {
+    CHECK_NOTNULL(sp.model);
+    HybridNeuralTerm nt;
+    nt.model = std::make_unique<NeuralTabularModelData>(*sp.model);
+    nt.num_col_indices = sp.num_col_indices;
+    nt.cat_col_indices = sp.cat_col_indices;
+    nt.weight = (sp.group_id >= 0)
+                    ? (sp.weight / static_cast<double>(neural_group_counts[sp.group_id]))
+                    : sp.weight;
+    comp->neural_terms_.push_back(std::move(nt));
+  }
+
+  if (!feature_names.empty() && static_cast<int>(feature_names.size()) == comp->num_raw_features_) {
+    comp->feature_names_ = feature_names;
+  } else {
+    comp->feature_names_ = ExtractRawFeatureNames(schema_ref, comp->num_raw_features_);
+  }
+
+  if (!objective_str.empty()) {
+    comp->objective_str_ = objective_str;
+  } else if (num_classes > 1) {
+    comp->objective_str_ = "multiclass num_class:" + std::to_string(num_classes);
+  } else if (is_binary) {
+    comp->objective_str_ = "binary sigmoid:1";
+  } else {
+    comp->objective_str_ = "regression";
+  }
+
+  comp->ValidateState();
+  comp->InitObjectiveFromString();
+  return comp;
+}
+
 void CompositeBoosting::EvalGBDTOnRawBatch(const GBDT& sub,
                                            const double* const* raw_rows,
                                            int num_rows,
@@ -364,18 +730,27 @@ void CompositeBoosting::EvalGBDTOnRawBatch(const GBDT& sub,
   const EmbeddedCatCTRPool* ctr = sub.GetCatCTRPool();
   const EmbeddedFeaturePool* fp = sub.GetFeaturePool();
   const EmbeddedObliquePool* ob = sub.GetObliquePool();
-  if (ctr == nullptr && fp == nullptr && ob == nullptr) {
+  const bool need_san = sub.NeedsZeroThresholdSanitize();
+  if (ctr == nullptr && fp == nullptr && ob == nullptr && !need_san) {
     sub.PredictDenseBatchInRange(raw_rows, num_rows, out_raw, /*is_raw_score=*/true, &kNoEs, full_range);
     return;
   }
-  const int aug_width = sub.MaxFeatureIdx() + 1;
+  const int aug_width = std::max(num_raw_features, sub.MaxFeatureIdx() + 1);
   thread_local std::vector<double> aug_buf;
   thread_local std::vector<const double*> aug_ptrs;
   aug_buf.resize(static_cast<size_t>(num_rows) * static_cast<size_t>(aug_width));
   aug_ptrs.resize(static_cast<size_t>(num_rows));
   for (int r = 0; r < num_rows; ++r) {
     double* dst = aug_buf.data() + static_cast<size_t>(r) * static_cast<size_t>(aug_width);
-    std::memcpy(dst, raw_rows[r], static_cast<size_t>(num_raw_features) * sizeof(double));
+    if (need_san) {
+      const double* src = raw_rows[r];
+      for (int j = 0; j < num_raw_features; ++j) {
+        const double v = src[j];
+        dst[j] = (std::fabs(v) > kZeroThreshold || std::isnan(v)) ? v : 0.0;
+      }
+    } else {
+      std::memcpy(dst, raw_rows[r], static_cast<size_t>(num_raw_features) * sizeof(double));
+    }
     if (ctr != nullptr) {
       ctr->ComputeCTRRow(dst, dst + ctr->num_raw_features);
     }
@@ -384,6 +759,12 @@ void CompositeBoosting::EvalGBDTOnRawBatch(const GBDT& sub,
     }
     if (ob != nullptr) {
       ob->ComputeProjectionsRow(dst, dst + ob->num_raw_features);
+    }
+    if (need_san && (ctr != nullptr || fp != nullptr || ob != nullptr)) {
+      for (int j = num_raw_features; j < aug_width; ++j) {
+        const double v = dst[j];
+        if (v != 0.0 && std::fabs(v) <= kZeroThreshold) dst[j] = 0.0;
+      }
     }
     aug_ptrs[static_cast<size_t>(r)] = dst;
   }
@@ -450,11 +831,20 @@ int CompositeBoosting::NumberOfTotalModel() const {
   int total = 0;
   if (primary_ != nullptr) total += primary_->NumberOfTotalModel();
   if (secondary_ != nullptr) total += secondary_->NumberOfTotalModel();
+  for (const auto& t : log1p_terms_) {
+    if (t.booster != nullptr) total += t.booster->NumberOfTotalModel();
+  }
   return total;
 }
 
 bool CompositeBoosting::IsLinear() const {
-  return (primary_ != nullptr && primary_->IsLinear()) || (secondary_ != nullptr && secondary_->IsLinear());
+  if ((primary_ != nullptr && primary_->IsLinear()) || (secondary_ != nullptr && secondary_->IsLinear())) {
+    return true;
+  }
+  for (const auto& t : log1p_terms_) {
+    if (t.booster != nullptr && t.booster->IsLinear()) return true;
+  }
+  return false;
 }
 
 void CompositeBoosting::InitPredict(int start_iteration, int num_iteration, bool is_pred_contrib) {
@@ -541,7 +931,7 @@ void CompositeBoosting::PredictDenseBatchInRange(const double* const* rows,
         }
       }
     }
-  } else {
+  } else if (kind_ == CompositeKind::kL2ResidualStack) {
     // kL2ResidualStack (C == 1)
     const int K = static_cast<int>(l2_weights_.size());
     const int l2_width = 5 + K + static_cast<int>(l2_top_col_indices_.size());
@@ -577,6 +967,152 @@ void CompositeBoosting::PredictDenseBatchInRange(const double* const* rows,
       if (!is_raw_score && objective_function_ != nullptr) {
         for (int r = 0; r < nr; ++r) {
           objective_function_->ConvertOutput(out_chunk + r, out_chunk + r);
+        }
+      }
+    }
+  } else {
+    // kHybridAdditive
+    const bool in_par = (omp_in_parallel() != 0);
+    const int kHybridChunk = in_par ? kChunk : 4096;
+    const int chunk_cap = std::min(num_rows, kHybridChunk);
+    thread_local std::vector<double> tmp_buf;
+    thread_local std::vector<float> f32_x;
+    thread_local std::vector<int32_t> i32_cat;
+    tmp_buf.resize(static_cast<size_t>(chunk_cap) * static_cast<size_t>(C));
+
+    for (int base = 0; base < num_rows; base += kHybridChunk) {
+      const int nr = std::min(kHybridChunk, num_rows - base);
+      const int inner_threads = (!in_par && nr >= 64) ? 0 : 1;
+      const size_t n_elems = static_cast<size_t>(nr) * static_cast<size_t>(C);
+      double* out_chunk = output + static_cast<size_t>(base) * static_cast<size_t>(C);
+
+      bool has_acc = false;
+      if (primary_ != nullptr) {
+        EvalGBDTOnRawBatch(*primary_, rows + base, nr, num_raw_features_, out_chunk);
+        has_acc = true;
+      }
+      if (secondary_ != nullptr) {
+        EvalGBDTOnRawBatch(*secondary_, rows + base, nr, num_raw_features_, tmp_buf.data());
+        for (size_t i = 0; i < n_elems; ++i) {
+          double v = tmp_buf[i];
+          if (has_clip_bounds_) {
+            if (v < clip_lo_) v = clip_lo_;
+            if (v > clip_hi_) v = clip_hi_;
+          }
+          const double term = (linear_weight_ == 1.0) ? v : (linear_weight_ * v);
+          out_chunk[i] = has_acc ? (out_chunk[i] + term) : term;
+        }
+        has_acc = true;
+      }
+      for (const auto& lt : log1p_terms_) {
+        if (lt.weight == 0.0) continue;
+        EvalGBDTOnRawBatch(*lt.booster, rows + base, nr, num_raw_features_, tmp_buf.data());
+        for (int r = 0; r < nr; ++r) {
+          double z = tmp_buf[static_cast<size_t>(r)];
+          if (z < lt.z_lo) z = lt.z_lo;
+          if (z > lt.z_hi) z = lt.z_hi;
+          const double y_inv = lt.weight * (std::exp(z) * lt.smearing - 1.0);
+          out_chunk[r] = has_acc ? (out_chunk[r] + y_inv) : y_inv;
+        }
+        has_acc = true;
+      }
+      if (rff_term_ != nullptr && rff_term_->weight != 0.0) {
+        const int32_t d_rff = rff_term_->model->n_cols;
+        f32_x.resize(static_cast<size_t>(nr) * static_cast<size_t>(d_rff));
+        for (int r = 0; r < nr; ++r) {
+          const double* raw = rows[base + r];
+          float* dst = f32_x.data() + static_cast<size_t>(r) * static_cast<size_t>(d_rff);
+          for (int32_t j = 0; j < d_rff; ++j) {
+            dst[j] = static_cast<float>(raw[rff_term_->col_indices[static_cast<size_t>(j)]]);
+          }
+        }
+        rff_term_->model->PredictRaw(f32_x.data(), nr, inner_threads, tmp_buf.data());
+        const double rw = rff_term_->weight;
+        for (size_t i = 0; i < n_elems; ++i) {
+          const double term = rw * tmp_buf[i];
+          out_chunk[i] = has_acc ? (out_chunk[i] + term) : term;
+        }
+        has_acc = true;
+      }
+      for (const auto& nt : neural_terms_) {
+        if (nt.weight == 0.0) continue;
+        const int32_t n_num = nt.model->n_num;
+        const int32_t n_cat = nt.model->n_cat;
+        const float* x_num_ptr = nullptr;
+        const int32_t* x_cat_ptr = nullptr;
+        if (n_num > 0) {
+          f32_x.resize(static_cast<size_t>(nr) * static_cast<size_t>(n_num));
+          for (int r = 0; r < nr; ++r) {
+            const double* raw = rows[base + r];
+            float* dst = f32_x.data() + static_cast<size_t>(r) * static_cast<size_t>(n_num);
+            for (int32_t j = 0; j < n_num; ++j) {
+              dst[j] = static_cast<float>(raw[nt.num_col_indices[static_cast<size_t>(j)]]);
+            }
+          }
+          x_num_ptr = f32_x.data();
+        }
+        if (n_cat > 0) {
+          i32_cat.resize(static_cast<size_t>(nr) * static_cast<size_t>(n_cat));
+          for (int r = 0; r < nr; ++r) {
+            const double* raw = rows[base + r];
+            int32_t* dst = i32_cat.data() + static_cast<size_t>(r) * static_cast<size_t>(n_cat);
+            for (int32_t j = 0; j < n_cat; ++j) {
+              const double v = raw[nt.cat_col_indices[static_cast<size_t>(j)]];
+              if (std::isfinite(v) && v >= 0.0 && v <= 2147483647.0) {
+                dst[j] = static_cast<int32_t>(std::rint(v));
+              } else {
+                dst[j] = -1;
+              }
+            }
+          }
+          x_cat_ptr = i32_cat.data();
+        }
+        PredictNeuralTabular(*nt.model, x_num_ptr, nr, n_num, x_cat_ptr, n_cat,
+                             /*use_cuda=*/0, inner_threads,
+                             static_cast<int64_t>(n_elems), tmp_buf.data());
+        const double nw = nt.weight;
+        for (size_t i = 0; i < n_elems; ++i) {
+          const double term = nw * tmp_buf[i];
+          out_chunk[i] = has_acc ? (out_chunk[i] + term) : term;
+        }
+        has_acc = true;
+      }
+
+      if (!has_acc) {
+        if (!hybrid_class_intercepts_.empty()) {
+          for (int r = 0; r < nr; ++r) {
+            std::memcpy(out_chunk + static_cast<size_t>(r) * static_cast<size_t>(C),
+                        hybrid_class_intercepts_.data(), static_cast<size_t>(C) * sizeof(double));
+          }
+        } else {
+          std::fill(out_chunk, out_chunk + n_elems, hybrid_scalar_intercept_);
+        }
+      } else {
+        if (!hybrid_class_intercepts_.empty()) {
+          for (int r = 0; r < nr; ++r) {
+            double* row_out = out_chunk + static_cast<size_t>(r) * static_cast<size_t>(C);
+            for (int c = 0; c < C; ++c) {
+              row_out[c] += hybrid_class_intercepts_[static_cast<size_t>(c)];
+            }
+          }
+        } else if (hybrid_scalar_intercept_ != 0.0) {
+          for (size_t i = 0; i < n_elems; ++i) {
+            out_chunk[i] += hybrid_scalar_intercept_;
+          }
+        }
+      }
+
+      if (!is_raw_score) {
+        if (temperature_ != 1.0) {
+          for (size_t i = 0; i < n_elems; ++i) {
+            out_chunk[i] /= temperature_;
+          }
+        }
+        if (objective_function_ != nullptr) {
+          for (int r = 0; r < nr; ++r) {
+            double* row_out = out_chunk + static_cast<size_t>(r) * static_cast<size_t>(C);
+            objective_function_->ConvertOutput(row_out, row_out);
+          }
         }
       }
     }
@@ -661,6 +1197,11 @@ void CompositeBoosting::PredictContribByMapInRange(const std::unordered_map<int,
 }
 
 void CompositeBoosting::ConvertRawToPrediction(double* output, const PredictRange&) const {
+  if (kind_ == CompositeKind::kHybridAdditive && temperature_ != 1.0) {
+    for (int c = 0; c < num_class_; ++c) {
+      output[c] /= temperature_;
+    }
+  }
   if (objective_function_ != nullptr) {
     objective_function_->ConvertOutput(output, output);
   }
@@ -670,6 +1211,10 @@ Boosting::OutputConversion CompositeBoosting::DescribeOutputConversion(const Pre
   OutputConversion conv;
   conv.kind = OutputConversion::kNone;
   conv.average_divisor = 0;
+  if (kind_ == CompositeKind::kHybridAdditive && temperature_ != 1.0) {
+    conv.kind = OutputConversion::kHostOnly;
+    return conv;
+  }
   if (objective_function_ == nullptr) {
     return conv;
   }
@@ -724,7 +1269,7 @@ std::vector<double> CompositeBoosting::FeatureImportance(int num_iteration, int 
   }
   if (secondary_ != nullptr) {
     const auto imp = secondary_->FeatureImportance(-1, importance_type);
-    if (kind_ == CompositeKind::kAdditiveResidual) {
+    if (kind_ == CompositeKind::kAdditiveResidual || kind_ == CompositeKind::kHybridAdditive) {
       const size_t n = std::min(out.size(), imp.size());
       for (size_t i = 0; i < n; ++i) out[i] += imp[i];
     } else {
@@ -738,11 +1283,65 @@ std::vector<double> CompositeBoosting::FeatureImportance(int num_iteration, int 
       }
     }
   }
+  for (const auto& lt : log1p_terms_) {
+    if (lt.booster != nullptr) {
+      const auto imp = lt.booster->FeatureImportance(-1, importance_type);
+      const size_t n = std::min(out.size(), imp.size());
+      for (size_t i = 0; i < n; ++i) out[i] += imp[i];
+    }
+  }
   return out;
 }
 
 double CompositeBoosting::GetUpperBoundValue() const {
   const double kInf = std::numeric_limits<double>::infinity();
+  if (kind_ == CompositeKind::kHybridAdditive) {
+    if (rff_term_ != nullptr || !neural_terms_.empty()) {
+      return kInf;
+    }
+    const size_t C = static_cast<size_t>(num_class_);
+    std::vector<double> hi(C, hybrid_scalar_intercept_);
+    if (!hybrid_class_intercepts_.empty()) {
+      hi = hybrid_class_intercepts_;
+    }
+    if (primary_ != nullptr) {
+      if (primary_->IsLinear()) return kInf;
+      const auto view = primary_->TreesInRange(primary_->ResolvePredictRange(0, -1, false));
+      for (size_t idx = 0; idx < view.trees.size(); ++idx) {
+        hi[idx % C] += view.trees[idx]->GetUpperBoundValue();
+      }
+    }
+    if (secondary_ != nullptr) {
+      std::vector<double> slo(C, 0.0), shi(C, 0.0);
+      if (secondary_->IsLinear()) {
+        if (!has_clip_bounds_) return kInf;
+        std::fill(slo.begin(), slo.end(), clip_lo_);
+        std::fill(shi.begin(), shi.end(), clip_hi_);
+      } else {
+        const auto view = secondary_->TreesInRange(secondary_->ResolvePredictRange(0, -1, false));
+        for (size_t idx = 0; idx < view.trees.size(); ++idx) {
+          slo[idx % C] += view.trees[idx]->GetLowerBoundValue();
+          shi[idx % C] += view.trees[idx]->GetUpperBoundValue();
+        }
+        if (has_clip_bounds_) {
+          for (size_t c = 0; c < C; ++c) {
+            slo[c] = std::min(clip_hi_, std::max(clip_lo_, slo[c]));
+            shi[c] = std::min(clip_hi_, std::max(clip_lo_, shi[c]));
+          }
+        }
+      }
+      for (size_t c = 0; c < C; ++c) {
+        hi[c] += (linear_weight_ >= 0.0) ? (linear_weight_ * shi[c]) : (linear_weight_ * slo[c]);
+      }
+    }
+    for (const auto& lt : log1p_terms_) {
+      const double y_lo = std::exp(lt.z_lo) * lt.smearing - 1.0;
+      const double y_hi = std::exp(lt.z_hi) * lt.smearing - 1.0;
+      const double add = (lt.weight >= 0.0) ? (lt.weight * y_hi) : (lt.weight * y_lo);
+      for (size_t c = 0; c < C; ++c) hi[c] += add;
+    }
+    return *std::max_element(hi.begin(), hi.end());
+  }
   if (kind_ == CompositeKind::kAdditiveResidual) {
     double p_hi = fallback_intercept_;
     if (primary_ != nullptr) {
@@ -784,6 +1383,53 @@ double CompositeBoosting::GetUpperBoundValue() const {
 
 double CompositeBoosting::GetLowerBoundValue() const {
   const double kNegInf = -std::numeric_limits<double>::infinity();
+  if (kind_ == CompositeKind::kHybridAdditive) {
+    if (rff_term_ != nullptr || !neural_terms_.empty()) {
+      return kNegInf;
+    }
+    const size_t C = static_cast<size_t>(num_class_);
+    std::vector<double> lo(C, hybrid_scalar_intercept_);
+    if (!hybrid_class_intercepts_.empty()) {
+      lo = hybrid_class_intercepts_;
+    }
+    if (primary_ != nullptr) {
+      if (primary_->IsLinear()) return kNegInf;
+      const auto view = primary_->TreesInRange(primary_->ResolvePredictRange(0, -1, false));
+      for (size_t idx = 0; idx < view.trees.size(); ++idx) {
+        lo[idx % C] += view.trees[idx]->GetLowerBoundValue();
+      }
+    }
+    if (secondary_ != nullptr) {
+      std::vector<double> slo(C, 0.0), shi(C, 0.0);
+      if (secondary_->IsLinear()) {
+        if (!has_clip_bounds_) return kNegInf;
+        std::fill(slo.begin(), slo.end(), clip_lo_);
+        std::fill(shi.begin(), shi.end(), clip_hi_);
+      } else {
+        const auto view = secondary_->TreesInRange(secondary_->ResolvePredictRange(0, -1, false));
+        for (size_t idx = 0; idx < view.trees.size(); ++idx) {
+          slo[idx % C] += view.trees[idx]->GetLowerBoundValue();
+          shi[idx % C] += view.trees[idx]->GetUpperBoundValue();
+        }
+        if (has_clip_bounds_) {
+          for (size_t c = 0; c < C; ++c) {
+            slo[c] = std::min(clip_hi_, std::max(clip_lo_, slo[c]));
+            shi[c] = std::min(clip_hi_, std::max(clip_lo_, shi[c]));
+          }
+        }
+      }
+      for (size_t c = 0; c < C; ++c) {
+        lo[c] += (linear_weight_ >= 0.0) ? (linear_weight_ * slo[c]) : (linear_weight_ * shi[c]);
+      }
+    }
+    for (const auto& lt : log1p_terms_) {
+      const double y_lo = std::exp(lt.z_lo) * lt.smearing - 1.0;
+      const double y_hi = std::exp(lt.z_hi) * lt.smearing - 1.0;
+      const double add = (lt.weight >= 0.0) ? (lt.weight * y_lo) : (lt.weight * y_hi);
+      for (size_t c = 0; c < C; ++c) lo[c] += add;
+    }
+    return *std::min_element(lo.begin(), lo.end());
+  }
   if (kind_ == CompositeKind::kAdditiveResidual) {
     double p_lo = fallback_intercept_;
     if (primary_ != nullptr) {
@@ -824,10 +1470,15 @@ double CompositeBoosting::GetLowerBoundValue() const {
 
 std::string CompositeBoosting::DumpModel(int start_iteration, int num_iteration, int feature_importance_type) const {
   (void)ResolvePredictRange(start_iteration, num_iteration, false);
+  const char* kind_str = "additive_residual";
+  if (kind_ == CompositeKind::kL2ResidualStack) {
+    kind_str = "l2_residual_stack";
+  } else if (kind_ == CompositeKind::kHybridAdditive) {
+    kind_str = "hybrid_additive";
+  }
   std::ostringstream ss;
   ss << std::setprecision(17);
-  ss << "{\"name\":\"composite\",\"kind\":\""
-     << (kind_ == CompositeKind::kL2ResidualStack ? "l2_residual_stack" : "additive_residual")
+  ss << "{\"name\":\"composite\",\"kind\":\"" << kind_str
      << "\",\"num_raw_features\":" << num_raw_features_
      << ",\"num_class\":" << num_class_
      << ",\"objective\":\"" << EscapeJsonComposite(objective_str_) << "\"";
@@ -836,7 +1487,7 @@ std::string CompositeBoosting::DumpModel(int start_iteration, int num_iteration,
        << ",\"clip_lo\":" << clip_lo_
        << ",\"clip_hi\":" << clip_hi_
        << ",\"fallback_intercept\":" << fallback_intercept_;
-  } else {
+  } else if (kind_ == CompositeKind::kL2ResidualStack) {
     ss << ",\"sig_scale\":" << sig_scale_
        << ",\"l2_intercept\":" << l2_intercept_
        << ",\"l2_weights\":[";
@@ -850,11 +1501,40 @@ std::string CompositeBoosting::DumpModel(int start_iteration, int num_iteration,
       ss << l2_top_col_indices_[i];
     }
     ss << "]";
+  } else {
+    ss << ",\"linear_weight\":" << linear_weight_
+       << ",\"has_clip_bounds\":" << (has_clip_bounds_ ? "true" : "false")
+       << ",\"clip_lo\":" << clip_lo_
+       << ",\"clip_hi\":" << clip_hi_
+       << ",\"scalar_intercept\":" << hybrid_scalar_intercept_
+       << ",\"temperature\":" << temperature_
+       << ",\"class_intercepts\":[";
+    for (size_t i = 0; i < hybrid_class_intercepts_.size(); ++i) {
+      if (i > 0) ss << ",";
+      ss << hybrid_class_intercepts_[i];
+    }
+    ss << "],\"log1p_terms\":[";
+    for (size_t i = 0; i < log1p_terms_.size(); ++i) {
+      if (i > 0) ss << ",";
+      const auto& lt = log1p_terms_[i];
+      ss << "{\"weight\":" << lt.weight
+         << ",\"smearing\":" << lt.smearing
+         << ",\"z_lo\":" << lt.z_lo
+         << ",\"z_hi\":" << lt.z_hi
+         << ",\"booster\":" << lt.booster->DumpModel(0, -1, feature_importance_type) << "}";
+    }
+    ss << "],\"has_rff\":" << (rff_term_ != nullptr ? "true" : "false");
+    if (rff_term_ != nullptr) {
+      ss << ",\"rff_weight\":" << rff_term_->weight
+         << ",\"rff_n_cols\":" << rff_term_->model->n_cols
+         << ",\"rff_n_rff\":" << rff_term_->model->n_rff;
+    }
+    ss << ",\"num_neural_terms\":" << neural_terms_.size();
   }
   ss << ",\"primary\":"
      << (primary_ != nullptr ? primary_->DumpModel(0, -1, feature_importance_type) : "null")
      << ",\"secondary\":"
-     << secondary_->DumpModel(0, -1, feature_importance_type)
+     << (secondary_ != nullptr ? secondary_->DumpModel(0, -1, feature_importance_type) : "null")
      << "}";
   return ss.str();
 }
@@ -885,6 +1565,9 @@ bool CompositeBoosting::SaveModelToFile(int start_iteration, int num_iterations,
 std::string CompositeBoosting::SaveModelToString(int start_iteration, int num_iterations,
                                                  int feature_importance_type) const {
   (void)ResolvePredictRange(start_iteration, num_iterations, false);
+  if (kind_ == CompositeKind::kHybridAdditive) {
+    return SaveModelToStringV2(feature_importance_type);
+  }
   const std::string p_str =
       (primary_ != nullptr) ? primary_->SaveModelToString(0, -1, feature_importance_type) : std::string();
   const std::string s_str = secondary_->SaveModelToString(0, -1, feature_importance_type);
@@ -933,7 +1616,113 @@ std::string CompositeBoosting::SaveModelToString(int start_iteration, int num_it
   return out;
 }
 
+std::string CompositeBoosting::SaveModelToStringV2(int feature_importance_type) const {
+  const std::string p_str =
+      (primary_ != nullptr) ? primary_->SaveModelToString(0, -1, feature_importance_type) : std::string();
+  const std::string s_str =
+      (secondary_ != nullptr) ? secondary_->SaveModelToString(0, -1, feature_importance_type) : std::string();
+
+  std::ostringstream ss;
+  ss << std::setprecision(17);
+  ss << "composite\n";
+  ss << "version=2\n";
+  ss << "kind=hybrid_additive\n";
+  ss << "num_raw_features=" << num_raw_features_ << "\n";
+  ss << "num_class=" << num_class_ << "\n";
+  ss << "objective=" << objective_str_ << "\n";
+  ss << "has_clip_bounds=" << (has_clip_bounds_ ? 1 : 0) << "\n";
+  ss << "clip_lo=" << clip_lo_ << "\n";
+  ss << "clip_hi=" << clip_hi_ << "\n";
+  ss << "linear_weight=" << linear_weight_ << "\n";
+  ss << "scalar_intercept=" << hybrid_scalar_intercept_ << "\n";
+  ss << "temperature=" << temperature_ << "\n";
+  ss << "class_intercepts=";
+  for (size_t i = 0; i < hybrid_class_intercepts_.size(); ++i) {
+    if (i > 0) ss << ' ';
+    ss << hybrid_class_intercepts_[i];
+  }
+  ss << "\n";
+  ss << "num_log1p_terms=" << log1p_terms_.size() << "\n";
+  ss << "has_rff=" << (rff_term_ != nullptr ? 1 : 0) << "\n";
+  ss << "num_neural_terms=" << neural_terms_.size() << "\n";
+  const bool emit_fnames = (static_cast<int>(feature_names_.size()) == num_raw_features_);
+  ss << "num_feature_names=" << (emit_fnames ? feature_names_.size() : 0u) << "\n";
+  std::string out = ss.str();
+
+  if (emit_fnames) {
+    for (const auto& fn : feature_names_) {
+      out.append("fn_len=");
+      out.append(std::to_string(fn.size()));
+      out.push_back('\n');
+      out.append(fn);
+      out.push_back('\n');
+    }
+  }
+  out.append("primary_len=");
+  out.append(std::to_string(p_str.size()));
+  out.push_back('\n');
+  out.append(p_str);
+  if (!p_str.empty() && p_str.back() != '\n') out.push_back('\n');
+
+  out.append("secondary_len=");
+  out.append(std::to_string(s_str.size()));
+  out.push_back('\n');
+  out.append(s_str);
+  if (!s_str.empty() && s_str.back() != '\n') out.push_back('\n');
+
+  for (const auto& lt : log1p_terms_) {
+    const std::string l_str = lt.booster->SaveModelToString(0, -1, feature_importance_type);
+    std::ostringstream lss;
+    lss << std::setprecision(17) << "log1p_meta=" << lt.weight << ' ' << lt.smearing << ' '
+        << lt.z_lo << ' ' << lt.z_hi << ' ' << l_str.size() << "\n";
+    out.append(lss.str());
+    out.append(l_str);
+    if (!l_str.empty() && l_str.back() != '\n') out.push_back('\n');
+  }
+
+  if (rff_term_ != nullptr) {
+    const std::vector<uint8_t> rff_raw = rff_term_->model->ToBytes();
+    const std::string rff_b64 = Base64Encode(rff_raw.data(), rff_raw.size());
+    std::ostringstream rss;
+    rss << std::setprecision(17) << "rff_weight=" << rff_term_->weight << "\n";
+    rss << "rff_col_indices=";
+    for (size_t i = 0; i < rff_term_->col_indices.size(); ++i) {
+      if (i > 0) rss << ' ';
+      rss << rff_term_->col_indices[i];
+    }
+    rss << "\nrff_b64_len=" << rff_b64.size() << "\n";
+    out.append(rss.str());
+    out.append(rff_b64);
+    out.push_back('\n');
+  }
+
+  for (const auto& nt : neural_terms_) {
+    const std::vector<uint8_t> nt_raw = nt.model->ToBytes();
+    const std::string nt_b64 = Base64Encode(nt_raw.data(), nt_raw.size());
+    std::ostringstream nss;
+    nss << std::setprecision(17) << "neural_weight=" << nt.weight << "\n";
+    nss << "neural_num_col_indices=";
+    for (size_t i = 0; i < nt.num_col_indices.size(); ++i) {
+      if (i > 0) nss << ' ';
+      nss << nt.num_col_indices[i];
+    }
+    nss << "\nneural_cat_col_indices=";
+    for (size_t i = 0; i < nt.cat_col_indices.size(); ++i) {
+      if (i > 0) nss << ' ';
+      nss << nt.cat_col_indices[i];
+    }
+    nss << "\nneural_b64_len=" << nt_b64.size() << "\n";
+    out.append(nss.str());
+    out.append(nt_b64);
+    out.push_back('\n');
+  }
+
+  out.append("end of composite\n");
+  return out;
+}
+
 bool CompositeBoosting::LoadModelFromString(const char* buffer, size_t len) {
+  ResetAllFields();
   if (buffer == nullptr || len == 0) {
     Log::Fatal("CompositeBoosting: empty text model buffer");
   }
@@ -952,6 +1741,12 @@ bool CompositeBoosting::LoadModelFromString(const char* buffer, size_t len) {
   if (!next_line(&line) || line != "composite") {
     Log::Fatal("CompositeBoosting: invalid text header (expected 'composite')");
   }
+  const char* after_header = p;
+  std::string ver_line;
+  if (next_line(&ver_line) && ver_line == "version=2") {
+    return LoadModelFromStringV2(after_header, static_cast<size_t>(end - after_header));
+  }
+  p = after_header;
 
   static const std::unordered_set<std::string> kKnownKeys = {
       "version", "kind", "num_raw_features", "num_class", "objective",
@@ -1086,11 +1881,283 @@ bool CompositeBoosting::LoadModelFromString(const char* buffer, size_t len) {
   return true;
 }
 
+bool CompositeBoosting::LoadModelFromStringV2(const char* buffer, size_t len) {
+  const char* p = buffer;
+  const char* end = buffer + len;
+  auto next_line = [&](std::string* out_line) -> bool {
+    if (p >= end) return false;
+    const char* start = p;
+    while (p < end && *p != '\n' && *p != '\r') ++p;
+    out_line->assign(start, static_cast<size_t>(p - start));
+    if (p < end && *p == '\r') ++p;
+    if (p < end && *p == '\n') ++p;
+    return true;
+  };
+  static const std::unordered_set<std::string> kKnownV2Keys = {
+      "version", "kind", "num_raw_features", "num_class", "objective",
+      "has_clip_bounds", "clip_lo", "clip_hi", "linear_weight",
+      "scalar_intercept", "temperature", "class_intercepts",
+      "num_log1p_terms", "has_rff", "num_neural_terms", "num_feature_names"};
+  std::unordered_map<std::string, std::string> kv;
+  std::string line;
+  bool saw_num_fnames = false;
+  while (next_line(&line)) {
+    const size_t eq = line.find('=');
+    if (eq == std::string::npos) {
+      Log::Fatal("CompositeBoosting (v2): malformed header line '%s'", line.c_str());
+    }
+    const std::string key = line.substr(0, eq);
+    const std::string val = line.substr(eq + 1);
+    if (!kKnownV2Keys.count(key)) {
+      Log::Fatal("CompositeBoosting (v2): unknown header key '%s'", key.c_str());
+    }
+    if (!kv.emplace(key, val).second) {
+      Log::Fatal("CompositeBoosting (v2): duplicate header key '%s'", key.c_str());
+    }
+    if (key == "num_feature_names") {
+      saw_num_fnames = true;
+      break;
+    }
+  }
+  if (!saw_num_fnames) {
+    Log::Fatal("CompositeBoosting (v2): missing num_feature_names header");
+  }
+  auto require_key = [&](const char* k) -> const std::string& {
+    auto it = kv.find(k);
+    if (it == kv.end()) {
+      Log::Fatal("CompositeBoosting (v2): missing required header key '%s'", k);
+    }
+    return it->second;
+  };
+  if (require_key("version") != "2") {
+    Log::Fatal("CompositeBoosting (v2): expected version=2");
+  }
+  if (require_key("kind") != "hybrid_additive") {
+    Log::Fatal("CompositeBoosting (v2): unknown kind '%s'", kv["kind"].c_str());
+  }
+  kind_ = CompositeKind::kHybridAdditive;
+  if (!ParseStrictInt32(require_key("num_raw_features"), &num_raw_features_) ||
+      !ParseStrictInt32(require_key("num_class"), &num_class_)) {
+    Log::Fatal("CompositeBoosting (v2): invalid integer header value");
+  }
+  if (num_raw_features_ <= 0 || num_raw_features_ > kMaxRawFeatures) {
+    Log::Fatal("CompositeBoosting (v2): num_raw_features (%d) out of range", num_raw_features_);
+  }
+  if (num_class_ <= 0 || num_class_ > 64) {
+    Log::Fatal("CompositeBoosting (v2): num_class (%d) out of range", num_class_);
+  }
+  objective_str_ = require_key("objective");
+  int32_t clip_flag = 0, has_rff_flag = 0;
+  uint64_t n_log1p = 0, n_neural = 0, n_fnames = 0;
+  if (!ParseStrictInt32(require_key("has_clip_bounds"), &clip_flag) || (clip_flag != 0 && clip_flag != 1) ||
+      !ParseStrictInt32(require_key("has_rff"), &has_rff_flag) || (has_rff_flag != 0 && has_rff_flag != 1) ||
+      !ParseStrictUint64(require_key("num_log1p_terms"), &n_log1p) ||
+      !ParseStrictUint64(require_key("num_neural_terms"), &n_neural) ||
+      !ParseStrictUint64(require_key("num_feature_names"), &n_fnames)) {
+    Log::Fatal("CompositeBoosting (v2): invalid count/flag header value");
+  }
+  if (n_log1p > kMaxHybridTerms || n_neural > kMaxHybridTerms) {
+    Log::Fatal("CompositeBoosting (v2): hybrid term count exceeds limit (%u)", kMaxHybridTerms);
+  }
+  if (n_fnames != 0 && n_fnames != static_cast<uint64_t>(num_raw_features_)) {
+    Log::Fatal("CompositeBoosting (v2): num_feature_names (%" PRIu64 ") must be 0 or %d",
+               n_fnames, num_raw_features_);
+  }
+  has_clip_bounds_ = (clip_flag != 0);
+  if (!ParseStrictDouble(require_key("clip_lo"), &clip_lo_) ||
+      !ParseStrictDouble(require_key("clip_hi"), &clip_hi_) ||
+      !ParseStrictDouble(require_key("linear_weight"), &linear_weight_) ||
+      !ParseStrictDouble(require_key("scalar_intercept"), &hybrid_scalar_intercept_) ||
+      !ParseStrictDouble(require_key("temperature"), &temperature_)) {
+    Log::Fatal("CompositeBoosting (v2): invalid floating-point header value");
+  }
+  hybrid_class_intercepts_.clear();
+  if (kv.count("class_intercepts") && !kv["class_intercepts"].empty()) {
+    for (const auto& tok : Common::Split(kv["class_intercepts"].c_str(), ' ')) {
+      double v = 0.0;
+      if (!ParseStrictDouble(tok, &v)) {
+        Log::Fatal("CompositeBoosting (v2): invalid class_intercepts entry '%s'", tok.c_str());
+      }
+      hybrid_class_intercepts_.push_back(v);
+    }
+  }
+
+  std::vector<std::string> parsed_fnames;
+  if (n_fnames > 0) {
+    parsed_fnames.reserve(static_cast<size_t>(n_fnames));
+    for (uint64_t i = 0; i < n_fnames; ++i) {
+      if (!next_line(&line) || !Common::StartsWith(line, "fn_len=")) {
+        Log::Fatal("CompositeBoosting (v2): missing fn_len header");
+      }
+      uint64_t fn_len = 0;
+      if (!ParseStrictUint64(line.substr(7), &fn_len) || fn_len > 4096 ||
+          static_cast<size_t>(end - p) < static_cast<size_t>(fn_len)) {
+        Log::Fatal("CompositeBoosting (v2): invalid or truncated feature name");
+      }
+      parsed_fnames.emplace_back(p, static_cast<size_t>(fn_len));
+      p += static_cast<size_t>(fn_len);
+      if (p < end && *p == '\r') ++p;
+      if (p < end && *p == '\n') ++p;
+    }
+  }
+
+  auto read_gbdt_section = [&](const char* prefix, std::unique_ptr<GBDT>* dst) {
+    const size_t plen = std::strlen(prefix);
+    if (!next_line(&line) || !Common::StartsWith(line, prefix)) {
+      Log::Fatal("CompositeBoosting (v2): missing %s header", prefix);
+    }
+    uint64_t slen = 0;
+    if (!ParseStrictUint64(line.substr(plen), &slen) ||
+        static_cast<size_t>(end - p) < static_cast<size_t>(slen)) {
+      Log::Fatal("CompositeBoosting (v2): invalid or truncated %s payload", prefix);
+    }
+    dst->reset();
+    if (slen > 0) {
+      dst->reset(new GBDT());
+      if (!(*dst)->LoadModelFromString(p, static_cast<size_t>(slen))) {
+        Log::Fatal("CompositeBoosting (v2): failed loading GBDT for %s", prefix);
+      }
+      p += static_cast<size_t>(slen);
+      if (p < end && *p == '\r') ++p;
+      if (p < end && *p == '\n') ++p;
+    }
+  };
+
+  read_gbdt_section("primary_len=", &primary_);
+  read_gbdt_section("secondary_len=", &secondary_);
+
+  log1p_terms_.clear();
+  log1p_terms_.reserve(static_cast<size_t>(n_log1p));
+  for (uint64_t i = 0; i < n_log1p; ++i) {
+    if (!next_line(&line) || !Common::StartsWith(line, "log1p_meta=")) {
+      Log::Fatal("CompositeBoosting (v2): missing log1p_meta header");
+    }
+    const auto toks = Common::Split(line.substr(11).c_str(), ' ');
+    if (toks.size() != 5) {
+      Log::Fatal("CompositeBoosting (v2): malformed log1p_meta line");
+    }
+    HybridLog1pTerm term;
+    uint64_t blen = 0;
+    if (!ParseStrictDouble(toks[0], &term.weight) ||
+        !ParseStrictDouble(toks[1], &term.smearing) ||
+        !ParseStrictDouble(toks[2], &term.z_lo) ||
+        !ParseStrictDouble(toks[3], &term.z_hi) ||
+        !ParseStrictUint64(toks[4], &blen) || blen == 0 ||
+        static_cast<size_t>(end - p) < static_cast<size_t>(blen)) {
+      Log::Fatal("CompositeBoosting (v2): invalid or truncated log1p term");
+    }
+    term.booster.reset(new GBDT());
+    if (!term.booster->LoadModelFromString(p, static_cast<size_t>(blen))) {
+      Log::Fatal("CompositeBoosting (v2): failed loading log1p GBDT");
+    }
+    p += static_cast<size_t>(blen);
+    if (p < end && *p == '\r') ++p;
+    if (p < end && *p == '\n') ++p;
+    log1p_terms_.push_back(std::move(term));
+  }
+
+  auto parse_int32_list = [](const std::string& s, std::vector<int32_t>* out, const char* what) {
+    out->clear();
+    if (s.empty()) return;
+    for (const auto& tok : Common::Split(s.c_str(), ' ')) {
+      int32_t v = 0;
+      if (!ParseStrictInt32(tok, &v)) {
+        Log::Fatal("CompositeBoosting (v2): invalid %s entry '%s'", what, tok.c_str());
+      }
+      out->push_back(v);
+    }
+  };
+
+  rff_term_.reset();
+  if (has_rff_flag != 0) {
+    auto rt = std::make_unique<HybridRFFTerm>();
+    if (!next_line(&line) || !Common::StartsWith(line, "rff_weight=") ||
+        !ParseStrictDouble(line.substr(11), &rt->weight)) {
+      Log::Fatal("CompositeBoosting (v2): missing/invalid rff_weight");
+    }
+    if (!next_line(&line) || !Common::StartsWith(line, "rff_col_indices=")) {
+      Log::Fatal("CompositeBoosting (v2): missing rff_col_indices");
+    }
+    parse_int32_list(line.substr(16), &rt->col_indices, "rff_col_indices");
+    if (!next_line(&line) || !Common::StartsWith(line, "rff_b64_len=")) {
+      Log::Fatal("CompositeBoosting (v2): missing rff_b64_len");
+    }
+    uint64_t b64_len = 0;
+    if (!ParseStrictUint64(line.substr(12), &b64_len) || b64_len == 0 ||
+        static_cast<size_t>(end - p) < static_cast<size_t>(b64_len)) {
+      Log::Fatal("CompositeBoosting (v2): invalid or truncated rff_b64 payload");
+    }
+    std::vector<uint8_t> rff_raw;
+    if (!Base64Decode(p, static_cast<size_t>(b64_len), &rff_raw)) {
+      Log::Fatal("CompositeBoosting (v2): invalid base64 in rff payload");
+    }
+    p += static_cast<size_t>(b64_len);
+    if (p < end && *p == '\r') ++p;
+    if (p < end && *p == '\n') ++p;
+    rt->model = RFFKernelModelData::FromBytes(rff_raw.data(), static_cast<int64_t>(rff_raw.size()));
+    rff_term_ = std::move(rt);
+  }
+
+  neural_terms_.clear();
+  neural_terms_.reserve(static_cast<size_t>(n_neural));
+  for (uint64_t i = 0; i < n_neural; ++i) {
+    HybridNeuralTerm nt;
+    if (!next_line(&line) || !Common::StartsWith(line, "neural_weight=") ||
+        !ParseStrictDouble(line.substr(14), &nt.weight)) {
+      Log::Fatal("CompositeBoosting (v2): missing/invalid neural_weight");
+    }
+    if (!next_line(&line) || !Common::StartsWith(line, "neural_num_col_indices=")) {
+      Log::Fatal("CompositeBoosting (v2): missing neural_num_col_indices");
+    }
+    parse_int32_list(line.substr(23), &nt.num_col_indices, "neural_num_col_indices");
+    if (!next_line(&line) || !Common::StartsWith(line, "neural_cat_col_indices=")) {
+      Log::Fatal("CompositeBoosting (v2): missing neural_cat_col_indices");
+    }
+    parse_int32_list(line.substr(23), &nt.cat_col_indices, "neural_cat_col_indices");
+    if (!next_line(&line) || !Common::StartsWith(line, "neural_b64_len=")) {
+      Log::Fatal("CompositeBoosting (v2): missing neural_b64_len");
+    }
+    uint64_t b64_len = 0;
+    if (!ParseStrictUint64(line.substr(15), &b64_len) || b64_len == 0 ||
+        static_cast<size_t>(end - p) < static_cast<size_t>(b64_len)) {
+      Log::Fatal("CompositeBoosting (v2): invalid or truncated neural_b64 payload");
+    }
+    std::vector<uint8_t> nt_raw;
+    if (!Base64Decode(p, static_cast<size_t>(b64_len), &nt_raw)) {
+      Log::Fatal("CompositeBoosting (v2): invalid base64 in neural payload");
+    }
+    p += static_cast<size_t>(b64_len);
+    if (p < end && *p == '\r') ++p;
+    if (p < end && *p == '\n') ++p;
+    nt.model = NeuralTabularModelData::FromBytes(nt_raw.data(), static_cast<int64_t>(nt_raw.size()));
+    neural_terms_.push_back(std::move(nt));
+  }
+
+  if (!next_line(&line) || line != "end of composite") {
+    Log::Fatal("CompositeBoosting (v2): missing 'end of composite' footer");
+  }
+
+  ValidateState();
+  InitObjectiveFromString();
+  if (!parsed_fnames.empty()) {
+    feature_names_ = std::move(parsed_fnames);
+  } else {
+    const GBDT* schema_ref = primary_.get();
+    if (schema_ref == nullptr) schema_ref = secondary_.get();
+    if (schema_ref == nullptr && !log1p_terms_.empty()) schema_ref = log1p_terms_[0].booster.get();
+    feature_names_ = ExtractRawFeatureNames(schema_ref, num_raw_features_);
+  }
+  return true;
+}
+
 std::string CompositeBoosting::SaveModelToBinary(int start_iteration, int num_iterations,
                                                  int feature_importance_type,
                                                  bool with_stats, bool with_diagnostics,
                                                  bool f32_leaves, int compress_level) const {
   (void)ResolvePredictRange(start_iteration, num_iterations, false);
+  if (kind_ == CompositeKind::kHybridAdditive) {
+    return SaveModelToBinaryV2(feature_importance_type, with_stats, with_diagnostics, f32_leaves, compress_level);
+  }
   const std::string p_bin =
       (primary_ != nullptr)
           ? primary_->SaveModelToBinary(0, -1, feature_importance_type, with_stats, with_diagnostics, f32_leaves,
@@ -1104,7 +2171,7 @@ std::string CompositeBoosting::SaveModelToBinary(int start_iteration, int num_it
   w.Reserve(128 + objective_str_.size() + l2_weights_.size() * sizeof(double) +
             l2_top_col_indices_.size() * sizeof(int32_t) + p_bin.size() + s_bin.size());
   w.WriteBytes(kBinaryMagic, 4);
-  w.Write(static_cast<uint32_t>(kBinaryVersion));
+  w.Write(static_cast<uint32_t>(kBinaryVersionV1));
   w.Write(static_cast<uint32_t>(kind_));
   w.Write(static_cast<int32_t>(num_raw_features_));
   w.Write(static_cast<int32_t>(num_class_));
@@ -1140,32 +2207,159 @@ std::string CompositeBoosting::SaveModelToBinary(int start_iteration, int num_it
   return std::string(buf.data(), buf.size());
 }
 
+std::string CompositeBoosting::SaveModelToBinaryV2(int feature_importance_type,
+                                                   bool with_stats, bool with_diagnostics,
+                                                   bool f32_leaves, int compress_level) const {
+  const std::string p_bin =
+      (primary_ != nullptr)
+          ? primary_->SaveModelToBinary(0, -1, feature_importance_type, with_stats, with_diagnostics, f32_leaves,
+                                        compress_level)
+          : std::string();
+  const std::string s_bin =
+      (secondary_ != nullptr)
+          ? secondary_->SaveModelToBinary(0, -1, feature_importance_type, with_stats, with_diagnostics, f32_leaves,
+                                          compress_level)
+          : std::string();
+
+  std::vector<std::string> log1p_bins;
+  log1p_bins.reserve(log1p_terms_.size());
+  for (const auto& lt : log1p_terms_) {
+    log1p_bins.push_back(lt.booster->SaveModelToBinary(0, -1, feature_importance_type, with_stats, with_diagnostics,
+                                                       f32_leaves, compress_level));
+  }
+  std::vector<uint8_t> rff_bin;
+  if (rff_term_ != nullptr) {
+    rff_bin = rff_term_->model->ToBytes();
+  }
+  std::vector<std::vector<uint8_t>> neural_bins;
+  neural_bins.reserve(neural_terms_.size());
+  for (const auto& nt : neural_terms_) {
+    neural_bins.push_back(nt.model->ToBytes());
+  }
+
+  const bool emit_fnames = (static_cast<int>(feature_names_.size()) == num_raw_features_);
+  FALB::ByteWriter w;
+  w.Reserve(256 + objective_str_.size() + p_bin.size() + s_bin.size() + rff_bin.size());
+  // 112-byte fixed v2 header
+  w.WriteBytes(kBinaryMagic, 4);                                       // [0..4)
+  w.Write(static_cast<uint32_t>(kBinaryVersion));                      // [4..8)
+  w.Write(static_cast<uint64_t>(0u));                                  // [8..16) patched with total_payload_bytes
+  w.Write(static_cast<uint32_t>(kind_));                               // [16..20)
+  w.Write(static_cast<int32_t>(num_raw_features_));                    // [20..24)
+  w.Write(static_cast<int32_t>(num_class_));                           // [24..28)
+  w.Write(static_cast<uint8_t>(has_clip_bounds_ ? 1u : 0u));           // [28..29)
+  w.Write(static_cast<uint8_t>(rff_term_ != nullptr ? 1u : 0u));       // [29..30)
+  w.Write(static_cast<uint16_t>(0u));                                  // [30..32)
+  w.Write(clip_lo_);                                                   // [32..40)
+  w.Write(clip_hi_);                                                   // [40..48)
+  w.Write(linear_weight_);                                             // [48..56)
+  w.Write(hybrid_scalar_intercept_);                                   // [56..64)
+  w.Write(temperature_);                                               // [64..72)
+  w.Write(static_cast<uint32_t>(objective_str_.size()));               // [72..76)
+  w.Write(static_cast<uint32_t>(hybrid_class_intercepts_.size()));     // [76..80)
+  w.Write(static_cast<uint32_t>(log1p_terms_.size()));                 // [80..84)
+  w.Write(static_cast<uint32_t>(neural_terms_.size()));                // [84..88)
+  w.Write(static_cast<uint32_t>(emit_fnames ? feature_names_.size() : 0u));  // [88..92)
+  w.Write(static_cast<uint32_t>(0u));                                  // [92..96)
+  w.Write(static_cast<uint64_t>(p_bin.size()));                        // [96..104)
+  w.Write(static_cast<uint64_t>(s_bin.size()));                        // [104..112)
+
+  if (!objective_str_.empty()) {
+    w.WriteBytes(objective_str_.data(), objective_str_.size());
+  }
+  if (!hybrid_class_intercepts_.empty()) {
+    w.WriteArray(hybrid_class_intercepts_.data(), hybrid_class_intercepts_.size());
+  }
+  if (emit_fnames) {
+    for (const auto& fn : feature_names_) {
+      w.Write(static_cast<uint32_t>(fn.size()));
+      if (!fn.empty()) w.WriteBytes(fn.data(), fn.size());
+    }
+  }
+  if (!p_bin.empty()) {
+    w.WriteBytes(p_bin.data(), p_bin.size());
+  }
+  if (!s_bin.empty()) {
+    w.WriteBytes(s_bin.data(), s_bin.size());
+  }
+  for (size_t i = 0; i < log1p_terms_.size(); ++i) {
+    const auto& lt = log1p_terms_[i];
+    const auto& lb = log1p_bins[i];
+    w.Write(lt.weight);
+    w.Write(lt.smearing);
+    w.Write(lt.z_lo);
+    w.Write(lt.z_hi);
+    w.Write(static_cast<uint64_t>(lb.size()));
+    if (!lb.empty()) w.WriteBytes(lb.data(), lb.size());
+  }
+  if (rff_term_ != nullptr) {
+    w.Write(rff_term_->weight);
+    w.Write(static_cast<uint32_t>(rff_term_->col_indices.size()));
+    if (!rff_term_->col_indices.empty()) {
+      w.WriteArray(rff_term_->col_indices.data(), rff_term_->col_indices.size());
+    }
+    w.Write(static_cast<uint64_t>(rff_bin.size()));
+    if (!rff_bin.empty()) {
+      w.WriteBytes(reinterpret_cast<const char*>(rff_bin.data()), rff_bin.size());
+    }
+  }
+  for (size_t i = 0; i < neural_terms_.size(); ++i) {
+    const auto& nt = neural_terms_[i];
+    const auto& nb = neural_bins[i];
+    w.Write(nt.weight);
+    w.Write(static_cast<uint32_t>(nt.num_col_indices.size()));
+    w.Write(static_cast<uint32_t>(nt.cat_col_indices.size()));
+    if (!nt.num_col_indices.empty()) {
+      w.WriteArray(nt.num_col_indices.data(), nt.num_col_indices.size());
+    }
+    if (!nt.cat_col_indices.empty()) {
+      w.WriteArray(nt.cat_col_indices.data(), nt.cat_col_indices.size());
+    }
+    w.Write(static_cast<uint64_t>(nb.size()));
+    if (!nb.empty()) {
+      w.WriteBytes(reinterpret_cast<const char*>(nb.data()), nb.size());
+    }
+  }
+
+  const auto& buf = w.buffer();
+  std::string out(buf.data(), buf.size());
+  const uint64_t total_payload_bytes = static_cast<uint64_t>(out.size());
+  std::memcpy(&out[8], &total_payload_bytes, sizeof(uint64_t));
+  return out;
+}
+
 bool CompositeBoosting::LoadModelFromBinary(const char* buffer, size_t len) {
-  if (buffer == nullptr || len < 4 || std::memcmp(buffer, kBinaryMagic, 4) != 0) {
+  ResetAllFields();
+  if (buffer == nullptr || len < 8 || std::memcmp(buffer, kBinaryMagic, 4) != 0) {
     Log::Fatal("CompositeBoosting: not a valid FLCC composite binary model (bad magic)");
   }
+  uint32_t version = 0;
+  std::memcpy(&version, buffer + 4, sizeof(uint32_t));
+  if (version == kBinaryVersion) {
+    return LoadModelFromBinaryV2(buffer, len);
+  }
+  if (version != kBinaryVersionV1) {
+    Log::Fatal("CompositeBoosting: unsupported FLCC binary version %u (expected 1 or %u)",
+               version, kBinaryVersion);
+  }
+
   FALB::ByteReader r(buffer, len);
-  size_t off = 4;
+  size_t off = 8;
   auto read_pod = [&](auto* dst, const char* what) {
     const auto view = r.View<std::decay_t<decltype(*dst)>>(off, 1, what);
     *dst = view[0];
     off += sizeof(*dst);
   };
-  uint32_t version = 0;
   uint32_t kind_u32 = 0;
   uint8_t clip_u8 = 0, pad_u8 = 0;
   uint16_t pad_u16 = 0;
   uint32_t obj_len = 0, w_len = 0, top_len = 0;
   uint64_t p_len = 0, s_len = 0;
 
-  read_pod(&version, "version");
-  if (version != kBinaryVersion) {
-    Log::Fatal("CompositeBoosting: unsupported FLCC binary version %u (expected %u)", version, kBinaryVersion);
-  }
   read_pod(&kind_u32, "kind");
   if (kind_u32 != static_cast<uint32_t>(CompositeKind::kAdditiveResidual) &&
       kind_u32 != static_cast<uint32_t>(CompositeKind::kL2ResidualStack)) {
-    Log::Fatal("CompositeBoosting: unknown binary kind %u", kind_u32);
+    Log::Fatal("CompositeBoosting: unknown v1 binary kind %u", kind_u32);
   }
   kind_ = static_cast<CompositeKind>(kind_u32);
   read_pod(&num_raw_features_, "num_raw_features");
@@ -1188,14 +2382,16 @@ bool CompositeBoosting::LoadModelFromBinary(const char* buffer, size_t len) {
   objective_str_.assign(r.Bytes(off, obj_len, "objective_str"), obj_len);
   off += obj_len;
 
-  l2_weights_.resize(w_len);
   if (w_len > 0) {
-    r.View<double>(off, w_len, "l2_weights").CopyTo(l2_weights_.data());
+    const auto w_view = r.View<double>(off, w_len, "l2_weights");
+    l2_weights_.resize(w_len);
+    w_view.CopyTo(l2_weights_.data());
     off += static_cast<size_t>(w_len) * sizeof(double);
   }
-  l2_top_col_indices_.resize(top_len);
   if (top_len > 0) {
-    r.View<int32_t>(off, top_len, "l2_top_col_indices").CopyTo(l2_top_col_indices_.data());
+    const auto top_view = r.View<int32_t>(off, top_len, "l2_top_col_indices");
+    l2_top_col_indices_.resize(top_len);
+    top_view.CopyTo(l2_top_col_indices_.data());
     off += static_cast<size_t>(top_len) * sizeof(int32_t);
   }
 
@@ -1226,14 +2422,262 @@ bool CompositeBoosting::LoadModelFromBinary(const char* buffer, size_t len) {
   return true;
 }
 
+bool CompositeBoosting::LoadModelFromBinaryV2(const char* buffer, size_t len) {
+  constexpr size_t kV2HeaderSize = 112;
+  if (len < kV2HeaderSize) {
+    Log::Fatal("CompositeBoosting (v2): truncated FLCC v2 header (%zu < %zu bytes)", len, kV2HeaderSize);
+  }
+  uint64_t total_payload_bytes = 0;
+  std::memcpy(&total_payload_bytes, buffer + 8, sizeof(uint64_t));
+  if (total_payload_bytes < kV2HeaderSize || total_payload_bytes > static_cast<uint64_t>(len)) {
+    Log::Fatal("CompositeBoosting (v2): invalid total_payload_bytes %" PRIu64 " (buffer len=%zu)",
+               total_payload_bytes, len);
+  }
+  FALB::ByteReader r(buffer, static_cast<size_t>(total_payload_bytes));
+  size_t off = 16;
+  auto read_pod = [&](auto* dst, const char* what) {
+    const auto view = r.View<std::decay_t<decltype(*dst)>>(off, 1, what);
+    *dst = view[0];
+    off += sizeof(*dst);
+  };
+
+  uint32_t kind_u32 = 0;
+  uint8_t clip_u8 = 0, rff_u8 = 0;
+  uint16_t reserved = 0;
+  uint32_t obj_len = 0, ci_len = 0, n_log1p = 0, n_neural = 0, n_fnames = 0, reserved2 = 0;
+  uint64_t p_len = 0, s_len = 0;
+
+  read_pod(&kind_u32, "kind");
+  if (kind_u32 != static_cast<uint32_t>(CompositeKind::kHybridAdditive)) {
+    Log::Fatal("CompositeBoosting (v2): unsupported FLCC v2 kind %u", kind_u32);
+  }
+  kind_ = static_cast<CompositeKind>(kind_u32);
+  read_pod(&num_raw_features_, "num_raw_features");
+  read_pod(&num_class_, "num_class");
+  read_pod(&clip_u8, "has_clip_bounds");
+  read_pod(&rff_u8, "has_rff");
+  read_pod(&reserved, "reserved");
+  if ((clip_u8 != 0 && clip_u8 != 1) || (rff_u8 != 0 && rff_u8 != 1) || reserved != 0) {
+    Log::Fatal("CompositeBoosting (v2): invalid header flags/reserved bits");
+  }
+  has_clip_bounds_ = (clip_u8 != 0);
+  read_pod(&clip_lo_, "clip_lo");
+  read_pod(&clip_hi_, "clip_hi");
+  read_pod(&linear_weight_, "linear_weight");
+  read_pod(&hybrid_scalar_intercept_, "scalar_intercept");
+  read_pod(&temperature_, "temperature");
+  read_pod(&obj_len, "obj_len");
+  read_pod(&ci_len, "class_intercepts_len");
+  read_pod(&n_log1p, "num_log1p_terms");
+  read_pod(&n_neural, "num_neural_terms");
+  read_pod(&n_fnames, "num_feature_names");
+  read_pod(&reserved2, "reserved2");
+  read_pod(&p_len, "primary_len");
+  read_pod(&s_len, "secondary_len");
+
+  if (reserved2 != 0) {
+    Log::Fatal("CompositeBoosting (v2): non-zero reserved2 field %u", reserved2);
+  }
+  if (num_raw_features_ <= 0 || num_raw_features_ > kMaxRawFeatures) {
+    Log::Fatal("CompositeBoosting (v2): num_raw_features (%d) out of range", num_raw_features_);
+  }
+  if (num_class_ <= 0 || num_class_ > 64) {
+    Log::Fatal("CompositeBoosting (v2): num_class (%d) out of range", num_class_);
+  }
+  if (obj_len > 4096) {
+    Log::Fatal("CompositeBoosting (v2): objective_str length (%u) exceeds limit", obj_len);
+  }
+  if (ci_len != 0 && ci_len != static_cast<uint32_t>(num_class_)) {
+    Log::Fatal("CompositeBoosting (v2): class_intercepts_len (%u) must be 0 or num_class (%d)", ci_len, num_class_);
+  }
+  if (n_log1p > kMaxHybridTerms || n_neural > kMaxHybridTerms) {
+    Log::Fatal("CompositeBoosting (v2): term count exceeds limit (%u)", kMaxHybridTerms);
+  }
+  if (n_fnames != 0 && n_fnames != static_cast<uint32_t>(num_raw_features_)) {
+    Log::Fatal("CompositeBoosting (v2): num_feature_names (%u) must be 0 or num_raw_features (%d)",
+               n_fnames, num_raw_features_);
+  }
+
+  objective_str_.assign(r.Bytes(off, obj_len, "objective_str"), obj_len);
+  off += obj_len;
+
+  hybrid_class_intercepts_.resize(ci_len);
+  if (ci_len > 0) {
+    r.View<double>(off, ci_len, "class_intercepts").CopyTo(hybrid_class_intercepts_.data());
+    off += static_cast<size_t>(ci_len) * sizeof(double);
+  }
+
+  std::vector<std::string> parsed_fnames;
+  if (n_fnames > 0) {
+    parsed_fnames.reserve(n_fnames);
+    for (uint32_t i = 0; i < n_fnames; ++i) {
+      uint32_t fn_len = 0;
+      read_pod(&fn_len, "feature_name_len");
+      if (fn_len > 4096) {
+        Log::Fatal("CompositeBoosting (v2): feature name length (%u) exceeds limit", fn_len);
+      }
+      const char* fn_ptr = r.Bytes(off, fn_len, "feature_name");
+      off += fn_len;
+      parsed_fnames.emplace_back(fn_ptr, fn_len);
+    }
+  }
+
+  if (p_len > 0) {
+    const char* p_bytes = r.Bytes(off, p_len, "primary_falb");
+    off += static_cast<size_t>(p_len);
+    primary_.reset(new GBDT());
+    if (!primary_->LoadModelFromBinary(p_bytes, static_cast<size_t>(p_len))) {
+      Log::Fatal("CompositeBoosting (v2): failed loading primary FALB payload");
+    }
+  }
+  if (s_len > 0) {
+    const char* s_bytes = r.Bytes(off, s_len, "secondary_falb");
+    off += static_cast<size_t>(s_len);
+    secondary_.reset(new GBDT());
+    if (!secondary_->LoadModelFromBinary(s_bytes, static_cast<size_t>(s_len))) {
+      Log::Fatal("CompositeBoosting (v2): failed loading secondary FALB payload");
+    }
+  }
+
+  log1p_terms_.reserve(n_log1p);
+  for (uint32_t i = 0; i < n_log1p; ++i) {
+    HybridLog1pTerm lt;
+    uint64_t l_len = 0;
+    read_pod(&lt.weight, "log1p_weight");
+    read_pod(&lt.smearing, "log1p_smearing");
+    read_pod(&lt.z_lo, "log1p_z_lo");
+    read_pod(&lt.z_hi, "log1p_z_hi");
+    read_pod(&l_len, "log1p_falb_len");
+    if (l_len == 0) {
+      Log::Fatal("CompositeBoosting (v2): empty log1p FALB payload");
+    }
+    const char* l_bytes = r.Bytes(off, l_len, "log1p_falb");
+    off += static_cast<size_t>(l_len);
+    lt.booster.reset(new GBDT());
+    if (!lt.booster->LoadModelFromBinary(l_bytes, static_cast<size_t>(l_len))) {
+      Log::Fatal("CompositeBoosting (v2): failed loading log1p FALB payload");
+    }
+    log1p_terms_.push_back(std::move(lt));
+  }
+
+  if (rff_u8 != 0) {
+    auto rt = std::make_unique<HybridRFFTerm>();
+    uint32_t n_cols = 0;
+    uint64_t rff_len = 0;
+    read_pod(&rt->weight, "rff_weight");
+    read_pod(&n_cols, "rff_num_cols");
+    if (n_cols == 0 || n_cols > static_cast<uint32_t>(rff_detail::kMaxTotalFeatures)) {
+      Log::Fatal("CompositeBoosting (v2): invalid rff_num_cols %u", n_cols);
+    }
+    rt->col_indices.resize(n_cols);
+    r.View<int32_t>(off, n_cols, "rff_col_indices").CopyTo(rt->col_indices.data());
+    off += static_cast<size_t>(n_cols) * sizeof(int32_t);
+    read_pod(&rff_len, "rff_bytes_len");
+    if (rff_len == 0) {
+      Log::Fatal("CompositeBoosting (v2): empty RFF payload");
+    }
+    const char* rff_ptr = r.Bytes(off, rff_len, "rff_bytes");
+    off += static_cast<size_t>(rff_len);
+    rt->model = RFFKernelModelData::FromBytes(reinterpret_cast<const uint8_t*>(rff_ptr),
+                                              static_cast<int64_t>(rff_len));
+    rff_term_ = std::move(rt);
+  }
+
+  neural_terms_.reserve(n_neural);
+  for (uint32_t i = 0; i < n_neural; ++i) {
+    HybridNeuralTerm nt;
+    uint32_t n_num_cols = 0, n_cat_cols = 0;
+    uint64_t nt_len = 0;
+    read_pod(&nt.weight, "neural_weight");
+    read_pod(&n_num_cols, "neural_n_num_cols");
+    read_pod(&n_cat_cols, "neural_n_cat_cols");
+    if (n_num_cols > static_cast<uint32_t>(NeuralTabularModelData::kMaxDIn) ||
+        n_cat_cols > static_cast<uint32_t>(NeuralTabularModelData::kMaxDIn)) {
+      Log::Fatal("CompositeBoosting (v2): neural column count exceeds limit");
+    }
+    nt.num_col_indices.resize(n_num_cols);
+    if (n_num_cols > 0) {
+      r.View<int32_t>(off, n_num_cols, "neural_num_col_indices").CopyTo(nt.num_col_indices.data());
+      off += static_cast<size_t>(n_num_cols) * sizeof(int32_t);
+    }
+    nt.cat_col_indices.resize(n_cat_cols);
+    if (n_cat_cols > 0) {
+      r.View<int32_t>(off, n_cat_cols, "neural_cat_col_indices").CopyTo(nt.cat_col_indices.data());
+      off += static_cast<size_t>(n_cat_cols) * sizeof(int32_t);
+    }
+    read_pod(&nt_len, "neural_bytes_len");
+    if (nt_len == 0) {
+      Log::Fatal("CompositeBoosting (v2): empty neural payload");
+    }
+    const char* nt_ptr = r.Bytes(off, nt_len, "neural_bytes");
+    off += static_cast<size_t>(nt_len);
+    nt.model = NeuralTabularModelData::FromBytes(reinterpret_cast<const uint8_t*>(nt_ptr),
+                                                 static_cast<int64_t>(nt_len));
+    neural_terms_.push_back(std::move(nt));
+  }
+
+  if (off != static_cast<size_t>(total_payload_bytes)) {
+    Log::Fatal("CompositeBoosting (v2): unconsumed bytes inside FLCC v2 payload (consumed %zu, expected %" PRIu64 ")",
+               off, total_payload_bytes);
+  }
+
+  ValidateState();
+  InitObjectiveFromString();
+  if (!parsed_fnames.empty()) {
+    feature_names_ = std::move(parsed_fnames);
+  } else {
+    const GBDT* schema_ref = primary_.get();
+    if (schema_ref == nullptr) schema_ref = secondary_.get();
+    if (schema_ref == nullptr && !log1p_terms_.empty()) schema_ref = log1p_terms_[0].booster.get();
+    feature_names_ = ExtractRawFeatureNames(schema_ref, num_raw_features_);
+  }
+  return true;
+}
+
 std::unique_ptr<Boosting> CompositeBoosting::Clone(int start_iteration, int num_iteration) const {
   (void)ResolvePredictRange(start_iteration, num_iteration, false);
   if (kind_ == CompositeKind::kAdditiveResidual) {
     return CreateAdditive(primary_.get(), secondary_.get(), has_clip_bounds_, clip_lo_, clip_hi_,
                           fallback_intercept_, objective_str_);
   }
-  return CreateL2Stack(primary_.get(), secondary_.get(), l2_weights_, l2_intercept_, sig_scale_,
-                       l2_top_col_indices_, objective_str_);
+  if (kind_ == CompositeKind::kL2ResidualStack) {
+    return CreateL2Stack(primary_.get(), secondary_.get(), l2_weights_, l2_intercept_, sig_scale_,
+                         l2_top_col_indices_, objective_str_);
+  }
+  std::vector<HybridLog1pSpec> log_specs;
+  log_specs.reserve(log1p_terms_.size());
+  for (const auto& lt : log1p_terms_) {
+    HybridLog1pSpec sp;
+    sp.booster = lt.booster.get();
+    sp.weight = lt.weight;
+    sp.smearing = lt.smearing;
+    sp.z_lo = lt.z_lo;
+    sp.z_hi = lt.z_hi;
+    log_specs.push_back(sp);
+  }
+  HybridRFFSpec rff_sp;
+  const HybridRFFSpec* rff_ptr = nullptr;
+  if (rff_term_ != nullptr) {
+    rff_sp.model = rff_term_->model.get();
+    rff_sp.col_indices = rff_term_->col_indices;
+    rff_sp.weight = rff_term_->weight;
+    rff_ptr = &rff_sp;
+  }
+  std::vector<HybridNeuralSpec> nt_specs;
+  nt_specs.reserve(neural_terms_.size());
+  for (const auto& nt : neural_terms_) {
+    HybridNeuralSpec sp;
+    sp.model = nt.model.get();
+    sp.num_col_indices = nt.num_col_indices;
+    sp.cat_col_indices = nt.cat_col_indices;
+    sp.weight = nt.weight;
+    nt_specs.push_back(std::move(sp));
+  }
+  const bool is_bin = (num_class_ == 1 && Common::StartsWith(objective_str_, "binary"));
+  return CreateHybrid(num_raw_features_, primary_.get(), secondary_.get(), linear_weight_,
+                      has_clip_bounds_, clip_lo_, clip_hi_, log_specs, rff_ptr, nt_specs,
+                      hybrid_scalar_intercept_, hybrid_class_intercepts_, temperature_,
+                      is_bin, num_class_, objective_str_, feature_names_);
 }
 
 }  // namespace Falcata

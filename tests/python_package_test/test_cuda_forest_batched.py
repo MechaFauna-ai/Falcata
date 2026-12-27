@@ -169,6 +169,15 @@ def test_forest_batched_same_forest_cuda(objective, kind, quant_mode, shape, ext
         _assert_same(_train(params, plan, X, y, 13), want, X, name)
 
 
+def test_forest_batched_empty_class_cuda():
+    """An empty class is skipped: the group's trees still use their own class's error-feedback residuals."""
+    X, y = _data("multiclass")
+    y[y == 2] = 1
+    params = _params("multiclass", "fixedpoint", "prefix")
+    want = _md5(_train(params, OFF, X, y, 12)[0])
+    assert _md5(_train(params, GROUPS["auto"], X, y, 12)[0]) == want
+
+
 def test_forest_batched_readers_cuda():
     # validation and training metrics every round (the per-tree train score update with the tree's own slot and bag),
     # early stopping (the rounds grown ahead are dropped)

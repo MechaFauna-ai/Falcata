@@ -65,6 +65,30 @@ endif()
 
 project(falcata LANGUAGES C CXX)
 
+if(APPLE)
+  # CMAKE_OSX_ARCHITECTURES, when set, overrides the host architecture (cross and universal builds)
+  if(CMAKE_OSX_ARCHITECTURES)
+    set(FLC_APPLE_ARCHS "${CMAKE_OSX_ARCHITECTURES}")
+  else()
+    set(FLC_APPLE_ARCHS "${CMAKE_SYSTEM_PROCESSOR}")
+  endif()
+  if(FLC_APPLE_ARCHS MATCHES "x86_64|i386")
+    message(
+      FATAL_ERROR
+      "Intel Macs are not supported: Falcata on macOS requires Apple Silicon (M1 or newer), "
+      "but this build targets '${FLC_APPLE_ARCHS}'. On an Apple Silicon Mac, this means CMake or "
+      "Python is running under Rosetta: use arm64 versions of them."
+    )
+  endif()
+endif()
+
+if(APPLE AND CMAKE_CXX_COMPILER_ID STREQUAL "AppleClang")
+    set(FLC_USE_METAL_DEFAULT ON)
+else()
+    set(FLC_USE_METAL_DEFAULT OFF)
+endif()
+option(USE_METAL "Enable Apple Silicon Metal backend" ${FLC_USE_METAL_DEFAULT})
+
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
@@ -157,7 +181,7 @@ if(USE_SWIG)
       set(FLC_SWIG_DESTINATION_DIR "${CMAKE_CURRENT_BINARY_DIR}/ai/falcata/windows/x86_64")
       include_directories($ENV{JAVA_HOME}/include/win32)
   elseif(APPLE)
-      set(FLC_SWIG_DESTINATION_DIR "${CMAKE_CURRENT_BINARY_DIR}/ai/falcata/osx/x86_64")
+      set(FLC_SWIG_DESTINATION_DIR "${CMAKE_CURRENT_BINARY_DIR}/ai/falcata/osx/aarch64")
       include_directories($ENV{JAVA_HOME}/include/darwin)
   else()
       set(FLC_SWIG_DESTINATION_DIR "${CMAKE_CURRENT_BINARY_DIR}/ai/falcata/linux/x86_64")
@@ -415,11 +439,40 @@ if(USE_CUDA)
         endif()
         if(CUDAToolkit_VERSION VERSION_GREATER_EQUAL "12.8")
             list(APPEND CUDA_ARCHS "100")
+        endif()
+        if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64|ARM64)$")
+            # sm_110 is Jetson Thor (ARM64-only). It needs its own code: neither the cubins of another major
+            # version nor the compute_120 PTX below run on it. Ask nvcc, since toolkits before it lack the target.
+            execute_process(
+                COMMAND ${CMAKE_CUDA_COMPILER} --list-gpu-code
+                RESULT_VARIABLE _falcata_gpu_codes_rc
+                OUTPUT_VARIABLE _falcata_gpu_codes
+                ERROR_QUIET
+            )
+            if(NOT _falcata_gpu_codes_rc EQUAL 0)
+                message(
+                    WARNING
+                    "${CMAKE_CUDA_COMPILER} --list-gpu-code exited with ${_falcata_gpu_codes_rc}; "
+                    "cannot probe sm_110 (Jetson Thor) support"
+                )
+            elseif(_falcata_gpu_codes MATCHES "(^|[ \t\r\n])sm_110([ \t\r\n]|$)")
+                list(APPEND CUDA_ARCHS "110")
+            endif()
+        endif()
+        if(CUDAToolkit_VERSION VERSION_GREATER_EQUAL "12.8")
             list(APPEND CUDA_ARCHS "120")
         endif()
         # Generate PTX for the most recent architecture for forwards compatibility
         list(POP_BACK CUDA_ARCHS CUDA_LAST_SUPPORTED_ARCH)
         list(TRANSFORM CUDA_ARCHS APPEND "-real")
+        # Emit compute_110 PTX alongside sm_110 SASS so sm_11x Tegra derivatives can JIT
+        # (compute_120 PTX cannot JIT onto sm_11x). If 110 were the last arch, it was popped
+        # above and gets -real/-virtual below without duplication.
+        list(FIND CUDA_ARCHS "110-real" _sm110_idx)
+        if(_sm110_idx GREATER_EQUAL 0)
+            math(EXPR _sm110_ptx_idx "${_sm110_idx} + 1")
+            list(INSERT CUDA_ARCHS ${_sm110_ptx_idx} "110-virtual")
+        endif()
         list(APPEND CUDA_ARCHS "${CUDA_LAST_SUPPORTED_ARCH}-real" "${CUDA_LAST_SUPPORTED_ARCH}-virtual")
     endif()
     message(STATUS "CUDA_ARCHITECTURES: ${CUDA_ARCHS}")
@@ -536,6 +589,19 @@ if(USE_CUDA)
       set(CMAKE_CUDA_STANDARD 17)
       set(CMAKE_CUDA_STANDARD_REQUIRED ON)
     endif()
+endif()
+
+if(USE_METAL)
+    if(NOT APPLE)
+      message(FATAL_ERROR "USE_METAL=ON is only supported on Apple/macOS.")
+    endif()
+    if(NOT CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+      message(FATAL_ERROR "USE_METAL=ON requires AppleClang/Clang (Objective-C++ ARC); got ${CMAKE_CXX_COMPILER_ID}.")
+    endif()
+    enable_language(OBJCXX)
+    set(CMAKE_OBJCXX_STANDARD 17)
+    set(CMAKE_OBJCXX_STANDARD_REQUIRED ON)
+    add_definitions(-DUSE_METAL)
 endif()
 
 include(CheckCXXSourceCompiles)
@@ -656,6 +722,32 @@ if(UNIX OR MINGW OR CYGWIN)
   if(USE_WERROR AND NOT __BUILD_FOR_R)
       set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -Werror")
   endif()
+  if(USE_METAL)
+    set(
+      CMAKE_OBJCXX_FLAGS
+      "${CMAKE_OBJCXX_FLAGS} -fobjc-arc -pthread -Wextra -Wall -Wno-ignored-attributes"
+    )
+    set(
+      CMAKE_OBJCXX_FLAGS
+      "${CMAKE_OBJCXX_FLAGS} -Wno-unknown-pragmas -Wno-return-type -ffp-contract=off"
+    )
+    if(USE_DEBUG)
+      set(CMAKE_OBJCXX_FLAGS "${CMAKE_OBJCXX_FLAGS} -g -O0")
+    else()
+      set(CMAKE_OBJCXX_FLAGS "${CMAKE_OBJCXX_FLAGS} -O3 -funroll-loops")
+    endif()
+    if(NOT BUILD_STATIC_LIB)
+      set(CMAKE_OBJCXX_FLAGS "${CMAKE_OBJCXX_FLAGS} -fPIC")
+    endif()
+    if(USE_OPENMP)
+      set(CMAKE_OBJCXX_FLAGS "${CMAKE_OBJCXX_FLAGS} ${OpenMP_CXX_FLAGS}")
+    else()
+      set(CMAKE_OBJCXX_FLAGS "${CMAKE_OBJCXX_FLAGS} -Wno-unknown-pragmas -Wno-unused-private-field")
+    endif()
+    if(USE_WERROR AND NOT __BUILD_FOR_R)
+      set(CMAKE_OBJCXX_FLAGS "${CMAKE_OBJCXX_FLAGS} -Werror")
+    endif()
+  endif()
 endif()
 
 if(WIN32 AND MINGW)
@@ -711,36 +803,6 @@ if(USE_MPI)
   include_directories(${MPI_CXX_INCLUDE_PATH})
 endif()
 
-# zlib backs the FALB binary model format's compressed sections (space is the
-# point for an archived model). Prefer the system zlib (dynamic link keeps the
-# redistributable wheels portable); environments without dev headers (minimal
-# CI containers, stock Windows runners) fall back to a pinned static build.
-find_package(ZLIB)
-if(NOT ZLIB_FOUND)
-  message(STATUS "System zlib not found; building pinned static zlib 1.3.1 via FetchContent")
-  include(FetchContent)
-  set(ZLIB_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
-  set(SKIP_INSTALL_ALL ON CACHE BOOL "" FORCE)
-  # two independent hosts: a transient failure on one must not fail the build
-  # (the pinned SHA256 makes the mirror exactly as trustworthy as the origin)
-  fetchcontent_declare(
-    zlib_fallback
-    URL
-      https://github.com/madler/zlib/releases/download/v1.3.1/zlib-1.3.1.tar.gz
-      https://zlib.net/fossils/zlib-1.3.1.tar.gz
-    URL_HASH SHA256=9a93b2b7dfdac77ceba5a558a580e74667dd6fede4585b91eefb60f03b72df23
-  )
-  fetchcontent_makeavailable(zlib_fallback)
-  set_target_properties(zlibstatic PROPERTIES POSITION_INDEPENDENT_CODE ON)
-  target_include_directories(
-    zlibstatic
-    INTERFACE
-      $<BUILD_INTERFACE:${zlib_fallback_SOURCE_DIR}>
-      $<BUILD_INTERFACE:${zlib_fallback_BINARY_DIR}>
-  )
-  add_library(ZLIB::ZLIB ALIAS zlibstatic)
-endif()
-
 # Order the heaviest CPU TUs first so Ninja launches them at t=0 instead of
 # stranding them at the tail of parallel builds.
 set(
@@ -757,6 +819,7 @@ set(
       src/treelearner/feature_histogram.cpp
       src/boosting/boosting.cpp
       src/boosting/composite_boosting.cpp
+      src/boosting/ensemble_l2_stacker.cpp
       src/boosting/gbdt_model_binary.cpp
       src/boosting/gbdt_model_export.cpp
       src/boosting/gbdt_model_import.cpp
@@ -766,6 +829,7 @@ set(
       src/boosting/prediction_early_stop.cpp
       src/boosting/sample_strategy.cpp
       src/boosting/ensemble_imbalance.cpp
+      src/boosting/diverse_ensemble_planner.cpp
       src/boosting/ebm.cpp
       src/io/bin.cpp
       src/io/cat_ctr_transform.cpp
@@ -790,6 +854,7 @@ set(
       src/io/sparse_bin.cpp
       src/io/tomek_links.cpp
       src/io/train_share_states.cpp
+      src/io/zlib_codec.cpp
       src/metric/dcg_calculator.cpp
       src/network/linker_topo.cpp
       src/network/linkers_mpi.cpp
@@ -881,6 +946,7 @@ set(
       src/objective/cuda/cuda_multiclass_objective_lean_unweighted.cu
       src/objective/cuda/cuda_multiclass_objective_lean_weighted.cu
       src/objective/cuda/cuda_multi_quantile_objective.cu
+      src/objective/cuda/cuda_nccl_quantile_renew.cu
       src/objective/cuda/cuda_rank_objective.cu
       src/objective/cuda/cuda_regression_objective.cu
       src/objective/cuda/cuda_distributional_objective.cu
@@ -959,6 +1025,27 @@ if(USE_NCCL)
   list(APPEND FLC_CUDA_SOURCES src/boosting/cuda/nccl_gbdt.cpp src/cuda/nccl_shim.cpp)
 endif()
 
+set(
+    FLC_METAL_SOURCES
+      src/metal/metal_context.mm
+      src/treelearner/metal/metal_advanced_modes.mm
+      src/treelearner/metal/metal_tree_learner.mm
+      src/treelearner/metal/metal_vector_tree_learner.mm
+      src/treelearner/metal/metal_oblivious_tree.mm
+      src/boosting/metal/metal_predictor.mm
+      src/boosting/metal/metal_vector_predictor.mm
+      src/isolation/metal/metal_isolation_forest.mm
+      src/ebm/metal/metal_ebm.mm
+      src/survival/metal/metal_survival_forest.mm
+      src/causal/metal/metal_causal_forest.mm
+      src/catset/metal/metal_catset_forest.mm
+      src/io/metal/metal_oblique_transform.mm
+)
+
+if(USE_METAL)
+  list(APPEND FLC_SOURCES ${FLC_METAL_SOURCES})
+endif()
+
 if(USE_CUDA)
   # Schedule the longest CUDA device TUs before CXX sources so Ninja starts
   # them at t=0 alongside cmake_pch.hxx.gch instead of stranding them behind the
@@ -1021,6 +1108,9 @@ set(
     src/c_api_oblique.cpp
     src/c_api.cpp
     src/c_api_ensemble.cpp
+    src/boosting/ensemble_orchestrator.cpp
+    src/c_api_ensemble_orchestrator.cpp
+    src/c_api_ensemble_planner.cpp
     src/c_api_ensemble_select.cpp
     src/c_api_compressor.cpp
     src/compressor/auto_compressor.cpp
@@ -1034,8 +1124,8 @@ endif()
 add_library(falcata_capi_objs OBJECT ${API_SOURCES})
 
 add_library(falcata_objs OBJECT ${FLC_SOURCES})
-if(NOT __BUILD_FOR_R)
-  target_link_libraries(falcata_objs PUBLIC ZLIB::ZLIB)
+if(NOT __BUILD_FOR_R AND UNIX)
+  target_link_libraries(falcata_objs PUBLIC ${CMAKE_DL_LIBS})
 endif()
 
 if(BUILD_CLI)
@@ -1062,7 +1152,6 @@ endif()
 # LightGBM headers include openmp, cuda, R etc. headers,
 # thus PUBLIC is required for building _falcata_swig target.
 target_link_libraries(_falcata PUBLIC falcata_capi_objs falcata_objs)
-target_link_libraries(_falcata PUBLIC ZLIB::ZLIB)
 
 if(MSVC AND NOT __BUILD_FOR_R)
   set_target_properties(_falcata PROPERTIES OUTPUT_NAME "lib_falcata")
@@ -1153,6 +1242,10 @@ if(USE_CUDA)
   # src/cuda/nccl_shim.cpp), which is why the build needs neither a driver nor
   # the toolkit's link-time stub.
   target_link_libraries(falcata_objs PUBLIC ${CMAKE_DL_LIBS})
+endif()
+
+if(USE_METAL)
+  target_link_libraries(falcata_objs PUBLIC "-framework Metal" "-framework Foundation")
 endif()
 
 if(USE_CUDA)
@@ -1323,6 +1416,7 @@ if(BUILD_CPP_TEST)
       tests/cpp_tests/test_column_arrays.cpp
       tests/cpp_tests/test_colwise_iterators.cpp
       tests/cpp_tests/test_common.cpp
+      tests/cpp_tests/test_compilers.cpp
       tests/cpp_tests/test_csc_row_iterator.cpp
       tests/cpp_tests/test_csr_csc_bounds_and_empty.cpp
       tests/cpp_tests/test_dataset_constructor_init.cpp
@@ -1360,6 +1454,7 @@ if(BUILD_CPP_TEST)
       tests/cpp_tests/test_tree_add_prediction_score.cpp
       tests/cpp_tests/test_log.cpp
       tests/cpp_tests/test_main.cpp
+      tests/cpp_tests/test_metal_context.cpp
       tests/cpp_tests/test_metric_score_transfer_scope.cpp
       tests/cpp_tests/test_model_importers.cpp
       tests/cpp_tests/test_multi_val_sparse_bin.cpp
@@ -1371,12 +1466,17 @@ if(BUILD_CPP_TEST)
       tests/cpp_tests/test_nonquant_hist_cost.cpp
       tests/cpp_tests/test_cv_folds.cpp
       tests/cpp_tests/test_train_harness.cpp
+      tests/cpp_tests/test_colmajor_direct.cpp
+      tests/cpp_tests/test_cuda_device_tree.cpp
       tests/cpp_tests/test_oblique_transform.cpp
       tests/cpp_tests/test_embedded_oblique_booster.cpp
       tests/cpp_tests/test_ensemble_imbalance.cpp
+      tests/cpp_tests/test_ensemble_l2_stacker.cpp
+      tests/cpp_tests/test_ensemble_planner.cpp
       tests/cpp_tests/test_composite_boosting.cpp
       tests/cpp_tests/test_security_deserialization.cpp
       tests/cpp_tests/test_ensemble_selector.cpp
+      tests/cpp_tests/test_ensemble_orchestrator.cpp
       tests/cpp_tests/test_cat_ctr_pool.cpp
       tests/cpp_tests/test_cuda_feature_pool_transform.cpp
       tests/cpp_tests/test_vector_df_and_ensemble_cpu.cpp
@@ -1413,6 +1513,7 @@ if(BUILD_CPP_TEST)
       tests/cpp_tests/test_trees_to_dataframe.cpp
       tests/cpp_tests/test_update_many_iters.cpp
       tests/cpp_tests/test_xentropy_lambda.cpp
+      tests/cpp_tests/test_zlib_codec.cpp
       tests/cpp_tests/testutils.cpp
     )
   if(MSVC)
