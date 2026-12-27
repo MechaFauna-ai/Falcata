@@ -1973,7 +1973,7 @@ FALCATA_C_EXPORT int FLC_EnsembleTrainCPUEx2(
  * \param return_oof Non-zero to write out-of-fold predictions to ``out_oof_preds``.
  * \param oof_raw_score Non-zero to return raw margins instead of probabilities/transformed predictions.
  * \param valid_metric_kind Validation metric kind (0=l2, 1=rmse, 2=binary_logloss, 3=binary_focal, 6=multi_logloss, 7=multi_error, 9=binary_ap, 10=binary_auc).
- * \param time_limit_sec Wall-clock budget in seconds (``<= 0`` disables).
+ * \param time_limit_sec Wall-clock budget in seconds (``0`` = unlimited; must be finite and ``>= 0``).
  * \param out_boosters Output array of ``K`` newly allocated ``BoosterHandle``s.
  * \param out_best_iterations Optional length-``K`` output best iteration per member.
  * \param out_global_best_iteration Optional output global best iteration.
@@ -2131,7 +2131,7 @@ FALCATA_C_EXPORT int FLC_EnsembleTrainMetal(
  * \param return_oof Non-zero to write out-of-fold predictions to ``out_oof_preds``.
  * \param oof_raw_score Non-zero to return raw margins instead of probabilities/transformed predictions.
  * \param valid_metric_kind Validation metric kind (0=l2, 1=rmse, 2=binary_logloss, 3=binary_focal, 6=multi_logloss, 7=multi_error, 9=binary_ap, 10=binary_auc).
- * \param time_limit_sec Wall-clock budget in seconds (``<= 0`` disables).
+ * \param time_limit_sec Wall-clock budget in seconds (``0`` = unlimited; must be finite and ``>= 0``).
  * \param out_boosters Output array of ``K`` newly allocated ``BoosterHandle``s.
  * \param out_best_iterations Optional length-``K`` output best iteration per member.
  * \param out_global_best_iteration Optional output global best iteration.
@@ -3913,6 +3913,87 @@ FALCATA_C_EXPORT int FLC_EnsembleDiverseFamiliesAdaptiveEx(const char* task,
                                                            char* out_str);
 
 /*!
+ * \brief Extended ``FLC_EnsembleDiverseFamiliesAdaptiveEx`` with backend-aware family filtering.
+ *
+ * When ``device_type`` resolves to ``"metal"``, filters out families whose parameters are not supported
+ * by the native Metal tree learner (e.g., ``tree_growth="oblivious"``, non-``default_direction``
+ * ``missing_value_policy``) so C, R, and Python callers receive an identical usable catalog.
+ *
+ * \param task Task name (``"binary"``, ``"regression"``, or ``"multiclass"``).
+ * \param preset Preset name (``"fast"``, ``"standard"``, ``"automl"``, ``"max"``, or ``"tabarena"``).
+ * \param has_categoricals Non-zero if the dataset contains categorical features.
+ * \param include_oblique Non-zero to include oblique projection families.
+ * \param include_imbalanced Non-zero to append imbalanced binary families.
+ * \param na_rate Missing-value rate in ``[0, 1]``.
+ * \param n_rows Training row count (``0`` disables small-N scaling).
+ * \param nfold Cross-validation fold count.
+ * \param min_class_count Smallest class count for leaf-size capping (``0`` if regression/unused).
+ * \param default_num_boost_round Ensemble default boosting rounds.
+ * \param default_early_stopping_rounds Ensemble default early stopping patience.
+ * \param selector Optional selector name controlling ASL family gating (NULL or empty keeps ASL enabled).
+ * \param device_type Optional target device type (``"cpu"``, ``"cuda"``, ``"gpu"``, ``"metal"``, ``"auto"``, or NULL/empty).
+ * \param buffer_len Capacity in bytes of ``out_str`` (pass ``0`` to query required size via ``out_len``).
+ * \param[out] out_len Required byte length including trailing NUL terminator.
+ * \param[out] out_str Optional caller-allocated buffer receiving the JSON catalog.
+ * \return 0 when succeed, -1 when failure happens.
+ */
+FALCATA_C_EXPORT int FLC_EnsembleDiverseFamiliesAdaptiveEx2(const char* task,
+                                                            const char* preset,
+                                                            int has_categoricals,
+                                                            int include_oblique,
+                                                            int include_imbalanced,
+                                                            double na_rate,
+                                                            int64_t n_rows,
+                                                            int nfold,
+                                                            int64_t min_class_count,
+                                                            int default_num_boost_round,
+                                                            int default_early_stopping_rounds,
+                                                            const char* selector,
+                                                            const char* device_type,
+                                                            int64_t buffer_len,
+                                                            int64_t* out_len,
+                                                            char* out_str);
+
+/*!
+ * \brief Resolve and canonicalize a device type string (``"auto"`` -> ``"cuda"`` -> ``"metal"`` -> ``"cpu"``).
+ *
+ * Probes native CUDA and Metal runtime availability when ``device_type`` is ``"auto"`` (or NULL/empty),
+ * returning the resolved lowercase backend string (``"cuda"``, ``"metal"``, or ``"cpu"``). Explicit
+ * values (``"cpu"``, ``"cuda"``, ``"gpu"``, ``"metal"``) are validated and canonicalized to lowercase.
+ *
+ * \param device_type Requested device string (e.g. ``"auto"``, ``"cpu"``, ``"cuda"``, ``"gpu"``, ``"metal"``).
+ * \param buffer_len Capacity in bytes of ``out_str`` (pass ``0`` to query required size via ``out_len``).
+ * \param[out] out_len Required byte length including trailing NUL terminator.
+ * \param[out] out_str Optional caller-allocated buffer receiving the resolved device string.
+ * \return 0 when succeed, -1 when failure happens.
+ */
+FALCATA_C_EXPORT int FLC_ResolveDeviceType(const char* device_type,
+                                           int64_t buffer_len,
+                                           int64_t* out_len,
+                                           char* out_str);
+
+/*!
+ * \brief Resolve the effective training device for a single family/member parameter string.
+ *
+ * Resolves ``requested_device`` (including ``"auto"``) via ``FLC_ResolveDeviceType`` and, when the
+ * resolved backend is ``"metal"``, routes specs using Metal-unsupported options (such as
+ * ``linear_tree=true``, ``split_axis=sparse_oblique``, ``tree_growth=oblivious``, or
+ * ``missing_value_policy=local_imputation``) cleanly to ``"cpu"``.
+ *
+ * \param requested_device Requested ensemble device type (e.g. ``"auto"``, ``"metal"``, ``"cuda"``, ``"cpu"``).
+ * \param spec_params Parameter string (key=value whitespace-separated) for the candidate spec (may be NULL/empty).
+ * \param buffer_len Capacity in bytes of ``out_str`` (pass ``0`` to query required size via ``out_len``).
+ * \param[out] out_len Required byte length including trailing NUL terminator.
+ * \param[out] out_str Optional caller-allocated buffer receiving the resolved per-spec device string.
+ * \return 0 when succeed, -1 when failure happens.
+ */
+FALCATA_C_EXPORT int FLC_EnsembleResolveSpecDevice(const char* requested_device,
+                                                   const char* spec_params,
+                                                   int64_t buffer_len,
+                                                   int64_t* out_len,
+                                                   char* out_str);
+
+/*!
  * \brief Compute the adaptive histogram bin budget (``max_bin``) for a diverse ensemble dataset.
  *
  * On CPU (``is_cuda == 0``), returns 1023 for compact tables (``1 <= n_features <= 24`` and
@@ -3922,6 +4003,24 @@ FALCATA_C_EXPORT int FLC_EnsembleDiverseFamiliesAdaptiveEx(const char* task,
  * medium tables (``1 <= n_features <= 96`` and ``2000 <= n_rows <= 60000``), and 255 otherwise.
  */
 FALCATA_C_EXPORT int FLC_EnsembleAutoMaxBin(int64_t n_rows, int n_features, int is_cuda, int* out_max_bin);
+
+/*!
+ * \brief Device-aware adaptive histogram bin budget (``max_bin``) for a diverse ensemble dataset.
+ *
+ * Extends ``FLC_EnsembleAutoMaxBin`` to accept ``device_type`` (``"cpu"``, ``"cuda"``, ``"gpu"``,
+ * ``"metal"``, or ``"auto"``). On ``"metal"``, keeps ``max_bin = 255`` so numerical features stay on
+ * 8-bit Metal GPU histogram kernels instead of falling back to CPU wide-feature histograms.
+ *
+ * \param n_rows Training row count (>= 0).
+ * \param n_features Training feature count (>= 0).
+ * \param device_type Target device type string (NULL/empty defaults to ``"cpu"``).
+ * \param[out] out_max_bin Output recommended ``max_bin`` value.
+ * \return 0 when succeed, -1 when failure happens.
+ */
+FALCATA_C_EXPORT int FLC_EnsembleAutoMaxBinEx(int64_t n_rows,
+                                              int n_features,
+                                              const char* device_type,
+                                              int* out_max_bin);
 
 /*!
  * \brief Resolve ``nfold="auto"`` for a diverse ensemble given preset, row count, and rarest class count.
@@ -4071,6 +4170,37 @@ FALCATA_C_EXPORT int FLC_EnsembleSparsePrunedFamilies(const char* task,
                                                       char* out_str);
 
 /*!
+ * \brief Device-aware extension of ``FLC_EnsembleSparsePrunedFamilies`` filtering unsupported families
+ *        (e.g., oblivious trees on ``"metal"``) in the C++ core.
+ *
+ * \param task Ensemble task (``"binary"``, ``"regression"``, or ``"multiclass"``).
+ * \param preset Ensemble preset (``"fast"``, ``"standard"``, ``"automl"``, ``"max"``, or ``"tabarena"``).
+ * \param include_imbalanced Non-zero to also include imbalanced sparse-pruned families (requires ``task == "binary"``).
+ * \param n_rows Training row count for optional small-N leaf scaling (``0`` disables scaling).
+ * \param nfold Cross-validation fold count used for small-N scaling.
+ * \param min_class_count Rarest class count for small-N leaf cap (``0`` for regression).
+ * \param default_num_boost_round Ensemble default boosting rounds (must be ``> 0``).
+ * \param default_early_stopping_rounds Ensemble default early-stopping patience.
+ * \param device_type Target device type (``"cpu"``, ``"cuda"``, ``"gpu"``, ``"metal"``, ``"auto"``, or NULL/empty).
+ * \param buffer_len Output buffer capacity in bytes (0 to query required length).
+ * \param[out] out_len Required byte length including trailing NUL terminator.
+ * \param[out] out_str Output UTF-8 JSON buffer (nullable when querying length).
+ * \return 0 when succeed, -1 when failure happens.
+ */
+FALCATA_C_EXPORT int FLC_EnsembleSparsePrunedFamiliesEx(const char* task,
+                                                        const char* preset,
+                                                        int include_imbalanced,
+                                                        int64_t n_rows,
+                                                        int nfold,
+                                                        int64_t min_class_count,
+                                                        int default_num_boost_round,
+                                                        int default_early_stopping_rounds,
+                                                        const char* device_type,
+                                                        int64_t buffer_len,
+                                                        int64_t* out_len,
+                                                        char* out_str);
+
+/*!
  * \brief Return native C++ JSON catalog of interaction-masked (raw + CTR + group-by) GBDT families.
  *
  * Allows ``DiverseEnsemble`` to train clean raw-feature regularized families on the exact same
@@ -4102,6 +4232,35 @@ FALCATA_C_EXPORT int FLC_EnsembleNoInteractionFamilies(const char* task,
                                                        int64_t buffer_len,
                                                        int64_t* out_len,
                                                        char* out_str);
+
+/*!
+ * \brief Device-aware extension of ``FLC_EnsembleNoInteractionFamilies`` filtering unsupported families
+ *        for the resolved target device in the C++ core.
+ *
+ * \param task Task name (``"binary"``, ``"regression"``, or ``"multiclass"``).
+ * \param preset Preset name (``"fast"``, ``"standard"``, ``"automl"``, ``"max"``, or ``"tabarena"``).
+ * \param n_rows Training row count (0 disables small-N scaling).
+ * \param nfold Cross-validation fold count.
+ * \param min_class_count Minority class sample count (0 for regression).
+ * \param default_num_boost_round Default boosting round budget.
+ * \param default_early_stopping_rounds Default early-stopping patience.
+ * \param device_type Target device type (``"cpu"``, ``"cuda"``, ``"gpu"``, ``"metal"``, ``"auto"``, or NULL/empty).
+ * \param buffer_len Output buffer capacity in bytes (0 to query required length).
+ * \param[out] out_len Required byte length including trailing NUL terminator.
+ * \param[out] out_str Output UTF-8 JSON buffer (nullable when querying length).
+ * \return 0 when succeed, -1 when failure happens.
+ */
+FALCATA_C_EXPORT int FLC_EnsembleNoInteractionFamiliesEx(const char* task,
+                                                         const char* preset,
+                                                         int64_t n_rows,
+                                                         int nfold,
+                                                         int64_t min_class_count,
+                                                         int default_num_boost_round,
+                                                         int default_early_stopping_rounds,
+                                                         const char* device_type,
+                                                         int64_t buffer_len,
+                                                         int64_t* out_len,
+                                                         char* out_str);
 
 /*!
  * \brief Return native C++ JSON catalog of in-tree GPU/CPU supervised MHLD sparse oblique GBDT families.
@@ -4443,7 +4602,9 @@ FALCATA_C_EXPORT int FLC_EvaluateAutoCudaCost(int64_t nrow,
  * \param device_mode 0 = auto (cost-model routed: CUDA if chosen, else Metal if
  *                        ``FLC_BoosterChoosePredictDeviceMetal`` chooses it for row-major non-early-stop
  *                        inputs, else CPU),
- *                    1 = force CPU, 2 = force CUDA, 3 = force Metal
+ *                    1 = force CPU, 2 = force CUDA, 3 = force Metal (requires Metal device; falls back
+ *                        to CPU for column-major, early-stopping, or unsupported model types inside
+ *                        ``PredictMetal``)
  * \param deterministic Non-zero for bit-exact CPU parity on CUDA or Metal
  * \param cost_overrides Optional 10-double cost override array for CUDA routing (NULL uses canonical defaults)
  * \param[out] out_used_cuda Optional output receiving 1 if CUDA executed, else 0

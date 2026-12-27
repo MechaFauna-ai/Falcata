@@ -5152,6 +5152,10 @@ int FLC_BoostersPredictForMatMetal(int num_jobs,
   CHECK_NOTNULL(num_iteration);
   CHECK_NOTNULL(out_result);
   CHECK_NOTNULL(out_len);
+  if (data_type != C_API_DTYPE_FLOAT32 && data_type != C_API_DTYPE_FLOAT64) {
+    Log::Fatal("FLC_BoostersPredictForMatMetal: data_type must be C_API_DTYPE_FLOAT32 or C_API_DTYPE_FLOAT64, got %d",
+               data_type);
+  }
   Falcata::CheckDensePredictInput(data_type, 0);
 
   Config config;
@@ -5160,7 +5164,7 @@ int FLC_BoostersPredictForMatMetal(int num_jobs,
   } else {
     config = Config::ForPrediction(nullptr);
   }
-  config.deterministic = (deterministic != 0);
+  config.deterministic = config.deterministic || (deterministic != 0);
   OMP_SET_NUM_THREADS(config.num_threads);
 
   // Lock each distinct booster once in deterministic pointer order (deadlock-free across concurrent batches).
@@ -5541,6 +5545,9 @@ int FLC_BoosterPredictEnsembleAggMetal(BoosterHandle handle,
   if (nrow > static_cast<int64_t>(std::numeric_limits<int32_t>::max())) {
     Log::Fatal("%s: nrow (%" PRId64 ") exceeds int32 maximum", api_name, nrow);
   }
+  if (data_type != C_API_DTYPE_FLOAT32 && data_type != C_API_DTYPE_FLOAT64) {
+    Log::Fatal("%s: data_type must be C_API_DTYPE_FLOAT32 or C_API_DTYPE_FLOAT64, got %d", api_name, data_type);
+  }
   Falcata::CheckDensePredictInput(data_type, ncol);
   if (nrow > 0 && ncol > 0 && data == nullptr) {
     Log::Fatal("%s: input data pointer is null", api_name);
@@ -5575,7 +5582,7 @@ int FLC_BoosterPredictEnsembleAggMetal(BoosterHandle handle,
   } else {
     config = Config::ForPrediction(nullptr);
   }
-  config.deterministic = (deterministic != 0);
+  config.deterministic = config.deterministic || (deterministic != 0);
   OMP_SET_NUM_THREADS(config.num_threads);
 
   // Zero-scratch direct path when returning unmodified raw member margins.
@@ -5591,27 +5598,7 @@ int FLC_BoosterPredictEnsembleAggMetal(BoosterHandle handle,
     return 0;
   }
 
-  size_t in_elem_bytes = sizeof(float);
-  switch (data_type) {
-    case C_API_DTYPE_FLOAT64:
-      in_elem_bytes = sizeof(double);
-      break;
-    case C_API_DTYPE_FLOAT32:
-      in_elem_bytes = sizeof(float);
-      break;
-    case C_API_DTYPE_INT16:
-    case C_API_DTYPE_UINT16:
-    case C_API_DTYPE_FLOAT16:
-      in_elem_bytes = sizeof(uint16_t);
-      break;
-    case C_API_DTYPE_INT8:
-    case C_API_DTYPE_UINT8:
-      in_elem_bytes = sizeof(uint8_t);
-      break;
-    default:
-      Log::Fatal("%s: unsupported data_type %d", api_name, data_type);
-      break;
-  }
+  const size_t in_elem_bytes = (data_type == C_API_DTYPE_FLOAT64) ? sizeof(double) : sizeof(float);
 
   // Bound raw-margin scratch buffer to 64 MiB for row-major non-rank modes;
   // rank_mean requires all nrow rows at once and col-major cannot be sliced by contiguous row offsets.
@@ -5943,6 +5930,9 @@ int FLC_BoosterPredictForMatAuto(BoosterHandle handle,
     (void)deterministic;
     Log::Fatal("FLC_BoosterPredictForMatAuto: Metal prediction requested, but Falcata was not built with Metal support");
 #else
+    if (!Falcata::MetalPredictor::IsAvailable()) {
+      Log::Fatal("FLC_BoosterPredictForMatAuto: Metal prediction requested, but no Metal GPU device is available");
+    }
     if (nrow > static_cast<int64_t>(std::numeric_limits<int32_t>::max())) {
       Log::Fatal("FLC_BoosterPredictForMatAuto: Metal prediction nrow (%" PRId64 ") exceeds int32 maximum", nrow);
     }
@@ -5955,7 +5945,7 @@ int FLC_BoosterPredictForMatAuto(BoosterHandle handle,
     } else {
       metal_cfg = Config::ForPrediction(nullptr);
     }
-    metal_cfg.deterministic = (deterministic != 0);
+    metal_cfg.deterministic = metal_cfg.deterministic || (deterministic != 0);
     OMP_SET_NUM_THREADS(metal_cfg.num_threads);
     reinterpret_cast<Booster*>(handle)->PredictMetal(
         start_iteration, num_iteration, predict_type, data, data_type,

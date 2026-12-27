@@ -937,10 +937,34 @@ inline CpuEnsembleTrainResult TrainEnsembleHostOrMetal(
     }
   };
 
+  // Deterministic highest-member-index-wins OOF ownership per (oof_group, fold_id),
+  // matching CPU/CUDA merge semantics even when Metal releases finished members early.
+  std::vector<uint8_t> oof_is_owner(static_cast<size_t>(num_members), 0);
+  if (return_oof) {
+    std::unordered_map<uint64_t, int> last_owner;
+    for (int m = 0; m < num_members; ++m) {
+      if (members[static_cast<size_t>(m)].has_valid) {
+        const uint64_t key =
+            (static_cast<uint64_t>(static_cast<uint32_t>(specs[static_cast<size_t>(m)].oof_group)) << 32) |
+            static_cast<uint64_t>(static_cast<uint32_t>(specs[static_cast<size_t>(m)].fold_id));
+        last_owner[key] = m;
+      }
+    }
+    for (const auto& kv : last_owner) {
+      oof_is_owner[static_cast<size_t>(kv.second)] = 1;
+    }
+  }
+
   auto finalize_member = [&](int m, bool release_state) {
     auto& st = members[static_cast<size_t>(m)];
     if (st.finalized) {
       return;
+    }
+    if (st.boosting == nullptr) {
+      // Member was never started (e.g. deadline hit before round 1): build a lightweight 0-tree
+      // CPU handle without allocating Metal GPU buffers.
+      st.config.device_type = "cpu";
+      init_member(m);
     }
     int bi = 0;
     if (use_es_per_fold && st.has_valid && st.eff_es_rounds > 0) {
@@ -950,7 +974,7 @@ inline CpuEnsembleTrainResult TrainEnsembleHostOrMetal(
     }
     result.best_iterations[static_cast<size_t>(m)] = bi;
 
-    if (return_oof && st.has_valid) {
+    if (return_oof && st.has_valid && oof_is_owner[static_cast<size_t>(m)]) {
       const size_t group_offset =
           static_cast<size_t>(specs[static_cast<size_t>(m)].oof_group) * group_elems;
       const auto& vr = *st.valid_rows_ptr;
@@ -1041,13 +1065,16 @@ inline CpuEnsembleTrainResult TrainEnsembleHostOrMetal(
 
   if (use_sequential_metal) {
     slot_init_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_init_start).count();
+    double member_init_total_ms = 0.0;
     const auto t_loop_start = std::chrono::steady_clock::now();
     std::vector<int> member_iters(static_cast<size_t>(num_members), 0);
     for (int m = 0; m < num_members; ++m) {
       const auto t_mi0 = std::chrono::steady_clock::now();
       init_member(m);
       const auto t_mi1 = std::chrono::steady_clock::now();
-      slot_init_ms += std::chrono::duration<double, std::milli>(t_mi1 - t_mi0).count();
+      const double mi_ms = std::chrono::duration<double, std::milli>(t_mi1 - t_mi0).count();
+      slot_init_ms += mi_ms;
+      member_init_total_ms += mi_ms;
 
       auto& st = members[static_cast<size_t>(m)];
       const bool member_needs_valid_eval =
@@ -1122,10 +1149,13 @@ inline CpuEnsembleTrainResult TrainEnsembleHostOrMetal(
     }
     const double total_loop_ms =
         std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_loop_start).count();
-    train_ms = std::max(0.0, total_loop_ms);
+    train_ms = std::max(0.0, total_loop_ms - member_init_total_ms);
   } else {
-    for (int m = 0; m < num_members; ++m) {
-      init_member(m);
+    double lockstep_lazy_init_ms = 0.0;
+    if (!has_deadline) {
+      for (int m = 0; m < num_members; ++m) {
+        init_member(m);
+      }
     }
     const auto t_init_end = std::chrono::steady_clock::now();
     slot_init_ms = std::chrono::duration<double, std::milli>(t_init_end - t_init_start).count();
@@ -1147,6 +1177,7 @@ inline CpuEnsembleTrainResult TrainEnsembleHostOrMetal(
       }
       bool any_trained = false;
       bool mid_iter_timeout = false;
+      int timeout_break_m = num_members;
       double iter_metric_sum = 0.0;
       int iter_metric_cnt = 0;
 
@@ -1178,7 +1209,16 @@ inline CpuEnsembleTrainResult TrainEnsembleHostOrMetal(
         if (has_deadline && std::chrono::steady_clock::now() >= train_deadline) {
           time_limit_hit = true;
           mid_iter_timeout = true;
+          timeout_break_m = m;
           break;
+        }
+        if (st.boosting == nullptr) {
+          const auto t_mi0 = std::chrono::steady_clock::now();
+          init_member(m);
+          const auto t_mi1 = std::chrono::steady_clock::now();
+          const double mi_ms = std::chrono::duration<double, std::milli>(t_mi1 - t_mi0).count();
+          slot_init_ms += mi_ms;
+          lockstep_lazy_init_ms += mi_ms;
         }
         any_trained = true;
         if (use_shared_col) {
@@ -1249,17 +1289,19 @@ inline CpuEnsembleTrainResult TrainEnsembleHostOrMetal(
         break;
       }
       if (mid_iter_timeout) {
-        // Preserve partial-round metrics for members that finished this round (filling unrun members with NaN)
+        // Preserve partial-round metrics for members that finished this round (carrying forward
+        // last_metric for already-stopped members and filling interrupted members with NaN)
         // so best_iterations[m] <= completed_iters == valid_metrics.rows() always holds, without updating mean-ES.
         completed_iters = iter;
         if (need_valid_metrics && !result.valid_metrics.empty()) {
           const double kNan = std::numeric_limits<double>::quiet_NaN();
-          for (int m_rem = 0; m_rem < num_members; ++m_rem) {
+          for (int m_rem = timeout_break_m; m_rem < num_members; ++m_rem) {
             auto& st_rem = members[static_cast<size_t>(m_rem)];
-            if (!st_rem.stopped && !st_rem.finalized && st_rem.boosting != nullptr &&
-                st_rem.boosting->GetCurrentIteration() < iter) {
+            if (st_rem.has_valid) {
+              const bool already_done = st_rem.stopped || iter > st_rem.max_iters;
               result.valid_metrics[static_cast<size_t>(iter - 1) * static_cast<size_t>(num_members) +
-                                   static_cast<size_t>(m_rem)] = kNan;
+                                   static_cast<size_t>(m_rem)] =
+                  already_done ? st_rem.last_metric : kNan;
             }
           }
         }
@@ -1303,7 +1345,10 @@ inline CpuEnsembleTrainResult TrainEnsembleHostOrMetal(
         finalize_member(m, /*release_state=*/false);
       }
     }
-    train_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_train_start).count();
+    train_ms = std::max(
+        0.0,
+        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_train_start).count() -
+            lockstep_lazy_init_ms);
   }
 
   // Trim valid_metrics to completed_iters rows if stopped early.

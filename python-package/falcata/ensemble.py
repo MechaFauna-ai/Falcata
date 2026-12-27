@@ -21,9 +21,8 @@ from .basic import (
     FalcataError,
     _c_str,
     _ConfigAliases,
-    _cuda_predictor_usable,
-    _has_metal_predictor,
     _param_dict_to_str,
+    _resolve_device_type,
     _safe_call,
     _validate_params_if_strict,
 )
@@ -2465,18 +2464,15 @@ class Ensemble:
         if rounds <= 0:
             raise ValueError(f"num_boost_round must be > 0, got {rounds}")
         per_member_ov, override_classes = self._resolve_overrides()
-        dev_str = str(_get_param_by_aliases(self.params, "device_type", "cuda")).lower()
+        raw_dev = str(_get_param_by_aliases(self.params, "device_type", "cuda")).strip().lower()
         effective_params = dict(self.params)
-        if dev_str == "auto":
-            if _cuda_predictor_usable():
-                dev_str = "cuda"
-            elif _has_metal_predictor():
-                dev_str = "metal"
-            else:
-                dev_str = "cpu"
+        if raw_dev == "auto":
+            dev_str = _resolve_device_type(raw_dev)
             for alias in _ConfigAliases.get("device_type"):
                 effective_params.pop(alias, None)
             effective_params["device_type"] = dev_str
+        else:
+            dev_str = raw_dev
 
         ens_strict = _validate_params_if_strict(effective_params)
         for ov in per_member_ov:

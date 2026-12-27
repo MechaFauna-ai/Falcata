@@ -619,3 +619,80 @@ def test_metal_ensemble_train_c_api_wrapper_and_edge_cases() -> None:
     finally:
         for b in boosters:
             del b
+
+
+def test_metal_ensemble_shared_oof_owner_and_timeout_metrics() -> None:
+    """Verify deterministic highest-index OOF ownership and clean mid-round timeout valid_metrics."""
+    X, y = _make_regression(n=600, p=10, seed=91)
+    fids = (np.arange(len(y)) % 2).astype(np.uint8)
+    ds = flc.Dataset(X, label=y, params={"device_type": "metal", "verbose": -1}).construct()
+
+    # 1. Shared (oof_group=0, fold_id=0) across member 0 (max_iters=3) and member 1 (max_iters=15)
+    # under lockstep Metal (shared_feature_sampling=True): member 1 finishes AFTER member 0, and
+    # reverse case where member 0 finishes AFTER member 1 (max_iters=15 vs 3): highest index (1) MUST win!
+    res_oof = _run_ensemble_train_cuda(
+        train_set=ds,
+        base_params={
+            "objective": "regression",
+            "device_type": "metal",
+            "num_leaves": 15,
+            "feature_fraction": 0.8,
+            "deterministic": True,
+            "verbose": -1,
+        },
+        member_overrides=[{"learning_rate": 0.05}, {"learning_rate": 0.15}, {}],
+        member_row_policies=[_POLICY_FOLD_MASK, _POLICY_FOLD_MASK, _POLICY_FOLD_MASK],
+        member_fold_ids=[0, 0, 1],
+        member_row_params=[1.0, 1.0, 1.0],
+        member_row_stochastic=[1, 1, 1],
+        member_seeds=[10, 20, 30],
+        member_max_iterations=[15, 3, 15],
+        fold_ids=fids,
+        base_row_mult=None,
+        shared_feature_sampling=True,
+        num_boost_round=15,
+        early_stopping_rounds=0,
+        early_stopping_mode=0,
+        return_oof=True,
+        oof_raw_score=True,
+        valid_metric_kind=0,
+        use_metal=True,
+    )
+    oof = res_oof["oof_predictions"]
+    assert oof is not None
+    # Fold-0 OOF must match member 1 (highest index sharing group 0 / fold 0), NOT member 0!
+    b1_pred = res_oof["boosters"][1].predict(X[fids == 0], raw_score=True, device="cpu")
+    np.testing.assert_allclose(oof[fids == 0], b1_pred, atol=1e-6, rtol=1e-6)
+
+    # 2. Mid-round timeout with an already-capped member (member 1 has max_iters=1):
+    # final row of valid_metrics must NEVER leave an uninitialized 0.0 for an already-stopped member!
+    res_to = _run_ensemble_train_cuda(
+        train_set=ds,
+        base_params={"objective": "regression", "device_type": "metal", "num_leaves": 31, "verbose": -1},
+        member_overrides=[{}, {}, {}, {}],
+        member_row_policies=[_POLICY_FOLD_MASK] * 4,
+        member_fold_ids=[0, 1, 0, 1],
+        member_row_params=[1.0] * 4,
+        member_row_stochastic=[1] * 4,
+        member_seeds=[1, 2, 3, 4],
+        member_max_iterations=[200, 1, 200, 1],
+        fold_ids=fids,
+        base_row_mult=None,
+        shared_feature_sampling=False,
+        num_boost_round=200,
+        early_stopping_rounds=0,
+        early_stopping_mode=0,
+        return_oof=False,
+        oof_raw_score=True,
+        valid_metric_kind=0,
+        use_metal=True,
+        time_limit=0.05,
+    )
+    vm = res_to["valid_metrics"]
+    assert vm is not None
+    if res_to["completed_iterations"] >= 2:
+        # Members 1 and 3 stopped after iter 1; their final-row metric must equal their iter-1 metric (> 0.0), not 0.0.
+        assert vm[-1, 1] == vm[0, 1]
+        assert vm[-1, 3] == vm[0, 3]
+        assert vm[-1, 1] > 0.0
+        assert vm[-1, 3] > 0.0

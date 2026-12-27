@@ -5003,6 +5003,16 @@ def _has_metal_predictor() -> bool:
     return _METAL_PREDICTOR_USABLE
 
 
+def _resolve_device_type(device_type: Any) -> str:
+    """Resolve and canonicalize ``device_type`` via native C API ``FLC_ResolveDeviceType``."""
+    raw = "" if device_type is None else str(device_type)
+    out_len = ctypes.c_int64(0)
+    _safe_call(_LIB.FLC_ResolveDeviceType(_c_str(raw), ctypes.c_int64(0), ctypes.byref(out_len), None))
+    buf = ctypes.create_string_buffer(int(out_len.value))
+    _safe_call(_LIB.FLC_ResolveDeviceType(_c_str(raw), ctypes.c_int64(out_len.value), ctypes.byref(out_len), buf))
+    return buf.value.decode("utf-8")
+
+
 def _gpu_device_key(kwargs: Dict[str, Any]) -> int:
     """Return the ``gpu_device_id`` of a prediction's parameters, or -1 (the current device) when none is given."""
     for alias in _ConfigAliases.get("gpu_device_id"):
@@ -10412,13 +10422,14 @@ def predict_many(
     device: Optional[str] = None,
     **kwargs: Any,
 ) -> List[Any]:
-    """Predict with several boosters on the GPU (CUDA or Apple Silicon Metal), in as few launches as possible.
+    """Predict with several boosters on the GPU (CUDA or Apple Silicon Metal).
 
     Each job is one booster on one input, and gets exactly what
     ``booster.predict(data, device=..., start_iteration=..., num_iteration=..., raw_score=..., deterministic=...)``
-    returns for it. On CUDA, jobs share kernel launches in the default summation mode. On Apple Silicon
-    with a Metal build, ``device="metal"`` or ``device=None`` (when CUDA is unavailable) runs natively
-    through ``FLC_BoostersPredictForMatMetal``.
+    returns for it. On CUDA, jobs share kernel launches in the default summation mode (minimizing launch
+    overhead for many small predictions). On Apple Silicon with a Metal build, ``device="metal"`` or
+    ``device=None`` (when CUDA is unavailable) runs each job natively on the Metal GPU through
+    ``FLC_BoostersPredictForMatMetal`` with zero-copy unified-memory input reads.
 
     Parameters
     ----------

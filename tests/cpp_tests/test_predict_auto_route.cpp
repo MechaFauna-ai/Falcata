@@ -9,6 +9,7 @@
 #include <cmath>
 #include <cstdint>
 #include <limits>
+#include <string>
 #include <vector>
 
 #include "../../src/compressor/auto_compressor.hpp"
@@ -422,6 +423,48 @@ TEST(PredictAutoRoute, MetalAutoPredictManyAndEnsembleTrain) {
                                                  agg_out.data(), &agg_len),
               0);
     EXPECT_EQ(agg_len, kRows);
+    // Verify bit-exact parity against CPU raw prediction + FLC_EnsembleAggregatePredictions.
+    std::vector<double> raw_cpu(static_cast<size_t>(kRows) * 2, 0.0);
+    int64_t raw_len = 0;
+    ASSERT_EQ(FLC_BoosterPredictForMat(strided, X.data(), C_API_DTYPE_FLOAT32, kRows, kCols, 1,
+                                       C_API_PREDICT_RAW_SCORE, 0, -1, "", &raw_len, raw_cpu.data()),
+              0);
+    ASSERT_EQ(raw_len, static_cast<int64_t>(kRows) * 2);
+    std::vector<double> agg_cpu(kRows, 0.0);
+    ASSERT_EQ(FLC_EnsembleAggregatePredictions(raw_cpu.data(), kRows, 2, 0, 0, 0,
+                                               nullptr, nullptr, nullptr, 0, 0, nullptr, 1, agg_cpu.data()),
+              0);
+    for (int32_t i = 0; i < kRows; ++i) {
+      EXPECT_DOUBLE_EQ(agg_out[i], agg_cpu[i]);
+    }
+
+    // Native device resolution, auto max_bin, spec routing, and Metal-filtered family catalog.
+    int64_t dev_len = 0;
+    ASSERT_EQ(FLC_ResolveDeviceType("auto", 0, &dev_len, nullptr), 0);
+    std::string dev_buf(static_cast<size_t>(dev_len), '\0');
+    ASSERT_EQ(FLC_ResolveDeviceType("auto", dev_len, &dev_len, &dev_buf[0]), 0);
+    EXPECT_STREQ(dev_buf.c_str(), "metal");
+
+    int max_bin_metal = 0;
+    ASSERT_EQ(FLC_EnsembleAutoMaxBinEx(5000, 16, "metal", &max_bin_metal), 0);
+    EXPECT_EQ(max_bin_metal, 255);
+
+    int64_t spec_dev_len = 0;
+    ASSERT_EQ(FLC_EnsembleResolveSpecDevice("metal", "linear_tree=true num_leaves=15", 0, &spec_dev_len, nullptr), 0);
+    std::string spec_dev_buf(static_cast<size_t>(spec_dev_len), '\0');
+    ASSERT_EQ(FLC_EnsembleResolveSpecDevice("metal", "linear_tree=true num_leaves=15",
+                                            spec_dev_len, &spec_dev_len, &spec_dev_buf[0]), 0);
+    EXPECT_STREQ(spec_dev_buf.c_str(), "cpu");
+
+    int64_t fam_len = 0;
+    ASSERT_EQ(FLC_EnsembleDiverseFamiliesAdaptiveEx2("binary", "standard", 0, 1, 1, 0.2, 5000, 5, 500, 100, 20,
+                                                     "", "metal", 0, &fam_len, nullptr), 0);
+    std::string fam_json(static_cast<size_t>(fam_len), '\0');
+    ASSERT_EQ(FLC_EnsembleDiverseFamiliesAdaptiveEx2("binary", "standard", 0, 1, 1, 0.2, 5000, 5, 500, 100, 20,
+                                                     "", "metal", fam_len, &fam_len, &fam_json[0]), 0);
+    EXPECT_EQ(fam_json.find("oblivious"), std::string::npos);
+    EXPECT_EQ(fam_json.find("local_imputation"), std::string::npos);
+
     EXPECT_EQ(FLC_BoosterFree(strided), 0);
     EXPECT_EQ(FLC_BoosterFree(ens_b[0]), 0);
     EXPECT_EQ(FLC_BoosterFree(ens_b[1]), 0);
