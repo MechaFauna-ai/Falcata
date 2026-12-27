@@ -5516,6 +5516,47 @@ FALCATA_C_EXPORT int FLC_ObliqueTransformCUDA(const void* data,
                                               void* cuda_stream);
 
 /*!
+ * \brief Apply a sparse oblique projection pool on Apple Silicon Metal GPU.
+ *
+ * Computes the same robust-scaled sparse projections as ``FLC_ObliqueTransform`` using
+ * native Metal compute kernels over unified memory, writing the result to ``out``.
+ *
+ * \param data Pointer to element (0, 0) of the 2-D host input matrix
+ * \param data_type Input element type (same 9 dtypes supported by ``FLC_ObliqueTransform``)
+ * \param nrow Number of rows
+ * \param ncol Number of input columns
+ * \param row_stride Element stride between consecutive rows
+ * \param col_stride Element stride between consecutive columns
+ * \param num_proj Number of oblique projections to compute
+ * \param proj_offsets CSR offsets of length ``num_proj + 1``
+ * \param proj_cols Column indices of length ``proj_offsets[num_proj]``
+ * \param proj_weights Projection weights of length ``proj_offsets[num_proj]``
+ * \param center Per-feature robust center of length ``ncol``
+ * \param scale Per-feature robust scale of length ``ncol``
+ * \param copy_orig Non-zero to copy the ``ncol`` original columns before projections
+ * \param out_dtype Output element type (``C_API_DTYPE_FLOAT32`` or ``C_API_DTYPE_FLOAT64``)
+ * \param[out] out Pre-allocated C-contiguous host output buffer
+ * \param device_id Metal GPU device ordinal (>= 0)
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_ObliqueTransformMetal(const void* data,
+                                               int data_type,
+                                               int64_t nrow,
+                                               int32_t ncol,
+                                               int64_t row_stride,
+                                               int64_t col_stride,
+                                               int32_t num_proj,
+                                               const int64_t* proj_offsets,
+                                               const int32_t* proj_cols,
+                                               const float* proj_weights,
+                                               const float* center,
+                                               const float* scale,
+                                               int copy_orig,
+                                               int out_dtype,
+                                               void* out,
+                                               int device_id);
+
+/*!
  * \brief Fit a sparse oblique projection pool natively in C++ (with optional CUDA sample gather).
  *
  * Samples up to ``sample_rows`` distinct rows without replacement, computes per-feature
@@ -5832,6 +5873,50 @@ FALCATA_C_EXPORT int FLC_ObliqueTransformCUDARankGauss(const void* data,
                                                        void* out,
                                                        int device_id,
                                                        void* cuda_stream);
+
+/*!
+ * \brief Apply a sparse oblique projection pool with optional RankGauss tables on Apple Silicon Metal GPU.
+ *
+ * \param data Pointer to element (0, 0) of the 2-D host input matrix
+ * \param data_type Input element type (same 9 dtypes supported by ``FLC_ObliqueTransform``)
+ * \param nrow Number of rows
+ * \param ncol Number of input columns
+ * \param row_stride Element stride between consecutive rows
+ * \param col_stride Element stride between consecutive columns
+ * \param num_proj Number of oblique projections to compute
+ * \param proj_offsets CSR offsets of length ``num_proj + 1``
+ * \param proj_cols Column indices of length ``proj_offsets[num_proj]``
+ * \param proj_weights Projection weights of length ``proj_offsets[num_proj]``
+ * \param center Per-feature robust center of length ``ncol``
+ * \param scale Per-feature robust scale of length ``ncol``
+ * \param rg_offsets Optional CSR knot offsets of length ``ncol + 1`` (NULL to disable RankGauss)
+ * \param rg_knots_x Optional ascending x-knot coordinates
+ * \param rg_knots_z Optional non-decreasing z-knot values
+ * \param copy_orig Non-zero to copy the ``ncol`` original columns before projections
+ * \param out_dtype Output element type (``C_API_DTYPE_FLOAT32`` or ``C_API_DTYPE_FLOAT64``)
+ * \param[out] out Pre-allocated C-contiguous host output buffer
+ * \param device_id Metal GPU device ordinal (>= 0)
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_ObliqueTransformMetalRankGauss(const void* data,
+                                                        int data_type,
+                                                        int64_t nrow,
+                                                        int32_t ncol,
+                                                        int64_t row_stride,
+                                                        int64_t col_stride,
+                                                        int32_t num_proj,
+                                                        const int64_t* proj_offsets,
+                                                        const int32_t* proj_cols,
+                                                        const float* proj_weights,
+                                                        const float* center,
+                                                        const float* scale,
+                                                        const int64_t* rg_offsets,
+                                                        const float* rg_knots_x,
+                                                        const float* rg_knots_z,
+                                                        int copy_orig,
+                                                        int out_dtype,
+                                                        void* out,
+                                                        int device_id);
 
 /*!
  * \brief Attach an embedded sparse oblique projection pool directly to a Booster.

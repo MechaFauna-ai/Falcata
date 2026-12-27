@@ -69,6 +69,7 @@ from .basic import (
     _C_API_DTYPE_UINT16,
     FalcataError,
     _decode_native_text,
+    _has_metal_predictor,
 )
 from .compat import PANDAS_INSTALLED, pd_DataFrame
 from .libpath import _LIB
@@ -96,6 +97,8 @@ _FLC_OBLIQUE_TRANSFORM: Any = None
 _FLC_OBLIQUE_TRANSFORM_RANK_GAUSS: Any = None
 _FLC_OBLIQUE_TRANSFORM_CUDA: Any = None
 _FLC_OBLIQUE_TRANSFORM_CUDA_RANK_GAUSS: Any = None
+_FLC_OBLIQUE_TRANSFORM_METAL: Any = None
+_FLC_OBLIQUE_TRANSFORM_METAL_RANK_GAUSS: Any = None
 _FLC_OBLIQUE_POOL_FIT: Any = None
 _FLC_OBLIQUE_POOL_FIT_SUPERVISED: Any = None
 _FLC_OBLIQUE_POOL_FIT_RANK_GAUSS: Any = None
@@ -187,6 +190,47 @@ if environ.get("FALCATA_BUILD_DOC", "False") != "True":
         ctypes.c_int,
         ctypes.c_void_p,
     )(("FLC_ObliqueTransformCUDARankGauss", _LIB))
+    _FLC_OBLIQUE_TRANSFORM_METAL = ctypes.CFUNCTYPE(
+        ctypes.c_int,
+        ctypes.c_void_p,
+        ctypes.c_int,
+        ctypes.c_int64,
+        ctypes.c_int32,
+        ctypes.c_int64,
+        ctypes.c_int64,
+        ctypes.c_int32,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_void_p,
+        ctypes.c_int,
+    )(("FLC_ObliqueTransformMetal", _LIB))
+    _FLC_OBLIQUE_TRANSFORM_METAL_RANK_GAUSS = ctypes.CFUNCTYPE(
+        ctypes.c_int,
+        ctypes.c_void_p,
+        ctypes.c_int,
+        ctypes.c_int64,
+        ctypes.c_int32,
+        ctypes.c_int64,
+        ctypes.c_int64,
+        ctypes.c_int32,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_void_p,
+        ctypes.c_int,
+    )(("FLC_ObliqueTransformMetalRankGauss", _LIB))
     _FLC_OBLIQUE_POOL_FIT = ctypes.CFUNCTYPE(
         ctypes.c_int,
         ctypes.c_void_p,
@@ -1123,9 +1167,11 @@ class ObliquePool:
         return offsets, indices, weights_f32, center_f32, scale_f32
 
     def _transform_cpu_native(
-        self, matrix: np.ndarray, out_dtype: np.dtype, *, copy_orig: int = 1
+        self, matrix: np.ndarray, out_dtype: np.dtype, *, copy_orig: int = 1, use_metal: bool = False
     ) -> Optional[np.ndarray]:
-        if _FLC_OBLIQUE_TRANSFORM is None or matrix.ndim != 2:
+        fn_plain = _FLC_OBLIQUE_TRANSFORM_METAL if use_metal else _FLC_OBLIQUE_TRANSFORM
+        fn_rg = _FLC_OBLIQUE_TRANSFORM_METAL_RANK_GAUSS if use_metal else _FLC_OBLIQUE_TRANSFORM_RANK_GAUSS
+        if fn_plain is None or matrix.ndim != 2:
             return None
         if out_dtype == np.dtype(np.float32):
             out_dtype_code = _C_API_DTYPE_FLOAT32
@@ -1163,11 +1209,11 @@ class ObliquePool:
         out_cols = (p if copy_orig else 0) + self.num_projections
         augmented = np.empty((n, out_cols), dtype=out_dtype)
         if self.has_rank_gauss_:
-            assert _FLC_OBLIQUE_TRANSFORM_RANK_GAUSS is not None
+            assert fn_rg is not None
             rg_off, rg_x_f32, rg_z_f32 = _validate_rank_gauss_arrays(
                 p, self.rg_offsets_, self.rg_knots_x_, self.rg_knots_z_
             )
-            ret = _FLC_OBLIQUE_TRANSFORM_RANK_GAUSS(
+            ret = fn_rg(
                 mat_in.ctypes.data,
                 in_dtype_code,
                 n,
@@ -1189,7 +1235,7 @@ class ObliquePool:
                 0,
             )
         else:
-            ret = _FLC_OBLIQUE_TRANSFORM(
+            ret = fn_plain(
                 mat_in.ctypes.data,
                 in_dtype_code,
                 n,
@@ -1297,7 +1343,7 @@ class ObliquePool:
 
     # ---- applying ----
 
-    def transform(self, X: Any, dtype: Any = None, *, check_schema: bool = True) -> Any:
+    def transform(self, X: Any, dtype: Any = None, *, check_schema: bool = True, device: str = "cpu") -> Any:
         """Return X with the K projection columns appended (same device).
 
         A pandas input produces a DataFrame with its index and column names
@@ -1305,9 +1351,19 @@ class ObliquePool:
         transform-time DataFrame columns must match the fitted typed labels in
         the same order. Array inputs cannot prove their column order and are
         rejected unless ``check_schema=False`` explicitly opts out.
+
+        ``device`` may be ``'cpu'`` (default), ``'metal'`` (Apple Silicon Metal GPU),
+        ``'cuda'``, or ``'auto'`` (CUDA for device arrays, Metal on Apple Silicon, else CPU).
         """
         if self.feature_idx_ is None or self.weights_ is None:
             raise RuntimeError("pool is not fitted; call fit() or load()")
+        if not isinstance(device, str):
+            raise TypeError(f"device must be a string, got {type(device).__name__}")
+        dev_key = device.strip().lower()
+        if dev_key == "gpu":
+            dev_key = "cuda"
+        if dev_key not in ("cpu", "cuda", "metal", "auto"):
+            raise ValueError(f"Unknown device={device!r}; expected 'cpu', 'cuda', 'metal', or 'auto'")
         assert self.center_ is not None
         assert self.scale_ is not None
         if X.shape[1] != self.num_features_:
@@ -1355,16 +1411,20 @@ class ObliquePool:
             out_dtype = matrix.dtype
         else:
             out_dtype = np.dtype(np.float32)
-        augmented: Any = self._transform_cpu_native(matrix, out_dtype)
+        use_metal = (dev_key == "metal") or (dev_key == "auto" and _has_metal_predictor())
+        augmented: Any = self._transform_cpu_native(matrix, out_dtype, use_metal=use_metal)
         if augmented is None:
             # Explicit non-float32/float64 output dtype (e.g. float16, int) or exotic input dtype:
             # compute projections via the native engine in float32 (copy_orig=0) so RankGauss and
-            # median/IQR match CPU/CUDA bit-for-bit, then cast and concatenate with original columns.
+            # median/IQR match CPU/CUDA/Metal bit-for-bit, then cast and concatenate with original columns.
             mat_native = matrix if matrix.dtype.kind in "biuf" else np.ascontiguousarray(matrix, dtype=np.float32)
-            z_native = self._transform_cpu_native(mat_native, np.dtype(np.float32), copy_orig=0)
+            z_native = self._transform_cpu_native(mat_native, np.dtype(np.float32), copy_orig=0, use_metal=use_metal)
             if z_native is None:
                 z_native = self._transform_cpu_native(
-                    np.ascontiguousarray(matrix, dtype=np.float32), np.dtype(np.float32), copy_orig=0
+                    np.ascontiguousarray(matrix, dtype=np.float32),
+                    np.dtype(np.float32),
+                    copy_orig=0,
+                    use_metal=use_metal,
                 )
             if z_native is not None:
                 augmented = np.concatenate([np.asarray(matrix, dtype=out_dtype), z_native.astype(out_dtype)], axis=1)
@@ -1394,10 +1454,11 @@ class ObliquePool:
         y: Optional[Any] = None,
         supervised_fraction: float = 0.0,
         ridge_lambda: float = 10.0,
+        device: str = "cpu",
     ) -> Any:
         """Fit the pool on X and return X with the K z-columns appended."""
         return self.fit(X, y=y, supervised_fraction=supervised_fraction, ridge_lambda=ridge_lambda).transform(
-            X, dtype=dtype
+            X, dtype=dtype, device=device
         )
 
     def feature_names(self, base_names: Optional[List[str]] = None) -> List[str]:

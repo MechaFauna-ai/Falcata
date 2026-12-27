@@ -14,8 +14,10 @@
 %ignore FLC_BoosterPredictForColumnArraysFast;
 %ignore FLC_ObliqueTransform;
 %ignore FLC_ObliqueTransformCUDA;
+%ignore FLC_ObliqueTransformMetal;
 %ignore FLC_ObliqueTransformRankGauss;
 %ignore FLC_ObliqueTransformCUDARankGauss;
+%ignore FLC_ObliqueTransformMetalRankGauss;
 %ignore FLC_ObliquePoolFit;
 %ignore FLC_ObliquePoolFitSupervised;
 %ignore FLC_ObliquePoolFitRankGauss;

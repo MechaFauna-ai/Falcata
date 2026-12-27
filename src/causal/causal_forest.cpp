@@ -20,6 +20,7 @@
 #include <vector>
 
 #include "causal_split_math.hpp"
+#include "../metal/specialized_device.hpp"
 
 namespace Falcata {
 
@@ -1165,8 +1166,9 @@ void FitCausalForest(const float* data_row_major,
   model->default_aggregation = eff_cfg.default_aggregation;
   model->is_binary_treatment = vi.is_binary_raw ? 1 : 0;
   model->has_binary_arm = vi.has_binary_arm ? 1 : 0;
+  [[maybe_unused]] const SpecializedDevice resolved_dev = ResolveSpecializedDevice(eff_cfg.use_cuda, "FitCausalForest");
   model->device_id = eff_cfg.gpu_device_id;
-  model->trained_on_cuda = (eff_cfg.use_cuda != 0);
+  model->trained_on_cuda = (resolved_dev == SpecializedDevice::kCUDA);
   model->seed = eff_cfg.seed;
   model->y_offset = vi.y_offset;
   model->w_offset = vi.w_offset;
@@ -1174,13 +1176,16 @@ void FitCausalForest(const float* data_row_major,
 
   const uint8_t* arm_ptr = vi.has_binary_arm ? vi.arm_buf.data() : nullptr;
 
-  if (eff_cfg.use_cuda != 0) {
+  if (resolved_dev == SpecializedDevice::kCUDA) {
 #ifdef USE_CUDA
     FitCausalForestCUDA(binned, vi.y_centered.data(), vi.w_centered.data(), sample_weight, arm_ptr,
                         eff_cfg, vi.is_binary_raw, vi.has_binary_arm, vi.var_w_tol, model.get());
-#else
-    Log::Fatal("CausalForest: CUDA training requested, but Falcata was built without CUDA support.");
 #endif  // USE_CUDA
+  } else if (resolved_dev == SpecializedDevice::kMetal) {
+#ifdef USE_METAL
+    FitCausalForestMetal(binned, vi.y_centered.data(), vi.w_centered.data(), sample_weight, arm_ptr,
+                         eff_cfg, vi.is_binary_raw, vi.has_binary_arm, vi.var_w_tol, model.get());
+#endif  // USE_METAL
   } else {
     std::vector<LocalTree> trees(static_cast<size_t>(eff_cfg.num_trees));
     OMP_INIT_EX();
@@ -1222,20 +1227,20 @@ void PredictCausalForest(const CausalForestModel& model,
     Log::Fatal("CausalForest predict: invalid aggregation_mode (%d); expected -1, 0 (grf), or 1 (tree_mean).",
                aggregation_mode);
   }
-  if (use_cuda != 0) {
-#ifndef USE_CUDA
-    Log::Fatal("CausalForest predict: CUDA prediction requested, but Falcata was built without CUDA support.");
-#endif  // !USE_CUDA
-  }
+  [[maybe_unused]] const SpecializedDevice resolved_dev = ResolveSpecializedDevice(use_cuda, "PredictCausalForest");
   if (nrow == 0) {
     return;
   }
   CHECK_NOTNULL(data_row_major);
   CHECK_NOTNULL(out_cate);
-  if (use_cuda != 0) {
+  if (resolved_dev == SpecializedDevice::kCUDA) {
 #ifdef USE_CUDA
     PredictCausalForestCUDA(model, data_row_major, nrow, ncol, eff_agg, out_cate, out_std);
 #endif  // USE_CUDA
+  } else if (resolved_dev == SpecializedDevice::kMetal) {
+#ifdef USE_METAL
+    PredictCausalForestMetal(model, data_row_major, nrow, ncol, eff_agg, out_cate, out_std);
+#endif  // USE_METAL
   } else {
     PredictCausalForestCPU(model, data_row_major, nrow, ncol, eff_agg,
                            EffectiveThreads(num_threads), out_cate, out_std);
@@ -1306,11 +1311,7 @@ void EstimateCausalForestATE(const CausalForestModel& model,
   if (eff_agg != kCausalAggGRF && eff_agg != kCausalAggTreeMean) {
     Log::Fatal("CausalForest estimate_ate: invalid aggregation_mode (%d).", aggregation_mode);
   }
-  if (use_cuda != 0) {
-#ifndef USE_CUDA
-    Log::Fatal("CausalForest estimate_ate: CUDA requested, but Falcata was built without CUDA support.");
-#endif  // !USE_CUDA
-  }
+  [[maybe_unused]] const SpecializedDevice resolved_dev = ResolveSpecializedDevice(use_cuda, "EstimateCausalForestATE");
   CHECK_NOTNULL(out_ate);
 
   const double nan_val = CausalMath::CFNaN();
@@ -1328,11 +1329,16 @@ void EstimateCausalForestATE(const CausalForestModel& model,
   std::vector<double> tree_psi_sum;
   std::vector<int64_t> tree_valid_rows;
 
-  if (use_cuda != 0) {
+  if (resolved_dev == SpecializedDevice::kCUDA) {
 #ifdef USE_CUDA
     AccumulateATEInfluenceCUDA(model, data_row_major, nrow, ncol, eff_agg,
                                &cate_sum, &valid_rows, &tree_psi_sum, &tree_valid_rows);
 #endif  // USE_CUDA
+  } else if (resolved_dev == SpecializedDevice::kMetal) {
+#ifdef USE_METAL
+    AccumulateATEInfluenceMetal(model, data_row_major, nrow, ncol, eff_agg,
+                                &cate_sum, &valid_rows, &tree_psi_sum, &tree_valid_rows);
+#endif  // USE_METAL
   } else {
     AccumulateATEInfluenceCPU(model, data_row_major, nrow, ncol, eff_agg,
                               EffectiveThreads(num_threads),
