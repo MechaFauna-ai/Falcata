@@ -17,6 +17,8 @@
 
 #ifdef USE_CUDA
 
+#include <Falcata/era_split_math.h>
+
 #include <condition_variable>
 #include <cstdint>
 #include <mutex>
@@ -37,7 +39,8 @@ class FeatureParallelMergeState {
         rank_bufs_(num_ranks, nullptr),
         rank_cat_inner_(num_ranks, nullptr),
         rank_cat_real_(num_ranks, nullptr),
-        oblivious_cands_(static_cast<size_t>(num_ranks)) {}
+        oblivious_cands_(static_cast<size_t>(num_ranks)),
+        era_cands_(static_cast<size_t>(num_ranks)) {}
 
   int num_ranks() const { return num_ranks_; }
 
@@ -191,12 +194,28 @@ class FeatureParallelMergeState {
     Arrive(/*phase=*/7, depth, 0);
   }
 
+  void MergeEraSplit(const int rank, const int leaf_idx, EraSplitCandidate* cand) {
+    CHECK_GE(rank, 0);
+    CHECK_LT(rank, num_ranks_);
+    era_cands_[static_cast<size_t>(rank)] = *cand;
+    Arrive(/*phase=*/8, leaf_idx, 0);
+    EraSplitCandidate best;
+    for (int r = 0; r < num_ranks_; ++r) {
+      if (EraSplitIsBetter(era_cands_[static_cast<size_t>(r)], best)) {
+        best = era_cands_[static_cast<size_t>(r)];
+      }
+    }
+    *cand = best;
+    Arrive(/*phase=*/9, leaf_idx, 0);
+  }
+
  private:
   const int num_ranks_;
   std::vector<const std::vector<CUDASplitInfo>*> rank_bufs_;
   std::vector<const std::vector<std::vector<uint32_t>>*> rank_cat_inner_;
   std::vector<const std::vector<std::vector<int>>*> rank_cat_real_;
   std::vector<ObliviousCandidate> oblivious_cands_;
+  std::vector<EraSplitCandidate> era_cands_;
   CUDASplitInfo forced_split_info_;
   bool forced_split_valid_ = false;
   std::mutex mutex_;

@@ -1240,8 +1240,8 @@ void Config::CheckParamConflict(const std::unordered_map<std::string, std::strin
     if (!interaction_constraints.empty()) {
       Log::Fatal("era_split_mode=%s does not support interaction_constraints.", era_split_mode.c_str());
     }
-    if (num_gpu > 1 || num_machines > 1) {
-      Log::Fatal("era_split_mode=%s currently requires single-machine single-GPU or CPU training.",
+    if (num_machines > 1) {
+      Log::Fatal("era_split_mode=%s currently requires single-machine training.",
                  era_split_mode.c_str());
     }
     if (missing_value_policy != std::string("default_direction")) {
@@ -1923,8 +1923,8 @@ void Config::CheckParamConflict(const std::unordered_map<std::string, std::strin
     if (boosting != std::string("gbdt")) {
       Log::Fatal("objective=fairgbm is only supported with boosting=gbdt (got boosting=%s).", boosting.c_str());
     }
-    if (num_gpu > 1 || num_machines > 1) {
-      Log::Fatal("objective=fairgbm currently requires single-machine single-GPU or CPU training.");
+    if (num_machines > 1) {
+      Log::Fatal("objective=fairgbm currently requires single-machine training.");
     }
     if (trees_per_gradient > 1) {
       Log::Fatal("objective=fairgbm is not supported with trees_per_gradient > 1 (got %d).",
@@ -1950,9 +1950,6 @@ void Config::CheckParamConflict(const std::unordered_map<std::string, std::strin
   for (const auto& m : metric) {
     if (m == std::string("fpr_diff") || m == std::string("fnr_diff") ||
         m == std::string("equalized_odds_diff") || m == std::string("demographic_parity_diff")) {
-      if (num_gpu > 1) {
-        Log::Fatal("metric=%s is not supported with multi-GPU training (num_gpu=%d > 1).", m.c_str(), num_gpu);
-      }
       if (num_class > 1 || objective == std::string("multiclass") || objective == std::string("multiclassova") ||
           objective == std::string("multi_label") || objective == std::string("multi_regression") ||
           objective == std::string("multi_quantile") || objective == std::string("rmse_with_uncertainty") ||
@@ -1962,9 +1959,6 @@ void Config::CheckParamConflict(const std::unordered_map<std::string, std::strin
       }
     }
     if (m == std::string("era_corr") || m == std::string("era_sharpe")) {
-      if (num_gpu > 1) {
-        Log::Fatal("metric=%s is not supported with multi-GPU training (num_gpu=%d > 1).", m.c_str(), num_gpu);
-      }
       if (num_class > 1 || objective == std::string("multiclass") || objective == std::string("multiclassova") ||
           objective == std::string("multi_label") || objective == std::string("multi_regression") ||
           objective == std::string("multi_quantile") || objective == std::string("rmse_with_uncertainty") ||
@@ -1988,8 +1982,8 @@ void Config::CheckParamConflict(const std::unordered_map<std::string, std::strin
       Log::Fatal("%s is only supported with boosting=gbdt or dart (got boosting=%s).",
                  feat_name, boosting.c_str());
     }
-    if (num_gpu > 1 || num_machines > 1) {
-      Log::Fatal("%s currently requires single-machine single-GPU or CPU training.", feat_name);
+    if (num_machines > 1) {
+      Log::Fatal("%s currently requires single-machine training.", feat_name);
     }
     if (trees_per_gradient > 1) {
       Log::Fatal("%s is not supported with trees_per_gradient > 1 (got %d).",
@@ -2067,8 +2061,8 @@ void Config::CheckParamConflict(const std::unordered_map<std::string, std::strin
     if (honest) {
       Log::Fatal("pgbm_leaf_variance=true is not supported with honest=true.");
     }
-    if (num_gpu > 1 || num_machines > 1) {
-      Log::Fatal("pgbm_leaf_variance=true currently requires single-machine single-GPU or CPU training.");
+    if (num_machines > 1) {
+      Log::Fatal("pgbm_leaf_variance=true currently requires single-machine training.");
     }
     if (trees_per_gradient > 1) {
       Log::Fatal("pgbm_leaf_variance=true is not supported with trees_per_gradient > 1 (got %d).",
@@ -2088,11 +2082,6 @@ void Config::CheckMultiGPUBoostingSupport() const {
       Log::Fatal("Multi-GPU training (num_gpu=%d > 1) is only supported with boosting=gbdt, rf, or dart, "
                  "not boosting=%s; set num_gpu=1.",
                  num_gpu, boosting.c_str());
-    }
-    if (objective == std::string("distributional")) {
-      Log::Fatal("Multi-GPU training (num_gpu=%d > 1) is not supported with objective=distributional "
-                 "(requires single-GPU); set num_gpu=1.",
-                 num_gpu);
     }
   }
 }

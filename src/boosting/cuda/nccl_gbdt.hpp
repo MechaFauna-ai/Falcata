@@ -44,9 +44,7 @@ class NCCLGBDT: public GBDT_T {
  public:
   void Boosting() override;
 
-  void RefitTree(const int* /*tree_leaf_prediction*/, const size_t /*nrow*/, const size_t /*ncol*/) override {
-    Log::Fatal("RefitTree is not supported for NCCLGBDT.");
-  }
+  void RefitTree(const int* tree_leaf_prediction, const size_t nrow, const size_t ncol) override;
 
   bool TrainOneIter(const score_t* gradients, const score_t* hessians) override;
 
@@ -61,12 +59,12 @@ class NCCLGBDT: public GBDT_T {
 
   void SetRowMult(const uint8_t* row_mult, data_size_t num_data) override;
 
-  void ShuffleModels(int /*start_iter*/, int /*end_iter*/) override {
-    Log::Fatal("ShuffleModels is not supported for NCCLGBDT.");
-  }
+  void RollbackOneIter() override;
 
-  void MergeFrom(const Falcata::Boosting* /*other*/) override {
-    Log::Fatal("MergeFrom is not supported for NCCLGBDT.");
+  void ShuffleModels(int start_iter, int end_iter) override;
+
+  void MergeFrom(const Falcata::Boosting* other) override {
+    GBDT_T::MergeFrom(other);
   }
 
  private:
@@ -125,6 +123,12 @@ class NCCLGBDT: public GBDT_T {
 
   void GatherTrainingScoreToHost() const;
 
+  void RescoreModelsToRanksAndValid(const std::vector<double>* tree_weights = nullptr,
+                                    bool update_valid = true,
+                                    bool divide_by_iter = false);
+
+  void InitNCCLFeatureNeutralizers();
+
   void InitNCCLNesterovBuffers();
 
   void ScaleExistingModel(double factor) override;
@@ -143,7 +147,8 @@ class NCCLGBDT: public GBDT_T {
 
   static void TrainTreeLearnerThread(NCCLGBDTComponent* thread_data, const int class_id, const bool is_first_tree);
 
-  static void UpdateScoreThread(NCCLGBDTComponent* thread_data, const int cur_tree_id, const double shrinkage_rate);
+  static void UpdateScoreThread(NCCLGBDTComponent* thread_data, const int cur_tree_id,
+                                const double shrinkage_rate, const bool pgbm_leaf_variance);
 
   double BoostFromAverage(int class_id, bool update_scorer) override;
 
@@ -151,10 +156,6 @@ class NCCLGBDT: public GBDT_T {
 
   void UpdateScore(const Tree* /*tree*/, const int /*cur_tree_id*/) {
     Log::Fatal("UpdateScore is not supported for NCCLGBDT.");
-  }
-
-  void RollbackOneIter() override {
-    Log::Fatal("RollbackOneIter is not supported for NCCLGBDT.");
   }
 
   std::vector<double> EvalOneMetric(const Metric* metric, const double* score, const data_size_t num_data) const override;
@@ -177,6 +178,7 @@ class NCCLGBDT: public GBDT_T {
   std::vector<ncclComm_t> nccl_communicators_;
 
   std::vector<std::unique_ptr<NCCLGBDTComponent>> nccl_gbdt_components_;
+  std::unique_ptr<FeatureNeutralizer> global_feature_neutralizer_;
 
   /*! \brief the per-GPU training scores gathered by EvalOneMetric. Within one metric pass
    *  (GBDT::MetricScoreTransferScope) every training metric reads the same scores, so they are gathered once per

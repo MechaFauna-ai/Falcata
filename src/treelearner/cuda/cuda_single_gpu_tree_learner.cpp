@@ -8217,7 +8217,13 @@ Tree* CUDASingleGPUTreeLearner::Train(const score_t* gradients,
         cuda_data_partition_->cuda_leaf_data_start_mut(),
         cuda_data_partition_->cuda_leaf_data_end_mut(),
         cuda_data_partition_->cuda_leaf_num_data_mut(),
-        &era_leaf_starts, &era_leaf_counts, exec_stream);
+        &era_leaf_starts, &era_leaf_counts, exec_stream,
+        global_num_eras_, fp_merge_state_, fp_rank_,
+#ifdef USE_NCCL
+        fp_num_ranks_, nccl_communicator_);
+#else
+        fp_num_ranks_);
+#endif  // USE_NCCL
     if (static_cast<int>(leaf_data_start_.size()) < static_cast<int>(era_leaf_starts.size())) {
       leaf_data_start_.resize(era_leaf_starts.size(), 0);
       leaf_num_data_.resize(era_leaf_counts.size(), 0);
@@ -11549,7 +11555,12 @@ void LaunchComputePGBMLeafVarianceCUDA(const score_t* gradients,
                                        int num_leaves,
                                        double lambda_l2,
                                        cudaStream_t stream,
+#ifdef USE_NCCL
+                                       double* out_host_leaf_var,
+                                       ncclComm_t nccl_comm = nullptr);
+#else
                                        double* out_host_leaf_var);
+#endif  // USE_NCCL
 
 void CUDASingleGPUTreeLearner::ComputePGBMLeafVariance(Tree* tree) const {
   if (tree == nullptr || tree->num_leaves() <= 0 || gradients_ == nullptr || hessians_ == nullptr) {
@@ -11574,7 +11585,11 @@ void CUDASingleGPUTreeLearner::ComputePGBMLeafVariance(Tree* tree) const {
       cuda_data_partition_->cuda_data_indices(),
       cuda_data_partition_->cuda_leaf_data_start(),
       cuda_data_partition_->cuda_leaf_num_data(),
+#ifdef USE_NCCL
+      n_leaves, config_->lambda_l2, stream, leaf_var.data(), nccl_communicator_);
+#else
       n_leaves, config_->lambda_l2, stream, leaf_var.data());
+#endif  // USE_NCCL
   tree->SetLeafVar(std::move(leaf_var));
 }
 
@@ -11621,6 +11636,20 @@ Tree* CUDASingleGPUTreeLearner::FitByExistingTree(const Tree* old_tree, const sc
   // the device reduces the per-leaf gradient/hessian sums and row counts of the refit rows; the leaf outputs (L1,
   // max_delta_step, path smoothing toward the parent node's output, decay) are the CPU learner's, on the host
   LaunchReduceLeafStatKernel(gradients, hessians, num_leaves, refit_num_data_);
+#ifdef USE_NCCL
+  if (nccl_communicator_ != nullptr && num_leaves > 0) {
+    NCCLAllReduce<double>(cuda_leaf_gradient_stat_buffer_.RawDataReadOnly(),
+                          cuda_leaf_gradient_stat_buffer_.RawData(),
+                          static_cast<size_t>(num_leaves), ncclFloat64, ncclSum, nccl_communicator_, exec_stream);
+    NCCLAllReduce<double>(cuda_leaf_hessian_stat_buffer_.RawDataReadOnly(),
+                          cuda_leaf_hessian_stat_buffer_.RawData(),
+                          static_cast<size_t>(num_leaves), ncclFloat64, ncclSum, nccl_communicator_, exec_stream);
+    const ncclDataType_t ds_type = (sizeof(data_size_t) == 4) ? ncclInt32 : ncclInt64;
+    NCCLAllReduce<data_size_t>(cuda_leaf_count_stat_buffer_.RawDataReadOnly(),
+                               cuda_leaf_count_stat_buffer_.RawData(),
+                               static_cast<size_t>(num_leaves), ds_type, ncclSum, nccl_communicator_, exec_stream);
+  }
+#endif  // USE_NCCL
   std::vector<double> leaf_sum_grad(num_leaves, 0.0);
   std::vector<double> leaf_sum_hess(num_leaves, 0.0);
   std::vector<data_size_t> leaf_cnt(num_leaves, 0);
