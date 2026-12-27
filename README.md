@@ -387,8 +387,9 @@ notably, use Ninja (not the VS generator), and if `nvcc` rejects your MSVC as an
 
 ### Apple Silicon (Metal)
 
-On Apple Silicon macOS (`arm64` with AppleClang), CMake enables the native Metal
-backend by default (`USE_METAL=ON`, `OFF` on Intel macOS and other platforms).
+On macOS, Falcata requires Apple Silicon (M1 or newer); Intel Macs are not
+supported. With AppleClang, CMake enables the native Metal backend by default
+(`USE_METAL=ON`; `OFF` with other compilers and on other platforms).
 Embedded Metal Shading Language (MSL) kernels are compiled at runtime via
 `MTLDevice newLibraryWithSource:` and cached per process — only macOS Command
 Line Tools are required, with zero Xcode IDE or offline `xcrun metal` toolchain
