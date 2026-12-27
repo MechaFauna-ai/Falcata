@@ -76,6 +76,35 @@ data_size_t CUDAMVSSample(data_size_t num_data,
                           data_size_t* mapped_bag_cnt_device = nullptr);
 
 /*!
+ * \brief Draw a Gradient-based One-Side Sampling (GOSS) sample on the device and
+ *        rescale kept small-gradient ("other") rows in place.
+ *
+ * Computes per-row importance a_i = sum_k |g_{k,i} * h_{k,i}|, finds the exact
+ * top_k-th threshold via a 3-pass 11-10-10 bit radix selection on non-negative
+ * IEEE-754 float keys, keeps all rows with key >= threshold_key unscaled (matching
+ * CPU GOSS parity and guaranteeing a non-empty bag), draws strictly-below-threshold
+ * rows with 53-bit Philox4x32-10 probability p_other = min(1, other_k / lt_cnt)
+ * rescaling kept "other" rows by 1 / p_other in double precision, and scatters
+ * indices into [in-bag | out-of-bag] layout with zero PCIe gradient traffic.
+ */
+data_size_t CUDAGOSSSample(data_size_t num_data,
+                           int num_planes,
+                           double top_rate,
+                           double other_rate,
+                           int iter,
+                           int seed,
+                           score_t* cuda_gradients,
+                           score_t* cuda_hessians,
+                           CUDAVector<uint32_t>* goss_keys,
+                           CUDAVector<uint32_t>* goss_hist,
+                           CUDAVector<uint32_t>* goss_meta,
+                           CUDAVector<data_size_t>* scratch,
+                           CUDAVector<data_size_t>* block_buffer,
+                           data_size_t* out_indices,
+                           data_size_t* pinned_bag_cnt = nullptr,
+                           data_size_t* mapped_bag_cnt_device = nullptr);
+
+/*!
  * \brief Inject calibrated zero-mean Gaussian Langevin noise directly into
  *        device gradients using Philox4x32-10 + Box-Muller, skipping zero-weight rows.
  */
