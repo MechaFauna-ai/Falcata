@@ -17,7 +17,7 @@
 #include <cstdlib>
 #include <map>
 #include <mutex>
-#include <unordered_set>
+#include <unordered_map>
 
 namespace Falcata {
 
@@ -75,7 +75,7 @@ CUDAHardware DetectCUDAHardware(const int device) {
 // plan says by then. Never destroyed: static destructors of other objects free blocks at process exit.
 struct RegisteredBlocks {
   std::mutex mu;
-  std::unordered_set<void*> blocks;
+  std::unordered_map<void*, size_t> blocks;
   static RegisteredBlocks& Get() {
     static RegisteredBlocks* instance = new RegisteredBlocks();
     return *instance;
@@ -83,6 +83,16 @@ struct RegisteredBlocks {
 };
 
 }  // namespace
+
+size_t CUDARegisteredHostBytes() {
+  RegisteredBlocks& registered = RegisteredBlocks::Get();
+  std::lock_guard<std::mutex> lock(registered.mu);
+  size_t total = 0;
+  for (const auto& block : registered.blocks) {
+    total += block.second;
+  }
+  return total;
+}
 
 const CUDAHardware& GetCUDAHardware(int device_id) {
   static const CUDAHardware kDefault;
@@ -119,7 +129,7 @@ cudaError_t AllocatePinnedHost(void** host_ptr, size_t size_in_bytes, unsigned i
       if (cudaHostRegister(block, bytes, cudaHostRegisterMapped | cudaHostRegisterPortable) == cudaSuccess) {
         RegisteredBlocks& registered = RegisteredBlocks::Get();
         std::lock_guard<std::mutex> lock(registered.mu);
-        registered.blocks.insert(block);
+        registered.blocks.emplace(block, bytes);
         *host_ptr = block;
         return cudaSuccess;
       }
