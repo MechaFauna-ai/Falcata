@@ -2134,6 +2134,9 @@ class DiverseEnsemble:
         self.datetime_cols_parsed_: List[Any] = []
         self.log_target_boosters_: List[Tuple[Booster, float, float, float, float]] = []
         self._log_target_params: Dict[int, Any] = {}
+        self._hybrid_booster_: Optional[Booster] = None
+        self._train_pandas_categorical_: Optional[List[List[Any]]] = None
+        self.feature_names_: Optional[List[str]] = None
         self._log_target_only_intercept: float = 0.0
         self.minority_rate_: Optional[float] = None
         self.imbalance_applied_: bool = False
@@ -3460,6 +3463,14 @@ class DiverseEnsemble:
 
         self.na_rate_ = self._detect_missing_rate(X)
         self._n_raw_features = int(X.shape[1]) if hasattr(X, "shape") and len(X.shape) == 2 else None
+        if PANDAS_INSTALLED and isinstance(X, pd_DataFrame):
+            self.feature_names_ = [str(c) for c in X.columns]
+            self._train_pandas_categorical_ = [
+                list(X[c].cat.categories) for c in X.columns if str(X[c].dtype) == "category"
+            ]
+        else:
+            self.feature_names_ = None
+            self._train_pandas_categorical_ = None
         orig_num_cols: Optional[List[Any]] = None
         orig_num_positions: Optional[List[int]] = None
         cat_set = set(cat_indices)
@@ -6224,25 +6235,54 @@ class DiverseEnsemble:
         z_l1: np.ndarray,
         fam_margins: np.ndarray,
         x_top: np.ndarray,
+        *,
+        num_threads: int = 1,
     ) -> np.ndarray:
-        n_rows = fam_margins.shape[0]
+        fam_arr = np.ascontiguousarray(fam_margins, dtype=np.float64)
+        n_rows = int(fam_arr.shape[0])
+        n_fam = int(fam_arr.shape[1])
+        n_raw = int(x_top.shape[1])
         if n_rows == 0:
-            return np.empty((0, 5 + fam_margins.shape[1] + x_top.shape[1]), dtype=np.float32)
-        f_std = np.std(fam_margins, axis=1)
-        f_min = np.min(fam_margins, axis=1)
-        f_max = np.max(fam_margins, axis=1)
-        f_spread = f_max - f_min
-        parts = [
-            z_l1.reshape(n_rows, 1).astype(np.float32, copy=False),
-            f_std.reshape(n_rows, 1).astype(np.float32, copy=False),
-            f_min.reshape(n_rows, 1).astype(np.float32, copy=False),
-            f_max.reshape(n_rows, 1).astype(np.float32, copy=False),
-            f_spread.reshape(n_rows, 1).astype(np.float32, copy=False),
-            fam_margins.astype(np.float32, copy=False),
-        ]
-        if x_top.shape[1] > 0:
-            parts.append(x_top.astype(np.float32, copy=False))
-        return np.ascontiguousarray(np.hstack(parts), dtype=np.float32)
+            return np.empty((0, 5 + n_fam + n_raw), dtype=np.float32)
+        z_arr = np.ascontiguousarray(z_l1, dtype=np.float64).ravel()
+        if z_arr.shape[0] != n_rows:
+            raise ValueError(f"z_l1 length ({z_arr.shape[0]}) != fam_margins rows ({n_rows})")
+        if x_top.shape[0] != n_rows:
+            raise ValueError(f"x_top rows ({x_top.shape[0]}) != fam_margins rows ({n_rows})")
+        raw_arr: Optional[np.ndarray] = None
+        if n_raw > 0:
+            if x_top.dtype == np.float64:
+                raw_arr = np.ascontiguousarray(x_top, dtype=np.float64)
+                raw_dtype = 1  # C_API_DTYPE_FLOAT64
+            else:
+                raw_arr = np.ascontiguousarray(x_top, dtype=np.float32)
+                raw_dtype = 0  # C_API_DTYPE_FLOAT32
+            raw_ptr: Any = raw_arr.ctypes.data_as(ctypes.c_void_p)
+        else:
+            raw_dtype = 0
+            raw_ptr = ctypes.c_void_p(0)
+        out = np.empty((n_rows, 5 + n_fam + n_raw), dtype=np.float32)
+        _safe_call(
+            _LIB.FLC_EnsembleBuildL2Matrix(
+                fam_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+                ctypes.c_int64(n_rows),
+                ctypes.c_int(n_fam),
+                ctypes.c_void_p(0),
+                ctypes.c_double(0.0),
+                ctypes.c_double(1.0),
+                z_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+                raw_ptr,
+                ctypes.c_int(raw_dtype),
+                ctypes.c_int(n_raw),
+                ctypes.c_void_p(0),
+                ctypes.c_int(n_raw),
+                ctypes.c_int(int(num_threads)),
+                out.ctypes.data_as(ctypes.c_void_p),
+                ctypes.c_int(0),  # C_API_DTYPE_FLOAT32
+                ctypes.c_void_p(0),
+            )
+        )
+        return out
 
     @staticmethod
     def _slice_rows(X: Any, idx: np.ndarray) -> Any:
@@ -6265,44 +6305,53 @@ class DiverseEnsemble:
         tr_idx: np.ndarray,
         task: str,
         seed: int,
+        *,
+        outer_fold: int,
     ) -> Optional[Tuple[np.ndarray, int]]:
         """Build inner CV fold IDs on ``tr_idx`` without touching held-out outer rows.
 
-        When the outer partition has >= 3 folds, remapping ``fold_ids[tr_idx]`` to
-        ``0..(K-2)`` automatically preserves any group/time/stratified boundaries
-        encoded in ``fold_ids`` and depends on zero outer-fold labels. For 2-fold
-        outer CV, uses ``GroupKFold`` when ``groups`` is provided (returning ``None``
-        rather than splitting a single group if fewer than 2 groups exist in ``tr_idx``),
-        else stratified binary 2-fold or deterministic modulo 2-fold over ``tr_idx`` only.
+        Delegates to native C++ ``FLC_BuildNestedInnerFolds``: when >= 2 outer folds remain
+        in ``tr_idx``, remaps them to ``0..(K-2)`` preserving group/time/stratified boundaries
+        without inspecting held-out outer rows; for 2-fold outer CV, uses native ``GroupKFold``
+        when ``groups`` is provided (returning ``None`` if fewer than 2 groups exist in ``tr_idx``),
+        else native stratified binary 2-fold or deterministic modulo 2-fold.
         """
-        tr_fids = fold_ids[tr_idx]
         n_tr = int(tr_idx.shape[0])
         if n_tr < 2:
             return None
-        uniq_outer = np.unique(tr_fids)
-        if uniq_outer.size >= 2:
-            remapped = np.searchsorted(uniq_outer, tr_fids).astype(np.uint8)
-            return remapped, int(uniq_outer.size)
+        is_cls = 1 if task == "binary" else 0
+        out_inner = np.empty(n_tr, dtype=np.uint8)
+        out_nfold = ctypes.c_int(0)
+        fids_u8 = np.ascontiguousarray(fold_ids, dtype=np.uint8).ravel()
+        n_total = int(fids_u8.shape[0])
+        y_f64 = np.ascontiguousarray(y_arr, dtype=np.float64).ravel()
+        g64: Optional[np.ndarray] = None
         if groups is not None:
-            tr_groups = groups[tr_idx]
-            if np.unique(tr_groups).size < 2:
-                return None
-            return GroupKFold(tr_groups, k=2).fold_ids().astype(np.uint8), 2
-        if task == "binary":
-            y_tr = y_arr[tr_idx]
-            pos_n = int(np.sum(y_tr > 0.5))
-            neg_n = n_tr - pos_n
-            if pos_n >= 2 and neg_n >= 2:
-                inner = _build_fold_ids_native(
-                    n_tr,
-                    2,
-                    mode=1,
-                    shuffle=True,
-                    seed=seed,
-                    labels=y_tr.astype(np.float64),
-                ).astype(np.uint8)
-                return inner, 2
-        return (np.arange(n_tr, dtype=np.uint8) % 2), 2
+            if np.issubdtype(groups.dtype, np.integer) and groups.dtype != np.uint64:
+                g64 = np.ascontiguousarray(groups, dtype=np.int64).ravel()
+            else:
+                g64 = np.zeros(n_total, dtype=np.int64)
+                _, g64[tr_idx] = np.unique(groups[tr_idx], return_inverse=True)
+            g_ptr: Any = g64.ctypes.data_as(ctypes.POINTER(ctypes.c_int64))
+        else:
+            g_ptr = ctypes.c_void_p(0)
+        _safe_call(
+            _LIB.FLC_BuildNestedInnerFolds(
+                fids_u8.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+                ctypes.c_int64(n_total),
+                ctypes.c_int(int(outer_fold)),
+                ctypes.c_int(0),  # auto inner_nfold
+                y_f64.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+                g_ptr,
+                ctypes.c_int(is_cls),
+                ctypes.c_uint64(int(seed) & 0xFFFFFFFFFFFFFFFF),
+                out_inner.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+                ctypes.byref(out_nfold),
+            )
+        )
+        if int(out_nfold.value) < 2:
+            return None
+        return out_inner, int(out_nfold.value)
 
     def _clone_for_nested_l2(self, *, inner_nfold: int) -> "DiverseEnsemble":
         """Build an unfitted inner DiverseEnsemble for one outer fold of nested L2 evaluation.
@@ -6422,7 +6471,9 @@ class DiverseEnsemble:
             X_va = self._slice_rows(X_raw_input, va_idx)
             y_tr = y_arr[tr_idx]
             groups_tr = groups[tr_idx] if groups is not None else None
-            inner_split = self._build_nested_inner_folds(fold_ids, y_arr, groups, tr_idx, self.task, self.seed + k * 97)
+            inner_split = self._build_nested_inner_folds(
+                fold_ids, y_arr, groups, tr_idx, self.task, self.seed + k * 97, outer_fold=k
+            )
             if inner_split is None:
                 warnings.warn(
                     f"Skipping nested L2 evaluation: outer fold {k} training split has fewer than 2 unique groups.",
@@ -6558,10 +6609,7 @@ class DiverseEnsemble:
                 sp_i = self.specs_[idx]
                 if sp_i.target_transform is None and _is_linear_spec(sp_i, self.base_params):
                     fam_oof[:, pos] = np.clip(fam_oof[:, pos], lin_clip_single[0], lin_clip_single[1])
-        z_l1 = fam_oof @ w_surv + float(res.intercept)
-        l1_loss = _eval_oof_loss(z_l1, self.y_train_, task=self.task, space="raw")
-
-        # Select up to 12 top original raw numeric columns by L1 booster gain importance.
+        # Select up to 12 top original raw numeric columns by L1 booster gain importance (native C++).
         top_cols: List[int] = []
         gain_bst = self.unified_booster_
         if gain_bst is None:
@@ -6569,18 +6617,65 @@ class DiverseEnsemble:
         if gain_bst is None and self.log_target_boosters_:
             gain_bst = self.log_target_boosters_[0][0]
         if gain_bst is not None and self._n_raw_features is not None and self._n_raw_features > 0:
-            gains = np.asarray(gain_bst.feature_importance(importance_type="gain"), dtype=np.float64)
-            cat_set = {int(c) for c in cat_indices}
+            cat_set = {int(c) for c in cat_indices if int(c) >= 0}
             if PANDAS_INSTALLED and isinstance(X, pd_DataFrame):
                 for j in range(min(self._n_raw_features, X.shape[1])):
                     if str(X.iloc[:, j].dtype) == "category":
                         cat_set.add(j)
-            num_raw = [c for c in range(min(self._n_raw_features, len(gains))) if c not in cat_set]
-            num_raw.sort(key=lambda c: (-float(gains[c]), c))
-            top_cols = num_raw[:12]
+            excl_arr = np.asarray(sorted(cat_set), dtype=np.int32)
+            excl_ptr: Any = (
+                excl_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)) if excl_arr.size > 0 else ctypes.c_void_p(0)
+            )
+            bst_handles = (ctypes.c_void_p * 1)(gain_bst._handle)
+            out_cols = np.empty(12, dtype=np.int32)
+            out_num_cols = ctypes.c_int32(0)
+            _safe_call(
+                _LIB.FLC_EnsembleSelectTopRawColsByGain(
+                    bst_handles,
+                    ctypes.c_int(1),
+                    ctypes.c_int(int(self._n_raw_features)),
+                    excl_ptr,
+                    ctypes.c_int(int(excl_arr.size)),
+                    ctypes.c_int(12),
+                    out_cols.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+                    ctypes.byref(out_num_cols),
+                )
+            )
+            top_cols = [int(c) for c in out_cols[: int(out_num_cols.value)]]
 
+        # Compute z_l1 and L2 meta-feature matrix in one native C++ pass using the exact
+        # CompositeBoosting::ComputeL2Row dot-then-intercept order.
         x_top = self._extract_l2_raw_cols(X, top_cols)
-        m_oof = self._assemble_l2_matrix(z_l1, fam_oof, x_top)
+        l2_nthreads = int(base_params.get("num_threads", 0) or 0)
+        fam_oof_c = np.ascontiguousarray(fam_oof, dtype=np.float64)
+        w_surv_c = np.ascontiguousarray(w_surv, dtype=np.float64)
+        n_oof_rows, n_surv_fam = int(fam_oof_c.shape[0]), int(fam_oof_c.shape[1])
+        n_top_raw = int(x_top.shape[1])
+        z_l1 = np.empty(n_oof_rows, dtype=np.float64)
+        m_oof = np.empty((n_oof_rows, 5 + n_surv_fam + n_top_raw), dtype=np.float32)
+        if n_oof_rows > 0:
+            x_top_c = np.ascontiguousarray(x_top, dtype=np.float32) if n_top_raw > 0 else None
+            _safe_call(
+                _LIB.FLC_EnsembleBuildL2Matrix(
+                    fam_oof_c.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+                    ctypes.c_int64(n_oof_rows),
+                    ctypes.c_int(n_surv_fam),
+                    w_surv_c.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+                    ctypes.c_double(float(res.intercept)),
+                    ctypes.c_double(1.0),
+                    ctypes.c_void_p(0),
+                    x_top_c.ctypes.data_as(ctypes.c_void_p) if x_top_c is not None else ctypes.c_void_p(0),
+                    ctypes.c_int(0),  # C_API_DTYPE_FLOAT32
+                    ctypes.c_int(n_top_raw),
+                    ctypes.c_void_p(0),
+                    ctypes.c_int(n_top_raw),
+                    ctypes.c_int(l2_nthreads),
+                    m_oof.ctypes.data_as(ctypes.c_void_p),
+                    ctypes.c_int(0),  # C_API_DTYPE_FLOAT32
+                    z_l1.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+                )
+            )
+        l1_loss = _eval_oof_loss(z_l1, self.y_train_, task=self.task, space="raw")
         l1_init = z_l1 / sig_scale if sig_scale != 1.0 else z_l1
 
         n_rows = int(y_arr.shape[0])
@@ -6625,99 +6720,40 @@ class DiverseEnsemble:
             tr_idx = np.flatnonzero(fold_ids != k)
             va = fold_ids == k
             # Early-stop on an inner ~15% holdout of tr_idx (group-aware when groups are provided,
-            # stratified for binary) so outer fold va stays untouched.
-            inner_rng = np.random.default_rng(self.seed + 7919 + k * 97)
+            # stratified for binary) natively in C++ so outer fold va stays untouched.
+            n_tr_k = int(tr_idx.size)
+            y_tr_k = np.ascontiguousarray(y_arr[tr_idx], dtype=np.float64).ravel()
+            g_tr_k64: Optional[np.ndarray] = None
             if groups is not None:
                 tr_groups = groups[tr_idx]
-                uniq_g, g_inv, g_counts = np.unique(tr_groups, return_inverse=True, return_counts=True)
-                if uniq_g.size < 2:
-                    # Never split a single group across L2 training and early stopping.
-                    return
-                target_rows = max(1, int(round(0.15 * float(tr_idx.size))))
-                max_es_rows = max(1, tr_idx.size // 2)
-                g_order = inner_rng.permutation(uniq_g.size)
-                g_has_pos = np.zeros(uniq_g.size, dtype=bool)
-                g_has_neg = np.zeros(uniq_g.size, dtype=bool)
-                any_pos = False
-                any_neg = False
-                if self.task == "binary":
-                    y_tr_bin = y_arr[tr_idx] > 0.5
-                    np.logical_or.at(g_has_pos, g_inv, y_tr_bin)
-                    np.logical_or.at(g_has_neg, g_inv, ~y_tr_bin)
-                    any_pos = bool(np.any(g_has_pos))
-                    any_neg = bool(np.any(g_has_neg))
-
-                def _fit_keeps_classes(
-                    cand_es: set[int],
-                    *,
-                    n_groups: int = int(uniq_g.size),
-                    has_pos: np.ndarray = g_has_pos,
-                    has_neg: np.ndarray = g_has_neg,
-                    need_pos: bool = any_pos,
-                    need_neg: bool = any_neg,
-                ) -> bool:
-                    if len(cand_es) >= n_groups:
-                        return False
-                    if self.task != "binary":
-                        return True
-                    rem_pos = any(has_pos[r] for r in range(n_groups) if r not in cand_es)
-                    rem_neg = any(has_neg[r] for r in range(n_groups) if r not in cand_es)
-                    return (not need_pos or rem_pos) and (not need_neg or rem_neg)
-
-                chosen_set: set[int] = set()
-                es_rows = 0
-                if self.task == "binary":
-                    pos_gs = [int(g) for g in g_order if g_has_pos[g]]
-                    neg_gs = [int(g) for g in g_order if g_has_neg[g]]
-                    for cand_list in (pos_gs, neg_gs):
-                        for gi in cand_list:
-                            if gi in chosen_set:
-                                continue
-                            if (es_rows + int(g_counts[gi])) > max_es_rows:
-                                continue
-                            if _fit_keeps_classes(chosen_set | {gi}):
-                                chosen_set.add(gi)
-                                es_rows += int(g_counts[gi])
-                                break
-                for g in g_order:
-                    gi = int(g)
-                    if gi in chosen_set:
-                        continue
-                    if es_rows >= target_rows and chosen_set:
-                        break
-                    if (es_rows + int(g_counts[gi])) > max_es_rows:
-                        continue
-                    if _fit_keeps_classes(chosen_set | {gi}):
-                        chosen_set.add(gi)
-                        es_rows += int(g_counts[gi])
-                if not chosen_set:
-                    # Pick the smallest valid group preserving classes in fit_idx; fall back to smallest overall.
-                    by_size = [int(g) for g in np.argsort(g_counts, kind="stable")]
-                    valid_single = [g for g in by_size if _fit_keeps_classes({g})]
-                    chosen_set.add(valid_single[0] if valid_single else by_size[0])
-                es_mask_g = np.isin(g_inv, list(chosen_set))
-                es_idx = tr_idx[es_mask_g]
-                fit_idx = tr_idx[~es_mask_g]
-            elif self.task == "binary":
-                pos_tr = tr_idx[y_arr[tr_idx] > 0.5]
-                neg_tr = tr_idx[y_arr[tr_idx] <= 0.5]
-                pos_p = pos_tr[inner_rng.permutation(len(pos_tr))]
-                neg_p = neg_tr[inner_rng.permutation(len(neg_tr))]
-                n_pos_es = max(1, int(0.15 * len(pos_p))) if len(pos_p) >= 2 else 0
-                n_neg_es = max(1, int(0.15 * len(neg_p))) if len(neg_p) >= 2 else 0
-                es_idx = np.concatenate([pos_p[:n_pos_es], neg_p[:n_neg_es]])
-                fit_idx = np.concatenate([pos_p[n_pos_es:], neg_p[n_neg_es:]])
-                if es_idx.size == 0 or fit_idx.size == 0:
-                    perm = tr_idx[inner_rng.permutation(len(tr_idx))]
-                    split_pt = max(1, len(perm) // 5)
-                    es_idx = perm[:split_pt]
-                    fit_idx = perm[split_pt:]
+                if np.issubdtype(tr_groups.dtype, np.integer) and tr_groups.dtype != np.uint64:
+                    g_tr_k64 = np.ascontiguousarray(tr_groups, dtype=np.int64).ravel()
+                else:
+                    _, g_inv_k = np.unique(tr_groups, return_inverse=True)
+                    g_tr_k64 = np.ascontiguousarray(g_inv_k, dtype=np.int64)
+                g_tr_ptr: Any = g_tr_k64.ctypes.data_as(ctypes.POINTER(ctypes.c_int64))
             else:
-                perm = tr_idx[inner_rng.permutation(len(tr_idx))]
-                n_es = max(16, int(0.15 * len(perm)))
-                split_pt = n_es if len(perm) > n_es + 32 else max(1, len(perm) // 5)
-                es_idx = perm[:split_pt]
-                fit_idx = perm[split_pt:]
+                g_tr_ptr = ctypes.c_void_p(0)
+            es_mask_u8 = np.empty(n_tr_k, dtype=np.uint8)
+            n_es_c = ctypes.c_int64(0)
+            _safe_call(
+                _LIB.FLC_BuildL2InnerEarlyStopSplit(
+                    ctypes.c_int64(n_tr_k),
+                    y_tr_k.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+                    g_tr_ptr,
+                    ctypes.c_int(1 if self.task == "binary" else 0),
+                    ctypes.c_double(0.15),
+                    ctypes.c_uint64(int(self.seed + 7919 + k * 97) & 0xFFFFFFFFFFFFFFFF),
+                    es_mask_u8.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+                    ctypes.byref(n_es_c),
+                )
+            )
+            if int(n_es_c.value) <= 0 or int(n_es_c.value) >= n_tr_k:
+                # Never split a single group (or < 2 rows) across L2 training and early stopping.
+                return
+            es_mask_b = es_mask_u8 != 0
+            es_idx = tr_idx[es_mask_b]
+            fit_idx = tr_idx[~es_mask_b]
             dtr = Dataset(
                 m_oof[fit_idx], label=y_arr[fit_idx], init_score=l1_init[fit_idx], params=l2_params, free_raw_data=True
             )
@@ -6991,6 +7027,7 @@ class DiverseEnsemble:
         self._neural_only_intercept_ = 0.0
         self.multiclass_temperature_ = 1.0
         self.multiclass_temperature_applied_ = False
+        self._hybrid_booster_ = None
         selected_trees = 0
 
         if self.task == "multiclass":
@@ -7091,6 +7128,7 @@ class DiverseEnsemble:
                     self.oblique_booster_ = self.unified_booster_
                 else:
                     self.raw_booster_ = self.unified_booster_
+            self._hybrid_booster_ = self._build_hybrid_booster()
             self.selected_trees_ = int(selected_trees)
             self.timings_["compile_s"] = float(time.perf_counter() - t_comp)
             return res
@@ -7335,6 +7373,7 @@ class DiverseEnsemble:
                 self.oblique_booster_ = self.unified_booster_
             else:
                 self.raw_booster_ = self.unified_booster_
+            self._hybrid_booster_ = self._build_hybrid_booster()
             self.selected_trees_ = int(selected_trees)
             self.timings_["compile_s"] = float(time.perf_counter() - t_comp)
             return res
@@ -7427,35 +7466,245 @@ class DiverseEnsemble:
                     f"The number of features in data ({got}) is not the same as it was in training data ({expected})."
                 )
 
+    def _build_hybrid_booster(self) -> Optional[Booster]:  # noqa: PLR0911
+        """Compile selected raw-space hybrid members (log1p, RFF, TabM neural, clipped linear) into one native C++ CompositeBoosting Booster."""
+        if self.selection_ is None or self.selection_.prediction_space != "raw":
+            return None
+        if getattr(self, "l2_applied_", False):
+            return None
+        unified = getattr(self, "unified_booster_", None)
+        lin_bst = getattr(self, "linear_booster_", None)
+        log_bsts = list(getattr(self, "log_target_boosters_", ()))
+        rff_m = getattr(self, "rff_model_", None)
+        rff_w = float(getattr(self, "rff_weight_", 0.0))
+        has_rff = rff_m is not None and rff_w != 0.0
+        nt_entries = self._get_selected_neural_entries()
+        has_nt = bool(nt_entries)
+        if not log_bsts and not has_rff and not has_nt:
+            return None
+
+        n_raw = getattr(self, "_n_raw_features", None)
+        if n_raw is None:
+            if unified is not None:
+                n_raw = int(unified.num_feature())
+            elif lin_bst is not None:
+                n_raw = int(lin_bst.num_feature())
+            elif log_bsts:
+                n_raw = int(log_bsts[0][0].num_feature())
+            else:
+                return None
+
+        rff_pos: Optional[List[int]] = None
+        if has_rff:
+            pos_raw = getattr(self, "_rff_num_positions", None)
+            if pos_raw is not None:
+                rff_pos = [int(i) for i in pos_raw]
+            else:
+                rff_cols = getattr(self, "_rff_num_cols", None)
+                if rff_cols is not None and all(isinstance(c, (int, np.integer)) for c in rff_cols):
+                    rff_pos = [int(c) for c in rff_cols]
+                else:
+                    return None
+
+        neural_terms: List[Tuple[NeuralTabularModel, float, List[int], List[int]]] = []
+        neural_group_ids: List[int] = []
+        if has_nt:
+            num_pos_raw = getattr(self, "_neural_num_positions", None)
+            cat_pos_raw = getattr(self, "_neural_cat_positions", None)
+            if num_pos_raw is not None:
+                nt_num_pos = [int(i) for i in num_pos_raw]
+            else:
+                nt_num_cols = getattr(self, "_neural_num_cols", ())
+                if not nt_num_cols:
+                    nt_num_pos = []
+                elif all(isinstance(c, (int, np.integer)) for c in nt_num_cols):
+                    nt_num_pos = [int(c) for c in nt_num_cols]
+                else:
+                    return None
+            if cat_pos_raw is not None:
+                nt_cat_pos = [int(i) for i in cat_pos_raw]
+            else:
+                nt_cat_cols = getattr(self, "_neural_cat_cols", ())
+                if not nt_cat_cols:
+                    nt_cat_pos = []
+                elif all(isinstance(c, (int, np.integer)) for c in nt_cat_cols):
+                    nt_cat_pos = [int(c) for c in nt_cat_cols]
+                else:
+                    return None
+            for grp_idx, (nt_list, nt_w_e) in enumerate(nt_entries):
+                if not nt_list or float(nt_w_e) == 0.0:
+                    continue
+                for m_nt in nt_list:
+                    neural_terms.append((m_nt, float(nt_w_e), nt_num_pos, nt_cat_pos))
+                    neural_group_ids.append(grp_idx)
+
+        # Do not fail fit()/select() when term/class counts exceed the FLCC v2 export caps;
+        # leave _hybrid_booster_ = None so Python fallback remains usable.
+        nc_eff = int(getattr(self, "num_class_", 1)) if self.task == "multiclass" else 1
+        if len(log_bsts) > 256 or len(neural_terms) > 256 or nc_eff > 64:
+            return None
+
+        sig_scale = float(self.base_params.get("sigmoid", 1.0)) if self.task == "binary" else 1.0
+        scalar_intercept = 0.0
+        class_intercepts: Optional[np.ndarray] = None
+        if unified is None and lin_bst is None:
+            if self.task == "multiclass":
+                class_intercepts = self.class_intercepts_
+            else:
+                scalar_intercept = (
+                    float(getattr(self, "_log_target_only_intercept", 0.0))
+                    if log_bsts
+                    else (
+                        float(getattr(self, "_rff_only_intercept_", 0.0))
+                        if has_rff
+                        else float(getattr(self, "_neural_only_intercept_", 0.0))
+                    )
+                )
+
+        if self.task == "multiclass":
+            nc = nc_eff
+            obj_str: Optional[str] = f"multiclass num_class:{nc}"
+            is_bin = False
+        elif self.task == "binary":
+            nc = 1
+            obj_str = f"binary sigmoid:{sig_scale:.17g}"
+            is_bin = True
+        else:
+            nc = 1
+            obj_str = "regression"
+            is_bin = False
+
+        pcat_fallback = getattr(self, "_train_pandas_categorical_", None)
+        if unified is not None or lin_bst is not None or log_bsts:
+            pcat_arg = None
+        else:
+            if pcat_fallback is None:
+                # Older pickles without _train_pandas_categorical_: recover only if no ambiguous categorical vocabs exist.
+                nt_vocabs = getattr(self, "_neural_cat_vocabs", None) or {}
+                prom_vocabs = getattr(self, "_promoted_binary_cat_vocabs", None) or {}
+                if nt_vocabs or prom_vocabs:
+                    pos_to_vocab: Dict[int, List[Any]] = {}
+                    for cname, pos in zip(
+                        getattr(self, "_rff_num_cols", None) or (),
+                        getattr(self, "_rff_num_positions", None) or (),
+                        strict=False,
+                    ):
+                        if cname in prom_vocabs:
+                            pos_to_vocab[int(pos)] = list(prom_vocabs[cname])
+                    for cname, pos in zip(
+                        getattr(self, "_neural_num_cols", None) or (),
+                        getattr(self, "_neural_num_positions", None) or (),
+                        strict=False,
+                    ):
+                        if cname in prom_vocabs:
+                            pos_to_vocab[int(pos)] = list(prom_vocabs[cname])
+                    for cname, pos in zip(
+                        getattr(self, "_neural_cat_cols", None) or (),
+                        getattr(self, "_neural_cat_positions", None) or (),
+                        strict=False,
+                    ):
+                        if cname in nt_vocabs:
+                            pos_to_vocab[int(pos)] = list(nt_vocabs[cname])
+                    if len(pos_to_vocab) != len(set(nt_vocabs) | set(prom_vocabs)):
+                        return None
+                    pcat_fallback = [pos_to_vocab[p] for p in sorted(pos_to_vocab)]
+            pcat_arg = pcat_fallback if pcat_fallback else None
+
+        return Booster.create_composite_hybrid(
+            num_raw_features=int(n_raw),
+            primary=unified,
+            linear=lin_bst,
+            linear_weight=1.0,
+            linear_clip_bounds=getattr(self, "_linear_clip_bounds_", None),
+            log1p_terms=log_bsts,
+            rff_model=rff_m if has_rff else None,
+            rff_weight=rff_w if has_rff else 0.0,
+            rff_col_indices=rff_pos if has_rff else None,
+            neural_terms=neural_terms,
+            neural_group_ids=neural_group_ids if neural_terms else None,
+            scalar_intercept=scalar_intercept,
+            class_intercepts=class_intercepts,
+            temperature=1.0,
+            is_binary=is_bin,
+            num_classes=nc,
+            objective=obj_str,
+            pandas_categorical=pcat_arg,
+        )
+
+    def _has_cuda_hybrid_preference(self, X: Any, kwargs: Dict[str, Any]) -> bool:
+        """Whether this predict call should use the CUDA-capable path instead of CPU-only CompositeBoosting."""
+        req_dev = kwargs.get("device") or kwargs.get("device_type")
+        if isinstance(req_dev, str) and req_dev.strip().lower() in ("cuda", "gpu"):
+            return True
+        n_rows = int(X.shape[0]) if hasattr(X, "shape") else len(X)
+        if n_rows >= 256:
+            for nt_list, _ in self._get_selected_neural_entries():
+                if any(getattr(m, "device_type", "cpu") in ("cuda", "gpu") for m in nt_list):
+                    return True
+        return False
+
+    def _can_use_native_hybrid_predict(self, X: Any, kwargs: Optional[Dict[str, Any]] = None) -> bool:
+        """Check whether X can be passed directly to the native C++ CompositeBoosting hybrid Booster."""
+        if _is_scipy_spmatrix(X):
+            return False
+        kw = kwargs or {}
+        if self._has_cuda_hybrid_preference(X, kw):
+            return False
+        if PANDAS_INSTALLED and isinstance(X, pd_DataFrame):
+            # If DataFrame columns are reordered relative to training (and validate_features is False),
+            # fall back to name-based extraction so RFF/neural column lookup remains name-aligned.
+            expected_names = getattr(self, "feature_names_", None)
+            if expected_names is not None and not kw.get("validate_features"):
+                if [str(c) for c in X.columns] != list(expected_names):
+                    return False
+            # If any neural categorical or promoted binary categorical column is passed as non-category
+            # (e.g. object strings or plain 0/1 ints), fall back to the vocabulary-coercing extractor.
+            nt_cat_vocabs = getattr(self, "_neural_cat_vocabs", None) or {}
+            for cname in nt_cat_vocabs:
+                if cname in X.columns and str(X[cname].dtype) != "category":
+                    return False
+            prom_vocabs = getattr(self, "_promoted_binary_cat_vocabs", None) or {}
+            for cname in prom_vocabs:
+                if cname in X.columns and str(X[cname].dtype) != "category":
+                    return False
+        return True
+
+    def _prepare_df_for_compressed_hybrid(self, X: Any, *, validate_features: bool = False) -> Any:
+        """Align DataFrame column order and coerce string/non-category vocab columns for compressed native hybrids."""
+        if not (PANDAS_INSTALLED and isinstance(X, pd_DataFrame)):
+            return X
+        import pandas as _pd  # noqa: PLC0415
+
+        df = X
+        expected_names = getattr(self, "feature_names_", None)
+        if expected_names is not None and not validate_features:
+            got_names = [str(c) for c in df.columns]
+            if got_names != list(expected_names) and set(got_names) == set(expected_names):
+                str_to_col = {str(c): c for c in df.columns}
+                df = df[[str_to_col[n] for n in expected_names]]
+        nt_cat_vocabs = getattr(self, "_neural_cat_vocabs", None) or {}
+        prom_vocabs = getattr(self, "_promoted_binary_cat_vocabs", None) or {}
+        all_vocabs = {**prom_vocabs, **nt_cat_vocabs}
+        needs_coerce = any(c in df.columns and str(df[c].dtype) != "category" for c in all_vocabs)
+        if needs_coerce:
+            df = df.copy(deep=False)
+            for cname, cats in all_vocabs.items():
+                if cname in df.columns and str(df[cname].dtype) != "category":
+                    df[cname] = _pd.Categorical(df[cname], categories=cats)
+        return df
+
     def to_booster(self) -> Booster:
         """Return the single compiled pruned native ``Booster``.
 
         Flat pure-tree ensembles (including mixed ``linear_tree`` + piecewise-constant merges
         without clipping) export as a flat ``GBDT`` ``Booster`` supporting CPU and CUDA inference
-        plus ``.falb`` / text persistence. Clipped linear-tree hybrids and pure-tree L2 residual
-        stacked ensembles export as a native C++ ``CompositeBoosting`` ``Booster`` supporting
-        CPU inference, ``FLCC``/``.falb`` and text persistence, and ``compress("auto")``.
+        plus ``.falb`` / text persistence. Clipped linear-tree hybrids, pure-tree L2 residual
+        stacked ensembles, and raw-space ``log1p`` / RFF / TabM neural hybrids export as a native
+        C++ ``CompositeBoosting`` ``Booster`` supporting CPU inference, ``FLCC``/``.falb`` and text
+        persistence, and ``compress("auto")``.
         """
         if self.selection_ is None:
             raise FalcataError("DiverseEnsemble has not been fitted yet.")
-        if getattr(self, "log_target_boosters_", None):
-            raise FalcataError(
-                "DiverseEnsemble selected log1p-target Boosters (log_target_boosters_) which apply an "
-                "expm1/Duan-smearing output transform and cannot be merged into one flat additive Booster; "
-                "use DiverseEnsemble.predict(X) or set skewed_target=False for single-Booster export."
-            )
-        if getattr(self, "rff_model_", None) is not None and float(getattr(self, "rff_weight_", 0.0)) != 0.0:
-            raise FalcataError(
-                "DiverseEnsemble selected the native RFF kernel candidate (rff_model_) alongside or instead of "
-                "trees and cannot be collapsed into a pure-tree Booster; use DiverseEnsemble.predict(X) or set "
-                "rff_kernel=False for single-Booster export."
-            )
-        if self._get_selected_neural_entries():
-            raise FalcataError(
-                "DiverseEnsemble selected one or more native TabM neural candidates alongside or instead of "
-                "trees and cannot be collapsed into a pure-tree Booster; use DiverseEnsemble.predict(X) or set "
-                "neural_tabular=False for single-Booster export."
-            )
         if self.selection_.prediction_space != "raw":
             raise FalcataError(
                 f"Selection method {self.selection_.method!r} operates in {self.selection_.prediction_space!r} "
@@ -7481,6 +7730,28 @@ class DiverseEnsemble:
                 sig_scale=sig_scale,
                 top_col_indices=self._l2_top_col_indices,
                 objective=l2_obj,
+            )
+        hybrid_bst = getattr(self, "_hybrid_booster_", None)
+        if hybrid_bst is None:
+            hybrid_bst = self._build_hybrid_booster()
+            if hybrid_bst is not None:
+                self._hybrid_booster_ = hybrid_bst
+        if hybrid_bst is not None:
+            return hybrid_bst
+        if getattr(self, "log_target_boosters_", None):
+            raise FalcataError(
+                "DiverseEnsemble selected log1p-target Boosters (log_target_boosters_) that could not be compiled "
+                "into a native CompositeBoosting Booster."
+            )
+        if getattr(self, "rff_model_", None) is not None and float(getattr(self, "rff_weight_", 0.0)) != 0.0:
+            raise FalcataError(
+                "DiverseEnsemble selected the native RFF kernel candidate (rff_model_) without column positions "
+                "needed for native CompositeBoosting export."
+            )
+        if self._get_selected_neural_entries():
+            raise FalcataError(
+                "DiverseEnsemble selected native TabM neural candidates without column positions "
+                "needed for native CompositeBoosting export."
             )
         lin_bst = getattr(self, "linear_booster_", None)
         if lin_bst is not None:
@@ -7551,7 +7822,17 @@ class DiverseEnsemble:
                     l2_top_col_indices=self._l2_top_col_indices,
                     n_surviving=len(self._l2_surviving_indices),
                 )
-        elif lin_bst is not None and not log_bsts and not has_rff and not has_nt and method == "auto":
+        elif (
+            (lin_bst is not None or log_bsts or has_rff or has_nt)
+            and method == "auto"
+            and self.selection_ is not None
+            and self.selection_.prediction_space == "raw"
+            and (
+                (lin_bst is not None and not log_bsts and not has_rff and not has_nt)
+                or getattr(self, "_hybrid_booster_", None) is not None
+                or self._build_hybrid_booster() is not None
+            )
+        ):
             auto_kw = {k: v for k, v in kwargs.items() if k != "X_sample"}
             self.compressed_model_ = _compress(self.to_booster(), method="auto", **auto_kw)
         elif (
@@ -7611,6 +7892,7 @@ class DiverseEnsemble:
 
     def __getstate__(self) -> Dict[str, Any]:
         state = self.__dict__.copy()
+        state["_hybrid_booster_"] = None
         cm = state.get("compressed_model_")
         if cm is not None:
             from .compressor.add import AddModel  # noqa: PLC0415
@@ -7736,7 +8018,12 @@ class DiverseEnsemble:
         state.setdefault("_l2_log_entries", [])
         state.setdefault("_l2_rff_pos", None)
         state.setdefault("_l2_neural_pos", None)
+        state.setdefault("_hybrid_booster_", None)
+        state.setdefault("_train_pandas_categorical_", None)
+        state.setdefault("feature_names_", None)
         self.__dict__.update(state)
+        if self._hybrid_booster_ is None and self.selection_ is not None:
+            self._hybrid_booster_ = self._build_hybrid_booster()
         if self.compressed_model_ is None and self.selection_ is not None:
             spec = getattr(self, "_compression_spec", None)
             if spec is not None:
@@ -7768,9 +8055,15 @@ class DiverseEnsemble:
             raise FalcataError("DiverseEnsemble has not been fitted yet.")
         X = self._apply_parse_datetimes(X)
         if self.compressed_model_ is not None:
+            has_comp_hybrid = bool(
+                getattr(self, "linear_booster_", None) is not None
+                or getattr(self, "log_target_boosters_", ())
+                or (getattr(self, "rff_model_", None) is not None and float(getattr(self, "rff_weight_", 0.0)) != 0.0)
+                or self._get_selected_neural_entries()
+            )
             if getattr(self, "l2_applied_", False):
                 _validate_l2_predict_kwargs(kwargs)
-            elif getattr(self, "linear_booster_", None) is not None:
+            elif has_comp_hybrid:
                 _validate_hybrid_predict_kwargs(kwargs, context="hybrid linear_tree/log1p/RFF/Neural models")
             if kwargs.get("validate_features") and PANDAS_INSTALLED and isinstance(X, pd_DataFrame):
                 expected_names = getattr(self, "feature_names_", None)
@@ -7781,13 +8074,17 @@ class DiverseEnsemble:
                             "The feature names in data do not match training feature names: "
                             f"expected {list(expected_names)!r}, got {got_names!r}."
                         )
-            if _is_scipy_spmatrix(X):
-                from .compressor.auto import AutoCompressedModel  # noqa: PLC0415
+            from .compressor.auto import AutoCompressedModel  # noqa: PLC0415
 
-                if isinstance(self.compressed_model_, AutoCompressedModel):
+            if isinstance(self.compressed_model_, AutoCompressedModel):
+                if _is_scipy_spmatrix(X):
                     return np.asarray(
                         self.to_booster().predict(X, raw_score=raw_score, **kwargs),
                         dtype=np.float64,
+                    )
+                if has_comp_hybrid:
+                    X = self._prepare_df_for_compressed_hybrid(
+                        X, validate_features=bool(kwargs.get("validate_features", False))
                     )
             return np.asarray(self.compressed_model_.predict(X, raw_score=raw_score, **kwargs), dtype=np.float64)
         res = self.selection_
@@ -7909,6 +8206,19 @@ class DiverseEnsemble:
                     )
                 )
                 _validate_hybrid_predict_kwargs(kwargs, context=ctx)
+                hybrid_bst = getattr(self, "_hybrid_booster_", None)
+                if hybrid_bst is not None and self._can_use_native_hybrid_predict(X, kwargs):
+                    if kwargs.get("validate_features") and PANDAS_INSTALLED and isinstance(X, pd_DataFrame):
+                        expected_names = getattr(self, "feature_names_", None)
+                        if expected_names is not None:
+                            got_names = [str(c) for c in X.columns]
+                            if got_names != list(expected_names):
+                                raise FalcataError(
+                                    "The feature names in data do not match training feature names: "
+                                    f"expected {list(expected_names)!r}, got {got_names!r}."
+                                )
+                    h_kw = {k: v for k, v in kwargs.items() if k != "validate_features"}
+                    return np.asarray(hybrid_bst.predict(X, raw_score=raw_score, **h_kw), dtype=np.float64)
                 margin_acc: Optional[np.ndarray] = None
                 if unified is not None:
                     margin_acc = np.asarray(unified.predict(X, raw_score=True, **kwargs), dtype=np.float64)

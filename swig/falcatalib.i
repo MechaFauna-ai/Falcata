@@ -84,6 +84,10 @@
 %ignore FLC_RFFKernelPredict;
 %ignore FLC_RFFKernelFitCVMulticlass;
 %ignore FLC_RFFKernelPredictMulticlass;
+%ignore FLC_RFFKernelToBytes;
+%ignore FLC_RFFKernelFromBytesInfo;
+%ignore FLC_RFFKernelFromBytes;
+%ignore FLC_BoosterCreateCompositeHybrid;
 %ignore FLC_NeuralTabularFitCV;
 %ignore FLC_NeuralTabularFitCVEx;
 %ignore FLC_NeuralTabularPredict;
@@ -97,6 +101,10 @@
 %ignore FLC_RankNormalizeCols;
 %ignore FLC_EnsembleEvalOOFLoss;
 %ignore FLC_EnsembleInterleaveByArchetype;
+%ignore FLC_EnsembleBuildL2Matrix;
+%ignore FLC_EnsembleSelectTopRawColsByGain;
+%ignore FLC_BuildNestedInnerFolds;
+%ignore FLC_BuildL2InnerEarlyStopSplit;
 %ignore FLC_FeaturePoolFitTransformV3;
 %ignore FLC_FeaturePoolGetInfoV3;
 %ignore FLC_FeaturePoolFitTransformV4;

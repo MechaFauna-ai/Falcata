@@ -559,19 +559,32 @@ static inline void CheckPredictInputCols(const Boosting* boosting, int ncol, boo
 
 template <typename T>
 static inline void CopyDenseFloatRow(const T* src, int32_t nrow, int32_t ncol, int is_row_major,
-                                     int32_t row_idx, int copy_cols, double* dst) {
+                                     int32_t row_idx, int copy_cols, double* dst, bool need_sanitize = true) {
   if (is_row_major) {
     const T* row_ptr = src + static_cast<size_t>(row_idx) * static_cast<size_t>(ncol);
-    for (int j = 0; j < copy_cols; ++j) {
-      const double v = static_cast<double>(row_ptr[j]);
-      dst[j] = (std::fabs(v) > kZeroThreshold || std::isnan(v)) ? v : 0.0;
+    if (need_sanitize) {
+      for (int j = 0; j < copy_cols; ++j) {
+        const double v = static_cast<double>(row_ptr[j]);
+        dst[j] = (std::fabs(v) > kZeroThreshold || std::isnan(v)) ? v : 0.0;
+      }
+    } else {
+      for (int j = 0; j < copy_cols; ++j) {
+        dst[j] = static_cast<double>(row_ptr[j]);
+      }
     }
   } else {
     const size_t stride = static_cast<size_t>(nrow);
-    for (int j = 0; j < copy_cols; ++j) {
-      const double v = static_cast<double>(
-          src[static_cast<size_t>(j) * stride + static_cast<size_t>(row_idx)]);
-      dst[j] = (std::fabs(v) > kZeroThreshold || std::isnan(v)) ? v : 0.0;
+    if (need_sanitize) {
+      for (int j = 0; j < copy_cols; ++j) {
+        const double v = static_cast<double>(
+            src[static_cast<size_t>(j) * stride + static_cast<size_t>(row_idx)]);
+        dst[j] = (std::fabs(v) > kZeroThreshold || std::isnan(v)) ? v : 0.0;
+      }
+    } else {
+      for (int j = 0; j < copy_cols; ++j) {
+        dst[j] = static_cast<double>(
+            src[static_cast<size_t>(j) * stride + static_cast<size_t>(row_idx)]);
+      }
     }
   }
 }
@@ -628,10 +641,12 @@ static inline const double* PrepareDenseRow(const void* data, int data_type, int
   double* dst = scratch->data();
   switch (data_type) {
     case C_API_DTYPE_FLOAT64:
-      CopyDenseFloatRow(reinterpret_cast<const double*>(data), nrow, ncol, is_row_major, row_idx, copy_cols, dst);
+      CopyDenseFloatRow(reinterpret_cast<const double*>(data), nrow, ncol, is_row_major, row_idx, copy_cols, dst,
+                        need_sanitize);
       break;
     case C_API_DTYPE_FLOAT32:
-      CopyDenseFloatRow(reinterpret_cast<const float*>(data), nrow, ncol, is_row_major, row_idx, copy_cols, dst);
+      CopyDenseFloatRow(reinterpret_cast<const float*>(data), nrow, ncol, is_row_major, row_idx, copy_cols, dst,
+                        need_sanitize);
       break;
     case C_API_DTYPE_INT8:
       CopyDenseIntRow(reinterpret_cast<const int8_t*>(data), nrow, ncol, is_row_major, row_idx, copy_cols, dst);
@@ -651,14 +666,14 @@ static inline const double* PrepareDenseRow(const void* data, int data_type, int
         const uint16_t* row_ptr = src + static_cast<size_t>(row_idx) * static_cast<size_t>(ncol);
         for (int j = 0; j < copy_cols; ++j) {
           const double v = static_cast<double>(Falcata::Common::HalfBitsToFloat(row_ptr[j]));
-          dst[j] = (std::fabs(v) > kZeroThreshold || std::isnan(v)) ? v : 0.0;
+          dst[j] = (!need_sanitize || std::fabs(v) > kZeroThreshold || std::isnan(v)) ? v : 0.0;
         }
       } else {
         const size_t stride = static_cast<size_t>(nrow);
         for (int j = 0; j < copy_cols; ++j) {
           const double v = static_cast<double>(Falcata::Common::HalfBitsToFloat(
               src[static_cast<size_t>(j) * stride + static_cast<size_t>(row_idx)]));
-          dst[j] = (std::fabs(v) > kZeroThreshold || std::isnan(v)) ? v : 0.0;
+          dst[j] = (!need_sanitize || std::fabs(v) > kZeroThreshold || std::isnan(v)) ? v : 0.0;
         }
       }
       break;
@@ -677,11 +692,14 @@ static inline const double* PrepareDenseRow(const void* data, int data_type, int
 // row-major float64 with ncol >= num_feature; otherwise writes into dst_slot (length num_feature).
 static inline const double* PrepareDenseBatchRow(const void* data, int data_type, int32_t nrow, int32_t ncol,
                                                  int is_row_major, int32_t row_idx, int num_feature,
-                                                 double* dst_slot) {
+                                                 double* dst_slot, bool need_sanitize = true) {
   const int copy_cols = std::min<int>(ncol, num_feature);
   if (data_type == C_API_DTYPE_FLOAT64 && is_row_major && ncol >= num_feature) {
     const double* row_ptr = reinterpret_cast<const double*>(data) +
                             static_cast<size_t>(row_idx) * static_cast<size_t>(ncol);
+    if (!need_sanitize) {
+      return row_ptr;
+    }
     bool clean = true;
     for (int j = 0; j < num_feature; ++j) {
       const double v = row_ptr[j];
@@ -697,11 +715,11 @@ static inline const double* PrepareDenseBatchRow(const void* data, int data_type
   switch (data_type) {
     case C_API_DTYPE_FLOAT64:
       CopyDenseFloatRow(reinterpret_cast<const double*>(data), nrow, ncol, is_row_major, row_idx, copy_cols,
-                             dst_slot);
+                        dst_slot, need_sanitize);
       break;
     case C_API_DTYPE_FLOAT32:
       CopyDenseFloatRow(reinterpret_cast<const float*>(data), nrow, ncol, is_row_major, row_idx, copy_cols,
-                             dst_slot);
+                        dst_slot, need_sanitize);
       break;
     case C_API_DTYPE_INT8:
       CopyDenseIntRow(reinterpret_cast<const int8_t*>(data), nrow, ncol, is_row_major, row_idx, copy_cols,
@@ -1632,16 +1650,18 @@ static void PredictDenseBatchWithPredictor(
         if (!direct_f64) {
           double* slot = stage_base + static_cast<size_t>(r) * static_cast<size_t>(num_feature);
           row_ptrs[r] = PrepareDenseBatchRow(data, data_type, nrow, ncol, is_row_major,
-                                             row_start + r, num_feature, slot);
+                                             row_start + r, num_feature, slot, need_sanitize);
         } else {
           const double* row_ptr = reinterpret_cast<const double*>(data) +
                                   static_cast<size_t>(row_start + r) * static_cast<size_t>(ncol);
           bool clean = true;
-          for (int j = 0; j < num_feature; ++j) {
-            const double v = row_ptr[j];
-            if (v != 0.0 && std::fabs(v) <= kZeroThreshold) {
-              clean = false;
-              break;
+          if (need_sanitize) {
+            for (int j = 0; j < num_feature; ++j) {
+              const double v = row_ptr[j];
+              if (v != 0.0 && std::fabs(v) <= kZeroThreshold) {
+                clean = false;
+                break;
+              }
             }
           }
           if (clean) {
@@ -1649,7 +1669,7 @@ static void PredictDenseBatchWithPredictor(
           } else {
             double* slot = ensure_stage() + static_cast<size_t>(r) * static_cast<size_t>(num_feature);
             CopyDenseFloatRow(reinterpret_cast<const double*>(data), nrow, ncol, /*is_row_major=*/1,
-                              row_start + r, num_feature, slot);
+                              row_start + r, num_feature, slot, /*need_sanitize=*/true);
             row_ptrs[r] = slot;
           }
         }

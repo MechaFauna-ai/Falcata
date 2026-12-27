@@ -757,36 +757,6 @@ if(USE_MPI)
   include_directories(${MPI_CXX_INCLUDE_PATH})
 endif()
 
-# zlib backs the FALB binary model format's compressed sections (space is the
-# point for an archived model). Prefer the system zlib (dynamic link keeps the
-# redistributable wheels portable); environments without dev headers (minimal
-# CI containers, stock Windows runners) fall back to a pinned static build.
-find_package(ZLIB)
-if(NOT ZLIB_FOUND)
-  message(STATUS "System zlib not found; building pinned static zlib 1.3.1 via FetchContent")
-  include(FetchContent)
-  set(ZLIB_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
-  set(SKIP_INSTALL_ALL ON CACHE BOOL "" FORCE)
-  # two independent hosts: a transient failure on one must not fail the build
-  # (the pinned SHA256 makes the mirror exactly as trustworthy as the origin)
-  fetchcontent_declare(
-    zlib_fallback
-    URL
-      https://github.com/madler/zlib/releases/download/v1.3.1/zlib-1.3.1.tar.gz
-      https://zlib.net/fossils/zlib-1.3.1.tar.gz
-    URL_HASH SHA256=9a93b2b7dfdac77ceba5a558a580e74667dd6fede4585b91eefb60f03b72df23
-  )
-  fetchcontent_makeavailable(zlib_fallback)
-  set_target_properties(zlibstatic PROPERTIES POSITION_INDEPENDENT_CODE ON)
-  target_include_directories(
-    zlibstatic
-    INTERFACE
-      $<BUILD_INTERFACE:${zlib_fallback_SOURCE_DIR}>
-      $<BUILD_INTERFACE:${zlib_fallback_BINARY_DIR}>
-  )
-  add_library(ZLIB::ZLIB ALIAS zlibstatic)
-endif()
-
 # Order the heaviest CPU TUs first so Ninja launches them at t=0 instead of
 # stranding them at the tail of parallel builds.
 set(
@@ -803,6 +773,7 @@ set(
       src/treelearner/feature_histogram.cpp
       src/boosting/boosting.cpp
       src/boosting/composite_boosting.cpp
+      src/boosting/ensemble_l2_stacker.cpp
       src/boosting/gbdt_model_binary.cpp
       src/boosting/gbdt_model_export.cpp
       src/boosting/gbdt_model_import.cpp
@@ -835,6 +806,7 @@ set(
       src/io/sparse_bin.cpp
       src/io/tomek_links.cpp
       src/io/train_share_states.cpp
+      src/io/zlib_codec.cpp
       src/metric/dcg_calculator.cpp
       src/network/linker_topo.cpp
       src/network/linkers_mpi.cpp
@@ -926,6 +898,7 @@ set(
       src/objective/cuda/cuda_multiclass_objective_lean_unweighted.cu
       src/objective/cuda/cuda_multiclass_objective_lean_weighted.cu
       src/objective/cuda/cuda_multi_quantile_objective.cu
+      src/objective/cuda/cuda_nccl_quantile_renew.cu
       src/objective/cuda/cuda_rank_objective.cu
       src/objective/cuda/cuda_regression_objective.cu
       src/objective/cuda/cuda_distributional_objective.cu
@@ -1088,11 +1061,8 @@ endif()
 add_library(falcata_capi_objs OBJECT ${API_SOURCES})
 
 add_library(falcata_objs OBJECT ${FLC_SOURCES})
-if(NOT __BUILD_FOR_R)
-  target_link_libraries(falcata_objs PUBLIC ZLIB::ZLIB)
-  if(UNIX)
-    target_link_libraries(falcata_objs PUBLIC ${CMAKE_DL_LIBS})
-  endif()
+if(NOT __BUILD_FOR_R AND UNIX)
+  target_link_libraries(falcata_objs PUBLIC ${CMAKE_DL_LIBS})
 endif()
 
 if(BUILD_CLI)
@@ -1119,7 +1089,6 @@ endif()
 # LightGBM headers include openmp, cuda, R etc. headers,
 # thus PUBLIC is required for building _falcata_swig target.
 target_link_libraries(_falcata PUBLIC falcata_capi_objs falcata_objs)
-target_link_libraries(_falcata PUBLIC ZLIB::ZLIB)
 
 if(MSVC AND NOT __BUILD_FOR_R)
   set_target_properties(_falcata PROPERTIES OUTPUT_NAME "lib_falcata")
@@ -1422,6 +1391,7 @@ if(BUILD_CPP_TEST)
       tests/cpp_tests/test_tree_add_prediction_score.cpp
       tests/cpp_tests/test_log.cpp
       tests/cpp_tests/test_main.cpp
+      tests/cpp_tests/test_metal_context.cpp
       tests/cpp_tests/test_metric_score_transfer_scope.cpp
       tests/cpp_tests/test_model_importers.cpp
       tests/cpp_tests/test_multi_val_sparse_bin.cpp
@@ -1438,6 +1408,7 @@ if(BUILD_CPP_TEST)
       tests/cpp_tests/test_oblique_transform.cpp
       tests/cpp_tests/test_embedded_oblique_booster.cpp
       tests/cpp_tests/test_ensemble_imbalance.cpp
+      tests/cpp_tests/test_ensemble_l2_stacker.cpp
       tests/cpp_tests/test_composite_boosting.cpp
       tests/cpp_tests/test_security_deserialization.cpp
       tests/cpp_tests/test_ensemble_selector.cpp
@@ -1477,6 +1448,7 @@ if(BUILD_CPP_TEST)
       tests/cpp_tests/test_trees_to_dataframe.cpp
       tests/cpp_tests/test_update_many_iters.cpp
       tests/cpp_tests/test_xentropy_lambda.cpp
+      tests/cpp_tests/test_zlib_codec.cpp
       tests/cpp_tests/testutils.cpp
     )
   if(MSVC)

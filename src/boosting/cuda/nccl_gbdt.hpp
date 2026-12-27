@@ -50,22 +50,16 @@ class NCCLGBDT: public GBDT_T {
 
   bool TrainOneIter(const score_t* gradients, const score_t* hessians) override;
 
-  const double* GetTrainingScore(int64_t* /*out_len*/) override {
-    Log::Fatal("GetTrainingScore is not supported for NCCLGBDT.");
-  }
+  const double* GetTrainingScore(int64_t* out_len) override;
 
-  void ResetTrainingData(const Dataset* /*train_data*/, const ObjectiveFunction* /*objective_function*/,
-                         const std::vector<const Metric*>& /*training_metrics*/) override {
-    Log::Fatal("ResetTrainingData is not supported for NCCLGBDT.");
-  }
+  void GetPredictAt(int data_idx, double* out_result, int64_t* out_len) override;
 
-  void ResetConfig(const Config* /*gbdt_config*/) override {
-    Log::Fatal("ResetConfig is not supported for NCCLGBDT.");
-  }
+  void ResetTrainingData(const Dataset* train_data, const ObjectiveFunction* objective_function,
+                         const std::vector<const Metric*>& training_metrics) override;
 
-  void SetRowMult(const uint8_t* /*row_mult*/, data_size_t /*num_data*/) override {
-    Log::Fatal("row_mult is not supported with multi-GPU training (num_gpu > 1).");
-  }
+  void ResetConfig(const Config* gbdt_config) override;
+
+  void SetRowMult(const uint8_t* row_mult, data_size_t num_data) override;
 
   void ShuffleModels(int /*start_iter*/, int /*end_iter*/) override {
     Log::Fatal("ShuffleModels is not supported for NCCLGBDT.");
@@ -129,9 +123,23 @@ class NCCLGBDT: public GBDT_T {
 
   void InitNCCLComponents(const Config* gbdt_config, const Dataset* train_data);
 
+  void GatherTrainingScoreToHost() const;
+
+  void InitNCCLNesterovBuffers();
+
+  void ScaleExistingModel(double factor) override;
+
+  void ShrinkAndAddDroppedDART(double scale, bool add_to_train);
+
+  void OnPostResetConfig(int old_drop_seed);
+
+  void CheckCustomQuantizedHessians(const score_t* hessians) const;
+
   data_size_t ApplyNCCLBagging(int iter);
 
   static void BoostingThread(NCCLGBDTComponent* thread_data);
+
+  static void BoostingLookaheadThread(NCCLGBDTComponent* thread_data);
 
   static void TrainTreeLearnerThread(NCCLGBDTComponent* thread_data, const int class_id, const bool is_first_tree);
 
@@ -159,7 +167,10 @@ class NCCLGBDT: public GBDT_T {
    *  rank, feature stripes, host-side per-level winner merge */
   bool feature_parallel_ = false;
   bool nccl_bagging_active_ = false;
+  bool nccl_need_rebag_ = false;
+  bool nccl_has_row_mult_ = false;
   data_size_t nccl_global_bag_cnt_ = 0;
+  int nccl_grad_batch_remaining_ = 0;
   std::unique_ptr<FeatureParallelMergeState> fp_merge_state_;
 
   std::vector<int> nccl_gpu_rank_;
@@ -173,6 +184,9 @@ class NCCLGBDT: public GBDT_T {
   mutable std::vector<double> gathered_train_score_;
   mutable bool gathered_train_score_on_device_ = false;
 };
+
+template <>
+const double* NCCLGBDT<DART>::GetTrainingScore(int64_t* out_len);
 
 }  // namespace Falcata
 

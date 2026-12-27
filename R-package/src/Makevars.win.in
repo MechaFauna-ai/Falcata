@@ -19,12 +19,12 @@ PKG_LIBS = \
     ${SHLIB_OPENMP_CXXFLAGS} \
     ${SHLIB_PTHREAD_FLAGS} \
     -lws2_32 \
-    -liphlpapi \
-    -lz
+    -liphlpapi
 
 OBJECTS = \
     boosting/boosting.o \
     boosting/ensemble_imbalance.o \
+    boosting/ensemble_l2_stacker.o \
     boosting/feature_neutral.o \
     boosting/gbdt.o \
     boosting/gbdt_model_binary.o \
@@ -60,6 +60,7 @@ OBJECTS = \
     io/tomek_links.o \
     io/train_share_states.o \
     io/tree.o \
+    io/zlib_codec.o \
     metric/dcg_calculator.o \
     metric/metric.o \
     objective/objective_function.o \
