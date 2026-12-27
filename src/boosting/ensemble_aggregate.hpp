@@ -52,7 +52,8 @@ inline void ValidateEnsembleAggArgs(const char* api_name,
                                     const double* weights,
                                     const double* prior_deltas,
                                     const double* sigmoids,
-                                    double* out) {
+                                    double* out,
+                                    const double* member_scales = nullptr) {
   if (nrow < 0) {
     Log::Fatal("%s: nrow (%" PRId64 ") must be non-negative", api_name, nrow);
   }
@@ -90,6 +91,13 @@ inline void ValidateEnsembleAggArgs(const char* api_name,
       }
     }
   }
+  if (member_scales != nullptr) {
+    for (int32_t k = 0; k < num_members; ++k) {
+      if (!std::isfinite(member_scales[k])) {
+        Log::Fatal("%s: member_scales[%d] must be finite", api_name, k);
+      }
+    }
+  }
   if (nrow > 0) {
     if (raw_margins == nullptr) {
       Log::Fatal("%s: raw_margins is null", api_name);
@@ -101,6 +109,46 @@ inline void ValidateEnsembleAggArgs(const char* api_name,
 }
 
 }  // namespace ensemble_agg_detail
+
+inline void ComputeEnsembleRFSliceScales(const int32_t* member_num_trees,
+                                         const int32_t* member_is_rf,
+                                         int32_t num_members,
+                                         int32_t start_iteration,
+                                         int32_t num_iteration,
+                                         double* out_scales,
+                                         int* out_any_scaled) {
+  if (num_members <= 0) {
+    Log::Fatal("FLC_EnsembleComputeRFSliceScales: num_members (%d) must be positive", num_members);
+  }
+  if (member_num_trees == nullptr || member_is_rf == nullptr || out_scales == nullptr) {
+    Log::Fatal("FLC_EnsembleComputeRFSliceScales: member_num_trees, member_is_rf, and out_scales must be non-null");
+  }
+  const int32_t s_idx = std::max<int32_t>(0, start_iteration);
+  const bool has_num_iter = (num_iteration > 0);
+  int any_scaled = 0;
+  for (int32_t j = 0; j < num_members; ++j) {
+    double scale = 1.0;
+    if (member_is_rf[j] != 0) {
+      const int32_t total_j = member_num_trees[j];
+      if (total_j < 0) {
+        Log::Fatal("FLC_EnsembleComputeRFSliceScales: member_num_trees[%d] (%d) must be non-negative", j, total_j);
+      }
+      const int64_t end_j = has_num_iter
+          ? std::min<int64_t>(static_cast<int64_t>(total_j),
+                              static_cast<int64_t>(s_idx) + static_cast<int64_t>(num_iteration))
+          : static_cast<int64_t>(total_j);
+      const int64_t used_j = std::max<int64_t>(0, end_j - static_cast<int64_t>(s_idx));
+      if (used_j > 0 && used_j != static_cast<int64_t>(total_j)) {
+        scale = static_cast<double>(total_j) / static_cast<double>(used_j);
+        any_scaled = 1;
+      }
+    }
+    out_scales[j] = scale;
+  }
+  if (out_any_scaled != nullptr) {
+    *out_any_scaled = any_scaled;
+  }
+}
 
 #ifdef USE_CUDA
 void EnsembleAggregatePredictionsCUDA(const double* raw_margins,
@@ -114,7 +162,9 @@ void EnsembleAggregatePredictionsCUDA(const double* raw_margins,
                                       const double* sigmoids,
                                       int device_id,
                                       void* cuda_stream,
-                                      double* out);
+                                      double* out,
+                                      const double* member_scales = nullptr,
+                                      const char* api_name = "FLC_EnsembleAggregatePredictions");
 #else
 inline void EnsembleAggregatePredictionsCUDA(const double*,
                                              int64_t,
@@ -127,8 +177,10 @@ inline void EnsembleAggregatePredictionsCUDA(const double*,
                                              const double*,
                                              int,
                                              void*,
-                                             double*) {
-  Log::Fatal("FLC_EnsembleAggregatePredictions: device aggregation requires Falcata to be built with CUDA support.");
+                                             double*,
+                                             const double* = nullptr,
+                                             const char* api_name = "FLC_EnsembleAggregatePredictions") {
+  Log::Fatal("%s: device aggregation requires Falcata to be built with CUDA support.", api_name);
 }
 #endif
 
@@ -145,13 +197,15 @@ inline void EnsembleAggregatePredictions(const double* raw_margins,
                                          int device_id,
                                          void* cuda_stream,
                                          int num_threads,
-                                         double* out) {
+                                         double* out,
+                                         const double* member_scales = nullptr,
+                                         const char* api_name = "FLC_EnsembleAggregatePredictions") {
   if (is_device != 0 && is_device != 1) {
-    Log::Fatal("FLC_EnsembleAggregatePredictions: is_device (%d) must be 0 or 1", is_device);
+    Log::Fatal("%s: is_device (%d) must be 0 or 1", api_name, is_device);
   }
   ensemble_agg_detail::ValidateEnsembleAggArgs(
-      "FLC_EnsembleAggregatePredictions", raw_margins, nrow, num_members, agg_mode,
-      is_binary, raw_score, weights, prior_deltas, sigmoids, out);
+      api_name, raw_margins, nrow, num_members, agg_mode,
+      is_binary, raw_score, weights, prior_deltas, sigmoids, out, member_scales);
   if (nrow == 0) {
     return;
   }
@@ -159,7 +213,7 @@ inline void EnsembleAggregatePredictions(const double* raw_margins,
   if (is_device == 1) {
     EnsembleAggregatePredictionsCUDA(
         raw_margins, nrow, num_members, agg_mode, is_binary, raw_score,
-        weights, prior_deltas, sigmoids, device_id, cuda_stream, out);
+        weights, prior_deltas, sigmoids, device_id, cuda_stream, out, member_scales, api_name);
     return;
   }
 
@@ -182,11 +236,18 @@ inline void EnsembleAggregatePredictions(const double* raw_margins,
       s_buf[static_cast<size_t>(k)] = sigmoids[k];
     }
   }
+  std::vector<double> sc_buf(static_cast<size_t>(K), 1.0);
+  if (member_scales != nullptr) {
+    for (int32_t k = 0; k < K; ++k) {
+      sc_buf[static_cast<size_t>(k)] = member_scales[k];
+    }
+  }
 
   const int max_threads = ensemble_agg_detail::ResolveNumThreads(num_threads);
   const double* w = w_buf.data();
   const double* delta = d_buf.data();
   const double* sig = s_buf.data();
+  const double* scale = sc_buf.data();
 
   if (agg_mode == kEnsembleAggMarginMean) {
     const bool apply_sig = (is_binary != 0 && raw_score == 0);
@@ -199,7 +260,7 @@ inline void EnsembleAggregatePredictions(const double* raw_margins,
       const double* row = raw_margins + static_cast<size_t>(i) * static_cast<size_t>(K);
       double acc = 0.0;
       for (int32_t k = 0; k < K; ++k) {
-        acc += (row[k] + delta[k]) * w[k];
+        acc += (row[k] * scale[k] + delta[k]) * w[k];
       }
       out[i] = apply_sig ? ensemble_agg_detail::StableSigmoid(sig0 * acc) : acc;
       OMP_LOOP_EX_END();
@@ -218,7 +279,7 @@ inline void EnsembleAggregatePredictions(const double* raw_margins,
       const double* row = raw_margins + static_cast<size_t>(i) * static_cast<size_t>(K);
       double acc = 0.0;
       for (int32_t k = 0; k < K; ++k) {
-        const double v = row[k] + delta[k];
+        const double v = row[k] * scale[k] + delta[k];
         const double p = apply_sig ? ensemble_agg_detail::StableSigmoid(sig[k] * v) : v;
         acc += p * w[k];
       }
@@ -239,7 +300,7 @@ inline void EnsembleAggregatePredictions(const double* raw_margins,
       const double* row = raw_margins + static_cast<size_t>(i) * static_cast<size_t>(K);
       double* dst = out + static_cast<size_t>(i) * static_cast<size_t>(K);
       for (int32_t k = 0; k < K; ++k) {
-        const double v = row[k] + delta[k];
+        const double v = row[k] * scale[k] + delta[k];
         dst[k] = apply_sig ? ensemble_agg_detail::StableSigmoid(sig[k] * v) : v;
       }
       OMP_LOOP_EX_END();
@@ -268,9 +329,11 @@ inline void EnsembleAggregatePredictions(const double* raw_margins,
       std::vector<int64_t> order(static_cast<size_t>(nrow));
       std::iota(order.begin(), order.end(), int64_t{0});
       const double dk = delta[k];
+      const double sck = scale[k];
       std::vector<double> col_vals(static_cast<size_t>(nrow));
       for (int64_t i = 0; i < nrow; ++i) {
-        col_vals[static_cast<size_t>(i)] = raw_margins[static_cast<size_t>(i) * static_cast<size_t>(K) + static_cast<size_t>(k)] + dk;
+        col_vals[static_cast<size_t>(i)] =
+            raw_margins[static_cast<size_t>(i) * static_cast<size_t>(K) + static_cast<size_t>(k)] * sck + dk;
       }
       // Sort ascending with NaNs placed strictly at the end (matching NumPy mergesort).
       std::stable_sort(order.begin(), order.end(), [&col_vals](int64_t a, int64_t b) {

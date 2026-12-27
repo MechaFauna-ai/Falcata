@@ -64,6 +64,29 @@ int FLC_ObliqueTransformCUDA(const void* data,
   API_END();
 }
 
+int FLC_ObliqueTransformMetal(const void* data,
+                              int data_type,
+                              int64_t nrow,
+                              int32_t ncol,
+                              int64_t row_stride,
+                              int64_t col_stride,
+                              int32_t num_proj,
+                              const int64_t* proj_offsets,
+                              const int32_t* proj_cols,
+                              const float* proj_weights,
+                              const float* center,
+                              const float* scale,
+                              int copy_orig,
+                              int out_dtype,
+                              void* out,
+                              int device_id) {
+  API_BEGIN();
+  Falcata::ObliqueTransformMetal(data, data_type, nrow, ncol, row_stride, col_stride, num_proj,
+                                 proj_offsets, proj_cols, proj_weights, center, scale,
+                                 copy_orig, out_dtype, out, device_id);
+  API_END();
+}
+
 int FLC_ObliquePoolFit(const void* data,
                        int data_type,
                        int64_t nrow,
@@ -194,6 +217,33 @@ int FLC_ObliqueTransformCUDARankGauss(const void* data,
                                          proj_offsets, proj_cols, proj_weights, center, scale,
                                          rg_offsets, rg_knots_x, rg_knots_z,
                                          copy_orig, out_dtype, out, device_id, cuda_stream);
+  API_END();
+}
+
+int FLC_ObliqueTransformMetalRankGauss(const void* data,
+                                       int data_type,
+                                       int64_t nrow,
+                                       int32_t ncol,
+                                       int64_t row_stride,
+                                       int64_t col_stride,
+                                       int32_t num_proj,
+                                       const int64_t* proj_offsets,
+                                       const int32_t* proj_cols,
+                                       const float* proj_weights,
+                                       const float* center,
+                                       const float* scale,
+                                       const int64_t* rg_offsets,
+                                       const float* rg_knots_x,
+                                       const float* rg_knots_z,
+                                       int copy_orig,
+                                       int out_dtype,
+                                       void* out,
+                                       int device_id) {
+  API_BEGIN();
+  Falcata::ObliqueTransformMetalRankGauss(data, data_type, nrow, ncol, row_stride, col_stride, num_proj,
+                                          proj_offsets, proj_cols, proj_weights, center, scale,
+                                          rg_offsets, rg_knots_x, rg_knots_z,
+                                          copy_orig, out_dtype, out, device_id);
   API_END();
 }
 

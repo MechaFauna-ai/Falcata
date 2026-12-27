@@ -139,7 +139,7 @@ class FeatureGroup {
   }
 
   FeatureGroup(std::vector<std::unique_ptr<BinMapper>>* bin_mappers,
-    data_size_t num_data) : num_feature_(1), is_multi_val_(false), efb_stage_separate_(false) {
+    data_size_t num_data, bool force_dense = false) : num_feature_(1), is_multi_val_(false), efb_stage_separate_(false) {
     CHECK_EQ(static_cast<int>(bin_mappers->size()), 1);
     // use bin at zero to store default_bin
     num_total_bin_ = 1;
@@ -155,7 +155,7 @@ class FeatureGroup {
       num_total_bin_ += num_bin;
       bin_offsets_.emplace_back(num_total_bin_);
     }
-    CreateBinData(num_data, false, false, false);
+    CreateBinData(num_data, false, force_dense, false);
   }
 
   /*!

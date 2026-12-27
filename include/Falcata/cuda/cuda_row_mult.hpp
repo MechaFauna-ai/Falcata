@@ -60,6 +60,26 @@ data_size_t CUDACompactRowMultWithBagging(const uint8_t* d_base_row_mult,
                                           cudaStream_t stream = nullptr);
 
 /*!
+ * \brief Fused single-pass composition of a base uint8_t row_mult with per-iteration
+ *        class-balanced Philox bagging (pos_bagging_fraction / neg_bagging_fraction).
+ */
+data_size_t CUDACompactRowMultWithBalancedBagging(const uint8_t* d_base_row_mult,
+                                                  const label_t* d_labels,
+                                                  data_size_t num_data,
+                                                  double pos_bagging_fraction,
+                                                  double neg_bagging_fraction,
+                                                  int iter,
+                                                  int seed,
+                                                  uint8_t* d_effective_row_mult,
+                                                  CUDAVector<data_size_t>* scratch,
+                                                  CUDAVector<data_size_t>* block_buffer,
+                                                  data_size_t* d_out_indices,
+                                                  data_size_t* pinned_meta = nullptr,
+                                                  data_size_t* mapped_meta_device = nullptr,
+                                                  data_size_t* out_first_active = nullptr,
+                                                  cudaStream_t stream = nullptr);
+
+/*!
  * \brief Pre-size scratch buffers for CUDACompactRowMult* so async launches perform zero cudaMalloc.
  */
 void CUDAPresizeRowMultScratch(data_size_t num_data,

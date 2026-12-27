@@ -47,10 +47,10 @@ jobs:
             container: 'ghcr.io/lightgbm-org/lightgbm-vsts-agent:manylinux_2_28_x86_64'
             artifact-name: swig-linux-x86_64-jar
             os-display-name: 'manylinux_2_28'
-          - os: macos-26-intel
+          - os: macos-26
             compiler: clang
             container: null
-            artifact-name: swig-macos-x86_64-jar
+            artifact-name: swig-macos-arm64-jar
           # Visual Studio 2022
           - os: windows-2022
             compiler: msvc

@@ -110,7 +110,7 @@ struct CHAllocator {
     n = SIZE_ALIGNED(n);
     #ifdef USE_CUDA
       if (FLC_config_::current_device == lgbm_device_cuda && FLC_config_::EffectivePinHostAllocs()) {
-        cudaError_t ret = cudaHostAlloc(reinterpret_cast<void**>(&ptr), n*sizeof(T), cudaHostAllocPortable);
+        cudaError_t ret = AllocatePinnedHost(reinterpret_cast<void**>(&ptr), n*sizeof(T), cudaHostAllocPortable);
         if (ret != cudaSuccess) {
           Log::Warning("Defaulting to malloc in CHAllocator!!!");
           ptr = reinterpret_cast<T*>(_mm_malloc(n*sizeof(T), 16));
@@ -159,7 +159,7 @@ struct CHAllocator {
             return;
         }
         if (attributes.type == cudaMemoryTypeHost) {
-          CUDASUCCESS_OR_FATAL(cudaFreeHost(p));
+          CUDASUCCESS_OR_FATAL(FreePinnedHost(p));
         } else {
           _mm_free(p);
         }
