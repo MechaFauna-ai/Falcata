@@ -383,8 +383,9 @@ def _aggregate_predictions_cpu(
     weights: Optional[np.ndarray] = None,
     prior_deltas: Optional[np.ndarray] = None,
     sigmoids: Optional[np.ndarray] = None,
+    member_scales: Optional[np.ndarray] = None,
 ) -> np.ndarray:
-    """Aggregate a host ``(N, K)`` float64 raw-margin array via ``FLC_EnsembleAggregatePredictions``."""
+    """Aggregate a host ``(N, K)`` float64 raw-margin array via ``FLC_EnsembleAggregatePredictionsEx``."""
     mat = np.ascontiguousarray(raw_mat, dtype=np.float64)
     if mat.ndim != 2:
         raise ValueError(f"Expected 2-D raw_margins array, got shape {mat.shape}")
@@ -394,14 +395,17 @@ def _aggregate_predictions_cpu(
     w_c = np.ascontiguousarray(weights, dtype=np.float64) if weights is not None else None
     d_c = np.ascontiguousarray(prior_deltas, dtype=np.float64) if prior_deltas is not None else None
     s_c = np.ascontiguousarray(sigmoids, dtype=np.float64) if sigmoids is not None else None
+    sc_c = np.ascontiguousarray(member_scales, dtype=np.float64) if member_scales is not None else None
     if w_c is not None and (w_c.ndim != 1 or w_c.shape[0] != k):
         raise ValueError(f"weights must have shape ({k},), got {w_c.shape}")
     if d_c is not None and (d_c.ndim != 1 or d_c.shape[0] != k):
         raise ValueError(f"prior_deltas must have shape ({k},), got {d_c.shape}")
     if s_c is not None and (s_c.ndim != 1 or s_c.shape[0] != k):
         raise ValueError(f"sigmoids must have shape ({k},), got {s_c.shape}")
+    if sc_c is not None and (sc_c.ndim != 1 or sc_c.shape[0] != k):
+        raise ValueError(f"member_scales must have shape ({k},), got {sc_c.shape}")
     _safe_call(
-        _LIB.FLC_EnsembleAggregatePredictions(
+        _LIB.FLC_EnsembleAggregatePredictionsEx(
             mat.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
             ctypes.c_int64(nrow),
             ctypes.c_int32(k),
@@ -411,6 +415,7 @@ def _aggregate_predictions_cpu(
             w_c.ctypes.data_as(ctypes.POINTER(ctypes.c_double)) if w_c is not None else None,
             d_c.ctypes.data_as(ctypes.POINTER(ctypes.c_double)) if d_c is not None else None,
             s_c.ctypes.data_as(ctypes.POINTER(ctypes.c_double)) if s_c is not None else None,
+            sc_c.ctypes.data_as(ctypes.POINTER(ctypes.c_double)) if sc_c is not None else None,
             ctypes.c_int(0),
             ctypes.c_int(-1),
             ctypes.c_void_p(0),
@@ -2618,12 +2623,17 @@ class Ensemble:
         start_iter = kwargs.get("start_iteration", 0)
         num_iter = kwargs.get("num_iteration", None)
         has_iter_range = bool(start_iter) or (num_iter is not None and num_iter > 0)
-        if (kwargs.get("pred_leaf") or kwargs.get("pred_contrib")) and (
-            has_iter_range or members or aggregate != "margin_mean"
-        ):
+        is_non_scalar_pred = bool(
+            kwargs.get("pred_leaf") or kwargs.get("pred_contrib") or kwargs.get("pred_interactions")
+        )
+        if is_non_scalar_pred and (has_iter_range or members or aggregate != "margin_mean"):
             raise ValueError(
-                "pred_leaf and pred_contrib are not supported with members=True, non-margin aggregation, "
-                "or per-member iteration ranges; use to_booster().predict(...) instead."
+                "pred_leaf, pred_contrib, and pred_interactions are not supported with members=True, "
+                "non-margin aggregation, or per-member iteration ranges; use to_booster().predict(...) instead."
+            )
+        if is_non_scalar_pred and deltas is not None:
+            raise ValueError(
+                "recalibrate_prior=True is not supported with pred_leaf, pred_contrib, or pred_interactions."
             )
 
         if not members and aggregate == "margin_mean":
@@ -2657,11 +2667,14 @@ class Ensemble:
                 if deltas is None:
                     return np.asarray(bst.predict(X, raw_score=raw_score, **kwargs))
                 raw_margin = np.asarray(bst.predict(X, raw_score=True, **kwargs), dtype=np.float64)
-                shifted = raw_margin + float(np.dot(w_arr, deltas))
-                return (
-                    shifted
-                    if (raw_score or not self._is_binary)
-                    else _stable_sigmoid(self._member_sigmoids[0] * shifted)
+                return _aggregate_predictions_cpu(
+                    raw_margin.reshape(-1, 1),
+                    agg_mode=_AGG_MARGIN_MEAN,
+                    is_binary=self._is_binary,
+                    raw_score=raw_score,
+                    weights=np.ones(1, dtype=np.float64),
+                    prior_deltas=np.array([float(np.dot(w_arr, deltas))], dtype=np.float64),
+                    sigmoids=np.array([self._member_sigmoids[0]], dtype=np.float64),
                 )
 
         # Per-member raw margins in one single strided predictor pass -> fused CUDA or native CPU aggregation
@@ -2682,38 +2695,51 @@ class Ensemble:
             )
             self._merged_strided_cache[use_best_iteration] = strided_bst
 
-        rf_iter_range = has_iter_range and any(self._member_is_rf)
-        if not rf_iter_range:
-            fused = self._try_fused_cuda_predict_agg(
-                strided_bst=strided_bst,
-                X=X,
-                num_members=k,
-                agg_mode=agg_mode,
-                raw_score=raw_score,
-                weights=w_arr,
-                deltas=deltas,
-                sigmoids=sigmoids,
-                kwargs=kwargs,
+        member_scales: Optional[np.ndarray] = None
+        if has_iter_range and any(self._member_is_rf):
+            # Strided RF members pre-scale every tree by 1 / total_j; derive slice scales natively in C++.
+            member_trees = np.asarray(
+                [
+                    niters[j] if (niters is not None and niters[j] > 0) else self.boosters_[j].num_trees()
+                    for j in range(k)
+                ],
+                dtype=np.int32,
             )
-            if fused is not None:
-                return fused
+            member_rf = np.asarray([1 if is_rf else 0 for is_rf in self._member_is_rf], dtype=np.int32)
+            scales = np.ones(k, dtype=np.float64)
+            any_scaled = ctypes.c_int(0)
+            _safe_call(
+                _LIB.FLC_EnsembleComputeRFSliceScales(
+                    member_trees.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+                    member_rf.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+                    ctypes.c_int32(k),
+                    ctypes.c_int32(int(start_iter or 0)),
+                    ctypes.c_int32(int(num_iter) if (num_iter is not None and int(num_iter) > 0) else 0),
+                    scales.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+                    ctypes.byref(any_scaled),
+                )
+            )
+            if any_scaled.value != 0:
+                member_scales = scales
+
+        fused = self._try_fused_cuda_predict_agg(
+            strided_bst=strided_bst,
+            X=X,
+            num_members=k,
+            agg_mode=agg_mode,
+            raw_score=raw_score,
+            weights=w_arr,
+            deltas=deltas,
+            sigmoids=sigmoids,
+            member_scales=member_scales,
+            kwargs=kwargs,
+        )
+        if fused is not None:
+            return fused
 
         raw_mat = np.asarray(strided_bst.predict(X, raw_score=True, **kwargs), dtype=np.float64)
         if raw_mat.ndim == 1:
             raw_mat = raw_mat.reshape(-1, k)
-        if rf_iter_range:
-            # Strided RF members pre-scale every tree by 1 / total_j; rescale to average over the requested slice.
-            raw_mat = raw_mat.copy()
-            s_idx = max(0, int(start_iter or 0))
-            n_req = int(num_iter) if (num_iter is not None and int(num_iter) > 0) else None
-            for j in range(k):
-                if not self._member_is_rf[j]:
-                    continue
-                total_j = niters[j] if (niters is not None and niters[j] > 0) else self.boosters_[j].num_trees()
-                end_j = min(total_j, s_idx + n_req) if n_req is not None else total_j
-                used_j = max(0, end_j - s_idx)
-                if used_j > 0 and used_j != total_j:
-                    raw_mat[:, j] *= float(total_j) / float(used_j)
         return _aggregate_predictions_cpu(
             raw_mat,
             agg_mode=agg_mode,
@@ -2722,6 +2748,7 @@ class Ensemble:
             weights=w_arr,
             prior_deltas=deltas,
             sigmoids=sigmoids,
+            member_scales=member_scales,
         )
 
     def _try_fused_cuda_predict_agg(
@@ -2735,6 +2762,7 @@ class Ensemble:
         weights: np.ndarray,
         deltas: Optional[np.ndarray],
         sigmoids: np.ndarray,
+        member_scales: Optional[np.ndarray],
         kwargs: Dict[str, Any],
     ) -> Optional[np.ndarray]:
         """Run fused CUDA strided prediction + on-device aggregation when eligible, avoiding (N, K) D2H copy."""
@@ -2745,6 +2773,7 @@ class Ensemble:
             or kwargs.get("pred_early_stop", False)
             or kwargs.get("pred_leaf", False)
             or kwargs.get("pred_contrib", False)
+            or kwargs.get("pred_interactions", False)
             or not isinstance(X, np.ndarray)
             or X.ndim != 2
             or X.dtype not in (np.float32, np.float64)
@@ -2819,11 +2848,12 @@ class Ensemble:
         w_c = np.ascontiguousarray(weights, dtype=np.float64)
         d_c = np.ascontiguousarray(deltas, dtype=np.float64) if deltas is not None else None
         s_c = np.ascontiguousarray(sigmoids, dtype=np.float64)
+        sc_c = np.ascontiguousarray(member_scales, dtype=np.float64) if member_scales is not None else None
         out_shape: Tuple[int, ...] = (nrow, num_members) if agg_mode == _AGG_MEMBERS else (nrow,)
         out = np.empty(out_shape, dtype=np.float64)
         out_len = ctypes.c_int64(0)
         _safe_call(
-            _LIB.FLC_BoosterPredictEnsembleAggCUDA(
+            _LIB.FLC_BoosterPredictEnsembleAggCUDAEx(
                 strided_bst._handle,
                 X.ctypes.data_as(ctypes.c_void_p),
                 ctypes.c_int(dtype_code),
@@ -2843,6 +2873,7 @@ class Ensemble:
                 w_c.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
                 d_c.ctypes.data_as(ctypes.POINTER(ctypes.c_double)) if d_c is not None else None,
                 s_c.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+                sc_c.ctypes.data_as(ctypes.POINTER(ctypes.c_double)) if sc_c is not None else None,
                 ctypes.c_int(0),
                 out.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
                 ctypes.byref(out_len),
