@@ -468,9 +468,9 @@ def test_metal_unsupported_modes_error_cleanly() -> None:
     X = rng.normal(size=(500, 4)).astype(np.float32)
     y = X[:, 0] + 0.1 * rng.normal(size=500)
     for bad_params in (
-        {"tree_growth": "oblivious", "max_depth": 4},
         {"monotone_constraints": [1, 0, 0, 0], "monotone_constraints_method": "intermediate"},
         {"monotone_constraints": [1, 0, 0, 0], "monotone_penalty": 1.0},
+        {"cegb_penalty_feature_lazy": [1.0, 0.0, 0.0, 0.0]},
     ):
         with pytest.raises(flc.basic.FalcataError, match="(?i)metal"):
             _train(X, y, "metal", rounds=2, **bad_params)

@@ -431,7 +431,7 @@ def test_metal_diverse_ensemble_spec_routing_and_fit() -> None:
         {"pgbm_leaf_variance": True, "num_leaves": 15},
     ):
         assert _resolve_spec_device_native("metal", spec_params) == "metal"
-    assert _resolve_spec_device_native("metal", {"tree_growth": "oblivious", "max_depth": 6}) == "cpu"
+    assert _resolve_spec_device_native("metal", {"tree_growth": "oblivious", "max_depth": 6}) == "metal"
     assert _resolve_spec_device_native("metal", {"tree_mode": "vector_leaf", "num_leaves": 15}) == "cpu"
 
     rng = np.random.default_rng(801)

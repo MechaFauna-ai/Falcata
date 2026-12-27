@@ -40,6 +40,7 @@
 #include "../piecewise_linear_tree.hpp"
 #include "metal_advanced_modes.hpp"
 #include "metal_kernels.hpp"
+#include "metal_oblivious_tree.hpp"
 
 namespace Falcata {
 
@@ -521,9 +522,22 @@ void MetalTreeLearner::Init(const Dataset* train_data, bool is_constant_hessian)
   best_split_per_leaf_.resize(config_->num_leaves);
   constraints_.reset(LeafConstraintsBase::Create(config_, config_->num_leaves, num_features_));
   col_sampler_.SetTrainingData(train_data_);
-  if (CostEfficientGradientBoosting::IsEnable(config_)) {
+  if (config_->tree_growth != std::string("oblivious") && CostEfficientGradientBoosting::IsEnable(config_)) {
     cegb_.reset(new CostEfficientGradientBoosting(this));
     cegb_->Init();
+  } else {
+    cegb_.reset();
+  }
+  if (config_->tree_growth == std::string("oblivious") &&
+      ObliviousCEGBState::HasPenaltyConfig(config_)) {
+    oblivious_cegb_.Configure(config_, train_data_, /*preserve_history=*/false);
+  } else {
+    oblivious_cegb_.Reset();
+  }
+  last_tree_oblivious_ = false;
+  oblivious_indices_materialized_ = false;
+  if (oblivious_trainer_ != nullptr) {
+    oblivious_trainer_->InvalidateDatasetMeta();
   }
 
   leaf_begin_.assign(config_->num_leaves, 0);
@@ -548,8 +562,10 @@ void MetalTreeLearner::Init(const Dataset* train_data, bool is_constant_hessian)
     ExtractDatasetToMetal();
   }
   ResetErrorFeedbackBuffer();
+  allocated_hist_leaves_ = 0;
   AllocateHistBuffers(config_->num_leaves);
   allocated_num_leaves_ = config_->num_leaves;
+  last_config_oblivious_ = (config_->tree_growth == std::string("oblivious"));
 
   if (prof_.enabled) {
     prof_.init_extract_us += ElapsedUs(t0);
@@ -617,7 +633,8 @@ bool MetalTreeLearner::MulticlassConcurrentSupported() const {
   if (!use_i32_hist_ || gpu_num_features_ == 0u || !wide_feats_.empty()) {
     return false;
   }
-  if (config_ == nullptr || config_->extra_trees || !config_->monotone_constraints.empty() ||
+  if (config_ == nullptr || config_->tree_growth == std::string("oblivious") ||
+      config_->extra_trees || !config_->monotone_constraints.empty() ||
       cegb_ != nullptr || forced_split_json_ != nullptr ||
       config_->honest || config_->linear_tree || config_->pgbm_leaf_variance ||
       config_->era_split_mode != std::string("none") ||
@@ -802,13 +819,26 @@ void MetalTreeLearner::ResetTrainingDataInner(const Dataset* train_data,
     ExtractDatasetToMetal();
   }
   ResetErrorFeedbackBuffer();
+  allocated_hist_leaves_ = 0;
   AllocateHistBuffers(config_->num_leaves);
   allocated_num_leaves_ = config_->num_leaves;
+  last_config_oblivious_ = (config_->tree_growth == std::string("oblivious"));
   if (cegb_ != nullptr) {
     cegb_->Init();
   }
   if (config_->linear_tree) {
     InitLinear(train_data_, config_->num_leaves);
+  }
+  if (config_->tree_growth == std::string("oblivious") &&
+      ObliviousCEGBState::HasPenaltyConfig(config_)) {
+    oblivious_cegb_.Configure(config_, train_data_, /*preserve_history=*/false);
+  } else {
+    oblivious_cegb_.Reset();
+  }
+  last_tree_oblivious_ = false;
+  oblivious_indices_materialized_ = false;
+  if (oblivious_trainer_ != nullptr) {
+    oblivious_trainer_->InvalidateDatasetMeta();
   }
 }
 
@@ -819,14 +849,25 @@ void MetalTreeLearner::InitLinear(const Dataset* train_data, const int /*max_lea
 }
 
 void MetalTreeLearner::ResetConfig(const Config* config) {
+  const bool prev_oblivious = last_config_oblivious_;
+  const bool leaves_changed = (allocated_num_leaves_ != config->num_leaves);
   config_ = config;
-  if (allocated_num_leaves_ != config_->num_leaves) {
+  const bool now_oblivious = (config_->tree_growth == std::string("oblivious"));
+  last_config_oblivious_ = now_oblivious;
+  if (prev_oblivious && !now_oblivious) {
+    last_tree_oblivious_ = false;
+    oblivious_indices_materialized_ = false;
+  }
+  if (leaves_changed) {
     best_split_per_leaf_.resize(config_->num_leaves);
     leaf_begin_.assign(config_->num_leaves, 0);
     leaf_count_.assign(config_->num_leaves, 0);
     leaf_states_.resize(config_->num_leaves);
-    AllocateHistBuffers(config_->num_leaves);
     allocated_num_leaves_ = config_->num_leaves;
+  }
+  if (!now_oblivious &&
+      (leaves_changed || allocated_hist_leaves_ < config_->num_leaves || allocated_hist_i32_ != use_i32_hist_)) {
+    AllocateHistBuffers(config_->num_leaves);
   }
   if (ef_quant_mode_ != config_->quant_mode ||
       ef_qbins_ != std::max(2, config_->num_grad_quant_bins) ||
@@ -850,13 +891,19 @@ void MetalTreeLearner::ResetConfig(const Config* config) {
       }
     }
   }
-  if (CostEfficientGradientBoosting::IsEnable(config_)) {
+  if (config_->tree_growth != std::string("oblivious") && CostEfficientGradientBoosting::IsEnable(config_)) {
     if (cegb_ == nullptr) {
       cegb_.reset(new CostEfficientGradientBoosting(this));
     }
     cegb_->Init();
   } else {
     cegb_.reset();
+  }
+  if (config_->tree_growth == std::string("oblivious") &&
+      (ObliviousCEGBState::HasPenaltyConfig(config_) || oblivious_cegb_.TrackLazyHistory())) {
+    oblivious_cegb_.Configure(config_, train_data_, /*preserve_history=*/true);
+  } else {
+    oblivious_cegb_.Reset();
   }
   constraints_.reset(LeafConstraintsBase::Create(config_, config_->num_leaves, num_features_));
   if (!config_->honest && honest_est_active_) {
@@ -1051,7 +1098,12 @@ void MetalTreeLearner::ExtractDatasetToMetal() {
 }
 
 void MetalTreeLearner::AllocateHistBuffers(int num_leaves) {
+  if (config_ != nullptr && config_->tree_growth == std::string("oblivious")) {
+    return;
+  }
   if (gpu_num_features_ == 0 || num_leaves <= 0) return;
+  allocated_hist_leaves_ = num_leaves;
+  allocated_hist_i32_ = use_i32_hist_;
   const size_t elem_size = use_i32_hist_ ? sizeof(int32_t) : sizeof(int64_t);
   size_t hist_elems = static_cast<size_t>(num_leaves) * gpu_num_features_ * 256ULL;
   size_t hist_bytes = hist_elems * elem_size;
@@ -1151,6 +1203,15 @@ void MetalTreeLearner::EnsureRootIndicesMaterialized() const {
   for (data_size_t i = 0; i < num_data_; ++i) {
     metal_->indices_ptr[i] = i;
   }
+  root_implicit_iota_ = false;
+}
+
+void MetalTreeLearner::EnsureObliviousIndicesMaterialized(int num_leaves) const {
+  if (!last_tree_oblivious_ || oblivious_indices_materialized_ || oblivious_trainer_ == nullptr) {
+    return;
+  }
+  oblivious_trainer_->MaterializeLeafIndices(num_leaves, metal_->indices_ptr, &leaf_begin_, &leaf_count_);
+  oblivious_indices_materialized_ = true;
   root_implicit_iota_ = false;
 }
 
@@ -4788,6 +4849,11 @@ MetalTreeLearner::AsyncTreeJob MetalTreeLearner::StartCompleteDeviceTreeAsync(
     const std::vector<int8_t>& is_feat_used) {
   gradients_ = gradients;
   hessians_ = hessians;
+  last_tree_oblivious_ = false;
+  oblivious_indices_materialized_ = false;
+  if (allocated_hist_leaves_ < config_->num_leaves || allocated_hist_i32_ != use_i32_hist_) {
+    AllocateHistBuffers(config_->num_leaves);
+  }
   AsyncTreeJob job;
   std::vector<int> active_wide_feats;
   PrepareTreeFeatureAndRootState(
@@ -4975,11 +5041,90 @@ std::unique_ptr<Tree> MetalTreeLearner::FinalizeCompleteDeviceTreeAsync(AsyncTre
   return std::move(job->tree);
 }
 
+Tree* MetalTreeLearner::TrainObliviousMetal(
+    const score_t* gradients,
+    const score_t* hessians,
+    const std::vector<int8_t>& is_feat_used,
+    const std::vector<uint32_t>& active_gpu_feats,
+    const std::vector<uint32_t>& cat_act_indices,
+    const std::vector<int>& active_wide_feats) {
+  bool gh_by_pos = false;
+  PrepareTreeGradients(gradients, hessians, /*allow_device_tree=*/true, &gh_by_pos);
+
+  auto tree = std::unique_ptr<Tree>(new Tree(config_->num_leaves, false, false));
+  if (oblivious_trainer_ == nullptr) {
+    oblivious_trainer_.reset(new MetalObliviousTreeTrainer());
+  }
+
+  MetalObliviousContext octx;
+  octx.device = (__bridge void*)metal_->dev;
+  octx.command_queue = (__bridge void*)metal_->queue;
+  octx.tiled_bins_buf = (__bridge void*)metal_->tiled_bins;
+  octx.col_bins_buf = has_col_bins_ ? (__bridge void*)metal_->col_bins : nullptr;
+  octx.gh_buf = (__bridge void*)metal_->gh_a;
+  octx.packed_gh_buf = (__bridge void*)metal_->packed_gh_a;
+  octx.indices_buf = (used_data_indices_ != nullptr) ? (__bridge void*)metal_->indices_a : nullptr;
+
+  octx.tiled_bins_ptr = metal_->tiled_bins_ptr;
+  octx.col_bins_ptr = metal_->col_bins_ptr;
+  octx.gh_ptr = metal_->gh_a_ptr;
+  octx.packed_gh_ptr = metal_->packed_a_ptr;
+  octx.indices_ptr = (used_data_indices_ != nullptr) ? metal_->indices_a_ptr : nullptr;
+
+  octx.train_data = train_data_;
+  octx.config = config_;
+  octx.col_sampler = &col_sampler_;
+  octx.oblivious_cegb = &oblivious_cegb_;
+
+  octx.gradients = gradients;
+  octx.hessians = hessians;
+
+  octx.num_data = num_data_;
+  octx.n_used = leaf_count_[0];
+  octx.n_pad = n_pad_;
+  octx.gpu_num_features = gpu_num_features_;
+  octx.fg_count = fg_count_;
+  octx.has_col_bins = has_col_bins_;
+  octx.has_bag = (used_data_indices_ != nullptr);
+  octx.is_constant_hessian = is_constant_hessian_;
+  octx.use_i32_hist = use_i32_hist_;
+  octx.use_packed16 = use_packed16_;
+  octx.gh_by_pos = gh_by_pos;
+
+  octx.inv_scale_g = inv_scale_g_;
+  octx.inv_scale_h = inv_scale_h_;
+  octx.root_sum_g = leaf_states_[0].sum_grad;
+  octx.root_sum_h = leaf_states_[0].sum_hess;
+  octx.tree_idx = oblivious_tree_counter_++;
+
+  octx.gpu_to_feat = &gpu_to_feat_;
+  octx.wide_feats = &wide_feats_;
+  octx.wide_cols = &wide_cols_;
+  octx.is_feat_used = &is_feat_used;
+  octx.active_gpu_feats = &active_gpu_feats;
+  octx.cat_act_indices = &cat_act_indices;
+  octx.active_wide_feats = &active_wide_feats;
+
+  octx.profile_enabled = prof_.enabled;
+  octx.prof_gpu_cb_us = &prof_.gpu_cb_us;
+  octx.prof_cb_count = &prof_.cb_count;
+
+  int actual_depth = 0;
+  oblivious_trainer_->Train(octx, tree.get(), &actual_depth);
+  last_tree_oblivious_ = true;
+  oblivious_indices_materialized_ = false;
+  Log::Debug("MetalTreeLearner trained oblivious tree with leaves = %d and depth = %d",
+             tree->num_leaves(), actual_depth);
+  return tree.release();
+}
+
 Tree* MetalTreeLearner::Train(const score_t* gradients, const score_t* hessians, bool is_first_tree) {
   gradients_ = gradients;
   hessians_ = hessians;
   tree_counter_++;
   honest_est_active_ = false;
+  last_tree_oblivious_ = false;
+  oblivious_indices_materialized_ = false;
 
   struct ResetEfOverrideGuard {
     int* slot;
@@ -5155,12 +5300,27 @@ Tree* MetalTreeLearner::Train(const score_t* gradients, const score_t* hessians,
     }
     if (config_->linear_tree && adv_ != nullptr) {
       EnsureRootIndicesMaterialized();
+      EnsureObliviousIndicesMaterialized(tree_ptr->num_leaves());
       const bool skip_first_linear = is_first_tree && !config_->linear_split_gain;
       adv_->FitLinearLeaves(tree_ptr, train_data_, config_, /*is_refit=*/false,
                             gradients, hessians, skip_first_linear,
                             metal_->indices_ptr, leaf_begin_, leaf_count_);
     }
   };
+
+  // Dedicated oblivious (symmetric) tree growth path
+  if (config_->tree_growth == std::string("oblivious")) {
+    std::unique_ptr<Tree> ob_tree(TrainObliviousMetal(
+        gradients, hessians, is_feat_used, active_gpu_feats, cat_act_indices, active_wide_feats));
+    if (honest_for_this_tree || config_->linear_tree) {
+      int ob_depth = 0;
+      for (int i = 0; i < ob_tree->num_leaves(); ++i) {
+        ob_depth = std::max(ob_depth, ob_tree->leaf_depth(i));
+      }
+      finalize_tree(ob_tree.get(), &ob_depth, false);
+    }
+    return ob_tree.release();
+  }
 
   // Dedicated advanced mode paths (sparse_oblique, era_split_mode, linear_split_gain)
   if (config_->linear_tree && config_->linear_split_gain) {
@@ -5254,6 +5414,10 @@ Tree* MetalTreeLearner::Train(const score_t* gradients, const score_t* hessians,
     }
     finalize_tree(tree_ptr, &cur_depth, false);
     return tree.release();
+  }
+
+  if (allocated_hist_leaves_ < config_->num_leaves || allocated_hist_i32_ != use_i32_hist_) {
+    AllocateHistBuffers(config_->num_leaves);
   }
 
   const bool use_mc = !config_->monotone_constraints.empty();
@@ -5614,6 +5778,7 @@ void MetalTreeLearner::AddPredictionToScore(const Tree* tree, double* out_score)
   auto t0 = prof_.enabled ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
   if (tree->is_linear() && adv_ != nullptr) {
     EnsureRootIndicesMaterialized();
+    EnsureObliviousIndicesMaterialized(tree->num_leaves());
     adv_->AddLinearPredictionToScore(tree, train_data_, metal_->indices_ptr,
                                      leaf_begin_, leaf_count_, out_score);
     if (prof_.enabled) prof_.add_pred_us += ElapsedUs(t0);
@@ -5632,6 +5797,12 @@ void MetalTreeLearner::AddPredictionToScore(const Tree* tree, double* out_score)
     }
   };
 
+  if (last_tree_oblivious_ && !oblivious_indices_materialized_ && oblivious_trainer_ != nullptr) {
+    oblivious_trainer_->AddPredictionToScore(tree, out_score);
+    add_honest_est();
+    if (prof_.enabled) prof_.add_pred_us += ElapsedUs(t0);
+    return;
+  }
   const int num_leaves = tree->num_leaves();
   if (num_leaves <= 1) {
     const double val = static_cast<double>(tree->LeafOutput(0));
@@ -5804,6 +5975,8 @@ void MetalTreeLearner::RenewTreeOutputForClass(
     data_size_t total_num_data, const data_size_t* bag_indices,
     data_size_t bag_cnt, const double* /*train_score*/) const {
   if (obj != nullptr && obj->IsRenewTreeOutput()) {
+    EnsureRootIndicesMaterialized();
+    EnsureObliviousIndicesMaterialized(tree->num_leaves());
     const data_size_t* bag_mapper = nullptr;
     if (total_num_data != num_data_) {
       CHECK_EQ(bag_cnt, num_data_);
@@ -5901,7 +6074,7 @@ void MetalTreeLearner::RenewTreeOutputForClass(
         const double new_output = obj->RenewTreeOutputForClass(
             class_id, output, residual_getter, indices + leaf_begin_[i], bag_mapper, cnt);
         tree->SetLeafOutput(i, new_output);
-      } else {
+      } else if (config_->tree_growth != std::string("oblivious")) {
         tree->SetLeafOutput(i, 0.0);
       }
     }
@@ -5925,6 +6098,7 @@ void MetalTreeLearner::RenewTreeOutputBreimanBinary(Tree* tree,
     return;
   }
   EnsureRootIndicesMaterialized();
+  EnsureObliviousIndicesMaterialized(tree->num_leaves());
   const int n_leaves = tree->num_leaves();
   const data_size_t* bag_mapper = nullptr;
   if (total_num_data != num_data_ && bag_indices != nullptr) {
@@ -5981,6 +6155,7 @@ void MetalTreeLearner::ComputePGBMLeafVariance(Tree* tree) const {
     return;
   }
   EnsureRootIndicesMaterialized();
+  EnsureObliviousIndicesMaterialized(tree->num_leaves());
   const int n_leaves = tree->num_leaves();
   std::vector<double> leaf_var(static_cast<size_t>(n_leaves), 0.0);
   if (n_leaves <= 0 || n_leaves > static_cast<int>(leaf_count_.size())) {
@@ -6070,6 +6245,7 @@ Tree* MetalTreeLearner::FitByExistingTree(const Tree* old_tree,
                                           const score_t* hessians) const {
   honest_est_active_ = false;
   EnsureRootIndicesMaterialized();
+  EnsureObliviousIndicesMaterialized(old_tree->num_leaves());
   auto tree = std::unique_ptr<Tree>(new Tree(*old_tree));
   const int num_leaves = tree->num_leaves();
   std::vector<double> leaf_sum_grad(num_leaves, 0.0);
@@ -6107,6 +6283,8 @@ Tree* MetalTreeLearner::FitByExistingTree(const Tree* old_tree,
   honest_est_active_ = false;
   root_implicit_iota_ = false;
   indices_sorted_per_leaf_ = true;
+  last_tree_oblivious_ = false;
+  oblivious_indices_materialized_ = false;
   const int num_leaves = old_tree->num_leaves();
   CHECK_EQ(leaf_pred.size(), static_cast<size_t>(num_data_));
   leaf_begin_.assign(std::max<int>(num_leaves, config_->num_leaves), 0);
