@@ -747,6 +747,9 @@ void GBDT::SetRowMult(const uint8_t* row_mult, data_size_t num_data) {
         view_learner->ResetIsConstantHessian(is_constant_hessian_);
       }
     }
+#ifdef USE_METAL
+    metal_multiclass_trainer_.reset();
+#endif
   }
 }
 
@@ -2684,10 +2687,13 @@ bool GBDT::MetalMulticlassConcurrentUsable() const {
   }
   if (data_sample_strategy_ == nullptr || data_sample_strategy_->is_use_subset() ||
       data_sample_strategy_->bag_data_cnt() != num_data_ || config_->bagging_by_query ||
-      config_->bagging_freq != 0 || data_sample_strategy_->IsHessianChange()) {
+      config_->bagging_freq != 0 || data_sample_strategy_->IsHessianChange() ||
+      data_sample_strategy_->host_row_mult() != nullptr) {
     return false;
   }
-  if (!config_->interaction_constraints_vector.empty() || !config_->monotone_constraints.empty()) {
+  if (!config_->interaction_constraints_vector.empty() ||
+      (!config_->monotone_constraints.empty() &&
+       config_->monotone_constraints_method != std::string("basic"))) {
     return false;
   }
   if (CostEfficientGradientBoosting::IsEnable(config_.get())) {
