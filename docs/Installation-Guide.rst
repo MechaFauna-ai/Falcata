@@ -263,8 +263,10 @@ Clang
 macOS
 ~~~~~
 
-macOS builds are CPU-only -- no CUDA toolkit exists for it, so a source build
-falls back to the CPU library there. The minimum supported version is macOS 26
+Falcata requires a Mac with Apple Silicon (M1 or newer); Intel Macs are not
+supported. No CUDA toolkit exists for macOS: builds with Apple Clang include the
+native Metal GPU backend by default, and builds with gcc are CPU-only.
+The minimum supported version is macOS 26
 (Tahoe), built with Xcode 26. Older versions still build, but read and write
 text models and text data more slowly (the faster standard-library number
 conversions need macOS 26). Falcata can be built using

@@ -65,7 +65,24 @@ endif()
 
 project(falcata LANGUAGES C CXX)
 
-if(APPLE AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(arm64|aarch64)$" AND CMAKE_CXX_COMPILER_ID STREQUAL "AppleClang")
+if(APPLE)
+  # CMAKE_OSX_ARCHITECTURES, when set, overrides the host architecture (cross and universal builds)
+  if(CMAKE_OSX_ARCHITECTURES)
+    set(FLC_APPLE_ARCHS "${CMAKE_OSX_ARCHITECTURES}")
+  else()
+    set(FLC_APPLE_ARCHS "${CMAKE_SYSTEM_PROCESSOR}")
+  endif()
+  if(FLC_APPLE_ARCHS MATCHES "x86_64|i386")
+    message(
+      FATAL_ERROR
+      "Intel Macs are not supported: Falcata on macOS requires Apple Silicon (M1 or newer), "
+      "but this build targets '${FLC_APPLE_ARCHS}'. On an Apple Silicon Mac, this means CMake or "
+      "Python is running under Rosetta: use arm64 versions of them."
+    )
+  endif()
+endif()
+
+if(APPLE AND CMAKE_CXX_COMPILER_ID STREQUAL "AppleClang")
     set(FLC_USE_METAL_DEFAULT ON)
 else()
     set(FLC_USE_METAL_DEFAULT OFF)
@@ -164,7 +181,7 @@ if(USE_SWIG)
       set(FLC_SWIG_DESTINATION_DIR "${CMAKE_CURRENT_BINARY_DIR}/ai/falcata/windows/x86_64")
       include_directories($ENV{JAVA_HOME}/include/win32)
   elseif(APPLE)
-      set(FLC_SWIG_DESTINATION_DIR "${CMAKE_CURRENT_BINARY_DIR}/ai/falcata/osx/x86_64")
+      set(FLC_SWIG_DESTINATION_DIR "${CMAKE_CURRENT_BINARY_DIR}/ai/falcata/osx/aarch64")
       include_directories($ENV{JAVA_HOME}/include/darwin)
   else()
       set(FLC_SWIG_DESTINATION_DIR "${CMAKE_CURRENT_BINARY_DIR}/ai/falcata/linux/x86_64")
