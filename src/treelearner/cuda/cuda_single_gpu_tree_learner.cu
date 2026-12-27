@@ -260,6 +260,110 @@ void CUDASingleGPUTreeLearner::LaunchReduceLeafStatKernel(
   }
 }
 
+namespace {
+
+constexpr int kBreimanLeafBlockSize = 256;
+
+__global__ void RenewTreeOutputBreimanBinaryKernel(
+    const data_size_t* __restrict__ data_indices,
+    const data_size_t* __restrict__ leaf_data_start,
+    const data_size_t* __restrict__ leaf_num_data,
+    const label_t* __restrict__ labels,
+    const label_t* __restrict__ weights,
+    const uint8_t* __restrict__ row_mult,
+    const int num_leaves,
+    const double safe_prior,
+    const double safe_alpha,
+    const double inv_sig,
+    const double label_w_neg,
+    const double label_w_pos,
+    double* __restrict__ out_leaf_values) {
+  const int leaf = static_cast<int>(blockIdx.x);
+  if (leaf >= num_leaves) {
+    return;
+  }
+  const int64_t start = static_cast<int64_t>(leaf_data_start[leaf]);
+  const int64_t end = start + static_cast<int64_t>(leaf_num_data[leaf]);
+  double l_wy = 0.0;
+  double l_w = 0.0;
+  for (int64_t j = start + static_cast<int64_t>(threadIdx.x); j < end; j += static_cast<int64_t>(blockDim.x)) {
+    const data_size_t r = data_indices[j];
+    const uint8_t rm = (row_mult != nullptr) ? row_mult[r] : 1u;
+    if (rm == 0u) {
+      continue;
+    }
+    const bool is_pos = (labels[r] > 0);
+    double w = (weights != nullptr) ? static_cast<double>(weights[r]) : 1.0;
+    if (rm > 1u) {
+      w *= static_cast<double>(rm);
+    }
+    w *= is_pos ? label_w_pos : label_w_neg;
+    if (w <= 0.0) {
+      continue;
+    }
+    l_w += w;
+    if (is_pos) {
+      l_wy += w;
+    }
+  }
+
+  __shared__ double s_wy[WARPSIZE];
+  __shared__ double s_w[WARPSIZE];
+  const uint32_t mask = 0xffffffffu;
+  const uint32_t lane = threadIdx.x & (WARPSIZE - 1);
+  const uint32_t warp_id = threadIdx.x / WARPSIZE;
+  const uint32_t num_warps = blockDim.x / WARPSIZE;
+
+  for (uint32_t off = WARPSIZE / 2; off >= 1; off >>= 1) {
+    l_wy += __shfl_down_sync(mask, l_wy, off);
+    l_w += __shfl_down_sync(mask, l_w, off);
+  }
+  if (lane == 0) {
+    s_wy[warp_id] = l_wy;
+    s_w[warp_id] = l_w;
+  }
+  __syncthreads();
+  if (warp_id == 0) {
+    l_wy = (lane < num_warps) ? s_wy[lane] : 0.0;
+    l_w = (lane < num_warps) ? s_w[lane] : 0.0;
+    for (uint32_t off = WARPSIZE / 2; off >= 1; off >>= 1) {
+      l_wy += __shfl_down_sync(mask, l_wy, off);
+      l_w += __shfl_down_sync(mask, l_w, off);
+    }
+    if (lane == 0) {
+      const double denom = l_w + safe_alpha;
+      const double p_hat = (denom > 0.0) ? ((l_wy + safe_alpha * safe_prior) / denom) : safe_prior;
+      const double p_clamped = fmin(1.0 - 1e-6, fmax(1e-6, p_hat));
+      out_leaf_values[leaf] = log(p_clamped / (1.0 - p_clamped)) * inv_sig;
+    }
+  }
+}
+
+}  // namespace
+
+void LaunchRenewTreeOutputBreimanBinaryCUDA(const data_size_t* data_indices,
+                                            const data_size_t* leaf_data_start,
+                                            const data_size_t* leaf_num_data,
+                                            const label_t* labels,
+                                            const label_t* weights,
+                                            const uint8_t* row_mult,
+                                            int num_leaves,
+                                            double safe_prior,
+                                            double safe_alpha,
+                                            double inv_sig,
+                                            double label_w_neg,
+                                            double label_w_pos,
+                                            cudaStream_t stream,
+                                            double* out_leaf_values) {
+  if (num_leaves <= 0 || out_leaf_values == nullptr) {
+    return;
+  }
+  RenewTreeOutputBreimanBinaryKernel<<<num_leaves, kBreimanLeafBlockSize, 0, stream>>>(
+      data_indices, leaf_data_start, leaf_num_data, labels, weights, row_mult, num_leaves,
+      safe_prior, safe_alpha, inv_sig, label_w_neg, label_w_pos, out_leaf_values);
+  CUDASUCCESS_OR_FATAL(cudaGetLastError());
+}
+
 template <typename T, bool IS_INNER>
 __global__ void CalcBitsetLenKernel(const CUDASplitInfo* best_split_info, size_t* out_len_buffer) {
   __shared__ size_t shared_mem_buffer[WARPSIZE];
