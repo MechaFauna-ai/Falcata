@@ -5191,6 +5191,7 @@ struct MetalPredictor::Impl {
     buf_leaf_f64_ = nil;
     buf_cat_words_ = nil;
     buf_shap_node_zf_ = nil;
+    buf_shap_leaf_dd_ = nil;
     buf_shap_ops_ = nil;
     buf_shap_op_offsets_ = nil;
     buf_shap_expected_f64_ = nil;
@@ -5528,9 +5529,9 @@ struct MetalPredictor::Impl {
 
   bool EnsureShapData() {
     if (shap_valid_) {
-      return buf_shap_node_zf_ != nil && buf_shap_ops_ != nil &&
-             buf_shap_op_offsets_ != nil && buf_shap_expected_f64_ != nil &&
-             buf_shap_quad_order_ != nil;
+      return buf_shap_node_zf_ != nil && buf_shap_leaf_dd_ != nil &&
+             buf_shap_ops_ != nil && buf_shap_op_offsets_ != nil &&
+             buf_shap_expected_f64_ != nil && buf_shap_quad_order_ != nil;
     }
     shap_valid_ = true;
     if (max_tree_depth_ > 64 || num_feature_ > 0xFFFFFF) {
@@ -5538,6 +5539,8 @@ struct MetalPredictor::Impl {
     }
     using P = TreeDevicePacker;
     std::vector<ShapNodeZF> node_zf(static_cast<size_t>(total_slots_), ShapNodeZF{Float2{0.0f, 0.0f}, Float2{0.0f, 0.0f}});
+    std::vector<Float2> shap_leaf_dd;
+    shap_leaf_dd.reserve(static_cast<size_t>(total_slots_));
     std::vector<ShapOp> shap_ops;
     shap_ops.reserve(static_cast<size_t>(total_slots_) * 2u);
     std::vector<uint32_t> shap_op_offsets(packed_trees_.size() + 1u, 0u);
@@ -5564,6 +5567,11 @@ struct MetalPredictor::Impl {
       shap_op_offsets[ti] = static_cast<uint32_t>(shap_ops.size());
 
       const int n_leaves = P::NumLeaves(t);
+      // Center each leaf by the tree expected value in double before SplitDouble so
+      // high-precision double-double TreeSHAP avoids catastrophic cancellation on large baselines.
+      for (int l = 0; l < n_leaves; ++l) {
+        shap_leaf_dd.push_back(SplitDouble(P::LeafValue(t, l, 0) - ev));
+      }
       if (n_leaves == 1) {
         slot_cursor += 1u;
         shap_op_offsets[ti + 1u] = static_cast<uint32_t>(shap_ops.size());
@@ -5672,6 +5680,9 @@ struct MetalPredictor::Impl {
       shap_op_offsets[ti + 1u] = static_cast<uint32_t>(shap_ops.size());
     }
 
+    if (shap_leaf_dd.empty()) {
+      shap_leaf_dd.push_back(Float2{0.0f, 0.0f});
+    }
     if (shap_ops.empty()) {
       shap_ops.push_back(ShapOp{0u, 0.0f, 0.0f, 0.0f});
     }
@@ -5679,6 +5690,9 @@ struct MetalPredictor::Impl {
     id<MTLDevice> dev = MetalPredRuntime::Instance().device();
     buf_shap_node_zf_ = [dev newBufferWithBytes:node_zf.data()
                                          length:std::max<size_t>(1u, node_zf.size()) * sizeof(ShapNodeZF)
+                                        options:MTLResourceStorageModeShared];
+    buf_shap_leaf_dd_ = [dev newBufferWithBytes:shap_leaf_dd.data()
+                                         length:shap_leaf_dd.size() * sizeof(Float2)
                                         options:MTLResourceStorageModeShared];
     buf_shap_ops_ = [dev newBufferWithBytes:shap_ops.data()
                                      length:shap_ops.size() * sizeof(ShapOp)
@@ -5692,9 +5706,10 @@ struct MetalPredictor::Impl {
     buf_shap_quad_order_ = [dev newBufferWithBytes:quad_order.data()
                                             length:quad_order.size() * sizeof(uint32_t)
                                            options:MTLResourceStorageModeShared];
-    if (buf_shap_node_zf_ == nil || buf_shap_ops_ == nil || buf_shap_op_offsets_ == nil ||
-        buf_shap_expected_f64_ == nil || buf_shap_quad_order_ == nil) {
+    if (buf_shap_node_zf_ == nil || buf_shap_leaf_dd_ == nil || buf_shap_ops_ == nil ||
+        buf_shap_op_offsets_ == nil || buf_shap_expected_f64_ == nil || buf_shap_quad_order_ == nil) {
       buf_shap_node_zf_ = nil;
+      buf_shap_leaf_dd_ = nil;
       buf_shap_ops_ = nil;
       buf_shap_op_offsets_ = nil;
       buf_shap_expected_f64_ = nil;
@@ -6360,7 +6375,7 @@ struct MetalPredictor::Impl {
             [enc setBuffer:buf_in offset:in_offset atIndex:0];
             [enc setBuffer:nodes_buf offset:0 atIndex:1];
             [enc setBuffer:buf_tree_offsets_ offset:0 atIndex:2];
-            [enc setBuffer:buf_leaf_dd_ offset:0 atIndex:3];
+            [enc setBuffer:buf_shap_leaf_dd_ offset:0 atIndex:3];
             [enc setBuffer:cat_buf offset:0 atIndex:4];
             [enc setBuffer:buf_shap_node_zf_ offset:0 atIndex:5];
             [enc setBuffer:buf_shap_expected_f64_ offset:0 atIndex:6];
@@ -6880,6 +6895,7 @@ struct MetalPredictor::Impl {
   id<MTLBuffer> buf_leaf_f64_ = nil;
   id<MTLBuffer> buf_cat_words_ = nil;
   id<MTLBuffer> buf_shap_node_zf_ = nil;
+  id<MTLBuffer> buf_shap_leaf_dd_ = nil;
   id<MTLBuffer> buf_shap_ops_ = nil;
   id<MTLBuffer> buf_shap_op_offsets_ = nil;
   id<MTLBuffer> buf_shap_expected_f64_ = nil;

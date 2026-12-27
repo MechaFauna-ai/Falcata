@@ -440,7 +440,7 @@ def test_metal_pred_leaf_tiled_exact(n_feat: int, dtype: Any) -> None:
 
 
 def test_metal_treeshap_large_baseline_and_wide_deterministic() -> None:
-    """Large-baseline leaf centering preserves small SHAP signal; wide deterministic uses device barriers."""
+    """Large-baseline leaf centering preserves small SHAP signal in both fast and deterministic paths."""
     rng = np.random.default_rng(601)
     # 1) Large baseline (1e8 + small signal): raw float32 leaves would round 1e8 +/- 1 to 1e8
     X_tr = rng.standard_normal((1000, 8)).astype(np.float32)
@@ -449,12 +449,60 @@ def test_metal_treeshap_large_baseline_and_wide_deterministic() -> None:
     X_te = rng.standard_normal((128, 8)).astype(np.float32)
     cpu_c = bst.predict(X_te, pred_contrib=True, device="cpu")
     met_c = bst.predict(X_te, pred_contrib=True, device="metal")
+    met_det = bst.predict(X_te, pred_contrib=True, device="metal", deterministic=True)
     # Feature contributions (excluding the ~1e8 bias column) must be non-trivial and tightly match CPU
     assert float(np.max(np.abs(cpu_c[:, :-1]))) > 1.0
     np.testing.assert_allclose(met_c[:, :-1], cpu_c[:, :-1], rtol=1e-4, atol=1e-4)
     np.testing.assert_allclose(met_c[:, -1], cpu_c[:, -1], rtol=1e-12, atol=1e-6)
+    # CPU itself computes uncentered float64 (~1e8 * eps_f64 ~= 2e-8 rounding on a 1e8 baseline),
+    # while centered Metal deterministic avoids that cancellation and agrees well within 1e-7.
+    np.testing.assert_allclose(met_det[:, :-1], cpu_c[:, :-1], rtol=1e-5, atol=1e-7)
+    np.testing.assert_allclose(met_det[:, -1], cpu_c[:, -1], rtol=1e-12, atol=1e-6)
 
-    # 2) Wide (> 64 features) deterministic TreeSHAP (device-memory accumulation + barriers)
+    # 2) Extreme baseline (1e14 and 1e14 + 1 balanced stump): uncentered double-double loses precision (~0.46875 vs 0.5)
+    stump_model_str = """tree
+version=v4
+num_class=1
+num_tree_per_iteration=1
+label_index=0
+max_feature_idx=1
+objective=regression
+feature_names=Column_0 Column_1
+feature_infos=[-1:1] [-1:1]
+tree_sizes=280
+
+Tree=0
+num_leaves=2
+num_cat=0
+split_feature=0
+split_gain=1
+threshold=0
+decision_type=2
+left_child=-1
+right_child=-2
+leaf_value=100000000000000 100000000000001
+leaf_weight=100 100
+leaf_count=100 100
+internal_value=100000000000000.5
+internal_weight=200
+internal_count=200
+is_linear=0
+shrinkage=1
+
+end of trees
+"""
+    stump = flc.Booster(model_str=stump_model_str)
+    X_stump = np.array([[-1.0, 0.0], [1.0, 0.0]], dtype=np.float32)
+    cpu_stump = stump.predict(X_stump, pred_contrib=True, device="cpu")
+    met_stump_fast = stump.predict(X_stump, pred_contrib=True, device="metal")
+    met_stump_det = stump.predict(X_stump, pred_contrib=True, device="metal", deterministic=True)
+    np.testing.assert_allclose(cpu_stump[:, 0], [-0.5, 0.5], rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(met_stump_fast[:, :-1], cpu_stump[:, :-1], rtol=1e-6, atol=1e-6)
+    np.testing.assert_allclose(met_stump_det[:, :-1], cpu_stump[:, :-1], rtol=1e-12, atol=1e-12)
+    np.testing.assert_array_equal(met_stump_fast[:, -1], cpu_stump[:, -1])
+    np.testing.assert_array_equal(met_stump_det[:, -1], cpu_stump[:, -1])
+
+    # 3) Wide (> 64 features) deterministic TreeSHAP (device-memory accumulation + barriers)
     X_w = rng.standard_normal((800, 80)).astype(np.float32)
     y_w = X_w[:, 0] - X_w[:, 40] + X_w[:, 79] + 0.1 * rng.standard_normal(800)
     bst_w = _train_model(X_w, y_w, num_boost_round=15, num_leaves=15)
